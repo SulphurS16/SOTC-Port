@@ -4588,6 +4588,10 @@ impl Renderer {
         phase!(0);
         let tp = std::time::Instant::now();
         let ps_addr = ((regs.sh(0x2C08) as u64) | ((regs.sh(0x2C09) as u64) << 32)) << 8;
+        if ps_addr != 0 && SKIP_PS.lock().contains(&ps_addr) {
+            self.skipped += 1;
+            return Ok(());
+        }
         let ds = tess.as_ref().map(|t| t.ds).unwrap_or_default();
         let mut vs = shaders::prepare_tess(&StageRegs { stage: Stage::Vertex, regs }, ds)?;
         let mut ps = if ps_addr != 0 { Some(shaders::prepare(&StageRegs { stage: Stage::Fragment, regs })?) } else { None };
@@ -7196,20 +7200,19 @@ impl Renderer {
     /// Frame trace with `SOTC_DUMP_AFTER=<ps addrs>`: dumps the color targets of
     /// draws using one of the listed pixel shaders right after the draw.
     fn dump_after(&mut self, ps: u64, colors: &[Option<Attachment>], depth: Option<Attachment>) {
-        static WANT: std::sync::OnceLock<Vec<u64>> = std::sync::OnceLock::new();
-        let want = WANT.get_or_init(|| {
-            std::env::var("SOTC_DUMP_AFTER").map(|v| v.split(',').filter_map(|s| u64::from_str_radix(s.trim().trim_start_matches("0x"), 16).ok()).collect()).unwrap_or_default()
-        });
-        if !want.contains(&ps) {
-            return;
-        }
-        static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-        let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        // At most SOTC_DUMP_AFTER_MAX (default 6) dumps per run.
-        static MAX: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-        if n >= *MAX.get_or_init(|| std::env::var("SOTC_DUMP_AFTER_MAX").ok().and_then(|v| v.parse().ok()).unwrap_or(6)) {
-            return;
-        }
+        let n = {
+            let mut d = DUMP_AFTER.lock();
+            let d = d.get_or_insert_with(|| {
+                let ps = std::env::var("SOTC_DUMP_AFTER").map(|v| parse_hex_list(&v)).unwrap_or_default();
+                // At most SOTC_DUMP_AFTER_MAX (default 6) dumps.
+                (ps, std::env::var("SOTC_DUMP_AFTER_MAX").ok().and_then(|v| v.parse().ok()).unwrap_or(6), 0)
+            });
+            if !d.0.contains(&ps) || d.2 >= d.1 {
+                return;
+            }
+            d.2 += 1;
+            d.2 - 1
+        };
         let Some(dir) = super::shader_dump::DIR.get().and_then(|d| d.parent()).map(|d| d.join("after")) else { return };
         let _ = std::fs::create_dir_all(&dir);
         self.end_rendering();
@@ -7574,6 +7577,17 @@ impl Hooks for VkHooks {
 
 /// Flip to trace requested through the control channel (`trace` command).
 pub static TRACE_REQUEST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
+/// Debugging (control commands `dumpafter`, `skipps`): pixel shaders whose
+/// draws in traced frames get their targets dumped afterwards (addresses,
+/// maximum number of dumps, dumps so far), and pixel shaders whose draws
+/// are skipped.
+pub static DUMP_AFTER: Mutex<Option<(Vec<u64>, u32, u32)>> = Mutex::new(None);
+pub static SKIP_PS: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+
+/// "0x1a2b,3c4d" -> addresses.
+pub fn parse_hex_list(v: &str) -> Vec<u64> {
+    v.split(',').filter_map(|s| u64::from_str_radix(s.trim().trim_start_matches("0x"), 16).ok()).collect()
+}
 
 /// True while the flip selected by SOTC_FRAME_TRACE (or a `trace` request) is being built.
 pub(super) fn trace_frame() -> bool {

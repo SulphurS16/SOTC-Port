@@ -281,6 +281,19 @@ fn poll_control(path: &Path, offset: &mut u64) {
                 let name = parts.next().unwrap_or("");
                 tune::set(name, parts.next().unwrap_or(""))
             }
+            "dumpafter" => {
+                // dumpafter <ps,...> [max]: in traced frames, dump the targets
+                // of draws with these pixel shaders right after them.
+                let ps = gpu::render::parse_hex_list(parts.next().unwrap_or(""));
+                let max = parts.next().and_then(|v| v.parse().ok()).unwrap_or(12);
+                *gpu::render::DUMP_AFTER.lock() = Some((ps, max, 0));
+                Ok(())
+            }
+            "skipps" => {
+                // skipps <ps,...>: skip draws with these pixel shaders ("skipps -" clears).
+                *gpu::render::SKIP_PS.lock() = gpu::render::parse_hex_list(parts.next().unwrap_or(""));
+                Ok(())
+            }
             "quit" => {
                 info!("control: quit at flip {flip}");
                 shutdown(0);
