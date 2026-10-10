@@ -4,7 +4,10 @@ pub mod ajm;
 pub mod app;
 pub mod avplayer;
 pub mod devices;
+pub mod extra;
+pub mod fiber;
 pub mod gnm;
+pub mod ngs2;
 pub mod ime_dialog;
 pub mod online;
 pub mod rtc;
@@ -26,4 +29,7 @@ pub fn register(r: &mut Registry) {
     avplayer::register(r);
     gnm::register(r);
     videoout::register(r);
+    extra::register(r);
+    fiber::register(r);
+    ngs2::register(r);
 }

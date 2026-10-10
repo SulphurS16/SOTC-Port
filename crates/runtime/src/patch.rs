@@ -9,7 +9,7 @@
 //!   kernel; the exception handler reports the site if one is ever executed.
 //! * Any other FS-relative form is replaced by `ud2` and listed.
 
-use iced_x86::{Decoder, DecoderOptions, Instruction, Mnemonic, OpKind, Register};
+use iced_x86::{Decoder, DecoderOptions, FlowControl, Instruction, Mnemonic, OpKind, Register};
 
 #[derive(Default, Debug)]
 pub struct PatchStats {
@@ -19,6 +19,9 @@ pub struct PatchStats {
     pub fs_disp: usize,
     pub fs_unknown: Vec<(u64, String, (u64, u64))>,
     pub syscalls: Vec<u64>,
+    /// SSE4a instructions emulated by trampolines / left for trap emulation.
+    pub sse4a_patched: usize,
+    pub sse4a_trapped: Vec<(u64, String)>,
 }
 
 /// TEB offset of TlsSlots[slot] on x64.
@@ -126,6 +129,11 @@ impl<'a> Patcher<'a> {
         let off = rel as usize;
         let len = ins.len();
         let bytes = self.image[off..off + len].to_vec();
+        // Linker TLS relaxations pad the load with redundant 0x66 prefixes
+        // (`66 66 66 64 48 8b 04 25 ..`); with REX.W they are ignored, so they stay
+        // in front of the rewritten 9-byte core.
+        let pad = bytes.iter().take_while(|&&b| b == 0x66).count();
+        let core = &bytes[pad..];
         let simple_abs = ins.mnemonic() == Mnemonic::Mov
             && ins.op_count() == 2
             && ins.op0_kind() == OpKind::Register
@@ -133,18 +141,18 @@ impl<'a> Patcher<'a> {
             && ins.memory_base() == Register::None
             && ins.memory_index() == Register::None
             && gpr64_index(ins.op0_register()).is_some()
-            && len == 9
-            && bytes[0] == 0x64
-            && (bytes[1] & 0xF8) == 0x48
-            && bytes[2] == 0x8B
-            && (bytes[3] & 0xC7) == 0x04
-            && bytes[4] == 0x25;
+            && core.len() == 9
+            && core[0] == 0x64
+            && (core[1] & 0xF8) == 0x48
+            && core[2] == 0x8B
+            && (core[3] & 0xC7) == 0x04
+            && core[4] == 0x25;
         if simple_abs {
             let reg = gpr64_index(ins.op0_register()).unwrap();
             let disp = ins.memory_displacement64();
             if disp == 0 {
                 let new = enc_mov_gs(reg, self.tls_slot_disp);
-                self.image[off..off + 9].copy_from_slice(&new);
+                self.image[off + pad..off + pad + 9].copy_from_slice(&new);
                 stats.fs_zero += 1;
                 return;
             }
@@ -157,7 +165,7 @@ impl<'a> Patcher<'a> {
                 if let Some(t) = self.emit_trampoline(&code) {
                     if let Some(j2) = enc_jmp(ins.ip(), t) {
                         self.image[off..off + 5].copy_from_slice(&j2);
-                        for b in &mut self.image[off + 5..off + 9] {
+                        for b in &mut self.image[off + 5..off + len] {
                             *b = 0xCC; // never executed: control returns to next_ip
                         }
                         stats.fs_disp += 1;
@@ -177,6 +185,7 @@ impl<'a> Patcher<'a> {
     pub fn patch_functions(&mut self, ranges: &[(u64, u64)], stats: &mut PatchStats) {
         let mut fmt = iced_x86::FastFormatter::new();
         let mut ins = Instruction::default();
+        let emulate_sse4a = !crate::sse4a::host_has_sse4a();
         for &(start, end) in ranges {
             if end as usize > self.image.len() || start >= end {
                 continue;
@@ -186,6 +195,7 @@ impl<'a> Patcher<'a> {
             let mut dec = Decoder::with_ip(64, &code, self.base + start, DecoderOptions::NONE);
             let mut fs_sites = Vec::new();
             let mut sys_sites = Vec::new();
+            let mut has_sse4a = false;
             while dec.can_decode() {
                 dec.decode_out(&mut ins);
                 if ins.is_invalid() {
@@ -195,6 +205,8 @@ impl<'a> Patcher<'a> {
                     fs_sites.push(ins);
                 } else if ins.mnemonic() == Mnemonic::Syscall {
                     sys_sites.push(ins.ip() - self.base);
+                } else if matches!(ins.mnemonic(), Mnemonic::Extrq | Mnemonic::Insertq) {
+                    has_sse4a = true;
                 }
             }
             for s in fs_sites {
@@ -206,7 +218,98 @@ impl<'a> Patcher<'a> {
                 self.image[off + 1] = 0x0B;
                 stats.syscalls.push(rel);
             }
+            if has_sse4a && emulate_sse4a {
+                self.patch_sse4a((start, end), stats, &mut fmt);
+            }
         }
+    }
+
+    /// Replaces the SSE4a instructions of one function (see `sse4a.rs`).
+    fn patch_sse4a(&mut self, range: (u64, u64), stats: &mut PatchStats, fmt: &mut iced_x86::FastFormatter) {
+        let code = self.image[range.0 as usize..range.1 as usize].to_vec();
+        let mut dec = Decoder::with_ip(64, &code, self.base + range.0, DecoderOptions::NONE);
+        let instrs: Vec<Instruction> = std::iter::from_fn(|| dec.can_decode().then(|| dec.decode())).filter(|i| !i.is_invalid()).collect();
+        // Direct branch targets inside the function; an indirect jump (switch table)
+        // may target anything, so then no neighbour is relocated.
+        let mut targets = std::collections::HashSet::new();
+        let mut indirect = false;
+        for i in &instrs {
+            match i.flow_control() {
+                FlowControl::UnconditionalBranch | FlowControl::ConditionalBranch | FlowControl::Call => {
+                    if matches!(i.op0_kind(), OpKind::NearBranch16 | OpKind::NearBranch32 | OpKind::NearBranch64) {
+                        targets.insert(i.near_branch_target());
+                    }
+                }
+                FlowControl::IndirectBranch => indirect = true,
+                _ => {}
+            }
+        }
+        let mut k = 0;
+        while k < instrs.len() {
+            let Some(op) = crate::sse4a::decode(&instrs[k]) else {
+                k += 1;
+                continue;
+            };
+            let start = instrs[k].ip();
+            let mut j = k;
+            let mut end = instrs[k].next_ip();
+            let mut ok = true;
+            while end - start < 5 {
+                j += 1;
+                let Some(n) = instrs.get(j) else {
+                    ok = false;
+                    break;
+                };
+                let movable = crate::sse4a::decode(n).is_some()
+                    || (n.flow_control() == FlowControl::Next && n.segment_prefix() != Register::FS && !has_fs_mem(n));
+                if n.ip() != end || indirect || targets.contains(&n.ip()) || !movable || n.next_ip() > self.base + range.1 {
+                    ok = false;
+                    break;
+                }
+                end = n.next_ip();
+            }
+            if ok {
+                match self.sse4a_trampoline(&instrs[k..=j], end) {
+                    Ok(()) => {
+                        stats.sse4a_patched += instrs[k..=j].iter().filter(|i| crate::sse4a::decode(i).is_some()).count();
+                        k = j + 1;
+                        continue;
+                    }
+                    Err(e) => crate::warn!("SSE4a site {:#x}: trampoline failed: {e}", start - self.base),
+                }
+            }
+            crate::sse4a::register_trap(start, instrs[k].len() as u8, op);
+            let mut t = String::new();
+            fmt.format(&instrs[k], &mut t);
+            stats.sse4a_trapped.push((start - self.base, t));
+            k += 1;
+        }
+    }
+
+    fn sse4a_trampoline(&mut self, region: &[Instruction], end: u64) -> Result<(), String> {
+        use iced_x86::code_asm::CodeAssembler;
+        let at = self.next_trampoline();
+        let mut a = CodeAssembler::new(64).map_err(|e| e.to_string())?;
+        for i in region {
+            match crate::sse4a::decode(i) {
+                Some(op) => crate::sse4a::emit(op, &mut a).map_err(|e| e.to_string())?,
+                None => a.add_instruction(*i).map_err(|e| e.to_string())?,
+            }
+        }
+        a.jmp(end).map_err(|e| e.to_string())?;
+        let code = a.assemble(at).map_err(|e| e.to_string())?;
+        let t = self.emit_trampoline(&code).ok_or("trampoline space exhausted")?;
+        if t != at {
+            return Err(format!("trampoline placed at {t:#x}, assembled for {at:#x}"));
+        }
+        let start = region[0].ip();
+        let j = enc_jmp(start, t).ok_or("trampoline out of rel32 range")?;
+        let off = (start - self.base) as usize;
+        self.image[off..off + 5].copy_from_slice(&j);
+        for b in &mut self.image[off + 5..(end - self.base) as usize] {
+            *b = 0xCC; // never executed: control returns at `end`
+        }
+        Ok(())
     }
 
     /// Byte-pattern pass for `mov r64, fs:[0]` outside FDE-described code.

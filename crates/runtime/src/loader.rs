@@ -456,12 +456,23 @@ pub fn report_patch(m: &LoadedModule, s: &PatchStats) {
     for (rel, text, range) in s.fs_unknown.iter().take(8) {
         crate::info!("{}+{:#x}: unhandled FS-prefixed decode '{}' in function {:#x}..{:#x} (left unpatched)", m.name, rel, text, range.0, range.1);
     }
-    if std::env::var_os("BB_DUMP_FS").is_some() {
+    if std::env::var_os("SOTC_DUMP_FS").is_some() {
         for (rel, _, range) in s.fs_unknown.iter().take(4) {
             crate::patch::dump_around(m.base, *range, *rel);
         }
     }
     for rel in s.syscalls.iter().take(20) {
         crate::info!("{}+{:#x}: syscall replaced by ud2", m.name, rel);
+    }
+    if s.sse4a_patched + s.sse4a_trapped.len() > 0 {
+        crate::info!(
+            "{}: SSE4a (not implemented by this CPU): {} sites emulated by trampolines, {} by trap emulation",
+            m.name,
+            s.sse4a_patched,
+            s.sse4a_trapped.len()
+        );
+        for (rel, text) in &s.sse4a_trapped {
+            crate::info!("{}+{:#x}: '{}' left for trap emulation", m.name, rel, text);
+        }
     }
 }

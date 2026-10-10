@@ -67,6 +67,7 @@ pub mod op {
     pub const WAIT_ON_CE_COUNTER: u32 = 0x86;
     pub const WAIT_ON_DE_COUNTER_DIFF: u32 = 0x88;
     pub const SWITCH_BUFFER: u32 = 0x8B;
+    pub const DRAW_INDEX_INDIRECT_COUNT_MULTI: u32 = 0x9D;
 }
 
 pub const CONTEXT_REG_BASE: u32 = 0xA000;

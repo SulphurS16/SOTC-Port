@@ -1,6 +1,7 @@
 //! libkernel HLE (threads, synchronization, memory, files, time, events, misc).
 
 pub mod equeue;
+pub mod extra;
 pub mod fs;
 pub mod memory;
 pub mod misc;
@@ -69,4 +70,5 @@ pub fn register(r: &mut Registry) {
     time::register(r);
     equeue::register(r);
     misc::register(r);
+    extra::register(r);
 }

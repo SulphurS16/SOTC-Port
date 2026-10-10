@@ -377,7 +377,7 @@ pub static OPCODES: [std::sync::atomic::AtomicU64; 512] = [const { std::sync::at
 pub static EVENT_TYPES: [std::sync::atomic::AtomicU64; 64] = [const { std::sync::atomic::AtomicU64::new(0) }; 64];
 
 /// CP memory accesses that waited for GPU work (or its write-backs), by
-/// cp.rs line of the packet handler: (count, microseconds) (BB_PERF report).
+/// cp.rs line of the packet handler: (count, microseconds) (SOTC_PERF report).
 pub static SYNC_SITES: parking_lot::Mutex<Option<HashMap<u32, (u64, u64)>>> = parking_lot::Mutex::new(None);
 
 fn note_sync(line: u32, t0: Instant) {
@@ -404,7 +404,7 @@ pub fn event_type_counts() -> String {
 }
 
 /// Logs the dwords around a malformed packet (first few occurrences only).
-/// Whether register writes are logged (BB_WATCH_REG); cached.
+/// Whether register writes are logged (SOTC_WATCH_REG); cached.
 #[inline]
 fn reg_watching() -> bool {
     use std::sync::atomic::{AtomicU8, Ordering};
@@ -413,7 +413,7 @@ fn reg_watching() -> bool {
         1 => false,
         2 => true,
         _ => {
-            let on = std::env::var_os("BB_WATCH_REG").is_some();
+            let on = std::env::var_os("SOTC_WATCH_REG").is_some();
             STATE.store(if on { 2 } else { 1 }, Ordering::Relaxed);
             on
         }
@@ -858,13 +858,30 @@ impl CommandProcessor {
                     self.draw_indirect(hooks, self.indirect_base + body[0] as u64 + k * stride, indexed, body[1] & 0xFFFF, body[2] & 0xFFFF);
                 }
             }
+            op::DRAW_INDEX_INDIRECT_COUNT_MULTI => {
+                // [data offset, base-vertex SGPR, start-instance SGPR, count-enable (bit 30),
+                //  max count, count address lo/hi, stride, draw initiator]
+                let max = body.get(4).copied().unwrap_or(0);
+                let stride = body.get(7).copied().unwrap_or(20).max(20) as u64;
+                let mut n = max;
+                if body.get(3).is_some_and(|f| f & (1 << 30) != 0) {
+                    let ca = body[5] as u64 | (body[6] as u64 & 0xFFFF) << 32;
+                    self.order_access(hooks, ca, 4);
+                    n = if guest_ok(ca, 4) { unsafe { rd(ca) }.min(max) } else { 0 };
+                }
+                for k in 0..n.min(4096) as u64 {
+                    self.draw_indirect(hooks, self.indirect_base + body[0] as u64 + k * stride, true, body[1] & 0xFFFF, body[2] & 0xFFFF);
+                }
+            }
             op::DISPATCH_DIRECT => {
                 self.stats.dispatches += 1;
                 hooks.dispatch(self, body[0], body[1], body[2]);
             }
             op::DISPATCH_INDIRECT => {
                 self.stats.dispatches += 1;
-                let a = self.indirect_base + body[0] as u64;
+                // Graphics form: [offset from SET_BASE, initiator]; compute-queue form
+                // (sceGnmDispatchIndirectOnMec): [address lo, address hi, initiator].
+                let a = if body.len() >= 3 { body[0] as u64 | (body[1] as u64 & 0xFFFF) << 32 } else { self.indirect_base + body[0] as u64 };
                 // Arguments written by earlier GPU work are read on the GPU in
                 // queue order when the renderer can (no wait for that work);
                 // otherwise the CP waits for them and reads them itself.
@@ -1006,12 +1023,12 @@ impl CommandProcessor {
 
     #[cold]
     fn write_reg_watched(&mut self, reg: u32, v: u32) {
-        // BB_WATCH_REG=<reg>[,<reg>...] (hex): log writes to those registers
-        // (only zero values with BB_WATCH_ZERO=1).
+        // SOTC_WATCH_REG=<reg>[,<reg>...] (hex): log writes to those registers
+        // (only zero values with SOTC_WATCH_ZERO=1).
         static WATCH: std::sync::OnceLock<Vec<u32>> = std::sync::OnceLock::new();
-        let watch = WATCH.get_or_init(|| std::env::var("BB_WATCH_REG").map(|v| v.split(',').filter_map(|s| u32::from_str_radix(s.trim().trim_start_matches("0x"), 16).ok()).collect()).unwrap_or_default());
+        let watch = WATCH.get_or_init(|| std::env::var("SOTC_WATCH_REG").map(|v| v.split(',').filter_map(|s| u32::from_str_radix(s.trim().trim_start_matches("0x"), 16).ok()).collect()).unwrap_or_default());
         static ZERO: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if !watch.is_empty() && watch.contains(&reg) && (v == 0 || !*ZERO.get_or_init(|| std::env::var_os("BB_WATCH_ZERO").is_some())) {
+        if !watch.is_empty() && watch.contains(&reg) && (v == 0 || !*ZERO.get_or_init(|| std::env::var_os("SOTC_WATCH_ZERO").is_some())) {
             static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
             if N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 2000 {
                 crate::info!("{}: reg {:#x} = {:#x} by packet at {:#x}{}", self.name, reg, v, self.cur_packet.0, if self.cur_packet.1 { " (CE)" } else { "" });
@@ -1122,7 +1139,7 @@ impl CommandProcessor {
         };
         if !test(unsafe { rd(addr) }) {
             static VIRTUAL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-            let virtual_waits = *VIRTUAL.get_or_init(|| std::env::var("BB_VIRTUAL_WAITS").map(|v| v != "0").unwrap_or(true));
+            let virtual_waits = *VIRTUAL.get_or_init(|| std::env::var("SOTC_VIRTUAL_WAITS").map(|v| v != "0").unwrap_or(true));
             let inbatch = crate::tune::get(crate::tune::INBATCH_WAITS) != 0;
             // The title's "end-of-pipe label, then wait for it" drain, with
             // the label write still queued here: met in GPU order by a full
@@ -1130,7 +1147,7 @@ impl CommandProcessor {
             // (committed at the next commit point, at the latest when this
             // submission ends) instead of closing the batch per drain.
             // Every path that can block commits first, so nothing waits on
-            // writes held here (BB_INBATCH_WAITS=0: commit at every drain).
+            // writes held here (SOTC_INBATCH_WAITS=0: commit at every drain).
             if virtual_waits && inbatch && self.own_pending_value(addr).is_some_and(|v| test(v)) {
                 self.stats.inbatch_waits += 1;
                 hooks.order_barrier(self);
@@ -1142,7 +1159,7 @@ impl CommandProcessor {
             // When our in-flight end-of-pipe writes will produce a satisfying
             // value, the wait is met in GPU order: everything recorded after
             // it executes after them on the queue. Memory the CP itself reads
-            // later is synchronized where it is read (BB_VIRTUAL_WAITS=0:
+            // later is synchronized where it is read (SOTC_VIRTUAL_WAITS=0:
             // always stall until the write happened).
             if virtual_waits && super::render::pending_label_value(addr).is_some_and(|v| test(v)) {
                 self.stats.virtual_waits += 1;
@@ -1274,18 +1291,18 @@ impl CommandProcessor {
         }
     }
 
-    /// BB_CEDE_LOG=<from seconds>:<n>: logs n CE/DE counter packets executed
+    /// SOTC_CEDE_LOG=<from seconds>:<n>: logs n CE/DE counter packets executed
     /// after that much process time (diagnostics).
     /// Debug: CP-side memory writes (and constant-RAM loads) overlapping
-    /// BB_CP_WATCH=<lo>-<hi> (hex), logged while a frame is traced (all the
-    /// time with BB_CP_WATCH_ALL=1; at most 20000 lines).
+    /// SOTC_CP_WATCH=<lo>-<hi> (hex), logged while a frame is traced (all the
+    /// time with SOTC_CP_WATCH_ALL=1; at most 20000 lines).
     fn mem_log(&self, what: &str, addr: u64, len: u64, head: &[u32]) {
         static CFG: std::sync::OnceLock<Option<(u64, u64, bool)>> = std::sync::OnceLock::new();
         let Some((lo, hi, all)) = *CFG.get_or_init(|| {
-            let v = std::env::var("BB_CP_WATCH").ok()?;
+            let v = std::env::var("SOTC_CP_WATCH").ok()?;
             let (a, b) = v.split_once('-')?;
             let p = |s: &str| u64::from_str_radix(s.trim().trim_start_matches("0x"), 16).ok();
-            Some((p(a)?, p(b)?, std::env::var_os("BB_CP_WATCH_ALL").is_some()))
+            Some((p(a)?, p(b)?, std::env::var_os("SOTC_CP_WATCH_ALL").is_some()))
         }) else {
             return;
         };
@@ -1298,11 +1315,11 @@ impl CommandProcessor {
         }
     }
 
-    /// Debug (BB_CE_TRACE=1): constant-RAM writes, loads and dumps of the
+    /// Debug (SOTC_CE_TRACE=1): constant-RAM writes, loads and dumps of the
     /// traced frame (byte offsets into CE RAM).
     fn ce_log(&self, what: &str, off: usize, data: &[u32]) {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if !*ON.get_or_init(|| std::env::var_os("BB_CE_TRACE").is_some()) || !super::render::trace_frame() {
+        if !*ON.get_or_init(|| std::env::var_os("SOTC_CE_TRACE").is_some()) || !super::render::trace_frame() {
             return;
         }
         crate::info!("{}: CE {} ram+{:#x} at {:#x} [{}]", self.name, what, off, self.cur_packet.0, data.iter().map(|w| format!("{w:x}")).collect::<Vec<_>>().join(" "));
@@ -1311,7 +1328,7 @@ impl CommandProcessor {
     fn cede_log(&self, what: &str, body: &[u32]) {
         static CFG: std::sync::OnceLock<Option<(f64, u32)>> = std::sync::OnceLock::new();
         let Some((from, limit)) = *CFG.get_or_init(|| {
-            let v = std::env::var("BB_CEDE_LOG").ok()?;
+            let v = std::env::var("SOTC_CEDE_LOG").ok()?;
             let (a, b) = v.split_once(':')?;
             Some((a.parse().ok()?, b.parse().ok()?))
         }) else {

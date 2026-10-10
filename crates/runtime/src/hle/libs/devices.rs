@@ -116,6 +116,24 @@ sysv! {
         if !wait.is_zero() { std::thread::sleep(wait); }
         0
     }
+    /// Outputs one buffer to each of several ports ({s32 handle; void* ptr} each).
+    /// The host device drains all ports at the same rate, so after the first
+    /// port's wait the others have room: one period passes per call, as on hardware.
+    fn sceAudioOutOutputs(params: *const u8, num: u32) -> i32 {
+        if params.is_null() || num == 0 || num > 25 { return 0x8026_0002u32 as i32; }
+        for i in 0..num as usize {
+            let h = *(params.add(i * 16) as *const i32);
+            let ptr = *(params.add(i * 16 + 8) as *const u64) as *const u8;
+            let r = sceAudioOutOutput(h, ptr);
+            if r < 0 { return r; }
+        }
+        0
+    }
+    /// Mix level of the controller speaker: not emulated (no controller speaker output).
+    fn sceAudioOutSetMixLevelPadSpk(h: i32, level: i32) -> i32 {
+        if PORTS.lock().get((h - 1) as usize).is_none_or(|p| p.is_none()) { return 0x8026_0004u32 as i32; }
+        0
+    }
     fn sceAudioOutSetVolume(h: i32, flags: u32, vol: *const i32) -> i32 {
         let mut ports = PORTS.lock();
         let Some(Some(p)) = ports.get_mut((h - 1) as usize) else { return 0x8026_0004u32 as i32 };
@@ -147,6 +165,24 @@ sysv! {
     fn scePadReadState(h: i32, data: *mut PadData) -> i32 {
         if h != 1 || data.is_null() { return 0x80920003u32 as i32; }
         std::ptr::write_unaligned(data, read_pad());
+        0
+    }
+    /// Buffered states since the last read; the host is polled on demand, so
+    /// there is one (current) state. Returns the number of states written.
+    fn scePadRead(h: i32, data: *mut PadData, num: i32) -> i32 {
+        if data.is_null() || !(1..=64).contains(&num) { return 0x80920001u32 as i32; }
+        if h != 1 { return 0x80920003u32 as i32; }
+        std::ptr::write_unaligned(data, read_pad());
+        1
+    }
+    /// The light bar colour (r, g, b) is recorded only: a PC controller has no light bar.
+    fn scePadSetLightBar(h: i32, rgb: *const u8) -> i32 {
+        if h != 1 { return 0x80920003u32 as i32; }
+        if rgb.is_null() { return 0x80920001u32 as i32; }
+        0
+    }
+    fn scePadSetMotionSensorState(h: i32, enable: i32) -> i32 {
+        if h != 1 { return 0x80920003u32 as i32; }
         0
     }
     fn scePadGetControllerInformation(h: i32, info: *mut u8) -> i32 {
@@ -203,11 +239,13 @@ fixed! {
 pub fn register(r: &mut Registry) {
     reg!(r, "libSceAudioOut", [
         sceAudioOutInit, sceAudioOutOpen, sceAudioOutClose, sceAudioOutOutput, sceAudioOutSetVolume, sceAudioOutGetPortState,
+        sceAudioOutOutputs, sceAudioOutSetMixLevelPadSpk,
     ]);
     reg!(r, "libSceAjm", [sceAjmInitialize, sceAjmFinalize, sceAjmModuleRegister, sceAjmModuleUnregister]);
     reg!(r, "libScePad", [
         scePadInit, scePadOpen, scePadClose, scePadReadState, scePadGetControllerInformation, scePadSetVibration,
         scePadResetOrientation, scePadSetAngularVelocityDeadbandState, scePadSetTiltCorrectionState,
+        scePadRead, scePadSetLightBar, scePadSetMotionSensorState,
     ]);
     reg!(r, "libSceMouse", [sceMouseInit, sceMouseOpen, sceMouseClose, sceMouseRead]);
     reg!(r, "libSceAudioIn", [sceAudioInOpen, sceAudioInClose, sceAudioInInput]);

@@ -85,6 +85,12 @@ sysv! {
         *tick = now_tick();
         0
     }
+    /// Current UTC time shifted by `tz_minutes`.
+    fn sceRtcGetCurrentClock(dt: *mut DateTime, tz_minutes: i32) -> i32 {
+        if dt.is_null() { return ERR_INVALID; }
+        *dt = tick_to_dt((now_tick() as i64 + tz_minutes as i64 * 60_000_000) as u64);
+        0
+    }
     fn sceRtcGetCurrentClockLocalTime(dt: *mut DateTime) -> i32 {
         if dt.is_null() { return ERR_INVALID; }
         *dt = tick_to_dt(now_tick());
@@ -135,7 +141,7 @@ pub fn register(r: &mut Registry) {
     reg!(r, "libSceRtc", [
         sceRtcGetTickResolution, sceRtcGetCurrentNetworkTick, sceRtcGetCurrentTick, sceRtcGetCurrentClockLocalTime,
         sceRtcConvertUtcToLocalTime, sceRtcConvertLocalTimeToUtc, sceRtcGetTick, sceRtcSetTick, sceRtcSetTime_t,
-        sceRtcGetDayOfWeek, sceRtcFormatRFC2822LocalTime,
+        sceRtcGetDayOfWeek, sceRtcFormatRFC2822LocalTime, sceRtcGetCurrentClock,
     ]);
 }
 

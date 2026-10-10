@@ -138,11 +138,11 @@ impl<T> ArgFmt for *mut T {
     }
 }
 
-/// `BB_SLOW_HLE_MS=<ms>`: HLE calls taking at least that long are logged
+/// `SOTC_SLOW_HLE_MS=<ms>`: HLE calls taking at least that long are logged
 /// with the calling thread (what a title thread waits on); 0 = off.
 pub static SLOW_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// Only calls on threads whose name contains `BB_SLOW_HLE_THREAD` are
+/// Only calls on threads whose name contains `SOTC_SLOW_HLE_THREAD` are
 /// reported (idle waits of worker threads would flood the log otherwise).
 #[cold]
 pub fn note_slow(name: &str, t0: std::time::Instant, slow: u64) {
@@ -151,7 +151,7 @@ pub fn note_slow(name: &str, t0: std::time::Instant, slow: u64) {
         return;
     }
     static FILTER: OnceLock<Option<String>> = OnceLock::new();
-    if let Some(f) = FILTER.get_or_init(|| std::env::var("BB_SLOW_HLE_THREAD").ok()) {
+    if let Some(f) = FILTER.get_or_init(|| std::env::var("SOTC_SLOW_HLE_THREAD").ok()) {
         if !crate::log::thread_name().contains(f.as_str()) {
             return;
         }
@@ -274,8 +274,8 @@ pub static UNRESOLVED: RwLock<Vec<Unresolved>> = RwLock::new(Vec::new());
 pub static LENIENT_IMPORTS: AtomicBool = AtomicBool::new(false);
 
 std::arch::global_asm!(
-    ".globl bb_unresolved_entry",
-    "bb_unresolved_entry:",
+    ".globl sotc_unresolved_entry",
+    "sotc_unresolved_entry:",
     "push rbp",
     "mov rbp, rsp",
     "sub rsp, 64",
@@ -297,7 +297,7 @@ std::arch::global_asm!(
 );
 
 unsafe extern "C" {
-    fn bb_unresolved_entry();
+    fn sotc_unresolved_entry();
 }
 
 extern "sysv64" fn unresolved_handler(index: u64, args: *const u64, ret: u64) -> u64 {
@@ -330,7 +330,7 @@ extern "sysv64" fn unresolved_handler(index: u64, args: *const u64, ret: u64) ->
     crate::fatal_exit(3, "unimplemented import called");
 }
 
-/// Builds a 24-byte trap stub: `mov rax, index; jmp [rip+0]; dq bb_unresolved_entry`.
+/// Builds a 24-byte trap stub: `mov rax, index; jmp [rip+0]; dq sotc_unresolved_entry`.
 pub fn unresolved_stub_code(index: u64) -> [u8; 24] {
     let mut c = [0u8; 24];
     c[0] = 0x48;
@@ -339,7 +339,7 @@ pub fn unresolved_stub_code(index: u64) -> [u8; 24] {
     c[10] = 0xFF;
     c[11] = 0x25;
     c[12..16].copy_from_slice(&0u32.to_le_bytes());
-    c[16..24].copy_from_slice(&(bb_unresolved_entry as usize as u64).to_le_bytes());
+    c[16..24].copy_from_slice(&(sotc_unresolved_entry as usize as u64).to_le_bytes());
     c
 }
 

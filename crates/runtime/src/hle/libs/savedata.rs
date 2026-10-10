@@ -28,7 +28,7 @@ pub fn init(root: PathBuf) {
 fn title_id() -> String {
     match super::app::param_sfo().get("TITLE_ID") {
         Some(super::app::SfoValue::Str(s)) => s.clone(),
-        _ => "CUSA03173".into(),
+        _ => "CUSA08809".into(),
     }
 }
 
@@ -104,47 +104,157 @@ fn memory_file(user: i32) -> PathBuf {
     user_root(user, std::ptr::null()).join("sdmemory").join("memory.dat")
 }
 
-sysv! {
-    fn sceSaveDataMount(m: *const u8, result: *mut u8) -> i32 {
-        if m.is_null() || result.is_null() { return ERR_PARAMETER; }
-        let user = *(m as *const i32);
-        let title = *(m.add(8) as *const u64) as *const u8;
-        let dir = *(m.add(16) as *const u64) as *const u8;
-        let blocks = *(m.add(32) as *const u64);
-        let mode = *(m.add(40) as *const u32);
-        if dir.is_null() { return ERR_PARAMETER; }
-        let name = cstr(dir).to_string();
-        if !valid_dir_name(&name) { return ERR_PARAMETER; }
-        let path = user_root(user, title).join(&name);
-        let exists = path.join("sce_sys").exists() || path.exists();
-        let mut created = false;
-        if !exists {
-            if mode & (MOUNT_CREATE | MOUNT_CREATE2) == 0 {
-                crate::info!("sceSaveDataMount '{name}' mode {mode:#x}: not found");
-                return ERR_NOT_FOUND;
-            }
-            if std::fs::create_dir_all(path.join("sce_sys")).is_err() { return ERR_INTERNAL; }
-            created = true;
-        } else if mode & MOUNT_CREATE != 0 && mode & MOUNT_CREATE2 == 0 {
-            return ERR_EXISTS;
+/// Backup copies (sceSaveDataUmountWithBackup) live beside the saves:
+/// `<user>/<title>/.backup/<dir>`.
+fn backup_dir(save: &std::path::Path) -> Option<PathBuf> {
+    let name = save.file_name()?;
+    Some(save.parent()?.join(".backup").join(name))
+}
+
+fn copy_tree(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(to)?;
+    for e in std::fs::read_dir(from)? {
+        let e = e?;
+        let dst = to.join(e.file_name());
+        if e.file_type()?.is_dir() {
+            copy_tree(&e.path(), &dst)?;
+        } else {
+            std::fs::copy(e.path(), &dst)?;
         }
-        let mut mounts = MOUNTS.lock();
-        let Some(slot) = mounts.iter().position(|s| s.is_none()) else { return ERR_MOUNT_FULL };
-        mounts[slot] = Some(path.clone());
-        let mp = format!("/savedata{slot}");
-        crate::hle::kernel::fs::mount(&mp, vec![path], mode & MOUNT_RDONLY == 0);
+    }
+    Ok(())
+}
+
+/// Replaces `to` with a copy of `from`, staging it first so an interrupted copy
+/// never leaves `to` half-written.
+fn replace_tree(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()> {
+    let stage = to.with_extension("staging");
+    let old = to.with_extension("old");
+    let _ = std::fs::remove_dir_all(&stage);
+    let _ = std::fs::remove_dir_all(&old);
+    copy_tree(from, &stage)?;
+    if to.exists() {
+        std::fs::rename(to, &old)?;
+    }
+    std::fs::rename(&stage, to)?;
+    let _ = std::fs::remove_dir_all(&old);
+    Ok(())
+}
+
+/// Shared by sceSaveDataMount / sceSaveDataMount2.
+unsafe fn mount_dir(user: i32, title: *const u8, dir: *const u8, blocks: u64, mode: u32, result: *mut u8) -> i32 {
+    if dir.is_null() || result.is_null() {
+        return ERR_PARAMETER;
+    }
+    let name = unsafe { cstr(dir) }.to_string();
+    if !valid_dir_name(&name) {
+        return ERR_PARAMETER;
+    }
+    let path = user_root(user, title).join(&name);
+    let exists = path.join("sce_sys").exists() || path.exists();
+    let mut created = false;
+    if !exists {
+        if mode & (MOUNT_CREATE | MOUNT_CREATE2) == 0 {
+            crate::info!("sceSaveDataMount '{name}' mode {mode:#x}: not found");
+            return ERR_NOT_FOUND;
+        }
+        if std::fs::create_dir_all(path.join("sce_sys")).is_err() {
+            return ERR_INTERNAL;
+        }
+        created = true;
+    } else if mode & MOUNT_CREATE != 0 && mode & MOUNT_CREATE2 == 0 {
+        return ERR_EXISTS;
+    }
+    let mut mounts = MOUNTS.lock();
+    let Some(slot) = mounts.iter().position(|s| s.is_none()) else { return ERR_MOUNT_FULL };
+    mounts[slot] = Some(path.clone());
+    let mp = format!("/savedata{slot}");
+    crate::hle::kernel::fs::mount(&mp, vec![path], mode & MOUNT_RDONLY == 0);
+    unsafe {
         std::ptr::write_bytes(result, 0, 64);
         crate::hle::write_cstr(result, 16, &mp);
         *(result.add(16) as *mut u64) = blocks;
         *(result.add(28) as *mut u32) = if created { 1 } else { 0 };
-        crate::info!("sceSaveDataMount '{name}' mode {mode:#x} blocks {blocks} -> {mp}{}", if created { " (created)" } else { "" });
-        0
+    }
+    crate::info!("sceSaveDataMount '{name}' mode {mode:#x} blocks {blocks} -> {mp}{}", if created { " (created)" } else { "" });
+    0
+}
+
+sysv! {
+    /// {user, -, title*, dir*, fingerprint*, blocks @32, mode @40}
+    fn sceSaveDataMount(m: *const u8, result: *mut u8) -> i32 {
+        if m.is_null() { return ERR_PARAMETER; }
+        mount_dir(*(m as *const i32), *(m.add(8) as *const u64) as *const u8, *(m.add(16) as *const u64) as *const u8, *(m.add(32) as *const u64), *(m.add(40) as *const u32), result)
+    }
+    /// {user, -, dir* @8, blocks @16, mode @24} (the title's own saves)
+    fn sceSaveDataMount2(m: *const u8, result: *mut u8) -> i32 {
+        if m.is_null() { return ERR_PARAMETER; }
+        mount_dir(*(m as *const i32), std::ptr::null(), *(m.add(8) as *const u64) as *const u8, *(m.add(16) as *const u64), *(m.add(24) as *const u32), result)
     }
     fn sceSaveDataUmount(mp: *const u8) -> i32 {
         let Some(i) = mount_point_index(mp) else { return ERR_PARAMETER };
         let mut mounts = MOUNTS.lock();
         if mounts[i].take().is_none() { return ERR_NOT_MOUNTED; }
         crate::hle::kernel::fs::unmount(cstr(mp));
+        0
+    }
+    /// Unmounts and keeps a backup copy of the (now consistent) save directory.
+    fn sceSaveDataUmountWithBackup(mp: *const u8) -> i32 {
+        let Some(i) = mount_point_index(mp) else { return ERR_PARAMETER };
+        let Some(dir) = MOUNTS.lock()[i].take() else { return ERR_NOT_MOUNTED };
+        crate::hle::kernel::fs::unmount(cstr(mp));
+        let Some(bak) = backup_dir(&dir) else { return ERR_INTERNAL };
+        match replace_tree(&dir, &bak) {
+            Ok(()) => { crate::info!("save backup written: {}", bak.display()); 0 }
+            Err(e) => { crate::error!("save backup of {} failed: {e}", dir.display()); ERR_INTERNAL }
+        }
+    }
+    /// {user, -, title*, dir*, param*, icon*}: whether a backup exists (and its parameters).
+    fn sceSaveDataCheckBackupData(c: *const u8) -> i32 {
+        if c.is_null() { return ERR_PARAMETER; }
+        let dir = *(c.add(16) as *const u64) as *const u8;
+        if dir.is_null() || !valid_dir_name(cstr(dir)) { return ERR_PARAMETER; }
+        let save = user_root(*(c as *const i32), *(c.add(8) as *const u64) as *const u8).join(cstr(dir));
+        let Some(bak) = backup_dir(&save).filter(|b| b.is_dir()) else { return ERR_NOT_FOUND };
+        let param = *(c.add(24) as *const u64) as *mut SaveParam;
+        if !param.is_null() { std::ptr::write_unaligned(param, read_save_param(&bak)); }
+        let icon = *(c.add(32) as *const u64) as *mut u64;
+        if !icon.is_null() {
+            // {buf*, bufSize, dataSize}
+            let (buf, cap) = (*icon as *mut u8, *icon.add(1) as usize);
+            let data = std::fs::read(bak.join("sce_sys").join("icon0.png")).unwrap_or_default();
+            let n = data.len().min(cap);
+            if !buf.is_null() { std::ptr::copy_nonoverlapping(data.as_ptr(), buf, n); }
+            *icon.add(2) = n as u64;
+        }
+        0
+    }
+    /// {user, -, title*, dir*, fingerprint*}: replaces the save with its backup.
+    fn sceSaveDataRestoreBackupData(c: *const u8) -> i32 {
+        if c.is_null() { return ERR_PARAMETER; }
+        let dir = *(c.add(16) as *const u64) as *const u8;
+        if dir.is_null() || !valid_dir_name(cstr(dir)) { return ERR_PARAMETER; }
+        let save = user_root(*(c as *const i32), *(c.add(8) as *const u64) as *const u8).join(cstr(dir));
+        if MOUNTS.lock().iter().flatten().any(|m| *m == save) { return 0x809F_0002u32 as i32; } // busy
+        let Some(bak) = backup_dir(&save).filter(|b| b.is_dir()) else { return ERR_NOT_FOUND };
+        match replace_tree(&bak, &save) {
+            Ok(()) => { crate::info!("save restored from backup: {}", save.display()); 0 }
+            Err(e) => { crate::error!("restoring {} failed: {e}", save.display()); ERR_INTERNAL }
+        }
+    }
+    /// {blocks, freeBlocks}: a fixed-size quota with the used space subtracted.
+    fn sceSaveDataGetMountInfo(mp: *const u8, info: *mut u64) -> i32 {
+        let Some(dir) = mounted_dir(mp) else { return ERR_NOT_MOUNTED };
+        if info.is_null() { return ERR_PARAMETER; }
+        fn used(p: &std::path::Path) -> u64 {
+            std::fs::read_dir(p).map(|rd| rd.flatten().map(|e| match e.file_type() {
+                Ok(t) if t.is_dir() => used(&e.path()),
+                _ => e.metadata().map(|m| m.len().div_ceil(32768)).unwrap_or(0),
+            }).sum()).unwrap_or(0)
+        }
+        let blocks = 1 << 15; // 1 GiB of 32 KiB blocks
+        *info = blocks;
+        *info.add(1) = blocks.saturating_sub(used(&dir));
         0
     }
     fn sceSaveDataDirNameSearch(cond: *const u8, result: *mut u8) -> i32 {
@@ -157,7 +267,8 @@ sysv! {
         let mut names: Vec<String> = std::fs::read_dir(&root)
             .map(|rd| rd.flatten().filter(|e| e.path().is_dir()).map(|e| e.file_name().to_string_lossy().into_owned()).collect())
             .unwrap_or_default();
-        names.retain(|n| n != "sdmemory");
+        // (Not the save-data memory file, backups or staging copies.)
+        names.retain(|n| n != "sdmemory" && valid_dir_name(n));
         if !pat.is_empty() {
             let prefix = pat.trim_end_matches('%').to_string();
             let wildcard = pat.ends_with('%');
@@ -258,6 +369,7 @@ pub fn register(r: &mut Registry) {
     reg!(r, "libSceSaveData", [
         sceSaveDataMount, sceSaveDataUmount, sceSaveDataDirNameSearch, sceSaveDataSetParam, sceSaveDataSaveIcon,
         sceSaveDataDelete, sceSaveDataSetupSaveDataMemory, sceSaveDataGetSaveDataMemory, sceSaveDataSetSaveDataMemory,
-        sceSaveDataInitialize, sceSaveDataInitialize3, sceSaveDataTerminate,
+        sceSaveDataInitialize, sceSaveDataInitialize3, sceSaveDataTerminate, sceSaveDataMount2,
+        sceSaveDataUmountWithBackup, sceSaveDataCheckBackupData, sceSaveDataRestoreBackupData, sceSaveDataGetMountInfo,
     ]);
 }

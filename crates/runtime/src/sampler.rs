@@ -1,17 +1,17 @@
-//! Sampling profiler for one host thread (BB_SAMPLE=<thread name>, e.g.
+//! Sampling profiler for one host thread (SOTC_SAMPLE=<thread name>, e.g.
 //! `GPU-gfx`). About every millisecond the thread is suspended, its
 //! instruction pointer and callers (x64 unwind data of any module) are
 //! recorded, and it is resumed. Every 10 s the functions with the most
 //! samples (self and inclusive) are logged, symbolized from sotc.pdb (and
 //! exports elsewhere), plus time outside sotc (heap, driver, system calls)
-//! by the sotc function that called out. BB_SAMPLE_TOP=<n> lengthens the
-//! inclusive list (40); BB_SAMPLE_FOCUS=<name part>[,...] adds, for each
+//! by the sotc function that called out. SOTC_SAMPLE_TOP=<n> lengthens the
+//! inclusive list (40); SOTC_SAMPLE_FOCUS=<name part>[,...] adds, for each
 //! function whose name contains one, the callees its samples spent time in.
-//! BB_SAMPLE_LINES=<name part>[,...] adds, for each such function, its
+//! SOTC_SAMPLE_LINES=<name part>[,...] adds, for each such function, its
 //! samples by source line (self time, and time in callees at the line of the
 //! call; lines of inlined code are the inlined function's).
 //! Spikes: the last seconds of samples are kept; `spike(t0, t1, label)`
-//! (the GPU thread calls it for submissions over BB_SAMPLE_SPIKE_MS, default
+//! (the GPU thread calls it for submissions over SOTC_SAMPLE_SPIKE_MS, default
 //! 25) logs the functions sampled in that window alone.
 
 use std::collections::{HashMap, HashSet};
@@ -37,13 +37,13 @@ const KEEP: usize = 4096;
 /// Whether the sampler runs (spike reports are worth requesting).
 pub fn active() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("BB_SAMPLE").is_some())
+    *ON.get_or_init(|| std::env::var_os("SOTC_SAMPLE").is_some())
 }
 
-/// Spike threshold for callers (BB_SAMPLE_SPIKE_MS, default 25 ms).
+/// Spike threshold for callers (SOTC_SAMPLE_SPIKE_MS, default 25 ms).
 pub fn spike_threshold() -> std::time::Duration {
     static T: std::sync::OnceLock<std::time::Duration> = std::sync::OnceLock::new();
-    *T.get_or_init(|| std::time::Duration::from_secs_f64(std::env::var("BB_SAMPLE_SPIKE_MS").ok().and_then(|v| v.parse::<f64>().ok()).unwrap_or(25.0) / 1000.0))
+    *T.get_or_init(|| std::time::Duration::from_secs_f64(std::env::var("SOTC_SAMPLE_SPIKE_MS").ok().and_then(|v| v.parse::<f64>().ok()).unwrap_or(25.0) / 1000.0))
 }
 
 /// Requests a report of the samples taken in [t0, t1] (the sampled thread's
@@ -58,9 +58,9 @@ pub fn spike(t0: std::time::Instant, t1: std::time::Instant, label: String) {
 }
 
 /// Called by threads when they name themselves: starts sampling the thread
-/// BB_SAMPLE names.
+/// SOTC_SAMPLE names.
 pub fn register_current_thread(name: &str) {
-    let Ok(want) = std::env::var("BB_SAMPLE") else { return };
+    let Ok(want) = std::env::var("SOTC_SAMPLE") else { return };
     if want != name {
         return;
     }
@@ -88,12 +88,12 @@ fn run(h: HANDLE, name: String) {
     let mut incl: HashMap<u64, u64> = HashMap::new();
     // Samples outside sotc: (leaf, first sotc caller).
     let mut outside: HashMap<(u64, u64), u64> = HashMap::new();
-    // (caller frame, callee frame) pairs, once per sample (BB_SAMPLE_FOCUS).
-    let focus = std::env::var("BB_SAMPLE_FOCUS").is_ok();
+    // (caller frame, callee frame) pairs, once per sample (SOTC_SAMPLE_FOCUS).
+    let focus = std::env::var("SOTC_SAMPLE_FOCUS").is_ok();
     let mut edges: HashMap<(u64, u64), u64> = HashMap::new();
     // Samples per code address (callers: the call instruction), once per
-    // sample (BB_SAMPLE_LINES).
-    let lines = std::env::var("BB_SAMPLE_LINES").is_ok();
+    // sample (SOTC_SAMPLE_LINES).
+    let lines = std::env::var("SOTC_SAMPLE_LINES").is_ok();
     let mut at: HashMap<u64, u64> = HashMap::new();
     let mut n = 0u64;
     let mut last = std::time::Instant::now();
@@ -267,9 +267,9 @@ fn report_spike(thread: &str, t0: std::time::Instant, t1: std::time::Instant, la
     );
 }
 
-/// BB_SAMPLE_FOCUS: per focused function, the callees its samples were in.
+/// SOTC_SAMPLE_FOCUS: per focused function, the callees its samples were in.
 fn report_focus(thread: &str, n: u64, edges: &HashMap<(u64, u64), u64>, cache: &mut HashMap<u64, String>) {
-    let Ok(want) = std::env::var("BB_SAMPLE_FOCUS") else { return };
+    let Ok(want) = std::env::var("SOTC_SAMPLE_FOCUS") else { return };
     let mut by: HashMap<(String, String), u64> = HashMap::new();
     for (&(caller, callee), &c) in edges {
         let (a, b) = (symbol(caller, cache), symbol(callee, cache));
@@ -287,9 +287,9 @@ fn report_focus(thread: &str, n: u64, edges: &HashMap<(u64, u64), u64>, cache: &
     }
 }
 
-/// BB_SAMPLE_LINES: per matching function, its samples by source line.
+/// SOTC_SAMPLE_LINES: per matching function, its samples by source line.
 fn report_lines(thread: &str, n: u64, at: &HashMap<u64, u64>, cache: &mut HashMap<u64, String>) {
-    let Ok(want) = std::env::var("BB_SAMPLE_LINES") else { return };
+    let Ok(want) = std::env::var("SOTC_SAMPLE_LINES") else { return };
     for part in want.split([',', ';']).map(str::trim).filter(|p| !p.is_empty()) {
         let mut by: HashMap<String, u64> = HashMap::new();
         let mut total = 0u64;
@@ -374,7 +374,7 @@ fn report(thread: &str, n: u64, leaf: &HashMap<u64, u64>, incl: &HashMap<u64, u6
         crate::info!("  {:5.1}%  {}", 100.0 * *c as f64 / n as f64, f.chars().take(150).collect::<String>());
     }
     crate::info!("sampler '{thread}': inclusive time:");
-    let top = std::env::var("BB_SAMPLE_TOP").ok().and_then(|v| v.parse().ok()).unwrap_or(40);
+    let top = std::env::var("SOTC_SAMPLE_TOP").ok().and_then(|v| v.parse().ok()).unwrap_or(40);
     for (f, c) in incl.iter().take(top) {
         crate::info!("  {:5.1}%  {}", 100.0 * *c as f64 / n as f64, f.chars().take(150).collect::<String>());
     }

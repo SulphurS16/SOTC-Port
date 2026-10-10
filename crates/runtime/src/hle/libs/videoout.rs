@@ -2,7 +2,7 @@
 //! A vblank thread executes each flip as soon as it is queued: the title's
 //! own frame limiter paces its frames and the host swapchain synchronizes
 //! with the display. (Executing them at the next 60 Hz tick of a clock
-//! unrelated to the title's limiter and to the display, `BB_FLIP=vblank`,
+//! unrelated to the title's limiter and to the display, `SOTC_FLIP=vblank`,
 //! made frames that arrived around a tick alternate between 16.7 and 50 ms
 //! at 30 fps: in a 2-minute fight, 117 frames over 45 ms against 13, and
 //! 8 ms more latency.) Vblanks tick at 60 Hz either way.
@@ -16,7 +16,11 @@ use std::time::{Duration, Instant};
 const ERR_INVALID_HANDLE: i32 = 0x8029_000Bu32 as i32;
 const ERR_INVALID_INDEX: i32 = 0x8029_0004u32 as i32;
 const ERR_FLIP_QUEUE_FULL: i32 = 0x8029_0012u32 as i32;
-const EVENT_FLIP: u64 = 0;
+/// Internal event id of flip events (sceVideoOutGetEventId maps it to 0, Flip).
+const EVENT_FLIP: u64 = 6;
+const ERR_INVALID_ADDRESS: i32 = 0x8029_0001u32 as i32;
+const ERR_INVALID_VALUE: i32 = 0x8029_0002u32 as i32;
+const ERR_INVALID_EVENT: i32 = 0x8029_0005u32 as i32;
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct BufferAttr {
@@ -33,6 +37,8 @@ pub struct BufferAttr {
 pub struct DisplayBuffer {
     pub addr: u64,
     pub attr: BufferAttr,
+    /// Attribute index (group) returned by sceVideoOutRegisterBuffers.
+    pub group: i32,
 }
 
 struct Flip {
@@ -71,16 +77,18 @@ static PORT: Mutex<Option<Port>> = Mutex::new(None);
 static FLIP_CV: Condvar = Condvar::new();
 /// Signalled when a flip is queued (wakes the vblank thread in immediate mode).
 static QUEUED_CV: Condvar = Condvar::new();
+/// Signalled at every vblank tick (sceVideoOutWaitVblank).
+static VBLANK_CV: Condvar = Condvar::new();
 
-/// Flips execute as soon as they are queued, unless `BB_FLIP=vblank` (not
-/// above 60 fps or uncapped, `BB_FPS`, which 60 Hz vblanks would cap).
+/// Flips execute as soon as they are queued, unless `SOTC_FLIP=vblank` (not
+/// above 60 fps or uncapped, `SOTC_FPS`, which 60 Hz vblanks would cap).
 fn immediate_flips() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
         let fast = crate::title_patches::target_fps().is_some_and(|n| n == 0 || n > 60);
-        let on = fast || !std::env::var("BB_FLIP").is_ok_and(|v| v == "vblank");
+        let on = fast || !std::env::var("SOTC_FLIP").is_ok_and(|v| v == "vblank");
         if !on {
-            crate::info!("BB_FLIP=vblank: flips execute at 60 Hz vblanks");
+            crate::info!("SOTC_FLIP=vblank: flips execute at 60 Hz vblanks");
         }
         on
     })
@@ -110,6 +118,7 @@ fn vblank_thread() {
             let Some(p) = g.as_mut() else { continue };
             if tick {
                 p.vblanks += 1;
+                VBLANK_CV.notify_all();
             }
             let interval = p.flip_rate as u64 + 1;
             if !p.pending.is_empty() && (immediate || p.vblanks - p.last_flip_vblank >= interval) {
@@ -145,7 +154,8 @@ fn vblank_thread() {
         }
         for (eq, _ud, arg) in fired {
             if let Some(q) = unsafe { crate::hle::kernel::equeue::from_handle(eq) } {
-                q.trigger(EVENT_FLIP, crate::hle::kernel::equeue::EVFILT_DISPLAY, Some(arg as u64), None);
+                // Hardware layout: the internal id in the low 16 bits, the flip argument above.
+                q.trigger(EVENT_FLIP, crate::hle::kernel::equeue::EVFILT_DISPLAY, Some(EVENT_FLIP | ((arg as u64) << 16)), None);
             }
         }
     }
@@ -280,7 +290,7 @@ sysv! {
             height: *attr.add(4), pitch: *attr.add(5), option: *attr.add(6),
         };
         for i in 0..num as usize {
-            p.buffers[start as usize + i] = Some(DisplayBuffer { addr: *addrs.add(i), attr: a });
+            p.buffers[start as usize + i] = Some(DisplayBuffer { addr: *addrs.add(i), attr: a, group: p.groups as i32 });
         }
         let group = p.groups;
         p.groups += 1;
@@ -312,6 +322,106 @@ sysv! {
         *i.add(3) = 0;
         0
     }
+    fn sceVideoOutDeleteFlipEvent(eq: u64, h: i32) -> i32 {
+        let mut g = PORT.lock();
+        let Some(p) = g.as_mut() else { return ERR_INVALID_HANDLE };
+        let Some(q) = crate::hle::kernel::equeue::from_handle(eq) else { return ERR_INVALID_ADDRESS };
+        q.remove(EVENT_FLIP, crate::hle::kernel::equeue::EVFILT_DISPLAY);
+        p.flip_events.retain(|&(e, _)| e != eq);
+        0
+    }
+    fn sceVideoOutGetEventId(ev: *const crate::hle::kernel::equeue::Kevent) -> i32 {
+        if ev.is_null() { return ERR_INVALID_ADDRESS; }
+        if (*ev).filter != crate::hle::kernel::equeue::EVFILT_DISPLAY { return ERR_INVALID_EVENT; }
+        match (*ev).ident {
+            6 => 0,          // flip
+            7 | 0x63 => 1,   // vblank
+            0x59 => 2,       // pre-vblank start
+            0x51 => 8,       // set mode
+            0x58 => 12,      // position
+            _ => ERR_INVALID_EVENT,
+        }
+    }
+    fn sceVideoOutGetEventData(ev: *const crate::hle::kernel::equeue::Kevent, data: *mut i64) -> i32 {
+        if ev.is_null() || data.is_null() { return ERR_INVALID_ADDRESS; }
+        if (*ev).filter != crate::hle::kernel::equeue::EVFILT_DISPLAY { return ERR_INVALID_EVENT; }
+        // Flip arguments are 48-bit signed above the 16-bit id.
+        *data = ((*ev).data as i64) >> 16;
+        0
+    }
+    fn sceVideoOutIsFlipPending(h: i32) -> i32 {
+        let g = PORT.lock();
+        let Some(p) = g.as_ref() else { return ERR_INVALID_HANDLE };
+        (p.gc_unreached as usize + p.pending.len()) as i32
+    }
+    fn sceVideoOutWaitVblank(h: i32) -> i32 {
+        let mut g = PORT.lock();
+        let Some(start) = g.as_ref().map(|p| p.vblanks) else { return ERR_INVALID_HANDLE };
+        while g.as_ref().is_some_and(|p| p.vblanks == start) {
+            VBLANK_CV.wait_for(&mut g, Duration::from_millis(50));
+        }
+        0
+    }
+    fn sceVideoOutGetDeviceCapabilityInfo_(h: i32, info: *mut u64) -> i32 {
+        if info.is_null() { return ERR_INVALID_ADDRESS; }
+        *info = 0; // no BT.2020 PQ (HDR) output: the title renders its SDR path
+        0
+    }
+    fn sceVideoOutModeSetAny_(mode: *mut u8, size: u32) {
+        if mode.is_null() { return; }
+        std::ptr::write_bytes(mode, 0xFF, size as usize);
+        *(mode as *mut u32) = size;
+    }
+    fn sceVideoOutConfigureOutputMode_(h: i32, reserved: u32, mode: *const u8, options: *const u8) -> i32 {
+        if PORT.lock().is_none() { return ERR_INVALID_HANDLE; }
+        if reserved != 0 || mode.is_null() { return ERR_INVALID_VALUE; }
+        // Mode: {u32 size; u8 encoding, range, colorimetry, depth; u64 refresh; u64 resolution}.
+        let colorimetry = *mode.add(6);
+        crate::info!("sceVideoOutConfigureOutputMode_: colorimetry {colorimetry:#x} (SDR output kept)");
+        if colorimetry != 0xFF && colorimetry != 0 { return ERR_INVALID_VALUE; }
+        0
+    }
+    fn sceVideoOutColorSettingsSetGamma_(settings: *mut f32, gamma: f32) -> i32 {
+        if settings.is_null() { return ERR_INVALID_ADDRESS; }
+        if !(0.1..=2.0).contains(&gamma) { return ERR_INVALID_VALUE; }
+        *settings = gamma;
+        0
+    }
+    fn sceVideoOutAdjustColor_(h: i32, settings: *const f32) -> i32 {
+        if settings.is_null() { return ERR_INVALID_ADDRESS; }
+        if PORT.lock().is_none() { return ERR_INVALID_HANDLE; }
+        let gamma = *settings;
+        if (gamma - 1.0).abs() > 1e-3 {
+            crate::warn!("sceVideoOutAdjustColor_: display gamma {gamma} requested; output gamma adjustment is not applied");
+        }
+        0
+    }
+    fn sceVideoOutSetWindowModeMargins(h: i32, top: i32, bottom: i32) -> i32 { 0 }
+    fn sceVideoOutSubmitChangeBufferAttribute(h: i32, group: i32, attr: *const u32) -> i32 {
+        let mut g = PORT.lock();
+        let Some(p) = g.as_mut() else { return ERR_INVALID_HANDLE };
+        if attr.is_null() { return ERR_INVALID_ADDRESS; }
+        let a = BufferAttr {
+            pixel_format: *attr, tiling: *attr.add(1), aspect: *attr.add(2), width: *attr.add(3),
+            height: *attr.add(4), pitch: *attr.add(5), option: *attr.add(6),
+        };
+        let mut n = 0;
+        for b in p.buffers.iter_mut().flatten().filter(|b| b.group == group) {
+            b.attr = a;
+            n += 1;
+        }
+        crate::info!("sceVideoOutSubmitChangeBufferAttribute(group {group}): {}x{} pitch {} format {:#x} -> {n} buffers", a.width, a.height, a.pitch, a.pixel_format);
+        if n == 0 { ERR_INVALID_VALUE } else { 0 }
+    }
+    fn sceVideoOutUnregisterBuffers(h: i32, group: i32) -> i32 {
+        let mut g = PORT.lock();
+        let Some(p) = g.as_mut() else { return ERR_INVALID_HANDLE };
+        let mut n = 0;
+        for b in p.buffers.iter_mut() {
+            if b.is_some_and(|b| b.group == group) { *b = None; n += 1; }
+        }
+        if n == 0 { ERR_INVALID_VALUE } else { 0 }
+    }
     fn sceVideoOutGetResolutionStatus(h: i32, st: *mut u32) -> i32 {
         if st.is_null() { return 0x8029_0001u32 as i32; }
         *st = 1920; *st.add(1) = 1080; *st.add(2) = 1920; *st.add(3) = 1080;
@@ -325,7 +435,10 @@ pub fn register(r: &mut Registry) {
     reg!(r, "libSceVideoOut", [
         sceVideoOutOpen, sceVideoOutClose, sceVideoOutSetFlipRate, sceVideoOutAddFlipEvent,
         sceVideoOutSetBufferAttribute, sceVideoOutRegisterBuffers, sceVideoOutSubmitFlip, sceVideoOutGetFlipStatus,
-        sceVideoOutGetResolutionStatus,
+        sceVideoOutGetResolutionStatus, sceVideoOutDeleteFlipEvent, sceVideoOutGetEventId, sceVideoOutGetEventData,
+        sceVideoOutIsFlipPending, sceVideoOutWaitVblank, sceVideoOutGetDeviceCapabilityInfo_, sceVideoOutModeSetAny_,
+        sceVideoOutConfigureOutputMode_, sceVideoOutColorSettingsSetGamma_, sceVideoOutAdjustColor_,
+        sceVideoOutSetWindowModeMargins, sceVideoOutSubmitChangeBufferAttribute, sceVideoOutUnregisterBuffers,
     ]);
 }
 
@@ -368,7 +481,7 @@ fn present_buffer(b: &DisplayBuffer) -> Option<(Duration, Duration, Option<crate
     Some((lock_wait, t1.elapsed(), prof))
 }
 
-/// BB_SCREENSHOT=n1,n2,... writes the displayed image of those flips as PNG.
+/// SOTC_SCREENSHOT=n1,n2,... writes the displayed image of those flips as PNG.
 /// Screenshot requested through the control channel (file name stem).
 pub static SHOT_REQUEST: Mutex<Option<String>> = Mutex::new(None);
 /// Screenshot of the image a given GPU frame displays (`traceshot`): frame
@@ -390,7 +503,7 @@ fn maybe_screenshot(b: &DisplayBuffer, flip: u64, frame: u64) {
         }
     }
     .or_else(|| SHOT_REQUEST.lock().take());
-    let listed = std::env::var("BB_SCREENSHOT").is_ok_and(|list| list.split(',').any(|s| s.trim().parse::<u64>().ok() == Some(flip)));
+    let listed = std::env::var("SOTC_SCREENSHOT").is_ok_and(|list| list.split(',').any(|s| s.trim().parse::<u64>().ok() == Some(flip)));
     if requested.is_none() && !listed {
         return;
     }
