@@ -113,6 +113,79 @@ pub fn dump_threads(why: &str) {
     crate::gpu::dump_state();
 }
 
+/// Gives the calling host thread above-normal priority: the command
+/// processors, the renderer and its completion thread are the frame's
+/// critical path, while the title's job workers poll their queue lock on
+/// every core they get.
+pub fn raise_priority() {
+    use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL};
+    unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL) };
+}
+
+/// Samples where every guest thread is for `ms` milliseconds (about once a
+/// millisecond, on a thread of its own) and logs each thread's hottest
+/// locations: guest code by module offset (64-byte buckets), otherwise the
+/// HLE call it is in. No lock is taken while a thread is suspended.
+pub fn sample_threads(ms: u64) {
+    let _ = std::thread::Builder::new().name("sampler".into()).spawn(move || {
+        use windows_sys::Win32::System::Diagnostics::Debug::{CONTEXT, GetThreadContext};
+        use windows_sys::Win32::System::Threading::{OpenThread, ResumeThread, SuspendThread, THREAD_GET_CONTEXT, THREAD_QUERY_INFORMATION, THREAD_SUSPEND_RESUME};
+        #[repr(C, align(16))]
+        struct Ctx(CONTEXT);
+        const CONTEXT_CONTROL_AMD64: u32 = 0x0010_0001;
+        let threads: Vec<(String, u64, &'static GuestThread)> = THREADS.lock().iter().map(|t| (t.name(), t.host_tid.load(Ordering::Relaxed), *t)).filter(|(_, tid, _)| *tid != 0).collect();
+        let handles: Vec<_> = threads.iter().map(|(_, tid, _)| unsafe { OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION, 0, *tid as u32) }).collect();
+        let mut samples: Vec<Vec<(u64, u64)>> = vec![Vec::new(); threads.len()];
+        let end = std::time::Instant::now() + std::time::Duration::from_millis(ms);
+        while std::time::Instant::now() < end {
+            for (k, &h) in handles.iter().enumerate() {
+                if h.is_null() {
+                    continue;
+                }
+                let mut c: Ctx = unsafe { std::mem::zeroed() };
+                c.0.ContextFlags = CONTEXT_CONTROL_AMD64;
+                unsafe {
+                    if SuspendThread(h) == u32::MAX {
+                        continue;
+                    }
+                    let ok = GetThreadContext(h, &mut c.0) != 0;
+                    let call = threads[k].2.hle_call.load(Ordering::Relaxed);
+                    ResumeThread(h);
+                    if ok {
+                        samples[k].push((c.0.Rip, call));
+                    }
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        for h in handles {
+            if !h.is_null() {
+                unsafe { windows_sys::Win32::Foundation::CloseHandle(h) };
+            }
+        }
+        let mut s = format!("thread samples over {ms} ms:");
+        for (k, (name, _, _)) in threads.iter().enumerate() {
+            let n = samples[k].len().max(1);
+            let mut hist: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+            for &(rip, call) in &samples[k] {
+                let what = if crate::mem::is_guest(rip, 1) {
+                    crate::loader::describe_addr(rip & !0x3F)
+                } else if call != 0 {
+                    format!("HLE {}", unsafe { *(call as *const &'static str) })
+                } else {
+                    "host".to_string()
+                };
+                *hist.entry(what).or_default() += 1;
+            }
+            let mut v: Vec<(String, usize)> = hist.into_iter().collect();
+            v.sort_by(|a, b| b.1.cmp(&a.1));
+            let top: Vec<String> = v.iter().take(6).map(|(w, c)| format!("{w} {}%", c * 100 / n)).collect();
+            s.push_str(&format!("\n  {name:<32} {}", top.join(", ")));
+        }
+        crate::info!("{s}");
+    });
+}
+
 impl GuestThread {
     pub fn handle(&'static self) -> u64 {
         self as *const _ as u64

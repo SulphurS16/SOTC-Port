@@ -263,6 +263,11 @@ fn poll_control(path: &Path, offset: &mut u64) {
                 thread::dump_threads("control");
                 Ok(())
             }
+            "sample" => {
+                let ms = parts.next().and_then(|v| v.parse().ok()).unwrap_or(3000);
+                thread::sample_threads(ms);
+                Ok(())
+            }
             "tune" => {
                 let name = parts.next().unwrap_or("");
                 tune::set(name, parts.next().unwrap_or(""))

@@ -49,13 +49,26 @@ unsafe fn deadline_abs(ts: *const i64) -> Option<Instant> {
 // ---------------------------------------------------------------------------
 // Mutex
 
+/// Guest mutex: an atomic owner word (lock-free when uncontended), a short
+/// spin before parking (the engine's job workers take one queue lock in
+/// tight loops: parking on every contended acquisition made them spend most
+/// of their time in kernel sleeps and wake-ups), then a condition variable.
 pub struct GMutex {
     magic: u64,
     kind: i32,
     name: String,
-    state: Mutex<(u64, u32)>, // (owner thread id, recursion count)
+    /// Owner thread id (0: free).
+    owner: AtomicU64,
+    /// Recursion count (changed by the owner only).
+    count: std::sync::atomic::AtomicU32,
+    /// Threads parked (or about to park) on `cv`.
+    waiters: std::sync::atomic::AtomicU32,
+    park: Mutex<()>,
     cv: Condvar,
 }
+
+/// Spins (pause instructions) before a contended lock parks.
+const MUTEX_SPINS: u32 = 4000;
 
 #[repr(C)]
 struct MutexAttr {
@@ -66,16 +79,70 @@ struct MutexAttr {
 
 impl GMutex {
     fn new(kind: i32, name: &str) -> &'static GMutex {
-        Box::leak(Box::new(GMutex { magic: MUTEX_MAGIC, kind, name: name.to_string(), state: Mutex::new((0, 0)), cv: Condvar::new() }))
+        Box::leak(Box::new(GMutex {
+            magic: MUTEX_MAGIC,
+            kind,
+            name: name.to_string(),
+            owner: AtomicU64::new(0),
+            count: std::sync::atomic::AtomicU32::new(0),
+            waiters: std::sync::atomic::AtomicU32::new(0),
+            park: Mutex::new(()),
+            cv: Condvar::new(),
+        }))
+    }
+
+    fn try_take(&self, me: u64) -> bool {
+        self.owner.compare_exchange(0, me, Ordering::SeqCst, Ordering::Relaxed).is_ok()
+    }
+
+    /// Acquires for `me` (not already the owner); false on timeout.
+    fn acquire(&self, me: u64, deadline: Option<Instant>) -> bool {
+        loop {
+            for _ in 0..MUTEX_SPINS {
+                if self.owner.load(Ordering::Relaxed) == 0 && self.try_take(me) {
+                    return true;
+                }
+                std::hint::spin_loop();
+            }
+            // Park until the owner releases (its unlock sees the waiter
+            // count, or this check sees the release: both are SeqCst).
+            self.waiters.fetch_add(1, Ordering::SeqCst);
+            let mut g = self.park.lock();
+            while self.owner.load(Ordering::SeqCst) != 0 {
+                match deadline {
+                    Some(d) => {
+                        if self.cv.wait_until(&mut g, d).timed_out() && self.owner.load(Ordering::SeqCst) != 0 {
+                            drop(g);
+                            self.waiters.fetch_sub(1, Ordering::SeqCst);
+                            return false;
+                        }
+                    }
+                    None => self.cv.wait(&mut g),
+                }
+            }
+            drop(g);
+            self.waiters.fetch_sub(1, Ordering::SeqCst);
+            if self.try_take(me) {
+                return true;
+            }
+        }
+    }
+
+    /// Releases ownership and wakes a parked waiter.
+    fn release(&self) {
+        self.owner.store(0, Ordering::SeqCst);
+        if self.waiters.load(Ordering::SeqCst) != 0 {
+            let _g = self.park.lock();
+            self.cv.notify_one();
+        }
     }
 
     pub fn lock(&self, deadline: Option<Instant>, try_only: bool) -> i32 {
         let me = tid();
-        let mut s = self.state.lock();
-        if s.0 == me {
+        if self.owner.load(Ordering::Relaxed) == me {
             return match self.kind {
                 MUTEX_RECURSIVE => {
-                    s.1 += 1;
+                    self.count.fetch_add(1, Ordering::Relaxed);
                     0
                 }
                 MUTEX_ERRORCHECK => EDEADLK,
@@ -89,59 +156,49 @@ impl GMutex {
                 }
             };
         }
-        while s.0 != 0 {
-            if try_only {
-                return EBUSY;
-            }
-            match deadline {
-                Some(d) => {
-                    if self.cv.wait_until(&mut s, d).timed_out() && s.0 != 0 {
-                        return ETIMEDOUT;
-                    }
-                }
-                None => self.cv.wait(&mut s),
-            }
+        if self.try_take(me) {
+            self.count.store(1, Ordering::Relaxed);
+            return 0;
         }
-        *s = (me, 1);
+        if try_only {
+            return EBUSY;
+        }
+        if !self.acquire(me, deadline) {
+            return ETIMEDOUT;
+        }
+        self.count.store(1, Ordering::Relaxed);
         0
     }
 
     pub fn unlock(&self) -> i32 {
         let me = tid();
-        let mut s = self.state.lock();
-        if s.0 != me {
+        if self.owner.load(Ordering::Relaxed) != me {
             return EPERM;
         }
-        s.1 -= 1;
-        if s.1 == 0 {
-            s.0 = 0;
-            drop(s);
-            self.cv.notify_one();
+        if self.count.fetch_sub(1, Ordering::Relaxed) > 1 {
+            return 0;
         }
+        self.release();
         0
     }
 
     /// Fully releases the mutex (for condvar waits); returns the recursion count.
     fn release_all(&self) -> Result<u32, i32> {
         let me = tid();
-        let mut s = self.state.lock();
-        if s.0 != me {
+        if self.owner.load(Ordering::Relaxed) != me {
             return Err(EPERM);
         }
-        let n = s.1;
-        *s = (0, 0);
-        drop(s);
-        self.cv.notify_one();
+        let n = self.count.swap(0, Ordering::Relaxed);
+        self.release();
         Ok(n)
     }
 
     fn reacquire(&self, count: u32) {
         let me = tid();
-        let mut s = self.state.lock();
-        while s.0 != 0 {
-            self.cv.wait(&mut s);
+        if !self.try_take(me) {
+            self.acquire(me, None);
         }
-        *s = (me, count);
+        self.count.store(count, Ordering::Relaxed);
     }
 }
 

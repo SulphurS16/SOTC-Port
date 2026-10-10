@@ -380,6 +380,7 @@ pub fn submit(mut s: Submission) {
 
 fn gfx_thread() {
     crate::log::set_thread_name("GPU-gfx");
+    crate::thread::raise_priority();
     let q = gfx_queue();
     let mut cp = CommandProcessor::new("gfx");
     cp.trace = crate::log::enabled(crate::log::Level::Trace);
@@ -590,6 +591,7 @@ pub fn ding_dong(vq: u32, next_dw: u32) {
 
 fn compute_thread(cq: &'static ComputeQueue, name: String, vq: usize) {
     crate::log::set_thread_name(&name);
+    crate::thread::raise_priority();
     let mut cp = CommandProcessor::new(&name);
     cp.queue = vq;
     let mut hooks = render::VkHooks { fallback: NullRenderer { logged: 0, gfx: false } };
@@ -820,6 +822,18 @@ fn perf_log(prev: &mut Option<PerfSnap>) {
             let total: u64 = ups.iter().map(|&((_, s, _), n)| s * n).sum();
             let top: Vec<String> = ups.iter().take(8).map(|&((b, s, w), n)| format!("{n} x {b:#x}+{s:#x}{}", if w { " (written)" } else { "" })).collect();
             crate::info!("buffer uploads/s: {} MiB in {} bindings; largest: {}", total >> 20, ups.iter().map(|u| u.1).sum::<u64>(), top.join(", "));
+        }
+        // Per command-processor queue: renderer lock wait / hold, WAIT_REG_MEM (ms).
+        static LAST_Q: Mutex<Option<[[u64; 3]; 64]>> = Mutex::new(None);
+        let now_q: [[u64; 3]; 64] = std::array::from_fn(|q| [render::QUEUE_LOCK_WAIT_NS[q].load(Ordering::Relaxed), render::QUEUE_LOCK_HOLD_NS[q].load(Ordering::Relaxed), render::QUEUE_WAIT_REG_NS[q].load(Ordering::Relaxed)]);
+        if let Some(prev_q) = LAST_Q.lock().replace(now_q) {
+            let qs: Vec<String> = (0..64)
+                .filter_map(|q| {
+                    let d: [u64; 3] = std::array::from_fn(|k| (now_q[q][k] - prev_q[q][k]) / 1_000_000);
+                    (d.iter().any(|&v| v > 0)).then(|| format!("{} lock wait {} hold {} wait-reg {}", if q == 0 { "gfx".to_string() } else { format!("q{q}") }, d[0], d[1], d[2]))
+                })
+                .collect();
+            crate::info!("queues/s (ms): {}", qs.join("; "));
         }
         let mut fills: Vec<((u64, u64, &'static str), (u64, u64))> = render::VCACHE_FILL_SITES.lock().take().map(|m| m.into_iter().collect()).unwrap_or_default();
         if !fills.is_empty() {

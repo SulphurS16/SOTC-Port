@@ -635,6 +635,7 @@ fn push_completion(mut c: Completion) {
 /// end-of-pipe actions in order.
 fn completion_thread() {
     crate::log::set_thread_name("GPU-complete");
+    crate::thread::raise_priority();
     let mut last_done = std::time::Instant::now();
     loop {
         let c = {
@@ -5353,7 +5354,10 @@ impl Renderer {
         // writes): those wait for their arguments as before.
         if let Some(a) = indirect {
             let start = (cp.regs.sh(0x2E04), cp.regs.sh(0x2E05), cp.regs.sh(0x2E06));
-            if cs.scatter.is_some() || cs.utility.is_some() || start != (0, 0, 0) || a % 4 != 0 || self.writebacks.iter().any(|w| w.base < a + 12 && a < w.base + w.size) || cpu_writeback_in_flight(a, 12) {
+            // (Without the import the arguments come from the device copy of
+            // the pending write: `indirect_args`.)
+            let pending = ctx().ext_host.is_some() && (self.writebacks.iter().any(|w| w.base < a + 12 && a < w.base + w.size) || cpu_writeback_in_flight(a, 12));
+            if cs.scatter.is_some() || cs.utility.is_some() || start != (0, 0, 0) || a % 4 != 0 || pending {
                 return Ok(false);
             }
         }
@@ -5980,6 +5984,10 @@ impl Renderer {
         let oldest = (self.last_seq + 2).saturating_sub(SLOTS as u64);
         let live = |b: vk::Buffer| b == self.dring.buffer || self.vcache.as_ref().is_some_and(|vc| vc.windows.values().any(|w| w.buf == b));
         for c in COMPLETIONS.lock().iter().rev() {
+            // (CPU-performed end-of-pipe writes of it in flight: no device copy.)
+            if c.actions.iter().any(|a| a.overlaps(addr, len)) {
+                return None;
+            }
             if let Some(&(b, buf, off, n)) = c.dev_writes.iter().rev().find(|&&(b, _, _, n)| overlaps(b, n)) {
                 return (c.seq >= oldest && c.fence != vk::Fence::null() && covers(b, n) && live(buf)).then(|| (buf, off + (addr - b)));
             }
@@ -7078,9 +7086,52 @@ pub struct VkHooks {
     pub fallback: super::NullRenderer,
 }
 
+/// Per command-processor queue (0: graphics, else the compute queue's
+/// virtual index): nanoseconds spent waiting for the renderer lock and
+/// holding it, and in WAIT_REG_MEM (SOTC_PERF report).
+pub static QUEUE_LOCK_WAIT_NS: [std::sync::atomic::AtomicU64; 64] = [const { std::sync::atomic::AtomicU64::new(0) }; 64];
+pub static QUEUE_LOCK_HOLD_NS: [std::sync::atomic::AtomicU64; 64] = [const { std::sync::atomic::AtomicU64::new(0) }; 64];
+pub static QUEUE_WAIT_REG_NS: [std::sync::atomic::AtomicU64; 64] = [const { std::sync::atomic::AtomicU64::new(0) }; 64];
+
+/// The renderer lock taken for queue `q`, timed (see `QUEUE_LOCK_WAIT_NS`).
+struct TimedRenderer {
+    g: parking_lot::MutexGuard<'static, Option<Renderer>>,
+    q: usize,
+    since: std::time::Instant,
+}
+
+impl TimedRenderer {
+    fn lock(q: usize) -> TimedRenderer {
+        let t0 = std::time::Instant::now();
+        let g = RENDERER.lock();
+        let since = std::time::Instant::now();
+        QUEUE_LOCK_WAIT_NS[q & 63].fetch_add((since - t0).as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+        TimedRenderer { g, q, since }
+    }
+}
+
+impl Drop for TimedRenderer {
+    fn drop(&mut self) {
+        QUEUE_LOCK_HOLD_NS[self.q & 63].fetch_add(self.since.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+impl std::ops::Deref for TimedRenderer {
+    type Target = Option<Renderer>;
+    fn deref(&self) -> &Option<Renderer> {
+        &self.g
+    }
+}
+
+impl std::ops::DerefMut for TimedRenderer {
+    fn deref_mut(&mut self) -> &mut Option<Renderer> {
+        &mut self.g
+    }
+}
+
 impl Hooks for VkHooks {
     fn draw(&mut self, cp: &CommandProcessor, kind: &'static str, count: u32, index_addr: u64) {
-        let mut g = RENDERER.lock();
+        let mut g = TimedRenderer::lock(cp.queue);
         let Some(r) = g.as_mut() else { return self.fallback.draw(cp, kind, count, index_addr) };
         if let Err(e) = r.draw_inner(cp, kind, count, index_addr) {
             r.skipped += 1;
@@ -7089,7 +7140,7 @@ impl Hooks for VkHooks {
         r.maybe_submit();
     }
     fn dispatch(&mut self, cp: &CommandProcessor, x: u32, y: u32, z: u32) {
-        let mut g = RENDERER.lock();
+        let mut g = TimedRenderer::lock(cp.queue);
         let Some(r) = g.as_mut() else { return self.fallback.dispatch(cp, x, y, z) };
         if let Err(e) = r.dispatch_inner(cp, x, y, z, None) {
             r.skipped += 1;
@@ -7101,7 +7152,7 @@ impl Hooks for VkHooks {
         if crate::tune::get(crate::tune::GPU_INDIRECT) == 0 {
             return false;
         }
-        let mut g = RENDERER.lock();
+        let mut g = TimedRenderer::lock(cp.queue);
         let Some(r) = g.as_mut() else { return false };
         let done = match r.dispatch_inner(cp, 0, 0, 0, Some(addr)) {
             Ok(done) => done,
@@ -7129,8 +7180,8 @@ impl Hooks for VkHooks {
             r.new_epoch(EpochKind::Both);
         }
     }
-    fn sync_range(&mut self, _cp: &CommandProcessor, addr: u64, len: u64) {
-        if let Some(r) = RENDERER.lock().as_mut() {
+    fn sync_range(&mut self, cp: &CommandProcessor, addr: u64, len: u64) {
+        if let Some(r) = TimedRenderer::lock(cp.queue).as_mut() {
             if r.pending_write_overlaps(addr, len) {
                 r.flushes[1] += 1;
                 r.submit_batch(Vec::new());
@@ -7171,7 +7222,7 @@ impl Hooks for VkHooks {
         }
     }
     fn commit(&mut self, cp: &CommandProcessor, actions: Vec<super::cp::EopAction>) {
-        let mut g = RENDERER.lock();
+        let mut g = TimedRenderer::lock(cp.queue);
         match g.as_mut() {
             Some(r) => {
                 r.submit_batch(actions);

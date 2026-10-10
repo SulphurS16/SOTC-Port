@@ -1141,6 +1141,14 @@ impl CommandProcessor {
                 _ => true,
             }
         };
+        // (Time not met at once: per queue, SOTC_PERF.)
+        struct Timed(usize, Instant);
+        impl Drop for Timed {
+            fn drop(&mut self) {
+                super::render::QUEUE_WAIT_REG_NS[self.0 & 63].fetch_add(self.1.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+        let _timed = (!test(unsafe { rd(addr) })).then(|| Timed(self.queue, Instant::now()));
         if !test(unsafe { rd(addr) }) {
             static VIRTUAL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
             let virtual_waits = *VIRTUAL.get_or_init(|| std::env::var("SOTC_VIRTUAL_WAITS").map(|v| v != "0").unwrap_or(true));
@@ -1181,12 +1189,21 @@ impl CommandProcessor {
         let start = Instant::now();
         let mut warned = false;
         let mut spins = 0u32;
+        static VIRTUAL_POLL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let virtual_waits = *VIRTUAL_POLL.get_or_init(|| std::env::var("SOTC_VIRTUAL_WAITS").map(|v| v != "0").unwrap_or(true));
         while !test(unsafe { rd(addr) }) {
             spins += 1;
             if spins < 64 {
                 std::hint::spin_loop();
             } else {
                 std::thread::sleep(Duration::from_micros(100));
+                // Another queue may meanwhile have recorded the end-of-pipe
+                // write that satisfies the wait: met in GPU order from then
+                // on (as above), without waiting for that work to execute.
+                if virtual_waits && super::render::pending_label_value(addr).is_some_and(|v| test(v)) {
+                    self.stats.virtual_waits += 1;
+                    return;
+                }
             }
             if !warned && start.elapsed() > Duration::from_millis(250) {
                 warned = true;
