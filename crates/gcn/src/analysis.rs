@@ -456,7 +456,10 @@ pub fn analyze(code: &[Inst], user_sgprs: u16, code_base: u64) -> Plan {
         }
     }
     for (i, r) in plan.resources.iter().enumerate() {
-        if r.dwords.iter().any(|p| matches!(p, Prov::Unknown)) {
+        // (Sampled images and samplers loaded at run time get stand-ins when
+        // the shader is prepared; anything else cannot be bound.)
+        let stand_in = matches!(r.kind, ResKind::Image | ResKind::Sampler) && !r.written;
+        if !stand_in && r.dwords.iter().any(|p| matches!(p, Prov::Unknown) || p.dynamic()) {
             plan.errors.push(format!("resource {i} ({:?}) has unresolvable descriptor dwords {:?}", r.kind, r.dwords));
         }
     }
@@ -522,7 +525,16 @@ fn step(st: &mut State, ins: &Inst, code_base: u64, plan: &mut Plan) {
         Enc::Vop2 if ins.op != 1 => st.vset(ins.vdst(), Prov::Unknown),
         Enc::Vop3 if ins.op >= 0x100 && !matches!(ins.op, 0x101 | 0x182) => {
             st.vset(ins.vdst(), Prov::Unknown);
-            st.vset(ins.vdst() + 1, Prov::Unknown);
+            // 64-bit results (f64 arithmetic, 64-bit shifts, v_mad_u64_u32,
+            // the SAD ops; VOP1 f64 ops in VOP3 form) write a pair or more.
+            let wide = match ins.op {
+                0x14C | 0x15F..=0x168 | 0x16E | 0x170 | 0x172..=0x177 => 2,
+                o if o >= 0x180 && matches!(o - 0x180, 4 | 16 | 22..=26 | 37..=41 | 47 | 48 | 61..=63) => 2,
+                _ => 1,
+            };
+            for k in 1..(if ins.op == 0x175 { 4 } else { wide }) {
+                st.vset(ins.vdst() + k, Prov::Unknown);
+            }
         }
         Enc::Vintrp => st.vset(ins.vdst(), Prov::Unknown),
         // Loads (and atomics returning data) write at most 4 dwords, +1 for
@@ -917,6 +929,7 @@ mod tests {
         let code3 = [
             0xC092_0100, // s_load_dwordx4 s[36:39], s[0:1], 0x0
             0x7E0A_0227, // v_mov_b32 v5, s39
+            0xD282_0004, 0x040E_0501, // v_mad_f32 v4, v1, v2, v3 (writes v4 only)
             0x4A04_0426, // v_add_i32 v2, s38, v2
             0x5008_0A80, // v_addc_u32 v4, 0, v5
             0x4A02_0226, // v_add_i32 v1, s38, v1
@@ -929,7 +942,7 @@ mod tests {
         let p3 = crate::decode_program(&code3).unwrap();
         let plan3 = analyze(&p3, 2, 0);
         assert!(plan3.errors.is_empty(), "{:?}", plan3.errors);
-        assert_eq!(plan3.inst_dyn.get(&p3[8].pc), Some(&0));
+        assert_eq!(plan3.inst_dyn.get(&p3[9].pc), Some(&0));
         assert_eq!(plan3.values, vec![Prov::Mem(Ptr::User(0), 8)]);
         // A constant added to the pointer instead of the run-time value: not
         // a pointer pattern (0x50 + v1 is just an offset).

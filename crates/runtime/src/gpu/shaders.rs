@@ -173,6 +173,19 @@ fn eval_ptr_m<'a>(p: &'a Ptr, user: &[u32], memo: &mut PtrMemo<'a>) -> Option<u6
     v
 }
 
+/// Descriptor of a 1x1 opaque white RGBA8 texture in runtime-owned guest
+/// memory (linear), standing in for image descriptors shaders load at run
+/// time (see `prepare_tess`).
+fn placeholder_tsharp() -> [u32; 8] {
+    static T: std::sync::OnceLock<[u32; 8]> = std::sync::OnceLock::new();
+    *T.get_or_init(|| {
+        let a = crate::mem::arena_alloc(4096, 256);
+        super::resources::copy_to_guest(&[0xFF; 4096], a);
+        // DATA_FORMAT 8_8_8_8 UNORM; DST_SEL xyzw, TILING_INDEX 8 (linear), TYPE 2D.
+        [(a >> 8) as u32, ((a >> 40) & 0xFF) as u32 | (10 << 20), 0, 0xFAC | (8 << 20) | ((desc::T_2D as u32) << 28), 0, 0, 0, 0]
+    })
+}
+
 fn eval<'a>(p: &'a Prov, user: &[u32], memo: &mut PtrMemo<'a>) -> Option<u32> {
     match p {
         Prov::User(i) => user.get(*i as usize).copied(),
@@ -541,6 +554,18 @@ pub fn prepare_tess(sr: &StageRegs, mut tess: TessSpec) -> Result<Prepared, Stri
         for (k, p) in res.dwords.iter().enumerate().filter(|_| !block) {
             w[k] = match eval(p, &user, &mut memo) {
                 Some(v) => v,
+                // Sampled images and samplers the shader loads at run time
+                // from memory the CPU cannot resolve (e.g. per-light textures
+                // in the tiled lighting pass's light loop): stand-ins, so the
+                // rest of the shader runs.
+                None if matches!(res.kind, ResKind::Image | ResKind::Sampler) && !res.written => {
+                    static LOGGED: Mutex<Option<std::collections::HashSet<(u64, usize)>>> = Mutex::new(None);
+                    if LOGGED.lock().get_or_insert_with(Default::default).insert((addr, i)) {
+                        crate::info!("{:?} shader {addr:#x}: {:?} resource {i} loaded at run time: bound to a stand-in ({p:?})", sr.stage, res.kind);
+                    }
+                    w = if res.kind == ResKind::Image { placeholder_tsharp() } else { [0; 8] };
+                    break;
+                }
                 None => {
                     super::shader_dump::dump(stage_name, addr, &user);
                     static LOGGED: Mutex<Option<std::collections::HashSet<u64>>> = Mutex::new(None);

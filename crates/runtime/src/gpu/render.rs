@@ -2056,7 +2056,7 @@ impl Renderer {
         let src = self.by_base.get(&dst.base).and_then(|ks| {
             ks.iter()
                 .copied()
-                .filter(|k| *k != dst && !k.depth && k.ty3d == dst.ty3d && format_class(k.format) == format_class(dst.format))
+                .filter(|k| *k != dst && !k.depth && k.ty3d == dst.ty3d && format_class(k.format) == format_class(dst.format) && same_surface(k.width, k.height, dst.width, dst.height))
                 .filter(|k| self.images[k].gpu_written && self.images[k].last_write > dlast)
                 .max_by_key(|k| self.images[k].last_write)
         });
@@ -2789,7 +2789,7 @@ impl Renderer {
         if let Some(src) = self.by_base.get(&t.base).and_then(|ks| {
             ks.iter()
                 .copied()
-                .filter(|k| self.images[k].gpu_written && k.width >= t.width && k.height >= t.height && format_class(k.format) == format_class(store_fmt) && !k.depth)
+                .filter(|k| self.images[k].gpu_written && k.width >= t.width && k.height >= t.height && same_surface(k.width, k.height, t.width, t.height) && format_class(k.format) == format_class(store_fmt) && !k.depth)
                 .max_by_key(|k| self.images[k].last_write)
         }) {
             if trace_frame() {
@@ -7246,6 +7246,17 @@ fn guest_extent(base: u64, size: u64) -> u64 {
         Some((_, end)) => size.min(end - base),
         None => size,
     }
+}
+
+/// Whether two images at one guest address are the same surface up to the
+/// padding render targets get (1920x1088 for 1920x1080, pitch alignment):
+/// more than half of each other in each dimension. Titles also place
+/// different surfaces in the same transient memory at different times (a
+/// 960x540 target where a 1920x1080 one was): their contents are unrelated
+/// (copying one into the other painted a half-resolution quadrant into the
+/// top left of the screen).
+fn same_surface(w0: u32, h0: u32, w1: u32, h1: u32) -> bool {
+    w0 * 2 > w1 && w1 * 2 > w0 && h0 * 2 > h1 && h1 * 2 > h0
 }
 
 /// Storage format for an image: sRGB stored as UNORM (views reinterpret).
