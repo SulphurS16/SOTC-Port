@@ -784,6 +784,26 @@ fn store_formatted(tr: &mut T, var: Word, addr: Word, vd: u32, n: u32, dfmt: u8,
             let idx = e(tr.b.shift_right_logical(u, None, addr, two))?;
             store_dword(tr, var, idx, packed)?;
         }
+        // Whole-dword layouts (16_16, 2_10_10_10, 10_10_10_2, 8_8_8_8, 16_16_16_16) in
+        // UNORM / SNORM / UINT / SINT: each component converted and packed at its offset.
+        (5 | 8 | 9 | 10 | 12, 0 | 1 | 4 | 5) => {
+            let (layout, bytes) = dfmt_layout(dfmt).expect("dfmt layout");
+            let idx = e(tr.b.shift_right_logical(u, None, addr, two))?;
+            let mut words = vec![tr.u(0); (bytes / 4) as usize];
+            for (k, &(off, w)) in layout.iter().enumerate() {
+                let v = if (k as u32) < n { tr.vreg(vd + k as u32)? } else { tr.u(0) };
+                let field = pack_field(tr, v, w, nfmt)?;
+                let s = tr.u(off % 32);
+                let shifted = e(tr.b.shift_left_logical(u, None, field, s))?;
+                let wi = (off / 32) as usize;
+                words[wi] = e(tr.b.bitwise_or(u, None, words[wi], shifted))?;
+            }
+            for (wi, &wv) in words.iter().enumerate() {
+                let k = tr.u(wi as u32);
+                let i = e(tr.b.i_add(u, None, idx, k))?;
+                store_dword(tr, var, i, wv)?;
+            }
+        }
         _ => {
             let _ = f;
             tr.warn(format!("formatted store dfmt {dfmt} nfmt {nfmt} unsupported"));
@@ -792,6 +812,48 @@ fn store_formatted(tr: &mut T, var: Word, addr: Word, vd: u32, n: u32, dfmt: u8,
     tr.b.branch(merge).map_err(|x| format!("{x:?}"))?;
     e(tr.b.begin_block(Some(merge)))?;
     Ok(())
+}
+
+/// Converts a register value to a `w`-bit field of a formatted store (low bits).
+fn pack_field(tr: &mut T, v: Word, w: u32, nfmt: u8) -> R<Word> {
+    let u = tr.t.u32;
+    let i = tr.t.i32;
+    let f = tr.t.f32;
+    let max_u = if w >= 32 { u32::MAX } else { (1u32 << w) - 1 };
+    let mask = tr.u(max_u);
+    let r = match nfmt {
+        0 => {
+            // UNORM: clamp to [0, 1], scale, round to nearest even.
+            let x = tr.to_f(v)?;
+            let (z, one) = (tr.f(0.0), tr.f(1.0));
+            let c = tr.glsl3(f, GLOp::FClamp, x, z, one)?;
+            let scale = tr.f(max_u as f32);
+            let s = e(tr.b.f_mul(f, None, c, scale))?;
+            let r = tr.glsl1(f, GLOp::RoundEven, s)?;
+            e(tr.b.convert_f_to_u(u, None, r))?
+        }
+        1 => {
+            // SNORM: clamp to [-1, 1], scale by 2^(w-1)-1, round, two's complement field.
+            let x = tr.to_f(v)?;
+            let (lo, hi) = (tr.f(-1.0), tr.f(1.0));
+            let c = tr.glsl3(f, GLOp::FClamp, x, lo, hi)?;
+            let scale = tr.f(((1u64 << (w - 1)) - 1) as f32);
+            let s = e(tr.b.f_mul(f, None, c, scale))?;
+            let r = tr.glsl1(f, GLOp::RoundEven, s)?;
+            let si = e(tr.b.convert_f_to_s(i, None, r))?;
+            tr.to_u(si)?
+        }
+        4 => tr.glsl2(u, GLOp::UMin, v, mask)?,
+        _ => {
+            // SINT: saturate to the field's signed range.
+            let vi = tr.to_i(v)?;
+            let lo = tr.i(-(1i64 << (w - 1)) as i32);
+            let hi = tr.i(((1i64 << (w - 1)) - 1) as i32);
+            let c = tr.glsl3(i, GLOp::SClamp, vi, lo, hi)?;
+            tr.to_u(c)?
+        }
+    };
+    e(tr.b.bitwise_and(u, None, r, mask))
 }
 
 // ---------------------------------------------------------------------------
@@ -1158,6 +1220,19 @@ fn sample(tr: &mut T, ins: &Inst, image: Word, img_ty: Word, si: Option<usize>, 
             8 => 3,
             _ => 0,
         });
+        // Core SPIR-V gathers read the base level and take no Lod/Grad/Bias operand:
+        // exact for image_gather4*_lz and implicit-LOD gathers; an explicit nonzero
+        // level (gather4_l) is approximated by the base level.
+        if mask.intersects(ImageOperands::LOD | ImageOperands::GRAD | ImageOperands::BIAS) {
+            if has_l || mask.contains(ImageOperands::GRAD) {
+                tr.warn(format!("{:#x}: gather with explicit level/gradients reads the base level", ins.pc));
+            }
+            let lead = (mask.contains(ImageOperands::BIAS) as usize)
+                + (mask.contains(ImageOperands::LOD) as usize)
+                + 2 * (mask.contains(ImageOperands::GRAD) as usize);
+            operands.drain(..lead);
+            mask &= !(ImageOperands::LOD | ImageOperands::GRAD | ImageOperands::BIAS);
+        }
         let m = if mask == ImageOperands::NONE { None } else { Some(mask) };
         if let Some(zc) = zcmp {
             let zf = tr.to_f(zc)?;

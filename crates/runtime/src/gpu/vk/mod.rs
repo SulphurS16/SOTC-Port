@@ -35,9 +35,84 @@ pub struct Ctx {
     pub denorm_flush32: bool,
     pub device_name: String,
     pub validation: bool,
+    /// VK_EXT_device_fault: what the GPU was doing when the device was lost.
+    pub device_fault: Option<ash::ext::device_fault::Device>,
+    /// VK_NV_device_diagnostic_checkpoints (SOTC_GPU_DIAG=1).
+    pub checkpoints: Option<ash::nv::device_diagnostic_checkpoints::Device>,
 }
 
 static CTX: OnceLock<Ctx> = OnceLock::new();
+
+/// Descriptions of recent checkpoints (sequence number -> recorded command).
+static DIAG_NOTES: Mutex<std::collections::VecDeque<(u64, String)>> = Mutex::new(std::collections::VecDeque::new());
+static DIAG_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// Records a checkpoint describing the next command (SOTC_GPU_DIAG=1).
+pub fn checkpoint(cmd: vk::CommandBuffer, text: String) {
+    let Some(cp) = try_ctx().and_then(|c| c.checkpoints.as_ref()) else { return };
+    let seq = DIAG_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    {
+        let mut n = DIAG_NOTES.lock();
+        n.push_back((seq, text));
+        if n.len() > 1 << 16 {
+            n.pop_front();
+        }
+    }
+    unsafe { cp.cmd_set_checkpoint(cmd, seq as usize as *const std::ffi::c_void) };
+}
+
+pub fn checkpoints_enabled() -> bool {
+    try_ctx().is_some_and(|c| c.checkpoints.is_some())
+}
+
+/// After a device loss: logs the fault report and the last checkpoints reached (once).
+pub fn report_device_lost() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| unsafe {
+        let Some(c) = try_ctx() else { return };
+        if let Some(df) = &c.device_fault {
+            let mut counts = vk::DeviceFaultCountsEXT::default();
+            let r = (df.fp().get_device_fault_info_ext)(c.device.handle(), &mut counts, std::ptr::null_mut());
+            if r == vk::Result::SUCCESS || r == vk::Result::INCOMPLETE {
+                let mut addrs = vec![vk::DeviceFaultAddressInfoEXT::default(); counts.address_info_count as usize];
+                let mut vendor = vec![vk::DeviceFaultVendorInfoEXT::default(); counts.vendor_info_count as usize];
+                let mut info = vk::DeviceFaultInfoEXT::default();
+                info.p_address_infos = addrs.as_mut_ptr();
+                info.p_vendor_infos = vendor.as_mut_ptr();
+                let r2 = (df.fp().get_device_fault_info_ext)(c.device.handle(), &mut counts, &mut info);
+                let desc = CStr::from_ptr(info.description.as_ptr()).to_string_lossy().into_owned();
+                let mut s = format!("device fault report ({r2:?}): '{desc}'");
+                for a in &addrs {
+                    s.push_str(&format!("\n  {:?} address {:#x} (precision {:#x})", a.address_type, a.reported_address, a.address_precision));
+                }
+                for v in &vendor {
+                    s.push_str(&format!("\n  vendor: {} code {:#x} data {:#x}", CStr::from_ptr(v.description.as_ptr()).to_string_lossy(), v.vendor_fault_code, v.vendor_fault_data));
+                }
+                crate::error!("{s}");
+            } else {
+                crate::error!("device fault report unavailable: {r:?}");
+            }
+        }
+        if let Some(cp) = &c.checkpoints {
+            let q = *c.queue.lock();
+            let n = cp.get_queue_checkpoint_data_len(q);
+            let mut data = vec![vk::CheckpointDataNV::default(); n];
+            cp.get_queue_checkpoint_data(q, &mut data);
+            let notes = DIAG_NOTES.lock();
+            let mut last = 0;
+            for d in &data {
+                let seq = d.p_checkpoint_marker as usize as u64;
+                let text = notes.iter().find(|(s, _)| *s == seq).map(|(_, t)| t.as_str()).unwrap_or("?");
+                crate::error!("last checkpoint at {:?}: #{seq} {text}", d.stage);
+                last = last.max(seq);
+            }
+            // (A checkpoint follows its command: the hang is in a command recorded after it.)
+            for (s, t) in notes.iter().filter(|(s, _)| *s > last).take(8) {
+                crate::error!("  recorded after it: #{s} {t}");
+            }
+        }
+    });
+}
 
 pub fn ctx() -> &'static Ctx {
     CTX.get().expect("Vulkan not initialized")
@@ -203,7 +278,9 @@ pub fn init() -> Result<(), String> {
             .vertex_pipeline_stores_and_atomics(true)
             .fragment_stores_and_atomics(true)
             .multi_draw_indirect(true)
-            .sample_rate_shading(true);
+            .sample_rate_shading(true)
+            // Non-constant texel offsets (GCN sample/gather offsets come from registers).
+            .shader_image_gather_extended(have.shader_image_gather_extended != 0);
         let mut f12 = vk::PhysicalDeviceVulkan12Features::default()
             .timeline_semaphore(true)
             .scalar_block_layout(true)
@@ -212,6 +289,23 @@ pub fn init() -> Result<(), String> {
             .uniform_and_storage_buffer8_bit_access(true)
             .shader_int8(true);
         let mut f13 = vk::PhysicalDeviceVulkan13Features::default().dynamic_rendering(true).synchronization2(true).maintenance4(true);
+        // Device-loss diagnostics: VK_EXT_device_fault (always, no cost) and NV
+        // checkpoints (SOTC_GPU_DIAG=1: one per recorded command).
+        let has_ext = |n: &CStr| instance.enumerate_device_extension_properties(pdev).unwrap_or_default().iter().any(|e| CStr::from_ptr(e.extension_name.as_ptr()) == n);
+        let mut fault_supported = vk::PhysicalDeviceFaultFeaturesEXT::default();
+        if has_ext(ash::ext::device_fault::NAME) {
+            let mut f2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut fault_supported);
+            instance.get_physical_device_features2(pdev, &mut f2);
+        }
+        let device_fault = fault_supported.device_fault != 0;
+        let mut fault_features = vk::PhysicalDeviceFaultFeaturesEXT::default().device_fault(true);
+        if device_fault {
+            dexts.push(ash::ext::device_fault::NAME.as_ptr());
+        }
+        let checkpoints = std::env::var("SOTC_GPU_DIAG").is_ok_and(|v| v != "0") && has_ext(ash::nv::device_diagnostic_checkpoints::NAME);
+        if checkpoints {
+            dexts.push(ash::nv::device_diagnostic_checkpoints::NAME.as_ptr());
+        }
         let mut dci = vk::DeviceCreateInfo::default()
             .queue_create_infos(&qci)
             .enabled_extension_names(&dexts)
@@ -224,7 +318,11 @@ pub fn init() -> Result<(), String> {
         if cond_render {
             dci = dci.push_next(&mut cond_features);
         }
+        if device_fault {
+            dci = dci.push_next(&mut fault_features);
+        }
         let device = instance.create_device(pdev, &dci, None).map_err(|e| format!("vkCreateDevice: {e}"))?;
+        crate::info!("Vulkan diagnostics: device fault reports {device_fault}, checkpoints {checkpoints} (SOTC_GPU_DIAG)");
         crate::info!(
             "Vulkan robustness: robustBufferAccess, robustness2 {} (buffer {}, image {}, null descriptors {})",
             has_robust2,
@@ -239,9 +337,16 @@ pub fn init() -> Result<(), String> {
             win32_i: ash::khr::win32_surface::Instance::new(&entry, &instance),
             swapchain_d: ash::khr::swapchain::Device::new(&instance, &device),
             push_desc: ash::khr::push_descriptor::Device::new(&instance, &device),
-            ext_host: host_import.then(|| ash::ext::external_memory_host::Device::new(&instance, &device)),
+            // Imported guest memory (zero-copy) is opt-in (SOTC_ZERO_COPY=1): with it the
+            // GPU device is lost ~20 s into Shadow of the Colossus' boot on this host (a copy
+            // out of an imported range; cause not yet found). Without it every access goes
+            // through staging copies.
+            ext_host: (host_import && std::env::var("SOTC_ZERO_COPY").is_ok_and(|v| v == "1"))
+                .then(|| ash::ext::external_memory_host::Device::new(&instance, &device)),
             mem_budget,
             cond_render: cond_render.then(|| ash::ext::conditional_rendering::Device::new(&instance, &device)),
+            device_fault: device_fault.then(|| ash::ext::device_fault::Device::new(&instance, &device)),
+            checkpoints: checkpoints.then(|| ash::nv::device_diagnostic_checkpoints::Device::new(&instance, &device)),
             clip_cull,
             occl_precise,
             denorm_flush32,

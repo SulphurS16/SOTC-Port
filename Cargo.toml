@@ -1,6 +1,8 @@
 [workspace]
 resolver = "3"
 members = ["crates/*"]
+# spvval compiles SPIRV-Tools (C++): built on request (-p spvval).
+default-members = ["crates/prep", "crates/runtime", "crates/gcn", "crates/sce-elf", "crates/sotcdis", "crates/sotcdbg"]
 
 [workspace.package]
 edition = "2024"

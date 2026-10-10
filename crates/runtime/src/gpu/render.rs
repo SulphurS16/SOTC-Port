@@ -635,6 +635,9 @@ fn completion_thread() {
         if c.fence != vk::Fence::null() {
             if let Err(e) = unsafe { ctx().device.wait_for_fences(&[c.fence], true, 10_000_000_000) } {
                 crate::error!("render wait: {e} (GPU hang or device lost)");
+                if e == vk::Result::ERROR_DEVICE_LOST {
+                    super::vk::report_device_lost();
+                }
             }
             let now = std::time::Instant::now();
             let start = c.submitted.max(last_done);
@@ -1454,11 +1457,19 @@ impl Renderer {
     /// mark, attributed to `label`.
     fn mark(&mut self, label: impl FnOnce() -> String) {
         let q = self.slots[self.cur].queries;
-        if q == vk::QueryPool::null() || !self.recording || self.marks.len() >= PROFILE_QUERIES as usize {
+        let profile = q != vk::QueryPool::null() && self.recording && self.marks.len() < PROFILE_QUERIES as usize;
+        let diag = self.recording && super::vk::checkpoints_enabled();
+        if !profile && !diag {
             return;
         }
-        unsafe { ctx().device.cmd_write_timestamp(self.cmd, vk::PipelineStageFlags::BOTTOM_OF_PIPE, q, self.marks.len() as u32) };
-        self.marks.push(label());
+        let text = label();
+        if diag {
+            super::vk::checkpoint(self.cmd, text.clone());
+        }
+        if profile {
+            unsafe { ctx().device.cmd_write_timestamp(self.cmd, vk::PipelineStageFlags::BOTTOM_OF_PIPE, q, self.marks.len() as u32) };
+            self.marks.push(text);
+        }
     }
 
     fn end_rendering(&mut self) {
@@ -1605,6 +1616,9 @@ impl Renderer {
             c.device.end_command_buffer(slot.cmd).ok();
             if let Err(e) = c.submit(slot.cmd, &[], &[], slot.fence) {
                 crate::error!("render submit: {e}");
+                if e.contains("lost") {
+                    super::vk::report_device_lost();
+                }
             }
         }
         self.last_seq += 1;

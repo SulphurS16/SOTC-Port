@@ -713,6 +713,8 @@ pub fn translate(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
     b.capability(Capability::Image1D);
     b.capability(Capability::SampledCubeArray);
     b.capability(Capability::ImageCubeArray);
+    // Texel offsets are register values (not constants) in GCN sample instructions.
+    b.capability(Capability::ImageGatherExtended);
     b.extension("SPV_KHR_storage_buffer_storage_class");
     let glsl = b.ext_inst_import("GLSL.std.450");
     b.memory_model(spirv::AddressingModel::Logical, spirv::MemoryModel::GLSL450);

@@ -942,6 +942,11 @@ impl CommandProcessor {
                     }
                 }
             }
+            op::GET_LOD_STATS => {
+                // Texture mip-usage statistics for the title's streaming: not gathered.
+                static ONCE: std::sync::Once = std::sync::Once::new();
+                ONCE.call_once(|| crate::info!("{}: GET_LOD_STATS ignored (mip usage statistics are not gathered)", self.name));
+            }
             op::CONTEXT_CONTROL | op::CLEAR_STATE | op::SURFACE_SYNC | op::ACQUIRE_MEM
             | op::PFP_SYNC_ME | op::DRAW_PREAMBLE | op::PREAMBLE_CNTL | op::PRED_EXEC
             | op::SWITCH_BUFFER | op::OCCLUSION_QUERY => {}

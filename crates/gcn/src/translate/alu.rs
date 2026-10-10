@@ -1271,6 +1271,67 @@ pub fn vector(tr: &mut T, ins: &Inst) -> R<()> {
             };
             uout(tr, &v, r)?;
         }
+        0x15A..=0x15D => {
+            // v_sad_u8 / v_sad_hi_u8 / v_sad_u16 / v_sad_u32: sum of absolute
+            // differences of the bytes / halves / words of src0 and src1, plus src2
+            // (v_sad_hi_u8: the byte sum shifted into the high half).
+            let a = usrc(tr, ins, &v, 0)?;
+            let b = usrc(tr, ins, &v, 1)?;
+            let c = usrc(tr, ins, &v, 2)?;
+            let absdiff = |tr: &mut T, x: Word, y: Word| -> R<Word> {
+                let mx = tr.glsl2(u, GLOp::UMax, x, y)?;
+                let mn = tr.glsl2(u, GLOp::UMin, x, y)?;
+                e(tr.b.i_sub(u, None, mx, mn))
+            };
+            let sum = if v.op == 0x15D {
+                absdiff(tr, a, b)?
+            } else {
+                let (n, w) = if v.op == 0x15C { (2u32, 16u32) } else { (4, 8) };
+                let mut sum = tr.u(0);
+                for k in 0..n {
+                    let off = tr.u(k * w);
+                    let width = tr.u(w);
+                    let xa = e(tr.b.bit_field_u_extract(u, None, a, off, width))?;
+                    let xb = e(tr.b.bit_field_u_extract(u, None, b, off, width))?;
+                    let d = absdiff(tr, xa, xb)?;
+                    sum = e(tr.b.i_add(u, None, sum, d))?;
+                }
+                if v.op == 0x15B {
+                    let s16 = tr.u(16);
+                    sum = e(tr.b.shift_left_logical(u, None, sum, s16))?;
+                }
+                sum
+            };
+            let r = e(tr.b.i_add(u, None, sum, c))?;
+            uout(tr, &v, r)?;
+        }
+        0x176 | 0x177 => {
+            // v_mad_u64_u32 / v_mad_i64_i32: {sdst carry, D.u64} = S0 * S1 (32x32->64) + S2.u64
+            let a = usrc(tr, ins, &v, 0)?;
+            let b = usrc(tr, ins, &v, 1)?;
+            let (clo, chi) = vsrc64(tr, ins, v.src[2])?;
+            let c = to64(tr, clo, chi)?;
+            let widen = |tr: &mut T, x: Word| -> R<Word> {
+                if v.op == 0x176 {
+                    e(tr.b.u_convert(tr.t.u64, None, x))
+                } else {
+                    let xi = tr.to_i(x)?;
+                    let k31 = tr.u(31);
+                    let sign = e(tr.b.shift_right_arithmetic(i, None, xi, k31))?;
+                    let hi = tr.to_u(sign)?;
+                    to64(tr, x, hi)
+                }
+            };
+            let (a64, b64) = (widen(tr, a)?, widen(tr, b)?);
+            let m = e(tr.b.i_mul(tr.t.u64, None, a64, b64))?;
+            let r = e(tr.b.i_add(tr.t.u64, None, m, c))?;
+            // Carry out of the unsigned 64-bit addition.
+            let carry = e(tr.b.u_less_than(bt, None, r, c))?;
+            let (l, h) = from64(tr, r)?;
+            tr.set_vreg(v.dst as u32, l)?;
+            tr.set_vreg(v.dst as u32 + 1, h)?;
+            write_mask(tr, ins.sdst(), carry)?;
+        }
         0x15E => {
             // v_cvt_pk_u8_f32 d = (src2 & ~(0xff << 8*byte)) | (u8(src0) << 8*byte)
             let x = fsrc(tr, ins, &v, 0)?;
@@ -1404,6 +1465,17 @@ pub fn vector(tr: &mut T, ins: &Inst) -> R<()> {
             let a = usrc(tr, ins, &v, 0)?;
             let vv = tr.glsl1(tr.t.v2f, GLOp::UnpackHalf2x16, a)?;
             let r = e(tr.b.composite_extract(f, None, vv, [0]))?;
+            fout(tr, &v, r)?;
+        }
+        0x18E => {
+            // v_cvt_off_f32_i4: low 4 bits as a signed integer, in units of 1/16.
+            let a = usrc(tr, ins, &v, 0)?;
+            let (z, w4) = (tr.u(0), tr.u(4));
+            let x = e(tr.b.bit_field_s_extract(u, None, a, z, w4))?;
+            let xi = tr.to_i(x)?;
+            let xf = e(tr.b.convert_s_to_f(f, None, xi))?;
+            let k = tr.f(1.0 / 16.0);
+            let r = e(tr.b.f_mul(f, None, xf, k))?;
             fout(tr, &v, r)?;
         }
         0x191..=0x194 => {
