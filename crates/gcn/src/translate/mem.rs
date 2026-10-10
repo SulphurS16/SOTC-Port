@@ -52,6 +52,15 @@ pub fn stage_inputs(tr: &mut T) -> R<()> {
                 let n = PS_INPUT_VGPRS[bit];
                 for k in 0..n {
                     let val = match bit {
+                        // I/J of the perspective (0-2) and linear (4-6)
+                        // sample/center/centroid barycentrics: the weights of
+                        // vertices 1 and 2 (sample and centroid positions
+                        // approximated by the center).
+                        0..=2 | 4..=6 if tr.spec.barycentric => {
+                            let b = bary_coord(tr, bit < 4)?;
+                            let c = e(tr.b.composite_extract(tr.t.f32, None, b, [k + 1]))?;
+                            tr.to_u(c)?
+                        }
                         8..=11 => {
                             let c = e(tr.b.composite_extract(tr.t.f32, None, fcv, [(bit - 8) as u32]))?;
                             tr.to_u(c)?
@@ -360,9 +369,87 @@ fn attr_input(tr: &mut T, attr: u32) -> R<Option<Word>> {
     Ok(Some(v))
 }
 
+/// The barycentric coordinates (perspective-correct or linear) as a vec3.
+fn bary_coord(tr: &mut T, persp: bool) -> R<Word> {
+    let var = match tr.bary[persp as usize] {
+        Some(v) => v,
+        None => {
+            let v = tr.input(tr.t.v3f, Some(if persp { BuiltIn::BaryCoordKHR } else { BuiltIn::BaryCoordNoPerspKHR }), None);
+            tr.bary[persp as usize] = Some(v);
+            v
+        }
+    };
+    e(tr.b.load(tr.t.v3f, None, var, None, []))
+}
+
+/// A per-vertex attribute (`T::pervertex`): its three vertices' vec4s.
+fn pervertex_input(tr: &mut T, attr: u32) -> R<Word> {
+    if let Some(&v) = tr.in_attrs.get(&attr) {
+        return Ok(v);
+    }
+    let loc = tr.spec.ps_inputs[attr as usize].param as u32;
+    let three = tr.u(3);
+    let arr = tr.b.type_array(tr.t.v4f, three);
+    let v = tr.input(arr, None, Some(loc));
+    tr.b.decorate(v, Decoration::PerVertexKHR, []);
+    tr.in_attrs.insert(attr, v);
+    tr.params = tr.params.max(attr + 1);
+    Ok(v)
+}
+
+/// Interpolation from the vertices of a per-vertex attribute, as the
+/// hardware does it: v_interp_p1_f32 D = P0 + I * P10, v_interp_p2_f32
+/// D += J * P20 (P10 = P1 - P0, P20 = P2 - P0; I/J from the VGPR the
+/// instruction names); v_interp_mov_f32 reads P0, P10 or P20 -- the vertices'
+/// own values for flat-shaded attributes (titles interpolate packed 16-bit
+/// attributes themselves from those).
+fn interp_pervertex(tr: &mut T, ins: &Inst, attr: u32, chan: u32) -> R<Word> {
+    let f = tr.t.f32;
+    let var = pervertex_input(tr, attr)?;
+    let vert = |tr: &mut T, k: u32| -> R<Word> {
+        let kk = tr.u(k);
+        let p = e(tr.b.access_chain(tr.t.in_v4f, None, var, [kk]))?;
+        let v = e(tr.b.load(tr.t.v4f, None, p, None, []))?;
+        e(tr.b.composite_extract(f, None, v, [chan]))
+    };
+    let p0 = vert(tr, 0)?;
+    match ins.op {
+        0 | 1 => {
+            let pk = vert(tr, ins.op as u32 + 1)?;
+            let d = e(tr.b.f_sub(f, None, pk, p0))?;
+            let w = tr.vreg(ins.interp_vsrc() as u32)?;
+            let w = tr.to_f(w)?;
+            let m = e(tr.b.f_mul(f, None, d, w))?;
+            let base = if ins.op == 0 {
+                p0
+            } else {
+                let acc = tr.vreg(ins.vdst() as u32)?;
+                tr.to_f(acc)?
+            };
+            e(tr.b.f_add(f, None, m, base))
+        }
+        _ => match ins.interp_vsrc() {
+            2 => Ok(p0),
+            k => {
+                let pk = vert(tr, k as u32 + 1)?;
+                if tr.spec.ps_inputs[attr as usize].flat {
+                    Ok(pk)
+                } else {
+                    e(tr.b.f_sub(f, None, pk, p0))
+                }
+            }
+        },
+    }
+}
+
 pub fn interp(tr: &mut T, ins: &Inst) -> R<()> {
     let attr = ins.interp_attr();
     let chan = ins.interp_chan();
+    if tr.pervertex.contains(&attr) {
+        let val = interp_pervertex(tr, ins, attr, chan)?;
+        let u = tr.to_u(val)?;
+        return tr.set_vreg(ins.vdst() as u32, u);
+    }
     let val = match attr_input(tr, attr)? {
         Some(var) => {
             let v = e(tr.b.load(tr.t.v4f, None, var, None, []))?;

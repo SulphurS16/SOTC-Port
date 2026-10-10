@@ -1094,6 +1094,9 @@ pub struct Renderer {
     draw_targets: smallvec::SmallVec<[ImageKey; 9]>,
     /// Images replaced by ones with more mip levels (`grow_levels`).
     grown: u64,
+    /// Stencil plane address (DB_STENCIL_WRITE_BASE) -> its depth target:
+    /// textures there sample the stencil values.
+    stencil_of: FastMap<u64, ImageKey>,
     /// VRAM accounting (see `housekeeping`): device memory of all images and
     /// of the GPU (de)tiling element maps; images evicted (count, bytes);
     /// released objects with the batch sequence after which they are freed;
@@ -1310,6 +1313,7 @@ pub fn init() -> Result<(), String> {
             shadows: FastMap::default(),
             draw_targets: smallvec::SmallVec::new(),
             grown: 0,
+            stencil_of: FastMap::default(),
             image_bytes: 0,
             tile_map_bytes: 0,
             evicted: (0, 0),
@@ -2024,6 +2028,10 @@ impl Renderer {
         self.init_image(key)?;
         if self.images[&key].guest_newer {
             self.refresh_from_guest(key, true)?;
+        }
+        let sbase = (regs.ctx(0xA015) as u64) << 8;
+        if has_stencil && sbase != 0 {
+            self.stencil_of.insert(sbase, key);
         }
         // DB_Z_INFO.TILE_MODE_INDEX
         let img = self.images.get_mut(&key).unwrap();
@@ -2865,7 +2873,14 @@ impl Renderer {
         // copy its depth values into a color image of the sampled format.
         if matches!(vfmt, vk::Format::R32_SFLOAT | vk::Format::R16_UNORM) && !storage {
             if let Some(src) = self.by_base.get(&t.base).and_then(|ks| ks.iter().copied().find(|k| k.depth && self.images[k].gpu_written && (k.format == vk::Format::D16_UNORM) == (vfmt == vk::Format::R16_UNORM))) {
-                return self.depth_shadow_view(src, t, vfmt, view_type);
+                return self.depth_shadow_view(src, t, vfmt, view_type, false);
+            }
+        }
+        // The stencil plane of a depth target (8-bit texture at its stencil
+        // address): its stencil values.
+        if matches!(vfmt, vk::Format::R8_UINT | vk::Format::R8_UNORM) && !storage {
+            if let Some(&src) = self.stencil_of.get(&t.base).filter(|k| k.format == vk::Format::D32_SFLOAT_S8_UINT && self.images.get(k).is_some_and(|i| i.gpu_written)) {
+                return self.depth_shadow_view(src, t, vfmt, view_type, true);
             }
         }
         // A render target at this address with padded dimensions: copy into a
@@ -3436,12 +3451,14 @@ impl Renderer {
     /// Texture view of a depth render target's depth values: copied (depth
     /// aspect -> ring -> color image, cropped to the T# size) whenever the
     /// depth target was written since the last copy.
-    fn depth_shadow_view(&mut self, src: ImageKey, t: &Tsharp, vfmt: vk::Format, view_type: vk::ImageViewType) -> Result<vk::ImageView, String> {
+    /// A depth target's depth (or with `stencil`, stencil) values as a color
+    /// texture of the sampled format.
+    fn depth_shadow_view(&mut self, src: ImageKey, t: &Tsharp, vfmt: vk::Format, view_type: vk::ImageViewType, stencil: bool) -> Result<vk::ImageView, String> {
         // Same size (e.g. shadow maps): sample the depth aspect directly; a
         // depth view returns the depth in R as the R32/R16 texture would.
         // SOTC_DEPTH_COPY=1 always copies.
         static COPY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if t.width == src.width && t.height == src.height && view_type == vk::ImageViewType::TYPE_2D && !*COPY.get_or_init(|| std::env::var_os("SOTC_DEPTH_COPY").is_some()) {
+        if !stencil && t.width == src.width && t.height == src.height && view_type == vk::ImageViewType::TYPE_2D && !*COPY.get_or_init(|| std::env::var_os("SOTC_DEPTH_COPY").is_some()) {
             let img = self.images.get_mut(&src).unwrap();
             return img.view(src.format, 0, view_type, false, 0, 1);
         }
@@ -3454,7 +3471,7 @@ impl Renderer {
             self.begin();
             self.end_rendering();
             let (w, h) = (t.width.min(src.width), t.height.min(src.height));
-            let bpp = if vfmt == vk::Format::R16_UNORM { 2 } else { 4 };
+            let bpp = if stencil { 1 } else if vfmt == vk::Format::R16_UNORM { 2 } else { 4 };
             // Through device memory: shadow maps (4096x4096, 64 MiB) do not
             // fit a host ring segment.
             let scratch = self.scratch_buffer(w as u64 * h as u64 * bpp)?;
@@ -3465,7 +3482,7 @@ impl Renderer {
                 buffer_offset: off,
                 buffer_row_length: 0,
                 buffer_image_height: 0,
-                image_subresource: vk::ImageSubresourceLayers { aspect_mask: vk::ImageAspectFlags::DEPTH, mip_level: 0, base_array_layer: 0, layer_count: 1 },
+                image_subresource: vk::ImageSubresourceLayers { aspect_mask: if stencil { vk::ImageAspectFlags::STENCIL } else { vk::ImageAspectFlags::DEPTH }, mip_level: 0, base_array_layer: 0, layer_count: 1 },
                 image_offset: vk::Offset3D::default(),
                 image_extent: vk::Extent3D { width: w, height: h, depth: 1 },
             };
@@ -3476,7 +3493,7 @@ impl Renderer {
                 c.device.cmd_copy_buffer_to_image(self.cmd, scratch, self.images[&dst_key].image, vk::ImageLayout::GENERAL, &[to_img]);
             }
             self.barrier_needed = true;
-            self.mark(|| "depth copy for sampling".into());
+            self.mark(|| if stencil { "stencil copy for sampling".into() } else { "depth copy for sampling".into() });
             self.shadows.insert(skey, (dst_key, wgen));
             self.images.get_mut(&dst_key).unwrap().gpu_written = true;
         }
@@ -7648,7 +7665,10 @@ fn stage_res_summary(p: &Prepared) -> Vec<String> {
     let full = FULL.get_or_init(|| std::env::var("SOTC_TRACE_FULL").map(|v| v.split(',').filter_map(|s| u64::from_str_radix(s.trim().trim_start_matches("0x"), 16).ok()).collect()).unwrap_or_default());
     TRACE_FULL.with(|f| f.set(full.contains(&p.addr)));
     let reads: Vec<String> = p.mem_reads.iter().map(|a| format!("{a:x}")).collect();
-    let out = std::iter::once(format!("{tag}ud [{}] reads [{}]", ud.join(" "), reads.join(" ")))
+    // The scalar-load results after the user data (up to 96 dwords; the
+    // loads in analysis order), as the shader receives them.
+    let loads: Vec<String> = if p.stage == Stage::Compute { Vec::new() } else { p.sgpr_data.iter().skip(gcn::translate::SGPR_DATA_USER as usize).take(96).map(|w| format!("{w:x}")).collect() };
+    let out = std::iter::once(format!("{tag}ud [{}] reads [{}] loads [{}]", ud.join(" "), reads.join(" "), loads.join(" ")))
         .chain(p.resources.iter().enumerate().map(|(i, r)| {
             let pcs: Vec<String> = p.res_pcs.get(i).map(|v| v.iter().map(|pc| format!("{pc:x}")).collect()).unwrap_or_default();
             format!("{tag}{i}@{} {}", pcs.join("/"), res_summary(r))

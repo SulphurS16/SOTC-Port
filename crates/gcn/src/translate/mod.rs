@@ -135,6 +135,10 @@ pub struct Spec {
     pub tess: TessSpec,
     pub ps_input_addr: u32,
     pub ps_inputs: Vec<PsInput>,
+    /// Pixel shaders: the device has fragment shader barycentrics
+    /// (VK_KHR_fragment_shader_barycentric): the I/J input VGPRs and
+    /// per-vertex attribute reads (`v_interp_mov_f32` P10/P20) are exact.
+    pub barycentric: bool,
     pub mrt: [MrtSpec; 8],
     pub cs_local_size: [u32; 3],
     /// COMPUTE_PGM_RSRC2 (TGID enables, TG size, TIDIG count, LDS size).
@@ -348,6 +352,11 @@ pub(crate) struct T<'a> {
     pub out_mrt: HashMap<u32, (Word, Word)>,
     pub out_depth: Option<Word>,
     pub in_attrs: HashMap<u32, Word>,
+    /// Attributes read per vertex (`mem::interp`): inputs of three vec4s
+    /// decorated PerVertexKHR, and the BaryCoordKHR input.
+    pub pervertex: BTreeSet<u32>,
+    /// BaryCoordNoPerspKHR / BaryCoordKHR input variables.
+    pub bary: [Option<Word>; 2],
     pub frag_coord: Option<Word>,
     pub lds: Option<Word>,
     /// Compute workgroup LDS: dwords, and the invocation's index in the
@@ -734,6 +743,24 @@ fn block_ranges(code: &[Inst], starts: &BTreeSet<u32>) -> Vec<std::ops::Range<us
         .collect()
 }
 
+/// Pixel shader attributes that must be read per vertex (with barycentrics):
+/// `v_interp_mov_f32` of P10/P20, or of P0 for an interpolated attribute
+/// (P0 is vertex 0's value, not the interpolated one). Their `v_interp_p1/p2`
+/// interpolate from the vertices with the I/J the shader passes.
+fn pervertex_attrs(code: &[Inst], spec: &Spec) -> BTreeSet<u32> {
+    if spec.stage != Stage::Fragment || !spec.barycentric {
+        return BTreeSet::new();
+    }
+    code.iter()
+        .filter(|i| i.enc == Enc::Vintrp && i.op == 2)
+        .filter(|i| {
+            let pi = spec.ps_inputs.get(i.interp_attr() as usize);
+            pi.is_some_and(|pi| pi.default.is_none()) && (i.interp_vsrc() != 2 || pi.is_some_and(|pi| !pi.flat))
+        })
+        .map(|i| i.interp_attr())
+        .collect()
+}
+
 pub fn translate(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
     if code.is_empty() {
         return Err("empty program".into());
@@ -821,6 +848,8 @@ pub fn translate(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
         out_mrt: HashMap::default(),
         out_depth: None,
         in_attrs: HashMap::default(),
+        pervertex: pervertex_attrs(code, spec),
+        bary: [None, None],
         frag_coord: None,
         lds: None,
         lds_len: 0,
@@ -850,6 +879,10 @@ pub fn translate(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
         sb_struct: None,
         dbg_vars: Vec::new(),
     };
+    if spec.barycentric && spec.stage == Stage::Fragment && (!tr.pervertex.is_empty() || spec.ps_input_addr & 0x77 != 0) {
+        tr.b.capability(Capability::FragmentBarycentricKHR);
+        tr.b.extension("SPV_KHR_fragment_shader_barycentric");
+    }
     // SGPR data buffer (binding base + 0).
     let sd = tr.sb_var(true);
     let bnd = tr.alloc_binding(BindingKind::SgprData);
@@ -1287,6 +1320,7 @@ mod tests {
             tess: TessSpec::default(),
             ps_input_addr: 0,
             ps_inputs: Vec::new(),
+            barycentric: false,
             mrt: [MrtSpec::default(); 8],
             cs_local_size: [1, 1, 1],
             cs_rsrc2: 0,

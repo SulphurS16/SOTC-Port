@@ -289,6 +289,12 @@ fn poll_control(path: &Path, offset: &mut u64) {
                 *gpu::render::DUMP_AFTER.lock() = Some((ps, max, 0));
                 Ok(())
             }
+            "psdebug" => {
+                // psdebug <ps>:<pc>:<vN|uN>...[;...] ("psdebug -" clears): those
+                // pixel shaders export the captured registers instead.
+                *gpu::shaders::PS_DEBUG.lock() = Some(gpu::shaders::parse_ps_debug(parts.next().unwrap_or("")));
+                Ok(())
+            }
             "skipps" => {
                 // skipps <ps,...>: skip draws with these pixel shaders ("skipps -" clears).
                 *gpu::render::SKIP_PS.lock() = gpu::render::parse_hex_list(parts.next().unwrap_or(""));

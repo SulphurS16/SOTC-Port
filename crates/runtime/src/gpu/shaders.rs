@@ -392,24 +392,29 @@ fn image_dim(t: &Tsharp) -> ImageDim {
 /// unsigned integers to floats divided by 255):
 /// export v[N..N+2] captured after the instruction at `pc` instead of the
 /// shader's outputs (first capture to MRT0, second to MRT1 and beyond).
+/// Pixel shader register captures (SOTC_PS_DEBUG, or the `psdebug` control
+/// command): `<ps addr>:<pc>:<vN|uN>[:<pc>:<reg>...][;...]`.
+pub static PS_DEBUG: parking_lot::Mutex<Option<Vec<(u64, Vec<(u32, u32, bool)>)>>> = parking_lot::Mutex::new(None);
+
+pub fn parse_ps_debug(v: &str) -> Vec<(u64, Vec<(u32, u32, bool)>)> {
+    v.split(';')
+        .filter_map(|e| {
+            let mut it = e.trim().split(':');
+            let a = u64::from_str_radix(it.next()?.trim_start_matches("0x"), 16).ok()?;
+            let mut caps = Vec::new();
+            while let (Some(pc), Some(r)) = (it.next(), it.next()) {
+                // vN: raw bits; uN: unsigned integer converted to float.
+                let int = r.starts_with('u');
+                caps.push((u32::from_str_radix(pc.trim_start_matches("0x"), 16).ok()?, r.trim_start_matches(['v', 'u']).parse().ok()?, int));
+            }
+            Some((a, caps))
+        })
+        .collect()
+}
+
 fn debug_capture(addr: u64) -> Vec<(u32, u32, bool)> {
-    static SPEC: std::sync::OnceLock<Vec<(u64, Vec<(u32, u32, bool)>)>> = std::sync::OnceLock::new();
-    let specs = SPEC.get_or_init(|| {
-        let Ok(v) = std::env::var("SOTC_PS_DEBUG") else { return Vec::new() };
-        v.split(';')
-            .filter_map(|e| {
-                let mut it = e.trim().split(':');
-                let a = u64::from_str_radix(it.next()?.trim_start_matches("0x"), 16).ok()?;
-                let mut caps = Vec::new();
-                while let (Some(pc), Some(r)) = (it.next(), it.next()) {
-                    // vN: raw bits; uN: unsigned integer converted to float.
-                    let int = r.starts_with('u');
-                    caps.push((u32::from_str_radix(pc.trim_start_matches("0x"), 16).ok()?, r.trim_start_matches(['v', 'u']).parse().ok()?, int));
-                }
-                Some((a, caps))
-            })
-            .collect()
-    });
+    let mut g = PS_DEBUG.lock();
+    let specs = g.get_or_insert_with(|| std::env::var("SOTC_PS_DEBUG").map(|v| parse_ps_debug(&v)).unwrap_or_default());
     specs.iter().find(|(a, _)| *a == addr).map(|(_, c)| c.clone()).unwrap_or_default()
 }
 
@@ -612,6 +617,7 @@ pub fn prepare_tess(sr: &StageRegs, mut tess: TessSpec) -> Result<Prepared, Stri
         tess,
         ps_input_addr: 0,
         ps_inputs: Vec::new(),
+        barycentric: sr.stage == Stage::Fragment && super::vk::ctx().barycentric && crate::tune::get(crate::tune::BARYCENTRIC) != 0,
         mrt: [MrtSpec::default(); 8],
         cs_local_size: [1, 1, 1],
         cs_rsrc2: 0,
