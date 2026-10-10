@@ -313,10 +313,13 @@ fn sop1(tr: &mut T, ins: &Inst) -> R<()> {
             tr.set_sreg(d as u32, r)?;
         }
         31 => {
-            // s_getpc_b64: address of the next instruction
-            let pc = tr.spec.code_base + (ins.pc as u64 & 0xF_FFFF) + 4;
-            let lo = tr.u(pc as u32);
-            let hi = tr.u((pc >> 32) as u32);
+            // s_getpc_b64: address of the next instruction, supplied per draw
+            // (`Plan::inst_pc`): the program's SPIR-V does not depend on
+            // where the title loaded it (pipelines stay cached across runs).
+            let Some(&(l, h)) = tr.plan.inst_pc.get(&ins.pc) else { return Err(format!("{:#x}: s_getpc_b64 without its value", ins.pc)) };
+            let base = super::values_offset(tr.plan);
+            let lo = tr.sgpr_data(base + l as u32)?;
+            let hi = tr.sgpr_data(base + h as u32)?;
             set_s64(tr, d, lo, hi)?;
         }
         36..=43 => {

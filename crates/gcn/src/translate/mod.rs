@@ -117,7 +117,6 @@ pub enum ResSpec {
 pub struct Spec {
     pub stage: Stage,
     pub user_sgprs: u16,
-    pub code_base: u64,
     pub vs_vgpr_comp_cnt: u32,
     /// VGT_INSTANCE_STEP_RATE_0/1: VS input v1/v2 = instance id / rate.
     pub vs_step_rates: [u32; 2],
@@ -264,11 +263,17 @@ pub fn bias_offset(plan: &Plan) -> u32 {
     SGPR_DATA_USER + plan.loads.iter().map(|l| l.dwords).sum::<u32>()
 }
 
+/// SGPR data index of the plan's CPU-evaluated values (`Plan::values`),
+/// after the biases.
+pub fn values_offset(plan: &Plan) -> u32 {
+    bias_offset(plan) + plan.resources.len() as u32
+}
+
 /// SGPR data index of the per-draw values the renderer appends for LS and
-/// HS programs (after the biases): LS `[vertex count, vertex id per
+/// HS programs (after the plan's values): LS `[vertex count, vertex id per
 /// control point...]`, HS `[patch count]`.
 pub fn tess_info_offset(plan: &Plan) -> u32 {
-    bias_offset(plan) + plan.resources.len() as u32
+    values_offset(plan) + plan.values.len() as u32
 }
 
 /// Offsets (in dwords) of each scalar load in the SGPR data buffer.
@@ -345,6 +350,10 @@ pub(crate) struct T<'a> {
     pub in_attrs: HashMap<u32, Word>,
     pub frag_coord: Option<Word>,
     pub lds: Option<Word>,
+    /// Compute workgroup LDS: dwords, and the invocation's index in the
+    /// workgroup (for zeroing it at entry, `zero_lds`).
+    pub lds_len: u32,
+    pub local_index: Option<Word>,
     /// Per-invocation LDS stand-in of graphics stages (`mem::lane_lds_index`).
     pub lane_lds: Option<Word>,
     /// Tessellation stages: `lds` is the `Lds` storage buffer and this is
@@ -814,6 +823,8 @@ pub fn translate(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
         in_attrs: HashMap::default(),
         frag_coord: None,
         lds: None,
+        lds_len: 0,
+        local_index: None,
         lane_lds: None,
         lds_base: None,
         gds: None,
@@ -923,6 +934,7 @@ pub fn translate(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
     tr.vgpr = tr.b.variable(p_arr_v, None, StorageClass::Function, None);
     tr.scc = tr.b.variable(tr.t.fn_bool, None, StorageClass::Function, None);
     tr.pc_var = tr.b.variable(tr.t.fn_u32, None, StorageClass::Function, None);
+    let lds_i = tr.b.variable(tr.t.fn_u32, None, StorageClass::Function, None);
     for ins in code {
         if let Some((true, vgpr, lane)) = ins.const_lane_op() {
             if !tr.lane_slots.contains_key(&(vgpr as u32, lane)) {
@@ -950,6 +962,7 @@ pub fn translate(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
         tr.set_sreg(i, v)?;
     }
     mem::stage_inputs(&mut tr)?;
+    zero_lds(&mut tr, lds_i)?;
     if spec.debug_pos_store && spec.stage == Stage::Vertex && spec.tess.role == TessRole::None {
         let v = tr.sb_var(false);
         let bnd = tr.alloc_binding(BindingKind::DebugOut);
@@ -1074,6 +1087,49 @@ pub fn translate(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
 }
 
 const PC_EXIT: u32 = 0xFFFF_FFFF;
+
+/// Zeroes a compute shader's workgroup LDS at entry (the invocations share
+/// the dwords; then a workgroup barrier, in the entry block's uniform control
+/// flow). Vulkan workgroup memory starts undefined, and lanes of a GCN wave
+/// run here as independent invocations: a lane can read LDS before another
+/// lane's initializing write that the hardware's lockstep would have ordered
+/// first (cs 0x105fcedd00 reads a light count lane 0 resets; a stale count as
+/// the loop bound hung the GPU).
+fn zero_lds(tr: &mut T, var: Word) -> R<()> {
+    let (Some(lds), None, Some(idx)) = (tr.lds, tr.lds_base, tr.local_index) else { return Ok(()) };
+    if tr.lds_len == 0 {
+        return Ok(());
+    }
+    let u = tr.t.u32;
+    let [x, y, z] = tr.spec.cs_local_size;
+    let stride = tr.u((x.max(1) * y.max(1) * z.max(1)).max(1));
+    let n = tr.u(tr.lds_len);
+    let zero = tr.u(0);
+    tr.b.store(var, idx, None, []).map_err(|x| format!("{x:?}"))?;
+    let (header, check, body, cont, merge) = (tr.b.id(), tr.b.id(), tr.b.id(), tr.b.id(), tr.b.id());
+    tr.b.branch(header).map_err(|x| format!("{x:?}"))?;
+    e(tr.b.begin_block(Some(header)))?;
+    tr.b.loop_merge(merge, cont, spirv::LoopControl::NONE, []).map_err(|x| format!("{x:?}"))?;
+    tr.b.branch(check).map_err(|x| format!("{x:?}"))?;
+    e(tr.b.begin_block(Some(check)))?;
+    let i = e(tr.b.load(u, None, var, None, []))?;
+    let c = e(tr.b.u_less_than(tr.t.bool_, None, i, n))?;
+    tr.b.branch_conditional(c, body, merge, []).map_err(|x| format!("{x:?}"))?;
+    e(tr.b.begin_block(Some(body)))?;
+    let p_wg = tr.b.type_pointer(None, StorageClass::Workgroup, u);
+    let p = e(tr.b.access_chain(p_wg, None, lds, [i]))?;
+    tr.b.store(p, zero, None, []).map_err(|x| format!("{x:?}"))?;
+    tr.b.branch(cont).map_err(|x| format!("{x:?}"))?;
+    e(tr.b.begin_block(Some(cont)))?;
+    let i2 = e(tr.b.i_add(u, None, i, stride))?;
+    tr.b.store(var, i2, None, []).map_err(|x| format!("{x:?}"))?;
+    tr.b.branch(header).map_err(|x| format!("{x:?}"))?;
+    e(tr.b.begin_block(Some(merge)))?;
+    let wg = tr.u(spirv::Scope::Workgroup as u32);
+    let sem = tr.u((spirv::MemorySemantics::ACQUIRE_RELEASE | spirv::MemorySemantics::WORKGROUP_MEMORY).bits());
+    tr.b.control_barrier(wg, wg, sem).map_err(|x| format!("{x:?}"))?;
+    Ok(())
+}
 
 fn emit_dispatch_loop(tr: &mut T, code: &[Inst], starts: &BTreeSet<u32>) -> R<()> {
     let first = code[0].pc;
@@ -1223,7 +1279,6 @@ mod tests {
         Spec {
             stage: Stage::Vertex,
             user_sgprs: 0,
-            code_base: 0,
             vs_vgpr_comp_cnt: 0,
             vs_step_rates: [1, 1],
             vs_out_cntl,

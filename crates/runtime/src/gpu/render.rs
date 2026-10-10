@@ -5588,7 +5588,8 @@ impl Renderer {
                 Some(a) => format!("indirect (arguments at {a:#x}, read on the GPU)"),
                 None => format!("{x}x{y}x{z}"),
             };
-            crate::info!("FRAME {} dispatch {groups} cs {:#x} res [{}] written {:?}", cp.name, cs.addr, res.join(", "), cs.written_buffers);
+            let loads = &cs.sgpr_data[(gcn::translate::SGPR_DATA_USER as usize).min(cs.sgpr_data.len())..];
+            crate::info!("FRAME {} dispatch {groups} cs {:#x} res [{}] written {:?} sgpr data after user [{:x?}]", cp.name, cs.addr, res.join(", "), cs.written_buffers, &loads[..loads.len().min(48)]);
         }
         let key = cs.translated.key_hash ^ cs.addr;
         if !self.cs_pipes.contains_key(&key) {

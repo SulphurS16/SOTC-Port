@@ -39,6 +39,12 @@ pub enum Prov {
     /// Scalar ALU result of two known dwords (descriptor words built in the
     /// shader, such as a table address with the stride or'ed in).
     Op(SOp, Box<(Prov, Prov)>),
+    /// Low dword of a pointer whose low dword is `L` plus a run-time
+    /// (wave-uniform) offset, computed with vector ALU ops and moved back to
+    /// an SGPR with v_readfirstlane (e.g. a light record indexed from LDS).
+    DynLo(Box<Prov>),
+    /// High dword of that pointer: (`L`, high dword `H` plus the carry).
+    DynHi(Box<(Prov, Prov)>),
 }
 
 /// Scalar ALU operations tracked by `Prov::Op` (evaluated by `SOp::apply`).
@@ -123,10 +129,17 @@ const MAX_NODES: usize = 40;
 impl Prov {
     fn nodes(&self) -> usize {
         match self {
-            Prov::Op(_, ab) => 1 + ab.0.nodes() + ab.1.nodes(),
+            Prov::Op(_, ab) | Prov::DynHi(ab) => 1 + ab.0.nodes() + ab.1.nodes(),
             Prov::Mem(p, _) | Prov::PtrLo(p, _) | Prov::PtrHi(p, _) => 1 + p.nodes(),
+            Prov::DynLo(l) => 1 + l.nodes(),
             _ => 1,
         }
+    }
+
+    /// A value known only at run time (`DynLo`/`DynHi`): not resolvable on
+    /// the CPU.
+    fn dynamic(&self) -> bool {
+        matches!(self, Prov::DynLo(_) | Prov::DynHi(_))
     }
 }
 
@@ -144,6 +157,9 @@ impl Ptr {
 /// (or the expression would grow too large).
 fn op(o: SOp, a: Prov, b: Prov) -> Prov {
     use Prov::{Const, Unknown};
+    if a.dynamic() || b.dynamic() {
+        return Unknown;
+    }
     match (o, &a, &b) {
         (_, Unknown, _) | (_, _, Unknown) => Unknown,
         (_, Const(x), Const(y)) => Const(o.apply(*x, *y)),
@@ -202,11 +218,28 @@ pub struct Plan {
     pub loads: Vec<ScalarLoad>,
     /// Instruction pc -> index into `loads` for s_load_dword* instructions.
     pub inst_load: HashMap<u32, usize>,
+    /// Dwords the CPU evaluates per draw for the shader (SGPR data after the
+    /// resource biases, see `translate::values_offset`).
+    pub values: Vec<Prov>,
+    /// s_load_dword* through a `DynLo`/`DynHi` address -> index into
+    /// `values` of the window pointer's low dword (the shader subtracts it
+    /// from the address to get its offset into the window, `inst_res`).
+    pub inst_dyn: HashMap<u32, usize>,
+    /// s_getpc_b64 -> indices into `values` of the address it returns.
+    pub inst_pc: HashMap<u32, (usize, usize)>,
     /// Problems found (unresolvable descriptors etc.).
     pub errors: Vec<String>,
 }
 
 impl Plan {
+    fn value(&mut self, p: Prov) -> usize {
+        if let Some(i) = self.values.iter().position(|v| *v == p) {
+            return i;
+        }
+        self.values.push(p);
+        self.values.len() - 1
+    }
+
     fn resource(&mut self, r: Resource) -> usize {
         if let Some(i) = self.resources.iter().position(|x| x.kind == r.kind && x.dwords == r.dwords) {
             let x = &mut self.resources[i];
@@ -229,6 +262,12 @@ struct State {
     /// Set by an `s_add_u32` that offsets the low half of a pointer pair by a
     /// constant, for the `s_addc_u32` right after it.
     ptr_add: Option<PtrAdd>,
+    /// VGPRs holding a tracked value: copies of scalar provenance
+    /// (v_mov_b32 from an SGPR) and `DynLo`/`DynHi` pointer halves.
+    v: Vec<(u16, Prov)>,
+    /// VCC holds the carry of a v_add_i32 of a pointer's low dword (this
+    /// provenance) and a run-time value, for the v_addc_u32 of its high dword.
+    vcc_lo_of: Option<Prov>,
 }
 
 #[derive(Clone, PartialEq)]
@@ -254,9 +293,24 @@ impl State {
             self.ptr_add = None;
             changed = true;
         }
-        let before = self.lanes.len();
+        if self.vcc_lo_of.is_some() && self.vcc_lo_of != o.vcc_lo_of {
+            self.vcc_lo_of = None;
+            changed = true;
+        }
+        let (before, vbefore) = (self.lanes.len(), self.v.len());
         self.lanes.retain(|(k, v)| o.lanes.iter().any(|(k2, v2)| k2 == k && v2 == v));
-        changed || self.lanes.len() != before
+        self.v.retain(|(k, v)| o.v.iter().any(|(k2, v2)| k2 == k && v2 == v));
+        changed || self.lanes.len() != before || self.v.len() != vbefore
+    }
+    /// Tracked value of VGPR `r` (Unknown when not tracked).
+    fn vget(&self, r: u16) -> Prov {
+        self.v.iter().find(|(k, _)| *k == r).map(|(_, p)| p.clone()).unwrap_or(Prov::Unknown)
+    }
+    fn vset(&mut self, r: u16, p: Prov) {
+        self.v.retain(|(k, _)| *k != r);
+        if p != Prov::Unknown && self.v.len() < 64 {
+            self.v.push((r, p));
+        }
     }
     fn get(&self, r: u16) -> Prov {
         match r {
@@ -270,6 +324,9 @@ impl State {
         }
     }
     fn set(&mut self, r: u16, p: Prov) {
+        if r == crate::OP_VCC_LO || r == crate::OP_VCC_HI {
+            self.vcc_lo_of = None;
+        }
         if (r as usize) < self.s.len() {
             self.s[r as usize] = p;
         }
@@ -281,6 +338,7 @@ impl State {
             (Prov::Mem(p, o), Prov::Mem(q, o2)) if p == q && o2 == o + 4 => Some((Ptr::Mem(Box::new(p), o), 0)),
             (Prov::PtrLo(p, b), Prov::PtrHi(q, b2)) if p == q && b == b2 => Some((p, b)),
             (Prov::Unknown, _) | (_, Prov::Unknown) => None,
+            (lo, hi) if lo.dynamic() || hi.dynamic() => None,
             (lo, hi) => Some((Ptr::Pair(Box::new((lo, hi))), 0)),
         }
     }
@@ -310,7 +368,7 @@ fn src_operand64(st: &State, ins: &Inst, op: u16) -> (Prov, Prov) {
 
 /// Runs the analysis. `user_sgprs` is the number of user-data SGPRs (s0..).
 pub fn analyze(code: &[Inst], user_sgprs: u16, code_base: u64) -> Plan {
-    let mut init = State { s: vec![Prov::Unknown; 128], lanes: Vec::new(), scc: Prov::Unknown, ptr_add: None };
+    let mut init = State { s: vec![Prov::Unknown; 128], lanes: Vec::new(), scc: Prov::Unknown, ptr_add: None, v: Vec::new(), vcc_lo_of: None };
     for i in 0..user_sgprs.min(16) {
         init.s[i as usize] = Prov::User(i);
     }
@@ -405,8 +463,70 @@ pub fn analyze(code: &[Inst], user_sgprs: u16, code_base: u64) -> Plan {
     plan
 }
 
+/// Vector pointer arithmetic whose result returns to SGPRs (v_readfirstlane)
+/// as a scalar-load address: VOP2 v_add_i32 of a pointer's low dword `L`
+/// (scalar provenance, not a constant) and a run-time value is `DynLo(L)`,
+/// its carry in VCC; v_addc_u32 of the high dword `H` (or of `DynHi`), 0
+/// and that carry is `DynHi(L, H)`.
+fn vector_ptr_add(st: &mut State, op: u16, vdst: u16, a: Prov, b: Prov, carry_in: Option<Prov>) {
+    let pointerish = |p: &Prov| !matches!(p, Prov::Unknown | Prov::Const(_)) && !p.dynamic();
+    let runtime = |p: &Prov| matches!(p, Prov::Unknown | Prov::Const(_));
+    match op {
+        // v_add_i32
+        37 => {
+            let lo = match (&a, &b) {
+                (Prov::DynLo(l), _) | (_, Prov::DynLo(l)) => Some((**l).clone()),
+                (x, y) if pointerish(x) && runtime(y) => Some(x.clone()),
+                (y, x) if pointerish(x) && runtime(y) => Some(x.clone()),
+                _ => None,
+            };
+            if let Some(l) = lo {
+                st.vset(vdst, Prov::DynLo(Box::new(l.clone())));
+                st.vcc_lo_of = Some(l);
+            }
+        }
+        // v_addc_u32
+        40 => {
+            let Some(l) = carry_in else { return };
+            let hi = match (&a, &b) {
+                (Prov::DynHi(lh), Prov::Const(0)) | (Prov::Const(0), Prov::DynHi(lh)) if lh.0 == l => Some(lh.1.clone()),
+                (h, Prov::Const(0)) | (Prov::Const(0), h) if pointerish(h) => Some(h.clone()),
+                _ => None,
+            };
+            if let Some(h) = hi {
+                st.vset(vdst, Prov::DynHi(Box::new((l, h))));
+            }
+        }
+        _ => {}
+    }
+}
+
 /// Transfer function of one instruction (records resources/loads in `plan`).
 fn step(st: &mut State, ins: &Inst, code_base: u64, plan: &mut Plan) {
+    // Operands of the tracked vector ops, read before the destination dies.
+    let vsrc = |st: &State, op: u16| if op >= crate::OP_VGPR0 { st.vget(op - crate::OP_VGPR0) } else { src_operand(st, ins, op) };
+    let (va, vb) = match ins.enc {
+        Enc::Vop1 | Enc::Vop2 | Enc::Vop3 => (vsrc(st, ins.src(0)), vsrc(st, ins.src(1))),
+        _ => (Prov::Unknown, Prov::Unknown),
+    };
+    // VGPR destinations lose their tracked values (memory loads: all of them).
+    match ins.enc {
+        Enc::Vop1 if !matches!(ins.op, 0 | 2) => {
+            st.vset(ins.vdst(), Prov::Unknown);
+            st.vset(ins.vdst() + 1, Prov::Unknown);
+        }
+        Enc::Vop2 if ins.op != 1 => {
+            st.vset(ins.vdst(), Prov::Unknown);
+            st.vset(ins.vdst() + 1, Prov::Unknown);
+        }
+        Enc::Vop3 if ins.op >= 0x100 && !matches!(ins.op, 0x101 | 0x182) => {
+            st.vset(ins.vdst(), Prov::Unknown);
+            st.vset(ins.vdst() + 1, Prov::Unknown);
+        }
+        Enc::Vintrp => st.vset(ins.vdst(), Prov::Unknown),
+        Enc::Ds | Enc::Flat | Enc::Mubuf | Enc::Mtbuf | Enc::Mimg => st.v.clear(),
+        _ => {}
+    }
     // SGPR spills through VGPR lanes.
     if let Some((write, vgpr, lane)) = ins.const_lane_op() {
         if write {
@@ -432,8 +552,12 @@ fn step(st: &mut State, ins: &Inst, code_base: u64, plan: &mut Plan) {
                 match ins.op {
                     31 => {
                         let pc = code_base + (ins.pc as u64 & 0xF_FFFF) + 4;
-                        st.set(d, Prov::PtrLo(Ptr::Abs(pc), 0));
-                        st.set(d + 1, Prov::PtrHi(Ptr::Abs(pc), 0));
+                        let (lo, hi) = (Prov::PtrLo(Ptr::Abs(pc), 0), Prov::PtrHi(Ptr::Abs(pc), 0));
+                        let l = plan.value(lo.clone());
+                        let h = plan.value(hi.clone());
+                        plan.inst_pc.insert(ins.pc, (l, h));
+                        st.set(d, lo);
+                        st.set(d + 1, hi);
                     }
                     3 => st.set(d, src_operand(st, ins, s)),
                     4 => {
@@ -614,6 +738,23 @@ fn step(st: &mut State, ins: &Inst, code_base: u64, plan: &mut Plan) {
                     },
                 };
                 if ins.op < 8 {
+                    // s_load_dword* through an address computed at run time
+                    // from a known pointer (`DynLo`/`DynHi`): read in the
+                    // shader through a window at the pointer, at the address's
+                    // distance from it.
+                    if let (Prov::DynLo(l), Prov::DynHi(lh)) = (st.get(ins.smrd_sbase()), st.get(ins.smrd_sbase() + 1)) {
+                        if *l == lh.0 {
+                            let dwords = vec![(*l).clone(), lh.1.clone(), Prov::Const(WINDOW_BYTES), Prov::Const(WINDOW_DWORD3)];
+                            let r = plan.resource(Resource { kind: ResKind::Buffer, dwords, written: false, read: true, formatted: false });
+                            plan.inst_res.insert(ins.pc, (r, None));
+                            let vi = plan.value(*l);
+                            plan.inst_dyn.insert(ins.pc, vi);
+                            for k in 0..n {
+                                st.set(d + k as u16, Prov::Unknown);
+                            }
+                            return;
+                        }
+                    }
                     // s_load_dword*: memory through a pointer.
                     match (st.ptr(ins.smrd_sbase()), off) {
                         (Some((p, bias)), Some(o)) => {
@@ -678,7 +819,11 @@ fn step(st: &mut State, ins: &Inst, code_base: u64, plan: &mut Plan) {
                 };
                 plan.inst_res.insert(ins.pc, (img, samp));
             }
-            Enc::Vop1 if ins.op == 2 => st.set(ins.vdst(), Prov::Unknown), // v_readfirstlane to SGPR
+            // v_readfirstlane to SGPR: tracked values carry over (copies of
+            // scalar provenance, run-time pointer halves).
+            Enc::Vop1 if ins.op == 2 => st.set(ins.vdst(), va.clone()),
+            // v_mov_b32: scalar provenance and tracked values move into VGPRs.
+            Enc::Vop1 if ins.op == 1 => st.vset(ins.vdst(), va.clone()),
             Enc::Vop3 => {
                 // VOPC in VOP3 form and VOP3b write SGPRs.
                 if ins.op < 0x100 {
@@ -700,8 +845,10 @@ fn step(st: &mut State, ins: &Inst, code_base: u64, plan: &mut Plan) {
             Enc::Vop2 if ins.op == 1 => st.set(ins.vdst(), Prov::Unknown), // v_readlane
             Enc::Vop2 if (37..=42).contains(&ins.op) => {
                 // v_add_i32 .. v_subbrev_u32 write their carry to VCC.
+                let carry_in = st.vcc_lo_of.clone();
                 st.set(crate::OP_VCC_LO, Prov::Unknown);
                 st.set(crate::OP_VCC_HI, Prov::Unknown);
+                vector_ptr_add(st, ins.op, ins.vdst(), va, vb, carry_in);
             }
             _ => {}
         }
@@ -729,6 +876,42 @@ mod tests {
         let plan = analyze(&p, 12, 0);
         assert!(plan.errors.is_empty(), "{:?}", plan.errors);
         assert!(plan.loads.iter().any(|l| l.ptr == Ptr::User(6) && l.offset == 0x30 && l.dwords == 4));
+    }
+
+    /// A record address computed in VGPRs from a loaded table pointer and
+    /// moved back with v_readfirstlane (SOTC's tiled light loop, cs
+    /// 0x105fcedd00): read through a window at the pointer.
+    #[test]
+    fn readfirstlane_pointer_load() {
+        let code = [
+            0xC08A_0100, // s_load_dwordx4 s[20:23], s[0:1], 0x0
+            0x4A0A_0016, // v_add_i32 v5, s22, v0
+            0x7E00_0217, // v_mov_b32 v0, s23
+            0x500C_0080, // v_addc_u32 v6, 0, v0
+            0x7E12_0506, // v_readfirstlane_b32 s9, v6
+            0x7E10_0505, // v_readfirstlane_b32 s8, v5
+            0xC086_0900, // s_load_dwordx4 s[12:15], s[8:9], 0x0
+            0xBF81_0000, // s_endpgm
+        ];
+        let p = crate::decode_program(&code).unwrap();
+        let plan = analyze(&p, 2, 0);
+        assert!(plan.errors.is_empty(), "{:?}", plan.errors);
+        let lo = Prov::Mem(Ptr::User(0), 8);
+        assert_eq!(plan.values, vec![lo.clone()]);
+        let pc = p[6].pc;
+        assert_eq!(plan.inst_dyn.get(&pc), Some(&0));
+        let (r, _) = plan.inst_res[&pc];
+        assert_eq!(plan.resources[r].dwords, vec![lo, Prov::Mem(Ptr::User(0), 12), Prov::Const(WINDOW_BYTES), Prov::Const(WINDOW_DWORD3)]);
+        // A constant added to the pointer instead of the run-time value: not
+        // a pointer pattern (0x50 + v1 is just an offset).
+        let code2 = [
+            0x4A0A_02FF, 0x0000_0050, // v_add_i32 v5, 0x50, v1
+            0x7E10_0505, // v_readfirstlane_b32 s8, v5
+            0xBF81_0000,
+        ];
+        let p2 = crate::decode_program(&code2).unwrap();
+        let plan2 = analyze(&p2, 2, 0);
+        assert!(plan2.values.is_empty());
     }
 
     /// A V# spilled into VGPR lanes (v_writelane) and restored (v_readlane)

@@ -181,7 +181,8 @@ fn eval<'a>(p: &'a Prov, user: &[u32], memo: &mut PtrMemo<'a>) -> Option<u32> {
         Prov::PtrLo(ptr, b) => Some((eval_ptr_m(ptr, user, memo)? + *b as u64) as u32),
         Prov::PtrHi(ptr, b) => Some(((eval_ptr_m(ptr, user, memo)? + *b as u64) >> 32) as u32),
         Prov::Op(o, ab) => Some(o.apply(eval(&ab.0, user, memo)?, eval(&ab.1, user, memo)?)),
-        Prov::Unknown => None,
+        // (Run-time values: the shader computes them.)
+        Prov::DynLo(_) | Prov::DynHi(_) | Prov::Unknown => None,
     }
 }
 
@@ -522,6 +523,9 @@ pub fn prepare_tess(sr: &StageRegs, mut tess: TessSpec) -> Result<Prepared, Stri
         super::shader_dump::dump(stage_name, addr, &user);
         return Err(format!("{:?} shader {addr:#x}: {}", sr.stage, plan.errors.join("; ")));
     }
+    if !plan.inst_dyn.is_empty() && crate::tune::get(crate::tune::DYN_LOADS) == 0 {
+        return Err(format!("{:?} shader {addr:#x}: scalar loads through run-time addresses disabled (tune dyn_loads)", sr.stage));
+    }
     // Resolve descriptors.
     let mut memo = PtrMemo::new();
     let mut resources = Vec::with_capacity(plan.resources.len());
@@ -571,7 +575,6 @@ pub fn prepare_tess(sr: &StageRegs, mut tess: TessSpec) -> Result<Prepared, Stri
     let mut spec = Spec {
         stage: sr.stage,
         user_sgprs,
-        code_base: addr,
         vs_vgpr_comp_cnt: (rsrc1 >> 24) & 3,
         vs_step_rates: if sr.stage == Stage::Vertex { [r.ctx(0xA2A8).max(1), r.ctx(0xA2A9).max(1)] } else { [1, 1] },
         vs_out_cntl: 0,
@@ -682,6 +685,10 @@ pub fn prepare_tess(sr: &StageRegs, mut tess: TessSpec) -> Result<Prepared, Stri
             ResolvedRes::Buffer(v) if !written => (v.base & 15) as u32,
             _ => 0,
         });
+    }
+    // Values the shader needs (see translate::values_offset).
+    for v in &plan.values {
+        sgpr_data.push(eval(v, &user, &mut memo).unwrap_or(0));
     }
     let written_buffers = analyzed.written_buffers.clone();
     let read_buffers = analyzed.read_buffers.clone();

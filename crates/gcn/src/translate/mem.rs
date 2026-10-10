@@ -95,6 +95,7 @@ pub fn stage_inputs(tr: &mut T) -> R<()> {
                 tr.set_sreg(s, v)?;
             }
             let idx = e(tr.b.load(tr.t.u32, None, lidx, None, []))?;
+            tr.local_index = Some(idx);
             let k63 = tr.u(63);
             tr.lane_id = Some(e(tr.b.bitwise_and(tr.t.u32, None, idx, k63))?);
             let lds_dwords = ((tr.spec.cs_rsrc2 >> 15) & 0x1FF) * 128;
@@ -108,6 +109,7 @@ pub fn stage_inputs(tr: &mut T) -> R<()> {
                 let pt = tr.b.type_pointer(None, StorageClass::Workgroup, arr);
                 let v = tr.global_var(pt, StorageClass::Workgroup);
                 tr.lds = Some(v);
+                tr.lds_len = n;
             }
         }
     }
@@ -268,6 +270,17 @@ pub fn smrd(tr: &mut T, ins: &Inst) -> R<()> {
     let byte_off = match ins.smrd_const_offset() {
         Some(b) => tr.u(b),
         None => tr.sreg(ins.smrd_offset())?,
+    };
+    // An address computed at run time from the window's pointer: its
+    // distance from the pointer (low dwords) is the offset into the window.
+    let byte_off = match tr.plan.inst_dyn.get(&ins.pc) {
+        Some(&vi) => {
+            let lo = tr.sreg(ins.smrd_sbase() as u32)?;
+            let base = tr.sgpr_data(super::values_offset(tr.plan) + vi as u32)?;
+            let dist = e(tr.b.i_sub(tr.t.u32, None, lo, base))?;
+            e(tr.b.i_add(tr.t.u32, None, byte_off, dist))?
+        }
+        None => byte_off,
     };
     let byte_off = match tr.buf_bias.get(&r) {
         Some(&b) => e(tr.b.i_add(tr.t.u32, None, byte_off, b))?,
@@ -1194,6 +1207,37 @@ fn sample(tr: &mut T, ins: &Inst, image: Word, img_ty: Word, si: Option<usize>, 
         cs.push(tr.to_f(v)?);
     }
     let lod_or_clamp = if has_l || has_cl { Some(next(tr)?) } else { None };
+    // Offsets of non-gather 2D samples move the coordinates by that many
+    // texels of the sampled level (Vulkan allows a non-constant Offset image
+    // operand only on gathers). Exact for _lz; _l uses floor(lod), implicit
+    // and gradient levels are taken as 0.
+    if let (Some(ov), false, ImageDim::D2 | ImageDim::D2Array) = (offset, gather, dim) {
+        let (u, i) = (tr.t.u32, tr.t.i32);
+        let (z, six, k8) = (tr.u(0), tr.u(6), tr.u(8));
+        let ox = e(tr.b.bit_field_s_extract(u, None, ov, z, six))?;
+        let oy = e(tr.b.bit_field_s_extract(u, None, ov, k8, six))?;
+        let zero_i = tr.to_i(z)?;
+        let level = match lod_or_clamp.filter(|_| has_l) {
+            Some(l) => {
+                let lf = tr.to_f(l)?;
+                let fl = tr.glsl1(f, GLOp::Floor, lf)?;
+                let li = e(tr.b.convert_f_to_s(i, None, fl))?;
+                tr.glsl2(i, GLOp::SMax, li, zero_i)?
+            }
+            None => zero_i,
+        };
+        tr.b.capability(Capability::ImageQuery);
+        let size_ty = if dim == ImageDim::D2 { tr.t.v2i } else { tr.b.type_vector(i, 3) };
+        let size = e(tr.b.image_query_size_lod(size_ty, None, image, level))?;
+        for (c, o) in [(0usize, ox), (1, oy)] {
+            let n = e(tr.b.composite_extract(i, None, size, [c as u32]))?;
+            let nf = e(tr.b.convert_s_to_f(f, None, n))?;
+            let oi = tr.to_i(o)?;
+            let of = e(tr.b.convert_s_to_f(f, None, oi))?;
+            let d = e(tr.b.f_div(f, None, of, nf))?;
+            cs[c] = e(tr.b.f_add(f, None, cs[c], d))?;
+        }
+    }
     let coord = match dim {
         ImageDim::Cube | ImageDim::CubeArray => {
             if dim == ImageDim::CubeArray {
@@ -1268,7 +1312,7 @@ fn sample(tr: &mut T, ins: &Inst, image: Word, img_ty: Word, si: Option<usize>, 
         }
         explicit = false;
     }
-    if let Some(ov) = offset {
+    if let Some(ov) = offset.filter(|_| gather) {
         if dim == ImageDim::D2 || dim == ImageDim::D2Array {
             let u = tr.t.u32;
             let z = tr.u(0);
@@ -1284,6 +1328,8 @@ fn sample(tr: &mut T, ins: &Inst, image: Word, img_ty: Word, si: Option<usize>, 
         } else {
             tr.warn(format!("{:#x}: sample offset on non-2D image ignored", ins.pc));
         }
+    } else if offset.is_some() && !matches!(dim, ImageDim::D2 | ImageDim::D2Array) {
+        tr.warn(format!("{:#x}: sample offset on non-2D image ignored", ins.pc));
     }
     if has_cl && !has_l && implicit_ok && !explicit {
         tr.warn(format!("{:#x}: min-lod clamp ignored", ins.pc));
