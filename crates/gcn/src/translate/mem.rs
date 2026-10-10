@@ -1071,11 +1071,12 @@ pub fn image(tr: &mut T, ins: &Inst) -> R<()> {
         NumClass::Uint => u,
     };
     let image = e(tr.b.load(img_ty, None, var, None, []))?;
-    // Writes dmask-selected components of a vec4 result to consecutive VGPRs.
-    let write_result = |tr: &mut T, res: Word| -> R<()> {
+    // Writes the `mask`-selected components of a vec4 result to consecutive
+    // VGPRs (the dmask; all four for gathers).
+    let write_result = |tr: &mut T, res: Word, mask: u32| -> R<()> {
         let mut k = 0;
         for c in 0..4 {
-            if dmask & (1 << c) != 0 {
+            if mask & (1 << c) != 0 {
                 let x = e(tr.b.composite_extract(comp_ty, None, res, [c]))?;
                 let xu = tr.to_u(x)?;
                 tr.set_vreg(vd + k, xu)?;
@@ -1104,7 +1105,7 @@ pub fn image(tr: &mut T, ins: &Inst) -> R<()> {
                 };
                 e(tr.b.image_fetch(res_ty, None, image, coord, Some(ImageOperands::LOD), [Operand::IdRef(lod)]))?
             };
-            write_result(tr, res)
+            write_result(tr, res, dmask)
         }
         8 | 9 => {
             let mut cs = Vec::new();
@@ -1181,7 +1182,7 @@ pub fn image(tr: &mut T, ins: &Inst) -> R<()> {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn sample(tr: &mut T, ins: &Inst, image: Word, img_ty: Word, si: Option<usize>, dim: ImageDim, res_ty: Word, write_result: &dyn Fn(&mut T, Word) -> R<()>) -> R<()> {
+fn sample(tr: &mut T, ins: &Inst, image: Word, img_ty: Word, si: Option<usize>, dim: ImageDim, res_ty: Word, write_result: &dyn Fn(&mut T, Word, u32) -> R<()>) -> R<()> {
     let f = tr.t.f32;
     let op = ins.op;
     let gather = op >= 64;
@@ -1411,7 +1412,9 @@ fn sample(tr: &mut T, ins: &Inst, image: Word, img_ty: Word, si: Option<usize>, 
     } else {
         e(tr.b.image_sample_implicit_lod(res_ty, None, simg, coord, if mask == ImageOperands::NONE { None } else { Some(mask) }, operands))?
     };
-    write_result(tr, res)
+    // A gather's dmask selects the component; its four texels' values
+    // always fill four VGPRs.
+    write_result(tr, res, if gather { 0xF } else { ins.mimg_dmask() })
 }
 
 // ---------------------------------------------------------------------------

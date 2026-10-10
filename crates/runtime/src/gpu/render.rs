@@ -1089,6 +1089,11 @@ pub struct Renderer {
     /// RT image write counters for texture shadow copies.
     write_gen: FastMap<ImageKey, u64>,
     shadows: FastMap<(ImageKey, u32, u32, vk::Format), (ImageKey, u64)>,
+    /// Attachments of the draw being prepared: their images keep their keys
+    /// until it is recorded (`grow_levels` leaves them alone).
+    draw_targets: smallvec::SmallVec<[ImageKey; 9]>,
+    /// Images replaced by ones with more mip levels (`grow_levels`).
+    grown: u64,
     /// VRAM accounting (see `housekeeping`): device memory of all images and
     /// of the GPU (de)tiling element maps; images evicted (count, bytes);
     /// released objects with the batch sequence after which they are freed;
@@ -1303,6 +1308,8 @@ pub fn init() -> Result<(), String> {
             vcache: None,
             write_gen: FastMap::default(),
             shadows: FastMap::default(),
+            draw_targets: smallvec::SmallVec::new(),
+            grown: 0,
             image_bytes: 0,
             tile_map_bytes: 0,
             evicted: (0, 0),
@@ -2043,6 +2050,82 @@ impl Renderer {
             .max_by_key(|k| k.layers)
     }
 
+    /// A view of mip level `level` (`levels` = the descriptor's last level
+    /// + 1) when the image at its address has fewer levels: chains written
+    /// level by level (depth pyramids: level 0 by one kernel, then each
+    /// level from the previous one) start as single-level images. Replaces
+    /// the image with one of `levels` levels holding its old levels (views
+    /// would otherwise clamp to the last existing level and every level
+    /// would land in level 0). Not for this draw's attachments.
+    fn grow_levels(&mut self, old: ImageKey, level: u32, levels: u32) -> Result<ImageKey, String> {
+        if level < old.levels.max(1) || levels <= old.levels || old.depth || old.ty3d || self.draw_targets.contains(&old) {
+            return Ok(old);
+        }
+        let new = ImageKey { levels, ..old };
+        self.init_image(new)?;
+        self.begin();
+        self.end_rendering();
+        if self.barrier_needed {
+            global_barrier(self.cmd);
+            self.barrier_needed = false;
+        }
+        let regions: Vec<vk::ImageCopy> = (0..old.levels.max(1))
+            .map(|l| {
+                let sub = vk::ImageSubresourceLayers { aspect_mask: vk::ImageAspectFlags::COLOR, mip_level: l, base_array_layer: 0, layer_count: old.layers.max(1) };
+                vk::ImageCopy { src_subresource: sub, src_offset: vk::Offset3D::default(), dst_subresource: sub, dst_offset: vk::Offset3D::default(), extent: vk::Extent3D { width: (old.width >> l).max(1), height: (old.height >> l).max(1), depth: 1 } }
+            })
+            .collect();
+        unsafe { ctx().device.cmd_copy_image(self.cmd, self.images[&old].image, vk::ImageLayout::GENERAL, self.images[&new].image, vk::ImageLayout::GENERAL, &regions) };
+        self.barrier_needed = true;
+        self.mark(|| "level grow copy".into());
+        // The new image takes over the old one's state and index entries.
+        let o = self.images.remove(&old).unwrap();
+        let n = self.images.get_mut(&new).unwrap();
+        n.gpu_written = o.gpu_written;
+        n.uploaded_hash = o.uploaded_hash;
+        n.validated = o.validated;
+        n.upload_batch = o.upload_batch;
+        n.storage_ok = o.storage_ok;
+        n.tile_index = o.tile_index;
+        n.cpu_checked = o.cpu_checked;
+        n.pitch = o.pitch;
+        n.guest_stale = o.guest_stale;
+        n.stale_stamp = o.stale_stamp;
+        n.reuse_checked = o.reuse_checked;
+        n.edges = o.edges;
+        n.last_write = o.last_write;
+        n.last_write_frame = o.last_write_frame;
+        n.meta = o.meta;
+        n.meta_dirty = o.meta_dirty;
+        n.meta_fill = o.meta_fill;
+        n.meta_listed = o.meta_listed;
+        n.guest_newer = o.guest_newer;
+        n.last_used = o.last_used;
+        for k in self.meta_images.iter_mut().chain(self.stale.values_mut().flatten()) {
+            if *k == old {
+                *k = new;
+            }
+        }
+        if let Some(v) = self.by_base.get_mut(&old.base) {
+            v.retain(|x| *x != old);
+        }
+        if let Some(v) = self.img_bases.get_mut(&old.base) {
+            v.retain(|x| x.0 != old);
+        }
+        if let Some(g) = self.write_gen.remove(&old) {
+            self.write_gen.insert(new, g);
+        }
+        self.shadows.retain(|sk, (dk, _)| sk.0 != old && *dk != old);
+        self.image_bytes -= o.bytes;
+        // (Used by the batch being recorded: freed once it completes.)
+        self.retired.push((self.last_seq + 1, Retired::Image(o.image, o.memory, o.views.values().copied().collect())));
+        self.grown += 1;
+        if self.grown <= 20 {
+            crate::info!("image {:#x} {}x{}x{} {:?}: {} -> {} mip levels (view of level {level})", old.base, old.width, old.height, old.layers, old.format, old.levels, levels);
+        }
+        Ok(new)
+    }
+
     /// Several images can alias one guest surface with different sizes: a
     /// render target with padded dimensions (1920x1088) and a texture or
     /// storage image of the visible size (1920x1080) written by compute
@@ -2768,6 +2851,7 @@ impl Renderer {
         // GPU-written image with the same size at this address?
         if let Some(k) = self.find_compatible(key) {
             if self.images[&k].gpu_written || storage {
+                let k = self.grow_levels(k, view_level, levels)?;
                 self.sync_alias(k)?;
                 if storage {
                     self.note_storage_write(k);
@@ -4417,6 +4501,7 @@ impl Renderer {
     // Draw
 
     fn draw_inner(&mut self, cp: &CommandProcessor, kind: &'static str, count: u32, index_addr: u64) -> Result<(), String> {
+        self.draw_targets.clear();
         let mut tl = unsafe { core::arch::x86_64::_rdtsc() };
         macro_rules! phase {
             ($i:expr) => {{
@@ -4556,6 +4641,7 @@ impl Renderer {
         let dctl = regs.ctx(0xA200);
         let depth_used = dctl & 0x7 != 0 || regs.ctx(0xA000) & 3 != 0;
         let depth = if depth_used { self.depth_target(regs)? } else { None };
+        self.draw_targets = colors.iter().flatten().map(|a| a.key).chain(depth.map(|d| d.key)).collect();
         self.apply_meta_clears(regs, &colors, depth);
         if trace_frame() {
             let res: Vec<String> = std::iter::once(&vs).chain(ps.iter()).flat_map(|p| stage_res_summary(p)).collect();
@@ -5518,6 +5604,7 @@ impl Renderer {
     /// Ok(false): the indirect form is not possible for this dispatch (the
     /// caller then waits for its arguments and dispatches directly).
     fn dispatch_inner(&mut self, cp: &CommandProcessor, x: u32, y: u32, z: u32, indirect: Option<u64>) -> Result<bool, String> {
+        self.draw_targets.clear();
         super::set_phase(super::phase::DISPATCH, ((cp.regs.sh(0x2E0C) as u64) | ((cp.regs.sh(0x2E0D) as u64) << 32)) << 8);
         if trace_frame() {
             self.flush();
@@ -7054,12 +7141,14 @@ impl Renderer {
         let mut keys: Vec<ImageKey> = self
             .images
             .iter()
-            .filter(|(k, i)| i.gpu_written && !k.ty3d && (bases.is_empty() || bases.contains(&(k.base & 0x0FFF_FFFF_FFFF_FFFF))))
+            .filter(|(k, i)| i.gpu_written && (bases.is_empty() || bases.contains(&(k.base & 0x0FFF_FFFF_FFFF_FFFF))))
             .map(|(k, _)| *k)
             .collect();
         keys.sort_by_key(|k| (k.base, k.width, k.height));
         for k in keys {
-            for layer in 0..k.layers.min(6) {
+            // 3D images: a few depth slices (`layers` holds the depth).
+            let slices: Vec<u32> = if k.ty3d { [0, 1, 4, 16, 32, k.layers - 1].into_iter().filter(|&z| z < k.layers).collect() } else { (0..k.layers.min(6)).collect() };
+            for layer in slices {
                 self.dump_image(&dir, k, layer, "");
             }
         }
@@ -7085,8 +7174,8 @@ impl Renderer {
             buffer_offset: off,
             buffer_row_length: 0,
             buffer_image_height: 0,
-            image_subresource: vk::ImageSubresourceLayers { aspect_mask: aspect, mip_level: 0, base_array_layer: layer, layer_count: 1 },
-            image_offset: vk::Offset3D::default(),
+            image_subresource: vk::ImageSubresourceLayers { aspect_mask: aspect, mip_level: 0, base_array_layer: if k.ty3d { 0 } else { layer }, layer_count: 1 },
+            image_offset: vk::Offset3D { x: 0, y: 0, z: if k.ty3d { layer as i32 } else { 0 } },
             image_extent: vk::Extent3D { width: k.width, height: k.height, depth: 1 },
         };
         unsafe { ctx().device.cmd_copy_image_to_buffer(self.cmd, self.images[&k].image, vk::ImageLayout::GENERAL, self.ring.buffer, &[region]) };
@@ -7094,9 +7183,13 @@ impl Renderer {
         let raw = unsafe { std::slice::from_raw_parts(self.ring.ptr.add(off as usize), size as usize) }.to_vec();
         let (rgba, stats) = to_viewable(view_fmt, &raw, k.width, k.height);
         crate::info!("dump {prefix}{:#x} {}x{} layer {} {:?}: {}", k.base, k.width, k.height, layer, k.format, stats);
+        let name = format!("{prefix}img_{:x}_{}x{}_l{}_{:?}", k.base, k.width, k.height, layer, k.format);
         if let Some(px) = rgba {
-            let name = format!("{prefix}img_{:x}_{}x{}_l{}_{:?}.png", k.base, k.width, k.height, layer, k.format);
-            let _ = std::fs::write(dir.join(name), super::texdump::png(k.width, k.height, &px));
+            let _ = std::fs::write(dir.join(format!("{name}.png")), super::texdump::png(k.width, k.height, &px));
+        }
+        // SOTC_DUMP_RAW=1: the texels too (tightly packed rows).
+        if std::env::var_os("SOTC_DUMP_RAW").is_some() {
+            let _ = std::fs::write(dir.join(format!("{name}.bin")), &raw);
         }
     }
 
@@ -7204,6 +7297,11 @@ fn to_viewable(f: vk::Format, raw: &[u8], w: u32, h: u32) -> (Option<Vec<u8>>, S
             [v, v, v, 1.0]
         })),
         F::R8_UNORM => chans.extend(raw.iter().map(|&v| [v as f32 / 255.0, v as f32 / 255.0, v as f32 / 255.0, 1.0])),
+        F::R8G8_UNORM => chans.extend(raw.chunks_exact(2).map(|p| [p[0] as f32 / 255.0, p[1] as f32 / 255.0, 0.0, 1.0])),
+        F::A2B10G10R10_UNORM_PACK32 => chans.extend(raw.chunks_exact(4).map(|p| {
+            let v = u32::from_le_bytes([p[0], p[1], p[2], p[3]]);
+            [(v & 0x3FF) as f32 / 1023.0, ((v >> 10) & 0x3FF) as f32 / 1023.0, ((v >> 20) & 0x3FF) as f32 / 1023.0, (v >> 30) as f32 / 3.0]
+        })),
         F::B10G11R11_UFLOAT_PACK32 => chans.extend(raw.chunks_exact(4).map(|p| {
             let v = u32::from_le_bytes([p[0], p[1], p[2], p[3]]);
             let f11 = |x: u32| { let e = ((x >> 6) & 0x1F) as i32; let m = (x & 0x3F) as f32; if e == 0 { m * 2f32.powi(-20) } else { (1.0 + m / 64.0) * 2f32.powi(e - 15) } };
@@ -7212,22 +7310,49 @@ fn to_viewable(f: vk::Format, raw: &[u8], w: u32, h: u32) -> (Option<Vec<u8>>, S
         })),
         _ => return (None, format!("format not viewable ({} bytes)", raw.len())),
     }
+    // Statistics over finite values; NaN/inf counted separately.
     let mut mn = [f32::INFINITY; 4];
     let mut mx = [f32::NEG_INFINITY; 4];
     let mut sum = [0f64; 4];
+    let mut fin = [0usize; 4];
+    let mut bad = [0usize; 4];
     for c in &chans {
         for i in 0..4 {
-            mn[i] = mn[i].min(c[i]);
-            mx[i] = mx[i].max(c[i]);
-            sum[i] += c[i] as f64;
+            if c[i].is_finite() {
+                mn[i] = mn[i].min(c[i]);
+                mx[i] = mx[i].max(c[i]);
+                sum[i] += c[i] as f64;
+                fin[i] += 1;
+            } else {
+                bad[i] += 1;
+            }
         }
     }
-    let stats = format!(
-        "min [{:.3} {:.3} {:.3} {:.3}] max [{:.3} {:.3} {:.3} {:.3}] mean [{:.3} {:.3} {:.3} {:.3}]",
-        mn[0], mn[1], mn[2], mn[3], mx[0], mx[1], mx[2], mx[3],
-        sum[0] / n as f64, sum[1] / n as f64, sum[2] / n as f64, sum[3] / n as f64
+    let mean = |i: usize| sum[i] / fin[i].max(1) as f64;
+    let mut stats = format!(
+        "min [{:.4} {:.4} {:.4} {:.4}] max [{:.4} {:.4} {:.4} {:.4}] mean [{:.4} {:.4} {:.4} {:.4}]",
+        mn[0], mn[1], mn[2], mn[3], mx[0], mx[1], mx[2], mx[3], mean(0), mean(1), mean(2), mean(3)
     );
-    let px: Vec<u8> = chans.iter().flat_map(|c| [c[0], c[1], c[2]].map(|v| (v.clamp(0.0, 1.0) * 255.0) as u8).into_iter().chain([255])).collect();
+    if bad.iter().any(|&b| b > 0) {
+        stats += &format!(" non-finite [{} {} {} {}] of {n}", bad[0], bad[1], bad[2], bad[3]);
+    }
+    // PNG: dark or HDR images scaled so the 99th percentile of their finite
+    // RGB values maps to white; non-finite pixels magenta.
+    let mut vals: Vec<f32> = chans.iter().flat_map(|c| [c[0], c[1], c[2]]).filter(|v| v.is_finite() && *v > 0.0).collect();
+    let p99 = if vals.is_empty() {
+        0.0
+    } else {
+        let k = (vals.len() - 1) * 99 / 100;
+        *vals.select_nth_unstable_by(k, |a, b| a.total_cmp(b)).1
+    };
+    let scale = if p99 > 0.0 && !(0.25..=1.0).contains(&p99) { 1.0 / p99 } else { 1.0 };
+    if scale != 1.0 {
+        stats += &format!(" (png scaled x{scale:.3})");
+    }
+    let px: Vec<u8> = chans
+        .iter()
+        .flat_map(|c| if c[..3].iter().all(|v| v.is_finite()) { [c[0], c[1], c[2]].map(|v| ((v * scale).clamp(0.0, 1.0) * 255.0) as u8) } else { [255, 0, 255] }.into_iter().chain([255]))
+        .collect();
     (Some(px), stats)
 }
 
