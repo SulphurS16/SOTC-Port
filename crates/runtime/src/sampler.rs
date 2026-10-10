@@ -1,5 +1,5 @@
-//! Sampling profiler for one host thread (SOTC_SAMPLE=<thread name>, e.g.
-//! `GPU-gfx`). About every millisecond the thread is suspended, its
+//! Sampling profiler for host threads (SOTC_SAMPLE=<thread name>[,...], e.g.
+//! `GPU-gfx,GPU-complete`). About every millisecond the thread is suspended, its
 //! instruction pointer and callers (x64 unwind data of any module) are
 //! recorded, and it is resumed. Every 10 s the functions with the most
 //! samples (self and inclusive) are logged, symbolized from sotc.pdb (and
@@ -13,6 +13,12 @@
 //! Spikes: the last seconds of samples are kept; `spike(t0, t1, label)`
 //! (the GPU thread calls it for submissions over SOTC_SAMPLE_SPIKE_MS, default
 //! 25) logs the functions sampled in that window alone.
+//! The PDB only has public symbols (the build's debug information is DWARF):
+//! code in other functions is named after the public symbol before it. Exact
+//! names, inlined frames and lines: every distinct stack with its sample
+//! count and the modules it touches are written to `samples-<thread>.txt` in
+//! the run directory (rewritten every 10 s), which `tools/profile.py`
+//! symbolizes from the executable's DWARF with llvm-symbolizer.
 
 use std::collections::{HashMap, HashSet};
 use std::os::windows::ffi::OsStrExt;
@@ -61,7 +67,7 @@ pub fn spike(t0: std::time::Instant, t1: std::time::Instant, label: String) {
 /// SOTC_SAMPLE names.
 pub fn register_current_thread(name: &str) {
     let Ok(want) = std::env::var("SOTC_SAMPLE") else { return };
-    if want != name {
+    if !want.split(',').any(|w| w.trim() == name) {
         return;
     }
     let mut h: HANDLE = std::ptr::null_mut();
@@ -100,6 +106,8 @@ fn run(h: HANDLE, name: String) {
     let mut names: HashMap<u64, String> = HashMap::new();
     let mut sym_ready = false;
     let mut recent: std::collections::VecDeque<(std::time::Instant, Vec<u64>)> = std::collections::VecDeque::with_capacity(KEEP);
+    // Distinct stacks of the whole run and their sample counts.
+    let mut stacks: HashMap<Vec<u64>, u64> = HashMap::new();
     let init_sym = || {
         // sotc.pdb sits next to the executable.
         let dir: Vec<u16> = std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.as_os_str().to_owned())).unwrap_or_default().encode_wide().chain([0]).collect();
@@ -177,6 +185,7 @@ fn run(h: HANDLE, name: String) {
             report_spike(&name, t0, t1, &label, &recent, (lo, hi), &mut names);
         }
         n += 1;
+        *stacks.entry(frames[..k].to_vec()).or_default() += 1;
         *leaf.entry(frames[0]).or_default() += 1;
         if frames[0] < lo || frames[0] >= hi {
             let caller = frames[..k].iter().copied().find(|&f| f >= lo && f < hi).unwrap_or(0);
@@ -214,6 +223,7 @@ fn run(h: HANDLE, name: String) {
                 sym_ready = true;
             }
             report(&name, n, &leaf, &incl, &outside, &mut names);
+            write_stacks(&name, &stacks);
             if focus {
                 report_focus(&name, n, &edges, &mut names);
             }
@@ -229,6 +239,48 @@ fn run(h: HANDLE, name: String) {
             last = std::time::Instant::now();
         }
     }
+}
+
+/// Writes `samples-<thread>.txt`: `# module <base> <size> <path>` lines for
+/// the modules the stacks touch, then `<count> <frame>...` per distinct
+/// stack (absolute addresses, leaf first; callers are return addresses).
+fn write_stacks(thread: &str, stacks: &HashMap<Vec<u64>, u64>) {
+    use windows_sys::Win32::System::LibraryLoader::{GetModuleFileNameW, GetModuleHandleExW, GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT};
+    let Some(dir) = crate::run_dir() else { return };
+    let mut modules: std::collections::BTreeMap<u64, (u64, String)> = std::collections::BTreeMap::new();
+    let mut seen: HashSet<u64> = HashSet::new();
+    for f in stacks.keys().flatten() {
+        if !seen.insert(*f) || modules.range(..=*f).next_back().is_some_and(|(b, (s, _))| f - b < *s) {
+            continue;
+        }
+        let mut h = std::ptr::null_mut();
+        if unsafe { GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, *f as *const u16, &mut h) } == 0 {
+            continue;
+        }
+        let base = h as u64;
+        let mut buf = [0u16; 520];
+        let len = unsafe { GetModuleFileNameW(h, buf.as_mut_ptr(), buf.len() as u32) } as usize;
+        let size = unsafe {
+            let nt = base + std::ptr::read_unaligned((base + 0x3C) as *const u32) as u64;
+            std::ptr::read_unaligned((nt + 0x50) as *const u32) as u64
+        };
+        modules.insert(base, (size, String::from_utf16_lossy(&buf[..len])));
+    }
+    let mut out = String::new();
+    for (b, (s, p)) in &modules {
+        out.push_str(&format!("# module {b:#x} {s:#x} {p}\n"));
+    }
+    let mut v: Vec<(&Vec<u64>, &u64)> = stacks.iter().collect();
+    v.sort_by(|a, b| b.1.cmp(a.1));
+    for (frames, c) in v {
+        out.push_str(&c.to_string());
+        for f in frames {
+            out.push_str(&format!(" {f:#x}"));
+        }
+        out.push('\n');
+    }
+    let name: String = thread.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else { '_' }).collect();
+    let _ = std::fs::write(dir.join(format!("samples-{name}.txt")), out);
 }
 
 /// The functions sampled in [t0, t1]: self time, inclusive time (sotc

@@ -225,6 +225,8 @@ struct Slot {
     desc_pool: vk::DescriptorPool,
     /// Timestamp queries of the batch (SOTC_GPU_PROFILE; null otherwise).
     queries: vk::QueryPool,
+    /// Timestamps at the start and end of the batch (GPU execution time).
+    exec: vk::QueryPool,
     /// Sequence number of the batch last submitted from this slot (0 = none).
     seq: u64,
 }
@@ -495,7 +497,26 @@ fn fill_element(dfmt: u8, nfmt: u8, dst_sel: u16, w: &[u32; 4]) -> Option<Vec<u8
 }
 
 /// Clear color of an image of `format` whose texels hold the bytes `e`.
+/// The clear value of an integer-format image whose texels are the element
+/// `e` (any bit pattern clears exactly).
+fn int_clear_for(format: vk::Format, e: &[u8]) -> Option<vk::ClearColorValue> {
+    let bytes = match (format, e.len()) {
+        (vk::Format::R32_UINT | vk::Format::R32_SINT, 4) | (vk::Format::R32G32_UINT, 8) | (vk::Format::R32G32B32A32_UINT, 16) => 4,
+        (vk::Format::R16_UINT, 2) | (vk::Format::R16G16_UINT, 4) | (vk::Format::R16G16B16A16_UINT, 8) => 2,
+        (vk::Format::R8_UINT, 1) | (vk::Format::R8G8_UINT, 2) | (vk::Format::R8G8B8A8_UINT | vk::Format::R8G8B8A8_SINT, 4) => 1,
+        _ => return None,
+    };
+    let mut v = [0u32; 4];
+    for (i, c) in e.chunks(bytes).enumerate().take(4) {
+        v[i] = c.iter().rev().fold(0, |a, &b| a << 8 | b as u32);
+    }
+    Some(vk::ClearColorValue { uint32: v })
+}
+
 fn clear_color_for(format: vk::Format, e: &[u8]) -> Option<vk::ClearColorValue> {
+    if let Some(c) = int_clear_for(format, e) {
+        return Some(c);
+    }
     let h = |i: usize| -> f32 {
         let v = u16::from_le_bytes([e[2 * i], e[2 * i + 1]]) as u32;
         let (s, ex, m) = (v >> 15, (v >> 10) & 0x1F, v & 0x3FF);
@@ -565,6 +586,8 @@ impl Ranges {
 struct Completion {
     seq: u64,
     fence: vk::Fence,
+    /// The batch's start/end timestamps (null: none).
+    exec: vk::QueryPool,
     ring_ptr: *mut u8,
     writebacks: Vec<(u64, u64, u64)>,
     /// Per write-back: the host-ring offset and dwords of its page bitmap
@@ -612,6 +635,10 @@ static DONE_CV: parking_lot::Condvar = parking_lot::Condvar::new();
 /// Diagnostics (SOTC_PERF): host-observed GPU busy time and CP waits for
 /// pending guest-memory writes, in nanoseconds.
 pub static GPU_BUSY_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// GPU execution time of the batches (their start/end timestamps), ns.
+/// (GPU_BUSY_NS also counts the time the completion thread was late to
+/// notice a finished batch, e.g. while writing back the previous one.)
+pub static GPU_EXEC_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub static SYNC_WAIT_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// DMA_DATA memory copies the GPU did not take (`dma_on_gpu`), by reason
 /// (`DMA_DECLINE_REASONS`).
@@ -621,8 +648,13 @@ pub const DMA_DECLINE_REASONS: [&str; 6] = ["off/size/alignment/overlap", "sourc
 static LAST_FENCE_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static LAST_WB_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static LAST_WB_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-/// Bytes written back to guest memory by completions (SOTC_PERF).
+/// Bytes written back to guest memory by completions and the time spent
+/// doing it (ns, write-watch resets included) (SOTC_PERF).
 pub static WB_BYTES_SUM: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static WB_NS_SUM: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Of that: write-watch resets (calls, ns).
+pub static WB_RESETS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static WB_RESET_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 fn push_completion(mut c: Completion) {
     let spans = c.writebacks.iter().map(|&(w, _, n)| (w, w + n)).chain(c.actions.iter().filter_map(|a| a.span()).map(|(a, n)| (a, a + n)));
@@ -657,6 +689,13 @@ fn completion_thread() {
             let start = c.submitted.max(last_done);
             GPU_BUSY_NS.fetch_add(now.saturating_duration_since(start).as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
             last_done = now;
+            if c.exec != vk::QueryPool::null() {
+                let mut ts = [0u64; 2];
+                if unsafe { ctx().device.get_query_pool_results(c.exec, 0, &mut ts, vk::QueryResultFlags::TYPE_64) }.is_ok() {
+                    let ns = (ts[1].saturating_sub(ts[0]) as f64 * ctx().limits.timestamp_period as f64) as u64;
+                    GPU_EXEC_NS.fetch_add(ns, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
         }
         if let Some((pool, labels)) = &c.profile {
             record_profile(*pool, labels);
@@ -671,18 +710,34 @@ fn completion_thread() {
             for (k, &(addr, off, size)) in c.writebacks.iter().enumerate() {
                 if let Some((bits, words)) = c.wb_bits.get(k).copied().flatten() {
                     // Marked pages only (mirror-resident data: the write watch
-                    // forgets these writes too).
+                    // forgets these writes too), in runs of consecutive pages:
+                    // each reset is a system call costing tens of microseconds.
                     let head = addr & 0xFFF;
                     let bm = unsafe { std::slice::from_raw_parts(c.ring_ptr.add(bits as usize) as *const u32, words as usize) };
-                    for page in 0..(head + size).div_ceil(4096) {
-                        if bm.get((page / 32) as usize).is_none_or(|w| w >> (page % 32) & 1 == 0) {
+                    let pages = (head + size).div_ceil(4096);
+                    let marked = |p: u64| bm.get((p / 32) as usize).is_some_and(|w| w >> (p % 32) & 1 != 0);
+                    let mut page = 0;
+                    while page < pages {
+                        if bm.get((page / 32) as usize).is_some_and(|&w| w == 0) {
+                            page = (page / 32 + 1) * 32;
                             continue;
                         }
-                        let start = (page * 4096).saturating_sub(head);
-                        let end = ((page + 1) * 4096 - head).min(size);
+                        if !marked(page) {
+                            page += 1;
+                            continue;
+                        }
+                        let first = page;
+                        while page < pages && marked(page) {
+                            page += 1;
+                        }
+                        let start = (first * 4096).saturating_sub(head);
+                        let end = (page * 4096 - head).min(size);
                         let src = unsafe { std::slice::from_raw_parts(c.ring_ptr.add((off + start) as usize), (end - start) as usize) };
                         resources::copy_to_guest(src, addr + start);
+                        let tr = std::time::Instant::now();
                         crate::mem::reset_write_watch(addr + start, end - start);
+                        WB_RESET_NS.fetch_add(tr.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+                        WB_RESETS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         wb_bytes += end - start;
                     }
                     continue;
@@ -696,6 +751,7 @@ fn completion_thread() {
             }
         }
         LAST_WB_NS.store(tw.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+        WB_NS_SUM.fetch_add(tw.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
         LAST_WB_BYTES.store(wb_bytes, std::sync::atomic::Ordering::Relaxed);
         WB_BYTES_SUM.fetch_add(wb_bytes, std::sync::atomic::Ordering::Relaxed);
         for a in &c.actions {
@@ -985,6 +1041,13 @@ pub struct Renderer {
     /// Shader of the draw/dispatch being recorded (diagnostics); commands
     /// recorded in the current batch.
     cur_shader: u64,
+    /// The shader being prepared (SOTC_PERF: `GUARD_SITES`): pixel or
+    /// compute shader, vertex shader.
+    prep_shader: u64,
+    prep_vs: u64,
+    /// SOTC_PERF: recent `note_pending_gpu_write` calls (base, len, shader,
+    /// batch).
+    pending_log: Vec<(u64, u64, u64, u64)>,
     batch_cmds: u64,
     /// Draws/dispatches whose descriptors were rewritten in a new batch
     /// because the ring filled up during preparation.
@@ -1117,6 +1180,7 @@ pub fn init() -> Result<(), String> {
                 } else {
                     vk::QueryPool::null()
                 },
+                exec: c.device.create_query_pool(&vk::QueryPoolCreateInfo::default().query_type(vk::QueryType::TIMESTAMP).query_count(2), None).unwrap_or(vk::QueryPool::null()),
                 seq: 0,
             });
         }
@@ -1217,6 +1281,9 @@ pub fn init() -> Result<(), String> {
             img_bases: std::collections::BTreeMap::new(),
             img_max_bytes: 0,
             cur_shader: 0,
+            prep_shader: 0,
+            prep_vs: 0,
+            pending_log: Vec::new(),
             batch_cmds: 0,
             ring_retries: 0,
             desc_retry: false,
@@ -1335,6 +1402,9 @@ pub fn occlusion_write(addr: u64, queries: &[u32]) {
 /// guest memory (writer and target), render-target reloads by target, and
 /// submitted batches by closing call site (count, commands recorded).
 pub static NEWER_SITES: parking_lot::Mutex<Option<HashMap<String, u64>>> = parking_lot::Mutex::new(None);
+/// Shader preparations that waited for pending GPU writes to the memory they
+/// read (reader, address, covering write) (SOTC_PERF).
+pub static GUARD_SITES: parking_lot::Mutex<Option<HashMap<String, u64>>> = parking_lot::Mutex::new(None);
 pub static RELOAD_SITES: parking_lot::Mutex<Option<HashMap<String, u64>>> = parking_lot::Mutex::new(None);
 /// SOTC_PERF: texture uploads by texture (count, microseconds reading/detiling).
 pub static UPLOAD_SITES: parking_lot::Mutex<Option<HashMap<String, (u64, u64)>>> = parking_lot::Mutex::new(None);
@@ -1470,6 +1540,13 @@ impl Renderer {
             c.device.begin_command_buffer(self.cmd, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)).ok();
         }
         global_barrier(self.cmd);
+        let exec = self.slots[self.cur].exec;
+        if exec != vk::QueryPool::null() {
+            unsafe {
+                c.device.cmd_reset_query_pool(self.cmd, exec, 0, 2);
+                c.device.cmd_write_timestamp(self.cmd, vk::PipelineStageFlags::TOP_OF_PIPE, exec, 0);
+            }
+        }
         self.recording = true;
         self.dyn_state = None;
         self.bound_gfx = vk::Pipeline::null();
@@ -1700,7 +1777,7 @@ impl Renderer {
             }
             // Ordering-only completion (nothing new to wait for on the GPU).
             self.last_seq += 1;
-            push_completion(Completion { seq: self.last_seq, fence: vk::Fence::null(), ring_ptr: self.ring.ptr, writebacks, wb_bits, dev_writes, mirror_writes, zc_writes, zc_reads: Ranges::default(), actions, submitted: std::time::Instant::now(), profile: None, cpu_span: None });
+            push_completion(Completion { seq: self.last_seq, fence: vk::Fence::null(), exec: vk::QueryPool::null(), ring_ptr: self.ring.ptr, writebacks, wb_bits, dev_writes, mirror_writes, zc_writes, zc_reads: Ranges::default(), actions, submitted: std::time::Instant::now(), profile: None, cpu_span: None });
             return self.last_seq;
         }
         self.end_rendering();
@@ -1708,6 +1785,9 @@ impl Renderer {
         let c = ctx();
         let slot = &mut self.slots[self.cur];
         unsafe {
+            if slot.exec != vk::QueryPool::null() {
+                c.device.cmd_write_timestamp(slot.cmd, vk::PipelineStageFlags::BOTTOM_OF_PIPE, slot.exec, 1);
+            }
             c.device.end_command_buffer(slot.cmd).ok();
             if let Err(e) = c.submit(slot.cmd, &[], &[], slot.fence) {
                 crate::error!("render submit: {e}");
@@ -1720,7 +1800,7 @@ impl Renderer {
         slot.seq = self.last_seq;
         let profile = (slot.queries != vk::QueryPool::null() && self.marks.len() > 1).then(|| (slot.queries, std::mem::take(&mut self.marks)));
         let zc_reads = std::mem::take(&mut self.zc_reads);
-        push_completion(Completion { seq: self.last_seq, fence: slot.fence, ring_ptr: self.ring.ptr, writebacks, wb_bits, dev_writes, mirror_writes, zc_writes, zc_reads, actions, submitted: std::time::Instant::now(), profile, cpu_span: None });
+        push_completion(Completion { seq: self.last_seq, fence: slot.fence, exec: slot.exec, ring_ptr: self.ring.ptr, writebacks, wb_bits, dev_writes, mirror_writes, zc_writes, zc_reads, actions, submitted: std::time::Instant::now(), profile, cpu_span: None });
         self.recording = false;
         self.batch += 1;
         // Move to the next slot once its previous batch has completed.
@@ -2030,6 +2110,12 @@ impl Renderer {
     fn note_pending_gpu_write(&mut self, base: u64, len: u64) {
         self.vcache_invalidate(base, len);
         let seq = self.last_seq + 1;
+        if perf_on() {
+            if self.pending_log.len() >= 4096 {
+                self.pending_log.drain(..2048);
+            }
+            self.pending_log.push((base, len, self.cur_shader, seq));
+        }
         if len > SURFACE_WRITE_MAX {
             self.gpu_pending_all = seq;
             return;
@@ -2063,6 +2149,26 @@ impl Renderer {
             return false;
         }
         self.prepare_syncs += 1;
+        if perf_on() {
+            // What was read, by which command, and the pending write that
+            // covers it (this batch's write-backs, else in flight).
+            let mut g = GUARD_SITES.lock();
+            let m = g.get_or_insert_with(HashMap::new);
+            for &a in reads {
+                if !self.gpu_pending_pages.get(&(a >> 12)).is_some_and(|&s| s > done) && self.gpu_pending_all <= done {
+                    continue;
+                }
+                let w = self.writebacks.iter().rev().find(|w| w.base <= a && a < w.base + w.size).map(|w| (w.base, w.size, w.mirror, "this batch"));
+                let w = w.or_else(|| COMPLETIONS.lock().iter().rev().find_map(|c| c.dev_writes.iter().find(|d| d.0 <= a && a < d.0 + d.3).map(|d| (d.0, d.3, true, "in flight"))));
+                let who = self.pending_log.iter().rev().find(|e| e.0 <= a && a < e.0 + e.1.max(1)).map(|e| format!("; registered by {:#x} as {:#x}+{:#x}", e.2, e.0, e.1)).unwrap_or_default();
+                let k = match w {
+                    Some((b, n, mirror, when)) => format!("{:#x}/{:#x} reads {:#x} (+{:#x} into {b:#x}+{n:#x}, {}{when}{who})", self.prep_vs, self.prep_shader, a, a - b, if mirror { "mirror, " } else { "" }),
+                    None => format!("{:#x}/{:#x} reads {:#x} (no covering write-back{who})", self.prep_vs, self.prep_shader, a),
+                };
+                *m.entry(k).or_default() += 1;
+                break;
+            }
+        }
         if need > self.last_seq {
             self.flush_for(1);
         } else {
@@ -2245,12 +2351,12 @@ impl Renderer {
             let Some((zbuf, zoff, range)) = self.zc_binding(base, bytes) else { return Ok(None) };
             return Ok((range >= bytes).then_some((zbuf, zoff)));
         }
-        if !(VCACHE_MIN..=VCACHE_MAX).contains(&bytes) || base % 4 != 0 {
+        if bytes == 0 || bytes > VCACHE_MAX || base % 4 != 0 {
             return Ok(None);
         }
         // (Pages the fill/copy covers entirely need no copy-in first.)
         self.vc_why = "fill/copy target";
-        let Some((vb, voff)) = self.vcache_bind_ex(base, bytes, true) else { return Ok(None) };
+        let Some((vb, voff)) = self.vcache_bind_ex(base, bytes, true, true) else { return Ok(None) };
         let (bits, words, _) = self.mirror_write_back(base, bytes, vb, voff)?;
         // (Every page of the range is written.)
         unsafe { ctx().device.cmd_fill_buffer(self.cmd, self.dring.buffer, bits, words as u64 * 4, u32::MAX) };
@@ -2308,11 +2414,11 @@ impl Renderer {
             let (b, o, r) = self.zc_binding(base, bytes)?;
             return (r >= bytes).then_some((b, o));
         }
-        if !(VCACHE_MIN..=VCACHE_MAX).contains(&bytes) {
+        if bytes == 0 || bytes > VCACHE_MAX {
             return None;
         }
         self.vc_why = "copy source";
-        self.vcache_bind(base, bytes)
+        self.vcache_bind_ex(base, bytes, false, true)
     }
 
     fn elide_copy(&mut self, sv: &desc::Vsharp, dv: &desc::Vsharp, bytes: u64) -> Result<bool, String> {
@@ -2391,7 +2497,8 @@ impl Renderer {
             Some(k) => Some((k, (0, k.layers.max(1)))),
             None => self.surface_layer(dv.base, bytes).map(|(k, l)| (k, (l, 1))),
         };
-        let clear = target.filter(|_| float).filter(|(k, _)| format_class(k.format) == dv.stride).and_then(|(k, layers)| {
+        // (Integer formats clear to any pattern exactly.)
+        let clear = target.filter(|(k, _)| float || int_clear_for(k.format, &elem).is_some()).filter(|(k, _)| format_class(k.format) == dv.stride).and_then(|(k, layers)| {
             let c = if elem.iter().all(|&b| b == 0) { Some(vk::ClearColorValue::default()) } else { clear_color_for(k.format, &elem) };
             c.map(|c| (k, layers, c))
         });
@@ -2811,7 +2918,7 @@ impl Renderer {
         let (head_page, tail_page) = (base & !0xFFF, (end - 1) & !0xFFF);
         let head_partial = base & 0xFFF != 0;
         let tail_partial = end & 0xFFF != 0;
-        for (a, b) in self.writes.cpu_dirty_runs(base, end, since) {
+        for (a, b) in self.writes.dirty_runs(base, end, since) {
             // (A run may span many pages: all of it must lie in one edge page.)
             let (first, last) = (a & !0xFFF, (b - 1) & !0xFFF);
             let ok = first == last && ((head_partial && first == head_page) || (tail_partial && first == tail_page));
@@ -2910,13 +3017,14 @@ impl Renderer {
     /// of pages that are not current; the command's own barrier orders it
     /// before the read.
     fn vcache_bind(&mut self, base: u64, size: u64) -> Option<(vk::Buffer, u64)> {
-        self.vcache_bind_ex(base, size, false)
+        self.vcache_bind_ex(base, size, false, false)
     }
 
     /// `vcache_bind`; `overwrite`: the caller overwrites the whole range, so
     /// pages entirely inside it need no copy-in.
-    fn vcache_bind_ex(&mut self, base: u64, size: u64, overwrite: bool) -> Option<(vk::Buffer, u64)> {
-        if size < VCACHE_MIN || size > VCACHE_MAX || crate::tune::get(crate::tune::VCACHE) == 0 {
+    /// (`small`: ranges below VCACHE_MIN too, in windows that exist.)
+    fn vcache_bind_ex(&mut self, base: u64, size: u64, overwrite: bool, small: bool) -> Option<(vk::Buffer, u64)> {
+        if size == 0 || size > VCACHE_MAX || (size < VCACHE_MIN && !small) || crate::tune::get(crate::tune::VCACHE) == 0 {
             return None;
         }
         // Windows are keyed by their start: a 256 MiB slot can hold windows
@@ -2930,6 +3038,9 @@ impl Renderer {
         });
         let k = match found {
             Some(k) => k,
+            // (Smaller ranges only in windows that exist: elided fills and
+            // copies next to mirrored data.)
+            None if size < VCACHE_MIN => return None,
             None => {
                 let (start, end) = crate::mem::MEM.lock().committed_span(base)?;
                 let slot = base >> VWIN_SHIFT << VWIN_SHIFT;
@@ -3015,9 +3126,12 @@ impl Renderer {
                 j += 1;
             }
             let (rlo, rhi) = (w.lo + ((i as u64) << 16), (w.lo + ((j as u64) << 16)).min(w.hi));
-            let (written, stamp) = self.writes.cpu_changed_since(rlo, rhi - rlo, since);
+            // (The GPU's own writes to the window keep it current; GPU writes
+            // elsewhere invalidate it explicitly: `note_pending_gpu_write`.)
+            let with_gpu = crate::tune::get(crate::tune::MIRROR_GPU_STAMPS) != 0;
+            let (written, stamp) = self.writes.cpu_changed_since(rlo, rhi - rlo, since, with_gpu);
             if written {
-                let mut runs = self.writes.cpu_dirty_runs(rlo, rhi, since);
+                let mut runs = if with_gpu { self.writes.dirty_runs(rlo, rhi, since) } else { self.writes.cpu_dirty_runs(rlo, rhi, since) };
                 if runs.is_empty() {
                     // (Written but no page stamps: no write watching.)
                     runs.push((rlo, rhi));
@@ -3044,13 +3158,26 @@ impl Renderer {
         let (wlo, whi, vbuf) = (w.lo, w.hi, w.buf);
         if !runs.is_empty() {
             let (lo, hi) = (wlo + ((runs[0].0 as u64) << 12), (wlo + ((runs[runs.len() - 1].1 as u64) << 12)).min(whi));
-            // Device-ring write-backs land in guest memory on the CPU after
-            // their batch: they must have landed before the copy reads it.
-            if self.writebacks.iter().any(|wb| wb.base < hi && lo < wb.base + wb.size) {
-                self.flush_for(1);
-            } else if cpu_writeback_in_flight(lo, hi - lo) {
-                self.flushes[1] += 1;
-                wait_cpu_writebacks(lo, hi - lo);
+            // Shader writes not in guest memory yet (this batch's write-backs,
+            // submitted batches' not yet landed): copied over the pages on the
+            // GPU after them, from where the writes are (as `upload_guest`
+            // forwards), instead of waiting for them to land. Not from this
+            // window (the copy-in replaces its pages), from in-place or
+            // CPU-performed writes (end-of-pipe actions), or from batches whose
+            // device-ring segment may be reused: those are waited for.
+            let abs: Vec<(u64, u64)> = runs.iter().map(|&(a, b)| (wlo + ((a as u64) << 12), (wlo + ((b as u64) << 12)).min(whi))).collect();
+            let fwd = self.mirror_forwards(&abs, vbuf);
+            if fwd.is_none() {
+                if let Some(wb) = self.writebacks.iter().find(|wb| wb.base < hi && lo < wb.base + wb.size) {
+                    if perf_on() {
+                        let k = format!("mirror copy-in {lo:#x}-{hi:#x} ({}) behind this batch's write-back {:#x}+{:#x}{}", self.vc_why, wb.base, wb.size, if wb.mirror { " (mirror)" } else { "" });
+                        *GUARD_SITES.lock().get_or_insert_with(HashMap::new).entry(k).or_default() += 1;
+                    }
+                    self.flush_for(1);
+                } else if cpu_writeback_in_flight(lo, hi - lo) {
+                    self.flushes[1] += 1;
+                    wait_cpu_writebacks(lo, hi - lo);
+                }
             }
             let spans: Vec<(u64, u64)> = runs.iter().map(|&(a, b)| ((a as u64) << 12, ((b as u64) << 12).min(whi - wlo))).collect();
             let (src, regions) = if ctx().ext_host.is_some() {
@@ -3094,6 +3221,21 @@ impl Renderer {
             self.end_rendering();
             global_barrier(self.cmd);
             unsafe { ctx().device.cmd_copy_buffer(self.cmd, src, vbuf, &regions) };
+            for &(pbase, pbuf, poff, psize) in fwd.iter().flatten() {
+                let over: Vec<vk::BufferCopy> = spans
+                    .iter()
+                    .filter_map(|&(off, end)| {
+                        let (a, b) = (pbase.max(wlo + off), (pbase + psize).min(wlo + end));
+                        (a < b).then(|| vk::BufferCopy { src_offset: poff + (a - pbase), dst_offset: a - wlo, size: b - a })
+                    })
+                    .collect();
+                if !over.is_empty() {
+                    // (After the copy-in and the earlier forwards: they overlap.)
+                    global_barrier(self.cmd);
+                    unsafe { ctx().device.cmd_copy_buffer(self.cmd, pbuf, vbuf, &over) };
+                    self.flushes[5] += 1;
+                }
+            }
             self.barrier_needed = true;
             let vc = self.vcache.as_mut().unwrap();
             let w = vc.windows.get_mut(&k).unwrap();
@@ -3119,6 +3261,40 @@ impl Renderer {
         }
         self.vcache.as_mut().unwrap().hits += 1;
         Some((vbuf, base - wlo))
+    }
+
+    /// Shader writes to the guest ranges `spans` that a copy of guest memory
+    /// taken now lacks, in the order they land: submitted batches' (device
+    /// copies intact while their slot is not reused), then this batch's, as
+    /// (guest base, buffer, offset, size). None when one of them cannot be
+    /// forwarded -- from the buffer `exclude`, from a released mirror window,
+    /// from a batch whose slot may be reused, in-place or CPU-performed
+    /// writes (end-of-pipe actions) -- or with the import: the caller waits.
+    fn mirror_forwards(&self, spans: &[(u64, u64)], exclude: vk::Buffer) -> Option<Vec<(u64, vk::Buffer, u64, u64)>> {
+        if ctx().ext_host.is_some() || spans.is_empty() {
+            return None;
+        }
+        let (lo, hi) = (spans[0].0, spans[spans.len() - 1].1);
+        let overlaps = |w: u64, n: u64| w < hi && lo < w + n && spans.iter().any(|&(a, b)| w < b && a < w + n);
+        let mut out = Vec::new();
+        if cpu_writeback_in_flight(lo, hi - lo) || writeback_in_flight(lo, hi - lo) {
+            let oldest = (self.last_seq + 2).saturating_sub(SLOTS as u64);
+            for c in COMPLETIONS.lock().iter() {
+                if c.zc_writes.iter().any(|&(w, n)| overlaps(w, n)) || c.actions.iter().any(|a| spans.iter().any(|&(x, y)| a.overlaps(x, y - x))) {
+                    return None;
+                }
+                if c.writebacks.iter().any(|&(w, _, n)| overlaps(w, n)) && (c.seq < oldest || c.fence == vk::Fence::null()) {
+                    return None;
+                }
+                out.extend(c.dev_writes.iter().filter(|&&(w, _, _, n)| overlaps(w, n)).copied());
+            }
+        }
+        out.extend(self.writebacks.iter().filter(|p| overlaps(p.base, p.size)).map(|p| (p.base, p.dev_buf, p.dev_off, p.size)));
+        let live = |b: vk::Buffer| b == self.dring.buffer || self.vcache.as_ref().is_some_and(|vc| vc.windows.values().any(|w| w.buf == b));
+        if out.iter().any(|e| e.1 == exclude || !live(e.1)) {
+            return None;
+        }
+        Some(out)
     }
 
     /// VRAM buffer cache statistics: (MiB allocated, windows, MiB copied in,
@@ -3864,9 +4040,14 @@ impl Renderer {
                                 }
                                 // VRAM mirror copy-ins (see the binding) read
                                 // guest memory at record time: device-ring
-                                // write-backs of this batch must land first.
+                                // write-backs of this batch must land first,
+                                // unless the copy-in can forward them.
                                 // (Mirror-resident writes keep the mirror current.)
-                                if ctx().ext_host.is_none() && size >= VCACHE_MIN && self.writebacks.iter().any(|w| !w.mirror && w.base < v.base + size && v.base < w.base + w.size) {
+                                if ctx().ext_host.is_none()
+                                    && size >= VCACHE_MIN
+                                    && self.writebacks.iter().any(|w| !w.mirror && w.base < v.base + size && v.base < w.base + w.size)
+                                    && self.mirror_forwards(&[(v.base, v.base + size)], vk::Buffer::null()).is_none()
+                                {
                                     self.flush_for(1);
                                 }
                             }
@@ -4320,6 +4501,8 @@ impl Renderer {
         let mut ps = if ps_addr != 0 { Some(shaders::prepare(&StageRegs { stage: Stage::Fragment, regs })?) } else { None };
         // Descriptors and scalar loads were read from guest memory just now:
         // pending GPU writes there must land first.
+        self.prep_shader = ps.as_ref().map(|p| p.addr).unwrap_or(vs.addr);
+        self.prep_vs = vs.addr;
         for _ in 0..3 {
             let reads: smallvec::SmallVec<[u64; 64]> = vs.mem_reads.iter().chain(ps.iter().flat_map(|p| p.mem_reads.iter())).copied().collect();
             if !self.guard_reads(&reads) {
@@ -5260,6 +5443,8 @@ impl Renderer {
         };
         let prep = |role| shaders::prepare_tess(&StageRegs { stage: Stage::Compute, regs }, TessSpec { role, ..base });
         let (mut ls, mut hs) = (prep(TessRole::Ls)?, prep(TessRole::Hs)?);
+        self.prep_shader = hs.addr;
+        self.prep_vs = ls.addr;
         for _ in 0..3 {
             let reads: smallvec::SmallVec<[u64; 64]> = ls.mem_reads.iter().chain(hs.mem_reads.iter()).copied().collect();
             if !self.guard_reads(&reads) {
@@ -5339,6 +5524,8 @@ impl Renderer {
         self.set_required_epoch(cp.queue != 0);
         let tp = std::time::Instant::now();
         let mut cs = shaders::prepare(&StageRegs { stage: Stage::Compute, regs: &cp.regs })?;
+        self.prep_shader = cs.addr;
+        self.prep_vs = 0;
         for _ in 0..3 {
             if !self.guard_reads(&cs.mem_reads) {
                 break;
@@ -5487,6 +5674,9 @@ impl Renderer {
                 if perf_on() && !img.guest_newer {
                     let s = format!("{:#x} wrote {base:#x}+{size:#x} over {:#x} {}x{}x{} {:?}", self.cur_shader, k.base, k.width, k.height, k.layers, k.format);
                     *NEWER_SITES.lock().get_or_insert_with(HashMap::new).entry(s).or_default() += 1;
+                }
+                if trace_frame() && !img.guest_newer {
+                    crate::info!("FRAME newer {:#x} {}x{}x{} {:?} (guest {:#x}+{total:#x}): {:#x} wrote {base:#x}+{size:#x}", k.base, k.width, k.height, k.layers, k.format, k.base, self.cur_shader);
                 }
                 img.guest_newer = true;
                 img.guest_stale = false;
@@ -6142,6 +6332,9 @@ impl Renderer {
         let Some(img) = self.images.get_mut(&key) else { return Ok(()) };
         img.guest_newer = false;
         let Some((bpp, mode, ph, total)) = Self::image_guest_layout(&key, img) else { return Ok(()) };
+        if trace_frame() {
+            crate::info!("FRAME reload {:#x} {}x{}x{} {:?} (guest {:#x}+{total:#x}) for {:#x}", key.base, key.width, key.height, key.layers, key.format, key.base, self.cur_shader);
+        }
         // (Depth+stencil targets: the depth aspect is reloaded; stencil lives
         // in a separate guest surface.)
         let lin_bytes = key.width as u64 * key.height as u64 * (bpp / 8) as u64 * key.layers.max(1) as u64;

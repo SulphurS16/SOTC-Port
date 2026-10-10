@@ -226,14 +226,17 @@ impl WriteTracker {
     }
 
     /// Like `changed_since`, but for CPU writes only (the pages the OS saw
-    /// written; callers track GPU writes themselves). Without write watching
-    /// every range counts as written.
-    pub fn cpu_changed_since(&mut self, addr: u64, len: u64, since: u64) -> (bool, u64) {
+    /// written; registered GPU writes do not count: callers track those
+    /// themselves, e.g. the VRAM mirror, which the GPU's own writes keep
+    /// current). Without write watching every range counts as written.
+    /// (`with_gpu`: registered GPU writes count too.)
+    pub fn cpu_changed_since(&mut self, addr: u64, len: u64, since: u64, with_gpu: bool) -> (bool, u64) {
         if !self.harvest_for_validation(addr, len) {
             self.seq += 1;
             return (true, self.seq);
         }
-        (self.pages_after(addr, addr + len, since), self.seq)
+        let written = if with_gpu { self.pages_after(addr, addr + len, since) } else { self.cpu_pages_after(addr, addr + len, since) };
+        (written, self.seq)
     }
 
     /// Whether GPU writes (and CPU writes registered like them) recorded
@@ -243,23 +246,34 @@ impl WriteTracker {
         self.pages_after(addr, addr + len, since)
     }
 
+    /// Merged runs of [lo, hi) with pages written after stamp `since`: by
+    /// the CPU (the OS's records) or by registered GPU writes.
+    pub fn dirty_runs(&self, lo: u64, hi: u64, since: u64) -> Vec<(u64, u64)> {
+        self.runs_after(lo, hi, since, false)
+    }
+
     /// Merged runs of [lo, hi) with pages the OS saw written after stamp
     /// `since` (CPU writes only, see `cpu_changed_since`).
     pub fn cpu_dirty_runs(&self, lo: u64, hi: u64, since: u64) -> Vec<(u64, u64)> {
+        self.runs_after(lo, hi, since, true)
+    }
+
+    fn runs_after(&self, lo: u64, hi: u64, since: u64, cpu_only: bool) -> Vec<(u64, u64)> {
         let mut runs: Vec<(u64, u64)> = Vec::new();
         let mut c = lo >> CHUNK_SHIFT;
         while (c << CHUNK_SHIFT) < hi {
-            if let Some(ch) = self.chunks.get(&c).filter(|ch| ch.max > since) {
+            if let Some(ch) = self.chunks.get(&c).filter(|ch| if cpu_only { ch.cpu_max > since } else { ch.max > since }) {
                 let base = c << CHUNK_SHIFT;
-                if ch.whole > since {
+                if !cpu_only && ch.whole > since {
                     runs.push((lo.max(base), hi.min(base + (1 << CHUNK_SHIFT))));
                     c += 1;
                     continue;
                 }
+                let stamps = if cpu_only { &ch.cpu } else { &ch.pages };
                 let first = ((lo.max(base) - base) >> PAGE_SHIFT) as usize;
                 let last = (((hi.min(base + (1 << CHUNK_SHIFT)) - base) + (1 << PAGE_SHIFT) - 1) >> PAGE_SHIFT) as usize;
                 for p in first..last.min(CHUNK_PAGES) {
-                    if ch.pages[p] > since {
+                    if stamps[p] > since {
                         let a = base + ((p as u64) << PAGE_SHIFT);
                         runs.push((a.max(lo), (a + (1 << PAGE_SHIFT)).min(hi)));
                     }
@@ -276,6 +290,23 @@ impl WriteTracker {
             }
         }
         out
+    }
+
+    /// Whether the OS saw any page of [lo, hi) written after stamp `since`.
+    fn cpu_pages_after(&self, lo: u64, hi: u64, since: u64) -> bool {
+        let mut c = lo >> CHUNK_SHIFT;
+        while (c << CHUNK_SHIFT) < hi {
+            if let Some(ch) = self.chunks.get(&c).filter(|ch| ch.cpu_max > since) {
+                let base = c << CHUNK_SHIFT;
+                let first = ((lo.max(base) - base) >> PAGE_SHIFT) as usize;
+                let last = ((hi.min(base + (1 << CHUNK_SHIFT)) - base + (1 << PAGE_SHIFT) - 1) >> PAGE_SHIFT) as usize;
+                if ch.cpu[first..last.min(CHUNK_PAGES)].iter().any(|&s| s > since) {
+                    return true;
+                }
+            }
+            c += 1;
+        }
+        false
     }
 
     /// Whether any page of [lo, hi) carries a stamp after `since`.
@@ -371,7 +402,18 @@ mod tests {
         let mid = base + (2 << CHUNK_SHIFT);
         assert!(t.gpu_written_since(mid + 0x5000, 4, s2 - 1));
         assert!(!t.gpu_written_since(mid + 0x5000, 4, s2));
-        assert_eq!(t.cpu_dirty_runs(mid, mid + 0x3000, s2 - 1), vec![(mid, mid + 0x3000)]);
+        assert_eq!(t.dirty_runs(mid, mid + 0x3000, s2 - 1), vec![(mid, mid + 0x3000)]);
         assert!(!t.gpu_written_since(base + (4 << CHUNK_SHIFT), 4, s2 - 1));
+        // CPU-only views ignore the registered GPU writes.
+        assert!(t.cpu_dirty_runs(mid, mid + 0x3000, 0).is_empty());
+        assert!(!t.cpu_pages_after(base + 0x10000, base + 0x11000, 0));
+        // A harvested CPU write shows in both.
+        t.pages = vec![mid + 0x1000];
+        t.stamp_harvest();
+        let s3 = t.seq;
+        assert_eq!(t.cpu_dirty_runs(mid, mid + 0x3000, s3 - 1), vec![(mid + 0x1000, mid + 0x2000)]);
+        assert!(t.cpu_pages_after(mid, mid + 0x3000, s3 - 1));
+        assert!(!t.cpu_pages_after(mid, mid + 0x3000, s3));
+        assert_eq!(t.dirty_runs(mid, mid + 0x3000, s3 - 1), vec![(mid + 0x1000, mid + 0x2000)]);
     }
 }

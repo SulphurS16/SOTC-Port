@@ -226,6 +226,9 @@ fn watchdog() {
 }
 /// Image dump requested through the control channel (taken at the next flip).
 pub static DUMP_REQUEST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// The renderer report (and the GPU profile since the last one) is printed
+/// after the next submission (`report` control command).
+pub static REPORT_REQUEST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Placeholder renderer: records work until the Vulkan backend handles it.
 pub struct NullRenderer {
@@ -481,7 +484,7 @@ fn gfx_thread() {
         }
         q.done.notify_all();
         let n = processed;
-        if n <= 3 || n % 600 == 0 {
+        if n <= 3 || n % 600 == 0 || REPORT_REQUEST.swap(false, Ordering::Relaxed) {
             crate::info!("gfx: submission {} done; busy {:.1}s of {:.1}s; queued {}; stats {:?}", n, busy.as_secs_f64(), started.elapsed().as_secs_f64(), q.pending.lock().len(), cp.stats);
             if let Some(r) = render::RENDERER.lock().as_ref() {
                 crate::info!("renderer: draws {} dispatches {} skipped {} images {} pipelines {}; write-backs skipped for reused memory {}; reused render targets sampled from guest memory {}; texture validations settled by edge pages {}", r.draws, r.dispatches, r.skipped, r.image_count(), r.pipeline_count(), r.reused_skips(), r.reused_targets(), r.edge_skips());
@@ -522,7 +525,11 @@ fn gfx_thread() {
                     for (s, (n, us)) in up.iter().take(8) {
                         crate::info!("  {n:5}x {:7.1} ms  {s}", *us as f64 / 1000.0);
                     }
-                    for (name, m) in [("render targets made older than guest memory by buffer writes (writer, range, target)", &render::NEWER_SITES), ("render-target reloads (target, at shader)", &render::RELOAD_SITES)] {
+                    for (name, m) in [
+                        ("render targets made older than guest memory by buffer writes (writer, range, target)", &render::NEWER_SITES),
+                        ("render-target reloads (target, at shader)", &render::RELOAD_SITES),
+                        ("shader preparations that waited for pending GPU writes (reader, address, write)", &render::GUARD_SITES),
+                    ] {
                         let mut v: Vec<(String, u64)> = m.lock().take().unwrap_or_default().into_iter().collect();
                         v.sort_by(|x, y| y.1.cmp(&x.1));
                         crate::info!("{name} since last report: {} kinds, {} total", v.len(), v.iter().map(|x| x.1).sum::<u64>());
@@ -733,6 +740,7 @@ struct PerfSnap {
     hashed: u64,
     prof: [std::time::Duration; 7],
     gpu_busy_ns: u64,
+    gpu_exec_ns: u64,
     sync_wait_ns: u64,
     barriers: u64,
     passes: u64,
@@ -765,6 +773,7 @@ fn perf_log(prev: &mut Option<PerfSnap>) {
         hashed: r.hashed_bytes,
         prof: r.prof,
         gpu_busy_ns: render::GPU_BUSY_NS.load(Ordering::Relaxed),
+        gpu_exec_ns: render::GPU_EXEC_NS.load(Ordering::Relaxed),
         sync_wait_ns: render::SYNC_WAIT_NS.load(Ordering::Relaxed),
         barriers: render::BARRIERS.load(Ordering::Relaxed),
         passes: render::PASS_BEGINS.load(Ordering::Relaxed),
@@ -795,7 +804,7 @@ fn perf_log(prev: &mut Option<PerfSnap>) {
         let ds: Vec<String> = render::DESC_PARTS.iter().enumerate().map(|(i, n)| format!("{n} {:.1}", now.dsub[i].wrapping_sub(p.dsub[i]) as f64 / hz * 1e6 / nd)).collect();
         crate::info!("draw µs/draw: {}; descriptor parts (all commands, per draw): {}", ph.join(", "), ds.join(", "));
         crate::info!(
-            "perf/s: flips {} draws {} dispatches {} passes {} barriers {} batches {} cpu epochs {} write-watch queries {} ({} pages; {} checks answered by this epoch's) uploads {} hashed {} MB | gpu busy {}ms, cp sync waits {}ms, GPU thread CPU {}ms | flushes [{}] | {}{}",
+            "perf/s: flips {} draws {} dispatches {} passes {} barriers {} batches {} cpu epochs {} write-watch queries {} ({} pages; {} checks answered by this epoch's) uploads {} hashed {} MB | gpu busy {}ms (executing {}ms), cp sync waits {}ms, GPU thread CPU {}ms | flushes [{}] | {}{}",
             now.frames - p.frames,
             now.draws - p.draws,
             now.dispatches - p.dispatches,
@@ -809,6 +818,7 @@ fn perf_log(prev: &mut Option<PerfSnap>) {
             now.uploads - p.uploads,
             (now.hashed - p.hashed) >> 20,
             (now.gpu_busy_ns - p.gpu_busy_ns) / 1_000_000,
+            (now.gpu_exec_ns - p.gpu_exec_ns) / 1_000_000,
             (now.sync_wait_ns - p.sync_wait_ns) / 1_000_000,
             now.gfx_cpu.saturating_sub(p.gfx_cpu) / 10_000,
             fl.join(", "),
@@ -848,9 +858,16 @@ fn perf_log(prev: &mut Option<PerfSnap>) {
             let total: u64 = wbs.iter().map(|&((_, s, _), n)| s * n).sum();
             let top: Vec<String> = wbs.iter().take(8).map(|&((b, s, m), n)| format!("{n} x {b:#x}+{s:#x}{}", if m { " (mirror)" } else { "" })).collect();
             static LAST: AtomicU64 = AtomicU64::new(0);
+            static LAST_NS: AtomicU64 = AtomicU64::new(0);
             let sum = render::WB_BYTES_SUM.load(Ordering::Relaxed);
             let done = sum - LAST.swap(sum, Ordering::Relaxed);
-            crate::info!("write-backs/s: {} MiB registered in {} ranges, {} MiB written back; largest: {}", total >> 20, wbs.iter().map(|u| u.1).sum::<u64>(), done >> 20, top.join(", "));
+            let ns = render::WB_NS_SUM.load(Ordering::Relaxed);
+            let took = ns - LAST_NS.swap(ns, Ordering::Relaxed);
+            static LAST_R: AtomicU64 = AtomicU64::new(0);
+            static LAST_RNS: AtomicU64 = AtomicU64::new(0);
+            let (r, rns) = (render::WB_RESETS.load(Ordering::Relaxed), render::WB_RESET_NS.load(Ordering::Relaxed));
+            let (resets, reset_ns) = (r - LAST_R.swap(r, Ordering::Relaxed), rns - LAST_RNS.swap(rns, Ordering::Relaxed));
+            crate::info!("write-backs/s: {} MiB registered in {} ranges, {} MiB written back in {} ms (write-watch resets: {resets} in {} ms); largest: {}", total >> 20, wbs.iter().map(|u| u.1).sum::<u64>(), done >> 20, took / 1_000_000, reset_ns / 1_000_000, top.join(", "));
         }
     }
     *prev = Some(now);

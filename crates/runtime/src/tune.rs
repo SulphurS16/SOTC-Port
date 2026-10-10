@@ -91,7 +91,13 @@ pub const META_GPU: usize = 17;
 /// barriers cost on the GPU (`SOTC_PASS_BARRIER`, 1).
 pub const PASS_BARRIER: usize = 18;
 
-const TABLE: [(&str, &str, i64); 19] = [
+/// Diagnostic: VRAM mirror pages count registered GPU writes (which the
+/// mirror itself holds) as changes and copy them in again from guest memory
+/// once written back (`SOTC_MIRROR_GPU_STAMPS`, 0; 1 = the behaviour before
+/// the tracker separated CPU writes).
+pub const MIRROR_GPU_STAMPS: usize = 19;
+
+const TABLE: [(&str, &str, i64); 20] = [
     ("inbatch", "SOTC_INBATCH_WAITS", 1),
     ("batch_max", "SOTC_BATCH_MAX", 128),
     ("batch_idle", "SOTC_BATCH_IDLE", 64),
@@ -111,6 +117,7 @@ const TABLE: [(&str, &str, i64); 19] = [
     ("gpu_indirect", "SOTC_GPU_INDIRECT", 1),
     ("meta_gpu", "SOTC_META_GPU", 1),
     ("pass_barrier", "SOTC_PASS_BARRIER", 1),
+    ("mirror_gpu_stamps", "SOTC_MIRROR_GPU_STAMPS", 0),
 ];
 const UNSET: i64 = i64::MIN;
 static VALUES: [AtomicI64; TABLE.len()] = [const { AtomicI64::new(UNSET) }; TABLE.len()];

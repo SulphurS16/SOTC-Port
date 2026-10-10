@@ -44,6 +44,11 @@ pub struct Config {
 
 static RUN_DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
 
+/// This run's directory (logs, screenshots, profiles).
+pub fn run_dir() -> Option<&'static Path> {
+    RUN_DIR.get().map(|p| p.as_path())
+}
+
 fn utc_stamp() -> String {
     let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64;
     let days = secs.div_euclid(86400);
@@ -186,6 +191,10 @@ fn poll_control(path: &Path, offset: &mut u64) {
             }
             "dump" => {
                 gpu::DUMP_REQUEST.store(true, std::sync::atomic::Ordering::Relaxed);
+                Ok(())
+            }
+            "report" => {
+                gpu::REPORT_REQUEST.store(true, std::sync::atomic::Ordering::Relaxed);
                 Ok(())
             }
             "trace" => {
