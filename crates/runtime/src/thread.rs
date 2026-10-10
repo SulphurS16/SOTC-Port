@@ -64,6 +64,53 @@ pub struct GuestThread {
     pub affinity: AtomicU64,
     pub specific: Mutex<Vec<u64>>,
     pub host_tid: AtomicU64,
+    /// HLE function the thread is in (address of a `&'static str`, 0 = guest code) and
+    /// since when (ms since start): what a stuck thread is waiting in (`threads` command).
+    pub hle_call: AtomicU64,
+    pub hle_since: AtomicU64,
+}
+
+/// Records entry into HLE function `name`; returns the previous record for `hle_exit`.
+#[inline]
+pub fn hle_enter(name: &'static &'static str) -> (u64, u64) {
+    match current() {
+        Some(t) => {
+            let since = crate::log::elapsed_ms() as u64;
+            (t.hle_call.swap(name as *const &str as u64, Ordering::Relaxed), t.hle_since.swap(since, Ordering::Relaxed))
+        }
+        None => (0, 0),
+    }
+}
+
+#[inline]
+pub fn hle_exit(prev: (u64, u64)) {
+    if let Some(t) = current() {
+        t.hle_call.store(prev.0, Ordering::Relaxed);
+        t.hle_since.store(prev.1, Ordering::Relaxed);
+    }
+}
+
+/// Logs every guest thread with the HLE call it is in (diagnosing hangs).
+pub fn dump_threads(why: &str) {
+    let now = crate::log::elapsed_ms() as u64;
+    let mut s = format!("guest threads ({why}):");
+    for t in THREADS.lock().iter() {
+        let exited = t.exited.try_lock().map(|g| g.is_some()).unwrap_or(false);
+        let call = t.hle_call.load(Ordering::Relaxed);
+        let what = if exited {
+            "exited".to_string()
+        } else if call == 0 {
+            "in guest code".to_string()
+        } else {
+            let name = unsafe { *(call as *const &'static str) };
+            format!("in {name} for {} ms", now.saturating_sub(t.hle_since.load(Ordering::Relaxed)))
+        };
+        s.push_str(&format!("\n  {:>3} {:<32} {what}", t.id, t.name()));
+    }
+    crate::info!("{s}");
+    crate::hle::kernel::equeue::dump();
+    crate::hle::kernel::sync::dump_event_flags();
+    crate::gpu::dump_state();
 }
 
 impl GuestThread {
@@ -113,6 +160,8 @@ pub fn new_thread(name: &str, entry: u64, arg: u64, stack_size: u64, priority: i
         affinity: AtomicU64::new(0x7F),
         specific: Mutex::new(vec![0; PTHREAD_KEYS_MAX]),
         host_tid: AtomicU64::new(0),
+        hle_call: AtomicU64::new(0),
+        hle_since: AtomicU64::new(0),
     }));
     let tp = crate::tls::alloc_thread_area(t.handle());
     t.tp.store(tp, Ordering::SeqCst);

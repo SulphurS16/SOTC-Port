@@ -259,6 +259,10 @@ fn poll_control(path: &Path, offset: &mut u64) {
                 pacing::mark(parts.next().unwrap_or("?"));
                 Ok(())
             }
+            "threads" => {
+                thread::dump_threads("control");
+                Ok(())
+            }
             "tune" => {
                 let name = parts.next().unwrap_or("");
                 tune::set(name, parts.next().unwrap_or(""))
@@ -533,9 +537,19 @@ fn main() {
     let start = Instant::now();
     let mut control = cfg.control.clone().map(|p| (p, 0u64));
     let mut ticks = 0u64;
+    // Hang report: once flips have started, a 10 s gap logs what every thread is in.
+    let (mut last_flip, mut last_flip_at, mut hang_reported) = (0u64, Instant::now(), false);
     loop {
         std::thread::sleep(Duration::from_millis(250));
         ticks += 1;
+        let flip = gpu::FRAMES.load(std::sync::atomic::Ordering::Relaxed);
+        if flip != last_flip {
+            (last_flip, last_flip_at, hang_reported) = (flip, Instant::now(), false);
+        } else if flip > 0 && !hang_reported && last_flip_at.elapsed() > Duration::from_secs(10) {
+            hang_reported = true;
+            warn!("no flip for 10 s (last flip {flip})");
+            thread::dump_threads("no flips");
+        }
         if ticks % 8 == 0 && exception::break_stats_enabled() {
             exception::dump_break_stats();
         }

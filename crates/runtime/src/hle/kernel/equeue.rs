@@ -114,6 +114,28 @@ impl Equeue {
     }
 }
 
+/// Every queue created (diagnostics: `dump`).
+static QUEUES: Mutex<Vec<&'static Equeue>> = Mutex::new(Vec::new());
+/// Threads waiting in sceKernelWaitEqueue: (guest thread id, queue handle).
+static WAITERS: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
+
+/// Logs each event queue, its events (triggered or not) and who waits on it.
+pub fn dump() {
+    let waiters = WAITERS.lock().clone();
+    let mut s = String::from("event queues:");
+    for q in QUEUES.lock().iter() {
+        let h = *q as *const Equeue as u64;
+        let w: Vec<u64> = waiters.iter().filter(|(_, qh)| *qh == h).map(|(t, _)| *t).collect();
+        s.push_str(&format!("\n  {h:#x} '{}' waiters {w:?}:", q.name));
+        if let Some(e) = q.events.try_lock() {
+            for x in e.iter() {
+                s.push_str(&format!(" [id {:#x} filter {} {}]", x.ev.ident, x.ev.filter, if x.triggered { "TRIGGERED" } else { "idle" }));
+            }
+        }
+    }
+    crate::info!("{s}");
+}
+
 pub unsafe fn from_handle<'a>(h: u64) -> Option<&'a Equeue> {
     if h == 0 {
         return None;
@@ -126,6 +148,7 @@ sysv! {
     fn sceKernelCreateEqueue(out: *mut u64, name: *const u8) -> i32 {
         if out.is_null() { return sce(EINVAL); }
         let q: &'static Equeue = Box::leak(Box::new(Equeue { magic: EQ_MAGIC, name: cstr(name).to_string(), events: Mutex::new(Vec::new()), cv: Condvar::new() }));
+        QUEUES.lock().push(q);
         *out = q as *const _ as u64;
         crate::debug!("equeue '{}' created {:#x}", q.name, *out);
         0
@@ -136,7 +159,13 @@ sysv! {
         if ev.is_null() || num < 1 { return sce(EINVAL); }
         let deadline = if timeout.is_null() { None } else { Some(Instant::now() + Duration::from_micros(*timeout as u64)) };
         let buf = std::slice::from_raw_parts_mut(ev, num as usize);
+        let me = crate::thread::current().map_or(0, |t| t.id);
+        WAITERS.lock().push((me, h));
         let n = q.wait(buf, deadline);
+        {
+            let mut w = WAITERS.lock();
+            if let Some(i) = w.iter().position(|&(t, qh)| t == me && qh == h) { w.swap_remove(i); }
+        }
         if !out.is_null() { *out = n as i32; }
         if n == 0 { sce(ETIMEDOUT) } else { 0 }
     }

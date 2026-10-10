@@ -337,6 +337,8 @@ pub(crate) struct T<'a> {
     pub in_attrs: HashMap<u32, Word>,
     pub frag_coord: Option<Word>,
     pub lds: Option<Word>,
+    /// Per-invocation LDS stand-in of graphics stages (`mem::lane_lds_index`).
+    pub lane_lds: Option<Word>,
     /// Tessellation stages: `lds` is the `Lds` storage buffer and this is
     /// the dword index of this invocation's threadgroup region in it.
     pub lds_base: Option<Word>,
@@ -545,6 +547,19 @@ impl<'a> T<'a> {
     }
 
     /// Creates a module-scope OpVariable (never inside the current block).
+    /// The per-invocation LDS stand-in of graphics stages (created on first use).
+    pub fn lane_lds_var(&mut self) -> Word {
+        if let Some(v) = self.lane_lds {
+            return v;
+        }
+        let len = self.u(mem::LANE_LDS_DWORDS);
+        let arr = self.b.type_array(self.t.u32, len);
+        let pt = self.b.type_pointer(None, StorageClass::Private, arr);
+        let v = self.global_var(pt, StorageClass::Private);
+        self.lane_lds = Some(v);
+        v
+    }
+
     pub fn global_var(&mut self, ptr_ty: Word, sc: StorageClass) -> Word {
         let id = self.b.id();
         let inst = rspirv::dr::Instruction::new(spirv::Op::Variable, Some(ptr_ty), Some(id), vec![Operand::StorageClass(sc)]);
@@ -787,6 +802,7 @@ pub fn translate(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
         in_attrs: HashMap::default(),
         frag_coord: None,
         lds: None,
+        lane_lds: None,
         lds_base: None,
         gds: None,
         lane_id: None,

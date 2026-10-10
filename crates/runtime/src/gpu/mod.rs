@@ -134,6 +134,26 @@ pub fn set_phase(p: u8, arg: u64) {
     PROGRESS.fetch_add(1, Ordering::Relaxed);
 }
 
+/// Logs what the graphics ring and every compute ring are doing (diagnosing hangs).
+pub fn dump_state() {
+    let fmt = |ph: u64| format!("{} {:#x}", phase::NAMES.get((ph >> 56) as usize).copied().unwrap_or("?"), ph & ((1 << 56) - 1));
+    let mut s = format!(
+        "GPU: gfx {} (progress {}), queued submissions {}, flips {}",
+        fmt(PHASE.load(Ordering::Relaxed)),
+        PROGRESS.load(Ordering::Relaxed),
+        GFX.get().map(|q| q.pending.lock().len()).unwrap_or(0),
+        FRAMES.load(Ordering::Relaxed)
+    );
+    for q in 1..64 {
+        let ph = QPHASE[q].load(Ordering::Relaxed);
+        let pr = QPROGRESS[q].load(Ordering::Relaxed);
+        if pr != 0 {
+            s.push_str(&format!("\n  compute queue {q}: {} (progress {pr})", fmt(ph)));
+        }
+    }
+    crate::info!("{s}");
+}
+
 /// Logs when the GPU thread makes no progress for 500 ms while busy.
 fn watchdog() {
     let mut last = PROGRESS.load(Ordering::Relaxed);
@@ -793,6 +813,14 @@ fn perf_log(prev: &mut Option<PerfSnap>) {
             pr.join(", "),
             vram
         );
+        // The largest buffer uploads of the second (base, bytes, written).
+        let mut ups: Vec<((u64, u64, bool), u64)> = render::BUFFER_UPLOAD_SITES.lock().take().map(|m| m.into_iter().collect()).unwrap_or_default();
+        if !ups.is_empty() {
+            ups.sort_by_key(|&((_, size, _), n)| std::cmp::Reverse(size * n));
+            let total: u64 = ups.iter().map(|&((_, s, _), n)| s * n).sum();
+            let top: Vec<String> = ups.iter().take(8).map(|&((b, s, w), n)| format!("{n} x {b:#x}+{s:#x}{}", if w { " (written)" } else { "" })).collect();
+            crate::info!("buffer uploads/s: {} MiB in {} bindings; largest: {}", total >> 20, ups.iter().map(|u| u.1).sum::<u64>(), top.join(", "));
+        }
     }
     *prev = Some(now);
 }

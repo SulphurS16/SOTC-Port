@@ -389,17 +389,41 @@ unsafe fn sema_from<'a>(h: u64) -> Option<&'a GSema> {
 // ---------------------------------------------------------------------------
 // Event flag
 
+/// Event flag with the kernel's release semantics: waiters are released (and
+/// their clear mode applied) when a set satisfies them, in queue order, not
+/// when their threads next run, so a set quickly followed by a clear still
+/// wakes them.
 pub struct GEventFlag {
     magic: u64,
     name: String,
-    bits: Mutex<u64>,
+    attr: u32,
+    st: Mutex<EfState>,
     cv: Condvar,
 }
 
+struct EfState {
+    bits: u64,
+    waiters: Vec<EfWaiter>,
+    next_id: u64,
+}
+
+struct EfWaiter {
+    id: u64,
+    thread: u64,
+    pat: u64,
+    mode: u32,
+    /// Set on release: (0 or an error, the bits when released).
+    outcome: Option<(i32, u64)>,
+}
+
+const EVF_ATTR_SINGLE: u32 = 0x10;
 const EVF_WAITMODE_AND: u32 = 0x01;
 const EVF_WAITMODE_OR: u32 = 0x02;
 const EVF_WAITMODE_CLEAR_ALL: u32 = 0x10;
 const EVF_WAITMODE_CLEAR_PAT: u32 = 0x20;
+
+/// Every event flag created (diagnostics: `dump_event_flags`).
+static FLAGS: Mutex<Vec<&'static GEventFlag>> = Mutex::new(Vec::new());
 
 unsafe fn ef_from<'a>(h: u64) -> Option<&'a GEventFlag> {
     if h == 0 {
@@ -411,6 +435,61 @@ unsafe fn ef_from<'a>(h: u64) -> Option<&'a GEventFlag> {
 
 fn ef_satisfied(bits: u64, pat: u64, mode: u32) -> bool {
     if mode & EVF_WAITMODE_AND != 0 { bits & pat == pat } else { bits & pat != 0 }
+}
+
+fn ef_clear(bits: &mut u64, pat: u64, mode: u32) {
+    if mode & EVF_WAITMODE_CLEAR_ALL != 0 {
+        *bits = 0;
+    } else if mode & EVF_WAITMODE_CLEAR_PAT != 0 {
+        *bits &= !pat;
+    }
+}
+
+impl GEventFlag {
+    /// Releases the waiters the current bits satisfy, in queue order.
+    fn release(&self, s: &mut EfState) {
+        let mut any = false;
+        for w in s.waiters.iter_mut().filter(|w| w.outcome.is_none()) {
+            if ef_satisfied(s.bits, w.pat, w.mode) {
+                w.outcome = Some((0, s.bits));
+                ef_clear(&mut s.bits, w.pat, w.mode);
+                any = true;
+            }
+        }
+        if any {
+            self.cv.notify_all();
+        }
+    }
+    /// Releases every waiter with `err`; returns how many there were.
+    fn release_all(&self, s: &mut EfState, err: i32) -> i32 {
+        let mut n = 0;
+        let bits = s.bits;
+        for w in s.waiters.iter_mut().filter(|w| w.outcome.is_none()) {
+            w.outcome = Some((err, bits));
+            n += 1;
+        }
+        self.cv.notify_all();
+        n
+    }
+}
+
+/// Logs each event flag that has waiters: bits and what each waiter needs.
+pub fn dump_event_flags() {
+    let mut out = String::from("event flags with waiters:");
+    for f in FLAGS.lock().iter() {
+        let Some(s) = f.st.try_lock() else {
+            out.push_str(&format!("\n  {:#x} '{}': (locked)", *f as *const GEventFlag as u64, f.name));
+            continue;
+        };
+        if s.waiters.is_empty() {
+            continue;
+        }
+        out.push_str(&format!("\n  {:#x} '{}' bits {:#x}:", *f as *const GEventFlag as u64, f.name, s.bits));
+        for w in &s.waiters {
+            out.push_str(&format!(" [thread {} {} {:#x}{}]", w.thread, if w.mode & EVF_WAITMODE_AND != 0 { "all" } else { "any" }, w.pat, if w.outcome.is_some() { " released" } else { "" }));
+        }
+    }
+    crate::info!("{out}");
 }
 
 fn sce_ret(e: i32) -> i32 {
@@ -589,56 +668,87 @@ sysv! {
     // Event flags
     fn sceKernelCreateEventFlag(out: *mut u64, name: *const u8, attr: u32, init: u64, opt: u64) -> i32 {
         if out.is_null() { return sce(EINVAL); }
-        let e: &'static GEventFlag = Box::leak(Box::new(GEventFlag { magic: EF_MAGIC, name: cstr(name).to_string(), bits: Mutex::new(init), cv: Condvar::new() }));
+        let st = Mutex::new(EfState { bits: init, waiters: Vec::new(), next_id: 0 });
+        let e: &'static GEventFlag = Box::leak(Box::new(GEventFlag { magic: EF_MAGIC, name: cstr(name).to_string(), attr, st, cv: Condvar::new() }));
+        FLAGS.lock().push(e);
         *out = e as *const _ as u64;
         0
     }
-    fn sceKernelDeleteEventFlag(h: u64) -> i32 { match ef_from(h) { Some(_) => 0, None => sce(ESRCH) } }
+    fn sceKernelDeleteEventFlag(h: u64) -> i32 {
+        let Some(e) = ef_from(h) else { return sce(ESRCH) };
+        let mut s = e.st.lock();
+        e.release_all(&mut s, EACCES);
+        0
+    }
     fn sceKernelSetEventFlag(h: u64, bits: u64) -> i32 {
         let Some(e) = ef_from(h) else { return sce(ESRCH) };
-        *e.bits.lock() |= bits;
-        e.cv.notify_all();
+        let mut s = e.st.lock();
+        s.bits |= bits;
+        e.release(&mut s);
         0
     }
     fn sceKernelClearEventFlag(h: u64, bits: u64) -> i32 {
         let Some(e) = ef_from(h) else { return sce(ESRCH) };
-        *e.bits.lock() &= bits;
+        e.st.lock().bits &= bits;
         0
     }
     fn sceKernelPollEventFlag(h: u64, pat: u64, mode: u32, result: *mut u64) -> i32 {
         let Some(e) = ef_from(h) else { return sce(ESRCH) };
-        let mut b = e.bits.lock();
-        if !result.is_null() { *result = *b; }
-        if !ef_satisfied(*b, pat, mode) { return sce(EBUSY); }
-        if mode & EVF_WAITMODE_CLEAR_ALL != 0 { *b = 0; } else if mode & EVF_WAITMODE_CLEAR_PAT != 0 { *b &= !pat; }
+        if pat == 0 || mode & (EVF_WAITMODE_AND | EVF_WAITMODE_OR) == 0 { return sce(EINVAL); }
+        let mut s = e.st.lock();
+        if !result.is_null() { *result = s.bits; }
+        if !ef_satisfied(s.bits, pat, mode) { return sce(EBUSY); }
+        ef_clear(&mut s.bits, pat, mode);
         0
     }
     fn sceKernelWaitEventFlag(h: u64, pat: u64, mode: u32, result: *mut u64, timeout: *mut u32) -> i32 {
         let Some(e) = ef_from(h) else { return sce(ESRCH) };
-        if mode & (EVF_WAITMODE_AND | EVF_WAITMODE_OR) == 0 { return sce(EINVAL); }
+        if pat == 0 || mode & (EVF_WAITMODE_AND | EVF_WAITMODE_OR) == 0 { return sce(EINVAL); }
+        let start = Instant::now();
         let deadline = if timeout.is_null() { None } else { Some(deadline_us(*timeout as u64)) };
-        let mut b = e.bits.lock();
-        while !ef_satisfied(*b, pat, mode) {
+        let mut s = e.st.lock();
+        if ef_satisfied(s.bits, pat, mode) {
+            if !result.is_null() { *result = s.bits; }
+            ef_clear(&mut s.bits, pat, mode);
+            return 0;
+        }
+        if e.attr & EVF_ATTR_SINGLE != 0 && s.waiters.iter().any(|w| w.outcome.is_none()) { return sce(EPERM); }
+        let id = s.next_id;
+        s.next_id += 1;
+        s.waiters.push(EfWaiter { id, thread: tid(), pat, mode, outcome: None });
+        let (err, bits) = loop {
+            let i = s.waiters.iter().position(|w| w.id == id).unwrap();
+            if let Some(o) = s.waiters[i].outcome {
+                s.waiters.remove(i);
+                break o;
+            }
             match deadline {
                 Some(d) => {
-                    if e.cv.wait_until(&mut b, d).timed_out() && !ef_satisfied(*b, pat, mode) {
-                        if !result.is_null() { *result = *b; }
-                        *timeout = 0;
-                        return sce(ETIMEDOUT);
+                    if e.cv.wait_until(&mut s, d).timed_out() {
+                        let i = s.waiters.iter().position(|w| w.id == id).unwrap();
+                        if let Some(o) = s.waiters[i].outcome {
+                            s.waiters.remove(i);
+                            break o;
+                        }
+                        s.waiters.remove(i);
+                        break (ETIMEDOUT, s.bits);
                     }
                 }
-                None => e.cv.wait(&mut b),
+                None => e.cv.wait(&mut s),
             }
+        };
+        if !result.is_null() { *result = bits; }
+        if !timeout.is_null() {
+            *timeout = if err == ETIMEDOUT { 0 } else { (*timeout).saturating_sub(start.elapsed().as_micros() as u32) };
         }
-        if !result.is_null() { *result = *b; }
-        if mode & EVF_WAITMODE_CLEAR_ALL != 0 { *b = 0; } else if mode & EVF_WAITMODE_CLEAR_PAT != 0 { *b &= !pat; }
-        0
+        if err == 0 { 0 } else { sce(err) }
     }
     fn sceKernelCancelEventFlag(h: u64, set: u64, waiters: *mut i32) -> i32 {
         let Some(e) = ef_from(h) else { return sce(ESRCH) };
-        *e.bits.lock() = set;
-        if !waiters.is_null() { *waiters = 0; }
-        e.cv.notify_all();
+        let mut s = e.st.lock();
+        s.bits = set;
+        let n = e.release_all(&mut s, ECANCELED);
+        if !waiters.is_null() { *waiters = n; }
         0
     }
 }

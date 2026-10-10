@@ -565,6 +565,12 @@ struct Completion {
     fence: vk::Fence,
     ring_ptr: *mut u8,
     writebacks: Vec<(u64, u64, u64)>,
+    /// Where the write-backs' data is on the device: (guest base, buffer,
+    /// offset, size), for later batches to forward from (see `upload_guest`).
+    dev_writes: Vec<(u64, vk::Buffer, u64, u64)>,
+    /// Write-backs of data the VRAM mirror holds (its pages stay current):
+    /// the OS write watch forgets the write-back's own writes.
+    mirror_writes: Vec<(u64, u64)>,
     /// Guest ranges written in place by zero-copy bindings (ordering only).
     zc_writes: Vec<(u64, u64)>,
     /// Guest ranges the batch reads in place (CP writes must wait for them).
@@ -650,10 +656,18 @@ fn completion_thread() {
         let tw = std::time::Instant::now();
         LAST_FENCE_NS.store((tw - tf).as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
         let mut wb_bytes = 0;
-        for (addr, off, size) in &c.writebacks {
-            let src = unsafe { std::slice::from_raw_parts(c.ring_ptr.add(*off as usize), *size as usize) };
-            resources::copy_to_guest(src, *addr);
-            wb_bytes += size;
+        {
+            // (Write-backs of mirror-resident data are forgotten by the write
+            // watch together with their copy: see `mem::WRITE_WATCH_LOCK`.)
+            let _ww = (!c.mirror_writes.is_empty()).then(|| crate::mem::WRITE_WATCH_LOCK.lock());
+            for (addr, off, size) in &c.writebacks {
+                let src = unsafe { std::slice::from_raw_parts(c.ring_ptr.add(*off as usize), *size as usize) };
+                resources::copy_to_guest(src, *addr);
+                wb_bytes += size;
+            }
+            for &(addr, size) in &c.mirror_writes {
+                crate::mem::reset_write_watch(addr, size);
+            }
         }
         LAST_WB_NS.store(tw.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
         LAST_WB_BYTES.store(wb_bytes, std::sync::atomic::Ordering::Relaxed);
@@ -1030,6 +1044,10 @@ struct PendingWrite {
     size: u64,
     host_off: u64,
     dev_off: u64,
+    /// Where the shader wrote: the device ring, or a VRAM mirror window
+    /// (`mirror`: the data stays there, current, for later commands).
+    dev_buf: vk::Buffer,
+    mirror: bool,
 }
 
 pub static RENDERER: Mutex<Option<Renderer>> = Mutex::new(None);
@@ -1285,6 +1303,10 @@ pub fn perf_on() -> bool {
 
 /// Full barriers by source line (SOTC_PERF).
 pub static BARRIER_SITES: parking_lot::Mutex<Option<HashMap<u32, u64>>> = parking_lot::Mutex::new(None);
+
+/// Buffer bindings uploaded through the ring, by (base, bytes, written)
+/// (SOTC_PERF report per second).
+pub static BUFFER_UPLOAD_SITES: parking_lot::Mutex<Option<HashMap<(u64, u64, bool), u64>>> = parking_lot::Mutex::new(None);
 
 /// Full barriers and render-pass begins recorded (SOTC_PERF).
 pub static BARRIERS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -1582,16 +1604,23 @@ impl Renderer {
             // once the batch's fence signals.
             self.end_rendering();
             global_barrier(self.cmd);
-            let regions: Vec<vk::BufferCopy> = pending.iter().map(|p| vk::BufferCopy { src_offset: p.dev_off, dst_offset: p.host_off, size: p.size }).collect();
+            let mut srcs: smallvec::SmallVec<[vk::Buffer; 4]> = pending.iter().map(|p| p.dev_buf).collect();
+            srcs.sort_unstable();
+            srcs.dedup();
             let mb = vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::TRANSFER_WRITE).dst_access_mask(vk::AccessFlags::HOST_READ);
             unsafe {
                 let c = ctx();
-                c.device.cmd_copy_buffer(self.cmd, self.dring.buffer, self.ring.buffer, &regions);
+                for src in srcs {
+                    let regions: Vec<vk::BufferCopy> = pending.iter().filter(|p| p.dev_buf == src).map(|p| vk::BufferCopy { src_offset: p.dev_off, dst_offset: p.host_off, size: p.size }).collect();
+                    c.device.cmd_copy_buffer(self.cmd, src, self.ring.buffer, &regions);
+                }
                 c.device.cmd_pipeline_barrier(self.cmd, vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::HOST, vk::DependencyFlags::empty(), &[mb], &[], &[]);
             }
             self.mark(|| "buffer write-back copies".into());
         }
         let writebacks: Vec<(u64, u64, u64)> = pending.iter().map(|p| (p.base, p.host_off, p.size)).collect();
+        let dev_writes: Vec<(u64, vk::Buffer, u64, u64)> = pending.iter().map(|p| (p.base, p.dev_buf, p.dev_off, p.size)).collect();
+        let mirror_writes: Vec<(u64, u64)> = pending.iter().filter(|p| p.mirror).map(|p| (p.base, p.size)).collect();
         let zc_writes = std::mem::take(&mut self.zc_writes);
         if self.recording && !zc_writes.is_empty() {
             // Shader writes to imported guest memory: visible to the host after the fence.
@@ -1605,7 +1634,7 @@ impl Renderer {
             }
             // Ordering-only completion (nothing new to wait for on the GPU).
             self.last_seq += 1;
-            push_completion(Completion { seq: self.last_seq, fence: vk::Fence::null(), ring_ptr: self.ring.ptr, writebacks, zc_writes, zc_reads: Ranges::default(), actions, submitted: std::time::Instant::now(), profile: None, cpu_span: None });
+            push_completion(Completion { seq: self.last_seq, fence: vk::Fence::null(), ring_ptr: self.ring.ptr, writebacks, dev_writes, mirror_writes, zc_writes, zc_reads: Ranges::default(), actions, submitted: std::time::Instant::now(), profile: None, cpu_span: None });
             return self.last_seq;
         }
         self.end_rendering();
@@ -1625,7 +1654,7 @@ impl Renderer {
         slot.seq = self.last_seq;
         let profile = (slot.queries != vk::QueryPool::null() && self.marks.len() > 1).then(|| (slot.queries, std::mem::take(&mut self.marks)));
         let zc_reads = std::mem::take(&mut self.zc_reads);
-        push_completion(Completion { seq: self.last_seq, fence: slot.fence, ring_ptr: self.ring.ptr, writebacks, zc_writes, zc_reads, actions, submitted: std::time::Instant::now(), profile, cpu_span: None });
+        push_completion(Completion { seq: self.last_seq, fence: slot.fence, ring_ptr: self.ring.ptr, writebacks, dev_writes, mirror_writes, zc_writes, zc_reads, actions, submitted: std::time::Instant::now(), profile, cpu_span: None });
         self.recording = false;
         self.batch += 1;
         // Move to the next slot once its previous batch has completed.
@@ -2074,71 +2103,54 @@ impl Renderer {
     /// image for those is not equivalent: a surface can have aliases of
     /// other sizes kept coherent by recency.) Returns false to run the kernel.
     fn elide_utility(&mut self, cs: &Prepared, u: shaders::Utility, groups: u64) -> Result<bool, String> {
+        if let shaders::Utility::Pattern { src, dst, params, modulo } = u {
+            // SOTC's pattern copy as the fill or copy it amounts to.
+            let (ResolvedRes::Buffer(sv), ResolvedRes::Buffer(dv), ResolvedRes::Buffer(pv)) = (&cs.resources[src], &cs.resources[dst], &cs.resources[params]) else { return Ok(false) };
+            // (Same element format both ways: the elements are copied as they are.)
+            if sv.stride != dv.stride || sv.dfmt != dv.dfmt || sv.nfmt != dv.nfmt || !matches!(dv.stride, 1 | 2 | 4) || resources::element_bits(dv.dfmt).0 != dv.stride * 8 {
+                return Ok(false);
+            }
+            self.guard_reads(&[pv.base, pv.base + 4]);
+            let mut raw = [0u8; 8];
+            resources::copy_from_guest(&mut raw, pv.base);
+            let (count, m) = (u32::from_le_bytes(raw[..4].try_into().unwrap()) as u64, u32::from_le_bytes(raw[4..].try_into().unwrap()) as u64);
+            let n = (groups * 64).min(count).min(dv.num_records as u64);
+            let period = if modulo { m } else if (m + 1).is_power_of_two() { m + 1 } else { 0 };
+            if n == 0 || period == 0 {
+                return Ok(false);
+            }
+            let bytes = n * dv.stride as u64;
+            if period == 1 {
+                self.guard_reads(&[sv.base]);
+                let mut elem = vec![0u8; dv.stride as usize];
+                resources::copy_from_guest(&mut elem, sv.base);
+                let float = elem.iter().all(|&b| b == 0) || (dv.nfmt == 7 && matches!(dv.dfmt, 2 | 4 | 5 | 11 | 12 | 14));
+                let r = self.elide_fill(dv, bytes, elem.clone(), float, "pattern fill");
+                if perf_on() {
+                    static SEEN: Mutex<Option<std::collections::HashSet<(u64, u64)>>> = Mutex::new(None);
+                    if SEEN.lock().get_or_insert_with(Default::default).insert((dv.base, bytes)) {
+                        let img = self.surface_image(dv.base, bytes).map(|k| format!("{}x{} {:?}", k.width, k.height, k.format));
+                        crate::info!("pattern fill of {:#x}+{bytes:#x} (dfmt {} nfmt {}) with {elem:02x?}: {:?} as {} (surface image {img:?})", dv.base, dv.dfmt, dv.nfmt, r, self.last_elide);
+                    }
+                }
+                return r;
+            }
+            if period >= n && n <= sv.num_records as u64 {
+                return self.elide_copy(sv, dv, bytes);
+            }
+            return Ok(false);
+        }
         let ext = crate::tune::get(crate::tune::ELIDE_EXT);
         match u {
+            shaders::Utility::Pattern { .. } => Ok(false),
             shaders::Utility::Copy { src, dst } => {
                 let (ResolvedRes::Buffer(sv), ResolvedRes::Buffer(dv)) = (&cs.resources[src], &cs.resources[dst]) else { return Ok(false) };
                 if sv.stride != 4 || dv.stride != 4 || sv.dfmt != 4 || dv.dfmt != 4 {
                     return Ok(false);
                 }
                 let bytes = (groups * 64).min(dv.num_records as u64).min(sv.num_records as u64) * 4;
-                let skey = self.by_base.get(&sv.base).and_then(|ks| {
-                    ks.iter().copied().find(|k| {
-                        let img = &self.images[k];
-                        img.gpu_written && !img.guest_newer && !k.ty3d && Self::image_guest_layout(k, img).is_some_and(|g| g.3 == bytes)
-                    })
-                });
-                // Contents written to the source memory by other means since
-                // the image was rendered would be lost.
-                if let Some(skey) = skey.filter(|_| !self.pending_write_overlaps(sv.base, bytes) && !writeback_in_flight(sv.base, bytes)) {
-                    let dkey = ImageKey { base: dv.base, ..skey };
-                    self.init_image(dkey)?;
-                    let tile = self.images[&skey].tile_index;
-                    self.images.get_mut(&dkey).unwrap().tile_index = tile;
-                    self.begin();
-                    self.end_rendering();
-                    if self.barrier_needed {
-                        global_barrier(self.cmd);
-                        self.barrier_needed = false;
-                    }
-                    let aspect = if skey.depth { vk::ImageAspectFlags::DEPTH } else { vk::ImageAspectFlags::COLOR };
-                    let sub = vk::ImageSubresourceLayers { aspect_mask: aspect, mip_level: 0, base_array_layer: 0, layer_count: skey.layers.max(1) };
-                    let region = vk::ImageCopy { src_subresource: sub, src_offset: vk::Offset3D::default(), dst_subresource: sub, dst_offset: vk::Offset3D::default(), extent: vk::Extent3D { width: skey.width, height: skey.height, depth: 1 } };
-                    unsafe { ctx().device.cmd_copy_image(self.cmd, self.images[&skey].image, vk::ImageLayout::GENERAL, self.images[&dkey].image, vk::ImageLayout::GENERAL, &[region]) };
-                    self.barrier_needed = true;
-                    self.note_image_written(dkey);
-                    self.mark(|| "surface copy (image)".into());
-                    self.last_elide = "surface copy (image)";
-                    return Ok(true);
-                }
-                // In guest memory: the source must hold what the kernel would
-                // read (render targets written back to it first, as for the
-                // kernel's buffer read).
-                if ext & 4 == 0 || bytes == 0 || bytes > SURFACE_WRITE_MAX || sv.base % 4 != 0 || dv.base % 4 != 0 || (sv.base < dv.base + bytes && dv.base < sv.base + bytes) {
-                    return Ok(false);
-                }
-                if self.writebacks.iter().any(|w| (w.base < sv.base + bytes && sv.base < w.base + w.size) || (w.base < dv.base + bytes && dv.base < w.base + w.size)) {
-                    return Ok(false);
-                }
-                let (Some((sb, so, sr)), Some((db, doff, dr))) = (self.zc_binding(sv.base, bytes), self.zc_binding(dv.base, bytes)) else { return Ok(false) };
-                if sr < bytes || dr < bytes {
-                    return Ok(false);
-                }
-                self.writeback_images(sv.base, bytes);
-                if cpu_writeback_in_flight(sv.base, bytes) {
-                    self.flushes[1] += 1;
-                    wait_cpu_writebacks(sv.base, bytes);
-                }
-                self.begin();
-                self.end_rendering();
-                global_barrier(self.cmd);
-                unsafe { ctx().device.cmd_copy_buffer(self.cmd, sb, db, &[vk::BufferCopy { src_offset: so, dst_offset: doff, size: bytes }]) };
-                self.barrier_needed = true;
-                self.zc_reads.insert(sv.base, sv.base + bytes);
-                self.note_inplace_gpu_write(dv.base, bytes);
-                self.mark(|| "buffer copy (in place)".into());
-                self.last_elide = if skey.is_some() { "buffer copy (in place; source image skipped: pending writes or write-back)" } else { "buffer copy (in place)" };
-                Ok(true)
+                let _ = ext;
+                self.elide_copy(sv, dv, bytes)
             }
             shaders::Utility::Fill { value, dst, per_group } => {
                 let (ResolvedRes::Buffer(cv), ResolvedRes::Buffer(dv)) = (&cs.resources[value], &cs.resources[dst]) else { return Ok(false) };
@@ -2153,76 +2165,189 @@ impl Renderer {
                 // value); zero values store zeros in any format.
                 let elem = if w == [0; 4] { Some(vec![0u8; dv.stride as usize]) } else { fill_element(dv.dfmt, dv.nfmt, dv.dst_sel, &w) };
                 let Some(elem) = elem.filter(|e| e.len() as u32 == dv.stride) else { return Ok(false) };
-                // Zero/float fills of a render target (or one array layer): clear.
                 let float = w == [0; 4] || (dv.nfmt == 7 && matches!(dv.dfmt, 2 | 4 | 5 | 11 | 12 | 14));
-                let target = match self.surface_image(dv.base, bytes) {
-                    Some(k) => Some((k, (0, k.layers.max(1)))),
-                    None => self.surface_layer(dv.base, bytes).map(|(k, l)| (k, (l, 1))),
-                };
-                let clear = target.filter(|_| float).filter(|(k, _)| format_class(k.format) == dv.stride).and_then(|(k, layers)| {
-                    let c = if elem.iter().all(|&b| b == 0) { Some(vk::ClearColorValue::default()) } else { clear_color_for(k.format, &elem) };
-                    c.map(|c| (k, layers, c))
-                });
-                if let Some((key, layers, color)) = clear {
-                    if layers.1 < key.layers.max(1) {
-                        // The other layers must be current in the image.
-                        if self.images[&key].guest_newer {
-                            self.refresh_from_guest(key, true)?;
-                        }
-                        self.sync_alias(key)?;
-                    }
-                    self.begin();
-                    self.end_rendering();
-                    if self.barrier_needed {
-                        global_barrier(self.cmd);
-                        self.barrier_needed = false;
-                    }
-                    let range = vk::ImageSubresourceRange { aspect_mask: vk::ImageAspectFlags::COLOR, base_mip_level: 0, level_count: key.levels.max(1), base_array_layer: layers.0, layer_count: layers.1 };
-                    unsafe { ctx().device.cmd_clear_color_image(self.cmd, self.images[&key].image, vk::ImageLayout::GENERAL, &color, &[range]) };
-                    self.barrier_needed = true;
-                    self.note_image_written(key);
-                    self.mark(|| "surface fill (clear)".into());
-                    self.last_elide = "surface fill (clear)";
-                    return Ok(true);
-                }
-                // In guest memory, when the element is a repeated dword (fills
-                // of a render target not cleared above: `tune elide_ext` bit 1;
-                // of other memory: bit 2).
-                let allowed = if target.is_some() { ext & 1 != 0 } else { ext & 2 != 0 };
-                if !allowed || elem.len() % 4 != 0 || elem.chunks(4).any(|c| c != &elem[..4]) || bytes == 0 || bytes % 4 != 0 || dv.base % 4 != 0 {
-                    return Ok(false);
-                }
-                let declined = |why: &str| {
-                    static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-                    if N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 16 {
-                        crate::info!("fill of {:#x}+{bytes:#x} with {:08x?} not elided: {why}", dv.base, &w);
-                    }
-                };
-                if self.writebacks.iter().any(|wb| wb.base < dv.base + bytes && dv.base < wb.base + wb.size) {
-                    declined("pending write-back");
-                    return Ok(false);
-                }
-                let Some((zbuf, zoff, range)) = self.zc_binding(dv.base, bytes) else {
-                    declined("no in-place binding");
-                    return Ok(false);
-                };
-                if range < bytes {
-                    declined("in-place range short");
-                    return Ok(false);
-                }
-                let pattern = u32::from_le_bytes(elem[..4].try_into().unwrap());
-                self.begin();
-                self.end_rendering();
-                global_barrier(self.cmd);
-                unsafe { ctx().device.cmd_fill_buffer(self.cmd, zbuf, zoff, bytes, pattern) };
-                self.barrier_needed = true;
-                self.note_inplace_gpu_write(dv.base, bytes);
-                self.note_meta_fill(dv.base, bytes, pattern);
-                self.mark(|| "buffer fill (in place)".into());
-                self.last_elide = "buffer fill (in place)";
-                Ok(true)
+                self.elide_fill(dv, bytes, elem, float, "fill")
             }
         }
+    }
+
+    /// The GPU destination of an elided fill/copy of guest [base, base+bytes)
+    /// done "in place": the imported guest memory, or without the import the
+    /// VRAM mirror (registered like a shader's mirror-resident write).
+    fn inplace_dest(&mut self, base: u64, bytes: u64) -> Result<Option<(vk::Buffer, u64)>, String> {
+        if ctx().ext_host.is_some() {
+            let Some((zbuf, zoff, range)) = self.zc_binding(base, bytes) else { return Ok(None) };
+            return Ok((range >= bytes).then_some((zbuf, zoff)));
+        }
+        if !(VCACHE_MIN..=VCACHE_MAX).contains(&bytes) || base % 4 != 0 {
+            return Ok(None);
+        }
+        let Some((vb, voff)) = self.vcache_bind(base, bytes) else { return Ok(None) };
+        let host_off = self.ring.alloc(bytes).ok_or_else(|| format!("ring full: {bytes:#x}-byte write-back of {base:#x} (segment {:#x})", self.ring.segment_size()))?;
+        self.writebacks.push(PendingWrite { base, size: bytes, host_off, dev_off: voff, dev_buf: vb, mirror: true });
+        self.writes.note_gpu_write(base, bytes);
+        self.note_pending_gpu_write(base, bytes);
+        self.vcache_validate(base, bytes);
+        if bytes <= SURFACE_WRITE_MAX {
+            self.note_meta_write(base, bytes);
+            self.note_buffer_write(base, bytes);
+        }
+        self.epoch += 1;
+        Ok(Some((vb, voff)))
+    }
+
+    /// The source of an elided copy read "in place" (see `inplace_dest`).
+    fn inplace_src(&mut self, base: u64, bytes: u64) -> Option<(vk::Buffer, u64)> {
+        if ctx().ext_host.is_some() {
+            let (b, o, r) = self.zc_binding(base, bytes)?;
+            return (r >= bytes).then_some((b, o));
+        }
+        if !(VCACHE_MIN..=VCACHE_MAX).contains(&bytes) {
+            return None;
+        }
+        self.vcache_bind(base, bytes)
+    }
+
+    fn elide_copy(&mut self, sv: &desc::Vsharp, dv: &desc::Vsharp, bytes: u64) -> Result<bool, String> {
+        let ext = crate::tune::get(crate::tune::ELIDE_EXT);
+        let skey = self.by_base.get(&sv.base).and_then(|ks| {
+            ks.iter().copied().find(|k| {
+                let img = &self.images[k];
+                img.gpu_written && !img.guest_newer && !k.ty3d && Self::image_guest_layout(k, img).is_some_and(|g| g.3 == bytes)
+            })
+        });
+        // Contents written to the source memory by other means since
+        // the image was rendered would be lost.
+        if let Some(skey) = skey.filter(|_| !self.pending_write_overlaps(sv.base, bytes) && !writeback_in_flight(sv.base, bytes)) {
+            let dkey = ImageKey { base: dv.base, ..skey };
+            self.init_image(dkey)?;
+            let tile = self.images[&skey].tile_index;
+            self.images.get_mut(&dkey).unwrap().tile_index = tile;
+            self.begin();
+            self.end_rendering();
+            if self.barrier_needed {
+                global_barrier(self.cmd);
+                self.barrier_needed = false;
+            }
+            let aspect = if skey.depth { vk::ImageAspectFlags::DEPTH } else { vk::ImageAspectFlags::COLOR };
+            let sub = vk::ImageSubresourceLayers { aspect_mask: aspect, mip_level: 0, base_array_layer: 0, layer_count: skey.layers.max(1) };
+            let region = vk::ImageCopy { src_subresource: sub, src_offset: vk::Offset3D::default(), dst_subresource: sub, dst_offset: vk::Offset3D::default(), extent: vk::Extent3D { width: skey.width, height: skey.height, depth: 1 } };
+            unsafe { ctx().device.cmd_copy_image(self.cmd, self.images[&skey].image, vk::ImageLayout::GENERAL, self.images[&dkey].image, vk::ImageLayout::GENERAL, &[region]) };
+            self.barrier_needed = true;
+            self.note_image_written(dkey);
+            self.mark(|| "surface copy (image)".into());
+            self.last_elide = "surface copy (image)";
+            return Ok(true);
+        }
+        // In guest memory: the source must hold what the kernel would
+        // read (render targets written back to it first, as for the
+        // kernel's buffer read).
+        if ext & 4 == 0 || bytes == 0 || bytes > SURFACE_WRITE_MAX || sv.base % 4 != 0 || dv.base % 4 != 0 || (sv.base < dv.base + bytes && dv.base < sv.base + bytes) {
+            return Ok(false);
+        }
+        // (Write-backs from the VRAM mirror leave it current.)
+        let mirrored = ctx().ext_host.is_none();
+        if self.writebacks.iter().any(|w| !(mirrored && w.mirror) && ((w.base < sv.base + bytes && sv.base < w.base + w.size) || (w.base < dv.base + bytes && dv.base < w.base + w.size))) {
+            return Ok(false);
+        }
+        self.writeback_images(sv.base, bytes);
+        if self.writebacks.iter().any(|w| !(mirrored && w.mirror) && w.base < sv.base + bytes && sv.base < w.base + w.size) {
+            return Ok(false);
+        }
+        if cpu_writeback_in_flight(sv.base, bytes) {
+            self.flushes[1] += 1;
+            wait_cpu_writebacks(sv.base, bytes);
+        }
+        let Some((sb, so)) = self.inplace_src(sv.base, bytes) else { return Ok(false) };
+        let Some((db, doff)) = self.inplace_dest(dv.base, bytes)? else { return Ok(false) };
+        self.begin();
+        self.end_rendering();
+        global_barrier(self.cmd);
+        unsafe { ctx().device.cmd_copy_buffer(self.cmd, sb, db, &[vk::BufferCopy { src_offset: so, dst_offset: doff, size: bytes }]) };
+        self.barrier_needed = true;
+        if !mirrored {
+            self.zc_reads.insert(sv.base, sv.base + bytes);
+            self.note_inplace_gpu_write(dv.base, bytes);
+        }
+        self.mark(|| "buffer copy (in place)".into());
+        self.last_elide = if skey.is_some() { "buffer copy (in place; source image skipped: pending writes or write-back)" } else { "buffer copy (in place)" };
+        Ok(true)
+    }
+
+    /// An engine fill of guest [dv.base, +bytes) with `elem` per element
+    /// (`float`: a value a render target clear can store) done without its
+    /// kernel: a clear of the render target there, or in place.
+    fn elide_fill(&mut self, dv: &desc::Vsharp, bytes: u64, elem: Vec<u8>, float: bool, what: &str) -> Result<bool, String> {
+        let ext = crate::tune::get(crate::tune::ELIDE_EXT);
+        // Zero/float fills of a render target (or one array layer): clear.
+        let target = match self.surface_image(dv.base, bytes) {
+            Some(k) => Some((k, (0, k.layers.max(1)))),
+            None => self.surface_layer(dv.base, bytes).map(|(k, l)| (k, (l, 1))),
+        };
+        let clear = target.filter(|_| float).filter(|(k, _)| format_class(k.format) == dv.stride).and_then(|(k, layers)| {
+            let c = if elem.iter().all(|&b| b == 0) { Some(vk::ClearColorValue::default()) } else { clear_color_for(k.format, &elem) };
+            c.map(|c| (k, layers, c))
+        });
+        if let Some((key, layers, color)) = clear {
+            if layers.1 < key.layers.max(1) {
+                // The other layers must be current in the image.
+                if self.images[&key].guest_newer {
+                    self.refresh_from_guest(key, true)?;
+                }
+                self.sync_alias(key)?;
+            }
+            self.begin();
+            self.end_rendering();
+            if self.barrier_needed {
+                global_barrier(self.cmd);
+                self.barrier_needed = false;
+            }
+            let range = vk::ImageSubresourceRange { aspect_mask: vk::ImageAspectFlags::COLOR, base_mip_level: 0, level_count: key.levels.max(1), base_array_layer: layers.0, layer_count: layers.1 };
+            unsafe { ctx().device.cmd_clear_color_image(self.cmd, self.images[&key].image, vk::ImageLayout::GENERAL, &color, &[range]) };
+            self.barrier_needed = true;
+            self.note_image_written(key);
+            self.mark(|| "surface fill (clear)".into());
+            self.last_elide = "surface fill (clear)";
+            return Ok(true);
+        }
+        // In guest memory, when the element repeats a dword (fills of a
+        // render target not cleared above: `tune elide_ext` bit 1; of other
+        // memory: bit 2). Narrower elements repeat within the dword.
+        let allowed = if target.is_some() { ext & 1 != 0 } else { ext & 2 != 0 };
+        let word: Vec<u8> = if !elem.is_empty() && elem.len() < 4 && 4 % elem.len() == 0 { elem.iter().copied().cycle().take(4).collect() } else { elem.clone() };
+        if !allowed || word.len() % 4 != 0 || word.chunks(4).any(|c| c != &word[..4]) || bytes == 0 || bytes % 4 != 0 || dv.base % 4 != 0 {
+            return Ok(false);
+        }
+        let declined = |why: &str| {
+            static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            if N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 16 {
+                crate::info!("{what} of {:#x}+{bytes:#x} with {:02x?} not elided: {why}", dv.base, &elem);
+            }
+        };
+        // (Write-backs from the VRAM mirror leave it current: the fill
+        // lands after them in the mirror and is written back last.)
+        let mirrored = ctx().ext_host.is_none();
+        if self.writebacks.iter().any(|wb| !(mirrored && wb.mirror) && wb.base < dv.base + bytes && dv.base < wb.base + wb.size) {
+            declined("pending write-back");
+            return Ok(false);
+        }
+        let Some((zbuf, zoff)) = self.inplace_dest(dv.base, bytes)? else {
+            declined("no in-place binding");
+            return Ok(false);
+        };
+        let pattern = u32::from_le_bytes(word[..4].try_into().unwrap());
+        self.begin();
+        self.end_rendering();
+        global_barrier(self.cmd);
+        unsafe { ctx().device.cmd_fill_buffer(self.cmd, zbuf, zoff, bytes, pattern) };
+        self.barrier_needed = true;
+        if !mirrored {
+            self.note_inplace_gpu_write(dv.base, bytes);
+        }
+        self.note_meta_fill(dv.base, bytes, pattern);
+        self.mark(|| "buffer fill (in place)".into());
+        self.last_elide = "buffer fill (in place)";
+        Ok(true)
     }
 
     /// DMA_DATA memory -> memory whose source has pending GPU writes (a
@@ -2279,7 +2404,7 @@ impl Renderer {
     /// flight would land after the copy.
     fn gpu_source(&mut self, src: u64, bytes: u64) -> Option<(vk::Buffer, u64)> {
         match self.writebacks.iter().rev().find(|p| p.base < src + bytes && src < p.base + p.size) {
-            Some(p) if p.base <= src && src + bytes <= p.base + p.size => Some((self.dring.buffer, p.dev_off + (src - p.base))),
+            Some(p) if p.base <= src && src + bytes <= p.base + p.size => Some((p.dev_buf, p.dev_off + (src - p.base))),
             Some(_) => None,
             None => {
                 if cpu_writeback_in_flight(src, bytes) || !(self.zc_overlaps(src, bytes) || writeback_in_flight(src, bytes)) {
@@ -2647,7 +2772,9 @@ impl Renderer {
             self.report(format!("texture {:#x} {}x{}: GPU detiling declined (remap)", t.base, t.width, t.height));
             return Ok(false);
         }
-        self.zc_reads.insert(t.base, t.base + bytes);
+        if ctx().ext_host.is_some() {
+            self.zc_reads.insert(t.base, t.base + bytes);
+        }
         let region = vk::BufferImageCopy {
             buffer_offset: lin_off,
             buffer_row_length: 0,
@@ -2676,19 +2803,54 @@ impl Renderer {
     /// of pages that are not current; the command's own barrier orders it
     /// before the read.
     fn vcache_bind(&mut self, base: u64, size: u64) -> Option<(vk::Buffer, u64)> {
-        if size < VCACHE_MIN || size > VCACHE_MAX || crate::tune::get(crate::tune::VCACHE) == 0 || ctx().ext_host.is_none() {
+        if size < VCACHE_MIN || size > VCACHE_MAX || crate::tune::get(crate::tune::VCACHE) == 0 {
             return None;
         }
-        let k = base >> VWIN_SHIFT;
-        if self.vcache.as_ref().map_or(true, |vc| !vc.windows.contains_key(&k)) {
-            let bytes = self.vcache.as_ref().map_or(0, |vc| vc.bytes);
-            let (start, end) = crate::mem::MEM.lock().committed_span(base)?;
-            let lo = (k << VWIN_SHIFT).max(start);
-            let hi = ((k << VWIN_SHIFT) + VWIN_SIZE).min(end);
-            if bytes + (hi - lo) > VCACHE_BUDGET || base + size > hi || self.pressure >= 2 {
-                return None;
+        // Windows are keyed by their start: a 256 MiB slot can hold windows
+        // of separate mappings, and a window is replaced when its mapping
+        // has grown past it.
+        let found = self.vcache.as_ref().and_then(|vc| vc.windows.iter().find(|(_, w)| w.lo <= base && base + size <= w.hi).map(|(k, _)| *k));
+        let k = match found {
+            Some(k) => k,
+            None => {
+                let (start, end) = crate::mem::MEM.lock().committed_span(base)?;
+                let slot = base >> VWIN_SHIFT << VWIN_SHIFT;
+                let (lo, hi) = (slot.max(start), (slot + VWIN_SIZE).min(end));
+                if base + size > hi || self.pressure >= 2 {
+                    return None;
+                }
+                // Overlapped windows (made before the mapping grew) are
+                // released once the batches using them have completed.
+                let seq = self.last_seq + 1;
+                if let Some(vc) = self.vcache.as_mut() {
+                    let stale: Vec<u64> = vc.windows.iter().filter(|(_, w)| w.lo < hi && lo < w.hi).map(|(k, _)| *k).collect();
+                    for sk in stale {
+                        let w = vc.windows.remove(&sk).unwrap();
+                        vc.bytes -= w.hi - w.lo;
+                        self.retired.push((seq, Retired::Buffer(w.buf, w.mem)));
+                    }
+                }
+                if self.vcache.as_ref().map_or(0, |vc| vc.bytes) + (hi - lo) > VCACHE_BUDGET {
+                    return None;
+                }
+                self.vcache_new_window(lo, hi)?;
+                lo
             }
-            let (buf, mem) = match ctx().device_buffer(hi - lo, vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST | vk::BufferUsageFlags::INDEX_BUFFER) {
+        };
+        let (epoch, required) = (self.cpu_epoch, self.required_epoch);
+        let vc = self.vcache.as_mut().unwrap();
+        let w = vc.windows.get_mut(&k)?;
+        if base < w.lo || base + size > w.hi {
+            return None;
+        }
+        w.last_used = super::FRAMES.load(std::sync::atomic::Ordering::Relaxed);
+        self.vcache_fill(k, base, size, epoch, required)
+    }
+
+    /// Allocates the VRAM mirror window [lo, hi) (all pages not yet current).
+    fn vcache_new_window(&mut self, lo: u64, hi: u64) -> Option<()> {
+        {
+            let (buf, mem) = match ctx().device_buffer(hi - lo, vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST | vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::INDEX_BUFFER) {
                 Ok(b) => b,
                 Err(e) => {
                     self.report(format!("VRAM mirror of {lo:#x}-{hi:#x} unavailable: {e}"));
@@ -2701,15 +2863,16 @@ impl Renderer {
             let w = VWindow { lo, hi, buf, mem, valid: vec![0; pages.div_ceil(64)], checked: vec![u64::MAX; blocks], stamp: vec![0; blocks], last_used: 0 };
             let vc = self.vcache.get_or_insert_with(|| VCache { windows: FastMap::default(), bytes: 0, copied: 0, hits: 0 });
             vc.bytes += hi - lo;
-            vc.windows.insert(k, w);
+            vc.windows.insert(lo, w);
         }
-        let (epoch, required) = (self.cpu_epoch, self.required_epoch);
+        Some(())
+    }
+
+    /// Copies the pages of [base, base+size) in window `k` that are not
+    /// current into it; returns the binding.
+    fn vcache_fill(&mut self, k: u64, base: u64, size: u64, epoch: u64, required: u64) -> Option<(vk::Buffer, u64)> {
         let vc = self.vcache.as_mut().unwrap();
-        let w = vc.windows.get_mut(&k).unwrap();
-        if base < w.lo || base + size > w.hi {
-            return None;
-        }
-        w.last_used = super::FRAMES.load(std::sync::atomic::Ordering::Relaxed);
+        let w = vc.windows.get_mut(&k)?;
         // CPU writes: checked once per epoch and 64 KiB block (runs of
         // unchecked blocks in one write-watch query).
         let (b0, b1) = (((base - w.lo) >> 16) as usize, ((base + size - 1 - w.lo) >> 16) as usize);
@@ -2757,21 +2920,48 @@ impl Renderer {
                 self.flushes[1] += 1;
                 wait_cpu_writebacks(lo, hi - lo);
             }
-            let (zbuf, zoff, _) = self.zc_binding(wlo, whi - wlo).filter(|z| z.2 >= whi - wlo)?;
-            let regions: Vec<vk::BufferCopy> = runs
-                .iter()
-                .map(|&(a, b)| {
-                    let off = (a as u64) << 12;
-                    let end = ((b as u64) << 12).min(whi - wlo);
-                    vk::BufferCopy { src_offset: zoff + off, dst_offset: off, size: end - off }
-                })
-                .collect();
+            let spans: Vec<(u64, u64)> = runs.iter().map(|&(a, b)| ((a as u64) << 12, ((b as u64) << 12).min(whi - wlo))).collect();
+            let (src, regions) = if ctx().ext_host.is_some() {
+                let (zbuf, zoff, _) = self.zc_binding(wlo, whi - wlo).filter(|z| z.2 >= whi - wlo)?;
+                (zbuf, spans.iter().map(|&(off, end)| vk::BufferCopy { src_offset: zoff + off, dst_offset: off, size: end - off }).collect::<Vec<_>>())
+            } else {
+                // Guest memory is not imported: staged through the upload
+                // ring (a buffer of its own when the ring cannot take it),
+                // snapshotted now like other uploads.
+                let total: u64 = spans.iter().map(|&(o, e)| e - o).sum();
+                let (sbuf, sbase, sptr) = match (self.ring.remaining() >= total + 4096).then(|| self.ring.alloc(total)).flatten() {
+                    Some(off) => (self.ring.buffer, off, None),
+                    None => {
+                        let (sb, sm, sp) = match ctx().host_buffer(total, vk::BufferUsageFlags::TRANSFER_SRC) {
+                            Ok(s) => s,
+                            Err(e) => {
+                                self.report(format!("VRAM mirror staging of {total:#x} bytes unavailable: {e}"));
+                                return None;
+                            }
+                        };
+                        self.retired.push((self.last_seq + 1, Retired::Buffer(sb, sm)));
+                        (sb, 0, Some(sp))
+                    }
+                };
+                let mut regions = Vec::with_capacity(spans.len());
+                let mut at = 0;
+                for &(off, end) in &spans {
+                    let n = end - off;
+                    match sptr {
+                        Some(p) => resources::copy_from_guest(unsafe { std::slice::from_raw_parts_mut(p.add(at as usize), n as usize) }, wlo + off),
+                        None => self.ring.write_guest(sbase + at, wlo + off, n),
+                    }
+                    regions.push(vk::BufferCopy { src_offset: sbase + at, dst_offset: off, size: n });
+                    at += n;
+                }
+                (sbuf, regions)
+            };
             // (After a full barrier: earlier commands of this batch may have
             // written the source in place.)
             self.begin();
             self.end_rendering();
             global_barrier(self.cmd);
-            unsafe { ctx().device.cmd_copy_buffer(self.cmd, zbuf, vbuf, &regions) };
+            unsafe { ctx().device.cmd_copy_buffer(self.cmd, src, vbuf, &regions) };
             self.barrier_needed = true;
             let vc = self.vcache.as_mut().unwrap();
             let w = vc.windows.get_mut(&k).unwrap();
@@ -2780,8 +2970,10 @@ impl Renderer {
             }
             vc.copied += regions.iter().map(|r| r.size).sum::<u64>();
             // The copy reads guest memory in place when it executes.
-            for r in &regions {
-                self.zc_reads.insert(wlo + r.dst_offset, wlo + r.dst_offset + r.size);
+            if ctx().ext_host.is_some() {
+                for r in &regions {
+                    self.zc_reads.insert(wlo + r.dst_offset, wlo + r.dst_offset + r.size);
+                }
             }
             self.mark(|| "vertex/index data to VRAM".into());
         }
@@ -2797,15 +2989,26 @@ impl Renderer {
 
     /// GPU or CP writes to guest [lo, lo+len): mirrored pages there must be
     /// copied in again before their next use.
+    /// The mirror's pages of [lo, lo+len) hold the newest data (the GPU wrote
+    /// them there).
+    fn vcache_validate(&mut self, lo: u64, len: u64) {
+        let Some(vc) = self.vcache.as_mut() else { return };
+        let hi = lo.saturating_add(len.max(1));
+        for w in vc.windows.values_mut() {
+            let (a, b) = (lo.max(w.lo), hi.min(w.hi));
+            if a < b {
+                bits_set(&mut w.valid, ((a - w.lo) >> 12) as usize, ((b - w.lo + 0xFFF) >> 12) as usize, true);
+            }
+        }
+    }
+
     fn vcache_invalidate(&mut self, lo: u64, len: u64) {
         let Some(vc) = self.vcache.as_mut() else { return };
         let hi = lo.saturating_add(len.max(1));
-        for k in (lo >> VWIN_SHIFT).saturating_sub(1)..=((hi - 1) >> VWIN_SHIFT) {
-            if let Some(w) = vc.windows.get_mut(&k) {
-                let (a, b) = (lo.max(w.lo), hi.min(w.hi));
-                if a < b {
-                    bits_set(&mut w.valid, ((a - w.lo) >> 12) as usize, ((b - w.lo + 0xFFF) >> 12) as usize, false);
-                }
+        for w in vc.windows.values_mut() {
+            let (a, b) = (lo.max(w.lo), hi.min(w.hi));
+            if a < b {
+                bits_set(&mut w.valid, ((a - w.lo) >> 12) as usize, ((b - w.lo + 0xFFF) >> 12) as usize, false);
             }
         }
     }
@@ -3121,6 +3324,10 @@ impl Renderer {
             return;
         }
         self.zc_gen = g;
+        // VRAM mirror pages of remapped ranges are stale.
+        for (lo, hi) in crate::mem::take_map_changes() {
+            self.vcache_invalidate(lo, hi.saturating_sub(lo));
+        }
         if self.zc_spans.is_empty() {
             return;
         }
@@ -3167,11 +3374,35 @@ impl Renderer {
     /// writes recorded in this batch are forwarded with GPU copies (in
     /// program order) on top of the guest data.
     fn upload_guest(&mut self, base: u64, size: u64) -> Result<u64, String> {
+        // Shader writes of submitted batches that have not reached guest
+        // memory yet: forwarded from their device-ring copies (intact until
+        // their slot is reused, which the queue orders after this batch)
+        // rather than waited for.
+        let mut inflight: Vec<(u64, vk::Buffer, u64, u64)> = Vec::new();
         if writeback_in_flight(base, size) {
-            self.flushes[1] += 1;
-            let t0 = std::time::Instant::now();
-            wait_overlapping(base, size);
-            self.prof[0] += t0.elapsed();
+            let oldest = (self.last_seq + 2).saturating_sub(SLOTS as u64);
+            let mut forward = true;
+            for c in COMPLETIONS.lock().iter() {
+                let overlaps = |w: u64, n: u64| w < base + size && base < w + n;
+                if c.zc_writes.iter().any(|&(w, n)| overlaps(w, n)) || (c.writebacks.iter().any(|&(w, _, n)| overlaps(w, n)) && (c.seq < oldest || c.fence == vk::Fence::null())) {
+                    forward = false;
+                    break;
+                }
+                inflight.extend(c.dev_writes.iter().filter(|&&(w, _, _, n)| overlaps(w, n)).copied());
+            }
+            // (Mirror windows hold data until they are released: only live
+            // ones can be forwarded from.)
+            let live = |b: vk::Buffer| b == self.dring.buffer || self.vcache.as_ref().is_some_and(|vc| vc.windows.values().any(|w| w.buf == b));
+            if !inflight.iter().all(|e| live(e.1)) {
+                forward = false;
+            }
+            if !forward {
+                inflight.clear();
+                self.flushes[1] += 1;
+                let t0 = std::time::Instant::now();
+                wait_overlapping(base, size);
+                self.prof[0] += t0.elapsed();
+            }
         }
         let Some(off) = self.ring.alloc(size) else {
             return Err(format!("ring full: {size:#x}-byte copy of {base:#x} (segment {:#x})", self.ring.segment_size()));
@@ -3179,22 +3410,24 @@ impl Renderer {
         let t0 = std::time::Instant::now();
         self.ring.write_guest(off, base, size);
         self.prof[2] += t0.elapsed();
-        let regions: Vec<vk::BufferCopy> = self
-            .writebacks
+        let regions: Vec<(vk::Buffer, vk::BufferCopy)> = inflight
             .iter()
-            .filter_map(|p| {
-                let (lo, hi) = (p.base.max(base), (p.base + p.size).min(base + size));
-                (lo < hi).then(|| vk::BufferCopy { src_offset: p.dev_off + (lo - p.base), dst_offset: off + (lo - base), size: hi - lo })
+            .copied()
+            .chain(self.writebacks.iter().map(|p| (p.base, p.dev_buf, p.dev_off, p.size)))
+            .filter_map(|(pbase, buf, dev_off, psize)| {
+                let (lo, hi) = (pbase.max(base), (pbase + psize).min(base + size));
+                (lo < hi).then(|| (buf, vk::BufferCopy { src_offset: dev_off + (lo - pbase), dst_offset: off + (lo - base), size: hi - lo }))
             })
             .collect();
         if !regions.is_empty() {
             self.flushes[5] += 1;
+            self.begin();
             self.end_rendering();
             let c = ctx();
-            for r in &regions {
+            for (buf, r) in &regions {
                 // Shader writes (and earlier forwards) before each copy.
                 global_barrier(self.cmd);
-                unsafe { c.device.cmd_copy_buffer(self.cmd, self.dring.buffer, self.ring.buffer, std::slice::from_ref(r)) };
+                unsafe { c.device.cmd_copy_buffer(self.cmd, *buf, self.ring.buffer, std::slice::from_ref(r)) };
             }
             self.barrier_needed = true;
             self.mark(|| "pending-write forwards".into());
@@ -3353,11 +3586,13 @@ impl Renderer {
             let lin_bytes = lin_slice * key.layers.max(1) as u64;
             // Device ring: the linear copy of the image and the tiled surface.
             let need = lin_bytes + total + 8192;
-            if Self::gpu_remap_eligible(bpp) && self.dring.remaining() < need {
+            // (Tiling into guest memory on the GPU needs the import.)
+            let gpu_tiling = Self::gpu_remap_eligible(bpp) && ctx().ext_host.is_some();
+            if gpu_tiling && self.dring.remaining() < need {
                 self.flushes[2] += 1;
                 self.submit_batch(Vec::new());
             }
-            let gpu_off = (Self::gpu_remap_eligible(bpp) && self.dring.remaining() >= need).then(|| self.dring.alloc(lin_bytes)).flatten();
+            let gpu_off = (gpu_tiling && self.dring.remaining() >= need).then(|| self.dring.alloc(lin_bytes)).flatten();
             if let Some(lin_off) = gpu_off {
                 self.begin();
                 self.end_rendering();
@@ -3482,6 +3717,13 @@ impl Renderer {
                                 // timeline are ordered after them.)
                                 let gpu_copy = buffer_written(p, i) && self.gpu_roundtrip_ok(v.base & !15, size + (v.base & 15));
                                 if !gpu_copy && self.zc_overlaps(v.base, size) {
+                                    self.flush_for(1);
+                                }
+                                // VRAM mirror copy-ins (see the binding) read
+                                // guest memory at record time: device-ring
+                                // write-backs of this batch must land first.
+                                // (Mirror-resident writes keep the mirror current.)
+                                if ctx().ext_host.is_none() && size >= VCACHE_MIN && self.writebacks.iter().any(|w| !w.mirror && w.base < v.base + size && v.base < w.base + w.size) {
                                     self.flush_for(1);
                                 }
                             }
@@ -3624,9 +3866,47 @@ impl Renderer {
                                 continue;
                             }
                         }
-                        let size = (v.size() + bias).clamp(4, 64 << 20);
+                        let extent = guest_extent(base, v.size() + bias);
+                        if !buffer_written(p, i) && ctx().ext_host.is_none() && (VCACHE_MIN..=VCACHE_MAX).contains(&extent) {
+                            // Large read-only data: from the VRAM mirror
+                            // (copied in once, then per CPU-written page).
+                            if let Some((vb, voff)) = self.vcache_bind(base, extent) {
+                                infos.push((b.binding, vk::DescriptorType::STORAGE_BUFFER, Info::Buf(vk::DescriptorBufferInfo { buffer: vb, offset: voff, range: extent.next_multiple_of(4) })));
+                                continue;
+                            }
+                        }
+                        if buffer_written(p, i) && ctx().ext_host.is_none() && (VCACHE_MIN..=VCACHE_MAX).contains(&extent) && base % 16 == 0 && p.scatter.is_none_or(|(_, d)| d != i) {
+                            // Large written data: the shader works on the VRAM
+                            // mirror itself, which stays current for later
+                            // commands; guest memory gets the range when the
+                            // batch completes (copied out at its end).
+                            if let Some((vb, voff)) = self.vcache_bind(base, extent) {
+                                let host_off = self.ring.alloc(extent).ok_or_else(|| format!("ring full: {extent:#x}-byte write-back of {base:#x} (segment {:#x})", self.ring.segment_size()))?;
+                                if extent <= SURFACE_WRITE_MAX {
+                                    self.note_meta_write(base, extent);
+                                    self.note_buffer_write(base, extent);
+                                }
+                                self.writebacks.push(PendingWrite { base, size: extent, host_off, dev_off: voff, dev_buf: vb, mirror: true });
+                                self.writes.note_gpu_write(base, extent);
+                                self.note_pending_gpu_write(base, extent);
+                                self.vcache_validate(base, extent);
+                                self.end_rendering();
+                                self.barrier_needed = true;
+                                infos.push((b.binding, vk::DescriptorType::STORAGE_BUFFER, Info::Buf(vk::DescriptorBufferInfo { buffer: vb, offset: voff, range: extent.next_multiple_of(4) })));
+                                continue;
+                            }
+                        }
+                        let size = extent.clamp(4, 64 << 20);
                         let cause = if buffer_written(p, i) { 0 } else if bias != 0 { 1 } else { 2 };
                         self.upload_bytes[cause] += size;
+                        if perf_on() {
+                            let mut g = BUFFER_UPLOAD_SITES.lock();
+                            let m = g.get_or_insert_with(HashMap::new);
+                            if cause == 0 && size > 1 << 20 && !m.contains_key(&(base, size, true)) {
+                                crate::info!("written buffer binding {base:#x}+{size:#x}: V# base {:#x} stride {} num_records {:#x} ({:#x} bytes) by {:?} shader {:#x}", v.base, v.stride, v.num_records, v.size(), p.stage, p.addr);
+                            }
+                            *m.entry((base, size, cause == 0)).or_default() += 1;
+                        }
                         if buffer_written(p, i) && v.size() <= SURFACE_WRITE_MAX {
                             self.note_meta_write(base, size);
                             self.note_buffer_write(base, size);
@@ -3661,7 +3941,7 @@ impl Renderer {
                             let region = vk::BufferCopy { src_offset: off, dst_offset: dev_off, size };
                             unsafe { ctx().device.cmd_copy_buffer(self.cmd, self.ring.buffer, self.dring.buffer, &[region]) };
                             self.barrier_needed = true;
-                            self.writebacks.push(PendingWrite { base, size, host_off: off, dev_off });
+                            self.writebacks.push(PendingWrite { base, size, host_off: off, dev_off, dev_buf: self.dring.buffer, mirror: false });
                             self.writes.note_gpu_write(base, size);
                             self.note_pending_gpu_write(base, size);
                             self.mark(|| "written buffer setup copy".into());
@@ -4936,7 +5216,7 @@ impl Renderer {
                 self.dispatches += 1;
                 if trace_frame() {
                     let dst = match u {
-                        shaders::Utility::Copy { dst, .. } | shaders::Utility::Fill { dst, .. } => dst,
+                        shaders::Utility::Copy { dst, .. } | shaders::Utility::Fill { dst, .. } | shaders::Utility::Pattern { dst, .. } => dst,
                     };
                     let target = match cs.resources.get(dst) {
                         Some(ResolvedRes::Buffer(v)) => format!("{:#x}+{:#x}", v.base, v.num_records as u64 * v.stride.max(1) as u64),
@@ -5094,14 +5374,6 @@ impl Renderer {
             mip_stat(3);
             return Ok(false);
         }
-        let Some((zbuf, zoff, zrange)) = self.zc_binding(t.base, bytes) else {
-            mip_stat(4);
-            return Ok(false);
-        };
-        if zrange < bytes || zoff % ctx().limits.min_storage_buffer_offset_alignment.max(4) != 0 {
-            mip_stat(4);
-            return Ok(false);
-        }
         // Tile maps first (their uploads are recorded in this batch too).
         let mut maps = Vec::with_capacity(levels.len());
         for l in &levels {
@@ -5120,6 +5392,10 @@ impl Renderer {
         }
         let Some(lin_off) = self.dring_for_detile(lin_total)? else {
             mip_stat(6);
+            return Ok(false);
+        };
+        let Some((zbuf, zoff)) = self.guest_surface_source(t.base, bytes)? else {
+            mip_stat(4);
             return Ok(false);
         };
         let (set_layout, layout, detile, _) = self.remap_pipes()?;
@@ -5161,7 +5437,9 @@ impl Renderer {
             lin_at += lin_sizes[i];
         }
         global_barrier(self.cmd);
-        self.zc_reads.insert(t.base, t.base + bytes);
+        if ctx().ext_host.is_some() {
+            self.zc_reads.insert(t.base, t.base + bytes);
+        }
         static VERIFY: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
         static QUEUED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let verify = *VERIFY.get_or_init(|| std::env::var("SOTC_GPU_TEX_VERIFY").ok().and_then(|v| v.parse().ok()).unwrap_or(0));
@@ -5253,7 +5531,37 @@ impl Renderer {
     /// SOTC_GPU_TILING=0 keeps the CPU paths.
     fn gpu_remap_eligible(bpp: u32) -> bool {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        matches!(bpp, 32 | 64 | 128) && ctx().ext_host.is_some() && *ON.get_or_init(|| std::env::var("SOTC_GPU_TILING").map(|v| v != "0").unwrap_or(true))
+        matches!(bpp, 32 | 64 | 128) && *ON.get_or_init(|| std::env::var("SOTC_GPU_TILING").map(|v| v != "0").unwrap_or(true))
+    }
+
+    /// Where GPU detiling reads guest surface [base, base+bytes): the
+    /// imported guest memory in place, or without the import a device-ring
+    /// copy staged now (pending GPU writes forwarded, see `upload_guest`).
+    /// None: not possible (the caller detiles on the CPU).
+    fn guest_surface_source(&mut self, base: u64, bytes: u64) -> Result<Option<(vk::Buffer, u64)>, String> {
+        if ctx().ext_host.is_some() {
+            let Some((zbuf, zoff, zrange)) = self.zc_binding(base, bytes) else { return Ok(None) };
+            if zrange < bytes || zoff % ctx().limits.min_storage_buffer_offset_alignment.max(4) != 0 {
+                return Ok(None);
+            }
+            return Ok(Some((zbuf, zoff)));
+        }
+        let size = bytes.next_multiple_of(4);
+        if self.ring.remaining() < size + 4096 || self.dring.remaining() < size + 4096 {
+            return Ok(None);
+        }
+        let batch = self.batch;
+        self.begin();
+        let up = self.upload_guest(base, size)?;
+        let Some(dev) = self.dring.alloc(size) else { return Ok(None) };
+        if self.batch != batch {
+            return Ok(None);
+        }
+        self.end_rendering();
+        global_barrier(self.cmd);
+        unsafe { ctx().device.cmd_copy_buffer(self.cmd, self.ring.buffer, self.dring.buffer, &[vk::BufferCopy { src_offset: up, dst_offset: dev, size }]) };
+        self.barrier_needed = true;
+        Ok(Some((self.dring.buffer, dev)))
     }
 
     /// Device-ring space for GPU detiling `bytes` of a texture. When the
@@ -5452,8 +5760,8 @@ impl Renderer {
         if !Self::gpu_remap_eligible(bpp) {
             return Ok(false);
         }
-        let Some((zbuf, zoff, zrange)) = self.zc_binding(key.base, total) else { return Ok(false) };
-        if zrange < total || zoff % ctx().limits.min_storage_buffer_offset_alignment.max(4) != 0 {
+        // (Tiling back into guest memory needs the import.)
+        if tile && ctx().ext_host.is_none() {
             return Ok(false);
         }
         let layers = key.layers.max(1) as u64;
@@ -5461,6 +5769,7 @@ impl Renderer {
         let lin_slice = key.width as u64 * key.height as u64 * (bpp / 8) as u64;
         let (set_layout, layout, detile, tilep) = self.remap_pipes()?;
         let Some((map, n)) = self.tile_map(key, bpp, mode, idx, slice)? else { return Ok(false) };
+        let Some((zbuf, zoff)) = self.guest_surface_source(key.base, total)? else { return Ok(false) };
         self.begin();
         self.end_rendering();
         global_barrier(self.cmd);
@@ -5538,21 +5847,29 @@ impl Renderer {
         // have reached guest memory (as in `sync_guest`); in-place writes of
         // this batch are ordered on the GPU.
         if Self::gpu_remap_eligible(bpp) {
-            if self.writebacks.iter().any(|w| w.base < key.base + total && key.base < w.base + w.size) {
-                self.flush_for(1);
-            } else if cpu_writeback_in_flight(key.base, total) {
-                self.flushes[1] += 1;
-                let t0 = std::time::Instant::now();
-                wait_cpu_writebacks(key.base, total);
-                self.prof[0] += t0.elapsed();
+            // (Without the import the surface is staged with pending GPU
+            // writes forwarded: nothing to wait for.)
+            let staged = ctx().ext_host.is_none();
+            if !staged {
+                if self.writebacks.iter().any(|w| w.base < key.base + total && key.base < w.base + w.size) {
+                    self.flush_for(1);
+                } else if cpu_writeback_in_flight(key.base, total) {
+                    self.flushes[1] += 1;
+                    let t0 = std::time::Instant::now();
+                    wait_cpu_writebacks(key.base, total);
+                    self.prof[0] += t0.elapsed();
+                }
             }
-            if may_submit && self.dring.remaining() < lin_bytes + 4096 {
+            let (dev_need, host_need) = if staged { (lin_bytes + total + 8192, total + 4096) } else { (lin_bytes + 4096, 0) };
+            if may_submit && (self.dring.remaining() < dev_need || self.ring.remaining() < host_need) {
                 self.flushes[2] += 1;
                 self.submit_batch(Vec::new());
             }
-            if let Some(lin_off) = (self.dring.remaining() >= lin_bytes + 4096).then(|| self.dring.alloc(lin_bytes)).flatten() {
+            if let Some(lin_off) = (self.dring.remaining() >= dev_need).then(|| self.dring.alloc(lin_bytes)).flatten() {
                 if self.gpu_remap(&key, false, lin_off)? {
-                    self.zc_reads.insert(key.base, key.base + total);
+                    if !staged {
+                        self.zc_reads.insert(key.base, key.base + total);
+                    }
                     let region = vk::BufferImageCopy {
                         buffer_offset: lin_off,
                         buffer_row_length: 0,
@@ -5984,7 +6301,7 @@ impl Renderer {
                 global_barrier(self.cmd);
                 let region = vk::BufferCopy { src_offset: o, dst_offset: dev_off, size: n };
                 unsafe { ctx().device.cmd_copy_buffer(self.cmd, self.gds, self.dring.buffer, &[region]) };
-                self.writebacks.push(PendingWrite { base: dst, size: n, host_off, dev_off });
+                self.writebacks.push(PendingWrite { base: dst, size: n, host_off, dev_off, dev_buf: self.dring.buffer, mirror: false });
                 self.writes.note_gpu_write(dst, n);
                 self.note_pending_gpu_write(dst, n);
                 self.note_buffer_write(dst, n);
@@ -6393,6 +6710,19 @@ fn to_viewable(f: vk::Format, raw: &[u8], w: u32, h: u32) -> (Option<Vec<u8>>, S
 
 fn buffer_written(p: &Prepared, i: usize) -> bool {
     p.translated.out.bindings.iter().any(|b| b.kind == BindingKind::Buffer(i)) && p.written_buffers.contains(&i)
+}
+
+/// Bytes of a `size`-byte binding at guest `base` that lie in its mapping:
+/// unbounded descriptors (num_records -1, common in SOTC) end where the
+/// mapping does. (Small bindings are taken as they are.)
+fn guest_extent(base: u64, size: u64) -> u64 {
+    if size <= 1 << 20 {
+        return size;
+    }
+    match crate::mem::MEM.lock().committed_span(base) {
+        Some((_, end)) => size.min(end - base),
+        None => size,
+    }
 }
 
 /// Storage format for an image: sRGB stored as UNORM (views reinterpret).

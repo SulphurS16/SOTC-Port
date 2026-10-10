@@ -84,6 +84,26 @@ pub struct MemState {
 /// memory are revalidated against it).
 pub static MAP_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// Guest ranges whose mappings changed since the renderer last looked
+/// (`take_map_changes`): its VRAM copies of them are stale. Collapses to the
+/// whole address space when too many accumulate.
+static MAP_CHANGES: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
+
+fn note_map_change(start: u64, end: u64) {
+    MAP_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let mut c = MAP_CHANGES.lock();
+    if c.len() >= 1024 {
+        c.clear();
+        c.push((0, u64::MAX));
+    } else if c.first() != Some(&(0, u64::MAX)) {
+        c.push((start, end));
+    }
+}
+
+pub fn take_map_changes() -> Vec<(u64, u64)> {
+    std::mem::take(&mut *MAP_CHANGES.lock())
+}
+
 pub static MEM: Mutex<MemState> = Mutex::new(MemState {
     vmas: BTreeMap::new(),
     dmem: BTreeMap::new(),
@@ -191,10 +211,15 @@ fn occupied(lo: u64, hi: u64) -> String {
 pub static HARVESTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub static HARVEST_PAGES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// Held while host code writes guest memory and then forgets those writes
+/// (`reset_write_watch`), so a harvest never sees the writes alone.
+pub static WRITE_WATCH_LOCK: Mutex<()> = Mutex::new(());
+
 pub fn harvest_writes(addr: u64, len: u64, buf: &mut Vec<usize>, out: &mut Vec<u64>) -> bool {
     if !WRITE_WATCH.load(std::sync::atomic::Ordering::Relaxed) || !is_guest(addr, len) {
         return false;
     }
+    let _ww = WRITE_WATCH_LOCK.lock();
     let lo = addr & !0xFFF;
     let hi = (addr + len.max(1) + 0xFFF) & !0xFFF;
     let cap = ((hi - lo) >> 12) as usize;
@@ -212,6 +237,18 @@ pub fn harvest_writes(addr: u64, len: u64, buf: &mut Vec<usize>, out: &mut Vec<u
     }
     out.extend(buf[..count.min(cap)].iter().map(|&p| p as u64));
     true
+}
+
+/// Forgets the OS's records of writes to the pages wholly inside
+/// [addr, addr+len) (host code writing data the GPU side already has).
+pub fn reset_write_watch(addr: u64, len: u64) {
+    let (lo, hi) = ((addr + 0xFFF) & !0xFFF, (addr + len) & !0xFFF);
+    if hi <= lo || !WRITE_WATCH.load(std::sync::atomic::Ordering::Relaxed) || !is_guest(lo, hi - lo) {
+        return;
+    }
+    unsafe {
+        ResetWriteWatch(lo as _, (hi - lo) as usize);
+    }
 }
 
 fn host_commit(addr: u64, size: u64, prot: u32) -> Result<(), MemError> {
@@ -285,7 +322,7 @@ impl MemState {
     /// Removes mappings in [start, end), decommitting host pages. Reserved ranges
     /// are left reserved only if `keep_reserved`.
     pub fn unmap_range(&mut self, start: u64, end: u64) {
-        MAP_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        note_map_change(start, end);
         self.split_at(start);
         self.split_at(end);
         let keys: Vec<u64> = self.vmas.range(start..end).map(|(k, _)| *k).collect();
@@ -341,7 +378,7 @@ impl MemState {
             self.flexible_used += size;
         }
         self.vmas.insert(addr, Vma { start: addr, size, kind, prot, phys, mtype, name: name.to_string() });
-        MAP_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        note_map_change(addr, addr + size);
         Ok(addr)
     }
 

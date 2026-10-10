@@ -32,13 +32,16 @@ macro_rules! sysv {
                 use super::*;
                 #[allow(non_snake_case, unused_variables, unused_unsafe, clippy::missing_safety_doc)]
                 pub unsafe extern "sysv64" fn body( $( $arg : $ty ),* ) $( -> $ret )? {
+                    static NAME: &str = stringify!($name);
                     if $crate::log::TRACE_HLE.load(std::sync::atomic::Ordering::Relaxed) {
                         $crate::hle::trace_call(stringify!($name), &[ $( $crate::hle::ArgFmt::fmt_arg(&$arg) ),* ]);
                     }
                     let slow = $crate::hle::SLOW_NS.load(std::sync::atomic::Ordering::Relaxed);
                     let t0 = (slow != 0).then(std::time::Instant::now);
+                    let prev = $crate::thread::hle_enter(&NAME);
                     #[allow(clippy::redundant_closure_call)]
                     let r = (|| unsafe { $body })();
+                    $crate::thread::hle_exit(prev);
                     if let Some(t0) = t0 {
                         $crate::hle::note_slow(stringify!($name), t0, slow);
                     }

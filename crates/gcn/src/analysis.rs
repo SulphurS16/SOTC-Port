@@ -20,6 +20,9 @@ pub enum Ptr {
     Mem(Box<Ptr>, u32),
     /// Absolute address (e.g. from s_getpc_b64).
     Abs(u64),
+    /// Pointer computed from two known dwords (low, high), e.g. a masked or
+    /// offset table pointer.
+    Pair(Box<(Prov, Prov)>),
 }
 
 /// Provenance of one SGPR dword.
@@ -33,7 +36,132 @@ pub enum Prov {
     /// Low/high half of `ptr + bias` (pointer arithmetic).
     PtrLo(Ptr, u32),
     PtrHi(Ptr, u32),
+    /// Scalar ALU result of two known dwords (descriptor words built in the
+    /// shader, such as a table address with the stride or'ed in).
+    Op(SOp, Box<(Prov, Prov)>),
 }
+
+/// Scalar ALU operations tracked by `Prov::Op` (evaluated by `SOp::apply`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum SOp {
+    Add,
+    Sub,
+    Mul,
+    And,
+    Or,
+    Xor,
+    AndN2,
+    OrN2,
+    Nand,
+    Nor,
+    Xnor,
+    Shl,
+    Shr,
+    Ashr,
+    /// s_bfe_u32/s_bfe_i32: field of `a` at `b[4:0]`, `b[22:16]` bits wide.
+    BfeU,
+    BfeI,
+    /// s_bfm_b32: `((1 << a) - 1) << b`.
+    Bfm,
+    MinI,
+    MinU,
+    MaxI,
+    MaxU,
+    /// Carry out of `a + b` (SCC of s_add_u32).
+    Carry,
+    /// Borrow out of `a - b` (SCC of s_sub_u32).
+    Borrow,
+}
+
+impl SOp {
+    pub fn apply(self, a: u32, b: u32) -> u32 {
+        let field = |b: u32| (b & 31, (b >> 16) & 0x7F);
+        match self {
+            SOp::Add => a.wrapping_add(b),
+            SOp::Sub => a.wrapping_sub(b),
+            SOp::Mul => a.wrapping_mul(b),
+            SOp::And => a & b,
+            SOp::Or => a | b,
+            SOp::Xor => a ^ b,
+            SOp::AndN2 => a & !b,
+            SOp::OrN2 => a | !b,
+            SOp::Nand => !(a & b),
+            SOp::Nor => !(a | b),
+            SOp::Xnor => !(a ^ b),
+            SOp::Shl => a << (b & 31),
+            SOp::Shr => a >> (b & 31),
+            SOp::Ashr => ((a as i32) >> (b & 31)) as u32,
+            SOp::BfeU => {
+                let (off, w) = field(b);
+                if w == 0 { 0 } else if w >= 32 { a >> off } else { (a >> off) & ((1 << w) - 1) }
+            }
+            SOp::BfeI => {
+                let (off, w) = field(b);
+                if w == 0 {
+                    0
+                } else if w >= 32 {
+                    ((a as i32) >> off) as u32
+                } else {
+                    let v = (a >> off) << (32 - w);
+                    ((v as i32) >> (32 - w)) as u32
+                }
+            }
+            SOp::Bfm => (((1u64 << (a & 31)) - 1) as u32) << (b & 31),
+            SOp::MinI => (a as i32).min(b as i32) as u32,
+            SOp::MinU => a.min(b),
+            SOp::MaxI => (a as i32).max(b as i32) as u32,
+            SOp::MaxU => a.max(b),
+            SOp::Carry => ((a as u64 + b as u64) >> 32) as u32,
+            SOp::Borrow => (b > a) as u32,
+        }
+    }
+}
+
+/// Expressions larger than this (nodes) are not tracked.
+const MAX_NODES: usize = 40;
+
+impl Prov {
+    fn nodes(&self) -> usize {
+        match self {
+            Prov::Op(_, ab) => 1 + ab.0.nodes() + ab.1.nodes(),
+            Prov::Mem(p, _) | Prov::PtrLo(p, _) | Prov::PtrHi(p, _) => 1 + p.nodes(),
+            _ => 1,
+        }
+    }
+}
+
+impl Ptr {
+    fn nodes(&self) -> usize {
+        match self {
+            Ptr::Mem(p, _) => 1 + p.nodes(),
+            Ptr::Pair(ab) => 1 + ab.0.nodes() + ab.1.nodes(),
+            _ => 1,
+        }
+    }
+}
+
+/// `o(a, b)`: folded for constants and identities, unknown when an operand is
+/// (or the expression would grow too large).
+fn op(o: SOp, a: Prov, b: Prov) -> Prov {
+    use Prov::{Const, Unknown};
+    match (o, &a, &b) {
+        (_, Unknown, _) | (_, _, Unknown) => Unknown,
+        (_, Const(x), Const(y)) => Const(o.apply(*x, *y)),
+        (SOp::Add | SOp::Sub | SOp::Or | SOp::Xor | SOp::AndN2 | SOp::Shl | SOp::Shr | SOp::Ashr, _, Const(0)) => a,
+        (SOp::Add | SOp::Or | SOp::Xor, Const(0), _) => b,
+        (SOp::And, _, Const(u32::MAX)) => a,
+        (SOp::And, Const(u32::MAX), _) => b,
+        (SOp::And | SOp::Mul | SOp::Carry, _, Const(0)) | (SOp::And | SOp::Mul | SOp::Carry, Const(0), _) | (SOp::Borrow, _, Const(0)) => Const(0),
+        _ if a.nodes() + b.nodes() >= MAX_NODES => Unknown,
+        _ => Prov::Op(o, Box::new((a, b))),
+    }
+}
+
+/// V# dword 3 of the windows set up for scalar loads with run-time offsets:
+/// X/Y/Z/W selects, 32-bit uint (raw loads ignore the format).
+pub const WINDOW_DWORD3: u32 = 0x0002_4FAC;
+/// Bytes readable through such a window (from the pointer on).
+pub const WINDOW_BYTES: u32 = 0x1_0000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ResKind {
@@ -97,17 +225,34 @@ struct State {
     s: Vec<Prov>,
     /// SGPR values spilled into VGPR lanes (v_writelane with constant lanes).
     lanes: Vec<((u16, u32), Prov)>,
+    scc: Prov,
+    /// Set by an `s_add_u32` that offsets the low half of a pointer pair by a
+    /// constant, for the `s_addc_u32` right after it.
+    ptr_add: Option<PtrAdd>,
+}
+
+#[derive(Clone, PartialEq)]
+struct PtrAdd {
+    /// SGPR holding the pointer's high half, and where the sum's goes.
+    hi_src: u16,
+    hi_dst: u16,
+    ptr: Ptr,
+    bias: u32,
 }
 
 impl State {
     /// Merges another path's state into this one; returns whether it changed.
     fn merge(&mut self, o: &State) -> bool {
         let mut changed = false;
-        for (a, b) in self.s.iter_mut().zip(o.s.iter()) {
+        for (a, b) in self.s.iter_mut().zip(o.s.iter()).chain(std::iter::once((&mut self.scc, &o.scc))) {
             if a != b && *a != Prov::Unknown {
                 *a = Prov::Unknown;
                 changed = true;
             }
+        }
+        if self.ptr_add.is_some() && self.ptr_add != o.ptr_add {
+            self.ptr_add = None;
+            changed = true;
         }
         let before = self.lanes.len();
         self.lanes.retain(|(k, v)| o.lanes.iter().any(|(k2, v2)| k2 == k && v2 == v));
@@ -119,6 +264,8 @@ impl State {
             128 => Prov::Const(0),
             129..=192 => Prov::Const((r - 128) as u32),
             193..=208 => Prov::Const((-((r - 192) as i32)) as u32),
+            240..=247 => Prov::Const([0.5f32, -0.5, 1.0, -1.0, 2.0, -2.0, 4.0, -4.0][(r - 240) as usize].to_bits()),
+            253 => self.scc.clone(),
             _ => Prov::Unknown,
         }
     }
@@ -133,7 +280,8 @@ impl State {
             (Prov::User(a), Prov::User(b)) if b == a + 1 => Some((Ptr::User(a), 0)),
             (Prov::Mem(p, o), Prov::Mem(q, o2)) if p == q && o2 == o + 4 => Some((Ptr::Mem(Box::new(p), o), 0)),
             (Prov::PtrLo(p, b), Prov::PtrHi(q, b2)) if p == q && b == b2 => Some((p, b)),
-            _ => None,
+            (Prov::Unknown, _) | (_, Prov::Unknown) => None,
+            (lo, hi) => Some((Ptr::Pair(Box::new((lo, hi))), 0)),
         }
     }
 }
@@ -145,9 +293,24 @@ fn src_operand(st: &State, ins: &Inst, op: u16) -> Prov {
     st.get(op)
 }
 
+/// Both halves of a 64-bit scalar source (inline integer constants are
+/// sign-extended, literals zero-extended).
+fn src_operand64(st: &State, ins: &Inst, op: u16) -> (Prov, Prov) {
+    match op {
+        0..=127 => (st.get(op), st.get(op + 1)),
+        193..=208 => (st.get(op), Prov::Const(u32::MAX)),
+        128..=192 | crate::OP_LITERAL => {
+            let lo = src_operand(st, ins, op);
+            let hi = if lo == Prov::Unknown { Prov::Unknown } else { Prov::Const(0) };
+            (lo, hi)
+        }
+        _ => (Prov::Unknown, Prov::Unknown),
+    }
+}
+
 /// Runs the analysis. `user_sgprs` is the number of user-data SGPRs (s0..).
 pub fn analyze(code: &[Inst], user_sgprs: u16, code_base: u64) -> Plan {
-    let mut init = State { s: vec![Prov::Unknown; 128], lanes: Vec::new() };
+    let mut init = State { s: vec![Prov::Unknown; 128], lanes: Vec::new(), scc: Prov::Unknown, ptr_add: None };
     for i in 0..user_sgprs.min(16) {
         init.s[i as usize] = Prov::User(i);
     }
@@ -256,11 +419,16 @@ fn step(st: &mut State, ins: &Inst, code_base: u64, plan: &mut Plan) {
         }
         return;
     }
+    let ptr_add = st.ptr_add.take();
     {
         match ins.enc {
             Enc::Sop1 => {
                 let d = ins.sdst();
                 let s = ins.ssrc0();
+                // Everything but moves and s_getpc_b64 writes SCC (or is not tracked).
+                if !matches!(ins.op, 3 | 4 | 31) {
+                    st.scc = Prov::Unknown;
+                }
                 match ins.op {
                     31 => {
                         let pc = code_base + (ins.pc as u64 & 0xF_FFFF) + 4;
@@ -269,10 +437,20 @@ fn step(st: &mut State, ins: &Inst, code_base: u64, plan: &mut Plan) {
                     }
                     3 => st.set(d, src_operand(st, ins, s)),
                     4 => {
-                        st.set(d, src_operand(st, ins, s));
-                        let hi = if s < 128 { st.get(s + 1) } else { Prov::Const(0) };
+                        let (lo, hi) = src_operand64(st, ins, s);
+                        st.set(d, lo);
                         st.set(d + 1, hi);
                     }
+                    // s_not_b32 / s_not_b64
+                    7 => st.set(d, op(SOp::Xor, src_operand(st, ins, s), Prov::Const(u32::MAX))),
+                    8 => {
+                        let (lo, hi) = src_operand64(st, ins, s);
+                        st.set(d, op(SOp::Xor, lo, Prov::Const(u32::MAX)));
+                        st.set(d + 1, op(SOp::Xor, hi, Prov::Const(u32::MAX)));
+                    }
+                    // s_sext_i32_i8 / s_sext_i32_i16
+                    25 => st.set(d, op(SOp::BfeI, src_operand(st, ins, s), Prov::Const(8 << 16))),
+                    26 => st.set(d, op(SOp::BfeI, src_operand(st, ins, s), Prov::Const(16 << 16))),
                     _ => {
                         st.set(d, Prov::Unknown);
                         if crate::sop_is_64(ins.enc, ins.op) {
@@ -283,40 +461,130 @@ fn step(st: &mut State, ins: &Inst, code_base: u64, plan: &mut Plan) {
             }
             Enc::Sop2 => {
                 let d = ins.sdst();
-                let a = src_operand(st, ins, ins.ssrc0());
-                let b = src_operand(st, ins, ins.ssrc1());
-                let result = match (ins.op, &a, &b) {
-                    // s_add_u32 lo, ptr_lo, const  (pointer arithmetic, paired with s_addc_u32)
-                    (0, _, Prov::Const(c)) => match st.ptr(ins.ssrc0()) {
-                        Some((p, bias)) => Prov::PtrLo(p, bias.wrapping_add(*c)),
-                        None => match a {
-                            Prov::Const(x) => Prov::Const(x.wrapping_add(*c)),
-                            _ => Prov::Unknown,
-                        },
-                    },
-                    (4, _, Prov::Const(0)) => {
-                        // s_addc_u32 hi, ptr_hi, 0 following the s_add_u32 above
-                        let lo = st.get(d.saturating_sub(1));
-                        match lo {
-                            Prov::PtrLo(p, bias) => Prov::PtrHi(p, bias),
-                            _ => Prov::Unknown,
+                let (s0, s1) = (ins.ssrc0(), ins.ssrc1());
+                let a = src_operand(st, ins, s0);
+                let b = src_operand(st, ins, s1);
+                let bit32 = |o: SOp| Some(op(o, a.clone(), b.clone()));
+                let result = match ins.op {
+                    0 => {
+                        // s_add_u32 lo, ptr_lo, const (either order): pointer
+                        // arithmetic completed by the s_addc_u32 that follows.
+                        let ptr = match (&a, &b) {
+                            (_, Prov::Const(c)) if s0 < 127 => st.ptr(s0).map(|(p, bias)| (p, bias, *c, s0 + 1)),
+                            (Prov::Const(c), _) if s1 < 127 => st.ptr(s1).map(|(p, bias)| (p, bias, *c, s1 + 1)),
+                            _ => None,
+                        };
+                        let sum = op(SOp::Add, a.clone(), b.clone());
+                        st.scc = op(SOp::Carry, a.clone(), b.clone());
+                        match ptr {
+                            Some((p, bias, c, hi_src)) if !matches!(p, Ptr::Pair(_)) => {
+                                let bias = bias.wrapping_add(c);
+                                st.ptr_add = Some(PtrAdd { hi_src, hi_dst: d + 1, ptr: p.clone(), bias });
+                                Some(Prov::PtrLo(p, bias))
+                            }
+                            _ => Some(sum),
                         }
                     }
-                    (2, Prov::Const(x), Prov::Const(y)) => Prov::Const(x.wrapping_add(*y)),
-                    (14, Prov::Const(x), Prov::Const(y)) => Prov::Const(x & y),
-                    (16, Prov::Const(x), Prov::Const(y)) => Prov::Const(x | y),
-                    _ => Prov::Unknown,
+                    1 => {
+                        st.scc = op(SOp::Borrow, a.clone(), b.clone());
+                        bit32(SOp::Sub)
+                    }
+                    2 | 3 => {
+                        st.scc = Prov::Unknown;
+                        bit32(if ins.op == 2 { SOp::Add } else { SOp::Sub })
+                    }
+                    4 | 5 => {
+                        // s_addc_u32 / s_subb_u32: the carry/borrow comes from SCC.
+                        let scc = std::mem::replace(&mut st.scc, Prov::Unknown);
+                        let matched = ins.op == 4
+                            && ptr_add.as_ref().is_some_and(|pa| {
+                                d == pa.hi_dst && ((s0 == pa.hi_src && b == Prov::Const(0)) || (s1 == pa.hi_src && a == Prov::Const(0)))
+                            });
+                        if matched {
+                            let pa = ptr_add.unwrap();
+                            Some(Prov::PtrHi(pa.ptr, pa.bias))
+                        } else if ins.op == 4 {
+                            Some(op(SOp::Add, op(SOp::Add, a.clone(), b.clone()), scc))
+                        } else {
+                            Some(op(SOp::Sub, op(SOp::Sub, a.clone(), b.clone()), scc))
+                        }
+                    }
+                    6..=9 | 14 | 16 | 18 | 20 | 22 | 24 | 26 | 28 | 30 | 32 | 34 | 36 | 38 | 39 | 40 => {
+                        // s_bfm_b32 and s_mul_i32 leave SCC alone.
+                        if !matches!(ins.op, 36 | 38) {
+                            st.scc = Prov::Unknown;
+                        }
+                        bit32(match ins.op {
+                            6 => SOp::MinI,
+                            7 => SOp::MinU,
+                            8 => SOp::MaxI,
+                            9 => SOp::MaxU,
+                            14 => SOp::And,
+                            16 => SOp::Or,
+                            18 => SOp::Xor,
+                            20 => SOp::AndN2,
+                            22 => SOp::OrN2,
+                            24 => SOp::Nand,
+                            26 => SOp::Nor,
+                            28 => SOp::Xnor,
+                            30 => SOp::Shl,
+                            32 => SOp::Shr,
+                            34 => SOp::Ashr,
+                            36 => SOp::Bfm,
+                            38 => SOp::Mul,
+                            39 => SOp::BfeU,
+                            _ => SOp::BfeI,
+                        })
+                    }
+                    15 | 17 | 19 | 21 | 23 | 25 | 27 | 29 => {
+                        // 64-bit bitwise operations act on each half.
+                        st.scc = Prov::Unknown;
+                        let o = match ins.op {
+                            15 => SOp::And,
+                            17 => SOp::Or,
+                            19 => SOp::Xor,
+                            21 => SOp::AndN2,
+                            23 => SOp::OrN2,
+                            25 => SOp::Nand,
+                            27 => SOp::Nor,
+                            _ => SOp::Xnor,
+                        };
+                        let (alo, ahi) = src_operand64(st, ins, s0);
+                        let (blo, bhi) = src_operand64(st, ins, s1);
+                        st.set(d, op(o, alo, blo));
+                        st.set(d + 1, op(o, ahi, bhi));
+                        None
+                    }
+                    _ => {
+                        // s_cselect (reads SCC), 64-bit shifts and fields, ...
+                        if !matches!(ins.op, 10 | 11 | 37) {
+                            st.scc = Prov::Unknown;
+                        }
+                        Some(Prov::Unknown)
+                    }
                 };
-                st.set(d, result);
-                if crate::sop_is_64(ins.enc, ins.op) {
-                    st.set(d + 1, Prov::Unknown);
+                if let Some(r) = result {
+                    st.set(d, r);
+                    if crate::sop_is_64(ins.enc, ins.op) {
+                        st.set(d + 1, Prov::Unknown);
+                    }
                 }
             }
+            Enc::Sopc => st.scc = Prov::Unknown,
             Enc::Sopk => {
                 let d = ins.sdst();
+                let k = Prov::Const(ins.simm16() as i16 as i32 as u32);
                 match ins.op {
-                    0 => st.set(d, Prov::Const(ins.simm16() as i16 as i32 as u32)),
-                    3..=14 => {}
+                    0 => st.set(d, k),
+                    3..=14 => st.scc = Prov::Unknown,
+                    // s_addk_i32 (SCC = overflow) / s_mulk_i32
+                    15 => {
+                        st.set(d, op(SOp::Add, st.get(d), k));
+                        st.scc = Prov::Unknown;
+                    }
+                    16 => st.set(d, op(SOp::Mul, st.get(d), k)),
+                    // s_cbranch_i_fork / s_setreg*: the field names a source.
+                    17 | 19 | 21 => {}
                     _ => st.set(d, Prov::Unknown),
                 }
             }
@@ -330,6 +598,11 @@ fn step(st: &mut State, ins: &Inst, code_base: u64, plan: &mut Plan) {
                     4 => 16,
                     _ => 0,
                 };
+                if ins.op == 30 {
+                    // s_memtime
+                    st.set(d, Prov::Unknown);
+                    st.set(d + 1, Prov::Unknown);
+                }
                 if ins.op >= 29 || n == 0 {
                     return;
                 }
@@ -352,6 +625,17 @@ fn step(st: &mut State, ins: &Inst, code_base: u64, plan: &mut Plan) {
                             plan.inst_load.insert(ins.pc, idx);
                             for k in 0..n {
                                 st.set(d + k as u16, Prov::Mem(p.clone(), o + 4 * k));
+                            }
+                        }
+                        (Some((p, bias)), None) => {
+                            // Offset computed at run time (an index into a
+                            // table): read in the shader through a buffer
+                            // window from the pointer on.
+                            let dwords = vec![Prov::PtrLo(p.clone(), bias), Prov::PtrHi(p, bias), Prov::Const(WINDOW_BYTES), Prov::Const(WINDOW_DWORD3)];
+                            let r = plan.resource(Resource { kind: ResKind::Buffer, dwords, written: false, read: true, formatted: false });
+                            plan.inst_res.insert(ins.pc, (r, None));
+                            for k in 0..n {
+                                st.set(d + k as u16, Prov::Unknown);
                             }
                         }
                         _ => {
@@ -414,6 +698,11 @@ fn step(st: &mut State, ins: &Inst, code_base: u64, plan: &mut Plan) {
                 st.set(crate::OP_VCC_HI, Prov::Unknown);
             }
             Enc::Vop2 if ins.op == 1 => st.set(ins.vdst(), Prov::Unknown), // v_readlane
+            Enc::Vop2 if (37..=42).contains(&ins.op) => {
+                // v_add_i32 .. v_subbrev_u32 write their carry to VCC.
+                st.set(crate::OP_VCC_LO, Prov::Unknown);
+                st.set(crate::OP_VCC_HI, Prov::Unknown);
+            }
             _ => {}
         }
     }
@@ -464,6 +753,80 @@ mod tests {
         let plan = analyze(&p, 8, 0);
         assert!(plan.errors.is_empty(), "{:?}", plan.errors);
         assert_eq!(plan.resources[0].dwords, vec![Prov::User(4), Prov::User(5), Prov::User(6), Prov::User(7)]);
+    }
+
+    /// A V# whose stride is or'ed into the loaded table pointer (SOTC compute
+    /// shaders) resolves to an expression.
+    #[test]
+    fn descriptor_built_with_salu() {
+        let code = [
+            0xC08C_0100, // s_load_dwordx4 s[24:27], s[0:1], 0x0
+            0x8821_FF19, // s_or_b32 s33, s25, 0x400000
+            0x0040_0000,
+            0xBEA0_0318, // s_mov_b32 s32, s24
+            0xBEA2_03C1, // s_mov_b32 s34, -1
+            0xBEA3_03FF, // s_mov_b32 s35, 0x2000c004
+            0x2000_C004,
+            0xE030_2000, // buffer_load_dword v0, v0, s[32:35], 0 idxen
+            0x8008_0000,
+            0xBF81_0000, // s_endpgm
+        ];
+        let p = crate::decode_program(&code).unwrap();
+        let plan = analyze(&p, 2, 0);
+        assert!(plan.errors.is_empty(), "{:?}", plan.errors);
+        let m = |o| Prov::Mem(Ptr::User(0), o);
+        assert_eq!(
+            plan.resources[0].dwords,
+            vec![m(0), Prov::Op(SOp::Or, Box::new((m(4), Prov::Const(0x40_0000)))), Prov::Const(u32::MAX), Prov::Const(0x2000_C004)]
+        );
+    }
+
+    /// 64-bit pointer + constant with the constant as the first operand.
+    #[test]
+    fn pointer_add_constant_first() {
+        let code = [
+            0xC0C2_0100, // s_load_dwordx8 s[4:11], s[0:1], 0x0
+            0x8004_04FF, // s_add_u32 s4, 0x244, s4
+            0x0000_0244,
+            0x8205_0580, // s_addc_u32 s5, 0, s5
+            0xC006_0500, // s_load_dword s12, s[4:5], 0x0
+            0xBF81_0000, // s_endpgm
+        ];
+        let p = crate::decode_program(&code).unwrap();
+        let plan = analyze(&p, 2, 0);
+        assert!(plan.errors.is_empty(), "{:?}", plan.errors);
+        assert!(plan.loads.iter().any(|l| l.ptr == Ptr::Mem(Box::new(Ptr::User(0)), 0) && l.offset == 0x244 && l.dwords == 1), "{:?}", plan.loads);
+    }
+
+    /// A scalar load at a run-time offset reads through a buffer window.
+    #[test]
+    fn dynamic_offset_load_uses_window() {
+        let code = [
+            0xC082_0003, // s_load_dwordx4 s[4:7], s[0:1], s3
+            0xBF81_0000, // s_endpgm
+        ];
+        let p = crate::decode_program(&code).unwrap();
+        let plan = analyze(&p, 2, 0);
+        assert!(plan.errors.is_empty(), "{:?}", plan.errors);
+        let (r, _) = plan.inst_res[&0];
+        assert_eq!(
+            plan.resources[r].dwords,
+            vec![Prov::PtrLo(Ptr::User(0), 0), Prov::PtrHi(Ptr::User(0), 0), Prov::Const(WINDOW_BYTES), Prov::Const(WINDOW_DWORD3)]
+        );
+    }
+
+    #[test]
+    fn sop_semantics() {
+        assert_eq!(SOp::BfeU.apply(0xABCD_1234, (8 << 16) | 4), 0x23);
+        assert_eq!(SOp::BfeI.apply(0xF0, (4 << 16) | 4), u32::MAX);
+        assert_eq!(SOp::Bfm.apply(4, 8), 0xF00);
+        assert_eq!(SOp::Carry.apply(u32::MAX, 1), 1);
+        assert_eq!(SOp::Borrow.apply(0, 1), 1);
+        // Pointer arithmetic through SCC: (lo, hi) + 0x10 with carry.
+        let lo = op(SOp::Add, Prov::User(0), Prov::Const(0x10));
+        let c = op(SOp::Carry, Prov::User(0), Prov::Const(0x10));
+        let hi = op(SOp::Add, Prov::User(1), c);
+        assert!(matches!(hi, Prov::Op(SOp::Add, _)) && matches!(lo, Prov::Op(SOp::Add, _)));
     }
 
     /// Values that differ between paths become unknown at the join.

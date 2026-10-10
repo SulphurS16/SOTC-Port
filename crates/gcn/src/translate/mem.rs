@@ -248,16 +248,20 @@ pub fn smrd(tr: &mut T, ins: &Inst) -> R<()> {
     }
     let d = ins.sdst() as u32;
     if ins.op < 8 {
-        let Some(&k) = tr.plan.inst_load.get(&ins.pc) else {
+        if let Some(&k) = tr.plan.inst_load.get(&ins.pc) {
+            let base = tr.load_offsets[k];
+            for j in 0..n {
+                let v = tr.sgpr_data(base + j)?;
+                tr.set_sreg(d + j, v)?;
+            }
+            return Ok(());
+        }
+        if !tr.plan.inst_res.contains_key(&ins.pc) {
             tr.warn(format!("{:#x}: s_load without resolved address", ins.pc));
             return Ok(());
-        };
-        let base = tr.load_offsets[k];
-        for j in 0..n {
-            let v = tr.sgpr_data(base + j)?;
-            tr.set_sreg(d + j, v)?;
         }
-        return Ok(());
+        // Run-time offset: read through the buffer window the analysis set
+        // up at the pointer (below, like s_buffer_load).
     }
     let Some(&(r, _)) = tr.plan.inst_res.get(&ins.pc) else { return Err(format!("{:#x}: s_buffer_load without resource", ins.pc)) };
     let var = tr.buffers[&r];
@@ -1628,6 +1632,24 @@ fn swizzle(tr: &mut T, ins: &Inst) -> R<()> {
     tr.set_vreg(ins.vdst() as u32, r)
 }
 
+/// Dwords of the per-invocation stand-in for a graphics wave's LDS.
+pub const LANE_LDS_DWORDS: u32 = 256;
+
+/// Private-array index of LDS byte address `byte` for one lane: 256-byte
+/// rows (one dword per lane of a 64-lane wave) map to two entries each, the
+/// second for the odd dword (64-bit spills: slot k at k*512 + l*8). Distinct
+/// for the addresses a single lane uses in these layouts.
+fn lane_lds_index(tr: &mut T, byte: Word) -> R<Word> {
+    let u = tr.t.u32;
+    let (k8, k2, k1, mask) = (tr.u(8), tr.u(2), tr.u(1), tr.u(LANE_LDS_DWORDS - 1));
+    let row = e(tr.b.shift_right_logical(u, None, byte, k8))?;
+    let row2 = e(tr.b.shift_left_logical(u, None, row, k1))?;
+    let dw = e(tr.b.shift_right_logical(u, None, byte, k2))?;
+    let odd = e(tr.b.bitwise_and(u, None, dw, k1))?;
+    let i = e(tr.b.bitwise_or(u, None, row2, odd))?;
+    e(tr.b.bitwise_and(u, None, i, mask))
+}
+
 pub fn ds(tr: &mut T, ins: &Inst) -> R<()> {
     if ins.ds_gds() {
         return gds(tr, ins);
@@ -1636,17 +1658,30 @@ pub fn ds(tr: &mut T, ins: &Inst) -> R<()> {
         return swizzle(tr, ins);
     }
     let u = tr.t.u32;
-    let Some(lds) = tr.lds else {
-        tr.warn(format!("{:#x}: {} without LDS", ins.pc, ins.name()));
-        return Ok(());
+    // Graphics stages use their LDS as per-lane scratch (the shader
+    // compiler's VGPR spills: slot k of lane l at k*256 + l*4): a private
+    // array per invocation, indexed by slot (see `lane_lds_index`).
+    let lane_lds = tr.lds.is_none() && tr.spec.stage != super::Stage::Compute && matches!(ins.op, 13 | 14 | 15 | 54..=56 | 77..=79 | 118..=120 | 222 | 223 | 254 | 255);
+    let lds = match tr.lds {
+        Some(l) => l,
+        None if lane_lds => tr.lane_lds_var(),
+        None => {
+            tr.warn(format!("{:#x}: {} without LDS", ins.pc, ins.name()));
+            return Ok(());
+        }
     };
     let p_wg = tr.b.type_pointer(None, StorageClass::Workgroup, u);
+    let p_priv = tr.b.type_pointer(None, StorageClass::Private, u);
     let addr = tr.vreg(ins.ds_addr() as u32)?;
     let off16 = ins.ds_offset0() | (ins.ds_offset1() << 8);
     let two = tr.u(2);
     // Tessellation stages: this threadgroup's region of the LDS buffer.
     let lds_base = tr.lds_base;
     let elem = |tr: &mut T, byte: Word| -> R<Word> {
+        if lane_lds {
+            let i = lane_lds_index(tr, byte)?;
+            return e(tr.b.access_chain(p_priv, None, lds, [i]));
+        }
         let i = e(tr.b.shift_right_logical(u, None, byte, two))?;
         match lds_base {
             Some(base) => {

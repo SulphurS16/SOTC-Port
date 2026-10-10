@@ -144,14 +144,15 @@ fn program(addr: u64) -> Result<(Arc<Vec<gcn::Inst>>, u64, Option<u16>), String>
     Ok((insts, hash, fetch_sgpr))
 }
 
-fn eval_ptr(p: &Ptr, user: &[u32]) -> Option<u64> {
+fn eval_ptr<'a>(p: &'a Ptr, user: &[u32], memo: &mut PtrMemo<'a>) -> Option<u64> {
     match p {
         Ptr::User(i) => Some((*user.get(*i as usize)? as u64) | ((*user.get(*i as usize + 1)? as u64) << 32)),
         Ptr::Mem(inner, off) => {
-            let base = eval_ptr(inner, user)? + *off as u64;
+            let base = eval_ptr_m(inner, user, memo)? + *off as u64;
             Some((guest_u32(base)? as u64) | ((guest_u32(base + 4)? as u64) << 32))
         }
         Ptr::Abs(a) => Some(*a),
+        Ptr::Pair(lh) => Some(eval(&lh.0, user, memo)? as u64 | (eval(&lh.1, user, memo)? as u64) << 32),
     }
 }
 
@@ -161,13 +162,13 @@ fn eval_ptr(p: &Ptr, user: &[u32]) -> Option<u64> {
 type PtrMemo<'a> = smallvec::SmallVec<[(&'a Ptr, Option<u64>); 8]>;
 
 fn eval_ptr_m<'a>(p: &'a Ptr, user: &[u32], memo: &mut PtrMemo<'a>) -> Option<u64> {
-    if !matches!(p, Ptr::Mem(..)) {
-        return eval_ptr(p, user);
+    if !matches!(p, Ptr::Mem(..) | Ptr::Pair(..)) {
+        return eval_ptr(p, user, memo);
     }
     if let Some((_, v)) = memo.iter().find(|(q, _)| *q == p) {
         return *v;
     }
-    let v = eval_ptr(p, user);
+    let v = eval_ptr(p, user, memo);
     memo.push((p, v));
     v
 }
@@ -179,6 +180,7 @@ fn eval<'a>(p: &'a Prov, user: &[u32], memo: &mut PtrMemo<'a>) -> Option<u32> {
         Prov::Mem(ptr, off) => guest_u32(eval_ptr_m(ptr, user, memo)? + *off as u64),
         Prov::PtrLo(ptr, b) => Some((eval_ptr_m(ptr, user, memo)? + *b as u64) as u32),
         Prov::PtrHi(ptr, b) => Some(((eval_ptr_m(ptr, user, memo)? + *b as u64) >> 32) as u32),
+        Prov::Op(o, ab) => Some(o.apply(eval(&ab.0, user, memo)?, eval(&ab.1, user, memo)?)),
         Prov::Unknown => None,
     }
 }
@@ -228,6 +230,12 @@ pub enum Utility {
     /// per workgroup) gets the 4-dword value read from `value` (offset 0),
     /// stored through the destination's format.
     Fill { value: usize, dst: usize, per_group: u64 },
+    /// SOTC's pattern copy: thread t (64 per workgroup) below `count` and the
+    /// destination's records stores element `t & m` (`modulo`: `t % m`) of
+    /// `src` to element t of `dst` (format x loads and stores); count and m
+    /// are dwords 0 and 1 of `params`. m = 0 (1) is a fill, a period at
+    /// least as long as the dispatch a copy.
+    Pattern { src: usize, dst: usize, params: usize, modulo: bool },
 }
 
 fn match_utility(code: &[gcn::Inst], plan: &Plan) -> Option<Utility> {
@@ -235,6 +243,25 @@ fn match_utility(code: &[gcn::Inst], plan: &Plan) -> Option<Utility> {
     let names: Vec<String> = insts.iter().map(|i| i.name()).collect();
     let is = |p: &[&str]| names.len() == p.len() && names.iter().zip(p).all(|(a, b)| a == b);
     let res = |k: usize| plan.inst_res.get(&insts[k].pc).map(|r| r.0);
+    // SOTC: [markers] count check, m, (t & m | t % m), load, bound check, store.
+    const PATTERN_HEAD: [&str; 9] = ["s_mov_b32", "s_mov_b32", "s_ttracedata", "s_mul_i32", "s_buffer_load_dword", "v_add_i32", "v_cmpx_gt_u32", "s_cbranch_execz", "s_buffer_load_dword"];
+    const PATTERN_TAIL: [&str; 4] = ["buffer_load_format_x", "v_cmpx_gt_u32", "buffer_store_format_x", "s_endpgm"];
+    let n = names.len();
+    if n > 13 && names[..9].iter().zip(PATTERN_HEAD).all(|(a, b)| a == b) && names[n - 4..].iter().zip(PATTERN_TAIL).all(|(a, b)| a == b) {
+        let mid = &names[9..n - 4];
+        let modulo = match mid.len() {
+            1 if mid[0] == "v_and_b32" => Some(false),
+            24 if mid.iter().any(|m| m == "v_rcp_iflag_f32") && mid.iter().filter(|m| *m == "v_mul_hi_u32").count() == 2 => Some(true),
+            _ => None,
+        };
+        let offs = (insts[4].smrd_const_offset(), insts[8].smrd_const_offset());
+        if let (Some(modulo), (Some(0), Some(4))) = (modulo, offs) {
+            let params = res(4)?;
+            if res(8)? == params {
+                return Some(Utility::Pattern { src: res(n - 4)?, dst: res(n - 2)?, params, modulo });
+            }
+        }
+    }
     const COPY: [&str; 8] = ["s_mov_b32", "s_lshl_b32", "v_add_i32", "buffer_load_format_x", "v_cmp_gt_u32", "s_and_saveexec_b64", "buffer_store_format_x", "s_endpgm"];
     const FILL1: [&str; 10] = ["s_mov_b32", "s_lshl_b32", "v_add_i32", "s_buffer_load_dwordx4", "v_mov_b32", "v_mov_b32", "v_mov_b32", "v_mov_b32", "buffer_store_format_xyzw", "s_endpgm"];
     const FILL2: [&str; 22] = [

@@ -479,6 +479,26 @@ unsafe extern "system" fn veh(info: *mut EXCEPTION_POINTERS) -> i32 {
         let in_host = rip >= host.0 && rip < host.1;
         let stub = crate::loader::STUBS.try_lock().and_then(|s| s.describe(rip)).is_some();
         if !in_guest(rip) && !in_host && !stub {
+            // Elsewhere (system or driver DLLs): passed on, but noted (a few
+            // times) so a process that then dies leaves a trace.
+            static NOTED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            if NOTED.fetch_add(1, Ordering::Relaxed) < 16 {
+                use windows_sys::Win32::System::LibraryLoader::{GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, GetModuleFileNameW, GetModuleHandleExW};
+                let mut m = std::ptr::null_mut();
+                let mut name = String::from("?");
+                let mut base = 0u64;
+                if GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, rip as *const u16, &mut m) != 0 {
+                    let mut buf = [0u16; 260];
+                    let n = GetModuleFileNameW(m, buf.as_mut_ptr(), buf.len() as u32) as usize;
+                    name = String::from_utf16_lossy(&buf[..n]).rsplit('\\').next().unwrap_or("?").to_string();
+                    base = m as u64;
+                }
+                let what = if code == 0xC0000005 && rec.NumberParameters >= 2 { format!(" ({} of {:#x})", if rec.ExceptionInformation[0] == 1 { "write" } else { "read" }, rec.ExceptionInformation[1]) } else { String::new() };
+                crate::log::write(
+                    crate::log::Level::Warn,
+                    format_args!("first-chance exception {:#010x} at {name}+{:#x}{what} [{}] (passed on)", code, rip.wrapping_sub(base), crate::log::thread_name()),
+                );
+            }
             return EXCEPTION_CONTINUE_SEARCH;
         }
         let me = windows_sys::Win32::System::Threading::GetCurrentThreadId();
