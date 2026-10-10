@@ -3024,7 +3024,8 @@ impl Renderer {
     /// pages entirely inside it need no copy-in.
     /// (`small`: ranges below VCACHE_MIN too, in windows that exist.)
     fn vcache_bind_ex(&mut self, base: u64, size: u64, overwrite: bool, small: bool) -> Option<(vk::Buffer, u64)> {
-        if size == 0 || size > VCACHE_MAX || (size < VCACHE_MIN && !small) || crate::tune::get(crate::tune::VCACHE) == 0 {
+        // (Bindings up to a window: callers limit written ones to VCACHE_MAX.)
+        if size == 0 || size > VWIN_SIZE || (size < VCACHE_MIN && !small) || crate::tune::get(crate::tune::VCACHE) == 0 {
             return None;
         }
         // Windows are keyed by their start: a 256 MiB slot can hold windows
@@ -4186,7 +4187,7 @@ impl Renderer {
                                         }
                                     }
                                 }
-                                if !buffer_written(p, i) {
+                                if !buffer_written(p, i) && range <= VCACHE_MAX {
                                     if let Some((vb, voff)) = self.vcache_bind(base, range) {
                                         infos.push((b.binding, vk::DescriptorType::STORAGE_BUFFER, Info::Buf(vk::DescriptorBufferInfo { buffer: vb, offset: voff, range })));
                                         continue;
@@ -4198,12 +4199,18 @@ impl Renderer {
                             }
                         }
                         let extent = guest_extent(base, v.size() + bias);
-                        if !buffer_written(p, i) && ctx().ext_host.is_none() && (VCACHE_MIN..=VCACHE_MAX).contains(&extent) {
+                        if !buffer_written(p, i) && ctx().ext_host.is_none() && extent >= VCACHE_MIN {
                             // Large read-only data: from the VRAM mirror
                             // (copied in once, then per CPU-written page).
+                            // Unbounded V#s (pools of hundreds of MiB) are
+                            // bound to the end of their base's window: the
+                            // 64 MiB the upload path would take did not fit a
+                            // ring segment, and their dispatches were skipped.
+                            let room = (base >> VWIN_SHIFT << VWIN_SHIFT) + VWIN_SIZE - base;
+                            let n = extent.min(room);
                             self.vc_why = "read binding";
-                            if let Some((vb, voff)) = self.vcache_bind(base, extent) {
-                                infos.push((b.binding, vk::DescriptorType::STORAGE_BUFFER, Info::Buf(vk::DescriptorBufferInfo { buffer: vb, offset: voff, range: extent.next_multiple_of(4) })));
+                            if let Some((vb, voff)) = self.vcache_bind(base, n) {
+                                infos.push((b.binding, vk::DescriptorType::STORAGE_BUFFER, Info::Buf(vk::DescriptorBufferInfo { buffer: vb, offset: voff, range: n.next_multiple_of(4) })));
                                 continue;
                             }
                         }

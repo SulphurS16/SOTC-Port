@@ -892,6 +892,41 @@ fn store_formatted(tr: &mut T, var: Word, addr: Word, vd: u32, n: u32, dfmt: u8,
                 store_dword(tr, var, i, wv)?;
             }
         }
+        // Sub-dword layouts (8, 16, 8_8; 16-bit float too): the element's
+        // bytes are merged into their dword with atomics, as buffer_store_byte
+        // / _short do (lanes store neighbouring elements of one dword).
+        (1 | 3, 0 | 1 | 4 | 5) | (2, 0 | 1 | 4 | 5 | 7) => {
+            let (layout, bytes) = dfmt_layout(dfmt).expect("dfmt layout");
+            let mut val = tr.u(0);
+            for (k, &(off, w)) in layout.iter().enumerate() {
+                let v = if (k as u32) < n { tr.vreg(vd + k as u32)? } else { tr.u(0) };
+                let field = if nfmt == 7 {
+                    let (x, z) = (tr.to_f(v)?, tr.f(0.0));
+                    let vv = e(tr.b.composite_construct(tr.t.v2f, None, [x, z]))?;
+                    tr.glsl1(u, GLOp::PackHalf2x16, vv)?
+                } else {
+                    pack_field(tr, v, w, nfmt)?
+                };
+                let s = tr.u(off);
+                let shifted = e(tr.b.shift_left_logical(u, None, field, s))?;
+                val = e(tr.b.bitwise_or(u, None, val, shifted))?;
+            }
+            let k3 = tr.u(3);
+            let sub = e(tr.b.bitwise_and(u, None, addr, k3))?;
+            let sh = e(tr.b.shift_left_logical(u, None, sub, k3))?;
+            let m = tr.u((1u32 << (bytes * 8)) - 1);
+            let vm = e(tr.b.bitwise_and(u, None, val, m))?;
+            let mask = e(tr.b.shift_left_logical(u, None, m, sh))?;
+            let vs = e(tr.b.shift_left_logical(u, None, vm, sh))?;
+            let idx = e(tr.b.shift_right_logical(u, None, addr, two))?;
+            let z = tr.u(0);
+            let p = e(tr.b.access_chain(tr.t.sb_u32, None, var, [z, idx]))?;
+            let scope = tr.u(spirv::Scope::Device as u32);
+            let sem = tr.u(0);
+            let nm = e(tr.b.not(u, None, mask))?;
+            e(tr.b.atomic_and(u, None, p, scope, sem, nm))?;
+            e(tr.b.atomic_or(u, None, p, scope, sem, vs))?;
+        }
         _ => {
             let _ = f;
             tr.warn(format!("formatted store dfmt {dfmt} nfmt {nfmt} unsupported"));

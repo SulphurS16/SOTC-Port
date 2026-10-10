@@ -513,18 +513,29 @@ fn step(st: &mut State, ins: &Inst, code_base: u64, plan: &mut Plan) {
     match ins.enc {
         Enc::Vop1 if !matches!(ins.op, 0 | 2) => {
             st.vset(ins.vdst(), Prov::Unknown);
-            st.vset(ins.vdst() + 1, Prov::Unknown);
+            // (f64 results and conversions to f64 write a pair.)
+            if matches!(ins.op, 4 | 16 | 22..=26 | 37..=41 | 47 | 48 | 61..=63) {
+                st.vset(ins.vdst() + 1, Prov::Unknown);
+            }
         }
-        Enc::Vop2 if ins.op != 1 => {
-            st.vset(ins.vdst(), Prov::Unknown);
-            st.vset(ins.vdst() + 1, Prov::Unknown);
-        }
+        // (VOP2 results are one VGPR; v_readlane writes an SGPR.)
+        Enc::Vop2 if ins.op != 1 => st.vset(ins.vdst(), Prov::Unknown),
         Enc::Vop3 if ins.op >= 0x100 && !matches!(ins.op, 0x101 | 0x182) => {
             st.vset(ins.vdst(), Prov::Unknown);
             st.vset(ins.vdst() + 1, Prov::Unknown);
         }
         Enc::Vintrp => st.vset(ins.vdst(), Prov::Unknown),
-        Enc::Ds | Enc::Flat | Enc::Mubuf | Enc::Mtbuf | Enc::Mimg => st.v.clear(),
+        // Loads (and atomics returning data) write at most 4 dwords, +1 for
+        // TFE/LWE.
+        Enc::Mubuf | Enc::Mtbuf | Enc::Mimg => {
+            let d = ins.mem_vdata();
+            st.v.retain(|(r, _)| *r < d || *r > d + 4);
+        }
+        Enc::Ds => {
+            let d = ins.vdst();
+            st.v.retain(|(r, _)| *r < d || *r > d + 4);
+        }
+        Enc::Flat => st.v.clear(),
         _ => {}
     }
     // SGPR spills through VGPR lanes.
@@ -902,6 +913,24 @@ mod tests {
         assert_eq!(plan.inst_dyn.get(&pc), Some(&0));
         let (r, _) = plan.inst_res[&pc];
         assert_eq!(plan.resources[r].dwords, vec![lo, Prov::Mem(Ptr::User(0), 12), Prov::Const(WINDOW_BYTES), Prov::Const(WINDOW_DWORD3)]);
+        // Two addresses from one copy of the high dword (cs 0x105fca3f00).
+        let code3 = [
+            0xC092_0100, // s_load_dwordx4 s[36:39], s[0:1], 0x0
+            0x7E0A_0227, // v_mov_b32 v5, s39
+            0x4A04_0426, // v_add_i32 v2, s38, v2
+            0x5008_0A80, // v_addc_u32 v4, 0, v5
+            0x4A02_0226, // v_add_i32 v1, s38, v1
+            0x500C_0A80, // v_addc_u32 v6, 0, v5
+            0x7E06_0506, // v_readfirstlane_b32 s3, v6
+            0x7E04_0501, // v_readfirstlane_b32 s2, v1
+            0xC006_0300, // s_load_dword s12, s[2:3], 0x0
+            0xBF81_0000, // s_endpgm
+        ];
+        let p3 = crate::decode_program(&code3).unwrap();
+        let plan3 = analyze(&p3, 2, 0);
+        assert!(plan3.errors.is_empty(), "{:?}", plan3.errors);
+        assert_eq!(plan3.inst_dyn.get(&p3[8].pc), Some(&0));
+        assert_eq!(plan3.values, vec![Prov::Mem(Ptr::User(0), 8)]);
         // A constant added to the pointer instead of the run-time value: not
         // a pointer pattern (0x50 + v1 is just an offset).
         let code2 = [
