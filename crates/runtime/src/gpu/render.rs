@@ -2583,6 +2583,32 @@ impl Renderer {
     /// kernel: a clear of the render target there, or in place.
     fn elide_fill(&mut self, dv: &desc::Vsharp, bytes: u64, elem: Vec<u8>, float: bool, what: &str) -> Result<bool, String> {
         let ext = crate::tune::get(crate::tune::ELIDE_EXT);
+        // A fill of a depth target's whole stencil plane (the title clears
+        // stencil with a fill kernel each frame): the image's stencil aspect
+        // is cleared to that byte as well (guest memory is filled below).
+        // Stale stencil values kept marking pixels as geometry for the
+        // deferred lighting passes.
+        if let Some(&dk) = self.stencil_of.get(&dv.base) {
+            let plane = dk.width as u64 * dk.height as u64;
+            if dk.format == vk::Format::D32_SFLOAT_S8_UINT && bytes >= plane && self.images.contains_key(&dk) && !elem.is_empty() && elem.iter().all(|&b| b == elem[0]) {
+                self.begin();
+                self.end_rendering();
+                if self.barrier_needed {
+                    global_barrier(self.cmd);
+                    self.barrier_needed = false;
+                }
+                let range = vk::ImageSubresourceRange { aspect_mask: vk::ImageAspectFlags::STENCIL, base_mip_level: 0, level_count: 1, base_array_layer: 0, layer_count: dk.layers.max(1) };
+                let value = vk::ClearDepthStencilValue { depth: 0.0, stencil: elem[0] as u32 };
+                unsafe { ctx().device.cmd_clear_depth_stencil_image(self.cmd, self.images[&dk].image, vk::ImageLayout::GENERAL, &value, &[range]) };
+                self.barrier_needed = true;
+                *self.write_gen.entry(dk).or_default() += 1;
+                self.mark(|| "stencil plane fill (clear)".into());
+                static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+                if N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 4 {
+                    crate::info!("{what} of the stencil plane {:#x}+{bytes:#x} of depth {:#x}: stencil cleared to {:#x}", dv.base, dk.base, elem[0]);
+                }
+            }
+        }
         // Zero/float fills of a render target (or one array layer): clear.
         let target = match self.surface_image(dv.base, bytes) {
             Some(k) => Some((k, (0, k.layers.max(1)))),
