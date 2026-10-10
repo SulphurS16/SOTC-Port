@@ -38,9 +38,14 @@ unsafe fn create_swapchain(p: &mut Presenter) -> Result<(), String> {
     unsafe {
         let caps = c.surface_i.get_physical_device_surface_capabilities(c.pdev, p.surface).map_err(|e| format!("surface caps: {e}"))?;
         let formats = c.surface_i.get_physical_device_surface_formats(c.pdev, p.surface).map_err(|e| format!("surface formats: {e}"))?;
+        // UNORM: display images hold sRGB-encoded values in UNORM storage
+        // (8-bit sRGB targets are stored as UNORM, A2R10G10B10 sRGB has no
+        // sRGB format), which a blit must pass through unchanged; an sRGB
+        // swapchain would encode them a second time.
         let fmt = formats
             .iter()
-            .find(|f| f.format == vk::Format::B8G8R8A8_SRGB)
+            .find(|f| f.format == vk::Format::B8G8R8A8_UNORM)
+            .or_else(|| formats.iter().find(|f| f.format == vk::Format::R8G8B8A8_UNORM))
             .or_else(|| formats.first())
             .copied()
             .ok_or("no surface format")?;
@@ -252,7 +257,7 @@ unsafe fn upload_pixels(p: &mut Presenter, cmd: vk::CommandBuffer, data: &[u8], 
         if p.upload.as_ref().is_none_or(|u| u.2 != w || u.3 != h) {
             let ici = vk::ImageCreateInfo::default()
                 .image_type(vk::ImageType::TYPE_2D)
-                .format(vk::Format::B8G8R8A8_SRGB)
+                .format(vk::Format::B8G8R8A8_UNORM)
                 .extent(vk::Extent3D { width: w, height: h, depth: 1 })
                 .mip_levels(1)
                 .array_layers(1)

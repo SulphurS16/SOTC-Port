@@ -6508,6 +6508,17 @@ impl Renderer {
                 p.swap(0, 2);
             }
         }
+        if matches!(k.format, vk::Format::A2B10G10R10_UNORM_PACK32 | vk::Format::A2R10G10B10_UNORM_PACK32) {
+            // 10-bit channels (sRGB-encoded for A2R10G10B10 sRGB display
+            // buffers): their top 8 bits.
+            let bgr = k.format == vk::Format::A2R10G10B10_UNORM_PACK32;
+            for p in px.chunks_mut(4) {
+                let v = u32::from_le_bytes([p[0], p[1], p[2], p[3]]);
+                let (lo, mid, hi) = ((v >> 2) & 0xFF, (v >> 12) & 0xFF, (v >> 22) & 0xFF);
+                let (r, g, b) = if bgr { (hi, mid, lo) } else { (lo, mid, hi) };
+                p.copy_from_slice(&[r as u8, g as u8, b as u8, 255]);
+            }
+        }
         for p in px.chunks_mut(4) {
             p[3] = 255;
         }
