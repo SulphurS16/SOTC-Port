@@ -566,6 +566,24 @@ pub fn buffer(tr: &mut T, ins: &Inst) -> R<()> {
         }
         return Ok(());
     }
+    // Page tracking of the bytes stores and atomics write (format stores:
+    // up to 16 bytes).
+    let written_bytes = match op {
+        _ if is_format_store => Some(16),
+        24 => Some(1),
+        26 => Some(2),
+        28 => Some(4),
+        29 => Some(8),
+        31 => Some(12),
+        30 => Some(16),
+        48..=61 => Some(4),
+        _ => None,
+    };
+    if let Some(nb) = written_bytes {
+        let k = tr.u(nb - 1);
+        let last = e(tr.b.i_add(u, None, addr, k))?;
+        mark_dirty(tr, r, addr, last)?;
+    }
     if is_format_store {
         let n = (op & 3) + 1;
         return store_formatted(tr, var, addr, vd, n as u32, dfmt, nfmt);
@@ -685,6 +703,59 @@ pub fn buffer(tr: &mut T, ins: &Inst) -> R<()> {
         112 | 113 => {}
         _ => tr.warn(format!("{:#x}: unsupported {}", ins.pc, ins.name())),
     }
+    Ok(())
+}
+
+/// Sets the `DirtyBits` bit of the pages of written buffer `r` holding byte
+/// offsets `first` and `last` (one store; at most two pages) for the active
+/// lanes. When a subgroup's lanes all hit one bitmap dword, one lane sets
+/// their bits together (stores of a wave usually share pages).
+fn mark_dirty(tr: &mut T, r: usize, first: Word, last: Word) -> R<()> {
+    let Some((_, bits)) = tr.dirty else { return Ok(()) };
+    let Some(&(base, head, limit)) = tr.dirty_res.get(&r) else { return Ok(()) };
+    let u = tr.t.u32;
+    let bt = tr.t.bool_;
+    let sg = tr.u(spirv::Scope::Subgroup as u32);
+    let dev = tr.u(spirv::Scope::Device as u32);
+    let sem = tr.u(0);
+    tr.b.capability(spirv::Capability::GroupNonUniform);
+    tr.b.capability(spirv::Capability::GroupNonUniformVote);
+    tr.b.capability(spirv::Capability::GroupNonUniformArithmetic);
+    let act = tr.active()?;
+    let merge = tr.b.id();
+    let body = tr.b.id();
+    tr.b.selection_merge(merge, spirv::SelectionControl::NONE).map_err(|x| format!("{x:?}"))?;
+    tr.b.branch_conditional(act, body, merge, []).map_err(|x| format!("{x:?}"))?;
+    e(tr.b.begin_block(Some(body)))?;
+    for at in [first, last] {
+        let (k12, k5, k31, one) = (tr.u(12), tr.u(5), tr.u(31), tr.u(1));
+        let a = e(tr.b.i_add(u, None, at, head))?;
+        let page = e(tr.b.shift_right_logical(u, None, a, k12))?;
+        let word = e(tr.b.shift_right_logical(u, None, page, k5))?;
+        let word = tr.glsl2(u, GLOp::UMin, word, limit)?;
+        let word = e(tr.b.i_add(u, None, word, base))?;
+        let bit_i = e(tr.b.bitwise_and(u, None, page, k31))?;
+        let bit = e(tr.b.shift_left_logical(u, None, one, bit_i))?;
+        let same = e(tr.b.group_non_uniform_all_equal(bt, None, sg, word))?;
+        let all = e(tr.b.group_non_uniform_bitwise_or(u, None, sg, spirv::GroupOperation::Reduce, bit, None))?;
+        let elected = e(tr.b.group_non_uniform_elect(bt, None, sg))?;
+        let lead = e(tr.b.logical_and(bt, None, same, elected))?;
+        let alone = e(tr.b.logical_not(bt, None, same))?;
+        let go = e(tr.b.logical_or(bt, None, lead, alone))?;
+        let val = e(tr.b.select(u, None, same, all, bit))?;
+        let m2 = tr.b.id();
+        let b2 = tr.b.id();
+        tr.b.selection_merge(m2, spirv::SelectionControl::NONE).map_err(|x| format!("{x:?}"))?;
+        tr.b.branch_conditional(go, b2, m2, []).map_err(|x| format!("{x:?}"))?;
+        e(tr.b.begin_block(Some(b2)))?;
+        let z = tr.u(0);
+        let p = e(tr.b.access_chain(tr.t.sb_u32, None, bits, [z, word]))?;
+        e(tr.b.atomic_or(u, None, p, dev, sem, val))?;
+        tr.b.branch(m2).map_err(|x| format!("{x:?}"))?;
+        e(tr.b.begin_block(Some(m2)))?;
+    }
+    tr.b.branch(merge).map_err(|x| format!("{x:?}"))?;
+    e(tr.b.begin_block(Some(merge)))?;
     Ok(())
 }
 

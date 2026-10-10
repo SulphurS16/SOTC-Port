@@ -821,6 +821,23 @@ fn perf_log(prev: &mut Option<PerfSnap>) {
             let top: Vec<String> = ups.iter().take(8).map(|&((b, s, w), n)| format!("{n} x {b:#x}+{s:#x}{}", if w { " (written)" } else { "" })).collect();
             crate::info!("buffer uploads/s: {} MiB in {} bindings; largest: {}", total >> 20, ups.iter().map(|u| u.1).sum::<u64>(), top.join(", "));
         }
+        let mut fills: Vec<((u64, u64, &'static str), (u64, u64))> = render::VCACHE_FILL_SITES.lock().take().map(|m| m.into_iter().collect()).unwrap_or_default();
+        if !fills.is_empty() {
+            fills.sort_by_key(|&(_, (_, bytes))| std::cmp::Reverse(bytes));
+            let total: u64 = fills.iter().map(|&(_, (_, b))| b).sum();
+            let top: Vec<String> = fills.iter().take(8).map(|&((b, s, why), (n, bytes))| format!("{n} x {b:#x}+{s:#x} {why} ({} KiB)", bytes >> 10)).collect();
+            crate::info!("mirror copy-ins/s: {} MiB for {} bindings; largest: {}", total >> 20, fills.iter().map(|f| f.1.0).sum::<u64>(), top.join(", "));
+        }
+        let mut wbs: Vec<((u64, u64, bool), u64)> = render::WRITEBACK_SITES.lock().take().map(|m| m.into_iter().collect()).unwrap_or_default();
+        if !wbs.is_empty() {
+            wbs.sort_by_key(|&((_, size, _), n)| std::cmp::Reverse(size * n));
+            let total: u64 = wbs.iter().map(|&((_, s, _), n)| s * n).sum();
+            let top: Vec<String> = wbs.iter().take(8).map(|&((b, s, m), n)| format!("{n} x {b:#x}+{s:#x}{}", if m { " (mirror)" } else { "" })).collect();
+            static LAST: AtomicU64 = AtomicU64::new(0);
+            let sum = render::WB_BYTES_SUM.load(Ordering::Relaxed);
+            let done = sum - LAST.swap(sum, Ordering::Relaxed);
+            crate::info!("write-backs/s: {} MiB registered in {} ranges, {} MiB written back; largest: {}", total >> 20, wbs.iter().map(|u| u.1).sum::<u64>(), done >> 20, top.join(", "));
+        }
     }
     *prev = Some(now);
 }

@@ -215,6 +215,14 @@ pub enum BindingKind {
     /// u32 array (tessellation stages): the LDS of every threadgroup of the
     /// draw, `TessSpec::lds_dwords` each.
     Lds,
+    /// u32 array, 3 dwords per plan resource (written buffers): the dword
+    /// index in `DirtyBits` of the bitmap of the pages the shader writes, the
+    /// binding's byte offset within its first page, and the highest bitmap
+    /// dword (page indices beyond it mark that dword).
+    DirtyInfo,
+    /// u32 array: page bitmaps (`DirtyInfo`); stores to written buffers set
+    /// the bit of every 4 KiB page they touch.
+    DirtyBits,
 }
 
 /// Vertices `DebugOut` holds (indices are clamped below it) and dwords per vertex.
@@ -344,6 +352,10 @@ pub(crate) struct T<'a> {
     pub lds_base: Option<Word>,
     /// GDS storage buffer (when the program uses GDS instructions).
     pub gds: Option<Word>,
+    /// Page tracking of buffer writes: (`DirtyInfo`, `DirtyBits`) variables.
+    pub dirty: Option<(Word, Word)>,
+    /// Per written buffer: its DirtyInfo (bitmap base, head, limit).
+    pub dirty_res: HashMap<usize, (Word, Word, Word)>,
     pub lane_id: Option<Word>,
     /// SubgroupLocalInvocationId input (created on first use).
     pub sg_lane_var: Option<Word>,
@@ -805,6 +817,8 @@ pub fn translate(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
         lane_lds: None,
         lds_base: None,
         gds: None,
+        dirty: None,
+        dirty_res: HashMap::default(),
         lane_id: None,
         sg_lane_var: None,
         lane_slots: HashMap::default(),
@@ -881,6 +895,16 @@ pub fn translate(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
             (ResKind::Image, _) => return Err(format!("image resource {i} has no specialization")),
         }
     }
+    // Page tracking of buffer writes (see `BindingKind::DirtyInfo`).
+    if plan.resources.iter().any(|r| r.kind == ResKind::Buffer && r.written) {
+        let info = tr.sb_var(true);
+        let bnd = tr.alloc_binding(BindingKind::DirtyInfo);
+        tr.decorate_binding(info, bnd);
+        let bits = tr.sb_var(false);
+        let bnd = tr.alloc_binding(BindingKind::DirtyBits);
+        tr.decorate_binding(bits, bnd);
+        tr.dirty = Some((info, bits));
+    }
     // Function.
     let fn_ty = tr.b.type_function(void, []);
     let func = e(tr.b.begin_function(void, None, spirv::FunctionControl::NONE, fn_ty))?;
@@ -950,6 +974,20 @@ pub fn translate(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
                 let n = tr.dist.cull_count;
                 tr.out_cull = Some(tr.dist_array(n, BuiltIn::CullDistance)?);
             }
+        }
+    }
+    // Page bitmaps of written buffers (`DirtyInfo`), loaded once in the entry block.
+    if let Some((info, _)) = tr.dirty {
+        let written: Vec<usize> = plan.resources.iter().enumerate().filter(|(_, r)| r.kind == ResKind::Buffer && r.written).map(|(i, _)| i).collect();
+        for r in written {
+            let mut v = [0; 3];
+            for (k, slot) in v.iter_mut().enumerate() {
+                let z = tr.u(0);
+                let i = tr.u(3 * r as u32 + k as u32);
+                let p = e(tr.b.access_chain(tr.t.sb_u32, None, info, [z, i]))?;
+                *slot = e(tr.b.load(tr.t.u32, None, p, None, []))?;
+            }
+            tr.dirty_res.insert(r, (v[0], v[1], v[2]));
         }
     }
     // Buffer binding biases, loaded once in the entry block.

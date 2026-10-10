@@ -125,6 +125,130 @@ pub fn remap_cs(tile: bool) -> Vec<u32> {
     b.module().assemble()
 }
 
+/// Copies the pages of a written range whose bit is set in its page bitmap
+/// (see `BindingKind::DirtyBits`) from the device to the host ring.
+///
+/// Bindings (set 0): 0 = source dwords, 1 = destination dwords, 2 = bitmap
+/// dwords (whole buffers). Push constants (6 x u32): page count, byte
+/// offset of the range within its first page, range bytes, source,
+/// destination and bitmap base (dwords). One workgroup of 64 per page; the
+/// range's bytes [p*4096 - head, (p+1)*4096 - head) ∩ [0, bytes) of page p.
+pub fn dirty_copy_cs() -> Vec<u32> {
+    let mut b = Builder::new();
+    b.set_version(1, 3);
+    b.capability(spirv::Capability::Shader);
+    b.extension("SPV_KHR_storage_buffer_storage_class");
+    b.memory_model(spirv::AddressingModel::Logical, spirv::MemoryModel::GLSL450);
+    let void = b.type_void();
+    let boolt = b.type_bool();
+    let u32t = b.type_int(32, 0);
+    let v3u = b.type_vector(u32t, 3);
+    let rta = b.type_runtime_array(u32t);
+    b.decorate(rta, Decoration::ArrayStride, [Operand::LiteralBit32(4)]);
+    let st = b.type_struct([rta]);
+    b.decorate(st, Decoration::Block, []);
+    b.member_decorate(st, 0, Decoration::Offset, [Operand::LiteralBit32(0)]);
+    let p_st = b.type_pointer(None, StorageClass::StorageBuffer, st);
+    let p_sb_u = b.type_pointer(None, StorageClass::StorageBuffer, u32t);
+    let bufs: Vec<u32> = (0..3)
+        .map(|i| {
+            let v = global(&mut b, p_st, StorageClass::StorageBuffer);
+            b.decorate(v, Decoration::DescriptorSet, [Operand::LiteralBit32(0)]);
+            b.decorate(v, Decoration::Binding, [Operand::LiteralBit32(i)]);
+            v
+        })
+        .collect();
+    let (src, dst, bits) = (bufs[0], bufs[1], bufs[2]);
+    let pcs = b.type_struct([u32t, u32t, u32t, u32t, u32t, u32t]);
+    b.decorate(pcs, Decoration::Block, []);
+    for m in 0..6 {
+        b.member_decorate(pcs, m, Decoration::Offset, [Operand::LiteralBit32(m * 4)]);
+    }
+    let p_pcs = b.type_pointer(None, StorageClass::PushConstant, pcs);
+    let p_pc_u = b.type_pointer(None, StorageClass::PushConstant, u32t);
+    let pc = global(&mut b, p_pcs, StorageClass::PushConstant);
+    let p_in_v3 = b.type_pointer(None, StorageClass::Input, v3u);
+    let wg = global(&mut b, p_in_v3, StorageClass::Input);
+    b.decorate(wg, Decoration::BuiltIn, [Operand::BuiltIn(BuiltIn::WorkgroupId)]);
+    let lid = global(&mut b, p_in_v3, StorageClass::Input);
+    b.decorate(lid, Decoration::BuiltIn, [Operand::BuiltIn(BuiltIn::LocalInvocationId)]);
+
+    let fn_ty = b.type_function(void, []);
+    let func = b.begin_function(void, None, spirv::FunctionControl::NONE, fn_ty).unwrap();
+    b.begin_block(None).unwrap();
+    let c0 = b.constant_bit32(u32t, 0);
+    let c1 = b.constant_bit32(u32t, 1);
+    let c2 = b.constant_bit32(u32t, 2);
+    let c5 = b.constant_bit32(u32t, 5);
+    let c12 = b.constant_bit32(u32t, 12);
+    let c31 = b.constant_bit32(u32t, 31);
+    let c4096 = b.constant_bit32(u32t, 4096);
+    let pc_field = |b: &mut Builder, m: u32| {
+        let idx = b.constant_bit32(u32t, m);
+        let p = b.access_chain(p_pc_u, None, pc, [idx]).unwrap();
+        b.load(u32t, None, p, None, []).unwrap()
+    };
+    let (npages, head, bytes) = (pc_field(&mut b, 0), pc_field(&mut b, 1), pc_field(&mut b, 2));
+    let (src_dw, dst_dw, bits_dw) = (pc_field(&mut b, 3), pc_field(&mut b, 4), pc_field(&mut b, 5));
+    let g = b.load(v3u, None, wg, None, []).unwrap();
+    let page = b.composite_extract(u32t, None, g, [0]).unwrap();
+    let l = b.load(v3u, None, lid, None, []).unwrap();
+    let lane = b.composite_extract(u32t, None, l, [0]).unwrap();
+    // Dirty page in range?
+    let wi = b.shift_right_logical(u32t, None, page, c5).unwrap();
+    let wi = b.i_add(u32t, None, wi, bits_dw).unwrap();
+    let pw = b.access_chain(p_sb_u, None, bits, [c0, wi]).unwrap();
+    let w = b.load(u32t, None, pw, None, []).unwrap();
+    let bi = b.bitwise_and(u32t, None, page, c31).unwrap();
+    let bit = b.shift_right_logical(u32t, None, w, bi).unwrap();
+    let bit = b.bitwise_and(u32t, None, bit, c1).unwrap();
+    let set = b.i_not_equal(boolt, None, bit, c0).unwrap();
+    let in_range = b.u_less_than(boolt, None, page, npages).unwrap();
+    let go = b.logical_and(boolt, None, set, in_range).unwrap();
+    let body = b.id();
+    let merge = b.id();
+    b.selection_merge(merge, spirv::SelectionControl::NONE).unwrap();
+    b.branch_conditional(go, body, merge, []).unwrap();
+    b.begin_block(Some(body)).unwrap();
+    // [start, end) in range bytes.
+    let pstart = b.shift_left_logical(u32t, None, page, c12).unwrap();
+    let past = b.u_greater_than(boolt, None, pstart, head).unwrap();
+    let s0 = b.i_sub(u32t, None, pstart, head).unwrap();
+    let start = b.select(u32t, None, past, s0, c0).unwrap();
+    let e0 = b.i_add(u32t, None, pstart, c4096).unwrap();
+    let e0 = b.i_sub(u32t, None, e0, head).unwrap();
+    let short = b.u_less_than(boolt, None, e0, bytes).unwrap();
+    let end = b.select(u32t, None, short, e0, bytes).unwrap();
+    let d0 = b.shift_right_logical(u32t, None, start, c2).unwrap();
+    let dend = b.shift_right_logical(u32t, None, end, c2).unwrap();
+    let d0 = b.i_add(u32t, None, d0, lane).unwrap();
+    for j in 0..16u32 {
+        let off = b.constant_bit32(u32t, j * 64);
+        let d = b.i_add(u32t, None, d0, off).unwrap();
+        let ok = b.u_less_than(boolt, None, d, dend).unwrap();
+        let yes = b.id();
+        let done = b.id();
+        b.selection_merge(done, spirv::SelectionControl::NONE).unwrap();
+        b.branch_conditional(ok, yes, done, []).unwrap();
+        b.begin_block(Some(yes)).unwrap();
+        let s = b.i_add(u32t, None, d, src_dw).unwrap();
+        let ps = b.access_chain(p_sb_u, None, src, [c0, s]).unwrap();
+        let v = b.load(u32t, None, ps, None, []).unwrap();
+        let t = b.i_add(u32t, None, d, dst_dw).unwrap();
+        let pd = b.access_chain(p_sb_u, None, dst, [c0, t]).unwrap();
+        b.store(pd, v, None, []).unwrap();
+        b.branch(done).unwrap();
+        b.begin_block(Some(done)).unwrap();
+    }
+    b.branch(merge).unwrap();
+    b.begin_block(Some(merge)).unwrap();
+    b.ret().unwrap();
+    b.end_function().unwrap();
+    b.entry_point(ExecutionModel::GLCompute, func, "main", [wg, lid]);
+    b.execution_mode(func, ExecutionMode::LocalSize, [64, 1, 1]);
+    b.module().assemble()
+}
+
 /// Validates the arguments of an indirect dispatch (three dwords in guest
 /// memory, written by earlier GPU work) into a device buffer the dispatch
 /// reads (vkCmdDispatchIndirect). Counts over the device's per-dimension

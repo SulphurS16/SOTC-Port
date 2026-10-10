@@ -372,6 +372,8 @@ fn evictable(k: &ImageKey, i: &Image) -> bool {
 enum Retired {
     Image(vk::Image, vk::DeviceMemory, Vec<vk::ImageView>),
     Buffer(vk::Buffer, vk::DeviceMemory),
+    /// A persistent descriptor set (pool, set).
+    Set(vk::DescriptorPool, vk::DescriptorSet),
 }
 
 /// Bit helpers for `VWindow::valid`: set or clear bits [a, b).
@@ -565,6 +567,9 @@ struct Completion {
     fence: vk::Fence,
     ring_ptr: *mut u8,
     writebacks: Vec<(u64, u64, u64)>,
+    /// Per write-back: the host-ring offset and dwords of its page bitmap
+    /// when only marked pages were copied out (and are written back).
+    wb_bits: Vec<Option<(u64, u32)>>,
     /// Where the write-backs' data is on the device: (guest base, buffer,
     /// offset, size), for later batches to forward from (see `upload_guest`).
     dev_writes: Vec<(u64, vk::Buffer, u64, u64)>,
@@ -616,6 +621,8 @@ pub const DMA_DECLINE_REASONS: [&str; 6] = ["off/size/alignment/overlap", "sourc
 static LAST_FENCE_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static LAST_WB_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static LAST_WB_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Bytes written back to guest memory by completions (SOTC_PERF).
+pub static WB_BYTES_SUM: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 fn push_completion(mut c: Completion) {
     let spans = c.writebacks.iter().map(|&(w, _, n)| (w, w + n)).chain(c.actions.iter().filter_map(|a| a.span()).map(|(a, n)| (a, a + n)));
@@ -659,10 +666,28 @@ fn completion_thread() {
         {
             // (Write-backs of mirror-resident data are forgotten by the write
             // watch together with their copy: see `mem::WRITE_WATCH_LOCK`.)
-            let _ww = (!c.mirror_writes.is_empty()).then(|| crate::mem::WRITE_WATCH_LOCK.lock());
-            for (addr, off, size) in &c.writebacks {
-                let src = unsafe { std::slice::from_raw_parts(c.ring_ptr.add(*off as usize), *size as usize) };
-                resources::copy_to_guest(src, *addr);
+            let _ww = (!c.mirror_writes.is_empty() || c.wb_bits.iter().any(|b| b.is_some())).then(|| crate::mem::WRITE_WATCH_LOCK.lock());
+            for (k, &(addr, off, size)) in c.writebacks.iter().enumerate() {
+                if let Some((bits, words)) = c.wb_bits.get(k).copied().flatten() {
+                    // Marked pages only (mirror-resident data: the write watch
+                    // forgets these writes too).
+                    let head = addr & 0xFFF;
+                    let bm = unsafe { std::slice::from_raw_parts(c.ring_ptr.add(bits as usize) as *const u32, words as usize) };
+                    for page in 0..(head + size).div_ceil(4096) {
+                        if bm.get((page / 32) as usize).is_none_or(|w| w >> (page % 32) & 1 == 0) {
+                            continue;
+                        }
+                        let start = (page * 4096).saturating_sub(head);
+                        let end = ((page + 1) * 4096 - head).min(size);
+                        let src = unsafe { std::slice::from_raw_parts(c.ring_ptr.add((off + start) as usize), (end - start) as usize) };
+                        resources::copy_to_guest(src, addr + start);
+                        crate::mem::reset_write_watch(addr + start, end - start);
+                        wb_bytes += end - start;
+                    }
+                    continue;
+                }
+                let src = unsafe { std::slice::from_raw_parts(c.ring_ptr.add(off as usize), size as usize) };
+                resources::copy_to_guest(src, addr);
                 wb_bytes += size;
             }
             for &(addr, size) in &c.mirror_writes {
@@ -671,6 +696,7 @@ fn completion_thread() {
         }
         LAST_WB_NS.store(tw.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
         LAST_WB_BYTES.store(wb_bytes, std::sync::atomic::Ordering::Relaxed);
+        WB_BYTES_SUM.fetch_add(wb_bytes, std::sync::atomic::Ordering::Relaxed);
         for a in &c.actions {
             a.perform();
         }
@@ -919,6 +945,15 @@ pub struct Renderer {
     /// diagnostics buffer (host-visible: rejections, last rejected x, y, z;
     /// mapped address) and the rejection count last logged.
     indirect_pipe: Option<(vk::DescriptorSetLayout, vk::PipelineLayout, vk::Pipeline)>,
+    /// Selective write-back of mirror-resident writes (kernels::dirty_copy_cs):
+    /// set layout, layout, pipeline and the pool of its per-source sets.
+    dirty_pipe: Option<(vk::DescriptorSetLayout, vk::PipelineLayout, vk::Pipeline, vk::DescriptorPool)>,
+    /// Descriptor set of the page copy per source buffer (VRAM mirror windows).
+    dirty_sets: FastMap<vk::Buffer, vk::DescriptorSet>,
+    /// Device-ring dwords where shaders mark pages of untracked writes: (batch, offset).
+    dirty_sink: (u64, u64),
+    /// Who asked for the next VRAM mirror binding (SOTC_PERF copy-in report).
+    vc_why: &'static str,
     /// Fast-clear metadata kernels (`meta_clear_on_gpu`): set layout,
     /// pipeline layout, probe and expand pipelines.
     meta_pipes: Option<(vk::DescriptorSetLayout, vk::PipelineLayout, vk::Pipeline, vk::Pipeline)>,
@@ -1048,6 +1083,10 @@ struct PendingWrite {
     /// (`mirror`: the data stays there, current, for later commands).
     dev_buf: vk::Buffer,
     mirror: bool,
+    /// Page bitmap of the range's writes (mirror writes): (device-ring
+    /// offset, host-ring offset of its copy, dwords). Only marked pages are
+    /// copied out and written back.
+    bits: Option<(u64, u64, u32)>,
 }
 
 pub static RENDERER: Mutex<Option<Renderer>> = Mutex::new(None);
@@ -1157,6 +1196,10 @@ pub fn init() -> Result<(), String> {
             gds,
             remap: None,
             indirect_pipe: None,
+            dirty_pipe: None,
+            dirty_sets: FastMap::default(),
+            dirty_sink: (u64::MAX, 0),
+            vc_why: "other",
             meta_pipes: None,
             meta_gpu: 0,
             indirect_diag: None,
@@ -1303,6 +1346,13 @@ pub fn perf_on() -> bool {
 
 /// Full barriers by source line (SOTC_PERF).
 pub static BARRIER_SITES: parking_lot::Mutex<Option<HashMap<u32, u64>>> = parking_lot::Mutex::new(None);
+
+/// VRAM mirror copy-ins by the binding that needed them: (count, bytes)
+/// per (base, bytes) (SOTC_PERF report).
+pub static VCACHE_FILL_SITES: parking_lot::Mutex<Option<HashMap<(u64, u64, &'static str), (u64, u64)>>> = parking_lot::Mutex::new(None);
+
+/// Write-backs by (base, bytes, from the mirror) (SOTC_PERF report).
+pub static WRITEBACK_SITES: parking_lot::Mutex<Option<HashMap<(u64, u64, bool), u64>>> = parking_lot::Mutex::new(None);
 
 /// Buffer bindings uploaded through the ring, by (base, bytes, written)
 /// (SOTC_PERF report per second).
@@ -1598,29 +1648,44 @@ impl Renderer {
             e.1 += self.batch_cmds;
         }
         self.batch_cmds = 0;
-        let pending = std::mem::take(&mut self.writebacks);
+        let mut pending = std::mem::take(&mut self.writebacks);
         if self.recording && !pending.is_empty() {
             // Shader-written data: device ring -> host ring, visible to the host
-            // once the batch's fence signals.
+            // once the batch's fence signals. Ranges with a page bitmap: only
+            // the marked pages, and the bitmap for the completion's write-back.
             self.end_rendering();
             global_barrier(self.cmd);
-            let mut srcs: smallvec::SmallVec<[vk::Buffer; 4]> = pending.iter().map(|p| p.dev_buf).collect();
+            if pending.iter().any(|p| p.bits.is_some()) && self.record_dirty_copies(&pending).is_err() {
+                // (Without the kernel: whole ranges, as before.)
+                for p in &mut pending {
+                    p.bits = None;
+                }
+            }
+            let mut srcs: smallvec::SmallVec<[vk::Buffer; 4]> = pending.iter().filter(|p| p.bits.is_none()).map(|p| p.dev_buf).collect();
             srcs.sort_unstable();
             srcs.dedup();
-            let mb = vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::TRANSFER_WRITE).dst_access_mask(vk::AccessFlags::HOST_READ);
+            let mb = vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::TRANSFER_WRITE | vk::AccessFlags::SHADER_WRITE).dst_access_mask(vk::AccessFlags::HOST_READ);
             unsafe {
                 let c = ctx();
                 for src in srcs {
-                    let regions: Vec<vk::BufferCopy> = pending.iter().filter(|p| p.dev_buf == src).map(|p| vk::BufferCopy { src_offset: p.dev_off, dst_offset: p.host_off, size: p.size }).collect();
+                    let regions: Vec<vk::BufferCopy> = pending.iter().filter(|p| p.dev_buf == src && p.bits.is_none()).map(|p| vk::BufferCopy { src_offset: p.dev_off, dst_offset: p.host_off, size: p.size }).collect();
                     c.device.cmd_copy_buffer(self.cmd, src, self.ring.buffer, &regions);
                 }
-                c.device.cmd_pipeline_barrier(self.cmd, vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::HOST, vk::DependencyFlags::empty(), &[mb], &[], &[]);
+                c.device.cmd_pipeline_barrier(self.cmd, vk::PipelineStageFlags::TRANSFER | vk::PipelineStageFlags::COMPUTE_SHADER, vk::PipelineStageFlags::HOST, vk::DependencyFlags::empty(), &[mb], &[], &[]);
             }
             self.mark(|| "buffer write-back copies".into());
         }
+        if perf_on() && !pending.is_empty() {
+            let mut g = WRITEBACK_SITES.lock();
+            let m = g.get_or_insert_with(HashMap::new);
+            for p in &pending {
+                *m.entry((p.base, p.size, p.mirror)).or_default() += 1;
+            }
+        }
         let writebacks: Vec<(u64, u64, u64)> = pending.iter().map(|p| (p.base, p.host_off, p.size)).collect();
+        let wb_bits: Vec<Option<(u64, u32)>> = pending.iter().map(|p| p.bits.map(|(_, host, words)| (host, words))).collect();
         let dev_writes: Vec<(u64, vk::Buffer, u64, u64)> = pending.iter().map(|p| (p.base, p.dev_buf, p.dev_off, p.size)).collect();
-        let mirror_writes: Vec<(u64, u64)> = pending.iter().filter(|p| p.mirror).map(|p| (p.base, p.size)).collect();
+        let mirror_writes: Vec<(u64, u64)> = pending.iter().filter(|p| p.mirror && p.bits.is_none()).map(|p| (p.base, p.size)).collect();
         let zc_writes = std::mem::take(&mut self.zc_writes);
         if self.recording && !zc_writes.is_empty() {
             // Shader writes to imported guest memory: visible to the host after the fence.
@@ -1634,7 +1699,7 @@ impl Renderer {
             }
             // Ordering-only completion (nothing new to wait for on the GPU).
             self.last_seq += 1;
-            push_completion(Completion { seq: self.last_seq, fence: vk::Fence::null(), ring_ptr: self.ring.ptr, writebacks, dev_writes, mirror_writes, zc_writes, zc_reads: Ranges::default(), actions, submitted: std::time::Instant::now(), profile: None, cpu_span: None });
+            push_completion(Completion { seq: self.last_seq, fence: vk::Fence::null(), ring_ptr: self.ring.ptr, writebacks, wb_bits, dev_writes, mirror_writes, zc_writes, zc_reads: Ranges::default(), actions, submitted: std::time::Instant::now(), profile: None, cpu_span: None });
             return self.last_seq;
         }
         self.end_rendering();
@@ -1654,7 +1719,7 @@ impl Renderer {
         slot.seq = self.last_seq;
         let profile = (slot.queries != vk::QueryPool::null() && self.marks.len() > 1).then(|| (slot.queries, std::mem::take(&mut self.marks)));
         let zc_reads = std::mem::take(&mut self.zc_reads);
-        push_completion(Completion { seq: self.last_seq, fence: slot.fence, ring_ptr: self.ring.ptr, writebacks, dev_writes, mirror_writes, zc_writes, zc_reads, actions, submitted: std::time::Instant::now(), profile, cpu_span: None });
+        push_completion(Completion { seq: self.last_seq, fence: slot.fence, ring_ptr: self.ring.ptr, writebacks, wb_bits, dev_writes, mirror_writes, zc_writes, zc_reads, actions, submitted: std::time::Instant::now(), profile, cpu_span: None });
         self.recording = false;
         self.batch += 1;
         // Move to the next slot once its previous batch has completed.
@@ -1706,7 +1771,7 @@ impl Renderer {
             }
             for b in &p.translated.out.bindings {
                 let ty = match b.kind {
-                    BindingKind::SgprData | BindingKind::Buffer(_) | BindingKind::Gds | BindingKind::DebugOut | BindingKind::Lds => vk::DescriptorType::STORAGE_BUFFER,
+                    BindingKind::SgprData | BindingKind::Buffer(_) | BindingKind::Gds | BindingKind::DebugOut | BindingKind::Lds | BindingKind::DirtyInfo | BindingKind::DirtyBits => vk::DescriptorType::STORAGE_BUFFER,
                     BindingKind::Image(_) => vk::DescriptorType::SAMPLED_IMAGE,
                     BindingKind::StorageImage(_) => vk::DescriptorType::STORAGE_IMAGE,
                     BindingKind::Sampler(_) => vk::DescriptorType::SAMPLER,
@@ -2182,18 +2247,58 @@ impl Renderer {
         if !(VCACHE_MIN..=VCACHE_MAX).contains(&bytes) || base % 4 != 0 {
             return Ok(None);
         }
-        let Some((vb, voff)) = self.vcache_bind(base, bytes) else { return Ok(None) };
-        let host_off = self.ring.alloc(bytes).ok_or_else(|| format!("ring full: {bytes:#x}-byte write-back of {base:#x} (segment {:#x})", self.ring.segment_size()))?;
-        self.writebacks.push(PendingWrite { base, size: bytes, host_off, dev_off: voff, dev_buf: vb, mirror: true });
+        // (Pages the fill/copy covers entirely need no copy-in first.)
+        self.vc_why = "fill/copy target";
+        let Some((vb, voff)) = self.vcache_bind_ex(base, bytes, true) else { return Ok(None) };
+        let (bits, words, _) = self.mirror_write_back(base, bytes, vb, voff)?;
+        // (Every page of the range is written.)
+        unsafe { ctx().device.cmd_fill_buffer(self.cmd, self.dring.buffer, bits, words as u64 * 4, u32::MAX) };
         self.writes.note_gpu_write(base, bytes);
         self.note_pending_gpu_write(base, bytes);
-        self.vcache_validate(base, bytes);
+        self.vcache_validate(vb, base, bytes);
         if bytes <= SURFACE_WRITE_MAX {
             self.note_meta_write(base, bytes);
             self.note_buffer_write(base, bytes);
         }
         self.epoch += 1;
         Ok(Some((vb, voff)))
+    }
+
+    /// Registers the write-back of mirror-resident GPU writes to guest
+    /// [base, base+size) at the end of this batch: once per range and batch
+    /// (the copy-out then holds the last write). Returns the range's page
+    /// bitmap (device-ring offset, dwords, the range's offset in its first
+    /// page): writers mark the pages they write, and only those are copied
+    /// out and written back.
+    fn mirror_write_back(&mut self, base: u64, size: u64, buf: vk::Buffer, off: u64) -> Result<(u64, u32, u32), String> {
+        let head = (base & 0xFFF) as u32;
+        // (Only when no later write-back overlaps it: write-backs land in order.)
+        if let Some(w) = self.writebacks.iter().rev().find(|w| w.base < base + size && base < w.base + w.size).filter(|w| w.mirror && w.base == base && w.size == size && w.dev_buf == buf) {
+            if let Some((bits, _, words)) = w.bits {
+                return Ok((bits, words, head));
+            }
+        }
+        let pages = (head as u64 + size).div_ceil(4096);
+        let words = pages.div_ceil(32) as u32;
+        let host_off = self.ring.alloc(size).ok_or_else(|| format!("ring full: {size:#x}-byte write-back of {base:#x} (segment {:#x})", self.ring.segment_size()))?;
+        let bits_host = self.ring.alloc(words as u64 * 4).ok_or("ring full: page bitmap")?;
+        let bits = self.dring.alloc(words as u64 * 4).ok_or("device ring full: page bitmap")?;
+        self.begin();
+        self.end_rendering();
+        unsafe { ctx().device.cmd_fill_buffer(self.cmd, self.dring.buffer, bits, words as u64 * 4, 0) };
+        global_barrier(self.cmd);
+        self.writebacks.push(PendingWrite { base, size, host_off, dev_off: off, dev_buf: buf, mirror: true, bits: Some((bits, bits_host, words)) });
+        Ok((bits, words, head))
+    }
+
+    /// Device-ring dwords where shaders mark the pages of written buffers
+    /// whose writes are not tracked (a sink, allocated once per batch).
+    fn dirty_sink(&mut self) -> Result<u64, String> {
+        if self.dirty_sink.0 != self.batch {
+            let off = self.dring.alloc(64).ok_or("device ring full: page bitmap sink")?;
+            self.dirty_sink = (self.batch, off);
+        }
+        Ok(self.dirty_sink.1)
     }
 
     /// The source of an elided copy read "in place" (see `inplace_dest`).
@@ -2205,6 +2310,7 @@ impl Renderer {
         if !(VCACHE_MIN..=VCACHE_MAX).contains(&bytes) {
             return None;
         }
+        self.vc_why = "copy source";
         self.vcache_bind(base, bytes)
     }
 
@@ -2803,13 +2909,24 @@ impl Renderer {
     /// of pages that are not current; the command's own barrier orders it
     /// before the read.
     fn vcache_bind(&mut self, base: u64, size: u64) -> Option<(vk::Buffer, u64)> {
+        self.vcache_bind_ex(base, size, false)
+    }
+
+    /// `vcache_bind`; `overwrite`: the caller overwrites the whole range, so
+    /// pages entirely inside it need no copy-in.
+    fn vcache_bind_ex(&mut self, base: u64, size: u64, overwrite: bool) -> Option<(vk::Buffer, u64)> {
         if size < VCACHE_MIN || size > VCACHE_MAX || crate::tune::get(crate::tune::VCACHE) == 0 {
             return None;
         }
         // Windows are keyed by their start: a 256 MiB slot can hold windows
         // of separate mappings, and a window is replaced when its mapping
         // has grown past it.
-        let found = self.vcache.as_ref().and_then(|vc| vc.windows.iter().find(|(_, w)| w.lo <= base && base + size <= w.hi).map(|(k, _)| *k));
+        // (The window of the base's own slot first: writers and later readers
+        // of a range then meet in the same window.)
+        let found = self.vcache.as_ref().and_then(|vc| {
+            let fits = |w: &&VWindow| w.lo <= base && base + size <= w.hi;
+            vc.windows.values().filter(fits).find(|w| w.lo >> VWIN_SHIFT == base >> VWIN_SHIFT).or_else(|| vc.windows.values().find(fits)).map(|w| w.lo)
+        });
         let k = match found {
             Some(k) => k,
             None => {
@@ -2822,13 +2939,20 @@ impl Renderer {
                 // Overlapped windows (made before the mapping grew) are
                 // released once the batches using them have completed.
                 let seq = self.last_seq + 1;
+                let mut gone = Vec::new();
                 if let Some(vc) = self.vcache.as_mut() {
-                    let stale: Vec<u64> = vc.windows.iter().filter(|(_, w)| w.lo < hi && lo < w.hi).map(|(k, _)| *k).collect();
+                    // (Same slot only: windows of neighbouring slots overlap
+                    // by design, see `VWIN_SIZE`.)
+                    let stale: Vec<u64> = vc.windows.iter().filter(|(_, w)| w.lo >> VWIN_SHIFT == slot >> VWIN_SHIFT && w.lo < hi && lo < w.hi).map(|(k, _)| *k).collect();
                     for sk in stale {
                         let w = vc.windows.remove(&sk).unwrap();
                         vc.bytes -= w.hi - w.lo;
                         self.retired.push((seq, Retired::Buffer(w.buf, w.mem)));
+                        gone.push(w.buf);
                     }
+                }
+                for b in gone {
+                    self.retire_dirty_set(b, seq);
                 }
                 if self.vcache.as_ref().map_or(0, |vc| vc.bytes) + (hi - lo) > VCACHE_BUDGET {
                     return None;
@@ -2844,7 +2968,7 @@ impl Renderer {
             return None;
         }
         w.last_used = super::FRAMES.load(std::sync::atomic::Ordering::Relaxed);
-        self.vcache_fill(k, base, size, epoch, required)
+        self.vcache_fill(k, base, size, epoch, required, overwrite)
     }
 
     /// Allocates the VRAM mirror window [lo, hi) (all pages not yet current).
@@ -2870,7 +2994,7 @@ impl Renderer {
 
     /// Copies the pages of [base, base+size) in window `k` that are not
     /// current into it; returns the binding.
-    fn vcache_fill(&mut self, k: u64, base: u64, size: u64, epoch: u64, required: u64) -> Option<(vk::Buffer, u64)> {
+    fn vcache_fill(&mut self, k: u64, base: u64, size: u64, epoch: u64, required: u64, overwrite: bool) -> Option<(vk::Buffer, u64)> {
         let vc = self.vcache.as_mut().unwrap();
         let w = vc.windows.get_mut(&k)?;
         // CPU writes: checked once per epoch and 64 KiB block (runs of
@@ -2906,6 +3030,13 @@ impl Renderer {
                 w.stamp[x] = stamp;
             }
             i = j;
+        }
+        if overwrite {
+            // Whole pages the caller overwrites: current once it has.
+            let (f0, f1) = (((base - w.lo + 0xFFF) >> 12) as usize, ((base + size - w.lo) >> 12) as usize);
+            if f0 < f1 {
+                bits_set(&mut w.valid, f0, f1, true);
+            }
         }
         let (p0, p1) = (((base - w.lo) >> 12) as usize, ((base + size - w.lo + 0xFFF) >> 12) as usize);
         let runs = bits_clear_runs(&w.valid, p0, p1);
@@ -2968,7 +3099,15 @@ impl Renderer {
             for &(a, b) in &runs {
                 bits_set(&mut w.valid, a, b, true);
             }
-            vc.copied += regions.iter().map(|r| r.size).sum::<u64>();
+            let copied = regions.iter().map(|r| r.size).sum::<u64>();
+            vc.copied += copied;
+            if perf_on() {
+                let mut g = VCACHE_FILL_SITES.lock();
+                let e = g.get_or_insert_with(HashMap::new).entry((base, size, self.vc_why)).or_default();
+                e.0 += 1;
+                e.1 += copied;
+            }
+            self.vc_why = "other";
             // The copy reads guest memory in place when it executes.
             if ctx().ext_host.is_some() {
                 for r in &regions {
@@ -2989,12 +3128,13 @@ impl Renderer {
 
     /// GPU or CP writes to guest [lo, lo+len): mirrored pages there must be
     /// copied in again before their next use.
-    /// The mirror's pages of [lo, lo+len) hold the newest data (the GPU wrote
-    /// them there).
-    fn vcache_validate(&mut self, lo: u64, len: u64) {
+    /// The pages of [lo, lo+len) in the mirror window `buf` hold the newest
+    /// data (the GPU wrote them there); other windows overlapping the range
+    /// (neighbouring slots) were invalidated with the write.
+    fn vcache_validate(&mut self, buf: vk::Buffer, lo: u64, len: u64) {
         let Some(vc) = self.vcache.as_mut() else { return };
         let hi = lo.saturating_add(len.max(1));
-        for w in vc.windows.values_mut() {
+        for w in vc.windows.values_mut().filter(|w| w.buf == buf) {
             let (a, b) = (lo.max(w.lo), hi.min(w.hi));
             if a < b {
                 bits_set(&mut w.valid, ((a - w.lo) >> 12) as usize, ((b - w.lo + 0xFFF) >> 12) as usize, true);
@@ -3334,6 +3474,8 @@ impl Renderer {
         self.flush();
         if let Some(vc) = self.vcache.take() {
             for (_, w) in vc.windows {
+                // (The GPU is idle: released now.)
+                self.retire_dirty_set(w.buf, 0);
                 unsafe {
                     ctx().device.destroy_buffer(w.buf, None);
                     ctx().device.free_memory(w.mem, None);
@@ -3788,6 +3930,13 @@ impl Renderer {
         let mut tb = unsafe { core::arch::x86_64::_rdtsc() };
         let mut part = 4usize;
         for p in prepared {
+            // Per resource: page bitmap of its writes (`BindingKind::DirtyInfo`);
+            // writes not tracked mark the sink.
+            let mut dinfo: Vec<u32> = Vec::new();
+            if p.translated.out.bindings.iter().any(|b| b.kind == BindingKind::DirtyInfo) {
+                let sink = (self.dirty_sink()? / 4) as u32;
+                dinfo = (0..p.resources.len()).flat_map(|_| [sink, 0, 0]).collect();
+            }
             for b in &p.translated.out.bindings {
                 let t = unsafe { core::arch::x86_64::_rdtsc() };
                 self.dsub[part] += t.wrapping_sub(tb);
@@ -3870,6 +4019,7 @@ impl Renderer {
                         if !buffer_written(p, i) && ctx().ext_host.is_none() && (VCACHE_MIN..=VCACHE_MAX).contains(&extent) {
                             // Large read-only data: from the VRAM mirror
                             // (copied in once, then per CPU-written page).
+                            self.vc_why = "read binding";
                             if let Some((vb, voff)) = self.vcache_bind(base, extent) {
                                 infos.push((b.binding, vk::DescriptorType::STORAGE_BUFFER, Info::Buf(vk::DescriptorBufferInfo { buffer: vb, offset: voff, range: extent.next_multiple_of(4) })));
                                 continue;
@@ -3880,16 +4030,19 @@ impl Renderer {
                             // mirror itself, which stays current for later
                             // commands; guest memory gets the range when the
                             // batch completes (copied out at its end).
+                            self.vc_why = "written binding";
                             if let Some((vb, voff)) = self.vcache_bind(base, extent) {
-                                let host_off = self.ring.alloc(extent).ok_or_else(|| format!("ring full: {extent:#x}-byte write-back of {base:#x} (segment {:#x})", self.ring.segment_size()))?;
+                                let (bits, words, head) = self.mirror_write_back(base, extent, vb, voff)?;
+                                if let Some(d) = dinfo.get_mut(3 * i..3 * i + 3) {
+                                    d.copy_from_slice(&[(bits / 4) as u32, head, words - 1]);
+                                }
                                 if extent <= SURFACE_WRITE_MAX {
                                     self.note_meta_write(base, extent);
                                     self.note_buffer_write(base, extent);
                                 }
-                                self.writebacks.push(PendingWrite { base, size: extent, host_off, dev_off: voff, dev_buf: vb, mirror: true });
                                 self.writes.note_gpu_write(base, extent);
                                 self.note_pending_gpu_write(base, extent);
-                                self.vcache_validate(base, extent);
+                                self.vcache_validate(vb, base, extent);
                                 self.end_rendering();
                                 self.barrier_needed = true;
                                 infos.push((b.binding, vk::DescriptorType::STORAGE_BUFFER, Info::Buf(vk::DescriptorBufferInfo { buffer: vb, offset: voff, range: extent.next_multiple_of(4) })));
@@ -3941,7 +4094,7 @@ impl Renderer {
                             let region = vk::BufferCopy { src_offset: off, dst_offset: dev_off, size };
                             unsafe { ctx().device.cmd_copy_buffer(self.cmd, self.ring.buffer, self.dring.buffer, &[region]) };
                             self.barrier_needed = true;
-                            self.writebacks.push(PendingWrite { base, size, host_off: off, dev_off, dev_buf: self.dring.buffer, mirror: false });
+                            self.writebacks.push(PendingWrite { base, size, host_off: off, dev_off, dev_buf: self.dring.buffer, mirror: false, bits: None });
                             self.writes.note_gpu_write(base, size);
                             self.note_pending_gpu_write(base, size);
                             self.mark(|| "written buffer setup copy".into());
@@ -3962,6 +4115,17 @@ impl Renderer {
                     }
                     BindingKind::Gds => {
                         infos.push((b.binding, vk::DescriptorType::STORAGE_BUFFER, Info::Buf(vk::DescriptorBufferInfo { buffer: self.gds, offset: 0, range: gcn::translate::GDS_BYTES as u64 })));
+                    }
+                    BindingKind::DirtyInfo => {
+                        // (After every buffer binding of this stage: they
+                        // filled `dinfo`.)
+                        let bytes = unsafe { std::slice::from_raw_parts(dinfo.as_ptr() as *const u8, dinfo.len() * 4) };
+                        let off = self.ring.alloc(bytes.len().max(4) as u64).ok_or("ring full: page bitmap info")?;
+                        self.ring.write(off, bytes);
+                        infos.push((b.binding, vk::DescriptorType::STORAGE_BUFFER, Info::Buf(vk::DescriptorBufferInfo { buffer: self.ring.buffer, offset: off, range: bytes.len().max(4) as u64 })));
+                    }
+                    BindingKind::DirtyBits => {
+                        infos.push((b.binding, vk::DescriptorType::STORAGE_BUFFER, Info::Buf(vk::DescriptorBufferInfo { buffer: self.dring.buffer, offset: 0, range: vk::WHOLE_SIZE })));
                     }
                     BindingKind::DebugOut => {
                         let (buf, _) = self.debug_out_buffer()?;
@@ -5547,6 +5711,14 @@ impl Renderer {
             return Ok(Some((zbuf, zoff)));
         }
         let size = bytes.next_multiple_of(4);
+        // The VRAM mirror: current pages in place (GPU-written surfaces need
+        // no copy at all), others copied in.
+        if (VCACHE_MIN..=VCACHE_MAX).contains(&size) && base % 16 == 0 {
+            self.vc_why = "surface detile";
+            if let Some(m) = self.vcache_bind(base, size) {
+                return Ok(Some(m));
+            }
+        }
         if self.ring.remaining() < size + 4096 || self.dring.remaining() < size + 4096 {
             return Ok(None);
         }
@@ -5603,6 +5775,95 @@ impl Renderer {
         Ok(self.remap.unwrap())
     }
 
+    /// The selective write-back pipeline (`kernels::dirty_copy_cs`) and the
+    /// pool of its descriptor sets (created on first use).
+    fn dirty_pipe(&mut self) -> Result<(vk::DescriptorSetLayout, vk::PipelineLayout, vk::Pipeline, vk::DescriptorPool), String> {
+        if let Some(p) = self.dirty_pipe {
+            return Ok(p);
+        }
+        let c = ctx();
+        let bindings: Vec<vk::DescriptorSetLayoutBinding> = (0..3)
+            .map(|i| vk::DescriptorSetLayoutBinding::default().binding(i).descriptor_type(vk::DescriptorType::STORAGE_BUFFER).descriptor_count(1).stage_flags(vk::ShaderStageFlags::COMPUTE))
+            .collect();
+        let set_layout = unsafe { c.device.create_descriptor_set_layout(&vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings), None) }.map_err(|e| e.to_string())?;
+        let pcr = [vk::PushConstantRange { stage_flags: vk::ShaderStageFlags::COMPUTE, offset: 0, size: 24 }];
+        let sls = [set_layout];
+        let layout = unsafe { c.device.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().set_layouts(&sls).push_constant_ranges(&pcr), None) }.map_err(|e| e.to_string())?;
+        let m = self.module(0x4449_5254_5900_0000, &gcn::translate::kernels::dirty_copy_cs())?;
+        let stage = vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::COMPUTE).module(m).name(c"main");
+        let ci = vk::ComputePipelineCreateInfo::default().stage(stage).layout(layout);
+        let pipeline = unsafe { c.device.create_compute_pipelines(vk::PipelineCache::null(), &[ci], None) }.map_err(|(_, e)| format!("dirty copy pipeline: {e}"))?[0];
+        let sizes = [vk::DescriptorPoolSize { ty: vk::DescriptorType::STORAGE_BUFFER, descriptor_count: 3 * 256 }];
+        let pool = unsafe { c.device.create_descriptor_pool(&vk::DescriptorPoolCreateInfo::default().flags(vk::DescriptorPoolCreateFlags::FREE_DESCRIPTOR_SET).max_sets(256).pool_sizes(&sizes), None) }.map_err(|e| e.to_string())?;
+        self.dirty_pipe = Some((set_layout, layout, pipeline, pool));
+        Ok(self.dirty_pipe.unwrap())
+    }
+
+    /// The page copy's descriptor set for source buffer `src` (whole
+    /// buffers: `src`, the host ring, the device ring).
+    fn dirty_set(&mut self, src: vk::Buffer) -> Result<vk::DescriptorSet, String> {
+        // (Kept only for live mirror windows: a retired window's handle can
+        // be reused by a new buffer once it is destroyed.)
+        let live = self.vcache.as_ref().is_some_and(|vc| vc.windows.values().any(|w| w.buf == src));
+        if let Some(&s) = self.dirty_sets.get(&src).filter(|_| live) {
+            return Ok(s);
+        }
+        let (set_layout, _, _, pool) = self.dirty_pipe()?;
+        let c = ctx();
+        let sls = [set_layout];
+        let set = unsafe { c.device.allocate_descriptor_sets(&vk::DescriptorSetAllocateInfo::default().descriptor_pool(pool).set_layouts(&sls)) }.map_err(|e| format!("dirty copy set: {e}"))?[0];
+        let infos = [src, self.ring.buffer, self.dring.buffer].map(|buffer| vk::DescriptorBufferInfo { buffer, offset: 0, range: vk::WHOLE_SIZE });
+        let writes: Vec<vk::WriteDescriptorSet> = (0..3)
+            .map(|i| vk::WriteDescriptorSet::default().dst_set(set).dst_binding(i as u32).descriptor_type(vk::DescriptorType::STORAGE_BUFFER).buffer_info(std::slice::from_ref(&infos[i])))
+            .collect();
+        unsafe { c.device.update_descriptor_sets(&writes, &[]) };
+        if live {
+            self.dirty_sets.insert(src, set);
+        } else {
+            self.retired.push((self.last_seq + 1, Retired::Set(pool, set)));
+        }
+        Ok(set)
+    }
+
+    /// Releases the page copy's set of a buffer being retired (after batch
+    /// `seq`; 0: now, the GPU is idle).
+    fn retire_dirty_set(&mut self, buf: vk::Buffer, seq: u64) {
+        let (Some(set), Some((_, _, _, pool))) = (self.dirty_sets.remove(&buf), self.dirty_pipe) else { return };
+        if seq == 0 {
+            unsafe { ctx().device.free_descriptor_sets(pool, &[set]).ok() };
+        } else {
+            self.retired.push((seq, Retired::Set(pool, set)));
+        }
+    }
+
+    /// Records the selective copy-out of the write-backs that have a page
+    /// bitmap: their marked pages (device -> host ring) and the bitmaps.
+    fn record_dirty_copies(&mut self, pending: &[PendingWrite]) -> Result<(), String> {
+        let (_, layout, pipeline, _) = self.dirty_pipe()?;
+        let c = ctx();
+        let mut bitmaps = Vec::new();
+        unsafe { c.device.cmd_bind_pipeline(self.cmd, vk::PipelineBindPoint::COMPUTE, pipeline) };
+        for p in pending {
+            let Some((bits, bits_host, words)) = p.bits else { continue };
+            let set = self.dirty_set(p.dev_buf)?;
+            let head = p.base & 0xFFF;
+            let pages = (head + p.size).div_ceil(4096) as u32;
+            let pc = [pages, head as u32, p.size as u32, (p.dev_off / 4) as u32, (p.host_off / 4) as u32, (bits / 4) as u32];
+            let bytes: Vec<u8> = pc.iter().flat_map(|v| v.to_le_bytes()).collect();
+            unsafe {
+                c.device.cmd_bind_descriptor_sets(self.cmd, vk::PipelineBindPoint::COMPUTE, layout, 0, &[set], &[]);
+                c.device.cmd_push_constants(self.cmd, layout, vk::ShaderStageFlags::COMPUTE, 0, &bytes);
+                c.device.cmd_dispatch(self.cmd, pages, 1, 1);
+            }
+            bitmaps.push(vk::BufferCopy { src_offset: bits, dst_offset: bits_host, size: words as u64 * 4 });
+        }
+        if !bitmaps.is_empty() {
+            unsafe { c.device.cmd_copy_buffer(self.cmd, self.dring.buffer, self.ring.buffer, &bitmaps) };
+        }
+        self.bound_gfx = vk::Pipeline::null();
+        Ok(())
+    }
+
     /// The indirect-argument validation pipeline (`kernels::indirect_args_cs`)
     /// and its diagnostics buffer (created on first use).
     fn indirect_pipe(&mut self) -> Result<(vk::DescriptorSetLayout, vk::PipelineLayout, vk::Pipeline), String> {
@@ -5650,12 +5911,22 @@ impl Renderer {
             }
         }
         let align = c.limits.min_storage_buffer_offset_alignment.max(16);
-        let base = addr & !(align - 1);
-        let span = addr + 12 - base;
-        let Some((sbuf, soff, srange)) = self.zc_binding(base, span) else { return Ok(None) };
-        if srange < span || soff % align != 0 {
-            return Ok(None);
-        }
+        let (sbuf, soff, span, first) = if ctx().ext_host.is_some() {
+            let base = addr & !(align - 1);
+            let span = addr + 12 - base;
+            let Some((sbuf, soff, srange)) = self.zc_binding(base, span) else { return Ok(None) };
+            if srange < span || soff % align != 0 {
+                return Ok(None);
+            }
+            (sbuf, soff, span, ((addr - base) / 4) as u32)
+        } else {
+            // Without the import: the device copy of the GPU write that
+            // produced the arguments (none pending: the CP reads them itself
+            // without waiting).
+            let Some((buf, off)) = self.device_copy_of(addr, 12) else { return Ok(None) };
+            let at = off & !(align - 1);
+            (buf, at, off + 12 - at, ((off - at) / 4) as u32)
+        };
         let (set_layout, layout, pipeline) = self.indirect_pipe()?;
         let Some((diag, _, _)) = self.indirect_diag else { return Ok(None) };
         let batch = self.batch;
@@ -5673,7 +5944,7 @@ impl Renderer {
             .map(|i| vk::WriteDescriptorSet::default().dst_set(set).dst_binding(i as u32).descriptor_type(vk::DescriptorType::STORAGE_BUFFER).buffer_info(std::slice::from_ref(&infos[i])))
             .collect();
         let lim = c.limits.max_compute_work_group_count;
-        let pc = [((addr - base) / 4) as u32, lim[0], lim[1], lim[2], 1 << 22];
+        let pc = [first, lim[0], lim[1], lim[2], 1 << 22];
         let bytes: Vec<u8> = pc.iter().flat_map(|v| v.to_le_bytes()).collect();
         self.begin();
         self.end_rendering();
@@ -5687,9 +5958,33 @@ impl Renderer {
         }
         self.barrier_needed = true;
         // (Read in place: CP writes of the arguments wait for this batch.)
-        self.zc_reads.insert(addr, addr + 12);
+        if ctx().ext_host.is_some() {
+            self.zc_reads.insert(addr, addr + 12);
+        }
         self.mark(|| "indirect dispatch arguments".into());
         Ok(Some(slot))
+    }
+
+    /// Where the newest GPU-written copy of guest [addr, addr+len) is on the
+    /// device while it has not reached guest memory: a write-back of this
+    /// batch or of a batch in flight (device ring segments stay intact until
+    /// their slot is reused, mirror windows while they live) that covers it
+    /// entirely. None when no such write is pending (or one covers it only
+    /// partly).
+    fn device_copy_of(&self, addr: u64, len: u64) -> Option<(vk::Buffer, u64)> {
+        let overlaps = |b: u64, n: u64| b < addr + len && addr < b + n;
+        let covers = |b: u64, n: u64| b <= addr && addr + len <= b + n;
+        if let Some(p) = self.writebacks.iter().rev().find(|p| overlaps(p.base, p.size)) {
+            return covers(p.base, p.size).then(|| (p.dev_buf, p.dev_off + (addr - p.base)));
+        }
+        let oldest = (self.last_seq + 2).saturating_sub(SLOTS as u64);
+        let live = |b: vk::Buffer| b == self.dring.buffer || self.vcache.as_ref().is_some_and(|vc| vc.windows.values().any(|w| w.buf == b));
+        for c in COMPLETIONS.lock().iter().rev() {
+            if let Some(&(b, buf, off, n)) = c.dev_writes.iter().rev().find(|&&(b, _, _, n)| overlaps(b, n)) {
+                return (c.seq >= oldest && c.fence != vk::Fence::null() && covers(b, n) && live(buf)).then(|| (buf, off + (addr - b)));
+            }
+        }
+        None
     }
 
     /// Element map of a render target's guest layout (built on first use).
@@ -6301,7 +6596,7 @@ impl Renderer {
                 global_barrier(self.cmd);
                 let region = vk::BufferCopy { src_offset: o, dst_offset: dev_off, size: n };
                 unsafe { ctx().device.cmd_copy_buffer(self.cmd, self.gds, self.dring.buffer, &[region]) };
-                self.writebacks.push(PendingWrite { base: dst, size: n, host_off, dev_off, dev_buf: self.dring.buffer, mirror: false });
+                self.writebacks.push(PendingWrite { base: dst, size: n, host_off, dev_off, dev_buf: self.dring.buffer, mirror: false, bits: None });
                 self.writes.note_gpu_write(dst, n);
                 self.note_pending_gpu_write(dst, n);
                 self.note_buffer_write(dst, n);
@@ -6354,6 +6649,9 @@ impl Renderer {
                         Retired::Buffer(b, m) => {
                             c.device.destroy_buffer(*b, None);
                             c.device.free_memory(*m, None);
+                        }
+                        Retired::Set(pool, set) => {
+                            c.device.free_descriptor_sets(*pool, &[*set]).ok();
                         }
                     }
                 }
@@ -6418,6 +6716,7 @@ impl Renderer {
         }
         let mut released = 0;
         if self.pressure >= 2 {
+            let mut gone = Vec::new();
             if let Some(vc) = self.vcache.as_mut() {
                 let idle: Vec<u64> = vc.windows.iter().filter(|(_, w)| w.last_used + age <= frame).map(|(k, _)| *k).collect();
                 for k in idle {
@@ -6425,7 +6724,11 @@ impl Renderer {
                     vc.bytes -= w.hi - w.lo;
                     released += w.hi - w.lo;
                     self.retired.push((seq, Retired::Buffer(w.buf, w.mem)));
+                    gone.push(w.buf);
                 }
+            }
+            for b in gone {
+                self.retire_dirty_set(b, seq);
             }
         }
         if self.pressure >= 2 && self.pressure_reported.is_none_or(|t| t.elapsed().as_secs() >= 30) {
