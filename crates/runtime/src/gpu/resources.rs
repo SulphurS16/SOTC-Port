@@ -102,7 +102,7 @@ impl Ring {
 /// Copies from guest memory, zero-filling bytes that are not mapped.
 pub fn copy_from_guest(dst: &mut [u8], addr: u64) {
     let n = dst.len() as u64;
-    if addr < crate::mem::GUEST_BASE || addr + n > crate::mem::GUEST_END {
+    if !crate::mem::is_guest(addr, n) {
         dst.fill(0);
         return;
     }
@@ -403,7 +403,7 @@ pub fn read_texture(t: &Tsharp, layers: u32) -> Vec<u8> {
 pub fn hash_guest(addr: u64, n: u64) -> u64 {
     let n = n.min(64 << 20);
     let end = addr.saturating_add(n);
-    if addr < crate::mem::GUEST_BASE || end > crate::mem::GUEST_END {
+    if end < addr || !crate::mem::is_guest(addr, end - addr) {
         return hash_slice(n, &[]);
     }
     // The lock keeps the mappings stable while they are read.

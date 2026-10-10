@@ -14,10 +14,24 @@ use windows_sys::Win32::System::Memory::*;
 
 pub const GUEST_BASE: u64 = 0x4_0000_0000; // 16 GiB
 pub const GUEST_END: u64 = 0x100_0000_0000; // 1 TiB
-pub const MODULE_BASE: u64 = 0x8_0000_0000; // eboot image base (matches reference loaders)
-pub const MODULE_END: u64 = 0x10_0000_0000;
+/// Low window for the title's module images. On the PS4 the executable is loaded at
+/// 0x400000; Shadow of the Colossus' engine stores pointers below its heap base
+/// (0x10_0000_0000) as raw 31-bit values, so its static data must lie below 2 GiB.
+pub const LOW_BASE: u64 = 0x6000_0000;
+/// (Ends below the KUSER_SHARED_DATA page Windows maps at 0x7FFE0000 in every process.)
+pub const LOW_END: u64 = 0x7FFE_0000;
+pub const MODULE_BASE: u64 = LOW_BASE;
+pub const MODULE_END: u64 = LOW_END;
 pub const MMAP_BASE: u64 = 0x10_0000_0000; // default search start for guest mappings
 pub const INTERNAL_BASE: u64 = 0x4_0000_0000; // runtime-owned guest-visible memory
+pub const INTERNAL_END: u64 = 0x8_0000_0000;
+
+/// Whether [addr, addr+len) lies in guest memory (the low module window or the main range).
+#[inline]
+pub fn is_guest(addr: u64, len: u64) -> bool {
+    let Some(end) = addr.checked_add(len) else { return false };
+    (addr >= GUEST_BASE && end <= GUEST_END) || (addr >= LOW_BASE && end <= LOW_END)
+}
 pub const PAGE: u64 = 0x4000; // PS4 page size
 pub const DMEM_SIZE: u64 = 5056 << 20; // direct memory available to the title
 
@@ -133,13 +147,29 @@ pub fn reserve_guest_range() -> Result<(), String> {
     if p.is_null() {
         p = unsafe { VirtualAlloc(GUEST_BASE as _, size, MEM_RESERVE, PAGE_NOACCESS) };
     }
+    if !p.is_null() {
+        // The module window, with the same write-watch mode as the main range.
+        let flags = if WRITE_WATCH.load(std::sync::atomic::Ordering::Relaxed) { MEM_RESERVE | MEM_WRITE_WATCH } else { MEM_RESERVE };
+        let lp = unsafe { VirtualAlloc(LOW_BASE as _, (LOW_END - LOW_BASE) as usize, flags, PAGE_NOACCESS) };
+        if lp.is_null() {
+            let err = last_error();
+            return Err(format!("reserving the module window {LOW_BASE:#x}-{LOW_END:#x} failed (error {err}): {}", occupied(LOW_BASE, LOW_END)));
+        }
+    }
     if p.is_null() {
         let err = last_error();
-        // Find what occupies the range for a useful diagnostic.
+        return Err(format!("reserving guest range failed (error {err}); occupied: {}", occupied(GUEST_BASE, GUEST_END)));
+    }
+    Ok(())
+}
+
+/// What occupies [lo, hi) (diagnostics for a failed reservation).
+fn occupied(lo: u64, hi: u64) -> String {
+    {
         let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
-        let mut addr = GUEST_BASE;
+        let mut addr = lo;
         let mut busy = Vec::new();
-        while addr < GUEST_END {
+        while addr < hi {
             let n = unsafe { VirtualQuery(addr as _, &mut info, std::mem::size_of::<MEMORY_BASIC_INFORMATION>()) };
             if n == 0 {
                 break;
@@ -149,9 +179,8 @@ pub fn reserve_guest_range() -> Result<(), String> {
             }
             addr = info.BaseAddress as u64 + info.RegionSize as u64;
         }
-        return Err(format!("reserving guest range failed (error {err}); occupied: {busy:?}"));
+        format!("{busy:?}")
     }
-    Ok(())
 }
 
 /// Appends to `out` the host pages (4 KiB) of [addr, addr+len) written since
@@ -163,7 +192,7 @@ pub static HARVESTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64
 pub static HARVEST_PAGES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 pub fn harvest_writes(addr: u64, len: u64, buf: &mut Vec<usize>, out: &mut Vec<u64>) -> bool {
-    if !WRITE_WATCH.load(std::sync::atomic::Ordering::Relaxed) || addr < GUEST_BASE || addr.saturating_add(len) > GUEST_END {
+    if !WRITE_WATCH.load(std::sync::atomic::Ordering::Relaxed) || !is_guest(addr, len) {
         return false;
     }
     let lo = addr & !0xFFF;
@@ -283,7 +312,7 @@ impl MemState {
         mtype: i32,
         name: &str,
     ) -> Result<u64, MemError> {
-        if addr < GUEST_BASE || addr + size > GUEST_END || size == 0 {
+        if !is_guest(addr, size) || size == 0 {
             return Err(MemError::Invalid);
         }
         let existing = self.overlapping(addr, addr + size);
@@ -428,7 +457,7 @@ impl MemState {
     /// Allocates runtime-owned guest-visible memory (stub code, HLE data objects).
     pub fn alloc_internal(&mut self, size: u64, prot: u32, name: &str) -> Result<u64, MemError> {
         let size = align_up(size, PAGE);
-        let addr = self.find_free(self.internal_cursor, size, PAGE, MODULE_BASE).ok_or(MemError::NoSpace)?;
+        let addr = self.find_free(self.internal_cursor, size, PAGE, INTERNAL_END).ok_or(MemError::NoSpace)?;
         self.map(addr, size, VmaKind::Internal, prot, 0, 0, name)?;
         self.internal_cursor = addr + size;
         Ok(addr)

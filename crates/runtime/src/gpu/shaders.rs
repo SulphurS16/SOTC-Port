@@ -62,7 +62,7 @@ fn note_read(addr: u64) {
 /// consecutive draws sit in the same mappings: the lookup is skipped while
 /// the mappings are unchanged.
 fn mapped(lo: u64, hi: u64) -> bool {
-    if lo < crate::mem::GUEST_BASE || hi > crate::mem::GUEST_END || lo >= hi {
+    if lo >= hi || !crate::mem::is_guest(lo, hi - lo) {
         return false;
     }
     let generation = crate::mem::MAP_GEN.load(std::sync::atomic::Ordering::Acquire);

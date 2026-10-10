@@ -2379,7 +2379,7 @@ impl Renderer {
         let Some(vfmt) = desc::vk_format(t.dfmt, t.nfmt) else {
             return self.dummy_texture(t, storage, "unsupported format");
         };
-        if t.base < crate::mem::GUEST_BASE || t.base >= crate::mem::GUEST_END {
+        if !crate::mem::is_guest(t.base, 1) {
             static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
             if N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 12 {
                 crate::info!("texture outside guest memory: base {:#x} {}x{} dfmt {} nfmt {} type {}", t.base, t.width, t.height, t.dfmt, t.nfmt, t.ty);
@@ -3088,6 +3088,9 @@ impl Renderer {
 
     /// Imported buffer covering guest [base, base+size): (buffer, offset, range).
     fn zc_binding(&mut self, base: u64, size: u64) -> Option<(vk::Buffer, u64, u64)> {
+        if ctx().ext_host.is_none() {
+            return None; // zero-copy disabled (SOTC_ZERO_COPY)
+        }
         let max_range = (ctx().limits.max_storage_buffer_range as u64) & !3;
         let span = match self.zc_spans.iter().find(|s| s.0 <= base && base < s.1) {
             Some(s) => (s.0, s.1, s.2),
@@ -5689,7 +5692,7 @@ impl Renderer {
                     return Some(p);
                 }
                 let a = mbase + (off & !3);
-                (a >= crate::mem::GUEST_BASE && a + 4 <= crate::mem::GUEST_END).then(|| unsafe { std::ptr::read_volatile(a as *const u32) })
+                crate::mem::is_guest(a, 4).then(|| unsafe { std::ptr::read_volatile(a as *const u32) })
             };
             let offs: Vec<u64> = (0..16).map(|k| k * 4).chain((0..16).map(|k| ((msize / 2) & !3) + k * 4)).chain((0..16).map(|k| msize.saturating_sub(64) + k * 4)).collect();
             let words: Vec<u32> = offs.iter().filter_map(|&o| probe(o)).collect();
@@ -5764,7 +5767,7 @@ impl Renderer {
             // eliminate pass expands the rest); we applied the whole clear, so
             // record the expanded state: a later unrelated write near the
             // metadata must not make the stale "cleared" state reapply.
-            if mbase >= crate::mem::GUEST_BASE && mbase + msize <= crate::mem::GUEST_END {
+            if crate::mem::is_guest(mbase, msize) {
                 let expanded = vec![0xFFu8; msize as usize];
                 resources::copy_to_guest(&expanded, mbase);
                 self.writes.note_gpu_write(mbase, msize);

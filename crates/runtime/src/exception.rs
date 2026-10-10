@@ -553,7 +553,7 @@ unsafe extern "system" fn veh(info: *mut EXCEPTION_POINTERS) -> i32 {
             ];
             for (name, v) in regs {
                 let a = v & !7;
-                if (crate::mem::GUEST_BASE..crate::mem::GUEST_END).contains(&a) && readable(a) {
+                if crate::mem::is_guest(a, 64) && readable(a) {
                     let q: Vec<String> = (0..8).map(|i| format!("{:016x}", *((a + i * 8) as *const u64))).collect();
                     let _ = writeln!(r, "  [{name}] {a:#x}: {}", q.join(" "));
                 }

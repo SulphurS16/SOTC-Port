@@ -79,7 +79,7 @@ impl WriteTracker {
     /// (`tune ww_blocks 0`: exactly the range). False without write watching.
     fn harvest_for_validation(&mut self, addr: u64, len: u64) -> bool {
         let hi = addr.saturating_add(len.max(1));
-        if self.epoch == 0 || crate::tune::get(crate::tune::WW_BLOCKS) == 0 || addr < mem::GUEST_BASE || hi > mem::GUEST_END {
+        if self.epoch == 0 || crate::tune::get(crate::tune::WW_BLOCKS) == 0 || hi < addr || !mem::is_guest(addr, hi - addr) {
             self.pages.clear();
             if !mem::harvest_writes(addr, len, &mut self.buf, &mut self.pages) {
                 return false;

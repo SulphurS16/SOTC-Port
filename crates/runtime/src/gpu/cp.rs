@@ -2,7 +2,6 @@
 //! draws/dispatches; memory/synchronization packets are executed exactly.
 
 use super::pm4::{self, op};
-use crate::mem::{GUEST_BASE, GUEST_END};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -359,7 +358,7 @@ pub struct CommandProcessor {
 }
 
 fn guest_ok(addr: u64, len: u64) -> bool {
-    addr >= GUEST_BASE && addr.checked_add(len).is_some_and(|e| e <= GUEST_END)
+    crate::mem::is_guest(addr, len)
 }
 
 unsafe fn rd(addr: u64) -> u32 {
@@ -425,7 +424,7 @@ fn dump_context(cur: u64, end: u64) {
     if COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) >= 4 {
         return;
     }
-    let start = cur.saturating_sub(64).max(GUEST_BASE);
+    let start = if crate::mem::is_guest(cur.saturating_sub(64), 64) { cur.saturating_sub(64) } else { cur };
     let mut s = String::new();
     let mut a = start;
     while a < (cur + 64).min(end + 32) {

@@ -5,7 +5,6 @@
 //! base) plus hex terms (`main+55404f8`), and `[expr]` for the 64-bit value
 //! stored at expr (`[main+55404f8]+8`).
 
-use crate::mem::{GUEST_BASE, GUEST_END};
 
 fn parse_term(t: &str) -> Result<u64, String> {
     let t = t.trim();
@@ -37,7 +36,7 @@ pub fn parse_addr(s: &str) -> Result<u64, String> {
 }
 
 fn readable(addr: u64, len: u64) -> bool {
-    if addr < GUEST_BASE || addr.saturating_add(len) > GUEST_END {
+    if !crate::mem::is_guest(addr, len) {
         return false;
     }
     let st = crate::mem::MEM.lock();
