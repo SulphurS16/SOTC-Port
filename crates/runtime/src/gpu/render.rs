@@ -2036,11 +2036,27 @@ impl Renderer {
             (_, true) => vk::Format::D32_SFLOAT_S8_UINT,
             _ => vk::Format::D32_SFLOAT,
         };
-        let key = ImageKey { base, width: pitch, height, layers: 1, levels: 1, format, depth: true, ty3d: false };
+        // DB_DEPTH_VIEW: SLICE_START [10:0] .. SLICE_MAX [23:13] of an array.
+        // The title renders its cascaded shadow maps into the slices of one
+        // depth array (all slices' HTILE cleared by one fill, then each
+        // slice's draws), which its shadow-mask kernel samples as a 2D
+        // array. The slices live in one image with at least SLICE_MAX + 1
+        // layers (the largest compatible one at this address, as for color
+        // targets).
+        let view = regs.ctx(0xA002);
+        let slice_start = view & 0x7FF;
+        let mut layers = (((view >> 13) & 0x7FF) + 1).max(slice_start + 1);
+        if layers > 16 {
+            self.report(format!("depth target {base:#x} {pitch}x{height}: DB_DEPTH_VIEW {view:#x} ({layers} slices) limited to slice {slice_start}"));
+            layers = slice_start + 1;
+        }
+        let key = ImageKey { base, width: pitch, height, layers, levels: 1, format, depth: true, ty3d: false };
+        let key = self.find_compatible(key).unwrap_or(key);
         self.init_image(key)?;
         if self.images[&key].guest_newer {
             self.refresh_from_guest(key, true)?;
         }
+        self.sync_alias(key)?;
         let sbase = (regs.ctx(0xA015) as u64) << 8;
         if has_stencil && sbase != 0 {
             self.stencil_of.insert(sbase, key);
@@ -2048,14 +2064,15 @@ impl Renderer {
         // DB_Z_INFO.TILE_MODE_INDEX
         let img = self.images.get_mut(&key).unwrap();
         img.tile_index = Some(((zinfo >> 20) & 7) as u8);
-        // DB_Z_INFO.TILE_SURFACE_ENABLE: HTILE (one dword per 8x8 tile).
+        // DB_Z_INFO.TILE_SURFACE_ENABLE: HTILE (one dword per 8x8 tile,
+        // array slices back to back).
         let htile = (regs.ctx(0xA005) as u64) << 8;
-        img.meta = (zinfo & (1 << 29) != 0 && htile != 0).then(|| (htile, pitch.div_ceil(8) as u64 * height.div_ceil(8) as u64 * 4));
+        img.meta = (zinfo & (1 << 29) != 0 && htile != 0).then(|| (htile, pitch.div_ceil(8) as u64 * height.div_ceil(8) as u64 * 4 * key.layers as u64));
         if img.meta.is_some() && !img.meta_listed {
             img.meta_listed = true;
             self.meta_images.push(key);
         }
-        Ok(Some(Attachment { key, view_format: format, layer: 0 }))
+        Ok(Some(Attachment { key, view_format: format, layer: slice_start.min(key.layers - 1) }))
     }
 
     /// An existing image at the same base with the same size and format
@@ -2152,14 +2169,14 @@ impl Renderer {
     /// shaders. Before `dst` is used, copies in the contents of the most
     /// recently written other image at its address when that one is newer.
     fn sync_alias(&mut self, dst: ImageKey) -> Result<(), String> {
-        if dst.depth {
-            return Ok(());
-        }
         let Some(dlast) = self.images.get(&dst).map(|i| i.last_write) else { return Ok(()) };
+        // (Depth targets: another depth image of the same format, e.g. an
+        // array with fewer slices made before the title rendered a higher
+        // slice.)
         let src = self.by_base.get(&dst.base).and_then(|ks| {
             ks.iter()
                 .copied()
-                .filter(|k| *k != dst && !k.depth && k.ty3d == dst.ty3d && format_class(k.format) == format_class(dst.format) && same_surface(k.width, k.height, dst.width, dst.height))
+                .filter(|k| *k != dst && k.depth == dst.depth && k.ty3d == dst.ty3d && format_class(k.format) == format_class(dst.format) && same_surface(k.width, k.height, dst.width, dst.height))
                 .filter(|k| self.images[k].gpu_written && self.images[k].last_write > dlast)
                 .max_by_key(|k| self.images[k].last_write)
         });
@@ -2171,7 +2188,12 @@ impl Renderer {
             global_barrier(self.cmd);
             self.barrier_needed = false;
         }
-        let sub = vk::ImageSubresourceLayers { aspect_mask: vk::ImageAspectFlags::COLOR, mip_level: 0, base_array_layer: 0, layer_count: layers };
+        let aspect_mask = if dst.depth {
+            resources::aspect(dst.format) | if dst.format == vk::Format::D32_SFLOAT_S8_UINT { vk::ImageAspectFlags::STENCIL } else { vk::ImageAspectFlags::empty() }
+        } else {
+            vk::ImageAspectFlags::COLOR
+        };
+        let sub = vk::ImageSubresourceLayers { aspect_mask, mip_level: 0, base_array_layer: 0, layer_count: layers };
         let region = vk::ImageCopy { src_subresource: sub, src_offset: vk::Offset3D::default(), dst_subresource: sub, dst_offset: vk::Offset3D::default(), extent: vk::Extent3D { width: w, height: h, depth: 1 } };
         unsafe { ctx().device.cmd_copy_image(self.cmd, self.images[&src].image, vk::ImageLayout::GENERAL, self.images[&dst].image, vk::ImageLayout::GENERAL, &[region]) };
         self.barrier_needed = true;
@@ -2932,7 +2954,14 @@ impl Renderer {
         // A depth render target at this address (sampled after a decompress):
         // copy its depth values into a color image of the sampled format.
         if matches!(vfmt, vk::Format::R32_SFLOAT | vk::Format::R16_UNORM) && !storage {
-            if let Some(src) = self.by_base.get(&t.base).and_then(|ks| ks.iter().copied().find(|k| k.depth && self.images[k].gpu_written && (k.format == vk::Format::D16_UNORM) == (vfmt == vk::Format::R16_UNORM))) {
+            // (The most recently rendered one: a depth array may have
+            // smaller predecessors at its address.)
+            if let Some(src) = self.by_base.get(&t.base).and_then(|ks| {
+                ks.iter()
+                    .copied()
+                    .filter(|k| k.depth && self.images[k].gpu_written && (k.format == vk::Format::D16_UNORM) == (vfmt == vk::Format::R16_UNORM))
+                    .max_by_key(|k| (self.images[k].last_write, k.layers))
+            }) {
                 return self.depth_shadow_view(src, t, vfmt, view_type, false);
             }
         }
@@ -3514,18 +3543,27 @@ impl Renderer {
     /// A depth target's depth (or with `stencil`, stencil) values as a color
     /// texture of the sampled format.
     fn depth_shadow_view(&mut self, src: ImageKey, t: &Tsharp, vfmt: vk::Format, view_type: vk::ImageViewType, stencil: bool) -> Result<vk::ImageView, String> {
+        // The viewed slices of a depth array (shadow map cascades sampled as
+        // a 2D array: BASE_ARRAY..=LAST_ARRAY).
+        let base_layer = t.view_base_layer().min(src.layers.max(1) - 1);
+        let layer_count = if view_type == vk::ImageViewType::TYPE_2D_ARRAY { t.layers().clamp(1, src.layers.max(1) - base_layer) } else { 1 };
         // Same size (e.g. shadow maps): sample the depth aspect directly; a
         // depth view returns the depth in R as the R32/R16 texture would.
         // SOTC_DEPTH_COPY=1 always copies.
         static COPY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if !stencil && t.width == src.width && t.height == src.height && view_type == vk::ImageViewType::TYPE_2D && !*COPY.get_or_init(|| std::env::var_os("SOTC_DEPTH_COPY").is_some()) {
+        if !stencil
+            && t.width == src.width
+            && t.height == src.height
+            && matches!(view_type, vk::ImageViewType::TYPE_2D | vk::ImageViewType::TYPE_2D_ARRAY)
+            && !*COPY.get_or_init(|| std::env::var_os("SOTC_DEPTH_COPY").is_some())
+        {
             let img = self.images.get_mut(&src).unwrap();
-            return img.view(src.format, 0, view_type, false, 0, 1);
+            return img.view(src.format, 0, view_type, false, base_layer, layer_count);
         }
         let wgen = self.write_gen.get(&src).copied().unwrap_or(0);
         let skey = (src, t.width, t.height, vfmt);
-        let dst_key = ImageKey { base: t.base ^ 0x4000_0000_0000_0000, width: t.width, height: t.height, layers: 1, levels: 1, format: vfmt, depth: false, ty3d: false };
-        let fresh = self.shadows.get(&skey).is_some_and(|&(_, g)| g == wgen);
+        let dst_key = ImageKey { base: t.base ^ 0x4000_0000_0000_0000, width: t.width, height: t.height, layers: layer_count, levels: 1, format: vfmt, depth: false, ty3d: false };
+        let fresh = self.shadows.get(&skey).is_some_and(|&(k, g)| g == wgen && k == dst_key);
         if !fresh {
             self.init_image(dst_key)?;
             self.begin();
@@ -3534,7 +3572,7 @@ impl Renderer {
             let bpp = if stencil { 1 } else if vfmt == vk::Format::R16_UNORM { 2 } else { 4 };
             // Through device memory: shadow maps (4096x4096, 64 MiB) do not
             // fit a host ring segment.
-            let scratch = self.scratch_buffer(w as u64 * h as u64 * bpp)?;
+            let scratch = self.scratch_buffer(w as u64 * h as u64 * bpp * layer_count as u64)?;
             let off = 0;
             global_barrier(self.cmd);
             let c = ctx();
@@ -3542,11 +3580,11 @@ impl Renderer {
                 buffer_offset: off,
                 buffer_row_length: 0,
                 buffer_image_height: 0,
-                image_subresource: vk::ImageSubresourceLayers { aspect_mask: if stencil { vk::ImageAspectFlags::STENCIL } else { vk::ImageAspectFlags::DEPTH }, mip_level: 0, base_array_layer: 0, layer_count: 1 },
+                image_subresource: vk::ImageSubresourceLayers { aspect_mask: if stencil { vk::ImageAspectFlags::STENCIL } else { vk::ImageAspectFlags::DEPTH }, mip_level: 0, base_array_layer: base_layer, layer_count },
                 image_offset: vk::Offset3D::default(),
                 image_extent: vk::Extent3D { width: w, height: h, depth: 1 },
             };
-            let to_img = vk::BufferImageCopy { image_subresource: vk::ImageSubresourceLayers { aspect_mask: vk::ImageAspectFlags::COLOR, mip_level: 0, base_array_layer: 0, layer_count: 1 }, ..to_buf };
+            let to_img = vk::BufferImageCopy { image_subresource: vk::ImageSubresourceLayers { aspect_mask: vk::ImageAspectFlags::COLOR, mip_level: 0, base_array_layer: 0, layer_count }, ..to_buf };
             unsafe {
                 c.device.cmd_copy_image_to_buffer(self.cmd, self.images[&src].image, vk::ImageLayout::GENERAL, scratch, &[to_buf]);
                 global_barrier(self.cmd);
@@ -3558,7 +3596,7 @@ impl Renderer {
             self.images.get_mut(&dst_key).unwrap().gpu_written = true;
         }
         let img = self.images.get_mut(&dst_key).unwrap();
-        img.view(vfmt, t.dst_sel, view_type, false, 0, 1)
+        img.view(vfmt, t.dst_sel, view_type, false, 0, layer_count)
     }
 
     fn shadow_view(&mut self, src: ImageKey, t: &Tsharp, vfmt: vk::Format, store_fmt: vk::Format, view_type: vk::ImageViewType) -> Result<vk::ImageView, String> {
@@ -4734,7 +4772,7 @@ impl Renderer {
                 vs.addr,
                 ps.as_ref().map(|p| p.addr).unwrap_or(0),
                 colors.iter().map(|c| c.map(|a| format!("{:#x}:{}x{}:{:?}{}", a.key.base, a.key.width, a.key.height, a.view_format, if a.key.layers > 1 { format!(":layer {}/{}", a.layer, a.key.layers) } else { String::new() }))).collect::<Vec<_>>(),
-                depth.map(|d| format!("{:#x}:{}x{}:{:?}", d.key.base, d.key.width, d.key.height, d.key.format)),
+                depth.map(|d| format!("{:#x}:{}x{}:{:?}{}", d.key.base, d.key.width, d.key.height, d.key.format, if d.key.layers > 1 { format!(":layer {}/{}", d.layer, d.key.layers) } else { String::new() })),
                 regs.ctx(0xA200),
                 regs.ctx(0xA10B),
                 regs.ctx(0xA10C),
@@ -5222,7 +5260,7 @@ impl Renderer {
         let depth_info = match depth {
             Some(d) => {
                 let img = self.images.get_mut(&d.key).ok_or("depth image missing")?;
-                let view = img.view(d.view_format, 0, vk::ImageViewType::TYPE_2D, false, 0, 1)?;
+                let view = img.view(d.view_format, 0, vk::ImageViewType::TYPE_2D, false, d.layer, 1)?;
                 Some(vk::RenderingAttachmentInfo::default().image_view(view).image_layout(vk::ImageLayout::GENERAL).load_op(vk::AttachmentLoadOp::LOAD).store_op(vk::AttachmentStoreOp::STORE))
             }
             None => None,
@@ -6701,29 +6739,43 @@ impl Renderer {
                 None => {
                     // HTILE: ZMask [3:0] == 0 -> depth cleared; with stencil
                     // tiles enabled, SMem [9:8] == 0 -> stencil cleared.
-                    let depth_clear = words.iter().all(|w| w & 0xF == 0);
+                    // Arrays: decided per slice (their HTILE back to back).
                     let stencil_tiles = regs.ctx(0xA011) & (1 << 29) == 0 && key.format == vk::Format::D32_SFLOAT_S8_UINT;
-                    let stencil_clear = stencil_tiles && words.iter().all(|w| (w >> 8) & 3 == 0);
-                    let mut aspect = vk::ImageAspectFlags::empty();
-                    if depth_clear {
-                        aspect |= vk::ImageAspectFlags::DEPTH;
+                    let value = vk::ClearDepthStencilValue { depth: f32r(regs.ctx(0xA00B)), stencil: regs.ctx(0xA00A) & 0xFF };
+                    let layers = key.layers.max(1);
+                    let per = (msize / layers as u64) & !3;
+                    let mut cleared = Vec::new();
+                    for l in 0..layers {
+                        let ws: Vec<u32> = if layers == 1 {
+                            words.clone()
+                        } else {
+                            let b = l as u64 * per;
+                            (0..16).map(|k| b + k * 4).chain((0..16).map(|k| b + ((per / 2) & !3) + k * 4)).chain((0..16).map(|k| b + per.saturating_sub(64) + k * 4)).filter_map(&probe).collect()
+                        };
+                        let mut aspect = vk::ImageAspectFlags::empty();
+                        if !ws.is_empty() && ws.iter().all(|w| w & 0xF == 0) {
+                            aspect |= vk::ImageAspectFlags::DEPTH;
+                        }
+                        if stencil_tiles && !ws.is_empty() && ws.iter().all(|w| (w >> 8) & 3 == 0) {
+                            aspect |= vk::ImageAspectFlags::STENCIL;
+                        }
+                        if !aspect.is_empty() {
+                            cleared.push((l, aspect));
+                        }
                     }
-                    if stencil_clear {
-                        aspect |= vk::ImageAspectFlags::STENCIL;
-                    }
-                    if aspect.is_empty() {
+                    if cleared.is_empty() {
                         continue;
                     }
-                    let value = vk::ClearDepthStencilValue { depth: f32r(regs.ctx(0xA00B)), stencil: regs.ctx(0xA00A) & 0xFF };
                     self.begin();
                     self.end_rendering();
                     global_barrier(self.cmd);
-                    let range = vk::ImageSubresourceRange { aspect_mask: aspect, base_mip_level: 0, level_count: 1, base_array_layer: 0, layer_count: key.layers };
-                    unsafe { c.device.cmd_clear_depth_stencil_image(self.cmd, img, vk::ImageLayout::GENERAL, &value, &[range]) };
+                    let ranges: Vec<vk::ImageSubresourceRange> =
+                        cleared.iter().map(|&(l, aspect)| vk::ImageSubresourceRange { aspect_mask: aspect, base_mip_level: 0, level_count: 1, base_array_layer: l, layer_count: 1 }).collect();
+                    unsafe { c.device.cmd_clear_depth_stencil_image(self.cmd, img, vk::ImageLayout::GENERAL, &value, &ranges) };
                     self.barrier_needed = true;
                     static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-                    if N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 8 {
-                        crate::info!("HTILE clear of depth {:#x} ({:?}, depth {} stencil {})", key.base, aspect, value.depth, value.stencil);
+                    if N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 8 || trace_frame() {
+                        crate::info!("HTILE clear of depth {:#x} (slices/aspects {:?} of {layers}, depth {} stencil {})", key.base, cleared, value.depth, value.stencil);
                     }
                 }
                 Some(n) => {
@@ -7271,8 +7323,9 @@ impl Renderer {
         if let Some(px) = rgba {
             let _ = std::fs::write(dir.join(format!("{name}.png")), super::texdump::png(k.width, k.height, &px));
         }
-        // SOTC_DUMP_RAW=1: the texels too (tightly packed rows).
-        if std::env::var_os("SOTC_DUMP_RAW").is_some() {
+        // SOTC_DUMP_RAW=1 or the `dumpraw` control: the texels too
+        // (tightly packed rows).
+        if dump_raw() {
             let _ = std::fs::write(dir.join(format!("{name}.bin")), &raw);
         }
         if k.format == vk::Format::D32_SFLOAT_S8_UINT {
@@ -7310,6 +7363,9 @@ impl Renderer {
         let px: Vec<u8> = raw.iter().flat_map(|&v| [if v & 0x80 != 0 { 255 } else { 0 }, if v & 0x40 != 0 { 255 } else { 0 }, (v & 0x3F) * 4, 255]).collect();
         let name = format!("{prefix}img_{:x}_{}x{}_l{}_stencil", k.base, k.width, k.height, layer);
         let _ = std::fs::write(dir.join(format!("{name}.png")), super::texdump::png(k.width, k.height, &px));
+        if dump_raw() {
+            let _ = std::fs::write(dir.join(format!("{name}.bin")), &raw);
+        }
     }
 
     /// Frame trace with `SOTC_DUMP_AFTER=<ps addrs>`: dumps the color targets of
@@ -7701,6 +7757,14 @@ pub static SKIP_PS: Mutex<Vec<u64>> = Mutex::new(Vec::new());
 /// Debugging (control command `nostencil`): pixel shaders whose draws run
 /// without their stencil test (to see what a stencil-masked pass would do).
 pub static NOSTENCIL_PS: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+
+/// Debugging (control command `dumpraw 1`, or SOTC_DUMP_RAW=1): image dumps
+/// also write their raw texels (`.bin`, tightly packed rows).
+pub static DUMP_RAW: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn dump_raw() -> bool {
+    DUMP_RAW.load(std::sync::atomic::Ordering::Relaxed) || std::env::var_os("SOTC_DUMP_RAW").is_some()
+}
 
 /// "0x1a2b,3c4d" -> addresses.
 pub fn parse_hex_list(v: &str) -> Vec<u64> {

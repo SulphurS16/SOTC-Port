@@ -332,6 +332,12 @@ fn poll_control(path: &Path, offset: &mut u64) {
                 *gpu::render::SKIP_PS.lock() = gpu::render::parse_hex_list(parts.next().unwrap_or(""));
                 Ok(())
             }
+            "dumpraw" => {
+                // dumpraw <0|1>: image dumps also write raw texels (.bin).
+                let on = parts.next().is_none_or(|v| v != "0");
+                gpu::render::DUMP_RAW.store(on, std::sync::atomic::Ordering::Relaxed);
+                Ok(())
+            }
             "nostencil" => {
                 // nostencil <ps,...>: draws with these pixel shaders run without
                 // their stencil test ("nostencil -" clears).

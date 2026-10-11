@@ -1204,8 +1204,12 @@ pub fn translate(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
             }
         }
     }
+    // (A quiet NaN until the capturing instruction runs with this lane
+    // active: pixels that never reach it stand out in the dumps.)
+    let nan = tr.u(0x7FC0_0000);
     for _ in 0..spec.debug_capture.len() * 3 {
         let v = tr.b.variable(tr.t.fn_u32, None, StorageClass::Function, None);
+        tr.b.store(v, nan, None, []).map_err(|x| format!("{x:?}"))?;
         tr.dbg_vars.push(v);
     }
     // Initial state.
@@ -1549,6 +1553,8 @@ fn translate_inst(tr: &mut T, ins: &Inst) -> R<()> {
     for c in 0..tr.spec.debug_capture.len() {
         let (pc, v, int) = tr.spec.debug_capture[c];
         if ins.pc == pc {
+            // Only while this lane is active (EXEC): the value it computes.
+            let on = tr.active()?;
             for k in 0..3 {
                 let mut x = tr.vreg(v + k)?;
                 if int {
@@ -1559,6 +1565,8 @@ fn translate_inst(tr: &mut T, ins: &Inst) -> R<()> {
                     x = e(tr.b.bitcast(tr.t.u32, None, f))?;
                 }
                 let var = tr.dbg_vars[c * 3 + k as usize];
+                let old = e(tr.b.load(tr.t.u32, None, var, None, []))?;
+                let x = e(tr.b.select(tr.t.u32, None, on, x, old))?;
                 tr.b.store(var, x, None, []).map_err(|x| format!("{x:?}"))?;
             }
         }
