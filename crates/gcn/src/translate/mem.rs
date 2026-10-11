@@ -63,6 +63,13 @@ pub fn stage_inputs(tr: &mut T) -> R<()> {
                         }
                         8..=11 => {
                             let c = e(tr.b.composite_extract(tr.t.f32, None, fcv, [(bit - 8) as u32]))?;
+                            // POS_W_FLOAT is the clip-space w; FragCoord.w is 1/w.
+                            let c = if bit == 11 {
+                                let one = tr.f(1.0);
+                                e(tr.b.f_div(tr.t.f32, None, one, c))?
+                            } else {
+                                c
+                            };
                             tr.to_u(c)?
                         }
                         12 => {
