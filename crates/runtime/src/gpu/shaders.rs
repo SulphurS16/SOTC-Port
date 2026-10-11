@@ -700,6 +700,12 @@ pub fn prepare_tess(sr: &StageRegs, mut tess: TessSpec) -> Result<Prepared, Stri
                 if super::shader_dump::DIR.get().is_some() {
                     let bytes: Vec<u8> = out.spirv.iter().flat_map(|w| w.to_le_bytes()).collect();
                     super::shader_dump::write_file(format!("{stage_name}_{addr:x}_{key_hash:016x}.spv"), bytes);
+                    // Pixel shaders: how each attribute is delivered
+                    // (SPI_PS_INPUT_CNTL: VS parameter, FLAT_SHADE, default).
+                    if sr.stage == Stage::Fragment {
+                        let text = format!("SPI_PS_INPUT_ADDR {:#x}\n{:#?}\n", spec.ps_input_addr, spec.ps_inputs);
+                        super::shader_dump::write_file(format!("{stage_name}_{addr:x}_{key_hash:016x}.inputs.txt"), text.into_bytes());
+                    }
                 }
                 let t = Translated { out: Arc::new(out), key_hash };
                 map.insert((code_hash, key_hash), t.clone());
