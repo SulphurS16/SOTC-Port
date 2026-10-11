@@ -71,6 +71,7 @@ pub fn scalar(tr: &mut T, ins: &Inst) -> R<()> {
                         let mem = if tr.lds_base.is_some() { rspirv::spirv::MemorySemantics::UNIFORM_MEMORY } else { rspirv::spirv::MemorySemantics::WORKGROUP_MEMORY };
                         let sem = tr.u((rspirv::spirv::MemorySemantics::ACQUIRE_RELEASE | mem).bits());
                         tr.b.control_barrier(wg, wg, sem).map_err(|x| format!("{x:?}"))?;
+                        tr.lds_since = [false; 3];
                     }
                 }
                 _ => tr.warn(format!("{:#x}: unsupported {}", ins.pc, ins.name())),
@@ -899,6 +900,12 @@ pub fn vector(tr: &mut T, ins: &Inst) -> R<()> {
             let slot = ins.const_lane_op().and_then(|(_, g, l)| tr.lane_slots.get(&(g as u32, l)).copied());
             let a = match slot {
                 Some(var) => e(tr.b.load(u, None, var, None, []))?,
+                None if tr.wave => {
+                    // Wave mode: that lane's value, through the wave scratch.
+                    let x = usrc(tr, ins, &v, 0)?;
+                    let lane = usrc(tr, ins, &v, 1)?;
+                    tr.wave_read_lane(x, lane)?
+                }
                 None => usrc(tr, ins, &v, 0)?,
             };
             tr.set_sreg(v.dst as u32, a)?;
@@ -1412,8 +1419,10 @@ pub fn vector(tr: &mut T, ins: &Inst) -> R<()> {
             uout(tr, &v, a)?;
         }
         0x182 => {
-            // v_readfirstlane_b32 sdst: this lane's value (values are uniform where used)
+            // v_readfirstlane_b32 sdst: the first active lane's value in wave
+            // mode, else this lane's (values are uniform where used)
             let a = usrc(tr, ins, &v, 0)?;
+            let a = if tr.wave { tr.wave_read_first(a)? } else { a };
             tr.set_sreg(v.dst as u32, a)?;
         }
         0x185 | 0x186 => {

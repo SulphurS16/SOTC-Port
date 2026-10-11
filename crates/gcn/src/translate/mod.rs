@@ -142,6 +142,14 @@ pub struct Spec {
     /// POS_W_FLOAT input VGPRs hold the clip-space w (1 / FragCoord.w), as
     /// on the hardware; false gives FragCoord.w itself (the old behaviour).
     pub pos_w_clip: bool,
+    /// Compute shaders whose workgroup is one wave (<= 64 invocations) and
+    /// that share data between lanes (LDS, ds_swizzle, v_readlane,
+    /// v_readfirstlane) run in wave mode: their branches are decided for the
+    /// whole workgroup, and those accesses are separated by workgroup
+    /// barriers -- the order the hardware's lockstep wave gives them (an AO
+    /// pass wrote its tile to LDS and read neighbours without a barrier:
+    /// every pixel came out fully occluded, interiors black).
+    pub wave_mode: bool,
     pub mrt: [MrtSpec; 8],
     pub cs_local_size: [u32; 3],
     /// COMPUTE_PGM_RSRC2 (TGID enables, TG size, TIDIG count, LDS size).
@@ -366,6 +374,12 @@ pub(crate) struct T<'a> {
     /// workgroup (for zeroing it at entry, `zero_lds`).
     pub lds_len: u32,
     pub local_index: Option<Word>,
+    /// Wave mode (`Spec::wave_mode`, decided by `wave_mode_needed`): the
+    /// lane-exchange scratch (64 lane slots, an any flag, a first-lane slot)
+    /// and the LDS accesses (reads, writes, atomics) since the last barrier.
+    pub wave: bool,
+    pub wave_scratch: Option<Word>,
+    pub lds_since: [bool; 3],
     /// Per-invocation LDS stand-in of graphics stages (`mem::lane_lds_index`).
     pub lane_lds: Option<Word>,
     /// Tessellation stages: `lds` is the `Lds` storage buffer and this is
@@ -632,6 +646,99 @@ impl<'a> T<'a> {
     }
 
     /// This invocation's index in its subgroup (for cross-lane operations).
+    /// A workgroup barrier ordering workgroup memory (LDS, wave scratch).
+    pub fn wg_barrier(&mut self) -> R<()> {
+        let wg = self.u(spirv::Scope::Workgroup as u32);
+        let sem = self.u((spirv::MemorySemantics::ACQUIRE_RELEASE | spirv::MemorySemantics::WORKGROUP_MEMORY).bits());
+        self.b.control_barrier(wg, wg, sem).map_err(|x| format!("{x:?}"))?;
+        self.lds_since = [false; 3];
+        Ok(())
+    }
+
+    fn scratch_ptr(&mut self, i: Word) -> R<Word> {
+        let var = self.wave_scratch.ok_or("wave scratch missing")?;
+        let p = self.b.type_pointer(None, StorageClass::Workgroup, self.t.u32);
+        e(self.b.access_chain(p, None, var, [i]))
+    }
+
+    /// Wave mode: whether `c` holds in any invocation of the workgroup.
+    pub fn wave_any(&mut self, c: Word) -> R<Word> {
+        let u = self.t.u32;
+        let k64 = self.u(64);
+        let flag = self.scratch_ptr(k64)?;
+        let zero = self.u(0);
+        let one = self.u(1);
+        self.wg_barrier()?;
+        self.b.store(flag, zero, None, []).map_err(|x| format!("{x:?}"))?;
+        self.wg_barrier()?;
+        let v = e(self.b.select(u, None, c, one, zero))?;
+        let scope = self.u(spirv::Scope::Workgroup as u32);
+        let relaxed = self.u(0);
+        e(self.b.atomic_or(u, None, flag, scope, relaxed, v))?;
+        self.wg_barrier()?;
+        let r = e(self.b.load(u, None, flag, None, []))?;
+        e(self.b.i_not_equal(self.t.bool_, None, r, zero))
+    }
+
+    /// Wave mode: `v` as invocation `lane` (modulo 64) of the workgroup has it.
+    pub fn wave_read_lane(&mut self, v: Word, lane: Word) -> R<Word> {
+        let u = self.t.u32;
+        let idx = self.local_index.ok_or("local index missing")?;
+        let mine = self.scratch_ptr(idx)?;
+        self.wg_barrier()?;
+        self.b.store(mine, v, None, []).map_err(|x| format!("{x:?}"))?;
+        self.wg_barrier()?;
+        let k63 = self.u(63);
+        let l = e(self.b.bitwise_and(u, None, lane, k63))?;
+        let p = self.scratch_ptr(l)?;
+        e(self.b.load(u, None, p, None, []))
+    }
+
+    /// Wave mode: `v` of the first active invocation (lane 0's if none is).
+    pub fn wave_read_first(&mut self, v: Word) -> R<Word> {
+        let u = self.t.u32;
+        let idx = self.local_index.ok_or("local index missing")?;
+        let act = self.active()?;
+        let k64 = self.u(64);
+        let k65 = self.u(65);
+        let first = self.scratch_ptr(k65)?;
+        let mine = self.scratch_ptr(idx)?;
+        self.wg_barrier()?;
+        self.b.store(first, k64, None, []).map_err(|x| format!("{x:?}"))?;
+        self.b.store(mine, v, None, []).map_err(|x| format!("{x:?}"))?;
+        self.wg_barrier()?;
+        let cand = e(self.b.select(u, None, act, idx, k64))?;
+        let scope = self.u(spirv::Scope::Workgroup as u32);
+        let relaxed = self.u(0);
+        e(self.b.atomic_u_min(u, None, first, scope, relaxed, cand))?;
+        self.wg_barrier()?;
+        let f = e(self.b.load(u, None, first, None, []))?;
+        let none = e(self.b.i_equal(self.t.bool_, None, f, k64))?;
+        let zero = self.u(0);
+        let f = e(self.b.select(u, None, none, zero, f))?;
+        let p = self.scratch_ptr(f)?;
+        e(self.b.load(u, None, p, None, []))
+    }
+
+    /// Wave mode: a workgroup barrier before an LDS access (`kind` 0 read,
+    /// 1 write, 2 atomic) that conflicts with one since the last barrier.
+    pub fn lds_sync(&mut self, kind: usize) -> R<()> {
+        if !self.wave {
+            return Ok(());
+        }
+        let [r, w, a] = self.lds_since;
+        let conflict = match kind {
+            0 => w || a,
+            1 => r || w || a,
+            _ => r || w,
+        };
+        if conflict {
+            self.wg_barrier()?;
+        }
+        self.lds_since[kind.min(2)] = true;
+        Ok(())
+    }
+
     pub fn subgroup_lane(&mut self) -> R<Word> {
         self.b.capability(Capability::GroupNonUniform);
         let var = match self.sg_lane_var {
@@ -764,6 +871,22 @@ fn pervertex_attrs(code: &[Inst], spec: &Spec) -> BTreeSet<u32> {
         .collect()
 }
 
+/// Whether the program runs in wave mode (see `Spec::wave_mode`): a compute
+/// workgroup of at most one wave whose lanes share data.
+fn wave_mode_needed(code: &[Inst], spec: &Spec) -> bool {
+    let [x, y, z] = spec.cs_local_size;
+    spec.wave_mode
+        && spec.stage == Stage::Compute
+        && spec.tess.role == TessRole::None
+        && x.max(1) * y.max(1) * z.max(1) <= 64
+        && code.iter().any(|i| {
+            (i.enc == Enc::Ds && !i.ds_gds()) || {
+                let n = i.name();
+                n == "v_readlane_b32" || n == "v_readfirstlane_b32"
+            }
+        })
+}
+
 pub fn translate(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
     if code.is_empty() {
         return Err("empty program".into());
@@ -857,6 +980,9 @@ pub fn translate(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
         lds: None,
         lds_len: 0,
         local_index: None,
+        wave: wave_mode_needed(code, spec),
+        wave_scratch: None,
+        lds_since: [true; 3],
         lane_lds: None,
         lds_base: None,
         gds: None,
@@ -998,6 +1124,12 @@ pub fn translate(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
         tr.set_sreg(i, v)?;
     }
     mem::stage_inputs(&mut tr)?;
+    if tr.wave {
+        let n = tr.u(66);
+        let arr = tr.b.type_array(tr.t.u32, n);
+        let pt = tr.b.type_pointer(None, StorageClass::Workgroup, arr);
+        tr.wave_scratch = Some(tr.global_var(pt, StorageClass::Workgroup));
+    }
     zero_lds(&mut tr, lds_i)?;
     if spec.debug_pos_store && spec.stage == Stage::Vertex && spec.tess.role == TessRole::None {
         let v = tr.sb_var(false);
@@ -1189,6 +1321,8 @@ fn emit_dispatch_loop(tr: &mut T, code: &[Inst], starts: &BTreeSet<u32>) -> R<()
     tr.b.switch(pc, sw_merge, targets).map_err(|x| format!("{x:?}"))?;
     for (&(_, id), range) in block_ids.iter().zip(block_ranges(code, starts)) {
         e(tr.b.begin_block(Some(id)))?;
+        // (Wave mode: whatever ran before this block may have touched LDS.)
+        tr.lds_since = [true; 3];
         let mut next_pc = PC_EXIT;
         let mut terminated = false;
         for k in range {
@@ -1219,6 +1353,20 @@ fn emit_dispatch_loop(tr: &mut T, code: &[Inst], starts: &BTreeSet<u32>) -> R<()
                         Some(if ins.op == 6 || ins.op == 8 { zero } else { e(tr.b.logical_not(tr.t.bool_, None, zero))? })
                     }
                     _ => None,
+                };
+                // Wave mode: the wave branches as a whole -- on "any lane"
+                // for the nonzero conditions, "no lane" for the zero ones.
+                let cond = match cond {
+                    Some(c) if tr.wave => {
+                        if matches!(ins.op, 4 | 6 | 8) {
+                            let nc = e(tr.b.logical_not(tr.t.bool_, None, c))?;
+                            let a = tr.wave_any(nc)?;
+                            Some(e(tr.b.logical_not(tr.t.bool_, None, a))?)
+                        } else {
+                            Some(tr.wave_any(c)?)
+                        }
+                    }
+                    other => other,
                 };
                 let tv = tr.u(target);
                 let val = match cond {
@@ -1325,6 +1473,7 @@ mod tests {
             ps_inputs: Vec::new(),
             barycentric: false,
             pos_w_clip: true,
+            wave_mode: false,
             mrt: [MrtSpec::default(); 8],
             cs_local_size: [1, 1, 1],
             cs_rsrc2: 0,

@@ -619,6 +619,7 @@ pub fn prepare_tess(sr: &StageRegs, mut tess: TessSpec) -> Result<Prepared, Stri
         ps_inputs: Vec::new(),
         barycentric: sr.stage == Stage::Fragment && super::vk::ctx().barycentric && crate::tune::get(crate::tune::BARYCENTRIC) != 0,
         pos_w_clip: sr.stage == Stage::Fragment && crate::tune::get(crate::tune::POS_W_CLIP) != 0,
+        wave_mode: sr.stage == Stage::Compute && crate::tune::get(crate::tune::WAVE_MODE) != 0,
         mrt: [MrtSpec::default(); 8],
         cs_local_size: [1, 1, 1],
         cs_rsrc2: 0,

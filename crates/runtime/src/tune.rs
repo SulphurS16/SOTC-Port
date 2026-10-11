@@ -111,7 +111,12 @@ pub const BARYCENTRIC: usize = 21;
 /// 1; 0 = FragCoord.w = 1/w, the behaviour before).
 pub const POS_W_CLIP: usize = 22;
 
-const TABLE: [(&str, &str, i64); 23] = [
+/// Single-wave compute workgroups that share data between lanes run in wave
+/// mode (workgroup-uniform branches, barriers around LDS and lane exchanges;
+/// `SOTC_WAVE_MODE`, 1; 0 = every lane an independent invocation, as before).
+pub const WAVE_MODE: usize = 23;
+
+const TABLE: [(&str, &str, i64); 24] = [
     ("inbatch", "SOTC_INBATCH_WAITS", 1),
     ("batch_max", "SOTC_BATCH_MAX", 128),
     ("batch_idle", "SOTC_BATCH_IDLE", 64),
@@ -135,6 +140,7 @@ const TABLE: [(&str, &str, i64); 23] = [
     ("dyn_loads", "SOTC_DYN_LOADS", 1),
     ("barycentric", "SOTC_BARYCENTRIC", 1),
     ("pos_w_clip", "SOTC_POS_W_CLIP", 1),
+    ("wave_mode", "SOTC_WAVE_MODE", 1),
 ];
 const UNSET: i64 = i64::MIN;
 static VALUES: [AtomicI64; TABLE.len()] = [const { AtomicI64::new(UNSET) }; TABLE.len()];

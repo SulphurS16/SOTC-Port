@@ -20,6 +20,9 @@ const MOUNT_CREATE2: u32 = 32;
 
 static ROOT: OnceLock<PathBuf> = OnceLock::new();
 static MOUNTS: Mutex<[Option<PathBuf>; 16]> = Mutex::new([const { None }; 16]);
+/// Capacity (32 KiB blocks) of each mounted save: the blocks it was created
+/// with (kept in `sce_sys/blocks`), else the blocks of the mount request.
+static CAPACITY: Mutex<[u64; 16]> = Mutex::new([0; 16]);
 
 pub fn init(root: PathBuf) {
     ROOT.set(root).ok();
@@ -165,9 +168,16 @@ unsafe fn mount_dir(user: i32, title: *const u8, dir: *const u8, blocks: u64, mo
     } else if mode & MOUNT_CREATE != 0 && mode & MOUNT_CREATE2 == 0 {
         return ERR_EXISTS;
     }
+    let cap_file = path.join("sce_sys").join("blocks");
+    let stored = std::fs::read_to_string(&cap_file).ok().and_then(|t| t.trim().parse::<u64>().ok());
+    if stored.is_none() && mode & MOUNT_RDONLY == 0 {
+        let _ = std::fs::write(&cap_file, blocks.to_string());
+    }
+    let capacity = stored.unwrap_or(blocks).max(1);
     let mut mounts = MOUNTS.lock();
     let Some(slot) = mounts.iter().position(|s| s.is_none()) else { return ERR_MOUNT_FULL };
     mounts[slot] = Some(path.clone());
+    CAPACITY.lock()[slot] = capacity;
     let mp = format!("/savedata{slot}");
     crate::hle::kernel::fs::mount(&mp, vec![path], mode & MOUNT_RDONLY == 0);
     // SceSaveDataMountResult {mountPoint[16], requiredBlocks, -, mountStatus, ...}:
@@ -244,9 +254,12 @@ sysv! {
             Err(e) => { crate::error!("restoring {} failed: {e}", save.display()); ERR_INTERNAL }
         }
     }
-    /// {blocks, freeBlocks}: a fixed-size quota with the used space subtracted.
+    /// {blocks, freeBlocks}: the save's capacity and what its files leave of
+    /// it. (The title adds blocks << 15 to its save-size estimate and refuses
+    /// to save past 1 GiB: a 1 GiB "capacity" here made it report no space.)
     fn sceSaveDataGetMountInfo(mp: *const u8, info: *mut u64) -> i32 {
         let Some(dir) = mounted_dir(mp) else { return ERR_NOT_MOUNTED };
+        let Some(slot) = mount_point_index(mp) else { return ERR_NOT_MOUNTED };
         if info.is_null() { return ERR_PARAMETER; }
         fn used(p: &std::path::Path) -> u64 {
             std::fs::read_dir(p).map(|rd| rd.flatten().map(|e| match e.file_type() {
@@ -254,7 +267,7 @@ sysv! {
                 _ => e.metadata().map(|m| m.len().div_ceil(32768)).unwrap_or(0),
             }).sum()).unwrap_or(0)
         }
-        let blocks = 1 << 15; // 1 GiB of 32 KiB blocks
+        let blocks = CAPACITY.lock()[slot].max(1);
         *info = blocks;
         *info.add(1) = blocks.saturating_sub(used(&dir));
         0

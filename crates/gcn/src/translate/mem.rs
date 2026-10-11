@@ -1835,6 +1835,43 @@ fn swizzle(tr: &mut T, ins: &Inst) -> R<()> {
     let u = tr.t.u32;
     let off = ins.ds_offset0() | (ins.ds_offset1() << 8);
     let v = tr.vreg(ins.ds_data0() as u32)?;
+    if tr.wave {
+        // Through the wave scratch: every lane of the 64, inactive ones
+        // reading as 0.
+        let idx = tr.local_index.ok_or("local index missing")?;
+        let k63 = tr.u(63);
+        let lane = e(tr.b.bitwise_and(u, None, idx, k63))?;
+        let src = if off & 0x8000 != 0 {
+            let k3 = tr.u(3);
+            let q = e(tr.b.bitwise_and(u, None, lane, k3))?;
+            let nk3 = tr.u(!3);
+            let base = e(tr.b.bitwise_and(u, None, lane, nk3))?;
+            let mut s = tr.u((off >> 6) & 3);
+            for i in (0..3).rev() {
+                let ki = tr.u(i as u32);
+                let c = e(tr.b.i_equal(tr.t.bool_, None, q, ki))?;
+                let si = tr.u((off >> (2 * i)) & 3);
+                s = e(tr.b.select(u, None, c, si, s))?;
+            }
+            e(tr.b.bitwise_or(u, None, base, s))?
+        } else {
+            let (and, or, xor) = (off & 0x1F, (off >> 5) & 0x1F, (off >> 10) & 0x1F);
+            let m31 = tr.u(31);
+            let l = e(tr.b.bitwise_and(u, None, lane, m31))?;
+            let hi_mask = tr.u(!31);
+            let hi = e(tr.b.bitwise_and(u, None, lane, hi_mask))?;
+            let (ka, ko, kx) = (tr.u(and), tr.u(or), tr.u(xor));
+            let s = e(tr.b.bitwise_and(u, None, l, ka))?;
+            let s = e(tr.b.bitwise_or(u, None, s, ko))?;
+            let s = e(tr.b.bitwise_xor(u, None, s, kx))?;
+            e(tr.b.bitwise_or(u, None, hi, s))?
+        };
+        let act = tr.active()?;
+        let zero = tr.u(0);
+        let vv = e(tr.b.select(u, None, act, v, zero))?;
+        let r = tr.wave_read_lane(vv, src)?;
+        return tr.set_vreg(ins.vdst() as u32, r);
+    }
     let sg = tr.u(spirv::Scope::Subgroup as u32);
     tr.b.capability(Capability::GroupNonUniform);
     let r = if off & 0x8000 != 0 {
@@ -1905,6 +1942,14 @@ pub fn ds(tr: &mut T, ins: &Inst) -> R<()> {
     }
     if ins.op == 53 {
         return swizzle(tr, ins);
+    }
+    if tr.wave {
+        let kind = match ins.op {
+            54..=60 | 118..=120 | 254 | 255 => 0,
+            13 | 14 | 15 | 30 | 31 | 77 | 78 | 79 | 222 | 223 => 1,
+            _ => 2,
+        };
+        tr.lds_sync(kind)?;
     }
     let u = tr.t.u32;
     // Graphics stages use their LDS as per-lane scratch (the shader
