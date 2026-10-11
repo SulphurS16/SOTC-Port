@@ -1381,6 +1381,9 @@ impl CommandProcessor {
         let (count, instances) = (w[0], w[1]);
         static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         let work = count as u64 * instances as u64;
+        if super::render::trace_frame() {
+            crate::info!("FRAME {} indirect draw args {:x?} at {:#x}{}", if indexed { "indexed" } else { "auto" }, w, addr, if work == 0 { " (nothing to draw)" } else { "" });
+        }
         if N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 24 || work > 1 << 26 {
             crate::info!("{}: {} indirect draw args {:x?} at {:#x}", self.name, if indexed { "indexed" } else { "auto" }, w, addr);
         }

@@ -5366,7 +5366,11 @@ impl Renderer {
             restart: regs.ctx(0xA2A5) & 1 != 0 && matches!(prim, 3 | 5 | 6),
             depth_test: has_depth && dctl & 2 != 0 && !no_depth,
             depth_write: has_depth && dctl & 4 != 0,
-            depth_op: desc::vk_compare((dctl >> 4) & 7).as_raw(),
+            depth_op: desc::vk_compare(match ((dctl >> 4) & 7, crate::tune::get(crate::tune::DEPTH_EQUAL)) {
+                (2, k @ 1..=7) => k as u32,
+                (f, _) => f,
+            })
+            .as_raw(),
             bounds_test,
             bounds: [blo.to_bits(), bhi.to_bits()],
             stencil_test: has_depth && dctl & 1 != 0 && {
