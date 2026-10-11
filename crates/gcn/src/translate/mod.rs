@@ -1205,12 +1205,16 @@ pub fn translate(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
         }
     }
     // (A quiet NaN until the capturing instruction runs with this lane
-    // active: pixels that never reach it stand out in the dumps.)
-    let nan = tr.u(0x7FC0_0000);
-    for _ in 0..spec.debug_capture.len() * 3 {
-        let v = tr.b.variable(tr.t.fn_u32, None, StorageClass::Function, None);
-        tr.b.store(v, nan, None, []).map_err(|x| format!("{x:?}"))?;
-        tr.dbg_vars.push(v);
+    // active: pixels that never reach it stand out in the dumps. Nothing is
+    // emitted without captures: an extra constant would change every
+    // shader's SPIR-V and miss the pipeline cache.)
+    if !spec.debug_capture.is_empty() {
+        let nan = tr.u(0x7FC0_0000);
+        for _ in 0..spec.debug_capture.len() * 3 {
+            let v = tr.b.variable(tr.t.fn_u32, None, StorageClass::Function, None);
+            tr.b.store(v, nan, None, []).map_err(|x| format!("{x:?}"))?;
+            tr.dbg_vars.push(v);
+        }
     }
     // Initial state.
     let f = tr.bool_c(false);
