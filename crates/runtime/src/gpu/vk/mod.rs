@@ -35,6 +35,9 @@ pub struct Ctx {
     pub denorm_flush32: bool,
     /// VK_KHR_fragment_shader_barycentric enabled.
     pub barycentric: bool,
+    /// Subgroup size of compute shaders when they support ballots (0: no
+    /// ballot support; `gcn::translate::Spec::wave_ballot`).
+    pub subgroup_size: u32,
     pub device_name: String,
     pub validation: bool,
     /// VK_EXT_device_fault: what the GPU was doing when the device was lost.
@@ -255,6 +258,14 @@ pub fn init() -> Result<(), String> {
             );
             fc.shader_denorm_flush_to_zero_float32 != 0
         };
+        let subgroup_size = {
+            let mut sp = vk::PhysicalDeviceSubgroupProperties::default();
+            let mut p2 = vk::PhysicalDeviceProperties2::default().push_next(&mut sp);
+            instance.get_physical_device_properties2(pdev, &mut p2);
+            let ok = sp.supported_stages.contains(vk::ShaderStageFlags::COMPUTE) && sp.supported_operations.contains(vk::SubgroupFeatureFlags::BALLOT);
+            crate::info!("Vulkan subgroups: size {}, compute ballots {}", sp.subgroup_size, ok);
+            if ok { sp.subgroup_size } else { 0 }
+        };
         let clip_cull = (have.shader_clip_distance != 0, have.shader_cull_distance != 0);
         let occl_precise = have.occlusion_query_precise != 0;
         let features = vk::PhysicalDeviceFeatures::default()
@@ -368,6 +379,7 @@ pub fn init() -> Result<(), String> {
             occl_precise,
             denorm_flush32,
             barycentric,
+            subgroup_size,
             entry,
             instance,
             pdev,

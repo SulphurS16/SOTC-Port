@@ -712,8 +712,37 @@ fn write_mask(tr: &mut T, sdst: u16, c: Word) -> R<()> {
     let c = e(tr.b.logical_and(tr.t.bool_, None, c, act))?;
     let v = tr.bool_to_u(c)?;
     let z = tr.u(0);
-    tr.set_sreg(sdst as u32, v)?;
-    tr.set_sreg(sdst as u32 + 1, z)
+    tr.in_write_mask = true;
+    let r = tr.set_sreg(sdst as u32, v).and_then(|_| tr.set_sreg(sdst as u32 + 1, z));
+    tr.in_write_mask = false;
+    r?;
+    // Ballot mode: the wave's mask too (every lane of the workgroup runs
+    // this compare; inactive ones contribute 0, as on the hardware).
+    if let Some(&var) = tr.ballot_vars.get(&(sdst as u32)) {
+        tr.b.capability(rspirv::spirv::Capability::GroupNonUniformBallot);
+        let sg = tr.u(rspirv::spirv::Scope::Subgroup as u32);
+        let v4 = tr.b.type_vector(tr.t.u32, 4);
+        let bal = e(tr.b.group_non_uniform_ballot(v4, None, sg, c))?;
+        let lo = e(tr.b.composite_extract(tr.t.u32, None, bal, [0]))?;
+        tr.b.store(var, lo, None, []).map_err(|x| format!("{x:?}"))?;
+        tr.ballot_valid.insert(sdst as u32);
+    }
+    Ok(())
+}
+
+/// Ballot mode: the wave mask a read of SGPR `s` as data sees (low half: the
+/// stored ballot; high half: 0, the workgroup has at most 32 lanes), when a
+/// compare's ballot is current for it.
+fn ballot_read(tr: &mut T, s: u16) -> R<Option<Word>> {
+    let s = s as u32;
+    if tr.ballot_valid.contains(&s) {
+        let var = tr.ballot_vars[&s];
+        return Ok(Some(e(tr.b.load(tr.t.u32, None, var, None, []))?));
+    }
+    if s > 0 && tr.ballot_valid.contains(&(s - 1)) && tr.ballot_regs.contains(&(s - 1)) {
+        return Ok(Some(tr.u(0)));
+    }
+    Ok(None)
 }
 
 fn read_mask(tr: &mut T, ins: &Inst, op: u16) -> R<Word> {
@@ -1415,7 +1444,10 @@ pub fn vector(tr: &mut T, ins: &Inst) -> R<()> {
         // ---- VOP1-derived (0x180 + op)
         0x180 => {}
         0x181 | 0x189 => {
-            let a = usrc(tr, ins, &v, 0)?;
+            let a = match ballot_read(tr, v.src[0])? {
+                Some(w) if v.op == 0x181 => w,
+                _ => usrc(tr, ins, &v, 0)?,
+            };
             uout(tr, &v, a)?;
         }
         0x182 => {

@@ -150,6 +150,13 @@ pub struct Spec {
     /// pass wrote its tile to LDS and read neighbours without a barrier:
     /// every pixel came out fully occluded, interiors black).
     pub wave_mode: bool,
+    /// Compute workgroups that fit in one subgroup (<= 32 invocations on
+    /// the host GPU): lane masks that compares write to SGPRs the program
+    /// later reads as data (`v_mov_b32 vN, sM`) are also kept as subgroup
+    /// ballots, which those reads return. The title's culling kernels store
+    /// a per-workgroup visibility mask that way (lane 0 writes the ballot of
+    /// its 32 objects); per-lane masks hold only the lane's own bit.
+    pub wave_ballot: bool,
     pub mrt: [MrtSpec; 8],
     pub cs_local_size: [u32; 3],
     /// COMPUTE_PGM_RSRC2 (TGID enables, TG size, TIDIG count, LDS size).
@@ -386,6 +393,14 @@ pub(crate) struct T<'a> {
     pub wave_seq: Option<Word>,
     pub wave_lane_seq: Option<Word>,
     pub lds_since: [bool; 3],
+    /// Ballot mode (`Spec::wave_ballot`): SGPRs (pair bases) whose compare
+    /// masks are read as data, the variables holding their ballots (low 32
+    /// bits), whether that ballot is current at this point of the program,
+    /// and whether a compare is writing (`write_mask`).
+    pub ballot_regs: BTreeSet<u32>,
+    pub ballot_vars: HashMap<u32, Word>,
+    pub ballot_valid: BTreeSet<u32>,
+    pub in_write_mask: bool,
     /// Per-invocation LDS stand-in of graphics stages (`mem::lane_lds_index`).
     pub lane_lds: Option<Word>,
     /// Tessellation stages: `lds` is the `Lds` storage buffer and this is
@@ -469,6 +484,11 @@ impl<'a> T<'a> {
         }
         if idx == crate::OP_EXEC_LO as u32 || idx == crate::OP_EXEC_LO as u32 + 1 {
             self.active_cache = None;
+        }
+        if !self.in_write_mask && !self.ballot_valid.is_empty() {
+            // (Any other write to either half: the ballot no longer applies.)
+            self.ballot_valid.remove(&idx);
+            self.ballot_valid.remove(&idx.wrapping_sub(1));
         }
         let p = self.reg_ptr(self.sgpr, idx)?;
         self.b.store(p, v, None, []).map_err(|x| format!("{x:?}"))
@@ -1075,6 +1095,10 @@ pub fn translate(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
         wave_seq: None,
         wave_lane_seq: None,
         lds_since: [true; 3],
+        ballot_regs: BTreeSet::new(),
+        ballot_vars: HashMap::default(),
+        ballot_valid: BTreeSet::new(),
+        in_write_mask: false,
         lane_lds: None,
         lds_base: None,
         gds: None,
@@ -1195,6 +1219,42 @@ pub fn translate(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
     if tr.wave {
         tr.wave_seq = Some(tr.b.variable(tr.t.fn_u32, None, StorageClass::Function, None));
         tr.wave_lane_seq = Some(tr.b.variable(tr.t.fn_u32, None, StorageClass::Function, None));
+    }
+    if spec.wave_ballot && spec.stage == Stage::Compute {
+        // Compare destinations (VCC for VOPC, SDST for VOP3 compares) that
+        // v_mov_b32 reads (either half of the pair).
+        let mut dst = BTreeSet::new();
+        let mut read = BTreeSet::new();
+        for ins in code {
+            match ins.enc {
+                Enc::Vopc => {
+                    dst.insert(crate::OP_VCC_LO as u32);
+                }
+                Enc::Vop3 if ins.op < 0x100 => {
+                    dst.insert(ins.vdst() as u32);
+                }
+                Enc::Vop1 | Enc::Vop3 if ins.vop3_equiv() == Some(0x181) || (ins.enc == Enc::Vop3 && ins.op == 0x181) => {
+                    let s = ins.src(0) as u32;
+                    if s < 128 {
+                        read.insert(s);
+                        read.insert(s.wrapping_sub(1));
+                    }
+                }
+                _ => {}
+            }
+        }
+        for r in dst {
+            if read.contains(&r) {
+                tr.ballot_regs.insert(r);
+                let v = tr.b.variable(tr.t.fn_u32, None, StorageClass::Function, None);
+                tr.ballot_vars.insert(r, v);
+            }
+        }
+        if !tr.ballot_regs.is_empty() {
+            let mut regs: Vec<u32> = tr.ballot_regs.iter().copied().collect();
+            regs.sort();
+            tr.warn(format!("lane masks of s{regs:?} read as data: kept as subgroup ballots (workgroup in one subgroup)"));
+        }
     }
     for ins in code {
         if let Some((true, vgpr, lane)) = ins.const_lane_op() {
@@ -1630,6 +1690,7 @@ mod tests {
             barycentric: false,
             pos_w_clip: true,
             wave_mode: false,
+            wave_ballot: false,
             mrt: [MrtSpec::default(); 8],
             cs_local_size: [1, 1, 1],
             cs_rsrc2: 0,
