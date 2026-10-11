@@ -1378,7 +1378,10 @@ impl CommandProcessor {
             return;
         }
         let w: Vec<u32> = (0..len / 4).map(|i| unsafe { rd(addr + i * 4) }).collect();
-        let (count, instances) = (w[0], w[1]);
+        let (count, mut instances) = (w[0], w[1]);
+        if instances == 0 && count != 0 && crate::tune::get(crate::tune::INDIRECT_FORCE) != 0 {
+            instances = 1;
+        }
         static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         let work = count as u64 * instances as u64;
         if super::render::trace_frame() {
