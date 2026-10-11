@@ -184,7 +184,13 @@ pub fn vfs_open(path: &str, flags: i32, _mode: u32) -> i32 {
             return sce(EEXIST);
         }
     } else if flags & O_DIRECTORY != 0 || flags & O_CREAT == 0 {
-        crate::debug!("open '{path}': not found");
+        // (The first ones at info level: a missing asset leaves holes.)
+        static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        if N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 64 {
+            crate::info!("open '{path}': not found");
+        } else {
+            crate::debug!("open '{path}': not found");
+        }
         return sce(ENOENT);
     }
     let host = existing.unwrap_or_else(|| r.candidates[0].clone());
@@ -369,7 +375,12 @@ fn fill_stat(md: &std::fs::Metadata) -> Stat {
 
 pub fn stat_path(path: &str, out: *mut Stat) -> i32 {
     let Some(p) = host_path_existing(path) else {
-        crate::debug!("stat '{path}': not found");
+        static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        if N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 64 {
+            crate::info!("stat '{path}': not found");
+        } else {
+            crate::debug!("stat '{path}': not found");
+        }
         return sce(ENOENT);
     };
     match std::fs::metadata(&p) {

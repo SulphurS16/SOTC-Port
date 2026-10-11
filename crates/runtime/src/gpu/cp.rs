@@ -847,29 +847,45 @@ impl CommandProcessor {
                 hooks.draw(self, "index_offset2", body[2], self.index_base + body[1] as u64 * if self.index_type == 1 { 4 } else { 2 });
                 self.draw_index_valid = u32::MAX;
             }
-            op::DRAW_INDIRECT | op::DRAW_INDEX_INDIRECT | op::DRAW_INDIRECT_MULTI | op::DRAW_INDEX_INDIRECT_MULTI => {
-                let indexed = matches!(opcode, op::DRAW_INDEX_INDIRECT | op::DRAW_INDEX_INDIRECT_MULTI);
-                let multi = matches!(opcode, op::DRAW_INDIRECT_MULTI | op::DRAW_INDEX_INDIRECT_MULTI);
-                let args = if indexed { 20u64 } else { 16 };
-                let (n, stride) = if multi { (body.get(3).copied().unwrap_or(0), body.get(4).copied().unwrap_or(0) as u64) } else { (1, 0) };
-                for k in 0..n.min(4096) as u64 {
-                    let stride = if stride == 0 { args } else { stride };
-                    self.draw_indirect(hooks, self.indirect_base + body[0] as u64 + k * stride, indexed, body[1] & 0xFFFF, body[2] & 0xFFFF);
-                }
+            op::DRAW_INDIRECT | op::DRAW_INDEX_INDIRECT => {
+                // [data offset, base-vertex SGPR, start-instance SGPR, draw initiator]
+                self.draw_indirect(hooks, self.indirect_base + body[0] as u64, opcode == op::DRAW_INDEX_INDIRECT, body[1] & 0xFFFF, body[2] & 0xFFFF);
             }
-            op::DRAW_INDEX_INDIRECT_COUNT_MULTI => {
-                // [data offset, base-vertex SGPR, start-instance SGPR, count-enable (bit 30),
-                //  max count, count address lo/hi, stride, draw initiator]
-                let max = body.get(4).copied().unwrap_or(0);
-                let stride = body.get(7).copied().unwrap_or(20).max(20) as u64;
+            op::DRAW_INDIRECT_MULTI | op::DRAW_INDEX_INDIRECT_MULTI | op::DRAW_INDEX_INDIRECT_COUNT_MULTI => {
+                // [data offset, base-vertex SGPR, start-instance SGPR, draw-index SGPR [15:0]
+                //  with COUNT_INDIRECT_ENABLE (bit 30) and DRAW_INDEX_ENABLE (bit 31), count (the
+                //  maximum with an indirect count), count address lo/hi, stride, draw initiator]
+                let indexed = opcode != op::DRAW_INDIRECT_MULTI;
+                let word = |i: usize| body.get(i).copied().unwrap_or(0);
+                let (flags, max) = (word(3), word(4));
+                let stride = match word(7) as u64 {
+                    0 if indexed => 20,
+                    0 => 16,
+                    s => s,
+                };
                 let mut n = max;
-                if body.get(3).is_some_and(|f| f & (1 << 30) != 0) {
-                    let ca = body[5] as u64 | (body[6] as u64 & 0xFFFF) << 32;
+                let count_at = (flags & 1 << 30 != 0).then(|| word(5) as u64 | (word(6) as u64 & 0xFFFF) << 32);
+                if let Some(ca) = count_at {
                     self.order_access(hooks, ca, 4);
                     n = if guest_ok(ca, 4) { unsafe { rd(ca) }.min(max) } else { 0 };
                 }
-                for k in 0..n.min(4096) as u64 {
-                    self.draw_indirect(hooks, self.indirect_base + body[0] as u64 + k * stride, true, body[1] & 0xFFFF, body[2] & 0xFFFF);
+                let draw_index = (flags & 1 << 31 != 0).then_some(flags & 0xFFFF);
+                static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+                let traced = super::render::trace_frame();
+                if traced || N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 16 {
+                    crate::info!(
+                        "{}FRAME {} indirect multi-draw: {n} draws (count {max}{}), stride {stride}, args at {:#x}, draw index SGPR {draw_index:x?} (body {body:x?})",
+                        if traced { "" } else { "(not traced) " },
+                        if indexed { "indexed" } else { "auto" },
+                        count_at.map_or(String::new(), |ca| format!(" as the maximum, read at {ca:#x}")),
+                        self.indirect_base + word(0) as u64
+                    );
+                }
+                for k in 0..n.min(4096) {
+                    if let Some(loc) = draw_index {
+                        self.write_reg(pm4::SH_REG_BASE + loc, k);
+                    }
+                    self.draw_indirect(hooks, self.indirect_base + word(0) as u64 + k as u64 * stride, indexed, word(1) & 0xFFFF, word(2) & 0xFFFF);
                 }
             }
             op::DISPATCH_DIRECT => {
@@ -1385,7 +1401,13 @@ impl CommandProcessor {
         static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         let work = count as u64 * instances as u64;
         if super::render::trace_frame() {
-            crate::info!("FRAME {} indirect draw args {:x?} at {:#x}{}", if indexed { "indexed" } else { "auto" }, w, addr, if work == 0 { " (nothing to draw)" } else { "" });
+            crate::info!(
+                "FRAME {} indirect draw args {:x?} at {:#x} (base vertex SGPR {vtx_loc:#x}, start instance SGPR {inst_loc:#x}){}",
+                if indexed { "indexed" } else { "auto" },
+                w,
+                addr,
+                if work == 0 { " (nothing to draw)" } else { "" }
+            );
         }
         if N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 24 || work > 1 << 26 {
             crate::info!("{}: {} indirect draw args {:x?} at {:#x}", self.name, if indexed { "indexed" } else { "auto" }, w, addr);
