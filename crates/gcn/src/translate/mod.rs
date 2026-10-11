@@ -98,11 +98,19 @@ pub struct MrtSpec {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct PsInput {
-    /// VS parameter index feeding this attribute (SPI_PS_INPUT_CNTL.OFFSET).
+    /// VS parameter index feeding this attribute (SPI_PS_INPUT_CNTL.OFFSET
+    /// [4:0]).
     pub param: u8,
     pub flat: bool,
-    /// Use a constant default instead of a VS output (0..3 per DEFAULT_VAL).
+    /// A constant default instead of a VS output (0..3 per DEFAULT_VAL):
+    /// OFFSET bit 5 without FLAT_SHADE.
     pub default: Option<u8>,
+    /// OFFSET bit 5 with FLAT_SHADE: the VS parameter's raw per-vertex
+    /// values, v_interp_mov_f32 P10/P20 reading vertices 1 and 2 themselves
+    /// (not their differences to P0). The title passes its packed 16-bit
+    /// attributes (normals, tangent frames) this way and interpolates them
+    /// in the shader.
+    pub passthrough: bool,
 }
 
 /// Per-resource specialization resolved from descriptors at draw time.

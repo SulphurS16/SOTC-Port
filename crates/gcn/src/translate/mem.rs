@@ -426,9 +426,9 @@ fn pervertex_input(tr: &mut T, attr: u32) -> R<Word> {
 /// Interpolation from the vertices of a per-vertex attribute, as the
 /// hardware does it: v_interp_p1_f32 D = P0 + I * P10, v_interp_p2_f32
 /// D += J * P20 (P10 = P1 - P0, P20 = P2 - P0; I/J from the VGPR the
-/// instruction names); v_interp_mov_f32 reads P0, P10 or P20 -- the vertices'
-/// own values for flat-shaded attributes (titles interpolate packed 16-bit
-/// attributes themselves from those).
+/// instruction names); v_interp_mov_f32 reads P0, P10 or P20 -- for
+/// passthrough attributes (`PsInput::passthrough`) the vertices' own values
+/// (titles interpolate packed 16-bit attributes themselves from those).
 fn interp_pervertex(tr: &mut T, ins: &Inst, attr: u32, chan: u32) -> R<Word> {
     let f = tr.t.f32;
     let var = pervertex_input(tr, attr)?;
@@ -458,7 +458,7 @@ fn interp_pervertex(tr: &mut T, ins: &Inst, attr: u32, chan: u32) -> R<Word> {
             2 => Ok(p0),
             k => {
                 let pk = vert(tr, k as u32 + 1)?;
-                if tr.spec.ps_inputs[attr as usize].flat {
+                if tr.spec.ps_inputs[attr as usize].passthrough {
                     Ok(pk)
                 } else {
                     e(tr.b.f_sub(f, None, pk, p0))

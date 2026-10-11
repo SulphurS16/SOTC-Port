@@ -637,10 +637,16 @@ pub fn prepare_tess(sr: &StageRegs, mut tess: TessSpec) -> Result<Prepared, Stri
             for n in 0..num_interp.min(32) {
                 let c = r.ctx(0xA191 + n);
                 let off = c & 0x3F;
+                // OFFSET bit 5: a DEFAULT_VAL constant -- unless FLAT_SHADE
+                // is set too, which passes the parameter's raw per-vertex
+                // values (`PsInput::passthrough`).
+                let flat = (c >> 10) & 1 != 0;
+                let bit5 = off & 0x20 != 0;
                 spec.ps_inputs.push(PsInput {
                     param: (off & 0x1F) as u8,
-                    flat: (c >> 10) & 1 != 0,
-                    default: if off & 0x20 != 0 { Some(((c >> 8) & 3) as u8) } else { None },
+                    flat,
+                    default: if bit5 && !flat { Some(((c >> 8) & 3) as u8) } else { None },
+                    passthrough: bit5 && flat,
                 });
             }
             let col = r.ctx(0xA1C5);
