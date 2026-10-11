@@ -344,6 +344,12 @@ fn poll_control(path: &Path, offset: &mut u64) {
                 *gpu::shaders::PS_DEBUG.lock() = Some(gpu::shaders::parse_ps_debug(parts.next().unwrap_or("")));
                 Ok(())
             }
+            "cmpinvert" => {
+                // cmpinvert <shader>:<pc>[:<pc>...][;...] ("cmpinvert -" clears):
+                // those compares give the opposite result.
+                *gpu::shaders::CMP_INVERT.lock() = gpu::shaders::parse_cmp_invert(parts.next().unwrap_or(""));
+                Ok(())
+            }
             "skipps" => {
                 // skipps <ps,...>: skip draws with these pixel shaders ("skipps -" clears).
                 *gpu::render::SKIP_PS.lock() = gpu::render::parse_hex_list(parts.next().unwrap_or(""));

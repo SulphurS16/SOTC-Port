@@ -192,6 +192,9 @@ pub struct Spec {
     /// MRT k (the last capture to any further MRTs). The flag converts the
     /// captured registers from unsigned integers to floats.
     pub debug_capture: Vec<(u32, u32, bool)>,
+    /// Debug: compares (VOPC / VOP3 v_cmp*) at these pcs produce the
+    /// opposite result, to find which test of a culling kernel drops work.
+    pub debug_invert: Vec<u32>,
 }
 
 /// Clip/cull distances of a vertex shader's extra position exports
@@ -1836,6 +1839,7 @@ mod tests {
             buffer_strides: Vec::new(),
             binding_base: 0,
             debug_capture: Vec::new(),
+            debug_invert: Vec::new(),
         }
     }
 

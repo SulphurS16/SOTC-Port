@@ -912,6 +912,12 @@ pub fn vector(tr: &mut T, ins: &Inst) -> R<()> {
                 tr.bool_c(false)
             }
         };
+        let c = if tr.spec.debug_invert.contains(&ins.pc) {
+            tr.warn(format!("{:#x}: {} inverted (debug)", ins.pc, ins.name()));
+            e(tr.b.logical_not(tr.t.bool_, None, c))?
+        } else {
+            c
+        };
         write_mask(tr, sdst, c)?;
         let is_x = matches!(hi, 1 | 3 | 5 | 7 | 9 | 0xB | 0xD | 0xF);
         if is_x {

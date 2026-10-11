@@ -412,6 +412,24 @@ pub fn parse_ps_debug(v: &str) -> Vec<(u64, Vec<(u32, u32, bool)>)> {
         .collect()
 }
 
+/// Inverted compares (the `cmpinvert` control command):
+/// `<shader addr>:<pc>[:<pc>...][;...]`, "-" clears.
+pub static CMP_INVERT: parking_lot::Mutex<Vec<(u64, Vec<u32>)>> = parking_lot::Mutex::new(Vec::new());
+
+pub fn parse_cmp_invert(v: &str) -> Vec<(u64, Vec<u32>)> {
+    v.split(';')
+        .filter_map(|e| {
+            let mut it = e.trim().split(':');
+            let a = u64::from_str_radix(it.next()?.trim_start_matches("0x"), 16).ok()?;
+            Some((a, it.filter_map(|pc| u32::from_str_radix(pc.trim_start_matches("0x"), 16).ok()).collect()))
+        })
+        .collect()
+}
+
+fn debug_invert(addr: u64) -> Vec<u32> {
+    CMP_INVERT.lock().iter().find(|(a, _)| *a == addr).map(|(_, p)| p.clone()).unwrap_or_default()
+}
+
 fn debug_capture(addr: u64) -> Vec<(u32, u32, bool)> {
     let mut g = PS_DEBUG.lock();
     let specs = g.get_or_insert_with(|| std::env::var("SOTC_PS_DEBUG").map(|v| parse_ps_debug(&v)).unwrap_or_default());
@@ -629,6 +647,7 @@ pub fn prepare_tess(sr: &StageRegs, mut tess: TessSpec) -> Result<Prepared, Stri
         buffer_strides: strides,
         binding_base: if sr.stage == Stage::Fragment { PS_BINDING_BASE } else { 0 },
         debug_capture: if sr.stage == Stage::Vertex && debug_vs_pos(addr) { debug_vs_capture() } else { debug_capture(addr) },
+        debug_invert: debug_invert(addr),
     };
     match sr.stage {
         Stage::Fragment => {
