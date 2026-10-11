@@ -332,6 +332,12 @@ fn poll_control(path: &Path, offset: &mut u64) {
                 *gpu::render::SKIP_PS.lock() = gpu::render::parse_hex_list(parts.next().unwrap_or(""));
                 Ok(())
             }
+            "nostencil" => {
+                // nostencil <ps,...>: draws with these pixel shaders run without
+                // their stencil test ("nostencil -" clears).
+                *gpu::render::NOSTENCIL_PS.lock() = gpu::render::parse_hex_list(parts.next().unwrap_or(""));
+                Ok(())
+            }
             "quit" => {
                 info!("control: quit at flip {flip}");
                 shutdown(0);

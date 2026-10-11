@@ -4734,7 +4734,7 @@ impl Renderer {
                 vs.addr,
                 ps.as_ref().map(|p| p.addr).unwrap_or(0),
                 colors.iter().map(|c| c.map(|a| format!("{:#x}:{}x{}:{:?}{}", a.key.base, a.key.width, a.key.height, a.view_format, if a.key.layers > 1 { format!(":layer {}/{}", a.layer, a.key.layers) } else { String::new() }))).collect::<Vec<_>>(),
-                depth.map(|d| format!("{:#x}", d.key.base)),
+                depth.map(|d| format!("{:#x}:{}x{}:{:?}", d.key.base, d.key.width, d.key.height, d.key.format)),
                 regs.ctx(0xA200),
                 regs.ctx(0xA10B),
                 regs.ctx(0xA10C),
@@ -5331,7 +5331,10 @@ impl Renderer {
             depth_op: desc::vk_compare((dctl >> 4) & 7).as_raw(),
             bounds_test,
             bounds: [blo.to_bits(), bhi.to_bits()],
-            stencil_test: has_depth && dctl & 1 != 0,
+            stencil_test: has_depth && dctl & 1 != 0 && {
+                let l = NOSTENCIL_PS.lock();
+                l.is_empty() || !l.contains(&(((regs.sh(0x2C08) as u64) | ((regs.sh(0x2C09) as u64) << 32)) << 8))
+            },
             stencil_ops: [ops(sctl, ffunc), ops(bs, bfunc)],
             stencil_ref: [refm & 0xFF, rb & 0xFF],
             stencil_compare: [(refm >> 8) & 0xFF, (rb >> 8) & 0xFF],
@@ -7272,6 +7275,41 @@ impl Renderer {
         if std::env::var_os("SOTC_DUMP_RAW").is_some() {
             let _ = std::fs::write(dir.join(format!("{name}.bin")), &raw);
         }
+        if k.format == vk::Format::D32_SFLOAT_S8_UINT {
+            self.dump_stencil(dir, k, layer, prefix);
+        }
+    }
+
+    /// Debug: the stencil aspect of a depth+stencil image as PNG (red: bit
+    /// 7, green: bit 6, blue: bits 5..0) with its most common values logged.
+    fn dump_stencil(&mut self, dir: &std::path::Path, k: ImageKey, layer: u32, prefix: &str) {
+        let size = (k.width * k.height) as u64;
+        self.flush();
+        self.begin();
+        global_barrier(self.cmd);
+        let Some(off) = self.ring.alloc(size) else { return };
+        let region = vk::BufferImageCopy {
+            buffer_offset: off,
+            buffer_row_length: 0,
+            buffer_image_height: 0,
+            image_subresource: vk::ImageSubresourceLayers { aspect_mask: vk::ImageAspectFlags::STENCIL, mip_level: 0, base_array_layer: layer, layer_count: 1 },
+            image_offset: vk::Offset3D::default(),
+            image_extent: vk::Extent3D { width: k.width, height: k.height, depth: 1 },
+        };
+        unsafe { ctx().device.cmd_copy_image_to_buffer(self.cmd, self.images[&k].image, vk::ImageLayout::GENERAL, self.ring.buffer, &[region]) };
+        self.flush();
+        let raw = unsafe { std::slice::from_raw_parts(self.ring.ptr.add(off as usize), size as usize) }.to_vec();
+        let mut hist = [0usize; 256];
+        for &v in &raw {
+            hist[v as usize] += 1;
+        }
+        let mut top: Vec<(usize, usize)> = hist.iter().copied().enumerate().filter(|&(_, n)| n > 0).collect();
+        top.sort_by(|a, b| b.1.cmp(&a.1));
+        let list: Vec<String> = top.iter().take(8).map(|&(v, n)| format!("{v:#04x} x{n}")).collect();
+        crate::info!("dump {prefix}{:#x} {}x{} layer {} stencil: {} distinct values, most common {}", k.base, k.width, k.height, layer, top.len(), list.join(", "));
+        let px: Vec<u8> = raw.iter().flat_map(|&v| [if v & 0x80 != 0 { 255 } else { 0 }, if v & 0x40 != 0 { 255 } else { 0 }, (v & 0x3F) * 4, 255]).collect();
+        let name = format!("{prefix}img_{:x}_{}x{}_l{}_stencil", k.base, k.width, k.height, layer);
+        let _ = std::fs::write(dir.join(format!("{name}.png")), super::texdump::png(k.width, k.height, &px));
     }
 
     /// Frame trace with `SOTC_DUMP_AFTER=<ps addrs>`: dumps the color targets of
@@ -7660,6 +7698,9 @@ pub static TRACE_REQUEST: std::sync::atomic::AtomicU64 = std::sync::atomic::Atom
 /// are skipped.
 pub static DUMP_AFTER: Mutex<Option<(Vec<u64>, u32, u32)>> = Mutex::new(None);
 pub static SKIP_PS: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+/// Debugging (control command `nostencil`): pixel shaders whose draws run
+/// without their stencil test (to see what a stencil-masked pass would do).
+pub static NOSTENCIL_PS: Mutex<Vec<u64>> = Mutex::new(Vec::new());
 
 /// "0x1a2b,3c4d" -> addresses.
 pub fn parse_hex_list(v: &str) -> Vec<u64> {
