@@ -214,6 +214,9 @@ const ZC_MIN_BYTES: u64 = 16 << 20;
 /// overlaps (render-target reload, HTILE/CMASK checks); larger bindings are
 /// sparse scatter destinations.
 const SURFACE_WRITE_MAX: u64 = 64 << 20;
+/// Pending GPU writes spanning at least this many 4 KiB pages are tracked as
+/// ranges, smaller ones per page (`note_pending_gpu_write`).
+const PENDING_PAGE_RUN: u64 = 64;
 
 /// Number of batches that can be in flight (each with its own command
 /// buffer, fence, descriptor pool and ring segment).
@@ -705,8 +708,9 @@ fn completion_thread() {
         let mut wb_bytes = 0;
         {
             // (Write-backs of mirror-resident data are forgotten by the write
-            // watch together with their copy: see `mem::WRITE_WATCH_LOCK`.)
-            let _ww = (!c.mirror_writes.is_empty() || c.wb_bits.iter().any(|b| b.is_some())).then(|| crate::mem::WRITE_WATCH_LOCK.lock());
+            // watch together with their copy, one page run at a time under
+            // `mem::WRITE_WATCH_LOCK`: holding it for the whole batch kept the
+            // GPU thread's write-watch harvests waiting.)
             for (k, &(addr, off, size)) in c.writebacks.iter().enumerate() {
                 if let Some((bits, words)) = c.wb_bits.get(k).copied().flatten() {
                     // Marked pages only (mirror-resident data: the write watch
@@ -733,9 +737,11 @@ fn completion_thread() {
                         let start = (first * 4096).saturating_sub(head);
                         let end = (page * 4096 - head).min(size);
                         let src = unsafe { std::slice::from_raw_parts(c.ring_ptr.add((off + start) as usize), (end - start) as usize) };
+                        let _ww = crate::mem::WRITE_WATCH_LOCK.lock();
                         resources::copy_to_guest(src, addr + start);
                         let tr = std::time::Instant::now();
                         crate::mem::reset_write_watch(addr + start, end - start);
+                        drop(_ww);
                         WB_RESET_NS.fetch_add(tr.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
                         WB_RESETS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         wb_bytes += end - start;
@@ -747,6 +753,7 @@ fn completion_thread() {
                 wb_bytes += size;
             }
             for &(addr, size) in &c.mirror_writes {
+                let _ww = crate::mem::WRITE_WATCH_LOCK.lock();
                 crate::mem::reset_write_watch(addr, size);
             }
         }
@@ -1073,6 +1080,10 @@ pub struct Renderer {
     /// Guest pages (4 KiB) with GPU writes that have not completed yet:
     /// page -> sequence number of the batch writing it.
     gpu_pending_pages: FastMap<u64, u64>,
+    /// Pending GPU writes of more than `PENDING_PAGE_RUN` pages as ranges
+    /// (lo, hi, batch seq): one map entry per page cost millions of inserts
+    /// a second for the large buffers shaders write every batch.
+    gpu_pending_ranges: Vec<(u64, u64, u64)>,
     /// Batch with a pending GPU write too large to track by page.
     gpu_pending_all: u64,
     /// Shader preparations that had to wait for GPU writes to the memory
@@ -1302,6 +1313,7 @@ pub fn init() -> Result<(), String> {
             stale_max: 0,
             stale_aged: 0,
             gpu_pending_pages: FastMap::default(),
+            gpu_pending_ranges: Vec::new(),
             gpu_pending_all: 0,
             prepare_syncs: 0,
             scatters: 0,
@@ -2211,9 +2223,31 @@ impl Renderer {
             self.gpu_pending_all = seq;
             return;
         }
-        for p in (base >> 12)..=((base + len.max(1) - 1) >> 12) {
-            self.gpu_pending_pages.insert(p, seq);
+        let (first, last) = (base >> 12, (base + len.max(1) - 1) >> 12);
+        if last - first < PENDING_PAGE_RUN {
+            for p in first..=last {
+                self.gpu_pending_pages.insert(p, seq);
+            }
+            return;
         }
+        let hi = base + len.max(1);
+        match self.gpu_pending_ranges.iter_mut().find(|r| r.0 == base && r.1 == hi) {
+            Some(r) => r.2 = seq,
+            None => {
+                if self.gpu_pending_ranges.len() >= 1024 {
+                    let done = *DONE.lock();
+                    self.gpu_pending_ranges.retain(|r| r.2 > done);
+                }
+                self.gpu_pending_ranges.push((base, hi, seq));
+            }
+        }
+    }
+
+    /// The batch whose GPU writes to guest address `a` are still pending
+    /// (0: none).
+    fn pending_write_seq(&self, a: u64) -> u64 {
+        let page = self.gpu_pending_pages.get(&(a >> 12)).copied().unwrap_or(0);
+        self.gpu_pending_ranges.iter().filter(|r| r.0 <= a && a < r.1).fold(page, |m, r| m.max(r.2))
     }
 
     /// Before record-time reads of guest memory by shader preparation
@@ -2226,11 +2260,11 @@ impl Renderer {
         }
         let done = *DONE.lock();
         let mut need = if self.gpu_pending_all > done { self.gpu_pending_all } else { 0 };
+        self.gpu_pending_ranges.retain(|r| r.2 > done);
         for &a in reads {
-            if let Some(&s) = self.gpu_pending_pages.get(&(a >> 12)) {
-                if s > done {
-                    need = need.max(s);
-                }
+            let s = self.pending_write_seq(a);
+            if s > done {
+                need = need.max(s);
             }
         }
         if self.gpu_pending_pages.len() > 1 << 16 {
@@ -2246,7 +2280,7 @@ impl Renderer {
             let mut g = GUARD_SITES.lock();
             let m = g.get_or_insert_with(HashMap::new);
             for &a in reads {
-                if !self.gpu_pending_pages.get(&(a >> 12)).is_some_and(|&s| s > done) && self.gpu_pending_all <= done {
+                if self.pending_write_seq(a) <= done && self.gpu_pending_all <= done {
                     continue;
                 }
                 let w = self.writebacks.iter().rev().find(|w| w.base <= a && a < w.base + w.size).map(|w| (w.base, w.size, w.mirror, "this batch"));
