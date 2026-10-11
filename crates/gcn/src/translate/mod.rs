@@ -378,6 +378,9 @@ pub(crate) struct T<'a> {
     /// lane-exchange scratch (64 lane slots, an any flag, a first-lane slot)
     /// and the LDS accesses (reads, writes, atomics) since the last barrier.
     pub wave: bool,
+    /// Wave mode with fewer than 64 invocations: padded to a full wave, the
+    /// extra lanes starting inactive (as the hardware launches them).
+    pub wave_pad: bool,
     pub wave_scratch: Option<Word>,
     pub lds_since: [bool; 3],
     /// Per-invocation LDS stand-in of graphics stages (`mem::lane_lds_index`).
@@ -872,19 +875,32 @@ fn pervertex_attrs(code: &[Inst], spec: &Spec) -> BTreeSet<u32> {
 }
 
 /// Whether the program runs in wave mode (see `Spec::wave_mode`): a compute
-/// workgroup of at most one wave whose lanes share data.
+/// workgroup of at most one wave whose lanes share data. Programs that walk
+/// lane masks (s_ff1 over a v_cmp ballot, s_bcnt, v_mbcnt, ...) stay per-lane:
+/// masks hold only each invocation's own bit, and a workgroup-uniform loop
+/// over such a mask ran with garbage items until the GPU timed out
+/// (cs 0x105fd07700, run 20261011-105139).
 fn wave_mode_needed(code: &[Inst], spec: &Spec) -> bool {
     let [x, y, z] = spec.cs_local_size;
-    spec.wave_mode
-        && spec.stage == Stage::Compute
-        && spec.tess.role == TessRole::None
-        && x.max(1) * y.max(1) * z.max(1) <= 64
-        && code.iter().any(|i| {
-            (i.enc == Enc::Ds && !i.ds_gds()) || {
-                let n = i.name();
-                n == "v_readlane_b32" || n == "v_readfirstlane_b32"
-            }
-        })
+    if !(spec.wave_mode && spec.stage == Stage::Compute && spec.tess.role == TessRole::None && x.max(1) * y.max(1) * z.max(1) <= 64) {
+        return false;
+    }
+    let mut shares = false;
+    for i in code {
+        if i.enc == Enc::Ds && !i.ds_gds() {
+            shares = true;
+            continue;
+        }
+        // (v_readlane / v_readfirstlane alone do not select wave mode: five
+        // shaders that only scalarized a value with v_readfirstlane were
+        // followed by a lost device in run 20261011-110038; per-lane they
+        // worked. In wave mode they still go through the scratch.)
+        let n = i.name();
+        if ["s_ff0", "s_ff1", "s_flbit", "s_bcnt", "s_bitset", "v_mbcnt", "s_quadmask", "s_wqm"].iter().any(|p| n.starts_with(p)) {
+            return false;
+        }
+    }
+    shares
 }
 
 pub fn translate(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
@@ -981,6 +997,7 @@ pub fn translate(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
         lds_len: 0,
         local_index: None,
         wave: wave_mode_needed(code, spec),
+        wave_pad: wave_mode_needed(code, spec) && spec.cs_local_size.iter().map(|&d| d.max(1)).product::<u32>() < 64,
         wave_scratch: None,
         lds_since: [true; 3],
         lane_lds: None,
@@ -1008,6 +1025,9 @@ pub fn translate(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
         sb_struct: None,
         dbg_vars: Vec::new(),
     };
+    if tr.wave {
+        tr.warn("wave mode (one-wave workgroup sharing data between lanes)".into());
+    }
     if spec.barycentric && spec.stage == Stage::Fragment && (!tr.pervertex.is_empty() || spec.ps_input_addr & 0x77 != 0) {
         tr.b.capability(Capability::FragmentBarycentricKHR);
         tr.b.extension("SPV_KHR_fragment_shader_barycentric");
@@ -1211,7 +1231,11 @@ pub fn translate(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
         }
         Stage::Compute => {
             let l = spec.cs_local_size;
-            tr.b.execution_mode(func, ExecutionMode::LocalSize, [l[0].max(1), l[1].max(1), l[2].max(1)]);
+            if tr.wave_pad {
+                tr.b.execution_mode(func, ExecutionMode::LocalSize, [64, 1, 1]);
+            } else {
+                tr.b.execution_mode(func, ExecutionMode::LocalSize, [l[0].max(1), l[1].max(1), l[2].max(1)]);
+            }
         }
         Stage::Vertex if spec.tess.role == TessRole::Ds => {
             // VGT_TF_PARAM: domain, partitioning, output topology.
@@ -1270,7 +1294,7 @@ fn zero_lds(tr: &mut T, var: Word) -> R<()> {
     }
     let u = tr.t.u32;
     let [x, y, z] = tr.spec.cs_local_size;
-    let stride = tr.u((x.max(1) * y.max(1) * z.max(1)).max(1));
+    let stride = tr.u(if tr.wave_pad { 64 } else { (x.max(1) * y.max(1) * z.max(1)).max(1) });
     let n = tr.u(tr.lds_len);
     let zero = tr.u(0);
     tr.b.store(var, idx, None, []).map_err(|x| format!("{x:?}"))?;
@@ -1355,8 +1379,20 @@ fn emit_dispatch_loop(tr: &mut T, code: &[Inst], starts: &BTreeSet<u32>) -> R<()
                     _ => None,
                 };
                 // Wave mode: the wave branches as a whole -- on "any lane"
-                // for the nonzero conditions, "no lane" for the zero ones.
+                // for the nonzero conditions, "no lane" for the zero ones;
+                // each invocation adds its own lane bit of VCC / EXEC (bit 0
+                // here), not the other bits of its copy of the mask.
                 let cond = match cond {
+                    Some(_) if tr.wave && (6..=9).contains(&ins.op) => {
+                        let src = if ins.op <= 7 { crate::OP_VCC_LO } else { crate::OP_EXEC_LO };
+                        let lo = tr.sreg(src as u32)?;
+                        let one = tr.u(1);
+                        let bit = e(tr.b.bitwise_and(tr.t.u32, None, lo, one))?;
+                        let z = tr.u(0);
+                        let mine = e(tr.b.i_not_equal(tr.t.bool_, None, bit, z))?;
+                        let a = tr.wave_any(mine)?;
+                        Some(if ins.op == 6 || ins.op == 8 { e(tr.b.logical_not(tr.t.bool_, None, a))? } else { a })
+                    }
                     Some(c) if tr.wave => {
                         if matches!(ins.op, 4 | 6 | 8) {
                             let nc = e(tr.b.logical_not(tr.t.bool_, None, c))?;

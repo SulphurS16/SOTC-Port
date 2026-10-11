@@ -92,9 +92,28 @@ pub fn stage_inputs(tr: &mut T) -> R<()> {
             let lidx = tr.input(tr.t.u32, Some(BuiltIn::LocalInvocationIndex), None);
             let l = e(tr.b.load(tr.t.v3u, None, lid, None, []))?;
             let tid_cnt = (tr.spec.cs_rsrc2 >> 11) & 3;
-            for k in 0..=tid_cnt.min(2) {
-                let c = e(tr.b.composite_extract(tr.t.u32, None, l, [k]))?;
-                tr.set_vreg_raw(k, c)?;
+            if tr.wave_pad {
+                // Padded to 64 invocations (`T::wave_pad`): thread ids from
+                // the index in the original shape; lanes past it inactive.
+                let u = tr.t.u32;
+                let [x, y, z] = tr.spec.cs_local_size.map(|d| d.max(1));
+                let i = e(tr.b.load(u, None, lidx, None, []))?;
+                let (kx, ky, kxy, kn) = (tr.u(x), tr.u(y), tr.u(x * y), tr.u(x * y * z));
+                let tx = e(tr.b.u_mod(u, None, i, kx))?;
+                let iy = e(tr.b.u_div(u, None, i, kx))?;
+                let ty = e(tr.b.u_mod(u, None, iy, ky))?;
+                let tz = e(tr.b.u_div(u, None, i, kxy))?;
+                for (k, c) in [tx, ty, tz].into_iter().enumerate().take(tid_cnt.min(2) as usize + 1) {
+                    tr.set_vreg_raw(k as u32, c)?;
+                }
+                let live = e(tr.b.u_less_than(tr.t.bool_, None, i, kn))?;
+                let ex = tr.bool_to_u(live)?;
+                tr.set_sreg(crate::OP_EXEC_LO as u32, ex)?;
+            } else {
+                for k in 0..=tid_cnt.min(2) {
+                    let c = e(tr.b.composite_extract(tr.t.u32, None, l, [k]))?;
+                    tr.set_vreg_raw(k, c)?;
+                }
             }
             let w = e(tr.b.load(tr.t.v3u, None, wid, None, []))?;
             let mut s = tr.spec.user_sgprs as u32;
