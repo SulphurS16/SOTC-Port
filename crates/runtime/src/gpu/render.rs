@@ -7290,12 +7290,24 @@ impl Renderer {
             let slices: Vec<u32> = if k.ty3d { [0, 1, 4, 16, 32, k.layers - 1].into_iter().filter(|&z| z < k.layers).collect() } else { (0..k.layers.min(6)).collect() };
             for layer in slices {
                 self.dump_image(&dir, k, layer, "");
+                // Mip chains (e.g. depth pyramids): every level too.
+                if !k.ty3d && !k.depth {
+                    for level in 1..k.levels {
+                        self.dump_image_level(&dir, k, layer, level, "");
+                    }
+                }
             }
         }
     }
 
     /// Debug: writes one layer of an image as PNG (and logs value ranges).
     fn dump_image(&mut self, dir: &std::path::Path, k: ImageKey, layer: u32, prefix: &str) {
+        self.dump_image_level(dir, k, layer, 0, prefix)
+    }
+
+    /// `dump_image` of mip `level` (names and log lines get `_m<level>` /
+    /// "level <level>" beyond level 0).
+    fn dump_image_level(&mut self, dir: &std::path::Path, k: ImageKey, layer: u32, level: u32, prefix: &str) {
         // Depth targets: the depth aspect as floats (D16 as 16-bit unorm).
         let (texel, aspect, view_fmt) = match k.format {
             vk::Format::D32_SFLOAT | vk::Format::D32_SFLOAT_S8_UINT => (4, vk::ImageAspectFlags::DEPTH, vk::Format::R32_SFLOAT),
@@ -7305,7 +7317,8 @@ impl Renderer {
                 _ => return,
             },
         };
-        let size = (k.width * k.height * texel) as u64;
+        let (w, h) = ((k.width >> level).max(1), (k.height >> level).max(1));
+        let size = (w * h * texel) as u64;
         self.flush();
         self.begin();
         global_barrier(self.cmd);
@@ -7314,25 +7327,26 @@ impl Renderer {
             buffer_offset: off,
             buffer_row_length: 0,
             buffer_image_height: 0,
-            image_subresource: vk::ImageSubresourceLayers { aspect_mask: aspect, mip_level: 0, base_array_layer: if k.ty3d { 0 } else { layer }, layer_count: 1 },
+            image_subresource: vk::ImageSubresourceLayers { aspect_mask: aspect, mip_level: level, base_array_layer: if k.ty3d { 0 } else { layer }, layer_count: 1 },
             image_offset: vk::Offset3D { x: 0, y: 0, z: if k.ty3d { layer as i32 } else { 0 } },
-            image_extent: vk::Extent3D { width: k.width, height: k.height, depth: 1 },
+            image_extent: vk::Extent3D { width: w, height: h, depth: 1 },
         };
         unsafe { ctx().device.cmd_copy_image_to_buffer(self.cmd, self.images[&k].image, vk::ImageLayout::GENERAL, self.ring.buffer, &[region]) };
         self.flush();
         let raw = unsafe { std::slice::from_raw_parts(self.ring.ptr.add(off as usize), size as usize) }.to_vec();
-        let (rgba, stats) = to_viewable(view_fmt, &raw, k.width, k.height);
-        crate::info!("dump {prefix}{:#x} {}x{} layer {} {:?}: {}", k.base, k.width, k.height, layer, k.format, stats);
-        let name = format!("{prefix}img_{:x}_{}x{}_l{}_{:?}", k.base, k.width, k.height, layer, k.format);
+        let (rgba, stats) = to_viewable(view_fmt, &raw, w, h);
+        let (lv, mv) = if level > 0 { (format!(" level {level}"), format!("_m{level}")) } else { (String::new(), String::new()) };
+        crate::info!("dump {prefix}{:#x} {}x{} layer {}{lv} {:?}: {}", k.base, k.width, k.height, layer, k.format, stats);
+        let name = format!("{prefix}img_{:x}_{}x{}_l{}{mv}_{:?}", k.base, k.width, k.height, layer, k.format);
         if let Some(px) = rgba {
-            let _ = std::fs::write(dir.join(format!("{name}.png")), super::texdump::png(k.width, k.height, &px));
+            let _ = std::fs::write(dir.join(format!("{name}.png")), super::texdump::png(w, h, &px));
         }
         // SOTC_DUMP_RAW=1 or the `dumpraw` control: the texels too
         // (tightly packed rows).
         if dump_raw() {
             let _ = std::fs::write(dir.join(format!("{name}.bin")), &raw);
         }
-        if k.format == vk::Format::D32_SFLOAT_S8_UINT {
+        if k.format == vk::Format::D32_SFLOAT_S8_UINT && level == 0 {
             self.dump_stencil(dir, k, layer, prefix);
         }
     }
