@@ -382,6 +382,9 @@ pub(crate) struct T<'a> {
     /// extra lanes starting inactive (as the hardware launches them).
     pub wave_pad: bool,
     pub wave_scratch: Option<Word>,
+    /// Wave-mode call counters (function variables, see `wave_slots`).
+    pub wave_seq: Option<Word>,
+    pub wave_lane_seq: Option<Word>,
     pub lds_since: [bool; 3],
     /// Per-invocation LDS stand-in of graphics stages (`mem::lane_lds_index`).
     pub lane_lds: Option<Word>,
@@ -664,16 +667,85 @@ impl<'a> T<'a> {
         e(self.b.access_chain(p, None, var, [i]))
     }
 
+    /// Wave scratch layout (u32 slots): two 64-lane exchange buffers, then
+    /// three any() flags and three first-lane slots, used in rotation so
+    /// that every exchange needs a single barrier: a slot is reset (by every
+    /// invocation, before the barrier) one call ahead of its use and was last
+    /// read two calls -- two barriers -- earlier.
+    const SCRATCH_FLAGS: u32 = 128;
+    const SCRATCH_FIRST: u32 = 131;
+    pub const SCRATCH_DWORDS: u32 = 134;
+
+    /// Advances a wave-mode call counter (`wave_seq` modulo 3 for the flag
+    /// slots, `wave_lane_seq` modulo 2 for the lane buffers); returns its value.
+    fn wave_counter(&mut self, var: Word, modulo: u32) -> R<Word> {
+        let u = self.t.u32;
+        let v = e(self.b.load(u, None, var, None, []))?;
+        let one = self.u(1);
+        let n = e(self.b.i_add(u, None, v, one))?;
+        let m = self.u(modulo);
+        let wrap = e(self.b.i_equal(self.t.bool_, None, n, m))?;
+        let zero = self.u(0);
+        let n = e(self.b.select(u, None, wrap, zero, n))?;
+        self.b.store(var, n, None, []).map_err(|x| format!("{x:?}"))?;
+        Ok(v)
+    }
+
+    /// The flag and first-lane slots of this call; resets the next call's.
+    fn wave_slots(&mut self) -> R<(Word, Word)> {
+        let u = self.t.u32;
+        let seq = self.wave_seq.ok_or("wave counter missing")?;
+        let p = self.wave_counter(seq, 3)?;
+        let two = self.u(2);
+        let last = e(self.b.i_equal(self.t.bool_, None, p, two))?;
+        let one = self.u(1);
+        let p1 = e(self.b.i_add(u, None, p, one))?;
+        let zero = self.u(0);
+        let np = e(self.b.select(u, None, last, zero, p1))?;
+        let (kf, kq) = (self.u(Self::SCRATCH_FLAGS), self.u(Self::SCRATCH_FIRST));
+        let nf = e(self.b.i_add(u, None, kf, np))?;
+        let nq = e(self.b.i_add(u, None, kq, np))?;
+        let nf = self.scratch_ptr(nf)?;
+        let nq = self.scratch_ptr(nq)?;
+        let k64 = self.u(64);
+        self.b.store(nf, zero, None, []).map_err(|x| format!("{x:?}"))?;
+        self.b.store(nq, k64, None, []).map_err(|x| format!("{x:?}"))?;
+        let f = e(self.b.i_add(u, None, kf, p))?;
+        let q = e(self.b.i_add(u, None, kq, p))?;
+        Ok((self.scratch_ptr(f)?, self.scratch_ptr(q)?))
+    }
+
+    /// This call's lane buffer base (0 or 64).
+    fn wave_lane_base(&mut self) -> R<Word> {
+        let u = self.t.u32;
+        let seq = self.wave_lane_seq.ok_or("wave counter missing")?;
+        let b = self.wave_counter(seq, 2)?;
+        let k6 = self.u(6);
+        e(self.b.shift_left_logical(u, None, b, k6))
+    }
+
+    /// Wave mode, at entry: the counters and the first slots, then a barrier.
+    pub fn wave_init(&mut self) -> R<()> {
+        let zero = self.u(0);
+        for v in [self.wave_seq, self.wave_lane_seq].into_iter().flatten() {
+            self.b.store(v, zero, None, []).map_err(|x| format!("{x:?}"))?;
+        }
+        let kf = self.u(Self::SCRATCH_FLAGS);
+        let kq = self.u(Self::SCRATCH_FIRST);
+        let f = self.scratch_ptr(kf)?;
+        let q = self.scratch_ptr(kq)?;
+        let k64 = self.u(64);
+        self.b.store(f, zero, None, []).map_err(|x| format!("{x:?}"))?;
+        self.b.store(q, k64, None, []).map_err(|x| format!("{x:?}"))?;
+        self.wg_barrier()
+    }
+
     /// Wave mode: whether `c` holds in any invocation of the workgroup.
     pub fn wave_any(&mut self, c: Word) -> R<Word> {
         let u = self.t.u32;
-        let k64 = self.u(64);
-        let flag = self.scratch_ptr(k64)?;
+        let (flag, _) = self.wave_slots()?;
         let zero = self.u(0);
         let one = self.u(1);
-        self.wg_barrier()?;
-        self.b.store(flag, zero, None, []).map_err(|x| format!("{x:?}"))?;
-        self.wg_barrier()?;
         let v = e(self.b.select(u, None, c, one, zero))?;
         let scope = self.u(spirv::Scope::Workgroup as u32);
         let relaxed = self.u(0);
@@ -687,12 +759,14 @@ impl<'a> T<'a> {
     pub fn wave_read_lane(&mut self, v: Word, lane: Word) -> R<Word> {
         let u = self.t.u32;
         let idx = self.local_index.ok_or("local index missing")?;
-        let mine = self.scratch_ptr(idx)?;
-        self.wg_barrier()?;
+        let base = self.wave_lane_base()?;
+        let i = e(self.b.i_add(u, None, base, idx))?;
+        let mine = self.scratch_ptr(i)?;
         self.b.store(mine, v, None, []).map_err(|x| format!("{x:?}"))?;
         self.wg_barrier()?;
         let k63 = self.u(63);
         let l = e(self.b.bitwise_and(u, None, lane, k63))?;
+        let l = e(self.b.i_add(u, None, base, l))?;
         let p = self.scratch_ptr(l)?;
         e(self.b.load(u, None, p, None, []))
     }
@@ -702,14 +776,12 @@ impl<'a> T<'a> {
         let u = self.t.u32;
         let idx = self.local_index.ok_or("local index missing")?;
         let act = self.active()?;
-        let k64 = self.u(64);
-        let k65 = self.u(65);
-        let first = self.scratch_ptr(k65)?;
-        let mine = self.scratch_ptr(idx)?;
-        self.wg_barrier()?;
-        self.b.store(first, k64, None, []).map_err(|x| format!("{x:?}"))?;
+        let (_, first) = self.wave_slots()?;
+        let base = self.wave_lane_base()?;
+        let i = e(self.b.i_add(u, None, base, idx))?;
+        let mine = self.scratch_ptr(i)?;
         self.b.store(mine, v, None, []).map_err(|x| format!("{x:?}"))?;
-        self.wg_barrier()?;
+        let k64 = self.u(64);
         let cand = e(self.b.select(u, None, act, idx, k64))?;
         let scope = self.u(spirv::Scope::Workgroup as u32);
         let relaxed = self.u(0);
@@ -719,6 +791,7 @@ impl<'a> T<'a> {
         let none = e(self.b.i_equal(self.t.bool_, None, f, k64))?;
         let zero = self.u(0);
         let f = e(self.b.select(u, None, none, zero, f))?;
+        let f = e(self.b.i_add(u, None, base, f))?;
         let p = self.scratch_ptr(f)?;
         e(self.b.load(u, None, p, None, []))
     }
@@ -999,6 +1072,8 @@ pub fn translate(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
         wave: wave_mode_needed(code, spec),
         wave_pad: wave_mode_needed(code, spec) && spec.cs_local_size.iter().map(|&d| d.max(1)).product::<u32>() < 64,
         wave_scratch: None,
+        wave_seq: None,
+        wave_lane_seq: None,
         lds_since: [true; 3],
         lane_lds: None,
         lds_base: None,
@@ -1117,6 +1192,10 @@ pub fn translate(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
     tr.scc = tr.b.variable(tr.t.fn_bool, None, StorageClass::Function, None);
     tr.pc_var = tr.b.variable(tr.t.fn_u32, None, StorageClass::Function, None);
     let lds_i = tr.b.variable(tr.t.fn_u32, None, StorageClass::Function, None);
+    if tr.wave {
+        tr.wave_seq = Some(tr.b.variable(tr.t.fn_u32, None, StorageClass::Function, None));
+        tr.wave_lane_seq = Some(tr.b.variable(tr.t.fn_u32, None, StorageClass::Function, None));
+    }
     for ins in code {
         if let Some((true, vgpr, lane)) = ins.const_lane_op() {
             if !tr.lane_slots.contains_key(&(vgpr as u32, lane)) {
@@ -1145,12 +1224,15 @@ pub fn translate(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
     }
     mem::stage_inputs(&mut tr)?;
     if tr.wave {
-        let n = tr.u(66);
+        let n = tr.u(T::SCRATCH_DWORDS);
         let arr = tr.b.type_array(tr.t.u32, n);
         let pt = tr.b.type_pointer(None, StorageClass::Workgroup, arr);
         tr.wave_scratch = Some(tr.global_var(pt, StorageClass::Workgroup));
     }
     zero_lds(&mut tr, lds_i)?;
+    if tr.wave {
+        tr.wave_init()?;
+    }
     if spec.debug_pos_store && spec.stage == Stage::Vertex && spec.tess.role == TessRole::None {
         let v = tr.sb_var(false);
         let bnd = tr.alloc_binding(BindingKind::DebugOut);
@@ -1265,7 +1347,11 @@ pub fn translate(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
         tr.b.capability(Capability::DenormFlushToZero);
         tr.b.execution_mode(func, ExecutionMode::DenormFlushToZero, [32]);
     }
-    let spirv = tr.b.module().assemble();
+    let mut module = tr.b.module();
+    if spec.stage == Stage::Vertex {
+        no_contraction(&mut module);
+    }
+    let spirv = module.assemble();
     Ok(Output {
         spirv,
         bindings: tr.bindings,
@@ -1279,6 +1365,28 @@ pub fn translate(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
 }
 
 const PC_EXIT: u32 = 0xFFFF_FFFF;
+
+/// Decorates every float multiply, add and subtract NoContraction: GCN
+/// rounds each of v_mul / v_add / v_mad / v_mac (only v_fma fuses), and a
+/// driver fusing them differently in two vertex shaders that compute the
+/// same position gives depths an ULP apart -- the title's G-buffer pass
+/// draws with depth EQUAL against its depth-only pass, so its fragments
+/// (G-buffer, material stencil) were lost and nearly nothing got lit.
+fn no_contraction(m: &mut rspirv::dr::Module) {
+    let mut ids = Vec::new();
+    for f in &m.functions {
+        for b in &f.blocks {
+            for i in &b.instructions {
+                if matches!(i.class.opcode, spirv::Op::FMul | spirv::Op::FAdd | spirv::Op::FSub) {
+                    ids.extend(i.result_id);
+                }
+            }
+        }
+    }
+    for id in ids {
+        m.annotations.push(rspirv::dr::Instruction::new(spirv::Op::Decorate, None, None, vec![Operand::IdRef(id), Operand::Decoration(Decoration::NoContraction)]));
+    }
+}
 
 /// Zeroes a compute shader's workgroup LDS at entry (the invocations share
 /// the dwords; then a workgroup barrier, in the entry block's uniform control

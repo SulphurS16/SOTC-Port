@@ -113,7 +113,9 @@ pub const POS_W_CLIP: usize = 22;
 
 /// Single-wave compute workgroups that share data between lanes run in wave
 /// mode (workgroup-uniform branches, barriers around LDS and lane exchanges;
-/// `SOTC_WAVE_MODE`, 1; 0 = every lane an independent invocation, as before).
+/// `SOTC_WAVE_MODE`, 0 = off: every lane an independent invocation). Off by
+/// default: three runs with it lost the device (20261011-104447, -110038,
+/// -112512) while the same flow without it did not (-114929).
 pub const WAVE_MODE: usize = 23;
 
 const TABLE: [(&str, &str, i64); 24] = [
@@ -140,7 +142,7 @@ const TABLE: [(&str, &str, i64); 24] = [
     ("dyn_loads", "SOTC_DYN_LOADS", 1),
     ("barycentric", "SOTC_BARYCENTRIC", 1),
     ("pos_w_clip", "SOTC_POS_W_CLIP", 1),
-    ("wave_mode", "SOTC_WAVE_MODE", 1),
+    ("wave_mode", "SOTC_WAVE_MODE", 0),
 ];
 const UNSET: i64 = i64::MIN;
 static VALUES: [AtomicI64; TABLE.len()] = [const { AtomicI64::new(UNSET) }; TABLE.len()];

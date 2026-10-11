@@ -1652,6 +1652,8 @@ pub fn export(tr: &mut T, ins: &Inst) -> R<()> {
                 Some(v) => v,
                 None => {
                     let v = tr.output(tr.t.v4f, Some(BuiltIn::Position), None);
+                    // (Same math, same position in every pass: depth EQUAL passes.)
+                    tr.b.decorate(v, Decoration::Invariant, []);
                     tr.out_pos = Some(v);
                     v
                 }
