@@ -313,6 +313,23 @@ fn poll_control(path: &Path, offset: &mut u64) {
                 let name = parts.next().unwrap_or("");
                 tune::set(name, parts.next().unwrap_or(""))
             }
+            "memdump" => {
+                // memdump <hex addr> [bytes]: guest memory as dwords (with
+                // their float values) in the log, up to 4 KiB.
+                let addr = parts.next().and_then(|v| u64::from_str_radix(v.trim_start_matches("0x"), 16).ok()).unwrap_or(0);
+                let len = parts.next().and_then(|v| v.parse::<u64>().ok()).unwrap_or(64).clamp(4, 4096) & !3;
+                if addr == 0 || addr % 4 != 0 || !mem::is_guest(addr, len) {
+                    Err(format!("memdump: {addr:#x}+{len:#x} is not mapped guest memory"))
+                } else {
+                    for row in (0..len).step_by(32) {
+                        let words: Vec<u32> = (row..(row + 32).min(len)).step_by(4).map(|o| unsafe { std::ptr::read_volatile((addr + o) as *const u32) }).collect();
+                        let hex: Vec<String> = words.iter().map(|w| format!("{w:08x}")).collect();
+                        let flt: Vec<String> = words.iter().map(|&w| format!("{:.4}", f32::from_bits(w))).collect();
+                        info!("memdump {:#x}: {} | {}", addr + row, hex.join(" "), flt.join(" "));
+                    }
+                    Ok(())
+                }
+            }
             "dumpafter" => {
                 // dumpafter <ps,...> [max]: in traced frames, dump the targets
                 // of draws with these pixel shaders right after them.
