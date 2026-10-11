@@ -139,6 +139,9 @@ pub struct Spec {
     /// (VK_KHR_fragment_shader_barycentric): the I/J input VGPRs and
     /// per-vertex attribute reads (`v_interp_mov_f32` P10/P20) are exact.
     pub barycentric: bool,
+    /// POS_W_FLOAT input VGPRs hold the clip-space w (1 / FragCoord.w), as
+    /// on the hardware; false gives FragCoord.w itself (the old behaviour).
+    pub pos_w_clip: bool,
     pub mrt: [MrtSpec; 8],
     pub cs_local_size: [u32; 3],
     /// COMPUTE_PGM_RSRC2 (TGID enables, TG size, TIDIG count, LDS size).
@@ -1321,6 +1324,7 @@ mod tests {
             ps_input_addr: 0,
             ps_inputs: Vec::new(),
             barycentric: false,
+            pos_w_clip: true,
             mrt: [MrtSpec::default(); 8],
             cs_local_size: [1, 1, 1],
             cs_rsrc2: 0,

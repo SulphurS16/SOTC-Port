@@ -465,6 +465,13 @@ fn main() {
     hle::kernel::fs::mount("/temp", vec![rt.join("temp0")], true);
     hle::kernel::fs::mount("/download0", vec![rt.join("download0")], true);
     hle::kernel::fs::mount("/data", vec![rt.join("data")], true);
+    // The title opens its own log under /app0/logs (refused on the read-only
+    // package): kept in the run directory.
+    if let Some(d) = run_dir() {
+        let logs = d.join("game-logs");
+        hle::kernel::fs::ensure_dir(&logs);
+        hle::kernel::fs::mount("/app0/logs", vec![logs], true);
+    }
     hle::libs::savedata::init(cfg.data.join("saves"));
 
     // Modules.
