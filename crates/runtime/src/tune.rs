@@ -113,9 +113,11 @@ pub const POS_W_CLIP: usize = 22;
 
 /// Single-wave compute workgroups that share data between lanes run in wave
 /// mode (workgroup-uniform branches, barriers around LDS and lane exchanges;
-/// `SOTC_WAVE_MODE`, 0 = off: every lane an independent invocation). Off by
-/// default: three runs with it lost the device (20261011-104447, -110038,
-/// -112512) while the same flow without it did not (-114929).
+/// `SOTC_WAVE_MODE`, 0 = off: every lane an independent invocation; 1 = only
+/// programs without loops or s_barrier, which cannot stall; 2 = all). Default
+/// 1: with all of them three runs lost the device or stalled the GPU for
+/// 10 s (20261011-104447, -110038, -112512; the stalled frame ran looping
+/// programs in wave mode). The AO pass needs it (all-zero AO otherwise).
 pub const WAVE_MODE: usize = 23;
 
 /// Contended guest mutexes spin this many pause instructions
@@ -164,7 +166,7 @@ const TABLE: [(&str, &str, i64); 29] = [
     ("dyn_loads", "SOTC_DYN_LOADS", 1),
     ("barycentric", "SOTC_BARYCENTRIC", 1),
     ("pos_w_clip", "SOTC_POS_W_CLIP", 1),
-    ("wave_mode", "SOTC_WAVE_MODE", 0),
+    ("wave_mode", "SOTC_WAVE_MODE", 1),
     ("mutex_spins", "SOTC_MUTEX_SPINS", 4000),
     ("mutex_yields", "SOTC_MUTEX_YIELDS", 0),
     ("depth_equal", "SOTC_DEPTH_EQUAL", 0),

@@ -619,8 +619,9 @@ pub fn prepare_tess(sr: &StageRegs, mut tess: TessSpec) -> Result<Prepared, Stri
         ps_inputs: Vec::new(),
         barycentric: sr.stage == Stage::Fragment && super::vk::ctx().barycentric && crate::tune::get(crate::tune::BARYCENTRIC) != 0,
         pos_w_clip: sr.stage == Stage::Fragment && crate::tune::get(crate::tune::POS_W_CLIP) != 0,
-        wave_mode: sr.stage == Stage::Compute && crate::tune::get(crate::tune::WAVE_MODE) != 0,
+        wave_mode: if sr.stage == Stage::Compute { crate::tune::get(crate::tune::WAVE_MODE).clamp(0, 2) as u8 } else { 0 },
         wave_ballot: false,
+        subgroup_size: super::vk::ctx().subgroup_size,
         mrt: [MrtSpec::default(); 8],
         cs_local_size: [1, 1, 1],
         cs_rsrc2: 0,
@@ -664,10 +665,11 @@ pub fn prepare_tess(sr: &StageRegs, mut tess: TessSpec) -> Result<Prepared, Stri
             _ => {
                 spec.cs_local_size = [r.sh(0x2E07) & 0xFFFF, r.sh(0x2E08) & 0xFFFF, r.sh(0x2E09) & 0xFFFF];
                 spec.cs_rsrc2 = rsrc2;
-                // Workgroups within one subgroup of the host GPU (32 lanes on
-                // NVIDIA): compare masks read as data are real ballots.
+                // Workgroups of one wave: compare masks read as data are real
+                // ballots (subgroup ballots within one subgroup of the host
+                // GPU -- 32 lanes on NVIDIA --, workgroup ballots beyond).
                 let n: u32 = spec.cs_local_size.iter().map(|&d| d.max(1)).product();
-                spec.wave_ballot = n <= super::vk::ctx().subgroup_size && crate::tune::get(crate::tune::WAVE_BALLOT) != 0;
+                spec.wave_ballot = n <= 64 && crate::tune::get(crate::tune::WAVE_BALLOT) != 0;
             }
         },
         Stage::Vertex => {

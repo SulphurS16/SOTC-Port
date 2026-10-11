@@ -719,11 +719,18 @@ fn write_mask(tr: &mut T, sdst: u16, c: Word) -> R<()> {
     // Ballot mode: the wave's mask too (every lane of the workgroup runs
     // this compare; inactive ones contribute 0, as on the hardware).
     if let Some(&var) = tr.ballot_vars.get(&(sdst as u32)) {
-        tr.b.capability(rspirv::spirv::Capability::GroupNonUniformBallot);
-        let sg = tr.u(rspirv::spirv::Scope::Subgroup as u32);
-        let v4 = tr.b.type_vector(tr.t.u32, 4);
-        let bal = e(tr.b.group_non_uniform_ballot(v4, None, sg, c))?;
-        let lo = e(tr.b.composite_extract(tr.t.u32, None, bal, [0]))?;
+        let lo = if tr.ballot_wg {
+            let (lo, hi) = tr.wave_ballot(c)?;
+            let hv = tr.ballot_hi_vars[&(sdst as u32)];
+            tr.b.store(hv, hi, None, []).map_err(|x| format!("{x:?}"))?;
+            lo
+        } else {
+            tr.b.capability(rspirv::spirv::Capability::GroupNonUniformBallot);
+            let sg = tr.u(rspirv::spirv::Scope::Subgroup as u32);
+            let v4 = tr.b.type_vector(tr.t.u32, 4);
+            let bal = e(tr.b.group_non_uniform_ballot(v4, None, sg, c))?;
+            e(tr.b.composite_extract(tr.t.u32, None, bal, [0]))?
+        };
         tr.b.store(var, lo, None, []).map_err(|x| format!("{x:?}"))?;
         tr.ballot_valid.insert(sdst as u32);
     }
@@ -731,7 +738,8 @@ fn write_mask(tr: &mut T, sdst: u16, c: Word) -> R<()> {
 }
 
 /// Ballot mode: the wave mask a read of SGPR `s` as data sees (low half: the
-/// stored ballot; high half: 0, the workgroup has at most 32 lanes), when a
+/// stored ballot; high half: the stored high word of a workgroup ballot, 0
+/// for a subgroup ballot -- the workgroup has at most 32 lanes), when a
 /// compare's ballot is current for it.
 fn ballot_read(tr: &mut T, s: u16) -> R<Option<Word>> {
     let s = s as u32;
@@ -740,7 +748,10 @@ fn ballot_read(tr: &mut T, s: u16) -> R<Option<Word>> {
         return Ok(Some(e(tr.b.load(tr.t.u32, None, var, None, []))?));
     }
     if s > 0 && tr.ballot_valid.contains(&(s - 1)) && tr.ballot_regs.contains(&(s - 1)) {
-        return Ok(Some(tr.u(0)));
+        return Ok(Some(match tr.ballot_hi_vars.get(&(s - 1)) {
+            Some(&hv) => e(tr.b.load(tr.t.u32, None, hv, None, []))?,
+            None => tr.u(0),
+        }));
     }
     Ok(None)
 }
@@ -1078,7 +1089,11 @@ pub fn vector(tr: &mut T, ins: &Inst) -> R<()> {
             uout(tr, &v, r)?;
         }
         0x122 => {
-            let a = usrc(tr, ins, &v, 0)?;
+            // v_bcnt_u32_b32 (a compare's mask read as data: its wave ballot)
+            let a = match ballot_read(tr, v.src[0])? {
+                Some(w) => w,
+                None => usrc(tr, ins, &v, 0)?,
+            };
             let b = usrc(tr, ins, &v, 1)?;
             let c = e(tr.b.bit_count(u, None, a))?;
             let r = e(tr.b.i_add(u, None, c, b))?;
@@ -1088,13 +1103,19 @@ pub fn vector(tr: &mut T, ins: &Inst) -> R<()> {
             // v_mbcnt_lo/hi_u32_b32: popcount(mask & lanes_below) + src1.
             // Lane masks (EXEC/VCC copies) hold only this lane's bit: in a
             // wave of one no active lane is below, so they count 0. Other
-            // masks (-1 for the lane id) use the hardware lane index.
-            let m = usrc(tr, ins, &v, 0)?;
-            let b = usrc(tr, ins, &v, 1)?;
-            let one = tr.u(1);
-            let lane_mask = e(tr.b.u_less_than_equal(tr.t.bool_, None, m, one))?;
-            let zero = tr.u(0);
-            let m = e(tr.b.select(u, None, lane_mask, zero, m))?;
+            // masks (-1 for the lane id) and wave ballots of compares use the
+            // hardware lane index.
+            let (m, b) = match ballot_read(tr, v.src[0])? {
+                Some(m) => (m, usrc(tr, ins, &v, 1)?),
+                None => {
+                    let m = usrc(tr, ins, &v, 0)?;
+                    let b = usrc(tr, ins, &v, 1)?;
+                    let one = tr.u(1);
+                    let lane_mask = e(tr.b.u_less_than_equal(tr.t.bool_, None, m, one))?;
+                    let zero = tr.u(0);
+                    (e(tr.b.select(u, None, lane_mask, zero, m))?, b)
+                }
+            };
             let (lo, hi) = lane_masks(tr)?;
             let lm = if v.op == 0x123 { lo } else { hi };
             let x = e(tr.b.bitwise_and(u, None, m, lm))?;
