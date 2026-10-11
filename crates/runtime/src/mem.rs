@@ -32,6 +32,27 @@ pub fn is_guest(addr: u64, len: u64) -> bool {
     let Some(end) = addr.checked_add(len) else { return false };
     (addr >= GUEST_BASE && end <= GUEST_END) || (addr >= LOW_BASE && end <= LOW_END)
 }
+/// Whether [addr, addr+len) is committed, readable host memory (guest memory
+/// or not: guest thread stacks are host allocations). For pointers inside
+/// structures the title passes, before following them.
+pub fn readable(addr: u64, len: u64) -> bool {
+    let Some(end) = addr.checked_add(len) else { return false };
+    if addr < 0x10000 {
+        return false;
+    }
+    let mut a = addr;
+    while a < end.max(addr + 1) {
+        let mut mbi: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        if unsafe { VirtualQuery(a as *const _, &mut mbi, std::mem::size_of::<MEMORY_BASIC_INFORMATION>()) } == 0 {
+            return false;
+        }
+        if mbi.State != MEM_COMMIT || mbi.Protect == 0 || mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD) != 0 {
+            return false;
+        }
+        a = mbi.BaseAddress as u64 + mbi.RegionSize as u64;
+    }
+    true
+}
 pub const PAGE: u64 = 0x4000; // PS4 page size
 pub const DMEM_SIZE: u64 = 5056 << 20; // direct memory available to the title
 

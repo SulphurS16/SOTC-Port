@@ -170,10 +170,12 @@ unsafe fn mount_dir(user: i32, title: *const u8, dir: *const u8, blocks: u64, mo
     mounts[slot] = Some(path.clone());
     let mp = format!("/savedata{slot}");
     crate::hle::kernel::fs::mount(&mp, vec![path], mode & MOUNT_RDONLY == 0);
+    // SceSaveDataMountResult {mountPoint[16], requiredBlocks, -, mountStatus, ...}:
+    // requiredBlocks stays 0 -- a non-zero value means "this many blocks are
+    // missing" (the title then shows NOSPACE_CONTINUABLE and never saves).
     unsafe {
         std::ptr::write_bytes(result, 0, 64);
         crate::hle::write_cstr(result, 16, &mp);
-        *(result.add(16) as *mut u64) = blocks;
         *(result.add(28) as *mut u32) = if created { 1 } else { 0 };
     }
     crate::info!("sceSaveDataMount '{name}' mode {mode:#x} blocks {blocks} -> {mp}{}", if created { " (created)" } else { "" });

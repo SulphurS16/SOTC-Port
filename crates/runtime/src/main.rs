@@ -83,6 +83,25 @@ fn default_root() -> PathBuf {
     dir
 }
 
+/// With the game window open, hides the console window Windows created for
+/// this process when it was started detached with its output redirected (the
+/// run scripts): that window stays empty. A console shared with a terminal
+/// (or showing the output) is left alone.
+fn hide_own_console() {
+    use windows_sys::Win32::Storage::FileSystem::{FILE_TYPE_CHAR, GetFileType};
+    use windows_sys::Win32::System::Console::{GetConsoleProcessList, GetConsoleWindow, GetStdHandle, STD_OUTPUT_HANDLE};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{SW_HIDE, ShowWindow};
+    unsafe {
+        let mut pids = [0u32; 4];
+        let own = GetConsoleProcessList(pids.as_mut_ptr(), pids.len() as u32) == 1;
+        let redirected = GetFileType(GetStdHandle(STD_OUTPUT_HANDLE)) != FILE_TYPE_CHAR;
+        let hwnd = GetConsoleWindow();
+        if own && redirected && !hwnd.is_null() {
+            ShowWindow(hwnd, SW_HIDE);
+        }
+    }
+}
+
 fn parse_args() -> Config {
     let mut root = default_root();
     let mut game: Option<PathBuf> = None;
@@ -268,6 +287,19 @@ fn poll_control(path: &Path, offset: &mut u64) {
                 pacing::mark(parts.next().unwrap_or("?"));
                 Ok(())
             }
+            "audiodump" => {
+                // `audiodump [seconds]`: every open AudioOut port's stereo stream
+                // for that long (default 20 s) into <run>/audio-<flip>/portN.f32.
+                let secs = parts.next().and_then(|v| v.parse::<u32>().ok()).unwrap_or(20).min(600);
+                match run_dir() {
+                    Some(d) => {
+                        let dir = d.join(format!("audio-{flip}"));
+                        audio::start_dump(&dir, secs as usize * audio::RATE as usize);
+                        Ok(())
+                    }
+                    None => Err("no run directory".to_string()),
+                }
+            }
             "threads" => {
                 thread::dump_threads("control");
                 Ok(())
@@ -442,8 +474,9 @@ fn main() {
     // The renderer runs whether or not frames reach a window: headless runs (and a
     // window that could not be shown) render offscreen; screenshots still work.
     if !cfg.headless {
-        if let Err(e) = gpu::vk::present::init("Shadow of the Colossus (sotc)") {
-            warn!("no presentation window ({e}): rendering offscreen");
+        match gpu::vk::present::init("Shadow of the Colossus (sotc)") {
+            Ok(()) => hide_own_console(),
+            Err(e) => warn!("no presentation window ({e}): rendering offscreen"),
         }
     }
     if let Err(e) = gpu::vk::init().and_then(|_| {

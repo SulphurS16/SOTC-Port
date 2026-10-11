@@ -24,6 +24,8 @@ struct Port {
     /// Per-channel gain (sceAudioOutSetVolume, 32768 = 0 dB).
     volume: [f32; 8],
     dump: Option<std::fs::File>,
+    /// Frames still to dump (`start_dump`); unlimited for SOTC_AUDIO_DUMP.
+    dump_left: usize,
 }
 
 struct Mixer {
@@ -51,11 +53,25 @@ pub fn open_port(idx: usize) {
     if m.ports.len() <= idx {
         m.ports.resize_with(idx + 1, || None);
     }
-    m.ports[idx] = Some(Port { fifo: VecDeque::new(), volume: [1.0; 8], dump });
+    m.ports[idx] = Some(Port { fifo: VecDeque::new(), volume: [1.0; 8], dump, dump_left: usize::MAX });
     if !m.started && enabled() {
         m.started = true;
         std::thread::Builder::new().name("audio-out".into()).spawn(device_thread).ok();
     }
+}
+
+/// Dumps every open port's next `frames` stereo frames to `<dir>/port<N>.f32`
+/// (interleaved little-endian float32, 48 kHz).
+pub fn start_dump(dir: &std::path::Path, frames: usize) {
+    let _ = std::fs::create_dir_all(dir);
+    let mut m = MIXER.lock();
+    for (i, p) in m.ports.iter_mut().enumerate() {
+        if let Some(p) = p {
+            p.dump = std::fs::File::create(dir.join(format!("port{}.f32", i + 1))).ok();
+            p.dump_left = frames;
+        }
+    }
+    crate::info!("audio: dumping {} s of every port to {}", frames / RATE as usize, dir.display());
 }
 
 pub fn close_port(idx: usize) {
@@ -113,8 +129,13 @@ pub unsafe fn output(idx: usize, data: *const u8, frames: usize, channels: usize
     }
     if let Some(Some(port)) = m.ports.get_mut(idx) {
         if let Some(f) = &mut port.dump {
-            let bytes: Vec<u8> = block.iter().flat_map(|s| s.iter().flat_map(|v| v.to_le_bytes())).collect();
+            let n = block.len().min(port.dump_left);
+            let bytes: Vec<u8> = block[..n].iter().flat_map(|s| s.iter().flat_map(|v| v.to_le_bytes())).collect();
             let _ = f.write_all(&bytes);
+            port.dump_left -= n;
+            if port.dump_left == 0 {
+                port.dump = None;
+            }
         }
     }
     if !m.playing {
