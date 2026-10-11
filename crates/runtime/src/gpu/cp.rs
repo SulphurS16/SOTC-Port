@@ -983,14 +983,23 @@ impl CommandProcessor {
                 if self.trace {
                     crate::debug!("{}: push marker '{}'", self.name, s);
                 }
+                if super::render::trace_frame() {
+                    crate::info!("FRAME {} marker push '{}' (depth {})", self.name, s, self.markers.len() + 1);
+                }
                 self.markers.push(s);
             }
             pm4::marker::POP => {
+                if super::render::trace_frame() {
+                    crate::info!("FRAME {} marker pop '{}'", self.name, self.markers.last().map_or("", |s| s.as_str()));
+                }
                 self.markers.pop();
             }
             pm4::marker::SET => {
                 if self.trace {
                     crate::debug!("{}: marker '{}'", self.name, pm4::decode_string(&body[1..]));
+                }
+                if super::render::trace_frame() {
+                    crate::info!("FRAME {} marker '{}'", self.name, pm4::decode_string(&body[1..]));
                 }
             }
             pm4::marker::WAIT_FLIP => {
