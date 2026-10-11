@@ -67,8 +67,8 @@ pub struct GMutex {
     cv: Condvar,
 }
 
-/// Spins (pause instructions) before a contended lock parks.
-const MUTEX_SPINS: u32 = 4000;
+// (Spins and host-thread yields before a contended lock parks: tune
+// `mutex_spins` / `mutex_yields`.)
 
 #[repr(C)]
 struct MutexAttr {
@@ -97,12 +97,20 @@ impl GMutex {
 
     /// Acquires for `me` (not already the owner); false on timeout.
     fn acquire(&self, me: u64, deadline: Option<Instant>) -> bool {
+        let spins = crate::tune::get(crate::tune::MUTEX_SPINS).clamp(0, 1 << 20);
+        let yields = crate::tune::get(crate::tune::MUTEX_YIELDS).clamp(0, 1 << 16);
         loop {
-            for _ in 0..MUTEX_SPINS {
+            for _ in 0..spins {
                 if self.owner.load(Ordering::Relaxed) == 0 && self.try_take(me) {
                     return true;
                 }
                 std::hint::spin_loop();
+            }
+            for _ in 0..yields {
+                if self.owner.load(Ordering::Relaxed) == 0 && self.try_take(me) {
+                    return true;
+                }
+                std::thread::yield_now();
             }
             // Park until the owner releases (its unlock sees the waiter
             // count, or this check sees the release: both are SeqCst).
