@@ -35,13 +35,15 @@ const PARAM_PORT_DELAY: u32 = 4;
 const PARAM_PATCH: u32 = 5;
 const PARAM_EVENT: u32 = 6;
 const PARAM_CALLBACK: u32 = 7;
-// Sampler voice parameter ids.
-const SAMPLER_SETUP: u32 = 0x1000_0001;
-const SAMPLER_ADD_BLOCKS: u32 = 0x1000_0002;
-const SAMPLER_REPLACE_ADDRESS: u32 = 0x1000_0003;
-const SAMPLER_FRAME_OFFSET: u32 = 0x1000_0004;
-const SAMPLER_EXIT_LOOP: u32 = 0x1000_0005;
-const SAMPLER_PITCH: u32 = 0x1000_0006;
+// Sampler voice parameter ids (as the title sends them: setup 0x10000000
+// carries the waveform format, 0x10000001 the blocks, 0x10000005 the pitch,
+// 0x10000006 the envelope, 0x1000000a the filter).
+const SAMPLER_SETUP: u32 = 0x1000_0000;
+const SAMPLER_ADD_BLOCKS: u32 = 0x1000_0001;
+const SAMPLER_REPLACE_ADDRESS: u32 = 0x1000_0002;
+const SAMPLER_FRAME_OFFSET: u32 = 0x1000_0003;
+const SAMPLER_EXIT_LOOP: u32 = 0x1000_0004;
+const SAMPLER_PITCH: u32 = 0x1000_0005;
 
 // Voice events.
 const EVENT_PLAY: u32 = 0;
@@ -212,13 +214,19 @@ unsafe fn control(s: &mut State, vh: u64, mut p: *const u8) -> i32 {
                 // {data*, flags, numBlocks, aBlock*} with blocks {offset, size, repeats, skip, samples, -, userData}
                 v.data = unsafe { *(p.add(8) as *const u64) };
                 let count = u32_at(20).min(64);
-                let blocks = unsafe { *(p.add(24) as *const u64) } as *const u32;
-                for i in 0..count as usize {
-                    if blocks.is_null() {
-                        break;
+                let blocks = unsafe { *(p.add(24) as *const u64) };
+                // (SceNgs2WaveformBlock: offset, size, repeats, skip, samples,
+                // reserved, userData: 32 bytes each.)
+                if blocks != 0 && crate::mem::is_guest(blocks, count as u64 * 32) {
+                    for i in 0..count as usize {
+                        let b = (blocks as *const u32).wrapping_add(i * 8);
+                        v.blocks.push(Block { samples: unsafe { *b.add(4) } as u64, repeats: unsafe { *b.add(2) } });
                     }
-                    let b = unsafe { blocks.add(i * 8) };
-                    v.blocks.push(Block { samples: unsafe { *b.add(4) } as u64, repeats: unsafe { *b.add(2) } });
+                } else if blocks != 0 {
+                    static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+                    if N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 4 {
+                        crate::warn!("NGS2: waveform blocks at {blocks:#x} outside guest memory");
+                    }
                 }
             }
             SAMPLER_PITCH => v.pitch = f32::from_bits(u32_at(8)),

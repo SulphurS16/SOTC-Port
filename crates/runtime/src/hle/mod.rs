@@ -33,8 +33,10 @@ macro_rules! sysv {
                 #[allow(non_snake_case, unused_variables, unused_unsafe, clippy::missing_safety_doc)]
                 pub unsafe extern "sysv64" fn body( $( $arg : $ty ),* ) $( -> $ret )? {
                     static NAME: &str = stringify!($name);
-                    if $crate::log::TRACE_HLE.load(std::sync::atomic::Ordering::Relaxed) {
-                        $crate::hle::trace_call(stringify!($name), &[ $( $crate::hle::ArgFmt::fmt_arg(&$arg) ),* ]);
+                    static SELECTED: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+                    let selected = $crate::hle::trace_selected_cached(&SELECTED, NAME);
+                    if selected || $crate::log::TRACE_HLE.load(std::sync::atomic::Ordering::Relaxed) {
+                        $crate::hle::trace_call(stringify!($name), &[ $( $crate::hle::ArgFmt::fmt_arg(&$arg) ),* ], selected);
                     }
                     let slow = $crate::hle::SLOW_NS.load(std::sync::atomic::Ordering::Relaxed);
                     let t0 = (slow != 0).then(std::time::Instant::now);
@@ -44,6 +46,9 @@ macro_rules! sysv {
                     $crate::thread::hle_exit(prev);
                     if let Some(t0) = t0 {
                         $crate::hle::note_slow(stringify!($name), t0, slow);
+                    }
+                    if selected {
+                        $crate::hle::trace_ret(NAME, &r);
                     }
                     r
                 }
@@ -130,6 +135,11 @@ impl ArgFmt for f64 {
         self.to_string()
     }
 }
+impl ArgFmt for () {
+    fn fmt_arg(&self) -> String {
+        "()".into()
+    }
+}
 impl<T> ArgFmt for *const T {
     fn fmt_arg(&self) -> String {
         format!("{:p}", *self)
@@ -162,8 +172,41 @@ pub fn note_slow(name: &str, t0: std::time::Instant, slow: u64) {
     crate::info!("slow HLE call: {name} took {:.1} ms", ns as f64 / 1e6);
 }
 
-pub fn trace_call(name: &str, args: &[String]) {
-    crate::log::write(crate::log::Level::Debug, format_args!("hle {}({})", name, args.join(", ")));
+/// Logs an HLE call (`selected`: by SOTC_TRACE_HLE, at info level).
+pub fn trace_call(name: &str, args: &[String], selected: bool) {
+    let level = if selected { crate::log::Level::Info } else { crate::log::Level::Debug };
+    crate::log::write(level, format_args!("hle {}({})", name, args.join(", ")));
+}
+
+/// `SOTC_TRACE_HLE=<prefix>[,<prefix>...]`: calls of HLE functions whose names
+/// start with one of the prefixes are logged with their arguments and result,
+/// at any log level (e.g. `sceSaveData` for the save flow).
+pub fn trace_selected(name: &str) -> bool {
+    static PREFIXES: OnceLock<Vec<String>> = OnceLock::new();
+    let p = PREFIXES.get_or_init(|| {
+        std::env::var("SOTC_TRACE_HLE")
+            .map(|v| v.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect())
+            .unwrap_or_default()
+    });
+    !p.is_empty() && p.iter().any(|x| name.starts_with(x.as_str()))
+}
+
+/// `trace_selected` with the answer cached in a per-function byte (0 = not
+/// asked yet, 1 = no, 2 = yes).
+#[inline]
+pub fn trace_selected_cached(cache: &std::sync::atomic::AtomicU8, name: &str) -> bool {
+    match cache.load(Ordering::Relaxed) {
+        0 => {
+            let v = trace_selected(name);
+            cache.store(if v { 2 } else { 1 }, Ordering::Relaxed);
+            v
+        }
+        v => v == 2,
+    }
+}
+
+pub fn trace_ret<T: ArgFmt>(name: &str, r: &T) {
+    crate::log::write(crate::log::Level::Info, format_args!("hle {} -> {}", name, r.fmt_arg()));
 }
 
 #[derive(Clone, Debug)]
@@ -389,6 +432,9 @@ pub unsafe fn write_cstr(dst: *mut u8, cap: usize, s: &str) {
 static STUB_SEEN: parking_lot::Mutex<Option<std::collections::HashSet<&'static str>>> = parking_lot::Mutex::new(None);
 
 pub fn stub_log(name: &'static str, ret: i64) {
+    if trace_selected(name) {
+        crate::info!("hle {name}() -> {ret:#x} (fixed)");
+    }
     let mut g = STUB_SEEN.lock();
     let set = g.get_or_insert_with(Default::default);
     if set.insert(name) {

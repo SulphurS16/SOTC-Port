@@ -63,18 +63,6 @@ sysv! {
         crate::info!("sceMsgDialogGetResult -> OK/YES (auto-answered: no dialog UI)");
         0
     }
-    fn sceSaveDataDialogClose() -> i32 { 0 }
-    fn sceSaveDataDialogGetStatus() -> u32 { DIALOG_FINISHED }
-    fn sceSaveDataDialogIsReadyToDisplay() -> i32 { 1 }
-    fn sceSaveDataDialogProgressBarSetValue(target: u32, rate: u32) -> i32 { 0 }
-    /// {mode u32, result u32, buttonId u32, -, dirName*, param*, userData*, reserved}
-    fn sceSaveDataDialogGetResult(result: *mut u8) -> i32 {
-        if result.is_null() { return ERR_ARG_NULL; }
-        *(result.add(4) as *mut u32) = 0; // OK
-        *(result.add(8) as *mut u32) = 1; // OK / YES
-        crate::info!("sceSaveDataDialogGetResult -> OK/YES (auto-answered: no dialog UI)");
-        0
-    }
     fn sceErrorDialogInitialize() -> i32 {
         ERROR_DIALOG.store(DIALOG_INITIALIZED, Ordering::Relaxed);
         0
@@ -235,10 +223,6 @@ pub fn register(r: &mut Registry) {
     r.func_nid("libSceDiscMap", "fJgP+wqifno", "sceDiscMap_fJgP+wqifno", sceDiscMap_fJgP as *const () as usize as u64);
     reg!(r, "libSceCommonDialog", [sceCommonDialogIsUsed]);
     reg!(r, "libSceMsgDialog", [sceMsgDialogClose, sceMsgDialogGetResult]);
-    reg!(r, "libSceSaveDataDialog", [
-        sceSaveDataDialogClose, sceSaveDataDialogGetStatus, sceSaveDataDialogIsReadyToDisplay,
-        sceSaveDataDialogProgressBarSetValue, sceSaveDataDialogGetResult,
-    ]);
     reg!(r, "libSceErrorDialog", [
         sceErrorDialogInitialize, sceErrorDialogTerminate, sceErrorDialogOpen, sceErrorDialogUpdateStatus,
         sceErrorDialogClose,

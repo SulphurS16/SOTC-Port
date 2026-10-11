@@ -11,6 +11,7 @@ pub mod ngs2;
 pub mod ime_dialog;
 pub mod online;
 pub mod rtc;
+pub mod save_dialog;
 pub mod savedata;
 pub mod sysmodule;
 pub mod videoout;
@@ -26,6 +27,7 @@ pub fn register(r: &mut Registry) {
     ajm::register(r);
     rtc::register(r);
     savedata::register(r);
+    save_dialog::register(r);
     avplayer::register(r);
     gnm::register(r);
     videoout::register(r);
