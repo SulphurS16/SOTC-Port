@@ -88,6 +88,27 @@ pub fn report_device_lost() {
         if !query {
             crate::error!("device lost (SOTC_GPU_DIAG=1 for the driver's fault report and checkpoints)");
         }
+        if let Some(cp) = &c.checkpoints {
+            let q = *c.queue.lock();
+            let n = cp.get_queue_checkpoint_data_len(q);
+            let mut data = vec![vk::CheckpointDataNV::default(); n];
+            cp.get_queue_checkpoint_data(q, &mut data);
+            let notes = DIAG_NOTES.lock();
+            let mut last = 0;
+            for d in &data {
+                let seq = d.p_checkpoint_marker as usize as u64;
+                let text = notes.iter().find(|(s, _)| *s == seq).map(|(_, t)| t.as_str()).unwrap_or("?");
+                crate::error!("last checkpoint at {:?}: #{seq} {text}", d.stage);
+                last = last.max(seq);
+            }
+            // (A checkpoint follows its command: the hang is in a command recorded after it.)
+            for (s, t) in notes.iter().filter(|(s, _)| *s > last).take(8) {
+                crate::error!("  recorded after it: #{s} {t}");
+            }
+        }
+        // (Checkpoints first, logged and flushed: the fault query below
+        // may crash the driver, see above.)
+        crate::log::try_flush();
         if let Some(df) = c.device_fault.as_ref().filter(|_| query) {
             let mut counts = vk::DeviceFaultCountsEXT::default();
             let r = (df.fp().get_device_fault_info_ext)(c.device.handle(), &mut counts, std::ptr::null_mut());
@@ -109,24 +130,6 @@ pub fn report_device_lost() {
                 crate::error!("{s}");
             } else {
                 crate::error!("device fault report unavailable: {r:?}");
-            }
-        }
-        if let Some(cp) = &c.checkpoints {
-            let q = *c.queue.lock();
-            let n = cp.get_queue_checkpoint_data_len(q);
-            let mut data = vec![vk::CheckpointDataNV::default(); n];
-            cp.get_queue_checkpoint_data(q, &mut data);
-            let notes = DIAG_NOTES.lock();
-            let mut last = 0;
-            for d in &data {
-                let seq = d.p_checkpoint_marker as usize as u64;
-                let text = notes.iter().find(|(s, _)| *s == seq).map(|(_, t)| t.as_str()).unwrap_or("?");
-                crate::error!("last checkpoint at {:?}: #{seq} {text}", d.stage);
-                last = last.max(seq);
-            }
-            // (A checkpoint follows its command: the hang is in a command recorded after it.)
-            for (s, t) in notes.iter().filter(|(s, _)| *s > last).take(8) {
-                crate::error!("  recorded after it: #{s} {t}");
             }
         }
         // Nothing is drawn without the device: the window froze until the

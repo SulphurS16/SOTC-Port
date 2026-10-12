@@ -6097,6 +6097,10 @@ impl Renderer {
             cs = shaders::prepare(&StageRegs { stage: Stage::Compute, regs: &cp.regs })?;
         }
         self.cur_shader = cs.addr;
+        if SKIP_CS.lock().contains(&cs.addr) {
+            self.skipped += 1;
+            return Ok(true);
+        }
         // GPU-read indirect arguments: not for kernels whose handling needs
         // the group counts here (scatter ranges, utility operations) or
         // dispatches from a start group, nor while CPU-performed writes of
@@ -8146,6 +8150,9 @@ pub static TRACE_REQUEST: std::sync::atomic::AtomicU64 = std::sync::atomic::Atom
 /// are skipped.
 pub static DUMP_AFTER: Mutex<Option<(Vec<u64>, u32, u32)>> = Mutex::new(None);
 pub static SKIP_PS: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+/// Debugging (control command `skipcs`): compute shaders whose dispatches
+/// are skipped.
+pub static SKIP_CS: Mutex<Vec<u64>> = Mutex::new(Vec::new());
 /// Debugging (control command `nostencil`): pixel shaders whose draws run
 /// without their stencil test (to see what a stencil-masked pass would do).
 pub static NOSTENCIL_PS: Mutex<Vec<u64>> = Mutex::new(Vec::new());

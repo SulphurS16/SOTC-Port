@@ -453,6 +453,11 @@ fn poll_control(path: &Path, offset: &mut u64) {
                 *gpu::render::SKIP_PS.lock() = gpu::render::parse_hex_list(parts.next().unwrap_or(""));
                 Ok(())
             }
+            "skipcs" => {
+                // skipcs <cs,...>: skip dispatches of these compute shaders ("skipcs -" clears).
+                *gpu::render::SKIP_CS.lock() = gpu::render::parse_hex_list(parts.next().unwrap_or(""));
+                Ok(())
+            }
             "dumpraw" => {
                 // dumpraw <0|1>: image dumps also write raw texels (.bin).
                 let on = parts.next().is_none_or(|v| v != "0");

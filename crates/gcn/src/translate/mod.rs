@@ -198,6 +198,9 @@ pub struct Spec {
     /// Registers as one Function variable each instead of register-file
     /// arrays (see `T::sregs`).
     pub reg_vars: bool,
+    /// `v_mbcnt_*` of an all-ones mask (the lane index) does not keep a
+    /// program out of wave mode (see `wave_mode_needed`).
+    pub wave_mbcnt: bool,
 }
 
 /// Clip/cull distances of a vertex shader's extra position exports
@@ -1073,7 +1076,15 @@ fn wave_mode_needed(code: &[Inst], spec: &Spec) -> bool {
         // followed by a lost device in run 20261011-110038; per-lane they
         // worked. In wave mode they still go through the scratch.)
         let n = i.name();
-        if ["s_ff0", "s_ff1", "s_flbit", "s_bcnt", "s_bitset", "v_mbcnt", "s_quadmask", "s_wqm"].iter().any(|p| n.starts_with(p)) {
+        // v_mbcnt of an all-ones mask (inline -1 or literal) is the lane
+        // index, the same in both modes (`lane_masks`). The temporal
+        // resolve (cs 0x105fca2900 in run 20261012-060312: 8x8 groups, a
+        // 10x10 tile in LDS, the last 36 pixels written by lanes 0-35 in a
+        // second step, no barrier) uses it for per-lane scratch slots; kept
+        // per-lane for that, lanes 43-63 read their own pixel before it was
+        // written (dark dashes in the last 21 pixels of tiles).
+        let lane_id = spec.wave_mbcnt && n.starts_with("v_mbcnt") && (i.src(0) == 193 || (i.src(0) == 255 && i.lit == Some(u32::MAX)));
+        if !lane_id && ["s_ff0", "s_ff1", "s_flbit", "s_bcnt", "s_bitset", "v_mbcnt", "s_quadmask", "s_wqm"].iter().any(|p| n.starts_with(p)) {
             return false;
         }
     }
@@ -1932,6 +1943,7 @@ mod tests {
             debug_capture: Vec::new(),
             debug_invert: Vec::new(),
             reg_vars: true,
+            wave_mbcnt: true,
         }
     }
 
@@ -1960,6 +1972,18 @@ mod tests {
         let out = translate(&code, &plan, &vertex_spec(0x3)).unwrap();
         assert!(!builtins(&out.spirv).contains(&BuiltIn::ClipDistance));
         assert_eq!(out.pos_ignored, 0b10);
+    }
+
+    #[test]
+    fn lane_index_mbcnt_keeps_wave_mode() {
+        // v_mbcnt_lo_u32_b32 v1, <mask>, v0; ds_write_b32 v1, v0; s_endpgm
+        let prog = |mask: u32| crate::decode_program(&[(35 << 25) | (1 << 17) | mask, 0xD834_0000, 0x0000_0001, 0xBF81_0000]).unwrap();
+        let spec = |wave_mbcnt: bool| Spec { stage: Stage::Compute, cs_local_size: [64, 1, 1], wave_mode: 1, wave_mbcnt, ..vertex_spec(0) };
+        // All-ones mask (inline -1): the lane index.
+        assert!(wave_mode_needed(&prog(193), &spec(true)));
+        assert!(!wave_mode_needed(&prog(193), &spec(false)));
+        // A lane mask in s0 read as data stays per-lane.
+        assert!(!wave_mode_needed(&prog(0), &spec(true)));
     }
 
     #[test]

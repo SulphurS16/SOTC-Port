@@ -10,6 +10,8 @@
 //! SOTC_SAMPLE_LINES=<name part>[,...] adds, for each such function, its
 //! samples by source line (self time, and time in callees at the line of the
 //! call; lines of inlined code are the inlined function's).
+//! SOTC_SAMPLE_AFTER=<frame>: sampling starts at that frame (three of the four
+//! runs that lost the device on 2026-10-12 sampled GPU threads in the intro).
 //! Spikes: the last seconds of samples are kept; `spike(t0, t1, label)`
 //! (the GPU thread calls it for submissions over SOTC_SAMPLE_SPIKE_MS, default
 //! 25) logs the functions sampled in that window alone.
@@ -88,6 +90,11 @@ fn module_range() -> (u64, u64) {
 }
 
 fn run(h: HANDLE, name: String) {
+    if let Some(after) = std::env::var("SOTC_SAMPLE_AFTER").ok().and_then(|v| v.trim().parse::<u64>().ok()) {
+        while crate::gpu::FRAMES.load(std::sync::atomic::Ordering::Relaxed) < after {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+    }
     crate::info!("sampler: profiling thread '{name}'");
     let (lo, hi) = module_range();
     let mut leaf: HashMap<u64, u64> = HashMap::new();

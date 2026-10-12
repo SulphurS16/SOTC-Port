@@ -197,7 +197,12 @@ pub const VC_MIN_WRITE: usize = 38;
 /// through the upload ring).
 pub const VC_PRESSURE: usize = 39;
 
-const TABLE: [(&str, &str, i64); 40] = [
+/// Compute programs whose only lane-mask instruction is `v_mbcnt` of an
+/// all-ones mask (the lane index) may run in wave mode (`SOTC_WAVE_MBCNT`,
+/// 1; 0: they stay per-lane, as before -- the temporal resolve's LDS race).
+pub const WAVE_MBCNT: usize = 40;
+
+const TABLE: [(&str, &str, i64); 41] = [
     ("inbatch", "SOTC_INBATCH_WAITS", 1),
     ("batch_max", "SOTC_BATCH_MAX", 128),
     ("batch_idle", "SOTC_BATCH_IDLE", 64),
@@ -238,6 +243,7 @@ const TABLE: [(&str, &str, i64); 40] = [
     ("vc_min_read", "SOTC_VC_MIN_READ", 65536),
     ("vc_min_write", "SOTC_VC_MIN_WRITE", 65536),
     ("vc_pressure", "SOTC_VC_PRESSURE", 1),
+    ("wave_mbcnt", "SOTC_WAVE_MBCNT", 1),
 ];
 const UNSET: i64 = i64::MIN;
 static VALUES: [AtomicI64; TABLE.len()] = [const { AtomicI64::new(UNSET) }; TABLE.len()];
