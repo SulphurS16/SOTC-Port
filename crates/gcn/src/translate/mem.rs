@@ -116,6 +116,7 @@ pub fn stage_inputs(tr: &mut T) -> R<()> {
                 }
             }
             let w = e(tr.b.load(tr.t.v3u, None, wid, None, []))?;
+            tr.wg_id = Some(w);
             let mut s = tr.spec.user_sgprs as u32;
             for k in 0..3 {
                 if tr.spec.cs_rsrc2 & (1 << (7 + k)) != 0 {

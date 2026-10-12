@@ -405,6 +405,11 @@ pub(crate) struct T<'a> {
     /// workgroup (for zeroing it at entry, `zero_lds`).
     pub lds_len: u32,
     pub local_index: Option<Word>,
+    /// Compute: the WorkgroupId vector (loaded at entry).
+    pub wg_id: Option<Word>,
+    /// Compute captures: the flat workgroup index and the local invocation
+    /// index stored ahead of the captured registers (`store_cs_captures`).
+    pub dbg_header: Option<(Word, Word)>,
     /// Wave mode (`Spec::wave_mode`, decided by `wave_mode_needed`): the
     /// lane-exchange scratch (64 lane slots, an any flag, a first-lane slot)
     /// and the LDS accesses (reads, writes, atomics) since the last barrier.
@@ -1240,6 +1245,8 @@ pub fn translate(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
         lds: None,
         lds_len: 0,
         local_index: None,
+        wg_id: None,
+        dbg_header: None,
         wave: wave_mode_needed(code, spec),
         wave_pad: wave_mode_needed(code, spec) && spec.cs_local_size.iter().map(|&d| d.max(1)).product::<u32>() < 64,
         wave_scratch: None,
@@ -1451,6 +1458,35 @@ pub fn translate(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
         let glsl = tr.glsl;
         let idx = e(tr.b.ext_inst(tr.t.u32, None, glsl, spirv::GlslStd450Op::UMin as u32, [Operand::IdRef(vid), Operand::IdRef(max)]))?;
         tr.dbg_out = Some((v, idx));
+    }
+    // Compute with captures (`Spec::debug_capture`): DebugOut gets, per
+    // invocation (flat global index), its workgroup and local index and the
+    // captured registers, stored at exit (`store_cs_captures`).
+    if !spec.debug_capture.is_empty() && spec.stage == Stage::Compute && spec.tess.role == TessRole::None {
+        if let (Some(w), Some(li)) = (tr.wg_id, tr.local_index) {
+            let v = tr.sb_var(false);
+            let bnd = tr.alloc_binding(BindingKind::DebugOut);
+            tr.decorate_binding(v, bnd);
+            let nwg = tr.input(tr.t.v3u, Some(BuiltIn::NumWorkgroups), None);
+            let n = e(tr.b.load(tr.t.v3u, None, nwg, None, []))?;
+            let u = tr.t.u32;
+            let c = |tr: &mut T, x: Word, k: u32| e(tr.b.composite_extract(u, None, x, [k]));
+            let (wx, wy, wz) = (c(&mut tr, w, 0)?, c(&mut tr, w, 1)?, c(&mut tr, w, 2)?);
+            let (nx, ny) = (c(&mut tr, n, 0)?, c(&mut tr, n, 1)?);
+            let zy = e(tr.b.i_mul(u, None, wz, ny))?;
+            let zy = e(tr.b.i_add(u, None, zy, wy))?;
+            let flat = e(tr.b.i_mul(u, None, zy, nx))?;
+            let flat = e(tr.b.i_add(u, None, flat, wx))?;
+            let local = if tr.wave_pad { 64 } else { spec.cs_local_size.iter().map(|&d| d.max(1)).product::<u32>() };
+            let kl = tr.u(local);
+            let gi = e(tr.b.i_mul(u, None, flat, kl))?;
+            let gi = e(tr.b.i_add(u, None, gi, li))?;
+            let max = tr.u(DEBUG_OUT_VERTICES - 1);
+            let glsl = tr.glsl;
+            let idx = e(tr.b.ext_inst(u, None, glsl, spirv::GlslStd450Op::UMin as u32, [Operand::IdRef(gi), Operand::IdRef(max)]))?;
+            tr.dbg_out = Some((v, idx));
+            tr.dbg_header = Some((flat, li));
+        }
     }
     if spec.stage == Stage::Vertex {
         let exported = code.iter().filter(|i| i.enc == Enc::Exp).fold(0u64, |m, i| m | 1 << i.exp_target().min(63));
@@ -1748,7 +1784,33 @@ fn emit_dispatch_loop(tr: &mut T, code: &[Inst], starts: &BTreeSet<u32>) -> R<()
     let done = e(tr.b.i_equal(tr.t.bool_, None, pc2, ex))?;
     tr.b.branch_conditional(done, exit, header, []).map_err(|x| format!("{x:?}"))?;
     e(tr.b.begin_block(Some(exit)))?;
+    store_cs_captures(tr)?;
     tr.b.ret().map_err(|x| format!("{x:?}"))?;
+    Ok(())
+}
+
+/// Compute captures: this invocation's DebugOut entry -- its flat workgroup
+/// index, local index and up to four captures of three registers each.
+fn store_cs_captures(tr: &mut T) -> R<()> {
+    let (Some((buf, idx)), Some((flat, li))) = (tr.dbg_out, tr.dbg_header) else { return Ok(()) };
+    let u = tr.t.u32;
+    let stride = tr.u(DEBUG_OUT_STRIDE);
+    let base = e(tr.b.i_mul(u, None, idx, stride))?;
+    let zero = tr.u(0);
+    let mut vals = vec![flat, li];
+    for c in 0..tr.spec.debug_capture.len().min(4) {
+        for k in 0..3 {
+            let var = tr.dbg_vars[c * 3 + k];
+            vals.push(e(tr.b.load(u, None, var, None, []))?);
+        }
+    }
+    let ptr_ty = tr.b.type_pointer(None, StorageClass::StorageBuffer, u);
+    for (k, bits) in vals.into_iter().enumerate() {
+        let off = tr.u(k as u32);
+        let at = e(tr.b.i_add(u, None, base, off))?;
+        let ptr = e(tr.b.access_chain(ptr_ty, None, buf, [zero, at]))?;
+        tr.b.store(ptr, bits, None, []).map_err(|x| format!("{x:?}"))?;
+    }
     Ok(())
 }
 
@@ -1761,7 +1823,7 @@ fn translate_inst(tr: &mut T, ins: &Inst) -> R<()> {
             let on = tr.active()?;
             for k in 0..3 {
                 let mut x = tr.vreg(v + k)?;
-                if int {
+                if int && tr.spec.stage == Stage::Fragment {
                     // Scaled by 1/255: on UNORM8 targets the stored byte equals the integer.
                     let f = e(tr.b.convert_u_to_f(tr.t.f32, None, x))?;
                     let k = tr.f(1.0 / 255.0);

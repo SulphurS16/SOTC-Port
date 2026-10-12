@@ -5877,8 +5877,34 @@ impl Renderer {
         }
         if trace_frame() {
             self.trace_timing("dispatch");
+            if cs.translated.out.bindings.iter().any(|b| b.kind == BindingKind::DebugOut) {
+                self.dump_cs_captures(cs.addr, x, y, z);
+            }
         }
         Ok(true)
+    }
+
+    /// After a traced dispatch of a compute shader with `psdebug` captures:
+    /// its DebugOut entries (per invocation 16 dwords: flat workgroup index,
+    /// local index, three registers per capture) to
+    /// `<run>/csdebug/<seq>_cs<addr>_<x>x<y>x<z>.bin`; the entries are reset.
+    fn dump_cs_captures(&mut self, addr: u64, x: u32, y: u32, z: u32) {
+        let Some((_, ptr)) = self.debug_out else { return };
+        let groups = x as u64 * y.max(1) as u64 * z.max(1) as u64;
+        // (Up to 64 invocations per group: the shader indexes by its own size.)
+        let n = (groups * 64).min(gcn::translate::DEBUG_OUT_VERTICES as u64) as usize;
+        let bytes = n * gcn::translate::DEBUG_OUT_STRIDE as usize * 4;
+        let data = unsafe { std::slice::from_raw_parts(ptr, bytes) }.to_vec();
+        static SEQ: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let name = format!("{seq:05}_cs{addr:x}_{x}x{y}x{z}.bin");
+        if let Some(dir) = super::shader_dump::DIR.get().and_then(|d| d.parent()).map(|d| d.join("csdebug")) {
+            let _ = std::fs::create_dir_all(&dir);
+            let _ = std::fs::write(dir.join(&name), &data);
+        }
+        let written = data.chunks_exact(gcn::translate::DEBUG_OUT_STRIDE as usize * 4).filter(|e| e[..4] != [0xFF; 4]).count();
+        crate::info!("FRAME csdebug cs {addr:#x} {x}x{y}x{z}: {written} invocations captured -> csdebug/{name}");
+        unsafe { std::ptr::write_bytes(ptr, 0xFF, bytes) };
     }
 
     /// GPU buffer writes to [base, base+size) overlapping the guest surface
