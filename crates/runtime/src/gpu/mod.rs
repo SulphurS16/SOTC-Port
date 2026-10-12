@@ -531,7 +531,9 @@ fn gfx_thread() {
                 crate::info!("GPU mip-chain/BC texture path: {}", mips.join(", "));
                 crate::info!("texture validations: {} unwritten, {} hashed ({} MiB hashed in total)", r.writes.clean, r.writes.dirty, r.hashed_bytes >> 20);
                 if let Some((mib, n, copied, hits)) = r.vcache_stats() {
-                    crate::info!("VRAM mirrors: {mib} MiB in {n} windows; {copied} MiB copied in; {hits} bindings served");
+                    let (big, valid, gran) = r.vcache_usage();
+                    let big: Vec<String> = big.iter().map(|(lo, m, v)| format!("{lo:#x} {m} MiB ({v} current)")).collect();
+                    crate::info!("VRAM mirrors: {mib} MiB in {n} windows ({valid} MiB of current pages; in 64 KiB / 1 / 2 / 4 MiB granules {} / {} / {} / {} MiB); {copied} MiB copied in; {hits} bindings served; windows of 64+ MiB: {}", gran[0], gran[1], gran[2], gran[3], big.join(", "));
                 }
                 crate::info!("{}", r.vram_report());
                 crate::info!("EVENT_WRITE types: {}", cp::event_type_counts());

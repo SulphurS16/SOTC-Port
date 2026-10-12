@@ -44,6 +44,13 @@ pub struct Ctx {
     pub device_fault: Option<ash::ext::device_fault::Device>,
     /// VK_NV_device_diagnostic_checkpoints (SOTC_GPU_DIAG=1).
     pub checkpoints: Option<ash::nv::device_diagnostic_checkpoints::Device>,
+    /// sparseBinding + sparseResidencyBuffer on the queue (SOTC_SPARSE=0
+    /// disables): VRAM mirror windows bind memory where they are used.
+    pub sparse: bool,
+    /// Timeline semaphore signalled by sparse bindings (`bind_sparse`); the
+    /// renderer's next submission waits for the last value.
+    pub sparse_sem: vk::Semaphore,
+    pub sparse_value: std::sync::atomic::AtomicU64,
 }
 
 static CTX: OnceLock<Ctx> = OnceLock::new();
@@ -256,6 +263,8 @@ pub fn init() -> Result<(), String> {
             dexts.push(ash::ext::conditional_rendering::NAME.as_ptr());
         }
         let have = instance.get_physical_device_features(pdev);
+        let qflags = instance.get_physical_device_queue_family_properties(pdev)[qf as usize].queue_flags;
+        let sparse = have.sparse_binding != 0 && have.sparse_residency_buffer != 0 && qflags.contains(vk::QueueFlags::SPARSE_BINDING) && std::env::var("SOTC_SPARSE").map_or(true, |v| v != "0");
         let denorm_flush32 = {
             let mut fc = vk::PhysicalDeviceFloatControlsProperties::default();
             let mut p2 = vk::PhysicalDeviceProperties2::default().push_next(&mut fc);
@@ -302,6 +311,8 @@ pub fn init() -> Result<(), String> {
             .fragment_stores_and_atomics(true)
             .multi_draw_indirect(true)
             .sample_rate_shading(true)
+            .sparse_binding(sparse)
+            .sparse_residency_buffer(sparse)
             // Non-constant texel offsets (GCN sample/gather offsets come from registers).
             .shader_image_gather_extended(have.shader_image_gather_extended != 0);
         let mut f12 = vk::PhysicalDeviceVulkan12Features::default()
@@ -370,7 +381,15 @@ pub fn init() -> Result<(), String> {
         );
         let queue = device.get_device_queue(qf, 0);
         let mem_props = instance.get_physical_device_memory_properties(pdev);
+        let sparse_sem = {
+            let mut ti = vk::SemaphoreTypeCreateInfo::default().semaphore_type(vk::SemaphoreType::TIMELINE).initial_value(0);
+            device.create_semaphore(&vk::SemaphoreCreateInfo::default().push_next(&mut ti), None).map_err(|e| format!("vkCreateSemaphore (timeline): {e}"))?
+        };
+        crate::info!("Vulkan sparse buffer residency: {sparse} (sparseBinding {}, sparseResidencyBuffer {}, queue {:?})", have.sparse_binding != 0, have.sparse_residency_buffer != 0, qflags);
         let ctx = Ctx {
+            sparse,
+            sparse_sem,
+            sparse_value: std::sync::atomic::AtomicU64::new(0),
             surface_i: ash::khr::surface::Instance::new(&entry, &instance),
             win32_i: ash::khr::win32_surface::Instance::new(&entry, &instance),
             swapchain_d: ash::khr::swapchain::Device::new(&instance, &device),
@@ -471,6 +490,48 @@ impl Ctx {
             self.device.bind_buffer_memory(buf, mem, 0).map_err(|e| format!("bind buffer: {e}"))?;
             Ok((buf, mem))
         }
+    }
+
+    /// A device-local buffer without memory (sparse residency: ranges get
+    /// memory through `bind_sparse`), and its memory requirements (the
+    /// alignment is the sparse block size).
+    pub fn sparse_buffer(&self, size: u64, usage: vk::BufferUsageFlags) -> Result<(vk::Buffer, vk::MemoryRequirements), String> {
+        unsafe {
+            let bi = vk::BufferCreateInfo::default()
+                .size(size)
+                .usage(usage)
+                .sharing_mode(vk::SharingMode::EXCLUSIVE)
+                .flags(vk::BufferCreateFlags::SPARSE_BINDING | vk::BufferCreateFlags::SPARSE_RESIDENCY);
+            let buf = self.device.create_buffer(&bi, None).map_err(|e| format!("vkCreateBuffer (sparse): {e}"))?;
+            Ok((buf, self.device.get_buffer_memory_requirements(buf)))
+        }
+    }
+
+    /// Binds memory to ranges of a sparse buffer on the queue; returns the
+    /// `sparse_sem` value signalled when done (submissions using the ranges
+    /// wait for it: `submit_after`).
+    pub fn bind_sparse(&self, buf: vk::Buffer, binds: &[vk::SparseMemoryBind]) -> Result<u64, String> {
+        let q = self.queue.lock();
+        let value = self.sparse_value.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+        let bb = [vk::SparseBufferMemoryBindInfo::default().buffer(buf).binds(binds)];
+        let sems = [self.sparse_sem];
+        let values = [value];
+        let mut ti = vk::TimelineSemaphoreSubmitInfo::default().signal_semaphore_values(&values);
+        let info = [vk::BindSparseInfo::default().buffer_binds(&bb).signal_semaphores(&sems).push_next(&mut ti)];
+        unsafe { self.device.queue_bind_sparse(*q, &info, vk::Fence::null()) }.map_err(|e| format!("vkQueueBindSparse: {e}"))?;
+        Ok(value)
+    }
+
+    /// `submit` that first waits for sparse bindings up to `sparse_value`.
+    pub fn submit_after(&self, cmd: vk::CommandBuffer, sparse_value: u64, fence: vk::Fence) -> Result<(), String> {
+        let cmds = [cmd];
+        let ws = [self.sparse_sem];
+        let wst = [vk::PipelineStageFlags::ALL_COMMANDS];
+        let values = [sparse_value];
+        let mut ti = vk::TimelineSemaphoreSubmitInfo::default().wait_semaphore_values(&values);
+        let si = vk::SubmitInfo::default().command_buffers(&cmds).wait_semaphores(&ws).wait_dst_stage_mask(&wst).push_next(&mut ti);
+        let q = self.queue.lock();
+        unsafe { self.device.queue_submit(*q, &[si], fence) }.map_err(|e| format!("vkQueueSubmit: {e}"))
     }
 
     /// Imports existing host memory [ptr, ptr+size) (page aligned) as a GPU

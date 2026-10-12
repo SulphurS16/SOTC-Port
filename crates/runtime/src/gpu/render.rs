@@ -272,8 +272,13 @@ impl std::hash::Hasher for FxHasher {
     fn write_i32(&mut self, v: i32) {
         self.add(v as u32 as u64);
     }
+    /// The product's high bits are the mixed ones; hash tables index by the
+    /// low bits, which for keys that are multiples of 2^k (aligned guest
+    /// addresses) were all zero: lookups probed long collision chains (6.6%
+    /// of the GPU thread's samples in the Shrine). Rotated down as in
+    /// rustc-hash 2.
     fn finish(&self) -> u64 {
-        self.0
+        self.0.rotate_left(26)
     }
 }
 
@@ -309,6 +314,37 @@ struct VWindow {
     stamp: Vec<u64>,
     /// Frame of the last binding served (released under VRAM pressure).
     last_used: u64,
+    /// VRAM held: the whole window, or for a sparse one its bound granules.
+    bytes: u64,
+    /// Sparse residency (`Ctx::sparse`, `tune vsparse`): memory is bound per
+    /// granule where bindings use the window; most of a window's span is
+    /// never used (856 of 3,109 MiB held current pages in the Shrine).
+    sparse: Option<SparseWin>,
+}
+
+struct SparseWin {
+    /// Bytes per granule (a multiple of the sparse block size), the
+    /// buffer's memory size, its granule count and memory type.
+    granule: u64,
+    size: u64,
+    granules: usize,
+    mem_type: u32,
+    /// Bit per granule with memory bound; the memory objects.
+    bound: Vec<u64>,
+    mems: Vec<vk::DeviceMemory>,
+}
+
+/// Retires a released mirror window (destroyed, and its memory freed, once
+/// the batches up to `seq` have completed); returns the VRAM it held.
+fn retire_vwindow(retired: &mut Vec<(u64, Retired)>, w: VWindow, seq: u64) -> u64 {
+    retired.push((seq, Retired::Buffer(w.buf, w.mem)));
+    if let Some(sp) = w.sparse {
+        // (After the buffer: its memory is freed once it is destroyed.)
+        for m in sp.mems {
+            retired.push((seq, Retired::Memory(m)));
+        }
+    }
+    w.bytes
 }
 
 const VWIN_SHIFT: u32 = 28;
@@ -316,6 +352,15 @@ const VCACHE_MIN: u64 = 64 << 10;
 const VCACHE_MAX: u64 = 64 << 20;
 const VWIN_SIZE: u64 = (1 << VWIN_SHIFT) + VCACHE_MAX;
 const VCACHE_BUDGET: u64 = 4 << 30;
+
+/// Granule of sparse mirror windows in bytes (`tune vsparse`, KiB), 0 for
+/// whole-span windows (also without sparse residency).
+fn vsparse_granule() -> u64 {
+    if !ctx().sparse {
+        return 0;
+    }
+    (crate::tune::get(crate::tune::VSPARSE).max(0) as u64) << 10
+}
 
 /// VRAM pressure level from this process's device-local usage and budget
 /// (`Ctx::vram`): 0 below 70 %, 1 below 85 %, 2 below 95 %, 3 above; 0
@@ -377,6 +422,8 @@ fn evictable(k: &ImageKey, i: &Image) -> bool {
 enum Retired {
     Image(vk::Image, vk::DeviceMemory, Vec<vk::ImageView>),
     Buffer(vk::Buffer, vk::DeviceMemory),
+    /// Memory bound to a sparse buffer retired before it.
+    Memory(vk::DeviceMemory),
     /// A persistent descriptor set (pool, set).
     Set(vk::DescriptorPool, vk::DescriptorSet),
 }
@@ -1001,6 +1048,10 @@ pub struct Renderer {
     cs_pipes: FastMap<u64, Pipe>,
     rendering: Option<Rendering>,
     barrier_needed: bool,
+    /// Sparse bindings (`Ctx::sparse_sem` value) the next submission must
+    /// wait for, and the last value a submission waited for.
+    sparse_wait: u64,
+    sparse_waited: u64,
     /// The last `upload_guest` recorded GPU copies into its ring range
     /// (forwarded pending writes): GPU reads of it need a barrier first.
     upload_forwarded: bool,
@@ -1311,6 +1362,8 @@ pub fn init() -> Result<(), String> {
             cs_pipes: FastMap::default(),
             rendering: None,
             barrier_needed: false,
+            sparse_wait: 0,
+            sparse_waited: 0,
             upload_forwarded: false,
             dyn_state: None,
             bound_gfx: vk::Pipeline::null(),
@@ -1891,7 +1944,13 @@ impl Renderer {
                 c.device.cmd_write_timestamp(slot.cmd, vk::PipelineStageFlags::BOTTOM_OF_PIPE, slot.exec, 1);
             }
             c.device.end_command_buffer(slot.cmd).ok();
-            if let Err(e) = c.submit(slot.cmd, &[], &[], slot.fence) {
+            let submitted = if self.sparse_wait > self.sparse_waited {
+                self.sparse_waited = self.sparse_wait;
+                c.submit_after(slot.cmd, self.sparse_wait, slot.fence)
+            } else {
+                c.submit(slot.cmd, &[], &[], slot.fence)
+            };
+            if let Err(e) = submitted {
                 crate::error!("render submit: {e}");
                 if e.contains("lost") {
                     super::vk::report_device_lost();
@@ -3329,15 +3388,15 @@ impl Renderer {
                     let stale: Vec<u64> = vc.windows.iter().filter(|(_, w)| w.lo >> VWIN_SHIFT == slot >> VWIN_SHIFT && w.lo < hi && lo < w.hi).map(|(k, _)| *k).collect();
                     for sk in stale {
                         let w = vc.windows.remove(&sk).unwrap();
-                        vc.bytes -= w.hi - w.lo;
-                        self.retired.push((seq, Retired::Buffer(w.buf, w.mem)));
                         gone.push(w.buf);
+                        vc.bytes -= retire_vwindow(&mut self.retired, w, seq);
                     }
                 }
                 for b in gone {
                     self.retire_dirty_set(b, seq);
                 }
-                if self.vcache.as_ref().map_or(0, |vc| vc.bytes) + (hi - lo) > VCACHE_BUDGET {
+                let dense_bytes = if vsparse_granule() == 0 { hi - lo } else { 0 };
+                if self.vcache.as_ref().map_or(0, |vc| vc.bytes) + dense_bytes > VCACHE_BUDGET {
                     return None;
                 }
                 self.vcache_new_window(lo, hi)?;
@@ -3354,30 +3413,112 @@ impl Renderer {
         self.vcache_fill(k, base, size, epoch, required, overwrite)
     }
 
-    /// Allocates the VRAM mirror window [lo, hi) (all pages not yet current).
+    /// Allocates the VRAM mirror window [lo, hi) (all pages not yet current):
+    /// a sparse buffer whose granules get memory when used, or (without
+    /// sparse residency) a buffer of the whole span.
     fn vcache_new_window(&mut self, lo: u64, hi: u64) -> Option<()> {
         {
-            let (buf, mem) = match ctx().device_buffer(hi - lo, vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST | vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::INDEX_BUFFER) {
-                Ok(b) => b,
+            let usage = vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST | vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::INDEX_BUFFER;
+            let granule = vsparse_granule();
+            let made = if granule != 0 {
+                ctx().sparse_buffer(hi - lo, usage).and_then(|(buf, req)| {
+                    let Some(mem_type) = ctx().memory_type(req.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL) else {
+                        unsafe { ctx().device.destroy_buffer(buf, None) };
+                        return Err("no device-local memory type for a sparse buffer".to_string());
+                    };
+                    let granule = granule.next_multiple_of(req.alignment.max(1));
+                    let granules = req.size.div_ceil(granule) as usize;
+                    Ok((buf, vk::DeviceMemory::null(), 0, Some(SparseWin { granule, size: req.size, granules, mem_type, bound: vec![0; granules.div_ceil(64)], mems: Vec::new() })))
+                })
+            } else {
+                ctx().device_buffer(hi - lo, usage).map(|(buf, mem)| (buf, mem, hi - lo, None))
+            };
+            let (buf, mem, bytes, sparse) = match made {
+                Ok(m) => m,
                 Err(e) => {
                     self.report(format!("VRAM mirror of {lo:#x}-{hi:#x} unavailable: {e}"));
                     return None;
                 }
             };
-            crate::info!("VRAM mirror window {lo:#x}-{hi:#x} ({} MiB) for read-only vertex/index data", (hi - lo) >> 20);
+            crate::info!("VRAM mirror window {lo:#x}-{hi:#x} ({} MiB{}) for read-only vertex/index data", (hi - lo) >> 20, if sparse.is_some() { format!(", sparse in {} KiB granules", granule.next_multiple_of(4096) >> 10) } else { String::new() });
             let pages = ((hi - lo) >> 12) as usize;
             let blocks = ((hi - lo + 0xFFFF) >> 16) as usize;
-            let w = VWindow { lo, hi, buf, mem, valid: vec![0; pages.div_ceil(64)], checked: vec![u64::MAX; blocks], stamp: vec![0; blocks], last_used: 0 };
+            let w = VWindow { lo, hi, buf, mem, valid: vec![0; pages.div_ceil(64)], checked: vec![u64::MAX; blocks], stamp: vec![0; blocks], last_used: 0, bytes, sparse };
             let vc = self.vcache.get_or_insert_with(|| VCache { windows: FastMap::default(), bytes: 0, copied: 0, hits: 0 });
-            vc.bytes += hi - lo;
+            vc.bytes += bytes;
             vc.windows.insert(lo, w);
         }
         Some(())
     }
 
+    /// Sparse window `k`: binds memory to the granules of [base, base+size)
+    /// that have none yet; the batch being recorded waits for the binding
+    /// (`sparse_wait`). False when the memory cannot be had (the binding is
+    /// then served without the mirror).
+    fn vcache_reserve(&mut self, k: u64, base: u64, size: u64) -> bool {
+        let Some(vc) = self.vcache.as_mut() else { return false };
+        let Some(w) = vc.windows.get_mut(&k) else { return false };
+        let Some(sp) = w.sparse.as_mut() else { return true };
+        let g0 = ((base - w.lo) / sp.granule) as usize;
+        let g1 = (((base + size.max(1) - 1 - w.lo) / sp.granule) as usize).min(sp.granules - 1);
+        let missing: Vec<usize> = (g0..=g1).filter(|&g| (sp.bound[g / 64] >> (g % 64)) & 1 == 0).collect();
+        if missing.is_empty() {
+            return true;
+        }
+        let c = ctx();
+        let mut binds = Vec::with_capacity(missing.len());
+        let mut fail = None;
+        let mut bytes = 0;
+        for &g in &missing {
+            let off = g as u64 * sp.granule;
+            let len = sp.granule.min(sp.size - off);
+            if vc.bytes + bytes + len > VCACHE_BUDGET {
+                fail = Some("mirror budget reached".to_string());
+                break;
+            }
+            let ai = vk::MemoryAllocateInfo::default().allocation_size(len).memory_type_index(sp.mem_type);
+            match unsafe { c.device.allocate_memory(&ai, None) } {
+                Ok(m) => {
+                    binds.push(vk::SparseMemoryBind { resource_offset: off, size: len, memory: m, memory_offset: 0, flags: vk::SparseMemoryBindFlags::empty() });
+                    bytes += len;
+                }
+                Err(e) => {
+                    fail = Some(format!("vkAllocateMemory({len}): {e}"));
+                    break;
+                }
+            }
+        }
+        let bound = match fail {
+            Some(e) => Err(e),
+            None => c.bind_sparse(w.buf, &binds),
+        };
+        match bound {
+            Ok(value) => {
+                for &g in &missing {
+                    sp.bound[g / 64] |= 1 << (g % 64);
+                }
+                sp.mems.extend(binds.iter().map(|b| b.memory));
+                w.bytes += bytes;
+                vc.bytes += bytes;
+                self.sparse_wait = self.sparse_wait.max(value);
+                true
+            }
+            Err(e) => {
+                for b in &binds {
+                    unsafe { c.device.free_memory(b.memory, None) };
+                }
+                self.report(format!("sparse mirror binding unavailable: {e}"));
+                false
+            }
+        }
+    }
+
     /// Copies the pages of [base, base+size) in window `k` that are not
     /// current into it; returns the binding.
     fn vcache_fill(&mut self, k: u64, base: u64, size: u64, epoch: u64, required: u64, overwrite: bool) -> Option<(vk::Buffer, u64)> {
+        if !self.vcache_reserve(k, base, size) {
+            return None;
+        }
         let vc = self.vcache.as_mut().unwrap();
         let w = vc.windows.get_mut(&k)?;
         // CPU writes: checked once per epoch and 64 KiB block (runs of
@@ -3572,6 +3713,37 @@ impl Renderer {
     /// bindings served).
     pub fn vcache_stats(&self) -> Option<(u64, usize, u64, u64)> {
         self.vcache.as_ref().map(|v| (v.bytes >> 20, v.windows.len(), v.copied >> 20, v.hits))
+    }
+
+    /// The mirror windows of 64 MiB or more: (guest base, MiB allocated, MiB
+    /// holding current data), the current-data MiB of all windows, and the
+    /// MiB that 64 KiB / 1 / 2 / 4 MiB granules holding those pages would
+    /// take (sizing sparse binding).
+    pub fn vcache_usage(&self) -> (Vec<(u64, u64, u64)>, u64, [u64; 4]) {
+        let Some(vc) = self.vcache.as_ref() else { return (Vec::new(), 0, [0; 4]) };
+        let valid = |w: &VWindow| w.valid.iter().map(|b| b.count_ones() as u64).sum::<u64>() << 12;
+        let mut big: Vec<(u64, u64, u64)> = vc.windows.values().filter(|w| w.hi - w.lo >= 64 << 20).map(|w| (w.lo, (w.hi - w.lo) >> 20, valid(w) >> 20)).collect();
+        big.sort_by_key(|b| std::cmp::Reverse(b.1));
+        // Pages per granule: 16, 256, 512, 1024 (bit runs of the page bitmap).
+        let mut gran = [0u64; 4];
+        for w in vc.windows.values() {
+            for (i, pages) in [16usize, 256, 512, 1024].iter().enumerate() {
+                let words = (pages / 64).max(1);
+                let per = if *pages < 64 { 64 / pages } else { 1 };
+                let mut n = 0u64;
+                for chunk in w.valid.chunks(words) {
+                    if *pages < 64 {
+                        for &word in chunk {
+                            n += (0..per).filter(|k| (word >> (k * pages)) & ((1u64 << pages) - 1) != 0).count() as u64;
+                        }
+                    } else if chunk.iter().any(|&word| word != 0) {
+                        n += 1;
+                    }
+                }
+                gran[i] += n * (*pages as u64) << 12;
+            }
+        }
+        (big, vc.windows.values().map(valid).sum::<u64>() >> 20, gran.map(|b| b >> 20))
     }
 
     /// GPU or CP writes to guest [lo, lo+len): mirrored pages there must be
@@ -7240,6 +7412,7 @@ impl Renderer {
                             c.device.destroy_buffer(*b, None);
                             c.device.free_memory(*m, None);
                         }
+                        Retired::Memory(m) => c.device.free_memory(*m, None),
                         Retired::Set(pool, set) => {
                             c.device.free_descriptor_sets(*pool, &[*set]).ok();
                         }
@@ -7312,10 +7485,10 @@ impl Renderer {
                 let idle: Vec<u64> = vc.windows.iter().filter(|(_, w)| w.last_used + age <= frame).map(|(k, _)| *k).collect();
                 for k in idle {
                     let w = vc.windows.remove(&k).unwrap();
-                    vc.bytes -= w.hi - w.lo;
-                    released += w.hi - w.lo;
-                    self.retired.push((seq, Retired::Buffer(w.buf, w.mem)));
                     gone.push(w.buf);
+                    let b = retire_vwindow(&mut self.retired, w, seq);
+                    vc.bytes -= b;
+                    released += b;
                 }
             }
             for b in gone {

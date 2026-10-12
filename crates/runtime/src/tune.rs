@@ -167,7 +167,12 @@ pub const FWD_PIECES: usize = 32;
 /// draw with a depth target as a write of both (`SOTC_DEPTH_RO`; A/B).
 pub const DEPTH_RO: usize = 33;
 
-const TABLE: [(&str, &str, i64); 34] = [
+/// VRAM mirror windows created from now on are sparse, memory bound in
+/// granules of this many KiB where used (`SOTC_VSPARSE`, 2048; 0 = buffers of
+/// the whole span, as without sparse residency support).
+pub const VSPARSE: usize = 34;
+
+const TABLE: [(&str, &str, i64); 35] = [
     ("inbatch", "SOTC_INBATCH_WAITS", 1),
     ("batch_max", "SOTC_BATCH_MAX", 128),
     ("batch_idle", "SOTC_BATCH_IDLE", 64),
@@ -202,6 +207,7 @@ const TABLE: [(&str, &str, i64); 34] = [
     ("xqueue_waits", "SOTC_XQUEUE_WAITS", 0),
     ("fwd_pieces", "SOTC_FWD_PIECES", 1),
     ("depth_ro", "SOTC_DEPTH_RO", 1),
+    ("vsparse", "SOTC_VSPARSE", 2048),
 ];
 const UNSET: i64 = i64::MIN;
 static VALUES: [AtomicI64; TABLE.len()] = [const { AtomicI64::new(UNSET) }; TABLE.len()];
