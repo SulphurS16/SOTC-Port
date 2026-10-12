@@ -40,6 +40,11 @@ pub struct Config {
     pub lenient: bool,
     pub debug: bool,
     pub headless: bool,
+    /// Engine settings for the title's command line (see `title_args_layer`):
+    /// port defaults (added unless the file sets them) and `--title-arg`s
+    /// (replacing the file's setting of the same name).
+    pub title_defaults: Vec<String>,
+    pub title_args: Vec<String>,
 }
 
 static RUN_DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
@@ -112,6 +117,8 @@ fn parse_args() -> Config {
     let mut debug = false;
     let mut headless = false;
     let mut control = None;
+    let mut xpr = false;
+    let mut title_args = Vec::new();
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         match a.as_str() {
@@ -128,6 +135,15 @@ fn parse_args() -> Config {
             "--game" => game = Some(PathBuf::from(args.next().expect("--game needs a path"))),
             "--update" => update = Some(PathBuf::from(args.next().expect("--update needs a path"))),
             "--control" => control = Some(PathBuf::from(args.next().expect("--control needs a path"))),
+            "--xpr" => xpr = true,
+            "--title-arg" => {
+                let a = args.next().expect("--title-arg needs +name=value");
+                if !a.starts_with('+') || !a.contains('=') {
+                    eprintln!("--title-arg expects +name=value, got '{a}'");
+                    std::process::exit(2);
+                }
+                title_args.push(a);
+            }
             other => {
                 eprintln!("unknown argument {other}");
                 std::process::exit(2);
@@ -137,6 +153,11 @@ fn parse_args() -> Config {
     let data = root.join("local");
     let mut app_dirs: Vec<PathBuf> = update.into_iter().collect();
     app_dirs.push(game.unwrap_or_else(|| data.join("game").join("CUSA08809")));
+    // The title's static-world renderer (XPR: GPU fragment/triangle culling
+    // and indirect draws) still drops most of the static geometry here --
+    // the Shrine's interior, parts of every building -- while the engine's
+    // regular mesh path draws it (docs/STATUS.md): off unless --xpr.
+    let title_defaults = if xpr { Vec::new() } else { vec!["+r_EnableXPR=0".to_string()] };
     Config {
         app_dirs,
         run_dir: data.join("runs").join(utc_stamp()),
@@ -148,7 +169,34 @@ fn parse_args() -> Config {
         debug,
         headless,
         control,
+        title_defaults,
+        title_args,
     }
+}
+
+/// The title reads engine settings (`+name=value` lines) from
+/// /app0/CommandLineArgs.txt. With settings to add, a copy of the topmost
+/// one (update overlay first) is written to `dir` with them -- `defaults` only
+/// where the file does not set that name, `explicit` replacing the file's
+/// setting -- and `dir` becomes the top /app0 layer: the prepared game stays
+/// untouched.
+fn title_args_layer(app_dirs: &[PathBuf], dir: &Path, defaults: &[String], explicit: &[String]) -> Option<PathBuf> {
+    if defaults.is_empty() && explicit.is_empty() {
+        return None;
+    }
+    let name = |s: &str| s.trim().split('=').next().unwrap_or("").to_ascii_lowercase();
+    let source = app_dirs.iter().map(|d| d.join("CommandLineArgs.txt")).find(|p| p.is_file());
+    let text = source.as_ref().and_then(|p| std::fs::read_to_string(p).ok()).unwrap_or_default();
+    let mut lines: Vec<String> = text.lines().map(str::trim).filter(|l| !l.is_empty() && !explicit.iter().any(|a| name(a) == name(l))).map(String::from).collect();
+    let added: Vec<String> = defaults.iter().filter(|d| !lines.iter().any(|l| name(l) == name(d))).chain(explicit).cloned().collect();
+    lines.extend(added.iter().cloned());
+    hle::kernel::fs::ensure_dir(dir);
+    if let Err(e) = std::fs::write(dir.join("CommandLineArgs.txt"), lines.join("\r\n")) {
+        warn!("title settings {added:?} not applied: {e}");
+        return None;
+    }
+    info!("title command line: {} (added {added:?}; source {})", lines.join(" "), source.map(|p| p.display().to_string()).unwrap_or_else(|| "none".into()));
+    Some(dir.to_path_buf())
 }
 
 /// Keeps the newest run directories (and any containing a KEEP marker).
@@ -233,6 +281,56 @@ fn poll_control(path: &Path, offset: &mut u64) {
                 let n = parts.next().and_then(|v| v.parse().ok()).unwrap_or(1000);
                 exception::BREAK_VERBOSE.store(n, std::sync::atomic::Ordering::Relaxed);
                 Ok(())
+            }
+            "break" | "unbreak" => {
+                // `break <eboot offset>[,<offset>...]`: logging breakpoints (see
+                // exception::BREAKPOINTS); `unbreak` removes them.
+                match loader::main_module() {
+                    None => Err("no main module".to_string()),
+                    Some(m) => {
+                        let mut errs = Vec::new();
+                        for tok in parts.next().unwrap_or("").split(',').map(str::trim).filter(|t| !t.is_empty()) {
+                            let Ok(off) = u64::from_str_radix(tok.trim_start_matches("0x"), 16) else {
+                                errs.push(format!("'{tok}' is not a hex offset"));
+                                continue;
+                            };
+                            let r = if cmd == "break" { exception::install_breakpoint(m.base + off, m.base).map(|()| format!("breakpoint at {}", loader::describe_addr(m.base + off))) } else { exception::remove_breakpoint(m.base + off).map(|n| format!("breakpoint at {} removed after {n} hits", loader::describe_addr(m.base + off))) };
+                            match r {
+                                Ok(s) => info!("{s}"),
+                                Err(e) => errs.push(e),
+                            }
+                        }
+                        if errs.is_empty() { Ok(()) } else { Err(errs.join("; ")) }
+                    }
+                }
+            }
+            "breakpeek" => {
+                // `breakpeek <expr>,<expr>...` (`-`: back to SOTC_BREAK_PEEK):
+                // values logged with each breakpoint hit, e.g. `rdi+18*,r13+e0*`
+                // (registers, + / - hex offsets, * loads a qword).
+                let spec = line.trim_start().strip_prefix("breakpeek").unwrap_or("").trim().to_string();
+                *exception::BREAK_PEEK.lock() = if spec.is_empty() || spec == "-" { None } else { Some(spec) };
+                Ok(())
+            }
+            "watch" => {
+                // `watch <addr> [hex len]` (address expressions as for peek;
+                // default 8 bytes) or `watch -`: data watchpoint, see
+                // exception::data_watch.
+                let a = parts.next().unwrap_or("");
+                let n = parts.next().unwrap_or("8");
+                if a == "-" {
+                    info!("{}", exception::set_data_watch(None));
+                    Ok(())
+                } else {
+                    match (debug_mem::parse_addr(a), u64::from_str_radix(n.trim_start_matches("0x"), 16)) {
+                        (Ok(addr), Ok(len)) => {
+                            info!("{}", exception::set_data_watch(Some((addr, addr + len.max(1)))));
+                            Ok(())
+                        }
+                        (Err(e), _) => Err(e),
+                        (_, Err(_)) => Err(format!("bad length '{n}'")),
+                    }
+                }
             }
             "loglevel" => {
                 let (lvl, hle) = match parts.next().unwrap_or("") {
@@ -527,8 +625,12 @@ fn main() {
     for d in ["temp0", "download0", "data", "savedata"] {
         hle::kernel::fs::ensure_dir(&rt.join(d));
     }
-    hle::kernel::fs::mount("/app0", cfg.app_dirs.clone(), false);
-    hle::kernel::fs::mount("/hostapp", cfg.app_dirs.clone(), false);
+    let mut app_layers = cfg.app_dirs.clone();
+    if let Some(l) = title_args_layer(&cfg.app_dirs, &rt.join("app0-args"), &cfg.title_defaults, &cfg.title_args) {
+        app_layers.insert(0, l);
+    }
+    hle::kernel::fs::mount("/app0", app_layers.clone(), false);
+    hle::kernel::fs::mount("/hostapp", app_layers, false);
     hle::kernel::fs::mount("/temp0", vec![rt.join("temp0")], true);
     hle::kernel::fs::mount("/temp", vec![rt.join("temp0")], true);
     hle::kernel::fs::mount("/download0", vec![rt.join("download0")], true);

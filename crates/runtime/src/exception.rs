@@ -63,12 +63,19 @@ fn describe(addr: u64) -> String {
     }
 }
 
-/// Debug breakpoints (`SOTC_BREAK=<eboot offsets>`): int3 patched over the
-/// first byte of a guest instruction; each hit is logged. A replaced
-/// `push rbp` is emulated; any other instruction is executed by restoring its
-/// byte and single-stepping, then the int3 is re-armed (hits on other threads
-/// during that step are missed). (address, hit count, original byte)
-pub static BREAKPOINTS: parking_lot::Mutex<Vec<(u64, u64, u8)>> = parking_lot::Mutex::new(Vec::new());
+/// Debug breakpoints (`SOTC_BREAK=<eboot offsets>` from the start, `break` /
+/// `unbreak` controls at run time): int3 patched over the first byte of a
+/// guest instruction; each hit is logged. A replaced `push rbp` is emulated;
+/// any other instruction is executed by restoring its byte and
+/// single-stepping, then the int3 is re-armed (hits on other threads during
+/// that step are missed). Removed breakpoints stay listed, disabled, so that
+/// a thread that trapped just before the removal resumes correctly.
+/// (address, hit count, original byte, enabled)
+pub static BREAKPOINTS: parking_lot::Mutex<Vec<(u64, u64, u8, bool)>> = parking_lot::Mutex::new(Vec::new());
+
+/// Peek expressions logged with each breakpoint hit (`breakpeek` control);
+/// None: `SOTC_BREAK_PEEK`.
+pub static BREAK_PEEK: parking_lot::Mutex<Option<String>> = parking_lot::Mutex::new(None);
 
 /// `SOTC_BREAK_STATS=1`: hits are counted per (breakpoint, caller chain) instead
 /// of being logged one by one (logging slows the title enough to change its
@@ -106,29 +113,86 @@ thread_local! {
     static WATCH_STEP: std::cell::Cell<(u64, u64, [u8; 16])> = const { std::cell::Cell::new((0, 0, [0; 16])) };
 }
 
-/// Data watchpoint (`SOTC_DATA_WATCH=<hex addr>[+<hex len>]`, e.g. to find who
-/// overwrites a buffer): the pages holding the range are write-protected
-/// whenever they are mapped or re-protected; each write into the range is
-/// logged with the writing instruction (guest module offset or host address)
-/// and caller chain, the bytes before and after, then executed with the page
-/// writable for one single step. Writes elsewhere on the pages are let
-/// through silently. GPU writes through imported memory are not seen.
+/// Data watchpoint (`SOTC_DATA_WATCH=<hex addr>[+<hex len>]` from the start,
+/// or the `watch` control at run time; e.g. to find who overwrites a buffer):
+/// the pages holding the range are write-protected whenever they are mapped
+/// or re-protected; each write into the range is logged with the writing
+/// instruction (guest module offset or host address) and caller chain, the
+/// bytes before and after, then executed with the page writable for one
+/// single step. Writes elsewhere on the pages are let through silently (and
+/// writes on other threads during that step are missed). GPU writes through
+/// imported memory are not seen. Hits are logged like breakpoint hits: the
+/// first 64, then powers of two, plus `breaklog N` more.
 pub fn data_watch() -> Option<(u64, u64)> {
-    static W: OnceLock<Option<(u64, u64)>> = OnceLock::new();
-    *W.get_or_init(|| {
-        let v = std::env::var("SOTC_DATA_WATCH").ok()?;
-        let (a, n) = v.split_once('+').unwrap_or((&v, "8"));
-        let a = u64::from_str_radix(a.trim().trim_start_matches("0x"), 16).ok()?;
-        let n = u64::from_str_radix(n.trim().trim_start_matches("0x"), 16).ok()?.max(1);
-        crate::info!("data watch on {a:#x}+{n:#x}");
-        Some((a, a + n))
-    })
+    static ENV: std::sync::Once = std::sync::Once::new();
+    ENV.call_once(|| {
+        let parsed = std::env::var("SOTC_DATA_WATCH").ok().and_then(|v| {
+            let (a, n) = v.split_once('+').unwrap_or((&v, "8"));
+            let a = u64::from_str_radix(a.trim().trim_start_matches("0x"), 16).ok()?;
+            let n = u64::from_str_radix(n.trim().trim_start_matches("0x"), 16).ok()?.max(1);
+            Some((a, a + n))
+        });
+        if let Some((a, e)) = parsed {
+            crate::info!("data watch on {a:#x}+{:#x}", e - a);
+            *WATCH.write() = Some((a, e));
+        }
+    });
+    *WATCH.read()
 }
+
+/// The watched range [lo, hi).
+static WATCH: parking_lot::RwLock<Option<(u64, u64)>> = parking_lot::RwLock::new(None);
+/// Pages of earlier watches: write faults there (a page protected again by a
+/// single step that raced with the switch) just make the page writable.
+static RELEASED: parking_lot::Mutex<Vec<(u64, u64)>> = parking_lot::Mutex::new(Vec::new());
+static WATCH_HITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 const WATCH_PAGE: u64 = 0x1000;
 
 fn watch_pages() -> Option<(u64, u64)> {
     data_watch().map(|(lo, hi)| (lo & !(WATCH_PAGE - 1), (hi + WATCH_PAGE - 1) & !(WATCH_PAGE - 1)))
+}
+
+/// Committed, writable guest page (only those are protected for a watch).
+fn writable_guest_page(page: u64) -> bool {
+    use windows_sys::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, MEM_COMMIT, PAGE_EXECUTE_READWRITE, PAGE_READWRITE, VirtualQuery};
+    if !crate::mem::is_guest(page, WATCH_PAGE) {
+        return false;
+    }
+    let mut mbi: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+    if unsafe { VirtualQuery(page as *const _, &mut mbi, std::mem::size_of::<MEMORY_BASIC_INFORMATION>()) } == 0 {
+        return false;
+    }
+    mbi.State == MEM_COMMIT && (mbi.Protect == PAGE_READWRITE || mbi.Protect == PAGE_EXECUTE_READWRITE)
+}
+
+/// Replaces the data watch (`watch` control; None removes it): the old
+/// range's pages become writable again, the new range's committed pages are
+/// write-protected. Returns a description for the log.
+pub fn set_data_watch(new: Option<(u64, u64)>) -> String {
+    use windows_sys::Win32::System::Memory::{PAGE_READONLY, PAGE_READWRITE, VirtualProtect};
+    let old = watch_pages();
+    *WATCH.write() = new;
+    WATCH_HITS.store(0, Ordering::Relaxed);
+    let new_pages = watch_pages();
+    let in_new = |p: u64| new_pages.is_some_and(|(lo, hi)| p >= lo && p < hi);
+    if let Some((plo, phi)) = old {
+        RELEASED.lock().push((plo, phi));
+        for p in (plo..phi).step_by(WATCH_PAGE as usize).filter(|&p| !in_new(p) && crate::mem::is_guest(p, WATCH_PAGE)) {
+            let mut o = 0u32;
+            unsafe { VirtualProtect(p as *const _, WATCH_PAGE as usize, PAGE_READWRITE, &mut o) };
+        }
+    }
+    let Some((plo, phi)) = new_pages else { return "data watch removed".to_string() };
+    let mut armed = 0;
+    for p in (plo..phi).step_by(WATCH_PAGE as usize).filter(|&p| writable_guest_page(p)) {
+        let mut o = 0u32;
+        if unsafe { VirtualProtect(p as *const _, WATCH_PAGE as usize, PAGE_READONLY, &mut o) } != 0 {
+            armed += 1;
+        }
+    }
+    let (lo, hi) = new.unwrap();
+    format!("data watch on {lo:#x}+{:#x}: {armed} of {} pages write-protected", hi - lo, (phi - plo) / WATCH_PAGE)
 }
 
 /// Write-protects the watched pages inside a guest range just committed or
@@ -148,15 +212,23 @@ pub fn arm_data_watch(start: u64, end: u64, prot: u32) {
 /// A write fault on a watched page: logs it when it hits the watched range,
 /// makes the page writable and single-steps the instruction.
 unsafe fn handle_watch_fault(ctx: &mut CONTEXT, addr: u64) -> bool {
-    let Some((plo, phi)) = watch_pages() else { return false };
-    if addr < plo || addr >= phi {
+    use windows_sys::Win32::System::Memory::{PAGE_READWRITE, VirtualProtect};
+    let page = addr & !(WATCH_PAGE - 1);
+    if !watch_pages().is_some_and(|(plo, phi)| addr >= plo && addr < phi) {
+        // A page of an earlier watch: writable again, retry the write.
+        if RELEASED.lock().iter().any(|&(lo, hi)| addr >= lo && addr < hi) {
+            let mut old = 0u32;
+            unsafe { VirtualProtect(page as *const _, WATCH_PAGE as usize, PAGE_READWRITE, &mut old) };
+            return true;
+        }
         return false;
     }
     let (lo, hi) = data_watch().unwrap();
-    let page = addr & !(WATCH_PAGE - 1);
     let mut before = [0u8; 16];
     let hit = addr + 16 > lo && addr < hi;
-    if hit {
+    let n = if hit { WATCH_HITS.fetch_add(1, Ordering::Relaxed) + 1 } else { 0 };
+    let log = hit && (n <= 64 || n.is_power_of_two() || BREAK_VERBOSE.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| v.checked_sub(1)).is_ok());
+    if log {
         unsafe { std::ptr::copy_nonoverlapping((addr & !7) as *const u8, before.as_mut_ptr(), 16) };
         // Caller chain (frame pointers within guest modules or our image).
         let mut chain = String::new();
@@ -175,28 +247,33 @@ unsafe fn handle_watch_fault(ctx: &mut CONTEXT, addr: u64) -> bool {
         crate::log::write(
             crate::log::Level::Warn,
             format_args!(
-                "data watch: write to {addr:#x} by {} [{}]{chain} | before {:02x?} | rax {:#x} rcx {:#x} rdx {:#x} rsi {:#x} rdi {:#x} r8 {:#x}",
+                "data watch #{n}: write to {addr:#x} by {} [{}]{chain} | before {:02x?} | rax {:#x} rbx {:#x} rcx {:#x} rdx {:#x} rsi {:#x} rdi {:#x} r8 {:#x} r12 {:#x} r13 {:#x} r14 {:#x} r15 {:#x}",
                 describe(ctx.Rip),
                 crate::log::thread_name(),
                 before,
                 ctx.Rax,
+                ctx.Rbx,
                 ctx.Rcx,
                 ctx.Rdx,
                 ctx.Rsi,
                 ctx.Rdi,
-                ctx.R8
+                ctx.R8,
+                ctx.R12,
+                ctx.R13,
+                ctx.R14,
+                ctx.R15
             ),
         );
     }
-    use windows_sys::Win32::System::Memory::{PAGE_READWRITE, VirtualProtect};
     let mut old = 0u32;
     unsafe { VirtualProtect(page as *const _, WATCH_PAGE as usize, PAGE_READWRITE, &mut old) };
-    WATCH_STEP.with(|w| w.set((page, if hit { addr & !7 } else { 0 }, before)));
+    WATCH_STEP.with(|w| w.set((page, if log { addr & !7 } else { 0 }, before)));
     ctx.EFlags |= 0x100;
     true
 }
 
-/// After a watched write's single step: logs the new bytes, protects again.
+/// After a watched write's single step: logs the new bytes, protects again
+/// (unless the watch moved away from the page meanwhile).
 unsafe fn finish_watch_step(ctx: &mut CONTEXT) -> bool {
     let (page, at, _before) = WATCH_STEP.with(|w| w.replace((0, 0, [0; 16])));
     if page == 0 {
@@ -207,9 +284,11 @@ unsafe fn finish_watch_step(ctx: &mut CONTEXT) -> bool {
         unsafe { std::ptr::copy_nonoverlapping(at as *const u8, after.as_mut_ptr(), 16) };
         crate::log::write(crate::log::Level::Warn, format_args!("data watch: {at:#x} now {after:02x?}"));
     }
-    use windows_sys::Win32::System::Memory::{PAGE_READONLY, VirtualProtect};
-    let mut old = 0u32;
-    unsafe { VirtualProtect(page as *const _, WATCH_PAGE as usize, PAGE_READONLY, &mut old) };
+    if watch_pages().is_some_and(|(plo, phi)| page >= plo && page < phi) {
+        use windows_sys::Win32::System::Memory::{PAGE_READONLY, VirtualProtect};
+        let mut old = 0u32;
+        unsafe { VirtualProtect(page as *const _, WATCH_PAGE as usize, PAGE_READONLY, &mut old) };
+    }
     ctx.EFlags &= !0x100;
     true
 }
@@ -235,6 +314,18 @@ pub static BREAK_VERBOSE: std::sync::atomic::AtomicU64 = std::sync::atomic::Atom
 /// Installs a logging breakpoint at `addr`, which must be the first byte of
 /// a guest instruction.
 pub fn install_breakpoint(addr: u64, module_base: u64) -> Result<(), String> {
+    {
+        let mut bps = BREAKPOINTS.lock();
+        if let Some(b) = bps.iter_mut().find(|b| b.0 == addr) {
+            if b.3 {
+                return Err(format!("{addr:#x}: already a breakpoint"));
+            }
+            b.3 = true;
+            drop(bps);
+            unsafe { patch_code_byte(addr, 0xCC) };
+            return Ok(());
+        }
+    }
     let orig = unsafe { *(addr as *const u8) };
     if orig == 0xCC {
         return Err(format!("{addr:#x} already holds int3"));
@@ -245,12 +336,25 @@ pub fn install_breakpoint(addr: u64, module_base: u64) -> Result<(), String> {
     if !instruction_start(code, addr - back as u64, addr) {
         return Err(format!("{addr:#x} is not the start of an instruction (an int3 there would change the instruction instead of trapping)"));
     }
-    BREAKPOINTS.lock().push((addr, 0, orig));
+    BREAKPOINTS.lock().push((addr, 0, orig, true));
     unsafe { patch_code_byte(addr, 0xCC) };
     if unsafe { *(addr as *const u8) } != 0xCC {
         return Err("could not patch code".into());
     }
     Ok(())
+}
+
+/// Removes a breakpoint (its original byte is restored; the entry stays,
+/// disabled). Returns its hit count.
+pub fn remove_breakpoint(addr: u64) -> Result<u64, String> {
+    let (orig, hits) = {
+        let mut bps = BREAKPOINTS.lock();
+        let b = bps.iter_mut().find(|b| b.0 == addr && b.3).ok_or_else(|| format!("{addr:#x}: no breakpoint"))?;
+        b.3 = false;
+        (b.2, b.1)
+    };
+    unsafe { patch_code_byte(addr, orig) };
+    Ok(hits)
 }
 
 /// Whether `addr` starts an instruction in `code` (mapped at `base`): decoding
@@ -319,11 +423,18 @@ unsafe fn handle_breakpoint(ctx: &mut CONTEXT) -> bool {
         let hit = {
             let mut bps = BREAKPOINTS.lock();
             bps.iter_mut().find(|b| b.0 == rip || b.0 + 1 == rip).map(|b| {
-                b.1 += 1;
-                (b.0, b.1, b.2)
+                if b.3 {
+                    b.1 += 1;
+                }
+                (b.0, b.1, b.2, b.3)
             })
         };
-        let Some((bp, n, orig)) = hit else { return false };
+        let Some((bp, n, orig, enabled)) = hit else { return false };
+        if !enabled {
+            // Trapped just before its removal: run the restored instruction.
+            ctx.Rip = bp;
+            return true;
+        }
         if *(bp as *const u8) != 0xCC && rip == bp {
             // Restored by another thread's step: just execute the instruction.
             return true;
@@ -369,7 +480,7 @@ unsafe fn handle_breakpoint(ctx: &mut CONTEXT) -> bool {
                     bp_ = *(bp_ as *const u64);
                 }
             }
-            if let Ok(spec) = std::env::var("SOTC_BREAK_PEEK") {
+            if let Some(spec) = BREAK_PEEK.lock().clone().or_else(|| std::env::var("SOTC_BREAK_PEEK").ok()) {
                 let regs = [
                     ("rdi", ctx.Rdi),
                     ("rsi", ctx.Rsi),
@@ -426,13 +537,18 @@ unsafe fn handle_breakpoint(ctx: &mut CONTEXT) -> bool {
     }
 }
 
-/// Single-step after a non-`push rbp` breakpoint: re-arms it.
+/// Single-step after a non-`push rbp` breakpoint: re-arms it (unless it was
+/// removed meanwhile).
 unsafe fn handle_single_step(ctx: &mut CONTEXT) -> bool {
     let bp = REARM.with(|r| r.replace(0));
     if bp == 0 {
         return false;
     }
-    unsafe { patch_code_byte(bp, 0xCC) };
+    let bps = BREAKPOINTS.lock();
+    if bps.iter().any(|b| b.0 == bp && b.3) {
+        unsafe { patch_code_byte(bp, 0xCC) };
+    }
+    drop(bps);
     ctx.EFlags &= !0x100;
     true
 }
