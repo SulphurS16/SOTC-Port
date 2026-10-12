@@ -664,6 +664,8 @@ fn push_completion(mut c: Completion) {
     c.cpu_span = spans.reduce(|x, y| (x.0.min(y.0), x.1.max(y.1)));
     COMPLETIONS.lock().push_back(std::sync::Arc::new(c));
     COMPLETIONS_CV.notify_one();
+    // (Its end-of-pipe values are pending now: waiters may proceed.)
+    super::labels_changed();
 }
 
 /// Waits for submitted batches, then performs their buffer write-backs and
@@ -767,6 +769,7 @@ fn completion_thread() {
         COMPLETIONS.lock().pop_front();
         *DONE.lock() = c.seq;
         DONE_CV.notify_all();
+        super::labels_changed();
     }
 }
 
@@ -858,6 +861,49 @@ pub fn pending_label_value(addr: u64) -> Option<u32> {
         }
     }
     val
+}
+
+/// Copy regions applied in order (later ones overwrite earlier ones) ->
+/// disjoint pieces with the same result: each destination byte from the last
+/// region covering it. Pieces come grouped by source buffer.
+fn newest_pieces(regions: &[(vk::Buffer, vk::BufferCopy)]) -> Vec<(vk::Buffer, vk::BufferCopy)> {
+    // Destination ranges taken by newer regions: disjoint [start, end), by start.
+    let mut covered: std::collections::BTreeMap<u64, u64> = std::collections::BTreeMap::new();
+    let mut pieces: Vec<(vk::Buffer, vk::BufferCopy)> = Vec::new();
+    for &(buf, r) in regions.iter().rev() {
+        let (lo, hi) = (r.dst_offset, r.dst_offset + r.size);
+        let mut piece = |a: u64, b: u64| {
+            if a < b {
+                pieces.push((buf, vk::BufferCopy { src_offset: r.src_offset + (a - lo), dst_offset: a, size: b - a }));
+            }
+        };
+        // The uncovered parts of [lo, hi), walking the covered ranges that
+        // overlap it (one may start before lo).
+        let mut cur = lo;
+        if let Some((_, &e)) = covered.range(..lo).next_back() {
+            cur = cur.max(e.min(hi));
+        }
+        for (&s, &e) in covered.range(lo..hi) {
+            piece(cur, s.max(cur));
+            cur = cur.max(e);
+            if cur >= hi {
+                break;
+            }
+        }
+        piece(cur, hi);
+        // Merge [lo, hi) into the covered ranges (ends are sorted like starts).
+        let (mut nlo, mut nhi) = (lo, hi);
+        let merged: Vec<u64> = covered.range(..=hi).rev().take_while(|&(_, &e)| e >= lo).map(|(&s, _)| s).collect();
+        for s in merged {
+            let e = covered.remove(&s).unwrap_or(s);
+            nlo = nlo.min(s);
+            nhi = nhi.max(e);
+        }
+        covered.insert(nlo, nhi);
+    }
+    // (Disjoint: any order; grouped per source buffer for fewer calls.)
+    pieces.sort_by_key(|p| p.0);
+    pieces
 }
 
 /// Whether a submitted, not yet completed batch will write back GPU-written
@@ -955,6 +1001,9 @@ pub struct Renderer {
     cs_pipes: FastMap<u64, Pipe>,
     rendering: Option<Rendering>,
     barrier_needed: bool,
+    /// The last `upload_guest` recorded GPU copies into its ring range
+    /// (forwarded pending writes): GPU reads of it need a barrier first.
+    upload_forwarded: bool,
     /// See `DynState` (None at the start of a command buffer).
     dyn_state: Option<DynState>,
     /// Graphics pipeline bound in the current command buffer (consecutive
@@ -1258,6 +1307,7 @@ pub fn init() -> Result<(), String> {
             cs_pipes: FastMap::default(),
             rendering: None,
             barrier_needed: false,
+            upload_forwarded: false,
             dyn_state: None,
             bound_gfx: vk::Pipeline::null(),
             dring,
@@ -3929,6 +3979,7 @@ impl Renderer {
         let t0 = std::time::Instant::now();
         self.ring.write_guest(off, base, size);
         self.prof[2] += t0.elapsed();
+        self.upload_forwarded = false;
         let regions: Vec<(vk::Buffer, vk::BufferCopy)> = inflight
             .iter()
             .copied()
@@ -3943,12 +3994,32 @@ impl Renderer {
             self.begin();
             self.end_rendering();
             let c = ctx();
-            for (buf, r) in &regions {
-                // Shader writes (and earlier forwards) before each copy.
+            // Later writes win: each byte comes from the newest region
+            // covering it, so the regions are cut, newest first, into the
+            // disjoint pieces not covered by a newer one (the same bytes as
+            // copying all of them in order) and copied after one barrier
+            // (shader writes and earlier forwards first). A barrier per
+            // region (or per overlap: the same buffer is often written by
+            // many dispatches) made this the source of ~90% of all barriers,
+            // ~19,000 a frame in the Shrine.
+            if crate::tune::get(crate::tune::FWD_PIECES) != 0 {
                 global_barrier(self.cmd);
-                unsafe { c.device.cmd_copy_buffer(self.cmd, *buf, self.ring.buffer, std::slice::from_ref(r)) };
+                let pieces = newest_pieces(&regions);
+                let mut i = 0;
+                while i < pieces.len() {
+                    let buf = pieces[i].0;
+                    let run: Vec<vk::BufferCopy> = pieces[i..].iter().take_while(|p| p.0 == buf).map(|p| p.1).collect();
+                    unsafe { c.device.cmd_copy_buffer(self.cmd, buf, self.ring.buffer, &run) };
+                    i += run.len();
+                }
+            } else {
+                for (buf, r) in &regions {
+                    global_barrier(self.cmd);
+                    unsafe { c.device.cmd_copy_buffer(self.cmd, *buf, self.ring.buffer, std::slice::from_ref(r)) };
+                }
             }
             self.barrier_needed = true;
+            self.upload_forwarded = true;
             self.mark(|| "pending-write forwards".into());
         }
         Ok(off)
@@ -4476,9 +4547,15 @@ impl Renderer {
                         if buffer_written(p, i) {
                             // The shader works on a device-local copy; written
                             // back to guest memory when the batch completes.
+                            // (A fresh device-ring range from host data: a
+                            // barrier only after forwarded GPU copies into
+                            // the source; this site issued ~10% of all
+                            // barriers.)
                             let dev_off = self.dring.alloc(size).ok_or("device ring full")?;
                             self.end_rendering();
-                            global_barrier(self.cmd);
+                            if self.upload_forwarded {
+                                global_barrier(self.cmd);
+                            }
                             let region = vk::BufferCopy { src_offset: off, dst_offset: dev_off, size };
                             unsafe { ctx().device.cmd_copy_buffer(self.cmd, self.ring.buffer, self.dring.buffer, &[region]) };
                             self.barrier_needed = true;
@@ -7969,6 +8046,44 @@ mod tests {
         r.insert(45, 58);
         assert_eq!(list(&r), [(5, 70)]);
         assert!(r.overlaps(69, 80) && !r.overlaps(70, 80) && !r.overlaps(0, 5));
+    }
+
+    #[test]
+    fn newest_pieces_match_copies_in_order() {
+        use ash::vk::Handle;
+        let mut x = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next = |n: u64| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x % n
+        };
+        // Source byte values tell buffer and offset apart.
+        let src = |buf: vk::Buffer, off: u64| (buf.as_raw() << 16 | off) as u32;
+        for _ in 0..2000 {
+            let n = 1 + next(12) as usize;
+            let mut regions = Vec::new();
+            for _ in 0..n {
+                let dst = next(240);
+                let size = 1 + next(256 - dst);
+                regions.push((vk::Buffer::from_raw(1 + next(3)), vk::BufferCopy { src_offset: next(64), dst_offset: dst, size }));
+            }
+            let apply = |list: &[(vk::Buffer, vk::BufferCopy)]| {
+                let mut d = vec![0u32; 256];
+                for &(b, r) in list {
+                    for k in 0..r.size {
+                        d[(r.dst_offset + k) as usize] = src(b, r.src_offset + k);
+                    }
+                }
+                d
+            };
+            let pieces = newest_pieces(&regions);
+            assert_eq!(apply(&pieces), apply(&regions), "{regions:?}");
+            let mut spans: Vec<(u64, u64)> = pieces.iter().map(|p| (p.1.dst_offset, p.1.dst_offset + p.1.size)).collect();
+            spans.sort();
+            assert!(spans.windows(2).all(|w| w[0].1 <= w[1].0), "overlapping pieces {pieces:?}");
+            assert!(pieces.windows(2).all(|w| w[0].0 <= w[1].0), "not grouped by buffer");
+        }
     }
 
     #[test]

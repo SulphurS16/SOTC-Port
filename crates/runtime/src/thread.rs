@@ -123,9 +123,10 @@ pub fn raise_priority() {
 }
 
 /// Samples where every guest thread is for `ms` milliseconds (about once a
-/// millisecond, on a thread of its own) and logs each thread's hottest
-/// locations: guest code by module offset (64-byte buckets), otherwise the
-/// HLE call it is in. No lock is taken while a thread is suspended.
+/// millisecond, on a thread of its own) and logs each thread's CPU use over
+/// the window and its hottest locations: guest code by module offset (64-byte
+/// buckets), otherwise the HLE call it is in. No lock is taken while a thread
+/// is suspended.
 pub fn sample_threads(ms: u64) {
     let _ = std::thread::Builder::new().name("sampler".into()).spawn(move || {
         use windows_sys::Win32::System::Diagnostics::Debug::{CONTEXT, GetThreadContext};
@@ -136,7 +137,20 @@ pub fn sample_threads(ms: u64) {
         let threads: Vec<(String, u64, &'static GuestThread)> = THREADS.lock().iter().map(|t| (t.name(), t.host_tid.load(Ordering::Relaxed), *t)).filter(|(_, tid, _)| *tid != 0).collect();
         let handles: Vec<_> = threads.iter().map(|(_, tid, _)| unsafe { OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION, 0, *tid as u32) }).collect();
         let mut samples: Vec<Vec<(u64, u64)>> = vec![Vec::new(); threads.len()];
-        let end = std::time::Instant::now() + std::time::Duration::from_millis(ms);
+        // CPU time (user + kernel, 100 ns units) of each thread.
+        let cpu = |h: windows_sys::Win32::Foundation::HANDLE| -> u64 {
+            use windows_sys::Win32::Foundation::FILETIME;
+            let z = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+            let (mut c, mut e, mut k, mut u) = (z, z, z, z);
+            if h.is_null() || unsafe { windows_sys::Win32::System::Threading::GetThreadTimes(h, &mut c, &mut e, &mut k, &mut u) } == 0 {
+                return 0;
+            }
+            let ft = |f: FILETIME| ((f.dwHighDateTime as u64) << 32) | f.dwLowDateTime as u64;
+            ft(k) + ft(u)
+        };
+        let cpu0: Vec<u64> = handles.iter().map(|&h| cpu(h)).collect();
+        let t0 = std::time::Instant::now();
+        let end = t0 + std::time::Duration::from_millis(ms);
         while std::time::Instant::now() < end {
             for (k, &h) in handles.iter().enumerate() {
                 if h.is_null() {
@@ -158,12 +172,14 @@ pub fn sample_threads(ms: u64) {
             }
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
+        let wall = t0.elapsed().as_secs_f64().max(1e-3);
+        let busy: Vec<f64> = handles.iter().zip(&cpu0).map(|(&h, &c0)| cpu(h).saturating_sub(c0) as f64 * 1e-7 / wall * 100.0).collect();
         for h in handles {
             if !h.is_null() {
                 unsafe { windows_sys::Win32::Foundation::CloseHandle(h) };
             }
         }
-        let mut s = format!("thread samples over {ms} ms:");
+        let mut s = format!("thread samples over {ms} ms (CPU use of the window; {:.0}% in all):", busy.iter().sum::<f64>());
         for (k, (name, _, _)) in threads.iter().enumerate() {
             let n = samples[k].len().max(1);
             let mut hist: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
@@ -180,7 +196,7 @@ pub fn sample_threads(ms: u64) {
             let mut v: Vec<(String, usize)> = hist.into_iter().collect();
             v.sort_by(|a, b| b.1.cmp(&a.1));
             let top: Vec<String> = v.iter().take(6).map(|(w, c)| format!("{w} {}%", c * 100 / n)).collect();
-            s.push_str(&format!("\n  {name:<32} {}", top.join(", ")));
+            s.push_str(&format!("\n  {name:<32} cpu {:3.0}% | {}", busy[k], top.join(", ")));
         }
         crate::info!("{s}");
     });

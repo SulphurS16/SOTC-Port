@@ -594,6 +594,14 @@ fn main() {
         unsafe { std::ptr::write_volatile(0x32c3be8 as *mut u64, 1) };
     }
     hle::kernel::time::init();
+    // Millisecond timeouts (GPU label waits, timed condvar waits) otherwise
+    // round up to the 15.6 ms default scheduler tick. SOTC_TIMER_PERIOD=<ms>
+    // (0: leave the system default) for A/B runs.
+    let period = std::env::var("SOTC_TIMER_PERIOD").ok().and_then(|v| v.trim().parse::<u32>().ok()).unwrap_or(1);
+    if period != 0 {
+        let r = unsafe { windows_sys::Win32::Media::timeBeginPeriod(period) };
+        info!("timer resolution {period} ms: {}", if r == 0 { "set" } else { "refused" });
+    }
     // SOTC_CPU_AFFINITY=<hex mask>: run on those logical CPUs only (e.g. 0xfff:
     // six cores with SMT, to measure a smaller CPU than the host's).
     if let Some(mask) = std::env::var("SOTC_CPU_AFFINITY").ok().and_then(|v| usize::from_str_radix(v.trim().trim_start_matches("0x"), 16).ok()) {

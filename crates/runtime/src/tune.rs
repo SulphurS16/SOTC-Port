@@ -146,7 +146,22 @@ pub const INDIRECT_FORCE: usize = 28;
 /// the S# says, 1 = nearest, 2 = linear), to A/B shadow-map filtering.
 pub const CMP_FILTER: usize = 29;
 
-const TABLE: [(&str, &str, i64); 30] = [
+/// WAIT_REG_MEM sleeps until a label changes (`gpu::wait_labels`, 1) instead
+/// of polling in 100 us `thread::sleep` naps (`SOTC_LABEL_WAIT`, 0; A/B).
+pub const LABEL_WAIT: usize = 30;
+
+/// Memory waits met by another queue's queued (not yet committed)
+/// end-of-pipe writes become barriers in the current batch, like
+/// `INBATCH_WAITS` for a CP's own (`SOTC_XQUEUE_WAITS`, 0).
+pub const XQUEUE_WAITS: usize = 31;
+
+/// Pending GPU writes forwarded into an upload are copied as the disjoint
+/// pieces the newest writes leave, after one barrier (`render::newest_pieces`,
+/// 1), instead of each region after its own barrier (`SOTC_FWD_PIECES`, 0;
+/// A/B).
+pub const FWD_PIECES: usize = 32;
+
+const TABLE: [(&str, &str, i64); 33] = [
     ("inbatch", "SOTC_INBATCH_WAITS", 1),
     ("batch_max", "SOTC_BATCH_MAX", 128),
     ("batch_idle", "SOTC_BATCH_IDLE", 64),
@@ -177,6 +192,9 @@ const TABLE: [(&str, &str, i64); 30] = [
     ("wave_ballot", "SOTC_WAVE_BALLOT", 1),
     ("indirect_force", "SOTC_INDIRECT_FORCE", 0),
     ("cmp_filter", "SOTC_CMP_FILTER", 0),
+    ("label_wait", "SOTC_LABEL_WAIT", 1),
+    ("xqueue_waits", "SOTC_XQUEUE_WAITS", 0),
+    ("fwd_pieces", "SOTC_FWD_PIECES", 1),
 ];
 const UNSET: i64 = i64::MIN;
 static VALUES: [AtomicI64; TABLE.len()] = [const { AtomicI64::new(UNSET) }; TABLE.len()];

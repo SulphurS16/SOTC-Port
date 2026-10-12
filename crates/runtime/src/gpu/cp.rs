@@ -39,11 +39,31 @@ pub struct Stats {
     /// Memory waits met by this CP's own queued (not yet committed)
     /// end-of-pipe writes: ordered by a barrier within the current batch.
     pub inbatch_waits: u64,
+    /// Memory waits met likewise by another CP's queued end-of-pipe writes
+    /// (`QUEUED_LABELS`).
+    pub xqueue_waits: u64,
     pub unknown: u64,
     /// Memory-to-memory DMA_DATA recorded as GPU copies (see `Hooks::dma_on_gpu`).
     pub dma_gpu: u64,
     /// DISPATCH_INDIRECT with arguments read on the GPU (`Hooks::dispatch_indirect`).
     pub indirect_on_gpu: u64,
+}
+
+/// End-of-pipe writes queued on command processors and not committed yet
+/// (queue, address, value). All queues record into the renderer's one
+/// command stream, so the work a CP recorded before such a write is already
+/// in it: another queue's wait for the value is met in GPU order by a
+/// barrier, without waiting for that CP's next commit point (async compute
+/// passes waited ~0.4-0.8 s a second on labels the graphics queue had
+/// queued; `tune xqueue_waits`).
+static QUEUED_LABELS: parking_lot::Mutex<Vec<(usize, u64, u32)>> = parking_lot::Mutex::new(Vec::new());
+
+/// Waits met by `QUEUED_LABELS` (all queues; SOTC_PERF's queue line).
+pub static XQUEUE_WAIT_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The value another queue's queued end-of-pipe writes leave at `addr`.
+fn queued_label_value(addr: u64, exclude: usize) -> Option<u32> {
+    QUEUED_LABELS.lock().iter().rev().find(|e| e.1 == addr && e.0 != exclude).map(|e| e.2)
 }
 
 /// Command words fetched at submission time, keyed by guest start address.
@@ -112,6 +132,9 @@ impl EopAction {
             }
         };
         if n != 0 {
+            if super::render::trace_frame() {
+                crate::info!("FRAME completion label end-of-pipe write {:#x} performed (value {:#x})", self.addr, val);
+            }
             if guest_ok(self.addr, n) {
                 unsafe {
                     if n == 4 {
@@ -695,6 +718,7 @@ impl CommandProcessor {
                 let data = &body[3..];
                 if dst_sel != 0 {
                     self.mem_log("WRITE_DATA", addr, data.len() as u64 * 4, data);
+                    self.label_log(format_args!("WRITE_DATA {addr:#x} value {:#x} ({} dwords)", data.first().copied().unwrap_or(0), data.len()));
                 }
                 if dst_sel != 0 {
                     // Keep program order with earlier end-of-pipe writes.
@@ -712,6 +736,7 @@ impl CommandProcessor {
                                 let a = if one_addr { addr } else { addr + i as u64 * 4 };
                                 unsafe { std::ptr::write_volatile(a as *mut u32, v) };
                             }
+                            super::labels_changed();
                         } else {
                             crate::error!("{}: WRITE_DATA to invalid address {:#x}", self.name, addr);
                         }
@@ -1077,6 +1102,16 @@ impl CommandProcessor {
 
     fn queue_eop(&mut self, addr: u64, data_sel: u32, lo: u32, hi: u32, interrupt: bool) {
         self.stats.eops += 1;
+        self.label_log(format_args!("end-of-pipe write {addr:#x} sel {data_sel} value {lo:#x}"));
+        if matches!(data_sel, 1 | 2) {
+            let mut q = QUEUED_LABELS.lock();
+            q.push((self.queue, addr, lo));
+            if data_sel == 2 {
+                q.push((self.queue, addr + 4, hi));
+            }
+            drop(q);
+            super::labels_changed();
+        }
         let gfx = self.watch;
         self.pending.push(EopAction { addr, data_sel, lo, hi, interrupt, gfx, occl: None });
     }
@@ -1137,6 +1172,8 @@ impl CommandProcessor {
         }
         let actions = std::mem::take(&mut self.pending);
         hooks.commit(self, actions);
+        // (Now pending in the renderer: `render::pending_label_value`.)
+        QUEUED_LABELS.lock().retain(|e| e.0 != self.queue);
     }
 
     fn wait_reg_mem(&mut self, body: &[u32], hooks: &mut dyn Hooks) {
@@ -1178,6 +1215,7 @@ impl CommandProcessor {
             static VIRTUAL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
             let virtual_waits = *VIRTUAL.get_or_init(|| std::env::var("SOTC_VIRTUAL_WAITS").map(|v| v != "0").unwrap_or(true));
             let inbatch = crate::tune::get(crate::tune::INBATCH_WAITS) != 0;
+            let xqueue = crate::tune::get(crate::tune::XQUEUE_WAITS) != 0;
             // The title's "end-of-pipe label, then wait for it" drain, with
             // the label write still queued here: met in GPU order by a full
             // barrier in the current batch; the queued writes stay queued
@@ -1187,6 +1225,14 @@ impl CommandProcessor {
             // writes held here (SOTC_INBATCH_WAITS=0: commit at every drain).
             if virtual_waits && inbatch && self.own_pending_value(addr).is_some_and(|v| test(v)) {
                 self.stats.inbatch_waits += 1;
+                self.label_log(format_args!("wait {addr:#x} func {func} ref {reference:#x}: in batch (own queued write)"));
+                hooks.order_barrier(self);
+                return;
+            }
+            if virtual_waits && inbatch && xqueue && queued_label_value(addr, self.queue).is_some_and(|v| test(v)) {
+                self.stats.xqueue_waits += 1;
+                XQUEUE_WAIT_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                self.label_log(format_args!("wait {addr:#x} func {func} ref {reference:#x}: in batch (another queue's queued write)"));
                 hooks.order_barrier(self);
                 return;
             }
@@ -1200,6 +1246,7 @@ impl CommandProcessor {
             // always stall until the write happened).
             if virtual_waits && super::render::pending_label_value(addr).is_some_and(|v| test(v)) {
                 self.stats.virtual_waits += 1;
+                self.label_log(format_args!("wait {addr:#x} func {func} ref {reference:#x}: virtual (submitted write)"));
                 return;
             }
             let t0 = Instant::now();
@@ -1216,17 +1263,44 @@ impl CommandProcessor {
         let mut spins = 0u32;
         static VIRTUAL_POLL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let virtual_waits = *VIRTUAL_POLL.get_or_init(|| std::env::var("SOTC_VIRTUAL_WAITS").map(|v| v != "0").unwrap_or(true));
+        let event_waits = crate::tune::get(crate::tune::LABEL_WAIT) != 0;
+        let xqueue_poll = crate::tune::get(crate::tune::INBATCH_WAITS) != 0 && crate::tune::get(crate::tune::XQUEUE_WAITS) != 0;
         while !test(unsafe { rd(addr) }) {
             spins += 1;
             if spins < 64 {
                 std::hint::spin_loop();
-            } else {
-                std::thread::sleep(Duration::from_micros(100));
+            } else if event_waits {
+                // Sleep until a label changes (a batch registered or landed,
+                // a CP memory write) or for a millisecond (values the title's
+                // CPU code writes are not announced). Polling with
+                // `thread::sleep` created a high-resolution timer per 100 us
+                // nap: waiting GPU threads burned the CPU the threads they
+                // waited for needed.
+                let seen = super::LABEL_GEN.load(std::sync::atomic::Ordering::SeqCst);
+                if test(unsafe { rd(addr) }) {
+                    break;
+                }
                 // Another queue may meanwhile have recorded the end-of-pipe
                 // write that satisfies the wait: met in GPU order from then
                 // on (as above), without waiting for that work to execute.
                 if virtual_waits && super::render::pending_label_value(addr).is_some_and(|v| test(v)) {
                     self.stats.virtual_waits += 1;
+                    self.label_log(format_args!("wait {addr:#x} func {func} ref {reference:#x}: virtual after {} us", start.elapsed().as_micros()));
+                    return;
+                }
+                if virtual_waits && xqueue_poll && queued_label_value(addr, self.queue).is_some_and(|v| test(v)) {
+                    self.stats.xqueue_waits += 1;
+                    XQUEUE_WAIT_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    self.label_log(format_args!("wait {addr:#x} func {func} ref {reference:#x}: in batch after {} us (another queue's queued write)", start.elapsed().as_micros()));
+                    hooks.order_barrier(self);
+                    return;
+                }
+                super::wait_labels(seen, Duration::from_millis(1));
+            } else {
+                std::thread::sleep(Duration::from_micros(100));
+                if virtual_waits && super::render::pending_label_value(addr).is_some_and(|v| test(v)) {
+                    self.stats.virtual_waits += 1;
+                    self.label_log(format_args!("wait {addr:#x} func {func} ref {reference:#x}: virtual after {} us", start.elapsed().as_micros()));
                     return;
                 }
             }
@@ -1244,6 +1318,7 @@ impl CommandProcessor {
                 );
             }
         }
+        self.label_log(format_args!("wait {addr:#x} func {func} ref {reference:#x}: met after {} us", start.elapsed().as_micros()));
     }
 
     /// MEM_SEMAPHORE: 64-bit memory semaphore. Signal increments it (or sets
@@ -1342,6 +1417,14 @@ impl CommandProcessor {
     /// Debug: CP-side memory writes (and constant-RAM loads) overlapping
     /// SOTC_CP_WATCH=<lo>-<hi> (hex), logged while a frame is traced (all the
     /// time with SOTC_CP_WATCH_ALL=1; at most 20000 lines).
+    /// Traced frames: label traffic (end-of-pipe writes, CP memory writes,
+    /// WAIT_REG_MEM and how each was met), to follow cross-queue waits.
+    fn label_log(&self, what: std::fmt::Arguments) {
+        if super::render::trace_frame() {
+            crate::info!("FRAME {} label {}", self.name, what);
+        }
+    }
+
     fn mem_log(&self, what: &str, addr: u64, len: u64, head: &[u32]) {
         static CFG: std::sync::OnceLock<Option<(u64, u64, bool)>> = std::sync::OnceLock::new();
         let Some((lo, hi, all)) = *CFG.get_or_init(|| {

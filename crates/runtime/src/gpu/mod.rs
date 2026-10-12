@@ -85,6 +85,41 @@ fn thread_cpu_100ns() -> u64 {
     let ft = |f: FILETIME| ((f.dwHighDateTime as u64) << 32) | f.dwLowDateTime as u64;
     ft(k) + ft(u)
 }
+
+/// Label changes, for WAIT_REG_MEM waiters (`wait_labels`): bumped when a
+/// batch is registered (its end-of-pipe values become pending, see
+/// `render::pending_label_value`), when a completed batch's writes have
+/// landed and when a command processor writes memory directly. Values the
+/// title's CPU code writes are not announced: waiters time out after a
+/// millisecond and look again.
+pub static LABEL_GEN: AtomicU64 = AtomicU64::new(0);
+static LABEL_WAITERS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static LABEL_MX: Mutex<()> = Mutex::new(());
+static LABEL_CV: Condvar = Condvar::new();
+
+/// Announces a label change (cheap when nobody waits).
+pub fn labels_changed() {
+    LABEL_GEN.fetch_add(1, Ordering::SeqCst);
+    if LABEL_WAITERS.load(Ordering::SeqCst) != 0 {
+        let _g = LABEL_MX.lock();
+        LABEL_CV.notify_all();
+    }
+}
+
+/// Waits until `labels_changed` runs after `seen` was read from `LABEL_GEN`
+/// (returns at once if it already has), or for `timeout`. (Callers re-check
+/// their condition after reading `seen`, then wait: no change is missed.)
+pub fn wait_labels(seen: u64, timeout: std::time::Duration) {
+    LABEL_WAITERS.fetch_add(1, Ordering::SeqCst);
+    {
+        let mut g = LABEL_MX.lock();
+        if LABEL_GEN.load(Ordering::SeqCst) == seen {
+            LABEL_CV.wait_for(&mut g, timeout);
+        }
+    }
+    LABEL_WAITERS.fetch_sub(1, Ordering::SeqCst);
+}
+
 /// CPU-write epochs (see `render::Renderer::new_epoch`): a sequence number
 /// bumped whenever the title may have written guest memory for the GPU, and
 /// its value at the last graphics submission / compute queue doorbell. A
@@ -299,6 +334,7 @@ impl Hooks for NullRenderer {
         for a in &actions {
             a.perform();
         }
+        labels_changed();
     }
     fn sync_range(&mut self, _cp: &CommandProcessor, _addr: u64, _len: u64) {}
 }
@@ -749,11 +785,52 @@ struct PerfSnap {
     ww_cached: u64,
     cpu_epochs: u64,
     gfx_cpu: u64,
+    proc_cpu: u64,
     batches: u64,
     dprof: [u64; 8],
     dprof_draws: u64,
     dsub: [u64; 6],
     tsc: u64,
+}
+
+/// The process's CPU time (all threads, user + kernel) in 100 ns units.
+fn process_cpu_100ns() -> u64 {
+    use windows_sys::Win32::Foundation::FILETIME;
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
+    let z = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+    let (mut c, mut e, mut k, mut u) = (z, z, z, z);
+    if unsafe { GetProcessTimes(GetCurrentProcess(), &mut c, &mut e, &mut k, &mut u) } == 0 {
+        return 0;
+    }
+    let ft = |f: FILETIME| ((f.dwHighDateTime as u64) << 32) | f.dwLowDateTime as u64;
+    ft(k) + ft(u)
+}
+
+/// Debug (SOTC_PERF=1): the clock the cores run at, in MHz, from a dependent
+/// multiply-rotate chain (4 cycles a step: 3 for the 64-bit multiply, 1 for
+/// the rotate; no algebra shortens it) timed by this thread's own cycle
+/// counter (time-stamp counter ticks, `tsc_hz`, while it runs: preemption
+/// does not count; the shortest of three runs). The host's power management
+/// moves it severalfold within and between runs: compare per-unit costs at
+/// similar clocks.
+fn clock_probe_mhz(tsc_hz: f64) -> f64 {
+    use windows_sys::Win32::System::Threading::GetCurrentThread;
+    use windows_sys::Win32::System::WindowsProgramming::QueryThreadCycleTime;
+    const STEPS: u32 = 100_000;
+    let a = std::hint::black_box(0x5851_F42D_4C95_7F2Du64);
+    let mut best = u64::MAX;
+    for _ in 0..3 {
+        let (mut c0, mut c1) = (0u64, 0u64);
+        unsafe { QueryThreadCycleTime(GetCurrentThread(), &mut c0) };
+        let mut x = std::hint::black_box(1u64);
+        for _ in 0..STEPS {
+            x = x.wrapping_mul(a).rotate_left(17);
+        }
+        std::hint::black_box(x);
+        unsafe { QueryThreadCycleTime(GetCurrentThread(), &mut c1) };
+        best = best.min(c1.saturating_sub(c0).max(1));
+    }
+    (STEPS * 4) as f64 * tsc_hz / best as f64 / 1e6
 }
 
 /// Debug (SOTC_PERF=1): per-second GPU-thread activity.
@@ -782,6 +859,7 @@ fn perf_log(prev: &mut Option<PerfSnap>) {
         ww_cached: r.writes.cached,
         cpu_epochs: CPU_EPOCH.load(Ordering::Relaxed),
         gfx_cpu: GFX_CPU_100NS.load(Ordering::Relaxed),
+        proc_cpu: process_cpu_100ns(),
         batches: r.last_seq,
         dprof: r.dprof,
         dprof_draws: r.dprof_draws,
@@ -804,7 +882,7 @@ fn perf_log(prev: &mut Option<PerfSnap>) {
         let ds: Vec<String> = render::DESC_PARTS.iter().enumerate().map(|(i, n)| format!("{n} {:.1}", now.dsub[i].wrapping_sub(p.dsub[i]) as f64 / hz * 1e6 / nd)).collect();
         crate::info!("draw µs/draw: {}; descriptor parts (all commands, per draw): {}", ph.join(", "), ds.join(", "));
         crate::info!(
-            "perf/s: flips {} draws {} dispatches {} passes {} barriers {} batches {} cpu epochs {} write-watch queries {} ({} pages; {} checks answered by this epoch's) uploads {} hashed {} MB | gpu busy {}ms (executing {}ms), cp sync waits {}ms, GPU thread CPU {}ms | flushes [{}] | {}{}",
+            "perf/s: flips {} draws {} dispatches {} passes {} barriers {} batches {} cpu epochs {} write-watch queries {} ({} pages; {} checks answered by this epoch's) uploads {} hashed {} MB | gpu busy {}ms (executing {}ms), cp sync waits {}ms, GPU thread CPU {}ms, process CPU {}ms, core clock {:.0} MHz | flushes [{}] | {}{}",
             now.frames - p.frames,
             now.draws - p.draws,
             now.dispatches - p.dispatches,
@@ -821,6 +899,8 @@ fn perf_log(prev: &mut Option<PerfSnap>) {
             (now.gpu_exec_ns - p.gpu_exec_ns) / 1_000_000,
             (now.sync_wait_ns - p.sync_wait_ns) / 1_000_000,
             now.gfx_cpu.saturating_sub(p.gfx_cpu) / 10_000,
+            now.proc_cpu.saturating_sub(p.proc_cpu) / 10_000,
+            clock_probe_mhz(hz),
             fl.join(", "),
             pr.join(", "),
             vram
@@ -843,7 +923,9 @@ fn perf_log(prev: &mut Option<PerfSnap>) {
                     (d.iter().any(|&v| v > 0)).then(|| format!("{} lock wait {} hold {} wait-reg {}", if q == 0 { "gfx".to_string() } else { format!("q{q}") }, d[0], d[1], d[2]))
                 })
                 .collect();
-            crate::info!("queues/s (ms): {}", qs.join("; "));
+            static LAST_XQ: AtomicU64 = AtomicU64::new(0);
+            let xq = cp::XQUEUE_WAIT_COUNT.load(Ordering::Relaxed);
+            crate::info!("queues/s (ms): {}; cross-queue in-batch waits {}", qs.join("; "), xq - LAST_XQ.swap(xq, Ordering::Relaxed));
         }
         let mut fills: Vec<((u64, u64, &'static str), (u64, u64))> = render::VCACHE_FILL_SITES.lock().take().map(|m| m.into_iter().collect()).unwrap_or_default();
         if !fills.is_empty() {
