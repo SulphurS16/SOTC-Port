@@ -7933,7 +7933,7 @@ fn res_summary(r: &ResolvedRes) -> String {
             let sel: String = (0..4).map(|c| ['0', '1', '?', '?', 'r', 'g', 'b', 'a'][((t.dst_sel >> (c * 3)) & 7) as usize]).collect();
             format!("T#{:#x} {}x{}x{} f{}/{} t{} ty{} arr{}..{} d{} lv{}..{} sel {}", t.base, t.width, t.height, t.layers(), t.dfmt, t.nfmt, t.tiling_index, t.ty, t.base_array, t.last_array, t.depth, t.base_level, t.last_level, sel)
         }
-        ResolvedRes::Sampler(_) => "S#".into(),
+        ResolvedRes::Sampler(s) => format!("S#{:08x}/{:08x}/{:08x}/{:08x}", s.0[0], s.0[1], s.0[2], s.0[3]),
     }
 }
 
