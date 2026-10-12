@@ -161,7 +161,13 @@ pub const XQUEUE_WAITS: usize = 31;
 /// A/B).
 pub const FWD_PIECES: usize = 32;
 
-const TABLE: [(&str, &str, i64); 33] = [
+/// Draws that cannot write depth or stencil leave their depth target's
+/// sampled copies valid, and stencil-only writes its depth copies
+/// (`render::depth_stencil_writes`, `depth_aspect_writes`; 1); 0 counts every
+/// draw with a depth target as a write of both (`SOTC_DEPTH_RO`; A/B).
+pub const DEPTH_RO: usize = 33;
+
+const TABLE: [(&str, &str, i64); 34] = [
     ("inbatch", "SOTC_INBATCH_WAITS", 1),
     ("batch_max", "SOTC_BATCH_MAX", 128),
     ("batch_idle", "SOTC_BATCH_IDLE", 64),
@@ -195,6 +201,7 @@ const TABLE: [(&str, &str, i64); 33] = [
     ("label_wait", "SOTC_LABEL_WAIT", 1),
     ("xqueue_waits", "SOTC_XQUEUE_WAITS", 0),
     ("fwd_pieces", "SOTC_FWD_PIECES", 1),
+    ("depth_ro", "SOTC_DEPTH_RO", 1),
 ];
 const UNSET: i64 = i64::MIN;
 static VALUES: [AtomicI64; TABLE.len()] = [const { AtomicI64::new(UNSET) }; TABLE.len()];

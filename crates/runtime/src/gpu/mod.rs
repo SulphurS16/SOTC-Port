@@ -578,7 +578,18 @@ fn gfx_thread() {
                     let prof = render::take_gpu_profile();
                     let total: u64 = prof.iter().map(|p| p.2).sum();
                     crate::info!("GPU profile since last report: {:.1} ms in {} timed operations", total as f64 / 1e6, prof.iter().map(|p| p.1).sum::<u64>());
-                    for (label, n, ns) in prof.iter().take(20) {
+                    // By kind: the label without its shader address.
+                    let mut kinds: std::collections::HashMap<&str, (u64, u64)> = std::collections::HashMap::new();
+                    for (label, n, ns) in &prof {
+                        let e = kinds.entry(label.split(" 0x").next().unwrap_or(label)).or_default();
+                        e.0 += n;
+                        e.1 += ns;
+                    }
+                    let mut kinds: Vec<(&str, (u64, u64))> = kinds.into_iter().collect();
+                    kinds.sort_by(|a, b| b.1 .1.cmp(&a.1 .1));
+                    let kinds: Vec<String> = kinds.iter().map(|(k, (n, ns))| format!("{k} {:.1} ms ({n}x)", *ns as f64 / 1e6)).collect();
+                    crate::info!("GPU profile by kind: {}", kinds.join(", "));
+                    for (label, n, ns) in prof.iter().take(40) {
                         crate::info!("  {:9.2} ms {:6}x {:8.1} us  {}", *ns as f64 / 1e6, n, *ns as f64 / 1e3 / *n as f64, label);
                     }
                 }
@@ -912,6 +923,13 @@ fn perf_log(prev: &mut Option<PerfSnap>) {
             let total: u64 = ups.iter().map(|&((_, s, _), n)| s * n).sum();
             let top: Vec<String> = ups.iter().take(8).map(|&((b, s, w), n)| format!("{n} x {b:#x}+{s:#x}{}", if w { " (written)" } else { "" })).collect();
             crate::info!("buffer uploads/s: {} MiB in {} bindings; largest: {}", total >> 20, ups.iter().map(|u| u.1).sum::<u64>(), top.join(", "));
+        }
+        // Depth/stencil copies for sampling of the second.
+        let mut dc: Vec<((u64, u32, u32, u32, u32, u32, u32, bool), u64)> = render::DEPTH_COPY_SITES.lock().take().map(|m| m.into_iter().collect()).unwrap_or_default();
+        if !dc.is_empty() {
+            dc.sort_by_key(|&(_, n)| std::cmp::Reverse(n));
+            let top: Vec<String> = dc.iter().take(8).map(|&((b, w, h, l, tw, th, tl, st), n)| format!("{n} x {b:#x} {w}x{h}x{l} as {tw}x{th}x{tl}{}", if st { " stencil" } else { "" })).collect();
+            crate::info!("depth copies for sampling/s: {}; {}", dc.iter().map(|d| d.1).sum::<u64>(), top.join(", "));
         }
         // Per command-processor queue: renderer lock wait / hold, WAIT_REG_MEM (ms).
         static LAST_Q: Mutex<Option<[[u64; 3]; 64]>> = Mutex::new(None);

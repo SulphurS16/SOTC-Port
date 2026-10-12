@@ -1148,6 +1148,10 @@ pub struct Renderer {
     vcache: Option<VCache>,
     /// RT image write counters for texture shadow copies.
     write_gen: FastMap<ImageKey, u64>,
+    /// Of a depth target's `write_gen` steps, those from draws that wrote
+    /// only its stencil: the depth values (and copies of them made for
+    /// sampling) stay valid across them.
+    stencil_only: FastMap<ImageKey, u64>,
     shadows: FastMap<(ImageKey, u32, u32, vk::Format), (ImageKey, u64)>,
     /// Attachments of the draw being prepared: their images keep their keys
     /// until it is recorded (`grow_levels` leaves them alone).
@@ -1372,6 +1376,7 @@ pub fn init() -> Result<(), String> {
             scratch_mem: None,
             vcache: None,
             write_gen: FastMap::default(),
+            stencil_only: FastMap::default(),
             shadows: FastMap::default(),
             draw_targets: smallvec::SmallVec::new(),
             grown: 0,
@@ -1502,6 +1507,11 @@ pub static WRITEBACK_SITES: parking_lot::Mutex<Option<HashMap<(u64, u64, bool), 
 /// (SOTC_PERF report per second).
 pub static BUFFER_UPLOAD_SITES: parking_lot::Mutex<Option<HashMap<(u64, u64, bool), u64>>> = parking_lot::Mutex::new(None);
 
+/// Depth/stencil copies for sampling (`depth_shadow_view`) by (source base,
+/// source width, height, layers, sampled width, height, layers, stencil) ->
+/// count (SOTC_PERF report per second).
+pub static DEPTH_COPY_SITES: parking_lot::Mutex<Option<HashMap<(u64, u32, u32, u32, u32, u32, u32, bool), u64>>> = parking_lot::Mutex::new(None);
+
 /// Full barriers and render-pass begins recorded (SOTC_PERF).
 pub static BARRIERS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub static PASS_BEGINS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -1521,6 +1531,25 @@ fn global_barrier(cmd: vk::CommandBuffer) {
     unsafe {
         c.device.cmd_pipeline_barrier(cmd, vk::PipelineStageFlags::ALL_COMMANDS, vk::PipelineStageFlags::ALL_COMMANDS, vk::DependencyFlags::empty(), &[mb], &[], &[]);
     }
+}
+
+/// Whether a draw can change its depth target's depth values: depth writes
+/// with the depth test on (DB_DEPTH_CONTROL Z_ENABLE + Z_WRITE_ENABLE) or a
+/// depth clear (DB_RENDER_CONTROL DEPTH_CLEAR_ENABLE).
+fn depth_aspect_writes(regs: &Regs) -> bool {
+    regs.ctx(0xA200) & 6 == 6 || regs.ctx(0xA000) & 1 != 0
+}
+
+/// Whether a draw can change its depth target: depth writes with the depth
+/// test on (DB_DEPTH_CONTROL Z_ENABLE + Z_WRITE_ENABLE), stencil writes
+/// (STENCIL_ENABLE, a non-zero write mask, an operation other than KEEP in
+/// DB_STENCIL_CONTROL) or a depth/stencil clear (DB_RENDER_CONTROL).
+fn depth_stencil_writes(regs: &Regs) -> bool {
+    let dctl = regs.ctx(0xA200);
+    let depth = dctl & 6 == 6;
+    let masks = (regs.ctx(0xA10C) >> 16) & 0xFF != 0 || (regs.ctx(0xA10D) >> 16) & 0xFF != 0;
+    let stencil = dctl & 1 != 0 && masks && regs.ctx(0xA10B) & 0xFF_FFFF != 0;
+    depth || stencil || regs.ctx(0xA000) & 3 != 0
 }
 
 fn f32r(v: u32) -> f32 {
@@ -2201,6 +2230,9 @@ impl Renderer {
         }
         if let Some(g) = self.write_gen.remove(&old) {
             self.write_gen.insert(new, g);
+        }
+        if let Some(g) = self.stencil_only.remove(&old) {
+            self.stencil_only.insert(new, g);
         }
         self.shadows.retain(|sk, (dk, _)| sk.0 != old && *dk != old);
         self.image_bytes -= o.bytes;
@@ -3610,7 +3642,10 @@ impl Renderer {
             let img = self.images.get_mut(&src).unwrap();
             return img.view(src.format, 0, view_type, false, base_layer, layer_count);
         }
-        let wgen = self.write_gen.get(&src).copied().unwrap_or(0);
+        // (Depth copies: stencil-only writes since the last copy leave it
+        // valid; `tune depth_ro 0` recopies after any write.)
+        let unchanged = if stencil || crate::tune::get(crate::tune::DEPTH_RO) == 0 { 0 } else { self.stencil_only.get(&src).copied().unwrap_or(0) };
+        let wgen = self.write_gen.get(&src).copied().unwrap_or(0).saturating_sub(unchanged);
         let skey = (src, t.width, t.height, vfmt);
         let dst_key = ImageKey { base: t.base ^ 0x4000_0000_0000_0000, width: t.width, height: t.height, layers: layer_count, levels: 1, format: vfmt, depth: false, ty3d: false };
         let fresh = self.shadows.get(&skey).is_some_and(|&(k, g)| g == wgen && k == dst_key);
@@ -3642,6 +3677,12 @@ impl Renderer {
             }
             self.barrier_needed = true;
             self.mark(|| if stencil { "stencil copy for sampling".into() } else { "depth copy for sampling".into() });
+            if perf_on() {
+                *DEPTH_COPY_SITES.lock().get_or_insert_with(HashMap::new).entry((src.base, src.width, src.height, src.layers, t.width, t.height, layer_count, stencil)).or_default() += 1;
+            }
+            if trace_frame() {
+                crate::info!("FRAME {} copy for sampling: {:#x} {}x{}x{} as {}x{}x{} {:?} (write generation {wgen})", if stencil { "stencil" } else { "depth" }, src.base, src.width, src.height, src.layers, t.width, t.height, layer_count, vfmt);
+            }
             self.shadows.insert(skey, (dst_key, wgen));
             self.images.get_mut(&dst_key).unwrap().gpu_written = true;
         }
@@ -5016,7 +5057,11 @@ impl Renderer {
             }
             *self.write_gen.entry(a.key).or_default() += 1;
         }
-        if let Some(d) = depth {
+        // (Only draws that can change depth or stencil values make the
+        // target's sampled copies stale: passes that depth-test read-only
+        // and sample the depth buffer recopied it for every draw, ~400 full
+        // copies a frame in the Shrine; `tune depth_ro` 0 for the old way.)
+        if let Some(d) = depth.filter(|_| depth_stencil_writes(regs) || crate::tune::get(crate::tune::DEPTH_RO) == 0) {
             self.mark_stale(d.key);
             if let Some(img) = self.images.get_mut(&d.key) {
                 img.gpu_written = true;
@@ -5025,6 +5070,12 @@ impl Renderer {
                 img.last_write_frame = super::FRAMES.load(std::sync::atomic::Ordering::Relaxed);
             }
             *self.write_gen.entry(d.key).or_default() += 1;
+            // (Stencil-volume decals and lights: two stencil-only draws each
+            // whose shaders sample the depth -- 470 of 484 depth copies of a
+            // Shrine frame.)
+            if !depth_aspect_writes(regs) {
+                *self.stencil_only.entry(d.key).or_default() += 1;
+            }
         }
         phase!(6);
         let c = ctx();
@@ -7238,6 +7289,7 @@ impl Renderer {
                 }
             }
             self.write_gen.remove(k);
+            self.stencil_only.remove(k);
             if self.evicted_keys.len() >= 1 << 16 {
                 self.evicted_keys.clear();
             }
