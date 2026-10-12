@@ -8170,9 +8170,19 @@ fn note_pipeline(t0: std::time::Instant, what: impl FnOnce() -> String) {
     let ns = t0.elapsed().as_nanos() as u64;
     PIPELINES_MADE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     PIPELINE_NS.fetch_add(ns, std::sync::atomic::Ordering::Relaxed);
+    // SOTC_PIPELINE_LOG=1: every creation, its time and `tune structured`
+    // (compile-time comparisons, with SOTC_SPIRV_SALT for cold caches).
+    static LOG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let log = *LOG.get_or_init(|| std::env::var("SOTC_PIPELINE_LOG").is_ok_and(|v| v != "0"));
     let mut g = PIPELINE_SLOWEST.lock();
-    if g.as_ref().is_none_or(|s| ns > s.0) {
-        *g = Some((ns, what()));
+    if log || g.as_ref().is_none_or(|s| ns > s.0) {
+        let w = what();
+        if log {
+            crate::info!("pipeline created in {:.1} ms: {w} (structured {})", ns as f64 / 1e6, crate::tune::get(crate::tune::STRUCTURED));
+        }
+        if g.as_ref().is_none_or(|s| ns > s.0) {
+            *g = Some((ns, w));
+        }
     }
 }
 /// Debugging (control command `nostencil`): pixel shaders whose draws run

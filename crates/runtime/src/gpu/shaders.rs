@@ -463,6 +463,12 @@ pub fn debug_vs_pos(addr: u64) -> bool {
 /// straight-line, structured, dispatcher).
 pub static CONTROL_FLOW: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
 
+/// SOTC_SPIRV_SALT=<n> (debug): see `Spec::salt`.
+fn spirv_salt() -> u32 {
+    static S: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *S.get_or_init(|| std::env::var("SOTC_SPIRV_SALT").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0))
+}
+
 pub fn prepare(sr: &StageRegs) -> Result<Prepared, String> {
     prepare_tess(sr, TessSpec::default())
 }
@@ -656,6 +662,7 @@ pub fn prepare_tess(sr: &StageRegs, mut tess: TessSpec) -> Result<Prepared, Stri
         wave_mbcnt: crate::tune::get(crate::tune::WAVE_MBCNT) != 0,
         structured: crate::tune::get(crate::tune::STRUCTURED) != 0,
         lds_lockstep: crate::tune::get(crate::tune::LDS_LOCKSTEP) != 0,
+        salt: spirv_salt(),
     };
     match sr.stage {
         Stage::Fragment => {

@@ -212,6 +212,10 @@ pub struct Spec {
     /// Lockstep LDS barriers (`T::lockstep`) in compute programs outside
     /// wave mode with structured control flow (or none).
     pub lds_lockstep: bool,
+    /// Debug: a nonzero value goes into every module as an unused constant,
+    /// so it misses every SPIR-V-keyed cache (the driver's included):
+    /// compile times measured cold.
+    pub salt: u32,
 }
 
 /// Clip/cull distances of a vertex shader's extra position exports
@@ -1449,6 +1453,9 @@ pub fn translate(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
         tr.decorate_binding(bits, bnd);
         tr.dirty = Some((info, bits));
     }
+    if spec.salt != 0 {
+        let _ = tr.u(spec.salt);
+    }
     // Control flow (planned here: it decides how registers are held).
     let starts = block_starts(code);
     let ranges = block_ranges(code, &starts);
@@ -2038,6 +2045,7 @@ mod tests {
             wave_mbcnt: true,
             structured: true,
             lds_lockstep: true,
+            salt: 0,
         }
     }
 
