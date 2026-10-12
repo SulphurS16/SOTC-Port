@@ -488,22 +488,35 @@ pub fn texture_bytes(t: &Tsharp, layers: u32) -> u64 {
 
 pub struct Samplers {
     map: HashMap<[u32; 4], vk::Sampler>,
+    /// `tune::CMP_FILTER` the cached samplers were made with (a change
+    /// starts a new cache; the old samplers may still be in use: kept).
+    cmp_filter: i64,
 }
 
 impl Samplers {
     pub fn new() -> Samplers {
-        Samplers { map: HashMap::new() }
+        Samplers { map: HashMap::new(), cmp_filter: 0 }
     }
     pub fn get(&mut self, s: &Ssharp) -> Result<vk::Sampler, String> {
+        let cmp_filter = crate::tune::get(crate::tune::CMP_FILTER);
+        if cmp_filter != self.cmp_filter {
+            self.map = HashMap::new();
+            self.cmp_filter = cmp_filter;
+        }
         if let Some(&v) = self.map.get(&s.0) {
             return Ok(v);
         }
         let c = ctx();
         let filt = |f: u32| if f == 0 { vk::Filter::NEAREST } else { vk::Filter::LINEAR };
+        let (mag, min) = match cmp_filter {
+            1 if s.compare_func() != 0 => (vk::Filter::NEAREST, vk::Filter::NEAREST),
+            2 if s.compare_func() != 0 => (vk::Filter::LINEAR, vk::Filter::LINEAR),
+            _ => (filt(s.mag_filter()), filt(s.min_filter() & 1)),
+        };
         let aniso = s.min_filter() >= 2 && s.max_aniso() > 0;
         let sci = vk::SamplerCreateInfo::default()
-            .mag_filter(filt(s.mag_filter()))
-            .min_filter(filt(s.min_filter() & 1))
+            .mag_filter(mag)
+            .min_filter(min)
             .mipmap_mode(if s.mip_filter() == 2 { vk::SamplerMipmapMode::LINEAR } else { vk::SamplerMipmapMode::NEAREST })
             .address_mode_u(desc::vk_address_mode(s.clamp(0)))
             .address_mode_v(desc::vk_address_mode(s.clamp(1)))

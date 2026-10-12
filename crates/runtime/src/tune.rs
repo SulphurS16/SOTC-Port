@@ -142,7 +142,11 @@ pub const WAVE_BALLOT: usize = 27;
 /// (GPU-culled) draw one instance (`SOTC_INDIRECT_FORCE`, 0 = off).
 pub const INDIRECT_FORCE: usize = 28;
 
-const TABLE: [(&str, &str, i64); 29] = [
+/// Debugging: filtering of depth-compare samplers (`SOTC_CMP_FILTER`, 0 = as
+/// the S# says, 1 = nearest, 2 = linear), to A/B shadow-map filtering.
+pub const CMP_FILTER: usize = 29;
+
+const TABLE: [(&str, &str, i64); 30] = [
     ("inbatch", "SOTC_INBATCH_WAITS", 1),
     ("batch_max", "SOTC_BATCH_MAX", 128),
     ("batch_idle", "SOTC_BATCH_IDLE", 64),
@@ -172,6 +176,7 @@ const TABLE: [(&str, &str, i64); 29] = [
     ("depth_equal", "SOTC_DEPTH_EQUAL", 0),
     ("wave_ballot", "SOTC_WAVE_BALLOT", 1),
     ("indirect_force", "SOTC_INDIRECT_FORCE", 0),
+    ("cmp_filter", "SOTC_CMP_FILTER", 0),
 ];
 const UNSET: i64 = i64::MIN;
 static VALUES: [AtomicI64; TABLE.len()] = [const { AtomicI64::new(UNSET) }; TABLE.len()];

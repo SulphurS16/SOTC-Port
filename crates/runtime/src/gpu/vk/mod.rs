@@ -191,6 +191,16 @@ pub fn init() -> Result<(), String> {
         }
         let (pdev, qf, props) = chosen.ok_or("no Vulkan device with graphics+compute")?;
         let device_name = CStr::from_ptr(props.device_name.as_ptr()).to_string_lossy().into_owned();
+        // (Shadow maps are sampled with depth compares through linear
+        // samplers: hardware PCF needs linear filtering of the depth format.)
+        let linear: Vec<String> = [vk::Format::D16_UNORM, vk::Format::D32_SFLOAT, vk::Format::D32_SFLOAT_S8_UINT]
+            .iter()
+            .map(|&f| {
+                let p = instance.get_physical_device_format_properties(pdev, f);
+                format!("{f:?} {}", p.optimal_tiling_features.contains(vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_LINEAR))
+            })
+            .collect();
+        crate::info!("depth formats with linear filtering: {}", linear.join(", "));
         let prio = [1.0f32];
         let qci = [vk::DeviceQueueCreateInfo::default().queue_family_index(qf).queue_priorities(&prio)];
         let host_import = instance
