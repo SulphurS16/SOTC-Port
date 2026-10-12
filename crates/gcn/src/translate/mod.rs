@@ -212,6 +212,10 @@ pub struct Spec {
     /// Lockstep LDS barriers (`T::lockstep`) in compute programs outside
     /// wave mode with structured control flow (or none).
     pub lds_lockstep: bool,
+    /// How stores mark the pages of written buffers dirty (`mem::mark_dirty`):
+    /// 0, per store with subgroup operations combining a subgroup's lanes;
+    /// 1, per invocation when the page differs from the one it marked last.
+    pub dirty_mode: u8,
     /// Debug: a nonzero value goes into every module as an unused constant,
     /// so it misses every SPIR-V-keyed cache (the driver's included):
     /// compile times measured cold.
@@ -499,6 +503,9 @@ pub(crate) struct T<'a> {
     pub dirty: Option<(Word, Word)>,
     /// Per written buffer: its DirtyInfo (bitmap base, head, limit).
     pub dirty_res: HashMap<usize, (Word, Word, Word)>,
+    /// `Spec::dirty_mode` 1: per written buffer, the page this invocation
+    /// marked last (a Function variable).
+    pub dirty_last: HashMap<usize, Word>,
     pub lane_id: Option<Word>,
     /// SubgroupLocalInvocationId input (created on first use).
     pub sg_lane_var: Option<Word>,
@@ -1360,6 +1367,7 @@ pub fn translate(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
         gds: None,
         dirty: None,
         dirty_res: HashMap::default(),
+        dirty_last: HashMap::default(),
         lane_id: None,
         sg_lane_var: None,
         lane_slots: HashMap::default(),
@@ -1504,6 +1512,17 @@ pub fn translate(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
     tr.scc = tr.b.variable(tr.t.fn_bool, None, StorageClass::Function, None);
     tr.pc_var = tr.b.variable(tr.t.fn_u32, None, StorageClass::Function, None);
     let lds_i = tr.b.variable(tr.t.fn_u32, None, StorageClass::Function, None);
+    // (Function variables belong in the first block: rspirv places them in
+    // the current one, and `zero_lds` below opens new blocks.)
+    if spec.dirty_mode == 1 {
+        let none = tr.u(u32::MAX);
+        for (i, r) in plan.resources.iter().enumerate() {
+            if r.kind == ResKind::Buffer && r.written {
+                let var = tr.b.variable(tr.t.fn_u32, None, StorageClass::Function, Some(none));
+                tr.dirty_last.insert(i, var);
+            }
+        }
+    }
     if tr.wave {
         tr.wave_seq = Some(tr.b.variable(tr.t.fn_u32, None, StorageClass::Function, None));
         tr.wave_lane_seq = Some(tr.b.variable(tr.t.fn_u32, None, StorageClass::Function, None));
@@ -2045,6 +2064,7 @@ mod tests {
             wave_mbcnt: true,
             structured: true,
             lds_lockstep: true,
+            dirty_mode: 1,
             salt: 0,
         }
     }

@@ -840,6 +840,9 @@ pub fn buffer(tr: &mut T, ins: &Inst) -> R<()> {
 fn mark_dirty(tr: &mut T, r: usize, first: Word, last: Word) -> R<()> {
     let Some((_, bits)) = tr.dirty else { return Ok(()) };
     let Some(&(base, head, limit)) = tr.dirty_res.get(&r) else { return Ok(()) };
+    if let Some(&last_var) = tr.dirty_last.get(&r) {
+        return mark_dirty_last(tr, bits, (base, head, limit), last_var, first, last);
+    }
     let u = tr.t.u32;
     let bt = tr.t.bool_;
     let sg = tr.u(spirv::Scope::Subgroup as u32);
@@ -881,6 +884,51 @@ fn mark_dirty(tr: &mut T, r: usize, first: Word, last: Word) -> R<()> {
         tr.b.branch(m2).map_err(|x| format!("{x:?}"))?;
         e(tr.b.begin_block(Some(m2)))?;
     }
+    tr.b.branch(merge).map_err(|x| format!("{x:?}"))?;
+    e(tr.b.begin_block(Some(merge)))?;
+    Ok(())
+}
+
+/// `mark_dirty` with `Spec::dirty_mode` 1: no subgroup operations (inside
+/// the stores' per-lane branches they made the driver's compiles ~3.5x
+/// slower per instruction -- cs 0x105fcef600, 324 stores, 57-138 s): an
+/// invocation sets the bit of a page when it differs from the page it
+/// marked last (and the store's last byte's page, when that crosses over).
+fn mark_dirty_last(tr: &mut T, bits: Word, (base, head, limit): (Word, Word, Word), last_var: Word, first: Word, last: Word) -> R<()> {
+    let u = tr.t.u32;
+    let bt = tr.t.bool_;
+    let dev = tr.u(spirv::Scope::Device as u32);
+    let sem = tr.u(0);
+    let k12 = tr.u(12);
+    let page = |tr: &mut T, at: Word| -> R<Word> {
+        let a = e(tr.b.i_add(u, None, at, head))?;
+        e(tr.b.shift_right_logical(u, None, a, k12))
+    };
+    let pf = page(tr, first)?;
+    let pl = page(tr, last)?;
+    let prev = e(tr.b.load(u, None, last_var, None, []))?;
+    let changed = e(tr.b.i_not_equal(bt, None, pf, prev))?;
+    let crosses = e(tr.b.i_not_equal(bt, None, pl, pf))?;
+    let any = e(tr.b.logical_or(bt, None, changed, crosses))?;
+    let act = tr.active()?;
+    let go = e(tr.b.logical_and(bt, None, act, any))?;
+    let merge = tr.b.id();
+    let body = tr.b.id();
+    tr.b.selection_merge(merge, spirv::SelectionControl::NONE).map_err(|x| format!("{x:?}"))?;
+    tr.b.branch_conditional(go, body, merge, []).map_err(|x| format!("{x:?}"))?;
+    e(tr.b.begin_block(Some(body)))?;
+    for p in [pf, pl] {
+        let (k5, k31, one) = (tr.u(5), tr.u(31), tr.u(1));
+        let word = e(tr.b.shift_right_logical(u, None, p, k5))?;
+        let word = tr.glsl2(u, GLOp::UMin, word, limit)?;
+        let word = e(tr.b.i_add(u, None, word, base))?;
+        let bit_i = e(tr.b.bitwise_and(u, None, p, k31))?;
+        let bit = e(tr.b.shift_left_logical(u, None, one, bit_i))?;
+        let z = tr.u(0);
+        let ptr = e(tr.b.access_chain(tr.t.sb_u32, None, bits, [z, word]))?;
+        e(tr.b.atomic_or(u, None, ptr, dev, sem, bit))?;
+    }
+    tr.b.store(last_var, pl, None, []).map_err(|x| format!("{x:?}"))?;
     tr.b.branch(merge).map_err(|x| format!("{x:?}"))?;
     e(tr.b.begin_block(Some(merge)))?;
     Ok(())

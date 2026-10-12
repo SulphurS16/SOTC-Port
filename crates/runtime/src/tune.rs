@@ -213,7 +213,18 @@ pub const STRUCTURED: usize = 41;
 /// `Spec::lds_lockstep`).
 pub const LDS_LOCKSTEP: usize = 42;
 
-const TABLE: [(&str, &str, i64); 43] = [
+/// Compute pipeline prefetch: scan submitted work for new compute shaders
+/// and build their pipelines on worker threads (`SOTC_CS_PREFETCH`, 1; 0:
+/// no new scans; see `gpu::prefetch`).
+pub const CS_PREFETCH: usize = 43;
+
+/// How shaders mark the pages of written buffers dirty (`SOTC_DIRTY_MODE`,
+/// see `Spec::dirty_mode`): 0, per store with subgroup operations; 1 (the
+/// default), per invocation when the page changes -- drivers compile it
+/// much faster (cs 0x105fcef600: 20 s vs 178 s, run 20261012-221148).
+pub const DIRTY_MODE: usize = 44;
+
+const TABLE: [(&str, &str, i64); 45] = [
     ("inbatch", "SOTC_INBATCH_WAITS", 1),
     ("batch_max", "SOTC_BATCH_MAX", 128),
     ("batch_idle", "SOTC_BATCH_IDLE", 64),
@@ -257,6 +268,8 @@ const TABLE: [(&str, &str, i64); 43] = [
     ("wave_mbcnt", "SOTC_WAVE_MBCNT", 1),
     ("structured", "SOTC_STRUCTURED", 1),
     ("lds_lockstep", "SOTC_LDS_LOCKSTEP", 1),
+    ("cs_prefetch", "SOTC_CS_PREFETCH", 1),
+    ("dirty_mode", "SOTC_DIRTY_MODE", 1),
 ];
 const UNSET: i64 = i64::MIN;
 static VALUES: [AtomicI64; TABLE.len()] = [const { AtomicI64::new(UNSET) }; TABLE.len()];

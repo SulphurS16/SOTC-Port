@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 
 pub const CE_RAM_DWORDS: usize = 0x3000;
 
+#[derive(Clone)]
 pub struct Regs {
     pub ctx: Vec<u32>,
     pub sh: Vec<u32>,

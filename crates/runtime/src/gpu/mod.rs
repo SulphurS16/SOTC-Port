@@ -3,6 +3,7 @@
 pub mod cp;
 pub mod desc;
 pub mod pm4;
+pub mod prefetch;
 pub mod render;
 pub mod resources;
 pub mod shaders;
@@ -57,6 +58,8 @@ pub struct ComputeRing {
     pub read_ptr_addr: u64,
     pub read_dw: u32,
     pub pending_to: Option<u32>,
+    /// Where the compute pipeline prefetch scanned up to (`prefetch`).
+    pub scanned_dw: u32,
 }
 
 struct ComputeQueue {
@@ -390,6 +393,7 @@ pub fn submit(mut s: Submission) {
         let roots: Vec<(u64, u32)> = s.dcb.iter().chain(s.ccb.iter()).copied().filter(|&(a, n)| a != 0 && n != 0).collect();
         s.captured = cp::capture(&roots);
     }
+    prefetch::scan_submission(&s.dcb, &s.captured);
     let q = gfx_queue();
     SUBMITS.fetch_add(1, Ordering::Relaxed);
     let mut g = q.pending.lock();
@@ -532,6 +536,12 @@ fn gfx_thread() {
                 crate::info!("texture validations: {} unwritten, {} hashed ({} MiB hashed in total)", r.writes.clean, r.writes.dirty, r.hashed_bytes >> 20);
                 let cf: Vec<u64> = shaders::CONTROL_FLOW.iter().map(|c| c.load(Ordering::Relaxed)).collect();
                 crate::info!("shader translations: {} straight-line, {} structured, {} as a dispatcher loop", cf[0], cf[1], cf[2]);
+                crate::info!(
+                    "compute pipeline prefetch: {} built ahead, {} taken by dispatches, {} ms waited for builds in progress",
+                    prefetch::PREFETCHED.load(Ordering::Relaxed),
+                    prefetch::TAKEN.load(Ordering::Relaxed),
+                    prefetch::WAIT_NS.load(Ordering::Relaxed) / 1_000_000
+                );
                 if let Some((mib, n, copied, hits)) = r.vcache_stats() {
                     let (big, valid, gran) = r.vcache_usage();
                     let big: Vec<String> = big.iter().map(|(lo, m, v)| format!("{lo:#x} {m} MiB ({v} current)")).collect();
@@ -616,7 +626,7 @@ pub fn map_compute_queue(pipe: u32, queue: u32, base: u64, size_dw: u32, read_pt
     }
     let vq = (pipe * 8 + queue + 1) as usize;
     let cq: &'static ComputeQueue = Box::leak(Box::new(ComputeQueue {
-        ring: Mutex::new(ComputeRing { base, size_dw, read_ptr_addr: read_ptr, read_dw: 0, pending_to: None }),
+        ring: Mutex::new(ComputeRing { base, size_dw, read_ptr_addr: read_ptr, read_dw: 0, pending_to: None, scanned_dw: 0 }),
         cv: Condvar::new(),
     }));
     {
@@ -640,8 +650,15 @@ pub fn ding_dong(vq: u32, next_dw: u32) {
     let c = COMPUTE.lock().get(vq as usize).copied().flatten();
     match c {
         Some(cq) => {
-            cq.ring.lock().pending_to = Some(next_dw);
+            let (base, size, from, to) = {
+                let mut r = cq.ring.lock();
+                r.pending_to = Some(next_dw);
+                let to = next_dw & (r.size_dw - 1);
+                let from = std::mem::replace(&mut r.scanned_dw, to);
+                (r.base, r.size_dw, from, to)
+            };
             cq.cv.notify_one();
+            prefetch::scan_ring(base, size, from, to);
         }
         None => crate::error!("sceGnmDingDong on unmapped vqueue {vq}"),
     }

@@ -56,6 +56,64 @@ struct Pipe {
     set_layout: vk::DescriptorSetLayout,
 }
 
+/// A compute pipeline's objects (`build_compute_pipeline`).
+pub type PipeParts = (vk::Pipeline, vk::PipelineLayout, vk::DescriptorSetLayout);
+
+/// Creates the pipeline of compute shader `cs` as dispatches use it (its
+/// own descriptor set and pipeline layouts; the shader module only for the
+/// creation). Thread-safe: the dispatch path and the prefetch workers
+/// (`prefetched`) both use it.
+pub fn build_compute_pipeline(cs: &Prepared, prefetched: bool) -> Result<PipeParts, String> {
+    let c = ctx();
+    let m = unsafe { c.device.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&cs.translated.out.spirv), None) }.map_err(|e| format!("vkCreateShaderModule: {e}"))?;
+    let made = (|| {
+        let set_layout = set_layout_of(&[cs])?;
+        let layouts = [set_layout];
+        let layout = unsafe { c.device.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().set_layouts(&layouts), None) }.map_err(|e| e.to_string())?;
+        let stage = vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::COMPUTE).module(m).name(c"main");
+        let ci = vk::ComputePipelineCreateInfo::default().stage(stage).layout(layout).flags(vk::PipelineCreateFlags::DISPATCH_BASE);
+        let t0 = std::time::Instant::now();
+        let pipeline = unsafe { c.device.create_compute_pipelines(pipeline_cache(), &[ci], None) }.map_err(|(_, e)| format!("vkCreateComputePipelines: {e}"))?[0];
+        let tag = if prefetched { " (prefetched)" } else { "" };
+        note_pipeline(t0, || format!("cs {:#x}{tag}", cs.addr));
+        pipeline_cache_dirty();
+        let ms = t0.elapsed().as_millis();
+        if ms >= 100 {
+            crate::info!("compute pipeline for cs {:#x} ({} SPIR-V words) took {ms} ms to create{tag}", cs.addr, cs.translated.out.spirv.len());
+        }
+        Ok((pipeline, layout, set_layout))
+    })();
+    unsafe { c.device.destroy_shader_module(m, None) };
+    made
+}
+
+/// The descriptor set layout of `stages`' bindings.
+fn set_layout_of(stages: &[&Prepared]) -> Result<vk::DescriptorSetLayout, String> {
+    let mut bindings = Vec::new();
+    for p in stages {
+        let flags = match (p.stage, p.tess) {
+            (Stage::Vertex, TessRole::Ds) => vk::ShaderStageFlags::TESSELLATION_EVALUATION,
+            (Stage::Vertex, _) => vk::ShaderStageFlags::VERTEX,
+            (Stage::Fragment, _) => vk::ShaderStageFlags::FRAGMENT,
+            (Stage::Compute, _) => vk::ShaderStageFlags::COMPUTE,
+        };
+        if p.tess == TessRole::Ds {
+            // The generated control stage's factor buffer.
+            bindings.push(vk::DescriptorSetLayoutBinding::default().binding(TESS_TF_BINDING).descriptor_type(vk::DescriptorType::STORAGE_BUFFER).descriptor_count(1).stage_flags(vk::ShaderStageFlags::TESSELLATION_CONTROL));
+        }
+        for b in &p.translated.out.bindings {
+            let ty = match b.kind {
+                BindingKind::SgprData | BindingKind::Buffer(_) | BindingKind::Gds | BindingKind::DebugOut | BindingKind::Lds | BindingKind::DirtyInfo | BindingKind::DirtyBits => vk::DescriptorType::STORAGE_BUFFER,
+                BindingKind::Image(_) => vk::DescriptorType::SAMPLED_IMAGE,
+                BindingKind::StorageImage(_) => vk::DescriptorType::STORAGE_IMAGE,
+                BindingKind::Sampler(_) => vk::DescriptorType::SAMPLER,
+            };
+            bindings.push(vk::DescriptorSetLayoutBinding::default().binding(b.binding).descriptor_type(ty).descriptor_count(1).stage_flags(flags));
+        }
+    }
+    unsafe { ctx().device.create_descriptor_set_layout(&vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings), None) }.map_err(|e| format!("descriptor set layout: {e}"))
+}
+
 /// Pipeline cache persisted in `local-data/pipeline-cache.bin`: pipelines
 /// the driver compiled in earlier runs load from it (the title's largest
 /// compute shader alone takes ~38 s to compile; loading compiled ~50 s of
@@ -2027,29 +2085,7 @@ impl Renderer {
     }
 
     fn set_layout(&mut self, stages: &[&Prepared]) -> Result<vk::DescriptorSetLayout, String> {
-        let mut bindings = Vec::new();
-        for p in stages {
-            let flags = match (p.stage, p.tess) {
-                (Stage::Vertex, TessRole::Ds) => vk::ShaderStageFlags::TESSELLATION_EVALUATION,
-                (Stage::Vertex, _) => vk::ShaderStageFlags::VERTEX,
-                (Stage::Fragment, _) => vk::ShaderStageFlags::FRAGMENT,
-                (Stage::Compute, _) => vk::ShaderStageFlags::COMPUTE,
-            };
-            if p.tess == TessRole::Ds {
-                // The generated control stage's factor buffer.
-                bindings.push(vk::DescriptorSetLayoutBinding::default().binding(TESS_TF_BINDING).descriptor_type(vk::DescriptorType::STORAGE_BUFFER).descriptor_count(1).stage_flags(vk::ShaderStageFlags::TESSELLATION_CONTROL));
-            }
-            for b in &p.translated.out.bindings {
-                let ty = match b.kind {
-                    BindingKind::SgprData | BindingKind::Buffer(_) | BindingKind::Gds | BindingKind::DebugOut | BindingKind::Lds | BindingKind::DirtyInfo | BindingKind::DirtyBits => vk::DescriptorType::STORAGE_BUFFER,
-                    BindingKind::Image(_) => vk::DescriptorType::SAMPLED_IMAGE,
-                    BindingKind::StorageImage(_) => vk::DescriptorType::STORAGE_IMAGE,
-                    BindingKind::Sampler(_) => vk::DescriptorType::SAMPLER,
-                };
-                bindings.push(vk::DescriptorSetLayoutBinding::default().binding(b.binding).descriptor_type(ty).descriptor_count(1).stage_flags(flags));
-            }
-        }
-        unsafe { ctx().device.create_descriptor_set_layout(&vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings), None) }.map_err(|e| format!("descriptor set layout: {e}"))
+        set_layout_of(stages)
     }
 
     fn rect_gs(&mut self, params: u32) -> Result<vk::ShaderModule, String> {
@@ -6164,21 +6200,15 @@ impl Renderer {
         }
         let key = cs.translated.key_hash ^ cs.addr;
         if !self.cs_pipes.contains_key(&key) {
-            let c = ctx();
-            let m = self.module(key, &cs.translated.out.spirv)?;
-            let set_layout = self.set_layout(&[&cs])?;
-            let layouts = [set_layout];
-            let layout = unsafe { c.device.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().set_layouts(&layouts), None) }.map_err(|e| e.to_string())?;
-            let stage = vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::COMPUTE).module(m).name(c"main");
-            let ci = vk::ComputePipelineCreateInfo::default().stage(stage).layout(layout).flags(vk::PipelineCreateFlags::DISPATCH_BASE);
-            let t0 = std::time::Instant::now();
-            let pipeline = unsafe { c.device.create_compute_pipelines(pipeline_cache(), &[ci], None) }.map_err(|(_, e)| format!("vkCreateComputePipelines: {e}"))?[0];
-            note_pipeline(t0, || format!("cs {:#x}", cs.addr));
-            pipeline_cache_dirty();
-            let ms = t0.elapsed().as_millis();
-            if ms >= 100 {
-                crate::info!("compute pipeline for cs {:#x} ({} SPIR-V words) took {ms} ms to create", cs.addr, cs.translated.out.spirv.len());
-            }
+            // (Built ahead by a prefetch worker, or here: see `prefetch`.)
+            let (pipeline, layout, set_layout) = match super::prefetch::claim(key) {
+                Some(p) => p,
+                None => {
+                    let made = build_compute_pipeline(&cs, false);
+                    super::prefetch::built(key);
+                    made?
+                }
+            };
             self.cs_pipes.insert(key, Pipe { pipeline, layout, set_layout });
         }
         let (pipeline, layout, set_layout) = {
