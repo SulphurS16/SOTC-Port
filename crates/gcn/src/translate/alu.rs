@@ -72,6 +72,7 @@ pub fn scalar(tr: &mut T, ins: &Inst) -> R<()> {
                         let sem = tr.u((rspirv::spirv::MemorySemantics::ACQUIRE_RELEASE | mem).bits());
                         tr.b.control_barrier(wg, wg, sem).map_err(|x| format!("{x:?}"))?;
                         tr.lds_since = [false; 3];
+                        tr.lds_phase = 0;
                     }
                 }
                 _ => tr.warn(format!("{:#x}: unsupported {}", ins.pc, ins.name())),

@@ -530,6 +530,8 @@ fn gfx_thread() {
                 let mips: Vec<String> = render::GPU_MIP_STAT_NAMES.iter().zip(render::GPU_MIP_STATS.iter()).map(|(n, v)| format!("{n} {}", v.load(Ordering::Relaxed))).collect();
                 crate::info!("GPU mip-chain/BC texture path: {}", mips.join(", "));
                 crate::info!("texture validations: {} unwritten, {} hashed ({} MiB hashed in total)", r.writes.clean, r.writes.dirty, r.hashed_bytes >> 20);
+                let cf: Vec<u64> = shaders::CONTROL_FLOW.iter().map(|c| c.load(Ordering::Relaxed)).collect();
+                crate::info!("shader translations: {} straight-line, {} structured, {} as a dispatcher loop", cf[0], cf[1], cf[2]);
                 if let Some((mib, n, copied, hits)) = r.vcache_stats() {
                     let (big, valid, gran) = r.vcache_usage();
                     let big: Vec<String> = big.iter().map(|(lo, m, v)| format!("{lo:#x} {m} MiB ({v} current)")).collect();
@@ -884,6 +886,14 @@ fn perf_log(prev: &mut Option<PerfSnap>) {
         let fl: Vec<String> = render::FLUSH_REASONS.iter().zip(now.flushes.iter().zip(p.flushes.iter())).filter(|(_, (a, b))| a != b).map(|(n, (a, b))| format!("{n} {}", a - b)).collect();
         let pr: Vec<String> = render::PROF_NAMES.iter().zip(now.prof.iter().zip(p.prof.iter())).map(|(n, (a, b))| format!("{n} {}ms", (*a - *b).as_millis())).collect();
         let vram = vk::try_ctx().and_then(|c| c.vram()).map(|(u, b)| format!(" | vram {}/{} MiB", u >> 20, b >> 20)).unwrap_or_default();
+        // Pipelines created this second (compiles on cache misses).
+        let made = render::PIPELINES_MADE.swap(0, Ordering::Relaxed);
+        let pns = render::PIPELINE_NS.swap(0, Ordering::Relaxed);
+        let slowest = render::PIPELINE_SLOWEST.lock().take();
+        let vram = format!("{vram} | pipelines {made} in {} ms", pns / 1_000_000);
+        if let Some((ns, what)) = slowest.filter(|s| s.0 >= 500_000_000) {
+            crate::info!("slow pipeline creation: {} ms ({what})", ns / 1_000_000);
+        }
         // Draw phases in µs per draw (time-stamp counter, rate from this
         // second's wall time).
         static LAST_T: Mutex<Option<std::time::Instant>> = Mutex::new(None);

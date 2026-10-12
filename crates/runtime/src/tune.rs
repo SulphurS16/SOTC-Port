@@ -202,7 +202,18 @@ pub const VC_PRESSURE: usize = 39;
 /// 1; 0: they stay per-lane, as before -- the temporal resolve's LDS race).
 pub const WAVE_MBCNT: usize = 40;
 
-const TABLE: [(&str, &str, i64); 41] = [
+/// Branchy shaders as SPIR-V selections and loops where they can be
+/// structured, registers as one variable each in those and straight-line
+/// shaders (`SOTC_STRUCTURED`, 1; 0: the loop + switch dispatcher and
+/// register-file arrays for every shader, as before; see `Spec::structured`).
+pub const STRUCTURED: usize = 41;
+
+/// Lockstep LDS barriers in compute shaders outside wave mode with structured
+/// control flow (`SOTC_LDS_LOCKSTEP`, 1; 0: none, as before; see
+/// `Spec::lds_lockstep`).
+pub const LDS_LOCKSTEP: usize = 42;
+
+const TABLE: [(&str, &str, i64); 43] = [
     ("inbatch", "SOTC_INBATCH_WAITS", 1),
     ("batch_max", "SOTC_BATCH_MAX", 128),
     ("batch_idle", "SOTC_BATCH_IDLE", 64),
@@ -244,6 +255,8 @@ const TABLE: [(&str, &str, i64); 41] = [
     ("vc_min_write", "SOTC_VC_MIN_WRITE", 65536),
     ("vc_pressure", "SOTC_VC_PRESSURE", 1),
     ("wave_mbcnt", "SOTC_WAVE_MBCNT", 1),
+    ("structured", "SOTC_STRUCTURED", 1),
+    ("lds_lockstep", "SOTC_LDS_LOCKSTEP", 1),
 ];
 const UNSET: i64 = i64::MIN;
 static VALUES: [AtomicI64; TABLE.len()] = [const { AtomicI64::new(UNSET) }; TABLE.len()];

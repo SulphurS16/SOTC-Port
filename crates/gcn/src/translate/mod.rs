@@ -7,6 +7,7 @@
 //! structured with a loop + switch dispatcher over basic blocks.
 
 mod alu;
+mod cfg;
 pub mod gs;
 pub mod kernels;
 mod mem;
@@ -201,6 +202,16 @@ pub struct Spec {
     /// `v_mbcnt_*` of an all-ones mask (the lane index) does not keep a
     /// program out of wave mode (see `wave_mode_needed`).
     pub wave_mbcnt: bool,
+    /// Branchy programs as SPIR-V selections and loops where `cfg` can
+    /// structure them, and registers as one Function variable each in those
+    /// and in straight-line programs (drivers promote them to SSA values;
+    /// inside the dispatcher such variables made compiles explode, so it
+    /// keeps the register-file arrays). Off: the dispatcher and arrays for
+    /// every program, as before (`reg_vars` still forces the variables).
+    pub structured: bool,
+    /// Lockstep LDS barriers (`T::lockstep`) in compute programs outside
+    /// wave mode with structured control flow (or none).
+    pub lds_lockstep: bool,
 }
 
 /// Clip/cull distances of a vertex shader's extra position exports
@@ -302,6 +313,19 @@ pub struct Output {
     pub pos_exports: u8,
     pub pos_ignored: u8,
     pub warnings: Vec<String>,
+    pub control_flow: ControlFlow,
+}
+
+/// How a program's control flow was emitted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ControlFlow {
+    /// No branches.
+    Straight,
+    /// SPIR-V selections and loops (`cfg`).
+    Structured,
+    /// The loop + switch dispatcher: control flow `cfg` cannot structure,
+    /// compare masks read as data, or `Spec::structured` off.
+    Dispatcher,
 }
 
 pub const SGPR_DATA_USER: u32 = 16;
@@ -434,6 +458,20 @@ pub(crate) struct T<'a> {
     pub wave_seq: Option<Word>,
     pub wave_lane_seq: Option<Word>,
     pub lds_since: [bool; 3],
+    /// Lockstep LDS (`Spec::lds_lockstep`; compute programs outside wave
+    /// mode, structured or straight-line): workgroup LDS accesses since the
+    /// last barrier (bit 0 reads, bit 1 writes) and the nesting depth of the
+    /// structured construct being emitted. GCN lanes of a wave run in
+    /// lockstep, so code may exchange LDS data within a wave without
+    /// s_barrier (the last steps of tree reductions in multi-wave
+    /// workgroups); lanes are invocations here, so a barrier goes where
+    /// accesses switch between reads and writes -- at depth 0 only, where
+    /// control flow is uniform (see `lds_access`, `cfg::emit`).
+    pub lockstep: bool,
+    pub lds_phase: u8,
+    pub cf_depth: u32,
+    /// Lockstep hazards found inside control flow (left without a barrier).
+    pub lds_hazards_nested: u32,
     /// Ballot mode (`Spec::wave_ballot`): SGPRs (pair bases) whose compare
     /// masks are read as data, the variables holding their ballots (low 32
     /// bits; the high 32 bits for workgroup ballots, otherwise 0), whether
@@ -730,6 +768,27 @@ impl<'a> T<'a> {
         let sem = self.u((spirv::MemorySemantics::ACQUIRE_RELEASE | spirv::MemorySemantics::WORKGROUP_MEMORY).bits());
         self.b.control_barrier(wg, wg, sem).map_err(|x| format!("{x:?}"))?;
         self.lds_since = [false; 3];
+        self.lds_phase = 0;
+        Ok(())
+    }
+
+    /// Lockstep LDS (`T::lockstep`): before an LDS access that reads and/or
+    /// writes, a workgroup barrier when accesses of the other kind happened
+    /// since the last one -- at depth 0 (uniform control flow); deeper
+    /// hazards are counted.
+    pub fn lds_access(&mut self, read: bool, write: bool) -> R<()> {
+        if !self.lockstep || self.lds.is_none() || self.lds_base.is_some() {
+            return Ok(());
+        }
+        let hazard = (read && self.lds_phase & 2 != 0) || (write && self.lds_phase & 1 != 0);
+        if hazard {
+            if self.cf_depth == 0 {
+                self.wg_barrier()?;
+            } else {
+                self.lds_hazards_nested += 1;
+            }
+        }
+        self.lds_phase |= read as u8 | ((write as u8) << 1);
         Ok(())
     }
 
@@ -1282,6 +1341,10 @@ pub fn translate(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
         wave_seq: None,
         wave_lane_seq: None,
         lds_since: [true; 3],
+        lockstep: false,
+        lds_phase: 0,
+        cf_depth: 0,
+        lds_hazards_nested: 0,
         ballot_regs: BTreeSet::new(),
         ballot_vars: HashMap::default(),
         ballot_hi_vars: HashMap::default(),
@@ -1386,11 +1449,29 @@ pub fn translate(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
         tr.decorate_binding(bits, bnd);
         tr.dirty = Some((info, bits));
     }
+    // Control flow (planned here: it decides how registers are held).
+    let starts = block_starts(code);
+    let ranges = block_ranges(code, &starts);
+    let n_local: u32 = spec.cs_local_size.iter().map(|&d| d.max(1)).product();
+    // (Programs reading compare masks as data track their ballots in program
+    // order -- `T::ballot_valid` -- which the dispatcher translates blocks in.)
+    let ballots = spec.wave_ballot && spec.stage == Stage::Compute && (n_local <= spec.subgroup_size || tr.wave) && !mask_data_regs(code).is_empty();
+    let cf_plan = (starts.len() > 1 && spec.structured && !ballots).then(|| cfg::plan(code, &starts, &ranges));
+    let control_flow = match &cf_plan {
+        _ if starts.len() == 1 => ControlFlow::Straight,
+        Some(Ok(_)) => ControlFlow::Structured,
+        _ => ControlFlow::Dispatcher,
+    };
+    if let Some(Err(why)) = &cf_plan {
+        tr.warn(format!("control flow kept as a dispatcher loop: {why}"));
+    }
+    let reg_vars = spec.reg_vars || (spec.structured && control_flow != ControlFlow::Dispatcher);
+    tr.lockstep = spec.lds_lockstep && spec.stage == Stage::Compute && spec.tess.role == TessRole::None && !tr.wave && control_flow != ControlFlow::Dispatcher;
     // Function.
     let fn_ty = tr.b.type_function(void, []);
     let func = e(tr.b.begin_function(void, None, spirv::FunctionControl::NONE, fn_ty))?;
     e(tr.b.begin_block(None))?;
-    if spec.reg_vars {
+    if reg_vars {
         for _ in 0..128 {
             let v = tr.b.variable(tr.t.fn_u32, None, StorageClass::Function, None);
             tr.sregs.push(v);
@@ -1420,7 +1501,6 @@ pub fn translate(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
         tr.wave_seq = Some(tr.b.variable(tr.t.fn_u32, None, StorageClass::Function, None));
         tr.wave_lane_seq = Some(tr.b.variable(tr.t.fn_u32, None, StorageClass::Function, None));
     }
-    let n_local: u32 = spec.cs_local_size.iter().map(|&d| d.max(1)).product();
     if spec.wave_ballot && spec.stage == Stage::Compute && (n_local <= spec.subgroup_size || tr.wave) {
         // Subgroup ballots within one host subgroup, workgroup ballots (wave
         // mode) beyond it.
@@ -1566,17 +1646,23 @@ pub fn translate(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
     }
 
     // Body.
-    let starts = block_starts(code);
-    if starts.len() == 1 {
-        for ins in code {
-            if ins.is_endpgm() {
-                break;
+    match &cf_plan {
+        _ if starts.len() == 1 => {
+            for ins in code {
+                if ins.is_endpgm() {
+                    break;
+                }
+                translate_inst(&mut tr, ins)?;
             }
-            translate_inst(&mut tr, ins)?;
+            store_cs_captures(&mut tr)?;
+            tr.b.ret().map_err(|x| format!("{x:?}"))?;
         }
-        tr.b.ret().map_err(|x| format!("{x:?}"))?;
-    } else {
-        emit_dispatch_loop(&mut tr, code, &starts)?;
+        Some(Ok(p)) => cfg::emit(&mut tr, code, &ranges, &p.nodes, None, None)?,
+        _ => emit_dispatch_loop(&mut tr, code, &starts)?,
+    }
+    if tr.lds_hazards_nested > 0 {
+        let n = tr.lds_hazards_nested;
+        tr.warn(format!("{n} LDS read/write switch(es) inside control flow left without a barrier (wave lockstep assumed)"));
     }
     tr.b.end_function().map_err(|x| format!("{x:?}"))?;
 
@@ -1645,6 +1731,7 @@ pub fn translate(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
         pos_exports: tr.pos_exports,
         pos_ignored: tr.pos_ignored,
         warnings: tr.warnings,
+        control_flow,
     })
 }
 
@@ -1752,50 +1839,7 @@ fn emit_dispatch_loop(tr: &mut T, code: &[Inst], starts: &BTreeSet<u32>) -> R<()
             }
             if let Some(target) = ins.branch_target() {
                 let fall = next_pc;
-                let cond = match ins.op {
-                    2 => None,
-                    4 => {
-                        let s = tr.get_scc()?;
-                        Some(e(tr.b.logical_not(tr.t.bool_, None, s))?)
-                    }
-                    5 => Some(tr.get_scc()?),
-                    6 | 7 | 8 | 9 => {
-                        let src = if ins.op <= 7 { crate::OP_VCC_LO } else { crate::OP_EXEC_LO };
-                        let lo = tr.sreg(src as u32)?;
-                        let hi = tr.sreg(src as u32 + 1)?;
-                        let o = e(tr.b.bitwise_or(tr.t.u32, None, lo, hi))?;
-                        let z = tr.u(0);
-                        let zero = e(tr.b.i_equal(tr.t.bool_, None, o, z))?;
-                        Some(if ins.op == 6 || ins.op == 8 { zero } else { e(tr.b.logical_not(tr.t.bool_, None, zero))? })
-                    }
-                    _ => None,
-                };
-                // Wave mode: the wave branches as a whole -- on "any lane"
-                // for the nonzero conditions, "no lane" for the zero ones;
-                // each invocation adds its own lane bit of VCC / EXEC (bit 0
-                // here), not the other bits of its copy of the mask.
-                let cond = match cond {
-                    Some(_) if tr.wave && (6..=9).contains(&ins.op) => {
-                        let src = if ins.op <= 7 { crate::OP_VCC_LO } else { crate::OP_EXEC_LO };
-                        let lo = tr.sreg(src as u32)?;
-                        let one = tr.u(1);
-                        let bit = e(tr.b.bitwise_and(tr.t.u32, None, lo, one))?;
-                        let z = tr.u(0);
-                        let mine = e(tr.b.i_not_equal(tr.t.bool_, None, bit, z))?;
-                        let a = tr.wave_any(mine)?;
-                        Some(if ins.op == 6 || ins.op == 8 { e(tr.b.logical_not(tr.t.bool_, None, a))? } else { a })
-                    }
-                    Some(c) if tr.wave => {
-                        if matches!(ins.op, 4 | 6 | 8) {
-                            let nc = e(tr.b.logical_not(tr.t.bool_, None, c))?;
-                            let a = tr.wave_any(nc)?;
-                            Some(e(tr.b.logical_not(tr.t.bool_, None, a))?)
-                        } else {
-                            Some(tr.wave_any(c)?)
-                        }
-                    }
-                    other => other,
-                };
+                let cond = branch_condition(tr, ins.op)?;
                 let tv = tr.u(target);
                 let val = match cond {
                     None => tv,
@@ -1827,6 +1871,54 @@ fn emit_dispatch_loop(tr: &mut T, code: &[Inst], starts: &BTreeSet<u32>) -> R<()
     store_cs_captures(tr)?;
     tr.b.ret().map_err(|x| format!("{x:?}"))?;
     Ok(())
+}
+
+/// The condition under which `s_branch` / `s_cbranch_*` (SOPP `op`) is taken;
+/// None when it always is (or the op is unknown).
+fn branch_condition(tr: &mut T, op: u16) -> R<Option<Word>> {
+    let cond = match op {
+        4 => {
+            let s = tr.get_scc()?;
+            Some(e(tr.b.logical_not(tr.t.bool_, None, s))?)
+        }
+        5 => Some(tr.get_scc()?),
+        6..=9 => {
+            let src = if op <= 7 { crate::OP_VCC_LO } else { crate::OP_EXEC_LO };
+            let lo = tr.sreg(src as u32)?;
+            let hi = tr.sreg(src as u32 + 1)?;
+            let o = e(tr.b.bitwise_or(tr.t.u32, None, lo, hi))?;
+            let z = tr.u(0);
+            let zero = e(tr.b.i_equal(tr.t.bool_, None, o, z))?;
+            Some(if op == 6 || op == 8 { zero } else { e(tr.b.logical_not(tr.t.bool_, None, zero))? })
+        }
+        _ => None,
+    };
+    // Wave mode: the wave branches as a whole -- on "any lane" for the
+    // nonzero conditions, "no lane" for the zero ones; each invocation adds
+    // its own lane bit of VCC / EXEC (bit 0 here), not the other bits of its
+    // copy of the mask.
+    Ok(match cond {
+        Some(_) if tr.wave && (6..=9).contains(&op) => {
+            let src = if op <= 7 { crate::OP_VCC_LO } else { crate::OP_EXEC_LO };
+            let lo = tr.sreg(src as u32)?;
+            let one = tr.u(1);
+            let bit = e(tr.b.bitwise_and(tr.t.u32, None, lo, one))?;
+            let z = tr.u(0);
+            let mine = e(tr.b.i_not_equal(tr.t.bool_, None, bit, z))?;
+            let a = tr.wave_any(mine)?;
+            Some(if op == 6 || op == 8 { e(tr.b.logical_not(tr.t.bool_, None, a))? } else { a })
+        }
+        Some(c) if tr.wave => {
+            if matches!(op, 4 | 6 | 8) {
+                let nc = e(tr.b.logical_not(tr.t.bool_, None, c))?;
+                let a = tr.wave_any(nc)?;
+                Some(e(tr.b.logical_not(tr.t.bool_, None, a))?)
+            } else {
+                Some(tr.wave_any(c)?)
+            }
+        }
+        other => other,
+    })
 }
 
 /// Compute captures: this invocation's DebugOut entry -- its flat workgroup
@@ -1944,6 +2036,8 @@ mod tests {
             debug_invert: Vec::new(),
             reg_vars: true,
             wave_mbcnt: true,
+            structured: true,
+            lds_lockstep: true,
         }
     }
 
@@ -1972,6 +2066,47 @@ mod tests {
         let out = translate(&code, &plan, &vertex_spec(0x3)).unwrap();
         assert!(!builtins(&out.spirv).contains(&BuiltIn::ClipDistance));
         assert_eq!(out.pos_ignored, 0b10);
+    }
+
+    #[test]
+    fn branchy_program_is_structured() {
+        // s_cbranch_scc1 over an s_nop; s_endpgm
+        let code = crate::decode_program(&[0xBF85_0001, 0xBF80_0000, 0xBF81_0000]).unwrap();
+        let plan = crate::analysis::analyze(&code, 0, 0);
+        let spec = Spec { stage: Stage::Compute, cs_local_size: [64, 1, 1], reg_vars: false, ..vertex_spec(0) };
+        let ops = |out: &Output| -> Vec<spirv::Op> {
+            let m = rspirv::dr::load_words(&out.spirv).unwrap();
+            m.functions.iter().flat_map(|f| f.blocks.iter()).flat_map(|b| b.instructions.iter()).map(|i| i.class.opcode).collect()
+        };
+        let out = translate(&code, &plan, &spec).unwrap();
+        assert_eq!(out.control_flow, ControlFlow::Structured);
+        let o = ops(&out);
+        assert!(o.contains(&spirv::Op::SelectionMerge) && !o.contains(&spirv::Op::Switch));
+        // Off: the dispatcher, as before.
+        let out = translate(&code, &plan, &Spec { structured: false, ..spec.clone() }).unwrap();
+        assert_eq!(out.control_flow, ControlFlow::Dispatcher);
+        assert!(ops(&out).contains(&spirv::Op::Switch));
+    }
+
+    #[test]
+    fn lockstep_lds_barrier_before_a_construct() {
+        // ds_write_b32 v1, v0; s_cbranch_scc1 over { ds_read_b32 v2, v1;
+        // ds_write_b32 v1, v2 }; s_endpgm -- 256 lanes (no wave mode), LDS.
+        let code = crate::decode_program(&[0xD834_0000, 0x0000_0001, 0xBF85_0004, 0xD8D8_0000, 0x0200_0001, 0xD834_0000, 0x0000_0201, 0xBF81_0000]).unwrap();
+        let plan = crate::analysis::analyze(&code, 0, 0);
+        let spec = |lds_lockstep: bool| Spec { stage: Stage::Compute, cs_local_size: [256, 1, 1], cs_rsrc2: 1 << 15, reg_vars: false, lds_lockstep, ..vertex_spec(0) };
+        let run = |s: &Spec| {
+            let out = translate(&code, &plan, s).unwrap();
+            let m = rspirv::dr::load_words(&out.spirv).unwrap();
+            let n = m.functions.iter().flat_map(|f| f.blocks.iter()).flat_map(|b| b.instructions.iter()).filter(|i| i.class.opcode == spirv::Op::ControlBarrier).count();
+            (n, out.warnings)
+        };
+        let (on, warn_on) = run(&spec(true));
+        let (off, _) = run(&spec(false));
+        // The write before the construct is ordered against its accesses by
+        // one barrier; the switch inside it is reported, not barriered.
+        assert_eq!(on, off + 1);
+        assert!(warn_on.iter().any(|w| w.contains("1 LDS read/write switch")), "{warn_on:?}");
     }
 
     #[test]

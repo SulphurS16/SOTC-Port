@@ -5921,7 +5921,9 @@ impl Renderer {
             .dynamic_state(&dy)
             .layout(layout)
             .push_next(&mut rinfo);
+        let t0 = std::time::Instant::now();
         let pipeline = unsafe { c.device.create_graphics_pipelines(pipeline_cache(), &[gpci], None) }.map_err(|(_, e)| format!("vkCreateGraphicsPipelines: {e}"))?[0];
+        note_pipeline(t0, || format!("vs {:#x} ps {:#x}", vs.addr, ps.map_or(0, |p| p.addr)));
         pipeline_cache_dirty();
         crate::debug!("created graphics pipeline vs {:#x} ps {:?} colors {:?} depth {:?} rect {}", vs.addr, ps.map(|p| p.addr), key.colors, key.depth, key.rect);
         Ok(Pipe { pipeline, layout, set_layout })
@@ -6036,7 +6038,9 @@ impl Renderer {
             let layout = unsafe { c.device.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().set_layouts(&layouts), None) }.map_err(|e| e.to_string())?;
             let stage = vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::COMPUTE).module(m).name(c"main");
             let ci = vk::ComputePipelineCreateInfo::default().stage(stage).layout(layout);
+            let t0 = std::time::Instant::now();
             let pipeline = unsafe { c.device.create_compute_pipelines(pipeline_cache(), &[ci], None) }.map_err(|(_, e)| format!("vkCreateComputePipelines: {e}"))?[0];
+            note_pipeline(t0, || format!("tess cs {:#x}", p.addr));
             pipeline_cache_dirty();
             self.cs_pipes.insert(key, Pipe { pipeline, layout, set_layout });
         }
@@ -6169,6 +6173,7 @@ impl Renderer {
             let ci = vk::ComputePipelineCreateInfo::default().stage(stage).layout(layout).flags(vk::PipelineCreateFlags::DISPATCH_BASE);
             let t0 = std::time::Instant::now();
             let pipeline = unsafe { c.device.create_compute_pipelines(pipeline_cache(), &[ci], None) }.map_err(|(_, e)| format!("vkCreateComputePipelines: {e}"))?[0];
+            note_pipeline(t0, || format!("cs {:#x}", cs.addr));
             pipeline_cache_dirty();
             let ms = t0.elapsed().as_millis();
             if ms >= 100 {
@@ -8153,6 +8158,23 @@ pub static SKIP_PS: Mutex<Vec<u64>> = Mutex::new(Vec::new());
 /// Debugging (control command `skipcs`): compute shaders whose dispatches
 /// are skipped.
 pub static SKIP_CS: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+
+/// Pipelines created (graphics and compute) and the time spent creating
+/// them since the last SOTC_PERF report, and the slowest (ns, which).
+pub static PIPELINES_MADE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static PIPELINE_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static PIPELINE_SLOWEST: Mutex<Option<(u64, String)>> = Mutex::new(None);
+
+/// Accounts a pipeline creation that started at `t0`.
+fn note_pipeline(t0: std::time::Instant, what: impl FnOnce() -> String) {
+    let ns = t0.elapsed().as_nanos() as u64;
+    PIPELINES_MADE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    PIPELINE_NS.fetch_add(ns, std::sync::atomic::Ordering::Relaxed);
+    let mut g = PIPELINE_SLOWEST.lock();
+    if g.as_ref().is_none_or(|s| ns > s.0) {
+        *g = Some((ns, what()));
+    }
+}
 /// Debugging (control command `nostencil`): pixel shaders whose draws run
 /// without their stencil test (to see what a stencil-masked pass would do).
 pub static NOSTENCIL_PS: Mutex<Vec<u64>> = Mutex::new(Vec::new());

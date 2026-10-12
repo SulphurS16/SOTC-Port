@@ -459,6 +459,10 @@ pub fn debug_vs_pos(addr: u64) -> bool {
         .contains(&addr)
 }
 
+/// Translations by how their control flow was emitted (`ControlFlow`:
+/// straight-line, structured, dispatcher).
+pub static CONTROL_FLOW: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
 pub fn prepare(sr: &StageRegs) -> Result<Prepared, String> {
     prepare_tess(sr, TessSpec::default())
 }
@@ -650,6 +654,8 @@ pub fn prepare_tess(sr: &StageRegs, mut tess: TessSpec) -> Result<Prepared, Stri
         debug_invert: debug_invert(addr),
         reg_vars: crate::tune::get(crate::tune::REG_VARS) != 0,
         wave_mbcnt: crate::tune::get(crate::tune::WAVE_MBCNT) != 0,
+        structured: crate::tune::get(crate::tune::STRUCTURED) != 0,
+        lds_lockstep: crate::tune::get(crate::tune::LDS_LOCKSTEP) != 0,
     };
     match sr.stage {
         Stage::Fragment => {
@@ -726,6 +732,7 @@ pub fn prepare_tess(sr: &StageRegs, mut tess: TessSpec) -> Result<Prepared, Stri
                 for w in &out.warnings {
                     crate::warn!("{:?} shader {addr:#x}: {w}", sr.stage);
                 }
+                CONTROL_FLOW[out.control_flow as usize].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 if super::shader_dump::DIR.get().is_some() {
                     let bytes: Vec<u8> = out.spirv.iter().flat_map(|w| w.to_le_bytes()).collect();
                     super::shader_dump::write_file(format!("{stage_name}_{addr:x}_{key_hash:016x}.spv"), bytes);
