@@ -23,6 +23,23 @@ static MOUNTS: Mutex<[Option<PathBuf>; 16]> = Mutex::new([const { None }; 16]);
 /// Capacity (32 KiB blocks) of each mounted save: the blocks it was created
 /// with (kept in `sce_sys/blocks`), else the blocks of the mount request.
 static CAPACITY: Mutex<[u64; 16]> = Mutex::new([0; 16]);
+/// Mount slots mounted writable (bit per slot), until unmounted -- with a
+/// backup, until the backup is written.
+static WRITABLE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// Whether a save is mounted writable (the title may be writing it): a
+/// forced exit waits for that (`gpu::vk::report_device_lost`).
+pub fn writing() -> bool {
+    WRITABLE.load(std::sync::atomic::Ordering::SeqCst) != 0
+}
+
+fn set_writable(slot: usize, on: bool) {
+    if on {
+        WRITABLE.fetch_or(1 << slot, std::sync::atomic::Ordering::SeqCst);
+    } else {
+        WRITABLE.fetch_and(!(1 << slot), std::sync::atomic::Ordering::SeqCst);
+    }
+}
 
 pub fn init(root: PathBuf) {
     ROOT.set(root).ok();
@@ -178,6 +195,7 @@ unsafe fn mount_dir(user: i32, title: *const u8, dir: *const u8, blocks: u64, mo
     let Some(slot) = mounts.iter().position(|s| s.is_none()) else { return ERR_MOUNT_FULL };
     mounts[slot] = Some(path.clone());
     CAPACITY.lock()[slot] = capacity;
+    set_writable(slot, mode & MOUNT_RDONLY == 0);
     let mp = format!("/savedata{slot}");
     crate::hle::kernel::fs::mount(&mp, vec![path], mode & MOUNT_RDONLY == 0);
     // SceSaveDataMountResult {mountPoint[16], requiredBlocks, -, mountStatus, ...}:
@@ -208,6 +226,7 @@ sysv! {
         let mut mounts = MOUNTS.lock();
         if mounts[i].take().is_none() { return ERR_NOT_MOUNTED; }
         crate::hle::kernel::fs::unmount(cstr(mp));
+        set_writable(i, false);
         0
     }
     /// Unmounts and keeps a backup copy of the (now consistent) save directory.
@@ -215,11 +234,13 @@ sysv! {
         let Some(i) = mount_point_index(mp) else { return ERR_PARAMETER };
         let Some(dir) = MOUNTS.lock()[i].take() else { return ERR_NOT_MOUNTED };
         crate::hle::kernel::fs::unmount(cstr(mp));
-        let Some(bak) = backup_dir(&dir) else { return ERR_INTERNAL };
-        match replace_tree(&dir, &bak) {
+        let Some(bak) = backup_dir(&dir) else { set_writable(i, false); return ERR_INTERNAL };
+        let r = match replace_tree(&dir, &bak) {
             Ok(()) => { crate::info!("save backup written: {}", bak.display()); 0 }
             Err(e) => { crate::error!("save backup of {} failed: {e}", dir.display()); ERR_INTERNAL }
-        }
+        };
+        set_writable(i, false);
+        r
     }
     /// {user, -, title*, dir*, param*, icon*}: whether a backup exists (and its parameters).
     fn sceSaveDataCheckBackupData(c: *const u8) -> i32 {

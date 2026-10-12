@@ -320,6 +320,8 @@ struct VWindow {
     /// granule where bindings use the window; most of a window's span is
     /// never used (856 of 3,109 MiB held current pages in the Shrine).
     sparse: Option<SparseWin>,
+    /// Made under VRAM pressure (level 2+, `tune vc_pressure`).
+    pressured: bool,
 }
 
 struct SparseWin {
@@ -3412,7 +3414,12 @@ impl Renderer {
                 let (start, end) = crate::mem::MEM.lock().committed_span(base)?;
                 let slot = base >> VWIN_SHIFT << VWIN_SHIFT;
                 let (lo, hi) = (slot.max(start), (slot + VWIN_SIZE).min(end));
-                if base + size > hi || self.pressure >= 2 {
+                // (Under VRAM pressure no dense windows: they hold their whole
+                // span. Sparse ones only get the granules bindings use, far
+                // less than the upload ring copies of those bindings cost:
+                // ~2 GB/s in the Shrine with another game's 2.5 GB in VRAM.)
+                let refuse = self.pressure >= 2 && (vsparse_granule() == 0 || crate::tune::get(crate::tune::VC_PRESSURE) == 0);
+                if base + size > hi || refuse {
                     return None;
                 }
                 // Overlapped windows (made before the mapping grew) are
@@ -3480,7 +3487,7 @@ impl Renderer {
             crate::info!("VRAM mirror window {lo:#x}-{hi:#x} ({} MiB{}) for read-only vertex/index data", (hi - lo) >> 20, if sparse.is_some() { format!(", sparse in {} KiB granules", granule.next_multiple_of(4096) >> 10) } else { String::new() });
             let pages = ((hi - lo) >> 12) as usize;
             let blocks = ((hi - lo + 0xFFFF) >> 16) as usize;
-            let w = VWindow { lo, hi, buf, mem, valid: vec![0; pages.div_ceil(64)], checked: vec![u64::MAX; blocks], stamp: vec![0; blocks], last_used: 0, bytes, sparse };
+            let w = VWindow { lo, hi, buf, mem, valid: vec![0; pages.div_ceil(64)], checked: vec![u64::MAX; blocks], stamp: vec![0; blocks], last_used: 0, bytes, sparse, pressured: self.pressure >= 2 };
             let vc = self.vcache.get_or_insert_with(|| VCache { windows: FastMap::default(), bytes: 0, copied: 0, hits: 0 });
             vc.bytes += bytes;
             vc.windows.insert(lo, w);
@@ -7517,8 +7524,11 @@ impl Renderer {
         let mut released = 0;
         if self.pressure >= 2 {
             let mut gone = Vec::new();
+            // (`tune vc_pressure 0`: windows made under pressure go too, so
+            // an A/B's phases start alike.)
+            let keep_pressured = crate::tune::get(crate::tune::VC_PRESSURE) != 0;
             if let Some(vc) = self.vcache.as_mut() {
-                let idle: Vec<u64> = vc.windows.iter().filter(|(_, w)| w.last_used + age <= frame).map(|(k, _)| *k).collect();
+                let idle: Vec<u64> = vc.windows.iter().filter(|(_, w)| w.last_used + age <= frame || (w.pressured && !keep_pressured)).map(|(k, _)| *k).collect();
                 for k in idle {
                     let w = vc.windows.remove(&k).unwrap();
                     gone.push(w.buf);

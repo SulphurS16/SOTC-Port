@@ -129,6 +129,16 @@ pub fn report_device_lost() {
                 crate::error!("  recorded after it: #{s} {t}");
             }
         }
+        // Nothing is drawn without the device: the window froze until the
+        // run's time limit (run 20261012-171549). The title's save thread
+        // does not need the GPU, so a save being written gets up to 10 s.
+        std::thread::spawn(|| {
+            let t0 = std::time::Instant::now();
+            while crate::hle::libs::savedata::writing() && t0.elapsed() < std::time::Duration::from_secs(10) {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            crate::fatal_exit(3, "GPU device lost (the driver reset the GPU; Windows logs nvlddmkm event 153 for it): the game cannot continue");
+        });
     });
 }
 
