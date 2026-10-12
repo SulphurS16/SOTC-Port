@@ -7901,12 +7901,14 @@ fn res_summary(r: &ResolvedRes) -> String {
             let mut head = vec![0u8; n * 4];
             resources::copy_from_guest(&mut head, v.base);
             let w: Vec<String> = head.chunks(4).map(|c| format!("{:08x}", u32::from_le_bytes([c[0], c[1], c[2], c[3]]))).collect();
-            // SOTC_TRACE_BUFDUMP=1: save buffers up to 1 MiB to <run>/trace_bufs/
-            // (contents when the command is recorded; traced commands run one
-            // at a time, so earlier GPU writes have landed).
-            static DUMP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            // SOTC_TRACE_BUFDUMP=<MiB> (1 for "=1"): save buffers up to that
+            // size to <run>/trace_bufs/ (contents when the command is
+            // recorded; traced commands run one at a time, so earlier GPU
+            // writes have landed).
+            static DUMP: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
             let mut file = String::new();
-            if *DUMP.get_or_init(|| std::env::var_os("SOTC_TRACE_BUFDUMP").is_some()) && v.size() <= 1 << 20 {
+            let max = *DUMP.get_or_init(|| std::env::var("SOTC_TRACE_BUFDUMP").ok().map(|s| s.trim().parse::<u64>().unwrap_or(1).max(1) << 20).unwrap_or(0));
+            if max != 0 && v.size() <= max {
                 static SEQ: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
                 if let Some(dir) = super::shader_dump::DIR.get().and_then(|d| d.parent()).map(|d| d.join("trace_bufs")) {
                     let _ = std::fs::create_dir_all(&dir);
