@@ -172,7 +172,26 @@ pub const DEPTH_RO: usize = 33;
 /// the whole span, as without sparse residency support).
 pub const VSPARSE: usize = 34;
 
-const TABLE: [(&str, &str, i64); 35] = [
+/// Translated shaders keep each GCN register in its own Function variable
+/// instead of register-file arrays (`SOTC_REG_VARS`, 0); part of the shader
+/// key, so a change retranslates (and recompiles) shaders as they are next
+/// used. Inside the loop + switch dispatcher this made the driver's
+/// pipeline compiles explode (frames of 64 s and 193 s, ~200 s of CPU per
+/// frame, run 20261012-141446): only useful with structured control flow.
+pub const REG_VARS: usize = 35;
+
+/// Render targets made stale by buffer stores are all reloaded when their
+/// address is sampled, including variants a larger compatible image
+/// supersedes (`SOTC_RELOAD_ALL`, 0: only those bindings can use; A/B).
+pub const RELOAD_ALL: usize = 36;
+
+/// Smallest read-only / written buffer bindings served from VRAM mirror
+/// windows, in bytes (`SOTC_VC_MIN_READ`, `SOTC_VC_MIN_WRITE`, 65536 each;
+/// below 64 KiB only with sparse windows; A/B).
+pub const VC_MIN_READ: usize = 37;
+pub const VC_MIN_WRITE: usize = 38;
+
+const TABLE: [(&str, &str, i64); 39] = [
     ("inbatch", "SOTC_INBATCH_WAITS", 1),
     ("batch_max", "SOTC_BATCH_MAX", 128),
     ("batch_idle", "SOTC_BATCH_IDLE", 64),
@@ -208,6 +227,10 @@ const TABLE: [(&str, &str, i64); 35] = [
     ("fwd_pieces", "SOTC_FWD_PIECES", 1),
     ("depth_ro", "SOTC_DEPTH_RO", 1),
     ("vsparse", "SOTC_VSPARSE", 2048),
+    ("reg_vars", "SOTC_REG_VARS", 0),
+    ("reload_all", "SOTC_RELOAD_ALL", 0),
+    ("vc_min_read", "SOTC_VC_MIN_READ", 65536),
+    ("vc_min_write", "SOTC_VC_MIN_WRITE", 65536),
 ];
 const UNSET: i64 = i64::MIN;
 static VALUES: [AtomicI64; TABLE.len()] = [const { AtomicI64::new(UNSET) }; TABLE.len()];

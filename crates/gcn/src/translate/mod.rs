@@ -195,6 +195,9 @@ pub struct Spec {
     /// Debug: compares (VOPC / VOP3 v_cmp*) at these pcs produce the
     /// opposite result, to find which test of a culling kernel drops work.
     pub debug_invert: Vec<u32>,
+    /// Registers as one Function variable each instead of register-file
+    /// arrays (see `T::sregs`).
+    pub reg_vars: bool,
 }
 
 /// Clip/cull distances of a vertex shader's extra position exports
@@ -377,6 +380,12 @@ pub(crate) struct T<'a> {
     pub plan: &'a Plan,
     pub sgpr: Word,
     pub vgpr: Word,
+    /// With `Spec::reg_vars`: one Function variable per scalar / vector
+    /// register instead of the arrays above (drivers promote such variables
+    /// to SSA values; access chains into register-file arrays inside the
+    /// dispatcher loop tend to stay in memory).
+    pub sregs: Vec<Word>,
+    pub vregs: Vec<Word>,
     pub scc: Word,
     pub consts: HashMap<(Word, u32), Word>,
     pub interface: Vec<Word>,
@@ -500,7 +509,14 @@ impl<'a> T<'a> {
         *self.consts.entry((ty, v as u32)).or_insert_with(|| if v { self.b.constant_true(ty) } else { self.b.constant_false(ty) })
     }
 
-    fn reg_ptr(&mut self, file: Word, idx: u32) -> R<Word> {
+    /// The variable holding register `idx` of the scalar or vector file: its
+    /// own Function variable (`Spec::reg_vars`), else an element of the
+    /// file's array.
+    fn reg_ptr(&mut self, scalar: bool, idx: u32) -> R<Word> {
+        let (vars, file, n) = if scalar { (&self.sregs, self.sgpr, 128) } else { (&self.vregs, self.vgpr, 256) };
+        if !vars.is_empty() {
+            return Ok(vars[(idx % n) as usize]);
+        }
         let i = self.u(idx);
         let pt = self.t.fn_u32;
         e(self.b.access_chain(pt, None, file, [i]))
@@ -508,7 +524,7 @@ impl<'a> T<'a> {
 
     /// Raw 32-bit value of a scalar register slot (0..127).
     pub fn sreg(&mut self, idx: u32) -> R<Word> {
-        let p = self.reg_ptr(self.sgpr, idx)?;
+        let p = self.reg_ptr(true, idx)?;
         e(self.b.load(self.t.u32, None, p, None, []))
     }
     pub fn set_sreg(&mut self, idx: u32, v: Word) -> R<()> {
@@ -523,16 +539,16 @@ impl<'a> T<'a> {
             self.ballot_valid.remove(&idx);
             self.ballot_valid.remove(&idx.wrapping_sub(1));
         }
-        let p = self.reg_ptr(self.sgpr, idx)?;
+        let p = self.reg_ptr(true, idx)?;
         self.b.store(p, v, None, []).map_err(|x| format!("{x:?}"))
     }
     pub fn vreg(&mut self, idx: u32) -> R<Word> {
-        let p = self.reg_ptr(self.vgpr, idx & 255)?;
+        let p = self.reg_ptr(false, idx & 255)?;
         e(self.b.load(self.t.u32, None, p, None, []))
     }
     /// Unconditional VGPR write (used for initialization).
     pub fn set_vreg_raw(&mut self, idx: u32, v: Word) -> R<()> {
-        let p = self.reg_ptr(self.vgpr, idx & 255)?;
+        let p = self.reg_ptr(false, idx & 255)?;
         self.b.store(p, v, None, []).map_err(|x| format!("{x:?}"))
     }
     /// VGPR write predicated on this lane being active.
@@ -1223,6 +1239,8 @@ pub fn translate(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
         plan,
         sgpr: 0,
         vgpr: 0,
+        sregs: Vec::new(),
+        vregs: Vec::new(),
         scc: 0,
         consts: HashMap::default(),
         interface: Vec::new(),
@@ -1361,18 +1379,29 @@ pub fn translate(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
     let fn_ty = tr.b.type_function(void, []);
     let func = e(tr.b.begin_function(void, None, spirv::FunctionControl::NONE, fn_ty))?;
     e(tr.b.begin_block(None))?;
-    let arr_s = {
-        let n = tr.u(128);
-        tr.b.type_array(tr.t.u32, n)
-    };
-    let arr_v = {
-        let n = tr.u(256);
-        tr.b.type_array(tr.t.u32, n)
-    };
-    let p_arr_s = tr.b.type_pointer(None, StorageClass::Function, arr_s);
-    let p_arr_v = tr.b.type_pointer(None, StorageClass::Function, arr_v);
-    tr.sgpr = tr.b.variable(p_arr_s, None, StorageClass::Function, None);
-    tr.vgpr = tr.b.variable(p_arr_v, None, StorageClass::Function, None);
+    if spec.reg_vars {
+        for _ in 0..128 {
+            let v = tr.b.variable(tr.t.fn_u32, None, StorageClass::Function, None);
+            tr.sregs.push(v);
+        }
+        for _ in 0..256 {
+            let v = tr.b.variable(tr.t.fn_u32, None, StorageClass::Function, None);
+            tr.vregs.push(v);
+        }
+    } else {
+        let arr_s = {
+            let n = tr.u(128);
+            tr.b.type_array(tr.t.u32, n)
+        };
+        let arr_v = {
+            let n = tr.u(256);
+            tr.b.type_array(tr.t.u32, n)
+        };
+        let p_arr_s = tr.b.type_pointer(None, StorageClass::Function, arr_s);
+        let p_arr_v = tr.b.type_pointer(None, StorageClass::Function, arr_v);
+        tr.sgpr = tr.b.variable(p_arr_s, None, StorageClass::Function, None);
+        tr.vgpr = tr.b.variable(p_arr_v, None, StorageClass::Function, None);
+    }
     tr.scc = tr.b.variable(tr.t.fn_bool, None, StorageClass::Function, None);
     tr.pc_var = tr.b.variable(tr.t.fn_u32, None, StorageClass::Function, None);
     let lds_i = tr.b.variable(tr.t.fn_u32, None, StorageClass::Function, None);
@@ -1902,6 +1931,7 @@ mod tests {
             binding_base: 0,
             debug_capture: Vec::new(),
             debug_invert: Vec::new(),
+            reg_vars: true,
         }
     }
 

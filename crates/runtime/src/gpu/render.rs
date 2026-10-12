@@ -353,6 +353,16 @@ const VCACHE_MAX: u64 = 64 << 20;
 const VWIN_SIZE: u64 = (1 << VWIN_SHIFT) + VCACHE_MAX;
 const VCACHE_BUDGET: u64 = 4 << 30;
 
+/// Smallest buffer bindings served from VRAM mirror windows: read-only
+/// (`tune vc_min_read`) or written (`tune vc_min_write`) ones, in bytes;
+/// smaller ones go through the ring (reads) or a device-ring copy (writes,
+/// with setup copies and forwards). Windows are made for bindings this small
+/// only when they are sparse (cheap until used); `VCACHE_MIN` otherwise.
+fn vc_min(written: bool) -> u64 {
+    let t = if written { crate::tune::VC_MIN_WRITE } else { crate::tune::VC_MIN_READ };
+    (crate::tune::get(t).max(4) as u64).next_multiple_of(4)
+}
+
 /// Granule of sparse mirror windows in bytes (`tune vsparse`, KiB), 0 for
 /// whole-span windows (also without sparse residency).
 fn vsparse_granule() -> u64 {
@@ -826,6 +836,16 @@ fn completion_thread() {
 pub fn gpu_profile_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("SOTC_GPU_PROFILE").is_some())
+}
+
+/// SOTC_GPU_PROFILE=2: operations outside render passes are serialized (a
+/// full barrier before each timestamp) and each pass's end gets a timestamp
+/// of its own ("pass end": the tail of its pipelined draws), so dispatches
+/// and copies are timed alone instead of absorbing earlier work. Slower;
+/// draws inside a pass stay pipelined (their times are approximate).
+fn gpu_profile_serial() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("SOTC_GPU_PROFILE").is_ok_and(|v| v.trim() == "2"))
 }
 
 const PROFILE_QUERIES: u32 = 16384;
@@ -1772,6 +1792,9 @@ impl Renderer {
             super::vk::checkpoint(self.cmd, text.clone());
         }
         if profile {
+            if self.rendering.is_none() && gpu_profile_serial() {
+                global_barrier(self.cmd);
+            }
             unsafe { ctx().device.cmd_write_timestamp(self.cmd, vk::PipelineStageFlags::BOTTOM_OF_PIPE, q, self.marks.len() as u32) };
             self.marks.push(text);
         }
@@ -1781,6 +1804,9 @@ impl Renderer {
         if self.rendering.take().is_some() {
             unsafe { ctx().device.cmd_end_rendering(self.cmd) };
             self.barrier_needed = true;
+            if gpu_profile_serial() {
+                self.mark(|| "pass end".into());
+            }
         }
     }
 
@@ -2223,6 +2249,17 @@ impl Renderer {
             .copied()
             .filter(|k| k.width == key.width && k.height == key.height && k.layers >= key.layers && k.ty3d == key.ty3d && k.depth == key.depth && format_class(k.format) == format_class(key.format))
             .max_by_key(|k| k.layers)
+    }
+
+    /// Images at `base` whose guest memory buffer stores made newer, except
+    /// those a larger compatible image supersedes: lookups (`find_compatible`)
+    /// pick the largest, so the others are not bound again (they keep the
+    /// flag and are reloaded if one ever is). Reloading every variant made 8
+    /// layer-count variants of one array (256x128, 1-8 layers, rendered slice
+    /// by slice) reload every frame in the Shrine.
+    fn stale_at(&self, base: u64) -> Vec<ImageKey> {
+        let all = crate::tune::get(crate::tune::RELOAD_ALL) != 0;
+        self.by_base.get(&base).map(|ks| ks.iter().copied().filter(|k| self.images[k].guest_newer && (all || self.find_compatible(*k) == Some(*k))).collect()).unwrap_or_default()
     }
 
     /// A view of mip level `level` (`levels` = the descriptor's last level
@@ -3074,8 +3111,7 @@ impl Renderer {
         }
         // Render targets here whose guest memory was since written by buffer
         // stores: reload them before sampling (directly or via shadows).
-        let newer: Vec<ImageKey> = self.by_base.get(&t.base).map(|ks| ks.iter().copied().filter(|k| self.images[k].guest_newer).collect()).unwrap_or_default();
-        for k in newer {
+        for k in self.stale_at(t.base) {
             self.refresh_from_guest(k, false)?;
         }
         let key = ImageKey { base: t.base, width: t.width, height: t.height, layers: depth_layers, levels, format: store_fmt, depth: false, ty3d };
@@ -3354,7 +3390,8 @@ impl Renderer {
     /// (`small`: ranges below VCACHE_MIN too, in windows that exist.)
     fn vcache_bind_ex(&mut self, base: u64, size: u64, overwrite: bool, small: bool) -> Option<(vk::Buffer, u64)> {
         // (Bindings up to a window: callers limit written ones to VCACHE_MAX.)
-        if size == 0 || size > VWIN_SIZE || (size < VCACHE_MIN && !small) || crate::tune::get(crate::tune::VCACHE) == 0 {
+        let min = if vsparse_granule() != 0 { vc_min(false).min(vc_min(true)).min(VCACHE_MIN) } else { VCACHE_MIN };
+        if size == 0 || size > VWIN_SIZE || (size < min && !small) || crate::tune::get(crate::tune::VCACHE) == 0 {
             return None;
         }
         // Windows are keyed by their start: a 256 MiB slot can hold windows
@@ -3370,7 +3407,7 @@ impl Renderer {
             Some(k) => k,
             // (Smaller ranges only in windows that exist: elided fills and
             // copies next to mirrored data.)
-            None if size < VCACHE_MIN => return None,
+            None if size < min => return None,
             None => {
                 let (start, end) = crate::mem::MEM.lock().committed_span(base)?;
                 let slot = base >> VWIN_SHIFT << VWIN_SHIFT;
@@ -4528,7 +4565,7 @@ impl Renderer {
                                 // unless the copy-in can forward them.
                                 // (Mirror-resident writes keep the mirror current.)
                                 if ctx().ext_host.is_none()
-                                    && size >= VCACHE_MIN
+                                    && size >= vc_min(false)
                                     && self.writebacks.iter().any(|w| !w.mirror && w.base < v.base + size && v.base < w.base + w.size)
                                     && self.mirror_forwards(&[(v.base, v.base + size)], vk::Buffer::null()).is_none()
                                 {
@@ -4566,8 +4603,7 @@ impl Renderer {
                                     }
                                 }
                                 // Render targets here made stale by buffer stores.
-                                let newer: Vec<ImageKey> = self.by_base.get(&t.base).map(|ks| ks.iter().copied().filter(|k| self.images[k].guest_newer).collect()).unwrap_or_default();
-                                for k in newer {
+                                for k in self.stale_at(t.base) {
                                     if let Err(e) = self.refresh_from_guest(k, true) {
                                         self.report(format!("render target reload failed: {e}"));
                                     }
@@ -4682,7 +4718,7 @@ impl Renderer {
                             }
                         }
                         let extent = guest_extent(base, v.size() + bias);
-                        if !buffer_written(p, i) && ctx().ext_host.is_none() && extent >= VCACHE_MIN {
+                        if !buffer_written(p, i) && ctx().ext_host.is_none() && extent >= vc_min(false) {
                             // Large read-only data: from the VRAM mirror
                             // (copied in once, then per CPU-written page).
                             // Unbounded V#s (pools of hundreds of MiB) are
@@ -4697,7 +4733,7 @@ impl Renderer {
                                 continue;
                             }
                         }
-                        if buffer_written(p, i) && ctx().ext_host.is_none() && (VCACHE_MIN..=VCACHE_MAX).contains(&extent) && base % 16 == 0 && p.scatter.is_none_or(|(_, d)| d != i) {
+                        if buffer_written(p, i) && ctx().ext_host.is_none() && (vc_min(true)..=VCACHE_MAX).contains(&extent) && base % 16 == 0 && p.scatter.is_none_or(|(_, d)| d != i) {
                             // Large written data: the shader works on the VRAM
                             // mirror itself, which stays current for later
                             // commands; guest memory gets the range when the

@@ -648,6 +648,7 @@ pub fn prepare_tess(sr: &StageRegs, mut tess: TessSpec) -> Result<Prepared, Stri
         binding_base: if sr.stage == Stage::Fragment { PS_BINDING_BASE } else { 0 },
         debug_capture: if sr.stage == Stage::Vertex && debug_vs_pos(addr) { debug_vs_capture() } else { debug_capture(addr) },
         debug_invert: debug_invert(addr),
+        reg_vars: crate::tune::get(crate::tune::REG_VARS) != 0,
     };
     match sr.stage {
         Stage::Fragment => {

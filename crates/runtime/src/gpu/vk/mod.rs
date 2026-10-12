@@ -82,7 +82,13 @@ pub fn report_device_lost() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| unsafe {
         let Some(c) = try_ctx() else { return };
-        if let Some(df) = &c.device_fault {
+        // (The fault query itself crashed this driver after each of three
+        // device losses, nvoglv64.dll+0xe8707c: only with SOTC_GPU_DIAG.)
+        let query = std::env::var("SOTC_GPU_DIAG").is_ok_and(|v| v != "0");
+        if !query {
+            crate::error!("device lost (SOTC_GPU_DIAG=1 for the driver's fault report and checkpoints)");
+        }
+        if let Some(df) = c.device_fault.as_ref().filter(|_| query) {
             let mut counts = vk::DeviceFaultCountsEXT::default();
             let r = (df.fp().get_device_fault_info_ext)(c.device.handle(), &mut counts, std::ptr::null_mut());
             if r == vk::Result::SUCCESS || r == vk::Result::INCOMPLETE {
