@@ -953,7 +953,12 @@ pub fn vector(tr: &mut T, ins: &Inst) -> R<()> {
                     let lane = usrc(tr, ins, &v, 1)?;
                     tr.wave_read_lane(x, lane)?
                 }
-                None => usrc(tr, ins, &v, 0)?,
+                None => {
+                    // (Another lane's value, per-lane only right when every
+                    // lane holds the same: see `Spec::wave_loops`.)
+                    tr.cross_lane_reads += 1;
+                    usrc(tr, ins, &v, 0)?
+                }
             };
             tr.set_sreg(v.dst as u32, a)?;
         }

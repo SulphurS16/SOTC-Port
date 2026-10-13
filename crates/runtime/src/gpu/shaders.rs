@@ -687,6 +687,7 @@ pub fn prepare_tess(sr: &StageRegs, mut tess: TessSpec) -> Result<Prepared, Stri
         lds_lockstep: crate::tune::get(crate::tune::LDS_LOCKSTEP) != 0,
         dirty_mode: crate::tune::get(crate::tune::DIRTY_MODE).clamp(0, 1) as u8,
         salt: if salt_applies(addr) { spirv_salt() } else { 0 },
+        wave_loops: crate::tune::get(crate::tune::WAVE_LOOPS) != 0,
     };
     match sr.stage {
         Stage::Fragment => {

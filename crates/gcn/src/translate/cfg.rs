@@ -661,8 +661,13 @@ pub(crate) fn emit(tr: &mut T, code: &[Inst], ranges: &[std::ops::Range<usize>],
                 let (hdr, start, cont, merge) = (tr.b.id(), tr.b.id(), tr.b.id(), tr.b.id());
                 tr.b.branch(hdr).map_err(ef)?;
                 e(tr.b.begin_block(Some(hdr)))?;
+                // (Wave mode: the iteration cap, `LOOP_CAP`, leaves the loop.)
+                let capped = super::loop_cap_reached(tr)?;
                 tr.b.loop_merge(merge, cont, spirv::LoopControl::NONE, []).map_err(ef)?;
-                tr.b.branch(start).map_err(ef)?;
+                match capped {
+                    Some(over) => tr.b.branch_conditional(over, merge, start, []).map_err(ef)?,
+                    None => tr.b.branch(start).map_err(ef)?,
+                }
                 e(tr.b.begin_block(Some(start)))?;
                 tr.cf_depth += 1;
                 emit(tr, code, ranges, body, Some((cont, merge)), None)?;
@@ -675,7 +680,13 @@ pub(crate) fn emit(tr: &mut T, code: &[Inst], ranges: &[std::ops::Range<usize>],
                 e(tr.b.begin_block(Some(merge)))?;
                 tr.lds_since = [true; 3];
                 if !*exits {
-                    tr.b.unreachable().map_err(ef)?;
+                    // (Reached only past the iteration cap: the program ends.)
+                    if capped.is_some() {
+                        super::store_cs_captures(tr)?;
+                        tr.b.ret().map_err(ef)?;
+                    } else {
+                        tr.b.unreachable().map_err(ef)?;
+                    }
                     return Ok(());
                 }
             }

@@ -224,7 +224,12 @@ pub const CS_PREFETCH: usize = 43;
 /// much faster (cs 0x105fcef600: 20 s vs 178 s, run 20261012-221148).
 pub const DIRTY_MODE: usize = 44;
 
-const TABLE: [(&str, &str, i64); 45] = [
+/// One-wave compute programs that rely on their wave's lockstep for LDS
+/// inside control flow run in wave mode, loops included (`SOTC_WAVE_LOOPS`,
+/// 1; see `Spec::wave_loops`; affects shaders translated afterwards).
+pub const WAVE_LOOPS: usize = 45;
+
+const TABLE: [(&str, &str, i64); 46] = [
     ("inbatch", "SOTC_INBATCH_WAITS", 1),
     ("batch_max", "SOTC_BATCH_MAX", 128),
     ("batch_idle", "SOTC_BATCH_IDLE", 64),
@@ -270,6 +275,7 @@ const TABLE: [(&str, &str, i64); 45] = [
     ("lds_lockstep", "SOTC_LDS_LOCKSTEP", 1),
     ("cs_prefetch", "SOTC_CS_PREFETCH", 1),
     ("dirty_mode", "SOTC_DIRTY_MODE", 1),
+    ("wave_loops", "SOTC_WAVE_LOOPS", 1),
 ];
 const UNSET: i64 = i64::MIN;
 static VALUES: [AtomicI64; TABLE.len()] = [const { AtomicI64::new(UNSET) }; TABLE.len()];

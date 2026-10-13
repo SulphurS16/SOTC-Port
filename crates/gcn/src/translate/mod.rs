@@ -220,6 +220,16 @@ pub struct Spec {
     /// so it misses every SPIR-V-keyed cache (the driver's included):
     /// compile times measured cold.
     pub salt: u32,
+    /// A compute program of one wave (<= 64 lanes) whose per-lane
+    /// translation leaves LDS read/write switches inside control flow
+    /// without a barrier (`T::lds_hazards_nested`: it relies on its wave's
+    /// lockstep, e.g. a tiled light list one lane resets, every lane appends
+    /// to and reads back, between two host subgroups a race) or reads other
+    /// lanes with v_readlane (`T::cross_lane_reads`: e.g. a tile's depth
+    /// bounds reduced per 32-lane half with ds_swizzle, then combined from
+    /// lanes 0 and 32) is translated again in wave mode, loops and s_barrier
+    /// included (`translate`).
+    pub wave_loops: bool,
 }
 
 /// Clip/cull distances of a vertex shader's extra position exports
@@ -322,6 +332,8 @@ pub struct Output {
     pub pos_ignored: u8,
     pub warnings: Vec<String>,
     pub control_flow: ControlFlow,
+    /// Translated in wave mode (`Spec::wave_mode`, `Spec::wave_loops`).
+    pub wave: bool,
 }
 
 /// How a program's control flow was emitted.
@@ -480,6 +492,12 @@ pub(crate) struct T<'a> {
     pub cf_depth: u32,
     /// Lockstep hazards found inside control flow (left without a barrier).
     pub lds_hazards_nested: u32,
+    /// Wave mode: loop iterations of this invocation so far (`LOOP_CAP`).
+    pub loop_ctr: Option<Word>,
+    /// Outside wave mode: v_readlane of another lane's value (not an SGPR
+    /// spill slot), translated as this lane's own value (see
+    /// `Spec::wave_loops`).
+    pub cross_lane_reads: u32,
     /// Ballot mode (`Spec::wave_ballot`): SGPRs (pair bases) whose compare
     /// masks are read as data, the variables holding their ballots (low 32
     /// bits; the high 32 bits for workgroup ballots, otherwise 0), whether
@@ -1121,6 +1139,28 @@ fn pervertex_attrs(code: &[Inst], spec: &Spec) -> BTreeSet<u32> {
 /// masks hold only each invocation's own bit, and a workgroup-uniform loop
 /// over such a mask ran with garbage items until the GPU timed out
 /// (cs 0x105fd07700, run 20261011-105139).
+/// Whether wave mode can run `code`: a compute program of one wave (<= 64
+/// lanes) without lane masks walked by scalar instructions or read as data
+/// (`v_mbcnt` of an all-ones mask, the lane index, aside: see below).
+fn wave_capable(code: &[Inst], spec: &Spec) -> bool {
+    let [x, y, z] = spec.cs_local_size;
+    if !(spec.stage == Stage::Compute && spec.tess.role == TessRole::None && x.max(1) * y.max(1) * z.max(1) <= 64) {
+        return false;
+    }
+    code.iter().filter(|i| i.enc != Enc::Ds).all(|i| {
+        let n = i.name();
+        // v_mbcnt of an all-ones mask (inline -1 or literal) is the lane
+        // index, the same in both modes (`lane_masks`). The temporal
+        // resolve (cs 0x105fca2900 in run 20261012-060312: 8x8 groups, a
+        // 10x10 tile in LDS, the last 36 pixels written by lanes 0-35 in a
+        // second step, no barrier) uses it for per-lane scratch slots; kept
+        // per-lane for that, lanes 43-63 read their own pixel before it was
+        // written (dark dashes in the last 21 pixels of tiles).
+        let lane_id = spec.wave_mbcnt && n.starts_with("v_mbcnt") && (i.src(0) == 193 || (i.src(0) == 255 && i.lit == Some(u32::MAX)));
+        lane_id || !["s_ff0", "s_ff1", "s_flbit", "s_bcnt", "s_bitset", "v_mbcnt", "s_quadmask", "s_wqm"].iter().any(|p| n.starts_with(p))
+    })
+}
+
 fn wave_mode_needed(code: &[Inst], spec: &Spec) -> bool {
     let [x, y, z] = spec.cs_local_size;
     if !(spec.stage == Stage::Compute && spec.tess.role == TessRole::None && x.max(1) * y.max(1) * z.max(1) <= 64) {
@@ -1145,20 +1185,8 @@ fn wave_mode_needed(code: &[Inst], spec: &Spec) -> bool {
         // shaders that only scalarized a value with v_readfirstlane were
         // followed by a lost device in run 20261011-110038; per-lane they
         // worked. In wave mode they still go through the scratch.)
-        let n = i.name();
-        // v_mbcnt of an all-ones mask (inline -1 or literal) is the lane
-        // index, the same in both modes (`lane_masks`). The temporal
-        // resolve (cs 0x105fca2900 in run 20261012-060312: 8x8 groups, a
-        // 10x10 tile in LDS, the last 36 pixels written by lanes 0-35 in a
-        // second step, no barrier) uses it for per-lane scratch slots; kept
-        // per-lane for that, lanes 43-63 read their own pixel before it was
-        // written (dark dashes in the last 21 pixels of tiles).
-        let lane_id = spec.wave_mbcnt && n.starts_with("v_mbcnt") && (i.src(0) == 193 || (i.src(0) == 255 && i.lit == Some(u32::MAX)));
-        if !lane_id && ["s_ff0", "s_ff1", "s_flbit", "s_bcnt", "s_bitset", "v_mbcnt", "s_quadmask", "s_wqm"].iter().any(|p| n.starts_with(p)) {
-            return false;
-        }
     }
-    shares
+    shares && wave_capable(code, spec)
 }
 
 /// VALU opcodes (VOP3 numbering) whose first source reads a lane mask as
@@ -1265,10 +1293,38 @@ pub fn plan_survey(code: &[Inst]) -> Result<String, String> {
     Ok(format!("structured: {} blocks, {} loops, {} ifs{ballots}", p.blocks, p.loops, p.ifs))
 }
 
+/// Loop iterations an invocation may run in wave mode before its loops are
+/// left (a safety net: a branch decided wrongly for the whole workgroup must
+/// not loop until the device is lost; legitimate loops run far fewer).
+pub const LOOP_CAP: u32 = 1 << 20;
+
 pub fn translate(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
+    let (out, want) = translate_as(code, plan, spec, false)?;
+    if !(want.wanted && spec.wave_loops) {
+        return Ok(out);
+    }
+    match translate_as(code, plan, spec, true) {
+        Ok((mut w, _)) => {
+            let lds = out.warnings.iter().find(|w| w.contains("LDS read/write switch")).cloned();
+            let why = lds.unwrap_or_else(|| format!("{} v_readlane of other lanes", want.cross_lane_reads));
+            w.warnings.push(format!("in wave mode (per-lane: {why})"));
+            Ok(w)
+        }
+        Err(e) => {
+            let mut out = out;
+            out.warnings.push(format!("wave mode failed, kept per-lane: {e}"));
+            Ok(out)
+        }
+    }
+}
+
+/// `translate`, in wave mode when `force_wave` or `wave_mode_needed`; also
+/// whether wave mode is wanted (see `Spec::wave_loops`).
+fn translate_as(code: &[Inst], plan: &Plan, spec: &Spec, force_wave: bool) -> R<(Output, WaveWant)> {
     if code.is_empty() {
         return Err("empty program".into());
     }
+    let wave = force_wave || wave_mode_needed(code, spec);
     let mut b = Builder::new();
     b.set_version(1, 3);
     b.capability(Capability::Shader);
@@ -1362,8 +1418,8 @@ pub fn translate(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
         local_index: None,
         wg_id: None,
         dbg_header: None,
-        wave: wave_mode_needed(code, spec),
-        wave_pad: wave_mode_needed(code, spec) && spec.cs_local_size.iter().map(|&d| d.max(1)).product::<u32>() < 64,
+        wave,
+        wave_pad: wave && spec.cs_local_size.iter().map(|&d| d.max(1)).product::<u32>() < 64,
         wave_scratch: None,
         wave_seq: None,
         wave_lane_seq: None,
@@ -1372,6 +1428,8 @@ pub fn translate(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
         lds_phase: 0,
         cf_depth: 0,
         lds_hazards_nested: 0,
+        loop_ctr: None,
+        cross_lane_reads: 0,
         ballot_regs: BTreeSet::new(),
         ballot_vars: HashMap::default(),
         ballot_hi_vars: HashMap::default(),
@@ -1542,6 +1600,8 @@ pub fn translate(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
     if tr.wave {
         tr.wave_seq = Some(tr.b.variable(tr.t.fn_u32, None, StorageClass::Function, None));
         tr.wave_lane_seq = Some(tr.b.variable(tr.t.fn_u32, None, StorageClass::Function, None));
+        let zero = tr.u(0);
+        tr.loop_ctr = Some(tr.b.variable(tr.t.fn_u32, None, StorageClass::Function, Some(zero)));
     }
     if spec.wave_ballot && spec.stage == Stage::Compute && (n_local <= spec.subgroup_size || tr.wave) {
         // Subgroup ballots within one host subgroup, workgroup ballots (wave
@@ -1764,7 +1824,8 @@ pub fn translate(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
         no_contraction(&mut module);
     }
     let spirv = module.assemble();
-    Ok(Output {
+    let wave_wanted = !tr.wave && (tr.lds_hazards_nested > 0 || tr.cross_lane_reads > 0) && wave_capable(code, spec);
+    let out = Output {
         spirv,
         bindings: tr.bindings,
         params: tr.params,
@@ -1774,7 +1835,16 @@ pub fn translate(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
         pos_ignored: tr.pos_ignored,
         warnings: tr.warnings,
         control_flow,
-    })
+        wave: tr.wave,
+    };
+    Ok((out, WaveWant { wanted: wave_wanted, cross_lane_reads: tr.cross_lane_reads }))
+}
+
+/// Whether a per-lane translation wants wave mode (`translate_as`), and its
+/// v_readlane of other lanes (for the log).
+struct WaveWant {
+    wanted: bool,
+    cross_lane_reads: u32,
 }
 
 const PC_EXIT: u32 = 0xFFFF_FFFF;
@@ -1907,12 +1977,29 @@ fn emit_dispatch_loop(tr: &mut T, code: &[Inst], starts: &BTreeSet<u32>) -> R<()
     e(tr.b.begin_block(Some(cont)))?;
     let pc2 = e(tr.b.load(tr.t.u32, None, tr.pc_var, None, []))?;
     let ex = tr.u(PC_EXIT);
-    let done = e(tr.b.i_equal(tr.t.bool_, None, pc2, ex))?;
+    let mut done = e(tr.b.i_equal(tr.t.bool_, None, pc2, ex))?;
+    if let Some(over) = loop_cap_reached(tr)? {
+        done = e(tr.b.logical_or(tr.t.bool_, None, done, over))?;
+    }
     tr.b.branch_conditional(done, exit, header, []).map_err(|x| format!("{x:?}"))?;
     e(tr.b.begin_block(Some(exit)))?;
     store_cs_captures(tr)?;
     tr.b.ret().map_err(|x| format!("{x:?}"))?;
     Ok(())
+}
+
+/// Wave mode: counts a loop iteration of this invocation; true once
+/// `LOOP_CAP` is passed (the same in every invocation: wave-mode branches are
+/// decided for the workgroup). None outside wave mode.
+pub(crate) fn loop_cap_reached(tr: &mut T) -> R<Option<Word>> {
+    let Some(ctr) = tr.loop_ctr else { return Ok(None) };
+    let u = tr.t.u32;
+    let n = e(tr.b.load(u, None, ctr, None, []))?;
+    let one = tr.u(1);
+    let n1 = e(tr.b.i_add(u, None, n, one))?;
+    tr.b.store(ctr, n1, None, []).map_err(|x| format!("{x:?}"))?;
+    let cap = tr.u(LOOP_CAP);
+    Ok(Some(e(tr.b.u_greater_than(tr.t.bool_, None, n1, cap))?))
 }
 
 /// The condition under which `s_branch` / `s_cbranch_*` (SOPP `op`) is taken;
@@ -2082,6 +2169,7 @@ mod tests {
             lds_lockstep: true,
             dirty_mode: 1,
             salt: 0,
+            wave_loops: false,
         }
     }
 
@@ -2151,6 +2239,38 @@ mod tests {
         // one barrier; the switch inside it is reported, not barriered.
         assert_eq!(on, off + 1);
         assert!(warn_on.iter().any(|w| w.contains("1 LDS read/write switch")), "{warn_on:?}");
+    }
+
+    #[test]
+    fn lockstep_program_with_a_loop_runs_in_wave_mode() {
+        // ds_write_b32 v1, v0; loop: s_cbranch_scc1 over { ds_read_b32 v2,
+        // v1; ds_write_b32 v1, v2 }; s_cbranch_scc0 loop; s_endpgm -- 64
+        // lanes: a write/read switch inside the loop's branch.
+        let code = crate::decode_program(&[0xD834_0000, 0x0000_0001, 0xBF85_0004, 0xD8D8_0000, 0x0200_0001, 0xD834_0000, 0x0000_0201, 0xBF84_FFFA, 0xBF81_0000]).unwrap();
+        let plan = crate::analysis::analyze(&code, 0, 0);
+        let spec = |wave_loops: bool| Spec { stage: Stage::Compute, cs_local_size: [64, 1, 1], cs_rsrc2: 1 << 15, wave_mode: 1, lds_lockstep: true, wave_loops, ..vertex_spec(0) };
+        let per_lane = translate(&code, &plan, &spec(false)).unwrap();
+        assert!(!per_lane.wave);
+        assert!(per_lane.warnings.iter().any(|w| w.contains("LDS read/write switch")), "{:?}", per_lane.warnings);
+        let out = translate(&code, &plan, &spec(true)).unwrap();
+        assert!(out.wave, "{:?}", out.warnings);
+        assert!(out.warnings.iter().any(|w| w.starts_with("in wave mode")), "{:?}", out.warnings);
+        // The loop counts its iterations against LOOP_CAP.
+        let m = rspirv::dr::load_words(&out.spirv).unwrap();
+        let ops: Vec<spirv::Op> = m.functions.iter().flat_map(|f| f.blocks.iter()).flat_map(|b| b.instructions.iter()).map(|i| i.class.opcode).collect();
+        assert!(ops.contains(&spirv::Op::LoopMerge) && ops.contains(&spirv::Op::UGreaterThan));
+    }
+
+    #[test]
+    fn readlane_of_the_other_half_runs_in_wave_mode() {
+        // loop: v_readlane_b32 s0, v1, 32; s_cbranch_scc0 loop; s_endpgm --
+        // 64 lanes, no LDS: lane 32's value is in the other host subgroup.
+        let code = crate::decode_program(&[0x0201_4101, 0xBF84_FFFE, 0xBF81_0000]).unwrap();
+        let plan = crate::analysis::analyze(&code, 0, 0);
+        let spec = |wave_loops: bool| Spec { stage: Stage::Compute, cs_local_size: [64, 1, 1], cs_rsrc2: 1 << 15, wave_mode: 1, wave_loops, ..vertex_spec(0) };
+        assert!(!translate(&code, &plan, &spec(false)).unwrap().wave);
+        let out = translate(&code, &plan, &spec(true)).unwrap();
+        assert!(out.wave && out.warnings.iter().any(|w| w.contains("1 v_readlane of other lanes")), "{:?}", out.warnings);
     }
 
     #[test]
