@@ -1249,6 +1249,22 @@ fn workgroup_ballots(code: &[Inst], spec: &Spec) -> bool {
     !walks && !mask_data_regs(code).is_empty()
 }
 
+/// The control flow `translate` would give `code` with structured control
+/// flow on, for offline surveys of dumped programs (`examples/cfgsurvey.rs`):
+/// "straight", "structured ..." or "ballots" (a compute program reading
+/// compare masks as data keeps the dispatcher when it runs as a wave), else
+/// the planner's refusal.
+pub fn plan_survey(code: &[Inst]) -> Result<String, String> {
+    let starts = block_starts(code);
+    if starts.len() <= 1 {
+        return Ok("straight".into());
+    }
+    let ranges = block_ranges(code, &starts);
+    let p = cfg::plan(code, &starts, &ranges)?;
+    let ballots = if mask_data_regs(code).is_empty() { "" } else { ", ballots" };
+    Ok(format!("structured: {} blocks, {} loops, {} ifs{ballots}", p.blocks, p.loops, p.ifs))
+}
+
 pub fn translate(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
     if code.is_empty() {
         return Err("empty program".into());

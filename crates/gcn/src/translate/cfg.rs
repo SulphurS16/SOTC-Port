@@ -17,8 +17,10 @@
 //! nodes: straight-line blocks, `If` regions merging at their immediate
 //! post-dominator (computed per loop region, inner loops collapsed, with
 //! continue/break/return as virtual sinks), loops, break, continue, return.
-//! Every block is placed exactly once; anything else (a block reached from
-//! two regions, multi-exit loops, multi-level breaks, irreducible flow) makes
+//! Every block is placed exactly once, except small blocks that end the
+//! program or only continue at the merge (placed in each arm that branches
+//! to them, on a second attempt); anything else (a block reached from two
+//! regions, multi-exit loops, multi-level breaks, irreducible flow) makes
 //! `plan` fail and the caller keeps the loop + switch dispatcher, which runs
 //! any CFG. `emit` writes the tree as SPIR-V structured control flow; each
 //! construct gets fresh merge/continue blocks, so no two constructs share one.
@@ -71,10 +73,8 @@ enum V {
 
 pub(crate) struct Plan {
     pub nodes: Vec<Node>,
-    #[allow(dead_code)]
     pub blocks: usize,
     pub loops: usize,
-    #[allow(dead_code)]
     pub ifs: usize,
 }
 
@@ -89,6 +89,47 @@ struct Planner<'a> {
     ifs: usize,
     /// CFG predecessors of each block (see `merge_of`).
     npreds: Vec<usize>,
+    /// Blocks that only lead to the end of the program through at most
+    /// `SMALL_EXIT` instructions (theirs included): with `dup_exits`, placed
+    /// once per branch to them (see `merge_of`, `block_in`).
+    small_exit: Vec<bool>,
+    /// Second attempt, after a block was reached from two regions: shared
+    /// small exits and small tails (see `small_tail`) are duplicated (the
+    /// first attempt keeps every merge).
+    dup_exits: bool,
+    /// Instructions per block.
+    sizes: Vec<usize>,
+}
+
+/// Instructions an exit chain may hold to be duplicated (the pixel shaders'
+/// "every lane killed" exit is 3: s_mov exec, 0; exp null; s_endpgm).
+const SMALL_EXIT: usize = 16;
+
+/// Per block, the instructions on its longest path to the end of the program
+/// when every path from it leads there without a loop (None otherwise).
+fn exit_chains(term: &[Term], sizes: &[usize]) -> Vec<Option<usize>> {
+    let n = term.len();
+    let mut chain: Vec<Option<usize>> = vec![None; n];
+    // (Iterated to a fixpoint: chains only grow from the end backwards, and
+    // blocks on cycles never get one.)
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for b in 0..n {
+            if chain[b].is_some() {
+                continue;
+            }
+            let c = match term[b] {
+                Term::End => Some(sizes[b]),
+                t => succs(t).iter().map(|&s| chain[s]).try_fold(0usize, |m, c| c.map(|c| m.max(c))).map(|m| m + sizes[b]),
+            };
+            if c.is_some() {
+                chain[b] = c;
+                changed = true;
+            }
+        }
+    }
+    chain
 }
 
 fn succs(t: Term) -> Vec<usize> {
@@ -305,14 +346,34 @@ pub(crate) fn plan(code: &[Inst], starts: &BTreeSet<u32>, ranges: &[std::ops::Ra
         *slot = best.map(|(j, _)| j);
     }
     let npreds = preds.iter().map(|p| p.len()).collect();
-    let mut p = Planner { term: &term, loops, loop_of_header, innermost, placed: vec![false; n], ifs: 0, npreds };
+    let sizes: Vec<usize> = ranges.iter().map(|r| r.len()).collect();
+    let small_exit = exit_chains(&term, &sizes).iter().map(|c| c.is_some_and(|c| c <= SMALL_EXIT)).collect();
+    let mut p = Planner { term: &term, loops, loop_of_header, innermost, placed: vec![false; n], ifs: 0, npreds, small_exit, dup_exits: false, sizes };
     let mut nodes = Vec::new();
-    p.block(0, None, None, &mut nodes)?;
+    if let Err(e) = p.block(0, None, None, &mut nodes) {
+        if !e.contains("two regions") {
+            return Err(e);
+        }
+        // (The pixel shaders' "every lane killed" exit, branched to from two
+        // places: 140 of the title's shaders failed on it; a shadow cascade
+        // selection's "a || b || c" assignment, see `small_tail`.)
+        (p.placed, p.ifs, p.dup_exits) = (vec![false; n], 0, true);
+        nodes.clear();
+        p.block(0, None, None, &mut nodes)?;
+    }
     let blocks = p.placed.iter().filter(|&&x| x).count();
     Ok(Plan { nodes, blocks, loops: p.loops.len(), ifs: p.ifs })
 }
 
 impl Planner<'_> {
+    /// A small block that only continues at `stop`, the merge its arm ends
+    /// at: with `dup_exits`, placed in each arm that branches to it (the
+    /// assignment several conditions of a short-circuit `a || b || c` share,
+    /// e.g. cs 0x1048401600's shadow cascade selection).
+    fn small_tail(&self, b: usize, stop: Option<usize>) -> bool {
+        self.sizes[b] <= SMALL_EXIT && matches!(self.term[b], Term::Goto(n) if Some(n) == stop)
+    }
+
     /// Where an edge to `t` goes from inside context `ctx` (a loop or the top level).
     fn map(&self, t: usize, ctx: Option<usize>) -> Result<V, String> {
         if let Some(l) = ctx {
@@ -397,7 +458,7 @@ impl Planner<'_> {
         exits.insert(V::End);
         for &v in &post {
             if let V::B(x) = v {
-                if self.npreds[x] == 1 && succ_cache[&v].iter().all(|s| exits.contains(s)) {
+                if (self.npreds[x] == 1 || (self.dup_exits && self.small_exit[x])) && succ_cache[&v].iter().all(|s| exits.contains(s)) {
                     exits.insert(v);
                 }
             }
@@ -471,7 +532,9 @@ impl Planner<'_> {
     }
 
     fn block_in(&mut self, b: usize, stop: Option<usize>, ctx: Option<usize>, out: &mut Vec<Node>) -> Result<(), String> {
-        if self.placed[b] {
+        // (A small exit shared by several branches is placed in each:
+        // duplicated code that ends the program; so is a small tail.)
+        if self.placed[b] && !(self.dup_exits && (self.small_exit[b] || self.small_tail(b, stop))) {
             return Err(format!("block {b} is reached from two regions"));
         }
         self.placed[b] = true;
@@ -740,9 +803,38 @@ mod tests {
     }
 
     #[test]
+    fn shared_small_exit_is_duplicated() {
+        // 0: scc1 -> 3 (T); 1 (F): vccz -> 4 (M), else 2 (X); 2: branch -> 4;
+        // 3: branch -> 2; 4: end. X is reached from two regions; it leads
+        // only to the end (2 instructions), so each region gets a copy.
+        let p = plan_of(&[(5, 3), (6, 4), (2, 4), (2, 2), END]).unwrap();
+        assert_eq!(show(&p.nodes), "B0 If5[B3 B2|B1 If6[|B2]] B4 ret");
+    }
+
+    #[test]
+    fn short_circuit_tail_is_duplicated() {
+        // `if (a || b || !c) X; M`: 0: scc1 -> 3 (X); 1: scc1 -> 3; 2: vccz
+        // -> 4 (M), else falls into X; 3: X (1 instruction), falls into M;
+        // 4..21: M (too big to be a small exit), end.
+        let mut ops = vec![(5, 3), (5, 3), (6, 4), NOP];
+        ops.extend([NOP; 17]);
+        ops.push(END);
+        let p = plan_of(&ops).unwrap();
+        assert_eq!(show(&p.nodes), "B0 If5[B3|B1 If5[B3|B2 If6[|B3]]] B4 ret");
+    }
+
+    #[test]
     fn block_reached_from_two_regions_is_refused() {
-        // 0: scc1 -> 3 (T); 1 (F): vccz -> 4 (M), else 2 (X); 2: branch -> 4; 3: branch -> 2
-        assert!(plan_of(&[(5, 3), (6, 4), (2, 4), (2, 2), END]).is_err());
+        // As above with X and M too big to duplicate: 0: scc1 -> 20 (T); 1
+        // (F): vccz -> 21 (M), else 2 (X); 2..18: 17 nops, 19: branch -> 21;
+        // 20: branch -> 2; 21..37: 17 nops, 38: end.
+        let mut ops = vec![(5, 20), (6, 21)];
+        ops.extend([NOP; 17]);
+        ops.extend([(2, 21), (2, 2)]);
+        ops.extend([NOP; 17]);
+        ops.push(END);
+        let r = plan_of(&ops);
+        assert!(r.is_err(), "{}", r.map(|p| show(&p.nodes)).unwrap_or_default());
     }
 
     #[test]

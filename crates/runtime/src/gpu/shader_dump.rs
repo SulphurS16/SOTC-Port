@@ -1,5 +1,6 @@
 //! Development aid: disassembles each distinct shader once into the run dir
-//! (with the SPIR-V of each translation, see `shaders`). The files are
+//! (with its code words as `.bin` and the SPIR-V of each translation, see
+//! `shaders`). The files are
 //! written by a background thread: created on the GPU thread they cost
 //! milliseconds each (~900 per run, many during play).
 
@@ -55,6 +56,10 @@ pub fn dump(stage: &str, addr: u64, user_data: &[u32]) {
     let mut text = format!("; {stage} shader at {addr:#x}\n; user data: {:x?}\n", user_data);
     match gcn::decode_program(code) {
         Ok(p) => {
+            // The program's code words too, for offline tools (gcn's
+            // examples/cfgsurvey.rs).
+            let words = p.iter().map(|i| i.pc as usize / 4 + i.len as usize).max().unwrap_or(0);
+            write_file(format!("{stage}_{addr:x}.bin"), code[..words.min(code.len())].iter().flat_map(|w| w.to_le_bytes()).collect());
             text.push_str(&gcn::listing(&p));
             // Follow s_swappc_b64 into the fetch subroutine when its address is in user data.
             for ins in &p {

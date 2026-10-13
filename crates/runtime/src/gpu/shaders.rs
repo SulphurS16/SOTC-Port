@@ -43,8 +43,10 @@ fn hash_words(w: &[u32]) -> u64 {
 thread_local! {
     /// Guest addresses read while preparing a shader (see `Prepared::mem_reads`).
     static READS: std::cell::RefCell<Vec<u64>> = const { std::cell::RefCell::new(Vec::new()) };
-    /// Last mapping a read was validated against: (start, end, MAP_GEN).
-    static LAST_VMA: std::cell::Cell<(u64, u64, u64)> = const { std::cell::Cell::new((0, 0, u64::MAX)) };
+    /// Mappings reads were validated against: (start, end) each, valid
+    /// while MAP_GEN equals the second field; the third is the slot the next
+    /// lookup replaces (round robin).
+    static VMAS: std::cell::Cell<([(u64, u64); VMA_SLOTS], u64, usize)> = const { std::cell::Cell::new(([(0, 0); VMA_SLOTS], u64::MAX, 0)) };
 }
 
 /// Records a guest read for `Prepared::mem_reads`, whose users only look at
@@ -58,6 +60,12 @@ fn note_read(addr: u64) {
     });
 }
 
+/// Mappings `mapped` remembers (a draw reads descriptor tables, constant
+/// buffers and scalar-load data from several mappings, alternately: with one
+/// remembered mapping, locked lookups of the memory map were ~3-4% of the
+/// GPU thread's time, run 20261012-182332).
+const VMA_SLOTS: usize = 8;
+
 /// Whether guest [lo, hi) lies in one committed mapping. Descriptor tables of
 /// consecutive draws sit in the same mappings: the lookup is skipped while
 /// the mappings are unchanged.
@@ -66,15 +74,22 @@ fn mapped(lo: u64, hi: u64) -> bool {
         return false;
     }
     let generation = crate::mem::MAP_GEN.load(std::sync::atomic::Ordering::Acquire);
-    let (vlo, vhi, g) = LAST_VMA.get();
-    if g != generation || lo < vlo || hi > vhi {
+    let (mut slots, g, mut next) = VMAS.get();
+    if g == generation && slots.iter().any(|&(s, e)| lo >= s && hi <= e) {
+        return true;
+    }
+    if g != generation {
+        (slots, next) = ([(0, 0); VMA_SLOTS], 0);
+    }
+    {
         let st = crate::mem::MEM.lock();
         let Some(v) = st.find(lo) else { return false };
         if v.kind == crate::mem::VmaKind::Reserved || hi > v.end() {
             return false;
         }
-        LAST_VMA.set((v.start, v.end(), generation));
+        slots[next] = (v.start, v.end());
     }
+    VMAS.set((slots, generation, (next + 1) % VMA_SLOTS));
     true
 }
 
