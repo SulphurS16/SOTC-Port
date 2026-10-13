@@ -114,6 +114,41 @@ impl<'a> Patcher<'a> {
         self.tramp_base + self.tramp_used as u64
     }
 
+    /// Detours the instructions at module-relative `rel` -- whole ones
+    /// covering at least 5 bytes, none RIP-relative or a branch -- to a
+    /// trampoline that runs `prefix` (code assembled for the address it gets),
+    /// then the displaced instructions, then jumps back. `expect`: the
+    /// displaced bytes as this module version has them (anything else is
+    /// refused: another version of the title). Returns the trampoline's address.
+    pub fn detour(&mut self, rel: u64, expect: &[u8], prefix: impl FnOnce(u64) -> Result<Vec<u8>, String>) -> Result<u64, String> {
+        let off = rel as usize;
+        let mut dec = Decoder::with_ip(64, self.image.get(off..).ok_or("detour outside the image")?, self.base + rel, DecoderOptions::NONE);
+        let mut len = 0;
+        while len < 5 {
+            let ins = dec.decode();
+            if ins.is_invalid() || ins.is_ip_rel_memory_operand() || ins.flow_control() != FlowControl::Next {
+                return Err(format!("+{:#x}: instruction not relocatable", ins.ip() - self.base));
+            }
+            len += ins.len();
+        }
+        if self.image[off..off + len] != *expect {
+            return Err(format!("+{rel:#x}: unexpected code {:02x?}", &self.image[off..off + len]));
+        }
+        let at = self.base + rel;
+        let t = self.next_trampoline();
+        let mut code = prefix(t)?;
+        code.extend_from_slice(&self.image[off..off + len]);
+        let back = enc_jmp(t + code.len() as u64, at + len as u64).ok_or("jump back out of range")?;
+        code.extend_from_slice(&back);
+        let placed = self.emit_trampoline(&code).ok_or("trampoline space full")?;
+        let j = enc_jmp(at, placed).ok_or("jump out of range")?;
+        self.image[off..off + 5].copy_from_slice(&j);
+        for b in &mut self.image[off + 5..off + len] {
+            *b = 0xCC; // never executed: control returns past them
+        }
+        Ok(placed)
+    }
+
     pub fn emit_trampoline(&mut self, code: &[u8]) -> Option<u64> {
         if self.tramp_used + code.len() > self.tramp.len().saturating_sub(DATA_SPACE) {
             return None;

@@ -27,8 +27,68 @@ pub fn key_down(vk: u8) -> bool {
     KEYS[vk as usize].load(Ordering::Relaxed)
 }
 
+/// Mouse look (`crate::mouse`): hides the cursor and keeps it in the client
+/// area while captured.
+unsafe fn set_capture(hwnd: HWND, on: bool) {
+    use windows_sys::Win32::Foundation::{POINT, RECT};
+    use windows_sys::Win32::Graphics::Gdi::ClientToScreen;
+    if crate::mouse::CAPTURED.swap(on, Ordering::SeqCst) == on {
+        return;
+    }
+    unsafe {
+        if on {
+            let mut r = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+            GetClientRect(hwnd, &mut r);
+            let mut tl = POINT { x: r.left, y: r.top };
+            let mut br = POINT { x: r.right, y: r.bottom };
+            ClientToScreen(hwnd, &mut tl);
+            ClientToScreen(hwnd, &mut br);
+            ClipCursor(&RECT { left: tl.x, top: tl.y, right: br.x, bottom: br.y });
+            while ShowCursor(0) >= 0 {}
+        } else {
+            ClipCursor(std::ptr::null());
+            while ShowCursor(1) < 0 {}
+            crate::mouse::clear();
+        }
+    }
+    crate::info!("mouse {}", if on { "captured (F1 releases it)" } else { "released" });
+}
+
+/// WM_INPUT: relative mouse motion while captured.
+unsafe fn raw_input(lp: LPARAM) {
+    use windows_sys::Win32::UI::Input::{GetRawInputData, HRAWINPUT, MOUSE_MOVE_ABSOLUTE, RAWINPUT, RAWINPUTHEADER, RID_INPUT, RIM_TYPEMOUSE};
+    let mut ri: RAWINPUT = unsafe { std::mem::zeroed() };
+    let mut size = std::mem::size_of::<RAWINPUT>() as u32;
+    let n = unsafe { GetRawInputData(lp as HRAWINPUT, RID_INPUT, &mut ri as *mut _ as *mut core::ffi::c_void, &mut size, std::mem::size_of::<RAWINPUTHEADER>() as u32) };
+    if n == u32::MAX || ri.header.dwType != RIM_TYPEMOUSE {
+        return;
+    }
+    let m = unsafe { ri.data.mouse };
+    if m.usFlags & MOUSE_MOVE_ABSOLUTE == 0 {
+        crate::mouse::motion(m.lLastX, m.lLastY);
+    }
+}
+
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
+        WM_INPUT => {
+            unsafe { raw_input(lp) };
+            unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
+        }
+        WM_LBUTTONDOWN if !crate::mouse::CAPTURED.load(Ordering::Relaxed) => {
+            unsafe { set_capture(hwnd, true) };
+            0
+        }
+        WM_KEYDOWN if wp == 0x70 => {
+            // F1: release the mouse.
+            unsafe { set_capture(hwnd, false) };
+            0
+        }
+        WM_ACTIVATE if wp & 0xFFFF == 0 => {
+            // (WA_INACTIVE.)
+            unsafe { set_capture(hwnd, false) };
+            unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
+        }
         WM_CLOSE => {
             CLOSED.store(true, Ordering::SeqCst);
             0
@@ -55,6 +115,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             for k in KEYS.iter() {
                 k.store(false, Ordering::Relaxed);
             }
+            unsafe { set_capture(hwnd, false) };
             0
         }
         _ => unsafe { DefWindowProcW(hwnd, msg, wp, lp) },
@@ -117,6 +178,11 @@ pub fn create(title: &str, width: u32, height: u32) -> Result<&'static Window, S
             }
             CLIENT_W.store(width, Ordering::Relaxed);
             CLIENT_H.store(height, Ordering::Relaxed);
+            // Raw mouse motion (mouse look) while the window is in front.
+            let rid = windows_sys::Win32::UI::Input::RAWINPUTDEVICE { usUsagePage: 1, usUsage: 2, dwFlags: 0, hwndTarget: hwnd };
+            if windows_sys::Win32::UI::Input::RegisterRawInputDevices(&rid, 1, std::mem::size_of_val(&rid) as u32) == 0 {
+                crate::warn!("RegisterRawInputDevices failed: no mouse look");
+            }
             ShowWindow(hwnd, SW_SHOW);
             let _ = tx.send(Ok((hwnd as isize, hinst as isize)));
             let mut msg: MSG = std::mem::zeroed();

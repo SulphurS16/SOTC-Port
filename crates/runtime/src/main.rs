@@ -14,6 +14,7 @@ mod hle;
 mod input;
 mod loader;
 mod mem;
+mod mouse;
 mod pacing;
 mod patch;
 mod sse4a;
@@ -250,6 +251,13 @@ fn poll_control(path: &Path, offset: &mut u64) {
                 let names = parts.next().unwrap_or("");
                 let hold = parts.next().and_then(|h| h.parse().ok()).unwrap_or(6);
                 input::press_now(names, hold)
+            }
+            "mouse" => {
+                // `mouse <dx> <dy>`: mouse-look counts as if the mouse had moved.
+                let dx = parts.next().and_then(|v| v.parse().ok()).unwrap_or(0);
+                let dy = parts.next().and_then(|v| v.parse().ok()).unwrap_or(0);
+                mouse::inject(dx, dy);
+                Ok(())
             }
             "shot" => {
                 let name: String = parts.next().unwrap_or("x").chars().filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-').collect();

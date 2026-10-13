@@ -330,6 +330,9 @@ pub fn pad_state() -> PadState {
     if st.buttons & BTN_R2 != 0 {
         st.r2 = st.r2.max(255);
     }
+    // Mouse look: the stick deflection that keeps the title's camera in its
+    // manual mode while the mouse moves (see `crate::mouse::pad`).
+    crate::mouse::pad(&mut st.rx, &mut st.ry);
     st
 }
 
