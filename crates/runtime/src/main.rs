@@ -461,6 +461,13 @@ fn poll_control(path: &Path, offset: &mut u64) {
                 *gpu::render::SKIP_PS.lock() = gpu::render::parse_hex_list(parts.next().unwrap_or(""));
                 Ok(())
             }
+            "dumpbases" => {
+                // dumpbases <hex,...>: `dump` writes only images at these guest
+                // bases, uploaded textures included ("dumpbases -": all
+                // GPU-written images again).
+                *gpu::render::DUMP_BASES.lock() = Some(gpu::render::parse_hex_list(parts.next().unwrap_or("")));
+                Ok(())
+            }
             "skipcs" => {
                 // skipcs <cs,...>: skip dispatches of these compute shaders ("skipcs -" clears).
                 *gpu::render::SKIP_CS.lock() = gpu::render::parse_hex_list(parts.next().unwrap_or(""));

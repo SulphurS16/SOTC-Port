@@ -528,6 +528,14 @@ pub fn prepare_tess(sr: &StageRegs, mut tess: TessSpec) -> Result<Prepared, Stri
         Some((_, fh)) => main_hash ^ fh.rotate_left(17),
         None => main_hash,
     };
+    let stage_name = match (sr.stage, tess.role) {
+        (_, TessRole::Ls) => "ls",
+        (_, TessRole::Hs) => "hs",
+        (_, TessRole::Ds) => "ds",
+        (Stage::Vertex, _) => "vs",
+        (Stage::Fragment, _) => "ps",
+        (Stage::Compute, _) => "cs",
+    };
     let akey = (code_hash, addr, user_sgprs);
     let cached = ANALYZED.lock().as_ref().and_then(|m| m.get(&akey).cloned());
     let analyzed = match cached {
@@ -540,6 +548,9 @@ pub fn prepare_tess(sr: &StageRegs, mut tess: TessSpec) -> Result<Prepared, Stri
             if SEEN.lock().get_or_insert_with(Default::default).insert((sr.stage as u8, mode)) {
                 crate::info!("shader float mode: {:?} FLOAT_MODE {:#04x} DX10_CLAMP {} IEEE_MODE {} (first at {addr:#x})", sr.stage, mode & 0xFF, (rsrc1 >> 21) & 1, (rsrc1 >> 23) & 1);
             }
+            // (Each address into the run's shader dump: a translation cached
+            // for the same code at another address would not write it.)
+            super::shader_dump::dump(stage_name, addr, &user);
             let code = match &fetch {
                 Some((f, _)) => Arc::new(translate::inline_fetch(&main, f)),
                 None => main.clone(),
@@ -580,14 +591,6 @@ pub fn prepare_tess(sr: &StageRegs, mut tess: TessSpec) -> Result<Prepared, Stri
     let code = &analyzed.code;
     let plan = &analyzed.plan;
     READS.with(|r| r.borrow_mut().clear());
-    let stage_name = match (sr.stage, tess.role) {
-        (_, TessRole::Ls) => "ls",
-        (_, TessRole::Hs) => "hs",
-        (_, TessRole::Ds) => "ds",
-        (Stage::Vertex, _) => "vs",
-        (Stage::Fragment, _) => "ps",
-        (Stage::Compute, _) => "cs",
-    };
     if !plan.errors.is_empty() {
         super::shader_dump::dump(stage_name, addr, &user);
         return Err(format!("{:?} shader {addr:#x}: {}", sr.stage, plan.errors.join("; ")));

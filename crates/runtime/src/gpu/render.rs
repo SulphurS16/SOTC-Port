@@ -4042,6 +4042,26 @@ impl Renderer {
         unsafe {
             ctx().device.cmd_copy_buffer_to_image(self.cmd, self.ring.buffer, self.images[&key].image, vk::ImageLayout::GENERAL, &regions);
         }
+        // SOTC_DUMP_TEX_MATCH=<w>x<h>:<dfmt>:<nfmt>[;...]: every level of the
+        // textures of that size and format as uploaded, block-compressed
+        // ones decoded (textures/mip_<base>_l<level>.png; bases move between
+        // runs, sizes and formats do not).
+        static DUMP_MATCH: std::sync::OnceLock<Vec<(u32, u32, u8, u8)>> = std::sync::OnceLock::new();
+        let wanted = DUMP_MATCH.get_or_init(|| {
+            std::env::var("SOTC_DUMP_TEX_MATCH")
+                .unwrap_or_default()
+                .split(';')
+                .filter_map(|e| {
+                    let mut it = e.trim().split(':');
+                    let (w, h) = it.next()?.split_once('x')?;
+                    Some((w.parse().ok()?, h.parse().ok()?, it.next()?.parse().ok()?, it.next()?.parse().ok()?))
+                })
+                .collect()
+        });
+        if wanted.contains(&(t.width, t.height, t.dfmt, t.nfmt)) {
+            super::texdump::dump_levels(t, &data, layers, key.levels.max(1) as usize);
+            crate::info!("dumped texture {:#x} {}x{} dfmt {} nfmt {} tiling {} levels {}..{}", t.base, t.width, t.height, t.dfmt, t.nfmt, t.tiling_index, t.base_level, t.last_level);
+        }
         // SOTC_MIP_CHECK=<n>: level-to-level correlations of the first n chains
         // per tile mode (chains whose level 1 correlates poorly are dumped).
         static CHECK: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
@@ -7685,16 +7705,17 @@ impl Renderer {
     pub fn dump_images(&mut self, flip: u64) {
         let Some(dir) = super::shader_dump::DIR.get().and_then(|d| d.parent()).map(|d| d.join(format!("images{flip:05}"))) else { return };
         let _ = std::fs::create_dir_all(&dir);
-        // SOTC_DUMP_BASES=<hex,...>: only images at those guest bases (shadow
-        // copies of them included).
-        static BASES: std::sync::OnceLock<Vec<u64>> = std::sync::OnceLock::new();
-        let bases = BASES.get_or_init(|| {
-            std::env::var("SOTC_DUMP_BASES").map(|v| v.split(',').filter_map(|s| u64::from_str_radix(s.trim().trim_start_matches("0x"), 16).ok()).collect()).unwrap_or_default()
-        });
+        // SOTC_DUMP_BASES=<hex,...> or the `dumpbases` control: only images at
+        // those guest bases (shadow copies of them included) -- uploaded
+        // textures too, as the GPU holds them.
+        let bases = DUMP_BASES.lock().get_or_insert_with(|| parse_hex_list(&std::env::var("SOTC_DUMP_BASES").unwrap_or_default())).clone();
         let mut keys: Vec<ImageKey> = self
             .images
             .iter()
-            .filter(|(k, i)| i.gpu_written && (bases.is_empty() || bases.contains(&(k.base & 0x0FFF_FFFF_FFFF_FFFF))))
+            .filter(|(k, i)| {
+                let listed = bases.contains(&(k.base & 0x0FFF_FFFF_FFFF_FFFF));
+                (i.gpu_written || listed) && (bases.is_empty() || listed)
+            })
             .map(|(k, _)| *k)
             .collect();
         keys.sort_by_key(|k| (k.base, k.width, k.height));
@@ -8185,6 +8206,10 @@ pub static TRACE_REQUEST: std::sync::atomic::AtomicU64 = std::sync::atomic::Atom
 /// are skipped.
 pub static DUMP_AFTER: Mutex<Option<(Vec<u64>, u32, u32)>> = Mutex::new(None);
 pub static SKIP_PS: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+/// Debugging (`SOTC_DUMP_BASES`, control command `dumpbases`): the guest
+/// bases `dump_images` limits itself to (None: not read yet; empty: all
+/// GPU-written images).
+pub static DUMP_BASES: Mutex<Option<Vec<u64>>> = Mutex::new(None);
 /// Debugging (control command `skipcs`): compute shaders whose dispatches
 /// are skipped.
 pub static SKIP_CS: Mutex<Vec<u64>> = Mutex::new(Vec::new());

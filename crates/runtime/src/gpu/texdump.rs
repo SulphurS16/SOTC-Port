@@ -187,7 +187,9 @@ pub fn maybe_dump(t: &Tsharp, data: &[u8]) {
 }
 
 /// Debug: PNGs of the first `n` levels of a chain (`resources::read_texture`
-/// data, first slice) as `textures/mip_<base>_l<level>.png`.
+/// data, first slice) as `textures/mip_<base>_l<level>.png`, from the T#'s
+/// base level on (the levels below it are not viewed: streamed textures
+/// leave them unloaded).
 pub fn dump_levels(t: &Tsharp, data: &[u8], layers: u32, n: usize) {
     let Some(dir) = super::shader_dump::DIR.get() else { return };
     let dir = dir.parent().unwrap().join("textures");
@@ -199,8 +201,10 @@ pub fn dump_levels(t: &Tsharp, data: &[u8], layers: u32, n: usize) {
         let mut tl = *t;
         tl.width = (t.width >> l).max(1);
         tl.height = (t.height >> l).max(1);
-        if let Some((w, h, rgba)) = data.get(pos..).and_then(|d| to_rgba(&tl, d)) {
-            let _ = std::fs::write(dir.join(format!("mip_{:x}_l{l}.png", t.base)), png(w, h, &rgba));
+        if l >= t.base_level as usize {
+            if let Some((w, h, rgba)) = data.get(pos..).and_then(|d| to_rgba(&tl, d)) {
+                let _ = std::fs::write(dir.join(format!("mip_{:x}_l{l}.png", t.base)), png(w, h, &rgba));
+            }
         }
         pos += lev.width as usize * lev.height as usize * bytes as usize * layers as usize;
     }
