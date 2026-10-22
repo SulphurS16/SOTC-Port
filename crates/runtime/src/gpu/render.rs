@@ -1135,6 +1135,13 @@ pub struct Renderer {
     /// The last `upload_guest` recorded GPU copies into its ring range
     /// (forwarded pending writes): GPU reads of it need a barrier first.
     upload_forwarded: bool,
+    /// `tune upload_memo`: read-only ring copies of guest memory made in
+    /// this batch and CPU epoch, (guest base, bytes) -> (ring offset, write
+    /// stamp at the copy), keyed by (batch, CPU epoch); hits and bytes not
+    /// copied (SOTC_PERF).
+    upload_memo: FastMap<(u64, u64), (u64, u64)>,
+    upload_memo_key: (u64, u64),
+    pub upload_memo_hits: [u64; 2],
     /// See `DynState` (None at the start of a command buffer).
     dyn_state: Option<DynState>,
     /// Graphics pipeline bound in the current command buffer (consecutive
@@ -1445,6 +1452,9 @@ pub fn init() -> Result<(), String> {
             sparse_wait: 0,
             sparse_waited: 0,
             upload_forwarded: false,
+            upload_memo: FastMap::default(),
+            upload_memo_key: (0, 0),
+            upload_memo_hits: [0; 2],
             dyn_state: None,
             bound_gfx: vk::Pipeline::null(),
             dring,
@@ -4338,6 +4348,25 @@ impl Renderer {
         Ok(off)
     }
 
+    /// A ring copy of read-only guest [base, base+size) made earlier in this
+    /// batch and CPU epoch that no GPU write has reached since (`tune
+    /// upload_memo`; GPU writes stamp their pages, CPU writes start a new
+    /// epoch).
+    fn upload_memo_get(&mut self, base: u64, size: u64) -> Option<u64> {
+        let key = (self.batch, self.cpu_epoch);
+        if self.upload_memo_key != key {
+            self.upload_memo.clear();
+            self.upload_memo_key = key;
+            return None;
+        }
+        let &(off, stamp) = self.upload_memo.get(&(base, size))?;
+        if self.writes.gpu_written_since(base, size, stamp) || writeback_in_flight(base, size) || self.writebacks.iter().any(|w| w.base < base + size && base < w.base + w.size) {
+            self.upload_memo.remove(&(base, size));
+            return None;
+        }
+        Some(off)
+    }
+
     /// Submits the batch first if the ring segments may not fit `host` and
     /// `dev` more bytes (a draw/dispatch cannot be split across batches).
     fn reserve(&mut self, host: u64, dev: u64) {
@@ -4392,6 +4421,12 @@ impl Renderer {
                         }
                         if self.in_place(p, i, v.base, v.size().max(4)) {
                             continue; // in place (or copied below if the import fails)
+                        }
+                        // Read-only data from a VRAM mirror window takes no
+                        // ring space (the descriptor retry covers a window
+                        // that cannot be made).
+                        if !buffer_written(p, i) && ctx().ext_host.is_none() && v.size() >= vc_min(false) && crate::tune::get(crate::tune::RING_EST) != 0 {
+                            continue;
                         }
                         let size = v.size().clamp(4, 64 << 20).next_multiple_of(256);
                         host += size;
@@ -4821,6 +4856,21 @@ impl Renderer {
                             }
                         }
                         let size = extent.clamp(4, 64 << 20);
+                        // The same read-only range copied earlier in this
+                        // batch and CPU epoch, not written by the GPU since:
+                        // its ring copy holds the same bytes (the title
+                        // cannot change memory a submitted command reads
+                        // without a wait, and CP waits that can block
+                        // commit the batch).
+                        let memo = !buffer_written(p, i) && crate::tune::get(crate::tune::UPLOAD_MEMO) != 0;
+                        if memo {
+                            if let Some(off) = self.upload_memo_get(base, size) {
+                                self.upload_memo_hits[0] += 1;
+                                self.upload_memo_hits[1] += size;
+                                infos.push((b.binding, vk::DescriptorType::STORAGE_BUFFER, Info::Buf(vk::DescriptorBufferInfo { buffer: self.ring.buffer, offset: off, range: size.next_multiple_of(4) })));
+                                continue;
+                            }
+                        }
                         let cause = if buffer_written(p, i) { 0 } else if bias != 0 { 1 } else { 2 };
                         self.upload_bytes[cause] += size;
                         if perf_on() {
@@ -4856,6 +4906,10 @@ impl Renderer {
                             }
                         }
                         let off = self.upload_guest(base, size)?;
+                        if memo && !self.upload_forwarded {
+                            let stamp = self.writes.stamp();
+                            self.upload_memo.insert((base, size), (off, stamp));
+                        }
                         if buffer_written(p, i) {
                             // The shader works on a device-local copy; written
                             // back to guest memory when the batch completes.

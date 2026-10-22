@@ -242,6 +242,11 @@ impl WriteTracker {
     /// Whether GPU writes (and CPU writes registered like them) recorded
     /// after stamp `since` overlap [addr, addr+len), without a write-watch
     /// query: within one CPU epoch nothing else changes guest memory.
+    /// The current stamp (for `gpu_written_since` later).
+    pub fn stamp(&self) -> u64 {
+        self.seq
+    }
+
     pub fn gpu_written_since(&self, addr: u64, len: u64, since: u64) -> bool {
         self.pages_after(addr, addr + len, since)
     }

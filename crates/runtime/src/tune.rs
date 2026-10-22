@@ -238,7 +238,17 @@ pub const LOD_STATS: usize = 46;
 /// the 2048x2048 textures; 0 asks for full resolution everywhere).
 pub const LOD_LEVEL: usize = 47;
 
-const TABLE: [(&str, &str, i64); 48] = [
+/// A draw's/dispatch's ring reservation leaves out read-only buffers bound
+/// from VRAM mirror windows (`SOTC_RING_EST`, 1; 0 counts every buffer's
+/// size, which submitted batches early: "ring full" closes after ~5 commands).
+pub const RING_EST: usize = 48;
+/// Read-only buffers copied to the ring once per batch and CPU epoch: later
+/// bindings of the same range reuse the copy unless GPU writes reached it
+/// (`SOTC_UPLOAD_MEMO`, 1; one 32 KiB constant buffer was copied ~900 times
+/// a frame in the Shrine).
+pub const UPLOAD_MEMO: usize = 49;
+
+const TABLE: [(&str, &str, i64); 50] = [
     ("inbatch", "SOTC_INBATCH_WAITS", 1),
     ("batch_max", "SOTC_BATCH_MAX", 128),
     ("batch_idle", "SOTC_BATCH_IDLE", 64),
@@ -287,6 +297,8 @@ const TABLE: [(&str, &str, i64); 48] = [
     ("wave_loops", "SOTC_WAVE_LOOPS", 1),
     ("lod_stats", "SOTC_LOD_STATS", 1),
     ("lod_level", "SOTC_LOD_LEVEL", 2),
+    ("ring_est", "SOTC_RING_EST", 1),
+    ("upload_memo", "SOTC_UPLOAD_MEMO", 1),
 ];
 const UNSET: i64 = i64::MIN;
 static VALUES: [AtomicI64; TABLE.len()] = [const { AtomicI64::new(UNSET) }; TABLE.len()];
