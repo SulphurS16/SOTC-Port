@@ -118,7 +118,7 @@ fn parse_args() -> Config {
     let mut debug = false;
     let mut headless = false;
     let mut control = None;
-    let mut xpr = false;
+    let mut xpr = true;
     let mut title_args = Vec::new();
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
@@ -137,6 +137,7 @@ fn parse_args() -> Config {
             "--update" => update = Some(PathBuf::from(args.next().expect("--update needs a path"))),
             "--control" => control = Some(PathBuf::from(args.next().expect("--control needs a path"))),
             "--xpr" => xpr = true,
+            "--no-xpr" => xpr = false,
             "--title-arg" => {
                 let a = args.next().expect("--title-arg needs +name=value");
                 if !a.starts_with('+') || !a.contains('=') {
@@ -155,9 +156,11 @@ fn parse_args() -> Config {
     let mut app_dirs: Vec<PathBuf> = update.into_iter().collect();
     app_dirs.push(game.unwrap_or_else(|| data.join("game").join("CUSA08809")));
     // The title's static-world renderer (XPR: GPU fragment/triangle culling
-    // and indirect draws) still drops most of the static geometry here --
-    // the Shrine's interior, parts of every building -- while the engine's
-    // regular mesh path draws it (docs/STATUS.md): off unless --xpr.
+    // and indirect draws) is on as on the PS4: since its culling kernels'
+    // ballots were fixed it draws the static world whole, and some game
+    // paths have static geometry only as XPR sections (a stage jump's
+    // Shrine). --no-xpr switches it off (the engine's regular mesh path;
+    // A/B and the old default, docs/STATUS.md gap 1).
     let title_defaults = if xpr { Vec::new() } else { vec!["+r_EnableXPR=0".to_string()] };
     Config {
         app_dirs,
