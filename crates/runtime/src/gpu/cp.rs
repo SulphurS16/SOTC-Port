@@ -381,6 +381,10 @@ pub struct CommandProcessor {
     pub trace: bool,
 }
 
+/// The draw being recorded comes from an indirect draw packet (debugging,
+/// `tune idx_sync`).
+pub static INDIRECT_DRAW: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 fn guest_ok(addr: u64, len: u64) -> bool {
     crate::mem::is_guest(addr, len)
 }
@@ -1540,12 +1544,14 @@ impl CommandProcessor {
         // count from GPU-written arguments would multiply later draws).
         let saved = self.num_instances;
         self.num_instances = instances;
+        INDIRECT_DRAW.store(true, std::sync::atomic::Ordering::Relaxed);
         if indexed {
             let isz = if self.index_type == 1 { 4 } else { 2 };
             hooks.draw(self, "index2", count, self.index_base + start as u64 * isz);
         } else {
             hooks.draw(self, "auto", count, 0);
         }
+        INDIRECT_DRAW.store(false, std::sync::atomic::Ordering::Relaxed);
         self.num_instances = saved;
     }
 

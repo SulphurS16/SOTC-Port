@@ -5189,6 +5189,10 @@ impl Renderer {
     // Draw
 
     fn draw_inner(&mut self, cp: &CommandProcessor, kind: &'static str, count: u32, index_addr: u64) -> Result<(), String> {
+        if crate::tune::get(crate::tune::IDX_SYNC) != 0 && super::cp::INDIRECT_DRAW.load(std::sync::atomic::Ordering::Relaxed) {
+            // (Debugging: guest memory current for this draw's reads.)
+            self.flush();
+        }
         self.draw_targets.clear();
         let mut tl = unsafe { core::arch::x86_64::_rdtsc() };
         macro_rules! phase {
@@ -6319,7 +6323,7 @@ impl Renderer {
     fn dispatch_inner(&mut self, cp: &CommandProcessor, x: u32, y: u32, z: u32, indirect: Option<u64>) -> Result<bool, String> {
         self.draw_targets.clear();
         super::set_phase(super::phase::DISPATCH, ((cp.regs.sh(0x2E0C) as u64) | ((cp.regs.sh(0x2E0D) as u64) << 32)) << 8);
-        if trace_frame() {
+        if trace_frame() || crate::tune::get(crate::tune::CS_SYNC) != 0 {
             self.flush();
         }
         if self.ring.remaining() < self.ring.segment_size() / 4 {

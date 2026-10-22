@@ -251,8 +251,17 @@ pub const UPLOAD_MEMO: usize = 49;
 /// batches in flight) first consult a 64 KiB block index (`SOTC_WB_INDEX`,
 /// 1; 0 scans the ranges every time, as before).
 pub const WB_INDEX: usize = 50;
+/// Debugging: draws from indirect draw packets first submit and wait for all
+/// GPU work, write-backs included, so their index data is read from guest
+/// memory that holds every earlier GPU write (`SOTC_IDX_SYNC`, 0 = off; very
+/// slow).
+pub const IDX_SYNC: usize = 51;
+/// Debugging: every dispatch first submits and waits for all GPU work,
+/// write-backs included, so the descriptors and scalar data read for it on
+/// the CPU hold every earlier GPU write (`SOTC_CS_SYNC`, 0 = off; very slow).
+pub const CS_SYNC: usize = 52;
 
-const TABLE: [(&str, &str, i64); 51] = [
+const TABLE: [(&str, &str, i64); 53] = [
     ("inbatch", "SOTC_INBATCH_WAITS", 1),
     ("batch_max", "SOTC_BATCH_MAX", 128),
     ("batch_idle", "SOTC_BATCH_IDLE", 64),
@@ -304,6 +313,8 @@ const TABLE: [(&str, &str, i64); 51] = [
     ("ring_est", "SOTC_RING_EST", 1),
     ("upload_memo", "SOTC_UPLOAD_MEMO", 1),
     ("wb_index", "SOTC_WB_INDEX", 1),
+    ("idx_sync", "SOTC_IDX_SYNC", 0),
+    ("cs_sync", "SOTC_CS_SYNC", 0),
 ];
 const UNSET: i64 = i64::MIN;
 static VALUES: [AtomicI64; TABLE.len()] = [const { AtomicI64::new(UNSET) }; TABLE.len()];
