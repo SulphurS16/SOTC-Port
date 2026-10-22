@@ -468,6 +468,13 @@ fn poll_control(path: &Path, offset: &mut u64) {
                 *gpu::render::DUMP_BASES.lock() = Some(gpu::render::parse_hex_list(parts.next().unwrap_or("")));
                 Ok(())
             }
+            "aliaslog" => {
+                // aliaslog <n>: log the next n alias copies and texture
+                // lookups of images at the `dumpbases` bases (all without).
+                let n = parts.next().and_then(|v| v.parse().ok()).unwrap_or(200);
+                gpu::render::ALIAS_LOG.store(n, std::sync::atomic::Ordering::Relaxed);
+                Ok(())
+            }
             "skipcs" => {
                 // skipcs <cs,...>: skip dispatches of these compute shaders ("skipcs -" clears).
                 *gpu::render::SKIP_CS.lock() = gpu::render::parse_hex_list(parts.next().unwrap_or(""));

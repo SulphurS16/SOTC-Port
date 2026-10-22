@@ -189,6 +189,15 @@ pub struct Spec {
     /// visibility masks came out empty whenever lane 0 had been culled
     /// early, and the title then drew nothing of those XPR sections).
     pub max_reconverge: bool,
+    /// Pixel shaders: DB_SHADER_CONTROL asks for the depth/stencil test
+    /// before the shader (Z_ORDER early Z, or DEPTH_BEFORE_SHADER) without
+    /// kill or depth export. Programs with side effects (stores) then
+    /// declare EarlyFragmentTests: Vulkan otherwise runs a shader that
+    /// stores before the tests, for every rasterized fragment (a deferred
+    /// decal box -- no color targets, image stores into the G-buffer --
+    /// darkened the ground behind it, outside its volume: the far-ground
+    /// crosses).
+    pub early_tests: bool,
     pub mrt: [MrtSpec; 8],
     pub cs_local_size: [u32; 3],
     /// COMPUTE_PGM_RSRC2 (TGID enables, TG size, TIDIG count, LDS size).
@@ -1801,6 +1810,10 @@ fn translate_as(code: &[Inst], plan: &Plan, spec: &Spec, force_wave: bool) -> R<
             tr.b.execution_mode(func, ExecutionMode::OriginUpperLeft, []);
             if tr.out_depth.is_some() {
                 tr.b.execution_mode(func, ExecutionMode::DepthReplacing, []);
+            } else if spec.early_tests && plan.resources.iter().any(|r| r.written) {
+                // (Only with side effects: without them the tests' order
+                // is not observable, and the modules stay as they were.)
+                tr.b.execution_mode(func, ExecutionMode::EarlyFragmentTests, []);
             }
         }
         Stage::Compute => {
@@ -2201,6 +2214,7 @@ mod tests {
             wave_ballot: false,
             subgroup_size: 0,
             max_reconverge: false,
+            early_tests: false,
             mrt: [MrtSpec::default(); 8],
             cs_local_size: [1, 1, 1],
             cs_rsrc2: 0,
@@ -2357,6 +2371,25 @@ mod tests {
         assert_eq!(translate(&branchy, &plan, &spec(true)).unwrap().control_flow, ControlFlow::Structured);
         assert_eq!(translate(&branchy, &plan, &spec(false)).unwrap().control_flow, ControlFlow::Dispatcher);
         assert_eq!(declared(&branchy, &spec(true)), (true, true));
+    }
+
+    #[test]
+    fn storing_pixel_shader_tests_early() {
+        // buffer_store_dword v0, v1, s[0:3], 0 idxen; s_endpgm -- a pixel
+        // shader with a side effect (its V# in user SGPRs 0-3).
+        let store = crate::decode_program(&[0xE070_2000, 0x8000_0001, 0xBF81_0000]).unwrap();
+        let plain = crate::decode_program(&[0xBF81_0000]).unwrap();
+        let spec = |early_tests: bool| Spec { stage: Stage::Fragment, user_sgprs: 4, early_tests, resources: vec![ResSpec::Buffer { dfmt: 4, nfmt: 4, dst_sel: 0 }], buffer_strides: vec![4], ..vertex_spec(0) };
+        let early = |code: &[Inst], s: &Spec| -> bool {
+            let plan = crate::analysis::analyze(code, s.user_sgprs, 0);
+            let out = translate(code, &plan, s).unwrap();
+            let m = rspirv::dr::load_words(&out.spirv).unwrap();
+            m.execution_modes.iter().any(|i| i.operands.get(1) == Some(&Operand::ExecutionMode(ExecutionMode::EarlyFragmentTests)))
+        };
+        assert!(early(&store, &spec(true)));
+        assert!(!early(&store, &spec(false)));
+        // Without side effects the module stays as it was.
+        assert!(!early(&plain, &Spec { resources: Vec::new(), buffer_strides: Vec::new(), ..spec(true) }));
     }
 
     #[test]

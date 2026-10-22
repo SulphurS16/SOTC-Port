@@ -2552,6 +2552,20 @@ impl Renderer {
         *self.write_gen.entry(dst).or_default() += 1;
         if trace_frame() {
             crate::info!("FRAME alias {:#x}: {}x{} {:?} updated from newer {}x{} {:?}", dst.base, dst.width, dst.height, dst.format, src.width, src.height, src.format);
+        } else if alias_log(dst.base) {
+            crate::info!(
+                "alias {:#x}: {}x{} {:?} (last write {dlast}) updated from {}x{} {:?} (last write {last}) at tick {} for {:#x} [{}]",
+                dst.base,
+                dst.width,
+                dst.height,
+                dst.format,
+                src.width,
+                src.height,
+                src.format,
+                self.draws + self.dispatches + 1,
+                self.cur_shader,
+                crate::log::thread_name()
+            );
         }
         Ok(())
     }
@@ -3285,6 +3299,21 @@ impl Renderer {
             self.refresh_from_guest(k, false)?;
         }
         let key = ImageKey { base: t.base, width: t.width, height: t.height, layers: depth_layers, levels, format: store_fmt, depth: false, ty3d };
+        if !trace_frame() && alias_log(t.base) {
+            let here: Vec<String> =
+                self.by_base.get(&t.base).map(|ks| ks.iter().map(|k| format!("{}x{} {:?} gw {} lw {}", k.width, k.height, k.format, self.images[k].gpu_written, self.images[k].last_write)).collect()).unwrap_or_default();
+            crate::info!(
+                "texture {:#x} {}x{}{} at tick {} for {:#x} [{}]: images here [{}]",
+                t.base,
+                t.width,
+                t.height,
+                if storage { " (storage)" } else { "" },
+                self.draws + self.dispatches + 1,
+                self.cur_shader,
+                crate::log::thread_name(),
+                here.join(", ")
+            );
+        }
         // GPU-written image with the same size at this address?
         if let Some(k) = self.find_compatible(key) {
             if self.images[&k].gpu_written || storage {
@@ -5342,7 +5371,7 @@ impl Renderer {
         if trace_frame() {
             let res: Vec<String> = std::iter::once(&vs).chain(ps.iter()).flat_map(|p| stage_res_summary(p)).collect();
             crate::info!(
-                "FRAME draw {} n={} prim {:#x} vs {:#x} ps {:#x} rt {:?} depth {:?} ds [dctl {:#x} sctl {:#x} ref {:#x}/{:#x} rc {:#x}] blend [{:#x} mask {:#x} cc {:#x}] vp [vte {:#x} x {}/{} y {}/{} z {}/{} clip {:#x} sc {:#x}/{:#x}] res [{}]",
+                "FRAME draw {} n={} prim {:#x} vs {:#x} ps {:#x} rt {:?} depth {:?} ds [dctl {:#x} sctl {:#x} ref {:#x}/{:#x} rc {:#x} shc {:#x}] blend [{:#x} mask {:#x} cc {:#x}] vp [vte {:#x} x {}/{} y {}/{} z {}/{} clip {:#x} sc {:#x}/{:#x}] res [{}]",
                 kind,
                 count,
                 prim,
@@ -5355,6 +5384,7 @@ impl Renderer {
                 regs.ctx(0xA10C),
                 regs.ctx(0xA10D),
                 regs.ctx(0xA000),
+                regs.ctx(0xA203),
                 regs.ctx(0xA1E0),
                 regs.ctx(0xA08E),
                 regs.ctx(0xA202),
@@ -8028,7 +8058,9 @@ impl Renderer {
         let Some(dir) = super::shader_dump::DIR.get().and_then(|d| d.parent()).map(|d| d.join("after")) else { return };
         let _ = std::fs::create_dir_all(&dir);
         self.end_rendering();
-        for a in colors.iter().flatten().chain(depth.iter()) {
+        // (`dumpbases` / SOTC_DUMP_BASES: only those targets.)
+        let bases = DUMP_BASES.lock().get_or_insert_with(|| parse_hex_list(&std::env::var("SOTC_DUMP_BASES").unwrap_or_default())).clone();
+        for a in colors.iter().flatten().chain(depth.iter()).filter(|a| bases.is_empty() || bases.contains(&(a.key.base & 0x0FFF_FFFF_FFFF_FFFF))) {
             self.dump_image(&dir, a.key, 0, &format!("{n:03}_ps{ps:x}_"));
         }
     }
@@ -8399,6 +8431,19 @@ pub static SKIP_PS: Mutex<Vec<u64>> = Mutex::new(Vec::new());
 /// bases `dump_images` limits itself to (None: not read yet; empty: all
 /// GPU-written images).
 pub static DUMP_BASES: Mutex<Option<Vec<u64>>> = Mutex::new(None);
+/// Debugging (control command `aliaslog <n>`): log the next n alias copies
+/// and texture lookups of images at the `dumpbases` bases (all bases when
+/// none are set) outside traced frames too.
+pub static ALIAS_LOG: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// `ALIAS_LOG`: whether to log an event at `base` (counts it).
+fn alias_log(base: u64) -> bool {
+    if ALIAS_LOG.load(std::sync::atomic::Ordering::Relaxed) == 0 {
+        return false;
+    }
+    let listed = DUMP_BASES.lock().as_ref().is_none_or(|b| b.is_empty() || b.contains(&(base & 0x0FFF_FFFF_FFFF_FFFF)));
+    listed && ALIAS_LOG.fetch_update(std::sync::atomic::Ordering::Relaxed, std::sync::atomic::Ordering::Relaxed, |v| v.checked_sub(1)).is_ok()
+}
 /// Debugging (control command `skipcs`): compute shaders whose dispatches
 /// are skipped.
 pub static SKIP_CS: Mutex<Vec<u64>> = Mutex::new(Vec::new());

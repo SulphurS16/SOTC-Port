@@ -265,8 +265,13 @@ pub const CS_SYNC: usize = 52;
 /// `gcn::translate::Spec::max_reconverge`; affects programs translated
 /// afterwards).
 pub const RECONVERGE: usize = 53;
+/// Pixel shaders with side effects (stores) run after the depth/stencil
+/// test when DB_SHADER_CONTROL asks for early Z (`SOTC_EARLY_Z`, 1; see
+/// `gcn::translate::Spec::early_tests`; affects shaders translated
+/// afterwards).
+pub const EARLY_Z: usize = 54;
 
-const TABLE: [(&str, &str, i64); 54] = [
+const TABLE: [(&str, &str, i64); 55] = [
     ("inbatch", "SOTC_INBATCH_WAITS", 1),
     ("batch_max", "SOTC_BATCH_MAX", 128),
     ("batch_idle", "SOTC_BATCH_IDLE", 64),
@@ -321,6 +326,7 @@ const TABLE: [(&str, &str, i64); 54] = [
     ("idx_sync", "SOTC_IDX_SYNC", 0),
     ("cs_sync", "SOTC_CS_SYNC", 0),
     ("reconverge", "SOTC_RECONVERGE", 1),
+    ("early_z", "SOTC_EARLY_Z", 1),
 ];
 const UNSET: i64 = i64::MIN;
 static VALUES: [AtomicI64; TABLE.len()] = [const { AtomicI64::new(UNSET) }; TABLE.len()];

@@ -678,6 +678,7 @@ pub fn prepare_tess(sr: &StageRegs, mut tess: TessSpec) -> Result<Prepared, Stri
         wave_ballot: false,
         subgroup_size: super::vk::ctx().subgroup_size,
         max_reconverge: super::vk::ctx().max_reconverge && crate::tune::get(crate::tune::RECONVERGE) != 0,
+        early_tests: false,
         mrt: [MrtSpec::default(); 8],
         cs_local_size: [1, 1, 1],
         cs_rsrc2: 0,
@@ -714,6 +715,12 @@ pub fn prepare_tess(sr: &StageRegs, mut tess: TessSpec) -> Result<Prepared, Stri
                     passthrough: bit5 && flat,
                 });
             }
+            // DB_SHADER_CONTROL: Z_ORDER [5:4] early Z (1: EARLY_Z_THEN_LATE_Z,
+            // 3: EARLY_Z_THEN_RE_Z) or DEPTH_BEFORE_SHADER [12], without
+            // Z_EXPORT_ENABLE [0] and KILL_ENABLE [6].
+            let dsc = r.ctx(0xA203);
+            let z_order = (dsc >> 4) & 3;
+            spec.early_tests = crate::tune::get(crate::tune::EARLY_Z) != 0 && (z_order == 1 || z_order == 3 || dsc & (1 << 12) != 0) && dsc & 1 == 0 && dsc & (1 << 6) == 0;
             let col = r.ctx(0xA1C5);
             for m in 0..8 {
                 let info = r.ctx(0xA31C + m * 0xF);
