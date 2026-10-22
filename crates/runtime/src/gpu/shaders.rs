@@ -643,6 +643,7 @@ pub fn prepare_tess(sr: &StageRegs, mut tess: TessSpec) -> Result<Prepared, Stri
                 resources.push(ResolvedRes::Buffer(v));
             }
             ResKind::Image => {
+                super::lod_stats::note_tsharp(&w);
                 let t = Tsharp::decode(&w);
                 specs.push(ResSpec::Image { dim: image_dim(&t), class: desc::num_class(t.nfmt) });
                 strides.push(0);

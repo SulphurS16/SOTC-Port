@@ -2,6 +2,7 @@
 
 pub mod cp;
 pub mod desc;
+pub mod lod_stats;
 pub mod pm4;
 pub mod prefetch;
 pub mod render;

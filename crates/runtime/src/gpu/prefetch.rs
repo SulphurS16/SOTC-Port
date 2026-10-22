@@ -122,6 +122,8 @@ pub fn built(key: u64) {
 
 fn worker(i: usize) {
     crate::log::set_thread_name(&format!("prefetch-{i}"));
+    // (Preparing ahead is not executing: no texture LOD statistics.)
+    super::lod_stats::set_quiet(true);
     loop {
         let job = {
             let mut g = STATE.lock();

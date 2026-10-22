@@ -984,9 +984,26 @@ impl CommandProcessor {
                 }
             }
             op::GET_LOD_STATS => {
-                // Texture mip-usage statistics for the title's streaming: not gathered.
-                static ONCE: std::sync::Once = std::sync::Once::new();
-                ONCE.call_once(|| crate::info!("{}: GET_LOD_STATS ignored (mip usage statistics are not gathered)", self.name));
+                // Texture LOD statistics for the title's streaming (see
+                // `lod_stats`): size - 32, address >> 6, address bits 38-39;
+                // the 256 bank entries at +0x40 and, room permitting, again
+                // at +0x840 (the title alternates between the two).
+                if crate::tune::get(crate::tune::LOD_STATS) != 0 && body.len() >= 3 {
+                    let addr = ((body[1] as u64) << 6) | (((body[2] & 3) as u64) << 38);
+                    let size = body[0] as u64 + 0x20;
+                    let (entries, sampled) = super::lod_stats::report();
+                    let bytes: Vec<u8> = entries.iter().flat_map(|e| e.to_le_bytes()).collect();
+                    let mut at = 0x40;
+                    while at + 0x800 <= size && guest_ok(addr + at, 0x800) {
+                        self.order_write(hooks, addr + at, 0x800);
+                        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), (addr + at) as *mut u8, 0x800) };
+                        at += 0x800;
+                    }
+                    let n = super::lod_stats::REPORTS.load(std::sync::atomic::Ordering::Relaxed);
+                    if n <= 3 || n.is_power_of_two() || at == 0x40 {
+                        crate::info!("{}: GET_LOD_STATS #{n} to {addr:#x} ({size:#x} bytes): {sampled} banks sampled, {} tables written", self.name, (at - 0x40) / 0x800);
+                    }
+                }
             }
             op::CONTEXT_CONTROL | op::CLEAR_STATE | op::SURFACE_SYNC | op::ACQUIRE_MEM
             | op::PFP_SYNC_ME | op::DRAW_PREAMBLE | op::PREAMBLE_CNTL | op::PRED_EXEC
