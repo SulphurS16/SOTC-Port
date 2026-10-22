@@ -677,6 +677,7 @@ pub fn prepare_tess(sr: &StageRegs, mut tess: TessSpec) -> Result<Prepared, Stri
         wave_mode: if sr.stage == Stage::Compute { crate::tune::get(crate::tune::WAVE_MODE).clamp(0, 2) as u8 } else { 0 },
         wave_ballot: false,
         subgroup_size: super::vk::ctx().subgroup_size,
+        max_reconverge: super::vk::ctx().max_reconverge && crate::tune::get(crate::tune::RECONVERGE) != 0,
         mrt: [MrtSpec::default(); 8],
         cs_local_size: [1, 1, 1],
         cs_rsrc2: 0,

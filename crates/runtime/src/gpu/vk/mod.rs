@@ -38,6 +38,9 @@ pub struct Ctx {
     /// Subgroup size of compute shaders when they support ballots (0: no
     /// ballot support; `gcn::translate::Spec::wave_ballot`).
     pub subgroup_size: u32,
+    /// VK_KHR_shader_maximal_reconvergence enabled: programs may declare
+    /// MaximallyReconvergesKHR (`gcn::translate::Spec::max_reconverge`).
+    pub max_reconverge: bool,
     pub device_name: String,
     pub validation: bool,
     /// VK_EXT_device_fault: what the GPU was doing when the device was lost.
@@ -367,6 +370,23 @@ pub fn init() -> Result<(), String> {
         if barycentric {
             dexts.push(vk::KHR_FRAGMENT_SHADER_BARYCENTRIC_NAME.as_ptr());
         }
+        // Maximal reconvergence: invocations that diverged reconverge at
+        // structured merges, as a GCN wave does when exec is restored, so
+        // subgroup ballots after per-lane branches see every lane (it
+        // depends on VK_KHR_shader_subgroup_uniform_control_flow).
+        let mut mr_supported = vk::PhysicalDeviceShaderMaximalReconvergenceFeaturesKHR::default();
+        let mut sucf_supported = vk::PhysicalDeviceShaderSubgroupUniformControlFlowFeaturesKHR::default();
+        if has_ext(ash::khr::shader_maximal_reconvergence::NAME) && has_ext(ash::khr::shader_subgroup_uniform_control_flow::NAME) {
+            let mut f2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut mr_supported).push_next(&mut sucf_supported);
+            instance.get_physical_device_features2(pdev, &mut f2);
+        }
+        let max_reconverge = mr_supported.shader_maximal_reconvergence != 0 && sucf_supported.shader_subgroup_uniform_control_flow != 0;
+        let mut mr_features = vk::PhysicalDeviceShaderMaximalReconvergenceFeaturesKHR::default().shader_maximal_reconvergence(true);
+        let mut sucf_features = vk::PhysicalDeviceShaderSubgroupUniformControlFlowFeaturesKHR::default().shader_subgroup_uniform_control_flow(true);
+        if max_reconverge {
+            dexts.push(ash::khr::shader_subgroup_uniform_control_flow::NAME.as_ptr());
+            dexts.push(ash::khr::shader_maximal_reconvergence::NAME.as_ptr());
+        }
         let checkpoints = std::env::var("SOTC_GPU_DIAG").is_ok_and(|v| v != "0") && has_ext(ash::nv::device_diagnostic_checkpoints::NAME);
         if checkpoints {
             dexts.push(ash::nv::device_diagnostic_checkpoints::NAME.as_ptr());
@@ -389,8 +409,11 @@ pub fn init() -> Result<(), String> {
         if barycentric {
             dci = dci.push_next(&mut bary_features);
         }
+        if max_reconverge {
+            dci = dci.push_next(&mut mr_features).push_next(&mut sucf_features);
+        }
         let device = instance.create_device(pdev, &dci, None).map_err(|e| format!("vkCreateDevice: {e}"))?;
-        crate::info!("Vulkan diagnostics: device fault reports {device_fault}, checkpoints {checkpoints} (SOTC_GPU_DIAG); fragment shader barycentrics {barycentric}");
+        crate::info!("Vulkan diagnostics: device fault reports {device_fault}, checkpoints {checkpoints} (SOTC_GPU_DIAG); fragment shader barycentrics {barycentric}; maximal reconvergence {max_reconverge}");
         crate::info!(
             "Vulkan robustness: robustBufferAccess, robustness2 {} (buffer {}, image {}, null descriptors {})",
             has_robust2,
@@ -428,6 +451,7 @@ pub fn init() -> Result<(), String> {
             denorm_flush32,
             barycentric,
             subgroup_size,
+            max_reconverge,
             entry,
             instance,
             pdev,

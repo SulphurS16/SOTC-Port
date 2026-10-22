@@ -179,6 +179,16 @@ pub struct Spec {
     /// Lanes per subgroup of the host GPU's compute shaders when they
     /// support subgroup ballots (0 otherwise).
     pub subgroup_size: u32,
+    /// The device has maximal reconvergence (SPV_KHR_maximal_reconvergence):
+    /// programs that use subgroup operations declare MaximallyReconvergesKHR,
+    /// so invocations that diverged at per-lane branches reconverge at the
+    /// structured merges, as a GCN wave reconverges when exec is restored,
+    /// and programs that read compare masks as data (ballots) are structured
+    /// too. In the dispatcher loop a culling kernel's lane 0 stored the
+    /// ballot of only the lanes that had taken its path (its fragments'
+    /// visibility masks came out empty whenever lane 0 had been culled
+    /// early, and the title then drew nothing of those XPR sections).
+    pub max_reconverge: bool,
     pub mrt: [MrtSpec; 8],
     pub cs_local_size: [u32; 3],
     /// COMPUTE_PGM_RSRC2 (TGID enables, TG size, TIDIG count, LDS size).
@@ -1543,9 +1553,14 @@ fn translate_as(code: &[Inst], plan: &Plan, spec: &Spec, force_wave: bool) -> R<
     let ranges = block_ranges(code, &starts);
     let n_local: u32 = spec.cs_local_size.iter().map(|&d| d.max(1)).product();
     // (Programs reading compare masks as data track their ballots in program
-    // order -- `T::ballot_valid` -- which the dispatcher translates blocks in.)
+    // order -- `T::ballot_valid` -- in which both translations visit blocks.
+    // Structured, they need maximal reconvergence: the lanes that branched
+    // past a construct rejoin the others at its merge, and a ballot there
+    // sees every lane. The dispatcher never rejoins them: lanes that skipped
+    // ahead reach a ballot in an earlier iteration than the others, so a
+    // culling kernel's lane 0 stored only the lanes of its own path.)
     let ballots = spec.wave_ballot && spec.stage == Stage::Compute && (n_local <= spec.subgroup_size || tr.wave) && !mask_data_regs(code).is_empty();
-    let cf_plan = (starts.len() > 1 && spec.structured && !ballots).then(|| cfg::plan(code, &starts, &ranges));
+    let cf_plan = (starts.len() > 1 && spec.structured && (!ballots || spec.max_reconverge)).then(|| cfg::plan(code, &starts, &ranges));
     let control_flow = match &cf_plan {
         _ if starts.len() == 1 => ControlFlow::Straight,
         Some(Ok(_)) => ControlFlow::Structured,
@@ -1639,10 +1654,15 @@ fn translate_as(code: &[Inst], plan: &Plan, spec: &Spec, force_wave: bool) -> R<
     // shader's SPIR-V and miss the pipeline cache.)
     if !spec.debug_capture.is_empty() {
         let nan = tr.u(0x7FC0_0000);
+        // (The variables first: OpVariable must precede every other
+        // instruction of the first block.)
         for _ in 0..spec.debug_capture.len() * 3 {
             let v = tr.b.variable(tr.t.fn_u32, None, StorageClass::Function, None);
-            tr.b.store(v, nan, None, []).map_err(|x| format!("{x:?}"))?;
             tr.dbg_vars.push(v);
+        }
+        for k in 0..tr.dbg_vars.len() {
+            let v = tr.dbg_vars[k];
+            tr.b.store(v, nan, None, []).map_err(|x| format!("{x:?}"))?;
         }
     }
     // Initial state.
@@ -1819,6 +1839,12 @@ fn translate_as(code: &[Inst], plan: &Plan, spec: &Spec, force_wave: bool) -> R<
         tr.b.capability(Capability::DenormFlushToZero);
         tr.b.execution_mode(func, ExecutionMode::DenormFlushToZero, [32]);
     }
+    // (Only programs with subgroup operations: the others' results do not
+    // depend on convergence, and their modules stay as they were.)
+    if spec.max_reconverge && uses_subgroup_ops(tr.b.module_ref()) {
+        tr.b.extension("SPV_KHR_maximal_reconvergence");
+        tr.b.execution_mode(func, ExecutionMode::MaximallyReconvergesKHR, []);
+    }
     let mut module = tr.b.module();
     if spec.stage == Stage::Vertex {
         no_contraction(&mut module);
@@ -1848,6 +1874,25 @@ struct WaveWant {
 }
 
 const PC_EXIT: u32 = 0xFFFF_FFFF;
+
+/// Whether the module declares a subgroup (GroupNonUniform*) capability.
+fn uses_subgroup_ops(m: &rspirv::dr::Module) -> bool {
+    m.capabilities.iter().any(|i| {
+        matches!(
+            i.operands.first(),
+            Some(Operand::Capability(
+                Capability::GroupNonUniform
+                    | Capability::GroupNonUniformVote
+                    | Capability::GroupNonUniformArithmetic
+                    | Capability::GroupNonUniformBallot
+                    | Capability::GroupNonUniformShuffle
+                    | Capability::GroupNonUniformShuffleRelative
+                    | Capability::GroupNonUniformClustered
+                    | Capability::GroupNonUniformQuad
+            ))
+        )
+    })
+}
 
 /// Decorates every float multiply, add and subtract NoContraction: GCN
 /// rounds each of v_mul / v_add / v_mad / v_mac (only v_fma fuses), and a
@@ -2155,6 +2200,7 @@ mod tests {
             wave_mode: 0,
             wave_ballot: false,
             subgroup_size: 0,
+            max_reconverge: false,
             mrt: [MrtSpec::default(); 8],
             cs_local_size: [1, 1, 1],
             cs_rsrc2: 0,
@@ -2283,6 +2329,34 @@ mod tests {
         assert!(!wave_mode_needed(&prog(193), &spec(false)));
         // A lane mask in s0 read as data stays per-lane.
         assert!(!wave_mode_needed(&prog(0), &spec(true)));
+    }
+
+    #[test]
+    fn ballots_declare_maximal_reconvergence() {
+        // v_cmp_ne_u32 s[0:1], 0, v0; v_mov_b32 v1, s0; s_endpgm -- 32 lanes:
+        // the compare's mask is read as data (a subgroup ballot).
+        let ballot = crate::decode_program(&[0xD18A_0000, 0x0002_0080, 0x7E02_0200, 0xBF81_0000]).unwrap();
+        let plain = crate::decode_program(&[0xBF80_0000, 0xBF81_0000]).unwrap();
+        let spec = |max_reconverge: bool| Spec { stage: Stage::Compute, cs_local_size: [32, 1, 1], wave_ballot: true, subgroup_size: 32, max_reconverge, ..vertex_spec(0) };
+        let declared = |code: &[Inst], s: &Spec| -> (bool, bool) {
+            let plan = crate::analysis::analyze(code, 0, 0);
+            let out = translate(code, &plan, s).unwrap();
+            let m = rspirv::dr::load_words(&out.spirv).unwrap();
+            let mode = m.execution_modes.iter().any(|i| i.operands.get(1) == Some(&Operand::ExecutionMode(ExecutionMode::MaximallyReconvergesKHR)));
+            let ext = m.extensions.iter().any(|i| i.operands.first() == Some(&Operand::LiteralString("SPV_KHR_maximal_reconvergence".into())));
+            (mode, ext)
+        };
+        assert_eq!(declared(&ballot, &spec(true)), (true, true));
+        assert_eq!(declared(&ballot, &spec(false)), (false, false));
+        // Without subgroup operations the module stays as it was.
+        assert_eq!(declared(&plain, &spec(true)), (false, false));
+        // s_cbranch_execz over v_mov_b32 v2, v0; then the ballot as above:
+        // structured with maximal reconvergence, else the dispatcher.
+        let branchy = crate::decode_program(&[0xBF88_0001, 0x7E04_0300, 0xD18A_0000, 0x0002_0080, 0x7E02_0200, 0xBF81_0000]).unwrap();
+        let plan = crate::analysis::analyze(&branchy, 0, 0);
+        assert_eq!(translate(&branchy, &plan, &spec(true)).unwrap().control_flow, ControlFlow::Structured);
+        assert_eq!(translate(&branchy, &plan, &spec(false)).unwrap().control_flow, ControlFlow::Dispatcher);
+        assert_eq!(declared(&branchy, &spec(true)), (true, true));
     }
 
     #[test]

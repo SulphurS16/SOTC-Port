@@ -131,17 +131,44 @@ pub fn copy_from_guest(dst: &mut [u8], addr: u64) {
     }
 }
 
+/// Copies to guest memory, mapping by mapping (a range may span several:
+/// the title maps its per-frame memory in 64 KiB pieces of direct memory);
+/// bytes that are not mapped are dropped. Returns whether all were written.
 pub fn copy_to_guest(src: &[u8], addr: u64) -> bool {
     let n = src.len() as u64;
     let st = crate::mem::MEM.lock();
-    match st.find(addr) {
-        Some(v) if v.kind != crate::mem::VmaKind::Reserved && addr + n <= v.end() => {
-            drop(st);
-            unsafe { std::ptr::copy_nonoverlapping(src.as_ptr(), addr as *mut u8, src.len()) };
-            true
-        }
-        _ => false,
+    if st.find(addr).is_some_and(|v| v.kind != crate::mem::VmaKind::Reserved && addr + n <= v.end()) {
+        drop(st);
+        unsafe { std::ptr::copy_nonoverlapping(src.as_ptr(), addr as *mut u8, src.len()) };
+        return true;
     }
+    let mut parts = Vec::new();
+    let mut a = addr;
+    while a < addr + n {
+        match st.find(a) {
+            Some(v) if v.kind != crate::mem::VmaKind::Reserved => {
+                let end = v.end().min(addr + n);
+                parts.push((a, end));
+                a = end;
+            }
+            _ => a = st.vmas.range(a..).next().map(|(_, v)| v.start).unwrap_or(addr + n).clamp(a + 1, addr + n),
+        }
+    }
+    drop(st);
+    let mut written = 0;
+    for &(lo, hi) in &parts {
+        let i = (lo - addr) as usize;
+        unsafe { std::ptr::copy_nonoverlapping(src[i..].as_ptr(), lo as *mut u8, (hi - lo) as usize) };
+        written += hi - lo;
+    }
+    if written < n {
+        static DROPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let k = DROPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        if k <= 16 || k.is_power_of_two() {
+            crate::warn!("GPU write to guest {addr:#x}+{n:#x}: {} bytes not mapped, dropped ({k} such writes)", n - written);
+        }
+    }
+    written == n
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
