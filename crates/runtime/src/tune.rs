@@ -247,8 +247,12 @@ pub const RING_EST: usize = 48;
 /// (`SOTC_UPLOAD_MEMO`, 1; one 32 KiB constant buffer was copied ~900 times
 /// a frame in the Shrine).
 pub const UPLOAD_MEMO: usize = 49;
+/// Overlap checks against pending write-backs (this batch's and those of
+/// batches in flight) first consult a 64 KiB block index (`SOTC_WB_INDEX`,
+/// 1; 0 scans the ranges every time, as before).
+pub const WB_INDEX: usize = 50;
 
-const TABLE: [(&str, &str, i64); 50] = [
+const TABLE: [(&str, &str, i64); 51] = [
     ("inbatch", "SOTC_INBATCH_WAITS", 1),
     ("batch_max", "SOTC_BATCH_MAX", 128),
     ("batch_idle", "SOTC_BATCH_IDLE", 64),
@@ -299,6 +303,7 @@ const TABLE: [(&str, &str, i64); 50] = [
     ("lod_level", "SOTC_LOD_LEVEL", 2),
     ("ring_est", "SOTC_RING_EST", 1),
     ("upload_memo", "SOTC_UPLOAD_MEMO", 1),
+    ("wb_index", "SOTC_WB_INDEX", 1),
 ];
 const UNSET: i64 = i64::MIN;
 static VALUES: [AtomicI64; TABLE.len()] = [const { AtomicI64::new(UNSET) }; TABLE.len()];

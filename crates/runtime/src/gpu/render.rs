@@ -341,6 +341,89 @@ impl std::hash::Hasher for FxHasher {
 }
 
 pub type FastMap<K, V> = HashMap<K, V, std::hash::BuildHasherDefault<FxHasher>>;
+
+/// The 64 KiB blocks a set of guest ranges covers, counted: a quick "no
+/// overlap" before scanning the ranges themselves (pending write-backs are
+/// scanned for every bound buffer and texture; a batch holds hundreds and
+/// six are in flight). Ranges over 256 MiB are kept as they are.
+#[derive(Default)]
+pub struct BlockIndex {
+    blocks: FastMap<u64, u32>,
+    huge: Vec<(u64, u64)>,
+}
+
+impl BlockIndex {
+    const SHIFT: u32 = 16;
+    const HUGE: u64 = 256 << 20;
+
+    pub fn add(&mut self, base: u64, size: u64) {
+        if size >= Self::HUGE {
+            self.huge.push((base, size));
+            return;
+        }
+        for b in base >> Self::SHIFT..=(base + size.max(1) - 1) >> Self::SHIFT {
+            *self.blocks.entry(b).or_default() += 1;
+        }
+    }
+
+    pub fn remove(&mut self, base: u64, size: u64) {
+        if size >= Self::HUGE {
+            if let Some(i) = self.huge.iter().position(|&h| h == (base, size)) {
+                self.huge.swap_remove(i);
+            }
+            return;
+        }
+        for b in base >> Self::SHIFT..=(base + size.max(1) - 1) >> Self::SHIFT {
+            if let std::collections::hash_map::Entry::Occupied(mut e) = self.blocks.entry(b) {
+                *e.get_mut() -= 1;
+                if *e.get() == 0 {
+                    e.remove();
+                }
+            }
+        }
+    }
+
+    /// Whether a range added (and not removed) may overlap [base, base+size).
+    pub fn any(&self, base: u64, size: u64) -> bool {
+        if self.huge.iter().any(|&(b, n)| b < base + size.max(1) && base < b + n) {
+            return true;
+        }
+        if self.blocks.is_empty() {
+            return false;
+        }
+        (base >> Self::SHIFT..=(base + size.max(1) - 1) >> Self::SHIFT).any(|b| self.blocks.contains_key(&b))
+    }
+
+    pub fn clear(&mut self) {
+        self.blocks.clear();
+        self.huge.clear();
+    }
+}
+
+#[cfg(test)]
+mod block_index_tests {
+    use super::BlockIndex;
+
+    #[test]
+    fn overlaps_follow_adds_and_removes() {
+        let mut ix = BlockIndex::default();
+        assert!(!ix.any(0x1000, 0x10));
+        ix.add(0x10_0000, 0x2_0000); // blocks 0x10, 0x11
+        ix.add(0x11_8000, 0x100); // block 0x11 again
+        assert!(ix.any(0x10_ff00, 0x200));
+        assert!(ix.any(0x11_fff0, 0x4));
+        assert!(!ix.any(0x12_0000, 0x1000));
+        ix.remove(0x10_0000, 0x2_0000);
+        assert!(!ix.any(0x10_0000, 0x1000));
+        assert!(ix.any(0x11_0000, 0x10)); // still covered by the second range
+        ix.remove(0x11_8000, 0x100);
+        assert!(!ix.any(0x11_0000, 0x10000));
+        ix.add(0x1_0000_0000, 1 << 30);
+        assert!(ix.any(0x1_2000_0000, 4));
+        ix.remove(0x1_0000_0000, 1 << 30);
+        assert!(!ix.any(0x1_2000_0000, 4));
+    }
+}
 pub type FastSet<K> = std::collections::HashSet<K, std::hash::BuildHasherDefault<FxHasher>>;
 
 /// VRAM mirrors of guest memory for read-only vertex/index data: draws fetch
@@ -749,6 +832,20 @@ unsafe impl Sync for Completion {}
 /// until its write-backs and actions have been performed, so scans for
 /// pending guest-memory writes see it for its whole lifetime.
 static COMPLETIONS: parking_lot::Mutex<std::collections::VecDeque<std::sync::Arc<Completion>>> = parking_lot::Mutex::new(std::collections::VecDeque::new());
+/// The blocks of the guest ranges `COMPLETIONS` entries still write
+/// (write-backs, zero-copy writes, end-of-pipe writes): the overlap scans
+/// check it first. Added before an entry is queued, removed after it left.
+static INFLIGHT: parking_lot::Mutex<Option<BlockIndex>> = parking_lot::Mutex::new(None);
+
+fn completion_ranges(c: &Completion) -> impl Iterator<Item = (u64, u64)> + '_ {
+    c.writebacks.iter().map(|&(w, _, n)| (w, n)).chain(c.zc_writes.iter().copied()).chain(c.actions.iter().filter_map(|a| a.span()))
+}
+
+/// Whether a submitted, not yet completed batch may write guest memory in
+/// [addr, addr+len) (false: certainly not).
+fn inflight_maybe(addr: u64, len: u64) -> bool {
+    crate::tune::get(crate::tune::WB_INDEX) == 0 || INFLIGHT.lock().as_ref().is_some_and(|ix| ix.any(addr, len))
+}
 static COMPLETIONS_CV: parking_lot::Condvar = parking_lot::Condvar::new();
 static DONE: parking_lot::Mutex<u64> = parking_lot::Mutex::new(0);
 static DONE_CV: parking_lot::Condvar = parking_lot::Condvar::new();
@@ -779,6 +876,13 @@ pub static WB_RESET_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::Atomic
 fn push_completion(mut c: Completion) {
     let spans = c.writebacks.iter().map(|&(w, _, n)| (w, w + n)).chain(c.actions.iter().filter_map(|a| a.span()).map(|(a, n)| (a, a + n)));
     c.cpu_span = spans.reduce(|x, y| (x.0.min(y.0), x.1.max(y.1)));
+    {
+        let mut g = INFLIGHT.lock();
+        let ix = g.get_or_insert_with(BlockIndex::default);
+        for (b, n) in completion_ranges(&c) {
+            ix.add(b, n);
+        }
+    }
     COMPLETIONS.lock().push_back(std::sync::Arc::new(c));
     COMPLETIONS_CV.notify_one();
     // (Its end-of-pipe values are pending now: waiters may proceed.)
@@ -883,7 +987,14 @@ fn completion_thread() {
         for a in &c.actions {
             a.perform();
         }
-        COMPLETIONS.lock().pop_front();
+        let popped = COMPLETIONS.lock().pop_front();
+        if let Some(p) = popped {
+            if let Some(ix) = INFLIGHT.lock().as_mut() {
+                for (b, n) in completion_ranges(&p) {
+                    ix.remove(b, n);
+                }
+            }
+        }
         *DONE.lock() = c.seq;
         DONE_CV.notify_all();
         super::labels_changed();
@@ -942,6 +1053,9 @@ pub fn take_gpu_profile() -> Vec<(String, u64, u64)> {
 /// end-of-pipe writes) overlapping [addr, addr+len): GPU readers must wait
 /// for those; GPU-performed writes are ordered on the queue.
 fn cpu_writeback_in_flight(addr: u64, len: u64) -> bool {
+    if !inflight_maybe(addr, len) {
+        return false;
+    }
     COMPLETIONS.lock().iter().any(|c| c.cpu_write_overlaps(addr, len))
 }
 
@@ -1036,6 +1150,9 @@ fn newest_pieces(regions: &[(vk::Buffer, vk::BufferCopy)]) -> Vec<(vk::Buffer, v
 /// Whether a submitted, not yet completed batch will write back GPU-written
 /// buffer data overlapping guest memory [addr, addr+len).
 fn writeback_in_flight(addr: u64, len: u64) -> bool {
+    if !inflight_maybe(addr, len) {
+        return false;
+    }
     COMPLETIONS
         .lock()
         .iter()
@@ -1155,6 +1272,8 @@ pub struct Renderer {
     bar: Option<Ring>,
     /// Buffers written by shaders in the current batch, in program order.
     writebacks: Vec<PendingWrite>,
+    /// The blocks `writebacks` covers (see `BlockIndex`, `wb_maybe`).
+    wb_index: BlockIndex,
     /// Imported guest memory spans for zero-copy bindings: (start, end, buffer, memory).
     zc_spans: Vec<(u64, u64, vk::Buffer, vk::DeviceMemory)>,
     /// `mem::MAP_GEN` the spans were validated against.
@@ -1460,6 +1579,7 @@ pub fn init() -> Result<(), String> {
             dring,
             bar,
             writebacks: Vec::new(),
+            wb_index: BlockIndex::default(),
             zc_spans: Vec::new(),
             zc_gen: 0,
             zc_writes: Vec::new(),
@@ -1978,6 +2098,7 @@ impl Renderer {
         }
         self.batch_cmds = 0;
         let mut pending = std::mem::take(&mut self.writebacks);
+        self.wb_index.clear();
         if self.recording && !pending.is_empty() {
             // Shader-written data: device ring -> host ring, visible to the host
             // once the batch's fence signals. Ranges with a page bitmap: only
@@ -2768,6 +2889,7 @@ impl Renderer {
         unsafe { ctx().device.cmd_fill_buffer(self.cmd, self.dring.buffer, bits, words as u64 * 4, 0) };
         global_barrier(self.cmd);
         self.writebacks.push(PendingWrite { base, size, host_off, dev_off: off, dev_buf: buf, mirror: true, bits: Some((bits, bits_host, words)) });
+        self.wb_index.add(base, size);
         Ok((bits, words, head))
     }
 
@@ -2833,11 +2955,11 @@ impl Renderer {
         }
         // (Write-backs from the VRAM mirror leave it current.)
         let mirrored = ctx().ext_host.is_none();
-        if self.writebacks.iter().any(|w| !(mirrored && w.mirror) && ((w.base < sv.base + bytes && sv.base < w.base + w.size) || (w.base < dv.base + bytes && dv.base < w.base + w.size))) {
+        if (self.wb_maybe(sv.base, bytes) || self.wb_maybe(dv.base, bytes)) && self.writebacks.iter().any(|w| !(mirrored && w.mirror) && ((w.base < sv.base + bytes && sv.base < w.base + w.size) || (w.base < dv.base + bytes && dv.base < w.base + w.size))) {
             return Ok(false);
         }
         self.writeback_images(sv.base, bytes);
-        if self.writebacks.iter().any(|w| !(mirrored && w.mirror) && w.base < sv.base + bytes && sv.base < w.base + w.size) {
+        if self.wb_maybe(sv.base, bytes) && self.writebacks.iter().any(|w| !(mirrored && w.mirror) && w.base < sv.base + bytes && sv.base < w.base + w.size) {
             return Ok(false);
         }
         if cpu_writeback_in_flight(sv.base, bytes) {
@@ -2940,7 +3062,7 @@ impl Renderer {
         // (Write-backs from the VRAM mirror leave it current: the fill
         // lands after them in the mirror and is written back last.)
         let mirrored = ctx().ext_host.is_none();
-        if self.writebacks.iter().any(|wb| !(mirrored && wb.mirror) && wb.base < dv.base + bytes && dv.base < wb.base + wb.size) {
+        if self.wb_maybe(dv.base, bytes) && self.writebacks.iter().any(|wb| !(mirrored && wb.mirror) && wb.base < dv.base + bytes && dv.base < wb.base + wb.size) {
             declined("pending write-back");
             return Ok(false);
         }
@@ -2981,13 +3103,13 @@ impl Renderer {
         }
         let Some((sbuf, soff)) = self.gpu_source(src, bytes) else {
             // (Nothing pending: the CP copies now without waiting.)
-            let pending = self.writebacks.iter().any(|p| p.base < src + bytes && src < p.base + p.size) || cpu_writeback_in_flight(src, bytes) || self.zc_overlaps(src, bytes) || writeback_in_flight(src, bytes);
+            let pending = (self.wb_maybe(src, bytes) && self.writebacks.iter().any(|p| p.base < src + bytes && src < p.base + p.size)) || cpu_writeback_in_flight(src, bytes) || self.zc_overlaps(src, bytes) || writeback_in_flight(src, bytes);
             return declined(if pending { 1 } else { 5 });
         };
         // (In-place writes of the destination by submitted batches precede
         // the copy on the queue; declining for them made the CP drain the
         // GPU for ~1,000 four-byte counter copies per report in the Dream.)
-        if self.writebacks.iter().any(|w| w.base < dst + bytes && dst < w.base + w.size) || cpu_writeback_in_flight(dst, bytes) {
+        if (self.wb_maybe(dst, bytes) && self.writebacks.iter().any(|w| w.base < dst + bytes && dst < w.base + w.size)) || cpu_writeback_in_flight(dst, bytes) {
             return declined(2);
         }
         let Some((zbuf, zoff, range)) = self.zc_binding(dst, bytes) else { return declined(4) };
@@ -3380,7 +3502,7 @@ impl Renderer {
         }
         // Device-ring write-backs land in guest memory on the CPU after their
         // batch; in-place and round-trip writes are ordered on the GPU.
-        if self.writebacks.iter().any(|w| w.base < t.base + bytes && t.base < w.base + w.size) {
+        if self.wb_maybe(t.base, bytes) && self.writebacks.iter().any(|w| w.base < t.base + bytes && t.base < w.base + w.size) {
             self.report(format!("texture {:#x} {}x{}: GPU detiling declined (pending write-back)", t.base, t.width, t.height));
             return Ok(false);
         }
@@ -4131,8 +4253,14 @@ impl Renderer {
 
     /// Whether GPU writes recorded in the current (unsubmitted) batch overlap
     /// guest memory [base, base+size).
+    /// Whether this batch's pending write-backs (`writebacks`) may overlap
+    /// [base, base+size) (false: certainly not; see `BlockIndex`).
+    fn wb_maybe(&self, base: u64, size: u64) -> bool {
+        crate::tune::get(crate::tune::WB_INDEX) == 0 || self.wb_index.any(base, size)
+    }
+
     fn pending_write_overlaps(&self, base: u64, size: u64) -> bool {
-        self.writebacks.iter().any(|p| p.base < base + size && base < p.base + p.size) || self.zc_overlaps(base, size)
+        (self.wb_maybe(base, size) && self.writebacks.iter().any(|p| p.base < base + size && base < p.base + p.size)) || self.zc_overlaps(base, size)
     }
 
     /// Whether zero-copy writes recorded in this batch overlap [base, base+size).
@@ -4169,7 +4297,7 @@ impl Renderer {
         }
         ctx().ext_host.is_some()
             && !buffer_written(p, i)
-            && !self.writebacks.iter().any(|w| w.base < base + size && base < w.base + w.size)
+            && !(self.wb_maybe(base, size) && self.writebacks.iter().any(|w| w.base < base + size && base < w.base + w.size))
             && !cpu_writeback_in_flight(base, size)
     }
 
@@ -4360,7 +4488,7 @@ impl Renderer {
             return None;
         }
         let &(off, stamp) = self.upload_memo.get(&(base, size))?;
-        if self.writes.gpu_written_since(base, size, stamp) || writeback_in_flight(base, size) || self.writebacks.iter().any(|w| w.base < base + size && base < w.base + w.size) {
+        if self.writes.gpu_written_since(base, size, stamp) || writeback_in_flight(base, size) || (self.wb_maybe(base, size) && self.writebacks.iter().any(|w| w.base < base + size && base < w.base + w.size)) {
             self.upload_memo.remove(&(base, size));
             return None;
         }
@@ -4636,7 +4764,7 @@ impl Renderer {
                                 // Accessed in place at execution time: device-ring
                                 // writes must have reached guest memory.
                                 let range = full.min(ctx().limits.max_storage_buffer_range as u64);
-                                if self.writebacks.iter().any(|w| w.base < v.base + range && v.base < w.base + w.size) {
+                                if self.wb_maybe(v.base, range) && self.writebacks.iter().any(|w| w.base < v.base + range && v.base < w.base + w.size) {
                                     self.flush_for(1);
                                 } else if cpu_writeback_in_flight(v.base, range) {
                                     wait_cpu_writebacks(v.base, range);
@@ -4664,6 +4792,7 @@ impl Renderer {
                                 // (Mirror-resident writes keep the mirror current.)
                                 if ctx().ext_host.is_none()
                                     && size >= vc_min(false)
+                                    && self.wb_maybe(v.base, size)
                                     && self.writebacks.iter().any(|w| !w.mirror && w.base < v.base + size && v.base < w.base + w.size)
                                     && self.mirror_forwards(&[(v.base, v.base + size)], vk::Buffer::null()).is_none()
                                 {
@@ -4926,6 +5055,7 @@ impl Renderer {
                             unsafe { ctx().device.cmd_copy_buffer(self.cmd, self.ring.buffer, self.dring.buffer, &[region]) };
                             self.barrier_needed = true;
                             self.writebacks.push(PendingWrite { base, size, host_off: off, dev_off, dev_buf: self.dring.buffer, mirror: false, bits: None });
+                            self.wb_index.add(base, size);
                             self.writes.note_gpu_write(base, size);
                             self.note_pending_gpu_write(base, size);
                             self.mark(|| "written buffer setup copy".into());
@@ -5345,7 +5475,7 @@ impl Renderer {
             let n = count as u64 * isz;
             let ty = if isz == 4 { vk::IndexType::UINT32 } else { vk::IndexType::UINT16 };
             // Indices in place when guest memory is current (as for read-only buffers).
-            let current = !self.writebacks.iter().any(|w| w.base < index_addr + n && index_addr < w.base + w.size) && !cpu_writeback_in_flight(index_addr, n);
+            let current = !(self.wb_maybe(index_addr, n) && self.writebacks.iter().any(|w| w.base < index_addr + n && index_addr < w.base + w.size)) && !cpu_writeback_in_flight(index_addr, n);
             let zc = if current && index_addr % isz == 0 && ctx().ext_host.is_some() { self.zc_binding(index_addr & !15, n + (index_addr & 15)) } else { None };
             if zc.is_some() {
                 self.zc_reads.insert(index_addr, index_addr + n);
@@ -6224,7 +6354,7 @@ impl Renderer {
             let start = (cp.regs.sh(0x2E04), cp.regs.sh(0x2E05), cp.regs.sh(0x2E06));
             // (Without the import the arguments come from the device copy of
             // the pending write: `indirect_args`.)
-            let pending = ctx().ext_host.is_some() && (self.writebacks.iter().any(|w| w.base < a + 12 && a < w.base + w.size) || cpu_writeback_in_flight(a, 12));
+            let pending = ctx().ext_host.is_some() && ((self.wb_maybe(a, 12) && self.writebacks.iter().any(|w| w.base < a + 12 && a < w.base + w.size)) || cpu_writeback_in_flight(a, 12));
             if cs.scatter.is_some() || cs.utility.is_some() || start != (0, 0, 0) || a % 4 != 0 || pending {
                 return Ok(false);
             }
@@ -6423,7 +6553,7 @@ impl Renderer {
             img.cpu_checked = cpu_epoch;
             return Ok(true);
         }
-        if self.writebacks.iter().any(|w| w.base < t.base + bytes && t.base < w.base + w.size) {
+        if self.wb_maybe(t.base, bytes) && self.writebacks.iter().any(|w| w.base < t.base + bytes && t.base < w.base + w.size) {
             mip_stat(2);
             return Ok(false);
         }
@@ -7050,7 +7180,7 @@ impl Renderer {
             // writes forwarded: nothing to wait for.)
             let staged = ctx().ext_host.is_none();
             if !staged {
-                if self.writebacks.iter().any(|w| w.base < key.base + total && key.base < w.base + w.size) {
+                if self.wb_maybe(key.base, total) && self.writebacks.iter().any(|w| w.base < key.base + total && key.base < w.base + w.size) {
                     self.flush_for(1);
                 } else if cpu_writeback_in_flight(key.base, total) {
                     self.flushes[1] += 1;
@@ -7349,7 +7479,7 @@ impl Renderer {
         if !(self.zc_overlaps(mbase, msize) || writeback_in_flight(mbase, msize)) {
             return Ok(false);
         }
-        if self.writebacks.iter().any(|w| w.base < mbase + msize && mbase < w.base + w.size) || cpu_writeback_in_flight(mbase, msize) {
+        if (self.wb_maybe(mbase, msize) && self.writebacks.iter().any(|w| w.base < mbase + msize && mbase < w.base + w.size)) || cpu_writeback_in_flight(mbase, msize) {
             return Ok(false);
         }
         // What a clear writes (from the registers now, as the CPU path).
@@ -7496,7 +7626,7 @@ impl Renderer {
                 // Into guest memory in place, in queue order (unless CPU-performed
                 // writes of the range are pending: they would land after it;
                 // `tune dma_gpu 0`: always as below).
-                let cpu_pending = self.writebacks.iter().any(|w| w.base < dst + n && dst < w.base + w.size) || cpu_writeback_in_flight(dst, n);
+                let cpu_pending = (self.wb_maybe(dst, n) && self.writebacks.iter().any(|w| w.base < dst + n && dst < w.base + w.size)) || cpu_writeback_in_flight(dst, n);
                 let in_place = crate::tune::get(crate::tune::DMA_GPU) != 0 && !cpu_pending;
                 if let Some((zbuf, zoff, _)) = self.zc_binding(dst, n).filter(|z| z.2 >= n && in_place) {
                     self.end_rendering();
@@ -7515,6 +7645,7 @@ impl Renderer {
                 let region = vk::BufferCopy { src_offset: o, dst_offset: dev_off, size: n };
                 unsafe { ctx().device.cmd_copy_buffer(self.cmd, self.gds, self.dring.buffer, &[region]) };
                 self.writebacks.push(PendingWrite { base: dst, size: n, host_off, dev_off, dev_buf: self.dring.buffer, mirror: false, bits: None });
+                self.wb_index.add(dst, n);
                 self.writes.note_gpu_write(dst, n);
                 self.note_pending_gpu_write(dst, n);
                 self.note_buffer_write(dst, n);
