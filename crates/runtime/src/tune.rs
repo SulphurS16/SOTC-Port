@@ -239,8 +239,12 @@ pub const LOD_STATS: usize = 46;
 pub const LOD_LEVEL: usize = 47;
 
 /// A draw's/dispatch's ring reservation leaves out read-only buffers bound
-/// from VRAM mirror windows (`SOTC_RING_EST`, 1; 0 counts every buffer's
-/// size, which submitted batches early: "ring full" closes after ~5 commands).
+/// from VRAM mirror windows (`SOTC_RING_EST`, 2; 0 counts every buffer's
+/// size, which submitted batches early: "ring full" closes after ~5 commands)
+/// and, from 2, counts written buffers that work on their mirror by their
+/// write-back reservation: none when the batch registered the range already
+/// (1 counted their whole size, 64 MiB and the margin, before every command
+/// writing them: XPR's 56 MiB buffer ended a batch per dispatch).
 pub const RING_EST: usize = 48;
 /// Read-only buffers copied to the ring once per batch and CPU epoch: later
 /// bindings of the same range reuse the copy unless GPU writes reached it
@@ -320,7 +324,7 @@ const TABLE: [(&str, &str, i64); 55] = [
     ("wave_loops", "SOTC_WAVE_LOOPS", 1),
     ("lod_stats", "SOTC_LOD_STATS", 1),
     ("lod_level", "SOTC_LOD_LEVEL", 2),
-    ("ring_est", "SOTC_RING_EST", 1),
+    ("ring_est", "SOTC_RING_EST", 2),
     ("upload_memo", "SOTC_UPLOAD_MEMO", 1),
     ("wb_index", "SOTC_WB_INDEX", 1),
     ("idx_sync", "SOTC_IDX_SYNC", 0),

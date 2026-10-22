@@ -2907,6 +2907,13 @@ impl Renderer {
         Ok((bits, words, head))
     }
 
+    /// Whether this batch registered the mirror write-back of exactly
+    /// [base, base+size), the last of the write-backs overlapping it: a
+    /// `mirror_write_back` of the range then reuses it (no ring space).
+    fn mirror_write_back_registered(&self, base: u64, size: u64) -> bool {
+        self.wb_maybe(base, size) && self.writebacks.iter().rev().find(|w| w.base < base + size && base < w.base + w.size).is_some_and(|w| w.mirror && w.base == base && w.size == size && w.bits.is_some())
+    }
+
     /// Device-ring dwords where shaders mark the pages of written buffers
     /// whose writes are not tracked (a sink, allocated once per batch).
     fn dirty_sink(&mut self) -> Result<u64, String> {
@@ -4582,8 +4589,24 @@ impl Renderer {
                         // Read-only data from a VRAM mirror window takes no
                         // ring space (the descriptor retry covers a window
                         // that cannot be made).
-                        if !buffer_written(p, i) && ctx().ext_host.is_none() && v.size() >= vc_min(false) && crate::tune::get(crate::tune::RING_EST) != 0 {
+                        let est = crate::tune::get(crate::tune::RING_EST);
+                        if !buffer_written(p, i) && ctx().ext_host.is_none() && v.size() >= vc_min(false) && est != 0 {
                             continue;
+                        }
+                        // Written data the shader works on in its mirror (as
+                        // `write_descriptors` binds it): the host ring holds
+                        // its write-back copy, reserved once per range and
+                        // batch, and the device ring only its page bitmap.
+                        if buffer_written(p, i) && ctx().ext_host.is_none() && est >= 2 && v.base % 16 == 0 && p.scatter.is_none_or(|(_, d)| d != i) {
+                            let extent = guest_extent(v.base, v.size().max(4));
+                            if (vc_min(true)..=VCACHE_MAX).contains(&extent) {
+                                if !self.mirror_write_back_registered(v.base, extent) {
+                                    let words = ((v.base & 0xFFF) + extent).div_ceil(4096).div_ceil(32) * 4;
+                                    host += extent.next_multiple_of(256) + words.next_multiple_of(256);
+                                    dev += words.next_multiple_of(256);
+                                }
+                                continue;
+                            }
                         }
                         let size = v.size().clamp(4, 64 << 20).next_multiple_of(256);
                         host += size;
