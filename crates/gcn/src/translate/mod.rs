@@ -2374,6 +2374,33 @@ mod tests {
     }
 
     #[test]
+    fn swizzle_moves_the_addr_vgpr() {
+        // v_mov_b32 v5, 7; ds_swizzle_b32 v6, v5, v0, v0 off:0x41f (xor 1);
+        // s_endpgm -- the shuffled value is v5 (ADDR), not v0 (DATA0, the
+        // thread id: shuffling it turned the title's min/sum reductions
+        // into lane indices).
+        let code = crate::decode_program(&[0x7E0A_0287, 0xD8D4_041F, 0x0600_0005, 0xBF81_0000]).unwrap();
+        let plan = crate::analysis::analyze(&code, 0, 0);
+        let spec = Spec { stage: Stage::Compute, cs_local_size: [32, 1, 1], subgroup_size: 32, reg_vars: false, ..vertex_spec(0) };
+        let out = translate(&code, &plan, &spec).unwrap();
+        let m = rspirv::dr::load_words(&out.spirv).unwrap();
+        let seven: Vec<Word> = m.types_global_values.iter().filter(|i| i.class.opcode == spirv::Op::Constant && i.operands.first() == Some(&Operand::LiteralBit32(7))).filter_map(|i| i.result_id).collect();
+        let insts: Vec<&rspirv::dr::Instruction> = m.functions.iter().flat_map(|f| f.blocks.iter()).flat_map(|b| b.instructions.iter()).collect();
+        let id = |o: Option<&Operand>| match o {
+            Some(Operand::IdRef(w)) => Some(*w),
+            _ => None,
+        };
+        // v5's register variable: where the v_mov's result (a select of 7
+        // for the active lanes) is stored.
+        let movs: Vec<Word> = insts.iter().filter(|i| i.class.opcode == spirv::Op::Select && i.operands[1..].iter().any(|o| matches!(o, Operand::IdRef(w) if seven.contains(w)))).filter_map(|i| i.result_id).collect();
+        let v5: Vec<Word> = insts.iter().filter(|i| i.class.opcode == spirv::Op::Store && id(i.operands.get(1)).is_some_and(|w| movs.contains(&w))).filter_map(|i| id(i.operands.first())).collect();
+        let loads_of_v5: Vec<Word> = insts.iter().filter(|i| i.class.opcode == spirv::Op::Load && id(i.operands.first()).is_some_and(|p| v5.contains(&p))).filter_map(|i| i.result_id).collect();
+        let shuffled: Vec<Word> = insts.iter().filter(|i| i.class.opcode == spirv::Op::GroupNonUniformShuffle).filter_map(|i| id(i.operands.get(1))).collect();
+        assert_eq!(shuffled.len(), 1, "{shuffled:?}");
+        assert!(!v5.is_empty() && loads_of_v5.contains(&shuffled[0]), "shuffled {shuffled:?}, v5 {v5:?}, its loads {loads_of_v5:?}");
+    }
+
+    #[test]
     fn storing_pixel_shader_tests_early() {
         // buffer_store_dword v0, v1, s[0:3], 0 idxen; s_endpgm -- a pixel
         // shader with a side effect (its V# in user SGPRs 0-3).

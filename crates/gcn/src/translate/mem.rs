@@ -1900,11 +1900,13 @@ fn gds(tr: &mut T, ins: &Inst) -> R<()> {
 
 /// ds_swizzle_b32 (reads no LDS memory): offset bit 15 selects quad
 /// permute mode (lane i of each quad reads lane offset[2i+1:2i]); otherwise
-/// lanes read lane ((id & and) | or) ^ xor within groups of 32.
+/// lanes read lane ((id & and) | or) ^ xor within groups of 32. The value
+/// moved is the ADDR VGPR (DATA0 is unused: the title's compiler leaves it
+/// v0, e.g. `ds_swizzle_b32 v6, v5, v0, v0` reduces v5).
 fn swizzle(tr: &mut T, ins: &Inst) -> R<()> {
     let u = tr.t.u32;
     let off = ins.ds_offset0() | (ins.ds_offset1() << 8);
-    let v = tr.vreg(ins.ds_data0() as u32)?;
+    let v = tr.vreg(ins.ds_addr() as u32)?;
     if tr.wave {
         // Through the wave scratch: every lane of the 64, inactive ones
         // reading as 0.
