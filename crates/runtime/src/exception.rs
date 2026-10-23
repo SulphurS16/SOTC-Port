@@ -605,6 +605,13 @@ unsafe fn handle_breakpoint(ctx: &mut CONTEXT) -> bool {
                 }
             }
             if let Some(spec) = BREAK_PEEK.lock().clone().or_else(|| std::env::var("SOTC_BREAK_PEEK").ok()) {
+                // (xmm0-3: their low float, as bits and value, `xmm0f` etc.)
+                let xmm = |k: usize| ctx.Anonymous.FltSave.XmmRegisters[k].Low as u32 as u64;
+                for k in 0..4 {
+                    if spec.split(',').any(|e| e.trim() == format!("xmm{k}f")) {
+                        extra.push_str(&format!(" xmm{k}={}", f32::from_bits(xmm(k) as u32)));
+                    }
+                }
                 let regs = [
                     ("rdi", ctx.Rdi),
                     ("rsi", ctx.Rsi),
@@ -621,7 +628,7 @@ unsafe fn handle_breakpoint(ctx: &mut CONTEXT) -> bool {
                     ("r14", ctx.R14),
                     ("r15", ctx.R15),
                 ];
-                for e in spec.split(',').map(str::trim).filter(|e| !e.is_empty()) {
+                for e in spec.split(',').map(str::trim).filter(|e| !e.is_empty() && !(e.starts_with("xmm") && e.ends_with('f'))) {
                     match eval_peek(e, &regs) {
                         Some(v) => extra.push_str(&format!(" {e}={v:#x}")),
                         None => extra.push_str(&format!(" {e}=?")),
