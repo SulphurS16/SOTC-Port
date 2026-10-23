@@ -5,6 +5,7 @@
 mod log;
 mod audio;
 mod debug_mem;
+mod devcon;
 mod sampler;
 mod tune;
 mod ehframe;
@@ -288,6 +289,31 @@ fn poll_control(path: &Path, offset: &mut u64) {
                 info!("traceshot {name}: tracing frame {} (displayed at flip tag {})", flip + 2, flip + 3);
                 Ok(())
             }
+            "call" => {
+                // `call <hook eboot offset> <function eboot offset> [hex args]`:
+                // the next thread at the hook calls the function first (see
+                // exception::InjectedCall), e.g. `call 79ec10 7d26f0`.
+                match loader::main_module() {
+                    None => Err("no main module".to_string()),
+                    Some(m) => (|| {
+                        let hex = |t: &str| u64::from_str_radix(t.trim_start_matches("0x"), 16).map_err(|_| format!("'{t}' is not hex"));
+                        let hook = hex(parts.next().unwrap_or(""))?;
+                        let func = hex(parts.next().unwrap_or(""))?;
+                        let args = parts.map(hex).collect::<Result<Vec<u64>, String>>()?;
+                        exception::request_call(m.base + hook, m.base + func, &args, m.base)?;
+                        info!("call of {} armed at {}", loader::describe_addr(m.base + func), loader::describe_addr(m.base + hook));
+                        Ok(())
+                    })(),
+                }
+            }
+            "con" => {
+                // `con <console command text>`: the title's own dev console
+                // (e.g. `con setPlayerPos 100 20 -50`, `con printPlayerPos`,
+                // `con shadow_jumpToBoss 0`) on its game update thread, in
+                // gameplay (see devcon.rs).
+                let text = parts.collect::<Vec<_>>().join(" ");
+                devcon::run(&text).map(|()| info!("console command armed: {text}"))
+            }
             "breaklog" => {
                 let n = parts.next().and_then(|v| v.parse().ok()).unwrap_or(1000);
                 exception::BREAK_VERBOSE.store(n, std::sync::atomic::Ordering::Relaxed);
@@ -411,6 +437,11 @@ fn poll_control(path: &Path, offset: &mut u64) {
             }
             "threads" => {
                 thread::dump_threads("control");
+                Ok(())
+            }
+            "fibers" => {
+                // Guest fibers, with return addresses on idle ones' stacks.
+                info!("{}", hle::libs::fiber::report());
                 Ok(())
             }
             "sample" => {

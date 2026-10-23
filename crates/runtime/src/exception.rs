@@ -311,6 +311,130 @@ unsafe fn patch_code_byte(addr: u64, byte: u8) {
 /// Remaining breakpoint hits to log unconditionally (control `breaklog N`).
 pub static BREAK_VERBOSE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// A guest function call injected at a hook (`call` control: the title's own
+/// debug functions, e.g. the console callback of `shadow_jumpToBoss`, have no
+/// other way in). The first thread that executes the hook instruction calls
+/// the function with the given integer arguments (System V: rdi, rsi, rdx,
+/// rcx, r8, r9) on its own stack below the red zone, returning into an int3
+/// on a trap page; there the call's result is logged, the hook's byte
+/// restored and the thread's saved registers put back, so it executes the
+/// hook instruction as if nothing happened. Other threads reaching the hook
+/// meanwhile wait for that. Pick a hook that runs where the function may run
+/// (a frame function's first instruction on the thread that owns the state).
+struct InjectedCall {
+    hook: u64,
+    orig: u8,
+    func: u64,
+    args: [u64; 6],
+    /// The calling thread and its registers at the hook, once running.
+    running: Option<(u32, Box<CONTEXT>)>,
+}
+
+static INJECTED: parking_lot::Mutex<Option<InjectedCall>> = parking_lot::Mutex::new(None);
+static TRAP_PAGE: OnceLock<u64> = OnceLock::new();
+
+fn trap_page() -> u64 {
+    *TRAP_PAGE.get_or_init(|| unsafe {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READWRITE, VirtualAlloc};
+        let p = VirtualAlloc(std::ptr::null(), 4096, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE) as *mut u8;
+        std::ptr::write_bytes(p, 0xCC, 4096);
+        p as u64
+    })
+}
+
+/// Arms an injected call of `func` at `hook` (both absolute addresses; the
+/// hook must start an instruction of `module_base`'s code).
+pub fn request_call(hook: u64, func: u64, args: &[u64], module_base: u64) -> Result<(), String> {
+    if args.len() > 6 {
+        return Err("at most 6 arguments".into());
+    }
+    let mut g = INJECTED.lock();
+    if g.is_some() {
+        return Err("a call is already pending".into());
+    }
+    if BREAKPOINTS.lock().iter().any(|b| b.0 == hook && b.3) {
+        return Err(format!("{hook:#x} is a breakpoint"));
+    }
+    let orig = unsafe { *(hook as *const u8) };
+    if orig == 0xCC {
+        return Err(format!("{hook:#x} already holds int3"));
+    }
+    let back = (hook - module_base).min(0x80) as usize;
+    // SAFETY: the module's code is mapped from its base to past `hook`.
+    let code = unsafe { std::slice::from_raw_parts((hook - back as u64) as *const u8, back + 16) };
+    if !instruction_start(code, hook - back as u64, hook) {
+        return Err(format!("{hook:#x} is not the start of an instruction"));
+    }
+    trap_page();
+    let mut a = [0u64; 6];
+    a[..args.len()].copy_from_slice(args);
+    *g = Some(InjectedCall { hook, orig, func, args: a, running: None });
+    unsafe { patch_code_byte(hook, 0xCC) };
+    Ok(())
+}
+
+/// Whether an injected call is armed or running.
+pub fn call_pending() -> bool {
+    INJECTED.lock().is_some()
+}
+
+/// The injected call's part of the breakpoint handler (see `InjectedCall`).
+unsafe fn handle_injected_call(ctx: &mut CONTEXT) -> bool {
+    let rip = ctx.Rip;
+    let trap = *TRAP_PAGE.get().unwrap_or(&0);
+    let me = unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() };
+    let mut g = INJECTED.lock();
+    let Some(c) = g.as_mut() else { return false };
+    if trap != 0 && (rip == trap || rip == trap + 1) && c.running.as_ref().is_some_and(|r| r.0 == me) {
+        // The function returned: log, restore the hook and the thread.
+        let (_, saved) = c.running.take().unwrap();
+        let (rax, func, hook, orig) = (ctx.Rax, c.func, c.hook, c.orig);
+        let xmm0 = unsafe { ctx.Anonymous.FltSave.XmmRegisters[0].Low } as u32;
+        *g = None;
+        drop(g);
+        unsafe { patch_code_byte(hook, orig) };
+        *ctx = *saved;
+        crate::log::write(
+            crate::log::Level::Info,
+            format_args!("injected call {} returned rax={rax:#x} xmm0={xmm0:#x} ({}) [{}]", describe(func), f32::from_bits(xmm0), crate::log::thread_name()),
+        );
+        return true;
+    }
+    if rip != c.hook && rip != c.hook + 1 {
+        return false;
+    }
+    if c.running.is_some() {
+        // Another thread at the hook during the call: wait for the hook's
+        // byte to come back, then execute the instruction there.
+        let hook = c.hook;
+        drop(g);
+        while INJECTED.lock().is_some() {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        ctx.Rip = hook;
+        return true;
+    }
+    // Start the call: the thread's state is kept to resume at the hook.
+    ctx.Rip = c.hook;
+    let saved = Box::new(*ctx);
+    let mut sp = (ctx.Rsp - 0x400) & !0xF;
+    sp -= 8;
+    unsafe { *(sp as *mut u64) = trap };
+    ctx.Rsp = sp;
+    ctx.Rdi = c.args[0];
+    ctx.Rsi = c.args[1];
+    ctx.Rdx = c.args[2];
+    ctx.Rcx = c.args[3];
+    ctx.R8 = c.args[4];
+    ctx.R9 = c.args[5];
+    ctx.Rax = 0;
+    ctx.Rip = c.func;
+    ctx.EFlags &= !0x100;
+    c.running = Some((me, saved));
+    crate::log::write(crate::log::Level::Info, format_args!("injected call {} at {} [{}]", describe(c.func), describe(c.hook), crate::log::thread_name()));
+    true
+}
+
 /// Installs a logging breakpoint at `addr`, which must be the first byte of
 /// a guest instruction.
 pub fn install_breakpoint(addr: u64, module_base: u64) -> Result<(), String> {
@@ -557,6 +681,9 @@ unsafe extern "system" fn veh(info: *mut EXCEPTION_POINTERS) -> i32 {
     unsafe {
         let rec = &*(*info).ExceptionRecord;
         let code = rec.ExceptionCode as u32;
+        if code == 0x80000003 && handle_injected_call(&mut *(*info).ContextRecord) {
+            return -1;
+        }
         if code == 0x80000003 && handle_breakpoint(&mut *(*info).ContextRecord) {
             return -1; // EXCEPTION_CONTINUE_EXECUTION
         }

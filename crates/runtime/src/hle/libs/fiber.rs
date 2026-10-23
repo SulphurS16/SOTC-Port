@@ -72,6 +72,57 @@ thread_local! {
     static TF: UnsafeCell<ThreadFibers> = UnsafeCell::new(ThreadFibers::default());
 }
 
+/// Every fiber object initialized (for the `fibers` report).
+static ALL: parking_lot::Mutex<Vec<u64>> = parking_lot::Mutex::new(Vec::new());
+
+/// Debug (`fibers` control): each live fiber's name and state, and for an
+/// idle one the guest return addresses on its saved stack (values just
+/// after a call instruction into a loaded module), innermost first -- where
+/// a suspended script or job waits.
+pub fn report() -> String {
+    let fibers = ALL.lock().clone();
+    let mut s = format!("{} fibers:", fibers.len());
+    for f in fibers {
+        let f = f as *const Fiber;
+        unsafe {
+            if valid(f).is_err() {
+                continue;
+            }
+            let state = match (*f).state {
+                STATE_RUN => "running",
+                STATE_IDLE => "idle",
+                STATE_TERMINATED => "terminated",
+                _ => "?",
+            };
+            s.push_str(&format!("\n  {f:p} '{}' {state}", name_of(f)));
+            if (*f).state != STATE_IDLE || (*f).started == 0 {
+                continue;
+            }
+            let (lo, hi) = ((*f).ctx.rsp, (*f).ctx.stack_base.min((*f).ctx.rsp + 0x10000));
+            let mut frames = Vec::new();
+            let mut p = lo & !7;
+            while p + 8 <= hi && frames.len() < 24 {
+                let v = *(p as *const u64);
+                if crate::loader::module_at(v).is_some() && after_call(v) {
+                    frames.push(crate::loader::describe_addr(v).replace("Shadow_Shipping", ""));
+                }
+                p += 8;
+            }
+            s.push_str(&format!(": {}", frames.join(" < ")));
+        }
+    }
+    s
+}
+
+/// Whether the bytes before `ret` end with a call instruction (E8 rel32, or
+/// FF /2 through a register or memory operand).
+unsafe fn after_call(ret: u64) -> bool {
+    unsafe {
+        let b = |k: u64| *((ret - k) as *const u8);
+        b(5) == 0xE8 || (b(2) == 0xFF && (b(1) & 0x38) == 0x10) || (b(3) == 0xFF && (b(2) & 0x38) == 0x10) || (b(6) == 0xFF && (b(5) & 0x38) == 0x10) || (b(7) == 0xFF && (b(6) & 0x38) == 0x10)
+    }
+}
+
 fn tf() -> *mut ThreadFibers {
     TF.with(|t| t.get())
 }
@@ -220,6 +271,10 @@ sysv! {
         (*f).size_context = size_context;
         crate::hle::write_cstr((*f).name.as_mut_ptr(), 32, cstr(name));
         crate::debug!("fiber '{}' at {f:p}: entry {}, context {addr_context:#x}+{size_context:#x}", cstr(name), crate::loader::describe_addr(entry));
+        {
+            let mut all = ALL.lock();
+            if !all.contains(&(f as u64)) { all.push(f as u64); }
+        }
         0
     }
     fn sceFiberFinalize(f: *mut Fiber) -> i32 {
