@@ -451,27 +451,52 @@ fn debug_capture(addr: u64) -> Vec<(u32, u32, bool)> {
     specs.iter().find(|(a, _)| *a == addr).map(|(_, c)| c.clone()).unwrap_or_default()
 }
 
-/// SOTC_VS_CAPTURE=<pc>:v<N>,... (with SOTC_VS_POS): registers of the debugged
-/// vertex shader captured after those instructions (up to 12).
-pub fn debug_vs_capture() -> Vec<(u32, u32, bool)> {
-    std::env::var("SOTC_VS_CAPTURE")
-        .map(|v| {
-            v.split(',')
-                .filter_map(|e| {
-                    let (pc, r) = e.trim().split_once(':')?;
-                    Some((u32::from_str_radix(pc.trim_start_matches("0x"), 16).ok()?, r.trim_start_matches('v').parse().ok()?, false))
-                })
-                .take(12)
-                .collect()
-        })
-        .unwrap_or_default()
+/// Vertex shader debugging: the shaders that store their position export
+/// (and `captures`) in the DebugOut buffer, checked in traced frames
+/// (`render::check_vs_positions`); `instanced`: slots by instance and
+/// vertex, and each traced draw's buffer written to `<run>\vsdebug\`.
+/// From SOTC_VS_POS=<vs addr>[,..] and SOTC_VS_CAPTURE=<pc>:v<N>,.. at
+/// start, or the `vsdebug` control command.
+#[derive(Clone, Default)]
+pub struct VsDebug {
+    pub addrs: Vec<u64>,
+    pub captures: Vec<(u32, u32, bool)>,
+    pub instanced: bool,
 }
 
-/// SOTC_VS_POS=<vs addr>[,<vs addr>...]: whether `addr` is one of them.
+pub static VS_DEBUG: Mutex<Option<VsDebug>> = Mutex::new(None);
+
+/// `<pc>:v<N>,...` (up to 12 captures).
+pub fn parse_vs_captures(v: &str) -> Vec<(u32, u32, bool)> {
+    v.split(',')
+        .filter_map(|e| {
+            let (pc, r) = e.trim().split_once(':')?;
+            Some((u32::from_str_radix(pc.trim_start_matches("0x"), 16).ok()?, r.trim_start_matches('v').parse().ok()?, false))
+        })
+        .take(12)
+        .collect()
+}
+
+pub fn vs_debug() -> VsDebug {
+    VS_DEBUG
+        .lock()
+        .get_or_insert_with(|| VsDebug {
+            addrs: std::env::var("SOTC_VS_POS").map(|v| v.split(',').filter_map(|s| u64::from_str_radix(s.trim().trim_start_matches("0x"), 16).ok()).collect()).unwrap_or_default(),
+            captures: std::env::var("SOTC_VS_CAPTURE").map(|v| parse_vs_captures(&v)).unwrap_or_default(),
+            instanced: false,
+        })
+        .clone()
+}
+
+/// Registers of the debugged vertex shaders captured after those
+/// instructions (`VsDebug::captures`).
+pub fn debug_vs_capture() -> Vec<(u32, u32, bool)> {
+    vs_debug().captures
+}
+
+/// Whether the vertex shader at `addr` is debugged (`VsDebug::addrs`).
 pub fn debug_vs_pos(addr: u64) -> bool {
-    static A: std::sync::OnceLock<Vec<u64>> = std::sync::OnceLock::new();
-    A.get_or_init(|| std::env::var("SOTC_VS_POS").map(|v| v.split(',').filter_map(|s| u64::from_str_radix(s.trim().trim_start_matches("0x"), 16).ok()).collect()).unwrap_or_default())
-        .contains(&addr)
+    vs_debug().addrs.contains(&addr)
 }
 
 /// Translations by how their control flow was emitted (`ControlFlow`:
@@ -669,6 +694,7 @@ pub fn prepare_tess(sr: &StageRegs, mut tess: TessSpec) -> Result<Prepared, Stri
         // SOTC_VS_POS=<vs addr>: that vertex shader also stores its position
         // exports (traced frames analyse them, see `render::check_vs_positions`).
         debug_pos_store: sr.stage == Stage::Vertex && tess.role == TessRole::None && debug_vs_pos(addr),
+        debug_vs_instanced: sr.stage == Stage::Vertex && tess.role == TessRole::None && debug_vs_pos(addr) && vs_debug().instanced,
         tess,
         ps_input_addr: 0,
         ps_inputs: Vec::new(),

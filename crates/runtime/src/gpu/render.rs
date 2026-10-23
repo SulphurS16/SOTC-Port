@@ -5760,6 +5760,22 @@ impl Renderer {
     fn check_vs_positions(&mut self, cp: &CommandProcessor, vs: &Prepared, kind: &str, count: u32, index_addr: u64) {
         let Some((_, ptr)) = self.debug_out else { return };
         const S: usize = gcn::translate::DEBUG_OUT_STRIDE as usize;
+        if shaders::vs_debug().instanced {
+            // (Slots by instance, 64 per instance: the part this draw used,
+            // as written, to <run>\vsdebug\ for offline comparison.)
+            let slots = (cp.num_instances.max(1) as u64 * 64).min(gcn::translate::DEBUG_OUT_VERTICES as u64);
+            let bytes = unsafe { std::slice::from_raw_parts(ptr, (slots * S as u64 * 4) as usize) };
+            if let Some(dir) = crate::run_dir().map(|d| d.join("vsdebug")) {
+                let _ = std::fs::create_dir_all(&dir);
+                let path = dir.join(format!("vs_{:x}_f{}_d{}.bin", vs.addr, super::FRAMES.load(std::sync::atomic::Ordering::Relaxed), self.draws));
+                match std::fs::write(&path, bytes) {
+                    Ok(()) => crate::info!("FRAME vs {:#x}: {} instances' DebugOut slots -> {}", vs.addr, cp.num_instances.max(1), path.display()),
+                    Err(e) => crate::warn!("vsdebug {}: {e}", path.display()),
+                }
+            }
+            unsafe { std::ptr::write_bytes(ptr, 0xFF, DEBUG_OUT_BYTES as usize) };
+            return;
+        }
         let all = unsafe { std::slice::from_raw_parts(ptr as *const f32, gcn::translate::DEBUG_OUT_VERTICES as usize * S) };
         let pos = |i: u64| -> [f32; 4] {
             let i = i.min(gcn::translate::DEBUG_OUT_VERTICES as u64 - 1) as usize;
@@ -7941,6 +7957,54 @@ impl Renderer {
 }
 
 impl Renderer {
+    /// Debug aid (`gpuread` control): guest [base, base+size) as the GPU
+    /// sees it, written to `path` -- the pages a VRAM mirror window holds
+    /// current (GPU writes never written back included), guest memory for
+    /// the rest. Waits for all recorded work. Returns a summary.
+    pub fn gpu_read(&mut self, base: u64, size: u64, path: &std::path::Path) -> Result<String, String> {
+        if size == 0 || size > VCACHE_MAX {
+            return Err(format!("size {size:#x}: 1 byte to {VCACHE_MAX:#x}"));
+        }
+        let mut out = vec![0u8; size as usize];
+        resources::copy_from_guest(&mut out, base);
+        let win = self.vcache.as_ref().and_then(|vc| vc.windows.values().find(|w| w.lo <= base && base + size <= w.hi).map(|w| (w.lo, w.buf, w.valid.clone())));
+        let mut mirrored = 0u64;
+        if let Some((lo, buf, valid)) = win {
+            self.flush();
+            let (hbuf, hmem, ptr) = ctx().host_buffer(size, vk::BufferUsageFlags::TRANSFER_DST)?;
+            self.begin();
+            self.end_rendering();
+            global_barrier(self.cmd);
+            let mb = vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::TRANSFER_WRITE).dst_access_mask(vk::AccessFlags::HOST_READ);
+            unsafe {
+                let c = ctx();
+                c.device.cmd_copy_buffer(self.cmd, buf, hbuf, &[vk::BufferCopy { src_offset: base - lo, dst_offset: 0, size }]);
+                c.device.cmd_pipeline_barrier(self.cmd, vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::HOST, vk::DependencyFlags::empty(), &[mb], &[], &[]);
+            }
+            self.flush();
+            // (Current pages only: the others may be stale or, in a sparse
+            // window, not even backed.)
+            let mut a = base;
+            while a < base + size {
+                let next = ((a >> 12) + 1) << 12;
+                let b = next.min(base + size);
+                let page = ((a - lo) >> 12) as usize;
+                if valid.get(page / 64).is_some_and(|w| w >> (page % 64) & 1 != 0) {
+                    let (o, n) = ((a - base) as usize, (b - a) as usize);
+                    unsafe { std::ptr::copy_nonoverlapping(ptr.add(o), out[o..o + n].as_mut_ptr(), n) };
+                    mirrored += b - a;
+                }
+                a = b;
+            }
+            unsafe {
+                ctx().device.destroy_buffer(hbuf, None);
+                ctx().device.free_memory(hmem, None);
+            }
+        }
+        std::fs::write(path, &out).map_err(|e| format!("{}: {e}", path.display()))?;
+        Ok(format!("{base:#x}+{size:#x} -> {} ({} KiB from a VRAM mirror window, the rest from guest memory)", path.display(), mirrored >> 10))
+    }
+
     /// Debug aid (SOTC_DUMP_IMAGES=<flip>): reads back every GPU-written color
     /// image (first layer, base level), logs channel statistics and writes
     /// a viewable PNG next to the run log.

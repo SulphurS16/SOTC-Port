@@ -140,6 +140,11 @@ pub struct Spec {
     /// Debug (vertex shaders): also store each vertex's position export in
     /// a `DebugOut` buffer.
     pub debug_pos_store: bool,
+    /// Debug (with `debug_pos_store`): `DebugOut` slots by instance and
+    /// vertex (instance * 64 + vertex index & 63, the instance from v3)
+    /// instead of by vertex index: instanced draws keep every instance's
+    /// values apart.
+    pub debug_vs_instanced: bool,
     /// Tessellation role and configuration (`TessRole::None` otherwise).
     pub tess: TessSpec,
     pub ps_input_addr: u32,
@@ -1703,8 +1708,16 @@ fn translate_as(code: &[Inst], plan: &Plan, spec: &Spec, force_wave: bool) -> R<
         let v = tr.sb_var(false);
         let bnd = tr.alloc_binding(BindingKind::DebugOut);
         tr.decorate_binding(v, bnd);
-        // v0 holds the vertex index at entry.
-        let vid = tr.vreg(0)?;
+        // v0 holds the vertex index at entry, v3 the instance index.
+        let mut vid = tr.vreg(0)?;
+        if spec.debug_vs_instanced {
+            let u = tr.t.u32;
+            let iid = tr.vreg(3)?;
+            let (k63, k6) = (tr.u(63), tr.u(6));
+            let lo = e(tr.b.bitwise_and(u, None, vid, k63))?;
+            let hi = e(tr.b.shift_left_logical(u, None, iid, k6))?;
+            vid = e(tr.b.bitwise_or(u, None, hi, lo))?;
+        }
         let max = tr.u(DEBUG_OUT_VERTICES - 1);
         let glsl = tr.glsl;
         let idx = e(tr.b.ext_inst(tr.t.u32, None, glsl, spirv::GlslStd450Op::UMin as u32, [Operand::IdRef(vid), Operand::IdRef(max)]))?;
@@ -2205,6 +2218,7 @@ mod tests {
             vs_out_cntl,
             denorm_flush32: false,
             debug_pos_store: false,
+            debug_vs_instanced: false,
             tess: TessSpec::default(),
             ps_input_addr: 0,
             ps_inputs: Vec::new(),

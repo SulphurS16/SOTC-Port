@@ -306,6 +306,50 @@ fn poll_control(path: &Path, offset: &mut u64) {
                     })(),
                 }
             }
+            "vsdebug" => {
+                // `vsdebug <vs addr> [inst] [<pc>:v<N>,...]` / `vsdebug -`: that
+                // vertex shader also stores its position export and the
+                // captured registers per vertex; traced frames check them
+                // (`inst`: per instance and vertex, each traced draw's slots
+                // written to <run>/vsdebug/ instead).
+                let first = parts.next().unwrap_or("");
+                let mut d = gpu::shaders::VsDebug::default();
+                if first != "-" {
+                    match u64::from_str_radix(first.trim_start_matches("0x"), 16) {
+                        Ok(a) => d.addrs.push(a),
+                        Err(_) => {}
+                    }
+                    for p in parts {
+                        if p == "inst" {
+                            d.instanced = true;
+                        } else {
+                            d.captures = gpu::shaders::parse_vs_captures(p);
+                        }
+                    }
+                }
+                if first != "-" && d.addrs.is_empty() {
+                    Err("vsdebug <vs addr> [inst] [<pc>:v<N>,...] | -".to_string())
+                } else {
+                    *gpu::shaders::VS_DEBUG.lock() = Some(d);
+                    Ok(())
+                }
+            }
+            "gpuread" => {
+                // `gpuread <addr> <hex bytes>`: guest memory as the GPU sees it
+                // (VRAM mirror pages included) to <run>/gpuread_<addr>_<flip>.bin
+                // at the next flip (GPU-written buffers the CPU never reads are
+                // not written back: `memdump` shows stale data there).
+                let addr = debug_mem::parse_addr(parts.next().unwrap_or(""));
+                let len = parts.next().and_then(|v| u64::from_str_radix(v.trim_start_matches("0x"), 16).ok());
+                match (addr, len) {
+                    (Ok(a), Some(n)) if n > 0 => {
+                        gpu::GPU_READ_REQUESTS.lock().push((a, n));
+                        Ok(())
+                    }
+                    (Err(e), _) => Err(e),
+                    _ => Err("gpuread <addr> <hex bytes>".to_string()),
+                }
+            }
             "con" => {
                 // `con <console command text>`: the title's own dev console
                 // (e.g. `con setPlayerPos 100 20 -50`, `con printPlayerPos`,

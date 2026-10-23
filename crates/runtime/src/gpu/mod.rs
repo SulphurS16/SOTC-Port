@@ -265,6 +265,9 @@ fn watchdog() {
 }
 /// Image dump requested through the control channel (taken at the next flip).
 pub static DUMP_REQUEST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Buffer read-backs requested through the control channel (`gpuread`:
+/// guest address, bytes), done at the next flip.
+pub static GPU_READ_REQUESTS: parking_lot::Mutex<Vec<(u64, u64)>> = parking_lot::Mutex::new(Vec::new());
 /// The renderer report (and the GPU profile since the last one) is printed
 /// after the next submission (`report` control command).
 pub static REPORT_REQUEST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -512,6 +515,15 @@ fn gfx_thread() {
                 let frame = FRAMES.load(Ordering::Relaxed);
                 if DUMP_REQUEST.swap(false, Ordering::Relaxed) || std::env::var("SOTC_DUMP_IMAGES").ok().and_then(|v| v.parse::<u64>().ok()) == Some(frame) {
                     r.dump_images(frame);
+                }
+                let reads = std::mem::take(&mut *GPU_READ_REQUESTS.lock());
+                for (addr, len) in reads {
+                    let Some(dir) = crate::run_dir() else { break };
+                    let path = dir.join(format!("gpuread_{addr:x}_{frame}.bin"));
+                    match r.gpu_read(addr, len, &path) {
+                        Ok(s) => crate::info!("gpuread {s}"),
+                        Err(e) => crate::warn!("gpuread {addr:#x}+{len:#x}: {e}"),
+                    }
                 }
             }
             let timing = crate::pacing::FlipTiming { submitted: s.submitted, queue: t_start.saturating_duration_since(s.submitted), process: t_start.elapsed() };
