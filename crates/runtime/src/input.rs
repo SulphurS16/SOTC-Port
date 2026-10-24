@@ -14,9 +14,9 @@
 //!   weapon, sword) · I/J/K/L camera · Escape pause / back · Tab Options · M
 //!   world map (touchpad).
 //! Escape (`pause_back`) is Options while playing and Circle - back - in
-//! menus (`title_patches::in_menu`: title screen and main menu by the
-//! scripts' markers; pause menu, loading screens and most cutscenes by the
-//! game camera standing still); the choice is made when the key goes down. In menus the
+//! menus (`title_patches::in_menu`: the title's UI manager has menus open --
+//! the main menu, the pause menu and their pages; cutscenes count as
+//! playing, so Escape opens their pause menu); the choice is made when the key goes down. In menus the
 //! mouse buttons select (left: Cross) and go back (right: Circle) and the
 //! wheel moves the selection (d-pad), instead of their bindings
 //! (`menu_mouse`); a button keeps its meaning until released.
@@ -466,8 +466,8 @@ fn note_dropped_motion(counts: u64) {
 fn keyboard_mouse(st: &mut PadState) {
     use crate::gpu::vk::window;
     let s = settings();
-    // Menus: the title screen and main menu, the pause menu, loading
-    // screens, most cutscenes. (Without the camera hook: always "playing".)
+    // Menus: the title's UI manager has menus open (the main menu, the
+    // pause menu and their pages; `title_patches::in_menu`).
     let in_menu = crate::title_patches::in_menu() == Some(true);
     {
         // (Logged at each change: 1 play, 2 menu.)

@@ -171,10 +171,10 @@ mouse_sensitivity_y = 1.0
 mouse_invert_x = off
 mouse_invert_y = off
 release_mouse = F1
-# In menus the left button selects (Cross), the right button goes back
-# (Circle) and the wheel moves the selection (d-pad up/down), whatever the
-# bindings above -- once the port recognises the game's menus (not yet: the
-# bindings apply there too; Enter confirms, Backspace goes back).
+# In menus (the main menu, the pause menu and their pages) the left button
+# selects (Cross), the right button goes back (Circle) and the wheel moves
+# the selection (d-pad up/down), whatever the bindings above; Escape goes
+# back there and pauses while playing.
 menu_mouse = on
 ";
 

@@ -16,6 +16,11 @@
 //! Observed with logging breakpoints in run 20261013-034332 (right stick
 //! right: yaw -0.005 -> 0.76 in six frames, steps 0.038 -> 0.23; up: pitch
 //! -0.035 -> 0.23, the view tilting down; down: -> -0.30).
+//! Menus (`in_menu`, the keyboard/mouse menu mapping): `UIManager::
+//! HasOpenMenus` (0x2420a0) returns a byte of the UI manager, whose pointer
+//! is an eboot global; it is set in the main menu, the pause menu and their
+//! pages, clear in gameplay and cutscenes (run 20261024-161506: left click
+//! chose Continue in the main menu, Escape paused and went back).
 //! Another port frame-rate patches this module held in the imported revision
 //! are not applicable and were removed; frame-rate options for this title do not
 //! exist yet (`target_fps` is always `None`).
@@ -66,10 +71,36 @@ pub fn camera_hooked() -> bool {
     mouse_camera_installed()
 }
 
-/// Whether the title shows a menu (keyboard/mouse menu mapping). Not known
-/// for this title yet: None, played as gameplay.
+/// The main module's load base (set by `apply`).
+static EBOOT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The UIManager instance's pointer (an eboot global; the callers of
+/// `UIManager::HasOpenMenus` 0x2420a0 load it from here) and the manager's
+/// "menus open" byte, which HasOpenMenus returns (read under the manager's
+/// lock at +0x590; a byte read needs none).
+const UI_MANAGER: u64 = 0x2EEA478;
+const UI_MENUS_OPEN: u64 = 0x598;
+
+/// Whether the title shows a menu (keyboard/mouse menu mapping): the
+/// UIManager's open-menus flag. None before the manager exists.
 pub fn in_menu() -> Option<bool> {
-    None
+    let base = EBOOT.load(Ordering::Relaxed);
+    if base == 0 {
+        return None;
+    }
+    // (A manager pointer is checked once for readable memory.)
+    static CHECKED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let mgr = unsafe { *((base + UI_MANAGER) as *const u64) };
+    if mgr == 0 {
+        return None;
+    }
+    if CHECKED.load(Ordering::Relaxed) != mgr {
+        if !crate::mem::readable(mgr + UI_MENUS_OPEN, 1) {
+            return None;
+        }
+        CHECKED.store(mgr, Ordering::Relaxed);
+    }
+    Some(unsafe { *((mgr + UI_MENUS_OPEN) as *const u8) } != 0)
 }
 
 /// The 60 fps frame cap's time step (1/60 s instead of the title's own):
@@ -82,7 +113,11 @@ pub fn set_step_60(_on: bool) -> bool {
 pub fn camlog_tick(_flip: u64) {}
 
 pub fn apply(p: &mut Patcher, name: &str) {
-    if name != "Shadow_Shipping" || !crate::mouse::camera_patch_enabled() {
+    if name != "Shadow_Shipping" {
+        return;
+    }
+    EBOOT.store(p.base, Ordering::Relaxed);
+    if !crate::mouse::camera_patch_enabled() {
         return;
     }
     match p.detour(INTEGRATOR.0, INTEGRATOR.1, mouse_camera_code) {
