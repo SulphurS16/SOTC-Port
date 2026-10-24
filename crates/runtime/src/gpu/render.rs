@@ -6336,10 +6336,43 @@ impl Renderer {
         // (Thread t below the destination's records stores source element t,
         // zero past the source's records: 32-bit elements both ways.)
         let n = (groups * 64).min(dv.num_records as u64);
+        self.cpu_copy_n(cp, sv, dv, n, crate::tune::get(crate::tune::CPU_COPY_MAX).max(0) as u64)
+    }
+
+    /// SOTC's pattern copy (`shaders::Utility::Pattern`) done in guest memory
+    /// as `cpu_copy` does copies, when it amounts to one - a period at least
+    /// as long as the elements stored, all inside the source - and its
+    /// parameters (count, period) have no GPU write pending
+    /// (`tune cpu_pattern_max`). The view parameters SetViewParams copies this
+    /// way, read by the next commands' shader preparations, are then in guest
+    /// memory before those prepare, instead of a GPU write they wait for.
+    fn cpu_pattern_copy(&mut self, cp: &CommandProcessor, sv: &desc::Vsharp, dv: &desc::Vsharp, pv: &desc::Vsharp, modulo: bool, groups: u64) -> bool {
+        let max = crate::tune::get(crate::tune::CPU_PATTERN_MAX).max(0) as u64;
+        if max == 0 || pv.base % 4 != 0 || !crate::mem::is_guest(pv.base, 8) {
+            return false;
+        }
+        if cp.pending_overlaps(pv.base, 8) || self.pending_write_overlaps(pv.base, 8) || cpu_writeback_in_flight(pv.base, 8) || writeback_in_flight(pv.base, 8) {
+            return false;
+        }
+        let mut raw = [0u8; 8];
+        resources::copy_from_guest(&mut raw, pv.base);
+        let (count, m) = (u32::from_le_bytes(raw[..4].try_into().unwrap()) as u64, u32::from_le_bytes(raw[4..].try_into().unwrap()) as u64);
+        let n = (groups * 64).min(count).min(dv.num_records as u64);
+        // (The modulo kernel's quotient for m = 0 is -1: index t, a copy.)
+        let period = if modulo { if m == 0 { u64::MAX } else { m } } else if (m + 1).is_power_of_two() { m + 1 } else { 0 };
+        if n == 0 || period < n || n > sv.num_records as u64 {
+            return false;
+        }
+        self.cpu_copy_n(cp, sv, dv, n, max)
+    }
+
+    /// The first `n` 32-bit elements of `sv` copied to `dv` in guest memory
+    /// (zero past the source's records), at most `max` bytes (see `cpu_copy`).
+    fn cpu_copy_n(&mut self, cp: &CommandProcessor, sv: &desc::Vsharp, dv: &desc::Vsharp, n: u64, max: u64) -> bool {
         let (bytes, sbytes) = (n * 4, n.min(sv.num_records as u64) * 4);
         let (s, d) = (sv.base, dv.base);
         if bytes == 0
-            || bytes > crate::tune::get(crate::tune::CPU_COPY_MAX).max(0) as u64
+            || bytes > max
             || ctx().ext_host.is_some()
             || !cp_view_on()
             || (sv.stride, dv.stride, sv.dfmt, dv.dfmt) != (4, 4, 4, 4)
@@ -11831,6 +11864,10 @@ impl Renderer {
             let on_cpu = match (u, crate::tune::get(crate::tune::CPU_COPY_MAX) > 0) {
                 (shaders::Utility::Copy { src, dst }, true) => match (&cs.resources[src], &cs.resources[dst]) {
                     (ResolvedRes::Buffer(sv), ResolvedRes::Buffer(dv)) => self.cpu_copy(cp, sv, dv, groups),
+                    _ => false,
+                },
+                (shaders::Utility::Pattern { src, dst, params, modulo }, _) => match (&cs.resources[src], &cs.resources[dst], &cs.resources[params]) {
+                    (ResolvedRes::Buffer(sv), ResolvedRes::Buffer(dv), ResolvedRes::Buffer(pv)) => self.cpu_pattern_copy(cp, sv, dv, pv, modulo, groups),
                     _ => false,
                 },
                 _ => false,

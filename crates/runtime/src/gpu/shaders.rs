@@ -745,9 +745,11 @@ fn match_utility(code: &[gcn::Inst], plan: &Plan) -> Option<Utility> {
             continue;
         }
         let mid = &names[h..n - 4];
+        // (The modulo by an unsigned division: 24 instructions in another port's
+        // build of the kernel, 25 in SOTC's - SetViewParams' copies.)
         let modulo = match mid.len() {
             1 if mid[0] == "v_and_b32" => Some(false),
-            24 if mid.iter().any(|m| m == "v_rcp_iflag_f32") && mid.iter().filter(|m| *m == "v_mul_hi_u32").count() == 2 => Some(true),
+            24 | 25 if mid.iter().any(|m| m == "v_rcp_iflag_f32") && mid.iter().filter(|m| *m == "v_mul_hi_u32").count() == 2 => Some(true),
             _ => None,
         };
         let offs = (insts[i0].smrd_const_offset(), insts[i1].smrd_const_offset());
