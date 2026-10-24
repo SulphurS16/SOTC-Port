@@ -65,6 +65,52 @@ pub struct GMutex {
     waiters: std::sync::atomic::AtomicU32,
     park: Mutex<()>,
     cv: Condvar,
+    /// SOTC_PERF contention statistics (see `lock_report`): lock calls,
+    /// acquisitions that found the mutex taken, time-stamp counter ticks spent
+    /// acquiring those and holding the mutex, and when it was last taken.
+    stats: [AtomicU64; 4],
+    taken_at: AtomicU64,
+}
+
+/// Every guest mutex (SOTC_PERF reports the most contended ones).
+static MUTEXES: Mutex<Vec<&'static GMutex>> = Mutex::new(Vec::new());
+
+fn lock_stats_on() -> bool {
+    crate::gpu::render::perf_on()
+}
+
+fn tsc() -> u64 {
+    unsafe { core::arch::x86_64::_rdtsc() }
+}
+
+/// SOTC_PERF: the guest mutexes waited on most since the last call (wait and
+/// hold times in ms of time-stamp counter ticks at `tsc_hz`), or None.
+pub fn lock_report(tsc_hz: f64) -> Option<String> {
+    static LAST: Mutex<Option<std::collections::HashMap<u64, [u64; 4]>>> = Mutex::new(None);
+    let all: Vec<&'static GMutex> = MUTEXES.lock().clone();
+    let mut last = LAST.lock();
+    let prev = last.get_or_insert_with(Default::default);
+    let mut rows: Vec<(&'static GMutex, [u64; 4])> = all
+        .iter()
+        .map(|m| {
+            let now: [u64; 4] = std::array::from_fn(|k| m.stats[k].load(Ordering::Relaxed));
+            let p = prev.insert(*m as *const GMutex as u64, now).unwrap_or([0; 4]);
+            (*m, std::array::from_fn(|k| now[k].wrapping_sub(p[k])))
+        })
+        .filter(|(_, d)| d[1] != 0)
+        .collect();
+    if rows.is_empty() {
+        return None;
+    }
+    rows.sort_by_key(|(_, d)| std::cmp::Reverse(d[2]));
+    let ms = |t: u64| t as f64 / tsc_hz * 1e3;
+    let total_wait: f64 = rows.iter().map(|(_, d)| ms(d[2])).sum();
+    let top: Vec<String> = rows
+        .iter()
+        .take(6)
+        .map(|(m, d)| format!("'{}'@{:#x} {} locks, {} contended, wait {:.0} ms, held {:.0} ms", m.name, *m as *const GMutex as u64, d[0], d[1], ms(d[2]), ms(d[3])))
+        .collect();
+    Some(format!("guest locks/s: {} contended mutexes, {:.0} ms waited; {}", rows.len(), total_wait, top.join("; ")))
 }
 
 // (Spins and host-thread yields before a contended lock parks: tune
@@ -79,7 +125,7 @@ struct MutexAttr {
 
 impl GMutex {
     fn new(kind: i32, name: &str) -> &'static GMutex {
-        Box::leak(Box::new(GMutex {
+        let m = Box::leak(Box::new(GMutex {
             magic: MUTEX_MAGIC,
             kind,
             name: name.to_string(),
@@ -88,7 +134,11 @@ impl GMutex {
             waiters: std::sync::atomic::AtomicU32::new(0),
             park: Mutex::new(()),
             cv: Condvar::new(),
-        }))
+            stats: std::array::from_fn(|_| AtomicU64::new(0)),
+            taken_at: AtomicU64::new(0),
+        }));
+        MUTEXES.lock().push(m);
+        m
     }
 
     fn try_take(&self, me: u64) -> bool {
@@ -138,6 +188,12 @@ impl GMutex {
 
     /// Releases ownership and wakes a parked waiter.
     fn release(&self) {
+        if lock_stats_on() {
+            let t0 = self.taken_at.load(Ordering::Relaxed);
+            if t0 != 0 {
+                self.stats[3].fetch_add(tsc().wrapping_sub(t0), Ordering::Relaxed);
+            }
+        }
         self.owner.store(0, Ordering::SeqCst);
         if self.waiters.load(Ordering::SeqCst) != 0 {
             let _g = self.park.lock();
@@ -164,17 +220,31 @@ impl GMutex {
                 }
             };
         }
+        let stats = lock_stats_on();
+        if stats {
+            self.stats[0].fetch_add(1, Ordering::Relaxed);
+        }
         if self.try_take(me) {
             self.count.store(1, Ordering::Relaxed);
+            if stats {
+                self.taken_at.store(tsc(), Ordering::Relaxed);
+            }
             return 0;
         }
         if try_only {
             return EBUSY;
         }
+        let t0 = if stats { tsc() } else { 0 };
         if !self.acquire(me, deadline) {
             return ETIMEDOUT;
         }
         self.count.store(1, Ordering::Relaxed);
+        if stats {
+            let t1 = tsc();
+            self.stats[1].fetch_add(1, Ordering::Relaxed);
+            self.stats[2].fetch_add(t1.wrapping_sub(t0), Ordering::Relaxed);
+            self.taken_at.store(t1, Ordering::Relaxed);
+        }
         0
     }
 
@@ -207,6 +277,9 @@ impl GMutex {
             self.acquire(me, None);
         }
         self.count.store(count, Ordering::Relaxed);
+        if lock_stats_on() {
+            self.taken_at.store(tsc(), Ordering::Relaxed);
+        }
     }
 }
 

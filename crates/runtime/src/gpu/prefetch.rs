@@ -111,6 +111,17 @@ pub fn claim(key: u64) -> Option<PipeParts> {
     None
 }
 
+/// A pipeline a worker has finished for `key`, without waiting (and without
+/// claiming the key: see `claim` for building it).
+pub fn take_done(key: u64) -> Option<PipeParts> {
+    let mut g = STATE.lock();
+    let st = g.get_or_insert_with(State::default);
+    let p = st.done.remove(&key)?;
+    st.known.insert(key);
+    TAKEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    Some(p)
+}
+
 /// The caller of `claim` built pipeline `key` itself.
 pub fn built(key: u64) {
     let mut g = STATE.lock();

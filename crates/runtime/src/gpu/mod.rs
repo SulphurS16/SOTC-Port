@@ -392,17 +392,41 @@ fn pm4_capture() -> bool {
     *ON.get_or_init(|| std::env::var("SOTC_PM4_CAPTURE").map(|v| v != "0").unwrap_or(true))
 }
 
+/// Adds the time from its creation to its drop to a counter (ns).
+struct WaitNs<'a>(&'a AtomicU64, std::time::Instant);
+
+impl Drop for WaitNs<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_add(self.1.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    }
+}
+
+/// SOTC_PERF: time in `submit` on the title's threads (ns): command buffer
+/// capture, the prefetch scan, the queue lock and back-pressure waits; and the
+/// dwords captured.
+pub static SUBMIT_NS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+pub static SUBMIT_DWORDS: AtomicU64 = AtomicU64::new(0);
+
 pub fn submit(mut s: Submission) {
+    let t0 = std::time::Instant::now();
     if pm4_capture() || pm4_check() {
         let roots: Vec<(u64, u32)> = s.dcb.iter().chain(s.ccb.iter()).copied().filter(|&(a, n)| a != 0 && n != 0).collect();
         s.captured = cp::capture(&roots);
+        SUBMIT_DWORDS.fetch_add(s.captured.values().map(|w| w.len() as u64).sum(), Ordering::Relaxed);
     }
+    let t1 = std::time::Instant::now();
     prefetch::scan_submission(&s.dcb, &s.captured);
+    let t2 = std::time::Instant::now();
     let q = gfx_queue();
     SUBMITS.fetch_add(1, Ordering::Relaxed);
     let mut g = q.pending.lock();
+    let t3 = std::time::Instant::now();
+    SUBMIT_NS[0].fetch_add(t1.duration_since(t0).as_nanos() as u64, Ordering::Relaxed);
+    SUBMIT_NS[1].fetch_add(t2.duration_since(t1).as_nanos() as u64, Ordering::Relaxed);
+    SUBMIT_NS[2].fetch_add(t3.duration_since(t2).as_nanos() as u64, Ordering::Relaxed);
     g.push_back(s);
     q.cv.notify_one();
+    let _wait = WaitNs(&SUBMIT_NS[3], std::time::Instant::now());
     // Back-pressure: like a full submission ring, keep the title from running
     // far ahead of the GPU. Titles recycle per-frame memory (constants,
     // dynamic buffers) on their own schedule; with our command processor
@@ -986,6 +1010,19 @@ fn perf_log(prev: &mut Option<PerfSnap>) {
             static LAST_XQ: AtomicU64 = AtomicU64::new(0);
             let xq = cp::XQUEUE_WAIT_COUNT.load(Ordering::Relaxed);
             crate::info!("queues/s (ms): {}; cross-queue in-batch waits {}", qs.join("; "), xq - LAST_XQ.swap(xq, Ordering::Relaxed));
+        }
+        // The title's submissions: time in `submit` on its threads.
+        static LAST_SUB: Mutex<[u64; 6]> = Mutex::new([0; 6]);
+        let now_sub = [SUBMITS.load(Ordering::Relaxed), SUBMIT_DWORDS.load(Ordering::Relaxed), SUBMIT_NS[0].load(Ordering::Relaxed), SUBMIT_NS[1].load(Ordering::Relaxed), SUBMIT_NS[2].load(Ordering::Relaxed), SUBMIT_NS[3].load(Ordering::Relaxed)];
+        let d: [u64; 6] = {
+            let mut last = LAST_SUB.lock();
+            let d = std::array::from_fn(|k| now_sub[k].wrapping_sub(last[k]));
+            *last = now_sub;
+            d
+        };
+        crate::info!("submits/s: {} ({} MiB captured); in submit: capture {} ms, prefetch scan {} ms, queue lock {} ms, back-pressure {} ms", d[0], d[1] * 4 >> 20, d[2] / 1_000_000, d[3] / 1_000_000, d[4] / 1_000_000, d[5] / 1_000_000);
+        if let Some(s) = crate::hle::kernel::sync::lock_report(hz) {
+            crate::info!("{s}");
         }
         let mut fills: Vec<((u64, u64, &'static str), (u64, u64))> = render::VCACHE_FILL_SITES.lock().take().map(|m| m.into_iter().collect()).unwrap_or_default();
         if !fills.is_empty() {

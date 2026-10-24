@@ -56,6 +56,98 @@ struct Pipe {
     set_layout: vk::DescriptorSetLayout,
 }
 
+/// A pipeline to build without the renderer lock (`Renderer::pending_build`).
+enum PendingBuild {
+    Compute { key: u64, cs: Box<Prepared> },
+    Graphics { key: GfxKey, parts: GfxParts },
+}
+
+/// What `build_gfx_pipeline` needs, made under the renderer lock: shader
+/// modules from the renderer's cache and the layouts.
+struct GfxParts {
+    /// Stages in pipeline order.
+    stages: smallvec::SmallVec<[(vk::ShaderStageFlags, vk::ShaderModule); 5]>,
+    layout: vk::PipelineLayout,
+    set_layout: vk::DescriptorSetLayout,
+    /// The shaders' addresses (logs).
+    vs_addr: u64,
+    ps_addr: u64,
+}
+
+fn destroy_pipe(pipeline: vk::Pipeline, layout: vk::PipelineLayout, set_layout: vk::DescriptorSetLayout) {
+    let c = ctx();
+    unsafe {
+        if pipeline != vk::Pipeline::null() {
+            c.device.destroy_pipeline(pipeline, None);
+        }
+        c.device.destroy_pipeline_layout(layout, None);
+        c.device.destroy_descriptor_set_layout(set_layout, None);
+    }
+}
+
+/// Builds `b` without the renderer lock (`TimedRenderer` taken for queue `q`
+/// only to look up and insert) and adds it to the renderer's tables, unless
+/// another queue's build of the same pipeline got there first. False when
+/// the build failed (reported).
+fn build_unlocked(q: usize, b: PendingBuild) -> bool {
+    match b {
+        PendingBuild::Compute { key, cs } => {
+            // A prefetch worker's build (waited for) or this thread's.
+            let parts = match super::prefetch::claim(key) {
+                Some(p) => Ok(Some(p)),
+                None => {
+                    let have = TimedRenderer::lock(q).as_ref().is_some_and(|r| r.cs_pipes.contains_key(&key));
+                    let made = if have { Ok(None) } else { build_compute_pipeline(&cs, false).map(Some) };
+                    super::prefetch::built(key);
+                    made
+                }
+            };
+            let mut g = TimedRenderer::lock(q);
+            let Some(r) = g.as_mut() else { return false };
+            match parts {
+                Ok(Some((pipeline, layout, set_layout))) => {
+                    if r.cs_pipes.contains_key(&key) {
+                        destroy_pipe(pipeline, layout, set_layout);
+                    } else {
+                        r.cs_pipes.insert(key, Pipe { pipeline, layout, set_layout });
+                    }
+                    true
+                }
+                Ok(None) => true,
+                Err(e) => {
+                    r.report(format!("compute pipeline for cs {:#x}: {e}", cs.addr));
+                    false
+                }
+            }
+        }
+        PendingBuild::Graphics { key, parts } => {
+            let t0 = std::time::Instant::now();
+            let made = Renderer::build_gfx_pipeline(&key, &parts);
+            let ms = t0.elapsed().as_millis();
+            let mut g = TimedRenderer::lock(q);
+            let Some(r) = g.as_mut() else { return false };
+            match made {
+                Ok(pipeline) => {
+                    if ms >= 100 {
+                        crate::info!("graphics pipeline for vs {:#x} ps {:#x} took {ms} ms to create (without the renderer lock)", parts.vs_addr, parts.ps_addr);
+                    }
+                    if r.gfx_pipes.contains_key(&key) {
+                        destroy_pipe(pipeline, parts.layout, parts.set_layout);
+                    } else {
+                        r.gfx_pipes.insert(key, Pipe { pipeline, layout: parts.layout, set_layout: parts.set_layout });
+                    }
+                    true
+                }
+                Err(e) => {
+                    destroy_pipe(vk::Pipeline::null(), parts.layout, parts.set_layout);
+                    r.report(format!("graphics pipeline for vs {:#x} ps {:#x}: {e}", parts.vs_addr, parts.ps_addr));
+                    false
+                }
+            }
+        }
+    }
+}
+
 /// A compute pipeline's objects (`build_compute_pipeline`).
 pub type PipeParts = (vk::Pipeline, vk::PipelineLayout, vk::DescriptorSetLayout);
 
@@ -1243,6 +1335,11 @@ pub struct Renderer {
     modules: FastMap<u64, vk::ShaderModule>,
     gfx_pipes: FastMap<GfxKey, Pipe>,
     cs_pipes: FastMap<u64, Pipe>,
+    /// A pipeline the command being recorded lacks: the command returned
+    /// without recording, its queue thread builds the pipeline without the
+    /// renderer lock and records the command again (`VkHooks`, tune
+    /// `pipe_unlocked`).
+    pending_build: Option<PendingBuild>,
     rendering: Option<Rendering>,
     barrier_needed: bool,
     /// Sparse bindings (`Ctx::sparse_sem` value) the next submission must
@@ -1566,6 +1663,7 @@ pub fn init() -> Result<(), String> {
             modules: FastMap::default(),
             gfx_pipes: FastMap::default(),
             cs_pipes: FastMap::default(),
+            pending_build: None,
             rendering: None,
             barrier_needed: false,
             sparse_wait: 0,
@@ -5478,6 +5576,14 @@ impl Renderer {
             tess: tess.as_ref().map(|t| (t.tf_param, t.min.to_bits(), t.max.to_bits())),
         };
         phase!(2);
+        if !self.gfx_pipes.contains_key(&key) && tess.is_none() && crate::tune::get(crate::tune::PIPE_UNLOCKED) != 0 {
+            // (Built by the hook without the renderer lock; then this draw
+            // again. Tessellated draws have dispatched their LS and HS
+            // stages by now: those build under the lock, below.)
+            let parts = self.gfx_pipeline_parts(&key, &vs, ps.as_ref())?;
+            self.pending_build = Some(PendingBuild::Graphics { key, parts });
+            return Ok(());
+        }
         if !self.gfx_pipes.contains_key(&key) {
             let t0 = std::time::Instant::now();
             let p = self.create_gfx_pipeline(&key, &vs, ps.as_ref())?;
@@ -6119,6 +6225,14 @@ impl Renderer {
     }
 
     fn create_gfx_pipeline(&mut self, key: &GfxKey, vs: &Prepared, ps: Option<&Prepared>) -> Result<Pipe, String> {
+        let parts = self.gfx_pipeline_parts(key, vs, ps)?;
+        let pipeline = Self::build_gfx_pipeline(key, &parts)?;
+        Ok(Pipe { pipeline, layout: parts.layout, set_layout: parts.set_layout })
+    }
+
+    /// The shader modules (from the renderer's cache) and layouts of graphics
+    /// pipeline `key` (`build_gfx_pipeline` creates the pipeline from them).
+    fn gfx_pipeline_parts(&mut self, key: &GfxKey, vs: &Prepared, ps: Option<&Prepared>) -> Result<GfxParts, String> {
         super::set_phase(super::phase::PIPELINE, vs.addr);
         let c = ctx();
         let vsm = self.module(key.vs, &vs.translated.out.spirv)?;
@@ -6134,25 +6248,33 @@ impl Renderer {
         let set_layout = self.set_layout(&stages_p)?;
         let layouts = [set_layout];
         let layout = unsafe { c.device.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().set_layouts(&layouts), None) }.map_err(|e| e.to_string())?;
-        let main = c"main";
-        let mut stages = Vec::new();
+        let mut stages = smallvec::SmallVec::new();
         if let Some((tf_param, min, max)) = key.tess {
             // Emulated tessellation: nothing per vertex, the HS's factors to
             // the tessellator, the domain shader as the evaluation stage.
             let null = self.tess_null_vs()?;
             let tcs = self.tess_control(tf_param, f32::from_bits(min), f32::from_bits(max))?;
-            stages.push(vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::VERTEX).module(null).name(main));
-            stages.push(vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::TESSELLATION_CONTROL).module(tcs).name(main));
-            stages.push(vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::TESSELLATION_EVALUATION).module(vsm).name(main));
+            stages.push((vk::ShaderStageFlags::VERTEX, null));
+            stages.push((vk::ShaderStageFlags::TESSELLATION_CONTROL, tcs));
+            stages.push((vk::ShaderStageFlags::TESSELLATION_EVALUATION, vsm));
         } else {
-            stages.push(vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::VERTEX).module(vsm).name(main));
+            stages.push((vk::ShaderStageFlags::VERTEX, vsm));
         }
         if let Some(g) = gsm {
-            stages.push(vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::GEOMETRY).module(g).name(main));
+            stages.push((vk::ShaderStageFlags::GEOMETRY, g));
         }
         if let Some(p) = psm {
-            stages.push(vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::FRAGMENT).module(p).name(main));
+            stages.push((vk::ShaderStageFlags::FRAGMENT, p));
         }
+        Ok(GfxParts { stages, layout, set_layout, vs_addr: vs.addr, ps_addr: ps.map_or(0, |p| p.addr) })
+    }
+
+    /// Creates graphics pipeline `key` from `parts` (no renderer state: runs
+    /// without the renderer lock, see `build_unlocked`).
+    fn build_gfx_pipeline(key: &GfxKey, parts: &GfxParts) -> Result<vk::Pipeline, String> {
+        let c = ctx();
+        let main = c"main";
+        let stages: smallvec::SmallVec<[vk::PipelineShaderStageCreateInfo; 5]> = parts.stages.iter().map(|&(s, m)| vk::PipelineShaderStageCreateInfo::default().stage(s).module(m).name(main)).collect();
         let vi = vk::PipelineVertexInputStateCreateInfo::default();
         let topo = match key.topology_class {
             0 => vk::PrimitiveTopology::POINT_LIST,
@@ -6232,14 +6354,14 @@ impl Renderer {
             .depth_stencil_state(&ds)
             .color_blend_state(&cb)
             .dynamic_state(&dy)
-            .layout(layout)
+            .layout(parts.layout)
             .push_next(&mut rinfo);
         let t0 = std::time::Instant::now();
         let pipeline = unsafe { c.device.create_graphics_pipelines(pipeline_cache(), &[gpci], None) }.map_err(|(_, e)| format!("vkCreateGraphicsPipelines: {e}"))?[0];
-        note_pipeline(t0, || format!("vs {:#x} ps {:#x}", vs.addr, ps.map_or(0, |p| p.addr)));
+        note_pipeline(t0, || format!("vs {:#x} ps {:#x}", parts.vs_addr, parts.ps_addr));
         pipeline_cache_dirty();
-        crate::debug!("created graphics pipeline vs {:#x} ps {:?} colors {:?} depth {:?} rect {}", vs.addr, ps.map(|p| p.addr), key.colors, key.depth, key.rect);
-        Ok(Pipe { pipeline, layout, set_layout })
+        crate::debug!("created graphics pipeline vs {:#x} ps {:#x} colors {:?} depth {:?} rect {}", parts.vs_addr, parts.ps_addr, key.colors, key.depth, key.rect);
+        Ok(pipeline)
     }
 
     // -------------------------------------------------------------------
@@ -6476,6 +6598,20 @@ impl Renderer {
             crate::info!("FRAME {} dispatch {groups} cs {:#x} res [{}] written {:?} sgpr data after user [{:x?}]", cp.name, cs.addr, res.join(", "), cs.written_buffers, &loads[..loads.len().min(48)]);
         }
         let key = cs.translated.key_hash ^ cs.addr;
+        if !self.cs_pipes.contains_key(&key) && crate::tune::get(crate::tune::PIPE_UNLOCKED) != 0 {
+            // A prefetch worker's finished build, or one by the hook without
+            // the renderer lock (waiting for a worker's build in progress
+            // there too); then this dispatch again.
+            match super::prefetch::take_done(key) {
+                Some((pipeline, layout, set_layout)) => {
+                    self.cs_pipes.insert(key, Pipe { pipeline, layout, set_layout });
+                }
+                None => {
+                    self.pending_build = Some(PendingBuild::Compute { key, cs: Box::new(cs) });
+                    return Ok(true);
+                }
+            }
+        }
         if !self.cs_pipes.contains_key(&key) {
             // (Built ahead by a prefetch worker, or here: see `prefetch`.)
             let (pipeline, layout, set_layout) = match super::prefetch::claim(key) {
@@ -8400,42 +8536,89 @@ impl std::ops::DerefMut for TimedRenderer {
     }
 }
 
+/// Pipelines one command may build without the renderer lock before it is
+/// skipped (each build is followed by recording the command again).
+const UNLOCKED_BUILDS: usize = 3;
+
 impl Hooks for VkHooks {
     fn draw(&mut self, cp: &CommandProcessor, kind: &'static str, count: u32, index_addr: u64) {
-        let mut g = TimedRenderer::lock(cp.queue);
-        let Some(r) = g.as_mut() else { return self.fallback.draw(cp, kind, count, index_addr) };
-        if let Err(e) = r.draw_inner(cp, kind, count, index_addr) {
-            r.skipped += 1;
-            r.report(format!("draw skipped: {e}"));
+        for _ in 0..=UNLOCKED_BUILDS {
+            let mut g = TimedRenderer::lock(cp.queue);
+            let Some(r) = g.as_mut() else { return self.fallback.draw(cp, kind, count, index_addr) };
+            let res = r.draw_inner(cp, kind, count, index_addr);
+            if let Some(b) = r.pending_build.take() {
+                drop(g);
+                if build_unlocked(cp.queue, b) {
+                    continue;
+                }
+                break;
+            }
+            if let Err(e) = res {
+                r.skipped += 1;
+                r.report(format!("draw skipped: {e}"));
+            }
+            r.maybe_submit();
+            return;
         }
-        r.maybe_submit();
+        if let Some(r) = TimedRenderer::lock(cp.queue).as_mut() {
+            r.skipped += 1;
+            r.report("draw skipped: its pipeline could not be built".to_string());
+        }
     }
     fn dispatch(&mut self, cp: &CommandProcessor, x: u32, y: u32, z: u32) {
-        let mut g = TimedRenderer::lock(cp.queue);
-        let Some(r) = g.as_mut() else { return self.fallback.dispatch(cp, x, y, z) };
-        if let Err(e) = r.dispatch_inner(cp, x, y, z, None) {
-            r.skipped += 1;
-            r.report(format!("dispatch skipped: {e}"));
+        for _ in 0..=UNLOCKED_BUILDS {
+            let mut g = TimedRenderer::lock(cp.queue);
+            let Some(r) = g.as_mut() else { return self.fallback.dispatch(cp, x, y, z) };
+            let res = r.dispatch_inner(cp, x, y, z, None);
+            if let Some(b) = r.pending_build.take() {
+                drop(g);
+                if build_unlocked(cp.queue, b) {
+                    continue;
+                }
+                break;
+            }
+            if let Err(e) = res {
+                r.skipped += 1;
+                r.report(format!("dispatch skipped: {e}"));
+            }
+            r.maybe_submit();
+            return;
         }
-        r.maybe_submit();
+        if let Some(r) = TimedRenderer::lock(cp.queue).as_mut() {
+            r.skipped += 1;
+            r.report("dispatch skipped: its pipeline could not be built".to_string());
+        }
     }
     fn dispatch_indirect(&mut self, cp: &CommandProcessor, addr: u64) -> bool {
         if crate::tune::get(crate::tune::GPU_INDIRECT) == 0 {
             return false;
         }
-        let mut g = TimedRenderer::lock(cp.queue);
-        let Some(r) = g.as_mut() else { return false };
-        let done = match r.dispatch_inner(cp, 0, 0, 0, Some(addr)) {
-            Ok(done) => done,
-            Err(e) => {
-                r.report(format!("indirect dispatch with GPU-read arguments failed (dispatched after waiting for them instead): {e}"));
-                false
+        for _ in 0..=UNLOCKED_BUILDS {
+            let mut g = TimedRenderer::lock(cp.queue);
+            let Some(r) = g.as_mut() else { return false };
+            let res = r.dispatch_inner(cp, 0, 0, 0, Some(addr));
+            if let Some(b) = r.pending_build.take() {
+                drop(g);
+                if build_unlocked(cp.queue, b) {
+                    continue;
+                }
+                // (The command processor waits for the arguments and
+                // dispatches directly instead.)
+                return false;
             }
-        };
-        if done {
-            r.maybe_submit();
+            let done = match res {
+                Ok(done) => done,
+                Err(e) => {
+                    r.report(format!("indirect dispatch with GPU-read arguments failed (dispatched after waiting for them instead): {e}"));
+                    false
+                }
+            };
+            if done {
+                r.maybe_submit();
+            }
+            return done;
         }
-        done
+        false
     }
     fn gds(&mut self, cp: &CommandProcessor, op: super::cp::GdsOp) {
         let mut g = RENDERER.lock();
