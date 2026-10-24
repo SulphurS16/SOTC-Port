@@ -1414,11 +1414,9 @@ pub fn prepare_tess(sr: &StageRegs, mut tess: TessSpec) -> Result<Prepared, Stri
                 if super::render::tess_ring_offset(v.base).is_some() {
                     continue;
                 }
-                let size = v.size().clamp(4, 64 << 20).next_multiple_of(256);
-                ring_bytes.0 += size;
-                if written_buffers.contains(&i) {
-                    ring_bytes.1 += size;
-                }
+                let (h, d) = super::render::binding_ring_bytes(v.base, v.size(), written_buffers.contains(&i), scatter.is_some_and(|(_, d)| d == i));
+                ring_bytes.0 += h;
+                ring_bytes.1 += d;
             }
         }
     }

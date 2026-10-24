@@ -687,6 +687,12 @@ impl WriteTracker {
         out
     }
 
+    /// Whether the OS saw a page of [addr, addr+len) written after stamp
+    /// `since`, without a query (as of the last harvest).
+    pub fn cpu_written_after(&self, addr: u64, len: u64, since: u64) -> bool {
+        self.cpu_pages_after(addr, addr + len, since)
+    }
+
     /// Whether the OS saw any page of [lo, hi) written after stamp `since`.
     fn cpu_pages_after(&self, lo: u64, hi: u64, since: u64) -> bool {
         let mut c = lo >> CHUNK_SHIFT;

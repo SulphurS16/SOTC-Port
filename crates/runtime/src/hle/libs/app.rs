@@ -161,26 +161,12 @@ sysv! {
                             None => crate::warn!("SOTC_LANGUAGE={v}: not a language key (english, spanish, french, portuguese, german, japanese, ...)"),
                         }
                     }
-                    // The variant whose archive the game files hold (the US
-                    // release English (US), European ones English (UK), ...);
-                    // a language they lack: the first they hold.
-                    let has = |code: &str| crate::hle::kernel::fs::host_path_existing(&format!("/app0/trico_{code}.psarc")).is_some();
-                    match l.variant(has) {
-                        Some((n, code)) => {
-                            crate::info!("system language: {} ({code}, code {n})", l.key());
-                            n
-                        }
-                        None => match Language::available(has).first() {
-                            Some(&(o, n, code)) => {
-                                crate::warn!("language {}: not in the game files; {} ({code}, code {n}) instead", l.key(), o.key());
-                                n
-                            }
-                            None => {
-                                crate::warn!("no language archive (trico_<code>.psarc) in the game files; system language {} (code {})", l.key(), l.system_code());
-                                l.system_code()
-                            }
-                        },
-                    }
+                    // (This title keeps every language in its pak archives,
+                    // no per-language archive to choose a variant by: the
+                    // setting's system language code.)
+                    let n = l.system_code();
+                    crate::info!("system language: {} (code {n})", l.key());
+                    n
                 })
             }
             2 => 0,    // DATE_FORMAT: YYYYMMDD

@@ -1038,7 +1038,21 @@ pub const EARLY_Z: usize = 169;
 /// reg_cache`; part of the translation key: switching it retranslates).
 pub const REG_CACHE: usize = 170;
 
-const TABLE: [(&str, &str, i64); 171] = [
+/// Draws' and dispatches' ring-space estimates follow the binding policy:
+/// read-only bindings the VRAM mirrors serve take none, written mirror
+/// bindings their write-back copy (`render::binding_ring_bytes`;
+/// `SOTC_RING_EST`, 1; 0 counts every binding whole).
+pub const RING_EST: usize = 171;
+
+/// Guest fibers run on stacks of their own, reserved like Windows fibers'
+/// (the title's size plus 1 MiB, committed as they grow) instead of the
+/// title's contexts: our HLE functions and the exception dispatch for page
+/// faults (lazy write-backs, watched blocks) run on the fiber's stack, and
+/// the title's 16 KiB job fibers overflowed (`SOTC_FIBER_STACKS`, 1; read
+/// at a fiber's first run; fiber.rs).
+pub const FIBER_STACKS: usize = 172;
+
+const TABLE: [(&str, &str, i64); 173] = [
     ("inbatch", "SOTC_INBATCH_WAITS", 1),
     ("batch_max", "SOTC_BATCH_MAX", 128),
     ("batch_idle", "SOTC_BATCH_IDLE", 64),
@@ -1210,6 +1224,8 @@ const TABLE: [(&str, &str, i64); 171] = [
     ("reconverge", "SOTC_RECONVERGE", 1),
     ("early_z", "SOTC_EARLY_Z", 1),
     ("reg_cache", "SOTC_REG_CACHE", 1),
+    ("ring_est", "SOTC_RING_EST", 1),
+    ("fiber_stacks", "SOTC_FIBER_STACKS", 1),
 ];
 const UNSET: i64 = i64::MIN;
 static VALUES: [AtomicI64; TABLE.len()] = [const { AtomicI64::new(UNSET) }; TABLE.len()];

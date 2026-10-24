@@ -2934,6 +2934,8 @@ pub struct Renderer {
     /// Draws/dispatches whose descriptors were rewritten in a new batch
     /// because the ring filled up during preparation.
     pub ring_retries: u64,
+    /// Texture uploads staged in a buffer of their own (`own_staging`).
+    pub own_staging: u64,
     /// Device-local scratch buffer for GPU-side image conversions (depth ->
     /// color copies), grown on demand; replaced buffers stay alive (they may
     /// still be referenced by submitted batches).
@@ -3468,7 +3470,11 @@ fn dring_segs_default(c: &super::vk::Ctx) -> usize {
     }
     let heaps = &c.mem_props.memory_heaps[..c.mem_props.memory_heap_count as usize];
     let local: u64 = heaps.iter().filter(|h| h.flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL)).map(|h| h.size).sum();
-    if local >= 8 << 30 { 2 * SLOTS } else { SLOTS }
+    // (12 GiB, not another port's 8: an 8 GB card's heaps sum to just over
+    // 8 GiB with the BAR heap, and SotC's textures, mirrors and the doubled
+    // ring then held 7.9 GB of a 7.4 GB budget in the Shrine, run
+    // 20261024-132944.)
+    if local >= 12 << 30 { 2 * SLOTS } else { SLOTS }
 }
 
 pub fn init() -> Result<(), String> {
@@ -4170,6 +4176,14 @@ fn depth_stencil_writes(regs: &Regs) -> bool {
     depth || stencil || regs.ctx(0xA000) & 3 != 0
 }
 
+/// SOTC_PERF: `reserve`'s submissions by the ring that was short (host,
+/// device): count, largest request, submissions of an empty batch.
+pub static RESERVE_WHY: [[std::sync::atomic::AtomicU64; 3]; 2] = [const { [const { std::sync::atomic::AtomicU64::new(0) }; 3] }; 2];
+
+/// SOTC_PERF: CPU-sourced texture hashes by reason (first validation, pages
+/// the CPU wrote, GPU writes registered over the texture): count, bytes.
+pub static HASH_WHY: [[std::sync::atomic::AtomicU64; 2]; 3] = [const { [const { std::sync::atomic::AtomicU64::new(0) }; 2] }; 3];
+
 /// Depth/stencil copies for sampling (`depth_shadow_view`) by (source base,
 /// source width, height, layers, sampled width, height, layers, stencil) ->
 /// count (SOTC_PERF report per second).
@@ -4547,6 +4561,7 @@ impl Renderer {
         bsub: [0; 11],
         bcnt: [0; 11],
         ring_retries: 0,
+        own_staging: 0,
         scratch: None,
         prepare_syncs: 0,
         scatters: 0,
@@ -6160,6 +6175,13 @@ impl Renderer {
         Ok(if map { (m, pages as u32, head) } else { (bits, words, head) })
     }
 
+    /// Whether this batch has registered the write-back of a written mirror
+    /// range [base, base+size) that a later write-back has not overtaken
+    /// (`mirror_write_back` reuses it).
+    fn mirror_write_back_registered(&self, base: u64, size: u64) -> bool {
+        wb_maybe(&self.cx, base, size) && self.cx.writebacks.iter().rev().find(|w| w.base < base + size && base < w.base + w.size).is_some_and(|w| w.mirror && w.base == base && w.size == size)
+    }
+
     /// `n` device-ring dwords that are zero when this batch's commands run:
     /// from the batch's pre-zeroed arena (`tune bits_arena`), else filled in
     /// the batch's prologue (or here, behind a barrier).
@@ -7112,6 +7134,20 @@ impl Renderer {
             if edge_only {
                 self.edge_skips += 1;
             } else if written || since.is_none() || verify {
+                if perf_on() {
+                    let why = match since {
+                        None => 0,
+                        Some(s) if mem!(self).writes.cpu_written_after(t.base, bytes, s) => 1,
+                        Some(_) => 2,
+                    };
+                    HASH_WHY[why][0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    HASH_WHY[why][1].fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
+                    static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+                    if why == 2 && N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 12 {
+                        let runs = mem!(self).writes.dirty_runs(t.base, t.base + bytes, since.unwrap_or(0));
+                        crate::info!("texture {:#x} {}x{} ({} bytes) hashed for GPU writes registered over it: {:x?}", t.base, t.width, t.height, bytes, &runs[..runs.len().min(4)]);
+                    }
+                }
                 h = resources::hash_guest(t.base, bytes);
                 self.hashed_bytes += bytes;
                 changed = since.is_none() || img!(self).images[&key].uploaded_hash != h;
@@ -8522,11 +8558,26 @@ impl Renderer {
         // 16-byte alignment, raised to 48.)
         let (bpp, block) = resources::element_bits(t.dfmt);
         let pad = if bpp == 96 { 32 } else { 0 };
-        let Some(off) = self.cx.ring.alloc(data.len() as u64 + pad) else {
-            return Err(format!("upload ring full: {:#x}-byte texture {:#x} {}x{}x{} (segment {:#x})", data.len(), t.base, t.width, t.height, layers, self.cx.ring.segment_size()));
+        // (Textures over half a ring segment are staged in a buffer of their
+        // own, freed after this batch - `own_staging`. In the ring, SotC's
+        // 85 MiB 1024x1024x64 BC3 array never fit the 76.8 MiB segments: its
+        // upload failed, was retried in a fresh batch and failed again ~9
+        // times a second, and the draws sampling it were left out; run
+        // 20261024-141854.)
+        let (src, off) = if own_staging(data.len() as u64 + pad, self.cx.ring.segment_size()) {
+            let (sb, sm, sp) = ctx().host_buffer(data.len() as u64, vk::BufferUsageFlags::TRANSFER_SRC).map_err(|e| format!("staging buffer for the {:#x}-byte texture {:#x}: {e}", data.len(), t.base))?;
+            unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), sp, data.len()) };
+            self.retired.push((self.open_seq, Retired::Buffer(sb, sm)));
+            self.own_staging += 1;
+            (sb, 0)
+        } else {
+            let Some(off) = self.cx.ring.alloc(data.len() as u64 + pad) else {
+                return Err(format!("upload ring full: {:#x}-byte texture {:#x} {}x{}x{} (segment {:#x})", data.len(), t.base, t.width, t.height, layers, self.cx.ring.segment_size()));
+            };
+            let off = if pad != 0 { off.next_multiple_of(48) } else { off };
+            self.cx.ring.write(off, &data);
+            (self.cx.ring.buffer, off)
         };
-        let off = if pad != 0 { off.next_multiple_of(48) } else { off };
-        self.cx.ring.write(off, &data);
         self.begin();
         self.end_rendering();
         if self.cx.barrier_needed {
@@ -8549,7 +8600,7 @@ impl Renderer {
             pos += lv.width as u64 * lv.height as u64 * (bpp / 8) as u64 * layers as u64;
         }
         unsafe {
-            REC.cmd_copy_buffer_to_image(self.cx.cmd, self.cx.ring.buffer, img!(self).images[&key].image, vk::ImageLayout::GENERAL, &regions);
+            REC.cmd_copy_buffer_to_image(self.cx.cmd, src, img!(self).images[&key].image, vk::ImageLayout::GENERAL, &regions);
         }
         // SOTC_DUMP_TEX_MATCH=<w>x<h>:<dfmt>:<nfmt>[;...]: every level of the
         // textures of that size and format as uploaded, block-compressed
@@ -9129,8 +9180,34 @@ impl Renderer {
     fn reserve(&mut self, host: u64, dev: u64) {
         let need_host = host + self.cx.ring.segment_size() / 8;
         let need_dev = dev + self.cx.dring.segment_size() / 8;
-        if self.cx.ring.remaining() < need_host || self.cx.dring.remaining() < need_dev {
+        // (A batch with nothing in its segments gains nothing by a submit.)
+        let empty = self.cx.ring.remaining() == self.cx.ring.segment_size() && self.cx.dring.remaining() == self.cx.dring.segment_size();
+        if !empty && (self.cx.ring.remaining() < need_host || self.cx.dring.remaining() < need_dev) {
             self.flushes[2] += 1;
+            if perf_on() {
+                let by_dev = self.cx.ring.remaining() >= need_host;
+                let r = &RESERVE_WHY[by_dev as usize];
+                r[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                r[1].fetch_max(if by_dev { dev } else { host }, std::sync::atomic::Ordering::Relaxed);
+                if self.cx.batch_cmds == 0 {
+                    r[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+                static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+                if N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 24 {
+                    crate::info!(
+                        "ring full: {} ring, request host {} KiB / device {} KiB, left host {} / device {} KiB of {} / {}, batch of {} commands, shader {:#x}",
+                        if by_dev { "device" } else { "host" },
+                        host >> 10,
+                        dev >> 10,
+                        self.cx.ring.remaining() >> 10,
+                        self.cx.dring.remaining() >> 10,
+                        self.cx.ring.segment_size() >> 10,
+                        self.cx.dring.segment_size() >> 10,
+                        self.cx.batch_cmds,
+                        self.cx.cur_shader
+                    );
+                }
+            }
             self.submit_batch(Vec::new());
         }
     }
@@ -9166,10 +9243,23 @@ impl Renderer {
                         }
                         let im = img!(self);
                         let epoch = mem!(self).epoch;
+                        let required = self.cx.required_epoch;
+                        let layers = if t.ty == desc::T_3D { t.depth } else { t.total_layers() }.max(1);
+                        let bytes = resources::texture_bytes(t, layers);
+                        let writes = &mem!(self).writes;
+                        // (Validated earlier and no GPU write registered over it
+                        // since: the lookup's first test passes, no upload. The
+                        // validation epoch advances with every command that
+                        // registers a write-back - ~7,000 a second in SotC - so
+                        // without this nearly every draw's estimate held all
+                        // its textures and cut the batch: ~2,700 "ring full"
+                        // submissions a second, run 20261024-134435.)
                         let ready = im.by_base.get(&t.base).is_some_and(|ks| {
                             ks.iter().any(|k| {
                                 let img = &im.images[k];
-                                (img.gpu_written && !img.guest_newer) || (!img.gpu_written && img.upload_batch == epoch)
+                                (img.gpu_written && !img.guest_newer)
+                                    || (!img.gpu_written && img.upload_batch == epoch)
+                                    || (!img.gpu_written && img.cpu_checked != u64::MAX && img.cpu_checked >= required && img.validated.is_some_and(|v| !writes.gpu_written_since(t.base, bytes, v)))
                             })
                         });
                         if ready {
@@ -9179,9 +9269,20 @@ impl Renderer {
                                 ready_bases.clear();
                             }
                             ready_bases.insert(t.base, cpu_epoch);
-                        } else {
-                            let layers = if t.ty == desc::T_3D { t.depth } else { t.total_layers() }.max(1);
-                            n += resources::texture_bytes(t, layers).min(64 << 20);
+                        } else if !own_staging(bytes, self.cx.ring.segment_size()) {
+                            n += bytes;
+                            if perf_on() && bytes >= 8 << 20 {
+                                static SEEN: Mutex<Option<FastSet<u64>>> = Mutex::new(None);
+                                if SEEN.lock().get_or_insert_with(FastSet::default).insert(t.base) {
+                                    let im = img!(self);
+                                    let here: Vec<String> = im
+                                        .by_base
+                                        .get(&t.base)
+                                        .map(|ks| ks.iter().map(|k| { let i = &im.images[k]; format!("{}x{}x{} {:?} gw {} newer {} checked {} validated {:?}", k.width, k.height, k.layers, k.format, i.gpu_written, i.guest_newer, i.cpu_checked, i.validated) }).collect())
+                                        .unwrap_or_default();
+                                    crate::info!("upload estimate counts texture {:#x} {}x{} dfmt {} ({} KiB; required epoch {}): images here [{}]", t.base, t.width, t.height, t.dfmt, bytes >> 10, required, here.join("; "));
+                                }
+                            }
                         }
                     }
                 }
@@ -9192,9 +9293,29 @@ impl Renderer {
 
     /// Ring bytes a draw/dispatch's buffer bindings need (host, device).
     fn binding_bytes(&self, stages: &[&Prepared]) -> (u64, u64) {
-        // (Without zero-copy no binding is in place: the prepared count.)
+        // (Without zero-copy no binding is in place: the prepared count, less
+        // the write-back copies of written mirror ranges this batch has
+        // registered already - `mirror_write_back` reuses them. Charged per
+        // command, SotC's dispatches writing a 64 MiB pool each cut their
+        // batch: ~1,400 batches a frame in the Shrine, run 20261024-140228.)
         if ctx().ext_host.is_none() && crate::tune::get(crate::tune::RING_BYTES_AHEAD) != 0 {
-            return stages.iter().fold((0, 0), |(h, d), p| (h + p.ring_bytes.0, d + p.ring_bytes.1));
+            let (mut h, mut d) = stages.iter().fold((0, 0), |(h, d), p| (h + p.ring_bytes.0, d + p.ring_bytes.1));
+            if crate::tune::get(crate::tune::RING_EST) != 0 && !self.cx.writebacks.is_empty() {
+                for p in stages {
+                    for &i in p.written_buffers.iter() {
+                        if let Some(ResolvedRes::Buffer(v)) = p.resources.get(i) {
+                            let scatter = p.scatter.is_some_and(|(_, d)| d == i);
+                            let extent = guest_extent(v.base, v.size().max(4));
+                            if self.mirror_write_back_registered(v.base, extent) {
+                                let (hh, dd) = binding_ring_bytes(v.base, v.size(), true, scatter);
+                                h = h.saturating_sub(hh);
+                                d = d.saturating_sub(dd);
+                            }
+                        }
+                    }
+                }
+            }
+            return (h, d);
         }
         let (mut host, mut dev) = (0u64, 0u64);
         for p in stages {
@@ -9207,11 +9328,9 @@ impl Renderer {
                         if self.in_place(p, i, v.base, v.size().max(4)) {
                             continue; // in place (or copied below if the import fails)
                         }
-                        let size = v.size().clamp(4, 64 << 20).next_multiple_of(256);
-                        host += size;
-                        if buffer_written(p, i) {
-                            dev += size;
-                        }
+                        let (h, d) = binding_ring_bytes(v.base, v.size(), buffer_written(p, i), p.scatter.is_some_and(|(_, d)| d == i));
+                        host += h;
+                        dev += d;
                     }
                 }
             }
@@ -14046,6 +14165,48 @@ fn to_viewable(f: vk::Format, raw: &[u8], w: u32, h: u32) -> (Option<Vec<u8>>, S
 
 fn buffer_written(p: &Prepared, i: usize) -> bool {
     p.translated.out.bindings.iter().any(|b| b.kind == BindingKind::Buffer(i)) && p.written_buffers.contains(&i)
+}
+
+/// Ring space a buffer binding of `size` bytes at `base` may take when it is
+/// bound (`write_descriptors`), for `reserve`: (host ring, device ring).
+/// Read-only bindings of at least `vcache_read_min_kib` come from VRAM
+/// mirrors and take none (a window that cannot be made falls back to the
+/// ring; a full ring then submits and retries); written ones the shader works
+/// on in a mirror take their write-back copy and page words; the rest their
+/// copy of the binding's bytes in its mapping, as `write_descriptors` makes
+/// it (written: its device-ring copy too). (Counting every binding whole -
+/// SotC's draws bind tens of MiB of world data - cut its batches after a
+/// draw or two: ~3,500 "ring full" submissions a second in the Shrine, each
+/// batch registering the same mirror write-backs again, run
+/// 20261024-132944. Counting an unbounded V# at its 64 MiB cap rather than
+/// the few KiB left in its mapping cut a batch at every dispatch of one
+/// compute shader, run 20261024-143049.)
+pub fn binding_ring_bytes(base: u64, size: u64, written: bool, scatter: bool) -> (u64, u64) {
+    if crate::tune::get(crate::tune::VCACHE) == 0 || ctx().ext_host.is_some() || crate::tune::get(crate::tune::RING_EST) == 0 {
+        let whole = size.clamp(4, 64 << 20).next_multiple_of(256);
+        return (whole, if written { whole } else { 0 });
+    }
+    let extent = guest_extent(base, size.max(4));
+    let whole = extent.clamp(4, 64 << 20).next_multiple_of(256);
+    if !written {
+        let read_min = (crate::tune::get(crate::tune::VCACHE_READ_MIN_KIB).max(0) as u64) << 10;
+        return if extent >= read_min { (0, 0) } else { (whole, 0) };
+    }
+    let write_min = ((crate::tune::get(crate::tune::VCACHE_WRITE_MIN_KIB).max(0) as u64) << 10).max(4);
+    if (write_min..=VCACHE_MAX).contains(&extent) && base % 16 == 0 && !scatter {
+        // (A word per page covers the bitmap as well as the word map.)
+        let words = ((base & 0xFFF) + extent).div_ceil(4096) * 4;
+        return (extent.next_multiple_of(256) + words.next_multiple_of(256), words.next_multiple_of(256));
+    }
+    (whole, whole)
+}
+
+/// Whether a texture upload of `bytes` is staged in a buffer of its own
+/// rather than the upload ring (`upload_texture`): over half a ring segment
+/// (`segment` bytes). The ring estimate leaves those out (`reserve` would
+/// cut a batch for them, and a fresh one could not take them either).
+fn own_staging(bytes: u64, segment: u64) -> bool {
+    bytes > segment / 2
 }
 
 /// Bytes of a `size`-byte binding at guest `base` that lie in its mapping:

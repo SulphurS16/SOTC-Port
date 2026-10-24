@@ -3,12 +3,22 @@
 //! A switch saves the callee-saved registers, MXCSR and the x87 control word on the
 //! current stack, records the stack pointer and the TEB stack bounds in the outgoing
 //! context, installs the incoming context's bounds (as Windows' own fibers do, so the
-//! OS exception dispatcher accepts frames on fiber stacks) and resumes it. A fiber
-//! that has never run starts in `sotc_fiber_start`, which calls its guest entry with
-//! (argOnInitialize, argOnRun); an entry must not return (fatal, as on hardware).
+//! OS exception dispatcher accepts frames on fiber stacks and grows them) and resumes
+//! it. A fiber that has never run starts in `sotc_fiber_start`, which calls its guest
+//! entry with (argOnInitialize, argOnRun); an entry must not return (fatal, as on
+//! hardware).
+//!
+//! Stacks: a fiber runs on a stack of its own (`tune fiber_stacks`, default), the
+//! title's context size committed plus slack, 1 MiB more reserved and committed as
+//! it grows, not on the title's context. Our HLE functions and the exception
+//! dispatch for the renderer's page faults (lazy write-backs, watched blocks) run on
+//! whatever stack the title is on; the title sizes its job fibers for its own code
+//! (16 KiB), and one overflowed (run 20261024-140538). The title reads its contexts'
+//! addresses and sizes only to name its fibers (sceFiberGetInfo: still its own).
 //!
 //! The SceFiber object (256 bytes, title-allocated) holds this module's state:
-//! signatures, state, entry, arguments, context range, name, saved context, flags.
+//! signatures, state, entry, arguments, context range, name, saved context, flags,
+//! the stack of its own.
 
 use crate::hle::{Registry, cstr};
 use crate::{reg, sysv};
@@ -32,13 +42,15 @@ const STATE_RUN: u32 = 1;
 const STATE_IDLE: u32 = 2;
 const STATE_TERMINATED: u32 = 3;
 
-/// Saved execution context: stack pointer and the TEB stack bounds.
+/// Saved execution context: stack pointer and the TEB stack bounds (base,
+/// committed limit, reservation start: what the kernel grows a stack by).
 #[repr(C)]
 #[derive(Default, Clone, Copy)]
 struct Ctx {
     rsp: u64,
     stack_base: u64,
     stack_limit: u64,
+    dealloc: u64,
 }
 
 #[repr(C)]
@@ -53,9 +65,18 @@ struct Fiber {
     ctx: Ctx,
     flags: u32,
     started: u32,
+    /// The stack of its own: reservation start and size (0: none).
+    host_base: u64,
+    host_size: u64,
     sig1: u32,
 }
 const _: () = assert!(std::mem::size_of::<Fiber>() <= 256);
+
+/// Reserved for a fiber's own stack beyond the title's context size.
+const HOST_EXTRA: u64 = 1 << 20;
+/// Committed beyond the title's context size at the start (the title's
+/// functions need not probe their frames: its size is committed whole).
+const HOST_SLACK: u64 = 64 << 10;
 
 /// Per-thread fiber state.
 #[derive(Default)]
@@ -144,10 +165,14 @@ std::arch::global_asm!(
     "mov [rdi+8], rax",
     "mov rax, gs:[16]",
     "mov [rdi+16], rax",
+    "mov rax, gs:[0x1478]", // TEB DeallocationStack
+    "mov [rdi+24], rax",
     "mov rax, [rsi+8]",
     "mov gs:[8], rax",
     "mov rax, [rsi+16]",
     "mov gs:[16], rax",
+    "mov rax, [rsi+24]",
+    "mov gs:[0x1478], rax",
     "mov rsp, [rsi]",
     "ldmxcsr [rsp]",
     "fldcw [rsp+4]",
@@ -206,6 +231,40 @@ unsafe fn valid(f: *const Fiber) -> Result<(), i32> {
     Ok(())
 }
 
+/// Reserves a stack for a fiber whose title context is `size` bytes: the
+/// size plus `HOST_SLACK` committed, a guard page below, `HOST_EXTRA` more
+/// reserved to grow into (the kernel grows it as it does thread stacks: the
+/// TEB's bounds follow the fiber). Returns (reservation start, size,
+/// committed bottom).
+unsafe fn host_stack(size: u64) -> Option<(u64, u64, u64)> {
+    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_GUARD, PAGE_READWRITE, VirtualAlloc, VirtualFree};
+    let commit = (size + HOST_SLACK + 0xfff) & !0xfff;
+    let total = (commit + HOST_EXTRA + 0xffff) & !0xffff;
+    unsafe {
+        let base = VirtualAlloc(std::ptr::null(), total as usize, MEM_RESERVE, PAGE_READWRITE) as u64;
+        if base == 0 {
+            return None;
+        }
+        let lo = base + total - commit;
+        if VirtualAlloc(lo as _, commit as usize, MEM_COMMIT, PAGE_READWRITE).is_null() || VirtualAlloc((lo - 0x1000) as _, 0x1000, MEM_COMMIT, PAGE_READWRITE | PAGE_GUARD).is_null() {
+            VirtualFree(base as _, 0, MEM_RELEASE);
+            return None;
+        }
+        Some((base, total, lo))
+    }
+}
+
+/// Releases a fiber's own stack (it must not be running).
+unsafe fn free_host_stack(f: *mut Fiber) {
+    unsafe {
+        if (*f).host_base != 0 {
+            windows_sys::Win32::System::Memory::VirtualFree((*f).host_base as _, 0, windows_sys::Win32::System::Memory::MEM_RELEASE);
+            (*f).host_base = 0;
+            (*f).host_size = 0;
+        }
+    }
+}
+
 /// Prepares the first switch into a fiber: an initial frame on its stack that
 /// `sotc_fiber_swap` "returns" from into `sotc_fiber_start`.
 unsafe fn prepare_start(f: *mut Fiber) -> Result<(), i32> {
@@ -214,9 +273,22 @@ unsafe fn prepare_start(f: *mut Fiber) -> Result<(), i32> {
             crate::error!("fiber '{}' has no context of its own: run-time contexts are not implemented", name_of(f));
             return Err(ERR_INVALID);
         }
-        let base = (*f).addr_context;
-        let top = (base + (*f).size_context) & !15;
-        *(base as *mut u64) = STACK_SIG;
+        let (top, limit, dealloc) = if crate::tune::get(crate::tune::FIBER_STACKS) != 0 {
+            free_host_stack(f);
+            let Some((base, size, lo)) = host_stack((*f).size_context) else {
+                crate::error!("fiber '{}': no stack of {:#x} bytes could be reserved", name_of(f), (*f).size_context + HOST_EXTRA);
+                return Err(ERR_INVALID);
+            };
+            static ONCE: std::sync::Once = std::sync::Once::new();
+            ONCE.call_once(|| crate::info!("fibers run on stacks of their own: the title's context size plus {} KiB committed, {} KiB more reserved (tune fiber_stacks)", HOST_SLACK >> 10, HOST_EXTRA >> 10));
+            (*f).host_base = base;
+            (*f).host_size = size;
+            (base + size, lo, base)
+        } else {
+            let base = (*f).addr_context;
+            *(base as *mut u64) = STACK_SIG;
+            ((base + (*f).size_context) & !15, base, base)
+        };
         let (mut mxcsr, mut fcw): (u32, u16) = (0, 0);
         std::arch::asm!("stmxcsr [{0}]", "fnstcw [{1}]", in(reg) &mut mxcsr, in(reg) &mut fcw);
         if (*f).flags & FLAG_SET_FPU_REGS != 0 {
@@ -230,16 +302,17 @@ unsafe fn prepare_start(f: *mut Fiber) -> Result<(), i32> {
             w(off, 0); // rbp, rbx, r12..r15
         }
         w(72, mxcsr as u64 | (fcw as u64) << 32);
-        (*f).ctx = Ctx { rsp: top - 72, stack_base: top, stack_limit: base };
+        (*f).ctx = Ctx { rsp: top - 72, stack_base: top, stack_limit: limit, dealloc };
         (*f).started = 1;
     }
     Ok(())
 }
 
-/// Verifies the stack-bottom signature of a fiber leaving the CPU.
+/// Verifies the stack-bottom signature of a fiber leaving the CPU (on the
+/// title's context; a stack of its own ends in reserved memory instead).
 unsafe fn check_overflow(f: *const Fiber) {
     unsafe {
-        if (*f).addr_context != 0 && *((*f).addr_context as *const u64) != STACK_SIG {
+        if (*f).host_base == 0 && (*f).addr_context != 0 && *((*f).addr_context as *const u64) != STACK_SIG {
             crate::error!("fiber '{}' overflowed its {:#x}-byte context", name_of(f), (*f).size_context);
             crate::fatal_exit(3, "fiber stack overflow");
         }
@@ -261,6 +334,8 @@ sysv! {
         if size_context != 0 && size_context < CONTEXT_MIN { return ERR_RANGE; }
         if size_context & 15 != 0 || (addr_context == 0) != (size_context == 0) { return ERR_INVALID; }
         if !opt.is_null() && *opt != OPT_SIG { return ERR_INVALID; }
+        // (Initialized again without a finalize: its stack goes.)
+        if valid(f).is_ok() && (*f).state != STATE_RUN { free_host_stack(f); }
         std::ptr::write_bytes(f as *mut u8, 0, std::mem::size_of::<Fiber>());
         (*f).sig0 = SIG0;
         (*f).sig1 = SIG1;
@@ -281,6 +356,7 @@ sysv! {
         if let Err(e) = valid(f) { return e; }
         let st = std::sync::atomic::AtomicU32::from_ptr(&mut (*f).state);
         if st.compare_exchange(STATE_IDLE, STATE_TERMINATED, std::sync::atomic::Ordering::AcqRel, std::sync::atomic::Ordering::Acquire).is_err() { return ERR_STATE; }
+        free_host_stack(f);
         0
     }
     /// Runs `f` from thread context until it returns to the thread.

@@ -668,11 +668,13 @@ unsafe fn control(s: &mut State, vh: u64, mut p: *const u8) -> i32 {
                     v.sampler.data = data;
                     let count = u32_at(20).min(256);
                     let mut blocks = u64_at(24) as *const u32;
-                    // (A list outside guest memory is refused, not read.)
-                    if !blocks.is_null() && !crate::mem::is_guest(blocks as u64, count as u64 * 32) {
+                    // (A list in memory that is not readable is refused, not
+                    // read. SotC builds its lists on the sound thread's stack:
+                    // host memory, not guest memory.)
+                    if !blocks.is_null() && !crate::mem::readable(blocks as u64, count as u64 * 32) {
                         static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
                         if N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 4 {
-                            crate::warn!("NGS2: waveform blocks at {blocks:?} outside guest memory");
+                            crate::warn!("NGS2: waveform blocks at {blocks:?} are not readable");
                         }
                         blocks = std::ptr::null();
                     }
@@ -692,6 +694,11 @@ unsafe fn control(s: &mut State, vh: u64, mut p: *const u8) -> i32 {
                         };
                         if trace_voices() {
                             crate::info!("NGS2 voice {:#x}: add block {i}/{count} (flags {:#x}): {:#x}+{:#x} bytes, {} samples (skip {}, repeats {:#x}), user {:#x}, type {:#x} {} ch, queued {}, voice flags {:#x}", vh, u32_at(16), blk.addr, blk.size, blk.samples, blk.skip, blk.repeats, blk.user_data, v.sampler.wf_type, v.sampler.channels, v.sampler.blocks.len(), v.flags);
+                        } else if blk.samples == 0 {
+                            static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+                            if N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 2 {
+                                crate::info!("NGS2 voice {:#x}: block of {:#x} bytes with numSamples 0 (type {:#x}, {} ch): played to its end", vh, blk.size, v.sampler.wf_type, v.sampler.channels);
+                            }
                         }
                         v.sampler.blocks.push_back(blk);
                     }
@@ -1001,7 +1008,7 @@ fn run_user_fx(v: &mut Voice, input: &mut [[f32; MAX_CH]], rate: u32) {
 fn take_block(sm: &mut Sampler, b: &Block) {
     // (A new allocation each time: a voice's copy does not keep the
     // capacity of the largest block it ever played.)
-    sm.copy = if b.addr != 0 && b.size > 0 && crate::mem::is_guest(b.addr, b.size as u64) {
+    sm.copy = if b.addr != 0 && b.size > 0 && (crate::mem::is_guest(b.addr, b.size as u64) || crate::mem::readable(b.addr, b.size as u64)) {
         unsafe { std::slice::from_raw_parts(b.addr as *const u8, b.size as usize) }.to_vec()
     } else {
         Vec::new()
@@ -1025,7 +1032,10 @@ fn decode_more(sm: &mut Sampler) -> bool {
         }
         let ch = sm.channels as usize;
         let mut produced = false;
-        if sm.sample_pos < b.samples + b.skip && sm.byte_pos < b.size && b.addr != 0 {
+        // (numSamples 0: the block plays until its bytes end - SotC's ATRAC9
+        // streams and effects pass 0.)
+        let end = if b.samples == 0 { u32::MAX } else { b.skip.saturating_add(b.samples) };
+        if sm.sample_pos < end && sm.byte_pos < b.size && b.addr != 0 {
             match sm.wf_type {
                 WF_ATRAC9 if sm.dec.is_some() => {
                     let d = sm.dec.as_mut().unwrap();
@@ -1057,7 +1067,7 @@ fn decode_more(sm: &mut Sampler) -> bool {
                         for f in 0..fs {
                             let s = sm.sample_pos;
                             sm.sample_pos += 1;
-                            if s < b.skip || s >= b.skip + b.samples {
+                            if s < b.skip || s >= end {
                                 continue;
                             }
                             let mut fr = [0f32; MAX_CH];
@@ -1079,7 +1089,7 @@ fn decode_more(sm: &mut Sampler) -> bool {
                         for f in 0..frames_left {
                             let s = sm.sample_pos;
                             sm.sample_pos += 1;
-                            if s < b.skip || s >= b.skip + b.samples {
+                            if s < b.skip || s >= end {
                                 continue;
                             }
                             let mut fr = [0f32; MAX_CH];
@@ -1121,7 +1131,7 @@ fn decode_more(sm: &mut Sampler) -> bool {
                             for o in out {
                                 let s = sm.sample_pos;
                                 sm.sample_pos += 1;
-                                if s < b.skip || s >= b.skip + b.samples {
+                                if s < b.skip || s >= end {
                                     continue;
                                 }
                                 sm.pcm.push_back(o);
@@ -1140,12 +1150,13 @@ fn decode_more(sm: &mut Sampler) -> bool {
                     for _ in 0..b.samples.min(4096) {
                         sm.pcm.push_back([0.0; MAX_CH]);
                     }
-                    sm.sample_pos = b.skip + b.samples;
-                    produced = true;
+                    sm.sample_pos = b.skip.saturating_add(b.samples);
+                    sm.byte_pos = b.size;
+                    produced = b.samples != 0;
                 }
             }
         }
-        let block_done = sm.sample_pos >= b.skip + b.samples || sm.byte_pos >= b.size || b.addr == 0;
+        let block_done = sm.sample_pos >= end || sm.byte_pos >= b.size || b.addr == 0;
         if block_done {
             if sm.repeats_left > 0 {
                 if sm.repeats_left != u32::MAX {
