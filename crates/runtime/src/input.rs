@@ -187,6 +187,31 @@ pub fn press_now(names: &str, hold: u64) -> Result<(), String> {
     Ok(())
 }
 
+/// Ends the scheduled presses of `names` (joined with '+'; buttons and stick
+/// directions) now: long holds such as a grip can be let go mid-session.
+/// Returns how many scheduled presses lost something.
+pub fn release(names: &str) -> Result<usize, String> {
+    let gone = parse_script(&format!("0:{names}:1"))?.remove(0);
+    let strip = |s: &mut Step| {
+        let before = (s.buttons, s.sticks.len());
+        s.buttons &= !gone.buttons;
+        s.sticks.retain(|st| !gone.sticks.contains(st));
+        before != (s.buttons, s.sticks.len())
+    };
+    let mut n = 0;
+    let mut live = LIVE.lock();
+    for s in live.iter_mut() {
+        n += strip(s) as usize;
+    }
+    live.retain(|s| s.buttons != 0 || !s.sticks.is_empty());
+    let mut live_ms = LIVE_MS.lock();
+    for (_, _, s) in live_ms.iter_mut() {
+        n += strip(s) as usize;
+    }
+    live_ms.retain(|(_, _, s)| s.buttons != 0 || !s.sticks.is_empty());
+    Ok(n)
+}
+
 fn scripted(st: &mut PadState, flip: u64) {
     for step in LIVE.lock().iter() {
         if flip >= step.flip && flip < step.flip + step.hold {
@@ -350,5 +375,16 @@ mod tests {
         assert_eq!(s[1].hold, 3);
         assert!(parse_script("700:jump").is_err());
         assert!(parse_script("x:cross").is_err());
+    }
+
+    #[test]
+    fn release_ends_scheduled_presses() {
+        press_now("r2", 30000).unwrap();
+        press_now("square+ls_up", 50).unwrap();
+        assert_eq!(release("r2+ls_up").unwrap(), 2);
+        let live = LIVE.lock();
+        assert_eq!(live.len(), 1);
+        assert_eq!(live[0].buttons, BTN_SQUARE);
+        assert!(live[0].sticks.is_empty());
     }
 }

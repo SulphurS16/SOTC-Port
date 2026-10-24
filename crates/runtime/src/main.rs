@@ -256,6 +256,10 @@ fn poll_control(path: &Path, offset: &mut u64) {
                 let hold = parts.next().and_then(|h| h.parse().ok()).unwrap_or(6);
                 input::press_now(names, hold)
             }
+            "release" => {
+                // `release <names>`: end scheduled presses of those buttons now.
+                input::release(parts.next().unwrap_or("")).map(|n| info!("release: {n} scheduled presses ended"))
+            }
             "mouse" => {
                 // `mouse <dx> <dy>`: mouse-look counts as if the mouse had moved.
                 let dx = parts.next().and_then(|v| v.parse().ok()).unwrap_or(0);
