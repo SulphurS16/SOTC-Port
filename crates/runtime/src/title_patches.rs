@@ -48,15 +48,47 @@ pub fn mouse_camera_installed() -> bool {
     MOUSE_CAMERA.load(Ordering::Relaxed)
 }
 
+/// Mouse look from the input layer (`input::mouse_motion`): a camera turn in
+/// radians, the input layer's convention (negative yaw turns right,
+/// positive pitch looks up), for the integrator's next update (yaw grows to
+/// the right, pitch downwards). False without the camera patch (the input
+/// layer then moves the right stick).
+pub fn add_camera_turn(yaw: f32, pitch: f32) -> bool {
+    if !mouse_camera_installed() {
+        return false;
+    }
+    crate::mouse::add_turn(-yaw, -pitch);
+    true
+}
+
+/// Whether mouse look goes into the game camera (`add_camera_turn`).
+pub fn camera_hooked() -> bool {
+    mouse_camera_installed()
+}
+
+/// Whether the title shows a menu (keyboard/mouse menu mapping). Not known
+/// for this title yet: None, played as gameplay.
+pub fn in_menu() -> Option<bool> {
+    None
+}
+
+/// The 60 fps frame cap's time step (1/60 s instead of the title's own):
+/// no such patch for this title, the title's rate stays (false).
+pub fn set_step_60(_on: bool) -> bool {
+    false
+}
+
+/// Per displayed flip (another port's camera log): nothing for this title.
+pub fn camlog_tick(_flip: u64) {}
+
 pub fn apply(p: &mut Patcher, name: &str) {
     if name != "Shadow_Shipping" || !crate::mouse::camera_patch_enabled() {
         return;
     }
-    let (deg, invert) = crate::mouse::init();
     match p.detour(INTEGRATOR.0, INTEGRATOR.1, mouse_camera_code) {
         Ok(t) => {
             MOUSE_CAMERA.store(true, Ordering::Relaxed);
-            crate::info!("mouse look: camera yaw/pitch integrator +{:#x} detoured to {t:#x} ({deg} degrees per count{})", INTEGRATOR.0, if invert { ", inverted Y" } else { "" });
+            crate::info!("mouse look: camera yaw/pitch integrator +{:#x} detoured to {t:#x} (sensitivity and inversion: input.txt)", INTEGRATOR.0);
         }
         Err(e) => crate::warn!("mouse look: camera patch not applied: {e}"),
     }
@@ -111,6 +143,7 @@ mod tests {
         use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_EXECUTE_READWRITE, VirtualAlloc, VirtualFree};
         let _g = crate::mouse::TEST_LOCK.lock();
         let s = &crate::mouse::SLOTS;
+        let scales = (s.yaw_scale.load(Ordering::Relaxed), s.pitch_scale.load(Ordering::Relaxed));
         s.yaw_scale.store(0.5f32.to_bits(), Ordering::Relaxed);
         s.pitch_scale.store((-0.25f32).to_bits(), Ordering::Relaxed);
         // Executable page: the prefix, then return the stick x argument.
@@ -133,6 +166,8 @@ mod tests {
         assert_eq!(f(integ.as_mut_ptr(), 0.75, -1.0), 0.0);
         assert_eq!((integ[YAW as usize / 4], integ[PITCH as usize / 4]), (4.0, 1.0));
         s.fake_stick.store(0, Ordering::Relaxed);
+        s.yaw_scale.store(scales.0, Ordering::Relaxed);
+        s.pitch_scale.store(scales.1, Ordering::Relaxed);
         unsafe { VirtualFree(mem as *mut core::ffi::c_void, 0, MEM_RELEASE) };
     }
 }

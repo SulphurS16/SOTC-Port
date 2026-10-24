@@ -14,7 +14,8 @@
 //! runs that lost the device on 2026-10-12 sampled GPU threads in the intro).
 //! Spikes: the last seconds of samples are kept; `spike(t0, t1, label)`
 //! (the GPU thread calls it for submissions over SOTC_SAMPLE_SPIKE_MS, default
-//! 25) logs the functions sampled in that window alone.
+//! 25) logs the functions sampled in that window alone, and the stacks of all
+//! spike windows so far go to `spikes-<thread>.txt` (for `tools/profile.py`).
 //! The PDB only has public symbols (the build's debug information is DWARF):
 //! code in other functions is named after the public symbol before it. Exact
 //! names, inlined frames and lines: every distinct stack with its sample
@@ -37,8 +38,10 @@ const STACK_SPAN: u64 = 8 << 20;
 #[repr(C, align(16))]
 struct AlignedContext(CONTEXT);
 
-/// Pending spike reports: window and label.
-static SPIKES: parking_lot::Mutex<Vec<(std::time::Instant, std::time::Instant, String)>> = parking_lot::Mutex::new(Vec::new());
+/// Recent spike windows: number, window and label. Every sampled thread
+/// reports each one (its own samples in the window) once it has ended.
+static SPIKES: parking_lot::Mutex<Vec<(u64, std::time::Instant, std::time::Instant, String)>> = parking_lot::Mutex::new(Vec::new());
+static SPIKE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// Samples kept for spike reports (~4 s at one per millisecond).
 const KEEP: usize = 4096;
 
@@ -59,9 +62,11 @@ pub fn spike_threshold() -> std::time::Duration {
 pub fn spike(t0: std::time::Instant, t1: std::time::Instant, label: String) {
     if active() {
         let mut g = SPIKES.lock();
-        if g.len() < 64 {
-            g.push((t0, t1, label));
+        // (The oldest go: every thread's loop has reported them by then.)
+        if g.len() >= 64 {
+            g.remove(0);
         }
+        g.push((SPIKE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1, t0, t1, label));
     }
 }
 
@@ -113,6 +118,8 @@ fn run(h: HANDLE, name: String) {
     let mut names: HashMap<u64, String> = HashMap::new();
     let mut sym_ready = false;
     let mut recent: std::collections::VecDeque<(std::time::Instant, Vec<u64>)> = std::collections::VecDeque::with_capacity(KEEP);
+    // (The last spike window this thread reported.)
+    let mut spikes_seen = SPIKE_SEQ.load(std::sync::atomic::Ordering::Relaxed);
     // Distinct stacks of the whole run and their sample counts.
     let mut stacks: HashMap<Vec<u64>, u64> = HashMap::new();
     let init_sym = || {
@@ -178,11 +185,20 @@ fn run(h: HANDLE, name: String) {
         }
         recent.push_back((std::time::Instant::now(), frames[..k].to_vec()));
         let ready: Vec<(std::time::Instant, std::time::Instant, String)> = {
-            let mut g = SPIKES.lock();
+            let g = SPIKES.lock();
             let now = std::time::Instant::now();
-            let (done, wait): (Vec<_>, Vec<_>) = g.drain(..).partition(|s| s.1 + std::time::Duration::from_millis(5) <= now);
-            *g = wait;
-            done
+            // (In order: a later one is reported only after the earlier
+            // ones have ended.)
+            let mut out = Vec::new();
+            let seen = spikes_seen;
+            for s in g.iter().filter(|s| s.0 > seen) {
+                if s.2 + std::time::Duration::from_millis(5) > now {
+                    break;
+                }
+                spikes_seen = s.0;
+                out.push((s.1, s.2, s.3.clone()));
+            }
+            out
         };
         for (t0, t1, label) in ready {
             if !sym_ready {
@@ -252,6 +268,11 @@ fn run(h: HANDLE, name: String) {
 /// the modules the stacks touch, then `<count> <frame>...` per distinct
 /// stack (absolute addresses, leaf first; callers are return addresses).
 fn write_stacks(thread: &str, stacks: &HashMap<Vec<u64>, u64>) {
+    write_stacks_as("samples", thread, stacks);
+}
+
+/// `write_stacks` into `<prefix>-<thread>.txt`.
+fn write_stacks_as(prefix: &str, thread: &str, stacks: &HashMap<Vec<u64>, u64>) {
     use windows_sys::Win32::System::LibraryLoader::{GetModuleFileNameW, GetModuleHandleExW, GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT};
     let Some(dir) = crate::run_dir() else { return };
     let mut modules: std::collections::BTreeMap<u64, (u64, String)> = std::collections::BTreeMap::new();
@@ -287,7 +308,7 @@ fn write_stacks(thread: &str, stacks: &HashMap<Vec<u64>, u64>) {
         out.push('\n');
     }
     let name: String = thread.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else { '_' }).collect();
-    let _ = std::fs::write(dir.join(format!("samples-{name}.txt")), out);
+    let _ = std::fs::write(dir.join(format!("{prefix}-{name}.txt")), out);
 }
 
 /// The functions sampled in [t0, t1]: self time, inclusive time (sotc
@@ -298,6 +319,16 @@ fn report_spike(thread: &str, t0: std::time::Instant, t1: std::time::Instant, la
     if n == 0 {
         crate::info!("sampler '{thread}' spike {label}: {:.1} ms, no samples kept", (t1 - t0).as_secs_f64() * 1000.0);
         return;
+    }
+    // (Every spike's stacks so far, for `tools/profile.py spikes-<thread>.txt`.)
+    {
+        static ALL: parking_lot::Mutex<Option<HashMap<String, HashMap<Vec<u64>, u64>>>> = parking_lot::Mutex::new(None);
+        let mut g = ALL.lock();
+        let m = g.get_or_insert_with(HashMap::new).entry(thread.to_string()).or_default();
+        for frames in &window {
+            *m.entry((*frames).clone()).or_default() += 1;
+        }
+        write_stacks_as("spikes", thread, m);
     }
     let mut leaf: HashMap<String, u64> = HashMap::new();
     let mut incl: HashMap<String, u64> = HashMap::new();

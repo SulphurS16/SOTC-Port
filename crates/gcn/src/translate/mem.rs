@@ -136,7 +136,9 @@ pub fn stage_inputs(tr: &mut T) -> R<()> {
             tr.lane_id = Some(e(tr.b.bitwise_and(tr.t.u32, None, idx, k63))?);
             let lds_dwords = ((tr.spec.cs_rsrc2 >> 15) & 0x1FF) * 128;
             if lds_dwords > 0 {
-                let n = lds_dwords.min(12288);
+                // (The device's limit, less the workgroup vote's 3 dwords.)
+                let max = super::LDS_MAX_BYTES.load(std::sync::atomic::Ordering::Relaxed);
+                let n = lds_dwords.min(max.saturating_sub(if tr.wave_sync { 12 } else { 0 }) / 4);
                 if n < lds_dwords {
                     tr.warn(format!("LDS of {} dwords clamped to {n}", lds_dwords));
                 }
@@ -687,7 +689,11 @@ pub fn buffer(tr: &mut T, ins: &Inst) -> R<()> {
     if is_format_load {
         let n = (op & 3) + 1;
         let v = load_formatted(tr, var, addr, dfmt, nfmt)?;
-        let v = apply_dst_sel(tr, v, dst_sel, float_class(nfmt));
+        // Typed (MTBUF) loads do not apply the V#'s channel selects: the
+        // title's compiler reads 2- and 3-component float tables embedded in
+        // its shaders through V#s it builds with selects X,0,0,0 (Trico's
+        // horn glow colors, particle corner offsets).
+        let v = if mtbuf { v } else { apply_dst_sel(tr, v, dst_sel, float_class(nfmt)) };
         for k in 0..n as usize {
             tr.set_vreg(vd + k as u32, v[k])?;
         }
@@ -717,22 +723,20 @@ pub fn buffer(tr: &mut T, ins: &Inst) -> R<()> {
         48..=61 => Some(4),
         _ => None,
     };
-    if let Some(nb) = written_bytes {
-        // (Up to a dword: one page. Bindings with page bitmaps start 16-byte
-        // aligned, and these stores stay within the dword holding `addr`.)
-        let last = if nb <= 4 {
-            addr
-        } else {
+    // (Marked in the store's own branch of the active lanes.)
+    let mark = match written_bytes {
+        // (Up to a dword: these stores and atomics address the dword at
+        // addr / 4, whose bytes share the first byte's page.)
+        Some(nb) if nb <= 4 => Some((r, addr, None)),
+        Some(nb) => {
             let k = tr.u(nb - 1);
-            e(tr.b.i_add(u, None, addr, k))?
-        };
-        // (Atomics -- counters, usually apart from the data the stores
-        // write -- are marked where they are.)
-        mark_dirty(tr, r, addr, last, (48..=61).contains(&op))?;
-    }
+            Some((r, addr, Some(e(tr.b.i_add(u, None, addr, k))?)))
+        }
+        None => None,
+    };
     if is_format_store {
         let n = (op & 3) + 1;
-        return store_formatted(tr, var, addr, vd, n as u32, dfmt, nfmt);
+        return store_formatted(tr, var, addr, vd, n as u32, dfmt, nfmt, mark);
     }
     let two = tr.u(2);
     match op {
@@ -778,6 +782,9 @@ pub fn buffer(tr: &mut T, ins: &Inst) -> R<()> {
             tr.b.selection_merge(merge, spirv::SelectionControl::NONE).map_err(|x| format!("{x:?}"))?;
             tr.b.branch_conditional(act, body, merge, []).map_err(|x| format!("{x:?}"))?;
             e(tr.b.begin_block(Some(body)))?;
+            if let Some((r, a, l)) = mark {
+                mark_dirty(tr, r, a, l)?;
+            }
             if n > 0 {
                 for k in 0..n {
                     let kk = tr.u(k);
@@ -822,6 +829,9 @@ pub fn buffer(tr: &mut T, ins: &Inst) -> R<()> {
             tr.b.selection_merge(merge, spirv::SelectionControl::NONE).map_err(|x| format!("{x:?}"))?;
             tr.b.branch_conditional(act, body, merge, []).map_err(|x| format!("{x:?}"))?;
             e(tr.b.begin_block(Some(body)))?;
+            if let Some((r, a, l)) = mark {
+                mark_dirty(tr, r, a, l)?;
+            }
             let old = match op {
                 48 => e(tr.b.atomic_exchange(u, None, p, scope, sem, v))?,
                 49 => {
@@ -853,36 +863,121 @@ pub fn buffer(tr: &mut T, ins: &Inst) -> R<()> {
 }
 
 /// Sets the `DirtyBits` bit of the pages of written buffer `r` holding byte
-/// offsets `first` and `last` (one store; at most two pages; `last` is
-/// `first` itself for stores within one page) for the active lanes. When a
-/// subgroup's lanes all hit one bitmap dword, one lane sets their bits
-/// together (stores of a wave usually share pages). `at_once`: marked here
-/// in every mode (`Spec::dirty_mode` 2 and 3 note other stores' pages).
-fn mark_dirty(tr: &mut T, r: usize, first: Word, last: Word, at_once: bool) -> R<()> {
+/// offsets `first` and `last` (one store; at most two pages; no `last`: the
+/// store stays in the first byte's page), in the store's own branch of the
+/// active lanes. When a subgroup's lanes all hit one bitmap dword, one lane
+/// sets their bits together (stores of a wave usually share pages) - or as
+/// `Spec::page_marks` says (3: the pages' words of a word map instead).
+fn mark_dirty(tr: &mut T, r: usize, first: Word, last: Option<Word>) -> R<()> {
+    let probe = super::PROBE_MARKS.with(|s| s.get());
+    if probe == 1 {
+        return Ok(());
+    }
     let Some((_, bits)) = tr.dirty else { return Ok(()) };
     let Some(&(base, head, limit)) = tr.dirty_res.get(&r) else { return Ok(()) };
-    if let Some(&w) = tr.dirty_win.get(&r).filter(|_| !at_once) {
-        return note_dirty(tr, head, w, first, last);
-    }
-    if let Some(&last_var) = tr.dirty_last.get(&r) {
-        return mark_dirty_last(tr, bits, (base, head, limit), last_var, first, last);
-    }
     let u = tr.t.u32;
+    if probe == 3 || (probe == 0 && tr.spec.page_marks == 3) {
+        // A word per page, set by a plain store (`Spec::page_marks` 3): no
+        // atomic and no branch of its own - every writer stores the same
+        // value. The binding's `DirtyInfo` names the word map (the limit is
+        // its last page).
+        let (k12, z, one) = (tr.u(12), tr.u(0), tr.u(1));
+        for at in std::iter::once(first).chain(last) {
+            let a = e(tr.b.i_add(u, None, at, head))?;
+            let page = e(tr.b.shift_right_logical(u, None, a, k12))?;
+            let page = tr.glsl2(u, GLOp::UMin, page, limit)?;
+            let idx = e(tr.b.i_add(u, None, page, base))?;
+            let p = e(tr.b.access_chain(tr.t.sb_u32, None, bits, [z, idx]))?;
+            tr.b.store(p, one, None, []).map_err(|x| format!("{x:?}"))?;
+        }
+        return Ok(());
+    }
     let bt = tr.t.bool_;
     let sg = tr.u(spirv::Scope::Subgroup as u32);
     let dev = tr.u(spirv::Scope::Device as u32);
     let sem = tr.u(0);
+    if probe == 2 || (probe == 0 && tr.spec.page_marks == 2) {
+        // One plain atomic per page and active lane.
+        for at in std::iter::once(first).chain(last) {
+            let (k12, k5, k31, one) = (tr.u(12), tr.u(5), tr.u(31), tr.u(1));
+            let a = e(tr.b.i_add(u, None, at, head))?;
+            let page = e(tr.b.shift_right_logical(u, None, a, k12))?;
+            let word = e(tr.b.shift_right_logical(u, None, page, k5))?;
+            let word = tr.glsl2(u, GLOp::UMin, word, limit)?;
+            let word = e(tr.b.i_add(u, None, word, base))?;
+            let bit_i = e(tr.b.bitwise_and(u, None, page, k31))?;
+            let bit = e(tr.b.shift_left_logical(u, None, one, bit_i))?;
+            let z = tr.u(0);
+            let p = e(tr.b.access_chain(tr.t.sb_u32, None, bits, [z, word]))?;
+            e(tr.b.atomic_or(u, None, p, dev, sem, bit))?;
+        }
+        return Ok(());
+    }
+    // Kept per invocation (`page_marks` 1): the bits of one bitmap word,
+    // set in place while the stores stay in it; the word's bits go into the
+    // bitmap when a store moves on to another word, the rest at
+    // `flush_dirty` - no subgroup operation per store.
+    if let Some(&(pw_v, pb_v)) = tr.dirty_pend.get(&r) {
+        let (k12, k5, k31, one, z) = (tr.u(12), tr.u(5), tr.u(31), tr.u(1), tr.u(0));
+        let word_bit = |tr: &mut T, at: Word| -> R<(Word, Word)> {
+            let a = e(tr.b.i_add(u, None, at, head))?;
+            let page = e(tr.b.shift_right_logical(u, None, a, k12))?;
+            let word = e(tr.b.shift_right_logical(u, None, page, k5))?;
+            let word = tr.glsl2(u, GLOp::UMin, word, limit)?;
+            let word = e(tr.b.i_add(u, None, word, base))?;
+            let bit_i = e(tr.b.bitwise_and(u, None, page, k31))?;
+            Ok((word, e(tr.b.shift_left_logical(u, None, one, bit_i))?))
+        };
+        let (word, bit_f) = word_bit(tr, first)?;
+        // (The last byte's page: in the same word for nearly every store.)
+        let two = match last {
+            Some(last) => {
+                let (word_l, bit_l) = word_bit(tr, last)?;
+                let one_word = e(tr.b.i_equal(bt, None, word, word_l))?;
+                let bit_l1 = e(tr.b.select(u, None, one_word, bit_l, z))?;
+                Some((one_word, word_l, bit_l, e(tr.b.bitwise_or(u, None, bit_f, bit_l1))?))
+            }
+            None => None,
+        };
+        let bit = two.map_or(bit_f, |t| t.3);
+        let pw = e(tr.b.load(u, None, pw_v, None, []))?;
+        let pb = e(tr.b.load(u, None, pb_v, None, []))?;
+        let same = e(tr.b.i_equal(bt, None, word, pw))?;
+        let has = e(tr.b.i_not_equal(bt, None, pb, z))?;
+        let moved = e(tr.b.logical_not(bt, None, same))?;
+        let flush = e(tr.b.logical_and(bt, None, moved, has))?;
+        let m2 = tr.b.id();
+        let b2 = tr.b.id();
+        tr.b.selection_merge(m2, spirv::SelectionControl::NONE).map_err(|x| format!("{x:?}"))?;
+        tr.b.branch_conditional(flush, b2, m2, []).map_err(|x| format!("{x:?}"))?;
+        e(tr.b.begin_block(Some(b2)))?;
+        let p = e(tr.b.access_chain(tr.t.sb_u32, None, bits, [z, pw]))?;
+        e(tr.b.atomic_or(u, None, p, dev, sem, pb))?;
+        tr.b.branch(m2).map_err(|x| format!("{x:?}"))?;
+        e(tr.b.begin_block(Some(m2)))?;
+        let or = e(tr.b.bitwise_or(u, None, pb, bit))?;
+        let nb = e(tr.b.select(u, None, same, or, bit))?;
+        tr.b.store(pw_v, word, None, []).map_err(|x| format!("{x:?}"))?;
+        tr.b.store(pb_v, nb, None, []).map_err(|x| format!("{x:?}"))?;
+        // (Otherwise the last byte's word directly.)
+        if let Some((one_word, word_l, bit_l, _)) = two {
+            let two_words = e(tr.b.logical_not(bt, None, one_word))?;
+            let m3 = tr.b.id();
+            let b3 = tr.b.id();
+            tr.b.selection_merge(m3, spirv::SelectionControl::NONE).map_err(|x| format!("{x:?}"))?;
+            tr.b.branch_conditional(two_words, b3, m3, []).map_err(|x| format!("{x:?}"))?;
+            e(tr.b.begin_block(Some(b3)))?;
+            let p = e(tr.b.access_chain(tr.t.sb_u32, None, bits, [z, word_l]))?;
+            e(tr.b.atomic_or(u, None, p, dev, sem, bit_l))?;
+            tr.b.branch(m3).map_err(|x| format!("{x:?}"))?;
+            e(tr.b.begin_block(Some(m3)))?;
+        }
+        return Ok(());
+    }
     tr.b.capability(spirv::Capability::GroupNonUniform);
     tr.b.capability(spirv::Capability::GroupNonUniformVote);
     tr.b.capability(spirv::Capability::GroupNonUniformArithmetic);
-    let act = tr.active()?;
-    let merge = tr.b.id();
-    let body = tr.b.id();
-    tr.b.selection_merge(merge, spirv::SelectionControl::NONE).map_err(|x| format!("{x:?}"))?;
-    tr.b.branch_conditional(act, body, merge, []).map_err(|x| format!("{x:?}"))?;
-    e(tr.b.begin_block(Some(body)))?;
-    let ats: &[Word] = if last == first { &[first] } else { &[first, last] };
-    for &at in ats {
+    for at in std::iter::once(first).chain(last) {
         let (k12, k5, k31, one) = (tr.u(12), tr.u(5), tr.u(31), tr.u(1));
         let a = e(tr.b.i_add(u, None, at, head))?;
         let page = e(tr.b.shift_right_logical(u, None, a, k12))?;
@@ -909,163 +1004,54 @@ fn mark_dirty(tr: &mut T, r: usize, first: Word, last: Word, at_once: bool) -> R
         tr.b.branch(m2).map_err(|x| format!("{x:?}"))?;
         e(tr.b.begin_block(Some(m2)))?;
     }
-    tr.b.branch(merge).map_err(|x| format!("{x:?}"))?;
-    e(tr.b.begin_block(Some(merge)))?;
     Ok(())
 }
 
-/// `mark_dirty` with `Spec::dirty_mode` 1: no subgroup operations (inside
-/// the stores' per-lane branches they made the driver's compiles ~3.5x
-/// slower per instruction -- cs 0x105fcef600, 324 stores, 57-138 s): an
-/// invocation sets the bit of a page when it differs from the page it
-/// marked last (and the store's last byte's page, when that crosses over).
-fn mark_dirty_last(tr: &mut T, bits: Word, (base, head, limit): (Word, Word, Word), last_var: Word, first: Word, last: Word) -> R<()> {
-    let u = tr.t.u32;
-    let bt = tr.t.bool_;
-    let dev = tr.u(spirv::Scope::Device as u32);
-    let sem = tr.u(0);
-    let k12 = tr.u(12);
-    let page = |tr: &mut T, at: Word| -> R<Word> {
-        let a = e(tr.b.i_add(u, None, at, head))?;
-        e(tr.b.shift_right_logical(u, None, a, k12))
-    };
-    let pf = page(tr, first)?;
-    let pl = if last == first { pf } else { page(tr, last)? };
-    let prev = e(tr.b.load(u, None, last_var, None, []))?;
-    let mut any = e(tr.b.i_not_equal(bt, None, pf, prev))?;
-    if pl != pf {
-        let crosses = e(tr.b.i_not_equal(bt, None, pl, pf))?;
-        any = e(tr.b.logical_or(bt, None, any, crosses))?;
-    }
-    let act = tr.active()?;
-    let go = e(tr.b.logical_and(bt, None, act, any))?;
-    let merge = tr.b.id();
-    let body = tr.b.id();
-    tr.b.selection_merge(merge, spirv::SelectionControl::NONE).map_err(|x| format!("{x:?}"))?;
-    tr.b.branch_conditional(go, body, merge, []).map_err(|x| format!("{x:?}"))?;
-    e(tr.b.begin_block(Some(body)))?;
-    let pages: &[Word] = if pl == pf { &[pf] } else { &[pf, pl] };
-    for &p in pages {
-        let (k5, k31, one) = (tr.u(5), tr.u(31), tr.u(1));
-        let word = e(tr.b.shift_right_logical(u, None, p, k5))?;
-        let word = tr.glsl2(u, GLOp::UMin, word, limit)?;
-        let word = e(tr.b.i_add(u, None, word, base))?;
-        let bit_i = e(tr.b.bitwise_and(u, None, p, k31))?;
-        let bit = e(tr.b.shift_left_logical(u, None, one, bit_i))?;
-        let z = tr.u(0);
-        let ptr = e(tr.b.access_chain(tr.t.sb_u32, None, bits, [z, word]))?;
-        e(tr.b.atomic_or(u, None, ptr, dev, sem, bit))?;
-    }
-    tr.b.store(last_var, pl, None, []).map_err(|x| format!("{x:?}"))?;
-    tr.b.branch(merge).map_err(|x| format!("{x:?}"))?;
-    e(tr.b.begin_block(Some(merge)))?;
-    Ok(())
-}
-
-/// `Spec::dirty_mode` 2: the pages an invocation wrote to one buffer, in
-/// Function variables: the range [`lo`, `hi`] of their indices (from the
-/// binding's first page; empty while lo > hi). Pages between writes are
-/// marked too -- exact for an invocation writing one run of pages, as the
-/// title's store-heavy kernels do (in-game write-back volume unchanged).
-#[derive(Clone, Copy, Debug)]
-pub struct DirtyWin {
-    pub lo: Word,
-    pub hi: Word,
-}
-
-/// `mark_dirty` with `Spec::dirty_mode` 2: notes the pages of one store
-/// (bytes `first`..=`last`) in `w` for the active lane -- arithmetic only
-/// (atomics at the stores made drivers compile store-heavy programs up to
-/// ~6x slower); `flush_dirty` marks them when the invocation ends.
-fn note_dirty(tr: &mut T, head: Word, w: DirtyWin, first: Word, last: Word) -> R<()> {
-    let u = tr.t.u32;
-    let (k12, zero, none) = (tr.u(12), tr.u(0), tr.u(u32::MAX));
-    let page = |tr: &mut T, at: Word| -> R<Word> {
-        let a = e(tr.b.i_add(u, None, at, head))?;
-        e(tr.b.shift_right_logical(u, None, a, k12))
-    };
-    let pf = page(tr, first)?;
-    let pl = if last == first { pf } else { page(tr, last)? };
-    let act = tr.active()?;
-    let lo = e(tr.b.load(u, None, w.lo, None, []))?;
-    let hi = e(tr.b.load(u, None, w.hi, None, []))?;
-    let pf = e(tr.b.select(u, None, act, pf, none))?;
-    let pl = e(tr.b.select(u, None, act, pl, zero))?;
-    let lo2 = tr.glsl2(u, GLOp::UMin, lo, pf)?;
-    let hi2 = tr.glsl2(u, GLOp::UMax, hi, pl)?;
-    tr.b.store(w.lo, lo2, None, []).map_err(|x| format!("{x:?}"))?;
-    tr.b.store(w.hi, hi2, None, []).map_err(|x| format!("{x:?}"))?;
-    Ok(())
-}
-
-/// `Spec::dirty_mode` 2: sets the `DirtyBits` bits of the pages this
-/// invocation noted (`note_dirty`). Emitted at every end of the program and
-/// before a fragment is killed (its stores so far took effect).
+/// Before the program ends or kills its fragment: the page marks still
+/// pending in this invocation (`mark_dirty`) into the bitmaps - one atomic
+/// per subgroup where its invocations share the word.
 pub(crate) fn flush_dirty(tr: &mut T) -> R<()> {
-    let Some((_, bits)) = tr.dirty else { return Ok(()) };
-    let mut wins: Vec<(usize, DirtyWin)> = tr.dirty_win.iter().map(|(&r, &w)| (r, w)).collect();
-    wins.sort_by_key(|&(r, _)| r);
-    for (r, w) in wins {
-        if let Some(&(base, _, limit)) = tr.dirty_res.get(&r) {
-            flush_win(tr, bits, base, limit, w)?;
-        }
+    if tr.dirty_pend.is_empty() {
+        return Ok(());
     }
-    Ok(())
-}
-
-fn flush_win(tr: &mut T, bits: Word, base: Word, limit: Word, w: DirtyWin) -> R<()> {
-    let u = tr.t.u32;
-    let bt = tr.t.bool_;
-    let ef = |x: rspirv::dr::Error| format!("{x:?}");
-    let (k5, k31, one, two, zero) = (tr.u(5), tr.u(31), tr.u(1), tr.u(2), tr.u(0));
+    let Some((_, bits)) = tr.dirty else { return Ok(()) };
+    let (u, bt) = (tr.t.u32, tr.t.bool_);
+    let sg = tr.u(spirv::Scope::Subgroup as u32);
     let dev = tr.u(spirv::Scope::Device as u32);
-    let sem = tr.u(0);
-    // The range: each bitmap dword from lo's to hi's (a loop).
-    let lo = e(tr.b.load(u, None, w.lo, None, []))?;
-    let hi = e(tr.b.load(u, None, w.hi, None, []))?;
-    let has = e(tr.b.u_less_than_equal(bt, None, lo, hi))?;
-    let (rmerge, pre) = (tr.b.id(), tr.b.id());
-    tr.b.selection_merge(rmerge, spirv::SelectionControl::NONE).map_err(ef)?;
-    tr.b.branch_conditional(has, pre, rmerge, []).map_err(ef)?;
-    e(tr.b.begin_block(Some(pre)))?;
-    let dlo = e(tr.b.shift_right_logical(u, None, lo, k5))?;
-    let dhi = e(tr.b.shift_right_logical(u, None, hi, k5))?;
-    let d_first = tr.glsl2(u, GLOp::UMin, dlo, limit)?;
-    let d_last = tr.glsl2(u, GLOp::UMin, dhi, limit)?;
-    let (header, lbody, cont, lmerge) = (tr.b.id(), tr.b.id(), tr.b.id(), tr.b.id());
-    let (d, dn) = (tr.b.id(), tr.b.id());
-    tr.b.branch(header).map_err(ef)?;
-    e(tr.b.begin_block(Some(header)))?;
-    e(tr.b.phi(u, Some(d), [(d_first, pre), (dn, cont)]))?;
-    // (OpLoopMerge right before the header's branch.)
-    let go = e(tr.b.u_less_than_equal(bt, None, d, d_last))?;
-    tr.b.loop_merge(lmerge, cont, spirv::LoopControl::NONE, []).map_err(ef)?;
-    tr.b.branch_conditional(go, lbody, lmerge, []).map_err(ef)?;
-    e(tr.b.begin_block(Some(lbody)))?;
-    // (Bits from lo's page in its dword -- 0 in later ones -- up to hi's --
-    // 31 in earlier ones; 2 << 31 wraps to 0, so "up to 31" is all ones.)
-    let is_lo = e(tr.b.i_equal(bt, None, d, dlo))?;
-    let is_hi = e(tr.b.i_equal(bt, None, d, dhi))?;
-    let lo_b = e(tr.b.bitwise_and(u, None, lo, k31))?;
-    let hi_b = e(tr.b.bitwise_and(u, None, hi, k31))?;
-    let fb = e(tr.b.select(u, None, is_lo, lo_b, zero))?;
-    let lb = e(tr.b.select(u, None, is_hi, hi_b, k31))?;
-    let upto = e(tr.b.shift_left_logical(u, None, two, lb))?;
-    let upto = e(tr.b.i_sub(u, None, upto, one))?;
-    let below = e(tr.b.shift_left_logical(u, None, one, fb))?;
-    let below = e(tr.b.i_sub(u, None, below, one))?;
-    let keep = e(tr.b.not(u, None, below))?;
-    let mask = e(tr.b.bitwise_and(u, None, upto, keep))?;
-    let word = e(tr.b.i_add(u, None, d, base))?;
-    let p = e(tr.b.access_chain(tr.t.sb_u32, None, bits, [zero, word]))?;
-    e(tr.b.atomic_or(u, None, p, dev, sem, mask))?;
-    tr.b.branch(cont).map_err(ef)?;
-    e(tr.b.begin_block(Some(cont)))?;
-    e(tr.b.i_add(u, Some(dn), d, one))?;
-    tr.b.branch(header).map_err(ef)?;
-    e(tr.b.begin_block(Some(lmerge)))?;
-    tr.b.branch(rmerge).map_err(ef)?;
-    e(tr.b.begin_block(Some(rmerge)))?;
+    let (sem, z) = (tr.u(0), tr.u(0));
+    tr.b.capability(spirv::Capability::GroupNonUniform);
+    tr.b.capability(spirv::Capability::GroupNonUniformVote);
+    tr.b.capability(spirv::Capability::GroupNonUniformArithmetic);
+    let pend: Vec<(Word, Word)> = tr.dirty_pend.values().copied().collect();
+    for (pw_v, pb_v) in pend {
+        let pw = e(tr.b.load(u, None, pw_v, None, []))?;
+        let pb = e(tr.b.load(u, None, pb_v, None, []))?;
+        let has = e(tr.b.i_not_equal(bt, None, pb, z))?;
+        let merge = tr.b.id();
+        let body = tr.b.id();
+        tr.b.selection_merge(merge, spirv::SelectionControl::NONE).map_err(|x| format!("{x:?}"))?;
+        tr.b.branch_conditional(has, body, merge, []).map_err(|x| format!("{x:?}"))?;
+        e(tr.b.begin_block(Some(body)))?;
+        let same = e(tr.b.group_non_uniform_all_equal(bt, None, sg, pw))?;
+        let all = e(tr.b.group_non_uniform_bitwise_or(u, None, sg, spirv::GroupOperation::Reduce, pb, None))?;
+        let elected = e(tr.b.group_non_uniform_elect(bt, None, sg))?;
+        let lead = e(tr.b.logical_and(bt, None, same, elected))?;
+        let alone = e(tr.b.logical_not(bt, None, same))?;
+        let go = e(tr.b.logical_or(bt, None, lead, alone))?;
+        let val = e(tr.b.select(u, None, same, all, pb))?;
+        let m2 = tr.b.id();
+        let b2 = tr.b.id();
+        tr.b.selection_merge(m2, spirv::SelectionControl::NONE).map_err(|x| format!("{x:?}"))?;
+        tr.b.branch_conditional(go, b2, m2, []).map_err(|x| format!("{x:?}"))?;
+        e(tr.b.begin_block(Some(b2)))?;
+        let p = e(tr.b.access_chain(tr.t.sb_u32, None, bits, [z, pw]))?;
+        e(tr.b.atomic_or(u, None, p, dev, sem, val))?;
+        tr.b.branch(m2).map_err(|x| format!("{x:?}"))?;
+        e(tr.b.begin_block(Some(m2)))?;
+        tr.b.store(pb_v, z, None, []).map_err(|x| format!("{x:?}"))?;
+        tr.b.branch(merge).map_err(|x| format!("{x:?}"))?;
+        e(tr.b.begin_block(Some(merge)))?;
+    }
     Ok(())
 }
 
@@ -1080,7 +1066,10 @@ impl T<'_> {
     }
 }
 
-fn store_formatted(tr: &mut T, var: Word, addr: Word, vd: u32, n: u32, dfmt: u8, nfmt: u8) -> R<()> {
+/// A format store; `mark`: the written buffer's page mark (resource, first
+/// and last byte), made in the same branch of the active lanes.
+#[allow(clippy::too_many_arguments)]
+fn store_formatted(tr: &mut T, var: Word, addr: Word, vd: u32, n: u32, dfmt: u8, nfmt: u8, mark: Option<(usize, Word, Option<Word>)>) -> R<()> {
     let u = tr.t.u32;
     let f = tr.t.f32;
     let act = tr.active()?;
@@ -1089,6 +1078,9 @@ fn store_formatted(tr: &mut T, var: Word, addr: Word, vd: u32, n: u32, dfmt: u8,
     tr.b.selection_merge(merge, spirv::SelectionControl::NONE).map_err(|x| format!("{x:?}"))?;
     tr.b.branch_conditional(act, body, merge, []).map_err(|x| format!("{x:?}"))?;
     e(tr.b.begin_block(Some(body)))?;
+    if let Some((r, a, l)) = mark {
+        mark_dirty(tr, r, a, l)?;
+    }
     let two = tr.u(2);
     match (dfmt, nfmt) {
         (4 | 11 | 13 | 14, _) => {
@@ -1243,20 +1235,23 @@ fn pack_field(tr: &mut T, v: Word, w: u32, nfmt: u8) -> R<Word> {
     let mask = tr.u(max_u);
     let r = match nfmt {
         0 => {
-            // UNORM: clamp to [0, 1], scale, round to nearest even.
+            // UNORM: clamp to [0, 1] (NaN to 0), scale, round to nearest even.
             let x = tr.to_f(v)?;
             let (z, one) = (tr.f(0.0), tr.f(1.0));
-            let c = tr.glsl3(f, GLOp::FClamp, x, z, one)?;
+            let c = tr.glsl3(f, GLOp::NClamp, x, z, one)?;
             let scale = tr.f(max_u as f32);
             let s = e(tr.b.f_mul(f, None, c, scale))?;
             let r = tr.glsl1(f, GLOp::RoundEven, s)?;
             e(tr.b.convert_f_to_u(u, None, r))?
         }
         1 => {
-            // SNORM: clamp to [-1, 1], scale by 2^(w-1)-1, round, two's complement field.
+            // SNORM: clamp to [-1, 1] (NaN to 0), scale by 2^(w-1)-1, round,
+            // two's complement field.
             let x = tr.to_f(v)?;
-            let (lo, hi) = (tr.f(-1.0), tr.f(1.0));
-            let c = tr.glsl3(f, GLOp::FClamp, x, lo, hi)?;
+            let (lo, hi, z) = (tr.f(-1.0), tr.f(1.0), tr.f(0.0));
+            let nan = e(tr.b.is_nan(tr.t.bool_, None, x))?;
+            let x = e(tr.b.select(f, None, nan, z, x))?;
+            let c = tr.glsl3(f, GLOp::NClamp, x, lo, hi)?;
             let scale = tr.f(((1u64 << (w - 1)) - 1) as f32);
             let s = e(tr.b.f_mul(f, None, c, scale))?;
             let r = tr.glsl1(f, GLOp::RoundEven, s)?;
@@ -1727,15 +1722,18 @@ pub fn export(tr: &mut T, ins: &Inst) -> R<()> {
         vals.push(v);
     }
     let act = tr.active()?;
-    // Kill inactive fragments at the valid-mask export.
-    if tr.spec.stage == Stage::Fragment && ins.exp_vm() {
+    // Kill inactive fragments at the valid-mask export (a program that never
+    // writes EXEC has none: a discard would cost depth-only draws their
+    // early depth tests).
+    if tr.spec.stage == Stage::Fragment && ins.exp_vm() && tr.exec_written {
+        // (Their pending page marks first: a killed fragment's stores happened.)
+        flush_dirty(tr)?;
         let nact = e(tr.b.logical_not(tr.t.bool_, None, act))?;
         let merge = tr.b.id();
         let kill = tr.b.id();
         tr.b.selection_merge(merge, spirv::SelectionControl::NONE).map_err(|x| format!("{x:?}"))?;
         tr.b.branch_conditional(nact, kill, merge, []).map_err(|x| format!("{x:?}"))?;
         e(tr.b.begin_block(Some(kill)))?;
-        flush_dirty(tr)?;
         tr.b.kill().map_err(|x| format!("{x:?}"))?;
         e(tr.b.begin_block(Some(merge)))?;
         tr.kill_used = true;
@@ -1837,9 +1835,16 @@ pub fn export(tr: &mut T, ins: &Inst) -> R<()> {
                 Some(v) => v,
                 None => {
                     let v = tr.output(tr.t.v4f, Some(BuiltIn::Position), None);
-                    // (Same math, same position in every pass: depth EQUAL passes.)
+                    // (The same position from every shader computing it the
+                    // same way: passes that test equal depth match on every
+                    // driver.)
                     tr.b.decorate(v, Decoration::Invariant, []);
                     tr.out_pos = Some(v);
+                    // (Points are 1 pixel: Vulkan leaves their size undefined
+                    // unless the shader writes it.)
+                    let ps = tr.output(tr.t.f32, Some(BuiltIn::PointSize), None);
+                    let one = tr.f(1.0);
+                    tr.b.store(ps, one, None, []).map_err(|x| format!("{x:?}"))?;
                     v
                 }
             };
@@ -2144,7 +2149,7 @@ fn lane_lds_index(tr: &mut T, byte: Word) -> R<Word> {
     e(tr.b.bitwise_and(u, None, i, mask))
 }
 
-/// Whether a DS opcode reads and/or writes LDS (atomics, exchanges,
+/// Whether a DS opcode reads and/or writes LDS memory (atomics, exchanges,
 /// append/consume: both; ds_swizzle: neither, it moves VGPRs).
 pub fn ds_access_kind(op: u16) -> (bool, bool) {
     match op {

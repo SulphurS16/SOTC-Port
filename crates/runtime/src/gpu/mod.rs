@@ -1,17 +1,25 @@
 //! GPU emulation front end: submission queues, compute rings and events.
 
+pub mod copier;
 pub mod cp;
+pub mod cpuwatch;
 pub mod desc;
 pub mod lod_stats;
+pub mod lazywb;
+pub mod manifest;
+pub mod pcompile;
 pub mod pm4;
-pub mod prefetch;
+pub mod prepahead;
+pub mod rec;
 pub mod render;
 pub mod resources;
+pub mod suballoc;
 pub mod shaders;
 pub mod texdump;
 pub mod tiling;
 pub mod shader_dump;
 pub mod vk;
+pub mod wbprobe;
 pub mod writes;
 
 use cp::{CommandProcessor, Engine, Hooks, Stream};
@@ -59,13 +67,220 @@ pub struct ComputeRing {
     pub read_ptr_addr: u64,
     pub read_dw: u32,
     pub pending_to: Option<u32>,
-    /// Where the compute pipeline prefetch scanned up to (`prefetch`).
-    pub scanned_dw: u32,
 }
 
 struct ComputeQueue {
     ring: Mutex<ComputeRing>,
     cv: Condvar,
+    /// The queue's command processor and the rung range under way: run by
+    /// the queue's thread or, while it waits, by the graphics CP
+    /// (`run_compute_inline`).
+    exec: Mutex<QueueExec>,
+}
+
+/// A compute queue's command processor (resumable: `nonblocking`) and the
+/// range of its ring being executed.
+struct QueueExec {
+    cp: CommandProcessor,
+    hooks: render::VkHooks,
+    run: Option<RangeRun>,
+}
+
+/// A rung range [from, to) of a compute ring, wrapping at its end: the piece
+/// `s` executes starts at `pos`.
+struct RangeRun {
+    base: u64,
+    size: u32,
+    from: u32,
+    to: u32,
+    rptr: u64,
+    pos: u32,
+    s: Stream,
+}
+
+enum Progress {
+    /// Nothing rung.
+    Idle,
+    /// A memory wait not met yet (the stream stays on it).
+    Blocked,
+    /// Stopped by the caller between packets.
+    Paused,
+    /// A range executed, committed and submitted, its read pointer written.
+    Done,
+}
+
+/// Goes on with compute queue `vq`: starts the next rung range when none is
+/// under way and executes it until a memory wait is not met (Blocked),
+/// `stop` asks (checked every 16 packets: Paused), or the range is done
+/// (Done).
+fn advance(cq: &ComputeQueue, vq: usize, ex: &mut QueueExec, stop: &mut dyn FnMut() -> bool) -> Progress {
+    if ex.run.is_none() {
+        let (base, size, from, to, rptr) = {
+            let mut r = cq.ring.lock();
+            let Some(p) = r.pending_to.take() else {
+                set_qphase(vq, phase::IDLE, 0);
+                return Progress::Idle;
+            };
+            (r.base, r.size_dw, r.read_dw, p & (r.size_dw - 1), r.read_ptr_addr)
+        };
+        // The title may have written guest memory before ringing: textures
+        // and cached buffers this queue's work reads are validated again.
+        render::with_queue(vq, |r| r.new_epoch(render::EpochKind::Compute));
+        let s = if from == to { Stream::empty() } else { Stream::new(base + from as u64 * 4, if to > from { to } else { size } - from) };
+        ex.run = Some(RangeRun { base, size, from, to, rptr, pos: from, s });
+    }
+    let QueueExec { cp, hooks, run } = ex;
+    let r = run.as_mut().unwrap();
+    let mut n = 0u32;
+    while r.pos != r.to {
+        match cp.step(&mut r.s, Engine::Compute, hooks) {
+            cp::Step::Ok => {
+                n += 1;
+                if n % 16 == 0 && stop() {
+                    return Progress::Paused;
+                }
+            }
+            cp::Step::Blocked => return Progress::Blocked,
+            cp::Step::Done => {
+                // (Wrapping: the rest from the ring's start.)
+                r.pos = if r.to > r.pos { r.to } else { 0 };
+                if r.pos != r.to {
+                    r.s = Stream::new(r.base + r.pos as u64 * 4, r.to - r.pos);
+                }
+            }
+        }
+    }
+    set_qphase(vq, phase::SUBMIT_WAIT, r.to as u64);
+    cp.commit(hooks);
+    render::with_queue(vq, |rd| rd.submit_batch(Vec::new()));
+    if std::env::var_os("SOTC_COMPUTE_LOG").is_some() {
+        let mut words = Vec::new();
+        let mut p = r.from;
+        while p != r.to && words.len() < 64 {
+            words.push(format!("{:08x}", unsafe { std::ptr::read_volatile((r.base + p as u64 * 4) as *const u32) }));
+            p = (p + 1) % r.size;
+        }
+        crate::info!("compute vq {vq}: executed [{:#x}, {:#x}) packets {}: {}", r.from, r.to, cp.stats.packets, words.join(" "));
+    }
+    cq.ring.lock().read_dw = r.to;
+    if r.rptr != 0 {
+        unsafe { std::ptr::write_volatile(r.rptr as *mut u32, r.to) };
+    }
+    *run = None;
+    Progress::Done
+}
+
+/// The graphics CP goes on with each compute queue no other thread is
+/// running (`tune cs_on_gfx`), until the queue blocks, has nothing rung or
+/// `stop` (checked every 16 packets) says so: between its own packets
+/// (`service_compute`) and in its memory waits, where `stop` is the wait
+/// being met. The work a graphics wait is for is often a compute queue's,
+/// which its thread would record only after waking and taking the renderer
+/// lock (in the Trico battle ~3 ms per wait for ~1.2 ms of work). True when
+/// a queue went on.
+pub fn run_compute_inline(stop: &mut dyn FnMut() -> bool) -> bool {
+    GFX_SERVICE_TSC.store(unsafe { core::arch::x86_64::_rdtsc() }, Ordering::Relaxed);
+    let mut any = false;
+    let mut again = false;
+    // (Lowest queue first: queue 13 hands the graphics CP its work back.)
+    for vq in 0..CQ_MAX.load(Ordering::Acquire) {
+        let p = CQ_PTRS[vq].load(Ordering::Acquire);
+        if p.is_null() {
+            continue;
+        }
+        // SAFETY: mapped queues are leaked (`map_compute_queue`).
+        let cq: &'static ComputeQueue = unsafe { &*p };
+        let Some(mut ex) = cq.exec.try_lock() else { continue };
+        let before = ex.cp.stats.packets;
+        let p = advance(cq, vq, &mut ex, stop);
+        again |= matches!(p, Progress::Paused);
+        any |= ex.cp.stats.packets != before || matches!(p, Progress::Done);
+        if any && stop() {
+            // (The queues after it: at the next look.)
+            again = true;
+            break;
+        }
+    }
+    // (Work left: looked at again at the graphics CP's next packet.)
+    SERVICE_AGAIN.set(again);
+    if any && render::perf_on() {
+        INLINE_RUNS.fetch_add(1, Ordering::Relaxed);
+    }
+    any
+}
+
+/// SOTC_PERF: `run_compute_inline` calls that went on with a compute queue.
+pub static INLINE_RUNS: AtomicU64 = AtomicU64::new(0);
+
+/// Mapped compute queues by virtual queue number, and one past the highest:
+/// the graphics CP looks at them between packets without `COMPUTE`'s lock.
+static CQ_PTRS: [std::sync::atomic::AtomicPtr<ComputeQueue>; 64] = [const { std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()) }; 64];
+static CQ_MAX: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// Doorbells rung so far (`ding_dong`).
+static DOORBELLS: AtomicU64 = AtomicU64::new(0);
+/// When the graphics CP last looked for compute work (TSC; 0: it went idle).
+static GFX_SERVICE_TSC: AtomicU64 = AtomicU64::new(0);
+
+thread_local! {
+    /// The doorbell count, label generation and TSC at the graphics CP's
+    /// last look for compute work, and whether a queue it ran has work left.
+    static SERVICE_SEEN: std::cell::Cell<(u64, u64, u64)> = const { std::cell::Cell::new((u64::MAX, 0, 0)) };
+    static SERVICE_AGAIN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The graphics CP between its packets (`tune cs_on_gfx`): when a doorbell
+/// rang, labels changed (a wait of a compute queue may be met, also in GPU
+/// order), 100 us passed (the title's CPU writes are seen by polling) or a
+/// queue has work left, the compute queues that can go on run here, up to 16
+/// packets each, interleaved with its own.
+/// (`cs_on_gfx 2`: only while the graphics CP waits or is idle - the
+/// compute queues' work fills its waits; between packets it only keeps
+/// their threads off.)
+#[inline]
+pub fn service_compute() {
+    let mode = crate::tune::get(crate::tune::CS_ON_GFX);
+    if mode == 0 {
+        return;
+    }
+    let now = unsafe { core::arch::x86_64::_rdtsc() };
+    GFX_SERVICE_TSC.store(now, Ordering::Relaxed);
+    if mode == 2 {
+        return;
+    }
+    let seen = (DOORBELLS.load(Ordering::Relaxed), render::label_gen());
+    let (bells, labels, t) = SERVICE_SEEN.get();
+    let poll = crate::hle::kernel::time::tsc_hz_or(0) / 10_000;
+    if (bells, labels) == seen && now.wrapping_sub(t) < poll && !SERVICE_AGAIN.get() {
+        return;
+    }
+    SERVICE_SEEN.set((seen.0, seen.1, now));
+    run_compute_inline(&mut || true);
+}
+
+/// Whether the graphics CP runs the compute queues now (`tune cs_on_gfx`:
+/// it looked for their work within `cs_defer_us`).
+fn gfx_services_compute() -> bool {
+    if crate::tune::get(crate::tune::CS_ON_GFX) == 0 {
+        return false;
+    }
+    let t = GFX_SERVICE_TSC.load(Ordering::Relaxed);
+    let defer = (crate::tune::get(crate::tune::CS_DEFER_US).max(0) as u64).saturating_mul(crate::hle::kernel::time::tsc_hz_or(0) / 1_000_000);
+    t != 0 && unsafe { core::arch::x86_64::_rdtsc() }.wrapping_sub(t) < defer
+}
+
+/// The graphics CP goes idle (no submission queued): the compute queues'
+/// threads run them again at once.
+fn compute_handback() {
+    if GFX_SERVICE_TSC.swap(0, Ordering::Relaxed) == 0 {
+        return;
+    }
+    for vq in 0..CQ_MAX.load(Ordering::Acquire) {
+        let p = CQ_PTRS[vq].load(Ordering::Acquire);
+        if !p.is_null() {
+            // SAFETY: mapped queues are leaked (`map_compute_queue`).
+            unsafe { &*p }.cv.notify_one();
+        }
+    }
 }
 
 static GFX: OnceLock<GfxQueue> = OnceLock::new();
@@ -88,40 +303,6 @@ fn thread_cpu_100ns() -> u64 {
     }
     let ft = |f: FILETIME| ((f.dwHighDateTime as u64) << 32) | f.dwLowDateTime as u64;
     ft(k) + ft(u)
-}
-
-/// Label changes, for WAIT_REG_MEM waiters (`wait_labels`): bumped when a
-/// batch is registered (its end-of-pipe values become pending, see
-/// `render::pending_label_value`), when a completed batch's writes have
-/// landed and when a command processor writes memory directly. Values the
-/// title's CPU code writes are not announced: waiters time out after a
-/// millisecond and look again.
-pub static LABEL_GEN: AtomicU64 = AtomicU64::new(0);
-static LABEL_WAITERS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-static LABEL_MX: Mutex<()> = Mutex::new(());
-static LABEL_CV: Condvar = Condvar::new();
-
-/// Announces a label change (cheap when nobody waits).
-pub fn labels_changed() {
-    LABEL_GEN.fetch_add(1, Ordering::SeqCst);
-    if LABEL_WAITERS.load(Ordering::SeqCst) != 0 {
-        let _g = LABEL_MX.lock();
-        LABEL_CV.notify_all();
-    }
-}
-
-/// Waits until `labels_changed` runs after `seen` was read from `LABEL_GEN`
-/// (returns at once if it already has), or for `timeout`. (Callers re-check
-/// their condition after reading `seen`, then wait: no change is missed.)
-pub fn wait_labels(seen: u64, timeout: std::time::Duration) {
-    LABEL_WAITERS.fetch_add(1, Ordering::SeqCst);
-    {
-        let mut g = LABEL_MX.lock();
-        if LABEL_GEN.load(Ordering::SeqCst) == seen {
-            LABEL_CV.wait_for(&mut g, timeout);
-        }
-    }
-    LABEL_WAITERS.fetch_sub(1, Ordering::SeqCst);
 }
 
 /// CPU-write epochs (see `render::Renderer::new_epoch`): a sequence number
@@ -171,6 +352,16 @@ pub mod phase {
 pub fn set_phase(p: u8, arg: u64) {
     PHASE.store(((p as u64) << 56) | (arg & ((1 << 56) - 1)), Ordering::Relaxed);
     PROGRESS.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Before the OS itself reads or writes guest memory [addr, addr+len) (file
+/// I/O): GPU-written pages kept inaccessible there (lazy write-back, the
+/// write-back probe) made current and accessible - the OS fails such
+/// accesses instead of faulting.
+pub fn os_access(addr: u64, len: u64) {
+    lazywb::touch(addr, len);
+    wbprobe::touch(addr, len);
+    cpuwatch::touch(addr, len);
 }
 
 /// Logs what the graphics ring and every compute ring are doing (diagnosing hangs).
@@ -341,7 +532,7 @@ impl Hooks for NullRenderer {
         for a in &actions {
             a.perform();
         }
-        labels_changed();
+        render::labels_changed();
     }
     fn sync_range(&mut self, _cp: &CommandProcessor, _addr: u64, _len: u64) {}
 }
@@ -379,17 +570,14 @@ fn gfx_queue() -> &'static GfxQueue {
     })
 }
 
-/// Debug (SOTC_PM4_CAPTURE=1): execute command buffers as fetched at submit
-/// time instead of reading them live. Live reading is what the hardware does
-/// and is required: titles patch submitted command buffers (e.g. calls to
-/// worker command lists written into reserved slots after submission).
-/// Command buffers (and the indirect buffers they call) are snapshotted at
-/// submission and executed from the snapshot: the title rewrites its DCBs
-/// once it believes the GPU is done with them, which can happen while our
-/// command processor still lags behind. `SOTC_PM4_CAPTURE=0` executes live.
+/// Command buffers (and the indirect buffers they call) snapshotted at
+/// submission and executed from the snapshot (`tune pm4_capture`), instead
+/// of read live as the hardware does: for titles that rewrite submitted
+/// command buffers while our command processor still lags behind (the
+/// earlier port's title patched them after submission instead, which only
+/// live reading follows). another port's case: the knob.
 fn pm4_capture() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("SOTC_PM4_CAPTURE").map(|v| v != "0").unwrap_or(true))
+    crate::tune::get(crate::tune::PM4_CAPTURE) != 0
 }
 
 /// Adds the time from its creation to its drop to a counter (ns).
@@ -402,28 +590,30 @@ impl Drop for WaitNs<'_> {
 }
 
 /// SOTC_PERF: time in `submit` on the title's threads (ns): command buffer
-/// capture, the prefetch scan, the queue lock and back-pressure waits; and the
-/// dwords captured.
+/// capture, (unused), the queue lock and back-pressure waits; and the dwords
+/// captured.
 pub static SUBMIT_NS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 pub static SUBMIT_DWORDS: AtomicU64 = AtomicU64::new(0);
 
 pub fn submit(mut s: Submission) {
     let t0 = std::time::Instant::now();
     if pm4_capture() || pm4_check() {
+        let t0 = std::time::Instant::now();
         let roots: Vec<(u64, u32)> = s.dcb.iter().chain(s.ccb.iter()).copied().filter(|&(a, n)| a != 0 && n != 0).collect();
         s.captured = cp::capture(&roots);
         SUBMIT_DWORDS.fetch_add(s.captured.values().map(|w| w.len() as u64).sum(), Ordering::Relaxed);
+        // (SOTC_PERF: the capture is between the title's submission and the CP.)
+        CAPTURE_STATS[0].fetch_add(1, Ordering::Relaxed);
+        CAPTURE_STATS[1].fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        CAPTURE_STATS[2].fetch_add(s.captured.values().map(|w| w.len() as u64).sum(), Ordering::Relaxed);
     }
     let t1 = std::time::Instant::now();
-    prefetch::scan_submission(&s.dcb, &s.captured);
-    let t2 = std::time::Instant::now();
     let q = gfx_queue();
     SUBMITS.fetch_add(1, Ordering::Relaxed);
     let mut g = q.pending.lock();
     let t3 = std::time::Instant::now();
     SUBMIT_NS[0].fetch_add(t1.duration_since(t0).as_nanos() as u64, Ordering::Relaxed);
-    SUBMIT_NS[1].fetch_add(t2.duration_since(t1).as_nanos() as u64, Ordering::Relaxed);
-    SUBMIT_NS[2].fetch_add(t3.duration_since(t2).as_nanos() as u64, Ordering::Relaxed);
+    SUBMIT_NS[2].fetch_add(t3.duration_since(t1).as_nanos() as u64, Ordering::Relaxed);
     g.push_back(s);
     q.cv.notify_one();
     let _wait = WaitNs(&SUBMIT_NS[3], std::time::Instant::now());
@@ -449,6 +639,14 @@ pub fn submit(mut s: Submission) {
     }
 }
 
+/// SOTC_PERF: submissions captured, their capture time (ns) and dwords.
+pub static CAPTURE_STATS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// SOTC_PERF frame tail, summed over frames (ns after the graphics CP finished
+/// a frame): frames, its last batch's fence, its actions performed, the
+/// title's next submission, the CP taking it up.
+pub static TAIL_STATS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+
 fn gfx_thread() {
     crate::log::set_thread_name("GPU-gfx");
     crate::thread::raise_priority();
@@ -459,15 +657,41 @@ fn gfx_thread() {
     let mut busy = std::time::Duration::ZERO;
     let mut processed: u64 = 0;
     let started = std::time::Instant::now();
+    let mut frame_end: Option<u64> = None;
+    // (Experiment `tune gfx_core`: applied when it changes.)
+    let mut core = (-1i64, 0i64, -1i64, 0i64);
     loop {
+        let want = (crate::tune::get(crate::tune::GFX_CORE), crate::tune::get(crate::tune::GFX_CORE_SOFT), crate::tune::get(crate::tune::CS_CORE), crate::tune::get(crate::tune::CCD_SPLIT));
+        if want != core {
+            core = want;
+            crate::info!("gfx_core: {}", crate::thread::dedicate_core(core.0, core.1 != 0, core.2, core.3));
+        }
         set_phase(phase::IDLE, 0);
         let mut s = {
             let mut g = q.pending.lock();
+            // (`tune cs_on_gfx`: the compute queues' threads run them while
+            // this waits for the title.)
+            if g.is_empty() {
+                compute_handback();
+            }
             while g.is_empty() {
                 q.cv.wait(&mut g);
             }
             g.pop_front().unwrap()
         };
+        // (SOTC_PERF: what the graphics CP waited for since the last frame.)
+        if let Some(t0) = frame_end.take() {
+            let now = render::tail_ns();
+            let arrived = now.saturating_sub(s.submitted.elapsed().as_nanos() as u64);
+            let (fence, done) = render::tail_times();
+            if done != 0 {
+                TAIL_STATS[0].fetch_add(1, Ordering::Relaxed);
+                TAIL_STATS[1].fetch_add(fence.saturating_sub(t0), Ordering::Relaxed);
+                TAIL_STATS[2].fetch_add(done.saturating_sub(t0), Ordering::Relaxed);
+                TAIL_STATS[3].fetch_add(arrived.saturating_sub(t0), Ordering::Relaxed);
+                TAIL_STATS[4].fetch_add(now.saturating_sub(t0), Ordering::Relaxed);
+            }
+        }
         set_phase(phase::PACKET, s.dcb.first().map(|d| d.0).unwrap_or(0));
         if let Some(r) = render::RENDERER.lock().as_mut() {
             r.new_epoch(render::EpochKind::Graphics);
@@ -476,6 +700,10 @@ fn gfx_thread() {
         let has_flip = s.flip.is_some();
         let captured = std::sync::Arc::new(std::mem::take(&mut s.captured));
         let exec_captured = if pm4_capture() { captured.clone() } else { std::sync::Arc::new(cp::Captured::new()) };
+        // (Once started, the prepare thread sees every submission: its
+        // register state follows the CP's even while results are not used.)
+        let decode = crate::tune::get(crate::tune::DECODED_CP) != 0;
+        let decoded = if decode || crate::tune::get(crate::tune::PREP_AHEAD) != 0 || prepahead::started() { prepahead::submit(&s.dcb, &s.ccb, exec_captured.clone(), decode) } else { None };
         let mut de = Stream::chained(exec_captured.clone());
         let mut ce = Stream::chained(exec_captured.clone());
         for (i, &(addr, dw)) in s.dcb.iter().enumerate() {
@@ -501,12 +729,32 @@ fn gfx_thread() {
                 ce.chain(a, n);
             }
         }
-        cp.run(&mut de, &mut ce, &mut hooks);
+        match &decoded {
+            Some(d) => cp.run_decoded(d, &mut hooks),
+            None => cp.run(&mut de, &mut ce, &mut hooks),
+        }
+        // (SOTC_PM4_CHECK: every captured buffer - indirect ones too - against
+        // guest memory once the submission has executed.)
+        if pm4_check() {
+            for (&addr, snap) in captured.iter() {
+                let now = read_dwords(addr, snap.len() as u32);
+                let diffs: Vec<usize> = (0..now.len()).filter(|&k| now[k] != snap[k]).collect();
+                if !diffs.is_empty() {
+                    static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+                    let show: Vec<String> = if N.fetch_add(1, Ordering::Relaxed) < 40 { diffs.iter().take(8).map(|&k| format!("+{:#x}: {:08x}->{:08x}", k * 4, snap[k], now[k])).collect() } else { Vec::new() };
+                    crate::warn!("gfx: command buffer {addr:#x} ({} dw) was rewritten by the end of its execution: {} dwords differ; queue depth {}; {}", snap.len(), diffs.len(), q.pending.lock().len(), show.join(" "));
+                }
+            }
+        }
         // (Coalescing, `tune::COALESCE`: the next queued submission continues
         // this batch; its end-of-pipe actions stay pending in the CP, where
         // memory waits on them are resolved as before.)
         let coalesce = !has_flip && crate::tune::get(crate::tune::COALESCE) != 0 && !q.pending.lock().is_empty();
         if !coalesce {
+            // (SOTC_GPU_PROFILE: the frame's last batch, profiled apart.)
+            if has_flip && render::gpu_profile_on() {
+                render::TAIL_PROFILE.store(true, Ordering::Relaxed);
+            }
             cp.commit(&mut hooks);
             // Close the batch at the end of each title submission so shader
             // results the title may poll for reach memory without further work.
@@ -514,6 +762,7 @@ fn gfx_thread() {
                 r.submit_batch(Vec::new());
             }
         }
+        render::TAIL_PROFILE.store(false, Ordering::Relaxed);
         if let Some(f) = s.flip {
             let ended = FRAMES.fetch_add(1, Ordering::Relaxed);
             if render::TRACE_REQUEST.load(Ordering::Relaxed) == ended {
@@ -530,6 +779,7 @@ fn gfx_thread() {
             }
             // New pipelines reach the on-disk cache within half a minute.
             render::save_pipeline_cache(std::time::Duration::from_secs(30));
+            manifest::flush();
             if let Some(r) = render::RENDERER.lock().as_mut() {
                 // Submit (no wait): presentation is ordered after it on the queue.
                 r.submit_batch(Vec::new());
@@ -552,6 +802,12 @@ fn gfx_thread() {
             }
             let timing = crate::pacing::FlipTiming { submitted: s.submitted, queue: t_start.saturating_duration_since(s.submitted), process: t_start.elapsed() };
             crate::hle::libs::videoout::gpu_flip(f.handle, f.index, f.mode, f.arg, timing);
+            if render::perf_on() {
+                if let Some(seq) = render::RENDERER.lock().as_ref().map(|r| r.last_seq) {
+                    render::tail_mark(seq);
+                    frame_end = Some(render::tail_ns());
+                }
+            }
         }
         busy += t_start.elapsed();
         GFX_CPU_100NS.store(thread_cpu_100ns(), Ordering::Relaxed);
@@ -563,32 +819,64 @@ fn gfx_thread() {
         let n = processed;
         if n <= 3 || n % 600 == 0 || REPORT_REQUEST.swap(false, Ordering::Relaxed) {
             crate::info!("gfx: submission {} done; busy {:.1}s of {:.1}s; queued {}; stats {:?}", n, busy.as_secs_f64(), started.elapsed().as_secs_f64(), q.pending.lock().len(), cp.stats);
-            if let Some(r) = render::RENDERER.lock().as_ref() {
-                crate::info!("renderer: draws {} dispatches {} skipped {} images {} pipelines {}; write-backs skipped for reused memory {}; reused render targets sampled from guest memory {}; texture validations settled by edge pages {}", r.draws, r.dispatches, r.skipped, r.image_count(), r.pipeline_count(), r.reused_skips(), r.reused_targets(), r.edge_skips());
+            if let Some(r) = render::RENDERER.lock().as_mut() {
+                let images = r.image_count();
+                crate::info!("renderer: draws {} dispatches {} skipped {} images {} pipelines {}; write-backs skipped for reused memory {}; reused render targets sampled from guest memory {}; texture validations settled by edge pages {}; depth views: cropped copies {} ({} by compute), direct for texel loads {}; color shadows: copies {}, texel-load lookups {} ({} served by the target)", r.draws, r.dispatches, r.skipped, images, r.pipeline_count(), r.reused_skips(), r.reused_targets(), r.edge_skips(), render::DEPTH_VIEWS[0].load(std::sync::atomic::Ordering::Relaxed), render::DEPTH_VIEWS[2].load(std::sync::atomic::Ordering::Relaxed), render::DEPTH_VIEWS[1].load(std::sync::atomic::Ordering::Relaxed), render::SHADOW_VIEWS[0].load(std::sync::atomic::Ordering::Relaxed), render::SHADOW_VIEWS[1].load(std::sync::atomic::Ordering::Relaxed), render::SHADOW_VIEWS[2].load(std::sync::atomic::Ordering::Relaxed));
                 let ub = r.upload_bytes;
-                crate::info!("buffer copies: written {} MiB, misaligned {} MiB, pending writes {} MiB, indices {} MiB; read-only bindings reusing a copy of this batch {} ({} MiB not copied)", ub[0] >> 20, ub[1] >> 20, ub[2] >> 20, ub[3] >> 20, r.upload_memo_hits[0], r.upload_memo_hits[1] >> 20);
-                crate::info!("render targets (de)tiled on the GPU: reloads {}, write-backs {}; textures detiled on the GPU {}; ring-full retries {}", r.gpu_remaps[0], r.gpu_remaps[1], r.gpu_tex_uploads, r.ring_retries);
+                crate::info!("buffer copies: written {} MiB, misaligned {} MiB, pending writes {} MiB, indices {} MiB; read-only copies reused {} times ({} MiB; {} made by an earlier batch); read-only copies into the BAR ring {} ({} MiB; {} to the host ring for want of room); index data from the mirror {} draws ({} MiB)", ub[0] >> 20, ub[1] >> 20, ub[2] >> 20, ub[3] >> 20, r.upload_reused.0, r.upload_reused.1 >> 20, r.upload_xreused, r.bar_uploads.0, r.bar_uploads.1 >> 20, r.bar_uploads.2, r.index_mirrored.0, r.index_mirrored.1 >> 20);
+                crate::info!("render targets (de)tiled on the GPU: reloads {}, write-backs {}; linear images written back for CPU reads {} ({} on the CPU); textures detiled on the GPU {}; ring-full retries {}", r.gpu_remaps[0], r.gpu_remaps[1], r.readbacks()[0] + r.readbacks()[1], r.readbacks()[0], r.gpu_tex_uploads, r.ring_retries);
+                let ((hp, hs), (dp, ds)) = r.ring_peaks();
+                crate::info!("rings since last report: host peak {} of {} MiB per segment, device peak {} of {} MiB", hp >> 20, hs >> 20, dp >> 20, ds >> 20);
                 let mips: Vec<String> = render::GPU_MIP_STAT_NAMES.iter().zip(render::GPU_MIP_STATS.iter()).map(|(n, v)| format!("{n} {}", v.load(Ordering::Relaxed))).collect();
                 crate::info!("GPU mip-chain/BC texture path: {}", mips.join(", "));
-                crate::info!("texture validations: {} unwritten, {} hashed ({} MiB hashed in total)", r.writes.clean, r.writes.dirty, r.hashed_bytes >> 20);
+                let vols: Vec<String> = render::VOLUME_STAT_NAMES.iter().zip(render::VOLUME_STATS.iter()).map(|(n, v)| format!("{n} {}", v.load(Ordering::Relaxed))).collect();
+                crate::info!("thick volume textures on the GPU (left to the CPU by reason): {} ({} MiB)", vols.join(", "), render::VOLUME_EDGE_BYTES.load(Ordering::Relaxed) >> 20);
+                let (clean, dirty) = (r.mem().writes.clean, r.mem().writes.dirty);
+                crate::info!("texture validations: {clean} unwritten, {dirty} hashed ({} MiB hashed in total)", r.hashed_bytes >> 20);
                 let cf: Vec<u64> = shaders::CONTROL_FLOW.iter().map(|c| c.load(Ordering::Relaxed)).collect();
                 crate::info!("shader translations: {} straight-line, {} structured, {} as a dispatcher loop", cf[0], cf[1], cf[2]);
-                crate::info!(
-                    "compute pipeline prefetch: {} built ahead, {} taken by dispatches, {} ms waited for builds in progress",
-                    prefetch::PREFETCHED.load(Ordering::Relaxed),
-                    prefetch::TAKEN.load(Ordering::Relaxed),
-                    prefetch::WAIT_NS.load(Ordering::Relaxed) / 1_000_000
-                );
                 if let Some((mib, n, copied, hits)) = r.vcache_stats() {
-                    let (big, valid, gran) = r.vcache_usage();
-                    let big: Vec<String> = big.iter().map(|(lo, m, v)| format!("{lo:#x} {m} MiB ({v} current)")).collect();
-                    crate::info!("VRAM mirrors: {mib} MiB in {n} windows ({valid} MiB of current pages; in 64 KiB / 1 / 2 / 4 MiB granules {} / {} / {} / {} MiB); {copied} MiB copied in; {hits} bindings served; windows of 64+ MiB: {}", gran[0], gran[1], gran[2], gran[3], big.join(", "));
+                    crate::info!("VRAM mirrors: {mib} MiB in {n} windows; {copied} MiB copied in; {hits} bindings served");
                 }
+                crate::info!("{}", r.map_sizes());
                 crate::info!("{}", r.vram_report());
+                crate::info!("{}", r.base_report());
                 crate::info!("EVENT_WRITE types: {}", cp::event_type_counts());
                 let k: Vec<u64> = render::SYNC_WAIT_KIND_NS.iter().map(|a| a.load(Ordering::Relaxed) / 1_000_000).collect();
-                crate::info!("CP sync waits (ms, total): for eop actions {}, write-backs {}, huge in-place writes {}, in-place writes {}; CP writes behind in-place reads {}; virtual waits {}, in-batch waits {}", k[0], k[1], k[2], k[3], k[4], cp.stats.virtual_waits, cp.stats.inbatch_waits);
-                crate::info!("shader preparations synchronized with GPU writes: {}; scatter dispatches narrowed: {}; copy/fill kernels as image operations: {}; fast clears decided on the GPU: {}", r.prepare_syncs, r.scatters, r.elided, r.meta_gpu);
+                crate::info!("CP sync waits (ms, total): for eop actions {}, write-backs {}, huge in-place writes {}, in-place writes {}; CP writes behind in-place reads {}; virtual waits {}, in-batch waits {}, waits met by other queues' queued writes {}; label writes queued behind end-of-pipe writes {}", k[0], k[1], k[2], k[3], k[4], cp.stats.virtual_waits, cp.stats.inbatch_waits, cp.stats.cross_waits, cp::DEFERRED_WRITES.load(Ordering::Relaxed));
+                let mut polls: Vec<(cp::PollKey, (u64, u64))> = cp::POLLS.lock().take().unwrap_or_default().into_iter().collect();
+                polls.sort_by(|a, b| b.1.1.cmp(&a.1.1));
+                let polls: Vec<String> = polls.iter().take(12).map(|((q, f, r, b, a), (n, us))| format!("q{q} func {f} ref {r:#x} {b:#x}->{a:#x}: {n}x {} ms", us / 1000)).collect();
+                crate::info!("WAIT_REG_MEM polls over 0.5 ms since last report (queue, test, value before -> when met): {}", polls.join("; "));
+                let cg: [u64; 8] = std::array::from_fn(|i| cp::CHAIN_GAPS[i].swap(0, Ordering::Relaxed));
+                if cg[0] != 0 {
+                    crate::info!(
+                        "graphics CP waits over 0.5 ms after queuing a label write a compute queue was waiting for: {} ({:.2} ms each on average); its work between that write and the wait {:.2} ms on average (under 0.1 ms {}, 0.1-0.5 {}, 0.5-1 {}, 1-2 {}, longer {})",
+                        cg[0],
+                        cg[2] as f64 / 1e3 / cg[0] as f64,
+                        cg[1] as f64 / 1e3 / cg[0] as f64,
+                        cg[3],
+                        cg[4],
+                        cg[5],
+                        cg[6],
+                        cg[7]
+                    );
+                }
+                let mut declines: Vec<(&str, u64)> = render::META_DECLINES.lock().take().unwrap_or_default().into_iter().collect();
+                declines.sort_by(|a, b| b.1.cmp(&a.1));
+                crate::info!(
+                    "shader preparations synchronized with GPU writes: {}; scatter dispatches narrowed: {}; copy/fill kernels as image operations: {}; mirror copy-ins around the window's own writes: {}; DMA copies on the GPU through mirrors: {}; fast clears decided on the GPU: {} (left to the CPU since last report: {:?})",
+                    r.prepare_syncs,
+                    r.scatters,
+                    r.elided,
+                    r.copyin_kept,
+                    r.dma_mirror,
+                    r.meta_gpu,
+                    declines
+                );
+                wbprobe::report();
+                lazywb::report();
+                cpuwatch::report();
                 let mut sites: Vec<(u32, u64)> = render::FLUSH_SITES.lock().take().unwrap_or_default().into_iter().collect();
                 sites.sort_by(|a, b| b.1.cmp(&a.1));
                 crate::info!("synchronizing flushes by render.rs line (count; 100000+line: wait microseconds) since last report: {:?}", &sites[..sites.len().min(12)]);
@@ -601,6 +889,30 @@ fn gfx_thread() {
                 let mut b: Vec<(u32, u64)> = render::BARRIER_SITES.lock().take().unwrap_or_default().into_iter().collect();
                 b.sort_by(|x, y| y.1.cmp(&x.1));
                 crate::info!("full barriers by render.rs line since last report: {:?}", &b[..b.len().min(14)]);
+                let (emitted, skipped) = std::mem::take(&mut r.hz_stats);
+                let [args, unknown, conflict] = std::mem::take(&mut r.hz_reasons);
+                let mut other: Vec<(u32, u64)> = std::mem::take(&mut r.hz_other_lines).into_iter().collect();
+                other.sort_by(|x, y| y.1.cmp(&x.1));
+                crate::info!("barriers before dispatches since last report: {emitted} emitted, {skipped} left out (no conflicting accesses; tune dispatch_hazards); needed for indirect arguments {args}, untracked resources {unknown}, conflicting accesses {conflict}, other unordered work by render.rs line {:?}", &other[..other.len().min(10)]);
+                if render::perf_on() {
+                    // (Whether the title synchronized between consecutive
+                    // dispatches of a CP: GCN overlaps them otherwise.)
+                    for (class, name) in [(0usize, "graphics"), (1, "compute")] {
+                        let why: Vec<String> = ["indirect arguments", "untracked", "conflicts", "unordered work"]
+                            .iter()
+                            .enumerate()
+                            .map(|(r, n)| {
+                                let a = render::BARRIER_WHY[class][r][0].swap(0, Ordering::Relaxed);
+                                let b = render::BARRIER_WHY[class][r][1].swap(0, Ordering::Relaxed);
+                                format!("{n} {a} without / {b} with")
+                            })
+                            .collect();
+                        let mut masks: Vec<(usize, u64, u64)> = (0..128).map(|m| (m, render::DISPATCH_SYNC[class][m].0.swap(0, Ordering::Relaxed), render::DISPATCH_SYNC[class][m].1.swap(0, Ordering::Relaxed))).filter(|e| e.1 != 0).collect();
+                        masks.sort_by(|a, b| b.1.cmp(&a.1));
+                        let ms: Vec<String> = masks.iter().take(8).map(|&(m, n, b)| format!("{m:#04x}: {n} ({b} behind a barrier)")).collect();
+                        crate::info!("{name} dispatches by synchronizing packets since the previous dispatch (bits: 1 CS partial flush, 2 other events, 4 acquire, 8 wait, 16 release, 32 CP write, 64 draw): {}; barriers by reason, without / with title synchronization since: {}", ms.join(", "), why.join(", "));
+                    }
+                }
                 if render::perf_on() {
                     let mut bs: Vec<((&str, u32), (u64, u64))> = render::BATCH_SITES.lock().take().unwrap_or_default().into_iter().collect();
                     bs.sort_by(|x, y| y.1 .0.cmp(&x.1 .0));
@@ -616,6 +928,7 @@ fn gfx_thread() {
                         ("render targets made older than guest memory by buffer writes (writer, range, target)", &render::NEWER_SITES),
                         ("render-target reloads (target, at shader)", &render::RELOAD_SITES),
                         ("shader preparations that waited for pending GPU writes (reader, address, write)", &render::GUARD_SITES),
+                        ("upload copies with forwards of pending GPU writes (read range, reader, write)", &render::FORWARD_SITES),
                     ] {
                         let mut v: Vec<(String, u64)> = m.lock().take().unwrap_or_default().into_iter().collect();
                         v.sort_by(|x, y| y.1.cmp(&x.1));
@@ -623,6 +936,22 @@ fn gfx_thread() {
                         for (s, n) in v.iter().take(12) {
                             crate::info!("  {n:6}x {s}");
                         }
+                    }
+                }
+                if render::perf_on() {
+                    // (Where renderer-lock holds first took the image state.)
+                    let mut v: Vec<(u32, String)> = Vec::new();
+                    for (i, a) in render::IMG_FIRST.iter().enumerate() {
+                        let n = a.swap(0, Ordering::Relaxed);
+                        if n != 0 {
+                            let (class, line) = (i / render::IMG_FIRST_LINES, i % render::IMG_FIRST_LINES);
+                            v.push((n, format!("{} render.rs:{line}{}", if class & 2 != 0 { "compute" } else { "graphics" }, if class & 1 != 0 { " (memory model held)" } else { "" })));
+                        }
+                    }
+                    v.sort_by(|x, y| y.0.cmp(&x.0));
+                    crate::info!("renderer-lock holds that took the image state, where they first took it, since last report: {} sites, {} holds", v.len(), v.iter().map(|x| x.0 as u64).sum::<u64>());
+                    for (n, s) in v.iter().take(16) {
+                        crate::info!("  {n:7}x {s}");
                     }
                 }
                 if render::gpu_profile_on() {
@@ -640,8 +969,33 @@ fn gfx_thread() {
                     kinds.sort_by(|a, b| b.1 .1.cmp(&a.1 .1));
                     let kinds: Vec<String> = kinds.iter().map(|(k, (n, ns))| format!("{k} {:.1} ms ({n}x)", *ns as f64 / 1e6)).collect();
                     crate::info!("GPU profile by kind: {}", kinds.join(", "));
-                    for (label, n, ns) in prof.iter().take(40) {
+                    for (label, n, ns) in prof.iter().filter(|p| !p.0.starts_with("tail: ")).take(40) {
                         crate::info!("  {:9.2} ms {:6}x {:8.1} us  {}", *ns as f64 / 1e6, n, *ns as f64 / 1e3 / *n as f64, label);
+                    }
+                    // (Dispatches by queue: all, single-workgroup ones, those behind a full barrier.)
+                    let mut by_q: std::collections::BTreeMap<String, [(u64, u64); 3]> = std::collections::BTreeMap::new();
+                    for (label, n, ns) in prof.iter().map(|p| (p.0.trim_start_matches("tail: "), p.1, p.2)) {
+                        let Some((q, rest)) = label.split_once(" cs ") else { continue };
+                        let e = by_q.entry(q.to_string()).or_insert([(0, 0); 3]);
+                        e[0].0 += n;
+                        e[0].1 += ns;
+                        if rest.contains(" 1 group") {
+                            e[1].0 += n;
+                            e[1].1 += ns;
+                        }
+                        if rest.contains("+barrier") {
+                            e[2].0 += n;
+                            e[2].1 += ns;
+                        }
+                    }
+                    let qs: Vec<String> = by_q.iter().map(|(q, e)| format!("{q}: {} dispatches {:.1} ms (single-workgroup {} {:.1} ms, behind a full barrier {} {:.1} ms)", e[0].0, e[0].1 as f64 / 1e6, e[1].0, e[1].1 as f64 / 1e6, e[2].0, e[2].1 as f64 / 1e6)).collect();
+                    crate::info!("GPU profile, dispatches by queue: {}", qs.join("; "));
+                    let tail: Vec<&(String, u64, u64)> = prof.iter().filter(|p| p.0.starts_with("tail: ")).collect();
+                    if !tail.is_empty() {
+                        crate::info!("GPU profile of frames' last batches: {:.1} ms in {} timed operations", tail.iter().map(|p| p.2).sum::<u64>() as f64 / 1e6, tail.iter().map(|p| p.1).sum::<u64>());
+                        for (label, n, ns) in tail.iter().take(15).map(|p| (&p.0, p.1, p.2)) {
+                            crate::info!("  {:9.2} ms {:6}x {:8.1} us  {}", ns as f64 / 1e6, n, ns as f64 / 1e3 / n as f64, label);
+                        }
                     }
                 }
                 for (m, c) in r.top_reports(6) {
@@ -649,6 +1003,44 @@ fn gfx_thread() {
                 }
                 let parts: Vec<String> = render::PROF_NAMES.iter().zip(r.prof.iter()).map(|(n, d)| format!("{n} {:.2}s", d.as_secs_f64())).collect();
                 crate::info!("renderer time: {}", parts.join(", "));
+                let pc = |i: usize| (render::PIPE_CREATES[i].0.load(Ordering::Relaxed), render::PIPE_CREATES[i].1.load(Ordering::Relaxed) as f64 / 1e9);
+                let (g, c) = (pc(0), pc(1));
+                crate::info!(
+                    "pipelines created so far: graphics {} ({:.2} s), compute {} ({:.2} s); by compile workers {} ({:.2} s); draws left out while their pipeline compiled (new_shaders skip) {}",
+                    g.0,
+                    g.1,
+                    c.0,
+                    c.1,
+                    pcompile::DONE.load(Ordering::Relaxed),
+                    pcompile::BUSY_NS.load(Ordering::Relaxed) as f64 / 1e9,
+                    render::SKIPPED_DRAWS.load(Ordering::Relaxed)
+                );
+                let a: [u64; 12] = std::array::from_fn(|i| render::AHEAD_STATS[i].load(Ordering::Relaxed));
+                crate::info!(
+                    "pipelines started ahead by the prepare thread: graphics {} (CP took {}, made {} itself, {} with a different key), compute {} (took {}; made itself for {} direct and {} indirect dispatches of the graphics queue, {} of the compute queues); {} dropped for the CP's; {} compiled when taken, taken {:.1} ms after queueing on average",
+                    a[0],
+                    a[2],
+                    a[4],
+                    a[6],
+                    a[1],
+                    a[3],
+                    a[5],
+                    a[8],
+                    a[9],
+                    a[7],
+                    a[10],
+                    a[11] as f64 / 1e3 / (a[2] + a[3]).max(1) as f64
+                );
+                if shaders::compile_probe() {
+                    let (l0, l1) = shaders::probe_labels();
+                    let p: Vec<String> = (0..2)
+                        .map(|k| {
+                            let v: [u64; 4] = std::array::from_fn(|i| render::COMPILE_PROBE[k][i].load(Ordering::Relaxed));
+                            format!("{} {} pipelines {:.2} s as used, {:.2} s {l0}, {:.2} s {l1}", ["graphics", "compute"][k], v[0], v[1] as f64 / 1e9, v[2] as f64 / 1e9, v[3] as f64 / 1e9)
+                        })
+                        .collect();
+                    crate::info!("compile probe: {}", p.join("; "));
+                }
             }
         }
     }
@@ -662,9 +1054,14 @@ pub fn map_compute_queue(pipe: u32, queue: u32, base: u64, size_dw: u32, read_pt
         return 0x8026_0001u32 as i32;
     }
     let vq = (pipe * 8 + queue + 1) as usize;
+    let name = format!("GPU-acb{pipe}.{queue}");
+    let mut cp = CommandProcessor::new(&name);
+    cp.queue = vq;
+    cp.nonblocking = true;
     let cq: &'static ComputeQueue = Box::leak(Box::new(ComputeQueue {
-        ring: Mutex::new(ComputeRing { base, size_dw, read_ptr_addr: read_ptr, read_dw: 0, pending_to: None, scanned_dw: 0 }),
+        ring: Mutex::new(ComputeRing { base, size_dw, read_ptr_addr: read_ptr, read_dw: 0, pending_to: None }),
         cv: Condvar::new(),
+        exec: Mutex::new(QueueExec { cp, hooks: render::VkHooks { fallback: NullRenderer { logged: 0, gfx: false } }, run: None }),
     }));
     {
         let mut c = COMPUTE.lock();
@@ -672,8 +1069,9 @@ pub fn map_compute_queue(pipe: u32, queue: u32, base: u64, size_dw: u32, read_pt
             c.resize(vq + 1, None);
         }
         c[vq] = Some(cq);
+        CQ_PTRS[vq].store(cq as *const ComputeQueue as *mut ComputeQueue, Ordering::Release);
+        CQ_MAX.fetch_max(vq + 1, Ordering::AcqRel);
     }
-    let name = format!("GPU-acb{pipe}.{queue}");
     let tname = name.clone();
     crate::thread::spawn_host(&name, 8 << 20, Box::new(move || compute_thread(cq, tname, vq))).expect("compute thread");
     crate::info!("compute queue pipe {pipe} queue {queue} ring {base:#x} ({size_dw} dw) rptr {read_ptr:#x} -> vqueue {vq}");
@@ -687,66 +1085,64 @@ pub fn ding_dong(vq: u32, next_dw: u32) {
     let c = COMPUTE.lock().get(vq as usize).copied().flatten();
     match c {
         Some(cq) => {
-            let (base, size, from, to) = {
-                let mut r = cq.ring.lock();
-                r.pending_to = Some(next_dw);
-                let to = next_dw & (r.size_dw - 1);
-                let from = std::mem::replace(&mut r.scanned_dw, to);
-                (r.base, r.size_dw, from, to)
-            };
+            cq.ring.lock().pending_to = Some(next_dw);
+            DOORBELLS.fetch_add(1, Ordering::Relaxed);
             cq.cv.notify_one();
-            prefetch::scan_ring(base, size, from, to);
         }
         None => crate::error!("sceGnmDingDong on unmapped vqueue {vq}"),
     }
 }
 
+/// Whether every mapped compute queue is idle: its ring executed and no
+/// newer work rung (`render::try_early_eop`).
+pub fn compute_queues_idle() -> bool {
+    let c = COMPUTE.lock();
+    c.iter().enumerate().all(|(vq, q)| match q {
+        None => true,
+        Some(q) => (QPHASE[vq & 63].load(Ordering::Relaxed) >> 56) as u8 == phase::IDLE && q.ring.lock().pending_to.is_none(),
+    })
+}
+
 fn compute_thread(cq: &'static ComputeQueue, name: String, vq: usize) {
     crate::log::set_thread_name(&name);
     crate::thread::raise_priority();
-    let mut cp = CommandProcessor::new(&name);
-    cp.queue = vq;
-    let mut hooks = render::VkHooks { fallback: NullRenderer { logged: 0, gfx: false } };
     loop {
-        let (base, size, from, to, rptr) = {
-            set_qphase(vq, phase::IDLE, 0);
+        // (`tune cs_on_gfx`: while the graphics CP runs the compute queues,
+        // this thread leaves the queue to it - woken by a doorbell, by the
+        // graphics CP going idle, or after `cs_defer_us` to look again.)
+        if gfx_services_compute() {
+            // (Without work under way or rung, until a doorbell or the
+            // hand-back; with it, also to step in should the graphics CP stop
+            // looking - blocked in a GPU wait.)
+            let busy = cq.exec.try_lock().is_none_or(|e| e.run.is_some());
+            let defer = std::time::Duration::from_micros(crate::tune::get(crate::tune::CS_DEFER_US).max(1) as u64);
             let mut r = cq.ring.lock();
-            while r.pending_to.is_none() {
+            if busy || r.pending_to.is_some() {
+                let _ = cq.cv.wait_for(&mut r, defer);
+            } else {
                 cq.cv.wait(&mut r);
             }
-            let to = r.pending_to.take().unwrap() & (r.size_dw - 1);
-            (r.base, r.size_dw, r.read_dw, to, r.read_ptr_addr)
-        };
-        // The title may have written guest memory before ringing: textures
-        // and cached buffers this queue's work reads are validated again.
-        if let Some(r) = render::RENDERER.lock().as_mut() {
-            r.new_epoch(render::EpochKind::Compute);
+            continue;
         }
-        // Execute [from, to) with wrap-around.
-        let mut pos = from;
-        while pos != to {
-            let end = if to > pos { to } else { size };
-            let mut s = Stream::new(base + pos as u64 * 4, end - pos);
-            cp.run_single(&mut s, Engine::Compute, &mut hooks);
-            pos = end % size;
-        }
-        set_qphase(vq, phase::SUBMIT_WAIT, to as u64);
-        cp.commit(&mut hooks);
-        if let Some(r) = render::RENDERER.lock().as_mut() {
-            r.submit_batch(Vec::new());
-        }
-        if std::env::var_os("SOTC_COMPUTE_LOG").is_some() {
-            let mut words = Vec::new();
-            let mut p = from;
-            while p != to && words.len() < 64 {
-                words.push(format!("{:08x}", unsafe { std::ptr::read_volatile((base + p as u64 * 4) as *const u32) }));
-                p = (p + 1) % size;
+        let seen = render::label_gen();
+        // (Paused for the graphics CP once it looks for compute work again.)
+        let p = advance(cq, vq, &mut cq.exec.lock(), &mut gfx_services_compute);
+        match p {
+            Progress::Done | Progress::Paused => {}
+            // (A memory wait: retried once labels change or after 100 us -
+            // the title's CPU writes are seen by polling.)
+            Progress::Blocked => {
+                render::wait_labels(seen, std::time::Duration::from_micros(100));
             }
-            crate::info!("compute vq {vq}: executed [{from:#x}, {to:#x}) packets {}: {}", cp.stats.packets, words.join(" "));
-        }
-        cq.ring.lock().read_dw = to;
-        if rptr != 0 {
-            unsafe { std::ptr::write_volatile(rptr as *mut u32, to) };
+            Progress::Idle => {
+                if crate::tune::get(crate::tune::EARLY_EOP) != 0 && cq.ring.lock().pending_to.is_none() {
+                    render::try_early_eop();
+                }
+                let mut r = cq.ring.lock();
+                while r.pending_to.is_none() {
+                    cq.cv.wait(&mut r);
+                }
+            }
         }
     }
 }
@@ -851,6 +1247,7 @@ struct PerfSnap {
     passes: u64,
     harvests: u64,
     harvest_pages: u64,
+    harvest_ns: u64,
     ww_cached: u64,
     cpu_epochs: u64,
     gfx_cpu: u64,
@@ -858,7 +1255,18 @@ struct PerfSnap {
     batches: u64,
     dprof: [u64; 8],
     dprof_draws: u64,
+    cprof: [[u64; 7]; 2],
+    cprof_n: [u64; 2],
+    target_hits: (u64, u64),
+    desc_template_uses: (u64, u64),
+    tex_path_hits: (u64, u64),
+    tex_memo_hits: u64,
     dsub: [u64; 6],
+    bsub: [u64; 11],
+    bcnt: [u64; 11],
+    image_reuse: (u64, u64),
+    pro_ops: u64,
+    pro_barriers: u64,
     tsc: u64,
 }
 
@@ -908,9 +1316,9 @@ fn perf_log(prev: &mut Option<PerfSnap>) {
     if !*ON.get_or_init(|| std::env::var_os("SOTC_PERF").is_some()) {
         return;
     }
-    let Some(g) = render::RENDERER.try_lock_for(std::time::Duration::from_millis(200)) else { return };
-    let Some(r) = g.as_ref() else { return };
-    let now = PerfSnap {
+    let Some(mut g) = render::RENDERER.try_lock_for(std::time::Duration::from_millis(200)) else { return };
+    let Some(r) = g.as_mut() else { return };
+    let mut now = PerfSnap {
         frames: FRAMES.load(Ordering::Relaxed),
         draws: r.draws,
         dispatches: r.dispatches,
@@ -925,17 +1333,68 @@ fn perf_log(prev: &mut Option<PerfSnap>) {
         passes: render::PASS_BEGINS.load(Ordering::Relaxed),
         harvests: crate::mem::HARVESTS.load(Ordering::Relaxed),
         harvest_pages: crate::mem::HARVEST_PAGES.load(Ordering::Relaxed),
-        ww_cached: r.writes.cached,
+        harvest_ns: crate::mem::HARVEST_NS.load(Ordering::Relaxed),
+        ww_cached: r.mem().writes.cached,
         cpu_epochs: CPU_EPOCH.load(Ordering::Relaxed),
         gfx_cpu: GFX_CPU_100NS.load(Ordering::Relaxed),
         proc_cpu: process_cpu_100ns(),
         batches: r.last_seq,
         dprof: r.dprof,
         dprof_draws: r.dprof_draws,
+        cprof: r.cprof,
+        cprof_n: r.cprof_n,
+        target_hits: r.target_hits,
+        desc_template_uses: r.desc_template_uses,
+        tex_path_hits: r.tex_path_hits,
+        tex_memo_hits: r.tex_memo_hits,
         dsub: r.dsub,
+        bsub: r.bsub,
+        bcnt: r.bcnt,
+        image_reuse: r.image_reuse,
+        pro_ops: r.pro_ops,
+        pro_barriers: render::PRO_BARRIERS.load(Ordering::Relaxed),
         tsc: unsafe { core::arch::x86_64::_rdtsc() },
     };
+    // (The compute queues' renderer, `cs_inst`: its counters added - its lock
+    // taken after the graphics renderer's is released; batches counted over
+    // both.)
     drop(g);
+    if render::cs_inst() {
+        if let Some(c) = render::RENDERER_CS.try_lock_for(std::time::Duration::from_millis(200)).as_mut().and_then(|g| g.as_mut()) {
+            now.draws += c.draws;
+            now.dispatches += c.dispatches;
+            now.uploads += c.uploads;
+            now.hashed += c.hashed_bytes;
+            now.dprof_draws += c.dprof_draws;
+            now.pro_ops += c.pro_ops;
+            for i in 0..6 {
+                now.flushes[i] += c.flushes[i];
+                now.dsub[i] += c.dsub[i];
+            }
+            for i in 0..7 {
+                now.prof[i] += c.prof[i];
+            }
+            for i in 0..8 {
+                now.dprof[i] += c.dprof[i];
+            }
+            for k in 0..2 {
+                now.cprof_n[k] += c.cprof_n[k];
+                for i in 0..7 {
+                    now.cprof[k][i] += c.cprof[k][i];
+                }
+            }
+            for i in 0..11 {
+                now.bsub[i] += c.bsub[i];
+                now.bcnt[i] += c.bcnt[i];
+            }
+            now.tex_memo_hits += c.tex_memo_hits;
+            for (a, b) in [(&mut now.target_hits, c.target_hits), (&mut now.desc_template_uses, c.desc_template_uses), (&mut now.tex_path_hits, c.tex_path_hits), (&mut now.image_reuse, c.image_reuse)] {
+                a.0 += b.0;
+                a.1 += b.1;
+            }
+        }
+        now.batches = render::submitted_seq();
+    }
     if let Some(p) = prev {
         let fl: Vec<String> = render::FLUSH_REASONS.iter().zip(now.flushes.iter().zip(p.flushes.iter())).filter(|(_, (a, b))| a != b).map(|(n, (a, b))| format!("{n} {}", a - b)).collect();
         let pr: Vec<String> = render::PROF_NAMES.iter().zip(now.prof.iter().zip(p.prof.iter())).map(|(n, (a, b))| format!("{n} {}ms", (*a - *b).as_millis())).collect();
@@ -954,12 +1413,148 @@ fn perf_log(prev: &mut Option<PerfSnap>) {
         let now_t = std::time::Instant::now();
         let secs = LAST_T.lock().replace(now_t).map_or(1.0, |t| now_t.duration_since(t).as_secs_f64().max(1e-3));
         let hz = now.tsc.wrapping_sub(p.tsc) as f64 / secs;
+        render::TSC_PER_US.store((hz / 1e6) as u64, Ordering::Relaxed);
         let nd = now.dprof_draws.saturating_sub(p.dprof_draws).max(1) as f64;
         let ph: Vec<String> = render::DRAW_PHASES.iter().enumerate().map(|(i, n)| format!("{n} {:.1}", now.dprof[i].wrapping_sub(p.dprof[i]) as f64 / hz * 1e6 / nd)).collect();
         let ds: Vec<String> = render::DESC_PARTS.iter().enumerate().map(|(i, n)| format!("{n} {:.1}", now.dsub[i].wrapping_sub(p.dsub[i]) as f64 / hz * 1e6 / nd)).collect();
         crate::info!("draw µs/draw: {}; descriptor parts (all commands, per draw): {}", ph.join(", "), ds.join(", "));
+        let cs: Vec<String> = [(0usize, "graphics"), (1, "compute")]
+            .iter()
+            .map(|&(c, name)| {
+                let n = now.cprof_n[c].saturating_sub(p.cprof_n[c]).max(1) as f64;
+                let parts: Vec<String> = render::DISPATCH_PHASES.iter().enumerate().map(|(i, ph)| format!("{ph} {:.1}", now.cprof[c][i].wrapping_sub(p.cprof[c][i]) as f64 / hz * 1e6 / n)).collect();
+                format!("{name} ({}/s) {}", now.cprof_n[c] - p.cprof_n[c], parts.join(", "))
+            })
+            .collect();
+        let rep: Vec<String> = (0..2)
+            .map(|c| {
+                let n: [u64; 4] = std::array::from_fn(|k| render::DISPATCH_REPEATS[c][k].swap(0, Ordering::Relaxed));
+                format!("{} of {}: same shader {} (one resource differs {}, none {})", ["graphics", "compute"][c], n.iter().sum::<u64>(), n[1] + n[2] + n[3], n[2], n[3])
+            })
+            .collect();
+        crate::info!("dispatch µs/dispatch by queue: {}; binding what the dispatch before them bound: {}; engine copies done in guest memory by the CPU {}", cs.join("; "), rep.join(", "), render::CPU_COPIES.swap(0, Ordering::Relaxed));
+        // (The slot waits by where the awaited batch was.)
+        let sw: Vec<u64> = render::SLOT_WAIT_SPLIT.iter().map(|a| a.swap(0, Ordering::Relaxed)).collect();
+        let swaps = render::SLOT_SWAPS.swap(0, Ordering::Relaxed);
+        if sw[0] > 0 || swaps > 0 {
+            crate::info!("slot waits/s: {}, {:.1} ms before the recorder submitted the batch, {:.1} ms while the GPU ran it, {:.1} ms until the completion thread marked it done; {swaps} slots moved on before the completion thread (`slot_fence`)", sw[0], sw[1] as f64 / 1e6, sw[2] as f64 / 1e6, sw[3] as f64 / 1e6);
+        }
+        // Buffer bindings by path: count/s and µs each (all commands).
+        let bp: Vec<String> = render::BUFFER_PATHS
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| now.bcnt[*i] != p.bcnt[*i])
+            .map(|(i, n)| {
+                let c = now.bcnt[i] - p.bcnt[i];
+                format!("{n} {c} x {:.1} us", now.bsub[i].wrapping_sub(p.bsub[i]) as f64 / hz * 1e6 / c as f64)
+            })
+            .collect();
+        let fg = [render::FORGETS[0].swap(0, Ordering::Relaxed), render::FORGETS[1].swap(0, Ordering::Relaxed)];
+        let hf = [render::HOISTED_FWD[0].swap(0, Ordering::Relaxed), render::HOISTED_FWD[1].swap(0, Ordering::Relaxed)];
+        crate::info!("buffer bindings/s by path: {}; batch prologue operations {} (prologue barriers {}; forwards there for {} uploads, {} mirror copy-ins); upload-copy forgets {} over {} entries", bp.join(", "), now.pro_ops - p.pro_ops, now.pro_barriers - p.pro_barriers, hf[0], hf[1], fg[0], fg[1]);
+        // (SOTC_PERF=2: the shaders whose commands' descriptors cost most.)
+        if let Some(m) = render::SHADER_DESC.lock().take() {
+            let mut v: Vec<((u8, u64), render::ShaderDesc)> = m.into_iter().collect();
+            let all: u64 = v.iter().map(|e| e.1 .1).sum();
+            v.sort_by(|a, b| b.1 .1.cmp(&a.1 .1));
+            let us = |c: u64| c as f64 / hz * 1e6;
+            let top: Vec<String> = v
+                .iter()
+                .take(14)
+                .map(|((k, a), (n, c, pn, pc, dp))| {
+                    let paths: Vec<String> = (0..11).filter(|&i| pn[i] > 0).map(|i| format!("{} {:.1} x {:.1}", render::BUFFER_PATHS[i], pn[i] as f64 / *n as f64, us(pc[i]) / pn[i] as f64)).collect();
+                    // (Descriptor parts per command: sgpr data, images, samplers and the rest.)
+                    let parts: Vec<String> = [1usize, 3, 4].iter().filter(|&&i| dp[i] > 0).map(|&i| format!("{} {:.1}", render::DESC_PARTS[i], us(dp[i]) / *n as f64)).collect();
+                    format!("{} {a:#x} {n} x {:.1} us = {:.1} ms [{}] ({})", ["draw ps", "gfx cs", "acb cs"][*k as usize], us(*c) / *n as f64, us(*c) / 1e3, paths.join(", "), parts.join(", "))
+                })
+                .collect();
+            crate::info!("descriptors by shader (of {:.1} ms): {}", us(all) / 1e3, top.join("; "));
+        }
+        // (`shader_stats`: buffer bindings over 20 us, the costliest sites.)
+        if let Some(m) = render::SLOW_BINDINGS.lock().take() {
+            let mut v: Vec<((u8, u64, usize, u64, u64, usize), (u64, u64))> = m.into_iter().collect();
+            let all: u64 = v.iter().map(|e| e.1 .1).sum();
+            v.sort_by(|a, b| b.1 .1.cmp(&a.1 .1));
+            let us = |c: u64| c as f64 / hz * 1e6;
+            let top: Vec<String> = v
+                .iter()
+                .take(10)
+                .map(|((st, a, i, base, size, path), (n, c))| format!("{} {a:#x} #{i} {base:#x}+{size:#x} {}: {n} x {:.1} us", ["vs", "ps", "cs"][*st as usize], render::BUFFER_PATHS[*path], us(*c) / *n as f64))
+                .collect();
+            crate::info!("slow buffer bindings/s (over 20 us; {:.1} ms in all): {}", us(all) / 1e3, top.join("; "));
+        }
+        if render::shader_stats() {
+            let tp: Vec<String> = render::TEX_PATH
+                .iter()
+                .enumerate()
+                .filter_map(|(i, (c, n))| {
+                    let (c, n) = (c.swap(0, Ordering::Relaxed), n.swap(0, Ordering::Relaxed));
+                    (n > 0).then(|| format!("{} {n} x {:.1} us", render::TEX_PATH_NAMES[i], c as f64 / hz * 1e6 / n as f64))
+                })
+                .collect();
+            let slow = (render::TEX_SLOW.0.swap(0, Ordering::Relaxed), render::TEX_SLOW.1.swap(0, Ordering::Relaxed));
+            crate::info!("texture lookups by path/s: {}; over 100 us: {} ({:.1} ms)", tp.join(", "), slow.1, slow.0 as f64 / hz * 1e3);
+        }
+        // (Their steps: us each, count.)
+        static LAST_BP: Mutex<[(u64, u64); render::BPART_COUNT]> = Mutex::new([(0, 0); render::BPART_COUNT]);
+        let cur: [(u64, u64); render::BPART_COUNT] = std::array::from_fn(|i| (render::BPARTS[i].0.load(Ordering::Relaxed), render::BPARTS[i].1.load(Ordering::Relaxed)));
+        let prev = std::mem::replace(&mut *LAST_BP.lock(), cur);
+        let parts: Vec<String> = (0..render::BPART_COUNT)
+            .filter(|&i| cur[i].1 > prev[i].1)
+            .map(|i| format!("{} {:.2} us x {}", render::BPART_NAMES[i], (cur[i].0 - prev[i].0) as f64 / hz * 1e6 / (cur[i].1 - prev[i].1) as f64, cur[i].1 - prev[i].1))
+            .collect();
+        if !parts.is_empty() {
+            let x = [render::XBATCH[0].swap(0, Ordering::Relaxed), render::XBATCH[1].swap(0, Ordering::Relaxed)];
+            let xb: Vec<String> = render::XBATCH_BACK.iter().map(|a| a.swap(0, Ordering::Relaxed).to_string()).collect();
+            let v = [render::VBIND_STATS[0].swap(0, Ordering::Relaxed), render::VBIND_STATS[1].swap(0, Ordering::Relaxed), render::VBIND_STATS[2].swap(0, Ordering::Relaxed)];
+            let h: [u64; 5] = std::array::from_fn(|i| writes::HV_STATS[i].swap(0, Ordering::Relaxed));
+            let b: [u64; 4] = std::array::from_fn(|i| writes::BULK_STATS[i].swap(0, Ordering::Relaxed));
+            let wt: [u64; 3] = std::array::from_fn(|i| writes::WW_TIMES[i].swap(0, Ordering::Relaxed));
+            crate::info!("buffer binding steps/s: {}; read-only copies an earlier batch could have served (SOTC_PERF=2): {} same CPU epoch (1..6+ batches back: {}), {} same required epoch; mirror binding cache {} of {} ({} after a recheck); validation harvests {} ({} block runs, {} pages, {} written pages found, {} found none); bulk rounds {} ({} runs, {} pages, {} written pages found); write tracker wall ms: bulk rounds {:.1} (arming inside: see last), validation harvests {:.1}, cold-block arming {:.1}", parts.join("; "), x[0], xb.join("/"), x[1], v[0], v[1], v[2], h[0], h[1], h[2], h[3], h[4], b[0], b[1], b[2], b[3], wt[0] as f64 / 1e6, wt[1] as f64 / 1e6, wt[2] as f64 / 1e6);
+            let miss: Vec<String> = (0..2)
+                .map(|c| {
+                    let m: Vec<String> = render::VBIND_MISS_NAMES.iter().enumerate().map(|(i, n)| format!("{n} {}", render::VBIND_MISS[c][i].swap(0, Ordering::Relaxed))).collect();
+                    let s: Vec<String> = render::VBIND_MISS_SRC_NAMES.iter().enumerate().map(|(i, n)| format!("{n} {}", render::VBIND_MISS_SRC[c][i].swap(0, Ordering::Relaxed))).collect();
+                    format!("{}: {} (invalidated by {})", ["graphics", "compute"][c], m.join(", "), s.join(", "))
+                })
+                .collect();
+            crate::info!("mirror binding cache misses/s by queue and reason: {}", miss.join("; "));
+            let a: [u64; 7] = std::array::from_fn(|i| writes::ARM_STATS[i].swap(0, Ordering::Relaxed));
+            // (Mirror fills whose forwards failed, by reason / what they waited for.)
+            let fw: Vec<String> = (0..27)
+                .filter_map(|i| {
+                    let n = render::FILL_WAITS[i].0.swap(0, Ordering::Relaxed);
+                    let ns = render::FILL_WAITS[i].1.swap(0, Ordering::Relaxed);
+                    (n > 0).then(|| format!("reason {} {}: {n} x {:.0} us", i / 3, ["no wait", "this batch's write-back", "write-backs in flight"][i % 3], ns as f64 / n as f64 / 1e3))
+                })
+                .collect();
+            let uw: [u64; 4] = std::array::from_fn(|i| render::UPLOAD_WAITS[i].swap(0, Ordering::Relaxed));
+            crate::info!("forwards that failed/s: mirror fills [{}]; ring copies waiting for write-backs {} x {:.0} us (+ {} x {:.0} us whose writes were all in mirror windows)", fw.join(", "), uw[0], uw[1] as f64 / uw[0].max(1) as f64 / 1e3, uw[2], uw[3] as f64 / uw[2].max(1) as f64 / 1e3);
+            let rp: [u64; 3] = std::array::from_fn(|i| writes::REFUSED_PAGES[i].swap(0, Ordering::Relaxed));
+            crate::info!("queried blocks/s for cold-block arming: {} written, {} clean below the threshold, {} clean waiting after strikes ({:.1} strikes each), {} armed when queried, {} to arm ({} of them refused: lazy write-back {}, not committed {}, protection {} (last {:#x}), protect failed {}; their pages {}, in the lazy write-back's ranges {}, protected {}); left out as kept inaccessible by the lazy write-back {}", a[0], a[1], a[2], a[3] as f64 / a[2].max(1) as f64, a[4], a[5], a[6], cpuwatch::REFUSALS[0].swap(0, Ordering::Relaxed), cpuwatch::REFUSALS[1].swap(0, Ordering::Relaxed), cpuwatch::REFUSALS[2].swap(0, Ordering::Relaxed), cpuwatch::REFUSALS[4].load(Ordering::Relaxed), cpuwatch::REFUSALS[3].swap(0, Ordering::Relaxed), rp[0], rp[1], rp[2], writes::LAZY_SKIPS.swap(0, Ordering::Relaxed));
+        }
+        // (The compute queues' share of them.)
+        static LAST_CS: Mutex<[(u64, u64); render::BPART_COUNT]> = Mutex::new([(0, 0); render::BPART_COUNT]);
+        let cur: [(u64, u64); render::BPART_COUNT] = std::array::from_fn(|i| (render::BPARTS_CS[i].0.load(Ordering::Relaxed), render::BPARTS_CS[i].1.load(Ordering::Relaxed)));
+        let prev = std::mem::replace(&mut *LAST_CS.lock(), cur);
+        let parts: Vec<String> = (0..render::BPART_COUNT)
+            .filter(|&i| cur[i].1 > prev[i].1)
+            .map(|i| format!("{} {:.2} us x {}", render::BPART_NAMES[i], (cur[i].0 - prev[i].0) as f64 / hz * 1e6 / (cur[i].1 - prev[i].1) as f64, cur[i].1 - prev[i].1))
+            .collect();
+        if !parts.is_empty() {
+            crate::info!("buffer binding steps/s of compute queues: {}", parts.join("; "));
+        }
+        crate::info!("render targets/s: {} lookups, {} reused from the previous draw; descriptor sets written by template: {}, with write structures for another binding order: {}; sampled textures: {} lookups, {} by the cached guest-memory path ({} from the memo)", now.target_hits.1.saturating_sub(p.target_hits.1), now.target_hits.0.saturating_sub(p.target_hits.0), now.desc_template_uses.0.saturating_sub(p.desc_template_uses.0), now.desc_template_uses.1.saturating_sub(p.desc_template_uses.1), now.tex_path_hits.1.saturating_sub(p.tex_path_hits.1), now.tex_path_hits.0.saturating_sub(p.tex_path_hits.0), now.tex_memo_hits.saturating_sub(p.tex_memo_hits));
+        let wi = [render::WB_IMAGES[0].swap(0, Ordering::Relaxed), render::WB_IMAGES[1].swap(0, Ordering::Relaxed)];
+        if wi[0] != 0 {
+            crate::info!("render-target write-back checks/s: {} (stale intervals {:.1} each)", wi[0], wi[1] as f64 / wi[0] as f64);
+        }
+        let ss: [u64; 3] = std::array::from_fn(|i| render::STATE_REUSE[i].swap(0, Ordering::Relaxed));
+        if ss[0] != 0 {
+            crate::info!("draws/s: {} on the graphics queue; {} with the previous draw's context registers, {} also with its shaders and primitive type", ss[0], ss[1], ss[2]);
+        }
         crate::info!(
-            "perf/s: flips {} draws {} dispatches {} passes {} barriers {} batches {} cpu epochs {} write-watch queries {} ({} pages; {} checks answered by this epoch's) uploads {} hashed {} MB | gpu busy {}ms (executing {}ms), cp sync waits {}ms, GPU thread CPU {}ms, process CPU {}ms, core clock {:.0} MHz | flushes [{}] | {}{}",
+            "perf/s: flips {} draws {} dispatches {} passes {} barriers {} batches {} cpu epochs {} write-watch queries {} ({} pages, {} ms; {} checks answered by this epoch's) uploads {} hashed {} MB | gpu busy {}ms (executing {}ms), cp sync waits {}ms, GPU thread CPU {}ms, process CPU {}ms, core clock {:.0} MHz | flushes [{}] | {}{}",
             now.frames - p.frames,
             now.draws - p.draws,
             now.dispatches - p.dispatches,
@@ -969,6 +1564,7 @@ fn perf_log(prev: &mut Option<PerfSnap>) {
             now.cpu_epochs - p.cpu_epochs,
             now.harvests - p.harvests,
             now.harvest_pages - p.harvest_pages,
+            (now.harvest_ns - p.harvest_ns) / 1_000_000,
             now.ww_cached - p.ww_cached,
             now.uploads - p.uploads,
             (now.hashed - p.hashed) >> 20,
@@ -982,13 +1578,34 @@ fn perf_log(prev: &mut Option<PerfSnap>) {
             pr.join(", "),
             vram
         );
+        // (SOTC_PERF=2) Draws as in the previous frame.
+        if render::perf_detail() {
+            let s: [u64; 3] = std::array::from_fn(|i| render::DRAW_SIG_STATS[i].swap(0, Ordering::Relaxed));
+            if s[0] > 0 {
+                crate::info!("draw signatures/s: {} draws, {} ({}%) with the shaders and descriptors of a draw in the previous frame, {} ({}%) of the draw at the same position", s[0], s[1], s[1] * 100 / s[0], s[2], s[2] * 100 / s[0]);
+            }
+        }
+        // Images created in the second, the most frequent kinds first.
+        let mut ni: Vec<((u32, u32, u32, u32, ash::vk::Format), (u64, u64))> = render::NEW_IMAGES.lock().take().map(|m| m.into_iter().collect()).unwrap_or_default();
+        if !ni.is_empty() {
+            ni.sort_by_key(|e| std::cmp::Reverse(e.1 .0));
+            let n: u64 = ni.iter().map(|e| e.1 .0).sum();
+            let top: Vec<String> = ni.iter().take(6).map(|((w, h, l, m, f), (c, b))| format!("{c} x {w}x{h}x{l} {m} levels {f:?} (last at {b:#x})")).collect();
+            let pooled = now.image_reuse.1 - p.image_reuse.1;
+            crate::info!("images created/s: {n} ({pooled} from the pool of small evicted images); {}", top.join(", "));
+        }
         // The largest buffer uploads of the second (base, bytes, written).
         let mut ups: Vec<((u64, u64, bool), u64)> = render::BUFFER_UPLOAD_SITES.lock().take().map(|m| m.into_iter().collect()).unwrap_or_default();
         if !ups.is_empty() {
             ups.sort_by_key(|&((_, size, _), n)| std::cmp::Reverse(size * n));
             let total: u64 = ups.iter().map(|&((_, s, _), n)| s * n).sum();
             let top: Vec<String> = ups.iter().take(8).map(|&((b, s, w), n)| format!("{n} x {b:#x}+{s:#x}{}", if w { " (written)" } else { "" })).collect();
-            crate::info!("buffer uploads/s: {} MiB in {} bindings; largest: {}", total >> 20, ups.iter().map(|u| u.1).sum::<u64>(), top.join(", "));
+            // (Read-only ranges: how often each was copied, and the bytes.)
+            let ro: Vec<&((u64, u64, bool), u64)> = ups.iter().filter(|u| !u.0 .2).collect();
+            let (ro_n, ro_bytes) = (ro.iter().map(|u| u.1).sum::<u64>(), ro.iter().map(|u| u.0 .1 * u.1).sum::<u64>());
+            let same = render::UPLOADS_UNCHANGED.swap(0, Ordering::Relaxed);
+            let reusable = render::UPLOADS_REUSABLE.swap(0, Ordering::Relaxed);
+            crate::info!("buffer uploads/s: {} MiB in {} bindings ({} ranges; read-only: {} ranges, {} copies, {} MiB, {same} copies equal to the range's previous one, {reusable} with no write found since); largest: {}", total >> 20, ups.iter().map(|u| u.1).sum::<u64>(), ups.len(), ro.len(), ro_n, ro_bytes >> 20, top.join(", "));
         }
         // Depth/stencil copies for sampling of the second.
         let mut dc: Vec<((u64, u32, u32, u32, u32, u32, u32, bool), u64)> = render::DEPTH_COPY_SITES.lock().take().map(|m| m.into_iter().collect()).unwrap_or_default();
@@ -1007,20 +1624,71 @@ fn perf_log(prev: &mut Option<PerfSnap>) {
                     (d.iter().any(|&v| v > 0)).then(|| format!("{} lock wait {} hold {} wait-reg {}", if q == 0 { "gfx".to_string() } else { format!("q{q}") }, d[0], d[1], d[2]))
                 })
                 .collect();
-            static LAST_XQ: AtomicU64 = AtomicU64::new(0);
-            let xq = cp::XQUEUE_WAIT_COUNT.load(Ordering::Relaxed);
-            crate::info!("queues/s (ms): {}; cross-queue in-batch waits {}", qs.join("; "), xq - LAST_XQ.swap(xq, Ordering::Relaxed));
+            // (Deferred recording: the recorder thread's operations, its time
+            // in them, and how often it had to be woken.)
+            static LAST_REC: Mutex<(u64, u64, u64)> = Mutex::new((0, 0, 0));
+            let r = (rec::OPS.load(Ordering::Relaxed), rec::BUSY_NS.load(Ordering::Relaxed), rec::WAKES.load(Ordering::Relaxed));
+            let pr = std::mem::replace(&mut *LAST_REC.lock(), r);
+            let mut recorder = if r.0 > pr.0 { format!("; recorder {} ops, busy {} ms, woken {}x", r.0 - pr.0, (r.1 - pr.1) / 1_000_000, r.2 - pr.2) } else { String::new() };
+            // (Asynchronous ring copies: done, and waits for them.)
+            static LAST_CP: Mutex<(u64, u64, u64)> = Mutex::new((0, 0, 0));
+            let k = (copier::COPIES.load(Ordering::Relaxed), copier::WAITS.load(Ordering::Relaxed), copier::WAIT_NS.load(Ordering::Relaxed));
+            let pk = std::mem::replace(&mut *LAST_CP.lock(), k);
+            if k.0 > pk.0 {
+                recorder.push_str(&format!("; ring copies {} by the copy thread ({} by the CPs while it slept, {} woke it), {} waits for them ({} ms)", k.0 - pk.0, copier::INLINE.swap(0, Ordering::Relaxed), copier::WAKES.swap(0, Ordering::Relaxed), k.1 - pk.1, (k.2 - pk.2) / 1_000_000));
+            }
+            // (Shader stages prepared ahead: used, none made, invalid.)
+            let pa: [u64; 15] = std::array::from_fn(|i| prepahead::STATS[i].swap(0, Ordering::Relaxed));
+            if pa.iter().any(|&n| n != 0) {
+                recorder.push_str(&format!("; prepared ahead: {} used, {} without a result ({} none yet, {} none matching), {} invalid; CP writes into command memory {}, command reads after a CP write into them {}", pa[0], pa[1], pa[3], pa[4], pa[2], pa[5], pa[6]));
+                if pa[7] + pa[8] != 0 {
+                    recorder.push_str(&format!("; decoded submissions: prepare-thread waits for CP writes {}, graphics-CP waits for decoding {} ({:.2} ms; at a submission's start {}, {:.2} ms)", pa[7], pa[8], pa[9] as f64 / 1e6, pa[10], pa[11] as f64 / 1e6));
+                }
+                recorder.push_str(&format!("; prepare thread on submissions {} ms, preparations over 200 us {} ({:.2} ms)", pa[14] / 1_000_000, pa[12], pa[13] as f64 / 1e6));
+            }
+            // (Renderer-lock holds that took the image state, by queue class.)
+            let ih: [u64; 4] = std::array::from_fn(|i| render::IMG_HOLDS[i].swap(0, Ordering::Relaxed));
+            if ih.iter().any(|&n| n != 0) {
+                recorder.push_str(&format!("; lock holds with the image state: graphics {} of {}, compute queues {} of {}", ih[1], ih[0] + ih[1], ih[3], ih[2] + ih[3]));
+            }
+            // (Two renderer instances: batches by instance, submissions of one
+            // instance's open batch for the other, by rule.)
+            if render::cs_inst() {
+                let ib: [u64; 2] = std::array::from_fn(|i| render::INST_BATCHES[i].swap(0, Ordering::Relaxed));
+                let xs: Vec<String> = render::CROSS_SUBMIT_NAMES.iter().zip(render::CROSS_SUBMITS.iter()).map(|(n, c)| format!("{n} {}", c.swap(0, Ordering::Relaxed))).collect();
+                recorder.push_str(&format!("; batches by renderer: graphics {} compute {}; cross-renderer submissions: {}", ib[0], ib[1], xs.join(", ")));
+                let cw: [u64; 2] = std::array::from_fn(|i| render::CROSS_WAIT_NS[i].swap(0, Ordering::Relaxed));
+                recorder.push_str(&format!("; waits for the other renderer's submission: for graphics {} ms, for compute {} ms; mirror bindings declined: compute {}, graphics {}; compute dispatches with images on the graphics renderer {}", cw[0] / 1_000_000, cw[1] / 1_000_000, render::CS_MIRROR_DECLINED.swap(0, Ordering::Relaxed), render::GFX_MIRROR_DECLINED.swap(0, Ordering::Relaxed), render::CS_IMAGE_DISPATCHES.swap(0, Ordering::Relaxed)));
+            }
+            let cr = cp::COMMITS_REQUESTED.swap(0, Ordering::Relaxed);
+            if cr != 0 {
+                recorder.push_str(&format!("; commits requested by waiting queues {cr}"));
+            }
+            let ir = INLINE_RUNS.swap(0, Ordering::Relaxed);
+            if ir != 0 {
+                recorder.push_str(&format!("; compute-queue work run by the graphics CP {ir}x"));
+            }
+            crate::info!("queues/s (ms): {}{recorder}", qs.join("; "));
+            let ts: [u64; 5] = std::array::from_fn(|i| TAIL_STATS[i].swap(0, Ordering::Relaxed));
+            if ts[0] != 0 {
+                let ms = |v: u64| v as f64 / ts[0] as f64 / 1e6;
+                let cs: [u64; 3] = std::array::from_fn(|i| CAPTURE_STATS[i].swap(0, Ordering::Relaxed));
+                let cp_parts: [u64; 3] = std::array::from_fn(|i| cp::CAPTURE_PARTS[i].swap(0, Ordering::Relaxed));
+                let per_us = render::TSC_PER_US.load(Ordering::Relaxed).max(1) as f64;
+                crate::info!("PM4 capture parts/s: {} buffers, copying {:.2} ms, scanning {:.2} ms", cp_parts[0], cp_parts[1] as f64 / per_us / 1e3, cp_parts[2] as f64 / per_us / 1e3);
+                crate::info!("frame tail (ms per frame, after the graphics CP finished the frame): its last batch done on the GPU {:.2}, its end-of-pipe actions {:.2}, the title's next submission {:.2}, taken up {:.2} ({} frames); PM4 captures {} ({:.2} ms, {} KiB); batches split by a context switch {:?}; end-of-pipe actions performed early {} (in flight then: batches {}, eager write-backs {} of {} KiB, in-place accesses {}, other end-of-pipe writes {}; nothing of those {} times)", ms(ts[1]), ms(ts[2]), ms(ts[3]), ms(ts[4]), ts[0], cs[0], cs[1] as f64 / 1e6, cs[2] * 4 >> 10, (0..32).filter_map(|q| { let n = render::CTX_SUBMITS[q].swap(0, Ordering::Relaxed); (n > 0).then_some((q, n)) }).collect::<Vec<_>>(), render::EARLY_DONE.swap(0, Ordering::Relaxed), render::EARLY_INFLIGHT[0].swap(0, Ordering::Relaxed), render::EARLY_INFLIGHT[1].swap(0, Ordering::Relaxed), render::EARLY_INFLIGHT[2].swap(0, Ordering::Relaxed) >> 10, render::EARLY_INFLIGHT[3].swap(0, Ordering::Relaxed), render::EARLY_INFLIGHT[4].swap(0, Ordering::Relaxed), render::EARLY_INFLIGHT[5].swap(0, Ordering::Relaxed));
+            }
         }
         // The title's submissions: time in `submit` on its threads.
-        static LAST_SUB: Mutex<[u64; 6]> = Mutex::new([0; 6]);
-        let now_sub = [SUBMITS.load(Ordering::Relaxed), SUBMIT_DWORDS.load(Ordering::Relaxed), SUBMIT_NS[0].load(Ordering::Relaxed), SUBMIT_NS[1].load(Ordering::Relaxed), SUBMIT_NS[2].load(Ordering::Relaxed), SUBMIT_NS[3].load(Ordering::Relaxed)];
-        let d: [u64; 6] = {
+        static LAST_SUB: Mutex<[u64; 5]> = Mutex::new([0; 5]);
+        let now_sub = [SUBMITS.load(Ordering::Relaxed), SUBMIT_DWORDS.load(Ordering::Relaxed), SUBMIT_NS[0].load(Ordering::Relaxed), SUBMIT_NS[2].load(Ordering::Relaxed), SUBMIT_NS[3].load(Ordering::Relaxed)];
+        let d: [u64; 5] = {
             let mut last = LAST_SUB.lock();
             let d = std::array::from_fn(|k| now_sub[k].wrapping_sub(last[k]));
             *last = now_sub;
             d
         };
-        crate::info!("submits/s: {} ({} MiB captured); in submit: capture {} ms, prefetch scan {} ms, queue lock {} ms, back-pressure {} ms", d[0], d[1] * 4 >> 20, d[2] / 1_000_000, d[3] / 1_000_000, d[4] / 1_000_000, d[5] / 1_000_000);
+        crate::info!("submits/s: {} ({} MiB captured); in submit: capture {} ms, queue lock {} ms, back-pressure {} ms", d[0], d[1] * 4 >> 20, d[2] / 1_000_000, d[3] / 1_000_000, d[4] / 1_000_000);
         if let Some(s) = crate::hle::kernel::sync::lock_report(hz) {
             crate::info!("{s}");
         }
@@ -1029,7 +1697,8 @@ fn perf_log(prev: &mut Option<PerfSnap>) {
             fills.sort_by_key(|&(_, (_, bytes))| std::cmp::Reverse(bytes));
             let total: u64 = fills.iter().map(|&(_, (_, b))| b).sum();
             let top: Vec<String> = fills.iter().take(8).map(|&((b, s, why), (n, bytes))| format!("{n} x {b:#x}+{s:#x} {why} ({} KiB)", bytes >> 10)).collect();
-            crate::info!("mirror copy-ins/s: {} MiB for {} bindings; largest: {}", total >> 20, fills.iter().map(|f| f.1.0).sum::<u64>(), top.join(", "));
+            let ci: [u64; 2] = std::array::from_fn(|i| render::COPYIN_STATS[i].swap(0, Ordering::Relaxed));
+            crate::info!("mirror copy-ins/s: {} MiB for {} bindings ({} copies in their batch, {} ahead of it); largest: {}", total >> 20, fills.iter().map(|f| f.1.0).sum::<u64>(), ci[0], ci[1], top.join(", "));
         }
         let mut wbs: Vec<((u64, u64, bool), u64)> = render::WRITEBACK_SITES.lock().take().map(|m| m.into_iter().collect()).unwrap_or_default();
         if !wbs.is_empty() {

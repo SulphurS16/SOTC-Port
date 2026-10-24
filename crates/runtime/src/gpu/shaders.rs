@@ -30,14 +30,178 @@ static PROGRAMS: Mutex<Option<FastMap<u64, Program>>> = Mutex::new(None);
 pub struct Translated {
     pub out: Arc<Output>,
     pub key_hash: u64,
+    /// `SOTC_COMPILE_PROBE`: the same translation without page marks, and
+    /// with plain per-lane atomics as the marks.
+    pub probe: [Option<Arc<Output>>; 2],
+    /// How its buffer stores mark their pages (`Spec::page_marks`; 3: a word
+    /// map, see `Renderer::mirror_write_back`).
+    pub page_marks: u8,
+}
+
+/// Pipeline compile-time measurements (`SOTC_COMPILE_PROBE=1`): each shader
+/// with written buffers is also translated without the stores' page marks,
+/// and each pipeline the CPs create is created a second time from those
+/// (timed, then destroyed). Use with `SOTC_PIPELINE_CACHE=0` and
+/// `SOTC_SPIRV_NONCE`, so both compile afresh.
+pub fn compile_probe() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("SOTC_COMPILE_PROBE").is_ok_and(|v| v == "1" || v == "map" || v == "regcache"))
+}
+
+/// `SOTC_COMPILE_PROBE=regcache`: every shader's probe variant is its
+/// translation without block-local register values (`translate::REG_CACHE`).
+pub fn compile_probe_regcache() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("SOTC_COMPILE_PROBE").is_ok_and(|v| v == "regcache"))
+}
+
+/// `SOTC_COMPILE_PROBE=map`: the probe variants are the shader with page
+/// marks as a word per page set by plain stores, and without page marks.
+pub fn compile_probe_map() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("SOTC_COMPILE_PROBE").is_ok_and(|v| v == "map"))
+}
+
+/// What the two probe variants are, for the reports.
+pub fn probe_labels() -> (&'static str, &'static str) {
+    if compile_probe_regcache() {
+        ("without block-local register values", "-")
+    } else if compile_probe_map() {
+        ("with word-map marks", "without page marks")
+    } else {
+        ("without page marks", "with plain atomics")
+    }
 }
 
 static CACHE: Mutex<Option<FastMap<(u64, u64), Translated>>> = Mutex::new(None);
+
+/// The translation key of a specialization (`prepare`).
+pub fn spec_key(spec: &Spec) -> u64 {
+    let mut h = super::render::FxHasher::default();
+    spec.hash(&mut h);
+    h.finish()
+}
+
+/// This session's translation of program `code_hash` with key `key_hash`.
+pub fn cached_translation(code_hash: u64, key_hash: u64) -> Option<Arc<Output>> {
+    CACHE.lock().as_ref()?.get(&(code_hash, key_hash)).map(|t| t.out.clone())
+}
+
+/// Keeps a translation made outside `prepare` (the pipeline manifest's) for
+/// it; returns the one kept (an earlier one made meanwhile wins).
+pub fn insert_translation(code_hash: u64, key_hash: u64, out: Output, page_marks: u8) -> Arc<Output> {
+    let mut g = CACHE.lock();
+    let map = g.get_or_insert_with(FastMap::default);
+    map.entry((code_hash, key_hash)).or_insert_with(|| Translated { out: Arc::new(out), key_hash, probe: [None, None], page_marks }).out.clone()
+}
+
+/// The dwords of the decoded program at `addr` (`program`), for the
+/// pipeline manifest.
+fn program_words(addr: u64) -> Option<Vec<u32>> {
+    let len = PROGRAMS.lock().as_ref()?.get(&addr)?.len_words;
+    Some(super::shader_dump::code_slice(addr)?.get(..len)?.to_vec())
+}
 
 /// Content hash of shader code (checked on every use of a cached program).
 fn hash_words(w: &[u32]) -> u64 {
     let bytes = unsafe { std::slice::from_raw_parts(w.as_ptr() as *const u8, w.len() * 4) };
     super::resources::hash_slice(w.len() as u64, bytes)
+}
+
+/// Vectors of finished `Prepared`s and specializations, kept for the next
+/// `prepare` (heap allocations and frees of them per stage and draw were
+/// ~4% of the graphics CP). One pool for all threads: the prepare thread
+/// makes most `Prepared`s and the CP threads drop them (a pool per thread
+/// freed ~2.7% of the graphics CP's time while the prepare thread allocated).
+/// Each thread keeps a stash of each kind and trades with the shared pool
+/// `POOL_BATCH` vectors at a time (`tune pool_local`): taking the shared
+/// pool's lock for every vector - ~8 times per draw between the prepare
+/// thread and the graphics CP - had them contend for it.
+struct VecPool {
+    res: Vec<Vec<ResolvedRes>>,
+    specs: Vec<Vec<ResSpec>>,
+    u32s: Vec<Vec<u32>>,
+    u64s: Vec<Vec<u64>>,
+    inputs: Vec<Vec<PsInput>>,
+    logs: Vec<Vec<(u64, u32, u64)>>,
+}
+
+impl VecPool {
+    const fn new() -> VecPool {
+        VecPool { res: Vec::new(), specs: Vec::new(), u32s: Vec::new(), u64s: Vec::new(), inputs: Vec::new(), logs: Vec::new() }
+    }
+}
+
+static POOL: parking_lot::Mutex<VecPool> = parking_lot::Mutex::new(VecPool::new());
+
+thread_local! {
+    /// This thread's stash (`VecPool`).
+    static LOCAL_POOL: std::cell::RefCell<VecPool> = const { std::cell::RefCell::new(VecPool::new()) };
+}
+
+/// Vectors a thread's stash trades with the shared pool at a time.
+const POOL_BATCH: usize = 32;
+
+/// A pooled vector of the kind `kind` picks (empty, maybe with capacity).
+fn pool_take<T>(kind: fn(&mut VecPool) -> &mut Vec<Vec<T>>) -> Vec<T> {
+    if crate::tune::get(crate::tune::POOL_LOCAL) == 0 {
+        return kind(&mut POOL.lock()).pop().unwrap_or_default();
+    }
+    LOCAL_POOL
+        .try_with(|l| {
+            let mut l = l.borrow_mut();
+            let local = kind(&mut l);
+            if local.is_empty() {
+                let mut g = POOL.lock();
+                let shared = kind(&mut g);
+                let n = shared.len().min(POOL_BATCH);
+                local.extend(shared.drain(shared.len() - n..));
+            }
+            local.pop().unwrap_or_default()
+        })
+        .unwrap_or_default()
+}
+
+/// A vector back to the pool of its kind.
+fn pool_give<T>(kind: fn(&mut VecPool) -> &mut Vec<Vec<T>>, mut x: Vec<T>) {
+    // (The prepare thread runs up to a submission ahead: hundreds of stages
+    // in flight, returned in bursts. A pool of 32 freed most of them; 2048
+    // freed some in the later areas - ~2,500 draws per frame with three
+    // word vectors each - which the prepare thread then allocated again.)
+    let cap = crate::tune::get(crate::tune::POOL_CAP).max(0) as usize;
+    if x.capacity() == 0 || x.capacity() > 4096 {
+        return;
+    }
+    x.clear();
+    if crate::tune::get(crate::tune::POOL_LOCAL) == 0 {
+        let mut g = POOL.lock();
+        let shared = kind(&mut g);
+        if shared.len() < cap {
+            shared.push(x);
+        }
+        return;
+    }
+    let _ = LOCAL_POOL.try_with(|l| {
+        let mut l = l.borrow_mut();
+        let local = kind(&mut l);
+        local.push(x);
+        if local.len() >= 2 * POOL_BATCH {
+            let mut g = POOL.lock();
+            let shared = kind(&mut g);
+            let n = POOL_BATCH.min(cap.saturating_sub(shared.len()));
+            shared.extend(local.drain(local.len() - n..));
+            // (The shared pool full: freed.)
+            local.truncate(POOL_BATCH);
+        }
+    });
+}
+
+impl Drop for Prepared {
+    fn drop(&mut self) {
+        pool_give(|p| &mut p.res, std::mem::take(&mut self.resources));
+        pool_give(|p| &mut p.u32s, std::mem::take(&mut self.sgpr_data));
+        pool_give(|p| &mut p.u64s, std::mem::take(&mut self.mem_reads));
+    }
 }
 
 thread_local! {
@@ -47,6 +211,266 @@ thread_local! {
     /// while MAP_GEN equals the second field; the third is the slot the next
     /// lookup replaces (round robin).
     static VMAS: std::cell::Cell<([(u64, u64); VMA_SLOTS], u64, usize)> = const { std::cell::Cell::new(([(0, 0); VMA_SLOTS], u64::MAX, 0)) };
+    /// Start of the mapping the last successful `mapped` check found.
+    static LAST_VMA_LO: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+// Dry preparation (`prepahead`): on the prepare thread, guest reads see the
+// overlay of the dry-run CP's memory writes and are logged (address, dwords,
+// and the words read - or their hash, `tune dry_words 0`) for the graphics
+// CP to validate the result against memory.
+thread_local! {
+    static DRY_ON: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static DRY_OVERLAY: std::cell::RefCell<Overlay> = std::cell::RefCell::new(Overlay::default());
+    static DRY_LOG: std::cell::RefCell<Vec<(u64, u32, u64)>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// The words of this preparation's reads (`tune dry_words`), and whether
+    /// it logs them.
+    static DRY_WORDS: std::cell::RefCell<Vec<u32>> = const { std::cell::RefCell::new(Vec::new()) };
+    static DRY_WORDS_ON: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The dry-run CP's memory writes (dword-aligned ones; others are never read
+/// back): by 4 KiB page, the dwords and which of them were written.
+#[derive(Default)]
+struct Overlay {
+    pages: FastMap<u64, Box<OverlayPage>>,
+    free: Vec<Box<OverlayPage>>,
+}
+
+struct OverlayPage {
+    words: [u32; 1024],
+    valid: [u64; 16],
+}
+
+impl Overlay {
+    fn write(&mut self, addr: u64, data: &[u32]) {
+        if addr % 4 != 0 {
+            return;
+        }
+        let mut i = 0;
+        while i < data.len() {
+            let a = addr + 4 * i as u64;
+            let idx = ((a & 0xFFF) >> 2) as usize;
+            let n = (1024 - idx).min(data.len() - i);
+            let free = &mut self.free;
+            let p = self.pages.entry(a >> 12).or_insert_with(|| {
+                let mut p = free.pop().unwrap_or_else(|| Box::new(OverlayPage { words: [0; 1024], valid: [0; 16] }));
+                p.valid = [0; 16];
+                p
+            });
+            p.words[idx..idx + n].copy_from_slice(&data[i..i + n]);
+            for j in idx..idx + n {
+                p.valid[j >> 6] |= 1 << (j & 63);
+            }
+            i += n;
+        }
+    }
+
+    fn read(&self, addr: u64, words: &mut [u32]) {
+        if self.pages.is_empty() || addr % 4 != 0 {
+            return;
+        }
+        let mut i = 0;
+        while i < words.len() {
+            let a = addr + 4 * i as u64;
+            let idx = ((a & 0xFFF) >> 2) as usize;
+            let n = (1024 - idx).min(words.len() - i);
+            if let Some(p) = self.pages.get(&(a >> 12)) {
+                for k in 0..n {
+                    let j = idx + k;
+                    if p.valid[j >> 6] >> (j & 63) & 1 != 0 {
+                        words[i + k] = p.words[j];
+                    }
+                }
+            }
+            i += n;
+        }
+    }
+
+    fn clear(&mut self) {
+        let free = &mut self.free;
+        free.extend(self.pages.drain().map(|(_, p)| p));
+    }
+}
+
+/// Dwords hashed in four independent lanes (pairs of words), folded in at
+/// the end: one multiply chain per word was most of the graphics CP's check
+/// of a prepared result (`dry_valid`).
+#[derive(Default)]
+struct WordHash {
+    lanes: [u64; 4],
+    tail: super::render::FxHasher,
+    n: u64,
+}
+
+impl WordHash {
+    /// Words in order; every call but the last must pass a multiple of 8.
+    fn add(&mut self, w: &[u32]) {
+        let mut chunks = w.chunks_exact(8);
+        for c in &mut chunks {
+            for (l, lane) in self.lanes.iter_mut().enumerate() {
+                let v = c[2 * l] as u64 | (c[2 * l + 1] as u64) << 32;
+                *lane = (lane.rotate_left(5) ^ v).wrapping_mul(0x51_7c_c1_b7_27_22_0a_95);
+            }
+        }
+        for &r in chunks.remainder() {
+            self.tail.write_u32(r);
+        }
+        self.n += w.len() as u64;
+    }
+
+    fn finish(mut self) -> u64 {
+        for l in self.lanes {
+            self.tail.write_u64(l);
+        }
+        self.tail.write_u64(self.n);
+        self.tail.finish()
+    }
+}
+
+fn hash_dwords(w: &[u32]) -> u64 {
+    let mut h = WordHash::default();
+    h.add(w);
+    h.finish()
+}
+
+/// Starts logging this thread's guest reads (one preparation).
+pub fn dry_begin() {
+    DRY_LOG.with(|l| l.borrow_mut().clear());
+    DRY_WORDS.with(|w| w.borrow_mut().clear());
+    DRY_WORDS_ON.set(crate::tune::get(crate::tune::DRY_WORDS) != 0);
+    DRY_ON.set(true);
+}
+
+/// A dry preparation's reads (`dry_end`), checked by `dry_valid`: (address,
+/// dwords, the words' offset in `words`) - without `words`, (address,
+/// dwords, hash). The vectors go back to the pool when dropped (on the CP
+/// thread that took the result).
+pub struct DryLog {
+    reads: Vec<(u64, u32, u64)>,
+    words: Option<Vec<u32>>,
+}
+
+impl DryLog {
+    /// Prefetches what `dry_valid` will read: the log and the guest words it
+    /// compares (the first 16 reads; prefetches never fault).
+    pub fn prefetch(&self) {
+        prefetch_bytes(self.reads.as_ptr() as *const u8, std::mem::size_of_val(&self.reads[..]));
+        if let Some(w) = &self.words {
+            prefetch_bytes(w.as_ptr() as *const u8, w.len() * 4);
+        }
+        for &(addr, n, _) in self.reads.iter().take(16) {
+            prefetch_bytes(addr as *const u8, n as usize * 4);
+        }
+    }
+}
+
+/// Prefetches up to 512 bytes from `p` into the caches.
+pub fn prefetch_bytes(p: *const u8, bytes: usize) {
+    let mut o = 0;
+    while o < bytes.min(512) {
+        unsafe { core::arch::x86_64::_mm_prefetch::<{ core::arch::x86_64::_MM_HINT_T0 }>(p.wrapping_add(o) as *const i8) };
+        o += 64;
+    }
+}
+
+impl Drop for DryLog {
+    fn drop(&mut self) {
+        pool_give(|p| &mut p.logs, std::mem::take(&mut self.reads));
+        if let Some(w) = self.words.take() {
+            pool_give(|p| &mut p.u32s, w);
+        }
+    }
+}
+
+/// Ends the log started by `dry_begin` and returns it.
+pub fn dry_end() -> DryLog {
+    DRY_ON.set(false);
+    // (Copied into pooled vectors: the thread's log keeps its capacity.)
+    let mut reads = pool_take(|p| &mut p.logs);
+    DRY_LOG.with(|l| reads.extend_from_slice(&l.borrow()));
+    let words = DRY_WORDS_ON.get().then(|| {
+        let mut v = pool_take(|p| &mut p.u32s);
+        DRY_WORDS.with(|w| v.extend_from_slice(&w.borrow()));
+        v
+    });
+    DryLog { reads, words }
+}
+
+/// The dry-run CP wrote guest [addr, addr+4*len): later reads see it.
+pub fn dry_write(addr: u64, data: &[u32]) {
+    DRY_OVERLAY.with(|o| o.borrow_mut().write(addr, data));
+}
+
+/// Forgets the overlay (the real writes are in guest memory now).
+pub fn dry_clear() {
+    DRY_OVERLAY.with(|o| o.borrow_mut().clear());
+}
+
+/// Guest dwords at `addr` as the dry-run CP sees them (constant RAM loads).
+pub fn dry_read(addr: u64, out: &mut [u32]) {
+    for (k, w) in out.iter_mut().enumerate() {
+        *w = unsafe { std::ptr::read_volatile((addr + 4 * k as u64) as *const u32) };
+    }
+    dry_overlay(addr, out);
+}
+
+fn dry_overlay(addr: u64, words: &mut [u32]) {
+    DRY_OVERLAY.with(|o| o.borrow().read(addr, words));
+}
+
+/// A dry preparation read `words` at `addr` (after `dry_overlay`): logged.
+fn dry_seen(addr: u64, words: &mut [u32]) {
+    dry_overlay(addr, words);
+    if !DRY_WORDS_ON.get() {
+        DRY_LOG.with(|l| l.borrow_mut().push((addr, words.len() as u32, hash_dwords(words))));
+        return;
+    }
+    // (A read continuing the previous one in the same mapping - the one the
+    // read was just checked against - extends it: one check for both.)
+    let vlo = LAST_VMA_LO.get();
+    DRY_WORDS.with(|w| {
+        let mut w = w.borrow_mut();
+        DRY_LOG.with(|l| {
+            let mut l = l.borrow_mut();
+            match l.last_mut() {
+                Some(e) if e.0 + 4 * e.1 as u64 == addr && e.0 >= vlo => e.1 += words.len() as u32,
+                _ => l.push((addr, words.len() as u32, w.len() as u64)),
+            }
+        });
+        w.extend_from_slice(words);
+    });
+}
+
+/// Whether guest memory still holds what a dry preparation read.
+pub fn dry_valid(log: &DryLog) -> bool {
+    if let Some(words) = &log.words {
+        return log.reads.iter().all(|&(addr, n, off)| {
+            let (n, off) = (n as usize, off as usize);
+            mapped(addr, addr + 4 * n as u64) && words.get(off..off + n).is_some_and(|w| unsafe { std::slice::from_raw_parts(addr as *const u32, n) } == w)
+        });
+    }
+    let mut buf = [0u32; 64];
+    for &(addr, n, h) in &log.reads {
+        let end = addr + 4 * n as u64;
+        if !mapped(addr, end) {
+            return false;
+        }
+        // (Chunks of 64 words: a multiple of 8, as `WordHash::add` needs.)
+        let mut hs = WordHash::default();
+        let mut a = addr;
+        while a < end {
+            let k = (((end - a) / 4) as usize).min(buf.len());
+            // (One copy of the chunk: the words as the CP would read them now.)
+            unsafe { std::ptr::copy_nonoverlapping(a as *const u32, buf.as_mut_ptr(), k) };
+            hs.add(&buf[..k]);
+            a += 4 * k as u64;
+        }
+        if hs.finish() != h {
+            return false;
+        }
+    }
+    true
 }
 
 /// Records a guest read for `Prepared::mem_reads`, whose users only look at
@@ -75,19 +499,23 @@ fn mapped(lo: u64, hi: u64) -> bool {
     }
     let generation = crate::mem::MAP_GEN.load(std::sync::atomic::Ordering::Acquire);
     let (mut slots, g, mut next) = VMAS.get();
-    if g == generation && slots.iter().any(|&(s, e)| lo >= s && hi <= e) {
-        return true;
+    if g == generation {
+        if let Some(&(s, _)) = slots.iter().find(|&&(s, e)| lo >= s && hi <= e) {
+            LAST_VMA_LO.set(s);
+            return true;
+        }
     }
     if g != generation {
         (slots, next) = ([(0, 0); VMA_SLOTS], 0);
     }
     {
-        let st = crate::mem::MEM.lock();
+        let st = crate::mem::map_read();
         let Some(v) = st.find(lo) else { return false };
         if v.kind == crate::mem::VmaKind::Reserved || hi > v.end() {
             return false;
         }
         slots[next] = (v.start, v.end());
+        LAST_VMA_LO.set(v.start);
     }
     VMAS.set((slots, generation, (next + 1) % VMA_SLOTS));
     true
@@ -98,7 +526,11 @@ fn guest_u32(addr: u64) -> Option<u32> {
         return None;
     }
     note_read(addr);
-    Some(unsafe { std::ptr::read_volatile(addr as *const u32) })
+    let mut v = [unsafe { std::ptr::read_volatile(addr as *const u32) }];
+    if DRY_ON.get() {
+        dry_seen(addr, &mut v);
+    }
+    Some(v[0])
 }
 
 /// Reads `out.len()` consecutive guest dwords at `addr` with one mapping
@@ -113,6 +545,9 @@ fn guest_read_words(addr: u64, out: &mut [u32]) -> bool {
     for (k, w) in out.iter_mut().enumerate() {
         *w = unsafe { std::ptr::read_volatile((addr + 4 * k as u64) as *const u32) };
     }
+    if DRY_ON.get() {
+        dry_seen(addr, out);
+    }
     true
 }
 
@@ -122,7 +557,11 @@ fn guest_read_into(addr: Option<u64>, n: u32, out: &mut Vec<u32>) {
         Some(a) if a % 4 == 0 && mapped(a, a + 4 * n as u64) => {
             note_read(a);
             note_read(a + 4 * n.max(1) as u64 - 4);
+            let start = out.len();
             out.extend((0..n as u64).map(|k| unsafe { std::ptr::read_volatile((a + 4 * k) as *const u32) }));
+            if DRY_ON.get() && n > 0 {
+                dry_seen(a, &mut out[start..]);
+            }
         }
         Some(a) => out.extend((0..n as u64).map(|k| guest_u32(a + 4 * k).unwrap_or(0))),
         None => out.extend(std::iter::repeat_n(0, n as usize)),
@@ -214,7 +653,7 @@ fn eval<'a>(p: &'a Prov, user: &[u32], memo: &mut PtrMemo<'a>) -> Option<u32> {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum ResolvedRes {
     Buffer(Vsharp),
     Image(Tsharp),
@@ -234,9 +673,15 @@ pub struct Prepared {
     pub read_buffers: Arc<Vec<usize>>,
     /// Debug: instruction pcs using each resource (frame traces).
     pub res_pcs: Arc<Vec<Vec<u32>>>,
+    /// Per resource: images used only by image_load / image_load_mip
+    /// (integer texel coordinates, no sampler or size query).
+    pub load_only: Arc<Vec<bool>>,
     /// Guest addresses read while resolving descriptors and scalar loads
     /// (record time): they must not have pending GPU writes.
     pub mem_reads: Vec<u64>,
+    /// Hash of the program's code (with its fetch subroutine), see
+    /// `code_hash_now`.
+    pub code_hash: u64,
     /// The engine's scatter kernel: (records resource, destination resource).
     pub scatter: Option<(usize, usize)>,
     /// Destination dwords the scatter records write, as byte ranges (set by
@@ -246,6 +691,10 @@ pub struct Prepared {
     pub utility: Option<Utility>,
     /// Role in a tessellated draw (LS/HS: compute, DS: evaluation stage).
     pub tess: TessRole,
+    /// Ring bytes its buffer bindings may need (host, device), as the
+    /// renderer's `binding_bytes` counts them without zero-copy: computed
+    /// here, on the prepare thread for most commands.
+    pub ring_bytes: (u64, u64),
 }
 
 /// Engine utility kernels the renderer can perform as image operations when
@@ -272,21 +721,34 @@ fn match_utility(code: &[gcn::Inst], plan: &Plan) -> Option<Utility> {
     let names: Vec<String> = insts.iter().map(|i| i.name()).collect();
     let is = |p: &[&str]| names.len() == p.len() && names.iter().zip(p).all(|(a, b)| a == b);
     let res = |k: usize| plan.inst_res.get(&insts[k].pc).map(|r| r.0);
-    // SOTC: [markers] count check, m, (t & m | t % m), load, bound check, store.
-    const PATTERN_HEAD: [&str; 9] = ["s_mov_b32", "s_mov_b32", "s_ttracedata", "s_mul_i32", "s_buffer_load_dword", "v_add_i32", "v_cmpx_gt_u32", "s_cbranch_execz", "s_buffer_load_dword"];
+    // Pattern copy: count check, m, (t & m | t % m), load, bound check, store.
+    // Heads: SOTC's (with trace markers) and another port's; the params loads (count at
+    // offset 0, m at 4) and the group-size multiply by their position.
+    const PATTERN_HEADS: [(&[&str], usize, usize, usize); 2] = [
+        (&["s_mov_b32", "s_mov_b32", "s_ttracedata", "s_mul_i32", "s_buffer_load_dword", "v_add_i32", "v_cmpx_gt_u32", "s_cbranch_execz", "s_buffer_load_dword"], 4, 8, 3),
+        (&["s_mov_b32", "s_mul_i32", "s_buffer_load_dword", "v_add_i32", "v_cmpx_gt_u32", "s_cbranch_execz", "s_buffer_load_dword"], 2, 6, 1),
+    ];
     const PATTERN_TAIL: [&str; 4] = ["buffer_load_format_x", "v_cmpx_gt_u32", "buffer_store_format_x", "s_endpgm"];
     let n = names.len();
-    if n > 13 && names[..9].iter().zip(PATTERN_HEAD).all(|(a, b)| a == b) && names[n - 4..].iter().zip(PATTERN_TAIL).all(|(a, b)| a == b) {
-        let mid = &names[9..n - 4];
+    for (head, i0, i1, mul) in PATTERN_HEADS {
+        let h = head.len();
+        if n <= h + 4 || !names[..h].iter().zip(head).all(|(a, b)| a == b) || !names[n - 4..].iter().zip(PATTERN_TAIL).all(|(a, b)| a == b) {
+            continue;
+        }
+        // (64 threads per group: inline constant 192.)
+        if insts[mul].ssrc0() != 192 && insts[mul].ssrc1() != 192 {
+            continue;
+        }
+        let mid = &names[h..n - 4];
         let modulo = match mid.len() {
             1 if mid[0] == "v_and_b32" => Some(false),
             24 if mid.iter().any(|m| m == "v_rcp_iflag_f32") && mid.iter().filter(|m| *m == "v_mul_hi_u32").count() == 2 => Some(true),
             _ => None,
         };
-        let offs = (insts[4].smrd_const_offset(), insts[8].smrd_const_offset());
+        let offs = (insts[i0].smrd_const_offset(), insts[i1].smrd_const_offset());
         if let (Some(modulo), (Some(0), Some(4))) = (modulo, offs) {
-            let params = res(4)?;
-            if res(8)? == params {
+            let params = res(i0)?;
+            if res(i1)? == params {
                 return Some(Utility::Pattern { src: res(n - 4)?, dst: res(n - 2)?, params, modulo });
             }
         }
@@ -320,6 +782,12 @@ fn match_utility(code: &[gcn::Inst], plan: &Plan) -> Option<Utility> {
     if is(&COPY) {
         return Some(Utility::Copy { src: res(3)?, dst: res(6)? });
     }
+    // another port's copy kernel: thread id = group * 64 (inline constant 192) + lane
+    // through v_sad_u32, then the same load, bounds test and store.
+    const COPY_TLG: [&str; 7] = ["s_mov_b32", "s_mul_i32", "v_sad_u32", "buffer_load_format_x", "v_cmpx_gt_u32", "buffer_store_format_x", "s_endpgm"];
+    if is(&COPY_TLG) && insts[1].ssrc1() == 192 {
+        return Some(Utility::Copy { src: res(3)?, dst: res(5)? });
+    }
     if is(&FILL1) {
         return Some(Utility::Fill { value: res(3)?, dst: res(8)?, per_group: 64 });
     }
@@ -335,6 +803,7 @@ struct Analyzed {
     code: Arc<Vec<gcn::Inst>>,
     plan: Plan,
     res_pcs: Arc<Vec<Vec<u32>>>,
+    load_only: Arc<Vec<bool>>,
     written_buffers: Arc<Vec<usize>>,
     read_buffers: Arc<Vec<usize>>,
     scatter: Option<(usize, usize)>,
@@ -403,15 +872,12 @@ fn image_dim(t: &Tsharp) -> ImageDim {
     }
 }
 
-/// Debug (`SOTC_PS_DEBUG=<shader addr>:<pc>:v<N>[:<pc2>:v<M>][;<addr>:...]`, `u<N>` converts
-/// unsigned integers to floats divided by 255):
-/// export v[N..N+2] captured after the instruction at `pc` instead of the
-/// shader's outputs (first capture to MRT0, second to MRT1 and beyond).
-/// Pixel shader register captures (SOTC_PS_DEBUG, or the `psdebug` control
-/// command): `<ps addr>:<pc>:<vN|uN>[:<pc>:<reg>...][;...]`.
-pub static PS_DEBUG: parking_lot::Mutex<Option<Vec<(u64, Vec<(u32, u32, bool)>)>>> = parking_lot::Mutex::new(None);
+/// Shader debug captures by shader address (see `debug_capture`).
+type CaptureSpecs = Vec<(u64, Vec<(u32, u32, bool)>)>;
 
-pub fn parse_ps_debug(v: &str) -> Vec<(u64, Vec<(u32, u32, bool)>)> {
+/// Parses `<shader addr>:<pc>:v<N>[:<pc2>:v<M>][;<addr>:...]` (`u<N>`: an
+/// unsigned integer converted to float).
+pub fn parse_debug_capture(v: &str) -> CaptureSpecs {
     v.split(';')
         .filter_map(|e| {
             let mut it = e.trim().split(':');
@@ -425,6 +891,22 @@ pub fn parse_ps_debug(v: &str) -> Vec<(u64, Vec<(u32, u32, bool)>)> {
             Some((a, caps))
         })
         .collect()
+}
+
+/// The captures in effect: `SOTC_PS_DEBUG` at start, replaced by the control
+/// command `psdebug` (the spec is part of the translation key, so the next
+/// draw with that shader retranslates it).
+pub static DEBUG_CAPTURES: Mutex<Option<CaptureSpecs>> = Mutex::new(None);
+
+/// Debug (`SOTC_PS_DEBUG` / `psdebug`, syntax of `parse_debug_capture`):
+/// export v[N..N+2] captured after the instruction at `pc` instead of the
+/// shader's outputs (first capture to MRT0, second to MRT1 and beyond). The
+/// shader is named by its address or by its key without captures (the hash
+/// in its dump's .spv name, stable across runs).
+fn debug_capture(addr: u64, base_key: u64) -> Vec<(u32, u32, bool)> {
+    let mut g = DEBUG_CAPTURES.lock();
+    let specs = g.get_or_insert_with(|| std::env::var("SOTC_PS_DEBUG").map(|v| parse_debug_capture(&v)).unwrap_or_default());
+    specs.iter().find(|(a, _)| *a == addr || *a == base_key).map(|(_, c)| c.clone()).unwrap_or_default()
 }
 
 /// Inverted compares (the `cmpinvert` control command):
@@ -443,12 +925,6 @@ pub fn parse_cmp_invert(v: &str) -> Vec<(u64, Vec<u32>)> {
 
 fn debug_invert(addr: u64) -> Vec<u32> {
     CMP_INVERT.lock().iter().find(|(a, _)| *a == addr).map(|(_, p)| p.clone()).unwrap_or_default()
-}
-
-fn debug_capture(addr: u64) -> Vec<(u32, u32, bool)> {
-    let mut g = PS_DEBUG.lock();
-    let specs = g.get_or_insert_with(|| std::env::var("SOTC_PS_DEBUG").map(|v| parse_ps_debug(&v)).unwrap_or_default());
-    specs.iter().find(|(a, _)| *a == addr).map(|(_, c)| c.clone()).unwrap_or_default()
 }
 
 /// Vertex shader debugging: the shaders that store their position export
@@ -526,6 +1002,28 @@ pub fn prepare(sr: &StageRegs) -> Result<Prepared, String> {
     prepare_tess(sr, TessSpec::default())
 }
 
+/// The code hash `prepare` would give the stage's program now (VS, PS, CS;
+/// `Prepared::code_hash`).
+pub fn code_hash_now(sr: &StageRegs) -> Option<u64> {
+    let r = sr.regs;
+    let (pgm_lo, user_base) = match sr.stage {
+        Stage::Vertex => (VS_PGM_LO, 0x2C4C),
+        Stage::Fragment => (PS_PGM_LO, 0x2C0C),
+        Stage::Compute => (CS_PGM_LO, 0x2E40),
+    };
+    let addr = ((r.sh(pgm_lo) as u64) | ((r.sh(pgm_lo + 1) as u64) << 32)) << 8;
+    let (_, main_hash, fetch_sgpr) = program(addr).ok()?;
+    match fetch_sgpr {
+        Some(s) if sr.stage == Stage::Vertex => {
+            let ub = (user_base - 0x2C00) as usize + s as usize;
+            let faddr = (*r.sh.get(ub)? as u64) | ((*r.sh.get(ub + 1)? as u64) << 32);
+            let (_, fh, _) = program(faddr).ok()?;
+            Some(main_hash ^ fh.rotate_left(17))
+        }
+        _ => Some(main_hash),
+    }
+}
+
 /// `prepare` for a stage of a tessellated draw: `tess.role` LS or HS (with
 /// `Stage::Compute`) takes that stage's program and user data, DS (with
 /// `Stage::Vertex`) the VS stage's (see `TessRole`).
@@ -550,12 +1048,12 @@ pub fn prepare_tess(sr: &StageRegs, mut tess: TessSpec) -> Result<Prepared, Stri
             let s = s as usize;
             let faddr = (*user.get(s).ok_or("fetch pointer outside user data")? as u64) | ((*user.get(s + 1).ok_or("fetch pointer outside user data")? as u64) << 32);
             let (f, fh, _) = program(faddr)?;
-            Some((f, fh))
+            Some((f, fh, faddr))
         }
         _ => None,
     };
     let code_hash = match &fetch {
-        Some((_, fh)) => main_hash ^ fh.rotate_left(17),
+        Some((_, fh, _)) => main_hash ^ fh.rotate_left(17),
         None => main_hash,
     };
     let stage_name = match (sr.stage, tess.role) {
@@ -582,7 +1080,7 @@ pub fn prepare_tess(sr: &StageRegs, mut tess: TessSpec) -> Result<Prepared, Stri
             // for the same code at another address would not write it.)
             super::shader_dump::dump(stage_name, addr, &user);
             let code = match &fetch {
-                Some((f, _)) => Arc::new(translate::inline_fetch(&main, f)),
+                Some((f, _, _)) => Arc::new(translate::inline_fetch(&main, f)),
                 None => main.clone(),
             };
             let plan = analysis::analyze(&code, user_sgprs, addr);
@@ -598,6 +1096,14 @@ pub fn prepare_tess(sr: &StageRegs, mut tess: TessSpec) -> Result<Prepared, Stri
             for v in &mut res_pcs {
                 v.sort_unstable();
             }
+            let load_only: Vec<bool> = {
+                let at: std::collections::HashMap<u32, &gcn::Inst> = code.iter().map(|i| (i.pc, i)).collect();
+                plan.resources
+                    .iter()
+                    .zip(&res_pcs)
+                    .map(|(r, pcs)| r.kind == ResKind::Image && !pcs.is_empty() && pcs.iter().all(|pc| at.get(pc).is_some_and(|i| i.enc == gcn::Enc::Mimg && matches!(i.op, 0 | 1))))
+                    .collect()
+            };
             let written_buffers: Vec<usize> = plan.resources.iter().enumerate().filter(|(_, r)| r.kind == ResKind::Buffer && r.written).map(|(i, _)| i).collect();
             let read_buffers: Vec<usize> = plan.resources.iter().enumerate().filter(|(_, r)| r.kind == ResKind::Buffer && r.read).map(|(i, _)| i).collect();
             let scatter = if sr.stage == Stage::Compute { match_scatter(&code, &plan) } else { None };
@@ -613,7 +1119,7 @@ pub fn prepare_tess(sr: &StageRegs, mut tess: TessSpec) -> Result<Prepared, Stri
                     _ => false,
                 })
                 .collect();
-            let a = Arc::new(Analyzed { code, plan, res_pcs: Arc::new(res_pcs), written_buffers: Arc::new(written_buffers), read_buffers: Arc::new(read_buffers), scatter, utility, extra_pos, res_block });
+            let a = Arc::new(Analyzed { code, plan, res_pcs: Arc::new(res_pcs), load_only: Arc::new(load_only), written_buffers: Arc::new(written_buffers), read_buffers: Arc::new(read_buffers), scatter, utility, extra_pos, res_block });
             ANALYZED.lock().get_or_insert_with(FastMap::default).insert(akey, a.clone());
             a
         }
@@ -630,9 +1136,11 @@ pub fn prepare_tess(sr: &StageRegs, mut tess: TessSpec) -> Result<Prepared, Stri
     }
     // Resolve descriptors.
     let mut memo = PtrMemo::new();
-    let mut resources = Vec::with_capacity(plan.resources.len());
-    let mut specs = Vec::with_capacity(plan.resources.len());
-    let mut strides = Vec::with_capacity(plan.resources.len());
+    let (mut resources, mut specs, mut strides, mut ps_inputs, mut sgpr_data, mut mem_reads) =
+        (pool_take(|p| &mut p.res), pool_take(|p| &mut p.specs), pool_take(|p| &mut p.u32s), pool_take(|p| &mut p.inputs), pool_take(|p| &mut p.u32s), pool_take(|p| &mut p.u64s));
+    resources.reserve(plan.resources.len());
+    specs.reserve(plan.resources.len());
+    strides.reserve(plan.resources.len());
     for (i, res) in plan.resources.iter().enumerate() {
         let mut w = [0u32; 8];
         let block = analyzed.res_block[i]
@@ -702,7 +1210,7 @@ pub fn prepare_tess(sr: &StageRegs, mut tess: TessSpec) -> Result<Prepared, Stri
         debug_vs_instanced: sr.stage == Stage::Vertex && tess.role == TessRole::None && debug_vs_pos(addr) && vs_debug().instanced,
         tess,
         ps_input_addr: 0,
-        ps_inputs: Vec::new(),
+        ps_inputs: std::mem::take(&mut ps_inputs),
         barycentric: sr.stage == Stage::Fragment && super::vk::ctx().barycentric && crate::tune::get(crate::tune::BARYCENTRIC) != 0,
         pos_w_clip: sr.stage == Stage::Fragment && crate::tune::get(crate::tune::POS_W_CLIP) != 0,
         wave_mode: if sr.stage == Stage::Compute { crate::tune::get(crate::tune::WAVE_MODE).clamp(0, 2) as u8 } else { 0 },
@@ -716,16 +1224,16 @@ pub fn prepare_tess(sr: &StageRegs, mut tess: TessSpec) -> Result<Prepared, Stri
         resources: specs,
         buffer_strides: strides,
         binding_base: if sr.stage == Stage::Fragment { PS_BINDING_BASE } else { 0 },
-        debug_capture: if sr.stage == Stage::Vertex && debug_vs_pos(addr) { debug_vs_capture() } else { debug_capture(addr) },
         debug_invert: debug_invert(addr),
-        reg_vars: crate::tune::get(crate::tune::REG_VARS) != 0,
+        // (Set below, once the rest of the key is known.)
+        debug_capture: Vec::new(),
         wave_mbcnt: crate::tune::get(crate::tune::WAVE_MBCNT) != 0,
         structured: crate::tune::get(crate::tune::STRUCTURED) != 0,
         lds_lockstep: crate::tune::get(crate::tune::LDS_LOCKSTEP) != 0,
-        dirty_mode: crate::tune::get(crate::tune::DIRTY_MODE).clamp(0, 2) as u8,
         salt: if salt_applies(addr, analyzed.code.len()) { spirv_salt() } else { 0 },
         wave_loops: crate::tune::get(crate::tune::WAVE_LOOPS) != 0,
         reg_cache: crate::tune::get(crate::tune::REG_CACHE) != 0,
+        page_marks: crate::tune::get(crate::tune::PAGE_MARKS).clamp(0, 3) as u8,
     };
     match sr.stage {
         Stage::Fragment => {
@@ -792,11 +1300,13 @@ pub fn prepare_tess(sr: &StageRegs, mut tess: TessSpec) -> Result<Prepared, Stri
             }
         }
     }
-    let key_hash = {
-        let mut h = super::render::FxHasher::default();
-        spec.hash(&mut h);
-        h.finish()
-    };
+    let hash_spec = spec_key;
+    // The key without debug captures names the translation in shader dumps
+    // (`<stage>_<addr>_<key>.spv`): the same in every run, while the address
+    // may differ, so captures can name a shader by it.
+    let base_key = hash_spec(&spec);
+    spec.debug_capture = if sr.stage == Stage::Vertex && debug_vs_pos(addr) { debug_vs_capture() } else { debug_capture(addr, base_key) };
+    let key_hash = if spec.debug_capture.is_empty() { base_key } else { hash_spec(&spec) };
     let translated = {
         let mut g = CACHE.lock();
         let map = g.get_or_insert_with(FastMap::default);
@@ -805,6 +1315,28 @@ pub fn prepare_tess(sr: &StageRegs, mut tess: TessSpec) -> Result<Prepared, Stri
             None => {
                 super::shader_dump::dump(stage_name, addr, &user);
                 let out = translate::translate(code, plan, &spec).map_err(|e| format!("{:?} shader {addr:#x}: {e}", sr.stage))?;
+                // (Its inputs, for the pipeline manifest.)
+                if super::manifest::on() {
+                    if let Some(main_words) = program_words(addr) {
+                        let fetch_words = match &fetch {
+                            Some((_, _, fa)) => program_words(*fa),
+                            None => Some(Vec::new()),
+                        };
+                        if let Some(fw) = fetch_words {
+                            super::manifest::note_stage(code_hash, key_hash, addr, user_sgprs, main_words, fw, &spec);
+                        }
+                    }
+                }
+                if !spec.debug_capture.is_empty() {
+                    crate::info!("{:?} shader {addr:#x} (key {base_key:016x}): translated with debug captures {:x?}", sr.stage, spec.debug_capture);
+                }
+                // Pixel shaders with the clip-space w as an input (POS_W_FLOAT).
+                if sr.stage == Stage::Fragment && spec.ps_input_addr & 0x800 != 0 {
+                    static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+                    if N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 64 {
+                        crate::info!("Fragment shader {addr:#x} (key {base_key:016x}): input POS_W_FLOAT (ps input addr {:#x})", spec.ps_input_addr);
+                    }
+                }
                 for w in &out.warnings {
                     crate::warn!("{:?} shader {addr:#x}: {w}", sr.stage);
                 }
@@ -819,14 +1351,32 @@ pub fn prepare_tess(sr: &StageRegs, mut tess: TessSpec) -> Result<Prepared, Stri
                         super::shader_dump::write_file(format!("{stage_name}_{addr:x}_{key_hash:016x}.inputs.txt"), text.into_bytes());
                     }
                 }
-                let t = Translated { out: Arc::new(out), key_hash };
+                // (`SOTC_COMPILE_PROBE`: also without page marks, for the
+                // pipeline compile-time comparison - never used.)
+                let probe = if compile_probe_regcache() {
+                    translate::REG_CACHE.with(|s| s.set(false));
+                    let p = translate::translate(code, plan, &spec);
+                    translate::REG_CACHE.with(|s| s.set(true));
+                    [p.ok().map(Arc::new), None]
+                } else if compile_probe() && out.bindings.iter().any(|b| b.kind == translate::BindingKind::DirtyBits) {
+                    let variant = |mode: u8| {
+                        translate::PROBE_MARKS.with(|s| s.set(mode));
+                        let p = translate::translate(code, plan, &spec);
+                        translate::PROBE_MARKS.with(|s| s.set(0));
+                        p.ok().map(Arc::new)
+                    };
+                    if compile_probe_map() { [variant(3), variant(1)] } else { [variant(1), variant(2)] }
+                } else {
+                    [None, None]
+                };
+                let t = Translated { out: Arc::new(out), key_hash, probe, page_marks: spec.page_marks };
                 map.insert((code_hash, key_hash), t.clone());
                 t
             }
         }
     };
     // Scalar-load data (resolved now, per draw).
-    let mut sgpr_data = Vec::with_capacity(translate::SGPR_DATA_USER as usize + plan.loads.iter().map(|l| l.dwords as usize).sum::<usize>() + resources.len());
+    sgpr_data.reserve(translate::SGPR_DATA_USER as usize + plan.loads.iter().map(|l| l.dwords as usize).sum::<usize>() + resources.len());
     sgpr_data.extend_from_slice(&user);
     sgpr_data.resize(translate::SGPR_DATA_USER as usize, 0);
     for l in &plan.loads {
@@ -849,8 +1399,28 @@ pub fn prepare_tess(sr: &StageRegs, mut tess: TessSpec) -> Result<Prepared, Stri
     let written_buffers = analyzed.written_buffers.clone();
     let read_buffers = analyzed.read_buffers.clone();
     let res_pcs = analyzed.res_pcs.clone();
+    let load_only = analyzed.load_only.clone();
     let scatter = analyzed.scatter;
     let utility = analyzed.utility;
-    let mem_reads = READS.with(|r| std::mem::take(&mut *r.borrow_mut()));
-    Ok(Prepared { stage: sr.stage, addr, translated, resources, sgpr_data, written_buffers, read_buffers, res_pcs, mem_reads, scatter, sparse_writes: None, utility, tess: tess.role })
+    // (A pooled vector takes the reads' place in READS.)
+    READS.with(|r| std::mem::swap(&mut *r.borrow_mut(), &mut mem_reads));
+    pool_give(|p| &mut p.specs, std::mem::take(&mut spec.resources));
+    pool_give(|p| &mut p.u32s, std::mem::take(&mut spec.buffer_strides));
+    pool_give(|p| &mut p.inputs, std::mem::take(&mut spec.ps_inputs));
+    let mut ring_bytes = (0u64, 0u64);
+    for b in &translated.out.bindings {
+        if let translate::BindingKind::Buffer(i) = b.kind {
+            if let Some(ResolvedRes::Buffer(v)) = resources.get(i) {
+                if super::render::tess_ring_offset(v.base).is_some() {
+                    continue;
+                }
+                let size = v.size().clamp(4, 64 << 20).next_multiple_of(256);
+                ring_bytes.0 += size;
+                if written_buffers.contains(&i) {
+                    ring_bytes.1 += size;
+                }
+            }
+        }
+    }
+    Ok(Prepared { stage: sr.stage, addr, translated, resources, sgpr_data, written_buffers, read_buffers, res_pcs, load_only, mem_reads, code_hash, scatter, sparse_writes: None, utility, tess: tess.role, ring_bytes })
 }

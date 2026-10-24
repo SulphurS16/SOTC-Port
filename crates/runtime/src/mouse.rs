@@ -1,41 +1,47 @@
-//! Mouse look: raw mouse motion (WM_INPUT counts, no pointer acceleration)
-//! while the output window holds the mouse, handed to the title's camera by
-//! a code patch (`title_patches`): each camera update takes the counts
-//! gathered since the last one and turns them into yaw (and pitch) by the
-//! sensitivity, outside the stick's dead zone, acceleration and inertia.
+//! Mouse look: the camera turn the input layer computes from raw mouse
+//! motion (`input::mouse_motion`: WM_INPUT counts, no pointer acceleration,
+//! sensitivity and inversion from the bindings in `input.txt`) handed to the
+//! title's camera by a code patch (`title_patches`): each camera update
+//! takes the turn gathered since the last one and adds it to yaw and pitch,
+//! outside the stick's dead zone, acceleration and inertia.
 //!
 //! A click in the window captures the mouse (cursor hidden and kept in the
-//! window); F1 or leaving the window releases it. Settings (environment):
-//! `SOTC_MOUSE_SENS` degrees per count (0.04), `SOTC_MOUSE_INVERT_Y=1`,
-//! `SOTC_MOUSE_CAMERA=0` (no camera patch). The `mouse <dx> <dy>` control
-//! command adds counts as if the mouse had moved (tests).
+//! window); F1 or leaving the window releases it (`gpu::vk::window`).
+//! `SOTC_MOUSE_CAMERA=0`: no camera patch (the input layer then moves the
+//! right stick). The `mouse <dx> <dy>` control command adds counts as if the
+//! mouse had moved (tests).
 
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicI32, AtomicU32, Ordering};
 
-/// What the camera patch reads (its code holds this address): counts since
-/// its last update (taken with an atomic exchange), radians per count, and
-/// whether the right stick the title reads is the mouse's stand-in.
+/// What the camera patch reads (its code holds this address): the turn
+/// since its last update in `UNIT`s (taken with an atomic exchange), radians
+/// per unit, and whether the right stick the title reads is the mouse's
+/// stand-in.
 #[repr(C, align(16))]
 pub struct Slots {
-    /// Horizontal counts, right positive.
+    /// Yaw, right positive.
     pub yaw: AtomicI32,
-    /// Vertical counts, down positive.
+    /// Pitch, down positive.
     pub pitch: AtomicI32,
-    /// f32 bits: radians per horizontal count.
+    /// f32 bits: radians per yaw unit.
     pub yaw_scale: AtomicU32,
-    /// f32 bits: radians per vertical count (the sign sets the direction).
+    /// f32 bits: radians per pitch unit.
     pub pitch_scale: AtomicU32,
     /// 1 while the pad's right stick is deflected for the mouse (`pad`):
     /// the camera patch then ignores the stick.
     pub fake_stick: AtomicU32,
 }
 
-pub static SLOTS: Slots = Slots { yaw: AtomicI32::new(0), pitch: AtomicI32::new(0), yaw_scale: AtomicU32::new(0), pitch_scale: AtomicU32::new(0), fake_stick: AtomicU32::new(0) };
+/// Radians per unit of the pending turn (micro-radians: 0.04 degrees, one
+/// count at sensitivity 1, are 698 units).
+const UNIT: f32 = 1e-6;
+
+pub static SLOTS: Slots = Slots { yaw: AtomicI32::new(0), pitch: AtomicI32::new(0), yaw_scale: AtomicU32::new(UNIT.to_bits()), pitch_scale: AtomicU32::new(UNIT.to_bits()), fake_stick: AtomicU32::new(0) };
 
 /// The title turns its camera by the stick only in its manual camera modes,
-/// which it enters while the right stick is deflected: while mouse counts
-/// are pending (and the stick is centred), the pad reports the right stick
-/// half deflected in the motion's direction, and the camera patch drops that
+/// which it enters while the right stick is deflected: while a turn is
+/// pending (and the stick is centred), the pad reports the right stick half
+/// deflected in the turn's direction, and the camera patch drops that
 /// stand-in deflection from the yaw/pitch integration (`fake_stick`).
 pub fn pad(rx: &mut u8, ry: &mut u8) {
     let (dx, dy) = (SLOTS.yaw.load(Ordering::Acquire), SLOTS.pitch.load(Ordering::Acquire));
@@ -56,52 +62,29 @@ pub fn pad(rx: &mut u8, ry: &mut u8) {
     SLOTS.fake_stick.store(1, Ordering::Release);
 }
 
-/// The window holds the mouse (motion goes to the camera).
-pub static CAPTURED: AtomicBool = AtomicBool::new(false);
-
-/// Counts gathered at most (about two full turns at the default
-/// sensitivity): motion while no camera update takes it (menus,
-/// cutscenes, another camera) must not swing the view later.
-const MAX_PENDING: i32 = 20_000;
-
-fn env_f32(name: &str) -> Option<f32> {
-    std::env::var(name).ok().and_then(|v| v.trim().parse().ok())
-}
+/// The most turn gathered (two full turns): motion while no camera update
+/// takes it (menus, cutscenes, another camera) must not swing the view
+/// later.
+const MAX_PENDING: i32 = (4.0 * std::f32::consts::PI / UNIT) as i32;
 
 /// Whether the camera patch is wanted (`SOTC_MOUSE_CAMERA`, default on).
 pub fn camera_patch_enabled() -> bool {
     std::env::var("SOTC_MOUSE_CAMERA").map(|v| v.trim() != "0").unwrap_or(true)
 }
 
-/// Sets the scales from the settings; returns (degrees per count, inverted).
-pub fn init() -> (f32, bool) {
-    let deg = env_f32("SOTC_MOUSE_SENS").filter(|d| d.is_finite() && *d > 0.0).unwrap_or(0.04);
-    let invert = std::env::var("SOTC_MOUSE_INVERT_Y").is_ok_and(|v| v.trim() == "1");
-    let rad = deg.to_radians();
-    SLOTS.yaw_scale.store(rad.to_bits(), Ordering::Relaxed);
-    SLOTS.pitch_scale.store((if invert { -rad } else { rad }).to_bits(), Ordering::Relaxed);
-    (deg, invert)
-}
-
 fn add(slot: &AtomicI32, d: i32) {
     let _ = slot.fetch_update(Ordering::AcqRel, Ordering::Relaxed, |v| Some(v.saturating_add(d).clamp(-MAX_PENDING, MAX_PENDING)));
 }
 
-/// Raw motion from the window (counts), kept while the mouse is captured.
-pub fn motion(dx: i32, dy: i32) {
-    if CAPTURED.load(Ordering::Relaxed) {
-        add(&SLOTS.yaw, dx);
-        add(&SLOTS.pitch, dy);
-    }
+/// Adds a turn (radians; yaw right positive, pitch down positive) for the
+/// camera's next update.
+pub fn add_turn(yaw: f32, pitch: f32) {
+    add(&SLOTS.yaw, (yaw / UNIT).round() as i32);
+    add(&SLOTS.pitch, (pitch / UNIT).round() as i32);
 }
 
-/// Motion regardless of capture (the `mouse` control command).
-pub fn inject(dx: i32, dy: i32) {
-    add(&SLOTS.yaw, dx);
-    add(&SLOTS.pitch, dy);
-}
-
-/// Drops motion not yet taken (on release).
+/// Drops the turn not yet taken.
+#[cfg(test)]
 pub fn clear() {
     SLOTS.yaw.store(0, Ordering::Relaxed);
     SLOTS.pitch.store(0, Ordering::Relaxed);
@@ -116,12 +99,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn pending_motion_is_bounded() {
+    fn pending_turn_is_bounded() {
         let _g = TEST_LOCK.lock();
         clear();
-        inject(MAX_PENDING - 10, 0);
-        inject(100, 0);
+        add_turn(4.0 * std::f32::consts::PI - 0.001, 0.0);
+        add_turn(1.0, -0.5);
         assert_eq!(SLOTS.yaw.load(Ordering::Relaxed), MAX_PENDING);
+        assert_eq!(SLOTS.pitch.load(Ordering::Relaxed), -500_000);
         clear();
         assert_eq!(SLOTS.yaw.load(Ordering::Relaxed), 0);
     }

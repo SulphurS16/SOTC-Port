@@ -8,7 +8,7 @@
 //! Limitation (reported, never silent): mapping the same direct-memory range at
 //! two virtual addresses (aliasing) is not shared; it is detected and logged.
 
-use parking_lot::Mutex;
+use parking_lot::{Mutex, RwLock};
 use std::collections::BTreeMap;
 use windows_sys::Win32::System::Memory::*;
 
@@ -54,7 +54,20 @@ pub fn readable(addr: u64, len: u64) -> bool {
     true
 }
 pub const PAGE: u64 = 0x4000; // PS4 page size
-pub const DMEM_SIZE: u64 = 5056 << 20; // direct memory available to the title
+/// Direct memory available to the title (a PS4's), plus what a title patch
+/// adds before the title runs (`add_dmem`).
+const DMEM_BASE: u64 = 5056 << 20;
+static DMEM_EXTRA: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub fn dmem_size() -> u64 {
+    DMEM_BASE + DMEM_EXTRA.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// More direct memory for the title (title patches at load: e.g. the PS4
+/// Pro's larger graphics heap).
+pub fn add_dmem(bytes: u64) {
+    DMEM_EXTRA.fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
+}
 
 pub const PROT_CPU_READ: u32 = 0x1;
 pub const PROT_CPU_WRITE: u32 = 0x2;
@@ -125,12 +138,43 @@ pub fn take_map_changes() -> Vec<(u64, u64)> {
     std::mem::take(&mut *MAP_CHANGES.lock())
 }
 
-pub static MEM: Mutex<MemState> = Mutex::new(MemState {
+/// The guest mappings. Readers (lookups, and the copies to and from guest
+/// memory that hold the mappings stable while they run) share it; mapping,
+/// unmapping and protection changes take it alone. As one mutex, the copy
+/// thread's ~75,000 guest reads a second held it for their copies and the
+/// completion thread's write-backs and the title's protection queries waited
+/// behind them (Sentinel Tower: 12% and 6.5% of those threads' time).
+pub static MEM: RwLock<MemState> = RwLock::new(MemState {
     vmas: BTreeMap::new(),
     dmem: BTreeMap::new(),
     flexible_used: 0,
     internal_cursor: INTERNAL_BASE,
 });
+
+/// A shared hold of the guest mappings, for lookups and the copies that need
+/// them stable (`tune mem_shared 0`: held alone, as the mutex it was).
+pub enum MapRead {
+    Shared(parking_lot::RwLockReadGuard<'static, MemState>),
+    Alone(parking_lot::RwLockWriteGuard<'static, MemState>),
+}
+
+impl std::ops::Deref for MapRead {
+    type Target = MemState;
+    fn deref(&self) -> &MemState {
+        match self {
+            MapRead::Shared(g) => g,
+            MapRead::Alone(g) => g,
+        }
+    }
+}
+
+pub fn map_read() -> MapRead {
+    if crate::tune::get(crate::tune::MEM_SHARED) != 0 {
+        MapRead::Shared(MEM.read())
+    } else {
+        MapRead::Alone(MEM.write())
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MemError {
@@ -231,16 +275,46 @@ fn occupied(lo: u64, hi: u64) -> String {
 /// Write-watch queries and pages queried (SOTC_PERF).
 pub static HARVESTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub static HARVEST_PAGES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Time spent in GetWriteWatch (ns).
+pub static HARVEST_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Held while host code writes guest memory and then forgets those writes
-/// (`reset_write_watch`), so a harvest never sees the writes alone.
+/// (`reset_write_watch`), so a harvest never sees the writes alone (`tune
+/// ww_filter 0`; `FORGETTING` gives that guarantee without it).
 pub static WRITE_WATCH_LOCK: Mutex<()> = Mutex::new(());
+/// Guest ranges host code is writing and will then forget
+/// (`reset_write_watch`): harvests leave out the pages wholly inside them, so
+/// a query between such a write and its reset does not report it. Harvests
+/// hold it around their query (an entry is removed only after its reset,
+/// never between a query and its filtering); writers to add and remove.
+static FORGETTING: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
+
+/// Host code is about to write guest [addr, addr+len) and then forget the
+/// writes (`reset_write_watch`, then `forget_end`).
+pub fn forget_begin(addr: u64, len: u64) {
+    FORGETTING.lock().push((addr, addr + len));
+}
+
+/// The writes registered by `forget_begin(addr, len)` are forgotten.
+pub fn forget_end(addr: u64, len: u64) {
+    let mut g = FORGETTING.lock();
+    if let Some(i) = g.iter().position(|&r| r == (addr, addr + len)) {
+        g.swap_remove(i);
+    }
+}
+/// Held around a harvest's write-watch query only: the same guarantee for
+/// writers that must not wait for `WRITE_WATCH_LOCK` (lazy write-back
+/// readbacks run in faults, possibly taken while the memory map lock is
+/// held, which `WRITE_WATCH_LOCK` holders may wait for). Nothing is locked
+/// while it is held.
+pub static HARVEST_LOCK: Mutex<()> = Mutex::new(());
 
 pub fn harvest_writes(addr: u64, len: u64, buf: &mut Vec<usize>, out: &mut Vec<u64>) -> bool {
     if !WRITE_WATCH.load(std::sync::atomic::Ordering::Relaxed) || !is_guest(addr, len) {
         return false;
     }
-    let _ww = WRITE_WATCH_LOCK.lock();
+    let _ww = (crate::tune::get(crate::tune::WW_FILTER) == 0).then(|| WRITE_WATCH_LOCK.lock());
+    let forgetting = FORGETTING.lock();
     let lo = addr & !0xFFF;
     let hi = (addr + len.max(1) + 0xFFF) & !0xFFF;
     let cap = ((hi - lo) >> 12) as usize;
@@ -252,11 +326,22 @@ pub fn harvest_writes(addr: u64, len: u64, buf: &mut Vec<usize>, out: &mut Vec<u
     }
     let mut count = cap;
     let mut granularity = 0u32;
-    let r = unsafe { GetWriteWatch(WRITE_WATCH_FLAG_RESET, lo as _, (hi - lo) as usize, buf.as_mut_ptr() as *mut *mut core::ffi::c_void, &mut count, &mut granularity) };
+    let r = {
+        let _h = HARVEST_LOCK.lock();
+        let t0 = std::time::Instant::now();
+        let r = unsafe { GetWriteWatch(WRITE_WATCH_FLAG_RESET, lo as _, (hi - lo) as usize, buf.as_mut_ptr() as *mut *mut core::ffi::c_void, &mut count, &mut granularity) };
+        HARVEST_NS.fetch_add(t0.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+        r
+    };
     if r != 0 {
         return false;
     }
-    out.extend(buf[..count.min(cap)].iter().map(|&p| p as u64));
+    if forgetting.is_empty() {
+        out.extend(buf[..count.min(cap)].iter().map(|&p| p as u64));
+    } else {
+        // (Host writes being forgotten: whole pages inside such a range.)
+        out.extend(buf[..count.min(cap)].iter().map(|&p| p as u64).filter(|&p| !forgetting.iter().any(|&(a, b)| p >= a && p + 0x1000 <= b)));
+    }
     true
 }
 
@@ -272,9 +357,47 @@ pub fn reset_write_watch(addr: u64, len: u64) {
     }
 }
 
+/// Bytes of the last commit Windows refused for lack of memory (its commit
+/// limit: RAM plus page file), 0 if none was refused.
+pub static COMMIT_REFUSED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 fn host_commit(addr: u64, size: u64, prot: u32) -> Result<(), MemError> {
-    let p = unsafe { VirtualAlloc(addr as _, size as usize, MEM_COMMIT, win_prot(prot)) };
-    if p.is_null() { Err(MemError::HostFailure(last_error())) } else { Ok(()) }
+    // A system-managed page file grows when the commit limit is reached, and
+    // commits fail while it grows: such a failure is retried for ~3 s.
+    // (SOTC_REFUSE_COMMIT=<MiB>: commits of at least that size fail as at the
+    // commit limit, to test what the player sees.)
+    static REFUSE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    let refuse = *REFUSE.get_or_init(|| std::env::var("SOTC_REFUSE_COMMIT").ok().and_then(|v| v.parse::<u64>().ok()).map_or(0, |m| m << 20));
+    let mut tries = 0;
+    loop {
+        let p = if refuse != 0 && size >= refuse {
+            unsafe { windows_sys::Win32::Foundation::SetLastError(1455) };
+            std::ptr::null_mut()
+        } else {
+            unsafe { VirtualAlloc(addr as _, size as usize, MEM_COMMIT, win_prot(prot)) }
+        };
+        if !p.is_null() {
+            if tries > 0 {
+                crate::info!("memory: {size:#x} bytes at {addr:#x} committed after {tries} retries");
+            }
+            return Ok(());
+        }
+        let e = last_error();
+        // (ERROR_COMMITMENT_LIMIT, ERROR_NOT_ENOUGH_MEMORY, ERROR_OUTOFMEMORY)
+        let short = matches!(e, 1455 | 8 | 14);
+        if !short || tries == 12 {
+            if short {
+                COMMIT_REFUSED.store(size, std::sync::atomic::Ordering::Relaxed);
+                crate::error!("memory: Windows refused to commit {size:#x} bytes at {addr:#x} (error {e}: its commit limit, RAM plus page file, is reached)");
+            }
+            return Err(MemError::HostFailure(e));
+        }
+        if tries == 0 {
+            crate::warn!("memory: committing {size:#x} bytes at {addr:#x} failed with error {e} (commit limit): retrying while Windows grows its page file");
+        }
+        tries += 1;
+        std::thread::sleep(std::time::Duration::from_millis(250));
+    }
 }
 
 fn host_decommit(addr: u64, size: u64) {
@@ -344,6 +467,8 @@ impl MemState {
     /// are left reserved only if `keep_reserved`.
     pub fn unmap_range(&mut self, start: u64, end: u64) {
         note_map_change(start, end);
+        crate::gpu::lazywb::settle(start, end);
+        crate::gpu::cpuwatch::touch(start, end - start);
         self.split_at(start);
         self.split_at(end);
         let keys: Vec<u64> = self.vmas.range(start..end).map(|(k, _)| *k).collect();
@@ -419,6 +544,8 @@ impl MemState {
     }
 
     pub fn protect(&mut self, start: u64, end: u64, prot: u32) -> Result<(), MemError> {
+        crate::gpu::lazywb::settle(start, end);
+        crate::gpu::cpuwatch::touch(start, end - start);
         self.split_at(start);
         self.split_at(end);
         let keys: Vec<u64> = self.vmas.range(start..end).map(|(k, _)| *k).collect();
@@ -436,7 +563,7 @@ impl MemState {
 
     pub fn dmem_allocate(&mut self, search_start: u64, search_end: u64, len: u64, align: u64, mtype: i32) -> Option<u64> {
         let align = align.max(PAGE);
-        let end_limit = search_end.min(DMEM_SIZE);
+        let end_limit = search_end.min(dmem_size());
         let mut cand = align_up(search_start, align);
         for (&s, b) in self.dmem.iter() {
             if s + b.size <= cand {
@@ -488,7 +615,7 @@ impl MemState {
 
     /// Largest free direct-memory block within [start, end).
     pub fn dmem_largest_free(&self, start: u64, end: u64) -> (u64, u64) {
-        let end = end.min(DMEM_SIZE);
+        let end = end.min(dmem_size());
         let mut best = (0u64, 0u64);
         let mut cursor = start;
         for (&s, b) in self.dmem.iter() {
@@ -536,7 +663,7 @@ pub fn arena_alloc(size: u64, align: u64) -> u64 {
     if a.cur == 0 || p + size > a.end {
         let chunk = align_up(size.max(1 << 20), PAGE);
         let base = MEM
-            .lock()
+            .write()
             .alloc_internal(chunk, PROT_CPU_READ | PROT_CPU_WRITE, "hle-arena")
             .expect("internal arena exhausted");
         a.cur = base;

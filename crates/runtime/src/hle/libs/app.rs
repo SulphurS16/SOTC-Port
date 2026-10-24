@@ -149,7 +149,40 @@ sysv! {
     fn sceSystemServiceParamGetInt(id: i32, value: *mut i32) -> i32 {
         if value.is_null() { return 0x80A1_0002u32 as i32; }
         *value = match id {
-            1 => 1,    // LANG: English (United States)
+            1 => {
+                // LANG: settings.txt `language` (SOTC_LANGUAGE for a run).
+                static LANG: std::sync::OnceLock<i32> = std::sync::OnceLock::new();
+                *LANG.get_or_init(|| {
+                    use sotc_config::settings::Language;
+                    let mut l = crate::config::settings().language;
+                    if let Ok(v) = std::env::var("SOTC_LANGUAGE") {
+                        match Language::ALL.iter().find(|x| x.key() == v.to_ascii_lowercase()) {
+                            Some(&x) => l = x,
+                            None => crate::warn!("SOTC_LANGUAGE={v}: not a language key (english, spanish, french, portuguese, german, japanese, ...)"),
+                        }
+                    }
+                    // The variant whose archive the game files hold (the US
+                    // release English (US), European ones English (UK), ...);
+                    // a language they lack: the first they hold.
+                    let has = |code: &str| crate::hle::kernel::fs::host_path_existing(&format!("/app0/trico_{code}.psarc")).is_some();
+                    match l.variant(has) {
+                        Some((n, code)) => {
+                            crate::info!("system language: {} ({code}, code {n})", l.key());
+                            n
+                        }
+                        None => match Language::available(has).first() {
+                            Some(&(o, n, code)) => {
+                                crate::warn!("language {}: not in the game files; {} ({code}, code {n}) instead", l.key(), o.key());
+                                n
+                            }
+                            None => {
+                                crate::warn!("no language archive (trico_<code>.psarc) in the game files; system language {} (code {})", l.key(), l.system_code());
+                                l.system_code()
+                            }
+                        },
+                    }
+                })
+            }
             2 => 0,    // DATE_FORMAT: YYYYMMDD
             3 => 1,    // TIME_FORMAT: 24 hour
             4 => 0,    // TIME_ZONE (minutes)
@@ -198,6 +231,8 @@ sysv! {
 fixed! {
     scePlayGoInitialize => 0,
     scePlayGoSetInstallSpeed => 0,
+    scePlayGoClose => 0,
+    scePlayGoTerminate => 0,
     sceSystemServiceLaunchWebBrowser => 0x80A1_0002u32,
 }
 
@@ -211,7 +246,7 @@ pub fn register(r: &mut Registry) {
         sceSystemServiceGetStatus, sceSystemServiceReceiveEvent, sceSystemServiceParamGetInt,
         sceSystemServiceParamGetString, sceSystemServiceHideSplashScreen, sceSystemServiceLaunchWebBrowser,
     ]);
-    reg!(r, "libScePlayGo", [scePlayGoInitialize, scePlayGoOpen, scePlayGoGetLocus, scePlayGoGetChunkId, scePlayGoSetInstallSpeed]);
+    reg!(r, "libScePlayGo", [scePlayGoInitialize, scePlayGoOpen, scePlayGoGetLocus, scePlayGoGetChunkId, scePlayGoSetInstallSpeed, scePlayGoClose, scePlayGoTerminate]);
     let _ = cstr; // shared helper import
 }
 

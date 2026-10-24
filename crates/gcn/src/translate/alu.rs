@@ -32,6 +32,10 @@ fn from64(tr: &mut T, v: Word) -> R<(Word, Word)> {
     Ok((e(tr.b.composite_extract(tr.t.u32, None, p, [0]))?, e(tr.b.composite_extract(tr.t.u32, None, p, [1]))?))
 }
 
+/// Registers a v_movrel* access may reach from its base register (M0 beyond
+/// this reads 0 / writes nothing; the title's register arrays are far smaller).
+const MOVREL_SPAN: u32 = 64;
+
 fn nonzero(tr: &mut T, v: Word) -> R<Word> {
     let z = tr.u(0);
     e(tr.b.i_not_equal(tr.t.bool_, None, v, z))
@@ -66,13 +70,8 @@ pub fn scalar(tr: &mut T, ins: &Inst) -> R<()> {
                 10 => {
                     // s_barrier
                     if tr.spec.stage == super::Stage::Compute {
-                        let wg = tr.u(rspirv::spirv::Scope::Workgroup as u32);
                         // (Tessellation stages keep their LDS in a storage buffer.)
-                        let mem = if tr.lds_base.is_some() { rspirv::spirv::MemorySemantics::UNIFORM_MEMORY } else { rspirv::spirv::MemorySemantics::WORKGROUP_MEMORY };
-                        let sem = tr.u((rspirv::spirv::MemorySemantics::ACQUIRE_RELEASE | mem).bits());
-                        tr.b.control_barrier(wg, wg, sem).map_err(|x| format!("{x:?}"))?;
-                        tr.lds_since = [false; 3];
-                        tr.lds_phase = 0;
+                        tr.workgroup_barrier()?;
                     }
                 }
                 _ => tr.warn(format!("{:#x}: unsupported {}", ins.pc, ins.name())),
@@ -599,6 +598,10 @@ fn sop2(tr: &mut T, ins: &Inst) -> R<()> {
             let wsh = e(tr.b.shift_right_logical(u, None, b, s16))?;
             let k7f = tr.u(0x7F);
             let w = e(tr.b.bitwise_and(u, None, wsh, k7f))?;
+            // (The field ends at bit 31: SPIR-V leaves offset + count > 32 undefined.)
+            let k32 = tr.u(32);
+            let room = e(tr.b.i_sub(u, None, k32, off))?;
+            let w = tr.glsl2(u, GLOp::UMin, w, room)?;
             let r = if ins.op == 39 { e(tr.b.bit_field_u_extract(u, None, a, off, w))? } else { e(tr.b.bit_field_s_extract(u, None, a, off, w))? };
             let nz = nonzero(tr, r)?;
             tr.set_scc(nz)?;
@@ -715,9 +718,10 @@ fn fout(tr: &mut T, v: &V, x: Word) -> R<()> {
         _ => {}
     }
     if v.clamp {
+        // (NaN clamps to 0.)
         let z = tr.f(0.0);
         let o = tr.f(1.0);
-        x = tr.glsl3(tr.t.f32, GLOp::FClamp, x, z, o)?;
+        x = tr.glsl3(tr.t.f32, GLOp::NClamp, x, z, o)?;
     }
     let u = tr.to_u(x)?;
     tr.set_vreg(v.dst as u32, u)
@@ -928,6 +932,25 @@ pub fn vector(tr: &mut T, ins: &Inst) -> R<()> {
                     _ => int_cmp(tr, a, b, 3, signed)?,
                 }
             }
+            // v_cmp(x)_*_i64 (0xA0..0xA7, 0xB0..) and _u64 (0xE0.., 0xF0..):
+            // register-pair (or constant) operands compared as 64-bit integers.
+            0xA | 0xB | 0xE | 0xF if lo < 8 => {
+                let (al, ah) = vsrc64(tr, ins, v.src[0])?;
+                let (bl, bh) = vsrc64(tr, ins, v.src[1])?;
+                let a = to64(tr, al, ah)?;
+                let b = to64(tr, bl, bh)?;
+                let signed = hi <= 0xB;
+                match lo {
+                    0 => tr.bool_c(false),
+                    7 => tr.bool_c(true),
+                    1 => int_cmp(tr, a, b, 4, signed)?,
+                    2 => int_cmp(tr, a, b, 0, signed)?,
+                    3 => int_cmp(tr, a, b, 5, signed)?,
+                    4 => int_cmp(tr, a, b, 2, signed)?,
+                    5 => int_cmp(tr, a, b, 1, signed)?,
+                    _ => int_cmp(tr, a, b, 3, signed)?,
+                }
+            }
             _ => {
                 tr.warn(format!("{:#x}: unsupported compare {}", ins.pc, ins.name()));
                 tr.bool_c(false)
@@ -1011,8 +1034,19 @@ pub fn vector(tr: &mut T, ins: &Inst) -> R<()> {
                 0x105 => e(tr.b.f_sub(f, None, b, a))?,
                 0x108 => e(tr.b.f_mul(f, None, a, b))?,
                 0x107 => legacy_mul(tr, a, b)?,
-                0x10F | 0x10D => tr.glsl2(f, GLOp::FMin, a, b)?,
-                _ => tr.glsl2(f, GLOp::FMax, a, b)?,
+                // v_min/v_max_f32: IEEE minNum/maxNum - a NaN operand yields
+                // the other one (GLSL FMin/FMax leave NaN results undefined).
+                0x10F => tr.glsl2(f, GLOp::NMin, a, b)?,
+                0x110 => tr.glsl2(f, GLOp::NMax, a, b)?,
+                // The legacy (DX9) forms: S0 < S1 ? S0 : S1, S0 >= S1 ? S0 : S1.
+                0x10D => {
+                    let lt = e(tr.b.f_ord_less_than(bt, None, a, b))?;
+                    e(tr.b.select(f, None, lt, a, b))?
+                }
+                _ => {
+                    let ge = e(tr.b.f_ord_greater_than_equal(bt, None, a, b))?;
+                    e(tr.b.select(f, None, ge, a, b))?
+                }
             };
             fout(tr, &v, r)?;
         }
@@ -1284,6 +1318,10 @@ pub fn vector(tr: &mut T, ins: &Inst) -> R<()> {
             let k31 = tr.u(31);
             let off = e(tr.b.bitwise_and(u, None, b, k31))?;
             let w = e(tr.b.bitwise_and(u, None, c, k31))?;
+            // (The field ends at bit 31, as for s_bfe.)
+            let k32 = tr.u(32);
+            let room = e(tr.b.i_sub(u, None, k32, off))?;
+            let w = tr.glsl2(u, GLOp::UMin, w, room)?;
             let r = if v.op == 0x148 { e(tr.b.bit_field_u_extract(u, None, a, off, w))? } else { e(tr.b.bit_field_s_extract(u, None, a, off, w))? };
             uout(tr, &v, r)?;
         }
@@ -1320,20 +1358,28 @@ pub fn vector(tr: &mut T, ins: &Inst) -> R<()> {
                 let a = fsrc(tr, ins, &v, 0)?;
                 let b = fsrc(tr, ins, &v, 1)?;
                 let c = fsrc(tr, ins, &v, 2)?;
+                // IEEE minNum/maxNum steps (NaN operands drop out); v_med3_f32
+                // with any NaN operand is the min3 of the rest (GCN ISA).
+                let min3 = |tr: &mut T| -> R<Word> {
+                    let m = tr.glsl2(f, GLOp::NMin, a, b)?;
+                    tr.glsl2(f, GLOp::NMin, m, c)
+                };
                 let r = match which {
-                    0 => {
-                        let m = tr.glsl2(f, GLOp::FMin, a, b)?;
-                        tr.glsl2(f, GLOp::FMin, m, c)?
-                    }
+                    0 => min3(tr)?,
                     1 => {
-                        let m = tr.glsl2(f, GLOp::FMax, a, b)?;
-                        tr.glsl2(f, GLOp::FMax, m, c)?
+                        let m = tr.glsl2(f, GLOp::NMax, a, b)?;
+                        tr.glsl2(f, GLOp::NMax, m, c)?
                     }
                     _ => {
-                        let mn = tr.glsl2(f, GLOp::FMin, a, b)?;
-                        let mx = tr.glsl2(f, GLOp::FMax, a, b)?;
-                        let m2 = tr.glsl2(f, GLOp::FMin, mx, c)?;
-                        tr.glsl2(f, GLOp::FMax, mn, m2)?
+                        let mn = tr.glsl2(f, GLOp::NMin, a, b)?;
+                        let mx = tr.glsl2(f, GLOp::NMax, a, b)?;
+                        let m2 = tr.glsl2(f, GLOp::NMin, mx, c)?;
+                        let med = tr.glsl2(f, GLOp::NMax, mn, m2)?;
+                        let (na, nb, nc) = (e(tr.b.is_nan(bt, None, a))?, e(tr.b.is_nan(bt, None, b))?, e(tr.b.is_nan(bt, None, c))?);
+                        let nab = e(tr.b.logical_or(bt, None, na, nb))?;
+                        let any = e(tr.b.logical_or(bt, None, nab, nc))?;
+                        let lo = min3(tr)?;
+                        e(tr.b.select(f, None, any, lo, med))?
                     }
                 };
                 return fout(tr, &v, r);
@@ -1431,7 +1477,7 @@ pub fn vector(tr: &mut T, ins: &Inst) -> R<()> {
             let base = usrc(tr, ins, &v, 2)?;
             let z = tr.f(0.0);
             let m255 = tr.f(255.0);
-            let c = tr.glsl3(f, GLOp::FClamp, x, z, m255)?;
+            let c = tr.glsl3(f, GLOp::NClamp, x, z, m255)?;
             let rn = tr.glsl1(f, GLOp::RoundEven, c)?;
             let q = e(tr.b.convert_f_to_u(u, None, rn))?;
             let k3 = tr.u(3);
@@ -1523,30 +1569,42 @@ pub fn vector(tr: &mut T, ins: &Inst) -> R<()> {
         0x187 | 0x188 | 0x18C | 0x18D => {
             let a = fsrc(tr, ins, &v, 0)?;
             let r = match v.op {
+                // (NaN converts to 0.)
                 0x187 => {
                     let z = tr.f(0.0);
                     let mx = tr.f(4294967040.0);
-                    let c = tr.glsl3(f, GLOp::FClamp, a, z, mx)?;
+                    let c = tr.glsl3(f, GLOp::NClamp, a, z, mx)?;
                     e(tr.b.convert_f_to_u(u, None, c))?
                 }
                 0x188 => {
                     let lo = tr.f(-2147483648.0);
                     let hi = tr.f(2147483520.0);
-                    let c = tr.glsl3(f, GLOp::FClamp, a, lo, hi)?;
+                    let c = tr.glsl3(f, GLOp::NClamp, a, lo, hi)?;
                     let x = e(tr.b.convert_f_to_s(i, None, c))?;
-                    tr.to_u(x)?
-                }
-                0x18C => {
-                    let h = tr.f(0.5);
-                    let s = e(tr.b.f_add(f, None, a, h))?;
-                    let fl = tr.glsl1(f, GLOp::Floor, s)?;
-                    let x = e(tr.b.convert_f_to_s(i, None, fl))?;
-                    tr.to_u(x)?
+                    let nan = e(tr.b.is_nan(bt, None, a))?;
+                    let z = tr.u(0);
+                    let x = tr.to_u(x)?;
+                    e(tr.b.select(u, None, nan, z, x))?
                 }
                 _ => {
-                    let fl = tr.glsl1(f, GLOp::Floor, a)?;
-                    let x = e(tr.b.convert_f_to_s(i, None, fl))?;
-                    tr.to_u(x)?
+                    // floor(x + 0.5) (rpi) or floor(x), saturated like
+                    // v_cvt_i32_f32 (out-of-range conversions are undefined
+                    // in SPIR-V), NaN to 0.
+                    let s = if v.op == 0x18C {
+                        let h = tr.f(0.5);
+                        e(tr.b.f_add(f, None, a, h))?
+                    } else {
+                        a
+                    };
+                    let fl = tr.glsl1(f, GLOp::Floor, s)?;
+                    let lo = tr.f(-2147483648.0);
+                    let hi = tr.f(2147483520.0);
+                    let c = tr.glsl3(f, GLOp::NClamp, fl, lo, hi)?;
+                    let x = e(tr.b.convert_f_to_s(i, None, c))?;
+                    let nan = e(tr.b.is_nan(bt, None, a))?;
+                    let z = tr.u(0);
+                    let x = tr.to_u(x)?;
+                    e(tr.b.select(u, None, nan, z, x))?
                 }
             };
             uout(tr, &v, r)?;
@@ -1613,8 +1671,11 @@ pub fn vector(tr: &mut T, ins: &Inst) -> R<()> {
                 0x1B3 => tr.glsl1(f, GLOp::Sqrt, a)?,
                 0x1B5 | 0x1B6 => {
                     // Input in revolutions; outside [-256, 256] the result is 0.
+                    // (The fraction first: Vulkan's sin/cos are precise only
+                    // near [-pi, pi], drivers differ beyond.)
                     let two_pi = tr.f(std::f32::consts::TAU);
-                    let x = e(tr.b.f_mul(f, None, a, two_pi))?;
+                    let fr = tr.glsl1(f, GLOp::Fract, a)?;
+                    let x = e(tr.b.f_mul(f, None, fr, two_pi))?;
                     let r = tr.glsl1(f, if v.op == 0x1B5 { GLOp::Sin } else { GLOp::Cos }, x)?;
                     let bt = tr.t.bool_;
                     let abs = tr.glsl1(f, GLOp::FAbs, a)?;
@@ -1671,6 +1732,49 @@ pub fn vector(tr: &mut T, ins: &Inst) -> R<()> {
             } else {
                 let m = e(tr.b.composite_extract(f, None, fr, [0]))?;
                 fout(tr, &v, m)?;
+            }
+        }
+        // v_movreld_b32 (VGPR[D + M0] = S0), v_movrels_b32 (D = VGPR[S0 + M0]),
+        // v_movrelsd_b32 (VGPR[D + M0] = VGPR[S0 + M0]): register arrays indexed by
+        // M0 (here this lane's own index: the title's waterfall loops pick each
+        // lane's value with readfirstlane). Registers are separate variables, so
+        // the access is a select chain over the MOVREL_SPAN registers from the base.
+        0x1C2..=0x1C4 => {
+            let m0 = tr.sreg(crate::OP_M0 as u32)?;
+            let src_rel = v.op != 0x1C2;
+            let dst_rel = v.op != 0x1C3;
+            let s0 = v.src[0];
+            let value = if src_rel {
+                if s0 < 256 {
+                    tr.warn(format!("{:#x}: {} with a scalar source", ins.pc, ins.name()));
+                    tr.u(0)
+                } else {
+                    let base = (s0 - 256) as u32;
+                    let mut r = tr.u(0);
+                    for k in 0..MOVREL_SPAN.min(256 - base) {
+                        let x = tr.vreg(base + k)?;
+                        let kk = tr.u(k);
+                        let hit = e(tr.b.i_equal(bt, None, m0, kk))?;
+                        r = e(tr.b.select(u, None, hit, x, r))?;
+                    }
+                    r
+                }
+            } else {
+                usrc(tr, ins, &v, 0)?
+            };
+            if dst_rel {
+                let base = v.dst as u32;
+                let act = tr.active()?;
+                for k in 0..MOVREL_SPAN.min(256 - base) {
+                    let kk = tr.u(k);
+                    let hit = e(tr.b.i_equal(bt, None, m0, kk))?;
+                    let hit = e(tr.b.logical_and(bt, None, hit, act))?;
+                    let old = tr.vreg(base + k)?;
+                    let nv = e(tr.b.select(u, None, hit, value, old))?;
+                    tr.set_vreg_raw(base + k, nv)?;
+                }
+            } else {
+                uout(tr, &v, value)?;
             }
         }
         _ => tr.warn(format!("{:#x}: unsupported {} (vop3 op {:#x})", ins.pc, ins.name(), v.op)),

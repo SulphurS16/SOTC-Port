@@ -1,6 +1,7 @@
 //! Vulkan device context shared by the renderer and the presenter.
 
 pub mod present;
+pub mod requirements;
 pub mod window;
 
 use ash::vk;
@@ -8,12 +9,21 @@ use parking_lot::Mutex;
 use std::ffi::{CStr, c_char};
 use std::sync::OnceLock;
 
+/// Live `Ctx::alloc` allocations: memory handle -> (bytes, device-local,
+/// allocating source location).
+type AllocMap = std::collections::HashMap<u64, (u64, bool, &'static std::panic::Location<'static>)>;
+static ALLOCS: std::sync::LazyLock<Mutex<AllocMap>> = std::sync::LazyLock::new(|| Mutex::new(AllocMap::new()));
+
 pub struct Ctx {
     pub entry: ash::Entry,
     pub instance: ash::Instance,
     pub pdev: vk::PhysicalDevice,
     pub device: ash::Device,
     pub queue: Mutex<vk::Queue>,
+    /// A second queue of the family for presentation (`present::present`):
+    /// its waits for the window's images never hold up the game's work
+    /// (None with a single queue, or SOTC_PRESENT_QUEUE=0).
+    pub present_queue: Option<Mutex<vk::Queue>>,
     pub queue_family: u32,
     pub mem_props: vk::PhysicalDeviceMemoryProperties,
     pub limits: vk::PhysicalDeviceLimits,
@@ -31,6 +41,13 @@ pub struct Ctx {
     pub clip_cull: (bool, bool),
     /// occlusionQueryPrecise enabled (exact sample counts).
     pub occl_precise: bool,
+    /// depthBounds enabled (else the depth bounds test is left off).
+    pub depth_bounds: bool,
+    /// samplerMirrorClampToEdge enabled (else mirrored repeat stands in).
+    pub mirror_clamp: bool,
+    /// Compute pipelines may require 64-wide subgroups (subgroupSizeControl
+    /// with 64 in the device's range for compute; AMD).
+    pub wave64_cs: bool,
     /// shaderDenormFlushToZeroFloat32 (shaders may request FP32 flushing).
     pub denorm_flush32: bool,
     /// VK_KHR_fragment_shader_barycentric enabled.
@@ -41,19 +58,17 @@ pub struct Ctx {
     /// VK_KHR_shader_maximal_reconvergence enabled: programs may declare
     /// MaximallyReconvergesKHR (`gcn::translate::Spec::max_reconverge`).
     pub max_reconverge: bool,
+    /// VkPhysicalDevicePushDescriptorPropertiesKHR::maxPushDescriptors.
+    pub push_max: u32,
     pub device_name: String,
     pub validation: bool,
     /// VK_EXT_device_fault: what the GPU was doing when the device was lost.
     pub device_fault: Option<ash::ext::device_fault::Device>,
     /// VK_NV_device_diagnostic_checkpoints (SOTC_GPU_DIAG=1).
     pub checkpoints: Option<ash::nv::device_diagnostic_checkpoints::Device>,
-    /// sparseBinding + sparseResidencyBuffer on the queue (SOTC_SPARSE=0
-    /// disables): VRAM mirror windows bind memory where they are used.
+    /// sparseBinding + sparseResidencyBuffer on the queue's family: buffers
+    /// whose memory is bound block by block (`bind_sparse`; SOTC_SPARSE=0 off).
     pub sparse: bool,
-    /// Timeline semaphore signalled by sparse bindings (`bind_sparse`); the
-    /// renderer's next submission waits for the last value.
-    pub sparse_sem: vk::Semaphore,
-    pub sparse_value: std::sync::atomic::AtomicU64,
 }
 
 static CTX: OnceLock<Ctx> = OnceLock::new();
@@ -73,7 +88,8 @@ pub fn checkpoint(cmd: vk::CommandBuffer, text: String) {
             n.pop_front();
         }
     }
-    unsafe { cp.cmd_set_checkpoint(cmd, seq as usize as *const std::ffi::c_void) };
+    // (In the batch's order: through the recorder.)
+    crate::gpu::rec::REC.raw(move |_| unsafe { cp.cmd_set_checkpoint(cmd, seq as usize as *const std::ffi::c_void) });
 }
 
 pub fn checkpoints_enabled() -> bool {
@@ -205,21 +221,51 @@ pub fn init() -> Result<(), String> {
                 .pfn_user_callback(Some(debug_cb));
             let _ = du.create_debug_utils_messenger(&mci, None);
         }
-        // Pick a discrete GPU with a graphics+compute queue.
+        // The GPU: settings.txt `gpu` (or SOTC_GPU) names one by part of its
+        // name or its index; else a discrete GPU with a graphics+compute queue
+        // and everything sotc needs, else any such device.
         let pdevs = instance.enumerate_physical_devices().map_err(|e| format!("enumerate devices: {e}"))?;
-        let mut chosen = None;
-        for &pd in &pdevs {
+        let want = std::env::var("SOTC_GPU").unwrap_or_else(|_| crate::config::settings().gpu.clone());
+        let want = want.trim().to_ascii_lowercase();
+        let auto = want.is_empty() || want == "auto";
+        let mut chosen: Option<(vk::PhysicalDevice, u32, vk::PhysicalDeviceProperties, Vec<String>)> = None;
+        let mut named = None;
+        for (i, &pd) in pdevs.iter().enumerate() {
             let props = instance.get_physical_device_properties(pd);
+            let name = CStr::from_ptr(props.device_name.as_ptr()).to_string_lossy().into_owned();
             let qfs = instance.get_physical_device_queue_family_properties(pd);
-            if let Some(qf) = qfs.iter().position(|q| q.queue_flags.contains(vk::QueueFlags::GRAPHICS | vk::QueueFlags::COMPUTE)) {
-                let discrete = props.device_type == vk::PhysicalDeviceType::DISCRETE_GPU;
-                if chosen.is_none() || discrete {
-                    chosen = Some((pd, qf as u32, props));
-                }
+            let missing = requirements::missing(&instance, pd, &props);
+            crate::info!(
+                "Vulkan device {i}: {name} ({:?}, API {}.{}.{}, driver {:#x}, vendor {:#06x}){}",
+                props.device_type,
+                vk::api_version_major(props.api_version),
+                vk::api_version_minor(props.api_version),
+                vk::api_version_patch(props.api_version),
+                props.driver_version,
+                props.vendor_id,
+                if missing.is_empty() { String::new() } else { format!(" lacks {}", missing.join(", ")) }
+            );
+            let Some(qf) = qfs.iter().position(|q| q.queue_flags.contains(vk::QueueFlags::GRAPHICS | vk::QueueFlags::COMPUTE)) else { continue };
+            if !auto && named.is_none() && (want.parse::<usize>().ok() == Some(i) || name.to_ascii_lowercase().contains(&want)) {
+                named = Some((pd, qf as u32, props, missing.clone()));
+            }
+            let discrete = props.device_type == vk::PhysicalDeviceType::DISCRETE_GPU;
+            let better = match &chosen {
+                None => true,
+                Some((_, _, cp, cm)) => (missing.is_empty(), discrete) > (cm.is_empty(), cp.device_type == vk::PhysicalDeviceType::DISCRETE_GPU),
+            };
+            if better {
+                chosen = Some((pd, qf as u32, props, missing));
             }
         }
-        let (pdev, qf, props) = chosen.ok_or("no Vulkan device with graphics+compute")?;
+        if !auto && named.is_none() {
+            crate::warn!("Vulkan: no device matches gpu = '{want}'; choosing automatically");
+        }
+        let (pdev, qf, props, missing) = named.or(chosen).ok_or("no Vulkan device with a graphics and compute queue")?;
         let device_name = CStr::from_ptr(props.device_name.as_ptr()).to_string_lossy().into_owned();
+        if !missing.is_empty() {
+            return Err(format!("{device_name} lacks Vulkan features sotc needs: {} (a newer driver may add them)", missing.join(", ")));
+        }
         // (Shadow maps are sampled with depth compares through linear
         // samplers: hardware PCF needs linear filtering of the depth format.)
         let linear: Vec<String> = [vk::Format::D16_UNORM, vk::Format::D32_SFLOAT, vk::Format::D32_SFLOAT_S8_UINT]
@@ -230,8 +276,9 @@ pub fn init() -> Result<(), String> {
             })
             .collect();
         crate::info!("depth formats with linear filtering: {}", linear.join(", "));
-        let prio = [1.0f32];
-        let qci = [vk::DeviceQueueCreateInfo::default().queue_family_index(qf).queue_priorities(&prio)];
+        let two_queues = instance.get_physical_device_queue_family_properties(pdev)[qf as usize].queue_count >= 2 && std::env::var("SOTC_PRESENT_QUEUE").map_or(true, |v| v != "0");
+        let prio = [1.0f32, 1.0];
+        let qci = [vk::DeviceQueueCreateInfo::default().queue_family_index(qf).queue_priorities(&prio[..if two_queues { 2 } else { 1 }])];
         let host_import = instance
             .enumerate_device_extension_properties(pdev)
             .unwrap_or_default()
@@ -256,7 +303,9 @@ pub fn init() -> Result<(), String> {
             .enumerate_device_extension_properties(pdev)
             .unwrap_or_default()
             .iter()
-            .any(|e| CStr::from_ptr(e.extension_name.as_ptr()) == ash::ext::robustness2::NAME);
+            .any(|e| CStr::from_ptr(e.extension_name.as_ptr()) == ash::ext::robustness2::NAME)
+            // (SOTC_NO_ROBUSTNESS2=1: as on a device without it, a test.)
+            && !std::env::var("SOTC_NO_ROBUSTNESS2").is_ok_and(|v| v == "1");
         let mut r2_supported = vk::PhysicalDeviceRobustness2FeaturesEXT::default();
         if has_robust2 {
             let mut f2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut r2_supported);
@@ -285,8 +334,12 @@ pub fn init() -> Result<(), String> {
             dexts.push(ash::ext::conditional_rendering::NAME.as_ptr());
         }
         let have = instance.get_physical_device_features(pdev);
-        let qflags = instance.get_physical_device_queue_family_properties(pdev)[qf as usize].queue_flags;
-        let sparse = have.sparse_binding != 0 && have.sparse_residency_buffer != 0 && qflags.contains(vk::QueueFlags::SPARSE_BINDING) && std::env::var("SOTC_SPARSE").map_or(true, |v| v != "0");
+        let push_max = {
+            let mut pd = vk::PhysicalDevicePushDescriptorPropertiesKHR::default();
+            let mut p2 = vk::PhysicalDeviceProperties2::default().push_next(&mut pd);
+            instance.get_physical_device_properties2(pdev, &mut p2);
+            pd.max_push_descriptors
+        };
         let denorm_flush32 = {
             let mut fc = vk::PhysicalDeviceFloatControlsProperties::default();
             let mut p2 = vk::PhysicalDeviceProperties2::default().push_next(&mut fc);
@@ -308,19 +361,44 @@ pub fn init() -> Result<(), String> {
             if ok { sp.subgroup_size } else { 0 }
         };
         let clip_cull = (have.shader_clip_distance != 0, have.shader_cull_distance != 0);
+        // Optional, with fallbacks: depth bounds (off: light volumes are not
+        // limited to their depth range), mirror-once addressing (mirrored
+        // repeat instead).
+        let depth_bounds = have.depth_bounds != 0 && !std::env::var("SOTC_NO_DEPTH_BOUNDS").is_ok_and(|v| v == "1");
+        // 64-wide compute subgroups on request (the console's wave size).
+        let wave64_cs = {
+            let mut s13 = vk::PhysicalDeviceVulkan13Features::default();
+            let mut f2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut s13);
+            instance.get_physical_device_features2(pdev, &mut f2);
+            let mut p13 = vk::PhysicalDeviceVulkan13Properties::default();
+            let mut p2 = vk::PhysicalDeviceProperties2::default().push_next(&mut p13);
+            instance.get_physical_device_properties2(pdev, &mut p2);
+            crate::info!("Vulkan subgroups: {}-{} wide, size control {} (stages {:?})", p13.min_subgroup_size, p13.max_subgroup_size, s13.subgroup_size_control, p13.required_subgroup_size_stages);
+            s13.subgroup_size_control != 0 && p13.min_subgroup_size <= 64 && p13.max_subgroup_size >= 64 && p13.required_subgroup_size_stages.contains(vk::ShaderStageFlags::COMPUTE)
+        };
+        let mirror_clamp = {
+            let mut s12 = vk::PhysicalDeviceVulkan12Features::default();
+            let mut f2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut s12);
+            instance.get_physical_device_features2(pdev, &mut f2);
+            s12.sampler_mirror_clamp_to_edge != 0 && !std::env::var("SOTC_NO_MIRROR_CLAMP").is_ok_and(|v| v == "1")
+        };
         let occl_precise = have.occlusion_query_precise != 0;
+        let sparse = have.sparse_binding != 0
+            && have.sparse_residency_buffer != 0
+            && instance.get_physical_device_queue_family_properties(pdev)[qf as usize].queue_flags.contains(vk::QueueFlags::SPARSE_BINDING)
+            && !std::env::var("SOTC_SPARSE").is_ok_and(|v| v == "0");
         let features = vk::PhysicalDeviceFeatures::default()
+            .sparse_binding(sparse)
+            .sparse_residency_buffer(sparse)
             .occlusion_query_precise(occl_precise)
             .shader_clip_distance(clip_cull.0)
             .shader_cull_distance(clip_cull.1)
             .robust_buffer_access(true)
-            .depth_bounds(true)
+            .depth_bounds(depth_bounds)
             .geometry_shader(true)
             .tessellation_shader(true)
             .independent_blend(true)
             .dual_src_blend(true)
-            .logic_op(true)
-            .fill_mode_non_solid(true)
             .depth_clamp(true)
             .depth_bias_clamp(true)
             .sampler_anisotropy(true)
@@ -331,20 +409,13 @@ pub fn init() -> Result<(), String> {
             .shader_storage_image_read_without_format(true)
             .vertex_pipeline_stores_and_atomics(true)
             .fragment_stores_and_atomics(true)
-            .multi_draw_indirect(true)
-            .sample_rate_shading(true)
-            .sparse_binding(sparse)
-            .sparse_residency_buffer(sparse)
             // Non-constant texel offsets (GCN sample/gather offsets come from registers).
             .shader_image_gather_extended(have.shader_image_gather_extended != 0);
-        let mut f12 = vk::PhysicalDeviceVulkan12Features::default()
-            .timeline_semaphore(true)
-            .scalar_block_layout(true)
-            .shader_float16(true)
-            .storage_buffer8_bit_access(true)
-            .uniform_and_storage_buffer8_bit_access(true)
-            .shader_int8(true);
-        let mut f13 = vk::PhysicalDeviceVulkan13Features::default().dynamic_rendering(true).synchronization2(true).maintenance4(true);
+        let mut f12 = vk::PhysicalDeviceVulkan12Features::default().timeline_semaphore(true).sampler_mirror_clamp_to_edge(mirror_clamp);
+        // (Without robustness2's image robustness: Vulkan 1.3's, so
+        // out-of-range image accesses stay defined.)
+        let robust_image = r2_supported.robust_image_access2 == 0;
+        let mut f13 = vk::PhysicalDeviceVulkan13Features::default().dynamic_rendering(true).synchronization2(true).maintenance4(true).robust_image_access(robust_image).subgroup_size_control(wave64_cs);
         // Device-loss diagnostics: VK_EXT_device_fault (always, no cost) and NV
         // checkpoints (SOTC_GPU_DIAG=1: one per recorded command).
         let has_ext = |n: &CStr| instance.enumerate_device_extension_properties(pdev).unwrap_or_default().iter().any(|e| CStr::from_ptr(e.extension_name.as_ptr()) == n);
@@ -421,17 +492,11 @@ pub fn init() -> Result<(), String> {
             r2_supported.robust_image_access2 != 0,
             r2_supported.null_descriptor != 0
         );
+        crate::info!("Vulkan optional features: depth bounds {depth_bounds}, mirror-once addressing {mirror_clamp}, Vulkan 1.3 image robustness {robust_image}, 64-wide compute subgroups {wave64_cs}");
         let queue = device.get_device_queue(qf, 0);
+        let present_queue = two_queues.then(|| Mutex::new(device.get_device_queue(qf, 1)));
         let mem_props = instance.get_physical_device_memory_properties(pdev);
-        let sparse_sem = {
-            let mut ti = vk::SemaphoreTypeCreateInfo::default().semaphore_type(vk::SemaphoreType::TIMELINE).initial_value(0);
-            device.create_semaphore(&vk::SemaphoreCreateInfo::default().push_next(&mut ti), None).map_err(|e| format!("vkCreateSemaphore (timeline): {e}"))?
-        };
-        crate::info!("Vulkan sparse buffer residency: {sparse} (sparseBinding {}, sparseResidencyBuffer {}, queue {:?})", have.sparse_binding != 0, have.sparse_residency_buffer != 0, qflags);
         let ctx = Ctx {
-            sparse,
-            sparse_sem,
-            sparse_value: std::sync::atomic::AtomicU64::new(0),
             surface_i: ash::khr::surface::Instance::new(&entry, &instance),
             win32_i: ash::khr::win32_surface::Instance::new(&entry, &instance),
             swapchain_d: ash::khr::swapchain::Device::new(&instance, &device),
@@ -446,24 +511,34 @@ pub fn init() -> Result<(), String> {
             cond_render: cond_render.then(|| ash::ext::conditional_rendering::Device::new(&instance, &device)),
             device_fault: device_fault.then(|| ash::ext::device_fault::Device::new(&instance, &device)),
             checkpoints: checkpoints.then(|| ash::nv::device_diagnostic_checkpoints::Device::new(&instance, &device)),
+            sparse,
             clip_cull,
             occl_precise,
+            depth_bounds,
+            mirror_clamp,
+            wave64_cs,
             denorm_flush32,
             barycentric,
             subgroup_size,
             max_reconverge,
+            push_max,
             entry,
             instance,
             pdev,
             device,
             queue: Mutex::new(queue),
+            present_queue,
             queue_family: qf,
             mem_props,
-            limits: props.limits,
+            limits: {
+                // (Shaders' LDS fits the device's workgroup memory.)
+                gcn::translate::LDS_MAX_BYTES.store(props.limits.max_compute_shared_memory_size, std::sync::atomic::Ordering::Relaxed);
+                props.limits
+            },
             device_name,
             validation,
         };
-        crate::info!("Vulkan device: {} (queue family {qf}, validation {})", ctx.device_name, validation);
+        crate::info!("Vulkan device: {} (queue family {qf}, validation {}, sparse buffers {}, present queue {})", ctx.device_name, validation, ctx.sparse, ctx.present_queue.is_some());
         for i in 0..mem_props.memory_heap_count as usize {
             let h = mem_props.memory_heaps[i];
             let types: Vec<String> = (0..mem_props.memory_type_count as usize).filter(|&t| mem_props.memory_types[t].heap_index as usize == i).map(|t| format!("{:?}", mem_props.memory_types[t].property_flags)).collect();
@@ -476,12 +551,16 @@ pub fn init() -> Result<(), String> {
             let mut p2 = vk::PhysicalDeviceProperties2::default().push_next(&mut host);
             ctx.instance.get_physical_device_properties2(pdev, &mut p2);
             crate::info!(
-                "Vulkan limits: maxStorageBufferRange {:#x}, minStorageBufferOffsetAlignment {}, external_memory_host {} (import alignment {:#x}), buffer_device_address {}",
+                "Vulkan limits: maxMemoryAllocationCount {}, maxComputeWorkGroupCount {:?}, maxStorageBufferRange {:#x}, minStorageBufferOffsetAlignment {}, external_memory_host {} (import alignment {:#x}), buffer_device_address {}, graphics_pipeline_library {}, shader_object {}",
+                ctx.limits.max_memory_allocation_count,
+                ctx.limits.max_compute_work_group_count,
                 ctx.limits.max_storage_buffer_range,
                 ctx.limits.min_storage_buffer_offset_alignment,
                 has(ash::ext::external_memory_host::NAME),
                 host.min_imported_host_pointer_alignment,
-                has(ash::khr::buffer_device_address::NAME)
+                has(ash::khr::buffer_device_address::NAME),
+                has(ash::ext::graphics_pipeline_library::NAME),
+                has(ash::ext::shader_object::NAME)
             );
         }
         CTX.set(ctx).ok();
@@ -517,13 +596,123 @@ impl Ctx {
             .find(|&i| bits & (1 << i) != 0 && self.mem_props.memory_types[i as usize].property_flags.contains(want))
     }
 
+    /// Allocates memory (recorded with the caller's source location for the
+    /// VRAM report; release it with `free`).
+    #[track_caller]
     pub fn alloc(&self, req: vk::MemoryRequirements, want: vk::MemoryPropertyFlags) -> Result<vk::DeviceMemory, String> {
         let ty = self.memory_type(req.memory_type_bits, want).ok_or("no suitable memory type")?;
         let ai = vk::MemoryAllocateInfo::default().allocation_size(req.size).memory_type_index(ty);
-        unsafe { self.device.allocate_memory(&ai, None) }.map_err(|e| format!("vkAllocateMemory({}): {e}", req.size))
+        let mem = match unsafe { self.device.allocate_memory(&ai, None) } {
+            Ok(m) => m,
+            // Video memory full (cards with little of it): system memory
+            // where the resource may live there - slower, not lost.
+            Err(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY) if want.contains(vk::MemoryPropertyFlags::DEVICE_LOCAL) => {
+                let rest = want & !vk::MemoryPropertyFlags::DEVICE_LOCAL;
+                let sys = (0..self.mem_props.memory_type_count).find(|&i| {
+                    let t = self.mem_props.memory_types[i as usize];
+                    req.memory_type_bits & (1 << i) != 0 && t.property_flags.contains(rest) && !self.mem_props.memory_heaps[t.heap_index as usize].flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL)
+                });
+                let Some(sys) = sys else { return Err(format!("vkAllocateMemory({}): out of video memory", req.size)) };
+                static ONCE: std::sync::Once = std::sync::Once::new();
+                ONCE.call_once(|| crate::warn!("video memory full: allocations go to system memory from now on where they can (slower)"));
+                let ai = vk::MemoryAllocateInfo::default().allocation_size(req.size).memory_type_index(sys);
+                let m = unsafe { self.device.allocate_memory(&ai, None) }.map_err(|e| format!("vkAllocateMemory({}) in system memory: {e}", req.size))?;
+                let heap = self.mem_props.memory_types[sys as usize].heap_index as usize;
+                let local = self.mem_props.memory_heaps[heap].flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL);
+                ALLOCS.lock().insert(vk::Handle::as_raw(m), (req.size, local, std::panic::Location::caller()));
+                return Ok(m);
+            }
+            Err(e) => return Err(format!("vkAllocateMemory({}): {e}", req.size)),
+        };
+        let heap = self.mem_props.memory_types[ty as usize].heap_index as usize;
+        let local = self.mem_props.memory_heaps[heap].flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL);
+        let live = {
+            let mut a = ALLOCS.lock();
+            a.insert(vk::Handle::as_raw(mem), (req.size, local, std::panic::Location::caller()));
+            a.len() as u64
+        };
+        // (Each image has an allocation of its own: First Antenna holds
+        // ~2,200. Some drivers allow 4,096 at once - AMD's on Windows.)
+        if live * 4 >= self.limits.max_memory_allocation_count as u64 * 3 {
+            static ONCE: std::sync::Once = std::sync::Once::new();
+            ONCE.call_once(|| crate::warn!("{live} device memory allocations, three quarters of the device's limit ({})", self.limits.max_memory_allocation_count));
+        }
+        Ok(mem)
+    }
+
+    /// A dedicated allocation for `image` (VkMemoryDedicatedAllocateInfo: the
+    /// driver asked for one, e.g. for render targets' compression), device-local
+    /// where it can be, else in system memory as `alloc` falls back.
+    #[track_caller]
+    pub fn alloc_dedicated(&self, req: vk::MemoryRequirements, image: vk::Image) -> Result<vk::DeviceMemory, String> {
+        let local = vk::MemoryPropertyFlags::DEVICE_LOCAL;
+        let system = (0..self.mem_props.memory_type_count).find(|&i| {
+            let t = self.mem_props.memory_types[i as usize];
+            req.memory_type_bits & (1 << i) != 0 && !self.mem_props.memory_heaps[t.heap_index as usize].flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL)
+        });
+        let types = [self.memory_type(req.memory_type_bits, local), system];
+        let mut last = String::from("no suitable memory type");
+        for ty in types.into_iter().flatten() {
+            let mut ded = vk::MemoryDedicatedAllocateInfo::default().image(image);
+            let ai = vk::MemoryAllocateInfo::default().allocation_size(req.size).memory_type_index(ty).push_next(&mut ded);
+            match unsafe { self.device.allocate_memory(&ai, None) } {
+                Ok(mem) => {
+                    let heap = self.mem_props.memory_types[ty as usize].heap_index as usize;
+                    let on_device = self.mem_props.memory_heaps[heap].flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL);
+                    ALLOCS.lock().insert(vk::Handle::as_raw(mem), (req.size, on_device, std::panic::Location::caller()));
+                    return Ok(mem);
+                }
+                Err(e) => last = format!("vkAllocateMemory(dedicated, {}): {e}", req.size),
+            }
+        }
+        Err(last)
+    }
+
+    /// Allocates `size` bytes of memory type `ty` without `alloc`'s fallback to
+    /// system memory (recorded like `alloc`'s; release it with `free`): image
+    /// blocks (`suballoc`), whose callers fall back per image instead.
+    #[track_caller]
+    pub fn alloc_type(&self, size: u64, ty: u32) -> Option<vk::DeviceMemory> {
+        let ai = vk::MemoryAllocateInfo::default().allocation_size(size).memory_type_index(ty);
+        let mem = unsafe { self.device.allocate_memory(&ai, None) }.ok()?;
+        let heap = self.mem_props.memory_types[ty as usize].heap_index as usize;
+        let local = self.mem_props.memory_heaps[heap].flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL);
+        ALLOCS.lock().insert(vk::Handle::as_raw(mem), (size, local, std::panic::Location::caller()));
+        Some(mem)
+    }
+
+    /// Live allocations made through `alloc` and `alloc_type`.
+    pub fn allocation_count(&self) -> usize {
+        ALLOCS.lock().len()
+    }
+
+    /// Frees memory from `alloc` (or imported).
+    pub fn free(&self, mem: vk::DeviceMemory) {
+        ALLOCS.lock().remove(&vk::Handle::as_raw(mem));
+        unsafe { self.device.free_memory(mem, None) };
+    }
+
+    /// Device-local memory this process holds through `alloc`, by allocating
+    /// source location: (total bytes, [(location, bytes, allocations)]
+    /// largest first).
+    pub fn local_allocations(&self) -> (u64, Vec<(String, u64, usize)>) {
+        let mut by: std::collections::HashMap<String, (u64, usize)> = std::collections::HashMap::new();
+        let mut total = 0;
+        for &(size, local, at) in ALLOCS.lock().values() {
+            if local {
+                total += size;
+                let e = by.entry(format!("{}:{}", at.file().rsplit(['/', '\\']).next().unwrap_or("?"), at.line())).or_default();
+                e.0 += size;
+                e.1 += 1;
+            }
+        }
+        let mut v: Vec<(String, u64, usize)> = by.into_iter().map(|(k, (b, n))| (k, b, n)).collect();
+        v.sort_by(|a, b| b.1.cmp(&a.1));
+        (total, v)
     }
 
     /// Device-local buffer (not host-visible).
+    #[track_caller]
     pub fn device_buffer(&self, size: u64, usage: vk::BufferUsageFlags) -> Result<(vk::Buffer, vk::DeviceMemory), String> {
         unsafe {
             let bi = vk::BufferCreateInfo::default().size(size).usage(usage).sharing_mode(vk::SharingMode::EXCLUSIVE);
@@ -533,48 +722,6 @@ impl Ctx {
             self.device.bind_buffer_memory(buf, mem, 0).map_err(|e| format!("bind buffer: {e}"))?;
             Ok((buf, mem))
         }
-    }
-
-    /// A device-local buffer without memory (sparse residency: ranges get
-    /// memory through `bind_sparse`), and its memory requirements (the
-    /// alignment is the sparse block size).
-    pub fn sparse_buffer(&self, size: u64, usage: vk::BufferUsageFlags) -> Result<(vk::Buffer, vk::MemoryRequirements), String> {
-        unsafe {
-            let bi = vk::BufferCreateInfo::default()
-                .size(size)
-                .usage(usage)
-                .sharing_mode(vk::SharingMode::EXCLUSIVE)
-                .flags(vk::BufferCreateFlags::SPARSE_BINDING | vk::BufferCreateFlags::SPARSE_RESIDENCY);
-            let buf = self.device.create_buffer(&bi, None).map_err(|e| format!("vkCreateBuffer (sparse): {e}"))?;
-            Ok((buf, self.device.get_buffer_memory_requirements(buf)))
-        }
-    }
-
-    /// Binds memory to ranges of a sparse buffer on the queue; returns the
-    /// `sparse_sem` value signalled when done (submissions using the ranges
-    /// wait for it: `submit_after`).
-    pub fn bind_sparse(&self, buf: vk::Buffer, binds: &[vk::SparseMemoryBind]) -> Result<u64, String> {
-        let q = self.queue.lock();
-        let value = self.sparse_value.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
-        let bb = [vk::SparseBufferMemoryBindInfo::default().buffer(buf).binds(binds)];
-        let sems = [self.sparse_sem];
-        let values = [value];
-        let mut ti = vk::TimelineSemaphoreSubmitInfo::default().signal_semaphore_values(&values);
-        let info = [vk::BindSparseInfo::default().buffer_binds(&bb).signal_semaphores(&sems).push_next(&mut ti)];
-        unsafe { self.device.queue_bind_sparse(*q, &info, vk::Fence::null()) }.map_err(|e| format!("vkQueueBindSparse: {e}"))?;
-        Ok(value)
-    }
-
-    /// `submit` that first waits for sparse bindings up to `sparse_value`.
-    pub fn submit_after(&self, cmd: vk::CommandBuffer, sparse_value: u64, fence: vk::Fence) -> Result<(), String> {
-        let cmds = [cmd];
-        let ws = [self.sparse_sem];
-        let wst = [vk::PipelineStageFlags::ALL_COMMANDS];
-        let values = [sparse_value];
-        let mut ti = vk::TimelineSemaphoreSubmitInfo::default().wait_semaphore_values(&values);
-        let si = vk::SubmitInfo::default().command_buffers(&cmds).wait_semaphores(&ws).wait_dst_stage_mask(&wst).push_next(&mut ti);
-        let q = self.queue.lock();
-        unsafe { self.device.queue_submit(*q, &[si], fence) }.map_err(|e| format!("vkQueueSubmit: {e}"))
     }
 
     /// Imports existing host memory [ptr, ptr+size) (page aligned) as a GPU
@@ -621,6 +768,7 @@ impl Ctx {
     }
 
     /// Host-visible, coherent buffer (staging / per-draw data).
+    #[track_caller]
     pub fn host_buffer(&self, size: u64, usage: vk::BufferUsageFlags) -> Result<(vk::Buffer, vk::DeviceMemory, *mut u8), String> {
         unsafe {
             let bi = vk::BufferCreateInfo::default().size(size).usage(usage).sharing_mode(vk::SharingMode::EXCLUSIVE);
@@ -636,12 +784,45 @@ impl Ctx {
         }
     }
 
+    /// A buffer whose memory is bound later block by block (`bind_sparse`):
+    /// the buffer and the block size (its memory alignment).
+    pub fn sparse_buffer(&self, size: u64, usage: vk::BufferUsageFlags) -> Result<(vk::Buffer, vk::MemoryRequirements), String> {
+        let bi = vk::BufferCreateInfo::default()
+            .size(size)
+            .usage(usage)
+            .sharing_mode(vk::SharingMode::EXCLUSIVE)
+            .flags(vk::BufferCreateFlags::SPARSE_BINDING | vk::BufferCreateFlags::SPARSE_RESIDENCY);
+        unsafe {
+            let buf = self.device.create_buffer(&bi, None).map_err(|e| format!("vkCreateBuffer (sparse): {e}"))?;
+            Ok((buf, self.device.get_buffer_memory_requirements(buf)))
+        }
+    }
+
+    /// Binds memory blocks into sparse buffers on the queue; `signal` is
+    /// signalled once bound (the next submission waits for it).
+    pub fn bind_sparse(&self, binds: &[(vk::Buffer, Vec<vk::SparseMemoryBind>)], signal: vk::Semaphore) -> Result<(), String> {
+        let infos: Vec<vk::SparseBufferMemoryBindInfo> = binds.iter().map(|(b, v)| vk::SparseBufferMemoryBindInfo::default().buffer(*b).binds(v)).collect();
+        let sig = [signal];
+        let bi = vk::BindSparseInfo::default().buffer_binds(&infos).signal_semaphores(&sig);
+        let q = self.queue.lock();
+        unsafe { self.device.queue_bind_sparse(*q, &[bi], vk::Fence::null()) }.map_err(|e| format!("vkQueueBindSparse: {e}"))
+    }
+
     pub fn submit(&self, cmd: vk::CommandBuffer, wait: &[(vk::Semaphore, vk::PipelineStageFlags)], signal: &[vk::Semaphore], fence: vk::Fence) -> Result<(), String> {
-        let cmds = [cmd];
+        self.submit_cmds(&[cmd], wait, signal, fence)
+    }
+
+    /// `submit` of several command buffers, executed in order.
+    pub fn submit_cmds(&self, cmds: &[vk::CommandBuffer], wait: &[(vk::Semaphore, vk::PipelineStageFlags)], signal: &[vk::Semaphore], fence: vk::Fence) -> Result<(), String> {
+        self.submit_to(&self.queue, cmds, wait, signal, fence)
+    }
+
+    /// `submit_cmds` to a given queue (`queue` or `present_queue`).
+    pub fn submit_to(&self, queue: &Mutex<vk::Queue>, cmds: &[vk::CommandBuffer], wait: &[(vk::Semaphore, vk::PipelineStageFlags)], signal: &[vk::Semaphore], fence: vk::Fence) -> Result<(), String> {
         let ws: Vec<vk::Semaphore> = wait.iter().map(|w| w.0).collect();
         let wst: Vec<vk::PipelineStageFlags> = wait.iter().map(|w| w.1).collect();
-        let si = vk::SubmitInfo::default().command_buffers(&cmds).wait_semaphores(&ws).wait_dst_stage_mask(&wst).signal_semaphores(signal);
-        let q = self.queue.lock();
+        let si = vk::SubmitInfo::default().command_buffers(cmds).wait_semaphores(&ws).wait_dst_stage_mask(&wst).signal_semaphores(signal);
+        let q = queue.lock();
         unsafe { self.device.queue_submit(*q, &[si], fence) }.map_err(|e| format!("vkQueueSubmit: {e}"))
     }
 }

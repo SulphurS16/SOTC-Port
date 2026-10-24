@@ -293,6 +293,112 @@ unsafe fn finish_watch_step(ctx: &mut CONTEXT) -> bool {
     true
 }
 
+/// Hardware data watchpoint (control `hwwatch <addr> [len] [w]`, `hwwatch
+/// off`): debug register 0 of every guest thread existing at the time watches
+/// `len` bytes (1, 2, 4 or 8, aligned) for reads and writes (`w`: writes
+/// only). The CPU traps after each access: hits are counted per trap address
+/// (the instruction after the access) and caller, the first ones of each site
+/// logged with the watched value; `hwwatch off` disarms and lists the sites.
+/// Threads created later are not watched.
+static HW_WATCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static HW_HITS: parking_lot::Mutex<Option<std::collections::HashMap<(u64, u64), u64>>> = parking_lot::Mutex::new(None);
+
+pub fn hw_watch(addr: u64, len: u64, write_only: bool) -> Result<(), String> {
+    let len_bits = match len {
+        1 => 0u64,
+        2 => 1,
+        4 => 3,
+        8 => 2,
+        _ => return Err(format!("hwwatch: length {len} (1, 2, 4 or 8)")),
+    };
+    if addr == 0 || addr % len != 0 {
+        return Err(format!("hwwatch: {addr:#x} is not {len}-byte aligned"));
+    }
+    let dr7 = 1 | (if write_only { 1u64 } else { 3 }) << 16 | len_bits << 18;
+    *HW_HITS.lock() = Some(Default::default());
+    HW_WATCH.store(addr, Ordering::SeqCst);
+    let _ = std::thread::Builder::new().name("hwwatch".into()).spawn(move || {
+        let n = set_debug_regs(addr, dr7);
+        crate::info!("hwwatch: {addr:#x}+{len} ({}) armed on {n} threads", if write_only { "writes" } else { "reads and writes" });
+    });
+    Ok(())
+}
+
+pub fn hw_watch_off() {
+    let _ = std::thread::Builder::new().name("hwwatch".into()).spawn(|| {
+        let n = set_debug_regs(0, 0);
+        let addr = HW_WATCH.swap(0, Ordering::SeqCst);
+        let mut v: Vec<_> = HW_HITS.lock().take().unwrap_or_default().into_iter().collect();
+        v.sort_by(|a, b| b.1.cmp(&a.1));
+        let mut s = format!("hwwatch {addr:#x}: disarmed on {n} threads; {} sites (trap address = the instruction after the access)", v.len());
+        for ((rip, ret), c) in v.iter().take(40) {
+            s.push_str(&format!("\n  {c:>8} after {} <{}", describe(*rip), describe(*ret)));
+        }
+        crate::info!("{s}");
+    });
+}
+
+/// Sets debug registers 0 and 7 (slot 0 bits only) of every guest thread,
+/// each suspended meanwhile; returns how many were set.
+fn set_debug_regs(dr0: u64, dr7: u64) -> usize {
+    use windows_sys::Win32::System::Diagnostics::Debug::{GetThreadContext, SetThreadContext};
+    use windows_sys::Win32::System::Threading::{OpenThread, ResumeThread, SuspendThread, THREAD_GET_CONTEXT, THREAD_SET_CONTEXT, THREAD_SUSPEND_RESUME};
+    #[repr(C, align(16))]
+    struct Ctx(CONTEXT);
+    const CONTEXT_DEBUG_REGISTERS_AMD64: u32 = 0x0010_0010;
+    let tids: Vec<u32> = crate::thread::THREADS.lock().iter().map(|t| t.host_tid.load(Ordering::Relaxed) as u32).filter(|&t| t != 0).collect();
+    let mut n = 0;
+    for tid in tids {
+        unsafe {
+            let h = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_SET_CONTEXT, 0, tid);
+            if h.is_null() {
+                continue;
+            }
+            if SuspendThread(h) != u32::MAX {
+                let mut c: Ctx = std::mem::zeroed();
+                c.0.ContextFlags = CONTEXT_DEBUG_REGISTERS_AMD64;
+                if GetThreadContext(h, &mut c.0) != 0 {
+                    c.0.Dr0 = dr0;
+                    c.0.Dr7 = (c.0.Dr7 & !0xF_0003) | dr7;
+                    c.0.Dr6 = 0;
+                    if SetThreadContext(h, &c.0) != 0 {
+                        n += 1;
+                    }
+                }
+                ResumeThread(h);
+            }
+            windows_sys::Win32::Foundation::CloseHandle(h);
+        }
+    }
+    n
+}
+
+/// Counts (and the first times logs) a hardware watch hit.
+unsafe fn note_hw_watch(ctx: &CONTEXT) {
+    use windows_sys::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, MEM_COMMIT, VirtualQuery};
+    let fp = ctx.Rbp;
+    let mut mbi: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+    let ret = if fp >= 0x10000 && fp % 8 == 0 && unsafe { VirtualQuery((fp + 8) as *const _, &mut mbi, std::mem::size_of::<MEMORY_BASIC_INFORMATION>()) } != 0 && mbi.State == MEM_COMMIT {
+        unsafe { std::ptr::read_volatile((fp + 8) as *const u64) }
+    } else {
+        0
+    };
+    let n = {
+        let mut g = HW_HITS.lock();
+        let c = g.get_or_insert_with(Default::default).entry((ctx.Rip, ret)).or_insert(0);
+        *c += 1;
+        *c
+    };
+    if n <= 2 {
+        let a = HW_WATCH.load(Ordering::Relaxed);
+        let v = if a != 0 { unsafe { std::ptr::read_volatile((a & !7) as *const u64) } } else { 0 };
+        crate::log::write(
+            crate::log::Level::Info,
+            format_args!("hwwatch hit #{n} after {} <{} [{}]: [{:#x}] {v:#018x}", describe(ctx.Rip), describe(ret), crate::log::thread_name(), a & !7),
+        );
+    }
+}
+
 /// Writes one code byte. The page is left writable: restoring its protection
 /// would race with other threads patching the same page.
 unsafe fn patch_code_byte(addr: u64, byte: u8) {
@@ -696,17 +802,48 @@ unsafe extern "system" fn veh(info: *mut EXCEPTION_POINTERS) -> i32 {
         if code == 0x80000003 && handle_breakpoint(&mut *(*info).ContextRecord) {
             return -1; // EXCEPTION_CONTINUE_EXECUTION
         }
-        if code == 0x80000004 && finish_watch_step(&mut *(*info).ContextRecord) {
-            return -1;
-        }
-        if code == 0x80000004 && handle_single_step(&mut *(*info).ContextRecord) {
-            return -1;
+        if code == 0x80000004 {
+            let ctx = &mut *(*info).ContextRecord;
+            // Hardware watch: Dr6.B0, or (should the context lack the debug
+            // registers) any single step no other mechanism claims.
+            let armed = HW_WATCH.load(Ordering::Relaxed) != 0;
+            let hw = armed && ctx.Dr6 & 1 != 0;
+            if hw {
+                note_hw_watch(ctx);
+                ctx.Dr6 = 0;
+            }
+            if finish_watch_step(ctx) || handle_single_step(ctx) {
+                return -1;
+            }
+            if armed {
+                if !hw {
+                    note_hw_watch(ctx);
+                }
+                return -1;
+            }
         }
         if code == 0xC000001D && crate::sse4a::handle_trap(&mut *(*info).ContextRecord) {
             return -1;
         }
         if code == 0xC0000005 && rec.NumberParameters >= 2 && rec.ExceptionInformation[0] == 1 && handle_watch_fault(&mut *(*info).ContextRecord, rec.ExceptionInformation[1] as u64) {
             return -1;
+        }
+        if code == 0xC0000005 && rec.NumberParameters >= 2 {
+            let rip = (*(*info).ContextRecord).Rip;
+            // (Armed cold blocks first: no system call. Lazy write-back
+            // ranges are never armed - cpuwatch.rs, `lazywb::after_write`.)
+            if rec.ExceptionInformation[0] == 1 && crate::gpu::cpuwatch::fault_armed(rec.ExceptionInformation[1] as u64) {
+                return -1;
+            }
+            if crate::gpu::lazywb::fault(rec.ExceptionInformation[1] as u64, rec.ExceptionInformation[0] == 8) {
+                return -1;
+            }
+            if rec.ExceptionInformation[0] == 1 && crate::gpu::cpuwatch::fault(rec.ExceptionInformation[1] as u64) {
+                return -1;
+            }
+            if crate::gpu::wbprobe::fault(rec.ExceptionInformation[1] as u64, rec.ExceptionInformation[0] == 1, rip, || format!("{} [{}]", describe(rip), crate::log::thread_name())) {
+                return -1;
+            }
         }
         let ctx = &*(*info).ContextRecord;
         let interesting = matches!(
@@ -873,8 +1010,21 @@ unsafe extern "system" fn veh(info: *mut EXCEPTION_POINTERS) -> i32 {
             let mut hi = 0usize;
             windows_sys::Win32::System::Threading::GetCurrentThreadStackLimits(&mut lo, &mut hi);
             let (lo, hi) = (lo as u64, hi as u64);
-            // Frame-pointer chain.
-            let _ = writeln!(r, "  backtrace (rbp chain):");
+            // Frame-pointer chain. With the usual prologue (push rbp; mov
+            // rbp, rsp; push r15 .. rbx) the five qwords below a frame's rbp
+            // are the register values of the function it returns into
+            // (r15, r14, r13, r12, rbx): the objects the callers worked on,
+            // dumped for the first frames.
+            let _ = writeln!(r, "  backtrace (rbp chain; 'saved': the 5 qwords below each rbp):");
+            let readable = |a: u64| -> bool {
+                use windows_sys::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, MEM_COMMIT, PAGE_GUARD, PAGE_NOACCESS, VirtualQuery};
+                let mut mbi: MEMORY_BASIC_INFORMATION = std::mem::zeroed();
+                if VirtualQuery(a as *const _, &mut mbi, std::mem::size_of::<MEMORY_BASIC_INFORMATION>()) == 0 {
+                    return false;
+                }
+                let end = mbi.BaseAddress as u64 + mbi.RegionSize as u64;
+                mbi.State == MEM_COMMIT && mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD) == 0 && mbi.Protect != 0 && a + 128 <= end
+            };
             let mut bp = ctx.Rbp;
             for i in 0..32 {
                 if bp < lo || bp + 16 > hi || bp & 7 != 0 {
@@ -882,6 +1032,18 @@ unsafe extern "system" fn veh(info: *mut EXCEPTION_POINTERS) -> i32 {
                 }
                 let ret = *((bp + 8) as *const u64);
                 let _ = writeln!(r, "    #{i:<2} {}", describe(ret));
+                if i < 6 && bp >= lo + 0x28 {
+                    let saved: Vec<u64> = (1..=5).map(|k| *((bp - 8 * k) as *const u64)).collect();
+                    let s: Vec<String> = saved.iter().map(|v| format!("{v:#x}")).collect();
+                    let _ = writeln!(r, "        saved {}", s.join(" "));
+                    for v in saved {
+                        let a = v & !7;
+                        if i < 4 && crate::mem::is_guest(a, 128) && readable(a) {
+                            let q: Vec<String> = (0..16).map(|k| format!("{:016x}", *((a + k * 8) as *const u64))).collect();
+                            let _ = writeln!(r, "        [{a:#x}] {}", q.join(" "));
+                        }
+                    }
+                }
                 bp = *(bp as *const u64);
             }
             // Stack words that point into guest code.

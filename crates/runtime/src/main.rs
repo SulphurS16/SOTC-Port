@@ -1,16 +1,24 @@
 //! sotc: runs the PS4 Shadow of the Colossus executable natively on Windows x86-64
 //! with high-level emulation of the PS4 system libraries.
+//!
+//! A windowed (GUI subsystem) program: no console window. Development runs
+//! redirect stdout/stderr (tools/run.ps1, drive.ps1); the command-line tools
+//! (--decode-at9, --probe-media) attach to the starting console.
+
+#![windows_subsystem = "windows"]
 
 #[macro_use]
 mod log;
 mod audio;
 mod compile_bench;
 mod selftest;
+mod config;
 mod debug_mem;
 mod devcon;
 mod sampler;
 mod tune;
 mod ehframe;
+mod envmon;
 mod exception;
 mod gpu;
 mod hle;
@@ -19,6 +27,7 @@ mod loader;
 mod mem;
 mod mouse;
 mod pacing;
+mod padhid;
 mod patch;
 mod sse4a;
 mod thread;
@@ -30,13 +39,12 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 pub struct Config {
-    pub root: PathBuf,
-    /// Machine-local data directory (`<root>/local`): runs, saves, caches, runtime dirs.
-    pub data: PathBuf,
-    /// Application directories mounted at /app0, highest priority first
-    /// (an optional update overlay, then the prepared base game).
-    pub app_dirs: Vec<PathBuf>,
-    pub run_dir: PathBuf,
+    /// Where this build keeps settings, saves, caches and logs.
+    pub paths: config::Paths,
+    /// Game folders from the command line (else settings.txt, else the defaults).
+    pub game: Option<PathBuf>,
+    pub update: Option<PathBuf>,
+    pub no_update: bool,
     pub seconds: Option<u64>,
     /// Development control channel (see `poll_control`).
     pub control: Option<PathBuf>,
@@ -49,13 +57,25 @@ pub struct Config {
     /// (replacing the file's setting of the same name).
     pub title_defaults: Vec<String>,
     pub title_args: Vec<String>,
+    /// Default settings and bindings, the files left alone.
+    pub safe_mode: bool,
+    /// Started by the launcher (`--launcher`), which reports crashes itself.
+    pub launcher: bool,
+    /// Player-facing message boxes (off with `--no-dialogs` and in scripted
+    /// or development runs).
+    pub dialogs: bool,
 }
 
-static RUN_DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+pub static RUN_DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
 
 /// This run's directory (logs, screenshots, profiles).
 pub fn run_dir() -> Option<&'static Path> {
     RUN_DIR.get().map(|p| p.as_path())
+}
+
+/// The user settings directory: `input.txt`, `settings.txt`, saves.
+pub fn data_dir() -> Option<&'static Path> {
+    config::try_paths().map(|p| p.user.as_path())
 }
 
 fn utc_stamp() -> String {
@@ -76,22 +96,6 @@ fn utc_stamp() -> String {
     format!("{:04}{:02}{:02}-{:02}{:02}{:02}", y, m, d, rem / 3600, (rem / 60) % 60, rem % 60)
 }
 
-/// The project root: the nearest ancestor of the executable holding `local/` or the
-/// workspace `Cargo.toml` (development builds live in target/<triple>/<profile>/);
-/// otherwise the executable's own directory (a distributed build).
-fn default_root() -> PathBuf {
-    let exe = std::env::current_exe().unwrap();
-    let dir = exe.parent().map(Path::to_path_buf).unwrap_or_default();
-    let mut p = Some(dir.as_path());
-    while let Some(d) = p {
-        if d.join("local").is_dir() || d.join("Cargo.toml").is_file() {
-            return d.to_path_buf();
-        }
-        p = d.parent();
-    }
-    dir
-}
-
 /// With the game window open, hides the console window Windows created for
 /// this process when it was started detached with its output redirected (the
 /// run scripts): that window stays empty. A console shared with a terminal
@@ -110,11 +114,11 @@ fn hide_own_console() {
         }
     }
 }
-
 fn parse_args() -> Config {
-    let mut root = default_root();
+    let mut paths = config::Paths::current();
     let mut game: Option<PathBuf> = None;
     let mut update: Option<PathBuf> = None;
+    let mut no_update = false;
     let mut seconds = None;
     let mut trace = false;
     let mut lenient = false;
@@ -123,6 +127,9 @@ fn parse_args() -> Config {
     let mut control = None;
     let mut xpr = true;
     let mut title_args = Vec::new();
+    let mut safe_mode = false;
+    let mut launcher = false;
+    let mut no_dialogs = false;
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         match a.as_str() {
@@ -138,14 +145,31 @@ fn parse_args() -> Config {
                 let rest: Vec<String> = args.by_ref().collect();
                 std::process::exit(selftest::run_all(&rest));
             }
+            "--decode-at9" => {
+                let i = args.next().expect("--decode-at9 <in.at9> <out.wav>");
+                let o = args.next().expect("--decode-at9 <in.at9> <out.wav>");
+                match hle::libs::atrac9::decode_file(Path::new(&i), Path::new(&o)) {
+                    Ok(()) => std::process::exit(0),
+                    Err(e) => {
+                        eprintln!("{e}");
+                        std::process::exit(1)
+                    }
+                }
+            }
             "--seconds" => seconds = args.next().and_then(|s| s.parse().ok()),
             "--trace" => trace = true,
             "--lenient" => lenient = true,
             "--debug" => debug = true,
             "--headless" => headless = true,
-            "--root" => root = PathBuf::from(args.next().expect("--root needs a path")),
+            // A development checkout's root (its `local\` holds everything).
+            "--root" => {
+                let local = PathBuf::from(args.next().expect("--root needs a path")).join("local");
+                paths = config::Paths { layout: config::Layout::Dev, exe_dir: paths.exe_dir.clone(), user: local.clone(), cache: local.clone(), game_root: local.join("game") };
+            }
             "--game" => game = Some(PathBuf::from(args.next().expect("--game needs a path"))),
             "--update" => update = Some(PathBuf::from(args.next().expect("--update needs a path"))),
+            // The base application alone (01.00), ignoring a prepared update overlay.
+            "--no-update" => no_update = true,
             "--control" => control = Some(PathBuf::from(args.next().expect("--control needs a path"))),
             "--xpr" => xpr = true,
             "--no-xpr" => xpr = false,
@@ -157,15 +181,16 @@ fn parse_args() -> Config {
                 }
                 title_args.push(a);
             }
+            "--safe-mode" => safe_mode = true,
+            "--launcher" => launcher = true,
+            "--no-dialogs" => no_dialogs = true,
             other => {
                 eprintln!("unknown argument {other}");
                 std::process::exit(2);
             }
         }
     }
-    let data = root.join("local");
-    let mut app_dirs: Vec<PathBuf> = update.into_iter().collect();
-    app_dirs.push(game.unwrap_or_else(|| data.join("game").join("CUSA08809")));
+    let dialogs = !no_dialogs && !headless && control.is_none() && seconds.is_none() && paths.layout != config::Layout::Dev;
     // The title's static-world renderer (XPR: GPU fragment/triangle culling
     // and indirect draws) is on as on the PS4: since its culling kernels'
     // ballots were fixed it draws the static world whole, and some game
@@ -173,19 +198,69 @@ fn parse_args() -> Config {
     // Shrine). --no-xpr switches it off (the engine's regular mesh path;
     // A/B and the old default, docs/STATUS.md gap 1).
     let title_defaults = if xpr { Vec::new() } else { vec!["+r_EnableXPR=0".to_string()] };
-    Config {
-        app_dirs,
-        run_dir: data.join("runs").join(utc_stamp()),
-        data,
-        root,
-        seconds,
-        trace,
-        lenient,
-        debug,
-        headless,
-        control,
-        title_defaults,
-        title_args,
+    Config { paths, game, update, no_update, seconds, trace, lenient, debug, headless, control, safe_mode, launcher, dialogs, title_defaults, title_args }
+}
+
+/// The folders mounted at /app0, highest priority first: an update over the
+/// base application (CUSA08809 EU 1.01 has none). Command line, then
+/// settings.txt, then the layout's default folders.
+fn app_dirs(cfg: &Config, s: &config::Settings) -> Vec<PathBuf> {
+    let base = cfg.game.clone().or_else(|| s.game_dir.clone()).unwrap_or_else(|| cfg.paths.default_base());
+    let update = match (cfg.no_update, cfg.update.clone().or_else(|| s.update_dir.clone())) {
+        (true, _) => None,
+        (false, Some(u)) => Some(u),
+        (false, None) => Some(cfg.paths.default_update()).filter(|u| u.join("eboot.bin").is_file()),
+    };
+    update.into_iter().chain([base]).collect()
+}
+
+/// Only one game process at a time (both would write the same saves).
+fn single_instance() -> bool {
+    use windows_sys::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError};
+    use windows_sys::Win32::System::Threading::CreateMutexW;
+    let name: Vec<u16> = "Local\\sotc-runtime".encode_utf16().chain([0]).collect();
+    let h = unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) };
+    // (The handle stays open for the process lifetime.)
+    !h.is_null() && unsafe { GetLastError() } != ERROR_ALREADY_EXISTS
+}
+
+/// The game's code runs on this CPU as it is, with instructions of the PS4's
+/// CPU (sotcdis `--isa` over the 01.03 eboot: AVX ~714,000, BMI1 1,501, LZCNT
+/// 78, POPCNT 19, MOVBE 17; SSE4a is emulated, sse4a.rs). Missing ones are
+/// named for the player before the game starts; it goes on (code that uses
+/// them may never run), but most likely stops with an error later.
+fn cpu_check() {
+    // (MOVBE: CPUID leaf 1, ECX bit 22.)
+    let movbe = unsafe { core::arch::x86_64::__cpuid(1) }.ecx >> 22 & 1 != 0;
+    let need = [
+        ("AVX", std::arch::is_x86_feature_detected!("avx")),
+        ("BMI1", std::arch::is_x86_feature_detected!("bmi1")),
+        ("LZCNT", std::arch::is_x86_feature_detected!("lzcnt")),
+        ("POPCNT", std::arch::is_x86_feature_detected!("popcnt")),
+        ("MOVBE", movbe),
+    ];
+    // (Test hook: `SOTC_CPU_PRETEND_MISSING=<name>` takes that one as missing.)
+    let pretend = std::env::var("SOTC_CPU_PRETEND_MISSING").unwrap_or_default();
+    let missing: Vec<&str> = need.iter().filter(|(n, ok)| !ok || pretend.eq_ignore_ascii_case(n)).map(|(n, _)| *n).collect();
+    if missing.is_empty() {
+        info!("CPU: the instructions the game's code uses are all there (AVX, BMI1, LZCNT, POPCNT, MOVBE)");
+        return;
+    }
+    config::user_error(
+        "Shadow of the Colossus (sotc)",
+        &format!(
+            "This processor lacks instructions the game's own code uses: {}.\n\nThe game will most likely stop with an error or misbehave. Processors from Intel's Haswell generation (2013) or AMD's Zen (2017) on have them.",
+            missing.join(", ")
+        ),
+    );
+}
+
+/// Per-monitor DPI awareness (v2): the window's pixels are the screen's,
+/// not scaled by Windows.
+fn dpi_aware() {
+    use windows_sys::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext};
+    unsafe {
+        SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     }
 }
 
@@ -270,12 +345,12 @@ fn poll_control(path: &Path, offset: &mut u64) {
                 // `release <names>`: end scheduled presses of those buttons now.
                 input::release(parts.next().unwrap_or("")).map(|n| info!("release: {n} scheduled presses ended"))
             }
-            "mouse" => {
-                // `mouse <dx> <dy>`: mouse-look counts as if the mouse had moved.
-                let dx = parts.next().and_then(|v| v.parse().ok()).unwrap_or(0);
-                let dy = parts.next().and_then(|v| v.parse().ok()).unwrap_or(0);
-                mouse::inject(dx, dy);
-                Ok(())
+            "mash" => {
+                // mash <buttons,...> <count> [every flips, 4] [hold flips, 2]
+                let names = parts.next().unwrap_or("");
+                let mut n = |d: u64| parts.next().and_then(|v| v.parse().ok()).unwrap_or(d);
+                let (count, every, hold) = (n(0), n(4), n(2));
+                input::mash(names, count, every, hold)
             }
             "shot" => {
                 let name: String = parts.next().unwrap_or("x").chars().filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-').collect();
@@ -372,6 +447,31 @@ fn poll_control(path: &Path, offset: &mut u64) {
                 let text = parts.collect::<Vec<_>>().join(" ");
                 devcon::run(&text).map(|()| info!("console command armed: {text}"))
             }
+            "mouse" => {
+                // mouse <dx> <dy> [ms]: raw counts as if the captured mouse moved.
+                let mut n = || parts.next().and_then(|v| v.parse::<i64>().ok());
+                match (n(), n(), n()) {
+                    (Some(dx), Some(dy), ms) => {
+                        gpu::vk::window::inject_mouse(dx, dy, ms.unwrap_or(0).max(0) as u64);
+                        Ok(())
+                    }
+                    _ => Err("mouse: expected <dx> <dy> [ms]".into()),
+                }
+            }
+            "hwwatch" => {
+                // hwwatch <addr> [len] [w] | hwwatch off (see exception.rs).
+                match parts.next().unwrap_or("") {
+                    "off" => {
+                        exception::hw_watch_off();
+                        Ok(())
+                    }
+                    a => {
+                        let len = parts.next().and_then(|v| v.parse().ok()).unwrap_or(4);
+                        let write_only = parts.next() == Some("w");
+                        debug_mem::parse_addr(a).and_then(|addr| exception::hw_watch(addr, len, write_only))
+                    }
+                }
+            }
             "breaklog" => {
                 let n = parts.next().and_then(|v| v.parse().ok()).unwrap_or(1000);
                 exception::BREAK_VERBOSE.store(n, std::sync::atomic::Ordering::Relaxed);
@@ -467,7 +567,7 @@ fn poll_control(path: &Path, offset: &mut u64) {
             }
             "vmas" => {
                 // Debug: guest address space layout.
-                let m = crate::mem::MEM.lock();
+                let m = crate::mem::map_read();
                 let mut s = format!("{} guest mappings:", m.vmas.len());
                 for v in m.vmas.values() {
                     s.push_str(&format!("\n  {:#014x}-{:#014x} {:>10} KiB {:?} prot {:#x} phys {:#x} '{}'", v.start, v.end(), v.size >> 10, v.kind, v.prot, v.phys, v.name));
@@ -502,6 +602,24 @@ fn poll_control(path: &Path, offset: &mut u64) {
                 info!("{}", hle::libs::fiber::report());
                 Ok(())
             }
+            "cpu" => {
+                thread::cpu_report();
+                Ok(())
+            }
+            "display" => {
+                // display windowed|borderless|fullscreen|toggle: as Alt+Enter / settings.
+                let m = match parts.next().unwrap_or("") {
+                    "windowed" => Some(Some(config::DisplayMode::Windowed)),
+                    "borderless" => Some(Some(config::DisplayMode::Borderless)),
+                    "fullscreen" => Some(Some(config::DisplayMode::Fullscreen)),
+                    "toggle" => Some(None),
+                    _ => None,
+                };
+                match m {
+                    Some(m) => gpu::vk::window::request_mode(m),
+                    None => Err("display: windowed, borderless, fullscreen or toggle".into()),
+                }
+            }
             "sample" => {
                 let ms = parts.next().and_then(|v| v.parse().ok()).unwrap_or(3000);
                 thread::sample_threads(ms);
@@ -509,7 +627,11 @@ fn poll_control(path: &Path, offset: &mut u64) {
             }
             "tune" => {
                 let name = parts.next().unwrap_or("");
-                tune::set(name, parts.next().unwrap_or(""))
+                let r = tune::set(name, parts.next().unwrap_or(""));
+                if r.is_ok() && name == "guest_prio" {
+                    thread::reapply_guest_priorities();
+                }
+                r
             }
             "memdump" => {
                 // memdump <hex addr> [bytes]: guest memory as dwords (with
@@ -536,12 +658,6 @@ fn poll_control(path: &Path, offset: &mut u64) {
                 *gpu::render::DUMP_AFTER.lock() = Some((ps, max, 0));
                 Ok(())
             }
-            "psdebug" => {
-                // psdebug <ps>:<pc>:<vN|uN>...[;...] ("psdebug -" clears): those
-                // pixel shaders export the captured registers instead.
-                *gpu::shaders::PS_DEBUG.lock() = Some(gpu::shaders::parse_ps_debug(parts.next().unwrap_or("")));
-                Ok(())
-            }
             "cmpinvert" => {
                 // cmpinvert <shader>:<pc>[:<pc>...][;...] ("cmpinvert -" clears):
                 // those compares give the opposite result.
@@ -549,8 +665,26 @@ fn poll_control(path: &Path, offset: &mut u64) {
                 Ok(())
             }
             "skipps" => {
-                // skipps <ps,...>: skip draws with these pixel shaders ("skipps -" clears).
+                // skipps <ps,...>: skip draws with these pixel (or vertex) shaders ("skipps -" clears).
                 *gpu::render::SKIP_PS.lock() = gpu::render::parse_hex_list(parts.next().unwrap_or(""));
+                gpu::render::SKIP_ANY.store(true, std::sync::atomic::Ordering::Relaxed);
+                Ok(())
+            }
+            "skipcs" => {
+                // skipcs <cs,...>: skip dispatches of these compute shaders ("skipcs -" clears).
+                *gpu::render::SKIP_CS.lock() = gpu::render::parse_hex_list(parts.next().unwrap_or(""));
+                gpu::render::SKIP_ANY.store(true, std::sync::atomic::Ordering::Relaxed);
+                Ok(())
+            }
+            "tracefull" => {
+                // tracefull <shader,...>: traces show these shaders' buffers whole.
+                *gpu::render::TRACE_FULL_ADDRS.lock() = Some(gpu::render::parse_hex_list(parts.next().unwrap_or("")));
+                Ok(())
+            }
+            "psdebug" => {
+                // psdebug <ps>:<pc>:v<N>[:<pc>:v<M>][;...]: that pixel shader exports
+                // v[N..N+2] as captured after pc instead of its colors ("psdebug -" clears).
+                *gpu::shaders::DEBUG_CAPTURES.lock() = Some(gpu::shaders::parse_debug_capture(parts.next().unwrap_or("")));
                 Ok(())
             }
             "dumpbases" => {
@@ -565,11 +699,6 @@ fn poll_control(path: &Path, offset: &mut u64) {
                 // lookups of images at the `dumpbases` bases (all without).
                 let n = parts.next().and_then(|v| v.parse().ok()).unwrap_or(200);
                 gpu::render::ALIAS_LOG.store(n, std::sync::atomic::Ordering::Relaxed);
-                Ok(())
-            }
-            "skipcs" => {
-                // skipcs <cs,...>: skip dispatches of these compute shaders ("skipcs -" clears).
-                *gpu::render::SKIP_CS.lock() = gpu::render::parse_hex_list(parts.next().unwrap_or(""));
                 Ok(())
             }
             "dumpraw" => {
@@ -591,7 +720,7 @@ fn poll_control(path: &Path, offset: &mut u64) {
             _ => Err(format!("unknown command '{cmd}'")),
         };
         match result {
-            Ok(()) => info!("control: '{line}' at flip {flip}"),
+            Ok(()) => info!("control: '{line}' at flip {flip}, audio dump frame {}", audio::dumped_frames(0)),
             Err(e) => warn!("control: '{line}': {e}"),
         }
     }
@@ -600,7 +729,7 @@ fn poll_control(path: &Path, offset: &mut u64) {
 pub fn fatal_report(text: &str) {
     crate::log::write(crate::log::Level::Error, format_args!("{text}"));
     if let Some(dir) = RUN_DIR.get() {
-        let _ = std::fs::write(dir.join("crash.txt"), text);
+        let _ = std::fs::write(dir.join("crash.txt"), crate::log::redact(text).as_bytes());
     }
 }
 
@@ -624,6 +753,10 @@ fn thread_summary() -> String {
 pub fn fatal_exit(code: u32, reason: &str) -> ! {
     crate::log::write(crate::log::Level::Error, format_args!("terminating: {reason}\n{}", thread_summary()));
     crate::log::try_flush();
+    // (A save-data write in progress on another thread finishes first.)
+    hle::libs::savedata::wait_writes(Duration::from_millis(1500));
+    // (A display mode switched for exclusive fullscreen goes back.)
+    gpu::vk::window::restore_display();
     unsafe {
         windows_sys::Win32::System::Threading::TerminateProcess(windows_sys::Win32::System::Threading::GetCurrentProcess(), code);
     }
@@ -632,11 +765,42 @@ pub fn fatal_exit(code: u32, reason: &str) -> ! {
     }
 }
 
+/// Player-facing startup failure: logged, shown (with dialogs on), exit.
+fn startup_failure(title: &str, text: &str, code: u32) -> ! {
+    config::user_error(title, text);
+    fatal_exit(code, title);
+}
+
+/// PGO training builds (`--cfg sotc_pgo_gen` with `-Cprofile-generate`,
+/// tools/pgo.ps1): the process ends with TerminateProcess, which skips the
+/// profiler runtime's exit handler, so the counters are written here.
+#[cfg(sotc_pgo_gen)]
+fn write_pgo_profile() {
+    unsafe extern "C" {
+        fn __llvm_profile_write_file() -> i32;
+    }
+    let r = unsafe { __llvm_profile_write_file() };
+    info!("PGO profile written (status {r})");
+}
+
+#[cfg(not(sotc_pgo_gen))]
+fn write_pgo_profile() {}
+
 pub fn shutdown(code: i32) -> ! {
+    // A save being written finishes first.
+    hle::libs::savedata::wait_writes(Duration::from_secs(3));
+    gpu::vk::window::restore_display();
     if code == 0 {
+        // (Pipelines compiling on workers go into the cache too.)
+        gpu::pcompile::idle(Duration::from_secs(3));
         gpu::render::save_pipeline_cache(Duration::ZERO);
+        gpu::manifest::flush();
+        if let Some(p) = config::try_paths() {
+            let _ = std::fs::remove_file(p.running_marker());
+        }
     }
     pacing::finish();
+    write_pgo_profile();
     info!("shutdown with status {code}\n{}", thread_summary());
     crate::log::flush();
     unsafe {
@@ -689,13 +853,29 @@ fn main() {
             std::process::exit(2);
         }
     };
+    if std::env::args().any(|a| a == "--decode-at9" || a == "--probe-media") {
+        unsafe { windows_sys::Win32::System::Console::AttachConsole(windows_sys::Win32::System::Console::ATTACH_PARENT_PROCESS) };
+    }
+    dpi_aware();
     let cfg = parse_args();
-    let runs = cfg.data.join("runs");
-    prune_runs(&runs, 30);
-    std::fs::create_dir_all(&cfg.run_dir).expect("create run dir");
-    RUN_DIR.set(cfg.run_dir.clone()).ok();
-    log::init(&cfg.run_dir.join("sotc.log")).expect("open log");
+    let setting_errors = config::init(cfg.paths.clone(), cfg.safe_mode, cfg.dialogs);
+    if !single_instance() {
+        config::user_error("Shadow of the Colossus (sotc)", "The game is already running.");
+        std::process::exit(1);
+    }
+    let paths = config::paths();
+    let runs = paths.logs();
+    prune_runs(&runs, paths.logs_kept());
+    let run_dir = runs.join(utc_stamp());
+    if let Err(e) = std::fs::create_dir_all(&run_dir).and_then(|_| log::init(&run_dir.join("sotc.log"))) {
+        config::user_error("Shadow of the Colossus (sotc)", &format!("Cannot write the log folder {}: {e}", run_dir.display()));
+        std::process::exit(1);
+    }
+    RUN_DIR.set(run_dir.clone()).ok();
     log::set_thread_name("host");
+    // (Left behind if this run does not exit cleanly: the launcher offers safe mode.)
+    let _ = std::fs::write(paths.running_marker(), format!("pid {}\nrun {}\n", std::process::id(), run_dir.display()));
+    let app_dirs = app_dirs(&cfg, config::settings());
     if cfg.debug || cfg.trace {
         log::LEVEL.store(log::Level::Debug as u8, std::sync::atomic::Ordering::Relaxed);
     }
@@ -705,9 +885,28 @@ fn main() {
         info!("logging HLE calls of {ms} ms or more");
     }
     hle::LENIENT_IMPORTS.store(cfg.lenient, std::sync::atomic::Ordering::Relaxed);
-    info!("sotc {} | run dir {} | TLS slot {}", env!("CARGO_PKG_VERSION"), cfg.run_dir.display(), slot);
+    info!("sotc {} | run dir {} | TLS slot {}", env!("CARGO_PKG_VERSION"), run_dir.display(), slot);
+    info!(
+        "layout {:?}: settings and saves {}, caches {}{}{}",
+        paths.layout,
+        paths.user.display(),
+        paths.cache.display(),
+        if cfg.safe_mode { " | SAFE MODE (default settings)" } else { "" },
+        if cfg.launcher { " | started by the launcher" } else { "" }
+    );
+    for e in &setting_errors {
+        warn!("{e} (default used)");
+    }
+    {
+        let s = config::settings();
+        info!(
+            "settings: {:?} on {} (window {}x{}, fullscreen {:?} @ {} Hz), vsync {:?}, scaling {:?} {:?}, frame cap {:?}, new shaders {:?}, gpu {}, volume {}",
+            s.display_mode, s.monitor, s.window_width, s.window_height, s.resolution, s.refresh_rate, s.vsync, s.scaling, s.filter, s.frame_cap, s.new_shaders, s.gpu, s.volume
+        );
+    }
+    cpu_check();
     exception::install();
-    gpu::shader_dump::DIR.set(cfg.run_dir.join("shaders")).ok();
+    gpu::shader_dump::DIR.set(run_dir.join("shaders")).ok();
     if std::env::var_os("SOTC_TEST_FAULT").is_some() {
         info!("SOTC_TEST_FAULT: writing to an invalid address from host code");
         unsafe { std::ptr::write_volatile(0x32c3be8 as *mut u64, 1) };
@@ -731,29 +930,62 @@ fn main() {
             warn!("SOTC_CPU_AFFINITY {mask:#x}: SetProcessAffinityMask failed");
         }
     }
+    {
+        let n = thread::apply_cpu_budget();
+        use tune::{COPY_SPIN_US, HRT_SPIN, MUTEX_SPINS, REC_SPIN_US, get};
+        info!(
+            "CPU budget: {n} logical processors: copy/record threads poll {}/{} us, guest mutexes spin {} pauses, timer spin {}",
+            get(COPY_SPIN_US),
+            get(REC_SPIN_US),
+            get(MUTEX_SPINS),
+            get(HRT_SPIN)
+        );
+    }
+    // The renderer runs whether or not frames reach a window: headless runs (and a
+    // window that could not be shown) render offscreen; screenshots still work.
+    // The game files first: nothing else is worth starting without them.
+    info!("game folders (highest priority first): {:?}", app_dirs);
+    let Some(eboot_path) = app_dirs.iter().map(|d| d.join("eboot.bin")).find(|p| p.exists()) else {
+        let dirs: Vec<String> = app_dirs.iter().map(|d| format!("  {}", d.display())).collect();
+        startup_failure(
+            "Game files not found",
+            &format!("No game files (eboot.bin) were found in:\n{}\n\nChoose the game folders in the launcher (sotc-launcher.exe).", dirs.join("\n")),
+            1,
+        );
+    };
     // The renderer runs whether or not frames reach a window: headless runs (and a
     // window that could not be shown) render offscreen; screenshots still work.
     if !cfg.headless {
-        match gpu::vk::present::init("Shadow of the Colossus (sotc)") {
+        let title = format!("Shadow of the Colossus - sotc {}{}", env!("CARGO_PKG_VERSION"), if cfg.safe_mode { " (safe mode)" } else { "" });
+        match gpu::vk::present::init(&title) {
             Ok(()) => hide_own_console(),
             Err(e) => warn!("no presentation window ({e}): rendering offscreen"),
         }
     }
     if let Err(e) = gpu::vk::init().and_then(|_| {
-        gpu::render::set_pipeline_cache_path(cfg.data.join("pipeline-cache.bin"));
+        // (SOTC_PIPELINE_CACHE=0: none - pipelines compile afresh, e.g. to
+        // measure compile times.)
+        if std::env::var("SOTC_PIPELINE_CACHE").map_or(true, |v| v != "0") {
+            gpu::render::set_pipeline_cache_path(paths.pipeline_cache());
+            // (Earlier sessions' pipelines compiled again into it.)
+            gpu::manifest::init(paths.pipeline_cache().with_file_name("pipeline-manifest.bin"));
+        }
         gpu::render::init()
     }) {
-        error!("renderer unavailable: {e}");
-        fatal_exit(1, "no Vulkan renderer");
+        startup_failure(
+            "Graphics unavailable",
+            &format!("The Vulkan renderer could not start:\n{e}\n\nsotc needs a graphics card and driver with Vulkan 1.3 (NVIDIA, AMD or Intel; update the graphics driver)."),
+            1,
+        );
     }
 
     // Guest file system.
-    let rt = cfg.data.join("runtime");
+    let rt = paths.runtime();
     for d in ["temp0", "download0", "data", "savedata"] {
         hle::kernel::fs::ensure_dir(&rt.join(d));
     }
-    let mut app_layers = cfg.app_dirs.clone();
-    if let Some(l) = title_args_layer(&cfg.app_dirs, &rt.join("app0-args"), &cfg.title_defaults, &cfg.title_args) {
+    let mut app_layers = app_dirs.clone();
+    if let Some(l) = title_args_layer(&app_dirs, &rt.join("app0-args"), &cfg.title_defaults, &cfg.title_args) {
         app_layers.insert(0, l);
     }
     hle::kernel::fs::mount("/app0", app_layers.clone(), false);
@@ -764,33 +996,25 @@ fn main() {
     hle::kernel::fs::mount("/data", vec![rt.join("data")], true);
     // The title opens its own log under /app0/logs (refused on the read-only
     // package): kept in the run directory.
-    if let Some(d) = run_dir() {
+    if let Some(d) = crate::run_dir() {
         let logs = d.join("game-logs");
         hle::kernel::fs::ensure_dir(&logs);
         hle::kernel::fs::mount("/app0/logs", vec![logs], true);
     }
-    hle::libs::savedata::init(cfg.data.join("saves"));
+    hle::libs::savedata::init(paths.saves(), paths.save_backups());
 
     // Modules.
     let t0 = Instant::now();
-    let Some(eboot_path) = cfg.app_dirs.iter().map(|d| d.join("eboot.bin")).find(|p| p.exists()) else {
-        error!("no eboot.bin in {:?} (prepare the game with sotc-prep)", cfg.app_dirs);
-        fatal_exit(1, "game files missing");
-    };
     let eboot = loader::load(&eboot_path, true).unwrap_or_else(|e| {
-        error!("loading eboot failed: {e}");
-        fatal_exit(1, "load failure");
+        startup_failure("Game files unusable", &format!("Loading {} failed: {e}\n\nCheck the game folders in the launcher.", eboot_path.display()), 1);
     });
     let mut libs: Vec<Arc<loader::LoadedModule>> = Vec::new();
     for name in ["libc.prx", "libSceFios2.prx"] {
-        let p = cfg.app_dirs.iter().map(|d| d.join("sce_module").join(name)).find(|p| p.exists());
+        let p = app_dirs.iter().map(|d| d.join("sce_module").join(name)).find(|p| p.exists());
         match p {
             Some(p) => match loader::load(&p, false) {
                 Ok(m) => libs.push(m),
-                Err(e) => {
-                    error!("loading {name} failed: {e}");
-                    fatal_exit(1, "load failure");
-                }
+                Err(e) => startup_failure("Game files unusable", &format!("Loading {} failed: {e}\n\nCheck the game folders in the launcher.", p.display()), 1),
             },
             None => warn!("{name} not found in sce_module"),
         }
@@ -826,7 +1050,7 @@ fn main() {
             .collect();
         lines.sort();
         lines.dedup();
-        let _ = std::fs::write(cfg.run_dir.join("unresolved.txt"), lines.join("\n") + "\n");
+        let _ = std::fs::write(run_dir.join("unresolved.txt"), lines.join("\n") + "\n");
     }
 
     // Guest main thread.
@@ -879,6 +1103,9 @@ fn main() {
     loop {
         std::thread::sleep(Duration::from_millis(250));
         ticks += 1;
+        if ticks % 40 == 1 {
+            envmon::report();
+        }
         let flip = gpu::FRAMES.load(std::sync::atomic::Ordering::Relaxed);
         if flip != last_flip {
             (last_flip, last_flip_at, hang_reported) = (flip, Instant::now(), false);

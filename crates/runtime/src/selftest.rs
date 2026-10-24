@@ -1,11 +1,11 @@
 //! `sotc --gpu-selftest`: translated GCN programs run on the device and
 //! their results checked. Now: the page marking of buffer stores
-//! (`Spec::dirty_mode`). 64-lane programs store at byte offsets they read
+//! (`Spec::page_marks`). 64-lane programs store at byte offsets they read
 //! from a pattern buffer (a lane whose offset is all ones sits the store
 //! out: `v_cmpx`, then EXEC restored, as the title's store-heavy kernels do);
-//! each mode's `DirtyBits` bitmap is compared with the pages the pattern
-//! writes. Modes 0 and 1 must mark exactly those, mode 2 (a range per lane)
-//! at least those -- exactly where each lane's pages are contiguous.
+//! each mode's marks (`DirtyBits`: a bitmap, or for mode 3 a word per page)
+//! are compared with the pages the pattern writes: every mode must mark
+//! exactly those.
 
 use ash::vk;
 use gcn::translate::{self, BindingKind, MrtSpec, ResSpec, Spec, Stage, TessSpec};
@@ -61,14 +61,11 @@ impl Prog {
     }
 }
 
-/// A pattern: per store and lane, the byte offset written (or `SKIP`), and
-/// whether mode 2 must mark exactly the written pages (each lane's pages
-/// contiguous).
+/// A pattern: per store and lane, the byte offset written (or `SKIP`).
 struct Pattern {
     name: &'static str,
     prog: Prog,
     offsets: Vec<u32>,
-    exact: bool,
 }
 
 fn patterns() -> Vec<Pattern> {
@@ -77,29 +74,28 @@ fn patterns() -> Vec<Pattern> {
     let pairs = |f: &dyn Fn(u32) -> u32| -> Vec<u32> { (0..LANES).map(f).collect() };
     vec![
         // One contiguous array (stores of a wave sharing pages).
-        Pattern { prog: Prog::Dwords, name: "linear", offsets: pat(&|k, i| (k * LANES + i) * 4), exact: true },
+        Pattern { prog: Prog::Dwords, name: "linear", offsets: pat(&|k, i| (k * LANES + i) * 4) },
         // Each lane its own page run, across a page boundary.
-        Pattern { prog: Prog::Dwords, name: "lane runs", offsets: pat(&|k, i| page(3 + i * 9) + k * 1024 + i * 4 % 1024), exact: true },
+        Pattern { prog: Prog::Dwords, name: "lane runs", offsets: pat(&|k, i| page(3 + i * 9) + k * 1024 + i * 4 % 1024) },
         // A counter stored at the start, the list far behind it: mode 2 marks
         // the pages between (the title's counters are atomics, marked at
         // once).
-        Pattern { prog: Prog::Dwords, name: "counter + list", offsets: pat(&|k, i| if k == 0 { 0 } else { page(600) + ((k - 1) * LANES + i) * 4 }), exact: false },
+        Pattern { prog: Prog::Dwords, name: "counter + list", offsets: pat(&|k, i| if k == 0 { 0 } else { page(600) + ((k - 1) * LANES + i) * 4 }) },
         // Lanes sitting stores out (every third lane on odd stores; lane 63
         // always).
         Pattern {
             prog: Prog::Dwords,
             name: "inactive lanes",
             offsets: pat(&|k, i| if i == 63 || (k % 2 == 1 && i % 3 == 0) { SKIP } else { page(40 + k) + i * 4 }),
-            exact: true,
         },
         // Each store a page below the previous one.
-        Pattern { prog: Prog::Dwords, name: "backwards", offsets: pat(&|k, i| page(500 - k) + i * 4), exact: true },
+        Pattern { prog: Prog::Dwords, name: "backwards", offsets: pat(&|k, i| page(500 - k) + i * 4) },
         // Far apart pages per lane: mode 2 marks the range between them.
-        Pattern { prog: Prog::Dwords, name: "scattered", offsets: pat(&|k, i| page((i * 37 + k * 211) % 1000) + i * 4), exact: false },
+        Pattern { prog: Prog::Dwords, name: "scattered", offsets: pat(&|k, i| page((i * 37 + k * 211) % 1000) + i * 4) },
         // 8-byte stores across a page boundary (4 bytes short of one), and
         // within a page.
-        Pattern { prog: Prog::Pairs, name: "pairs across", offsets: pairs(&|i| page(10 + 2 * i) + 4092 - HEAD), exact: true },
-        Pattern { prog: Prog::Pairs, name: "pairs within", offsets: pairs(&|i| page(10 + 2 * i) + 64), exact: true },
+        Pattern { prog: Prog::Pairs, name: "pairs across", offsets: pairs(&|i| page(10 + 2 * i) + 4092 - HEAD) },
+        Pattern { prog: Prog::Pairs, name: "pairs within", offsets: pairs(&|i| page(10 + 2 * i) + 64) },
     ]
 }
 
@@ -138,7 +134,7 @@ impl Drop for HostBuf {
     }
 }
 
-fn spec(plan: &gcn::analysis::Plan, dirty_mode: u8) -> Spec {
+fn spec(plan: &gcn::analysis::Plan, page_marks: u8) -> Spec {
     let c = crate::gpu::vk::ctx();
     Spec {
         stage: Stage::Compute,
@@ -167,11 +163,10 @@ fn spec(plan: &gcn::analysis::Plan, dirty_mode: u8) -> Spec {
         binding_base: 0,
         debug_capture: Vec::new(),
         debug_invert: Vec::new(),
-        reg_vars: true,
         wave_mbcnt: true,
         structured: true,
         lds_lockstep: true,
-        dirty_mode,
+        page_marks,
         salt: 0,
         wave_loops: false,
         reg_cache: true,
@@ -184,7 +179,9 @@ fn run(gpu: &Gpu, code: &[gcn::Inst], plan: &gcn::analysis::Plan, mode: u8, offs
     let c = crate::gpu::vk::ctx();
     let out = translate::translate(code, plan, &spec(plan, mode))?;
     let target_res = plan.resources.iter().position(|r| r.written).ok_or("no written resource")?;
-    let words = (HEAD + TARGET_BYTES).div_ceil(4096).div_ceil(32);
+    // (Mode 3: a word per page instead of a bit.)
+    let pages = (HEAD + TARGET_BYTES).div_ceil(4096);
+    let words = if mode == 3 { pages } else { pages.div_ceil(32) };
     let target = HostBuf::new(TARGET_BYTES as u64)?;
     let pattern = HostBuf::new(offsets.len() as u64 * 4)?;
     pattern.words().copy_from_slice(offsets);
@@ -244,7 +241,19 @@ fn run(gpu: &Gpu, code: &[gcn::Inst], plan: &gcn::analysis::Plan, mode: u8, offs
         c.device.destroy_pipeline_layout(layout, None);
         c.device.destroy_descriptor_set_layout(set_layout, None);
     }
-    Ok((bits.words()[..words as usize].to_vec(), target.words().to_vec()))
+    let marks = bits.words()[..words as usize].to_vec();
+    let bitmap = if mode == 3 {
+        let mut b = vec![0u32; pages.div_ceil(32) as usize];
+        for (p, &w) in marks.iter().enumerate() {
+            if w != 0 {
+                b[p / 32] |= 1 << (p % 32);
+            }
+        }
+        b
+    } else {
+        marks
+    };
+    Ok((bitmap, target.words().to_vec()))
 }
 
 pub fn run_all(_args: &[String]) -> i32 {
@@ -297,7 +306,7 @@ pub fn run_all(_args: &[String]) -> i32 {
             }
         }
         let (code, plan) = &progs[&p.prog];
-        for mode in [0u8, 1, 2] {
+        for mode in [0u8, 1, 2, 3] {
             let (bm, data) = match run(&gpu, code, plan, mode, &p.offsets) {
                 Ok(r) => r,
                 Err(e) => {
@@ -311,8 +320,7 @@ pub fn run_all(_args: &[String]) -> i32 {
             let extra = marked.difference(&want_pages).count();
             // (Lanes storing to the same dword: any of them may win.)
             let wrong = want_data.iter().filter(|&(&w, &v)| data[w as usize] != v && !p.offsets.iter().enumerate().any(|(j, &o)| o / 4 == w && data[w as usize] == j as u32 % LANES)).count();
-            let exact_needed = mode < 2 || p.exact;
-            let ok = missed.is_empty() && (extra == 0 || !exact_needed) && wrong == 0;
+            let ok = missed.is_empty() && extra == 0 && wrong == 0;
             println!(
                 "{:15} mode {mode}: {} pages written, {} marked, {} missed{}, {} extra; data {}",
                 p.name,

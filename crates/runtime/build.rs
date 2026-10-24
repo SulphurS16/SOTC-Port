@@ -6,22 +6,48 @@ fn main() {
     } else {
         println!("cargo:rustc-link-arg-bins=-Wl,--disable-high-entropy-va");
     }
-
-    // LibAtrac9 (MIT, third_party/libatrac9, unmodified): ATRAC9 decoding for
-    // the title's Ngs2 sampler voices (src/hle/libs/atrac9.rs).
-    let manifest = std::path::PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
-    let src = manifest.join("../../third_party/libatrac9/src");
-    let mut b = cc::Build::new();
-    b.include(&src).warnings(false).opt_level(2);
-    let mut files: Vec<_> = std::fs::read_dir(&src)
-        .expect("third_party/libatrac9/src")
-        .map(|e| e.unwrap().path())
-        .filter(|p| p.extension().is_some_and(|x| x == "c"))
-        .collect();
-    files.sort();
-    for f in &files {
-        b.file(f);
+    // LibAtrac9 (vendored, MIT): ATRAC9 decoding for NGS2 sampler voices.
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../third_party/libatrac9/src");
+    let mut build = cc::Build::new();
+    for e in std::fs::read_dir(&dir).expect("third_party/libatrac9/src") {
+        let p = e.unwrap().path();
+        if p.extension().is_some_and(|x| x == "c") {
+            println!("cargo:rerun-if-changed={}", p.display());
+            build.file(&p);
+        }
     }
-    println!("cargo:rerun-if-changed={}", src.display());
-    b.compile("atrac9");
+    build.include(&dir).opt_level(2).warnings(false).compile("atrac9");
+    embed_resources();
+    // PGO training builds (`--cfg sotc_pgo_gen` beside `-Cprofile-generate`, tools/pgo.ps1).
+    println!("cargo:rustc-check-cfg=cfg(sotc_pgo_gen)");
+    // Symbol names for log lines (data/ps4-names.txt) where the checkout has
+    // them - not in release builds (SOTC_RELEASE_BUILD): the public tree has no
+    // such file, and a PGO profile trained in this checkout must fit the
+    // release build's code (the cfg changes how the crate is split up and
+    // inlined, and with it the profiled functions' shapes).
+    println!("cargo:rustc-check-cfg=cfg(nid_names)");
+    println!("cargo:rerun-if-env-changed=SOTC_RELEASE_BUILD");
+    let names = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/ps4-names.txt");
+    println!("cargo:rerun-if-changed={}", names.display());
+    if names.is_file() && std::env::var_os("SOTC_RELEASE_BUILD").is_none() {
+        println!("cargo:rustc-cfg=nid_names");
+    }
+}
+
+/// res/app.rc (manifest: Common Controls 6 for message boxes, per-monitor
+/// DPI awareness; icon) through the llvm-mingw windres (tools/env.ps1 puts
+/// it on PATH; WINDRES overrides). Without windres sotc still builds.
+fn embed_resources() {
+    use std::path::Path;
+    let res = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../res");
+    for f in ["app.rc", "app.manifest", "app.ico"] {
+        println!("cargo:rerun-if-changed={}", res.join(f).display());
+    }
+    println!("cargo:rerun-if-env-changed=WINDRES");
+    let out = Path::new(&std::env::var("OUT_DIR").unwrap()).join("app_res.o");
+    let windres = std::env::var("WINDRES").unwrap_or_else(|_| "x86_64-w64-mingw32-windres".into());
+    match std::process::Command::new(&windres).current_dir(&res).arg("-i").arg("app.rc").arg("-o").arg(&out).status() {
+        Ok(s) if s.success() => println!("cargo:rustc-link-arg-bins={}", out.display()),
+        r => println!("cargo:warning=resources not embedded ({windres}: {r:?})"),
+    }
 }

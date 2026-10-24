@@ -1,5 +1,7 @@
 //! libSceSaveData: save directories and save-data memory backed by host
-//! directories under local-data/saves/<user>/<title>/.
+//! directories under <user folder>/saves/<user>/<title>/. Before save-data
+//! memory is replaced, the previous file is copied into the backups folder
+//! (sotc_config::saves; at most one copy per `BACKUP_EVERY`).
 
 use crate::hle::{Registry, cstr};
 use crate::{fixed, reg, sysv};
@@ -19,6 +21,7 @@ const MOUNT_CREATE: u32 = 4;
 const MOUNT_CREATE2: u32 = 32;
 
 static ROOT: OnceLock<PathBuf> = OnceLock::new();
+static BACKUPS: OnceLock<PathBuf> = OnceLock::new();
 static MOUNTS: Mutex<[Option<PathBuf>; 16]> = Mutex::new([const { None }; 16]);
 /// Capacity (32 KiB blocks) of each mounted save: the blocks it was created
 /// with (kept in `sce_sys/blocks`), else the blocks of the mount request.
@@ -41,8 +44,23 @@ fn set_writable(slot: usize, on: bool) {
     }
 }
 
-pub fn init(root: PathBuf) {
+/// The shortest time between two save backups.
+const BACKUP_EVERY: std::time::Duration = std::time::Duration::from_secs(300);
+
+pub fn init(root: PathBuf, backups: PathBuf) {
+    crate::info!("saves in {}, backups in {}", root.display(), backups.display());
     ROOT.set(root).ok();
+    BACKUPS.set(backups).ok();
+}
+
+/// Waits (up to `limit`) for a save-data memory write in progress.
+pub fn wait_writes(limit: std::time::Duration) {
+    drop(SDMEM.try_lock_for(limit));
+}
+
+/// Where locally recorded trophy unlocks of the running title live.
+pub fn trophy_file() -> PathBuf {
+    ROOT.get().expect("savedata root").join(format!("trophies-{}.txt", title_id()))
 }
 
 fn title_id() -> String {
@@ -122,6 +140,94 @@ fn read_save_param(dir: &std::path::Path) -> SaveParam {
 
 fn memory_file(user: i32) -> PathBuf {
     user_root(user, std::ptr::null()).join("sdmemory").join("memory.dat")
+}
+
+// ---------------------------------------------------------------------------
+// Save-data memory, version 2 (SDK 4: Setup/Get/Set SaveDataMemory2, Sync).
+// The image lives in RAM; every Set2 and Sync replaces `memory.dat` atomically
+// (temporary file, flushed, renamed over the old one, which is kept as
+// `memory.dat.bak`), so a crash never leaves a half-written save.
+
+struct SdMemory {
+    user: i32,
+    data: Vec<u8>,
+}
+
+static SDMEM: Mutex<Option<SdMemory>> = Mutex::new(None);
+
+fn sdmem_dir(user: i32) -> PathBuf {
+    user_root(user, std::ptr::null()).join("sdmemory")
+}
+
+fn sdmem_load(user: i32) -> Option<Vec<u8>> {
+    let f = memory_file(user);
+    match std::fs::read(&f) {
+        Ok(b) => Some(b),
+        Err(_) => {
+            let bak = f.with_extension("dat.bak");
+            let b = std::fs::read(&bak).ok()?;
+            crate::warn!("save-data memory: {} missing, using backup {}", f.display(), bak.display());
+            Some(b)
+        }
+    }
+}
+
+fn sdmem_store(user: i32, data: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let f = memory_file(user);
+    std::fs::create_dir_all(f.parent().unwrap())?;
+    let tmp = f.with_extension("dat.tmp");
+    {
+        let mut h = std::fs::File::create(&tmp)?;
+        h.write_all(data)?;
+        h.sync_all()?;
+    }
+    if f.exists() {
+        backup_before_write(f.parent().unwrap());
+        std::fs::copy(&f, f.with_extension("dat.bak"))?;
+    }
+    std::fs::rename(&tmp, &f)
+}
+
+/// Copies the save about to be replaced into the backups folder, unless the
+/// newest backup is recent.
+fn backup_before_write(mem: &std::path::Path) {
+    let Some(dir) = BACKUPS.get() else { return };
+    let now = std::time::SystemTime::now();
+    let recent = sotc_config::saves::newest_backup_time(dir).and_then(|t| now.duration_since(t).ok()).is_some_and(|age| age < BACKUP_EVERY);
+    if recent {
+        return;
+    }
+    match sotc_config::saves::backup(mem, dir, &sotc_config::saves::utc_stamp(now)) {
+        Ok(d) => crate::info!("save-data memory: previous save backed up to {}", d.display()),
+        Err(e) => crate::warn!("save-data memory: backup into {} failed: {e}", dir.display()),
+    }
+}
+
+/// SceSaveDataMemoryData {buf*, bufSize, offset, reserved[40]}.
+unsafe fn sdmem_data(p: *const u8) -> (*mut u8, usize, u64) {
+    unsafe { (*(p as *const u64) as *mut u8, *(p.add(8) as *const u64) as usize, *(p.add(16) as *const i64) as u64) }
+}
+
+/// SceSaveDataIcon {buf*, bufSize, dataSize}: stores the icon's data.
+unsafe fn store_icon(dir: &std::path::Path, icon: *const u64) {
+    unsafe {
+        let (buf, size) = (*icon as *const u8, *icon.add(2) as usize);
+        if !buf.is_null() && size > 0 {
+            let _ = std::fs::create_dir_all(dir.join("sce_sys"));
+            let _ = std::fs::write(dir.join("sce_sys").join("icon0.png"), std::slice::from_raw_parts(buf, size));
+        }
+    }
+}
+
+unsafe fn store_param(dir: &std::path::Path, param: *const SaveParam) {
+    unsafe {
+        let mut p: SaveParam = std::ptr::read_unaligned(param);
+        p.mtime = (crate::hle::libs::rtc::now_tick() / 1_000_000) as i64 - 62_135_596_800;
+        let bytes = std::slice::from_raw_parts(&p as *const _ as *const u8, std::mem::size_of::<SaveParam>());
+        let _ = std::fs::create_dir_all(dir.join("sce_sys"));
+        let _ = std::fs::write(dir.join("sce_sys").join("param.bin"), bytes);
+    }
 }
 
 /// Backup copies (sceSaveDataUmountWithBackup) live beside the saves:
@@ -390,8 +496,102 @@ sysv! {
     fn sceSaveDataSetSaveDataMemory(user: i32, buf: *const u8, size: u64, offset: i64) -> i32 {
         use std::os::windows::fs::FileExt;
         let f = match std::fs::OpenOptions::new().write(true).open(memory_file(user)) { Ok(f) => f, Err(_) => return ERR_NOT_FOUND };
+        crate::gpu::os_access(buf as u64, size);
         if f.seek_write(std::slice::from_raw_parts(buf, size as usize), offset as u64).is_err() { return ERR_INTERNAL; }
         0
+    }
+    /// SceSaveDataMemorySetup2 {option u32, user i32, memorySize, iconMemorySize,
+    /// initParam*, initIcon*, reserved}; result {existedMemorySize, reserved} (optional).
+    fn sceSaveDataSetupSaveDataMemory2(setup: *const u8, result: *mut u64) -> i32 {
+        if setup.is_null() { return ERR_PARAMETER; }
+        let option = *(setup as *const u32);
+        let user = *(setup.add(4) as *const i32);
+        let size = *(setup.add(8) as *const u64) as usize;
+        let icon_size = *(setup.add(16) as *const u64);
+        let init_param = *(setup.add(24) as *const u64) as *const SaveParam;
+        let init_icon = *(setup.add(32) as *const u64) as *const u64;
+        if size == 0 || size > 16 << 20 { return ERR_PARAMETER; }
+        let existing = sdmem_load(user);
+        let existed = existing.as_ref().map_or(0, |d| d.len());
+        let mut data = existing.unwrap_or_default();
+        let grow = data.len() < size;
+        if grow { data.resize(size, 0); }
+        let dir = sdmem_dir(user);
+        if existed == 0 || grow {
+            if let Err(e) = sdmem_store(user, &data) {
+                crate::error!("save-data memory: writing {} failed: {e}", memory_file(user).display());
+                return ERR_INTERNAL;
+            }
+        }
+        if existed == 0 {
+            if option & 1 != 0 && !init_param.is_null() { store_param(&dir, init_param); }
+            if !init_icon.is_null() { store_icon(&dir, init_icon); }
+        }
+        crate::info!("sceSaveDataSetupSaveDataMemory2 user {user} option {option:#x} size {size:#x} icon {icon_size:#x} existed {existed:#x} ({})", memory_file(user).display());
+        *SDMEM.lock() = Some(SdMemory { user, data });
+        if !result.is_null() { *result = existed as u64; }
+        0
+    }
+    /// SceSaveDataMemoryGet2 {user i32, pad, data*, param*, icon*, reserved}.
+    fn sceSaveDataGetSaveDataMemory2(get: *const u8) -> i32 {
+        if get.is_null() { return ERR_PARAMETER; }
+        let user = *(get as *const i32);
+        let data = *(get.add(8) as *const u64) as *const u8;
+        let param = *(get.add(16) as *const u64) as *mut SaveParam;
+        let icon = *(get.add(24) as *const u64) as *mut u64;
+        let g = SDMEM.lock();
+        let Some(m) = g.as_ref().filter(|m| m.user == user) else { return ERR_NOT_FOUND };
+        if !data.is_null() {
+            let (buf, n, off) = sdmem_data(data);
+            if buf.is_null() || off as usize + n > m.data.len() { return ERR_PARAMETER; }
+            std::ptr::copy_nonoverlapping(m.data.as_ptr().add(off as usize), buf, n);
+        }
+        let dir = sdmem_dir(user);
+        if !param.is_null() { std::ptr::write_unaligned(param, read_save_param(&dir)); }
+        if !icon.is_null() {
+            let (buf, cap) = (*icon as *mut u8, *icon.add(1) as usize);
+            let d = std::fs::read(dir.join("sce_sys").join("icon0.png")).unwrap_or_default();
+            let n = d.len().min(cap);
+            if !buf.is_null() { std::ptr::copy_nonoverlapping(d.as_ptr(), buf, n); }
+            *icon.add(2) = n as u64;
+        }
+        0
+    }
+    /// SceSaveDataMemorySet2 {user i32, pad, data*, param*, icon*, reserved}.
+    fn sceSaveDataSetSaveDataMemory2(set: *const u8) -> i32 {
+        if set.is_null() { return ERR_PARAMETER; }
+        let user = *(set as *const i32);
+        let data = *(set.add(8) as *const u64) as *const u8;
+        let param = *(set.add(16) as *const u64) as *const SaveParam;
+        let icon = *(set.add(24) as *const u64) as *const u64;
+        let mut g = SDMEM.lock();
+        let Some(m) = g.as_mut().filter(|m| m.user == user) else { return ERR_NOT_FOUND };
+        if !data.is_null() {
+            let (buf, n, off) = sdmem_data(data);
+            if buf.is_null() || off as usize + n > m.data.len() { return ERR_PARAMETER; }
+            std::ptr::copy_nonoverlapping(buf, m.data.as_mut_ptr().add(off as usize), n);
+            if let Err(e) = sdmem_store(user, &m.data) {
+                crate::error!("save-data memory: writing {} failed: {e}", memory_file(user).display());
+                return ERR_INTERNAL;
+            }
+            crate::info!("save-data memory: {n:#x} bytes at {off:#x} written");
+        }
+        let dir = sdmem_dir(user);
+        if !param.is_null() { store_param(&dir, param); }
+        if !icon.is_null() { store_icon(&dir, icon); }
+        0
+    }
+    /// SceSaveDataMemorySync {user i32, reserved}: the image is already on disk
+    /// after every Set2; this rewrites it (atomically) to be sure.
+    fn sceSaveDataSyncSaveDataMemory(sync: *const u8) -> i32 {
+        if sync.is_null() { return ERR_PARAMETER; }
+        let user = *(sync as *const i32);
+        let g = SDMEM.lock();
+        let Some(m) = g.as_ref().filter(|m| m.user == user) else { return ERR_NOT_FOUND };
+        match sdmem_store(user, &m.data) {
+            Ok(()) => 0,
+            Err(e) => { crate::error!("save-data memory sync failed: {e}"); ERR_INTERNAL }
+        }
     }
 }
 
@@ -407,5 +607,7 @@ pub fn register(r: &mut Registry) {
         sceSaveDataDelete, sceSaveDataSetupSaveDataMemory, sceSaveDataGetSaveDataMemory, sceSaveDataSetSaveDataMemory,
         sceSaveDataInitialize, sceSaveDataInitialize3, sceSaveDataTerminate, sceSaveDataMount2,
         sceSaveDataUmountWithBackup, sceSaveDataCheckBackupData, sceSaveDataRestoreBackupData, sceSaveDataGetMountInfo,
+        sceSaveDataSetupSaveDataMemory2, sceSaveDataGetSaveDataMemory2, sceSaveDataSetSaveDataMemory2,
+        sceSaveDataSyncSaveDataMemory,
     ]);
 }

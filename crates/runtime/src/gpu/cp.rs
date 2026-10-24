@@ -14,17 +14,34 @@ pub struct Regs {
     pub sh: Vec<u32>,
     pub uconfig: Vec<u32>,
     pub config: Vec<u32>,
+    /// Changes whenever a context register's value changes (writes of the
+    /// value it has leave it): state derived from the context registers
+    /// alone is still current while it is unchanged.
+    pub ctx_gen: u64,
 }
 
 impl Regs {
     pub fn new() -> Regs {
-        Regs { ctx: vec![0; 0x400], sh: vec![0; 0x400], uconfig: vec![0; 0x400], config: vec![0; 0xC00] }
+        Regs { ctx: vec![0; 0x400], sh: vec![0; 0x400], uconfig: vec![0; 0x400], config: vec![0; 0xC00], ctx_gen: 0 }
     }
     pub fn ctx(&self, reg: u32) -> u32 {
         self.ctx[(reg - pm4::CONTEXT_REG_BASE) as usize]
     }
     pub fn sh(&self, reg: u32) -> u32 {
         self.sh[(reg - pm4::SH_REG_BASE) as usize]
+    }
+    /// Registers [reg, reg+n) when they lie in one register file (the
+    /// ranges `CommandProcessor::write_reg` stores).
+    fn run_mut(&mut self, reg: u32, n: u32) -> Option<&mut [u32]> {
+        let (r, end) = (reg as usize, reg as usize + n as usize);
+        let (file, base) = match r {
+            0xA000..0xA400 => (&mut self.ctx, 0xA000),
+            0x2C00..0x3000 => (&mut self.sh, 0x2C00),
+            0xC000..0xC400 => (&mut self.uconfig, 0xC000),
+            0x2000..0x2C00 => (&mut self.config, 0x2000),
+            _ => return None,
+        };
+        (end - base <= file.len()).then(|| &mut file[r - base..end - base])
     }
 }
 
@@ -40,44 +57,86 @@ pub struct Stats {
     /// Memory waits met by this CP's own queued (not yet committed)
     /// end-of-pipe writes: ordered by a barrier within the current batch.
     pub inbatch_waits: u64,
-    /// Memory waits met likewise by another CP's queued end-of-pipe writes
-    /// (`QUEUED_LABELS`).
-    pub xqueue_waits: u64,
+    /// Memory waits met by another CP's queued end-of-pipe writes (same).
+    pub cross_waits: u64,
     pub unknown: u64,
     /// Memory-to-memory DMA_DATA recorded as GPU copies (see `Hooks::dma_on_gpu`).
     pub dma_gpu: u64,
     /// DISPATCH_INDIRECT with arguments read on the GPU (`Hooks::dispatch_indirect`).
     pub indirect_on_gpu: u64,
-}
-
-/// End-of-pipe writes queued on command processors and not committed yet
-/// (queue, address, value). All queues record into the renderer's one
-/// command stream, so the work a CP recorded before such a write is already
-/// in it: another queue's wait for the value is met in GPU order by a
-/// barrier, without waiting for that CP's next commit point (async compute
-/// passes waited ~0.4-0.8 s a second on labels the graphics queue had
-/// queued; `tune xqueue_waits`).
-static QUEUED_LABELS: parking_lot::Mutex<Vec<(usize, u64, u32)>> = parking_lot::Mutex::new(Vec::new());
-
-/// Waits met by `QUEUED_LABELS` (all queues; SOTC_PERF's queue line).
-pub static XQUEUE_WAIT_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-/// The value another queue's queued end-of-pipe writes leave at `addr`.
-fn queued_label_value(addr: u64, exclude: usize) -> Option<u32> {
-    QUEUED_LABELS.lock().iter().rev().find(|e| e.1 == addr && e.0 != exclude).map(|e| e.2)
+    /// Indirect draws with arguments read on the GPU (`Hooks::draw_indirect_gpu`).
+    pub indirect_draws_gpu: u64,
 }
 
 /// Command words fetched at submission time, keyed by guest start address.
 /// The emulated CP fetches a submitted command buffer (and the indirect
 /// buffers it calls) when it is submitted, so later CPU reuse of that memory
 /// cannot alter queued work however far the GPU thread lags behind.
-pub type Captured = HashMap<u64, Arc<Vec<u32>>>;
+pub type Captured = HashMap<u64, Arc<Words>>;
+
+/// A captured buffer's words in a vector from `WORD_POOL`, returned there
+/// when the last holder drops it: captures are taken on the submitting title
+/// thread, between its submission and the CP (~2 MB a frame in Falling
+/// Bridge), and fresh vectors cost it their allocation and page faults.
+pub struct Words(Vec<u32>);
+
+impl std::ops::Deref for Words {
+    type Target = Vec<u32>;
+    fn deref(&self) -> &Vec<u32> {
+        &self.0
+    }
+}
+
+impl Drop for Words {
+    fn drop(&mut self) {
+        let v = std::mem::take(&mut self.0);
+        let cap = v.capacity();
+        if cap == 0 {
+            return;
+        }
+        // (Class: the largest power of two the vector holds.)
+        let class = (usize::BITS - 1 - cap.leading_zeros()) as usize;
+        let mut pool = WORD_POOL.lock();
+        if class < WORD_CLASSES && pool.0[class].len() < WORD_CLASS_MAX && pool.1 + cap <= WORD_POOL_DWORDS {
+            pool.1 += cap;
+            pool.0[class].push(v);
+        }
+    }
+}
+
+/// Recycled capture vectors by size class (each keeps its length: all of it
+/// initialized) and their total capacity in dwords.
+static WORD_POOL: parking_lot::Mutex<([Vec<Vec<u32>>; WORD_CLASSES], usize)> = parking_lot::Mutex::new(([const { Vec::new() }; WORD_CLASSES], 0));
+const WORD_CLASSES: usize = 25;
+const WORD_CLASS_MAX: usize = 64;
+const WORD_POOL_DWORDS: usize = 16 << 20;
+
+/// A vector of `n` initialized words for a capture (from the pool when one
+/// of the next size classes has one; only the part beyond a recycled
+/// vector's length is zeroed).
+fn take_words(n: usize) -> Vec<u32> {
+    let class = n.max(1).next_power_of_two().trailing_zeros() as usize;
+    let mut v = {
+        let mut pool = WORD_POOL.lock();
+        let got = (class..(class + 3).min(WORD_CLASSES)).find_map(|c| pool.0[c].pop());
+        if let Some(v) = &got {
+            pool.1 -= v.capacity();
+        }
+        got.unwrap_or_default()
+    };
+    if v.len() >= n {
+        v.truncate(n);
+    } else {
+        v.resize(n, 0);
+    }
+    v
+}
 
 struct Frame {
     cur: u64,
     end: u64,
     base: u64,
-    data: Option<Arc<Vec<u32>>>,
+    data: Option<Arc<Words>>,
 }
 
 /// An end-of-pipe/shader event: memory write and/or interrupt, performed
@@ -241,9 +300,12 @@ pub fn capture(roots: &[(u64, u32)]) -> Captured {
         if dw == 0 || out.contains_key(&addr) || !guest_ok(addr, dw as u64 * 4) || total + dw as usize > LIMIT_DWORDS {
             continue;
         }
-        let mut bytes = vec![0u8; dw as usize * 4];
-        super::resources::copy_from_guest(&mut bytes, addr);
-        let words: Vec<u32> = bytes.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+        let perf = super::render::perf_on();
+        let t0 = if perf { unsafe { core::arch::x86_64::_rdtsc() } } else { 0 };
+        let mut words = take_words(dw as usize);
+        // SAFETY: the dwords' storage, as bytes.
+        super::resources::copy_from_guest(unsafe { std::slice::from_raw_parts_mut(words.as_mut_ptr() as *mut u8, dw as usize * 4) }, addr);
+        let t1 = if perf { unsafe { core::arch::x86_64::_rdtsc() } } else { 0 };
         let mut i = 0usize;
         while i < words.len() {
             let h = words[i];
@@ -263,10 +325,21 @@ pub fn capture(roots: &[(u64, u32)]) -> Captured {
             }
         }
         total += words.len();
-        out.insert(addr, Arc::new(words));
+        out.insert(addr, Arc::new(Words(words)));
+        if perf {
+            use std::sync::atomic::Ordering::Relaxed;
+            let t2 = unsafe { core::arch::x86_64::_rdtsc() };
+            CAPTURE_PARTS[0].fetch_add(1, Relaxed);
+            CAPTURE_PARTS[1].fetch_add(t1.wrapping_sub(t0), Relaxed);
+            CAPTURE_PARTS[2].fetch_add(t2.wrapping_sub(t1), Relaxed);
+        }
     }
     out
 }
+
+/// SOTC_PERF: command buffers captured (`capture`), TSC cycles copying them
+/// and scanning them for indirect buffers (with the rest of the loop).
+pub static CAPTURE_PARTS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
 
 #[derive(PartialEq, Eq, Debug)]
 pub enum Engine {
@@ -275,7 +348,7 @@ pub enum Engine {
     Compute,
 }
 
-enum Step {
+pub(super) enum Step {
     Ok,
     Blocked,
     Done,
@@ -300,6 +373,14 @@ pub trait Hooks {
     /// queue order (no CP writes of them pending); false when the renderer
     /// cannot (the CP then waits for them and dispatches directly).
     fn dispatch_indirect(&mut self, _cp: &CommandProcessor, _addr: u64) -> bool {
+        false
+    }
+    /// An indirect draw whose arguments at guest `addr` (`indexed`: 5
+    /// dwords, else 4) earlier GPU work is still writing: drawn with the
+    /// arguments read on the GPU, the base vertex / start instance going to
+    /// the user-data registers at `vtx_loc` / `inst_loc` (0: none). False
+    /// when the renderer cannot or need not (the CP reads them itself).
+    fn draw_indirect_gpu(&mut self, _cp: &CommandProcessor, _addr: u64, _indexed: bool, _vtx_loc: u32, _inst_loc: u32) -> bool {
         false
     }
     /// Completes all outstanding GPU work and end-of-pipe actions (blocking).
@@ -335,10 +416,44 @@ pub trait Hooks {
     fn order_barrier(&mut self, cp: &CommandProcessor) {
         let _ = cp;
     }
+    /// Whether guest memory [addr, addr+len) is touched only by end-of-pipe
+    /// writes (no shader or copy work recorded or in flight reads or writes
+    /// it): a CP write ordered behind those can be queued behind them.
+    fn label_only(&mut self, cp: &CommandProcessor, addr: u64, len: u64) -> bool {
+        let _ = (cp, addr, len);
+        false
+    }
     /// GDS transfer (DMA_DATA to/from GDS, end-of-shader GDS store).
     fn gds(&mut self, cp: &CommandProcessor, op: GdsOp) {
         let _ = cp;
         crate::warn!("GDS transfer without a renderer ignored: {op:?}");
+    }
+    /// A dry-run CP's write of guest memory [addr, addr+4*len) (`prepahead`).
+    fn dry_write(&mut self, addr: u64, data: &[u32]) {
+        let _ = (addr, data);
+    }
+    /// A dry-run CP executes command memory at guest [addr, addr+len)
+    /// (indirect buffers; `prepahead` diagnostics).
+    fn dry_commands(&mut self, addr: u64, len: u64) {
+        let _ = (addr, len);
+    }
+    /// A dry-run CP is about to read command words at guest [addr, addr+len):
+    /// returns once CP writes there recorded before have been performed
+    /// (`prepahead`: the graphics CP executes them).
+    fn dry_sync(&mut self, addr: u64, len: u64) {
+        let _ = (addr, len);
+    }
+    /// A dry-run CP reached a DISPATCH_INDIRECT (`prepahead`: its pipeline).
+    fn dry_dispatch_indirect(&mut self, cp: &CommandProcessor) {
+        let _ = cp;
+    }
+    /// A dry-run CP executed a type-3 packet (decoded stream, `prepahead`).
+    fn dry_emit(&mut self, opcode: u32, body: &[u32], addr: u64, constant: bool) {
+        let _ = (opcode, body, addr, constant);
+    }
+    /// A dry-run CP wrote registers [reg, reg+len) from a type-0 packet.
+    fn dry_emit_regs(&mut self, reg: u32, vals: &[u32]) {
+        let _ = (reg, vals);
     }
     /// PIXEL_PIPE_STAT_DUMP at this point of the command stream (`begin`:
     /// a query's begin sample): the occlusion queries counted since the
@@ -351,6 +466,10 @@ pub trait Hooks {
 
 pub struct CommandProcessor {
     pub name: String,
+    /// When this CP last queued a label write another queue was waiting for
+    /// (SOTC_PERF: the work between it and this CP's next blocking wait,
+    /// `CHAIN_GAPS`).
+    last_label_queued: Option<Instant>,
     /// Report activity to the GPU stall watchdog (graphics queue only).
     pub watch: bool,
     /// Compute virtual queue id (0 = graphics), for the stall watchdog.
@@ -379,6 +498,17 @@ pub struct CommandProcessor {
     pub stats: Stats,
     pub markers: Vec<String>,
     pub trace: bool,
+    /// Dry run (`prepahead`): registers, indirect buffers, constant RAM and
+    /// the draw/dispatch hooks only; memory writes go to `Hooks::dry_write`.
+    pub dry: bool,
+    /// Resumable (the compute queues, `super::advance`): a memory wait that
+    /// is not met makes `step` return Blocked without advancing the stream,
+    /// instead of waiting inside it.
+    pub nonblocking: bool,
+    /// Synchronizing packets since this CP's last dispatch, and those before
+    /// the dispatch being executed (`SYNC_*` bits; SOTC_PERF).
+    pub sync_seen: u8,
+    pub last_sync: u8,
 }
 
 /// The draw being recorded comes from an indirect draw packet (debugging,
@@ -396,6 +526,34 @@ unsafe fn rd(addr: u64) -> u32 {
 /// Type-3 packets executed per opcode (graphics queue; +256 compute queues).
 pub static OPCODES: [std::sync::atomic::AtomicU64; 512] = [const { std::sync::atomic::AtomicU64::new(0) }; 512];
 
+/// `CommandProcessor::sync_seen` bits: EVENT_WRITE CS_PARTIAL_FLUSH, other
+/// EVENT_WRITE events, ACQUIRE_MEM/SURFACE_SYNC, WAIT_REG_MEM, end-of-pipe/
+/// shader releases, CP memory writes (WRITE_DATA, COPY_DATA, DMA_DATA), draws.
+pub const SYNC_CS_FLUSH: u8 = 1;
+pub const SYNC_EVENT: u8 = 2;
+pub const SYNC_ACQUIRE: u8 = 4;
+pub const SYNC_WAIT: u8 = 8;
+pub const SYNC_RELEASE: u8 = 16;
+pub const SYNC_CP_WRITE: u8 = 32;
+pub const SYNC_DRAW: u8 = 64;
+
+/// Synchronization points of the title's command streams, all queues: label
+/// waits once met, ACQUIRE_MEM/SURFACE_SYNC, EVENT_WRITE events. GPU work
+/// recorded with no synchronization point after it is unordered with later
+/// work on PS4 (the CP does not serialize dispatches): `tune title_sync`.
+/// A sequence over all queues, and per queue the sequence number of its
+/// latest synchronization point (`tune title_sync 2`: a queue's dispatch is
+/// ordered behind work its own queue synchronized with since; work of other
+/// queues orders it only through a wait of its own, which comes later).
+pub static TITLE_SYNC: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static QUEUE_SYNC: [std::sync::atomic::AtomicU64; 64] = [const { std::sync::atomic::AtomicU64::new(0) }; 64];
+
+/// A synchronization point of the command stream of queue `q`.
+fn title_sync_point(q: usize) {
+    let s = TITLE_SYNC.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+    QUEUE_SYNC[q & 63].store(s, std::sync::atomic::Ordering::SeqCst);
+}
+
 /// EVENT_WRITE packets by VGT event type. They are not acted on: caches are
 /// coherent and partial flushes are implied by our ordering. Counter samples
 /// would need results: occlusion queries (ZPASS_DONE 0x15; on this GPU the
@@ -406,6 +564,97 @@ pub static EVENT_TYPES: [std::sync::atomic::AtomicU64; 64] = [const { std::sync:
 /// CP memory accesses that waited for GPU work (or its write-backs), by
 /// cp.rs line of the packet handler: (count, microseconds) (SOTC_PERF report).
 pub static SYNC_SITES: parking_lot::Mutex<Option<HashMap<u32, (u64, u64)>>> = parking_lot::Mutex::new(None);
+
+/// WRITE_DATA packets queued behind end-of-pipe writes (`defer_label_write`).
+pub static DEFERRED_WRITES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Each CP's queued end-of-pipe writes with known data, by queue: (addr,
+/// data_sel, lo, hi) as in `CommandProcessor::pending` (`queued_label_value`).
+static QUEUED: parking_lot::Mutex<Vec<(usize, Vec<(u64, u32, u32, u32)>)>> = parking_lot::Mutex::new(Vec::new());
+
+/// The value another queue's queued (not yet committed) end-of-pipe writes
+/// leave at `addr` (the last one covering it), if any. Their CPs recorded
+/// the work before them already: in the one batch all queues record into,
+/// work recorded after a full barrier from now on runs after it.
+/// Whether CP queue `q`'s memory waits may be met by another queue's queued
+/// writes (`tune cross_waits`: 1 every queue, 2 the graphics queue and the
+/// device compute queue 13 only - their one-dispatch hand-offs at frame start -
+/// not the per-frame compute queues, whose large chunks would interleave with
+/// the graphics CP on the renderer lock).
+fn cross_waits_for(q: usize) -> bool {
+    match crate::tune::get(crate::tune::CROSS_WAITS) {
+        0 => false,
+        2 => q == 0 || q == 13,
+        _ => true,
+    }
+}
+
+/// SOTC_PERF: the graphics CP's waits over 0.5 ms with a label write queued
+/// before them: count, us since that write in total, us waited in total, and
+/// counts of the gap under 0.1 / 0.5 / 1 / 2 ms and longer.
+pub static CHAIN_GAPS: [std::sync::atomic::AtomicU64; 8] = [const { std::sync::atomic::AtomicU64::new(0) }; 8];
+
+/// Commit requests (`tune early_release`): set for a queue whose queued
+/// writes another queue's wait needs; it commits at its next packet.
+pub static COMMIT_REQ: [std::sync::atomic::AtomicBool; 64] = [const { std::sync::atomic::AtomicBool::new(false) }; 64];
+/// Commits made on request (SOTC_PERF).
+pub static COMMITS_REQUESTED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn early_release() -> bool {
+    crate::tune::get(crate::tune::EARLY_RELEASE) != 0
+}
+
+/// The queue (other than `except_queue`) whose queued writes leave a value
+/// at `addr` that `test` accepts (the last one covering it): asked to commit
+/// them.
+fn request_commit(addr: u64, except_queue: usize, test: impl Fn(u32) -> bool) {
+    let mut found = None;
+    for (q, writes) in QUEUED.lock().iter() {
+        if *q == except_queue {
+            continue;
+        }
+        for &(a, data_sel, lo, hi) in writes {
+            let n = if data_sel == 1 { 4 } else { 8 };
+            if addr < a || addr + 4 > a + n {
+                continue;
+            }
+            found = Some((*q, if data_sel == 1 || addr == a { lo } else { hi }));
+        }
+    }
+    if let Some((q, v)) = found.filter(|&(_, v)| test(v)) {
+        let _ = v;
+        COMMIT_REQ[q & 63].store(true, std::sync::atomic::Ordering::Release);
+    }
+}
+
+pub fn queued_label_value(addr: u64, except_queue: usize) -> Option<u32> {
+    let mut val = None;
+    for (q, writes) in QUEUED.lock().iter() {
+        if *q == except_queue {
+            continue;
+        }
+        for &(a, data_sel, lo, hi) in writes {
+            let n = if data_sel == 1 { 4 } else { 8 };
+            if addr < a || addr + 4 > a + n {
+                continue;
+            }
+            val = Some(if data_sel == 1 || addr == a { lo } else { hi });
+        }
+    }
+    val
+}
+
+/// WAIT_REG_MEM polls over 0.5 ms (SOTC_PERF report): (queue, function,
+/// reference, value at the start, value when met) -> (count, microseconds).
+pub type PollKey = (usize, u32, u32, u32, u32);
+pub static POLLS: parking_lot::Mutex<Option<std::collections::HashMap<PollKey, (u64, u64)>>> = parking_lot::Mutex::new(None);
+
+/// SOTC_WD_TRACE=1: WRITE_DATA packets whose ordering with earlier GPU work
+/// made the CP wait (address, data, the end-of-pipe writes involved).
+fn wd_trace() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("SOTC_WD_TRACE").is_some())
+}
 
 fn note_sync(line: u32, t0: Instant) {
     let us = t0.elapsed().as_micros() as u64;
@@ -468,6 +717,7 @@ impl CommandProcessor {
     pub fn new(name: &str) -> CommandProcessor {
         CommandProcessor {
             name: name.to_string(),
+            last_label_queued: None,
             watch: name == "gfx",
             queue: 0,
             pending: Vec::new(),
@@ -487,6 +737,10 @@ impl CommandProcessor {
             stats: Stats::default(),
             markers: Vec::new(),
             trace: false,
+            dry: false,
+            nonblocking: false,
+            sync_seen: 0,
+            last_sync: 0,
         }
     }
 
@@ -547,23 +801,18 @@ impl CommandProcessor {
         }
     }
 
-    /// Runs a single stream (compute rings).
-    pub fn run_single(&mut self, s: &mut Stream, engine: Engine, hooks: &mut dyn Hooks) {
-        loop {
-            match self.step(s, engine_clone(&engine), hooks) {
-                Step::Ok => {}
-                Step::Blocked => {
-                    crate::error!("{}: stream blocked on CE/DE counter in single-stream mode", self.name);
-                    return;
-                }
-                Step::Done => return,
-            }
-        }
-    }
-
-    fn step(&mut self, s: &mut Stream, engine: Engine, hooks: &mut dyn Hooks) -> Step {
+    /// Executes the next packet of `s` (Blocked: a counter wait, or a memory
+    /// wait of a resumable queue, not met; the stream stays on it).
+    pub(super) fn step(&mut self, s: &mut Stream, engine: Engine, hooks: &mut dyn Hooks) -> Step {
         if s.done() {
             return Step::Done;
+        }
+        // (`tune early_release`: another queue waits for our queued writes.)
+        if COMMIT_REQ[self.queue & 63].load(std::sync::atomic::Ordering::Relaxed) && COMMIT_REQ[self.queue & 63].swap(false, std::sync::atomic::Ordering::Acquire) {
+            if super::render::perf_on() {
+                COMMITS_REQUESTED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            self.commit(hooks);
         }
         let (cur, end) = s.top();
         if !guest_ok(cur, 4) {
@@ -576,6 +825,9 @@ impl CommandProcessor {
         } else if self.queue != 0 {
             super::set_qphase(self.queue, super::phase::PACKET, cur);
         }
+        if self.dry {
+            hooks.dry_sync(cur, 4);
+        }
         let header = s.word(cur);
         let ptype = header >> 30;
         self.cur_packet = (cur, engine == Engine::Constant);
@@ -587,9 +839,18 @@ impl CommandProcessor {
             0 => {
                 let base = header & 0xFFFF;
                 let count = ((header >> 16) & 0x3FFF) + 1;
-                for i in 0..count {
-                    let v = s.word(cur + 4 + i as u64 * 4);
-                    self.write_reg(base + i, v);
+                if self.dry {
+                    hooks.dry_sync(cur, 4 + count as u64 * 4);
+                    let vals: Vec<u32> = (0..count).map(|i| s.word(cur + 4 + i as u64 * 4)).collect();
+                    for (i, &v) in vals.iter().enumerate() {
+                        self.write_reg(base + i as u32, v);
+                    }
+                    hooks.dry_emit_regs(base, &vals);
+                } else {
+                    for i in 0..count {
+                        let v = s.word(cur + 4 + i as u64 * 4);
+                        self.write_reg(base + i, v);
+                    }
                 }
                 s.set_cur(cur + 4 + count as u64 * 4);
                 self.stats.packets += 1;
@@ -627,6 +888,9 @@ impl CommandProcessor {
             s.set_cur(end);
             return Step::Ok;
         }
+        if self.dry {
+            hooks.dry_sync(cur, next - cur);
+        }
         // (Most packets are short: no allocation, no initialization.)
         let mut small = [const { std::mem::MaybeUninit::<u32>::uninit() }; 128];
         let big: Vec<u32>;
@@ -648,16 +912,91 @@ impl CommandProcessor {
         };
         if blocked {
             let skip = if engine == Engine::Draw { &mut self.skip_de_wait } else { &mut self.skip_ce_wait };
-            if !*skip {
+            // (Resumable queues - the compute queues - have no constant
+            // engine to wait for: passed rather than retried forever.)
+            if !*skip && !self.nonblocking {
                 return Step::Blocked;
             }
             *skip = false;
         }
+        // (Resumable queues: a memory wait not met returns Blocked here, the
+        // stream left on it; met, it is complete.)
+        if self.nonblocking && !self.dry && opcode == op::WAIT_REG_MEM {
+            if !self.wait_reg_mem(body, hooks, true) {
+                return Step::Blocked;
+            }
+            s.set_cur(next);
+            self.stats.packets += 1;
+            OPCODES[(opcode as usize) | if self.watch { 0 } else { 256 }].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            title_sync_point(self.queue as usize);
+            return Step::Ok;
+        }
         s.set_cur(next);
         self.stats.packets += 1;
-        OPCODES[(opcode as usize) | if self.watch { 0 } else { 256 }].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         if self.trace {
             crate::trace!("{} {:?} op {:#04x} len {} at {:#x}", self.name, engine, opcode, count, cur);
+        }
+        if matches!(opcode, op::INDIRECT_BUFFER | op::INDIRECT_BUFFER_CONST) {
+            let addr = (body[0] as u64 & !3) | ((body[1] as u64 & 0xFFFF) << 32);
+            let size = body[2] & 0xFFFFF;
+            if !(guest_ok(addr, size as u64 * 4) && size > 0) {
+                static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+                if N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 8 {
+                    crate::warn!("{}: indirect buffer packet {:#x} not executed: body {:08x?} at {:#x}", self.name, opcode, body, cur);
+                }
+            }
+            if guest_ok(addr, size as u64 * 4) && size > 0 {
+                if self.dry {
+                    hooks.dry_commands(addr, size as u64 * 4);
+                }
+                if s.frames.len() > 16 {
+                    crate::error!("{}: indirect buffer nesting too deep", self.name);
+                } else {
+                    if !self.dry {
+                        super::note_exec(addr, !self.watch);
+                    }
+                    s.push(addr, size);
+                }
+            }
+            return Step::Ok;
+        }
+        if self.dry {
+            let step = if self.dry_packet(opcode, body, hooks) { Step::Ok } else { self.exec_packet(opcode, body, cur, hooks) };
+            // (After its execution: a draw's prepared stages come first.)
+            hooks.dry_emit(opcode, body, cur, engine == Engine::Constant);
+            return step;
+        }
+        OPCODES[(opcode as usize) | if self.watch { 0 } else { 256 }].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let step = self.exec_packet(opcode, body, cur, hooks);
+        // (`tune cs_on_gfx`: compute queues' work between our packets.)
+        if self.watch {
+            super::service_compute();
+        }
+        step
+    }
+
+    /// Executes type-3 packet `opcode` with `body` (at guest `cur`): all but
+    /// indirect buffers (stream control, in `step`).
+    fn exec_packet(&mut self, opcode: u32, body: &[u32], cur: u64, hooks: &mut dyn Hooks) -> Step {
+        let count = body.len();
+        self.sync_seen |= match opcode {
+            op::EVENT_WRITE if body.first().is_some_and(|&e| e & 0x3F == 0x07) => SYNC_CS_FLUSH,
+            op::EVENT_WRITE => SYNC_EVENT,
+            op::ACQUIRE_MEM | op::SURFACE_SYNC => SYNC_ACQUIRE,
+            op::WAIT_REG_MEM => SYNC_WAIT,
+            op::RELEASE_MEM | op::EVENT_WRITE_EOP | op::EVENT_WRITE_EOS => SYNC_RELEASE,
+            op::WRITE_DATA | op::COPY_DATA | op::DMA_DATA => SYNC_CP_WRITE,
+            op::DRAW_INDEX_AUTO | op::DRAW_INDEX_2 | op::DRAW_INDEX_OFFSET_2 | op::DRAW_INDIRECT | op::DRAW_INDEX_INDIRECT | op::DRAW_INDIRECT_MULTI | op::DRAW_INDEX_INDIRECT_MULTI | op::DRAW_INDEX_INDIRECT_COUNT_MULTI => SYNC_DRAW,
+            op::DISPATCH_DIRECT | op::DISPATCH_INDIRECT => {
+                self.last_sync = std::mem::take(&mut self.sync_seen);
+                0
+            }
+            _ => 0,
+        };
+        // (Events and cache acquires order the work before them at once; a
+        // label wait once it is met, below.)
+        if matches!(opcode, op::EVENT_WRITE | op::ACQUIRE_MEM | op::SURFACE_SYNC) && !self.dry {
+            title_sync_point(self.queue as usize);
         }
         match opcode {
             op::NOP => self.nop(&body),
@@ -665,24 +1004,6 @@ impl CommandProcessor {
             op::SET_SH_REG => self.set_regs(pm4::SH_REG_BASE, &body),
             op::SET_UCONFIG_REG => self.set_regs(pm4::UCONFIG_REG_BASE, &body),
             op::SET_CONFIG_REG => self.set_regs(pm4::CONFIG_REG_BASE, &body),
-            op::INDIRECT_BUFFER | op::INDIRECT_BUFFER_CONST => {
-                let addr = (body[0] as u64 & !3) | ((body[1] as u64 & 0xFFFF) << 32);
-                let size = body[2] & 0xFFFFF;
-                if !(guest_ok(addr, size as u64 * 4) && size > 0) {
-                    static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-                    if N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 8 {
-                        crate::warn!("{}: indirect buffer packet {:#x} not executed: body {:08x?} at {:#x}", self.name, opcode, body, cur);
-                    }
-                }
-                if guest_ok(addr, size as u64 * 4) && size > 0 {
-                    if s.frames.len() > 16 {
-                        crate::error!("{}: indirect buffer nesting too deep", self.name);
-                    } else {
-                        super::note_exec(addr, !self.watch);
-                        s.push(addr, size);
-                    }
-                }
-            }
             // End-of-pipe/shader writes happen once all prior work completes:
             // they are queued and performed by `commit` after the renderer has
             // finished that work (one GPU synchronization for many events).
@@ -725,9 +1046,30 @@ impl CommandProcessor {
                     self.mem_log("WRITE_DATA", addr, data.len() as u64 * 4, data);
                     self.label_log(format_args!("WRITE_DATA {addr:#x} value {:#x} ({} dwords)", data.first().copied().unwrap_or(0), data.len()));
                 }
+                if matches!(dst_sel, 1 | 2 | 5) && self.defer_label_write(hooks, addr, data, one_addr) {
+                    return Step::Ok;
+                }
                 if dst_sel != 0 {
                     // Keep program order with earlier end-of-pipe writes.
+                    let t0 = Instant::now();
+                    let (own, inflight) = if wd_trace() { (self.own_pending_value(addr), super::render::pending_label_value(addr)) } else { (None, None) };
                     self.order_write(hooks, addr, data.len() as u64 * 4);
+                    if wd_trace() && t0.elapsed() > Duration::from_micros(50) {
+                        static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+                        if N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 300 {
+                            crate::info!(
+                                "{}: WRITE_DATA {:#x}+{:#x} = {:#x}.. waited {} us (own queued EOP value {:x?}, in-flight EOP value {:x?}) at packet {:#x}",
+                                self.name,
+                                addr,
+                                data.len() * 4,
+                                data.first().copied().unwrap_or(0),
+                                t0.elapsed().as_micros(),
+                                own,
+                                inflight,
+                                self.cur_packet.0
+                            );
+                        }
+                    }
                 }
                 match dst_sel {
                     0 => {
@@ -741,7 +1083,7 @@ impl CommandProcessor {
                                 let a = if one_addr { addr } else { addr + i as u64 * 4 };
                                 unsafe { std::ptr::write_volatile(a as *mut u32, v) };
                             }
-                            super::labels_changed();
+                            super::render::labels_changed();
                         } else {
                             crate::error!("{}: WRITE_DATA to invalid address {:#x}", self.name, addr);
                         }
@@ -749,7 +1091,12 @@ impl CommandProcessor {
                     _ => crate::warn!("{}: WRITE_DATA dst_sel {} unsupported", self.name, dst_sel),
                 }
             }
-            op::WAIT_REG_MEM => self.wait_reg_mem(&body, hooks),
+            op::WAIT_REG_MEM => {
+                self.wait_reg_mem(&body, hooks, false);
+                if !self.dry {
+                    title_sync_point(self.queue as usize);
+                }
+            }
             op::DMA_DATA => {
                 let src = (body[1] as u64) | ((body[2] as u64) << 32);
                 let dst = (body[3] as u64) | ((body[4] as u64) << 32);
@@ -1022,6 +1369,169 @@ impl CommandProcessor {
         Step::Ok
     }
 
+    /// Runs a submission decoded by the prepare thread (`prepahead::Decoded`):
+    /// its register writes and packets in execution order (indirect buffers
+    /// followed, constant and draw engines interleaved there).
+    pub fn run_decoded(&mut self, d: &super::prepahead::Decoded, hooks: &mut dyn Hooks) {
+        let mut done = 0u64;
+        while let Some((chunk, ops)) = d.next() {
+            let mut i = 0;
+            while i < chunk.len() {
+                let w0 = chunk[i];
+                if w0 & (1 << 31) != 0 {
+                    // Registers [reg, reg+n).
+                    let n = (w0 & 0x7FFF_FFFF) as usize;
+                    self.write_regs(chunk[i + 1], &chunk[i + 2..i + 2 + n]);
+                    self.stats.packets += 1;
+                    i += 2 + n;
+                } else {
+                    let opcode = w0 & 0xFF;
+                    let constant = w0 & 0x100 != 0;
+                    let n = (w0 >> 16) as usize;
+                    let addr = chunk[i + 1] as u64 | (chunk[i + 2] as u64) << 32;
+                    let body = &chunk[i + 3..i + 3 + n];
+                    if self.watch {
+                        super::set_phase(super::phase::PACKET, addr);
+                    }
+                    self.cur_packet = (addr, constant);
+                    self.stats.packets += 1;
+                    OPCODES[(opcode as usize) | if self.watch { 0 } else { 256 }].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if self.trace {
+                        crate::trace!("{} {} op {:#04x} len {} at {:#x} (decoded)", self.name, if constant { "CE" } else { "DE" }, opcode, n, addr);
+                    }
+                    let _ = self.exec_packet(opcode, body, addr, hooks);
+                    // (`tune cs_on_gfx`: compute queues' work between our
+                    // packets.)
+                    if self.watch {
+                        super::service_compute();
+                    }
+                    // (`tune early_release`: another queue waits for our
+                    // queued writes, as in `step`.)
+                    if COMMIT_REQ[self.queue & 63].load(std::sync::atomic::Ordering::Relaxed) && COMMIT_REQ[self.queue & 63].swap(false, std::sync::atomic::Ordering::Acquire) {
+                        if super::render::perf_on() {
+                            COMMITS_REQUESTED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        }
+                        self.commit(hooks);
+                    }
+                    i += 3 + n;
+                }
+                done += 1;
+                d.executed_through(done);
+            }
+            debug_assert_eq!(done, ops);
+            d.recycle(chunk);
+        }
+    }
+
+    /// Dry run: packets with effects outside the register state are left
+    /// out, CP memory writes go to `Hooks::dry_write`, constant RAM loads
+    /// read through it (`shaders::dry_read`). False: the packet runs as usual.
+    fn dry_packet(&mut self, opcode: u32, body: &[u32], hooks: &mut dyn Hooks) -> bool {
+        match opcode {
+            op::WRITE_DATA => {
+                let dst_sel = (body[0] >> 8) & 0xF;
+                let one_addr = body[0] & (1 << 16) != 0;
+                let addr = (body[1] as u64) | ((body[2] as u64) << 32);
+                let data = &body[3..];
+                match dst_sel {
+                    0 => {
+                        for (i, &v) in data.iter().enumerate() {
+                            self.write_reg(body[1] + if one_addr { 0 } else { i as u32 }, v);
+                        }
+                    }
+                    1 | 2 | 5 if one_addr => {
+                        if let Some(&v) = data.last() {
+                            hooks.dry_write(addr, &[v]);
+                        }
+                    }
+                    1 | 2 | 5 => hooks.dry_write(addr, data),
+                    _ => {}
+                }
+                true
+            }
+            op::DUMP_CONST_RAM => {
+                let off = (body[0] & 0xFFFF) as usize / 4;
+                let n = (body[1] & 0x7FFF) as usize;
+                let addr = (body[2] as u64) | ((body[3] as u64) << 32);
+                if off + n <= CE_RAM_DWORDS {
+                    hooks.dry_write(addr, &self.ce_ram[off..off + n]);
+                }
+                true
+            }
+            op::LOAD_CONST_RAM => {
+                let addr = (body[0] as u64) | ((body[1] as u64) << 32);
+                let n = (body[2] & 0x7FFF) as usize;
+                let off = (body[3] & 0xFFFF) as usize / 4;
+                if guest_ok(addr, n as u64 * 4) && off + n <= CE_RAM_DWORDS {
+                    super::shaders::dry_read(addr, &mut self.ce_ram[off..off + n]);
+                }
+                true
+            }
+            // Register destinations: loaded as the CP would (memory through
+            // the overlay); other DMA and copies are left out.
+            op::DMA_DATA => {
+                let das = body[5] & (1 << 27) != 0;
+                if das {
+                    let (src_sel, sas, saic, daic) = ((body[0] >> 29) & 3, body[5] & (1 << 26) != 0, body[5] & (1 << 28) != 0, body[5] & (1 << 29) != 0);
+                    let src = (body[1] as u64) | ((body[2] as u64) << 32);
+                    let reg = (body[3] >> 2) as u32;
+                    let bytes = (body[5] & 0x1F_FFFF) as u64;
+                    for i in 0..(bytes / 4) as u32 {
+                        let v = match src_sel {
+                            2 => body[1],
+                            0 if !sas && guest_ok(src, bytes) => {
+                                let mut w = [0u32];
+                                super::shaders::dry_read(src + if saic { 0 } else { i as u64 * 4 }, &mut w);
+                                w[0]
+                            }
+                            _ => 0,
+                        };
+                        self.write_reg(reg + if daic { 0 } else { i }, v);
+                    }
+                }
+                true
+            }
+            op::COPY_DATA => {
+                let (src_sel, dst_sel) = (body[0] & 0xF, (body[0] >> 8) & 0xF);
+                if dst_sel == 0 {
+                    let src = (body[1] as u64) | ((body[2] as u64) << 32);
+                    let v = match src_sel {
+                        1 | 2 if guest_ok(src, 4) => {
+                            let mut w = [0u32];
+                            super::shaders::dry_read(src, &mut w);
+                            Some(w[0])
+                        }
+                        5 => Some(body[1]),
+                        _ => None,
+                    };
+                    if let Some(v) = v {
+                        self.write_reg(body[3], v);
+                    }
+                }
+                true
+            }
+            op::NOP
+            | op::EVENT_WRITE_EOP
+            | op::RELEASE_MEM
+            | op::EVENT_WRITE_EOS
+            | op::WAIT_REG_MEM
+            | op::MEM_SEMAPHORE
+            | op::EVENT_WRITE
+            | op::GET_LOD_STATS
+            | op::SET_PREDICATION
+            | op::DRAW_INDIRECT
+            | op::DRAW_INDEX_INDIRECT
+            | op::DRAW_INDIRECT_MULTI
+            | op::DRAW_INDEX_INDIRECT_MULTI
+            | op::DRAW_INDEX_INDIRECT_COUNT_MULTI => true,
+            op::DISPATCH_INDIRECT => {
+                hooks.dry_dispatch_indirect(self);
+                true
+            }
+            _ => false,
+        }
+    }
+
     fn nop(&mut self, body: &[u32]) {
         let Some(&tag) = body.first() else { return };
         match tag {
@@ -1059,13 +1569,23 @@ impl CommandProcessor {
     }
 
     fn set_regs(&mut self, base: u32, body: &[u32]) {
-        let start = base + (body[0] & 0xFFFF);
-        let vals = &body[1..];
+        self.write_regs(base + (body[0] & 0xFFFF), &body[1..]);
+    }
+
+    /// Registers [start, start + vals.len()).
+    fn write_regs(&mut self, start: u32, vals: &[u32]) {
         // Bulk copy into one register file unless writes are being watched.
         if !reg_watching() {
             let (s, e) = (start as usize, start as usize + vals.len());
+            if (0xA000..0xA400).contains(&s) && e <= 0xA400 {
+                let f = &mut self.regs.ctx[s - 0xA000..e - 0xA000];
+                if f != vals {
+                    f.copy_from_slice(vals);
+                    self.regs.ctx_gen += 1;
+                }
+                return;
+            }
             let file = match s {
-                0xA000..0xA400 if e <= 0xA400 => Some(&mut self.regs.ctx[s - 0xA000..e - 0xA000]),
                 0x2C00..0x3000 if e <= 0x3000 => Some(&mut self.regs.sh[s - 0x2C00..e - 0x2C00]),
                 0xC000..0xC400 if e <= 0xC400 => Some(&mut self.regs.uconfig[s - 0xC000..e - 0xC000]),
                 0x2000..0x2C00 if e <= 0x2C00 => Some(&mut self.regs.config[s - 0x2000..e - 0x2000]),
@@ -1089,7 +1609,12 @@ impl CommandProcessor {
         }
         let r = reg as usize;
         match r {
-            0xA000..0xA400 => self.regs.ctx[r - 0xA000] = v,
+            0xA000..0xA400 => {
+                if self.regs.ctx[r - 0xA000] != v {
+                    self.regs.ctx[r - 0xA000] = v;
+                    self.regs.ctx_gen += 1;
+                }
+            }
             0x2C00..0x3000 => self.regs.sh[r - 0x2C00] = v,
             0xC000..0xC400 => self.regs.uconfig[r - 0xC000] = v,
             0x2000..0x2C00 => self.regs.config[r - 0x2000] = v,
@@ -1112,6 +1637,9 @@ impl CommandProcessor {
         }
         let r = reg as usize;
         if (0xA000..0xA400).contains(&r) {
+            if self.regs.ctx[r - 0xA000] != v {
+                self.regs.ctx_gen += 1;
+            }
             self.regs.ctx[r - 0xA000] = v;
         } else if (0x2C00..0x3000).contains(&r) {
             self.regs.sh[r - 0x2C00] = v;
@@ -1122,20 +1650,77 @@ impl CommandProcessor {
         }
     }
 
+    /// WRITE_DATA to memory that only end-of-pipe writes still to be
+    /// performed touch: queued behind them (performed in order once the work
+    /// recorded so far has completed) instead of the CP draining the GPU to
+    /// keep program order. another port's compute queues signal each other this way:
+    /// RELEASE_MEM label = 1, WAIT_REG_MEM label == 1 (met in GPU order), then
+    /// WRITE_DATA label = 0x10 for the queues waiting on it; draining there
+    /// cost up to 90 ms per write. The write becomes visible when that work is
+    /// done, as on the hardware after its wait. SOTC_DEFER_LABEL_WRITES=0: drain.
+    fn defer_label_write(&mut self, hooks: &mut dyn Hooks, addr: u64, data: &[u32], one_addr: bool) -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let len = data.len() as u64 * 4;
+        if !*ON.get_or_init(|| std::env::var("SOTC_DEFER_LABEL_WRITES").map(|v| v != "0").unwrap_or(true)) || data.is_empty() || addr % 4 != 0 || !guest_ok(addr, len) {
+            return false;
+        }
+        if !(self.pending_overlaps(addr, len) || super::render::actions_in_flight(addr, len)) || !hooks.label_only(self, addr, len) {
+            return false;
+        }
+        for (i, &v) in data.iter().enumerate() {
+            let a = if one_addr { addr } else { addr + i as u64 * 4 };
+            self.pending.push(EopAction { addr: a, data_sel: 1, lo: v, hi: 0, interrupt: false, gfx: false, occl: None });
+        }
+        DEFERRED_WRITES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.note_release(addr);
+        self.publish_pending();
+        true
+    }
+
+    /// SOTC_PERF: a label write to `addr` queued by the graphics CP that a
+    /// compute queue is waiting for releases that queue (`CHAIN_GAPS`).
+    /// (Committing the queued writes right after such a packet instead of at
+    /// the CP's next blocking wait: Falling Bridge 44.7 vs 45.9 fps - the
+    /// waits after it shrank ~0.2-0.4 ms, the extra batches cost more.)
+    fn note_release(&mut self, addr: u64) {
+        if self.queue != 0 || !super::render::perf_on() {
+            return;
+        }
+        let want = ((super::phase::WAIT_REG_MEM as u64) << 56) | (addr & ((1 << 56) - 1));
+        if (13..=19).any(|q| super::QPHASE[q].load(std::sync::atomic::Ordering::Relaxed) == want) {
+            self.last_label_queued = Some(Instant::now());
+        }
+    }
+
     fn queue_eop(&mut self, addr: u64, data_sel: u32, lo: u32, hi: u32, interrupt: bool) {
         self.stats.eops += 1;
         self.label_log(format_args!("end-of-pipe write {addr:#x} sel {data_sel} value {lo:#x}"));
-        if matches!(data_sel, 1 | 2) {
-            let mut q = QUEUED_LABELS.lock();
-            q.push((self.queue, addr, lo));
-            if data_sel == 2 {
-                q.push((self.queue, addr + 4, hi));
-            }
-            drop(q);
-            super::labels_changed();
-        }
         let gfx = self.watch;
         self.pending.push(EopAction { addr, data_sel, lo, hi, interrupt, gfx, occl: None });
+        if matches!(data_sel, 1 | 2) {
+            self.note_release(addr);
+            self.publish_pending();
+        }
+    }
+
+    /// Makes this CP's queued writes with known data visible to the other
+    /// queues' waits (`queued_label_value`, `request_commit`) and wakes
+    /// waiters.
+    fn publish_pending(&self) {
+        if crate::tune::get(crate::tune::CROSS_WAITS) == 0 && !early_release() {
+            return;
+        }
+        let writes = self.pending.iter().filter(|p| matches!(p.data_sel, 1 | 2)).map(|p| (p.addr, p.data_sel, p.lo, p.hi));
+        let mut g = QUEUED.lock();
+        match g.iter_mut().find(|(q, _)| *q == self.queue) {
+            Some((_, v)) => {
+                v.clear();
+                v.extend(writes);
+            }
+            None => g.push((self.queue, writes.collect())),
+        }
+        drop(g);
+        super::render::labels_changed();
     }
 
     /// Orders a direct memory access by the CP with end-of-pipe writes that
@@ -1182,7 +1767,7 @@ impl CommandProcessor {
         val
     }
 
-    fn pending_overlaps(&self, addr: u64, len: u64) -> bool {
+    pub(super) fn pending_overlaps(&self, addr: u64, len: u64) -> bool {
         self.pending.iter().any(|p| p.overlaps(addr, len))
     }
 
@@ -1194,11 +1779,15 @@ impl CommandProcessor {
         }
         let actions = std::mem::take(&mut self.pending);
         hooks.commit(self, actions);
-        // (Now pending in the renderer: `render::pending_label_value`.)
-        QUEUED_LABELS.lock().retain(|e| e.0 != self.queue);
+        // (In flight now: `pending_label_value` sees them.)
+        if let Some((_, v)) = QUEUED.lock().iter_mut().find(|(q, _)| *q == self.queue) {
+            v.clear();
+        }
     }
 
-    fn wait_reg_mem(&mut self, body: &[u32], hooks: &mut dyn Hooks) {
+    /// WAIT_REG_MEM; `nonblocking`: false (nothing done but committing our
+    /// queued writes, the stream not to advance) when the wait would block.
+    fn wait_reg_mem(&mut self, body: &[u32], hooks: &mut dyn Hooks, nonblocking: bool) -> bool {
         let func = body[0] & 7;
         let mem = body[0] & (1 << 4) != 0;
         let addr = (body[1] as u64 & !3) | ((body[2] as u64 & 0xFFFF) << 32);
@@ -1206,11 +1795,11 @@ impl CommandProcessor {
         let mask = body[4];
         self.stats.waits += 1;
         if !mem {
-            return; // register polls: our registers never change asynchronously
+            return true; // register polls: our registers never change asynchronously
         }
         if !guest_ok(addr, 4) {
             crate::error!("{}: WAIT_REG_MEM on invalid address {:#x}", self.name, addr);
-            return;
+            return true;
         }
         let test = |v: u32| -> bool {
             let v = v & mask;
@@ -1237,7 +1826,6 @@ impl CommandProcessor {
             static VIRTUAL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
             let virtual_waits = *VIRTUAL.get_or_init(|| std::env::var("SOTC_VIRTUAL_WAITS").map(|v| v != "0").unwrap_or(true));
             let inbatch = crate::tune::get(crate::tune::INBATCH_WAITS) != 0;
-            let xqueue = crate::tune::get(crate::tune::XQUEUE_WAITS) != 0;
             // The title's "end-of-pipe label, then wait for it" drain, with
             // the label write still queued here: met in GPU order by a full
             // barrier in the current batch; the queued writes stay queued
@@ -1249,14 +1837,19 @@ impl CommandProcessor {
                 self.stats.inbatch_waits += 1;
                 self.label_log(format_args!("wait {addr:#x} func {func} ref {reference:#x}: in batch (own queued write)"));
                 hooks.order_barrier(self);
-                return;
+                return true;
             }
-            if virtual_waits && inbatch && xqueue && queued_label_value(addr, self.queue).is_some_and(|v| test(v)) {
-                self.stats.xqueue_waits += 1;
-                XQUEUE_WAIT_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            // Another queue's queued writes: the same, without committing ours.
+            if virtual_waits && cross_waits_for(self.queue) && queued_label_value(addr, self.queue).is_some_and(|v| test(v)) {
+                self.stats.cross_waits += 1;
                 self.label_log(format_args!("wait {addr:#x} func {func} ref {reference:#x}: in batch (another queue's queued write)"));
                 hooks.order_barrier(self);
-                return;
+                return true;
+            }
+            // (`tune early_release`: another queue's queued writes would meet
+            // it; that queue commits them at its next packet.)
+            if virtual_waits && early_release() {
+                request_commit(addr, self.queue, &test);
             }
             // The awaited value may come from our own queued end-of-pipe
             // writes or from shader writes not yet written back.
@@ -1269,11 +1862,18 @@ impl CommandProcessor {
             if virtual_waits && super::render::pending_label_value(addr).is_some_and(|v| test(v)) {
                 self.stats.virtual_waits += 1;
                 self.label_log(format_args!("wait {addr:#x} func {func} ref {reference:#x}: virtual (submitted write)"));
-                return;
+                return true;
             }
             let t0 = Instant::now();
             hooks.sync_range(self, addr, 4);
             note_sync(line!(), t0);
+            // (Resumable queues: not met - tried again later, counted then.
+            // The queue's phase names the wait whichever thread runs it.)
+            if nonblocking && !test(unsafe { rd(addr) }) {
+                self.stats.waits -= 1;
+                super::set_qphase(self.queue, super::phase::WAIT_REG_MEM, addr);
+                return false;
+            }
         }
         if self.watch {
             super::set_phase(super::phase::WAIT_REG_MEM, addr);
@@ -1285,45 +1885,80 @@ impl CommandProcessor {
         let mut spins = 0u32;
         static VIRTUAL_POLL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let virtual_waits = *VIRTUAL_POLL.get_or_init(|| std::env::var("SOTC_VIRTUAL_WAITS").map(|v| v != "0").unwrap_or(true));
-        let event_waits = crate::tune::get(crate::tune::LABEL_WAIT) != 0;
-        let xqueue_poll = crate::tune::get(crate::tune::INBATCH_WAITS) != 0 && crate::tune::get(crate::tune::XQUEUE_WAITS) != 0;
-        while !test(unsafe { rd(addr) }) {
-            spins += 1;
-            if spins < 64 {
-                std::hint::spin_loop();
-            } else if event_waits {
-                // Sleep until a label changes (a batch registered or landed,
-                // a CP memory write) or for a millisecond (values the title's
-                // CPU code writes are not announced). Polling with
-                // `thread::sleep` created a high-resolution timer per 100 us
-                // nap: waiting GPU threads burned the CPU the threads they
-                // waited for needed.
-                let seen = super::LABEL_GEN.load(std::sync::atomic::Ordering::SeqCst);
-                if test(unsafe { rd(addr) }) {
-                    break;
+        // (SOTC_PERF: polls over 0.5 ms by queue, condition and values.)
+        struct Poll {
+            queue: usize,
+            func: u32,
+            reference: u32,
+            before: u32,
+            addr: u64,
+            start: Instant,
+            polled: std::cell::Cell<bool>,
+            /// Since this CP's last queued label write.
+            gap: Option<Duration>,
+        }
+        impl Drop for Poll {
+            fn drop(&mut self) {
+                let us = self.start.elapsed().as_micros() as u64;
+                // (The graphics CP's waits over 0.5 ms: how long it had worked
+                // since queuing its last label write - what another queue
+                // released by it could have recorded alongside.)
+                if self.queue == 0 && us >= 500 && super::render::perf_on() {
+                    if let Some(g) = self.gap {
+                        let g = g.as_micros() as u64;
+                        CHAIN_GAPS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        CHAIN_GAPS[1].fetch_add(g, std::sync::atomic::Ordering::Relaxed);
+                        CHAIN_GAPS[2].fetch_add(us, std::sync::atomic::Ordering::Relaxed);
+                        let b = match g { 0..100 => 3, 100..500 => 4, 500..1000 => 5, 1000..2000 => 6, _ => 7 };
+                        CHAIN_GAPS[b].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
                 }
+                if self.polled.get() && us >= 500 && super::render::perf_on() {
+                    let after = unsafe { rd(self.addr) };
+                    let mut g = POLLS.lock();
+                    let e = g.get_or_insert_with(Default::default).entry((self.queue, self.func, self.reference, self.before, after)).or_default();
+                    e.0 += 1;
+                    e.1 += us;
+                }
+            }
+        }
+        let poll = Poll { queue: self.queue, func, reference, before: unsafe { rd(addr) }, addr, start, polled: std::cell::Cell::new(false), gap: self.last_label_queued.take().map(|t| start.saturating_duration_since(t)) };
+        let mut seen = super::render::label_gen();
+        // (`tune cs_on_gfx`: the graphics CP goes on with the compute queues
+        // that can - what it waits for is often their work - instead of
+        // sleeping until they have recorded it; first right after its
+        // commit.)
+        let inline = self.watch && !self.dry && crate::tune::get(crate::tune::CS_ON_GFX) != 0;
+        while !test(unsafe { rd(addr) }) {
+            poll.polled.set(true);
+            spins += 1;
+            if spins < 64 && !(inline && spins == 1) {
+                std::hint::spin_loop();
+            } else {
+                let ran = inline && super::run_compute_inline(&mut || test(unsafe { rd(addr) }) || (virtual_waits && super::render::pending_label_value(addr).is_some_and(|v| test(v))));
+                // Until a batch is submitted or completes or a CP writes
+                // memory; the title's CPU writes are polled for every 100 us.
+                // (The first, early inline attempt: spinning goes on after it.)
+                if !ran && spins >= 64 {
+                    super::render::wait_labels(seen, Duration::from_micros(100));
+                }
+                seen = super::render::label_gen();
                 // Another queue may meanwhile have recorded the end-of-pipe
                 // write that satisfies the wait: met in GPU order from then
                 // on (as above), without waiting for that work to execute.
                 if virtual_waits && super::render::pending_label_value(addr).is_some_and(|v| test(v)) {
                     self.stats.virtual_waits += 1;
                     self.label_log(format_args!("wait {addr:#x} func {func} ref {reference:#x}: virtual after {} us", start.elapsed().as_micros()));
-                    return;
+                    return true;
                 }
-                if virtual_waits && xqueue_poll && queued_label_value(addr, self.queue).is_some_and(|v| test(v)) {
-                    self.stats.xqueue_waits += 1;
-                    XQUEUE_WAIT_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if virtual_waits && cross_waits_for(self.queue) && queued_label_value(addr, self.queue).is_some_and(|v| test(v)) {
+                    self.stats.cross_waits += 1;
                     self.label_log(format_args!("wait {addr:#x} func {func} ref {reference:#x}: in batch after {} us (another queue's queued write)", start.elapsed().as_micros()));
                     hooks.order_barrier(self);
-                    return;
+                    return true;
                 }
-                super::wait_labels(seen, Duration::from_millis(1));
-            } else {
-                std::thread::sleep(Duration::from_micros(100));
-                if virtual_waits && super::render::pending_label_value(addr).is_some_and(|v| test(v)) {
-                    self.stats.virtual_waits += 1;
-                    self.label_log(format_args!("wait {addr:#x} func {func} ref {reference:#x}: virtual after {} us", start.elapsed().as_micros()));
-                    return;
+                if virtual_waits && early_release() {
+                    request_commit(addr, self.queue, &test);
                 }
             }
             if !warned && start.elapsed() > Duration::from_millis(250) {
@@ -1341,6 +1976,7 @@ impl CommandProcessor {
             }
         }
         self.label_log(format_args!("wait {addr:#x} func {func} ref {reference:#x}: met after {} us", start.elapsed().as_micros()));
+        true
     }
 
     /// MEM_SEMAPHORE: 64-bit memory semaphore. Signal increments it (or sets
@@ -1364,6 +2000,7 @@ impl CommandProcessor {
                 } else {
                     sem.fetch_add(1, Ordering::SeqCst);
                 }
+                super::render::labels_changed();
             }
             7 => {
                 // Our own queued end-of-pipe work may be what signals it.
@@ -1372,13 +2009,15 @@ impl CommandProcessor {
                 }
                 let start = Instant::now();
                 let mut warned = false;
+                let mut seen = super::render::label_gen();
                 loop {
                     let v = sem.load(Ordering::SeqCst);
                     if v != 0 && sem.compare_exchange(v, v - 1, Ordering::SeqCst, Ordering::SeqCst).is_ok() {
                         break;
                     }
                     if v == 0 {
-                        std::thread::sleep(Duration::from_micros(100));
+                        super::render::wait_labels(seen, Duration::from_micros(100));
+                        seen = super::render::label_gen();
                     }
                     if !warned && start.elapsed() > Duration::from_millis(250) {
                         warned = true;
@@ -1404,13 +2043,29 @@ impl CommandProcessor {
             // Destination is register space (byte offset).
             let reg = (dst as u32) >> 2;
             let words = (bytes / 4) as u32;
+            // (A run of memory words into one register file: copied at once;
+            // ~5% of the graphics CP went into loading them word by word.)
+            if src_sel == 0 && !sas && !saic && !daic && words != 0 && guest_ok(src, bytes) && !reg_watching() && crate::tune::get(crate::tune::DMA_REG_BULK) != 0 {
+                if let Some(run) = self.regs.run_mut(reg, words) {
+                    unsafe { std::ptr::copy_nonoverlapping(src as *const u8, run.as_mut_ptr() as *mut u8, words as usize * 4) };
+                    return;
+                }
+            }
+            let word = |i: u32| match src_sel {
+                2 => body[1],
+                0 if !sas && guest_ok(src, bytes) => unsafe { rd(src + if saic { 0 } else { i as u64 * 4 }) },
+                _ => 0,
+            };
+            // (All words into one register - the title's L2 prefetches
+            // stream shader code into 0xC08B this way, up to ~1,000 words
+            // per draw - leave only the last: one write. ~4.5% of the
+            // graphics CP went into the word-by-word loop.)
+            if daic && words > 1 && !reg_watching() && crate::tune::get(crate::tune::DMA_REG_LAST) != 0 {
+                self.write_reg(reg, word(words - 1));
+                return;
+            }
             for i in 0..words {
-                let v = match src_sel {
-                    2 => body[1],
-                    0 if !sas && guest_ok(src, bytes) => unsafe { rd(src + if saic { 0 } else { i as u64 * 4 }) },
-                    _ => 0,
-                };
-                self.write_reg(reg + if daic { 0 } else { i }, v);
+                self.write_reg(reg + if daic { 0 } else { i }, word(i));
             }
             return;
         }
@@ -1502,6 +2157,11 @@ impl CommandProcessor {
     fn draw_indirect(&mut self, hooks: &mut dyn Hooks, addr: u64, indexed: bool, vtx_loc: u32, inst_loc: u32) {
         self.stats.draws += 1;
         let len = if indexed { 20 } else { 16 };
+        // (Not behind this CP's own queued end-of-pipe writes of them.)
+        if crate::tune::get(crate::tune::INDIRECT_DRAW_GPU) != 0 && guest_ok(addr, len) && !self.pending_overlaps(addr, len) && hooks.draw_indirect_gpu(self, addr, indexed, vtx_loc, inst_loc) {
+            self.stats.indirect_draws_gpu += 1;
+            return;
+        }
         self.order_access(hooks, addr, len);
         if !guest_ok(addr, len) {
             crate::error!("{}: indirect draw arguments at invalid address {:#x}", self.name, addr);
@@ -1625,10 +2285,3 @@ impl CommandProcessor {
     }
 }
 
-fn engine_clone(e: &Engine) -> Engine {
-    match e {
-        Engine::Draw => Engine::Draw,
-        Engine::Constant => Engine::Constant,
-        Engine::Compute => Engine::Compute,
-    }
-}

@@ -11,6 +11,7 @@ mod cfg;
 pub mod gs;
 pub mod kernels;
 mod mem;
+pub mod spec_io;
 pub mod tess;
 
 use crate::analysis::{Plan, ResKind};
@@ -20,6 +21,26 @@ use rspirv::dr::{Builder, Operand};
 use rspirv::spirv::{self, BuiltIn, Capability, Decoration, ExecutionMode, ExecutionModel, StorageClass, Word};
 use crate::DetMap as HashMap;
 use std::collections::BTreeSet;
+
+/// The device's workgroup memory per compute workgroup in bytes
+/// (maxComputeSharedMemorySize; the runtime sets it at start): LDS beyond it
+/// is clamped. 48 KiB until set.
+pub static LDS_MAX_BYTES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(49152);
+
+thread_local! {
+    /// Measurements only (the runtime's `SOTC_COMPILE_PROBE`): 1 = buffer
+    /// stores leave out their page marks (`mem::mark_dirty`; the bindings
+    /// stay); 2 = they mark with a plain atomic per active lane (no subgroup
+    /// operations); 3 = they set a word per page with a plain store (a page
+    /// word map), so the driver's compile time can be compared. Such
+    /// shaders are never used.
+    pub static PROBE_MARKS: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+    /// Measurements only (`SOTC_COMPILE_PROBE=regcache`): false = every
+    /// register read loads its variable again, every cast is made again and
+    /// VALU writes select on the lane's EXEC bit even when nothing writes
+    /// EXEC (the translation before the block-local values, `T::cached`).
+    pub static REG_CACHE: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Stage {
@@ -220,9 +241,6 @@ pub struct Spec {
     /// Debug: compares (VOPC / VOP3 v_cmp*) at these pcs produce the
     /// opposite result, to find which test of a culling kernel drops work.
     pub debug_invert: Vec<u32>,
-    /// Registers as one Function variable each instead of register-file
-    /// arrays (see `T::sregs`).
-    pub reg_vars: bool,
     /// `v_mbcnt_*` of an all-ones mask (the lane index) does not keep a
     /// program out of wave mode (see `wave_mode_needed`).
     pub wave_mbcnt: bool,
@@ -231,20 +249,11 @@ pub struct Spec {
     /// and in straight-line programs (drivers promote them to SSA values;
     /// inside the dispatcher such variables made compiles explode, so it
     /// keeps the register-file arrays). Off: the dispatcher and arrays for
-    /// every program, as before (`reg_vars` still forces the variables).
+    /// every program, as before.
     pub structured: bool,
     /// Lockstep LDS barriers (`T::lockstep`) in compute programs outside
     /// wave mode with structured control flow (or none).
     pub lds_lockstep: bool,
-    /// How stores mark the pages of written buffers dirty (`mem::mark_dirty`):
-    /// 0, per store with subgroup operations combining a subgroup's lanes;
-    /// 1, per invocation when the page differs from the one it marked last;
-    /// 2, deferred: stores only note the range of their pages in registers
-    /// (`mem::DirtyWin`) and the invocation marks it when it ends
-    /// (`mem::flush_dirty`) -- no atomics at the stores, which made drivers
-    /// compile store-heavy programs up to ~6x slower; atomics (counters)
-    /// keep mode 1.
-    pub dirty_mode: u8,
     /// Debug: a nonzero value goes into every module as an unused constant,
     /// so it misses every SPIR-V-keyed cache (the driver's included):
     /// compile times measured cold.
@@ -261,10 +270,20 @@ pub struct Spec {
     pub wave_loops: bool,
     /// Register reads in a block reuse the value last loaded from or stored
     /// to that register in the block, and repeated u32/f32 bitcasts of one
-    /// value there are made once (`T::reg_vals`): smaller modules, shorter
+    /// value there are made once (`T::cached`): smaller modules, shorter
     /// driver compiles (the largest compute shaders had ~2.8 loads and ~2.5
     /// bitcasts per GCN instruction).
     pub reg_cache: bool,
+    /// How buffer stores mark their pages (`mem::mark_dirty`): 1 = kept per
+    /// invocation and flushed when a store moves on to another bitmap word
+    /// and before the program ends; 0 = one subgroup-coalesced mark per store
+    /// (its subgroup operations made such shaders compile ~1.8x slower);
+    /// 2 = a plain atomic per lane and store; 3 = a word per page set by a
+    /// plain store (the binding's `DirtyInfo` names a word map; the
+    /// write-back's copy turns it into the bitmap): no atomic and no branch
+    /// of its own, ~1.2x the unmarked shaders' compile time against ~2x
+    /// with 1.
+    pub page_marks: u8,
 }
 
 /// Clip/cull distances of a vertex shader's extra position exports
@@ -369,6 +388,11 @@ pub struct Output {
     pub control_flow: ControlFlow,
     /// Translated in wave mode (`Spec::wave_mode`, `Spec::wave_loops`).
     pub wave: bool,
+    /// Compute: LDS shared between lanes inside per-lane control flow kept
+    /// no barrier - correct while each 64 invocations run as one wave, as
+    /// on the console (the runtime asks for 64-wide subgroups where the
+    /// device offers them).
+    pub wave64: bool,
 }
 
 /// How a program's control flow was emitted.
@@ -460,14 +484,11 @@ pub(crate) struct T<'a> {
     pub glsl: Word,
     pub spec: &'a Spec,
     pub plan: &'a Plan,
-    pub sgpr: Word,
-    pub vgpr: Word,
-    /// With `Spec::reg_vars`: one Function variable per scalar / vector
-    /// register instead of the arrays above (drivers promote such variables
-    /// to SSA values; access chains into register-file arrays inside the
-    /// dispatcher loop tend to stay in memory).
-    pub sregs: Vec<Word>,
-    pub vregs: Vec<Word>,
+    /// One Function variable per scalar / vector register (no register-file
+    /// arrays: access chains into function-local arrays inside the dispatcher
+    /// loop kept drivers from promoting registers to SSA values).
+    pub sgpr: Vec<Word>,
+    pub vgpr: Vec<Word>,
     pub scc: Word,
     pub consts: HashMap<(Word, u32), Word>,
     pub interface: Vec<Word>,
@@ -556,13 +577,10 @@ pub(crate) struct T<'a> {
     pub dirty: Option<(Word, Word)>,
     /// Per written buffer: its DirtyInfo (bitmap base, head, limit).
     pub dirty_res: HashMap<usize, (Word, Word, Word)>,
-    /// `Spec::dirty_mode` 1: per written buffer, the page this invocation
-    /// marked last (a Function variable).
-    pub dirty_last: HashMap<usize, Word>,
-    /// `Spec::dirty_mode` 2: per written buffer, Function variables of the
-    /// pages this invocation wrote (`mem::DirtyWin`), marked when it ends
-    /// (`mem::flush_dirty`).
-    pub dirty_win: HashMap<usize, mem::DirtyWin>,
+    /// Per written buffer (`Spec::page_marks` 1): function variables holding
+    /// this invocation's pending bitmap word and its bits (`mem::mark_dirty`,
+    /// `mem::flush_dirty`).
+    pub dirty_pend: HashMap<usize, (Word, Word)>,
     pub lane_id: Option<Word>,
     /// SubgroupLocalInvocationId input (created on first use).
     pub sg_lane_var: Option<Word>,
@@ -572,16 +590,19 @@ pub(crate) struct T<'a> {
     /// `active()` computed in the current block (block index, value):
     /// reused until EXEC is written or another block is selected.
     active_cache: Option<(usize, Word)>,
-    /// `Spec::reg_cache`, for the block `reg_block`: the value each register
-    /// slot (scalar?, index) holds there -- the last one loaded from or
-    /// stored to its variable in the block -- and the bitcasts made there
-    /// (u32 value -> f32 view, f32 value -> u32). Cleared whenever another
-    /// block is selected: a value is only known to dominate the later
-    /// instructions of its own block.
-    reg_block: Option<usize>,
-    reg_vals: HashMap<(bool, u32), Word>,
-    f_of: HashMap<Word, Word>,
-    u_of: HashMap<Word, Word>,
+    /// Block-local values (`cached`): what each register variable holds in
+    /// the block being emitted, the casts made there (by value and type) and
+    /// the types known of values (register loads, casts) - a cast back is
+    /// the value itself. Cleared when emission moves to another block
+    /// (`sync_cache`): a value is known only where it was loaded or made.
+    reg_cache: HashMap<Word, Word>,
+    cast_cache: HashMap<(Word, Word), Word>,
+    known_ty: HashMap<Word, Word>,
+    cache_blk: Option<usize>,
+    /// The block-local values are used (`REG_CACHE`). They cut the SPIR-V's
+    /// loads, casts and selects, which the driver's compile time follows in
+    /// part.
+    cached: bool,
     /// Per buffer resource: byte bias of its binding (see `bias_offset`).
     pub buf_bias: HashMap<usize, Word>,
     pub warnings: Vec<String>,
@@ -599,6 +620,12 @@ pub(crate) struct T<'a> {
     pub pc_var: Word,
     pub exit_block: Option<Word>,
     pub kill_used: bool,
+    /// Whether any instruction of the program may write EXEC (`may_write_exec`):
+    /// without one every lane stays active, and valid-mask exports kill none.
+    pub exec_written: bool,
+    /// Wave-synchronous translation (`wave`): VCCZ/EXECZ branches vote
+    /// across the workgroup, LDS barriers also inside control flow.
+    pub wave_sync: bool,
     pub sb_struct: Option<Word>,
     /// Function variables holding the debug capture (see Spec::debug_capture).
     pub dbg_vars: Vec<Word>,
@@ -628,67 +655,77 @@ impl<'a> T<'a> {
         *self.consts.entry((ty, v as u32)).or_insert_with(|| if v { self.b.constant_true(ty) } else { self.b.constant_false(ty) })
     }
 
-    /// The variable holding register `idx` of the scalar or vector file: its
-    /// own Function variable (`Spec::reg_vars`), else an element of the
-    /// file's array.
-    fn reg_ptr(&mut self, scalar: bool, idx: u32) -> R<Word> {
-        let (vars, file, n) = if scalar { (&self.sregs, self.sgpr, 128) } else { (&self.vregs, self.vgpr, 256) };
-        if !vars.is_empty() {
-            return Ok(vars[(idx % n) as usize]);
-        }
-        let i = self.u(idx);
-        let pt = self.t.fn_u32;
-        e(self.b.access_chain(pt, None, file, [i]))
-    }
-
-    /// With `Spec::reg_cache`: whether values may be cached for the block
-    /// being written (the caches are cleared when it is another one than
-    /// last time).
-    fn reg_cache_on(&mut self) -> bool {
-        if !self.spec.reg_cache {
-            return false;
-        }
+    /// Clears the block-local values when emission has moved to another
+    /// block.
+    fn sync_cache(&mut self) {
         let blk = self.b.selected_block();
-        if blk != self.reg_block {
-            self.reg_vals.clear();
-            self.f_of.clear();
-            self.u_of.clear();
-            self.reg_block = blk;
+        if blk != self.cache_blk {
+            self.reg_cache.clear();
+            self.cast_cache.clear();
+            self.known_ty.clear();
+            self.cache_blk = blk;
         }
-        blk.is_some()
     }
 
-    /// A register slot's value: cached for the current block, else loaded
-    /// (and cached).
-    fn load_reg(&mut self, scalar: bool, idx: u32) -> R<Word> {
-        let key = (scalar, if scalar { idx % 128 } else { idx & 255 });
-        let cache = self.reg_cache_on();
-        if cache {
-            if let Some(&w) = self.reg_vals.get(&key) {
-                return Ok(w);
-            }
+    /// A register variable's value: what this block stored or loaded there
+    /// last, else a load.
+    fn load_reg(&mut self, p: Word, ty: Word) -> R<Word> {
+        if !self.cached {
+            return e(self.b.load(ty, None, p, None, []));
         }
-        let p = self.reg_ptr(scalar, key.1)?;
-        let w = e(self.b.load(self.t.u32, None, p, None, []))?;
-        if cache {
-            self.reg_vals.insert(key, w);
+        self.sync_cache();
+        if let Some(&v) = self.reg_cache.get(&p) {
+            return Ok(v);
         }
-        Ok(w)
+        let v = e(self.b.load(ty, None, p, None, []))?;
+        self.reg_cache.insert(p, v);
+        self.known_ty.insert(v, ty);
+        Ok(v)
     }
 
-    fn store_reg(&mut self, scalar: bool, idx: u32, v: Word) -> R<()> {
-        let key = (scalar, if scalar { idx % 128 } else { idx & 255 });
-        let p = self.reg_ptr(scalar, key.1)?;
+    /// Stores a register variable (the block's later reads take `v`).
+    fn store_reg(&mut self, p: Word, v: Word) -> R<()> {
         self.b.store(p, v, None, []).map_err(|x| format!("{x:?}"))?;
-        if self.reg_cache_on() {
-            self.reg_vals.insert(key, v);
+        if self.cached {
+            self.sync_cache();
+            self.reg_cache.insert(p, v);
         }
         Ok(())
     }
 
+    /// `v` cast to type `ty`: once per block, and a cast back is the value
+    /// that was cast.
+    fn cast(&mut self, ty: Word, v: Word) -> R<Word> {
+        if !self.cached {
+            return e(self.b.bitcast(ty, None, v));
+        }
+        self.sync_cache();
+        if self.known_ty.get(&v) == Some(&ty) {
+            return Ok(v);
+        }
+        if let Some(&r) = self.cast_cache.get(&(v, ty)) {
+            return Ok(r);
+        }
+        let r = e(self.b.bitcast(ty, None, v))?;
+        self.cast_cache.insert((v, ty), r);
+        if let Some(&from) = self.known_ty.get(&v) {
+            self.cast_cache.insert((r, from), v);
+        }
+        self.known_ty.insert(r, ty);
+        Ok(r)
+    }
+
+    /// Every lane stays active: no instruction writes EXEC and no stage
+    /// input sets it (tessellation's LS and HS do), so EXEC keeps its
+    /// initial 1.
+    fn all_active(&self) -> bool {
+        self.cached && !self.exec_written && self.spec.tess.role == TessRole::None
+    }
+
     /// Raw 32-bit value of a scalar register slot (0..127).
     pub fn sreg(&mut self, idx: u32) -> R<Word> {
-        self.load_reg(true, idx)
+        let p = self.sgpr[(idx & 127) as usize];
+        self.load_reg(p, self.t.u32)
     }
     pub fn set_sreg(&mut self, idx: u32, v: Word) -> R<()> {
         if idx >= 128 {
@@ -702,17 +739,23 @@ impl<'a> T<'a> {
             self.ballot_valid.remove(&idx);
             self.ballot_valid.remove(&idx.wrapping_sub(1));
         }
-        self.store_reg(true, idx, v)
+        let p = self.sgpr[idx as usize];
+        self.store_reg(p, v)
     }
     pub fn vreg(&mut self, idx: u32) -> R<Word> {
-        self.load_reg(false, idx)
+        let p = self.vgpr[(idx & 255) as usize];
+        self.load_reg(p, self.t.u32)
     }
     /// Unconditional VGPR write (used for initialization).
     pub fn set_vreg_raw(&mut self, idx: u32, v: Word) -> R<()> {
-        self.store_reg(false, idx, v)
+        let p = self.vgpr[(idx & 255) as usize];
+        self.store_reg(p, v)
     }
     /// VGPR write predicated on this lane being active.
     pub fn set_vreg(&mut self, idx: u32, v: Word) -> R<()> {
+        if self.all_active() {
+            return self.set_vreg_raw(idx, v);
+        }
         let act = self.active()?;
         let old = self.vreg(idx)?;
         let nv = e(self.b.select(self.t.u32, None, act, v, old))?;
@@ -723,6 +766,9 @@ impl<'a> T<'a> {
     /// (thousands of recomputations made the largest shaders take ~35 s to
     /// compile).
     pub fn active(&mut self) -> R<Word> {
+        if self.all_active() {
+            return Ok(self.bool_c(true));
+        }
         let blk = self.b.selected_block();
         if let (Some((cb, w)), Some(b)) = (self.active_cache, blk) {
             if cb == b {
@@ -737,11 +783,46 @@ impl<'a> T<'a> {
         self.active_cache = blk.map(|b| (b, w));
         Ok(w)
     }
+    /// OpControlBarrier at workgroup scope ordering workgroup memory (LDS,
+    /// wave scratch) and, when the LDS lives in a storage buffer
+    /// (`lds_base`), that buffer too.
+    pub fn workgroup_barrier(&mut self) -> R<()> {
+        let wg = self.u(spirv::Scope::Workgroup as u32);
+        let mut mem = spirv::MemorySemantics::WORKGROUP_MEMORY;
+        if self.lds_base.is_some() {
+            mem |= spirv::MemorySemantics::UNIFORM_MEMORY;
+        }
+        let sem = self.u((spirv::MemorySemantics::ACQUIRE_RELEASE | mem).bits());
+        self.b.control_barrier(wg, wg, sem).map_err(|x| format!("{x:?}"))?;
+        self.lds_since = [false; 3];
+        self.lds_phase = 0;
+        Ok(())
+    }
+
+    /// Lockstep LDS (`T::lockstep`): before an LDS access that reads and/or
+    /// writes, a workgroup barrier when accesses of the other kind happened
+    /// since the last one -- at depth 0 (uniform control flow); deeper
+    /// hazards are counted.
+    pub fn lds_access(&mut self, read: bool, write: bool) -> R<()> {
+        if !self.lockstep || self.lds.is_none() || self.lds_base.is_some() {
+            return Ok(());
+        }
+        let hazard = (read && self.lds_phase & 2 != 0) || (write && self.lds_phase & 1 != 0);
+        if hazard {
+            if self.cf_depth == 0 || self.wave_sync {
+                self.workgroup_barrier()?;
+            } else {
+                self.lds_hazards_nested += 1;
+            }
+        }
+        self.lds_phase |= read as u8 | ((write as u8) << 1);
+        Ok(())
+    }
     pub fn get_scc(&mut self) -> R<Word> {
-        e(self.b.load(self.t.bool_, None, self.scc, None, []))
+        self.load_reg(self.scc, self.t.bool_)
     }
     pub fn set_scc(&mut self, v: Word) -> R<()> {
-        self.b.store(self.scc, v, None, []).map_err(|x| format!("{x:?}"))
+        self.store_reg(self.scc, v)
     }
 
     /// 32-bit value of an operand (SGPR, VGPR, inline constant, literal, special).
@@ -794,36 +875,15 @@ impl<'a> T<'a> {
     /// f32 view of the u32 value `v` (made once per block with
     /// `Spec::reg_cache`).
     pub fn to_f(&mut self, v: Word) -> R<Word> {
-        let cache = self.reg_cache_on();
-        if cache {
-            if let Some(&f) = self.f_of.get(&v) {
-                return Ok(f);
-            }
-        }
-        let f = e(self.b.bitcast(self.t.f32, None, v))?;
-        if cache {
-            // (Not the reverse, u_of[f] = v: callers pass i32 values too.)
-            self.f_of.insert(v, f);
-        }
-        Ok(f)
+        self.cast(self.t.f32, v)
     }
     /// u32 bits of the 32-bit value `v` (f32 or i32; made once per block
     /// with `Spec::reg_cache`).
     pub fn to_u(&mut self, v: Word) -> R<Word> {
-        let cache = self.reg_cache_on();
-        if cache {
-            if let Some(&u) = self.u_of.get(&v) {
-                return Ok(u);
-            }
-        }
-        let u = e(self.b.bitcast(self.t.u32, None, v))?;
-        if cache {
-            self.u_of.insert(v, u);
-        }
-        Ok(u)
+        self.cast(self.t.u32, v)
     }
     pub fn to_i(&mut self, v: Word) -> R<Word> {
-        e(self.b.bitcast(self.t.i32, None, v))
+        self.cast(self.t.i32, v)
     }
     pub fn glsl1(&mut self, ty: Word, op: spirv::GlslStd450Op, a: Word) -> R<Word> {
         e(self.b.ext_inst(ty, None, self.glsl, op as u32, [Operand::IdRef(a)]))
@@ -905,37 +965,6 @@ impl<'a> T<'a> {
         self.global_var(pt, StorageClass::StorageBuffer)
     }
 
-    /// This invocation's index in its subgroup (for cross-lane operations).
-    /// A workgroup barrier ordering workgroup memory (LDS, wave scratch).
-    pub fn wg_barrier(&mut self) -> R<()> {
-        let wg = self.u(spirv::Scope::Workgroup as u32);
-        let sem = self.u((spirv::MemorySemantics::ACQUIRE_RELEASE | spirv::MemorySemantics::WORKGROUP_MEMORY).bits());
-        self.b.control_barrier(wg, wg, sem).map_err(|x| format!("{x:?}"))?;
-        self.lds_since = [false; 3];
-        self.lds_phase = 0;
-        Ok(())
-    }
-
-    /// Lockstep LDS (`T::lockstep`): before an LDS access that reads and/or
-    /// writes, a workgroup barrier when accesses of the other kind happened
-    /// since the last one -- at depth 0 (uniform control flow); deeper
-    /// hazards are counted.
-    pub fn lds_access(&mut self, read: bool, write: bool) -> R<()> {
-        if !self.lockstep || self.lds.is_none() || self.lds_base.is_some() {
-            return Ok(());
-        }
-        let hazard = (read && self.lds_phase & 2 != 0) || (write && self.lds_phase & 1 != 0);
-        if hazard {
-            if self.cf_depth == 0 {
-                self.wg_barrier()?;
-            } else {
-                self.lds_hazards_nested += 1;
-            }
-        }
-        self.lds_phase |= read as u8 | ((write as u8) << 1);
-        Ok(())
-    }
-
     fn scratch_ptr(&mut self, i: Word) -> R<Word> {
         let var = self.wave_scratch.ok_or("wave scratch missing")?;
         let p = self.b.type_pointer(None, StorageClass::Workgroup, self.t.u32);
@@ -1015,7 +1044,7 @@ impl<'a> T<'a> {
             let p = self.scratch_ptr(k)?;
             self.b.store(p, init, None, []).map_err(|x| format!("{x:?}"))?;
         }
-        self.wg_barrier()
+        self.workgroup_barrier()
     }
 
     /// Wave mode: the wave's mask of `c` (bit = lane, the invocation's index
@@ -1035,7 +1064,7 @@ impl<'a> T<'a> {
         let relaxed = self.u(0);
         e(self.b.atomic_or(u, None, lo, scope, relaxed, bl))?;
         e(self.b.atomic_or(u, None, hi, scope, relaxed, bh))?;
-        self.wg_barrier()?;
+        self.workgroup_barrier()?;
         let l = e(self.b.load(u, None, lo, None, []))?;
         let h = e(self.b.load(u, None, hi, None, []))?;
         Ok((l, h))
@@ -1051,7 +1080,7 @@ impl<'a> T<'a> {
         let scope = self.u(spirv::Scope::Workgroup as u32);
         let relaxed = self.u(0);
         e(self.b.atomic_or(u, None, flag, scope, relaxed, v))?;
-        self.wg_barrier()?;
+        self.workgroup_barrier()?;
         let r = e(self.b.load(u, None, flag, None, []))?;
         e(self.b.i_not_equal(self.t.bool_, None, r, zero))
     }
@@ -1064,7 +1093,7 @@ impl<'a> T<'a> {
         let i = e(self.b.i_add(u, None, base, idx))?;
         let mine = self.scratch_ptr(i)?;
         self.b.store(mine, v, None, []).map_err(|x| format!("{x:?}"))?;
-        self.wg_barrier()?;
+        self.workgroup_barrier()?;
         let k63 = self.u(63);
         let l = e(self.b.bitwise_and(u, None, lane, k63))?;
         let l = e(self.b.i_add(u, None, base, l))?;
@@ -1087,7 +1116,7 @@ impl<'a> T<'a> {
         let scope = self.u(spirv::Scope::Workgroup as u32);
         let relaxed = self.u(0);
         e(self.b.atomic_u_min(u, None, first, scope, relaxed, cand))?;
-        self.wg_barrier()?;
+        self.workgroup_barrier()?;
         let f = e(self.b.load(u, None, first, None, []))?;
         let none = e(self.b.i_equal(self.t.bool_, None, f, k64))?;
         let zero = self.u(0);
@@ -1110,12 +1139,13 @@ impl<'a> T<'a> {
             _ => r || w,
         };
         if conflict {
-            self.wg_barrier()?;
+            self.workgroup_barrier()?;
         }
         self.lds_since[kind.min(2)] = true;
         Ok(())
     }
 
+    /// This invocation's index in its subgroup (for cross-lane operations).
     pub fn subgroup_lane(&mut self) -> R<Word> {
         self.b.capability(Capability::GroupNonUniform);
         let var = match self.sg_lane_var {
@@ -1412,6 +1442,23 @@ pub fn plan_survey(code: &[Inst]) -> Result<String, String> {
 /// left (a safety net: a branch decided wrongly for the whole workgroup must
 /// not loop until the device is lost; legitimate loops run far fewer).
 pub const LOOP_CAP: u32 = 1 << 20;
+/// Whether `ins` may write EXEC (conservatively: any scalar destination
+/// field naming exec_lo/exec_hi counts, also where the encoding has none).
+pub fn may_write_exec(ins: &Inst) -> bool {
+    let exec_dst = |r: u16| r == crate::OP_EXEC_LO || r == crate::OP_EXEC_LO + 1;
+    match ins.enc {
+        // (SOP1 36..=43: s_*_saveexec_b64.)
+        Enc::Sop1 => (36..=43).contains(&ins.op) || exec_dst(ins.sdst()),
+        Enc::Sop2 | Enc::Sopk | Enc::Smrd => exec_dst(ins.sdst()),
+        // v_cmpx_* (odd high nibble).
+        Enc::Vopc => (ins.op >> 4) & 1 == 1,
+        // VOPC in VOP3 form, VOP3b carry-outs, v_readlane into exec.
+        Enc::Vop3 => (ins.op < 0x100 && (ins.op >> 4) & 1 == 1) || exec_dst(ins.sdst()) || exec_dst(ins.vdst()),
+        // v_readfirstlane / v_readlane name an SGPR destination.
+        Enc::Vop1 | Enc::Vop2 => exec_dst(ins.vdst()),
+        _ => false,
+    }
+}
 
 pub fn translate(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
     let (out, want) = translate_as(code, plan, spec, false)?;
@@ -1443,6 +1490,11 @@ fn translate_as(code: &[Inst], plan: &Plan, spec: &Spec, force_wave: bool) -> R<
     let mut b = Builder::new();
     b.set_version(1, 3);
     b.capability(Capability::Shader);
+    // SOTC_SPIRV_NONCE=<text> (measurements): every module differs from the
+    // driver's cached ones, so pipelines compile afresh.
+    if let Ok(n) = std::env::var("SOTC_SPIRV_NONCE") {
+        b.source_extension(format!("sotc-nonce-{n}"));
+    }
     b.capability(Capability::ImageQuery);
     b.capability(Capability::StorageImageWriteWithoutFormat);
     b.capability(Capability::StorageImageReadWithoutFormat);
@@ -1505,10 +1557,8 @@ fn translate_as(code: &[Inst], plan: &Plan, spec: &Spec, force_wave: bool) -> R<
         glsl,
         spec,
         plan,
-        sgpr: 0,
-        vgpr: 0,
-        sregs: Vec::new(),
-        vregs: Vec::new(),
+        sgpr: Vec::new(),
+        vgpr: Vec::new(),
         scc: 0,
         consts: HashMap::default(),
         interface: Vec::new(),
@@ -1556,16 +1606,16 @@ fn translate_as(code: &[Inst], plan: &Plan, spec: &Spec, force_wave: bool) -> R<
         gds: None,
         dirty: None,
         dirty_res: HashMap::default(),
-        dirty_last: HashMap::default(),
-        dirty_win: HashMap::default(),
+        dirty_pend: HashMap::default(),
         lane_id: None,
         sg_lane_var: None,
         lane_slots: HashMap::default(),
         active_cache: None,
-        reg_block: None,
-        reg_vals: HashMap::default(),
-        f_of: HashMap::default(),
-        u_of: HashMap::default(),
+        reg_cache: HashMap::default(),
+        cast_cache: HashMap::default(),
+        known_ty: HashMap::default(),
+        cache_blk: None,
+        cached: spec.reg_cache,
         buf_bias: HashMap::default(),
         warnings: Vec::new(),
         params: 0,
@@ -1579,6 +1629,10 @@ fn translate_as(code: &[Inst], plan: &Plan, spec: &Spec, force_wave: bool) -> R<
         pc_var: 0,
         exit_block: None,
         kill_used: false,
+        exec_written: code.iter().any(may_write_exec),
+        // (another port's wave-synchronous translation is not used here: our wave
+        // mode covers those programs.)
+        wave_sync: false,
         sb_struct: None,
         dbg_vars: Vec::new(),
     };
@@ -1679,54 +1733,24 @@ fn translate_as(code: &[Inst], plan: &Plan, spec: &Spec, force_wave: bool) -> R<
     if let Some(Err(why)) = &cf_plan {
         tr.warn(format!("control flow kept as a dispatcher loop: {why}"));
     }
-    let reg_vars = spec.reg_vars || (spec.structured && control_flow != ControlFlow::Dispatcher);
     tr.lockstep = spec.lds_lockstep && spec.stage == Stage::Compute && spec.tess.role == TessRole::None && !tr.wave && control_flow != ControlFlow::Dispatcher;
     // Function.
     let fn_ty = tr.b.type_function(void, []);
     let func = e(tr.b.begin_function(void, None, spirv::FunctionControl::NONE, fn_ty))?;
     e(tr.b.begin_block(None))?;
-    if reg_vars {
-        for _ in 0..128 {
-            let v = tr.b.variable(tr.t.fn_u32, None, StorageClass::Function, None);
-            tr.sregs.push(v);
-        }
-        for _ in 0..256 {
-            let v = tr.b.variable(tr.t.fn_u32, None, StorageClass::Function, None);
-            tr.vregs.push(v);
-        }
-    } else {
-        let arr_s = {
-            let n = tr.u(128);
-            tr.b.type_array(tr.t.u32, n)
-        };
-        let arr_v = {
-            let n = tr.u(256);
-            tr.b.type_array(tr.t.u32, n)
-        };
-        let p_arr_s = tr.b.type_pointer(None, StorageClass::Function, arr_s);
-        let p_arr_v = tr.b.type_pointer(None, StorageClass::Function, arr_v);
-        tr.sgpr = tr.b.variable(p_arr_s, None, StorageClass::Function, None);
-        tr.vgpr = tr.b.variable(p_arr_v, None, StorageClass::Function, None);
+    for _ in 0..128 {
+        let v = tr.b.variable(tr.t.fn_u32, None, StorageClass::Function, None);
+        tr.sgpr.push(v);
+    }
+    for _ in 0..256 {
+        let v = tr.b.variable(tr.t.fn_u32, None, StorageClass::Function, None);
+        tr.vgpr.push(v);
     }
     tr.scc = tr.b.variable(tr.t.fn_bool, None, StorageClass::Function, None);
     tr.pc_var = tr.b.variable(tr.t.fn_u32, None, StorageClass::Function, None);
     let lds_i = tr.b.variable(tr.t.fn_u32, None, StorageClass::Function, None);
     // (Function variables belong in the first block: rspirv places them in
     // the current one, and `zero_lds` below opens new blocks.)
-    if spec.dirty_mode == 1 || spec.dirty_mode == 2 {
-        let (none, zero, ty) = (tr.u(u32::MAX), tr.u(0), tr.t.fn_u32);
-        let var = |b: &mut Builder, init: Word| b.variable(ty, None, StorageClass::Function, Some(init));
-        for (i, r) in plan.resources.iter().enumerate() {
-            if r.kind == ResKind::Buffer && r.written {
-                let v = var(&mut tr.b, none);
-                tr.dirty_last.insert(i, v);
-                if spec.dirty_mode == 2 {
-                    let w = mem::DirtyWin { lo: var(&mut tr.b, none), hi: var(&mut tr.b, zero) };
-                    tr.dirty_win.insert(i, w);
-                }
-            }
-        }
-    }
     if tr.wave {
         tr.wave_seq = Some(tr.b.variable(tr.t.fn_u32, None, StorageClass::Function, None));
         tr.wave_lane_seq = Some(tr.b.variable(tr.t.fn_u32, None, StorageClass::Function, None));
@@ -1780,11 +1804,29 @@ fn translate_as(code: &[Inst], plan: &Plan, spec: &Spec, force_wave: bool) -> R<
             tr.b.store(v, nan, None, []).map_err(|x| format!("{x:?}"))?;
         }
     }
+    // Page marks of written buffers pending in this invocation (word, bits).
+    if tr.dirty.is_some() && spec.page_marks == 1 && PROBE_MARKS.with(|s| s.get()) == 0 {
+        for (i, r) in plan.resources.iter().enumerate() {
+            if r.kind == ResKind::Buffer && r.written {
+                let w = tr.b.variable(tr.t.fn_u32, None, StorageClass::Function, None);
+                let b = tr.b.variable(tr.t.fn_u32, None, StorageClass::Function, None);
+                tr.dirty_pend.insert(i, (w, b));
+            }
+        }
+    }
     // Initial state.
     let f = tr.bool_c(false);
     tr.set_scc(f)?;
     let one = tr.u(1);
     let zero = tr.u(0);
+    let pend: Vec<(Word, Word)> = tr.dirty_pend.values().copied().collect();
+    if !pend.is_empty() {
+        let none = tr.u(u32::MAX);
+        for (w, b) in pend {
+            tr.b.store(w, none, None, []).map_err(|x| format!("{x:?}"))?;
+            tr.b.store(b, zero, None, []).map_err(|x| format!("{x:?}"))?;
+        }
+    }
     tr.set_sreg(crate::OP_EXEC_LO as u32, one)?;
     tr.set_sreg(crate::OP_EXEC_HI as u32, zero)?;
     tr.set_sreg(crate::OP_VCC_LO as u32, zero)?;
@@ -1989,6 +2031,7 @@ fn translate_as(code: &[Inst], plan: &Plan, spec: &Spec, force_wave: bool) -> R<
         warnings: tr.warnings,
         control_flow,
         wave: tr.wave,
+        wave64: tr.lds_hazards_nested > 0 && !tr.wave,
     };
     Ok((out, WaveWant { wanted: wave_wanted, cross_lane_reads: tr.cross_lane_reads }))
 }
@@ -2085,6 +2128,7 @@ fn zero_lds(tr: &mut T, var: Word) -> R<()> {
     tr.b.control_barrier(wg, wg, sem).map_err(|x| format!("{x:?}"))?;
     Ok(())
 }
+
 
 fn emit_dispatch_loop(tr: &mut T, code: &[Inst], starts: &BTreeSet<u32>) -> R<()> {
     let first = code[0].pc;
@@ -2222,8 +2266,8 @@ fn branch_condition(tr: &mut T, op: u16) -> R<Option<Word>> {
     })
 }
 
-/// Before each return of the program: the pages its stores wrote
-/// (`Spec::dirty_mode` 2), then compute captures.
+/// Before each return of the program: the page marks still pending
+/// (`Spec::page_marks` 1), then compute captures.
 fn program_end(tr: &mut T) -> R<()> {
     mem::flush_dirty(tr)?;
     store_cs_captures(tr)
@@ -2345,14 +2389,13 @@ mod tests {
             binding_base: 0,
             debug_capture: Vec::new(),
             debug_invert: Vec::new(),
-            reg_vars: true,
             wave_mbcnt: true,
             structured: true,
             lds_lockstep: true,
-            dirty_mode: 1,
             salt: 0,
             wave_loops: false,
             reg_cache: true,
+            page_marks: 1,
         }
     }
 
@@ -2388,7 +2431,7 @@ mod tests {
         // s_cbranch_scc1 over an s_nop; s_endpgm
         let code = crate::decode_program(&[0xBF85_0001, 0xBF80_0000, 0xBF81_0000]).unwrap();
         let plan = crate::analysis::analyze(&code, 0, 0);
-        let spec = Spec { stage: Stage::Compute, cs_local_size: [64, 1, 1], reg_vars: false, ..vertex_spec(0) };
+        let spec = Spec { stage: Stage::Compute, cs_local_size: [64, 1, 1], ..vertex_spec(0) };
         let ops = |out: &Output| -> Vec<spirv::Op> {
             let m = rspirv::dr::load_words(&out.spirv).unwrap();
             m.functions.iter().flat_map(|f| f.blocks.iter()).flat_map(|b| b.instructions.iter()).map(|i| i.class.opcode).collect()
@@ -2409,7 +2452,7 @@ mod tests {
         // ds_write_b32 v1, v2 }; s_endpgm -- 256 lanes (no wave mode), LDS.
         let code = crate::decode_program(&[0xD834_0000, 0x0000_0001, 0xBF85_0004, 0xD8D8_0000, 0x0200_0001, 0xD834_0000, 0x0000_0201, 0xBF81_0000]).unwrap();
         let plan = crate::analysis::analyze(&code, 0, 0);
-        let spec = |lds_lockstep: bool| Spec { stage: Stage::Compute, cs_local_size: [256, 1, 1], cs_rsrc2: 1 << 15, reg_vars: false, lds_lockstep, ..vertex_spec(0) };
+        let spec = |lds_lockstep: bool| Spec { stage: Stage::Compute, cs_local_size: [256, 1, 1], cs_rsrc2: 1 << 15, lds_lockstep, ..vertex_spec(0) };
         let run = |s: &Spec| {
             let out = translate(&code, &plan, s).unwrap();
             let m = rspirv::dr::load_words(&out.spirv).unwrap();
@@ -2504,7 +2547,7 @@ mod tests {
         // into lane indices).
         let code = crate::decode_program(&[0x7E0A_0287, 0xD8D4_041F, 0x0600_0005, 0xBF81_0000]).unwrap();
         let plan = crate::analysis::analyze(&code, 0, 0);
-        let spec = Spec { stage: Stage::Compute, cs_local_size: [32, 1, 1], subgroup_size: 32, reg_vars: false, ..vertex_spec(0) };
+        let spec = Spec { stage: Stage::Compute, cs_local_size: [32, 1, 1], subgroup_size: 32, ..vertex_spec(0) };
         let out = translate(&code, &plan, &spec).unwrap();
         let m = rspirv::dr::load_words(&out.spirv).unwrap();
         let seven: Vec<Word> = m.types_global_values.iter().filter(|i| i.class.opcode == spirv::Op::Constant && i.operands.first() == Some(&Operand::LiteralBit32(7))).filter_map(|i| i.result_id).collect();
@@ -2513,16 +2556,17 @@ mod tests {
             Some(Operand::IdRef(w)) => Some(*w),
             _ => None,
         };
-        // v5's register variable: where the v_mov's result (a select of 7
+        // v5's register variable: where the v_mov's result (7 itself -- no
+        // instruction writes EXEC, every lane is active -- or a select of 7
         // for the active lanes) is stored.
-        let movs: Vec<Word> = insts.iter().filter(|i| i.class.opcode == spirv::Op::Select && i.operands[1..].iter().any(|o| matches!(o, Operand::IdRef(w) if seven.contains(w)))).filter_map(|i| i.result_id).collect();
+        let movs: Vec<Word> = insts.iter().filter(|i| i.class.opcode == spirv::Op::Select && i.operands[1..].iter().any(|o| matches!(o, Operand::IdRef(w) if seven.contains(w)))).filter_map(|i| i.result_id).chain(seven.iter().copied()).collect();
         let v5: Vec<Word> = insts.iter().filter(|i| i.class.opcode == spirv::Op::Store && id(i.operands.get(1)).is_some_and(|w| movs.contains(&w))).filter_map(|i| id(i.operands.first())).collect();
         let loads_of_v5: Vec<Word> = insts.iter().filter(|i| i.class.opcode == spirv::Op::Load && id(i.operands.first()).is_some_and(|p| v5.contains(&p))).filter_map(|i| i.result_id).collect();
         let shuffled: Vec<Word> = insts.iter().filter(|i| i.class.opcode == spirv::Op::GroupNonUniformShuffle).filter_map(|i| id(i.operands.get(1))).collect();
         assert_eq!(shuffled.len(), 1, "{shuffled:?}");
         // (A load of v5's variable, or -- `Spec::reg_cache` -- the value the
         // v_mov stored there, forwarded within the block.)
-        assert!(!v5.is_empty() && (loads_of_v5.contains(&shuffled[0]) || movs.contains(&shuffled[0])), "shuffled {shuffled:?}, v5 {v5:?}, its loads {loads_of_v5:?}");
+        assert!(loads_of_v5.contains(&shuffled[0]) || movs.contains(&shuffled[0]), "shuffled {shuffled:?}, v5 {v5:?}, its loads {loads_of_v5:?}, sevens {movs:?}");
     }
 
     #[test]
@@ -2563,32 +2607,24 @@ mod tests {
     }
 
     #[test]
-    fn deferred_dirty_marking_leaves_the_stores_alone() {
-        // buffer_store_dword v0, v1, s[0:3], 0 offen (three times); s_endpgm
+    fn killed_fragments_flush_their_page_marks() {
+        // buffer_store_dword v0, v1, s[0:3], 0 offen (three times);
+        // v_cmpx_gt_u32 vcc, v0, v1 (lanes may die); exp mrt0 v0, v0, v0,
+        // v0 done vm; s_endpgm
         let store = [0xE070_1000, 0x8000_0001];
-        let words: Vec<u32> = store.iter().cycle().take(6).copied().chain([0xBF81_0000]).collect();
+        let words: Vec<u32> = store.iter().cycle().take(6).copied().chain([0x7DA8_0300, 0xF800_180F, 0, 0xBF81_0000]).collect();
         let code = crate::decode_program(&words).unwrap();
-        let spec = |stage: Stage, dirty_mode: u8| Spec { stage, user_sgprs: 4, cs_local_size: [64, 1, 1], resources: vec![ResSpec::Buffer { dfmt: 4, nfmt: 4, dst_sel: 0 }], buffer_strides: vec![4], dirty_mode, ..vertex_spec(0) };
-        let count = |code: &[Inst], s: &Spec, op: spirv::Op| -> usize {
-            let plan = crate::analysis::analyze(code, 4, 0);
-            let out = translate(code, &plan, s).unwrap();
-            let m = rspirv::dr::load_words(&out.spirv).unwrap();
-            m.functions.iter().flat_map(|f| f.blocks.iter()).flat_map(|b| b.instructions.iter()).filter(|i| i.class.opcode == op).count()
-        };
-        // Mode 1: a page mark per store (a dword: one page), each in a
-        // branch of its own.
-        assert_eq!(count(&code, &spec(Stage::Compute, 1), spirv::Op::AtomicOr), 3);
-        // Mode 2: none at the stores; at the end a loop over the range's
-        // bitmap dwords.
-        assert_eq!(count(&code, &spec(Stage::Compute, 2), spirv::Op::AtomicOr), 1);
-        assert_eq!(count(&code, &spec(Stage::Compute, 2), spirv::Op::LoopMerge), 1);
-        // A pixel shader killing fragments at its export: marked before the
-        // kill too (exp mrt0 v0, v0, v0, v0 done vm after the stores).
-        let ps_words: Vec<u32> = words[..6].iter().copied().chain([0xF800_180F, 0, 0xBF81_0000]).collect();
-        let ps = crate::decode_program(&ps_words).unwrap();
-        assert_eq!(ps[3].name(), "exp");
-        assert_eq!(count(&ps, &spec(Stage::Fragment, 2), spirv::Op::AtomicOr), 2);
-        assert_eq!(count(&ps, &spec(Stage::Fragment, 2), spirv::Op::Kill), 1);
+        assert_eq!(code[4].name(), "exp");
+        let spec = Spec { stage: Stage::Fragment, user_sgprs: 4, resources: vec![ResSpec::Buffer { dfmt: 4, nfmt: 4, dst_sel: 0 }], buffer_strides: vec![4], page_marks: 1, ..vertex_spec(0) };
+        let plan = crate::analysis::analyze(&code, 4, 0);
+        let out = translate(&code, &plan, &spec).unwrap();
+        let m = rspirv::dr::load_words(&out.spirv).unwrap();
+        let ops: Vec<spirv::Op> = m.functions.iter().flat_map(|f| &f.blocks).flat_map(|b| &b.instructions).map(|i| i.class.opcode).collect();
+        // The pending marks go into the bitmap (the flush's subgroup vote)
+        // before a fragment is killed: its stores happened.
+        let kill = ops.iter().position(|&o| o == spirv::Op::Kill).expect("kill");
+        assert!(ops[..kill].contains(&spirv::Op::GroupNonUniformAllEqual));
+        assert_eq!(ops.iter().filter(|&&o| o == spirv::Op::Kill).count(), 1);
     }
 
     #[test]
@@ -2607,5 +2643,107 @@ mod tests {
         assert_eq!(block_ranges(&code, &starts), [0..3, 3..4, 4..5]);
         let plan = crate::analysis::analyze(&code, 0, 0);
         translate(&code, &plan, &vertex_spec(0)).unwrap();
+    }
+
+    #[test]
+    fn valid_mask_export_kills_only_after_exec_writes() {
+        let kills = |words: &[u32]| -> usize {
+            let code = crate::decode_program(words).unwrap();
+            let plan = crate::analysis::analyze(&code, 0, 0);
+            let spec = Spec { stage: Stage::Fragment, ..vertex_spec(0) };
+            let out = translate(&code, &plan, &spec).unwrap();
+            let m = rspirv::dr::load_words(&out.spirv).unwrap();
+            m.functions.iter().flat_map(|f| &f.blocks).flat_map(|b| &b.instructions).filter(|i| i.class.opcode == spirv::Op::Kill).count()
+        };
+        // another port's depth-only ps 0x1130fedf00: s_mov_b32 vcc_hi, 3;
+        // exp null done vm; s_endpgm. Every lane stays active.
+        assert_eq!(kills(&[0xBEEB_0383, 0xF800_1890, 0, 0xBF81_0000]), 0);
+        // v_cmpx_gt_u32 vcc, v0, v1 first (an alpha test): lanes may die.
+        assert_eq!(kills(&[0x7DA8_0300, 0xF800_1890, 0, 0xBF81_0000]), 1);
+    }
+
+    #[test]
+    fn page_marks_are_flushed_once_at_the_end() {
+        // buffer_store_dword v0, v1, s[0:3], 0 offen; buffer_store_dwordx2
+        // v[2:3], v1, s[0:3], 0 offen; s_endpgm
+        let code = crate::decode_program(&[0xE070_1000, 0x8000_0001, 0xE074_1000, 0x8000_0201, 0xBF81_0000]).unwrap();
+        let plan = crate::analysis::analyze(&code, 4, 0);
+        assert!(plan.resources.iter().any(|r| r.kind == ResKind::Buffer && r.written));
+        let spec = Spec { stage: Stage::Compute, user_sgprs: 4, resources: vec![ResSpec::Buffer { dfmt: 4, nfmt: 4, dst_sel: 0 }], buffer_strides: vec![0], ..vertex_spec(0) };
+        let ops_of = |page_marks: u8| -> Vec<spirv::Op> {
+            let out = translate(&code, &plan, &Spec { page_marks, ..spec.clone() }).unwrap();
+            let m = rspirv::dr::load_words(&out.spirv).unwrap();
+            m.functions.iter().flat_map(|f| &f.blocks).flat_map(|b| &b.instructions).map(|i| i.class.opcode).collect()
+        };
+        let ops = ops_of(1);
+        let count = |ops: &[spirv::Op], op: spirv::Op| ops.iter().filter(|&&o| o == op).count();
+        // Per store an atomic for the word left behind (the dword store's
+        // bytes share a page; the dwordx2's last byte may be in another
+        // word: one more), one subgroup-coalesced atomic at the end.
+        assert_eq!(count(&ops, spirv::Op::GroupNonUniformAllEqual), 1);
+        assert_eq!(count(&ops, spirv::Op::GroupNonUniformElect), 1);
+        assert_eq!(count(&ops, spirv::Op::AtomicOr), 1 + 2 + 1);
+        // The flush comes before the return.
+        let last_atomic = ops.iter().rposition(|&o| o == spirv::Op::AtomicOr).unwrap();
+        assert!(ops[last_atomic..].contains(&spirv::Op::Return));
+        // The per-store marks: a subgroup reduction per page (1 + 2); plain
+        // atomics: one per page, no subgroup operation.
+        let old = ops_of(0);
+        assert_eq!(count(&old, spirv::Op::GroupNonUniformAllEqual), 3);
+        let plain = ops_of(2);
+        assert_eq!(count(&plain, spirv::Op::GroupNonUniformAllEqual), 0);
+        assert_eq!(count(&plain, spirv::Op::AtomicOr), 3);
+        // A word per page (3): a plain store per page (1 + 2), no atomic,
+        // no subgroup operation, nothing pending to flush.
+        let map = ops_of(3);
+        assert_eq!(count(&map, spirv::Op::AtomicOr), 0);
+        assert_eq!(count(&map, spirv::Op::GroupNonUniformAllEqual), 0);
+        PROBE_MARKS.with(|s| s.set(1));
+        let none = ops_of(1);
+        PROBE_MARKS.with(|s| s.set(0));
+        assert_eq!(count(&map, spirv::Op::Store), count(&none, spirv::Op::Store) + 3);
+    }
+
+    #[test]
+    fn typed_buffer_loads_ignore_the_channel_selects() {
+        // tbuffer_load_format_xyz v[0:2], v3, s[0:3], 0 offen dfmt:13 nfmt:7
+        // (the title's embedded tables, read through V#s with selects
+        // X,0,0,0) and buffer_load_format_xyz with the same operands.
+        let (mtbuf, mubuf) = (0xEBEA_1000, 0xE008_1000);
+        let constant_stores = |w0: u32, dst_sel: u16| -> usize {
+            let code = crate::decode_program(&[w0, 0x8000_0003, 0xBF81_0000]).unwrap();
+            let plan = crate::analysis::analyze(&code, 4, 0);
+            let spec = Spec { stage: Stage::Compute, user_sgprs: 4, resources: vec![ResSpec::Buffer { dfmt: 13, nfmt: 7, dst_sel }], buffer_strides: vec![0], ..vertex_spec(0) };
+            let out = translate(&code, &plan, &spec).unwrap();
+            let m = rspirv::dr::load_words(&out.spirv).unwrap();
+            let consts: std::collections::HashSet<Word> = m.types_global_values.iter().filter(|i| i.class.opcode == spirv::Op::Constant).filter_map(|i| i.result_id).collect();
+            m.functions.iter().flat_map(|f| &f.blocks).flat_map(|b| &b.instructions).filter(|i| i.class.opcode == spirv::Op::Store && matches!(i.operands.get(1), Some(Operand::IdRef(id)) if consts.contains(id))).count()
+        };
+        assert_eq!(constant_stores(mtbuf, 0x004), constant_stores(mtbuf, 0xFAC));
+        // Format loads apply them: y and z are zeros.
+        assert_eq!(constant_stores(mubuf, 0x004), constant_stores(mubuf, 0xFAC) + 2);
+    }
+
+    #[test]
+    fn bit_moves_apply_vop3_sign_modifiers() {
+        // VOP3 v_cndmask_b32 v0, v1, -v1, vcc; VOP3 v_mov_b32 v2, |v3|; s_endpgm
+        let vop3 = |op: u32, vdst: u32, abs: u32, src: [u32; 3], neg: u32| [0xD000_0000 | (op << 17) | (abs << 8) | vdst, src[0] | (src[1] << 9) | (src[2] << 18) | (neg << 29)];
+        let mut words = Vec::new();
+        words.extend(vop3(0x100, 0, 0, [257, 257, 106], 0b010));
+        words.extend(vop3(0x181, 2, 0b001, [259, 0, 0], 0));
+        words.push(0xBF81_0000);
+        let code = crate::decode_program(&words).unwrap();
+        let plan = crate::analysis::analyze(&code, 0, 0);
+        let out = translate(&code, &plan, &vertex_spec(0)).unwrap();
+        let m = rspirv::dr::load_words(&out.spirv).unwrap();
+        let consts: HashMap<Word, u32> = m.types_global_values.iter().filter_map(|i| match (i.class.opcode, i.result_id, i.operands.as_slice()) {
+            (spirv::Op::Constant, Some(id), [Operand::LiteralBit32(v)]) => Some((id, *v)),
+            _ => None,
+        }).collect();
+        let uses = |op: spirv::Op, k: u32| {
+            m.functions.iter().flat_map(|f| &f.blocks).flat_map(|b| &b.instructions).any(|i| i.class.opcode == op && i.operands.iter().any(|o| matches!(o, Operand::IdRef(id) if consts.get(id) == Some(&k))))
+        };
+        assert!(uses(spirv::Op::BitwiseXor, 0x8000_0000), "the negation of v_cndmask's src1");
+        assert!(uses(spirv::Op::BitwiseAnd, 0x7FFF_FFFF), "the abs of v_mov's src0");
     }
 }

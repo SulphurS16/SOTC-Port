@@ -49,11 +49,34 @@ unsafe fn deadline_abs(ts: *const i64) -> Option<Instant> {
 // ---------------------------------------------------------------------------
 // Mutex
 
+/// The start of every guest-visible sync object (the guest variable points at
+/// it): laid out like the FreeBSD/PS4 libkernel structure the title's libc was
+/// compiled against, which it reads and writes directly -- e.g. another port's libc.prx
+/// sets `PMUTEX_FLAG_PRIVATE` with `or dword [mutex+0x20], 0x100` right after
+/// scePthreadMutexInit (libc+0x5d81c). None of our own state lives here.
+#[repr(C)]
+pub struct GuestPrefix([u32; 32]);
+
+impl GuestPrefix {
+    const fn zero() -> Self {
+        GuestPrefix([0; 32])
+    }
+    /// `struct pthread_mutex`: `m_lock` (struct umutex, 0x20 bytes), then
+    /// `m_flags` (+0x20) whose low byte is the mutex type.
+    const fn mutex(kind: i32) -> Self {
+        let mut p = [0u32; 32];
+        p[8] = (kind as u32) & 0xff;
+        GuestPrefix(p)
+    }
+}
+
 /// Guest mutex: an atomic owner word (lock-free when uncontended), a short
 /// spin before parking (the engine's job workers take one queue lock in
 /// tight loops: parking on every contended acquisition made them spend most
 /// of their time in kernel sleeps and wake-ups), then a condition variable.
+#[repr(C)]
 pub struct GMutex {
+    guest: GuestPrefix,
     magic: u64,
     kind: i32,
     name: String,
@@ -126,6 +149,7 @@ struct MutexAttr {
 impl GMutex {
     fn new(kind: i32, name: &str) -> &'static GMutex {
         let m = Box::leak(Box::new(GMutex {
+            guest: GuestPrefix::mutex(kind),
             magic: MUTEX_MAGIC,
             kind,
             name: name.to_string(),
@@ -166,6 +190,8 @@ impl GMutex {
             // count, or this check sees the release: both are SeqCst).
             self.waiters.fetch_add(1, Ordering::SeqCst);
             let mut g = self.park.lock();
+            let parked = Instant::now();
+            let mut reported = false;
             while self.owner.load(Ordering::SeqCst) != 0 {
                 match deadline {
                     Some(d) => {
@@ -175,7 +201,27 @@ impl GMutex {
                             return false;
                         }
                     }
-                    None => self.cv.wait(&mut g),
+                    None => {
+                        // Diagnostic: a lock held for seconds names its owner once.
+                        if self.cv.wait_for(&mut g, Duration::from_secs(5)).timed_out() && !reported {
+                            reported = true;
+                            let owner = self.owner.load(Ordering::SeqCst);
+                            let raw = unsafe { std::slice::from_raw_parts(self as *const Self as *const u64, std::mem::size_of::<Self>() / 8) };
+                            crate::warn!(
+                                "mutex '{}' ({:p}, kind {}) still held by thread {} (count {}) after {:.1} s; waiter thread {} at {}; owner at +{:#x}, object {:x?}",
+                                self.name,
+                                self,
+                                self.kind,
+                                if owner == u64::MAX { "host".to_string() } else { owner.to_string() },
+                                self.count.load(Ordering::Relaxed),
+                                parked.elapsed().as_secs_f64(),
+                                me,
+                                crate::loader::describe_addr(crate::tls::hle_return_addr()),
+                                std::ptr::addr_of!(self.owner) as usize - self as *const Self as usize,
+                                raw
+                            );
+                        }
+                    }
                 }
             }
             drop(g);
@@ -323,6 +369,10 @@ unsafe fn mutex_init(slot: *mut u64, attr: *mut u64, name: &str) -> i32 {
     }
     let m = GMutex::new(kind, name);
     unsafe { *slot = m as *const _ as u64 };
+    // Debug: SOTC_WATCH_MUTEX=<slot address> watches that mutex's owner word (with --trace).
+    if std::env::var("SOTC_WATCH_MUTEX").ok().and_then(|v| u64::from_str_radix(v.trim().trim_start_matches("0x"), 16).ok()) == Some(slot as u64) {
+        crate::hle::set_watch_word(std::ptr::addr_of!(m.owner) as u64, name);
+    }
     0
 }
 
@@ -349,7 +399,9 @@ unsafe fn mattr_ref<'a>(slot: *mut u64) -> Option<&'a mut MutexAttr> {
 // ---------------------------------------------------------------------------
 // Condition variable
 
+#[repr(C)]
 pub struct GCond {
+    guest: GuestPrefix,
     magic: u64,
     seq: Mutex<u64>,
     cv: Condvar,
@@ -370,7 +422,7 @@ unsafe fn cond_from(slot: *mut u64) -> Result<&'static GCond, i32> {
     if v > 0x10 {
         return Ok(unsafe { &*(v as *const GCond) });
     }
-    let c: &'static GCond = Box::leak(Box::new(GCond { magic: COND_MAGIC, seq: Mutex::new(0), cv: Condvar::new() }));
+    let c: &'static GCond = Box::leak(Box::new(GCond { guest: GuestPrefix::zero(), magic: COND_MAGIC, seq: Mutex::new(0), cv: Condvar::new() }));
     a.store(c as *const _ as u64, Ordering::Release);
     Ok(c)
 }
@@ -417,7 +469,9 @@ impl GCond {
 // ---------------------------------------------------------------------------
 // Read/write lock
 
+#[repr(C)]
 pub struct GRwLock {
+    guest: GuestPrefix,
     magic: u64,
     state: Mutex<(u32, u64)>, // (readers, writer tid)
     cv: Condvar,
@@ -438,7 +492,7 @@ unsafe fn rw_from(slot: *mut u64) -> Result<&'static GRwLock, i32> {
     if v > 0x10 {
         return Ok(unsafe { &*(v as *const GRwLock) });
     }
-    let c: &'static GRwLock = Box::leak(Box::new(GRwLock { magic: RW_MAGIC, state: Mutex::new((0, 0)), cv: Condvar::new() }));
+    let c: &'static GRwLock = Box::leak(Box::new(GRwLock { guest: GuestPrefix::zero(), magic: RW_MAGIC, state: Mutex::new((0, 0)), cv: Condvar::new() }));
     a.store(c as *const _ as u64, Ordering::Release);
     Ok(c)
 }
@@ -508,12 +562,111 @@ impl GRwLock {
 // ---------------------------------------------------------------------------
 // Semaphore
 
+/// Semaphore: the count and the waiting threads in arrival order. A signal
+/// hands the count to the waiters it satisfies (queue order; a waiter that
+/// needs more than is left is passed over) and wakes only those (`tune
+/// sema_wake`; 0: every waiter wakes and races for the count).
 pub struct GSema {
     magic: u64,
     name: String,
-    count: Mutex<i32>,
+    st: Mutex<SemaState>,
     max: i32,
-    cv: Condvar,
+}
+
+struct SemaState {
+    count: i32,
+    waiters: std::collections::VecDeque<std::sync::Arc<SemaWaiter>>,
+}
+
+struct SemaWaiter {
+    need: i32,
+    /// SW_WAITING, or why the wait ended.
+    state: std::sync::atomic::AtomicU32,
+    thread: std::thread::Thread,
+}
+
+const SW_WAITING: u32 = 0;
+const SW_GRANTED: u32 = 1;
+const SW_CANCELED: u32 = 2;
+const SW_DELETED: u32 = 3;
+
+impl GSema {
+    /// Ends every wait with `why`; returns how many there were.
+    fn end_waits(st: &mut SemaState, why: u32) -> i32 {
+        let n = st.waiters.len() as i32;
+        for w in st.waiters.drain(..) {
+            w.state.store(why, Ordering::Release);
+            w.thread.unpark();
+        }
+        n
+    }
+
+    /// After the count grew: grants the waiters it satisfies, or (`sema_wake
+    /// 0`) wakes them all to race for it.
+    fn hand_out(st: &mut SemaState) {
+        if crate::tune::get(crate::tune::SEMA_WAKE) == 0 {
+            for w in &st.waiters {
+                w.thread.unpark();
+            }
+            return;
+        }
+        let mut i = 0;
+        while i < st.waiters.len() && st.count > 0 {
+            if st.waiters[i].need <= st.count {
+                let w = st.waiters.remove(i).unwrap();
+                st.count -= w.need;
+                w.state.store(SW_GRANTED, Ordering::Release);
+                w.thread.unpark();
+            } else {
+                i += 1;
+            }
+        }
+    }
+
+    fn wait(&self, need: i32, deadline: Option<Instant>) -> i32 {
+        let w = {
+            let mut st = self.st.lock();
+            if st.count >= need {
+                st.count -= need;
+                return 0;
+            }
+            let w = std::sync::Arc::new(SemaWaiter { need, state: std::sync::atomic::AtomicU32::new(SW_WAITING), thread: std::thread::current() });
+            st.waiters.push_back(w.clone());
+            w
+        };
+        loop {
+            match w.state.load(Ordering::Acquire) {
+                SW_WAITING => {}
+                SW_GRANTED => return 0,
+                SW_CANCELED => return ECANCELED,
+                _ => return EACCES,
+            }
+            match deadline {
+                Some(d) => {
+                    let now = Instant::now();
+                    if now >= d {
+                        let mut st = self.st.lock();
+                        if w.state.load(Ordering::Acquire) != SW_WAITING {
+                            continue;
+                        }
+                        st.waiters.retain(|x| !std::sync::Arc::ptr_eq(x, &w));
+                        return ETIMEDOUT;
+                    }
+                    std::thread::park_timeout(d - now);
+                }
+                None => std::thread::park(),
+            }
+            // (Woken to race for the count, `sema_wake 0`, or spuriously.)
+            if w.state.load(Ordering::Acquire) == SW_WAITING {
+                let mut st = self.st.lock();
+                if w.state.load(Ordering::Acquire) == SW_WAITING && st.count >= need {
+                    st.count -= need;
+                    st.waiters.retain(|x| !std::sync::Arc::ptr_eq(x, &w));
+                    return 0;
+                }
+            }
+        }
+    }
 }
 
 unsafe fn sema_from<'a>(h: u64) -> Option<&'a GSema> {
@@ -687,6 +840,8 @@ sysv! {
     }
     fn scePthreadCondSignal(c: *mut u64) -> i32 { match cond_from(c) { Ok(c) => { c.signal(); 0 } Err(e) => sce(e) } }
     fn scePthreadCondBroadcast(c: *mut u64) -> i32 { match cond_from(c) { Ok(c) => { c.broadcast(); 0 } Err(e) => sce(e) } }
+    fn scePthreadRwlockattrInit(attr: *mut u64) -> i32 { if !attr.is_null() { *attr = 1; } 0 }
+    fn scePthreadRwlockattrDestroy(attr: *mut u64) -> i32 { 0 }
     fn scePthreadRwlockInit(rw: *mut u64, attr: *mut u64, name: *const u8) -> i32 {
         if rw.is_null() { return sce(EINVAL); }
         *rw = 0;
@@ -751,55 +906,44 @@ sysv! {
     // Semaphores
     fn sceKernelCreateSema(out: *mut u64, name: *const u8, attr: u32, init: i32, max: i32, opt: u64) -> i32 {
         if out.is_null() || init < 0 || max <= 0 || init > max { return sce(EINVAL); }
-        let s: &'static GSema = Box::leak(Box::new(GSema { magic: SEMA_MAGIC, name: cstr(name).to_string(), count: Mutex::new(init), max, cv: Condvar::new() }));
+        let st = Mutex::new(SemaState { count: init, waiters: std::collections::VecDeque::new() });
+        let s: &'static GSema = Box::leak(Box::new(GSema { magic: SEMA_MAGIC, name: cstr(name).to_string(), st, max }));
         *out = s as *const _ as u64;
         0
     }
-    fn sceKernelDeleteSema(h: u64) -> i32 { match sema_from(h) { Some(s) => { s.cv.notify_all(); 0 } None => sce(ESRCH) } }
+    fn sceKernelDeleteSema(h: u64) -> i32 { match sema_from(h) { Some(s) => { GSema::end_waits(&mut s.st.lock(), SW_DELETED); 0 } None => sce(ESRCH) } }
     fn sceKernelWaitSema(h: u64, need: i32, timeout: *mut u32) -> i32 {
         let Some(s) = sema_from(h) else { return sce(ESRCH) };
         if need < 1 || need > s.max { return sce(EINVAL); }
         let start = Instant::now();
         let deadline = if timeout.is_null() { None } else { Some(deadline_us(*timeout as u64)) };
-        let mut c = s.count.lock();
-        while *c < need {
-            match deadline {
-                Some(d) => {
-                    if s.cv.wait_until(&mut c, d).timed_out() && *c < need {
-                        *timeout = 0;
-                        return sce(ETIMEDOUT);
-                    }
-                }
-                None => s.cv.wait(&mut c),
-            }
-        }
-        *c -= need;
+        let r = s.wait(need, deadline);
         if !timeout.is_null() {
-            let el = start.elapsed().as_micros() as u32;
-            *timeout = (*timeout).saturating_sub(el);
+            *timeout = if r == ETIMEDOUT { 0 } else { (*timeout).saturating_sub(start.elapsed().as_micros() as u32) };
         }
-        0
+        sce_ret(r)
     }
     fn sceKernelPollSema(h: u64, need: i32) -> i32 {
         let Some(s) = sema_from(h) else { return sce(ESRCH) };
-        let mut c = s.count.lock();
-        if *c < need { return sce(EBUSY); }
-        *c -= need;
+        let mut st = s.st.lock();
+        if st.count < need { return sce(EBUSY); }
+        st.count -= need;
         0
     }
     fn sceKernelSignalSema(h: u64, n: i32) -> i32 {
         let Some(s) = sema_from(h) else { return sce(ESRCH) };
-        let mut c = s.count.lock();
-        if *c + n > s.max { return sce(EINVAL); }
-        *c += n;
-        s.cv.notify_all();
+        let mut st = s.st.lock();
+        if n < 0 || st.count + n > s.max { return sce(EINVAL); }
+        st.count += n;
+        GSema::hand_out(&mut st);
         0
     }
     fn sceKernelCancelSema(h: u64, count: i32, waiters: *mut i32) -> i32 {
         let Some(s) = sema_from(h) else { return sce(ESRCH) };
-        if !waiters.is_null() { *waiters = 0; }
-        if count >= 0 { *s.count.lock() = count; }
-        s.cv.notify_all();
+        let mut st = s.st.lock();
+        let n = GSema::end_waits(&mut st, SW_CANCELED);
+        if !waiters.is_null() { *waiters = n; }
+        if count >= 0 { st.count = count.min(s.max); }
         0
     }
 
@@ -898,6 +1042,7 @@ pub fn register(r: &mut Registry) {
         scePthreadMutexLock, scePthreadMutexTrylock, scePthreadMutexTimedlock, scePthreadMutexUnlock,
         scePthreadCondattrInit, scePthreadCondattrDestroy, scePthreadCondInit, scePthreadCondDestroy,
         scePthreadCondWait, scePthreadCondTimedwait, scePthreadCondSignal, scePthreadCondBroadcast,
+        scePthreadRwlockattrInit, scePthreadRwlockattrDestroy,
         scePthreadRwlockInit, scePthreadRwlockDestroy, scePthreadRwlockRdlock, scePthreadRwlockWrlock,
         scePthreadRwlockTryrdlock, scePthreadRwlockTrywrlock, scePthreadRwlockTimedrdlock,
         scePthreadRwlockTimedwrlock, scePthreadRwlockUnlock, sceKernelCreateSema, sceKernelDeleteSema,

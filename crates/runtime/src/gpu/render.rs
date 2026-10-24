@@ -6,11 +6,62 @@ use super::desc::{self, Tsharp};
 use super::tiling;
 use super::resources::{self, Image, ImageKey, Ring, Samplers};
 use super::shaders::{self, Prepared, ResolvedRes, StageRegs};
+use super::rec::REC;
 use super::vk::ctx;
 use ash::vk;
 use gcn::translate::{BindingKind, Stage, TessRole, TessSpec};
 use parking_lot::Mutex;
 use std::collections::HashMap;
+
+/// GPU work just recorded (or about to be) writes memory and is not ordered
+/// before later commands: the next consumer starts with a full barrier.
+/// (`barrier_needed` alone is also set after dispatches, whose own buffer
+/// accesses are tracked instead: see `tune dispatch_hazards`.)
+/// Marks image `$img` (at guest base `$base`) GPU-written; when the flag
+/// changes, texture paths cached for that base are stale (`tex_paths`).
+macro_rules! set_gpu_written {
+    ($s:expr, $img:expr, $base:expr) => {{
+        if !$img.gpu_written {
+            $img.gpu_written = true;
+            bump_base!($s, $base);
+        }
+    }};
+}
+
+/// Images at guest `$base` changed (`ImgState::base_gen`, `$s` the image
+/// state): a generation no state of any base had before.
+macro_rules! bump_base {
+    ($s:expr, $base:expr) => {{
+        $s.gen_seq += 1;
+        let g = $s.gen_seq;
+        $s.base_gen.insert($base, g);
+    }};
+}
+
+/// The generation of guest `$base` (`ImgState::base_gen`, `$s` the image
+/// state).
+macro_rules! base_gen {
+    ($s:expr, $base:expr) => {{
+        let s = &*$s;
+        s.base_gen.get(&$base).copied().unwrap_or(s.gen_floor)
+    }};
+}
+
+/// A full barrier in the context in use, counted in its generation.
+macro_rules! full_barrier {
+    ($s:expr) => {{
+        $s.cx.barrier_gen += 1;
+        global_barrier($s.cx.cmd);
+    }};
+}
+
+macro_rules! unordered {
+    ($s:expr) => {{
+        $s.cx.barrier_needed = true;
+        $s.cx.unordered_gen = $s.cx.barrier_gen;
+        $s.cx.unordered_line = line!();
+    }};
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 struct Attachment {
@@ -37,6 +88,160 @@ struct GfxKey {
     /// Emulated tessellation: VGT_TF_PARAM and the factor clamp
     /// (VGT_HOS_MIN/MAX_TESS_LEVEL bits) of the generated control stage.
     tess: Option<(u32, u32, u32)>,
+    /// Created with `tune push_desc` on (its set layout pushed).
+    push: bool,
+}
+
+impl GfxKey {
+    /// The key as bytes (the pipeline manifest's render state).
+    fn encode(&self) -> Vec<u8> {
+        let mut b = Vec::with_capacity(64);
+        let mut w = gcn::translate::spec_io::Writer(&mut b);
+        w.u64(self.vs);
+        w.bool(self.ps.is_some());
+        w.u64(self.ps.unwrap_or(0));
+        w.bool(self.rect);
+        w.u32(self.gs_params);
+        w.u8(self.colors.len() as u8);
+        for f in &self.colors {
+            w.u32(f.as_raw() as u32);
+        }
+        w.u8(self.blend.len() as u8);
+        for &x in &self.blend {
+            w.u32(x);
+        }
+        w.u8(self.masks.len() as u8);
+        for &x in &self.masks {
+            w.u32(x);
+        }
+        w.u32(self.depth.as_raw() as u32);
+        w.bool(self.stencil);
+        w.u8(self.topology_class);
+        w.u8(self.polygon);
+        w.bool(self.depth_clamp);
+        w.bool(self.tess.is_some());
+        let t = self.tess.unwrap_or((0, 0, 0));
+        w.u32(t.0);
+        w.u32(t.1);
+        w.u32(t.2);
+        w.bool(self.push);
+        b
+    }
+
+    fn decode(b: &[u8]) -> Option<GfxKey> {
+        let mut r = gcn::translate::spec_io::Reader(b);
+        let vs = r.u64()?;
+        let has_ps = r.bool()?;
+        let ps = r.u64()?;
+        let rect = r.bool()?;
+        let gs_params = r.u32()?;
+        let n = r.u8()?;
+        let colors = (0..n).map(|_| r.u32().map(|f| vk::Format::from_raw(f as i32))).collect::<Option<_>>()?;
+        let n = r.u8()?;
+        let blend = (0..n).map(|_| r.u32()).collect::<Option<_>>()?;
+        let n = r.u8()?;
+        let masks = (0..n).map(|_| r.u32()).collect::<Option<_>>()?;
+        let depth = vk::Format::from_raw(r.u32()? as i32);
+        let stencil = r.bool()?;
+        let (topology_class, polygon, depth_clamp) = (r.u8()?, r.u8()?, r.bool()?);
+        let has_tess = r.bool()?;
+        let t = (r.u32()?, r.u32()?, r.u32()?);
+        let push = r.bool()?;
+        r.0.is_empty().then_some(GfxKey { vs, ps: has_ps.then_some(ps), rect, gs_params, colors, blend, masks, depth, stencil, topology_class, polygon, depth_clamp, tess: has_tess.then_some(t), push })
+    }
+}
+
+/// Draws left out of their frame while their pipeline compiled
+/// (`skip_compiling`).
+pub static SKIPPED_DRAWS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Whether a draw whose graphics pipeline is still compiling is left out of
+/// the frame instead of waited for (`tune new_shaders`, settings.txt
+/// `new_shaders`).
+fn skip_compiling() -> bool {
+    match crate::tune::get(crate::tune::NEW_SHADERS) {
+        -1 => crate::config::settings().new_shaders == crate::config::NewShaders::Skip,
+        v => v != 0,
+    }
+}
+
+/// The pipeline manifest's graphics pipeline (`manifest`): made from the
+/// stages' translations and the recorded render state on a compile worker,
+/// into the pipeline cache, and dropped. Tessellation (stages of the
+/// renderer's own) is not made: false.
+pub fn replay_gfx(key: &[u8], vs: &gcn::translate::Output, vs_tess: TessRole, ps: Option<&gcn::translate::Output>) -> Result<bool, String> {
+    let key = GfxKey::decode(key).ok_or("unreadable render state")?;
+    if key.tess.is_some() || vs_tess != TessRole::None {
+        return Ok(false);
+    }
+    let mut st: smallvec::SmallVec<[(Stage, TessRole, &[gcn::translate::Binding]); 2]> = smallvec::smallvec![(Stage::Vertex, TessRole::None, vs.bindings.as_slice())];
+    if let Some(p) = ps {
+        st.push((Stage::Fragment, TessRole::None, p.bindings.as_slice()));
+    }
+    let (layout, set_layout) = replay_layouts(&st)?;
+    let c = ctx();
+    let mut mods: smallvec::SmallVec<[(vk::ShaderStageFlags, vk::ShaderModule); 2]> = smallvec::SmallVec::new();
+    let mut r = ahead_module(&vs.spirv).map(|m| mods.push((vk::ShaderStageFlags::VERTEX, m)));
+    // (Rect lists: the generated geometry stage, as `ahead_draw` makes it.)
+    if let (Ok(()), true) = (&r, key.rect) {
+        r = ahead_module(&gcn::translate::gs::rect_list_gs(key.gs_params)).map(|m| mods.push((vk::ShaderStageFlags::GEOMETRY, m)));
+    }
+    if let (Ok(()), Some(p)) = (&r, ps) {
+        r = ahead_module(&p.spirv).map(|m| mods.push((vk::ShaderStageFlags::FRAGMENT, m)));
+    }
+    let made = r.and_then(|()| Renderer::gfx_pipeline_from(&key, &mods, layout));
+    unsafe {
+        if let Ok(p) = made {
+            c.device.destroy_pipeline(p, None);
+        }
+        for &(_, m) in &mods {
+            c.device.destroy_shader_module(m, None);
+        }
+        c.device.destroy_pipeline_layout(layout, None);
+        c.device.destroy_descriptor_set_layout(set_layout, None);
+    }
+    made.map(|_| {
+        pipeline_cache_dirty();
+        true
+    })
+}
+
+/// The pipeline manifest's compute pipeline (as `replay_gfx`).
+pub fn replay_cs(cs: &gcn::translate::Output, tess: TessRole) -> Result<bool, String> {
+    if tess != TessRole::None {
+        return Ok(false);
+    }
+    let (layout, set_layout) = replay_layouts(&[(Stage::Compute, TessRole::None, cs.bindings.as_slice())])?;
+    let c = ctx();
+    let m = ahead_module(&cs.spirv);
+    let made = m.as_ref().map_err(|e| e.clone()).and_then(|&m| compute_pipeline(m, layout, vk::PipelineCreateFlags::DISPATCH_BASE, cs.wave64));
+    unsafe {
+        if let Ok(p) = made {
+            c.device.destroy_pipeline(p, None);
+        }
+        if let Ok(m) = m {
+            c.device.destroy_shader_module(m, None);
+        }
+        c.device.destroy_pipeline_layout(layout, None);
+        c.device.destroy_descriptor_set_layout(set_layout, None);
+    }
+    made.map(|_| {
+        pipeline_cache_dirty();
+        true
+    })
+}
+
+/// The set and pipeline layouts the renderer makes for these stages.
+fn replay_layouts(stages: &[(Stage, TessRole, &[gcn::translate::Binding])]) -> Result<(vk::PipelineLayout, vk::DescriptorSetLayout), String> {
+    let (set_layout, _) = set_layout_of(stages)?;
+    let layouts = [set_layout];
+    match unsafe { ctx().device.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().set_layouts(&layouts), None) } {
+        Ok(l) => Ok((l, set_layout)),
+        Err(e) => {
+            unsafe { ctx().device.destroy_descriptor_set_layout(set_layout, None) };
+            Err(e.to_string())
+        }
+    }
 }
 
 /// A tessellated draw whose LS and HS stages have been dispatched (see
@@ -51,149 +256,414 @@ struct TessDraw {
 }
 
 struct Pipe {
+    /// (Null while `slot` compiles.)
     pipeline: vk::Pipeline,
     layout: vk::PipelineLayout,
     set_layout: vk::DescriptorSetLayout,
+    /// Being compiled by a worker (`tune pipe_async`).
+    slot: Option<std::sync::Arc<super::pcompile::PipeSlot>>,
 }
 
-/// A pipeline to build without the renderer lock (`Renderer::pending_build`).
-enum PendingBuild {
-    Compute { key: u64, cs: Box<Prepared> },
-    Graphics { key: GfxKey, parts: GfxParts },
+impl Pipe {
+    /// The pipeline, its layouts and - while it still compiles - its slot to
+    /// bind; a finished compile's result moves into `pipeline` (a failed
+    /// one is this command's error, as a failed compile on the CP is).
+    fn take(&mut self) -> Result<(vk::Pipeline, vk::PipelineLayout, vk::DescriptorSetLayout, Option<std::sync::Arc<super::pcompile::PipeSlot>>), String> {
+        if let Some(r) = self.slot.as_ref().and_then(|s| s.get()) {
+            self.pipeline = r?;
+            self.slot = None;
+        }
+        Ok((self.pipeline, self.layout, self.set_layout, self.slot.clone()))
+    }
 }
 
-/// What `build_gfx_pipeline` needs, made under the renderer lock: shader
-/// modules from the renderer's cache and the layouts.
-struct GfxParts {
-    /// Stages in pipeline order.
-    stages: smallvec::SmallVec<[(vk::ShaderStageFlags, vk::ShaderModule); 5]>,
+/// A graphics pipeline's stages and their modules.
+type GfxStages = smallvec::SmallVec<[(vk::ShaderStageFlags, vk::ShaderModule); 4]>;
+
+/// A tile map's surface layout (`Renderer::tile_maps`): width, height, bits
+/// per element, the tile index (0x80 + the tile mode for mip levels, 0xC0 +
+/// the thickness for thick volumes), bytes of a slice (of the whole surface
+/// for volumes), padded pitch, slices (1 but for volumes).
+type TileMapKey = (u32, u32, u32, u8, u64, u32, u32);
+
+/// Volume textures detiled on the GPU (`gpu_volume_validate`), and those
+/// left to the CPU: surface not 16-byte aligned or larger than a mirror
+/// binding, no device-ring space, no tile map, no mirror binding, the batch
+/// submitted meanwhile; detiles after writes only in the texture's partly
+/// covered first/last page, and their surface bytes (SOTC_PERF).
+pub static VOLUME_STATS: [std::sync::atomic::AtomicU64; 7] = [const { std::sync::atomic::AtomicU64::new(0) }; 7];
+pub const VOLUME_STAT_NAMES: [&str; 7] = ["detiled", "range", "device ring", "map", "mirror", "submitted", "(after writes in edge pages only)"];
+pub static VOLUME_EDGE_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn volume_stat(i: usize) {
+    VOLUME_STATS[i].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// `vkCreateComputePipelines` with the persistent cache (on a compile
+/// worker or the CP).
+/// A compute pipeline; `wave64`: its invocations run as 64-wide subgroups
+/// where the device offers that (`Output::wave64`).
+fn compute_pipeline(module: vk::ShaderModule, layout: vk::PipelineLayout, flags: vk::PipelineCreateFlags, wave64: bool) -> Result<vk::Pipeline, String> {
+    let mut size = vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo::default().required_subgroup_size(64);
+    let mut stage = vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::COMPUTE).module(module).name(c"main");
+    if wave64 && ctx().wave64_cs {
+        stage = stage.push_next(&mut size);
+    }
+    let ci = vk::ComputePipelineCreateInfo::default().stage(stage).layout(layout).flags(flags);
+    let pipeline = unsafe { ctx().device.create_compute_pipelines(pipeline_cache(), &[ci], None) }.map_err(|(_, e)| format!("vkCreateComputePipelines: {e}"))?[0];
+    pipeline_cache_dirty();
+    Ok(pipeline)
+}
+
+/// A pipeline compile on a worker, logged when slow (>= 250 ms, the first
+/// 96): `what` with shader addresses `a`, `b` and `words` of SPIR-V, started
+/// by the prepare thread (`ahead`) or the CP.
+fn timed_compile(what: &str, a: u64, b: u64, words: usize, ahead: bool, f: impl FnOnce() -> Result<vk::Pipeline, String>) -> Result<vk::Pipeline, String> {
+    let t0 = std::time::Instant::now();
+    let r = f();
+    note_pipeline(t0, || format!("{what} {a:#x}/{b:#x}"));
+    let ms = t0.elapsed().as_millis();
+    if ms >= 250 {
+        static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        if N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 96 {
+            crate::info!("{what} pipeline {a:#x}/{b:#x} ({words} SPIR-V words) compiled in {ms} ms, started by the {}", if ahead { "prepare thread" } else { "CP" });
+        }
+    }
+    r
+}
+
+/// Pipelines created (graphics and compute) and the time spent creating
+/// them since the last SOTC_PERF report, and the slowest (ns, which).
+pub static PIPELINES_MADE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static PIPELINE_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static PIPELINE_SLOWEST: Mutex<Option<(u64, String)>> = Mutex::new(None);
+
+/// Accounts a pipeline creation that started at `t0`. SOTC_PIPELINE_LOG=1:
+/// every creation, its time and `tune structured` (compile-time
+/// comparisons, with SOTC_SPIRV_SALT for cold caches).
+fn note_pipeline(t0: std::time::Instant, what: impl FnOnce() -> String) {
+    let ns = t0.elapsed().as_nanos() as u64;
+    PIPELINES_MADE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    PIPELINE_NS.fetch_add(ns, std::sync::atomic::Ordering::Relaxed);
+    static LOG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let log = *LOG.get_or_init(|| std::env::var("SOTC_PIPELINE_LOG").is_ok_and(|v| v != "0"));
+    let mut g = PIPELINE_SLOWEST.lock();
+    if log || g.as_ref().is_none_or(|s| ns > s.0) {
+        let w = what();
+        if log {
+            crate::info!("pipeline created in {:.1} ms: {w} (structured {})", ns as f64 / 1e6, crate::tune::get(crate::tune::STRUCTURED));
+        }
+        if g.as_ref().is_none_or(|s| ns > s.0) {
+            *g = Some((ns, w));
+        }
+    }
+}
+
+/// Pipelines the prepare thread started compiling ahead of the graphics CP
+/// (`tune pipe_ahead`: `ahead_draw`, `ahead_dispatch`), by key. The CP
+/// adopts one when it first needs its key (`ahead_take`); keys it made a
+/// pipeline for itself are known (nothing to start for them).
+enum Ahead {
+    Known,
+    /// Its modules and layouts being made by the prepare thread.
+    Pending,
+    Started(AheadPipe),
+}
+
+struct AheadPipe {
     layout: vk::PipelineLayout,
     set_layout: vk::DescriptorSetLayout,
-    /// The shaders' addresses (logs).
-    vs_addr: u64,
-    ps_addr: u64,
+    /// The set layout is pushed (`make_set_layout`).
+    push: bool,
+    slot: std::sync::Arc<super::pcompile::PipeSlot>,
+    /// When the prepare thread queued it.
+    queued: std::time::Instant,
 }
 
-fn destroy_pipe(pipeline: vk::Pipeline, layout: vk::PipelineLayout, set_layout: vk::DescriptorSetLayout) {
-    let c = ctx();
+#[derive(Default)]
+struct AheadMaps {
+    gfx: FastMap<GfxKey, Ahead>,
+    cs: FastMap<u64, Ahead>,
+}
+
+fn gfx_map(m: &mut AheadMaps) -> &mut FastMap<GfxKey, Ahead> {
+    &mut m.gfx
+}
+
+fn cs_map(m: &mut AheadMaps) -> &mut FastMap<u64, Ahead> {
+    &mut m.cs
+}
+
+static AHEAD: Mutex<Option<AheadMaps>> = Mutex::new(None);
+/// Pipelines started ahead (graphics, compute), adopted by the CP (graphics,
+/// compute), made by the CP without one started (graphics, compute
+/// dispatches of the graphics queue); of those graphics ones, keys the
+/// prepare thread computes differently; pipelines the prepare thread was
+/// setting up when the CP made them; made by the CP without one started for
+/// indirect dispatches of the graphics queue, for the compute queues'
+/// dispatches; adopted ones compiled by then, and the time from their
+/// queueing to the adoption (us) (SOTC_PERF).
+pub static AHEAD_STATS: [std::sync::atomic::AtomicU64; 12] = [const { std::sync::atomic::AtomicU64::new(0) }; 12];
+
+/// Whether the prepare thread starts pipelines ahead (`tune pipe_ahead`).
+pub fn ahead_on() -> bool {
+    crate::tune::get(crate::tune::PIPE_AHEAD) != 0 && super::pcompile::workers() > 0 && !shaders::compile_probe()
+}
+
+fn ahead_count(i: usize) -> u64 {
+    AHEAD_STATS[i].fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+/// The prepare thread claims `key` to start its pipeline: false when one
+/// has been made or started for it.
+fn ahead_claim<K: Eq + std::hash::Hash + Clone>(map: fn(&mut AheadMaps) -> &mut FastMap<K, Ahead>, key: &K) -> bool {
+    let mut g = AHEAD.lock();
+    let m = map(g.get_or_insert_with(Default::default));
+    if m.contains_key(key) {
+        return false;
+    }
+    m.insert(key.clone(), Ahead::Pending);
+    true
+}
+
+/// The prepare thread queues `job` for its claimed `key`, unless the CP
+/// made the pipeline itself meanwhile (false: the caller destroys the
+/// objects it made).
+fn ahead_start<K: Eq + std::hash::Hash>(map: fn(&mut AheadMaps) -> &mut FastMap<K, Ahead>, key: &K, layout: vk::PipelineLayout, set_layout: vk::DescriptorSetLayout, push: bool, job: super::pcompile::Job) -> bool {
+    let mut g = AHEAD.lock();
+    let Some(e) = g.as_mut().and_then(|m| map(m).get_mut(key)) else { return false };
+    if !matches!(e, Ahead::Pending) {
+        return false;
+    }
+    *e = Ahead::Started(AheadPipe { layout, set_layout, push, slot: super::pcompile::spawn(job), queued: std::time::Instant::now() });
+    true
+}
+
+/// The CP needs `key`'s pipeline and has not made it: the one the prepare
+/// thread started, the CP's from now on; else None, and the key is known
+/// (the CP makes it).
+fn ahead_take<K: Eq + std::hash::Hash + Clone>(map: fn(&mut AheadMaps) -> &mut FastMap<K, Ahead>, key: &K) -> Option<AheadPipe> {
+    let mut g = AHEAD.lock();
+    match map(g.get_or_insert_with(Default::default)).insert(key.clone(), Ahead::Known) {
+        Some(Ahead::Started(p)) => Some(p),
+        _ => None,
+    }
+}
+
+/// A shader module, for a pipeline started ahead (destroyed once it is
+/// compiled).
+fn ahead_module(spirv: &[u32]) -> Result<vk::ShaderModule, String> {
+    unsafe { ctx().device.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(spirv), None) }.map_err(|e| format!("vkCreateShaderModule: {e}"))
+}
+
+/// The set and pipeline layouts for `stages` (`make_set_layout`), and
+/// whether the set layout is pushed.
+fn ahead_layouts(stages: &[&Prepared]) -> Result<(vk::PipelineLayout, vk::DescriptorSetLayout, bool), String> {
+    let (set_layout, push) = make_set_layout(stages)?;
+    let layouts = [set_layout];
+    match unsafe { ctx().device.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().set_layouts(&layouts), None) } {
+        Ok(layout) => Ok((layout, set_layout, push)),
+        Err(e) => {
+            unsafe { ctx().device.destroy_descriptor_set_layout(set_layout, None) };
+            Err(e.to_string())
+        }
+    }
+}
+
+/// Destroys what the prepare thread made for a pipeline it did not start.
+fn ahead_discard(modules: &[vk::ShaderModule], layouts: Option<(vk::PipelineLayout, vk::DescriptorSetLayout)>) {
+    let d = &ctx().device;
     unsafe {
-        if pipeline != vk::Pipeline::null() {
-            c.device.destroy_pipeline(pipeline, None);
+        for &m in modules {
+            d.destroy_shader_module(m, None);
         }
-        c.device.destroy_pipeline_layout(layout, None);
-        c.device.destroy_descriptor_set_layout(set_layout, None);
-    }
-}
-
-/// Builds `b` without the renderer lock (`TimedRenderer` taken for queue `q`
-/// only to look up and insert) and adds it to the renderer's tables, unless
-/// another queue's build of the same pipeline got there first. False when
-/// the build failed (reported).
-fn build_unlocked(q: usize, b: PendingBuild) -> bool {
-    match b {
-        PendingBuild::Compute { key, cs } => {
-            // A prefetch worker's build (waited for) or this thread's.
-            let parts = match super::prefetch::claim(key) {
-                Some(p) => Ok(Some(p)),
-                None => {
-                    let have = TimedRenderer::lock(q).as_ref().is_some_and(|r| r.cs_pipes.contains_key(&key));
-                    let made = if have { Ok(None) } else { build_compute_pipeline(&cs, false).map(Some) };
-                    super::prefetch::built(key);
-                    made
-                }
-            };
-            let mut g = TimedRenderer::lock(q);
-            let Some(r) = g.as_mut() else { return false };
-            match parts {
-                Ok(Some((pipeline, layout, set_layout))) => {
-                    if r.cs_pipes.contains_key(&key) {
-                        destroy_pipe(pipeline, layout, set_layout);
-                    } else {
-                        r.cs_pipes.insert(key, Pipe { pipeline, layout, set_layout });
-                    }
-                    true
-                }
-                Ok(None) => true,
-                Err(e) => {
-                    r.report(format!("compute pipeline for cs {:#x}: {e}", cs.addr));
-                    false
-                }
-            }
-        }
-        PendingBuild::Graphics { key, parts } => {
-            let t0 = std::time::Instant::now();
-            let made = Renderer::build_gfx_pipeline(&key, &parts);
-            let ms = t0.elapsed().as_millis();
-            let mut g = TimedRenderer::lock(q);
-            let Some(r) = g.as_mut() else { return false };
-            match made {
-                Ok(pipeline) => {
-                    if ms >= 100 {
-                        crate::info!("graphics pipeline for vs {:#x} ps {:#x} took {ms} ms to create (without the renderer lock)", parts.vs_addr, parts.ps_addr);
-                    }
-                    if r.gfx_pipes.contains_key(&key) {
-                        destroy_pipe(pipeline, parts.layout, parts.set_layout);
-                    } else {
-                        r.gfx_pipes.insert(key, Pipe { pipeline, layout: parts.layout, set_layout: parts.set_layout });
-                    }
-                    true
-                }
-                Err(e) => {
-                    destroy_pipe(vk::Pipeline::null(), parts.layout, parts.set_layout);
-                    r.report(format!("graphics pipeline for vs {:#x} ps {:#x}: {e}", parts.vs_addr, parts.ps_addr));
-                    false
-                }
-            }
+        if let Some((l, s)) = layouts {
+            d.destroy_pipeline_layout(l, None);
+            d.destroy_descriptor_set_layout(s, None);
         }
     }
 }
 
-/// A compute pipeline's objects (`build_compute_pipeline`).
-pub type PipeParts = (vk::Pipeline, vk::PipelineLayout, vk::DescriptorSetLayout);
-
-/// Creates the pipeline of compute shader `cs` as dispatches use it (its
-/// own descriptor set and pipeline layouts; the shader module only for the
-/// creation). Thread-safe: the dispatch path and the prefetch workers
-/// (`prefetched`) both use it.
-pub fn build_compute_pipeline(cs: &Prepared, prefetched: bool) -> Result<PipeParts, String> {
-    let c = ctx();
-    let m = unsafe { c.device.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&cs.translated.out.spirv), None) }.map_err(|e| format!("vkCreateShaderModule: {e}"))?;
-    let made = (|| {
-        let set_layout = set_layout_of(&[cs])?;
-        let layouts = [set_layout];
-        let layout = unsafe { c.device.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().set_layouts(&layouts), None) }.map_err(|e| e.to_string())?;
-        let stage = vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::COMPUTE).module(m).name(c"main");
-        let ci = vk::ComputePipelineCreateInfo::default().stage(stage).layout(layout).flags(vk::PipelineCreateFlags::DISPATCH_BASE);
-        let t0 = std::time::Instant::now();
-        let pipeline = unsafe { c.device.create_compute_pipelines(pipeline_cache(), &[ci], None) }.map_err(|(_, e)| format!("vkCreateComputePipelines: {e}"))?[0];
-        let tag = if prefetched { " (prefetched)" } else { "" };
-        note_pipeline(t0, || format!("cs {:#x}{tag}", cs.addr));
-        pipeline_cache_dirty();
-        let ms = t0.elapsed().as_millis();
-        if ms >= 100 {
-            crate::info!("compute pipeline for cs {:#x} ({} SPIR-V words) took {ms} ms to create{tag}", cs.addr, cs.translated.out.spirv.len());
+/// A draw's pipeline key from its registers and shader stages, as
+/// `draw_inner` makes it (the attachment formats `draw_attachments` and
+/// `color_target`/`depth_target` derive from the registers); None for draws
+/// that make no pipeline there (patches, unsupported primitive types, no
+/// attachments).
+fn gfx_key_of(regs: &Regs, vs: &Prepared, ps: Option<&Prepared>) -> Option<GfxKey> {
+    let prim = regs.uconfig[(0xC242 - 0xC000) as usize];
+    if !matches!(prim, 1..=6 | 0x11) {
+        return None;
+    }
+    let target_mask = regs.ctx(0xA08E);
+    let mrt_mask = ps.map_or(0, |p| p.translated.out.mrt_mask);
+    let mut colors = smallvec::SmallVec::<[vk::Format; 8]>::new();
+    let mut blend = smallvec::SmallVec::<[u32; 8]>::new();
+    let mut masks = smallvec::SmallVec::<[u32; 8]>::new();
+    if (regs.ctx(0xA202) >> 4) & 7 != 0 {
+        for n in 0..8u32 {
+            let mask = (target_mask >> (4 * n)) & 0xF;
+            let info = regs.ctx(0xA318 + n * 0xF + 4);
+            let fmt = (info >> 2) & 0x1F;
+            if mask == 0 || mrt_mask & (1 << n) == 0 || fmt == 0 {
+                continue;
+            }
+            let Some(f) = cb_format(fmt, (info >> 8) & 7, (info >> 11) & 3) else { continue };
+            colors.resize(n as usize, vk::Format::UNDEFINED);
+            blend.resize(n as usize, 0);
+            masks.resize(n as usize, 0);
+            colors.push(f);
+            blend.push(regs.ctx(0xA1E0 + n));
+            masks.push(mask);
         }
-        Ok((pipeline, layout, set_layout))
-    })();
-    unsafe { c.device.destroy_shader_module(m, None) };
-    made
+    }
+    let depth = if regs.ctx(0xA200) & 7 != 0 || regs.ctx(0xA000) & 3 != 0 {
+        match (regs.ctx(0xA010) & 3, regs.ctx(0xA011) & 1 != 0) {
+            (0, false) => vk::Format::UNDEFINED,
+            (1, false) => vk::Format::D16_UNORM,
+            (_, true) => vk::Format::D32_SFLOAT_S8_UINT,
+            _ => vk::Format::D32_SFLOAT,
+        }
+    } else {
+        vk::Format::UNDEFINED
+    };
+    if colors.is_empty() && depth == vk::Format::UNDEFINED {
+        return None;
+    }
+    let rect = prim == 0x11;
+    Some(GfxKey {
+        vs: vs.translated.key_hash ^ vs.addr,
+        ps: ps.map(|p| p.translated.key_hash ^ p.addr),
+        rect,
+        gs_params: if rect { vs.translated.out.params } else { 0 },
+        colors,
+        blend,
+        masks,
+        depth,
+        stencil: depth == vk::Format::D32_SFLOAT_S8_UINT,
+        topology_class: match prim {
+            1 => 0,
+            2 | 3 => 1,
+            _ => 2,
+        },
+        polygon: ((regs.ctx(0xA205) >> 3) & 3) as u8,
+        depth_clamp: regs.ctx(0xA204) & (3 << 26) != 0,
+        tess: None,
+        push: crate::tune::get(crate::tune::PUSH_DESC) != 0,
+    })
 }
 
-/// The descriptor set layout of `stages`' bindings.
-fn set_layout_of(stages: &[&Prepared]) -> Result<vk::DescriptorSetLayout, String> {
+/// The prepare thread at a draw (`tune pipe_ahead`): starts compiling its
+/// pipeline on a compile worker when none has been made or started for its
+/// key, from modules and layouts of its own.
+pub fn ahead_draw(regs: &Regs, vs: &Prepared, ps: Option<&Prepared>) {
+    if !ahead_on() {
+        return;
+    }
+    let Some(key) = gfx_key_of(regs, vs, ps) else { return };
+    if !ahead_claim(gfx_map, &key) {
+        return;
+    }
+    let gs = key.rect.then(|| gcn::translate::gs::rect_list_gs(key.gs_params));
+    let mut stages = GfxStages::new();
+    let mut made = Ok(());
+    for (flags, spirv) in [(vk::ShaderStageFlags::VERTEX, Some(&vs.translated.out.spirv[..])), (vk::ShaderStageFlags::GEOMETRY, gs.as_deref()), (vk::ShaderStageFlags::FRAGMENT, ps.map(|p| &p.translated.out.spirv[..]))] {
+        if let Some(spirv) = spirv {
+            match ahead_module(spirv) {
+                Ok(m) => stages.push((flags, m)),
+                Err(e) => made = Err(e),
+            }
+        }
+    }
+    let p_stages: smallvec::SmallVec<[&Prepared; 2]> = std::iter::once(vs).chain(ps).collect();
+    let made = made.and_then(|_| ahead_layouts(&p_stages));
+    let modules: smallvec::SmallVec<[vk::ShaderModule; 4]> = stages.iter().map(|s| s.1).collect();
+    let (layout, set_layout, push) = match made {
+        Ok(l) => l,
+        Err(e) => {
+            crate::debug!("pipeline ahead for vs {:#x}: {e}", vs.addr);
+            ahead_discard(&modules, None);
+            ahead_take(gfx_map, &key);
+            return;
+        }
+    };
+    let k = key.clone();
+    let (va, pa, words) = (vs.addr, ps.map_or(0, |p| p.addr), vs.translated.out.spirv.len() + ps.map_or(0, |p| p.translated.out.spirv.len()));
+    let job: super::pcompile::Job = Box::new(move || {
+        let r = timed_compile("graphics", va, pa, words, true, || Renderer::gfx_pipeline_from(&k, &stages, layout));
+        ahead_discard(&stages.iter().map(|s| s.1).collect::<smallvec::SmallVec<[vk::ShaderModule; 4]>>(), None);
+        r
+    });
+    if ahead_start(gfx_map, &key, layout, set_layout, push, job) {
+        ahead_count(0);
+    } else {
+        ahead_count(7);
+        ahead_discard(&modules, Some((layout, set_layout)));
+    }
+}
+
+/// The prepare thread at a dispatch (`ahead_draw`). Not for engine utility
+/// kernels the renderer performs as image operations.
+pub fn ahead_dispatch(cs: &Prepared) {
+    if !ahead_on() || cs.utility.is_some() && crate::tune::get(crate::tune::ELIDE_UTILITY) != 0 {
+        return;
+    }
+    let key = cs.translated.key_hash ^ cs.addr ^ push_mode_key();
+    if !ahead_claim(cs_map, &key) {
+        return;
+    }
+    let made = ahead_module(&cs.translated.out.spirv).and_then(|m| match ahead_layouts(&[cs]) {
+        Ok(l) => Ok((m, l)),
+        Err(e) => {
+            ahead_discard(&[m], None);
+            Err(e)
+        }
+    });
+    let (m, (layout, set_layout, push)) = match made {
+        Ok(r) => r,
+        Err(e) => {
+            crate::debug!("pipeline ahead for cs {:#x}: {e}", cs.addr);
+            ahead_take(cs_map, &key);
+            return;
+        }
+    };
+    let (ca, words, w64) = (cs.addr, cs.translated.out.spirv.len(), cs.translated.out.wave64);
+    let job: super::pcompile::Job = Box::new(move || {
+        let r = timed_compile("compute", ca, 0, words, true, || compute_pipeline(m, layout, vk::PipelineCreateFlags::DISPATCH_BASE, w64));
+        ahead_discard(&[m], None);
+        r
+    });
+    if ahead_start(cs_map, &key, layout, set_layout, push, job) {
+        ahead_count(1);
+    } else {
+        ahead_count(7);
+        ahead_discard(&[m], Some((layout, set_layout)));
+    }
+}
+
+/// A descriptor set layout for the stages' bindings, and whether it is
+/// pushed (`tune push_desc`: pushed into the command buffer per command, no
+/// set to allocate and write on the CP thread; up to the device's limit of
+/// push descriptors).
+fn make_set_layout(stages: &[&Prepared]) -> Result<(vk::DescriptorSetLayout, bool), String> {
+    let st: smallvec::SmallVec<[(Stage, TessRole, &[gcn::translate::Binding]); 2]> = stages.iter().map(|p| (p.stage, p.tess, p.translated.out.bindings.as_slice())).collect();
+    set_layout_of(&st)
+}
+
+/// `make_set_layout` from the stages' kinds and bindings.
+fn set_layout_of(stages: &[(Stage, TessRole, &[gcn::translate::Binding])]) -> Result<(vk::DescriptorSetLayout, bool), String> {
     let mut bindings = Vec::new();
-    for p in stages {
-        let flags = match (p.stage, p.tess) {
+    for &(stage, tess, stage_bindings) in stages {
+        let flags = match (stage, tess) {
             (Stage::Vertex, TessRole::Ds) => vk::ShaderStageFlags::TESSELLATION_EVALUATION,
             (Stage::Vertex, _) => vk::ShaderStageFlags::VERTEX,
             (Stage::Fragment, _) => vk::ShaderStageFlags::FRAGMENT,
             (Stage::Compute, _) => vk::ShaderStageFlags::COMPUTE,
         };
-        if p.tess == TessRole::Ds {
+        if tess == TessRole::Ds {
             // The generated control stage's factor buffer.
             bindings.push(vk::DescriptorSetLayoutBinding::default().binding(TESS_TF_BINDING).descriptor_type(vk::DescriptorType::STORAGE_BUFFER).descriptor_count(1).stage_flags(vk::ShaderStageFlags::TESSELLATION_CONTROL));
         }
-        for b in &p.translated.out.bindings {
+        for b in stage_bindings {
             let ty = match b.kind {
                 BindingKind::SgprData | BindingKind::Buffer(_) | BindingKind::Gds | BindingKind::DebugOut | BindingKind::Lds | BindingKind::DirtyInfo | BindingKind::DirtyBits => vk::DescriptorType::STORAGE_BUFFER,
                 BindingKind::Image(_) => vk::DescriptorType::SAMPLED_IMAGE,
@@ -203,7 +673,10 @@ fn set_layout_of(stages: &[&Prepared]) -> Result<vk::DescriptorSetLayout, String
             bindings.push(vk::DescriptorSetLayoutBinding::default().binding(b.binding).descriptor_type(ty).descriptor_count(1).stage_flags(flags));
         }
     }
-    unsafe { ctx().device.create_descriptor_set_layout(&vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings), None) }.map_err(|e| format!("descriptor set layout: {e}"))
+    let push = crate::tune::get(crate::tune::PUSH_DESC) != 0 && bindings.len() as u32 <= ctx().push_max;
+    let flags = if push { vk::DescriptorSetLayoutCreateFlags::PUSH_DESCRIPTOR_KHR } else { vk::DescriptorSetLayoutCreateFlags::empty() };
+    let l = unsafe { ctx().device.create_descriptor_set_layout(&vk::DescriptorSetLayoutCreateInfo::default().flags(flags).bindings(&bindings), None) }.map_err(|e| format!("descriptor set layout: {e}"))?;
+    Ok((l, push))
 }
 
 /// Pipeline cache persisted in `local-data/pipeline-cache.bin`: pipelines
@@ -219,6 +692,14 @@ struct PipelineCacheFile {
 
 static PIPELINE_CACHE: parking_lot::Mutex<Option<PipelineCacheFile>> = parking_lot::Mutex::new(None);
 static PIPELINE_CACHE_PATH: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+/// The pipeline cache started without pipelines (no file or a refused one).
+static PIPELINE_CACHE_EMPTY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// Whether the persistent pipeline cache started without pipelines (it is
+/// created now if not yet).
+pub fn pipeline_cache_started_empty() -> bool {
+    pipeline_cache() == vk::PipelineCache::null() || PIPELINE_CACHE_EMPTY.load(std::sync::atomic::Ordering::Relaxed)
+}
 
 /// Where the pipeline cache lives (set before `init`).
 pub fn set_pipeline_cache_path(p: std::path::PathBuf) {
@@ -235,13 +716,15 @@ fn pipeline_cache() -> vk::PipelineCache {
     let data = std::fs::read(&path).unwrap_or_default();
     let c = ctx();
     let create = |d: &[u8]| unsafe { c.device.create_pipeline_cache(&vk::PipelineCacheCreateInfo::default().initial_data(d), None) };
-    let cache = match create(&data).or_else(|_| create(&[])) {
-        Ok(cache) => cache,
+    let (cache, loaded) = match create(&data).map(|c| (c, data.len())).or_else(|_| create(&[]).map(|c| (c, 0))) {
+        Ok(c) => c,
         Err(e) => {
             crate::warn!("pipeline cache unavailable: {e}");
             return vk::PipelineCache::null();
         }
     };
+    // (A header alone holds no pipeline.)
+    PIPELINE_CACHE_EMPTY.store(loaded < 4096, std::sync::atomic::Ordering::Relaxed);
     crate::info!("pipeline cache {} ({} KiB loaded)", path.display(), data.len() >> 10);
     *LAST_SAVED.lock() = Some((data.len(), resources::hash_slice(0, &data)));
     *g = Some(PipelineCacheFile { cache, path, dirty: false, saved: std::time::Instant::now() });
@@ -325,6 +808,25 @@ pub enum EpochKind {
 /// Color attachments of a draw (at most 8, inline).
 type Colors = smallvec::SmallVec<[Option<Attachment>; 8]>;
 
+/// A draw's render targets (`tune target_cache`): the registers that
+/// selected them, the draw's `Renderer::work_seq`, and the result.
+struct TargetCache {
+    regs: smallvec::SmallVec<[u32; 96]>,
+    /// `Regs::ctx_gen` of the draw's queue (`queue`) and the pixel shader's
+    /// outputs (`mrt_mask`) last found with these registers.
+    ctx_gen: u64,
+    mrt_mask: u32,
+    queue: usize,
+    seq: u64,
+    colors: Colors,
+    blends: smallvec::SmallVec<[u32; 8]>,
+    masks: smallvec::SmallVec<[u32; 8]>,
+    depth: Option<Attachment>,
+    /// `Renderer::newer_gen` when its images all existed and none was newer
+    /// in guest memory (0: check them).
+    newer: u64,
+}
+
 /// Dynamic graphics state last recorded in the current command buffer
 /// (floats as bits): draws only record what changed.
 #[derive(Clone, Copy, PartialEq, Default)]
@@ -364,16 +866,27 @@ const ZC_MIN_BYTES: u64 = 16 << 20;
 /// overlaps (render-target reload, HTILE/CMASK checks); larger bindings are
 /// sparse scatter destinations.
 const SURFACE_WRITE_MAX: u64 = 64 << 20;
-/// Pending GPU writes spanning at least this many 4 KiB pages are tracked as
-/// ranges, smaller ones per page (`note_pending_gpu_write`).
-const PENDING_PAGE_RUN: u64 = 64;
 
 /// Number of batches that can be in flight (each with its own command
 /// buffer, fence, descriptor pool and ring segment).
 const SLOTS: usize = 6;
+/// Batches back a read-only ring copy may be reused (`tune upload_xbatch`).
+const XBATCH_MAX: u64 = 4;
+/// Segments of the host upload ring, one per batch in turn: a segment is
+/// written again `RING_SEGS` batches later, once the completion thread has
+/// written back the batch that used it before (and, with `upload_xbatch`,
+/// every batch that may have reused its copies is done). (Ten segments of
+/// 76.8 MiB, not one per slot: with six of 128 MiB the graphics CP waited
+/// ~27 ms a second in the Trico battle for the write-backs of the batch six
+/// back; ten, in one boot: 27.7 vs 27.2 fps, 99th percentile 42.1 vs 42.8
+/// ms. A segment still holds a 64 MiB texture upload with `reserve`'s
+/// headroom.)
+const RING_SEGS: usize = SLOTS + XBATCH_MAX as usize;
 
 struct Slot {
     cmd: vk::CommandBuffer,
+    /// The batch's prologue (`Renderer::prologue_cmd`), submitted before `cmd`.
+    pro: vk::CommandBuffer,
     fence: vk::Fence,
     desc_pool: vk::DescriptorPool,
     /// Timestamp queries of the batch (SOTC_GPU_PROFILE; null otherwise).
@@ -425,7 +938,7 @@ impl std::hash::Hasher for FxHasher {
     /// The product's high bits are the mixed ones; hash tables index by the
     /// low bits, which for keys that are multiples of 2^k (aligned guest
     /// addresses) were all zero: lookups probed long collision chains (6.6%
-    /// of the GPU thread's samples in the Shrine). Rotated down as in
+    /// of the GPU thread's samples in SotC's Shrine). Rotated down as in
     /// rustc-hash 2.
     fn finish(&self) -> u64 {
         self.0.rotate_left(26)
@@ -433,90 +946,14 @@ impl std::hash::Hasher for FxHasher {
 }
 
 pub type FastMap<K, V> = HashMap<K, V, std::hash::BuildHasherDefault<FxHasher>>;
-
-/// The 64 KiB blocks a set of guest ranges covers, counted: a quick "no
-/// overlap" before scanning the ranges themselves (pending write-backs are
-/// scanned for every bound buffer and texture; a batch holds hundreds and
-/// six are in flight). Ranges over 256 MiB are kept as they are.
-#[derive(Default)]
-pub struct BlockIndex {
-    blocks: FastMap<u64, u32>,
-    huge: Vec<(u64, u64)>,
-}
-
-impl BlockIndex {
-    const SHIFT: u32 = 16;
-    const HUGE: u64 = 256 << 20;
-
-    pub fn add(&mut self, base: u64, size: u64) {
-        if size >= Self::HUGE {
-            self.huge.push((base, size));
-            return;
-        }
-        for b in base >> Self::SHIFT..=(base + size.max(1) - 1) >> Self::SHIFT {
-            *self.blocks.entry(b).or_default() += 1;
-        }
-    }
-
-    pub fn remove(&mut self, base: u64, size: u64) {
-        if size >= Self::HUGE {
-            if let Some(i) = self.huge.iter().position(|&h| h == (base, size)) {
-                self.huge.swap_remove(i);
-            }
-            return;
-        }
-        for b in base >> Self::SHIFT..=(base + size.max(1) - 1) >> Self::SHIFT {
-            if let std::collections::hash_map::Entry::Occupied(mut e) = self.blocks.entry(b) {
-                *e.get_mut() -= 1;
-                if *e.get() == 0 {
-                    e.remove();
-                }
-            }
-        }
-    }
-
-    /// Whether a range added (and not removed) may overlap [base, base+size).
-    pub fn any(&self, base: u64, size: u64) -> bool {
-        if self.huge.iter().any(|&(b, n)| b < base + size.max(1) && base < b + n) {
-            return true;
-        }
-        if self.blocks.is_empty() {
-            return false;
-        }
-        (base >> Self::SHIFT..=(base + size.max(1) - 1) >> Self::SHIFT).any(|b| self.blocks.contains_key(&b))
-    }
-
-    pub fn clear(&mut self) {
-        self.blocks.clear();
-        self.huge.clear();
-    }
-}
-
-#[cfg(test)]
-mod block_index_tests {
-    use super::BlockIndex;
-
-    #[test]
-    fn overlaps_follow_adds_and_removes() {
-        let mut ix = BlockIndex::default();
-        assert!(!ix.any(0x1000, 0x10));
-        ix.add(0x10_0000, 0x2_0000); // blocks 0x10, 0x11
-        ix.add(0x11_8000, 0x100); // block 0x11 again
-        assert!(ix.any(0x10_ff00, 0x200));
-        assert!(ix.any(0x11_fff0, 0x4));
-        assert!(!ix.any(0x12_0000, 0x1000));
-        ix.remove(0x10_0000, 0x2_0000);
-        assert!(!ix.any(0x10_0000, 0x1000));
-        assert!(ix.any(0x11_0000, 0x10)); // still covered by the second range
-        ix.remove(0x11_8000, 0x100);
-        assert!(!ix.any(0x11_0000, 0x10000));
-        ix.add(0x1_0000_0000, 1 << 30);
-        assert!(ix.any(0x1_2000_0000, 4));
-        ix.remove(0x1_0000_0000, 1 << 30);
-        assert!(!ix.any(0x1_2000_0000, 4));
-    }
-}
 pub type FastSet<K> = std::collections::HashSet<K, std::hash::BuildHasherDefault<FxHasher>>;
+
+/// Numbers the batch contexts' mirror-use sets (`BatchCtx::mirror_used_id`).
+static MIRROR_USED_IDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn next_mirror_used_id() -> u64 {
+    MIRROR_USED_IDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1
+}
 
 /// VRAM mirrors of guest memory for read-only vertex/index data: draws fetch
 /// from device memory instead of over PCIe from imported guest memory.
@@ -534,6 +971,45 @@ struct VCache {
     hits: u64,
 }
 
+/// `VWindow::cgen` granularity: 64 KiB (bindings check the parts of
+/// `tune vbind_part_kib` they touch).
+const VGEN_SHIFT: u32 = 16;
+
+impl VWindow {
+    /// The newest generation of the parts of the window [base, base+size)
+    /// touches (`tune vbind_parts` 0: the window's).
+    fn part_gen(&self, base: u64, size: u64) -> u64 {
+        if crate::tune::get(crate::tune::VBIND_PARTS) == 0 {
+            return self.wgen;
+        }
+        let (a, b) = (((base.max(self.lo) - self.lo) >> VGEN_SHIFT) as usize, ((base + size.max(1) - 1).min(self.hi - 1).saturating_sub(self.lo) >> VGEN_SHIFT) as usize);
+        // (Widened to whole parts: entries per part, a power of two.)
+        let per = ((crate::tune::get(crate::tune::VBIND_PART_KIB).max(64) as u64) >> (VGEN_SHIFT - 10)).next_power_of_two() as usize;
+        let (a, b) = (a / per * per, (b / per + 1) * per - 1);
+        self.cgen.get(a..=b.min(self.cgen.len().saturating_sub(1))).and_then(|g| g.iter().copied().max()).unwrap_or(self.wgen)
+    }
+
+    /// Guest [a, b) of the window stopped being current: generation `g`.
+    fn bump(&mut self, a: u64, b: u64, g: u64, src: u8) {
+        let (i, j) = (((a.max(self.lo) - self.lo) >> VGEN_SHIFT) as usize, ((b.max(a + 1) - 1).min(self.hi - 1).saturating_sub(self.lo) >> VGEN_SHIFT) as usize);
+        for c in self.cgen.iter_mut().take(j + 1).skip(i) {
+            *c = g;
+        }
+        if perf_on() {
+            for c in self.csrc.iter_mut().take(j + 1).skip(i) {
+                *c = src;
+            }
+        }
+    }
+
+    /// What last invalidated the parts of [base, base+size) newer than
+    /// generation `g` (`VBIND_MISS_SRC_NAMES`).
+    fn bump_src(&self, base: u64, size: u64, g: u64) -> usize {
+        let (a, b) = (((base.max(self.lo) - self.lo) >> VGEN_SHIFT) as usize, ((base + size.max(1) - 1).min(self.hi - 1).saturating_sub(self.lo) >> VGEN_SHIFT) as usize);
+        (a..=b.min(self.cgen.len().saturating_sub(1))).filter(|&c| self.cgen[c] > g).max_by_key(|&c| self.cgen[c]).map_or(5, |c| self.csrc[c] as usize)
+    }
+}
+
 struct VWindow {
     lo: u64,
     hi: u64,
@@ -541,71 +1017,132 @@ struct VWindow {
     mem: vk::DeviceMemory,
     /// Pages holding current guest data (bit per 4 KiB page).
     valid: Vec<u64>,
+    /// Pages any binding has covered since the window was made (VRAM report).
+    touched: Vec<u64>,
     /// Per 64 KiB block: epoch of the last CPU-write check, write-tracker
     /// stamp it established.
     checked: Vec<u64>,
     stamp: Vec<u64>,
     /// Frame of the last binding served (released under VRAM pressure).
     last_used: u64,
-    /// VRAM held: the whole window, or for a sparse one its bound granules.
-    bytes: u64,
-    /// Sparse residency (`Ctx::sparse`, `tune vsparse`): memory is bound per
-    /// granule where bindings use the window; most of a window's span is
-    /// never used (856 of 3,109 MiB held current pages in the Shrine).
-    sparse: Option<SparseWin>,
-    /// Made under VRAM pressure (level 2+, `tune vc_pressure`).
-    pressured: bool,
+    /// Changes whenever pages of the window stop being current (unique
+    /// across windows: `Renderer::vgen`), for `Renderer::vbind`.
+    wgen: u64,
+    /// The same per 4 MiB of the window (`VGEN_SHIFT`): bindings in one part
+    /// stay served while other parts change (`vbind`).
+    cgen: Vec<u64>,
+    /// Per part: the source of its last invalidation (SOTC_PERF miss reasons).
+    csrc: Vec<u8>,
+    /// Sparse windows (`Ctx::sparse`): `mem` is null, memory is bound block
+    /// by block on first use, so a window costs what has been bound of it.
+    sparse: Option<SparseMem>,
 }
 
-struct SparseWin {
-    /// Bytes per granule (a multiple of the sparse block size), the
-    /// buffer's memory size, its granule count and memory type.
-    granule: u64,
-    size: u64,
-    granules: usize,
-    mem_type: u32,
-    /// Bit per granule with memory bound; the memory objects.
-    bound: Vec<u64>,
-    mems: Vec<vk::DeviceMemory>,
+struct SparseMem {
+    /// Block size (the buffer's memory alignment: 64 KiB on NVIDIA).
+    block: u64,
+    /// Bound blocks (bit per block) and their memory.
+    resident: Vec<u64>,
+    bound: Vec<(vk::DeviceMemory, u64)>,
 }
 
-/// Retires a released mirror window (destroyed, and its memory freed, once
-/// the batches up to `seq` have completed); returns the VRAM it held.
-fn retire_vwindow(retired: &mut Vec<(u64, Retired)>, w: VWindow, seq: u64) -> u64 {
-    retired.push((seq, Retired::Buffer(w.buf, w.mem)));
-    if let Some(sp) = w.sparse {
-        // (After the buffer: its memory is freed once it is destroyed.)
-        for m in sp.mems {
-            retired.push((seq, Retired::Memory(m)));
+impl VWindow {
+    /// Device memory the window holds.
+    fn bytes(&self) -> u64 {
+        self.sparse.as_ref().map_or(self.hi - self.lo, |s| s.bound.len() as u64 * s.block)
+    }
+
+    /// The window's buffer and memory, to free once unused.
+    fn retire(self) -> Retired {
+        Retired::Window(self.buf, self.mem, self.sparse.map_or(Vec::new(), |s| s.bound))
+    }
+}
+
+/// Mirror windows with memory bound block by block (`Ctx::sparse`;
+/// SOTC_SPARSE=0 turns sparse buffers off).
+fn sparse_mirrors() -> bool {
+    ctx().sparse
+}
+
+/// Device memory for sparse mirror windows: `SPARSE_CHUNK` allocations cut
+/// into blocks, returned to the free list when a window is released; chunks
+/// with no block in use are freed under VRAM pressure (`trim`).
+struct BlockPool {
+    block: u64,
+    /// Memory type index (device-local, allowed for the window buffers).
+    ty: u32,
+    /// Chunks (by raw handle) and how many of their blocks are free.
+    chunks: FastMap<u64, (vk::DeviceMemory, u64)>,
+    free: Vec<(vk::DeviceMemory, u64)>,
+}
+
+const SPARSE_CHUNK: u64 = 16 << 20;
+
+impl BlockPool {
+    fn take(&mut self) -> Option<(vk::DeviceMemory, u64)> {
+        if self.free.is_empty() {
+            let req = vk::MemoryRequirements { size: SPARSE_CHUNK, alignment: self.block, memory_type_bits: 1 << self.ty };
+            let mem = ctx().alloc(req, vk::MemoryPropertyFlags::DEVICE_LOCAL).ok()?;
+            let n = SPARSE_CHUNK / self.block;
+            self.chunks.insert(vk::Handle::as_raw(mem), (mem, n));
+            self.free.extend((0..n).rev().map(|i| (mem, i * self.block)));
+        }
+        let b = self.free.pop()?;
+        if let Some(c) = self.chunks.get_mut(&vk::Handle::as_raw(b.0)) {
+            c.1 -= 1;
+        }
+        Some(b)
+    }
+
+    fn give(&mut self, blocks: impl IntoIterator<Item = (vk::DeviceMemory, u64)>) {
+        for b in blocks {
+            if let Some(c) = self.chunks.get_mut(&vk::Handle::as_raw(b.0)) {
+                c.1 += 1;
+            }
+            self.free.push(b);
         }
     }
-    w.bytes
+
+    /// Frees the chunks no window uses; returns the bytes freed.
+    fn trim(&mut self) -> u64 {
+        let n = SPARSE_CHUNK / self.block;
+        let empty: FastSet<u64> = self.chunks.iter().filter(|(_, c)| c.1 == n).map(|(k, _)| *k).collect();
+        if empty.is_empty() {
+            return 0;
+        }
+        self.free.retain(|b| !empty.contains(&vk::Handle::as_raw(b.0)));
+        for k in &empty {
+            if let Some((m, _)) = self.chunks.remove(k) {
+                ctx().free(m);
+            }
+        }
+        empty.len() as u64 * SPARSE_CHUNK
+    }
 }
 
 const VWIN_SHIFT: u32 = 28;
 const VCACHE_MIN: u64 = 64 << 10;
 const VCACHE_MAX: u64 = 64 << 20;
 const VWIN_SIZE: u64 = (1 << VWIN_SHIFT) + VCACHE_MAX;
-const VCACHE_BUDGET: u64 = 4 << 30;
-
-/// Smallest buffer bindings served from VRAM mirror windows: read-only
-/// (`tune vc_min_read`) or written (`tune vc_min_write`) ones, in bytes;
-/// smaller ones go through the ring (reads) or a device-ring copy (writes,
-/// with setup copies and forwards). Windows are made for bindings this small
-/// only when they are sparse (cheap until used); `VCACHE_MIN` otherwise.
-fn vc_min(written: bool) -> u64 {
-    let t = if written { crate::tune::VC_MIN_WRITE } else { crate::tune::VC_MIN_READ };
-    (crate::tune::get(t).max(4) as u64).next_multiple_of(4)
+/// VRAM for mirror windows: a third of the largest device-local heap, at
+/// most 4 GiB (cards with 12 GB or more: 4 GiB).
+fn vcache_budget() -> u64 {
+    static B: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *B.get_or_init(|| {
+        let mp = &ctx().mem_props;
+        let heap = mp.memory_heaps[..mp.memory_heap_count as usize].iter().filter(|h| h.flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL)).map(|h| h.size).max().unwrap_or(0);
+        let b = (heap / 3).clamp(256 << 20, 4 << 30);
+        crate::info!("VRAM mirrors: up to {} MiB (device-local heap {} MiB)", b >> 20, heap >> 20);
+        b
+    })
 }
-
-/// Granule of sparse mirror windows in bytes (`tune vsparse`, KiB), 0 for
-/// whole-span windows (also without sparse residency).
-fn vsparse_granule() -> u64 {
-    if !ctx().sparse {
-        return 0;
-    }
-    (crate::tune::get(crate::tune::VSPARSE).max(0) as u64) << 10
-}
+/// Entries of the mirror binding cache (`MemModel::vbind`) and of
+/// `ImgState::tex_paths` before they start afresh.
+const VBIND_MAX: usize = 16 << 10;
+const TEX_PATHS_MAX: usize = 16 << 10;
+/// Largest read-only copy `upload_guest_ro` puts in the BAR ring (bigger
+/// ones would take a segment's room from many small ones).
+const BAR_UPLOAD_MAX: u64 = 64 << 10;
 
 /// VRAM pressure level from this process's device-local usage and budget
 /// (`Ctx::vram`): 0 below 70 %, 1 below 85 %, 2 below 95 %, 3 above; 0
@@ -625,6 +1162,22 @@ fn vram_pressure(usage: u64, budget: u64) -> u8 {
 /// Frames an evictable image may go unused before it is evicted, by
 /// pressure level (from level 2 on, VRAM mirror windows too).
 const EVICT_AGE: [u64; 4] = [5400, 600, 120, 30];
+
+/// Largest CPU-sourced texture `tune evict_small` evicts (and the frames it
+/// must have gone unused).
+const SMALL_IMAGE_BYTES: u64 = 64 << 10;
+const SMALL_IMAGE_AGE: u64 = 600;
+const SMALL_PER_PASS: usize = 256;
+/// `tune evict_small 2`: small images with the same creation parameters idle
+/// for this many frames beyond the most recently used `RECYCLE_KEEP` of them
+/// are evicted at once (into the pool).
+const RECYCLE_AGE: u64 = 30;
+const RECYCLE_KEEP: usize = 16;
+/// Small images kept for reuse at most (`Renderer::image_pool`).
+const IMAGE_POOL_MAX: usize = 512;
+/// Image bounds (`Renderer::img_bases`) up to this are "near": a buffer
+/// write is checked against them within this distance.
+const IMG_NEAR_BYTES: u64 = 4 << 20;
 
 /// Without VRAM pressure (levels 0 and 1), a housekeeping pass evicts at
 /// most this many images / bytes (the oldest first) and destroys at most
@@ -647,6 +1200,10 @@ fn mip_stat(i: usize) {
 
 /// Images uploaded by `gpu_texture_levels` to verify (SOTC_GPU_TEX_VERIFY).
 static VERIFY_QUEUE: parking_lot::Mutex<Vec<(ImageKey, Tsharp, u32)>> = parking_lot::Mutex::new(Vec::new());
+/// Volumes `gpu_volume_validate` detiled, to check at the next flip
+/// (SOTC_VOLUME_CHECK): image, descriptor, depth, bits per element, bytes,
+/// the write stamp of the detile.
+static VOLUME_CHECKS: parking_lot::Mutex<Vec<(ImageKey, Tsharp, u32, u32, u64, u64)>> = parking_lot::Mutex::new(Vec::new());
 
 /// Shadow copies (`shadow_view`, `depth_shadow_view`) live at the guest
 /// base with bit 62 or 63 flipped.
@@ -662,15 +1219,53 @@ fn evictable(k: &ImageKey, i: &Image) -> bool {
     (!i.gpu_written || is_shadow(k)) && !i.guest_stale
 }
 
+/// An indirect draw recorded with GPU-read arguments: their device copy
+/// (buffer, offset), indexed (5 dwords) or not (4), the vertex stage's SGPR
+/// data dwords that receive the base vertex and start instance, and the
+/// index buffer's size in indices.
+struct IndirectDraw {
+    buf: vk::Buffer,
+    off: u64,
+    indexed: bool,
+    vtx: Option<u32>,
+    inst: Option<u32>,
+    indices: u32,
+}
+
 /// Vulkan objects released by the caches, destroyed once the batches that
 /// may use them have completed.
 enum Retired {
-    Image(vk::Image, vk::DeviceMemory, Vec<vk::ImageView>),
+    Image(vk::Image, super::suballoc::ImageMem, Vec<vk::ImageView>),
+    /// A small evicted image for the pool once the GPU is done with it.
+    Pooled(ImageKey, resources::PooledImage),
     Buffer(vk::Buffer, vk::DeviceMemory),
-    /// Memory bound to a sparse buffer retired before it.
-    Memory(vk::DeviceMemory),
+    /// A mirror window: its buffer, whole memory (null when sparse), the
+    /// sparse blocks bound to it (back to the pool).
+    Window(vk::Buffer, vk::DeviceMemory, Vec<(vk::DeviceMemory, u64)>),
     /// A persistent descriptor set (pool, set).
     Set(vk::DescriptorPool, vk::DescriptorSet),
+}
+
+/// `spans` minus the ranges `cut` (all half-open, in the same units).
+fn subtract_ranges(spans: &[(u64, u64)], cut: &[(u64, u64)]) -> Vec<(u64, u64)> {
+    let mut out: Vec<(u64, u64)> = spans.to_vec();
+    for &(c, d) in cut {
+        let mut next = Vec::with_capacity(out.len() + 1);
+        for (x, y) in out {
+            if d <= x || y <= c {
+                next.push((x, y));
+                continue;
+            }
+            if x < c {
+                next.push((x, c));
+            }
+            if d < y {
+                next.push((d, y));
+            }
+        }
+        out = next;
+    }
+    out
 }
 
 /// Bit helpers for `VWindow::valid`: set or clear bits [a, b).
@@ -837,12 +1432,107 @@ fn clear_color_for(format: vk::Format, e: &[u8]) -> Option<vk::ClearColorValue> 
     Some(vk::ClearColorValue { float32: c })
 }
 
+/// Guest pages with GPU writes not completed yet, as disjoint page
+/// intervals [start, end) -> sequence number of the newest batch writing
+/// them. Sequence numbers only grow, so a new write's interval replaces what
+/// it overlaps (one map operation per write instead of one per page: a 6 MiB
+/// buffer had 1,536 hash-map inserts per batch).
+/// Writes of up to `SMALL_PAGES` pages go to a map by page instead (`small`;
+/// the Trico battle's ~100,000 small written bindings a second each cost
+/// a few B-tree operations: ~2% of the graphics CP); a page's batch is the
+/// newer of the two.
+#[derive(Default)]
+struct PageSeqs(std::collections::BTreeMap<u64, (u64, u64)>, FastMap<u64, u64>);
+
+const SMALL_PAGES: u64 = 2;
+
+impl PageSeqs {
+    /// Pages [lo, hi) are written by batch `seq` (>= every sequence noted).
+    /// (`tune page_seqs_small` 0: every write in the B-tree, as before.)
+    fn insert(&mut self, lo: u64, hi: u64, seq: u64) {
+        if hi - lo <= SMALL_PAGES && crate::tune::get(crate::tune::PAGE_SEQS_SMALL) != 0 {
+            for p in lo..hi {
+                self.1.insert(p, seq);
+            }
+            return;
+        }
+        let (mut lo, mut hi) = (lo, hi);
+        // Overlapping intervals: the parts outside [lo, hi) stay.
+        let over: smallvec::SmallVec<[(u64, (u64, u64)); 4]> = self.0.range(..hi).rev().take_while(|&(_, &(e, _))| e > lo).map(|(&s, &v)| (s, v)).collect();
+        for (s, (e, q)) in over {
+            self.0.remove(&s);
+            if s < lo {
+                self.0.insert(s, (lo, q));
+            }
+            if e > hi {
+                self.0.insert(hi, (e, q));
+            }
+        }
+        // (Neighbours of the same batch merge.)
+        if let Some((&s, &(e, q))) = self.0.range(..lo).next_back() {
+            if e == lo && q == seq {
+                self.0.remove(&s);
+                lo = s;
+            }
+        }
+        if let Some(&(e, q)) = self.0.get(&hi) {
+            if q == seq {
+                self.0.remove(&hi);
+                hi = e;
+            }
+        }
+        self.0.insert(lo, (hi, seq));
+    }
+
+    /// Entries of batch `from` overlapping pages [lo, hi) - a range `insert`
+    /// was given - become batch `to`.
+    fn renumber(&mut self, lo: u64, hi: u64, from: u64, to: u64) {
+        // (Small ranges in the map; in the B-tree too, where the knob had
+        // put them before it was switched.)
+        if hi - lo <= SMALL_PAGES {
+            for p in lo..hi {
+                if let Some(q) = self.1.get_mut(&p).filter(|q| **q == from) {
+                    *q = to;
+                }
+            }
+        }
+        let start = self.0.range(..=lo).next_back().filter(|&(_, &(e, _))| e > lo).map_or(lo, |(&s, _)| s);
+        for (_, v) in self.0.range_mut(start..hi) {
+            if v.1 == from {
+                v.1 = to;
+            }
+        }
+    }
+
+    /// The batch of the newest pending write to `page`, if any.
+    fn get(&self, page: u64) -> Option<u64> {
+        let t = self.0.range(..=page).next_back().filter(|&(_, &(e, _))| e > page).map(|(_, &(_, q))| q);
+        match (t, self.1.get(&page)) {
+            (Some(a), Some(&b)) => Some(a.max(b)),
+            (a, b) => a.or(b.copied()),
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.0.len() + self.1.len()
+    }
+
+    /// Forgets writes of batches up to `done`.
+    fn retain_after(&mut self, done: u64) {
+        self.0.retain(|_, &mut (_, q)| q > done);
+        self.1.retain(|_, q| *q > done);
+    }
+}
+
 /// Disjoint, merged byte intervals [lo, hi), plus a small cache of recent
 /// insertions (intervals only grow, so an exact repeat is covered).
 #[derive(Default)]
 pub struct Ranges(std::collections::BTreeMap<u64, u64>, [(u64, u64); 16]);
 
 impl Ranges {
+    pub const fn new() -> Ranges {
+        Ranges(std::collections::BTreeMap::new(), [(0, 0); 16])
+    }
     pub fn insert(&mut self, lo: u64, hi: u64) {
         let hi = hi.max(lo + 1);
         let slot = ((lo ^ hi) >> 4) as usize & 15;
@@ -877,13 +1567,61 @@ impl Ranges {
     }
 }
 
+/// What CP threads check before they access guest memory directly, without
+/// taking the renderer lock (`tune cp_sync_view`): the current batch's
+/// pending GPU writes (write-backs at its completion, in-place stores) and
+/// in-place reads, entered when the renderer records them and cleared once
+/// the batch's completion is queued (where `wait_overlapping` and the CP's
+/// completion checks see them); and the CP's direct writes, whose mirror and
+/// upload-cache invalidations the renderer applies before its next command
+/// (`drain_cp_writes`). A CP thread's own earlier commands are always
+/// entered; another queue's command being recorded meanwhile is unordered
+/// with the access, as it is on the hardware without a wait between them.
+pub struct CpView {
+    pending: Ranges,
+    reads: Ranges,
+    cp_writes: Vec<(u64, u64)>,
+}
+
+static CP_VIEWS: [parking_lot::Mutex<CpView>; 2] = [const { parking_lot::Mutex::new(CpView { pending: Ranges::new(), reads: Ranges::new(), cp_writes: Vec::new() }) }; 2];
+
+/// The CP view of renderer instance `inst` (`queue_inst`).
+fn cp_view(inst: usize) -> &'static parking_lot::Mutex<CpView> {
+    &CP_VIEWS[inst]
+}
+static CP_WRITES_QUEUED: [std::sync::atomic::AtomicBool; 2] = [const { std::sync::atomic::AtomicBool::new(false) }; 2];
+
+fn cp_view_on() -> bool {
+    crate::tune::get(crate::tune::CP_SYNC_VIEW) != 0
+}
+
+/// A recording context's part of a submission (`Renderer::close_ctx`).
+struct Closed {
+    recording: bool,
+    cmds: smallvec::SmallVec<[vk::CommandBuffer; 2]>,
+    pending: Vec<PendingWrite>,
+    dev_writes: Vec<(u64, vk::Buffer, u64, u64)>,
+    zc_writes: Vec<(u64, u64)>,
+    zc_reads: Ranges,
+    lazy: Option<u64>,
+    batch_copies: u64,
+    sparse_binds: Vec<(vk::Buffer, Vec<vk::SparseMemoryBind>)>,
+    ring_ptr: *mut u8,
+}
+
 /// Work performed (in submission order) when a batch completes.
 struct Completion {
     seq: u64,
+    /// The renderer instance that submitted it.
+    inst: u8,
     fence: vk::Fence,
     /// The batch's start/end timestamps (null: none).
     exec: vk::QueryPool,
+    /// The host rings holding the write-backs' data: the graphics queue's
+    /// context's, and the compute queues' for those marked in `wb_cs`.
     ring_ptr: *mut u8,
+    ring_ptr_cs: *mut u8,
+    wb_cs: Vec<bool>,
     writebacks: Vec<(u64, u64, u64)>,
     /// Per write-back: the host-ring offset and dwords of its page bitmap
     /// when only marked pages were copied out (and are written back).
@@ -898,6 +1636,8 @@ struct Completion {
     zc_writes: Vec<(u64, u64)>,
     /// Guest ranges the batch reads in place (CP writes must wait for them).
     zc_reads: Ranges,
+    /// Per write-back: whether it is of data the VRAM mirror holds (`lazywb`).
+    wb_mirror: Vec<bool>,
     actions: Vec<super::cp::EopAction>,
     submitted: std::time::Instant,
     /// Timestamp query pool and the label of each written timestamp.
@@ -906,6 +1646,8 @@ struct Completion {
     /// scans for pending CPU-performed writes check it first (they run for
     /// every bound buffer and texture: ~3% of the GPU thread at 38 fps).
     cpu_span: Option<(u64, u64)>,
+    /// Bounds of `writebacks` and `zc_writes` (`writeback_in_flight`).
+    wb_span: Option<(u64, u64)>,
 }
 
 impl Completion {
@@ -924,22 +1666,145 @@ unsafe impl Sync for Completion {}
 /// until its write-backs and actions have been performed, so scans for
 /// pending guest-memory writes see it for its whole lifetime.
 static COMPLETIONS: parking_lot::Mutex<std::collections::VecDeque<std::sync::Arc<Completion>>> = parking_lot::Mutex::new(std::collections::VecDeque::new());
-/// The blocks of the guest ranges `COMPLETIONS` entries still write
-/// (write-backs, zero-copy writes, end-of-pipe writes): the overlap scans
-/// check it first. Added before an entry is queued, removed after it left.
-static INFLIGHT: parking_lot::Mutex<Option<BlockIndex>> = parking_lot::Mutex::new(None);
-
-fn completion_ranges(c: &Completion) -> impl Iterator<Item = (u64, u64)> + '_ {
-    c.writebacks.iter().map(|&(w, _, n)| (w, n)).chain(c.zc_writes.iter().copied()).chain(c.actions.iter().filter_map(|a| a.span()))
-}
-
-/// Whether a submitted, not yet completed batch may write guest memory in
-/// [addr, addr+len) (false: certainly not).
-fn inflight_maybe(addr: u64, len: u64) -> bool {
-    crate::tune::get(crate::tune::WB_INDEX) == 0 || INFLIGHT.lock().as_ref().is_some_and(|ix| ix.any(addr, len))
-}
 static COMPLETIONS_CV: parking_lot::Condvar = parking_lot::Condvar::new();
+
+/// Write-back, in-place and end-of-pipe write ranges of the batches in
+/// `COMPLETIONS`, counted per 64 KiB granule (2 MiB until the Trico battle,
+/// where GPU-written ranges are everywhere and nearly every upload's check
+/// fell through to the scan; hashed into the table: a count
+/// may stand for several granules - false positives only), so
+/// `writeback_in_flight` and `cpu_writeback_in_flight` take the lock only
+/// where one may overlap (`tune scan_index`). Counted when a completion is
+/// queued, uncounted after it left the queue.
+static INFLIGHT_WB: [std::sync::atomic::AtomicU32; INFLIGHT_SLOTS] = [const { std::sync::atomic::AtomicU32::new(0) }; INFLIGHT_SLOTS];
+/// In-flight ranges too wide for the table: checks then take the lock.
+static INFLIGHT_WIDE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+const INFLIGHT_SLOTS: usize = 65536;
+const INFLIGHT_SHIFT: u32 = 16;
+
+fn inflight_count(c: &Completion, add: bool) {
+    use std::sync::atomic::Ordering::AcqRel;
+    let bump = |a: &std::sync::atomic::AtomicU32| {
+        if add {
+            a.fetch_add(1, AcqRel);
+        } else {
+            a.fetch_sub(1, AcqRel);
+        }
+    };
+    let range = |lo: u64, n: u64| {
+        let (g0, g1) = (lo >> INFLIGHT_SHIFT, lo.saturating_add(n.max(1) - 1) >> INFLIGHT_SHIFT);
+        if g1 - g0 >= INFLIGHT_SLOTS as u64 {
+            bump(&INFLIGHT_WIDE);
+        } else {
+            for g in g0..=g1 {
+                bump(&INFLIGHT_WB[g as usize & (INFLIGHT_SLOTS - 1)]);
+            }
+        }
+    };
+    for &(w, _, n) in &c.writebacks {
+        range(w, n);
+    }
+    for &(w, n) in &c.zc_writes {
+        range(w, n);
+    }
+    for (a, n) in c.actions.iter().filter_map(|a| a.span()) {
+        range(a, n);
+    }
+}
+
+/// Whether a batch in flight may write back, write in place or perform an
+/// end-of-pipe write into [addr, addr+len) (`INFLIGHT_WB`; true: look at
+/// `COMPLETIONS`).
+fn inflight_maybe(addr: u64, len: u64) -> bool {
+    use std::sync::atomic::Ordering::Acquire;
+    if crate::tune::get(crate::tune::SCAN_INDEX) == 0 || INFLIGHT_WIDE.load(Acquire) != 0 {
+        return true;
+    }
+    let (g0, g1) = (addr >> INFLIGHT_SHIFT, addr.saturating_add(len.max(1) - 1) >> INFLIGHT_SHIFT);
+    g1 - g0 >= INFLIGHT_SLOTS as u64 || (g0..=g1).any(|g| INFLIGHT_WB[g as usize & (INFLIGHT_SLOTS - 1)].load(Acquire) != 0)
+}
+
+/// Guest ranges by 64 KiB block in a filter of `64 * N` bits (a batch's
+/// write-backs: `BatchCtx::wb_bloom`; the upload-reuse entries:
+/// `reuse_bloom`): false positives only.
+fn bloom_bit<const N: usize>(block: u64) -> usize {
+    (block.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> (64 - (64 * N).trailing_zeros())) as usize
+}
+
+fn bloom_add<const N: usize>(f: &mut [u64; N], base: u64, size: u64) {
+    let (b0, b1) = (base >> 16, base.saturating_add(size.max(1) - 1) >> 16);
+    if b1 - b0 >= 64 {
+        *f = [u64::MAX; N];
+        return;
+    }
+    for b in b0..=b1 {
+        let i = bloom_bit::<N>(b);
+        f[i >> 6] |= 1 << (i & 63);
+    }
+}
+
+/// Whether a range the filter holds may overlap [base, base+size).
+fn bloom_maybe<const N: usize>(f: &[u64; N], base: u64, size: u64) -> bool {
+    if crate::tune::get(crate::tune::SCAN_INDEX) == 0 {
+        return true;
+    }
+    let (b0, b1) = (base >> 16, base.saturating_add(size.max(1) - 1) >> 16);
+    b1 - b0 >= 64 || (b0..=b1).any(|b| {
+        let i = bloom_bit::<N>(b);
+        f[i >> 6] >> (i & 63) & 1 != 0
+    })
+}
+
+/// Whether the write-backs of `cx`'s batch may overlap [base, base+size):
+/// from their merged ranges (`tune wb_ranges`), else their bloom filter -
+/// which a single write-back of 4 MiB or more fills.
+fn wb_maybe(cx: &BatchCtx, base: u64, size: u64) -> bool {
+    if crate::tune::get(crate::tune::WB_RANGES) == 0 || crate::tune::get(crate::tune::SCAN_INDEX) == 0 {
+        return bloom_maybe(&cx.wb_bloom, base, size);
+    }
+    cx.wb_ranges.overlaps(base, base.saturating_add(size.max(1)))
+}
 static DONE: parking_lot::Mutex<u64> = parking_lot::Mutex::new(0);
+
+/// Engine copy kernels done in guest memory by the CPU (`Renderer::cpu_copy`).
+pub static CPU_COPIES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// SOTC_PERF: dispatches by queue class (graphics, compute) that bound other
+/// resources than / the same as the command before them (`last_dispatch_sig`).
+pub static DISPATCH_REPEATS: [[std::sync::atomic::AtomicU64; 4]; 2] = [[const { std::sync::atomic::AtomicU64::new(0) }; 4], [const { std::sync::atomic::AtomicU64::new(0) }; 4]];
+
+/// SOTC_PERF frame tail: the batch that ends a frame (`tail_mark`) and when
+/// its fence signalled and its actions were performed (`tail_ns`).
+static TAIL_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
+static TAIL_FENCE_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static TAIL_DONE_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Nanoseconds on one clock since its first use (frame tail statistics).
+pub fn tail_ns() -> u64 {
+    static T0: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    T0.get_or_init(std::time::Instant::now).elapsed().as_nanos() as u64
+}
+
+/// The frame's work ends with batch `seq`: its completion is timed.
+pub fn tail_mark(seq: u64) {
+    use std::sync::atomic::Ordering::*;
+    TAIL_DONE_NS.store(0, SeqCst);
+    TAIL_FENCE_NS.store(0, SeqCst);
+    TAIL_SEQ.store(seq, SeqCst);
+    // (Completed already.)
+    if *DONE.lock() >= seq {
+        let now = tail_ns();
+        let _ = TAIL_FENCE_NS.compare_exchange(0, now, SeqCst, SeqCst);
+        let _ = TAIL_DONE_NS.compare_exchange(0, now, SeqCst, SeqCst);
+    }
+}
+
+/// When the frame's last batch signalled its fence and when its actions were
+/// done (`tail_ns`; 0: not yet).
+pub fn tail_times() -> (u64, u64) {
+    use std::sync::atomic::Ordering::*;
+    let done = TAIL_DONE_NS.load(SeqCst);
+    (TAIL_FENCE_NS.load(SeqCst), done)
+}
 static DONE_CV: parking_lot::Condvar = parking_lot::Condvar::new();
 /// Diagnostics (SOTC_PERF): host-observed GPU busy time and CP waits for
 /// pending guest-memory writes, in nanoseconds.
@@ -965,21 +1830,154 @@ pub static WB_NS_SUM: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU6
 pub static WB_RESETS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub static WB_RESET_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// Batches submitted by renderer instance (SOTC_PERF).
+pub static INST_BATCHES: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// The last batch sequence number assigned (all renderer instances).
+pub fn submitted_seq() -> u64 {
+    *SUBMIT_SEQ.lock()
+}
+
 fn push_completion(mut c: Completion) {
+    if perf_on() {
+        INST_BATCHES[c.inst as usize & 1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
     let spans = c.writebacks.iter().map(|&(w, _, n)| (w, w + n)).chain(c.actions.iter().filter_map(|a| a.span()).map(|(a, n)| (a, a + n)));
     c.cpu_span = spans.reduce(|x, y| (x.0.min(y.0), x.1.max(y.1)));
-    {
-        let mut g = INFLIGHT.lock();
-        let ix = g.get_or_insert_with(BlockIndex::default);
-        for (b, n) in completion_ranges(&c) {
-            ix.add(b, n);
-        }
-    }
+    c.wb_span = c.writebacks.iter().map(|&(w, _, n)| (w, w + n)).chain(c.zc_writes.iter().map(|&(w, n)| (w, w + n))).reduce(|x, y| (x.0.min(y.0), x.1.max(y.1)));
+    inflight_count(&c, true);
     COMPLETIONS.lock().push_back(std::sync::Arc::new(c));
     COMPLETIONS_CV.notify_one();
-    // (Its end-of-pipe values are pending now: waiters may proceed.)
-    super::labels_changed();
+    // (Its end-of-pipe writes now meet waits in GPU order: `pending_label_value`.)
+    labels_changed();
 }
+
+/// Generation of the memory that command-processor waits poll: bumped when a
+/// batch is submitted (its end-of-pipe writes become pending values) or
+/// completes (they and its write-backs land), and when a CP writes memory.
+/// WAIT_REG_MEM and MEM_SEMAPHORE waits sleep until it changes or a poll
+/// interval passes, on a per-thread event and high-resolution timer (each
+/// `thread::sleep` of the old 100 us polls created and closed a timer: ~12%
+/// of the graphics CP in the cave).
+static LABEL_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Events of the threads blocked in `wait_labels`.
+static LABEL_WAITERS: parking_lot::Mutex<Vec<usize>> = parking_lot::Mutex::new(Vec::new());
+
+pub fn labels_changed() {
+    LABEL_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    for &e in LABEL_WAITERS.lock().iter() {
+        unsafe { windows_sys::Win32::System::Threading::SetEvent(e as _) };
+    }
+}
+
+/// The current generation (read before testing a wait's condition).
+pub fn label_gen() -> u64 {
+    LABEL_GEN.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// Waits until the generation moves past `seen`, at most `timeout` (memory
+/// the title's CPU threads write is only seen by polling).
+pub fn wait_labels(seen: u64, timeout: std::time::Duration) {
+    use windows_sys::Win32::System::Threading::*;
+    if crate::tune::get(crate::tune::CP_WAIT_NOTIFY) == 0 {
+        std::thread::sleep(std::time::Duration::from_micros(100));
+        return;
+    }
+    thread_local! {
+        // (Auto-reset event, synchronization timer; kept for the thread's life.)
+        static HANDLES: (usize, usize) = unsafe {
+            let ev = CreateEventW(std::ptr::null(), 0, 0, std::ptr::null());
+            let tm = CreateWaitableTimerExW(std::ptr::null(), std::ptr::null(), CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+            (ev as usize, tm as usize)
+        };
+        // When the armed timer fires (None: not armed, or it fired).
+        static TIMER_DUE: std::cell::Cell<Option<std::time::Instant>> = const { std::cell::Cell::new(None) };
+    }
+    HANDLES.with(|&(ev, tm)| {
+        if ev == 0 || tm == 0 {
+            std::thread::sleep(timeout);
+            return;
+        }
+        LABEL_WAITERS.lock().push(ev);
+        if label_gen() == seen {
+            // A timer still armed by an earlier wait that a label change
+            // ended fires within the poll interval anyway: kept rather than
+            // re-armed per wake-up (`tune wait_timer_keep`).
+            let now = std::time::Instant::now();
+            let keep = crate::tune::get(crate::tune::WAIT_TIMER_KEEP) != 0 && TIMER_DUE.get().is_some_and(|t| t > now);
+            unsafe {
+                if !keep {
+                    // (Relative due time in 100 ns units.)
+                    let due = -((timeout.as_nanos() / 100).max(1) as i64);
+                    SetWaitableTimer(tm as _, &due, 0, None, std::ptr::null(), 0);
+                    TIMER_DUE.set(Some(now + timeout));
+                }
+                let hs = [ev as _, tm as _];
+                if WaitForMultipleObjects(2, hs.as_ptr(), 0, INFINITE) == windows_sys::Win32::Foundation::WAIT_OBJECT_0 + 1 {
+                    TIMER_DUE.set(None);
+                }
+            }
+        }
+        let mut w = LABEL_WAITERS.lock();
+        if let Some(i) = w.iter().position(|&x| x == ev) {
+            w.swap_remove(i);
+        }
+        // (An event set after this returns makes the next wait return at
+        // once: one extra test.)
+    });
+}
+
+/// The submitted batch whose graphics-interrupt actions may be performed
+/// early (`tune early_eop`; 0: none), and how often they were.
+static EARLY_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static EARLY_DONE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// SOTC_PERF, at each early performance: batches in flight, their eager
+/// write-backs (count, bytes), in-place writes and reads, other end-of-pipe
+/// writes, and times nothing of that was in flight.
+pub static EARLY_INFLIGHT: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
+
+/// `tune early_eop`: performs the pending batch's end-of-pipe actions now if
+/// every compute queue is idle (they have consumed what the frame gave them:
+/// the title re-arms their labels once the frame is done) and it has not
+/// completed yet.
+pub fn try_early_eop() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let seq = EARLY_SEQ.load(SeqCst);
+    if seq == 0 || !super::compute_queues_idle() || EARLY_SEQ.compare_exchange(seq, 0, SeqCst, SeqCst).is_err() {
+        return;
+    }
+    let Some(c) = COMPLETIONS.lock().iter().find(|c| c.seq == seq).cloned() else { return };
+    if perf_on() {
+        // What the batches still in flight will do to guest memory at
+        // completion besides these actions (SOTC_PERF, `EARLY_INFLIGHT`).
+        let q = COMPLETIONS.lock();
+        let s = &EARLY_INFLIGHT;
+        use std::sync::atomic::Ordering::Relaxed;
+        s[0].fetch_add(q.len() as u64, Relaxed);
+        s[1].fetch_add(q.iter().map(|c| c.writebacks.len() as u64).sum(), Relaxed);
+        s[2].fetch_add(q.iter().map(|c| c.writebacks.iter().map(|w| w.2).sum::<u64>()).sum(), Relaxed);
+        s[3].fetch_add(q.iter().map(|c| c.zc_writes.len() as u64 + (!c.zc_reads.is_empty()) as u64).sum(), Relaxed);
+        s[4].fetch_add(q.iter().filter(|x| x.seq != seq).map(|c| c.actions.len() as u64).sum(), Relaxed);
+        s[5].fetch_add(q.iter().all(|x| x.writebacks.is_empty() && x.zc_writes.is_empty() && x.zc_reads.is_empty() && (x.seq == seq || x.actions.is_empty())) as u64, Relaxed);
+    }
+    {
+        // (The completion thread may be performing them already.)
+        let mut st = EARLY_STATE.lock();
+        if st.1 >= seq {
+            return;
+        }
+        st.0 = seq;
+    }
+    for a in &c.actions {
+        a.perform();
+    }
+    labels_changed();
+    EARLY_DONE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// (Batch whose actions `try_early_eop` performed, batch whose actions the
+/// completion thread performs or performed): each batch's are performed once.
+static EARLY_STATE: Mutex<(u64, u64)> = Mutex::new((0, 0));
 
 /// Waits for submitted batches, then performs their buffer write-backs and
 /// end-of-pipe actions in order.
@@ -1004,7 +2002,8 @@ fn completion_thread() {
                 }
             }
             let now = std::time::Instant::now();
-            let start = c.submitted.max(last_done);
+            // (Deferred batches: from the recorder's submit.)
+            let start = super::rec::submit_time(c.seq).unwrap_or(c.submitted).max(last_done);
             GPU_BUSY_NS.fetch_add(now.saturating_duration_since(start).as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
             last_done = now;
             if c.exec != vk::QueryPool::null() {
@@ -1019,23 +2018,43 @@ fn completion_thread() {
             record_profile(*pool, labels);
         }
         let tw = std::time::Instant::now();
+        let fence_ns = tail_ns();
         LAST_FENCE_NS.store((tw - tf).as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
         let mut wb_bytes = 0;
         {
             // (Write-backs of mirror-resident data are forgotten by the write
-            // watch together with their copy, one page run at a time under
-            // `mem::WRITE_WATCH_LOCK`: holding it for the whole batch kept the
-            // GPU thread's write-watch harvests waiting.)
+            // watch together with their copy: each copy is registered with
+            // `mem::forget_begin` until its reset; `tune ww_filter 0` also
+            // holds `mem::WRITE_WATCH_LOCK` meanwhile.)
+            let lock = crate::tune::get(crate::tune::WW_FILTER) == 0;
+            let mut ww = (lock && (!c.mirror_writes.is_empty() || c.wb_bits.iter().any(|b| b.is_some()))).then(|| crate::mem::WRITE_WATCH_LOCK.lock());
+            let probe = super::wbprobe::enabled();
+            // (`tune wb_lock_bump`: waiting write-watch queries go first
+            // between entries; each entry's copy and reset stay together.)
+            let bump = crate::tune::get(crate::tune::WB_LOCK_BUMP) != 0;
+            let fine = crate::tune::get(crate::tune::WB_LOCK_BUMP) >= 2;
             for (k, &(addr, off, size)) in c.writebacks.iter().enumerate() {
+                wb_log("write-back", addr, size, c.seq);
+                let ring_ptr = if c.wb_cs.get(k).copied().unwrap_or(false) { c.ring_ptr_cs } else { c.ring_ptr };
+                if bump && k > 0 {
+                    if let Some(g) = ww.as_mut() {
+                        parking_lot::MutexGuard::bump(g);
+                    }
+                }
+                if probe {
+                    super::wbprobe::before_write(addr, size);
+                }
+                super::lazywb::before_write(addr, size);
                 if let Some((bits, words)) = c.wb_bits.get(k).copied().flatten() {
                     // Marked pages only (mirror-resident data: the write watch
                     // forgets these writes too), in runs of consecutive pages:
                     // each reset is a system call costing tens of microseconds.
                     let head = addr & 0xFFF;
-                    let bm = unsafe { std::slice::from_raw_parts(c.ring_ptr.add(bits as usize) as *const u32, words as usize) };
+                    let bm = unsafe { std::slice::from_raw_parts(ring_ptr.add(bits as usize) as *const u32, words as usize) };
                     let pages = (head + size).div_ceil(4096);
                     let marked = |p: u64| bm.get((p / 32) as usize).is_some_and(|w| w >> (p % 32) & 1 != 0);
                     let mut page = 0;
+                    let mut runs = 0u32;
                     while page < pages {
                         if bm.get((page / 32) as usize).is_some_and(|&w| w == 0) {
                             page = (page / 32 + 1) * 32;
@@ -1049,47 +2068,112 @@ fn completion_thread() {
                         while page < pages && marked(page) {
                             page += 1;
                         }
+                        // (`wb_lock_bump 2`: waiting queries go between runs;
+                        // each run's copy and reset stay together.)
+                        if fine && runs > 0 {
+                            if let Some(g) = ww.as_mut() {
+                                parking_lot::MutexGuard::bump(g);
+                            }
+                        }
+                        runs += 1;
                         let start = (first * 4096).saturating_sub(head);
                         let end = (page * 4096 - head).min(size);
-                        let src = unsafe { std::slice::from_raw_parts(c.ring_ptr.add((off + start) as usize), (end - start) as usize) };
-                        let _ww = crate::mem::WRITE_WATCH_LOCK.lock();
+                        let src = unsafe { std::slice::from_raw_parts(ring_ptr.add((off + start) as usize), (end - start) as usize) };
+                        crate::mem::forget_begin(addr + start, end - start);
+                        super::wbprobe::note_range(addr + start, end - start, 1);
+                        // (Armed cold blocks there writable at once: the
+                        // copy would fault on each.)
+                        super::cpuwatch::touch(addr + start, end - start);
                         resources::copy_to_guest(src, addr + start);
                         let tr = std::time::Instant::now();
                         crate::mem::reset_write_watch(addr + start, end - start);
-                        drop(_ww);
+                        crate::mem::forget_end(addr + start, end - start);
                         WB_RESET_NS.fetch_add(tr.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
                         WB_RESETS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         wb_bytes += end - start;
                     }
+                    if probe {
+                        super::wbprobe::after_write(addr, size);
+                    }
+                    super::lazywb::after_write(addr, size, true);
                     continue;
                 }
-                let src = unsafe { std::slice::from_raw_parts(c.ring_ptr.add(off as usize), size as usize) };
+                let mirror = c.wb_mirror.get(k).copied().unwrap_or(false);
+                if fine && mirror && size > 256 << 10 {
+                    // (In 256 KiB pieces, each forgotten by the write watch
+                    // right after its copy, waiting queries in between.)
+                    // (Pieces end at 256 KiB-aligned addresses: whole pages.)
+                    let mut a = addr;
+                    while a < addr + size {
+                        let b = (((a >> 18) + 1) << 18).min(addr + size);
+                        if a > addr {
+                            if let Some(g) = ww.as_mut() {
+                                parking_lot::MutexGuard::bump(g);
+                            }
+                        }
+                        let src = unsafe { std::slice::from_raw_parts(ring_ptr.add((off + (a - addr)) as usize), (b - a) as usize) };
+                        crate::mem::forget_begin(a, b - a);
+                        super::wbprobe::note_range(a, b - a, 2);
+                        super::cpuwatch::touch(a, b - a);
+                        resources::copy_to_guest(src, a);
+                        crate::mem::reset_write_watch(a, b - a);
+                        crate::mem::forget_end(a, b - a);
+                        a = b;
+                    }
+                    wb_bytes += size;
+                    if probe {
+                        super::wbprobe::after_write(addr, size);
+                    }
+                    super::lazywb::after_write(addr, size, mirror);
+                    continue;
+                }
+                let src = unsafe { std::slice::from_raw_parts(ring_ptr.add(off as usize), size as usize) };
+                if mirror {
+                    crate::mem::forget_begin(addr, size);
+                }
+                super::wbprobe::note_range(addr, size, 3);
+                super::cpuwatch::touch(addr, size);
                 resources::copy_to_guest(src, addr);
                 wb_bytes += size;
-            }
-            for &(addr, size) in &c.mirror_writes {
-                let _ww = crate::mem::WRITE_WATCH_LOCK.lock();
-                crate::mem::reset_write_watch(addr, size);
+                if probe {
+                    super::wbprobe::after_write(addr, size);
+                }
+                super::lazywb::after_write(addr, size, mirror);
+                if mirror {
+                    // (One of `mirror_writes`.)
+                    crate::mem::reset_write_watch(addr, size);
+                    crate::mem::forget_end(addr, size);
+                }
             }
         }
         LAST_WB_NS.store(tw.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
         WB_NS_SUM.fetch_add(tw.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
         LAST_WB_BYTES.store(wb_bytes, std::sync::atomic::Ordering::Relaxed);
         WB_BYTES_SUM.fetch_add(wb_bytes, std::sync::atomic::Ordering::Relaxed);
-        for a in &c.actions {
-            a.perform();
-        }
-        let popped = COMPLETIONS.lock().pop_front();
-        if let Some(p) = popped {
-            if let Some(ix) = INFLIGHT.lock().as_mut() {
-                for (b, n) in completion_ranges(&p) {
-                    ix.remove(b, n);
-                }
+        // (Unless `try_early_eop` performed them.)
+        let early = {
+            let mut st = EARLY_STATE.lock();
+            st.1 = c.seq;
+            st.0 == c.seq
+        };
+        if !early {
+            for a in &c.actions {
+                a.perform();
             }
+        }
+        labels_changed();
+        let gone = COMPLETIONS.lock().pop_front();
+        if let Some(g) = gone {
+            inflight_count(&g, false);
         }
         *DONE.lock() = c.seq;
         DONE_CV.notify_all();
-        super::labels_changed();
+        if c.seq >= TAIL_SEQ.load(std::sync::atomic::Ordering::SeqCst) {
+            use std::sync::atomic::Ordering::SeqCst;
+            let _ = TAIL_FENCE_NS.compare_exchange(0, fence_ns, SeqCst, SeqCst);
+            let _ = TAIL_DONE_NS.compare_exchange(0, tail_ns(), SeqCst, SeqCst);
+            TAIL_SEQ.store(u64::MAX, SeqCst);
+        }
     }
 }
 
@@ -1099,16 +2183,6 @@ fn completion_thread() {
 pub fn gpu_profile_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("SOTC_GPU_PROFILE").is_some())
-}
-
-/// SOTC_GPU_PROFILE=2: operations outside render passes are serialized (a
-/// full barrier before each timestamp) and each pass's end gets a timestamp
-/// of its own ("pass end": the tail of its pipelined draws), so dispatches
-/// and copies are timed alone instead of absorbing earlier work. Slower;
-/// draws inside a pass stay pipelined (their times are approximate).
-fn gpu_profile_serial() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("SOTC_GPU_PROFILE").is_ok_and(|v| v.trim() == "2"))
 }
 
 const PROFILE_QUERIES: u32 = 16384;
@@ -1133,6 +2207,11 @@ fn record_profile(pool: vk::QueryPool, labels: &[String]) {
         e.1 += ns;
     }
 }
+
+/// SOTC_GPU_PROFILE: the next batch submitted ends a frame (its operations
+/// are profiled as "tail: ...": what the GPU still does once the graphics
+/// CP has finished the frame).
+pub static TAIL_PROFILE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Takes the accumulated GPU profile, most expensive first: (label, count, ns).
 pub fn take_gpu_profile() -> Vec<(String, u64, u64)> {
@@ -1169,6 +2248,20 @@ fn wait_cpu_writebacks(addr: u64, len: u64) {
         let loc = std::panic::Location::caller().line();
         *FLUSH_SITES.lock().get_or_insert_with(HashMap::new).entry(100_000 + loc).or_default() += ns / 1000;
     }
+}
+
+/// Render target write-backs tiled on the GPU into the VRAM mirror when
+/// guest memory is not imported (`gpu_remap`); SOTC_MIRROR_TILING=0: on the
+/// CPU after draining the GPU. (Under VRAM pressure 3 the title screen's 3D
+/// background renders black with either path: a separate problem.)
+fn mirror_tiling_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("SOTC_MIRROR_TILING").map(|v| v != "0").unwrap_or(true))
+}
+
+/// Whether a submitted batch's end-of-pipe writes overlap [addr, addr+len).
+pub fn actions_in_flight(addr: u64, len: u64) -> bool {
+    COMPLETIONS.lock().iter().any(|c| c.actions.iter().any(|a| a.overlaps(addr, len)))
 }
 
 /// The 32-bit value at `addr` once the in-flight end-of-pipe writes have
@@ -1245,10 +2338,10 @@ fn writeback_in_flight(addr: u64, len: u64) -> bool {
     if !inflight_maybe(addr, len) {
         return false;
     }
-    COMPLETIONS
-        .lock()
-        .iter()
-        .any(|c| c.writebacks.iter().any(|&(w, _, n)| w < addr + len && addr < w + n) || c.zc_writes.iter().any(|&(w, n)| w < addr + len && addr < w + n))
+    COMPLETIONS.lock().iter().any(|c| {
+        c.wb_span.is_some_and(|(lo, hi)| lo < addr + len && addr < hi)
+            && (c.writebacks.iter().any(|&(w, _, n)| w < addr + len && addr < w + n) || c.zc_writes.iter().any(|&(w, n)| w < addr + len && addr < w + n))
+    })
 }
 
 /// Waits for in-flight batches whose completion writes guest memory in
@@ -1305,6 +2398,79 @@ pub static FLUSH_SITES: parking_lot::Mutex<Option<HashMap<u32, u64>>> = parking_
 /// `wait_overlapping`): actions, write-backs, huge in-place, in-place.
 pub static SYNC_WAIT_KIND_NS: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
 
+/// Slots that moved on before the completion thread had dealt with their
+/// last batch (`tune slot_fence`).
+pub static SLOT_SWAPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Fences and timestamp pools of batches whose slots moved on before the
+/// completion thread had dealt with them (sequence number, fence, pool), and
+/// free ones (fence unsignaled).
+static SPARE_SYNC: Mutex<(Vec<(u64, vk::Fence, vk::QueryPool)>, Vec<(vk::Fence, vk::QueryPool)>)> = Mutex::new((Vec::new(), Vec::new()));
+
+/// A slot's fence and timestamp pool for others: they stay with batch `seq`
+/// until the completion thread is through with it.
+fn swap_sync(fence: vk::Fence, exec: vk::QueryPool, seq: u64) -> (vk::Fence, vk::QueryPool) {
+    let c = ctx();
+    let done = *DONE.lock();
+    let mut g = SPARE_SYNC.lock();
+    let (retired, free) = &mut *g;
+    retired.retain(|&(s, f, e)| {
+        if s > done {
+            return true;
+        }
+        unsafe { c.device.reset_fences(&[f]).ok() };
+        free.push((f, e));
+        false
+    });
+    let new = free.pop().or_else(|| unsafe {
+        let f = c.device.create_fence(&vk::FenceCreateInfo::default(), None).ok()?;
+        let e = if exec == vk::QueryPool::null() { exec } else { c.device.create_query_pool(&vk::QueryPoolCreateInfo::default().query_type(vk::QueryType::TIMESTAMP).query_count(2), None).unwrap_or(vk::QueryPool::null()) };
+        Some((f, e))
+    });
+    match new {
+        Some(n) => {
+            retired.push((seq, fence, exec));
+            n
+        }
+        None => {
+            // (No fence to be had: the slot keeps its own once its batch is done.)
+            drop(g);
+            wait_done(seq);
+            unsafe { c.device.reset_fences(&[fence]).ok() };
+            (fence, exec)
+        }
+    }
+}
+
+/// Slot waits by where the awaited batch was (SOTC_PERF): waits, then ns
+/// until the recorder had submitted it, until its fence signalled (the GPU
+/// executing it and the batches before it), until the completion thread
+/// marked it done.
+pub static SLOT_WAIT_SPLIT: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+fn slot_wait_split(seq: u64, fence: vk::Fence, to_done: bool) {
+    let done = || *DONE.lock() >= seq;
+    if done() {
+        return;
+    }
+    let t0 = std::time::Instant::now();
+    while super::rec::deferred() && super::rec::submit_time(seq).is_none() && !done() {
+        std::thread::yield_now();
+    }
+    let t1 = std::time::Instant::now();
+    if !done() {
+        unsafe { ctx().device.wait_for_fences(&[fence], true, 10_000_000_000).ok() };
+    }
+    let t2 = std::time::Instant::now();
+    if to_done {
+        wait_done(seq);
+    }
+    let t3 = std::time::Instant::now();
+    for (i, v) in [1, (t1 - t0).as_nanos() as u64, (t2 - t1).as_nanos() as u64, (t3 - t2).as_nanos() as u64].into_iter().enumerate() {
+        SLOT_WAIT_SPLIT[i].fetch_add(v, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 /// Blocks until the batch with sequence number `seq` (and all before it) completed.
 pub fn wait_done(seq: u64) {
     let mut d = DONE.lock();
@@ -1313,54 +2479,59 @@ pub fn wait_done(seq: u64) {
     }
 }
 
-pub struct Renderer {
+/// A recording context: the open batch and everything tied to recording
+/// into it (command buffers and their slots, ring segments, render-pass,
+/// pipeline and hazard state, the batch's write-backs, uploads and
+/// forwards, the command being recorded). Phase 1 of per-queue recording
+/// contexts (ARCHITECTURE): one, used by every CP queue.
+pub(super) struct BatchCtx {
+    /// Command pool, the batch slots (command buffers, fences, descriptor
+    /// pools, queries) and the current one.
     pool: vk::CommandPool,
     slots: Vec<Slot>,
     cur: usize,
-    /// Sequence number of the last submitted batch.
-    pub last_seq: u64,
     /// Current slot's command buffer and descriptor pool.
     cmd: vk::CommandBuffer,
     recording: bool,
     ring: Ring,
     desc_pool: vk::DescriptorPool,
+    /// Batches begun (the open one's number).
     batch: u64,
-    /// Texture validation epoch: CPU-sourced textures are re-hashed at most
-    /// once per epoch. It advances per title submission and whenever guest
-    /// memory may have been modified by the GPU side (write-backs, DMA).
-    epoch: u64,
-    images: FastMap<ImageKey, Image>,
-    by_base: FastMap<u64, Vec<ImageKey>>,
-    samplers: Samplers,
-    modules: FastMap<u64, vk::ShaderModule>,
-    gfx_pipes: FastMap<GfxKey, Pipe>,
-    cs_pipes: FastMap<u64, Pipe>,
-    /// A pipeline the command being recorded lacks: the command returned
-    /// without recording, its queue thread builds the pipeline without the
-    /// renderer lock and records the command again (`VkHooks`, tune
-    /// `pipe_unlocked`).
-    pending_build: Option<PendingBuild>,
     rendering: Option<Rendering>,
+    /// The open rendering scope's attachments are marked GPU-written
+    /// (`tune attach_once`): later draws in it skip that. Reset when the
+    /// scope ends and by paths changing image state without ending it.
+    attach_marked: bool,
     barrier_needed: bool,
-    /// Sparse bindings (`Ctx::sparse_sem` value) the next submission must
-    /// wait for, and the last value a submission waited for.
-    sparse_wait: u64,
-    sparse_waited: u64,
-    /// The last `upload_guest` recorded GPU copies into its ring range
-    /// (forwarded pending writes): GPU reads of it need a barrier first.
-    upload_forwarded: bool,
-    /// `tune upload_memo`: read-only ring copies of guest memory made in
-    /// this batch and CPU epoch, (guest base, bytes) -> (ring offset, write
-    /// stamp at the copy), keyed by (batch, CPU epoch); hits and bytes not
-    /// copied (SOTC_PERF).
-    upload_memo: FastMap<(u64, u64), (u64, u64)>,
-    upload_memo_key: (u64, u64),
-    pub upload_memo_hits: [u64; 2],
+    /// `BARRIERS` count when GPU work other than dispatches' tracked buffer
+    /// accesses was last left unordered (`unordered!`; u64::MAX: never).
+    unordered_gen: u64,
+    /// Buffer ranges dispatches accessed since the full barrier that made
+    /// `BARRIERS` `hz_gen` (buffer, offset, size, written), and whether one
+    /// used resources not tracked that way (`tune dispatch_hazards`).
+    /// With the title's synchronization count at each access (`tune title_sync`).
+    hz: smallvec::SmallVec<[(vk::Buffer, u64, u64, bool, u64); 32]>,
+    hz_gen: u64,
+    hz_unknown: bool,
+    /// The accesses of the dispatch whose descriptors were written last.
+    cur_access: smallvec::SmallVec<[(vk::Buffer, u64, u64, bool); 24]>,
+    cur_unknown: bool,
+    /// Page bitmaps of mirror write-backs (`mirror_write_back`): device-ring
+    /// words zeroed at the start of the batch (`begin`): (batch, offset,
+    /// words used, capacity in words).
+    bits_arena: (u64, u64, u64, u64),
+    unordered_line: u32,
     /// See `DynState` (None at the start of a command buffer).
     dyn_state: Option<DynState>,
+    /// What `dyn_state` was made from: the context registers' generation
+    /// and queue, the extent, the primitive type, a depth target
+    /// (`tune same_state`).
+    dyn_key: (u64, usize, (u32, u32), u32, bool),
     /// Graphics pipeline bound in the current command buffer (consecutive
     /// draws mostly share one; the bind is skipped then).
     bound_gfx: vk::Pipeline,
+    /// The compute pipeline bound in the batch's command buffer (null: unknown).
+    bound_cs: vk::Pipeline,
     /// Device-local ring segment (same slot rotation as `ring`).
     dring: Ring,
     /// Device-local ring the CPU writes through the BAR window, for per-draw
@@ -1369,27 +2540,324 @@ pub struct Renderer {
     bar: Option<Ring>,
     /// Buffers written by shaders in the current batch, in program order.
     writebacks: Vec<PendingWrite>,
-    /// The blocks `writebacks` covers (see `BlockIndex`, `wb_maybe`).
-    wb_index: BlockIndex,
-    /// Imported guest memory spans for zero-copy bindings: (start, end, buffer, memory).
-    zc_spans: Vec<(u64, u64, vk::Buffer, vk::DeviceMemory)>,
-    /// `mem::MAP_GEN` the spans were validated against.
-    zc_gen: u64,
     /// Guest ranges written in place by zero-copy bindings in the current batch.
     zc_writes: Vec<(u64, u64)>,
     /// Guest ranges read in place in the current batch.
     zc_reads: Ranges,
+    /// Guest ranges served from VRAM mirror windows to the current batch's
+    /// commands so far (`vcache_bind_ex`): a copy-in of pages outside them
+    /// can go ahead of the batch (`tune hoist_copyins`).
+    batch_mirror_used: Ranges,
+    /// Names `batch_mirror_used`'s contents (a new number whenever it starts
+    /// empty): mirror bindings entered in it already are not entered again
+    /// (`tune vbind_fast`).
+    mirror_used_id: u64,
     /// Device-ring copies of shader-written buffers to copy back to guest
     /// memory after the current command: (ring offset, guest buffer, offset, size).
     gpu_wb: Vec<(u64, vk::Buffer, u64, u64)>,
+    /// Linear images the current command stores to, written back to guest
+    /// memory after it for the title's CPU reads (`note_readback`).
+    readback: Vec<ImageKey>,
+    /// Device-ring dwords where shaders mark pages of untracked writes: (batch, offset).
+    dirty_sink: (u64, u64),
+    /// Who asked for the next VRAM mirror binding (SOTC_PERF copy-in report).
+    vc_why: &'static str,
+    /// Draws and dispatches begun (`TargetCache::seq`) and the previous
+    /// draw's targets.
+    work_seq: u64,
+    /// SOTC_PERF: the previous dispatch's shader, resources, written set, batch
+    /// and command number (`DISPATCH_REPEATS`).
+    last_dispatch_sig: Option<(u64, Vec<ResolvedRes>, std::sync::Arc<Vec<usize>>, u64, u64)>,
+    target_cache: Option<TargetCache>,
+    /// The current draw's render targets came from `target_cache` by its
+    /// context registers' generation (`draw_attachments`); the last draw's
+    /// ready pipeline: (vertex and pixel shader keys, primitive type, push
+    /// descriptors, its command's `work_seq`) -> (pipeline, layouts).
+    targets_same: bool,
+    last_pipe: Option<((u64, Option<u64>, u32, bool, u64), (vk::Pipeline, vk::PipelineLayout, vk::DescriptorSetLayout))>,
+    /// Distinct buffers of `hz` and whether any access to each writes.
+    hz_bufs: smallvec::SmallVec<[(vk::Buffer, bool); 8]>,
+    /// `hz` entries' accesses, each kept once (`tune hz_dedupe`): the
+    /// earliest has the lowest synchronization stamp, all the conflict test
+    /// needs.
+    hz_seen: FastSet<(vk::Buffer, u64, u64, bool)>,
+    /// Epoch validations for the command being recorded must reach
+    /// (graphics or compute queue, see `super::CPU_EPOCH`).
+    /// The queue class of the command being recorded (`set_required_epoch`).
+    req_class: usize,
+    required_epoch: u64,
+    /// Shader of the draw/dispatch being recorded (diagnostics).
+    cur_shader: u64,
+    /// The shader being prepared (SOTC_PERF: `GUARD_SITES`): pixel or
+    /// compute shader, vertex shader.
+    prep_shader: u64,
+    prep_vs: u64,
+    /// Commands recorded in the current batch.
+    batch_cmds: u64,
+    /// Descriptor writing is in its retry in a new batch (see
+    /// `dring_for_detile`: no second retry).
+    desc_retry: bool,
+    /// Labels of the timestamps written in the current batch (SOTC_GPU_PROFILE).
+    marks: Vec<String>,
+    /// Ranges whose pages `gpu_pending_pages` already maps to this batch (a
+    /// buffer written by many commands of a batch is entered once: 1,500 map
+    /// inserts per binding of a 6 MiB buffer); numbered at its submission.
+    pending_noted: FastSet<(u64, u64)>,
+    /// The last `upload_guest` queued GPU copies into its ring range, and
+    /// the copies not yet recorded (`flush_forwards`).
+    upload_forwarded: bool,
+    fwd_pending: Vec<(vk::Buffer, vk::BufferCopy)>,
+    /// The last `upload_guest` recorded its forwards in the batch prologue
+    /// (`tune hoist_fwd`): its ring range is complete before the batch.
+    upload_hoisted: bool,
+    /// Read-only guest ranges copied into ring segments in CPU epoch
+    /// `upload_reuse_epoch`, by (aligned) base: (bytes, ring buffer and
+    /// offset, write-tracker stamp after the copy, CP queue, batch of the
+    /// copy - `batch` -, the batch's slot or `usize::MAX`: for its batch
+    /// only). See `reused_upload`.
+    upload_reuse: FastMap<u64, (u64, vk::Buffer, u64, u64, usize, u64, usize)>,
+    upload_reuse_epoch: u64,
+    /// `writebacks` by 64 KiB block (`bloom_add`), for overlap checks.
+    wb_bloom: [u64; 4],
+    /// `writebacks`' guest ranges, merged: exact overlap checks
+    /// (`wb_maybe`, `tune wb_ranges`).
+    wb_ranges: Ranges,
+    /// `upload_reuse`'s ranges by 64 KiB block: CP writes elsewhere need no
+    /// look at the entries (`forget_uploads`). Rebuilt when entries go.
+    reuse_bloom: [u64; 16],
+    /// Segments of `ring`, used in turn by batch number (`RING_SEGS`, or
+    /// `SLOTS` for small rings).
+    ring_segs: usize,
+    /// Segments of `dring`, used in turn by batch number (`tune dring_segs`;
+    /// `SLOTS` for small rings), and how many it may be divided into (each
+    /// at least `DEV_RING_SIZE / SLOTS`). A segment's data stays intact until
+    /// the batch `dring_segs` later: copies there can be forwarded from that
+    /// long (`forward_oldest`); its previous user has finished on the GPU by
+    /// then (slots wait for the batch `SLOTS` back).
+    dring_segs: usize,
+    dring_max_segs: usize,
+    /// Per segment of `ring`: the sequence number of the batch that used it
+    /// last (its write-backs are read from there by the completion thread).
+    seg_seqs: Vec<u64>,
+    /// End-of-pipe writes queued and maybe not performed yet (completion-time
+    /// stores into guest memory): (address, bytes, batch sequence). Copies
+    /// over them are not kept for later batches.
+    eop_spans: Vec<(u64, u64, u64)>,
+    /// SOTC_PERF: read-only ranges copied: (CPU epoch, required epoch, stamp,
+    /// queue, batch) of the last copy (`XBATCH`).
+    upload_seen: FastMap<(u64, u64), (u64, u64, u64, usize, u64)>,
+    /// The CP queue of the command being recorded.
+    cmd_queue: usize,
+    /// The newest asynchronous ring copy of the batch being recorded
+    /// (`copier`; its submit waits for it).
+    batch_copies: u64,
+    /// Sparse mirror-window binds queued for the next submission and the
+    /// semaphore it waits for them on.
+    sparse_binds: Vec<(vk::Buffer, Vec<vk::SparseMemoryBind>)>,
+    bind_sem: vk::Semaphore,
+    /// Attachments of the draw being prepared: their images keep their keys
+    /// until it is recorded (`grow_levels` leaves them alone).
+    draw_targets: smallvec::SmallVec<[ImageKey; 9]>,
+    /// The attachments `apply_meta_clears` last found with clean metadata,
+    /// and `meta_dirty_gen` before that check.
+    meta_clean: Option<(u64, smallvec::SmallVec<[ImageKey; 9]>)>,
+    /// The indirect draw being recorded with GPU-read arguments
+    /// (`draw_indirect_gpu`), and the vertex stage's SGPR data of the draw
+    /// being recorded (buffer, offset, bytes; `write_descriptors`).
+    indirect_draw: Option<IndirectDraw>,
+    vs_sgpr: Option<(vk::Buffer, u64, u64)>,
+    /// The window `note_mirror_write` writes (its generation is kept).
+    vgen_keep: vk::Buffer,
+    /// The current slot's prologue is being recorded; operations put there.
+    pro_recording: bool,
+    /// The last `upload_guest_ex` bound a pending write's device copy.
+    upload_devcopy: bool,
+    /// Shader stages the CP prepared before taking the lock for the next
+    /// dispatch / draw (`tune prepare_unlocked`).
+    pre_cs: Option<Result<shaders::Prepared, String>>,
+    pre_draw: Option<(Result<shaders::Prepared, String>, Option<Result<shaders::Prepared, String>>)>,
+    /// How the last elided utility kernel was performed (frame traces).
+    last_elide: &'static str,
+    /// The occlusion query active in the command buffer being recorded.
+    occl_active: Option<u32>,
+    /// Full barriers recorded in this context (`full_barrier!`): the hazard
+    /// tracking's generation.
+    barrier_gen: u64,
+    /// The compute queues' context.
+    compute: bool,
+}
+
+/// The memory model: what the GPU sees of guest memory and how current it
+/// is - VRAM mirror windows and their binding cache, the write tracker,
+/// pending GPU writes by page, zero-copy spans, the CPU-write epoch.
+pub struct MemModel {
+    /// Imported guest memory spans for zero-copy bindings: (start, end, buffer, memory).
+    zc_spans: Vec<(u64, u64, vk::Buffer, vk::DeviceMemory)>,
+    /// `mem::MAP_GEN` the spans were validated against.
+    zc_gen: u64,
+    /// See `new_epoch`.
+    cpu_epoch: u64,
+    /// SOTC_PERF: recent `note_pending_gpu_write` calls (base, len, shader,
+    /// batch).
+    pending_log: Vec<(u64, u64, u64, u64)>,
+    /// Page write tracking for CPU-sourced textures.
+    pub writes: super::writes::WriteTracker,
+    /// Guest pages (4 KiB) with GPU writes that have not completed yet:
+    /// page -> sequence number of the batch writing it.
+    gpu_pending_pages: PageSeqs,
+    /// Batch with a pending GPU write too large to track by page.
+    gpu_pending_all: u64,
+    /// VRAM copies of read-only vertex/index data (`vcache_bind`).
+    vcache: Option<VCache>,
+    /// Sparse mirror windows' block memory (their binds: `BatchCtx`).
+    sparse_pool: Option<BlockPool>,
+    /// VRAM-mirror bindings served (`tune vbind_cache`): (base, size) ->
+    /// (window, the generation of the parts it touches then, the oldest
+    /// CPU-check epoch of the blocks, buffer, offset, the window's
+    /// generation when the binding was last found current, the mirror-use
+    /// set it was last entered in: `vbind_fast`); and the generation counter
+    /// of the windows.
+    vbind: FastMap<(u64, u64), (u64, u64, u64, vk::Buffer, u64, u64, u64)>,
+    vgen: u64,
+    /// Texture validation epoch: CPU-sourced textures are re-hashed at most
+    /// once per epoch. It advances per title submission and whenever guest
+    /// memory may have been modified by the GPU side (write-backs, DMA).
+    epoch: u64,
+    /// Images that were given a metadata surface (CMASK/HTILE): the writes
+    /// that may change one (every buffer a shader writes) look only at
+    /// these, not at every image (that scan was ~4% of the GPU thread).
+    meta_images: Vec<ImageKey>,
+    /// The metadata surfaces of `meta_images` sorted by address ([start, end),
+    /// image) with the largest one's size, valid while `meta_gen` is
+    /// `meta_cache.0` (bumped when an image's metadata, the list or the set
+    /// of images changes): GPU buffer writes look them up instead of
+    /// visiting every image with metadata.
+    meta_gen: u64,
+    meta_cache: (u64, Vec<(u64, u64, ImageKey)>, u64),
+    /// Ranges GPU writes covered without meeting a metadata surface or an
+    /// image (`note_surface_writes`), with the `meta_gen` then.
+    surface_none: FastMap<(u64, u64), u64>,
+    /// All images by guest base (range queries) with an upper bound of each
+    /// one's guest surface size, and the largest bound.
+    img_bases: std::collections::BTreeMap<u64, Vec<(ImageKey, u64)>>,
+    img_max_bytes: u64,
+    /// The images of `img_bases` whose bound exceeds IMG_NEAR_BYTES (few):
+    /// writes are checked against the others within that distance only.
+    img_bases_large: std::collections::BTreeMap<u64, Vec<(ImageKey, u64)>>,
+    /// Images that may hold contents newer than guest memory (`guest_stale`;
+    /// a superset, entries are dropped lazily) by guest base, for range
+    /// lookups in `writeback_images`; largest surface among them; frame of
+    /// the last aging pass.
+    stale: std::collections::BTreeMap<u64, Vec<ImageKey>>,
+    stale_max: u64,
+    stale_aged: u64,
+    /// Guest ranges the images of `stale` may cover (twice their layout's
+    /// size; unbounded while it is unknown), rebuilt with each aging: lets
+    /// `writeback_images` return at once for memory no stale image overlaps.
+    stale_ivals: Vec<(u64, u64)>,
+    /// `stale_ivals` sorted (false after additions), with the longest bounded
+    /// interval and the lowest start of the unbounded ones (u64::MAX: none):
+    /// `writeback_images` searches them instead of scanning (it runs for
+    /// every read buffer binding).
+    stale_sorted: bool,
+    stale_span_max: u64,
+    stale_unbounded_lo: u64,
+    /// Per renderer instance: guest ranges its open batch copied into mirror
+    /// windows or made resident there (the other instance relies on them
+    /// once it is submitted).
+    open_copyins: [Ranges; 2],
+    /// Per renderer instance: mirror buffers the other one retired, whose
+    /// page-copy sets it releases (`Renderer::dirty_set`).
+    purge_dirty: [Vec<vk::Buffer>; 2],
+    /// Images and mirror windows retired with two renderers: freed once the
+    /// batch of each marker (per renderer: its open batch's marker, numbered
+    /// at its submission, or a submitted batch) has completed.
+    shared_retired: Vec<([u64; 2], Retired)>,
+}
+
+/// The image state, shared by the renderers (`Renderer::img_g`): the images,
+/// their generations and caches, the image pool, evicted keys, image memory.
+/// (The image indexes buffer bindings consult are in `MemModel`.)
+struct ImgState {
+    /// Images by key, and the keys of the images at each guest base.
+    images: FastMap<ImageKey, Image>,
+    by_base: FastMap<u64, Vec<ImageKey>>,
+    /// Texture bases `texture_upload_estimate` found needing no upload, with
+    /// the CPU epoch then.
+    ready_bases: FastMap<u64, u64>,
+    /// Sampled textures that took the guest-memory path (`tune tex_cache`),
+    /// with their base's `base_gen` then; per guest base, a generation that
+    /// changes when an image there becomes GPU-written (or is replaced):
+    /// `gen_seq`'s next value, unique over all bases. Bases with no image
+    /// are dropped now and then (`Renderer::housekeeping`; a few hundred new
+    /// bases per second in busy areas) and read as `gen_floor`, a value
+    /// newer than any recorded before they were dropped.
+    tex_paths: FastMap<(Tsharp, bool), u64>,
+    base_gen: FastMap<u64, u64>,
+    gen_seq: u64,
+    gen_floor: u64,
+    /// Bumped when an image becomes newer in guest memory, is created or is
+    /// removed: a target cache entry with this value needs no per-image check.
+    newer_gen: u64,
+    /// Bumped whenever an image's metadata becomes dirty (`note_meta_write`).
+    meta_dirty_gen: u64,
+    /// RT image write counters for texture shadow copies.
+    write_gen: FastMap<ImageKey, u64>,
+    /// Of a depth target's `write_gen` steps, those from draws that wrote
+    /// only its stencil: the depth values (and copies of them made for
+    /// sampling) stay valid across them (`tune depth_ro`).
+    stencil_only: FastMap<ImageKey, u64>,
+    /// Stencil plane address (DB_STENCIL_WRITE_BASE) -> its depth target:
+    /// textures there sample the stencil values.
+    stencil_of: FastMap<u64, ImageKey>,
+    shadows: FastMap<(ImageKey, u32, u32, vk::Format), (ImageKey, u64)>,
+    /// VRAM accounting (see `housekeeping`): device memory of all images.
+    image_bytes: u64,
+    /// Evicted keys with the frame of their eviction (`Renderer::recreated`:
+    /// how often one was needed again).
+    evicted_keys: FastMap<ImageKey, u64>,
+    /// Evicted small images kept for reuse (`tune image_pool`), by their
+    /// creation parameters (the key with base 0), and how many there are.
+    image_pool: FastMap<ImageKey, Vec<resources::PooledImage>>,
+    image_pool_n: usize,
+    /// Per renderer instance: guest bases of the images its open batch bound
+    /// (the other instance relies on them once it is submitted).
+    open_bases: [FastSet<u64>; 2],
+}
+
+pub struct Renderer {
+    /// Sequence number of this renderer's last submitted batch.
+    pub last_seq: u64,
+    /// This renderer's open-batch marker (`OPEN_SEQ` - `inst`).
+    open_seq: u64,
+    /// The instance: 0 the graphics queue's, 1 the compute queues'.
+    pub inst: u8,
+    samplers: Samplers,
+    modules: FastMap<u64, vk::ShaderModule>,
+    gfx_pipes: FastMap<GfxKey, Pipe>,
+    cs_pipes: FastMap<u64, Pipe>,
+    /// Barriers before dispatches emitted, and skipped by the tracking.
+    pub hz_stats: (u64, u64),
+    /// Why those barriers were needed (SOTC_PERF): indirect arguments,
+    /// untracked resources, conflicting accesses; and by the render.rs line
+    /// that left other GPU work unordered (`unordered!`).
+    pub hz_reasons: [u64; 3],
+    pub hz_other_lines: FastMap<u32, u64>,
     /// Accumulated GPU-thread time per activity (see PROF_NAMES).
     pub prof: [std::time::Duration; 7],
     /// Time-stamp-counter ticks spent in each phase of `draw_inner`
     /// (`DRAW_PHASES`) and the draws timed (SOTC_PERF: µs per draw).
     pub dprof: [u64; 8],
     pub dprof_draws: u64,
+    /// `dispatch_inner` phases (`DISPATCH_PHASES`) by queue class (graphics,
+    /// compute), TSC cycles, and the dispatches timed.
+    pub cprof: [[u64; 7]; 2],
+    pub cprof_n: [u64; 2],
     /// Ticks in parts of the descriptor phase (`DESC_PARTS`).
     pub dsub: [u64; 6],
+    /// Buffer bindings by path (`BUFFER_PATHS`): ticks and count.
+    pub bsub: [u64; 11],
+    pub bcnt: [u64; 11],
     /// Synchronizing flushes by reason (see FLUSH_REASONS).
     pub flushes: [u64; 6],
     /// Buffer bytes copied at record time by cause: shader-written (device
@@ -1412,15 +2880,13 @@ pub struct Renderer {
     /// diagnostics buffer (host-visible: rejections, last rejected x, y, z;
     /// mapped address) and the rejection count last logged.
     indirect_pipe: Option<(vk::DescriptorSetLayout, vk::PipelineLayout, vk::Pipeline)>,
+    /// `kernels::depth_copy_cs` (created on first use).
+    depth_copy_pipe: Option<(vk::DescriptorSetLayout, vk::PipelineLayout, vk::Pipeline)>,
     /// Selective write-back of mirror-resident writes (kernels::dirty_copy_cs):
     /// set layout, layout, pipeline and the pool of its per-source sets.
     dirty_pipe: Option<(vk::DescriptorSetLayout, vk::PipelineLayout, vk::Pipeline, vk::DescriptorPool)>,
     /// Descriptor set of the page copy per source buffer (VRAM mirror windows).
     dirty_sets: FastMap<vk::Buffer, vk::DescriptorSet>,
-    /// Device-ring dwords where shaders mark pages of untracked writes: (batch, offset).
-    dirty_sink: (u64, u64),
-    /// Who asked for the next VRAM mirror binding (SOTC_PERF copy-in report).
-    vc_why: &'static str,
     /// Fast-clear metadata kernels (`meta_clear_on_gpu`): set layout,
     /// pipeline layout, probe and expand pipelines.
     meta_pipes: Option<(vk::DescriptorSetLayout, vk::PipelineLayout, vk::Pipeline, vk::Pipeline)>,
@@ -1428,67 +2894,50 @@ pub struct Renderer {
     pub meta_gpu: u64,
     indirect_diag: Option<(vk::Buffer, vk::DeviceMemory, usize)>,
     indirect_rejected: u32,
-    /// Element maps per surface layout (width, height, bpp, tile index,
-    /// slice bytes): device buffer and element count.
-    tile_maps: FastMap<(u32, u32, u32, u8, u64, u32), (vk::Buffer, u64)>,
-    /// Images that were given a metadata surface (CMASK/HTILE): the writes
-    /// that may change one (every buffer a shader writes) look only at
-    /// these, not at every image (that scan was ~4% of the GPU thread).
-    meta_images: Vec<ImageKey>,
+    /// Element maps per surface layout (`TileMapKey`): device buffer and
+    /// element count.
+    tile_maps: FastMap<TileMapKey, (vk::Buffer, u64)>,
+    /// Set layouts created for push descriptors (`tune push_desc`).
+    push_layouts: FastSet<vk::DescriptorSetLayout>,
+    /// `ImgState::tex_paths` hits / lookups (SOTC_PERF).
+    pub tex_path_hits: (u64, u64),
+    /// `tune tex_memo`: by (T#, load-only) the view the guest-memory path
+    /// returned (`MemoEntry`); and the lookups it served (SOTC_PERF).
+    tex_memo: FastMap<(Tsharp, bool), MemoEntry>,
+    /// The epoch `tex_memo`'s entries belong to (the validation epoch, with
+    /// `tex_memo 2` the CPU epoch) and the mode: cleared when either moves
+    /// (older entries cannot match).
+    tex_memo_epoch: u64,
+    tex_memo_mode: i64,
+    /// This command's memo hits found by the guest-read pass: (the T#'s
+    /// address in its `Prepared`, load-only, the memo entry, the T#) - its
+    /// binding takes the view from here without hashing the T# again (the
+    /// T# compared too: an address can be reused).
+    memo_seen: smallvec::SmallVec<[(usize, bool, MemoEntry, Tsharp); 8]>,
+    pub tex_memo_hits: u64,
+    /// The path the current `texture` call took (`TEX_PATH`).
+    tex_path: u8,
+    /// Push lists to fill again (`Descriptors::Push`).
+    push_pool: Vec<Box<super::rec::PushWrites>>,
+    /// Update templates by set layout (`tune desc_templates`), made from the
+    /// (binding, type) order of the layout's first write; writes in another
+    /// order (none expected) use write structures. Uses and fallbacks
+    /// (SOTC_PERF).
+    desc_templates: FastMap<vk::DescriptorSetLayout, (smallvec::SmallVec<[(u32, vk::DescriptorType); 36]>, vk::DescriptorUpdateTemplate)>,
+    pub desc_template_uses: (u64, u64),
+    /// Render-target cache hits / lookups (SOTC_PERF; `BatchCtx::target_cache`).
+    pub target_hits: (u64, u64),
     /// Render targets (de)tiled on the GPU: reloads, write-backs.
     pub gpu_remaps: [u64; 2],
     /// Textures read from guest memory and detiled on the GPU.
     pub gpu_tex_uploads: u64,
-    /// See `new_epoch`.
-    cpu_epoch: u64,
-    /// Epoch validations for the command being recorded must reach
-    /// (graphics or compute queue, see `super::CPU_EPOCH`).
-    required_epoch: u64,
-    /// All images by guest base (range queries) with an upper bound of each
-    /// one's guest surface size, and the largest bound.
-    img_bases: std::collections::BTreeMap<u64, Vec<(ImageKey, u64)>>,
-    img_max_bytes: u64,
-    /// Shader of the draw/dispatch being recorded (diagnostics); commands
-    /// recorded in the current batch.
-    cur_shader: u64,
-    /// The shader being prepared (SOTC_PERF: `GUARD_SITES`): pixel or
-    /// compute shader, vertex shader.
-    prep_shader: u64,
-    prep_vs: u64,
-    /// SOTC_PERF: recent `note_pending_gpu_write` calls (base, len, shader,
-    /// batch).
-    pending_log: Vec<(u64, u64, u64, u64)>,
-    batch_cmds: u64,
     /// Draws/dispatches whose descriptors were rewritten in a new batch
     /// because the ring filled up during preparation.
     pub ring_retries: u64,
-    /// Descriptor writing is in its retry in a new batch (see
-    /// `dring_for_detile`: no second retry).
-    desc_retry: bool,
     /// Device-local scratch buffer for GPU-side image conversions (depth ->
     /// color copies), grown on demand; replaced buffers stay alive (they may
     /// still be referenced by submitted batches).
     scratch: Option<(vk::Buffer, u64)>,
-    /// Page write tracking for CPU-sourced textures.
-    pub writes: super::writes::WriteTracker,
-    /// Labels of the timestamps written in the current batch (SOTC_GPU_PROFILE).
-    marks: Vec<String>,
-    /// Images that may hold contents newer than guest memory (`guest_stale`;
-    /// a superset, entries are dropped lazily) by guest base, for range
-    /// lookups in `writeback_images`; largest surface among them; frame of
-    /// the last aging pass.
-    stale: std::collections::BTreeMap<u64, Vec<ImageKey>>,
-    stale_max: u64,
-    stale_aged: u64,
-    /// Guest pages (4 KiB) with GPU writes that have not completed yet:
-    /// page -> sequence number of the batch writing it.
-    gpu_pending_pages: FastMap<u64, u64>,
-    /// Pending GPU writes of more than `PENDING_PAGE_RUN` pages as ranges
-    /// (lo, hi, batch seq): one map entry per page cost millions of inserts
-    /// a second for the large buffers shaders write every batch.
-    gpu_pending_ranges: Vec<(u64, u64, u64)>,
-    /// Batch with a pending GPU write too large to track by page.
-    gpu_pending_all: u64,
     /// Shader preparations that had to wait for GPU writes to the memory
     /// they read (descriptor tables, scalar loads), and scatter dispatches
     /// whose writes were narrowed to their records.
@@ -1496,53 +2945,55 @@ pub struct Renderer {
     pub scatters: u64,
     /// Copy/fill kernels performed as image operations.
     pub elided: u64,
+    /// Mirror copy-ins that left the window's own pending writes in place
+    /// instead of draining the GPU for them.
+    pub copyin_kept: u64,
+    /// DMA_DATA copies done on the GPU through the mirror windows.
+    pub dma_mirror: u64,
+    /// Bindings served by an earlier copy, bytes not copied again.
+    pub upload_reused: (u64, u64),
+    /// Of them, copies made by an earlier batch (`tune upload_xbatch`).
+    pub upload_xreused: u64,
+    /// Read-only copies into the BAR ring (`upload_guest_ro`): count, bytes,
+    /// and copies that went to the host ring for want of room.
+    pub bar_uploads: (u64, u64, u64),
+    /// Index data bound from the VRAM mirror (`tune index_mirror`): draws, bytes.
+    pub index_mirrored: (u64, u64),
     retired_scratch: Vec<(vk::Buffer, vk::DeviceMemory)>,
     scratch_mem: Option<vk::DeviceMemory>,
-    /// VRAM copies of read-only vertex/index data (`vcache_bind`).
-    vcache: Option<VCache>,
-    /// RT image write counters for texture shadow copies.
-    write_gen: FastMap<ImageKey, u64>,
-    /// Of a depth target's `write_gen` steps, those from draws that wrote
-    /// only its stencil: the depth values (and copies of them made for
-    /// sampling) stay valid across them.
-    stencil_only: FastMap<ImageKey, u64>,
-    shadows: FastMap<(ImageKey, u32, u32, vk::Format), (ImageKey, u64)>,
-    /// Attachments of the draw being prepared: their images keep their keys
-    /// until it is recorded (`grow_levels` leaves them alone).
-    draw_targets: smallvec::SmallVec<[ImageKey; 9]>,
     /// Images replaced by ones with more mip levels (`grow_levels`).
     grown: u64,
-    /// Stencil plane address (DB_STENCIL_WRITE_BASE) -> its depth target:
-    /// textures there sample the stencil values.
-    stencil_of: FastMap<u64, ImageKey>,
-    /// VRAM accounting (see `housekeeping`): device memory of all images and
-    /// of the GPU (de)tiling element maps; images evicted (count, bytes);
-    /// released objects with the batch sequence after which they are freed;
-    /// frame of the next eviction pass; pressure level (`vram_pressure`) and
-    /// when it was last reported.
-    image_bytes: u64,
+    /// VRAM accounting (see `housekeeping`): device memory of the GPU
+    /// (de)tiling element maps (the images': `ImgState::image_bytes`); images
+    /// evicted (count, bytes); released objects with the batch sequence after
+    /// which they are freed; frame of the next eviction pass; pressure level
+    /// (`vram_pressure`) and when it was last reported.
     tile_map_bytes: u64,
     pub evicted: (u64, u64),
     retired: Vec<(u64, Retired)>,
     next_trim: u64,
     pressure: u8,
     pressure_reported: Option<std::time::Instant>,
-    /// Evicted keys with the frame of their eviction, and how often one was
-    /// needed again (count, sum of frames in between): returning images show
-    /// whether eviction ages fit the title's reuse.
-    evicted_keys: FastMap<ImageKey, u64>,
+    /// How often an evicted image was needed again (count, sum of frames in
+    /// between; `ImgState::evicted_keys`): returning images show whether
+    /// eviction ages fit the title's reuse.
     pub recreated: (u64, u64),
-    /// How the last elided utility kernel was performed (frame traces).
-    last_elide: &'static str,
+    pub pro_ops: u64,
+    /// The indirect draw kernel (set layout, layout, pipeline), its
+    /// diagnostics buffer (buffer, memory, mapping) and the rejections seen.
+    indirect_draw_pipe: Option<(vk::DescriptorSetLayout, vk::PipelineLayout, vk::Pipeline)>,
+    indirect_draw_diag: Option<(vk::Buffer, vk::DeviceMemory, usize)>,
+    indirect_draw_rejected: u32,
+    /// Images created and taken from the pool (SOTC_PERF).
+    pub image_reuse: (u64, u64),
     /// SOTC_TRACE_DEPTH: last near fraction per depth target.
     depth_trace: FastMap<u64, f32>,
     /// SOTC_VS_POS: host-visible buffer receiving position exports.
     debug_out: Option<(vk::Buffer, *mut u8)>,
     /// Occlusion counting (see `occlusion_dump`): query windows open (begin
-    /// samples without their end yet), the query active in the command
-    /// buffer being recorded, queries ended since the last dump, next query.
+    /// samples without their end yet), queries ended since the last dump,
+    /// next query (the active one: `BatchCtx::occl_active`).
     occl_windows: u32,
-    occl_active: Option<u32>,
     occl_ended: Vec<u32>,
     occl_next: u32,
     /// Emulated tessellation: device buffers holding the threadgroups' LDS
@@ -1550,11 +3001,27 @@ pub struct Renderer {
     tess_bufs: Option<(vk::Buffer, vk::Buffer)>,
     /// Write-backs skipped because the title reused the image's memory.
     reused_skips: u64,
+    /// Linear images written back for the title's CPU reads
+    /// (`readback_images`): on the CPU after waiting for their batch, and
+    /// without a wait (device ring or GPU tiling).
+    readbacks: [u64; 2],
     /// Sampled render targets whose memory the title reused for CPU data
     /// (`reused_target`): sampled from guest memory instead.
     reused_targets: u64,
     /// Texture validations settled by comparing shared edge pages.
     edge_skips: u64,
+    /// The shared memory model's guard while this renderer uses it (`mem!`):
+    /// VRAM mirror windows, their binding cache, the write tracker, pending
+    /// GPU writes, zero-copy spans (`MemModel`).
+    mem_g: Option<parking_lot::MutexGuard<'static, MemModel>>,
+    /// The shared image state's guard while this renderer uses it (`img!`).
+    img_g: Option<parking_lot::MutexGuard<'static, ImgState>>,
+    /// The recording context in use (`BatchCtx`): the graphics queue's, or
+    /// while a compute CP records, the compute queues' (`select_ctx`).
+    cx: Box<BatchCtx>,
+    /// The other context, and whether `cx` is the compute queues'.
+    cx_park: Box<BatchCtx>,
+    cx_cs: bool,
 }
 
 unsafe impl Send for Renderer {}
@@ -1574,21 +3041,281 @@ struct PendingWrite {
     dev_buf: vk::Buffer,
     mirror: bool,
     /// Page bitmap of the range's writes (mirror writes): (device-ring
-    /// offset, host-ring offset of its copy, dwords). Only marked pages are
-    /// copied out and written back.
-    bits: Option<(u64, u64, u32)>,
+    /// offset, host-ring offset of its copy, dwords, device-ring offset of
+    /// the word map the shaders mark instead - `Spec::page_marks` 3 - or
+    /// u64::MAX). Only marked pages are copied out and written back.
+    bits: Option<(u64, u64, u32, u64)>,
 }
 
-pub static RENDERER: Mutex<Option<Renderer>> = Mutex::new(None);
+static RENDERER_CELL: Mutex<Option<Renderer>> = Mutex::new(None);
+static RENDERER_CS_CELL: Mutex<Option<Renderer>> = Mutex::new(None);
 
-pub fn init() -> Result<(), String> {
-    let c = ctx();
+/// A renderer's lock. Its guard (`RGuard`) releases the shared-state guards
+/// the renderer took while it was held (`Renderer::release_shared`), so none
+/// outlives it and blocks another renderer.
+pub struct RendererLock(&'static Mutex<Option<Renderer>>, usize);
+/// The graphics queue's renderer (instance 0; all queues without `cs_inst`).
+pub static RENDERER: RendererLock = RendererLock(&RENDERER_CELL, 0);
+/// The compute queues' renderer (instance 1, `tune cs_inst`). For now it is
+/// used under the graphics renderer's lock too: taken after it.
+pub static RENDERER_CS: RendererLock = RendererLock(&RENDERER_CS_CELL, 1);
+
+impl RendererLock {
+    pub fn lock(&self) -> RGuard {
+        let g = self.0.lock();
+        RGuard(Some(g), super::rec::set_inst(self.1)).images_first(self.1)
+    }
+    pub fn try_lock_for(&self, d: std::time::Duration) -> Option<RGuard> {
+        self.0.try_lock_for(d).map(|g| RGuard(Some(g), super::rec::set_inst(self.1)).images_first(self.1))
+    }
+    fn try_lock(&self) -> Option<RGuard> {
+        self.0.try_lock().map(|g| RGuard(Some(g), super::rec::set_inst(self.1)).images_first(self.1))
+    }
+}
+
+/// The compute queues have their own renderer (`tune cs_inst` at start).
+static CS_INST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn cs_inst() -> bool {
+    CS_INST.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// The compute queues' renderer has its own lock (`tune cs_inst 2`).
+static CS_SEPARATE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn cs_separate() -> bool {
+    CS_SEPARATE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Per renderer instance (`cs_inst 2`): recorded work not yet submitted (set
+/// when it starts recording, cleared at its submission), its submissions so
+/// far, and a request from the other renderer to submit its open batch
+/// (served when its current command ends).
+static OPEN_WORK: [std::sync::atomic::AtomicBool; 2] = [const { std::sync::atomic::AtomicBool::new(false) }; 2];
+static SUBMIT_GEN: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+static SUBMIT_REQ: [std::sync::atomic::AtomicBool; 2] = [const { std::sync::atomic::AtomicBool::new(false) }; 2];
+/// Per renderer instance: its last submitted batch, and whether a command is
+/// being recorded with it (for `retire_shared`).
+static LAST_SEQS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+static IN_CMD: [std::sync::atomic::AtomicBool; 2] = [const { std::sync::atomic::AtomicBool::new(false) }; 2];
+
+/// The renderer instance a command processor's queue records with (`tune
+/// cs_route` switches the compute queues back to the graphics renderer).
+pub fn queue_inst(q: usize) -> usize {
+    (q != 0 && cs_inst() && crate::tune::get(crate::tune::CS_ROUTE) != 0) as usize
+}
+
+/// The renderer instance each queue last recorded with (`TimedRenderer`).
+static QUEUE_INST: [std::sync::atomic::AtomicU8; 64] = [const { std::sync::atomic::AtomicU8::new(0) }; 64];
+
+/// Runs `f` with the renderer of queue `q` (its locks held).
+pub fn with_queue<R>(q: usize, f: impl FnOnce(&mut Renderer) -> R) -> Option<R> {
+    let mut g = TimedRenderer::lock(q);
+    g.as_mut().map(f)
+}
+
+/// A renderer lock's guard; the thread records for the instance it locks
+/// until the guard drops (then for the one before: `rec::set_inst`).
+pub struct RGuard(Option<parking_lot::MutexGuard<'static, Option<Renderer>>>, usize);
+
+impl RGuard {
+    /// (`cs_inst 2`) The graphics renderer holds the image state with its
+    /// lock: it never takes it after the memory model.
+    fn images_first(mut self, inst: usize) -> RGuard {
+        if inst == 0 && cs_separate() {
+            if let Some(r) = self.0.as_mut().and_then(|g| g.as_mut()) {
+                take_images(r);
+            }
+        }
+        self
+    }
+
+    /// Releases the lock to a waiting thread (parking_lot's fair unlock).
+    fn unlock_fair(mut self) {
+        let mut g = self.0.take().unwrap();
+        if let Some(r) = g.as_mut() {
+            r.release_shared();
+        }
+        parking_lot::MutexGuard::unlock_fair(g);
+        super::rec::set_inst(self.1);
+    }
+}
+
+impl Drop for RGuard {
+    fn drop(&mut self) {
+        if let Some(mut g) = self.0.take() {
+            if let Some(r) = g.as_mut() {
+                r.release_shared();
+            }
+            drop(g);
+            super::rec::set_inst(self.1);
+        }
+    }
+}
+
+impl std::ops::Deref for RGuard {
+    type Target = Option<Renderer>;
+    fn deref(&self) -> &Option<Renderer> {
+        self.0.as_ref().unwrap()
+    }
+}
+
+impl std::ops::DerefMut for RGuard {
+    fn deref_mut(&mut self) -> &mut Option<Renderer> {
+        self.0.as_mut().unwrap()
+    }
+}
+
+/// The memory model, shared by the renderers (`Renderer::mem_g`).
+static MEM_CELL: std::sync::OnceLock<parking_lot::Mutex<MemModel>> = std::sync::OnceLock::new();
+
+fn lock_mem() -> parking_lot::MutexGuard<'static, MemModel> {
+    MEM_CELL.get().expect("renderer not initialized").lock()
+}
+
+/// The memory model for this renderer: its guard, taken on first use and
+/// held until the renderer lock is released (or `release_shared`). (The
+/// write tracker's per-command fields are this renderer's whenever it holds
+/// the guard: another renderer may have set them meanwhile.)
+macro_rules! mem {
+    ($s:expr) => {{
+        if $s.mem_g.is_none() {
+            let mut g = lock_mem();
+            g.writes.required = $s.cx.required_epoch;
+            g.writes.class = $s.cx.req_class;
+            $s.mem_g = Some(g);
+        }
+        &mut **$s.mem_g.as_mut().unwrap()
+    }};
+}
+
+/// (`cs_inst 2`) Has renderer `other`'s open batch submitted, holding no
+/// shared-state guard: if its lock is free (between commands) the batch is
+/// submitted here, else `other` is asked to (`SUBMIT_REQ`, served when its
+/// command ends) and this waits until it has. A waiting graphics renderer has
+/// submitted its own open work first, so the compute renderer's wait for it
+/// (R1) never waits for a renderer that waits for it.
+fn submit_other(other: usize, why: usize) {
+    use std::sync::atomic::Ordering::{Acquire, Relaxed};
+    let lock = if other == 0 { &RENDERER } else { &RENDERER_CS };
+    let seen = SUBMIT_GEN[other].load(Acquire);
+    let mut asked = false;
+    let t0 = std::time::Instant::now();
+    loop {
+        if !OPEN_WORK[other].load(Acquire) || SUBMIT_GEN[other].load(Acquire) != seen {
+            break;
+        }
+        if let Some(mut g) = lock.try_lock() {
+            if let Some(r) = g.as_mut().filter(|r| r.open_work()) {
+                if perf_on() {
+                    CROSS_SUBMITS[why].fetch_add(1, Relaxed);
+                }
+                r.submit_batch(Vec::new());
+            }
+            break;
+        }
+        if !asked {
+            asked = true;
+            if perf_on() {
+                CROSS_SUBMITS[why].fetch_add(1, Relaxed);
+            }
+            SUBMIT_REQ[other].store(true, std::sync::atomic::Ordering::Release);
+        }
+        std::thread::yield_now();
+    }
+    if perf_on() {
+        CROSS_WAIT_NS[other].fetch_add(t0.elapsed().as_nanos() as u64, Relaxed);
+    }
+}
+
+/// (`cs_inst 2`) Mirror bindings the compute renderer declined (pages not
+/// current, no window: bound from its own copy instead), and its dispatches
+/// recorded with the graphics renderer because they bind images (SOTC_PERF).
+pub static CS_MIRROR_DECLINED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// (`cs_inst 2`) Mirror bindings the graphics renderer declined: over the
+/// compute renderer's open copy-ins (SOTC_PERF).
+pub static GFX_MIRROR_DECLINED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static CS_IMAGE_DISPATCHES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// (`cs_inst 2`) Time spent waiting for the other renderer's submission, by
+/// the renderer waited for (SOTC_PERF).
+pub static CROSS_WAIT_NS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// The last batch sequence number assigned (all renderers). Held for a
+/// batch's whole submission - closing its contexts (lazy write-back skips),
+/// the recorder's submit, its completion entry, `seal_open` - so batches
+/// reach the queue, COMPLETIONS and `lazywb::submitted` in sequence order.
+/// Lock order: a renderer, its image state and memory model, then this.
+static SUBMIT_SEQ: parking_lot::Mutex<u64> = parking_lot::Mutex::new(0);
+
+/// Open-batch markers (`Renderer::open_seq`): sequence-numbered state of a
+/// renderer's open batch carries `OPEN_SEQ - <renderer>` until its
+/// submission assigns the number; any value from `OPEN_MIN` up is one.
+const OPEN_SEQ: u64 = u64::MAX - 1;
+const OPEN_MIN: u64 = OPEN_SEQ - 7;
+
+/// The image state, shared by the renderers (`Renderer::img_g`).
+static IMG_CELL: std::sync::OnceLock<parking_lot::Mutex<ImgState>> = std::sync::OnceLock::new();
+
+/// SOTC_PERF: where renderer-lock holds first took the image state, by
+/// (class, render.rs line): class bit 1 compute queues, bit 0 the memory
+/// model's guard held then (a second renderer needs the image state taken
+/// first); and the holds that took it by queue class (graphics without,
+/// with; compute queues without, with).
+pub const IMG_FIRST_LINES: usize = 16384;
+pub static IMG_FIRST: [std::sync::atomic::AtomicU32; 4 * IMG_FIRST_LINES] = [const { std::sync::atomic::AtomicU32::new(0) }; 4 * IMG_FIRST_LINES];
+pub static IMG_HOLDS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+fn try_lock_img() -> Option<parking_lot::MutexGuard<'static, ImgState>> {
+    IMG_CELL.get().expect("renderer not initialized").try_lock()
+}
+
+fn lock_img(compute: bool, after_mem: bool, line: u32) -> parking_lot::MutexGuard<'static, ImgState> {
+    if perf_on() {
+        let i = (compute as usize * 2 + after_mem as usize) * IMG_FIRST_LINES + (line as usize).min(IMG_FIRST_LINES - 1);
+        IMG_FIRST[i].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+    IMG_CELL.get().expect("renderer not initialized").lock()
+}
+
+/// The image state for this renderer: its guard, taken on first use and held
+/// until the renderer lock is released (or `release_shared`).
+macro_rules! img {
+    ($s:expr) => {{
+        if $s.img_g.is_none() {
+            let (compute, after_mem) = ($s.cx.cmd_queue != 0, $s.mem_g.is_some());
+            // (`cs_inst 2`: images before the memory model - its guard let
+            // go first when the image state is busy.)
+            let g = match (after_mem && cs_separate()).then(try_lock_img).flatten() {
+                Some(g) => g,
+                None => {
+                    if after_mem && cs_separate() {
+                        $s.mem_g = None;
+                    }
+                    lock_img(compute, after_mem, line!())
+                }
+            };
+            $s.img_g = Some(g);
+        }
+        &mut **$s.img_g.as_mut().unwrap()
+    }};
+}
+
+/// The image state's guard for renderer `r` (`RGuard::images_first`).
+fn take_images(r: &mut Renderer) {
+    let _ = img!(r);
+}
+
+/// A recording context: its command pool, the batch slots (command buffers,
+/// fences, descriptor pools, queries) and rings of the given sizes.
+fn new_batch_ctx(c: &'static super::vk::Ctx, ring_bytes: u64, dring_bytes: u64, bar_bytes: u64, compute: bool) -> Result<BatchCtx, String> {
     unsafe {
         let pool = c
             .device
             .create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(c.queue_family).flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER), None)
             .map_err(|e| e.to_string())?;
-        let cmds = c.device.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(pool).command_buffer_count(SLOTS as u32)).map_err(|e| e.to_string())?;
+        // (Each slot's batch and prologue command buffers.)
+        let cmds = c.device.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(pool).command_buffer_count(2 * SLOTS as u32)).map_err(|e| e.to_string())?;
         let sizes = [
             vk::DescriptorPoolSize { ty: vk::DescriptorType::STORAGE_BUFFER, descriptor_count: 32768 },
             vk::DescriptorPoolSize { ty: vk::DescriptorType::SAMPLED_IMAGE, descriptor_count: 32768 },
@@ -1596,9 +3323,10 @@ pub fn init() -> Result<(), String> {
             vk::DescriptorPoolSize { ty: vk::DescriptorType::SAMPLER, descriptor_count: 32768 },
         ];
         let mut slots = Vec::with_capacity(SLOTS);
-        for &cmd in &cmds {
+        for (i, &cmd) in cmds[..SLOTS].iter().enumerate() {
             slots.push(Slot {
                 cmd,
+                pro: cmds[SLOTS + i],
                 fence: c.device.create_fence(&vk::FenceCreateInfo::default(), None).map_err(|e| e.to_string())?,
                 desc_pool: c.device.create_descriptor_pool(&vk::DescriptorPoolCreateInfo::default().max_sets(8192).pool_sizes(&sizes), None).map_err(|e| e.to_string())?,
                 queries: if gpu_profile_on() {
@@ -1610,14 +3338,30 @@ pub fn init() -> Result<(), String> {
                 seq: 0,
             });
         }
-        let mut ring = Ring::new(c, resources::RING_SIZE)?;
-        ring.set_segment(0, SLOTS);
-        let mut dring = Ring::new_device(c, resources::DEV_RING_SIZE)?;
-        dring.set_segment(0, SLOTS);
-        let bar = match Ring::new_bar(c, resources::BAR_RING_SIZE) {
+        let mut ring = Ring::new(c, ring_bytes)?;
+        // (Smaller segments end batches early more often - a draw reserves
+        // its textures' upload estimate, up to 64 MiB each: in the Trico
+        // battle ~108 times a second at 76.8 MiB, 36 at 128, of ~1,700
+        // batches. The small rings of the compute queues' own contexts: one
+        // segment per slot. `SOTC_RING_SEGS=<n>` (6..64) at start, `tune
+        // ring_segs` later: the graphics ring in n segments.)
+        let ring_segs = if ring_bytes >= resources::RING_SIZE { RING_SEGS } else { SLOTS };
+        let ring_segs = match std::env::var("SOTC_RING_SEGS").ok().and_then(|v| v.trim().parse::<usize>().ok()) {
+            Some(n) if ring_bytes >= resources::RING_SIZE && (SLOTS..=64).contains(&n) => n,
+            _ => ring_segs,
+        };
+        ring.set_segment(0, ring_segs);
+        let mut dring = Ring::new_device(c, dring_bytes)?;
+        // (The graphics queue's device ring in `dring_segs_default` segments of
+        // `DEV_RING_SIZE / SLOTS` - it was sized for them; small rings by slot.)
+        let unit = resources::DEV_RING_SIZE / SLOTS as u64;
+        let dring_max_segs = if dring_bytes >= resources::DEV_RING_SIZE { (dring_bytes / unit) as usize } else { SLOTS };
+        let dring_segs = dring_max_segs;
+        dring.set_segment(0, dring_segs);
+        let bar = match Ring::new_bar(c, bar_bytes) {
             Ok(mut b) => {
                 b.set_segment(0, SLOTS);
-                crate::info!("BAR ring: {} MiB of device-local host-visible memory for per-draw SGPR data", resources::BAR_RING_SIZE >> 20);
+                crate::info!("BAR ring: {} MiB of device-local host-visible memory for per-draw SGPR data", bar_bytes >> 20);
                 Some(b)
             }
             Err(e) => {
@@ -1625,6 +3369,115 @@ pub fn init() -> Result<(), String> {
                 None
             }
         };
+        Ok(BatchCtx {
+                pool,
+                cmd: slots[0].cmd,
+                desc_pool: slots[0].desc_pool,
+                slots,
+                cur: 0,
+                recording: false,
+                ring,
+                batch: 0,
+                rendering: None,
+                attach_marked: false,
+                barrier_needed: false,
+                unordered_gen: u64::MAX,
+                hz: smallvec::SmallVec::new(),
+                hz_gen: u64::MAX,
+                hz_unknown: false,
+                cur_access: smallvec::SmallVec::new(),
+                cur_unknown: true,
+                bits_arena: (u64::MAX, 0, 0, 0),
+                unordered_line: 0,
+                dyn_state: None,
+                dyn_key: (u64::MAX, 0, (0, 0), 0, false),
+                bound_gfx: vk::Pipeline::null(),
+                bound_cs: vk::Pipeline::null(),
+                dring,
+                bar,
+                writebacks: Vec::new(),
+                zc_writes: Vec::new(),
+                batch_mirror_used: Ranges::new(),
+                mirror_used_id: next_mirror_used_id(),
+                zc_reads: Ranges::default(),
+                gpu_wb: Vec::new(),
+                readback: Vec::new(),
+                dirty_sink: (u64::MAX, 0),
+                vc_why: "other",
+                work_seq: 0,
+                last_dispatch_sig: None,
+                target_cache: None,
+                targets_same: false,
+                last_pipe: None,
+                hz_bufs: smallvec::SmallVec::new(),
+                hz_seen: FastSet::default(),
+                req_class: 0,
+                required_epoch: 0,
+                cur_shader: 0,
+                prep_shader: 0,
+                prep_vs: 0,
+                batch_cmds: 0,
+                desc_retry: false,
+                marks: Vec::new(),
+                pending_noted: FastSet::default(),
+                upload_forwarded: false,
+                upload_hoisted: false,
+                fwd_pending: Vec::new(),
+                upload_reuse: FastMap::default(),
+                upload_reuse_epoch: 0,
+                wb_bloom: [0; 4],
+                wb_ranges: Ranges::new(),
+                reuse_bloom: [0; 16],
+                eop_spans: Vec::new(),
+                ring_segs,
+                seg_seqs: vec![0; ring_segs],
+                dring_segs,
+                dring_max_segs,
+                upload_seen: FastMap::default(),
+                cmd_queue: 0,
+                batch_copies: 0,
+                sparse_binds: Vec::new(),
+                bind_sem: if c.sparse { c.device.create_semaphore(&vk::SemaphoreCreateInfo::default(), None).map_err(|e| format!("semaphore: {e}"))? } else { vk::Semaphore::null() },
+                draw_targets: smallvec::SmallVec::new(),
+                meta_clean: None,
+                indirect_draw: None,
+                vs_sgpr: None,
+                vgen_keep: vk::Buffer::null(),
+                pro_recording: false,
+                upload_devcopy: false,
+                pre_cs: None,
+                pre_draw: None,
+                last_elide: "",
+                occl_active: None,
+                barrier_gen: 0,
+                compute,
+            })
+    }
+}
+
+/// Device-ring segments of the graphics queue's context (`dring_segs`):
+/// twice `SLOTS` - 1 GiB of video memory for the device ring - on cards with
+/// 8 GiB of device-local memory or more, else `SLOTS` (512 MiB). Copies in
+/// it can be forwarded from for that many batches; in the Trico battle the
+/// GPU ran more than `SLOTS` batches behind ~20 times a second, and copies
+/// over such data waited ~1 ms each for its write-back instead. `SOTC_DRING_SEGS`
+/// (6..=16) at start.
+fn dring_segs_default(c: &super::vk::Ctx) -> usize {
+    if let Some(n) = std::env::var("SOTC_DRING_SEGS").ok().and_then(|v| v.trim().parse::<usize>().ok()) {
+        return n.clamp(SLOTS, 16);
+    }
+    let heaps = &c.mem_props.memory_heaps[..c.mem_props.memory_heap_count as usize];
+    let local: u64 = heaps.iter().filter(|h| h.flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL)).map(|h| h.size).sum();
+    if local >= 8 << 30 { 2 * SLOTS } else { SLOTS }
+}
+
+pub fn init() -> Result<(), String> {
+    let c = ctx();
+    unsafe {
+        let dring_bytes = resources::DEV_RING_SIZE / SLOTS as u64 * dring_segs_default(c) as u64;
+        let cx = new_batch_ctx(c, resources::RING_SIZE, dring_bytes, resources::BAR_RING_SIZE, false)?;
+        crate::info!("device ring: {} MiB in {} segments", dring_bytes >> 20, cx.dring_segs);
+        let slots = &cx.slots;
         let (gds, _gds_mem) = c.device_buffer(
             gcn::translate::GDS_BYTES as u64,
             vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST,
@@ -1640,129 +3493,82 @@ pub fn init() -> Result<(), String> {
             c.device.reset_fences(&[slots[0].fence]).map_err(|e| e.to_string())?;
             c.device.reset_command_buffer(cmd, vk::CommandBufferResetFlags::empty()).map_err(|e| e.to_string())?;
         }
+        // The compute queues' context: rings as large as the graphics queue's
+        // when it is used (`tune cs_ctx` at start; smaller ones overflow every
+        // few dispatches), else small ones (nothing records into it).
+        let cx_park = if crate::tune::get(crate::tune::CS_CTX) != 0 {
+            new_batch_ctx(c, resources::RING_SIZE, resources::DEV_RING_SIZE, resources::BAR_RING_SIZE, true)?
+        } else {
+            new_batch_ctx(c, resources::CS_RING_SIZE, resources::CS_DEV_RING_SIZE, resources::CS_BAR_RING_SIZE, true)?
+        };
         let occl_pool = c
             .device
             .create_query_pool(&vk::QueryPoolCreateInfo::default().query_type(vk::QueryType::OCCLUSION).query_count(OCCL_QUERIES), None)
             .map_err(|e| format!("occlusion query pool: {e}"))?;
         OCCL_POOL.set(occl_pool).ok();
         crate::thread::spawn_host("GPU-complete", 1 << 20, Box::new(completion_thread)).map_err(|e| e.to_string())?;
-        *RENDERER.lock() = Some(Renderer {
-            pool,
-            cmd: slots[0].cmd,
-            desc_pool: slots[0].desc_pool,
-            slots,
-            cur: 0,
-            last_seq: 0,
-            recording: false,
-            epoch: 0,
-            ring,
-            batch: 0,
-            images: FastMap::default(),
-            by_base: FastMap::default(),
-            samplers: Samplers::new(),
-            modules: FastMap::default(),
-            gfx_pipes: FastMap::default(),
-            cs_pipes: FastMap::default(),
-            pending_build: None,
-            rendering: None,
-            barrier_needed: false,
-            sparse_wait: 0,
-            sparse_waited: 0,
-            upload_forwarded: false,
-            upload_memo: FastMap::default(),
-            upload_memo_key: (0, 0),
-            upload_memo_hits: [0; 2],
-            dyn_state: None,
-            bound_gfx: vk::Pipeline::null(),
-            dring,
-            bar,
-            writebacks: Vec::new(),
-            wb_index: BlockIndex::default(),
+        MEM_CELL.set(parking_lot::Mutex::new(MemModel {
             zc_spans: Vec::new(),
             zc_gen: 0,
-            zc_writes: Vec::new(),
-            zc_reads: Ranges::default(),
-            gpu_wb: Vec::new(),
-            prof: Default::default(),
-            flushes: [0; 6],
-            upload_bytes: [0; 4],
-            uploads: 0,
-            hashed_bytes: 0,
-            reported: FastMap::default(),
-            draws: 0,
-            dispatches: 0,
-            skipped: 0,
-            gds,
-            remap: None,
-            indirect_pipe: None,
-            dirty_pipe: None,
-            dirty_sets: FastMap::default(),
-            dirty_sink: (u64::MAX, 0),
-            vc_why: "other",
-            meta_pipes: None,
-            meta_gpu: 0,
-            indirect_diag: None,
-            indirect_rejected: 0,
-            tile_maps: FastMap::default(),
-            meta_images: Vec::new(),
-            gpu_remaps: [0; 2],
-            gpu_tex_uploads: 0,
-            dprof: [0; 8],
-            dprof_draws: 0,
-            dsub: [0; 6],
             cpu_epoch: 0,
-            required_epoch: 0,
+            pending_log: Vec::new(),
+            writes: super::writes::WriteTracker::new(),
+            gpu_pending_pages: PageSeqs::default(),
+            gpu_pending_all: 0,
+            vcache: None,
+            sparse_pool: None,
+            vbind: FastMap::default(),
+            vgen: 0,
+            epoch: 0,
+            meta_images: Vec::new(),
+            meta_gen: 1,
+            meta_cache: (0, Vec::new(), 0),
+            surface_none: FastMap::default(),
             img_bases: std::collections::BTreeMap::new(),
             img_max_bytes: 0,
-            cur_shader: 0,
-            prep_shader: 0,
-            prep_vs: 0,
-            pending_log: Vec::new(),
-            batch_cmds: 0,
-            ring_retries: 0,
-            desc_retry: false,
-            scratch: None,
-            writes: super::writes::WriteTracker::new(),
-            marks: Vec::new(),
+            img_bases_large: std::collections::BTreeMap::new(),
             stale: std::collections::BTreeMap::new(),
             stale_max: 0,
             stale_aged: 0,
-            gpu_pending_pages: FastMap::default(),
-            gpu_pending_ranges: Vec::new(),
-            gpu_pending_all: 0,
-            prepare_syncs: 0,
-            scatters: 0,
-            elided: 0,
-            retired_scratch: Vec::new(),
-            scratch_mem: None,
-            vcache: None,
+            stale_ivals: Vec::new(),
+            stale_sorted: false,
+            stale_span_max: 0,
+            stale_unbounded_lo: u64::MAX,
+            open_copyins: [Ranges::new(), Ranges::new()],
+            purge_dirty: [Vec::new(), Vec::new()],
+            shared_retired: Vec::new(),
+        })).ok();
+        IMG_CELL.set(parking_lot::Mutex::new(ImgState {
+            images: FastMap::default(),
+            by_base: FastMap::default(),
+            ready_bases: FastMap::default(),
+            tex_paths: FastMap::default(),
+            base_gen: FastMap::default(),
+            gen_seq: 0,
+            gen_floor: 0,
+            newer_gen: 1,
+            meta_dirty_gen: 0,
             write_gen: FastMap::default(),
             stencil_only: FastMap::default(),
-            shadows: FastMap::default(),
-            draw_targets: smallvec::SmallVec::new(),
-            grown: 0,
             stencil_of: FastMap::default(),
+            shadows: FastMap::default(),
             image_bytes: 0,
-            tile_map_bytes: 0,
-            evicted: (0, 0),
-            retired: Vec::new(),
-            next_trim: 0,
-            pressure: 0,
-            pressure_reported: None,
             evicted_keys: FastMap::default(),
-            recreated: (0, 0),
-            last_elide: "",
-            depth_trace: FastMap::default(),
-            debug_out: None,
-            occl_windows: 0,
-            occl_active: None,
-            occl_ended: Vec::new(),
-            occl_next: 0,
-            tess_bufs: None,
-            reused_skips: 0,
-            reused_targets: 0,
-            edge_skips: 0,
-        });
+            image_pool: FastMap::default(),
+            image_pool_n: 0,
+            open_bases: [FastSet::default(), FastSet::default()],
+        })).ok();
+        *RENDERER.lock() = Some(Renderer::build(gds, cx, cx_park, 0));
+        if crate::tune::get(crate::tune::CS_INST) != 0 {
+            // (Rings as large as the graphics queue's: smaller ones overflow.)
+            let cx = new_batch_ctx(c, resources::RING_SIZE, resources::DEV_RING_SIZE, resources::BAR_RING_SIZE, true)?;
+            let cx_park = new_batch_ctx(c, resources::CS_RING_SIZE, resources::CS_DEV_RING_SIZE, resources::CS_BAR_RING_SIZE, true)?;
+            *RENDERER_CS.lock() = Some(Renderer::build(gds, cx, cx_park, 1));
+            CS_INST.store(true, std::sync::atomic::Ordering::Relaxed);
+            let separate = crate::tune::get(crate::tune::CS_INST) >= 2 && crate::tune::get(crate::tune::RECORDER) != 0;
+            CS_SEPARATE.store(separate, std::sync::atomic::Ordering::Relaxed);
+            crate::info!("renderer: the compute queues record with their own instance (cs_inst; {})", if separate { "its own lock" } else { "under the graphics renderer's lock" });
+        }
     }
     crate::info!("renderer initialized (ring {} MiB)", resources::RING_SIZE >> 20);
     Ok(())
@@ -1795,7 +3601,7 @@ fn page_edges(base: u64, bytes: u64) -> Option<Box<(Vec<u8>, Vec<u8>)>> {
 }
 
 /// Offset of a buffer in the tessellation factor ring.
-fn tess_ring_offset(base: u64) -> Option<u64> {
+pub(super) fn tess_ring_offset(base: u64) -> Option<u64> {
     base.checked_sub(TESS_FACTOR_RING).filter(|&o| o < TESS_FACTOR_RING_BYTES)
 }
 
@@ -1844,15 +3650,338 @@ pub static NEWER_SITES: parking_lot::Mutex<Option<HashMap<String, u64>>> = parki
 /// Shader preparations that waited for pending GPU writes to the memory they
 /// read (reader, address, covering write) (SOTC_PERF).
 pub static GUARD_SITES: parking_lot::Mutex<Option<HashMap<String, u64>>> = parking_lot::Mutex::new(None);
+/// Upload copies that needed forwards of pending GPU writes: (read range,
+/// reader, written range, where the write is) -> count (SOTC_PERF report).
+pub static FORWARD_SITES: parking_lot::Mutex<Option<HashMap<String, u64>>> = parking_lot::Mutex::new(None);
+/// Read-only upload copies: the last copy's content hash per range, and the
+/// copies equal to the range's previous one (SOTC_PERF).
+static UPLOAD_HASHES: parking_lot::Mutex<Option<HashMap<(u64, u64), (u64, u64)>>> = parking_lot::Mutex::new(None);
+pub static UPLOADS_UNCHANGED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static UPLOADS_REUSABLE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Fast clears left to the CPU path, by reason (`meta_clear_on_gpu`), and
+/// how often that path then waited for the GPU (SOTC_PERF report).
+pub static META_DECLINES: parking_lot::Mutex<Option<HashMap<&'static str, u64>>> = parking_lot::Mutex::new(None);
+
+fn meta_decline(why: &'static str) -> Result<bool, String> {
+    if perf_on() {
+        *META_DECLINES.lock().get_or_insert_with(HashMap::new).entry(why).or_default() += 1;
+    }
+    Ok(false)
+}
 pub static RELOAD_SITES: parking_lot::Mutex<Option<HashMap<String, u64>>> = parking_lot::Mutex::new(None);
 /// SOTC_PERF: texture uploads by texture (count, microseconds reading/detiling).
 pub static UPLOAD_SITES: parking_lot::Mutex<Option<HashMap<String, (u64, u64)>>> = parking_lot::Mutex::new(None);
 pub static BATCH_SITES: parking_lot::Mutex<Option<HashMap<(&'static str, u32), (u64, u64)>>> = parking_lot::Mutex::new(None);
 
+/// SOTC_PERF: read-only copies of a range an earlier batch copied with no GPU
+/// write since, by the same CP queue: in the same CPU epoch, and in the same
+/// required epoch (graphics or compute) though another CPU epoch began.
+pub static XBATCH: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+/// `texture` calls by the path that answered them (`TEX_PATH_NAMES`), with
+/// their TSC cycles, and the cycles of the slow path's walk over the images
+/// at the base (reused and guest-newer targets) - stats mode (`shader_stats`).
+pub static TEX_PATH: [(std::sync::atomic::AtomicU64, std::sync::atomic::AtomicU64); 9] = [const { (std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0)) }; 9];
+pub const TEX_PATH_NAMES: [&str; 9] = ["other", "memo", "stand-in", "GPU image", "GPU image (storage)", "depth shadow", "shadow", "guest memory", "image walk"];
+/// Time-stamp counter ticks per microsecond, from the last SOTC_PERF report
+/// (0 before it).
+pub static TSC_PER_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// `texture` calls over 100 us (stats mode): their TSC cycles and count.
+pub static TEX_SLOW: (std::sync::atomic::AtomicU64, std::sync::atomic::AtomicU64) = (std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0));
+
+/// A `tex_memo` entry: the view the guest-memory path returned, with the
+/// validation epoch, the base's `base_gen` and the image set's `newer_gen`
+/// then (image creations, evictions and GPU-written changes bump those);
+/// for `tex_memo 2` also the image's CPU-checked epoch, the write tracker's
+/// stamp then and the texture's size in bytes.
+#[derive(Clone, Copy)]
+struct MemoEntry {
+    epoch: u64,
+    g: u64,
+    /// `ImgState::gen_seq` when it was made: while that is unchanged no
+    /// base's generation changed, and `g` is current without a lookup.
+    seq: u64,
+    n: u64,
+    view: vk::ImageView,
+    cpu: u64,
+    stamp: u64,
+    bytes: u64,
+}
+
+/// `SHADER_DESC` collected (`SOTC_PERF=2`, or `tune shader_stats` with SOTC_PERF).
+pub fn shader_stats() -> bool {
+    perf_detail() || (perf_on() && crate::tune::get(crate::tune::SHADER_STATS) != 0)
+}
+
+/// SOTC_PERF: `forget_uploads` calls and the upload-reuse entries they looked at.
+pub static FORGETS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+/// `XBATCH` same-epoch ones by batches back (1..5, 6 and more).
+pub static XBATCH_BACK: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
+
+/// `tune upload_xbatch` (off with the compute queues' own contexts or
+/// renderer: their copies are not tracked across both).
+fn upload_xbatch() -> u64 {
+    if cs_inst() || crate::tune::get(crate::tune::CS_CTX) != 0 {
+        return 0;
+    }
+    (crate::tune::get(crate::tune::UPLOAD_XBATCH).max(0) as u64).min(XBATCH_MAX)
+}
+/// One descriptor of a template update's data (`tune desc_templates`): the
+/// two kinds have the same size, so the array has a fixed stride.
+#[repr(C)]
+#[derive(Clone, Copy)]
+union DescData {
+    buf: vk::DescriptorBufferInfo,
+    img: vk::DescriptorImageInfo,
+}
+
+/// Compute pipeline keys of `tune push_desc` mode (pipelines are kept per
+/// mode: their set layouts differ).
+fn push_mode_key() -> u64 {
+    if crate::tune::get(crate::tune::PUSH_DESC) != 0 { 0x9E37_79B9_7F4A_7C15 } else { 0 }
+}
+
+/// A command's descriptors: an allocated set, or the descriptors to push
+/// (`tune push_desc`; boxed - the list is ~1.4 KiB - and the box recycled,
+/// `Renderer::push_pool`).
+enum Descriptors {
+    Set(vk::DescriptorSet),
+    Push(Box<super::rec::PushWrites>),
+}
+
+impl Descriptors {
+    fn new(set: vk::DescriptorSet, push: Option<Box<super::rec::PushWrites>>) -> Descriptors {
+        match push {
+            Some(w) => Descriptors::Push(w),
+            None => Descriptors::Set(set),
+        }
+    }
+}
+
+/// SOTC_PERF: `writeback_images` calls and the stale intervals they had to
+/// consider in all (`Renderer::stale_ivals`).
+pub static WB_IMAGES: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+/// SOTC_PERF: graphics-queue draws, those with the previous draw's context
+/// registers (`Regs::ctx_gen`), those also with its shaders and primitive
+/// type.
+pub static STATE_REUSE: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+thread_local! {
+    static LAST_STATE: std::cell::Cell<(u64, u64, u64, u32)> = const { std::cell::Cell::new((u64::MAX, 0, 0, 0)) };
+}
+
+/// SOTC_PERF: dispatches by queue class (graphics, compute) and the
+/// synchronizing packets before them since the previous dispatch
+/// (`cp::SYNC_*` bits): [class][bits] -> (dispatches, full barriers before them).
+pub static DISPATCH_SYNC: [[(std::sync::atomic::AtomicU64, std::sync::atomic::AtomicU64); 128]; 2] = [const { [const { (std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0)) }; 128] }; 2];
+/// SOTC_PERF: full barriers before dispatches by queue class, reason
+/// (indirect arguments, untracked resources, conflicting accesses, other
+/// unordered work) and whether the title synchronized since the previous
+/// dispatch of that CP.
+pub static BARRIER_WHY: [[[std::sync::atomic::AtomicU64; 2]; 4]; 2] = [const { [const { [const { std::sync::atomic::AtomicU64::new(0) }; 2] }; 4] }; 2];
+/// SOTC_PERF: mirror copy-ins recorded in their batch and ahead of it.
+pub static COPYIN_STATS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+/// SOTC_PERF: forwards recorded in batch prologues (`tune hoist_fwd`): by
+/// uploads, by mirror copy-ins.
+pub static HOISTED_FWD: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+/// Pipelines created (graphics, compute): count and nanoseconds in the
+/// creation calls (reported with the renderer times).
+pub static PIPE_CREATES: [(std::sync::atomic::AtomicU64, std::sync::atomic::AtomicU64); 2] = [const { (std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0)) }; 2];
+/// `SOTC_COMPILE_PROBE` (graphics, compute): pipelines probed, nanoseconds
+/// of their creation as used, without page marks and with plain atomics.
+pub static COMPILE_PROBE: [[std::sync::atomic::AtomicU64; 4]; 2] = [const { [const { std::sync::atomic::AtomicU64::new(0) }; 4] }; 2];
+
+/// Records a compile probe; the first 40 slow pipelines are logged too.
+fn note_compile_probe(kind: usize, ns: u64, probe_ns: [u64; 2], a: u64, b: u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    COMPILE_PROBE[kind][0].fetch_add(1, Relaxed);
+    COMPILE_PROBE[kind][1].fetch_add(ns, Relaxed);
+    COMPILE_PROBE[kind][2].fetch_add(probe_ns[0], Relaxed);
+    COMPILE_PROBE[kind][3].fetch_add(probe_ns[1], Relaxed);
+    static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    if ns >= 100_000_000 && N.fetch_add(1, Relaxed) < 40 {
+        let (l0, l1) = shaders::probe_labels();
+        crate::info!(
+            "compile probe: {} {a:#x}{}: {} ms, {l0} {} ms, {l1} {} ms",
+            ["graphics pipeline for vs", "compute pipeline for cs"][kind],
+            if b != 0 { format!(" ps {b:#x}") } else { String::new() },
+            ns / 1_000_000,
+            probe_ns[0] / 1_000_000,
+            probe_ns[1] / 1_000_000
+        );
+    }
+}
+
+/// Entries of `MemModel::surface_none` before it starts afresh.
+const SURFACE_NONE_MAX: usize = 4096;
+
+/// SOTC_PERF: mirror bindings served by the binding cache, and all.
+pub static VBIND_STATS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+/// SOTC_PERF: binding-cache misses by queue class (graphics, compute) and
+/// reason (`VBIND_MISS_NAMES`).
+pub static VBIND_MISS: [[std::sync::atomic::AtomicU64; 5]; 2] = [const { [const { std::sync::atomic::AtomicU64::new(0) }; 5] }; 2];
+pub const VBIND_MISS_NAMES: [&str; 5] = ["written whole", "not bound before", "window replaced", "part of the window invalidated", "not checked this round"];
+/// Misses of invalidated parts by what invalidated them, per queue class.
+pub static VBIND_MISS_SRC: [[std::sync::atomic::AtomicU64; 6]; 2] = [const { [const { std::sync::atomic::AtomicU64::new(0) }; 6] }; 2];
+pub const VBIND_MISS_SRC_NAMES: [&str; 6] = ["GPU writes", "CPU writes found", "CP writes", "remapped memory", "GPU writes in an overlapping window", "none found"];
+
+/// SOTC_PERF: TSC cycles and counts of buffer-binding steps (`BPART_NAMES`).
+pub static BPARTS: [(std::sync::atomic::AtomicU64, std::sync::atomic::AtomicU64); BPART_COUNT] = [const { (std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0)) }; BPART_COUNT];
+pub const BPART_COUNT: usize = 28;
+pub const BPART_NAMES: [&str; BPART_COUNT] = [
+    "mirror written: bind",
+    "write-back",
+    "meta+surface",
+    "write notes",
+    "rest",
+    "read-only copy: reuse miss",
+    "upload",
+    "note",
+    "mirror read: bind",
+    "written copy: upload",
+    "rest",
+    "uploads: in-flight check",
+    "copy",
+    "forward scan",
+    "mirror fill: CPU-write check",
+    "write notes: tracker",
+    "mirror",
+    "commands: prepared-ahead take",
+    "own preparation",
+    "draw guest reads: binding bytes",
+    "texture estimate",
+    "reserve",
+    "buffers (prepare_guest_reads)",
+    "images (prepare_guest_reads)",
+    "draw targets",
+    "written copy: checks",
+    "written copy: notes",
+    "compute-queue dispatch: own preparation",
+];
+
+/// The time-stamp counter for `bpart` and other per-command timers; 0 while
+/// their statistics are off (`perf_on`).
+#[inline]
+fn tsc() -> u64 {
+    if perf_on() { unsafe { core::arch::x86_64::_rdtsc() } } else { 0 }
+}
+
+/// `Instant::now()` for per-command timers of `Renderer::prof`; None while
+/// their statistics are off (`perf_on`).
+#[inline]
+fn perf_now() -> Option<std::time::Instant> {
+    perf_on().then(std::time::Instant::now)
+}
+
+/// Adds the cycles since `t0` to buffer-binding step `i` (SOTC_PERF; none
+/// for a `t0` of 0, taken while off); returns the current TSC (0 while off).
+#[inline]
+fn bpart(i: usize, t0: u64) -> u64 {
+    if !perf_on() {
+        return 0;
+    }
+    let t = unsafe { core::arch::x86_64::_rdtsc() };
+    // (A chain started while the statistics were off: from now on.)
+    if t0 != 0 {
+        BPARTS[i].0.fetch_add(t.wrapping_sub(t0), std::sync::atomic::Ordering::Relaxed);
+        BPARTS[i].1.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if BPART_CS.get() {
+            BPARTS_CS[i].0.fetch_add(t.wrapping_sub(t0), std::sync::atomic::Ordering::Relaxed);
+            BPARTS_CS[i].1.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+    t
+}
+
+/// Busy-waits `ns` nanoseconds (`tune delay_gfx_ns`/`delay_cs_ns`).
+fn spin_ns(ns: i64) {
+    if ns <= 0 {
+        return;
+    }
+    let t0 = std::time::Instant::now();
+    let d = std::time::Duration::from_nanos(ns as u64);
+    while t0.elapsed() < d {
+        std::hint::spin_loop();
+    }
+}
+
+thread_local! {
+    /// Whether this thread's current command is a compute queue's (`BPARTS_CS`).
+    static BPART_CS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+/// SOTC_PERF: `BPARTS` of the compute queues' commands alone.
+pub static BPARTS_CS: [(std::sync::atomic::AtomicU64, std::sync::atomic::AtomicU64); BPART_COUNT] = [const { (std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0)) }; BPART_COUNT];
+
 pub fn perf_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("SOTC_PERF").is_some())
+    *ON.get_or_init(|| std::env::var_os("SOTC_PERF").is_some()) && crate::tune::get(crate::tune::PERF_HOT) != 0
 }
+
+/// `SOTC_PERF=2`: draws whose stages (shader addresses) and resource
+/// descriptors (V#, T#, S#) equal those of a draw in the previous frame -
+/// what reusing resolved bindings across frames could serve: draws, matched
+/// anywhere in the previous frame, matched by the draw at the same position.
+pub static DRAW_SIG_STATS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+struct DrawSigs {
+    frame: u64,
+    cur: Vec<u64>,
+    prev: FastSet<u64>,
+    prev_seq: Vec<u64>,
+}
+
+static DRAW_SIGS: parking_lot::Mutex<Option<DrawSigs>> = parking_lot::Mutex::new(None);
+
+fn note_draw_sig(vs: &Prepared, ps: Option<&Prepared>) {
+    use std::hash::{Hash, Hasher};
+    use std::sync::atomic::Ordering::Relaxed;
+    let mut h = FxHasher::default();
+    for p in std::iter::once(vs).chain(ps) {
+        p.addr.hash(&mut h);
+        for r in &p.resources {
+            match r {
+                super::shaders::ResolvedRes::Buffer(v) => (0u8, v).hash(&mut h),
+                super::shaders::ResolvedRes::Image(t) => (1u8, t).hash(&mut h),
+                super::shaders::ResolvedRes::Sampler(s) => (2u8, s).hash(&mut h),
+            }
+        }
+    }
+    let sig = h.finish();
+    let frame = super::FRAMES.load(Relaxed);
+    let mut g = DRAW_SIGS.lock();
+    let s = g.get_or_insert_with(|| DrawSigs { frame, cur: Vec::new(), prev: FastSet::default(), prev_seq: Vec::new() });
+    if s.frame != frame {
+        let cur = std::mem::take(&mut s.cur);
+        s.prev = cur.iter().copied().collect();
+        s.prev_seq = cur;
+        s.frame = frame;
+    }
+    let same_pos = s.prev_seq.get(s.cur.len()) == Some(&sig);
+    let anywhere = s.prev.contains(&sig);
+    s.cur.push(sig);
+    drop(g);
+    DRAW_SIG_STATS[0].fetch_add(1, Relaxed);
+    DRAW_SIG_STATS[1].fetch_add(anywhere as u64, Relaxed);
+    DRAW_SIG_STATS[2].fetch_add(same_pos as u64, Relaxed);
+}
+
+/// Per-binding site statistics (`SOTC_PERF=2`): upload, forward and content
+/// statistics that cost per binding (hashing, formatting, map entries), so
+/// `SOTC_PERF=1` runs measure close to what players run.
+pub fn perf_detail() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("SOTC_PERF").is_ok_and(|v| v == "2"))
+}
+
+/// Descriptor costs by command kind and shader (`SOTC_PERF=2`): (kind: 0
+/// draw - its pixel shader, else its vertex shader -, 1 graphics-queue
+/// dispatch, 2 compute-queue dispatch; shader address) -> (commands, TSC
+/// cycles of their descriptors, per buffer path (`BUFFER_PATHS`) bindings
+/// and cycles); reported and cleared every second.
+pub static SHADER_DESC: parking_lot::Mutex<Option<HashMap<(u8, u64), ShaderDesc>>> = parking_lot::Mutex::new(None);
+pub type ShaderDesc = (u64, u64, [u64; 11], [u64; 11], [u64; 6]);
+
+/// Images created (SOTC_PERF): by (width, height, layers, levels, format) ->
+/// (count, last guest base), reported and cleared every second.
+pub static NEW_IMAGES: parking_lot::Mutex<Option<HashMap<(u32, u32, u32, u32, vk::Format), (u64, u64)>>> = parking_lot::Mutex::new(None);
 
 /// Full barriers by source line (SOTC_PERF).
 pub static BARRIER_SITES: parking_lot::Mutex<Option<HashMap<u32, u64>>> = parking_lot::Mutex::new(None);
@@ -1861,6 +3990,114 @@ pub static BARRIER_SITES: parking_lot::Mutex<Option<HashMap<u32, u64>>> = parkin
 /// per (base, bytes) (SOTC_PERF report).
 pub static VCACHE_FILL_SITES: parking_lot::Mutex<Option<HashMap<(u64, u64, &'static str), (u64, u64)>>> = parking_lot::Mutex::new(None);
 
+/// Phase times of one `vcache_fill` (`shader_stats`): TSC at the start, after
+/// residency, the CPU-write check, the runs, the forwards, the waits, the
+/// staging copy and the recording; fills of 1 ms or more from frame 3000 on
+/// are logged (`tune fill_log` of them: the first 100).
+struct FillTimes {
+    t: [u64; 8],
+    on: bool,
+    runs: usize,
+    fwd: usize,
+    bytes: u64,
+    staged: bool,
+    hoist: bool,
+    /// The wait after failed forwards: 1 this batch's write-back (submitted
+    /// and waited for), 2 CPU write-backs in flight.
+    wait: u8,
+}
+
+thread_local! {
+    /// Why `mirror_forwards_keep` last returned None (`FillTimes`): 1 import
+    /// or no spans, 2 in-place writes in flight, 3 end-of-pipe actions in
+    /// flight, 4 a batch without a fence, 5 a batch whose slot may be
+    /// reused, 6 from a released window, 7 overlapping the window's own.
+    static FWD_FAIL: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+}
+
+/// SOTC_PERF: mirror fills whose forwards failed, by `FWD_FAIL` reason (0-8;
+/// 8: reason 5 with the overlapping writes all in mirror windows) times what
+/// they then did (0 nothing, 1 this batch's write-back waited for, 2 CPU
+/// write-backs in flight waited for): (count, ns).
+pub static FILL_WAITS: [(std::sync::atomic::AtomicU64, std::sync::atomic::AtomicU64); 27] = [const { (std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0)) }; 27];
+/// SOTC_PERF: ring copies that waited for write-backs in flight they could not
+/// forward (`upload_guest_ex`): count, ns; then the same for those refused
+/// only for the batch's age with all overlapping writes in mirror windows.
+pub static UPLOAD_WAITS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+impl FillTimes {
+    fn start() -> FillTimes {
+        let on = shader_stats();
+        let mut t = [0u64; 8];
+        if on {
+            t[0] = unsafe { core::arch::x86_64::_rdtsc() };
+        }
+        FillTimes { t, on, runs: 0, fwd: 0, bytes: 0, staged: false, hoist: false, wait: 0 }
+    }
+    fn at(&mut self, i: usize) {
+        if self.on {
+            self.t[i] = unsafe { core::arch::x86_64::_rdtsc() };
+        }
+    }
+    fn report(&self, base: u64, size: u64) {
+        let per_us = TSC_PER_US.load(std::sync::atomic::Ordering::Relaxed);
+        if !self.on || per_us == 0 || self.t[7].wrapping_sub(self.t[0]) < 1000 * per_us || super::FRAMES.load(std::sync::atomic::Ordering::Relaxed) < 3000 {
+            return;
+        }
+        // (`tune fill_log`: how many more to log - 100 at start; set again
+        // for a measurement window.)
+        let left = crate::tune::get(crate::tune::FILL_LOG);
+        if left <= 0 {
+            return;
+        }
+        let _ = crate::tune::set("fill_log", &(left - 1).to_string());
+        // (Phases not reached keep 0: shown as 0.)
+        let mut prev = self.t[0];
+        let ph: Vec<String> = (1..8)
+            .map(|i| {
+                if self.t[i] == 0 {
+                    return "-".into();
+                }
+                let d = self.t[i].wrapping_sub(prev);
+                prev = self.t[i];
+                format!("{:.0}", d as f64 / per_us as f64)
+            })
+            .collect();
+        crate::info!(
+            "slow mirror fill {base:#x}+{size:#x}: {:.0} us (resident/check/runs/forwards/waits/staging/record: {}); runs {}, forwards {}, wait {}, {} bytes copied{}{}",
+            self.t[7].wrapping_sub(self.t[0]) as f64 / per_us as f64,
+            ph.join("/"),
+            self.runs,
+            if self.fwd == usize::MAX { format!("none (reason {})", FWD_FAIL.get()) } else { self.fwd.to_string() },
+            ["none", "this batch's write-back", "CPU write-backs in flight"][self.wait as usize],
+            self.bytes,
+            if self.staged { ", staged in a buffer of its own" } else { "" },
+            if self.hoist { ", hoisted" } else { "" }
+        );
+    }
+}
+
+/// Buffer bindings that took over `SLOW_BINDING_US` (`shader_stats`): by
+/// (stage: 0 vertex, 1 pixel, 2 compute; shader; binding's resource index;
+/// base; size; path, `BUFFER_PATHS`) -> (count, TSC cycles); reported and
+/// cleared every second.
+pub static SLOW_BINDINGS: parking_lot::Mutex<Option<HashMap<(u8, u64, usize, u64, u64, usize), (u64, u64)>>> = parking_lot::Mutex::new(None);
+const SLOW_BINDING_US: u64 = 20;
+
+/// One buffer binding's time for `SLOW_BINDINGS`: `b` is (stage, shader,
+/// resource index, base, size).
+fn note_slow_binding(b: (u8, u64, usize, u64, u64), path: usize, cycles: u64) {
+    // (Known after the first statistics second.)
+    let per_us = TSC_PER_US.load(std::sync::atomic::Ordering::Relaxed);
+    if per_us == 0 || cycles < SLOW_BINDING_US * per_us {
+        return;
+    }
+    let mut g = SLOW_BINDINGS.lock();
+    let e = g.get_or_insert_with(HashMap::new).entry((b.0, b.1, b.2, b.3, b.4, path)).or_insert((0, 0));
+    e.0 += 1;
+    e.1 += cycles;
+}
+
 /// Write-backs by (base, bytes, from the mirror) (SOTC_PERF report).
 pub static WRITEBACK_SITES: parking_lot::Mutex<Option<HashMap<(u64, u64, bool), u64>>> = parking_lot::Mutex::new(None);
 
@@ -1868,14 +4105,35 @@ pub static WRITEBACK_SITES: parking_lot::Mutex<Option<HashMap<(u64, u64, bool), 
 /// (SOTC_PERF report per second).
 pub static BUFFER_UPLOAD_SITES: parking_lot::Mutex<Option<HashMap<(u64, u64, bool), u64>>> = parking_lot::Mutex::new(None);
 
-/// Depth/stencil copies for sampling (`depth_shadow_view`) by (source base,
-/// source width, height, layers, sampled width, height, layers, stencil) ->
-/// count (SOTC_PERF report per second).
-pub static DEPTH_COPY_SITES: parking_lot::Mutex<Option<HashMap<(u64, u32, u32, u32, u32, u32, u32, bool), u64>>> = parking_lot::Mutex::new(None);
+/// Device-ring bytes zeroed per batch for write-back page bitmaps (one bit
+/// per 4 KiB page: 64 KiB cover 2 GiB of written ranges).
+const BITS_ARENA_BYTES: u64 = 64 << 10;
+
+/// Submissions of one renderer instance's open batch for the other (SOTC_PERF;
+/// `cs_inst`): R1 graphics before a compute batch; R2 compute before the
+/// graphics queue relies on its mirror copy-ins, image bases, pending
+/// writes; R3 before retiring a shared object.
+pub static CROSS_SUBMITS: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+pub const CROSS_SUBMIT_NAMES: [&str; 5] = ["graphics before compute", "compute copy-ins", "compute image bases", "compute pending writes", "(objects retired for both renderers)"];
 
 /// Full barriers and render-pass begins recorded (SOTC_PERF).
 pub static BARRIERS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Submissions made because a CP started recording in the other context
+/// (`enter_ctx`; SOTC_PERF).
+pub static CTX_SUBMITS: [std::sync::atomic::AtomicU64; 32] = [const { std::sync::atomic::AtomicU64::new(0) }; 32];
 pub static PASS_BEGINS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// A full barrier in a batch prologue: orders the prologue against earlier
+/// batches and the batch after it, not commands of the batch against each
+/// other, so `BARRIERS` (the hazard-tracking generation) stays.
+fn prologue_barrier(cmd: vk::CommandBuffer) {
+    PRO_BARRIERS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let mb = vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::MEMORY_WRITE).dst_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE);
+    unsafe { REC.cmd_pipeline_barrier(cmd, vk::PipelineStageFlags::ALL_COMMANDS, vk::PipelineStageFlags::ALL_COMMANDS, vk::DependencyFlags::empty(), &[mb], &[], &[]) };
+}
+
+/// Prologue barriers recorded (SOTC_PERF).
+pub static PRO_BARRIERS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 #[track_caller]
 fn global_barrier(cmd: vk::CommandBuffer) {
@@ -1885,12 +4143,11 @@ fn global_barrier(cmd: vk::CommandBuffer) {
         let line = std::panic::Location::caller().line();
         *BARRIER_SITES.lock().get_or_insert_with(HashMap::new).entry(line).or_default() += 1;
     }
-    let c = ctx();
     let mb = vk::MemoryBarrier::default()
         .src_access_mask(vk::AccessFlags::MEMORY_WRITE)
         .dst_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE);
     unsafe {
-        c.device.cmd_pipeline_barrier(cmd, vk::PipelineStageFlags::ALL_COMMANDS, vk::PipelineStageFlags::ALL_COMMANDS, vk::DependencyFlags::empty(), &[mb], &[], &[]);
+        REC.cmd_pipeline_barrier(cmd, vk::PipelineStageFlags::ALL_COMMANDS, vk::PipelineStageFlags::ALL_COMMANDS, vk::DependencyFlags::empty(), &[mb], &[], &[]);
     }
 }
 
@@ -1911,6 +4168,21 @@ fn depth_stencil_writes(regs: &Regs) -> bool {
     let masks = (regs.ctx(0xA10C) >> 16) & 0xFF != 0 || (regs.ctx(0xA10D) >> 16) & 0xFF != 0;
     let stencil = dctl & 1 != 0 && masks && regs.ctx(0xA10B) & 0xFF_FFFF != 0;
     depth || stencil || regs.ctx(0xA000) & 3 != 0
+}
+
+/// Depth/stencil copies for sampling (`depth_shadow_view`) by (source base,
+/// source width, height, layers, sampled width, height, layers, stencil) ->
+/// count (SOTC_PERF report per second).
+pub static DEPTH_COPY_SITES: parking_lot::Mutex<Option<HashMap<(u64, u32, u32, u32, u32, u32, u32, bool), u64>>> = parking_lot::Mutex::new(None);
+
+/// SOTC_GPU_PROFILE=2: operations outside render passes are serialized (a
+/// full barrier before each timestamp) and each pass's end gets a timestamp
+/// of its own ("pass end": the tail of its pipelined draws), so dispatches
+/// and copies are timed alone instead of absorbing earlier work. Slower;
+/// draws inside a pass stay pipelined (their times are approximate).
+fn gpu_profile_serial() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("SOTC_GPU_PROFILE").is_ok_and(|v| v.trim() == "2"))
 }
 
 fn f32r(v: u32) -> f32 {
@@ -1995,36 +4267,54 @@ impl Renderer {
     }
 
     fn begin(&mut self) {
-        if self.recording {
+        if self.cx.recording {
             return;
         }
-        let c = ctx();
+        super::rec::set_mode(crate::tune::get(crate::tune::RECORDER) != 0);
         unsafe {
-            c.device.begin_command_buffer(self.cmd, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)).ok();
+            REC.begin_command_buffer(self.cx.cmd, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)).ok();
         }
-        global_barrier(self.cmd);
-        let exec = self.slots[self.cur].exec;
-        if exec != vk::QueryPool::null() {
+        full_barrier!(self);
+        // The page bitmaps of this batch's write-backs, zeroed once here
+        // (no fill and barrier for each). After the batch-start barrier:
+        // batches still running may read this segment (forwards and device
+        // copies of in-flight writes keep their data until the slot's next
+        // batch overwrites it after that barrier; a fill before it raced
+        // with them and lost the device).
+        self.cx.bits_arena = match self.cx.dring.alloc(BITS_ARENA_BYTES).filter(|_| crate::tune::get(crate::tune::BITS_ARENA) != 0) {
+            Some(off) => {
+                unsafe { REC.cmd_fill_buffer(self.cx.cmd, self.cx.dring.buffer, off, BITS_ARENA_BYTES, 0) };
+                full_barrier!(self);
+                (self.cx.batch, off, 0, BITS_ARENA_BYTES / 4)
+            }
+            None => (u64::MAX, 0, 0, 0),
+        };
+        let exec = self.cx.slots[self.cx.cur].exec;
+        if exec != vk::QueryPool::null() && !self.cx.compute {
             unsafe {
-                c.device.cmd_reset_query_pool(self.cmd, exec, 0, 2);
-                c.device.cmd_write_timestamp(self.cmd, vk::PipelineStageFlags::TOP_OF_PIPE, exec, 0);
+                REC.cmd_reset_query_pool(self.cx.cmd, exec, 0, 2);
+                REC.cmd_write_timestamp(self.cx.cmd, vk::PipelineStageFlags::TOP_OF_PIPE, exec, 0);
             }
         }
-        self.recording = true;
-        self.dyn_state = None;
-        self.bound_gfx = vk::Pipeline::null();
-        self.marks.clear();
-        let q = self.slots[self.cur].queries;
+        self.cx.batch_mirror_used = Ranges::new();
+        self.cx.mirror_used_id = next_mirror_used_id();
+        self.cx.recording = true;
+        OPEN_WORK[self.inst as usize].store(true, std::sync::atomic::Ordering::Release);
+        self.cx.dyn_state = None;
+        self.cx.bound_gfx = vk::Pipeline::null();
+        self.cx.bound_cs = vk::Pipeline::null();
+        self.cx.marks.clear();
+        let q = self.cx.slots[self.cx.cur].queries;
         if q != vk::QueryPool::null() {
             unsafe {
-                c.device.cmd_reset_query_pool(self.cmd, q, 0, PROFILE_QUERIES);
-                c.device.cmd_write_timestamp(self.cmd, vk::PipelineStageFlags::BOTTOM_OF_PIPE, q, 0);
+                REC.cmd_reset_query_pool(self.cx.cmd, q, 0, PROFILE_QUERIES);
+                REC.cmd_write_timestamp(self.cx.cmd, vk::PipelineStageFlags::BOTTOM_OF_PIPE, q, 0);
             }
-            self.marks.push("(batch start)".into());
+            self.cx.marks.push("(batch start)".into());
         }
         // (Queries cannot span command buffers: an open window continues
         // with a new query.)
-        if self.occl_windows > 0 {
+        if self.occl_windows > 0 && !self.cx.compute {
             self.occl_begin_query();
         }
     }
@@ -2037,15 +4327,15 @@ impl Renderer {
         self.occl_next = self.occl_next.wrapping_add(1);
         let flags = if ctx().occl_precise { vk::QueryControlFlags::PRECISE } else { vk::QueryControlFlags::empty() };
         unsafe {
-            ctx().device.cmd_reset_query_pool(self.cmd, pool, q, 1);
-            ctx().device.cmd_begin_query(self.cmd, pool, q, flags);
+            REC.cmd_reset_query_pool(self.cx.cmd, pool, q, 1);
+            REC.cmd_begin_query(self.cx.cmd, pool, q, flags);
         }
-        self.occl_active = Some(q);
+        self.cx.occl_active = Some(q);
     }
 
     fn occl_end_query(&mut self) {
-        let (Some(&pool), Some(q)) = (OCCL_POOL.get(), self.occl_active.take()) else { return };
-        unsafe { ctx().device.cmd_end_query(self.cmd, pool, q) };
+        let (Some(&pool), Some(q)) = (OCCL_POOL.get(), self.cx.occl_active.take()) else { return };
+        unsafe { REC.cmd_end_query(self.cx.cmd, pool, q) };
         self.occl_ended.push(q);
     }
 
@@ -2069,29 +4359,30 @@ impl Renderer {
     /// GPU profiling: timestamp after the operations recorded since the last
     /// mark, attributed to `label`.
     fn mark(&mut self, label: impl FnOnce() -> String) {
-        let q = self.slots[self.cur].queries;
-        let profile = q != vk::QueryPool::null() && self.recording && self.marks.len() < PROFILE_QUERIES as usize;
-        let diag = self.recording && super::vk::checkpoints_enabled();
+        let q = self.cx.slots[self.cx.cur].queries;
+        let profile = q != vk::QueryPool::null() && self.cx.recording && self.cx.marks.len() < PROFILE_QUERIES as usize;
+        let diag = self.cx.recording && super::vk::checkpoints_enabled();
         if !profile && !diag {
             return;
         }
         let text = label();
         if diag {
-            super::vk::checkpoint(self.cmd, text.clone());
+            super::vk::checkpoint(self.cx.cmd, text.clone());
         }
         if profile {
-            if self.rendering.is_none() && gpu_profile_serial() {
-                global_barrier(self.cmd);
+            if self.cx.rendering.is_none() && gpu_profile_serial() {
+                full_barrier!(self);
             }
-            unsafe { ctx().device.cmd_write_timestamp(self.cmd, vk::PipelineStageFlags::BOTTOM_OF_PIPE, q, self.marks.len() as u32) };
-            self.marks.push(text);
+            unsafe { REC.cmd_write_timestamp(self.cx.cmd, vk::PipelineStageFlags::BOTTOM_OF_PIPE, q, self.cx.marks.len() as u32) };
+            self.cx.marks.push(text);
         }
     }
 
     fn end_rendering(&mut self) {
-        if self.rendering.take().is_some() {
-            unsafe { ctx().device.cmd_end_rendering(self.cmd) };
-            self.barrier_needed = true;
+        self.cx.attach_marked = false;
+        if self.cx.rendering.take().is_some() {
+            unsafe { REC.cmd_end_rendering(self.cx.cmd) };
+            unordered!(self);
             if gpu_profile_serial() {
                 self.mark(|| "pass end".into());
             }
@@ -2102,7 +4393,7 @@ impl Renderer {
     /// for SOTC_PERF, from which source line).
     #[track_caller]
     pub fn flush_for(&mut self, why: usize) {
-        if self.recording {
+        if self.cx.recording {
             self.flushes[why.min(5)] += 1;
             let loc = std::panic::Location::caller().line();
             *FLUSH_SITES.lock().get_or_insert_with(HashMap::new).entry(loc).or_default() += 1;
@@ -2116,23 +4407,40 @@ impl Renderer {
     /// synchronizing flush the GPU would otherwise idle until a whole batch
     /// is recorded). See `tune.rs`.
     fn maybe_submit(&mut self) {
-        if !self.recording || self.batch_cmds == 0 {
+        if !self.cx.recording || self.cx.batch_cmds == 0 {
             return;
         }
         let max = crate::tune::get(crate::tune::BATCH_MAX).max(1) as u64;
         let idle = crate::tune::get(crate::tune::BATCH_IDLE).max(1) as u64;
-        if self.batch_cmds >= max || (self.batch_cmds >= idle && COMPLETIONS.lock().is_empty()) {
+        if self.cx.batch_cmds >= max || (self.cx.batch_cmds >= idle && COMPLETIONS.lock().is_empty()) {
             self.submit_batch(Vec::new());
         }
+    }
+
+    /// The current batch's prologue command buffer (begun on first use,
+    /// after a barrier behind earlier batches: ring segments they read are
+    /// overwritten). It is submitted ahead of the batch with a barrier
+    /// after it: for operations writing device-ring ranges nothing used yet
+    /// from data fixed at record time (`tune prologue`).
+    fn prologue_cmd(&mut self) -> vk::CommandBuffer {
+        self.begin();
+        let pro = self.cx.slots[self.cx.cur].pro;
+        if !self.cx.pro_recording {
+            unsafe { REC.begin_command_buffer(pro, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)).ok() };
+            prologue_barrier(pro);
+            self.cx.pro_recording = true;
+        }
+        self.pro_ops += 1;
+        pro
     }
 
     /// Orders work recorded after this point behind all work recorded before
     /// it (the next command starts with a full barrier). Across batches the
     /// batch-start barrier does this already.
     pub fn order_barrier(&mut self) {
-        if self.recording {
+        if self.cx.recording {
             self.end_rendering();
-            self.barrier_needed = true;
+            unordered!(self);
         }
     }
 
@@ -2143,15 +4451,15 @@ impl Renderer {
     /// which are tracked as ranges.)
     pub fn new_epoch(&mut self, kind: EpochKind) {
         use std::sync::atomic::Ordering::Relaxed;
-        self.epoch += 1;
-        self.cpu_epoch += 1;
-        self.writes.epoch = self.cpu_epoch;
-        super::CPU_EPOCH.store(self.cpu_epoch, Relaxed);
+        mem!(self).epoch += 1;
+        mem!(self).cpu_epoch += 1;
+        mem!(self).writes.epoch = mem!(self).cpu_epoch;
+        super::CPU_EPOCH.store(mem!(self).cpu_epoch, Relaxed);
         if kind != EpochKind::Compute {
-            super::GFX_EPOCH.store(self.cpu_epoch, Relaxed);
+            super::GFX_EPOCH.store(mem!(self).cpu_epoch, Relaxed);
         }
         if kind != EpochKind::Graphics {
-            super::CS_EPOCH.store(self.cpu_epoch, Relaxed);
+            super::CS_EPOCH.store(mem!(self).cpu_epoch, Relaxed);
         }
     }
 
@@ -2159,50 +4467,386 @@ impl Renderer {
     /// (draws and graphics-ring dispatches: graphics; compute queues: compute).
     fn set_required_epoch(&mut self, compute_queue: bool) {
         let e = if compute_queue { &super::CS_EPOCH } else { &super::GFX_EPOCH };
-        self.required_epoch = e.load(std::sync::atomic::Ordering::Relaxed);
-        self.writes.required = self.required_epoch;
-        super::REQUIRED_EPOCH.with(|r| r.set(self.required_epoch));
+        self.cx.required_epoch = e.load(std::sync::atomic::Ordering::Relaxed);
+        self.cx.req_class = compute_queue as usize;
+        mem!(self).writes.required = self.cx.required_epoch;
+        mem!(self).writes.class = compute_queue as usize;
+        super::REQUIRED_EPOCH.with(|r| r.set(self.cx.required_epoch));
     }
 
     /// Submits recorded work and waits until it, its buffer write-backs and
     /// all earlier end-of-pipe actions have completed.
     #[track_caller]
     pub fn flush(&mut self) {
-        if !self.recording && *DONE.lock() >= self.last_seq {
+        if !self.cx.recording && *DONE.lock() >= self.last_seq {
             return;
         }
-        if !self.writebacks.is_empty() {
-            self.epoch += 1;
+        if !self.cx.writebacks.is_empty() {
+            mem!(self).epoch += 1;
         }
-        super::set_phase(super::phase::SUBMIT_WAIT, self.batch);
+        super::set_phase(super::phase::SUBMIT_WAIT, self.cx.batch);
         let seq = self.submit_batch(Vec::new());
         let t0 = std::time::Instant::now();
         wait_done(seq);
         self.prof[0] += t0.elapsed();
     }
 
-    /// Submits the recorded work (if any) without waiting; `actions` are
-    /// performed after it and everything before it has completed. Returns the
-    /// batch's sequence number.
+    /// A renderer instance (`inst`: 0 the graphics queue's, 1 the compute
+    /// queues') with its recording contexts.
+    fn build(gds: vk::Buffer, cx: BatchCtx, cx_park: BatchCtx, inst: u8) -> Renderer {
+        Renderer {
+        last_seq: 0,
+        open_seq: OPEN_SEQ - inst as u64,
+        inst,
+        samplers: Samplers::new(),
+        modules: FastMap::default(),
+        gfx_pipes: FastMap::default(),
+        cs_pipes: FastMap::default(),
+        hz_stats: (0, 0),
+        hz_reasons: [0; 3],
+        hz_other_lines: FastMap::default(),
+        prof: Default::default(),
+        flushes: [0; 6],
+        upload_bytes: [0; 4],
+        uploads: 0,
+        hashed_bytes: 0,
+        reported: FastMap::default(),
+        draws: 0,
+        dispatches: 0,
+        skipped: 0,
+        gds,
+        remap: None,
+        indirect_pipe: None,
+        depth_copy_pipe: None,
+        dirty_pipe: None,
+        dirty_sets: FastMap::default(),
+        meta_pipes: None,
+        meta_gpu: 0,
+        indirect_diag: None,
+        indirect_rejected: 0,
+        tile_maps: FastMap::default(),
+        push_layouts: FastSet::default(),
+        tex_path_hits: (0, 0),
+        tex_memo: FastMap::default(),
+        tex_memo_epoch: u64::MAX,
+        tex_memo_mode: 0,
+        memo_seen: smallvec::SmallVec::new(),
+        tex_memo_hits: 0,
+        tex_path: 0,
+        push_pool: Vec::new(),
+        desc_templates: FastMap::default(),
+        desc_template_uses: (0, 0),
+        target_hits: (0, 0),
+        gpu_remaps: [0; 2],
+        gpu_tex_uploads: 0,
+        dprof: [0; 8],
+        dprof_draws: 0,
+        cprof: [[0; 7]; 2],
+        cprof_n: [0; 2],
+        dsub: [0; 6],
+        bsub: [0; 11],
+        bcnt: [0; 11],
+        ring_retries: 0,
+        scratch: None,
+        prepare_syncs: 0,
+        scatters: 0,
+        elided: 0,
+        copyin_kept: 0,
+        dma_mirror: 0,
+        upload_reused: (0, 0),
+        upload_xreused: 0,
+        bar_uploads: (0, 0, 0),
+        index_mirrored: (0, 0),
+        retired_scratch: Vec::new(),
+        scratch_mem: None,
+        grown: 0,
+        tile_map_bytes: 0,
+        evicted: (0, 0),
+        retired: Vec::new(),
+        next_trim: 0,
+        pressure: 0,
+        pressure_reported: None,
+        recreated: (0, 0),
+        pro_ops: 0,
+        indirect_draw_pipe: None,
+        indirect_draw_diag: None,
+        indirect_draw_rejected: 0,
+        image_reuse: (0, 0),
+        depth_trace: FastMap::default(),
+        debug_out: None,
+        occl_windows: 0,
+        occl_ended: Vec::new(),
+        occl_next: 0,
+        tess_bufs: None,
+        reused_skips: 0,
+        readbacks: [0; 2],
+        reused_targets: 0,
+        edge_skips: 0,
+        mem_g: None,
+        img_g: None,
+        cx: Box::new(cx),
+        cx_park: Box::new(cx_park),
+        cx_cs: false,
+        }
+    }
+
+    /// (Graphics renderer, `cs_inst`) Before a command's bindings: when its
+    /// resources overlap what the compute renderer's open batch copied into
+    /// mirror windows or images it bound, that batch is submitted first (R2;
+    /// not in the middle of the bindings, whose batch must stay open).
+    fn cross_precheck(&mut self, stages: &[&Prepared]) {
+        // (`cs_inst 2`: bindings decline those ranges instead.)
+        if self.inst != 0 || !cs_inst() || cs_separate() {
+            return;
+        }
+        let hit = {
+            let im = img!(self);
+            let m = mem!(self);
+            stages.iter().any(|p| {
+                p.resources.iter().any(|r| match r {
+                    ResolvedRes::Buffer(v) => !m.open_copyins[1].is_empty() && m.open_copyins[1].overlaps(v.base, v.base + v.size().max(1)),
+                    ResolvedRes::Image(t) => im.open_bases[1].contains(&t.base),
+                    ResolvedRes::Sampler(_) => false,
+                })
+            })
+        };
+        if hit {
+            let why = if stages.iter().any(|p| p.resources.iter().any(|r| matches!(r, ResolvedRes::Image(_)))) { 2 } else { 1 };
+            self.submit_cs_first(why);
+            self.begin();
+        }
+    }
+
+    /// Recorded work not yet submitted (either context).
+    fn open_work(&self) -> bool {
+        self.cx.recording || self.cx_park.recording
+    }
+
+    /// (Graphics instance, `cs_inst`) Submits this renderer's open batch,
+    /// then the compute queues' renderer's (`why`: `CROSS_SUBMITS` index):
+    /// what the graphics queue is about to rely on of the compute instance's
+    /// open work lands first, in batches before its own next one.
+    fn submit_cs_first(&mut self, why: usize) {
+        if self.open_work() {
+            self.submit_batch(Vec::new());
+        }
+        self.release_shared();
+        if cs_separate() {
+            submit_other(1, why);
+            if cs_separate() {
+                let _ = img!(self);
+            }
+            return;
+        }
+        // (W4a: the graphics renderer's lock is held by this thread, so no
+        // compute CP holds the compute instance's.)
+        let mut g = RENDERER_CS.lock();
+        if let Some(c) = g.as_mut().filter(|c| c.open_work()) {
+            if perf_on() {
+                CROSS_SUBMITS[why].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            c.submit_inner(Vec::new());
+        }
+    }
+
+    /// (Compute instance) Submits the graphics renderer's open batch (`why`:
+    /// `CROSS_SUBMITS` index).
+    fn submit_gfx_first(&mut self, why: usize) {
+        self.release_shared();
+        if cs_separate() {
+            submit_other(0, why);
+            return;
+        }
+        // SAFETY (W4a): the compute queues' renderer is used only with the
+        // graphics renderer's lock held by this thread (`TimedRenderer`), and
+        // nothing of the graphics renderer is borrowed meanwhile.
+        if let Some(g) = unsafe { (*RENDERER_CELL.data_ptr()).as_mut() } {
+            if g.open_work() {
+                if perf_on() {
+                    CROSS_SUBMITS[why].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+                let prev = super::rec::set_inst(0);
+                g.submit_batch(Vec::new());
+                super::rec::set_inst(prev);
+            }
+            g.release_shared();
+        }
+    }
+
+    /// Retires an image or a mirror window: after this renderer's open batch
+    /// (`after`: this renderer's marker, or a batch), and with two renderers
+    /// after the other's open batch if it has open work or is inside a
+    /// command, else after its last submitted one (it cannot find the object
+    /// any more: out of the shared state, under the guard).
+    fn retire_shared(&mut self, after: u64, r: Retired) {
+        if !cs_inst() {
+            self.retired.push((after, r));
+            return;
+        }
+        use std::sync::atomic::Ordering::Acquire;
+        let own = self.inst as usize;
+        let other = 1 - own;
+        let mut marks = [0u64; 2];
+        marks[own] = after;
+        marks[other] = if OPEN_WORK[other].load(Acquire) || IN_CMD[other].load(Acquire) { OPEN_SEQ - other as u64 } else { LAST_SEQS[other].load(Acquire) };
+        if perf_on() {
+            CROSS_SUBMITS[4].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        mem!(self).shared_retired.push((marks, r));
+    }
+
+    /// Frees the retired objects whose batches have completed.
+    fn free_retired(&mut self) {
+        let done = *DONE.lock();
+        // (Shared objects whose batches - both renderers' - have completed:
+        // moved to this renderer's list, freed below.)
+        if cs_inst() && mem!(self).shared_retired.iter().any(|(m, _)| m[0] <= done && m[1] <= done) {
+            let m = mem!(self);
+            let mut i = 0;
+            while i < m.shared_retired.len() {
+                if m.shared_retired[i].0.iter().all(|&s| s <= done) {
+                    let (_, r) = m.shared_retired.swap_remove(i);
+                    self.retired.push((0, r));
+                } else {
+                    i += 1;
+                }
+            }
+        }
+        if self.retired.iter().any(|(s, _)| *s <= done) {
+            let c = ctx();
+            let mut budget = if self.pressure >= 2 { usize::MAX } else { RETIRE_PER_PASS };
+            let mut blocks = Vec::new();
+            let mut pooled: Vec<(ImageKey, resources::PooledImage)> = Vec::new();
+            self.retired.retain_mut(|(s, r)| {
+                if *s > done || budget == 0 {
+                    return true;
+                }
+                budget -= 1;
+                unsafe {
+                    match r {
+                        Retired::Image(i, m, views) => {
+                            for &v in views.iter() {
+                                c.device.destroy_image_view(v, None);
+                            }
+                            c.device.destroy_image(*i, None);
+                            super::suballoc::free(c, *m);
+                        }
+                        Retired::Buffer(b, m) => {
+                            c.device.destroy_buffer(*b, None);
+                            c.free(*m);
+                        }
+                        Retired::Window(b, m, bound) => {
+                            c.device.destroy_buffer(*b, None);
+                            if *m != vk::DeviceMemory::null() {
+                                c.free(*m);
+                            }
+                            blocks.append(bound);
+                        }
+                        Retired::Set(pool, set) => {
+                            c.device.free_descriptor_sets(*pool, &[*set]).ok();
+                        }
+                        Retired::Pooled(k, p) => {
+                            pooled.push((*k, std::mem::take(p)));
+                        }
+                    }
+                }
+                false
+            });
+            if let Some(p) = mem!(self).sparse_pool.as_mut() {
+                p.give(blocks);
+            }
+            for (k, p) in pooled {
+                if img!(self).image_pool_n < IMAGE_POOL_MAX && self.pressure < 2 {
+                    img!(self).image_pool.entry(k).or_default().push(p);
+                    img!(self).image_pool_n += 1;
+                } else {
+                    p.destroy();
+                }
+            }
+        }
+    }
+
+    /// Drops the shared-state guards this renderer holds.
+    fn release_shared(&mut self) {
+        if perf_on() {
+            let i = (self.cx.cmd_queue != 0) as usize * 2 + self.img_g.is_some() as usize;
+            IMG_HOLDS[i].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        self.mem_g = None;
+        self.img_g = None;
+    }
+
+    /// The shared memory model (its guard taken if not held).
+    pub fn mem(&mut self) -> &mut MemModel {
+        mem!(self)
+    }
+
+    /// Makes the compute queues' context (`compute`) or the graphics queue's
+    /// the one in use.
+    fn select_ctx(&mut self, compute: bool) {
+        if self.cx_cs == compute {
+            return;
+        }
+        std::mem::swap(&mut self.cx, &mut self.cx_park);
+        self.cx_cs = compute;
+    }
+
+    /// Closes the open batch of the context in use for a submission:
+    /// its write-back copies recorded, its command buffers ended.
     #[track_caller]
-    pub fn submit_batch(&mut self, actions: Vec<super::cp::EopAction>) -> u64 {
-        if self.recording && perf_on() {
+    fn close_ctx(&mut self) -> Closed {
+        // (Forwards still queued belong to a command that was abandoned:
+        // their ring ranges are used by nothing.)
+        self.cx.fwd_pending.clear();
+        // The batch's ring copies first (`copier`): one that faults on a lazy
+        // write-back's pages reads them back once the batch of the range's
+        // newest skip is submitted - a skip this batch may decide below.
+        if self.cx.recording {
+            super::copier::wait(self.cx.batch_copies);
+        }
+        if self.cx.recording && perf_on() {
             let loc = std::panic::Location::caller();
             let file = loc.file().rsplit(['/', '\\']).next().unwrap_or("");
             let mut g = BATCH_SITES.lock();
             let e = g.get_or_insert_with(HashMap::new).entry((file, loc.line())).or_default();
             e.0 += 1;
-            e.1 += self.batch_cmds;
+            e.1 += self.cx.batch_cmds;
         }
-        self.batch_cmds = 0;
-        let mut pending = std::mem::take(&mut self.writebacks);
-        self.wb_index.clear();
-        if self.recording && !pending.is_empty() {
+        self.cx.batch_cmds = 0;
+        let mut pending = std::mem::take(&mut self.cx.writebacks);
+        self.cx.wb_bloom = [0; 4];
+        self.cx.wb_ranges = Ranges::new();
+        // (In-flight forwards see the whole written ranges, lazy ones too.)
+        let dev_writes: Vec<(u64, vk::Buffer, u64, u64)> = pending.iter().map(|p| (p.base, p.dev_buf, p.dev_off, p.size)).collect();
+        // (Numbers of the skips, for `lazywb::submitted`.)
+        let mut lazy = None;
+        if self.cx.recording && super::lazywb::enabled() {
+            // Lazy ranges: only the partial pages at their ends are copied out.
+            let mut kept = Vec::with_capacity(pending.len());
+            for p in pending.drain(..) {
+                let inner = super::lazywb::inner_pages(p.base, p.size).filter(|_| p.mirror);
+                match inner.and_then(|(lo, hi)| super::lazywb::skip_writeback(lo, hi, p.dev_buf, p.dev_off + (lo - p.base)).map(|t| (lo, hi, t))) {
+                    Some((lo, hi, t)) => {
+                        lazy = Some(t);
+                        if lo > p.base {
+                            kept.push(PendingWrite { base: p.base, size: lo - p.base, host_off: p.host_off, dev_off: p.dev_off, dev_buf: p.dev_buf, mirror: true, bits: None });
+                        }
+                        let end = p.base + p.size;
+                        if end > hi {
+                            kept.push(PendingWrite { base: hi, size: end - hi, host_off: p.host_off + (hi - p.base), dev_off: p.dev_off + (hi - p.base), dev_buf: p.dev_buf, mirror: true, bits: None });
+                        }
+                    }
+                    None => kept.push(p),
+                }
+            }
+            pending = kept;
+        }
+        if self.cx.recording && !pending.is_empty() {
             // Shader-written data: device ring -> host ring, visible to the host
             // once the batch's fence signals. Ranges with a page bitmap: only
             // the marked pages, and the bitmap for the completion's write-back.
             self.end_rendering();
-            global_barrier(self.cmd);
+            full_barrier!(self);
             if pending.iter().any(|p| p.bits.is_some()) && self.record_dirty_copies(&pending).is_err() {
                 // (Without the kernel: whole ranges, as before.)
                 for p in &mut pending {
@@ -2214,12 +4858,11 @@ impl Renderer {
             srcs.dedup();
             let mb = vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::TRANSFER_WRITE | vk::AccessFlags::SHADER_WRITE).dst_access_mask(vk::AccessFlags::HOST_READ);
             unsafe {
-                let c = ctx();
                 for src in srcs {
                     let regions: Vec<vk::BufferCopy> = pending.iter().filter(|p| p.dev_buf == src && p.bits.is_none()).map(|p| vk::BufferCopy { src_offset: p.dev_off, dst_offset: p.host_off, size: p.size }).collect();
-                    c.device.cmd_copy_buffer(self.cmd, src, self.ring.buffer, &regions);
+                    REC.cmd_copy_buffer(self.cx.cmd, src, self.cx.ring.buffer, &regions);
                 }
-                c.device.cmd_pipeline_barrier(self.cmd, vk::PipelineStageFlags::TRANSFER | vk::PipelineStageFlags::COMPUTE_SHADER, vk::PipelineStageFlags::HOST, vk::DependencyFlags::empty(), &[mb], &[], &[]);
+                REC.cmd_pipeline_barrier(self.cx.cmd, vk::PipelineStageFlags::TRANSFER | vk::PipelineStageFlags::COMPUTE_SHADER, vk::PipelineStageFlags::HOST, vk::DependencyFlags::empty(), &[mb], &[], &[]);
             }
             self.mark(|| "buffer write-back copies".into());
         }
@@ -2230,78 +4873,334 @@ impl Renderer {
                 *m.entry((p.base, p.size, p.mirror)).or_default() += 1;
             }
         }
-        let writebacks: Vec<(u64, u64, u64)> = pending.iter().map(|p| (p.base, p.host_off, p.size)).collect();
-        let wb_bits: Vec<Option<(u64, u32)>> = pending.iter().map(|p| p.bits.map(|(_, host, words)| (host, words))).collect();
-        let dev_writes: Vec<(u64, vk::Buffer, u64, u64)> = pending.iter().map(|p| (p.base, p.dev_buf, p.dev_off, p.size)).collect();
-        let mirror_writes: Vec<(u64, u64)> = pending.iter().filter(|p| p.mirror && p.bits.is_none()).map(|p| (p.base, p.size)).collect();
-        let zc_writes = std::mem::take(&mut self.zc_writes);
-        if self.recording && !zc_writes.is_empty() {
+        let zc_writes = std::mem::take(&mut self.cx.zc_writes);
+        if self.cx.recording && !zc_writes.is_empty() {
             // Shader writes to imported guest memory: visible to the host after the fence.
             self.end_rendering();
             let mb = vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::MEMORY_WRITE).dst_access_mask(vk::AccessFlags::HOST_READ);
-            unsafe { ctx().device.cmd_pipeline_barrier(self.cmd, vk::PipelineStageFlags::ALL_COMMANDS, vk::PipelineStageFlags::HOST, vk::DependencyFlags::empty(), &[mb], &[], &[]) };
+            unsafe { REC.cmd_pipeline_barrier(self.cx.cmd, vk::PipelineStageFlags::ALL_COMMANDS, vk::PipelineStageFlags::HOST, vk::DependencyFlags::empty(), &[mb], &[], &[]) };
         }
-        if !self.recording {
+        let mut cmds = smallvec::SmallVec::new();
+        let recording = self.cx.recording;
+        if recording {
+            self.end_rendering();
+            self.occl_end_query();
+            let slot = &self.cx.slots[self.cx.cur];
+            unsafe {
+                if slot.exec != vk::QueryPool::null() && !self.cx.compute {
+                    REC.cmd_write_timestamp(slot.cmd, vk::PipelineStageFlags::BOTTOM_OF_PIPE, slot.exec, 1);
+                }
+                REC.end_command_buffer(slot.cmd).ok();
+                if self.cx.pro_recording {
+                    prologue_barrier(slot.pro);
+                    REC.end_command_buffer(slot.pro).ok();
+                    cmds.push(slot.pro);
+                }
+            }
+            cmds.push(slot.cmd);
+            self.cx.pro_recording = false;
+        }
+        Closed {
+            recording,
+            cmds,
+            pending,
+            dev_writes,
+            zc_writes,
+            zc_reads: std::mem::take(&mut self.cx.zc_reads),
+            lazy,
+            batch_copies: self.cx.batch_copies,
+            sparse_binds: std::mem::take(&mut self.cx.sparse_binds),
+            ring_ptr: self.cx.ring.ptr,
+        }
+    }
+
+    /// At the submission of this renderer's open batch as `seq`: its pending
+    /// GPU writes by page, large-write mark and retired objects get the
+    /// number (`SUBMIT_SEQ` held).
+    fn seal_open(&mut self, seq: u64) {
+        let open = self.open_seq;
+        let mut noted = std::mem::take(&mut self.cx.pending_noted);
+        noted.extend(self.cx_park.pending_noted.drain());
+        let m = mem!(self);
+        for &(base, len) in &noted {
+            m.gpu_pending_pages.renumber(base >> 12, ((base + len.max(1) - 1) >> 12) + 1, open, seq);
+        }
+        if m.gpu_pending_all == open {
+            m.gpu_pending_all = seq;
+        }
+        m.open_copyins[self.inst as usize] = Ranges::new();
+        for (marks, _) in m.shared_retired.iter_mut() {
+            if marks[self.inst as usize] == open {
+                marks[self.inst as usize] = seq;
+            }
+        }
+        OPEN_WORK[self.inst as usize].store(false, std::sync::atomic::Ordering::Release);
+        SUBMIT_GEN[self.inst as usize].fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        noted.clear();
+        self.cx.pending_noted = noted;
+        for r in self.retired.iter_mut().filter(|r| r.0 == open) {
+            r.0 = seq;
+        }
+        img!(self).open_bases[self.inst as usize].clear();
+    }
+
+    /// Moves the context in use to its next slot once that slot's previous
+    /// batch has completed (after a submission that used its current slot).
+    fn rotate_ctx(&mut self, seq: u64) {
+        let c = ctx();
+        self.cx.slots[self.cx.cur].seq = seq;
+        let segs = self.cx.ring_segs as u64;
+        self.cx.seg_seqs[(self.cx.batch % segs) as usize] = seq;
+        self.cx.recording = false;
+        self.cx.batch += 1;
+        // (`tune ring_segs`: the graphics ring divided anew once every batch
+        // has been written back - no segment is in use then.)
+        let want = crate::tune::get(crate::tune::RING_SEGS) as usize;
+        if want >= SLOTS && want <= 64 && want != self.cx.ring_segs && self.cx.ring.size >= resources::RING_SIZE {
+            wait_done(seq);
+            self.cx.ring_segs = want;
+            self.cx.seg_seqs = vec![0; want];
+            self.cx.upload_reuse.clear();
+            self.cx.reuse_bloom = [0; 16];
+            crate::info!("graphics ring: {want} segments of {} MiB", (self.cx.ring.size / want as u64) >> 20);
+        }
+        // (`tune dring_segs`: the device ring divided anew likewise, within
+        // the segments it was sized for.)
+        let want = crate::tune::get(crate::tune::DRING_SEGS) as usize;
+        if want >= SLOTS && want <= self.cx.dring_max_segs && want != self.cx.dring_segs {
+            wait_done(seq);
+            self.cx.dring_segs = want;
+            crate::info!("device ring: {want} segments of {} MiB", (self.cx.dring.size / want as u64) >> 20);
+        }
+        let segs = self.cx.ring_segs as u64;
+        self.cx.cur = (self.cx.cur + 1) % SLOTS;
+        let cur = self.cx.cur;
+        if self.cx.slots[cur].seq != 0 {
+            // (Back-pressure: the GPU has not finished the batch recorded
+            // SLOTS batches ago.)
+            let t0 = std::time::Instant::now();
+            let prev = self.cx.slots[cur].seq;
+            if perf_on() {
+                slot_wait_split(prev, self.cx.slots[cur].fence, crate::tune::get(crate::tune::SLOT_FENCE) == 0 || gpu_profile_on());
+            }
+            // (`tune slot_fence`: once the GPU has finished the slot's batch
+            // its command buffers and descriptor pool are free, though the
+            // completion thread may still be writing back earlier batches:
+            // that batch keeps its fence and timestamps, the slot takes
+            // others. The host-ring segment this batch writes into waits for
+            // the write-backs of the batch that used it before, read from
+            // there.)
+            if crate::tune::get(crate::tune::SLOT_FENCE) != 0 && !gpu_profile_on() && *DONE.lock() < prev {
+                let s = &mut self.cx.slots[cur];
+                if let Err(e) = unsafe { c.device.wait_for_fences(&[s.fence], true, 10_000_000_000) } {
+                    crate::error!("render slot wait: {e} (GPU hang or device lost)");
+                }
+                (s.fence, s.exec) = swap_sync(s.fence, s.exec, prev);
+                SLOT_SWAPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            } else {
+                wait_done(prev);
+                unsafe { c.device.reset_fences(&[self.cx.slots[cur].fence]).ok() };
+            }
+            let last = self.cx.seg_seqs[(self.cx.batch % segs) as usize];
+            if last != 0 {
+                wait_done(last);
+            }
+            self.prof[6] += t0.elapsed();
+            let next = &self.cx.slots[cur];
+            unsafe {
+                REC.reset_command_buffer(next.cmd, vk::CommandBufferResetFlags::empty()).ok();
+                REC.reset_command_buffer(next.pro, vk::CommandBufferResetFlags::empty()).ok();
+                c.device.reset_descriptor_pool(next.desc_pool, vk::DescriptorPoolResetFlags::empty()).ok();
+            }
+        }
+        let next = &self.cx.slots[cur];
+        self.cx.cmd = next.cmd;
+        self.cx.desc_pool = next.desc_pool;
+        // (Copies in earlier batches' segments: kept for the next
+        // `upload_xbatch` batches - `RING_SEGS` keeps their segments intact
+        // until those have completed.)
+        let keep = upload_xbatch();
+        if keep == 0 {
+            self.cx.upload_reuse.clear();
+            self.cx.reuse_bloom = [0; 16];
+        } else {
+            let b = self.cx.batch;
+            let mut bloom = [0u64; 16];
+            self.cx.upload_reuse.retain(|&base, e| {
+                let live = e.6 != usize::MAX && e.5 + keep >= b;
+                if live {
+                    bloom_add(&mut bloom, base, e.0);
+                }
+                live
+            });
+            self.cx.reuse_bloom = bloom;
+            let done = *DONE.lock();
+            self.cx.eop_spans.retain(|e| e.2 > done);
+        }
+        self.cx.ring.set_segment((self.cx.batch % self.cx.ring_segs as u64) as usize, self.cx.ring_segs);
+        self.cx.dring.set_segment((self.cx.batch % self.cx.dring_segs as u64) as usize, self.cx.dring_segs);
+        if let Some(b) = self.cx.bar.as_mut() {
+            b.set_segment(self.cx.cur, SLOTS);
+        }
+    }
+
+    /// Submits the open batches of both recording contexts as one batch,
+    /// the graphics queue's work first (the compute queues' work in it
+    /// follows a graphics label: after that queue's work is in order; a
+    /// graphics wait met by compute work not yet submitted commits first).
+    /// Returns its sequence number.
+    /// The context CP queue `q` records into: the compute queues' for the
+    /// per-frame compute queues (`tune cs_ctx`), else the graphics queue's.
+    /// One context records at a time: the other's open batch is submitted
+    /// first, so neither ever sees the other's unsubmitted work.
+    fn enter_ctx(&mut self, q: usize) {
+        let on = crate::tune::get(crate::tune::CS_CTX) != 0;
+        // (The device compute queue 13 joins the compute context while it
+        // records: its hand-offs would otherwise split both contexts' batches.)
+        let cs_open = if self.cx_cs { self.cx.recording } else { self.cx_park.recording };
+        let compute = on && ((17..=19).contains(&q) || (q == 13 && cs_open));
+        let other = if self.cx_cs == compute { &self.cx_park } else { &self.cx };
+        if other.recording {
+            CTX_SUBMITS[q.min(31)].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.submit_batch(Vec::new());
+        }
+        self.select_ctx(compute);
+    }
+
+    /// Submits the recorded work (if any) without waiting; `actions` are
+    /// performed after it and everything before it has completed. Returns the
+    /// batch's sequence number.
+    #[track_caller]
+    pub fn submit_batch(&mut self, actions: Vec<super::cp::EopAction>) -> u64 {
+        if self.inst == 1 {
+            // (R1: the graphics queue's open work first.)
+            self.submit_gfx_first(0);
+            let seq = self.submit_inner(actions);
+            self.free_retired();
+            return seq;
+        }
+        self.submit_inner(actions)
+    }
+
+    #[track_caller]
+    fn submit_inner(&mut self, actions: Vec<super::cp::EopAction>) -> u64 {
+        // (The shared state first: the lock order.)
+        let _ = img!(self);
+        let _ = mem!(self);
+        // (Copies over memory these end-of-pipe actions write: not reused once
+        // the writes may have landed, `reused_upload`.)
+        let spans: smallvec::SmallVec<[(u64, u64); 4]> = if upload_xbatch() != 0 { actions.iter().filter_map(|a| a.span()).collect() } else { smallvec::SmallVec::new() };
+        for &(a, n) in &spans {
+            self.forget_uploads(a, n);
+        }
+        let mut submit = SUBMIT_SEQ.lock();
+        let was_cs = self.cx_cs;
+        self.select_ctx(true);
+        let cs = self.close_ctx();
+        self.select_ctx(false);
+        let g = self.close_ctx();
+        let parts = [&g, &cs];
+        let mut writebacks: Vec<(u64, u64, u64)> = Vec::new();
+        let mut wb_bits: Vec<Option<(u64, u32)>> = Vec::new();
+        let mut mirror_writes: Vec<(u64, u64)> = Vec::new();
+        let mut wb_mirror: Vec<bool> = Vec::new();
+        let mut wb_cs: Vec<bool> = Vec::new();
+        for (k, part) in parts.iter().enumerate() {
+            writebacks.extend(part.pending.iter().map(|p| (p.base, p.host_off, p.size)));
+            wb_bits.extend(part.pending.iter().map(|p| p.bits.map(|(_, host, words, _)| (host, words))));
+            mirror_writes.extend(part.pending.iter().filter(|p| p.mirror && p.bits.is_none()).map(|p| (p.base, p.size)));
+            wb_mirror.extend(part.pending.iter().map(|p| p.mirror));
+            wb_cs.extend(part.pending.iter().map(|_| k == 1));
+        }
+        let dev_writes: Vec<(u64, vk::Buffer, u64, u64)> = g.dev_writes.iter().chain(cs.dev_writes.iter()).copied().collect();
+        let zc_writes: Vec<(u64, u64)> = g.zc_writes.iter().chain(cs.zc_writes.iter()).copied().collect();
+        let mut zc_reads = g.zc_reads;
+        for (lo, hi) in cs.zc_reads.0.iter().map(|(&lo, &hi)| (lo, hi)) {
+            zc_reads.insert(lo, hi);
+        }
+        let lazy = g.lazy.max(cs.lazy);
+        let early = crate::tune::get(crate::tune::EARLY_EOP) != 0 && actions.iter().any(|a| a.interrupt && a.gfx);
+        let rings = [g.ring_ptr, cs.ring_ptr];
+        if !g.recording && !cs.recording {
+            self.select_ctx(was_cs);
             if actions.is_empty() && writebacks.is_empty() {
                 return self.last_seq;
             }
             // Ordering-only completion (nothing new to wait for on the GPU).
-            self.last_seq += 1;
-            push_completion(Completion { seq: self.last_seq, fence: vk::Fence::null(), exec: vk::QueryPool::null(), ring_ptr: self.ring.ptr, writebacks, wb_bits, dev_writes, mirror_writes, zc_writes, zc_reads: Ranges::default(), actions, submitted: std::time::Instant::now(), profile: None, cpu_span: None });
+            *submit += 1;
+            self.last_seq = *submit;
+            let seq = self.last_seq;
+            self.cx.eop_spans.extend(spans.iter().map(|&(a, n)| (a, n, seq)));
+            LAST_SEQS[self.inst as usize].store(self.last_seq, std::sync::atomic::Ordering::Release);
+            push_completion(Completion { seq: self.last_seq, inst: self.inst, fence: vk::Fence::null(), exec: vk::QueryPool::null(), ring_ptr: rings[0], ring_ptr_cs: rings[1], wb_cs, writebacks, wb_bits, dev_writes, mirror_writes, zc_writes, zc_reads, wb_mirror, actions, submitted: std::time::Instant::now(), profile: None, cpu_span: None, wb_span: None });
+            // (In COMPLETIONS now: the view may forget them.)
+            cp_view(self.inst as usize).lock().pending = Ranges::new();
+            self.seal_open(self.last_seq);
+            drop(submit);
+            if early {
+                EARLY_SEQ.store(self.last_seq, std::sync::atomic::Ordering::SeqCst);
+                try_early_eop();
+            }
             return self.last_seq;
         }
-        self.end_rendering();
-        self.occl_end_query();
-        let c = ctx();
-        let slot = &mut self.slots[self.cur];
-        unsafe {
-            if slot.exec != vk::QueryPool::null() {
-                c.device.cmd_write_timestamp(slot.cmd, vk::PipelineStageFlags::BOTTOM_OF_PIPE, slot.exec, 1);
+        // Memory for sparse mirror blocks this batch uses: bound first.
+        let mut waits = smallvec::SmallVec::<[(vk::Semaphore, vk::PipelineStageFlags); 1]>::new();
+        let binds: Vec<(vk::Buffer, Vec<vk::SparseMemoryBind>)> = g.sparse_binds.into_iter().chain(cs.sparse_binds).collect();
+        if !binds.is_empty() {
+            match REC.bind_sparse(binds, self.cx.bind_sem) {
+                Ok(()) => waits.push((self.cx.bind_sem, vk::PipelineStageFlags::ALL_COMMANDS)),
+                Err(e) => crate::error!("render: {e}"),
             }
-            c.device.end_command_buffer(slot.cmd).ok();
-            let submitted = if self.sparse_wait > self.sparse_waited {
-                self.sparse_waited = self.sparse_wait;
-                c.submit_after(slot.cmd, self.sparse_wait, slot.fence)
-            } else {
-                c.submit(slot.cmd, &[], &[], slot.fence)
-            };
-            if let Err(e) = submitted {
-                crate::error!("render submit: {e}");
-                if e.contains("lost") {
-                    super::vk::report_device_lost();
+        }
+        // (The graphics context's slot fence signals both: its slot moves on
+        // even when only the compute queues recorded.)
+        let cmds: smallvec::SmallVec<[vk::CommandBuffer; 4]> = g.cmds.iter().chain(cs.cmds.iter()).copied().collect();
+        let (fence, exec, queries) = {
+            let slot = &self.cx.slots[self.cx.cur];
+            (slot.fence, if g.recording { slot.exec } else { vk::QueryPool::null() }, slot.queries)
+        };
+        let seq = *submit + 1;
+        let r = REC.submit(&cmds, &waits, fence, lazy, seq, g.batch_copies.max(cs.batch_copies));
+        if let Err(e) = r {
+            crate::error!("render submit: {e}");
+            if e.contains("lost") {
+                super::vk::report_device_lost();
+            }
+        }
+        self.last_seq = seq;
+        *submit = seq;
+        LAST_SEQS[self.inst as usize].store(seq, std::sync::atomic::Ordering::Release);
+        self.cx.eop_spans.extend(spans.iter().map(|&(a, n)| (a, n, seq)));
+        let tail = TAIL_PROFILE.swap(false, std::sync::atomic::Ordering::Relaxed);
+        let profile = (g.recording && queries != vk::QueryPool::null() && self.cx.marks.len() > 1).then(|| {
+            let mut m = std::mem::take(&mut self.cx.marks);
+            if tail {
+                for l in &mut m {
+                    l.insert_str(0, "tail: ");
                 }
             }
+            (queries, m)
+        });
+        push_completion(Completion { seq, inst: self.inst, fence, exec, ring_ptr: rings[0], ring_ptr_cs: rings[1], wb_cs, writebacks, wb_bits, dev_writes, mirror_writes, zc_writes, zc_reads, wb_mirror, actions, submitted: std::time::Instant::now(), profile, cpu_span: None, wb_span: None });
+        // (In COMPLETIONS now: the view may forget them.)
+        {
+            let mut v = cp_view(self.inst as usize).lock();
+            v.pending = Ranges::new();
+            v.reads = Ranges::new();
         }
-        self.last_seq += 1;
-        slot.seq = self.last_seq;
-        let profile = (slot.queries != vk::QueryPool::null() && self.marks.len() > 1).then(|| (slot.queries, std::mem::take(&mut self.marks)));
-        let zc_reads = std::mem::take(&mut self.zc_reads);
-        push_completion(Completion { seq: self.last_seq, fence: slot.fence, exec: slot.exec, ring_ptr: self.ring.ptr, writebacks, wb_bits, dev_writes, mirror_writes, zc_writes, zc_reads, actions, submitted: std::time::Instant::now(), profile, cpu_span: None });
-        self.recording = false;
-        self.batch += 1;
-        // Move to the next slot once its previous batch has completed.
-        self.cur = (self.cur + 1) % SLOTS;
-        let next = &self.slots[self.cur];
-        if next.seq != 0 {
-            // (Back-pressure: the GPU has not finished the batch recorded
-            // SLOTS batches ago.)
-            let t0 = std::time::Instant::now();
-            wait_done(next.seq);
-            self.prof[6] += t0.elapsed();
-            unsafe {
-                c.device.reset_fences(&[next.fence]).ok();
-                c.device.reset_command_buffer(next.cmd, vk::CommandBufferResetFlags::empty()).ok();
-                c.device.reset_descriptor_pool(next.desc_pool, vk::DescriptorPoolResetFlags::empty()).ok();
-            }
+        self.seal_open(seq);
+        drop(submit);
+        if early {
+            EARLY_SEQ.store(seq, std::sync::atomic::Ordering::SeqCst);
+            try_early_eop();
         }
-        self.cmd = next.cmd;
-        self.desc_pool = next.desc_pool;
-        self.ring.set_segment(self.cur, SLOTS);
-        self.dring.set_segment(self.cur, SLOTS);
-        if let Some(b) = self.bar.as_mut() {
-            b.set_segment(self.cur, SLOTS);
+        self.rotate_ctx(seq);
+        if cs.recording {
+            self.select_ctx(true);
+            self.rotate_ctx(seq);
         }
-        self.last_seq
+        self.select_ctx(was_cs);
+        seq
     }
 
     fn module(&mut self, key: u64, spirv: &[u32]) -> Result<vk::ShaderModule, String> {
@@ -2314,7 +5213,44 @@ impl Renderer {
     }
 
     fn set_layout(&mut self, stages: &[&Prepared]) -> Result<vk::DescriptorSetLayout, String> {
-        set_layout_of(stages)
+        let (l, push) = make_set_layout(stages)?;
+        if push {
+            self.push_layouts.insert(l);
+        }
+        Ok(l)
+    }
+
+    /// A pipeline the prepare thread started (`ahead_take`) as the CP's.
+    fn adopt(&mut self, a: AheadPipe) -> Pipe {
+        if a.slot.get().is_some() {
+            ahead_count(10);
+        }
+        AHEAD_STATS[11].fetch_add(a.queued.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
+        if a.push {
+            self.push_layouts.insert(a.set_layout);
+        }
+        Pipe { pipeline: vk::Pipeline::null(), layout: a.layout, set_layout: a.set_layout, slot: Some(a.slot) }
+    }
+
+    /// `key`'s pipeline as the prepare thread started it (`ahead_draw`);
+    /// None when it did not (SOTC_PERF: whether it would have computed the
+    /// same key).
+    fn ahead_gfx(&mut self, key: &GfxKey, regs: &Regs, vs: &Prepared, ps: Option<&Prepared>, tess: bool) -> Option<Pipe> {
+        if !ahead_on() {
+            return None;
+        }
+        if let Some(a) = ahead_take(gfx_map, key) {
+            ahead_count(2);
+            return Some(self.adopt(a));
+        }
+        ahead_count(4);
+        if !tess {
+            let k = gfx_key_of(regs, vs, ps);
+            if k.as_ref() != Some(key) && ahead_count(6) < 8 {
+                crate::info!("pipeline ahead: the prepare thread's key for vs {:#x} ps {:#x} would be {k:?}, the CP's is {key:?}", vs.addr, ps.map_or(0, |p| p.addr));
+            }
+        }
+        None
     }
 
     fn rect_gs(&mut self, params: u32) -> Result<vk::ShaderModule, String> {
@@ -2331,7 +5267,7 @@ impl Renderer {
 
     fn register(&mut self, img: Image) {
         let k = img.key;
-        self.by_base.entry(k.base).or_default().push(k);
+        img!(self).by_base.entry(k.base).or_default().push(k);
         // (Tiled surfaces pad to macro tiles -- at least 64 KiB -- and texture
         // pitches may exceed the width: twice the linear size bounds both.
         // Block formats by their blocks, other formats without a class at 16
@@ -2343,17 +5279,23 @@ impl Renderer {
             None => k.width as u64 * k.height as u64 * match format_class(k.format) { c @ 1..=16 => c.max(4), _ => 16 } as u64,
         };
         let bytes = (linear * k.layers.max(1) as u64 * 2).max(256 << 10);
-        self.img_bases.entry(k.base).or_default().push((k, bytes));
-        self.img_max_bytes = self.img_max_bytes.max(bytes);
-        self.image_bytes += img.bytes;
-        self.images.insert(k, img);
+        mem!(self).img_bases.entry(k.base).or_default().push((k, bytes));
+        if bytes > IMG_NEAR_BYTES {
+            mem!(self).img_bases_large.entry(k.base).or_default().push((k, bytes));
+        }
+        mem!(self).img_max_bytes = mem!(self).img_max_bytes.max(bytes);
+        img!(self).image_bytes += img.bytes;
+        img!(self).images.insert(k, img);
+        img!(self).newer_gen += 1;
+        mem!(self).meta_gen += 1;
+        bump_base!(img!(self), k.base);
     }
 
     fn init_image(&mut self, key: ImageKey) -> Result<(), String> {
-        if self.images.contains_key(&key) {
+        if img!(self).images.contains_key(&key) {
             return Ok(());
         }
-        if let Some(at) = self.evicted_keys.remove(&key) {
+        if let Some(at) = img!(self).evicted_keys.remove(&key) {
             let gap = super::FRAMES.load(std::sync::atomic::Ordering::Relaxed).saturating_sub(at);
             self.recreated.0 += 1;
             self.recreated.1 += gap;
@@ -2361,10 +5303,27 @@ impl Renderer {
                 crate::info!("VRAM: evicted image needed again after {gap} frames: {:#x} {}x{}x{} {:?}", key.base, key.width, key.height, key.layers, key.format);
             }
         }
-        let img = resources::create_image(key)?;
+        let pooled = if crate::tune::get(crate::tune::IMAGE_POOL) != 0 { img!(self).image_pool.get_mut(&ImageKey { base: 0, ..key }).and_then(|v| v.pop()) } else { None };
+        let img = match pooled {
+            Some(p) => {
+                // (Same creation parameters; cleared below like a new one.)
+                img!(self).image_pool_n -= 1;
+                self.image_reuse.1 += 1;
+                resources::reuse_image(key, p)
+            }
+            None => {
+                self.image_reuse.0 += 1;
+                resources::create_image(key)?
+            }
+        };
+        if perf_on() {
+            let mut g = NEW_IMAGES.lock();
+            let e = g.get_or_insert_with(HashMap::new).entry((key.width, key.height, key.layers, key.levels, key.format)).or_default();
+            e.0 += 1;
+            e.1 = key.base;
+        }
         self.begin();
         self.end_rendering();
-        let c = ctx();
         let b = vk::ImageMemoryBarrier::default()
             .src_access_mask(vk::AccessFlags::empty())
             .dst_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE)
@@ -2381,7 +5340,7 @@ impl Renderer {
                 layer_count: vk::REMAINING_ARRAY_LAYERS,
             });
         unsafe {
-            c.device.cmd_pipeline_barrier(self.cmd, vk::PipelineStageFlags::TOP_OF_PIPE, vk::PipelineStageFlags::ALL_COMMANDS, vk::DependencyFlags::empty(), &[], &[], &[b]);
+            REC.cmd_pipeline_barrier(self.cx.cmd, vk::PipelineStageFlags::TOP_OF_PIPE, vk::PipelineStageFlags::ALL_COMMANDS, vk::DependencyFlags::empty(), &[], &[], &[b]);
             let range = vk::ImageSubresourceRange {
                 aspect_mask: resources::aspect(key.format),
                 base_mip_level: 0,
@@ -2394,17 +5353,120 @@ impl Renderer {
                 if key.format == vk::Format::D32_SFLOAT_S8_UINT {
                     r.aspect_mask |= vk::ImageAspectFlags::STENCIL;
                 }
-                c.device.cmd_clear_depth_stencil_image(self.cmd, img.image, vk::ImageLayout::GENERAL, &vk::ClearDepthStencilValue { depth: 1.0, stencil: 0 }, &[r]);
+                REC.cmd_clear_depth_stencil_image(self.cx.cmd, img.image, vk::ImageLayout::GENERAL, &vk::ClearDepthStencilValue { depth: 1.0, stencil: 0 }, &[r]);
             } else if !matches!(key.format.as_raw(), 131..=146) {
-                c.device.cmd_clear_color_image(self.cmd, img.image, vk::ImageLayout::GENERAL, &vk::ClearColorValue::default(), &[range]);
+                REC.cmd_clear_color_image(self.cx.cmd, img.image, vk::ImageLayout::GENERAL, &vk::ClearColorValue::default(), &[range]);
             }
         }
-        self.barrier_needed = true;
+        unordered!(self);
         self.register(img);
         Ok(())
     }
 
     /// Render target image for a color buffer (padded dimensions from pitch/slice).
+    /// A draw's color attachments (by MRT slot), their blend controls and
+    /// write masks, and its depth attachment; the previous draw's when
+    /// nothing they depend on changed (`tune target_cache`, `TargetCache`).
+    #[allow(clippy::type_complexity)]
+    fn draw_attachments(&mut self, regs: &Regs, vs: &Prepared, ps: Option<&Prepared>) -> Result<(Colors, smallvec::SmallVec<[u32; 8]>, smallvec::SmallVec<[u32; 8]>, Option<Attachment>), String> {
+        let target_mask = regs.ctx(0xA08E);
+        let color_mode = (regs.ctx(0xA202) >> 4) & 7;
+        let mrt_mask = ps.map_or(0, |p| p.translated.out.mrt_mask);
+        let dctl = regs.ctx(0xA200);
+        let depth_used = dctl & 0x7 != 0 || regs.ctx(0xA000) & 3 != 0;
+        // (Every register `color_target` and `depth_target` read for this
+        // draw, and the blend controls.)
+        let caching = crate::tune::get(crate::tune::TARGET_CACHE) != 0;
+        let mut tregs: smallvec::SmallVec<[u32; 96]> = smallvec::SmallVec::new();
+        self.cx.targets_same = false;
+        if caching {
+            // (The context registers unchanged since the cached draw on this
+            // queue - `Regs::ctx_gen` - with the same pixel shader outputs:
+            // the registers below are the cache's, not read and compared;
+            // `tune same_state`.)
+            let queue = self.cx.cmd_queue;
+            let same = crate::tune::get(crate::tune::SAME_STATE) != 0
+                && self.cx.target_cache.as_ref().is_some_and(|c| {
+                    c.seq + 1 == self.cx.work_seq
+                        && c.ctx_gen == regs.ctx_gen
+                        && c.mrt_mask == mrt_mask
+                        && c.queue == queue
+                        && (c.newer == img!(self).newer_gen || c.colors.iter().flatten().map(|a| a.key).chain(c.depth.map(|d| d.key)).all(|k| img!(self).images.get(&k).is_some_and(|i| !i.guest_newer)))
+                });
+            if same {
+                if perf_on() {
+                    self.target_hits.0 += 1;
+                    self.target_hits.1 += 1;
+                }
+                self.cx.targets_same = true;
+                let c = self.cx.target_cache.as_mut().unwrap();
+                c.seq = self.cx.work_seq;
+                return Ok((c.colors.clone(), c.blends.clone(), c.masks.clone(), c.depth));
+            }
+            tregs.extend_from_slice(&[target_mask, regs.ctx(0xA202), mrt_mask, dctl, regs.ctx(0xA000)]);
+            if color_mode != 0 {
+                for n in 0..8u32 {
+                    if (target_mask >> (4 * n)) & 0xF != 0 && mrt_mask & (1 << n) != 0 {
+                        let r = 0xA318 + n * 0xF;
+                        tregs.push(n);
+                        tregs.extend((0..8).map(|i| regs.ctx(r + i)));
+                        tregs.push(regs.ctx(0xA1E0 + n));
+                    }
+                }
+            }
+            if depth_used {
+                tregs.extend_from_slice(&[regs.ctx(0xA010), regs.ctx(0xA011), regs.ctx(0xA014), regs.ctx(0xA016), regs.ctx(0xA005)]);
+            }
+            let hit = self.cx.target_cache.as_ref().filter(|c| {
+                c.seq + 1 == self.cx.work_seq
+                    && c.regs == tregs
+                    && (c.newer == img!(self).newer_gen || c.colors.iter().flatten().map(|a| a.key).chain(c.depth.map(|d| d.key)).all(|k| img!(self).images.get(&k).is_some_and(|i| !i.guest_newer)))
+            });
+            if perf_on() {
+                self.target_hits.0 += hit.is_some() as u64;
+                self.target_hits.1 += 1;
+            }
+            if let Some(c) = hit {
+                let r = (c.colors.clone(), c.blends.clone(), c.masks.clone(), c.depth);
+                let c = self.cx.target_cache.as_mut().unwrap();
+                c.seq = self.cx.work_seq;
+                (c.ctx_gen, c.mrt_mask, c.queue) = (regs.ctx_gen, mrt_mask, queue);
+                return Ok(r);
+            }
+        }
+        self.cx.target_cache = None;
+        let mut colors = Colors::new();
+        let mut blends = smallvec::SmallVec::<[u32; 8]>::new();
+        let mut masks = smallvec::SmallVec::<[u32; 8]>::new();
+        if color_mode != 0 {
+            for n in 0..8u32 {
+                let mask = (target_mask >> (4 * n)) & 0xF;
+                let written = mrt_mask & (1 << n) != 0;
+                let att = if mask != 0 && written { self.color_target(regs, n)? } else { None };
+                if att.is_some() {
+                    colors.resize(n as usize, None);
+                    colors.push(att);
+                    while blends.len() < n as usize {
+                        blends.push(0);
+                        masks.push(0);
+                    }
+                    blends.push(regs.ctx(0xA1E0 + n));
+                    masks.push(mask);
+                }
+            }
+        }
+        let depth = if depth_used { self.depth_target(regs)? } else { None };
+        // (Kept for the next draw only while this one stores nothing but its
+        // targets: buffer or storage-image stores may change its images.)
+        let only_targets = [Some(vs), ps].into_iter().flatten().all(|p| p.written_buffers.is_empty() && !p.translated.out.bindings.iter().any(|b| matches!(b.kind, BindingKind::StorageImage(_))));
+        if caching && only_targets {
+            let current = colors.iter().flatten().map(|a| a.key).chain(depth.map(|d| d.key)).all(|k| img!(self).images.get(&k).is_some_and(|i| !i.guest_newer));
+            let newer = if current { img!(self).newer_gen } else { 0 };
+            self.cx.target_cache = Some(TargetCache { regs: tregs, ctx_gen: regs.ctx_gen, mrt_mask, queue: self.cx.cmd_queue, seq: self.cx.work_seq, colors: colors.clone(), blends: blends.clone(), masks: masks.clone(), depth, newer });
+        }
+        Ok((colors, blends, masks, depth))
+    }
+
     fn color_target(&mut self, regs: &Regs, n: u32) -> Result<Option<Attachment>, String> {
         let r = 0xA318 + n * 0xF;
         let info = regs.ctx(r + 4);
@@ -2433,19 +5495,23 @@ impl Renderer {
         let key = ImageKey { base, width: pitch, height, layers: layers.max(1), levels: 1, format: storage_fmt, depth: false, ty3d: false };
         let key = self.find_compatible(key).unwrap_or(key);
         self.init_image(key)?;
-        if self.images[&key].guest_newer {
+        if img!(self).images[&key].guest_newer {
             self.refresh_from_guest(key, true)?;
         }
         self.sync_alias(key)?;
         // CB_COLOR*_ATTRIB.TILE_MODE_INDEX: guest surface layout for write-back.
-        let img = self.images.get_mut(&key).unwrap();
+        let img = img!(self).images.get_mut(&key).unwrap();
         img.tile_index = Some((regs.ctx(r + 5) & 0x1F) as u8);
         // CB_COLOR*_INFO.FAST_CLEAR: CMASK (4 bits per 8x8 tile) tracks fast clears.
         let cmask = (regs.ctx(r + 7) as u64) << 8;
-        img.meta = (info & (1 << 13) != 0 && cmask != 0).then(|| (cmask, (pitch.div_ceil(8) as u64 * height.div_ceil(8) as u64).div_ceil(2)));
+        let meta = (info & (1 << 13) != 0 && cmask != 0).then(|| (cmask, (pitch.div_ceil(8) as u64 * height.div_ceil(8) as u64).div_ceil(2)));
+        if img.meta != meta {
+            img.meta = meta;
+            mem!(self).meta_gen += 1;
+        }
         if img.meta.is_some() && !img.meta_listed {
             img.meta_listed = true;
-            self.meta_images.push(key);
+            mem!(self).meta_images.push(key);
         }
         Ok(Some(Attachment { key, view_format: format, layer: slice_start.min(key.layers.max(1) - 1) }))
     }
@@ -2468,12 +5534,11 @@ impl Renderer {
             _ => vk::Format::D32_SFLOAT,
         };
         // DB_DEPTH_VIEW: SLICE_START [10:0] .. SLICE_MAX [23:13] of an array.
-        // The title renders its cascaded shadow maps into the slices of one
-        // depth array (all slices' HTILE cleared by one fill, then each
-        // slice's draws), which its shadow-mask kernel samples as a 2D
-        // array. The slices live in one image with at least SLICE_MAX + 1
-        // layers (the largest compatible one at this address, as for color
-        // targets).
+        // SotC renders its cascaded shadow maps into the slices of one depth
+        // array (all slices' HTILE cleared by one fill, then each slice's
+        // draws), which its shadow-mask kernel samples as a 2D array. The
+        // slices live in one image with at least SLICE_MAX + 1 layers (the
+        // largest compatible one at this address, as for color targets).
         let view = regs.ctx(0xA002);
         let slice_start = view & 0x7FF;
         let mut layers = (((view >> 13) & 0x7FF) + 1).max(slice_start + 1);
@@ -2484,49 +5549,49 @@ impl Renderer {
         let key = ImageKey { base, width: pitch, height, layers, levels: 1, format, depth: true, ty3d: false };
         let key = self.find_compatible(key).unwrap_or(key);
         self.init_image(key)?;
-        if self.images[&key].guest_newer {
+        if img!(self).images[&key].guest_newer {
             self.refresh_from_guest(key, true)?;
         }
         self.sync_alias(key)?;
+        // The stencil plane (DB_STENCIL_WRITE_BASE): textures there sample
+        // the stencil values (a new pairing ends cached guest-memory paths
+        // of textures there).
         let sbase = (regs.ctx(0xA015) as u64) << 8;
         if has_stencil && sbase != 0 {
-            self.stencil_of.insert(sbase, key);
+            let im = img!(self);
+            if im.stencil_of.insert(sbase, key) != Some(key) {
+                bump_base!(im, sbase);
+            }
         }
         // DB_Z_INFO.TILE_MODE_INDEX
-        let img = self.images.get_mut(&key).unwrap();
+        let img = img!(self).images.get_mut(&key).unwrap();
         img.tile_index = Some(((zinfo >> 20) & 7) as u8);
         // DB_Z_INFO.TILE_SURFACE_ENABLE: HTILE (one dword per 8x8 tile,
         // array slices back to back).
         let htile = (regs.ctx(0xA005) as u64) << 8;
-        img.meta = (zinfo & (1 << 29) != 0 && htile != 0).then(|| (htile, pitch.div_ceil(8) as u64 * height.div_ceil(8) as u64 * 4 * key.layers as u64));
+        let meta = (zinfo & (1 << 29) != 0 && htile != 0).then(|| (htile, pitch.div_ceil(8) as u64 * height.div_ceil(8) as u64 * 4 * key.layers.max(1) as u64));
+        if img.meta != meta {
+            img.meta = meta;
+            mem!(self).meta_gen += 1;
+        }
         if img.meta.is_some() && !img.meta_listed {
             img.meta_listed = true;
-            self.meta_images.push(key);
+            mem!(self).meta_images.push(key);
         }
-        Ok(Some(Attachment { key, view_format: format, layer: slice_start.min(key.layers - 1) }))
+        Ok(Some(Attachment { key, view_format: format, layer: slice_start.min(key.layers.max(1) - 1) }))
     }
 
     /// An existing image at the same base with the same size and format
     /// class and at least as many layers (the one with the most: views of
     /// single slices and whole arrays share the array's image).
-    fn find_compatible(&self, key: ImageKey) -> Option<ImageKey> {
-        self.by_base
+    fn find_compatible(&mut self, key: ImageKey) -> Option<ImageKey> {
+        let im = img!(self);
+        im.by_base
             .get(&key.base)?
             .iter()
             .copied()
             .filter(|k| k.width == key.width && k.height == key.height && k.layers >= key.layers && k.ty3d == key.ty3d && k.depth == key.depth && format_class(k.format) == format_class(key.format))
             .max_by_key(|k| k.layers)
-    }
-
-    /// Images at `base` whose guest memory buffer stores made newer, except
-    /// those a larger compatible image supersedes: lookups (`find_compatible`)
-    /// pick the largest, so the others are not bound again (they keep the
-    /// flag and are reloaded if one ever is). Reloading every variant made 8
-    /// layer-count variants of one array (256x128, 1-8 layers, rendered slice
-    /// by slice) reload every frame in the Shrine.
-    fn stale_at(&self, base: u64) -> Vec<ImageKey> {
-        let all = crate::tune::get(crate::tune::RELOAD_ALL) != 0;
-        self.by_base.get(&base).map(|ks| ks.iter().copied().filter(|k| self.images[k].guest_newer && (all || self.find_compatible(*k) == Some(*k))).collect()).unwrap_or_default()
     }
 
     /// A view of mip level `level` (`levels` = the descriptor's last level
@@ -2537,16 +5602,16 @@ impl Renderer {
     /// would otherwise clamp to the last existing level and every level
     /// would land in level 0). Not for this draw's attachments.
     fn grow_levels(&mut self, old: ImageKey, level: u32, levels: u32) -> Result<ImageKey, String> {
-        if level < old.levels.max(1) || levels <= old.levels || old.depth || old.ty3d || self.draw_targets.contains(&old) {
+        if level < old.levels.max(1) || levels <= old.levels || old.depth || old.ty3d || self.cx.draw_targets.contains(&old) {
             return Ok(old);
         }
         let new = ImageKey { levels, ..old };
         self.init_image(new)?;
         self.begin();
         self.end_rendering();
-        if self.barrier_needed {
-            global_barrier(self.cmd);
-            self.barrier_needed = false;
+        if self.cx.barrier_needed {
+            full_barrier!(self);
+            self.cx.barrier_needed = false;
         }
         let regions: Vec<vk::ImageCopy> = (0..old.levels.max(1))
             .map(|l| {
@@ -2554,12 +5619,15 @@ impl Renderer {
                 vk::ImageCopy { src_subresource: sub, src_offset: vk::Offset3D::default(), dst_subresource: sub, dst_offset: vk::Offset3D::default(), extent: vk::Extent3D { width: (old.width >> l).max(1), height: (old.height >> l).max(1), depth: 1 } }
             })
             .collect();
-        unsafe { ctx().device.cmd_copy_image(self.cmd, self.images[&old].image, vk::ImageLayout::GENERAL, self.images[&new].image, vk::ImageLayout::GENERAL, &regions) };
-        self.barrier_needed = true;
+        unsafe { REC.cmd_copy_image(self.cx.cmd, img!(self).images[&old].image, vk::ImageLayout::GENERAL, img!(self).images[&new].image, vk::ImageLayout::GENERAL, &regions) };
+        unordered!(self);
         self.mark(|| "level grow copy".into());
         // The new image takes over the old one's state and index entries.
-        let o = self.images.remove(&old).unwrap();
-        let n = self.images.get_mut(&new).unwrap();
+        let o = img!(self).images.remove(&old).unwrap();
+        img!(self).newer_gen += 1;
+        bump_base!(img!(self), old.base);
+        bump_base!(img!(self), new.base);
+        let n = img!(self).images.get_mut(&new).unwrap();
         n.gpu_written = o.gpu_written;
         n.uploaded_hash = o.uploaded_hash;
         n.validated = o.validated;
@@ -2580,27 +5648,35 @@ impl Renderer {
         n.meta_listed = o.meta_listed;
         n.guest_newer = o.guest_newer;
         n.last_used = o.last_used;
-        for k in self.meta_images.iter_mut().chain(self.stale.values_mut().flatten()) {
+        let m = mem!(self);
+        for k in m.meta_images.iter_mut().chain(m.stale.values_mut().flatten()) {
             if *k == old {
                 *k = new;
             }
         }
-        if let Some(v) = self.by_base.get_mut(&old.base) {
+        mem!(self).meta_gen += 1;
+        // (`stale_ivals` rebuilt with the next aging.)
+        mem!(self).stale_aged = u64::MAX;
+        if let Some(v) = img!(self).by_base.get_mut(&old.base) {
             v.retain(|x| *x != old);
         }
-        if let Some(v) = self.img_bases.get_mut(&old.base) {
+        if let Some(v) = mem!(self).img_bases.get_mut(&old.base) {
             v.retain(|x| x.0 != old);
         }
-        if let Some(g) = self.write_gen.remove(&old) {
-            self.write_gen.insert(new, g);
+        if let Some(v) = mem!(self).img_bases_large.get_mut(&old.base) {
+            v.retain(|x| x.0 != old);
         }
-        if let Some(g) = self.stencil_only.remove(&old) {
-            self.stencil_only.insert(new, g);
+        if let Some(g) = img!(self).write_gen.remove(&old) {
+            img!(self).write_gen.insert(new, g);
         }
-        self.shadows.retain(|sk, (dk, _)| sk.0 != old && *dk != old);
-        self.image_bytes -= o.bytes;
-        // (Used by the batch being recorded: freed once it completes.)
-        self.retired.push((self.last_seq + 1, Retired::Image(o.image, o.memory, o.views.values().copied().collect())));
+        if let Some(g) = img!(self).stencil_only.remove(&old) {
+            img!(self).stencil_only.insert(new, g);
+        }
+        img!(self).shadows.retain(|sk, (dk, _)| sk.0 != old && *dk != old);
+        img!(self).image_bytes -= o.bytes;
+        // (Used by the batch being recorded: freed once it completes, and the
+        // other renderer's.)
+        self.retire_shared(self.open_seq, Retired::Image(o.image, o.memory, o.views.values().copied().collect()));
         self.grown += 1;
         if self.grown <= 20 {
             crate::info!("image {:#x} {}x{}x{} {:?}: {} -> {} mip levels (view of level {level})", old.base, old.width, old.height, old.layers, old.format, old.levels, levels);
@@ -2614,24 +5690,25 @@ impl Renderer {
     /// shaders. Before `dst` is used, copies in the contents of the most
     /// recently written other image at its address when that one is newer.
     fn sync_alias(&mut self, dst: ImageKey) -> Result<(), String> {
-        let Some(dlast) = self.images.get(&dst).map(|i| i.last_write) else { return Ok(()) };
+        let Some(dlast) = img!(self).images.get(&dst).map(|i| i.last_write) else { return Ok(()) };
+        let im = img!(self);
         // (Depth targets: another depth image of the same format, e.g. an
         // array with fewer slices made before the title rendered a higher
         // slice.)
-        let src = self.by_base.get(&dst.base).and_then(|ks| {
+        let src = im.by_base.get(&dst.base).and_then(|ks| {
             ks.iter()
                 .copied()
                 .filter(|k| *k != dst && k.depth == dst.depth && k.ty3d == dst.ty3d && format_class(k.format) == format_class(dst.format) && same_surface(k.width, k.height, dst.width, dst.height))
-                .filter(|k| self.images[k].gpu_written && self.images[k].last_write > dlast)
-                .max_by_key(|k| self.images[k].last_write)
+                .filter(|k| im.images[k].gpu_written && im.images[k].last_write > dlast)
+                .max_by_key(|k| im.images[k].last_write)
         });
         let Some(src) = src else { return Ok(()) };
         let (w, h, layers) = (src.width.min(dst.width), src.height.min(dst.height), src.layers.min(dst.layers).max(1));
         self.begin();
         self.end_rendering();
-        if self.barrier_needed {
-            global_barrier(self.cmd);
-            self.barrier_needed = false;
+        if self.cx.barrier_needed {
+            full_barrier!(self);
+            self.cx.barrier_needed = false;
         }
         let aspect_mask = if dst.depth {
             resources::aspect(dst.format) | if dst.format == vk::Format::D32_SFLOAT_S8_UINT { vk::ImageAspectFlags::STENCIL } else { vk::ImageAspectFlags::empty() }
@@ -2640,14 +5717,15 @@ impl Renderer {
         };
         let sub = vk::ImageSubresourceLayers { aspect_mask, mip_level: 0, base_array_layer: 0, layer_count: layers };
         let region = vk::ImageCopy { src_subresource: sub, src_offset: vk::Offset3D::default(), dst_subresource: sub, dst_offset: vk::Offset3D::default(), extent: vk::Extent3D { width: w, height: h, depth: 1 } };
-        unsafe { ctx().device.cmd_copy_image(self.cmd, self.images[&src].image, vk::ImageLayout::GENERAL, self.images[&dst].image, vk::ImageLayout::GENERAL, &[region]) };
-        self.barrier_needed = true;
+        unsafe { REC.cmd_copy_image(self.cx.cmd, img!(self).images[&src].image, vk::ImageLayout::GENERAL, img!(self).images[&dst].image, vk::ImageLayout::GENERAL, &[region]) };
+        unordered!(self);
         self.mark(|| "alias copy".into());
-        let last = self.images[&src].last_write;
-        let d = self.images.get_mut(&dst).unwrap();
+        let im = img!(self);
+        let last = im.images[&src].last_write;
+        let d = im.images.get_mut(&dst).unwrap();
         d.last_write = last;
-        d.gpu_written = true;
-        *self.write_gen.entry(dst).or_default() += 1;
+        set_gpu_written!(im, d, dst.base);
+        *im.write_gen.entry(dst).or_default() += 1;
         if trace_frame() {
             crate::info!("FRAME alias {:#x}: {}x{} {:?} updated from newer {}x{} {:?}", dst.base, dst.width, dst.height, dst.format, src.width, src.height, src.format);
         } else if alias_log(dst.base) {
@@ -2661,31 +5739,52 @@ impl Renderer {
                 src.height,
                 src.format,
                 self.draws + self.dispatches + 1,
-                self.cur_shader,
+                self.cx.cur_shader,
                 crate::log::thread_name()
             );
         }
         Ok(())
     }
 
+    /// The guest range a stale image may cover (`stale_ivals`).
+    fn stale_ival(key: &ImageKey, total: Option<u64>) -> (u64, u64) {
+        (key.base, total.map_or(u64::MAX, |t| key.base.saturating_add(t.saturating_mul(2))))
+    }
+
+    /// Images at `base` whose guest memory buffer stores made newer, except
+    /// those a larger compatible image supersedes: lookups (`find_compatible`)
+    /// pick the largest, so the others are not bound again (they keep the
+    /// flag and are reloaded if one ever is). Reloading every variant made 8
+    /// layer-count variants of one array (256x128, 1-8 layers, rendered slice
+    /// by slice) reload every frame in the Shrine (`tune reload_all` 1: all).
+    fn stale_at(&mut self, base: u64) -> Vec<ImageKey> {
+        let all = crate::tune::get(crate::tune::RELOAD_ALL) != 0;
+        let cands: Vec<ImageKey> = {
+            let im = img!(self);
+            im.by_base.get(&base).map(|ks| ks.iter().copied().filter(|k| im.images[k].guest_newer).collect()).unwrap_or_default()
+        };
+        cands.into_iter().filter(|&k| all || self.find_compatible(k) == Some(k)).collect()
+    }
+
     /// Adds `key` to the index of images that may be newer than guest memory.
     fn mark_stale(&mut self, key: ImageKey) {
         // Becoming stale: CPU writes to the image's memory from now on mean
         // the title has reused it (see `writeback_images`).
-        if let Some(total) = self.images.get(&key).filter(|i| !i.guest_stale).and_then(|i| Self::image_guest_layout(&key, i)).map(|g| g.3) {
-            let (_, stamp) = self.writes.cpu_written_since(key.base, total, u64::MAX);
-            if let Some(i) = self.images.get_mut(&key) {
+        if let Some(total) = img!(self).images.get(&key).filter(|i| !i.guest_stale).and_then(|i| Self::image_guest_layout(&key, i)).map(|g| g.3) {
+            let (_, stamp) = mem!(self).writes.cpu_written_since(key.base, total, u64::MAX);
+            if let Some(i) = img!(self).images.get_mut(&key) {
                 i.stale_stamp = stamp;
             }
         }
-        let ks = self.stale.entry(key.base).or_default();
+        let ks = mem!(self).stale.entry(key.base).or_default();
         if !ks.contains(&key) {
             ks.push(key);
-            if let Some(i) = self.images.get(&key) {
-                if let Some(g) = Self::image_guest_layout(&key, i) {
-                    self.stale_max = self.stale_max.max(g.3);
-                }
+            let total = img!(self).images.get(&key).and_then(|i| Self::image_guest_layout(&key, i)).map(|g| g.3);
+            if let Some(t) = total {
+                mem!(self).stale_max = mem!(self).stale_max.max(t);
             }
+            mem!(self).stale_ivals.push(Self::stale_ival(&key, total));
+            mem!(self).stale_sorted = false;
         }
     }
 
@@ -2693,42 +5792,34 @@ impl Renderer {
     /// [base, base+len) (in-place stores, write-backs at completion).
     fn note_pending_gpu_write(&mut self, base: u64, len: u64) {
         self.vcache_invalidate(base, len);
-        let seq = self.last_seq + 1;
+        let seq = self.open_seq;
+        wb_log("GPU write recorded", base, len, seq);
         if perf_on() {
-            if self.pending_log.len() >= 4096 {
-                self.pending_log.drain(..2048);
+            if mem!(self).pending_log.len() >= 4096 {
+                mem!(self).pending_log.drain(..2048);
             }
-            self.pending_log.push((base, len, self.cur_shader, seq));
+            mem!(self).pending_log.push((base, len, self.cx.cur_shader, seq));
         }
         if len > SURFACE_WRITE_MAX {
-            self.gpu_pending_all = seq;
+            mem!(self).gpu_pending_all = seq;
             return;
         }
-        let (first, last) = (base >> 12, (base + len.max(1) - 1) >> 12);
-        if last - first < PENDING_PAGE_RUN {
-            for p in first..=last {
-                self.gpu_pending_pages.insert(p, seq);
-            }
+        // (Entries of this batch stay until it completes: a range noted for
+        // it already is mapped. `seal_open` numbers them at the submission.)
+        if !self.cx.pending_noted.insert((base, len)) {
             return;
         }
-        let hi = base + len.max(1);
-        match self.gpu_pending_ranges.iter_mut().find(|r| r.0 == base && r.1 == hi) {
-            Some(r) => r.2 = seq,
-            None => {
-                if self.gpu_pending_ranges.len() >= 1024 {
-                    let done = *DONE.lock();
-                    self.gpu_pending_ranges.retain(|r| r.2 > done);
-                }
-                self.gpu_pending_ranges.push((base, hi, seq));
-            }
-        }
+        mem!(self).gpu_pending_pages.insert(base >> 12, ((base + len.max(1) - 1) >> 12) + 1, seq);
     }
 
-    /// The batch whose GPU writes to guest address `a` are still pending
-    /// (0: none).
-    fn pending_write_seq(&self, a: u64) -> u64 {
-        let page = self.gpu_pending_pages.get(&(a >> 12)).copied().unwrap_or(0);
-        self.gpu_pending_ranges.iter().filter(|r| r.0 <= a && a < r.1).fold(page, |m, r| m.max(r.2))
+    /// GPU work of this batch writes guest [base, base+len) in the mirror
+    /// window `buf` itself: copies elsewhere are stale (`note_pending_gpu_write`),
+    /// `buf` holds the newest data (its pages there current), and bindings it
+    /// served stay current (its generation is kept, `vbind`).
+    fn note_mirror_write(&mut self, buf: vk::Buffer, base: u64, len: u64) {
+        self.cx.vgen_keep = buf;
+        self.note_pending_gpu_write(base, len);
+        self.cx.vgen_keep = vk::Buffer::null();
     }
 
     /// Before record-time reads of guest memory by shader preparation
@@ -2736,20 +5827,49 @@ impl Renderer {
     /// pages read. Returns whether it synchronized (the shader must then be
     /// prepared again).
     fn guard_reads(&mut self, reads: &[u64]) -> bool {
-        if reads.is_empty() {
+        self.guard_reads_parts(&[reads])
+    }
+
+    /// `guard_reads` over several lists (the stages' reads, without
+    /// collecting them into one per command).
+    fn guard_reads_parts(&mut self, parts: &[&[u64]]) -> bool {
+        if parts.iter().all(|r| r.is_empty()) {
             return false;
         }
         let done = *DONE.lock();
-        let mut need = if self.gpu_pending_all > done { self.gpu_pending_all } else { 0 };
-        self.gpu_pending_ranges.retain(|r| r.2 > done);
-        for &a in reads {
-            let s = self.pending_write_seq(a);
-            if s > done {
-                need = need.max(s);
+        let mut need = if mem!(self).gpu_pending_all > done { mem!(self).gpu_pending_all } else { 0 };
+        let open = self.open_seq;
+        let (mut own, mut other) = (need == open, need >= OPEN_MIN && need != open);
+        for &a in parts.iter().flat_map(|r| r.iter()) {
+            if let Some(s) = mem!(self).gpu_pending_pages.get(a >> 12) {
+                if s > done {
+                    own |= s == open;
+                    other |= s >= OPEN_MIN && s != open;
+                    need = need.max(s);
+                }
             }
         }
-        if self.gpu_pending_pages.len() > 1 << 16 {
-            self.gpu_pending_pages.retain(|_, s| *s > done);
+        if other {
+            // (The other renderer instance's open batch writes them: it is
+            // submitted, then everything submitted is waited for.)
+            self.prepare_syncs += 1;
+            if self.inst == 0 {
+                self.submit_cs_first(3);
+            } else {
+                self.submit_gfx_first(3);
+            }
+            if own {
+                self.flush_for(1);
+            } else {
+                let last = *SUBMIT_SEQ.lock();
+                let t0 = std::time::Instant::now();
+                wait_done(last);
+                SYNC_WAIT_NS.fetch_add(t0.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+            }
+            return true;
+        }
+        if mem!(self).gpu_pending_pages.len() > 1 << 12 {
+            mem!(self).gpu_pending_pages.retain_after(done);
         }
         if need == 0 {
             return false;
@@ -2760,22 +5880,23 @@ impl Renderer {
             // covers it (this batch's write-backs, else in flight).
             let mut g = GUARD_SITES.lock();
             let m = g.get_or_insert_with(HashMap::new);
-            for &a in reads {
-                if self.pending_write_seq(a) <= done && self.gpu_pending_all <= done {
+            for &a in parts.iter().flat_map(|r| r.iter()) {
+                if !mem!(self).gpu_pending_pages.get(a >> 12).is_some_and(|s| s > done) && mem!(self).gpu_pending_all <= done {
                     continue;
                 }
-                let w = self.writebacks.iter().rev().find(|w| w.base <= a && a < w.base + w.size).map(|w| (w.base, w.size, w.mirror, "this batch"));
+                let w = self.cx.writebacks.iter().rev().find(|w| w.base <= a && a < w.base + w.size).map(|w| (w.base, w.size, w.mirror, "this batch"));
                 let w = w.or_else(|| COMPLETIONS.lock().iter().rev().find_map(|c| c.dev_writes.iter().find(|d| d.0 <= a && a < d.0 + d.3).map(|d| (d.0, d.3, true, "in flight"))));
-                let who = self.pending_log.iter().rev().find(|e| e.0 <= a && a < e.0 + e.1.max(1)).map(|e| format!("; registered by {:#x} as {:#x}+{:#x}", e.2, e.0, e.1)).unwrap_or_default();
+                let who = mem!(self).pending_log.iter().rev().find(|e| e.0 <= a && a < e.0 + e.1.max(1)).map(|e| format!("; registered by {:#x} as {:#x}+{:#x}", e.2, e.0, e.1)).unwrap_or_default();
                 let k = match w {
-                    Some((b, n, mirror, when)) => format!("{:#x}/{:#x} reads {:#x} (+{:#x} into {b:#x}+{n:#x}, {}{when}{who})", self.prep_vs, self.prep_shader, a, a - b, if mirror { "mirror, " } else { "" }),
-                    None => format!("{:#x}/{:#x} reads {:#x} (no covering write-back{who})", self.prep_vs, self.prep_shader, a),
+                    Some((b, n, mirror, when)) => format!("{:#x}/{:#x} reads {:#x} (+{:#x} into {b:#x}+{n:#x}, {}{when}{who})", self.cx.prep_vs, self.cx.prep_shader, a, a - b, if mirror { "mirror, " } else { "" }),
+                    None => format!("{:#x}/{:#x} reads {:#x} (no covering write-back{who})", self.cx.prep_vs, self.cx.prep_shader, a),
                 };
                 *m.entry(k).or_default() += 1;
                 break;
             }
         }
-        if need > self.last_seq {
+        if own {
+            // (The open batch writes them.)
             self.flush_for(1);
         } else {
             let t0 = std::time::Instant::now();
@@ -2816,41 +5937,46 @@ impl Renderer {
     /// Copies the device-ring working copies of buffers the command just
     /// wrote back to guest memory (GPU timeline).
     fn perform_gpu_writebacks(&mut self) {
-        if self.gpu_wb.is_empty() {
-            return;
+        if !self.cx.gpu_wb.is_empty() {
+            self.end_rendering();
+            full_barrier!(self);
+            for (dev_off, zbuf, zoff, size) in std::mem::take(&mut self.cx.gpu_wb) {
+                unsafe { REC.cmd_copy_buffer(self.cx.cmd, self.cx.dring.buffer, zbuf, &[vk::BufferCopy { src_offset: dev_off, dst_offset: zoff, size }]) };
+            }
+            unordered!(self);
+            self.mark(|| "written buffer write-back copies (GPU)".into());
         }
-        self.end_rendering();
-        global_barrier(self.cmd);
-        let c = ctx();
-        for (dev_off, zbuf, zoff, size) in std::mem::take(&mut self.gpu_wb) {
-            unsafe { c.device.cmd_copy_buffer(self.cmd, self.dring.buffer, zbuf, &[vk::BufferCopy { src_offset: dev_off, dst_offset: zoff, size }]) };
+        // (After the copies above: a write-back may submit the batch, whose
+        // device-ring offsets they use.)
+        if !self.cx.readback.is_empty() {
+            self.readback_images();
         }
-        self.barrier_needed = true;
-        self.mark(|| "written buffer write-back copies (GPU)".into());
     }
 
     /// The image (not depth, not 3D) whose guest surface is exactly
     /// [base, base+bytes), most recently written first.
-    fn surface_image(&self, base: u64, bytes: u64) -> Option<ImageKey> {
-        self.by_base.get(&base)?.iter().copied().filter(|k| !k.depth && !k.ty3d && Self::image_guest_layout(k, &self.images[k]).is_some_and(|g| g.3 == bytes)).max_by_key(|k| self.images[k].last_write)
+    fn surface_image(&mut self, base: u64, bytes: u64) -> Option<ImageKey> {
+        let im = img!(self);
+        im.by_base.get(&base)?.iter().copied().filter(|k| !k.depth && !k.ty3d && Self::image_guest_layout(k, &im.images[k]).is_some_and(|g| g.3 == bytes)).max_by_key(|k| im.images[k].last_write)
     }
 
     /// An array image (not depth, not 3D) one of whose layers' guest slices
     /// is exactly [base, base+bytes): (image, layer), most recently written
     /// first.
-    fn surface_layer(&self, base: u64, bytes: u64) -> Option<(ImageKey, u32)> {
+    fn surface_layer(&mut self, base: u64, bytes: u64) -> Option<(ImageKey, u32)> {
         if bytes == 0 {
             return None;
         }
         let first = if crate::tune::get(crate::tune::ELIDE_EXT) & 8 != 0 { 0 } else { 1 };
+        let im = img!(self);
         (first..64u64)
             .filter_map(|l| {
                 let b = base.checked_sub(l * bytes)?;
-                let ks = self.by_base.get(&b)?;
+                let ks = im.by_base.get(&b)?;
                 ks.iter()
                     .copied()
-                    .filter(|k| !k.depth && !k.ty3d && k.layers as u64 > l && Self::image_guest_layout(k, &self.images[k]).is_some_and(|g| g.3 == bytes * k.layers as u64))
-                    .max_by_key(|k| self.images[k].last_write)
+                    .filter(|k| !k.depth && !k.ty3d && k.layers as u64 > l && Self::image_guest_layout(k, &im.images[k]).is_some_and(|g| g.3 == bytes * k.layers as u64))
+                    .max_by_key(|k| im.images[k].last_write)
                     .map(|k| (k, l as u32))
             })
             .next()
@@ -2860,15 +5986,16 @@ impl Renderer {
     fn note_image_written(&mut self, key: ImageKey) {
         let tick = self.draws + self.dispatches + 1;
         let frame = super::FRAMES.load(std::sync::atomic::Ordering::Relaxed);
-        if let Some(img) = self.images.get_mut(&key) {
-            img.gpu_written = true;
+        let im = img!(self);
+        if let Some(img) = im.images.get_mut(&key) {
+            set_gpu_written!(im, img, key.base);
             img.guest_stale = true;
             img.guest_newer = false;
             img.last_write = tick;
             img.last_write_frame = frame;
             self.mark_stale(key);
         }
-        *self.write_gen.entry(key).or_default() += 1;
+        *img!(self).write_gen.entry(key).or_default() += 1;
     }
 
     /// Performs an engine copy/fill kernel without running it. Copies of a
@@ -2908,13 +6035,41 @@ impl Renderer {
                     static SEEN: Mutex<Option<std::collections::HashSet<(u64, u64)>>> = Mutex::new(None);
                     if SEEN.lock().get_or_insert_with(Default::default).insert((dv.base, bytes)) {
                         let img = self.surface_image(dv.base, bytes).map(|k| format!("{}x{} {:?}", k.width, k.height, k.format));
-                        crate::info!("pattern fill of {:#x}+{bytes:#x} (dfmt {} nfmt {}) with {elem:02x?}: {:?} as {} (surface image {img:?})", dv.base, dv.dfmt, dv.nfmt, r, self.last_elide);
+                        crate::info!("pattern fill of {:#x}+{bytes:#x} (dfmt {} nfmt {}) with {elem:02x?}: {:?} as {} (surface image {img:?})", dv.base, dv.dfmt, dv.nfmt, r, self.cx.last_elide);
                     }
                 }
                 return r;
             }
             if period >= n && n <= sv.num_records as u64 {
                 return self.elide_copy(sv, dv, bytes);
+            }
+            // A period of one pixel over a whole render target (another port: two
+            // dwords over a 1024x576 RGBA16F target): a clear to that pixel.
+            let px = period * dv.stride as u64;
+            if !modulo && px <= 16 && n % period == 0 && period <= sv.num_records as u64 {
+                if let Some(k) = self.surface_image(dv.base, bytes).filter(|k| format_class(k.format) as u64 == px) {
+                    self.guard_reads(&[sv.base, sv.base + px - 4]);
+                    let mut elem = vec![0u8; px as usize];
+                    resources::copy_from_guest(&mut elem, sv.base);
+                    // (Half floats: normal or zero ones convert exactly.)
+                    let halves_ok = !matches!(k.format, vk::Format::R16_SFLOAT | vk::Format::R16G16_SFLOAT | vk::Format::R16G16B16A16_SFLOAT)
+                        || elem.chunks(2).all(|h| {
+                            let v = u16::from_le_bytes([h[0], h[1]]);
+                            let ex = (v >> 10) & 0x1F;
+                            ex != 31 && (ex != 0 || v & 0x3FF == 0)
+                        });
+                    if halves_ok {
+                        let pdv = desc::Vsharp { stride: px as u32, ..*dv };
+                        let r = self.elide_fill(&pdv, bytes, elem.clone(), true, "pattern pixel fill");
+                        if perf_on() {
+                            static SEEN: Mutex<Option<std::collections::HashSet<(u64, u64)>>> = Mutex::new(None);
+                            if SEEN.lock().get_or_insert_with(Default::default).insert((dv.base, bytes)) {
+                                crate::info!("pattern pixel fill of {:#x}+{bytes:#x} ({}x{} {:?}) with {elem:02x?}: {:?} as {}", dv.base, k.width, k.height, k.format, r, self.cx.last_elide);
+                            }
+                        }
+                        return r;
+                    }
+                }
             }
             return Ok(false);
         }
@@ -2961,65 +6116,97 @@ impl Renderer {
             return Ok(None);
         }
         // (Pages the fill/copy covers entirely need no copy-in first.)
-        self.vc_why = "fill/copy target";
+        self.cx.vc_why = "fill/copy target";
         let Some((vb, voff)) = self.vcache_bind_ex(base, bytes, true, true) else { return Ok(None) };
-        let (bits, words, _) = self.mirror_write_back(base, bytes, vb, voff)?;
-        // (Every page of the range is written.)
-        unsafe { ctx().device.cmd_fill_buffer(self.cmd, self.dring.buffer, bits, words as u64 * 4, u32::MAX) };
-        self.writes.note_gpu_write(base, bytes);
-        self.note_pending_gpu_write(base, bytes);
-        self.vcache_validate(vb, base, bytes);
+        // (Every byte of the range is written.)
+        self.mirror_write_back_full(base, bytes, vb, voff)?;
+        mem!(self).writes.note_gpu_write(base, bytes);
+        self.note_mirror_write(vb, base, bytes);
         if bytes <= SURFACE_WRITE_MAX {
-            self.note_meta_write(base, bytes);
-            self.note_buffer_write(base, bytes);
+            self.note_surface_writes(base, bytes);
         }
-        self.epoch += 1;
+        mem!(self).epoch += 1;
         Ok(Some((vb, voff)))
     }
 
     /// Registers the write-back of mirror-resident GPU writes to guest
     /// [base, base+size) at the end of this batch: once per range and batch
-    /// (the copy-out then holds the last write). Returns the range's page
-    /// bitmap (device-ring offset, dwords, the range's offset in its first
-    /// page): writers mark the pages they write, and only those are copied
-    /// out and written back.
-    fn mirror_write_back(&mut self, base: u64, size: u64, buf: vk::Buffer, off: u64) -> Result<(u64, u32, u32), String> {
+    /// (the copy-out then holds the last write). Returns where the writers
+    /// mark the pages they write (device-ring offset, dwords, the range's
+    /// offset in its first page): the page bitmap, or with `map` (the
+    /// shader's `Spec::page_marks` 3) a word per page, which the copy-out
+    /// turns into the bitmap. Only marked pages are copied out and written
+    /// back.
+    fn mirror_write_back(&mut self, base: u64, size: u64, buf: vk::Buffer, off: u64, map: bool) -> Result<(u64, u32, u32), String> {
         let head = (base & 0xFFF) as u32;
-        // (Only when no later write-back overlaps it: write-backs land in order.)
-        if let Some(w) = self.writebacks.iter().rev().find(|w| w.base < base + size && base < w.base + w.size).filter(|w| w.mirror && w.base == base && w.size == size && w.dev_buf == buf) {
-            if let Some((bits, _, words)) = w.bits {
-                return Ok((bits, words, head));
-            }
-        }
         let pages = (head as u64 + size).div_ceil(4096);
         let words = pages.div_ceil(32) as u32;
-        let host_off = self.ring.alloc(size).ok_or_else(|| format!("ring full: {size:#x}-byte write-back of {base:#x} (segment {:#x})", self.ring.segment_size()))?;
-        let bits_host = self.ring.alloc(words as u64 * 4).ok_or("ring full: page bitmap")?;
-        let bits = self.dring.alloc(words as u64 * 4).ok_or("device ring full: page bitmap")?;
+        // (Only when no later write-back overlaps it: write-backs land in
+        // order; and when its writers mark the same way.)
+        if let Some(w) = wb_maybe(&self.cx, base, size).then(|| self.cx.writebacks.iter().rev().find(|w| w.base < base + size && base < w.base + w.size)).flatten().filter(|w| w.mirror && w.base == base && w.size == size && w.dev_buf == buf) {
+            match w.bits {
+                Some((_, _, _, m)) if map && m != u64::MAX => return Ok((m, pages as u32, head)),
+                Some((bits, _, words, m)) if !map && m == u64::MAX => return Ok((bits, words, head)),
+                _ => {}
+            }
+        }
+        let host_off = self.cx.ring.alloc(size).ok_or_else(|| format!("ring full: {size:#x}-byte write-back of {base:#x} (segment {:#x})", self.cx.ring.segment_size()))?;
+        let bits_host = self.cx.ring.alloc(words as u64 * 4).ok_or("ring full: page bitmap")?;
         self.begin();
-        self.end_rendering();
-        unsafe { ctx().device.cmd_fill_buffer(self.cmd, self.dring.buffer, bits, words as u64 * 4, 0) };
-        global_barrier(self.cmd);
-        self.writebacks.push(PendingWrite { base, size, host_off, dev_off: off, dev_buf: buf, mirror: true, bits: Some((bits, bits_host, words)) });
-        self.wb_index.add(base, size);
-        Ok((bits, words, head))
+        // (The word map right after the bitmap: zeroed together.)
+        let bits = self.zeroed_words(words as u64 + if map { pages } else { 0 })?;
+        let m = if map { bits + 4 * words as u64 } else { u64::MAX };
+        self.push_writeback(PendingWrite { base, size, host_off, dev_off: off, dev_buf: buf, mirror: true, bits: Some((bits, bits_host, words, m)) });
+        Ok(if map { (m, pages as u32, head) } else { (bits, words, head) })
     }
 
-    /// Whether this batch registered the mirror write-back of exactly
-    /// [base, base+size), the last of the write-backs overlapping it: a
-    /// `mirror_write_back` of the range then reuses it (no ring space).
-    fn mirror_write_back_registered(&self, base: u64, size: u64) -> bool {
-        self.wb_maybe(base, size) && self.writebacks.iter().rev().find(|w| w.base < base + size && base < w.base + w.size).is_some_and(|w| w.mirror && w.base == base && w.size == size && w.bits.is_some())
+    /// `n` device-ring dwords that are zero when this batch's commands run:
+    /// from the batch's pre-zeroed arena (`tune bits_arena`), else filled in
+    /// the batch's prologue (or here, behind a barrier).
+    fn zeroed_words(&mut self, n: u64) -> Result<u64, String> {
+        let (arena_batch, arena_off, used, cap) = self.cx.bits_arena;
+        if arena_batch == self.cx.batch && used + n <= cap && crate::tune::get(crate::tune::BITS_ARENA) != 0 {
+            // (Pre-zeroed words of this batch: see `begin`.)
+            self.cx.bits_arena.2 += n;
+            return Ok(arena_off + 4 * used);
+        }
+        let off = self.cx.dring.alloc(n * 4).ok_or("device ring full: page bitmap")?;
+        if crate::tune::get(crate::tune::PROLOGUE) != 0 {
+            let pro = self.prologue_cmd();
+            unsafe { REC.cmd_fill_buffer(pro, self.cx.dring.buffer, off, n * 4, 0) };
+        } else {
+            self.end_rendering();
+            unsafe { REC.cmd_fill_buffer(self.cx.cmd, self.cx.dring.buffer, off, n * 4, 0) };
+            full_barrier!(self);
+        }
+        Ok(off)
+    }
+
+    /// `mirror_write_back` for GPU work that writes every byte of [base,
+    /// base+size) in the mirror window `buf` (render-target tiling, copies,
+    /// expanded fast-clear state): written back whole by a bulk copy at the
+    /// end of the batch, without a page bitmap (the bitmap kernel copied
+    /// render targets page by page: most of the 0.8 ms of write-back work per
+    /// batch in Trico's cave).
+    fn mirror_write_back_full(&mut self, base: u64, size: u64, buf: vk::Buffer, off: u64) -> Result<(), String> {
+        // (Already registered and not overtaken by a later overlapping
+        // write-back: lands with that one.)
+        if wb_maybe(&self.cx, base, size) && self.cx.writebacks.iter().rev().find(|w| w.base < base + size && base < w.base + w.size).is_some_and(|w| w.mirror && w.bits.is_none() && w.base == base && w.size == size && w.dev_buf == buf && w.dev_off == off) {
+            return Ok(());
+        }
+        let host_off = self.cx.ring.alloc(size).ok_or_else(|| format!("ring full: {size:#x}-byte write-back of {base:#x} (segment {:#x})", self.cx.ring.segment_size()))?;
+        self.push_writeback(PendingWrite { base, size, host_off, dev_off: off, dev_buf: buf, mirror: true, bits: None });
+        Ok(())
     }
 
     /// Device-ring dwords where shaders mark the pages of written buffers
     /// whose writes are not tracked (a sink, allocated once per batch).
     fn dirty_sink(&mut self) -> Result<u64, String> {
-        if self.dirty_sink.0 != self.batch {
-            let off = self.dring.alloc(64).ok_or("device ring full: page bitmap sink")?;
-            self.dirty_sink = (self.batch, off);
+        if self.cx.dirty_sink.0 != self.cx.batch {
+            let off = self.cx.dring.alloc(64).ok_or("device ring full: page bitmap sink")?;
+            self.cx.dirty_sink = (self.cx.batch, off);
         }
-        Ok(self.dirty_sink.1)
+        Ok(self.cx.dirty_sink.1)
     }
 
     /// The source of an elided copy read "in place" (see `inplace_dest`).
@@ -3031,15 +6218,84 @@ impl Renderer {
         if bytes == 0 || bytes > VCACHE_MAX {
             return None;
         }
-        self.vc_why = "copy source";
+        self.cx.vc_why = "copy source";
         self.vcache_bind_ex(base, bytes, false, true)
+    }
+
+    /// The engine's copy kernel over at most `tune cpu_copy_max` bytes done
+    /// here, in guest memory, as the CP does DMA_DATA copies: when nothing
+    /// recorded or in flight writes either range (write-backs, in-place
+    /// writes, end-of-pipe writes queued or in flight - the destination's
+    /// whole pages, which a mirror copy-in takes whole), no image lies over
+    /// either and no queued ring copy reads the destination, the copy lands
+    /// in its place in the queue's order. The destination is then a CP write
+    /// to every renderer's caches. (The Trico battle: ~500 copies a frame
+    /// of 0.2-2 KiB of CPU-written data, each a dispatch costing the
+    /// graphics CP ~10 us with a device-ring copy of the destination,
+    /// forwards and a write-back.)
+    fn cpu_copy(&mut self, cp: &CommandProcessor, sv: &desc::Vsharp, dv: &desc::Vsharp, groups: u64) -> bool {
+        // (Thread t below the destination's records stores source element t,
+        // zero past the source's records: 32-bit elements both ways.)
+        let n = (groups * 64).min(dv.num_records as u64);
+        let (bytes, sbytes) = (n * 4, n.min(sv.num_records as u64) * 4);
+        let (s, d) = (sv.base, dv.base);
+        if bytes == 0
+            || bytes > crate::tune::get(crate::tune::CPU_COPY_MAX).max(0) as u64
+            || ctx().ext_host.is_some()
+            || !cp_view_on()
+            || (sv.stride, dv.stride, sv.dfmt, dv.dfmt) != (4, 4, 4, 4)
+            || sv.nfmt != dv.nfmt
+            || sv.dst_sel & 7 != 4
+            || sv.add_tid
+            || dv.add_tid
+            || sv.swizzle
+            || dv.swizzle
+            || s % 4 != 0
+            || d % 4 != 0
+            || (s < d + bytes && d < s + sbytes)
+            || !crate::mem::is_guest(s, sbytes.max(4))
+            || !crate::mem::is_guest(d, bytes)
+        {
+            return false;
+        }
+        let (plo, phi) = (d & !0xFFF, (d + bytes).next_multiple_of(0x1000));
+        for (a, len) in [(s, sbytes.max(4)), (plo, phi - plo)] {
+            if cp.pending_overlaps(a, len) || self.pending_write_overlaps(a, len) || cpu_writeback_in_flight(a, len) || writeback_in_flight(a, len) || self.image_overlaps(a, len) {
+                return false;
+            }
+        }
+        if super::copier::reads_pending(d, bytes) {
+            return false;
+        }
+        let mut buf = smallvec::SmallVec::<[u8; 4096]>::from_elem(0, bytes as usize);
+        resources::copy_from_guest(&mut buf[..sbytes as usize], s);
+        if !resources::copy_to_guest(&buf, d) {
+            return false;
+        }
+        for inst in 0..1 + cs_inst() as usize {
+            cp_view(inst).lock().cp_writes.push((d, bytes));
+            CP_WRITES_QUEUED[inst].store(true, std::sync::atomic::Ordering::Release);
+        }
+        self.drain_cp_writes();
+        self.cx.last_elide = "copy in guest memory (CPU)";
+        CPU_COPIES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        true
+    }
+
+    /// Whether a cached image's guest range overlaps [base, base+size).
+    fn image_overlaps(&mut self, base: u64, size: u64) -> bool {
+        let m = mem!(self);
+        let near = m.img_bases.range(base.saturating_sub(m.img_max_bytes.min(IMG_NEAR_BYTES))..base + size);
+        let far = m.img_bases_large.range(base.saturating_sub(m.img_max_bytes)..base + size);
+        near.chain(far).flat_map(|(_, ks)| ks.iter()).any(|(k, bound)| k.base + bound > base)
     }
 
     fn elide_copy(&mut self, sv: &desc::Vsharp, dv: &desc::Vsharp, bytes: u64) -> Result<bool, String> {
         let ext = crate::tune::get(crate::tune::ELIDE_EXT);
-        let skey = self.by_base.get(&sv.base).and_then(|ks| {
+        let im = img!(self);
+        let skey = im.by_base.get(&sv.base).and_then(|ks| {
             ks.iter().copied().find(|k| {
-                let img = &self.images[k];
+                let img = &im.images[k];
                 img.gpu_written && !img.guest_newer && !k.ty3d && Self::image_guest_layout(k, img).is_some_and(|g| g.3 == bytes)
             })
         });
@@ -3048,22 +6304,22 @@ impl Renderer {
         if let Some(skey) = skey.filter(|_| !self.pending_write_overlaps(sv.base, bytes) && !writeback_in_flight(sv.base, bytes)) {
             let dkey = ImageKey { base: dv.base, ..skey };
             self.init_image(dkey)?;
-            let tile = self.images[&skey].tile_index;
-            self.images.get_mut(&dkey).unwrap().tile_index = tile;
+            let tile = img!(self).images[&skey].tile_index;
+            img!(self).images.get_mut(&dkey).unwrap().tile_index = tile;
             self.begin();
             self.end_rendering();
-            if self.barrier_needed {
-                global_barrier(self.cmd);
-                self.barrier_needed = false;
+            if self.cx.barrier_needed {
+                full_barrier!(self);
+                self.cx.barrier_needed = false;
             }
             let aspect = if skey.depth { vk::ImageAspectFlags::DEPTH } else { vk::ImageAspectFlags::COLOR };
             let sub = vk::ImageSubresourceLayers { aspect_mask: aspect, mip_level: 0, base_array_layer: 0, layer_count: skey.layers.max(1) };
             let region = vk::ImageCopy { src_subresource: sub, src_offset: vk::Offset3D::default(), dst_subresource: sub, dst_offset: vk::Offset3D::default(), extent: vk::Extent3D { width: skey.width, height: skey.height, depth: 1 } };
-            unsafe { ctx().device.cmd_copy_image(self.cmd, self.images[&skey].image, vk::ImageLayout::GENERAL, self.images[&dkey].image, vk::ImageLayout::GENERAL, &[region]) };
-            self.barrier_needed = true;
+            unsafe { REC.cmd_copy_image(self.cx.cmd, img!(self).images[&skey].image, vk::ImageLayout::GENERAL, img!(self).images[&dkey].image, vk::ImageLayout::GENERAL, &[region]) };
+            unordered!(self);
             self.note_image_written(dkey);
             self.mark(|| "surface copy (image)".into());
-            self.last_elide = "surface copy (image)";
+            self.cx.last_elide = "surface copy (image)";
             return Ok(true);
         }
         // In guest memory: the source must hold what the kernel would
@@ -3074,11 +6330,11 @@ impl Renderer {
         }
         // (Write-backs from the VRAM mirror leave it current.)
         let mirrored = ctx().ext_host.is_none();
-        if (self.wb_maybe(sv.base, bytes) || self.wb_maybe(dv.base, bytes)) && self.writebacks.iter().any(|w| !(mirrored && w.mirror) && ((w.base < sv.base + bytes && sv.base < w.base + w.size) || (w.base < dv.base + bytes && dv.base < w.base + w.size))) {
+        if self.cx.writebacks.iter().any(|w| !(mirrored && w.mirror) && ((w.base < sv.base + bytes && sv.base < w.base + w.size) || (w.base < dv.base + bytes && dv.base < w.base + w.size))) {
             return Ok(false);
         }
         self.writeback_images(sv.base, bytes);
-        if self.wb_maybe(sv.base, bytes) && self.writebacks.iter().any(|w| !(mirrored && w.mirror) && w.base < sv.base + bytes && sv.base < w.base + w.size) {
+        if self.cx.writebacks.iter().any(|w| !(mirrored && w.mirror) && w.base < sv.base + bytes && sv.base < w.base + w.size) {
             return Ok(false);
         }
         if cpu_writeback_in_flight(sv.base, bytes) {
@@ -3089,15 +6345,15 @@ impl Renderer {
         let Some((db, doff)) = self.inplace_dest(dv.base, bytes)? else { return Ok(false) };
         self.begin();
         self.end_rendering();
-        global_barrier(self.cmd);
-        unsafe { ctx().device.cmd_copy_buffer(self.cmd, sb, db, &[vk::BufferCopy { src_offset: so, dst_offset: doff, size: bytes }]) };
-        self.barrier_needed = true;
+        full_barrier!(self);
+        unsafe { REC.cmd_copy_buffer(self.cx.cmd, sb, db, &[vk::BufferCopy { src_offset: so, dst_offset: doff, size: bytes }]) };
+        unordered!(self);
         if !mirrored {
-            self.zc_reads.insert(sv.base, sv.base + bytes);
+            self.zc_read(sv.base, sv.base + bytes);
             self.note_inplace_gpu_write(dv.base, bytes);
         }
         self.mark(|| "buffer copy (in place)".into());
-        self.last_elide = if skey.is_some() { "buffer copy (in place; source image skipped: pending writes or write-back)" } else { "buffer copy (in place)" };
+        self.cx.last_elide = if skey.is_some() { "buffer copy (in place; source image skipped: pending writes or write-back)" } else { "buffer copy (in place)" };
         Ok(true)
     }
 
@@ -3106,30 +6362,29 @@ impl Renderer {
     /// kernel: a clear of the render target there, or in place.
     fn elide_fill(&mut self, dv: &desc::Vsharp, bytes: u64, elem: Vec<u8>, float: bool, what: &str) -> Result<bool, String> {
         let ext = crate::tune::get(crate::tune::ELIDE_EXT);
-        // A fill of a depth target's whole stencil plane (the title clears
-        // stencil with a fill kernel each frame): the image's stencil aspect
-        // is cleared to that byte as well (guest memory is filled below).
-        // Stale stencil values kept marking pixels as geometry for the
-        // deferred lighting passes.
-        if let Some(&dk) = self.stencil_of.get(&dv.base) {
-            let plane = dk.width as u64 * dk.height as u64;
-            if dk.format == vk::Format::D32_SFLOAT_S8_UINT && bytes >= plane && self.images.contains_key(&dk) && !elem.is_empty() && elem.iter().all(|&b| b == elem[0]) {
-                self.begin();
-                self.end_rendering();
-                if self.barrier_needed {
-                    global_barrier(self.cmd);
-                    self.barrier_needed = false;
-                }
-                let range = vk::ImageSubresourceRange { aspect_mask: vk::ImageAspectFlags::STENCIL, base_mip_level: 0, level_count: 1, base_array_layer: 0, layer_count: dk.layers.max(1) };
-                let value = vk::ClearDepthStencilValue { depth: 0.0, stencil: elem[0] as u32 };
-                unsafe { ctx().device.cmd_clear_depth_stencil_image(self.cmd, self.images[&dk].image, vk::ImageLayout::GENERAL, &value, &[range]) };
-                self.barrier_needed = true;
-                *self.write_gen.entry(dk).or_default() += 1;
-                self.mark(|| "stencil plane fill (clear)".into());
-                static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-                if N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 4 {
-                    crate::info!("{what} of the stencil plane {:#x}+{bytes:#x} of depth {:#x}: stencil cleared to {:#x}", dv.base, dk.base, elem[0]);
-                }
+        // A fill of a depth target's whole stencil plane (SotC clears stencil
+        // with a fill kernel each frame): the image's stencil aspect is
+        // cleared to that byte as well (guest memory is filled below). Stale
+        // stencil values kept marking pixels as geometry for the deferred
+        // lighting passes (saturated blue in the forest).
+        let plane = img!(self).stencil_of.get(&dv.base).copied().filter(|dk| dk.format == vk::Format::D32_SFLOAT_S8_UINT && bytes >= dk.width as u64 * dk.height as u64 && img!(self).images.contains_key(dk));
+        if let Some(dk) = plane.filter(|_| !elem.is_empty() && elem.iter().all(|&b| b == elem[0])) {
+            self.begin();
+            self.end_rendering();
+            if self.cx.barrier_needed {
+                full_barrier!(self);
+                self.cx.barrier_needed = false;
+            }
+            let range = vk::ImageSubresourceRange { aspect_mask: vk::ImageAspectFlags::STENCIL, base_mip_level: 0, level_count: 1, base_array_layer: 0, layer_count: dk.layers.max(1) };
+            let value = vk::ClearDepthStencilValue { depth: 0.0, stencil: elem[0] as u32 };
+            unsafe { REC.cmd_clear_depth_stencil_image(self.cx.cmd, img!(self).images[&dk].image, vk::ImageLayout::GENERAL, &value, &[range]) };
+            unordered!(self);
+            *img!(self).write_gen.entry(dk).or_default() += 1;
+            *img!(self).stencil_only.entry(dk).or_default() += 1;
+            self.mark(|| "stencil plane fill (clear)".into());
+            static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            if N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 4 {
+                crate::info!("{what} of the stencil plane {:#x}+{bytes:#x} of depth {:#x}: stencil cleared to {:#x}", dv.base, dk.base, elem[0]);
             }
         }
         // Zero/float fills of a render target (or one array layer): clear.
@@ -3145,23 +6400,23 @@ impl Renderer {
         if let Some((key, layers, color)) = clear {
             if layers.1 < key.layers.max(1) {
                 // The other layers must be current in the image.
-                if self.images[&key].guest_newer {
+                if img!(self).images[&key].guest_newer {
                     self.refresh_from_guest(key, true)?;
                 }
                 self.sync_alias(key)?;
             }
             self.begin();
             self.end_rendering();
-            if self.barrier_needed {
-                global_barrier(self.cmd);
-                self.barrier_needed = false;
+            if self.cx.barrier_needed {
+                full_barrier!(self);
+                self.cx.barrier_needed = false;
             }
             let range = vk::ImageSubresourceRange { aspect_mask: vk::ImageAspectFlags::COLOR, base_mip_level: 0, level_count: key.levels.max(1), base_array_layer: layers.0, layer_count: layers.1 };
-            unsafe { ctx().device.cmd_clear_color_image(self.cmd, self.images[&key].image, vk::ImageLayout::GENERAL, &color, &[range]) };
-            self.barrier_needed = true;
+            unsafe { REC.cmd_clear_color_image(self.cx.cmd, img!(self).images[&key].image, vk::ImageLayout::GENERAL, &color, &[range]) };
+            unordered!(self);
             self.note_image_written(key);
             self.mark(|| "surface fill (clear)".into());
-            self.last_elide = "surface fill (clear)";
+            self.cx.last_elide = "surface fill (clear)";
             return Ok(true);
         }
         // In guest memory, when the element repeats a dword (fills of a
@@ -3181,7 +6436,7 @@ impl Renderer {
         // (Write-backs from the VRAM mirror leave it current: the fill
         // lands after them in the mirror and is written back last.)
         let mirrored = ctx().ext_host.is_none();
-        if self.wb_maybe(dv.base, bytes) && self.writebacks.iter().any(|wb| !(mirrored && wb.mirror) && wb.base < dv.base + bytes && dv.base < wb.base + wb.size) {
+        if self.cx.writebacks.iter().any(|wb| !(mirrored && wb.mirror) && wb.base < dv.base + bytes && dv.base < wb.base + wb.size) {
             declined("pending write-back");
             return Ok(false);
         }
@@ -3192,15 +6447,15 @@ impl Renderer {
         let pattern = u32::from_le_bytes(word[..4].try_into().unwrap());
         self.begin();
         self.end_rendering();
-        global_barrier(self.cmd);
-        unsafe { ctx().device.cmd_fill_buffer(self.cmd, zbuf, zoff, bytes, pattern) };
-        self.barrier_needed = true;
+        full_barrier!(self);
+        unsafe { REC.cmd_fill_buffer(self.cx.cmd, zbuf, zoff, bytes, pattern) };
+        unordered!(self);
         if !mirrored {
             self.note_inplace_gpu_write(dv.base, bytes);
         }
         self.note_meta_fill(dv.base, bytes, pattern);
         self.mark(|| "buffer fill (in place)".into());
-        self.last_elide = "buffer fill (in place)";
+        self.cx.last_elide = "buffer fill (in place)";
         Ok(true)
     }
 
@@ -3220,15 +6475,18 @@ impl Renderer {
         if crate::tune::get(crate::tune::DMA_GPU) == 0 || bytes == 0 || bytes % 4 != 0 || src % 4 != 0 || dst % 4 != 0 || bytes > SURFACE_WRITE_MAX || (src < dst + bytes && dst < src + bytes) {
             return declined(0);
         }
+        if ctx().ext_host.is_none() {
+            return self.dma_via_mirror(src, dst, bytes);
+        }
         let Some((sbuf, soff)) = self.gpu_source(src, bytes) else {
             // (Nothing pending: the CP copies now without waiting.)
-            let pending = (self.wb_maybe(src, bytes) && self.writebacks.iter().any(|p| p.base < src + bytes && src < p.base + p.size)) || cpu_writeback_in_flight(src, bytes) || self.zc_overlaps(src, bytes) || writeback_in_flight(src, bytes);
+            let pending = self.cx.writebacks.iter().any(|p| p.base < src + bytes && src < p.base + p.size) || cpu_writeback_in_flight(src, bytes) || self.zc_overlaps(src, bytes) || writeback_in_flight(src, bytes);
             return declined(if pending { 1 } else { 5 });
         };
         // (In-place writes of the destination by submitted batches precede
         // the copy on the queue; declining for them made the CP drain the
         // GPU for ~1,000 four-byte counter copies per report in the Dream.)
-        if (self.wb_maybe(dst, bytes) && self.writebacks.iter().any(|w| w.base < dst + bytes && dst < w.base + w.size)) || cpu_writeback_in_flight(dst, bytes) {
+        if self.cx.writebacks.iter().any(|w| w.base < dst + bytes && dst < w.base + w.size) || cpu_writeback_in_flight(dst, bytes) {
             return declined(2);
         }
         let Some((zbuf, zoff, range)) = self.zc_binding(dst, bytes) else { return declined(4) };
@@ -3237,14 +6495,55 @@ impl Renderer {
         }
         self.begin();
         self.end_rendering();
-        global_barrier(self.cmd);
-        unsafe { ctx().device.cmd_copy_buffer(self.cmd, sbuf, zbuf, &[vk::BufferCopy { src_offset: soff, dst_offset: zoff, size: bytes }]) };
-        if sbuf != self.dring.buffer {
-            self.zc_reads.insert(src, src + bytes);
+        full_barrier!(self);
+        unsafe { REC.cmd_copy_buffer(self.cx.cmd, sbuf, zbuf, &[vk::BufferCopy { src_offset: soff, dst_offset: zoff, size: bytes }]) };
+        if sbuf != self.cx.dring.buffer {
+            self.zc_read(src, src + bytes);
         }
-        self.barrier_needed = true;
+        unordered!(self);
         self.note_inplace_gpu_write(dst, bytes);
         self.mark(|| "DMA_DATA copy (GPU)".into());
+        true
+    }
+
+    /// `dma_on_gpu` without the import (the default): the source is read
+    /// through its VRAM mirror, which binding brings up to date on the GPU
+    /// (this batch's and in-flight writes forwarded, see `vcache_fill`), and
+    /// the copy lands in the destination's mirror, written back to guest
+    /// memory at the end of the batch like a shader's mirror-resident write
+    /// -- in completion order, after earlier batches' CPU-performed writes.
+    /// False (the CP copies) when nothing is pending on the source or a
+    /// range has no mirror window.
+    fn dma_via_mirror(&mut self, src: u64, dst: u64, bytes: u64) -> bool {
+        let declined = |why: usize| {
+            DMA_DECLINED[why].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            false
+        };
+        let pending = self.cx.writebacks.iter().any(|p| p.base < src + bytes && src < p.base + p.size) || cpu_writeback_in_flight(src, bytes) || writeback_in_flight(src, bytes);
+        if !pending {
+            return declined(5);
+        }
+        self.cx.vc_why = "DMA source";
+        let Some((sbuf, soff)) = self.vcache_bind_ex(src, bytes, false, true) else { return declined(1) };
+        self.cx.vc_why = "DMA destination";
+        let Some((dbuf, doff)) = self.vcache_bind_ex(dst, bytes, true, true) else { return declined(4) };
+        // (Write-back first: when the ring cannot take it, the CP copies.)
+        if self.mirror_write_back_full(dst, bytes, dbuf, doff).is_err() {
+            return declined(4);
+        }
+        self.begin();
+        self.end_rendering();
+        full_barrier!(self);
+        unsafe { REC.cmd_copy_buffer(self.cx.cmd, sbuf, dbuf, &[vk::BufferCopy { src_offset: soff, dst_offset: doff, size: bytes }]) };
+        unordered!(self);
+        mem!(self).writes.note_gpu_write(dst, bytes);
+        self.note_mirror_write(dbuf, dst, bytes);
+        if bytes <= SURFACE_WRITE_MAX {
+            self.note_surface_writes(dst, bytes);
+        }
+        mem!(self).epoch += 1;
+        self.dma_mirror += 1;
+        self.mark(|| "DMA_DATA copy (GPU, mirror)".into());
         true
     }
 
@@ -3257,7 +6556,7 @@ impl Renderer {
     /// or when CPU-performed writes (write-backs, end-of-pipe writes) in
     /// flight would land after the copy.
     fn gpu_source(&mut self, src: u64, bytes: u64) -> Option<(vk::Buffer, u64)> {
-        match self.writebacks.iter().rev().find(|p| p.base < src + bytes && src < p.base + p.size) {
+        match self.cx.writebacks.iter().rev().find(|p| p.base < src + bytes && src < p.base + p.size) {
             Some(p) if p.base <= src && src + bytes <= p.base + p.size => Some((p.dev_buf, p.dev_off + (src - p.base))),
             Some(_) => None,
             None => {
@@ -3281,12 +6580,12 @@ impl Renderer {
         let Some((sbuf, soff)) = self.gpu_source(src, n) else { return false };
         self.begin();
         self.end_rendering();
-        global_barrier(self.cmd);
-        unsafe { ctx().device.cmd_copy_buffer(self.cmd, sbuf, self.gds, &[vk::BufferCopy { src_offset: soff, dst_offset: o, size: n }]) };
-        if sbuf != self.dring.buffer {
-            self.zc_reads.insert(src, src + n);
+        full_barrier!(self);
+        unsafe { REC.cmd_copy_buffer(self.cx.cmd, sbuf, self.gds, &[vk::BufferCopy { src_offset: soff, dst_offset: o, size: n }]) };
+        if sbuf != self.cx.dring.buffer {
+            self.zc_read(src, src + n);
         }
-        self.barrier_needed = true;
+        unordered!(self);
         self.mark(|| "GDS load (GPU source)".into());
         true
     }
@@ -3296,24 +6595,128 @@ impl Renderer {
     /// batch end, write tracking, readers' synchronization, images and
     /// metadata it overwrites.
     fn note_inplace_gpu_write(&mut self, base: u64, len: u64) {
-        self.zc_writes.push((base, len));
-        self.writes.note_gpu_write(base, len);
+        self.push_zc_write(base, len);
+        mem!(self).writes.note_gpu_write(base, len);
         self.note_pending_gpu_write(base, len);
         if len <= SURFACE_WRITE_MAX {
-            self.note_meta_write(base, len);
-            self.note_buffer_write(base, len);
+            self.note_surface_writes(base, len);
         }
-        self.epoch += 1;
+        mem!(self).epoch += 1;
     }
 
     /// Records a shader write to a storage image (for `sync_alias`).
     fn note_storage_write(&mut self, key: ImageKey) {
         let tick = self.draws + self.dispatches + 1;
-        if let Some(img) = self.images.get_mut(&key) {
-            img.gpu_written = true;
+        let im = img!(self);
+        if let Some(img) = im.images.get_mut(&key) {
+            set_gpu_written!(im, img, key.base);
             img.last_write = tick;
         }
-        *self.write_gen.entry(key).or_default() += 1;
+        *img!(self).write_gen.entry(key).or_default() += 1;
+    }
+
+    /// A shader stores to a small linear 2D image (one level): titles copy
+    /// GPU results they read on the CPU into such surfaces, and the CPU sees
+    /// guest memory only, never our images. another port reads its auto exposure's
+    /// 16x16 luminance (R32F) every frame from one; read as zeros, its
+    /// exposure and bloom ran at their maximum, bright areas washed out. (In
+    /// some areas it also reads a pair of 128x128 R32F grids.) The image is
+    /// written back to its guest surface after the command
+    /// (`readback_images`), where the PS4 GPU's stores would have landed.
+    fn note_readback(&mut self, key: ImageKey, t: &Tsharp) {
+        let max_kib = crate::tune::get(crate::tune::READBACK_KIB);
+        if max_kib <= 0 || !matches!(t.tiling_index, 8 | 31) || key.ty3d || key.depth || key.levels > 1 || (key.width, key.height) != (t.width, t.height) {
+            return;
+        }
+        let Some(img) = img!(self).images.get_mut(&key) else { return };
+        if img.tile_index.is_none() {
+            img.tile_index = Some(t.tiling_index);
+            img.pitch = t.pitch.max(t.width);
+        }
+        // (An image that stands for another layout of this memory too is
+        // left alone.)
+        if img.tile_index != Some(t.tiling_index) {
+            return;
+        }
+        let Some((_, _, _, total)) = Self::image_guest_layout(&key, img) else { return };
+        if total > max_kib as u64 * 1024 {
+            static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            if N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 8 {
+                crate::info!("linear storage image {:#x} {}x{} {:?} ({total} bytes) not written back for CPU reads: over readback_kib", key.base, key.width, key.height, key.format);
+            }
+            return;
+        }
+        // (Stale first: `mark_stale` takes the write-tracking baseline of an
+        // image that was not.)
+        self.mark_stale(key);
+        let frame = super::FRAMES.load(std::sync::atomic::Ordering::Relaxed);
+        let img = img!(self).images.get_mut(&key).unwrap();
+        img.guest_stale = true;
+        img.guest_newer = false;
+        img.last_write_frame = frame;
+        if !self.cx.readback.contains(&key) {
+            self.cx.readback.push(key);
+            // (Each image once, the first 16.)
+            static SEEN: parking_lot::Mutex<Vec<ImageKey>> = parking_lot::Mutex::new(Vec::new());
+            let mut seen = SEEN.lock();
+            if seen.len() < 16 && !seen.contains(&key) {
+                seen.push(key);
+                crate::info!("linear storage image {:#x} {}x{} {:?} pitch {} ({total} bytes): written back after its stores (CPU reads)", key.base, key.width, key.height, key.format, t.pitch);
+            }
+        }
+    }
+
+    /// Writes the images `note_readback` listed back to guest memory (after
+    /// the command that stored to them): surfaces without row padding like
+    /// a shader-written buffer (`readback_linear`), others as render targets
+    /// are (`write_back_image`).
+    fn readback_images(&mut self) {
+        for key in std::mem::take(&mut self.cx.readback) {
+            let Some(img) = img!(self).images.get(&key).filter(|i| i.guest_stale && !i.guest_newer) else { continue };
+            let tight = img.pitch <= key.width;
+            let Some((_, _, _, total)) = Self::image_guest_layout(&key, img) else { continue };
+            self.cx.attach_marked = false;
+            let gpu = (tight && self.readback_linear(key, total)) || self.write_back_image(key);
+            self.readbacks[gpu as usize] += 1;
+        }
+    }
+
+    /// A linear surface without row padding (`total` bytes) is the image's
+    /// texels in order: copied into the device ring, it lands in guest
+    /// memory at the batch end as a shader-written buffer does (host ring,
+    /// then the completion's copy), with no tiling pass, no VRAM mirror
+    /// window (which small ranges get only where one exists) and no wait.
+    /// Returns false when the rings have no room even after a submission.
+    fn readback_linear(&mut self, key: ImageKey, total: u64) -> bool {
+        let need = total + 4096;
+        if self.cx.dring.remaining() < need || self.cx.ring.remaining() < need {
+            self.flushes[2] += 1;
+            self.submit_batch(Vec::new());
+        }
+        if self.cx.dring.remaining() < need || self.cx.ring.remaining() < need {
+            return false;
+        }
+        let (Some(dev_off), Some(host_off)) = (self.cx.dring.alloc(total), self.cx.ring.alloc(total)) else { return false };
+        self.begin();
+        self.end_rendering();
+        full_barrier!(self);
+        let region = vk::BufferImageCopy {
+            buffer_offset: dev_off,
+            buffer_row_length: 0,
+            buffer_image_height: 0,
+            image_subresource: vk::ImageSubresourceLayers { aspect_mask: vk::ImageAspectFlags::COLOR, mip_level: 0, base_array_layer: 0, layer_count: key.layers.max(1) },
+            image_offset: vk::Offset3D::default(),
+            image_extent: vk::Extent3D { width: key.width, height: key.height, depth: 1 },
+        };
+        unsafe { REC.cmd_copy_image_to_buffer(self.cx.cmd, img!(self).images[&key].image, vk::ImageLayout::GENERAL, self.cx.dring.buffer, &[region]) };
+        unordered!(self);
+        self.push_writeback(PendingWrite { base: key.base, size: total, host_off, dev_off, dev_buf: self.cx.dring.buffer, mirror: false, bits: None });
+        mem!(self).writes.note_gpu_write(key.base, total);
+        self.note_pending_gpu_write(key.base, total);
+        img!(self).images.get_mut(&key).unwrap().guest_stale = false;
+        mem!(self).epoch += 1;
+        self.mark(|| "linear image write-back for CPU reads".into());
+        true
     }
 
     /// Stand-in for a T# that cannot be honored (invalid descriptor, address
@@ -3347,15 +6750,159 @@ impl Renderer {
             ty3d,
         };
         self.init_image(key)?;
-        let img = self.images.get_mut(&key).unwrap();
-        img.gpu_written = true; // never sourced from guest memory
+        let im = img!(self);
+        let img = im.images.get_mut(&key).unwrap();
+        set_gpu_written!(im, img, key.base); // never sourced from guest memory
         const IDENTITY_SEL: u16 = 4 | (5 << 3) | (6 << 6) | (7 << 9);
         img.view(format, IDENTITY_SEL, view_type, storage, 0, layers)
     }
 
     /// Image view for sampling/storing a T#.
-    fn texture(&mut self, t: &Tsharp, storage: bool) -> Result<vk::ImageView, String> {
+    /// `load_only`: the shader only loads texels by integer coordinates
+    /// (`Prepared::load_only`).
+    /// Whether `texture` would answer a sampled T# from the memo (`tune tex_memo`).
+    fn tex_memo_valid(&mut self, t: &Tsharp, load_only: bool) -> bool {
+        if crate::tune::get(crate::tune::TEX_MEMO) == 0 || crate::tune::get(crate::tune::TEX_CACHE) == 0 || trace_frame() {
+            return false;
+        }
+        self.tex_memo_sync();
+        let Some(&entry) = self.tex_memo.get(&(*t, load_only)) else { return false };
+        let ok = self.tex_memo_current(t, entry);
+        if ok {
+            self.memo_seen.push((t as *const Tsharp as usize, load_only, entry, *t));
+        }
+        ok
+    }
+
+    /// `tex_memo_valid` from the entry this command's upload estimate found
+    /// (`memo_seen`), its generations checked again; else the memo itself.
+    fn tex_memo_valid_seen(&mut self, t: &Tsharp, load_only: bool) -> bool {
+        let addr = t as *const Tsharp as usize;
+        if let Some(e) = self.memo_seen.iter().find(|s| s.0 == addr && s.1 == load_only && s.3 == *t).map(|s| s.2) {
+            self.tex_memo_sync();
+            if self.tex_memo_current(t, e) {
+                return true;
+            }
+        }
+        self.tex_memo_valid(t, load_only)
+    }
+
+    /// `tex_memo` holds entries of the current validation epoch only (`tex_memo
+    /// 2`: of the current CPU epoch).
+    fn tex_memo_sync(&mut self) {
+        let mode = crate::tune::get(crate::tune::TEX_MEMO);
+        let e = if mode == 2 { mem!(self).cpu_epoch } else { mem!(self).epoch };
+        if self.tex_memo_epoch != e || self.tex_memo_mode != mode {
+            self.tex_memo.clear();
+            self.tex_memo_epoch = e;
+            self.tex_memo_mode = mode;
+        }
+    }
+
+    /// Whether a memo entry still answers for `t`: the base's generation
+    /// unchanged (`tune memo_base 0`: the whole image set's too - the lookup
+    /// only consults images at its base, and every change there bumps the
+    /// base's), and the same validation epoch - with `tex_memo 2` instead (as
+    /// the guest-memory path's own shortcut) the image's CPU check counting
+    /// for this command and no GPU write registered over the texture since
+    /// the entry was made.
+    fn tex_memo_current(&mut self, t: &Tsharp, e: MemoEntry) -> bool {
+        let whole = crate::tune::get(crate::tune::MEMO_BASE) == 0;
+        let im = img!(self);
+        if (whole && e.n != im.newer_gen) || (e.seq != im.gen_seq && e.g != base_gen!(im, t.base)) {
+            return false;
+        }
+        if self.tex_memo_mode == 2 {
+            let required = self.cx.required_epoch;
+            let w = &mem!(self).writes;
+            return e.cpu != u64::MAX && e.cpu >= required && (e.stamp == w.stamp() || !w.gpu_written_since(t.base, e.bytes, e.stamp));
+        }
+        e.epoch == mem!(self).epoch
+    }
+
+    /// `texture_inner`, timed by path in stats mode (`TEX_PATH`).
+    fn texture(&mut self, t: &Tsharp, storage: bool, load_only: bool) -> Result<vk::ImageView, String> {
+        if !shader_stats() {
+            return self.texture_inner(t, storage, load_only);
+        }
+        let t0 = unsafe { core::arch::x86_64::_rdtsc() };
+        self.tex_path = 0;
+        use std::sync::atomic::Ordering::Relaxed;
+        let (hashed, waited, flushes, made) = (self.hashed_bytes, self.prof[0], self.flushes, self.image_reuse);
+        let (ww, ww_ns, rounds) = (crate::mem::HARVESTS.load(Relaxed), crate::mem::HARVEST_NS.load(Relaxed), super::writes::BULK_STATS[0].load(Relaxed));
+        let r = self.texture_inner(t, storage, load_only);
+        let dt = unsafe { core::arch::x86_64::_rdtsc() }.wrapping_sub(t0);
+        let p = &TEX_PATH[self.tex_path as usize];
+        p.0.fetch_add(dt, Relaxed);
+        p.1.fetch_add(1, Relaxed);
+        // (The first lookups over 100 us: what they looked up, and what they
+        // waited for, flushed, asked the OS and created meanwhile.)
+        let per_us = TSC_PER_US.load(Relaxed);
+        if per_us != 0 && dt > 100 * per_us {
+            TEX_SLOW.0.fetch_add(dt, Relaxed);
+            TEX_SLOW.1.fetch_add(1, Relaxed);
+            static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            if N.fetch_add(1, Relaxed) < 60 {
+                crate::info!(
+                    "slow texture lookup ({}, {} us, {} B hashed, waited {} us, flushes +{}, write-watch {} calls {} us, bulk rounds +{}, images new {} pooled {}): {:#x} {}x{}x{} fmt {}/{} pitch {} levels {}..{} layers {}..{} type {} tiling {}{}",
+                    TEX_PATH_NAMES[self.tex_path as usize],
+                    dt / per_us,
+                    self.hashed_bytes - hashed,
+                    (self.prof[0] - waited).as_micros(),
+                    self.flushes.iter().zip(flushes.iter()).map(|(a, b)| a - b).sum::<u64>(),
+                    crate::mem::HARVESTS.load(Relaxed) - ww,
+                    (crate::mem::HARVEST_NS.load(Relaxed) - ww_ns) / 1000,
+                    super::writes::BULK_STATS[0].load(Relaxed) - rounds,
+                    self.image_reuse.0 - made.0,
+                    self.image_reuse.1 - made.1,
+                    t.base,
+                    t.width,
+                    t.height,
+                    t.depth,
+                    t.dfmt,
+                    t.nfmt,
+                    t.pitch,
+                    t.base_level,
+                    t.last_level,
+                    t.base_array,
+                    t.last_array,
+                    t.ty,
+                    t.tiling_index,
+                    if storage { " (storage)" } else { "" }
+                );
+            }
+        }
+        r
+    }
+
+    fn texture_inner(&mut self, t: &Tsharp, storage: bool, load_only: bool) -> Result<vk::ImageView, String> {
+        if cs_inst() && self.inst == 1 {
+            // (Bases of images the compute renderer's open batch binds: R2.)
+            img!(self).open_bases[1].insert(t.base);
+        }
+        // (`tune tex_memo`: validated in this epoch by the guest-memory path,
+        // which a later lookup would take again with nothing to validate.)
+        let memo = !storage && crate::tune::get(crate::tune::TEX_MEMO) != 0 && crate::tune::get(crate::tune::TEX_CACHE) != 0 && !trace_frame();
+        if memo {
+            self.tex_memo_sync();
+            let addr = t as *const Tsharp as usize;
+            let seen = self.memo_seen.iter().find(|s| s.0 == addr && s.1 == load_only && s.3 == *t).map(|s| s.2);
+            let entry = match seen {
+                Some(e) => Some(e),
+                None => self.tex_memo.get(&(*t, load_only)).copied(),
+            };
+            if let Some(entry) = entry.filter(|&e| self.tex_memo_current(t, e)) {
+                if perf_on() {
+                    self.tex_memo_hits += 1;
+                    self.tex_path_hits.0 += 1;
+                    self.tex_path_hits.1 += 1;
+                }
+                self.tex_path = 1;
+                return Ok(entry.view);
+            }
+        }
         let Some(vfmt) = desc::vk_format(t.dfmt, t.nfmt) else {
+            self.tex_path = 2;
             return self.dummy_texture(t, storage, "unsupported format");
         };
         if !crate::mem::is_guest(t.base, 1) {
@@ -3363,6 +6910,7 @@ impl Renderer {
             if N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 12 {
                 crate::info!("texture outside guest memory: base {:#x} {}x{} dfmt {} nfmt {} type {}", t.base, t.width, t.height, t.dfmt, t.nfmt, t.ty);
             }
+            self.tex_path = 2;
             return self.dummy_texture(t, storage, "address outside guest memory");
         }
         let layers = t.layers().max(1);
@@ -3390,23 +6938,10 @@ impl Renderer {
         };
         let store_fmt = canonical(vfmt);
         let depth_layers = if ty3d { t.depth } else { total_layers };
-        // Render targets here whose memory the title reused (see
-        // `reused_target`).
-        if !storage {
-            let old: smallvec::SmallVec<[ImageKey; 4]> = self.by_base.get(&t.base).map(|ks| ks.iter().copied().filter(|k| self.images[k].gpu_written).collect()).unwrap_or_default();
-            for k in old {
-                self.reused_target(k);
-            }
-        }
-        // Render targets here whose guest memory was since written by buffer
-        // stores: reload them before sampling (directly or via shadows).
-        for k in self.stale_at(t.base) {
-            self.refresh_from_guest(k, false)?;
-        }
         let key = ImageKey { base: t.base, width: t.width, height: t.height, layers: depth_layers, levels, format: store_fmt, depth: false, ty3d };
         if !trace_frame() && alias_log(t.base) {
-            let here: Vec<String> =
-                self.by_base.get(&t.base).map(|ks| ks.iter().map(|k| format!("{}x{} {:?} gw {} lw {}", k.width, k.height, k.format, self.images[k].gpu_written, self.images[k].last_write)).collect()).unwrap_or_default();
+            let im = img!(self);
+            let here: Vec<String> = im.by_base.get(&t.base).map(|ks| ks.iter().map(|k| format!("{}x{} {:?} gw {} lw {}", k.width, k.height, k.format, im.images[k].gpu_written, im.images[k].last_write)).collect()).unwrap_or_default();
             crate::info!(
                 "texture {:#x} {}x{}{} at tick {} for {:#x} [{}]: images here [{}]",
                 t.base,
@@ -3414,75 +6949,144 @@ impl Renderer {
                 t.height,
                 if storage { " (storage)" } else { "" },
                 self.draws + self.dispatches + 1,
-                self.cur_shader,
+                self.cx.cur_shader,
                 crate::log::thread_name(),
                 here.join(", ")
             );
         }
-        // GPU-written image with the same size at this address?
-        if let Some(k) = self.find_compatible(key) {
-            if self.images[&k].gpu_written || storage {
-                let k = self.grow_levels(k, view_level, levels)?;
-                self.sync_alias(k)?;
-                if storage {
-                    self.note_storage_write(k);
-                }
-                let img = self.images.get_mut(&k).unwrap();
-                let v = img.view_levels(if storage { canonical(vfmt) } else { vfmt }, t.dst_sel, view_type, storage, view_base, layers, view_level, view_levels)?;
-                return Ok(v);
-            }
+        // (`tune tex_cache`: this descriptor took the guest-memory path
+        // before and no image at its base became GPU-written since.)
+        let caching = !storage && crate::tune::get(crate::tune::TEX_CACHE) != 0 && !trace_frame();
+        let hit = caching && {
+            let g = base_gen!(img!(self), t.base);
+            img!(self).tex_paths.get(&(*t, load_only)) == Some(&g)
+        };
+        if perf_on() && caching {
+            self.tex_path_hits.0 += hit as u64;
+            self.tex_path_hits.1 += 1;
         }
-        // A depth render target at this address (sampled after a decompress):
-        // copy its depth values into a color image of the sampled format.
-        if matches!(vfmt, vk::Format::R32_SFLOAT | vk::Format::R16_UNORM) && !storage {
-            // (The most recently rendered one: a depth array may have
-            // smaller predecessors at its address.)
-            if let Some(src) = self.by_base.get(&t.base).and_then(|ks| {
+        if !hit {
+            // Render targets here whose memory the title reused (see
+            // `reused_target`), and those whose guest memory was since written by
+            // buffer stores: reloaded before sampling (directly or via shadows).
+            // (One walk over the images at the base for both.)
+            let tw = if shader_stats() { unsafe { core::arch::x86_64::_rdtsc() } } else { 0 };
+            let (mut old, mut newer) = (smallvec::SmallVec::<[ImageKey; 4]>::new(), smallvec::SmallVec::<[ImageKey; 4]>::new());
+            let im = img!(self);
+            if let Some(ks) = im.by_base.get(&t.base) {
+                for k in ks {
+                    let img = &im.images[k];
+                    if img.gpu_written && !storage {
+                        old.push(*k);
+                    }
+                    if img.guest_newer {
+                        newer.push(*k);
+                    }
+                }
+            }
+            for k in old {
+                // (A reused target stops being GPU-written: not refreshed below.)
+                if self.reused_target(k) {
+                    newer.retain(|n| *n != k);
+                }
+            }
+            // (Only those a lookup can pick, as `stale_at`: a superseded
+            // variant keeps its flag until one is bound again.)
+            if crate::tune::get(crate::tune::RELOAD_ALL) == 0 {
+                newer.retain(|k| self.find_compatible(*k) == Some(*k));
+            }
+            for k in newer {
+                self.refresh_from_guest(k, false)?;
+            }
+            if tw != 0 {
+                let p = &TEX_PATH[8];
+                p.0.fetch_add(unsafe { core::arch::x86_64::_rdtsc() }.wrapping_sub(tw), std::sync::atomic::Ordering::Relaxed);
+                p.1.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            // GPU-written image with the same size at this address?
+            if let Some(k) = self.find_compatible(key) {
+                if img!(self).images[&k].gpu_written || storage {
+                    let k = self.grow_levels(k, view_level, levels)?;
+                    self.sync_alias(k)?;
+                    if storage {
+                        self.note_storage_write(k);
+                        self.note_readback(k, t);
+                    }
+                    let img = img!(self).images.get_mut(&k).unwrap();
+                    let v = img.view_levels(if storage { canonical(vfmt) } else { vfmt }, t.dst_sel, view_type, storage, view_base, layers, view_level, view_levels)?;
+                    self.tex_path = if storage { 4 } else { 3 };
+                    return Ok(v);
+                }
+            }
+            // A depth render target at this address (sampled after a decompress):
+            // copy its depth values into a color image of the sampled format.
+            if matches!(vfmt, vk::Format::R32_SFLOAT | vk::Format::R16_UNORM) && !storage {
+                let im = img!(self);
+                // (The most recently rendered one: a depth array may have
+                // smaller predecessors at its address.)
+                if let Some(src) = im.by_base.get(&t.base).and_then(|ks| {
+                    ks.iter()
+                        .copied()
+                        .filter(|k| k.depth && im.images[k].gpu_written && (k.format == vk::Format::D16_UNORM) == (vfmt == vk::Format::R16_UNORM))
+                        .max_by_key(|k| (im.images[k].last_write, k.layers))
+                }) {
+                    self.tex_path = 5;
+                    return self.depth_shadow_view(src, t, vfmt, view_type, load_only, false);
+                }
+            }
+            // The stencil plane of a depth target (8-bit texture at its
+            // stencil address): its stencil values.
+            if matches!(vfmt, vk::Format::R8_UINT | vk::Format::R8_UNORM) && !storage {
+                let im = img!(self);
+                if let Some(&src) = im.stencil_of.get(&t.base).filter(|k| k.format == vk::Format::D32_SFLOAT_S8_UINT && im.images.get(k).is_some_and(|i| i.gpu_written)) {
+                    self.tex_path = 5;
+                    return self.depth_shadow_view(src, t, vfmt, view_type, load_only, true);
+                }
+            }
+            // A render target at this address with padded dimensions: copy into a
+            // shadow image (from the most recently rendered one if several exist).
+            let im = img!(self);
+            if let Some(src) = im.by_base.get(&t.base).and_then(|ks| {
                 ks.iter()
                     .copied()
-                    .filter(|k| k.depth && self.images[k].gpu_written && (k.format == vk::Format::D16_UNORM) == (vfmt == vk::Format::R16_UNORM))
-                    .max_by_key(|k| (self.images[k].last_write, k.layers))
+                    .filter(|k| im.images[k].gpu_written && k.width >= t.width && k.height >= t.height && same_surface(k.width, k.height, t.width, t.height) && format_class(k.format) == format_class(store_fmt) && !k.depth)
+                    .max_by_key(|k| im.images[k].last_write)
             }) {
-                return self.depth_shadow_view(src, t, vfmt, view_type, false);
+                if trace_frame() {
+                    crate::info!("FRAME texture {:#x} {}x{} {:?}: shadow of {}x{} {:?} (last write {})", t.base, t.width, t.height, vfmt, src.width, src.height, src.format, img!(self).images[&src].last_write);
+                }
+                self.tex_path = 6;
+                return self.shadow_view(src, t, vfmt, store_fmt, view_type, load_only);
             }
-        }
-        // The stencil plane of a depth target (8-bit texture at its stencil
-        // address): its stencil values.
-        if matches!(vfmt, vk::Format::R8_UINT | vk::Format::R8_UNORM) && !storage {
-            if let Some(&src) = self.stencil_of.get(&t.base).filter(|k| k.format == vk::Format::D32_SFLOAT_S8_UINT && self.images.get(k).is_some_and(|i| i.gpu_written)) {
-                return self.depth_shadow_view(src, t, vfmt, view_type, true);
-            }
-        }
-        // A render target at this address with padded dimensions: copy into a
-        // shadow image (from the most recently rendered one if several exist).
-        if let Some(src) = self.by_base.get(&t.base).and_then(|ks| {
-            ks.iter()
-                .copied()
-                .filter(|k| self.images[k].gpu_written && k.width >= t.width && k.height >= t.height && same_surface(k.width, k.height, t.width, t.height) && format_class(k.format) == format_class(store_fmt) && !k.depth)
-                .max_by_key(|k| self.images[k].last_write)
-        }) {
             if trace_frame() {
-                crate::info!("FRAME texture {:#x} {}x{} {:?}: shadow of {}x{} {:?} (last write {})", t.base, t.width, t.height, vfmt, src.width, src.height, src.format, self.images[&src].last_write);
+                let im = img!(self);
+                let others: Vec<String> = im.by_base.get(&t.base).map(|ks| ks.iter().map(|k| format!("{}x{} {:?} gw {}", k.width, k.height, k.format, im.images[k].gpu_written)).collect()).unwrap_or_default();
+                crate::info!("FRAME texture {:#x} {}x{} {:?}: guest memory (images here: [{}])", t.base, t.width, t.height, vfmt, others.join(", "));
             }
-            return self.shadow_view(src, t, vfmt, store_fmt, view_type);
-        }
-        if trace_frame() {
-            let others: Vec<String> = self.by_base.get(&t.base).map(|ks| ks.iter().map(|k| format!("{}x{} {:?} gw {}", k.width, k.height, k.format, self.images[k].gpu_written)).collect()).unwrap_or_default();
-            crate::info!("FRAME texture {:#x} {}x{} {:?}: guest memory (images here: [{}])", t.base, t.width, t.height, vfmt, others.join(", "));
+            if caching {
+                // (A fresh table once large: one cleared in place keeps its
+                // size, and lookups spread over all of it.)
+                if img!(self).tex_paths.len() >= TEX_PATHS_MAX {
+                    img!(self).tex_paths = FastMap::default();
+                }
+                let g = base_gen!(img!(self), t.base);
+                img!(self).tex_paths.insert((*t, load_only), g);
+            }
         }
         self.init_image(key)?;
-        let batch = self.epoch;
+        self.tex_path = 7;
+        let batch = mem!(self).epoch;
         let mut needs_upload = {
-            let img = &self.images[&key];
+            let img = &img!(self).images[&key];
             !img.gpu_written && img.upload_batch != batch
         };
         // Within one CPU epoch only GPU writes (tracked as ranges) can have
         // changed the texture: no write-watch query needed.
         if needs_upload {
             let bytes = resources::texture_bytes(t, depth_layers.max(1));
-            let img = &self.images[&key];
-            if img.cpu_checked != u64::MAX && img.cpu_checked >= self.required_epoch && img.validated.is_some_and(|v| !self.writes.gpu_written_since(t.base, bytes, v)) {
-                self.images.get_mut(&key).unwrap().upload_batch = batch;
+            let img = &img!(self).images[&key];
+            if img.cpu_checked != u64::MAX && img.cpu_checked >= self.cx.required_epoch && img.validated.is_some_and(|v| !mem!(self).writes.gpu_written_since(t.base, bytes, v)) {
+                img!(self).images.get_mut(&key).unwrap().upload_batch = batch;
                 needs_upload = false;
             }
         }
@@ -3493,8 +7097,8 @@ impl Renderer {
             let t0 = std::time::Instant::now();
             // Hash only when the OS saw pages of the texture written (or the
             // GPU wrote there) since the last validation.
-            let since = self.images[&key].validated;
-            let (written, stamp) = self.writes.changed_since(t.base, bytes, since.unwrap_or(0));
+            let since = img!(self).images[&key].validated;
+            let (written, stamp) = mem!(self).writes.changed_since(t.base, bytes, since.unwrap_or(0));
             let mut changed = false;
             let mut h = 0;
             // SOTC_WRITE_WATCH_VERIFY=1: hash anyway and report changes the
@@ -3510,29 +7114,44 @@ impl Renderer {
             } else if written || since.is_none() || verify {
                 h = resources::hash_guest(t.base, bytes);
                 self.hashed_bytes += bytes;
-                changed = since.is_none() || self.images[&key].uploaded_hash != h;
+                changed = since.is_none() || img!(self).images[&key].uploaded_hash != h;
                 if changed && !written && since.is_some() {
                     self.report(format!("write tracking missed a change of texture {:#x} ({}x{}, {} bytes)", t.base, t.width, t.height, bytes));
                 }
                 let edges = page_edges(t.base, bytes);
-                self.images.get_mut(&key).unwrap().edges = edges;
+                img!(self).images.get_mut(&key).unwrap().edges = edges;
             }
             self.prof[3] += t0.elapsed();
-            self.images.get_mut(&key).unwrap().upload_batch = batch;
+            img!(self).images.get_mut(&key).unwrap().upload_batch = batch;
             if changed {
                 self.upload_texture(key, t, depth_layers.max(1))?;
-                self.images.get_mut(&key).unwrap().uploaded_hash = h;
+                img!(self).images.get_mut(&key).unwrap().uploaded_hash = h;
             }
-            let img = self.images.get_mut(&key).unwrap();
+            let img = img!(self).images.get_mut(&key).unwrap();
             img.validated = Some(stamp);
-            img.cpu_checked = self.cpu_epoch;
+            img.cpu_checked = mem!(self).cpu_epoch;
         }
         if storage {
             self.sync_alias(key)?;
             self.note_storage_write(key);
+            self.note_readback(key, t);
         }
-        let img = self.images.get_mut(&key).unwrap();
-        img.view_levels(if storage { canonical(vfmt) } else { vfmt }, t.dst_sel, view_type, storage, view_base, layers, view_level, view_levels)
+        let img = img!(self).images.get_mut(&key).unwrap();
+        let view = img.view_levels(if storage { canonical(vfmt) } else { vfmt }, t.dst_sel, view_type, storage, view_base, layers, view_level, view_levels)?;
+        // (Only for an image validated in this epoch - by this lookup or an
+        // earlier one - when nothing moved the epoch during the lookup.)
+        if memo && mem!(self).epoch == batch && img!(self).images.get(&key).is_some_and(|i| !i.gpu_written && i.upload_batch == batch) {
+            self.tex_memo_sync();
+            if self.tex_memo.len() > 1 << 14 {
+                self.tex_memo.clear();
+            }
+            let (g, n) = (base_gen!(img!(self), t.base), img!(self).newer_gen);
+            let cpu = img!(self).images.get(&key).map_or(u64::MAX, |i| i.cpu_checked);
+            let (stamp, bytes) = (mem!(self).writes.stamp(), resources::texture_bytes(t, depth_layers.max(1)));
+            let seq = img!(self).gen_seq;
+            self.tex_memo.insert((*t, load_only), MemoEntry { epoch: batch, g, seq, n, view, cpu, stamp, bytes });
+        }
+        Ok(view)
     }
 
     /// A GPU-written image about to be sampled at a texture's address that
@@ -3545,18 +7164,19 @@ impl Renderer {
     /// count (data sharing its first or last page may change).
     fn reused_target(&mut self, k: ImageKey) -> bool {
         let frame = super::FRAMES.load(std::sync::atomic::Ordering::Relaxed);
-        let Some(img) = self.images.get(&k) else { return false };
+        let Some(img) = img!(self).images.get(&k) else { return false };
         if !img.gpu_written || img.stale_stamp == 0 || img.last_write_frame + 2 >= frame || img.reuse_checked == frame || k.ty3d {
             return false;
         }
         let Some((_, _, _, total)) = Self::image_guest_layout(&k, img) else { return false };
         let since = img.stale_stamp;
-        self.images.get_mut(&k).unwrap().reuse_checked = frame;
+        img!(self).images.get_mut(&k).unwrap().reuse_checked = frame;
         let (lo, hi) = ((k.base + 0xFFF) & !0xFFF, (k.base + total) & !0xFFF);
-        if lo >= hi || !self.writes.cpu_written_since(lo, hi - lo, since).0 {
+        if lo >= hi || !mem!(self).writes.cpu_written_since(lo, hi - lo, since).0 {
             return false;
         }
-        let img = self.images.get_mut(&k).unwrap();
+        let im = img!(self);
+        let img = im.images.get_mut(&k).unwrap();
         static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         if N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 32 {
             crate::info!(
@@ -3569,6 +7189,7 @@ impl Renderer {
             );
         }
         img.gpu_written = false;
+        bump_base!(im, k.base);
         img.guest_stale = false;
         img.guest_newer = false;
         img.validated = None;
@@ -3581,22 +7202,26 @@ impl Renderer {
     /// Whether the only pages of [base, base+bytes) written after stamp `since`
     /// are the range's partially covered first/last page and the range's
     /// bytes there equal those saved at the last hash (`page_edges`).
-    fn edges_unchanged(&self, key: ImageKey, base: u64, bytes: u64, since: u64) -> bool {
-        let Some(saved) = self.images.get(&key).and_then(|i| i.edges.as_deref()) else { return false };
+    fn edges_unchanged(&mut self, key: ImageKey, base: u64, bytes: u64, since: u64) -> bool {
+        if img!(self).images.get(&key).and_then(|i| i.edges.as_deref()).is_none() || !self.edge_pages_only(base, bytes, since) {
+            return false;
+        }
+        let cur = page_edges(base, bytes).unwrap_or_default();
+        img!(self).images.get(&key).and_then(|i| i.edges.as_deref()).is_some_and(|saved| *cur == *saved)
+    }
+
+    /// Whether the only pages of [base, base+bytes) written after stamp
+    /// `since` are its partly covered first/last page.
+    fn edge_pages_only(&mut self, base: u64, bytes: u64, since: u64) -> bool {
         let end = base + bytes;
         let (head_page, tail_page) = (base & !0xFFF, (end - 1) & !0xFFF);
         let head_partial = base & 0xFFF != 0;
         let tail_partial = end & 0xFFF != 0;
-        for (a, b) in self.writes.dirty_runs(base, end, since) {
+        mem!(self).writes.dirty_runs(base, end, since).iter().all(|&(a, b)| {
             // (A run may span many pages: all of it must lie in one edge page.)
             let (first, last) = (a & !0xFFF, (b - 1) & !0xFFF);
-            let ok = first == last && ((head_partial && first == head_page) || (tail_partial && first == tail_page));
-            if !ok {
-                return false;
-            }
-        }
-        let cur = page_edges(base, bytes).unwrap_or_default();
-        *cur == *saved
+            first == last && ((head_partial && first == head_page) || (tail_partial && first == tail_page))
+        })
     }
 
     /// Texture validation and upload on the GPU for surfaces the remap kernel
@@ -3606,6 +7231,9 @@ impl Renderer {
     /// GPU work that wrote it. Returns false to use the CPU path.
     fn gpu_texture_validate(&mut self, key: ImageKey, t: &Tsharp, batch: u64) -> Result<bool, String> {
         let (bpp, block) = resources::element_bits(t.dfmt);
+        if key.ty3d && t.tiling_index == 19 && key.levels <= 1 && block == 1 {
+            return self.gpu_volume_validate(key, t, batch, bpp);
+        }
         if key.levels > 1 || block != 1 {
             return self.gpu_texture_levels(key, t, batch);
         }
@@ -3617,18 +7245,18 @@ impl Renderer {
         }
         let layers = key.layers.max(1);
         let bytes = resources::texture_bytes(t, layers);
-        let img = self.images.get_mut(&key).unwrap();
+        let img = img!(self).images.get_mut(&key).unwrap();
         img.tile_index = Some(t.tiling_index);
         img.pitch = t.pitch.max(t.width);
-        if Self::image_guest_layout(&key, &self.images[&key]).map(|g| g.3) != Some(bytes) {
+        if Self::image_guest_layout(&key, &img!(self).images[&key]).map(|g| g.3) != Some(bytes) {
             self.report(format!("texture {:#x} {}x{}: GPU detiling declined (surface size)", t.base, t.width, t.height));
             return Ok(false);
         }
-        let since = self.images[&key].validated;
-        let (written, stamp) = self.writes.changed_since(t.base, bytes, since.unwrap_or(0));
+        let since = img!(self).images[&key].validated;
+        let (written, stamp) = mem!(self).writes.changed_since(t.base, bytes, since.unwrap_or(0));
         if !written && since.is_some() {
-            let cpu_epoch = self.cpu_epoch;
-            let img = self.images.get_mut(&key).unwrap();
+            let cpu_epoch = mem!(self).cpu_epoch;
+            let img = img!(self).images.get_mut(&key).unwrap();
             img.upload_batch = batch;
             img.validated = Some(stamp);
             img.cpu_checked = cpu_epoch;
@@ -3636,7 +7264,11 @@ impl Renderer {
         }
         // Device-ring write-backs land in guest memory on the CPU after their
         // batch; in-place and round-trip writes are ordered on the GPU.
-        if self.wb_maybe(t.base, bytes) && self.writebacks.iter().any(|w| w.base < t.base + bytes && t.base < w.base + w.size) {
+        // (Mirror-resident writes too in principle, but the mirror copy-in
+        // counts the pages they write as changed and reloads them from guest
+        // memory before the write-back: detiling the title screen's tiled
+        // render targets from the mirror gave a black background.)
+        if wb_maybe(&self.cx, t.base, bytes) && self.cx.writebacks.iter().any(|w| w.base < t.base + bytes && t.base < w.base + w.size) {
             self.report(format!("texture {:#x} {}x{}: GPU detiling declined (pending write-back)", t.base, t.width, t.height));
             return Ok(false);
         }
@@ -3656,7 +7288,7 @@ impl Renderer {
             return Ok(false);
         }
         if ctx().ext_host.is_some() {
-            self.zc_reads.insert(t.base, t.base + bytes);
+            self.zc_read(t.base, t.base + bytes);
         }
         let region = vk::BufferImageCopy {
             buffer_offset: lin_off,
@@ -3666,18 +7298,210 @@ impl Renderer {
             image_offset: vk::Offset3D::default(),
             image_extent: vk::Extent3D { width: key.width, height: key.height, depth: 1 },
         };
-        unsafe { ctx().device.cmd_copy_buffer_to_image(self.cmd, self.dring.buffer, self.images[&key].image, vk::ImageLayout::GENERAL, &[region]) };
-        self.barrier_needed = true;
+        unsafe { REC.cmd_copy_buffer_to_image(self.cx.cmd, self.cx.dring.buffer, img!(self).images[&key].image, vk::ImageLayout::GENERAL, &[region]) };
+        unordered!(self);
         self.uploads += 1;
         self.gpu_tex_uploads += 1;
         self.mark(|| "texture detiling (GPU)".into());
-        let cpu_epoch = self.cpu_epoch;
-        let img = self.images.get_mut(&key).unwrap();
+        let cpu_epoch = mem!(self).cpu_epoch;
+        let img = img!(self).images.get_mut(&key).unwrap();
         img.upload_batch = batch;
         img.validated = Some(stamp);
         img.cpu_checked = cpu_epoch;
         img.edges = None; // (saved by CPU-path hashes only)
         Ok(true)
+    }
+
+    /// Volume textures of one level in the 1D-thick tile mode (19), detiled
+    /// on the GPU from the VRAM mirror: what compute shaders wrote to the
+    /// volume is there already (`note_mirror_write`), other pages are copied
+    /// in from guest memory as for any mirror binding. First Antenna's
+    /// 36x36x1197 RGBA16F light volumes, rewritten by compute shaders as the
+    /// boy walks, took the CPU path before: their pages read back from the
+    /// GPU, then hashed and detiled on the graphics CP, 11-33 ms each and
+    /// several at once - frames of 60-100 ms for up to a second, and ~80 ms
+    /// when the stage starts (LOG: First Antenna's bursts). Returns false to
+    /// use the CPU path.
+    fn gpu_volume_validate(&mut self, key: ImageKey, t: &Tsharp, batch: u64, bpp: u32) -> Result<bool, String> {
+        if !Self::gpu_remap_eligible(bpp) || format_class(key.format) * 8 != bpp || crate::tune::get(crate::tune::GPU_TEXTURES) == 0 || crate::tune::get(crate::tune::GPU_VOLUMES) == 0 {
+            return Ok(false);
+        }
+        let depth = key.layers.max(1);
+        let thick = tiling::thickness(t.tiling_index);
+        let Some(l) = resources::texture_layout(t, depth).into_iter().next() else { return Ok(false) };
+        // (Whole groups of `thick` slices: the last group's padding slices
+        // share its micro tiles with the last real ones.)
+        let total = l.slice_bytes * thick as u64 * depth.div_ceil(thick) as u64;
+        let base = t.base + l.offset;
+        // (Changes are looked for where the CPU path looks, `depth` slices.
+        // Writes only in the partly covered first or last page count too: the
+        // CPU path compares the texture's bytes there with those of its last
+        // hash (`edges_unchanged`), but guest memory need not hold the GPU's
+        // data. The title screen's 36x36x81 volumes are detiled again at
+        // every frame for it - ~0.8 MB each, little GPU time.)
+        let since = img!(self).images[&key].validated;
+        let bytes = resources::texture_bytes(t, depth);
+        let (written, stamp) = mem!(self).writes.changed_since(t.base, bytes, since.unwrap_or(0));
+        let edge_only = written && since.is_some_and(|s| self.edge_pages_only(t.base, bytes, s));
+        if !written && since.is_some() {
+            let cpu_epoch = mem!(self).cpu_epoch;
+            let img = img!(self).images.get_mut(&key).unwrap();
+            img.upload_batch = batch;
+            img.validated = Some(stamp);
+            img.cpu_checked = cpu_epoch;
+            return Ok(true);
+        }
+        let size = total.next_multiple_of(4);
+        if base % 16 != 0 || size > VCACHE_MAX {
+            volume_stat(1);
+            return Ok(false);
+        }
+        let b0 = self.cx.batch;
+        let lin_bytes = key.width as u64 * key.height as u64 * (bpp / 8) as u64 * depth as u64;
+        let Some(lin_off) = self.dring_for_detile(lin_bytes)? else {
+            volume_stat(2);
+            return Ok(false);
+        };
+        let Some((map, n)) = self.volume_map(key.width, key.height, depth, l.pitch, l.pheight, bpp, thick, total)? else {
+            volume_stat(3);
+            return Ok(false);
+        };
+        self.cx.vc_why = "volume detile";
+        let Some((sbuf, soff)) = self.vcache_bind_ex(base, size, false, true) else {
+            volume_stat(4);
+            return Ok(false);
+        };
+        if soff % ctx().limits.min_storage_buffer_offset_alignment.max(4) != 0 {
+            volume_stat(1);
+            return Ok(false);
+        }
+        let (set_layout, layout, detile, _) = self.remap_pipes()?;
+        self.begin();
+        self.end_rendering();
+        full_barrier!(self);
+        let set = self.alloc_set(set_layout)?;
+        if self.cx.batch != b0 {
+            // (A copy-in waited for this batch's write-backs, or the
+            // descriptor pool ran out: `lin_off` is the previous batch's.)
+            volume_stat(5);
+            return Ok(false);
+        }
+        let infos = [
+            vk::DescriptorBufferInfo { buffer: sbuf, offset: soff, range: size },
+            vk::DescriptorBufferInfo { buffer: map, offset: 0, range: n * 4 },
+            vk::DescriptorBufferInfo { buffer: self.cx.dring.buffer, offset: lin_off, range: lin_bytes },
+        ];
+        let writes: Vec<vk::WriteDescriptorSet> = (0..3)
+            .map(|i| vk::WriteDescriptorSet::default().dst_set(set).dst_binding(i as u32).descriptor_type(vk::DescriptorType::STORAGE_BUFFER).buffer_info(std::slice::from_ref(&infos[i])))
+            .collect();
+        let pc = [n as u32, bpp / 32, 0, 0];
+        let pcb: Vec<u8> = pc.iter().flat_map(|v| v.to_le_bytes()).collect();
+        unsafe {
+            ctx().device.update_descriptor_sets(&writes, &[]);
+            REC.cmd_bind_pipeline(self.cx.cmd, vk::PipelineBindPoint::COMPUTE, detile);
+            self.cx.bound_cs = vk::Pipeline::null();
+            REC.cmd_bind_descriptor_sets(self.cx.cmd, vk::PipelineBindPoint::COMPUTE, layout, 0, &[set], &[]);
+            REC.cmd_push_constants(self.cx.cmd, layout, vk::ShaderStageFlags::COMPUTE, 0, &pcb);
+        }
+        self.dispatch_1d((n as u32).div_ceil(64));
+        full_barrier!(self);
+        let region = vk::BufferImageCopy {
+            buffer_offset: lin_off,
+            buffer_row_length: 0,
+            buffer_image_height: 0,
+            image_subresource: vk::ImageSubresourceLayers { aspect_mask: vk::ImageAspectFlags::COLOR, mip_level: 0, base_array_layer: 0, layer_count: 1 },
+            image_offset: vk::Offset3D::default(),
+            image_extent: vk::Extent3D { width: key.width, height: key.height, depth },
+        };
+        unsafe { REC.cmd_copy_buffer_to_image(self.cx.cmd, self.cx.dring.buffer, img!(self).images[&key].image, vk::ImageLayout::GENERAL, &[region]) };
+        unordered!(self);
+        self.uploads += 1;
+        self.gpu_tex_uploads += 1;
+        volume_stat(0);
+        if edge_only {
+            volume_stat(6);
+            VOLUME_EDGE_BYTES.fetch_add(total, std::sync::atomic::Ordering::Relaxed);
+        }
+        self.mark(|| "volume detiling (GPU)".into());
+        let cpu_epoch = mem!(self).cpu_epoch;
+        let img = img!(self).images.get_mut(&key).unwrap();
+        img.upload_batch = batch;
+        img.validated = Some(stamp);
+        img.cpu_checked = cpu_epoch;
+        img.edges = None; // (saved by CPU-path hashes only)
+        // SOTC_VOLUME_CHECK=<n>: the first detile of each of n volumes (by
+        // address and size) compared with the CPU path's detile at the next
+        // flip (`verify_gpu_textures`).
+        static CHECK: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        static CHECKED: Mutex<Option<std::collections::HashSet<ImageKey>>> = Mutex::new(None);
+        let limit = *CHECK.get_or_init(|| std::env::var("SOTC_VOLUME_CHECK").ok().and_then(|v| v.parse().ok()).unwrap_or(0));
+        if limit > 0 {
+            let mut g = CHECKED.lock();
+            let s = g.get_or_insert_with(Default::default);
+            if s.len() < limit && s.insert(key) {
+                VOLUME_CHECKS.lock().push((key, *t, depth, bpp, bytes, stamp));
+            }
+        }
+        Ok(true)
+    }
+
+    /// `SOTC_VOLUME_CHECK`, at a flip: a volume `gpu_volume_validate` made,
+    /// read back, against `resources::read_texture` of guest memory once the
+    /// GPU's writes have landed there (a diagnostic: it waits for the GPU, and
+    /// reading lazily held pages reads them back). Skipped when the volume
+    /// was written again since its detile (`stamp`).
+    fn volume_check(&mut self, key: ImageKey, t: &Tsharp, depth: u32, bpp: u32, bytes: u64, stamp: u64) {
+        if !img!(self).images.contains_key(&key) {
+            return;
+        }
+        if mem!(self).writes.gpu_written_since(t.base, bytes, stamp) {
+            crate::info!("volume check {:#x}: written again since its detile, skipped", t.base);
+            return;
+        }
+        let eb = (bpp / 8) as usize;
+        let size = key.width as u64 * key.height as u64 * eb as u64 * depth as u64;
+        self.flush();
+        self.begin();
+        self.end_rendering();
+        full_barrier!(self);
+        let Some(off) = self.cx.ring.alloc(size) else {
+            crate::info!("volume check {:#x}: no ring space", t.base);
+            return;
+        };
+        let region = vk::BufferImageCopy {
+            buffer_offset: off,
+            buffer_row_length: 0,
+            buffer_image_height: 0,
+            image_subresource: vk::ImageSubresourceLayers { aspect_mask: vk::ImageAspectFlags::COLOR, mip_level: 0, base_array_layer: 0, layer_count: 1 },
+            image_offset: vk::Offset3D::default(),
+            image_extent: vk::Extent3D { width: key.width, height: key.height, depth },
+        };
+        unsafe { REC.cmd_copy_image_to_buffer(self.cx.cmd, img!(self).images[&key].image, vk::ImageLayout::GENERAL, self.cx.ring.buffer, &[region]) };
+        self.flush();
+        let gpu = unsafe { std::slice::from_raw_parts(self.cx.ring.ptr.add(off as usize), size as usize) }.to_vec();
+        self.sync_guest(t.base, bytes);
+        let cpu = resources::read_texture(t, depth);
+        let elems = gpu.len() / eb;
+        let differ: Vec<usize> = (0..elems.min(cpu.len() / eb)).filter(|&i| gpu[i * eb..(i + 1) * eb] != cpu[i * eb..(i + 1) * eb]).collect();
+        let zero = gpu.iter().all(|&b| b == 0);
+        crate::info!(
+            "volume check {:#x} {}x{}x{}: {} of {} elements differ from the CPU path{}{}",
+            t.base,
+            key.width,
+            key.height,
+            depth,
+            differ.len(),
+            elems,
+            differ.first().map(|&i| format!(" (first: element {i}, z {})", i / (key.width * key.height) as usize)).unwrap_or_default(),
+            if zero { "; all zero" } else { "" }
+        );
+        // (SOTC_VOLUME_DUMP=1: the detiled volume into the run's folder, for
+        // looking at, e.g., colour-grading LUTs.)
+        if std::env::var_os("SOTC_VOLUME_DUMP").is_some() {
+            if let Some(dir) = super::shader_dump::DIR.get().and_then(|d| d.parent()) {
+                let _ = std::fs::write(dir.join(format!("vol_{:x}_{}x{}x{}_f{}_{}.bin", t.base, key.width, key.height, depth, t.dfmt, t.nfmt)), &cpu);
+            }
+        }
     }
 
     /// VRAM mirror of read-only guest [base, base+size) for a draw/dispatch
@@ -3693,17 +7517,120 @@ impl Renderer {
     /// pages entirely inside it need no copy-in.
     /// (`small`: ranges below VCACHE_MIN too, in windows that exist.)
     fn vcache_bind_ex(&mut self, base: u64, size: u64, overwrite: bool, small: bool) -> Option<(vk::Buffer, u64)> {
-        // (Bindings up to a window: callers limit written ones to VCACHE_MAX.)
-        let min = if vsparse_granule() != 0 { vc_min(false).min(vc_min(true)).min(VCACHE_MIN) } else { VCACHE_MIN };
-        if size == 0 || size > VWIN_SIZE || (size < min && !small) || crate::tune::get(crate::tune::VCACHE) == 0 {
+        self.drain_cp_writes();
+        // (`cs_inst 2`: not over what the compute renderer's open batch copied
+        // in or bound - its own copy instead.)
+        if self.inst == 0 && cs_separate() && mem!(self).open_copyins[1].overlaps(base, base + size.max(1)) {
+            if perf_on() {
+                GFX_MIRROR_DECLINED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
             return None;
+        }
+
+        // (Bindings up to a window: callers limit written ones to VCACHE_MAX.)
+        if size == 0 || size > VWIN_SIZE || (size < VCACHE_MIN && !small) || crate::tune::get(crate::tune::VCACHE) == 0 {
+            return None;
+        }
+        // Served before, and nothing of it stopped being current since: no
+        // page invalidated in its window (CPU writes found, GPU writes
+        // elsewhere, CP writes), its blocks' CPU-write checks still count.
+        if perf_on() {
+            VBIND_STATS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        if !overwrite && crate::tune::get(crate::tune::VBIND_CACHE) != 0 {
+            // (`tune vbind_fast`: a window still at the generation it had when
+            // the binding was last found current had none of its parts
+            // invalidated since - no part scan; a binding this batch's
+            // mirror-use set holds already is not entered again. Rechecks
+            // after a new epoch take the general path below.)
+            if crate::tune::get(crate::tune::VBIND_FAST) != 0 {
+                let (required, used_id) = (self.cx.required_epoch, self.cx.mirror_used_id);
+                let m = mem!(self);
+                let hit = match (m.vbind.get_mut(&(base, size)), m.vcache.as_mut()) {
+                    (Some(e), Some(vc)) if e.2 != u64::MAX && e.2 >= required => match vc.windows.get_mut(&e.0) {
+                        Some(w) if w.buf == e.3 && (w.wgen == e.5 || w.part_gen(base, size) == e.1) => {
+                            e.5 = w.wgen;
+                            w.last_used = super::FRAMES.load(std::sync::atomic::Ordering::Relaxed);
+                            vc.hits += 1;
+                            let enter = e.6 != used_id;
+                            e.6 = used_id;
+                            Some((e.3, e.4, enter))
+                        }
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                if let Some((buf, off, enter)) = hit {
+                    if perf_on() {
+                        VBIND_STATS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    if enter {
+                        self.cx.batch_mirror_used.insert(base, base + size);
+                    }
+                    return Some((buf, off));
+                }
+            }
+            if let Some(&(k, wgen, checked, buf, off, _, _)) = mem!(self).vbind.get(&(base, size)) {
+                let required = self.cx.required_epoch;
+                // (Stale only by a newer epoch: its blocks' CPU-write checks
+                // again, as the fill would make them; still current when they
+                // invalidate none of it - `tune vbind_recheck`.)
+                let same = |m: &MemModel| m.vcache.as_ref().and_then(|vc| vc.windows.get(&k)).is_some_and(|w| w.buf == buf && w.part_gen(base, size) == wgen);
+                let mut checked = checked;
+                if checked != u64::MAX && checked < required && crate::tune::get(crate::tune::VBIND_RECHECK) != 0 && same(&*mem!(self)) {
+                    let epoch = mem!(self).cpu_epoch;
+                    if self.vcache_check(k, base, size, epoch, required).is_some() && same(&*mem!(self)) {
+                        let w = &mem!(self).vcache.as_ref().unwrap().windows[&k];
+                        let (b0, b1) = (((base - w.lo) >> 16) as usize, ((base + size - 1 - w.lo) >> 16) as usize);
+                        checked = w.checked[b0..=b1].iter().copied().min().unwrap_or(u64::MAX);
+                        if let Some(e) = mem!(self).vbind.get_mut(&(base, size)) {
+                            e.2 = checked;
+                        }
+                        if perf_on() {
+                            VBIND_STATS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        }
+                    }
+                }
+                if let Some(vc) = mem!(self).vcache.as_mut() {
+                    if let Some(w) = vc.windows.get_mut(&k).filter(|w| w.buf == buf && w.part_gen(base, size) == wgen && checked != u64::MAX && checked >= required) {
+                        w.last_used = super::FRAMES.load(std::sync::atomic::Ordering::Relaxed);
+                        vc.hits += 1;
+                        if perf_on() {
+                            VBIND_STATS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        }
+                        self.cx.batch_mirror_used.insert(base, base + size);
+                        return Some((buf, off));
+                    }
+                }
+            }
+        }
+        if perf_on() {
+            let why = if overwrite {
+                0
+            } else {
+                match mem!(self).vbind.get(&(base, size)) {
+                    None => 1,
+                    Some(&(k, wgen, _, buf, _, _, _)) => match mem!(self).vcache.as_ref().and_then(|vc| vc.windows.get(&k)) {
+                        Some(w) if w.buf == buf => {
+                            if w.part_gen(base, size) != wgen {
+                                VBIND_MISS_SRC[BPART_CS.get() as usize][w.bump_src(base, size, wgen)].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                3
+                            } else {
+                                4
+                            }
+                        }
+                        _ => 2,
+                    },
+                }
+            };
+            VBIND_MISS[BPART_CS.get() as usize][why].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
         // Windows are keyed by their start: a 256 MiB slot can hold windows
         // of separate mappings, and a window is replaced when its mapping
         // has grown past it.
         // (The window of the base's own slot first: writers and later readers
         // of a range then meet in the same window.)
-        let found = self.vcache.as_ref().and_then(|vc| {
+        let found = mem!(self).vcache.as_ref().and_then(|vc| {
             let fits = |w: &&VWindow| w.lo <= base && base + size <= w.hi;
             vc.windows.values().filter(fits).find(|w| w.lo >> VWIN_SHIFT == base >> VWIN_SHIFT).or_else(|| vc.windows.values().find(fits)).map(|w| w.lo)
         });
@@ -3711,164 +7638,173 @@ impl Renderer {
             Some(k) => k,
             // (Smaller ranges only in windows that exist: elided fills and
             // copies next to mirrored data.)
-            None if size < min => return None,
+            None if size < VCACHE_MIN => return None,
             None => {
-                let (start, end) = crate::mem::MEM.lock().committed_span(base)?;
+                let (start, end) = crate::mem::map_read().committed_span(base)?;
                 let slot = base >> VWIN_SHIFT << VWIN_SHIFT;
                 let (lo, hi) = (slot.max(start), (slot + VWIN_SIZE).min(end));
-                // (Under VRAM pressure no dense windows: they hold their whole
-                // span. Sparse ones only get the granules bindings use, far
-                // less than the upload ring copies of those bindings cost:
-                // ~2 GB/s in the Shrine with another game's 2.5 GB in VRAM.)
-                let refuse = self.pressure >= 2 && (vsparse_granule() == 0 || crate::tune::get(crate::tune::VC_PRESSURE) == 0);
-                if base + size > hi || refuse {
+                // (SOTC_VCACHE_REFUSE=0: new windows even under VRAM pressure.
+                // Sparse windows cost only what gets bound: always allowed.
+                // Without one, data bound from there is uploaded per batch.)
+                static REFUSE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                let refuse = *REFUSE.get_or_init(|| std::env::var("SOTC_VCACHE_REFUSE").map(|v| v != "0").unwrap_or(true));
+                if base + size > hi || (refuse && self.pressure >= 2 && !sparse_mirrors()) {
                     return None;
                 }
                 // Overlapped windows (made before the mapping grew) are
-                // released once the batches using them have completed.
-                let seq = self.last_seq + 1;
+                // released once the batches using them have completed (both
+                // renderers': `retire_shared`).
+                let seq = self.open_seq;
                 let mut gone = Vec::new();
-                if let Some(vc) = self.vcache.as_mut() {
+                let mut retire = Vec::new();
+                if let Some(vc) = mem!(self).vcache.as_mut() {
                     // (Same slot only: windows of neighbouring slots overlap
                     // by design, see `VWIN_SIZE`.)
                     let stale: Vec<u64> = vc.windows.iter().filter(|(_, w)| w.lo >> VWIN_SHIFT == slot >> VWIN_SHIFT && w.lo < hi && lo < w.hi).map(|(k, _)| *k).collect();
                     for sk in stale {
                         let w = vc.windows.remove(&sk).unwrap();
+                        // (Lazy data there to guest memory first: the new window copies in.)
+                        super::lazywb::release_buffer(w.buf);
+                        vc.bytes -= w.bytes();
                         gone.push(w.buf);
-                        vc.bytes -= retire_vwindow(&mut self.retired, w, seq);
+                        retire.push(w.retire());
                     }
+                }
+                for r in retire {
+                    self.retire_shared(seq, r);
                 }
                 for b in gone {
                     self.retire_dirty_set(b, seq);
                 }
-                let dense_bytes = if vsparse_granule() == 0 { hi - lo } else { 0 };
-                if self.vcache.as_ref().map_or(0, |vc| vc.bytes) + dense_bytes > VCACHE_BUDGET {
+                let cost = if sparse_mirrors() { 0 } else { hi - lo };
+                if mem!(self).vcache.as_ref().map_or(0, |vc| vc.bytes) + cost > vcache_budget() {
                     return None;
                 }
                 self.vcache_new_window(lo, hi)?;
                 lo
             }
         };
-        let (epoch, required) = (self.cpu_epoch, self.required_epoch);
-        let vc = self.vcache.as_mut().unwrap();
+        let (epoch, required) = (mem!(self).cpu_epoch, self.cx.required_epoch);
+        let vc = mem!(self).vcache.as_mut().unwrap();
         let w = vc.windows.get_mut(&k)?;
         if base < w.lo || base + size > w.hi {
             return None;
         }
         w.last_used = super::FRAMES.load(std::sync::atomic::Ordering::Relaxed);
-        self.vcache_fill(k, base, size, epoch, required, overwrite)
+        let r = self.vcache_fill(k, base, size, epoch, required, overwrite);
+        if r.is_none() && self.inst == 1 && cs_separate() && perf_on() {
+            CS_MIRROR_DECLINED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        if r.is_some() {
+            self.cx.batch_mirror_used.insert(base, base + size);
+        }
+        r
     }
 
-    /// Allocates the VRAM mirror window [lo, hi) (all pages not yet current):
-    /// a sparse buffer whose granules get memory when used, or (without
-    /// sparse residency) a buffer of the whole span.
+    /// Allocates the VRAM mirror window [lo, hi) (all pages not yet current).
     fn vcache_new_window(&mut self, lo: u64, hi: u64) -> Option<()> {
         {
             let usage = vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST | vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::INDEX_BUFFER;
-            let granule = vsparse_granule();
-            let made = if granule != 0 {
-                ctx().sparse_buffer(hi - lo, usage).and_then(|(buf, req)| {
-                    let Some(mem_type) = ctx().memory_type(req.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL) else {
-                        unsafe { ctx().device.destroy_buffer(buf, None) };
-                        return Err("no device-local memory type for a sparse buffer".to_string());
-                    };
-                    let granule = granule.next_multiple_of(req.alignment.max(1));
-                    let granules = req.size.div_ceil(granule) as usize;
-                    Ok((buf, vk::DeviceMemory::null(), 0, Some(SparseWin { granule, size: req.size, granules, mem_type, bound: vec![0; granules.div_ceil(64)], mems: Vec::new() })))
+            let made = if sparse_mirrors() {
+                // (Rounded to 1 MiB, a multiple of any block size: the last
+                // block is bound whole.)
+                ctx().sparse_buffer((hi - lo).next_multiple_of(1 << 20), usage).and_then(|(buf, req)| {
+                    let ty = ctx().memory_type(req.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL);
+                    match (ty, req.alignment) {
+                        (Some(ty), block) if block.is_power_of_two() && block <= SPARSE_CHUNK && (1 << 20) % block == 0 => {
+                            let pool = mem!(self).sparse_pool.get_or_insert_with(|| BlockPool { block, ty, chunks: FastMap::default(), free: Vec::new() });
+                            if pool.block != block || pool.ty != ty {
+                                unsafe { ctx().device.destroy_buffer(buf, None) };
+                                return Err(format!("sparse block {block:#x} / memory type {ty} differ from the pool's"));
+                            }
+                            let n = (hi - lo).div_ceil(block) as usize;
+                            Ok((buf, vk::DeviceMemory::null(), Some(SparseMem { block, resident: vec![0; n.div_ceil(64)], bound: Vec::new() })))
+                        }
+                        _ => {
+                            unsafe { ctx().device.destroy_buffer(buf, None) };
+                            Err(format!("sparse buffer: unusable requirements {req:?}"))
+                        }
+                    }
                 })
             } else {
-                ctx().device_buffer(hi - lo, usage).map(|(buf, mem)| (buf, mem, hi - lo, None))
+                ctx().device_buffer(hi - lo, usage).map(|(b, m)| (b, m, None))
             };
-            let (buf, mem, bytes, sparse) = match made {
-                Ok(m) => m,
+            let (buf, mem, sparse) = match made {
+                Ok(b) => b,
                 Err(e) => {
                     self.report(format!("VRAM mirror of {lo:#x}-{hi:#x} unavailable: {e}"));
                     return None;
                 }
             };
-            crate::info!("VRAM mirror window {lo:#x}-{hi:#x} ({} MiB{}) for read-only vertex/index data", (hi - lo) >> 20, if sparse.is_some() { format!(", sparse in {} KiB granules", granule.next_multiple_of(4096) >> 10) } else { String::new() });
+            crate::info!("VRAM mirror window {lo:#x}-{hi:#x} ({} MiB{}) for read-only vertex/index data", (hi - lo) >> 20, if sparse.is_some() { ", sparse" } else { "" });
             let pages = ((hi - lo) >> 12) as usize;
             let blocks = ((hi - lo + 0xFFFF) >> 16) as usize;
-            let w = VWindow { lo, hi, buf, mem, valid: vec![0; pages.div_ceil(64)], checked: vec![u64::MAX; blocks], stamp: vec![0; blocks], last_used: 0, bytes, sparse, pressured: self.pressure >= 2 };
-            let vc = self.vcache.get_or_insert_with(|| VCache { windows: FastMap::default(), bytes: 0, copied: 0, hits: 0 });
-            vc.bytes += bytes;
+            let cost = if sparse.is_some() { 0 } else { hi - lo };
+            mem!(self).vgen += 1;
+            let w = VWindow { lo, hi, buf, mem, valid: vec![0; pages.div_ceil(64)], touched: vec![0; pages.div_ceil(64)], checked: vec![u64::MAX; blocks], stamp: vec![0; blocks], last_used: 0, wgen: mem!(self).vgen, cgen: vec![mem!(self).vgen; (((hi - lo) >> VGEN_SHIFT) + 1) as usize], csrc: vec![5; (((hi - lo) >> VGEN_SHIFT) + 1) as usize], sparse };
+            let vc = mem!(self).vcache.get_or_insert_with(|| VCache { windows: FastMap::default(), bytes: 0, copied: 0, hits: 0 });
+            vc.bytes += cost;
             vc.windows.insert(lo, w);
         }
         Some(())
     }
 
-    /// Sparse window `k`: binds memory to the granules of [base, base+size)
-    /// that have none yet; the batch being recorded waits for the binding
-    /// (`sparse_wait`). False when the memory cannot be had (the binding is
-    /// then served without the mirror).
-    fn vcache_reserve(&mut self, k: u64, base: u64, size: u64) -> bool {
-        let Some(vc) = self.vcache.as_mut() else { return false };
-        let Some(w) = vc.windows.get_mut(&k) else { return false };
+    /// Binds memory to the blocks of sparse window `k` that [base, base+size)
+    /// covers and that lack it; the binds go out before the batch is
+    /// submitted (`submit_batch`). False when block memory is unavailable.
+    fn vcache_resident(&mut self, k: u64, base: u64, size: u64) -> bool {
+        let m = mem!(self);
+        let pool = &mut m.sparse_pool;
+        let Some(vc) = m.vcache.as_mut() else { return false };
+        let VCache { windows, bytes, .. } = vc;
+        let Some(w) = windows.get_mut(&k) else { return false };
         let Some(sp) = w.sparse.as_mut() else { return true };
-        let g0 = ((base - w.lo) / sp.granule) as usize;
-        let g1 = (((base + size.max(1) - 1 - w.lo) / sp.granule) as usize).min(sp.granules - 1);
-        let missing: Vec<usize> = (g0..=g1).filter(|&g| (sp.bound[g / 64] >> (g % 64)) & 1 == 0).collect();
-        if missing.is_empty() {
-            return true;
-        }
-        let c = ctx();
-        let mut binds = Vec::with_capacity(missing.len());
-        let mut fail = None;
-        let mut bytes = 0;
-        for &g in &missing {
-            let off = g as u64 * sp.granule;
-            let len = sp.granule.min(sp.size - off);
-            if vc.bytes + bytes + len > VCACHE_BUDGET {
-                fail = Some("mirror budget reached".to_string());
+        let (b0, b1) = ((base - w.lo) / sp.block, (base + size - 1 - w.lo) / sp.block);
+        let span = (w.lo + b0 * sp.block, (w.lo + (b1 + 1) * sp.block).min(w.hi));
+        let mut binds = Vec::new();
+        let mut ok = true;
+        for b in b0..=b1 {
+            let (word, bit) = ((b / 64) as usize, b % 64);
+            if sp.resident[word] >> bit & 1 != 0 {
+                continue;
+            }
+            let block = (*bytes + sp.block <= vcache_budget()).then(|| pool.as_mut().and_then(BlockPool::take)).flatten();
+            let Some((memory, memory_offset)) = block else {
+                ok = false;
                 break;
+            };
+            binds.push(vk::SparseMemoryBind { resource_offset: b * sp.block, size: sp.block, memory, memory_offset, flags: vk::SparseMemoryBindFlags::empty() });
+            sp.bound.push((memory, memory_offset));
+            sp.resident[word] |= 1 << bit;
+            *bytes += sp.block;
+        }
+        if !binds.is_empty() {
+            if self.inst == 1 {
+                // (Resident once this batch is submitted: the whole blocks.)
+                m.open_copyins[1].insert(span.0, span.1);
             }
-            let ai = vk::MemoryAllocateInfo::default().allocation_size(len).memory_type_index(sp.mem_type);
-            match unsafe { c.device.allocate_memory(&ai, None) } {
-                Ok(m) => {
-                    binds.push(vk::SparseMemoryBind { resource_offset: off, size: len, memory: m, memory_offset: 0, flags: vk::SparseMemoryBindFlags::empty() });
-                    bytes += len;
-                }
-                Err(e) => {
-                    fail = Some(format!("vkAllocateMemory({len}): {e}"));
-                    break;
-                }
+            let buf = w.buf;
+            match self.cx.sparse_binds.iter_mut().find(|(b, _)| *b == buf) {
+                Some((_, v)) => v.extend(binds),
+                None => self.cx.sparse_binds.push((buf, binds)),
             }
         }
-        let bound = match fail {
-            Some(e) => Err(e),
-            None => c.bind_sparse(w.buf, &binds),
-        };
-        match bound {
-            Ok(value) => {
-                for &g in &missing {
-                    sp.bound[g / 64] |= 1 << (g % 64);
-                }
-                sp.mems.extend(binds.iter().map(|b| b.memory));
-                w.bytes += bytes;
-                vc.bytes += bytes;
-                self.sparse_wait = self.sparse_wait.max(value);
-                true
-            }
-            Err(e) => {
-                for b in &binds {
-                    unsafe { c.device.free_memory(b.memory, None) };
-                }
-                self.report(format!("sparse mirror binding unavailable: {e}"));
-                false
-            }
+        if !ok {
+            self.report(format!("VRAM mirror: no memory for blocks of {base:#x}+{size:#x}"));
         }
+        ok
     }
 
     /// Copies the pages of [base, base+size) in window `k` that are not
     /// current into it; returns the binding.
-    fn vcache_fill(&mut self, k: u64, base: u64, size: u64, epoch: u64, required: u64, overwrite: bool) -> Option<(vk::Buffer, u64)> {
-        if !self.vcache_reserve(k, base, size) {
-            return None;
-        }
-        let vc = self.vcache.as_mut().unwrap();
+    /// CPU writes to [base, base+size) in window `k` since its blocks were
+    /// last checked: once per epoch and 64 KiB block (runs of unchecked
+    /// blocks in one write-watch query); pages found written become invalid
+    /// (their parts' generations bumped).
+    fn vcache_check(&mut self, k: u64, base: u64, size: u64, epoch: u64, required: u64) -> Option<()> {
+        let m = mem!(self);
+        let vc = m.vcache.as_mut().unwrap();
         let w = vc.windows.get_mut(&k)?;
-        // CPU writes: checked once per epoch and 64 KiB block (runs of
-        // unchecked blocks in one write-watch query).
         let (b0, b1) = (((base - w.lo) >> 16) as usize, ((base + size - 1 - w.lo) >> 16) as usize);
         let mut i = b0;
         let valid = |c: u64| c != u64::MAX && c >= required;
@@ -3887,16 +7823,21 @@ impl Renderer {
             // (The GPU's own writes to the window keep it current; GPU writes
             // elsewhere invalidate it explicitly: `note_pending_gpu_write`.)
             let with_gpu = crate::tune::get(crate::tune::MIRROR_GPU_STAMPS) != 0;
-            let (written, stamp) = self.writes.cpu_changed_since(rlo, rhi - rlo, since, with_gpu);
+            let th = tsc();
+            let (written, stamp) = m.writes.cpu_changed_since(rlo, rhi - rlo, since, with_gpu);
+            bpart(14, th);
             if written {
-                let mut runs = if with_gpu { self.writes.dirty_runs(rlo, rhi, since) } else { self.writes.cpu_dirty_runs(rlo, rhi, since) };
+                let mut runs = if with_gpu { m.writes.dirty_runs(rlo, rhi, since) } else { m.writes.cpu_dirty_runs(rlo, rhi, since) };
                 if runs.is_empty() {
                     // (Written but no page stamps: no write watching.)
                     runs.push((rlo, rhi));
                 }
+                m.vgen += 1;
                 for (a, b) in runs {
                     bits_set(&mut w.valid, ((a - w.lo) >> 12) as usize, ((b - w.lo + 0xFFF) >> 12) as usize, false);
+                    w.bump(a, b, m.vgen, 1);
                 }
+                w.wgen = m.vgen;
             }
             for x in i..j {
                 w.checked[x] = epoch;
@@ -3904,6 +7845,34 @@ impl Renderer {
             }
             i = j;
         }
+        Some(())
+    }
+
+    fn vcache_fill(&mut self, k: u64, base: u64, size: u64, epoch: u64, required: u64, overwrite: bool) -> Option<(vk::Buffer, u64)> {
+        // (`shader_stats`: phase times of slow fills, `FillTimes`.)
+        let mut ft = FillTimes::start();
+        if !self.vcache_resident(k, base, size) {
+            return None;
+        }
+        ft.at(1);
+        self.vcache_check(k, base, size, epoch, required)?;
+        ft.at(2);
+        let m = mem!(self);
+        let vc = m.vcache.as_mut().unwrap();
+        let w = vc.windows.get_mut(&k)?;
+        if self.inst == 1 && cs_separate() {
+            // (`cs_inst 2`: no copy-in over pages the graphics renderer's open
+            // batch writes - it would land after their data.)
+            let (p0, p1) = (((base - w.lo) >> 12) as usize, ((base + size - w.lo + 0xFFF) >> 12) as usize);
+            let gfx_open = OPEN_SEQ;
+            let lo_page = w.lo >> 12;
+            let over = bits_clear_runs(&w.valid, p0, p1).iter().any(|&(a, b)| (a..b).any(|pg| m.gpu_pending_pages.get(lo_page + pg as u64) == Some(gfx_open)));
+            if over || m.gpu_pending_all == gfx_open {
+                return None;
+            }
+        }
+        let vc = m.vcache.as_mut().unwrap();
+        let w = vc.windows.get_mut(&k)?;
         if overwrite {
             // Whole pages the caller overwrites: current once it has.
             let (f0, f1) = (((base - w.lo + 0xFFF) >> 12) as usize, ((base + size - w.lo) >> 12) as usize);
@@ -3912,10 +7881,13 @@ impl Renderer {
             }
         }
         let (p0, p1) = (((base - w.lo) >> 12) as usize, ((base + size - w.lo + 0xFFF) >> 12) as usize);
+        bits_set(&mut w.touched, p0, p1, true);
         let runs = bits_clear_runs(&w.valid, p0, p1);
         let (wlo, whi, vbuf) = (w.lo, w.hi, w.buf);
         if !runs.is_empty() {
             let (lo, hi) = (wlo + ((runs[0].0 as u64) << 12), (wlo + ((runs[runs.len() - 1].1 as u64) << 12)).min(whi));
+            ft.at(3);
+            ft.runs = runs.len();
             // Shader writes not in guest memory yet (this batch's write-backs,
             // submitted batches' not yet landed): copied over the pages on the
             // GPU after them, from where the writes are (as `upload_guest`
@@ -3924,21 +7896,44 @@ impl Renderer {
             // CPU-performed writes (end-of-pipe actions), or from batches whose
             // device-ring segment may be reused: those are waited for.
             let abs: Vec<(u64, u64)> = runs.iter().map(|&(a, b)| (wlo + ((a as u64) << 12), (wlo + ((b as u64) << 12)).min(whi))).collect();
-            let fwd = self.mirror_forwards(&abs, vbuf);
+            // (The window's own pending writes are left out of the copy-in:
+            // the window holds their data already.)
+            let fwd = self.mirror_forwards_keep(&abs, vbuf);
+            ft.at(4);
+            ft.fwd = fwd.as_ref().map_or(usize::MAX, |f| f.0.len());
             if fwd.is_none() {
-                if let Some(wb) = self.writebacks.iter().find(|wb| wb.base < hi && lo < wb.base + wb.size) {
+                let tw = perf_on().then(std::time::Instant::now);
+                let mut kind = 0;
+                if let Some(wb) = self.cx.writebacks.iter().find(|wb| wb.base < hi && lo < wb.base + wb.size) {
                     if perf_on() {
-                        let k = format!("mirror copy-in {lo:#x}-{hi:#x} ({}) behind this batch's write-back {:#x}+{:#x}{}", self.vc_why, wb.base, wb.size, if wb.mirror { " (mirror)" } else { "" });
+                        let k = format!("mirror copy-in {lo:#x}-{hi:#x} ({}) behind this batch's write-back {:#x}+{:#x}{}", self.cx.vc_why, wb.base, wb.size, if wb.mirror { " (mirror)" } else { "" });
                         *GUARD_SITES.lock().get_or_insert_with(HashMap::new).entry(k).or_default() += 1;
                     }
                     self.flush_for(1);
+                    ft.wait = 1;
+                    kind = 1;
                 } else if cpu_writeback_in_flight(lo, hi - lo) {
                     self.flushes[1] += 1;
                     wait_cpu_writebacks(lo, hi - lo);
+                    ft.wait = 2;
+                    kind = 2;
+                }
+                // (SOTC_PERF: fills whose forwards failed, by why and what they waited for.)
+                if let Some(tw) = tw {
+                    let i = FWD_FAIL.get().min(8) as usize * 3 + kind;
+                    FILL_WAITS[i].0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    FILL_WAITS[i].1.fetch_add(tw.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
                 }
             }
-            let spans: Vec<(u64, u64)> = runs.iter().map(|&(a, b)| ((a as u64) << 12, ((b as u64) << 12).min(whi - wlo))).collect();
-            let (src, regions) = if ctx().ext_host.is_some() {
+            ft.at(5);
+            let keep: Vec<(u64, u64)> = fwd.as_ref().map_or(Vec::new(), |f| f.1.iter().map(|&(a, b)| (a.saturating_sub(wlo), b.saturating_sub(wlo))).collect());
+            if !keep.is_empty() {
+                self.copyin_kept += 1;
+            }
+            let spans = subtract_ranges(&runs.iter().map(|&(a, b)| ((a as u64) << 12, ((b as u64) << 12).min(whi - wlo))).collect::<Vec<_>>(), &keep);
+            let (src, regions) = if spans.is_empty() {
+                (vbuf, Vec::new())
+            } else if ctx().ext_host.is_some() {
                 let (zbuf, zoff, _) = self.zc_binding(wlo, whi - wlo).filter(|z| z.2 >= whi - wlo)?;
                 (zbuf, spans.iter().map(|&(off, end)| vk::BufferCopy { src_offset: zoff + off, dst_offset: off, size: end - off }).collect::<Vec<_>>())
             } else {
@@ -3946,8 +7941,8 @@ impl Renderer {
                 // ring (a buffer of its own when the ring cannot take it),
                 // snapshotted now like other uploads.
                 let total: u64 = spans.iter().map(|&(o, e)| e - o).sum();
-                let (sbuf, sbase, sptr) = match (self.ring.remaining() >= total + 4096).then(|| self.ring.alloc(total)).flatten() {
-                    Some(off) => (self.ring.buffer, off, None),
+                let (sbuf, sbase, sptr) = match (self.cx.ring.remaining() >= total + 4096).then(|| self.cx.ring.alloc(total)).flatten() {
+                    Some(off) => (self.cx.ring.buffer, off, None),
                     None => {
                         let (sb, sm, sp) = match ctx().host_buffer(total, vk::BufferUsageFlags::TRANSFER_SRC) {
                             Ok(s) => s,
@@ -3956,7 +7951,7 @@ impl Renderer {
                                 return None;
                             }
                         };
-                        self.retired.push((self.last_seq + 1, Retired::Buffer(sb, sm)));
+                        self.retired.push((self.open_seq, Retired::Buffer(sb, sm)));
                         (sb, 0, Some(sp))
                     }
                 };
@@ -3966,36 +7961,89 @@ impl Renderer {
                     let n = end - off;
                     match sptr {
                         Some(p) => resources::copy_from_guest(unsafe { std::slice::from_raw_parts_mut(p.add(at as usize), n as usize) }, wlo + off),
-                        None => self.ring.write_guest(sbase + at, wlo + off, n),
+                        None => self.ring_copy(sbase + at, wlo + off, n),
                     }
                     regions.push(vk::BufferCopy { src_offset: sbase + at, dst_offset: off, size: n });
                     at += n;
                 }
                 (sbuf, regions)
             };
-            // (After a full barrier: earlier commands of this batch may have
-            // written the source in place.)
+            // Forwards land after the copy-in and earlier forwards they
+            // overlap (a barrier then), in program order.
+            ft.at(6);
+            ft.bytes = regions.iter().map(|r| r.size).sum();
+            ft.staged = src != self.cx.ring.buffer && src != vbuf;
+            let fwd_copies: Vec<(vk::Buffer, Vec<vk::BufferCopy>)> = fwd
+                .iter()
+                .flat_map(|f| f.0.iter())
+                .filter_map(|&(pbase, pbuf, poff, psize)| {
+                    let over: Vec<vk::BufferCopy> = spans
+                        .iter()
+                        .filter_map(|&(off, end)| {
+                            let (a, b) = (pbase.max(wlo + off), (pbase + psize).min(wlo + end));
+                            (a < b).then(|| vk::BufferCopy { src_offset: poff + (a - pbase), dst_offset: a - wlo, size: b - a })
+                        })
+                        .collect();
+                    (!over.is_empty()).then_some((pbuf, over))
+                })
+                .collect();
+            // Ahead of the batch (`tune hoist_copyins`): pages no command of
+            // this batch used yet, nothing forwarded into them but writes of
+            // batches in flight (`tune hoist_fwd`) and no in-place write of
+            // the batch to their source: the prologue orders the copy behind
+            // earlier batches and before this one (no barriers inside the
+            // batch, rendering not interrupted).
+            let fwd_batch = !fwd_copies.is_empty() && self.cx.writebacks.iter().any(|p| p.dev_buf != vbuf && abs.iter().any(|&(a, b)| p.base < b && a < p.base + p.size));
+            let hoist = crate::tune::get(crate::tune::HOIST_COPYINS) != 0
+                && !regions.is_empty()
+                && (fwd_copies.is_empty() || (crate::tune::get(crate::tune::HOIST_FWD) != 0 && !fwd_batch))
+                && !abs.iter().any(|&(a, b)| self.cx.batch_mirror_used.overlaps(a, b) || self.cx.zc_writes.iter().any(|&(x, y)| x < b && a < y));
+            COPYIN_STATS[hoist as usize].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             self.begin();
-            self.end_rendering();
-            global_barrier(self.cmd);
-            unsafe { ctx().device.cmd_copy_buffer(self.cmd, src, vbuf, &regions) };
-            for &(pbase, pbuf, poff, psize) in fwd.iter().flatten() {
-                let over: Vec<vk::BufferCopy> = spans
-                    .iter()
-                    .filter_map(|&(off, end)| {
-                        let (a, b) = (pbase.max(wlo + off), (pbase + psize).min(wlo + end));
-                        (a < b).then(|| vk::BufferCopy { src_offset: poff + (a - pbase), dst_offset: a - wlo, size: b - a })
-                    })
-                    .collect();
-                if !over.is_empty() {
-                    // (After the copy-in and the earlier forwards: they overlap.)
-                    global_barrier(self.cmd);
-                    unsafe { ctx().device.cmd_copy_buffer(self.cmd, pbuf, vbuf, &over) };
+            if hoist {
+                let pro = self.prologue_cmd();
+                unsafe { REC.cmd_copy_buffer(pro, src, vbuf, &regions) };
+                // (The forwards land after the copy-in and the earlier
+                // forwards they overlap, as below.)
+                let mut since: Vec<(u64, u64)> = regions.iter().map(|r| (r.dst_offset, r.dst_offset + r.size)).collect();
+                for (pbuf, over) in &fwd_copies {
+                    if over.iter().any(|r| since.iter().any(|&(x, y)| r.dst_offset < y && x < r.dst_offset + r.size)) {
+                        prologue_barrier(pro);
+                        since.clear();
+                    }
+                    since.extend(over.iter().map(|r| (r.dst_offset, r.dst_offset + r.size)));
+                    unsafe { REC.cmd_copy_buffer(pro, *pbuf, vbuf, over) };
+                }
+                if !fwd_copies.is_empty() && perf_on() {
+                    HOISTED_FWD[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+            } else {
+                // (After a full barrier: earlier commands of this batch may
+                // have written the source in place.)
+                self.end_rendering();
+                full_barrier!(self);
+                if !regions.is_empty() {
+                    unsafe { REC.cmd_copy_buffer(self.cx.cmd, src, vbuf, &regions) };
+                }
+                let mut since: Vec<(u64, u64)> = regions.iter().map(|r| (r.dst_offset, r.dst_offset + r.size)).collect();
+                for (pbuf, over) in &fwd_copies {
+                    if over.iter().any(|r| since.iter().any(|&(x, y)| r.dst_offset < y && x < r.dst_offset + r.size)) {
+                        full_barrier!(self);
+                        since.clear();
+                    }
+                    since.extend(over.iter().map(|r| (r.dst_offset, r.dst_offset + r.size)));
+                    unsafe { REC.cmd_copy_buffer(self.cx.cmd, *pbuf, vbuf, over) };
                     self.flushes[5] += 1;
                 }
+                unordered!(self);
             }
-            self.barrier_needed = true;
-            let vc = self.vcache.as_mut().unwrap();
+            let m = mem!(self);
+            if self.inst == 1 {
+                for &(a, b) in &abs {
+                    m.open_copyins[1].insert(a, b);
+                }
+            }
+            let vc = m.vcache.as_mut().unwrap();
             let w = vc.windows.get_mut(&k).unwrap();
             for &(a, b) in &runs {
                 bits_set(&mut w.valid, a, b, true);
@@ -4004,20 +8052,39 @@ impl Renderer {
             vc.copied += copied;
             if perf_on() {
                 let mut g = VCACHE_FILL_SITES.lock();
-                let e = g.get_or_insert_with(HashMap::new).entry((base, size, self.vc_why)).or_default();
+                let e = g.get_or_insert_with(HashMap::new).entry((base, size, self.cx.vc_why)).or_default();
                 e.0 += 1;
                 e.1 += copied;
             }
-            self.vc_why = "other";
+            self.cx.vc_why = "other";
             // The copy reads guest memory in place when it executes.
             if ctx().ext_host.is_some() {
                 for r in &regions {
-                    self.zc_reads.insert(wlo + r.dst_offset, wlo + r.dst_offset + r.size);
+                    self.zc_read(wlo + r.dst_offset, wlo + r.dst_offset + r.size);
                 }
             }
-            self.mark(|| "vertex/index data to VRAM".into());
+            if !hoist {
+                self.mark(|| "vertex/index data to VRAM".into());
+            }
+            ft.hoist = hoist;
         }
-        self.vcache.as_mut().unwrap().hits += 1;
+        ft.at(7);
+        ft.report(base, size);
+        let m = mem!(self);
+        let vc = m.vcache.as_mut().unwrap();
+        vc.hits += 1;
+        if !overwrite {
+            if let Some(w) = vc.windows.get(&k) {
+                let (b0, b1) = (((base - w.lo) >> 16) as usize, ((base + size - 1 - w.lo) >> 16) as usize);
+                let checked = w.checked[b0..=b1].iter().copied().min().unwrap_or(u64::MAX);
+                // (A fresh table once large, as `tex_paths`: the bindings of a
+                // frame are a few thousand; ~700 new ranges per second.)
+                if m.vbind.len() >= VBIND_MAX {
+                    m.vbind = FastMap::default();
+                }
+                m.vbind.insert((base, size), (k, w.part_gen(base, size), checked, vbuf, base - wlo, w.wgen, 0));
+            }
+        }
         Some((vbuf, base - wlo))
     }
 
@@ -4028,93 +8095,123 @@ impl Renderer {
     /// forwarded -- from the buffer `exclude`, from a released mirror window,
     /// from a batch whose slot may be reused, in-place or CPU-performed
     /// writes (end-of-pipe actions) -- or with the import: the caller waits.
-    fn mirror_forwards(&self, spans: &[(u64, u64)], exclude: vk::Buffer) -> Option<Vec<(u64, vk::Buffer, u64, u64)>> {
+    fn mirror_forwards(&mut self, spans: &[(u64, u64)], exclude: vk::Buffer) -> Option<Vec<(u64, vk::Buffer, u64, u64)>> {
+        self.mirror_forwards_keep(spans, exclude).filter(|(_, keep)| keep.is_empty()).map(|(out, _)| out)
+    }
+
+    /// `mirror_forwards` for a copy-in into the mirror window `exclude`:
+    /// writes the window already holds (its own mirror-resident writes) are
+    /// returned as guest ranges to leave out of the copy-in instead of
+    /// failing, unless a forward overlaps one (their order is not known).
+    fn mirror_forwards_keep(&mut self, spans: &[(u64, u64)], exclude: vk::Buffer) -> Option<(Vec<(u64, vk::Buffer, u64, u64)>, Vec<(u64, u64)>)> {
+        FWD_FAIL.set(0);
         if ctx().ext_host.is_some() || spans.is_empty() {
+            FWD_FAIL.set(1);
             return None;
         }
         let (lo, hi) = (spans[0].0, spans[spans.len() - 1].1);
         let overlaps = |w: u64, n: u64| w < hi && lo < w + n && spans.iter().any(|&(a, b)| w < b && a < w + n);
         let mut out = Vec::new();
         if cpu_writeback_in_flight(lo, hi - lo) || writeback_in_flight(lo, hi - lo) {
-            let oldest = (self.last_seq + 2).saturating_sub(SLOTS as u64);
+            let oldest = self.forward_oldest();
             for c in COMPLETIONS.lock().iter() {
-                if c.zc_writes.iter().any(|&(w, n)| overlaps(w, n)) || c.actions.iter().any(|a| spans.iter().any(|&(x, y)| a.overlaps(x, y - x))) {
+                if c.zc_writes.iter().any(|&(w, n)| overlaps(w, n)) {
+                    FWD_FAIL.set(2);
+                    return None;
+                }
+                if c.actions.iter().any(|a| spans.iter().any(|&(x, y)| a.overlaps(x, y - x))) {
+                    FWD_FAIL.set(3);
                     return None;
                 }
                 if c.writebacks.iter().any(|&(w, _, n)| overlaps(w, n)) && (c.seq < oldest || c.fence == vk::Fence::null()) {
+                    // (SOTC_PERF: reason 5 split - 5 the overlapping writes include
+                    // a device-ring copy, 8 they are all in mirror windows.)
+                    let dring_src = c.dev_writes.iter().any(|&(w, b, _, n)| overlaps(w, n) && b == self.cx.dring.buffer);
+                    FWD_FAIL.set(if c.fence == vk::Fence::null() {
+                        4
+                    } else if perf_on() && !dring_src {
+                        8
+                    } else {
+                        5
+                    });
                     return None;
                 }
                 out.extend(c.dev_writes.iter().filter(|&&(w, _, _, n)| overlaps(w, n)).copied());
             }
         }
-        out.extend(self.writebacks.iter().filter(|p| overlaps(p.base, p.size)).map(|p| (p.base, p.dev_buf, p.dev_off, p.size)));
-        let live = |b: vk::Buffer| b == self.dring.buffer || self.vcache.as_ref().is_some_and(|vc| vc.windows.values().any(|w| w.buf == b));
-        if out.iter().any(|e| e.1 == exclude || !live(e.1)) {
+        out.extend(self.cx.writebacks.iter().filter(|p| overlaps(p.base, p.size)).map(|p| (p.base, p.dev_buf, p.dev_off, p.size)));
+        let (dring, vc) = (self.cx.dring.buffer, mem!(self).vcache.as_ref());
+        let live = |b: vk::Buffer| b == dring || vc.is_some_and(|vc| vc.windows.values().any(|w| w.buf == b));
+        let (keep, out): (Vec<_>, Vec<_>) = out.into_iter().partition(|e| exclude != vk::Buffer::null() && e.1 == exclude);
+        if out.iter().any(|e| !live(e.1)) {
+            FWD_FAIL.set(6);
             return None;
         }
-        Some(out)
+        let keep: Vec<(u64, u64)> = keep.iter().map(|e| (e.0, e.0 + e.3)).collect();
+        if out.iter().any(|e| keep.iter().any(|&(a, b)| e.0 < b && a < e.0 + e.3)) {
+            FWD_FAIL.set(7);
+            return None;
+        }
+        Some((out, keep))
     }
 
     /// VRAM buffer cache statistics: (MiB allocated, windows, MiB copied in,
     /// bindings served).
-    pub fn vcache_stats(&self) -> Option<(u64, usize, u64, u64)> {
-        self.vcache.as_ref().map(|v| (v.bytes >> 20, v.windows.len(), v.copied >> 20, v.hits))
+    /// The large lookup maps per-command work probes: entries / capacity
+    /// (hash tables keep their capacity after `clear`; a sparse large table
+    /// spreads lookups over more cache lines).
+    pub fn map_sizes(&mut self) -> String {
+        let n = |len: usize, cap: usize| format!("{len}/{cap}");
+        let m = mem!(self);
+        let (vbind, chunks) = (n(m.vbind.len(), m.vbind.capacity()), n(m.writes.chunk_count(), m.writes.chunk_capacity()));
+        let im = img!(self);
+        let (images, by_base, base_gen, ready, paths) = (
+            n(im.images.len(), im.images.capacity()),
+            n(im.by_base.len(), im.by_base.capacity()),
+            n(im.base_gen.len(), im.base_gen.capacity()),
+            n(im.ready_bases.len(), im.ready_bases.capacity()),
+            n(im.tex_paths.len(), im.tex_paths.capacity()),
+        );
+        format!(
+            "lookup maps (entries/capacity): mirror bindings {vbind}, write-tracker chunks {chunks}, images {images}, images by base {by_base}, base generations {base_gen}, ready bases {ready}, texture paths {paths}, texture memo {}, upload reuse {}, graphics pipelines {}",
+            n(self.tex_memo.len(), self.tex_memo.capacity()),
+            n(self.cx.upload_reuse.len(), self.cx.upload_reuse.capacity()),
+            n(self.gfx_pipes.len(), self.gfx_pipes.capacity())
+        )
     }
 
-    /// The mirror windows of 64 MiB or more: (guest base, MiB allocated, MiB
-    /// holding current data), the current-data MiB of all windows, and the
-    /// MiB that 64 KiB / 1 / 2 / 4 MiB granules holding those pages would
-    /// take (sizing sparse binding).
-    pub fn vcache_usage(&self) -> (Vec<(u64, u64, u64)>, u64, [u64; 4]) {
-        let Some(vc) = self.vcache.as_ref() else { return (Vec::new(), 0, [0; 4]) };
-        let valid = |w: &VWindow| w.valid.iter().map(|b| b.count_ones() as u64).sum::<u64>() << 12;
-        let mut big: Vec<(u64, u64, u64)> = vc.windows.values().filter(|w| w.hi - w.lo >= 64 << 20).map(|w| (w.lo, (w.hi - w.lo) >> 20, valid(w) >> 20)).collect();
-        big.sort_by_key(|b| std::cmp::Reverse(b.1));
-        // Pages per granule: 16, 256, 512, 1024 (bit runs of the page bitmap).
-        let mut gran = [0u64; 4];
-        for w in vc.windows.values() {
-            for (i, pages) in [16usize, 256, 512, 1024].iter().enumerate() {
-                let words = (pages / 64).max(1);
-                let per = if *pages < 64 { 64 / pages } else { 1 };
-                let mut n = 0u64;
-                for chunk in w.valid.chunks(words) {
-                    if *pages < 64 {
-                        for &word in chunk {
-                            n += (0..per).filter(|k| (word >> (k * pages)) & ((1u64 << pages) - 1) != 0).count() as u64;
-                        }
-                    } else if chunk.iter().any(|&word| word != 0) {
-                        n += 1;
-                    }
-                }
-                gran[i] += n * (*pages as u64) << 12;
-            }
-        }
-        (big, vc.windows.values().map(valid).sum::<u64>() >> 20, gran.map(|b| b >> 20))
+    pub fn vcache_stats(&mut self) -> Option<(u64, usize, u64, u64)> {
+        mem!(self).vcache.as_ref().map(|v| (v.bytes >> 20, v.windows.len(), v.copied >> 20, v.hits))
     }
 
     /// GPU or CP writes to guest [lo, lo+len): mirrored pages there must be
-    /// copied in again before their next use.
-    /// The pages of [lo, lo+len) in the mirror window `buf` hold the newest
-    /// data (the GPU wrote them there); other windows overlapping the range
-    /// (neighbouring slots) were invalidated with the write.
-    fn vcache_validate(&mut self, buf: vk::Buffer, lo: u64, len: u64) {
-        let Some(vc) = self.vcache.as_mut() else { return };
-        let hi = lo.saturating_add(len.max(1));
-        for w in vc.windows.values_mut().filter(|w| w.buf == buf) {
-            let (a, b) = (lo.max(w.lo), hi.min(w.hi));
-            if a < b {
-                bits_set(&mut w.valid, ((a - w.lo) >> 12) as usize, ((b - w.lo + 0xFFF) >> 12) as usize, true);
-            }
-        }
+    /// copied in again before their next use - except in the window a GPU
+    /// write lands in (`vgen_keep`, `note_mirror_write`), whose pages there
+    /// hold the newest data.
+    fn vcache_invalidate(&mut self, lo: u64, len: u64) {
+        self.vcache_invalidate_src(lo, len, 0);
     }
 
-    fn vcache_invalidate(&mut self, lo: u64, len: u64) {
-        let Some(vc) = self.vcache.as_mut() else { return };
+    /// `vcache_invalidate` naming why (0 GPU writes, 2 CP writes, 3 remapped
+    /// memory: `VBIND_MISS_SRC_NAMES`).
+    fn vcache_invalidate_src(&mut self, lo: u64, len: u64, src: u8) {
+        let m = mem!(self);
+        let Some(vc) = m.vcache.as_mut() else { return };
         let hi = lo.saturating_add(len.max(1));
         for w in vc.windows.values_mut() {
             let (a, b) = (lo.max(w.lo), hi.min(w.hi));
             if a < b {
-                bits_set(&mut w.valid, ((a - w.lo) >> 12) as usize, ((b - w.lo + 0xFFF) >> 12) as usize, false);
+                // (The window a GPU write lands in: current there, its
+                // generation kept - `note_mirror_write`.)
+                let keep = w.buf == self.cx.vgen_keep;
+                bits_set(&mut w.valid, ((a - w.lo) >> 12) as usize, ((b - w.lo + 0xFFF) >> 12) as usize, keep);
+                if !keep {
+                    m.vgen += 1;
+                    w.wgen = m.vgen;
+                    // (A mirror write landing in another window.)
+                    let src = if self.cx.vgen_keep != vk::Buffer::null() { 4 } else { src };
+                    w.bump(a, b, m.vgen, src);
+                }
             }
         }
     }
@@ -4137,12 +8234,10 @@ impl Renderer {
         Ok(b)
     }
 
-    /// Texture view of a depth render target's depth values: copied (depth
-    /// aspect -> ring -> color image, cropped to the T# size) whenever the
-    /// depth target was written since the last copy.
-    /// A depth target's depth (or with `stencil`, stencil) values as a color
-    /// texture of the sampled format.
-    fn depth_shadow_view(&mut self, src: ImageKey, t: &Tsharp, vfmt: vk::Format, view_type: vk::ImageViewType, stencil: bool) -> Result<vk::ImageView, String> {
+    /// Texture view of a depth render target's depth (with `stencil`, its
+    /// stencil) values: copied (aspect -> ring -> color image, cropped to the
+    /// T# size) whenever the depth target was written since the last copy.
+    fn depth_shadow_view(&mut self, src: ImageKey, t: &Tsharp, vfmt: vk::Format, view_type: vk::ImageViewType, load_only: bool, stencil: bool) -> Result<vk::ImageView, String> {
         // The viewed slices of a depth array (shadow map cascades sampled as
         // a 2D array: BASE_ARRAY..=LAST_ARRAY).
         let base_layer = t.view_base_layer().min(src.layers.max(1) - 1);
@@ -4151,34 +8246,51 @@ impl Renderer {
         // depth view returns the depth in R as the R32/R16 texture would.
         // SOTC_DEPTH_COPY=1 always copies.
         static COPY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if !stencil
-            && t.width == src.width
-            && t.height == src.height
-            && matches!(view_type, vk::ImageViewType::TYPE_2D | vk::ImageViewType::TYPE_2D_ARRAY)
-            && !*COPY.get_or_init(|| std::env::var_os("SOTC_DEPTH_COPY").is_some())
-        {
-            let img = self.images.get_mut(&src).unwrap();
+        // Smaller T# read only by integer texel coordinates (e.g. the
+        // 1920x1080 view of a 2048x1152 depth target): the same texels.
+        let fits = (t.width == src.width && t.height == src.height) || (load_only && t.width <= src.width && t.height <= src.height && crate::tune::get(crate::tune::DEPTH_LOAD_VIEW) != 0);
+        if !stencil && fits && matches!(view_type, vk::ImageViewType::TYPE_2D | vk::ImageViewType::TYPE_2D_ARRAY) && !*COPY.get_or_init(|| std::env::var_os("SOTC_DEPTH_COPY").is_some()) {
+            if t.width != src.width || t.height != src.height {
+                DEPTH_VIEWS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            let img = img!(self).images.get_mut(&src).unwrap();
             return img.view(src.format, 0, view_type, false, base_layer, layer_count);
         }
         // (Depth copies: stencil-only writes since the last copy leave it
         // valid; `tune depth_ro 0` recopies after any write.)
-        let unchanged = if stencil || crate::tune::get(crate::tune::DEPTH_RO) == 0 { 0 } else { self.stencil_only.get(&src).copied().unwrap_or(0) };
-        let wgen = self.write_gen.get(&src).copied().unwrap_or(0).saturating_sub(unchanged);
+        let unchanged = if stencil || crate::tune::get(crate::tune::DEPTH_RO) == 0 { 0 } else { img!(self).stencil_only.get(&src).copied().unwrap_or(0) };
+        let wgen = img!(self).write_gen.get(&src).copied().unwrap_or(0).saturating_sub(unchanged);
         let skey = (src, t.width, t.height, vfmt);
         let dst_key = ImageKey { base: t.base ^ 0x4000_0000_0000_0000, width: t.width, height: t.height, layers: layer_count, levels: 1, format: vfmt, depth: false, ty3d: false };
-        let fresh = self.shadows.get(&skey).is_some_and(|&(k, g)| g == wgen && k == dst_key);
+        let fresh = img!(self).shadows.get(&skey).is_some_and(|&(k, g)| g == wgen && k == dst_key);
         if !fresh {
             self.init_image(dst_key)?;
             self.begin();
             self.end_rendering();
             let (w, h) = (t.width.min(src.width), t.height.min(src.height));
+            if perf_on() {
+                *DEPTH_COPY_SITES.lock().get_or_insert_with(HashMap::new).entry((src.base, src.width, src.height, src.layers, t.width, t.height, layer_count, stencil)).or_default() += 1;
+            }
+            if trace_frame() {
+                crate::info!("FRAME {} copy for sampling: {:#x} {}x{}x{} as {}x{}x{} {:?} (write generation {wgen})", if stencil { "stencil" } else { "depth" }, src.base, src.width, src.height, src.layers, t.width, t.height, layer_count, vfmt);
+            }
+            if !stencil && base_layer == 0 && layer_count == 1 && crate::tune::get(crate::tune::DEPTH_COPY_CS) != 0 && resources::storage_capable(ctx(), vfmt) && self.depth_copy_compute(src, dst_key, w, h)? {
+                self.mark(|| "depth copy for sampling (compute)".into());
+                DEPTH_VIEWS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                DEPTH_VIEWS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                img!(self).shadows.insert(skey, (dst_key, wgen));
+                let im = img!(self);
+                let d = im.images.get_mut(&dst_key).unwrap();
+                set_gpu_written!(im, d, dst_key.base);
+                let img = img!(self).images.get_mut(&dst_key).unwrap();
+                return img.view(vfmt, t.dst_sel, view_type, false, 0, layer_count);
+            }
             let bpp = if stencil { 1 } else if vfmt == vk::Format::R16_UNORM { 2 } else { 4 };
             // Through device memory: shadow maps (4096x4096, 64 MiB) do not
             // fit a host ring segment.
             let scratch = self.scratch_buffer(w as u64 * h as u64 * bpp * layer_count as u64)?;
             let off = 0;
-            global_barrier(self.cmd);
-            let c = ctx();
+            full_barrier!(self);
             let to_buf = vk::BufferImageCopy {
                 buffer_offset: off,
                 buffer_row_length: 0,
@@ -4189,56 +8301,180 @@ impl Renderer {
             };
             let to_img = vk::BufferImageCopy { image_subresource: vk::ImageSubresourceLayers { aspect_mask: vk::ImageAspectFlags::COLOR, mip_level: 0, base_array_layer: 0, layer_count }, ..to_buf };
             unsafe {
-                c.device.cmd_copy_image_to_buffer(self.cmd, self.images[&src].image, vk::ImageLayout::GENERAL, scratch, &[to_buf]);
-                global_barrier(self.cmd);
-                c.device.cmd_copy_buffer_to_image(self.cmd, scratch, self.images[&dst_key].image, vk::ImageLayout::GENERAL, &[to_img]);
+                REC.cmd_copy_image_to_buffer(self.cx.cmd, img!(self).images[&src].image, vk::ImageLayout::GENERAL, scratch, &[to_buf]);
+                full_barrier!(self);
+                REC.cmd_copy_buffer_to_image(self.cx.cmd, scratch, img!(self).images[&dst_key].image, vk::ImageLayout::GENERAL, &[to_img]);
             }
-            self.barrier_needed = true;
+            unordered!(self);
             self.mark(|| if stencil { "stencil copy for sampling".into() } else { "depth copy for sampling".into() });
-            if perf_on() {
-                *DEPTH_COPY_SITES.lock().get_or_insert_with(HashMap::new).entry((src.base, src.width, src.height, src.layers, t.width, t.height, layer_count, stencil)).or_default() += 1;
-            }
-            if trace_frame() {
-                crate::info!("FRAME {} copy for sampling: {:#x} {}x{}x{} as {}x{}x{} {:?} (write generation {wgen})", if stencil { "stencil" } else { "depth" }, src.base, src.width, src.height, src.layers, t.width, t.height, layer_count, vfmt);
-            }
-            self.shadows.insert(skey, (dst_key, wgen));
-            self.images.get_mut(&dst_key).unwrap().gpu_written = true;
+            DEPTH_VIEWS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            img!(self).shadows.insert(skey, (dst_key, wgen));
+            let im = img!(self);
+            let d = im.images.get_mut(&dst_key).unwrap();
+            set_gpu_written!(im, d, dst_key.base);
         }
-        let img = self.images.get_mut(&dst_key).unwrap();
+        let img = img!(self).images.get_mut(&dst_key).unwrap();
         img.view(vfmt, t.dst_sel, view_type, false, 0, layer_count)
     }
 
-    fn shadow_view(&mut self, src: ImageKey, t: &Tsharp, vfmt: vk::Format, store_fmt: vk::Format, view_type: vk::ImageViewType) -> Result<vk::ImageView, String> {
+    /// Debug aid (`gpuread` control): guest [base, base+size) as the GPU
+    /// sees it, written to `path` -- the pages a VRAM mirror window holds
+    /// current (GPU writes never written back included), guest memory for
+    /// the rest. Waits for all recorded work. Returns a summary.
+    pub fn gpu_read(&mut self, base: u64, size: u64, path: &std::path::Path) -> Result<String, String> {
+        if size == 0 || size > VCACHE_MAX {
+            return Err(format!("size {size:#x}: 1 byte to {VCACHE_MAX:#x}"));
+        }
+        let mut out = vec![0u8; size as usize];
+        resources::copy_from_guest(&mut out, base);
+        let win = mem!(self).vcache.as_ref().and_then(|vc| vc.windows.values().find(|w| w.lo <= base && base + size <= w.hi).map(|w| (w.lo, w.buf, w.valid.clone())));
+        let mut mirrored = 0u64;
+        if let Some((lo, buf, valid)) = win {
+            self.flush();
+            let (hbuf, hmem, ptr) = ctx().host_buffer(size, vk::BufferUsageFlags::TRANSFER_DST)?;
+            self.begin();
+            self.end_rendering();
+            full_barrier!(self);
+            let mb = vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::TRANSFER_WRITE).dst_access_mask(vk::AccessFlags::HOST_READ);
+            unsafe {
+                REC.cmd_copy_buffer(self.cx.cmd, buf, hbuf, &[vk::BufferCopy { src_offset: base - lo, dst_offset: 0, size }]);
+                REC.cmd_pipeline_barrier(self.cx.cmd, vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::HOST, vk::DependencyFlags::empty(), &[mb], &[], &[]);
+            }
+            self.flush();
+            // (Current pages only: the others may be stale or, in a sparse
+            // window, not even backed.)
+            let mut a = base;
+            while a < base + size {
+                let next = ((a >> 12) + 1) << 12;
+                let b = next.min(base + size);
+                let page = ((a - lo) >> 12) as usize;
+                if valid.get(page / 64).is_some_and(|w| w >> (page % 64) & 1 != 0) {
+                    let (o, n) = ((a - base) as usize, (b - a) as usize);
+                    unsafe { std::ptr::copy_nonoverlapping(ptr.add(o), out[o..o + n].as_mut_ptr(), n) };
+                    mirrored += b - a;
+                }
+                a = b;
+            }
+            unsafe {
+                ctx().device.destroy_buffer(hbuf, None);
+                ctx().device.free_memory(hmem, None);
+            }
+        }
+        std::fs::write(path, &out).map_err(|e| format!("{}: {e}", path.display()))?;
+        Ok(format!("{base:#x}+{size:#x} -> {} ({} KiB from a VRAM mirror window, the rest from guest memory)", path.display(), mirrored >> 10))
+    }
+
+    /// Peak segment use of the host and device rings since the last call.
+    pub fn ring_peaks(&mut self) -> ((u64, u64), (u64, u64)) {
+        (self.cx.ring.take_peak(), self.cx.dring.take_peak())
+    }
+
+    /// The depth-copy kernel's pipeline (created on first use).
+    fn depth_copy_pipe(&mut self) -> Result<(vk::DescriptorSetLayout, vk::PipelineLayout, vk::Pipeline), String> {
+        if let Some(p) = self.depth_copy_pipe {
+            return Ok(p);
+        }
+        let c = ctx();
+        let bindings = [
+            vk::DescriptorSetLayoutBinding::default().binding(0).descriptor_type(vk::DescriptorType::SAMPLED_IMAGE).descriptor_count(1).stage_flags(vk::ShaderStageFlags::COMPUTE),
+            vk::DescriptorSetLayoutBinding::default().binding(1).descriptor_type(vk::DescriptorType::STORAGE_IMAGE).descriptor_count(1).stage_flags(vk::ShaderStageFlags::COMPUTE),
+        ];
+        let set_layout = unsafe { c.device.create_descriptor_set_layout(&vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings), None) }.map_err(|e| e.to_string())?;
+        let pcr = [vk::PushConstantRange { stage_flags: vk::ShaderStageFlags::COMPUTE, offset: 0, size: 8 }];
+        let sls = [set_layout];
+        let layout = unsafe { c.device.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().set_layouts(&sls).push_constant_ranges(&pcr), None) }.map_err(|e| e.to_string())?;
+        let m = self.module(0x4445_5054_4843_5900, &gcn::translate::kernels::depth_copy_cs())?;
+        let stage = vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::COMPUTE).module(m).name(c"main");
+        let ci = vk::ComputePipelineCreateInfo::default().stage(stage).layout(layout);
+        let pipeline = unsafe { c.device.create_compute_pipelines(vk::PipelineCache::null(), &[ci], None) }.map_err(|(_, e)| format!("depth copy pipeline: {e}"))?[0];
+        self.depth_copy_pipe = Some((set_layout, layout, pipeline));
+        Ok((set_layout, layout, pipeline))
+    }
+
+    /// Copies [0, w) x [0, h) of depth image `src` into color image `dst` by
+    /// `kernels::depth_copy_cs`. False when it could not (no descriptor set
+    /// left in the batch's pool: allocating one here must not split the
+    /// batch, a draw's setup is under way): the caller transfers instead.
+    fn depth_copy_compute(&mut self, src: ImageKey, dst: ImageKey, w: u32, h: u32) -> Result<bool, String> {
+        let (set_layout, layout, pipeline) = self.depth_copy_pipe()?;
+        let c = ctx();
+        let layouts = [set_layout];
+        let ai = vk::DescriptorSetAllocateInfo::default().descriptor_pool(self.cx.desc_pool).set_layouts(&layouts);
+        let Ok(sets) = (unsafe { c.device.allocate_descriptor_sets(&ai) }) else { return Ok(false) };
+        let set = sets[0];
+        let sv = img!(self).images.get_mut(&src).unwrap().view(src.format, 0, vk::ImageViewType::TYPE_2D, false, 0, 1)?;
+        // (A format the device cannot store to: the caller transfers.)
+        let dv = match img!(self).images.get_mut(&dst).unwrap().view(dst.format, 0, vk::ImageViewType::TYPE_2D, true, 0, 1) {
+            Ok(v) => v,
+            Err(e) => {
+                static ONCE: std::sync::Once = std::sync::Once::new();
+                ONCE.call_once(|| crate::warn!("depth copy by compute unavailable ({e}): transfers instead"));
+                // (The set stays unused until the batch's pool is reset.)
+                return Ok(false);
+            }
+        };
+        let si = [vk::DescriptorImageInfo { sampler: vk::Sampler::null(), image_view: sv, image_layout: vk::ImageLayout::GENERAL }];
+        let di = [vk::DescriptorImageInfo { sampler: vk::Sampler::null(), image_view: dv, image_layout: vk::ImageLayout::GENERAL }];
+        let writes = [
+            vk::WriteDescriptorSet::default().dst_set(set).dst_binding(0).descriptor_type(vk::DescriptorType::SAMPLED_IMAGE).image_info(&si),
+            vk::WriteDescriptorSet::default().dst_set(set).dst_binding(1).descriptor_type(vk::DescriptorType::STORAGE_IMAGE).image_info(&di),
+        ];
+        let pc: Vec<u8> = [w, h].iter().flat_map(|v| v.to_le_bytes()).collect();
+        unsafe {
+            c.device.update_descriptor_sets(&writes, &[]);
+            full_barrier!(self);
+            REC.cmd_bind_pipeline(self.cx.cmd, vk::PipelineBindPoint::COMPUTE, pipeline); self.cx.bound_cs = vk::Pipeline::null();
+            REC.cmd_bind_descriptor_sets(self.cx.cmd, vk::PipelineBindPoint::COMPUTE, layout, 0, &[set], &[]);
+            REC.cmd_push_constants(self.cx.cmd, layout, vk::ShaderStageFlags::COMPUTE, 0, &pc);
+            REC.cmd_dispatch(self.cx.cmd, w.div_ceil(8), h.div_ceil(8), 1);
+        }
+        unordered!(self);
+        Ok(true)
+    }
+
+    fn shadow_view(&mut self, src: ImageKey, t: &Tsharp, vfmt: vk::Format, store_fmt: vk::Format, view_type: vk::ImageViewType, load_only: bool) -> Result<vk::ImageView, String> {
+        // Read only by integer texel coordinates (a padded target's smaller
+        // T#): the target holds the same texels (`tune shadow_load_view`).
+        let one = t.total_layers() <= 1 && src.layers == 1 && view_type == vk::ImageViewType::TYPE_2D;
+        if one && load_only {
+            SHADOW_VIEWS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if crate::tune::get(crate::tune::SHADOW_LOAD_VIEW) != 0 {
+                SHADOW_VIEWS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let img = img!(self).images.get_mut(&src).unwrap();
+                return img.view(vfmt, t.dst_sel, view_type, false, 0, 1);
+            }
+        }
         // Array/cube textures may span several render targets laid out back
         // to back in guest memory (e.g. six cube shadow maps sampled as one
         // cube array): collect the consecutive ones that cover the layers.
         let want = if matches!(t.ty, desc::T_CUBE | desc::T_1D_ARRAY | desc::T_2D_ARRAY) { t.total_layers().max(src.layers) } else { src.layers };
         let mut parts: smallvec::SmallVec<[(ImageKey, u32); 4]> = smallvec::smallvec![(src, 0u32)];
         let mut covered = src.layers;
-        let mut next = self.images.get(&src).and_then(|i| Self::image_guest_layout(&src, i)).map(|g| src.base + g.3);
+        let mut next = img!(self).images.get(&src).and_then(|i| Self::image_guest_layout(&src, i)).map(|g| src.base + g.3);
         while covered < want {
             let Some(addr) = next else { break };
-            let Some(k) = self.by_base.get(&addr).and_then(|ks| {
-                ks.iter().copied().find(|k| self.images[k].gpu_written && !k.depth && k.width == src.width && k.height == src.height && format_class(k.format) == format_class(src.format))
+            let im = img!(self);
+            let Some(k) = im.by_base.get(&addr).and_then(|ks| {
+                ks.iter().copied().find(|k| im.images[k].gpu_written && !k.depth && k.width == src.width && k.height == src.height && format_class(k.format) == format_class(src.format))
             }) else {
                 break;
             };
             parts.push((k, covered));
             covered += k.layers;
-            next = Self::image_guest_layout(&k, &self.images[&k]).map(|g| k.base + g.3);
+            next = Self::image_guest_layout(&k, &img!(self).images[&k]).map(|g| k.base + g.3);
         }
         let layers = covered.min(want).max(1);
-        let wgen: u64 = parts.iter().map(|(k, _)| self.write_gen.get(k).copied().unwrap_or(0)).sum();
+        let wgen: u64 = parts.iter().map(|(k, _)| img!(self).write_gen.get(k).copied().unwrap_or(0)).sum();
         let skey = (src, t.width, t.height, store_fmt);
         let dst_key = ImageKey { base: t.base ^ 0x8000_0000_0000_0000, width: t.width, height: t.height, layers, levels: 1, format: store_fmt, depth: false, ty3d: false };
-        let fresh = self.shadows.get(&skey).is_some_and(|&(k, g)| g == wgen && k == dst_key);
+        let fresh = img!(self).shadows.get(&skey).is_some_and(|&(k, g)| g == wgen && k == dst_key);
         if !fresh {
             self.init_image(dst_key)?;
             self.begin();
             self.end_rendering();
-            if self.barrier_needed {
-                global_barrier(self.cmd);
-                self.barrier_needed = false;
+            if self.cx.barrier_needed {
+                full_barrier!(self);
+                self.cx.barrier_needed = false;
             }
             for &(k, at) in &parts {
                 let n = k.layers.min(layers.saturating_sub(at));
@@ -4253,15 +8489,18 @@ impl Renderer {
                     extent: vk::Extent3D { width: t.width, height: t.height, depth: 1 },
                 };
                 unsafe {
-                    ctx().device.cmd_copy_image(self.cmd, self.images[&k].image, vk::ImageLayout::GENERAL, self.images[&dst_key].image, vk::ImageLayout::GENERAL, &[region]);
+                    REC.cmd_copy_image(self.cx.cmd, img!(self).images[&k].image, vk::ImageLayout::GENERAL, img!(self).images[&dst_key].image, vk::ImageLayout::GENERAL, &[region]);
                 }
             }
-            self.barrier_needed = true;
+            unordered!(self);
+            SHADOW_VIEWS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             self.mark(|| "shadow copy for sampling".into());
-            self.shadows.insert(skey, (dst_key, wgen));
-            self.images.get_mut(&dst_key).unwrap().gpu_written = true;
+            img!(self).shadows.insert(skey, (dst_key, wgen));
+            let im = img!(self);
+            let d = im.images.get_mut(&dst_key).unwrap();
+            set_gpu_written!(im, d, dst_key.base);
         }
-        let img = self.images.get_mut(&dst_key).unwrap();
+        let img = img!(self).images.get_mut(&dst_key).unwrap();
         img.view(vfmt, t.dst_sel, view_type, false, t.view_base_layer(), t.layers().max(1))
     }
 
@@ -4279,17 +8518,21 @@ impl Renderer {
             e.0 += 1;
             e.1 += us;
         }
-        let Some(off) = self.ring.alloc(data.len() as u64) else {
-            return Err(format!("upload ring full: {:#x}-byte texture {:#x} {}x{}x{} (segment {:#x})", data.len(), t.base, t.width, t.height, layers, self.ring.segment_size()));
+        // (Copies of 12-byte texels start at a multiple of 12: the ring's
+        // 16-byte alignment, raised to 48.)
+        let (bpp, block) = resources::element_bits(t.dfmt);
+        let pad = if bpp == 96 { 32 } else { 0 };
+        let Some(off) = self.cx.ring.alloc(data.len() as u64 + pad) else {
+            return Err(format!("upload ring full: {:#x}-byte texture {:#x} {}x{}x{} (segment {:#x})", data.len(), t.base, t.width, t.height, layers, self.cx.ring.segment_size()));
         };
-        self.ring.write(off, &data);
+        let off = if pad != 0 { off.next_multiple_of(48) } else { off };
+        self.cx.ring.write(off, &data);
         self.begin();
         self.end_rendering();
-        if self.barrier_needed {
-            global_barrier(self.cmd);
-            self.barrier_needed = false;
+        if self.cx.barrier_needed {
+            full_barrier!(self);
+            self.cx.barrier_needed = false;
         }
-        let (bpp, block) = resources::element_bits(t.dfmt);
         // One region per level (`read_texture` packs level after level, each
         // with all its layers).
         let mut regions: smallvec::SmallVec<[vk::BufferImageCopy; 16]> = smallvec::SmallVec::new();
@@ -4306,7 +8549,7 @@ impl Renderer {
             pos += lv.width as u64 * lv.height as u64 * (bpp / 8) as u64 * layers as u64;
         }
         unsafe {
-            ctx().device.cmd_copy_buffer_to_image(self.cmd, self.ring.buffer, self.images[&key].image, vk::ImageLayout::GENERAL, &regions);
+            REC.cmd_copy_buffer_to_image(self.cx.cmd, self.cx.ring.buffer, img!(self).images[&key].image, vk::ImageLayout::GENERAL, &regions);
         }
         // SOTC_DUMP_TEX_MATCH=<w>x<h>:<dfmt>:<nfmt>[;...]: every level of the
         // textures of that size and format as uploaded, block-compressed
@@ -4376,7 +8619,7 @@ impl Renderer {
                 );
             }
         }
-        self.barrier_needed = true;
+        unordered!(self);
         self.mark(|| "texture upload".into());
         if crate::log::enabled(crate::log::Level::Debug) {
             crate::debug!("uploaded texture {:#x} {}x{}x{} dfmt {} nfmt {} tiling {}", t.base, t.width, t.height, layers, t.dfmt, t.nfmt, t.tiling_index);
@@ -4387,19 +8630,59 @@ impl Renderer {
 
     /// Whether GPU writes recorded in the current (unsubmitted) batch overlap
     /// guest memory [base, base+size).
-    /// Whether this batch's pending write-backs (`writebacks`) may overlap
-    /// [base, base+size) (false: certainly not; see `BlockIndex`).
-    fn wb_maybe(&self, base: u64, size: u64) -> bool {
-        crate::tune::get(crate::tune::WB_INDEX) == 0 || self.wb_index.any(base, size)
+    /// A write-back this batch performs at completion (also entered in
+    /// `CP_VIEW`).
+    fn push_writeback(&mut self, w: PendingWrite) {
+        cp_view(self.inst as usize).lock().pending.insert(w.base, w.base + w.size.max(1));
+        bloom_add(&mut self.cx.wb_bloom, w.base, w.size);
+        self.cx.wb_ranges.insert(w.base, w.base.saturating_add(w.size.max(1)));
+        self.cx.writebacks.push(w);
     }
 
+    /// An in-place GPU write of this batch (also entered in `CP_VIEW`).
+    fn push_zc_write(&mut self, base: u64, len: u64) {
+        cp_view(self.inst as usize).lock().pending.insert(base, base + len.max(1));
+        self.cx.zc_writes.push((base, len));
+    }
+
+    /// An in-place GPU read of this batch (also entered in `CP_VIEW`).
+    fn zc_read(&mut self, lo: u64, hi: u64) {
+        cp_view(self.inst as usize).lock().reads.insert(lo, hi);
+        self.cx.zc_reads.insert(lo, hi);
+    }
+
+    /// Applies the mirror and upload-cache invalidations of direct CP writes
+    /// queued by `sync_write` (before any command that may use those caches).
+    fn drain_cp_writes(&mut self) {
+        let inst = self.inst as usize;
+        if !CP_WRITES_QUEUED[inst].load(std::sync::atomic::Ordering::Acquire) {
+            return;
+        }
+        let writes = {
+            let mut v = cp_view(inst).lock();
+            CP_WRITES_QUEUED[inst].store(false, std::sync::atomic::Ordering::Release);
+            std::mem::take(&mut v.cp_writes)
+        };
+        for (a, n) in writes {
+            self.vcache_invalidate_src(a, n, 2);
+            self.forget_uploads(a, n);
+        }
+    }
+
+    /// Whether either context's open batch writes [base, base+size).
     fn pending_write_overlaps(&self, base: u64, size: u64) -> bool {
-        (self.wb_maybe(base, size) && self.writebacks.iter().any(|p| p.base < base + size && base < p.base + p.size)) || self.zc_overlaps(base, size)
+        let over = |cx: &BatchCtx| (wb_maybe(cx, base, size) && cx.writebacks.iter().any(|p| p.base < base + size && base < p.base + p.size)) || cx.zc_writes.iter().any(|&(w, n)| w < base + size && base < w + n);
+        over(&self.cx) || over(&self.cx_park)
+    }
+
+    /// Whether either context's open batch reads [lo, hi) in place.
+    fn zc_reads_overlap(&self, lo: u64, hi: u64) -> bool {
+        self.cx.zc_reads.overlaps(lo, hi) || self.cx_park.zc_reads.overlaps(lo, hi)
     }
 
     /// Whether zero-copy writes recorded in this batch overlap [base, base+size).
     fn zc_overlaps(&self, base: u64, size: u64) -> bool {
-        self.zc_writes.iter().any(|&(w, n)| w < base + size && base < w + n)
+        self.cx.zc_writes.iter().any(|&(w, n)| w < base + size && base < w + n)
     }
 
     /// Whether a buffer binding uses zero-copy: large ranges (sparse scatter
@@ -4431,7 +8714,7 @@ impl Renderer {
         }
         ctx().ext_host.is_some()
             && !buffer_written(p, i)
-            && !(self.wb_maybe(base, size) && self.writebacks.iter().any(|w| w.base < base + size && base < w.base + w.size))
+            && !self.cx.writebacks.iter().any(|w| w.base < base + size && base < w.base + w.size)
             && !cpu_writeback_in_flight(base, size)
     }
 
@@ -4447,15 +8730,15 @@ impl Renderer {
             return None; // zero-copy disabled (SOTC_ZERO_COPY)
         }
         let max_range = (ctx().limits.max_storage_buffer_range as u64) & !3;
-        let span = match self.zc_spans.iter().find(|s| s.0 <= base && base < s.1) {
+        let span = match mem!(self).zc_spans.iter().find(|s| s.0 <= base && base < s.1) {
             Some(s) => (s.0, s.1, s.2),
             None => {
-                let (start, end) = crate::mem::MEM.lock().committed_span(base)?;
+                let (start, end) = crate::mem::map_read().committed_span(base)?;
                 let usage = vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST | vk::BufferUsageFlags::INDEX_BUFFER;
                 match ctx().import_host(start, end - start, usage) {
                     Ok((buf, mem)) => {
                         crate::info!("zero-copy: imported guest memory {start:#x}-{end:#x} ({} MiB)", (end - start) >> 20);
-                        self.zc_spans.push((start, end, buf, mem));
+                        mem!(self).zc_spans.push((start, end, buf, mem));
                         (start, end, buf)
                     }
                     Err(e) => {
@@ -4472,33 +8755,38 @@ impl Renderer {
     /// Drops imported spans when guest mappings changed (GPU idle first).
     fn zc_revalidate(&mut self) {
         let g = crate::mem::MAP_GEN.load(std::sync::atomic::Ordering::SeqCst);
-        if g == self.zc_gen {
+        if g == mem!(self).zc_gen {
             return;
         }
-        self.zc_gen = g;
+        mem!(self).zc_gen = g;
         // VRAM mirror pages of remapped ranges are stale.
         for (lo, hi) in crate::mem::take_map_changes() {
-            self.vcache_invalidate(lo, hi.saturating_sub(lo));
+            self.vcache_invalidate_src(lo, hi.saturating_sub(lo), 3);
         }
-        if self.zc_spans.is_empty() {
+        if mem!(self).zc_spans.is_empty() {
             return;
         }
         self.flush();
-        if let Some(vc) = self.vcache.take() {
+        if let Some(vc) = mem!(self).vcache.take() {
             for (_, w) in vc.windows {
                 // (The GPU is idle: released now.)
+                super::lazywb::release_buffer(w.buf);
                 self.retire_dirty_set(w.buf, 0);
-                unsafe {
-                    ctx().device.destroy_buffer(w.buf, None);
-                    ctx().device.free_memory(w.mem, None);
+                self.cx.sparse_binds.retain(|(b, _)| *b != w.buf);
+                unsafe { ctx().device.destroy_buffer(w.buf, None) };
+                if w.mem != vk::DeviceMemory::null() {
+                    ctx().free(w.mem);
+                }
+                if let (Some(p), Some(s)) = (mem!(self).sparse_pool.as_mut(), w.sparse) {
+                    p.give(s.bound);
                 }
             }
         }
         let c = ctx();
-        for (start, end, buf, mem) in self.zc_spans.drain(..) {
+        for (start, end, buf, mem) in mem!(self).zc_spans.drain(..) {
             unsafe {
                 c.device.destroy_buffer(buf, None);
-                c.device.free_memory(mem, None);
+                c.free(mem);
             }
             crate::debug!("zero-copy: released {start:#x}-{end:#x} (guest mappings changed)");
         }
@@ -4528,17 +8816,35 @@ impl Renderer {
     /// writes recorded in this batch are forwarded with GPU copies (in
     /// program order) on top of the guest data.
     fn upload_guest(&mut self, base: u64, size: u64) -> Result<u64, String> {
+        self.upload_guest_ex(base, size, false).map(|(_, off)| off)
+    }
+
+    /// `upload_guest`; `devcopy` (read-only data, `tune devcopy_reads`): when
+    /// the newest pending GPU write overlapping the range (this batch's, else
+    /// one in flight) covers it whole, that write's device copy instead of a
+    /// ring copy with it forwarded on top (`upload_devcopy` says which).
+    /// Returns the buffer and offset.
+    fn upload_guest_ex(&mut self, base: u64, size: u64, devcopy: bool) -> Result<(vk::Buffer, u64), String> {
+        self.cx.upload_devcopy = false;
+        self.cx.upload_hoisted = false;
         // Shader writes of submitted batches that have not reached guest
         // memory yet: forwarded from their device-ring copies (intact until
         // their slot is reused, which the queue orders after this batch)
         // rather than waited for.
         let mut inflight: Vec<(u64, vk::Buffer, u64, u64)> = Vec::new();
-        if writeback_in_flight(base, size) {
-            let oldest = (self.last_seq + 2).saturating_sub(SLOTS as u64);
+        let tf = tsc();
+        let in_flight = writeback_in_flight(base, size);
+        bpart(11, tf);
+        if in_flight {
+            let oldest = self.forward_oldest();
             let mut forward = true;
+            let mut mirror_only = false;
             for c in COMPLETIONS.lock().iter() {
                 let overlaps = |w: u64, n: u64| w < base + size && base < w + n;
                 if c.zc_writes.iter().any(|&(w, n)| overlaps(w, n)) || (c.writebacks.iter().any(|&(w, _, n)| overlaps(w, n)) && (c.seq < oldest || c.fence == vk::Fence::null())) {
+                    // (SOTC_PERF: refused for the batch's age alone, its
+                    // overlapping writes all in mirror windows.)
+                    mirror_only = perf_on() && c.fence != vk::Fence::null() && !c.zc_writes.iter().any(|&(w, n)| overlaps(w, n)) && !c.dev_writes.iter().any(|&(w, b, _, n)| overlaps(w, n) && b == self.cx.dring.buffer);
                     forward = false;
                     break;
                 }
@@ -4546,7 +8852,8 @@ impl Renderer {
             }
             // (Mirror windows hold data until they are released: only live
             // ones can be forwarded from.)
-            let live = |b: vk::Buffer| b == self.dring.buffer || self.vcache.as_ref().is_some_and(|vc| vc.windows.values().any(|w| w.buf == b));
+            let (dring, vc) = (self.cx.dring.buffer, mem!(self).vcache.as_ref());
+            let live = |b: vk::Buffer| b == dring || vc.is_some_and(|vc| vc.windows.values().any(|w| w.buf == b));
             if !inflight.iter().all(|e| live(e.1)) {
                 forward = false;
             }
@@ -4556,85 +8863,273 @@ impl Renderer {
                 let t0 = std::time::Instant::now();
                 wait_overlapping(base, size);
                 self.prof[0] += t0.elapsed();
+                if perf_on() {
+                    let i = if mirror_only { 2 } else { 0 };
+                    UPLOAD_WAITS[i].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    UPLOAD_WAITS[i + 1].fetch_add(t0.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+                }
             }
         }
-        let Some(off) = self.ring.alloc(size) else {
-            return Err(format!("ring full: {size:#x}-byte copy of {base:#x} (segment {:#x})", self.ring.segment_size()));
+        if devcopy {
+            let covers = |w: u64, n: u64| w <= base && base + size <= w + n;
+            let overlaps = |w: u64, n: u64| w < base + size && base < w + n;
+            // (This batch's writes land after those in flight.)
+            let newest = match self.cx.writebacks.iter().rev().find(|p| overlaps(p.base, p.size)) {
+                Some(p) => Some((p.base, p.dev_buf, p.dev_off, p.size)),
+                None => inflight.iter().rev().find(|e| overlaps(e.0, e.3)).copied(),
+            };
+            let align = ctx().limits.min_storage_buffer_offset_alignment.max(4);
+            if let Some((w, buf, off, n)) = newest.filter(|e| covers(e.0, e.3) && (e.2 + (base - e.0)) % align == 0) {
+                let _ = n;
+                self.cx.upload_forwarded = false;
+                self.cx.upload_devcopy = true;
+                return Ok((buf, off + (base - w)));
+            }
+        }
+        let Some(off) = self.cx.ring.alloc(size) else {
+            return Err(format!("ring full: {size:#x}-byte copy of {base:#x} (segment {:#x})", self.cx.ring.segment_size()));
         };
-        let t0 = std::time::Instant::now();
-        self.ring.write_guest(off, base, size);
-        self.prof[2] += t0.elapsed();
-        self.upload_forwarded = false;
-        let regions: Vec<(vk::Buffer, vk::BufferCopy)> = inflight
-            .iter()
-            .copied()
-            .chain(self.writebacks.iter().map(|p| (p.base, p.dev_buf, p.dev_off, p.size)))
-            .filter_map(|(pbase, buf, dev_off, psize)| {
-                let (lo, hi) = (pbase.max(base), (pbase + psize).min(base + size));
-                (lo < hi).then(|| (buf, vk::BufferCopy { src_offset: dev_off + (lo - pbase), dst_offset: off + (lo - base), size: hi - lo }))
-            })
-            .collect();
-        if !regions.is_empty() {
-            self.flushes[5] += 1;
-            self.begin();
-            self.end_rendering();
-            let c = ctx();
-            // Later writes win: each byte comes from the newest region
-            // covering it, so the regions are cut, newest first, into the
-            // disjoint pieces not covered by a newer one (the same bytes as
-            // copying all of them in order) and copied after one barrier
-            // (shader writes and earlier forwards first). A barrier per
-            // region (or per overlap: the same buffer is often written by
-            // many dispatches) made this the source of ~90% of all barriers,
-            // ~19,000 a frame in the Shrine.
-            if crate::tune::get(crate::tune::FWD_PIECES) != 0 {
-                global_barrier(self.cmd);
-                let pieces = newest_pieces(&regions);
-                let mut i = 0;
-                while i < pieces.len() {
-                    let buf = pieces[i].0;
-                    let run: Vec<vk::BufferCopy> = pieces[i..].iter().take_while(|p| p.0 == buf).map(|p| p.1).collect();
-                    unsafe { c.device.cmd_copy_buffer(self.cmd, buf, self.ring.buffer, &run) };
-                    i += run.len();
-                }
-            } else {
-                for (buf, r) in &regions {
-                    global_barrier(self.cmd);
-                    unsafe { c.device.cmd_copy_buffer(self.cmd, *buf, self.ring.buffer, std::slice::from_ref(r)) };
-                }
-            }
-            self.barrier_needed = true;
-            self.upload_forwarded = true;
-            self.mark(|| "pending-write forwards".into());
+        let t0 = perf_now();
+        let tc = tsc();
+        self.ring_copy(off, base, size);
+        let tc = bpart(12, tc);
+        if let Some(t0) = t0 {
+            self.prof[2] += t0.elapsed();
         }
-        Ok(off)
+        let regions: Vec<(vk::Buffer, vk::BufferCopy)> = if inflight.is_empty() && !wb_maybe(&self.cx, base, size) {
+            Vec::new()
+        } else {
+            inflight
+                .iter()
+                .copied()
+                .chain(self.cx.writebacks.iter().map(|p| (p.base, p.dev_buf, p.dev_off, p.size)))
+                .filter_map(|(pbase, buf, dev_off, psize)| {
+                    let (lo, hi) = (pbase.max(base), (pbase + psize).min(base + size));
+                    (lo < hi).then(|| (buf, vk::BufferCopy { src_offset: dev_off + (lo - pbase), dst_offset: off + (lo - base), size: hi - lo }))
+                })
+                .collect()
+        };
+        bpart(13, tc);
+        // (`tune hoist_fwd`: forwards from batches in flight only go into the
+        // prologue, which runs behind them - the range is complete before the
+        // batch, no barrier in it. With a write of this batch over the range
+        // all are recorded in the batch, in landing order.)
+        let hoist = !regions.is_empty()
+            && crate::tune::get(crate::tune::HOIST_FWD) != 0
+            && crate::tune::get(crate::tune::PROLOGUE) != 0
+            && !(wb_maybe(&self.cx, base, size) && self.cx.writebacks.iter().any(|p| p.base < base + size && base < p.base + p.size));
+        self.cx.upload_forwarded = !regions.is_empty() && !hoist;
+        self.cx.upload_hoisted = hoist;
+        if perf_detail() && !regions.is_empty() {
+            let mut g = FORWARD_SITES.lock();
+            let m = g.get_or_insert_with(HashMap::new);
+            let over = |w: u64, n: u64| w < base + size && base < w + n;
+            let shader = self.cx.cur_shader;
+            for &(pbase, _, _, psize) in inflight.iter().filter(|e| over(e.0, e.3)) {
+                *m.entry(format!("{base:#x}+{size:#x} read by {shader:#x}: {pbase:#x}+{psize:#x} written in a batch in flight")).or_default() += 1;
+            }
+            for p in self.cx.writebacks.iter().filter(|p| over(p.base, p.size)) {
+                *m.entry(format!("{base:#x}+{size:#x} read by {shader:#x}: {:#x}+{:#x} written in this batch ({})", p.base, p.size, if p.mirror { "mirror" } else { "device-ring copy" })).or_default() += 1;
+            }
+        }
+        if hoist {
+            // (In landing order; one over an earlier one's range behind a
+            // barrier, as in `flush_forwards`.)
+            let pro = self.prologue_cmd();
+            let mut since: smallvec::SmallVec<[(u64, u64); 8]> = smallvec::SmallVec::new();
+            for (buf, r) in &regions {
+                let (a, b) = (r.dst_offset, r.dst_offset + r.size);
+                if since.iter().any(|&(x, y)| a < y && x < b) {
+                    prologue_barrier(pro);
+                    since.clear();
+                }
+                since.push((a, b));
+                unsafe { REC.cmd_copy_buffer(pro, *buf, self.cx.ring.buffer, std::slice::from_ref(r)) };
+            }
+            if perf_on() {
+                HOISTED_FWD[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+        } else if !regions.is_empty() {
+            // Recorded by `flush_forwards` before the copy is used: the
+            // forwards of all of a draw's bindings under one barrier.
+            self.flushes[5] += 1;
+            self.cx.fwd_pending.extend(regions);
+        }
+        Ok((self.cx.ring.buffer, off))
     }
 
-    /// A ring copy of read-only guest [base, base+size) made earlier in this
-    /// batch and CPU epoch that no GPU write has reached since (`tune
-    /// upload_memo`; GPU writes stamp their pages, CPU writes start a new
-    /// epoch).
-    fn upload_memo_get(&mut self, base: u64, size: u64) -> Option<u64> {
-        let key = (self.batch, self.cpu_epoch);
-        if self.upload_memo_key != key {
-            self.upload_memo.clear();
-            self.upload_memo_key = key;
+    /// Copies guest [addr, addr+n) to ring offset `off`: by the copy thread
+    /// (`tune async_copies`; the batch's submit waits for it) or now.
+    fn ring_copy(&mut self, off: u64, addr: u64, n: u64) {
+        if crate::tune::get(crate::tune::ASYNC_COPIES) != 0 && n != 0 {
+            // (The newest queued copy of the batch: 0 for one made at once.)
+            self.cx.batch_copies = self.cx.batch_copies.max(super::copier::copy(unsafe { self.cx.ring.ptr.add(off as usize) }, addr, n as usize));
+        } else {
+            self.cx.ring.write_guest(off, addr, n);
+        }
+    }
+
+    /// `upload_guest` for data shaders only read: copies of up to
+    /// `BAR_UPLOAD_MAX` bytes that need no forwards (no GPU write to the range
+    /// pending in this batch or in flight) go to the device-local BAR ring
+    /// while its segment has room, so shaders read them from VRAM rather than
+    /// over PCIe. Returns the ring buffer and offset.
+    fn upload_guest_ro(&mut self, base: u64, size: u64) -> Result<(vk::Buffer, u64), String> {
+        if size <= BAR_UPLOAD_MAX && crate::tune::get(crate::tune::BAR_UPLOADS) != 0 && self.cx.bar.is_some() && !self.cx.writebacks.iter().any(|p| p.base < base + size && base < p.base + p.size) && !writeback_in_flight(base, size) {
+            let r = self.cx.bar.as_mut().unwrap();
+            match r.alloc(size) {
+                Some(off) => {
+                    let t0 = perf_now();
+                    r.write_guest(off, base, size);
+                    let buf = r.buffer;
+                    if let Some(t0) = t0 {
+                        self.prof[2] += t0.elapsed();
+                    }
+                    self.cx.upload_forwarded = false;
+                    self.cx.upload_hoisted = false;
+                    self.cx.upload_devcopy = false;
+                    self.bar_uploads.0 += 1;
+                    self.bar_uploads.1 += size;
+                    return Ok((buf, off));
+                }
+                None => self.bar_uploads.2 += 1,
+            }
+        }
+        let r = self.upload_guest_ex(base, size, crate::tune::get(crate::tune::DEVCOPY_READS) != 0)?;
+        if perf_detail() && !self.cx.upload_devcopy && r.0 == self.cx.ring.buffer {
+            // (SOTC_PERF=2: copies whose guest bytes equal the previous copy's.)
+            super::copier::wait(self.cx.batch_copies);
+            let h = resources::hash_slice(size, unsafe { std::slice::from_raw_parts(self.cx.ring.ptr.add(r.1 as usize), size as usize) });
+            let stamp = mem!(self).writes.stamp();
+            let prev = {
+                let mut g = UPLOAD_HASHES.lock();
+                let m = g.get_or_insert_with(HashMap::new);
+                if m.len() > 1 << 16 {
+                    m.clear();
+                }
+                m.insert((base, size), (h, stamp))
+            };
+            if prev.is_some_and(|p| p.0 == h) {
+                UPLOADS_UNCHANGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            // (Neither GPU nor CPU writes found since the previous copy: a
+            // copy kept from then would still be current.)
+            if let Some((_, s)) = prev {
+                if !mem!(self).writes.gpu_written_since(base, size, s) && !mem!(self).writes.cpu_changed_since(base, size, s, false).0 {
+                    UPLOADS_REUSABLE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
+        }
+        Ok(r)
+    }
+
+    /// The ring offset of this batch's copy of [base, base+size) when a
+    /// read-only binding can use it: copied in the current CPU epoch (within
+    /// one, guest memory changes only through GPU and CP writes), with no
+    /// write registered in the range since (GPU writes, write-backs, harvested
+    /// CPU writes; CP writes drop entries in `forget_uploads`), by the same
+    /// CP queue (another queue's CP may write the range between its copy and
+    /// this command without either ordering against the other). Copies that
+    /// needed forwards are not kept (their GPU copies belong to one command).
+    fn reused_upload(&mut self, base: u64, size: u64) -> Option<(vk::Buffer, u64)> {
+        self.drain_cp_writes();
+        if self.cx.upload_reuse_epoch != mem!(self).cpu_epoch {
+            self.cx.upload_reuse.clear();
+            self.cx.reuse_bloom = [0; 16];
+            self.cx.upload_reuse_epoch = mem!(self).cpu_epoch;
             return None;
         }
-        let &(off, stamp) = self.upload_memo.get(&(base, size))?;
-        if self.writes.gpu_written_since(base, size, stamp) || writeback_in_flight(base, size) || (self.wb_maybe(base, size) && self.writebacks.iter().any(|w| w.base < base + size && base < w.base + w.size)) {
-            self.upload_memo.remove(&(base, size));
+        let &(bytes, buf, off, stamp, queue, batch, slot) = self.cx.upload_reuse.get(&base)?;
+        if queue != self.cx.cmd_queue {
             return None;
         }
-        Some(off)
+        // (An earlier batch's copy: from its kept segments, `tune upload_xbatch`.)
+        let earlier = batch != self.cx.batch;
+        if earlier && (slot == usize::MAX || batch + upload_xbatch() < self.cx.batch) {
+            return None;
+        }
+        if bytes < size || mem!(self).writes.gpu_written_since(base, bytes, stamp) {
+            self.cx.upload_reuse.remove(&base);
+            return None;
+        }
+        if earlier {
+            self.upload_xreused += 1;
+        }
+        self.upload_reused.0 += 1;
+        self.upload_reused.1 += size;
+        Some((buf, off))
+    }
+
+    /// Remembers a read-only binding's fresh ring copy for `reused_upload`.
+    fn note_upload(&mut self, base: u64, size: u64, buf: vk::Buffer, off: u64) {
+        if self.cx.upload_forwarded || crate::tune::get(crate::tune::UPLOAD_REUSE) == 0 {
+            return;
+        }
+        if self.cx.upload_reuse_epoch != mem!(self).cpu_epoch {
+            self.cx.upload_reuse.clear();
+            self.cx.reuse_bloom = [0; 16];
+            self.cx.upload_reuse_epoch = mem!(self).cpu_epoch;
+        }
+        // (Later batches only reuse copies in the host upload ring - its
+        // segments outlive their readers, `RING_SEGS` - that no queued
+        // end-of-pipe write may have changed since.)
+        let later = buf == self.cx.ring.buffer && self.cx.ring_segs == RING_SEGS && upload_xbatch() != 0 && !self.cx.eop_spans.iter().any(|&(a, n, _)| a < base + size && base < a + n);
+        let slot = if later { self.cx.cur } else { usize::MAX };
+        bloom_add(&mut self.cx.reuse_bloom, base, size);
+        self.cx.upload_reuse.insert(base, (size, buf, off, mem!(self).writes.stamp(), self.cx.cmd_queue, self.cx.batch, slot));
+    }
+
+    /// The CP wrote guest [addr, addr+len) directly: copies of it are stale.
+    fn forget_uploads(&mut self, addr: u64, len: u64) {
+        let end = addr + len.max(1);
+        if self.cx.upload_reuse.is_empty() || !bloom_maybe(&self.cx.reuse_bloom, addr, len) {
+            return;
+        }
+        if perf_on() {
+            FORGETS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            FORGETS[1].fetch_add(self.cx.upload_reuse.len() as u64, std::sync::atomic::Ordering::Relaxed);
+        }
+        self.cx.upload_reuse.retain(|&b, e| b >= end || b + e.0 <= addr);
+    }
+
+    /// Records the forwards `upload_guest` queued: shader writes before the
+    /// first copy; earlier forwards before a copy only where it overlaps
+    /// them (later writes land later). Their ring ranges are fresh, used only
+    /// by the command that asked for them, which comes after this.
+    fn flush_forwards(&mut self) {
+        if self.cx.fwd_pending.is_empty() {
+            return;
+        }
+        let mut regions = std::mem::take(&mut self.cx.fwd_pending);
+        // (`tune fwd_pieces`: the regions cut, newest first, into the
+        // disjoint pieces that give the same bytes - one barrier for all;
+        // the same buffers are written by many dispatches, and a barrier per
+        // overlap was ~90% of all barriers in SotC's Shrine, 8c5a81c.)
+        if crate::tune::get(crate::tune::FWD_PIECES) != 0 && regions.len() > 1 {
+            regions = newest_pieces(&regions);
+        }
+        self.begin();
+        self.end_rendering();
+        let mut since: smallvec::SmallVec<[(u64, u64); 8]> = smallvec::SmallVec::new();
+        for (buf, r) in &regions {
+            let (a, b) = (r.dst_offset, r.dst_offset + r.size);
+            if since.is_empty() || since.iter().any(|&(x, y)| a < y && x < b) {
+                full_barrier!(self);
+                since.clear();
+            }
+            since.push((a, b));
+            unsafe { REC.cmd_copy_buffer(self.cx.cmd, *buf, self.cx.ring.buffer, std::slice::from_ref(r)) };
+        }
+        unordered!(self);
+        self.mark(|| "pending-write forwards".into());
     }
 
     /// Submits the batch first if the ring segments may not fit `host` and
     /// `dev` more bytes (a draw/dispatch cannot be split across batches).
     fn reserve(&mut self, host: u64, dev: u64) {
-        let need_host = host + self.ring.segment_size() / 8;
-        let need_dev = dev + self.dring.segment_size() / 8;
-        if self.ring.remaining() < need_host || self.dring.remaining() < need_dev {
+        let need_host = host + self.cx.ring.segment_size() / 8;
+        let need_dev = dev + self.cx.dring.segment_size() / 8;
+        if self.cx.ring.remaining() < need_host || self.cx.dring.remaining() < need_dev {
             self.flushes[2] += 1;
             self.submit_batch(Vec::new());
         }
@@ -4642,25 +9137,49 @@ impl Renderer {
 
     /// Upper bound of ring bytes texture uploads of a draw/dispatch may need
     /// (images not produced by the GPU; reloads of stale render targets).
-    fn texture_upload_estimate(&self, stages: &[&Prepared]) -> u64 {
+    fn texture_upload_estimate(&mut self, stages: &[&Prepared]) -> u64 {
         // (Not skippable when the ring has room: a large estimate submits
         // the batch first, which also leaves the next batch's device ring
         // free for the texture's GPU detiling -- without that, a 64 MiB
         // shadow map sampled from guest memory every frame fell back to the
         // CPU detiler, ~150 ms per frame.)
         let mut n = 0u64;
+        // (`tune tex_memo_first`: sampled textures the memo answers for were
+        // validated in this epoch - no upload; the entries go into
+        // `memo_seen` for `prepare_guest_reads` and the descriptors.)
+        let memo_first = crate::tune::get(crate::tune::TEX_MEMO_FIRST) != 0;
+        if memo_first {
+            self.memo_seen.clear();
+        }
         for p in stages {
             for b in &p.translated.out.bindings {
                 if let BindingKind::Image(i) | BindingKind::StorageImage(i) = b.kind {
                     if let ResolvedRes::Image(t) = &p.resources[i] {
+                        if memo_first && b.kind == BindingKind::Image(i) && self.tex_memo_valid(t, p.load_only.get(i).copied().unwrap_or(false)) {
+                            continue;
+                        }
                         // Images that are GPU-produced or already validated this epoch need no upload.
-                        let ready = self.by_base.get(&t.base).is_some_and(|ks| {
+                        // (A base found ready counts as ready for the rest of
+                        // the CPU epoch: an estimate, a short one is retried.)
+                        if img!(self).ready_bases.get(&t.base) == Some(&mem!(self).cpu_epoch) {
+                            continue;
+                        }
+                        let im = img!(self);
+                        let epoch = mem!(self).epoch;
+                        let ready = im.by_base.get(&t.base).is_some_and(|ks| {
                             ks.iter().any(|k| {
-                                let img = &self.images[k];
-                                (img.gpu_written && !img.guest_newer) || (!img.gpu_written && img.upload_batch == self.epoch)
+                                let img = &im.images[k];
+                                (img.gpu_written && !img.guest_newer) || (!img.gpu_written && img.upload_batch == epoch)
                             })
                         });
-                        if !ready {
+                        if ready {
+                            let cpu_epoch = mem!(self).cpu_epoch;
+                            let ready_bases = &mut img!(self).ready_bases;
+                            if ready_bases.len() > 1 << 14 {
+                                ready_bases.clear();
+                            }
+                            ready_bases.insert(t.base, cpu_epoch);
+                        } else {
                             let layers = if t.ty == desc::T_3D { t.depth } else { t.total_layers() }.max(1);
                             n += resources::texture_bytes(t, layers).min(64 << 20);
                         }
@@ -4673,6 +9192,10 @@ impl Renderer {
 
     /// Ring bytes a draw/dispatch's buffer bindings need (host, device).
     fn binding_bytes(&self, stages: &[&Prepared]) -> (u64, u64) {
+        // (Without zero-copy no binding is in place: the prepared count.)
+        if ctx().ext_host.is_none() && crate::tune::get(crate::tune::RING_BYTES_AHEAD) != 0 {
+            return stages.iter().fold((0, 0), |(h, d), p| (h + p.ring_bytes.0, d + p.ring_bytes.1));
+        }
         let (mut host, mut dev) = (0u64, 0u64);
         for p in stages {
             for b in &p.translated.out.bindings {
@@ -4683,28 +9206,6 @@ impl Renderer {
                         }
                         if self.in_place(p, i, v.base, v.size().max(4)) {
                             continue; // in place (or copied below if the import fails)
-                        }
-                        // Read-only data from a VRAM mirror window takes no
-                        // ring space (the descriptor retry covers a window
-                        // that cannot be made).
-                        let est = crate::tune::get(crate::tune::RING_EST);
-                        if !buffer_written(p, i) && ctx().ext_host.is_none() && v.size() >= vc_min(false) && est != 0 {
-                            continue;
-                        }
-                        // Written data the shader works on in its mirror (as
-                        // `write_descriptors` binds it): the host ring holds
-                        // its write-back copy, reserved once per range and
-                        // batch, and the device ring only its page bitmap.
-                        if buffer_written(p, i) && ctx().ext_host.is_none() && est >= 2 && v.base % 16 == 0 && p.scatter.is_none_or(|(_, d)| d != i) {
-                            let extent = guest_extent(v.base, v.size().max(4));
-                            if (vc_min(true)..=VCACHE_MAX).contains(&extent) {
-                                if !self.mirror_write_back_registered(v.base, extent) {
-                                    let words = ((v.base & 0xFFF) + extent).div_ceil(4096).div_ceil(32) * 4;
-                                    host += extent.next_multiple_of(256) + words.next_multiple_of(256);
-                                    dev += words.next_multiple_of(256);
-                                }
-                                continue;
-                            }
                         }
                         let size = v.size().clamp(4, 64 << 20).next_multiple_of(256);
                         host += size;
@@ -4745,11 +9246,12 @@ impl Renderer {
         // contents back would corrupt it).
         // Only images in the stale index can be newer than guest memory.
         let frame = super::FRAMES.load(std::sync::atomic::Ordering::Relaxed);
-        if self.stale_aged != frame {
-            self.stale_aged = frame;
-            let mut stale = std::mem::take(&mut self.stale);
+        if mem!(self).stale_aged != frame {
+            mem!(self).stale_aged = frame;
+            self.cx.attach_marked = false;
+            let mut stale = std::mem::take(&mut mem!(self).stale);
             for ks in stale.values_mut() {
-                ks.retain(|k| match self.images.get_mut(k) {
+                ks.retain(|k| match img!(self).images.get_mut(k) {
                     Some(i) => {
                         if i.guest_stale && i.last_write_frame + 2 < frame {
                             i.guest_stale = false;
@@ -4760,27 +9262,56 @@ impl Renderer {
                 });
             }
             stale.retain(|_, ks| !ks.is_empty());
-            self.stale = stale;
+            mem!(self).stale_ivals = stale.values().flatten().map(|k| Self::stale_ival(k, img!(self).images.get(k).and_then(|i| Self::image_guest_layout(k, i)).map(|g| g.3))).collect();
+            mem!(self).stale_sorted = false;
+            mem!(self).stale = stale;
         }
+        // (No stale image near this memory: nothing to write back.)
+        let end = base.saturating_add(size);
+        if !mem!(self).stale_sorted {
+            mem!(self).stale_ivals.sort_unstable();
+            mem!(self).stale_span_max = mem!(self).stale_ivals.iter().filter(|e| e.1 != u64::MAX).map(|e| e.1 - e.0).max().unwrap_or(0);
+            mem!(self).stale_unbounded_lo = mem!(self).stale_ivals.iter().filter(|e| e.1 == u64::MAX).map(|e| e.0).min().unwrap_or(u64::MAX);
+            mem!(self).stale_sorted = true;
+        }
+        let m = mem!(self);
+        let near = || {
+            let i0 = m.stale_ivals.partition_point(|e| e.0 < base.saturating_sub(m.stale_span_max));
+            m.stale_ivals[i0..].iter().take_while(|e| e.0 < end).any(|e| base < e.1)
+        };
+        if perf_on() {
+            WB_IMAGES[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            WB_IMAGES[1].fetch_add(m.stale_ivals.len() as u64, std::sync::atomic::Ordering::Relaxed);
+        }
+        if m.stale_unbounded_lo >= end && !near() {
+            return;
+        }
+        // (The stale images near the range, then their state.)
+        let near_keys: smallvec::SmallVec<[ImageKey; 8]> = m.stale.range(base.saturating_sub(m.stale_max)..base + size).flat_map(|(_, ks)| ks.iter().copied()).collect();
+        if near_keys.is_empty() {
+            return;
+        }
+        let im = img!(self);
         let mut keys: Vec<ImageKey> = Vec::new();
-        for ks in self.stale.range(base.saturating_sub(self.stale_max)..base + size).map(|(_, ks)| ks) {
-            for &k in ks {
-                let Some(i) = self.images.get(&k) else { continue };
-                if i.guest_stale && !i.guest_newer && !k.ty3d && Self::image_guest_layout(&k, i).is_some_and(|g| base < k.base + g.3) {
-                    keys.push(k);
-                }
+        for k in near_keys {
+            let Some(i) = im.images.get(&k) else { continue };
+            if i.guest_stale && !i.guest_newer && !k.ty3d && Self::image_guest_layout(&k, i).is_some_and(|g| base < k.base + g.3) {
+                keys.push(k);
             }
         }
+        if !keys.is_empty() {
+            self.cx.attach_marked = false;
+        }
         for key in keys {
-            let Some((bpp, mode, ph, total)) = Self::image_guest_layout(&key, &self.images[&key]) else { continue };
+            let Some((_, _, _, total)) = Self::image_guest_layout(&key, &img!(self).images[&key]) else { continue };
             // The title wrote this memory since the image was rendered: it
             // freed the surface and reused the memory (e.g. heap blocks), so
             // the contents are dead. (Our own CPU-path write-backs complete
             // before the image can become stale again, whose baseline
             // harvest then consumes them.)
             {
-                let since = self.images[&key].stale_stamp;
-                if self.writes.cpu_written_since(key.base, total, since).0 {
+                let since = img!(self).images[&key].stale_stamp;
+                if mem!(self).writes.cpu_written_since(key.base, total, since).0 {
                     static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
                     if N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 32 {
                         crate::info!("write-back of {:#x} {}x{} {:?} skipped: the CPU wrote its memory since it was rendered (reused)", key.base, key.width, key.height, key.format);
@@ -4788,71 +9319,48 @@ impl Renderer {
                     self.reused_skips += 1;
                     // Guest memory is now the newer copy: reloaded into the
                     // image should the title use a surface here again.
-                    if let Some(i) = self.images.get_mut(&key) {
+                    if let Some(i) = img!(self).images.get_mut(&key) {
                         i.guest_stale = false;
                         i.guest_newer = true;
+                        img!(self).newer_gen += 1;
+                        bump_base!(img!(self), key.base);
                     }
                     continue;
                 }
             }
-            let lin_slice = key.width as u64 * key.height as u64 * (bpp / 8) as u64;
-            // GPU path: copy the image to the device ring and tile it in place
-            // into guest memory (ordered with later GPU readers; CPU readers
-            // wait for the batch like any in-place write).
-            let lin_bytes = lin_slice * key.layers.max(1) as u64;
-            // Device ring: the linear copy of the image and the tiled surface.
-            let need = lin_bytes + total + 8192;
-            // (Tiling into guest memory on the GPU needs the import.)
-            let gpu_tiling = Self::gpu_remap_eligible(bpp) && ctx().ext_host.is_some();
-            if gpu_tiling && self.dring.remaining() < need {
-                self.flushes[2] += 1;
-                self.submit_batch(Vec::new());
-            }
-            let gpu_off = (gpu_tiling && self.dring.remaining() >= need).then(|| self.dring.alloc(lin_bytes)).flatten();
-            if let Some(lin_off) = gpu_off {
-                self.begin();
-                self.end_rendering();
-                global_barrier(self.cmd);
-                let region = vk::BufferImageCopy {
-                    buffer_offset: lin_off,
-                    buffer_row_length: 0,
-                    buffer_image_height: 0,
-                    image_subresource: vk::ImageSubresourceLayers {
-                        aspect_mask: if key.depth { vk::ImageAspectFlags::DEPTH } else { vk::ImageAspectFlags::COLOR },
-                        mip_level: 0,
-                        base_array_layer: 0,
-                        layer_count: key.layers,
-                    },
-                    image_offset: vk::Offset3D::default(),
-                    image_extent: vk::Extent3D { width: key.width, height: key.height, depth: 1 },
-                };
-                unsafe { ctx().device.cmd_copy_image_to_buffer(self.cmd, self.images[&key].image, vk::ImageLayout::GENERAL, self.dring.buffer, &[region]) };
-                match self.gpu_remap(&key, true, lin_off) {
-                    Ok(true) => {
-                        self.zc_writes.push((key.base, total));
-                        self.writes.note_gpu_write(key.base, total);
-                        self.note_pending_gpu_write(key.base, total);
-                        self.images.get_mut(&key).unwrap().guest_stale = false;
-                        self.epoch += 1;
-                        self.gpu_remaps[1] += 1;
-                        continue;
-                    }
-                    Ok(false) => {}
-                    Err(e) => self.report(format!("GPU render target tiling failed: {e}")),
-                }
-            }
-            if self.ring.remaining() < lin_slice * key.layers as u64 + 4096 {
-                self.submit_batch(Vec::new());
-            }
-            let Some(off) = self.ring.alloc(lin_slice * key.layers as u64) else {
-                self.report(format!("render target write-back {:#x} too large for the ring", key.base));
-                continue;
-            };
+            let _ = self.write_back_image(key);
+        }
+    }
+
+    /// Writes image `key` (newer than guest memory) back to its guest
+    /// surface in its tiled layout: on the GPU when it can (into the imported
+    /// guest memory, or into the VRAM mirror, written back at the batch end),
+    /// else on the CPU after its batch (submits and waits). Returns whether
+    /// it went on the GPU.
+    fn write_back_image(&mut self, key: ImageKey) -> bool {
+        let Some((bpp, mode, ph, total)) = Self::image_guest_layout(&key, &img!(self).images[&key]) else { return false };
+        let lin_slice = key.width as u64 * key.height as u64 * (bpp / 8) as u64;
+        // GPU path: copy the image to the device ring and tile it in place
+        // into guest memory (ordered with later GPU readers; CPU readers
+        // wait for the batch like any in-place write).
+        let lin_bytes = lin_slice * key.layers.max(1) as u64;
+        // Device ring: the linear copy of the image and the tiled surface.
+        let need = lin_bytes + total + 8192;
+        // (On the GPU: into the imported guest memory, or into the VRAM
+        // mirror, see `gpu_remap`.)
+        let mirrored = ctx().ext_host.is_none();
+        let gpu_tiling = Self::gpu_remap_eligible(bpp) && (!mirrored || (mirror_tiling_on() && total <= VCACHE_MAX));
+        if gpu_tiling && self.cx.dring.remaining() < need {
+            self.flushes[2] += 1;
+            self.submit_batch(Vec::new());
+        }
+        let gpu_off = (gpu_tiling && self.cx.dring.remaining() >= need).then(|| self.cx.dring.alloc(lin_bytes)).flatten();
+        if let Some(lin_off) = gpu_off {
             self.begin();
             self.end_rendering();
-            global_barrier(self.cmd);
+            full_barrier!(self);
             let region = vk::BufferImageCopy {
-                buffer_offset: off,
+                buffer_offset: lin_off,
                 buffer_row_length: 0,
                 buffer_image_height: 0,
                 image_subresource: vk::ImageSubresourceLayers {
@@ -4864,32 +9372,80 @@ impl Renderer {
                 image_offset: vk::Offset3D::default(),
                 image_extent: vk::Extent3D { width: key.width, height: key.height, depth: 1 },
             };
-            unsafe { ctx().device.cmd_copy_image_to_buffer(self.cmd, self.images[&key].image, vk::ImageLayout::GENERAL, self.ring.buffer, &[region]) };
-            self.flush_for(1);
-            let t0 = std::time::Instant::now();
-            let lin = unsafe { std::slice::from_raw_parts(self.ring.ptr.add(off as usize), (lin_slice * key.layers as u64) as usize) };
-            let slice = total / key.layers as u64;
-            let mut tiled = vec![0u8; total as usize];
-            resources::copy_from_guest(&mut tiled, key.base);
-            for l in 0..key.layers as u64 {
-                let src = &lin[(l * lin_slice) as usize..((l + 1) * lin_slice) as usize];
-                let dst = &mut tiled[(l * slice) as usize..((l + 1) * slice) as usize];
-                tiling::tile_slice(src, dst, key.width, key.height, key.width, ph, bpp, mode);
-            }
-            resources::copy_to_guest(&tiled, key.base);
-            self.writes.note_gpu_write(key.base, total);
-            // (A new baseline: these CPU writes are ours, not the title's.)
-            let (_, stamp) = self.writes.cpu_written_since(key.base, total, u64::MAX);
-            if let Some(i) = self.images.get_mut(&key) {
-                i.stale_stamp = stamp;
-            }
-            self.prof[1] += t0.elapsed();
-            self.images.get_mut(&key).unwrap().guest_stale = false;
-            self.epoch += 1;
-            if crate::log::enabled(crate::log::Level::Debug) {
-                crate::debug!("render target {:#x} {}x{} {:?} written back to guest memory", key.base, key.width, key.height, key.format);
+            unsafe { REC.cmd_copy_image_to_buffer(self.cx.cmd, img!(self).images[&key].image, vk::ImageLayout::GENERAL, self.cx.dring.buffer, &[region]) };
+            match self.gpu_remap(&key, true, lin_off) {
+                Ok(true) => {
+                    // (Mirror tiling registered its write-back itself.)
+                    if !mirrored {
+                        self.push_zc_write(key.base, total);
+                        mem!(self).writes.note_gpu_write(key.base, total);
+                        self.note_pending_gpu_write(key.base, total);
+                    }
+                    img!(self).images.get_mut(&key).unwrap().guest_stale = false;
+                    mem!(self).epoch += 1;
+                    self.gpu_remaps[1] += 1;
+                    return true;
+                }
+                Ok(false) => {}
+                Err(e) => self.report(format!("GPU render target tiling failed: {e}")),
             }
         }
+        {
+            static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            if N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 8 {
+                crate::info!("write-back of {:#x} {}x{} {:?} on the CPU (GPU path: tiling {gpu_tiling}, ring space {}, renderer {})", key.base, key.width, key.height, key.format, gpu_off.is_some(), self.inst);
+            }
+        }
+        if self.cx.ring.remaining() < lin_slice * key.layers as u64 + 4096 {
+            self.submit_batch(Vec::new());
+        }
+        let Some(off) = self.cx.ring.alloc(lin_slice * key.layers as u64) else {
+            self.report(format!("render target write-back {:#x} too large for the ring", key.base));
+            return false;
+        };
+        self.begin();
+        self.end_rendering();
+        full_barrier!(self);
+        let region = vk::BufferImageCopy {
+            buffer_offset: off,
+            buffer_row_length: 0,
+            buffer_image_height: 0,
+            image_subresource: vk::ImageSubresourceLayers {
+                aspect_mask: if key.depth { vk::ImageAspectFlags::DEPTH } else { vk::ImageAspectFlags::COLOR },
+                mip_level: 0,
+                base_array_layer: 0,
+                layer_count: key.layers,
+            },
+            image_offset: vk::Offset3D::default(),
+            image_extent: vk::Extent3D { width: key.width, height: key.height, depth: 1 },
+        };
+        unsafe { REC.cmd_copy_image_to_buffer(self.cx.cmd, img!(self).images[&key].image, vk::ImageLayout::GENERAL, self.cx.ring.buffer, &[region]) };
+        self.flush_for(1);
+        let t0 = std::time::Instant::now();
+        let lin = unsafe { std::slice::from_raw_parts(self.cx.ring.ptr.add(off as usize), (lin_slice * key.layers as u64) as usize) };
+        let slice = total / key.layers as u64;
+        let mut tiled = vec![0u8; total as usize];
+        resources::copy_from_guest(&mut tiled, key.base);
+        for l in 0..key.layers as u64 {
+            let src = &lin[(l * lin_slice) as usize..((l + 1) * lin_slice) as usize];
+            let dst = &mut tiled[(l * slice) as usize..((l + 1) * slice) as usize];
+            tiling::tile_slice(src, dst, key.width, key.height, key.width, ph, bpp, mode);
+        }
+        super::wbprobe::note_range(key.base, total, 5);
+        resources::copy_to_guest(&tiled, key.base);
+        mem!(self).writes.note_gpu_write(key.base, total);
+        // (A new baseline: these CPU writes are ours, not the title's.)
+        let (_, stamp) = mem!(self).writes.cpu_written_since(key.base, total, u64::MAX);
+        if let Some(i) = img!(self).images.get_mut(&key) {
+            i.stale_stamp = stamp;
+        }
+        self.prof[1] += t0.elapsed();
+        img!(self).images.get_mut(&key).unwrap().guest_stale = false;
+        mem!(self).epoch += 1;
+        if crate::log::enabled(crate::log::Level::Debug) {
+            crate::debug!("render target {:#x} {}x{} {:?} written back to guest memory", key.base, key.width, key.height, key.format);
+        }
+        false
     }
 
     /// Before a draw/dispatch allocates descriptors: makes guest memory read
@@ -4897,10 +9453,18 @@ impl Renderer {
     /// buffer writes that its CPU-sourced textures may read (both may submit
     /// and wait, which is not allowed once preparation has started).
     fn prepare_guest_reads(&mut self, stages: &[&Prepared]) {
+        // (`tex_memo_first`: the estimate cleared it and found the entries.)
+        if crate::tune::get(crate::tune::TEX_MEMO_FIRST) == 0 {
+            self.memo_seen.clear();
+        }
         self.zc_revalidate();
         // Buffers first: their render target write-backs may write guest
         // memory that CPU-sourced textures read.
+        let mut tp = tsc();
         for pass in 0..2 {
+            if pass == 1 {
+                tp = bpart(22, tp);
+            }
             for p in stages {
                 for b in &p.translated.out.bindings {
                     match b.kind {
@@ -4914,7 +9478,7 @@ impl Renderer {
                                 // Accessed in place at execution time: device-ring
                                 // writes must have reached guest memory.
                                 let range = full.min(ctx().limits.max_storage_buffer_range as u64);
-                                if self.wb_maybe(v.base, range) && self.writebacks.iter().any(|w| w.base < v.base + range && v.base < w.base + w.size) {
+                                if wb_maybe(&self.cx, v.base, range) && self.cx.writebacks.iter().any(|w| w.base < v.base + range && v.base < w.base + w.size) {
                                     self.flush_for(1);
                                 } else if cpu_writeback_in_flight(v.base, range) {
                                     wait_cpu_writebacks(v.base, range);
@@ -4941,9 +9505,9 @@ impl Renderer {
                                 // unless the copy-in can forward them.
                                 // (Mirror-resident writes keep the mirror current.)
                                 if ctx().ext_host.is_none()
-                                    && size >= vc_min(false)
-                                    && self.wb_maybe(v.base, size)
-                                    && self.writebacks.iter().any(|w| !w.mirror && w.base < v.base + size && v.base < w.base + w.size)
+                                    && size >= VCACHE_MIN
+                                    && wb_maybe(&self.cx, v.base, size)
+                                    && self.cx.writebacks.iter().any(|w| !w.mirror && w.base < v.base + size && v.base < w.base + w.size)
                                     && self.mirror_forwards(&[(v.base, v.base + size)], vk::Buffer::null()).is_none()
                                 {
                                     self.flush_for(1);
@@ -4952,14 +9516,32 @@ impl Renderer {
                         }
                         BindingKind::Image(i) | BindingKind::StorageImage(i) if pass == 1 => {
                             if let ResolvedRes::Image(t) = &p.resources[i] {
-                                let layers = if t.ty == desc::T_3D { t.depth } else { t.total_layers() }.max(1);
-                                let bytes = resources::texture_bytes(t, layers);
+                                // (Sampled through the memo: validated in this
+                                // epoch with nothing changed at its base since -
+                                // the checks below would find it so again.)
+                                if b.kind == BindingKind::Image(i) && self.tex_memo_valid_seen(t, p.load_only.get(i).copied().unwrap_or(false)) {
+                                    continue;
+                                }
                                 // Only guest-memory reads need this batch's
                                 // writes landed first (`sync_guest` checks them
                                 // again); a GPU-written image here is read on the
                                 // GPU, reloads included (ordered by barriers).
-                                let gpu_image = self.by_base.get(&t.base).is_some_and(|ks| ks.iter().any(|k| self.images[k].gpu_written));
+                                let im = img!(self);
+                                let (gpu_image, mut any_newer) = im.by_base.get(&t.base).map_or((false, false), |ks| {
+                                    ks.iter().fold((false, false), |(g, n), k| {
+                                        let i = &im.images[k];
+                                        (g || i.gpu_written, n || i.guest_newer)
+                                    })
+                                });
+                                let bytes = if gpu_image {
+                                    0
+                                } else {
+                                    let layers = if t.ty == desc::T_3D { t.depth } else { t.total_layers() }.max(1);
+                                    resources::texture_bytes(t, layers)
+                                };
                                 if !gpu_image && self.pending_write_overlaps(t.base, bytes) {
+                                    // (Validation may change the images here.)
+                                    any_newer = true;
                                     // Validate it now, while a flush is still allowed:
                                     // GPU-detiled textures follow this batch's in-place
                                     // writes in GPU order (no wait); the CPU path
@@ -4967,7 +9549,7 @@ impl Renderer {
                                     let storage = matches!(b.kind, BindingKind::StorageImage(_));
                                     if crate::tune::get(crate::tune::EARLY_TEX) == 0 {
                                         self.flush_for(1);
-                                    } else if let Err(e) = self.texture(t, storage) {
+                                    } else if let Err(e) = self.texture(t, storage, p.load_only.get(i).copied().unwrap_or(false)) {
                                         if e.contains("ring full") {
                                             // (Validated again in a fresh batch.)
                                             self.flushes[2] += 1;
@@ -4979,8 +9561,10 @@ impl Renderer {
                                         }
                                     }
                                 }
-                                // Render targets here made stale by buffer stores.
-                                for k in self.stale_at(t.base) {
+                                // Render targets here made stale by buffer stores
+                                // (those a lookup can pick: `stale_at`).
+                                let newer: Vec<ImageKey> = if any_newer { self.stale_at(t.base) } else { Vec::new() };
+                                for k in newer {
                                     if let Err(e) = self.refresh_from_guest(k, true) {
                                         self.report(format!("render target reload failed: {e}"));
                                     }
@@ -4992,34 +9576,65 @@ impl Renderer {
                 }
             }
         }
+        bpart(23, tp);
     }
 
     // -------------------------------------------------------------------
     // Descriptors
 
-    fn write_descriptors(&mut self, set: vk::DescriptorSet, prepared: &[&Prepared]) -> Result<(), String> {
+    /// Writes the descriptors of `prepared` into `set`, or returns them for
+    /// a push (`set` null: a push-descriptor layout).
+    fn write_descriptors(&mut self, set: vk::DescriptorSet, layout: vk::DescriptorSetLayout, prepared: &[&Prepared]) -> Result<Option<Box<super::rec::PushWrites>>, String> {
         let c = ctx();
         enum Info {
             Buf(vk::DescriptorBufferInfo),
             Img(vk::DescriptorImageInfo),
         }
-        let mut infos: smallvec::SmallVec<[(u32, vk::DescriptorType, Info); 24]> = smallvec::SmallVec::new();
+        // (Room for the bindings of most draws: past it the vector moves to
+        // the heap.)
+        let mut infos: smallvec::SmallVec<[(u32, vk::DescriptorType, Info); 36]> = smallvec::SmallVec::new();
         // (SOTC_PERF timing: each binding's time is added to its kind when the
         // next one starts.)
-        let mut tb = unsafe { core::arch::x86_64::_rdtsc() };
+        let perf = perf_on();
+        let mut tb = if perf { unsafe { core::arch::x86_64::_rdtsc() } } else { 0 };
         let mut part = 4usize;
+        let mut bpath = 0usize;
+        // (`shader_stats`: the buffer binding being timed - stage, shader,
+        // binding index, base, size - for `SLOW_BINDINGS`.)
+        let slow = perf && shader_stats();
+        let mut last_buf = (0u8, 0u64, 0usize, 0u64, 0u64);
         for p in prepared {
             // Per resource: page bitmap of its writes (`BindingKind::DirtyInfo`);
             // writes not tracked mark the sink.
-            let mut dinfo: Vec<u32> = Vec::new();
+            // (On the stack for up to 32 resources: built per command.)
+            let mut dinfo: smallvec::SmallVec<[u32; 96]> = smallvec::SmallVec::new();
             if p.translated.out.bindings.iter().any(|b| b.kind == BindingKind::DirtyInfo) {
                 let sink = (self.dirty_sink()? / 4) as u32;
-                dinfo = (0..p.resources.len()).flat_map(|_| [sink, 0, 0]).collect();
+                dinfo.resize(3 * p.resources.len(), 0);
+                for d in dinfo.chunks_exact_mut(3) {
+                    d[0] = sink;
+                }
             }
             for b in &p.translated.out.bindings {
-                let t = unsafe { core::arch::x86_64::_rdtsc() };
-                self.dsub[part] += t.wrapping_sub(tb);
-                tb = t;
+                if perf {
+                    let t = unsafe { core::arch::x86_64::_rdtsc() };
+                    self.dsub[part] += t.wrapping_sub(tb);
+                    if part == 2 {
+                        self.bsub[bpath] += t.wrapping_sub(tb);
+                        self.bcnt[bpath] += 1;
+                        if slow {
+                            note_slow_binding(last_buf, bpath, t.wrapping_sub(tb));
+                        }
+                    }
+                    tb = t;
+                }
+                if slow {
+                    if let BindingKind::Buffer(i) = b.kind {
+                        if let ResolvedRes::Buffer(v) = &p.resources[i] {
+                            last_buf = (p.stage as u8, p.addr, i, v.base, v.size());
+                        }
+                    }
+                }
                 part = match b.kind {
                     BindingKind::SgprData => 1,
                     BindingKind::Buffer(_) => 2,
@@ -5032,22 +9647,28 @@ impl Renderer {
                         let bytes = unsafe { std::slice::from_raw_parts(p.sgpr_data.as_ptr() as *const u8, p.sgpr_data.len() * 4) };
                         // (Device-local through the BAR window when there is
                         // room in this batch's segment, else host memory.)
-                        let bar = self.bar.as_mut().filter(|_| crate::tune::get(crate::tune::BAR_SGPR) != 0).and_then(|r| r.alloc(bytes.len() as u64).map(|off| (r, off)));
+                        let bar = self.cx.bar.as_mut().filter(|_| crate::tune::get(crate::tune::BAR_SGPR) != 0).and_then(|r| r.alloc(bytes.len() as u64).map(|off| (r, off)));
                         let (buffer, off) = match bar {
                             Some((r, off)) => {
                                 r.write(off, bytes);
                                 (r.buffer, off)
                             }
                             None => {
-                                let off = self.ring.alloc(bytes.len() as u64).ok_or("ring full: sgpr data")?;
-                                self.ring.write(off, bytes);
-                                (self.ring.buffer, off)
+                                let off = self.cx.ring.alloc(bytes.len() as u64).ok_or("ring full: sgpr data")?;
+                                self.cx.ring.write(off, bytes);
+                                (self.cx.ring.buffer, off)
                             }
                         };
+                        if p.stage == Stage::Vertex {
+                            self.cx.vs_sgpr = Some((buffer, off, bytes.len() as u64));
+                        }
                         infos.push((b.binding, vk::DescriptorType::STORAGE_BUFFER, Info::Buf(vk::DescriptorBufferInfo { buffer, offset: off, range: bytes.len() as u64 })));
                     }
                     BindingKind::Buffer(i) => {
                         let ResolvedRes::Buffer(v) = &p.resources[i] else { return Err("binding/resource mismatch".into()) };
+                        // (This binding is the resource's: `buffer_written` reduced.)
+                        let written = p.written_buffers.contains(&i);
+                        bpath = 0;
                         if let Some(off) = tess_ring_offset(v.base) {
                             // The tessellation factor ring (HS stores).
                             if off % 256 != 0 {
@@ -5060,11 +9681,13 @@ impl Renderer {
                         }
                         // Read-only buffers are bound at the 16-byte-aligned
                         // address; shaders add the bias (base & 15).
-                        let bias = if buffer_written(p, i) { 0 } else { v.base & 15 };
+                        let bias = if written { 0 } else { v.base & 15 };
                         let base = v.base - bias;
                         if self.in_place(p, i, v.base, v.size().max(4)) {
                             if let Some((buf, off, range)) = self.zc_binding(base, v.size().max(4) + bias) {
-                                if buffer_written(p, i) {
+                                bpath = 1;
+                                if written {
+                                    bpath = 2;
                                     // The scatter kernel's records name the
                                     // few dwords it writes in its 2 GB binding.
                                     let ranges = match (&p.sparse_writes, p.scatter) {
@@ -5072,30 +9695,34 @@ impl Renderer {
                                         _ => vec![(base, range)],
                                     };
                                     for (b, n) in ranges {
-                                        self.zc_writes.push((b, n));
-                                        self.writes.note_gpu_write(b, n);
+                                        self.push_zc_write(b, n);
+                                        mem!(self).writes.note_gpu_write(b, n);
                                         self.note_pending_gpu_write(b, n);
                                         // Other huge bindings are sparse writers
                                         // too: not a surface write.
                                         if n <= SURFACE_WRITE_MAX {
-                                            self.note_meta_write(b, n);
-                                            self.note_buffer_write(b, n);
+                                            self.note_surface_writes(b, n);
                                         }
                                     }
                                 }
-                                if !buffer_written(p, i) && range <= VCACHE_MAX {
+                                if !written && range <= VCACHE_MAX {
                                     if let Some((vb, voff)) = self.vcache_bind(base, range) {
+                                        bpath = 3;
                                         infos.push((b.binding, vk::DescriptorType::STORAGE_BUFFER, Info::Buf(vk::DescriptorBufferInfo { buffer: vb, offset: voff, range })));
                                         continue;
                                     }
-                                    self.zc_reads.insert(base, base + range);
+                                    self.zc_read(base, base + range);
                                 }
                                 infos.push((b.binding, vk::DescriptorType::STORAGE_BUFFER, Info::Buf(vk::DescriptorBufferInfo { buffer: buf, offset: off, range })));
                                 continue;
                             }
                         }
                         let extent = guest_extent(base, v.size() + bias);
-                        if !buffer_written(p, i) && ctx().ext_host.is_none() && extent >= vc_min(false) {
+                        let read_min = (crate::tune::get(crate::tune::VCACHE_READ_MIN_KIB).max(0) as u64) << 10;
+                        // (Small ranges with GPU writes not in guest memory yet:
+                        // from the mirror, which holds or forwards them.)
+                        let gpu_pending = || self.cx.writebacks.iter().any(|w| w.base < base + extent && base < w.base + w.size) || writeback_in_flight(base, extent);
+                        if !written && ctx().ext_host.is_none() && (extent >= read_min || (crate::tune::get(crate::tune::VCACHE_GPU_READS) != 0 && gpu_pending())) {
                             // Large read-only data: from the VRAM mirror
                             // (copied in once, then per CPU-written page).
                             // Unbounded V#s (pools of hundreds of MiB) are
@@ -5104,55 +9731,67 @@ impl Renderer {
                             // ring segment, and their dispatches were skipped.
                             let room = (base >> VWIN_SHIFT << VWIN_SHIFT) + VWIN_SIZE - base;
                             let n = extent.min(room);
-                            self.vc_why = "read binding";
-                            if let Some((vb, voff)) = self.vcache_bind(base, n) {
+                            self.cx.vc_why = "read binding";
+                            let t0 = tsc();
+                            if let Some((vb, voff)) = self.vcache_bind_ex(base, n, false, n < VCACHE_MIN) {
+                                bpart(8, t0);
+                                bpath = 3;
                                 infos.push((b.binding, vk::DescriptorType::STORAGE_BUFFER, Info::Buf(vk::DescriptorBufferInfo { buffer: vb, offset: voff, range: n.next_multiple_of(4) })));
                                 continue;
                             }
                         }
-                        if buffer_written(p, i) && ctx().ext_host.is_none() && (vc_min(true)..=VCACHE_MAX).contains(&extent) && base % 16 == 0 && p.scatter.is_none_or(|(_, d)| d != i) {
+                        let write_min = ((crate::tune::get(crate::tune::VCACHE_WRITE_MIN_KIB).max(0) as u64) << 10).max(4);
+                        if written && ctx().ext_host.is_none() && (write_min..=VCACHE_MAX).contains(&extent) && base % 16 == 0 && p.scatter.is_none_or(|(_, d)| d != i) {
                             // Large written data: the shader works on the VRAM
                             // mirror itself, which stays current for later
                             // commands; guest memory gets the range when the
                             // batch completes (copied out at its end).
-                            self.vc_why = "written binding";
-                            if let Some((vb, voff)) = self.vcache_bind(base, extent) {
-                                let (bits, words, head) = self.mirror_write_back(base, extent, vb, voff)?;
+                            self.cx.vc_why = "written binding";
+                            let t0 = tsc();
+                            if let Some((vb, voff)) = self.vcache_bind_ex(base, extent, false, extent < VCACHE_MIN) {
+                                let t1 = bpart(0, t0);
+                                bpath = 4;
+                                let (bits, words, head) = self.mirror_write_back(base, extent, vb, voff, p.translated.page_marks == 3)?;
                                 if let Some(d) = dinfo.get_mut(3 * i..3 * i + 3) {
                                     d.copy_from_slice(&[(bits / 4) as u32, head, words - 1]);
                                 }
+                                let t2 = bpart(1, t1);
                                 if extent <= SURFACE_WRITE_MAX {
-                                    self.note_meta_write(base, extent);
-                                    self.note_buffer_write(base, extent);
+                                    self.note_surface_writes(base, extent);
                                 }
-                                self.writes.note_gpu_write(base, extent);
-                                self.note_pending_gpu_write(base, extent);
-                                self.vcache_validate(vb, base, extent);
+                                let t3 = bpart(2, t2);
+                                mem!(self).writes.note_gpu_write(base, extent);
+                                let tn = bpart(15, t3);
+                                self.note_mirror_write(vb, base, extent);
+                                bpart(16, tn);
+                                let t4 = bpart(3, t3);
                                 self.end_rendering();
-                                self.barrier_needed = true;
+                                // (A dispatch's own write: tracked as its access.)
+                                if p.stage == Stage::Compute {
+                                    self.cx.barrier_needed = true;
+                                } else {
+                                    unordered!(self);
+                                }
+                                bpart(4, t4);
                                 infos.push((b.binding, vk::DescriptorType::STORAGE_BUFFER, Info::Buf(vk::DescriptorBufferInfo { buffer: vb, offset: voff, range: extent.next_multiple_of(4) })));
                                 continue;
                             }
                         }
                         let size = extent.clamp(4, 64 << 20);
-                        // The same read-only range copied earlier in this
-                        // batch and CPU epoch, not written by the GPU since:
-                        // its ring copy holds the same bytes (the title
-                        // cannot change memory a submitted command reads
-                        // without a wait, and CP waits that can block
-                        // commit the batch).
-                        let memo = !buffer_written(p, i) && crate::tune::get(crate::tune::UPLOAD_MEMO) != 0;
-                        if memo {
-                            if let Some(off) = self.upload_memo_get(base, size) {
-                                self.upload_memo_hits[0] += 1;
-                                self.upload_memo_hits[1] += size;
-                                infos.push((b.binding, vk::DescriptorType::STORAGE_BUFFER, Info::Buf(vk::DescriptorBufferInfo { buffer: self.ring.buffer, offset: off, range: size.next_multiple_of(4) })));
+                        let t0 = tsc();
+                        if !written && crate::tune::get(crate::tune::UPLOAD_REUSE) != 0 {
+                            if let Some((buf, off)) = self.reused_upload(base, size) {
+                                bpath = 5;
+                                infos.push((b.binding, vk::DescriptorType::STORAGE_BUFFER, Info::Buf(vk::DescriptorBufferInfo { buffer: buf, offset: off, range: size.next_multiple_of(4) })));
                                 continue;
                             }
                         }
-                        let cause = if buffer_written(p, i) { 0 } else if bias != 0 { 1 } else { 2 };
+                        if !written {
+                            bpart(5, t0);
+                        }
+                        let cause = if written { 0 } else if bias != 0 { 1 } else { 2 };
                         self.upload_bytes[cause] += size;
-                        if perf_on() {
+                        if perf_detail() {
                             let mut g = BUFFER_UPLOAD_SITES.lock();
                             let m = g.get_or_insert_with(HashMap::new);
                             if cause == 0 && size > 1 << 20 && !m.contains_key(&(base, size, true)) {
@@ -5160,64 +9799,123 @@ impl Renderer {
                             }
                             *m.entry((base, size, cause == 0)).or_default() += 1;
                         }
-                        if buffer_written(p, i) && v.size() <= SURFACE_WRITE_MAX {
-                            self.note_meta_write(base, size);
-                            self.note_buffer_write(base, size);
+                        if written && v.size() <= SURFACE_WRITE_MAX {
+                            self.note_surface_writes(base, size);
                         }
-                        if buffer_written(p, i) {
+                        if written {
                             if let Some((zbuf, zoff, _)) = self.zc_binding(base, size).filter(|z| z.2 >= size) {
                                 // Guest memory -> device ring (the shader's
                                 // working copy) now and back right after the
                                 // command, both as bulk copies on the GPU
                                 // timeline (shader stores into host memory crawl).
-                                let dev_off = self.dring.alloc(size).ok_or("device ring full")?;
+                                bpath = 7;
+                                let dev_off = self.cx.dring.alloc(size).ok_or("device ring full")?;
                                 self.end_rendering();
-                                global_barrier(self.cmd);
-                                unsafe { ctx().device.cmd_copy_buffer(self.cmd, zbuf, self.dring.buffer, &[vk::BufferCopy { src_offset: zoff, dst_offset: dev_off, size }]) };
-                                self.barrier_needed = true;
-                                self.gpu_wb.push((dev_off, zbuf, zoff, size));
-                                self.zc_writes.push((base, size));
-                                self.writes.note_gpu_write(base, size);
+                                full_barrier!(self);
+                                unsafe { REC.cmd_copy_buffer(self.cx.cmd, zbuf, self.cx.dring.buffer, &[vk::BufferCopy { src_offset: zoff, dst_offset: dev_off, size }]) };
+                                unordered!(self);
+                                self.cx.gpu_wb.push((dev_off, zbuf, zoff, size));
+                                self.push_zc_write(base, size);
+                                mem!(self).writes.note_gpu_write(base, size);
                                 self.note_pending_gpu_write(base, size);
                                 self.mark(|| "written buffer setup copy".into());
-                                infos.push((b.binding, vk::DescriptorType::STORAGE_BUFFER, Info::Buf(vk::DescriptorBufferInfo { buffer: self.dring.buffer, offset: dev_off, range: size.next_multiple_of(4) })));
+                                infos.push((b.binding, vk::DescriptorType::STORAGE_BUFFER, Info::Buf(vk::DescriptorBufferInfo { buffer: self.cx.dring.buffer, offset: dev_off, range: size.next_multiple_of(4) })));
                                 continue;
                             }
                         }
-                        let off = self.upload_guest(base, size)?;
-                        if memo && !self.upload_forwarded {
-                            let stamp = self.writes.stamp();
-                            self.upload_memo.insert((base, size), (off, stamp));
-                        }
-                        if buffer_written(p, i) {
-                            // The shader works on a device-local copy; written
-                            // back to guest memory when the batch completes.
-                            // (A fresh device-ring range from host data: a
-                            // barrier only after forwarded GPU copies into
-                            // the source; this site issued ~10% of all
-                            // barriers.)
-                            let dev_off = self.dring.alloc(size).ok_or("device ring full")?;
-                            self.end_rendering();
-                            if self.upload_forwarded {
-                                global_barrier(self.cmd);
+                        if !written {
+                            bpath = 6;
+                            // (SOTC_PERF=2: a map entry per copy.)
+                            if perf_detail() {
+                                let now = (mem!(self).cpu_epoch, self.cx.required_epoch, mem!(self).writes.stamp(), self.cx.cmd_queue, self.cx.batch);
+                                if let Some(&(ce, re, st, q, b)) = self.cx.upload_seen.get(&(base, size)) {
+                                    if q == now.3 && b != now.4 && !mem!(self).writes.gpu_written_since(base, size, st) {
+                                        if ce == now.0 {
+                                            XBATCH[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                            XBATCH_BACK[(now.4 - b).clamp(1, 6) as usize - 1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                        } else if re == now.1 {
+                                            XBATCH[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                        }
+                                    }
+                                }
+                                if self.cx.upload_seen.len() > 1 << 16 {
+                                    self.cx.upload_seen.clear();
+                                }
+                                self.cx.upload_seen.insert((base, size), now);
                             }
-                            let region = vk::BufferCopy { src_offset: off, dst_offset: dev_off, size };
-                            unsafe { ctx().device.cmd_copy_buffer(self.cmd, self.ring.buffer, self.dring.buffer, &[region]) };
-                            self.barrier_needed = true;
-                            self.writebacks.push(PendingWrite { base, size, host_off: off, dev_off, dev_buf: self.dring.buffer, mirror: false, bits: None });
-                            self.wb_index.add(base, size);
-                            self.writes.note_gpu_write(base, size);
-                            self.note_pending_gpu_write(base, size);
-                            self.mark(|| "written buffer setup copy".into());
-                            infos.push((b.binding, vk::DescriptorType::STORAGE_BUFFER, Info::Buf(vk::DescriptorBufferInfo { buffer: self.dring.buffer, offset: dev_off, range: size.next_multiple_of(4) })));
+                            let t0 = tsc();
+                            let (buf, off) = self.upload_guest_ro(base, size)?;
+                            let t1 = bpart(6, t0);
+                            if self.cx.upload_devcopy {
+                                bpath = 9;
+                            }
+                            self.note_upload(base, size, buf, off);
+                            bpart(7, t1);
+                            infos.push((b.binding, vk::DescriptorType::STORAGE_BUFFER, Info::Buf(vk::DescriptorBufferInfo { buffer: buf, offset: off, range: size.next_multiple_of(4) })));
                             continue;
                         }
-                        infos.push((b.binding, vk::DescriptorType::STORAGE_BUFFER, Info::Buf(vk::DescriptorBufferInfo { buffer: self.ring.buffer, offset: off, range: size.next_multiple_of(4) })));
+                        // The same range an earlier command of this batch wrote
+                        // into a device-ring copy, written by a dispatch: that
+                        // copy, in place (its write-back lands the newest data;
+                        // the dispatch hazards order the two).
+                        if p.stage == Stage::Compute && crate::tune::get(crate::tune::CHAIN_WRITTEN) != 0 {
+                            let over = |w: &PendingWrite| w.base < base + size && base < w.base + w.size;
+                            // (The batch's write-back ranges first: most written
+                            // ranges have no earlier write in it, and the scan
+                            // went through all of them.)
+                            let prev = if wb_maybe(&self.cx, base, size) { self.cx.writebacks.iter().rev().find(|w| over(w)).filter(|w| !w.mirror && w.bits.is_none() && w.dev_buf == self.cx.dring.buffer && w.base == base && w.size == size).map(|w| w.dev_off) } else { None };
+                            if let Some(dev_off) = prev {
+                                bpath = 10;
+                                mem!(self).writes.note_gpu_write(base, size);
+                                self.note_pending_gpu_write(base, size);
+                                infos.push((b.binding, vk::DescriptorType::STORAGE_BUFFER, Info::Buf(vk::DescriptorBufferInfo { buffer: self.cx.dring.buffer, offset: dev_off, range: size.next_multiple_of(4) })));
+                                continue;
+                            }
+                        }
+                        // Written: the shader works on a device-local copy;
+                        // written back to guest memory when the batch
+                        // completes. (A barrier only after GPU forwards into
+                        // the ring copy: host writes are visible at
+                        // submission, the device range is fresh.)
+                        bpath = 8;
+                        // (From the binding's start: the checks before the copy.)
+                        let t0 = bpart(25, tb);
+                        let off = self.upload_guest(base, size)?;
+                        let t0 = bpart(9, t0);
+                        let forwarded = self.cx.upload_forwarded;
+                        let hoisted = self.cx.upload_hoisted;
+                        self.flush_forwards();
+                        let dev_off = self.cx.dring.alloc(size).ok_or("device ring full")?;
+                        let region = vk::BufferCopy { src_offset: off, dst_offset: dev_off, size };
+                        if !forwarded && crate::tune::get(crate::tune::PROLOGUE) != 0 {
+                            // (The guest data as copied now, into a range
+                            // nothing used yet: ahead of the batch - after
+                            // the forwards `upload_guest` put there.)
+                            let pro = self.prologue_cmd();
+                            if hoisted {
+                                prologue_barrier(pro);
+                            }
+                            unsafe { REC.cmd_copy_buffer(pro, self.cx.ring.buffer, self.cx.dring.buffer, &[region]) };
+                        } else {
+                            self.end_rendering();
+                            if forwarded {
+                                full_barrier!(self);
+                            }
+                            unsafe { REC.cmd_copy_buffer(self.cx.cmd, self.cx.ring.buffer, self.cx.dring.buffer, &[region]) };
+                            unordered!(self);
+                        }
+                        self.push_writeback(PendingWrite { base, size, host_off: off, dev_off, dev_buf: self.cx.dring.buffer, mirror: false, bits: None });
+                        let tn = bpart(10, t0);
+                        mem!(self).writes.note_gpu_write(base, size);
+                        self.note_pending_gpu_write(base, size);
+                        self.mark(|| "written buffer setup copy".into());
+                        bpart(26, tn);
+                        infos.push((b.binding, vk::DescriptorType::STORAGE_BUFFER, Info::Buf(vk::DescriptorBufferInfo { buffer: self.cx.dring.buffer, offset: dev_off, range: size.next_multiple_of(4) })));
                     }
                     BindingKind::Image(i) | BindingKind::StorageImage(i) => {
                         let ResolvedRes::Image(t) = &p.resources[i] else { return Err("binding/resource mismatch".into()) };
                         let storage = matches!(b.kind, BindingKind::StorageImage(_));
-                        let view = self.texture(t, storage)?;
+                        let view = self.texture(t, storage, p.load_only.get(i).copied().unwrap_or(false))?;
                         infos.push((
                             b.binding,
                             if storage { vk::DescriptorType::STORAGE_IMAGE } else { vk::DescriptorType::SAMPLED_IMAGE },
@@ -5231,12 +9929,12 @@ impl Renderer {
                         // (After every buffer binding of this stage: they
                         // filled `dinfo`.)
                         let bytes = unsafe { std::slice::from_raw_parts(dinfo.as_ptr() as *const u8, dinfo.len() * 4) };
-                        let off = self.ring.alloc(bytes.len().max(4) as u64).ok_or("ring full: page bitmap info")?;
-                        self.ring.write(off, bytes);
-                        infos.push((b.binding, vk::DescriptorType::STORAGE_BUFFER, Info::Buf(vk::DescriptorBufferInfo { buffer: self.ring.buffer, offset: off, range: bytes.len().max(4) as u64 })));
+                        let off = self.cx.ring.alloc(bytes.len().max(4) as u64).ok_or("ring full: page bitmap info")?;
+                        self.cx.ring.write(off, bytes);
+                        infos.push((b.binding, vk::DescriptorType::STORAGE_BUFFER, Info::Buf(vk::DescriptorBufferInfo { buffer: self.cx.ring.buffer, offset: off, range: bytes.len().max(4) as u64 })));
                     }
                     BindingKind::DirtyBits => {
-                        infos.push((b.binding, vk::DescriptorType::STORAGE_BUFFER, Info::Buf(vk::DescriptorBufferInfo { buffer: self.dring.buffer, offset: 0, range: vk::WHOLE_SIZE })));
+                        infos.push((b.binding, vk::DescriptorType::STORAGE_BUFFER, Info::Buf(vk::DescriptorBufferInfo { buffer: self.cx.dring.buffer, offset: 0, range: vk::WHOLE_SIZE })));
                     }
                     BindingKind::DebugOut => {
                         let (buf, _) = self.debug_out_buffer()?;
@@ -5254,14 +9952,78 @@ impl Renderer {
                 }
             }
         }
-        let t = unsafe { core::arch::x86_64::_rdtsc() };
-        self.dsub[part] += t.wrapping_sub(tb);
-        tb = t;
+        if perf {
+            let t = unsafe { core::arch::x86_64::_rdtsc() };
+            self.dsub[part] += t.wrapping_sub(tb);
+            if part == 2 {
+                self.bsub[bpath] += t.wrapping_sub(tb);
+                self.bcnt[bpath] += 1;
+                if slow {
+                    note_slow_binding(last_buf, bpath, t.wrapping_sub(tb));
+                }
+            }
+            tb = t;
+        }
         if prepared.iter().any(|p| p.tess == TessRole::Ds) {
             let (_, tf) = self.tess_buffers()?;
             infos.push((TESS_TF_BINDING, vk::DescriptorType::STORAGE_BUFFER, Info::Buf(vk::DescriptorBufferInfo { buffer: tf, offset: 0, range: TESS_FACTOR_RING_BYTES })));
         }
-        let writes: smallvec::SmallVec<[vk::WriteDescriptorSet; 24]> = infos
+        // A dispatch's buffer accesses (`tune dispatch_hazards`): bound
+        // ranges with the shader's write flag. Images are tracked only as
+        // sampled reads (their writers order themselves: render passes,
+        // copies, uploads); storage images, GDS and the rest are unknown.
+        if let [p] = prepared {
+            if p.stage == Stage::Compute {
+                self.cx.cur_access.clear();
+                self.cx.cur_unknown = false;
+                for (binding, _, info) in &infos {
+                    let kind = p.translated.out.bindings.iter().find(|b| b.binding == *binding).map(|b| b.kind);
+                    match (kind, info) {
+                        (Some(BindingKind::Buffer(i)), Info::Buf(bi)) => {
+                            let n = if bi.range == vk::WHOLE_SIZE { u64::MAX - bi.offset } else { bi.range };
+                            self.cx.cur_access.push((bi.buffer, bi.offset, n, buffer_written(p, i)));
+                        }
+                        (Some(BindingKind::Image(_) | BindingKind::Sampler(_) | BindingKind::SgprData | BindingKind::DirtyInfo | BindingKind::DirtyBits), _) => {}
+                        _ => self.cx.cur_unknown = true,
+                    }
+                }
+            }
+        }
+        if set == vk::DescriptorSet::null() {
+            let mut w = self.push_pool.pop().unwrap_or_default();
+            w.clear();
+            w.extend(infos.iter().map(|(binding, ty, info)| {
+                let d = match info {
+                    Info::Buf(b) => super::rec::DescInfo::Buf(*b),
+                    Info::Img(i) => super::rec::DescInfo::Img(*i),
+                };
+                (*binding, *ty, d)
+            }));
+            if perf {
+                self.dsub[4] += unsafe { core::arch::x86_64::_rdtsc() }.wrapping_sub(tb);
+            }
+            return Ok(Some(w));
+        }
+        if crate::tune::get(crate::tune::DESC_TEMPLATES) != 0 {
+            let sig: smallvec::SmallVec<[(u32, vk::DescriptorType); 36]> = infos.iter().map(|&(b, t, _)| (b, t)).collect();
+            if let Some(tpl) = self.desc_template(layout, sig) {
+                let data: smallvec::SmallVec<[DescData; 36]> = infos
+                    .iter()
+                    .map(|(_, _, info)| match info {
+                        Info::Buf(b) => DescData { buf: *b },
+                        Info::Img(i) => DescData { img: *i },
+                    })
+                    .collect();
+                let t = if perf { unsafe { core::arch::x86_64::_rdtsc() } } else { 0 };
+                self.dsub[4] += t.wrapping_sub(tb);
+                unsafe { c.device.update_descriptor_set_with_template(set, tpl, data.as_ptr() as *const core::ffi::c_void) };
+                if perf {
+                    self.dsub[5] += unsafe { core::arch::x86_64::_rdtsc() }.wrapping_sub(t);
+                }
+                return Ok(None);
+            }
+        }
+        let writes: smallvec::SmallVec<[vk::WriteDescriptorSet; 36]> = infos
             .iter()
             .map(|(binding, ty, info)| {
                 let w = vk::WriteDescriptorSet::default().dst_set(set).dst_binding(*binding).descriptor_type(*ty);
@@ -5271,11 +10033,43 @@ impl Renderer {
                 }
             })
             .collect();
-        let t = unsafe { core::arch::x86_64::_rdtsc() };
+        let t = if perf { unsafe { core::arch::x86_64::_rdtsc() } } else { 0 };
         self.dsub[4] += t.wrapping_sub(tb);
         unsafe { c.device.update_descriptor_sets(&writes, &[]) };
-        self.dsub[5] += unsafe { core::arch::x86_64::_rdtsc() }.wrapping_sub(t);
-        Ok(())
+        if perf {
+            self.dsub[5] += unsafe { core::arch::x86_64::_rdtsc() }.wrapping_sub(t);
+        }
+        Ok(None)
+    }
+
+    /// The update template of set layout `layout` for descriptors in the
+    /// (binding, type) order `sig`: made from the first write's order; None
+    /// when a later write's order differs (written with write structures).
+    fn desc_template(&mut self, layout: vk::DescriptorSetLayout, sig: smallvec::SmallVec<[(u32, vk::DescriptorType); 36]>) -> Option<vk::DescriptorUpdateTemplate> {
+        if let Some((s, t)) = self.desc_templates.get(&layout) {
+            let same = *s == sig;
+            if perf_on() {
+                if same {
+                    self.desc_template_uses.0 += 1;
+                } else {
+                    self.desc_template_uses.1 += 1;
+                }
+            }
+            return same.then_some(*t);
+        }
+        let stride = std::mem::size_of::<DescData>();
+        let entries: Vec<vk::DescriptorUpdateTemplateEntry> = sig
+            .iter()
+            .enumerate()
+            .map(|(i, &(binding, ty))| vk::DescriptorUpdateTemplateEntry { dst_binding: binding, dst_array_element: 0, descriptor_count: 1, descriptor_type: ty, offset: i * stride, stride })
+            .collect();
+        let ci = vk::DescriptorUpdateTemplateCreateInfo::default()
+            .descriptor_update_entries(&entries)
+            .template_type(vk::DescriptorUpdateTemplateType::DESCRIPTOR_SET)
+            .descriptor_set_layout(layout);
+        let t = unsafe { ctx().device.create_descriptor_update_template(&ci, None) }.ok()?;
+        self.desc_templates.insert(layout, (sig, t));
+        Some(t)
     }
 
     /// Allocates and writes a draw/dispatch's descriptor set. The ring
@@ -5283,27 +10077,47 @@ impl Renderer {
     /// can reload render targets or turn in-place bindings into copies); when
     /// the ring fills up anyway, the batch is submitted and the descriptors
     /// are written again in the next one instead of dropping the command.
-    /// Returns the set and the pending-write count before it was written.
-    fn descriptors_with_retry(&mut self, set_layout: vk::DescriptorSetLayout, stages: &[&Prepared]) -> Result<(vk::DescriptorSet, usize), String> {
-        let t0 = unsafe { core::arch::x86_64::_rdtsc() };
-        let set = self.alloc_set(set_layout)?;
-        self.dsub[0] += unsafe { core::arch::x86_64::_rdtsc() }.wrapping_sub(t0);
-        let wb_before = self.writebacks.len() + self.zc_writes.len();
-        match self.write_descriptors(set, stages) {
-            Ok(()) => Ok((set, wb_before)),
+    /// Returns the set (for a push-descriptor layout the descriptors to push
+    /// instead) and the pending-write count before it was written.
+    /// Binds a command's descriptors as set 0 of `layout` (pipeline bound);
+    /// a push list's box goes back to `push_pool`.
+    unsafe fn bind_descriptors(&mut self, d: Descriptors, cmd: vk::CommandBuffer, bp: vk::PipelineBindPoint, layout: vk::PipelineLayout) {
+        match d {
+            Descriptors::Set(set) => unsafe { REC.cmd_bind_descriptor_sets(cmd, bp, layout, 0, &[set], &[]) },
+            Descriptors::Push(w) => {
+                unsafe { REC.cmd_push_descriptor_set(cmd, bp, layout, 0, &w) };
+                if self.push_pool.len() < 8 {
+                    self.push_pool.push(w);
+                }
+            }
+        }
+    }
+
+    fn descriptors_with_retry(&mut self, set_layout: vk::DescriptorSetLayout, stages: &[&Prepared]) -> Result<(Descriptors, usize), String> {
+        let push = self.push_layouts.contains(&set_layout);
+        let t0 = tsc();
+        let set = if push { vk::DescriptorSet::null() } else { self.alloc_set(set_layout)? };
+        if t0 != 0 {
+            self.dsub[0] += unsafe { core::arch::x86_64::_rdtsc() }.wrapping_sub(t0);
+        }
+        let wb_before = self.cx.writebacks.len() + self.cx.zc_writes.len();
+        match self.write_descriptors(set, set_layout, stages) {
+            Ok(w) => Ok((Descriptors::new(set, w), wb_before)),
             Err(e) if e.contains("ring full") => {
                 self.flushes[2] += 1;
                 self.ring_retries += 1;
-                self.gpu_wb.clear();
+                self.cx.gpu_wb.clear();
+                // (The failed attempt's ring copies are abandoned.)
+                self.cx.fwd_pending.clear();
                 self.submit_batch(Vec::new());
                 self.begin();
-                let set = self.alloc_set(set_layout)?;
-                let wb_before = self.writebacks.len() + self.zc_writes.len();
-                self.desc_retry = true;
-                let r = self.write_descriptors(set, stages);
-                self.desc_retry = false;
-                r.map_err(|e2| format!("{e2} (retried in a new batch after: {e}; ring {:#x} of {:#x} left)", self.ring.remaining(), self.ring.segment_size()))?;
-                Ok((set, wb_before))
+                let set = if push { vk::DescriptorSet::null() } else { self.alloc_set(set_layout)? };
+                let wb_before = self.cx.writebacks.len() + self.cx.zc_writes.len();
+                self.cx.desc_retry = true;
+                let r = self.write_descriptors(set, set_layout, stages);
+                self.cx.desc_retry = false;
+                let w = r.map_err(|e2| format!("{e2} (retried in a new batch after: {e}; ring {:#x} of {:#x} left)", self.cx.ring.remaining(), self.cx.ring.segment_size()))?;
+                Ok((Descriptors::new(set, w), wb_before))
             }
             Err(e) => Err(e),
         }
@@ -5311,7 +10125,7 @@ impl Renderer {
 
     fn alloc_set(&mut self, layout: vk::DescriptorSetLayout) -> Result<vk::DescriptorSet, String> {
         let layouts = [layout];
-        let ai = vk::DescriptorSetAllocateInfo::default().descriptor_pool(self.desc_pool).set_layouts(&layouts);
+        let ai = vk::DescriptorSetAllocateInfo::default().descriptor_pool(self.cx.desc_pool).set_layouts(&layouts);
         // (One set into a local: ash's wrapper returns a Vec, a heap
         // allocation per draw.)
         let alloc = |ai: &vk::DescriptorSetAllocateInfo| {
@@ -5329,7 +10143,7 @@ impl Renderer {
                 self.submit_batch(Vec::new());
                 self.begin();
                 // (The next batch allocates from its own pool.)
-                let ai = vk::DescriptorSetAllocateInfo::default().descriptor_pool(self.desc_pool).set_layouts(&layouts);
+                let ai = vk::DescriptorSetAllocateInfo::default().descriptor_pool(self.cx.desc_pool).set_layouts(&layouts);
                 alloc(&ai).map_err(|e| format!("descriptor alloc: {e}"))
             }
         }
@@ -5339,17 +10153,23 @@ impl Renderer {
     // Draw
 
     fn draw_inner(&mut self, cp: &CommandProcessor, kind: &'static str, count: u32, index_addr: u64) -> Result<(), String> {
-        if crate::tune::get(crate::tune::IDX_SYNC) != 0 && super::cp::INDIRECT_DRAW.load(std::sync::atomic::Ordering::Relaxed) {
-            // (Debugging: guest memory current for this draw's reads.)
-            self.flush();
-        }
-        self.draw_targets.clear();
-        let mut tl = unsafe { core::arch::x86_64::_rdtsc() };
+        BPART_CS.set(false);
+        self.cx.work_seq += 1;
+        spin_ns(crate::tune::get(crate::tune::DELAY_GFX_NS));
+        let pre = self.cx.pre_draw.take();
+        self.cx.draw_targets.clear();
+        self.cx.cmd_queue = cp.queue;
+        self.drain_cp_writes();
+        // (Phase timers only with SOTC_PERF.)
+        let perf = perf_on();
+        let mut tl = if perf { unsafe { core::arch::x86_64::_rdtsc() } } else { 0 };
         macro_rules! phase {
             ($i:expr) => {{
-                let t = unsafe { core::arch::x86_64::_rdtsc() };
-                self.dprof[$i] += t.wrapping_sub(tl);
-                tl = t;
+                if perf {
+                    let t = unsafe { core::arch::x86_64::_rdtsc() };
+                    self.dprof[$i] += t.wrapping_sub(tl);
+                    tl = t;
+                }
             }};
         }
         super::set_phase(super::phase::DRAW, ((cp.regs.sh(0x2C48) as u64) | ((cp.regs.sh(0x2C49) as u64) << 32)) << 8);
@@ -5357,13 +10177,13 @@ impl Renderer {
             self.flush(); // frame trace: time each command on its own
         }
         let regs = &cp.regs;
-        if self.ring.remaining() < self.ring.segment_size() / 4 {
+        if self.cx.ring.remaining() < self.cx.ring.segment_size() / 4 {
             self.flushes[2] += 1;
             self.submit_batch(Vec::new());
         }
         self.begin();
         // (Write-backs queued by a command that failed were never needed.)
-        self.gpu_wb.clear();
+        self.cx.gpu_wb.clear();
         let prim = regs.uconfig[(0xC242 - 0xC000) as usize];
         // Patches: the LS and HS stages run first (as compute), the draw
         // itself with the domain shader (see `tess_stages`).
@@ -5428,31 +10248,49 @@ impl Renderer {
         }
         self.set_required_epoch(false);
         phase!(0);
-        let tp = std::time::Instant::now();
+        let tp = perf_now();
         let ps_addr = ((regs.sh(0x2C08) as u64) | ((regs.sh(0x2C09) as u64) << 32)) << 8;
-        if ps_addr != 0 && SKIP_PS.lock().contains(&ps_addr) {
+        // (The skip list may name vertex shaders too.)
+        let vs_addr = ((regs.sh(0x2C48) as u64) | ((regs.sh(0x2C49) as u64) << 32)) << 8;
+        if SKIP_ANY.load(std::sync::atomic::Ordering::Relaxed) && {
+            let skip = SKIP_PS.lock();
+            (ps_addr != 0 && skip.contains(&ps_addr)) || skip.contains(&vs_addr)
+        } {
             self.skipped += 1;
             return Ok(());
         }
         let ds = tess.as_ref().map(|t| t.ds).unwrap_or_default();
-        let mut vs = shaders::prepare_tess(&StageRegs { stage: Stage::Vertex, regs }, ds)?;
-        let mut ps = if ps_addr != 0 { Some(shaders::prepare(&StageRegs { stage: Stage::Fragment, regs })?) } else { None };
+        // (Prepared before the lock: not for tessellated draws, whose
+        // vertex stage is the domain shader.)
+        let (mut vs, mut ps) = match pre.filter(|_| tess.is_none()) {
+            Some((v, p)) => (v?, p.transpose()?),
+            None => (shaders::prepare_tess(&StageRegs { stage: Stage::Vertex, regs }, ds)?, if ps_addr != 0 { Some(shaders::prepare(&StageRegs { stage: Stage::Fragment, regs })?) } else { None }),
+        };
         // Descriptors and scalar loads were read from guest memory just now:
         // pending GPU writes there must land first.
-        self.prep_shader = ps.as_ref().map(|p| p.addr).unwrap_or(vs.addr);
-        self.prep_vs = vs.addr;
+        self.cx.prep_shader = ps.as_ref().map(|p| p.addr).unwrap_or(vs.addr);
+        self.cx.prep_vs = vs.addr;
         for _ in 0..3 {
-            let reads: smallvec::SmallVec<[u64; 64]> = vs.mem_reads.iter().chain(ps.iter().flat_map(|p| p.mem_reads.iter())).copied().collect();
-            if !self.guard_reads(&reads) {
+            let ps_reads: &[u64] = ps.as_ref().map_or(&[], |p| &p.mem_reads[..]);
+            if !self.guard_reads_parts(&[&vs.mem_reads[..], ps_reads]) {
                 break;
             }
             self.begin();
             vs = shaders::prepare_tess(&StageRegs { stage: Stage::Vertex, regs }, ds)?;
             ps = if ps_addr != 0 { Some(shaders::prepare(&StageRegs { stage: Stage::Fragment, regs })?) } else { None };
         }
-        self.prof[5] += tp.elapsed();
+        {
+            let stages: smallvec::SmallVec<[&Prepared; 2]> = std::iter::once(&vs).chain(ps.as_ref()).collect();
+            self.cross_precheck(&stages);
+        }
+        if perf_detail() {
+            note_draw_sig(&vs, ps.as_ref());
+        }
+        if let Some(tp) = tp {
+            self.prof[5] += tp.elapsed();
+        }
         phase!(1);
-        self.cur_shader = ps.as_ref().map(|p| p.addr).unwrap_or(vs.addr);
+        self.cx.cur_shader = ps.as_ref().map(|p| p.addr).unwrap_or(vs.addr);
         let rect = prim == 0x11;
         if vs.translated.out.pos_ignored != 0 {
             self.report(format!("VS {:#x}: position exports {:#b} ignored (PA_CL_VS_OUT_CNTL {:#x})", vs.addr, vs.translated.out.pos_ignored, regs.ctx(0xA207)));
@@ -5462,50 +10300,33 @@ impl Renderer {
             self.report(format!("user clip planes {:#x} not implemented", regs.ctx(0xA204) & 0x3F));
         }
         // Attachments.
-        let target_mask = regs.ctx(0xA08E);
-        let color_mode = (regs.ctx(0xA202) >> 4) & 7;
-        let mut colors = Colors::new();
-        let mut blends = smallvec::SmallVec::<[u32; 8]>::new();
-        let mut masks = smallvec::SmallVec::<[u32; 8]>::new();
-        if color_mode != 0 {
-            for n in 0..8u32 {
-                let mask = (target_mask >> (4 * n)) & 0xF;
-                let written = ps.as_ref().is_some_and(|p| p.translated.out.mrt_mask & (1 << n) != 0);
-                let att = if mask != 0 && written { self.color_target(regs, n)? } else { None };
-                if att.is_some() {
-                    colors.resize(n as usize, None);
-                    colors.push(att);
-                    while blends.len() < n as usize {
-                        blends.push(0);
-                        masks.push(0);
-                    }
-                    blends.push(regs.ctx(0xA1E0 + n));
-                    masks.push(mask);
-                }
-            }
-        }
-        let dctl = regs.ctx(0xA200);
-        let depth_used = dctl & 0x7 != 0 || regs.ctx(0xA000) & 3 != 0;
-        let depth = if depth_used { self.depth_target(regs)? } else { None };
-        self.draw_targets = colors.iter().flatten().map(|a| a.key).chain(depth.map(|d| d.key)).collect();
+        let tt = tsc();
+        let (colors, blends, masks, depth) = self.draw_attachments(regs, &vs, ps.as_ref())?;
+        self.cx.draw_targets = colors.iter().flatten().map(|a| a.key).chain(depth.map(|d| d.key)).collect();
         self.apply_meta_clears(regs, &colors, depth);
+        bpart(24, tt);
         if trace_frame() {
             let res: Vec<String> = std::iter::once(&vs).chain(ps.iter()).flat_map(|p| stage_res_summary(p)).collect();
             crate::info!(
-                "FRAME draw {} n={} prim {:#x} vs {:#x} ps {:#x} rt {:?} depth {:?} ds [dctl {:#x} sctl {:#x} ref {:#x}/{:#x} rc {:#x} shc {:#x}] blend [{:#x} mask {:#x} cc {:#x}] vp [vte {:#x} x {}/{} y {}/{} z {}/{} clip {:#x} sc {:#x}/{:#x}] res [{}]",
+                "FRAME draw {} n={} prim {:#x} vs {:#x} ps {:#x} rt {:?} depth {:?} ds [dctl {:#x} sctl {:#x} ref {:#x}/{:#x} rc {:#x} su {:#x} bias {}/{}/{}/{} dbfmt {:#x}] blend [{:#x} mask {:#x} cc {:#x}] vp [vte {:#x} x {}/{} y {}/{} z {}/{} clip {:#x} sc {:#x}/{:#x}] res [{}]",
                 kind,
                 count,
                 prim,
                 vs.addr,
                 ps.as_ref().map(|p| p.addr).unwrap_or(0),
                 colors.iter().map(|c| c.map(|a| format!("{:#x}:{}x{}:{:?}{}", a.key.base, a.key.width, a.key.height, a.view_format, if a.key.layers > 1 { format!(":layer {}/{}", a.layer, a.key.layers) } else { String::new() }))).collect::<Vec<_>>(),
-                depth.map(|d| format!("{:#x}:{}x{}:{:?}{}", d.key.base, d.key.width, d.key.height, d.key.format, if d.key.layers > 1 { format!(":layer {}/{}", d.layer, d.key.layers) } else { String::new() })),
+                depth.map(|d| format!("{:#x} {}x{} {:?}{}", d.key.base, d.key.width, d.key.height, d.key.format, if d.key.layers > 1 { format!(" layer {}/{}", d.layer, d.key.layers) } else { String::new() })),
                 regs.ctx(0xA200),
                 regs.ctx(0xA10B),
                 regs.ctx(0xA10C),
                 regs.ctx(0xA10D),
                 regs.ctx(0xA000),
-                regs.ctx(0xA203),
+                regs.ctx(0xA205),
+                f32r(regs.ctx(0xA2DF)),
+                f32r(regs.ctx(0xA2E0)),
+                f32r(regs.ctx(0xA2E1)),
+                f32r(regs.ctx(0xA2E3)),
+                regs.ctx(0xA2DE),
                 regs.ctx(0xA1E0),
                 regs.ctx(0xA08E),
                 regs.ctx(0xA202),
@@ -5527,8 +10348,8 @@ impl Renderer {
                 let cb = |n: u32, o: u32| regs.ctx(0xA318 + n * 0xF + o);
                 crate::info!(
                     "FRAME skipped draw: CB mode {} target mask {:#x} DB_RENDER_CONTROL {:#x} DB_RENDER_OVERRIDE {:#x} | CB0 base {:#x} info {:#x} attrib {:#x} cmask {:#x} fmask {:#x} clear {:#x}/{:#x} | CB1 base {:#x} info {:#x} | DB z {:#x} zinfo {:#x} htile {:#x}",
-                    color_mode,
-                    target_mask,
+                    (regs.ctx(0xA202) >> 4) & 7,
+                    regs.ctx(0xA08E),
                     regs.ctx(0xA000),
                     regs.ctx(0xA003),
                     (cb(0, 0) as u64) << 8,
@@ -5554,49 +10375,88 @@ impl Renderer {
             extent = (extent.0.min(a.key.width), extent.1.min(a.key.height));
         }
         // Pipeline.
-        let vs_params = vs.translated.out.params;
-        let key = GfxKey {
-            vs: vs.translated.key_hash ^ vs.addr,
-            ps: ps.as_ref().map(|p| p.translated.key_hash ^ p.addr),
-            rect,
-            gs_params: if rect { vs_params } else { 0 },
-            colors: colors.iter().map(|c| c.map(|a| a.view_format).unwrap_or(vk::Format::UNDEFINED)).collect(),
-            blend: blends.clone(),
-            masks: masks.clone(),
-            depth: depth.map(|d| d.key.format).unwrap_or(vk::Format::UNDEFINED),
-            stencil: depth.is_some_and(|d| d.key.format == vk::Format::D32_SFLOAT_S8_UINT),
-            topology_class: match prim {
-                _ if tess.is_some() => 3,
-                1 => 0,
-                2 | 3 => 1,
-                _ => 2,
-            },
-            polygon: ((regs.ctx(0xA205) >> 3) & 3) as u8,
-            depth_clamp: regs.ctx(0xA204) & (3 << 26) != 0,
-            tess: tess.as_ref().map(|t| (t.tf_param, t.min.to_bits(), t.max.to_bits())),
+        let (vs_k, ps_k) = (vs.translated.key_hash ^ vs.addr, ps.as_ref().map(|p| p.translated.key_hash ^ p.addr));
+        let push = crate::tune::get(crate::tune::PUSH_DESC) != 0;
+        let stencil = depth.is_some_and(|d| d.key.format == vk::Format::D32_SFLOAT_S8_UINT);
+        // (The previous draw's pipeline, ready: its targets and context
+        // registers unchanged since - the rest of the key comes from the
+        // shaders and the primitive type; `tune same_state`.)
+        let reuse = if self.cx.targets_same && tess.is_none() { self.cx.last_pipe.filter(|l| l.0 == (vs_k, ps_k, prim, push, self.cx.work_seq - 1)).map(|l| l.1) } else { None };
+        let (pipeline, layout, set_layout, pslot) = match reuse {
+            Some((p, l, sl)) => {
+                phase!(2);
+                (p, l, sl, None)
+            }
+            None => {
+                let vs_params = vs.translated.out.params;
+                let key = GfxKey {
+                    vs: vs.translated.key_hash ^ vs.addr,
+                    ps: ps.as_ref().map(|p| p.translated.key_hash ^ p.addr),
+                    rect,
+                    gs_params: if rect { vs_params } else { 0 },
+                    colors: colors.iter().map(|c| c.map(|a| a.view_format).unwrap_or(vk::Format::UNDEFINED)).collect(),
+                    blend: blends.clone(),
+                    masks: masks.clone(),
+                    depth: depth.map(|d| d.key.format).unwrap_or(vk::Format::UNDEFINED),
+                    stencil,
+                    topology_class: match prim {
+                        _ if tess.is_some() => 3,
+                        1 => 0,
+                        2 | 3 => 1,
+                        _ => 2,
+                    },
+                    polygon: ((regs.ctx(0xA205) >> 3) & 3) as u8,
+                    depth_clamp: regs.ctx(0xA204) & (3 << 26) != 0,
+                    tess: tess.as_ref().map(|t| (t.tf_param, t.min.to_bits(), t.max.to_bits())),
+                    push,
+                };
+                phase!(2);
+                // (One lookup for a known pipeline - nearly every draw: the key is
+                // hashed and compared once, `tune pipe_lookup1`.)
+                let known = if crate::tune::get(crate::tune::PIPE_LOOKUP1) != 0 { self.gfx_pipes.get_mut(&key).map(|p| p.take()) } else { None };
+                match known {
+                    Some(r) => r?,
+                    None => {
+                        if !self.gfx_pipes.contains_key(&key) && key.tess.is_none() && super::manifest::on() {
+                            // (The stages by their translations: the key's stage fields
+                            // hold their addresses, which differ between sessions.)
+                            let state = GfxKey { vs: 0, ps: key.ps.map(|_| 0), ..key.clone() };
+                            super::manifest::note_gfx(&state.encode(), (vs.code_hash, vs.translated.key_hash), ps.as_ref().map(|p| (p.code_hash, p.translated.key_hash)));
+                        }
+                        if !self.gfx_pipes.contains_key(&key) {
+                            if let Some(p) = self.ahead_gfx(&key, regs, &vs, ps.as_ref(), tess.is_some()) {
+                                self.gfx_pipes.insert(key.clone(), p);
+                            }
+                        }
+                        if !self.gfx_pipes.contains_key(&key) {
+                            let t0 = std::time::Instant::now();
+                            let p = self.create_gfx_pipeline(&key, &vs, ps.as_ref())?;
+                            PIPE_CREATES[0].0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            PIPE_CREATES[0].1.fetch_add(t0.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+                            let ms = t0.elapsed().as_millis();
+                            if ms >= 100 {
+                                crate::info!("graphics pipeline for vs {:#x} ps {:#x} took {ms} ms to create", vs.addr, ps.as_ref().map(|p| p.addr).unwrap_or(0));
+                            }
+                            self.gfx_pipes.insert(key.clone(), p);
+                        }
+                        self.gfx_pipes.get_mut(&key).unwrap().take()?
+                    }
+                }
+            }
         };
-        phase!(2);
-        if !self.gfx_pipes.contains_key(&key) && tess.is_none() && crate::tune::get(crate::tune::PIPE_UNLOCKED) != 0 {
-            // (Built by the hook without the renderer lock; then this draw
-            // again. Tessellated draws have dispatched their LS and HS
-            // stages by now: those build under the lock, below.)
-            let parts = self.gfx_pipeline_parts(&key, &vs, ps.as_ref())?;
-            self.pending_build = Some(PendingBuild::Graphics { key, parts });
+        self.cx.last_pipe = (pslot.is_none() && tess.is_none()).then_some(((vs_k, ps_k, prim, push, self.cx.work_seq), (pipeline, layout, set_layout)));
+        // (`new_shaders` skip: a draw whose pipeline is still compiling is
+        // left out of this frame - unless the game reads its results:
+        // buffer stores, occlusion counts.)
+        if pslot.as_ref().is_some_and(|s| s.get().is_none())
+            && skip_compiling()
+            && vs.written_buffers.is_empty()
+            && ps.as_ref().is_none_or(|p| p.written_buffers.is_empty())
+            && self.cx.occl_active.is_none()
+        {
+            SKIPPED_DRAWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             return Ok(());
         }
-        if !self.gfx_pipes.contains_key(&key) {
-            let t0 = std::time::Instant::now();
-            let p = self.create_gfx_pipeline(&key, &vs, ps.as_ref())?;
-            let ms = t0.elapsed().as_millis();
-            if ms >= 100 {
-                crate::info!("graphics pipeline for vs {:#x} ps {:#x} took {ms} ms to create", vs.addr, ps.as_ref().map(|p| p.addr).unwrap_or(0));
-            }
-            self.gfx_pipes.insert(key.clone(), p);
-        }
-        let (pipeline, layout, set_layout) = {
-            let p = &self.gfx_pipes[&key];
-            (p.pipeline, p.layout, p.set_layout)
-        };
         phase!(3);
         // Descriptors (may record uploads: must happen before rendering starts).
         let mut stages = smallvec::SmallVec::<[&shaders::Prepared; 2]>::new();
@@ -5604,14 +10464,37 @@ impl Renderer {
         if let Some(p) = &ps {
             stages.push(p);
         }
+        let t0 = tsc();
         let (host, dev) = self.binding_bytes(&stages);
+        let t0 = bpart(19, t0);
         let tex = self.texture_upload_estimate(&stages);
+        let t0 = bpart(20, t0);
         self.reserve(host + tex + count as u64 * 4, dev);
+        bpart(21, t0);
         self.prepare_guest_reads(&stages);
         self.begin();
         // Uploads end any active rendering; record them first.
         phase!(4);
-        let (set, wb_before) = self.descriptors_with_retry(set_layout, &stages)?;
+        self.cx.vs_sgpr = None;
+        let sd = shader_stats().then(|| (unsafe { core::arch::x86_64::_rdtsc() }, self.bcnt, self.bsub, self.dsub));
+        let (mut set, mut wb_before) = self.descriptors_with_retry(set_layout, &stages)?;
+        if let Some(sd) = sd {
+            self.note_shader_desc(0, ps.as_ref().map_or(vs.addr, |p| p.addr), sd);
+        }
+        // GPU-read indirect arguments: the kernel's descriptor set from this
+        // batch's pool, as the draw's (a full pool starts a new batch: the
+        // draw's descriptors are written again in it).
+        let mut fixup_set = None;
+        if self.cx.indirect_draw.is_some() {
+            let (fl, _, _) = self.indirect_draw_pipe()?;
+            let batch = self.cx.batch;
+            let mut fs = self.alloc_set(fl)?;
+            if self.cx.batch != batch {
+                (set, wb_before) = self.descriptors_with_retry(set_layout, &stages)?;
+                fs = self.alloc_set(fl)?;
+            }
+            fixup_set = Some(fs);
+        }
         phase!(5);
         // Index data.
         let mut indexed = None;
@@ -5630,18 +10513,18 @@ impl Renderer {
             }
             let total = count as u64 * isz;
             let off = self.upload_guest(index_addr, total)?;
-            self.ring.write(off + valid, &vec![0u8; (total - valid) as usize]);
-            indexed = Some((self.ring.buffer, off, ty));
+            self.cx.ring.write(off + valid, &vec![0u8; (total - valid) as usize]);
+            indexed = Some((self.cx.ring.buffer, off, ty));
             self.upload_bytes[3] += count as u64 * isz;
         } else if index_kind {
             let isz = if cp.index_type == 1 { 4 } else { 2 };
             let n = count as u64 * isz;
             let ty = if isz == 4 { vk::IndexType::UINT32 } else { vk::IndexType::UINT16 };
             // Indices in place when guest memory is current (as for read-only buffers).
-            let current = !(self.wb_maybe(index_addr, n) && self.writebacks.iter().any(|w| w.base < index_addr + n && index_addr < w.base + w.size)) && !cpu_writeback_in_flight(index_addr, n);
+            let current = !(wb_maybe(&self.cx, index_addr, n) && self.cx.writebacks.iter().any(|w| w.base < index_addr + n && index_addr < w.base + w.size)) && !cpu_writeback_in_flight(index_addr, n);
             let zc = if current && index_addr % isz == 0 && ctx().ext_host.is_some() { self.zc_binding(index_addr & !15, n + (index_addr & 15)) } else { None };
             if zc.is_some() {
-                self.zc_reads.insert(index_addr, index_addr + n);
+                self.zc_read(index_addr, index_addr + n);
             }
             indexed = Some(match zc {
                 Some((buf, off, _)) => match self.vcache_bind(index_addr & !15, n + (index_addr & 15)) {
@@ -5649,61 +10532,114 @@ impl Renderer {
                     None => (buf, off + (index_addr & 15), ty),
                 },
                 None => {
-                    self.upload_bytes[3] += n;
-                    (self.ring.buffer, self.upload_guest(index_addr, n)?, ty)
+                    let mirrored = if current && index_addr % isz == 0 && crate::tune::get(crate::tune::INDEX_MIRROR) != 0 {
+                        self.cx.vc_why = "index data";
+                        self.vcache_bind_ex(index_addr & !15, n + (index_addr & 15), false, true)
+                    } else {
+                        None
+                    };
+                    match mirrored {
+                        Some((vb, voff)) => {
+                            self.index_mirrored.0 += 1;
+                            self.index_mirrored.1 += n;
+                            (vb, voff + (index_addr & 15), ty)
+                        }
+                        None => {
+                            self.upload_bytes[3] += n;
+                            (self.cx.ring.buffer, self.upload_guest(index_addr, n)?, ty)
+                        }
+                    }
                 }
             });
         }
+        // The ring copies' forwards (descriptors, index data), then the pass.
+        self.flush_forwards();
+        // GPU-read indirect arguments: the draw command and the vertex
+        // stage's offsets prepared on the GPU, outside the pass.
+        let indirect_slot = match (self.cx.indirect_draw.take(), fixup_set) {
+            (Some(d), Some(fs)) => Some(self.indirect_draw_fixup(&d, fs, regs.ctx(0xA102))?),
+            _ => None,
+        };
         // Begin rendering if attachments changed.
-        let same = self.rendering.as_ref().is_some_and(|r| r.colors[..] == colors[..] && r.depth == depth);
+        let same = self.cx.rendering.as_ref().is_some_and(|r| r.colors[..] == colors[..] && r.depth == depth);
         if !same {
             self.end_rendering();
-            if self.barrier_needed && crate::tune::get(crate::tune::PASS_BARRIER) != 0 {
-                global_barrier(self.cmd);
-                self.barrier_needed = false;
+            if self.cx.barrier_needed && crate::tune::get(crate::tune::PASS_BARRIER) != 0 {
+                full_barrier!(self);
+                self.cx.barrier_needed = false;
             }
             self.begin_rendering(&colors, depth, extent)?;
         }
-        let tick = self.draws + self.dispatches + 1;
-        for a in colors.iter().flatten() {
-            self.mark_stale(a.key);
-            if let Some(img) = self.images.get_mut(&a.key) {
-                img.gpu_written = true;
-                img.guest_stale = true;
-                img.last_write = tick;
-                img.last_write_frame = super::FRAMES.load(std::sync::atomic::Ordering::Relaxed);
+        // (Once per rendering scope with `tune attach_once`: the scope's
+        // first draw marks its attachments; the marks hold for the rest of
+        // it - its other commands' ordering among images at one address,
+        // generations compared after the scope - unless state-only paths
+        // reset the flag.)
+        if !(self.cx.attach_marked && crate::tune::get(crate::tune::ATTACH_ONCE) != 0) {
+            let tick = self.draws + self.dispatches + 1;
+            for a in colors.iter().flatten() {
+                self.mark_stale(a.key);
+                let im = img!(self);
+                if let Some(img) = im.images.get_mut(&a.key) {
+                    set_gpu_written!(im, img, a.key.base);
+                    img.guest_stale = true;
+                    img.last_write = tick;
+                    img.last_write_frame = super::FRAMES.load(std::sync::atomic::Ordering::Relaxed);
+                    // (Linear color targets may be read by the CPU too; not
+                    // written back for it as linear storage images are,
+                    // `note_readback`. another port renders none so far.)
+                    if matches!(img.tile_index, Some(8 | 31)) {
+                        static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+                        if N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 8 {
+                            crate::info!("linear render target {:#x} {}x{} {:?} rendered (not written back for CPU reads)", a.key.base, a.key.width, a.key.height, a.key.format);
+                        }
+                    }
+                }
+                *img!(self).write_gen.entry(a.key).or_default() += 1;
             }
-            *self.write_gen.entry(a.key).or_default() += 1;
-        }
-        // (Only draws that can change depth or stencil values make the
-        // target's sampled copies stale: passes that depth-test read-only
-        // and sample the depth buffer recopied it for every draw, ~400 full
-        // copies a frame in the Shrine; `tune depth_ro` 0 for the old way.)
-        if let Some(d) = depth.filter(|_| depth_stencil_writes(regs) || crate::tune::get(crate::tune::DEPTH_RO) == 0) {
-            self.mark_stale(d.key);
-            if let Some(img) = self.images.get_mut(&d.key) {
-                img.gpu_written = true;
-                img.guest_stale = true;
-                img.last_write = tick;
-                img.last_write_frame = super::FRAMES.load(std::sync::atomic::Ordering::Relaxed);
+            // (Only draws that can change depth or stencil values make the
+            // target's sampled copies stale: passes that depth-test read-only
+            // and sample the depth buffer recopied it for every draw, ~400
+            // full copies a frame in the Shrine; `tune depth_ro` 0 for the
+            // old way.)
+            let ro = crate::tune::get(crate::tune::DEPTH_RO) != 0;
+            let depth_written = depth.filter(|_| !ro || depth_stencil_writes(regs));
+            let depth_aspect = depth_aspect_writes(regs);
+            if let Some(d) = depth_written {
+                self.mark_stale(d.key);
+                let im = img!(self);
+                if let Some(img) = im.images.get_mut(&d.key) {
+                    set_gpu_written!(im, img, d.key.base);
+                    img.guest_stale = true;
+                    img.last_write = tick;
+                    img.last_write_frame = super::FRAMES.load(std::sync::atomic::Ordering::Relaxed);
+                }
+                *img!(self).write_gen.entry(d.key).or_default() += 1;
+                // (Stencil-volume decals and lights: two stencil-only draws
+                // each whose shaders sample the depth -- 470 of 484 depth
+                // copies of a Shrine frame.)
+                if ro && !depth_aspect {
+                    *img!(self).stencil_only.entry(d.key).or_default() += 1;
+                }
             }
-            *self.write_gen.entry(d.key).or_default() += 1;
-            // (Stencil-volume decals and lights: two stencil-only draws each
-            // whose shaders sample the depth -- 470 of 484 depth copies of a
-            // Shrine frame.)
-            if !depth_aspect_writes(regs) {
-                *self.stencil_only.entry(d.key).or_default() += 1;
-            }
+            // (`attach_once`: marks for the rest of the scope only once a
+            // draw has marked the depth target as depth-written; one that
+            // left it alone or wrote only stencil leaves later draws to mark.)
+            self.cx.attach_marked = self.cx.rendering.is_some() && (depth.is_none() || (depth_written.is_some() && (!ro || depth_aspect)));
         }
         phase!(6);
-        let c = ctx();
-        let cmd = self.cmd;
+        let cmd = self.cx.cmd;
         unsafe {
-            if pipeline != self.bound_gfx {
-                c.device.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, pipeline);
-                self.bound_gfx = pipeline;
+            if let Some(s) = pslot {
+                // (Still compiling: bound by the recorder once made; the
+                // next draw binds again.)
+                REC.cmd_bind_pipeline_slot(cmd, vk::PipelineBindPoint::GRAPHICS, s);
+                self.cx.bound_gfx = vk::Pipeline::null();
+            } else if pipeline != self.cx.bound_gfx {
+                REC.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, pipeline);
+                self.cx.bound_gfx = pipeline;
             }
-            c.device.cmd_bind_descriptor_sets(cmd, vk::PipelineBindPoint::GRAPHICS, layout, 0, &[set], &[]);
+            self.bind_descriptors(set, cmd, vk::PipelineBindPoint::GRAPHICS, layout);
             self.set_dynamic_state(regs, extent, prim, depth.is_some());
             // Depth/stencil clears requested through DB_RENDER_CONTROL.
             let rc = regs.ctx(0xA000);
@@ -5712,7 +10648,7 @@ impl Renderer {
                 if rc & 1 != 0 {
                     aspect |= vk::ImageAspectFlags::DEPTH;
                 }
-                if rc & 2 != 0 && key.stencil {
+                if rc & 2 != 0 && stencil {
                     aspect |= vk::ImageAspectFlags::STENCIL;
                 }
                 if !aspect.is_empty() {
@@ -5722,28 +10658,38 @@ impl Renderer {
                         clear_value: vk::ClearValue { depth_stencil: vk::ClearDepthStencilValue { depth: f32r(regs.ctx(0xA00B)), stencil: regs.ctx(0xA00A) & 0xFF } },
                     };
                     let cr = vk::ClearRect { rect: vk::Rect2D { offset: vk::Offset2D::default(), extent: vk::Extent2D { width: extent.0, height: extent.1 } }, base_array_layer: 0, layer_count: 1 };
-                    c.device.cmd_clear_attachments(cmd, &[ca], &[cr]);
+                    REC.cmd_clear_attachments(cmd, &[ca], &[cr]);
                 }
                 if colors.iter().all(|c| c.is_none()) {
                     self.draws += 1;
-                    self.batch_cmds += 1;
+                    self.cx.batch_cmds += 1;
                     return Ok(());
                 }
             }
             let instances = cp.num_instances.max(1);
             match indexed {
                 // One vertex per patch (PrimitiveId selects its factors and LDS).
-                _ if tess.is_some() => c.device.cmd_draw(cmd, tess.as_ref().map_or(0, |t| t.patches), 1, 0, 0),
+                _ if tess.is_some() => REC.cmd_draw(cmd, tess.as_ref().map_or(0, |t| t.patches), 1, 0, 0),
                 Some((buf, off, ty)) => {
-                    c.device.cmd_bind_index_buffer(cmd, buf, off, ty);
-                    let base_vertex = regs.ctx(0xA102) as i32;
-                    c.device.cmd_draw_indexed(cmd, count, instances, 0, base_vertex, 0);
+                    REC.cmd_bind_index_buffer(cmd, buf, off, ty);
+                    match indirect_slot {
+                        Some(slot) => REC.cmd_draw_indexed_indirect(cmd, self.cx.dring.buffer, slot, 1, 20),
+                        None => {
+                            let base_vertex = regs.ctx(0xA102) as i32;
+                            REC.cmd_draw_indexed(cmd, count, instances, 0, base_vertex, 0);
+                        }
+                    }
                 }
-                None => c.device.cmd_draw(cmd, count, instances, 0, 0),
+                None => match indirect_slot {
+                    Some(slot) => REC.cmd_draw_indirect(cmd, self.cx.dring.buffer, slot, 1, 16),
+                    None => REC.cmd_draw(cmd, count, instances, 0, 0),
+                },
             }
         }
         phase!(7);
-        self.dprof_draws += 1;
+        if perf {
+            self.dprof_draws += 1;
+        }
         if trace_frame() {
             // SOTC_TRACE_ATTR=<vs addr>:<resource>:<byte>: histogram of that byte
             // of every record of the vertex shader's buffer resource, and of
@@ -5799,12 +10745,12 @@ impl Renderer {
         self.mark(|| format!("draw ps {label_addr:#x}"));
         self.perform_gpu_writebacks();
         self.draws += 1;
-        self.batch_cmds += 1;
-        if self.writebacks.len() + self.zc_writes.len() > wb_before {
+        self.cx.batch_cmds += 1;
+        if self.cx.writebacks.len() + self.cx.zc_writes.len() > wb_before {
             // Buffer writes: order later consumers; CPU-sourced textures may
             // alias the written memory.
-            self.barrier_needed = true;
-            self.epoch += 1;
+            unordered!(self);
+            mem!(self).epoch += 1;
         }
         if trace_frame() {
             if vs.translated.out.bindings.iter().any(|b| b.kind == BindingKind::DebugOut) {
@@ -5815,7 +10761,7 @@ impl Renderer {
                 self.trace_timing("draw");
             }
             if let Some(p) = &ps {
-                self.dump_after(p.addr, &colors, depth);
+                self.dump_after(p, &colors, depth);
             }
             // SOTC_TRACE_DEPTH=<threshold, default 0.985>: how much of the depth
             // target is nearer than the threshold after each draw of the
@@ -5833,6 +10779,12 @@ impl Renderer {
             }
         }
         Ok(())
+    }
+
+    /// Linear images written back for the title's CPU reads: on the CPU
+    /// (after a wait), without a wait.
+    pub fn readbacks(&self) -> [u64; 2] {
+        self.readbacks
     }
 
     /// Write-backs skipped because the title had reused the image's memory.
@@ -5866,22 +10818,6 @@ impl Renderer {
     fn check_vs_positions(&mut self, cp: &CommandProcessor, vs: &Prepared, kind: &str, count: u32, index_addr: u64) {
         let Some((_, ptr)) = self.debug_out else { return };
         const S: usize = gcn::translate::DEBUG_OUT_STRIDE as usize;
-        if shaders::vs_debug().instanced {
-            // (Slots by instance, 64 per instance: the part this draw used,
-            // as written, to <run>\vsdebug\ for offline comparison.)
-            let slots = (cp.num_instances.max(1) as u64 * 64).min(gcn::translate::DEBUG_OUT_VERTICES as u64);
-            let bytes = unsafe { std::slice::from_raw_parts(ptr, (slots * S as u64 * 4) as usize) };
-            if let Some(dir) = crate::run_dir().map(|d| d.join("vsdebug")) {
-                let _ = std::fs::create_dir_all(&dir);
-                let path = dir.join(format!("vs_{:x}_f{}_d{}.bin", vs.addr, super::FRAMES.load(std::sync::atomic::Ordering::Relaxed), self.draws));
-                match std::fs::write(&path, bytes) {
-                    Ok(()) => crate::info!("FRAME vs {:#x}: {} instances' DebugOut slots -> {}", vs.addr, cp.num_instances.max(1), path.display()),
-                    Err(e) => crate::warn!("vsdebug {}: {e}", path.display()),
-                }
-            }
-            unsafe { std::ptr::write_bytes(ptr, 0xFF, DEBUG_OUT_BYTES as usize) };
-            return;
-        }
         let all = unsafe { std::slice::from_raw_parts(ptr as *const f32, gcn::translate::DEBUG_OUT_VERTICES as usize * S) };
         let pos = |i: u64| -> [f32; 4] {
             let i = i.min(gcn::translate::DEBUG_OUT_VERTICES as u64 - 1) as usize;
@@ -5896,6 +10832,23 @@ impl Renderer {
             let v: Vec<String> = (0..ncap).map(|k| format!("{:.4e}", all[i * S + 4 + k])).collect();
             format!(" captures [{}]", v.join(" "))
         };
+        if shaders::vs_debug().instanced {
+            // (Slots by instance, 64 per instance: the part this draw used,
+            // as written, to <run>\vsdebug\ for offline comparison,
+            // tools/gcnemu.py.)
+            let slots = (cp.num_instances.max(1) as u64 * 64).min(gcn::translate::DEBUG_OUT_VERTICES as u64);
+            let bytes = unsafe { std::slice::from_raw_parts(ptr, (slots * S as u64 * 4) as usize) };
+            if let Some(dir) = crate::run_dir().map(|d| d.join("vsdebug")) {
+                let _ = std::fs::create_dir_all(&dir);
+                let path = dir.join(format!("vs_{:x}_f{}_d{}.bin", vs.addr, super::FRAMES.load(std::sync::atomic::Ordering::Relaxed), self.draws));
+                match std::fs::write(&path, bytes) {
+                    Ok(()) => crate::info!("FRAME vs {:#x}: {} instances' DebugOut slots -> {}", vs.addr, cp.num_instances.max(1), path.display()),
+                    Err(e) => crate::warn!("vsdebug {}: {e}", path.display()),
+                }
+            }
+            unsafe { std::ptr::write_bytes(ptr, 0xFF, DEBUG_OUT_BYTES as usize) };
+            return;
+        }
         let base_vertex = cp.regs.ctx(0xA102) as u64;
         let mut idx = Vec::new();
         if kind == "index2" || kind == "index_offset2" {
@@ -5966,8 +10919,8 @@ impl Renderer {
         let size = k.width as u64 * k.height as u64 * texel;
         self.flush();
         self.begin();
-        global_barrier(self.cmd);
-        let off = self.ring.alloc(size)?;
+        full_barrier!(self);
+        let off = self.cx.ring.alloc(size)?;
         let region = vk::BufferImageCopy {
             buffer_offset: off,
             buffer_row_length: 0,
@@ -5976,9 +10929,9 @@ impl Renderer {
             image_offset: vk::Offset3D::default(),
             image_extent: vk::Extent3D { width: k.width, height: k.height, depth: 1 },
         };
-        unsafe { ctx().device.cmd_copy_image_to_buffer(self.cmd, self.images[&k].image, vk::ImageLayout::GENERAL, self.ring.buffer, &[region]) };
+        unsafe { REC.cmd_copy_image_to_buffer(self.cx.cmd, img!(self).images[&k].image, vk::ImageLayout::GENERAL, self.cx.ring.buffer, &[region]) };
         self.flush();
-        let raw = unsafe { std::slice::from_raw_parts(self.ring.ptr.add(off as usize) as *const f32, (size / 4) as usize) };
+        let raw = unsafe { std::slice::from_raw_parts(self.cx.ring.ptr.add(off as usize) as *const f32, (size / 4) as usize) };
         static T: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
         let t = *T.get_or_init(|| std::env::var("SOTC_TRACE_DEPTH").ok().and_then(|v| v.parse().ok()).filter(|v: &f32| *v > 0.0 && *v <= 1.0).unwrap_or(0.985));
         let near = raw.iter().filter(|&&d| d < t).count();
@@ -6006,7 +10959,7 @@ impl Renderer {
         for a in colors {
             match a {
                 Some(a) => {
-                    let img = self.images.get_mut(&a.key).ok_or("attachment image missing")?;
+                    let img = img!(self).images.get_mut(&a.key).ok_or("attachment image missing")?;
                     let view = img.view(a.view_format, 0, vk::ImageViewType::TYPE_2D, false, a.layer, 1)?;
                     color_infos.push(
                         vk::RenderingAttachmentInfo::default()
@@ -6021,7 +10974,7 @@ impl Renderer {
         }
         let depth_info = match depth {
             Some(d) => {
-                let img = self.images.get_mut(&d.key).ok_or("depth image missing")?;
+                let img = img!(self).images.get_mut(&d.key).ok_or("depth image missing")?;
                 let view = img.view(d.view_format, 0, vk::ImageViewType::TYPE_2D, false, d.layer, 1)?;
                 Some(vk::RenderingAttachmentInfo::default().image_view(view).image_layout(vk::ImageLayout::GENERAL).load_op(vk::AttachmentLoadOp::LOAD).store_op(vk::AttachmentStoreOp::STORE))
             }
@@ -6038,12 +10991,17 @@ impl Renderer {
                 ri = ri.stencil_attachment(d);
             }
         }
-        unsafe { ctx().device.cmd_begin_rendering(self.cmd, &ri) };
-        self.rendering = Some(Rendering { colors: colors.iter().copied().collect(), depth, extent });
+        unsafe { REC.cmd_begin_rendering(self.cx.cmd, &ri) };
+        self.cx.rendering = Some(Rendering { colors: colors.iter().copied().collect(), depth, extent });
         Ok(())
     }
 
     unsafe fn set_dynamic_state(&mut self, regs: &Regs, extent: (u32, u32), prim: u32, has_depth: bool) {
+        // (Made from the same inputs and still in effect: nothing to do.)
+        let key = (regs.ctx_gen, self.cx.cmd_queue, extent, prim, has_depth);
+        if self.cx.dyn_state.is_some() && self.cx.dyn_key == key && crate::tune::get(crate::tune::SAME_STATE) != 0 {
+            return;
+        }
         let vte = regs.ctx(0xA206);
         let (xs, xo, ys, yo, zs, zo) = (f32r(regs.ctx(0xA10F)), f32r(regs.ctx(0xA110)), f32r(regs.ctx(0xA111)), f32r(regs.ctx(0xA112)), f32r(regs.ctx(0xA113)), f32r(regs.ctx(0xA114)));
         let vp = if vte & 0x3F == 0x3F && xs != 0.0 {
@@ -6093,7 +11051,8 @@ impl Renderer {
         let no_depth = *NO_DEPTH.get_or_init(|| std::env::var_os("SOTC_NO_DEPTH_TEST").is_some());
         // DB_DEPTH_CONTROL.DEPTH_BOUNDS_ENABLE with DB_DEPTH_BOUNDS_MIN/MAX
         // (light volumes restrict lighting to their depth range).
-        let bounds_test = has_depth && dctl & 8 != 0 && !no_depth;
+        // (Devices without depth bounds: the test stays off.)
+        let bounds_test = has_depth && dctl & 8 != 0 && !no_depth && ctx().depth_bounds;
         let (blo, bhi) = if bounds_test {
             let lo = f32r(regs.ctx(0xA008)).clamp(0.0, 1.0);
             (lo, f32r(regs.ctx(0xA009)).clamp(0.0, 1.0).max(lo))
@@ -6128,6 +11087,8 @@ impl Renderer {
             restart: regs.ctx(0xA2A5) & 1 != 0 && matches!(prim, 3 | 5 | 6),
             depth_test: has_depth && dctl & 2 != 0 && !no_depth,
             depth_write: has_depth && dctl & 4 != 0,
+            // (`tune depth_equal <k>`, debugging: EQUAL tests as compare
+            // function k instead.)
             depth_op: desc::vk_compare(match ((dctl >> 4) & 7, crate::tune::get(crate::tune::DEPTH_EQUAL)) {
                 (2, k @ 1..=7) => k as u32,
                 (f, _) => f,
@@ -6147,92 +11108,84 @@ impl Renderer {
             bias: bias.map(f32::to_bits),
             blend_constants: [regs.ctx(0xA105), regs.ctx(0xA106), regs.ctx(0xA107), regs.ctx(0xA108)],
         };
-        let o = self.dyn_state;
+        let o = self.cx.dyn_state;
+        self.cx.dyn_key = key;
         if o == Some(n) {
             return;
         }
-        let c = ctx();
-        let cmd = self.cmd;
+        let cmd = self.cx.cmd;
         unsafe {
             if o.is_none() {
                 // Fixed for every draw.
-                c.device.cmd_set_rasterizer_discard_enable(cmd, false);
-                c.device.cmd_set_line_width(cmd, 1.0);
+                REC.cmd_set_rasterizer_discard_enable(cmd, false);
+                REC.cmd_set_line_width(cmd, 1.0);
             }
             if o.is_none_or(|o| o.viewport != n.viewport) {
-                c.device.cmd_set_viewport(cmd, 0, &[vp]);
+                REC.cmd_set_viewport(cmd, 0, &[vp]);
             }
             if o.is_none_or(|o| o.scissor != n.scissor) {
                 let sc = vk::Rect2D { offset: vk::Offset2D { x: n.scissor[0], y: n.scissor[1] }, extent: vk::Extent2D { width: n.scissor[2] as u32, height: n.scissor[3] as u32 } };
-                c.device.cmd_set_scissor(cmd, 0, &[sc]);
+                REC.cmd_set_scissor(cmd, 0, &[sc]);
             }
             if o.is_none_or(|o| o.cull != n.cull) {
-                c.device.cmd_set_cull_mode(cmd, cull);
+                REC.cmd_set_cull_mode(cmd, cull);
             }
             if o.is_none_or(|o| o.front_cw != n.front_cw) {
-                c.device.cmd_set_front_face(cmd, if n.front_cw { vk::FrontFace::CLOCKWISE } else { vk::FrontFace::COUNTER_CLOCKWISE });
+                REC.cmd_set_front_face(cmd, if n.front_cw { vk::FrontFace::CLOCKWISE } else { vk::FrontFace::COUNTER_CLOCKWISE });
             }
             if o.is_none_or(|o| o.topology != n.topology) {
-                c.device.cmd_set_primitive_topology(cmd, topo);
+                REC.cmd_set_primitive_topology(cmd, topo);
             }
             if o.is_none_or(|o| o.restart != n.restart) {
-                c.device.cmd_set_primitive_restart_enable(cmd, n.restart);
+                REC.cmd_set_primitive_restart_enable(cmd, n.restart);
             }
             if o.is_none_or(|o| o.depth_test != n.depth_test) {
-                c.device.cmd_set_depth_test_enable(cmd, n.depth_test);
+                REC.cmd_set_depth_test_enable(cmd, n.depth_test);
             }
             if o.is_none_or(|o| o.depth_write != n.depth_write) {
-                c.device.cmd_set_depth_write_enable(cmd, n.depth_write);
+                REC.cmd_set_depth_write_enable(cmd, n.depth_write);
             }
             if o.is_none_or(|o| o.depth_op != n.depth_op) {
-                c.device.cmd_set_depth_compare_op(cmd, vk::CompareOp::from_raw(n.depth_op));
+                REC.cmd_set_depth_compare_op(cmd, vk::CompareOp::from_raw(n.depth_op));
             }
             if o.is_none_or(|o| o.bounds_test != n.bounds_test) {
-                c.device.cmd_set_depth_bounds_test_enable(cmd, n.bounds_test);
+                REC.cmd_set_depth_bounds_test_enable(cmd, n.bounds_test);
             }
             if n.bounds_test && o.is_none_or(|o| o.bounds != n.bounds || !o.bounds_test) {
-                c.device.cmd_set_depth_bounds(cmd, blo, bhi);
+                REC.cmd_set_depth_bounds(cmd, blo, bhi);
             }
             if o.is_none_or(|o| o.stencil_test != n.stencil_test) {
-                c.device.cmd_set_stencil_test_enable(cmd, n.stencil_test);
+                REC.cmd_set_stencil_test_enable(cmd, n.stencil_test);
             }
             for (i, face) in [vk::StencilFaceFlags::FRONT, vk::StencilFaceFlags::BACK].into_iter().enumerate() {
                 if o.is_none_or(|o| o.stencil_ops[i] != n.stencil_ops[i]) {
                     let p = n.stencil_ops[i];
-                    c.device.cmd_set_stencil_op(cmd, face, vk::StencilOp::from_raw(p[0]), vk::StencilOp::from_raw(p[1]), vk::StencilOp::from_raw(p[2]), vk::CompareOp::from_raw(p[3]));
+                    REC.cmd_set_stencil_op(cmd, face, vk::StencilOp::from_raw(p[0]), vk::StencilOp::from_raw(p[1]), vk::StencilOp::from_raw(p[2]), vk::CompareOp::from_raw(p[3]));
                 }
                 if o.is_none_or(|o| o.stencil_ref[i] != n.stencil_ref[i]) {
-                    c.device.cmd_set_stencil_reference(cmd, face, n.stencil_ref[i]);
+                    REC.cmd_set_stencil_reference(cmd, face, n.stencil_ref[i]);
                 }
                 if o.is_none_or(|o| o.stencil_compare[i] != n.stencil_compare[i]) {
-                    c.device.cmd_set_stencil_compare_mask(cmd, face, n.stencil_compare[i]);
+                    REC.cmd_set_stencil_compare_mask(cmd, face, n.stencil_compare[i]);
                 }
                 if o.is_none_or(|o| o.stencil_write[i] != n.stencil_write[i]) {
-                    c.device.cmd_set_stencil_write_mask(cmd, face, n.stencil_write[i]);
+                    REC.cmd_set_stencil_write_mask(cmd, face, n.stencil_write[i]);
                 }
             }
             if o.is_none_or(|o| o.bias_enable != n.bias_enable) {
-                c.device.cmd_set_depth_bias_enable(cmd, n.bias_enable);
+                REC.cmd_set_depth_bias_enable(cmd, n.bias_enable);
             }
             if n.bias_enable && o.is_none_or(|o| o.bias != n.bias || !o.bias_enable) {
-                c.device.cmd_set_depth_bias(cmd, bias[0], bias[1], bias[2]);
+                REC.cmd_set_depth_bias(cmd, bias[0], bias[1], bias[2]);
             }
             if o.is_none_or(|o| o.blend_constants != n.blend_constants) {
-                c.device.cmd_set_blend_constants(cmd, &n.blend_constants.map(f32::from_bits));
+                REC.cmd_set_blend_constants(cmd, &n.blend_constants.map(f32::from_bits));
             }
         }
-        self.dyn_state = Some(n);
+        self.cx.dyn_state = Some(n);
     }
 
     fn create_gfx_pipeline(&mut self, key: &GfxKey, vs: &Prepared, ps: Option<&Prepared>) -> Result<Pipe, String> {
-        let parts = self.gfx_pipeline_parts(key, vs, ps)?;
-        let pipeline = Self::build_gfx_pipeline(key, &parts)?;
-        Ok(Pipe { pipeline, layout: parts.layout, set_layout: parts.set_layout })
-    }
-
-    /// The shader modules (from the renderer's cache) and layouts of graphics
-    /// pipeline `key` (`build_gfx_pipeline` creates the pipeline from them).
-    fn gfx_pipeline_parts(&mut self, key: &GfxKey, vs: &Prepared, ps: Option<&Prepared>) -> Result<GfxParts, String> {
         super::set_phase(super::phase::PIPELINE, vs.addr);
         let c = ctx();
         let vsm = self.module(key.vs, &vs.translated.out.spirv)?;
@@ -6248,7 +11201,65 @@ impl Renderer {
         let set_layout = self.set_layout(&stages_p)?;
         let layouts = [set_layout];
         let layout = unsafe { c.device.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().set_layouts(&layouts), None) }.map_err(|e| e.to_string())?;
-        let mut stages = smallvec::SmallVec::new();
+        let t0 = std::time::Instant::now();
+        // (`tune pipe_async`: the driver's compile on a worker; the modules
+        // and the layout stay alive with the renderer.)
+        if super::pcompile::workers() > 0 && !shaders::compile_probe() {
+            let stages = self.gfx_stages(key, vsm, psm, gsm)?;
+            let k = key.clone();
+            let (va, pa, words) = (vs.addr, ps.map_or(0, |p| p.addr), vs.translated.out.spirv.len() + ps.map_or(0, |p| p.translated.out.spirv.len()));
+            let slot = super::pcompile::spawn(Box::new(move || timed_compile("graphics", va, pa, words, false, || Self::gfx_pipeline_from(&k, &stages, layout))));
+            crate::debug!("compiling graphics pipeline vs {:#x} ps {:?} colors {:?} depth {:?} rect {}", vs.addr, ps.map(|p| p.addr), key.colors, key.depth, key.rect);
+            return Ok(Pipe { pipeline: vk::Pipeline::null(), layout, set_layout, slot: Some(slot) });
+        }
+        let words = vs.translated.out.spirv.len() + ps.map_or(0, |p| p.translated.out.spirv.len());
+        let pipeline = timed_compile("graphics", vs.addr, ps.map_or(0, |p| p.addr), words, false, || self.gfx_pipeline_with(key, vsm, psm, gsm, layout))?;
+        crate::debug!("created graphics pipeline vs {:#x} ps {:?} colors {:?} depth {:?} rect {}", vs.addr, ps.map(|p| p.addr), key.colors, key.depth, key.rect);
+        // (`SOTC_COMPILE_PROBE`: the same pipeline from the stages' probe
+        // variants, timed and dropped.)
+        let has_probe = vs.translated.probe[0].is_some() || ps.is_some_and(|p| p.translated.probe[0].is_some());
+        if shaders::compile_probe() && key.tess.is_none() && has_probe {
+            let ns = t0.elapsed().as_nanos() as u64;
+            let module = |spirv: &[u32]| unsafe { c.device.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(spirv), None) }.map_err(|e| format!("vkCreateShaderModule: {e}"));
+            let mut pns = [0u64; 2];
+            for (v, t) in pns.iter_mut().enumerate() {
+                // (A variant neither stage has: not made.)
+                if vs.translated.probe[v].is_none() && ps.is_none_or(|p| p.translated.probe[v].is_none()) {
+                    continue;
+                }
+                let pv = module(vs.translated.probe[v].as_ref().map_or(&vs.translated.out.spirv, |p| &p.spirv))?;
+                let pp = match ps {
+                    Some(p) => Some(module(p.translated.probe[v].as_ref().map_or(&p.translated.out.spirv, |o| &o.spirv))?),
+                    None => None,
+                };
+                let t1 = std::time::Instant::now();
+                let probe = self.gfx_pipeline_with(key, pv, pp, gsm, layout);
+                *t = t1.elapsed().as_nanos() as u64;
+                unsafe {
+                    if let Ok(p) = probe {
+                        c.device.destroy_pipeline(p, None);
+                    }
+                    c.device.destroy_shader_module(pv, None);
+                    if let Some(m) = pp {
+                        c.device.destroy_shader_module(m, None);
+                    }
+                }
+            }
+            note_compile_probe(0, ns, pns, vs.addr, ps.map_or(0, |p| p.addr));
+        }
+        Ok(Pipe { pipeline, layout, set_layout, slot: None })
+    }
+
+    /// `create_gfx_pipeline`'s pipeline from the given stage modules and layout.
+    fn gfx_pipeline_with(&mut self, key: &GfxKey, vsm: vk::ShaderModule, psm: Option<vk::ShaderModule>, gsm: Option<vk::ShaderModule>, layout: vk::PipelineLayout) -> Result<vk::Pipeline, String> {
+        let stages = self.gfx_stages(key, vsm, psm, gsm)?;
+        Self::gfx_pipeline_from(key, &stages, layout)
+    }
+
+    /// The stages of `key`'s pipeline with their modules (tessellation's
+    /// helper stages made here).
+    fn gfx_stages(&mut self, key: &GfxKey, vsm: vk::ShaderModule, psm: Option<vk::ShaderModule>, gsm: Option<vk::ShaderModule>) -> Result<GfxStages, String> {
+        let mut stages = GfxStages::new();
         if let Some((tf_param, min, max)) = key.tess {
             // Emulated tessellation: nothing per vertex, the HS's factors to
             // the tessellator, the domain shader as the evaluation stage.
@@ -6266,15 +11277,14 @@ impl Renderer {
         if let Some(p) = psm {
             stages.push((vk::ShaderStageFlags::FRAGMENT, p));
         }
-        Ok(GfxParts { stages, layout, set_layout, vs_addr: vs.addr, ps_addr: ps.map_or(0, |p| p.addr) })
+        Ok(stages)
     }
 
-    /// Creates graphics pipeline `key` from `parts` (no renderer state: runs
-    /// without the renderer lock, see `build_unlocked`).
-    fn build_gfx_pipeline(key: &GfxKey, parts: &GfxParts) -> Result<vk::Pipeline, String> {
+    /// `vkCreateGraphicsPipelines` for `key` from its stages and layout, with
+    /// the persistent cache (on a compile worker or the CP).
+    fn gfx_pipeline_from(key: &GfxKey, stage_modules: &[(vk::ShaderStageFlags, vk::ShaderModule)], layout: vk::PipelineLayout) -> Result<vk::Pipeline, String> {
         let c = ctx();
-        let main = c"main";
-        let stages: smallvec::SmallVec<[vk::PipelineShaderStageCreateInfo; 5]> = parts.stages.iter().map(|&(s, m)| vk::PipelineShaderStageCreateInfo::default().stage(s).module(m).name(main)).collect();
+        let stages: smallvec::SmallVec<[vk::PipelineShaderStageCreateInfo; 4]> = stage_modules.iter().map(|&(s, m)| vk::PipelineShaderStageCreateInfo::default().stage(s).module(m).name(c"main")).collect();
         let vi = vk::PipelineVertexInputStateCreateInfo::default();
         let topo = match key.topology_class {
             0 => vk::PrimitiveTopology::POINT_LIST,
@@ -6299,7 +11309,8 @@ impl Renderer {
             .map(|(i, f)| {
                 let b = key.blend.get(i).copied().unwrap_or(0);
                 let m = key.masks.get(i).copied().unwrap_or(0);
-                let enable = b & (1 << 30) != 0 && *f != vk::Format::UNDEFINED;
+                // (Only where the format can blend: not integer targets.)
+                let enable = b & (1 << 30) != 0 && *f != vk::Format::UNDEFINED && super::resources::format_features(ctx(), *f).contains(vk::FormatFeatureFlags::COLOR_ATTACHMENT_BLEND);
                 let sep = b & (1 << 29) != 0;
                 let (cs, cd, cf) = (b & 0x1F, (b >> 8) & 0x1F, (b >> 5) & 7);
                 let (as_, ad, af) = if sep { ((b >> 16) & 0x1F, (b >> 24) & 0x1F, (b >> 21) & 7) } else { (cs, cd, cf) };
@@ -6354,13 +11365,10 @@ impl Renderer {
             .depth_stencil_state(&ds)
             .color_blend_state(&cb)
             .dynamic_state(&dy)
-            .layout(parts.layout)
+            .layout(layout)
             .push_next(&mut rinfo);
-        let t0 = std::time::Instant::now();
         let pipeline = unsafe { c.device.create_graphics_pipelines(pipeline_cache(), &[gpci], None) }.map_err(|(_, e)| format!("vkCreateGraphicsPipelines: {e}"))?[0];
-        note_pipeline(t0, || format!("vs {:#x} ps {:#x}", parts.vs_addr, parts.ps_addr));
         pipeline_cache_dirty();
-        crate::debug!("created graphics pipeline vs {:#x} ps {:#x} colors {:?} depth {:?} rect {}", parts.vs_addr, parts.ps_addr, key.colors, key.depth, key.rect);
         Ok(pipeline)
     }
 
@@ -6442,11 +11450,10 @@ impl Renderer {
         };
         let prep = |role| shaders::prepare_tess(&StageRegs { stage: Stage::Compute, regs }, TessSpec { role, ..base });
         let (mut ls, mut hs) = (prep(TessRole::Ls)?, prep(TessRole::Hs)?);
-        self.prep_shader = hs.addr;
-        self.prep_vs = ls.addr;
+        self.cx.prep_shader = hs.addr;
+        self.cx.prep_vs = ls.addr;
         for _ in 0..3 {
-            let reads: smallvec::SmallVec<[u64; 64]> = ls.mem_reads.iter().chain(hs.mem_reads.iter()).copied().collect();
-            if !self.guard_reads(&reads) {
+            if !self.guard_reads_parts(&[&ls.mem_reads[..], &hs.mem_reads[..]]) {
                 break;
             }
             self.begin();
@@ -6464,24 +11471,20 @@ impl Renderer {
     /// workgroups, ordered after all earlier work (the LDS and factor
     /// buffers are reused by every draw).
     fn tess_dispatch(&mut self, p: &Prepared, groups: u32) -> Result<(), String> {
-        let key = p.translated.key_hash ^ p.addr;
+        let key = p.translated.key_hash ^ p.addr ^ push_mode_key();
         if !self.cs_pipes.contains_key(&key) {
             let c = ctx();
             let m = self.module(key, &p.translated.out.spirv)?;
             let set_layout = self.set_layout(&[p])?;
             let layouts = [set_layout];
             let layout = unsafe { c.device.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().set_layouts(&layouts), None) }.map_err(|e| e.to_string())?;
-            let stage = vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::COMPUTE).module(m).name(c"main");
-            let ci = vk::ComputePipelineCreateInfo::default().stage(stage).layout(layout);
-            let t0 = std::time::Instant::now();
-            let pipeline = unsafe { c.device.create_compute_pipelines(pipeline_cache(), &[ci], None) }.map_err(|(_, e)| format!("vkCreateComputePipelines: {e}"))?[0];
-            note_pipeline(t0, || format!("tess cs {:#x}", p.addr));
-            pipeline_cache_dirty();
-            self.cs_pipes.insert(key, Pipe { pipeline, layout, set_layout });
+            let pipeline = compute_pipeline(m, layout, vk::PipelineCreateFlags::empty(), p.translated.out.wave64)?;
+            self.cs_pipes.insert(key, Pipe { pipeline, layout, set_layout, slot: None });
         }
         let (pipeline, layout, set_layout) = {
-            let q = &self.cs_pipes[&key];
-            (q.pipeline, q.layout, q.set_layout)
+            let (pipeline, layout, set_layout, slot) = self.cs_pipes.get_mut(&key).unwrap().take()?;
+            // (Made here, not on a worker: tessellation stages are rare.)
+            (if let Some(s) = slot { s.wait()? } else { pipeline }, layout, set_layout)
         };
         let (host, dev) = self.binding_bytes(&[p]);
         let tex = self.texture_upload_estimate(&[p]);
@@ -6490,17 +11493,16 @@ impl Renderer {
         self.begin();
         let (set, _) = self.descriptors_with_retry(set_layout, &[p])?;
         self.end_rendering();
-        global_barrier(self.cmd);
-        let c = ctx();
+        full_barrier!(self);
         unsafe {
-            c.device.cmd_bind_pipeline(self.cmd, vk::PipelineBindPoint::COMPUTE, pipeline);
-            c.device.cmd_bind_descriptor_sets(self.cmd, vk::PipelineBindPoint::COMPUTE, layout, 0, &[set], &[]);
-            c.device.cmd_dispatch(self.cmd, groups, 1, 1);
+            REC.cmd_bind_pipeline(self.cx.cmd, vk::PipelineBindPoint::COMPUTE, pipeline); self.cx.bound_cs = vk::Pipeline::null();
+            self.bind_descriptors(set, self.cx.cmd, vk::PipelineBindPoint::COMPUTE, layout);
+            REC.cmd_dispatch(self.cx.cmd, groups, 1, 1);
         }
         self.mark(|| format!("{} {:#x}", if p.tess == TessRole::Ls { "ls" } else { "hs" }, p.addr));
-        self.barrier_needed = true;
+        unordered!(self);
         self.perform_gpu_writebacks();
-        self.batch_cmds += 1;
+        self.cx.batch_cmds += 1;
         Ok(())
     }
 
@@ -6511,23 +11513,66 @@ impl Renderer {
     /// counts at that guest address read by the GPU (see `indirect_args`).
     /// Ok(false): the indirect form is not possible for this dispatch (the
     /// caller then waits for its arguments and dispatches directly).
+    /// `SHADER_DESC`: one command's descriptors (from the time stamp and
+    /// path counters taken before them).
+    fn note_shader_desc(&self, kind: u8, addr: u64, (t0, c0, s0, d0): (u64, [u64; 11], [u64; 11], [u64; 6])) {
+        let t = unsafe { core::arch::x86_64::_rdtsc() }.wrapping_sub(t0);
+        let mut g = SHADER_DESC.lock();
+        let e = g.get_or_insert_with(HashMap::new).entry((kind, addr)).or_insert((0, 0, [0; 11], [0; 11], [0; 6]));
+        e.0 += 1;
+        e.1 += t;
+        for i in 0..11 {
+            e.2[i] += self.bcnt[i].wrapping_sub(c0[i]);
+            e.3[i] += self.bsub[i].wrapping_sub(s0[i]);
+        }
+        for i in 0..6 {
+            e.4[i] += self.dsub[i].wrapping_sub(d0[i]);
+        }
+    }
+
     fn dispatch_inner(&mut self, cp: &CommandProcessor, x: u32, y: u32, z: u32, indirect: Option<u64>) -> Result<bool, String> {
-        self.draw_targets.clear();
-        super::set_phase(super::phase::DISPATCH, ((cp.regs.sh(0x2E0C) as u64) | ((cp.regs.sh(0x2E0D) as u64) << 32)) << 8);
-        if trace_frame() || crate::tune::get(crate::tune::CS_SYNC) != 0 {
+        let pre = self.cx.pre_cs.take();
+        self.cx.work_seq += 1;
+        self.cx.draw_targets.clear();
+        self.cx.cmd_queue = cp.queue;
+        let class = (cp.queue != 0) as usize;
+        BPART_CS.set(class == 1);
+        spin_ns(crate::tune::get(if class == 1 { crate::tune::DELAY_CS_NS } else { crate::tune::DELAY_GFX_NS }));
+        let perf = perf_on();
+        let mut tl = if perf { unsafe { core::arch::x86_64::_rdtsc() } } else { 0 };
+        macro_rules! phase {
+            ($i:expr) => {{
+                if perf {
+                    let t = unsafe { core::arch::x86_64::_rdtsc() };
+                    self.cprof[class][$i] += t.wrapping_sub(tl);
+                    tl = t;
+                }
+            }};
+        }
+        self.drain_cp_writes();
+        let cs_addr = ((cp.regs.sh(0x2E0C) as u64) | ((cp.regs.sh(0x2E0D) as u64) << 32)) << 8;
+        super::set_phase(super::phase::DISPATCH, cs_addr);
+        if SKIP_ANY.load(std::sync::atomic::Ordering::Relaxed) && SKIP_CS.lock().contains(&cs_addr) {
+            self.skipped += 1;
+            return Ok(true);
+        }
+        if trace_frame() {
             self.flush();
         }
-        if self.ring.remaining() < self.ring.segment_size() / 4 {
+        if self.cx.ring.remaining() < self.cx.ring.segment_size() / 4 {
             self.flushes[2] += 1;
             self.submit_batch(Vec::new());
         }
         self.begin();
-        self.gpu_wb.clear();
+        self.cx.gpu_wb.clear();
         self.set_required_epoch(cp.queue != 0);
-        let tp = std::time::Instant::now();
-        let mut cs = shaders::prepare(&StageRegs { stage: Stage::Compute, regs: &cp.regs })?;
-        self.prep_shader = cs.addr;
-        self.prep_vs = 0;
+        let tp = perf_now();
+        let mut cs = match pre {
+            Some(p) => p?,
+            None => shaders::prepare(&StageRegs { stage: Stage::Compute, regs: &cp.regs })?,
+        };
+        self.cx.prep_shader = cs.addr;
+        self.cx.prep_vs = 0;
         for _ in 0..3 {
             if !self.guard_reads(&cs.mem_reads) {
                 break;
@@ -6535,11 +11580,8 @@ impl Renderer {
             self.begin();
             cs = shaders::prepare(&StageRegs { stage: Stage::Compute, regs: &cp.regs })?;
         }
-        self.cur_shader = cs.addr;
-        if SKIP_CS.lock().contains(&cs.addr) {
-            self.skipped += 1;
-            return Ok(true);
-        }
+        self.cross_precheck(&[&cs]);
+        self.cx.cur_shader = cs.addr;
         // GPU-read indirect arguments: not for kernels whose handling needs
         // the group counts here (scatter ranges, utility operations) or
         // dispatches from a start group, nor while CPU-performed writes of
@@ -6549,19 +11591,36 @@ impl Renderer {
             let start = (cp.regs.sh(0x2E04), cp.regs.sh(0x2E05), cp.regs.sh(0x2E06));
             // (Without the import the arguments come from the device copy of
             // the pending write: `indirect_args`.)
-            let pending = ctx().ext_host.is_some() && ((self.wb_maybe(a, 12) && self.writebacks.iter().any(|w| w.base < a + 12 && a < w.base + w.size)) || cpu_writeback_in_flight(a, 12));
+            let pending = ctx().ext_host.is_some() && (self.cx.writebacks.iter().any(|w| w.base < a + 12 && a < w.base + w.size) || cpu_writeback_in_flight(a, 12));
             if cs.scatter.is_some() || cs.utility.is_some() || start != (0, 0, 0) || a % 4 != 0 || pending {
                 return Ok(false);
             }
+        }
+        if perf_on() {
+            // (SOTC_PERF: dispatches binding what the command before them, a
+            // dispatch of the same shader in this batch, bound.)
+            // (0: another shader or batch; 1: the same shader, 2+ resources
+            // differ; 2: one differs; 3: all the same.)
+            let k = match self.cx.last_dispatch_sig.as_ref() {
+                Some((a, r, _, b, _)) if *a == cs.addr && *b == self.cx.batch && r.len() == cs.resources.len() => match r.iter().zip(&cs.resources).filter(|(x, y)| x != y).count() {
+                    0 => 3,
+                    1 => 2,
+                    _ => 1,
+                },
+                _ => 0,
+            };
+            DISPATCH_REPEATS[class][k].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.cx.last_dispatch_sig = Some((cs.addr, cs.resources.clone(), cs.written_buffers.clone(), self.cx.batch, self.cx.work_seq));
         }
         if let Some((records, dst)) = cs.scatter {
             cs.sparse_writes = self.scatter_ranges(&cs, records, dst, x as u64 * y as u64 * z as u64);
             self.scatters += cs.sparse_writes.is_some() as u64;
         }
-        self.prof[5] += tp.elapsed();
+        if let Some(tp) = tp {
+            self.prof[5] += tp.elapsed();
+        }
         // Engine copy/fill kernels over whole render-target surfaces run as
-        // image operations (SOTC_ELIDE_UTILITY=0 runs them as shaders).
-        static ELIDE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        // image operations (`tune elide_utility 0` runs them as shaders).
         // (Kernels dispatched from a start group (COMPUTE_START_X/Y/Z) cover
         // only groups [start, x): the elided operations assume group 0 on.)
         let start = (cp.regs.sh(0x2E04), cp.regs.sh(0x2E05), cp.regs.sh(0x2E06));
@@ -6571,8 +11630,16 @@ impl Renderer {
                 crate::info!("utility kernel cs {:#x} dispatched {x}x{y}x{z} from group {start:?}: run as a shader", cs.addr);
             }
         }
-        if let Some(u) = cs.utility.filter(|_| start == (0, 0, 0) && *ELIDE.get_or_init(|| std::env::var("SOTC_ELIDE_UTILITY").map(|v| v != "0").unwrap_or(true))) {
-            if self.elide_utility(&cs, u, x as u64 * y as u64 * z as u64)? {
+        if let Some(u) = cs.utility.filter(|_| start == (0, 0, 0) && crate::tune::get(crate::tune::ELIDE_UTILITY) != 0) {
+            let groups = x as u64 * y as u64 * z as u64;
+            let on_cpu = match (u, crate::tune::get(crate::tune::CPU_COPY_MAX) > 0) {
+                (shaders::Utility::Copy { src, dst }, true) => match (&cs.resources[src], &cs.resources[dst]) {
+                    (ResolvedRes::Buffer(sv), ResolvedRes::Buffer(dv)) => self.cpu_copy(cp, sv, dv, groups),
+                    _ => false,
+                },
+                _ => false,
+            };
+            if on_cpu || self.elide_utility(&cs, u, groups)? {
                 self.elided += 1;
                 self.dispatches += 1;
                 if trace_frame() {
@@ -6583,7 +11650,7 @@ impl Renderer {
                         Some(ResolvedRes::Buffer(v)) => format!("{:#x}+{:#x}", v.base, v.num_records as u64 * v.stride.max(1) as u64),
                         _ => "?".into(),
                     };
-                    crate::info!("FRAME {} dispatch {x}x{y}x{z} cs {:#x} performed as {}: {u:?} on {target}", cp.name, cs.addr, self.last_elide);
+                    crate::info!("FRAME {} dispatch {x}x{y}x{z} cs {:#x} performed as {}: {u:?} on {target}", cp.name, cs.addr, self.cx.last_elide);
                 }
                 return Ok(true);
             }
@@ -6597,37 +11664,72 @@ impl Renderer {
             let loads = &cs.sgpr_data[(gcn::translate::SGPR_DATA_USER as usize).min(cs.sgpr_data.len())..];
             crate::info!("FRAME {} dispatch {groups} cs {:#x} res [{}] written {:?} sgpr data after user [{:x?}]", cp.name, cs.addr, res.join(", "), cs.written_buffers, &loads[..loads.len().min(48)]);
         }
-        let key = cs.translated.key_hash ^ cs.addr;
-        if !self.cs_pipes.contains_key(&key) && crate::tune::get(crate::tune::PIPE_UNLOCKED) != 0 {
-            // A prefetch worker's finished build, or one by the hook without
-            // the renderer lock (waiting for a worker's build in progress
-            // there too); then this dispatch again.
-            match super::prefetch::take_done(key) {
-                Some((pipeline, layout, set_layout)) => {
-                    self.cs_pipes.insert(key, Pipe { pipeline, layout, set_layout });
-                }
-                None => {
-                    self.pending_build = Some(PendingBuild::Compute { key, cs: Box::new(cs) });
-                    return Ok(true);
-                }
+        phase!(0);
+        let key = cs.translated.key_hash ^ cs.addr ^ push_mode_key();
+        if !self.cs_pipes.contains_key(&key) && super::manifest::on() {
+            super::manifest::note_cs((cs.code_hash, cs.translated.key_hash));
+        }
+        if !self.cs_pipes.contains_key(&key) && ahead_on() {
+            if let Some(a) = ahead_take(cs_map, &key) {
+                ahead_count(3);
+                let p = self.adopt(a);
+                self.cs_pipes.insert(key, p);
+            } else {
+                ahead_count(if cp.queue != 0 {
+                    9
+                } else if indirect.is_some() {
+                    8
+                } else {
+                    5
+                });
             }
         }
         if !self.cs_pipes.contains_key(&key) {
-            // (Built ahead by a prefetch worker, or here: see `prefetch`.)
-            let (pipeline, layout, set_layout) = match super::prefetch::claim(key) {
-                Some(p) => p,
-                None => {
-                    let made = build_compute_pipeline(&cs, false);
-                    super::prefetch::built(key);
-                    made?
-                }
+            let c = ctx();
+            let m = self.module(key, &cs.translated.out.spirv)?;
+            let set_layout = self.set_layout(&[&cs])?;
+            let layouts = [set_layout];
+            let layout = unsafe { c.device.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().set_layouts(&layouts), None) }.map_err(|e| e.to_string())?;
+            let t0 = std::time::Instant::now();
+            // (`tune pipe_async`: compiled by a worker, bound once made.)
+            let (pipeline, slot) = if super::pcompile::workers() > 0 && !shaders::compile_probe() {
+                let (ca, words, w64) = (cs.addr, cs.translated.out.spirv.len(), cs.translated.out.wave64);
+                (vk::Pipeline::null(), Some(super::pcompile::spawn(Box::new(move || timed_compile("compute", ca, 0, words, false, || compute_pipeline(m, layout, vk::PipelineCreateFlags::DISPATCH_BASE, w64))))))
+            } else {
+                let (ca, words, w64) = (cs.addr, cs.translated.out.spirv.len(), cs.translated.out.wave64);
+                (timed_compile("compute", ca, 0, words, false, || compute_pipeline(m, layout, vk::PipelineCreateFlags::DISPATCH_BASE, w64))?, None)
             };
-            self.cs_pipes.insert(key, Pipe { pipeline, layout, set_layout });
+            PIPE_CREATES[1].0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            PIPE_CREATES[1].1.fetch_add(t0.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+            let ms = t0.elapsed().as_millis();
+            // (`SOTC_COMPILE_PROBE`: the same from the probe variants, timed and dropped.)
+            if shaders::compile_probe() && cs.translated.probe[0].is_some() {
+                let ns = t0.elapsed().as_nanos() as u64;
+                let mut pns = [0u64; 2];
+                for (v, t) in pns.iter_mut().enumerate() {
+                    let Some(probe) = cs.translated.probe[v].as_ref() else { continue };
+                    let pm = unsafe { c.device.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&probe.spirv), None) }.map_err(|e| format!("vkCreateShaderModule: {e}"))?;
+                    let stage = vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::COMPUTE).module(pm).name(c"main");
+                    let ci = vk::ComputePipelineCreateInfo::default().stage(stage).layout(layout).flags(vk::PipelineCreateFlags::DISPATCH_BASE);
+                    let t1 = std::time::Instant::now();
+                    let p = unsafe { c.device.create_compute_pipelines(pipeline_cache(), &[ci], None) };
+                    *t = t1.elapsed().as_nanos() as u64;
+                    unsafe {
+                        if let Ok(p) = p {
+                            c.device.destroy_pipeline(p[0], None);
+                        }
+                        c.device.destroy_shader_module(pm, None);
+                    }
+                }
+                note_compile_probe(1, ns, pns, cs.addr, 0);
+            }
+            if ms >= 100 {
+                crate::info!("compute pipeline for cs {:#x} ({} SPIR-V words) took {ms} ms to create", cs.addr, cs.translated.out.spirv.len());
+            }
+            self.cs_pipes.insert(key, Pipe { pipeline, layout, set_layout, slot });
         }
-        let (pipeline, layout, set_layout) = {
-            let p = &self.cs_pipes[&key];
-            (p.pipeline, p.layout, p.set_layout)
-        };
+        let (pipeline, layout, set_layout, pslot) = self.cs_pipes.get_mut(&key).unwrap().take()?;
+        phase!(1);
         let (host, dev) = self.binding_bytes(&[&cs]);
         let tex = self.texture_upload_estimate(&[&cs]);
         self.reserve(host + tex, dev);
@@ -6642,39 +11744,167 @@ impl Renderer {
             },
             None => None,
         };
+        self.cx.cur_unknown = true;
+        phase!(2);
+        let sd = shader_stats().then(|| (unsafe { core::arch::x86_64::_rdtsc() }, self.bcnt, self.bsub, self.dsub));
         let (set, wb_before) = self.descriptors_with_retry(set_layout, &[&cs])?;
-        self.end_rendering();
-        // (The validated arguments must be visible to the indirect read.)
-        if self.barrier_needed || args_slot.is_some() {
-            global_barrier(self.cmd);
+        if let Some(sd) = sd {
+            self.note_shader_desc(1 + class as u8, cs.addr, sd);
         }
-        let c = ctx();
+        phase!(3);
+        self.flush_forwards();
+        self.end_rendering();
+        phase!(4);
+        // Ordering: behind unordered writes of other GPU work, and behind
+        // dispatches since the last barrier whose buffer accesses conflict
+        // with this one's (a write on either side of an overlap).
+        let hazards = crate::tune::get(crate::tune::DISPATCH_HAZARDS) != 0;
+        let bgen = self.cx.barrier_gen;
+        if self.cx.hz_gen != bgen {
+            self.cx.hz.clear();
+            self.cx.hz_seen.clear();
+            self.cx.hz_bufs.clear();
+            self.cx.hz_unknown = false;
+            self.cx.hz_gen = bgen;
+        }
+        // (`tune title_sync`: accesses of GPU work the title has not
+        // synchronized with since - no label wait, cache acquire or event on
+        // any queue after it - are unordered with this dispatch, as on PS4.)
+        let mode = crate::tune::get(crate::tune::TITLE_SYNC);
+        let relax = mode != 0;
+        let synced = super::cp::TITLE_SYNC.load(std::sync::atomic::Ordering::SeqCst);
+        // (Mode 2: this queue's own latest synchronization point; mode 1: any queue's.)
+        let ordered_after = if mode >= 2 { super::cp::QUEUE_SYNC[cp.queue as usize & 63].load(std::sync::atomic::Ordering::SeqCst) } else { synced };
+        let conflict = || {
+            self.cx.hz_unknown
+                || self.cx.cur_unknown
+                || self.cx.hz.len() > 1024
+                || self.cx.cur_access.iter().any(|&(b, o, n, w)| {
+                    // (Only buffers the earlier accesses touch, with a write on either side.)
+                    self.cx.hz_bufs.iter().any(|&(hb, hw)| hb == b && (w || hw))
+                        && self.cx.hz.iter().any(|&(hb, ho, hn, hw, hs)| (!relax || hs < ordered_after) && hb == b && ho < o.saturating_add(n) && o < ho.saturating_add(hn) && (w || hw))
+                })
+        };
+        // (The validated arguments must be visible to the indirect read.)
+        let need = args_slot.is_some() || (self.cx.barrier_needed && (!hazards || self.cx.unordered_gen == bgen || conflict()));
+        if need && perf_on() {
+            let why = if args_slot.is_some() {
+                self.hz_reasons[0] += 1;
+                0
+            } else if !hazards || self.cx.unordered_gen == bgen {
+                *self.hz_other_lines.entry(if hazards { self.cx.unordered_line } else { 0 }).or_default() += 1;
+                3
+            } else if self.cx.hz_unknown || self.cx.cur_unknown {
+                self.hz_reasons[1] += 1;
+                1
+            } else {
+                self.hz_reasons[2] += 1;
+                2
+            };
+            BARRIER_WHY[(cp.queue != 0) as usize][why][(cp.last_sync & !super::cp::SYNC_DRAW != 0) as usize].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        if perf_on() {
+            let e = &DISPATCH_SYNC[(cp.queue != 0) as usize][(cp.last_sync & 127) as usize];
+            e.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if need {
+                e.1.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+        if need {
+            full_barrier!(self);
+            self.cx.hz.clear();
+            self.cx.hz_seen.clear();
+            self.cx.hz_bufs.clear();
+            self.cx.hz_unknown = false;
+            self.cx.hz_gen = self.cx.barrier_gen;
+            self.hz_stats.0 += 1;
+        } else if self.cx.barrier_needed {
+            self.hz_stats.1 += 1;
+        }
+        if hazards {
+            let acc = std::mem::take(&mut self.cx.cur_access);
+            if crate::tune::get(crate::tune::HZ_DEDUPE) != 0 {
+                for &(b, o, n, w) in acc.iter() {
+                    if self.cx.hz_seen.insert((b, o, n, w)) {
+                        self.cx.hz.push((b, o, n, w, synced));
+                    }
+                }
+            } else {
+                self.cx.hz.extend(acc.iter().map(|&(b, o, n, w)| (b, o, n, w, synced)));
+            }
+            for &(b, _, _, w) in acc.iter() {
+                match self.cx.hz_bufs.iter_mut().find(|e| e.0 == b) {
+                    Some(e) => e.1 |= w,
+                    None => self.cx.hz_bufs.push((b, w)),
+                }
+            }
+            self.cx.cur_access = acc;
+            self.cx.hz_unknown |= self.cx.cur_unknown;
+        }
+        phase!(5);
         let regs = &cp.regs;
         let (sx, sy, sz) = (regs.sh(0x2E04), regs.sh(0x2E05), regs.sh(0x2E06));
         unsafe {
-            c.device.cmd_bind_pipeline(self.cmd, vk::PipelineBindPoint::COMPUTE, pipeline);
-            c.device.cmd_bind_descriptor_sets(self.cmd, vk::PipelineBindPoint::COMPUTE, layout, 0, &[set], &[]);
-            if let Some(slot) = args_slot {
-                c.device.cmd_dispatch_indirect(self.cmd, self.dring.buffer, slot);
-            } else if sx | sy | sz != 0 {
-                c.device.cmd_dispatch_base(self.cmd, sx, sy, sz, x.saturating_sub(sx), y.saturating_sub(sy), z.saturating_sub(sz));
+            if let Some(s) = pslot {
+                // (Still compiling: bound by the recorder once made.)
+                REC.cmd_bind_pipeline_slot(self.cx.cmd, vk::PipelineBindPoint::COMPUTE, s);
+                self.cx.bound_cs = vk::Pipeline::null();
+            } else if pipeline != self.cx.bound_cs {
+                REC.cmd_bind_pipeline(self.cx.cmd, vk::PipelineBindPoint::COMPUTE, pipeline);
+                self.cx.bound_cs = pipeline;
+            }
+            self.bind_descriptors(set, self.cx.cmd, vk::PipelineBindPoint::COMPUTE, layout);
+            // (Measurement `zero_groups`: this queue's GPU work left out.)
+            let zm = crate::tune::get(crate::tune::ZERO_GROUPS);
+            let zero = zm != 0 && args_slot.is_none() && (zm >> cp.queue.min(29)) & 1 != 0 && (zm & (1 << 30) == 0 || x.max(1) * y.max(1) * z.max(1) == 1);
+            if zero {
+                REC.cmd_dispatch(self.cx.cmd, 0, 0, 0);
+            } else if let Some(slot) = args_slot {
+                REC.cmd_dispatch_indirect(self.cx.cmd, self.cx.dring.buffer, slot);
             } else {
-                c.device.cmd_dispatch(self.cmd, x, y, z);
+                // Groups [s, end) per dimension; beyond the device's
+                // group-count limit (65,535 on many GPUs) in parts.
+                let lim = ctx().limits.max_compute_work_group_count;
+                let (ex, ey, ez) = (x.max(sx), y.max(sy), z.max(sz));
+                if ex - sx <= lim[0] && ey - sy <= lim[1] && ez - sz <= lim[2] {
+                    if sx | sy | sz != 0 {
+                        REC.cmd_dispatch_base(self.cx.cmd, sx, sy, sz, ex - sx, ey - sy, ez - sz);
+                    } else {
+                        REC.cmd_dispatch(self.cx.cmd, x, y, z);
+                    }
+                } else {
+                    for bz in (sz..ez).step_by(lim[2].max(1) as usize) {
+                        for by in (sy..ey).step_by(lim[1].max(1) as usize) {
+                            for bx in (sx..ex).step_by(lim[0].max(1) as usize) {
+                                REC.cmd_dispatch_base(self.cx.cmd, bx, by, bz, (ex - bx).min(lim[0]), (ey - by).min(lim[1]), (ez - bz).min(lim[2]));
+                            }
+                        }
+                    }
+                }
             }
         }
-        self.mark(|| format!("cs {:#x}", cs.addr));
-        self.barrier_needed = true;
+        // (SOTC_GPU_PROFILE: by queue; single-workgroup dispatches and those
+        // behind a full barrier apart.)
+        self.mark(|| format!("q{} cs {:#x}{}{}", cp.queue, cs.addr, if x.max(1) * y.max(1) * z.max(1) == 1 && args_slot.is_none() { " 1 group" } else { "" }, if need { " +barrier" } else { "" }));
+        self.cx.barrier_needed = true; // (its accesses: `hz`)
         self.perform_gpu_writebacks();
         self.dispatches += 1;
-        self.batch_cmds += 1;
-        if self.writebacks.len() + self.zc_writes.len() > wb_before {
-            self.epoch += 1;
+        self.cx.batch_cmds += 1;
+        if self.cx.writebacks.len() + self.cx.zc_writes.len() > wb_before {
+            mem!(self).epoch += 1;
+        }
+        if perf {
+            self.cprof[class][6] += unsafe { core::arch::x86_64::_rdtsc() }.wrapping_sub(tl);
+            self.cprof_n[class] += 1;
         }
         if trace_frame() {
             self.trace_timing("dispatch");
             if cs.translated.out.bindings.iter().any(|b| b.kind == BindingKind::DebugOut) {
                 self.dump_cs_captures(cs.addr, x, y, z);
             }
+            // (`dumpafter` with compute shader addresses: the GPU-written
+            // images it binds, its storage images included.)
+            self.dump_after(&cs, &[], None);
         }
         Ok(true)
     }
@@ -6704,25 +11934,61 @@ impl Renderer {
 
     /// GPU buffer writes to [base, base+size) overlapping the guest surface
     /// of a rendered image: guest memory is now newer than the image.
-    /// (Callers skip bindings larger than SURFACE_WRITE_MAX.)
-    fn note_buffer_write(&mut self, base: u64, size: u64) {
-        for (k, _) in self.img_bases.range(base.saturating_sub(self.img_max_bytes)..base + size).flat_map(|(_, ks)| ks.iter()).filter(|(k, bound)| k.base + bound > base) {
-            let Some(img) = self.images.get_mut(k) else { continue };
+    /// (Callers skip bindings larger than SURFACE_WRITE_MAX.) Returns whether
+    /// no image lies near the range.
+    fn note_buffer_write(&mut self, base: u64, size: u64) -> bool {
+        // (Images starting up to IMG_NEAR_BYTES below the write, and the
+        // large ones further below; one found twice is marked twice.)
+        let m = mem!(self);
+        let near = m.img_bases.range(base.saturating_sub(m.img_max_bytes.min(IMG_NEAR_BYTES))..base + size);
+        let far = m.img_bases_large.range(base.saturating_sub(m.img_max_bytes)..base + size);
+        let keys: smallvec::SmallVec<[ImageKey; 8]> = near.chain(far).flat_map(|(_, ks)| ks.iter()).filter(|(k, bound)| k.base + bound > base).map(|(k, _)| *k).collect();
+        if keys.is_empty() {
+            return true;
+        }
+        let im = img!(self);
+        for k in &keys {
+            let Some(img) = im.images.get_mut(k) else { continue };
             if !img.gpu_written || k.ty3d {
                 continue;
             }
             let Some((_, _, _, total)) = Self::image_guest_layout(k, img) else { continue };
             if k.base < base + size && base < k.base + total {
                 if perf_on() && !img.guest_newer {
-                    let s = format!("{:#x} wrote {base:#x}+{size:#x} over {:#x} {}x{}x{} {:?}", self.cur_shader, k.base, k.width, k.height, k.layers, k.format);
+                    let s = format!("{:#x} wrote {base:#x}+{size:#x} over {:#x} {}x{}x{} {:?}", self.cx.cur_shader, k.base, k.width, k.height, k.layers, k.format);
                     *NEWER_SITES.lock().get_or_insert_with(HashMap::new).entry(s).or_default() += 1;
                 }
                 if trace_frame() && !img.guest_newer {
-                    crate::info!("FRAME newer {:#x} {}x{}x{} {:?} (guest {:#x}+{total:#x}): {:#x} wrote {base:#x}+{size:#x}", k.base, k.width, k.height, k.layers, k.format, k.base, self.cur_shader);
+                    crate::info!("FRAME newer {:#x} {}x{}x{} {:?} (guest {:#x}+{total:#x}): {:#x} wrote {base:#x}+{size:#x}", k.base, k.width, k.height, k.layers, k.format, k.base, self.cx.cur_shader);
                 }
                 img.guest_newer = true;
                 img.guest_stale = false;
+                im.newer_gen += 1;
+                bump_base!(im, k.base);
+                self.cx.attach_marked = false;
             }
+        }
+        false
+    }
+
+    /// `note_meta_write` and `note_buffer_write` for a GPU write of guest
+    /// [base, base+size): nothing to do for a range where both found
+    /// nothing while `meta_gen` is unchanged (`tune surface_memo`).
+    fn note_surface_writes(&mut self, base: u64, size: u64) {
+        let on = crate::tune::get(crate::tune::SURFACE_MEMO) != 0;
+        let mg = mem!(self).meta_gen;
+        if on && mem!(self).surface_none.get(&(base, size)) == Some(&mg) {
+            return;
+        }
+        let none = self.note_meta_write(base, size);
+        let none = self.note_buffer_write(base, size) && none;
+        if on && none {
+            let m = mem!(self);
+            // (A fresh table once large, as `vbind`.)
+            if m.surface_none.len() >= SURFACE_NONE_MAX {
+                m.surface_none = FastMap::default();
+            }
+            m.surface_none.insert((base, size), mg);
         }
     }
 
@@ -6752,17 +12018,17 @@ impl Renderer {
         }
         let layers = key.layers.max(1);
         let bytes = resources::texture_bytes(t, layers);
-        let since = self.images[&key].validated;
-        let (written, stamp) = self.writes.changed_since(t.base, bytes, since.unwrap_or(0));
+        let since = img!(self).images[&key].validated;
+        let (written, stamp) = mem!(self).writes.changed_since(t.base, bytes, since.unwrap_or(0));
         if !written && since.is_some() {
-            let cpu_epoch = self.cpu_epoch;
-            let img = self.images.get_mut(&key).unwrap();
+            let cpu_epoch = mem!(self).cpu_epoch;
+            let img = img!(self).images.get_mut(&key).unwrap();
             img.upload_batch = batch;
             img.validated = Some(stamp);
             img.cpu_checked = cpu_epoch;
             return Ok(true);
         }
-        if self.wb_maybe(t.base, bytes) && self.writebacks.iter().any(|w| w.base < t.base + bytes && t.base < w.base + w.size) {
+        if wb_maybe(&self.cx, t.base, bytes) && self.cx.writebacks.iter().any(|w| w.base < t.base + bytes && t.base < w.base + w.size) {
             mip_stat(2);
             return Ok(false);
         }
@@ -6801,14 +12067,14 @@ impl Renderer {
         let (set_layout, layout, detile, _) = self.remap_pipes()?;
         self.begin();
         self.end_rendering();
-        global_barrier(self.cmd);
+        full_barrier!(self);
         let c = ctx();
         let mut lin_at = 0u64;
-        let cmd_batch = self.batch;
+        let cmd_batch = self.cx.batch;
         for (i, l) in levels.iter().enumerate() {
             let (map, n) = maps[i];
             let set = self.alloc_set(set_layout)?;
-            if self.batch != cmd_batch {
+            if self.cx.batch != cmd_batch {
                 // The descriptor pool ran out and the batch was submitted:
                 // `lin_off` belongs to the previous ring segment.
                 mip_stat(7);
@@ -6817,7 +12083,7 @@ impl Renderer {
             let infos = [
                 vk::DescriptorBufferInfo { buffer: zbuf, offset: zoff, range: bytes.next_multiple_of(4) },
                 vk::DescriptorBufferInfo { buffer: map, offset: 0, range: n * 4 },
-                vk::DescriptorBufferInfo { buffer: self.dring.buffer, offset: lin_off, range: lin_total },
+                vk::DescriptorBufferInfo { buffer: self.cx.dring.buffer, offset: lin_off, range: lin_total },
             ];
             let writes: Vec<vk::WriteDescriptorSet> = (0..3)
                 .map(|k| vk::WriteDescriptorSet::default().dst_set(set).dst_binding(k as u32).descriptor_type(vk::DescriptorType::STORAGE_BUFFER).buffer_info(std::slice::from_ref(&infos[k])))
@@ -6825,20 +12091,20 @@ impl Renderer {
             let per_layer = lin_sizes[i] / layers as u64;
             unsafe {
                 c.device.update_descriptor_sets(&writes, &[]);
-                c.device.cmd_bind_pipeline(self.cmd, vk::PipelineBindPoint::COMPUTE, detile);
-                c.device.cmd_bind_descriptor_sets(self.cmd, vk::PipelineBindPoint::COMPUTE, layout, 0, &[set], &[]);
+                REC.cmd_bind_pipeline(self.cx.cmd, vk::PipelineBindPoint::COMPUTE, detile); self.cx.bound_cs = vk::Pipeline::null();
+                REC.cmd_bind_descriptor_sets(self.cx.cmd, vk::PipelineBindPoint::COMPUTE, layout, 0, &[set], &[]);
                 for s in 0..layers as u64 {
                     let pc = [n as u32, bpp / 32, ((l.offset + s * l.slice_bytes) / 4) as u32, ((lin_at + s * per_layer) / 4) as u32];
                     let pcb: Vec<u8> = pc.iter().flat_map(|v| v.to_le_bytes()).collect();
-                    c.device.cmd_push_constants(self.cmd, layout, vk::ShaderStageFlags::COMPUTE, 0, &pcb);
-                    c.device.cmd_dispatch(self.cmd, (n as u32).div_ceil(64), 1, 1);
+                    REC.cmd_push_constants(self.cx.cmd, layout, vk::ShaderStageFlags::COMPUTE, 0, &pcb);
+                    self.dispatch_1d((n as u32).div_ceil(64));
                 }
             }
             lin_at += lin_sizes[i];
         }
-        global_barrier(self.cmd);
+        full_barrier!(self);
         if ctx().ext_host.is_some() {
-            self.zc_reads.insert(t.base, t.base + bytes);
+            self.zc_read(t.base, t.base + bytes);
         }
         static VERIFY: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
         static QUEUED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -6859,14 +12125,14 @@ impl Renderer {
             });
             pos += lin_sizes[i];
         }
-        unsafe { c.device.cmd_copy_buffer_to_image(self.cmd, self.dring.buffer, self.images[&key].image, vk::ImageLayout::GENERAL, &regions) };
-        self.barrier_needed = true;
+        unsafe { REC.cmd_copy_buffer_to_image(self.cx.cmd, self.cx.dring.buffer, img!(self).images[&key].image, vk::ImageLayout::GENERAL, &regions) };
+        unordered!(self);
         self.uploads += 1;
         self.gpu_tex_uploads += 1;
         self.mark(|| "texture detiling, mip chain (GPU)".into());
         mip_stat(0);
-        let cpu_epoch = self.cpu_epoch;
-        let img = self.images.get_mut(&key).unwrap();
+        let cpu_epoch = mem!(self).cpu_epoch;
+        let img = img!(self).images.get_mut(&key).unwrap();
         img.upload_batch = batch;
         img.validated = Some(stamp);
         img.cpu_checked = cpu_epoch;
@@ -6878,17 +12144,21 @@ impl Renderer {
     /// detiler's result for the same guest memory. Called at flips (no draw
     /// is being prepared: it submits and waits).
     pub fn verify_gpu_textures(&mut self) {
+        let volumes: Vec<(ImageKey, Tsharp, u32, u32, u64, u64)> = std::mem::take(&mut *VOLUME_CHECKS.lock());
+        for (key, t, depth, bpp, bytes, stamp) in volumes {
+            self.volume_check(key, &t, depth, bpp, bytes, stamp);
+        }
         let pending: Vec<(ImageKey, Tsharp, u32)> = std::mem::take(&mut *VERIFY_QUEUE.lock());
         for (key, t, layers) in pending {
-            let Some(image) = self.images.get(&key).map(|i| i.image) else { continue };
+            let Some(image) = img!(self).images.get(&key).map(|i| i.image) else { continue };
             let (bpp, block) = resources::element_bits(t.dfmt);
             let eb = (bpp / 8) as u64;
             let levels: Vec<tiling::MipLevel> = resources::texture_layout(&t, layers).into_iter().take(key.levels.max(1) as usize).collect();
             let total: u64 = levels.iter().map(|l| l.width as u64 * l.height as u64 * eb * layers as u64).sum();
             self.begin();
             self.end_rendering();
-            global_barrier(self.cmd);
-            let Some(host) = (self.ring.remaining() >= total + 4096).then(|| self.ring.alloc(total)).flatten() else { continue };
+            full_barrier!(self);
+            let Some(host) = (self.cx.ring.remaining() >= total + 4096).then(|| self.cx.ring.alloc(total)).flatten() else { continue };
             let mut regions: smallvec::SmallVec<[vk::BufferImageCopy; 16]> = smallvec::SmallVec::new();
             let mut pos = host;
             for (i, l) in levels.iter().enumerate() {
@@ -6902,8 +12172,8 @@ impl Renderer {
                 });
                 pos += l.width as u64 * l.height as u64 * eb * layers as u64;
             }
-            unsafe { ctx().device.cmd_copy_image_to_buffer(self.cmd, image, vk::ImageLayout::GENERAL, self.ring.buffer, &regions) };
-            let ring_ptr = self.ring.ptr;
+            unsafe { REC.cmd_copy_image_to_buffer(self.cx.cmd, image, vk::ImageLayout::GENERAL, self.cx.ring.buffer, &regions) };
+            let ring_ptr = self.cx.ring.ptr;
             self.flush();
             let gpu = unsafe { std::slice::from_raw_parts(ring_ptr.add(host as usize), total as usize) };
             let cpu = resources::read_texture(&t, layers);
@@ -6950,26 +12220,27 @@ impl Renderer {
         // The VRAM mirror: current pages in place (GPU-written surfaces need
         // no copy at all), others copied in.
         if (VCACHE_MIN..=VCACHE_MAX).contains(&size) && base % 16 == 0 {
-            self.vc_why = "surface detile";
+            self.cx.vc_why = "surface detile";
             if let Some(m) = self.vcache_bind(base, size) {
                 return Ok(Some(m));
             }
         }
-        if self.ring.remaining() < size + 4096 || self.dring.remaining() < size + 4096 {
+        if self.cx.ring.remaining() < size + 4096 || self.cx.dring.remaining() < size + 4096 {
             return Ok(None);
         }
-        let batch = self.batch;
+        let batch = self.cx.batch;
         self.begin();
         let up = self.upload_guest(base, size)?;
-        let Some(dev) = self.dring.alloc(size) else { return Ok(None) };
-        if self.batch != batch {
+        self.flush_forwards();
+        let Some(dev) = self.cx.dring.alloc(size) else { return Ok(None) };
+        if self.cx.batch != batch {
             return Ok(None);
         }
         self.end_rendering();
-        global_barrier(self.cmd);
-        unsafe { ctx().device.cmd_copy_buffer(self.cmd, self.ring.buffer, self.dring.buffer, &[vk::BufferCopy { src_offset: up, dst_offset: dev, size }]) };
-        self.barrier_needed = true;
-        Ok(Some((self.dring.buffer, dev)))
+        full_barrier!(self);
+        unsafe { REC.cmd_copy_buffer(self.cx.cmd, self.cx.ring.buffer, self.cx.dring.buffer, &[vk::BufferCopy { src_offset: up, dst_offset: dev, size }]) };
+        unordered!(self);
+        Ok(Some((self.cx.dring.buffer, dev)))
     }
 
     /// Device-ring space for GPU detiling `bytes` of a texture. When the
@@ -6978,10 +12249,10 @@ impl Renderer {
     /// early validation submit first) instead of declining to the CPU
     /// detiler (~150 ms for a 64 MiB shadow map). None: decline.
     fn dring_for_detile(&mut self, bytes: u64) -> Result<Option<u64>, String> {
-        if self.dring.remaining() >= bytes + 4096 {
-            return Ok(self.dring.alloc(bytes));
+        if self.cx.dring.remaining() >= bytes + 4096 {
+            return Ok(self.cx.dring.alloc(bytes));
         }
-        if !self.desc_retry && bytes + 4096 <= self.dring.segment_size() && self.dring.remaining() < self.dring.segment_size() {
+        if !self.cx.desc_retry && bytes + 4096 <= self.cx.dring.segment_size() && self.cx.dring.remaining() < self.cx.dring.segment_size() {
             return Err(format!("ring full: {bytes:#x} bytes of the device ring for GPU detiling"));
         }
         Ok(None)
@@ -7004,11 +12275,31 @@ impl Renderer {
         for (k, tile) in [false, true].into_iter().enumerate() {
             let m = self.module(0x5245_4D41_5000_0000 | tile as u64, &gcn::translate::kernels::remap_cs(tile))?;
             let stage = vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::COMPUTE).module(m).name(c"main");
-            let ci = vk::ComputePipelineCreateInfo::default().stage(stage).layout(layout);
+            // (Dispatched in parts on devices with a lower group-count
+            // limit: `dispatch_1d`.)
+            let ci = vk::ComputePipelineCreateInfo::default().stage(stage).layout(layout).flags(vk::PipelineCreateFlags::DISPATCH_BASE);
             pipes[k] = unsafe { c.device.create_compute_pipelines(vk::PipelineCache::null(), &[ci], None) }.map_err(|(_, e)| format!("remap pipeline: {e}"))?[0];
         }
         self.remap = Some((set_layout, layout, pipes[0], pipes[1]));
         Ok(self.remap.unwrap())
+    }
+
+    /// Records a dispatch of `groups` workgroups in x of the bound kernel of
+    /// ours (made with DISPATCH_BASE: invocation ids go on across the parts),
+    /// in parts within the device's group-count limit (65,535 on some GPUs;
+    /// a 4096x4096 surface's remap is 262,144 groups).
+    fn dispatch_1d(&self, groups: u32) {
+        let lim = ctx().limits.max_compute_work_group_count[0].max(1);
+        if groups <= lim {
+            unsafe { REC.cmd_dispatch(self.cx.cmd, groups, 1, 1) };
+            return;
+        }
+        let mut at = 0;
+        while at < groups {
+            let n = (groups - at).min(lim);
+            unsafe { REC.cmd_dispatch_base(self.cx.cmd, at, 0, 0, n, 1, 1) };
+            at += n;
+        }
     }
 
     /// The selective write-back pipeline (`kernels::dirty_copy_cs`) and the
@@ -7022,7 +12313,7 @@ impl Renderer {
             .map(|i| vk::DescriptorSetLayoutBinding::default().binding(i).descriptor_type(vk::DescriptorType::STORAGE_BUFFER).descriptor_count(1).stage_flags(vk::ShaderStageFlags::COMPUTE))
             .collect();
         let set_layout = unsafe { c.device.create_descriptor_set_layout(&vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings), None) }.map_err(|e| e.to_string())?;
-        let pcr = [vk::PushConstantRange { stage_flags: vk::ShaderStageFlags::COMPUTE, offset: 0, size: 24 }];
+        let pcr = [vk::PushConstantRange { stage_flags: vk::ShaderStageFlags::COMPUTE, offset: 0, size: 28 }];
         let sls = [set_layout];
         let layout = unsafe { c.device.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().set_layouts(&sls).push_constant_ranges(&pcr), None) }.map_err(|e| e.to_string())?;
         let m = self.module(0x4449_5254_5900_0000, &gcn::translate::kernels::dirty_copy_cs())?;
@@ -7038,9 +12329,16 @@ impl Renderer {
     /// The page copy's descriptor set for source buffer `src` (whole
     /// buffers: `src`, the host ring, the device ring).
     fn dirty_set(&mut self, src: vk::Buffer) -> Result<vk::DescriptorSet, String> {
+        // (Windows the other renderer retired: their sets released here.)
+        if cs_inst() && !mem!(self).purge_dirty[self.inst as usize].is_empty() {
+            let purge = std::mem::take(&mut mem!(self).purge_dirty[self.inst as usize]);
+            for b in purge {
+                self.retire_own_dirty_set(b, self.open_seq);
+            }
+        }
         // (Kept only for live mirror windows: a retired window's handle can
         // be reused by a new buffer once it is destroyed.)
-        let live = self.vcache.as_ref().is_some_and(|vc| vc.windows.values().any(|w| w.buf == src));
+        let live = mem!(self).vcache.as_ref().is_some_and(|vc| vc.windows.values().any(|w| w.buf == src));
         if let Some(&s) = self.dirty_sets.get(&src).filter(|_| live) {
             return Ok(s);
         }
@@ -7048,7 +12346,7 @@ impl Renderer {
         let c = ctx();
         let sls = [set_layout];
         let set = unsafe { c.device.allocate_descriptor_sets(&vk::DescriptorSetAllocateInfo::default().descriptor_pool(pool).set_layouts(&sls)) }.map_err(|e| format!("dirty copy set: {e}"))?[0];
-        let infos = [src, self.ring.buffer, self.dring.buffer].map(|buffer| vk::DescriptorBufferInfo { buffer, offset: 0, range: vk::WHOLE_SIZE });
+        let infos = [src, self.cx.ring.buffer, self.cx.dring.buffer].map(|buffer| vk::DescriptorBufferInfo { buffer, offset: 0, range: vk::WHOLE_SIZE });
         let writes: Vec<vk::WriteDescriptorSet> = (0..3)
             .map(|i| vk::WriteDescriptorSet::default().dst_set(set).dst_binding(i as u32).descriptor_type(vk::DescriptorType::STORAGE_BUFFER).buffer_info(std::slice::from_ref(&infos[i])))
             .collect();
@@ -7056,14 +12354,22 @@ impl Renderer {
         if live {
             self.dirty_sets.insert(src, set);
         } else {
-            self.retired.push((self.last_seq + 1, Retired::Set(pool, set)));
+            self.retired.push((self.open_seq, Retired::Set(pool, set)));
         }
         Ok(set)
     }
 
     /// Releases the page copy's set of a buffer being retired (after batch
-    /// `seq`; 0: now, the GPU is idle).
+    /// `seq`; 0: now, the GPU is idle), and has the other renderer release
+    /// its own (`purge_dirty`, before its next lookup).
     fn retire_dirty_set(&mut self, buf: vk::Buffer, seq: u64) {
+        if cs_inst() {
+            mem!(self).purge_dirty[1 - self.inst as usize].push(buf);
+        }
+        self.retire_own_dirty_set(buf, seq);
+    }
+
+    fn retire_own_dirty_set(&mut self, buf: vk::Buffer, seq: u64) {
         let (Some(set), Some((_, _, _, pool))) = (self.dirty_sets.remove(&buf), self.dirty_pipe) else { return };
         if seq == 0 {
             unsafe { ctx().device.free_descriptor_sets(pool, &[set]).ok() };
@@ -7076,27 +12382,35 @@ impl Renderer {
     /// bitmap: their marked pages (device -> host ring) and the bitmaps.
     fn record_dirty_copies(&mut self, pending: &[PendingWrite]) -> Result<(), String> {
         let (_, layout, pipeline, _) = self.dirty_pipe()?;
-        let c = ctx();
         let mut bitmaps = Vec::new();
-        unsafe { c.device.cmd_bind_pipeline(self.cmd, vk::PipelineBindPoint::COMPUTE, pipeline) };
+        unsafe { REC.cmd_bind_pipeline(self.cx.cmd, vk::PipelineBindPoint::COMPUTE, pipeline) };
+        self.cx.bound_cs = vk::Pipeline::null();
+        let mut mapped = false;
         for p in pending {
-            let Some((bits, bits_host, words)) = p.bits else { continue };
+            let Some((bits, bits_host, words, map)) = p.bits else { continue };
             let set = self.dirty_set(p.dev_buf)?;
             let head = p.base & 0xFFF;
             let pages = (head + p.size).div_ceil(4096) as u32;
-            let pc = [pages, head as u32, p.size as u32, (p.dev_off / 4) as u32, (p.host_off / 4) as u32, (bits / 4) as u32];
+            mapped |= map != u64::MAX;
+            let map_dw = if map == u64::MAX { u32::MAX } else { (map / 4) as u32 };
+            let pc = [pages, head as u32, p.size as u32, (p.dev_off / 4) as u32, (p.host_off / 4) as u32, (bits / 4) as u32, map_dw];
             let bytes: Vec<u8> = pc.iter().flat_map(|v| v.to_le_bytes()).collect();
             unsafe {
-                c.device.cmd_bind_descriptor_sets(self.cmd, vk::PipelineBindPoint::COMPUTE, layout, 0, &[set], &[]);
-                c.device.cmd_push_constants(self.cmd, layout, vk::ShaderStageFlags::COMPUTE, 0, &bytes);
-                c.device.cmd_dispatch(self.cmd, pages, 1, 1);
+                REC.cmd_bind_descriptor_sets(self.cx.cmd, vk::PipelineBindPoint::COMPUTE, layout, 0, &[set], &[]);
+                REC.cmd_push_constants(self.cx.cmd, layout, vk::ShaderStageFlags::COMPUTE, 0, &bytes);
+                REC.cmd_dispatch(self.cx.cmd, pages, 1, 1);
             }
             bitmaps.push(vk::BufferCopy { src_offset: bits, dst_offset: bits_host, size: words as u64 * 4 });
         }
         if !bitmaps.is_empty() {
-            unsafe { c.device.cmd_copy_buffer(self.cmd, self.dring.buffer, self.ring.buffer, &bitmaps) };
+            // (Bits the copies set from word maps first.)
+            if mapped {
+                let mb = vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::SHADER_WRITE).dst_access_mask(vk::AccessFlags::TRANSFER_READ);
+                unsafe { REC.cmd_pipeline_barrier(self.cx.cmd, vk::PipelineStageFlags::COMPUTE_SHADER, vk::PipelineStageFlags::TRANSFER, vk::DependencyFlags::empty(), &[mb], &[], &[]) };
+            }
+            unsafe { REC.cmd_copy_buffer(self.cx.cmd, self.cx.dring.buffer, self.cx.ring.buffer, &bitmaps) };
         }
-        self.bound_gfx = vk::Pipeline::null();
+        self.cx.bound_gfx = vk::Pipeline::null();
         Ok(())
     }
 
@@ -7165,15 +12479,15 @@ impl Renderer {
         };
         let (set_layout, layout, pipeline) = self.indirect_pipe()?;
         let Some((diag, _, _)) = self.indirect_diag else { return Ok(None) };
-        let batch = self.batch;
+        let batch = self.cx.batch;
         let set = self.alloc_set(set_layout)?;
-        if self.batch != batch {
+        if self.cx.batch != batch {
             return Ok(None);
         }
-        let Some(slot) = self.dring.alloc(16) else { return Ok(None) };
+        let Some(slot) = self.cx.dring.alloc(16) else { return Ok(None) };
         let infos = [
             vk::DescriptorBufferInfo { buffer: sbuf, offset: soff, range: span },
-            vk::DescriptorBufferInfo { buffer: self.dring.buffer, offset: slot, range: 16 },
+            vk::DescriptorBufferInfo { buffer: self.cx.dring.buffer, offset: slot, range: 16 },
             vk::DescriptorBufferInfo { buffer: diag, offset: 0, range: 16 },
         ];
         let writes: Vec<vk::WriteDescriptorSet> = (0..3)
@@ -7184,37 +12498,165 @@ impl Renderer {
         let bytes: Vec<u8> = pc.iter().flat_map(|v| v.to_le_bytes()).collect();
         self.begin();
         self.end_rendering();
-        global_barrier(self.cmd);
+        full_barrier!(self);
         unsafe {
             c.device.update_descriptor_sets(&writes, &[]);
-            c.device.cmd_bind_pipeline(self.cmd, vk::PipelineBindPoint::COMPUTE, pipeline);
-            c.device.cmd_bind_descriptor_sets(self.cmd, vk::PipelineBindPoint::COMPUTE, layout, 0, &[set], &[]);
-            c.device.cmd_push_constants(self.cmd, layout, vk::ShaderStageFlags::COMPUTE, 0, &bytes);
-            c.device.cmd_dispatch(self.cmd, 1, 1, 1);
+            REC.cmd_bind_pipeline(self.cx.cmd, vk::PipelineBindPoint::COMPUTE, pipeline); self.cx.bound_cs = vk::Pipeline::null();
+            REC.cmd_bind_descriptor_sets(self.cx.cmd, vk::PipelineBindPoint::COMPUTE, layout, 0, &[set], &[]);
+            REC.cmd_push_constants(self.cx.cmd, layout, vk::ShaderStageFlags::COMPUTE, 0, &bytes);
+            REC.cmd_dispatch(self.cx.cmd, 1, 1, 1);
         }
-        self.barrier_needed = true;
+        unordered!(self);
         // (Read in place: CP writes of the arguments wait for this batch.)
         if ctx().ext_host.is_some() {
-            self.zc_reads.insert(addr, addr + 12);
+            self.zc_read(addr, addr + 12);
         }
         self.mark(|| "indirect dispatch arguments".into());
         Ok(Some(slot))
     }
 
+    fn indirect_draw_pipe(&mut self) -> Result<(vk::DescriptorSetLayout, vk::PipelineLayout, vk::Pipeline), String> {
+        if let Some(p) = self.indirect_draw_pipe {
+            return Ok(p);
+        }
+        let c = ctx();
+        let (dbuf, dmem, dptr) = c.host_buffer(16, vk::BufferUsageFlags::STORAGE_BUFFER)?;
+        unsafe { std::ptr::write_bytes(dptr, 0, 16) };
+        self.indirect_draw_diag = Some((dbuf, dmem, dptr as usize));
+        let bindings: Vec<vk::DescriptorSetLayoutBinding> = (0..4)
+            .map(|i| vk::DescriptorSetLayoutBinding::default().binding(i).descriptor_type(vk::DescriptorType::STORAGE_BUFFER).descriptor_count(1).stage_flags(vk::ShaderStageFlags::COMPUTE))
+            .collect();
+        let set_layout = unsafe { c.device.create_descriptor_set_layout(&vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings), None) }.map_err(|e| e.to_string())?;
+        let pcr = [vk::PushConstantRange { stage_flags: vk::ShaderStageFlags::COMPUTE, offset: 0, size: 32 }];
+        let sls = [set_layout];
+        let layout = unsafe { c.device.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().set_layouts(&sls).push_constant_ranges(&pcr), None) }.map_err(|e| e.to_string())?;
+        let m = self.module(0x494E_4452_4157_0000, &gcn::translate::kernels::indirect_draw_cs())?;
+        let stage = vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::COMPUTE).module(m).name(c"main");
+        let ci = vk::ComputePipelineCreateInfo::default().stage(stage).layout(layout);
+        let pipeline = unsafe { c.device.create_compute_pipelines(vk::PipelineCache::null(), &[ci], None) }.map_err(|(_, e)| format!("indirect draw pipeline: {e}"))?[0];
+        self.indirect_draw_pipe = Some((set_layout, layout, pipeline));
+        Ok((set_layout, layout, pipeline))
+    }
+
+    /// An indirect draw whose arguments at guest `addr` earlier GPU work is
+    /// still writing (this batch's write-backs, batches in flight): recorded
+    /// with the arguments read on the GPU from that work's device copy
+    /// (`kernels::indirect_draw_cs` turns them into the Vulkan command and
+    /// the vertex stage's offsets, see `indirect_draw_fixup`) instead of the
+    /// CP waiting for them to land in guest memory. False (nothing recorded)
+    /// when the arguments are not pending on the GPU (the CP reads them
+    /// without waiting) or the draw needs the CP's path: tessellation, rect
+    /// lists, offsets in registers outside the vertex stage's user data, no
+    /// device copy covering the arguments.
+    fn draw_indirect_gpu(&mut self, cp: &CommandProcessor, addr: u64, indexed: bool, vtx_loc: u32, inst_loc: u32) -> Result<bool, String> {
+        let len = if indexed { 20 } else { 16 };
+        if !self.pending_write_overlaps(addr, len) && !writeback_in_flight(addr, len) {
+            return Ok(false);
+        }
+        let prim = cp.regs.uconfig[(0xC242 - 0xC000) as usize];
+        if !matches!(prim, 1..=6) {
+            return Ok(false);
+        }
+        // SPI_SHADER_USER_DATA_VS_0..15 (SH offsets 0x4C..0x5B): the vertex
+        // stage's user SGPRs, dwords 0..15 of its SGPR data.
+        let user = |loc: u32| match loc {
+            0 => Some(None),
+            0x4C..=0x5B => Some(Some(loc - 0x4C)),
+            _ => None,
+        };
+        let (Some(vtx), Some(inst)) = (user(vtx_loc), user(inst_loc)) else { return Ok(false) };
+        let isz = if cp.index_type == 1 { 4 } else { 2 };
+        // (The index binding covers the whole index buffer: small ones only.)
+        if indexed && (cp.index_size == 0 || cp.index_size as u64 * isz > 1 << 20 || cp.index_base % isz != 0) {
+            return Ok(false);
+        }
+        let Some((buf, off)) = self.device_copy_of(addr, len) else { return Ok(false) };
+        if off % 4 != 0 {
+            return Ok(false);
+        }
+        self.cx.indirect_draw = Some(IndirectDraw { buf, off, indexed, vtx, inst, indices: cp.index_size });
+        // (The index binding covers the whole index buffer.)
+        let r = self.draw_inner(cp, if indexed { "index2" } else { "auto" }, if indexed { cp.index_size } else { 0 }, cp.index_base);
+        self.cx.indirect_draw = None;
+        r.map(|_| true)
+    }
+
+    /// Records the indirect draw kernel for `d` (after the work that wrote
+    /// the arguments, before the pass): the Vulkan draw command goes to a
+    /// device-ring slot (returned), the base vertex / start instance into the
+    /// vertex stage's SGPR data. `vofs`: VGT_INDX_OFFSET (the vertex offset
+    /// of indexed draws).
+    fn indirect_draw_fixup(&mut self, d: &IndirectDraw, set: vk::DescriptorSet, vofs: u32) -> Result<u64, String> {
+        let c = ctx();
+        // Rejections since the last look (the kernel counts them).
+        if let Some((_, _, p)) = self.indirect_draw_diag {
+            let r = |i: usize| unsafe { std::ptr::read_volatile((p as *const u32).add(i)) };
+            let n = r(0);
+            if n != self.indirect_draw_rejected {
+                if n <= 16 || n.is_power_of_two() {
+                    crate::error!("indirect draws: {n} with implausible arguments or past their index buffer drawn as nothing on the GPU so far (last count {} instances {} start {})", r(1), r(2), r(3));
+                }
+                self.indirect_draw_rejected = n;
+            }
+        }
+        let (_, layout, pipeline) = self.indirect_draw_pipe()?;
+        let Some((diag, _, _)) = self.indirect_draw_diag else { return Err("indirect draw diagnostics missing".into()) };
+        let Some((sbuf, soff, slen)) = self.cx.vs_sgpr else { return Err("indirect draw without vertex stage SGPR data".into()) };
+        let align = c.limits.min_storage_buffer_offset_alignment.max(16);
+        let len = if d.indexed { 20 } else { 16 };
+        let at = d.off & !(align - 1);
+        // (The user dwords are the SGPR data's first 16.)
+        let field = |k: Option<u32>| k.filter(|&k| (k as u64 + 1) * 4 <= slen).unwrap_or(u32::MAX);
+        let Some(slot) = self.cx.dring.alloc(20) else { return Err("device ring full: indirect draw command".into()) };
+        let infos = [
+            vk::DescriptorBufferInfo { buffer: d.buf, offset: at, range: d.off + len - at },
+            vk::DescriptorBufferInfo { buffer: self.cx.dring.buffer, offset: slot, range: 20 },
+            vk::DescriptorBufferInfo { buffer: sbuf, offset: soff, range: slen },
+            vk::DescriptorBufferInfo { buffer: diag, offset: 0, range: 16 },
+        ];
+        let writes: Vec<vk::WriteDescriptorSet> = (0..4)
+            .map(|i| vk::WriteDescriptorSet::default().dst_set(set).dst_binding(i as u32).descriptor_type(vk::DescriptorType::STORAGE_BUFFER).buffer_info(std::slice::from_ref(&infos[i])))
+            .collect();
+        let pc = [((d.off - at) / 4) as u32, d.indexed as u32, field(d.vtx), field(d.inst), d.indices, 1 << 26, 1 << 20, vofs];
+        let bytes: Vec<u8> = pc.iter().flat_map(|v| v.to_le_bytes()).collect();
+        self.end_rendering();
+        // (After the writers of the arguments; before the draw's reads.)
+        full_barrier!(self);
+        unsafe {
+            c.device.update_descriptor_sets(&writes, &[]);
+            REC.cmd_bind_pipeline(self.cx.cmd, vk::PipelineBindPoint::COMPUTE, pipeline); self.cx.bound_cs = vk::Pipeline::null();
+            REC.cmd_bind_descriptor_sets(self.cx.cmd, vk::PipelineBindPoint::COMPUTE, layout, 0, &[set], &[]);
+            REC.cmd_push_constants(self.cx.cmd, layout, vk::ShaderStageFlags::COMPUTE, 0, &bytes);
+            REC.cmd_dispatch(self.cx.cmd, 1, 1, 1);
+        }
+        full_barrier!(self);
+        self.mark(|| "indirect draw arguments".into());
+        Ok(slot)
+    }
+
+    /// The oldest submitted batch whose device-ring copies are still intact:
+    /// a segment is reused `dring_segs` batches later (the open batch counts).
+    /// Forwards from older batches' copies are refused: their write-backs
+    /// are waited for.
+    fn forward_oldest(&self) -> u64 {
+        (self.last_seq + 2).saturating_sub(self.cx.dring_segs as u64)
+    }
+
     /// Where the newest GPU-written copy of guest [addr, addr+len) is on the
     /// device while it has not reached guest memory: a write-back of this
     /// batch or of a batch in flight (device ring segments stay intact until
-    /// their slot is reused, mirror windows while they live) that covers it
+    /// they are reused, mirror windows while they live) that covers it
     /// entirely. None when no such write is pending (or one covers it only
     /// partly).
-    fn device_copy_of(&self, addr: u64, len: u64) -> Option<(vk::Buffer, u64)> {
+    fn device_copy_of(&mut self, addr: u64, len: u64) -> Option<(vk::Buffer, u64)> {
         let overlaps = |b: u64, n: u64| b < addr + len && addr < b + n;
         let covers = |b: u64, n: u64| b <= addr && addr + len <= b + n;
-        if let Some(p) = self.writebacks.iter().rev().find(|p| overlaps(p.base, p.size)) {
+        if let Some(p) = self.cx.writebacks.iter().rev().find(|p| overlaps(p.base, p.size)) {
             return covers(p.base, p.size).then(|| (p.dev_buf, p.dev_off + (addr - p.base)));
         }
-        let oldest = (self.last_seq + 2).saturating_sub(SLOTS as u64);
-        let live = |b: vk::Buffer| b == self.dring.buffer || self.vcache.as_ref().is_some_and(|vc| vc.windows.values().any(|w| w.buf == b));
+        let oldest = self.forward_oldest();
+        let (dring, vc) = (self.cx.dring.buffer, mem!(self).vcache.as_ref());
+        let live = |b: vk::Buffer| b == dring || vc.is_some_and(|vc| vc.windows.values().any(|w| w.buf == b));
         for c in COMPLETIONS.lock().iter().rev() {
             // (CPU-performed end-of-pipe writes of it in flight: no device copy.)
             if c.actions.iter().any(|a| a.overlaps(addr, len)) {
@@ -7231,7 +12673,7 @@ impl Renderer {
     fn tile_map(&mut self, key: &ImageKey, bpp: u32, mode: tiling::TileMode, idx: u8, slice: u64) -> Result<Option<(vk::Buffer, u64)>, String> {
         // Padded pitch of the guest surface (textures may have one wider
         // than the image).
-        let pitch = tiling::padded(self.images.get(key).map_or(0, |i| i.pitch).max(key.width), key.height, bpp, mode).0;
+        let pitch = tiling::padded(img!(self).images.get(key).map_or(0, |i| i.pitch).max(key.width), key.height, bpp, mode).0;
         self.tile_map_raw(key.width, key.height, pitch, bpp, mode, idx, slice)
     }
 
@@ -7241,23 +12683,44 @@ impl Renderer {
     /// levels, whose mode can differ from the index's): (buffer, elements).
     #[allow(clippy::too_many_arguments)]
     fn tile_map_raw(&mut self, width: u32, height: u32, pitch: u32, bpp: u32, mode: tiling::TileMode, mode_key: u8, slice: u64) -> Result<Option<(vk::Buffer, u64)>, String> {
-        let mk = (width, height, bpp, mode_key, slice, pitch);
+        let mk = (width, height, bpp, mode_key, slice, pitch, 1);
         if let Some(&m) = self.tile_maps.get(&mk) {
             return Ok(Some(m));
         }
         let n = slice / (bpp / 8) as u64;
         let map = tiling::linear_index_map(width, height, pitch, bpp, mode, n as usize, gcn::translate::kernels::NO_ELEMENT);
+        self.upload_tile_map(mk, &map)
+    }
+
+    /// The element map of a 1D-thick volume of `depth` slices
+    /// (`tiling::thick_1d_index_map`; `total` bytes of surface from its first
+    /// slice) as a device buffer, cached by layout: (buffer, elements).
+    #[allow(clippy::too_many_arguments)]
+    fn volume_map(&mut self, width: u32, height: u32, depth: u32, pitch: u32, pheight: u32, bpp: u32, thickness: u32, total: u64) -> Result<Option<(vk::Buffer, u64)>, String> {
+        let mk = (width, height, bpp, 0xC0 | thickness as u8, total, pitch, depth);
+        if let Some(&m) = self.tile_maps.get(&mk) {
+            return Ok(Some(m));
+        }
+        let n = total / (bpp / 8) as u64;
+        let map = tiling::thick_1d_index_map(width, height, depth, pitch, pheight, bpp, thickness, n as usize, gcn::translate::kernels::NO_ELEMENT);
+        self.upload_tile_map(mk, &map)
+    }
+
+    /// A tile map into a device buffer of its own (recorded in this batch),
+    /// entered in the cache under `mk`: (buffer, elements).
+    fn upload_tile_map(&mut self, mk: TileMapKey, map: &[u32]) -> Result<Option<(vk::Buffer, u64)>, String> {
+        let n = map.len() as u64;
         let bytes: Vec<u8> = map.iter().flat_map(|v| v.to_le_bytes()).collect();
         let (buf, mem) = ctx().device_buffer(bytes.len() as u64, vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST)?;
-        let ring_off = (self.ring.remaining() >= bytes.len() as u64 + 4096).then(|| self.ring.alloc(bytes.len() as u64)).flatten();
+        let ring_off = (self.cx.ring.remaining() >= bytes.len() as u64 + 4096).then(|| self.cx.ring.alloc(bytes.len() as u64)).flatten();
         if let Some(off) = ring_off {
-            self.ring.write(off, &bytes);
+            self.cx.ring.write(off, &bytes);
         }
         self.begin();
         self.end_rendering();
-        global_barrier(self.cmd);
+        full_barrier!(self);
         let (src, src_off) = match ring_off {
-            Some(off) => (self.ring.buffer, off),
+            Some(off) => (self.cx.ring.buffer, off),
             None => {
                 // Larger than the upload ring's segment (a 4096x4096 32-bit
                 // surface's map is 64 MiB): a staging buffer of its own,
@@ -7268,17 +12731,17 @@ impl Renderer {
                 let Ok((sb, sm, sp)) = staged else {
                     unsafe {
                         ctx().device.destroy_buffer(buf, None);
-                        ctx().device.free_memory(mem, None);
+                        ctx().free(mem);
                     }
                     return Ok(None);
                 };
                 unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), sp, bytes.len()) };
-                self.retired.push((self.last_seq + 1, Retired::Buffer(sb, sm)));
+                self.retired.push((self.open_seq, Retired::Buffer(sb, sm)));
                 (sb, 0)
             }
         };
-        unsafe { ctx().device.cmd_copy_buffer(self.cmd, src, buf, &[vk::BufferCopy { src_offset: src_off, dst_offset: 0, size: bytes.len() as u64 }]) };
-        global_barrier(self.cmd);
+        unsafe { REC.cmd_copy_buffer(self.cx.cmd, src, buf, &[vk::BufferCopy { src_offset: src_off, dst_offset: 0, size: bytes.len() as u64 }]) };
+        full_barrier!(self);
         self.tile_maps.insert(mk, (buf, n));
         self.tile_map_bytes += bytes.len() as u64;
         Ok(Some((buf, n)))
@@ -7289,14 +12752,17 @@ impl Renderer {
     /// device ring. Returns false when it cannot be done on the GPU (the
     /// caller then uses the CPU path).
     fn gpu_remap(&mut self, key: &ImageKey, tile: bool, lin_off: u64) -> Result<bool, String> {
-        let Some(img) = self.images.get(key) else { return Ok(false) };
+        let Some(img) = img!(self).images.get(key) else { return Ok(false) };
         let Some((bpp, mode, _ph, total)) = Self::image_guest_layout(key, img) else { return Ok(false) };
         let idx = img.tile_index.unwrap_or(0);
         if !Self::gpu_remap_eligible(bpp) {
             return Ok(false);
         }
-        // (Tiling back into guest memory needs the import.)
-        if tile && ctx().ext_host.is_none() {
+        // Tiling back: into the imported guest memory, or without the import
+        // into the VRAM mirror of the surface (registered as a mirror-resident
+        // write once recorded; SOTC_MIRROR_TILING=0: the CPU tiles instead).
+        let mirrored = tile && ctx().ext_host.is_none();
+        if mirrored && !mirror_tiling_on() {
             return Ok(false);
         }
         let layers = key.layers.max(1) as u64;
@@ -7304,13 +12770,24 @@ impl Renderer {
         let lin_slice = key.width as u64 * key.height as u64 * (bpp / 8) as u64;
         let (set_layout, layout, detile, tilep) = self.remap_pipes()?;
         let Some((map, n)) = self.tile_map(key, bpp, mode, idx, slice)? else { return Ok(false) };
-        let Some((zbuf, zoff)) = self.guest_surface_source(key.base, total)? else { return Ok(false) };
+        let dest = if mirrored {
+            if total > VCACHE_MAX || key.base % 16 != 0 {
+                return Ok(false);
+            }
+            // (Pages not current are copied in first: tiling leaves the
+            // surface padding as it is.)
+            self.cx.vc_why = "render target tiling";
+            self.vcache_bind_ex(key.base, total, false, true)
+        } else {
+            self.guest_surface_source(key.base, total)?
+        };
+        let Some((zbuf, zoff)) = dest else { return Ok(false) };
         self.begin();
         self.end_rendering();
-        global_barrier(self.cmd);
-        let batch = self.batch;
+        full_barrier!(self);
+        let batch = self.cx.batch;
         let set = self.alloc_set(set_layout)?;
-        if self.batch != batch {
+        if self.cx.batch != batch {
             // The descriptor pool ran out and the batch was submitted:
             // `lin_off` belongs to the previous ring segment.
             return Ok(false);
@@ -7319,12 +12796,12 @@ impl Renderer {
         // guest memory with one bulk copy: shader stores straight into host
         // memory crawl over PCIe (16 ms for an 8 MiB target).
         let tiled_off = if tile {
-            let Some(o) = self.dring.alloc(total) else { return Ok(false) };
+            let Some(o) = self.cx.dring.alloc(total) else { return Ok(false) };
             // Surface padding (tiled elements outside the image) keeps its
             // guest contents.
             if n * (bpp / 8) as u64 > lin_slice {
-                unsafe { ctx().device.cmd_copy_buffer(self.cmd, zbuf, self.dring.buffer, &[vk::BufferCopy { src_offset: zoff, dst_offset: o, size: total }]) };
-                global_barrier(self.cmd);
+                unsafe { REC.cmd_copy_buffer(self.cx.cmd, zbuf, self.cx.dring.buffer, &[vk::BufferCopy { src_offset: zoff, dst_offset: o, size: total }]) };
+                full_barrier!(self);
             }
             Some(o)
         } else {
@@ -7332,11 +12809,11 @@ impl Renderer {
         };
         let infos = [
             match tiled_off {
-                Some(o) => vk::DescriptorBufferInfo { buffer: self.dring.buffer, offset: o, range: total },
+                Some(o) => vk::DescriptorBufferInfo { buffer: self.cx.dring.buffer, offset: o, range: total },
                 None => vk::DescriptorBufferInfo { buffer: zbuf, offset: zoff, range: total },
             },
             vk::DescriptorBufferInfo { buffer: map, offset: 0, range: n * 4 },
-            vk::DescriptorBufferInfo { buffer: self.dring.buffer, offset: lin_off, range: lin_slice * layers },
+            vk::DescriptorBufferInfo { buffer: self.cx.dring.buffer, offset: lin_off, range: lin_slice * layers },
         ];
         let writes: Vec<vk::WriteDescriptorSet> = (0..3)
             .map(|i| vk::WriteDescriptorSet::default().dst_set(set).dst_binding(i as u32).descriptor_type(vk::DescriptorType::STORAGE_BUFFER).buffer_info(std::slice::from_ref(&infos[i])))
@@ -7344,21 +12821,31 @@ impl Renderer {
         let c = ctx();
         unsafe {
             c.device.update_descriptor_sets(&writes, &[]);
-            c.device.cmd_bind_pipeline(self.cmd, vk::PipelineBindPoint::COMPUTE, if tile { tilep } else { detile });
-            c.device.cmd_bind_descriptor_sets(self.cmd, vk::PipelineBindPoint::COMPUTE, layout, 0, &[set], &[]);
+            REC.cmd_bind_pipeline(self.cx.cmd, vk::PipelineBindPoint::COMPUTE, if tile { tilep } else { detile }); self.cx.bound_cs = vk::Pipeline::null();
+            REC.cmd_bind_descriptor_sets(self.cx.cmd, vk::PipelineBindPoint::COMPUTE, layout, 0, &[set], &[]);
             for l in 0..layers {
                 let pc = [n as u32, bpp / 32, (l * slice / 4) as u32, (l * lin_slice / 4) as u32];
                 let bytes: Vec<u8> = pc.iter().flat_map(|v| v.to_le_bytes()).collect();
-                c.device.cmd_push_constants(self.cmd, layout, vk::ShaderStageFlags::COMPUTE, 0, &bytes);
-                c.device.cmd_dispatch(self.cmd, (n as u32).div_ceil(64), 1, 1);
+                REC.cmd_push_constants(self.cx.cmd, layout, vk::ShaderStageFlags::COMPUTE, 0, &bytes);
+                self.dispatch_1d((n as u32).div_ceil(64));
             }
         }
-        global_barrier(self.cmd);
+        full_barrier!(self);
         if let Some(o) = tiled_off {
-            unsafe { c.device.cmd_copy_buffer(self.cmd, self.dring.buffer, zbuf, &[vk::BufferCopy { src_offset: o, dst_offset: zoff, size: total }]) };
-            global_barrier(self.cmd);
+            unsafe { REC.cmd_copy_buffer(self.cx.cmd, self.cx.dring.buffer, zbuf, &[vk::BufferCopy { src_offset: o, dst_offset: zoff, size: total }]) };
+            full_barrier!(self);
         }
-        self.barrier_needed = true;
+        if mirrored {
+            // The mirror now holds the tiled surface: written back to guest
+            // memory at the end of the batch like a shader's mirror-resident
+            // write (every page), current for later readers of the mirror.
+            // (Images over the range are not marked older than guest memory:
+            // the one written back stays the current copy.)
+            self.mirror_write_back_full(key.base, total, zbuf, zoff)?;
+            mem!(self).writes.note_gpu_write(key.base, total);
+            self.note_mirror_write(zbuf, key.base, total);
+        }
+        unordered!(self);
         self.mark(|| if tile { "render target tiling (GPU)".into() } else { "render target detiling (GPU)".into() });
         Ok(true)
     }
@@ -7368,14 +12855,14 @@ impl Renderer {
     /// allocation of the current draw/dispatch (it may wait for write-backs).
     fn refresh_from_guest(&mut self, key: ImageKey, may_submit: bool) -> Result<(), String> {
         if perf_on() {
-            let s = format!("{:#x} {}x{}x{} {:?} (at {:#x})", key.base, key.width, key.height, key.layers, key.format, self.cur_shader);
+            let s = format!("{:#x} {}x{}x{} {:?} (at {:#x})", key.base, key.width, key.height, key.layers, key.format, self.cx.cur_shader);
             *RELOAD_SITES.lock().get_or_insert_with(HashMap::new).entry(s).or_default() += 1;
         }
-        let Some(img) = self.images.get_mut(&key) else { return Ok(()) };
+        let Some(img) = img!(self).images.get_mut(&key) else { return Ok(()) };
         img.guest_newer = false;
         let Some((bpp, mode, ph, total)) = Self::image_guest_layout(&key, img) else { return Ok(()) };
         if trace_frame() {
-            crate::info!("FRAME reload {:#x} {}x{}x{} {:?} (guest {:#x}+{total:#x}) for {:#x}", key.base, key.width, key.height, key.layers, key.format, key.base, self.cur_shader);
+            crate::info!("FRAME reload {:#x} {}x{}x{} {:?} (guest {:#x}+{total:#x}) for {:#x}", key.base, key.width, key.height, key.layers, key.format, key.base, self.cx.cur_shader);
         }
         // (Depth+stencil targets: the depth aspect is reloaded; stencil lives
         // in a separate guest surface.)
@@ -7389,7 +12876,7 @@ impl Renderer {
             // writes forwarded: nothing to wait for.)
             let staged = ctx().ext_host.is_none();
             if !staged {
-                if self.wb_maybe(key.base, total) && self.writebacks.iter().any(|w| w.base < key.base + total && key.base < w.base + w.size) {
+                if self.cx.writebacks.iter().any(|w| w.base < key.base + total && key.base < w.base + w.size) {
                     self.flush_for(1);
                 } else if cpu_writeback_in_flight(key.base, total) {
                     self.flushes[1] += 1;
@@ -7399,14 +12886,14 @@ impl Renderer {
                 }
             }
             let (dev_need, host_need) = if staged { (lin_bytes + total + 8192, total + 4096) } else { (lin_bytes + 4096, 0) };
-            if may_submit && (self.dring.remaining() < dev_need || self.ring.remaining() < host_need) {
+            if may_submit && (self.cx.dring.remaining() < dev_need || self.cx.ring.remaining() < host_need) {
                 self.flushes[2] += 1;
                 self.submit_batch(Vec::new());
             }
-            if let Some(lin_off) = (self.dring.remaining() >= dev_need).then(|| self.dring.alloc(lin_bytes)).flatten() {
+            if let Some(lin_off) = (self.cx.dring.remaining() >= dev_need).then(|| self.cx.dring.alloc(lin_bytes)).flatten() {
                 if self.gpu_remap(&key, false, lin_off)? {
                     if !staged {
-                        self.zc_reads.insert(key.base, key.base + total);
+                        self.zc_read(key.base, key.base + total);
                     }
                     let region = vk::BufferImageCopy {
                         buffer_offset: lin_off,
@@ -7421,10 +12908,10 @@ impl Renderer {
                         image_offset: vk::Offset3D::default(),
                         image_extent: vk::Extent3D { width: key.width, height: key.height, depth: 1 },
                     };
-                    unsafe { ctx().device.cmd_copy_buffer_to_image(self.cmd, self.dring.buffer, self.images[&key].image, vk::ImageLayout::GENERAL, &[region]) };
-                    self.barrier_needed = true;
-                    *self.write_gen.entry(key).or_default() += 1;
-                    self.images.get_mut(&key).unwrap().last_write = self.draws + self.dispatches + 1;
+                    unsafe { REC.cmd_copy_buffer_to_image(self.cx.cmd, self.cx.dring.buffer, img!(self).images[&key].image, vk::ImageLayout::GENERAL, &[region]) };
+                    unordered!(self);
+                    *img!(self).write_gen.entry(key).or_default() += 1;
+                    img!(self).images.get_mut(&key).unwrap().last_write = self.draws + self.dispatches + 1;
                     self.gpu_remaps[0] += 1;
                     return Ok(());
                 }
@@ -7441,15 +12928,15 @@ impl Renderer {
             tiling::detile_slice(&tiled[l * slice..(l + 1) * slice], &mut lin[l * lin_slice..(l + 1) * lin_slice], key.width, key.height, key.width, ph, bpp, mode);
         }
         self.prof[4] += t0.elapsed();
-        if may_submit && self.ring.remaining() < lin.len() as u64 + self.ring.segment_size() / 8 {
+        if may_submit && self.cx.ring.remaining() < lin.len() as u64 + self.cx.ring.segment_size() / 8 {
             self.flushes[2] += 1;
             self.submit_batch(Vec::new());
         }
-        let off = self.ring.alloc(lin.len() as u64).ok_or("ring full (render target reload)")?;
-        self.ring.write(off, &lin);
+        let off = self.cx.ring.alloc(lin.len() as u64).ok_or("ring full (render target reload)")?;
+        self.cx.ring.write(off, &lin);
         self.begin();
         self.end_rendering();
-        global_barrier(self.cmd);
+        full_barrier!(self);
         let region = vk::BufferImageCopy {
             buffer_offset: off,
             buffer_row_length: 0,
@@ -7463,11 +12950,11 @@ impl Renderer {
             image_offset: vk::Offset3D::default(),
             image_extent: vk::Extent3D { width: key.width, height: key.height, depth: 1 },
         };
-        unsafe { ctx().device.cmd_copy_buffer_to_image(self.cmd, self.ring.buffer, self.images[&key].image, vk::ImageLayout::GENERAL, &[region]) };
-        self.barrier_needed = true;
+        unsafe { REC.cmd_copy_buffer_to_image(self.cx.cmd, self.cx.ring.buffer, img!(self).images[&key].image, vk::ImageLayout::GENERAL, &[region]) };
+        unordered!(self);
         // Shadow copies of the old contents are out of date.
-        *self.write_gen.entry(key).or_default() += 1;
-        self.images.get_mut(&key).unwrap().last_write = self.draws + self.dispatches + 1;
+        *img!(self).write_gen.entry(key).or_default() += 1;
+        img!(self).images.get_mut(&key).unwrap().last_write = self.draws + self.dispatches + 1;
         static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         if N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 12 {
             crate::info!("render target {:#x} {}x{} {:?} reloaded from guest memory (written by buffer stores)", key.base, key.width, key.height, key.format);
@@ -7477,27 +12964,43 @@ impl Renderer {
 
     /// GPU buffer writes to [base, base+size) that touch a render target's
     /// HTILE/CMASK surface: examined when the target is next bound.
-    fn note_meta_write(&mut self, base: u64, size: u64) {
-        for k in &self.meta_images {
-            let Some(img) = self.images.get_mut(k) else { continue };
-            if let Some((m, n)) = img.meta {
-                if m < base + size && base < m + n {
-                    img.meta_dirty = true;
-                    img.meta_fill = None;
-                }
+    /// Returns whether none overlapped.
+    fn note_meta_write(&mut self, base: u64, size: u64) -> bool {
+        let keys = self.meta_overlapping(base, size, false);
+        for k in &keys {
+            let im = img!(self);
+            if let Some(img) = im.images.get_mut(k) {
+                img.meta_dirty = true;
+                img.meta_fill = None;
+                im.meta_dirty_gen += 1;
             }
         }
+        keys.is_empty()
+    }
+
+    /// The images whose metadata surfaces overlap [base, base+size)
+    /// (`inside`: lie entirely inside it), from `meta_cache`.
+    fn meta_overlapping(&mut self, base: u64, size: u64, inside: bool) -> smallvec::SmallVec<[ImageKey; 4]> {
+        if mem!(self).meta_cache.0 != mem!(self).meta_gen {
+            let im = img!(self);
+            let m = mem!(self);
+            let mut v: Vec<(u64, u64, ImageKey)> = m.meta_images.iter().filter_map(|k| im.images.get(k).and_then(|i| i.meta).map(|(m, n)| (m, m + n, *k))).collect();
+            v.sort_unstable_by_key(|e| e.0);
+            let max = v.iter().map(|e| e.1 - e.0).max().unwrap_or(0);
+            mem!(self).meta_cache = (mem!(self).meta_gen, v, max);
+        }
+        let (_, v, max) = &mem!(self).meta_cache;
+        let end = base.saturating_add(size);
+        let i0 = v.partition_point(|e| e.0 < base.saturating_sub(*max));
+        v[i0..].iter().take_while(|e| e.0 < end).filter(|e| if inside { base <= e.0 && e.1 <= end } else { base < e.1 }).map(|e| e.2).collect()
     }
 
     /// A fill of guest memory with a dword pattern was recorded: metadata
     /// surfaces it covers entirely hold that pattern (see `apply_meta_clears`).
     fn note_meta_fill(&mut self, base: u64, size: u64, pattern: u32) {
-        for k in &self.meta_images {
-            let Some(img) = self.images.get_mut(k) else { continue };
-            if let Some((m, n)) = img.meta {
-                if base <= m && m + n <= base + size {
-                    img.meta_fill = Some(pattern);
-                }
+        for k in self.meta_overlapping(base, size, true) {
+            if let Some(img) = img!(self).images.get_mut(&k) {
+                img.meta_fill = Some(pattern);
             }
         }
     }
@@ -7509,21 +13012,32 @@ impl Renderer {
     /// cleared state is applied to the image (fully cleared surfaces only;
     /// HTILE/CMASK are not otherwise emulated).
     fn apply_meta_clears(&mut self, regs: &Regs, colors: &[Option<Attachment>], depth: Option<Attachment>) {
+        // (The same attachments were found clean and no metadata became dirty
+        // since: nothing to apply. The generation is read before the check, so
+        // anything dirtied while it runs forces the next one.)
+        let dirty = img!(self).meta_dirty_gen;
+        let index = crate::tune::get(crate::tune::SCAN_INDEX) != 0;
+        if index && self.cx.meta_clean.as_ref().is_some_and(|(g, ks)| *g == dirty && ks[..] == self.cx.draw_targets[..]) {
+            return;
+        }
+        if index {
+            self.cx.meta_clean = Some((dirty, self.cx.draw_targets.clone()));
+        }
         let mut todo: Vec<(ImageKey, Option<u32>)> = Vec::new();
         for (n, a) in colors.iter().enumerate() {
             if let Some(a) = a {
-                if self.images.get(&a.key).is_some_and(|i| i.meta_dirty) {
+                if img!(self).images.get(&a.key).is_some_and(|i| i.meta_dirty) {
                     todo.push((a.key, Some(n as u32)));
                 }
             }
         }
         if let Some(d) = depth {
-            if self.images.get(&d.key).is_some_and(|i| i.meta_dirty) {
+            if img!(self).images.get(&d.key).is_some_and(|i| i.meta_dirty) {
                 todo.push((d.key, None));
             }
         }
         for (key, slot) in todo {
-            let Some(((mbase, msize), fill)) = self.images.get_mut(&key).and_then(|i| {
+            let Some(((mbase, msize), fill)) = img!(self).images.get_mut(&key).and_then(|i| {
                 i.meta_dirty = false;
                 i.meta.map(|m| (m, i.meta_fill))
             }) else {
@@ -7539,8 +13053,8 @@ impl Renderer {
             }
             // The metadata must have landed in guest memory (waits if needed)
             // unless the GPU filled all of it with a known dword.
-            if fill.is_none() {
-                self.sync_guest(mbase, msize);
+            if fill.is_none() && self.sync_guest(mbase, msize) && perf_on() {
+                *META_DECLINES.lock().get_or_insert_with(HashMap::new).entry("(CPU path waited for the GPU)").or_default() += 1;
             }
             let probe = |off: u64| -> Option<u32> {
                 if let Some(p) = fill {
@@ -7558,8 +13072,7 @@ impl Renderer {
             if SEEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 12 {
                 crate::info!("metadata of {:#x} ({}) written: {:#x}+{:#x} sample {:08x?}", key.base, if slot.is_some() { "CMASK" } else { "HTILE" }, mbase, msize, &words[..4.min(words.len())]);
             }
-            let c = ctx();
-            let img = self.images[&key].image;
+            let img = img!(self).images[&key].image;
             match slot {
                 None => {
                     // HTILE: ZMask [3:0] == 0 -> depth cleared; with stencil
@@ -7593,11 +13106,11 @@ impl Renderer {
                     }
                     self.begin();
                     self.end_rendering();
-                    global_barrier(self.cmd);
+                    full_barrier!(self);
                     let ranges: Vec<vk::ImageSubresourceRange> =
                         cleared.iter().map(|&(l, aspect)| vk::ImageSubresourceRange { aspect_mask: aspect, base_mip_level: 0, level_count: 1, base_array_layer: l, layer_count: 1 }).collect();
-                    unsafe { c.device.cmd_clear_depth_stencil_image(self.cmd, img, vk::ImageLayout::GENERAL, &value, &ranges) };
-                    self.barrier_needed = true;
+                    unsafe { REC.cmd_clear_depth_stencil_image(self.cx.cmd, img, vk::ImageLayout::GENERAL, &value, &ranges) };
+                    unordered!(self);
                     static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
                     if N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 8 || trace_frame() {
                         crate::info!("HTILE clear of depth {:#x} (slices/aspects {:?} of {layers}, depth {} stencil {})", key.base, cleared, value.depth, value.stencil);
@@ -7617,10 +13130,10 @@ impl Renderer {
                     };
                     self.begin();
                     self.end_rendering();
-                    global_barrier(self.cmd);
+                    full_barrier!(self);
                     let range = vk::ImageSubresourceRange { aspect_mask: vk::ImageAspectFlags::COLOR, base_mip_level: 0, level_count: 1, base_array_layer: 0, layer_count: key.layers };
-                    unsafe { c.device.cmd_clear_color_image(self.cmd, img, vk::ImageLayout::GENERAL, &value, &[range]) };
-                    self.barrier_needed = true;
+                    unsafe { REC.cmd_clear_color_image(self.cx.cmd, img, vk::ImageLayout::GENERAL, &value, &[range]) };
+                    unordered!(self);
                     static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
                     if N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 8 {
                         crate::info!("CMASK fast clear of {:#x} {:?} to {w0:#x}/{w1:#x}", key.base, format);
@@ -7628,8 +13141,9 @@ impl Renderer {
                 }
             }
             self.mark_stale(key);
-            if let Some(i) = self.images.get_mut(&key) {
-                i.gpu_written = true;
+            let im = img!(self);
+            if let Some(i) = im.images.get_mut(&key) {
+                set_gpu_written!(im, i, key.base);
                 i.guest_stale = true;
             }
             // The hardware marks tiles expanded as it renders them (and an
@@ -7637,9 +13151,8 @@ impl Renderer {
             // record the expanded state: a later unrelated write near the
             // metadata must not make the stale "cleared" state reapply.
             if crate::mem::is_guest(mbase, msize) {
-                let expanded = vec![0xFFu8; msize as usize];
-                resources::copy_to_guest(&expanded, mbase);
-                self.writes.note_gpu_write(mbase, msize);
+                resources::fill_guest(mbase, msize, 0xFF);
+                mem!(self).writes.note_gpu_write(mbase, msize);
             }
         }
     }
@@ -7681,15 +13194,23 @@ impl Renderer {
     /// color the CPU path reports, no conditional rendering.
     fn meta_clear_on_gpu(&mut self, regs: &Regs, colors: &[Option<Attachment>], key: ImageKey, slot: Option<u32>, mbase: u64, msize: u64) -> Result<bool, String> {
         let c = ctx();
-        let Some(cond) = c.cond_render.as_ref() else { return Ok(false) };
+        let Some(cond) = c.cond_render.as_ref() else { return meta_decline("no conditional rendering") };
         if crate::tune::get(crate::tune::META_GPU) == 0 || key.layers > 1 || msize < 128 || msize % 4 != 0 || mbase % 4 != 0 || msize / 4 > u32::MAX as u64 {
-            return Ok(false);
+            return meta_decline("layered, tiny or unaligned metadata");
         }
-        if !(self.zc_overlaps(mbase, msize) || writeback_in_flight(mbase, msize)) {
-            return Ok(false);
+        // Without the import (the default) the probe reads the metadata in
+        // its VRAM mirror, which binding brings up to date on the GPU (this
+        // batch's and in-flight shader writes forwarded), so writes recorded
+        // in this batch need no drain either.
+        let mirror = c.ext_host.is_none();
+        let in_batch = self.cx.writebacks.iter().any(|w| w.base < mbase + msize && mbase < w.base + w.size);
+        if !(self.zc_overlaps(mbase, msize) || writeback_in_flight(mbase, msize) || (mirror && in_batch)) {
+            return meta_decline("nothing pending");
         }
-        if (self.wb_maybe(mbase, msize) && self.writebacks.iter().any(|w| w.base < mbase + msize && mbase < w.base + w.size)) || cpu_writeback_in_flight(mbase, msize) {
-            return Ok(false);
+        // (In-flight write-backs: the mirror binding forwards them, or waits
+        // where it cannot, e.g. for end-of-pipe writes.)
+        if !mirror && (in_batch || cpu_writeback_in_flight(mbase, msize)) {
+            return meta_decline(if in_batch { "in-batch writes (zero-copy)" } else { "CPU-performed writes pending (zero-copy)" });
         }
         // What a clear writes (from the registers now, as the CPU path).
         enum Clear {
@@ -7705,25 +13226,34 @@ impl Renderer {
                 let r = 0xA318 + n * 0xF;
                 let att = colors.get(n as usize).copied().flatten();
                 let format = att.map(|a| a.view_format).unwrap_or(key.format);
-                let Some(value) = clear_color(format, regs.ctx(r + 11), regs.ctx(r + 12)) else { return Ok(false) };
+                let Some(value) = clear_color(format, regs.ctx(r + 11), regs.ctx(r + 12)) else { return meta_decline("clear color not supported") };
                 Clear::Color { format, layer: att.map_or(0, |a| a.layer), value }
             }
         };
         let align = c.limits.min_storage_buffer_offset_alignment.max(16);
         let base = mbase & !(align - 1);
         let span = mbase + msize - base;
-        let Some((zbuf, zoff, zrange)) = self.zc_binding(base, span) else { return Ok(false) };
-        if zrange < span || zoff % align != 0 {
-            return Ok(false);
-        }
+        let (zbuf, zoff) = if mirror {
+            self.cx.vc_why = "fast-clear metadata";
+            match self.vcache_bind_ex(base, span, false, true) {
+                Some((b, o)) if o % align == 0 => (b, o),
+                _ => return meta_decline("no mirror binding"),
+            }
+        } else {
+            let Some((zbuf, zoff, zrange)) = self.zc_binding(base, span) else { return meta_decline("no zero-copy binding") };
+            if zrange < span || zoff % align != 0 {
+                return meta_decline("zero-copy binding unaligned");
+            }
+            (zbuf, zoff)
+        };
         let (set_layout, layout, probe, expand) = self.meta_pipes()?;
-        let batch = self.batch;
+        let batch = self.cx.batch;
         let set = self.alloc_set(set_layout)?;
-        if self.batch != batch {
-            return Ok(false);
+        if self.cx.batch != batch {
+            return meta_decline("batch closed");
         }
-        let Some(pred) = self.dring.alloc(16) else { return Ok(false) };
-        let infos = [vk::DescriptorBufferInfo { buffer: zbuf, offset: zoff, range: span }, vk::DescriptorBufferInfo { buffer: self.dring.buffer, offset: pred, range: 16 }];
+        let Some(pred) = self.cx.dring.alloc(16) else { return meta_decline("device ring full") };
+        let infos = [vk::DescriptorBufferInfo { buffer: zbuf, offset: zoff, range: span }, vk::DescriptorBufferInfo { buffer: self.cx.dring.buffer, offset: pred, range: 16 }];
         let writes: Vec<vk::WriteDescriptorSet> = (0..2)
             .map(|i| vk::WriteDescriptorSet::default().dst_set(set).dst_binding(i as u32).descriptor_type(vk::DescriptorType::STORAGE_BUFFER).buffer_info(std::slice::from_ref(&infos[i])))
             .collect();
@@ -7735,21 +13265,21 @@ impl Renderer {
         let bytes: Vec<u8> = pc.iter().flat_map(|v| v.to_le_bytes()).collect();
         self.begin();
         self.end_rendering();
-        global_barrier(self.cmd);
+        full_barrier!(self);
         unsafe {
             c.device.update_descriptor_sets(&writes, &[]);
-            c.device.cmd_bind_pipeline(self.cmd, vk::PipelineBindPoint::COMPUTE, probe);
-            c.device.cmd_bind_descriptor_sets(self.cmd, vk::PipelineBindPoint::COMPUTE, layout, 0, &[set], &[]);
-            c.device.cmd_push_constants(self.cmd, layout, vk::ShaderStageFlags::COMPUTE, 0, &bytes);
-            c.device.cmd_dispatch(self.cmd, 1, 1, 1);
+            REC.cmd_bind_pipeline(self.cx.cmd, vk::PipelineBindPoint::COMPUTE, probe); self.cx.bound_cs = vk::Pipeline::null();
+            REC.cmd_bind_descriptor_sets(self.cx.cmd, vk::PipelineBindPoint::COMPUTE, layout, 0, &[set], &[]);
+            REC.cmd_push_constants(self.cx.cmd, layout, vk::ShaderStageFlags::COMPUTE, 0, &bytes);
+            REC.cmd_dispatch(self.cx.cmd, 1, 1, 1);
         }
         // (The predicates: visible to the expand kernel and to conditional
         // rendering; the probe's reads precede the expanded state's writes.)
-        global_barrier(self.cmd);
+        full_barrier!(self);
         unsafe {
             // (Same layout: the set and push constants stay bound.)
-            c.device.cmd_bind_pipeline(self.cmd, vk::PipelineBindPoint::COMPUTE, expand);
-            c.device.cmd_dispatch(self.cmd, n.div_ceil(64), 1, 1);
+            REC.cmd_bind_pipeline(self.cx.cmd, vk::PipelineBindPoint::COMPUTE, expand); self.cx.bound_cs = vk::Pipeline::null();
+            REC.cmd_dispatch(self.cx.cmd, n.div_ceil(64), 1, 1);
         }
         // The clears, each gated by its predicate.
         let extent = (key.width, key.height);
@@ -7769,25 +13299,36 @@ impl Renderer {
             }
         }
         for (off, ca) in clears {
-            let info = vk::ConditionalRenderingBeginInfoEXT::default().buffer(self.dring.buffer).offset(pred + off);
-            unsafe {
-                (cond.fp().cmd_begin_conditional_rendering_ext)(self.cmd, &info);
-                c.device.cmd_clear_attachments(self.cmd, &[ca], &[rect]);
-                (cond.fp().cmd_end_conditional_rendering_ext)(self.cmd);
-            }
+            let (cmd, buf, off) = (self.cx.cmd, self.cx.dring.buffer, pred + off);
+            REC.raw(move |d| unsafe {
+                let info = vk::ConditionalRenderingBeginInfoEXT::default().buffer(buf).offset(off);
+                (cond.fp().cmd_begin_conditional_rendering_ext)(cmd, &info);
+                d.cmd_clear_attachments(cmd, &[ca], &[rect]);
+                (cond.fp().cmd_end_conditional_rendering_ext)(cmd);
+            });
         }
         self.end_rendering();
-        self.barrier_needed = true;
-        // The expanded state lands in place (when a clear applied); the probe
-        // read the metadata in place.
-        self.zc_writes.push((mbase, msize));
-        self.zc_reads.insert(mbase, mbase + msize);
-        self.writes.note_gpu_write(mbase, msize);
-        self.note_pending_gpu_write(mbase, msize);
+        unordered!(self);
+        if mirror {
+            // The expanded state (when a clear applied) is in the mirror:
+            // written back to guest memory at the end of the batch (every
+            // page), current for later readers of the mirror.
+            self.mirror_write_back_full(base, span, zbuf, zoff)?;
+            mem!(self).writes.note_gpu_write(base, span);
+            self.note_mirror_write(zbuf, base, span);
+        } else {
+            // The expanded state lands in place (when a clear applied); the
+            // probe read the metadata in place.
+            self.push_zc_write(mbase, msize);
+            self.zc_read(mbase, mbase + msize);
+            mem!(self).writes.note_gpu_write(mbase, msize);
+            self.note_pending_gpu_write(mbase, msize);
+        }
         // (As the CPU path's clear does; the draw that follows renders to it.)
         self.mark_stale(key);
-        if let Some(i) = self.images.get_mut(&key) {
-            i.gpu_written = true;
+        let im = img!(self);
+        if let Some(i) = im.images.get_mut(&key) {
+            set_gpu_written!(im, i, key.base);
             i.guest_stale = true;
         }
         self.meta_gpu += 1;
@@ -7815,18 +13356,19 @@ impl Renderer {
                 let Some((o, n)) = clamp(offset, bytes) else { return Ok(()) };
                 self.begin();
                 self.end_rendering();
-                global_barrier(self.cmd);
-                unsafe { ctx().device.cmd_fill_buffer(self.cmd, self.gds, o, n, value) };
+                full_barrier!(self);
+                unsafe { REC.cmd_fill_buffer(self.cx.cmd, self.gds, o, n, value) };
             }
             GdsOp::Load { offset, src, bytes } => {
                 let Some((o, n)) = clamp(offset, bytes) else { return Ok(()) };
                 self.reserve(n.next_multiple_of(256), 0);
                 self.begin();
                 let off = self.upload_guest(src, n)?;
+                self.flush_forwards();
                 self.end_rendering();
-                global_barrier(self.cmd);
+                full_barrier!(self);
                 let region = vk::BufferCopy { src_offset: off, dst_offset: o, size: n };
-                unsafe { ctx().device.cmd_copy_buffer(self.cmd, self.ring.buffer, self.gds, &[region]) };
+                unsafe { REC.cmd_copy_buffer(self.cx.cmd, self.cx.ring.buffer, self.gds, &[region]) };
             }
             GdsOp::Store { offset, dst, bytes } => {
                 let Some((o, n)) = clamp(offset, bytes) else { return Ok(()) };
@@ -7835,33 +13377,32 @@ impl Renderer {
                 // Into guest memory in place, in queue order (unless CPU-performed
                 // writes of the range are pending: they would land after it;
                 // `tune dma_gpu 0`: always as below).
-                let cpu_pending = (self.wb_maybe(dst, n) && self.writebacks.iter().any(|w| w.base < dst + n && dst < w.base + w.size)) || cpu_writeback_in_flight(dst, n);
+                let cpu_pending = self.cx.writebacks.iter().any(|w| w.base < dst + n && dst < w.base + w.size) || cpu_writeback_in_flight(dst, n);
                 let in_place = crate::tune::get(crate::tune::DMA_GPU) != 0 && !cpu_pending;
                 if let Some((zbuf, zoff, _)) = self.zc_binding(dst, n).filter(|z| z.2 >= n && in_place) {
                     self.end_rendering();
-                    global_barrier(self.cmd);
-                    unsafe { ctx().device.cmd_copy_buffer(self.cmd, self.gds, zbuf, &[vk::BufferCopy { src_offset: o, dst_offset: zoff, size: n }]) };
+                    full_barrier!(self);
+                    unsafe { REC.cmd_copy_buffer(self.cx.cmd, self.gds, zbuf, &[vk::BufferCopy { src_offset: o, dst_offset: zoff, size: n }]) };
                     self.note_inplace_gpu_write(dst, n);
-                    self.barrier_needed = true;
+                    unordered!(self);
                     return Ok(());
                 }
                 // Otherwise like a shader write: device ring now, host ring at
                 // batch end, guest memory on completion.
-                let host_off = self.ring.alloc(n).ok_or("ring full")?;
-                let dev_off = self.dring.alloc(n).ok_or("device ring full")?;
+                let host_off = self.cx.ring.alloc(n).ok_or("ring full")?;
+                let dev_off = self.cx.dring.alloc(n).ok_or("device ring full")?;
                 self.end_rendering();
-                global_barrier(self.cmd);
+                full_barrier!(self);
                 let region = vk::BufferCopy { src_offset: o, dst_offset: dev_off, size: n };
-                unsafe { ctx().device.cmd_copy_buffer(self.cmd, self.gds, self.dring.buffer, &[region]) };
-                self.writebacks.push(PendingWrite { base: dst, size: n, host_off, dev_off, dev_buf: self.dring.buffer, mirror: false, bits: None });
-                self.wb_index.add(dst, n);
-                self.writes.note_gpu_write(dst, n);
+                unsafe { REC.cmd_copy_buffer(self.cx.cmd, self.gds, self.cx.dring.buffer, &[region]) };
+                self.push_writeback(PendingWrite { base: dst, size: n, host_off, dev_off, dev_buf: self.cx.dring.buffer, mirror: false, bits: None });
+                mem!(self).writes.note_gpu_write(dst, n);
                 self.note_pending_gpu_write(dst, n);
                 self.note_buffer_write(dst, n);
-                self.epoch += 1;
+                mem!(self).epoch += 1;
             }
         }
-        self.barrier_needed = true;
+        unordered!(self);
         Ok(())
     }
 
@@ -7873,8 +13414,9 @@ impl Renderer {
         v
     }
 
-    pub fn image_count(&self) -> usize {
-        self.images.len()
+    pub fn image_count(&mut self) -> usize {
+        let im = img!(self);
+        im.images.len()
     }
     pub fn pipeline_count(&self) -> usize {
         self.gfx_pipes.len() + self.cs_pipes.len()
@@ -7886,114 +13428,184 @@ impl Renderer {
     /// behind would otherwise accumulate until the OS pages video memory --
     /// and, under pressure, idle VRAM mirror windows.
     pub fn housekeeping(&mut self) {
-        let done = *DONE.lock();
-        if self.retired.iter().any(|(s, _)| *s <= done) {
-            let c = ctx();
-            let mut budget = if self.pressure >= 2 { usize::MAX } else { RETIRE_PER_PASS };
-            self.retired.retain(|(s, r)| {
-                if *s > done || budget == 0 {
-                    return true;
-                }
-                budget -= 1;
-                unsafe {
-                    match r {
-                        Retired::Image(i, m, views) => {
-                            for &v in views {
-                                c.device.destroy_image_view(v, None);
-                            }
-                            c.device.destroy_image(*i, None);
-                            c.device.free_memory(*m, None);
-                        }
-                        Retired::Buffer(b, m) => {
-                            c.device.destroy_buffer(*b, None);
-                            c.device.free_memory(*m, None);
-                        }
-                        Retired::Memory(m) => c.device.free_memory(*m, None),
-                        Retired::Set(pool, set) => {
-                            c.device.free_descriptor_sets(*pool, &[*set]).ok();
-                        }
-                    }
-                }
-                false
-            });
-        }
+        self.free_retired();
         let frame = super::FRAMES.load(std::sync::atomic::Ordering::Relaxed);
-        if frame < self.next_trim || self.recording || self.rendering.is_some() || crate::tune::get(crate::tune::EVICT) == 0 {
+        if frame < self.next_trim || self.cx.recording || self.cx.rendering.is_some() || crate::tune::get(crate::tune::EVICT) == 0 {
             return;
         }
         self.next_trim = frame + 30;
+        // Generations of bases with no image left go (`ImgState::base_gen`;
+        // rarely: texture paths recorded at dropped bases are checked again).
+        {
+            let im = img!(self);
+            if im.base_gen.len() > 4 * im.by_base.len() + (16 << 10) {
+                let ImgState { base_gen, by_base, .. } = &mut *im;
+                base_gen.retain(|b, _| by_base.contains_key(b));
+                base_gen.shrink_to_fit();
+                im.gen_seq += 1;
+                im.gen_floor = im.gen_seq;
+            }
+        }
         let (usage, budget) = ctx().vram().unwrap_or((0, 0));
         self.pressure = vram_pressure(usage, budget);
+        if self.pressure >= 2 && img!(self).image_pool_n > 0 {
+            // (Pooled images are idle: the GPU finished with them.)
+            for (_, v) in img!(self).image_pool.drain() {
+                v.into_iter().for_each(resources::PooledImage::destroy);
+            }
+            img!(self).image_pool_n = 0;
+        }
         let age = EVICT_AGE[self.pressure as usize];
-        // (Not recording: every command using these has been submitted.)
+        // (Not recording: every command of this renderer using these has been
+        // submitted; the other renderer's: `retire_shared`.)
         let seq = self.last_seq;
-        let mut candidates: Vec<(u64, u64, ImageKey)> = self.images.iter().filter(|(k, i)| evictable(k, i) && i.last_used + age <= frame).map(|(k, i)| (i.last_used, i.bytes, *k)).collect();
+        // Image eviction is opt-in (SOTC_EVICT_IMAGES=1): under VRAM pressure 3
+        // on the development machine (budget 2.6 GB while another process used
+        // the GPU), evicting CPU-sourced textures left the title screen's 3D
+        // background black or garbage with ~600 ms GPU stalls; keeping the
+        // images (mirror windows still released) rendered correctly. Root
+        // cause not found yet (shadow copies excluded: still black).
+        // SOTC_EVICT_WINDOWS=0 keeps idle VRAM mirror windows; SOTC_EVICT_SHADOWS=0
+        // keeps shadow copies when images are evicted.
+        static IMAGES: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        static WINDOWS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let evict_images = *IMAGES.get_or_init(|| std::env::var("SOTC_EVICT_IMAGES").is_ok_and(|v| v == "1"));
+        let release_windows = *WINDOWS.get_or_init(|| std::env::var("SOTC_EVICT_WINDOWS").map(|v| v != "0").unwrap_or(true));
+        static SHADOWS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let evict_shadows = *SHADOWS.get_or_init(|| std::env::var("SOTC_EVICT_SHADOWS").map(|v| v != "0").unwrap_or(true));
+        let small_mode = crate::tune::get(crate::tune::EVICT_SMALL);
+        let small = small_mode != 0;
+        let small_idle = |k: &ImageKey, i: &Image, unused: u64| small && !i.gpu_written && !is_shadow(k) && i.bytes <= SMALL_IMAGE_BYTES && i.last_used + unused <= frame;
+        // (`evict_small 2`: of the small images with the same creation
+        // parameters idle for `RECYCLE_AGE` frames, those beyond the
+        // `RECYCLE_KEEP` most recently used go now - the title's per-frame
+        // textures at new addresses, ~3 a frame; into the pool for the next.)
+        let mut recycle: FastSet<ImageKey> = FastSet::default();
+        if small_mode >= 2 {
+            let mut idle: FastMap<ImageKey, Vec<(u64, ImageKey)>> = FastMap::default();
+            for (k, i) in img!(self).images.iter().filter(|(k, i)| evictable(k, i) && small_idle(k, i, RECYCLE_AGE)) {
+                idle.entry(ImageKey { base: 0, ..*k }).or_default().push((i.last_used, *k));
+            }
+            for (_, mut v) in idle {
+                if v.len() > RECYCLE_KEEP {
+                    v.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+                    recycle.extend(v[RECYCLE_KEEP..].iter().map(|e| e.1));
+                }
+            }
+        }
+        let mut candidates: Vec<(u64, u64, ImageKey)> = img!(self)
+            .images
+            .iter()
+            .filter(|(k, i)| {
+                let tiny = small_idle(k, i, SMALL_IMAGE_AGE.min(age)) || recycle.contains(*k);
+                evictable(k, i) && (tiny || (evict_images && (evict_shadows || !is_shadow(k)) && i.last_used + age <= frame))
+            })
+            .map(|(k, i)| (i.last_used, i.bytes, *k))
+            .collect();
         if self.pressure < 2 {
             candidates.sort_unstable_by_key(|c| c.0);
-            let (mut n, mut bytes) = (0usize, 0u64);
+            // (Small textures under a cap of their own: cheap to destroy, and
+            // they arrive faster than the general cap would take them.)
+            let (mut n, mut bytes, mut small_n) = (0usize, 0u64, 0usize);
             candidates.retain(|c| {
+                if c.1 <= SMALL_IMAGE_BYTES {
+                    small_n += 1;
+                    return small_n <= SMALL_PER_PASS;
+                }
                 let keep = n < EVICT_PER_PASS.0 && bytes < EVICT_PER_PASS.1;
                 n += 1;
                 bytes += c.1;
                 keep
             });
         }
+        // (Passes that evict only small textures are not logged: the VRAM
+        // report counts them.)
+        let any_big = candidates.iter().any(|c| c.1 > SMALL_IMAGE_BYTES);
         let victims: Vec<ImageKey> = candidates.into_iter().map(|c| c.2).collect();
         let mut freed = 0;
         for k in &victims {
-            let Some(img) = self.images.remove(k) else { continue };
+            let Some(img) = img!(self).images.remove(k) else { continue };
+            img!(self).newer_gen += 1;
+            bump_base!(img!(self), k.base);
             if img.meta_listed {
-                self.meta_images.retain(|x| x != k);
+                mem!(self).meta_images.retain(|x| x != k);
+                mem!(self).meta_gen += 1;
             }
-            if let Some(v) = self.by_base.get_mut(&k.base) {
+            if let Some(v) = img!(self).by_base.get_mut(&k.base) {
                 v.retain(|x| x != k);
                 if v.is_empty() {
-                    self.by_base.remove(&k.base);
+                    img!(self).by_base.remove(&k.base);
                 }
             }
-            if let Some(v) = self.img_bases.get_mut(&k.base) {
+            if let Some(v) = mem!(self).img_bases.get_mut(&k.base) {
                 v.retain(|x| x.0 != *k);
                 if v.is_empty() {
-                    self.img_bases.remove(&k.base);
+                    mem!(self).img_bases.remove(&k.base);
                 }
             }
-            self.write_gen.remove(k);
-            self.stencil_only.remove(k);
-            if self.evicted_keys.len() >= 1 << 16 {
-                self.evicted_keys.clear();
+            if let Some(v) = mem!(self).img_bases_large.get_mut(&k.base) {
+                v.retain(|x| x.0 != *k);
+                if v.is_empty() {
+                    mem!(self).img_bases_large.remove(&k.base);
+                }
             }
-            self.evicted_keys.insert(*k, frame);
+            img!(self).write_gen.remove(k);
+            img!(self).stencil_only.remove(k);
+            if img!(self).evicted_keys.len() >= 1 << 16 {
+                img!(self).evicted_keys.clear();
+            }
+            img!(self).evicted_keys.insert(*k, frame);
             freed += img.bytes;
-            self.image_bytes -= img.bytes;
-            self.retired.push((seq, Retired::Image(img.image, img.memory, img.views.values().copied().collect())));
+            img!(self).image_bytes -= img.bytes;
+            if img.bytes <= SMALL_IMAGE_BYTES && crate::tune::get(crate::tune::IMAGE_POOL) != 0 {
+                self.retire_shared(seq, Retired::Pooled(ImageKey { base: 0, ..*k }, resources::PooledImage::of(img)));
+            } else {
+                self.retire_shared(seq, Retired::Image(img.image, img.memory, img.views.values().copied().collect()));
+            }
         }
         if !victims.is_empty() {
             let gone: std::collections::HashSet<ImageKey> = victims.iter().copied().collect();
-            self.shadows.retain(|sk, (dk, _)| !gone.contains(&sk.0) && !gone.contains(dk));
+            img!(self).shadows.retain(|sk, (dk, _)| !gone.contains(&sk.0) && !gone.contains(dk));
             self.evicted.0 += victims.len() as u64;
             self.evicted.1 += freed;
-            crate::info!("VRAM: evicted {} images unused for {age}+ frames ({} MiB; pressure {})", victims.len(), freed >> 20, self.pressure);
+            if any_big {
+                crate::info!("VRAM: evicted {} images unused for {age}+ frames ({} MiB; pressure {})", victims.len(), freed >> 20, self.pressure);
+            }
         }
         let mut released = 0;
-        if self.pressure >= 2 {
+        if self.pressure >= 2 && release_windows {
             let mut gone = Vec::new();
-            // (`tune vc_pressure 0`: windows made under pressure go too, so
-            // an A/B's phases start alike.)
-            let keep_pressured = crate::tune::get(crate::tune::VC_PRESSURE) != 0;
-            if let Some(vc) = self.vcache.as_mut() {
-                let idle: Vec<u64> = vc.windows.iter().filter(|(_, w)| w.last_used + age <= frame || (w.pressured && !keep_pressured)).map(|(k, _)| *k).collect();
+            let mut retire = Vec::new();
+            if let Some(vc) = mem!(self).vcache.as_mut() {
+                let idle: Vec<u64> = vc.windows.iter().filter(|(_, w)| w.last_used + age <= frame).map(|(k, _)| *k).collect();
                 for k in idle {
                     let w = vc.windows.remove(&k).unwrap();
+                    super::lazywb::release_buffer(w.buf);
+                    vc.bytes -= w.bytes();
+                    released += w.bytes();
                     gone.push(w.buf);
-                    let b = retire_vwindow(&mut self.retired, w, seq);
-                    vc.bytes -= b;
-                    released += b;
+                    retire.push(w.retire());
                 }
+            }
+            for r in retire {
+                self.retire_shared(seq, r);
             }
             for b in gone {
                 self.retire_dirty_set(b, seq);
             }
+            // (Blocks of windows released earlier are back by now.)
+            if let Some(p) = mem!(self).sparse_pool.as_mut() {
+                let freed = p.trim();
+                if freed > 0 {
+                    crate::info!("VRAM: freed {} MiB of unused mirror block memory (pressure {})", freed >> 20, self.pressure);
+                }
+            }
+            let freed = super::suballoc::trim(ctx());
+            if freed > 0 {
+                crate::info!("VRAM: freed {} MiB of empty image blocks (pressure {})", freed >> 20, self.pressure);
+            }
         }
+
         if self.pressure >= 2 && self.pressure_reported.is_none_or(|t| t.elapsed().as_secs() >= 30) {
             self.pressure_reported = Some(std::time::Instant::now());
             crate::warn!(
@@ -8001,17 +13613,28 @@ impl Renderer {
                 self.pressure,
                 usage >> 20,
                 budget >> 20,
-                self.image_bytes >> 20,
-                self.vcache.as_ref().map_or(0, |v| v.bytes) >> 20,
+                img!(self).image_bytes >> 20,
+                mem!(self).vcache.as_ref().map_or(0, |v| v.bytes) >> 20,
                 if released > 0 { format!(", released {} MiB of mirrors", released >> 20) } else { String::new() }
             );
         }
     }
 
     /// One line of VRAM accounting for the periodic statistics.
-    pub fn vram_report(&self) -> String {
+    /// Images per guest base (`by_base`, walked by texture bindings): bases,
+    /// the most at one base, bases with 4 or more, and the bases with most.
+    pub fn base_report(&mut self) -> String {
+        let im = img!(self);
+        let mut counts: Vec<(usize, u64)> = im.by_base.iter().map(|(b, ks)| (ks.len(), *b)).collect();
+        counts.sort_unstable_by(|a, b| b.cmp(a));
+        let many = counts.iter().filter(|c| c.0 >= 4).count();
+        let top: Vec<String> = counts.iter().take(5).map(|(n, b)| format!("{b:#x} {n}")).collect();
+        format!("images by guest base: {} bases, {} images, at most {} at one base, {} bases with 4 or more (most: {})", counts.len(), im.images.len(), counts.first().map_or(0, |c| c.0), many, top.join(", "))
+    }
+
+    pub fn vram_report(&mut self) -> String {
         let (mut tex, mut gpu, mut shadow) = (0u64, 0u64, 0u64);
-        for (k, i) in &self.images {
+        for (k, i) in &img!(self).images {
             if is_shadow(k) {
                 shadow += i.bytes;
             } else if i.gpu_written {
@@ -8020,15 +13643,30 @@ impl Renderer {
                 tex += i.bytes;
             }
         }
-        let budget = ctx().vram().map(|(u, b)| format!("; device-local usage {} MiB of a {} MiB budget", u >> 20, b >> 20)).unwrap_or_default();
+        let (tracked, sites) = ctx().local_allocations();
+        let sites: Vec<String> = sites.iter().take(8).map(|(at, b, n)| format!("{at} {} MiB in {n}", b >> 20)).collect();
+        let budget = ctx()
+            .vram()
+            .map(|(u, b)| format!("; device-local usage {} MiB of a {} MiB budget; allocated by us {} MiB in {} allocations of the device's {} ({}); {}", u >> 20, b >> 20, tracked >> 20, ctx().allocation_count(), ctx().limits.max_memory_allocation_count, sites.join(", "), super::suballoc::report()))
+            .unwrap_or_default();
+        // Per mirror window: MiB ever bound / currently valid / allocated.
+        let mut wins: Vec<(u64, u64, u64, u64)> = mem!(self).vcache.as_ref().map_or(Vec::new(), |vc| {
+            let ones = |v: &[u64]| v.iter().map(|x| x.count_ones() as u64).sum::<u64>() << 12;
+            vc.windows.values().map(|w| (w.lo, ones(&w.touched), ones(&w.valid), w.bytes())).collect()
+        });
+        wins.sort_unstable();
+        let touched: u64 = wins.iter().map(|w| w.1).sum();
+        let wins: Vec<String> = wins.iter().map(|w| format!("{:#x} {}/{}/{}", w.0, w.1 >> 20, w.2 >> 20, w.3 >> 20)).collect();
         format!(
-            "VRAM: {} images {} MiB (textures {} MiB, GPU-written {} MiB, shadow copies {} MiB), mirrors {} MiB, element maps {} MiB; evicted {} images ({} MiB) so far, {} needed again (after {} frames on average){budget}",
-            self.images.len(),
-            self.image_bytes >> 20,
+            "VRAM: {} images {} MiB (textures {} MiB, GPU-written {} MiB, shadow copies {} MiB), mirrors {} MiB ({} MiB ever bound; per window MiB bound/valid/allocated: {}), element maps {} MiB; evicted {} images ({} MiB) so far, {} needed again (after {} frames on average){budget}",
+            img!(self).images.len(),
+            img!(self).image_bytes >> 20,
             tex >> 20,
             gpu >> 20,
             shadow >> 20,
-            self.vcache.as_ref().map_or(0, |v| v.bytes) >> 20,
+            mem!(self).vcache.as_ref().map_or(0, |v| v.bytes) >> 20,
+            touched >> 20,
+            wins.join(", "),
             self.tile_map_bytes >> 20,
             self.evicted.0,
             self.evicted.1 >> 20,
@@ -8038,14 +13676,15 @@ impl Renderer {
     }
 
     /// Image to present for a display buffer (after a flush).
-    pub fn display_image(&mut self, base: u64, w: u32, h: u32) -> Option<(vk::Image, u32, u32)> {
+    pub fn display_image(&mut self, base: u64, w: u32, h: u32) -> Option<(vk::Image, u32, u32, vk::Format)> {
         let k = self.display_key(base, w, h)?;
-        Some((self.images[&k].image, w, h))
+        Some((img!(self).images[&k].image, w, h, k.format))
     }
 
-    fn display_key(&self, base: u64, w: u32, h: u32) -> Option<ImageKey> {
-        let ks = self.by_base.get(&base)?;
-        ks.iter().copied().find(|k| !k.depth && k.width >= w && k.height >= h && self.images[k].gpu_written)
+    fn display_key(&mut self, base: u64, w: u32, h: u32) -> Option<ImageKey> {
+        let im = img!(self);
+        let ks = im.by_base.get(&base)?;
+        ks.iter().copied().find(|k| !k.depth && k.width >= w && k.height >= h && im.images[k].gpu_written)
     }
 
     /// Reads back a display image as RGBA8 (for screenshots).
@@ -8056,8 +13695,8 @@ impl Renderer {
         }
         self.begin();
         self.end_rendering();
-        global_barrier(self.cmd);
-        let off = self.ring.alloc((w * h * 4) as u64)?;
+        full_barrier!(self);
+        let off = self.cx.ring.alloc((w * h * 4) as u64)?;
         let region = vk::BufferImageCopy {
             buffer_offset: off,
             buffer_row_length: 0,
@@ -8066,9 +13705,9 @@ impl Renderer {
             image_offset: vk::Offset3D::default(),
             image_extent: vk::Extent3D { width: w, height: h, depth: 1 },
         };
-        unsafe { ctx().device.cmd_copy_image_to_buffer(self.cmd, self.images[&k].image, vk::ImageLayout::GENERAL, self.ring.buffer, &[region]) };
+        unsafe { REC.cmd_copy_image_to_buffer(self.cx.cmd, img!(self).images[&k].image, vk::ImageLayout::GENERAL, self.cx.ring.buffer, &[region]) };
         self.flush();
-        let mut px = unsafe { std::slice::from_raw_parts(self.ring.ptr.add(off as usize), (w * h * 4) as usize) }.to_vec();
+        let mut px = unsafe { std::slice::from_raw_parts(self.cx.ring.ptr.add(off as usize), (w * h * 4) as usize) }.to_vec();
         if matches!(k.format, vk::Format::B8G8R8A8_UNORM | vk::Format::B8G8R8A8_SRGB) {
             for p in px.chunks_mut(4) {
                 p.swap(0, 2);
@@ -8093,57 +13732,9 @@ impl Renderer {
 }
 
 impl Renderer {
-    /// Debug aid (`gpuread` control): guest [base, base+size) as the GPU
-    /// sees it, written to `path` -- the pages a VRAM mirror window holds
-    /// current (GPU writes never written back included), guest memory for
-    /// the rest. Waits for all recorded work. Returns a summary.
-    pub fn gpu_read(&mut self, base: u64, size: u64, path: &std::path::Path) -> Result<String, String> {
-        if size == 0 || size > VCACHE_MAX {
-            return Err(format!("size {size:#x}: 1 byte to {VCACHE_MAX:#x}"));
-        }
-        let mut out = vec![0u8; size as usize];
-        resources::copy_from_guest(&mut out, base);
-        let win = self.vcache.as_ref().and_then(|vc| vc.windows.values().find(|w| w.lo <= base && base + size <= w.hi).map(|w| (w.lo, w.buf, w.valid.clone())));
-        let mut mirrored = 0u64;
-        if let Some((lo, buf, valid)) = win {
-            self.flush();
-            let (hbuf, hmem, ptr) = ctx().host_buffer(size, vk::BufferUsageFlags::TRANSFER_DST)?;
-            self.begin();
-            self.end_rendering();
-            global_barrier(self.cmd);
-            let mb = vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::TRANSFER_WRITE).dst_access_mask(vk::AccessFlags::HOST_READ);
-            unsafe {
-                let c = ctx();
-                c.device.cmd_copy_buffer(self.cmd, buf, hbuf, &[vk::BufferCopy { src_offset: base - lo, dst_offset: 0, size }]);
-                c.device.cmd_pipeline_barrier(self.cmd, vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::HOST, vk::DependencyFlags::empty(), &[mb], &[], &[]);
-            }
-            self.flush();
-            // (Current pages only: the others may be stale or, in a sparse
-            // window, not even backed.)
-            let mut a = base;
-            while a < base + size {
-                let next = ((a >> 12) + 1) << 12;
-                let b = next.min(base + size);
-                let page = ((a - lo) >> 12) as usize;
-                if valid.get(page / 64).is_some_and(|w| w >> (page % 64) & 1 != 0) {
-                    let (o, n) = ((a - base) as usize, (b - a) as usize);
-                    unsafe { std::ptr::copy_nonoverlapping(ptr.add(o), out[o..o + n].as_mut_ptr(), n) };
-                    mirrored += b - a;
-                }
-                a = b;
-            }
-            unsafe {
-                ctx().device.destroy_buffer(hbuf, None);
-                ctx().device.free_memory(hmem, None);
-            }
-        }
-        std::fs::write(path, &out).map_err(|e| format!("{}: {e}", path.display()))?;
-        Ok(format!("{base:#x}+{size:#x} -> {} ({} KiB from a VRAM mirror window, the rest from guest memory)", path.display(), mirrored >> 10))
-    }
-
-    /// Debug aid (SOTC_DUMP_IMAGES=<flip>): reads back every GPU-written color
-    /// image (first layer, base level), logs channel statistics and writes
-    /// a viewable PNG next to the run log.
+    /// Debug aid (SOTC_DUMP_IMAGES=<flip>, control `dump`): reads back every
+    /// GPU-written image (and with bases set, the uploaded textures there),
+    /// logs channel statistics and writes viewable PNGs next to the run log.
     pub fn dump_images(&mut self, flip: u64) {
         let Some(dir) = super::shader_dump::DIR.get().and_then(|d| d.parent()).map(|d| d.join(format!("images{flip:05}"))) else { return };
         let _ = std::fs::create_dir_all(&dir);
@@ -8151,7 +13742,7 @@ impl Renderer {
         // those guest bases (shadow copies of them included) -- uploaded
         // textures too, as the GPU holds them.
         let bases = DUMP_BASES.lock().get_or_insert_with(|| parse_hex_list(&std::env::var("SOTC_DUMP_BASES").unwrap_or_default())).clone();
-        let mut keys: Vec<ImageKey> = self
+        let mut keys: Vec<ImageKey> = img!(self)
             .images
             .iter()
             .filter(|(k, i)| {
@@ -8182,7 +13773,8 @@ impl Renderer {
     }
 
     /// `dump_image` of mip `level` (names and log lines get `_m<level>` /
-    /// "level <level>" beyond level 0).
+    /// "level <level>" beyond level 0); depth+stencil images: the stencil
+    /// plane too (`dump_stencil`).
     fn dump_image_level(&mut self, dir: &std::path::Path, k: ImageKey, layer: u32, level: u32, prefix: &str) {
         // Depth targets: the depth aspect as floats (D16 as 16-bit unorm).
         let (texel, aspect, view_fmt) = match k.format {
@@ -8190,15 +13782,19 @@ impl Renderer {
             vk::Format::D16_UNORM => (2, vk::ImageAspectFlags::DEPTH, vk::Format::R16_UNORM),
             f => match format_class(f) {
                 c @ (1 | 2 | 4 | 8 | 16) => (c, vk::ImageAspectFlags::COLOR, f),
-                _ => return,
+                // (Formats outside the compatibility classes.)
+                _ => match f {
+                    vk::Format::R16G16_SNORM | vk::Format::R16G16_SINT => (4, vk::ImageAspectFlags::COLOR, f),
+                    _ => return,
+                },
             },
         };
         let (w, h) = ((k.width >> level).max(1), (k.height >> level).max(1));
         let size = (w * h * texel) as u64;
         self.flush();
         self.begin();
-        global_barrier(self.cmd);
-        let Some(off) = self.ring.alloc(size) else { return };
+        full_barrier!(self);
+        let Some(off) = self.cx.ring.alloc(size) else { return };
         let region = vk::BufferImageCopy {
             buffer_offset: off,
             buffer_row_length: 0,
@@ -8207,9 +13803,9 @@ impl Renderer {
             image_offset: vk::Offset3D { x: 0, y: 0, z: if k.ty3d { layer as i32 } else { 0 } },
             image_extent: vk::Extent3D { width: w, height: h, depth: 1 },
         };
-        unsafe { ctx().device.cmd_copy_image_to_buffer(self.cmd, self.images[&k].image, vk::ImageLayout::GENERAL, self.ring.buffer, &[region]) };
+        unsafe { REC.cmd_copy_image_to_buffer(self.cx.cmd, img!(self).images[&k].image, vk::ImageLayout::GENERAL, self.cx.ring.buffer, &[region]) };
         self.flush();
-        let raw = unsafe { std::slice::from_raw_parts(self.ring.ptr.add(off as usize), size as usize) }.to_vec();
+        let raw = unsafe { std::slice::from_raw_parts(self.cx.ring.ptr.add(off as usize), size as usize) }.to_vec();
         let (rgba, stats) = to_viewable(view_fmt, &raw, w, h);
         let (lv, mv) = if level > 0 { (format!(" level {level}"), format!("_m{level}")) } else { (String::new(), String::new()) };
         crate::info!("dump {prefix}{:#x} {}x{} layer {}{lv} {:?}: {}", k.base, k.width, k.height, layer, k.format, stats);
@@ -8217,8 +13813,6 @@ impl Renderer {
         if let Some(px) = rgba {
             let _ = std::fs::write(dir.join(format!("{name}.png")), super::texdump::png(w, h, &px));
         }
-        // SOTC_DUMP_RAW=1 or the `dumpraw` control: the texels too
-        // (tightly packed rows).
         if dump_raw() {
             let _ = std::fs::write(dir.join(format!("{name}.bin")), &raw);
         }
@@ -8233,8 +13827,8 @@ impl Renderer {
         let size = (k.width * k.height) as u64;
         self.flush();
         self.begin();
-        global_barrier(self.cmd);
-        let Some(off) = self.ring.alloc(size) else { return };
+        full_barrier!(self);
+        let Some(off) = self.cx.ring.alloc(size) else { return };
         let region = vk::BufferImageCopy {
             buffer_offset: off,
             buffer_row_length: 0,
@@ -8243,9 +13837,9 @@ impl Renderer {
             image_offset: vk::Offset3D::default(),
             image_extent: vk::Extent3D { width: k.width, height: k.height, depth: 1 },
         };
-        unsafe { ctx().device.cmd_copy_image_to_buffer(self.cmd, self.images[&k].image, vk::ImageLayout::GENERAL, self.ring.buffer, &[region]) };
+        unsafe { REC.cmd_copy_image_to_buffer(self.cx.cmd, img!(self).images[&k].image, vk::ImageLayout::GENERAL, self.cx.ring.buffer, &[region]) };
         self.flush();
-        let raw = unsafe { std::slice::from_raw_parts(self.ring.ptr.add(off as usize), size as usize) }.to_vec();
+        let raw = unsafe { std::slice::from_raw_parts(self.cx.ring.ptr.add(off as usize), size as usize) }.to_vec();
         let mut hist = [0usize; 256];
         for &v in &raw {
             hist[v as usize] += 1;
@@ -8264,7 +13858,8 @@ impl Renderer {
 
     /// Frame trace with `SOTC_DUMP_AFTER=<ps addrs>`: dumps the color targets of
     /// draws using one of the listed pixel shaders right after the draw.
-    fn dump_after(&mut self, ps: u64, colors: &[Option<Attachment>], depth: Option<Attachment>) {
+    fn dump_after(&mut self, p: &Prepared, colors: &[Option<Attachment>], depth: Option<Attachment>) {
+        let ps = p.addr;
         let n = {
             let mut d = DUMP_AFTER.lock();
             let d = d.get_or_insert_with(|| {
@@ -8281,10 +13876,25 @@ impl Renderer {
         let Some(dir) = super::shader_dump::DIR.get().and_then(|d| d.parent()).map(|d| d.join("after")) else { return };
         let _ = std::fs::create_dir_all(&dir);
         self.end_rendering();
+        let mut done: Vec<ImageKey> = Vec::new();
         // (`dumpbases` / SOTC_DUMP_BASES: only those targets.)
         let bases = DUMP_BASES.lock().get_or_insert_with(|| parse_hex_list(&std::env::var("SOTC_DUMP_BASES").unwrap_or_default())).clone();
         for a in colors.iter().flatten().chain(depth.iter()).filter(|a| bases.is_empty() || bases.contains(&(a.key.base & 0x0FFF_FFFF_FFFF_FFFF))) {
             self.dump_image(&dir, a.key, 0, &format!("{n:03}_ps{ps:x}_"));
+            done.push(a.key);
+        }
+        // The GPU-written images at the bases the shader samples ("tex" in
+        // the names).
+        for r in &p.resources {
+            let ResolvedRes::Image(t) = r else { continue };
+            let im = img!(self);
+            let keys: Vec<ImageKey> = im.by_base.get(&t.base).map(|ks| ks.iter().copied().filter(|k| im.images[k].gpu_written).collect()).unwrap_or_default();
+            for k in keys {
+                if !done.contains(&k) {
+                    done.push(k);
+                    self.dump_image(&dir, k, 0, &format!("{n:03}_ps{ps:x}_tex_"));
+                }
+            }
         }
     }
 }
@@ -8362,6 +13972,14 @@ fn to_viewable(f: vk::Format, raw: &[u8], w: u32, h: u32) -> (Option<Vec<u8>>, S
             let g = |i: usize| half(u16::from_le_bytes([p[i], p[i + 1]]));
             [g(0), g(2), 0.0, 1.0]
         })),
+        F::R16G16_SNORM => chans.extend(raw.chunks_exact(4).map(|p| {
+            let g = |i: usize| (i16::from_le_bytes([p[i], p[i + 1]]) as f32 / 32767.0).max(-1.0);
+            [g(0), g(2), 0.0, 1.0]
+        })),
+        F::R16G16_UNORM => chans.extend(raw.chunks_exact(4).map(|p| {
+            let g = |i: usize| u16::from_le_bytes([p[i], p[i + 1]]) as f32 / 65535.0;
+            [g(0), g(2), 0.0, 1.0]
+        })),
         F::R16_SFLOAT => chans.extend(raw.chunks_exact(2).map(|p| {
             let v = half(u16::from_le_bytes([p[0], p[1]]));
             [v, v, v, 1.0]
@@ -8437,8 +14055,27 @@ fn guest_extent(base: u64, size: u64) -> u64 {
     if size <= 1 << 20 {
         return size;
     }
-    match crate::mem::MEM.lock().committed_span(base) {
-        Some((_, end)) => size.min(end - base),
+    // (The spans looked up lately, valid while the mappings are unchanged:
+    // the same large bindings recur every frame, and the memory map lock is
+    // shared with the title's allocations.)
+    thread_local! {
+        static SPANS: std::cell::Cell<(u64, [(u64, u64); 4], usize)> = const { std::cell::Cell::new((u64::MAX, [(0, 0); 4], 0)) };
+    }
+    let generation = crate::mem::MAP_GEN.load(std::sync::atomic::Ordering::Acquire);
+    let (g, mut spans, next) = SPANS.get();
+    if g == generation {
+        if let Some(&(_, end)) = spans.iter().find(|&&(s, e)| s <= base && base < e) {
+            return size.min(end - base);
+        }
+    } else {
+        spans = [(0, 0); 4];
+    }
+    match crate::mem::map_read().committed_span(base) {
+        Some((start, end)) => {
+            spans[next] = (start, end);
+            SPANS.set((generation, spans, (next + 1) % spans.len()));
+            size.min(end - base)
+        }
         None => size,
     }
 }
@@ -8501,161 +14138,345 @@ pub static QUEUE_LOCK_HOLD_NS: [std::sync::atomic::AtomicU64; 64] = [const { std
 pub static QUEUE_WAIT_REG_NS: [std::sync::atomic::AtomicU64; 64] = [const { std::sync::atomic::AtomicU64::new(0) }; 64];
 
 /// The renderer lock taken for queue `q`, timed (see `QUEUE_LOCK_WAIT_NS`).
+/// The graphics CP is waiting for the renderer lock (`tune lock_fair 3`).
+static GFX_LOCK_WAITING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 struct TimedRenderer {
-    g: parking_lot::MutexGuard<'static, Option<Renderer>>,
+    /// The graphics renderer's guard (W4a: compute CPs take it too; `cs_inst
+    /// 2`: only the graphics CP).
+    g: Option<std::mem::ManuallyDrop<RGuard>>,
+    /// The compute queues' renderer (`cs_inst`), taken after the graphics
+    /// renderer's lock for queues other than 0.
+    c: Option<std::mem::ManuallyDrop<RGuard>>,
     q: usize,
-    since: std::time::Instant,
+    /// When the lock was taken (SOTC_PERF).
+    since: Option<std::time::Instant>,
 }
 
 impl TimedRenderer {
     fn lock(q: usize) -> TimedRenderer {
-        let t0 = std::time::Instant::now();
-        let g = RENDERER.lock();
-        let since = std::time::Instant::now();
-        QUEUE_LOCK_WAIT_NS[q & 63].fetch_add((since - t0).as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
-        TimedRenderer { g, q, since }
+        Self::lock_as(q, queue_inst(q))
+    }
+
+    /// (`cs_inst 2`) A compute queue's dispatch with the renderer that can
+    /// record it: the graphics one when it binds images.
+    fn lock_dispatch(q: usize, pre: Option<&Result<Prepared, String>>) -> TimedRenderer {
+        let mut inst = queue_inst(q);
+        if inst == 1 && cs_separate() {
+            let images = match pre {
+                Some(Ok(p)) => p.translated.out.bindings.iter().any(|b| matches!(b.kind, BindingKind::Image(_) | BindingKind::StorageImage(_))),
+                _ => true,
+            };
+            if images {
+                inst = 0;
+                if perf_on() {
+                    CS_IMAGE_DISPATCHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
+        }
+        Self::lock_as(q, inst)
+    }
+
+    fn lock_as(q: usize, inst: usize) -> TimedRenderer {
+        let t0 = perf_on().then(std::time::Instant::now);
+        // (`tune lock_fair 3`: the graphics CP, the frame's critical path,
+        // goes first while it waits.)
+        if q == 0 {
+            GFX_LOCK_WAITING.store(true, std::sync::atomic::Ordering::Relaxed);
+        } else if crate::tune::get(crate::tune::LOCK_FAIR) == 3 || (crate::tune::get(crate::tune::YIELD_QUEUES) as u64 >> (q & 63)) & 1 != 0 {
+            while GFX_LOCK_WAITING.load(std::sync::atomic::Ordering::Relaxed) {
+                std::thread::yield_now();
+            }
+        }
+        let separate = cs_separate();
+        if q != 0 && cs_inst() && QUEUE_INST[q & 63].swap(inst as u8, std::sync::atomic::Ordering::Relaxed) as usize != inst {
+            // (The queue's earlier commands are in the other renderer's open
+            // batch: submitted before it records with this one; no lock held
+            // here.)
+            if inst == 0 {
+                let _g = (!separate).then(|| RENDERER.lock());
+                if let Some(c) = RENDERER_CS.lock().as_mut().filter(|c| c.open_work()) {
+                    c.submit_batch(Vec::new());
+                }
+            } else if let Some(r) = RENDERER.lock().as_mut().filter(|r| r.open_work()) {
+                r.submit_batch(Vec::new());
+            }
+        }
+        let mut g = (inst == 0 || !separate).then(|| RENDERER.lock());
+        if q == 0 {
+            GFX_LOCK_WAITING.store(false, std::sync::atomic::Ordering::Relaxed);
+        }
+        let c = (inst == 1).then(|| std::mem::ManuallyDrop::new(RENDERER_CS.lock()));
+        if c.is_none() {
+            if let Some(r) = g.as_mut().and_then(|g| g.as_mut()) {
+                r.enter_ctx(q);
+            }
+        }
+        IN_CMD[inst].store(true, std::sync::atomic::Ordering::Release);
+        let since = t0.map(|t0| {
+            let now = std::time::Instant::now();
+            QUEUE_LOCK_WAIT_NS[q & 63].fetch_add((now - t0).as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+            now
+        });
+        TimedRenderer { g: g.map(std::mem::ManuallyDrop::new), c, q, since }
     }
 }
 
 impl Drop for TimedRenderer {
     fn drop(&mut self) {
-        QUEUE_LOCK_HOLD_NS[self.q & 63].fetch_add(self.since.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+        if let Some(since) = self.since {
+            QUEUE_LOCK_HOLD_NS[self.q & 63].fetch_add(since.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+        }
+        // (`cs_inst 2`: the other renderer asked for this one's open batch.)
+        let inst = if self.c.is_some() { 1 } else { 0 };
+        IN_CMD[inst].store(false, std::sync::atomic::Ordering::Release);
+        if SUBMIT_REQ[inst].load(std::sync::atomic::Ordering::Relaxed) && SUBMIT_REQ[inst].swap(false, std::sync::atomic::Ordering::AcqRel) {
+            if let Some(r) = self.as_mut().filter(|r| r.open_work()) {
+                r.submit_batch(Vec::new());
+            }
+        }
+        if let Some(c) = self.c.as_mut() {
+            // SAFETY: `c` is not used after this.
+            drop(unsafe { std::mem::ManuallyDrop::take(c) });
+        }
+        let Some(g) = self.g.as_mut() else { return };
+        // SAFETY: `g` is not used after this.
+        let mut g = unsafe { std::mem::ManuallyDrop::take(g) };
+        // (Other users of the lock find the graphics queue's context in use.)
+        if let Some(r) = g.as_mut() {
+            r.select_ctx(false);
+        }
+        // (`tune lock_fair`: 1, the graphics CP lets a waiting compute CP in;
+        // 2-3, the compute CPs let a waiting graphics CP in.)
+        let fair = crate::tune::get(crate::tune::LOCK_FAIR);
+        if (self.q == 0 && fair == 1) || (self.q != 0 && fair >= 2) {
+            g.unlock_fair();
+        } else {
+            drop(g);
+        }
     }
 }
 
 impl std::ops::Deref for TimedRenderer {
     type Target = Option<Renderer>;
     fn deref(&self) -> &Option<Renderer> {
-        &self.g
+        match (&self.c, &self.g) {
+            (Some(c), _) => c,
+            (None, Some(g)) => g,
+            (None, None) => unreachable!(),
+        }
     }
 }
 
 impl std::ops::DerefMut for TimedRenderer {
     fn deref_mut(&mut self) -> &mut Option<Renderer> {
-        &mut self.g
+        match (&mut self.c, &mut self.g) {
+            (Some(c), _) => c,
+            (None, Some(g)) => g,
+            (None, None) => unreachable!(),
+        }
     }
 }
 
-/// Pipelines one command may build without the renderer lock before it is
-/// skipped (each build is followed by recording the command again).
-const UNLOCKED_BUILDS: usize = 3;
+/// Prefetches the first 16 KiB of each small read-only buffer of a prepared
+/// stage into this core's caches (`tune prefetch`): the upload copies made
+/// under the renderer lock then find the lines the title's threads wrote on
+/// other cores. (Prefetches never fault.)
+fn prefetch_reads(p: &Prepared) {
+    for &i in p.read_buffers.iter() {
+        if p.written_buffers.contains(&i) {
+            continue;
+        }
+        let Some(ResolvedRes::Buffer(v)) = p.resources.get(i) else { continue };
+        let size = v.size();
+        if size == 0 || size >= VCACHE_MIN {
+            continue;
+        }
+        let (lo, hi) = (v.base & !63, (v.base + size.min(16 << 10) + 63) & !63);
+        let mut a = lo;
+        while a < hi {
+            unsafe { core::arch::x86_64::_mm_prefetch(a as *const i8, core::arch::x86_64::_MM_HINT_T0) };
+            a += 64;
+        }
+    }
+}
 
 impl Hooks for VkHooks {
     fn draw(&mut self, cp: &CommandProcessor, kind: &'static str, count: u32, index_addr: u64) {
-        for _ in 0..=UNLOCKED_BUILDS {
-            let mut g = TimedRenderer::lock(cp.queue);
-            let Some(r) = g.as_mut() else { return self.fallback.draw(cp, kind, count, index_addr) };
-            let res = r.draw_inner(cp, kind, count, index_addr);
-            if let Some(b) = r.pending_build.take() {
-                drop(g);
-                if build_unlocked(cp.queue, b) {
-                    continue;
-                }
-                break;
-            }
-            if let Err(e) = res {
-                r.skipped += 1;
-                r.report(format!("draw skipped: {e}"));
-            }
-            r.maybe_submit();
+        if matches!(crate::tune::get(crate::tune::SKIP_CMDS), 1 | 2) {
             return;
         }
-        if let Some(r) = TimedRenderer::lock(cp.queue).as_mut() {
-            r.skipped += 1;
-            r.report("draw skipped: its pipeline could not be built".to_string());
+        // Shader preparation reads registers and guest memory only: before
+        // the lock (its reads are checked under it). Not for patches.
+        let prim = cp.regs.uconfig[(0xC242 - 0xC000) as usize];
+        if perf_on() && cp.queue == 0 {
+            use std::sync::atomic::Ordering::Relaxed;
+            let pgm = |lo: u32| (cp.regs.sh(lo) as u64) | ((cp.regs.sh(lo + 1) as u64) << 32);
+            let now = (cp.regs.ctx_gen, pgm(0x2C48), pgm(0x2C08), prim);
+            let last = LAST_STATE.replace(now);
+            STATE_REUSE[0].fetch_add(1, Relaxed);
+            STATE_REUSE[1].fetch_add((now.0 == last.0) as u64, Relaxed);
+            STATE_REUSE[2].fetch_add((now == last) as u64, Relaxed);
         }
+        let tp = tsc();
+        let ahead = (crate::tune::get(crate::tune::PREP_AHEAD) != 0 && cp.queue == 0 && prim != 9).then(|| super::prepahead::take_draw(&cp.regs)).flatten();
+        let tp = if crate::tune::get(crate::tune::PREP_AHEAD) != 0 { bpart(17, tp) } else { tp };
+        let own = ahead.is_none();
+        let pre = ahead.or_else(|| (crate::tune::get(crate::tune::PREPARE_UNLOCKED) != 0 && prim != 9).then(|| {
+            let regs = &cp.regs;
+            let ps_addr = ((regs.sh(0x2C08) as u64) | ((regs.sh(0x2C09) as u64) << 32)) << 8;
+            let vs = shaders::prepare_tess(&StageRegs { stage: Stage::Vertex, regs }, Default::default());
+            let ps = (ps_addr != 0).then(|| shaders::prepare(&StageRegs { stage: Stage::Fragment, regs }));
+            if crate::tune::get(crate::tune::PREFETCH) != 0 {
+                for p in [vs.as_ref().ok(), ps.as_ref().and_then(|p| p.as_ref().ok())].into_iter().flatten() {
+                    prefetch_reads(p);
+                }
+            }
+            (vs, ps)
+        }));
+        if own {
+            bpart(18, tp);
+        }
+        let mut g = TimedRenderer::lock(cp.queue);
+        let Some(r) = g.as_mut() else { return self.fallback.draw(cp, kind, count, index_addr) };
+        r.cx.pre_draw = pre;
+        if let Err(e) = r.draw_inner(cp, kind, count, index_addr) {
+            r.skipped += 1;
+            r.report(format!("draw skipped: {e}"));
+        }
+        r.maybe_submit();
     }
     fn dispatch(&mut self, cp: &CommandProcessor, x: u32, y: u32, z: u32) {
-        for _ in 0..=UNLOCKED_BUILDS {
-            let mut g = TimedRenderer::lock(cp.queue);
-            let Some(r) = g.as_mut() else { return self.fallback.dispatch(cp, x, y, z) };
-            let res = r.dispatch_inner(cp, x, y, z, None);
-            if let Some(b) = r.pending_build.take() {
-                drop(g);
-                if build_unlocked(cp.queue, b) {
-                    continue;
-                }
-                break;
-            }
-            if let Err(e) = res {
-                r.skipped += 1;
-                r.report(format!("dispatch skipped: {e}"));
-            }
-            r.maybe_submit();
+        let skip = crate::tune::get(crate::tune::SKIP_CMDS);
+        if matches!(skip, 1 | 3) || (skip == 6 && (17..=19).contains(&cp.queue)) {
             return;
         }
-        if let Some(r) = TimedRenderer::lock(cp.queue).as_mut() {
-            r.skipped += 1;
-            r.report("dispatch skipped: its pipeline could not be built".to_string());
+        let ahead = (crate::tune::get(crate::tune::PREP_AHEAD) != 0 && cp.queue == 0).then(|| super::prepahead::take_dispatch(&cp.regs)).flatten();
+        let tp = tsc();
+        let own = ahead.is_none();
+        let pre = ahead.or_else(|| (crate::tune::get(crate::tune::PREPARE_UNLOCKED) != 0).then(|| shaders::prepare(&StageRegs { stage: Stage::Compute, regs: &cp.regs })));
+        if own && cp.queue != 0 {
+            bpart(27, tp);
         }
+        if let Some(Ok(p)) = pre.as_ref().filter(|_| crate::tune::get(crate::tune::PREFETCH) != 0) {
+            prefetch_reads(p);
+        }
+        let mut g = TimedRenderer::lock_dispatch(cp.queue, pre.as_ref());
+        let Some(r) = g.as_mut() else { return self.fallback.dispatch(cp, x, y, z) };
+        r.cx.pre_cs = pre;
+        if let Err(e) = r.dispatch_inner(cp, x, y, z, None) {
+            r.skipped += 1;
+            r.report(format!("dispatch skipped: {e}"));
+        }
+        r.maybe_submit();
     }
     fn dispatch_indirect(&mut self, cp: &CommandProcessor, addr: u64) -> bool {
-        if crate::tune::get(crate::tune::GPU_INDIRECT) == 0 {
+        let skip = crate::tune::get(crate::tune::SKIP_CMDS);
+        if crate::tune::get(crate::tune::GPU_INDIRECT) == 0 || matches!(skip, 1..=3) {
             return false;
         }
-        for _ in 0..=UNLOCKED_BUILDS {
-            let mut g = TimedRenderer::lock(cp.queue);
-            let Some(r) = g.as_mut() else { return false };
-            let res = r.dispatch_inner(cp, 0, 0, 0, Some(addr));
-            if let Some(b) = r.pending_build.take() {
-                drop(g);
-                if build_unlocked(cp.queue, b) {
-                    continue;
-                }
-                // (The command processor waits for the arguments and
-                // dispatches directly instead.)
-                return false;
-            }
-            let done = match res {
-                Ok(done) => done,
-                Err(e) => {
-                    r.report(format!("indirect dispatch with GPU-read arguments failed (dispatched after waiting for them instead): {e}"));
-                    false
-                }
-            };
-            if done {
-                r.maybe_submit();
-            }
-            return done;
+        if skip == 6 && (17..=19).contains(&cp.queue) {
+            return true;
         }
-        false
+        // (`cs_inst 2`: prepared here to choose the renderer, as `dispatch`.)
+        let pre = (cs_separate() && cp.queue != 0).then(|| shaders::prepare(&StageRegs { stage: Stage::Compute, regs: &cp.regs }));
+        let mut g = TimedRenderer::lock_dispatch(cp.queue, pre.as_ref());
+        let Some(r) = g.as_mut() else { return false };
+        if pre.is_some() {
+            r.cx.pre_cs = pre;
+        }
+        let done = match r.dispatch_inner(cp, 0, 0, 0, Some(addr)) {
+            Ok(done) => done,
+            Err(e) => {
+                r.report(format!("indirect dispatch with GPU-read arguments failed (dispatched after waiting for them instead): {e}"));
+                false
+            }
+        };
+        if done {
+            r.maybe_submit();
+        }
+        done
+    }
+    fn draw_indirect_gpu(&mut self, cp: &CommandProcessor, addr: u64, indexed: bool, vtx_loc: u32, inst_loc: u32) -> bool {
+        if matches!(crate::tune::get(crate::tune::SKIP_CMDS), 1..=3) {
+            return false;
+        }
+        let mut g = TimedRenderer::lock(cp.queue);
+        let Some(r) = g.as_mut() else { return false };
+        let done = match r.draw_indirect_gpu(cp, addr, indexed, vtx_loc, inst_loc) {
+            Ok(done) => done,
+            Err(e) => {
+                // (Recorded up to the failure, as other draws that fail.)
+                r.skipped += 1;
+                r.report(format!("indirect draw with GPU-read arguments skipped: {e}"));
+                true
+            }
+        };
+        if done {
+            r.maybe_submit();
+        }
+        done
     }
     fn gds(&mut self, cp: &CommandProcessor, op: super::cp::GdsOp) {
-        let mut g = RENDERER.lock();
+        let mut g = TimedRenderer::lock(cp.queue);
         let Some(r) = g.as_mut() else { return self.fallback.gds(cp, op) };
         if let Err(e) = r.gds_op(op) {
             r.report(format!("GDS transfer skipped: {e}"));
         }
     }
-    fn flush(&mut self, _cp: &CommandProcessor) {
-        if let Some(r) = RENDERER.lock().as_mut() {
+    fn flush(&mut self, cp: &CommandProcessor) {
+        if let Some(r) = TimedRenderer::lock(cp.queue).as_mut() {
             r.flush_for(0);
             // The caller is about to access guest memory directly (DMA etc.).
             r.new_epoch(EpochKind::Both);
         }
     }
     fn sync_range(&mut self, cp: &CommandProcessor, addr: u64, len: u64) {
-        if let Some(r) = TimedRenderer::lock(cp.queue).as_mut() {
-            if r.pending_write_overlaps(addr, len) {
-                r.flushes[1] += 1;
-                r.submit_batch(Vec::new());
+        // (Without overlap in the view, nothing of this batch is in the way.)
+        if !cp_view_on() || cp_view(queue_inst(cp.queue)).lock().pending.overlaps(addr, addr + len.max(1)) {
+            if let Some(r) = TimedRenderer::lock(cp.queue).as_mut() {
+                if r.pending_write_overlaps(addr, len) {
+                    r.flushes[1] += 1;
+                    r.submit_batch(Vec::new());
+                }
             }
         }
         wait_overlapping(addr, len);
     }
-    fn dma_on_gpu(&mut self, _cp: &CommandProcessor, src: u64, dst: u64, bytes: u64) -> bool {
-        RENDERER.lock().as_mut().is_some_and(|r| r.dma_on_gpu(src, dst, bytes))
+    fn dma_on_gpu(&mut self, cp: &CommandProcessor, src: u64, dst: u64, bytes: u64) -> bool {
+        TimedRenderer::lock(cp.queue).as_mut().is_some_and(|r| r.dma_on_gpu(src, dst, bytes))
     }
-    fn gds_load_on_gpu(&mut self, _cp: &CommandProcessor, offset: u32, src: u64, bytes: u32) -> bool {
-        RENDERER.lock().as_mut().is_some_and(|r| r.gds_load_on_gpu(offset, src, bytes))
+    fn gds_load_on_gpu(&mut self, cp: &CommandProcessor, offset: u32, src: u64, bytes: u32) -> bool {
+        TimedRenderer::lock(cp.queue).as_mut().is_some_and(|r| r.gds_load_on_gpu(offset, src, bytes))
     }
-    fn sync_write(&mut self, _cp: &CommandProcessor, addr: u64, len: u64) {
+    fn sync_write(&mut self, cp: &CommandProcessor, addr: u64, len: u64) {
+        wb_log("CP write", addr, len, cp.queue as u64);
+        // (Queued ring copies of this memory read it first.)
+        super::copier::wait_overlapping(addr, len);
         let end = addr + len.max(1);
-        if let Some(r) = RENDERER.lock().as_mut() {
-            r.vcache_invalidate(addr, len);
-            if r.zc_reads.overlaps(addr, end) {
-                r.flushes[1] += 1;
-                r.submit_batch(Vec::new());
+        let own = queue_inst(cp.queue);
+        let read = if cp_view_on() {
+            // (Every instance's caches; reads in place of the CP's own.)
+            for inst in 0..1 + cs_inst() as usize {
+                cp_view(inst).lock().cp_writes.push((addr, len));
+                CP_WRITES_QUEUED[inst].store(true, std::sync::atomic::Ordering::Release);
+            }
+            cp_view(own).lock().reads.overlaps(addr, end)
+        } else {
+            for q in [0, cp.queue] {
+                if let Some(r) = TimedRenderer::lock(q).as_mut() {
+                    r.vcache_invalidate_src(addr, len, 2);
+                    r.forget_uploads(addr, len);
+                }
+            }
+            true
+        };
+        if read {
+            if let Some(r) = TimedRenderer::lock(cp.queue).as_mut() {
+                if r.zc_reads_overlap(addr, end) {
+                    r.flushes[1] += 1;
+                    r.submit_batch(Vec::new());
+                }
             }
         }
         let seq = COMPLETIONS.lock().iter().filter(|c| c.zc_reads.overlaps(addr, end)).map(|c| c.seq).max();
@@ -8670,10 +14491,20 @@ impl Hooks for VkHooks {
     fn occlusion_dump(&mut self, _cp: &CommandProcessor, begin: bool) -> Option<Vec<u32>> {
         RENDERER.lock().as_mut().map(|r| r.occlusion_dump(begin))
     }
-    fn order_barrier(&mut self, _cp: &CommandProcessor) {
-        if let Some(r) = RENDERER.lock().as_mut() {
+    fn order_barrier(&mut self, cp: &CommandProcessor) {
+        if let Some(r) = TimedRenderer::lock(cp.queue).as_mut() {
             r.order_barrier();
         }
+    }
+    fn label_only(&mut self, cp: &CommandProcessor, addr: u64, len: u64) -> bool {
+        let end = addr + len.max(1);
+        let g = TimedRenderer::lock(cp.queue);
+        let Some(r) = g.as_ref() else { return false };
+        if r.pending_write_overlaps(addr, len) || r.zc_reads_overlap(addr, end) {
+            return false;
+        }
+        drop(g);
+        !COMPLETIONS.lock().iter().any(|c| c.writebacks.iter().any(|&(w, _, n)| w < end && addr < w + n) || c.zc_writes.iter().any(|&(w, n)| w < end && addr < w + n) || c.zc_reads.overlaps(addr, end))
     }
     fn commit(&mut self, cp: &CommandProcessor, actions: Vec<super::cp::EopAction>) {
         let mut g = TimedRenderer::lock(cp.queue);
@@ -8697,13 +14528,55 @@ pub static TRACE_REQUEST: std::sync::atomic::AtomicU64 = std::sync::atomic::Atom
 /// are skipped.
 pub static DUMP_AFTER: Mutex<Option<(Vec<u64>, u32, u32)>> = Mutex::new(None);
 pub static SKIP_PS: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+/// Debug: dispatches of these compute shaders are skipped (control `skipcs`).
+pub static SKIP_CS: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+/// Either skip list was set (a lock per command otherwise).
+pub static SKIP_ANY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Depth targets sampled through a smaller T#: cropped copies made, direct
+/// views for texel loads (`depth_shadow_view`).
+pub static DEPTH_VIEWS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+/// Color targets sampled through a smaller T# (`shadow_view`): shadow copies
+/// made, lookups read only by texel loads, of them served by the target.
+pub static SHADOW_VIEWS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+/// Debug: image dumps also write the raw texels (control `dumpraw 1`).
+pub static DUMP_RAW: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Debug: shaders whose buffers traces show whole (`SOTC_TRACE_FULL`, control
+/// `tracefull`); None until first read.
+pub static TRACE_FULL_ADDRS: Mutex<Option<Vec<u64>>> = Mutex::new(None);
+
+/// "0x1a2b,3c4d" -> addresses.
+/// Diagnostic (`SOTC_WB_LOG_RANGE=<lo>-<hi>`, hex): GPU writes recorded in,
+/// write-backs landing in, lazy write-back events and CP writes in guest
+/// [lo, hi) are logged (the first 4,000).
+pub fn wb_log(what: &str, addr: u64, size: u64, seq: u64) {
+    static RANGE: std::sync::OnceLock<Option<(u64, u64)>> = std::sync::OnceLock::new();
+    let r = *RANGE.get_or_init(|| {
+        let v = std::env::var("SOTC_WB_LOG_RANGE").ok()?;
+        let (a, b) = v.split_once('-')?;
+        let p = |x: &str| u64::from_str_radix(x.trim().trim_start_matches("0x"), 16).ok();
+        Some((p(a)?, p(b)?))
+    });
+    let Some((lo, hi)) = r else { return };
+    if addr < hi && lo < addr.saturating_add(size.max(1)) {
+        static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        if N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 4000 {
+            crate::info!("wblog: {what} {addr:#x}+{size:#x} batch {seq}");
+        }
+    }
+}
+
+/// Debugging (control command `nostencil`): pixel shaders whose draws run
+/// without their stencil test (to see what a stencil-masked pass would do).
+pub static NOSTENCIL_PS: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+
 /// Debugging (`SOTC_DUMP_BASES`, control command `dumpbases`): the guest
 /// bases `dump_images` limits itself to (None: not read yet; empty: all
 /// GPU-written images).
 pub static DUMP_BASES: Mutex<Option<Vec<u64>>> = Mutex::new(None);
-/// Debugging (control command `aliaslog <n>`): log the next n alias copies
-/// and texture lookups of images at the `dumpbases` bases (all bases when
-/// none are set) outside traced frames too.
+
+/// Debugging (control command `aliaslog <n>`): the next n alias copies and
+/// texture lookups at the `DUMP_BASES` bases (any base without) are logged
+/// in normal frames too.
 pub static ALIAS_LOG: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// `ALIAS_LOG`: whether to log an event at `base` (counts it).
@@ -8714,49 +14587,13 @@ fn alias_log(base: u64) -> bool {
     let listed = DUMP_BASES.lock().as_ref().is_none_or(|b| b.is_empty() || b.contains(&(base & 0x0FFF_FFFF_FFFF_FFFF)));
     listed && ALIAS_LOG.fetch_update(std::sync::atomic::Ordering::Relaxed, std::sync::atomic::Ordering::Relaxed, |v| v.checked_sub(1)).is_ok()
 }
-/// Debugging (control command `skipcs`): compute shaders whose dispatches
-/// are skipped.
-pub static SKIP_CS: Mutex<Vec<u64>> = Mutex::new(Vec::new());
 
-/// Pipelines created (graphics and compute) and the time spent creating
-/// them since the last SOTC_PERF report, and the slowest (ns, which).
-pub static PIPELINES_MADE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-pub static PIPELINE_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-pub static PIPELINE_SLOWEST: Mutex<Option<(u64, String)>> = Mutex::new(None);
-
-/// Accounts a pipeline creation that started at `t0`.
-fn note_pipeline(t0: std::time::Instant, what: impl FnOnce() -> String) {
-    let ns = t0.elapsed().as_nanos() as u64;
-    PIPELINES_MADE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    PIPELINE_NS.fetch_add(ns, std::sync::atomic::Ordering::Relaxed);
-    // SOTC_PIPELINE_LOG=1: every creation, its time and `tune structured`
-    // (compile-time comparisons, with SOTC_SPIRV_SALT for cold caches).
-    static LOG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let log = *LOG.get_or_init(|| std::env::var("SOTC_PIPELINE_LOG").is_ok_and(|v| v != "0"));
-    let mut g = PIPELINE_SLOWEST.lock();
-    if log || g.as_ref().is_none_or(|s| ns > s.0) {
-        let w = what();
-        if log {
-            crate::info!("pipeline created in {:.1} ms: {w} (structured {})", ns as f64 / 1e6, crate::tune::get(crate::tune::STRUCTURED));
-        }
-        if g.as_ref().is_none_or(|s| ns > s.0) {
-            *g = Some((ns, w));
-        }
-    }
-}
-/// Debugging (control command `nostencil`): pixel shaders whose draws run
-/// without their stencil test (to see what a stencil-masked pass would do).
-pub static NOSTENCIL_PS: Mutex<Vec<u64>> = Mutex::new(Vec::new());
-
-/// Debugging (control command `dumpraw 1`, or SOTC_DUMP_RAW=1): image dumps
-/// also write their raw texels (`.bin`, tightly packed rows).
-pub static DUMP_RAW: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
+/// SOTC_DUMP_RAW=1 or the `dumpraw` control: image dumps also write the raw
+/// texels (`.bin`, tightly packed rows).
 fn dump_raw() -> bool {
     DUMP_RAW.load(std::sync::atomic::Ordering::Relaxed) || std::env::var_os("SOTC_DUMP_RAW").is_some()
 }
 
-/// "0x1a2b,3c4d" -> addresses.
 pub fn parse_hex_list(v: &str) -> Vec<u64> {
     v.split(',').filter_map(|s| u64::from_str_radix(s.trim().trim_start_matches("0x"), 16).ok()).collect()
 }
@@ -8814,11 +14651,10 @@ fn stage_res_summary(p: &Prepared) -> Vec<String> {
         Stage::Compute => "cs",
     };
     let ud: Vec<String> = p.sgpr_data.iter().take(16).map(|w| format!("{w:x}")).collect();
-    // SOTC_TRACE_FULL=<shader addrs>: whole buffers (up to 256 dwords) of
-    // these shaders' resources in traces.
-    static FULL: std::sync::OnceLock<Vec<u64>> = std::sync::OnceLock::new();
-    let full = FULL.get_or_init(|| std::env::var("SOTC_TRACE_FULL").map(|v| v.split(',').filter_map(|s| u64::from_str_radix(s.trim().trim_start_matches("0x"), 16).ok()).collect()).unwrap_or_default());
-    TRACE_FULL.with(|f| f.set(full.contains(&p.addr)));
+    // SOTC_TRACE_FULL=<shader addrs> (or control `tracefull`): whole buffers
+    // (up to 256 dwords) of these shaders' resources in traces.
+    let full = TRACE_FULL_ADDRS.lock().get_or_insert_with(|| std::env::var("SOTC_TRACE_FULL").map(|v| parse_hex_list(&v)).unwrap_or_default()).contains(&p.addr);
+    TRACE_FULL.with(|f| f.set(full));
     let reads: Vec<String> = p.mem_reads.iter().map(|a| format!("{a:x}")).collect();
     // The scalar-load results after the user data (up to 96 dwords; the
     // loads in analysis order), as the shader receives them.
@@ -8847,13 +14683,13 @@ fn res_summary(r: &ResolvedRes) -> String {
             let mut head = vec![0u8; n * 4];
             resources::copy_from_guest(&mut head, v.base);
             let w: Vec<String> = head.chunks(4).map(|c| format!("{:08x}", u32::from_le_bytes([c[0], c[1], c[2], c[3]]))).collect();
-            // SOTC_TRACE_BUFDUMP=<MiB> (1 for "=1"): save buffers up to that
-            // size to <run>/trace_bufs/ (contents when the command is
-            // recorded; traced commands run one at a time, so earlier GPU
-            // writes have landed).
+            // SOTC_TRACE_BUFDUMP=<MiB>: save buffers up to that size (1: 1 MiB)
+            // to <run>/trace_bufs/ (contents when the command is recorded;
+            // traced commands run one at a time, so earlier GPU writes have
+            // landed).
             static DUMP: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-            let mut file = String::new();
             let max = *DUMP.get_or_init(|| std::env::var("SOTC_TRACE_BUFDUMP").ok().map(|s| s.trim().parse::<u64>().unwrap_or(1).max(1) << 20).unwrap_or(0));
+            let mut file = String::new();
             if max != 0 && v.size() <= max {
                 static SEQ: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
                 if let Some(dir) = super::shader_dump::DIR.get().and_then(|d| d.parent()).map(|d| d.join("trace_bufs")) {
@@ -8881,15 +14717,20 @@ fn res_summary(r: &ResolvedRes) -> String {
             let sel: String = (0..4).map(|c| ['0', '1', '?', '?', 'r', 'g', 'b', 'a'][((t.dst_sel >> (c * 3)) & 7) as usize]).collect();
             format!("T#{:#x} {}x{}x{} f{}/{} t{} ty{} arr{}..{} d{} lv{}..{} sel {}", t.base, t.width, t.height, t.layers(), t.dfmt, t.nfmt, t.tiling_index, t.ty, t.base_array, t.last_array, t.depth, t.base_level, t.last_level, sel)
         }
-        ResolvedRes::Sampler(s) => format!("S#{:08x}/{:08x}/{:08x}/{:08x}", s.0[0], s.0[1], s.0[2], s.0[3]),
+        ResolvedRes::Sampler(s) => format!("S#[{:08x} {:08x} {:08x} {:08x}] cmp {}", s.0[0], s.0[1], s.0[2], s.0[3], s.compare_func()),
     }
 }
 
 /// `draw_inner` phases timed in `Renderer::dprof`.
 pub const DRAW_PHASES: [&str; 8] = ["setup", "shaders", "targets", "pipeline", "guest reads", "descriptors", "pass", "record"];
+/// `dispatch_inner` phases timed in `Renderer::cprof`.
+pub const DISPATCH_PHASES: [&str; 7] = ["setup", "pipeline", "guest reads", "descriptors", "forwards", "hazards", "record"];
 /// Parts of the descriptor phase timed in `Renderer::dsub` (all commands).
 pub const DESC_PARTS: [&str; 6] = ["alloc", "sgpr data", "buffers", "images", "samplers+other", "update"];
+/// Buffer binding paths timed in `Renderer::bsub` (`write_descriptors`).
+pub const BUFFER_PATHS: [&str; 11] = ["other", "in place read", "in place written", "mirror read", "mirror written", "reused copy", "read-only copy", "written round trip", "written copy", "device copy", "written copy chained"];
 
+/// (Buffer upload and shader prep: timed with SOTC_PERF only, `perf_on`.)
 pub const PROF_NAMES: [&str; 7] = ["submit+wait", "writeback", "buffer upload", "texture hash", "texture read", "shader prep", "slot wait"];
 
 pub const FLUSH_REASONS: [&str; 6] = ["eop/dma", "writeback sync", "ring full", "descriptors", "flip", "fwd copies"];
@@ -8897,25 +14738,6 @@ pub const FLUSH_REASONS: [&str; 6] = ["eop/dma", "writeback sync", "ring full", 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn ranges_merge_and_contain() {
-        let list = |r: &Ranges| r.0.iter().map(|(&a, &b)| (a, b)).collect::<Vec<_>>();
-        let mut r = Ranges::default();
-        r.insert(10, 20);
-        r.insert(30, 40);
-        r.insert(12, 18);
-        assert_eq!(list(&r), [(10, 20), (30, 40)]);
-        r.insert(20, 30);
-        assert_eq!(list(&r), [(10, 40)]);
-        r.insert(60, 70);
-        r.insert(55, 65);
-        r.insert(5, 50);
-        assert_eq!(list(&r), [(5, 50), (55, 70)]);
-        r.insert(45, 58);
-        assert_eq!(list(&r), [(5, 70)]);
-        assert!(r.overlaps(69, 80) && !r.overlaps(70, 80) && !r.overlaps(0, 5));
-    }
 
     #[test]
     fn newest_pieces_match_copies_in_order() {
@@ -8953,6 +14775,43 @@ mod tests {
             assert!(spans.windows(2).all(|w| w[0].1 <= w[1].0), "overlapping pieces {pieces:?}");
             assert!(pieces.windows(2).all(|w| w[0].0 <= w[1].0), "not grouped by buffer");
         }
+    }
+
+    /// Pending-write page intervals: newest batch per page, replacement of
+    /// overlaps, merging of neighbours of one batch.
+    #[test]
+    fn page_seqs_track_the_newest_batch() {
+        let mut p = PageSeqs::default();
+        p.insert(10, 20, 1);
+        p.insert(20, 30, 1);
+        assert_eq!(p.len(), 1);
+        p.insert(15, 25, 2);
+        assert_eq!((p.get(9), p.get(10), p.get(14), p.get(15), p.get(24), p.get(25), p.get(29), p.get(30)), (None, Some(1), Some(1), Some(2), Some(2), Some(1), Some(1), None));
+        p.insert(0, 40, 3);
+        assert_eq!(p.len(), 1);
+        assert_eq!((p.get(0), p.get(39), p.get(40)), (Some(3), Some(3), None));
+        p.insert(50, 51, 4);
+        p.retain_after(3);
+        assert_eq!((p.get(5), p.get(50)), (None, Some(4)));
+    }
+
+    #[test]
+    fn ranges_merge_and_contain() {
+        let list = |r: &Ranges| r.0.iter().map(|(&a, &b)| (a, b)).collect::<Vec<_>>();
+        let mut r = Ranges::default();
+        r.insert(10, 20);
+        r.insert(30, 40);
+        r.insert(12, 18);
+        assert_eq!(list(&r), [(10, 20), (30, 40)]);
+        r.insert(20, 30);
+        assert_eq!(list(&r), [(10, 40)]);
+        r.insert(60, 70);
+        r.insert(55, 65);
+        r.insert(5, 50);
+        assert_eq!(list(&r), [(5, 50), (55, 70)]);
+        r.insert(45, 58);
+        assert_eq!(list(&r), [(5, 70)]);
+        assert!(r.overlaps(69, 80) && !r.overlaps(70, 80) && !r.overlaps(0, 5));
     }
 
     #[test]
@@ -9035,5 +14894,21 @@ mod tests {
             let hi = lo + ((x >> 8) % (257 - lo as u64)) as usize;
             assert_eq!(bits_clear_runs(&w, lo, hi), reference(&w, lo, hi), "{w:x?} {lo}..{hi}");
         }
+    }
+}
+
+#[cfg(test)]
+mod range_tests {
+    use super::subtract_ranges;
+
+    #[test]
+    fn subtract() {
+        assert_eq!(subtract_ranges(&[(0, 100)], &[]), vec![(0, 100)]);
+        assert_eq!(subtract_ranges(&[(0, 100)], &[(20, 30)]), vec![(0, 20), (30, 100)]);
+        assert_eq!(subtract_ranges(&[(0, 100)], &[(0, 100)]), vec![]);
+        assert_eq!(subtract_ranges(&[(0, 100)], &[(50, 200)]), vec![(0, 50)]);
+        assert_eq!(subtract_ranges(&[(10, 20), (30, 40)], &[(15, 35)]), vec![(10, 15), (35, 40)]);
+        assert_eq!(subtract_ranges(&[(0, 4096)], &[(2816, 4096), (0, 100)]), vec![(100, 2816)]);
+        assert_eq!(subtract_ranges(&[(0, 10)], &[(10, 20)]), vec![(0, 10)]);
     }
 }

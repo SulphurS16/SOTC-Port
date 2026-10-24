@@ -94,16 +94,76 @@ fn immediate_flips() -> bool {
     })
 }
 
+/// The frame-rate limit in force: `tune frame_cap` (`SOTC_FRAME_CAP`: 0 none,
+/// 1 the game's, 60), else settings.txt `frame_cap`.
+pub fn frame_cap() -> crate::config::FrameCap {
+    use crate::config::FrameCap;
+    match crate::tune::get(crate::tune::FRAME_CAP) {
+        -1 => crate::config::settings().frame_cap,
+        0 => FrameCap::Off,
+        60 => FrameCap::Fps60,
+        _ => FrameCap::Game,
+    }
+}
+
+/// The flip rate in force (rate n: a flip every n+1 vblanks at 60 Hz): the
+/// title's (update 01.03 sets 1, 30 fps), or 0 at the 60 fps limit, the
+/// title's time step then snapped to 1/60 s instead of 1/30 s
+/// (`title_patches::set_step_60`; where that is not possible the title's
+/// rate stays). None: no limit (`frame_cap = off`, `tune frame_cap 0`).
+fn flip_rate_in_force(rate: u32) -> Option<u32> {
+    use crate::config::FrameCap;
+    let cap = frame_cap();
+    let sixty = cap == FrameCap::Fps60 && crate::title_patches::set_step_60(true);
+    if !sixty {
+        crate::title_patches::set_step_60(false);
+    }
+    (cap != FrameCap::Off).then_some(if sixty { 0 } else { rate })
+}
+
+/// The frame-rate limit of immediate flips: flips no closer than the flip
+/// rate in force allows, as the console's vblank-timed flips. On a fixed
+/// schedule, so their average interval is exact (the title's time step
+/// snaps to it); a late frame restarts the schedule. None: no limit.
+fn flip_interval(rate: u32) -> Option<Duration> {
+    flip_rate_in_force(rate).map(|r| Duration::from_nanos(16_666_667 * (r as u64 + 1)))
+}
+
+/// How late a flip may be and still keep the schedule (the next one then
+/// comes that much sooner).
+const SCHEDULE_SLACK: Duration = Duration::from_millis(4);
+
 fn vblank_thread() {
     crate::log::set_thread_name("vblank");
     let period = Duration::from_nanos(16_666_667);
     let mut next = Instant::now() + period;
     let immediate = immediate_flips();
+    // (Immediate mode with a limit: the earliest time of the next flip.)
+    let mut flip_at: Option<Instant> = None;
     loop {
-        // The next vblank, or (immediate mode) a queued flip before it.
+        // The next vblank, or (immediate mode) a queued flip before it - not
+        // before its scheduled time.
         {
             let mut g = PORT.lock();
-            while Instant::now() < next && !(immediate && g.as_ref().is_some_and(|p| !p.pending.is_empty())) {
+            loop {
+                let now = Instant::now();
+                if now >= next {
+                    break;
+                }
+                let pending = immediate && g.as_ref().is_some_and(|p| !p.pending.is_empty());
+                if pending {
+                    match flip_at {
+                        Some(t) if t > now => {
+                            // (High-resolution sleep: std uses a high-resolution waitable timer.)
+                            let wake = t.min(next);
+                            drop(g);
+                            std::thread::sleep(wake - now);
+                            g = PORT.lock();
+                            continue;
+                        }
+                        _ => break,
+                    }
+                }
                 QUEUED_CV.wait_until(&mut g, next);
             }
         }
@@ -120,8 +180,16 @@ fn vblank_thread() {
                 p.vblanks += 1;
                 VBLANK_CV.notify_all();
             }
-            let interval = p.flip_rate as u64 + 1;
-            if !p.pending.is_empty() && (immediate || p.vblanks - p.last_flip_vblank >= interval) {
+            let interval = if immediate { 1 } else { flip_rate_in_force(p.flip_rate).unwrap_or(p.flip_rate) as u64 + 1 };
+            let now = Instant::now();
+            let due = flip_at.is_none_or(|t| now >= t);
+            if !p.pending.is_empty() && ((immediate && due) || (!immediate && p.vblanks - p.last_flip_vblank >= interval)) {
+                if immediate {
+                    flip_at = flip_interval(p.flip_rate).map(|iv| match flip_at {
+                        Some(t) if now < t + SCHEDULE_SLACK => t + iv,
+                        _ => now + iv,
+                    });
+                }
                 let f = p.pending.pop_front().unwrap();
                 if f.index >= 0 {
                     p.pending_per_buffer[f.index as usize] -= 1;
@@ -147,6 +215,7 @@ fn vblank_thread() {
         }
         if let Some((b, frame, timing, flip_wait)) = show {
             let n = PORT.lock().as_ref().map(|p| p.count).unwrap_or(0);
+            crate::title_patches::camlog_tick(n);
             maybe_screenshot(&b, n, frame);
             if let Some((lock_wait, present, prof)) = present_buffer(&b) {
                 crate::pacing::presented(n, lock_wait, present, prof, crate::title_patches::guest_frame_ms(), timing, flip_wait);
@@ -459,8 +528,8 @@ fn present_buffer(b: &DisplayBuffer) -> Option<(Duration, Duration, Option<crate
     let t1 = Instant::now();
     // (Counted for pacing whether or not it reached the screen: a minimized
     // window presents nothing while the title keeps flipping.)
-    if let Some((image, iw, ih)) = rendered {
-        if !crate::gpu::vk::present::present(crate::gpu::vk::present::Source::Image { image, layout: ash::vk::ImageLayout::GENERAL, width: iw, height: ih }) {
+    if let Some((image, iw, ih, format)) = rendered {
+        if !crate::gpu::vk::present::present(crate::gpu::vk::present::Source::Image { image, layout: ash::vk::ImageLayout::GENERAL, width: iw, height: ih, format }) {
             crate::pacing::not_displayed();
         }
         return Some((lock_wait, t1.elapsed(), prof));

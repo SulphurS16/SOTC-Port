@@ -17,6 +17,8 @@
 //! ranges in a block read the page stamps instead of calling into the
 //! kernel (~0.43 us per call; textures and vertex data share blocks).
 
+use super::cpuwatch;
+use super::lazywb;
 use super::render::FastMap;
 use crate::mem;
 
@@ -27,12 +29,34 @@ const CHUNK_PAGES: usize = 1 << (CHUNK_SHIFT - PAGE_SHIFT);
 /// Write-watch queries cover 64 KiB blocks (64 per chunk).
 const BLOCK_SHIFT: u32 = 16;
 const CHUNK_BLOCKS: usize = 1 << (CHUNK_SHIFT - BLOCK_SHIFT);
+const BLOCK_PAGES: usize = 1 << (BLOCK_SHIFT - PAGE_SHIFT);
+/// Consecutive unwritten queries after which a block is armed (made
+/// read-only, cpuwatch.rs), doubled for each time it was written while armed
+/// (`tune arm_after`).
+fn arm_after() -> u32 {
+    crate::tune::get(crate::tune::ARM_AFTER).clamp(1, 64) as u32
+}
+
+/// Per chunk: blocks armed (one bit each), and per block its consecutive
+/// unwritten queries and how often it was written while armed.
+struct Watch {
+    armed: u64,
+    clean: [u16; CHUNK_BLOCKS],
+    strikes: [u8; CHUNK_BLOCKS],
+    /// Blocks whose last arming was refused (`tune ww_pretend`, measurement
+    /// only: left out of queries while it is on).
+    refused: u64,
+}
 
 struct Chunk {
     /// Highest stamp of any page in the chunk.
     max: u64,
     /// Stamp of the last write covering the whole chunk.
     whole: u64,
+    /// Stamp of the last registered GPU write covering each whole 64 KiB
+    /// block (`tune block_stamps`): a page's stamp is the newer of its own
+    /// and its block's (and `whole`).
+    blocks: [u64; CHUNK_BLOCKS],
     /// Stamp of the last harvest that found each page written, or of the last
     /// GPU write to it (0 = never).
     pages: Box<[u64; CHUNK_PAGES]>,
@@ -44,8 +68,53 @@ struct Chunk {
 
 impl Chunk {
     fn new() -> Chunk {
-        Chunk { max: 0, whole: 0, pages: Box::new([0; CHUNK_PAGES]), cpu: Box::new([0; CHUNK_PAGES]), cpu_max: 0 }
+        Chunk { max: 0, whole: 0, blocks: [0; CHUNK_BLOCKS], pages: Box::new([0; CHUNK_PAGES]), cpu: Box::new([0; CHUNK_PAGES]), cpu_max: 0 }
     }
+}
+
+/// SOTC_PERF: validation harvests that queried blocks: calls, block runs,
+/// pages queried, written pages found, calls that found none.
+pub static HV_STATS: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+/// SOTC_PERF: bulk queries at round starts (`tune ww_bulk`): rounds, runs,
+/// pages queried, written pages found.
+pub static BULK_STATS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+/// SOTC_PERF: block queries left out because the lazy write-back keeps the
+/// block inaccessible (`tune lazy_skip`).
+pub static LAZY_SKIPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// SOTC_PERF: wall time (ns) of bulk rounds, validation harvests (their
+/// queries) and cold-block arming, lock waits and kernel calls included.
+pub static WW_TIMES: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+/// SOTC_PERF: blocks the queries covered, for cold-block arming: written,
+/// clean but below the arming threshold (no strikes / after strikes - the
+/// strikes summed in [3]), armed when queried, armed now, refused.
+pub static ARM_STATS: [std::sync::atomic::AtomicU64; 7] = [const { std::sync::atomic::AtomicU64::new(0) }; 7];
+/// SOTC_PERF: pages of blocks whose arming was refused: all, inside the lazy
+/// write-back's tracked ranges, and of those protected (inaccessible).
+pub static REFUSED_PAGES: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+/// SOTC_PERF timing of a write-tracker phase into `WW_TIMES[i]`.
+struct Timed(usize, Option<std::time::Instant>);
+
+impl Timed {
+    fn new(i: usize) -> Timed {
+        Timed(i, super::render::perf_on().then(std::time::Instant::now))
+    }
+}
+
+impl Drop for Timed {
+    fn drop(&mut self) {
+        if let Some(t0) = self.1 {
+            WW_TIMES[self.0].fetch_add(t0.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+}
+
+/// A queue class's validations since its required epoch last changed
+/// (`WriteTracker::bulk_round`): the block ranges they asked for.
+#[derive(Default)]
+struct Round {
+    required: u64,
+    asked: Vec<(u64, u64)>,
 }
 
 pub struct WriteTracker {
@@ -67,11 +136,25 @@ pub struct WriteTracker {
     pub required: u64,
     /// Validation queries answered from this epoch's block queries alone.
     pub cached: u64,
+    /// Write protection of cold blocks (cpuwatch.rs).
+    watch: FastMap<u64, Watch>,
+    disarmed: Vec<u64>,
+    /// Block queries left out because the block was armed (SOTC_PERF).
+    pub armed_skips: u64,
+    /// Per chunk: blocks the lazy write-back keeps inaccessible that were
+    /// queried since it began to (`lazywb::covered`): no CPU write reaches
+    /// them without a fault, which ends that (`take_cover_events`), so they
+    /// are left out of queries as armed blocks are (`tune lazy_skip`).
+    lazy_ok: FastMap<u64, u64>,
+    cover_events: Vec<u64>,
+    /// Per queue class (graphics, compute: `class`, set with `required`).
+    rounds: [Round; 2],
+    pub class: usize,
 }
 
 impl WriteTracker {
     pub fn new() -> WriteTracker {
-        WriteTracker { seq: 1, chunks: FastMap::default(), buf: Vec::new(), pages: Vec::new(), clean: 0, dirty: 0, queried: FastMap::default(), epoch: 0, required: 0, cached: 0 }
+        WriteTracker { seq: 1, chunks: FastMap::default(), buf: Vec::new(), pages: Vec::new(), clean: 0, dirty: 0, queried: FastMap::default(), epoch: 0, required: 0, cached: 0, watch: FastMap::default(), disarmed: Vec::new(), armed_skips: 0, lazy_ok: FastMap::default(), cover_events: Vec::new(), rounds: Default::default(), class: 0 }
     }
 
     /// Collects the OS's records of [addr, addr+len) for a validation: the
@@ -87,14 +170,38 @@ impl WriteTracker {
             self.stamp_harvest();
             return true;
         }
-        let runs = self.blocks_to_query(addr >> BLOCK_SHIFT, (hi - 1) >> BLOCK_SHIFT);
+        let (first, last) = (addr >> BLOCK_SHIFT, (hi - 1) >> BLOCK_SHIFT);
+        let gap = crate::tune::get(crate::tune::WW_BULK);
+        if gap > 0 {
+            self.bulk_round(gap as u64);
+            let asked = &mut self.rounds[self.class.min(1)].asked;
+            match asked.last_mut() {
+                Some(r) if first <= r.1 && r.0 <= last + 1 => {
+                    r.0 = r.0.min(first);
+                    r.1 = r.1.max(last + 1);
+                }
+                _ => asked.push((first, last + 1)),
+            }
+        }
+        let runs = self.blocks_to_query(first, last);
         if runs.is_empty() {
             self.cached += 1;
             return true;
         }
         self.pages.clear();
+        let _t = Timed::new(1);
+        let perf = super::render::perf_on();
+        let log = crate::tune::get(crate::tune::WW_LOG) > 0;
         for (i, &(lo, hi)) in runs.iter().enumerate() {
-            if !mem::harvest_writes(lo << BLOCK_SHIFT, (hi - lo) << BLOCK_SHIFT, &mut self.buf, &mut self.pages) {
+            let before = self.pages.len();
+            let t0 = log.then(std::time::Instant::now);
+            let ok = mem::harvest_writes(lo << BLOCK_SHIFT, (hi - lo) << BLOCK_SHIFT, &mut self.buf, &mut self.pages);
+            if let Some(t0) = t0 {
+                let left = crate::tune::get(crate::tune::WW_LOG);
+                let _ = crate::tune::set("ww_log", &(left - 1).max(0).to_string());
+                crate::info!("ww: e{} r{} {:#x} +{} KiB found {} in {} us (asked {:#x}+{:#x})", self.epoch, self.required, lo << BLOCK_SHIFT, (hi - lo) << (BLOCK_SHIFT - 10), self.pages.len() - before, t0.elapsed().as_micros(), addr, len);
+            }
+            if !ok {
                 // (Not expected inside the guest range.) The blocks not
                 // queried count as unqueried again.
                 for &(lo, hi) in &runs[i..] {
@@ -108,23 +215,290 @@ impl WriteTracker {
                 return false;
             }
         }
+        if perf {
+            use std::sync::atomic::Ordering::Relaxed;
+            HV_STATS[0].fetch_add(1, Relaxed);
+            HV_STATS[1].fetch_add(runs.len() as u64, Relaxed);
+            HV_STATS[2].fetch_add(runs.iter().map(|r| (r.1 - r.0) << (BLOCK_SHIFT - PAGE_SHIFT)).sum::<u64>(), Relaxed);
+            HV_STATS[3].fetch_add(self.pages.len() as u64, Relaxed);
+            if self.pages.is_empty() {
+                HV_STATS[4].fetch_add(1, Relaxed);
+            }
+        }
+        if cpuwatch::enabled() {
+            self.arm_cold(&runs);
+        }
+        self.note_covered(&runs);
         self.stamp_harvest();
         true
+    }
+
+    /// At the first validation of a new round of the current queue class
+    /// (its required epoch changed): queries the blocks the previous round
+    /// asked for that are due again, in runs merged across gaps of up to
+    /// `gap` blocks - a few kernel calls instead of one per validation that
+    /// finds unqueried blocks. Queried blocks count for this epoch as in
+    /// `blocks_to_query` (gaps included: they were queried as well); runs
+    /// the kernel refuses are left to the validations.
+    fn bulk_round(&mut self, gap: u64) {
+        let c = self.class.min(1);
+        if self.rounds[c].required == self.required {
+            return;
+        }
+        let _t = Timed::new(0);
+        self.rounds[c].required = self.required;
+        let mut asked = std::mem::take(&mut self.rounds[c].asked);
+        asked.sort_unstable();
+        let watching = cpuwatch::enabled();
+        if watching {
+            self.take_disarmed();
+        }
+        let lazy = self.take_cover_events();
+        let required = self.required.max(1);
+        // (`tune ww_pretend`, measurement only: refused blocks left out too.)
+        let skip = if crate::tune::get(crate::tune::WW_PRETEND) != 0 { u64::MAX } else { 0 };
+        let mut runs: Vec<(u64, u64)> = Vec::new();
+        let mut done = 0u64;
+        for &(lo, hi) in &asked {
+            for b in lo.max(done)..hi {
+                let (ch, i) = (b >> (CHUNK_SHIFT - BLOCK_SHIFT), b as usize & (CHUNK_BLOCKS - 1));
+                if self.queried.get(&ch).is_some_and(|q| q[i] >= required) || (watching && self.watch.get(&ch).is_some_and(|w| (w.armed | (w.refused & skip)) >> i & 1 != 0)) {
+                    continue;
+                }
+                if lazy && self.lazy_ok.get(&ch).is_some_and(|m| m >> i & 1 != 0) && lazywb::covered(b) {
+                    LAZY_SKIPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    continue;
+                }
+                match runs.last_mut() {
+                    Some(r) if b - r.1 <= gap => r.1 = b + 1,
+                    _ => runs.push((b, b + 1)),
+                }
+            }
+            done = done.max(hi);
+        }
+        asked.clear();
+        self.rounds[c].asked = asked;
+        if runs.is_empty() {
+            return;
+        }
+        self.pages.clear();
+        let epoch = self.epoch;
+        // (`tune ww_round_log`: the round's runs - start, KiB, pages found, us.)
+        let log = crate::tune::get(crate::tune::WW_ROUND_LOG) > 0;
+        let mut logged: Vec<(u64, u64, usize, u64)> = Vec::new();
+        let t_round = log.then(std::time::Instant::now);
+        runs.retain(|&(lo, hi)| {
+            let (a, n) = (lo << BLOCK_SHIFT, (hi - lo) << BLOCK_SHIFT);
+            let (before, t0) = (self.pages.len(), log.then(std::time::Instant::now));
+            if !mem::is_guest(a, n) || !mem::harvest_writes(a, n, &mut self.buf, &mut self.pages) {
+                return false;
+            }
+            if let Some(t0) = t0 {
+                logged.push((a, n >> 10, self.pages.len() - before, t0.elapsed().as_micros() as u64));
+            }
+            for b in lo..hi {
+                self.queried.entry(b >> (CHUNK_SHIFT - BLOCK_SHIFT)).or_insert([0; CHUNK_BLOCKS])[b as usize & (CHUNK_BLOCKS - 1)] = epoch;
+            }
+            true
+        });
+        if let Some(t0) = t_round {
+            let left = crate::tune::get(crate::tune::WW_ROUND_LOG);
+            let _ = crate::tune::set("ww_round_log", &(left - 1).max(0).to_string());
+            let span = logged.last().map_or(0, |l| l.0 + (l.1 << 10)) - logged.first().map_or(0, |l| l.0);
+            let list: Vec<String> = logged.iter().map(|l| format!("{:#x}+{}:{}:{}", l.0, l.1, l.2, l.3)).collect();
+            crate::info!(
+                "ww round: e{} r{} class {c}: {} runs, {} KiB, span {} MiB, {} found writes ({} pages), {} us: {}",
+                self.epoch,
+                self.required,
+                logged.len(),
+                logged.iter().map(|l| l.1).sum::<u64>(),
+                span >> 20,
+                logged.iter().filter(|l| l.2 > 0).count(),
+                self.pages.len(),
+                t0.elapsed().as_micros(),
+                list.join(" ")
+            );
+        }
+        if super::render::perf_on() {
+            use std::sync::atomic::Ordering::Relaxed;
+            BULK_STATS[0].fetch_add(1, Relaxed);
+            BULK_STATS[1].fetch_add(runs.len() as u64, Relaxed);
+            BULK_STATS[2].fetch_add(runs.iter().map(|r| (r.1 - r.0) << (BLOCK_SHIFT - PAGE_SHIFT)).sum::<u64>(), Relaxed);
+            BULK_STATS[3].fetch_add(self.pages.len() as u64, Relaxed);
+        }
+        if watching {
+            self.arm_cold(&runs);
+        }
+        self.note_covered(&runs);
+        self.stamp_harvest();
+    }
+
+    /// Takes the lazy write-back's coverage changes (`lazywb::take_cover_events`):
+    /// those blocks are queried again before they are left out. False when
+    /// covered blocks are queried as any (`tune lazy_skip 0`).
+    fn take_cover_events(&mut self) -> bool {
+        if crate::tune::get(crate::tune::LAZY_SKIP) == 0 {
+            return false;
+        }
+        let mut ev = std::mem::take(&mut self.cover_events);
+        lazywb::take_cover_events(&mut ev);
+        for &b in &ev {
+            let (c, i) = (b >> (CHUNK_SHIFT - BLOCK_SHIFT), b as usize & (CHUNK_BLOCKS - 1));
+            if let Some(m) = self.lazy_ok.get_mut(&c) {
+                *m &= !(1 << i);
+            }
+            if let Some(q) = self.queried.get_mut(&c) {
+                q[i] = 0;
+            }
+        }
+        ev.clear();
+        self.cover_events = ev;
+        true
+    }
+
+    /// After the queries of `runs` (blocks [first, end)): the covered blocks
+    /// among them may be left out from now on (see `lazy_ok`).
+    fn note_covered(&mut self, runs: &[(u64, u64)]) {
+        if crate::tune::get(crate::tune::LAZY_SKIP) == 0 {
+            return;
+        }
+        for &(lo, hi) in runs {
+            for b in lo..hi {
+                if lazywb::covered(b) {
+                    *self.lazy_ok.entry(b >> (CHUNK_SHIFT - BLOCK_SHIFT)).or_insert(0) |= 1 << (b as usize & (CHUNK_BLOCKS - 1));
+                }
+            }
+        }
+    }
+
+    /// After the queries of `runs` (blocks [first, end)): counts the blocks
+    /// found unwritten and arms those quiet long enough (in runs); their
+    /// writes since these queries are collected once more after the
+    /// protection (later ones fault).
+    fn arm_cold(&mut self, runs: &[(u64, u64)]) {
+        let _t = Timed::new(2);
+        let mut dirty: smallvec::SmallVec<[u64; 16]> = self.pages.iter().map(|&p| p >> BLOCK_SHIFT).collect();
+        dirty.sort_unstable();
+        dirty.dedup();
+        let mut arm: smallvec::SmallVec<[(u64, u64); 4]> = smallvec::SmallVec::new();
+        let perf = super::render::perf_on();
+        let mut st = [0u64; 7];
+        for &(lo, hi) in runs {
+            for b in lo..hi {
+                let i = b as usize & (CHUNK_BLOCKS - 1);
+                let w = self.watch.entry(b >> (CHUNK_SHIFT - BLOCK_SHIFT)).or_insert_with(|| Watch { armed: 0, clean: [0; CHUNK_BLOCKS], strikes: [0; CHUNK_BLOCKS], refused: 0 });
+                if dirty.binary_search(&b).is_ok() {
+                    w.refused &= !(1 << i);
+                    w.clean[i] = 0;
+                    st[0] += 1;
+                    continue;
+                }
+                w.clean[i] = w.clean[i].saturating_add(1);
+                if w.armed >> i & 1 != 0 {
+                    st[4] += 1;
+                } else if w.clean[i] as u32 >= arm_after() << w.strikes[i] {
+                    match arm.last_mut() {
+                        Some(r) if r.1 == b => r.1 = b + 1,
+                        _ => arm.push((b, b + 1)),
+                    }
+                } else if w.strikes[i] == 0 {
+                    st[1] += 1;
+                } else {
+                    st[2] += 1;
+                    st[3] += w.strikes[i] as u64;
+                }
+            }
+        }
+        if perf {
+            st[5] = arm.iter().map(|r| r.1 - r.0).sum();
+        }
+        for (lo, hi) in arm {
+            if !cpuwatch::arm(lo << BLOCK_SHIFT, hi << BLOCK_SHIFT) {
+                st[6] += hi - lo;
+                if perf {
+                    use std::sync::atomic::Ordering::Relaxed;
+                    let (tracked, protected) = lazywb::tracked_pages(lo << BLOCK_SHIFT, hi << BLOCK_SHIFT);
+                    REFUSED_PAGES[0].fetch_add((hi - lo) << (BLOCK_SHIFT - PAGE_SHIFT), Relaxed);
+                    REFUSED_PAGES[1].fetch_add(tracked, Relaxed);
+                    REFUSED_PAGES[2].fetch_add(protected, Relaxed);
+                }
+                // (Not armable: counted from zero again.)
+                for b in lo..hi {
+                    if let Some(w) = self.watch.get_mut(&(b >> (CHUNK_SHIFT - BLOCK_SHIFT))) {
+                        let i = b as usize & (CHUNK_BLOCKS - 1);
+                        w.clean[i] = 0;
+                        w.refused |= 1 << i;
+                    }
+                }
+                continue;
+            }
+            for b in lo..hi {
+                if let Some(w) = self.watch.get_mut(&(b >> (CHUNK_SHIFT - BLOCK_SHIFT))) {
+                    w.armed |= 1 << (b as usize & (CHUNK_BLOCKS - 1));
+                }
+            }
+            mem::harvest_writes(lo << BLOCK_SHIFT, (hi - lo) << BLOCK_SHIFT, &mut self.buf, &mut self.pages);
+        }
+        if perf {
+            for (a, v) in ARM_STATS.iter().zip(st) {
+                a.fetch_add(v, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+    }
+
+    /// Blocks made writable again by writes or protection changes since
+    /// the last look: queried again (and armed later only after a longer
+    /// quiet period).
+    fn take_disarmed(&mut self) {
+        let mut d = std::mem::take(&mut self.disarmed);
+        cpuwatch::take_disarmed(&mut d);
+        for &b in &d {
+            let (c, i) = (b >> (CHUNK_SHIFT - BLOCK_SHIFT), b as usize & (CHUNK_BLOCKS - 1));
+            if let Some(w) = self.watch.get_mut(&c) {
+                if w.armed >> i & 1 != 0 {
+                    w.strikes[i] = (w.strikes[i] + 1).min(6);
+                }
+                w.armed &= !(1 << i);
+                w.clean[i] = 0;
+            }
+            if let Some(q) = self.queried.get_mut(&c) {
+                q[i] = 0;
+            }
+        }
+        d.clear();
+        self.disarmed = d;
     }
 
     /// Runs [first, end) of the blocks first..=last not queried in a current
     /// epoch, marked as queried now.
     fn blocks_to_query(&mut self, first: u64, last: u64) -> smallvec::SmallVec<[(u64, u64); 4]> {
+        let watching = cpuwatch::enabled();
+        if watching {
+            self.take_disarmed();
+        }
+        let lazy = self.take_cover_events();
         let (epoch, required) = (self.epoch, self.required.max(1));
+        // (`tune ww_pretend`, measurement only: refused blocks left out too.)
+        let skip = if crate::tune::get(crate::tune::WW_PRETEND) != 0 { u64::MAX } else { 0 };
         let mut runs: smallvec::SmallVec<[(u64, u64); 4]> = smallvec::SmallVec::new();
         let mut b = first;
         while b <= last {
             let c = b >> (CHUNK_SHIFT - BLOCK_SHIFT);
             let q = self.queried.entry(c).or_insert([0; CHUNK_BLOCKS]);
+            // (Armed blocks: unwritten until a write faults; so are blocks
+            // the lazy write-back keeps inaccessible.)
+            let armed = if watching { self.watch.get(&c).map_or(0, |w| w.armed | (w.refused & skip)) } else { 0 };
+            let lazy_ok = if lazy { self.lazy_ok.get(&c).copied().unwrap_or(0) } else { 0 };
             let stop = last.min(((c + 1) << (CHUNK_SHIFT - BLOCK_SHIFT)) - 1);
             while b <= stop {
                 let i = b as usize & (CHUNK_BLOCKS - 1);
-                if q[i] < required {
+                if q[i] < required && armed >> i & 1 != 0 {
+                    q[i] = epoch;
+                    self.armed_skips += 1;
+                } else if q[i] < required && lazy_ok >> i & 1 != 0 && lazywb::covered(b) {
+                    q[i] = epoch;
+                    LAZY_SKIPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                } else if q[i] < required {
                     q[i] = epoch;
                     match runs.last_mut() {
                         Some(r) if r.1 == b => r.1 = b + 1,
@@ -135,6 +509,14 @@ impl WriteTracker {
             }
         }
         runs
+    }
+
+    /// Chunks with page stamps (`map_sizes`), and their map's capacity.
+    pub fn chunk_count(&self) -> usize {
+        self.chunks.len()
+    }
+    pub fn chunk_capacity(&self) -> usize {
+        self.chunks.capacity()
     }
 
     /// Records a GPU write to guest memory [lo, lo+len) (recorded before it
@@ -153,9 +535,16 @@ impl WriteTracker {
                 ch.whole = s;
             } else {
                 let first = ((lo.max(base) - base) >> PAGE_SHIFT) as usize;
-                let last = ((hi.min(end) - base + (1 << PAGE_SHIFT) - 1) >> PAGE_SHIFT) as usize;
-                for p in &mut ch.pages[first..last.min(CHUNK_PAGES)] {
-                    *p = s;
+                let last = (((hi.min(end) - base + (1 << PAGE_SHIFT) - 1) >> PAGE_SHIFT) as usize).min(CHUNK_PAGES);
+                // (Whole blocks once each: a 6 MiB binding's ~1,500 page
+                // stamps were most of a written binding's notes.)
+                let (fb, lb) = (first.div_ceil(BLOCK_PAGES), last / BLOCK_PAGES);
+                if fb < lb && crate::tune::get(crate::tune::BLOCK_STAMPS) != 0 {
+                    ch.pages[first..fb * BLOCK_PAGES].fill(s);
+                    ch.blocks[fb..lb].fill(s);
+                    ch.pages[lb * BLOCK_PAGES..last].fill(s);
+                } else {
+                    ch.pages[first..last].fill(s);
                 }
             }
             ch.max = s;
@@ -239,14 +628,15 @@ impl WriteTracker {
         (written, self.seq)
     }
 
-    /// Whether GPU writes (and CPU writes registered like them) recorded
-    /// after stamp `since` overlap [addr, addr+len), without a write-watch
-    /// query: within one CPU epoch nothing else changes guest memory.
-    /// The current stamp (for `gpu_written_since` later).
+    /// The current stamp: writes registered or harvested later have higher
+    /// ones (`gpu_written_since`).
     pub fn stamp(&self) -> u64 {
         self.seq
     }
 
+    /// Whether GPU writes (and CPU writes registered like them) recorded
+    /// after stamp `since` overlap [addr, addr+len), without a write-watch
+    /// query: within one CPU epoch nothing else changes guest memory.
     pub fn gpu_written_since(&self, addr: u64, len: u64, since: u64) -> bool {
         self.pages_after(addr, addr + len, since)
     }
@@ -278,7 +668,7 @@ impl WriteTracker {
                 let first = ((lo.max(base) - base) >> PAGE_SHIFT) as usize;
                 let last = (((hi.min(base + (1 << CHUNK_SHIFT)) - base) + (1 << PAGE_SHIFT) - 1) >> PAGE_SHIFT) as usize;
                 for p in first..last.min(CHUNK_PAGES) {
-                    if stamps[p] > since {
+                    if stamps[p] > since || (!cpu_only && ch.blocks[p / BLOCK_PAGES] > since) {
                         let a = base + ((p as u64) << PAGE_SHIFT);
                         runs.push((a.max(lo), (a + (1 << PAGE_SHIFT)).min(hi)));
                     }
@@ -325,8 +715,8 @@ impl WriteTracker {
                 if ch.max > since {
                     let base = c << CHUNK_SHIFT;
                     let first = ((lo.max(base) - base) >> PAGE_SHIFT) as usize;
-                    let last = ((hi.min(base + (1 << CHUNK_SHIFT)) - base + (1 << PAGE_SHIFT) - 1) >> PAGE_SHIFT) as usize;
-                    if ch.pages[first..last.min(CHUNK_PAGES)].iter().any(|&s| s > since) {
+                    let last = (((hi.min(base + (1 << CHUNK_SHIFT)) - base + (1 << PAGE_SHIFT) - 1) >> PAGE_SHIFT) as usize).min(CHUNK_PAGES);
+                    if ch.pages[first..last].iter().any(|&s| s > since) || (first < last && ch.blocks[first / BLOCK_PAGES..=(last - 1) / BLOCK_PAGES].iter().any(|&s| s > since)) {
                         return true;
                     }
                 }
@@ -420,5 +810,32 @@ mod tests {
         assert!(t.cpu_pages_after(mid, mid + 0x3000, s3 - 1));
         assert!(!t.cpu_pages_after(mid, mid + 0x3000, s3));
         assert_eq!(t.dirty_runs(mid, mid + 0x3000, s3 - 1), vec![(mid + 0x1000, mid + 0x2000)]);
+    }
+
+    #[test]
+    fn gpu_writes_of_whole_blocks() {
+        let mut t = WriteTracker::new();
+        let base = 0x2000_0000_0000u64;
+        // Pages 3..40 of a chunk: only block 1 (pages 16..32) is whole, so
+        // pages 3..16 and 32..40 are stamped by page, block 1 by its block
+        // stamp.
+        t.note_gpu_write(base + 0x3000, 0x25000);
+        let s = t.seq;
+        for (page, written) in [(2u64, false), (3, true), (15, true), (16, true), (31, true), (32, true), (39, true), (40, false), (48, false)] {
+            assert_eq!(t.gpu_written_since(base + (page << 12) + 0x10, 4, s - 1), written, "page {page}");
+            assert!(!t.gpu_written_since(base + (page << 12), 0x1000, s), "page {page} after the write");
+        }
+        // A range that ends inside the block-stamped block.
+        assert!(t.gpu_written_since(base + 0x14000, 0x2000, s - 1));
+        // Runs page by page, merged.
+        assert_eq!(t.dirty_runs(base, base + 0x40000, s - 1), vec![(base + 0x3000, base + 0x28000)]);
+        // A newer page write inside the block keeps the block's pages written.
+        t.note_gpu_write(base + 0x11000, 0x10);
+        let s2 = t.seq;
+        assert!(t.gpu_written_since(base + 0x11000, 0x10, s2 - 1));
+        assert!(!t.gpu_written_since(base + 0x12000, 0x10, s2 - 1));
+        assert!(t.gpu_written_since(base + 0x12000, 0x10, s - 1));
+        // CPU-only views ignore registered GPU writes.
+        assert!(t.cpu_dirty_runs(base, base + 0x40000, 0).is_empty());
     }
 }

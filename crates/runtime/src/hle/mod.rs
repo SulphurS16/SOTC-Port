@@ -60,6 +60,10 @@ macro_rules! sysv {
                 core::arch::naked_asm!(
                     "push rbp",
                     "mov rbp, rsp",
+                    // The guest return address into TEB.TlsSlots[HLE_RET_SLOT] (diagnostics).
+                    "mov r11, [rbp+8]",
+                    "mov r10d, dword ptr [rip + {retslot}]",
+                    "mov qword ptr gs:[0x1480 + r10*8], r11",
                     "and rsp, -16",
                     $crate::sysv_stack_args!($( $arg ),*),
                     "call {body}",
@@ -67,6 +71,7 @@ macro_rules! sysv {
                     "pop rbp",
                     "ret",
                     body = sym $name::body,
+                    retslot = sym $crate::tls::HLE_RET_SLOT,
                 )
             }
         )*
@@ -172,10 +177,37 @@ pub fn note_slow(name: &str, t0: std::time::Instant, slow: u64) {
     crate::info!("slow HLE call: {name} took {:.1} ms", ns as f64 / 1e6);
 }
 
-/// Logs an HLE call (`selected`: by SOTC_TRACE_HLE, at info level).
+/// Logs an HLE call (`selected`: by SOTC_TRACE_HLE, at info level) with the
+/// guest code it returns to.
 pub fn trace_call(name: &str, args: &[String], selected: bool) {
     let level = if selected { crate::log::Level::Info } else { crate::log::Level::Debug };
-    crate::log::write(level, format_args!("hle {}({})", name, args.join(", ")));
+    let ret = crate::tls::hle_return_addr();
+    check_watch_word(name);
+    crate::log::write(level, format_args!("hle {}({}) <- {}", name, args.join(", "), crate::loader::describe_addr(ret)));
+}
+
+/// Debug (with `--trace`): a host word whose changes are reported at the next
+/// traced HLE call (`set_watch_word`), to find which stretch of guest code
+/// (between two calls) or which call wrote it.
+static WATCH_WORD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static WATCH_LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub fn set_watch_word(addr: u64, label: &str) {
+    WATCH_LAST.store(unsafe { std::ptr::read_volatile(addr as *const u64) }, Ordering::SeqCst);
+    WATCH_WORD.store(addr, Ordering::SeqCst);
+    crate::info!("watching host word {addr:#x} ({label})");
+}
+
+fn check_watch_word(at: &str) {
+    let a = WATCH_WORD.load(Ordering::Relaxed);
+    if a == 0 {
+        return;
+    }
+    let v = unsafe { std::ptr::read_volatile(a as *const u64) };
+    let old = WATCH_LAST.swap(v, Ordering::SeqCst);
+    if v != old {
+        crate::warn!("watched word {a:#x} changed {old:#x} -> {v:#x} before HLE call {at}");
+    }
 }
 
 /// `SOTC_TRACE_HLE=<prefix>[,<prefix>...]`: calls of HLE functions whose names
@@ -282,11 +314,14 @@ pub fn registry() -> &'static Registry {
     })
 }
 
-/// NID -> name table for diagnostics (built from data/ps4-names.txt and the registry).
+/// NID -> name table for diagnostics: names from data/ps4-names.txt where a
+/// checkout has that file (`nid_names`, set by build.rs), else empty.
 pub fn nid_names() -> &'static HashMap<String, String> {
     static NAMES: OnceLock<HashMap<String, String>> = OnceLock::new();
     NAMES.get_or_init(|| {
+        #[allow(unused_mut)]
         let mut m = HashMap::new();
+        #[cfg(nid_names)]
         for line in include_str!("../../../../data/ps4-names.txt").lines() {
             let n = line.trim();
             if n.is_empty() || n.starts_with('#') || n.contains(' ') || n.ends_with('?') {

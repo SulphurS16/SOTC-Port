@@ -21,7 +21,6 @@
 //! ~3 s made the title overfill its pool; level 3 made it free mips still
 //! being sampled).
 
-use std::cell::Cell;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 static USES: [AtomicU32; 256] = [const { AtomicU32::new(0) }; 256];
@@ -29,20 +28,11 @@ static USES: [AtomicU32; 256] = [const { AtomicU32::new(0) }; 256];
 pub static REPORTS: AtomicU64 = AtomicU64::new(0);
 pub static SAMPLED: AtomicU64 = AtomicU64::new(0);
 
-thread_local! {
-    /// Shader preparation on this thread is not execution (compute pipeline
-    /// prefetch workers): its T#s are not counted.
-    static QUIET: Cell<bool> = const { Cell::new(false) };
-}
-
-/// Marks this thread's shader preparations as not counting (prefetch).
-pub fn set_quiet(quiet: bool) {
-    QUIET.with(|q| q.set(quiet));
-}
-
-/// Counts a bound T# (its 8 dwords) when its LOD counter is enabled.
+/// Counts a bound T# (its 8 dwords) when its LOD counter is enabled. (Shader
+/// preparation counts: the prepare thread's dry run stands for the CP's when
+/// the CP takes its result; one it prepares again counts twice, rare.)
 pub fn note_tsharp(w: &[u32; 8]) {
-    if (w[6] >> 20) & 1 != 0 && !QUIET.with(|q| q.get()) {
+    if (w[6] >> 20) & 1 != 0 {
         USES[((w[6] >> 12) & 0xFF) as usize].fetch_add(1, Ordering::Relaxed);
     }
 }
