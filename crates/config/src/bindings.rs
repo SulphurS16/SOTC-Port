@@ -79,27 +79,27 @@ pub const CONTROLS: &[ControlInfo] = &[
     ci("ls_left", Control::Stick(Stick::LLeft), "Move left", "Movement"),
     ci("ls_right", Control::Stick(Stick::LRight), "Move right", "Movement"),
     ci("walk", Control::Walk, "Walk (half speed while held)", "Movement"),
-    ci("triangle", Control::Button(BTN_TRIANGLE), "Jump (Triangle)", "Actions"),
-    ci("circle", Control::Button(BTN_CIRCLE), "Pick up / grab (Circle)", "Actions"),
-    ci("cross", Control::Button(BTN_CROSS), "Crouch / confirm (Cross)", "Actions"),
-    ci("square", Control::Button(BTN_SQUARE), "Tackle / throw (Square)", "Actions"),
-    ci("r1", Control::Button(BTN_R1), "R1", "Actions"),
-    ci("l1", Control::Button(BTN_L1), "L1", "Actions"),
-    ci("r2", Control::Button(BTN_R2), "R2", "Actions"),
-    ci("l2", Control::Button(BTN_L2), "L2", "Actions"),
+    ci("cross", Control::Button(BTN_CROSS), "Jump / confirm (Cross)", "Actions"),
+    ci("square", Control::Button(BTN_SQUARE), "Attack: hold to raise the sword, again to stab (Square)", "Actions"),
+    ci("r2", Control::Button(BTN_R2), "Grab, held (R2)", "Actions"),
+    ci("r1", Control::Button(BTN_R1), "Aim: the sword's light, the bow (R1)", "Actions"),
+    ci("triangle", Control::Button(BTN_TRIANGLE), "Horse: call, mount, faster (Triangle)", "Actions"),
+    ci("circle", Control::Button(BTN_CIRCLE), "Roll / back (Circle)", "Actions"),
+    ci("l1", Control::Button(BTN_L1), "Camera focus (L1)", "Actions"),
+    ci("l2", Control::Button(BTN_L2), "View colossus (L2)", "Actions"),
     ci("r3", Control::Button(BTN_R3), "R3 (right stick click)", "Actions"),
     ci("l3", Control::Button(BTN_L3), "L3 (left stick click)", "Actions"),
-    ci("up", Control::Button(BTN_UP), "D-pad up", "D-pad"),
-    ci("down", Control::Button(BTN_DOWN), "D-pad down", "D-pad"),
-    ci("left", Control::Button(BTN_LEFT), "D-pad left", "D-pad"),
-    ci("right", Control::Button(BTN_RIGHT), "D-pad right", "D-pad"),
+    ci("up", Control::Button(BTN_UP), "Unequip (d-pad up)", "D-pad"),
+    ci("down", Control::Button(BTN_DOWN), "Photo mode (d-pad down)", "D-pad"),
+    ci("left", Control::Button(BTN_LEFT), "Change ranged weapon (d-pad left)", "D-pad"),
+    ci("right", Control::Button(BTN_RIGHT), "Change sword (d-pad right)", "D-pad"),
     ci("rs_up", Control::Stick(Stick::RUp), "Camera up", "Camera"),
     ci("rs_down", Control::Stick(Stick::RDown), "Camera down", "Camera"),
     ci("rs_left", Control::Stick(Stick::RLeft), "Camera left", "Camera"),
     ci("rs_right", Control::Stick(Stick::RRight), "Camera right", "Camera"),
     ci("pause_back", Control::PauseBack, "Pause / back (Options in play, Circle in menus)", "Menus"),
     ci("options", Control::Button(BTN_OPTIONS), "Options (pause menu)", "Menus"),
-    ci("touchpad", Control::Button(BTN_TOUCHPAD), "Touchpad", "Menus"),
+    ci("touchpad", Control::Button(BTN_TOUCHPAD), "World map (touchpad)", "Menus"),
 ];
 
 /// The commented file written on first use (also the defaults).
@@ -121,33 +121,44 @@ pub const DEFAULTS: &str = "\
 # Grave, CapsLock, vkXX (any virtual-key code in hex); mouse: MouseLeft,
 # MouseRight, MouseMiddle, Mouse4, Mouse5, WheelUp, WheelDown (mouse inputs
 # count while the mouse is captured).
+# The defaults follow the game's Modern controls (Settings > Controls).
 
 ls_up = W
 ls_down = S
 ls_left = A
 ls_right = D
-walk = LShift
-triangle = Space
-circle = E, MouseLeft
-cross = C, Enter
-square = F, MouseRight
-r1 = Q, Mouse5
-l1 = R, Mouse4
-r2 = X
-l2 = Z
-r3 = V, MouseMiddle
+walk = LCtrl
+# Jump / confirm
+cross = Space, Enter
+# Attack: hold to raise the sword, press again to stab
+square = MouseLeft, F
+# Grab (hold)
+r2 = LShift, Mouse4
+# Aim: the sword's light, the bow
+r1 = MouseRight, Q
+# Horse: call, mount, ride faster
+triangle = E
+# Roll; back in menus
+circle = C, Backspace
+# Camera focus
+l1 = R, MouseMiddle
+# View colossus
+l2 = V, Mouse5
+r3 = X
 l3 = B
-up = Up
-down = Down
-left = Left
-right = Right
+# Unequip, photo mode, change ranged weapon, change sword
+up = Up, 1
+down = Down, P
+left = Left, 2
+right = Right, 3
 rs_up = I
 rs_down = K
 rs_left = J
 rs_right = L
 pause_back = Escape
 options = Tab
-touchpad = T
+# World map
+touchpad = M
 
 # Mouse: a click into the window captures the mouse; release_mouse (or
 # switching away from the window) frees it. Mouse look turns the game camera
@@ -160,10 +171,10 @@ mouse_sensitivity_y = 1.0
 mouse_invert_x = off
 mouse_invert_y = off
 release_mouse = F1
-# In menus (the title screen and main menu, the pause menu, loading
-# screens, most cutscenes) the left button selects (Cross), the right button
-# goes back (Circle) and the wheel moves the selection (d-pad up/down),
-# whatever the bindings above.
+# In menus the left button selects (Cross), the right button goes back
+# (Circle) and the wheel moves the selection (d-pad up/down), whatever the
+# bindings above -- once the port recognises the game's menus (not yet: the
+# bindings apply there too; Enter confirms, Backspace goes back).
 menu_mouse = on
 ";
 
@@ -530,8 +541,10 @@ mod tests {
         assert!(errs.is_empty(), "{errs:?}");
         assert_eq!(b.map.len(), CONTROLS.len());
         assert!(b.map.iter().all(|(_, v)| !v.is_empty() && v.len() <= 2), "every control has one or two default inputs");
-        assert_eq!(b.inputs(Control::Button(BTN_TRIANGLE)), &[Input::Key(0x20)]);
-        assert_eq!(b.inputs(Control::Button(BTN_CIRCLE)), &[Input::Key(b'E'), Input::Mouse(0)]);
+        assert_eq!(b.inputs(Control::Button(BTN_CROSS)), &[Input::Key(0x20), Input::Key(0x0D)]);
+        assert_eq!(b.inputs(Control::Button(BTN_SQUARE)), &[Input::Mouse(0), Input::Key(b'F')]);
+        assert_eq!(b.inputs(Control::Button(BTN_R2)), &[Input::Key(0xA0), Input::Mouse(3)]);
+        assert_eq!(b.inputs(Control::Button(BTN_TRIANGLE)), &[Input::Key(b'E')]);
         assert!(b.mouse_look && b.menu_mouse);
         assert_eq!(b.release_key, 0x70);
         assert!(b.conflicts().is_empty(), "{:?}", b.conflicts());
@@ -549,13 +562,19 @@ mod tests {
         assert_eq!((b.sensitivity_x, b.sensitivity_y), (2.5, 0.5));
         assert!(b.invert_y && !b.invert_x);
         let c = b.conflicts();
-        assert_eq!(c, vec![(Input::Mouse(1), vec![Control::Button(BTN_TRIANGLE), Control::Button(BTN_SQUARE)])]);
+        assert_eq!(
+            c,
+            vec![
+                (Input::Key(0x20), vec![Control::Button(BTN_CROSS), Control::Button(BTN_TRIANGLE)]),
+                (Input::Mouse(1), vec![Control::Button(BTN_R1), Control::Button(BTN_TRIANGLE)]),
+            ]
+        );
     }
 
     #[test]
     fn slots_and_store_round_trip() {
         let mut b = Bindings::default();
-        let jump = Control::Button(BTN_TRIANGLE);
+        let jump = Control::Button(BTN_CROSS);
         b.set_slot(jump, 1, Some(Input::WheelUp));
         assert_eq!(b.inputs(jump), &[Input::Key(0x20), Input::WheelUp]);
         b.set_slot(jump, 0, Some(Input::Key(0x5B)));

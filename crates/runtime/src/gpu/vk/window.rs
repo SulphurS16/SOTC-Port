@@ -167,7 +167,33 @@ fn specific_vk(wp: WPARAM, lp: LPARAM) -> usize {
 }
 
 fn set_key(wp: WPARAM, lp: LPARAM, down: bool) {
-    let vk = specific_vk(wp, lp);
+    set_vk(specific_vk(wp, lp), down);
+}
+
+/// Debug (control `key <input> [ms]`): a key (virtual-key code, modifiers
+/// by their left/right codes) or a mouse button (bit, as `MOUSE_BUTTONS`)
+/// held for `ms` as if pressed in the window.
+pub fn inject_input(vk: Option<u8>, button: Option<u8>, ms: u64) {
+    let set = move |down: bool| {
+        if let Some(vk) = vk {
+            set_vk(vk as usize, down);
+        }
+        if let Some(b) = button {
+            if down {
+                MOUSE_BUTTONS.fetch_or(1 << b, Ordering::Relaxed);
+            } else {
+                MOUSE_BUTTONS.fetch_and(!(1 << b), Ordering::Relaxed);
+            }
+        }
+    };
+    set(true);
+    let _ = std::thread::Builder::new().name("key-inject".into()).spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(ms));
+        set(false);
+    });
+}
+
+fn set_vk(vk: usize, down: bool) {
     KEYS[vk].store(down, Ordering::Relaxed);
     // The generic modifier is down while either side is.
     let generic = match vk {

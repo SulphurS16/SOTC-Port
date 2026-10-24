@@ -13549,9 +13549,12 @@ impl Renderer {
     pub fn housekeeping(&mut self) {
         self.free_retired();
         let frame = super::FRAMES.load(std::sync::atomic::Ordering::Relaxed);
-        if frame < self.next_trim || self.cx.recording || self.cx.rendering.is_some() || crate::tune::get(crate::tune::EVICT) == 0 {
+        // (A pass the control command `evict` asked for: now, at its age.)
+        let forced = EVICT_NOW.load(std::sync::atomic::Ordering::Relaxed);
+        if (frame < self.next_trim && forced < 0) || self.cx.recording || self.cx.rendering.is_some() || crate::tune::get(crate::tune::EVICT) == 0 {
             return;
         }
+        let forced = (forced >= 0 && EVICT_NOW.compare_exchange(forced, -1, std::sync::atomic::Ordering::Relaxed, std::sync::atomic::Ordering::Relaxed).is_ok()).then_some(forced as u64);
         self.next_trim = frame + 30;
         // Generations of bases with no image left go (`ImgState::base_gen`;
         // rarely: texture paths recorded at dropped bases are checked again).
@@ -13574,21 +13577,21 @@ impl Renderer {
             }
             img!(self).image_pool_n = 0;
         }
-        let age = EVICT_AGE[self.pressure as usize];
+        let age = forced.unwrap_or(EVICT_AGE[self.pressure as usize]);
         // (Not recording: every command of this renderer using these has been
         // submitted; the other renderer's: `retire_shared`.)
         let seq = self.last_seq;
-        // Image eviction is opt-in (SOTC_EVICT_IMAGES=1): under VRAM pressure 3
-        // on the development machine (budget 2.6 GB while another process used
-        // the GPU), evicting CPU-sourced textures left the title screen's 3D
-        // background black or garbage with ~600 ms GPU stalls; keeping the
-        // images (mirror windows still released) rendered correctly. Root
-        // cause not found yet (shadow copies excluded: still black).
-        // SOTC_EVICT_WINDOWS=0 keeps idle VRAM mirror windows; SOTC_EVICT_SHADOWS=0
-        // keeps shadow copies when images are evicted.
-        static IMAGES: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        // Image eviction: `tune evict_images` (SOTC_EVICT_IMAGES, on). Another port
+        // port has it off: there, under VRAM pressure 3 (budget 2.6 GB while
+        // another process used the GPU), evicting CPU-sourced textures left
+        // the title screen's 3D background black or garbage with ~600 ms GPU
+        // stalls (root cause not found; shadow copies excluded: still black).
+        // In SotC evicted textures come back right (run 20261024-151625:
+        // forced passes of everything evictable, three area changes).
+        // SOTC_EVICT_WINDOWS=0 keeps idle VRAM mirror windows;
+        // SOTC_EVICT_SHADOWS=0 keeps shadow copies when images are evicted.
         static WINDOWS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let evict_images = *IMAGES.get_or_init(|| std::env::var("SOTC_EVICT_IMAGES").is_ok_and(|v| v == "1"));
+        let evict_images = forced.is_some() || crate::tune::get(crate::tune::EVICT_IMAGES) != 0;
         let release_windows = *WINDOWS.get_or_init(|| std::env::var("SOTC_EVICT_WINDOWS").map(|v| v != "0").unwrap_or(true));
         static SHADOWS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let evict_shadows = *SHADOWS.get_or_init(|| std::env::var("SOTC_EVICT_SHADOWS").map(|v| v != "0").unwrap_or(true));
@@ -13621,7 +13624,7 @@ impl Renderer {
             })
             .map(|(k, i)| (i.last_used, i.bytes, *k))
             .collect();
-        if self.pressure < 2 {
+        if self.pressure < 2 && forced.is_none() {
             candidates.sort_unstable_by_key(|c| c.0);
             // (Small textures under a cap of their own: cheap to destroy, and
             // they arrive faster than the general cap would take them.)
@@ -13687,9 +13690,11 @@ impl Renderer {
             img!(self).shadows.retain(|sk, (dk, _)| !gone.contains(&sk.0) && !gone.contains(dk));
             self.evicted.0 += victims.len() as u64;
             self.evicted.1 += freed;
-            if any_big {
-                crate::info!("VRAM: evicted {} images unused for {age}+ frames ({} MiB; pressure {})", victims.len(), freed >> 20, self.pressure);
+            if any_big || forced.is_some() {
+                crate::info!("VRAM: evicted {} images unused for {age}+ frames ({} MiB; pressure {}){}", victims.len(), freed >> 20, self.pressure, if forced.is_some() { " on request" } else { "" });
             }
+        } else if forced.is_some() {
+            crate::info!("VRAM: no image unused for {age}+ frames to evict on request (pressure {})", self.pressure);
         }
         let mut released = 0;
         if self.pressure >= 2 && release_windows {
@@ -14729,6 +14734,12 @@ pub fn wb_log(what: &str, addr: u64, size: u64, seq: u64) {
 /// Debugging (control command `nostencil`): pixel shaders whose draws run
 /// without their stencil test (to see what a stencil-masked pass would do).
 pub static NOSTENCIL_PS: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+
+/// Debugging (control command `evict [age]`): an eviction pass at the next
+/// `housekeeping`, of the images unused for that many frames (0: all that
+/// are evictable), whatever `tune evict_images` and the VRAM pressure say;
+/// -1: none asked for.
+pub static EVICT_NOW: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(-1);
 
 /// Debugging (`SOTC_DUMP_BASES`, control command `dumpbases`): the guest
 /// bases `dump_images` limits itself to (None: not read yet; empty: all

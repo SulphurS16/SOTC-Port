@@ -1052,7 +1052,16 @@ pub const RING_EST: usize = 171;
 /// at a fiber's first run; fiber.rs).
 pub const FIBER_STACKS: usize = 172;
 
-const TABLE: [(&str, &str, i64); 173] = [
+/// CPU-sourced textures (and shadow copies) unused for `EVICT_AGE` frames
+/// at the VRAM pressure level are evicted (`SOTC_EVICT_IMAGES`, 1; render.rs
+/// `housekeeping`; control `evict [age]` forces a pass). Another port made it
+/// opt-in after evicted textures came back black on its title screen (cause
+/// not found there); in SotC two forced passes of all 1,068 evictable images
+/// and three area changes with eviction on rendered right, and Valus's arena
+/// held 5.2 GB of VRAM instead of 7.2 (run 20261024-151625).
+pub const EVICT_IMAGES: usize = 173;
+
+const TABLE: [(&str, &str, i64); 174] = [
     ("inbatch", "SOTC_INBATCH_WAITS", 1),
     ("batch_max", "SOTC_BATCH_MAX", 128),
     ("batch_idle", "SOTC_BATCH_IDLE", 64),
@@ -1226,6 +1235,7 @@ const TABLE: [(&str, &str, i64); 173] = [
     ("reg_cache", "SOTC_REG_CACHE", 1),
     ("ring_est", "SOTC_RING_EST", 1),
     ("fiber_stacks", "SOTC_FIBER_STACKS", 1),
+    ("evict_images", "SOTC_EVICT_IMAGES", 1),
 ];
 const UNSET: i64 = i64::MIN;
 static VALUES: [AtomicI64; TABLE.len()] = [const { AtomicI64::new(UNSET) }; TABLE.len()];

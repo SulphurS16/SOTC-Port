@@ -4,12 +4,15 @@
 //! with the defaults on first use), and a scripted timeline for
 //! reproducible runs.
 //!
-//! Default keyboard layout (window focused; sotc_config::bindings::DEFAULTS):
-//!   W/A/S/D move (Left Shift: walk) · Space jump (Triangle) · E or the left
-//!   button pick up / grab (Circle) · C or Enter crouch / confirm (Cross) ·
-//!   F or the right button tackle / throw (Square) · Q R1 · R L1 · X R2 ·
-//!   Z L2 · V R3 · B L3 · arrow keys d-pad · I/J/K/L camera · Escape pause /
-//!   back · Tab Options · T touchpad.
+//! Default keyboard layout (window focused; sotc_config::bindings::DEFAULTS;
+//! the game's Modern controls): W/A/S/D move (Left Ctrl: walk) · Space or
+//!   Enter jump / confirm (Cross) · left button or F attack (Square) · Left
+//!   Shift or Mouse4 grab (R2) · right button or Q aim, the sword's light
+//!   (R1) · E horse (Triangle) · C or Backspace roll / back (Circle) · R or
+//!   the middle button camera focus (L1) · V or Mouse5 view colossus (L2) ·
+//!   X R3 · B L3 · arrow keys or 1/P/2/3 d-pad (unequip, photo mode, ranged
+//!   weapon, sword) · I/J/K/L camera · Escape pause / back · Tab Options · M
+//!   world map (touchpad).
 //! Escape (`pause_back`) is Options while playing and Circle - back - in
 //! menus (`title_patches::in_menu`: title screen and main menu by the
 //! scripts' markers; pause menu, loading screens and most cutscenes by the

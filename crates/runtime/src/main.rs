@@ -458,6 +458,25 @@ fn poll_control(path: &Path, offset: &mut u64) {
                     _ => Err("mouse: expected <dx> <dy> [ms]".into()),
                 }
             }
+            "key" => {
+                // key <input> [ms]: a key or mouse button by its input.txt
+                // name (Space, LShift, E, MouseLeft, ...) held for ms (200 by
+                // default) as if pressed in the window: the bindings decide
+                // what the game sees.
+                let name = parts.next().unwrap_or("");
+                let ms = parts.next().and_then(|v| v.parse::<u64>().ok()).unwrap_or(200);
+                match sotc_config::bindings::parse_input(name) {
+                    Some(sotc_config::bindings::Input::Key(vk)) => {
+                        gpu::vk::window::inject_input(Some(vk), None, ms);
+                        Ok(())
+                    }
+                    Some(sotc_config::bindings::Input::Mouse(b)) => {
+                        gpu::vk::window::inject_input(None, Some(b), ms);
+                        Ok(())
+                    }
+                    _ => Err(format!("key: not a key or mouse button: {name:?}")),
+                }
+            }
             "hwwatch" => {
                 // hwwatch <addr> [len] [w] | hwwatch off (see exception.rs).
                 match parts.next().unwrap_or("") {
@@ -699,6 +718,14 @@ fn poll_control(path: &Path, offset: &mut u64) {
                 // lookups of images at the `dumpbases` bases (all without).
                 let n = parts.next().and_then(|v| v.parse().ok()).unwrap_or(200);
                 gpu::render::ALIAS_LOG.store(n, std::sync::atomic::Ordering::Relaxed);
+                Ok(())
+            }
+            "evict" => {
+                // evict [age]: an eviction pass now, of the CPU-sourced
+                // textures and shadow copies unused for `age` frames (0, the
+                // default: all of them), whatever `tune evict_images` says.
+                let age = parts.next().and_then(|v| v.parse::<i64>().ok()).unwrap_or(0).max(0);
+                gpu::render::EVICT_NOW.store(age, std::sync::atomic::Ordering::Relaxed);
                 Ok(())
             }
             "dumpraw" => {
