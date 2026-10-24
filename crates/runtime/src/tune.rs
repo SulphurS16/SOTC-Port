@@ -395,11 +395,16 @@ pub const WW_LOG: usize = 64;
 /// (graphics: each submission; compute: each doorbell), the blocks the
 /// previous round of its validations asked for and that are due are queried
 /// at once, in runs merged across gaps of up to this many 64 KiB blocks (0:
-/// each validation queries its own blocks; `SOTC_WW_BULK`, 16). Every query
+/// each validation queries its own blocks; `SOTC_WW_BULK`, 0). Every query
 /// that resets written pages costs a TLB flush on all cores (cave, 31%
 /// clock: ~37 us against ~9 us for one that finds none); the graphics CP
 /// made ~240 per frame, the same ones each frame. Cave: calls 296 -> 104 per
 /// frame, query time -45%, frame -2.5 to -3.4% (64 blocks: more pages, less gain).
+/// That was another port (its default 16). SotC's queries cost by page (~30-37
+/// ns each) and its rounds re-queried what the previous one asked plus the
+/// gaps: in Valus's arena 5.8 million pages a second with rounds, 3.0 without;
+/// write-watch time 150 -> 98 ms a second, frame median 109-114 -> 108 ms
+/// (A/B in one run, 20261024-173143).
 pub const WW_BULK: usize = 65;
 
 /// Microseconds the copy thread (`gpu::copier`) keeps polling for the next
@@ -1066,7 +1071,26 @@ pub const EVICT_IMAGES: usize = 173;
 /// render.rs `guard_read_ranges`; 0: by page).
 pub const GUARD_EXACT: usize = 174;
 
-const TABLE: [(&str, &str, i64); 175] = [
+/// Cold-block arming splits a run the OS refuses whole into the parts it
+/// can arm (`SOTC_ARM_SPLIT`, 0; writes.rs `arm_parts`; 0: the run is
+/// refused whole and its blocks count from zero again). Off: in Valus's arena
+/// the refused blocks were unmapped memory in the bulk rounds' gaps, single
+/// blocks refused as well; splitting only multiplied the attempts (runs
+/// 20261024-170652, -171822).
+pub const ARM_SPLIT: usize = 175;
+
+/// Shaders read their data-only scalar loads themselves (`analysis::
+/// analyze_ex`; `SOTC_GPU_SLOADS`, 0): 0 never - the CPU reads them when the
+/// command is prepared, waiting for pending GPU writes there -, 1 programs
+/// whose preparation waited for such a write (`shaders::note_gpu_loads`), 2
+/// every program. Off: in Valus's arena it ended the waits for the view
+/// matrix a compute shader writes each frame, but most waits left read
+/// texture descriptors that shader writes there too (`s_load_dwordx8` +0xa60
+/// as an `image_load_mip` T#), which the CPU must have; frame times the same
+/// within noise (A/B in one run, 20261024-175725).
+pub const GPU_SLOADS: usize = 176;
+
+const TABLE: [(&str, &str, i64); 177] = [
     ("inbatch", "SOTC_INBATCH_WAITS", 1),
     ("batch_max", "SOTC_BATCH_MAX", 128),
     ("batch_idle", "SOTC_BATCH_IDLE", 64),
@@ -1132,7 +1156,7 @@ const TABLE: [(&str, &str, i64); 175] = [
     ("delay_gfx_ns", "SOTC_DELAY_GFX_NS", 0),
     ("delay_cs_ns", "SOTC_DELAY_CS_NS", 0),
     ("ww_log", "SOTC_WW_LOG", 0),
-    ("ww_bulk", "SOTC_WW_BULK", 16),
+    ("ww_bulk", "SOTC_WW_BULK", 0),
     ("copy_spin_us", "SOTC_COPY_SPIN_US", 1000),
     ("target_cache", "SOTC_TARGET_CACHE", 1),
     ("dma_reg_bulk", "SOTC_DMA_REG_BULK", 1),
@@ -1242,6 +1266,8 @@ const TABLE: [(&str, &str, i64); 175] = [
     ("fiber_stacks", "SOTC_FIBER_STACKS", 1),
     ("evict_images", "SOTC_EVICT_IMAGES", 1),
     ("guard_exact", "SOTC_GUARD_EXACT", 1),
+    ("arm_split", "SOTC_ARM_SPLIT", 0),
+    ("gpu_sloads", "SOTC_GPU_SLOADS", 0),
 ];
 const UNSET: i64 = i64::MIN;
 static VALUES: [AtomicI64; TABLE.len()] = [const { AtomicI64::new(UNSET) }; TABLE.len()];

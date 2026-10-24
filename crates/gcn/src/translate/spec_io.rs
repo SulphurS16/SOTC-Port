@@ -4,8 +4,9 @@
 use super::{ImageDim, MrtSpec, NumClass, PsInput, ResSpec, Spec, Stage, TessRole, TessSpec};
 
 /// The layout of `Spec::encode`; files written with another are not read
-/// (1: another port's, without this port's translation switches).
-pub const SPEC_IO_VERSION: u32 = 2;
+/// (1: another port's, without this port's translation switches; 2: without
+/// `gpu_data_loads`).
+pub const SPEC_IO_VERSION: u32 = 3;
 
 /// Appends little-endian values to a byte vector.
 pub struct Writer<'a>(pub &'a mut Vec<u8>);
@@ -195,6 +196,7 @@ impl Spec {
         w.u32(self.salt);
         w.bool(self.wave_loops);
         w.bool(self.reg_cache);
+        w.bool(self.gpu_data_loads);
     }
 
     /// The specialization `encode` wrote, or None for bytes it did not.
@@ -278,6 +280,7 @@ impl Spec {
         let salt = r.u32()?;
         let wave_loops = r.bool()?;
         let reg_cache = r.bool()?;
+        let gpu_data_loads = r.bool()?;
         Some(Spec {
             stage,
             user_sgprs,
@@ -312,6 +315,7 @@ impl Spec {
             salt,
             wave_loops,
             reg_cache,
+            gpu_data_loads,
         })
     }
 }
@@ -356,6 +360,7 @@ mod tests {
             salt: 7,
             wave_loops: true,
             reg_cache: true,
+            gpu_data_loads: true,
         };
         let mut b = Vec::new();
         spec.encode(&mut b);

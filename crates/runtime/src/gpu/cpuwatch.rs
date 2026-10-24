@@ -65,7 +65,21 @@ fn all_read_write(lo: u64, hi: u64) -> bool {
     let mut a = lo;
     while a < hi {
         let mut mbi: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
-        if unsafe { VirtualQuery(a as _, &mut mbi, std::mem::size_of::<MEMORY_BASIC_INFORMATION>()) } == 0 || mbi.State != MEM_COMMIT || mbi.Protect != PAGE_READWRITE {
+        let n = unsafe { VirtualQuery(a as _, &mut mbi, std::mem::size_of::<MEMORY_BASIC_INFORMATION>()) };
+        if n == 0 || mbi.State != MEM_COMMIT || mbi.Protect != PAGE_READWRITE {
+            // (SOTC_PERF: the first refusals, with what the OS reported.)
+            static LOGGED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            if super::render::perf_on() && LOGGED.fetch_add(1, Ordering::Relaxed) < 16 {
+                crate::info!(
+                    "cold-block arming refused [{lo:#x}, {hi:#x}) at {a:#x}: query {n}, region {:#x}+{:#x} state {:#x} protect {:#x} type {:#x} (allocation {:#x})",
+                    mbi.BaseAddress as u64,
+                    mbi.RegionSize,
+                    mbi.State,
+                    mbi.Protect,
+                    mbi.Type,
+                    mbi.AllocationBase as u64
+                );
+            }
             if mbi.State != MEM_COMMIT {
                 REFUSALS[1].fetch_add(1, Ordering::Relaxed);
             } else {

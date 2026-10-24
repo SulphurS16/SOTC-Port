@@ -274,6 +274,10 @@ pub struct Spec {
     /// driver compiles (the largest compute shaders had ~2.8 loads and ~2.5
     /// bitcasts per GCN instruction).
     pub reg_cache: bool,
+    /// The plan was made with `analysis::analyze_ex(.., true)`: scalar loads
+    /// of data only are read through windows at run time. Part of the key
+    /// (the plan's resources differ); the manifest's replay analyzes alike.
+    pub gpu_data_loads: bool,
     /// How buffer stores mark their pages (`mem::mark_dirty`): 1 = kept per
     /// invocation and flushed when a store moves on to another bitmap word
     /// and before the program ends; 0 = one subgroup-coalesced mark per store
@@ -2395,6 +2399,7 @@ mod tests {
             salt: 0,
             wave_loops: false,
             reg_cache: true,
+            gpu_data_loads: false,
             page_marks: 1,
         }
     }

@@ -242,7 +242,7 @@ fn translated(rec: &StageRec) -> Result<Arc<gcn::translate::Output>, String> {
     }
     let main = gcn::decode_program(&rec.main).map_err(|e| e.0)?;
     let code = if rec.fetch.is_empty() { main } else { gcn::translate::inline_fetch(&main, &gcn::decode_program(&rec.fetch).map_err(|e| e.0)?) };
-    let plan = gcn::analysis::analyze(&code, rec.user_sgprs, rec.addr);
+    let plan = gcn::analysis::analyze_ex(&code, rec.user_sgprs, rec.addr, rec.spec.gpu_data_loads);
     if !plan.errors.is_empty() {
         return Err(plan.errors.join("; "));
     }
@@ -410,6 +410,7 @@ mod tests {
             salt: 0,
             wave_loops: true,
             reg_cache: true,
+            gpu_data_loads: false,
         };
         let rec = StageRec { code_hash: 7, key_hash: 9, addr: 0x1130_0000, user_sgprs: 4, main: vec![0xBF81_0000], fetch: Vec::new(), spec: spec.clone() };
         let mut file = Vec::new();

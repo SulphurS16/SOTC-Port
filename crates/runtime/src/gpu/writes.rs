@@ -37,6 +37,25 @@ fn arm_after() -> u32 {
     crate::tune::get(crate::tune::ARM_AFTER).clamp(1, 64) as u32
 }
 
+/// Arms the blocks [lo, hi) where it can (`cpuwatch::arm`), appending
+/// (lo, hi, armed) parts: with `tune arm_split` (off) a run refused whole -
+/// a page in it not committed read-write, a lazy write-back range
+/// overlapping - is split in halves down to single blocks. In Valus's arena
+/// ~25,000 blocks a second qualified and were refused (run
+/// 20261024-165507), but they were unmapped memory in the bulk rounds'
+/// merged gaps: refused one by one as well, the splits only cost time.
+fn arm_parts(lo: u64, hi: u64, out: &mut smallvec::SmallVec<[(u64, u64, bool); 8]>) {
+    if cpuwatch::arm(lo << BLOCK_SHIFT, hi << BLOCK_SHIFT) {
+        out.push((lo, hi, true));
+    } else if hi - lo == 1 || crate::tune::get(crate::tune::ARM_SPLIT) == 0 {
+        out.push((lo, hi, false));
+    } else {
+        let mid = lo + (hi - lo) / 2;
+        arm_parts(lo, mid, out);
+        arm_parts(mid, hi, out);
+    }
+}
+
 /// Per chunk: blocks armed (one bit each), and per block its consecutive
 /// unwritten queries and how often it was written while armed.
 struct Watch {
@@ -412,8 +431,12 @@ impl WriteTracker {
         if perf {
             st[5] = arm.iter().map(|r| r.1 - r.0).sum();
         }
-        for (lo, hi) in arm {
-            if !cpuwatch::arm(lo << BLOCK_SHIFT, hi << BLOCK_SHIFT) {
+        let mut parts: smallvec::SmallVec<[(u64, u64, bool); 8]> = smallvec::SmallVec::new();
+        for &(lo, hi) in &arm {
+            arm_parts(lo, hi, &mut parts);
+        }
+        for (lo, hi, armed) in parts {
+            if !armed {
                 st[6] += hi - lo;
                 if perf {
                     use std::sync::atomic::Ordering::Relaxed;
@@ -422,12 +445,19 @@ impl WriteTracker {
                     REFUSED_PAGES[1].fetch_add(tracked, Relaxed);
                     REFUSED_PAGES[2].fetch_add(protected, Relaxed);
                 }
-                // (Not armable: counted from zero again.)
+                // (Not armable: counted from zero again; with `arm_split`
+                // also a strike - the threshold doubles -, else the parts a
+                // split leaves are tried again every few epochs: bulk
+                // rounds 75 -> 200 ms a second, run 20261024-170652.)
+                let split = crate::tune::get(crate::tune::ARM_SPLIT) != 0;
                 for b in lo..hi {
                     if let Some(w) = self.watch.get_mut(&(b >> (CHUNK_SHIFT - BLOCK_SHIFT))) {
                         let i = b as usize & (CHUNK_BLOCKS - 1);
                         w.clean[i] = 0;
                         w.refused |= 1 << i;
+                        if split {
+                            w.strikes[i] = (w.strikes[i] + 1).min(6);
+                        }
                     }
                 }
                 continue;

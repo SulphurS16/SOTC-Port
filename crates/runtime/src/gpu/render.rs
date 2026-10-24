@@ -5864,7 +5864,7 @@ impl Renderer {
     /// `guard_reads` over several lists (the stages' reads, without
     /// collecting them into one per command).
     fn guard_reads_parts(&mut self, parts: &[&[u64]]) -> bool {
-        self.guard_reads_impl(parts, false)
+        self.guard_reads_impl(parts, false, &[])
     }
 
     /// `guard_reads_parts` for preparations' reads (`Prepared::mem_reads`,
@@ -5874,8 +5874,11 @@ impl Renderer {
     /// read descriptors next to GPU-written data waited for ~90% of ~360
     /// synchronizations a second in Valus's arena, ~20% of the graphics
     /// thread's time (run 20261024-162258).
-    fn guard_read_ranges(&mut self, parts: &[&[u64]]) -> bool {
-        self.guard_reads_impl(parts, crate::tune::get(crate::tune::GUARD_EXACT) != 0)
+    /// `codes`: the stages' program hashes, by part: a program whose reads
+    /// overlapped a pending write reads its data-only scalar loads itself
+    /// from then on (`shaders::note_gpu_loads`).
+    fn guard_read_ranges(&mut self, parts: &[&[u64]], codes: &[u64]) -> bool {
+        self.guard_reads_impl(parts, crate::tune::get(crate::tune::GUARD_EXACT) != 0, codes)
     }
 
     /// The newest batch with a pending GPU write overlapping guest [lo, hi):
@@ -5890,7 +5893,7 @@ impl Renderer {
         mem!(self).pending_exact.iter().rev().filter(|e| e.0 > done && (s == open || e.0 <= s)).find(|e| e.1.iter().any(ov)).map(|e| e.0)
     }
 
-    fn guard_reads_impl(&mut self, parts: &[&[u64]], exact: bool) -> bool {
+    fn guard_reads_impl(&mut self, parts: &[&[u64]], exact: bool, codes: &[u64]) -> bool {
         if parts.iter().all(|r| r.is_empty()) {
             return false;
         }
@@ -5898,8 +5901,9 @@ impl Renderer {
         let mut need = if mem!(self).gpu_pending_all > done { mem!(self).gpu_pending_all } else { 0 };
         let open = self.open_seq;
         let (mut own, mut other) = (need == open, need >= OPEN_MIN && need != open);
+        let mut overlapped = 0u32;
         if exact {
-            for pair in parts.iter().flat_map(|r| r.chunks_exact(2)) {
+            for (part, pair) in parts.iter().enumerate().flat_map(|(i, r)| r.chunks_exact(2).map(move |p| (i, p))) {
                 let (lo, hi) = (pair[0], pair[1].max(pair[0] + 1));
                 for page in (lo >> 12)..=((hi - 1) >> 12) {
                     let Some(s) = mem!(self).gpu_pending_pages.get(page).filter(|&s| s > done) else { continue };
@@ -5913,6 +5917,7 @@ impl Renderer {
                         Some(q) => {
                             own |= q == open;
                             need = need.max(q);
+                            overlapped |= 1 << part.min(31);
                         }
                         None => {
                             GUARD_EXACT_SKIPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -5955,6 +5960,11 @@ impl Renderer {
         }
         if need == 0 {
             return false;
+        }
+        for (i, &c) in codes.iter().enumerate() {
+            if overlapped >> i.min(31) & 1 != 0 {
+                shaders::note_gpu_loads(c);
+            }
         }
         self.prepare_syncs += 1;
         if perf_on() {
@@ -10458,7 +10468,7 @@ impl Renderer {
         self.cx.prep_vs = vs.addr;
         for _ in 0..3 {
             let ps_reads: &[u64] = ps.as_ref().map_or(&[], |p| &p.mem_reads[..]);
-            if !self.guard_read_ranges(&[&vs.mem_reads[..], ps_reads]) {
+            if !self.guard_read_ranges(&[&vs.mem_reads[..], ps_reads], &[vs.code_hash, ps.as_ref().map_or(0, |p| p.code_hash)]) {
                 break;
             }
             self.begin();
@@ -11639,7 +11649,7 @@ impl Renderer {
         self.cx.prep_shader = hs.addr;
         self.cx.prep_vs = ls.addr;
         for _ in 0..3 {
-            if !self.guard_read_ranges(&[&ls.mem_reads[..], &hs.mem_reads[..]]) {
+            if !self.guard_read_ranges(&[&ls.mem_reads[..], &hs.mem_reads[..]], &[ls.code_hash, hs.code_hash]) {
                 break;
             }
             self.begin();
@@ -11760,7 +11770,7 @@ impl Renderer {
         self.cx.prep_shader = cs.addr;
         self.cx.prep_vs = 0;
         for _ in 0..3 {
-            if !self.guard_read_ranges(&[&cs.mem_reads[..]]) {
+            if !self.guard_read_ranges(&[&cs.mem_reads[..]], &[cs.code_hash]) {
                 break;
             }
             self.begin();

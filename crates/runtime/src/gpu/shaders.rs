@@ -822,6 +822,36 @@ struct Analyzed {
 
 static ANALYZED: Mutex<Option<FastMap<(u64, u64, u16), Arc<Analyzed>>>> = Mutex::new(None);
 
+/// Programs (code hashes) whose preparation waited for a GPU write overlapping
+/// what it read (`render::guard_read_ranges`): prepared with their data-only
+/// scalar loads read by the shader (`tune gpu_sloads` 1).
+static GPU_LOADS: Mutex<Option<std::collections::HashSet<u64>>> = Mutex::new(None);
+static GPU_LOADS_N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Program `code_hash` from now on reads its data-only scalar loads itself
+/// (`tune gpu_sloads` 1; logged once per program).
+pub fn note_gpu_loads(code_hash: u64) {
+    if crate::tune::get(crate::tune::GPU_SLOADS) != 1 {
+        return;
+    }
+    if GPU_LOADS.lock().get_or_insert_with(Default::default).insert(code_hash) {
+        let n = GPU_LOADS_N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        if n <= 32 {
+            crate::info!("shader {code_hash:#x}: its preparation waited for a GPU write it read; its data-only scalar loads are read by the shader from now on ({n} programs)");
+        }
+    }
+}
+
+/// Whether program `code_hash` is prepared with `analysis::analyze_ex(.., true)`
+/// (`tune gpu_sloads`: 0 never, 1 programs `note_gpu_loads` named, 2 all).
+fn gpu_loads_for(code_hash: u64) -> bool {
+    match crate::tune::get(crate::tune::GPU_SLOADS) {
+        0 => false,
+        1 => GPU_LOADS_N.load(std::sync::atomic::Ordering::Relaxed) > 0 && GPU_LOADS.lock().as_ref().is_some_and(|s| s.contains(&code_hash)),
+        _ => true,
+    }
+}
+
 /// Recognizes the engine's scatter kernel: per workgroup a record {dst dword
 /// index, src dword index, count - 1} is loaded from buffer R; lanes
 /// 0..=count copy src[src + lane] to dst[dst + lane] (bounded by the
@@ -1069,7 +1099,9 @@ pub fn prepare_tess(sr: &StageRegs, mut tess: TessSpec) -> Result<Prepared, Stri
         (Stage::Fragment, _) => "ps",
         (Stage::Compute, _) => "cs",
     };
-    let akey = (code_hash, addr, user_sgprs);
+    let gpu_loads = gpu_loads_for(code_hash);
+    // (The data-only-loads variant has its own plan: a key of its own.)
+    let akey = (code_hash ^ if gpu_loads { 0x9e37_79b9_7f4a_7c15 } else { 0 }, addr, user_sgprs);
     let cached = ANALYZED.lock().as_ref().and_then(|m| m.get(&akey).cloned());
     let analyzed = match cached {
         Some(a) => a,
@@ -1088,7 +1120,7 @@ pub fn prepare_tess(sr: &StageRegs, mut tess: TessSpec) -> Result<Prepared, Stri
                 Some((f, _, _)) => Arc::new(translate::inline_fetch(&main, f)),
                 None => main.clone(),
             };
-            let plan = analysis::analyze(&code, user_sgprs, addr);
+            let plan = analysis::analyze_ex(&code, user_sgprs, addr, gpu_loads);
             let mut res_pcs = vec![Vec::new(); plan.resources.len()];
             for (&pc, &(r, s)) in &plan.inst_res {
                 if let Some(v) = res_pcs.get_mut(r) {
@@ -1238,6 +1270,7 @@ pub fn prepare_tess(sr: &StageRegs, mut tess: TessSpec) -> Result<Prepared, Stri
         salt: if salt_applies(addr, analyzed.code.len()) { spirv_salt() } else { 0 },
         wave_loops: crate::tune::get(crate::tune::WAVE_LOOPS) != 0,
         reg_cache: crate::tune::get(crate::tune::REG_CACHE) != 0,
+        gpu_data_loads: gpu_loads,
         page_marks: crate::tune::get(crate::tune::PAGE_MARKS).clamp(0, 3) as u8,
     };
     match sr.stage {

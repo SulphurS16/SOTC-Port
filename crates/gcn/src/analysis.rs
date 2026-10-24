@@ -368,6 +368,65 @@ fn src_operand64(st: &State, ins: &Inst, op: u16) -> (Prov, Prov) {
 
 /// Runs the analysis. `user_sgprs` is the number of user-data SGPRs (s0..).
 pub fn analyze(code: &[Inst], user_sgprs: u16, code_base: u64) -> Plan {
+    analyze_with(code, user_sgprs, code_base, &BTreeSet::new())
+}
+
+/// `analyze`; with `gpu_data_loads` the CPU-resolved scalar loads whose
+/// dwords are only data - no resource descriptor, pointer or CPU-evaluated
+/// value is made of them (`data_only_loads`) - are read by the shader at run
+/// time through a window at their pointer, as loads with run-time offsets
+/// are, instead of by the CPU when the draw is prepared
+/// (`translate::Spec::gpu_data_loads`): GPU-written data there (a view
+/// matrix a compute shader writes each frame) then needs no wait for the GPU.
+pub fn analyze_ex(code: &[Inst], user_sgprs: u16, code_base: u64, gpu_data_loads: bool) -> Plan {
+    let plan = analyze_with(code, user_sgprs, code_base, &BTreeSet::new());
+    if !gpu_data_loads {
+        return plan;
+    }
+    let pcs = data_only_loads(&plan);
+    if pcs.is_empty() {
+        return plan;
+    }
+    analyze_with(code, user_sgprs, code_base, &pcs)
+}
+
+/// Instruction pcs of the CPU-resolved scalar loads (`Plan::inst_load`) whose
+/// dwords no resource descriptor, pointer or CPU-evaluated value is made of,
+/// and that fit a window at their pointer (`WINDOW_BYTES`).
+fn data_only_loads(plan: &Plan) -> BTreeSet<u32> {
+    let used = |l: &ScalarLoad| {
+        let hit = |p: &Ptr, o: u32| *p == l.ptr && o >= l.offset && o < l.offset + 4 * l.dwords;
+        plan.resources.iter().any(|r| r.dwords.iter().any(|d| prov_uses(d, &hit)))
+            || plan.loads.iter().any(|x| ptr_uses(&x.ptr, &hit))
+            || plan.values.iter().any(|v| prov_uses(v, &hit))
+    };
+    plan.inst_load.iter().filter(|&(_, &k)| !used(&plan.loads[k])).map(|(&pc, _)| pc).collect()
+}
+
+/// Whether `p` is made of a dword `hit` names (pointer, byte offset).
+fn prov_uses(p: &Prov, hit: &dyn Fn(&Ptr, u32) -> bool) -> bool {
+    match p {
+        Prov::Unknown | Prov::User(_) | Prov::Const(_) => false,
+        Prov::Mem(ptr, o) => hit(ptr, *o) || ptr_uses(ptr, hit),
+        Prov::PtrLo(ptr, _) | Prov::PtrHi(ptr, _) => ptr_uses(ptr, hit),
+        Prov::Op(_, ab) => prov_uses(&ab.0, hit) || prov_uses(&ab.1, hit),
+        Prov::DynLo(x) => prov_uses(x, hit),
+        Prov::DynHi(lh) => prov_uses(&lh.0, hit) || prov_uses(&lh.1, hit),
+    }
+}
+
+/// Whether pointer `p` is made of a dword `hit` names.
+fn ptr_uses(p: &Ptr, hit: &dyn Fn(&Ptr, u32) -> bool) -> bool {
+    match p {
+        Ptr::User(_) | Ptr::Abs(_) => false,
+        // (A pointer loaded from memory: its dwords at `o`, `o` + 4.)
+        Ptr::Mem(inner, o) => hit(inner, *o) || hit(inner, o + 4) || ptr_uses(inner, hit),
+        Ptr::Pair(ab) => prov_uses(&ab.0, hit) || prov_uses(&ab.1, hit),
+    }
+}
+
+/// `analyze` with the scalar loads at `gpu` read through windows (`analyze_ex`).
+fn analyze_with(code: &[Inst], user_sgprs: u16, code_base: u64, gpu: &BTreeSet<u32>) -> Plan {
     let mut init = State { s: vec![Prov::Unknown; 128], lanes: Vec::new(), scc: Prov::Unknown, ptr_add: None, v: Vec::new(), vcc_lo_of: None };
     for i in 0..user_sgprs.min(16) {
         init.s[i as usize] = Prov::User(i);
@@ -430,7 +489,7 @@ pub fn analyze(code: &[Inst], user_sgprs: u16, code_base: u64) -> Plan {
         queued[b] = false;
         let mut st = entry[b].clone().unwrap();
         for ins in &code[starts[b]..end(b)] {
-            step(&mut st, ins, code_base, &mut scratch);
+            step(&mut st, ins, code_base, gpu, &mut scratch);
         }
         scratch = Plan::default();
         for &sb in &succ[b] {
@@ -452,7 +511,7 @@ pub fn analyze(code: &[Inst], user_sgprs: u16, code_base: u64) -> Plan {
     for b in 0..starts.len() {
         let Some(mut st) = entry[b].clone() else { continue };
         for ins in &code[starts[b]..end(b)] {
-            step(&mut st, ins, code_base, &mut plan);
+            step(&mut st, ins, code_base, gpu, &mut plan);
         }
     }
     for (i, r) in plan.resources.iter().enumerate() {
@@ -505,7 +564,7 @@ fn vector_ptr_add(st: &mut State, op: u16, vdst: u16, a: Prov, b: Prov, carry_in
 }
 
 /// Transfer function of one instruction (records resources/loads in `plan`).
-fn step(st: &mut State, ins: &Inst, code_base: u64, plan: &mut Plan) {
+fn step(st: &mut State, ins: &Inst, code_base: u64, gpu: &BTreeSet<u32>, plan: &mut Plan) {
     // Operands of the tracked vector ops, read before the destination dies.
     let vsrc = |st: &State, op: u16| if op >= crate::OP_VGPR0 { st.vget(op - crate::OP_VGPR0) } else { src_operand(st, ins, op) };
     let (va, vb) = match ins.enc {
@@ -780,6 +839,16 @@ fn step(st: &mut State, ins: &Inst, code_base: u64, plan: &mut Plan) {
                     }
                     // s_load_dword*: memory through a pointer.
                     match (st.ptr(ins.smrd_sbase()), off) {
+                        // (Data only, `analyze_ex`: read in the shader through
+                        // a window at the pointer, at the constant offset.)
+                        (Some((p, bias)), Some(o)) if gpu.contains(&ins.pc) && o.saturating_add(4 * n) <= WINDOW_BYTES => {
+                            let dwords = vec![Prov::PtrLo(p.clone(), bias), Prov::PtrHi(p, bias), Prov::Const(WINDOW_BYTES), Prov::Const(WINDOW_DWORD3)];
+                            let r = plan.resource(Resource { kind: ResKind::Buffer, dwords, written: false, read: true, formatted: false });
+                            plan.inst_res.insert(ins.pc, (r, None));
+                            for k in 0..n {
+                                st.set(d + k as u16, Prov::Unknown);
+                            }
+                        }
                         (Some((p, bias)), Some(o)) => {
                             let o = o.wrapping_add(bias);
                             let idx = plan.loads.iter().position(|l| l.ptr == p && l.offset == o && l.dwords == n).unwrap_or_else(|| {
@@ -1036,6 +1105,32 @@ mod tests {
         let (r, _) = plan.inst_res[&0];
         assert_eq!(
             plan.resources[r].dwords,
+            vec![Prov::PtrLo(Ptr::User(0), 0), Prov::PtrHi(Ptr::User(0), 0), Prov::Const(WINDOW_BYTES), Prov::Const(WINDOW_DWORD3)]
+        );
+    }
+
+    /// With `analyze_ex(.., true)` a scalar load of data only is read through
+    /// a window; a load whose dwords make a descriptor stays on the CPU.
+    #[test]
+    fn data_only_loads_use_windows() {
+        let code = [
+            0xC082_0100, // s_load_dwordx4 s[4:7], s[0:1], 0x0 (a V#)
+            0xC044_0104, // s_load_dwordx2 s[8:9], s[0:1], 0x4 (data)
+            0xC205_0500, // s_buffer_load_dword s10, s[4:7], 0x0
+            0x7E02_0208, // v_mov_b32 v1, s8
+            0xBF81_0000, // s_endpgm
+        ];
+        let p = crate::decode_program(&code).unwrap();
+        let cpu = analyze(&p, 2, 0);
+        assert!(cpu.errors.is_empty(), "{:?}", cpu.errors);
+        assert_eq!(cpu.loads.len(), 2, "{:?}", cpu.loads);
+        let gpu = analyze_ex(&p, 2, 0, true);
+        assert!(gpu.errors.is_empty(), "{:?}", gpu.errors);
+        assert_eq!(gpu.loads.len(), 1, "{:?}", gpu.loads);
+        assert!(gpu.inst_load.contains_key(&0) && !gpu.inst_load.contains_key(&4));
+        let (r, _) = gpu.inst_res[&4];
+        assert_eq!(
+            gpu.resources[r].dwords,
             vec![Prov::PtrLo(Ptr::User(0), 0), Prov::PtrHi(Ptr::User(0), 0), Prov::Const(WINDOW_BYTES), Prov::Const(WINDOW_DWORD3)]
         );
     }
