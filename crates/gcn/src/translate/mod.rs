@@ -2545,6 +2545,24 @@ mod tests {
     }
 
     #[test]
+    fn cndmask_applies_source_negation() {
+        // v_cndmask_b32 v1, -v3, -v1, vcc (VOP3, PreRenderFur's barycentric
+        // fold); s_endpgm -- both selected values have their sign flipped.
+        let code = crate::decode_program(&[0xD200_0001, 0x61AA_0303, 0xBF81_0000]).unwrap();
+        assert_eq!(code[0].name(), "v_cndmask_b32");
+        let plan = crate::analysis::analyze(&code, 0, 0);
+        let spec = Spec { stage: Stage::Compute, cs_local_size: [64, 1, 1], ..vertex_spec(0) };
+        let out = translate(&code, &plan, &spec).unwrap();
+        let m = rspirv::dr::load_words(&out.spirv).unwrap();
+        let sign: Vec<Word> = m.types_global_values.iter().filter(|i| i.class.opcode == spirv::Op::Constant && i.operands.first() == Some(&Operand::LiteralBit32(0x8000_0000))).filter_map(|i| i.result_id).collect();
+        let insts: Vec<&rspirv::dr::Instruction> = m.functions.iter().flat_map(|f| f.blocks.iter()).flat_map(|b| b.instructions.iter()).collect();
+        let flips: Vec<Word> = insts.iter().filter(|i| i.class.opcode == spirv::Op::BitwiseXor && i.operands.iter().any(|o| matches!(o, Operand::IdRef(w) if sign.contains(w)))).filter_map(|i| i.result_id).collect();
+        assert_eq!(flips.len(), 2, "sign flips {flips:?}");
+        // The select picks between the two flipped values.
+        assert!(insts.iter().any(|i| i.class.opcode == spirv::Op::Select && flips.iter().all(|f| i.operands.contains(&Operand::IdRef(*f)))));
+    }
+
+    #[test]
     fn deferred_dirty_marking_leaves_the_stores_alone() {
         // buffer_store_dword v0, v1, s[0:3], 0 offen (three times); s_endpgm
         let store = [0xE070_1000, 0x8000_0001];

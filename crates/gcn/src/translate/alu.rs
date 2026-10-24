@@ -668,6 +668,26 @@ fn usrc(tr: &mut T, ins: &Inst, v: &V, k: usize) -> R<Word> {
     tr.operand(ins, v.src[k])
 }
 
+/// A 32-bit source of `v_cndmask_b32` / `v_mov_b32` with the VOP3 input
+/// modifiers applied to its bits, as the hardware does for these moves of
+/// floats (abs clears the sign bit, neg then flips it): the title's
+/// compiler selects negated values with them (`v_cndmask_b32 v1, -v3, -v1,
+/// vcc`; ignored, PreRenderFur's barycentrics summed to 1-3 and every
+/// colossus's fur stood off his body).
+fn msrc(tr: &mut T, ins: &Inst, v: &V, k: usize) -> R<Word> {
+    let mut x = tr.operand(ins, v.src[k])?;
+    let u = tr.t.u32;
+    if v.abs >> k & 1 != 0 {
+        let m = tr.u(0x7fff_ffff);
+        x = e(tr.b.bitwise_and(u, None, x, m))?;
+    }
+    if v.neg >> k & 1 != 0 {
+        let m = tr.u(0x8000_0000);
+        x = e(tr.b.bitwise_xor(u, None, x, m))?;
+    }
+    Ok(x)
+}
+
 /// 64-bit vector-instruction source (VGPR pair, SGPR pair or constant).
 fn vsrc64(tr: &mut T, ins: &Inst, op: u16) -> R<(Word, Word)> {
     if op >= 256 {
@@ -935,8 +955,8 @@ pub fn vector(tr: &mut T, ins: &Inst) -> R<()> {
         // ---- VOP2-derived (0x100 + op)
         0x100 => {
             // v_cndmask_b32
-            let a = usrc(tr, ins, &v, 0)?;
-            let b = usrc(tr, ins, &v, 1)?;
+            let a = msrc(tr, ins, &v, 0)?;
+            let b = msrc(tr, ins, &v, 1)?;
             let c = if v.vop3 { read_mask(tr, ins, v.src[2])? } else { read_mask(tr, ins, crate::OP_VCC_LO)? };
             let r = e(tr.b.select(u, None, c, b, a))?;
             uout(tr, &v, r)?;
@@ -1479,7 +1499,7 @@ pub fn vector(tr: &mut T, ins: &Inst) -> R<()> {
         0x181 | 0x189 => {
             let a = match ballot_read(tr, v.src[0])? {
                 Some(w) if v.op == 0x181 => w,
-                _ => usrc(tr, ins, &v, 0)?,
+                _ => msrc(tr, ins, &v, 0)?,
             };
             uout(tr, &v, a)?;
         }
