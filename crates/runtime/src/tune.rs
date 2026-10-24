@@ -1061,7 +1061,12 @@ pub const FIBER_STACKS: usize = 172;
 /// held 5.2 GB of VRAM instead of 7.2 (run 20261024-151625).
 pub const EVICT_IMAGES: usize = 173;
 
-const TABLE: [(&str, &str, i64); 174] = [
+/// Shader preparations wait for pending GPU writes only where one overlaps
+/// the bytes they read, not the whole 4 KiB page (`SOTC_GUARD_EXACT`, 1;
+/// render.rs `guard_read_ranges`; 0: by page).
+pub const GUARD_EXACT: usize = 174;
+
+const TABLE: [(&str, &str, i64); 175] = [
     ("inbatch", "SOTC_INBATCH_WAITS", 1),
     ("batch_max", "SOTC_BATCH_MAX", 128),
     ("batch_idle", "SOTC_BATCH_IDLE", 64),
@@ -1236,6 +1241,7 @@ const TABLE: [(&str, &str, i64); 174] = [
     ("ring_est", "SOTC_RING_EST", 1),
     ("fiber_stacks", "SOTC_FIBER_STACKS", 1),
     ("evict_images", "SOTC_EVICT_IMAGES", 1),
+    ("guard_exact", "SOTC_GUARD_EXACT", 1),
 ];
 const UNSET: i64 = i64::MIN;
 static VALUES: [AtomicI64; TABLE.len()] = [const { AtomicI64::new(UNSET) }; TABLE.len()];

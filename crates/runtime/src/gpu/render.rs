@@ -2705,6 +2705,10 @@ pub struct MemModel {
     /// Guest pages (4 KiB) with GPU writes that have not completed yet:
     /// page -> sequence number of the batch writing it.
     gpu_pending_pages: PageSeqs,
+    /// The exact [base, base+len) GPU writes of submitted batches that have
+    /// not completed, by batch (ascending): `guard_read_ranges` checks the
+    /// bytes a preparation read against them when a page is pending.
+    pending_exact: std::collections::VecDeque<(u64, Vec<(u64, u64)>)>,
     /// Batch with a pending GPU write too large to track by page.
     gpu_pending_all: u64,
     /// VRAM copies of read-only vertex/index data (`vcache_bind`).
@@ -3520,6 +3524,7 @@ pub fn init() -> Result<(), String> {
             pending_log: Vec::new(),
             writes: super::writes::WriteTracker::new(),
             gpu_pending_pages: PageSeqs::default(),
+            pending_exact: std::collections::VecDeque::new(),
             gpu_pending_all: 0,
             vcache: None,
             sparse_pool: None,
@@ -4175,6 +4180,10 @@ fn depth_stencil_writes(regs: &Regs) -> bool {
     let stencil = dctl & 1 != 0 && masks && regs.ctx(0xA10B) & 0xFF_FFFF != 0;
     depth || stencil || regs.ctx(0xA000) & 3 != 0
 }
+
+/// SOTC_PERF: pending pages a preparation read that no pending GPU write
+/// overlapped (`guard_read_ranges`: no synchronization for them).
+pub static GUARD_EXACT_SKIPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// SOTC_PERF: `reserve`'s submissions by the ring that was short (host,
 /// device): count, largest request, submissions of an empty batch.
@@ -4939,6 +4948,13 @@ impl Renderer {
         let m = mem!(self);
         for &(base, len) in &noted {
             m.gpu_pending_pages.renumber(base >> 12, ((base + len.max(1) - 1) >> 12) + 1, open, seq);
+        }
+        if !noted.is_empty() {
+            let done = *DONE.lock();
+            while m.pending_exact.front().is_some_and(|e| e.0 <= done) {
+                m.pending_exact.pop_front();
+            }
+            m.pending_exact.push_back((seq, noted.iter().copied().collect()));
         }
         if m.gpu_pending_all == open {
             m.gpu_pending_all = seq;
@@ -5848,6 +5864,33 @@ impl Renderer {
     /// `guard_reads` over several lists (the stages' reads, without
     /// collecting them into one per command).
     fn guard_reads_parts(&mut self, parts: &[&[u64]]) -> bool {
+        self.guard_reads_impl(parts, false)
+    }
+
+    /// `guard_reads_parts` for preparations' reads (`Prepared::mem_reads`,
+    /// [lo, hi) bounds pairs): a pending page counts only where a pending GPU
+    /// write overlaps the bytes read (`pending_overlap`; the other renderer
+    /// instance's open batch by page). By page alone, SotC's dispatches that
+    /// read descriptors next to GPU-written data waited for ~90% of ~360
+    /// synchronizations a second in Valus's arena, ~20% of the graphics
+    /// thread's time (run 20261024-162258).
+    fn guard_read_ranges(&mut self, parts: &[&[u64]]) -> bool {
+        self.guard_reads_impl(parts, crate::tune::get(crate::tune::GUARD_EXACT) != 0)
+    }
+
+    /// The newest batch with a pending GPU write overlapping guest [lo, hi):
+    /// this renderer's open batch when the page's newest writer `s` is it,
+    /// else submitted batches up to `s` that have not completed (`done`).
+    fn pending_overlap(&mut self, lo: u64, hi: u64, done: u64, s: u64, open: u64) -> Option<u64> {
+        let ov = |&(b, n): &(u64, u64)| b < hi && lo < b + n.max(1);
+        if s == open && (self.cx.pending_noted.iter().any(ov) || self.cx_park.pending_noted.iter().any(ov)) {
+            return Some(open);
+        }
+        // (A page the open batch wrote last may have older pending writers.)
+        mem!(self).pending_exact.iter().rev().filter(|e| e.0 > done && (s == open || e.0 <= s)).find(|e| e.1.iter().any(ov)).map(|e| e.0)
+    }
+
+    fn guard_reads_impl(&mut self, parts: &[&[u64]], exact: bool) -> bool {
         if parts.iter().all(|r| r.is_empty()) {
             return false;
         }
@@ -5855,12 +5898,36 @@ impl Renderer {
         let mut need = if mem!(self).gpu_pending_all > done { mem!(self).gpu_pending_all } else { 0 };
         let open = self.open_seq;
         let (mut own, mut other) = (need == open, need >= OPEN_MIN && need != open);
-        for &a in parts.iter().flat_map(|r| r.iter()) {
-            if let Some(s) = mem!(self).gpu_pending_pages.get(a >> 12) {
-                if s > done {
-                    own |= s == open;
-                    other |= s >= OPEN_MIN && s != open;
-                    need = need.max(s);
+        if exact {
+            for pair in parts.iter().flat_map(|r| r.chunks_exact(2)) {
+                let (lo, hi) = (pair[0], pair[1].max(pair[0] + 1));
+                for page in (lo >> 12)..=((hi - 1) >> 12) {
+                    let Some(s) = mem!(self).gpu_pending_pages.get(page).filter(|&s| s > done) else { continue };
+                    if s >= OPEN_MIN && s != open {
+                        other = true;
+                        need = need.max(s);
+                        continue;
+                    }
+                    let (plo, phi) = (lo.max(page << 12), hi.min((page + 1) << 12));
+                    match self.pending_overlap(plo, phi, done, s, open) {
+                        Some(q) => {
+                            own |= q == open;
+                            need = need.max(q);
+                        }
+                        None => {
+                            GUARD_EXACT_SKIPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        }
+                    }
+                }
+            }
+        } else {
+            for &a in parts.iter().flat_map(|r| r.iter()) {
+                if let Some(s) = mem!(self).gpu_pending_pages.get(a >> 12) {
+                    if s > done {
+                        own |= s == open;
+                        other |= s >= OPEN_MIN && s != open;
+                        need = need.max(s);
+                    }
                 }
             }
         }
@@ -10391,7 +10458,7 @@ impl Renderer {
         self.cx.prep_vs = vs.addr;
         for _ in 0..3 {
             let ps_reads: &[u64] = ps.as_ref().map_or(&[], |p| &p.mem_reads[..]);
-            if !self.guard_reads_parts(&[&vs.mem_reads[..], ps_reads]) {
+            if !self.guard_read_ranges(&[&vs.mem_reads[..], ps_reads]) {
                 break;
             }
             self.begin();
@@ -11572,7 +11639,7 @@ impl Renderer {
         self.cx.prep_shader = hs.addr;
         self.cx.prep_vs = ls.addr;
         for _ in 0..3 {
-            if !self.guard_reads_parts(&[&ls.mem_reads[..], &hs.mem_reads[..]]) {
+            if !self.guard_read_ranges(&[&ls.mem_reads[..], &hs.mem_reads[..]]) {
                 break;
             }
             self.begin();
@@ -11693,7 +11760,7 @@ impl Renderer {
         self.cx.prep_shader = cs.addr;
         self.cx.prep_vs = 0;
         for _ in 0..3 {
-            if !self.guard_reads(&cs.mem_reads) {
+            if !self.guard_read_ranges(&[&cs.mem_reads[..]]) {
                 break;
             }
             self.begin();

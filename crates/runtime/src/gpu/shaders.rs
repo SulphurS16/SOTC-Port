@@ -473,13 +473,19 @@ pub fn dry_valid(log: &DryLog) -> bool {
     true
 }
 
-/// Records a guest read for `Prepared::mem_reads`, whose users only look at
-/// pages: consecutive reads in one page are recorded once.
-fn note_read(addr: u64) {
+/// Records a guest read [lo, hi) for `Prepared::mem_reads` (bounds pairs,
+/// flattened): a read overlapping the previous one or within 64 bytes of it
+/// widens that one (descriptor tables are read in runs).
+fn note_read(lo: u64, hi: u64) {
     READS.with(|r| {
         let mut r = r.borrow_mut();
-        if r.last().is_none_or(|&l| l >> 12 != addr >> 12) {
-            r.push(addr);
+        let n = r.len();
+        if n >= 2 && lo <= r[n - 1] + 64 && hi + 64 >= r[n - 2] {
+            r[n - 2] = r[n - 2].min(lo);
+            r[n - 1] = r[n - 1].max(hi);
+        } else {
+            r.push(lo);
+            r.push(hi);
         }
     });
 }
@@ -525,7 +531,7 @@ fn guest_u32(addr: u64) -> Option<u32> {
     if addr % 4 != 0 || !mapped(addr, addr + 4) {
         return None;
     }
-    note_read(addr);
+    note_read(addr, addr + 4);
     let mut v = [unsafe { std::ptr::read_volatile(addr as *const u32) }];
     if DRY_ON.get() {
         dry_seen(addr, &mut v);
@@ -540,8 +546,7 @@ fn guest_read_words(addr: u64, out: &mut [u32]) -> bool {
     if addr % 4 != 0 || out.is_empty() || !mapped(addr, end) {
         return false;
     }
-    note_read(addr);
-    note_read(end - 4);
+    note_read(addr, end);
     for (k, w) in out.iter_mut().enumerate() {
         *w = unsafe { std::ptr::read_volatile((addr + 4 * k as u64) as *const u32) };
     }
@@ -555,8 +560,7 @@ fn guest_read_words(addr: u64, out: &mut [u32]) -> bool {
 fn guest_read_into(addr: Option<u64>, n: u32, out: &mut Vec<u32>) {
     match addr {
         Some(a) if a % 4 == 0 && mapped(a, a + 4 * n as u64) => {
-            note_read(a);
-            note_read(a + 4 * n.max(1) as u64 - 4);
+            note_read(a, a + 4 * n.max(1) as u64);
             let start = out.len();
             out.extend((0..n as u64).map(|k| unsafe { std::ptr::read_volatile((a + 4 * k) as *const u32) }));
             if DRY_ON.get() && n > 0 {
@@ -676,8 +680,9 @@ pub struct Prepared {
     /// Per resource: images used only by image_load / image_load_mip
     /// (integer texel coordinates, no sampler or size query).
     pub load_only: Arc<Vec<bool>>,
-    /// Guest addresses read while resolving descriptors and scalar loads
-    /// (record time): they must not have pending GPU writes.
+    /// Guest memory read while resolving descriptors and scalar loads
+    /// (record time), as [lo, hi) bounds pairs, flattened: it must not have
+    /// pending GPU writes (`Renderer::guard_read_ranges`).
     pub mem_reads: Vec<u64>,
     /// Hash of the program's code (with its fetch subroutine), see
     /// `code_hash_now`.
@@ -1421,4 +1426,25 @@ pub fn prepare_tess(sr: &StageRegs, mut tess: TessSpec) -> Result<Prepared, Stri
         }
     }
     Ok(Prepared { stage: sr.stage, addr, translated, resources, sgpr_data, written_buffers, read_buffers, res_pcs, load_only, mem_reads, code_hash, scatter, sparse_writes: None, utility, tess: tess.role, ring_bytes })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Preparation reads are recorded as [lo, hi) pairs: a read overlapping
+    /// the previous one or within 64 bytes of it widens it, others start a
+    /// new pair.
+    #[test]
+    fn reads_merge_into_ranges() {
+        READS.with(|r| r.borrow_mut().clear());
+        note_read(0x1000, 0x1020);
+        note_read(0x1020, 0x1040);
+        note_read(0x1080, 0x1090);
+        note_read(0x2000, 0x2004);
+        note_read(0x1ff0, 0x1ff8);
+        let got = READS.with(|r| r.borrow().clone());
+        assert_eq!(got, vec![0x1000, 0x1090, 0x1ff0, 0x2004]);
+        READS.with(|r| r.borrow_mut().clear());
+    }
 }
