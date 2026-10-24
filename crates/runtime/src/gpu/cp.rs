@@ -511,9 +511,16 @@ pub struct CommandProcessor {
     pub last_sync: u8,
 }
 
-/// The draw being recorded comes from an indirect draw packet (debugging,
-/// `tune idx_sync`).
-pub static INDIRECT_DRAW: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+thread_local! {
+    /// The draw this thread's CP is at comes from an indirect draw packet.
+    static INDIRECT_DRAW: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether the draw this thread's CP is at comes from an indirect draw
+/// packet (`prepahead`).
+pub fn indirect_draw() -> bool {
+    INDIRECT_DRAW.with(|c| c.get())
+}
 
 fn guest_ok(addr: u64, len: u64) -> bool {
     crate::mem::is_guest(addr, len)
@@ -1243,13 +1250,15 @@ impl CommandProcessor {
                 let mut n = max;
                 let count_at = (flags & 1 << 30 != 0).then(|| word(5) as u64 | (word(6) as u64 & 0xFFFF) << 32);
                 if let Some(ca) = count_at {
-                    self.order_access(hooks, ca, 4);
-                    n = if guest_ok(ca, 4) { unsafe { rd(ca) }.min(max) } else { 0 };
+                    if !self.dry {
+                        self.order_access(hooks, ca, 4);
+                    }
+                    n = if guest_ok(ca, 4) { self.arg_word(ca).min(max) } else { 0 };
                 }
                 let draw_index = (flags & 1 << 31 != 0).then_some(flags & 0xFFFF);
                 static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
                 let traced = super::render::trace_frame();
-                if traced || N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 16 {
+                if !self.dry && (traced || N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 16) {
                     crate::info!(
                         "{}FRAME {} indirect multi-draw: {n} draws (count {max}{}), stride {stride}, args at {:#x}, draw index SGPR {draw_index:x?} (body {body:x?})",
                         if traced { "" } else { "(not traced) " },
@@ -1518,12 +1527,12 @@ impl CommandProcessor {
             | op::MEM_SEMAPHORE
             | op::EVENT_WRITE
             | op::GET_LOD_STATS
-            | op::SET_PREDICATION
-            | op::DRAW_INDIRECT
-            | op::DRAW_INDEX_INDIRECT
-            | op::DRAW_INDIRECT_MULTI
-            | op::DRAW_INDEX_INDIRECT_MULTI
-            | op::DRAW_INDEX_INDIRECT_COUNT_MULTI => true,
+            | op::SET_PREDICATION => true,
+            // (Otherwise indirect draws run as the graphics CP runs them when
+            // it reads their arguments itself - prepared from the arguments
+            // in memory now, setting the same registers -, see
+            // `draw_indirect`.)
+            op::DRAW_INDIRECT | op::DRAW_INDEX_INDIRECT | op::DRAW_INDIRECT_MULTI | op::DRAW_INDEX_INDIRECT_MULTI | op::DRAW_INDEX_INDIRECT_COUNT_MULTI => crate::tune::get(crate::tune::PREP_INDIRECT) == 0,
             op::DISPATCH_INDIRECT => {
                 hooks.dry_dispatch_indirect(self);
                 true
@@ -2162,19 +2171,25 @@ impl CommandProcessor {
             self.stats.indirect_draws_gpu += 1;
             return;
         }
-        self.order_access(hooks, addr, len);
+        // (A dry run reads the arguments as they are now: its preparations
+        // hold for the graphics CP's draw when they are unchanged then.)
+        if !self.dry {
+            self.order_access(hooks, addr, len);
+        }
         if !guest_ok(addr, len) {
-            crate::error!("{}: indirect draw arguments at invalid address {:#x}", self.name, addr);
+            if !self.dry {
+                crate::error!("{}: indirect draw arguments at invalid address {:#x}", self.name, addr);
+            }
             return;
         }
-        let w: Vec<u32> = (0..len / 4).map(|i| unsafe { rd(addr + i * 4) }).collect();
+        let w: Vec<u32> = (0..len / 4).map(|i| self.arg_word(addr + i * 4)).collect();
         let (count, mut instances) = (w[0], w[1]);
         if instances == 0 && count != 0 && crate::tune::get(crate::tune::INDIRECT_FORCE) != 0 {
             instances = 1;
         }
         static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         let work = count as u64 * instances as u64;
-        if super::render::trace_frame() {
+        if !self.dry && super::render::trace_frame() {
             crate::info!(
                 "FRAME {} indirect draw args {:x?} at {:#x} (base vertex SGPR {vtx_loc:#x}, start instance SGPR {inst_loc:#x}){}",
                 if indexed { "indexed" } else { "auto" },
@@ -2183,11 +2198,13 @@ impl CommandProcessor {
                 if work == 0 { " (nothing to draw)" } else { "" }
             );
         }
-        if N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 24 || work > 1 << 26 {
+        if !self.dry && (N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 24 || work > 1 << 26) {
             crate::info!("{}: {} indirect draw args {:x?} at {:#x}", self.name, if indexed { "indexed" } else { "auto" }, w, addr);
         }
         if work > 1 << 26 || instances > 1 << 20 {
-            crate::error!("{}: indirect draw of {} vertices x {} instances skipped (implausible arguments)", self.name, count, instances);
+            if !self.dry {
+                crate::error!("{}: indirect draw of {} vertices x {} instances skipped (implausible arguments)", self.name, count, instances);
+            }
             return;
         }
         let (start, vtx_offset, start_inst) = if indexed { (w[2], w[3], w[4]) } else { (w[2], w[2], w[3]) };
@@ -2204,15 +2221,27 @@ impl CommandProcessor {
         // count from GPU-written arguments would multiply later draws).
         let saved = self.num_instances;
         self.num_instances = instances;
-        INDIRECT_DRAW.store(true, std::sync::atomic::Ordering::Relaxed);
+        INDIRECT_DRAW.with(|c| c.set(true));
         if indexed {
             let isz = if self.index_type == 1 { 4 } else { 2 };
             hooks.draw(self, "index2", count, self.index_base + start as u64 * isz);
         } else {
             hooks.draw(self, "auto", count, 0);
         }
-        INDIRECT_DRAW.store(false, std::sync::atomic::Ordering::Relaxed);
+        INDIRECT_DRAW.with(|c| c.set(false));
         self.num_instances = saved;
+    }
+
+    /// A dword of draw arguments at guest `addr` (mapped): a dry run's
+    /// through its overlay of the CP's own writes.
+    fn arg_word(&self, addr: u64) -> u32 {
+        if self.dry {
+            let mut w = [0u32];
+            super::shaders::dry_read(addr, &mut w);
+            w[0]
+        } else {
+            unsafe { rd(addr) }
+        }
     }
 
     /// DMA_DATA with GDS as source or destination (GDS addresses are byte

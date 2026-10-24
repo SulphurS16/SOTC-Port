@@ -1090,7 +1090,24 @@ pub const ARM_SPLIT: usize = 175;
 /// within noise (A/B in one run, 20261024-175725).
 pub const GPU_SLOADS: usize = 176;
 
-const TABLE: [(&str, &str, i64); 177] = [
+/// The prepare thread's dry run prepares indirect draws whose arguments the
+/// graphics CP reads itself, from the arguments in memory at that time
+/// (`SOTC_PREP_INDIRECT`, 1; `prepahead`): 0 skips them as before
+/// 2026-10-24, when they were ~5,000 a second of the graphics CP's own
+/// preparations in gameplay.
+pub const PREP_INDIRECT: usize = 177;
+
+/// What a title job worker does after its scheduler found no runnable job
+/// (`SOTC_JOB_IDLE`, 64; `title_patches::job_idle_unlock`): 0 nothing (it
+/// searches again at once: ~80% of a core per worker), 1 yields its host
+/// thread, n >= 2 also sleeps ~0.5 ms after n such rounds in a row. 64 vs 0
+/// in one run each, at >= 2 GHz: Valus's fight frame median 74.5 vs 87.1 ms,
+/// process CPU 323 vs 646 ms a frame, the clock 2.79 vs 2.56 GHz with fewer
+/// busy cores (run 20261024-195753); the Shrine 127-132 vs 146-161 ms (run
+/// -194350).
+pub const JOB_IDLE: usize = 178;
+
+const TABLE: [(&str, &str, i64); 179] = [
     ("inbatch", "SOTC_INBATCH_WAITS", 1),
     ("batch_max", "SOTC_BATCH_MAX", 128),
     ("batch_idle", "SOTC_BATCH_IDLE", 64),
@@ -1268,6 +1285,8 @@ const TABLE: [(&str, &str, i64); 177] = [
     ("guard_exact", "SOTC_GUARD_EXACT", 1),
     ("arm_split", "SOTC_ARM_SPLIT", 0),
     ("gpu_sloads", "SOTC_GPU_SLOADS", 0),
+    ("prep_indirect", "SOTC_PREP_INDIRECT", 1),
+    ("job_idle", "SOTC_JOB_IDLE", 64),
 ];
 const UNSET: i64 = i64::MIN;
 static VALUES: [AtomicI64; TABLE.len()] = [const { AtomicI64::new(UNSET) }; TABLE.len()];

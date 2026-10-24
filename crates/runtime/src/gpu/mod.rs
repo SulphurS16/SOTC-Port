@@ -1643,9 +1643,15 @@ fn perf_log(prev: &mut Option<PerfSnap>) {
                 recorder.push_str(&format!("; ring copies {} by the copy thread ({} by the CPs while it slept, {} woke it), {} waits for them ({} ms)", k.0 - pk.0, copier::INLINE.swap(0, Ordering::Relaxed), copier::WAKES.swap(0, Ordering::Relaxed), k.1 - pk.1, (k.2 - pk.2) / 1_000_000));
             }
             // (Shader stages prepared ahead: used, none made, invalid.)
-            let pa: [u64; 15] = std::array::from_fn(|i| prepahead::STATS[i].swap(0, Ordering::Relaxed));
+            let pa: [u64; 25] = std::array::from_fn(|i| prepahead::STATS[i].swap(0, Ordering::Relaxed));
             if pa.iter().any(|&n| n != 0) {
-                recorder.push_str(&format!("; prepared ahead: {} used, {} without a result ({} none yet, {} none matching), {} invalid; CP writes into command memory {}, command reads after a CP write into them {}", pa[0], pa[1], pa[3], pa[4], pa[2], pa[5], pa[6]));
+                recorder.push_str(&format!("; prepared ahead: {} used, {} without a result ({} none yet, {} none matching), {} invalid, {} dropped unused; CP writes into command memory {}, command reads after a CP write into them {}", pa[0], pa[1], pa[3], pa[4], pa[2], pa[24], pa[5], pa[6]));
+                if pa[1] != 0 {
+                    recorder.push_str(&format!(
+                        " (without a result: indirect draws with CPU-read arguments {}, dispatches {}; direct draws: result further on {}, none queued yet {}, next draw result differing in VS user data {} / PS user data {} / other SH registers {} / context registers {}, no draw result queued {})",
+                        pa[15], pa[16], pa[17], pa[18], pa[19], pa[20], pa[21], pa[22], pa[23]
+                    ));
+                }
                 if pa[7] + pa[8] != 0 {
                     recorder.push_str(&format!("; decoded submissions: prepare-thread waits for CP writes {}, graphics-CP waits for decoding {} ({:.2} ms; at a submission's start {}, {:.2} ms)", pa[7], pa[8], pa[9] as f64 / 1e6, pa[10], pa[11] as f64 / 1e6));
                 }

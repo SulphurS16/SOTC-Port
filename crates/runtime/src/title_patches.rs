@@ -74,6 +74,22 @@ pub fn camera_hooked() -> bool {
 /// The main module's load base (set by `apply`).
 static EBOOT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// The job scheduler's worker loop (0x387a0) searches the job slots under
+/// a mutex (0x38d40); when no job is runnable it unlocks - 0x38af3 calls
+/// the thunk 0x3b3c0, which jumps to `scePthreadMutexUnlock` - and goes
+/// round again at once. While jobs wait for the GPU the four workers spend
+/// ~80% of a core each this way, ~2/3 of it in the lock (runs
+/// 20261024-181234, -184709: 'CritSec' ~1.1 million locks a second).
+/// The return address of that call (`job_idle_unlock`).
+const JOB_IDLE_UNLOCK_RET: u64 = 0x38AF8;
+
+/// Whether the current HLE call is the job scheduler's unlock after it
+/// found no runnable job (`tune job_idle`).
+pub fn job_idle_unlock() -> bool {
+    let base = EBOOT.load(Ordering::Relaxed);
+    base != 0 && crate::tls::hle_return_addr() == base + JOB_IDLE_UNLOCK_RET
+}
+
 /// The UIManager instance's pointer (an eboot global; the callers of
 /// `UIManager::HasOpenMenus` 0x2420a0 load it from here) and the manager's
 /// "menus open" byte, which HasOpenMenus returns (read under the manager's

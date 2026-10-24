@@ -139,6 +139,32 @@ pub fn lock_report(tsc_hz: f64) -> Option<String> {
 // (Spins and host-thread yields before a contended lock parks: tune
 // `mutex_spins` / `mutex_yields`.)
 
+/// After an unlock: when it was the title's job scheduler finding no
+/// runnable job (`title_patches::job_idle_unlock`), `tune job_idle` 1
+/// yields the host thread, n >= 2 also sleeps ~0.5 ms after n such rounds
+/// in a row (rounds less than 200 us apart).
+fn job_idle_backoff() {
+    let mode = crate::tune::get(crate::tune::JOB_IDLE);
+    if mode == 0 || !crate::title_patches::job_idle_unlock() {
+        return;
+    }
+    thread_local! {
+        static STREAK: std::cell::Cell<(Option<Instant>, i64)> = const { std::cell::Cell::new((None, 0)) };
+    }
+    if mode >= 2 {
+        let now = Instant::now();
+        let (last, n) = STREAK.get();
+        let n = if last.is_some_and(|t| now.duration_since(t) < Duration::from_micros(200)) { n + 1 } else { 1 };
+        if n >= mode {
+            std::thread::sleep(Duration::from_micros(500));
+            STREAK.set((Some(Instant::now()), 0));
+            return;
+        }
+        STREAK.set((Some(now), n));
+    }
+    std::thread::yield_now();
+}
+
 #[repr(C)]
 struct MutexAttr {
     magic: u64,
@@ -822,7 +848,14 @@ sysv! {
         match mutex_from(m) { Ok(m) => sce_ret(m.lock(Some(deadline_us(usec as u64)), false)), Err(e) => sce(e) }
     }
     fn scePthreadMutexUnlock(m: *mut u64) -> i32 {
-        match mutex_from(m) { Ok(m) => sce_ret(m.unlock()), Err(e) => sce(e) }
+        match mutex_from(m) {
+            Ok(m) => {
+                let r = m.unlock();
+                job_idle_backoff();
+                sce_ret(r)
+            }
+            Err(e) => sce(e),
+        }
     }
     fn scePthreadCondattrInit(attr: *mut u64) -> i32 { if !attr.is_null() { *attr = 1; } 0 }
     fn scePthreadCondattrDestroy(attr: *mut u64) -> i32 { 0 }
