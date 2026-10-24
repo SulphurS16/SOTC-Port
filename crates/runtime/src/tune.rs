@@ -219,9 +219,14 @@ pub const LDS_LOCKSTEP: usize = 42;
 pub const CS_PREFETCH: usize = 43;
 
 /// How shaders mark the pages of written buffers dirty (`SOTC_DIRTY_MODE`,
-/// see `Spec::dirty_mode`): 0, per store with subgroup operations; 1 (the
-/// default), per invocation when the page changes -- drivers compile it
-/// much faster (cs 0x105fcef600: 20 s vs 178 s, run 20261012-221148).
+/// see `Spec::dirty_mode`): 0, per store with subgroup operations; 1, per
+/// invocation when the page changes -- drivers compile it much faster than
+/// 0 (cs 0x105fcef600: 20 s vs 178 s, run 20261012-221148); 2 (the
+/// default), the range of the pages noted in registers at the stores and
+/// marked when the invocation ends -- cold compiles of the 174 large
+/// store programs of run 20261024-060424 0.82x of mode 1's (cs
+/// 0x10484ef000: 7.6 -> 2.2 s), in-game write-back volume and frame times
+/// unchanged (run 20261024-083301).
 pub const DIRTY_MODE: usize = 44;
 
 /// One-wave compute programs that rely on their wave's lockstep for LDS
@@ -280,8 +285,12 @@ pub const EARLY_Z: usize = 54;
 /// other queue -- the graphics queue for up to 11 s at a time while a
 /// compute queue compiled, run 20261024-060424).
 pub const PIPE_UNLOCKED: usize = 55;
+/// Register reads reuse the value a block last loaded or stored, bitcasts
+/// are made once per block (`SOTC_REG_CACHE`, 1; `gcn::translate::Spec::
+/// reg_cache`; part of the translation key: switching it retranslates).
+pub const REG_CACHE: usize = 56;
 
-const TABLE: [(&str, &str, i64); 56] = [
+const TABLE: [(&str, &str, i64); 57] = [
     ("inbatch", "SOTC_INBATCH_WAITS", 1),
     ("batch_max", "SOTC_BATCH_MAX", 128),
     ("batch_idle", "SOTC_BATCH_IDLE", 64),
@@ -326,7 +335,7 @@ const TABLE: [(&str, &str, i64); 56] = [
     ("structured", "SOTC_STRUCTURED", 1),
     ("lds_lockstep", "SOTC_LDS_LOCKSTEP", 1),
     ("cs_prefetch", "SOTC_CS_PREFETCH", 1),
-    ("dirty_mode", "SOTC_DIRTY_MODE", 1),
+    ("dirty_mode", "SOTC_DIRTY_MODE", 2),
     ("wave_loops", "SOTC_WAVE_LOOPS", 1),
     ("lod_stats", "SOTC_LOD_STATS", 1),
     ("lod_level", "SOTC_LOD_LEVEL", 2),
@@ -338,6 +347,7 @@ const TABLE: [(&str, &str, i64); 56] = [
     ("reconverge", "SOTC_RECONVERGE", 1),
     ("early_z", "SOTC_EARLY_Z", 1),
     ("pipe_unlocked", "SOTC_PIPE_UNLOCKED", 1),
+    ("reg_cache", "SOTC_REG_CACHE", 1),
 ];
 const UNSET: i64 = i64::MIN;
 static VALUES: [AtomicI64; TABLE.len()] = [const { AtomicI64::new(UNSET) }; TABLE.len()];

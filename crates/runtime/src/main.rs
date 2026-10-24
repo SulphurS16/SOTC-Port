@@ -4,6 +4,8 @@
 #[macro_use]
 mod log;
 mod audio;
+mod compile_bench;
+mod selftest;
 mod debug_mem;
 mod devcon;
 mod sampler;
@@ -127,6 +129,14 @@ fn parse_args() -> Config {
             "--probe-media" => {
                 hle::libs::avplayer::probe(Path::new(&args.next().expect("--probe-media needs a file")));
                 std::process::exit(0);
+            }
+            "--compile-bench" => {
+                let rest: Vec<String> = args.by_ref().collect();
+                std::process::exit(compile_bench::run(&rest));
+            }
+            "--gpu-selftest" => {
+                let rest: Vec<String> = args.by_ref().collect();
+                std::process::exit(selftest::run_all(&rest));
             }
             "--seconds" => seconds = args.next().and_then(|s| s.parse().ok()),
             "--trace" => trace = true,

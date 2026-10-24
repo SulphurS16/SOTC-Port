@@ -1,0 +1,337 @@
+//! `sotc --gpu-selftest`: translated GCN programs run on the device and
+//! their results checked. Now: the page marking of buffer stores
+//! (`Spec::dirty_mode`). 64-lane programs store at byte offsets they read
+//! from a pattern buffer (a lane whose offset is all ones sits the store
+//! out: `v_cmpx`, then EXEC restored, as the title's store-heavy kernels do);
+//! each mode's `DirtyBits` bitmap is compared with the pages the pattern
+//! writes. Modes 0 and 1 must mark exactly those, mode 2 (a range per lane)
+//! at least those -- exactly where each lane's pages are contiguous.
+
+use ash::vk;
+use gcn::translate::{self, BindingKind, MrtSpec, ResSpec, Spec, Stage, TessSpec};
+
+const LANES: u32 = 64;
+/// Size of the written binding (4 MiB) and its offset in its first page.
+const TARGET_BYTES: u32 = 1024 * 4096;
+const HEAD: u32 = 0x340;
+/// The pattern's "no store" offset.
+const SKIP: u32 = u32::MAX;
+
+/// The programs. Both start with v_lshlrev_b32 v1, 2, v0 (v1: the lane's
+/// pattern offset) and end with s_endpgm. `Dwords`, per store k:
+/// buffer_load_dword v2, v1, s[4:7], 0 offen offset:k*256; s_waitcnt
+/// vmcnt(0); s_mov_b64 s[10:11], exec; v_cmpx_ne_u32 vcc, -1, v2;
+/// buffer_store_dword v0, v2, s[0:3], 0 offen; s_mov_b64 exec, s[10:11].
+/// `Pairs`: buffer_load_dword v2 as above; buffer_store_dwordx2 v[0:1], v2,
+/// s[0:3], 0 offen (8 bytes: two pages where they straddle a boundary).
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Prog {
+    Dwords,
+    Pairs,
+}
+
+impl Prog {
+    fn stores(self) -> u32 {
+        if self == Prog::Dwords { 6 } else { 1 }
+    }
+    fn words(self) -> Vec<u32> {
+        let mut w = vec![0x3402_0082];
+        match self {
+            Prog::Dwords => {
+                for k in 0..self.stores() {
+                    w.extend([0xE030_1000 | (k * 256), 0x8001_0201, 0xBF8C_0F70, 0xBE8A_047E, 0x7DAA_04C1, 0xE070_1000, 0x8000_0002, 0xBEFE_040A]);
+                }
+            }
+            Prog::Pairs => w.extend([0xE030_1000, 0x8001_0201, 0xBF8C_0F70, 0xE074_1000, 0x8000_0002]),
+        }
+        w.push(0xBF81_0000);
+        w
+    }
+    /// The decoded names of the first instructions (the encodings checked).
+    fn names(self) -> &'static [&'static str] {
+        match self {
+            Prog::Dwords => &["v_lshlrev_b32", "buffer_load_dword", "s_waitcnt", "s_mov_b64", "v_cmpx_ne_u32", "buffer_store_dword", "s_mov_b64", "buffer_load_dword"],
+            Prog::Pairs => &["v_lshlrev_b32", "buffer_load_dword", "s_waitcnt", "buffer_store_dwordx2", "s_endpgm"],
+        }
+    }
+    /// The dwords a lane's store writes from its offset: v0 (the lane), and
+    /// for pairs v1 (lane * 4).
+    fn data(self, lane: u32) -> Vec<u32> {
+        if self == Prog::Dwords { vec![lane] } else { vec![lane, lane * 4] }
+    }
+}
+
+/// A pattern: per store and lane, the byte offset written (or `SKIP`), and
+/// whether mode 2 must mark exactly the written pages (each lane's pages
+/// contiguous).
+struct Pattern {
+    name: &'static str,
+    prog: Prog,
+    offsets: Vec<u32>,
+    exact: bool,
+}
+
+fn patterns() -> Vec<Pattern> {
+    let pat = |f: &dyn Fn(u32, u32) -> u32| -> Vec<u32> { (0..Prog::Dwords.stores()).flat_map(|k| (0..LANES).map(move |i| (k, i))).map(|(k, i)| f(k, i)).collect() };
+    let page = |p: u32| p * 4096;
+    let pairs = |f: &dyn Fn(u32) -> u32| -> Vec<u32> { (0..LANES).map(f).collect() };
+    vec![
+        // One contiguous array (stores of a wave sharing pages).
+        Pattern { prog: Prog::Dwords, name: "linear", offsets: pat(&|k, i| (k * LANES + i) * 4), exact: true },
+        // Each lane its own page run, across a page boundary.
+        Pattern { prog: Prog::Dwords, name: "lane runs", offsets: pat(&|k, i| page(3 + i * 9) + k * 1024 + i * 4 % 1024), exact: true },
+        // A counter stored at the start, the list far behind it: mode 2 marks
+        // the pages between (the title's counters are atomics, marked at
+        // once).
+        Pattern { prog: Prog::Dwords, name: "counter + list", offsets: pat(&|k, i| if k == 0 { 0 } else { page(600) + ((k - 1) * LANES + i) * 4 }), exact: false },
+        // Lanes sitting stores out (every third lane on odd stores; lane 63
+        // always).
+        Pattern {
+            prog: Prog::Dwords,
+            name: "inactive lanes",
+            offsets: pat(&|k, i| if i == 63 || (k % 2 == 1 && i % 3 == 0) { SKIP } else { page(40 + k) + i * 4 }),
+            exact: true,
+        },
+        // Each store a page below the previous one.
+        Pattern { prog: Prog::Dwords, name: "backwards", offsets: pat(&|k, i| page(500 - k) + i * 4), exact: true },
+        // Far apart pages per lane: mode 2 marks the range between them.
+        Pattern { prog: Prog::Dwords, name: "scattered", offsets: pat(&|k, i| page((i * 37 + k * 211) % 1000) + i * 4), exact: false },
+        // 8-byte stores across a page boundary (4 bytes short of one), and
+        // within a page.
+        Pattern { prog: Prog::Pairs, name: "pairs across", offsets: pairs(&|i| page(10 + 2 * i) + 4092 - HEAD), exact: true },
+        Pattern { prog: Prog::Pairs, name: "pairs within", offsets: pairs(&|i| page(10 + 2 * i) + 64), exact: true },
+    ]
+}
+
+struct Gpu {
+    pool: vk::CommandPool,
+    cmd: vk::CommandBuffer,
+    fence: vk::Fence,
+}
+
+struct HostBuf {
+    buf: vk::Buffer,
+    mem: vk::DeviceMemory,
+    ptr: *mut u8,
+    size: u64,
+}
+
+impl HostBuf {
+    fn new(size: u64) -> Result<HostBuf, String> {
+        let (buf, mem, ptr) = crate::gpu::vk::ctx().host_buffer(size, vk::BufferUsageFlags::STORAGE_BUFFER)?;
+        unsafe { std::ptr::write_bytes(ptr, 0, size as usize) };
+        Ok(HostBuf { buf, mem, ptr, size })
+    }
+    fn words(&self) -> &mut [u32] {
+        unsafe { std::slice::from_raw_parts_mut(self.ptr as *mut u32, (self.size / 4) as usize) }
+    }
+}
+
+impl Drop for HostBuf {
+    fn drop(&mut self) {
+        let d = &crate::gpu::vk::ctx().device;
+        unsafe {
+            d.unmap_memory(self.mem);
+            d.destroy_buffer(self.buf, None);
+            d.free_memory(self.mem, None);
+        }
+    }
+}
+
+fn spec(plan: &gcn::analysis::Plan, dirty_mode: u8) -> Spec {
+    let c = crate::gpu::vk::ctx();
+    Spec {
+        stage: Stage::Compute,
+        user_sgprs: 8,
+        vs_vgpr_comp_cnt: 0,
+        vs_step_rates: [1, 1],
+        vs_out_cntl: 0,
+        denorm_flush32: false,
+        debug_pos_store: false,
+        debug_vs_instanced: false,
+        tess: TessSpec::default(),
+        ps_input_addr: 0,
+        ps_inputs: Vec::new(),
+        barycentric: false,
+        pos_w_clip: false,
+        wave_mode: 0,
+        wave_ballot: false,
+        subgroup_size: c.subgroup_size,
+        max_reconverge: c.max_reconverge,
+        early_tests: false,
+        mrt: [MrtSpec::default(); 8],
+        cs_local_size: [LANES, 1, 1],
+        cs_rsrc2: 0,
+        resources: plan.resources.iter().map(|_| ResSpec::Buffer { dfmt: 4, nfmt: 4, dst_sel: 0xFAC }).collect(),
+        buffer_strides: plan.resources.iter().map(|_| 4).collect(),
+        binding_base: 0,
+        debug_capture: Vec::new(),
+        debug_invert: Vec::new(),
+        reg_vars: true,
+        wave_mbcnt: true,
+        structured: true,
+        lds_lockstep: true,
+        dirty_mode,
+        salt: 0,
+        wave_loops: false,
+        reg_cache: true,
+    }
+}
+
+/// Runs the program over `offsets` with page marking `mode`; returns the
+/// written buffer's page bitmap and its contents.
+fn run(gpu: &Gpu, code: &[gcn::Inst], plan: &gcn::analysis::Plan, mode: u8, offsets: &[u32]) -> Result<(Vec<u32>, Vec<u32>), String> {
+    let c = crate::gpu::vk::ctx();
+    let out = translate::translate(code, plan, &spec(plan, mode))?;
+    let target_res = plan.resources.iter().position(|r| r.written).ok_or("no written resource")?;
+    let words = (HEAD + TARGET_BYTES).div_ceil(4096).div_ceil(32);
+    let target = HostBuf::new(TARGET_BYTES as u64)?;
+    let pattern = HostBuf::new(offsets.len() as u64 * 4)?;
+    pattern.words().copy_from_slice(offsets);
+    // (The bitmap, then a sink dword for resources without one.)
+    let bits = HostBuf::new((words as u64 + 16) * 4)?;
+    let info = HostBuf::new(plan.resources.len() as u64 * 12 + 16)?;
+    for (r, d) in info.words().chunks_exact_mut(3).enumerate().take(plan.resources.len()) {
+        d.copy_from_slice(&if r == target_res { [0, HEAD, words - 1] } else { [words, 0, 0] });
+    }
+    // SGPR data: the two V#s (s[0:3] the written buffer, s[4:7] the
+    // pattern), zero biases after them.
+    let sgprs = HostBuf::new(256)?;
+    let vsharp = |bytes: u32| [0u32, 0, bytes, 0x24FAC];
+    sgprs.words()[0..4].copy_from_slice(&vsharp(TARGET_BYTES));
+    sgprs.words()[4..8].copy_from_slice(&vsharp(offsets.len() as u32 * 4));
+    let mut bufs: Vec<(u32, vk::Buffer, u64)> = Vec::new();
+    for b in &out.bindings {
+        let (buf, size) = match b.kind {
+            BindingKind::SgprData => (sgprs.buf, sgprs.size),
+            BindingKind::Buffer(i) if i == target_res => (target.buf, target.size),
+            BindingKind::Buffer(_) => (pattern.buf, pattern.size),
+            BindingKind::DirtyInfo => (info.buf, info.size),
+            BindingKind::DirtyBits => (bits.buf, bits.size),
+            ref k => return Err(format!("unexpected binding {k:?}")),
+        };
+        bufs.push((b.binding, buf, size));
+    }
+    unsafe {
+        let lb: Vec<vk::DescriptorSetLayoutBinding> = bufs.iter().map(|&(n, _, _)| vk::DescriptorSetLayoutBinding::default().binding(n).descriptor_type(vk::DescriptorType::STORAGE_BUFFER).descriptor_count(1).stage_flags(vk::ShaderStageFlags::COMPUTE)).collect();
+        let set_layout = c.device.create_descriptor_set_layout(&vk::DescriptorSetLayoutCreateInfo::default().bindings(&lb), None).map_err(|e| format!("set layout: {e}"))?;
+        let layouts = [set_layout];
+        let layout = c.device.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().set_layouts(&layouts), None).map_err(|e| format!("pipeline layout: {e}"))?;
+        let module = c.device.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&out.spirv), None).map_err(|e| format!("shader module: {e}"))?;
+        let stage = vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::COMPUTE).module(module).name(c"main");
+        let ci = vk::ComputePipelineCreateInfo::default().stage(stage).layout(layout);
+        let pipe = c.device.create_compute_pipelines(vk::PipelineCache::null(), &[ci], None).map_err(|(_, e)| format!("pipeline: {e}"))?[0];
+        let sizes = [vk::DescriptorPoolSize { ty: vk::DescriptorType::STORAGE_BUFFER, descriptor_count: bufs.len() as u32 }];
+        let dpool = c.device.create_descriptor_pool(&vk::DescriptorPoolCreateInfo::default().max_sets(1).pool_sizes(&sizes), None).map_err(|e| format!("descriptor pool: {e}"))?;
+        let set = c.device.allocate_descriptor_sets(&vk::DescriptorSetAllocateInfo::default().descriptor_pool(dpool).set_layouts(&layouts)).map_err(|e| format!("descriptor set: {e}"))?[0];
+        let infos: Vec<[vk::DescriptorBufferInfo; 1]> = bufs.iter().map(|&(_, b, s)| [vk::DescriptorBufferInfo { buffer: b, offset: 0, range: s }]).collect();
+        let writes: Vec<vk::WriteDescriptorSet> = bufs.iter().zip(&infos).map(|(&(n, _, _), i)| vk::WriteDescriptorSet::default().dst_set(set).dst_binding(n).descriptor_type(vk::DescriptorType::STORAGE_BUFFER).buffer_info(i)).collect();
+        c.device.update_descriptor_sets(&writes, &[]);
+        c.device.reset_command_buffer(gpu.cmd, vk::CommandBufferResetFlags::empty()).map_err(|e| format!("reset: {e}"))?;
+        c.device.begin_command_buffer(gpu.cmd, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)).map_err(|e| format!("begin: {e}"))?;
+        c.device.cmd_bind_pipeline(gpu.cmd, vk::PipelineBindPoint::COMPUTE, pipe);
+        c.device.cmd_bind_descriptor_sets(gpu.cmd, vk::PipelineBindPoint::COMPUTE, layout, 0, &[set], &[]);
+        c.device.cmd_dispatch(gpu.cmd, 1, 1, 1);
+        let mb = vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::SHADER_WRITE).dst_access_mask(vk::AccessFlags::HOST_READ);
+        c.device.cmd_pipeline_barrier(gpu.cmd, vk::PipelineStageFlags::COMPUTE_SHADER, vk::PipelineStageFlags::HOST, vk::DependencyFlags::empty(), &[mb], &[], &[]);
+        c.device.end_command_buffer(gpu.cmd).map_err(|e| format!("end: {e}"))?;
+        c.device.reset_fences(&[gpu.fence]).map_err(|e| format!("reset fence: {e}"))?;
+        c.submit(gpu.cmd, &[], &[], gpu.fence)?;
+        c.device.wait_for_fences(&[gpu.fence], true, 10_000_000_000).map_err(|e| format!("wait: {e}"))?;
+        c.device.destroy_descriptor_pool(dpool, None);
+        c.device.destroy_pipeline(pipe, None);
+        c.device.destroy_shader_module(module, None);
+        c.device.destroy_pipeline_layout(layout, None);
+        c.device.destroy_descriptor_set_layout(set_layout, None);
+    }
+    Ok((bits.words()[..words as usize].to_vec(), target.words().to_vec()))
+}
+
+pub fn run_all(_args: &[String]) -> i32 {
+    if let Err(e) = crate::gpu::vk::init() {
+        eprintln!("Vulkan: {e}");
+        return 3;
+    }
+    let c = crate::gpu::vk::ctx();
+    let mut progs = std::collections::HashMap::new();
+    for prog in [Prog::Dwords, Prog::Pairs] {
+        let code = match gcn::decode_program(&prog.words()) {
+            Ok(c) => c,
+            Err(e) => {
+                eprintln!("decode: {e:?}");
+                return 1;
+            }
+        };
+        let names: Vec<String> = code.iter().take(prog.names().len()).map(|i| i.name().to_string()).collect();
+        if names != prog.names() {
+            eprintln!("program decodes as {names:?}");
+            return 1;
+        }
+        let plan = gcn::analysis::analyze(&code, 8, 0);
+        if !plan.errors.is_empty() || plan.resources.len() != 2 {
+            eprintln!("plan: {} resources, errors {:?}", plan.resources.len(), plan.errors);
+            return 1;
+        }
+        progs.insert(prog, (code, plan));
+    }
+    let gpu = unsafe {
+        let pool = c.device.create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(c.queue_family).flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER), None).expect("command pool");
+        let cmd = c.device.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(pool).command_buffer_count(1))
+            .expect("command buffer")[0];
+        let fence = c.device.create_fence(&vk::FenceCreateInfo::default(), None).expect("fence");
+        Gpu { pool, cmd, fence }
+    };
+    let mut failed = 0;
+    for p in patterns() {
+        // The pages written and the dwords expected.
+        let mut want_pages = std::collections::BTreeSet::new();
+        let mut want_data = std::collections::HashMap::new();
+        for (j, &o) in p.offsets.iter().enumerate() {
+            if o != SKIP {
+                let data = p.prog.data(j as u32 % LANES);
+                want_pages.insert((o + HEAD) >> 12);
+                want_pages.insert((o + HEAD + 4 * data.len() as u32 - 1) >> 12);
+                for (k, d) in data.into_iter().enumerate() {
+                    want_data.insert(o / 4 + k as u32, d);
+                }
+            }
+        }
+        let (code, plan) = &progs[&p.prog];
+        for mode in [0u8, 1, 2] {
+            let (bm, data) = match run(&gpu, code, plan, mode, &p.offsets) {
+                Ok(r) => r,
+                Err(e) => {
+                    println!("{} mode {mode}: {e}", p.name);
+                    failed += 1;
+                    continue;
+                }
+            };
+            let marked: std::collections::BTreeSet<u32> = (0..bm.len() as u32 * 32).filter(|&q| bm[(q / 32) as usize] >> (q % 32) & 1 != 0).collect();
+            let missed: Vec<u32> = want_pages.difference(&marked).copied().collect();
+            let extra = marked.difference(&want_pages).count();
+            // (Lanes storing to the same dword: any of them may win.)
+            let wrong = want_data.iter().filter(|&(&w, &v)| data[w as usize] != v && !p.offsets.iter().enumerate().any(|(j, &o)| o / 4 == w && data[w as usize] == j as u32 % LANES)).count();
+            let exact_needed = mode < 2 || p.exact;
+            let ok = missed.is_empty() && (extra == 0 || !exact_needed) && wrong == 0;
+            println!(
+                "{:15} mode {mode}: {} pages written, {} marked, {} missed{}, {} extra; data {}",
+                p.name,
+                want_pages.len(),
+                marked.len(),
+                missed.len(),
+                if missed.is_empty() { String::new() } else { format!(" {:?}", &missed[..missed.len().min(8)]) },
+                extra,
+                if wrong == 0 { "ok".to_string() } else { format!("{wrong} dwords wrong") }
+            );
+            if !ok {
+                failed += 1;
+            }
+        }
+    }
+    unsafe {
+        c.device.destroy_fence(gpu.fence, None);
+        c.device.destroy_command_pool(gpu.pool, None);
+    }
+    println!("{}", if failed == 0 { "all passed".to_string() } else { format!("{failed} FAILED") });
+    i32::from(failed > 0)
+}

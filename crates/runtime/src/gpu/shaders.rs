@@ -505,10 +505,15 @@ pub static CONTROL_FLOW: [std::sync::atomic::AtomicU64; 3] = [const { std::sync:
 
 /// SOTC_SALT_ADDRS=<hex,...> (debug): the salt only for shaders at those
 /// addresses (the rest stays cached: their cold compiles measured alone).
-fn salt_applies(addr: u64) -> bool {
+/// SOTC_SALT_MIN_INSTS=<n> (debug): the salt only for programs of at least
+/// n instructions (the large ones whose compiles stall: their cold compile
+/// times measured without salting everything).
+fn salt_applies(addr: u64, insts: usize) -> bool {
     static A: std::sync::OnceLock<Vec<u64>> = std::sync::OnceLock::new();
+    static MIN: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     let a = A.get_or_init(|| std::env::var("SOTC_SALT_ADDRS").map(|v| v.split(',').filter_map(|s| u64::from_str_radix(s.trim().trim_start_matches("0x"), 16).ok()).collect()).unwrap_or_default());
-    a.is_empty() || a.contains(&addr)
+    let min = *MIN.get_or_init(|| std::env::var("SOTC_SALT_MIN_INSTS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0));
+    (a.is_empty() || a.contains(&addr)) && insts >= min
 }
 
 /// SOTC_SPIRV_SALT=<n> (debug): see `Spec::salt`.
@@ -717,9 +722,10 @@ pub fn prepare_tess(sr: &StageRegs, mut tess: TessSpec) -> Result<Prepared, Stri
         wave_mbcnt: crate::tune::get(crate::tune::WAVE_MBCNT) != 0,
         structured: crate::tune::get(crate::tune::STRUCTURED) != 0,
         lds_lockstep: crate::tune::get(crate::tune::LDS_LOCKSTEP) != 0,
-        dirty_mode: crate::tune::get(crate::tune::DIRTY_MODE).clamp(0, 1) as u8,
-        salt: if salt_applies(addr) { spirv_salt() } else { 0 },
+        dirty_mode: crate::tune::get(crate::tune::DIRTY_MODE).clamp(0, 2) as u8,
+        salt: if salt_applies(addr, analyzed.code.len()) { spirv_salt() } else { 0 },
         wave_loops: crate::tune::get(crate::tune::WAVE_LOOPS) != 0,
+        reg_cache: crate::tune::get(crate::tune::REG_CACHE) != 0,
     };
     match sr.stage {
         Stage::Fragment => {

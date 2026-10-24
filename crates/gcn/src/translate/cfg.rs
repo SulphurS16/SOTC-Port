@@ -682,7 +682,7 @@ pub(crate) fn emit(tr: &mut T, code: &[Inst], ranges: &[std::ops::Range<usize>],
                 if !*exits {
                     // (Reached only past the iteration cap: the program ends.)
                     if capped.is_some() {
-                        super::store_cs_captures(tr)?;
+                        super::program_end(tr)?;
                         tr.b.ret().map_err(ef)?;
                     } else {
                         tr.b.unreachable().map_err(ef)?;
@@ -701,7 +701,7 @@ pub(crate) fn emit(tr: &mut T, code: &[Inst], ranges: &[std::ops::Range<usize>],
                 return Ok(());
             }
             Node::Return => {
-                super::store_cs_captures(tr)?;
+                super::program_end(tr)?;
                 tr.b.ret().map_err(ef)?;
                 return Ok(());
             }
@@ -712,7 +712,7 @@ pub(crate) fn emit(tr: &mut T, code: &[Inst], ranges: &[std::ops::Range<usize>],
         // (A loop body that ends without a jump continues; the top level returns.)
         None if lp.is_some() => tr.b.branch(lp.unwrap().0).map_err(ef),
         None => {
-            super::store_cs_captures(tr)?;
+            super::program_end(tr)?;
             tr.b.ret().map_err(ef)
         }
     }
