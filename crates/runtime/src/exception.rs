@@ -619,6 +619,8 @@ unsafe fn handle_breakpoint(ctx: &mut CONTEXT) -> bool {
                     ("rcx", ctx.Rcx),
                     ("r8", ctx.R8),
                     ("r9", ctx.R9),
+                    ("r10", ctx.R10),
+                    ("r11", ctx.R11),
                     ("rsp", ctx.Rsp),
                     ("rax", ctx.Rax),
                     ("rbx", ctx.Rbx),
