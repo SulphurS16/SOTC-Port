@@ -84,6 +84,65 @@ pub fn workers() -> usize {
     }
 }
 
+/// Burst workers (`tune pipe_burst`): beyond `workers`, compiling only while
+/// a thread waits for a compile (`wait_begin`).
+pub fn burst_workers() -> usize {
+    match crate::tune::get(crate::tune::PIPE_BURST) {
+        n if n < 0 => {
+            static AUTO: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+            *AUTO.get_or_init(|| std::thread::available_parallelism().map_or(1, |p| p.get()).saturating_sub(1).saturating_sub(workers()))
+        }
+        n => n.min(32) as usize,
+    }
+}
+
+/// Threads waiting for a compiling pipeline, burst workers started, and
+/// the compiles burst workers ran (SOTC_PERF).
+static WAITING: AtomicUsize = AtomicUsize::new(0);
+static BURST_STARTED: AtomicUsize = AtomicUsize::new(0);
+pub static BURST_DONE: AtomicUsize = AtomicUsize::new(0);
+static BURST: Mutex<()> = Mutex::new(());
+static BURST_CV: Condvar = Condvar::new();
+
+/// A thread starts waiting for a compile (the recorder at a compiling
+/// pipeline's bind; `wait_end` after): burst workers compile meanwhile.
+pub fn wait_begin() {
+    WAITING.fetch_add(1, Ordering::AcqRel);
+    let want = burst_workers();
+    while BURST_STARTED.load(Ordering::Acquire) < want {
+        let n = BURST_STARTED.fetch_add(1, Ordering::AcqRel);
+        if n >= want {
+            BURST_STARTED.fetch_sub(1, Ordering::AcqRel);
+            break;
+        }
+        if crate::thread::spawn_host(&format!("GPU-burst{n}"), 4 << 20, Box::new(move || burst_worker(n))).is_err() {
+            BURST_STARTED.fetch_sub(1, Ordering::AcqRel);
+            break;
+        }
+    }
+    let _g = BURST.lock();
+    BURST_CV.notify_all();
+}
+
+pub fn wait_end() {
+    WAITING.fetch_sub(1, Ordering::AcqRel);
+}
+
+fn burst_worker(n: usize) {
+    crate::log::set_thread_name("GPU-burst");
+    loop {
+        if WAITING.load(Ordering::Acquire) > 0 && n < burst_workers() && run_one() {
+            BURST_DONE.fetch_add(1, Ordering::Relaxed);
+            continue;
+        }
+        // (Woken when a wait begins; while one lasts, the queue is looked at
+        // again every 20 ms.)
+        let mut g = BURST.lock();
+        let idle = WAITING.load(Ordering::Acquire) == 0 || n >= burst_workers();
+        BURST_CV.wait_for(&mut g, std::time::Duration::from_millis(if idle { 1000 } else { 20 }));
+    }
+}
+
 /// Background work behind the compiles (`spawn_low`), and how much of it runs.
 pub type LowJob = Box<dyn FnOnce() + Send>;
 static LOW: Mutex<VecDeque<LowJob>> = Mutex::new(VecDeque::new());

@@ -333,9 +333,11 @@ unsafe fn bind_slot(d: &ash::Device, cb: vk::CommandBuffer, bp: vk::PipelineBind
         Some(r) => r,
         None => {
             let t0 = std::time::Instant::now();
+            super::pcompile::wait_begin();
             // (Not started yet: compiled here, `tune compile_prio`.)
             super::pcompile::help(s);
             let r = s.wait();
+            super::pcompile::wait_end();
             COMPILE_WAITS[0].fetch_add(1, Ordering::Relaxed);
             COMPILE_WAITS[1].fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
             r

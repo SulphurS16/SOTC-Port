@@ -1156,7 +1156,13 @@ pub const PIPE_CACHE_MAX_MIB: usize = 184;
 /// (`SOTC_COMPILE_PRIO`, 1; 0: one queue in the order of queueing).
 pub const COMPILE_PRIO: usize = 185;
 
-const TABLE: [(&str, &str, i64); 186] = [
+/// Compile workers beyond `pipe_async`'s that take compiles only while a
+/// frame waits for one (the title's threads then wait for that frame: their
+/// cores are free): -1 (default) up to the logical processors less 1, else
+/// this many (`SOTC_PIPE_BURST`; 0: none).
+pub const PIPE_BURST: usize = 186;
+
+const TABLE: [(&str, &str, i64); 187] = [
     ("inbatch", "SOTC_INBATCH_WAITS", 1),
     ("batch_max", "SOTC_BATCH_MAX", 128),
     ("batch_idle", "SOTC_BATCH_IDLE", 64),
@@ -1343,6 +1349,7 @@ const TABLE: [(&str, &str, i64); 186] = [
     ("salt", "SOTC_SPIRV_SALT", 0),
     ("pipe_cache_max_mib", "SOTC_PIPE_CACHE_MAX_MIB", 384),
     ("compile_prio", "SOTC_COMPILE_PRIO", 1),
+    ("pipe_burst", "SOTC_PIPE_BURST", -1),
 ];
 const UNSET: i64 = i64::MIN;
 static VALUES: [AtomicI64; TABLE.len()] = [const { AtomicI64::new(UNSET) }; TABLE.len()];
