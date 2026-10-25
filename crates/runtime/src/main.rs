@@ -652,6 +652,17 @@ fn poll_control(path: &Path, offset: &mut u64) {
                 }
                 r
             }
+            "memmap" => {
+                // memmap [MiB]: the process's memory by kind in the log
+                // (`mem::report`); with a size, also how much the process's
+                // commit grows for a device-local allocation of that size
+                // (made, measured and freed).
+                mem::report();
+                if let Some(mib) = parts.next().and_then(|v| v.parse::<u64>().ok()).filter(|&m| m > 0) {
+                    gpu::vk::commit_probe(mib << 20);
+                }
+                Ok(())
+            }
             "memdump" => {
                 // memdump <hex addr> [bytes]: guest memory as dwords (with
                 // their float values) in the log, up to 4 KiB.

@@ -568,6 +568,42 @@ pub fn init() -> Result<(), String> {
     }
 }
 
+/// Control `memmap <MiB>`: how the process's commit changes with a
+/// device-local allocation of `bytes` (made, its commit measured, bound to a
+/// buffer, measured again, freed).
+pub fn commit_probe(bytes: u64) {
+    let Some(c) = try_ctx() else { return };
+    let before = crate::mem::process_commit();
+    let Some(ty) = c.memory_type(!0, vk::MemoryPropertyFlags::DEVICE_LOCAL) else { return };
+    let ai = vk::MemoryAllocateInfo::default().allocation_size(bytes).memory_type_index(ty);
+    let Ok(mem) = (unsafe { c.device.allocate_memory(&ai, None) }) else {
+        crate::warn!("memmap: device-local allocation of {} MiB failed", bytes >> 20);
+        return;
+    };
+    let allocated = crate::mem::process_commit();
+    let bi = vk::BufferCreateInfo::default().size(bytes).usage(vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST).sharing_mode(vk::SharingMode::EXCLUSIVE);
+    let buf = unsafe { c.device.create_buffer(&bi, None) }.ok();
+    if let Some(b) = buf {
+        unsafe { c.device.bind_buffer_memory(b, mem, 0) }.ok();
+    }
+    let bound = crate::mem::process_commit();
+    unsafe {
+        if let Some(b) = buf {
+            c.device.destroy_buffer(b, None);
+        }
+        c.device.free_memory(mem, None);
+    }
+    let after = crate::mem::process_commit();
+    let d = |a: u64| (a as i64 - before as i64) as f64 / (1 << 20) as f64;
+    crate::info!(
+        "memmap: a device-local allocation of {} MiB (memory type {ty}): the process's commit {:+.0} MiB once allocated, {:+.0} MiB bound to a buffer, {:+.0} MiB after freeing it",
+        bytes >> 20,
+        d(allocated),
+        d(bound),
+        d(after)
+    );
+}
+
 impl Ctx {
     /// Device-local memory: (this process's usage, its budget) in bytes from
     /// VK_EXT_memory_budget (None without it). The budget accounts for what
@@ -700,6 +736,26 @@ impl Ctx {
         let mut total = 0;
         for &(size, local, at) in ALLOCS.lock().values() {
             if local {
+                total += size;
+                let e = by.entry(format!("{}:{}", at.file().rsplit(['/', '\\']).next().unwrap_or("?"), at.line())).or_default();
+                e.0 += size;
+                e.1 += 1;
+            }
+        }
+        let mut v: Vec<(String, u64, usize)> = by.into_iter().map(|(k, (b, n))| (k, b, n)).collect();
+        v.sort_by(|a, b| b.1.cmp(&a.1));
+        (total, v)
+    }
+
+    /// Memory this process holds through `alloc` in system memory (host
+    /// heaps: host-visible buffers, and what `alloc` moved there when video
+    /// memory was full): (total bytes, [(location, bytes, allocations)]
+    /// largest first).
+    pub fn system_allocations(&self) -> (u64, Vec<(String, u64, usize)>) {
+        let mut by: std::collections::HashMap<String, (u64, usize)> = std::collections::HashMap::new();
+        let mut total = 0;
+        for &(size, local, at) in ALLOCS.lock().values() {
+            if !local {
                 total += size;
                 let e = by.entry(format!("{}:{}", at.file().rsplit(['/', '\\']).next().unwrap_or("?"), at.line())).or_default();
                 e.0 += size;

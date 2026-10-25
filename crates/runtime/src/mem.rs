@@ -684,6 +684,139 @@ pub fn arena_cstr(s: &str) -> u64 {
     p
 }
 
+/// Control `memmap`: the process's memory in the log -- the guest mappings
+/// by kind (and the largest), committed private memory in the guest ranges
+/// (how much of it resident) and outside them (the largest allocations; all
+/// of them by protection), mapped files and images, the Vulkan allocations by
+/// heap, the process's commit and working set.
+pub fn report() {
+    use windows_sys::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX, PSAPI_WORKING_SET_EX_INFORMATION, QueryWorkingSetEx};
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    let mib = |b: u64| b as f64 / (1 << 20) as f64;
+    // The title's mappings.
+    {
+        let m = map_read();
+        let mut by_kind: std::collections::BTreeMap<String, (u64, usize)> = std::collections::BTreeMap::new();
+        let mut largest: Vec<(u64, u64, String, VmaKind)> = Vec::new();
+        for v in m.vmas.values() {
+            let e = by_kind.entry(format!("{:?}", v.kind)).or_default();
+            e.0 += v.size;
+            e.1 += 1;
+            largest.push((v.size, v.start, v.name.clone(), v.kind));
+        }
+        largest.sort_by(|a, b| b.0.cmp(&a.0));
+        let kinds: Vec<String> = by_kind.iter().map(|(k, (b, n))| format!("{k} {:.0} MiB in {n}", mib(*b))).collect();
+        crate::info!("memmap: guest mappings: {}; direct memory allocated {:.0} of {:.0} MiB, flexible {:.0} MiB", kinds.join(", "), mib(m.dmem_used()), mib(dmem_size()), mib(m.flexible_used));
+        for (size, start, name, kind) in largest.iter().take(12) {
+            crate::info!("memmap:   {start:#x} {:.1} MiB {kind:?} '{name}'", mib(*size));
+        }
+    }
+    // The address space by committed region.
+    let (mut private_guest, mut private_other, mut mapped, mut image) = (0u64, 0u64, 0u64, 0u64);
+    let mut guest_regions: Vec<(u64, u64)> = Vec::new();
+    let mut other: std::collections::HashMap<u64, (u64, u32)> = std::collections::HashMap::new();
+    let mut addr: u64 = 0x10000;
+    loop {
+        let mut mbi: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        if unsafe { VirtualQuery(addr as _, &mut mbi, std::mem::size_of::<MEMORY_BASIC_INFORMATION>()) } == 0 {
+            break;
+        }
+        let (base, size) = (mbi.BaseAddress as u64, mbi.RegionSize as u64);
+        if mbi.State == MEM_COMMIT {
+            match mbi.Type {
+                MEM_MAPPED => mapped += size,
+                MEM_IMAGE => image += size,
+                _ => {
+                    if is_guest(base, size) {
+                        private_guest += size;
+                        guest_regions.push((base, size));
+                    } else {
+                        private_other += size;
+                        let e = other.entry(mbi.AllocationBase as u64).or_insert((0, mbi.Protect));
+                        e.0 += size;
+                    }
+                }
+            }
+        }
+        addr = base.saturating_add(size.max(0x1000));
+        if addr >= 0x7FFF_FFFF_0000 {
+            break;
+        }
+    }
+    // Resident pages of the guest's committed memory (in chunks).
+    let mut resident = 0u64;
+    let mut buf: Vec<PSAPI_WORKING_SET_EX_INFORMATION> = Vec::new();
+    for &(base, size) in &guest_regions {
+        let mut a = base;
+        while a < base + size {
+            let n = (((base + size - a) >> 12) as usize).min(1 << 16);
+            buf.clear();
+            buf.extend((0..n).map(|i| {
+                let mut e: PSAPI_WORKING_SET_EX_INFORMATION = unsafe { std::mem::zeroed() };
+                e.VirtualAddress = (a + ((i as u64) << 12)) as *mut _;
+                e
+            }));
+            if unsafe { QueryWorkingSetEx(GetCurrentProcess(), buf.as_mut_ptr() as *mut _, (n * std::mem::size_of::<PSAPI_WORKING_SET_EX_INFORMATION>()) as u32) } != 0 {
+                resident += buf.iter().filter(|e| unsafe { e.VirtualAttributes.Flags } & 1 != 0).count() as u64 * 4096;
+            }
+            a += (n as u64) << 12;
+        }
+    }
+    crate::info!(
+        "memmap: committed private memory {:.0} MiB in the guest ranges ({:.0} MiB of it resident) and {:.0} MiB outside them; mapped files {:.0} MiB, images {:.0} MiB",
+        mib(private_guest),
+        mib(resident),
+        mib(private_other),
+        mib(mapped),
+        mib(image)
+    );
+    let mut v: Vec<(u64, (u64, u32))> = other.into_iter().collect();
+    v.sort_by(|a, b| b.1.0.cmp(&a.1.0));
+    let mut by_prot: std::collections::BTreeMap<u32, (u64, usize)> = std::collections::BTreeMap::new();
+    for (_, (bytes, prot)) in &v {
+        let e = by_prot.entry(*prot).or_default();
+        e.0 += bytes;
+        e.1 += 1;
+    }
+    let prots: Vec<String> = by_prot.iter().map(|(p, (b, n))| format!("protection {p:#x}: {:.0} MiB in {n}", mib(*b))).collect();
+    crate::info!("memmap:   outside the guest ranges by protection: {}", prots.join(", "));
+    for (base, (bytes, prot)) in v.iter().take(16) {
+        crate::info!("memmap:   outside: allocation {base:#x} {:.1} MiB committed (protection {prot:#x})", mib(*bytes));
+    }
+    let (n, held, plain) = crate::gpu::shaders::translation_bytes();
+    crate::info!("memmap: shader translations kept: {n}, their SPIR-V in {:.0} MiB ({:.0} MiB as plain words)", mib(held), mib(plain));
+    // Vulkan allocations and the process counters.
+    if let Some(c) = crate::gpu::vk::try_ctx() {
+        let (local, _) = c.local_allocations();
+        let (system, by) = c.system_allocations();
+        let top: Vec<String> = by.iter().take(6).map(|(k, b, n)| format!("{k} {:.0} MiB in {n}", mib(*b))).collect();
+        crate::info!("memmap: Vulkan allocations: device-local {:.0} MiB, system memory {:.0} MiB ({})", mib(local), mib(system), top.join(", "));
+    }
+    let mut pmc: PROCESS_MEMORY_COUNTERS_EX = unsafe { std::mem::zeroed() };
+    pmc.cb = std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32;
+    if unsafe { GetProcessMemoryInfo(GetCurrentProcess(), &mut pmc as *mut _ as *mut _, pmc.cb) } != 0 {
+        crate::info!(
+            "memmap: process: commit (private bytes) {:.0} MiB, working set {:.0} MiB (peak {:.0} MiB), page faults {}",
+            mib(pmc.PrivateUsage as u64),
+            mib(pmc.WorkingSetSize as u64),
+            mib(pmc.PeakWorkingSetSize as u64),
+            pmc.PageFaultCount
+        );
+    }
+}
+
+/// The process's commit (private bytes).
+pub fn process_commit() -> u64 {
+    use windows_sys::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX};
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    let mut pmc: PROCESS_MEMORY_COUNTERS_EX = unsafe { std::mem::zeroed() };
+    pmc.cb = std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32;
+    if unsafe { GetProcessMemoryInfo(GetCurrentProcess(), &mut pmc as *mut _ as *mut _, pmc.cb) } == 0 {
+        return 0;
+    }
+    pmc.PrivateUsage as u64
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

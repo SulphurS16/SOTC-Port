@@ -234,7 +234,7 @@ pub fn init(path: std::path::PathBuf) {
 
 /// Translates a recorded stage now (or takes this session's translation of
 /// it): with this session's page marks.
-fn translated(rec: &StageRec) -> Result<Arc<gcn::translate::Output>, String> {
+fn translated(rec: &StageRec) -> Result<super::shaders::Translated, String> {
     let mut spec = rec.spec.clone();
     spec.page_marks = crate::tune::get(crate::tune::PAGE_MARKS).clamp(0, 3) as u8;
     let key_hash = super::shaders::spec_key(&spec);
@@ -255,9 +255,9 @@ fn translated(rec: &StageRec) -> Result<Arc<gcn::translate::Output>, String> {
 fn replay_one(kind: u8, recs: &[Arc<StageRec>], key: &[u8]) {
     let t0 = std::time::Instant::now();
     let r = (|| -> Result<bool, String> {
-        let outs: Vec<Arc<gcn::translate::Output>> = recs.iter().map(|r| translated(r)).collect::<Result<_, _>>()?;
+        let outs: Vec<super::shaders::Translated> = recs.iter().map(|r| translated(r)).collect::<Result<_, _>>()?;
         match kind {
-            GFX => super::render::replay_gfx(key, &outs[0], recs[0].spec.tess.role, outs.get(1).map(|o| &**o)),
+            GFX => super::render::replay_gfx(key, &outs[0], recs[0].spec.tess.role, outs.get(1)),
             _ => super::render::replay_cs(&outs[0], recs[0].spec.tess.role),
         }
     })();

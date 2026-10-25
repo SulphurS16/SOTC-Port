@@ -177,25 +177,25 @@ fn gfx_waited(vs: &Prepared, ps: Option<&Prepared>) -> bool {
 /// stages' translations and the recorded render state on a compile worker,
 /// into the pipeline cache, and dropped. Tessellation (stages of the
 /// renderer's own) is not made: false.
-pub fn replay_gfx(key: &[u8], vs: &gcn::translate::Output, vs_tess: TessRole, ps: Option<&gcn::translate::Output>) -> Result<bool, String> {
+pub fn replay_gfx(key: &[u8], vs: &shaders::Translated, vs_tess: TessRole, ps: Option<&shaders::Translated>) -> Result<bool, String> {
     let key = GfxKey::decode(key).ok_or("unreadable render state")?;
     if key.tess.is_some() || vs_tess != TessRole::None {
         return Ok(false);
     }
-    let mut st: smallvec::SmallVec<[(Stage, TessRole, &[gcn::translate::Binding]); 2]> = smallvec::smallvec![(Stage::Vertex, TessRole::None, vs.bindings.as_slice())];
+    let mut st: smallvec::SmallVec<[(Stage, TessRole, &[gcn::translate::Binding]); 2]> = smallvec::smallvec![(Stage::Vertex, TessRole::None, vs.out.bindings.as_slice())];
     if let Some(p) = ps {
-        st.push((Stage::Fragment, TessRole::None, p.bindings.as_slice()));
+        st.push((Stage::Fragment, TessRole::None, p.out.bindings.as_slice()));
     }
     let (layout, set_layout) = replay_layouts(&st)?;
     let c = ctx();
     let mut mods: smallvec::SmallVec<[(vk::ShaderStageFlags, vk::ShaderModule); 2]> = smallvec::SmallVec::new();
-    let mut r = ahead_module(&vs.spirv).map(|m| mods.push((vk::ShaderStageFlags::VERTEX, m)));
+    let mut r = ahead_module(&vs.spirv.unpack()).map(|m| mods.push((vk::ShaderStageFlags::VERTEX, m)));
     // (Rect lists: the generated geometry stage, as `ahead_draw` makes it.)
     if let (Ok(()), true) = (&r, key.rect) {
         r = ahead_module(&gcn::translate::gs::rect_list_gs(key.gs_params)).map(|m| mods.push((vk::ShaderStageFlags::GEOMETRY, m)));
     }
     if let (Ok(()), Some(p)) = (&r, ps) {
-        r = ahead_module(&p.spirv).map(|m| mods.push((vk::ShaderStageFlags::FRAGMENT, m)));
+        r = ahead_module(&p.spirv.unpack()).map(|m| mods.push((vk::ShaderStageFlags::FRAGMENT, m)));
     }
     let made = r.and_then(|()| Renderer::gfx_pipeline_from(&key, &mods, layout));
     unsafe {
@@ -215,14 +215,14 @@ pub fn replay_gfx(key: &[u8], vs: &gcn::translate::Output, vs_tess: TessRole, ps
 }
 
 /// The pipeline manifest's compute pipeline (as `replay_gfx`).
-pub fn replay_cs(cs: &gcn::translate::Output, tess: TessRole) -> Result<bool, String> {
+pub fn replay_cs(cs: &shaders::Translated, tess: TessRole) -> Result<bool, String> {
     if tess != TessRole::None {
         return Ok(false);
     }
-    let (layout, set_layout) = replay_layouts(&[(Stage::Compute, TessRole::None, cs.bindings.as_slice())])?;
+    let (layout, set_layout) = replay_layouts(&[(Stage::Compute, TessRole::None, cs.out.bindings.as_slice())])?;
     let c = ctx();
-    let m = ahead_module(&cs.spirv);
-    let made = m.as_ref().map_err(|e| e.clone()).and_then(|&m| compute_pipeline(m, layout, vk::PipelineCreateFlags::DISPATCH_BASE, cs.wave64));
+    let m = ahead_module(&cs.spirv.unpack());
+    let made = m.as_ref().map_err(|e| e.clone()).and_then(|&m| compute_pipeline(m, layout, vk::PipelineCreateFlags::DISPATCH_BASE, cs.out.wave64));
     unsafe {
         if let Ok(p) = made {
             c.device.destroy_pipeline(p, None);
@@ -574,7 +574,8 @@ pub fn ahead_draw(regs: &Regs, vs: &Prepared, ps: Option<&Prepared>) {
     let gs = key.rect.then(|| gcn::translate::gs::rect_list_gs(key.gs_params));
     let mut stages = GfxStages::new();
     let mut made = Ok(());
-    for (flags, spirv) in [(vk::ShaderStageFlags::VERTEX, Some(&vs.translated.out.spirv[..])), (vk::ShaderStageFlags::GEOMETRY, gs.as_deref()), (vk::ShaderStageFlags::FRAGMENT, ps.map(|p| &p.translated.out.spirv[..]))] {
+    let (vs_spv, ps_spv) = (vs.translated.spirv.unpack(), ps.map(|p| p.translated.spirv.unpack()));
+    for (flags, spirv) in [(vk::ShaderStageFlags::VERTEX, Some(&vs_spv[..])), (vk::ShaderStageFlags::GEOMETRY, gs.as_deref()), (vk::ShaderStageFlags::FRAGMENT, ps_spv.as_deref())] {
         if let Some(spirv) = spirv {
             match ahead_module(spirv) {
                 Ok(m) => stages.push((flags, m)),
@@ -595,7 +596,7 @@ pub fn ahead_draw(regs: &Regs, vs: &Prepared, ps: Option<&Prepared>) {
         }
     };
     let k = key.clone();
-    let (va, pa, words) = (vs.addr, ps.map_or(0, |p| p.addr), vs.translated.out.spirv.len() + ps.map_or(0, |p| p.translated.out.spirv.len()));
+    let (va, pa, words) = (vs.addr, ps.map_or(0, |p| p.addr), vs.translated.spirv.words() + ps.map_or(0, |p| p.translated.spirv.words()));
     let job: super::pcompile::Job = Box::new(move || {
         let r = timed_compile("graphics", va, pa, words, true, || Renderer::gfx_pipeline_from(&k, &stages, layout));
         ahead_discard(&stages.iter().map(|s| s.1).collect::<smallvec::SmallVec<[vk::ShaderModule; 4]>>(), None);
@@ -619,7 +620,7 @@ pub fn ahead_dispatch(cs: &Prepared) {
     if !ahead_claim(cs_map, &key) {
         return;
     }
-    let made = ahead_module(&cs.translated.out.spirv).and_then(|m| match ahead_layouts(&[cs]) {
+    let made = ahead_module(&cs.translated.spirv.unpack()).and_then(|m| match ahead_layouts(&[cs]) {
         Ok(l) => Ok((m, l)),
         Err(e) => {
             ahead_discard(&[m], None);
@@ -634,7 +635,7 @@ pub fn ahead_dispatch(cs: &Prepared) {
             return;
         }
     };
-    let (ca, words, w64) = (cs.addr, cs.translated.out.spirv.len(), cs.translated.out.wave64);
+    let (ca, words, w64) = (cs.addr, cs.translated.spirv.words(), cs.translated.out.wave64);
     let job: super::pcompile::Job = Box::new(move || {
         let r = timed_compile("compute", ca, 0, words, true, || compute_pipeline(m, layout, vk::PipelineCreateFlags::DISPATCH_BASE, w64));
         ahead_discard(&[m], None);
@@ -5446,6 +5447,14 @@ impl Renderer {
         }
         self.select_ctx(was_cs);
         seq
+    }
+
+    /// A translation's module (unpacked only when not made yet).
+    fn translated_module(&mut self, key: u64, spirv: &shaders::Spirv) -> Result<vk::ShaderModule, String> {
+        if let Some(&m) = self.modules.get(&key) {
+            return Ok(m);
+        }
+        self.module(key, &spirv.unpack())
     }
 
     fn module(&mut self, key: u64, spirv: &[u32]) -> Result<vk::ShaderModule, String> {
@@ -11972,9 +11981,9 @@ impl Renderer {
     fn create_gfx_pipeline(&mut self, key: &GfxKey, vs: &Prepared, ps: Option<&Prepared>) -> Result<Pipe, String> {
         super::set_phase(super::phase::PIPELINE, vs.addr);
         let c = ctx();
-        let vsm = self.module(key.vs, &vs.translated.out.spirv)?;
+        let vsm = self.translated_module(key.vs, &vs.translated.spirv)?;
         let psm = match ps {
-            Some(p) => Some(self.module(key.ps.unwrap(), &p.translated.out.spirv)?),
+            Some(p) => Some(self.translated_module(key.ps.unwrap(), &p.translated.spirv)?),
             None => None,
         };
         let gsm = if key.rect { Some(self.rect_gs(key.gs_params)?) } else { None };
@@ -11991,12 +12000,12 @@ impl Renderer {
         if super::pcompile::workers() > 0 && !shaders::compile_probe() {
             let stages = self.gfx_stages(key, vsm, psm, gsm)?;
             let k = key.clone();
-            let (va, pa, words) = (vs.addr, ps.map_or(0, |p| p.addr), vs.translated.out.spirv.len() + ps.map_or(0, |p| p.translated.out.spirv.len()));
+            let (va, pa, words) = (vs.addr, ps.map_or(0, |p| p.addr), vs.translated.spirv.words() + ps.map_or(0, |p| p.translated.spirv.words()));
             let slot = super::pcompile::spawn(Box::new(move || timed_compile("graphics", va, pa, words, false, || Self::gfx_pipeline_from(&k, &stages, layout))), gfx_waited(vs, ps));
             crate::debug!("compiling graphics pipeline vs {:#x} ps {:?} colors {:?} depth {:?} rect {}", vs.addr, ps.map(|p| p.addr), key.colors, key.depth, key.rect);
             return Ok(Pipe { pipeline: vk::Pipeline::null(), layout, set_layout, slot: Some(slot) });
         }
-        let words = vs.translated.out.spirv.len() + ps.map_or(0, |p| p.translated.out.spirv.len());
+        let words = vs.translated.spirv.words() + ps.map_or(0, |p| p.translated.spirv.words());
         let pipeline = timed_compile("graphics", vs.addr, ps.map_or(0, |p| p.addr), words, false, || self.gfx_pipeline_with(key, vsm, psm, gsm, layout))?;
         crate::debug!("created graphics pipeline vs {:#x} ps {:?} colors {:?} depth {:?} rect {}", vs.addr, ps.map(|p| p.addr), key.colors, key.depth, key.rect);
         // (`SOTC_COMPILE_PROBE`: the same pipeline from the stages' probe
@@ -12011,9 +12020,9 @@ impl Renderer {
                 if vs.translated.probe[v].is_none() && ps.is_none_or(|p| p.translated.probe[v].is_none()) {
                     continue;
                 }
-                let pv = module(vs.translated.probe[v].as_ref().map_or(&vs.translated.out.spirv, |p| &p.spirv))?;
+                let pv = module(&vs.translated.probe[v].as_ref().map_or_else(|| vs.translated.spirv.unpack(), |p| std::borrow::Cow::Borrowed(&p.spirv[..])))?;
                 let pp = match ps {
-                    Some(p) => Some(module(p.translated.probe[v].as_ref().map_or(&p.translated.out.spirv, |o| &o.spirv))?),
+                    Some(p) => Some(module(&p.translated.probe[v].as_ref().map_or_else(|| p.translated.spirv.unpack(), |o| std::borrow::Cow::Borrowed(&o.spirv[..])))?),
                     None => None,
                 };
                 let t1 = std::time::Instant::now();
@@ -12258,7 +12267,7 @@ impl Renderer {
         let key = p.translated.key_hash ^ p.addr ^ push_mode_key();
         if !self.cs_pipes.contains_key(&key) {
             let c = ctx();
-            let m = self.module(key, &p.translated.out.spirv)?;
+            let m = self.translated_module(key, &p.translated.spirv)?;
             let set_layout = self.set_layout(&[p])?;
             let layouts = [set_layout];
             let layout = unsafe { c.device.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().set_layouts(&layouts), None) }.map_err(|e| e.to_string())?;
@@ -12477,17 +12486,17 @@ impl Renderer {
         }
         if !self.cs_pipes.contains_key(&key) {
             let c = ctx();
-            let m = self.module(key, &cs.translated.out.spirv)?;
+            let m = self.translated_module(key, &cs.translated.spirv)?;
             let set_layout = self.set_layout(&[&cs])?;
             let layouts = [set_layout];
             let layout = unsafe { c.device.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().set_layouts(&layouts), None) }.map_err(|e| e.to_string())?;
             let t0 = std::time::Instant::now();
             // (`tune pipe_async`: compiled by a worker, bound once made.)
             let (pipeline, slot) = if super::pcompile::workers() > 0 && !shaders::compile_probe() {
-                let (ca, words, w64) = (cs.addr, cs.translated.out.spirv.len(), cs.translated.out.wave64);
+                let (ca, words, w64) = (cs.addr, cs.translated.spirv.words(), cs.translated.out.wave64);
                 (vk::Pipeline::null(), Some(super::pcompile::spawn(Box::new(move || timed_compile("compute", ca, 0, words, false, || compute_pipeline(m, layout, vk::PipelineCreateFlags::DISPATCH_BASE, w64))), true)))
             } else {
-                let (ca, words, w64) = (cs.addr, cs.translated.out.spirv.len(), cs.translated.out.wave64);
+                let (ca, words, w64) = (cs.addr, cs.translated.spirv.words(), cs.translated.out.wave64);
                 (timed_compile("compute", ca, 0, words, false, || compute_pipeline(m, layout, vk::PipelineCreateFlags::DISPATCH_BASE, w64))?, None)
             };
             PIPE_CREATES[1].0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -12515,7 +12524,7 @@ impl Renderer {
                 note_compile_probe(1, ns, pns, cs.addr, 0);
             }
             if ms >= 100 {
-                crate::info!("compute pipeline for cs {:#x} ({} SPIR-V words) took {ms} ms to create", cs.addr, cs.translated.out.spirv.len());
+                crate::info!("compute pipeline for cs {:#x} ({} SPIR-V words) took {ms} ms to create", cs.addr, cs.translated.spirv.words());
             }
             self.cs_pipes.insert(key, Pipe { pipeline, layout, set_layout, slot });
         }

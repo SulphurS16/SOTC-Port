@@ -15,6 +15,7 @@ pub mod render;
 pub mod resources;
 pub mod suballoc;
 pub mod shaders;
+pub mod spvpack;
 pub mod texdump;
 pub mod tiling;
 pub mod shader_dump;

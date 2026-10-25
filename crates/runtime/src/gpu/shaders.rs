@@ -26,9 +26,77 @@ struct Program {
 
 static PROGRAMS: Mutex<Option<FastMap<u64, Program>>> = Mutex::new(None);
 
+/// A translation's SPIR-V: the plain words, or packed (`spvpack`, `tune
+/// spirv_pack`) while no command of this session has used it -- the pipeline
+/// manifest's replays of earlier sessions' pipelines (`insert_translation`):
+/// 546 MiB of words in 106 MiB in one session. `prepare` unpacks one for
+/// good when a command uses it (0.9 ms a module; packing 1.3 ms). (The
+/// translation's `Output::spirv` is empty either way.)
+#[derive(Clone)]
+pub enum Spirv {
+    Plain(Arc<Vec<u32>>),
+    Packed { bytes: Arc<[u8]>, words: usize },
+}
+
+impl Spirv {
+    /// `words` kept as `tune spirv_pack` says. (The first 256 packed modules
+    /// of a session -- every one with SOTC_SPIRV_PACK_VERIFY=1 -- are
+    /// unpacked again and compared: a mismatch is logged and the module
+    /// kept plain.)
+    pub fn new(words: Vec<u32>) -> Spirv {
+        if crate::tune::get(crate::tune::SPIRV_PACK) == 0 || words.is_empty() {
+            return Spirv::Plain(Arc::new(words));
+        }
+        let bytes = super::spvpack::pack(&words);
+        static CHECKED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        static ALL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *ALL.get_or_init(|| std::env::var("SOTC_SPIRV_PACK_VERIFY").is_ok_and(|v| v == "1")) || CHECKED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 256 {
+            if super::spvpack::unpack(&bytes, words.len()) != words {
+                crate::error!("packed SPIR-V of {} words does not unpack to itself: kept plain", words.len());
+                return Spirv::Plain(Arc::new(words));
+            }
+        }
+        Spirv::Packed { bytes: bytes.into(), words: words.len() }
+    }
+
+    /// Its length in words.
+    pub fn words(&self) -> usize {
+        match self {
+            Spirv::Plain(w) => w.len(),
+            Spirv::Packed { words, .. } => *words,
+        }
+    }
+
+    /// The words (unpacked: made anew each call).
+    pub fn unpack(&self) -> std::borrow::Cow<'_, [u32]> {
+        match self {
+            Spirv::Plain(w) => std::borrow::Cow::Borrowed(&w[..]),
+            Spirv::Packed { bytes, words } => std::borrow::Cow::Owned(super::spvpack::unpack(bytes, *words)),
+        }
+    }
+
+    /// The plain words, unpacked if packed.
+    fn plain(&self) -> Spirv {
+        match self {
+            Spirv::Plain(_) => self.clone(),
+            Spirv::Packed { .. } => Spirv::Plain(Arc::new(self.unpack().into_owned())),
+        }
+    }
+
+    /// The bytes it holds.
+    pub fn held(&self) -> u64 {
+        match self {
+            Spirv::Plain(w) => 4 * w.len() as u64,
+            Spirv::Packed { bytes, .. } => bytes.len() as u64,
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct Translated {
+    /// (Its `spirv` moved to `spirv`.)
     pub out: Arc<Output>,
+    pub spirv: Spirv,
     pub key_hash: u64,
     /// `SOTC_COMPILE_PROBE`: the same translation without page marks, and
     /// with plain per-lane atomics as the marks.
@@ -82,17 +150,33 @@ pub fn spec_key(spec: &Spec) -> u64 {
     h.finish()
 }
 
+/// The translations kept (`CACHE`): count, the bytes their SPIR-V holds
+/// (with their probe variants) and its size as plain words, for `memmap`.
+pub fn translation_bytes() -> (usize, u64, u64) {
+    let g = CACHE.lock();
+    let Some(m) = g.as_ref() else { return (0, 0, 0) };
+    let probes = |t: &Translated| 4 * t.probe.iter().flatten().map(|p| p.spirv.len()).sum::<usize>() as u64;
+    let held = m.values().map(|t| t.spirv.held() + probes(t)).sum();
+    let plain = m.values().map(|t| 4 * t.spirv.words() as u64 + probes(t)).sum();
+    (m.len(), held, plain)
+}
+
 /// This session's translation of program `code_hash` with key `key_hash`.
-pub fn cached_translation(code_hash: u64, key_hash: u64) -> Option<Arc<Output>> {
-    CACHE.lock().as_ref()?.get(&(code_hash, key_hash)).map(|t| t.out.clone())
+pub fn cached_translation(code_hash: u64, key_hash: u64) -> Option<Translated> {
+    CACHE.lock().as_ref()?.get(&(code_hash, key_hash)).cloned()
 }
 
 /// Keeps a translation made outside `prepare` (the pipeline manifest's) for
-/// it; returns the one kept (an earlier one made meanwhile wins).
-pub fn insert_translation(code_hash: u64, key_hash: u64, out: Output, page_marks: u8) -> Arc<Output> {
+/// it, packed; returns the one kept (an earlier one made meanwhile wins)
+/// with the plain words, for the caller's compile.
+pub fn insert_translation(code_hash: u64, key_hash: u64, mut out: Output, page_marks: u8) -> Translated {
+    let words = Arc::new(std::mem::take(&mut out.spirv));
+    // (Packed before the lock: other threads translate meanwhile.)
+    let packed = Spirv::new((*words).clone());
     let mut g = CACHE.lock();
     let map = g.get_or_insert_with(FastMap::default);
-    map.entry((code_hash, key_hash)).or_insert_with(|| Translated { out: Arc::new(out), key_hash, probe: [None, None], page_marks }).out.clone()
+    let t = map.entry((code_hash, key_hash)).or_insert_with(|| Translated { out: Arc::new(out), spirv: packed, key_hash, probe: [None, None], page_marks }).clone();
+    Translated { spirv: Spirv::Plain(words), ..t }
 }
 
 /// The dwords of the decoded program at `addr` (`program`), for the
@@ -1353,11 +1437,17 @@ pub fn prepare_tess(sr: &StageRegs, mut tess: TessSpec) -> Result<Prepared, Stri
     let translated = {
         let mut g = CACHE.lock();
         let map = g.get_or_insert_with(FastMap::default);
-        match map.get(&(code_hash, key_hash)) {
-            Some(t) => t.clone(),
+        match map.get_mut(&(code_hash, key_hash)) {
+            // (Packed -- the pipeline manifest's -- until a command uses it.)
+            Some(t) => {
+                if matches!(t.spirv, Spirv::Packed { .. }) {
+                    t.spirv = t.spirv.plain();
+                }
+                t.clone()
+            }
             None => {
                 super::shader_dump::dump(stage_name, addr, &user);
-                let out = translate::translate(code, plan, &spec).map_err(|e| format!("{:?} shader {addr:#x}: {e}", sr.stage))?;
+                let mut out = translate::translate(code, plan, &spec).map_err(|e| format!("{:?} shader {addr:#x}: {e}", sr.stage))?;
                 // (Its inputs, for the pipeline manifest.)
                 if super::manifest::on() {
                     if let Some(main_words) = program_words(addr) {
@@ -1412,7 +1502,8 @@ pub fn prepare_tess(sr: &StageRegs, mut tess: TessSpec) -> Result<Prepared, Stri
                 } else {
                     [None, None]
                 };
-                let t = Translated { out: Arc::new(out), key_hash, probe, page_marks: spec.page_marks };
+                let spirv = Spirv::Plain(Arc::new(std::mem::take(&mut out.spirv)));
+                let t = Translated { out: Arc::new(out), spirv, key_hash, probe, page_marks: spec.page_marks };
                 map.insert((code_hash, key_hash), t.clone());
                 t
             }
