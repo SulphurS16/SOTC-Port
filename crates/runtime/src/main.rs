@@ -197,7 +197,17 @@ fn parse_args() -> Config {
     // paths have static geometry only as XPR sections (a stage jump's
     // Shrine). --no-xpr switches it off (the engine's regular mesh path;
     // A/B and the old default, docs/STATUS.md gap 1).
-    let title_defaults = if xpr { Vec::new() } else { vec!["+r_EnableXPR=0".to_string()] };
+    // GPU index-buffer culling off (`doIndexBufferCulling`: a compute pass
+    // per culled draw writing a compacted index buffer -- the commonest
+    // dispatch, each costing the graphics CP descriptors and bindings): the
+    // same image, ~1,300 fewer dispatches a frame in the Shrine, frame median
+    // 160.7 -> 136.5 ms there and 165.5 -> 128.1 ms in Malus's arena, GPU time
+    // 46 -> 39 ms a frame (runs 20261025-204402 against -203358 / -185817);
+    // `--title-arg +doIndexBufferCulling=1` restores it.
+    let mut title_defaults = vec!["+doIndexBufferCulling=0".to_string(), "+doSunShadowIndexBufferCulling=0".to_string()];
+    if !xpr {
+        title_defaults.push("+r_EnableXPR=0".to_string());
+    }
     Config { paths, game, update, no_update, seconds, trace, lenient, debug, headless, control, safe_mode, launcher, dialogs, title_defaults, title_args }
 }
 
@@ -278,7 +288,7 @@ fn title_args_layer(app_dirs: &[PathBuf], dir: &Path, defaults: &[String], expli
     let source = app_dirs.iter().map(|d| d.join("CommandLineArgs.txt")).find(|p| p.is_file());
     let text = source.as_ref().and_then(|p| std::fs::read_to_string(p).ok()).unwrap_or_default();
     let mut lines: Vec<String> = text.lines().map(str::trim).filter(|l| !l.is_empty() && !explicit.iter().any(|a| name(a) == name(l))).map(String::from).collect();
-    let added: Vec<String> = defaults.iter().filter(|d| !lines.iter().any(|l| name(l) == name(d))).chain(explicit).cloned().collect();
+    let added: Vec<String> = defaults.iter().filter(|d| !lines.iter().chain(explicit).any(|l| name(l) == name(d))).chain(explicit).cloned().collect();
     lines.extend(added.iter().cloned());
     hle::kernel::fs::ensure_dir(dir);
     if let Err(e) = std::fs::write(dir.join("CommandLineArgs.txt"), lines.join("\r\n")) {
