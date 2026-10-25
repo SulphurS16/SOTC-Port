@@ -1066,9 +1066,12 @@ pub const FIBER_STACKS: usize = 172;
 /// held 5.2 GB of VRAM instead of 7.2 (run 20261024-151625).
 pub const EVICT_IMAGES: usize = 173;
 
-/// Shader preparations wait for pending GPU writes only where one overlaps
-/// the bytes they read, not the whole 4 KiB page (`SOTC_GUARD_EXACT`, 1;
-/// render.rs `guard_read_ranges`; 0: by page).
+/// Shader preparations and the CP's other record-time reads (engine
+/// copy/fill parameters, tessellation index data: `guard_bytes`) wait for
+/// pending GPU writes only where one overlaps the bytes they read, not the
+/// whole 4 KiB page (`SOTC_GUARD_EXACT`, 1; render.rs `guard_read_ranges`;
+/// 0: by page; 2: shader preparations only, the other reads by page, as
+/// before 2026-10-25 -- for A/B).
 pub const GUARD_EXACT: usize = 174;
 
 /// Cold-block arming splits a run the OS refuses whole into the parts it

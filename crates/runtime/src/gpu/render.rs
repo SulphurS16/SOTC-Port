@@ -6077,21 +6077,11 @@ impl Renderer {
     }
 
     /// Before record-time reads of guest memory by shader preparation
-    /// (descriptor tables, scalar loads): lands pending GPU writes to the
-    /// pages read. Returns whether it synchronized (the shader must then be
-    /// prepared again).
-    fn guard_reads(&mut self, reads: &[u64]) -> bool {
-        self.guard_reads_parts(&[reads])
-    }
-
-    /// `guard_reads` over several lists (the stages' reads, without
-    /// collecting them into one per command).
-    fn guard_reads_parts(&mut self, parts: &[&[u64]]) -> bool {
-        self.guard_reads_impl(parts, false, &[])
-    }
-
-    /// `guard_reads_parts` for preparations' reads (`Prepared::mem_reads`,
-    /// [lo, hi) bounds pairs): a pending page counts only where a pending GPU
+    /// (descriptor tables, scalar loads): lands pending GPU writes to what
+    /// is read. Returns whether it synchronized (the shader must then be
+    /// prepared again). The stages' reads (`Prepared::mem_reads`, [lo, hi)
+    /// bounds pairs) in several lists, without collecting them into one per
+    /// command: a pending page counts only where a pending GPU
     /// write overlaps the bytes read (`pending_overlap`; the other renderer
     /// instance's open batch by page). By page alone, SotC's dispatches that
     /// read descriptors next to GPU-written data waited for ~90% of ~360
@@ -6102,6 +6092,22 @@ impl Renderer {
     /// from then on (`shaders::note_gpu_loads`).
     fn guard_read_ranges(&mut self, parts: &[&[u64]], codes: &[u64]) -> bool {
         self.guard_reads_impl(parts, crate::tune::get(crate::tune::GUARD_EXACT) != 0, codes)
+    }
+
+    /// `guard_read_ranges` for the CP's record-time reads of guest bytes
+    /// outside shader preparation -- (base, length) each: engine copy/fill
+    /// parameters and sources, tessellation index data. By page, the
+    /// pattern copy's 8-byte parameter block waited for GPU writes beside
+    /// it: 8.2% of the graphics thread in the Shrine (run 20261025-191413).
+    fn guard_bytes(&mut self, reads: &[(u64, u64)]) -> bool {
+        // (`guard_exact` 0 or 2: by page, as before -- the pages of each
+        // range's first and last byte.)
+        if crate::tune::get(crate::tune::GUARD_EXACT) != 1 {
+            let pages: smallvec::SmallVec<[u64; 4]> = reads.iter().flat_map(|&(lo, n)| [lo, lo + n.max(1) - 1]).collect();
+            return self.guard_reads_impl(&[&pages[..]], false, &[]);
+        }
+        let pairs: smallvec::SmallVec<[u64; 4]> = reads.iter().flat_map(|&(lo, n)| [lo, lo + n.max(1)]).collect();
+        self.guard_reads_impl(&[&pairs[..]], true, &[])
     }
 
     /// The newest batch with a pending GPU write overlapping guest [lo, hi):
@@ -6330,7 +6336,7 @@ impl Renderer {
             if sv.stride != dv.stride || sv.dfmt != dv.dfmt || sv.nfmt != dv.nfmt || !matches!(dv.stride, 1 | 2 | 4) || resources::element_bits(dv.dfmt).0 != dv.stride * 8 {
                 return Ok(false);
             }
-            self.guard_reads(&[pv.base, pv.base + 4]);
+            self.guard_bytes(&[(pv.base, 8)]);
             let mut raw = [0u8; 8];
             resources::copy_from_guest(&mut raw, pv.base);
             let (count, m) = (u32::from_le_bytes(raw[..4].try_into().unwrap()) as u64, u32::from_le_bytes(raw[4..].try_into().unwrap()) as u64);
@@ -6341,7 +6347,7 @@ impl Renderer {
             }
             let bytes = n * dv.stride as u64;
             if period == 1 {
-                self.guard_reads(&[sv.base]);
+                self.guard_bytes(&[(sv.base, dv.stride as u64)]);
                 let mut elem = vec![0u8; dv.stride as usize];
                 resources::copy_from_guest(&mut elem, sv.base);
                 let float = elem.iter().all(|&b| b == 0) || (dv.nfmt == 7 && matches!(dv.dfmt, 2 | 4 | 5 | 11 | 12 | 14));
@@ -6363,7 +6369,7 @@ impl Renderer {
             let px = period * dv.stride as u64;
             if !modulo && px <= 16 && n % period == 0 && period <= sv.num_records as u64 {
                 if let Some(k) = self.surface_image(dv.base, bytes).filter(|k| format_class(k.format) as u64 == px) {
-                    self.guard_reads(&[sv.base, sv.base + px - 4]);
+                    self.guard_bytes(&[(sv.base, px)]);
                     let mut elem = vec![0u8; px as usize];
                     resources::copy_from_guest(&mut elem, sv.base);
                     // (Half floats: normal or zero ones convert exactly.)
@@ -6405,7 +6411,7 @@ impl Renderer {
                 let elems = (groups * per_group).min(dv.num_records as u64);
                 let bytes = elems * dv.stride as u64;
                 // The fill value (constants written by the CPU or earlier GPU work).
-                self.guard_reads(&[cv.base, cv.base + 12]);
+                self.guard_bytes(&[(cv.base, 16)]);
                 let mut raw = [0u8; 16];
                 resources::copy_from_guest(&mut raw, cv.base);
                 let w: [u32; 4] = std::array::from_fn(|i| u32::from_le_bytes(raw[4 * i..4 * i + 4].try_into().unwrap()));
@@ -12234,7 +12240,7 @@ impl Renderer {
             let isz: usize = if cp.index_type == 1 { 4 } else { 2 };
             let mut ib = vec![0u8; n as usize * isz];
             let valid = (cp.draw_index_valid.min(n) as usize) * isz;
-            self.guard_reads(&[index_addr, index_addr + valid.max(1) as u64 - 1]);
+            self.guard_bytes(&[(index_addr, valid as u64)]);
             resources::copy_from_guest(&mut ib[..valid], index_addr);
             let bv = regs.ctx(0xA102);
             ib.chunks_exact(isz).map(|c| if isz == 4 { u32::from_le_bytes(c.try_into().unwrap()) } else { u16::from_le_bytes(c.try_into().unwrap()) as u32 }.wrapping_add(bv)).collect()
