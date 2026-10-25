@@ -2016,6 +2016,13 @@ pub static GPU_BUSY_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::Atomic
 /// (GPU_BUSY_NS also counts the time the completion thread was late to
 /// notice a finished batch, e.g. while writing back the previous one.)
 pub static GPU_EXEC_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// SOTC_PERF: the graphics context's batches on the GPU timeline (their start
+/// and end timestamps): batches, the GPU's idle time between one batch's end
+/// and the next one's start (ns; other contexts' batches and prologues run
+/// there too), such gaps over 100 us, the longest gap, batches over 2 ms and
+/// their time, the longest batch, and the time from the recorder's submit to
+/// the completion thread seeing the fence (ns).
+pub static BATCH_TIMELINE: [std::sync::atomic::AtomicU64; 8] = [const { std::sync::atomic::AtomicU64::new(0) }; 8];
 pub static SYNC_WAIT_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// DMA_DATA memory copies the GPU did not take (`dma_on_gpu`), by reason
 /// (`DMA_DECLINE_REASONS`).
@@ -2188,6 +2195,8 @@ fn completion_thread() {
     crate::log::set_thread_name("GPU-complete");
     crate::thread::raise_priority();
     let mut last_done = std::time::Instant::now();
+    // (The previous timed batch's end on the GPU, in timestamp ticks.)
+    let mut prev_end = 0u64;
     loop {
         let c = {
             let mut q = COMPLETIONS.lock();
@@ -2212,8 +2221,31 @@ fn completion_thread() {
             if c.exec != vk::QueryPool::null() {
                 let mut ts = [0u64; 2];
                 if unsafe { ctx().device.get_query_pool_results(c.exec, 0, &mut ts, vk::QueryResultFlags::TYPE_64) }.is_ok() {
-                    let ns = (ts[1].saturating_sub(ts[0]) as f64 * ctx().limits.timestamp_period as f64) as u64;
+                    let period = ctx().limits.timestamp_period as f64;
+                    let ns = (ts[1].saturating_sub(ts[0]) as f64 * period) as u64;
                     GPU_EXEC_NS.fetch_add(ns, std::sync::atomic::Ordering::Relaxed);
+                    if perf_on() {
+                        use std::sync::atomic::Ordering::Relaxed;
+                        let t = &BATCH_TIMELINE;
+                        t[0].fetch_add(1, Relaxed);
+                        if prev_end != 0 && ts[0] > prev_end {
+                            let gap = ((ts[0] - prev_end) as f64 * period) as u64;
+                            t[1].fetch_add(gap, Relaxed);
+                            if gap > 100_000 {
+                                t[2].fetch_add(1, Relaxed);
+                            }
+                            t[3].fetch_max(gap, Relaxed);
+                        }
+                        if ns > 2_000_000 {
+                            t[4].fetch_add(1, Relaxed);
+                            t[5].fetch_add(ns, Relaxed);
+                        }
+                        t[6].fetch_max(ns, Relaxed);
+                        if let Some(s) = super::rec::submit_time(c.seq) {
+                            t[7].fetch_add(now.saturating_duration_since(s).as_nanos() as u64, Relaxed);
+                        }
+                    }
+                    prev_end = ts[1];
                 }
             }
         }

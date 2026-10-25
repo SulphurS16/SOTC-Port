@@ -1449,6 +1449,22 @@ fn perf_log(prev: &mut Option<PerfSnap>) {
         if sw[0] > 0 || swaps > 0 {
             crate::info!("slot waits/s: {}, {:.1} ms before the recorder submitted the batch, {:.1} ms while the GPU ran it, {:.1} ms until the completion thread marked it done; {swaps} slots moved on before the completion thread (`slot_fence`)", sw[0], sw[1] as f64 / 1e6, sw[2] as f64 / 1e6, sw[3] as f64 / 1e6);
         }
+        // (The graphics context's batches on the GPU timeline.)
+        let bt: Vec<u64> = render::BATCH_TIMELINE.iter().map(|a| a.swap(0, Ordering::Relaxed)).collect();
+        if bt[0] > 0 {
+            let ms = |ns: u64| ns as f64 / 1e6;
+            crate::info!(
+                "GPU batch timeline/s: {} batches, idle between them {:.1} ms ({} gaps over 0.1 ms, the longest {:.2} ms), batches over 2 ms {} ({:.1} ms; the longest batch {:.2} ms), submit to done {:.2} ms a batch",
+                bt[0],
+                ms(bt[1]),
+                bt[2],
+                ms(bt[3]),
+                bt[4],
+                ms(bt[5]),
+                ms(bt[6]),
+                ms(bt[7]) / bt[0] as f64
+            );
+        }
         // Buffer bindings by path: count/s and µs each (all commands).
         let bp: Vec<String> = render::BUFFER_PATHS
             .iter()
