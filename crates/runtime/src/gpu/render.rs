@@ -1885,6 +1885,23 @@ static DONE: parking_lot::Mutex<u64> = parking_lot::Mutex::new(0);
 
 /// Engine copy kernels done in guest memory by the CPU (`Renderer::cpu_copy`).
 pub static CPU_COPIES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Engine copies of at least 1 KiB the CPU left to the GPU (SOTC_PERF), by
+/// reason: the pattern's parameters have a GPU write pending, its shape is
+/// no copy, size or format, a GPU write pending on the source, on the
+/// destination's pages (this batch's or in flight), a write-back of them
+/// in flight, a cached image there, a ring copy reading them.
+pub static CPU_COPY_REFUSED: [std::sync::atomic::AtomicU64; 8] = [const { std::sync::atomic::AtomicU64::new(0) }; 8];
+pub const CPU_COPY_REFUSED_NAMES: [&str; 8] = ["parameters pending", "no copy", "size or format", "source pending", "destination pages pending", "destination written back", "image there", "ring copy reads it"];
+
+fn copy_refused(dst: u64, bytes: u64, why: usize) {
+    if bytes >= 1024 {
+        CPU_COPY_REFUSED[why].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        if bytes >= 2048 && perf_on() && N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 40 {
+            crate::info!("engine copy to {dst:#x}+{bytes:#x} left to the GPU: {}", CPU_COPY_REFUSED_NAMES[why]);
+        }
+    }
+}
 /// SOTC_PERF: dispatches by queue class (graphics, compute) that bound other
 /// resources than / the same as the command before them (`last_dispatch_sig`).
 pub static DISPATCH_REPEATS: [[std::sync::atomic::AtomicU64; 4]; 2] = [[const { std::sync::atomic::AtomicU64::new(0) }; 4], [const { std::sync::atomic::AtomicU64::new(0) }; 4]];
@@ -6549,6 +6566,7 @@ impl Renderer {
             return false;
         }
         if cp.pending_overlaps(pv.base, 8) || self.pending_write_overlaps(pv.base, 8) || cpu_writeback_in_flight(pv.base, 8) || writeback_in_flight(pv.base, 8) {
+            copy_refused(dv.base, groups * 256, 0);
             return false;
         }
         let mut raw = [0u8; 8];
@@ -6558,6 +6576,7 @@ impl Renderer {
         // (The modulo kernel's quotient for m = 0 is -1: index t, a copy.)
         let period = if modulo { if m == 0 { u64::MAX } else { m } } else if (m + 1).is_power_of_two() { m + 1 } else { 0 };
         if n == 0 || period < n || n > sv.num_records as u64 {
+            copy_refused(dv.base, n * 4, 1);
             return false;
         }
         self.cpu_copy_n(cp, sv, dv, n, max)
@@ -6570,6 +6589,7 @@ impl Renderer {
         let (s, d) = (sv.base, dv.base);
         if bytes == 0
             || bytes > max
+            || bytes < crate::tune::get(crate::tune::CPU_COPY_MIN).max(0) as u64
             || ctx().ext_host.is_some()
             || !cp_view_on()
             || (sv.stride, dv.stride, sv.dfmt, dv.dfmt) != (4, 4, 4, 4)
@@ -6585,15 +6605,27 @@ impl Renderer {
             || !crate::mem::is_guest(s, sbytes.max(4))
             || !crate::mem::is_guest(d, bytes)
         {
+            copy_refused(d, bytes, 2);
             return false;
         }
         let (plo, phi) = (d & !0xFFF, (d + bytes).next_multiple_of(0x1000));
-        for (a, len) in [(s, sbytes.max(4)), (plo, phi - plo)] {
-            if cp.pending_overlaps(a, len) || self.pending_write_overlaps(a, len) || cpu_writeback_in_flight(a, len) || writeback_in_flight(a, len) || self.image_overlaps(a, len) {
+        for (i, (a, len)) in [(s, sbytes.max(4)), (plo, phi - plo)].into_iter().enumerate() {
+            let why = if cp.pending_overlaps(a, len) || self.pending_write_overlaps(a, len) {
+                Some(if i == 0 { 3 } else { 4 })
+            } else if cpu_writeback_in_flight(a, len) || writeback_in_flight(a, len) {
+                Some(if i == 0 { 3 } else { 5 })
+            } else if if i == 0 { self.image_overlaps(s, sbytes.max(4), false) } else { self.image_overlaps(d, bytes, true) } {
+                Some(6)
+            } else {
+                None
+            };
+            if let Some(w) = why {
+                copy_refused(d, bytes, w);
                 return false;
             }
         }
         if super::copier::reads_pending(d, bytes) {
+            copy_refused(d, bytes, 7);
             return false;
         }
         let mut buf = smallvec::SmallVec::<[u8; 4096]>::from_elem(0, bytes as usize);
@@ -6611,12 +6643,41 @@ impl Renderer {
         true
     }
 
-    /// Whether a cached image's guest range overlaps [base, base+size).
-    fn image_overlaps(&mut self, base: u64, size: u64) -> bool {
+    /// Whether the CPU may not read (`write` false) or write guest [base,
+    /// base+size) because of a cached image with GPU-produced contents
+    /// (render targets, storage images): one whose bytes it overlaps (stale in
+    /// guest memory, or written back over it later), or - a write - one
+    /// covering one of its pages entirely (a CPU write there reads as the
+    /// title reusing the image's memory, `reused_target`). Textures uploaded
+    /// from guest memory are validated against it like after any CPU write.
+    /// (`tune copy_any_image` 1: any cached image within the range's pages
+    /// counts, as before -- a 12x12 render target starting on the page after
+    /// SetViewParams's view block kept that copy on the GPU, and the next
+    /// draws waited for it.)
+    fn image_overlaps(&mut self, base: u64, size: u64, write: bool) -> bool {
+        let (plo, phi) = (base & !0xFFF, (base + size.max(1)).next_multiple_of(0x1000));
         let m = mem!(self);
-        let near = m.img_bases.range(base.saturating_sub(m.img_max_bytes.min(IMG_NEAR_BYTES))..base + size);
-        let far = m.img_bases_large.range(base.saturating_sub(m.img_max_bytes)..base + size);
-        near.chain(far).flat_map(|(_, ks)| ks.iter()).any(|(k, bound)| k.base + bound > base)
+        let near = m.img_bases.range(plo.saturating_sub(m.img_max_bytes.min(IMG_NEAR_BYTES))..phi);
+        let far = m.img_bases_large.range(plo.saturating_sub(m.img_max_bytes)..phi);
+        let keys: smallvec::SmallVec<[(ImageKey, u64); 4]> = near.chain(far).flat_map(|(_, ks)| ks.iter()).filter(|(k, bound)| k.base + bound > plo).copied().collect();
+        if keys.is_empty() {
+            return false;
+        }
+        if crate::tune::get(crate::tune::COPY_ANY_IMAGE) != 0 {
+            return true;
+        }
+        let im = img!(self);
+        keys.iter().any(|&(k, bound)| {
+            let Some(img) = im.images.get(&k) else { return true };
+            if !(img.gpu_written || img.guest_stale) {
+                return false;
+            }
+            // (Its guest surface's size, else the bound it was registered with.)
+            let total = Self::image_guest_layout(&k, img).map_or(bound, |l| l.3);
+            let (ilo, ihi) = (k.base, k.base + total);
+            let (inner_lo, inner_hi) = ((ilo + 0xFFF) & !0xFFF, ihi & !0xFFF);
+            (ilo < base + size && base < ihi) || (write && inner_lo < phi && plo < inner_hi)
+        })
     }
 
     fn elide_copy(&mut self, sv: &desc::Vsharp, dv: &desc::Vsharp, bytes: u64) -> Result<bool, String> {

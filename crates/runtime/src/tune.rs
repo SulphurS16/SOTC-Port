@@ -1109,10 +1109,13 @@ pub const JOB_IDLE: usize = 178;
 
 /// SOTC's pattern copy kernel over at most this many bytes, when it amounts
 /// to a plain copy, is done in guest memory by the CPU as `cpu_copy_max`
-/// copies are (`SOTC_CPU_PATTERN_MAX`, 0: off; `Renderer::cpu_pattern_copy`):
-/// SetViewParams copies the view parameters (matrices, texture descriptors)
-/// that the next commands' shader preparations read, which otherwise wait
-/// for the GPU each time.
+/// copies are (`SOTC_CPU_PATTERN_MAX`, 4096; 0: off;
+/// `Renderer::cpu_pattern_copy`): SetViewParams copies the view parameters
+/// (matrices, texture descriptors; 2,816 bytes) that the next commands'
+/// shader preparations read, which otherwise wait for the GPU each time.
+/// With `cpu_copy_min` 1024 (the small copies stay on the GPU), A/B in the
+/// Shrine (run 20261025-145456, >= 1.5 GHz): the CP's waits for GPU writes
+/// 13.4 vs 22.7 ms a frame, frame median 164.2 vs 182.2 ms.
 pub const CPU_PATTERN_MAX: usize = 179;
 
 /// A draw that is the next command after a draw with the same shaders, set
@@ -1162,7 +1165,19 @@ pub const COMPILE_PRIO: usize = 185;
 /// this many (`SOTC_PIPE_BURST`; 0: none).
 pub const PIPE_BURST: usize = 186;
 
-const TABLE: [(&str, &str, i64); 187] = [
+/// Engine copies done by the CPU (`cpu_copy_max`, `cpu_pattern_max`) stay on
+/// the GPU when any cached image's guest range is on the destination's pages
+/// (`SOTC_COPY_ANY_IMAGE` 1), not only images with GPU-produced contents (0).
+pub const COPY_ANY_IMAGE: usize = 187;
+
+/// Engine copies smaller than this many bytes stay on the GPU even with
+/// `cpu_copy_max`/`cpu_pattern_max` (`SOTC_CPU_COPY_MIN`, 1024): the ~1,400
+/// small copies a second cost more on the CPU (each invalidates its bound
+/// copies) than the waits they spare (all copies: 12.4 ms of waits a frame,
+/// median 167.2 ms, vs 13.4 ms and 164.2 ms with only these).
+pub const CPU_COPY_MIN: usize = 188;
+
+const TABLE: [(&str, &str, i64); 189] = [
     ("inbatch", "SOTC_INBATCH_WAITS", 1),
     ("batch_max", "SOTC_BATCH_MAX", 128),
     ("batch_idle", "SOTC_BATCH_IDLE", 64),
@@ -1342,7 +1357,7 @@ const TABLE: [(&str, &str, i64); 187] = [
     ("gpu_sloads", "SOTC_GPU_SLOADS", 0),
     ("prep_indirect", "SOTC_PREP_INDIRECT", 1),
     ("job_idle", "SOTC_JOB_IDLE", 64),
-    ("cpu_pattern_max", "SOTC_CPU_PATTERN_MAX", 0),
+    ("cpu_pattern_max", "SOTC_CPU_PATTERN_MAX", 4096),
     ("bind_memo", "SOTC_BIND_MEMO", 1),
     ("bind_memo_min_ns", "SOTC_BIND_MEMO_MIN_NS", 0),
     ("page_cache", "SOTC_PAGE_CACHE", 1),
@@ -1350,6 +1365,8 @@ const TABLE: [(&str, &str, i64); 187] = [
     ("pipe_cache_max_mib", "SOTC_PIPE_CACHE_MAX_MIB", 384),
     ("compile_prio", "SOTC_COMPILE_PRIO", 1),
     ("pipe_burst", "SOTC_PIPE_BURST", -1),
+    ("copy_any_image", "SOTC_COPY_ANY_IMAGE", 0),
+    ("cpu_copy_min", "SOTC_CPU_COPY_MIN", 1024),
 ];
 const UNSET: i64 = i64::MIN;
 static VALUES: [AtomicI64; TABLE.len()] = [const { AtomicI64::new(UNSET) }; TABLE.len()];

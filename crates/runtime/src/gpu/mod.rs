@@ -1439,7 +1439,8 @@ fn perf_log(prev: &mut Option<PerfSnap>) {
                 format!("{} of {}: same shader {} (one resource differs {}, none {}, also the same SGPR data {same_sgprs})", ["graphics", "compute"][c], n.iter().sum::<u64>(), n[1] + n[2] + n[3], n[2], n[3])
             })
             .collect();
-        crate::info!("dispatch µs/dispatch by queue: {}; binding what the dispatch before them bound: {}; engine copies done in guest memory by the CPU {}", cs.join("; "), rep.join(", "), render::CPU_COPIES.swap(0, Ordering::Relaxed));
+        let refused: Vec<String> = render::CPU_COPY_REFUSED.iter().zip(render::CPU_COPY_REFUSED_NAMES).filter_map(|(a, n)| Some(a.swap(0, Ordering::Relaxed)).filter(|&v| v > 0).map(|v| format!("{n} {v}"))).collect();
+        crate::info!("dispatch µs/dispatch by queue: {}; binding what the dispatch before them bound: {}; engine copies done in guest memory by the CPU {} (those of 1 KiB or more left to the GPU: {})", cs.join("; "), rep.join(", "), render::CPU_COPIES.swap(0, Ordering::Relaxed), if refused.is_empty() { "none".to_string() } else { refused.join(", ") });
         // (The slot waits by where the awaited batch was.)
         let sw: Vec<u64> = render::SLOT_WAIT_SPLIT.iter().map(|a| a.swap(0, Ordering::Relaxed)).collect();
         let swaps = render::SLOT_SWAPS.swap(0, Ordering::Relaxed);
