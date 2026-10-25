@@ -70,6 +70,7 @@ fn spec(plan: &gcn::analysis::Plan, salt: u32) -> Spec {
         wave_loops: t(crate::tune::WAVE_LOOPS) != 0,
         reg_cache: t(crate::tune::REG_CACHE) != 0,
         gpu_data_loads: false,
+        uniform_lanes: t(crate::tune::UNIFORM_LANES) != 0,
     }
 }
 

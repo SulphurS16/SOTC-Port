@@ -197,6 +197,7 @@ impl Spec {
         w.bool(self.wave_loops);
         w.bool(self.reg_cache);
         w.bool(self.gpu_data_loads);
+        w.bool(self.uniform_lanes);
     }
 
     /// The specialization `encode` wrote, or None for bytes it did not.
@@ -281,6 +282,8 @@ impl Spec {
         let wave_loops = r.bool()?;
         let reg_cache = r.bool()?;
         let gpu_data_loads = r.bool()?;
+        // (Added within layout 3: records written before it end here.)
+        let uniform_lanes = if r.0.is_empty() { true } else { r.bool()? };
         Some(Spec {
             stage,
             user_sgprs,
@@ -316,6 +319,7 @@ impl Spec {
             wave_loops,
             reg_cache,
             gpu_data_loads,
+            uniform_lanes,
         })
     }
 }
@@ -361,14 +365,17 @@ mod tests {
             wave_loops: true,
             reg_cache: true,
             gpu_data_loads: true,
+            uniform_lanes: false,
         };
         let mut b = Vec::new();
         spec.encode(&mut b);
         let mut r = Reader(&b);
         assert_eq!(Spec::decode(&mut r).as_ref(), Some(&spec));
         assert!(r.0.is_empty());
-        // Cut short or with a bad tag: no specialization.
-        assert!(Spec::decode(&mut Reader(&b[..b.len() - 1])).is_none());
+        // A record written before `uniform_lanes` (its last byte): read with
+        // the default; cut shorter or with a bad tag: no specialization.
+        assert_eq!(Spec::decode(&mut Reader(&b[..b.len() - 1])), Some(Spec { uniform_lanes: true, ..spec.clone() }));
+        assert!(Spec::decode(&mut Reader(&b[..b.len() - 2])).is_none());
         let mut bad = b.clone();
         bad[0] = 9;
         assert!(Spec::decode(&mut Reader(&bad)).is_none());

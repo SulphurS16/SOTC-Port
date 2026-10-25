@@ -1551,9 +1551,10 @@ pub fn vector(tr: &mut T, ins: &Inst) -> R<()> {
         }
         0x182 => {
             // v_readfirstlane_b32 sdst: the first active lane's value in wave
-            // mode, else this lane's (values are uniform where used)
+            // mode (unless every lane holds the same: `uniform.rs`), else this
+            // lane's (values are uniform where used)
             let a = usrc(tr, ins, &v, 0)?;
-            let a = if tr.wave { tr.wave_read_first(a)? } else { a };
+            let a = if tr.wave && !tr.uniform_rfl.contains(&ins.pc) { tr.wave_read_first(a)? } else { a };
             tr.set_sreg(v.dst as u32, a)?;
         }
         0x185 | 0x186 => {

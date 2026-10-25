@@ -172,6 +172,9 @@ pub struct WriteTracker {
     /// Per chunk: the blocks a committed guest mapping overlaps, as of
     /// mapping generation (`mem::MAP_GEN`) .0 (`tune ww_unmapped`).
     mapped: FastMap<u64, (u64, u64)>,
+    /// Whether `tune ww_unmapped` applies (unit tests query blocks no
+    /// mapping covers).
+    skip_unmapped: bool,
 }
 
 /// SOTC_PERF: block queries left out because no guest mapping covers the
@@ -180,7 +183,7 @@ pub static UNMAPPED_SKIPS: std::sync::atomic::AtomicU64 = std::sync::atomic::Ato
 
 impl WriteTracker {
     pub fn new() -> WriteTracker {
-        WriteTracker { seq: 1, chunks: FastMap::default(), buf: Vec::new(), pages: Vec::new(), clean: 0, dirty: 0, queried: FastMap::default(), epoch: 0, required: 0, cached: 0, watch: FastMap::default(), disarmed: Vec::new(), armed_skips: 0, lazy_ok: FastMap::default(), cover_events: Vec::new(), rounds: Default::default(), class: 0, mapped: FastMap::default() }
+        WriteTracker { seq: 1, chunks: FastMap::default(), buf: Vec::new(), pages: Vec::new(), clean: 0, dirty: 0, queried: FastMap::default(), epoch: 0, required: 0, cached: 0, watch: FastMap::default(), disarmed: Vec::new(), armed_skips: 0, lazy_ok: FastMap::default(), cover_events: Vec::new(), rounds: Default::default(), class: 0, mapped: FastMap::default(), skip_unmapped: true }
     }
 
     /// The blocks of chunk `c` that a committed guest mapping (not a bare
@@ -546,7 +549,7 @@ impl WriteTracker {
         let (epoch, required) = (self.epoch, self.required.max(1));
         // (`tune ww_pretend`, measurement only: refused blocks left out too.)
         let skip = if crate::tune::get(crate::tune::WW_PRETEND) != 0 { u64::MAX } else { 0 };
-        let only_mapped = crate::tune::get(crate::tune::WW_UNMAPPED) != 0;
+        let only_mapped = self.skip_unmapped && crate::tune::get(crate::tune::WW_UNMAPPED) != 0;
         let mut runs: smallvec::SmallVec<[(u64, u64); 4]> = smallvec::SmallVec::new();
         let mut b = first;
         while b <= last {
@@ -828,6 +831,7 @@ mod tests {
     #[test]
     fn blocks_queried_once_per_epoch() {
         let mut t = WriteTracker::new();
+        t.skip_unmapped = false;
         t.epoch = 5;
         t.required = 5;
         let r = |v: &[(u64, u64)]| smallvec::SmallVec::<[(u64, u64); 4]>::from_slice(v);

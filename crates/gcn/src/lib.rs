@@ -470,12 +470,19 @@ pub fn disasm(ins: &Inst) -> String {
         }
         Enc::Vop2 => match ins.op {
             32 => write!(s, "{}, {}, {}, {}", v(ins.vdst()), o(ins.src(0)), o(OP_LITERAL), o(ins.src(1))),
+            // v_readlane_b32 sdst, vsrc, lane / v_writelane_b32 vdst, ssrc,
+            // lane: the VSRC1 field holds the lane select, an SGPR or constant
+            1 => write!(s, "{}, {}, {}", o(ins.vdst()), o(ins.src(0)), o(ins.src(1) - OP_VGPR0)),
+            2 => write!(s, "{}, {}, {}", v(ins.vdst()), o(ins.src(0)), o(ins.src(1) - OP_VGPR0)),
             _ => write!(s, "{}, {}, {}", v(ins.vdst()), o(ins.src(0)), o(ins.src(1))),
         },
+        // (v_readfirstlane_b32 writes an SGPR)
+        Enc::Vop1 if ins.op == 2 => write!(s, "{}, {}", o(ins.vdst()), o(ins.src(0))),
         Enc::Vop1 => write!(s, "{}, {}", v(ins.vdst()), o(ins.src(0))),
         Enc::Vopc => write!(s, "vcc, {}, {}", o(ins.src(0)), o(ins.src(1))),
         Enc::Vop3 => {
-            let dst = if ins.op < 0x100 { o(ins.vdst()) } else { v(ins.vdst()) };
+            // (compares, v_readlane_b32 and v_readfirstlane_b32 write SGPRs)
+            let dst = if ins.op < 0x100 || ins.op == 0x101 || ins.op == 0x182 { o(ins.vdst()) } else { v(ins.vdst()) };
             let mut t = dst;
             if ins.is_vop3b() {
                 let _ = write!(t, ", {}", o(ins.sdst()));
@@ -597,6 +604,15 @@ mod tests {
         assert_eq!(i.name(), "v_mov_b32");
         assert_eq!(i.vdst(), 1);
         assert_eq!(i.src(0), 2);
+        assert!(disasm(&i).ends_with("v1, s2"));
+        // v_readfirstlane_b32 s9, v6 (an SGPR destination)
+        let i = decode(&[0x7E12_0506], 0).unwrap();
+        assert_eq!(i.name(), "v_readfirstlane_b32");
+        assert!(disasm(&i).ends_with("s9, v6"), "{}", disasm(&i));
+        // v_readlane_b32 s4, v29, 0 (VOP2 op 1; lane select in VSRC1: 128 = 0)
+        let i = decode(&[0x0209_011D], 0).unwrap();
+        assert_eq!(i.name(), "v_readlane_b32");
+        assert!(disasm(&i).ends_with("s4, v29, 0"), "{}", disasm(&i));
         // v_add_f32 v0, v1, v2 (VOP2 op 3): 0x06000501
         let i = decode(&[0x0600_0501], 0).unwrap();
         assert_eq!(i.name(), "v_add_f32");

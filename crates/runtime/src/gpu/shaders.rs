@@ -1424,6 +1424,7 @@ pub fn prepare_tess(sr: &StageRegs, mut tess: TessSpec) -> Result<Prepared, Stri
         wave_loops: crate::tune::get(crate::tune::WAVE_LOOPS) != 0,
         reg_cache: crate::tune::get(crate::tune::REG_CACHE) != 0,
         gpu_data_loads: gpu_loads,
+        uniform_lanes: crate::tune::get(crate::tune::UNIFORM_LANES) != 0,
         page_marks: crate::tune::get(crate::tune::PAGE_MARKS).clamp(0, 3) as u8,
     };
     match sr.stage {

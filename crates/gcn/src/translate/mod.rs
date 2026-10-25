@@ -11,6 +11,7 @@ mod cfg;
 pub mod gs;
 pub mod kernels;
 mod mem;
+pub mod uniform;
 pub mod spec_io;
 pub mod tess;
 
@@ -278,6 +279,10 @@ pub struct Spec {
     /// of data only are read through windows at run time. Part of the key
     /// (the plan's resources differ); the manifest's replay analyzes alike.
     pub gpu_data_loads: bool,
+    /// Wave mode: first-lane reads of values every lane holds take the
+    /// invocation's own (`uniform.rs`) instead of the lane-exchange scratch
+    /// and its workgroup barrier.
+    pub uniform_lanes: bool,
     /// How buffer stores mark their pages (`mem::mark_dirty`): 1 = kept per
     /// invocation and flushed when a store moves on to another bitmap word
     /// and before the program ends; 0 = one subgroup-coalesced mark per store
@@ -533,6 +538,9 @@ pub(crate) struct T<'a> {
     /// Wave mode with fewer than 64 invocations: padded to a full wave, the
     /// extra lanes starting inactive (as the hardware launches them).
     pub wave_pad: bool,
+    /// Wave mode: the `v_readfirstlane_b32` whose source every lane holds
+    /// (`Spec::uniform_lanes`, `uniform.rs`): each invocation takes its own.
+    pub uniform_rfl: std::collections::BTreeSet<u32>,
     pub wave_scratch: Option<Word>,
     /// Wave-mode call counters (function variables, see `wave_slots`).
     pub wave_seq: Option<Word>,
@@ -1589,6 +1597,8 @@ fn translate_as(code: &[Inst], plan: &Plan, spec: &Spec, force_wave: bool) -> R<
         dbg_header: None,
         wave,
         wave_pad: wave && spec.cs_local_size.iter().map(|&d| d.max(1)).product::<u32>() < 64,
+        // (Whole 64-invocation waves only: padded ones start with lanes off.)
+        uniform_rfl: if wave && spec.uniform_lanes && spec.cs_local_size.iter().map(|&d| d.max(1)).product::<u32>() == 64 { uniform::uniform_readfirstlanes(code) } else { Default::default() },
         wave_scratch: None,
         wave_seq: None,
         wave_lane_seq: None,
@@ -2400,6 +2410,7 @@ mod tests {
             wave_loops: false,
             reg_cache: true,
             gpu_data_loads: false,
+            uniform_lanes: true,
             page_marks: 1,
         }
     }
