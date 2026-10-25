@@ -1562,8 +1562,9 @@ fn perf_log(prev: &mut Option<PerfSnap>) {
             let br: [u64; 5] = std::array::from_fn(|i| render::BIND_MEMO_REFUSED[i].swap(0, Ordering::Relaxed));
             let saved_ms = bm[3] as f64 / render::TSC_PER_US.load(Ordering::Relaxed).max(1) as f64 / 1000.0;
             let bv: [u64; 2] = std::array::from_fn(|i| render::BIND_MEMO_VERIFIED[i].swap(0, Ordering::Relaxed));
+            let pc: [u64; 3] = std::array::from_fn(|i| render::PAGE_CACHE_STATS[i].swap(0, Ordering::Relaxed));
             crate::info!(
-                "draws/s: {} on the graphics queue; {} with the previous draw's context registers, {} also with its shaders and primitive type; binding what the draw before them bound (of {} not tessellated): same shaders and set layout in the batch {}, also the same resources and written buffers {} (also the same SGPR data {}; the very next command, same context registers, no written buffers {}); bindings taken from the draw before them {} (resolving them had cost {:.1} ms; memos kept {}, dropped by writes {}; not kept: written buffers or patches {}, storage image or stencil plane sampled {}, other bindings {}, a bound range under the targets {}, resolved faster than bind_memo_min_ns {}; bind_memo 2: compared with bindings resolved anew {}, differing {})",
+                "draws/s: {} on the graphics queue; {} with the previous draw's context registers, {} also with its shaders and primitive type; binding what the draw before them bound (of {} not tessellated): same shaders and set layout in the batch {}, also the same resources and written buffers {} (also the same SGPR data {}; the very next command, same context registers, no written buffers {}); bindings taken from the draw before them {} (resolving them had cost {:.1} ms; memos kept {}, dropped by writes {}; not kept: written buffers or patches {}, storage image or stencil plane sampled {}, other bindings {}, a bound range under the targets {}, resolved faster than bind_memo_min_ns {}; bind_memo 2: compared with bindings resolved anew {}, differing {}); pending-write lookups by page {} (answered by the page cache {}; page_cache 2: differing {})",
                 ss[0],
                 ss[1],
                 ss[2],
@@ -1582,7 +1583,10 @@ fn perf_log(prev: &mut Option<PerfSnap>) {
                 br[3],
                 br[4],
                 bv[0],
-                bv[1]
+                bv[1],
+                pc[0],
+                pc[1],
+                pc[2]
             );
         }
         crate::info!(

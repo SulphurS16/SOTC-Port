@@ -1442,14 +1442,50 @@ fn clear_color_for(format: vk::Format, e: &[u8]) -> Option<vk::ClearColorValue> 
 /// a few B-tree operations: ~2% of the graphics CP); a page's batch is the
 /// newer of the two.
 #[derive(Default)]
-struct PageSeqs(std::collections::BTreeMap<u64, (u64, u64)>, FastMap<u64, u64>);
+struct PageSeqs(std::collections::BTreeMap<u64, (u64, u64)>, FastMap<u64, u64>, PageCache);
 
 const SMALL_PAGES: u64 = 2;
+
+/// `PageSeqs::get` results by page, direct-mapped (`tune page_cache`): a
+/// command's reads fall in a few pages and the next commands read the same,
+/// while the maps change by inserts (which update the pages they write) and,
+/// at submissions, by renumbering (a new generation empties it). Slots hold
+/// (page + 1, generation, result + 1 or 0 for none).
+struct PageCache {
+    generation: u64,
+    slots: Box<[(u64, u64, u64)]>,
+}
+
+const PAGE_CACHE_SLOTS: usize = 1024;
+
+/// SOTC_PERF: `PageSeqs::get` lookups, those the cache answered, and with
+/// `page_cache 2` those whose cached answer differed from the maps'.
+pub static PAGE_CACHE_STATS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+impl Default for PageCache {
+    fn default() -> PageCache {
+        PageCache { generation: 1, slots: vec![(0, 0, 0); PAGE_CACHE_SLOTS].into_boxed_slice() }
+    }
+}
 
 impl PageSeqs {
     /// Pages [lo, hi) are written by batch `seq` (>= every sequence noted).
     /// (`tune page_seqs_small` 0: every write in the B-tree, as before.)
     fn insert(&mut self, lo: u64, hi: u64, seq: u64) {
+        // (Every page of [lo, hi) now reads `seq`, the newest: cached
+        // lookups there become it; a range wider than the cache starts a new
+        // generation.)
+        let c = &mut self.2;
+        if hi - lo <= PAGE_CACHE_SLOTS as u64 {
+            for p in lo..hi {
+                let e = &mut c.slots[p as usize % PAGE_CACHE_SLOTS];
+                if e.0 == p + 1 && e.1 == c.generation {
+                    e.2 = seq + 1;
+                }
+            }
+        } else {
+            c.generation += 1;
+        }
         if hi - lo <= SMALL_PAGES && crate::tune::get(crate::tune::PAGE_SEQS_SMALL) != 0 {
             for p in lo..hi {
                 self.1.insert(p, seq);
@@ -1487,6 +1523,8 @@ impl PageSeqs {
     /// Entries of batch `from` overlapping pages [lo, hi) - a range `insert`
     /// was given - become batch `to`.
     fn renumber(&mut self, lo: u64, hi: u64, from: u64, to: u64) {
+        // (Whole B-tree entries change, also beyond [lo, hi).)
+        self.2.generation += 1;
         // (Small ranges in the map; in the B-tree too, where the knob had
         // put them before it was switched.)
         if hi - lo <= SMALL_PAGES {
@@ -1505,12 +1543,43 @@ impl PageSeqs {
     }
 
     /// The batch of the newest pending write to `page`, if any.
-    fn get(&self, page: u64) -> Option<u64> {
+    fn get(&mut self, page: u64) -> Option<u64> {
+        // (`page_cache 2`: the maps answer; a cached answer is compared.)
+        let mode = crate::tune::get(crate::tune::PAGE_CACHE);
+        let on = mode != 0;
+        if perf_on() {
+            PAGE_CACHE_STATS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        let slot = page as usize % PAGE_CACHE_SLOTS;
+        let mut cached = None;
+        if on {
+            let e = self.2.slots[slot];
+            if e.0 == page + 1 && e.1 == self.2.generation {
+                if perf_on() {
+                    PAGE_CACHE_STATS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+                if mode != 2 {
+                    return e.2.checked_sub(1);
+                }
+                cached = Some(e.2.checked_sub(1));
+            }
+        }
         let t = self.0.range(..=page).next_back().filter(|&(_, &(e, _))| e > page).map(|(_, &(_, q))| q);
-        match (t, self.1.get(&page)) {
+        let r = match (t, self.1.get(&page)) {
             (Some(a), Some(&b)) => Some(a.max(b)),
             (a, b) => a.or(b.copied()),
+        };
+        if cached.is_some_and(|c| c != r) {
+            PAGE_CACHE_STATS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            if N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 20 {
+                crate::warn!("page_cache: page {page:#x} cached {:?}, the maps say {r:?}", cached.flatten());
+            }
         }
+        if on {
+            self.2.slots[slot] = (page + 1, self.2.generation, r.map_or(0, |q| q + 1));
+        }
+        r
     }
 
     fn len(&self) -> usize {
@@ -1519,6 +1588,7 @@ impl PageSeqs {
 
     /// Forgets writes of batches up to `done`.
     fn retain_after(&mut self, done: u64) {
+        self.2.generation += 1;
         self.0.retain(|_, &mut (_, q)| q > done);
         self.1.retain(|_, q| *q > done);
     }

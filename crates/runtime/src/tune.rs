@@ -1127,7 +1127,14 @@ pub const BIND_MEMO: usize = 180;
 /// than keeping the memo costs.
 pub const BIND_MEMO_MIN_NS: usize = 181;
 
-const TABLE: [(&str, &str, i64); 182] = [
+/// `PageSeqs::get` (the read guard's pending-write lookup by page) answers
+/// from a direct-mapped cache of earlier lookups, kept current by inserts
+/// and reset when batches are numbered or forgotten (`SOTC_PAGE_CACHE`, 1;
+/// 2: the maps answer and cached answers are compared, SOTC_PERF counting
+/// the differing ones).
+pub const PAGE_CACHE: usize = 182;
+
+const TABLE: [(&str, &str, i64); 183] = [
     ("inbatch", "SOTC_INBATCH_WAITS", 1),
     ("batch_max", "SOTC_BATCH_MAX", 128),
     ("batch_idle", "SOTC_BATCH_IDLE", 64),
@@ -1310,6 +1317,7 @@ const TABLE: [(&str, &str, i64); 182] = [
     ("cpu_pattern_max", "SOTC_CPU_PATTERN_MAX", 0),
     ("bind_memo", "SOTC_BIND_MEMO", 1),
     ("bind_memo_min_ns", "SOTC_BIND_MEMO_MIN_NS", 0),
+    ("page_cache", "SOTC_PAGE_CACHE", 1),
 ];
 const UNSET: i64 = i64::MIN;
 static VALUES: [AtomicI64; TABLE.len()] = [const { AtomicI64::new(UNSET) }; TABLE.len()];
