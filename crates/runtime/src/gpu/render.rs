@@ -721,12 +721,14 @@ fn pipeline_cache() -> vk::PipelineCache {
         return p.cache;
     }
     let Some(path) = PIPELINE_CACHE_PATH.get().cloned() else { return vk::PipelineCache::null() };
-    let mut data = std::fs::read(&path).unwrap_or_default();
     let max_mib = crate::tune::get(crate::tune::PIPE_CACHE_MAX_MIB);
-    if max_mib > 0 && data.len() as u64 > (max_mib as u64) << 20 {
-        crate::info!("pipeline cache {}: {} MiB, over pipe_cache_max_mib {max_mib} -- a new cache starts (the pipeline manifest compiles the last session's pipelines into it)", path.display(), data.len() >> 20);
-        data = Vec::new();
-    }
+    let len = std::fs::metadata(&path).map_or(0, |m| m.len());
+    let data = if max_mib > 0 && len > (max_mib as u64) << 20 {
+        crate::info!("pipeline cache {}: {} MiB, over pipe_cache_max_mib {max_mib} -- a new cache starts (the pipeline manifest compiles the last session's pipelines into it)", path.display(), len >> 20);
+        Vec::new()
+    } else {
+        std::fs::read(&path).unwrap_or_default()
+    };
     let c = ctx();
     let create = |d: &[u8]| unsafe { c.device.create_pipeline_cache(&vk::PipelineCacheCreateInfo::default().initial_data(d), None) };
     let (cache, loaded) = match create(&data).map(|c| (c, data.len())).or_else(|_| create(&[]).map(|c| (c, 0))) {
@@ -750,20 +752,30 @@ static LAST_SAVED: parking_lot::Mutex<Option<(usize, u64)>> = parking_lot::Mutex
 static SAVING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Serializes the cache and writes it unless the data is what was last
-/// loaded or written (pipelines served from the cache also mark it dirty).
-fn write_pipeline_cache(cache: vk::PipelineCache, path: &std::path::Path) {
+/// loaded or written (pipelines served from the cache also mark it dirty);
+/// false, writing nothing, while it is less than `min_growth` bytes larger
+/// than then.
+fn write_pipeline_cache(cache: vk::PipelineCache, path: &std::path::Path, min_growth: usize) -> bool {
+    if min_growth > 0 {
+        let d = &ctx().device;
+        let mut size = 0usize;
+        let r = unsafe { (d.fp_v1_0().get_pipeline_cache_data)(d.handle(), cache, &mut size, std::ptr::null_mut()) };
+        if r == vk::Result::SUCCESS && size < LAST_SAVED.lock().map_or(0, |s| s.0) + min_growth {
+            return false;
+        }
+    }
     let t0 = std::time::Instant::now();
     let data = match unsafe { ctx().device.get_pipeline_cache_data(cache) } {
         Ok(d) => d,
         Err(e) => {
             crate::warn!("pipeline cache: {e}");
-            return;
+            return true;
         }
     };
     let t1 = std::time::Instant::now();
     let id = (data.len(), resources::hash_slice(0, &data));
     if *LAST_SAVED.lock() == Some(id) {
-        return;
+        return true;
     }
     let t2 = std::time::Instant::now();
     let tmp = path.with_extension("tmp");
@@ -772,6 +784,7 @@ fn write_pipeline_cache(cache: vk::PipelineCache, path: &std::path::Path) {
         let ms = |a: std::time::Instant, b: std::time::Instant| b.duration_since(a).as_millis();
         crate::info!("pipeline cache saved ({} KiB; serialized in {} ms, hashed in {} ms, written in {} ms)", data.len() >> 10, ms(t0, t1), ms(t1, t2), ms(t2, std::time::Instant::now()));
     }
+    true
 }
 
 /// The session's shaders were salted (`tune salt`): their pipelines would
@@ -812,11 +825,18 @@ pub fn save_pipeline_cache(min_age: std::time::Duration) {
     let (cache, path) = (p.cache, p.path.clone());
     drop(g);
     if min_age.is_zero() {
-        write_pipeline_cache(cache, &path);
+        write_pipeline_cache(cache, &path, 0);
         return;
     }
     let spawned = std::thread::Builder::new().name("pipeline-cache".into()).spawn(move || {
-        write_pipeline_cache(cache, &path);
+        // (Less than 1 MiB more since the last write waits for more, or for
+        // the write at exit: each write is the whole cache, ~200 MB for the
+        // pipelines of the whole game.)
+        if !write_pipeline_cache(cache, &path, 1 << 20) {
+            if let Some(p) = PIPELINE_CACHE.lock().as_mut() {
+                p.dirty = true;
+            }
+        }
         SAVING.store(false, Ordering::SeqCst);
     });
     if spawned.is_err() {
