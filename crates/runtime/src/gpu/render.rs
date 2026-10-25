@@ -1771,6 +1771,72 @@ pub static CPU_COPIES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU
 /// SOTC_PERF: dispatches by queue class (graphics, compute) that bound other
 /// resources than / the same as the command before them (`last_dispatch_sig`).
 pub static DISPATCH_REPEATS: [[std::sync::atomic::AtomicU64; 4]; 2] = [[const { std::sync::atomic::AtomicU64::new(0) }; 4], [const { std::sync::atomic::AtomicU64::new(0) }; 4]];
+/// SOTC_PERF: of the dispatches binding the same resources as the one before
+/// them, those with its SGPR data too (by queue class).
+pub static DISPATCH_SAME_SGPRS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+/// SOTC_PERF: graphics-queue draws (not tessellated); of them those with the
+/// shaders and set layout of the draw before them in the same batch; of
+/// those, the same resources and written buffers; of those, the same SGPR
+/// data; and of the same-resource ones, those that are the very next
+/// command, with the same context registers and no written buffers
+/// (`last_draw_sig`).
+pub static DRAW_REPEATS: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+
+/// The previous draw's bindings (`DRAW_REPEATS`): shader addresses, set
+/// layout, batch, context-register generation, command number, each stage's
+/// resources, written buffers and SGPR data.
+type DrawSig = (u64, u64, vk::DescriptorSetLayout, u64, u64, u64, smallvec::SmallVec<[(Vec<ResolvedRes>, std::sync::Arc<Vec<usize>>, Vec<u32>); 2]>);
+
+/// SOTC_PERF (`tune bind_memo`): draws that took the draw before them's
+/// bindings, memos kept, memos dropped by a write to a range they read,
+/// and the resolving time the taken memos had cost (TSC ticks).
+pub static BIND_MEMO_STATS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+/// `bind_memo 2`: memos compared with the bindings resolved anew, and those
+/// that differed (logged).
+pub static BIND_MEMO_VERIFIED: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+/// SOTC_PERF (`tune bind_memo`): draws whose bindings were not kept, by
+/// reason: written buffers or patches, a storage image or a depth target's
+/// stencil plane sampled, a binding of another kind, a bound range under its
+/// targets,
+/// resolved faster than `bind_memo_min_ns`.
+pub static BIND_MEMO_REFUSED: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+
+/// What a draw's bindings were resolved under (`BindMemo`): shaders, set
+/// layout, batch, context-register generation, the CPU, required and
+/// validation epochs and the image state's generations (images made, freed,
+/// becoming GPU-written or newer in guest memory).
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct BindKey {
+    vs: u64,
+    ps: u64,
+    layout: vk::DescriptorSetLayout,
+    batch: u64,
+    ctx_gen: u64,
+    cpu_epoch: u64,
+    required: u64,
+    epoch: u64,
+    gen_seq: u64,
+    newer_gen: u64,
+}
+
+/// A draw's resolved bindings (`tune bind_memo`): the next command, when it
+/// is a draw binding the same resources under the same `BindKey`, binds
+/// these with its own SGPR data instead of resolving them again.
+struct BindMemo {
+    key: BindKey,
+    /// The command (`BatchCtx::work_seq`) that resolved or last used it.
+    seq: u64,
+    /// What resolving the bindings took (TSC ticks).
+    cost: u64,
+    /// Each stage's resources.
+    resources: smallvec::SmallVec<[Vec<ResolvedRes>; 2]>,
+    infos: super::rec::PushWrites,
+    /// The `infos` entries of the stages' SGPR data: (entry, stage).
+    sgprs: smallvec::SmallVec<[(usize, usize); 2]>,
+    /// Guest ranges its bindings read (buffers, textures): a GPU, CP or
+    /// remapping write there drops it (`vcache_invalidate_src`).
+    ranges: smallvec::SmallVec<[(u64, u64); 16]>,
+}
 
 /// SOTC_PERF frame tail: the batch that ends a frame (`tail_mark`) and when
 /// its fence signalled and its actions were performed (`tail_ns`).
@@ -2567,7 +2633,17 @@ pub(super) struct BatchCtx {
     work_seq: u64,
     /// SOTC_PERF: the previous dispatch's shader, resources, written set, batch
     /// and command number (`DISPATCH_REPEATS`).
-    last_dispatch_sig: Option<(u64, Vec<ResolvedRes>, std::sync::Arc<Vec<usize>>, u64, u64)>,
+    last_dispatch_sig: Option<(u64, Vec<ResolvedRes>, std::sync::Arc<Vec<usize>>, u64, u64, Vec<u32>)>,
+    /// SOTC_PERF: the previous draw's bindings (`DRAW_REPEATS`).
+    last_draw_sig: Option<DrawSig>,
+    /// The last draw's bindings, for the next one (`tune bind_memo`).
+    bind_memo: Option<Box<BindMemo>>,
+    /// `write_descriptors` for a draw that may keep its bindings: its
+    /// context-register generation (`tune bind_memo`).
+    memo_want: Option<u64>,
+    /// `bind_memo 2`: `write_descriptors` puts the bindings it resolved here
+    /// (compared with the memo the draw could have taken).
+    verify_infos: Option<super::rec::PushWrites>,
     target_cache: Option<TargetCache>,
     /// The current draw's render targets came from `target_cache` by its
     /// context registers' generation (`draw_attachments`); the last draw's
@@ -3412,6 +3488,10 @@ fn new_batch_ctx(c: &'static super::vk::Ctx, ring_bytes: u64, dring_bytes: u64, 
                 vc_why: "other",
                 work_seq: 0,
                 last_dispatch_sig: None,
+                last_draw_sig: None,
+                bind_memo: None,
+                memo_want: None,
+                verify_infos: None,
                 target_cache: None,
                 targets_same: false,
                 last_pipe: None,
@@ -8341,6 +8421,15 @@ impl Renderer {
     /// `vcache_invalidate` naming why (0 GPU writes, 2 CP writes, 3 remapped
     /// memory: `VBIND_MISS_SRC_NAMES`).
     fn vcache_invalidate_src(&mut self, lo: u64, len: u64, src: u8) {
+        // (A draw's kept bindings read guest memory written now: resolved
+        // again - `tune bind_memo`.)
+        let end = lo.saturating_add(len.max(1));
+        for cx in [&mut self.cx, &mut self.cx_park] {
+            if cx.bind_memo.as_ref().is_some_and(|b| b.ranges.iter().any(|&(a, z)| a < end && lo < z)) {
+                cx.bind_memo = None;
+                BIND_MEMO_STATS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
         let m = mem!(self);
         let Some(vc) = m.vcache.as_mut() else { return };
         let hi = lo.saturating_add(len.max(1));
@@ -9832,7 +9921,15 @@ impl Renderer {
         // binding index, base, size - for `SLOW_BINDINGS`.)
         let slow = perf && shader_stats();
         let mut last_buf = (0u8, 0u64, 0usize, 0u64, 0u64);
-        for p in prepared {
+        // (`tune bind_memo`: a draw's bindings kept for the next draw when
+        // they are all reads of guest memory the memo can watch; the SGPR
+        // data entries are written anew then.)
+        let mut memo = self.cx.memo_want.is_some() && ctx().ext_host.is_none() && prepared.iter().all(|p| p.written_buffers.is_empty() && p.tess != TessRole::Ds);
+        let mut refused = 0usize;
+        let t_memo = if memo { unsafe { core::arch::x86_64::_rdtsc() } } else { 0 };
+        let mut memo_sgprs: smallvec::SmallVec<[(usize, usize); 2]> = smallvec::SmallVec::new();
+        let mut memo_ranges: smallvec::SmallVec<[(u64, u64); 16]> = smallvec::SmallVec::new();
+        for (si, p) in prepared.iter().enumerate() {
             // Per resource: page bitmap of its writes (`BindingKind::DirtyInfo`);
             // writes not tracked mark the sink.
             // (On the stack for up to 32 resources: built per command.)
@@ -9872,33 +9969,27 @@ impl Renderer {
                 };
                 match b.kind {
                     BindingKind::SgprData => {
-                        // (Little-endian host: the dwords' bytes as they are.)
-                        let bytes = unsafe { std::slice::from_raw_parts(p.sgpr_data.as_ptr() as *const u8, p.sgpr_data.len() * 4) };
-                        // (Device-local through the BAR window when there is
-                        // room in this batch's segment, else host memory.)
-                        let bar = self.cx.bar.as_mut().filter(|_| crate::tune::get(crate::tune::BAR_SGPR) != 0).and_then(|r| r.alloc(bytes.len() as u64).map(|off| (r, off)));
-                        let (buffer, off) = match bar {
-                            Some((r, off)) => {
-                                r.write(off, bytes);
-                                (r.buffer, off)
-                            }
-                            None => {
-                                let off = self.cx.ring.alloc(bytes.len() as u64).ok_or("ring full: sgpr data")?;
-                                self.cx.ring.write(off, bytes);
-                                (self.cx.ring.buffer, off)
-                            }
-                        };
-                        if p.stage == Stage::Vertex {
-                            self.cx.vs_sgpr = Some((buffer, off, bytes.len() as u64));
+                        let info = self.write_sgpr_data(p)?;
+                        if memo {
+                            memo_sgprs.push((infos.len(), si));
                         }
-                        infos.push((b.binding, vk::DescriptorType::STORAGE_BUFFER, Info::Buf(vk::DescriptorBufferInfo { buffer, offset: off, range: bytes.len() as u64 })));
+                        infos.push((b.binding, vk::DescriptorType::STORAGE_BUFFER, Info::Buf(info)));
                     }
                     BindingKind::Buffer(i) => {
                         let ResolvedRes::Buffer(v) = &p.resources[i] else { return Err("binding/resource mismatch".into()) };
                         // (This binding is the resource's: `buffer_written` reduced.)
                         let written = p.written_buffers.contains(&i);
                         bpath = 0;
+                        if memo {
+                            // (What the binding reads: mirror bindings end
+                            // at their window's end, ring copies before.)
+                            let lo = v.base & !15;
+                            let extent = guest_extent(lo, v.size().max(4) + (v.base & 15));
+                            let room = (lo >> VWIN_SHIFT << VWIN_SHIFT) + VWIN_SIZE - lo;
+                            memo_ranges.push((lo, lo + extent.min(room).max(4)));
+                        }
                         if let Some(off) = tess_ring_offset(v.base) {
+                            (memo, refused) = (false, if memo { 2 } else { refused });
                             // The tessellation factor ring (HS stores).
                             if off % 256 != 0 {
                                 return Err(format!("tessellation factor buffer at ring offset {off:#x} misaligned"));
@@ -10144,6 +10235,17 @@ impl Renderer {
                     BindingKind::Image(i) | BindingKind::StorageImage(i) => {
                         let ResolvedRes::Image(t) = &p.resources[i] else { return Err("binding/resource mismatch".into()) };
                         let storage = matches!(b.kind, BindingKind::StorageImage(_));
+                        if memo {
+                            // (Sampled render targets too, when none is one
+                            // of the draw's targets - checked at the end with
+                            // the bound ranges: between two draws only their
+                            // targets are written. Not storage images, nor a
+                            // depth target's stencil plane: its copy follows
+                            // stencil writes elsewhere in memory.)
+                            memo = !storage && !img!(self).stencil_of.contains_key(&t.base);
+                            refused = 1;
+                            memo_ranges.push((t.base, t.base + texture_span_bound(t)));
+                        }
                         let view = self.texture(t, storage, p.load_only.get(i).copied().unwrap_or(false))?;
                         infos.push((
                             b.binding,
@@ -10152,9 +10254,11 @@ impl Renderer {
                         ));
                     }
                     BindingKind::Gds => {
+                        (memo, refused) = (false, if memo { 2 } else { refused });
                         infos.push((b.binding, vk::DescriptorType::STORAGE_BUFFER, Info::Buf(vk::DescriptorBufferInfo { buffer: self.gds, offset: 0, range: gcn::translate::GDS_BYTES as u64 })));
                     }
                     BindingKind::DirtyInfo => {
+                        (memo, refused) = (false, if memo { 2 } else { refused });
                         // (After every buffer binding of this stage: they
                         // filled `dinfo`.)
                         let bytes = unsafe { std::slice::from_raw_parts(dinfo.as_ptr() as *const u8, dinfo.len() * 4) };
@@ -10163,13 +10267,16 @@ impl Renderer {
                         infos.push((b.binding, vk::DescriptorType::STORAGE_BUFFER, Info::Buf(vk::DescriptorBufferInfo { buffer: self.cx.ring.buffer, offset: off, range: bytes.len().max(4) as u64 })));
                     }
                     BindingKind::DirtyBits => {
+                        (memo, refused) = (false, if memo { 2 } else { refused });
                         infos.push((b.binding, vk::DescriptorType::STORAGE_BUFFER, Info::Buf(vk::DescriptorBufferInfo { buffer: self.cx.dring.buffer, offset: 0, range: vk::WHOLE_SIZE })));
                     }
                     BindingKind::DebugOut => {
+                        (memo, refused) = (false, if memo { 2 } else { refused });
                         let (buf, _) = self.debug_out_buffer()?;
                         infos.push((b.binding, vk::DescriptorType::STORAGE_BUFFER, Info::Buf(vk::DescriptorBufferInfo { buffer: buf, offset: 0, range: DEBUG_OUT_BYTES })));
                     }
                     BindingKind::Lds => {
+                        (memo, refused) = (false, if memo { 2 } else { refused });
                         let (lds, _) = self.tess_buffers()?;
                         infos.push((b.binding, vk::DescriptorType::STORAGE_BUFFER, Info::Buf(vk::DescriptorBufferInfo { buffer: lds, offset: 0, range: TESS_LDS_BYTES })));
                     }
@@ -10196,6 +10303,56 @@ impl Renderer {
         if prepared.iter().any(|p| p.tess == TessRole::Ds) {
             let (_, tf) = self.tess_buffers()?;
             infos.push((TESS_TF_BINDING, vk::DescriptorType::STORAGE_BUFFER, Info::Buf(vk::DescriptorBufferInfo { buffer: tf, offset: 0, range: TESS_FACTOR_RING_BYTES })));
+        }
+        // (`tune bind_memo`: kept unless the draw renders into memory it
+        // reads - the targets' guest spans, as large as their images.)
+        if self.cx.verify_infos.is_some() {
+            let fresh: super::rec::PushWrites = infos
+                .iter()
+                .map(|(binding, ty, info)| {
+                    let d = match info {
+                        Info::Buf(b) => super::rec::DescInfo::Buf(*b),
+                        Info::Img(i) => super::rec::DescInfo::Img(*i),
+                    };
+                    (*binding, *ty, d)
+                })
+                .collect();
+            self.cx.verify_infos = Some(fresh);
+        }
+        if self.cx.memo_want.is_some() && !memo && perf {
+            BIND_MEMO_REFUSED[refused].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        if let Some(ctx_gen) = self.cx.memo_want.filter(|_| memo) {
+            let im = img!(self);
+            let over = |k: &ImageKey| {
+                let hi = k.base + im.images.get(k).map_or(0, |i| i.bytes).max(k.width as u64 * k.height as u64 * k.layers.max(1) as u64 * 16);
+                memo_ranges.iter().any(|&(a, b)| a < hi && k.base < b)
+            };
+            let cost = unsafe { core::arch::x86_64::_rdtsc() }.wrapping_sub(t_memo);
+            let min = (crate::tune::get(crate::tune::BIND_MEMO_MIN_NS).max(0) as u64).saturating_mul(crate::hle::kernel::time::tsc_hz_or(0)) / 1_000_000_000;
+            if cost < min {
+                if perf {
+                    BIND_MEMO_REFUSED[4].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+            } else if !self.cx.draw_targets.iter().any(over) {
+                let kept: super::rec::PushWrites = infos
+                    .iter()
+                    .map(|(binding, ty, info)| {
+                        let d = match info {
+                            Info::Buf(b) => super::rec::DescInfo::Buf(*b),
+                            Info::Img(i) => super::rec::DescInfo::Img(*i),
+                        };
+                        (*binding, *ty, d)
+                    })
+                    .collect();
+                let key = self.bind_key(prepared[0].addr, prepared.get(1).map_or(0, |p| p.addr), layout, ctx_gen);
+                let resources = prepared.iter().map(|p| p.resources.clone()).collect();
+                self.cx.bind_memo = Some(Box::new(BindMemo { key, seq: self.cx.work_seq, cost, resources, infos: kept, sgprs: memo_sgprs, ranges: memo_ranges }));
+                BIND_MEMO_STATS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            else if perf {
+                BIND_MEMO_REFUSED[3].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
         }
         // A dispatch's buffer accesses (`tune dispatch_hazards`): bound
         // ranges with the shader's write flag. Images are tracked only as
@@ -10320,6 +10477,165 @@ impl Renderer {
                 }
             }
         }
+    }
+
+    /// Writes stage `p`'s SGPR data for its command: device-local through
+    /// the BAR window when there is room in this batch's segment, else host
+    /// memory. (The vertex stage's is noted in `vs_sgpr`.)
+    fn write_sgpr_data(&mut self, p: &Prepared) -> Result<vk::DescriptorBufferInfo, String> {
+        // (Little-endian host: the dwords' bytes as they are.)
+        let bytes = unsafe { std::slice::from_raw_parts(p.sgpr_data.as_ptr() as *const u8, p.sgpr_data.len() * 4) };
+        let bar = self.cx.bar.as_mut().filter(|_| crate::tune::get(crate::tune::BAR_SGPR) != 0).and_then(|r| r.alloc(bytes.len() as u64).map(|off| (r, off)));
+        let (buffer, off) = match bar {
+            Some((r, off)) => {
+                r.write(off, bytes);
+                (r.buffer, off)
+            }
+            None => {
+                let off = self.cx.ring.alloc(bytes.len() as u64).ok_or("ring full: sgpr data")?;
+                self.cx.ring.write(off, bytes);
+                (self.cx.ring.buffer, off)
+            }
+        };
+        if p.stage == Stage::Vertex {
+            self.cx.vs_sgpr = Some((buffer, off, bytes.len() as u64));
+        }
+        Ok(vk::DescriptorBufferInfo { buffer, offset: off, range: bytes.len() as u64 })
+    }
+
+    /// The state a draw's bindings are resolved under now (`BindMemo`).
+    fn bind_key(&mut self, vs: u64, ps: u64, layout: vk::DescriptorSetLayout, ctx_gen: u64) -> BindKey {
+        let (cpu_epoch, epoch) = {
+            let m = mem!(self);
+            (m.cpu_epoch, m.epoch)
+        };
+        let (gen_seq, newer_gen) = {
+            let im = img!(self);
+            (im.gen_seq, im.newer_gen)
+        };
+        BindKey { vs, ps, layout, batch: self.cx.batch, ctx_gen, cpu_epoch, required: self.cx.required_epoch, epoch, gen_seq, newer_gen }
+    }
+
+    /// The bindings of the command before this draw, when that was a draw
+    /// binding the same resources under the same state (`tune bind_memo`);
+    /// taken out of the context (kept again by `memo_descriptors`).
+    fn bind_memo_hit(&mut self, stages: &[&Prepared], layout: vk::DescriptorSetLayout, ctx_gen: u64) -> Option<Box<BindMemo>> {
+        let m = self.cx.bind_memo.take()?;
+        if m.seq + 1 != self.cx.work_seq || m.resources.len() != stages.len() || !m.resources.iter().zip(stages).all(|(r, p)| p.written_buffers.is_empty() && *r == p.resources) {
+            return None;
+        }
+        let key = self.bind_key(stages[0].addr, stages.get(1).map_or(0, |p| p.addr), layout, ctx_gen);
+        (m.key == key).then_some(m)
+    }
+
+    /// A draw's descriptors from the bindings of the draw before it (`tune
+    /// bind_memo`): the stages' SGPR data written anew, the rest as they were
+    /// resolved. None (the memo dropped) when allocating the set started a
+    /// new batch: its ring copies belong to the old one.
+    fn memo_descriptors(&mut self, layout: vk::DescriptorSetLayout, stages: &[&Prepared], mut m: Box<BindMemo>) -> Result<Option<(Descriptors, usize)>, String> {
+        let wb_before = self.cx.writebacks.len() + self.cx.zc_writes.len();
+        self.cx.vs_sgpr = None;
+        let push = self.push_layouts.contains(&layout);
+        let set = if push { vk::DescriptorSet::null() } else { self.alloc_set(layout)? };
+        if self.cx.batch != m.key.batch {
+            return Ok(None);
+        }
+        for i in 0..m.sgprs.len() {
+            let (e, si) = m.sgprs[i];
+            let Some(&p) = stages.get(si) else { return Ok(None) };
+            let Ok(info) = self.write_sgpr_data(p) else { return Ok(None) };
+            m.infos[e].2 = super::rec::DescInfo::Buf(info);
+        }
+        let d = if push {
+            let mut w = self.push_pool.pop().unwrap_or_default();
+            w.clear();
+            w.extend(m.infos.iter().copied());
+            Descriptors::Push(w)
+        } else {
+            let c = ctx();
+            let sig: smallvec::SmallVec<[(u32, vk::DescriptorType); 36]> = m.infos.iter().map(|&(b, t, _)| (b, t)).collect();
+            match self.desc_template(layout, sig).filter(|_| crate::tune::get(crate::tune::DESC_TEMPLATES) != 0) {
+                Some(tpl) => {
+                    let data: smallvec::SmallVec<[DescData; 36]> = m
+                        .infos
+                        .iter()
+                        .map(|(_, _, info)| match info {
+                            super::rec::DescInfo::Buf(b) => DescData { buf: *b },
+                            super::rec::DescInfo::Img(i) => DescData { img: *i },
+                        })
+                        .collect();
+                    unsafe { c.device.update_descriptor_set_with_template(set, tpl, data.as_ptr() as *const core::ffi::c_void) };
+                }
+                None => {
+                    let writes: smallvec::SmallVec<[vk::WriteDescriptorSet; 36]> = m
+                        .infos
+                        .iter()
+                        .map(|(binding, ty, info)| {
+                            let w = vk::WriteDescriptorSet::default().dst_set(set).dst_binding(*binding).descriptor_type(*ty);
+                            match info {
+                                super::rec::DescInfo::Buf(b) => w.buffer_info(std::slice::from_ref(b)),
+                                super::rec::DescInfo::Img(i) => w.image_info(std::slice::from_ref(i)),
+                            }
+                        })
+                        .collect();
+                    unsafe { c.device.update_descriptor_sets(&writes, &[]) };
+                }
+            }
+            Descriptors::Set(set)
+        };
+        m.seq = self.cx.work_seq;
+        let cost = m.cost;
+        self.cx.bind_memo = Some(m);
+        BIND_MEMO_STATS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        BIND_MEMO_STATS[3].fetch_add(cost, std::sync::atomic::Ordering::Relaxed);
+        Ok(Some((d, wb_before)))
+    }
+
+    /// `bind_memo 2`: how bindings a draw took from the draw before it differ
+    /// from those resolved anew, SGPR data aside (None: the same). Read-only
+    /// copies in the host ring compare by their bytes, the rest by identity.
+    fn memo_mismatch(&self, memo: &super::rec::PushWrites, sgprs: &[(usize, usize)], fresh: &super::rec::PushWrites) -> Option<String> {
+        use super::rec::DescInfo;
+        if memo.len() != fresh.len() {
+            return Some(format!("{} bindings, {} resolved anew", memo.len(), fresh.len()));
+        }
+        // (The copy thread's ring copies of this batch landed first.)
+        super::copier::wait(self.cx.batch_copies);
+        let ring = &self.cx.ring;
+        let bytes = |o: u64, n: u64| (o.checked_add(n).is_some_and(|e| e <= ring.size)).then(|| unsafe { std::slice::from_raw_parts(ring.ptr.add(o as usize), n as usize) });
+        for (i, (a, b)) in memo.iter().zip(fresh).enumerate() {
+            if sgprs.iter().any(|s| s.0 == i) {
+                continue;
+            }
+            if (a.0, a.1) != (b.0, b.1) {
+                return Some(format!("entry {i}: binding {} {:?} against {} {:?}", a.0, a.1, b.0, b.1));
+            }
+            match (a.2, b.2) {
+                (DescInfo::Img(x), DescInfo::Img(y)) => {
+                    if (x.image_view, x.sampler) != (y.image_view, y.sampler) {
+                        return Some(format!("binding {}: image view {:?} against {:?}", a.0, x.image_view, y.image_view));
+                    }
+                }
+                (DescInfo::Buf(x), DescInfo::Buf(y)) => {
+                    if (x.buffer, x.offset, x.range) == (y.buffer, y.offset, y.range) {
+                        continue;
+                    }
+                    if x.buffer == ring.buffer && y.buffer == ring.buffer && x.range == y.range {
+                        match (bytes(x.offset, x.range), bytes(y.offset, y.range)) {
+                            (Some(p), Some(q)) if p == q => continue,
+                            (Some(p), Some(q)) => {
+                                let at = p.iter().zip(q).position(|(u, v)| u != v).unwrap_or(0);
+                                return Some(format!("binding {}: ring copies of {:#x} bytes differ from byte {at:#x}", a.0, x.range));
+                            }
+                            _ => {}
+                        }
+                    }
+                    return Some(format!("binding {}: buffer {:?}+{:#x} ({:#x} bytes) against {:?}+{:#x} ({:#x})", a.0, x.buffer, x.offset, x.range, y.buffer, y.offset, y.range));
+                }
+                _ => return Some(format!("binding {}: a buffer against an image", a.0)),
+            }
+        }
+        None
     }
 
     fn descriptors_with_retry(&mut self, set_layout: vk::DescriptorSetLayout, stages: &[&Prepared]) -> Result<(Descriptors, usize), String> {
@@ -10693,23 +11009,84 @@ impl Renderer {
         if let Some(p) = &ps {
             stages.push(p);
         }
-        let t0 = tsc();
-        let (host, dev) = self.binding_bytes(&stages);
-        let t0 = bpart(19, t0);
-        let tex = self.texture_upload_estimate(&stages);
-        let t0 = bpart(20, t0);
-        self.reserve(host + tex + count as u64 * 4, dev);
-        bpart(21, t0);
-        self.prepare_guest_reads(&stages);
-        self.begin();
-        // Uploads end any active rendering; record them first.
-        phase!(4);
-        self.cx.vs_sgpr = None;
-        let sd = shader_stats().then(|| (unsafe { core::arch::x86_64::_rdtsc() }, self.bcnt, self.bsub, self.dsub));
-        let (mut set, mut wb_before) = self.descriptors_with_retry(set_layout, &stages)?;
-        if let Some(sd) = sd {
-            self.note_shader_desc(0, ps.as_ref().map_or(vs.addr, |p| p.addr), sd);
+        if perf && cp.queue == 0 && tess.is_none() {
+            // (SOTC_PERF: draws binding what the draw before them bound.)
+            use std::sync::atomic::Ordering::Relaxed;
+            let sig: DrawSig = (vs.addr, ps.as_ref().map_or(0, |p| p.addr), set_layout, self.cx.batch, cp.regs.ctx_gen, self.cx.work_seq, stages.iter().map(|p| (p.resources.clone(), p.written_buffers.clone(), p.sgpr_data.clone())).collect());
+            DRAW_REPEATS[0].fetch_add(1, Relaxed);
+            if let Some(l) = self.cx.last_draw_sig.as_ref().filter(|l| (l.0, l.1, l.2, l.3) == (sig.0, sig.1, sig.2, sig.3) && l.6.len() == sig.6.len()) {
+                DRAW_REPEATS[1].fetch_add(1, Relaxed);
+                if l.6.iter().zip(&sig.6).all(|(a, b)| a.0 == b.0 && a.1 == b.1) {
+                    DRAW_REPEATS[2].fetch_add(1, Relaxed);
+                    if l.6.iter().zip(&sig.6).all(|(a, b)| a.2 == b.2) {
+                        DRAW_REPEATS[3].fetch_add(1, Relaxed);
+                    }
+                    if l.4 == sig.4 && l.5 + 1 == sig.5 && sig.6.iter().all(|s| s.1.is_empty()) {
+                        DRAW_REPEATS[4].fetch_add(1, Relaxed);
+                    }
+                }
+            }
+            self.cx.last_draw_sig = Some(sig);
         }
+        // (`tune bind_memo`: the draw before this one bound the same - its
+        // guest reads were prepared and its bindings resolved already.)
+        let memo_on = tess.is_none() && crate::tune::get(crate::tune::BIND_MEMO) != 0;
+        let memo = if memo_on { self.bind_memo_hit(&stages, set_layout, regs.ctx_gen) } else { None };
+        let mut from_memo = None;
+        if let Some(m) = memo {
+            let sgpr_bytes: u64 = stages.iter().map(|p| p.sgpr_data.len() as u64 * 4 + 256).sum();
+            self.reserve(sgpr_bytes + count as u64 * 4, 0);
+            self.begin();
+            if self.cx.batch == m.key.batch {
+                from_memo = self.memo_descriptors(set_layout, &stages, m)?;
+            }
+        }
+        // (`bind_memo 2`: the draw binds what it resolves anew; the memo it
+        // took is compared with that - `memo_mismatch`.)
+        let check = if crate::tune::get(crate::tune::BIND_MEMO) == 2 && from_memo.take().is_some() { self.cx.bind_memo.as_ref().map(|m| (m.infos.clone(), m.sgprs.clone())) } else { None };
+        if check.is_some() {
+            self.cx.verify_infos = Some(super::rec::PushWrites::new());
+        }
+        let (mut set, mut wb_before) = match from_memo {
+            Some(d) => {
+                phase!(4);
+                d
+            }
+            None => {
+                let t0 = tsc();
+                let (host, dev) = self.binding_bytes(&stages);
+                let t0 = bpart(19, t0);
+                let tex = self.texture_upload_estimate(&stages);
+                let t0 = bpart(20, t0);
+                self.reserve(host + tex + count as u64 * 4, dev);
+                bpart(21, t0);
+                self.prepare_guest_reads(&stages);
+                self.begin();
+                // Uploads end any active rendering; record them first.
+                phase!(4);
+                self.cx.vs_sgpr = None;
+                let sd = shader_stats().then(|| (unsafe { core::arch::x86_64::_rdtsc() }, self.bcnt, self.bsub, self.dsub));
+                self.cx.memo_want = memo_on.then_some(regs.ctx_gen);
+                let r = self.descriptors_with_retry(set_layout, &stages);
+                self.cx.memo_want = None;
+                let d = r?;
+                if let Some(sd) = sd {
+                    self.note_shader_desc(0, ps.as_ref().map_or(vs.addr, |p| p.addr), sd);
+                }
+                d
+            }
+        };
+        if let (Some((memo_infos, sgprs)), Some(fresh)) = (check, self.cx.verify_infos.take()) {
+            BIND_MEMO_VERIFIED[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if let Some(why) = self.memo_mismatch(&memo_infos, &sgprs, &fresh) {
+                BIND_MEMO_VERIFIED[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+                if N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 40 {
+                    crate::warn!("bind_memo: the bindings taken for vs {:#x} ps {:#x} differ from those resolved anew: {why}", vs.addr, ps.as_ref().map_or(0, |p| p.addr));
+                }
+            }
+        }
+        self.cx.verify_infos = None;
         // GPU-read indirect arguments: the kernel's descriptor set from this
         // batch's pool, as the draw's (a full pool starts a new batch: the
         // draw's descriptors are written again in it).
@@ -11831,7 +12208,7 @@ impl Renderer {
             // (0: another shader or batch; 1: the same shader, 2+ resources
             // differ; 2: one differs; 3: all the same.)
             let k = match self.cx.last_dispatch_sig.as_ref() {
-                Some((a, r, _, b, _)) if *a == cs.addr && *b == self.cx.batch && r.len() == cs.resources.len() => match r.iter().zip(&cs.resources).filter(|(x, y)| x != y).count() {
+                Some((a, r, _, b, _, _)) if *a == cs.addr && *b == self.cx.batch && r.len() == cs.resources.len() => match r.iter().zip(&cs.resources).filter(|(x, y)| x != y).count() {
                     0 => 3,
                     1 => 2,
                     _ => 1,
@@ -11839,7 +12216,10 @@ impl Renderer {
                 _ => 0,
             };
             DISPATCH_REPEATS[class][k].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            self.cx.last_dispatch_sig = Some((cs.addr, cs.resources.clone(), cs.written_buffers.clone(), self.cx.batch, self.cx.work_seq));
+            if k == 3 && self.cx.last_dispatch_sig.as_ref().is_some_and(|l| l.5 == cs.sgpr_data) {
+                DISPATCH_SAME_SGPRS[class].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            self.cx.last_dispatch_sig = Some((cs.addr, cs.resources.clone(), cs.written_buffers.clone(), self.cx.batch, self.cx.work_seq, cs.sgpr_data.clone()));
         }
         if let Some((records, dst)) = cs.scatter {
             cs.sparse_writes = self.scatter_ranges(&cs, records, dst, x as u64 * y as u64 * z as u64);
@@ -14331,6 +14711,20 @@ fn own_staging(bytes: u64, segment: u64) -> bool {
 /// Bytes of a `size`-byte binding at guest `base` that lie in its mapping:
 /// unbounded descriptors (num_records -1, common in SOTC) end where the
 /// mapping does. (Small bindings are taken as they are.)
+/// An upper bound of the guest bytes a T# covers (`tune bind_memo`): pitch
+/// and height padded to 64, every slice, cube faces and 3D depth, its mips
+/// as much again. (`resources::texture_bytes` walks the tiled mip chain;
+/// its 64 memo slots do not hold a frame's textures.)
+fn texture_span_bound(t: &Tsharp) -> u64 {
+    let (bits, block) = resources::element_bits(t.dfmt);
+    let block = block.max(1) as u64;
+    let w = (t.pitch.max(t.width) as u64).next_multiple_of(64) / block;
+    let h = (t.height as u64).next_multiple_of(64) / block;
+    let slices = (t.depth.max(1) as u64).max(t.total_layers().max(1) as u64) * if t.ty == desc::T_CUBE { 6 } else { 1 };
+    // (At least 64 KiB: a tiled texture's small mips share whole tiles.)
+    (w * h * slices * bits.max(8) as u64 / 8 * 2).max(64 << 10)
+}
+
 fn guest_extent(base: u64, size: u64) -> u64 {
     if size <= 1 << 20 {
         return size;

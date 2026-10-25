@@ -1115,7 +1115,19 @@ pub const JOB_IDLE: usize = 178;
 /// for the GPU each time.
 pub const CPU_PATTERN_MAX: usize = 179;
 
-const TABLE: [(&str, &str, i64); 180] = [
+/// A draw that is the next command after a draw with the same shaders, set
+/// layout, context registers and resources, in the same batch and epochs,
+/// takes that draw's resolved bindings: only its SGPR data is written anew
+/// (`SOTC_BIND_MEMO`, 1; `Renderer::bind_memo_hit`). Not for draws writing
+/// buffers, storage images or binding render targets (sampled or overlapping
+/// a bound range); a write to a bound range drops the memo.
+pub const BIND_MEMO: usize = 180;
+/// `bind_memo`: kept only for draws whose bindings took at least this many
+/// nanoseconds to resolve (`SOTC_BIND_MEMO_MIN_NS`, 0): cheap ones gain less
+/// than keeping the memo costs.
+pub const BIND_MEMO_MIN_NS: usize = 181;
+
+const TABLE: [(&str, &str, i64); 182] = [
     ("inbatch", "SOTC_INBATCH_WAITS", 1),
     ("batch_max", "SOTC_BATCH_MAX", 128),
     ("batch_idle", "SOTC_BATCH_IDLE", 64),
@@ -1296,6 +1308,8 @@ const TABLE: [(&str, &str, i64); 180] = [
     ("prep_indirect", "SOTC_PREP_INDIRECT", 1),
     ("job_idle", "SOTC_JOB_IDLE", 64),
     ("cpu_pattern_max", "SOTC_CPU_PATTERN_MAX", 0),
+    ("bind_memo", "SOTC_BIND_MEMO", 1),
+    ("bind_memo_min_ns", "SOTC_BIND_MEMO_MIN_NS", 0),
 ];
 const UNSET: i64 = i64::MIN;
 static VALUES: [AtomicI64; TABLE.len()] = [const { AtomicI64::new(UNSET) }; TABLE.len()];

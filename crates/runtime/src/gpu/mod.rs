@@ -1434,7 +1434,8 @@ fn perf_log(prev: &mut Option<PerfSnap>) {
         let rep: Vec<String> = (0..2)
             .map(|c| {
                 let n: [u64; 4] = std::array::from_fn(|k| render::DISPATCH_REPEATS[c][k].swap(0, Ordering::Relaxed));
-                format!("{} of {}: same shader {} (one resource differs {}, none {})", ["graphics", "compute"][c], n.iter().sum::<u64>(), n[1] + n[2] + n[3], n[2], n[3])
+                let same_sgprs = render::DISPATCH_SAME_SGPRS[c].swap(0, Ordering::Relaxed);
+                format!("{} of {}: same shader {} (one resource differs {}, none {}, also the same SGPR data {same_sgprs})", ["graphics", "compute"][c], n.iter().sum::<u64>(), n[1] + n[2] + n[3], n[2], n[3])
             })
             .collect();
         crate::info!("dispatch µs/dispatch by queue: {}; binding what the dispatch before them bound: {}; engine copies done in guest memory by the CPU {}", cs.join("; "), rep.join(", "), render::CPU_COPIES.swap(0, Ordering::Relaxed));
@@ -1556,7 +1557,33 @@ fn perf_log(prev: &mut Option<PerfSnap>) {
         }
         let ss: [u64; 3] = std::array::from_fn(|i| render::STATE_REUSE[i].swap(0, Ordering::Relaxed));
         if ss[0] != 0 {
-            crate::info!("draws/s: {} on the graphics queue; {} with the previous draw's context registers, {} also with its shaders and primitive type", ss[0], ss[1], ss[2]);
+            let dr: [u64; 5] = std::array::from_fn(|i| render::DRAW_REPEATS[i].swap(0, Ordering::Relaxed));
+            let bm: [u64; 4] = std::array::from_fn(|i| render::BIND_MEMO_STATS[i].swap(0, Ordering::Relaxed));
+            let br: [u64; 5] = std::array::from_fn(|i| render::BIND_MEMO_REFUSED[i].swap(0, Ordering::Relaxed));
+            let saved_ms = bm[3] as f64 / render::TSC_PER_US.load(Ordering::Relaxed).max(1) as f64 / 1000.0;
+            let bv: [u64; 2] = std::array::from_fn(|i| render::BIND_MEMO_VERIFIED[i].swap(0, Ordering::Relaxed));
+            crate::info!(
+                "draws/s: {} on the graphics queue; {} with the previous draw's context registers, {} also with its shaders and primitive type; binding what the draw before them bound (of {} not tessellated): same shaders and set layout in the batch {}, also the same resources and written buffers {} (also the same SGPR data {}; the very next command, same context registers, no written buffers {}); bindings taken from the draw before them {} (resolving them had cost {:.1} ms; memos kept {}, dropped by writes {}; not kept: written buffers or patches {}, storage image or stencil plane sampled {}, other bindings {}, a bound range under the targets {}, resolved faster than bind_memo_min_ns {}; bind_memo 2: compared with bindings resolved anew {}, differing {})",
+                ss[0],
+                ss[1],
+                ss[2],
+                dr[0],
+                dr[1],
+                dr[2],
+                dr[3],
+                dr[4],
+                bm[0],
+                saved_ms,
+                bm[1],
+                bm[2],
+                br[0],
+                br[1],
+                br[2],
+                br[3],
+                br[4],
+                bv[0],
+                bv[1]
+            );
         }
         crate::info!(
             "perf/s: flips {} draws {} dispatches {} passes {} barriers {} batches {} cpu epochs {} write-watch queries {} ({} pages, {} ms; {} checks answered by this epoch's) uploads {} hashed {} MB | gpu busy {}ms (executing {}ms), cp sync waits {}ms, GPU thread CPU {}ms, process CPU {}ms, core clock {:.0} MHz | flushes [{}] | {}{}",
