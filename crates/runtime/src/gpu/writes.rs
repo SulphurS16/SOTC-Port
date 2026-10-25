@@ -169,11 +169,47 @@ pub struct WriteTracker {
     /// Per queue class (graphics, compute: `class`, set with `required`).
     rounds: [Round; 2],
     pub class: usize,
+    /// Per chunk: the blocks a committed guest mapping overlaps, as of
+    /// mapping generation (`mem::MAP_GEN`) .0 (`tune ww_unmapped`).
+    mapped: FastMap<u64, (u64, u64)>,
 }
+
+/// SOTC_PERF: block queries left out because no guest mapping covers the
+/// block (`tune ww_unmapped`).
+pub static UNMAPPED_SKIPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 impl WriteTracker {
     pub fn new() -> WriteTracker {
-        WriteTracker { seq: 1, chunks: FastMap::default(), buf: Vec::new(), pages: Vec::new(), clean: 0, dirty: 0, queried: FastMap::default(), epoch: 0, required: 0, cached: 0, watch: FastMap::default(), disarmed: Vec::new(), armed_skips: 0, lazy_ok: FastMap::default(), cover_events: Vec::new(), rounds: Default::default(), class: 0 }
+        WriteTracker { seq: 1, chunks: FastMap::default(), buf: Vec::new(), pages: Vec::new(), clean: 0, dirty: 0, queried: FastMap::default(), epoch: 0, required: 0, cached: 0, watch: FastMap::default(), disarmed: Vec::new(), armed_skips: 0, lazy_ok: FastMap::default(), cover_events: Vec::new(), rounds: Default::default(), class: 0, mapped: FastMap::default() }
+    }
+
+    /// The blocks of chunk `c` that a committed guest mapping (not a bare
+    /// reservation) overlaps: only those can hold CPU writes. Recomputed
+    /// when the guest's mappings changed (a block mapped after this look is
+    /// queried from the next look on: writes to it come after the mapping).
+    fn mapped_bits(&mut self, c: u64) -> u64 {
+        let generation = mem::MAP_GEN.load(std::sync::atomic::Ordering::SeqCst);
+        if let Some(&(g, bits)) = self.mapped.get(&c) {
+            if g == generation {
+                return bits;
+            }
+        }
+        let (lo, hi) = (c << CHUNK_SHIFT, (c + 1) << CHUNK_SHIFT);
+        let mut bits = 0u64;
+        {
+            let st = mem::map_read();
+            let first = st.vmas.range(..=lo).next_back().map(|(_, v)| v).filter(|v| v.end() > lo);
+            for v in first.into_iter().chain(st.vmas.range(lo + 1..hi).map(|(_, v)| v)) {
+                if v.kind == mem::VmaKind::Reserved || v.size == 0 {
+                    continue;
+                }
+                let (a, b) = (v.start.max(lo), v.end().min(hi));
+                let (i0, i1) = ((a - lo) >> BLOCK_SHIFT, (b - 1 - lo) >> BLOCK_SHIFT);
+                bits |= (u64::MAX >> (63 - i1)) & (u64::MAX << i0);
+            }
+        }
+        self.mapped.insert(c, (generation, bits));
+        bits
     }
 
     /// Collects the OS's records of [addr, addr+len) for a validation: the
@@ -510,10 +546,12 @@ impl WriteTracker {
         let (epoch, required) = (self.epoch, self.required.max(1));
         // (`tune ww_pretend`, measurement only: refused blocks left out too.)
         let skip = if crate::tune::get(crate::tune::WW_PRETEND) != 0 { u64::MAX } else { 0 };
+        let only_mapped = crate::tune::get(crate::tune::WW_UNMAPPED) != 0;
         let mut runs: smallvec::SmallVec<[(u64, u64); 4]> = smallvec::SmallVec::new();
         let mut b = first;
         while b <= last {
             let c = b >> (CHUNK_SHIFT - BLOCK_SHIFT);
+            let unmapped = if only_mapped { !self.mapped_bits(c) } else { 0 };
             let q = self.queried.entry(c).or_insert([0; CHUNK_BLOCKS]);
             // (Armed blocks: unwritten until a write faults; so are blocks
             // the lazy write-back keeps inaccessible.)
@@ -525,6 +563,10 @@ impl WriteTracker {
                 if q[i] < required && armed >> i & 1 != 0 {
                     q[i] = epoch;
                     self.armed_skips += 1;
+                } else if q[i] < required && unmapped >> i & 1 != 0 {
+                    // (No CPU write can reach it: neither queried nor armed.)
+                    q[i] = epoch;
+                    UNMAPPED_SKIPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 } else if q[i] < required && lazy_ok >> i & 1 != 0 && lazywb::covered(b) {
                     q[i] = epoch;
                     LAZY_SKIPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);

@@ -1192,7 +1192,14 @@ pub const SPIRV_PACK: usize = 189;
 /// `SOTC_TRANS_CACHE`, 1; 0: neither loaded nor written).
 pub const TRANS_CACHE: usize = 190;
 
-const TABLE: [(&str, &str, i64); 191] = [
+/// Write-watch queries and cold-block arming leave out 64 KiB blocks no
+/// committed guest mapping covers (`SOTC_WW_UNMAPPED`, 1; 0: queried as
+/// before): validation ranges reaching into unmapped memory had them queried
+/// every CPU epoch and their arming refused ~20,000 times a second in the
+/// Shrine (run 20261025-200125).
+pub const WW_UNMAPPED: usize = 191;
+
+const TABLE: [(&str, &str, i64); 192] = [
     ("inbatch", "SOTC_INBATCH_WAITS", 1),
     ("batch_max", "SOTC_BATCH_MAX", 128),
     ("batch_idle", "SOTC_BATCH_IDLE", 64),
@@ -1384,6 +1391,7 @@ const TABLE: [(&str, &str, i64); 191] = [
     ("cpu_copy_min", "SOTC_CPU_COPY_MIN", 1024),
     ("spirv_pack", "SOTC_SPIRV_PACK", 1),
     ("trans_cache", "SOTC_TRANS_CACHE", 1),
+    ("ww_unmapped", "SOTC_WW_UNMAPPED", 1),
 ];
 const UNSET: i64 = i64::MIN;
 static VALUES: [AtomicI64; TABLE.len()] = [const { AtomicI64::new(UNSET) }; TABLE.len()];
