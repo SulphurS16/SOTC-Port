@@ -1199,7 +1199,14 @@ pub const TRANS_CACHE: usize = 190;
 /// Shrine (run 20261025-200125).
 pub const WW_UNMAPPED: usize = 191;
 
-const TABLE: [(&str, &str, i64); 192] = [
+/// Batches the graphics context keeps in flight before the CP waits for the
+/// oldest (`SOTC_SLOTS`, 6; 2..16; render.rs `rotate_ctx`): a change takes
+/// effect at the next batch once every submitted one completed, with the
+/// rings divided into enough segments (the host ring at least that many
+/// plus `upload_xbatch`'s 4, the device ring at least that many).
+pub const SLOTS: usize = 192;
+
+const TABLE: [(&str, &str, i64); 193] = [
     ("inbatch", "SOTC_INBATCH_WAITS", 1),
     ("batch_max", "SOTC_BATCH_MAX", 128),
     ("batch_idle", "SOTC_BATCH_IDLE", 64),
@@ -1392,6 +1399,7 @@ const TABLE: [(&str, &str, i64); 192] = [
     ("spirv_pack", "SOTC_SPIRV_PACK", 1),
     ("trans_cache", "SOTC_TRANS_CACHE", 1),
     ("ww_unmapped", "SOTC_WW_UNMAPPED", 1),
+    ("slots", "SOTC_SLOTS", 6),
 ];
 const UNSET: i64 = i64::MIN;
 static VALUES: [AtomicI64; TABLE.len()] = [const { AtomicI64::new(UNSET) }; TABLE.len()];

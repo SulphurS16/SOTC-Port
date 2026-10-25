@@ -916,8 +916,10 @@ const ZC_MIN_BYTES: u64 = 16 << 20;
 const SURFACE_WRITE_MAX: u64 = 64 << 20;
 
 /// Number of batches that can be in flight (each with its own command
-/// buffer, fence, descriptor pool and ring segment).
+/// buffer, fence, descriptor pool and ring segment) -- the graphics
+/// context's at start; `tune slots` changes it (up to `MAX_SLOTS`).
 const SLOTS: usize = 6;
+const MAX_SLOTS: usize = 16;
 /// Batches back a read-only ring copy may be reused (`tune upload_xbatch`).
 const XBATCH_MAX: u64 = 4;
 /// Segments of the host upload ring, one per batch in turn: a segment is
@@ -2691,6 +2693,10 @@ pub(super) struct BatchCtx {
     pool: vk::CommandPool,
     slots: Vec<Slot>,
     cur: usize,
+    /// Slots in use, and whether `tune slots` sets it (the graphics context;
+    /// the others keep `SLOTS`).
+    active: usize,
+    dyn_slots: bool,
     /// Current slot's command buffer and descriptor pool.
     cmd: vk::CommandBuffer,
     recording: bool,
@@ -3523,6 +3529,32 @@ fn take_images(r: &mut Renderer) {
     let _ = img!(r);
 }
 
+/// A batch slot: its batch and prologue command buffers from `pool`, a fence,
+/// a descriptor pool and timestamp queries. (`pool` is externally
+/// synchronized: no recorder work for it may be pending.)
+unsafe fn new_slot(c: &'static super::vk::Ctx, pool: vk::CommandPool) -> Result<Slot, String> {
+    let cmds = c.device.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(pool).command_buffer_count(2)).map_err(|e| e.to_string())?;
+    let sizes = [
+        vk::DescriptorPoolSize { ty: vk::DescriptorType::STORAGE_BUFFER, descriptor_count: 32768 },
+        vk::DescriptorPoolSize { ty: vk::DescriptorType::SAMPLED_IMAGE, descriptor_count: 32768 },
+        vk::DescriptorPoolSize { ty: vk::DescriptorType::STORAGE_IMAGE, descriptor_count: 8192 },
+        vk::DescriptorPoolSize { ty: vk::DescriptorType::SAMPLER, descriptor_count: 32768 },
+    ];
+    Ok(Slot {
+        cmd: cmds[0],
+        pro: cmds[1],
+        fence: c.device.create_fence(&vk::FenceCreateInfo::default(), None).map_err(|e| e.to_string())?,
+        desc_pool: c.device.create_descriptor_pool(&vk::DescriptorPoolCreateInfo::default().max_sets(8192).pool_sizes(&sizes), None).map_err(|e| e.to_string())?,
+        queries: if gpu_profile_on() {
+            c.device.create_query_pool(&vk::QueryPoolCreateInfo::default().query_type(vk::QueryType::TIMESTAMP).query_count(PROFILE_QUERIES), None).map_err(|e| e.to_string())?
+        } else {
+            vk::QueryPool::null()
+        },
+        exec: c.device.create_query_pool(&vk::QueryPoolCreateInfo::default().query_type(vk::QueryType::TIMESTAMP).query_count(2), None).unwrap_or(vk::QueryPool::null()),
+        seq: 0,
+    })
+}
+
 /// A recording context: its command pool, the batch slots (command buffers,
 /// fences, descriptor pools, queries) and rings of the given sizes.
 fn new_batch_ctx(c: &'static super::vk::Ctx, ring_bytes: u64, dring_bytes: u64, bar_bytes: u64, compute: bool) -> Result<BatchCtx, String> {
@@ -3531,29 +3563,9 @@ fn new_batch_ctx(c: &'static super::vk::Ctx, ring_bytes: u64, dring_bytes: u64, 
             .device
             .create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(c.queue_family).flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER), None)
             .map_err(|e| e.to_string())?;
-        // (Each slot's batch and prologue command buffers.)
-        let cmds = c.device.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(pool).command_buffer_count(2 * SLOTS as u32)).map_err(|e| e.to_string())?;
-        let sizes = [
-            vk::DescriptorPoolSize { ty: vk::DescriptorType::STORAGE_BUFFER, descriptor_count: 32768 },
-            vk::DescriptorPoolSize { ty: vk::DescriptorType::SAMPLED_IMAGE, descriptor_count: 32768 },
-            vk::DescriptorPoolSize { ty: vk::DescriptorType::STORAGE_IMAGE, descriptor_count: 8192 },
-            vk::DescriptorPoolSize { ty: vk::DescriptorType::SAMPLER, descriptor_count: 32768 },
-        ];
         let mut slots = Vec::with_capacity(SLOTS);
-        for (i, &cmd) in cmds[..SLOTS].iter().enumerate() {
-            slots.push(Slot {
-                cmd,
-                pro: cmds[SLOTS + i],
-                fence: c.device.create_fence(&vk::FenceCreateInfo::default(), None).map_err(|e| e.to_string())?,
-                desc_pool: c.device.create_descriptor_pool(&vk::DescriptorPoolCreateInfo::default().max_sets(8192).pool_sizes(&sizes), None).map_err(|e| e.to_string())?,
-                queries: if gpu_profile_on() {
-                    c.device.create_query_pool(&vk::QueryPoolCreateInfo::default().query_type(vk::QueryType::TIMESTAMP).query_count(PROFILE_QUERIES), None).map_err(|e| e.to_string())?
-                } else {
-                    vk::QueryPool::null()
-                },
-                exec: c.device.create_query_pool(&vk::QueryPoolCreateInfo::default().query_type(vk::QueryType::TIMESTAMP).query_count(2), None).unwrap_or(vk::QueryPool::null()),
-                seq: 0,
-            });
+        for _ in 0..SLOTS {
+            slots.push(new_slot(c, pool)?);
         }
         let mut ring = Ring::new(c, ring_bytes)?;
         // (Smaller segments end batches early more often - a draw reserves
@@ -3571,9 +3583,13 @@ fn new_batch_ctx(c: &'static super::vk::Ctx, ring_bytes: u64, dring_bytes: u64, 
         let mut dring = Ring::new_device(c, dring_bytes)?;
         // (The graphics queue's device ring in `dring_segs_default` segments of
         // `DEV_RING_SIZE / SLOTS` - it was sized for them; small rings by slot.)
+        // (Up to `MAX_SLOTS` segments of the graphics queue's: `tune slots`
+        // needs at least as many as there are slots.)
         let unit = resources::DEV_RING_SIZE / SLOTS as u64;
-        let dring_max_segs = if dring_bytes >= resources::DEV_RING_SIZE { (dring_bytes / unit) as usize } else { SLOTS };
-        let dring_segs = dring_max_segs;
+        let dring_segs = if dring_bytes >= resources::DEV_RING_SIZE { (dring_bytes / unit) as usize } else { SLOTS };
+        // (The graphics context's ring is `DEV_RING_SIZE / SLOTS` per
+        // segment rounded down, a few bytes short of `DEV_RING_SIZE`.)
+        let dring_max_segs = if !compute { dring_segs.max(MAX_SLOTS) } else { dring_segs };
         dring.set_segment(0, dring_segs);
         let bar = match Ring::new_bar(c, bar_bytes) {
             Ok(mut b) => {
@@ -3592,6 +3608,8 @@ fn new_batch_ctx(c: &'static super::vk::Ctx, ring_bytes: u64, dring_bytes: u64, 
                 desc_pool: slots[0].desc_pool,
                 slots,
                 cur: 0,
+                active: SLOTS,
+                dyn_slots: !compute,
                 recording: false,
                 ring,
                 batch: 0,
@@ -5199,10 +5217,51 @@ impl Renderer {
         self.cx.seg_seqs[(self.cx.batch % segs) as usize] = seq;
         self.cx.recording = false;
         self.cx.batch += 1;
+        // (`tune slots`, the graphics context: batches in flight. A change
+        // waits for every submitted batch and for the recorder - new slots
+        // take command buffers from the context's pool - and keeps the rings'
+        // invariants: the host ring in at least that many segments plus
+        // `XBATCH_MAX` (a segment is written again `ring_segs` batches later,
+        // when the slot wait has finished only the batch `active` back, and
+        // the `upload_xbatch` batches after a segment's own reuse its
+        // copies), the device ring in at least that many.)
+        if self.cx.dyn_slots {
+            let want = (crate::tune::get(crate::tune::SLOTS).max(2) as usize).min(MAX_SLOTS).min(self.cx.dring_max_segs);
+            if want != self.cx.active {
+                wait_done(seq);
+                super::rec::drain();
+                while self.cx.slots.len() < want {
+                    match unsafe { new_slot(c, self.cx.pool) } {
+                        Ok(s) => self.cx.slots.push(s),
+                        Err(e) => {
+                            crate::warn!("batch slots: no further slot ({e})");
+                            break;
+                        }
+                    }
+                }
+                let want = want.min(self.cx.slots.len());
+                self.cx.active = want;
+                let ring_need = want + XBATCH_MAX as usize;
+                if self.cx.ring_segs < ring_need && self.cx.ring.size >= resources::RING_SIZE {
+                    self.cx.ring_segs = ring_need;
+                    self.cx.seg_seqs = vec![0; ring_need];
+                    self.cx.upload_reuse.clear();
+                    self.cx.reuse_bloom = [0; 16];
+                }
+                self.cx.dring_segs = self.cx.dring_segs.max(want);
+                crate::info!(
+                    "batch slots: {want} in flight; graphics ring in {} segments of {} MiB, device ring in {} of {} MiB",
+                    self.cx.ring_segs,
+                    (self.cx.ring.size / self.cx.ring_segs as u64) >> 20,
+                    self.cx.dring_segs,
+                    (self.cx.dring.size / self.cx.dring_segs as u64) >> 20
+                );
+            }
+        }
         // (`tune ring_segs`: the graphics ring divided anew once every batch
         // has been written back - no segment is in use then.)
         let want = crate::tune::get(crate::tune::RING_SEGS) as usize;
-        if want >= SLOTS && want <= 64 && want != self.cx.ring_segs && self.cx.ring.size >= resources::RING_SIZE {
+        if want >= self.cx.active + upload_xbatch() as usize && want <= 64 && want != self.cx.ring_segs && self.cx.ring.size >= resources::RING_SIZE {
             wait_done(seq);
             self.cx.ring_segs = want;
             self.cx.seg_seqs = vec![0; want];
@@ -5213,17 +5272,17 @@ impl Renderer {
         // (`tune dring_segs`: the device ring divided anew likewise, within
         // the segments it was sized for.)
         let want = crate::tune::get(crate::tune::DRING_SEGS) as usize;
-        if want >= SLOTS && want <= self.cx.dring_max_segs && want != self.cx.dring_segs {
+        if want >= self.cx.active && want <= self.cx.dring_max_segs && want != self.cx.dring_segs {
             wait_done(seq);
             self.cx.dring_segs = want;
             crate::info!("device ring: {want} segments of {} MiB", (self.cx.dring.size / want as u64) >> 20);
         }
         let segs = self.cx.ring_segs as u64;
-        self.cx.cur = (self.cx.cur + 1) % SLOTS;
+        self.cx.cur = (self.cx.cur + 1) % self.cx.active;
         let cur = self.cx.cur;
         if self.cx.slots[cur].seq != 0 {
             // (Back-pressure: the GPU has not finished the batch recorded
-            // SLOTS batches ago.)
+            // `active` batches ago.)
             let t0 = std::time::Instant::now();
             let prev = self.cx.slots[cur].seq;
             if perf_on() {
@@ -5286,7 +5345,7 @@ impl Renderer {
         self.cx.ring.set_segment((self.cx.batch % self.cx.ring_segs as u64) as usize, self.cx.ring_segs);
         self.cx.dring.set_segment((self.cx.batch % self.cx.dring_segs as u64) as usize, self.cx.dring_segs);
         if let Some(b) = self.cx.bar.as_mut() {
-            b.set_segment(self.cx.cur, SLOTS);
+            b.set_segment(self.cx.cur, self.cx.active);
         }
     }
 
