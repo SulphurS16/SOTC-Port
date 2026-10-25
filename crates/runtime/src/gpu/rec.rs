@@ -323,9 +323,25 @@ fn skipping(bp: vk::PipelineBindPoint) -> bool {
     NO_PIPELINE[bp_index(bp)].load(Ordering::Relaxed)
 }
 
+/// Binds of compiling pipelines that waited for the compile, and the time
+/// they waited (SOTC_PERF: the stalls new pipelines cause).
+pub static COMPILE_WAITS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
 /// Binds a compiling pipeline's slot: waits until it is made.
 unsafe fn bind_slot(d: &ash::Device, cb: vk::CommandBuffer, bp: vk::PipelineBindPoint, s: &super::pcompile::PipeSlot) {
-    match s.wait() {
+    let r = match s.get() {
+        Some(r) => r,
+        None => {
+            let t0 = std::time::Instant::now();
+            // (Not started yet: compiled here, `tune compile_prio`.)
+            super::pcompile::help(s);
+            let r = s.wait();
+            COMPILE_WAITS[0].fetch_add(1, Ordering::Relaxed);
+            COMPILE_WAITS[1].fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            r
+        }
+    };
+    match r {
         Ok(p) => {
             NO_PIPELINE[bp_index(bp)].store(false, Ordering::Relaxed);
             unsafe { d.cmd_bind_pipeline(cb, bp, p) }

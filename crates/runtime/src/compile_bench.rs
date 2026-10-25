@@ -5,7 +5,8 @@
 //! `reg_cache=0,1`) -- and salted (`Spec::salt`, one value per bench) so no
 //! cache, ours or the driver's, answers: translation changes measured on
 //! cold compiles, offline. Programs translating the same both ways are
-//! skipped. The specialization is a stand-in (64-lane workgroups, typical
+//! timed once (the cold compile of the two; `--ab reg_cache=1,1` times every
+//! program once: a survey of where compile time goes, the slowest listed). The specialization is a stand-in (64-lane workgroups, typical
 //! RSRC2, 4-component float buffers, 2D float images): modules of the run's
 //! code shapes, not byte-identical to its translations. `--out DIR` also
 //! writes the b translations there (for `spvval`).
@@ -158,6 +159,8 @@ pub fn run(args: &[String]) -> i32 {
     files.sort();
     println!("compile bench: {} compute programs in {}, {tune} {va} -> {vb}, salt {salt:#x}", files.len(), dir.display());
     let mut rows: Vec<Row> = Vec::new();
+    // (Programs the same both ways: name, instructions, words, cold ms.)
+    let mut same: Vec<(String, usize, usize, f64)> = Vec::new();
     for path in files {
         if rows.len() >= limit {
             break;
@@ -206,12 +209,22 @@ pub fn run(args: &[String]) -> i32 {
         }
         if spv[0] == spv[1] {
             // (The second compile of an identical module is a cache hit.)
-            println!("{name} {} insts: {} words, the same module both ways", code.len(), res[0].0);
+            let ms = res[0].1.max(res[1].1);
+            println!("{name} {} insts: {} words, the same module both ways, {ms:.0} ms", code.len(), res[0].0);
+            same.push((name, code.len(), res[0].0, ms));
             continue;
         }
         let r = Row { name, insts: code.len(), off: res[0], on: res[1] };
         println!("{} {} insts: {} -> {} words, {:.0} -> {:.0} ms", r.name, r.insts, r.off.0, r.on.0, r.off.1, r.on.1);
         rows.push(r);
+    }
+    if !same.is_empty() {
+        let total: f64 = same.iter().map(|s| s.3).sum();
+        println!("{} programs the same both ways: {} words, compile {:.1} s (cold, once each); the slowest:", same.len(), same.iter().map(|s| s.2).sum::<usize>(), total / 1e3);
+        same.sort_by(|a, b| b.3.partial_cmp(&a.3).unwrap());
+        for s in same.iter().take(12) {
+            println!("  {} {} insts, {} words: {:.0} ms ({:.1}%)", s.0, s.1, s.2, s.3, s.3 * 100.0 / total.max(1e-9));
+        }
     }
     let (wo, wn): (usize, usize) = (rows.iter().map(|r| r.off.0).sum(), rows.iter().map(|r| r.on.0).sum());
     let (mo, mn): (f64, f64) = (rows.iter().map(|r| r.off.1).sum(), rows.iter().map(|r| r.on.1).sum());

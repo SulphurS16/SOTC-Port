@@ -49,12 +49,20 @@ impl PipeSlot {
 
 pub type Job = Box<dyn FnOnce() -> Result<vk::Pipeline, String> + Send>;
 
+/// The compiles to run: the first `waited` are pipelines a frame waits for,
+/// the others those of draws left out meanwhile (`spawn`; `tune
+/// compile_prio`).
+struct Queue {
+    jobs: VecDeque<(Job, Arc<PipeSlot>)>,
+    waited: usize,
+}
+
 struct Pool {
-    jobs: Mutex<VecDeque<(Job, Arc<PipeSlot>)>>,
+    jobs: Mutex<Queue>,
     cv: Condvar,
 }
 
-static POOL: Pool = Pool { jobs: Mutex::new(VecDeque::new()), cv: Condvar::new() };
+static POOL: Pool = Pool { jobs: Mutex::new(Queue { jobs: VecDeque::new(), waited: 0 }), cv: Condvar::new() };
 /// Workers started so far.
 static STARTED: AtomicUsize = AtomicUsize::new(0);
 /// Compiles queued or running.
@@ -123,12 +131,23 @@ pub fn spawn_low(job: LowJob) {
 }
 
 /// Queues `job` (the driver's pipeline creation, from modules and a layout
-/// that stay alive) and returns its slot.
-pub fn spawn(job: Job) -> Arc<PipeSlot> {
+/// that stay alive) and returns its slot; `waited`: a frame waits for the
+/// pipeline (compute, or a draw that is not left out while it compiles),
+/// queued before those nobody waits for (`tune compile_prio`).
+pub fn spawn(job: Job, waited: bool) -> Arc<PipeSlot> {
     start_workers();
     let slot = PipeSlot::new();
     IN_FLIGHT.fetch_add(1, Ordering::AcqRel);
-    POOL.jobs.lock().push_back((job, slot.clone()));
+    {
+        let mut q = POOL.jobs.lock();
+        if waited && prio() {
+            let i = q.waited;
+            q.jobs.insert(i, (job, slot.clone()));
+            q.waited += 1;
+        } else {
+            q.jobs.push_back((job, slot.clone()));
+        }
+    }
     POOL.cv.notify_one();
     // (No worker could be started: the job runs here.)
     if STARTED.load(Ordering::Acquire) == 0 {
@@ -137,8 +156,49 @@ pub fn spawn(job: Job) -> Arc<PipeSlot> {
     slot
 }
 
+fn prio() -> bool {
+    crate::tune::get(crate::tune::COMPILE_PRIO) != 0
+}
+
+/// Compiles run by the thread about to wait for them (`help`; SOTC_PERF).
+pub static HELPED: AtomicUsize = AtomicUsize::new(0);
+
+/// A thread about to wait for `slot` (the recorder at its bind) compiles it
+/// itself when no worker has started it yet (`tune compile_prio`): a draw
+/// that cannot be left out may wait for a pipeline queued as not waited for.
+pub fn help(slot: &PipeSlot) {
+    if !prio() {
+        return;
+    }
+    let job = {
+        let mut q = POOL.jobs.lock();
+        let Some(i) = q.jobs.iter().position(|(_, s)| std::ptr::eq(Arc::as_ptr(s), slot)) else { return };
+        if i < q.waited {
+            q.waited -= 1;
+        }
+        q.jobs.remove(i)
+    };
+    if let Some((job, s)) = job {
+        HELPED.fetch_add(1, Ordering::Relaxed);
+        run(job, s);
+    }
+}
+
 fn run_one() -> bool {
-    let Some((job, slot)) = POOL.jobs.lock().pop_front() else { return false };
+    let job = {
+        let mut q = POOL.jobs.lock();
+        let j = q.jobs.pop_front();
+        if j.is_some() {
+            q.waited = q.waited.saturating_sub(1);
+        }
+        j
+    };
+    let Some((job, slot)) = job else { return false };
+    run(job, slot);
+    true
+}
+
+fn run(job: Job, slot: Arc<PipeSlot>) {
     let t0 = std::time::Instant::now();
     let r = job();
     BUSY_NS.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
@@ -148,7 +208,6 @@ fn run_one() -> bool {
     }
     slot.finish(r);
     IN_FLIGHT.fetch_sub(1, Ordering::AcqRel);
-    true
 }
 
 fn worker() {
@@ -158,7 +217,7 @@ fn worker() {
         let low = {
             let mut g = POOL.jobs.lock();
             loop {
-                if !g.is_empty() {
+                if !g.jobs.is_empty() {
                     break None;
                 }
                 if LOW_RUNNING.load(Ordering::Acquire) < low_cap() {

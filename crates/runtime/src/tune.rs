@@ -1134,7 +1134,29 @@ pub const BIND_MEMO_MIN_NS: usize = 181;
 /// the differing ones).
 pub const PAGE_CACHE: usize = 182;
 
-const TABLE: [(&str, &str, i64); 183] = [
+/// Every shader translation salted (`Spec::salt`, debug): new modules the
+/// driver and the pipeline cache have never seen -- compiles as on a first
+/// run. At run time (`tune salt <n>`) each new value makes the pipelines in
+/// view new again: cold-compile A/Bs within one run (`SOTC_SPIRV_SALT`, 0:
+/// none).
+pub const SALT: usize = 183;
+
+/// The persistent pipeline cache's size limit in MiB: a larger file is not
+/// loaded and a new cache starts (`SOTC_PIPE_CACHE_MAX_MIB`, 384; 0: no
+/// limit). The driver's cache only grows -- every translator change and
+/// every salted run adds pipelines nobody uses again -- and it is loaded
+/// whole and written whole at each save; the pipeline manifest compiles the
+/// last session's pipelines into the new one.
+pub const PIPE_CACHE_MAX_MIB: usize = 184;
+
+/// Compiles a frame waits for go first: compute pipelines, and graphics
+/// pipelines unless their draws are left out while they compile (`new_shaders`
+/// skip) -- those otherwise held the compute compiles back -- and a thread
+/// about to wait for a compile no worker has started runs it itself
+/// (`SOTC_COMPILE_PRIO`, 1; 0: one queue in the order of queueing).
+pub const COMPILE_PRIO: usize = 185;
+
+const TABLE: [(&str, &str, i64); 186] = [
     ("inbatch", "SOTC_INBATCH_WAITS", 1),
     ("batch_max", "SOTC_BATCH_MAX", 128),
     ("batch_idle", "SOTC_BATCH_IDLE", 64),
@@ -1318,6 +1340,9 @@ const TABLE: [(&str, &str, i64); 183] = [
     ("bind_memo", "SOTC_BIND_MEMO", 1),
     ("bind_memo_min_ns", "SOTC_BIND_MEMO_MIN_NS", 0),
     ("page_cache", "SOTC_PAGE_CACHE", 1),
+    ("salt", "SOTC_SPIRV_SALT", 0),
+    ("pipe_cache_max_mib", "SOTC_PIPE_CACHE_MAX_MIB", 384),
+    ("compile_prio", "SOTC_COMPILE_PRIO", 1),
 ];
 const UNSET: i64 = i64::MIN;
 static VALUES: [AtomicI64; TABLE.len()] = [const { AtomicI64::new(UNSET) }; TABLE.len()];

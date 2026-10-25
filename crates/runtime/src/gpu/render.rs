@@ -165,6 +165,14 @@ fn skip_compiling() -> bool {
     }
 }
 
+/// Whether frames wait for a graphics pipeline of these stages while it
+/// compiles: unless its draws are left out meanwhile (`skip_compiling`; not
+/// those storing to buffers -- occlusion queries' draws wait too, then
+/// through `pcompile::help`).
+fn gfx_waited(vs: &Prepared, ps: Option<&Prepared>) -> bool {
+    !skip_compiling() || !vs.written_buffers.is_empty() || ps.is_some_and(|p| !p.written_buffers.is_empty())
+}
+
 /// The pipeline manifest's graphics pipeline (`manifest`): made from the
 /// stages' translations and the recorded render state on a compile worker,
 /// into the pipeline cache, and dropped. Tessellation (stages of the
@@ -429,13 +437,13 @@ fn ahead_claim<K: Eq + std::hash::Hash + Clone>(map: fn(&mut AheadMaps) -> &mut 
 /// The prepare thread queues `job` for its claimed `key`, unless the CP
 /// made the pipeline itself meanwhile (false: the caller destroys the
 /// objects it made).
-fn ahead_start<K: Eq + std::hash::Hash>(map: fn(&mut AheadMaps) -> &mut FastMap<K, Ahead>, key: &K, layout: vk::PipelineLayout, set_layout: vk::DescriptorSetLayout, push: bool, job: super::pcompile::Job) -> bool {
+fn ahead_start<K: Eq + std::hash::Hash>(map: fn(&mut AheadMaps) -> &mut FastMap<K, Ahead>, key: &K, layout: vk::PipelineLayout, set_layout: vk::DescriptorSetLayout, push: bool, job: super::pcompile::Job, waited: bool) -> bool {
     let mut g = AHEAD.lock();
     let Some(e) = g.as_mut().and_then(|m| map(m).get_mut(key)) else { return false };
     if !matches!(e, Ahead::Pending) {
         return false;
     }
-    *e = Ahead::Started(AheadPipe { layout, set_layout, push, slot: super::pcompile::spawn(job), queued: std::time::Instant::now() });
+    *e = Ahead::Started(AheadPipe { layout, set_layout, push, slot: super::pcompile::spawn(job, waited), queued: std::time::Instant::now() });
     true
 }
 
@@ -593,7 +601,7 @@ pub fn ahead_draw(regs: &Regs, vs: &Prepared, ps: Option<&Prepared>) {
         ahead_discard(&stages.iter().map(|s| s.1).collect::<smallvec::SmallVec<[vk::ShaderModule; 4]>>(), None);
         r
     });
-    if ahead_start(gfx_map, &key, layout, set_layout, push, job) {
+    if ahead_start(gfx_map, &key, layout, set_layout, push, job, gfx_waited(vs, ps)) {
         ahead_count(0);
     } else {
         ahead_count(7);
@@ -632,7 +640,7 @@ pub fn ahead_dispatch(cs: &Prepared) {
         ahead_discard(&[m], None);
         r
     });
-    if ahead_start(cs_map, &key, layout, set_layout, push, job) {
+    if ahead_start(cs_map, &key, layout, set_layout, push, job, true) {
         ahead_count(1);
     } else {
         ahead_count(7);
@@ -713,7 +721,12 @@ fn pipeline_cache() -> vk::PipelineCache {
         return p.cache;
     }
     let Some(path) = PIPELINE_CACHE_PATH.get().cloned() else { return vk::PipelineCache::null() };
-    let data = std::fs::read(&path).unwrap_or_default();
+    let mut data = std::fs::read(&path).unwrap_or_default();
+    let max_mib = crate::tune::get(crate::tune::PIPE_CACHE_MAX_MIB);
+    if max_mib > 0 && data.len() as u64 > (max_mib as u64) << 20 {
+        crate::info!("pipeline cache {}: {} MiB, over pipe_cache_max_mib {max_mib} -- a new cache starts (the pipeline manifest compiles the last session's pipelines into it)", path.display(), data.len() >> 20);
+        data = Vec::new();
+    }
     let c = ctx();
     let create = |d: &[u8]| unsafe { c.device.create_pipeline_cache(&vk::PipelineCacheCreateInfo::default().initial_data(d), None) };
     let (cache, loaded) = match create(&data).map(|c| (c, data.len())).or_else(|_| create(&[]).map(|c| (c, 0))) {
@@ -739,6 +752,7 @@ static SAVING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::ne
 /// Serializes the cache and writes it unless the data is what was last
 /// loaded or written (pipelines served from the cache also mark it dirty).
 fn write_pipeline_cache(cache: vk::PipelineCache, path: &std::path::Path) {
+    let t0 = std::time::Instant::now();
     let data = match unsafe { ctx().device.get_pipeline_cache_data(cache) } {
         Ok(d) => d,
         Err(e) => {
@@ -746,16 +760,23 @@ fn write_pipeline_cache(cache: vk::PipelineCache, path: &std::path::Path) {
             return;
         }
     };
+    let t1 = std::time::Instant::now();
     let id = (data.len(), resources::hash_slice(0, &data));
     if *LAST_SAVED.lock() == Some(id) {
         return;
     }
+    let t2 = std::time::Instant::now();
     let tmp = path.with_extension("tmp");
     if std::fs::write(&tmp, &data).and_then(|_| std::fs::rename(&tmp, path)).is_ok() {
         *LAST_SAVED.lock() = Some(id);
-        crate::info!("pipeline cache saved ({} KiB)", data.len() >> 10);
+        let ms = |a: std::time::Instant, b: std::time::Instant| b.duration_since(a).as_millis();
+        crate::info!("pipeline cache saved ({} KiB; serialized in {} ms, hashed in {} ms, written in {} ms)", data.len() >> 10, ms(t0, t1), ms(t1, t2), ms(t2, std::time::Instant::now()));
     }
 }
+
+/// The session's shaders were salted (`tune salt`): their pipelines would
+/// only grow the on-disk cache, which is then not written.
+pub static SALTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Marks the pipeline cache as holding unsaved pipelines.
 fn pipeline_cache_dirty() {
@@ -775,6 +796,12 @@ pub fn save_pipeline_cache(min_age: std::time::Duration) {
     let Some(mut g) = PIPELINE_CACHE.try_lock_for(std::time::Duration::from_millis(200)) else { return };
     let Some(p) = g.as_mut() else { return };
     if !p.dirty || p.saved.elapsed() < min_age {
+        return;
+    }
+    if SALTED.load(Ordering::Relaxed) {
+        static TOLD: std::sync::Once = std::sync::Once::new();
+        TOLD.call_once(|| crate::info!("pipeline cache not saved: this session's shaders were salted (`tune salt`)"));
+        p.dirty = false;
         return;
     }
     if !min_age.is_zero() && SAVING.swap(true, Ordering::SeqCst) {
@@ -11884,7 +11911,7 @@ impl Renderer {
             let stages = self.gfx_stages(key, vsm, psm, gsm)?;
             let k = key.clone();
             let (va, pa, words) = (vs.addr, ps.map_or(0, |p| p.addr), vs.translated.out.spirv.len() + ps.map_or(0, |p| p.translated.out.spirv.len()));
-            let slot = super::pcompile::spawn(Box::new(move || timed_compile("graphics", va, pa, words, false, || Self::gfx_pipeline_from(&k, &stages, layout))));
+            let slot = super::pcompile::spawn(Box::new(move || timed_compile("graphics", va, pa, words, false, || Self::gfx_pipeline_from(&k, &stages, layout))), gfx_waited(vs, ps));
             crate::debug!("compiling graphics pipeline vs {:#x} ps {:?} colors {:?} depth {:?} rect {}", vs.addr, ps.map(|p| p.addr), key.colors, key.depth, key.rect);
             return Ok(Pipe { pipeline: vk::Pipeline::null(), layout, set_layout, slot: Some(slot) });
         }
@@ -12377,7 +12404,7 @@ impl Renderer {
             // (`tune pipe_async`: compiled by a worker, bound once made.)
             let (pipeline, slot) = if super::pcompile::workers() > 0 && !shaders::compile_probe() {
                 let (ca, words, w64) = (cs.addr, cs.translated.out.spirv.len(), cs.translated.out.wave64);
-                (vk::Pipeline::null(), Some(super::pcompile::spawn(Box::new(move || timed_compile("compute", ca, 0, words, false, || compute_pipeline(m, layout, vk::PipelineCreateFlags::DISPATCH_BASE, w64))))))
+                (vk::Pipeline::null(), Some(super::pcompile::spawn(Box::new(move || timed_compile("compute", ca, 0, words, false, || compute_pipeline(m, layout, vk::PipelineCreateFlags::DISPATCH_BASE, w64))), true)))
             } else {
                 let (ca, words, w64) = (cs.addr, cs.translated.out.spirv.len(), cs.translated.out.wave64);
                 (timed_compile("compute", ca, 0, words, false, || compute_pipeline(m, layout, vk::PipelineCreateFlags::DISPATCH_BASE, w64))?, None)

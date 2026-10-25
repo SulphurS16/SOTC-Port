@@ -1408,7 +1408,8 @@ fn perf_log(prev: &mut Option<PerfSnap>) {
         let made = render::PIPELINES_MADE.swap(0, Ordering::Relaxed);
         let pns = render::PIPELINE_NS.swap(0, Ordering::Relaxed);
         let slowest = render::PIPELINE_SLOWEST.lock().take();
-        let vram = format!("{vram} | pipelines {made} in {} ms", pns / 1_000_000);
+        let cw: [u64; 2] = std::array::from_fn(|i| rec::COMPILE_WAITS[i].swap(0, Ordering::Relaxed));
+        let vram = format!("{vram} | pipelines {made} in {} ms, recorder waits for compiles {} ({} ms; compiled them itself {})", pns / 1_000_000, cw[0], cw[1] / 1_000_000, pcompile::HELPED.swap(0, Ordering::Relaxed));
         if let Some((ns, what)) = slowest.filter(|s| s.0 >= 500_000_000) {
             crate::info!("slow pipeline creation: {} ms ({what})", ns / 1_000_000);
         }

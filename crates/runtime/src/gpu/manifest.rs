@@ -112,9 +112,10 @@ fn replay_complete() {
     }
 }
 
-/// Whether translations and pipelines are recorded this session.
+/// Whether translations and pipelines are recorded this session (not once
+/// its shaders are salted: no later session meets those).
 pub fn on() -> bool {
-    ON.load(Ordering::Relaxed)
+    ON.load(Ordering::Relaxed) && !super::render::SALTED.load(Ordering::Relaxed)
 }
 
 fn record(out: &mut Vec<u8>, kind: u8, payload: &[u8]) {

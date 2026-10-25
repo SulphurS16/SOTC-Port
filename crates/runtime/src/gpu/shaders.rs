@@ -1029,10 +1029,13 @@ fn salt_applies(addr: u64, insts: usize) -> bool {
     (a.is_empty() || a.contains(&addr)) && insts >= min
 }
 
-/// SOTC_SPIRV_SALT=<n> (debug): see `Spec::salt`.
+/// SOTC_SPIRV_SALT=<n> or `tune salt <n>` (debug): see `Spec::salt`.
 fn spirv_salt() -> u32 {
-    static S: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-    *S.get_or_init(|| std::env::var("SOTC_SPIRV_SALT").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0))
+    let s = crate::tune::get(crate::tune::SALT) as u32;
+    if s != 0 {
+        super::render::SALTED.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+    s
 }
 
 pub fn prepare(sr: &StageRegs) -> Result<Prepared, String> {
