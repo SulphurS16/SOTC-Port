@@ -944,7 +944,14 @@ fn main() {
     }
     cpu_check();
     exception::install();
-    gpu::shader_dump::DIR.set(run_dir.join("shaders")).ok();
+    // (Shader programs into the run dir: development runs, unless
+    // SOTC_SHADER_DUMP says otherwise.)
+    let dump_programs = match std::env::var("SOTC_SHADER_DUMP").as_deref() {
+        Ok("0") => false,
+        Ok(_) => true,
+        Err(_) => paths.layout == config::Layout::Dev,
+    };
+    gpu::shader_dump::init(run_dir.join("shaders"), dump_programs);
     if std::env::var_os("SOTC_TEST_FAULT").is_some() {
         info!("SOTC_TEST_FAULT: writing to an invalid address from host code");
         unsafe { std::ptr::write_volatile(0x32c3be8 as *mut u64, 1) };
@@ -1005,7 +1012,9 @@ fn main() {
         // measure compile times.)
         if std::env::var("SOTC_PIPELINE_CACHE").map_or(true, |v| v != "0") {
             gpu::render::set_pipeline_cache_path(paths.pipeline_cache());
-            // (Earlier sessions' pipelines compiled again into it.)
+            // (Earlier sessions' translations, then their pipelines compiled
+            // again into it.)
+            gpu::tcache::init(paths.pipeline_cache().with_file_name("translation-cache.bin"));
             gpu::manifest::init(paths.pipeline_cache().with_file_name("pipeline-manifest.bin"));
         }
         gpu::render::init()

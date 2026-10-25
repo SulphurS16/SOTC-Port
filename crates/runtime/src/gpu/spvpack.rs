@@ -114,6 +114,21 @@ mod tests {
             packed += p.len() as u64;
         }
         println!("{n} modules, {:.1} MiB -> {:.1} MiB ({:.2}x); pack {:.0} us, unpack {:.0} us a module", raw as f64 / 1048576.0, packed as f64 / 1048576.0, raw as f64 / packed.max(1) as f64, tp.as_micros() as f64 / n.max(1) as f64, tu.as_micros() as f64 / n.max(1) as f64);
+        // (The inflate step alone, over the same modules.)
+        let mut ti = std::time::Duration::ZERO;
+        for e in std::fs::read_dir(std::env::var("SOTC_SPV_DIR").unwrap()).unwrap().flatten() {
+            if e.path().extension().is_none_or(|x| x != "spv") {
+                continue;
+            }
+            let b = std::fs::read(e.path()).unwrap();
+            let words: Vec<u32> = b.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+            let p = pack(&words);
+            let t = std::time::Instant::now();
+            let v = miniz_oxide::inflate::decompress_to_vec(&p).unwrap();
+            ti += t.elapsed();
+            std::hint::black_box(v);
+        }
+        println!("inflate alone {:.0} us a module", ti.as_micros() as f64 / n.max(1) as f64);
     }
 
     #[test]

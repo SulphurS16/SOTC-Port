@@ -16,6 +16,7 @@ pub mod resources;
 pub mod suballoc;
 pub mod shaders;
 pub mod spvpack;
+pub mod tcache;
 pub mod texdump;
 pub mod tiling;
 pub mod shader_dump;
@@ -1554,6 +1555,22 @@ fn perf_log(prev: &mut Option<PerfSnap>) {
             crate::info!("buffer binding steps/s of compute queues: {}", parts.join("; "));
         }
         crate::info!("render targets/s: {} lookups, {} reused from the previous draw; descriptor sets written by template: {}, with write structures for another binding order: {}; sampled textures: {} lookups, {} by the cached guest-memory path ({} from the memo)", now.target_hits.1.saturating_sub(p.target_hits.1), now.target_hits.0.saturating_sub(p.target_hits.0), now.desc_template_uses.0.saturating_sub(p.desc_template_uses.0), now.desc_template_uses.1.saturating_sub(p.desc_template_uses.1), now.tex_path_hits.1.saturating_sub(p.tex_path_hits.1), now.tex_path_hits.0.saturating_sub(p.tex_path_hits.0), now.tex_memo_hits.saturating_sub(p.tex_memo_hits));
+        let ps: [u64; 9] = std::array::from_fn(|i| shaders::PREP_STATS[i].swap(0, Ordering::Relaxed));
+        if ps[shaders::PREP_ANALYSES] + ps[shaders::PREP_TRANSLATIONS] != 0 || ps[shaders::PREP_LOCK_WAIT] >= 1_000_000 {
+            let ms = |ns: u64| ns as f64 / 1e6;
+            crate::info!(
+                "shader preparation/s: analyses {} ({:.1} ms), translations {} ({:.1} ms; utility kernels {}, other compute {}, graphics stages {}), shader dump {:.1} ms, waits for the translation cache's lock {:.1} ms",
+                ps[shaders::PREP_ANALYSES],
+                ms(ps[shaders::PREP_ANALYSES + 1]),
+                ps[shaders::PREP_TRANSLATIONS],
+                ms(ps[shaders::PREP_TRANSLATIONS + 1]),
+                ps[shaders::PREP_UTILITY],
+                ps[shaders::PREP_COMPUTE],
+                ps[shaders::PREP_GRAPHICS],
+                ms(ps[shaders::PREP_DUMP]),
+                ms(ps[shaders::PREP_LOCK_WAIT])
+            );
+        }
         let wi = [render::WB_IMAGES[0].swap(0, Ordering::Relaxed), render::WB_IMAGES[1].swap(0, Ordering::Relaxed)];
         if wi[0] != 0 {
             crate::info!("render-target write-back checks/s: {} (stale intervals {:.1} each)", wi[0], wi[1] as f64 / wi[0] as f64);

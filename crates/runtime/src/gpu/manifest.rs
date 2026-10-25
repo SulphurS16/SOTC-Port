@@ -96,7 +96,7 @@ static REPLAYED: std::sync::OnceLock<(std::path::PathBuf, String)> = std::sync::
 
 /// This build of sotc and the settings its translations depend on: the
 /// executable's size and time, the page marks, `SOTC_SPIRV_NONCE`.
-fn build_identity() -> String {
+pub(super) fn build_identity() -> String {
     let exe = std::env::current_exe().ok().and_then(|p| std::fs::metadata(p).ok()).map(|m| {
         let t = m.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_nanos());
         format!("{} {t}", m.len())

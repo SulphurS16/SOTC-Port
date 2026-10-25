@@ -176,7 +176,16 @@ pub fn insert_translation(code_hash: u64, key_hash: u64, mut out: Output, page_m
     let mut g = CACHE.lock();
     let map = g.get_or_insert_with(FastMap::default);
     let t = map.entry((code_hash, key_hash)).or_insert_with(|| Translated { out: Arc::new(out), spirv: packed, key_hash, probe: [None, None], page_marks }).clone();
+    drop(g);
+    super::tcache::note(code_hash, key_hash, page_marks, &t.out, &t.spirv);
     Translated { spirv: Spirv::Plain(words), ..t }
+}
+
+/// Keeps a translation of an earlier session (`tcache`) unless this
+/// session has made it already.
+pub(super) fn insert_loaded(code_hash: u64, key_hash: u64, out: Output, spirv: Spirv, page_marks: u8) {
+    let mut g = CACHE.lock();
+    g.get_or_insert_with(FastMap::default).entry((code_hash, key_hash)).or_insert_with(|| Translated { out: Arc::new(out), spirv, key_hash, probe: [None, None], page_marks });
 }
 
 /// The dwords of the decoded program at `addr` (`program`), for the
@@ -184,6 +193,22 @@ pub fn insert_translation(code_hash: u64, key_hash: u64, mut out: Output, page_m
 fn program_words(addr: u64) -> Option<Vec<u32>> {
     let len = PROGRAMS.lock().as_ref()?.get(&addr)?.len_words;
     Some(super::shader_dump::code_slice(addr)?.get(..len)?.to_vec())
+}
+
+/// A program's code words and its fetch subroutine's SGPR, for the shader
+/// dump: as `program` decoded them, else decoded now.
+pub(super) fn program_dump_words(addr: u64) -> Option<(Vec<u32>, Option<u16>)> {
+    let known = PROGRAMS.lock().as_ref().and_then(|m| m.get(&addr).map(|p| (p.len_words, p.fetch_sgpr)));
+    let code = super::shader_dump::code_slice(addr)?;
+    let (len, fetch_sgpr) = match known {
+        Some(k) => k,
+        None => {
+            let insts = gcn::decode_program(code).ok()?;
+            let last = insts.last()?;
+            ((last.pc / 4 + last.len as u32) as usize, insts.iter().find(|i| i.enc == gcn::Enc::Sop1 && i.op == 33).map(|i| i.ssrc0()))
+        }
+    };
+    Some((code.get(..len)?.to_vec(), fetch_sgpr))
 }
 
 /// Content hash of shader code (checked on every use of a cached program).
@@ -1100,6 +1125,43 @@ pub fn debug_vs_pos(addr: u64) -> bool {
 /// straight-line, structured, dispatcher).
 pub static CONTROL_FLOW: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
 
+/// SOTC_PERF: the first-use work of shader preparation (`prepare_tess`):
+/// analyses (a program at an address it was not analyzed at) and their time,
+/// translations (a specialization not translated this session) and their
+/// time, by kind (utility kernels -- engine copies/fills, mostly performed
+/// without running them --, other compute, graphics stages), the shader
+/// dump's time, and the time spent waiting for the translation cache's lock
+/// (held while a translation is made).
+pub static PREP_STATS: [std::sync::atomic::AtomicU64; 9] = [const { std::sync::atomic::AtomicU64::new(0) }; 9];
+pub const PREP_ANALYSES: usize = 0;
+pub const PREP_TRANSLATIONS: usize = 2;
+pub const PREP_UTILITY: usize = 4;
+pub const PREP_COMPUTE: usize = 5;
+pub const PREP_GRAPHICS: usize = 6;
+pub const PREP_DUMP: usize = 7;
+pub const PREP_LOCK_WAIT: usize = 8;
+
+fn perf_t0() -> Option<std::time::Instant> {
+    super::render::perf_on().then(std::time::Instant::now)
+}
+
+/// Counts one `PREP_STATS` event `i` and adds its time at `i + 1`.
+fn prep_stat(i: usize, t0: Option<std::time::Instant>) {
+    if let Some(t) = t0 {
+        PREP_STATS[i].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        PREP_STATS[i + 1].fetch_add(t.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// `shader_dump::dump`, timed (`PREP_STATS`).
+fn dump_timed(stage: &str, addr: u64, user: &[u32]) {
+    let t = perf_t0();
+    super::shader_dump::dump(stage, addr, user);
+    if let Some(t) = t {
+        PREP_STATS[PREP_DUMP].fetch_add(t.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 /// SOTC_SALT_ADDRS=<hex,...> (debug): the salt only for shaders at those
 /// addresses (the rest stays cached: their cold compiles measured alone).
 /// SOTC_SALT_MIN_INSTS=<n> (debug): the salt only for programs of at least
@@ -1204,7 +1266,8 @@ pub fn prepare_tess(sr: &StageRegs, mut tess: TessSpec) -> Result<Prepared, Stri
             }
             // (Each address into the run's shader dump: a translation cached
             // for the same code at another address would not write it.)
-            super::shader_dump::dump(stage_name, addr, &user);
+            dump_timed(stage_name, addr, &user);
+            let ta = perf_t0();
             let code = match &fetch {
                 Some((f, _, _)) => Arc::new(translate::inline_fetch(&main, f)),
                 None => main.clone(),
@@ -1247,6 +1310,7 @@ pub fn prepare_tess(sr: &StageRegs, mut tess: TessSpec) -> Result<Prepared, Stri
                 .collect();
             let a = Arc::new(Analyzed { code, plan, res_pcs: Arc::new(res_pcs), load_only: Arc::new(load_only), written_buffers: Arc::new(written_buffers), read_buffers: Arc::new(read_buffers), scatter, utility, extra_pos, res_block });
             ANALYZED.lock().get_or_insert_with(FastMap::default).insert(akey, a.clone());
+            prep_stat(PREP_ANALYSES, ta);
             a
         }
     };
@@ -1435,7 +1499,11 @@ pub fn prepare_tess(sr: &StageRegs, mut tess: TessSpec) -> Result<Prepared, Stri
     spec.debug_capture = if sr.stage == Stage::Vertex && debug_vs_pos(addr) { debug_vs_capture() } else { debug_capture(addr, base_key) };
     let key_hash = if spec.debug_capture.is_empty() { base_key } else { hash_spec(&spec) };
     let translated = {
+        let tl = perf_t0();
         let mut g = CACHE.lock();
+        if let Some(t) = tl {
+            PREP_STATS[PREP_LOCK_WAIT].fetch_add(t.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+        }
         let map = g.get_or_insert_with(FastMap::default);
         match map.get_mut(&(code_hash, key_hash)) {
             // (Packed -- the pipeline manifest's -- until a command uses it.)
@@ -1446,8 +1514,14 @@ pub fn prepare_tess(sr: &StageRegs, mut tess: TessSpec) -> Result<Prepared, Stri
                 t.clone()
             }
             None => {
-                super::shader_dump::dump(stage_name, addr, &user);
+                dump_timed(stage_name, addr, &user);
+                let tt = perf_t0();
                 let mut out = translate::translate(code, plan, &spec).map_err(|e| format!("{:?} shader {addr:#x}: {e}", sr.stage))?;
+                prep_stat(PREP_TRANSLATIONS, tt);
+                if tt.is_some() {
+                    let kind = if analyzed.utility.is_some() { PREP_UTILITY } else if sr.stage == Stage::Compute { PREP_COMPUTE } else { PREP_GRAPHICS };
+                    PREP_STATS[kind].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
                 // (Its inputs, for the pipeline manifest.)
                 if super::manifest::on() {
                     if let Some(main_words) = program_words(addr) {
@@ -1474,7 +1548,7 @@ pub fn prepare_tess(sr: &StageRegs, mut tess: TessSpec) -> Result<Prepared, Stri
                     crate::warn!("{:?} shader {addr:#x}: {w}", sr.stage);
                 }
                 CONTROL_FLOW[out.control_flow as usize].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                if super::shader_dump::DIR.get().is_some() {
+                if super::shader_dump::programs_on() {
                     let bytes: Vec<u8> = out.spirv.iter().flat_map(|w| w.to_le_bytes()).collect();
                     super::shader_dump::write_file(format!("{stage_name}_{addr:x}_{key_hash:016x}.spv"), bytes);
                     // Pixel shaders: how each attribute is delivered
@@ -1505,6 +1579,10 @@ pub fn prepare_tess(sr: &StageRegs, mut tess: TessSpec) -> Result<Prepared, Stri
                 let spirv = Spirv::Plain(Arc::new(std::mem::take(&mut out.spirv)));
                 let t = Translated { out: Arc::new(out), spirv, key_hash, probe, page_marks: spec.page_marks };
                 map.insert((code_hash, key_hash), t.clone());
+                // (For later sessions; not with debug captures.)
+                if spec.debug_capture.is_empty() && !spec.debug_pos_store {
+                    super::tcache::note(code_hash, key_hash, spec.page_marks, &t.out, &t.spirv);
+                }
                 t
             }
         }

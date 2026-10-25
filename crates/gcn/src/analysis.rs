@@ -10,6 +10,7 @@
 use crate::{Enc, Inst};
 use crate::DetMap as HashMap;
 use std::collections::{BTreeSet, VecDeque};
+use std::sync::Arc;
 
 /// Source of a 64-bit pointer used by scalar loads.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -17,12 +18,12 @@ pub enum Ptr {
     /// User-data SGPR pair (lo index).
     User(u16),
     /// Pointer loaded from memory: dword pair at `offset` from another pointer.
-    Mem(Box<Ptr>, u32),
+    Mem(Arc<Ptr>, u32),
     /// Absolute address (e.g. from s_getpc_b64).
     Abs(u64),
     /// Pointer computed from two known dwords (low, high), e.g. a masked or
     /// offset table pointer.
-    Pair(Box<(Prov, Prov)>),
+    Pair(Arc<(Prov, Prov)>),
 }
 
 /// Provenance of one SGPR dword.
@@ -38,13 +39,13 @@ pub enum Prov {
     PtrHi(Ptr, u32),
     /// Scalar ALU result of two known dwords (descriptor words built in the
     /// shader, such as a table address with the stride or'ed in).
-    Op(SOp, Box<(Prov, Prov)>),
+    Op(SOp, Arc<(Prov, Prov)>),
     /// Low dword of a pointer whose low dword is `L` plus a run-time
     /// (wave-uniform) offset, computed with vector ALU ops and moved back to
     /// an SGPR with v_readfirstlane (e.g. a light record indexed from LDS).
-    DynLo(Box<Prov>),
+    DynLo(Arc<Prov>),
     /// High dword of that pointer: (`L`, high dword `H` plus the carry).
-    DynHi(Box<(Prov, Prov)>),
+    DynHi(Arc<(Prov, Prov)>),
 }
 
 /// Scalar ALU operations tracked by `Prov::Op` (evaluated by `SOp::apply`).
@@ -169,7 +170,7 @@ fn op(o: SOp, a: Prov, b: Prov) -> Prov {
         (SOp::And, Const(u32::MAX), _) => b,
         (SOp::And | SOp::Mul | SOp::Carry, _, Const(0)) | (SOp::And | SOp::Mul | SOp::Carry, Const(0), _) | (SOp::Borrow, _, Const(0)) => Const(0),
         _ if a.nodes() + b.nodes() >= MAX_NODES => Unknown,
-        _ => Prov::Op(o, Box::new((a, b))),
+        _ => Prov::Op(o, Arc::new((a, b))),
     }
 }
 
@@ -335,11 +336,11 @@ impl State {
     fn ptr(&self, r: u16) -> Option<(Ptr, u32)> {
         match (self.get(r), self.get(r + 1)) {
             (Prov::User(a), Prov::User(b)) if b == a + 1 => Some((Ptr::User(a), 0)),
-            (Prov::Mem(p, o), Prov::Mem(q, o2)) if p == q && o2 == o + 4 => Some((Ptr::Mem(Box::new(p), o), 0)),
+            (Prov::Mem(p, o), Prov::Mem(q, o2)) if p == q && o2 == o + 4 => Some((Ptr::Mem(Arc::new(p), o), 0)),
             (Prov::PtrLo(p, b), Prov::PtrHi(q, b2)) if p == q && b == b2 => Some((p, b)),
             (Prov::Unknown, _) | (_, Prov::Unknown) => None,
             (lo, hi) if lo.dynamic() || hi.dynamic() => None,
-            (lo, hi) => Some((Ptr::Pair(Box::new((lo, hi))), 0)),
+            (lo, hi) => Some((Ptr::Pair(Arc::new((lo, hi))), 0)),
         }
     }
 }
@@ -509,7 +510,7 @@ fn analyze_with(code: &[Inst], user_sgprs: u16, code_base: u64, gpu: &BTreeSet<u
     // Final pass over reachable blocks with their converged entry states.
     let mut plan = Plan::default();
     for b in 0..starts.len() {
-        let Some(mut st) = entry[b].clone() else { continue };
+        let Some(mut st) = entry[b].take() else { continue };
         for ins in &code[starts[b]..end(b)] {
             step(&mut st, ins, code_base, gpu, &mut plan);
         }
@@ -543,7 +544,7 @@ fn vector_ptr_add(st: &mut State, op: u16, vdst: u16, a: Prov, b: Prov, carry_in
                 _ => None,
             };
             if let Some(l) = lo {
-                st.vset(vdst, Prov::DynLo(Box::new(l.clone())));
+                st.vset(vdst, Prov::DynLo(Arc::new(l.clone())));
                 st.vcc_lo_of = Some(l);
             }
         }
@@ -556,7 +557,7 @@ fn vector_ptr_add(st: &mut State, op: u16, vdst: u16, a: Prov, b: Prov, carry_in
                 _ => None,
             };
             if let Some(h) = hi {
-                st.vset(vdst, Prov::DynHi(Box::new((l, h))));
+                st.vset(vdst, Prov::DynHi(Arc::new((l, h))));
             }
         }
         _ => {}
@@ -829,7 +830,7 @@ fn step(st: &mut State, ins: &Inst, code_base: u64, gpu: &BTreeSet<u32>, plan: &
                             let dwords = vec![(*l).clone(), lh.1.clone(), Prov::Const(WINDOW_BYTES), Prov::Const(WINDOW_DWORD3)];
                             let r = plan.resource(Resource { kind: ResKind::Buffer, dwords, written: false, read: true, formatted: false });
                             plan.inst_res.insert(ins.pc, (r, None));
-                            let vi = plan.value(*l);
+                            let vi = plan.value(Arc::unwrap_or_clone(l));
                             plan.inst_dyn.insert(ins.pc, vi);
                             for k in 0..n {
                                 st.set(d + k as u16, Prov::Unknown);
@@ -1071,7 +1072,7 @@ mod tests {
         let m = |o| Prov::Mem(Ptr::User(0), o);
         assert_eq!(
             plan.resources[0].dwords,
-            vec![m(0), Prov::Op(SOp::Or, Box::new((m(4), Prov::Const(0x40_0000)))), Prov::Const(u32::MAX), Prov::Const(0x2000_C004)]
+            vec![m(0), Prov::Op(SOp::Or, Arc::new((m(4), Prov::Const(0x40_0000)))), Prov::Const(u32::MAX), Prov::Const(0x2000_C004)]
         );
     }
 
@@ -1089,7 +1090,7 @@ mod tests {
         let p = crate::decode_program(&code).unwrap();
         let plan = analyze(&p, 2, 0);
         assert!(plan.errors.is_empty(), "{:?}", plan.errors);
-        assert!(plan.loads.iter().any(|l| l.ptr == Ptr::Mem(Box::new(Ptr::User(0)), 0) && l.offset == 0x244 && l.dwords == 1), "{:?}", plan.loads);
+        assert!(plan.loads.iter().any(|l| l.ptr == Ptr::Mem(Arc::new(Ptr::User(0)), 0) && l.offset == 0x244 && l.dwords == 1), "{:?}", plan.loads);
     }
 
     /// A scalar load at a run-time offset reads through a buffer window.
