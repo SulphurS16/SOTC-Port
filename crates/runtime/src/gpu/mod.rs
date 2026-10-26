@@ -1528,6 +1528,18 @@ fn perf_log(prev: &mut Option<PerfSnap>) {
                 format!("{} of {}: same shader {} (one resource differs {}, none {}, also the same SGPR data {same_sgprs})", ["graphics", "compute"][c], n.iter().sum::<u64>(), n[1] + n[2] + n[3], n[2], n[3])
             })
             .collect();
+        // (`shader_stats`: the shaders whose dispatches repeat the bindings
+        // of the one before them most.)
+        if let Some(m) = render::DISPATCH_REPEAT_SHADERS.lock().take() {
+            let mut v: Vec<((usize, u64), [u64; 5])> = m.into_iter().collect();
+            v.sort_by(|a, b| (b.1[1] + b.1[2]).cmp(&(a.1[1] + a.1[2])));
+            let top: Vec<String> = v
+                .iter()
+                .take(12)
+                .map(|((c, a), e)| format!("{} {a:#x}: {} dispatches, all the same {}, one differs {}, of those with written buffers {}, {:.1} resources", ["gfx cs", "acb cs"][*c], e[0], e[1], e[2], e[3], e[4] as f64 / e[0].max(1) as f64))
+                .collect();
+            crate::info!("dispatches repeating the bindings before them, by shader: {}", top.join("; "));
+        }
         let refused: Vec<String> = render::CPU_COPY_REFUSED.iter().zip(render::CPU_COPY_REFUSED_NAMES).filter_map(|(a, n)| Some(a.swap(0, Ordering::Relaxed)).filter(|&v| v > 0).map(|v| format!("{n} {v}"))).collect();
         crate::info!("dispatch µs/dispatch by queue: {}; binding what the dispatch before them bound: {}; engine copies done in guest memory by the CPU {} (those of 1 KiB or more left to the GPU: {})", cs.join("; "), rep.join(", "), render::CPU_COPIES.swap(0, Ordering::Relaxed), if refused.is_empty() { "none".to_string() } else { refused.join(", ") });
         // (The slot waits by where the awaited batch was.)

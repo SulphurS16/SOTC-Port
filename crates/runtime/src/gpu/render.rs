@@ -1911,6 +1911,11 @@ pub static DISPATCH_REPEATS: [[std::sync::atomic::AtomicU64; 4]; 2] = [[const { 
 /// SOTC_PERF: of the dispatches binding the same resources as the one before
 /// them, those with its SGPR data too (by queue class).
 pub static DISPATCH_SAME_SGPRS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+/// `shader_stats`: dispatches by (queue class, shader): all, those binding
+/// the same resources as the dispatch before them (same shader and batch),
+/// those differing in one resource, those of either with written buffers,
+/// and the resources a dispatch binds (summed).
+pub static DISPATCH_REPEAT_SHADERS: parking_lot::Mutex<Option<HashMap<(usize, u64), [u64; 5]>>> = parking_lot::Mutex::new(None);
 /// SOTC_PERF: graphics-queue draws (not tessellated); of them those with the
 /// shaders and set layout of the draw before them in the same batch; of
 /// those, the same resources and written buffers; of those, the same SGPR
@@ -9514,6 +9519,13 @@ impl Renderer {
                 let t0 = std::time::Instant::now();
                 wait_overlapping(base, size);
                 self.prof[0] += t0.elapsed();
+                // (Long waits: what for - SOTC_PERF, the first 60.)
+                if perf_on() && t0.elapsed() > std::time::Duration::from_micros(300) {
+                    static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+                    if N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 60 {
+                        crate::info!("upload of {base:#x}+{size:#x} for shader {:#x} waited {:.2} ms for a batch in flight to land (its writes {}forwardable)", self.cx.cur_shader, t0.elapsed().as_secs_f64() * 1e3, if mirror_only { "in mirror windows, not " } else { "not " });
+                    }
+                }
                 if perf_on() {
                     let i = if mirror_only { 2 } else { 0 };
                     UPLOAD_WAITS[i].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -12663,6 +12675,15 @@ impl Renderer {
             DISPATCH_REPEATS[class][k].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             if k == 3 && self.cx.last_dispatch_sig.as_ref().is_some_and(|l| l.5 == cs.sgpr_data) {
                 DISPATCH_SAME_SGPRS[class].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            if shader_stats() {
+                let mut g = DISPATCH_REPEAT_SHADERS.lock();
+                let e = g.get_or_insert_with(HashMap::new).entry((class, cs.addr)).or_insert([0; 5]);
+                e[0] += 1;
+                e[1] += (k == 3) as u64;
+                e[2] += (k == 2) as u64;
+                e[3] += (k >= 2 && !cs.written_buffers.is_empty()) as u64;
+                e[4] += cs.resources.len() as u64;
             }
             self.cx.last_dispatch_sig = Some((cs.addr, cs.resources.clone(), cs.written_buffers.clone(), self.cx.batch, self.cx.work_seq, cs.sgpr_data.clone()));
         }

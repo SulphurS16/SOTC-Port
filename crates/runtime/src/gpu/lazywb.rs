@@ -212,12 +212,19 @@ fn protect_runs(st: &mut Stats, runs: &[(u64, u64)], prot: u32) -> bool {
     runs.iter().fold(true, |ok, &(a, b)| protect(st, a, b, prot) && ok)
 }
 
-/// Runs `f` with the state locked when no tracked range overlaps [lo, hi):
-/// the write protection of cold blocks (cpuwatch.rs) arms blocks under it,
-/// so its protection changes and ours never interleave. None when one does.
+/// Runs `f` with the state locked when no tracked range overlaps [lo, hi)
+/// that keeps pages inaccessible now (`tune arm_tracked` 1; 0: no tracked
+/// range at all): the write protection of cold blocks (cpuwatch.rs) arms
+/// blocks under it, so its protection changes and ours never interleave --
+/// a range protects its pages again only after disarming the blocks there
+/// (`after_write`), and our write-backs into a range disarm them first too.
+/// Most tracked ranges are accessible -- eager, many for good -- and kept
+/// ~95% of the blocks due for arming queried every epoch. None when one
+/// overlaps.
 pub fn without_ranges<R>(lo: u64, hi: u64, f: impl FnOnce() -> R) -> Option<R> {
     let g = STATE.lock();
-    if !overlapping(&g, lo, hi).is_empty() {
+    let any = crate::tune::get(crate::tune::ARM_TRACKED) == 0;
+    if overlapping(&g, lo, hi).iter().any(|k| any || g.entries[k].protected || g.entries[k].lazy.is_some()) {
         return None;
     }
     Some(f())
@@ -434,11 +441,23 @@ fn resolve(g: &mut State, lo: u64, touched: bool) {
             stats.readbacks += 1;
             stats.readback_bytes += runs.iter().map(|&(a, b)| b - a).sum::<u64>();
             stats.readback_ns += t0.elapsed().as_nanos() as u64;
+            slow_readback(lo, hi, t0, if touched { "the range, touched" } else { "the range" });
         }
         None => {
             if protected {
                 protect_runs(stats, &runs, PAGE_READWRITE);
             }
+        }
+    }
+}
+
+/// Readbacks over 300 us (they wait for all submitted GPU work): where and
+/// on which thread, the first 100.
+fn slow_readback(lo: u64, hi: u64, t0: std::time::Instant, what: &str) {
+    if t0.elapsed() > std::time::Duration::from_micros(300) {
+        static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        if N.fetch_add(1, Ordering::Relaxed) < 100 {
+            crate::info!("lazy write-back: readback of {lo:#x}-{hi:#x} ({what}) took {:.2} ms [{}]", t0.elapsed().as_secs_f64() * 1e3, crate::log::thread_name());
         }
     }
 }
@@ -474,6 +493,7 @@ fn carve(g: &mut State, lo: u64, addr: u64) {
             stats.readbacks += 1;
             stats.readback_bytes += b1 - b0;
             stats.readback_ns += t0.elapsed().as_nanos() as u64;
+            slow_readback(b0, b1, t0, "its block alone");
         }
         None => {
             protect(stats, b0, b1, PAGE_READWRITE);

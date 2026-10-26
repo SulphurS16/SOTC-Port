@@ -1270,7 +1270,12 @@ pub const LAZY_CARVE: usize = 198;
 /// texture the texture cache hashes.
 pub const LAZY_SOURCE: usize = 199;
 
-const TABLE: [(&str, &str, i64); 200] = [
+/// Cold blocks inside ranges the lazy write-back tracks may be armed while
+/// none of those ranges keeps pages inaccessible (`SOTC_ARM_TRACKED`, 1; 0:
+/// never inside a tracked range, as before; `lazywb::without_ranges`).
+pub const ARM_TRACKED: usize = 200;
+
+const TABLE: [(&str, &str, i64); 201] = [
     ("inbatch", "SOTC_INBATCH_WAITS", 1),
     ("batch_max", "SOTC_BATCH_MAX", 128),
     ("batch_idle", "SOTC_BATCH_IDLE", 64),
@@ -1471,6 +1476,7 @@ const TABLE: [(&str, &str, i64); 200] = [
     ("sub_trace", "SOTC_SUB_TRACE", 0),
     ("lazy_carve", "SOTC_LAZY_CARVE", 1),
     ("lazy_source", "SOTC_LAZY_SOURCE", 1),
+    ("arm_tracked", "SOTC_ARM_TRACKED", 1),
 ];
 const UNSET: i64 = i64::MIN;
 static VALUES: [AtomicI64; TABLE.len()] = [const { AtomicI64::new(UNSET) }; TABLE.len()];
