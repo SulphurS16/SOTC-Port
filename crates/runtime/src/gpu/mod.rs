@@ -1749,6 +1749,12 @@ fn perf_log(prev: &mut Option<PerfSnap>) {
             pr.join(", "),
             vram
         );
+        // (Uploads' lookups of lazily held data that found the lock held,
+        // `lazywb::source`.)
+        let sw: [u64; 2] = std::array::from_fn(|i| lazywb::SOURCE_WAITS[i].swap(0, Ordering::Relaxed));
+        if sw[0] > 0 {
+            crate::info!("lazy source lookups that waited/s: {} ({:.2} ms; tune lazy_index {})", sw[0], sw[1] as f64 / 1e6, crate::tune::get(crate::tune::LAZY_INDEX));
+        }
         // (SOTC_PERF=2) Draws as in the previous frame.
         if render::perf_detail() {
             let s: [u64; 3] = std::array::from_fn(|i| render::DRAW_SIG_STATS[i].swap(0, Ordering::Relaxed));

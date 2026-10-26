@@ -130,6 +130,28 @@ static STATE: parking_lot::Mutex<State> = parking_lot::Mutex::new(State {
     skips: 0,
     stats: Stats { lazy_writebacks: 0, lazy_bytes: 0, faults: 0, io_touches: 0, readbacks: 0, readback_bytes: 0, readback_ns: 0, submit_waits: 0, protects: 0, carves: 0, hot_bytes: 0 },
 });
+/// What `source` needs of the ranges whose newest data a mirror window
+/// holds (lazy and protected): start -> its end, the window buffer and the
+/// start's offset there, its hot blocks. Kept beside `STATE` and changed
+/// with it (`STATE` held, this lock taken inside it), so uploads look it up
+/// without waiting for `STATE`, which a readback holds while it waits for
+/// the GPU: ~1.5% of the graphics thread waited there in Quadratus's fight
+/// (run 20261026-163101). A range leaves it before its readback starts:
+/// an upload of it meanwhile reads guest memory, faults and waits for the
+/// readback, as before (`tune lazy_index` 0: `source` takes `STATE`).
+struct Src {
+    end: u64,
+    buf: vk::Buffer,
+    off: u64,
+    hot: smallvec::SmallVec<[u64; HOT_MAX]>,
+}
+
+static SOURCES: parking_lot::Mutex<BTreeMap<u64, Src>> = parking_lot::Mutex::new(BTreeMap::new());
+
+/// `source` calls that found their lock held, and the nanoseconds they
+/// waited for it (`STATE`, or `SOURCES` with `tune lazy_index`).
+pub static SOURCE_WAITS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
 /// Some range is tracked (its pages may be inaccessible).
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 /// Data a lazy range holds, served from mirror windows (`source`), count and
@@ -279,6 +301,7 @@ pub fn skip_writeback(lo: u64, hi: u64, buf: vk::Buffer, off: u64) -> Option<(u6
     super::render::wb_log("lazy write-back skipped", lo, hi - lo, *skips);
     e.lazy = Some((buf, off));
     e.skip = *skips;
+    SOURCES.lock().insert(lo, Src { end: hi, buf, off, hot: e.hot.clone() });
     let hot: smallvec::SmallVec<[(u64, u64); HOT_MAX]> = e.hot.iter().map(|&h| block_of(lo, hi, h)).collect();
     let hot_bytes: u64 = hot.iter().map(|&(a, b)| b - a).sum();
     stats.lazy_writebacks += 1;
@@ -402,6 +425,8 @@ fn resolve(g: &mut State, lo: u64, touched: bool) {
     let State { entries, stats, .. } = g;
     let Some(e) = entries.get_mut(&lo) else { return };
     let (hi, lazy) = (e.end, e.lazy.take());
+    // (No longer a source from now on: before the readback.)
+    SOURCES.lock().remove(&lo);
     // (Hot blocks are accessible and current: the rest only.)
     let runs = e.cold_runs(lo);
     let protected = std::mem::replace(&mut e.protected, false);
@@ -476,6 +501,10 @@ fn carve(g: &mut State, lo: u64, addr: u64) {
     let next = e.hot.last().is_some_and(|&h| block_of(lo, e.end, h).1 == b0);
     e.run = if next { e.run.saturating_add(1) } else { 0 };
     e.hot.push(b0);
+    // (The block no longer a source from now on: before its readback.)
+    if let Some(s) = SOURCES.lock().get_mut(&lo) {
+        s.hot.push(b0);
+    }
     stats.carves += 1;
     // (As `resolve`: uncovered before the pages turn accessible.)
     cover(b0, b1, false);
@@ -683,16 +712,41 @@ pub fn source(addr: u64, len: u64) -> Option<(vk::Buffer, u64)> {
     if !active() || len == 0 || crate::tune::get(crate::tune::LAZY_SOURCE) == 0 {
         return None;
     }
-    let g = STATE.lock();
+    // (A hot block of the range overlapping: guest memory has that part.)
+    let in_hot = |lo: u64, end: u64, hot: &[u64]| {
+        hot.iter().any(|&h| {
+            let (h0, h1) = block_of(lo, end, h);
+            h0 < addr + len && addr < h1
+        })
+    };
+    if crate::tune::get(crate::tune::LAZY_INDEX) != 0 {
+        let g = lock_timed(&SOURCES);
+        let (&lo, s) = g.range(..=addr).next_back()?;
+        if addr + len > s.end || in_hot(lo, s.end, &s.hot) {
+            return None;
+        }
+        return Some((s.buf, s.off + (addr - lo)));
+    }
+    let g = lock_timed(&STATE);
     let (&lo, e) = g.entries.range(..=addr).next_back()?;
     let (buf, off) = e.lazy?;
-    if addr + len > e.end || !e.protected || e.hot.iter().any(|&h| {
-        let (h0, h1) = block_of(lo, e.end, h);
-        h0 < addr + len && addr < h1
-    }) {
+    if addr + len > e.end || !e.protected || in_hot(lo, e.end, &e.hot) {
         return None;
     }
     Some((buf, off + (addr - lo)))
+}
+
+/// Locks `m` for `source`, counting the times it was held and the wait
+/// (`SOURCE_WAITS`).
+fn lock_timed<T>(m: &'static parking_lot::Mutex<T>) -> parking_lot::MutexGuard<'static, T> {
+    if let Some(g) = m.try_lock() {
+        return g;
+    }
+    let t0 = std::time::Instant::now();
+    let g = m.lock();
+    SOURCE_WAITS[0].fetch_add(1, Ordering::Relaxed);
+    SOURCE_WAITS[1].fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    g
 }
 
 /// The tracking state of the range an eager write-back of [addr, addr+size)
@@ -775,5 +829,25 @@ mod tests {
         // (Every block hot: nothing cold.)
         let e = entry(0x10_0002_0000, &[0x10_0001_0000, lo]);
         assert!(e.cold_runs(lo).is_empty());
+    }
+
+    /// `source` from the index: data wholly inside a lazy range, outside its
+    /// hot blocks, at the range's mirror offset.
+    #[test]
+    fn source_from_index() {
+        use ash::vk::Handle;
+        let lo = 0x7f_0000_0000;
+        let buf = vk::Buffer::from_raw(0x1234);
+        ACTIVE.store(true, Ordering::SeqCst);
+        SOURCES.lock().insert(lo, Src { end: lo + 0x4_0000, buf, off: 0x100_0000, hot: smallvec::smallvec![lo + 0x2_0000] });
+        assert_eq!(source(lo + 0x1000, 0x100), Some((buf, 0x100_1000)));
+        assert_eq!(source(lo + 0x3_0000, 0x1_0000), Some((buf, 0x103_0000)));
+        // (Past the end, inside or across the hot block, before the start.)
+        assert_eq!(source(lo + 0x3_f000, 0x2000), None);
+        assert_eq!(source(lo + 0x2_0100, 0x10), None);
+        assert_eq!(source(lo + 0x1_f000, 0x2000), None);
+        assert_eq!(source(lo - 0x1000, 0x10), None);
+        SOURCES.lock().remove(&lo);
+        assert_eq!(source(lo + 0x1000, 0x100), None);
     }
 }

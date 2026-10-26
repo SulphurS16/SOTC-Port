@@ -1285,7 +1285,13 @@ pub const ARM_TRACKED: usize = 200;
 /// graphics thread in the Shrine (run 20261026-150948).
 pub const CP_TSC: usize = 201;
 
-const TABLE: [(&str, &str, i64); 202] = [
+/// Uploads look up lazily held data (`lazywb::source`) in an index of their
+/// own instead of under the lazy write-back's lock, which a readback holds
+/// while it waits for the GPU (`SOTC_LAZY_INDEX`, 1; 0: under that lock, as
+/// before).
+pub const LAZY_INDEX: usize = 202;
+
+const TABLE: [(&str, &str, i64); 203] = [
     ("inbatch", "SOTC_INBATCH_WAITS", 1),
     ("batch_max", "SOTC_BATCH_MAX", 128),
     ("batch_idle", "SOTC_BATCH_IDLE", 64),
@@ -1488,6 +1494,7 @@ const TABLE: [(&str, &str, i64); 202] = [
     ("lazy_source", "SOTC_LAZY_SOURCE", 1),
     ("arm_tracked", "SOTC_ARM_TRACKED", 1),
     ("cp_tsc", "SOTC_CP_TSC", 1),
+    ("lazy_index", "SOTC_LAZY_INDEX", 1),
 ];
 const UNSET: i64 = i64::MIN;
 static VALUES: [AtomicI64; TABLE.len()] = [const { AtomicI64::new(UNSET) }; TABLE.len()];
