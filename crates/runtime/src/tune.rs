@@ -408,7 +408,10 @@ pub const WW_LOG: usize = 64;
 /// ns each) and its rounds re-queried what the previous one asked plus the
 /// gaps: in Valus's arena 5.8 million pages a second with rounds, 3.0 without;
 /// write-watch time 150 -> 98 ms a second, frame median 109-114 -> 108 ms
-/// (A/B in one run, 20261024-173143).
+/// (A/B in one run, 20261024-173143). Again with cold blocks inside lazily
+/// tracked ranges armed (`arm_tracked`; run 20261026-135053, the Shrine at
+/// ~2.88 GHz, 4 rounds of 45 s): 0 vs 16, frame median 91.3 vs 94.7 ms,
+/// pages 71.5K vs 540.8K and query time 4.25 vs 8.93 ms a flip.
 pub const WW_BULK: usize = 65;
 
 /// Microseconds the copy thread (`gpu::copier`) keeps polling for the next
