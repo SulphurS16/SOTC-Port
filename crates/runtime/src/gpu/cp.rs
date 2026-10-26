@@ -691,8 +691,51 @@ fn wd_trace() -> bool {
     *ON.get_or_init(|| std::env::var_os("SOTC_WD_TRACE").is_some())
 }
 
-fn note_sync(line: u32, t0: Instant) {
-    let us = t0.elapsed().as_micros() as u64;
+/// A start time for the CP's synchronization statistics (`note_sync`,
+/// `QUEUE_WAIT_REG_NS`): the time-stamp counter, read in a few cycles and
+/// converted when a statistic is taken -- `Instant::now` (the performance
+/// counter and its conversion) at these sites was ~2% of the graphics
+/// thread in the Shrine (run 20261026-150948). `tune cp_tsc` 0: `Instant`.
+#[derive(Clone, Copy)]
+enum Stamp {
+    Tsc(u64),
+    Qpc(Instant),
+}
+
+impl Stamp {
+    #[inline]
+    fn now() -> Stamp {
+        if crate::tune::get(crate::tune::CP_TSC) != 0 {
+            Stamp::Tsc(unsafe { core::arch::x86_64::_rdtsc() })
+        } else {
+            Stamp::Qpc(Instant::now())
+        }
+    }
+
+    /// Nanoseconds since `self` (0 before the clock is calibrated).
+    fn elapsed_ns(self) -> u64 {
+        match self {
+            Stamp::Tsc(t) => {
+                // (Nanoseconds per tick as f64 bits, from the calibrated rate.)
+                static NS_PER_TICK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                let mut k = f64::from_bits(NS_PER_TICK.load(std::sync::atomic::Ordering::Relaxed));
+                if k == 0.0 {
+                    let hz = crate::hle::kernel::time::tsc_hz_or(0);
+                    if hz == 0 {
+                        return 0;
+                    }
+                    k = 1e9 / hz as f64;
+                    NS_PER_TICK.store(k.to_bits(), std::sync::atomic::Ordering::Relaxed);
+                }
+                (unsafe { core::arch::x86_64::_rdtsc() }.wrapping_sub(t) as f64 * k) as u64
+            }
+            Stamp::Qpc(i) => i.elapsed().as_nanos() as u64,
+        }
+    }
+}
+
+fn note_sync(line: u32, t0: Stamp) {
+    let us = t0.elapsed_ns() / 1000;
     if us >= 10 {
         let mut g = SYNC_SITES.lock();
         let e = g.get_or_insert_with(HashMap::new).entry(line).or_default();
@@ -1773,7 +1816,7 @@ impl CommandProcessor {
     /// are queued here or still in flight.
     #[track_caller]
     fn order_access(&mut self, hooks: &mut dyn Hooks, addr: u64, len: u64) {
-        let t0 = Instant::now();
+        let t0 = Stamp::now();
         if self.pending_overlaps(addr, len) {
             self.commit(hooks);
         }
@@ -1786,7 +1829,7 @@ impl CommandProcessor {
     #[track_caller]
     fn order_write(&mut self, hooks: &mut dyn Hooks, addr: u64, len: u64) {
         self.order_access(hooks, addr, len);
-        let t0 = Instant::now();
+        let t0 = Stamp::now();
         hooks.sync_write(self, addr, len);
         note_sync(std::panic::Location::caller().line(), t0);
     }
@@ -1861,13 +1904,13 @@ impl CommandProcessor {
             }
         };
         // (Time not met at once: per queue, SOTC_PERF.)
-        struct Timed(usize, Instant);
+        struct Timed(usize, Stamp);
         impl Drop for Timed {
             fn drop(&mut self) {
-                super::render::QUEUE_WAIT_REG_NS[self.0 & 63].fetch_add(self.1.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+                super::render::QUEUE_WAIT_REG_NS[self.0 & 63].fetch_add(self.1.elapsed_ns(), std::sync::atomic::Ordering::Relaxed);
             }
         }
-        let _timed = (!test(unsafe { rd(addr) })).then(|| Timed(self.queue, Instant::now()));
+        let _timed = (!test(unsafe { rd(addr) })).then(|| Timed(self.queue, Stamp::now()));
         if !test(unsafe { rd(addr) }) {
             static VIRTUAL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
             let virtual_waits = *VIRTUAL.get_or_init(|| std::env::var("SOTC_VIRTUAL_WAITS").map(|v| v != "0").unwrap_or(true));
@@ -1910,7 +1953,7 @@ impl CommandProcessor {
                 self.label_log(format_args!("wait {addr:#x} func {func} ref {reference:#x}: virtual (submitted write)"));
                 return true;
             }
-            let t0 = Instant::now();
+            let t0 = Stamp::now();
             hooks.sync_range(self, addr, 4);
             note_sync(line!(), t0);
             // (Resumable queues: not met - tried again later, counted then.
