@@ -302,6 +302,8 @@ type TileMapKey = (u32, u32, u32, u8, u64, u32, u32);
 pub static VOLUME_STATS: [std::sync::atomic::AtomicU64; 7] = [const { std::sync::atomic::AtomicU64::new(0) }; 7];
 pub const VOLUME_STAT_NAMES: [&str; 7] = ["detiled", "range", "device ring", "map", "mirror", "submitted", "(after writes in edge pages only)"];
 pub static VOLUME_EDGE_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// 8-bit surfaces detiled on the GPU (`gpu_gather8`).
+pub static GATHER8_UPLOADS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 fn volume_stat(i: usize) {
     VOLUME_STATS[i].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -3186,6 +3188,10 @@ pub struct Renderer {
     gds: vk::Buffer,
     /// GPU (de)tiling kernels: (set layout, pipeline layout, detile, tile).
     remap: Option<(vk::DescriptorSetLayout, vk::PipelineLayout, vk::Pipeline, vk::Pipeline)>,
+    /// The 8-bit detile kernel (`kernels::gather8_cs`; the remap layouts),
+    /// and the step of each of its maps in `tile_maps`.
+    gather8_pipe: Option<vk::Pipeline>,
+    gather8_steps: FastMap<TileMapKey, u32>,
     /// Indirect-dispatch argument validation (`indirect_args`): pipeline,
     /// diagnostics buffer (host-visible: rejections, last rejected x, y, z;
     /// mapped address) and the rejection count last logged.
@@ -4880,6 +4886,8 @@ impl Renderer {
         skipped: 0,
         gds,
         remap: None,
+        gather8_pipe: None,
+        gather8_steps: FastMap::default(),
         indirect_pipe: None,
         depth_copy_pipe: None,
         dirty_pipe: None,
@@ -7837,7 +7845,12 @@ impl Renderer {
         if key.levels > 1 || block != 1 {
             return self.gpu_texture_levels(key, t, batch);
         }
-        if block != 1 || !Self::gpu_remap_eligible(bpp) || key.ty3d || format_class(key.format) * 8 != bpp || crate::tune::get(crate::tune::GPU_TEXTURES) == 0 {
+        // (8-bit surfaces of one slice and a width of whole dwords:
+        // `gpu_gather8`, `tune gather8` -- a 1920x1080 8-bit surface the
+        // title's shaders write each frame was hashed and uploaded on the
+        // graphics thread every frame, its 2.25 MiB written back for that.)
+        let byte8 = bpp == 8 && key.layers <= 1 && t.width % 4 == 0 && crate::tune::get(crate::tune::GATHER8) != 0 && Self::gpu_remap_eligible(32);
+        if block != 1 || !(Self::gpu_remap_eligible(bpp) || byte8) || key.ty3d || format_class(key.format) * 8 != bpp || crate::tune::get(crate::tune::GPU_TEXTURES) == 0 {
             if bpp >= 32 && block == 1 && t.width * t.height >= (1 << 20) {
                 self.report(format!("texture {:#x} {}x{} pitch {} bpp {bpp} {:?}: GPU detiling not applicable", t.base, t.width, t.height, t.pitch, key.format));
             }
@@ -7883,9 +7896,20 @@ impl Renderer {
             self.report(format!("texture {:#x} {}x{}: GPU detiling declined (device ring)", t.base, t.width, t.height));
             return Ok(false);
         };
-        if !self.gpu_remap(&key, false, lin_off)? {
-            self.report(format!("texture {:#x} {}x{}: GPU detiling declined (remap)", t.base, t.width, t.height));
+        let done = if byte8 { self.gpu_gather8(&key, lin_off)? } else { self.gpu_remap(&key, false, lin_off)? };
+        if !done {
+            self.report(format!("texture {:#x} {}x{}: GPU detiling declined ({})", t.base, t.width, t.height, if byte8 { "8-bit gather" } else { "remap" }));
             return Ok(false);
+        }
+        // (SOTC_GPU_TEX_VERIFY=<n>: compared with the CPU detile at the next
+        // flip, as GPU-made mip chains are.)
+        if byte8 {
+            static VERIFY: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+            static QUEUED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let verify = *VERIFY.get_or_init(|| std::env::var("SOTC_GPU_TEX_VERIFY").ok().and_then(|v| v.parse().ok()).unwrap_or(0));
+            if verify > 0 && QUEUED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < verify {
+                VERIFY_QUEUE.lock().push((key, *t, layers));
+            }
         }
         if ctx().ext_host.is_some() {
             self.zc_read(t.base, t.base + bytes);
@@ -13824,6 +13848,86 @@ impl Renderer {
         self.tile_maps.insert(mk, (buf, n));
         self.tile_map_bytes += bytes.len() as u64;
         Ok(Some((buf, n)))
+    }
+
+    /// Records the detiling of an 8-bit surface (one slice) into `lin_off` in
+    /// the device ring (`kernels::gather8_cs`, `tiling::gather8_map`; the
+    /// surface read as `gpu_remap` reads one: the VRAM mirror, where shader
+    /// stores already are). False: not possible on the GPU (the caller uses
+    /// the CPU path).
+    fn gpu_gather8(&mut self, key: &ImageKey, lin_off: u64) -> Result<bool, String> {
+        let Some(img) = img!(self).images.get(key) else { return Ok(false) };
+        let Some((bpp, mode, _ph, total)) = Self::image_guest_layout(key, img) else { return Ok(false) };
+        if bpp != 8 || key.layers > 1 || key.base % 4 != 0 {
+            return Ok(false);
+        }
+        let idx = img.tile_index.unwrap_or(0);
+        let pitch = tiling::padded(img.pitch.max(key.width), key.height, 8, mode).0;
+        // (Cached by layout as the remap maps are; the step in the key's
+        // last field: 0x100 + step.)
+        let mk = (key.width, key.height, 8, idx, total, pitch, 0x100);
+        let (map, n, step) = match self.tile_maps.get(&mk) {
+            Some(&(m, n)) => (m, n, *self.gather8_steps.get(&mk).unwrap_or(&4)),
+            None => {
+                let Some((v, step)) = tiling::gather8_map(key.width, key.height, pitch, mode) else { return Ok(false) };
+                // (Every offset inside the surface: the kernel reads dwords
+                // up to m + step + 1.)
+                if v.iter().any(|&m| m as u64 + step as u64 + 2 > total.next_multiple_of(4)) {
+                    return Ok(false);
+                }
+                let Some((m, n)) = self.upload_tile_map(mk, &v)? else { return Ok(false) };
+                self.gather8_steps.insert(mk, step);
+                (m, n, step)
+            }
+        };
+        let Some((src, soff)) = self.guest_surface_source(key.base, total)? else { return Ok(false) };
+        let (set_layout, layout, _, _) = self.remap_pipes()?;
+        let pipe = match self.gather8_pipe {
+            Some(p) => p,
+            None => {
+                let c = ctx();
+                let m = self.module(0x4741_5448_3800_0000, &gcn::translate::kernels::gather8_cs())?;
+                let stage = vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::COMPUTE).module(m).name(c"main");
+                let ci = vk::ComputePipelineCreateInfo::default().stage(stage).layout(layout).flags(vk::PipelineCreateFlags::DISPATCH_BASE);
+                let p = unsafe { c.device.create_compute_pipelines(vk::PipelineCache::null(), &[ci], None) }.map_err(|(_, e)| format!("gather8 pipeline: {e}"))?[0];
+                self.gather8_pipe = Some(p);
+                p
+            }
+        };
+        self.begin();
+        self.end_rendering();
+        full_barrier!(self);
+        let batch = self.cx.batch;
+        let set = self.alloc_set(set_layout)?;
+        if self.cx.batch != batch {
+            // (The descriptor pool ran out and the batch was submitted:
+            // `lin_off` belongs to the previous ring segment.)
+            return Ok(false);
+        }
+        let lin_bytes = n * 4;
+        let infos = [
+            vk::DescriptorBufferInfo { buffer: src, offset: soff, range: total.next_multiple_of(4) },
+            vk::DescriptorBufferInfo { buffer: map, offset: 0, range: n * 4 },
+            vk::DescriptorBufferInfo { buffer: self.cx.dring.buffer, offset: lin_off, range: lin_bytes },
+        ];
+        let writes: Vec<vk::WriteDescriptorSet> = (0..3)
+            .map(|i| vk::WriteDescriptorSet::default().dst_set(set).dst_binding(i as u32).descriptor_type(vk::DescriptorType::STORAGE_BUFFER).buffer_info(std::slice::from_ref(&infos[i])))
+            .collect();
+        let pc = [n as u32, step, 0, 0];
+        let pcb: Vec<u8> = pc.iter().flat_map(|v| v.to_le_bytes()).collect();
+        unsafe {
+            ctx().device.update_descriptor_sets(&writes, &[]);
+            REC.cmd_bind_pipeline(self.cx.cmd, vk::PipelineBindPoint::COMPUTE, pipe);
+            self.cx.bound_cs = vk::Pipeline::null();
+            REC.cmd_bind_descriptor_sets(self.cx.cmd, vk::PipelineBindPoint::COMPUTE, layout, 0, &[set], &[]);
+            REC.cmd_push_constants(self.cx.cmd, layout, vk::ShaderStageFlags::COMPUTE, 0, &pcb);
+        }
+        self.dispatch_1d((n as u32).div_ceil(64));
+        full_barrier!(self);
+        unordered!(self);
+        self.mark(|| "8-bit surface detiling (GPU)".into());
+        GATHER8_UPLOADS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Ok(true)
     }
 
     /// Records a (de)tiling pass between the render target's guest surface

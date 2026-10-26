@@ -242,6 +242,43 @@ pub fn linear_index_map(width: u32, height: u32, pitch: u32, bpp: u32, mode: Til
     map
 }
 
+/// For a slice of 8-bit elements: for each group of four horizontally
+/// adjacent elements (x a multiple of 4, linear order), the tiled byte
+/// offset m of its first element, and the `step` with which the group lies
+/// at m + {0, 1, step, step + 1} -- 2 where four adjacent elements are
+/// contiguous (linear surfaces, display micro tiles), 4 in thin and depth
+/// micro tiles, whose first micro-index bits are x0, y0, x1. The layout
+/// `kernels::gather8_cs` reads; checked for every element. None when the
+/// width is not a multiple of 4, an offset is odd or out of `u32`, or an
+/// element lies elsewhere.
+pub fn gather8_map(width: u32, height: u32, pitch: u32, mode: TileMode) -> Option<(Vec<u32>, u32)> {
+    if width % 4 != 0 || width == 0 || height == 0 {
+        return None;
+    }
+    let (w, h) = (width as usize, height as usize);
+    let mut off = vec![u64::MAX; w * h];
+    match mode.array {
+        ArrayMode::Linear => {
+            for y in 0..h {
+                for x in 0..w {
+                    off[y * w + x] = (y * pitch as usize + x) as u64;
+                }
+            }
+        }
+        ArrayMode::Tiled1D | ArrayMode::Tiled2D => for_each_tiled(width, height, pitch, 8, mode, |t, l| off[l] = t as u64),
+    }
+    let step = if off[2] == off[0] + 2 { 2 } else { 4 };
+    let mut map = Vec::with_capacity(w * h / 4);
+    for g in off.chunks_exact(4) {
+        let m = g[0];
+        if m % 2 != 0 || m + step + 1 > u32::MAX as u64 || g[1] != m + 1 || g[2] != m + step || g[3] != m + step + 1 {
+            return None;
+        }
+        map.push(m as u32);
+    }
+    Some((map, step as u32))
+}
+
 /// Detiles one slice of `width` x `height` elements of `bpp` bits from `src`
 /// (surface pitch/height in elements) into a tightly packed linear buffer.
 #[allow(clippy::too_many_arguments)]
@@ -492,6 +529,33 @@ mod tests {
                 }
             }
         }
+    }
+    /// `gather8_map` and the gather `kernels::gather8_cs` does (emulated):
+    /// each linear dword from the 16-bit halves at m and m + step of the
+    /// surface `tile_slice` made gives the linear data back, for the tile
+    /// modes 8-bit surfaces use (2D depth, 2D thin, 1D thin, linear); a
+    /// width that is not a multiple of 4 is declined.
+    #[test]
+    fn gather8_map_inverts_tiling() {
+        // (2D pitches cover whole macro tiles, 256 elements at 8 bits, as
+        // the title's surfaces do.)
+        for (idx, w, h, pitch) in [(0u8, 64u32, 40u32, 256u32), (0, 1920, 136, 2048), (14, 96, 24, 256), (13, 40, 16, 40), (8, 40, 5, 64)] {
+            let mode = tile_mode(idx);
+            let (_, ph) = padded(pitch, h, 8, mode);
+            let size = slice_bytes(pitch, ph, 8) as usize;
+            let lin: Vec<u8> = (0..(w * h) as usize).map(|i| (i.wrapping_mul(2654435761) >> 7) as u8).collect();
+            let mut tiled = vec![0u8; size.next_multiple_of(4) + 8];
+            tile_slice(&lin, &mut tiled, w, h, pitch, ph, 8, mode);
+            let (map, step) = gather8_map(w, h, pitch, mode).unwrap_or_else(|| panic!("mode {idx}: no map"));
+            assert_eq!(step, if mode.array == ArrayMode::Linear { 2 } else { 4 }, "mode {idx}");
+            let dw = |o: u32| u32::from_le_bytes(tiled[(o as usize & !3)..(o as usize & !3) + 4].try_into().unwrap());
+            let half = |o: u32| (dw(o) >> ((o & 2) * 8)) & 0xFFFF;
+            for (i, &m) in map.iter().enumerate() {
+                let v = half(m) | (half(m + step) << 16);
+                assert_eq!(v.to_le_bytes(), lin[i * 4..i * 4 + 4], "mode {idx} {w}x{h}: dword {i}");
+            }
+        }
+        assert!(gather8_map(30, 8, 32, tile_mode(0)).is_none());
     }
     #[test]
     fn thick_volume_detile_inverts_offsets() {

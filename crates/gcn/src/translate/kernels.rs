@@ -125,6 +125,109 @@ pub fn remap_cs(tile: bool) -> Vec<u32> {
     b.module().assemble()
 }
 
+/// Detiling of 8-bit surfaces, a linear dword (four horizontally adjacent
+/// elements) per invocation: its elements lie in the tiled surface at byte
+/// offset m + {0, 1, step, step + 1} (m even; `step` 2: contiguous, as in
+/// linear and display-micro surfaces; 4: thin and depth micro tiles), so the
+/// dword is the 16-bit half at m and the one at m + step. Without 8-bit
+/// storage access a byte-granular copy would need atomics; this reads
+/// dwords and writes one dword per invocation.
+///
+/// Bindings (set 0): 0 = tiled surface dwords, 1 = map (m of each linear
+/// dword), 2 = linear dwords. Push constants (4 x u32): linear dword count,
+/// step, linear base (dwords), unused. 64 invocations per workgroup.
+pub fn gather8_cs() -> Vec<u32> {
+    let mut b = Builder::new();
+    b.set_version(1, 3);
+    b.capability(spirv::Capability::Shader);
+    b.extension("SPV_KHR_storage_buffer_storage_class");
+    b.memory_model(spirv::AddressingModel::Logical, spirv::MemoryModel::GLSL450);
+    let void = b.type_void();
+    let boolt = b.type_bool();
+    let u32t = b.type_int(32, 0);
+    let v3u = b.type_vector(u32t, 3);
+    let rta = b.type_runtime_array(u32t);
+    b.decorate(rta, Decoration::ArrayStride, [Operand::LiteralBit32(4)]);
+    let st = b.type_struct([rta]);
+    b.decorate(st, Decoration::Block, []);
+    b.member_decorate(st, 0, Decoration::Offset, [Operand::LiteralBit32(0)]);
+    let p_st = b.type_pointer(None, StorageClass::StorageBuffer, st);
+    let p_sb_u = b.type_pointer(None, StorageClass::StorageBuffer, u32t);
+    let bufs: Vec<u32> = (0..3)
+        .map(|i| {
+            let v = global(&mut b, p_st, StorageClass::StorageBuffer);
+            b.decorate(v, Decoration::DescriptorSet, [Operand::LiteralBit32(0)]);
+            b.decorate(v, Decoration::Binding, [Operand::LiteralBit32(i)]);
+            v
+        })
+        .collect();
+    let (tiled, map, lin) = (bufs[0], bufs[1], bufs[2]);
+    let pcs = b.type_struct([u32t, u32t, u32t, u32t]);
+    b.decorate(pcs, Decoration::Block, []);
+    for m in 0..4 {
+        b.member_decorate(pcs, m, Decoration::Offset, [Operand::LiteralBit32(m * 4)]);
+    }
+    let p_pcs = b.type_pointer(None, StorageClass::PushConstant, pcs);
+    let p_pc_u = b.type_pointer(None, StorageClass::PushConstant, u32t);
+    let pc = global(&mut b, p_pcs, StorageClass::PushConstant);
+    let p_in_v3 = b.type_pointer(None, StorageClass::Input, v3u);
+    let gid = global(&mut b, p_in_v3, StorageClass::Input);
+    b.decorate(gid, Decoration::BuiltIn, [Operand::BuiltIn(BuiltIn::GlobalInvocationId)]);
+
+    let fn_ty = b.type_function(void, []);
+    let func = b.begin_function(void, None, spirv::FunctionControl::NONE, fn_ty).unwrap();
+    b.begin_block(None).unwrap();
+    let c0 = b.constant_bit32(u32t, 0);
+    let c2 = b.constant_bit32(u32t, 2);
+    let c3 = b.constant_bit32(u32t, 3);
+    let c16 = b.constant_bit32(u32t, 16);
+    let lo16 = b.constant_bit32(u32t, 0xFFFF);
+    let pc_field = |b: &mut Builder, m: u32| {
+        let idx = b.constant_bit32(u32t, m);
+        let p = b.access_chain(p_pc_u, None, pc, [idx]).unwrap();
+        b.load(u32t, None, p, None, []).unwrap()
+    };
+    let n = pc_field(&mut b, 0);
+    let step = pc_field(&mut b, 1);
+    let lin_base = pc_field(&mut b, 2);
+    let g = b.load(v3u, None, gid, None, []).unwrap();
+    let i = b.composite_extract(u32t, None, g, [0]).unwrap();
+    let in_range = b.u_less_than(boolt, None, i, n).unwrap();
+    let body = b.id();
+    let merge = b.id();
+    b.selection_merge(merge, spirv::SelectionControl::NONE).unwrap();
+    b.branch_conditional(in_range, body, merge, []).unwrap();
+    b.begin_block(Some(body)).unwrap();
+    let pm = b.access_chain(p_sb_u, None, map, [c0, i]).unwrap();
+    let m = b.load(u32t, None, pm, None, []).unwrap();
+    // The 16-bit half of the tiled surface at even byte offset `o`.
+    let half = |b: &mut Builder, o: u32| {
+        let w = b.shift_right_logical(u32t, None, o, c2).unwrap();
+        let pw = b.access_chain(p_sb_u, None, tiled, [c0, w]).unwrap();
+        let v = b.load(u32t, None, pw, None, []).unwrap();
+        // ((o & 2) * 8): 0 or 16.
+        let sel = b.bitwise_and(u32t, None, o, c2).unwrap();
+        let sh = b.shift_left_logical(u32t, None, sel, c3).unwrap();
+        let v = b.shift_right_logical(u32t, None, v, sh).unwrap();
+        b.bitwise_and(u32t, None, v, lo16).unwrap()
+    };
+    let a = half(&mut b, m);
+    let m2 = b.i_add(u32t, None, m, step).unwrap();
+    let hi = half(&mut b, m2);
+    let hi = b.shift_left_logical(u32t, None, hi, c16).unwrap();
+    let v = b.bitwise_or(u32t, None, a, hi).unwrap();
+    let li = b.i_add(u32t, None, i, lin_base).unwrap();
+    let pl = b.access_chain(p_sb_u, None, lin, [c0, li]).unwrap();
+    b.store(pl, v, None, []).unwrap();
+    b.branch(merge).unwrap();
+    b.begin_block(Some(merge)).unwrap();
+    b.ret().unwrap();
+    b.end_function().unwrap();
+    b.entry_point(ExecutionModel::GLCompute, func, "main", [gid]);
+    b.execution_mode(func, ExecutionMode::LocalSize, [64, 1, 1]);
+    b.module().assemble()
+}
+
 /// Copies the pages of a written range whose bit is set in its page bitmap
 /// (see `BindingKind::DirtyBits`) from the device to the host ring. With a
 /// word map (`Spec::page_marks` 3: a word per page, nonzero = written): the
@@ -814,6 +917,16 @@ mod tests {
         if let Ok(dir) = std::env::var("SOTC_DUMP_KERNELS") {
             let bytes: Vec<u8> = w.iter().flat_map(|x| x.to_le_bytes()).collect();
             std::fs::write(format!("{dir}/dirty_copy.spv"), bytes).unwrap();
+        }
+    }
+
+    #[test]
+    fn gather8_kernel_assembles() {
+        let w = super::gather8_cs();
+        check_module(&w, "gather8");
+        if let Ok(dir) = std::env::var("SOTC_DUMP_KERNELS") {
+            let bytes: Vec<u8> = w.iter().flat_map(|x| x.to_le_bytes()).collect();
+            std::fs::write(format!("{dir}/gather8.spv"), bytes).unwrap();
         }
     }
 
