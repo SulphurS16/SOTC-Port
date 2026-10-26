@@ -8526,6 +8526,29 @@ impl Renderer {
                 self.copyin_kept += 1;
             }
             let spans = subtract_ranges(&runs.iter().map(|&(a, b)| ((a as u64) << 12, ((b as u64) << 12).min(whi - wlo))).collect::<Vec<_>>(), &keep);
+            // (Pages a lazy write-back holds -- guest memory stale and
+            // inaccessible there: this window has their data already, or
+            // another live window has, copied from there on the GPU before
+            // the forwards; read from guest memory they would fault and
+            // bring the whole range back. `tune lazy_source`.)
+            let mut held: Vec<(vk::Buffer, vk::BufferCopy)> = Vec::new();
+            let spans: Vec<(u64, u64)> = spans
+                .into_iter()
+                .filter(|&(off, end)| match super::lazywb::source(wlo + off, end - off) {
+                    Some((b, s)) if b == vbuf && s == off => {
+                        super::lazywb::SOURCED[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        super::lazywb::SOURCED[3].fetch_add(end - off, std::sync::atomic::Ordering::Relaxed);
+                        false
+                    }
+                    Some((b, s)) if b != vbuf && mem!(self).vcache.as_ref().is_some_and(|vc| vc.windows.values().any(|w| w.buf == b)) => {
+                        held.push((b, vk::BufferCopy { src_offset: s, dst_offset: off, size: end - off }));
+                        super::lazywb::SOURCED[4].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        super::lazywb::SOURCED[5].fetch_add(end - off, std::sync::atomic::Ordering::Relaxed);
+                        false
+                    }
+                    _ => true,
+                })
+                .collect();
             let (src, regions) = if spans.is_empty() {
                 (vbuf, Vec::new())
             } else if ctx().ext_host.is_some() {
@@ -8590,17 +8613,23 @@ impl Renderer {
             // batch, rendering not interrupted).
             let fwd_batch = !fwd_copies.is_empty() && self.cx.writebacks.iter().any(|p| p.dev_buf != vbuf && abs.iter().any(|&(a, b)| p.base < b && a < p.base + p.size));
             let hoist = crate::tune::get(crate::tune::HOIST_COPYINS) != 0
-                && !regions.is_empty()
+                && (!regions.is_empty() || !held.is_empty())
                 && (fwd_copies.is_empty() || (crate::tune::get(crate::tune::HOIST_FWD) != 0 && !fwd_batch))
                 && !abs.iter().any(|&(a, b)| self.cx.batch_mirror_used.overlaps(a, b) || self.cx.zc_writes.iter().any(|&(x, y)| x < b && a < y));
             COPYIN_STATS[hoist as usize].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             self.begin();
             if hoist {
                 let pro = self.prologue_cmd();
-                unsafe { REC.cmd_copy_buffer(pro, src, vbuf, &regions) };
+                if !regions.is_empty() {
+                    unsafe { REC.cmd_copy_buffer(pro, src, vbuf, &regions) };
+                }
+                // (Pages other spans than the guest copy's.)
+                for (b, r) in &held {
+                    unsafe { REC.cmd_copy_buffer(pro, *b, vbuf, std::slice::from_ref(r)) };
+                }
                 // (The forwards land after the copy-in and the earlier
                 // forwards they overlap, as below.)
-                let mut since: Vec<(u64, u64)> = regions.iter().map(|r| (r.dst_offset, r.dst_offset + r.size)).collect();
+                let mut since: Vec<(u64, u64)> = regions.iter().chain(held.iter().map(|(_, r)| r)).map(|r| (r.dst_offset, r.dst_offset + r.size)).collect();
                 for (pbuf, over) in &fwd_copies {
                     if over.iter().any(|r| since.iter().any(|&(x, y)| r.dst_offset < y && x < r.dst_offset + r.size)) {
                         prologue_barrier(pro);
@@ -8620,7 +8649,10 @@ impl Renderer {
                 if !regions.is_empty() {
                     unsafe { REC.cmd_copy_buffer(self.cx.cmd, src, vbuf, &regions) };
                 }
-                let mut since: Vec<(u64, u64)> = regions.iter().map(|r| (r.dst_offset, r.dst_offset + r.size)).collect();
+                for (b, r) in &held {
+                    unsafe { REC.cmd_copy_buffer(self.cx.cmd, *b, vbuf, std::slice::from_ref(r)) };
+                }
+                let mut since: Vec<(u64, u64)> = regions.iter().chain(held.iter().map(|(_, r)| r)).map(|r| (r.dst_offset, r.dst_offset + r.size)).collect();
                 for (pbuf, over) in &fwd_copies {
                     if over.iter().any(|r| since.iter().any(|&(x, y)| r.dst_offset < y && x < r.dst_offset + r.size)) {
                         full_barrier!(self);
@@ -9508,24 +9540,39 @@ impl Renderer {
         let Some(off) = self.cx.ring.alloc(size) else {
             return Err(format!("ring full: {size:#x}-byte copy of {base:#x} (segment {:#x})", self.cx.ring.segment_size()));
         };
+        // (Data a lazy write-back holds: its newest copy is in a live mirror
+        // window, guest memory stale and inaccessible. Copied from the window
+        // on the GPU, first of the forwards, instead of read on the CPU.)
+        let lazy_src = super::lazywb::source(base, size).filter(|&(b, _)| mem!(self).vcache.as_ref().is_some_and(|vc| vc.windows.values().any(|w| w.buf == b)));
         let t0 = perf_now();
         let tc = tsc();
-        self.ring_copy(off, base, size);
+        match lazy_src {
+            Some(_) => {
+                super::lazywb::SOURCED[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                super::lazywb::SOURCED[1].fetch_add(size, std::sync::atomic::Ordering::Relaxed);
+            }
+            None => self.ring_copy(off, base, size),
+        }
         let tc = bpart(12, tc);
         if let Some(t0) = t0 {
             self.prof[2] += t0.elapsed();
         }
-        let regions: Vec<(vk::Buffer, vk::BufferCopy)> = if inflight.is_empty() && !wb_maybe(&self.cx, base, size) {
+        let regions: Vec<(vk::Buffer, vk::BufferCopy)> = if lazy_src.is_none() && inflight.is_empty() && !wb_maybe(&self.cx, base, size) {
             Vec::new()
         } else {
-            inflight
-                .iter()
-                .copied()
-                .chain(self.cx.writebacks.iter().map(|p| (p.base, p.dev_buf, p.dev_off, p.size)))
-                .filter_map(|(pbase, buf, dev_off, psize)| {
-                    let (lo, hi) = (pbase.max(base), (pbase + psize).min(base + size));
-                    (lo < hi).then(|| (buf, vk::BufferCopy { src_offset: dev_off + (lo - pbase), dst_offset: off + (lo - base), size: hi - lo }))
-                })
+            let first = lazy_src.map(|(b, src)| (b, vk::BufferCopy { src_offset: src, dst_offset: off, size }));
+            first
+                .into_iter()
+                .chain(
+                    inflight
+                        .iter()
+                        .copied()
+                        .chain(self.cx.writebacks.iter().map(|p| (p.base, p.dev_buf, p.dev_off, p.size)))
+                        .filter_map(|(pbase, buf, dev_off, psize)| {
+                            let (lo, hi) = (pbase.max(base), (pbase + psize).min(base + size));
+                            (lo < hi).then(|| (buf, vk::BufferCopy { src_offset: dev_off + (lo - pbase), dst_offset: off + (lo - base), size: hi - lo }))
+                        }),
+                )
                 .collect()
         };
         bpart(13, tc);
@@ -9594,7 +9641,9 @@ impl Renderer {
     /// while its segment has room, so shaders read them from VRAM rather than
     /// over PCIe. Returns the ring buffer and offset.
     fn upload_guest_ro(&mut self, base: u64, size: u64) -> Result<(vk::Buffer, u64), String> {
-        if size <= BAR_UPLOAD_MAX && crate::tune::get(crate::tune::BAR_UPLOADS) != 0 && self.cx.bar.is_some() && !self.cx.writebacks.iter().any(|p| p.base < base + size && base < p.base + p.size) && !writeback_in_flight(base, size) {
+        // (The BAR ring is filled on the CPU: not for data a lazy write-back
+        // holds, which `upload_guest_ex` copies from its mirror window.)
+        if size <= BAR_UPLOAD_MAX && crate::tune::get(crate::tune::BAR_UPLOADS) != 0 && self.cx.bar.is_some() && !self.cx.writebacks.iter().any(|p| p.base < base + size && base < p.base + p.size) && !writeback_in_flight(base, size) && super::lazywb::source(base, size).is_none() {
             let r = self.cx.bar.as_mut().unwrap();
             match r.alloc(size) {
                 Some(off) => {

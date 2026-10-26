@@ -1207,7 +1207,10 @@ pub const WW_UNMAPPED: usize = 191;
 /// oldest (`SOTC_SLOTS`, 6; 2..16; render.rs `rotate_ctx`): a change takes
 /// effect at the next batch once every submitted one completed, with the
 /// rings divided into enough segments (the host ring at least that many
-/// plus `upload_xbatch`'s 4, the device ring at least that many).
+/// plus `upload_xbatch`'s 4, the device ring at least that many). 6 vs 12
+/// in the Shrine, 4 rounds of 60 s at ~2.87 GHz with lazy carving on (run
+/// 20261026-104953): frame median 88.2 vs 89.2 ms -- slot waits 6.6 vs 4.0
+/// ms a flip, but CP sync waits 0.8 vs 3.4.
 pub const SLOTS: usize = 192;
 
 /// Wave-mode first-lane reads of values every lane holds take each
@@ -1254,7 +1257,20 @@ pub const SUB_TRACE: usize = 197;
 /// no new carves (set at start for the old behaviour).
 pub const LAZY_CARVE: usize = 198;
 
-const TABLE: [(&str, &str, i64); 199] = [
+/// Uploads of guest data a lazy write-back holds -- its newest copy in a
+/// mirror window, guest memory stale and inaccessible -- are copied from the
+/// window on the GPU (`lazywb::source`), not read from guest memory, where
+/// the ring copier's or the BAR ring's read faults and brings the whole range
+/// back, eager after four such touches (`SOTC_LAZY_SOURCE`, 1); mirror
+/// copy-ins also leave out pages a lazy range holds in the window being
+/// filled, or copy them from the window holding them. The Shrine (runs
+/// 20261026-120835 on, -121852 off): 47,708 uploads (9 MiB) served so in a
+/// session, write-backs 11.0 vs 10.5 MB a frame -- the same ranges stayed
+/// eager: the descriptor table shader preparation reads all over and a
+/// texture the texture cache hashes.
+pub const LAZY_SOURCE: usize = 199;
+
+const TABLE: [(&str, &str, i64); 200] = [
     ("inbatch", "SOTC_INBATCH_WAITS", 1),
     ("batch_max", "SOTC_BATCH_MAX", 128),
     ("batch_idle", "SOTC_BATCH_IDLE", 64),
@@ -1454,6 +1470,7 @@ const TABLE: [(&str, &str, i64); 199] = [
     ("stale_diag", "SOTC_STALE_DIAG", 0),
     ("sub_trace", "SOTC_SUB_TRACE", 0),
     ("lazy_carve", "SOTC_LAZY_CARVE", 1),
+    ("lazy_source", "SOTC_LAZY_SOURCE", 1),
 ];
 const UNSET: i64 = i64::MIN;
 static VALUES: [AtomicI64; TABLE.len()] = [const { AtomicI64::new(UNSET) }; TABLE.len()];

@@ -63,6 +63,8 @@ struct Entry {
     /// written back eagerly - also when the rest of the range is skipped -
     /// so guest memory there is current once its batch completes.
     hot: smallvec::SmallVec<[u64; HOT_MAX]>,
+    /// Hot blocks freed in a row, each the block after the one before.
+    run: u8,
 }
 
 /// The block of entry [lo, end) holding `addr`: its 64 KiB-aligned block,
@@ -130,6 +132,11 @@ static STATE: parking_lot::Mutex<State> = parking_lot::Mutex::new(State {
 });
 /// Some range is tracked (its pages may be inaccessible).
 static ACTIVE: AtomicBool = AtomicBool::new(false);
+/// Data a lazy range holds, served from mirror windows (`source`), count and
+/// bytes of each: uploads copied from its window on the GPU; mirror
+/// copy-ins left out (the window being filled holds it); copy-ins copied
+/// from another window on the GPU.
+pub static SOURCED: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 /// Skips are numbered as they are decided; the newest whose batch has been
 /// submitted.
 static SUBMITTED: AtomicU64 = AtomicU64::new(0);
@@ -447,6 +454,8 @@ fn carve(g: &mut State, lo: u64, addr: u64) {
     let State { entries, stats, .. } = g;
     let Some(e) = entries.get_mut(&lo) else { return };
     let (b0, b1) = block_of(lo, e.end, addr);
+    let next = e.hot.last().is_some_and(|&h| block_of(lo, e.end, h).1 == b0);
+    e.run = if next { e.run.saturating_add(1) } else { 0 };
     e.hot.push(b0);
     stats.carves += 1;
     // (As `resolve`: uncovered before the pages turn accessible.)
@@ -525,7 +534,7 @@ pub fn after_write(addr: u64, size: u64, mirror: bool) {
     }
     ACTIVE.store(true, Ordering::SeqCst);
     let State { entries, stats, .. } = &mut *g;
-    let e = entries.entry(lo).or_insert(Entry { end: hi, quiet: 0, strikes: 0, lazy: None, skip: 0, protected: false, hot: smallvec::SmallVec::new() });
+    let e = entries.entry(lo).or_insert(Entry { end: hi, quiet: 0, strikes: 0, lazy: None, skip: 0, protected: false, hot: smallvec::SmallVec::new(), run: 0 });
     if e.strikes >= MAX_STRIKES {
         return;
     }
@@ -602,10 +611,15 @@ pub fn fault(addr: u64, exec: bool, who: impl FnOnce() -> String) -> bool {
                 g.stats.faults += 1;
                 // (One block of a larger range: that block alone, up to
                 // `HOT_MAX` of them; then the range as a whole. Scans -
-                // texture hashes, copies - start at the range's first page:
-                // the whole range at once. Shader preparation reads a
-                // descriptor table's blocks here and there.)
-                let scan = addr - lo < 0x1000;
+                // texture hashes, copies - start at the range's first page
+                // or go on block after block: the third in a row resolves
+                // the whole range. Shader preparation reads a descriptor
+                // table's blocks here and there, now and then two
+                // neighbours.)
+                let (b0, _) = block_of(lo, end, addr);
+                let e = &g.entries[&lo];
+                let next = e.hot.last().is_some_and(|&h| block_of(lo, end, h).1 == b0);
+                let scan = addr - lo < 0x1000 || (next && e.run >= 1);
                 // (Only for our own threads, which read a few words or
                 // write as the CP orders: a title thread's write into a hot
                 // block could be buried under the block's whole copy-out
@@ -639,6 +653,28 @@ pub fn fault(addr: u64, exec: bool, who: impl FnOnce() -> String) -> bool {
     n != 0 && mbi.State == MEM_COMMIT && mbi.Protect & PAGE_GUARD == 0 && mbi.Protect & (PAGE_READWRITE | PAGE_EXECUTE_READWRITE) != 0
 }
 
+/// Where the newest data of guest [addr, addr+len) is when a lazy range holds
+/// all of it -- guest memory stale and inaccessible there: the mirror buffer
+/// and offset (the batch that wrote it submitted already, ahead of anything
+/// recorded now). None: guest memory has it, or part of it. Our uploads copy
+/// such data on the GPU instead of reading guest memory, which would fault
+/// and bring the whole range back (`tune lazy_source`).
+pub fn source(addr: u64, len: u64) -> Option<(vk::Buffer, u64)> {
+    if !active() || len == 0 || crate::tune::get(crate::tune::LAZY_SOURCE) == 0 {
+        return None;
+    }
+    let g = STATE.lock();
+    let (&lo, e) = g.entries.range(..=addr).next_back()?;
+    let (buf, off) = e.lazy?;
+    if addr + len > e.end || !e.protected || e.hot.iter().any(|&h| {
+        let (h0, h1) = block_of(lo, e.end, h);
+        h0 < addr + len && addr < h1
+    }) {
+        return None;
+    }
+    Some((buf, off + (addr - lo)))
+}
+
 /// The tracking state of the range an eager write-back of [addr, addr+size)
 /// would make lazy (`tune sub_trace` lines).
 pub fn describe(addr: u64, size: u64) -> String {
@@ -668,7 +704,7 @@ pub fn report() {
     let lazy = g.entries.values().filter(|e| e.lazy.is_some()).count();
     let eager_for_good = g.entries.values().filter(|e| e.strikes >= MAX_STRIKES).count();
     crate::info!(
-        "lazy write-backs: {} skipped ({} MiB; hot blocks of them copied out {} MiB), {} faults ({} freed a block alone), {} file I/O touches, {} readbacks ({} MiB, {} ms), {} waits for submission, {} protection changes; {} ranges tracked, {} lazy now, {} eager for good",
+        "lazy write-backs: {} skipped ({} MiB; hot blocks of them copied out {} MiB), {} faults ({} freed a block alone), {} file I/O touches, {} readbacks ({} MiB, {} ms), {} waits for submission, {} protection changes; {} ranges tracked, {} lazy now, {} eager for good; from mirror windows instead of guest memory: uploads {} ({} MiB), copy-ins left out {} ({} MiB), copy-ins from another window {} ({} MiB)",
         s.lazy_writebacks,
         s.lazy_bytes >> 20,
         s.hot_bytes >> 20,
@@ -682,7 +718,13 @@ pub fn report() {
         s.protects,
         g.entries.len(),
         lazy,
-        eager_for_good
+        eager_for_good,
+        SOURCED[0].load(Ordering::Relaxed),
+        SOURCED[1].load(Ordering::Relaxed) >> 20,
+        SOURCED[2].load(Ordering::Relaxed),
+        SOURCED[3].load(Ordering::Relaxed) >> 20,
+        SOURCED[4].load(Ordering::Relaxed),
+        SOURCED[5].load(Ordering::Relaxed) >> 20
     );
 }
 
@@ -691,7 +733,7 @@ mod tests {
     use super::*;
 
     fn entry(end: u64, hot: &[u64]) -> Entry {
-        Entry { end, quiet: 0, strikes: 0, lazy: None, skip: 0, protected: true, hot: hot.iter().copied().collect() }
+        Entry { end, quiet: 0, strikes: 0, lazy: None, skip: 0, protected: true, hot: hot.iter().copied().collect(), run: 0 }
     }
 
     /// Blocks are 64 KiB-aligned and clipped to the range; the cold runs
