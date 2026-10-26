@@ -318,8 +318,12 @@ thread_local! {
     static READS: std::cell::RefCell<Vec<u64>> = const { std::cell::RefCell::new(Vec::new()) };
     /// Mappings reads were validated against: (start, end) each, valid
     /// while MAP_GEN equals the second field; the third is the slot the next
-    /// lookup replaces (round robin).
-    static VMAS: std::cell::Cell<([(u64, u64); VMA_SLOTS], u64, usize)> = const { std::cell::Cell::new(([(0, 0); VMA_SLOTS], u64::MAX, 0)) };
+    /// lookup replaces (round robin), the fourth the slot that answered last.
+    /// (Looked at in place, the last answer first; the cost per call stayed
+    /// about the same: ~2% of the graphics thread went to these checks,
+    /// mostly `dry_valid`'s, which now skips them while the mappings are
+    /// unchanged -- runs 20261026-004357, -011609.)
+    static VMAS: std::cell::RefCell<([(u64, u64); VMA_SLOTS], u64, usize, usize)> = const { std::cell::RefCell::new(([(0, 0); VMA_SLOTS], u64::MAX, 0, 0)) };
     /// Start of the mapping the last successful `mapped` check found.
     static LAST_VMA_LO: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
@@ -336,6 +340,8 @@ thread_local! {
     /// it logs them.
     static DRY_WORDS: std::cell::RefCell<Vec<u32>> = const { std::cell::RefCell::new(Vec::new()) };
     static DRY_WORDS_ON: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// `mem::MAP_GEN` when this preparation began (`DryLog::map_gen`).
+    static DRY_GEN: std::cell::Cell<u64> = const { std::cell::Cell::new(u64::MAX) };
 }
 
 /// The dry-run CP's memory writes (dword-aligned ones; others are never read
@@ -448,6 +454,7 @@ pub fn dry_begin() {
     DRY_LOG.with(|l| l.borrow_mut().clear());
     DRY_WORDS.with(|w| w.borrow_mut().clear());
     DRY_WORDS_ON.set(crate::tune::get(crate::tune::DRY_WORDS) != 0);
+    DRY_GEN.set(crate::mem::MAP_GEN.load(std::sync::atomic::Ordering::Acquire));
     DRY_ON.set(true);
 }
 
@@ -458,6 +465,13 @@ pub fn dry_begin() {
 pub struct DryLog {
     reads: Vec<(u64, u32, u64)>,
     words: Option<Vec<u32>>,
+    /// The mapping generation every read was checked under (`mapped`), or
+    /// u64::MAX when the mappings changed while it ran: while `mem::MAP_GEN`
+    /// still has it, the reads need no mapping check again (`dry_valid`;
+    /// those checks were ~3% of the graphics thread, run 20261026-011609;
+    /// without them the Shrine's frame median 345.6 vs 363.1 ms, faster in
+    /// four rounds of four, run -013326).
+    map_gen: u64,
 }
 
 impl DryLog {
@@ -503,7 +517,9 @@ pub fn dry_end() -> DryLog {
         DRY_WORDS.with(|w| v.extend_from_slice(&w.borrow()));
         v
     });
-    DryLog { reads, words }
+    let g = DRY_GEN.get();
+    let map_gen = if crate::mem::MAP_GEN.load(std::sync::atomic::Ordering::Acquire) == g { g } else { u64::MAX };
+    DryLog { reads, words, map_gen }
 }
 
 /// The dry-run CP wrote guest [addr, addr+4*len): later reads see it.
@@ -553,16 +569,19 @@ fn dry_seen(addr: u64, words: &mut [u32]) {
 
 /// Whether guest memory still holds what a dry preparation read.
 pub fn dry_valid(log: &DryLog) -> bool {
+    // (Mappings unchanged since the preparation checked its reads: still
+    // mapped; `tune dry_map_check` 1 checks every read anyway.)
+    let same_maps = log.map_gen != u64::MAX && crate::mem::MAP_GEN.load(std::sync::atomic::Ordering::Acquire) == log.map_gen && crate::tune::get(crate::tune::DRY_MAP_CHECK) == 0;
     if let Some(words) = &log.words {
         return log.reads.iter().all(|&(addr, n, off)| {
             let (n, off) = (n as usize, off as usize);
-            mapped(addr, addr + 4 * n as u64) && words.get(off..off + n).is_some_and(|w| unsafe { std::slice::from_raw_parts(addr as *const u32, n) } == w)
+            (same_maps || mapped(addr, addr + 4 * n as u64)) && words.get(off..off + n).is_some_and(|w| unsafe { std::slice::from_raw_parts(addr as *const u32, n) } == w)
         });
     }
     let mut buf = [0u32; 64];
     for &(addr, n, h) in &log.reads {
         let end = addr + 4 * n as u64;
-        if !mapped(addr, end) {
+        if !same_maps && !mapped(addr, end) {
             return false;
         }
         // (Chunks of 64 words: a multiple of 8, as `WordHash::add` needs.)
@@ -613,26 +632,41 @@ fn mapped(lo: u64, hi: u64) -> bool {
         return false;
     }
     let generation = crate::mem::MAP_GEN.load(std::sync::atomic::Ordering::Acquire);
-    let (mut slots, g, mut next) = VMAS.get();
-    if g == generation {
-        if let Some(&(s, _)) = slots.iter().find(|&&(s, e)| lo >= s && hi <= e) {
-            LAST_VMA_LO.set(s);
-            return true;
+    let found = VMAS.with_borrow_mut(|(slots, g, next, last)| {
+        if *g != generation {
+            *slots = [(0, 0); VMA_SLOTS];
+            (*g, *next, *last) = (generation, 0, 0);
+            return None;
         }
+        // (The slot that answered last first: consecutive reads mostly hit it.)
+        let (s, e) = slots[*last];
+        if lo >= s && hi <= e {
+            return Some(s);
+        }
+        let i = slots.iter().position(|&(s, e)| lo >= s && hi <= e)?;
+        *last = i;
+        Some(slots[i].0)
+    });
+    if let Some(s) = found {
+        LAST_VMA_LO.set(s);
+        return true;
     }
-    if g != generation {
-        (slots, next) = ([(0, 0); VMA_SLOTS], 0);
-    }
-    {
+    let (start, end) = {
         let st = crate::mem::map_read();
         let Some(v) = st.find(lo) else { return false };
         if v.kind == crate::mem::VmaKind::Reserved || hi > v.end() {
             return false;
         }
-        slots[next] = (v.start, v.end());
-        LAST_VMA_LO.set(v.start);
-    }
-    VMAS.set((slots, generation, (next + 1) % VMA_SLOTS));
+        (v.start, v.end())
+    };
+    LAST_VMA_LO.set(start);
+    VMAS.with_borrow_mut(|(slots, g, next, last)| {
+        if *g == generation {
+            slots[*next] = (start, end);
+            *last = *next;
+            *next = (*next + 1) % VMA_SLOTS;
+        }
+    });
     true
 }
 

@@ -4186,9 +4186,23 @@ thread_local! {
 /// SOTC_PERF: `BPARTS` of the compute queues' commands alone.
 pub static BPARTS_CS: [(std::sync::atomic::AtomicU64, std::sync::atomic::AtomicU64); BPART_COUNT] = [const { (std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0)) }; BPART_COUNT];
 
+#[inline]
 pub fn perf_on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("SOTC_PERF").is_some()) && crate::tune::get(crate::tune::PERF_HOT) != 0
+    // (One relaxed load on the hot paths, not a `OnceLock` per call: the
+    // calls were ~1.5% of the graphics thread, run 20261026-004357. 0: not
+    // looked at yet, 1: SOTC_PERF unset, 2: set.)
+    static ENV: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+    #[cold]
+    fn look(env: &std::sync::atomic::AtomicU8) -> u8 {
+        let v = if std::env::var_os("SOTC_PERF").is_some() { 2 } else { 1 };
+        env.store(v, std::sync::atomic::Ordering::Relaxed);
+        v
+    }
+    let e = match ENV.load(std::sync::atomic::Ordering::Relaxed) {
+        0 => look(&ENV),
+        v => v,
+    };
+    e == 2 && crate::tune::get(crate::tune::PERF_HOT) != 0
 }
 
 /// `SOTC_PERF=2`: draws whose stages (shader addresses) and resource
