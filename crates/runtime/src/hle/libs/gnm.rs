@@ -349,11 +349,7 @@ const DEFAULT_SHADER_350: &[(u32, u32, &[u32])] = &[
 ];
 
 fn write_regs(w: &mut Writer, list: &[(u32, u32, &[u32])]) -> bool {
-    list.iter().all(|&(op, reg, vals)| {
-        let mut p = vec![reg];
-        p.extend_from_slice(vals);
-        w.packet(op, &p)
-    })
+    list.iter().all(|&(op, reg, vals)| w.packet2(op, reg, vals))
 }
 
 /// SDK 3.50+ hardware default state (also injected before the first submission

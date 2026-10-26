@@ -126,26 +126,38 @@ impl<'a> Writer<'a> {
         self.pos += 1 + payload.len();
         true
     }
+    /// A packet whose payload is `first` then `rest`, written in place: the
+    /// title calls the builder functions per draw while it records its
+    /// frame, a heap allocation per packet showed in its job workers.
+    pub fn packet2(&mut self, opcode: u32, first: u32, rest: &[u32]) -> bool {
+        let n = 1 + rest.len();
+        if !self.fits(1 + n) {
+            return false;
+        }
+        self.buf[self.pos] = type3(opcode, n as u32);
+        self.buf[self.pos + 1] = first;
+        self.buf[self.pos + 2..self.pos + 1 + n].copy_from_slice(rest);
+        self.pos += 1 + n;
+        true
+    }
     pub fn set_sh(&mut self, reg: u32, vals: &[u32]) -> bool {
-        let mut p = vec![reg - SH_REG_BASE];
-        p.extend_from_slice(vals);
-        self.packet(op::SET_SH_REG, &p)
+        self.packet2(op::SET_SH_REG, reg - SH_REG_BASE, vals)
     }
     pub fn set_ctx(&mut self, reg: u32, vals: &[u32]) -> bool {
-        let mut p = vec![reg - CONTEXT_REG_BASE];
-        p.extend_from_slice(vals);
-        self.packet(op::SET_CONTEXT_REG, &p)
+        self.packet2(op::SET_CONTEXT_REG, reg - CONTEXT_REG_BASE, vals)
     }
     pub fn set_uconfig(&mut self, reg: u32, vals: &[u32]) -> bool {
-        let mut p = vec![reg - UCONFIG_REG_BASE];
-        p.extend_from_slice(vals);
-        self.packet(op::SET_UCONFIG_REG, &p)
+        self.packet2(op::SET_UCONFIG_REG, reg - UCONFIG_REG_BASE, vals)
     }
     /// NOP packet carrying a tag and a string (debug markers).
     pub fn marker(&mut self, tag: u32, text: &str) -> bool {
-        let mut p = vec![tag];
         let bytes = text.as_bytes();
         let words = (bytes.len() + 4) / 4;
+        if !self.fits(2 + words) {
+            return false;
+        }
+        self.buf[self.pos] = type3(op::NOP, 1 + words as u32);
+        self.buf[self.pos + 1] = tag;
         for i in 0..words {
             let mut w = [0u8; 4];
             for (j, b) in w.iter_mut().enumerate() {
@@ -153,9 +165,10 @@ impl<'a> Writer<'a> {
                     *b = c;
                 }
             }
-            p.push(u32::from_le_bytes(w));
+            self.buf[self.pos + 2 + i] = u32::from_le_bytes(w);
         }
-        self.packet(op::NOP, &p)
+        self.pos += 2 + words;
+        true
     }
     /// Pads the rest of the buffer with one NOP packet; returns dwords used (all).
     pub fn finish(mut self) -> u32 {
@@ -177,4 +190,31 @@ pub fn decode_string(words: &[u32]) -> String {
         }
     }
     String::from_utf8_lossy(&s).into_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The in-place register and marker packets match `packet` with the
+    /// payload assembled first (the form they replace).
+    #[test]
+    fn writer_packets_in_place() {
+        let mut a = [0u32; 32];
+        let mut b = [0u32; 32];
+        let mut w = unsafe { Writer::new(a.as_mut_ptr(), 32) };
+        assert!(w.set_sh(SH_REG_BASE + 0x8, &[1, 2]) && w.set_ctx(CONTEXT_REG_BASE + 0x1C3, &[3]) && w.set_uconfig(UCONFIG_REG_BASE + 0x200, &[]));
+        assert!(w.marker(0x4242_0001, "draw"));
+        let used = w.pos;
+        let mut v = unsafe { Writer::new(b.as_mut_ptr(), 32) };
+        assert!(v.packet(op::SET_SH_REG, &[0x8, 1, 2]) && v.packet(op::SET_CONTEXT_REG, &[0x1C3, 3]) && v.packet(op::SET_UCONFIG_REG, &[0x200]));
+        assert!(v.packet(op::NOP, &[0x4242_0001, u32::from_le_bytes(*b"draw"), 0]));
+        assert_eq!(used, v.pos);
+        assert_eq!(a[..used], b[..used]);
+        assert_eq!(decode_string(&a[used - 2..used]), "draw");
+        // (No room: nothing written, as before.)
+        let mut c = [0u32; 3];
+        let mut w = unsafe { Writer::new(c.as_mut_ptr(), 3) };
+        assert!(!w.set_sh(SH_REG_BASE, &[1, 2]) && w.pos == 0);
+    }
 }

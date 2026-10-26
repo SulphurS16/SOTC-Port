@@ -264,12 +264,21 @@ impl Stream {
         let data = self.captured.get(&addr).filter(|d| d.len() >= dwords as usize).cloned();
         let mut end = addr + dwords as u64 * 4;
         if self.guard.is_some() && data.is_none() {
-            // (A guarded stream: up to its mapping's end; not at all outside one.)
+            // (A guarded stream: up to the end of the mapped memory there,
+            // across adjacent mappings - command buffers span the title's
+            // separate mappings; not at all outside one.)
             let st = crate::mem::map_read();
-            match st.find(addr).filter(|v| v.kind != crate::mem::VmaKind::Reserved) {
-                Some(v) => end = end.min(v.end()),
-                None => return,
+            let mut lim = addr;
+            while lim < end {
+                match st.find(lim).filter(|v| v.kind != crate::mem::VmaKind::Reserved) {
+                    Some(v) => lim = v.end(),
+                    None => break,
+                }
             }
+            if lim == addr {
+                return;
+            }
+            end = end.min(lim);
         }
         self.frames.push(Frame { cur: addr, end, base: addr, data });
     }
