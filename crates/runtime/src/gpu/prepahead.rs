@@ -58,6 +58,10 @@ struct Job {
     ccb: Vec<(u64, u32)>,
     captured: Arc<Captured>,
     decoded: Option<Arc<Decoded>>,
+    /// Handed over when the title submitted it (`tune prep_early`): may be
+    /// run before the graphics CP begins it; otherwise the prepare thread
+    /// waits for that (`begin`).
+    early: bool,
 }
 
 /// A submission decoded for the graphics CP, in chunks as the prepare thread
@@ -147,8 +151,13 @@ const FIRST_CHUNK_WORDS: usize = 256;
 static JOBS: Mutex<VecDeque<Job>> = Mutex::new(VecDeque::new());
 static JOBS_CV: Condvar = Condvar::new();
 static RESULTS: Mutex<VecDeque<Entry>> = Mutex::new(VecDeque::new());
-/// The graphics CP's current submission (results of older ones are stale).
+/// The newest submission handed to the prepare thread.
 static SUB: AtomicU64 = AtomicU64::new(0);
+/// The submission the graphics CP executes (`begin`): results of older ones
+/// are stale, those of newer ones wait for theirs.
+static CUR: AtomicU64 = AtomicU64::new(0);
+/// Signalled when the graphics CP begins a submission (`CUR`).
+static BEGUN: (Mutex<()>, Condvar) = (Mutex::new(()), Condvar::new());
 static STARTED: std::sync::Once = std::sync::Once::new();
 /// Commands served from prepared results, and declined ones (no result,
 /// or it did not validate); CP writes into command memory; decoded
@@ -189,17 +198,28 @@ pub fn started() -> bool {
     STARTED.is_completed()
 }
 
-/// The graphics CP starts a submission: the prepare thread runs it too;
-/// `decoded`: and decodes it for the graphics CP (returned).
-pub fn submit(dcb: &[(u64, u32)], ccb: &[(u64, u32)], captured: Arc<Captured>, decoded: bool) -> Option<Arc<Decoded>> {
+/// The title submitted to the graphics queue: the prepare thread runs the
+/// submission too -- `early`: as soon as it can, else once the graphics CP
+/// begins it (`begin`) -- and with `decoded` decodes it for the graphics CP.
+/// Called in submission order (under the graphics queue's lock). Returns
+/// the submission's number for `begin` and the decoded stream.
+pub fn submit(dcb: &[(u64, u32)], ccb: &[(u64, u32)], captured: Arc<Captured>, decoded: bool, early: bool) -> (u64, Option<Arc<Decoded>>) {
     STARTED.call_once(|| {
         crate::thread::spawn_host("GPU-prep", 8 << 20, Box::new(run)).expect("prepare thread");
     });
     let sub = SUB.fetch_add(1, Ordering::AcqRel) + 1;
     let d = decoded.then(|| Arc::new(Decoded::new()));
-    JOBS.lock().push_back(Job { sub, dcb: dcb.to_vec(), ccb: ccb.to_vec(), captured, decoded: d.clone() });
+    JOBS.lock().push_back(Job { sub, dcb: dcb.to_vec(), ccb: ccb.to_vec(), captured, decoded: d.clone(), early });
     JOBS_CV.notify_one();
-    d
+    (sub, d)
+}
+
+/// The graphics CP begins submission `sub` (after starting its graphics
+/// epoch): its results are the ones taken from now on.
+pub fn begin(sub: u64) {
+    CUR.store(sub, Ordering::Release);
+    let _g = BEGUN.0.lock();
+    BEGUN.1.notify_all();
 }
 
 fn run() {
@@ -217,6 +237,14 @@ fn run() {
             // the others. Their register writes still apply, in order.)
             q.pop_front().unwrap()
         };
+        // (Not handed over early: as before, once the graphics CP has begun
+        // it - and started its graphics epoch.)
+        if !job.early {
+            let mut g = BEGUN.0.lock();
+            while CUR.load(Ordering::Acquire) < job.sub {
+                BEGUN.1.wait(&mut g);
+            }
+        }
         // (`tune prep_priority`: the graphics CP's priority, which waits for
         // this thread's decoding.)
         let want = crate::tune::get(crate::tune::PREP_PRIORITY) != 0;
@@ -224,7 +252,9 @@ fn run() {
             crate::thread::set_raised_priority(want);
             raised = Some(want);
         }
-        // CP writes of the previous submission are in guest memory by now.
+        // CP writes of the previous submission are in guest memory by now
+        // (for an early job maybe not yet: what it reads of them then fails
+        // its validation).
         shaders::dry_clear();
         // Shader code is checked for changes once per graphics epoch, which
         // the CP started for this submission before handing it over.
@@ -378,7 +408,7 @@ fn discard(entries: impl Iterator<Item = Entry>) {
 /// it in the current submission (results ahead of it are kept; older ones and
 /// those skipped over are dropped).
 fn take(key: u64, draw: bool) -> Option<Entry> {
-    let sub = SUB.load(Ordering::Acquire);
+    let sub = CUR.load(Ordering::Acquire);
     let mut q = RESULTS.lock();
     let stale = q.iter().take_while(|e| e.sub < sub).count();
     if stale > 0 {
@@ -391,6 +421,10 @@ fn take(key: u64, draw: bool) -> Option<Entry> {
     // the next result taken.
     let (mut found, mut scanned, mut direct) = (None, 0, 0);
     for (i, e) in q.iter().enumerate().take(512) {
+        // (A later submission's results: not for this command.)
+        if e.sub > sub {
+            break;
+        }
         scanned = i + 1;
         if e.key == key && matches!(e.prep, Prep::Draw(_)) == draw {
             found = Some(i);
@@ -406,15 +440,17 @@ fn take(key: u64, draw: bool) -> Option<Entry> {
     // (SOTC_PERF: no result yet - the prepare thread behind -, or none
     // matching among the next ones.)
     let Some(i) = found else {
-        STATS[if q.is_empty() { 3 } else { 4 }].fetch_add(1, Ordering::Relaxed);
+        // (This submission's results only.)
+        let none_yet = q.front().is_none_or(|e| e.sub > sub);
+        STATS[if none_yet { 3 } else { 4 }].fetch_add(1, Ordering::Relaxed);
         // (Diagnostics: why a direct draw found none, see `STATS`.)
         if draw && !super::cp::indirect_draw() && crate::gpu::render::perf_on() {
-            if q.is_empty() {
+            if none_yet {
                 STATS[18].fetch_add(1, Ordering::Relaxed);
-            } else if q.iter().skip(scanned).any(|e| e.key == key && matches!(e.prep, Prep::Draw(_))) {
+            } else if q.iter().skip(scanned).take_while(|e| e.sub <= sub).any(|e| e.key == key && matches!(e.prep, Prep::Draw(_))) {
                 STATS[17].fetch_add(1, Ordering::Relaxed);
             } else {
-                match q.iter().find(|e| matches!(e.prep, Prep::Draw(_)) && !e.indirect) {
+                match q.iter().take_while(|e| e.sub <= sub).find(|e| matches!(e.prep, Prep::Draw(_)) && !e.indirect) {
                     Some(e) => NEXT_PARTS.with(|p| p.set(Some(e.parts))),
                     None => {
                         STATS[23].fetch_add(1, Ordering::Relaxed);

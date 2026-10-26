@@ -42,9 +42,12 @@ pub struct Submission {
     pub ccb: Vec<(u64, u32)>,
     pub flip: Option<FlipRequest>,
     /// Command words fetched at submission (see `cp::capture`).
-    pub captured: cp::Captured,
+    pub captured: std::sync::Arc<cp::Captured>,
     /// When the title submitted it (frame pacing attribution).
     pub submitted: std::time::Instant,
+    /// The prepare thread's job for it (`prepahead::submit`, given at
+    /// submission): its number and the decoded stream.
+    pub prep: Option<(u64, Option<std::sync::Arc<prepahead::Decoded>>)>,
 }
 
 fn pm4_check() -> bool {
@@ -602,7 +605,7 @@ pub fn submit(mut s: Submission) {
     if pm4_capture() || pm4_check() {
         let t0 = std::time::Instant::now();
         let roots: Vec<(u64, u32)> = s.dcb.iter().chain(s.ccb.iter()).copied().filter(|&(a, n)| a != 0 && n != 0).collect();
-        s.captured = cp::capture(&roots);
+        s.captured = std::sync::Arc::new(cp::capture(&roots));
         SUBMIT_DWORDS.fetch_add(s.captured.values().map(|w| w.len() as u64).sum(), Ordering::Relaxed);
         // (SOTC_PERF: the capture is between the title's submission and the CP.)
         CAPTURE_STATS[0].fetch_add(1, Ordering::Relaxed);
@@ -616,6 +619,15 @@ pub fn submit(mut s: Submission) {
     let t3 = std::time::Instant::now();
     SUBMIT_NS[0].fetch_add(t1.duration_since(t0).as_nanos() as u64, Ordering::Relaxed);
     SUBMIT_NS[2].fetch_add(t3.duration_since(t1).as_nanos() as u64, Ordering::Relaxed);
+    // (The prepare thread gets every submission here, in queue order - its
+    // register state follows the CP's - and starts it once the CP begins it.
+    // `tune prep_early` 1: at once, ahead of the CP; measured worse, its
+    // results mostly stale by then, see tune.rs.)
+    let decode = crate::tune::get(crate::tune::DECODED_CP) != 0;
+    if decode || crate::tune::get(crate::tune::PREP_AHEAD) != 0 || prepahead::started() {
+        let exec = if pm4_capture() { s.captured.clone() } else { std::sync::Arc::new(cp::Captured::new()) };
+        s.prep = Some(prepahead::submit(&s.dcb, &s.ccb, exec, decode, crate::tune::get(crate::tune::PREP_EARLY) != 0));
+    }
     g.push_back(s);
     q.cv.notify_one();
     let _wait = WaitNs(&SUBMIT_NS[3], std::time::Instant::now());
@@ -700,12 +712,17 @@ fn gfx_thread() {
         }
         let t_start = std::time::Instant::now();
         let has_flip = s.flip.is_some();
-        let captured = std::sync::Arc::new(std::mem::take(&mut s.captured));
+        let captured = std::mem::take(&mut s.captured);
         let exec_captured = if pm4_capture() { captured.clone() } else { std::sync::Arc::new(cp::Captured::new()) };
-        // (Once started, the prepare thread sees every submission: its
-        // register state follows the CP's even while results are not used.)
-        let decode = crate::tune::get(crate::tune::DECODED_CP) != 0;
-        let decoded = if decode || crate::tune::get(crate::tune::PREP_AHEAD) != 0 || prepahead::started() { prepahead::submit(&s.dcb, &s.ccb, exec_captured.clone(), decode) } else { None };
+        // (The prepare thread's job, given at submission: its results are
+        // taken from now on - the graphics epoch started above.)
+        let decoded = match s.prep.take() {
+            Some((sub, d)) => {
+                prepahead::begin(sub);
+                d
+            }
+            None => None,
+        };
         let mut de = Stream::chained(exec_captured.clone());
         let mut ce = Stream::chained(exec_captured.clone());
         for (i, &(addr, dw)) in s.dcb.iter().enumerate() {

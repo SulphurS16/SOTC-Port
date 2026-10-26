@@ -333,8 +333,12 @@ pub const PREP_AHEAD: usize = 54;
 
 /// The graphics CP runs each submission as decoded by the `GPU-prep` thread
 /// (register writes and packets in execution order) instead of parsing its
-/// PM4 itself (`SOTC_DECODED_CP`, 1; `gpu::prepahead::Decoded`). (SOTC_POOL_WATCH
-/// then counts no graphics indirect buffers.)
+/// PM4 itself (`SOTC_DECODED_CP`, 0 since 2026-10-26: in SotC the CP waited
+/// for the decoding ~10% of its time -- the prepare thread falls behind on
+/// heavy preparations --, more than parsing costs it: the Shrine 325.7 vs
+/// 338.5 ms frame median, Valus's arena 213.6 vs 227.5, run 20261026-031254;
+/// `gpu::prepahead::Decoded`). (SOTC_POOL_WATCH then counts no graphics
+/// indirect buffers.)
 pub const DECODED_CP: usize = 55;
 
 /// The `GPU-prep` thread runs at the graphics CP's raised priority
@@ -1217,7 +1221,16 @@ pub const UNIFORM_LANES: usize = 193;
 /// 0: those checks skipped; A/B only).
 pub const DRY_MAP_CHECK: usize = 194;
 
-const TABLE: [(&str, &str, i64); 195] = [
+/// The prepare thread may run a graphics submission as soon as the title
+/// submits it, ahead of the graphics CP (`SOTC_PREP_EARLY`, 0: once the CP
+/// begins it; read at submission, `prepahead::submit`). Measured worse: the
+/// title rewrites the data of queued submissions before the CP reaches
+/// them, so most early results failed validation (8,641 a second vs 130)
+/// and the CP prepared them itself -- the Shrine 370.7 vs 346.6 ms, run
+/// 20261026-031254.
+pub const PREP_EARLY: usize = 195;
+
+const TABLE: [(&str, &str, i64); 196] = [
     ("inbatch", "SOTC_INBATCH_WAITS", 1),
     ("batch_max", "SOTC_BATCH_MAX", 128),
     ("batch_idle", "SOTC_BATCH_IDLE", 64),
@@ -1273,7 +1286,7 @@ const TABLE: [(&str, &str, i64); 195] = [
     ("async_copies", "SOTC_ASYNC_COPIES", 1),
     ("vbind_parts", "SOTC_VBIND_PARTS", 1),
     ("prep_ahead", "SOTC_PREP_AHEAD", 1),
-    ("decoded_cp", "SOTC_DECODED_CP", 1),
+    ("decoded_cp", "SOTC_DECODED_CP", 0),
     ("prep_priority", "SOTC_PREP_PRIORITY", 0),
     ("ww_filter", "SOTC_WW_FILTER", 1),
     ("hoist_copyins", "SOTC_HOIST_COPYINS", 1),
@@ -1413,6 +1426,7 @@ const TABLE: [(&str, &str, i64); 195] = [
     ("slots", "SOTC_SLOTS", 6),
     ("uniform_lanes", "SOTC_UNIFORM_LANES", 1),
     ("dry_map_check", "SOTC_DRY_MAP_CHECK", 0),
+    ("prep_early", "SOTC_PREP_EARLY", 0),
 ];
 const UNSET: i64 = i64::MIN;
 static VALUES: [AtomicI64; TABLE.len()] = [const { AtomicI64::new(UNSET) }; TABLE.len()];
