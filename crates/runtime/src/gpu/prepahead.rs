@@ -169,8 +169,8 @@ static STARTED: std::sync::Once = std::sync::Once::new();
 /// without one: the result further on, the queue empty, the next draw
 /// result's `draw_parts` differing (VS user data, PS user data, other SH
 /// registers, context registers), no draw result queued; results dropped
-/// unused (SOTC_PERF).
-pub static STATS: [AtomicU64; 25] = [const { AtomicU64::new(0) }; 25];
+/// unused; submissions left out, the graphics CP past them (SOTC_PERF).
+pub static STATS: [AtomicU64; 26] = [const { AtomicU64::new(0) }; 26];
 
 thread_local! {
     /// The next direct draw's result's `draw_parts` when a direct draw
@@ -214,6 +214,12 @@ pub fn submit(dcb: &[(u64, u32)], ccb: &[(u64, u32)], captured: Arc<Captured>, d
     (sub, d)
 }
 
+/// Whether the graphics CP has not gone past submission `sub` yet (a dry
+/// run's stream guard, `cp::Stream::guard`).
+fn alive(sub: u64) -> bool {
+    CUR.load(Ordering::Acquire) <= sub
+}
+
 /// The graphics CP begins submission `sub` (after starting its graphics
 /// epoch): its results are the ones taken from now on.
 pub fn begin(sub: u64) {
@@ -245,6 +251,16 @@ fn run() {
                 BEGUN.1.wait(&mut g);
             }
         }
+        // (Without decoded output the graphics CP does not wait for this
+        // thread: a submission it is past already is left out - its results
+        // would be stale and the title may have freed its buffers. Its
+        // register writes are lost to the dry run; results that differ by
+        // them do not match `take` and go unused until the registers are
+        // set again.)
+        if job.decoded.is_none() && !alive(job.sub) {
+            STATS[25].fetch_add(1, Ordering::Relaxed);
+            continue;
+        }
         // (`tune prep_priority`: the graphics CP's priority, which waits for
         // this thread's decoding.)
         let want = crate::tune::get(crate::tune::PREP_PRIORITY) != 0;
@@ -262,6 +278,10 @@ fn run() {
         super::REQUIRED_EPOCH.with(|r| r.set(epoch));
         let mut de = Stream::chained(job.captured.clone());
         let mut ce = Stream::chained(job.captured.clone());
+        if job.decoded.is_none() {
+            de.guard(alive, job.sub);
+            ce.guard(alive, job.sub);
+        }
         for (i, &(addr, dw)) in job.dcb.iter().enumerate() {
             de.chain(addr, dw);
             if let Some(&(a, n)) = job.ccb.get(i) {

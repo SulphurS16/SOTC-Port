@@ -220,6 +220,9 @@ pub struct Stream {
     frames: Vec<Frame>,
     queue: std::collections::VecDeque<(u64, u32)>,
     captured: Arc<Captured>,
+    /// A dry run's stream (`guard`): whether its submission is still worth
+    /// reading (alive(tag)); its buffers stay within committed mappings.
+    guard: Option<(fn(u64) -> bool, u64)>,
 }
 
 impl Stream {
@@ -235,7 +238,14 @@ impl Stream {
     }
     /// Empty stream; top-level buffers are added with `chain`.
     pub fn chained(captured: Arc<Captured>) -> Stream {
-        Stream { frames: Vec::new(), queue: Default::default(), captured }
+        Stream { frames: Vec::new(), queue: Default::default(), captured, guard: None }
+    }
+    /// A dry run reads a submission the title may free once the graphics CP
+    /// is past it (`prepahead`, without decoded output: run 20261026-034727
+    /// faulted on such a read): the stream ends as soon as `alive(tag)` is
+    /// false, and buffers are read only within their committed mapping.
+    pub fn guard(&mut self, alive: fn(u64) -> bool, tag: u64) {
+        self.guard = Some((alive, tag));
     }
     pub fn empty() -> Stream {
         Stream::chained(Arc::new(Captured::new()))
@@ -252,7 +262,16 @@ impl Stream {
     }
     fn push(&mut self, addr: u64, dwords: u32) {
         let data = self.captured.get(&addr).filter(|d| d.len() >= dwords as usize).cloned();
-        self.frames.push(Frame { cur: addr, end: addr + dwords as u64 * 4, base: addr, data });
+        let mut end = addr + dwords as u64 * 4;
+        if self.guard.is_some() && data.is_none() {
+            // (A guarded stream: up to its mapping's end; not at all outside one.)
+            let st = crate::mem::map_read();
+            match st.find(addr).filter(|v| v.kind != crate::mem::VmaKind::Reserved) {
+                Some(v) => end = end.min(v.end()),
+                None => return,
+            }
+        }
+        self.frames.push(Frame { cur: addr, end, base: addr, data });
     }
     fn top(&self) -> (u64, u64) {
         let f = self.frames.last().unwrap();
@@ -813,6 +832,15 @@ impl CommandProcessor {
     pub(super) fn step(&mut self, s: &mut Stream, engine: Engine, hooks: &mut dyn Hooks) -> Step {
         if s.done() {
             return Step::Done;
+        }
+        // (A guarded dry run whose submission the graphics CP is past: its
+        // buffers may be freed by now.)
+        if let Some((alive, tag)) = s.guard {
+            if !alive(tag) {
+                s.frames.clear();
+                s.queue.clear();
+                return Step::Done;
+            }
         }
         // (`tune early_release`: another queue waits for our queued writes.)
         if COMMIT_REQ[self.queue & 63].load(std::sync::atomic::Ordering::Relaxed) && COMMIT_REQ[self.queue & 63].swap(false, std::sync::atomic::Ordering::Acquire) {
