@@ -151,12 +151,19 @@ pub struct WriteTracker {
     /// that had to hash.
     pub clean: u64,
     pub dirty: u64,
-    /// CPU epoch of each 64 KiB block's last write-watch query, per chunk.
+    /// CPU epoch of each 64 KiB block's last write-watch query, per chunk
+    /// (with `tune ww_clock`: the submission clock read before it).
     queried: FastMap<u64, [u64; CHUNK_BLOCKS]>,
     /// The current CPU epoch and the oldest one whose block queries still
     /// answer for the current command (the renderer's `required_epoch`).
     pub epoch: u64,
     pub required: u64,
+    /// The submission clock block queries must reach for the current
+    /// command (`super::NEED_CLOCK` when it was set up), and whether
+    /// `queried` holds clock stamps (`tune ww_clock`; the other kind is
+    /// dropped when it changes).
+    pub required_clock: u64,
+    clock_mode: bool,
     /// Validation queries answered from this epoch's block queries alone.
     pub cached: u64,
     /// Write protection of cold blocks (cpuwatch.rs).
@@ -187,7 +194,7 @@ pub static UNMAPPED_SKIPS: std::sync::atomic::AtomicU64 = std::sync::atomic::Ato
 
 impl WriteTracker {
     pub fn new() -> WriteTracker {
-        WriteTracker { seq: 1, chunks: FastMap::default(), buf: Vec::new(), pages: Vec::new(), clean: 0, dirty: 0, queried: FastMap::default(), epoch: 0, required: 0, cached: 0, watch: FastMap::default(), disarmed: Vec::new(), armed_skips: 0, lazy_ok: FastMap::default(), cover_events: Vec::new(), rounds: Default::default(), class: 0, mapped: FastMap::default(), skip_unmapped: true }
+        WriteTracker { seq: 1, chunks: FastMap::default(), buf: Vec::new(), pages: Vec::new(), clean: 0, dirty: 0, queried: FastMap::default(), epoch: 0, required: 0, required_clock: 0, clock_mode: false, cached: 0, watch: FastMap::default(), disarmed: Vec::new(), armed_skips: 0, lazy_ok: FastMap::default(), cover_events: Vec::new(), rounds: Default::default(), class: 0, mapped: FastMap::default(), skip_unmapped: true }
     }
 
     /// The blocks of chunk `c` that a committed guest mapping (not a bare
@@ -233,8 +240,10 @@ impl WriteTracker {
             return true;
         }
         let (first, last) = (addr >> BLOCK_SHIFT, (hi - 1) >> BLOCK_SHIFT);
+        let stamps = self.query_stamps();
         let gap = crate::tune::get(crate::tune::WW_BULK);
-        if gap > 0 {
+        // (Bulk rounds go by CPU epochs only.)
+        if gap > 0 && !self.clock_mode {
             self.bulk_round(gap as u64);
             let asked = &mut self.rounds[self.class.min(1)].asked;
             match asked.last_mut() {
@@ -245,7 +254,7 @@ impl WriteTracker {
                 _ => asked.push((first, last + 1)),
             }
         }
-        let runs = self.blocks_to_query(first, last);
+        let runs = self.blocks_to_query(first, last, stamps);
         if runs.is_empty() {
             self.cached += 1;
             return true;
@@ -261,7 +270,7 @@ impl WriteTracker {
             if let Some(t0) = t0 {
                 let left = crate::tune::get(crate::tune::WW_LOG);
                 let _ = crate::tune::set("ww_log", &(left - 1).max(0).to_string());
-                crate::info!("ww: e{} r{} {:#x} +{} KiB found {} in {} us (asked {:#x}+{:#x})", self.epoch, self.required, lo << BLOCK_SHIFT, (hi - lo) << (BLOCK_SHIFT - 10), self.pages.len() - before, t0.elapsed().as_micros(), addr, len);
+                crate::info!("ww: {}{} r{} {:#x} +{} KiB found {} in {} us (asked {:#x}+{:#x})", if self.clock_mode { "c" } else { "e" }, stamps.0, stamps.1, lo << BLOCK_SHIFT, (hi - lo) << (BLOCK_SHIFT - 10), self.pages.len() - before, t0.elapsed().as_micros(), addr, len);
             }
             if !ok {
                 // (Not expected inside the guest range.) The blocks not
@@ -542,15 +551,33 @@ impl WriteTracker {
         self.disarmed = d;
     }
 
-    /// Runs [first, end) of the blocks first..=last not queried in a current
-    /// epoch, marked as queried now.
-    fn blocks_to_query(&mut self, first: u64, last: u64) -> smallvec::SmallVec<[(u64, u64); 4]> {
+    /// The stamp for block queries made now and the oldest stamp that still
+    /// answers for the current command: CPU epochs, or with `tune ww_clock`
+    /// the submission clock - read before the fault events are taken and
+    /// the blocks queried (`blocks_to_query`): a write made before a tick it
+    /// covers has faulted (disarming its block or ending a lazy range's
+    /// cover) or is in the OS's records by then.
+    fn query_stamps(&mut self) -> (u64, u64) {
+        let clock = crate::tune::get(crate::tune::WW_CLOCK) != 0;
+        if clock != self.clock_mode {
+            self.queried.clear();
+            self.clock_mode = clock;
+        }
+        if clock {
+            (super::SUBMIT_CLOCK.load(std::sync::atomic::Ordering::SeqCst), self.required_clock.max(1))
+        } else {
+            (self.epoch, self.required.max(1))
+        }
+    }
+
+    /// Runs [first, end) of the blocks first..=last not queried at stamp
+    /// `required` or later (`query_stamps`), marked as queried at `epoch`.
+    fn blocks_to_query(&mut self, first: u64, last: u64, (epoch, required): (u64, u64)) -> smallvec::SmallVec<[(u64, u64); 4]> {
         let watching = cpuwatch::enabled();
         if watching {
             self.take_disarmed();
         }
         let lazy = self.take_cover_events();
-        let (epoch, required) = (self.epoch, self.required.max(1));
         // (`tune ww_pretend`, measurement only: refused blocks left out too.)
         let skip = if crate::tune::get(crate::tune::WW_PRETEND) != 0 { u64::MAX } else { 0 };
         let only_mapped = self.skip_unmapped && crate::tune::get(crate::tune::WW_UNMAPPED) != 0;
@@ -848,25 +875,34 @@ mod tests {
     fn blocks_queried_once_per_epoch() {
         let mut t = WriteTracker::new();
         t.skip_unmapped = false;
-        t.epoch = 5;
-        t.required = 5;
         let r = |v: &[(u64, u64)]| smallvec::SmallVec::<[(u64, u64); 4]>::from_slice(v);
-        assert_eq!(t.blocks_to_query(10, 12), r(&[(10, 13)]));
+        assert_eq!(t.blocks_to_query(10, 12, (5, 5)), r(&[(10, 13)]));
         // Only the blocks not queried yet, as runs.
-        assert_eq!(t.blocks_to_query(11, 14), r(&[(13, 15)]));
-        assert_eq!(t.blocks_to_query(9, 15), r(&[(9, 10), (15, 16)]));
-        assert_eq!(t.blocks_to_query(10, 15), r(&[]));
+        assert_eq!(t.blocks_to_query(11, 14, (5, 5)), r(&[(13, 15)]));
+        assert_eq!(t.blocks_to_query(9, 15, (5, 5)), r(&[(9, 10), (15, 16)]));
+        assert_eq!(t.blocks_to_query(10, 15, (5, 5)), r(&[]));
         // Across a chunk boundary (64 blocks per chunk).
-        assert_eq!(t.blocks_to_query(62, 66), r(&[(62, 67)]));
+        assert_eq!(t.blocks_to_query(62, 66, (5, 5)), r(&[(62, 67)]));
         // A new epoch: queried again. A compute-queue command whose required
         // epoch is older still accepts the epoch-6 queries.
-        t.epoch = 6;
-        t.required = 6;
-        assert_eq!(t.blocks_to_query(10, 11), r(&[(10, 12)]));
-        t.required = 5;
-        assert_eq!(t.blocks_to_query(9, 12), r(&[]));
-        t.required = 6;
-        assert_eq!(t.blocks_to_query(9, 12), r(&[(9, 10), (12, 13)]));
+        assert_eq!(t.blocks_to_query(10, 11, (6, 6)), r(&[(10, 12)]));
+        assert_eq!(t.blocks_to_query(9, 12, (6, 5)), r(&[]));
+        assert_eq!(t.blocks_to_query(9, 12, (6, 6)), r(&[(9, 10), (12, 13)]));
+    }
+
+    #[test]
+    fn blocks_queried_by_submission_clock() {
+        // The CP processes submission 3 while the title has submitted up to
+        // 7: what it queries (stamp 7) serves submissions 4-7 as well, and
+        // the first command of submission 8 queries again.
+        let mut t = WriteTracker::new();
+        t.skip_unmapped = false;
+        let r = |v: &[(u64, u64)]| smallvec::SmallVec::<[(u64, u64); 4]>::from_slice(v);
+        assert_eq!(t.blocks_to_query(20, 21, (7, 3)), r(&[(20, 22)]));
+        for required in 4..=7 {
+            assert_eq!(t.blocks_to_query(20, 21, (9, required)), r(&[]));
+        }
+        assert_eq!(t.blocks_to_query(20, 21, (9, 8)), r(&[(20, 22)]));
     }
 
     #[test]

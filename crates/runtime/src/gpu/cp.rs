@@ -196,6 +196,14 @@ impl EopAction {
                 crate::info!("FRAME completion label end-of-pipe write {:#x} performed (value {:#x})", self.addr, val);
             }
             if guest_ok(self.addr, n) {
+                // (Noted before the write: a wait that sees the value finds
+                // it ours, `wait_reg_mem`.)
+                if self.data_sel <= 2 {
+                    super::render::note_own_label(self.addr, val as u32);
+                    if n == 8 {
+                        super::render::note_own_label(self.addr + 4, (val >> 32) as u32);
+                    }
+                }
                 unsafe {
                     if n == 4 {
                         std::ptr::write_volatile(self.addr as *mut u32, val as u32);
@@ -413,6 +421,9 @@ pub trait Hooks {
     }
     /// Completes all outstanding GPU work and end-of-pipe actions (blocking).
     fn flush(&mut self, cp: &CommandProcessor);
+    /// A wait met by memory the title's CPU may have written (`tune
+    /// ww_clock`): what the commands behind it read is validated again.
+    fn cpu_released(&mut self, _cp: &CommandProcessor) {}
     /// Hands end-of-pipe actions over to be performed after all work recorded
     /// so far has completed (may return before that happens).
     fn commit(&mut self, cp: &CommandProcessor, actions: Vec<EopAction>);
@@ -1168,6 +1179,11 @@ impl CommandProcessor {
                         if guest_ok(addr, data.len() as u64 * 4) {
                             for (i, &v) in data.iter().enumerate() {
                                 let a = if one_addr { addr } else { addr + i as u64 * 4 };
+                                // (Label-sized writes, noted before: see
+                                // `wait_reg_mem`.)
+                                if data.len() <= 2 && !self.dry {
+                                    super::render::note_own_label(a, v);
+                                }
                                 unsafe { std::ptr::write_volatile(a as *mut u32, v) };
                             }
                             super::render::labels_changed();
@@ -1910,8 +1926,9 @@ impl CommandProcessor {
                 super::render::QUEUE_WAIT_REG_NS[self.0 & 63].fetch_add(self.1.elapsed_ns(), std::sync::atomic::Ordering::Relaxed);
             }
         }
-        let _timed = (!test(unsafe { rd(addr) })).then(|| Timed(self.queue, Stamp::now()));
-        if !test(unsafe { rd(addr) }) {
+        let first = test(unsafe { rd(addr) });
+        let _timed = (!first).then(|| Timed(self.queue, Stamp::now()));
+        if !first {
             static VIRTUAL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
             let virtual_waits = *VIRTUAL.get_or_init(|| std::env::var("SOTC_VIRTUAL_WAITS").map(|v| v != "0").unwrap_or(true));
             let inbatch = crate::tune::get(crate::tune::INBATCH_WAITS) != 0;
@@ -2065,6 +2082,21 @@ impl CommandProcessor {
             }
         }
         self.label_log(format_args!("wait {addr:#x} func {func} ref {reference:#x}: met after {} us", start.elapsed().as_micros()));
+        // (`tune ww_clock`: met by memory - our own queued and submitted
+        // label writes return above - holding a value our writes did not
+        // leave there: maybe the title's CPU release after data the
+        // commands behind the wait read, so they validate again: a new CPU
+        // epoch. A resumable queue's wait met at a later try comes here.)
+        if func != 0 && !self.dry && crate::tune::get(crate::tune::WW_CLOCK) != 0 {
+            let v = unsafe { rd(addr) };
+            if !super::render::own_label_holds(addr, v) {
+                static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+                if N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 8 {
+                    crate::info!("{}: wait {addr:#x} func {func} ref {reference:#x} mask {mask:#x} met by {v:#x}, not our write: new CPU epoch (first {})", self.name, if first { "test" } else { "after waiting" });
+                }
+                hooks.cpu_released(self);
+            }
+        }
         true
     }
 

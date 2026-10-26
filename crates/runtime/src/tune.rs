@@ -1296,7 +1296,18 @@ pub const LAZY_INDEX: usize = 202;
 /// 1; 0: hashed and uploaded on the CPU, as before).
 pub const GATHER8: usize = 203;
 
-const TABLE: [(&str, &str, i64); 204] = [
+/// The write tracker stamps its 64 KiB block queries with the title's
+/// submission clock (`gpu::SUBMIT_CLOCK`) instead of the CP's CPU
+/// epochs: a block queried for one submission serves the later ones the
+/// title had already submitted then; validations need queries from the
+/// newest tick whose epoch has begun (both queue classes: what textures and
+/// mirror windows stamped with the CPU epoch claim), and a wait met by a
+/// label value the title's CPU wrote begins a new epoch (`SOTC_WW_CLOCK`,
+/// 1; 0: CPU epochs per queue class, as before -- a check under the older
+/// class's epoch could stamp a window or texture with the newer one).
+pub const WW_CLOCK: usize = 204;
+
+const TABLE: [(&str, &str, i64); 205] = [
     ("inbatch", "SOTC_INBATCH_WAITS", 1),
     ("batch_max", "SOTC_BATCH_MAX", 128),
     ("batch_idle", "SOTC_BATCH_IDLE", 64),
@@ -1501,6 +1512,7 @@ const TABLE: [(&str, &str, i64); 204] = [
     ("cp_tsc", "SOTC_CP_TSC", 1),
     ("lazy_index", "SOTC_LAZY_INDEX", 1),
     ("gather8", "SOTC_GATHER8", 1),
+    ("ww_clock", "SOTC_WW_CLOCK", 1),
 ];
 const UNSET: i64 = i64::MIN;
 static VALUES: [AtomicI64; TABLE.len()] = [const { AtomicI64::new(UNSET) }; TABLE.len()];

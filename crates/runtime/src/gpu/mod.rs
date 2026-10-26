@@ -48,6 +48,8 @@ pub struct Submission {
     /// The prepare thread's job for it (`prepahead::submit`, given at
     /// submission): its number and the decoded stream.
     pub prep: Option<(u64, Option<std::sync::Arc<prepahead::Decoded>>)>,
+    /// The submission clock's tick at submission (`SUBMIT_CLOCK`).
+    pub clock: u64,
 }
 
 fn pm4_check() -> bool {
@@ -72,6 +74,8 @@ pub struct ComputeRing {
     pub read_ptr_addr: u64,
     pub read_dw: u32,
     pub pending_to: Option<u32>,
+    /// The submission clock's tick at the doorbell that set `pending_to`.
+    pub pending_clock: u64,
 }
 
 struct ComputeQueue {
@@ -120,17 +124,17 @@ enum Progress {
 /// (Done).
 fn advance(cq: &ComputeQueue, vq: usize, ex: &mut QueueExec, stop: &mut dyn FnMut() -> bool) -> Progress {
     if ex.run.is_none() {
-        let (base, size, from, to, rptr) = {
+        let (base, size, from, to, rptr, clock) = {
             let mut r = cq.ring.lock();
             let Some(p) = r.pending_to.take() else {
                 set_qphase(vq, phase::IDLE, 0);
                 return Progress::Idle;
             };
-            (r.base, r.size_dw, r.read_dw, p & (r.size_dw - 1), r.read_ptr_addr)
+            (r.base, r.size_dw, r.read_dw, p & (r.size_dw - 1), r.read_ptr_addr, r.pending_clock)
         };
         // The title may have written guest memory before ringing: textures
         // and cached buffers this queue's work reads are validated again.
-        render::with_queue(vq, |r| r.new_epoch(render::EpochKind::Compute));
+        render::with_queue(vq, |r| r.new_epoch(render::EpochKind::Compute, clock));
         let s = if from == to { Stream::empty() } else { Stream::new(base + from as u64 * 4, if to > from { to } else { size } - from) };
         ex.run = Some(RangeRun { base, size, from, to, rptr, pos: from, s });
     }
@@ -319,6 +323,34 @@ fn thread_cpu_100ns() -> u64 {
 pub static CPU_EPOCH: AtomicU64 = AtomicU64::new(0);
 pub static GFX_EPOCH: AtomicU64 = AtomicU64::new(0);
 pub static CS_EPOCH: AtomicU64 = AtomicU64::new(0);
+
+/// The submission clock (`tune ww_clock`): ticks when the title submits
+/// graphics work or rings a compute queue's doorbell (after the CPU writes
+/// that work reads), when the CP is about to access guest memory directly,
+/// and when a wait is met by memory the title may have written. The write
+/// tracker stamps each 64 KiB block query with the clock as read before it:
+/// a query stamped S saw every CPU write made before ticks up to S.
+/// Validations need the blocks they read queried at `NEED_CLOCK` or later:
+/// the newest tick of the submissions, doorbells and other events whose CPU
+/// epochs have begun - then what they find holds for every command of an
+/// epoch begun so far, as the CPU-epoch stamps of validated textures and
+/// buffers claim (a class's own tick could be older than a command of the
+/// other class needs: a doorbell rung before a graphics submission yet
+/// reached after it). The CP runs several submissions behind the title, so
+/// blocks queried for one serve the ones the title had already submitted by
+/// then; by CPU epochs alone a block was queried again in each.
+pub static SUBMIT_CLOCK: AtomicU64 = AtomicU64::new(0);
+pub static NEED_CLOCK: AtomicU64 = AtomicU64::new(0);
+/// SOTC_PERF: clock ticks by source - graphics submissions, doorbells, the
+/// CP's direct memory accesses, waits met by memory.
+pub static CLOCK_TICKS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// A new tick of the submission clock (`source`: see `CLOCK_TICKS`), after
+/// the CPU writes it covers.
+pub fn clock_tick(source: usize) -> u64 {
+    CLOCK_TICKS[source & 3].fetch_add(1, Ordering::Relaxed);
+    SUBMIT_CLOCK.fetch_add(1, Ordering::SeqCst) + 1
+}
 thread_local! {
     /// Epoch validations made by this thread must reach (set per command).
     pub static REQUIRED_EPOCH: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
@@ -741,7 +773,7 @@ fn gfx_thread() {
         }
         set_phase(phase::PACKET, s.dcb.first().map(|d| d.0).unwrap_or(0));
         if let Some(r) = render::RENDERER.lock().as_mut() {
-            r.new_epoch(render::EpochKind::Graphics);
+            r.new_epoch(render::EpochKind::Graphics, s.clock);
         }
         let t_start = std::time::Instant::now();
         let has_flip = s.flip.is_some();
@@ -1153,7 +1185,7 @@ pub fn map_compute_queue(pipe: u32, queue: u32, base: u64, size_dw: u32, read_pt
     cp.queue = vq;
     cp.nonblocking = true;
     let cq: &'static ComputeQueue = Box::leak(Box::new(ComputeQueue {
-        ring: Mutex::new(ComputeRing { base, size_dw, read_ptr_addr: read_ptr, read_dw: 0, pending_to: None }),
+        ring: Mutex::new(ComputeRing { base, size_dw, read_ptr_addr: read_ptr, read_dw: 0, pending_to: None, pending_clock: 0 }),
         cv: Condvar::new(),
         exec: Mutex::new(QueueExec { cp, hooks: render::VkHooks { fallback: NullRenderer { logged: 0, gfx: false } }, run: None }),
     }));
@@ -1179,7 +1211,11 @@ pub fn ding_dong(vq: u32, next_dw: u32) {
     let c = COMPUTE.lock().get(vq as usize).copied().flatten();
     match c {
         Some(cq) => {
-            cq.ring.lock().pending_to = Some(next_dw);
+            {
+                let mut r = cq.ring.lock();
+                r.pending_to = Some(next_dw);
+                r.pending_clock = clock_tick(1);
+            }
             DOORBELLS.fetch_add(1, Ordering::Relaxed);
             cq.cv.notify_one();
         }
@@ -1755,6 +1791,9 @@ fn perf_log(prev: &mut Option<PerfSnap>) {
         if sw[0] > 0 {
             crate::info!("lazy source lookups that waited/s: {} ({:.2} ms; tune lazy_index {})", sw[0], sw[1] as f64 / 1e6, crate::tune::get(crate::tune::LAZY_INDEX));
         }
+        // (The submission clock's ticks by source, `tune ww_clock`.)
+        let ct: [u64; 4] = std::array::from_fn(|i| CLOCK_TICKS[i].swap(0, Ordering::Relaxed));
+        crate::info!("submission clock ticks/s: graphics {}, doorbells {}, CP memory accesses {}, waits met by memory {}; tune ww_clock {}", ct[0], ct[1], ct[2], ct[3], crate::tune::get(crate::tune::WW_CLOCK));
         // (SOTC_PERF=2) Draws as in the previous frame.
         if render::perf_detail() {
             let s: [u64; 3] = std::array::from_fn(|i| render::DRAW_SIG_STATS[i].swap(0, Ordering::Relaxed));

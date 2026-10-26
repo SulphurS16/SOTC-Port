@@ -2558,6 +2558,30 @@ pub fn actions_in_flight(addr: u64, len: u64) -> bool {
     COMPLETIONS.lock().iter().any(|c| c.actions.iter().any(|a| a.overlaps(addr, len)))
 }
 
+/// The values our end-of-pipe writes and the CPs' label-sized memory writes
+/// last left at guest dwords (`tune ww_clock`): a wait met by such a value
+/// was met by GPU work or a CP, not by the title's CPU
+/// (`cp::wait_reg_mem`). Cleared when it grows large (waits then count as
+/// met by the title: an extra clock tick each, no more).
+static OWN_LABELS: parking_lot::Mutex<Option<FastMap<u64, u32>>> = parking_lot::Mutex::new(None);
+
+pub fn note_own_label(addr: u64, v: u32) {
+    if crate::tune::get(crate::tune::WW_CLOCK) == 0 {
+        return;
+    }
+    let mut g = OWN_LABELS.lock();
+    let m = g.get_or_insert_with(FastMap::default);
+    if m.len() >= 1 << 16 {
+        m.clear();
+    }
+    m.insert(addr, v);
+}
+
+/// Whether the dword at `addr` holds `v` because our own writes left it.
+pub fn own_label_holds(addr: u64, v: u32) -> bool {
+    OWN_LABELS.lock().as_ref().and_then(|m| m.get(&addr)).is_some_and(|&o| o == v)
+}
+
 /// The 32-bit value at `addr` once the in-flight end-of-pipe writes have
 /// been performed, when one of them writes it with known data (None when
 /// none does, or a timestamp is the last write).
@@ -2894,6 +2918,9 @@ pub(super) struct BatchCtx {
     /// The queue class of the command being recorded (`set_required_epoch`).
     req_class: usize,
     required_epoch: u64,
+    /// The submission clock its write-tracker block queries must reach
+    /// (`super::SUBMIT_CLOCK`, `tune ww_clock`).
+    required_clock: u64,
     /// Shader of the draw/dispatch being recorded (diagnostics).
     cur_shader: u64,
     /// The shader being prepared (SOTC_PERF: `GUARD_SITES`): pixel or
@@ -3505,6 +3532,7 @@ macro_rules! mem {
         if $s.mem_g.is_none() {
             let mut g = lock_mem();
             g.writes.required = $s.cx.required_epoch;
+            g.writes.required_clock = $s.cx.required_clock;
             g.writes.class = $s.cx.req_class;
             $s.mem_g = Some(g);
         }
@@ -3752,6 +3780,7 @@ fn new_batch_ctx(c: &'static super::vk::Ctx, ring_bytes: u64, dring_bytes: u64, 
                 hz_seen: FastSet::default(),
                 req_class: 0,
                 required_epoch: 0,
+                required_clock: 0,
                 cur_shader: 0,
                 prep_shader: 0,
                 prep_vs: 0,
@@ -4818,13 +4847,17 @@ impl Renderer {
     /// written guest memory (title submissions, direct CP memory accesses):
     /// textures, mirrored buffers and shader code are checked against the OS
     /// write watch / their hashes again. (Other epochs follow GPU writes,
-    /// which are tracked as ranges.)
-    pub fn new_epoch(&mut self, kind: EpochKind) {
-        use std::sync::atomic::Ordering::Relaxed;
+    /// which are tracked as ranges.) `clock`: the submission clock's tick
+    /// the CPU writes came before (the submission's or doorbell's; 0: a tick
+    /// now, for the CP's own memory accesses; see `super::SUBMIT_CLOCK`).
+    pub fn new_epoch(&mut self, kind: EpochKind, clock: u64) {
+        use std::sync::atomic::Ordering::{Relaxed, SeqCst};
         mem!(self).epoch += 1;
         mem!(self).cpu_epoch += 1;
         mem!(self).writes.epoch = mem!(self).cpu_epoch;
         super::CPU_EPOCH.store(mem!(self).cpu_epoch, Relaxed);
+        let clock = if clock == 0 { super::clock_tick(2) } else { clock };
+        super::NEED_CLOCK.fetch_max(clock, SeqCst);
         if kind != EpochKind::Compute {
             super::GFX_EPOCH.store(mem!(self).cpu_epoch, Relaxed);
         }
@@ -4838,8 +4871,10 @@ impl Renderer {
     fn set_required_epoch(&mut self, compute_queue: bool) {
         let e = if compute_queue { &super::CS_EPOCH } else { &super::GFX_EPOCH };
         self.cx.required_epoch = e.load(std::sync::atomic::Ordering::Relaxed);
+        self.cx.required_clock = super::NEED_CLOCK.load(std::sync::atomic::Ordering::SeqCst);
         self.cx.req_class = compute_queue as usize;
         mem!(self).writes.required = self.cx.required_epoch;
+        mem!(self).writes.required_clock = self.cx.required_clock;
         mem!(self).writes.class = compute_queue as usize;
         super::REQUIRED_EPOCH.with(|r| r.set(self.cx.required_epoch));
     }
@@ -15678,7 +15713,12 @@ impl Hooks for VkHooks {
         if let Some(r) = TimedRenderer::lock(cp.queue).as_mut() {
             r.flush_for(0);
             // The caller is about to access guest memory directly (DMA etc.).
-            r.new_epoch(EpochKind::Both);
+            r.new_epoch(EpochKind::Both, 0);
+        }
+    }
+    fn cpu_released(&mut self, cp: &CommandProcessor) {
+        if let Some(r) = TimedRenderer::lock(cp.queue).as_mut() {
+            r.new_epoch(EpochKind::Both, super::clock_tick(3));
         }
     }
     fn sync_range(&mut self, cp: &CommandProcessor, addr: u64, len: u64) {
