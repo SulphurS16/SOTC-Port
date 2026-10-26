@@ -835,7 +835,7 @@ unsafe extern "system" fn veh(info: *mut EXCEPTION_POINTERS) -> i32 {
             if rec.ExceptionInformation[0] == 1 && crate::gpu::cpuwatch::fault_armed(rec.ExceptionInformation[1] as u64) {
                 return -1;
             }
-            if crate::gpu::lazywb::fault(rec.ExceptionInformation[1] as u64, rec.ExceptionInformation[0] == 8) {
+            if crate::gpu::lazywb::fault(rec.ExceptionInformation[1] as u64, rec.ExceptionInformation[0] == 8, || format!("{} {} [{}]", if rec.ExceptionInformation[0] == 1 { "a write" } else { "a read" }, describe(rip), crate::log::thread_name())) {
                 return -1;
             }
             if rec.ExceptionInformation[0] == 1 && crate::gpu::cpuwatch::fault(rec.ExceptionInformation[1] as u64) {

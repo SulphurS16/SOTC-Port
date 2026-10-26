@@ -563,7 +563,11 @@ pub fn set_raised_priority(raised: bool) {
 /// the window and its hottest locations: guest code by module offset (64-byte
 /// buckets), otherwise the HLE call it is in. No lock is taken while a thread
 /// is suspended.
-pub fn sample_threads(ms: u64) {
+/// Samples every guest thread's location each millisecond for `ms` and logs
+/// the hottest per thread; `starved`: only while the graphics CP waits for
+/// the title's next submission (`gpu::GFX_STARVED`; CPU use stays the
+/// whole window's).
+pub fn sample_threads(ms: u64, starved: bool) {
     let _ = std::thread::Builder::new().name("sampler".into()).spawn(move || {
         use windows_sys::Win32::System::Diagnostics::Debug::{CONTEXT, GetThreadContext};
         use windows_sys::Win32::System::Threading::{OpenThread, ResumeThread, SuspendThread, THREAD_GET_CONTEXT, THREAD_QUERY_INFORMATION, THREAD_SUSPEND_RESUME};
@@ -587,7 +591,14 @@ pub fn sample_threads(ms: u64) {
         let cpu0: Vec<u64> = handles.iter().map(|&h| cpu(h)).collect();
         let t0 = std::time::Instant::now();
         let end = t0 + std::time::Duration::from_millis(ms);
+        let mut rounds = (0u64, 0u64);
         while std::time::Instant::now() < end {
+            rounds.0 += 1;
+            if starved && !crate::gpu::GFX_STARVED.load(Ordering::Relaxed) {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+                continue;
+            }
+            rounds.1 += 1;
             for (k, &h) in handles.iter().enumerate() {
                 if h.is_null() {
                     continue;
@@ -615,24 +626,54 @@ pub fn sample_threads(ms: u64) {
                 unsafe { windows_sys::Win32::Foundation::CloseHandle(h) };
             }
         }
-        let mut s = format!("thread samples over {ms} ms (CPU use of the window; {:.0}% in all):", busy.iter().sum::<f64>());
+        let mut s = format!("thread samples over {ms} ms (CPU use of the window; {:.0}% in all){}:", busy.iter().sum::<f64>(), if starved { format!(", only while the graphics CP waited for a submission: {} of {} rounds", rounds.1, rounds.0) } else { String::new() });
+        // (Host locations as module+offset: `sotc.exe+0x..` symbolizes with
+        // llvm-symbolizer at 0x140000000 + offset.)
+        let module_of = |rip: u64| -> String {
+            use windows_sys::Win32::System::LibraryLoader::{GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, GetModuleFileNameW, GetModuleHandleExW};
+            let mut m = std::ptr::null_mut();
+            unsafe {
+                if GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, rip as *const u16, &mut m) == 0 {
+                    return format!("{rip:#x}");
+                }
+                let mut buf = [0u16; 260];
+                let n = GetModuleFileNameW(m, buf.as_mut_ptr(), buf.len() as u32) as usize;
+                let name = String::from_utf16_lossy(&buf[..n]).rsplit('\\').next().unwrap_or("?").to_string();
+                format!("{name}+{:#x}", rip - m as u64)
+            }
+        };
         for (k, (name, _, _)) in threads.iter().enumerate() {
             let n = samples[k].len().max(1);
             let mut hist: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+            let mut host: std::collections::HashMap<u64, usize> = std::collections::HashMap::new();
+            let mut kinds = [0usize; 3];
             for &(rip, call) in &samples[k] {
                 let what = if crate::mem::is_guest(rip, 1) {
+                    kinds[0] += 1;
                     crate::loader::describe_addr(rip & !0x3F)
-                } else if call != 0 {
-                    format!("HLE {}", unsafe { *(call as *const &'static str) })
                 } else {
-                    "host".to_string()
+                    *host.entry(rip).or_default() += 1;
+                    if call != 0 {
+                        kinds[1] += 1;
+                        format!("HLE {}", unsafe { *(call as *const &'static str) })
+                    } else {
+                        kinds[2] += 1;
+                        "host".to_string()
+                    }
                 };
                 *hist.entry(what).or_default() += 1;
             }
             let mut v: Vec<(String, usize)> = hist.into_iter().collect();
             v.sort_by(|a, b| b.1.cmp(&a.1));
             let top: Vec<String> = v.iter().take(6).map(|(w, c)| format!("{w} {}%", c * 100 / n)).collect();
-            s.push_str(&format!("\n  {name:<32} cpu {:3.0}% | {}", busy[k], top.join(", ")));
+            s.push_str(&format!("\n  {name:<32} cpu {:3.0}% | guest code {}%, in HLE functions {}%, other host code {}% | {}", busy[k], kinds[0] * 100 / n, kinds[1] * 100 / n, kinds[2] * 100 / n, top.join(", ")));
+            // (The hottest exact host locations, the waits' among them.)
+            let mut h: Vec<(u64, usize)> = host.into_iter().collect();
+            h.sort_by(|a, b| b.1.cmp(&a.1));
+            if busy[k] >= 5.0 && !h.is_empty() {
+                let top: Vec<String> = h.iter().take(8).map(|&(rip, c)| format!("{} {:.1}%", module_of(rip), c as f64 * 100.0 / n as f64)).collect();
+                s.push_str(&format!("\n  {:<32}   host locations: {}", "", top.join(", ")));
+            }
         }
         crate::info!("{s}");
     });

@@ -221,6 +221,10 @@ fn vblank_thread() {
                 crate::pacing::presented(n, lock_wait, present, prof, crate::title_patches::guest_frame_ms(), timing, flip_wait);
             }
         }
+        if !fired.is_empty() {
+            // (SOTC_PERF frame boundary: when the title learns of the flip.)
+            crate::gpu::FLIP_EVENT_NS.store(crate::gpu::render::tail_ns(), std::sync::atomic::Ordering::Release);
+        }
         for (eq, _ud, arg) in fired {
             if let Some(q) = unsafe { crate::hle::kernel::equeue::from_handle(eq) } {
                 // Hardware layout: the internal id in the low 16 bits, the flip argument above.

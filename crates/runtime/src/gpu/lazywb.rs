@@ -40,6 +40,12 @@ use windows_sys::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, MEM_COMMIT, P
 const LAZY_AFTER: u32 = 4;
 /// Touches (eager or lazy) after which a range stays eager.
 const MAX_STRIKES: u32 = 4;
+/// Blocks of a range a touch frees alone (`tune lazy_carve`) before a touch
+/// resolves the whole range again (the Shrine's 4 MiB descriptor table: ~6
+/// blocks read by shader preparation).
+pub const HOT_MAX: usize = 16;
+/// The unit a touch frees: 64 KiB, aligned (`block_of`).
+const BLOCK: u64 = 1 << 16;
 
 struct Entry {
     /// Page-aligned end (the key is the page-aligned start).
@@ -51,7 +57,47 @@ struct Entry {
     lazy: Option<(vk::Buffer, u64)>,
     /// The newest skip decided for the range (see `SUBMITTED`).
     skip: u64,
+    /// Its pages outside `hot` inaccessible.
     protected: bool,
+    /// Blocks touched alone (`carve`; their starts): always accessible and
+    /// written back eagerly - also when the rest of the range is skipped -
+    /// so guest memory there is current once its batch completes.
+    hot: smallvec::SmallVec<[u64; HOT_MAX]>,
+}
+
+/// The block of entry [lo, end) holding `addr`: its 64 KiB-aligned block,
+/// clipped to the entry.
+fn block_of(lo: u64, end: u64, addr: u64) -> (u64, u64) {
+    let b = addr & !(BLOCK - 1);
+    (b.max(lo), (b + BLOCK).min(end))
+}
+
+impl Entry {
+    /// [a, b) lies inside one of the entry's hot blocks (the entry at `lo`).
+    fn hot_holds(&self, lo: u64, a: u64, b: u64) -> bool {
+        self.hot.iter().any(|&h| {
+            let (h0, h1) = block_of(lo, self.end, h);
+            h0 <= a && b <= h1
+        })
+    }
+
+    /// [lo, end) without the hot blocks, in order.
+    fn cold_runs(&self, lo: u64) -> smallvec::SmallVec<[(u64, u64); HOT_MAX + 1]> {
+        let mut hs: smallvec::SmallVec<[(u64, u64); HOT_MAX]> = self.hot.iter().map(|&h| block_of(lo, self.end, h)).collect();
+        hs.sort_unstable();
+        let mut out = smallvec::SmallVec::new();
+        let mut cur = lo;
+        for (h0, h1) in hs {
+            if h0 > cur {
+                out.push((cur, h0));
+            }
+            cur = cur.max(h1);
+        }
+        if cur < self.end {
+            out.push((cur, self.end));
+        }
+        out
+    }
 }
 
 #[derive(Default)]
@@ -65,6 +111,10 @@ struct Stats {
     readback_ns: u64,
     submit_waits: u64,
     protects: u64,
+    /// Blocks touched alone (`carve`), and the eager copies of hot blocks
+    /// in skipped write-backs (bytes).
+    carves: u64,
+    hot_bytes: u64,
 }
 
 struct State {
@@ -76,7 +126,7 @@ struct State {
 static STATE: parking_lot::Mutex<State> = parking_lot::Mutex::new(State {
     entries: BTreeMap::new(),
     skips: 0,
-    stats: Stats { lazy_writebacks: 0, lazy_bytes: 0, faults: 0, io_touches: 0, readbacks: 0, readback_bytes: 0, readback_ns: 0, submit_waits: 0, protects: 0 },
+    stats: Stats { lazy_writebacks: 0, lazy_bytes: 0, faults: 0, io_touches: 0, readbacks: 0, readback_bytes: 0, readback_ns: 0, submit_waits: 0, protects: 0, carves: 0, hot_bytes: 0 },
 });
 /// Some range is tracked (its pages may be inaccessible).
 static ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -150,6 +200,11 @@ fn protect(st: &mut Stats, lo: u64, hi: u64, prot: u32) -> bool {
     unsafe { VirtualProtect(lo as _, (hi - lo) as usize, prot, &mut old) != 0 }
 }
 
+/// `protect` for each run.
+fn protect_runs(st: &mut Stats, runs: &[(u64, u64)], prot: u32) -> bool {
+    runs.iter().fold(true, |ok, &(a, b)| protect(st, a, b, prot) && ok)
+}
+
 /// Runs `f` with the state locked when no tracked range overlaps [lo, hi):
 /// the write protection of cold blocks (cpuwatch.rs) arms blocks under it,
 /// so its protection changes and ours never interleave. None when one does.
@@ -197,8 +252,9 @@ fn lazy_after(bytes: u64, strikes: u32) -> u32 {
 /// At submission: whether the mirror write-back of the inner pages
 /// [lo, hi) can be skipped (the range is lazy; its newest data at
 /// `buf`+`off`, `off` the mirror offset of `lo`); then the skip's number,
-/// for `submitted` once the batch has been submitted. None: copy it out.
-pub fn skip_writeback(lo: u64, hi: u64, buf: vk::Buffer, off: u64) -> Option<u64> {
+/// for `submitted` once the batch has been submitted, and the range's hot
+/// blocks, which are still to be copied out. None: copy it out.
+pub fn skip_writeback(lo: u64, hi: u64, buf: vk::Buffer, off: u64) -> Option<(u64, smallvec::SmallVec<[(u64, u64); HOT_MAX]>)> {
     let mut guard = STATE.lock();
     let State { entries, skips, stats } = &mut *guard;
     let e = entries.get_mut(&lo)?;
@@ -209,9 +265,12 @@ pub fn skip_writeback(lo: u64, hi: u64, buf: vk::Buffer, off: u64) -> Option<u64
     super::render::wb_log("lazy write-back skipped", lo, hi - lo, *skips);
     e.lazy = Some((buf, off));
     e.skip = *skips;
+    let hot: smallvec::SmallVec<[(u64, u64); HOT_MAX]> = e.hot.iter().map(|&h| block_of(lo, hi, h)).collect();
+    let hot_bytes: u64 = hot.iter().map(|&(a, b)| b - a).sum();
     stats.lazy_writebacks += 1;
-    stats.lazy_bytes += hi - lo;
-    Some(*skips)
+    stats.lazy_bytes += hi - lo - hot_bytes;
+    stats.hot_bytes += hot_bytes;
+    Some((*skips, hot))
 }
 
 /// The batch with skips up to `skip` has been submitted.
@@ -232,9 +291,10 @@ unsafe impl Send for Readback {}
 static READBACK: parking_lot::Mutex<Option<Readback>> = parking_lot::Mutex::new(None);
 
 /// Copies [off, off+size) of `buf` into guest memory at `dst`, after all work
-/// submitted so far; `unprotect` makes the pages accessible right before the
-/// copy (`guarded`: they were inaccessible until then).
-fn read_back(buf: vk::Buffer, off: u64, size: u64, dst: u64, guarded: bool, unprotect: impl FnOnce()) -> Result<(), String> {
+/// submitted so far: the parts of it in `runs` (guest ranges); `unprotect`
+/// makes the pages accessible right before the copy (`guarded`: they were
+/// inaccessible until then).
+fn read_back(buf: vk::Buffer, off: u64, size: u64, dst: u64, guarded: bool, runs: &[(u64, u64)], unprotect: impl FnOnce()) -> Result<(), String> {
     let c = super::vk::ctx();
     let mut g = READBACK.lock();
     if g.is_none() {
@@ -272,13 +332,18 @@ fn read_back(buf: vk::Buffer, off: u64, size: u64, dst: u64, guarded: bool, unpr
     // (Directly: the memory map lock may be held by this thread. Our copy is
     // not a CPU write of the range: forgotten before a harvest can see it.)
     let _h = crate::mem::HARVEST_LOCK.lock();
-    super::wbprobe::note_range(dst, size, 4);
+    for &(a, b) in runs {
+        super::wbprobe::note_range(a, b - a, 4);
+    }
     // (`unprotect` makes the pages accessible: from then until the copy is
     // in, no guest thread runs - `tune lazy_hold`.)
     let install = || {
         unprotect();
-        unsafe { std::ptr::copy_nonoverlapping(sp, dst as *mut u8, size as usize) };
-        crate::mem::reset_write_watch(dst, size);
+        for &(a, b) in runs {
+            debug_assert!(dst <= a && b <= dst + size);
+            unsafe { std::ptr::copy_nonoverlapping(sp.add((a - dst) as usize), a as *mut u8, (b - a) as usize) };
+            crate::mem::reset_write_watch(a, b - a);
+        }
     };
     // (Pages that were accessible all along: nothing to hold the threads for.)
     if guarded && crate::tune::get(crate::tune::LAZY_HOLD) != 0 {
@@ -323,11 +388,15 @@ fn resolve(g: &mut State, lo: u64, touched: bool) {
     let State { entries, stats, .. } = g;
     let Some(e) = entries.get_mut(&lo) else { return };
     let (hi, lazy) = (e.end, e.lazy.take());
+    // (Hot blocks are accessible and current: the rest only.)
+    let runs = e.cold_runs(lo);
     let protected = std::mem::replace(&mut e.protected, false);
     if protected {
         // (Before the pages turn accessible: the write tracker queries them
         // again from now on.)
-        cover(lo, hi, false);
+        for &(a, b) in &runs {
+            cover(a, b, false);
+        }
     }
     if touched {
         e.strikes += 1;
@@ -345,24 +414,60 @@ fn resolve(g: &mut State, lo: u64, touched: bool) {
             let t0 = std::time::Instant::now();
             let unprotect = || {
                 if protected {
-                    protect(stats, lo, hi, PAGE_READWRITE);
+                    protect_runs(stats, &runs, PAGE_READWRITE);
                 }
             };
-            if let Err(e) = read_back(buf, off, hi - lo, lo, protected, unprotect) {
+            if let Err(e) = read_back(buf, off, hi - lo, lo, protected, &runs, unprotect) {
                 crate::error!("lazy write-back of {lo:#x}-{hi:#x}: {e}");
                 // (The pages accessible regardless: nothing else will.)
                 if protected {
-                    protect(stats, lo, hi, PAGE_READWRITE);
+                    protect_runs(stats, &runs, PAGE_READWRITE);
                 }
             }
             stats.readbacks += 1;
-            stats.readback_bytes += hi - lo;
+            stats.readback_bytes += runs.iter().map(|&(a, b)| b - a).sum::<u64>();
             stats.readback_ns += t0.elapsed().as_nanos() as u64;
         }
         None => {
             if protected {
-                protect(stats, lo, hi, PAGE_READWRITE);
+                protect_runs(stats, &runs, PAGE_READWRITE);
             }
+        }
+    }
+}
+
+/// Makes the block of entry `lo` holding `addr` current and accessible alone
+/// (`tune lazy_carve`): read back when the entry is lazy, the rest of the
+/// entry as it was. The block is hot from now on: written back eagerly,
+/// never protected again. Our own threads read a few words of large
+/// GPU-written ranges (descriptors loaded from memory at shader
+/// preparation, ring copies of GPU-written data); a whole-range touch kept
+/// such ranges eager - written back whole every batch.
+fn carve(g: &mut State, lo: u64, addr: u64) {
+    let State { entries, stats, .. } = g;
+    let Some(e) = entries.get_mut(&lo) else { return };
+    let (b0, b1) = block_of(lo, e.end, addr);
+    e.hot.push(b0);
+    stats.carves += 1;
+    // (As `resolve`: uncovered before the pages turn accessible.)
+    cover(b0, b1, false);
+    match e.lazy {
+        Some((buf, off)) => {
+            super::render::wb_log("lazy read-back of a block on CPU access", b0, b1 - b0, 0);
+            let t0 = std::time::Instant::now();
+            let unprotect = || {
+                protect(stats, b0, b1, PAGE_READWRITE);
+            };
+            if let Err(err) = read_back(buf, off + (b0 - lo), b1 - b0, b0, true, &[(b0, b1)], unprotect) {
+                crate::error!("lazy write-back of {b0:#x}-{b1:#x}: {err}");
+                protect(stats, b0, b1, PAGE_READWRITE);
+            }
+            stats.readbacks += 1;
+            stats.readback_bytes += b1 - b0;
+            stats.readback_ns += t0.elapsed().as_nanos() as u64;
+        }
+        None => {
+            protect(stats, b0, b1, PAGE_READWRITE);
         }
     }
 }
@@ -382,6 +487,11 @@ pub fn before_write(addr: u64, size: u64) {
     }
     let mut g = lock_submitted(addr, addr + size);
     for k in overlapping(&g, addr, addr + size) {
+        // (A hot block's own eager copy: its pages are accessible, the rest
+        // of the range stays as it is.)
+        if g.entries[&k].hot_holds(k, addr, addr + size) {
+            continue;
+        }
         resolve(&mut g, k, false);
     }
 }
@@ -396,6 +506,12 @@ pub fn after_write(addr: u64, size: u64, mirror: bool) {
     }
     let Some((lo, hi)) = inner_pages(addr, size) else { return };
     let mut g = lock_submitted(lo, hi);
+    // (A hot block's own eager copy, `skip_writeback`: nothing changes.)
+    if let Some((&k, e)) = g.entries.range(..=lo).next_back() {
+        if lo < e.end && e.hot_holds(k, lo, hi) {
+            return;
+        }
+    }
     // (Overlapping entries of other extents give way; without tracking, all.)
     for k in overlapping(&g, lo, hi) {
         if !on || k != lo || g.entries[&k].end != hi {
@@ -409,17 +525,21 @@ pub fn after_write(addr: u64, size: u64, mirror: bool) {
     }
     ACTIVE.store(true, Ordering::SeqCst);
     let State { entries, stats, .. } = &mut *g;
-    let e = entries.entry(lo).or_insert(Entry { end: hi, quiet: 0, strikes: 0, lazy: None, skip: 0, protected: false });
+    let e = entries.entry(lo).or_insert(Entry { end: hi, quiet: 0, strikes: 0, lazy: None, skip: 0, protected: false, hot: smallvec::SmallVec::new() });
     if e.strikes >= MAX_STRIKES {
         return;
     }
     e.quiet = e.quiet.saturating_add(1);
     if !e.protected {
-        // (Armed cold blocks there writable first: cpuwatch.rs.)
+        // (Armed cold blocks there writable first: cpuwatch.rs. Hot blocks
+        // stay accessible.)
         super::cpuwatch::touch(lo, hi - lo);
-        e.protected = protect(stats, lo, hi, PAGE_NOACCESS);
+        let runs = e.cold_runs(lo);
+        e.protected = protect_runs(stats, &runs, PAGE_NOACCESS);
         if e.protected {
-            cover(lo, hi, true);
+            for &(a, b) in &runs {
+                cover(a, b, true);
+            }
         }
     }
 }
@@ -470,16 +590,45 @@ pub fn settle(lo: u64, hi: u64) {
 /// Exception handler: an access violation at `addr` (not an execution).
 /// True when it was a tracked range (now current and accessible) or one
 /// another thread made accessible meanwhile: the access is retried.
-pub fn fault(addr: u64, exec: bool) -> bool {
+pub fn fault(addr: u64, exec: bool, who: impl FnOnce() -> String) -> bool {
     if !active() || exec {
         return false;
     }
     {
         let mut g = lock_submitted(addr, addr + 1);
-        if let Some((&lo, e)) = g.entries.range(..=addr).next_back() {
-            if addr < e.end && e.protected {
+        if let Some((&lo, &Entry { end, protected, strikes, .. })) = g.entries.range(..=addr).next_back() {
+            let page = addr & !0xFFF;
+            if addr < end && protected && !g.entries[&lo].hot_holds(lo, page, page + 0x1000) {
                 g.stats.faults += 1;
-                resolve(&mut g, lo, true);
+                // (One block of a larger range: that block alone, up to
+                // `HOT_MAX` of them; then the range as a whole. Scans -
+                // texture hashes, copies - start at the range's first page:
+                // the whole range at once. Shader preparation reads a
+                // descriptor table's blocks here and there.)
+                let scan = addr - lo < 0x1000;
+                // (Only for our own threads, which read a few words or
+                // write as the CP orders: a title thread's write into a hot
+                // block could be buried under the block's whole copy-out
+                // where a page-marked write-back would have left it.)
+                let ours = crate::thread::current().is_none();
+                let carving = crate::tune::get(crate::tune::LAZY_CARVE) != 0 && ours && strikes < MAX_STRIKES && end - lo > BLOCK && g.entries[&lo].hot.len() < HOT_MAX && !scan;
+                // (The first touches of each large range, while it can still
+                // go lazy: who keeps it eager.)
+                if strikes < MAX_STRIKES && end - lo >= 1 << 20 {
+                    static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+                    if N.fetch_add(1, Ordering::Relaxed) < 200 {
+                        if carving {
+                            crate::info!("lazy write-back: {lo:#x}-{end:#x} touched at {addr:#x} by {} (its block alone, {} hot)", who(), g.entries[&lo].hot.len() + 1);
+                        } else {
+                            crate::info!("lazy write-back: {lo:#x}-{end:#x} touched at {addr:#x} by {} (touch {})", who(), strikes + 1);
+                        }
+                    }
+                }
+                if carving {
+                    carve(&mut g, lo, addr);
+                } else {
+                    resolve(&mut g, lo, true);
+                }
                 return true;
             }
         }
@@ -488,6 +637,25 @@ pub fn fault(addr: u64, exec: bool) -> bool {
     let mut mbi: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
     let n = unsafe { VirtualQuery(addr as _, &mut mbi, std::mem::size_of::<MEMORY_BASIC_INFORMATION>()) };
     n != 0 && mbi.State == MEM_COMMIT && mbi.Protect & PAGE_GUARD == 0 && mbi.Protect & (PAGE_READWRITE | PAGE_EXECUTE_READWRITE) != 0
+}
+
+/// The tracking state of the range an eager write-back of [addr, addr+size)
+/// would make lazy (`tune sub_trace` lines).
+pub fn describe(addr: u64, size: u64) -> String {
+    let Some((lo, hi)) = inner_pages(addr, size) else { return "no whole pages".into() };
+    let g = STATE.lock();
+    match g.entries.get(&lo) {
+        Some(e) if e.end == hi => format!(
+            "{} after {} quiet write-backs, {} touches, {} hot blocks{}",
+            if e.lazy.is_some() { "lazy" } else if e.strikes >= MAX_STRIKES { "eager for good" } else { "eager" },
+            e.quiet,
+            e.strikes,
+            e.hot.len(),
+            if e.protected { ", protected" } else { "" }
+        ),
+        Some(e) => format!("tracked with another extent ({:#x}..{:#x})", lo, e.end),
+        None => "untracked".into(),
+    }
 }
 
 /// Report line.
@@ -500,10 +668,12 @@ pub fn report() {
     let lazy = g.entries.values().filter(|e| e.lazy.is_some()).count();
     let eager_for_good = g.entries.values().filter(|e| e.strikes >= MAX_STRIKES).count();
     crate::info!(
-        "lazy write-backs: {} skipped ({} MiB), {} faults, {} file I/O touches, {} readbacks ({} MiB, {} ms), {} waits for submission, {} protection changes; {} ranges tracked, {} lazy now, {} eager for good",
+        "lazy write-backs: {} skipped ({} MiB; hot blocks of them copied out {} MiB), {} faults ({} freed a block alone), {} file I/O touches, {} readbacks ({} MiB, {} ms), {} waits for submission, {} protection changes; {} ranges tracked, {} lazy now, {} eager for good",
         s.lazy_writebacks,
         s.lazy_bytes >> 20,
+        s.hot_bytes >> 20,
         s.faults,
+        s.carves,
         s.io_touches,
         s.readbacks,
         s.readback_bytes >> 20,
@@ -514,4 +684,34 @@ pub fn report() {
         lazy,
         eager_for_good
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entry(end: u64, hot: &[u64]) -> Entry {
+        Entry { end, quiet: 0, strikes: 0, lazy: None, skip: 0, protected: true, hot: hot.iter().copied().collect() }
+    }
+
+    /// Blocks are 64 KiB-aligned and clipped to the range; the cold runs
+    /// are the range without its hot blocks, in order.
+    #[test]
+    fn hot_blocks_and_cold_runs() {
+        let lo = 0x10_0000_3000;
+        let e = entry(0x10_0004_8000, &[]);
+        assert_eq!(e.cold_runs(lo).as_slice(), &[(lo, 0x10_0004_8000)]);
+        // (First block clipped at the start, last at the end.)
+        assert_eq!(block_of(lo, e.end, lo + 0x10), (lo, 0x10_0001_0000));
+        assert_eq!(block_of(lo, e.end, 0x10_0004_7000), (0x10_0004_0000, 0x10_0004_8000));
+        let e = entry(0x10_0004_8000, &[0x10_0002_0000, lo]);
+        assert_eq!(e.cold_runs(lo).as_slice(), &[(0x10_0001_0000, 0x10_0002_0000), (0x10_0003_0000, 0x10_0004_8000)]);
+        assert!(e.hot_holds(lo, 0x10_0002_0000, 0x10_0003_0000));
+        assert!(e.hot_holds(lo, lo, 0x10_0001_0000));
+        assert!(!e.hot_holds(lo, 0x10_0002_f000, 0x10_0003_1000));
+        assert!(!e.hot_holds(lo, lo, 0x10_0004_8000));
+        // (Every block hot: nothing cold.)
+        let e = entry(0x10_0002_0000, &[0x10_0001_0000, lo]);
+        assert!(e.cold_runs(lo).is_empty());
+    }
 }

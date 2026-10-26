@@ -2223,6 +2223,9 @@ fn completion_thread() {
             q.front().unwrap().clone()
         };
         let tf = std::time::Instant::now();
+        // (`tune sub_trace`: the batch's time on the GPU and the GPU's idle
+        // time before it, ms.)
+        let mut gpu_ms: Option<(f64, f64)> = None;
         if c.fence != vk::Fence::null() {
             if let Err(e) = unsafe { ctx().device.wait_for_fences(&[c.fence], true, 10_000_000_000) } {
                 crate::error!("render wait: {e} (GPU hang or device lost)");
@@ -2241,6 +2244,8 @@ fn completion_thread() {
                     let period = ctx().limits.timestamp_period as f64;
                     let ns = (ts[1].saturating_sub(ts[0]) as f64 * period) as u64;
                     GPU_EXEC_NS.fetch_add(ns, std::sync::atomic::Ordering::Relaxed);
+                    let gap = if prev_end != 0 && ts[0] > prev_end { (ts[0] - prev_end) as f64 * period / 1e6 } else { 0.0 };
+                    gpu_ms = Some((ns as f64 / 1e6, gap));
                     if perf_on() {
                         use std::sync::atomic::Ordering::Relaxed;
                         let t = &BATCH_TIMELINE;
@@ -2414,6 +2419,31 @@ fn completion_thread() {
             }
         }
         labels_changed();
+        // (`tune sub_trace`: when batches holding end-of-pipe actions
+        // completed, against the graphics CP's submission lines.)
+        if crate::tune::get(crate::tune::SUB_TRACE) > 0 {
+            let sent = super::rec::submit_time(c.seq).unwrap_or(c.submitted);
+            let w: Vec<String> = c.actions.iter().take(4).map(|a| format!("{:#x}={:#x}{}", a.addr, a.lo, if a.interrupt { "!" } else { "" })).collect();
+            let (g, gap) = gpu_ms.unwrap_or((0.0, 0.0));
+            crate::info!(
+                "sub_trace: batch {} done {:.2} ms after its submit (on the GPU {g:.2} ms after {gap:.2} ms idle; fence waited {:.2} ms, write-backs {:.2} ms, {} bytes): {} end-of-pipe actions {}",
+                c.seq,
+                sent.elapsed().as_secs_f64() * 1e3,
+                (tw - tf).as_secs_f64() * 1e3,
+                tw.elapsed().as_secs_f64() * 1e3,
+                wb_bytes,
+                c.actions.len(),
+                w.join(" ")
+            );
+            if wb_bytes >= 1 << 20 {
+                let mut big: Vec<(u64, u64, usize)> = c.writebacks.iter().enumerate().filter(|(_, w)| w.2 >= 256 << 10).map(|(k, w)| (w.0, w.2, k)).collect();
+                big.sort_by(|a, b| b.1.cmp(&a.1));
+                for &(addr, size, k) in big.iter().take(4) {
+                    let kind = if c.wb_bits.get(k).copied().flatten().is_some() { "marked pages" } else if c.wb_mirror.get(k).copied().unwrap_or(false) { "mirror" } else { "copy" };
+                    crate::info!("sub_trace:   write-back {addr:#x}+{size:#x} ({kind}; {})", super::lazywb::describe(addr, size));
+                }
+            }
+        }
         let gone = COMPLETIONS.lock().pop_front();
         if let Some(g) = gone {
             inflight_count(&g, false);
@@ -2464,6 +2494,11 @@ fn record_profile(pool: vk::QueryPool, labels: &[String]) {
 /// are profiled as "tail: ...": what the GPU still does once the graphics
 /// CP has finished the frame).
 pub static TAIL_PROFILE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// SOTC_GPU_PROFILE: batches submitted now belong to the k-th submission
+/// after a flip (0: none; profiled as "after flip k: ..."): the title waits
+/// for the GPU to finish the first ones before it submits its frame's main
+/// command buffers.
+pub static AFTER_FLIP_PROFILE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
 /// Takes the accumulated GPU profile, most expensive first: (label, count, ns).
 pub fn take_gpu_profile() -> Vec<(String, u64, u64)> {
@@ -3369,7 +3404,12 @@ static SUBMIT_REQ: [std::sync::atomic::AtomicBool; 2] = [const { std::sync::atom
 /// Per renderer instance: its last submitted batch, and whether a command is
 /// being recorded with it (for `retire_shared`).
 static LAST_SEQS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
-static IN_CMD: [std::sync::atomic::AtomicBool; 2] = [const { std::sync::atomic::AtomicBool::new(false) }; 2];
+
+/// Renderer instance `inst`'s last submitted batch.
+pub fn last_seq(inst: usize) -> u64 {
+    LAST_SEQS[inst].load(std::sync::atomic::Ordering::Relaxed)
+}
+static IN_CMD:[std::sync::atomic::AtomicBool; 2] = [const { std::sync::atomic::AtomicBool::new(false) }; 2];
 
 /// The renderer instance a command processor's queue records with (`tune
 /// cs_route` switches the compute queues back to the graphics renderer).
@@ -5145,11 +5185,16 @@ impl Renderer {
             let mut kept = Vec::with_capacity(pending.len());
             for p in pending.drain(..) {
                 let inner = super::lazywb::inner_pages(p.base, p.size).filter(|_| p.mirror);
-                match inner.and_then(|(lo, hi)| super::lazywb::skip_writeback(lo, hi, p.dev_buf, p.dev_off + (lo - p.base)).map(|t| (lo, hi, t))) {
-                    Some((lo, hi, t)) => {
+                match inner.and_then(|(lo, hi)| super::lazywb::skip_writeback(lo, hi, p.dev_buf, p.dev_off + (lo - p.base)).map(|(t, hot)| (lo, hi, t, hot))) {
+                    Some((lo, hi, t, hot)) => {
                         lazy = Some(t);
                         if lo > p.base {
                             kept.push(PendingWrite { base: p.base, size: lo - p.base, host_off: p.host_off, dev_off: p.dev_off, dev_buf: p.dev_buf, mirror: true, bits: None });
+                        }
+                        // (The range's hot blocks: copied out whole, every
+                        // time - `lazywb::carve`.)
+                        for (h0, h1) in hot {
+                            kept.push(PendingWrite { base: h0, size: h1 - h0, host_off: p.host_off + (h0 - p.base), dev_off: p.dev_off + (h0 - p.base), dev_buf: p.dev_buf, mirror: true, bits: None });
                         }
                         let end = p.base + p.size;
                         if end > hi {
@@ -5540,11 +5585,17 @@ impl Renderer {
         LAST_SEQS[self.inst as usize].store(seq, std::sync::atomic::Ordering::Release);
         self.cx.eop_spans.extend(spans.iter().map(|&(a, n)| (a, n, seq)));
         let tail = TAIL_PROFILE.swap(false, std::sync::atomic::Ordering::Relaxed);
+        let after_flip = if self.inst == 0 { AFTER_FLIP_PROFILE.load(std::sync::atomic::Ordering::Relaxed) } else { 0 };
         let profile = (g.recording && queries != vk::QueryPool::null() && self.cx.marks.len() > 1).then(|| {
             let mut m = std::mem::take(&mut self.cx.marks);
             if tail {
                 for l in &mut m {
                     l.insert_str(0, "tail: ");
+                }
+            } else if after_flip > 0 {
+                let p = format!("after flip {after_flip}: ");
+                for l in &mut m {
+                    l.insert_str(0, &p);
                 }
             }
             (queries, m)

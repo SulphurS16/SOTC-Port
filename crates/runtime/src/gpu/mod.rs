@@ -661,6 +661,19 @@ pub static CAPTURE_STATS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 /// title's next submission, the CP taking it up.
 pub static TAIL_STATS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 
+/// When the vblank thread last gave the title a flip event (`render::tail_ns`).
+pub static FLIP_EVENT_NS: AtomicU64 = AtomicU64::new(0);
+
+/// The graphics CP waits for the title's next submission with none queued
+/// (control `sample <ms> starved`: guest threads sampled only then).
+pub static GFX_STARVED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// SOTC_PERF frame boundary, summed over frames: frames; after the graphics
+/// CP finished a frame's flip submission (ns): its wait for the next
+/// submission, the flip event, the next submission's arrival; frames whose
+/// flip event came after the next submission was taken.
+pub static BOUNDARY_STATS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+
 fn gfx_thread() {
     crate::log::set_thread_name("GPU-gfx");
     crate::thread::raise_priority();
@@ -672,6 +685,9 @@ fn gfx_thread() {
     let mut processed: u64 = 0;
     let started = std::time::Instant::now();
     let mut frame_end: Option<u64> = None;
+    // (Submissions since the last flip: SOTC_GPU_PROFILE tags the first ones'
+    // operations, `render::AFTER_FLIP_PROFILE`.)
+    let mut after_flip: u32 = 0;
     // (Experiment `tune gfx_core`: applied when it changes.)
     let mut core = (-1i64, 0i64, -1i64, 0i64);
     loop {
@@ -681,6 +697,7 @@ fn gfx_thread() {
             crate::info!("gfx_core: {}", crate::thread::dedicate_core(core.0, core.1 != 0, core.2, core.3));
         }
         set_phase(phase::IDLE, 0);
+        let t_pop = std::time::Instant::now();
         let mut s = {
             let mut g = q.pending.lock();
             // (`tune cs_on_gfx`: the compute queues' threads run them while
@@ -688,15 +705,31 @@ fn gfx_thread() {
             if g.is_empty() {
                 compute_handback();
             }
-            while g.is_empty() {
-                q.cv.wait(&mut g);
+            if g.is_empty() {
+                GFX_STARVED.store(true, Ordering::Relaxed);
+                while g.is_empty() {
+                    q.cv.wait(&mut g);
+                }
+                GFX_STARVED.store(false, Ordering::Relaxed);
             }
             g.pop_front().unwrap()
         };
+        let t_got = std::time::Instant::now();
         // (SOTC_PERF: what the graphics CP waited for since the last frame.)
         if let Some(t0) = frame_end.take() {
             let now = render::tail_ns();
             let arrived = now.saturating_sub(s.submitted.elapsed().as_nanos() as u64);
+            // (The frame boundary: the wait for this submission, when the
+            // title got the flip event, when this submission arrived.)
+            let flip_ev = FLIP_EVENT_NS.load(Ordering::Acquire);
+            BOUNDARY_STATS[0].fetch_add(1, Ordering::Relaxed);
+            BOUNDARY_STATS[1].fetch_add(t_pop.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            if flip_ev > t0 {
+                BOUNDARY_STATS[2].fetch_add(flip_ev - t0, Ordering::Relaxed);
+            } else {
+                BOUNDARY_STATS[4].fetch_add(1, Ordering::Relaxed);
+            }
+            BOUNDARY_STATS[3].fetch_add(arrived.saturating_sub(t0), Ordering::Relaxed);
             let (fence, done) = render::tail_times();
             if done != 0 {
                 TAIL_STATS[0].fetch_add(1, Ordering::Relaxed);
@@ -712,6 +745,10 @@ fn gfx_thread() {
         }
         let t_start = std::time::Instant::now();
         let has_flip = s.flip.is_some();
+        after_flip = after_flip.saturating_add(1);
+        if render::gpu_profile_on() && after_flip <= 6 && !has_flip {
+            render::AFTER_FLIP_PROFILE.store(after_flip, Ordering::Relaxed);
+        }
         let captured = std::mem::take(&mut s.captured);
         let exec_captured = if pm4_capture() { captured.clone() } else { std::sync::Arc::new(cp::Captured::new()) };
         // (The prepare thread's job, given at submission: its results are
@@ -782,6 +819,10 @@ fn gfx_thread() {
             }
         }
         render::TAIL_PROFILE.store(false, Ordering::Relaxed);
+        render::AFTER_FLIP_PROFILE.store(0, Ordering::Relaxed);
+        if has_flip {
+            after_flip = 0;
+        }
         if let Some(f) = s.flip {
             let ended = FRAMES.fetch_add(1, Ordering::Relaxed);
             if render::TRACE_REQUEST.load(Ordering::Relaxed) == ended {
@@ -831,6 +872,23 @@ fn gfx_thread() {
         busy += t_start.elapsed();
         GFX_CPU_100NS.store(thread_cpu_100ns(), Ordering::Relaxed);
         processed += 1;
+        // (`tune sub_trace` N: the next N submissions' timeline - the graphics
+        // CP's wait for each, how long it was queued, its processing, the
+        // queue left behind it.)
+        if crate::tune::get(crate::tune::SUB_TRACE) > 0 {
+            let left = crate::tune::get(crate::tune::SUB_TRACE) - 1;
+            let _ = crate::tune::set("sub_trace", &left.to_string());
+            crate::info!(
+                "sub_trace: #{processed} {} DCBs{}: CP waited {:.2} ms for it, queued {:.2} ms, processed {:.2} ms, {} queued after it; batch {}",
+                s.dcb.len(),
+                if has_flip { ", flip" } else { "" },
+                t_got.saturating_duration_since(t_pop).as_secs_f64() * 1e3,
+                t_got.saturating_duration_since(s.submitted).as_secs_f64() * 1e3,
+                t_start.elapsed().as_secs_f64() * 1e3,
+                q.pending.lock().len(),
+                render::last_seq(0)
+            );
+        }
         if crate::sampler::active() && t_start.elapsed() >= crate::sampler::spike_threshold() {
             crate::sampler::spike(t_start, std::time::Instant::now(), format!("submission {processed} ({} DCBs{})", s.dcb.len(), if has_flip { ", flip" } else { "" }));
         }
@@ -1018,6 +1076,18 @@ fn gfx_thread() {
                     if !tail.is_empty() {
                         crate::info!("GPU profile of frames' last batches: {:.1} ms in {} timed operations", tail.iter().map(|p| p.2).sum::<u64>() as f64 / 1e6, tail.iter().map(|p| p.1).sum::<u64>());
                         for (label, n, ns) in tail.iter().take(15).map(|p| (&p.0, p.1, p.2)) {
+                            crate::info!("  {:9.2} ms {:6}x {:8.1} us  {}", ns as f64 / 1e6, n, ns as f64 / 1e3 / n as f64, label);
+                        }
+                    }
+                    // (The first submissions after each flip, apart.)
+                    for k in 1..=6 {
+                        let tag = format!("after flip {k}: ");
+                        let part: Vec<&(String, u64, u64)> = prof.iter().filter(|p| p.0.starts_with(&tag)).collect();
+                        if part.is_empty() {
+                            continue;
+                        }
+                        crate::info!("GPU profile of the {k}. submissions after a flip: {:.1} ms in {} timed operations", part.iter().map(|p| p.2).sum::<u64>() as f64 / 1e6, part.iter().map(|p| p.1).sum::<u64>());
+                        for (label, n, ns) in part.iter().take(6).map(|p| (&p.0, p.1, p.2)) {
                             crate::info!("  {:9.2} ms {:6}x {:8.1} us  {}", ns as f64 / 1e6, n, ns as f64 / 1e3 / n as f64, label);
                         }
                     }
@@ -1764,6 +1834,19 @@ fn perf_log(prev: &mut Option<PerfSnap>) {
                 recorder.push_str(&format!("; compute-queue work run by the graphics CP {ir}x"));
             }
             crate::info!("queues/s (ms): {}{recorder}", qs.join("; "));
+            let bs: [u64; 5] = std::array::from_fn(|i| BOUNDARY_STATS[i].swap(0, Ordering::Relaxed));
+            if bs[0] != 0 {
+                let ms = |v: u64| v as f64 / bs[0] as f64 / 1e6;
+                let with_event = (bs[0] - bs[4]).max(1) as f64;
+                crate::info!(
+                    "frame boundary (ms per frame after the graphics CP finished the flip submission): its wait for the next submission {:.2}, the title's flip event {:.2} (in {} of {} frames before the next submission was taken), the next submission's arrival {:.2}",
+                    ms(bs[1]),
+                    bs[2] as f64 / with_event / 1e6,
+                    bs[0] - bs[4],
+                    bs[0],
+                    ms(bs[3])
+                );
+            }
             let ts: [u64; 5] = std::array::from_fn(|i| TAIL_STATS[i].swap(0, Ordering::Relaxed));
             if ts[0] != 0 {
                 let ms = |v: u64| v as f64 / ts[0] as f64 / 1e6;

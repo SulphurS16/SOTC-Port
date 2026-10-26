@@ -1236,7 +1236,25 @@ pub const PREP_EARLY: usize = 195;
 /// `render::classify_stale`).
 pub const STALE_DIAG: usize = 196;
 
-const TABLE: [(&str, &str, i64); 197] = [
+/// Diagnostics: the next N graphics submissions' timeline in the log -- the
+/// graphics CP's wait for each, its queue time and processing, the queue
+/// behind it (`SOTC_SUB_TRACE`, 0; `sub_trace:` lines).
+pub const SUB_TRACE: usize = 197;
+
+/// A touch by one of our own threads of one 64 KiB block of a larger lazily
+/// written-back range (`lazywb`) reads back and frees that block alone and
+/// writes it back eagerly from then on, the rest staying lazy
+/// (`SOTC_LAZY_CARVE`, 1; up to `lazywb::HOT_MAX` blocks a range, then the
+/// whole range as before; scans from the range's start, the title's own
+/// threads: the whole range). Our own threads' reads of a few words (shader
+/// preparation's descriptor loads, ring copies of GPU-written data)
+/// otherwise kept whole multi-MiB ranges eager:
+/// ~15 MB of write-backs a frame in the Shrine, 8.6 MB of them between the
+/// title's first submissions after a flip and the labels it waits for. 0:
+/// no new carves (set at start for the old behaviour).
+pub const LAZY_CARVE: usize = 198;
+
+const TABLE: [(&str, &str, i64); 199] = [
     ("inbatch", "SOTC_INBATCH_WAITS", 1),
     ("batch_max", "SOTC_BATCH_MAX", 128),
     ("batch_idle", "SOTC_BATCH_IDLE", 64),
@@ -1434,6 +1452,8 @@ const TABLE: [(&str, &str, i64); 197] = [
     ("dry_map_check", "SOTC_DRY_MAP_CHECK", 0),
     ("prep_early", "SOTC_PREP_EARLY", 0),
     ("stale_diag", "SOTC_STALE_DIAG", 0),
+    ("sub_trace", "SOTC_SUB_TRACE", 0),
+    ("lazy_carve", "SOTC_LAZY_CARVE", 1),
 ];
 const UNSET: i64 = i64::MIN;
 static VALUES: [AtomicI64; TABLE.len()] = [const { AtomicI64::new(UNSET) }; TABLE.len()];
