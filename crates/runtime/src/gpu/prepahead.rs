@@ -48,6 +48,8 @@ struct Entry {
     parts: [u64; 4],
     /// For an indirect draw (`take`).
     indirect: bool,
+    /// Made by a job handed over early (`tune prep_early`; diagnostics).
+    early: bool,
     prep: Prep,
     log: shaders::DryLog,
 }
@@ -291,6 +293,7 @@ fn run() {
         let mut hooks = PrepHooks {
             sub: job.sub,
             epoch,
+            early: job.early,
             commands: job.dcb.iter().chain(job.ccb.iter()).map(|&(a, n)| (a, a + n as u64 * 4)).collect(),
             out: job.decoded.clone(),
             words: Vec::with_capacity(CHUNK_WORDS + 512),
@@ -547,9 +550,12 @@ pub fn take_draw(regs: &Regs) -> Option<DrawPrep> {
     };
     let epoch = e.epoch;
     let Prep::Draw((vs, ps)) = e.prep else { return None };
-    let ok = code_ok(&vs, epoch, Stage::Vertex, regs) && ps.as_ref().is_none_or(|ps| code_ok(ps, epoch, Stage::Fragment, regs)) && shaders::dry_valid(&e.log);
-    if !ok {
+    let code = code_ok(&vs, epoch, Stage::Vertex, regs) && ps.as_ref().is_none_or(|ps| code_ok(ps, epoch, Stage::Fragment, regs));
+    if !(code && shaders::dry_valid(&e.log)) {
         STATS[2].fetch_add(1, Ordering::Relaxed);
+        if code {
+            note_stale(&e.log, e.early);
+        }
         return None;
     }
     STATS[0].fetch_add(1, Ordering::Relaxed);
@@ -565,12 +571,44 @@ pub fn take_dispatch(regs: &Regs) -> Option<Result<Prepared, String>> {
     };
     let epoch = e.epoch;
     let Prep::Dispatch(cs) = e.prep else { return None };
-    if !(code_ok(&cs, epoch, Stage::Compute, regs) && shaders::dry_valid(&e.log)) {
+    let code = code_ok(&cs, epoch, Stage::Compute, regs);
+    if !(code && shaders::dry_valid(&e.log)) {
         STATS[2].fetch_add(1, Ordering::Relaxed);
+        if code {
+            note_stale(&e.log, e.early);
+        }
         return None;
     }
     STATS[0].fetch_add(1, Ordering::Relaxed);
     Some(cs)
+}
+
+/// Results whose data had changed, diagnosed so far (`tune stale_diag`).
+static STALE_SEEN: AtomicU64 = AtomicU64::new(0);
+
+thread_local! {
+    /// The last stale result's first changed word, for the graphics CP to
+    /// classify under the renderer lock (`take_stale`): address, the word
+    /// then and now, the write tracker's stamp and TSC at its preparation,
+    /// whether it was made early.
+    static STALE: std::cell::Cell<Option<(u64, u32, u32, (u64, u64), bool)>> = const { std::cell::Cell::new(None) };
+}
+
+/// A result that failed validation with its shader code unchanged: its
+/// first changed word, for `take_stale` (`tune stale_diag` N: the next N).
+fn note_stale(log: &shaders::DryLog, early: bool) {
+    if (STALE_SEEN.load(Ordering::Relaxed) as i64) >= crate::tune::get(crate::tune::STALE_DIAG) {
+        return;
+    }
+    if let Some((addr, then, now, seq0)) = shaders::dry_first_change(log) {
+        STALE_SEEN.fetch_add(1, Ordering::Relaxed);
+        STALE.with(|s| s.set(Some((addr, then, now, seq0, early))));
+    }
+}
+
+/// The stale result noted on this thread since the last call (`note_stale`).
+pub fn take_stale() -> Option<(u64, u32, u32, (u64, u64), bool)> {
+    STALE.with(|s| s.take())
 }
 
 thread_local! {
@@ -583,6 +621,7 @@ thread_local! {
 struct PrepHooks {
     sub: u64,
     epoch: u64,
+    early: bool,
     /// Command memory of the submission (DCBs, CCBs, indirect buffers;
     /// diagnostics).
     commands: Vec<(u64, u64)>,
@@ -653,7 +692,7 @@ impl Hooks for PrepHooks {
             _ => {}
         }
         let parts = if crate::gpu::render::perf_on() { draw_parts(regs) } else { [0; 4] };
-        push(Entry { sub: self.sub, epoch: self.epoch, key, parts, indirect: super::cp::indirect_draw(), prep: Prep::Draw((vs, ps)), log });
+        push(Entry { sub: self.sub, epoch: self.epoch, key, parts, indirect: super::cp::indirect_draw(), early: self.early, prep: Prep::Draw((vs, ps)), log });
     }
     fn dispatch(&mut self, cp: &CommandProcessor, _x: u32, _y: u32, _z: u32) {
         let regs = &cp.regs;
@@ -666,7 +705,7 @@ impl Hooks for PrepHooks {
         if let Ok(c) = &cs {
             crate::gpu::render::ahead_dispatch(c);
         }
-        push(Entry { sub: self.sub, epoch: self.epoch, key, parts: [0; 4], indirect: false, prep: Prep::Dispatch(cs), log });
+        push(Entry { sub: self.sub, epoch: self.epoch, key, parts: [0; 4], indirect: false, early: self.early, prep: Prep::Dispatch(cs), log });
     }
     fn dry_dispatch_indirect(&mut self, cp: &CommandProcessor) {
         // (`tune pipe_ahead`: the pipeline of an indirect dispatch, whose

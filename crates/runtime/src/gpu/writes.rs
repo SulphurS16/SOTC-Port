@@ -136,6 +136,10 @@ struct Round {
     asked: Vec<(u64, u64)>,
 }
 
+/// The write tracker's stamp counter as of now, for threads without its
+/// lock (`prepahead`'s stale-result diagnostics, `tune stale_diag`).
+pub static SEQ_NOW: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 pub struct WriteTracker {
     /// Stamp counter: advances with every harvest that finds written pages
     /// and every registered GPU write.
@@ -599,6 +603,7 @@ impl WriteTracker {
     /// validate, so the stamp is never older than the data they see).
     pub fn note_gpu_write(&mut self, lo: u64, len: u64) {
         self.seq += 1;
+        SEQ_NOW.store(self.seq, std::sync::atomic::Ordering::Release);
         let s = self.seq;
         let hi = lo + len.max(1);
         let mut c = lo >> CHUNK_SHIFT;
@@ -633,6 +638,7 @@ impl WriteTracker {
             return;
         }
         self.seq += 1;
+        SEQ_NOW.store(self.seq, std::sync::atomic::Ordering::Release);
         let s = self.seq;
         for &p in &self.pages {
             let c = self.chunks.entry(p >> CHUNK_SHIFT).or_insert_with(Chunk::new);
@@ -677,6 +683,7 @@ impl WriteTracker {
     pub fn changed_since(&mut self, addr: u64, len: u64, since: u64) -> (bool, u64) {
         if !self.harvest_for_validation(addr, len) {
             self.seq += 1;
+            SEQ_NOW.store(self.seq, std::sync::atomic::Ordering::Release);
             self.dirty += 1;
             return (true, self.seq);
         }
@@ -697,10 +704,19 @@ impl WriteTracker {
     pub fn cpu_changed_since(&mut self, addr: u64, len: u64, since: u64, with_gpu: bool) -> (bool, u64) {
         if !self.harvest_for_validation(addr, len) {
             self.seq += 1;
+            SEQ_NOW.store(self.seq, std::sync::atomic::Ordering::Release);
             return (true, self.seq);
         }
         let written = if with_gpu { self.pages_after(addr, addr + len, since) } else { self.cpu_pages_after(addr, addr + len, since) };
         (written, self.seq)
+    }
+
+    /// Diagnostics (`tune stale_diag`): whether [addr, addr+len) was written
+    /// after stamp `since` at all (registered GPU writes, harvested CPU
+    /// writes), and whether by the CPU, as the OS's records say now.
+    pub fn written_kinds_since(&mut self, addr: u64, len: u64, since: u64) -> (bool, bool) {
+        let cpu = self.cpu_written_since(addr, len, since).0;
+        (self.pages_after(addr, addr + len.max(1), since), cpu)
     }
 
     /// The current stamp: writes registered or harvested later have higher

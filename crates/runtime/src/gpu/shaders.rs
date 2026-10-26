@@ -342,6 +342,8 @@ thread_local! {
     static DRY_WORDS_ON: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// `mem::MAP_GEN` when this preparation began (`DryLog::map_gen`).
     static DRY_GEN: std::cell::Cell<u64> = const { std::cell::Cell::new(u64::MAX) };
+    /// The write tracker's stamp and the TSC when it began (`DryLog::seq0`).
+    static DRY_SEQ: std::cell::Cell<(u64, u64)> = const { std::cell::Cell::new((0, 0)) };
 }
 
 /// The dry-run CP's memory writes (dword-aligned ones; others are never read
@@ -455,6 +457,7 @@ pub fn dry_begin() {
     DRY_WORDS.with(|w| w.borrow_mut().clear());
     DRY_WORDS_ON.set(crate::tune::get(crate::tune::DRY_WORDS) != 0);
     DRY_GEN.set(crate::mem::MAP_GEN.load(std::sync::atomic::Ordering::Acquire));
+    DRY_SEQ.set((super::writes::SEQ_NOW.load(std::sync::atomic::Ordering::Acquire), unsafe { core::arch::x86_64::_rdtsc() }));
     DRY_ON.set(true);
 }
 
@@ -472,6 +475,9 @@ pub struct DryLog {
     /// without them the Shrine's frame median 345.6 vs 363.1 ms, faster in
     /// four rounds of four, run -013326).
     map_gen: u64,
+    /// The write tracker's stamp and the TSC when the preparation began
+    /// (`dry_first_change`, `tune stale_diag`).
+    seq0: (u64, u64),
 }
 
 impl DryLog {
@@ -519,7 +525,26 @@ pub fn dry_end() -> DryLog {
     });
     let g = DRY_GEN.get();
     let map_gen = if crate::mem::MAP_GEN.load(std::sync::atomic::Ordering::Acquire) == g { g } else { u64::MAX };
-    DryLog { reads, words, map_gen }
+    DryLog { reads, words, map_gen, seq0: DRY_SEQ.get() }
+}
+
+/// Diagnostics (`tune stale_diag`): the first guest word a dry preparation
+/// read that holds another value now -- (address, then, now, the write
+/// tracker's stamp and the TSC when it began) -- for logs with the words.
+pub fn dry_first_change(log: &DryLog) -> Option<(u64, u32, u32, (u64, u64))> {
+    let words = log.words.as_ref()?;
+    for &(addr, n, off) in &log.reads {
+        let (n, off) = (n as usize, off as usize);
+        if !mapped(addr, addr + 4 * n as u64) {
+            continue;
+        }
+        let then = words.get(off..off + n)?;
+        let now = unsafe { std::slice::from_raw_parts(addr as *const u32, n) };
+        if let Some(k) = (0..n).find(|&k| then[k] != now[k]) {
+            return Some((addr + 4 * k as u64, then[k], now[k], log.seq0));
+        }
+    }
+    None
 }
 
 /// The dry-run CP wrote guest [addr, addr+4*len): later reads see it.

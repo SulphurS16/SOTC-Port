@@ -1938,6 +1938,23 @@ pub static BIND_MEMO_VERIFIED: [std::sync::atomic::AtomicU64; 2] = [const { std:
 /// resolved faster than `bind_memo_min_ns`.
 pub static BIND_MEMO_REFUSED: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
 
+/// `tune stale_diag`: recent guest writes by the CPs (packets and the copies
+/// done for them in guest memory): address, length, TSC.
+static CP_WRITE_LOG: parking_lot::Mutex<std::collections::VecDeque<(u64, u64, u64)>> = parking_lot::Mutex::new(std::collections::VecDeque::new());
+
+fn note_cp_write_diag(addr: u64, len: u64) {
+    let mut g = CP_WRITE_LOG.lock();
+    if g.len() >= 1 << 15 {
+        g.pop_front();
+    }
+    g.push_back((addr, len, unsafe { core::arch::x86_64::_rdtsc() }));
+}
+
+/// `tune stale_diag`: stale prepared results by what wrote their first
+/// changed word (`classify_stale`: a CP, the CPU, a registered GPU write,
+/// none found), for results made early and the others.
+pub static STALE_CLASSES: [[std::sync::atomic::AtomicU64; 4]; 2] = [const { [const { std::sync::atomic::AtomicU64::new(0) }; 4] }; 2];
+
 /// What a draw's bindings were resolved under (`BindMemo`): shaders, set
 /// layout, batch, context-register generation, the CPU, required and
 /// validation epochs and the image state's generations (images made, freed,
@@ -6757,6 +6774,9 @@ impl Renderer {
             cp_view(inst).lock().cp_writes.push((d, bytes));
             CP_WRITES_QUEUED[inst].store(true, std::sync::atomic::Ordering::Release);
         }
+        if crate::tune::get(crate::tune::STALE_DIAG) > 0 {
+            note_cp_write_diag(d, bytes);
+        }
         self.drain_cp_writes();
         self.cx.last_elide = "copy in guest memory (CPU)";
         CPU_COPIES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -10802,6 +10822,33 @@ impl Renderer {
     }
 
     /// The state a draw's bindings are resolved under now (`BindMemo`).
+    /// `tune stale_diag`: what wrote the first changed word of a prepared
+    /// result that failed validation (`prepahead::take_stale`) after its
+    /// preparation -- a CP (packet writes and the copies done for them,
+    /// `CP_WRITE_LOG`), the CPU (the OS's write records: the title, or
+    /// host code writing guest memory such as write-backs), a registered GPU
+    /// write, or none of them found -- counted and logged.
+    fn classify_stale(&mut self, (addr, then, now, (seq0, tsc0), early): (u64, u32, u32, (u64, u64), bool)) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let cp = CP_WRITE_LOG.lock().iter().rev().take_while(|e| e.2 >= tsc0).any(|&(a, n, _)| a <= addr && addr < a + n.max(1));
+        let (any, cpu) = mem!(self).writes.written_kinds_since(addr, 4, seq0);
+        let class = if cp { 0 } else if cpu { 1 } else if any { 2 } else { 3 };
+        STALE_CLASSES[!early as usize][class].fetch_add(1, Relaxed);
+        let total: u64 = STALE_CLASSES.iter().flatten().map(|c| c.load(Relaxed)).sum();
+        if total <= 40 || total.is_power_of_two() {
+            let names = ["CP write", "CPU write", "registered GPU write", "none found"];
+            let mapping = crate::mem::map_read().find(addr).map(|v| format!("{:#x}+{:#x} {:?}", v.start, v.end() - v.start, v.kind)).unwrap_or_default();
+            let counts = |i: usize| STALE_CLASSES[i].iter().map(|c| c.load(Relaxed).to_string()).collect::<Vec<_>>().join("/");
+            crate::info!(
+                "stale_diag: {} result, word {addr:#x} {then:#010x} -> {now:#010x}: {} (mapping {mapping}); so far early {} late {} (CP/CPU/GPU/none)",
+                if early { "early" } else { "late" },
+                names[class],
+                counts(0),
+                counts(1)
+            );
+        }
+    }
+
     fn bind_key(&mut self, vs: u64, ps: u64, layout: vk::DescriptorSetLayout, ctx_gen: u64) -> BindKey {
         let (cpu_epoch, epoch) = {
             let m = mem!(self);
@@ -15311,6 +15358,9 @@ impl Hooks for VkHooks {
         }
         let mut g = TimedRenderer::lock(cp.queue);
         let Some(r) = g.as_mut() else { return self.fallback.draw(cp, kind, count, index_addr) };
+        if let Some(s) = super::prepahead::take_stale() {
+            r.classify_stale(s);
+        }
         r.cx.pre_draw = pre;
         if let Err(e) = r.draw_inner(cp, kind, count, index_addr) {
             r.skipped += 1;
@@ -15335,6 +15385,9 @@ impl Hooks for VkHooks {
         }
         let mut g = TimedRenderer::lock_dispatch(cp.queue, pre.as_ref());
         let Some(r) = g.as_mut() else { return self.fallback.dispatch(cp, x, y, z) };
+        if let Some(s) = super::prepahead::take_stale() {
+            r.classify_stale(s);
+        }
         r.cx.pre_cs = pre;
         if let Err(e) = r.dispatch_inner(cp, x, y, z, None) {
             r.skipped += 1;
@@ -15423,6 +15476,9 @@ impl Hooks for VkHooks {
     }
     fn sync_write(&mut self, cp: &CommandProcessor, addr: u64, len: u64) {
         wb_log("CP write", addr, len, cp.queue as u64);
+        if crate::tune::get(crate::tune::STALE_DIAG) > 0 {
+            note_cp_write_diag(addr, len);
+        }
         // (Queued ring copies of this memory read it first.)
         super::copier::wait_overlapping(addr, len);
         let end = addr + len.max(1);
