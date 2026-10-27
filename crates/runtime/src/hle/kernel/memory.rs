@@ -73,9 +73,14 @@ fn map_common(addr_io: *mut u64, len: u64, prot: i32, flags: i32, kind: VmaKind,
     }
     let len = mem::align_up(len, PAGE);
     let hint = unsafe { *addr_io };
-    // (A fixed mapping replaces what is there.)
-    if flags & MAP_FIXED != 0 && hint % PAGE == 0 {
-        before_map_change(hint, hint.saturating_add(len), true);
+    // (A fixed mapping replaces what is there - unless it may not overwrite,
+    // when it fails instead: what is there stays, data and all. What it
+    // replaces is unmapped first: its decommits with lookups going on.)
+    if flags & MAP_FIXED != 0 && flags & MAP_NO_OVERWRITE == 0 && hint % PAGE == 0 && mem::is_guest(hint, len) {
+        before_map_change(hint, hint + len, true);
+        if crate::tune::get(crate::tune::LAZY_DISCARD) != 0 && mem::map_read().any_mapped(hint, hint + len) {
+            mem::unmap(hint, hint + len);
+        }
     }
     let mut st = MEM.write();
     let addr = match choose_addr(&st, hint, len, align, flags) {
@@ -134,7 +139,7 @@ fn batch_map(entries: *const BatchEntry, n: i32, out: *mut i32, flags: i32) -> i
             0 => map_common(&mut a, e.length, e.protection as i32, flags | MAP_FIXED, VmaKind::Direct, e.offset, 0, "batch"),
             1 => {
                 before_map_change(e.start, e.start + e.length, true);
-                MEM.write().unmap_range(e.start, e.start + e.length);
+                mem::unmap(e.start, e.start + e.length);
                 0
             }
             2 => {
@@ -253,7 +258,7 @@ sysv! {
     fn sceKernelReleaseFlexibleMemory(addr: u64, len: u64) -> i32 {
         if mem_log() { crate::info!("mem: flexible release {:#x}+{:#x}", addr, len); }
         before_map_change(addr, addr + mem::align_up(len, PAGE), true);
-        MEM.write().unmap_range(addr, addr + mem::align_up(len, PAGE));
+        mem::unmap(addr, addr + mem::align_up(len, PAGE));
         0
     }
     fn sceKernelAvailableFlexibleMemorySize(out: *mut u64) -> i32 {
@@ -265,7 +270,7 @@ sysv! {
         if addr % PAGE != 0 || len == 0 { return sce(EINVAL); }
         if mem_log() { crate::info!("mem: munmap {:#x}+{:#x}", addr, len); }
         before_map_change(addr, addr + mem::align_up(len, PAGE), true);
-        MEM.write().unmap_range(addr, addr + mem::align_up(len, PAGE));
+        mem::unmap(addr, addr + mem::align_up(len, PAGE));
         0
     }
     fn sceKernelMprotect(addr: u64, len: u64, prot: i32) -> i32 {

@@ -456,6 +456,33 @@ fn slow_map_op(what: &str, start: u64, end: u64, total: std::time::Duration, set
     }
 }
 
+/// Unmaps [start, end) (`MemState::unmap_range`) holding the mappings alone
+/// only while they change: the decommits after, the mappings downgraded to
+/// an upgradable hold -- lookups go on, other changes still wait (`tune
+/// lazy_discard`; 0: decommitted with the mappings held alone). Nothing finds
+/// the range any more by then. Decommitting the title's unmaps of 6-37 MiB
+/// took 5-13 ms each, 810 ms of the mappings held in Gaius's load (run
+/// 20261027-212844), every lookup behind them.
+pub fn unmap(start: u64, end: u64) {
+    if crate::tune::get(crate::tune::LAZY_DISCARD) == 0 {
+        return MEM.write().unmap_range(start, end);
+    }
+    let t0 = std::time::Instant::now();
+    let mut w = MEM.write();
+    let (decommit, settled) = w.unmap_vmas(start, end);
+    let held = t0.elapsed();
+    let g = parking_lot::RwLockWriteGuard::downgrade_to_upgradable(w);
+    for (a, n) in decommit {
+        host_decommit(a, n);
+    }
+    drop(g);
+    slow_map_op("unmap", start, end, held, settled);
+    MAP_DECOMMIT_US.fetch_add((t0.elapsed() - held).as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Microseconds `unmap` decommitted with lookups going on.
+static MAP_DECOMMIT_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// `slow_map_op`'s counters: operations timed, those of 1 ms and more, their
 /// microseconds holding the mappings and settling write-backs.
 static MAP_HOLDS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
@@ -467,15 +494,15 @@ static MAP_KIND: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic:
 /// the lazy write-back data unmaps dropped unread (`lazywb::discard`).
 pub fn map_hold_report() -> Option<String> {
     use std::sync::atomic::Ordering::Relaxed;
-    static LAST: Mutex<[u64; 12]> = Mutex::new([0; 12]);
+    static LAST: Mutex<[u64; 13]> = Mutex::new([0; 13]);
     let k = |i: usize| MAP_KIND[i].load(Relaxed);
-    let now = [MAP_HOLDS[0].load(Relaxed), MAP_HOLDS[1].load(Relaxed), MAP_HOLDS[2].load(Relaxed), MAP_HOLDS[3].load(Relaxed), crate::gpu::lazywb::DISCARDED[0].load(Relaxed), crate::gpu::lazywb::DISCARDED[1].load(Relaxed), k(0), k(1), k(2), k(3), k(4), k(5)];
+    let now = [MAP_HOLDS[0].load(Relaxed), MAP_HOLDS[1].load(Relaxed), MAP_HOLDS[2].load(Relaxed), MAP_HOLDS[3].load(Relaxed), crate::gpu::lazywb::DISCARDED[0].load(Relaxed), crate::gpu::lazywb::DISCARDED[1].load(Relaxed), k(0), k(1), k(2), k(3), k(4), k(5), MAP_DECOMMIT_US.load(Relaxed)];
     let mut last = LAST.lock();
-    let d: [u64; 12] = std::array::from_fn(|k| now[k].wrapping_sub(last[k]));
+    let d: [u64; 13] = std::array::from_fn(|k| now[k].wrapping_sub(last[k]));
     *last = now;
     (d[0] != 0).then(|| {
         format!(
-            "map holds/s: {} map/unmap/protect operations, {} of 1 ms or more holding the mappings {:.1} ms ({:.1} ms settling write-backs; by kind, holds/settling ms: unmap {}/{:.1}, map {}/{:.1}, protect {}/{:.1}); lazy ranges dropped unread at unmaps {} ({} KiB)",
+            "map holds/s: {} map/unmap/protect operations, {} of 1 ms or more holding the mappings {:.1} ms ({:.1} ms settling write-backs; by kind, holds/settling ms: unmap {}/{:.1}, map {}/{:.1}, protect {}/{:.1}); decommitted with lookups going on {:.1} ms; lazy ranges dropped unread at unmaps {} ({} KiB)",
             d[0],
             d[1],
             d[2] as f64 / 1e3,
@@ -486,6 +513,7 @@ pub fn map_hold_report() -> Option<String> {
             d[9] as f64 / 1e3,
             d[10],
             d[11] as f64 / 1e3,
+            d[12] as f64 / 1e3,
             d[4],
             d[5] >> 10
         )
@@ -525,6 +553,11 @@ impl MemState {
         self.vmas.range(..=addr).next_back().map(|(_, v)| v).filter(|v| addr < v.end())
     }
 
+    /// Some mapping (reserved ranges included) overlaps [start, end).
+    pub fn any_mapped(&self, start: u64, end: u64) -> bool {
+        !self.overlapping(start, end).is_empty()
+    }
+
     /// Ensures a VMA boundary exists at `addr`.
     fn split_at(&mut self, addr: u64) {
         let Some(v) = self.vmas.range(..addr).next_back().map(|(_, v)| v.clone()) else { return };
@@ -559,25 +592,38 @@ impl MemState {
     /// are left reserved only if `keep_reserved`.
     pub fn unmap_range(&mut self, start: u64, end: u64) {
         let t0 = std::time::Instant::now();
+        let (decommit, settled) = self.unmap_vmas(start, end);
+        for (a, n) in decommit {
+            host_decommit(a, n);
+        }
+        slow_map_op("unmap", start, end, t0.elapsed(), settled);
+    }
+
+    /// `unmap_range` without the decommits: the mappings in [start, end)
+    /// gone, the host ranges to decommit returned (with the time spent
+    /// settling lazy write-backs and CPU watches).
+    fn unmap_vmas(&mut self, start: u64, end: u64) -> (Vec<(u64, u64)>, std::time::Duration) {
+        let t0 = std::time::Instant::now();
         note_map_change(start, end);
-        // (The pages are decommitted below: lazily held GPU data inside
-        // the range is dropped, not read back - `lazywb::discard`.)
+        // (The pages are decommitted next: lazily held GPU data inside the
+        // range is dropped, not read back - `lazywb::discard`.)
         crate::gpu::lazywb::discard(start, end);
         crate::gpu::cpuwatch::touch(start, end - start);
         let settled = t0.elapsed();
         self.split_at(start);
         self.split_at(end);
         let keys: Vec<u64> = self.vmas.range(start..end).map(|(k, _)| *k).collect();
+        let mut decommit = Vec::new();
         for k in keys {
             let v = self.vmas.remove(&k).unwrap();
             if v.kind != VmaKind::Reserved {
-                host_decommit(v.start, v.size);
+                decommit.push((v.start, v.size));
             }
             if v.kind == VmaKind::Flexible {
                 self.flexible_used = self.flexible_used.saturating_sub(v.size);
             }
         }
-        slow_map_op("unmap", start, end, t0.elapsed(), settled);
+        (decommit, settled)
     }
 
     /// Maps [addr, addr+size). For fixed mappings any existing mapping there is replaced.
