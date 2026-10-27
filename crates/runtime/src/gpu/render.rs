@@ -13425,7 +13425,7 @@ impl Renderer {
             mip_stat(6);
             return Ok(false);
         };
-        let Some((zbuf, zoff)) = self.guest_surface_source(t.base, bytes)? else {
+        let Some((zbuf, zoff)) = self.guest_surface_source(t.base, bytes, true)? else {
             mip_stat(4);
             return Ok(false);
         };
@@ -13601,7 +13601,7 @@ impl Renderer {
     /// imported guest memory in place, or without the import a device-ring
     /// copy staged now (pending GPU writes forwarded, see `upload_guest`).
     /// None: not possible (the caller detiles on the CPU).
-    fn guest_surface_source(&mut self, base: u64, bytes: u64) -> Result<Option<(vk::Buffer, u64)>, String> {
+    fn guest_surface_source(&mut self, base: u64, bytes: u64, retry: bool) -> Result<Option<(vk::Buffer, u64)>, String> {
         if ctx().ext_host.is_some() {
             let Some((zbuf, zoff, zrange)) = self.zc_binding(base, bytes) else { return Ok(None) };
             if zrange < bytes || zoff % ctx().limits.min_storage_buffer_offset_alignment.max(4) != 0 {
@@ -13619,6 +13619,15 @@ impl Renderer {
             }
         }
         if self.cx.ring.remaining() < size + 4096 || self.cx.dring.remaining() < size + 4096 {
+            // (`retry`: a texture's detiling inside descriptor writing. When
+            // a fresh batch's rings would hold the copy -- and the detiled
+            // result, at most as large -- the command is retried there, as
+            // `dring_for_detile` has it, instead of detiling on the CPU:
+            // single 2048x2048 BC textures took 3-18 ms there in loads.)
+            let fresh = size + 4096 <= self.cx.ring.segment_size() && 2 * size + 8192 <= self.cx.dring.segment_size();
+            if retry && fresh && !self.cx.desc_retry && (self.cx.ring.remaining() < self.cx.ring.segment_size() || self.cx.dring.remaining() < self.cx.dring.segment_size()) {
+                return Err(format!("ring full: {size:#x} bytes of guest surface for GPU detiling"));
+            }
             return Ok(None);
         }
         let batch = self.cx.batch;
@@ -14209,7 +14218,7 @@ impl Renderer {
                 (m, n, step)
             }
         };
-        let Some((src, soff)) = self.guest_surface_source(key.base, total)? else { return Ok(false) };
+        let Some((src, soff)) = self.guest_surface_source(key.base, total, false)? else { return Ok(false) };
         let (set_layout, layout, _, _) = self.remap_pipes()?;
         let pipe = match self.gather8_pipe {
             Some(p) => p,
@@ -14291,7 +14300,7 @@ impl Renderer {
             self.cx.vc_why = "render target tiling";
             self.vcache_bind_ex(key.base, total, false, true)
         } else {
-            self.guest_surface_source(key.base, total)?
+            self.guest_surface_source(key.base, total, false)?
         };
         let Some((zbuf, zoff)) = dest else { return Ok(false) };
         self.begin();
