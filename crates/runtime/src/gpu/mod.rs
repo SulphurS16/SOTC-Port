@@ -941,7 +941,8 @@ fn gfx_thread() {
                 let vols: Vec<String> = render::VOLUME_STAT_NAMES.iter().zip(render::VOLUME_STATS.iter()).map(|(n, v)| format!("{n} {}", v.load(Ordering::Relaxed))).collect();
                 crate::info!("thick volume textures on the GPU (left to the CPU by reason): {} ({} MiB)", vols.join(", "), render::VOLUME_EDGE_BYTES.load(Ordering::Relaxed) >> 20);
                 let (clean, dirty) = (r.mem().writes.clean, r.mem().writes.dirty);
-                crate::info!("texture validations: {clean} unwritten, {dirty} hashed ({} MiB hashed in total)", r.hashed_bytes >> 20);
+                let lu: [u64; 3] = std::array::from_fn(|i| render::LAYER_UPLOADS[i].load(Ordering::Relaxed));
+                crate::info!("texture validations: {clean} unwritten, {dirty} hashed ({} MiB hashed in total); array textures uploaded again in their written layers alone {} times ({} layers, {} MiB)", r.hashed_bytes >> 20, lu[0], lu[1], lu[2] >> 20);
                 let hw: Vec<String> = ["first", "CPU writes", "GPU writes"].iter().zip(render::HASH_WHY.iter()).map(|(n, w)| format!("{n} {} ({} MiB)", w[0].swap(0, Ordering::Relaxed), w[1].swap(0, Ordering::Relaxed) >> 20)).collect();
                 crate::info!("texture hashes since last report by reason: {}", hw.join(", "));
                 let rw: Vec<String> = ["host", "device"].iter().zip(render::RESERVE_WHY.iter()).map(|(n, w)| format!("{n} ring {} (largest request {} KiB, {} with an empty batch)", w[0].swap(0, Ordering::Relaxed), w[1].swap(0, Ordering::Relaxed) >> 10, w[2].swap(0, Ordering::Relaxed))).collect();

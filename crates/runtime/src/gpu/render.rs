@@ -1245,6 +1245,9 @@ const RETIRE_PER_PASS: usize = 64;
 /// binding, tile map, device ring, descriptor pool).
 pub static GPU_MIP_STATS: [std::sync::atomic::AtomicU64; 8] = [const { std::sync::atomic::AtomicU64::new(0) }; 8];
 pub const GPU_MIP_STAT_NAMES: [&str; 8] = ["uploads", "element", "write-back", "layout", "binding", "tile map", "ring", "pool"];
+/// Array textures uploaded again in their written layers alone
+/// (`upload_texture_layers`; SOTC_PERF report): uploads, layers, bytes.
+pub static LAYER_UPLOADS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
 
 fn mip_stat(i: usize) {
     GPU_MIP_STATS[i].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -7763,9 +7766,16 @@ impl Renderer {
             // to the texture) that left the texture's bytes there unchanged:
             // the texture is unchanged without hashing all of it.
             let edge_only = written && !verify && since.is_some_and(|s| self.edges_unchanged(key, t.base, bytes, s));
+            // An array texture uploaded before and written since in some of
+            // its layers: those layers alone, not hashed (`tune tex_layers`).
+            let part = if written && !edge_only && !verify && !key.ty3d && depth_layers > 1 && crate::tune::get(crate::tune::TEX_LAYERS) != 0 {
+                since.and_then(|s| self.written_layers(t, depth_layers, key.levels.max(1), s))
+            } else {
+                None
+            };
             if edge_only {
                 self.edge_skips += 1;
-            } else if written || since.is_none() || verify {
+            } else if part.is_none() && (written || since.is_none() || verify) {
                 if perf_on() {
                     let why = match since {
                         None => 0,
@@ -7791,7 +7801,15 @@ impl Renderer {
             }
             self.prof[3] += t0.elapsed();
             img!(self).images.get_mut(&key).unwrap().upload_batch = batch;
-            if changed {
+            if let Some(ranges) = part {
+                self.upload_texture_layers(key, t, depth_layers, &ranges)?;
+                // (The hash no longer stands for the contents uploaded; the
+                // edge pages' bytes, as uploaded, for `edges_unchanged`.)
+                let edges = page_edges(t.base, bytes);
+                let img = img!(self).images.get_mut(&key).unwrap();
+                img.uploaded_hash = 0;
+                img.edges = edges;
+            } else if changed {
                 self.upload_texture(key, t, depth_layers.max(1))?;
                 img!(self).images.get_mut(&key).unwrap().uploaded_hash = h;
             }
@@ -9277,6 +9295,140 @@ impl Renderer {
         }
         let img = img!(self).images.get_mut(&dst_key).unwrap();
         img.view(vfmt, t.dst_sel, view_type, false, t.view_base_layer(), t.layers().max(1))
+    }
+
+    /// The layers of array texture `t` (`layers` of them, its first `levels`
+    /// levels) with pages written after stamp `since` (`writes.dirty_runs`
+    /// over each level's slices), as ranges [first, end). None when the
+    /// tracker names no page or every layer (the whole texture then).
+    fn written_layers(&mut self, t: &Tsharp, layers: u32, levels: u32, since: u64) -> Option<Vec<(u32, u32)>> {
+        let bytes = resources::texture_bytes(t, layers);
+        let runs = mem!(self).writes.dirty_runs(t.base, t.base + bytes, since);
+        if runs.is_empty() {
+            return None;
+        }
+        let mut hit = vec![false; layers as usize];
+        for l in resources::texture_layout(t, layers).iter().take(levels as usize) {
+            if l.slice_bytes == 0 {
+                continue;
+            }
+            let lo = t.base + l.offset;
+            let hi = lo + l.slice_bytes * layers as u64;
+            for &(a, b) in &runs {
+                let (a, b) = (a.max(lo), b.min(hi));
+                if a < b {
+                    let (s0, s1) = (((a - lo) / l.slice_bytes) as usize, ((b - 1 - lo) / l.slice_bytes) as usize);
+                    hit[s0..=s1].iter_mut().for_each(|h| *h = true);
+                }
+            }
+        }
+        let n = hit.iter().filter(|&&h| h).count();
+        if n == 0 || n == hit.len() {
+            return None;
+        }
+        let mut ranges = Vec::new();
+        let mut s = 0;
+        while s < hit.len() {
+            if !hit[s] {
+                s += 1;
+                continue;
+            }
+            let e = (s..hit.len()).find(|&i| !hit[i]).unwrap_or(hit.len());
+            ranges.push((s as u32, e as u32));
+            s = e;
+        }
+        Some(ranges)
+    }
+
+    /// Uploads layers `ranges` ([first, end) each) of array texture `t`
+    /// (`layers` of them), every level of the image, detiled on the CPU as
+    /// `upload_texture` does the whole texture (`tune tex_layers`).
+    fn upload_texture_layers(&mut self, key: ImageKey, t: &Tsharp, layers: u32, ranges: &[(u32, u32)]) -> Result<(), String> {
+        self.uploads += 1;
+        super::set_phase(super::phase::UPLOAD, t.base);
+        let t0 = std::time::Instant::now();
+        let (bpp, block) = resources::element_bits(t.dfmt);
+        let eb = (bpp / 8) as usize;
+        let lv: Vec<tiling::MipLevel> = resources::texture_layout(t, layers).into_iter().take(key.levels.max(1) as usize).collect();
+        // (Per range, level after level, each with the range's layers: one
+        // region apiece, offsets relative to the staged data's start.)
+        let mut data: Vec<u8> = Vec::new();
+        let mut regions: smallvec::SmallVec<[vk::BufferImageCopy; 16]> = smallvec::SmallVec::new();
+        let mut src = Vec::new();
+        for &(s0, s1) in ranges {
+            for (li, l) in lv.iter().enumerate() {
+                let per_layer = l.width as usize * l.height as usize * eb;
+                let start = data.len();
+                data.resize(start + per_layer * (s1 - s0) as usize, 0);
+                src.resize(l.slice_bytes as usize, 0);
+                for s in s0..s1 {
+                    resources::copy_from_guest(&mut src, t.base + l.offset + l.slice_bytes * s as u64);
+                    let at = start + (s - s0) as usize * per_layer;
+                    tiling::detile_slice(&src, &mut data[at..at + per_layer], l.width, l.height, l.pitch, l.pheight, bpp, l.mode);
+                }
+                regions.push(vk::BufferImageCopy {
+                    buffer_offset: start as u64,
+                    buffer_row_length: l.width * block,
+                    buffer_image_height: l.height * block,
+                    image_subresource: vk::ImageSubresourceLayers { aspect_mask: vk::ImageAspectFlags::COLOR, mip_level: li as u32, base_array_layer: s0, layer_count: s1 - s0 },
+                    image_offset: vk::Offset3D::default(),
+                    image_extent: vk::Extent3D { width: (t.width >> li).max(1), height: (t.height >> li).max(1), depth: 1 },
+                });
+            }
+        }
+        self.prof[4] += t0.elapsed();
+        let n: u64 = ranges.iter().map(|&(a, b)| (b - a) as u64).sum();
+        LAYER_UPLOADS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        LAYER_UPLOADS[1].fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+        LAYER_UPLOADS[2].fetch_add(data.len() as u64, std::sync::atomic::Ordering::Relaxed);
+        if perf_on() {
+            let s = format!("{:#x} {}x{}x{} dfmt {} nfmt {} tiling {} ({} of its layers, {} KiB)", t.base, t.width, t.height, layers, t.dfmt, t.nfmt, t.tiling_index, n, data.len() >> 10);
+            let mut g = UPLOAD_SITES.lock();
+            let e = g.get_or_insert_with(HashMap::new).entry(s).or_default();
+            e.0 += 1;
+            e.1 += t0.elapsed().as_micros() as u64;
+        }
+        // (As `upload_texture`: 12-byte texels at multiples of 48, large
+        // data in a staging buffer of its own.)
+        let pad = if bpp == 96 { 32 } else { 0 };
+        let (buf, off) = if own_staging(data.len() as u64 + pad, self.cx.ring.segment_size()) {
+            let (sb, sm, sp) = ctx().host_buffer(data.len() as u64, vk::BufferUsageFlags::TRANSFER_SRC).map_err(|e| format!("staging buffer for layers of the texture {:#x}: {e}", t.base))?;
+            unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), sp, data.len()) };
+            self.retired.push((self.open_seq, Retired::Buffer(sb, sm)));
+            self.own_staging += 1;
+            (sb, 0)
+        } else {
+            let Some(off) = self.cx.ring.alloc(data.len() as u64 + pad) else {
+                return Err(format!("upload ring full: {:#x} bytes of layers of texture {:#x} (segment {:#x})", data.len(), t.base, self.cx.ring.segment_size()));
+            };
+            let off = if pad != 0 { off.next_multiple_of(48) } else { off };
+            self.cx.ring.write(off, &data);
+            (self.cx.ring.buffer, off)
+        };
+        for r in regions.iter_mut() {
+            r.buffer_offset += off;
+        }
+        self.begin();
+        self.end_rendering();
+        if self.cx.barrier_needed {
+            full_barrier!(self);
+            self.cx.barrier_needed = false;
+        }
+        unsafe {
+            REC.cmd_copy_buffer_to_image(self.cx.cmd, buf, img!(self).images[&key].image, vk::ImageLayout::GENERAL, &regions);
+        }
+        unordered!(self);
+        self.mark(|| "texture upload (layers)".into());
+        // (`SOTC_GPU_TEX_VERIFY=<n>`: the whole image read back at the next
+        // flip and compared with the CPU detiler's result, as for the GPU
+        // path -- layers the title writes meanwhile differ there.)
+        static VERIFY: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+        static QUEUED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let verify = *VERIFY.get_or_init(|| std::env::var("SOTC_GPU_TEX_VERIFY").ok().and_then(|v| v.parse().ok()).unwrap_or(0));
+        if verify > 0 && QUEUED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < verify {
+            VERIFY_QUEUE.lock().push((key, *t, layers));
+        }
+        Ok(())
     }
 
     fn upload_texture(&mut self, key: ImageKey, t: &Tsharp, layers: u32) -> Result<(), String> {
@@ -13371,7 +13523,16 @@ impl Renderer {
             self.begin();
             self.end_rendering();
             full_barrier!(self);
-            let Some(host) = (self.cx.ring.remaining() >= total + 4096).then(|| self.cx.ring.alloc(total)).flatten() else { continue };
+            // (Larger than the ring has room for -- SotC's 85 MiB layered
+            // BC3 array: a host buffer of its own, freed after the check.)
+            let ring = (self.cx.ring.remaining() >= total + 4096).then(|| self.cx.ring.alloc(total)).flatten();
+            let (dst, base_ptr, host, own) = match ring {
+                Some(off) => (self.cx.ring.buffer, self.cx.ring.ptr, off, None),
+                None => match ctx().host_buffer(total, vk::BufferUsageFlags::TRANSFER_DST) {
+                    Ok((b, m, p)) => (b, p, 0, Some((b, m))),
+                    Err(_) => continue,
+                },
+            };
             let mut regions: smallvec::SmallVec<[vk::BufferImageCopy; 16]> = smallvec::SmallVec::new();
             let mut pos = host;
             for (i, l) in levels.iter().enumerate() {
@@ -13385,16 +13546,34 @@ impl Renderer {
                 });
                 pos += l.width as u64 * l.height as u64 * eb * layers as u64;
             }
-            unsafe { REC.cmd_copy_image_to_buffer(self.cx.cmd, image, vk::ImageLayout::GENERAL, self.cx.ring.buffer, &regions) };
-            let ring_ptr = self.cx.ring.ptr;
+            unsafe { REC.cmd_copy_image_to_buffer(self.cx.cmd, image, vk::ImageLayout::GENERAL, dst, &regions) };
             self.flush();
-            let gpu = unsafe { std::slice::from_raw_parts(ring_ptr.add(host as usize), total as usize) };
+            let gpu = unsafe { std::slice::from_raw_parts(base_ptr.add(host as usize), total as usize) };
             let cpu = resources::read_texture(&t, layers);
             let n = (total as usize).min(cpu.len());
             let bad = gpu[..n].iter().zip(&cpu[..n]).filter(|(a, b)| a != b).count();
             let first = gpu[..n].iter().zip(&cpu[..n]).position(|(a, b)| a != b);
+            // (Which layers differ, for layered textures checked whole.)
+            let mut bad_layers = Vec::new();
+            if layers > 1 && bad > 0 {
+                let mut at = 0usize;
+                for l in &levels {
+                    let per = l.width as usize * l.height as usize * eb as usize;
+                    for s in 0..layers as usize {
+                        let r = at + s * per..(at + (s + 1) * per).min(n);
+                        if r.start < r.end && gpu[r.clone()] != cpu[r] && !bad_layers.contains(&s) {
+                            bad_layers.push(s);
+                        }
+                    }
+                    at += per * layers as usize;
+                }
+            }
+            if let Some((b, m)) = own {
+                unsafe { ctx().device.destroy_buffer(b, None) };
+                ctx().free(m);
+            }
             crate::info!(
-                "GPU mip detiling check {:#x} {}x{}x{} levels {} dfmt {} tiling {}: {} of {} bytes differ{}",
+                "GPU mip detiling check {:#x} {}x{}x{} levels {} dfmt {} tiling {}: {} of {} bytes differ{}{}",
                 t.base,
                 t.width,
                 t.height,
@@ -13404,7 +13583,8 @@ impl Renderer {
                 t.tiling_index,
                 bad,
                 n,
-                first.map(|p| format!(" (first at byte {p})")).unwrap_or_default()
+                first.map(|p| format!(" (first at byte {p})")).unwrap_or_default(),
+                if bad_layers.is_empty() { String::new() } else { format!(" in layers {bad_layers:?}") }
             );
         }
     }

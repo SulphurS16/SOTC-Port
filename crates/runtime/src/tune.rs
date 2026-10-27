@@ -1335,7 +1335,15 @@ pub const CS_STOP_EVERY: usize = 205;
 /// (-015705).
 pub const LATE_FWD: usize = 206;
 
-const TABLE: [(&str, &str, i64); 207] = [
+/// An array texture uploaded before and written since in some of its layers
+/// is uploaded again in those layers alone, without hashing it whole
+/// (`render::written_layers`; `SOTC_TEX_LAYERS`, 1; 0: the whole texture is
+/// hashed and uploaded). SotC streams its 85 MiB 1024x1024x64 BC3 array a
+/// layer at a time: each whole upload read and detiled it on the graphics
+/// thread, 80-740 ms, 2-4 times a second in loads (run 20261027-123158).
+pub const TEX_LAYERS: usize = 207;
+
+const TABLE: [(&str, &str, i64); 208] = [
     ("inbatch", "SOTC_INBATCH_WAITS", 1),
     ("batch_max", "SOTC_BATCH_MAX", 128),
     ("batch_idle", "SOTC_BATCH_IDLE", 64),
@@ -1543,6 +1551,7 @@ const TABLE: [(&str, &str, i64); 207] = [
     ("ww_clock", "SOTC_WW_CLOCK", 1),
     ("cs_stop_every", "SOTC_CS_STOP_EVERY", 16),
     ("late_fwd", "SOTC_LATE_FWD", 1),
+    ("tex_layers", "SOTC_TEX_LAYERS", 1),
 ];
 const UNSET: i64 = i64::MIN;
 static VALUES: [AtomicI64; TABLE.len()] = [const { AtomicI64::new(UNSET) }; TABLE.len()];
