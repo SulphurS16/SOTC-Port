@@ -1109,6 +1109,9 @@ pub static DEBUG_CAPTURES: Mutex<Option<CaptureSpecs>> = Mutex::new(None);
 /// shader is named by its address or by its key without captures (the hash
 /// in its dump's .spv name, stable across runs).
 fn debug_capture(addr: u64, base_key: u64) -> Vec<(u32, u32, bool)> {
+    if !shader_debug() {
+        return Vec::new();
+    }
     let mut g = DEBUG_CAPTURES.lock();
     let specs = g.get_or_insert_with(|| std::env::var("SOTC_PS_DEBUG").map(|v| parse_debug_capture(&v)).unwrap_or_default());
     specs.iter().find(|(a, _)| *a == addr || *a == base_key).map(|(_, c)| c.clone()).unwrap_or_default()
@@ -1129,6 +1132,9 @@ pub fn parse_cmp_invert(v: &str) -> Vec<(u64, Vec<u32>)> {
 }
 
 fn debug_invert(addr: u64) -> Vec<u32> {
+    if !shader_debug() {
+        return Vec::new();
+    }
     CMP_INVERT.lock().iter().find(|(a, _)| *a == addr).map(|(_, p)| p.clone()).unwrap_or_default()
 }
 
@@ -1158,6 +1164,30 @@ pub fn parse_vs_captures(v: &str) -> Vec<(u32, u32, bool)> {
         .collect()
 }
 
+/// Whether any shader debugging is configured (`debug_vs_pos`,
+/// `debug_invert`, `debug_capture`): 0 not looked at yet, 1 none, 2 some.
+/// Their lookups (locks, a clone of `VsDebug`) ran for every stage a
+/// preparation specializes (~0.4% of the graphics thread, run
+/// 20261027-074731) with nothing configured.
+static SHADER_DEBUG: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+fn shader_debug() -> bool {
+    match SHADER_DEBUG.load(std::sync::atomic::Ordering::Relaxed) {
+        0 => {
+            let some = ["SOTC_VS_POS", "SOTC_VS_CAPTURE", "SOTC_PS_DEBUG"].iter().any(|v| std::env::var_os(v).is_some()) || VS_DEBUG.lock().as_ref().is_some_and(|d| !d.addrs.is_empty()) || !CMP_INVERT.lock().is_empty() || DEBUG_CAPTURES.lock().as_ref().is_some_and(|c| !c.is_empty());
+            SHADER_DEBUG.store(if some { 2 } else { 1 }, std::sync::atomic::Ordering::Relaxed);
+            some
+        }
+        v => v == 2,
+    }
+}
+
+/// A control command configured shader debugging (`vsdebug`, `cmpinvert`,
+/// `psdebug`): the lookups run from now on.
+pub fn note_shader_debug() {
+    SHADER_DEBUG.store(2, std::sync::atomic::Ordering::Relaxed);
+}
+
 pub fn vs_debug() -> VsDebug {
     VS_DEBUG
         .lock()
@@ -1177,7 +1207,7 @@ pub fn debug_vs_capture() -> Vec<(u32, u32, bool)> {
 
 /// Whether the vertex shader at `addr` is debugged (`VsDebug::addrs`).
 pub fn debug_vs_pos(addr: u64) -> bool {
-    vs_debug().addrs.contains(&addr)
+    shader_debug() && vs_debug().addrs.contains(&addr)
 }
 
 /// Translations by how their control flow was emitted (`ControlFlow`:

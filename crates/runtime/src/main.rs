@@ -430,6 +430,7 @@ fn poll_control(path: &Path, offset: &mut u64) {
                     Err("vsdebug <vs addr> [inst] [<pc>:v<N>,...] | -".to_string())
                 } else {
                     *gpu::shaders::VS_DEBUG.lock() = Some(d);
+                    gpu::shaders::note_shader_debug();
                     Ok(())
                 }
             }
@@ -704,6 +705,7 @@ fn poll_control(path: &Path, offset: &mut u64) {
                 // cmpinvert <shader>:<pc>[:<pc>...][;...] ("cmpinvert -" clears):
                 // those compares give the opposite result.
                 *gpu::shaders::CMP_INVERT.lock() = gpu::shaders::parse_cmp_invert(parts.next().unwrap_or(""));
+                gpu::shaders::note_shader_debug();
                 Ok(())
             }
             "skipps" => {
@@ -727,6 +729,7 @@ fn poll_control(path: &Path, offset: &mut u64) {
                 // psdebug <ps>:<pc>:v<N>[:<pc>:v<M>][;...]: that pixel shader exports
                 // v[N..N+2] as captured after pc instead of its colors ("psdebug -" clears).
                 *gpu::shaders::DEBUG_CAPTURES.lock() = Some(gpu::shaders::parse_debug_capture(parts.next().unwrap_or("")));
+                gpu::shaders::note_shader_debug();
                 Ok(())
             }
             "dumpbases" => {
