@@ -1542,11 +1542,23 @@ const TABLE: [(&str, &str, i64); 207] = [
 const UNSET: i64 = i64::MIN;
 static VALUES: [AtomicI64; TABLE.len()] = [const { AtomicI64::new(UNSET) }; TABLE.len()];
 
+/// (Inlined: one relaxed load where it is read. As a call it was ~3% of the
+/// graphics thread at Gaius - hot paths read tunables per page and per
+/// binding, and codegen units do not inline across modules unasked; run
+/// 20261027-072402.)
+#[inline]
 pub fn get(i: usize) -> i64 {
     let v = VALUES[i].load(Ordering::Relaxed);
     if v != UNSET {
         return v;
     }
+    from_env(i)
+}
+
+/// `get`'s first read of a tunable: its environment variable or default.
+#[cold]
+#[inline(never)]
+fn from_env(i: usize) -> i64 {
     let (_, env, default) = TABLE[i];
     let v = std::env::var(env).ok().and_then(|s| s.parse().ok()).unwrap_or(default);
     VALUES[i].store(v, Ordering::Relaxed);

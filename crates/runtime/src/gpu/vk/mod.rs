@@ -164,10 +164,13 @@ pub fn report_device_lost() {
     });
 }
 
+/// (Inlined: hot paths ask for it per binding; see `tune::get`.)
+#[inline]
 pub fn ctx() -> &'static Ctx {
     CTX.get().expect("Vulkan not initialized")
 }
 
+#[inline]
 pub fn try_ctx() -> Option<&'static Ctx> {
     CTX.get()
 }
