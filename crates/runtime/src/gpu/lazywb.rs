@@ -234,6 +234,47 @@ fn protect_runs(st: &mut Stats, runs: &[(u64, u64)], prot: u32) -> bool {
     runs.iter().fold(true, |ok, &(a, b)| protect(st, a, b, prot) && ok)
 }
 
+/// Makes `runs` inaccessible, all or none: when one cannot be (pages there
+/// not committed), those done already are made accessible again. An entry
+/// is protected as a whole or not at all -- `fault` declines accesses to an
+/// unprotected entry's pages, so a run left inaccessible under an entry
+/// marked accessible would end the process at the next read there.
+fn protect_all(st: &mut Stats, runs: &[(u64, u64)]) -> bool {
+    for (i, &(a, b)) in runs.iter().enumerate() {
+        if !protect(st, a, b, PAGE_NOACCESS) {
+            let err = unsafe { windows_sys::Win32::Foundation::GetLastError() };
+            protect_runs(st, &runs[..i], PAGE_READWRITE);
+            static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            if N.fetch_add(1, Ordering::Relaxed) < 20 {
+                crate::warn!("lazy write-back: {a:#x}-{b:#x} (run {} of {}) could not be protected (error {err}): the range stays accessible", i + 1, runs.len());
+            }
+            return false;
+        }
+    }
+    true
+}
+
+/// The tracking state at `addr`, for exception reports: the entry holding
+/// it, lazy or eager, protected, its hot blocks.
+pub fn explain(addr: u64) -> String {
+    let Some(g) = STATE.try_lock_for(std::time::Duration::from_millis(50)) else { return "state held".into() };
+    match g.entries.range(..=addr).next_back() {
+        Some((&lo, e)) if addr < e.end => {
+            let page = addr & !0xFFF;
+            format!(
+                "in {lo:#x}-{:#x}: {}{}, {} touches, {} hot blocks{}",
+                e.end,
+                if e.lazy.is_some() { "lazy" } else { "eager" },
+                if e.protected { ", protected" } else { "" },
+                e.strikes,
+                e.hot.len(),
+                if e.hot_holds(lo, page, page + 0x1000) { " (this page's block hot)" } else { "" }
+            )
+        }
+        _ => "untracked".into(),
+    }
+}
+
 /// Runs `f` with the state locked when no tracked range overlaps [lo, hi)
 /// that keeps pages inaccessible now (`tune arm_tracked` 1; 0: no tracked
 /// range at all): the write protection of cold blocks (cpuwatch.rs) arms
@@ -593,7 +634,7 @@ pub fn after_write(addr: u64, size: u64, mirror: bool) {
         // stay accessible.)
         super::cpuwatch::touch(lo, hi - lo);
         let runs = e.cold_runs(lo);
-        e.protected = protect_runs(stats, &runs, PAGE_NOACCESS);
+        e.protected = protect_all(stats, &runs);
         if e.protected {
             for &(a, b) in &runs {
                 cover(a, b, true);
@@ -849,5 +890,37 @@ mod tests {
         assert_eq!(source(lo - 0x1000, 0x10), None);
         SOURCES.lock().remove(&lo);
         assert_eq!(source(lo + 0x1000, 0x100), None);
+    }
+
+    /// `protect_all`: a run that cannot be protected (a page there not
+    /// committed) leaves every run accessible, none inaccessible.
+    #[test]
+    fn protect_all_or_none() {
+        use windows_sys::Win32::System::Memory::{MEM_DECOMMIT, MEM_RELEASE, MEM_RESERVE, VirtualAlloc, VirtualFree};
+        let protection = |a: u64| {
+            let mut mbi: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+            unsafe { VirtualQuery(a as _, &mut mbi, std::mem::size_of::<MEMORY_BASIC_INFORMATION>()) };
+            mbi.Protect
+        };
+        unsafe {
+            let p = VirtualAlloc(std::ptr::null(), 0x4000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) as u64;
+            assert_ne!(p, 0);
+            let mut st = Stats::default();
+            // (All committed: each run inaccessible.)
+            assert!(protect_all(&mut st, &[(p, p + 0x1000), (p + 0x2000, p + 0x3000)]));
+            assert_eq!(protection(p), PAGE_NOACCESS);
+            assert_eq!(protection(p + 0x2000), PAGE_NOACCESS);
+            assert_eq!(protection(p + 0x1000), PAGE_READWRITE);
+            protect_runs(&mut st, &[(p, p + 0x1000), (p + 0x2000, p + 0x3000)], PAGE_READWRITE);
+            // (The third run holds a page not committed: the first two are
+            // made accessible again.)
+            VirtualFree(p as _, 0x1000, MEM_DECOMMIT);
+            let q = p + 0x1000;
+            assert!(!protect_all(&mut st, &[(q, q + 0x1000), (q + 0x1000, q + 0x2000), (p, p + 0x1000)]));
+            assert_eq!(protection(q), PAGE_READWRITE);
+            assert_eq!(protection(q + 0x1000), PAGE_READWRITE);
+            assert_eq!(protection(q + 0x2000), PAGE_READWRITE);
+            VirtualFree(p as _, 0, MEM_RELEASE);
+        }
     }
 }

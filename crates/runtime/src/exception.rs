@@ -792,6 +792,55 @@ unsafe fn handle_single_step(ctx: &mut CONTEXT) -> bool {
     true
 }
 
+/// One of our own threads (a ring copy, a write-back) faulted on guest
+/// memory no protection of ours claimed (`lazywb`, `cpuwatch` declined):
+/// when the page is committed and its guest mapping allows the access, a
+/// protection of ours there is stale -- the page is made accessible as the
+/// mapping says and the access retried, logged with the page's state, the
+/// mapping and the lazy write-back's view (an inconsistency to find; run
+/// 20261027-114404 lost the process to a GPU-copy read of 0x1080217000).
+/// False otherwise (the title's own inaccessible memory: passed on).
+unsafe fn recover_host_fault(addr: u64, write: bool, rip: u64) -> bool {
+    use windows_sys::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, MEM_COMMIT, VirtualProtect, VirtualQuery};
+    if !crate::mem::is_guest(addr, 1) {
+        return false;
+    }
+    unsafe {
+        let page = addr & !0xFFF;
+        let mut mbi: MEMORY_BASIC_INFORMATION = std::mem::zeroed();
+        let q = VirtualQuery(page as _, &mut mbi, std::mem::size_of::<MEMORY_BASIC_INFORMATION>());
+        // (The copies hold the map shared while they run: a recursive read,
+        // never queued behind a writer.)
+        let vma = crate::mem::MEM.try_read_recursive().and_then(|m| m.find(addr).map(|v| (v.start, v.end(), v.kind, v.prot)));
+        let prot = vma.filter(|v| v.2 != crate::mem::VmaKind::Reserved).map(|v| crate::mem::win_prot(v.3));
+        // (Readable: READONLY, READWRITE, WRITECOPY and their EXECUTE forms;
+        // writable: READWRITE, WRITECOPY and theirs.)
+        let allowed = prot.is_some_and(|p| p & if write { 0xCC } else { 0xEE } != 0);
+        let mut old = 0u32;
+        let ok = q != 0 && mbi.State == MEM_COMMIT && allowed && VirtualProtect(page as _, 0x1000, prot.unwrap_or(0), &mut old) != 0;
+        static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        if N.fetch_add(1, Ordering::Relaxed) < 32 {
+            crate::error!(
+                "{} of guest {addr:#x} by {} [{}] faulted with no protection of ours claiming it: page state {:#x}, protection {:#x} (region {:#x}+{:#x}), mapping {}, lazy write-back {}; {}",
+                if write { "a write" } else { "a read" },
+                describe(rip),
+                crate::log::thread_name(),
+                mbi.State,
+                mbi.Protect,
+                mbi.BaseAddress as u64,
+                mbi.RegionSize,
+                match vma {
+                    Some((s, e, k, p)) => format!("{s:#x}-{e:#x} {k:?} prot {p:#x}"),
+                    None => "none (or the map held)".into(),
+                },
+                crate::gpu::lazywb::explain(addr),
+                if ok { "made accessible, retried" } else { "passed on" }
+            );
+        }
+        ok
+    }
+}
+
 unsafe extern "system" fn veh(info: *mut EXCEPTION_POINTERS) -> i32 {
     unsafe {
         let rec = &*(*info).ExceptionRecord;
@@ -842,6 +891,9 @@ unsafe extern "system" fn veh(info: *mut EXCEPTION_POINTERS) -> i32 {
                 return -1;
             }
             if crate::gpu::wbprobe::fault(rec.ExceptionInformation[1] as u64, rec.ExceptionInformation[0] == 1, rip, || format!("{} [{}]", describe(rip), crate::log::thread_name())) {
+                return -1;
+            }
+            if rec.ExceptionInformation[0] != 8 && crate::thread::current().is_none() && recover_host_fault(rec.ExceptionInformation[1] as u64, rec.ExceptionInformation[0] == 1, rip) {
                 return -1;
             }
         }
