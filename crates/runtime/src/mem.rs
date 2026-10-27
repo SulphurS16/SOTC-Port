@@ -123,8 +123,33 @@ pub static MAP_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64:
 /// whole address space when too many accumulate.
 static MAP_CHANGES: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
 
+/// The latest mapping changes with the generation each made (`MAP_GEN`
+/// changes under its lock): caches keyed by the generation stay valid for
+/// ranges no later change touched (`unchanged_since`).
+static MAP_LOG: Mutex<std::collections::VecDeque<(u64, u64, u64)>> = Mutex::new(std::collections::VecDeque::new());
+const MAP_LOG_LEN: usize = 256;
+
+/// Whether no mapping change after generation `since` touched [lo, hi):
+/// the current generation when so, None when one did or the log no longer
+/// reaches back that far.
+pub fn unchanged_since(since: u64, lo: u64, hi: u64) -> Option<u64> {
+    let log = MAP_LOG.lock();
+    let now = MAP_GEN.load(std::sync::atomic::Ordering::SeqCst);
+    if log.front().is_none_or(|e| e.0 > since + 1) && now != since {
+        return None;
+    }
+    log.iter().filter(|e| e.0 > since).all(|&(_, a, b)| b <= lo || hi <= a).then_some(now)
+}
+
 fn note_map_change(start: u64, end: u64) {
-    MAP_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    {
+        let mut log = MAP_LOG.lock();
+        let g = MAP_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+        if log.len() >= MAP_LOG_LEN {
+            log.pop_front();
+        }
+        log.push_back((g, start, end));
+    }
     let mut c = MAP_CHANGES.lock();
     if c.len() >= 1024 {
         c.clear();
@@ -820,6 +845,24 @@ pub fn process_commit() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mapping_changes_by_range() {
+        // (Ranges no other test maps: changes made meanwhile elsewhere
+        // leave these answers as they are.)
+        let (a, b) = (0x7f00_0000_0000u64, 0x7f10_0000_0000u64);
+        let g0 = MAP_GEN.load(std::sync::atomic::Ordering::SeqCst);
+        note_map_change(a, a + 0x1000);
+        assert!(unchanged_since(g0, b, b + 0x40_0000).is_some_and(|now| now > g0));
+        assert_eq!(unchanged_since(g0, a, a + 0x40_0000), None);
+        let g1 = MAP_GEN.load(std::sync::atomic::Ordering::SeqCst);
+        assert!(unchanged_since(g1, a, a + 0x40_0000).is_some());
+        // (A generation the log no longer reaches: unknown.)
+        for k in 0..MAP_LOG_LEN as u64 + 2 {
+            note_map_change(b + (k << 20), b + (k << 20) + 0x1000);
+        }
+        assert_eq!(unchanged_since(g1, a, a + 0x1000), None);
+    }
 
     /// Cost of GetWriteWatch(RESET) by range size and dirty pages (run with
     /// `cargo test --release write_watch_cost -- --ignored --nocapture`).

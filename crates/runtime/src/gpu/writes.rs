@@ -203,12 +203,17 @@ impl WriteTracker {
     /// queried from the next look on: writes to it come after the mapping).
     fn mapped_bits(&mut self, c: u64) -> u64 {
         let generation = mem::MAP_GEN.load(std::sync::atomic::Ordering::SeqCst);
-        if let Some(&(g, bits)) = self.mapped.get(&c) {
-            if g == generation {
-                return bits;
+        let (lo, hi) = (c << CHUNK_SHIFT, (c + 1) << CHUNK_SHIFT);
+        if let Some(e) = self.mapped.get_mut(&c) {
+            if e.0 == generation {
+                return e.1;
+            }
+            // (Mapping changes elsewhere leave the chunk's bits as they were.)
+            if let Some(now) = mem::unchanged_since(e.0, lo, hi) {
+                e.0 = now;
+                return e.1;
             }
         }
-        let (lo, hi) = (c << CHUNK_SHIFT, (c + 1) << CHUNK_SHIFT);
         let mut bits = 0u64;
         {
             let st = mem::map_read();
@@ -582,6 +587,9 @@ impl WriteTracker {
         let skip = if crate::tune::get(crate::tune::WW_PRETEND) != 0 { u64::MAX } else { 0 };
         let only_mapped = self.skip_unmapped && crate::tune::get(crate::tune::WW_UNMAPPED) != 0;
         let mut runs: smallvec::SmallVec<[(u64, u64); 4]> = smallvec::SmallVec::new();
+        // (Counted here, added once: atomics per block were ~0.3% of the
+        // graphics thread over large ranges.)
+        let (mut unmapped_n, mut lazy_n) = (0u64, 0u64);
         let mut b = first;
         while b <= last {
             let c = b >> (CHUNK_SHIFT - BLOCK_SHIFT);
@@ -600,10 +608,10 @@ impl WriteTracker {
                 } else if q[i] < required && unmapped >> i & 1 != 0 {
                     // (No CPU write can reach it: neither queried nor armed.)
                     q[i] = epoch;
-                    UNMAPPED_SKIPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    unmapped_n += 1;
                 } else if q[i] < required && lazy_ok >> i & 1 != 0 && lazywb::covered(b) {
                     q[i] = epoch;
-                    LAZY_SKIPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    lazy_n += 1;
                 } else if q[i] < required {
                     q[i] = epoch;
                     match runs.last_mut() {
@@ -613,6 +621,12 @@ impl WriteTracker {
                 }
                 b += 1;
             }
+        }
+        if unmapped_n != 0 {
+            UNMAPPED_SKIPS.fetch_add(unmapped_n, std::sync::atomic::Ordering::Relaxed);
+        }
+        if lazy_n != 0 {
+            LAZY_SKIPS.fetch_add(lazy_n, std::sync::atomic::Ordering::Relaxed);
         }
         runs
     }

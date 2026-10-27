@@ -1797,7 +1797,12 @@ fn perf_log(prev: &mut Option<PerfSnap>) {
         }
         // (The submission clock's ticks by source, `tune ww_clock`.)
         let ct: [u64; 4] = std::array::from_fn(|i| CLOCK_TICKS[i].swap(0, Ordering::Relaxed));
-        crate::info!("submission clock ticks/s: graphics {}, doorbells {}, CP memory accesses {}, waits met by memory {}; tune ww_clock {}", ct[0], ct[1], ct[2], ct[3], crate::tune::get(crate::tune::WW_CLOCK));
+        // (Guest mapping changes: each made the write tracker's per-chunk
+        // mapping caches look again, `unchanged_since`.)
+        static LAST_MAP_GEN: AtomicU64 = AtomicU64::new(0);
+        let mg = crate::mem::MAP_GEN.load(Ordering::Relaxed);
+        let map_changes = mg.saturating_sub(LAST_MAP_GEN.swap(mg, Ordering::Relaxed));
+        crate::info!("submission clock ticks/s: graphics {}, doorbells {}, CP memory accesses {}, waits met by memory {}; tune ww_clock {}; guest mapping changes {map_changes}", ct[0], ct[1], ct[2], ct[3], crate::tune::get(crate::tune::WW_CLOCK));
         // (SOTC_PERF=2) Draws as in the previous frame.
         if render::perf_detail() {
             let s: [u64; 3] = std::array::from_fn(|i| render::DRAW_SIG_STATS[i].swap(0, Ordering::Relaxed));
