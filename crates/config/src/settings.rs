@@ -42,11 +42,10 @@ pub enum Filter {
 pub enum FrameCap {
     /// The game's own limit (its flip rate: 30 fps in play).
     Game,
-    /// Up to 60 fps with the game's time step snapped to 1/60 s -- needs a
-    /// title patch this game does not have yet (`title_patches::
-    /// set_step_60`): the game's own limit stays.
+    /// The game's own 60 fps mode (its `TargetFramesPerSeconds` ConVar set
+    /// to FPS_60 at start: the title then flips at 60 Hz in play).
     Fps60,
-    /// No limit (testing: the game's speed above its own rate unchecked).
+    /// The game's unlocked mode (FPS_Unlocked) and no limit of the port's.
     Off,
 }
 
@@ -322,10 +321,12 @@ vsync = on
 scaling = fit
 # smooth (bilinear) or sharp (nearest pixel) scaling.
 filter = smooth
-# game = the game's own frame-rate limit (30 fps in play); 60 = a 60 fps
-# limit -- not available for this game yet: the game's own limit stays;
-# off = no limit (for testing only: whether the game keeps its speed above
-# its own rate has not been checked).
+# game = the game's own frame-rate limit (30 fps in play); 60 = the game's
+# own 60 fps mode (as on a PS4 Pro), for machines that draw 60 frames a
+# second -- some of Wander's movement is tuned per frame for it and responds
+# more slowly when fewer frames are drawn; off = the game's unlocked mode, no
+# limit. The game keeps real-time speed while it draws at least 10 frames a
+# second.
 frame_cap = game
 # The first time the game shows an effect, its shader is compiled: wait =
 # the game pauses for a moment until it is ready; skip = the frame is drawn
@@ -433,7 +434,7 @@ impl Settings {
                     "game" | "30" => s.frame_cap = FrameCap::Game,
                     "60" => s.frame_cap = FrameCap::Fps60,
                     "off" | "uncapped" | "0" => s.frame_cap = FrameCap::Off,
-                    _ => errs.push(bad("game or 60 (other limits are not tested yet)")),
+                    _ => errs.push(bad("game, 60 or off")),
                 },
                 "new_shaders" => match lv.as_str() {
                     "wait" => s.new_shaders = NewShaders::Wait,

@@ -1049,7 +1049,20 @@ fn main() {
         hle::kernel::fs::ensure_dir(&rt.join(d));
     }
     let mut app_layers = app_dirs.clone();
-    if let Some(l) = title_args_layer(&app_dirs, &rt.join("app0-args"), &cfg.title_defaults, &cfg.title_args) {
+    // The frame-rate limit (settings.txt `frame_cap`, `tune frame_cap`) is the
+    // title's own mode, its `TargetFramesPerSeconds` ConVar (EFramesPerSecond:
+    // 0 unlocked, 1 60 fps, 2 30 -- a base PS4's --, 3 20): its frame step
+    // (0x25ae80) hands it to the video output (0x95ef0), which sets the flip
+    // rate from it -- 60 Hz for 0 and 1 (`con TargetFramesPerSeconds 1` in
+    // gameplay, run 20261027-224428: sceVideoOutSetFlipRate(0)). Menus run at
+    // 60 Hz in every mode (the UI manager's override).
+    let mut title_defaults = cfg.title_defaults.clone();
+    match hle::libs::videoout::frame_cap() {
+        config::FrameCap::Fps60 => title_defaults.push("+TargetFramesPerSeconds=1".to_string()),
+        config::FrameCap::Off => title_defaults.push("+TargetFramesPerSeconds=0".to_string()),
+        config::FrameCap::Game => {}
+    }
+    if let Some(l) = title_args_layer(&app_dirs, &rt.join("app0-args"), &title_defaults, &cfg.title_args) {
         app_layers.insert(0, l);
     }
     hle::kernel::fs::mount("/app0", app_layers.clone(), false);

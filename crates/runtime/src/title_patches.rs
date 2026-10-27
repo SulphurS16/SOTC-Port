@@ -22,8 +22,9 @@
 //! pages, clear in gameplay and cutscenes (run 20261024-161506: left click
 //! chose Continue in the main menu, Escape paused and went back).
 //! Another port frame-rate patches this module held in the imported revision
-//! are not applicable and were removed; frame-rate options for this title do not
-//! exist yet (`target_fps` is always `None`).
+//! are not applicable and were removed; the frame-rate options are the title's
+//! own modes, set by a title argument (main.rs, `frame_cap`), not patches
+//! (`target_fps` stays `None`).
 
 use crate::patch::Patcher;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -119,8 +120,52 @@ pub fn in_menu() -> Option<bool> {
     Some(unsafe { *((mgr + UI_MENUS_OPEN) as *const u8) } != 0)
 }
 
-/// The 60 fps frame cap's time step (1/60 s instead of the title's own):
-/// no such patch for this title, the title's rate stays (false).
+/// The title's own writes of its frame-rate mode (`TargetFramesPerSeconds`,
+/// EFramesPerSecond: 0 unlocked, 1 60 fps, 2 30; main.rs passes the chosen
+/// one at start): `mov dword [rbp+d], imm32` stores of the value each hands
+/// the ConVar setter 0x25e870 -- the options handler's display-mode case
+/// (option 0x3d of 0x49a130: 60 when set, else 30: a base PS4 profile's value
+/// sets 30 again at every start, run 20261027-230758) and the state switch
+/// 0x70a6d0 (30, 60, 30, each with a second setting at main+0x2EA8EE8). The
+/// immediate's address, the store's bytes before it, the value it stores.
+const FPS_WRITES: [(u64, &[u8], u8); 5] = [
+    (0x49a2f6, &[0xC7, 0x85, 0x7C, 0xFF, 0xFF, 0xFF], 1),
+    (0x49a482, &[0xC7, 0x45, 0x84], 2),
+    (0x70a7a9, &[0xC7, 0x45, 0xB8], 2),
+    (0x70a821, &[0xC7, 0x45, 0xC0], 1),
+    (0x70a889, &[0xC7, 0x45, 0xC8], 2),
+];
+
+/// `frame_cap = 60` / `off`: the title's writes of 30 fps (and with `off`
+/// of 60) store the chosen mode instead, so its options and states keep it.
+/// The console (`con TargetFramesPerSeconds <n>`) still sets any.
+fn patch_frame_mode(p: &mut Patcher) {
+    use crate::config::FrameCap;
+    let mode: u8 = match crate::hle::libs::videoout::frame_cap() {
+        FrameCap::Game => return,
+        FrameCap::Fps60 => 1,
+        FrameCap::Off => 0,
+    };
+    let mut patched = 0;
+    for &(imm, before, value) in &FPS_WRITES {
+        let (i, b) = (imm as usize, before.len());
+        let ok = p.image.get(i - b..i).is_some_and(|s| s == before) && p.image.get(i..i + 4).is_some_and(|s| s == [value, 0, 0, 0]);
+        if !ok {
+            crate::warn!("frame rate: the title's frame-rate store at +{imm:#x} is not as expected: the title's own mode may come back");
+            continue;
+        }
+        if value > mode {
+            p.image[i] = mode;
+            patched += 1;
+        }
+    }
+    crate::info!("frame rate: the title's {} mode -- {patched} of its writes of a slower mode store it instead (and +TargetFramesPerSeconds={mode} at start)", if mode == 1 { "60 fps" } else { "unlocked" });
+}
+
+/// The 60 fps frame cap's time step forced by the port (another port's
+/// patch): not needed here -- the cap is the title's own 60 fps mode
+/// (`+TargetFramesPerSeconds=1`, main.rs), which sets its flip rate and
+/// steps by the measured frame time itself (false: the title's rate stays).
 pub fn set_step_60(_on: bool) -> bool {
     false
 }
@@ -133,6 +178,7 @@ pub fn apply(p: &mut Patcher, name: &str) {
         return;
     }
     EBOOT.store(p.base, Ordering::Relaxed);
+    patch_frame_mode(p);
     if !crate::mouse::camera_patch_enabled() {
         return;
     }

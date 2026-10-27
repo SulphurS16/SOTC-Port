@@ -107,10 +107,11 @@ pub fn frame_cap() -> crate::config::FrameCap {
 }
 
 /// The flip rate in force (rate n: a flip every n+1 vblanks at 60 Hz): the
-/// title's (update 01.03 sets 1, 30 fps), or 0 at the 60 fps limit, the
-/// title's time step then snapped to 1/60 s instead of 1/30 s
-/// (`title_patches::set_step_60`; where that is not possible the title's
-/// rate stays). None: no limit (`frame_cap = off`, `tune frame_cap 0`).
+/// title's -- 1 (30 fps) in play in its 30 fps mode, 0 in its 60 fps and
+/// unlocked modes and in menus (`frame_cap`, main.rs) -- or 0 where a port
+/// patch snaps the title's step to 1/60 s (`title_patches::set_step_60`,
+/// none for this title). None: no limit (`frame_cap = off`, `tune
+/// frame_cap 0`).
 fn flip_rate_in_force(rate: u32) -> Option<u32> {
     use crate::config::FrameCap;
     let cap = frame_cap();
