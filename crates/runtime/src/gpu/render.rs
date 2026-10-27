@@ -1729,6 +1729,9 @@ struct Closed {
     batch_copies: u64,
     sparse_binds: Vec<(vk::Buffer, Vec<vk::SparseMemoryBind>)>,
     ring_ptr: *mut u8,
+    /// The context's device ring and its batch number (`dev_copy_intact`).
+    dring: vk::Buffer,
+    batch: u64,
 }
 
 /// Work performed (in submission order) when a batch completes.
@@ -1770,6 +1773,10 @@ struct Completion {
     cpu_span: Option<(u64, u64)>,
     /// Bounds of `writebacks` and `zc_writes` (`writeback_in_flight`).
     wb_span: Option<(u64, u64)>,
+    /// The device ring and batch number of each context that recorded in
+    /// it (graphics, compute queues): where `dev_writes` copies in a device
+    /// ring lie, for `Renderer::dev_copy_intact`.
+    dev_batches: [(vk::Buffer, u64); 2],
 }
 
 impl Completion {
@@ -2971,6 +2978,9 @@ pub(super) struct BatchCtx {
     /// then (slots wait for the batch `SLOTS` back).
     dring_segs: usize,
     dring_max_segs: usize,
+    /// Per `dring` segment: the batch that used it last and its highest
+    /// allocation there (`dev_copy_intact`; u64::MAX: unknown).
+    dring_hist: Vec<(u64, u64)>,
     /// Per segment of `ring`: the sequence number of the batch that used it
     /// last (its write-backs are read from there by the completion thread).
     seg_seqs: Vec<u64>,
@@ -3801,6 +3811,7 @@ fn new_batch_ctx(c: &'static super::vk::Ctx, ring_bytes: u64, dring_bytes: u64, 
                 seg_seqs: vec![0; ring_segs],
                 dring_segs,
                 dring_max_segs,
+                dring_hist: vec![(u64::MAX, 0); dring_max_segs.max(dring_segs)],
                 upload_seen: FastMap::default(),
                 cmd_queue: 0,
                 batch_copies: 0,
@@ -4400,6 +4411,9 @@ thread_local! {
     /// flight, 4 a batch without a fence, 5 a batch whose slot may be
     /// reused, 6 from a released window, 7 overlapping the window's own.
     static FWD_FAIL: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+    /// With reasons 4, 5 and 8: the batch that failed it, the oldest one
+    /// forwards may come from, and the overlapping write-back (base, size).
+    static FWD_FAIL_AT: std::cell::Cell<(u64, u64, u64, u64)> = const { std::cell::Cell::new((0, 0, 0, 0)) };
 }
 
 /// SOTC_PERF: mirror fills whose forwards failed, by `FWD_FAIL` reason (0-8;
@@ -4407,6 +4421,9 @@ thread_local! {
 /// they then did (0 nothing, 1 this batch's write-back waited for, 2 CPU
 /// write-backs in flight waited for): (count, ns).
 pub static FILL_WAITS: [(std::sync::atomic::AtomicU64, std::sync::atomic::AtomicU64); 27] = [const { (std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0)) }; 27];
+/// Forwards taken from batches older than `forward_oldest` whose device-ring
+/// copies were intact (`tune late_fwd`).
+pub static LATE_FWDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// SOTC_PERF: ring copies that waited for write-backs in flight they could not
 /// forward (`upload_guest_ex`): count, ns; then the same for those refused
 /// only for the batch's age with all overlapping writes in mirror windows.
@@ -5324,6 +5341,8 @@ impl Renderer {
             batch_copies: self.cx.batch_copies,
             sparse_binds: std::mem::take(&mut self.cx.sparse_binds),
             ring_ptr: self.cx.ring.ptr,
+            dring: self.cx.dring.buffer,
+            batch: self.cx.batch,
         }
     }
 
@@ -5371,6 +5390,10 @@ impl Renderer {
         self.cx.slots[self.cx.cur].seq = seq;
         let segs = self.cx.ring_segs as u64;
         self.cx.seg_seqs[(self.cx.batch % segs) as usize] = seq;
+        let ds = (self.cx.batch % self.cx.dring_segs as u64) as usize;
+        if let Some(h) = self.cx.dring_hist.get_mut(ds) {
+            *h = (self.cx.batch, self.cx.dring.used);
+        }
         self.cx.recording = false;
         self.cx.batch += 1;
         // (`tune slots`, the graphics context: batches in flight. A change
@@ -5431,6 +5454,7 @@ impl Renderer {
         if want >= self.cx.active && want <= self.cx.dring_max_segs && want != self.cx.dring_segs {
             wait_done(seq);
             self.cx.dring_segs = want;
+            self.cx.dring_hist.iter_mut().for_each(|h| *h = (u64::MAX, 0));
             crate::info!("device ring: {want} segments of {} MiB", (self.cx.dring.size / want as u64) >> 20);
         }
         let segs = self.cx.ring_segs as u64;
@@ -5593,7 +5617,7 @@ impl Renderer {
             let seq = self.last_seq;
             self.cx.eop_spans.extend(spans.iter().map(|&(a, n)| (a, n, seq)));
             LAST_SEQS[self.inst as usize].store(self.last_seq, std::sync::atomic::Ordering::Release);
-            push_completion(Completion { seq: self.last_seq, inst: self.inst, fence: vk::Fence::null(), exec: vk::QueryPool::null(), ring_ptr: rings[0], ring_ptr_cs: rings[1], wb_cs, writebacks, wb_bits, dev_writes, mirror_writes, zc_writes, zc_reads, wb_mirror, actions, submitted: std::time::Instant::now(), profile: None, cpu_span: None, wb_span: None });
+            push_completion(Completion { seq: self.last_seq, inst: self.inst, fence: vk::Fence::null(), exec: vk::QueryPool::null(), ring_ptr: rings[0], ring_ptr_cs: rings[1], wb_cs, writebacks, wb_bits, dev_writes, mirror_writes, zc_writes, zc_reads, wb_mirror, actions, submitted: std::time::Instant::now(), profile: None, cpu_span: None, wb_span: None, dev_batches: [(vk::Buffer::null(), 0); 2] });
             // (In COMPLETIONS now: the view may forget them.)
             cp_view(self.inst as usize).lock().pending = Ranges::new();
             self.seal_open(self.last_seq);
@@ -5648,7 +5672,8 @@ impl Renderer {
             }
             (queries, m)
         });
-        push_completion(Completion { seq, inst: self.inst, fence, exec, ring_ptr: rings[0], ring_ptr_cs: rings[1], wb_cs, writebacks, wb_bits, dev_writes, mirror_writes, zc_writes, zc_reads, wb_mirror, actions, submitted: std::time::Instant::now(), profile, cpu_span: None, wb_span: None });
+        let dev_batches = [(if g.recording { g.dring } else { vk::Buffer::null() }, g.batch), (if cs.recording { cs.dring } else { vk::Buffer::null() }, cs.batch)];
+        push_completion(Completion { seq, inst: self.inst, fence, exec, ring_ptr: rings[0], ring_ptr_cs: rings[1], wb_cs, writebacks, wb_bits, dev_writes, mirror_writes, zc_writes, zc_reads, wb_mirror, actions, submitted: std::time::Instant::now(), profile, cpu_span: None, wb_span: None, dev_batches });
         // (In COMPLETIONS now: the view may forget them.)
         {
             let mut v = cp_view(self.inst as usize).lock();
@@ -8573,7 +8598,28 @@ impl Renderer {
                     kind = 1;
                 } else if cpu_writeback_in_flight(lo, hi - lo) {
                     self.flushes[1] += 1;
+                    // (The first such waits behind a batch too old to forward
+                    // from: what was read, by which shader, what wrote it and
+                    // how many batches back, and the newest batch waited for.)
+                    static LOGGED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+                    let log = FWD_FAIL.get() == 5 && LOGGED.load(std::sync::atomic::Ordering::Relaxed) < 48;
+                    let note = log.then(|| {
+                        let (fseq, oldest, wb, wn) = FWD_FAIL_AT.get();
+                        let newest = COMPLETIONS.lock().iter().filter(|c| c.cpu_write_overlaps(lo, hi - lo)).map(|c| c.seq).max().unwrap_or(0);
+                        let who = mem!(self).pending_log.iter().rev().find(|e| e.0 < wb + wn.max(1) && wb < e.0 + e.1.max(1)).map(|e| format!("registered by {:#x} as {:#x}+{:#x} in batch {}", e.2, e.0, e.1, e.3)).unwrap_or_else(|| "registration not in the log".into());
+                        (fseq, oldest, wb, wn, newest, who, std::time::Instant::now())
+                    });
                     wait_cpu_writebacks(lo, hi - lo);
+                    if let Some((fseq, oldest, wb, wn, newest, who, t0)) = note {
+                        LOGGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        crate::info!(
+                            "mirror copy-in {lo:#x}-{hi:#x} ({}, shader {:#x}) waited {} us for write-backs up to batch {newest}: the write-back {wb:#x}+{wn:#x} of batch {fseq} is older than the oldest forwardable {oldest} (last submitted {}); {who}",
+                            self.cx.vc_why,
+                            self.cx.cur_shader,
+                            t0.elapsed().as_micros(),
+                            self.last_seq
+                        );
+                    }
                     ft.wait = 2;
                     kind = 2;
                 }
@@ -8803,6 +8849,10 @@ impl Renderer {
         let (lo, hi) = (spans[0].0, spans[spans.len() - 1].1);
         let overlaps = |w: u64, n: u64| w < hi && lo < w + n && spans.iter().any(|&(a, b)| w < b && a < w + n);
         let mut out = Vec::new();
+        // (`tune late_fwd`: where the open batch must allocate past for
+        // the late forwards taken, and how many.)
+        let (mut reserve, mut late_n) = (0u64, 0u64);
+        let late_on = crate::tune::get(crate::tune::LATE_FWD) != 0;
         if cpu_writeback_in_flight(lo, hi - lo) || writeback_in_flight(lo, hi - lo) {
             let oldest = self.forward_oldest();
             for c in COMPLETIONS.lock().iter() {
@@ -8815,6 +8865,24 @@ impl Renderer {
                     return None;
                 }
                 if c.writebacks.iter().any(|&(w, _, n)| overlaps(w, n)) && (c.seq < oldest || c.fence == vk::Fence::null()) {
+                    // (`tune late_fwd`: from a batch older than that while
+                    // its device-ring copies are intact.)
+                    let late = late_on
+                        && c.fence != vk::Fence::null()
+                        && c.dev_writes.iter().filter(|&&(w, _, _, n)| overlaps(w, n)).all(|&(_, b, off, n)| match self.dev_copy_intact(c, b, off, n) {
+                            Some(end) => {
+                                reserve = reserve.max(end);
+                                true
+                            }
+                            None => false,
+                        });
+                    if late {
+                        late_n += 1;
+                        out.extend(c.dev_writes.iter().filter(|&&(w, _, _, n)| overlaps(w, n)).copied());
+                        continue;
+                    }
+                    let (wb, wn) = c.writebacks.iter().find(|&&(w, _, n)| overlaps(w, n)).map_or((0, 0), |&(w, _, n)| (w, n));
+                    FWD_FAIL_AT.set((c.seq, oldest, wb, wn));
                     // (SOTC_PERF: reason 5 split - 5 the overlapping writes include
                     // a device-ring copy, 8 they are all in mirror windows.)
                     let dring_src = c.dev_writes.iter().any(|&(w, b, _, n)| overlaps(w, n) && b == self.cx.dring.buffer);
@@ -8843,6 +8911,13 @@ impl Renderer {
             FWD_FAIL.set(7);
             return None;
         }
+        // (Late forwards' sources in a segment the open batch reuses: it
+        // allocates past them, so nothing it records lands there.)
+        let r = &mut self.cx.dring;
+        if reserve > r.used && reserve <= r.seg_hi {
+            r.used = reserve;
+        }
+        LATE_FWDS.fetch_add(late_n, std::sync::atomic::Ordering::Relaxed);
         Some((out, keep))
     }
 
@@ -13778,6 +13853,45 @@ impl Renderer {
     /// are waited for.
     fn forward_oldest(&self) -> u64 {
         (self.last_seq + 2).saturating_sub(self.cx.dring_segs as u64)
+    }
+
+    /// (`tune late_fwd`) Whether a device-ring copy (`buf`, [off, off+len))
+    /// of batch `c`, older than `forward_oldest`, is still intact: every
+    /// later user of its segment allocated below it so far (segments are
+    /// filled from their start; batches using no ring, or ordering-only
+    /// ones, leave them alone). Some(end) when so; a nonzero `end` means
+    /// the open batch reuses the segment and must allocate past `end`
+    /// before anything is recorded over it. Only the current context's ring:
+    /// forwards from the other one are refused anyway (`live`).
+    fn dev_copy_intact(&self, c: &Completion, buf: vk::Buffer, off: u64, len: u64) -> Option<u64> {
+        let cx = &self.cx;
+        if buf != cx.dring.buffer {
+            return None;
+        }
+        let cb = c.dev_batches.iter().find(|d| d.0 == buf)?.1;
+        let segs = cx.dring_segs as u64;
+        let (cur, seg) = (cx.batch, (cx.dring.size / segs) & !0xFFFF);
+        let s = cb % segs;
+        if cur <= cb || off < seg * s || off + len > seg * (s + 1) {
+            return None;
+        }
+        let open_reuses = cur % segs == s;
+        let k = (cur - cb) / segs;
+        let fresh = |hw: u64| off >= hw;
+        let hist_fresh = || cx.dring_hist.get(s as usize).is_some_and(|h| h.0 == cb + segs && fresh(h.1));
+        let open_fresh = || cx.dring.seg_lo == seg * s && fresh(cx.dring.used);
+        match (k, open_reuses) {
+            // (Not reused yet: the batch numbers forward_oldest counts
+            // include the other context's and ordering-only ones.)
+            (0, _) => Some(0),
+            // (Reused by the open batch alone.)
+            (1, true) => open_fresh().then_some(off + len),
+            // (Reused by one submitted batch, whose mark is kept.)
+            (1, false) => hist_fresh().then_some(0),
+            // (By one submitted batch and now the open one.)
+            (2, true) => (hist_fresh() && open_fresh()).then_some(off + len),
+            _ => None,
+        }
     }
 
     /// Where the newest GPU-written copy of guest [addr, addr+len) is on the

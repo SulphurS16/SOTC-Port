@@ -1320,7 +1320,17 @@ pub const WW_CLOCK: usize = 204;
 /// 377.2 ms frame median, Gaius 244.4 vs 232.9 -- no net gain.
 pub const CS_STOP_EVERY: usize = 205;
 
-const TABLE: [(&str, &str, i64); 206] = [
+/// Mirror copy-ins forward GPU-written data from batches older than
+/// `forward_oldest` while their device-ring copies are intact -- every later
+/// user of the segment allocated below them so far; the open batch then
+/// allocates past them (`render::dev_copy_intact`; `SOTC_LATE_FWD`, 1; 0:
+/// such copy-ins wait for those batches' write-backs, as before). Gaius's
+/// fight start, ~780 MHz: without, 150-260 waits of ~16 ms within 60-90 s
+/// (runs 20261027-001326, -003213); with, ~250 late forwards and no wait
+/// (-015705).
+pub const LATE_FWD: usize = 206;
+
+const TABLE: [(&str, &str, i64); 207] = [
     ("inbatch", "SOTC_INBATCH_WAITS", 1),
     ("batch_max", "SOTC_BATCH_MAX", 128),
     ("batch_idle", "SOTC_BATCH_IDLE", 64),
@@ -1527,6 +1537,7 @@ const TABLE: [(&str, &str, i64); 206] = [
     ("gather8", "SOTC_GATHER8", 1),
     ("ww_clock", "SOTC_WW_CLOCK", 1),
     ("cs_stop_every", "SOTC_CS_STOP_EVERY", 16),
+    ("late_fwd", "SOTC_LATE_FWD", 1),
 ];
 const UNSET: i64 = i64::MIN;
 static VALUES: [AtomicI64; TABLE.len()] = [const { AtomicI64::new(UNSET) }; TABLE.len()];
