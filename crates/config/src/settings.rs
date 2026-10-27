@@ -40,24 +40,21 @@ pub enum Filter {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FrameCap {
-    /// The game's own limit (its flip rate: 30 fps in update 01.03).
+    /// The game's own limit (its flip rate: 30 fps in play).
     Game,
-    /// Up to 60 fps: flips at up to 60 Hz and the game's time step snapped
-    /// to 1/60 s near that rate instead of 1/30 s, so game speed stays real
-    /// time (not yet played through at 60 fps).
+    /// Up to 60 fps with the game's time step snapped to 1/60 s -- needs a
+    /// title patch this game does not have yet (`title_patches::
+    /// set_step_60`): the game's own limit stays.
     Fps60,
-    /// No limit (not recommended: at 116-119, 156-179 and 237-359 fps the
-    /// game's own time step falls behind real time).
+    /// No limit (testing: the game's speed above its own rate unchecked).
     Off,
 }
 
-/// The game's language: the system language the game is told. It loads that
-/// language's archive (`trico_<code>.psarc`: menus, subtitles, voices); the
-/// 01.03 program, the same in every region, names one for each system
-/// language, but a release carries only some (the US one English (US),
-/// Latin American Spanish, Canadian French and Brazilian Portuguese).
-/// English, Spanish, French and Portuguese take whichever variant the game
-/// files hold (`variant`); the others only exist where their archive does.
+/// The game's language: the system language the game is told (`system_code`,
+/// the first variant's code). This game keeps every language's menu and
+/// subtitle text in its pak archives (`text/**/<name>.<lang>.ctxt`: ar, cs,
+/// da, de, el, en, en-gb, es, fi, fr, fr-ca, it, ja, ko, nl, no, pl, pt,
+/// pt-br, ru, sv, th, tr, zh, zh-mo), so no variant is chosen by the files.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Language {
     English,
@@ -75,6 +72,9 @@ pub enum Language {
     Norwegian,
     Turkish,
     Arabic,
+    Czech,
+    Greek,
+    Thai,
     Japanese,
     Korean,
     ChineseTraditional,
@@ -82,7 +82,7 @@ pub enum Language {
 }
 
 impl Language {
-    pub const ALL: [Language; 19] = [
+    pub const ALL: [Language; 22] = [
         Language::English,
         Language::Spanish,
         Language::French,
@@ -98,6 +98,9 @@ impl Language {
         Language::Norwegian,
         Language::Turkish,
         Language::Arabic,
+        Language::Czech,
+        Language::Greek,
+        Language::Thai,
         Language::Japanese,
         Language::Korean,
         Language::ChineseTraditional,
@@ -122,6 +125,9 @@ impl Language {
             Language::Norwegian => "norwegian",
             Language::Turkish => "turkish",
             Language::Arabic => "arabic",
+            Language::Czech => "czech",
+            Language::Greek => "greek",
+            Language::Thai => "thai",
             Language::Japanese => "japanese",
             Language::Korean => "korean",
             Language::ChineseTraditional => "chinese-traditional",
@@ -129,9 +135,8 @@ impl Language {
         }
     }
 
-    /// The game's variants of the language, preferred first: the console's
-    /// system-language code and the code of its archive (the 01.03
-    /// program's table, indexed by system-language code).
+    /// The language's variants, preferred first: the console's system-language
+    /// code and a three-letter code naming it (`variant_label`).
     pub fn variants(self) -> &'static [(i32, &'static str)] {
         match self {
             Language::English => &[(1, "enu"), (18, "ene")],
@@ -149,22 +154,14 @@ impl Language {
             Language::Norwegian => &[(15, "nor")],
             Language::Turkish => &[(19, "tur")],
             Language::Arabic => &[(21, "ara")],
+            Language::Czech => &[(23, "cze")],
+            Language::Greek => &[(25, "gre")],
+            Language::Thai => &[(27, "tha")],
             Language::Japanese => &[(0, "jpn")],
             Language::Korean => &[(9, "kor")],
             Language::ChineseTraditional => &[(10, "zht")],
             Language::ChineseSimplified => &[(11, "zhc")],
         }
-    }
-
-    /// The variant the game files hold (`has`: whether they hold an
-    /// archive code's `trico_<code>.psarc`), the preferred one first.
-    pub fn variant(self, has: impl Fn(&str) -> bool) -> Option<(i32, &'static str)> {
-        self.variants().iter().copied().find(|&(_, code)| has(code))
-    }
-
-    /// The languages the game files hold, each with its variant.
-    pub fn available(has: impl Fn(&str) -> bool) -> Vec<(Language, i32, &'static str)> {
-        Self::ALL.iter().filter_map(|&l| l.variant(&has).map(|(n, c)| (l, n, c))).collect()
     }
 
     /// The name shown to players, in that language (its preferred variant).
@@ -200,6 +197,9 @@ pub fn variant_label(code: &str) -> &'static str {
         "nor" => "Norsk",
         "tur" => "Türkçe",
         "ara" => "العربية",
+        "cze" => "Čeština",
+        "gre" => "Ελληνικά",
+        "tha" => "ไทย",
         "jpn" => "日本語",
         "kor" => "한국어",
         "zht" => "繁體中文",
@@ -207,9 +207,6 @@ pub fn variant_label(code: &str) -> &'static str {
         _ => "?",
     }
 }
-
-/// Frame caps the launcher offers, in its order.
-pub const OFFERED_FRAME_CAPS: &[FrameCap] = &[FrameCap::Game, FrameCap::Fps60, FrameCap::Off];
 
 /// What a frame does with an effect whose shader is still being compiled
 /// (the first time the game shows it).
@@ -280,8 +277,6 @@ pub struct Settings {
     pub language: Language,
     pub game_dir: Option<PathBuf>,
     pub update_dir: Option<PathBuf>,
-    /// The launcher closes when the game starts.
-    pub close_launcher: bool,
 }
 
 impl Default for Settings {
@@ -304,16 +299,15 @@ impl Default for Settings {
             language: Language::English,
             game_dir: None,
             update_dir: None,
-            close_launcher: false,
         }
     }
 }
 
 /// The commented file written on first use.
 pub const TEMPLATE: &str = "\
-# Shadow of the Colossus (sotc): display and game settings. The launcher edits
-# this file; changes apply the next time the game starts. Delete the file to
-# get the defaults back.
+# Shadow of the Colossus (sotc): display and game settings. Edit this file
+# with any text editor; changes apply the next time the game starts. Delete
+# the file to get the defaults back.
 
 # windowed, borderless (the whole monitor, no mode change) or fullscreen
 # (exclusive: the monitor switches to `resolution` and `refresh_rate`).
@@ -341,10 +335,10 @@ vsync = on
 scaling = fit
 # smooth (bilinear) or sharp (nearest pixel) scaling.
 filter = smooth
-# game = the game's own frame-rate limit (30 fps with update 01.03); 60 = up
-# to 60 fps (needs a fast PC: the game's time step follows the frame rate, so
-# its speed stays the same); off = no limit (not recommended: at 116-119,
-# 156-179 and 237-359 fps the game runs slower than real time).
+# game = the game's own frame-rate limit (30 fps in play); 60 = a 60 fps
+# limit -- not available for this game yet: the game's own limit stays;
+# off = no limit (for testing only: whether the game keeps its speed above
+# its own rate has not been checked).
 frame_cap = game
 # The first time the game shows an effect, its shader is compiled: wait =
 # the game pauses for a moment until it is ready; skip = the frame is drawn
@@ -355,31 +349,15 @@ new_shaders = wait
 gpu = auto
 # Master volume, 0-100.
 volume = 100
-# The game's language (menus, subtitles, voices), one the game files hold:
-# english, spanish, french, portuguese (in the US release: Latin American
-# Spanish, Canadian French, Brazilian Portuguese; in European ones the
-# European variants), german, italian, dutch, russian, polish, finnish,
-# swedish, danish, norwegian, turkish, arabic, japanese, korean,
-# chinese-traditional or chinese-simplified.
+# The game's language (menus and subtitles; the game files hold every one):
+# english, spanish, french, portuguese, german, italian, dutch, russian,
+# polish, finnish, swedish, danish, norwegian, turkish, arabic, czech,
+# greek, thai, japanese, korean, chinese-traditional or chinese-simplified.
 language = english
-# The game folders (the launcher sets these).
+# The game folders: empty = the copy sotc-prep prepared.
 game_dir =
 update_dir =
-# The launcher closes when the game starts (on/off).
-close_launcher = off
 ";
-
-fn flag(v: &str) -> Option<bool> {
-    match v.to_ascii_lowercase().as_str() {
-        "on" | "true" | "yes" | "1" => Some(true),
-        "off" | "false" | "no" | "0" => Some(false),
-        _ => None,
-    }
-}
-
-fn on_off(b: bool) -> &'static str {
-    if b { "on" } else { "off" }
-}
 
 impl Settings {
     /// Settings from a file's text over the defaults, with a message per
@@ -481,14 +459,13 @@ impl Settings {
                 // (The first four also by their first two letters, as before.)
                 "language" => match Language::ALL.iter().enumerate().find(|&(i, l)| l.key() == lv || (i < 4 && l.key()[..2] == lv)) {
                     Some((_, &l)) => s.language = l,
-                    None => errs.push(bad("english, spanish, french, portuguese, german, italian, japanese, ... (see the launcher)")),
+                    None => errs.push(bad("english, spanish, french, portuguese, german, italian, japanese, ... (the file's comment lists them)")),
                 },
                 "game_dir" => s.game_dir = (!v.is_empty()).then(|| PathBuf::from(v)),
                 "update_dir" => s.update_dir = (!v.is_empty()).then(|| PathBuf::from(v)),
-                "close_launcher" => match flag(v) {
-                    Some(b) => s.close_launcher = b,
-                    None => errs.push(bad("on or off")),
-                },
+                // (The imported another launcher's setting, in files written
+                // before it was dropped: ignored.)
+                "close_launcher" => {}
                 _ => errs.push(format!("settings.txt: unknown setting '{k}'")),
             }
         }
@@ -544,7 +521,6 @@ impl Settings {
         f.set("language", self.language.key());
         f.set("game_dir", &self.game_dir.as_ref().map(|p| p.display().to_string()).unwrap_or_default());
         f.set("update_dir", &self.update_dir.as_ref().map(|p| p.display().to_string()).unwrap_or_default());
-        f.set("close_launcher", on_off(self.close_launcher));
     }
 
     /// Saves into `path`, keeping the file's comments (the commented
@@ -592,27 +568,25 @@ mod tests {
     #[test]
     fn languages_and_their_variants() {
         // (The first four also by two letters: "po" is Portuguese, not Polish.)
-        for (v, l) in [("sp", Language::Spanish), ("po", Language::Portuguese), ("german", Language::German), ("japanese", Language::Japanese), ("chinese-simplified", Language::ChineseSimplified)] {
+        for (v, l) in [("sp", Language::Spanish), ("po", Language::Portuguese), ("german", Language::German), ("japanese", Language::Japanese), ("chinese-simplified", Language::ChineseSimplified), ("czech", Language::Czech), ("greek", Language::Greek), ("thai", Language::Thai)] {
             let (s, errs) = Settings::parse(&format!("language = {v}\n"));
             assert!(errs.is_empty(), "{v}: {errs:?}");
             assert_eq!(s.language, l, "{v}");
         }
         assert_eq!(Settings::parse("language = klingon\n").1.len(), 1);
-        // US archives: the US variants; an English-only EU set: English (UK).
-        let us = |c: &str| ["enu", "esl", "frc", "ptb"].contains(&c);
-        assert_eq!(Language::English.variant(us), Some((1, "enu")));
-        assert_eq!(Language::Spanish.variant(us), Some((20, "esl")));
-        assert_eq!(Language::German.variant(us), None);
-        assert_eq!(Language::available(us).len(), 4);
-        let eu = |c: &str| c == "ene";
-        assert_eq!(Language::English.variant(eu), Some((18, "ene")));
-        assert_eq!(Language::available(eu), vec![(Language::English, 18, "ene")]);
+        assert_eq!(Language::English.system_code(), 1);
+        assert_eq!((Language::Czech.system_code(), Language::Greek.system_code(), Language::Thai.system_code()), (23, 25, 27));
         assert_eq!(variant_label("ene"), "English (UK)");
+        assert_eq!(Language::Thai.label(), "ไทย");
         // Every variant's code is a distinct system-language code.
         let mut codes: Vec<i32> = Language::ALL.iter().flat_map(|l| l.variants().iter().map(|v| v.0)).collect();
+        let n = codes.len();
         codes.sort_unstable();
         codes.dedup();
-        assert_eq!(codes, (0..=22).collect::<Vec<i32>>());
+        assert_eq!(codes.len(), n);
+        assert_eq!(codes, (0..=23).chain([25, 27]).collect::<Vec<i32>>());
+        // (A file from before the launcher setting was dropped still loads.)
+        assert!(Settings::parse("close_launcher = on\n").1.is_empty());
     }
 
     #[test]
@@ -651,8 +625,7 @@ mod tests {
             filter: Filter::Sharp,
             frame_cap: FrameCap::Fps60,
             new_shaders: NewShaders::Skip,
-            game_dir: Some(PathBuf::from(r"E:\another port\CUSA08809")),
-            close_launcher: true,
+            game_dir: Some(PathBuf::from(r"E:\Games\CUSA08809")),
             ..Settings::default()
         };
         let mut f = KvFile::parse(TEMPLATE);
