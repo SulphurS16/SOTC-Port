@@ -1215,6 +1215,10 @@ fn vram_pressure(usage: u64, budget: u64) -> u8 {
 /// pressure level (from level 2 on, VRAM mirror windows too).
 const EVICT_AGE: [u64; 4] = [5400, 600, 120, 30];
 
+/// Idle render targets a housekeeping pass checks for reused memory (`tune
+/// evict_targets`).
+const TARGET_CHECKS: usize = 32;
+
 /// Largest CPU-sourced texture `tune evict_small` evicts (and the frames it
 /// must have gone unused).
 const SMALL_IMAGE_BYTES: u64 = 64 << 10;
@@ -3366,6 +3370,9 @@ pub struct Renderer {
     /// Sampled render targets whose memory the title reused for CPU data
     /// (`reused_target`): sampled from guest memory instead.
     reused_targets: u64,
+    /// Idle render targets `housekeeping` released (`tune evict_targets`):
+    /// their memory reused by the CPU, and those over unmapped memory.
+    pub released_targets: (u64, u64),
     /// Texture validations settled by comparing shared edge pages.
     edge_skips: u64,
     /// The shared memory model's guard while this renderer uses it (`mem!`):
@@ -5009,6 +5016,7 @@ impl Renderer {
         reused_skips: 0,
         readbacks: [0; 2],
         reused_targets: 0,
+        released_targets: (0, 0),
         edge_skips: 0,
         mem_g: None,
         img_g: None,
@@ -7849,6 +7857,12 @@ impl Renderer {
     /// with the texture's own layout. Only whole pages inside the surface
     /// count (data sharing its first or last page may change).
     fn reused_target(&mut self, k: ImageKey) -> bool {
+        self.reused_target_ex(k, false)
+    }
+
+    /// `reused_target`; `idle`: asked by `housekeeping` for an image no
+    /// command used for the eviction age (the demoted image is evictable).
+    fn reused_target_ex(&mut self, k: ImageKey, idle: bool) -> bool {
         let frame = super::FRAMES.load(std::sync::atomic::Ordering::Relaxed);
         let Some(img) = img!(self).images.get(&k) else { return false };
         if !img.gpu_written || img.stale_stamp == 0 || img.last_write_frame + 2 >= frame || img.reuse_checked == frame || k.ty3d {
@@ -7866,12 +7880,14 @@ impl Renderer {
         static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         if N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 32 {
             crate::info!(
-                "render target {:#x} {}x{} {:?} (last rendered {} frames ago) sampled after the CPU wrote its memory: memory reused, sampled from guest memory",
+                "render target {:#x} {}x{} {:?} (last rendered {} frames ago) {} the CPU wrote its memory: memory reused, {}",
                 k.base,
                 k.width,
                 k.height,
                 k.format,
-                frame - img.last_write_frame
+                frame - img.last_write_frame,
+                if idle { "idle and" } else { "sampled after" },
+                if idle { "evictable" } else { "sampled from guest memory" }
             );
         }
         img.gpu_written = false;
@@ -7881,7 +7897,11 @@ impl Renderer {
         img.validated = None;
         img.upload_batch = u64::MAX;
         img.cpu_checked = u64::MAX;
-        self.reused_targets += 1;
+        if idle {
+            self.released_targets.0 += 1;
+        } else {
+            self.reused_targets += 1;
+        }
         true
     }
 
@@ -14997,6 +15017,41 @@ impl Renderer {
         let release_windows = *WINDOWS.get_or_init(|| std::env::var("SOTC_EVICT_WINDOWS").map(|v| v != "0").unwrap_or(true));
         static SHADOWS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let evict_shadows = *SHADOWS.get_or_init(|| std::env::var("SOTC_EVICT_SHADOWS").map(|v| v != "0").unwrap_or(true));
+        // Render targets idle for the age whose guest memory the title has
+        // reused since -- the CPU wrote whole pages of it after they last got
+        // ahead of it (`reused_target`, as for a sampled one) -- stop standing
+        // for that memory and are evicted below like any texture; those over
+        // memory no longer mapped too. Under VRAM pressure (`tune
+        // evict_targets`), the longest idle first, `TARGET_CHECKS` a pass
+        // (each asks the write tracker): a long session's targets of earlier
+        // areas, which nothing else releases -- GPU-written images grew 0.68
+        // -> 1.86 GB over the 16 arenas of run 20261027-141512, VRAM past its
+        // budget.
+        if self.pressure >= 1 && evict_images && crate::tune::get(crate::tune::EVICT_TARGETS) != 0 {
+            let mut idle: Vec<(u64, ImageKey)> = img!(self)
+                .images
+                .iter()
+                .filter(|(k, i)| i.gpu_written && !is_shadow(k) && !k.ty3d && i.last_used + age <= frame && i.last_write_frame + age <= frame)
+                .map(|(k, i)| (i.last_used, *k))
+                .collect();
+            idle.sort_unstable_by_key(|e| e.0);
+            for &(_, k) in idle.iter().take(TARGET_CHECKS) {
+                let mapped = crate::mem::map_read().find(k.base).is_some_and(|v| v.kind != crate::mem::VmaKind::Reserved);
+                if mapped {
+                    self.reused_target_ex(k, true);
+                } else if let Some(img) = img!(self).images.get_mut(&k) {
+                    // (Nothing can read memory that is not mapped.)
+                    img.gpu_written = false;
+                    img.guest_stale = false;
+                    img.guest_newer = false;
+                    img.validated = None;
+                    img.upload_batch = u64::MAX;
+                    img.cpu_checked = u64::MAX;
+                    bump_base!(img!(self), k.base);
+                    self.released_targets.1 += 1;
+                }
+            }
+        }
         let small_mode = crate::tune::get(crate::tune::EVICT_SMALL);
         let small = small_mode != 0;
         let small_idle = |k: &ImageKey, i: &Image, unused: u64| small && !i.gpu_written && !is_shadow(k) && i.bytes <= SMALL_IMAGE_BYTES && i.last_used + unused <= frame;
@@ -15184,7 +15239,7 @@ impl Renderer {
         let touched: u64 = wins.iter().map(|w| w.1).sum();
         let wins: Vec<String> = wins.iter().map(|w| format!("{:#x} {}/{}/{}", w.0, w.1 >> 20, w.2 >> 20, w.3 >> 20)).collect();
         format!(
-            "VRAM: {} images {} MiB (textures {} MiB, GPU-written {} MiB, shadow copies {} MiB), mirrors {} MiB ({} MiB ever bound; per window MiB bound/valid/allocated: {}), element maps {} MiB; evicted {} images ({} MiB) so far, {} needed again (after {} frames on average){budget}",
+            "VRAM: {} images {} MiB (textures {} MiB, GPU-written {} MiB, shadow copies {} MiB), mirrors {} MiB ({} MiB ever bound; per window MiB bound/valid/allocated: {}), element maps {} MiB; evicted {} images ({} MiB) so far, {} needed again (after {} frames on average); idle render targets released {} (memory reused) + {} (unmapped){budget}",
             img!(self).images.len(),
             img!(self).image_bytes >> 20,
             tex >> 20,
@@ -15197,7 +15252,9 @@ impl Renderer {
             self.evicted.0,
             self.evicted.1 >> 20,
             self.recreated.0,
-            self.recreated.1.checked_div(self.recreated.0).unwrap_or(0)
+            self.recreated.1.checked_div(self.recreated.0).unwrap_or(0),
+            self.released_targets.0,
+            self.released_targets.1
         )
     }
 
