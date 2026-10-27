@@ -231,6 +231,9 @@ fn vblank_thread() {
                 q.trigger(EVENT_FLIP, crate::hle::kernel::equeue::EVFILT_DISPLAY, Some(EVENT_FLIP | ((arg as u64) << 16)), None);
             }
         }
+        if tick {
+            crate::pacing::vblank_tick();
+        }
     }
 }
 

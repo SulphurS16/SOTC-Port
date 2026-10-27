@@ -79,6 +79,40 @@ struct State {
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
 
+/// Frames longer than `long_frame_ms`: when each began and ended (the
+/// previous present, this one), the newest 512 -- what `sample <ms> hitch`
+/// keeps of its samples.
+pub static LONG_FRAMES: Mutex<std::collections::VecDeque<(Instant, Instant)>> = Mutex::new(std::collections::VecDeque::new());
+
+/// `SOTC_LONG_FRAME_MS`, default 150: frames `LONG_FRAMES` records.
+pub fn long_frame_ms() -> f32 {
+    static H: OnceLock<f32> = OnceLock::new();
+    *H.get_or_init(|| std::env::var("SOTC_LONG_FRAME_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(150.0))
+}
+
+/// Called at each vblank: once no frame has been presented for
+/// `SOTC_STALL_DUMP_MS` (0, the default: never), the guest threads' state
+/// and the event flags waited on, once per such frame and at most 60 times
+/// a run (`thread::dump_threads`) -- what the title waits for in its long
+/// frames.
+pub fn vblank_tick() {
+    static MS: OnceLock<u64> = OnceLock::new();
+    let ms = *MS.get_or_init(|| std::env::var("SOTC_STALL_DUMP_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0));
+    if ms == 0 {
+        return;
+    }
+    static DUMPED: Mutex<Option<Instant>> = Mutex::new(None);
+    static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let Some(prev) = STATE.lock().as_ref().and_then(|s| s.last.map(|l| l.0)) else { return };
+    if prev.elapsed() < Duration::from_millis(ms) || *DUMPED.lock() == Some(prev) {
+        return;
+    }
+    *DUMPED.lock() = Some(prev);
+    if N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 60 {
+        crate::thread::dump_threads(&format!("no frame for {} ms", prev.elapsed().as_millis()));
+    }
+}
+
 /// Hitch threshold: `SOTC_HITCH_MS`, else 50 ms or 1.5 frame periods of a
 /// lower frame-rate cap (`SOTC_FPS`), whichever is longer.
 fn hitch_ms() -> f32 {
@@ -148,6 +182,13 @@ pub fn presented(flip: u64, lock_wait: Duration, present: Duration, prof: Option
             _ => [0.0f32; 7],
         };
         let game = game_ms.map_or(String::from("?"), |v| format!("{v:.1}"));
+        if interval > long_frame_ms() {
+            let mut g = LONG_FRAMES.lock();
+            if g.len() >= 512 {
+                g.pop_front();
+            }
+            g.push_back((prev, now));
+        }
         if interval > hitch_ms() {
             crate::info!(
                 "hitch: {interval:.1} ms before flip {flip} at {t:.1} s (phase {}; {} flips since the previous present): title submitted it {} ms after the previous frame, GPU queue {} ms, GPU processing {} ms, flip wait {:.1} ms, renderer lock wait {:.1} ms, present {:.1} ms; game frame {game} ms; GPU thread since the previous present: shader prep {:.1} ms, submit+wait {:.1} ms, slot wait {:.1} ms, texture read {:.1} ms, texture hash {:.1} ms, buffer upload {:.1} ms, writeback {:.1} ms",

@@ -566,8 +566,10 @@ pub fn set_raised_priority(raised: bool) {
 /// Samples every guest thread's location each millisecond for `ms` and logs
 /// the hottest per thread; `starved`: only while the graphics CP waits for
 /// the title's next submission (`gpu::GFX_STARVED`; CPU use stays the
-/// whole window's).
-pub fn sample_threads(ms: u64, starved: bool) {
+/// whole window's); `hitch`: only the samples taken during frames longer
+/// than `pacing::long_frame_ms` (`pacing::LONG_FRAMES`) -- what the title's
+/// threads did in its long frames.
+pub fn sample_threads(ms: u64, starved: bool, hitch: bool) {
     let _ = std::thread::Builder::new().name("sampler".into()).spawn(move || {
         use windows_sys::Win32::System::Diagnostics::Debug::{CONTEXT, GetThreadContext};
         use windows_sys::Win32::System::Threading::{OpenThread, ResumeThread, SuspendThread, THREAD_GET_CONTEXT, THREAD_QUERY_INFORMATION, THREAD_SUSPEND_RESUME};
@@ -576,7 +578,9 @@ pub fn sample_threads(ms: u64, starved: bool) {
         const CONTEXT_CONTROL_AMD64: u32 = 0x0010_0001;
         let threads: Vec<(String, u64, &'static GuestThread)> = THREADS.lock().iter().map(|t| (t.name(), t.host_tid.load(Ordering::Relaxed), *t)).filter(|(_, tid, _)| *tid != 0).collect();
         let handles: Vec<_> = threads.iter().map(|(_, tid, _)| unsafe { OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION, 0, *tid as u32) }).collect();
-        let mut samples: Vec<Vec<(u64, u64)>> = vec![Vec::new(); threads.len()];
+        // (Location, HLE call, sampling round; `round_at`: each round's time.)
+        let mut samples: Vec<Vec<(u64, u64, u32)>> = vec![Vec::new(); threads.len()];
+        let mut round_at: Vec<std::time::Instant> = Vec::new();
         // CPU time (user + kernel, 100 ns units) of each thread.
         let cpu = |h: windows_sys::Win32::Foundation::HANDLE| -> u64 {
             use windows_sys::Win32::Foundation::FILETIME;
@@ -599,6 +603,8 @@ pub fn sample_threads(ms: u64, starved: bool) {
                 continue;
             }
             rounds.1 += 1;
+            let round = round_at.len() as u32;
+            round_at.push(std::time::Instant::now());
             for (k, &h) in handles.iter().enumerate() {
                 if h.is_null() {
                     continue;
@@ -613,7 +619,7 @@ pub fn sample_threads(ms: u64, starved: bool) {
                     let call = threads[k].2.hle_call.load(Ordering::Relaxed);
                     ResumeThread(h);
                     if ok {
-                        samples[k].push((c.0.Rip, call));
+                        samples[k].push((c.0.Rip, call, round));
                     }
                 }
             }
@@ -626,7 +632,19 @@ pub fn sample_threads(ms: u64, starved: bool) {
                 unsafe { windows_sys::Win32::Foundation::CloseHandle(h) };
             }
         }
-        let mut s = format!("thread samples over {ms} ms (CPU use of the window; {:.0}% in all){}:", busy.iter().sum::<f64>(), if starved { format!(", only while the graphics CP waited for a submission: {} of {} rounds", rounds.1, rounds.0) } else { String::new() });
+        let mut s = format!("thread samples over {ms} ms (CPU use of the window; {:.0}% in all){}", busy.iter().sum::<f64>(), if starved { format!(", only while the graphics CP waited for a submission: {} of {} rounds", rounds.1, rounds.0) } else { String::new() });
+        if hitch {
+            // (The rounds inside a long frame, the frames that began or ended
+            // in the window.)
+            let spans: Vec<(std::time::Instant, std::time::Instant)> = crate::pacing::LONG_FRAMES.lock().iter().copied().filter(|&(a, b)| b >= t0 && a <= end).collect();
+            let inside: Vec<bool> = round_at.iter().map(|&t| spans.iter().any(|&(a, b)| a <= t && t <= b)).collect();
+            for v in samples.iter_mut() {
+                v.retain(|&(_, _, r)| inside[r as usize]);
+            }
+            let total: f64 = spans.iter().map(|&(a, b)| (b - a).as_secs_f64()).sum();
+            s.push_str(&format!(", only during the {} frames over {:.0} ms in it ({:.1} s, {} of {} rounds)", spans.len(), crate::pacing::long_frame_ms(), total, inside.iter().filter(|&&x| x).count(), inside.len()));
+        }
+        s.push(':');
         // (Host locations as module+offset: `sotc.exe+0x..` symbolizes with
         // llvm-symbolizer at 0x140000000 + offset.)
         let module_of = |rip: u64| -> String {
@@ -647,7 +665,7 @@ pub fn sample_threads(ms: u64, starved: bool) {
             let mut hist: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
             let mut host: std::collections::HashMap<u64, usize> = std::collections::HashMap::new();
             let mut kinds = [0usize; 3];
-            for &(rip, call) in &samples[k] {
+            for &(rip, call, _) in &samples[k] {
                 let what = if crate::mem::is_guest(rip, 1) {
                     kinds[0] += 1;
                     crate::loader::describe_addr(rip & !0x3F)
