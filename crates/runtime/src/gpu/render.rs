@@ -1093,9 +1093,19 @@ struct VWindow {
 struct SparseMem {
     /// Block size (the buffer's memory alignment: 64 KiB on NVIDIA).
     block: u64,
-    /// Bound blocks (bit per block) and their memory.
+    /// Bound blocks (bit per block) and their memory, by block.
     resident: Vec<u64>,
-    bound: Vec<(vk::DeviceMemory, u64)>,
+    bound: FastMap<u64, (vk::DeviceMemory, u64)>,
+    /// Per block: the frame and the batch of the last fill over it or
+    /// invalidation of its pages (`vcache_trim`).
+    touch_frame: Vec<u32>,
+    touch_seq: Vec<u64>,
+    /// Blocks released whose unbinds are not submitted yet (block, its
+    /// memory: a fill meanwhile takes it back), and those submitted: block ->
+    /// the batch waiting for the unbind (a fill declines them until it has
+    /// completed).
+    unbind: Vec<(u64, vk::DeviceMemory, u64)>,
+    unbinding: FastMap<u64, u64>,
 }
 
 impl VWindow {
@@ -1106,7 +1116,31 @@ impl VWindow {
 
     /// The window's buffer and memory, to free once unused.
     fn retire(self) -> Retired {
-        Retired::Window(self.buf, self.mem, self.sparse.map_or(Vec::new(), |s| s.bound))
+        Retired::Window(self.buf, self.mem, self.sparse.map_or(Vec::new(), |s| s.memory()))
+    }
+
+    /// Guest [a, b) of the window was filled or invalidated now: its sparse
+    /// blocks' `touch_frame`/`touch_seq`.
+    fn touch(&mut self, a: u64, b: u64, frame: u64, seq: u64) {
+        let Some(sp) = self.sparse.as_mut() else { return };
+        let (a, b) = (a.max(self.lo), b.min(self.hi));
+        if a >= b {
+            return;
+        }
+        let (b0, b1) = (((a - self.lo) / sp.block) as usize, ((b - 1 - self.lo) / sp.block) as usize);
+        let b1 = b1.min(sp.touch_frame.len().saturating_sub(1));
+        for i in b0..=b1 {
+            sp.touch_frame[i] = frame as u32;
+            sp.touch_seq[i] = seq;
+        }
+    }
+}
+
+impl SparseMem {
+    /// All the memory the window holds: bound blocks and released ones whose
+    /// unbinds are not submitted.
+    fn memory(self) -> Vec<(vk::DeviceMemory, u64)> {
+        self.bound.into_values().chain(self.unbind.into_iter().map(|(_, m, o)| (m, o))).collect()
     }
 }
 
@@ -1219,6 +1253,15 @@ const EVICT_AGE: [u64; 4] = [5400, 600, 120, 30];
 /// evict_targets`).
 const TARGET_CHECKS: usize = 32;
 
+/// Sparse mirror blocks a housekeeping pass releases at most (`vcache_trim`:
+/// 256 MiB of 64 KiB blocks, one bind operation's unbinds).
+const TRIM_PER_PASS: usize = 4096;
+
+/// `vcache_trim`: blocks released, their bytes, taken back before their
+/// unbind went out, fills declined while an unbind was in flight, unbinds
+/// submitted.
+pub static MIRROR_TRIM_STATS: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+
 /// Largest CPU-sourced texture `tune evict_small` evicts (and the frames it
 /// must have gone unused).
 const SMALL_IMAGE_BYTES: u64 = 64 << 10;
@@ -1301,6 +1344,8 @@ enum Retired {
     /// A mirror window: its buffer, whole memory (null when sparse), the
     /// sparse blocks bound to it (back to the pool).
     Window(vk::Buffer, vk::DeviceMemory, Vec<(vk::DeviceMemory, u64)>),
+    /// Sparse blocks unbound from a live window (back to the pool).
+    Blocks(Vec<(vk::DeviceMemory, u64)>),
     /// A persistent descriptor set (pool, set).
     Set(vk::DescriptorPool, vk::DescriptorSet),
 }
@@ -1340,6 +1385,21 @@ fn bits_set(v: &mut [u64], a: usize, b: usize, on: bool) {
         }
         i += n;
     }
+}
+
+/// Any bit of [a, b) set (bits past the end of `v` count as clear).
+fn bits_any(v: &[u64], a: usize, b: usize) -> bool {
+    let b = b.min(v.len() * 64);
+    let mut i = a;
+    while i < b {
+        let n = (64 - (i & 63)).min(b - i);
+        let mask = if n == 64 { u64::MAX } else { ((1u64 << n) - 1) << (i & 63) };
+        if v[i >> 6] & mask != 0 {
+            return true;
+        }
+        i += n;
+    }
+    false
 }
 
 /// Runs [a, b) of clear bits within [lo, hi) (a word at a time).
@@ -3067,6 +3127,8 @@ pub struct MemModel {
     vcache: Option<VCache>,
     /// Sparse mirror windows' block memory (their binds: `BatchCtx`).
     sparse_pool: Option<BlockPool>,
+    /// Some window has released blocks to unbind (`vcache_trim`).
+    trim_pending: bool,
     /// VRAM-mirror bindings served (`tune vbind_cache`): (base, size) ->
     /// (window, the generation of the parts it touches then, the oldest
     /// CPU-check epoch of the blocks, buffer, offset, the window's
@@ -3911,6 +3973,7 @@ pub fn init() -> Result<(), String> {
             gpu_pending_all: 0,
             vcache: None,
             sparse_pool: None,
+            trim_pending: false,
             vbind: FastMap::default(),
             vgen: 0,
             epoch: 0,
@@ -5178,6 +5241,9 @@ impl Renderer {
                             }
                             blocks.append(bound);
                         }
+                        Retired::Blocks(bound) => {
+                            blocks.append(bound);
+                        }
                         Retired::Set(pool, set) => {
                             c.device.free_descriptor_sets(*pool, &[*set]).ok();
                         }
@@ -5641,7 +5707,35 @@ impl Renderer {
         }
         // Memory for sparse mirror blocks this batch uses: bound first.
         let mut waits = smallvec::SmallVec::<[(vk::Semaphore, vk::PipelineStageFlags); 1]>::new();
-        let binds: Vec<(vk::Buffer, Vec<vk::SparseMemoryBind>)> = g.sparse_binds.into_iter().chain(cs.sparse_binds).collect();
+        let mut binds: Vec<(vk::Buffer, Vec<vk::SparseMemoryBind>)> = g.sparse_binds.into_iter().chain(cs.sparse_binds).collect();
+        // (Blocks `vcache_trim` released: unbound ahead of this batch, their
+        // memory back to the pool once it has completed.)
+        if mem!(self).trim_pending {
+            let seq = *submit + 1;
+            let mut freed = Vec::new();
+            let m = mem!(self);
+            m.trim_pending = false;
+            for w in m.vcache.as_mut().map_or(Vec::new(), |vc| vc.windows.values_mut().collect()) {
+                let Some(sp) = w.sparse.as_mut() else { continue };
+                if sp.unbind.is_empty() {
+                    continue;
+                }
+                let block = sp.block;
+                let unbinds = sp.unbind.iter().map(|&(b, _, _)| vk::SparseMemoryBind { resource_offset: b * block, size: block, memory: vk::DeviceMemory::null(), memory_offset: 0, flags: vk::SparseMemoryBindFlags::empty() });
+                match binds.iter_mut().find(|(b, _)| *b == w.buf) {
+                    Some((_, v)) => v.extend(unbinds),
+                    None => binds.push((w.buf, unbinds.collect())),
+                }
+                for (b, memory, off) in sp.unbind.drain(..) {
+                    sp.unbinding.insert(b, seq);
+                    freed.push((memory, off));
+                }
+            }
+            if !freed.is_empty() {
+                MIRROR_TRIM_STATS[4].fetch_add(freed.len() as u64, std::sync::atomic::Ordering::Relaxed);
+                self.retired.push((seq, Retired::Blocks(freed)));
+            }
+        }
         if !binds.is_empty() {
             match REC.bind_sparse(binds, self.cx.bind_sem) {
                 Ok(()) => waits.push((self.cx.bind_sem, vk::PipelineStageFlags::ALL_COMMANDS)),
@@ -8440,7 +8534,7 @@ impl Renderer {
                                 return Err(format!("sparse block {block:#x} / memory type {ty} differ from the pool's"));
                             }
                             let n = (hi - lo).div_ceil(block) as usize;
-                            Ok((buf, vk::DeviceMemory::null(), Some(SparseMem { block, resident: vec![0; n.div_ceil(64)], bound: Vec::new() })))
+                            Ok((buf, vk::DeviceMemory::null(), Some(SparseMem { block, resident: vec![0; n.div_ceil(64)], bound: FastMap::default(), touch_frame: vec![0; n], touch_seq: vec![0; n], unbind: Vec::new(), unbinding: FastMap::default() })))
                         }
                         _ => {
                             unsafe { ctx().device.destroy_buffer(buf, None) };
@@ -8473,22 +8567,50 @@ impl Renderer {
 
     /// Binds memory to the blocks of sparse window `k` that [base, base+size)
     /// covers and that lack it; the binds go out before the batch is
-    /// submitted (`submit_batch`). False when block memory is unavailable.
+    /// submitted (`submit_batch`). False when block memory is unavailable or
+    /// a block's unbind has not completed yet (`vcache_trim`).
     fn vcache_resident(&mut self, k: u64, base: u64, size: u64) -> bool {
+        // (This batch's number once submitted: one renderer, `vcache_trim`.)
+        let (frame, seq) = (super::FRAMES.load(std::sync::atomic::Ordering::Relaxed), self.last_seq + 1);
         let m = mem!(self);
         let pool = &mut m.sparse_pool;
         let Some(vc) = m.vcache.as_mut() else { return false };
         let VCache { windows, bytes, .. } = vc;
         let Some(w) = windows.get_mut(&k) else { return false };
-        let Some(sp) = w.sparse.as_mut() else { return true };
+        if w.sparse.is_none() {
+            return true;
+        }
+        w.touch(base, base + size, frame, seq);
+        let sp = w.sparse.as_mut().unwrap();
         let (b0, b1) = ((base - w.lo) / sp.block, (base + size - 1 - w.lo) / sp.block);
         let span = (w.lo + b0 * sp.block, (w.lo + (b1 + 1) * sp.block).min(w.hi));
         let mut binds = Vec::new();
         let mut ok = true;
+        let mut unbinding = false;
         for b in b0..=b1 {
             let (word, bit) = ((b / 64) as usize, b % 64);
             if sp.resident[word] >> bit & 1 != 0 {
                 continue;
+            }
+            // (Released, its unbind not submitted yet: taken back as it is.)
+            if let Some(i) = sp.unbind.iter().position(|e| e.0 == b) {
+                let (_, memory, off) = sp.unbind.swap_remove(i);
+                sp.bound.insert(b, (memory, off));
+                sp.resident[word] |= 1 << bit;
+                *bytes += sp.block;
+                MIRROR_TRIM_STATS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                continue;
+            }
+            // (Its unbind submitted: bound again once the batch waiting for it
+            // has completed, not reordered with it.)
+            if let Some(&s) = sp.unbinding.get(&b) {
+                if s > *DONE.lock() {
+                    MIRROR_TRIM_STATS[3].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    ok = false;
+                    unbinding = true;
+                    break;
+                }
+                sp.unbinding.remove(&b);
             }
             let block = (*bytes + sp.block <= vcache_budget()).then(|| pool.as_mut().and_then(BlockPool::take)).flatten();
             let Some((memory, memory_offset)) = block else {
@@ -8496,7 +8618,7 @@ impl Renderer {
                 break;
             };
             binds.push(vk::SparseMemoryBind { resource_offset: b * sp.block, size: sp.block, memory, memory_offset, flags: vk::SparseMemoryBindFlags::empty() });
-            sp.bound.push((memory, memory_offset));
+            sp.bound.insert(b, (memory, memory_offset));
             sp.resident[word] |= 1 << bit;
             *bytes += sp.block;
         }
@@ -8511,10 +8633,70 @@ impl Renderer {
                 None => self.cx.sparse_binds.push((buf, binds)),
             }
         }
-        if !ok {
+        if !ok && !unbinding {
             self.report(format!("VRAM mirror: no memory for blocks of {base:#x}+{size:#x}"));
         }
         ok
+    }
+
+    /// Releases sparse mirror blocks no binding needs (`tune mirror_trim`,
+    /// under VRAM pressure): every page stale -- the CPU or GPU wrote it
+    /// elsewhere since it was copied in, so any use copies it in again --
+    /// neither filled nor invalidated for `age` frames, by batches all
+    /// completed, holding no lazy write-back's data. They are unbound ahead of
+    /// the next batch, their memory back to the pool once it has completed
+    /// (`submit_inner`); a fill before then takes a block back as it is.
+    /// Blocks stayed bound while their pages went stale: 1,709 MiB bound,
+    /// 526 MiB of it current, after ten arenas (run 20261027-153825).
+    /// Returns the bytes released.
+    fn vcache_trim(&mut self, age: u64, frame: u64) -> u64 {
+        // (Batch numbers of touches assume one renderer.)
+        if cs_inst() || !sparse_mirrors() {
+            return 0;
+        }
+        let done = *DONE.lock();
+        let m = mem!(self);
+        let Some(vc) = m.vcache.as_mut() else { return 0 };
+        let VCache { windows, bytes, .. } = vc;
+        let (mut freed, mut n) = (0, 0);
+        let mut left = TRIM_PER_PASS;
+        for w in windows.values_mut() {
+            let VWindow { lo, hi, buf, valid, sparse, .. } = w;
+            let Some(sp) = sparse.as_mut() else { continue };
+            // (Retried next pass when the lazy write-back state is busy.)
+            let Some(lazy) = super::lazywb::held_by(*buf, *lo, *hi) else { continue };
+            sp.unbinding.retain(|_, s| *s > done);
+            let ppb = (sp.block >> 12) as usize;
+            for word in 0..sp.resident.len() {
+                let mut bits = sp.resident[word];
+                while bits != 0 && left > 0 {
+                    let bit = bits.trailing_zeros();
+                    bits &= bits - 1;
+                    let i = word * 64 + bit as usize;
+                    let b = i as u64;
+                    if sp.touch_frame[i] as u64 + age > frame || sp.touch_seq[i] > done || bits_any(valid, i * ppb, (i + 1) * ppb) {
+                        continue;
+                    }
+                    let (a, z) = (*lo + b * sp.block, (*lo + (b + 1) * sp.block).min(*hi));
+                    if lazy.iter().any(|&(x, y)| x < z && a < y) {
+                        continue;
+                    }
+                    let Some((memory, off)) = sp.bound.remove(&b) else { continue };
+                    sp.resident[word] &= !(1u64 << bit);
+                    sp.unbind.push((b, memory, off));
+                    *bytes -= sp.block;
+                    freed += sp.block;
+                    n += 1;
+                    left -= 1;
+                }
+            }
+        }
+        if freed > 0 {
+            m.trim_pending = true;
+            MIRROR_TRIM_STATS[0].fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+            MIRROR_TRIM_STATS[1].fetch_add(freed, std::sync::atomic::Ordering::Relaxed);
+        }
+        freed
     }
 
     /// Copies the pages of [base, base+size) in window `k` that are not
@@ -8524,6 +8706,7 @@ impl Renderer {
     /// blocks in one write-watch query); pages found written become invalid
     /// (their parts' generations bumped).
     fn vcache_check(&mut self, k: u64, base: u64, size: u64, epoch: u64, required: u64) -> Option<()> {
+        let (frame, seq) = (super::FRAMES.load(std::sync::atomic::Ordering::Relaxed), self.last_seq + 1);
         let m = mem!(self);
         let vc = m.vcache.as_mut().unwrap();
         let w = vc.windows.get_mut(&k)?;
@@ -8558,6 +8741,7 @@ impl Renderer {
                 for (a, b) in runs {
                     bits_set(&mut w.valid, ((a - w.lo) >> 12) as usize, ((b - w.lo + 0xFFF) >> 12) as usize, false);
                     w.bump(a, b, m.vgen, 1);
+                    w.touch(a, b, frame, seq);
                 }
                 w.wgen = m.vgen;
             }
@@ -9008,6 +9192,7 @@ impl Renderer {
                 BIND_MEMO_STATS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
         }
+        let (frame, seq) = (super::FRAMES.load(std::sync::atomic::Ordering::Relaxed), self.last_seq + 1);
         let m = mem!(self);
         let Some(vc) = m.vcache.as_mut() else { return };
         let hi = lo.saturating_add(len.max(1));
@@ -9018,6 +9203,7 @@ impl Renderer {
                 // generation kept - `note_mirror_write`.)
                 let keep = w.buf == self.cx.vgen_keep;
                 bits_set(&mut w.valid, ((a - w.lo) >> 12) as usize, ((b - w.lo + 0xFFF) >> 12) as usize, keep);
+                w.touch(a, b, frame, seq);
                 if !keep {
                     m.vgen += 1;
                     w.wgen = m.vgen;
@@ -9740,7 +9926,7 @@ impl Renderer {
                     ctx().free(w.mem);
                 }
                 if let (Some(p), Some(s)) = (mem!(self).sparse_pool.as_mut(), w.sparse) {
-                    p.give(s.bound);
+                    p.give(s.memory());
                 }
             }
         }
@@ -15096,6 +15282,28 @@ impl Renderer {
                 bytes += c.1;
                 keep
             });
+        } else if forced.is_none() && crate::tune::get(crate::tune::EVICT_TARGET) > 0 {
+            // Under pressure (2, 3): the oldest first until they free what
+            // brings device-local use down to `tune evict_target` percent of
+            // the budget (small textures under their own cap, as above), not
+            // everything idle for the age: over ten arenas (run
+            // 20261027-153825) that evicted 29.6 GB of textures, up to 2 GB
+            // in one pass, and 2,665 of them were needed again, uploaded once
+            // more, many within seconds.
+            let need = usage.saturating_sub(budget / 100 * crate::tune::get(crate::tune::EVICT_TARGET).clamp(1, 100) as u64);
+            candidates.sort_unstable_by_key(|c| c.0);
+            let (mut bytes, mut small_n) = (0u64, 0usize);
+            candidates.retain(|c| {
+                if c.1 <= SMALL_IMAGE_BYTES {
+                    small_n += 1;
+                    return small_n <= SMALL_PER_PASS;
+                }
+                let keep = bytes < need;
+                if keep {
+                    bytes += c.1;
+                }
+                keep
+            });
         }
         // (Passes that evict only small textures are not logged: the VRAM
         // report counts them.)
@@ -15186,6 +15394,18 @@ impl Renderer {
                 crate::info!("VRAM: freed {} MiB of empty image blocks (pressure {})", freed >> 20, self.pressure);
             }
         }
+        // Mirror blocks of stale pages (`tune mirror_trim`; 2: every pass at
+        // age 0, a stress test of unbinding and binding again); below
+        // pressure 2 the pool's empty chunks freed here (their blocks came
+        // back since the last pass).
+        let trim = crate::tune::get(crate::tune::MIRROR_TRIM);
+        if (self.pressure >= 1 || forced.is_some() || trim >= 2) && trim != 0 {
+            let trimmed = self.vcache_trim(if trim >= 2 { 0 } else { age }, frame);
+            let pooled = if self.pressure < 2 { mem!(self).sparse_pool.as_mut().map_or(0, BlockPool::trim) } else { 0 };
+            if trimmed >= 16 << 20 || pooled > 0 || (forced.is_some() && trimmed > 0) {
+                crate::info!("VRAM: released {} MiB of mirror blocks holding stale pages, freed {} MiB of empty mirror block memory (pressure {})", trimmed >> 20, pooled >> 20, self.pressure);
+            }
+        }
 
         if self.pressure >= 2 && self.pressure_reported.is_none_or(|t| t.elapsed().as_secs() >= 30) {
             self.pressure_reported = Some(std::time::Instant::now());
@@ -15239,7 +15459,7 @@ impl Renderer {
         let touched: u64 = wins.iter().map(|w| w.1).sum();
         let wins: Vec<String> = wins.iter().map(|w| format!("{:#x} {}/{}/{}", w.0, w.1 >> 20, w.2 >> 20, w.3 >> 20)).collect();
         format!(
-            "VRAM: {} images {} MiB (textures {} MiB, GPU-written {} MiB, shadow copies {} MiB), mirrors {} MiB ({} MiB ever bound; per window MiB bound/valid/allocated: {}), element maps {} MiB; evicted {} images ({} MiB) so far, {} needed again (after {} frames on average); idle render targets released {} (memory reused) + {} (unmapped){budget}",
+            "VRAM: {} images {} MiB (textures {} MiB, GPU-written {} MiB, shadow copies {} MiB), mirrors {} MiB ({} MiB ever bound; per window MiB bound/valid/allocated: {}), element maps {} MiB; evicted {} images ({} MiB) so far, {} needed again (after {} frames on average); idle render targets released {} (memory reused) + {} (unmapped); mirror blocks of stale pages released {} MiB ({} blocks taken back before their unbind, {} fills declined during one){budget}",
             img!(self).images.len(),
             img!(self).image_bytes >> 20,
             tex >> 20,
@@ -15254,7 +15474,10 @@ impl Renderer {
             self.recreated.0,
             self.recreated.1.checked_div(self.recreated.0).unwrap_or(0),
             self.released_targets.0,
-            self.released_targets.1
+            self.released_targets.1,
+            MIRROR_TRIM_STATS[1].load(std::sync::atomic::Ordering::Relaxed) >> 20,
+            MIRROR_TRIM_STATS[2].load(std::sync::atomic::Ordering::Relaxed),
+            MIRROR_TRIM_STATS[3].load(std::sync::atomic::Ordering::Relaxed)
         )
     }
 
@@ -16552,7 +16775,17 @@ mod tests {
             let lo = (x % 256) as usize;
             let hi = lo + ((x >> 8) % (257 - lo as u64)) as usize;
             assert_eq!(bits_clear_runs(&w, lo, hi), reference(&w, lo, hi), "{w:x?} {lo}..{hi}");
+            // (`bits_any`: some bit of [lo, hi) set, past the end clear.)
+            let any = (lo..hi).any(|i| w[i >> 6] & (1 << (i & 63)) != 0);
+            assert_eq!(bits_any(&w, lo, hi), any, "{w:x?} {lo}..{hi}");
+            assert_eq!(bits_any(&w, lo, hi + 64), any || (hi..(hi + 64).min(256)).any(|i| w[i >> 6] & (1 << (i & 63)) != 0));
         }
+        // (A 64 KiB block's 16 pages, as `vcache_trim` asks.)
+        let mut v = vec![0u64; 2];
+        assert!(!bits_any(&v, 16, 32));
+        bits_set(&mut v, 31, 32, true);
+        assert!(bits_any(&v, 16, 32) && !bits_any(&v, 0, 16) && !bits_any(&v, 32, 48));
+        assert!(!bits_any(&v, 120, 200));
     }
 }
 

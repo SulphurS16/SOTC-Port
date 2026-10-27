@@ -1350,7 +1350,20 @@ pub const TEX_LAYERS: usize = 207;
 /// are kept for good, as before).
 pub const EVICT_TARGETS: usize = 208;
 
-const TABLE: [(&str, &str, i64); 209] = [
+/// Under VRAM pressure, sparse mirror blocks whose pages are all stale and
+/// that no fill or invalidation touched for the eviction age are unbound
+/// and their memory reused (`render::vcache_trim`; `SOTC_MIRROR_TRIM`, 1;
+/// 0: blocks stay bound until their whole window is released, as before).
+pub const MIRROR_TRIM: usize = 209;
+
+/// Under VRAM pressure 2 and 3, a housekeeping pass evicts images idle for
+/// the age the oldest first until it has freed what brings device-local use
+/// down to this percentage of the budget (`render::housekeeping`;
+/// `SOTC_EVICT_TARGET`, 80; 0: every image idle for the age at once, as
+/// before).
+pub const EVICT_TARGET: usize = 210;
+
+const TABLE: [(&str, &str, i64); 211] = [
     ("inbatch", "SOTC_INBATCH_WAITS", 1),
     ("batch_max", "SOTC_BATCH_MAX", 128),
     ("batch_idle", "SOTC_BATCH_IDLE", 64),
@@ -1560,6 +1573,8 @@ const TABLE: [(&str, &str, i64); 209] = [
     ("late_fwd", "SOTC_LATE_FWD", 1),
     ("tex_layers", "SOTC_TEX_LAYERS", 1),
     ("evict_targets", "SOTC_EVICT_TARGETS", 1),
+    ("mirror_trim", "SOTC_MIRROR_TRIM", 1),
+    ("evict_target", "SOTC_EVICT_TARGET", 80),
 ];
 const UNSET: i64 = i64::MIN;
 static VALUES: [AtomicI64; TABLE.len()] = [const { AtomicI64::new(UNSET) }; TABLE.len()];

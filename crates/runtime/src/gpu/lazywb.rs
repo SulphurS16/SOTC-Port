@@ -308,6 +308,17 @@ pub fn tracked_pages(lo: u64, hi: u64) -> (u64, u64) {
     t
 }
 
+/// The guest ranges in [lo, hi) whose newest data the mirror buffer `buf`
+/// holds (lazy), for the renderer's release of mirror blocks; None when the
+/// state is busy (a readback holds it while it waits for the GPU).
+pub fn held_by(buf: vk::Buffer, lo: u64, hi: u64) -> Option<Vec<(u64, u64)>> {
+    if !active() {
+        return Some(Vec::new());
+    }
+    let g = STATE.try_lock()?;
+    Some(g.entries.range(..hi).rev().take_while(|(_, e)| e.end > lo).filter(|(_, e)| e.lazy.is_some_and(|(b, _)| b == buf)).map(|(&k, e)| (k, e.end)).collect())
+}
+
 /// Keys of the entries overlapping [lo, hi) (entries are disjoint).
 fn overlapping(g: &State, lo: u64, hi: u64) -> Vec<u64> {
     g.entries.range(..hi).rev().take_while(|(_, e)| e.end > lo).map(|(k, _)| *k).collect()
