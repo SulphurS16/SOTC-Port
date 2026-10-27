@@ -648,6 +648,8 @@ pub static CHAIN_GAPS: [std::sync::atomic::AtomicU64; 8] = [const { std::sync::a
 pub static COMMIT_REQ: [std::sync::atomic::AtomicBool; 64] = [const { std::sync::atomic::AtomicBool::new(false) }; 64];
 /// Commits made on request (SOTC_PERF).
 pub static COMMITS_REQUESTED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// SOTC_PERF: CP commits by (graphics queue, cp.rs line of the call).
+pub static COMMIT_SITES: parking_lot::Mutex<Option<std::collections::HashMap<(bool, u32), u64>>> = parking_lot::Mutex::new(None);
 
 fn early_release() -> bool {
     crate::tune::get(crate::tune::EARLY_RELEASE) != 0
@@ -1887,9 +1889,16 @@ impl CommandProcessor {
 
     /// Hands the queued end-of-pipe events to the renderer, which performs
     /// them in order once the work recorded before them has completed.
+    #[track_caller]
     pub fn commit(&mut self, hooks: &mut dyn Hooks) {
         if self.pending.is_empty() {
             return;
+        }
+        // (SOTC_PERF: commits - each closes the renderer's batch - by the
+        // line that asked, per queue class.)
+        if super::render::perf_on() {
+            let line = std::panic::Location::caller().line();
+            *COMMIT_SITES.lock().get_or_insert_with(std::collections::HashMap::new).entry((self.queue == 0, line)).or_default() += 1;
         }
         let actions = std::mem::take(&mut self.pending);
         hooks.commit(self, actions);

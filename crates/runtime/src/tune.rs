@@ -68,8 +68,13 @@ pub const BAR_SGPR: usize = 13;
 /// When more title submissions are already queued, a submission's
 /// end-of-pipe actions stay pending in the command processor and its batch
 /// continues into the next submission instead of being submitted at its end
-/// (`SOTC_COALESCE`, 0; flips always submit, memory waits commit as before).
-/// About 300 of ~690 batches per second came from these commits in combat.
+/// (`SOTC_COALESCE`, 1; flips always submit, memory waits commit as before;
+/// 0: every submission's end commits). These commits were a third of the
+/// CP's (run 20261027-084816, Gaius). In-run A/B, run 20261027-085705, 4
+/// rounds of 60 s at matched clocks: the Shrine 96-98 vs 99-102 ms frame
+/// median in all four rounds, p90 126-140 vs 139-146, batches 118 vs 127 a
+/// frame; Gaius p90 lower in all four, the median lower in the two rounds
+/// whose clocks matched, batches 76 vs 81.
 pub const COALESCE: usize = 14;
 
 /// Write-watch queries for texture and VRAM-mirror validation cover whole
@@ -1345,7 +1350,7 @@ const TABLE: [(&str, &str, i64); 207] = [
     ("early_tex", "SOTC_EARLY_TEX", 1),
     ("dma_gpu", "SOTC_DMA_GPU", 1),
     ("bar_sgpr", "SOTC_BAR_SGPR", 0),
-    ("coalesce", "SOTC_COALESCE", 0),
+    ("coalesce", "SOTC_COALESCE", 1),
     ("ww_blocks", "SOTC_WW_BLOCKS", 1),
     ("gpu_indirect", "SOTC_GPU_INDIRECT", 1),
     ("meta_gpu", "SOTC_META_GPU", 1),

@@ -1032,6 +1032,10 @@ fn gfx_thread() {
                     bs.sort_by(|x, y| y.1 .0.cmp(&x.1 .0));
                     let bs: Vec<String> = bs.iter().take(12).map(|((f, l), (n, c))| format!("{f}:{l} {n}x ({:.1} cmds)", *c as f64 / *n as f64)).collect();
                     crate::info!("batches by closing call site since last report: {}", bs.join(", "));
+                    let mut cs: Vec<((bool, u32), u64)> = cp::COMMIT_SITES.lock().take().unwrap_or_default().into_iter().collect();
+                    cs.sort_by(|x, y| y.1.cmp(&x.1));
+                    let cs: Vec<String> = cs.iter().take(12).map(|((g, l), n)| format!("{}cp.rs:{l} {n}x", if *g { "" } else { "compute " })).collect();
+                    crate::info!("CP commits by call site since last report (each closes the batch): {}", cs.join(", "));
                     let mut up: Vec<(String, (u64, u64))> = render::UPLOAD_SITES.lock().take().unwrap_or_default().into_iter().collect();
                     up.sort_by(|x, y| y.1 .1.cmp(&x.1 .1));
                     crate::info!("texture uploads since last report: {} textures, {} uploads, {} ms reading", up.len(), up.iter().map(|x| x.1 .0).sum::<u64>(), up.iter().map(|x| x.1 .1).sum::<u64>() / 1000);
