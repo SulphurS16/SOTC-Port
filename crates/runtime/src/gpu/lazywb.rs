@@ -697,6 +697,50 @@ pub fn settle(lo: u64, hi: u64) {
     update_active(&g);
 }
 
+/// Ranges dropped unread by `discard` and their bytes.
+pub static DISCARDED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// Memory map, before [lo, hi) is unmapped (its lock held; `tune
+/// lazy_discard`): ranges inside it stop being tracked without being read
+/// back -- their pages are decommitted next, the GPU's data there is no
+/// one's any more -- accessible again; ranges reaching past it as `settle`.
+/// The title remaps memory during loads: each readback waited for all GPU
+/// work submitted, with the memory map held, 5-12 ms in Phalanx's,
+/// Basaran's and Kuromori's loads (run 20261027-203440), and the graphics
+/// thread's lookups waited behind it (28-42% of its slow submissions there,
+/// run -201507).
+pub fn discard(lo: u64, hi: u64) {
+    if !active() {
+        return;
+    }
+    if crate::tune::get(crate::tune::LAZY_DISCARD) == 0 {
+        return settle(lo, hi);
+    }
+    let mut g = STATE.lock();
+    // (A range reaching past [lo, hi) keeps data there: settled whole.)
+    if overlapping(&g, lo, hi).iter().any(|k| *k < lo || g.entries[k].end > hi) {
+        drop(g);
+        return settle(lo, hi);
+    }
+    for k in overlapping(&g, lo, hi) {
+        let State { entries, stats, .. } = &mut *g;
+        let Some(e) = entries.remove(&k) else { continue };
+        SOURCES.lock().remove(&k);
+        if e.protected {
+            let runs = e.cold_runs(k);
+            for &(a, b) in &runs {
+                cover(a, b, false);
+            }
+            protect_runs(stats, &runs, PAGE_READWRITE);
+        }
+        if e.lazy.is_some() {
+            DISCARDED[0].fetch_add(1, Ordering::Relaxed);
+            DISCARDED[1].fetch_add(e.end - k, Ordering::Relaxed);
+        }
+    }
+    update_active(&g);
+}
+
 /// Exception handler: an access violation at `addr` (not an execution).
 /// True when it was a tracked range (now current and accessible) or one
 /// another thread made accessible meanwhile: the access is retried.

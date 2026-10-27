@@ -425,6 +425,73 @@ fn host_commit(addr: u64, size: u64, prot: u32) -> Result<(), MemError> {
     }
 }
 
+/// Map, unmap and protection changes that held the guest mappings (`MEM`,
+/// taken alone) for 5 ms or more: logged (the first 100), with the part spent
+/// settling lazy write-backs and CPU watches there (`settle`: an unmap's;
+/// a map's: the unmap of what it replaced). Lookups by every other thread --
+/// the graphics thread's shader preparation and guest reads among them --
+/// wait for them: 28% of its slow submissions in Basaran's load (run
+/// 20261027-201507).
+fn slow_map_op(what: &str, start: u64, end: u64, total: std::time::Duration, settle: std::time::Duration) {
+    use std::sync::atomic::Ordering::Relaxed;
+    // (SOTC_PERF's `map holds/s`: operations, those of 1 ms and more, their
+    // hold and settling microseconds. A map counts its replaced range's
+    // unmap twice: the unmap's own and inside the map's.)
+    MAP_HOLDS[0].fetch_add(1, Relaxed);
+    if total.as_micros() >= 1000 {
+        MAP_HOLDS[1].fetch_add(1, Relaxed);
+        MAP_HOLDS[2].fetch_add(total.as_micros() as u64, Relaxed);
+        MAP_HOLDS[3].fetch_add(settle.as_micros() as u64, Relaxed);
+        let k = match what {
+            "unmap" => 0,
+            "map" => 1,
+            _ => 2,
+        };
+        MAP_KIND[k * 2].fetch_add(1, Relaxed);
+        MAP_KIND[k * 2 + 1].fetch_add(settle.as_micros() as u64, Relaxed);
+    }
+    static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    if total.as_micros() >= 5000 && N.fetch_add(1, Relaxed) < 100 {
+        crate::info!("mem: {what} {start:#x}-{end:#x} ({} KiB) held the guest mappings {:.1} ms ({:.1} ms of it settling write-backs)", (end - start) >> 10, total.as_secs_f64() * 1e3, settle.as_secs_f64() * 1e3);
+    }
+}
+
+/// `slow_map_op`'s counters: operations timed, those of 1 ms and more, their
+/// microseconds holding the mappings and settling write-backs.
+static MAP_HOLDS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+/// The same holds of 1 ms+ by kind -- unmap, map, protect -- and their
+/// microseconds settling.
+static MAP_KIND: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
+
+/// SOTC_PERF line: the map holds of 1 ms and more since the previous one, and
+/// the lazy write-back data unmaps dropped unread (`lazywb::discard`).
+pub fn map_hold_report() -> Option<String> {
+    use std::sync::atomic::Ordering::Relaxed;
+    static LAST: Mutex<[u64; 12]> = Mutex::new([0; 12]);
+    let k = |i: usize| MAP_KIND[i].load(Relaxed);
+    let now = [MAP_HOLDS[0].load(Relaxed), MAP_HOLDS[1].load(Relaxed), MAP_HOLDS[2].load(Relaxed), MAP_HOLDS[3].load(Relaxed), crate::gpu::lazywb::DISCARDED[0].load(Relaxed), crate::gpu::lazywb::DISCARDED[1].load(Relaxed), k(0), k(1), k(2), k(3), k(4), k(5)];
+    let mut last = LAST.lock();
+    let d: [u64; 12] = std::array::from_fn(|k| now[k].wrapping_sub(last[k]));
+    *last = now;
+    (d[0] != 0).then(|| {
+        format!(
+            "map holds/s: {} map/unmap/protect operations, {} of 1 ms or more holding the mappings {:.1} ms ({:.1} ms settling write-backs; by kind, holds/settling ms: unmap {}/{:.1}, map {}/{:.1}, protect {}/{:.1}); lazy ranges dropped unread at unmaps {} ({} KiB)",
+            d[0],
+            d[1],
+            d[2] as f64 / 1e3,
+            d[3] as f64 / 1e3,
+            d[6],
+            d[7] as f64 / 1e3,
+            d[8],
+            d[9] as f64 / 1e3,
+            d[10],
+            d[11] as f64 / 1e3,
+            d[4],
+            d[5] >> 10
+        )
+    })
+}
+
 fn host_decommit(addr: u64, size: u64) {
     unsafe {
         VirtualFree(addr as _, size as usize, MEM_DECOMMIT);
@@ -491,9 +558,13 @@ impl MemState {
     /// Removes mappings in [start, end), decommitting host pages. Reserved ranges
     /// are left reserved only if `keep_reserved`.
     pub fn unmap_range(&mut self, start: u64, end: u64) {
+        let t0 = std::time::Instant::now();
         note_map_change(start, end);
-        crate::gpu::lazywb::settle(start, end);
+        // (The pages are decommitted below: lazily held GPU data inside
+        // the range is dropped, not read back - `lazywb::discard`.)
+        crate::gpu::lazywb::discard(start, end);
         crate::gpu::cpuwatch::touch(start, end - start);
+        let settled = t0.elapsed();
         self.split_at(start);
         self.split_at(end);
         let keys: Vec<u64> = self.vmas.range(start..end).map(|(k, _)| *k).collect();
@@ -506,6 +577,7 @@ impl MemState {
                 self.flexible_used = self.flexible_used.saturating_sub(v.size);
             }
         }
+        slow_map_op("unmap", start, end, t0.elapsed(), settled);
     }
 
     /// Maps [addr, addr+size). For fixed mappings any existing mapping there is replaced.
@@ -523,14 +595,17 @@ impl MemState {
         if !is_guest(addr, size) || size == 0 {
             return Err(MemError::Invalid);
         }
+        let t0 = std::time::Instant::now();
         let existing = self.overlapping(addr, addr + size);
         if !existing.is_empty() {
             self.unmap_range(addr, addr + size);
         }
+        let unmapped = t0.elapsed();
         if kind != VmaKind::Reserved {
             host_commit(addr, size, prot)?;
             crate::exception::arm_data_watch(addr, addr + size, prot);
         }
+        slow_map_op("map", addr, addr + size, t0.elapsed(), unmapped);
         if kind == VmaKind::Direct {
             for v in self.vmas.values() {
                 if v.kind == VmaKind::Direct && phys < v.phys + v.size && v.phys < phys + size {
@@ -569,8 +644,10 @@ impl MemState {
     }
 
     pub fn protect(&mut self, start: u64, end: u64, prot: u32) -> Result<(), MemError> {
+        let t0 = std::time::Instant::now();
         crate::gpu::lazywb::settle(start, end);
         crate::gpu::cpuwatch::touch(start, end - start);
+        let settled = t0.elapsed();
         self.split_at(start);
         self.split_at(end);
         let keys: Vec<u64> = self.vmas.range(start..end).map(|(k, _)| *k).collect();
@@ -583,6 +660,7 @@ impl MemState {
             host_protect(v.start, v.size, prot)?;
             crate::exception::arm_data_watch(v.start, v.start + v.size, prot);
         }
+        slow_map_op("protect", start, end, t0.elapsed(), settled);
         Ok(())
     }
 

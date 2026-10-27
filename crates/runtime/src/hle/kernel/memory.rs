@@ -23,6 +23,24 @@ fn mem_log() -> bool {
     *ON.get_or_init(|| std::env::var("SOTC_MEM_LOG").is_ok_and(|v| v == "1"))
 }
 
+/// The lazy write-back's work for [start, end) before the memory map is
+/// taken alone (`tune lazy_discard`): an unmap's ranges dropped, a
+/// protection change's read back. Under the map they waited -- for the GPU,
+/// or for another thread's readback holding the write-back state -- with
+/// every lookup of the map behind them (214 ms of 1 ms+ holds in Phalanx's
+/// load, run 20261027-205426); the pass under the map then finds nothing,
+/// or only what appeared meanwhile.
+fn before_map_change(start: u64, end: u64, unmap: bool) {
+    if crate::tune::get(crate::tune::LAZY_DISCARD) == 0 || start >= end || !mem::is_guest(start, end - start) {
+        return;
+    }
+    if unmap {
+        crate::gpu::lazywb::discard(start, end);
+    } else {
+        crate::gpu::lazywb::settle(start, end);
+    }
+}
+
 /// Picks a virtual address for a new mapping following PS4 hint/fixed rules.
 fn choose_addr(st: &MemState, hint: u64, size: u64, align: u64, flags: i32) -> Result<u64, i32> {
     let align = align.max(PAGE);
@@ -55,6 +73,10 @@ fn map_common(addr_io: *mut u64, len: u64, prot: i32, flags: i32, kind: VmaKind,
     }
     let len = mem::align_up(len, PAGE);
     let hint = unsafe { *addr_io };
+    // (A fixed mapping replaces what is there.)
+    if flags & MAP_FIXED != 0 && hint % PAGE == 0 {
+        before_map_change(hint, hint.saturating_add(len), true);
+    }
     let mut st = MEM.write();
     let addr = match choose_addr(&st, hint, len, align, flags) {
         Ok(a) => a,
@@ -111,18 +133,25 @@ fn batch_map(entries: *const BatchEntry, n: i32, out: *mut i32, flags: i32) -> i
         let r = match e.operation {
             0 => map_common(&mut a, e.length, e.protection as i32, flags | MAP_FIXED, VmaKind::Direct, e.offset, 0, "batch"),
             1 => {
+                before_map_change(e.start, e.start + e.length, true);
                 MEM.write().unmap_range(e.start, e.start + e.length);
                 0
             }
-            2 => match MEM.write().protect(e.start, e.start + e.length, e.protection as u32) {
-                Ok(()) => 0,
-                Err(_) => sce(EINVAL),
-            },
+            2 => {
+                before_map_change(e.start, e.start + e.length, false);
+                match MEM.write().protect(e.start, e.start + e.length, e.protection as u32) {
+                    Ok(()) => 0,
+                    Err(_) => sce(EINVAL),
+                }
+            }
             3 => flexible(&mut a, e.length, e.protection as i32, flags | MAP_FIXED, "batch-flex"),
-            4 => match MEM.write().protect(e.start, e.start + e.length, e.protection as u32) {
-                Ok(()) => 0,
-                Err(_) => sce(EINVAL),
-            },
+            4 => {
+                before_map_change(e.start, e.start + e.length, false);
+                match MEM.write().protect(e.start, e.start + e.length, e.protection as u32) {
+                    Ok(()) => 0,
+                    Err(_) => sce(EINVAL),
+                }
+            }
             op => {
                 crate::error!("sceKernelBatchMap: unsupported operation {op}");
                 sce(EINVAL)
@@ -223,6 +252,7 @@ sysv! {
     }
     fn sceKernelReleaseFlexibleMemory(addr: u64, len: u64) -> i32 {
         if mem_log() { crate::info!("mem: flexible release {:#x}+{:#x}", addr, len); }
+        before_map_change(addr, addr + mem::align_up(len, PAGE), true);
         MEM.write().unmap_range(addr, addr + mem::align_up(len, PAGE));
         0
     }
@@ -234,6 +264,7 @@ sysv! {
     fn sceKernelMunmap(addr: u64, len: u64) -> i32 {
         if addr % PAGE != 0 || len == 0 { return sce(EINVAL); }
         if mem_log() { crate::info!("mem: munmap {:#x}+{:#x}", addr, len); }
+        before_map_change(addr, addr + mem::align_up(len, PAGE), true);
         MEM.write().unmap_range(addr, addr + mem::align_up(len, PAGE));
         0
     }
@@ -241,6 +272,7 @@ sysv! {
         let start = mem::align_down(addr, PAGE);
         let end = mem::align_up(addr + len, PAGE);
         if mem_log() { crate::info!("mem: mprotect {:#x}+{:#x} prot={:#x}", addr, len, prot); }
+        before_map_change(start, end, false);
         match MEM.write().protect(start, end, prot as u32) { Ok(()) => 0, Err(_) => sce(EINVAL) }
     }
     fn sceKernelMtypeprotect(addr: u64, len: u64, mtype: i32, prot: i32) -> i32 {
