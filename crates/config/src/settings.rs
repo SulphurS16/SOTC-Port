@@ -50,11 +50,13 @@ pub enum FrameCap {
     Off,
 }
 
-/// The game's language: the system language the game is told (`system_code`,
-/// the first variant's code). This game keeps every language's menu and
-/// subtitle text in its pak archives (`text/**/<name>.<lang>.ctxt`: ar, cs,
-/// da, de, el, en, en-gb, es, fi, fr, fr-ca, it, ja, ko, nl, no, pl, pt,
-/// pt-br, ru, sv, th, tr, zh, zh-mo), so no variant is chosen by the files.
+/// The system language the game is told (`system_code`, the first variant's
+/// code). This game keeps every language's menu and subtitle text in its pak
+/// archives (`text/**/<name>.<lang>.ctxt`; also cs, el, th, which system
+/// codes 23 and 27 did not select: English shown), and a language setting of
+/// its own (asked at its first start, Settings > Language): with it saved,
+/// the system language changes nothing -- german (code 4), czech and thai
+/// each showed the English menu (runs 20261027-150708, -150922, -151137).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Language {
     English,
@@ -72,9 +74,6 @@ pub enum Language {
     Norwegian,
     Turkish,
     Arabic,
-    Czech,
-    Greek,
-    Thai,
     Japanese,
     Korean,
     ChineseTraditional,
@@ -82,7 +81,7 @@ pub enum Language {
 }
 
 impl Language {
-    pub const ALL: [Language; 22] = [
+    pub const ALL: [Language; 19] = [
         Language::English,
         Language::Spanish,
         Language::French,
@@ -98,9 +97,6 @@ impl Language {
         Language::Norwegian,
         Language::Turkish,
         Language::Arabic,
-        Language::Czech,
-        Language::Greek,
-        Language::Thai,
         Language::Japanese,
         Language::Korean,
         Language::ChineseTraditional,
@@ -125,9 +121,6 @@ impl Language {
             Language::Norwegian => "norwegian",
             Language::Turkish => "turkish",
             Language::Arabic => "arabic",
-            Language::Czech => "czech",
-            Language::Greek => "greek",
-            Language::Thai => "thai",
             Language::Japanese => "japanese",
             Language::Korean => "korean",
             Language::ChineseTraditional => "chinese-traditional",
@@ -154,9 +147,6 @@ impl Language {
             Language::Norwegian => &[(15, "nor")],
             Language::Turkish => &[(19, "tur")],
             Language::Arabic => &[(21, "ara")],
-            Language::Czech => &[(23, "cze")],
-            Language::Greek => &[(25, "gre")],
-            Language::Thai => &[(27, "tha")],
             Language::Japanese => &[(0, "jpn")],
             Language::Korean => &[(9, "kor")],
             Language::ChineseTraditional => &[(10, "zht")],
@@ -197,9 +187,6 @@ pub fn variant_label(code: &str) -> &'static str {
         "nor" => "Norsk",
         "tur" => "Türkçe",
         "ara" => "العربية",
-        "cze" => "Čeština",
-        "gre" => "Ελληνικά",
-        "tha" => "ไทย",
         "jpn" => "日本語",
         "kor" => "한국어",
         "zht" => "繁體中文",
@@ -349,10 +336,12 @@ new_shaders = wait
 gpu = auto
 # Master volume, 0-100.
 volume = 100
-# The game's language (menus and subtitles; the game files hold every one):
-# english, spanish, french, portuguese, german, italian, dutch, russian,
-# polish, finnish, swedish, danish, norwegian, turkish, arabic, czech,
-# greek, thai, japanese, korean, chinese-traditional or chinese-simplified.
+# The console language the game is told. The game keeps a language setting
+# of its own (asked at its first start; Settings > Language in its main
+# menu), which decides once it exists. english, spanish, french, portuguese,
+# german, italian, dutch, russian, polish, finnish, swedish, danish,
+# norwegian, turkish, arabic, japanese, korean, chinese-traditional or
+# chinese-simplified.
 language = english
 # The game folders: empty = the copy sotc-prep prepared.
 game_dir =
@@ -568,23 +557,22 @@ mod tests {
     #[test]
     fn languages_and_their_variants() {
         // (The first four also by two letters: "po" is Portuguese, not Polish.)
-        for (v, l) in [("sp", Language::Spanish), ("po", Language::Portuguese), ("german", Language::German), ("japanese", Language::Japanese), ("chinese-simplified", Language::ChineseSimplified), ("czech", Language::Czech), ("greek", Language::Greek), ("thai", Language::Thai)] {
+        for (v, l) in [("sp", Language::Spanish), ("po", Language::Portuguese), ("german", Language::German), ("japanese", Language::Japanese), ("chinese-simplified", Language::ChineseSimplified)] {
             let (s, errs) = Settings::parse(&format!("language = {v}\n"));
             assert!(errs.is_empty(), "{v}: {errs:?}");
             assert_eq!(s.language, l, "{v}");
         }
         assert_eq!(Settings::parse("language = klingon\n").1.len(), 1);
         assert_eq!(Language::English.system_code(), 1);
-        assert_eq!((Language::Czech.system_code(), Language::Greek.system_code(), Language::Thai.system_code()), (23, 25, 27));
         assert_eq!(variant_label("ene"), "English (UK)");
-        assert_eq!(Language::Thai.label(), "ไทย");
+        assert_eq!(Language::Japanese.label(), "日本語");
         // Every variant's code is a distinct system-language code.
         let mut codes: Vec<i32> = Language::ALL.iter().flat_map(|l| l.variants().iter().map(|v| v.0)).collect();
         let n = codes.len();
         codes.sort_unstable();
         codes.dedup();
         assert_eq!(codes.len(), n);
-        assert_eq!(codes, (0..=23).chain([25, 27]).collect::<Vec<i32>>());
+        assert_eq!(codes, (0..=22).collect::<Vec<i32>>());
         // (A file from before the launcher setting was dropped still loads.)
         assert!(Settings::parse("close_launcher = on\n").1.is_empty());
     }
