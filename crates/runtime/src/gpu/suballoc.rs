@@ -31,6 +31,22 @@ pub struct ImageMem {
     block: u32,
 }
 
+impl ImageMem {
+    /// The block the image's memory is a range of (None: an allocation of
+    /// its own).
+    pub fn block(&self) -> Option<u32> {
+        (self.block != OWN).then_some(self.block)
+    }
+}
+
+/// Bytes in use of each block (by id), for the renderer's report.
+pub fn block_use() -> Vec<(u32, u64)> {
+    BLOCKS.lock().as_ref().map_or(Vec::new(), |b| b.blocks.iter().map(|(&id, blk)| (id, blk.used)).collect())
+}
+
+/// Block size (reports).
+pub const BLOCK_BYTES: u64 = BLOCK;
+
 impl Default for ImageMem {
     fn default() -> Self {
         ImageMem { memory: vk::DeviceMemory::null(), offset: 0, size: 0, block: OWN }
@@ -42,6 +58,12 @@ impl Default for ImageMem {
 struct Ranges(BTreeMap<u64, u64>);
 
 impl Ranges {
+    /// Whether some free range holds `size` bytes at a multiple of `align`.
+    fn fits(&self, size: u64, align: u64) -> bool {
+        let align = align.max(1);
+        self.0.iter().any(|(&off, &len)| off.next_multiple_of(align) + size <= off + len)
+    }
+
     /// The first free range that holds `size` bytes at a multiple of `align`.
     fn take(&mut self, size: u64, align: u64) -> Option<u64> {
         let align = align.max(1);
@@ -78,6 +100,8 @@ impl Ranges {
 struct Block {
     memory: vk::DeviceMemory,
     ty: u32,
+    /// For images the GPU writes (`alloc`'s `target`).
+    target: bool,
     free: Ranges,
     /// Ranges in use and their bytes.
     ranges: u32,
@@ -103,8 +127,13 @@ pub fn on() -> bool {
 /// Memory for `image` with requirements `req`, device-local where it can be;
 /// `dedicated`: the driver prefers or requires an allocation of its own for
 /// it (VkMemoryDedicatedRequirements - render targets and depth buffers on
-/// some drivers, for their compression).
-pub fn alloc(c: &Ctx, image: vk::Image, req: vk::MemoryRequirements, dedicated: bool) -> Result<ImageMem, String> {
+/// some drivers, for their compression). `target`: the GPU writes the image
+/// -- with `tune image_classes` such images share blocks only with each
+/// other: they stay for good (render targets are not evicted), and a few
+/// of them kept most of the textures' blocks (96 targets held 21 blocks
+/// under a quarter used, run 20261027-174812).
+pub fn alloc(c: &Ctx, image: vk::Image, req: vk::MemoryRequirements, dedicated: bool, target: bool) -> Result<ImageMem, String> {
+    let target = target && crate::tune::get(crate::tune::IMAGE_CLASSES) != 0;
     // (An allocation of its own; `why`: 0 too large, 1 no block.)
     let own = |why: Option<usize>| -> Result<ImageMem, String> {
         if let Some(why) = why {
@@ -128,7 +157,17 @@ pub fn alloc(c: &Ctx, image: vk::Image, req: vk::MemoryRequirements, dedicated: 
     {
         let mut g = BLOCKS.lock();
         let b = g.get_or_insert_with(Default::default);
-        for (&id, blk) in b.blocks.iter_mut().filter(|(_, blk)| blk.ty == ty) {
+        // (The fullest block that holds it - `tune alloc_fullest`: emptier
+        // blocks drain and are released - else the first.)
+        let fullest = crate::tune::get(crate::tune::ALLOC_FULLEST) != 0;
+        let usable = |blk: &Block| blk.ty == ty && blk.target == target && blk.free.fits(req.size, req.alignment);
+        let pick = if fullest {
+            b.blocks.iter().filter(|(_, blk)| usable(blk)).max_by_key(|&(&id, blk)| (blk.used, std::cmp::Reverse(id))).map(|(&id, _)| id)
+        } else {
+            b.blocks.iter().find(|(_, blk)| usable(blk)).map(|(&id, _)| id)
+        };
+        if let Some(id) = pick {
+            let blk = b.blocks.get_mut(&id).expect("picked block");
             if let Some(offset) = blk.free.take(req.size, req.alignment) {
                 blk.ranges += 1;
                 blk.used += req.size;
@@ -141,7 +180,7 @@ pub fn alloc(c: &Ctx, image: vk::Image, req: vk::MemoryRequirements, dedicated: 
             let mut free = Ranges::default();
             free.give(0, BLOCK);
             let offset = free.take(req.size, req.alignment).expect("a new block holds the image");
-            b.blocks.insert(id, Block { memory, ty, free, ranges: 1, used: req.size });
+            b.blocks.insert(id, Block { memory, ty, target, free, ranges: 1, used: req.size });
             return Ok(ImageMem { memory, offset, size: req.size, block: id });
         }
     }
@@ -163,9 +202,10 @@ pub fn free(c: &Ctx, m: ImageMem) {
     blk.ranges -= 1;
     blk.used -= m.size;
     if blk.ranges == 0 {
-        // (One empty block per memory type stays for the next images.)
-        let ty = blk.ty;
-        let spare = b.blocks.iter().any(|(&id, o)| id != m.block && o.ty == ty && o.ranges == 0);
+        // (One empty block per memory type and class stays for the next
+        // images.)
+        let (ty, target) = (blk.ty, blk.target);
+        let spare = b.blocks.iter().any(|(&id, o)| id != m.block && o.ty == ty && o.target == target && o.ranges == 0);
         if spare {
             if let Some(blk) = b.blocks.remove(&m.block) {
                 c.free(blk.memory);
@@ -195,11 +235,27 @@ pub fn report() -> String {
     let ranges: u64 = b.blocks.values().map(|blk| blk.ranges as u64).sum();
     let used: u64 = b.blocks.values().map(|blk| blk.used).sum();
     let empty = b.blocks.values().filter(|blk| blk.ranges == 0).count();
+    // (Blocks by the share in use, quarters; their largest free range and
+    // free ranges in all: what a new image of up to `DEDICATED` finds.)
+    let mut quarters = [0usize; 4];
+    for blk in b.blocks.values() {
+        quarters[((blk.used * 4 / BLOCK) as usize).min(3)] += 1;
+    }
+    let largest = b.blocks.values().map(|blk| blk.free.0.values().copied().max().unwrap_or(0)).max().unwrap_or(0);
+    let holes: usize = b.blocks.values().map(|blk| blk.free.0.len()).sum();
+    let targets = b.blocks.values().filter(|blk| blk.target).count();
     format!(
-        "image blocks: {} of {} MiB ({} empty), {} images in them ({} MiB); images with an allocation of their own since the start: {} large, {} without a block, {} the driver asked for",
+        "image blocks: {} of {} MiB ({} for images the GPU writes; {} empty; by use <25% {}, <50% {}, <75% {}, more {}; {} free ranges, the largest {} MiB), {} images in them ({} MiB); images with an allocation of their own since the start: {} large, {} without a block, {} the driver asked for",
         b.blocks.len(),
         BLOCK >> 20,
+        targets,
         empty,
+        quarters[0],
+        quarters[1],
+        quarters[2],
+        quarters[3],
+        holes,
+        largest >> 20,
         ranges,
         used >> 20,
         b.own[0],
@@ -242,6 +298,21 @@ mod tests {
         assert!(r.take(1, 1).is_none());
         r.give(xs[3], 8 << 10);
         r.give(xs[4], 8 << 10);
+        assert!(r.fits(16 << 10, 8 << 10) && !r.fits(24 << 10, 8 << 10));
         assert_eq!(r.take(16 << 10, 8 << 10), Some(xs[3]));
+        assert!(!r.fits(1, 1));
+    }
+
+    #[test]
+    fn ranges_fits_agrees_with_take() {
+        // (`alloc` picks a block by `fits`, then takes from it.)
+        let mut r = Ranges::default();
+        r.give(1000, 3000);
+        r.give(10_000, 4096);
+        for (size, align) in [(1, 1), (3000, 1), (3001, 1), (2048, 1024), (4096, 4096), (4097, 1), (2000, 4096)] {
+            let fits = r.fits(size, align);
+            let mut copy = Ranges(r.0.clone());
+            assert_eq!(fits, copy.take(size, align).is_some(), "{size} {align}");
+        }
     }
 }

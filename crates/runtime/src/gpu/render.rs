@@ -1150,59 +1150,82 @@ fn sparse_mirrors() -> bool {
     ctx().sparse
 }
 
-/// Device memory for sparse mirror windows: `SPARSE_CHUNK` allocations cut
-/// into blocks, returned to the free list when a window is released; chunks
-/// with no block in use are freed under VRAM pressure (`trim`).
+/// Device memory for sparse mirror windows: allocations of `tune
+/// mirror_chunk_mib` (`SPARSE_CHUNK` at most) cut into blocks, returned to
+/// their chunk's free list when released; chunks with no block in use are
+/// freed under VRAM pressure (`trim`).
 struct BlockPool {
     block: u64,
     /// Memory type index (device-local, allowed for the window buffers).
     ty: u32,
-    /// Chunks (by raw handle) and how many of their blocks are free.
-    chunks: FastMap<u64, (vk::DeviceMemory, u64)>,
-    free: Vec<(vk::DeviceMemory, u64)>,
+    /// Chunks (by raw handle): their memory, free blocks' offsets and
+    /// number of blocks.
+    chunks: FastMap<u64, (vk::DeviceMemory, Vec<u64>, usize)>,
+    /// Free blocks in all.
+    nfree: usize,
 }
 
 const SPARSE_CHUNK: u64 = 16 << 20;
 
 impl BlockPool {
+    /// A free block: of the fullest chunk with one (`tune alloc_fullest`,
+    /// so the emptier ones drain and `trim` can free them), else of any; a
+    /// new chunk when none is free.
     fn take(&mut self) -> Option<(vk::DeviceMemory, u64)> {
-        if self.free.is_empty() {
-            let req = vk::MemoryRequirements { size: SPARSE_CHUNK, alignment: self.block, memory_type_bits: 1 << self.ty };
+        if self.nfree == 0 {
+            // (Smaller chunks waste less held by a few current blocks: 46 of
+            // 93 16 MiB chunks were under a quarter used at Gaius, run
+            // 20261027-174812.)
+            let size = ((crate::tune::get(crate::tune::MIRROR_CHUNK_MIB).clamp(1, (SPARSE_CHUNK >> 20) as i64) as u64) << 20).max(self.block);
+            let req = vk::MemoryRequirements { size, alignment: self.block, memory_type_bits: 1 << self.ty };
             let mem = ctx().alloc(req, vk::MemoryPropertyFlags::DEVICE_LOCAL).ok()?;
-            let n = SPARSE_CHUNK / self.block;
-            self.chunks.insert(vk::Handle::as_raw(mem), (mem, n));
-            self.free.extend((0..n).rev().map(|i| (mem, i * self.block)));
+            let n = size / self.block;
+            self.chunks.insert(vk::Handle::as_raw(mem), (mem, (0..n).rev().map(|i| i * self.block).collect(), n as usize));
+            self.nfree += n as usize;
         }
-        let b = self.free.pop()?;
-        if let Some(c) = self.chunks.get_mut(&vk::Handle::as_raw(b.0)) {
-            c.1 -= 1;
-        }
-        Some(b)
+        let fullest = crate::tune::get(crate::tune::ALLOC_FULLEST) != 0;
+        let c = if fullest {
+            self.chunks.values_mut().filter(|c| !c.1.is_empty()).min_by_key(|c| c.1.len())
+        } else {
+            self.chunks.values_mut().find(|c| !c.1.is_empty())
+        }?;
+        let off = c.1.pop()?;
+        self.nfree -= 1;
+        Some((c.0, off))
     }
 
     fn give(&mut self, blocks: impl IntoIterator<Item = (vk::DeviceMemory, u64)>) {
-        for b in blocks {
-            if let Some(c) = self.chunks.get_mut(&vk::Handle::as_raw(b.0)) {
-                c.1 += 1;
+        for (m, off) in blocks {
+            if let Some(c) = self.chunks.get_mut(&vk::Handle::as_raw(m)) {
+                c.1.push(off);
+                self.nfree += 1;
             }
-            self.free.push(b);
         }
+    }
+
+    /// Report text: chunks and their bytes, free blocks, chunks by the share
+    /// of their blocks in use (quarters).
+    fn report(&self) -> String {
+        let mut quarters = [0usize; 4];
+        for c in self.chunks.values() {
+            quarters[((c.2 - c.1.len()) * 4 / c.2.max(1)).min(3)] += 1;
+        }
+        let bytes: u64 = self.chunks.values().map(|c| c.2 as u64 * self.block).sum();
+        format!("mirror block pool {} chunks, {} MiB, {} blocks free (chunks by use <25% {}, <50% {}, <75% {}, more {})", self.chunks.len(), bytes >> 20, self.nfree, quarters[0], quarters[1], quarters[2], quarters[3])
     }
 
     /// Frees the chunks no window uses; returns the bytes freed.
     fn trim(&mut self) -> u64 {
-        let n = SPARSE_CHUNK / self.block;
-        let empty: FastSet<u64> = self.chunks.iter().filter(|(_, c)| c.1 == n).map(|(k, _)| *k).collect();
-        if empty.is_empty() {
-            return 0;
-        }
-        self.free.retain(|b| !empty.contains(&vk::Handle::as_raw(b.0)));
+        let empty: Vec<u64> = self.chunks.iter().filter(|(_, c)| c.1.len() == c.2).map(|(k, _)| *k).collect();
+        let mut freed = 0;
         for k in &empty {
-            if let Some((m, _)) = self.chunks.remove(k) {
+            if let Some((m, _, n)) = self.chunks.remove(k) {
+                self.nfree -= n;
+                freed += n as u64 * self.block;
                 ctx().free(m);
             }
         }
-        empty.len() as u64 * SPARSE_CHUNK
+        freed
     }
 }
 
@@ -1256,6 +1279,9 @@ const TARGET_CHECKS: usize = 32;
 /// Sparse mirror blocks a housekeeping pass releases at most (`vcache_trim`:
 /// 256 MiB of 64 KiB blocks, one bind operation's unbinds).
 const TRIM_PER_PASS: usize = 4096;
+
+/// Image blocks a housekeeping pass drains at most (`tune block_drain`).
+const DRAIN_PER_PASS: usize = 8;
 
 /// `vcache_trim`: blocks released, their bytes, taken back before their
 /// unbind went out, fills declined while an unbind was in flight, unbinds
@@ -3435,6 +3461,9 @@ pub struct Renderer {
     /// Idle render targets `housekeeping` released (`tune evict_targets`):
     /// their memory reused by the CPU, and those over unmapped memory.
     pub released_targets: (u64, u64),
+    /// Image blocks `housekeeping` drained (`tune block_drain`) and the
+    /// images evicted for it.
+    drained: (u64, u64),
     /// Texture validations settled by comparing shared edge pages.
     edge_skips: u64,
     /// The shared memory model's guard while this renderer uses it (`mem!`):
@@ -5080,6 +5109,7 @@ impl Renderer {
         readbacks: [0; 2],
         reused_targets: 0,
         released_targets: (0, 0),
+        drained: (0, 0),
         edge_skips: 0,
         mem_g: None,
         img_g: None,
@@ -5897,6 +5927,13 @@ impl Renderer {
     }
 
     fn init_image(&mut self, key: ImageKey) -> Result<(), String> {
+        self.init_image_as(key, false)
+    }
+
+    /// `init_image` of an image the GPU will write (`target`: render and
+    /// depth targets, copy destinations, storage textures), whose memory
+    /// comes from image blocks of their own (`tune image_classes`).
+    fn init_image_as(&mut self, key: ImageKey, target: bool) -> Result<(), String> {
         if img!(self).images.contains_key(&key) {
             return Ok(());
         }
@@ -5908,7 +5945,9 @@ impl Renderer {
                 crate::info!("VRAM: evicted image needed again after {gap} frames: {:#x} {}x{}x{} {:?}", key.base, key.width, key.height, key.layers, key.format);
             }
         }
-        let pooled = if crate::tune::get(crate::tune::IMAGE_POOL) != 0 { img!(self).image_pool.get_mut(&ImageKey { base: 0, ..key }).and_then(|v| v.pop()) } else { None };
+        // (Pooled images are evicted textures, in textures' blocks: not for
+        // images the GPU writes.)
+        let pooled = if crate::tune::get(crate::tune::IMAGE_POOL) != 0 && !(target && crate::tune::get(crate::tune::IMAGE_CLASSES) != 0) { img!(self).image_pool.get_mut(&ImageKey { base: 0, ..key }).and_then(|v| v.pop()) } else { None };
         let img = match pooled {
             Some(p) => {
                 // (Same creation parameters; cleared below like a new one.)
@@ -5918,7 +5957,7 @@ impl Renderer {
             }
             None => {
                 self.image_reuse.0 += 1;
-                resources::create_image(key)?
+                resources::create_image(key, target)?
             }
         };
         if perf_on() {
@@ -6099,7 +6138,7 @@ impl Renderer {
         let storage_fmt = canonical(format);
         let key = ImageKey { base, width: pitch, height, layers: layers.max(1), levels: 1, format: storage_fmt, depth: false, ty3d: false };
         let key = self.find_compatible(key).unwrap_or(key);
-        self.init_image(key)?;
+        self.init_image_as(key, true)?;
         if img!(self).images[&key].guest_newer {
             self.refresh_from_guest(key, true)?;
         }
@@ -6153,7 +6192,7 @@ impl Renderer {
         }
         let key = ImageKey { base, width: pitch, height, layers, levels: 1, format, depth: true, ty3d: false };
         let key = self.find_compatible(key).unwrap_or(key);
-        self.init_image(key)?;
+        self.init_image_as(key, true)?;
         if img!(self).images[&key].guest_newer {
             self.refresh_from_guest(key, true)?;
         }
@@ -6211,7 +6250,8 @@ impl Renderer {
             return Ok(old);
         }
         let new = ImageKey { levels, ..old };
-        self.init_image(new)?;
+        let target = img!(self).images.get(&old).is_some_and(|i| i.gpu_written);
+        self.init_image_as(new, target)?;
         self.begin();
         self.end_rendering();
         if self.cx.barrier_needed {
@@ -7062,7 +7102,7 @@ impl Renderer {
         // the image was rendered would be lost.
         if let Some(skey) = skey.filter(|_| !self.pending_write_overlaps(sv.base, bytes) && !writeback_in_flight(sv.base, bytes)) {
             let dkey = ImageKey { base: dv.base, ..skey };
-            self.init_image(dkey)?;
+            self.init_image_as(dkey, true)?;
             let tile = img!(self).images[&skey].tile_index;
             img!(self).images.get_mut(&dkey).unwrap().tile_index = tile;
             self.begin();
@@ -7832,7 +7872,7 @@ impl Renderer {
                 img!(self).tex_paths.insert((*t, load_only), g);
             }
         }
-        self.init_image(key)?;
+        self.init_image_as(key, storage && !load_only)?;
         self.tex_path = 7;
         let batch = mem!(self).epoch;
         let mut needs_upload = {
@@ -8528,7 +8568,7 @@ impl Renderer {
                     let ty = ctx().memory_type(req.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL);
                     match (ty, req.alignment) {
                         (Some(ty), block) if block.is_power_of_two() && block <= SPARSE_CHUNK && (1 << 20) % block == 0 => {
-                            let pool = mem!(self).sparse_pool.get_or_insert_with(|| BlockPool { block, ty, chunks: FastMap::default(), free: Vec::new() });
+                            let pool = mem!(self).sparse_pool.get_or_insert_with(|| BlockPool { block, ty, chunks: FastMap::default(), nfree: 0 });
                             if pool.block != block || pool.ty != ty {
                                 unsafe { ctx().device.destroy_buffer(buf, None) };
                                 return Err(format!("sparse block {block:#x} / memory type {ty} differ from the pool's"));
@@ -15305,6 +15345,60 @@ impl Renderer {
                 keep
             });
         }
+        // Image blocks under a quarter used whose images are all evictable
+        // and idle for the age go whole (`tune block_drain`, under
+        // pressure): their images evicted (not pooled), pooled ones there
+        // destroyed, so the block is released (`suballoc::free`). A few
+        // images kept most blocks: 42 blocks of 64 MiB held 669 MiB of
+        // images at Barba (run 20261027-172557), 27 of them under 25%.
+        let mut drain: FastSet<ImageKey> = FastSet::default();
+        if (self.pressure >= 1 || forced.is_some()) && evict_images && crate::tune::get(crate::tune::BLOCK_DRAIN) != 0 {
+            let sparse: FastSet<u32> = super::suballoc::block_use().into_iter().filter(|&(_, used)| used * 4 < super::suballoc::BLOCK_BYTES).map(|(id, _)| id).collect();
+            if !sparse.is_empty() {
+                let mut per: FastMap<u32, (Vec<ImageKey>, bool)> = FastMap::default();
+                for (k, i) in &img!(self).images {
+                    let Some(b) = i.memory.block().filter(|b| sparse.contains(b)) else { continue };
+                    let e = per.entry(b).or_insert((Vec::new(), true));
+                    e.0.push(*k);
+                    e.1 &= evictable(k, i) && i.last_used + age <= frame;
+                }
+                let mut blocks: FastSet<u32> = FastSet::default();
+                for (b, (keys, ok)) in per {
+                    if ok && blocks.len() < DRAIN_PER_PASS {
+                        blocks.insert(b);
+                        drain.extend(keys);
+                    }
+                }
+                // (Blocks holding pooled images alone drain too.)
+                for p in img!(self).image_pool.values().flatten() {
+                    if let Some(b) = p.block().filter(|b| sparse.contains(b)) {
+                        if blocks.len() < DRAIN_PER_PASS {
+                            blocks.insert(b);
+                        }
+                    }
+                }
+                if !blocks.is_empty() {
+                    let mut gone = 0;
+                    for v in img!(self).image_pool.values_mut() {
+                        let (keep, out): (Vec<_>, Vec<_>) = std::mem::take(v).into_iter().partition(|p| !p.block().is_some_and(|b| blocks.contains(&b)));
+                        gone += out.len();
+                        *v = keep;
+                        // (Pooled images are idle: the GPU finished with them.)
+                        out.into_iter().for_each(resources::PooledImage::destroy);
+                    }
+                    img!(self).image_pool_n -= gone;
+                    let have: FastSet<ImageKey> = candidates.iter().map(|c| c.2).collect();
+                    for k in &drain {
+                        if !have.contains(k) {
+                            let i = &img!(self).images[k];
+                            candidates.push((i.last_used, i.bytes, *k));
+                        }
+                    }
+                    self.drained.0 += blocks.len() as u64;
+                    self.drained.1 += drain.len() as u64;
+                }
+            }
+        }
         // (Passes that evict only small textures are not logged: the VRAM
         // report counts them.)
         let any_big = candidates.iter().any(|c| c.1 > SMALL_IMAGE_BYTES);
@@ -15344,7 +15438,7 @@ impl Renderer {
             img!(self).evicted_keys.insert(*k, frame);
             freed += img.bytes;
             img!(self).image_bytes -= img.bytes;
-            if img.bytes <= SMALL_IMAGE_BYTES && crate::tune::get(crate::tune::IMAGE_POOL) != 0 {
+            if img.bytes <= SMALL_IMAGE_BYTES && crate::tune::get(crate::tune::IMAGE_POOL) != 0 && !drain.contains(k) {
                 self.retire_shared(seq, Retired::Pooled(ImageKey { base: 0, ..*k }, resources::PooledImage::of(img)));
             } else {
                 self.retire_shared(seq, Retired::Image(img.image, img.memory, img.views.values().copied().collect()));
@@ -15433,6 +15527,46 @@ impl Renderer {
         format!("images by guest base: {} bases, {} images, at most {} at one base, {} bases with 4 or more (most: {})", counts.len(), im.images.len(), counts.first().map_or(0, |c| c.0), many, top.join(", "))
     }
 
+    /// What holds the image blocks less than a quarter used (`suballoc`):
+    /// their images by kind and idle time, and pooled images there.
+    fn pinning_report(&mut self) -> String {
+        let frame = super::FRAMES.load(std::sync::atomic::Ordering::Relaxed);
+        let sparse: FastSet<u32> = super::suballoc::block_use().into_iter().filter(|&(_, used)| used * 4 < super::suballoc::BLOCK_BYTES).map(|(id, _)| id).collect();
+        if sparse.is_empty() {
+            return String::new();
+        }
+        let (mut n, mut bytes, mut gpu, mut shadow, mut idle) = (0usize, 0u64, 0usize, 0usize, [0usize; 4]);
+        for (k, i) in &img!(self).images {
+            if !i.memory.block().is_some_and(|b| sparse.contains(&b)) {
+                continue;
+            }
+            n += 1;
+            bytes += i.bytes;
+            if is_shadow(k) {
+                shadow += 1;
+            } else if i.gpu_written {
+                gpu += 1;
+            }
+            idle[match frame.saturating_sub(i.last_used) {
+                0..30 => 0,
+                30..600 => 1,
+                600..5400 => 2,
+                _ => 3,
+            }] += 1;
+        }
+        let pooled = img!(self).image_pool.values().flatten().filter(|p| p.block().is_some_and(|b| sparse.contains(&b))).count();
+        format!(
+            "; the {} blocks under 25% hold {n} images ({} MiB: {gpu} GPU-written, {shadow} shadow copies, {} textures; idle under 30 frames {}, under 600 {}, under 5400 {}, longer {}) and {pooled} pooled",
+            sparse.len(),
+            bytes >> 20,
+            n - gpu - shadow,
+            idle[0],
+            idle[1],
+            idle[2],
+            idle[3]
+        )
+    }
+
     pub fn vram_report(&mut self) -> String {
         let (mut tex, mut gpu, mut shadow) = (0u64, 0u64, 0u64);
         for (k, i) in &img!(self).images {
@@ -15450,6 +15584,7 @@ impl Renderer {
             .vram()
             .map(|(u, b)| format!("; device-local usage {} MiB of a {} MiB budget; allocated by us {} MiB in {} allocations of the device's {} ({}); {}", u >> 20, b >> 20, tracked >> 20, ctx().allocation_count(), ctx().limits.max_memory_allocation_count, sites.join(", "), super::suballoc::report()))
             .unwrap_or_default();
+        let pool = mem!(self).sparse_pool.as_ref().map(|p| format!("; {}", p.report())).unwrap_or_default() + &self.pinning_report();
         // Per mirror window: MiB ever bound / currently valid / allocated.
         let mut wins: Vec<(u64, u64, u64, u64)> = mem!(self).vcache.as_ref().map_or(Vec::new(), |vc| {
             let ones = |v: &[u64]| v.iter().map(|x| x.count_ones() as u64).sum::<u64>() << 12;
@@ -15459,7 +15594,7 @@ impl Renderer {
         let touched: u64 = wins.iter().map(|w| w.1).sum();
         let wins: Vec<String> = wins.iter().map(|w| format!("{:#x} {}/{}/{}", w.0, w.1 >> 20, w.2 >> 20, w.3 >> 20)).collect();
         format!(
-            "VRAM: {} images {} MiB (textures {} MiB, GPU-written {} MiB, shadow copies {} MiB), mirrors {} MiB ({} MiB ever bound; per window MiB bound/valid/allocated: {}), element maps {} MiB; evicted {} images ({} MiB) so far, {} needed again (after {} frames on average); idle render targets released {} (memory reused) + {} (unmapped); mirror blocks of stale pages released {} MiB ({} blocks taken back before their unbind, {} fills declined during one){budget}",
+            "VRAM: {} images {} MiB (textures {} MiB, GPU-written {} MiB, shadow copies {} MiB), mirrors {} MiB ({} MiB ever bound; per window MiB bound/valid/allocated: {}), element maps {} MiB; evicted {} images ({} MiB) so far, {} needed again (after {} frames on average); idle render targets released {} (memory reused) + {} (unmapped); mirror blocks of stale pages released {} MiB ({} blocks taken back before their unbind, {} fills declined during one); image blocks drained {} ({} images evicted for it){pool}{budget}",
             img!(self).images.len(),
             img!(self).image_bytes >> 20,
             tex >> 20,
@@ -15477,7 +15612,9 @@ impl Renderer {
             self.released_targets.1,
             MIRROR_TRIM_STATS[1].load(std::sync::atomic::Ordering::Relaxed) >> 20,
             MIRROR_TRIM_STATS[2].load(std::sync::atomic::Ordering::Relaxed),
-            MIRROR_TRIM_STATS[3].load(std::sync::atomic::Ordering::Relaxed)
+            MIRROR_TRIM_STATS[3].load(std::sync::atomic::Ordering::Relaxed),
+            self.drained.0,
+            self.drained.1
         )
     }
 

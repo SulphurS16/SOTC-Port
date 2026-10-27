@@ -377,7 +377,9 @@ fn uint_alias(f: vk::Format) -> Option<vk::Format> {
     })
 }
 
-pub fn create_image(key: ImageKey) -> Result<Image, String> {
+/// A new image for `key`; `target`: the GPU will write it (its memory from
+/// image blocks of their own, `suballoc::alloc`).
+pub fn create_image(key: ImageKey, target: bool) -> Result<Image, String> {
     let c = ctx();
     let depth = is_depth(key.format);
     let feats = format_features(c, key.format);
@@ -422,7 +424,7 @@ pub fn create_image(key: ImageKey) -> Result<Image, String> {
         c.device.get_image_memory_requirements2(&vk::ImageMemoryRequirementsInfo2::default().image(image), &mut req2);
         let req = req2.memory_requirements;
         let dedicated = ded.prefers_dedicated_allocation != 0 || ded.requires_dedicated_allocation != 0;
-        let memory = match super::suballoc::alloc(c, image, req, dedicated) {
+        let memory = match super::suballoc::alloc(c, image, req, dedicated, target) {
             Ok(m) => m,
             Err(e) => {
                 c.device.destroy_image(image, None);
@@ -454,6 +456,11 @@ pub struct PooledImage {
 impl PooledImage {
     pub fn of(img: Image) -> PooledImage {
         PooledImage { image: img.image, memory: img.memory, views: img.views, bytes: img.bytes, storage_ok: img.storage_ok, usage: img.usage }
+    }
+
+    /// The image block its memory is in (`suballoc`), if any.
+    pub fn block(&self) -> Option<u32> {
+        self.memory.block()
     }
 
     /// (The GPU no longer uses it.)

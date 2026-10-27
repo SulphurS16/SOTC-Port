@@ -1363,7 +1363,30 @@ pub const MIRROR_TRIM: usize = 209;
 /// before).
 pub const EVICT_TARGET: usize = 210;
 
-const TABLE: [(&str, &str, i64); 211] = [
+/// Image memory and mirror blocks come from the fullest block / chunk with
+/// room, so the emptier ones drain and are released (`suballoc::alloc`,
+/// `render::BlockPool::take`; `SOTC_ALLOC_FULLEST`, 1; 0: the first with
+/// room).
+pub const ALLOC_FULLEST: usize = 211;
+
+/// Under VRAM pressure, image blocks under a quarter used whose images are
+/// all evictable and idle for the eviction age are emptied -- those images
+/// evicted, pooled ones there destroyed -- so the block is released
+/// (`render::housekeeping`; `SOTC_BLOCK_DRAIN`, 1; 0: blocks go only when
+/// their last image does).
+pub const BLOCK_DRAIN: usize = 212;
+
+/// Size in MiB of the device allocations sparse mirror blocks are cut from
+/// (`render::BlockPool::take`; `SOTC_MIRROR_CHUNK_MIB`, 4; at most 16, the
+/// size before): new chunks only.
+pub const MIRROR_CHUNK_MIB: usize = 213;
+
+/// Images the GPU writes (render and depth targets, copy destinations,
+/// storage textures) take image blocks of their own, apart from textures
+/// (`suballoc::alloc`; `SOTC_IMAGE_CLASSES`, 1; 0: one kind of block).
+pub const IMAGE_CLASSES: usize = 214;
+
+const TABLE: [(&str, &str, i64); 215] = [
     ("inbatch", "SOTC_INBATCH_WAITS", 1),
     ("batch_max", "SOTC_BATCH_MAX", 128),
     ("batch_idle", "SOTC_BATCH_IDLE", 64),
@@ -1575,6 +1598,10 @@ const TABLE: [(&str, &str, i64); 211] = [
     ("evict_targets", "SOTC_EVICT_TARGETS", 1),
     ("mirror_trim", "SOTC_MIRROR_TRIM", 1),
     ("evict_target", "SOTC_EVICT_TARGET", 80),
+    ("alloc_fullest", "SOTC_ALLOC_FULLEST", 1),
+    ("block_drain", "SOTC_BLOCK_DRAIN", 1),
+    ("mirror_chunk_mib", "SOTC_MIRROR_CHUNK_MIB", 4),
+    ("image_classes", "SOTC_IMAGE_CLASSES", 1),
 ];
 const UNSET: i64 = i64::MIN;
 static VALUES: [AtomicI64; TABLE.len()] = [const { AtomicI64::new(UNSET) }; TABLE.len()];
