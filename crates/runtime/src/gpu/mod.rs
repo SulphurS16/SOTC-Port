@@ -120,9 +120,9 @@ enum Progress {
 
 /// Goes on with compute queue `vq`: starts the next rung range when none is
 /// under way and executes it until a memory wait is not met (Blocked),
-/// `stop` asks (checked every 16 packets: Paused), or the range is done
+/// `stop` asks (checked every `every` packets: Paused), or the range is done
 /// (Done).
-fn advance(cq: &ComputeQueue, vq: usize, ex: &mut QueueExec, stop: &mut dyn FnMut() -> bool) -> Progress {
+fn advance(cq: &ComputeQueue, vq: usize, ex: &mut QueueExec, stop: &mut dyn FnMut() -> bool, every: u32) -> Progress {
     if ex.run.is_none() {
         let (base, size, from, to, rptr, clock) = {
             let mut r = cq.ring.lock();
@@ -145,7 +145,7 @@ fn advance(cq: &ComputeQueue, vq: usize, ex: &mut QueueExec, stop: &mut dyn FnMu
         match cp.step(&mut r.s, Engine::Compute, hooks) {
             cp::Step::Ok => {
                 n += 1;
-                if n % 16 == 0 && stop() {
+                if n % every.max(1) == 0 && stop() {
                     return Progress::Paused;
                 }
             }
@@ -201,7 +201,7 @@ pub fn run_compute_inline(stop: &mut dyn FnMut() -> bool) -> bool {
         let cq: &'static ComputeQueue = unsafe { &*p };
         let Some(mut ex) = cq.exec.try_lock() else { continue };
         let before = ex.cp.stats.packets;
-        let p = advance(cq, vq, &mut ex, stop);
+        let p = advance(cq, vq, &mut ex, stop, 16);
         again |= matches!(p, Progress::Paused);
         any |= ex.cp.stats.packets != before || matches!(p, Progress::Done);
         if any && stop() {
@@ -1256,7 +1256,11 @@ fn compute_thread(cq: &'static ComputeQueue, name: String, vq: usize) {
         }
         let seen = render::label_gen();
         // (Paused for the graphics CP once it looks for compute work again.)
-        let p = advance(cq, vq, &mut cq.exec.lock(), &mut gfx_services_compute);
+        // (`tune cs_stop_every`: how often this thread looks whether the
+        // graphics CP is back - each dispatch it records takes the renderer
+        // lock.)
+        let every = crate::tune::get(crate::tune::CS_STOP_EVERY).clamp(1, 1 << 16) as u32;
+        let p = advance(cq, vq, &mut cq.exec.lock(), &mut gfx_services_compute, every);
         match p {
             Progress::Done | Progress::Paused => {}
             // (A memory wait: retried once labels change or after 100 us -

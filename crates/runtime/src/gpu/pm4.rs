@@ -180,16 +180,19 @@ impl<'a> Writer<'a> {
 }
 
 pub fn decode_string(words: &[u32]) -> String {
-    let mut s = Vec::new();
-    for w in words {
-        for b in w.to_le_bytes() {
-            if b == 0 {
-                return String::from_utf8_lossy(&s).into_owned();
-            }
-            s.push(b);
-        }
+    let mut s = String::new();
+    decode_string_into(words, &mut s);
+    s
+}
+
+/// `decode_string` into `out` (cleared first; its capacity reused).
+pub fn decode_string_into(words: &[u32], out: &mut String) {
+    out.clear();
+    let raw: smallvec::SmallVec<[u8; 128]> = words.iter().flat_map(|w| w.to_le_bytes()).take_while(|&b| b != 0).collect();
+    match std::str::from_utf8(&raw) {
+        Ok(s) => out.push_str(s),
+        Err(_) => out.push_str(&String::from_utf8_lossy(&raw)),
     }
-    String::from_utf8_lossy(&s).into_owned()
 }
 
 #[cfg(test)]

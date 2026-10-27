@@ -916,7 +916,12 @@ pub const PREFETCH_NEXT: usize = 145;
 pub const CS_ON_GFX: usize = 146;
 
 /// How long (us) a compute queue's thread leaves its work to the graphics CP
-/// (`cs_on_gfx`; `SOTC_CS_DEFER_US`, 300).
+/// (`cs_on_gfx`; `SOTC_CS_DEFER_US`, 2000). Stepping in sooner mostly made the
+/// graphics CP park on the renderer lock behind its dispatches (~6.6% of the
+/// graphics thread in a Shrine profile, run 20261026-220608); in-run A/Bs at
+/// the same clock (runs 20261026-222146, -225533): 2000 against 300 4-8%
+/// shorter frames in every round at Gaius and 7-13% in three of four in the
+/// Shrine; 8000 against 2000 0-6% in the Shrine, mixed at Gaius.
 pub const CS_DEFER_US: usize = 147;
 
 /// Command buffers are snapshotted at the title's submission and executed
@@ -1307,7 +1312,15 @@ pub const GATHER8: usize = 203;
 /// class's epoch could stamp a window or texture with the newer one).
 pub const WW_CLOCK: usize = 204;
 
-const TABLE: [(&str, &str, i64); 205] = [
+/// A compute queue's own thread looks whether the graphics CP is back
+/// (`cs_on_gfx`, `cs_defer_us`) every this many packets (`SOTC_CS_STOP_EVERY`,
+/// 16): each dispatch takes the renderer lock, and the graphics CP back from a
+/// long command parks behind every one it still records. 1 against 16 in one
+/// run at ~780 MHz (20261026-234109, 4 rounds of 40 s): the Shrine 359.5 vs
+/// 377.2 ms frame median, Gaius 244.4 vs 232.9 -- no net gain.
+pub const CS_STOP_EVERY: usize = 205;
+
+const TABLE: [(&str, &str, i64); 206] = [
     ("inbatch", "SOTC_INBATCH_WAITS", 1),
     ("batch_max", "SOTC_BATCH_MAX", 128),
     ("batch_idle", "SOTC_BATCH_IDLE", 64),
@@ -1455,7 +1468,7 @@ const TABLE: [(&str, &str, i64); 205] = [
     ("page_seqs_small", "SOTC_PAGE_SEQS_SMALL", 1),
     ("prefetch_next", "SOTC_PREFETCH_NEXT", 1),
     ("cs_on_gfx", "SOTC_CS_ON_GFX", 1),
-    ("cs_defer_us", "SOTC_CS_DEFER_US", 300),
+    ("cs_defer_us", "SOTC_CS_DEFER_US", 2000),
     ("pm4_capture", "SOTC_PM4_CAPTURE", 0),
     ("ww_round_log", "SOTC_WW_ROUND_LOG", 0),
     ("readback_kib", "SOTC_READBACK_KIB", 256),
@@ -1513,6 +1526,7 @@ const TABLE: [(&str, &str, i64); 205] = [
     ("lazy_index", "SOTC_LAZY_INDEX", 1),
     ("gather8", "SOTC_GATHER8", 1),
     ("ww_clock", "SOTC_WW_CLOCK", 1),
+    ("cs_stop_every", "SOTC_CS_STOP_EVERY", 16),
 ];
 const UNSET: i64 = i64::MIN;
 static VALUES: [AtomicI64; TABLE.len()] = [const { AtomicI64::new(UNSET) }; TABLE.len()];

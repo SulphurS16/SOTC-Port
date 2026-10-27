@@ -536,6 +536,9 @@ pub struct CommandProcessor {
     pub indirect_base: u64,
     pub stats: Stats,
     pub markers: Vec<String>,
+    /// Popped markers' strings, reused by later pushes (no allocation per
+    /// marker: the title pushes hundreds a frame).
+    spare_markers: Vec<String>,
     pub trace: bool,
     /// Dry run (`prepahead`): registers, indirect buffers, constant RAM and
     /// the draw/dispatch hooks only; memory writes go to `Hooks::dry_write`.
@@ -825,6 +828,7 @@ impl CommandProcessor {
             indirect_base: 0,
             stats: Stats::default(),
             markers: Vec::new(),
+            spare_markers: Vec::new(),
             trace: false,
             dry: false,
             nonblocking: false,
@@ -1641,7 +1645,8 @@ impl CommandProcessor {
         let Some(&tag) = body.first() else { return };
         match tag {
             pm4::marker::PUSH => {
-                let s = pm4::decode_string(&body[1..]);
+                let mut s = self.spare_markers.pop().unwrap_or_default();
+                pm4::decode_string_into(&body[1..], &mut s);
                 if self.trace {
                     crate::debug!("{}: push marker '{}'", self.name, s);
                 }
@@ -1654,7 +1659,11 @@ impl CommandProcessor {
                 if super::render::trace_frame() {
                     crate::info!("FRAME {} marker pop '{}'", self.name, self.markers.last().map_or("", |s| s.as_str()));
                 }
-                self.markers.pop();
+                if let Some(s) = self.markers.pop() {
+                    if self.spare_markers.len() < 64 {
+                        self.spare_markers.push(s);
+                    }
+                }
             }
             pm4::marker::SET => {
                 if self.trace {
