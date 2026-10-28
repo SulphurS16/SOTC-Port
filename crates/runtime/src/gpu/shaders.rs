@@ -868,6 +868,12 @@ pub struct Prepared {
     /// renderer's `binding_bytes` counts them without zero-copy: computed
     /// here, on the prepare thread for most commands.
     pub ring_bytes: (u64, u64),
+    /// The user SGPRs (bit per index) its resolution depends on beyond their
+    /// own `sgpr_data` dwords: descriptors, scalar loads, values, the fetch
+    /// subroutine (`Plan::user_refs`). A result prepared with other values
+    /// in the rest holds once those dwords are replaced (`prepahead`'s
+    /// indirect draws).
+    pub user_refs: u32,
 }
 
 /// Engine utility kernels the renderer can perform as image operations when
@@ -988,6 +994,8 @@ struct Analyzed {
     extra_pos: bool,
     /// Per resource: its descriptor is consecutive dwords behind one pointer.
     res_block: Vec<bool>,
+    /// `Prepared::user_refs`.
+    user_refs: u32,
 }
 
 static ANALYZED: Mutex<Option<FastMap<(u64, u64, u16), Arc<Analyzed>>>> = Mutex::new(None);
@@ -1397,7 +1405,9 @@ pub fn prepare_tess(sr: &StageRegs, mut tess: TessSpec) -> Result<Prepared, Stri
                     _ => false,
                 })
                 .collect();
-            let a = Arc::new(Analyzed { code, plan, res_pcs: Arc::new(res_pcs), load_only: Arc::new(load_only), written_buffers: Arc::new(written_buffers), read_buffers: Arc::new(read_buffers), scatter, utility, extra_pos, res_block });
+            // (The fetch subroutine's pointer selects code.)
+            let user_refs = plan.user_refs() | fetch_sgpr.map_or(0, |s| 3u32 << s.min(30));
+            let a = Arc::new(Analyzed { code, plan, res_pcs: Arc::new(res_pcs), load_only: Arc::new(load_only), written_buffers: Arc::new(written_buffers), read_buffers: Arc::new(read_buffers), scatter, utility, extra_pos, res_block, user_refs });
             ANALYZED.lock().get_or_insert_with(FastMap::default).insert(akey, a.clone());
             prep_stat(PREP_ANALYSES, ta);
             a
@@ -1722,7 +1732,7 @@ pub fn prepare_tess(sr: &StageRegs, mut tess: TessSpec) -> Result<Prepared, Stri
             }
         }
     }
-    Ok(Prepared { stage: sr.stage, addr, translated, resources, sgpr_data, written_buffers, read_buffers, res_pcs, load_only, mem_reads, code_hash, scatter, sparse_writes: None, utility, tess: tess.role, ring_bytes })
+    Ok(Prepared { stage: sr.stage, addr, translated, resources, sgpr_data, written_buffers, read_buffers, res_pcs, load_only, mem_reads, code_hash, scatter, sparse_writes: None, utility, tess: tess.role, ring_bytes, user_refs: analyzed.user_refs })
 }
 
 #[cfg(test)]

@@ -1400,8 +1400,20 @@ pub const LAZY_DISCARD: usize = 215;
 /// an end-of-pipe write of the GPU (`hle::kernel::sync::job_wake`) -- up to
 /// ~0.5 ms (`SOTC_JOB_WAKE`, 1; 0: sleeps ~0.5 ms).
 pub const JOB_WAKE: usize = 216;
+/// Indirect draws match prepared results without the registers their
+/// arguments set (base vertex, start instance), whose values the result then
+/// takes when nothing else it resolved depends on them (`prepahead::
+/// take_draw`), and the prepare thread prepares indirect draws whose
+/// arguments read as nothing or implausible then (the GPU writes them
+/// later) -- `SOTC_PREP_LOOSE_INDIRECT`, 1; 0: neither; 2: also each
+/// patched result compared with a preparation then (SOTC_PERF counts).
+pub const PREP_LOOSE_INDIRECT: usize = 217;
+/// Prepared results are taken by the command's position in its submission
+/// (packet address, draw of a multi-draw packet), their key checked
+/// (`prepahead::take`; `SOTC_PREP_POS`, 1; 0: by key among the next ones).
+pub const PREP_POS: usize = 218;
 
-const TABLE: [(&str, &str, i64); 217] = [
+const TABLE: [(&str, &str, i64); 219] = [
     ("inbatch", "SOTC_INBATCH_WAITS", 1),
     ("batch_max", "SOTC_BATCH_MAX", 128),
     ("batch_idle", "SOTC_BATCH_IDLE", 64),
@@ -1619,6 +1631,8 @@ const TABLE: [(&str, &str, i64); 217] = [
     ("image_classes", "SOTC_IMAGE_CLASSES", 1),
     ("lazy_discard", "SOTC_LAZY_DISCARD", 1),
     ("job_wake", "SOTC_JOB_WAKE", 1),
+    ("prep_loose_indirect", "SOTC_PREP_LOOSE_INDIRECT", 1),
+    ("prep_pos", "SOTC_PREP_POS", 1),
 ];
 const UNSET: i64 = i64::MIN;
 static VALUES: [AtomicI64; TABLE.len()] = [const { AtomicI64::new(UNSET) }; TABLE.len()];

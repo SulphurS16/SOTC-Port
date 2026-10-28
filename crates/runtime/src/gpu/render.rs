@@ -1017,10 +1017,43 @@ fn next_mirror_used_id() -> u64 {
 /// block. Windows are allocated on demand within `VCACHE_BUDGET`.
 struct VCache {
     windows: FastMap<u64, VWindow>,
+    /// The windows' starts in address order with their ends, and their
+    /// buffers: lookups by address or buffer visit only the windows that can
+    /// match (162 windows mid-fight; scanning them all in bindings,
+    /// invalidations and forwards was ~2% of the graphics thread, run
+    /// 20261028-145105). Kept by `insert`/`remove`.
+    order: std::collections::BTreeMap<u64, u64>,
+    bufs: FastSet<vk::Buffer>,
     bytes: u64,
     /// Bytes copied in, bindings served (SOTC_PERF).
     copied: u64,
     hits: u64,
+}
+
+impl VCache {
+    fn insert(&mut self, w: VWindow) {
+        self.order.insert(w.lo, w.hi);
+        self.bufs.insert(w.buf);
+        self.windows.insert(w.lo, w);
+    }
+
+    fn remove(&mut self, k: u64) -> Option<VWindow> {
+        let w = self.windows.remove(&k)?;
+        self.order.remove(&k);
+        self.bufs.remove(&w.buf);
+        Some(w)
+    }
+
+    /// Keys of the windows overlapping guest [lo, hi), in address order (a
+    /// window spans at most `VWIN_SIZE`).
+    fn overlapping(&self, lo: u64, hi: u64) -> smallvec::SmallVec<[u64; 4]> {
+        self.order.range(lo.saturating_sub(VWIN_SIZE - 1)..hi).filter(|&(_, &end)| end > lo).map(|(&k, _)| k).collect()
+    }
+
+    /// Whether `b` is a live window's buffer.
+    fn live(&self, b: vk::Buffer) -> bool {
+        self.bufs.contains(&b)
+    }
 }
 
 /// `VWindow::cgen` granularity: 64 KiB (bindings check the parts of
@@ -8490,8 +8523,9 @@ impl Renderer {
         // (The window of the base's own slot first: writers and later readers
         // of a range then meet in the same window.)
         let found = mem!(self).vcache.as_ref().and_then(|vc| {
-            let fits = |w: &&VWindow| w.lo <= base && base + size <= w.hi;
-            vc.windows.values().filter(fits).find(|w| w.lo >> VWIN_SHIFT == base >> VWIN_SHIFT).or_else(|| vc.windows.values().find(fits)).map(|w| w.lo)
+            // (Those starting at or below the base whose end covers the range.)
+            let fits: smallvec::SmallVec<[u64; 4]> = vc.order.range(base.saturating_sub(VWIN_SIZE - 1)..=base).filter(|&(_, &end)| base + size <= end).map(|(&k, _)| k).collect();
+            fits.iter().copied().find(|&k| k >> VWIN_SHIFT == base >> VWIN_SHIFT).or_else(|| fits.first().copied())
         });
         let k = match found {
             Some(k) => k,
@@ -8519,9 +8553,9 @@ impl Renderer {
                 if let Some(vc) = mem!(self).vcache.as_mut() {
                     // (Same slot only: windows of neighbouring slots overlap
                     // by design, see `VWIN_SIZE`.)
-                    let stale: Vec<u64> = vc.windows.iter().filter(|(_, w)| w.lo >> VWIN_SHIFT == slot >> VWIN_SHIFT && w.lo < hi && lo < w.hi).map(|(k, _)| *k).collect();
+                    let stale: Vec<u64> = vc.overlapping(lo, hi).into_iter().filter(|&k| k >> VWIN_SHIFT == slot >> VWIN_SHIFT).collect();
                     for sk in stale {
-                        let w = vc.windows.remove(&sk).unwrap();
+                        let w = vc.remove(sk).unwrap();
                         // (Lazy data there to guest memory first: the new window copies in.)
                         super::lazywb::release_buffer(w.buf);
                         vc.bytes -= w.bytes();
@@ -8601,9 +8635,9 @@ impl Renderer {
             let cost = if sparse.is_some() { 0 } else { hi - lo };
             mem!(self).vgen += 1;
             let w = VWindow { lo, hi, buf, mem, valid: vec![0; pages.div_ceil(64)], touched: vec![0; pages.div_ceil(64)], checked: vec![u64::MAX; blocks], stamp: vec![0; blocks], last_used: 0, wgen: mem!(self).vgen, cgen: vec![mem!(self).vgen; (((hi - lo) >> VGEN_SHIFT) + 1) as usize], csrc: vec![5; (((hi - lo) >> VGEN_SHIFT) + 1) as usize], sparse };
-            let vc = mem!(self).vcache.get_or_insert_with(|| VCache { windows: FastMap::default(), bytes: 0, copied: 0, hits: 0 });
+            let vc = mem!(self).vcache.get_or_insert_with(|| VCache { windows: FastMap::default(), order: Default::default(), bufs: FastSet::default(), bytes: 0, copied: 0, hits: 0 });
             vc.bytes += cost;
-            vc.windows.insert(lo, w);
+            vc.insert(w);
         }
         Some(())
     }
@@ -8939,7 +8973,7 @@ impl Renderer {
                         super::lazywb::SOURCED[3].fetch_add(end - off, std::sync::atomic::Ordering::Relaxed);
                         false
                     }
-                    Some((b, s)) if b != vbuf && mem!(self).vcache.as_ref().is_some_and(|vc| vc.windows.values().any(|w| w.buf == b)) => {
+                    Some((b, s)) if b != vbuf && mem!(self).vcache.as_ref().is_some_and(|vc| vc.live(b)) => {
                         held.push((b, vk::BufferCopy { src_offset: s, dst_offset: off, size: end - off }));
                         super::lazywb::SOURCED[4].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         super::lazywb::SOURCED[5].fetch_add(end - off, std::sync::atomic::Ordering::Relaxed);
@@ -9189,7 +9223,7 @@ impl Renderer {
         }
         out.extend(self.cx.writebacks.iter().filter(|p| overlaps(p.base, p.size)).map(|p| (p.base, p.dev_buf, p.dev_off, p.size)));
         let (dring, vc) = (self.cx.dring.buffer, mem!(self).vcache.as_ref());
-        let live = |b: vk::Buffer| b == dring || vc.is_some_and(|vc| vc.windows.values().any(|w| w.buf == b));
+        let live = |b: vk::Buffer| b == dring || vc.is_some_and(|vc| vc.live(b));
         let (keep, out): (Vec<_>, Vec<_>) = out.into_iter().partition(|e| exclude != vk::Buffer::null() && e.1 == exclude);
         if out.iter().any(|e| !live(e.1)) {
             FWD_FAIL.set(6);
@@ -9263,7 +9297,8 @@ impl Renderer {
         let m = mem!(self);
         let Some(vc) = m.vcache.as_mut() else { return };
         let hi = lo.saturating_add(len.max(1));
-        for w in vc.windows.values_mut() {
+        for k in vc.overlapping(lo, hi) {
+            let Some(w) = vc.windows.get_mut(&k) else { continue };
             let (a, b) = (lo.max(w.lo), hi.min(w.hi));
             if a < b {
                 // (The window a GPU write lands in: current there, its
@@ -10068,7 +10103,7 @@ impl Renderer {
             // (Mirror windows hold data until they are released: only live
             // ones can be forwarded from.)
             let (dring, vc) = (self.cx.dring.buffer, mem!(self).vcache.as_ref());
-            let live = |b: vk::Buffer| b == dring || vc.is_some_and(|vc| vc.windows.values().any(|w| w.buf == b));
+            let live = |b: vk::Buffer| b == dring || vc.is_some_and(|vc| vc.live(b));
             if !inflight.iter().all(|e| live(e.1)) {
                 forward = false;
             }
@@ -10114,7 +10149,7 @@ impl Renderer {
         // (Data a lazy write-back holds: its newest copy is in a live mirror
         // window, guest memory stale and inaccessible. Copied from the window
         // on the GPU, first of the forwards, instead of read on the CPU.)
-        let lazy_src = super::lazywb::source(base, size).filter(|&(b, _)| mem!(self).vcache.as_ref().is_some_and(|vc| vc.windows.values().any(|w| w.buf == b)));
+        let lazy_src = super::lazywb::source(base, size).filter(|&(b, _)| mem!(self).vcache.as_ref().is_some_and(|vc| vc.live(b)));
         let t0 = perf_now();
         let tc = tsc();
         match lazy_src {
@@ -14013,7 +14048,7 @@ impl Renderer {
         }
         // (Kept only for live mirror windows: a retired window's handle can
         // be reused by a new buffer once it is destroyed.)
-        let live = mem!(self).vcache.as_ref().is_some_and(|vc| vc.windows.values().any(|w| w.buf == src));
+        let live = mem!(self).vcache.as_ref().is_some_and(|vc| vc.live(src));
         if let Some(&s) = self.dirty_sets.get(&src).filter(|_| live) {
             return Ok(s);
         }
@@ -14249,6 +14284,11 @@ impl Renderer {
         if off % 4 != 0 {
             return Ok(false);
         }
+        // (The prepare thread's result for it, made with the arguments it
+        // read: they do not matter here.)
+        if crate::tune::get(crate::tune::PREP_AHEAD) != 0 && cp.queue == 0 {
+            self.cx.pre_draw = super::prepahead::take_draw_gpu_args(&cp.regs, cp.command_pos(), vtx_loc, inst_loc);
+        }
         self.cx.indirect_draw = Some(IndirectDraw { buf, off, indexed, vtx, inst, indices: cp.index_size });
         // (The index binding covers the whole index buffer.)
         let r = self.draw_inner(cp, if indexed { "index2" } else { "auto" }, if indexed { cp.index_size } else { 0 }, cp.index_base);
@@ -14370,7 +14410,7 @@ impl Renderer {
         }
         let oldest = self.forward_oldest();
         let (dring, vc) = (self.cx.dring.buffer, mem!(self).vcache.as_ref());
-        let live = |b: vk::Buffer| b == dring || vc.is_some_and(|vc| vc.windows.values().any(|w| w.buf == b));
+        let live = |b: vk::Buffer| b == dring || vc.is_some_and(|vc| vc.live(b));
         for c in COMPLETIONS.lock().iter().rev() {
             // (CPU-performed end-of-pipe writes of it in flight: no device copy.)
             if c.actions.iter().any(|a| a.overlaps(addr, len)) {
@@ -15489,7 +15529,7 @@ impl Renderer {
             if let Some(vc) = mem!(self).vcache.as_mut() {
                 let idle: Vec<u64> = vc.windows.iter().filter(|(_, w)| w.last_used + age <= frame).map(|(k, _)| *k).collect();
                 for k in idle {
-                    let w = vc.windows.remove(&k).unwrap();
+                    let w = vc.remove(k).unwrap();
                     super::lazywb::release_buffer(w.buf);
                     vc.bytes -= w.bytes();
                     released += w.bytes();
@@ -16345,7 +16385,7 @@ impl Hooks for VkHooks {
             STATE_REUSE[2].fetch_add((now == last) as u64, Relaxed);
         }
         let tp = tsc();
-        let ahead = (crate::tune::get(crate::tune::PREP_AHEAD) != 0 && cp.queue == 0 && prim != 9).then(|| super::prepahead::take_draw(&cp.regs)).flatten();
+        let ahead = (crate::tune::get(crate::tune::PREP_AHEAD) != 0 && cp.queue == 0 && prim != 9).then(|| super::prepahead::take_draw(&cp.regs, cp.command_pos())).flatten();
         let tp = if crate::tune::get(crate::tune::PREP_AHEAD) != 0 { bpart(17, tp) } else { tp };
         let own = ahead.is_none();
         let pre = ahead.or_else(|| (crate::tune::get(crate::tune::PREPARE_UNLOCKED) != 0 && prim != 9).then(|| {
@@ -16380,7 +16420,7 @@ impl Hooks for VkHooks {
         if matches!(skip, 1 | 3) || (skip == 6 && (17..=19).contains(&cp.queue)) {
             return;
         }
-        let ahead = (crate::tune::get(crate::tune::PREP_AHEAD) != 0 && cp.queue == 0).then(|| super::prepahead::take_dispatch(&cp.regs)).flatten();
+        let ahead = (crate::tune::get(crate::tune::PREP_AHEAD) != 0 && cp.queue == 0).then(|| super::prepahead::take_dispatch(&cp.regs, cp.command_pos())).flatten();
         let tp = tsc();
         let own = ahead.is_none();
         let pre = ahead.or_else(|| (crate::tune::get(crate::tune::PREPARE_UNLOCKED) != 0).then(|| shaders::prepare(&StageRegs { stage: Stage::Compute, regs: &cp.regs })));

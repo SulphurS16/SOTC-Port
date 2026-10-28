@@ -1890,7 +1890,7 @@ fn perf_log(prev: &mut Option<PerfSnap>) {
                 recorder.push_str(&format!("; ring copies {} by the copy thread ({} by the CPs while it slept, {} woke it), {} waits for them ({} ms)", k.0 - pk.0, copier::INLINE.swap(0, Ordering::Relaxed), copier::WAKES.swap(0, Ordering::Relaxed), k.1 - pk.1, (k.2 - pk.2) / 1_000_000));
             }
             // (Shader stages prepared ahead: used, none made, invalid.)
-            let pa: [u64; 26] = std::array::from_fn(|i| prepahead::STATS[i].swap(0, Ordering::Relaxed));
+            let pa: [u64; 39] = std::array::from_fn(|i| prepahead::STATS[i].swap(0, Ordering::Relaxed));
             if pa.iter().any(|&n| n != 0) {
                 recorder.push_str(&format!("; prepared ahead: {} used, {} without a result ({} none yet, {} none matching), {} invalid, {} dropped unused; CP writes into command memory {}, command reads after a CP write into them {}", pa[0], pa[1], pa[3], pa[4], pa[2], pa[24], pa[5], pa[6]));
                 if pa[1] != 0 {
@@ -1899,10 +1899,16 @@ fn perf_log(prev: &mut Option<PerfSnap>) {
                         pa[15], pa[16], pa[17], pa[18], pa[19], pa[20], pa[21], pa[22], pa[23]
                     ));
                 }
+                if pa[30..38].iter().any(|&n| n != 0) {
+                    recorder.push_str(&format!(" (indirect draws with CPU-read arguments without one: next indirect draw result differing in VS user data {} / PS user data {} / other SH registers {} / context registers {}, no indirect draw result queued {}, argument registers outside the VS user data {}; their result further on {}, none at all {})", pa[30], pa[31], pa[32], pa[33], pa[34], pa[35], pa[36], pa[37]));
+                }
                 if pa[7] + pa[8] != 0 {
                     recorder.push_str(&format!("; decoded submissions: prepare-thread waits for CP writes {}, graphics-CP waits for decoding {} ({:.2} ms; at a submission's start {}, {:.2} ms)", pa[7], pa[8], pa[9] as f64 / 1e6, pa[10], pa[11] as f64 / 1e6));
                 }
-                recorder.push_str(&format!("; prepare thread on submissions {} ms, preparations over 200 us {} ({:.2} ms), submissions left out (the CP past them) {}", pa[14] / 1_000_000, pa[12], pa[13] as f64 / 1e6, pa[25]));
+                recorder.push_str(&format!("; prepare thread on submissions {} ms, preparations over 200 us {} ({:.2} ms), submissions left out (the CP past them) {}; indirect draws' results with their argument dwords replaced {}, declined for them {}; results at a command's position with another key {}; indirect draws the prepare thread met with implausible arguments {}", pa[14] / 1_000_000, pa[12], pa[13] as f64 / 1e6, pa[25], pa[27], pa[26], pa[38], cp::DRY_IMPLAUSIBLE.swap(0, Ordering::Relaxed)));
+                if pa[28] + pa[29] != 0 {
+                    recorder.push_str(&format!(" (checked against a preparation then: the same {}, differing {})", pa[28], pa[29]));
+                }
             }
             // (Renderer-lock holds that took the image state, by queue class.)
             let ih: [u64; 4] = std::array::from_fn(|i| render::IMG_HOLDS[i].swap(0, Ordering::Relaxed));

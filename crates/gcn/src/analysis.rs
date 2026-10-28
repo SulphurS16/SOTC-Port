@@ -142,6 +142,30 @@ impl Prov {
     fn dynamic(&self) -> bool {
         matches!(self, Prov::DynLo(_) | Prov::DynHi(_))
     }
+
+    /// The user SGPRs the value is computed from: a bit per SGPR index (31
+    /// and up share bit 31).
+    pub fn user_refs(&self) -> u32 {
+        match self {
+            Prov::User(i) => 1 << (*i).min(31),
+            Prov::Mem(p, _) | Prov::PtrLo(p, _) | Prov::PtrHi(p, _) => p.user_refs(),
+            Prov::Op(_, ab) | Prov::DynHi(ab) => ab.0.user_refs() | ab.1.user_refs(),
+            Prov::DynLo(l) => l.user_refs(),
+            Prov::Unknown | Prov::Const(_) => 0,
+        }
+    }
+}
+
+impl Ptr {
+    /// `Prov::user_refs` of the pointer (both dwords of a user pair).
+    pub fn user_refs(&self) -> u32 {
+        match self {
+            Ptr::User(lo) => 3 << (*lo).min(30),
+            Ptr::Mem(p, _) => p.user_refs(),
+            Ptr::Pair(ab) => ab.0.user_refs() | ab.1.user_refs(),
+            Ptr::Abs(_) => 0,
+        }
+    }
 }
 
 impl Ptr {
@@ -233,6 +257,16 @@ pub struct Plan {
 }
 
 impl Plan {
+    /// The user SGPRs what the CPU resolves for the shader depends on
+    /// (`Prov::user_refs` of its descriptors, scalar loads and values): a
+    /// command whose user data differs only in others resolves the same,
+    /// apart from those dwords themselves.
+    pub fn user_refs(&self) -> u32 {
+        let res = self.resources.iter().flat_map(|r| r.dwords.iter()).fold(0, |m, d| m | d.user_refs());
+        let loads = self.loads.iter().fold(0, |m, l| m | l.ptr.user_refs());
+        self.values.iter().fold(res | loads, |m, v| m | v.user_refs())
+    }
+
     fn value(&mut self, p: Prov) -> usize {
         if let Some(i) = self.values.iter().position(|v| *v == p) {
             return i;

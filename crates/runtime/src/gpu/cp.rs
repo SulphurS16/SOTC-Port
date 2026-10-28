@@ -527,6 +527,8 @@ pub struct CommandProcessor {
     skip_ce_wait: bool,
     /// Address and engine of the packet being executed (diagnostics).
     cur_packet: (u64, bool),
+    /// The draw within a multi-draw packet being executed (`command_pos`).
+    multi_k: u32,
     pub index_base: u64,
     pub index_type: u32,
     pub index_size: u32,
@@ -555,15 +557,37 @@ pub struct CommandProcessor {
     pub last_sync: u8,
 }
 
+/// Indirect draws a dry run prepared with implausible arguments (SOTC_PERF).
+pub static DRY_IMPLAUSIBLE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 thread_local! {
     /// The draw this thread's CP is at comes from an indirect draw packet.
     static INDIRECT_DRAW: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// That packet's SH registers for the base vertex and start instance
+    /// (0: none).
+    static INDIRECT_LOCS: std::cell::Cell<(u32, u32)> = const { std::cell::Cell::new((0, 0)) };
 }
 
 /// Whether the draw this thread's CP is at comes from an indirect draw
 /// packet (`prepahead`).
 pub fn indirect_draw() -> bool {
     INDIRECT_DRAW.with(|c| c.get())
+}
+
+/// The SH register offsets the indirect draw this thread's CP is at sets
+/// from its arguments: base vertex, start instance (0: none).
+pub fn indirect_locs() -> (u32, u32) {
+    INDIRECT_LOCS.with(|c| c.get())
+}
+
+impl CommandProcessor {
+    /// Where in its submission the command being executed is: its packet's
+    /// address and its draw within a multi-draw packet. A dry run of the
+    /// submission meets the same commands at the same positions
+    /// (`prepahead::take`).
+    pub fn command_pos(&self) -> u64 {
+        self.cur_packet.0 << 12 | (self.multi_k as u64 & 0xFFF)
+    }
 }
 
 fn guest_ok(addr: u64, len: u64) -> bool {
@@ -824,6 +848,7 @@ impl CommandProcessor {
             skip_de_wait: false,
             skip_ce_wait: false,
             cur_packet: (0, false),
+            multi_k: 0,
             index_base: 0,
             index_type: 0,
             index_size: 0,
@@ -1375,8 +1400,10 @@ impl CommandProcessor {
                     if let Some(loc) = draw_index {
                         self.write_reg(pm4::SH_REG_BASE + loc, k);
                     }
+                    self.multi_k = k;
                     self.draw_indirect(hooks, self.indirect_base + word(0) as u64 + k as u64 * stride, indexed, word(1) & 0xFFFF, word(2) & 0xFFFF);
                 }
+                self.multi_k = 0;
             }
             op::DISPATCH_DIRECT => {
                 self.stats.dispatches += 1;
@@ -2334,10 +2361,17 @@ impl CommandProcessor {
             crate::info!("{}: {} indirect draw args {:x?} at {:#x}", self.name, if indexed { "indexed" } else { "auto" }, w, addr);
         }
         if work > 1 << 26 || instances > 1 << 20 {
+            // (A dry run prepares it anyway: arguments the GPU has not written
+            // yet are whatever the memory held - their draws found no prepared
+            // result.)
             if !self.dry {
                 crate::error!("{}: indirect draw of {} vertices x {} instances skipped (implausible arguments)", self.name, count, instances);
+                return;
             }
-            return;
+            if crate::tune::get(crate::tune::PREP_LOOSE_INDIRECT) == 0 {
+                return;
+            }
+            DRY_IMPLAUSIBLE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
         let (start, vtx_offset, start_inst) = if indexed { (w[2], w[3], w[4]) } else { (w[2], w[2], w[3]) };
         if vtx_loc != 0 {
@@ -2346,7 +2380,9 @@ impl CommandProcessor {
         if inst_loc != 0 {
             self.write_reg(pm4::SH_REG_BASE + inst_loc, start_inst);
         }
-        if count == 0 || instances == 0 {
+        // (A dry run prepares the draw anyway: arguments the GPU writes
+        // later may draw something by the time the graphics CP reads them.)
+        if (count == 0 || instances == 0) && (!self.dry || crate::tune::get(crate::tune::PREP_LOOSE_INDIRECT) == 0) {
             return;
         }
         // The instance count applies to this draw only (a lasting garbage
@@ -2354,6 +2390,7 @@ impl CommandProcessor {
         let saved = self.num_instances;
         self.num_instances = instances;
         INDIRECT_DRAW.with(|c| c.set(true));
+        INDIRECT_LOCS.with(|c| c.set((vtx_loc, inst_loc)));
         if indexed {
             let isz = if self.index_type == 1 { 4 } else { 2 };
             hooks.draw(self, "index2", count, self.index_base + start as u64 * isz);
@@ -2361,6 +2398,7 @@ impl CommandProcessor {
             hooks.draw(self, "auto", count, 0);
         }
         INDIRECT_DRAW.with(|c| c.set(false));
+        INDIRECT_LOCS.with(|c| c.set((0, 0)));
         self.num_instances = saved;
     }
 

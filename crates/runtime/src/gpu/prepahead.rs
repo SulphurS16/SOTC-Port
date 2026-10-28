@@ -48,6 +48,12 @@ struct Entry {
     parts: [u64; 4],
     /// For an indirect draw (`take`).
     indirect: bool,
+    /// An indirect draw's `key` without its argument registers
+    /// (`indirect_masked`): those registers and their values in the dry run.
+    locs: Option<(u32, u32, u32, u32)>,
+    /// The command's position in its submission
+    /// (`CommandProcessor::command_pos`).
+    pos: u64,
     /// Made by a job handed over early (`tune prep_early`; diagnostics).
     early: bool,
     prep: Prep,
@@ -171,8 +177,17 @@ static STARTED: std::sync::Once = std::sync::Once::new();
 /// without one: the result further on, the queue empty, the next draw
 /// result's `draw_parts` differing (VS user data, PS user data, other SH
 /// registers, context registers), no draw result queued; results dropped
-/// unused; submissions left out, the graphics CP past them (SOTC_PERF).
-pub static STATS: [AtomicU64; 26] = [const { AtomicU64::new(0) }; 26];
+/// unused; submissions left out, the graphics CP past them; indirect draws'
+/// results declined for their argument registers, and those whose argument
+/// dwords were replaced (`take_draw`), and of those checked against a
+/// preparation then (`prep_loose_indirect 2`) the same and differing
+/// (SOTC_PERF); indirect draws with CPU-read arguments without a result:
+/// the next indirect draw result's `draw_parts` differing (VS user data, PS
+/// user data, other SH registers, context registers), no indirect draw
+/// result queued, argument registers outside the vertex stage's user data,
+/// their result further on (past the results scanned), none at all; results
+/// found at a command's position whose key differed (`tune prep_pos`).
+pub static STATS: [AtomicU64; 39] = [const { AtomicU64::new(0) }; 39];
 
 thread_local! {
     /// The next direct draw's result's `draw_parts` when a direct draw
@@ -341,10 +356,38 @@ fn hash_regs(h: &mut crate::gpu::render::FxHasher, regs: &[u32]) {
     }
 }
 
-/// The registers a draw's preparation reads (VS and PS stages), hashed.
-fn draw_key(r: &Regs) -> u64 {
+/// The SH registers an indirect draw on this thread sets from its
+/// arguments (base vertex, start instance), when both are vertex-stage user
+/// data (SPI_SHADER_USER_DATA_VS_0..15) or none: `draw_key_masked` leaves
+/// them out and the prepared result takes their values (`take_draw`).
+/// Arguments the GPU writes each frame differ between the dry run and the
+/// graphics CP: ~4,300 indirect draws a second found no result at Gaius
+/// and were prepared on the graphics CP (~5% of its time, run
+/// 20261028-145105).
+fn indirect_masked() -> Option<(u32, u32)> {
+    if !super::cp::indirect_draw() || crate::tune::get(crate::tune::PREP_LOOSE_INDIRECT) == 0 {
+        return None;
+    }
+    let locs = super::cp::indirect_locs();
+    let vs_user = |l: u32| l == 0 || (0x4C..=0x5B).contains(&l);
+    (vs_user(locs.0) && vs_user(locs.1)).then_some(locs)
+}
+
+/// The registers a draw's preparation reads (VS and PS stages), hashed,
+/// but for the SH registers at `locs` (non-zero ones: `indirect_masked`).
+fn draw_key_masked(r: &Regs, locs: (u32, u32)) -> u64 {
     let mut h = crate::gpu::render::FxHasher::default();
-    hash_regs(&mut h, &r.sh[0..0x80]);
+    if locs == (0, 0) {
+        hash_regs(&mut h, &r.sh[0..0x80]);
+    } else {
+        let mut sh: [u32; 0x80] = r.sh[0..0x80].try_into().unwrap();
+        for l in [locs.0, locs.1] {
+            if l != 0 {
+                sh[l as usize] = 0;
+            }
+        }
+        hash_regs(&mut h, &sh);
+    }
     hash_regs(&mut h, &r.ctx[0x191..0x1B1]);
     for reg in [0xA1B4u32, 0xA1B6, 0xA1C5, 0xA207, 0xA2A8, 0xA2A9] {
         h.write_u32(r.ctx(reg));
@@ -358,20 +401,27 @@ fn draw_key(r: &Regs) -> u64 {
 
 /// `draw_key`'s registers in four groups, hashed apart (diagnostics of
 /// results that do not match): VS user data, PS user data, the other SH
-/// registers, the context and uconfig registers.
-fn draw_parts(r: &Regs) -> [u64; 4] {
+/// registers, the context and uconfig registers; the registers at `locs`
+/// left out (`draw_key_masked`).
+fn draw_parts(r: &Regs, locs: (u32, u32)) -> [u64; 4] {
+    let mut sh: [u32; 0x80] = r.sh[0..0x80].try_into().unwrap();
+    for l in [locs.0, locs.1] {
+        if l != 0 && (l as usize) < sh.len() {
+            sh[l as usize] = 0;
+        }
+    }
     let part = |f: &dyn Fn(&mut crate::gpu::render::FxHasher)| {
         let mut h = crate::gpu::render::FxHasher::default();
         f(&mut h);
         h.finish()
     };
     [
-        part(&|h| hash_regs(h, &r.sh[0x4C..0x5C])),
-        part(&|h| hash_regs(h, &r.sh[0x0C..0x1C])),
+        part(&|h| hash_regs(h, &sh[0x4C..0x5C])),
+        part(&|h| hash_regs(h, &sh[0x0C..0x1C])),
         part(&|h| {
-            hash_regs(h, &r.sh[0..0x0C]);
-            hash_regs(h, &r.sh[0x1C..0x4C]);
-            hash_regs(h, &r.sh[0x5C..0x80]);
+            hash_regs(h, &sh[0..0x0C]);
+            hash_regs(h, &sh[0x1C..0x4C]);
+            hash_regs(h, &sh[0x5C..0x80]);
         }),
         part(&|h| {
             hash_regs(h, &r.ctx[0x191..0x1B1]);
@@ -429,13 +479,45 @@ fn discard(entries: impl Iterator<Item = Entry>) {
 
 /// The prepared result for the next command with `key`, if one was made for
 /// it in the current submission (results ahead of it are kept; older ones and
-/// those skipped over are dropped).
-fn take(key: u64, draw: bool) -> Option<Entry> {
+/// those skipped over are dropped). `kind` (diagnostics): 1 a direct
+/// draw's, 2 an indirect draw's with CPU-read arguments, 0 other.
+/// First the result for the command at `pos` (`tune prep_pos`): the dry run
+/// met the same commands at the same positions, so it is the one made
+/// there, however many results of commands the graphics CP did not take lie
+/// before it (those are dropped); its key must match too. (By key alone,
+/// the scan stopped after 8 results of direct draws or dispatches: ~21
+/// such untaken results ahead of an indirect draw's left 400-1,000
+/// indirect draws a second without theirs, run 20261028-161913.) Then by
+/// key, as before.
+fn take(key: u64, pos: u64, draw: bool, kind: u8) -> Option<Entry> {
     let sub = CUR.load(Ordering::Acquire);
     let mut q = RESULTS.lock();
     let stale = q.iter().take_while(|e| e.sub < sub).count();
     if stale > 0 {
         discard(q.drain(..stale));
+    }
+    if pos != 0 && crate::tune::get(crate::tune::PREP_POS) != 0 {
+        // (Else, by key below: a result made for another command with the
+        // same key serves as well -- an indirect draw whose arguments the
+        // GPU wrote after the dry run read them takes one of an equal draw,
+        // its arguments replaced; and the prepare thread may be behind.)
+        if let Some(i) = q.iter().take(4096).take_while(|e| e.sub <= sub).position(|e| e.pos == pos && matches!(e.prep, Prep::Draw(_)) == draw) {
+            if i > 0 {
+                discard(q.drain(..i));
+            }
+            let e = q.pop_front()?;
+            if e.key == key {
+                if crate::tune::get(crate::tune::PREFETCH_NEXT) != 0 {
+                    if let Some(n) = q.front() {
+                        prefetch_entry(n);
+                    }
+                }
+                return Some(e);
+            }
+            // (The registers differ from the dry run's there.)
+            STATS[38].fetch_add(1, Ordering::Relaxed);
+            discard(std::iter::once(e));
+        }
     }
     // Among the next 8 results, those of indirect draws not counted (up to
     // 512 in all): the graphics CP draws some indirect draws without taking
@@ -467,7 +549,7 @@ fn take(key: u64, draw: bool) -> Option<Entry> {
         let none_yet = q.front().is_none_or(|e| e.sub > sub);
         STATS[if none_yet { 3 } else { 4 }].fetch_add(1, Ordering::Relaxed);
         // (Diagnostics: why a direct draw found none, see `STATS`.)
-        if draw && !super::cp::indirect_draw() && crate::gpu::render::perf_on() {
+        if kind == 1 && crate::gpu::render::perf_on() {
             if none_yet {
                 STATS[18].fetch_add(1, Ordering::Relaxed);
             } else if q.iter().skip(scanned).take_while(|e| e.sub <= sub).any(|e| e.key == key && matches!(e.prep, Prep::Draw(_))) {
@@ -478,6 +560,36 @@ fn take(key: u64, draw: bool) -> Option<Entry> {
                     None => {
                         STATS[23].fetch_add(1, Ordering::Relaxed);
                     }
+                }
+            }
+        }
+        // (And an indirect draw's: its result further on, past the
+        // results scanned, or none at all; else the next indirect draw's.)
+        if kind == 2 && crate::gpu::render::perf_on() {
+            let further = q.iter().skip(scanned).take_while(|e| e.sub <= sub).position(|e| e.key == key && matches!(e.prep, Prep::Draw(_)));
+            if let Some(at) = further {
+                STATS[36].fetch_add(1, Ordering::Relaxed);
+                // (The first ones: where it was and what came before it.)
+                static LOGGED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+                if LOGGED.fetch_add(1, Ordering::Relaxed) < 12 {
+                    let before = q.iter().take(scanned + at);
+                    let (mut ind, mut dir, mut dis) = (0, 0, 0);
+                    for e in before {
+                        match (&e.prep, e.indirect) {
+                            (Prep::Dispatch(_), _) => dis += 1,
+                            (Prep::Draw(_), true) => ind += 1,
+                            (Prep::Draw(_), false) => dir += 1,
+                        }
+                    }
+                    crate::info!("prepared ahead: an indirect draw's result {} results in (scanned {scanned}; before it {ind} indirect draws', {dir} direct draws', {dis} dispatches' results; queue {})", scanned + at, q.len());
+                }
+            } else if !q.iter().take_while(|e| e.sub <= sub).any(|e| e.key == key && matches!(e.prep, Prep::Draw(_))) {
+                STATS[37].fetch_add(1, Ordering::Relaxed);
+            }
+            match q.iter().take_while(|e| e.sub <= sub).find(|e| matches!(e.prep, Prep::Draw(_)) && e.indirect) {
+                Some(e) => NEXT_PARTS.with(|p| p.set(Some(e.parts))),
+                None => {
+                    STATS[34].fetch_add(1, Ordering::Relaxed);
                 }
             }
         }
@@ -530,26 +642,54 @@ fn code_ok(p: &Result<Prepared, String>, epoch: u64, stage: Stage, regs: &Regs) 
 
 /// A draw's prepared shader stages (VS, PS), when valid for these registers
 /// and the memory as it is now.
-pub fn take_draw(regs: &Regs) -> Option<DrawPrep> {
-    let Some(e) = take(draw_key(regs), true) else {
+pub fn take_draw(regs: &Regs, pos: u64) -> Option<DrawPrep> {
+    take_draw_as(regs, pos, indirect_masked(), true)
+}
+
+/// `take_draw` for an indirect draw whose arguments the GPU reads
+/// (`Renderer::draw_indirect_gpu`): the graphics CP leaves the argument
+/// registers as they were and the GPU writes the arguments into the vertex
+/// stage's user dwords, so a result is taken as it is when nothing else it
+/// resolved depends on them. (Those draws were prepared on the graphics
+/// CP: ~1.6% of its time at Gaius, run 20261028-145105.)
+pub fn take_draw_gpu_args(regs: &Regs, pos: u64, vtx_loc: u32, inst_loc: u32) -> Option<DrawPrep> {
+    let vs_user = |l: u32| l == 0 || (0x4C..=0x5B).contains(&l);
+    if crate::tune::get(crate::tune::PREP_LOOSE_INDIRECT) == 0 || !vs_user(vtx_loc) || !vs_user(inst_loc) {
+        return None;
+    }
+    take_draw_as(regs, pos, Some((vtx_loc, inst_loc)), false)
+}
+
+/// `take_draw` with the key `masked` leaves out (`indirect_masked`); with
+/// `patch`, the argument registers' values go into the result.
+fn take_draw_as(regs: &Regs, pos: u64, masked: Option<(u32, u32)>, patch: bool) -> Option<DrawPrep> {
+    let kind = if !super::cp::indirect_draw() { (masked.is_none()) as u8 } else { 2 };
+    let Some(e) = take(draw_key_masked(regs, masked.unwrap_or((0, 0))), pos, true, kind) else {
         STATS[1].fetch_add(1, Ordering::Relaxed);
         if super::cp::indirect_draw() {
             STATS[15].fetch_add(1, Ordering::Relaxed);
+            // (Argument registers outside the vertex stage's user data:
+            // the whole key.)
+            if masked.is_none() && crate::gpu::render::perf_on() {
+                STATS[35].fetch_add(1, Ordering::Relaxed);
+            }
         }
         // (Diagnostics: the register groups that differ from the next
-        // direct draw's result.)
+        // direct draw's result, or for an indirect draw the next indirect
+        // draw's.)
         if let Some(next) = NEXT_PARTS.with(|p| p.take()) {
-            let now = draw_parts(regs);
+            let now = draw_parts(regs, masked.unwrap_or((0, 0)));
+            let at = if kind == 2 { 30 } else { 19 };
             for k in 0..4 {
                 if now[k] != next[k] {
-                    STATS[19 + k].fetch_add(1, Ordering::Relaxed);
+                    STATS[at + k].fetch_add(1, Ordering::Relaxed);
                 }
             }
         }
         return None;
     };
-    let epoch = e.epoch;
-    let Prep::Draw((vs, ps)) = e.prep else { return None };
+    let (epoch, locs) = (e.epoch, e.locs);
+    let Prep::Draw((mut vs, ps)) = e.prep else { return None };
     let code = code_ok(&vs, epoch, Stage::Vertex, regs) && ps.as_ref().is_none_or(|ps| code_ok(ps, epoch, Stage::Fragment, regs));
     if !(code && shaders::dry_valid(&e.log)) {
         STATS[2].fetch_add(1, Ordering::Relaxed);
@@ -558,13 +698,60 @@ pub fn take_draw(regs: &Regs) -> Option<DrawPrep> {
         }
         return None;
     }
+    // An indirect draw's arguments as the graphics CP read them: into the
+    // vertex stage's user dwords, when nothing else it resolved depends on
+    // them (else only the same values do). (Without `patch` the GPU writes
+    // them: nothing else may depend on them.)
+    if masked.is_some() != locs.is_some() || locs.is_some_and(|(vl, il, _, _)| masked != Some((vl, il))) {
+        // (Keys that left out other registers matched by chance.)
+        STATS[26].fetch_add(1, Ordering::Relaxed);
+        return None;
+    }
+    if let (Some((vl, il, vv, iv)), Ok(p)) = (locs, vs.as_mut()) {
+        let mut patched = false;
+        for (loc, then) in [(vl, vv), (il, iv)] {
+            let now = regs.sh[loc as usize];
+            if loc == 0 || (patch && now == then) {
+                continue;
+            }
+            let k = (loc - 0x4C) as usize;
+            if p.user_refs >> k & 1 != 0 || k >= p.sgpr_data.len() {
+                STATS[26].fetch_add(1, Ordering::Relaxed);
+                return None;
+            }
+            if patch {
+                p.sgpr_data[k] = now;
+                patched = true;
+            }
+        }
+        STATS[27].fetch_add(patched as u64, Ordering::Relaxed);
+        // (`prep_loose_indirect 2`: checked against a preparation now.)
+        if patched && crate::tune::get(crate::tune::PREP_LOOSE_INDIRECT) == 2 {
+            if let Ok(f) = shaders::prepare_tess(&StageRegs { stage: Stage::Vertex, regs }, Default::default()) {
+                let same = f.sgpr_data == p.sgpr_data && f.resources == p.resources && f.translated.key_hash == p.translated.key_hash;
+                STATS[if same { 28 } else { 29 }].fetch_add(1, Ordering::Relaxed);
+                static LOGGED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+                if !same && LOGGED.fetch_add(1, Ordering::Relaxed) < 8 {
+                    let diff: Vec<usize> = (0..f.sgpr_data.len().max(p.sgpr_data.len())).filter(|&i| f.sgpr_data.get(i) != p.sgpr_data.get(i)).take(8).collect();
+                    crate::info!(
+                        "prepared ahead: vs {:#x} indirect draw (argument registers {vl:#x} {vv:#x} -> {:#x}, {il:#x} {iv:#x} -> {:#x}) differs from a preparation now: SGPR data dwords {diff:?}, resources {}, translation {}",
+                        p.addr,
+                        regs.sh[vl as usize],
+                        regs.sh[il as usize],
+                        if f.resources == p.resources { "same" } else { "differ" },
+                        if f.translated.key_hash == p.translated.key_hash { "same" } else { "differs" }
+                    );
+                }
+            }
+        }
+    }
     STATS[0].fetch_add(1, Ordering::Relaxed);
     Some((vs, ps))
 }
 
 /// A dispatch's prepared compute stage (`take_draw`).
-pub fn take_dispatch(regs: &Regs) -> Option<Result<Prepared, String>> {
-    let Some(e) = take(dispatch_key(regs), false) else {
+pub fn take_dispatch(regs: &Regs, pos: u64) -> Option<Result<Prepared, String>> {
+    let Some(e) = take(dispatch_key(regs), pos, false, 0) else {
         STATS[1].fetch_add(1, Ordering::Relaxed);
         STATS[16].fetch_add(1, Ordering::Relaxed);
         return None;
@@ -677,7 +864,9 @@ impl Hooks for PrepHooks {
         if regs.uconfig[0x242] == 9 {
             return;
         }
-        let key = draw_key(regs);
+        let masked = indirect_masked();
+        let key = draw_key_masked(regs, masked.unwrap_or((0, 0)));
+        let locs = masked.map(|(v, i)| (v, i, regs.sh[v as usize], regs.sh[i as usize]));
         let ps_addr = ((regs.sh(0x2C08) as u64) | ((regs.sh(0x2C09) as u64) << 32)) << 8;
         let t0 = std::time::Instant::now();
         shaders::dry_begin();
@@ -691,8 +880,8 @@ impl Hooks for PrepHooks {
             (Ok(v), Some(Ok(p))) => crate::gpu::render::ahead_draw(regs, v, Some(p)),
             _ => {}
         }
-        let parts = if crate::gpu::render::perf_on() { draw_parts(regs) } else { [0; 4] };
-        push(Entry { sub: self.sub, epoch: self.epoch, key, parts, indirect: super::cp::indirect_draw(), early: self.early, prep: Prep::Draw((vs, ps)), log });
+        let parts = if crate::gpu::render::perf_on() { draw_parts(regs, masked.unwrap_or((0, 0))) } else { [0; 4] };
+        push(Entry { sub: self.sub, epoch: self.epoch, key, parts, indirect: super::cp::indirect_draw(), locs, pos: cp.command_pos(), early: self.early, prep: Prep::Draw((vs, ps)), log });
     }
     fn dispatch(&mut self, cp: &CommandProcessor, _x: u32, _y: u32, _z: u32) {
         let regs = &cp.regs;
@@ -705,7 +894,7 @@ impl Hooks for PrepHooks {
         if let Ok(c) = &cs {
             crate::gpu::render::ahead_dispatch(c);
         }
-        push(Entry { sub: self.sub, epoch: self.epoch, key, parts: [0; 4], indirect: false, early: self.early, prep: Prep::Dispatch(cs), log });
+        push(Entry { sub: self.sub, epoch: self.epoch, key, parts: [0; 4], indirect: false, locs: None, pos: cp.command_pos(), early: self.early, prep: Prep::Dispatch(cs), log });
     }
     fn dry_dispatch_indirect(&mut self, cp: &CommandProcessor) {
         // (`tune pipe_ahead`: the pipeline of an indirect dispatch, whose
