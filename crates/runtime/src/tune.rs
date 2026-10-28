@@ -1412,8 +1412,12 @@ pub const PREP_LOOSE_INDIRECT: usize = 217;
 /// (packet address, draw of a multi-draw packet), their key checked
 /// (`prepahead::take`; `SOTC_PREP_POS`, 1; 0: by key among the next ones).
 pub const PREP_POS: usize = 218;
+/// The prepare thread prepares nothing the graphics CP is past (its
+/// progress in draw-engine packets, `prepahead::behind`): behind once, it
+/// parses on to catch up (`SOTC_PREP_CATCH_UP`, 1; 0: prepares everything).
+pub const PREP_CATCH_UP: usize = 219;
 
-const TABLE: [(&str, &str, i64); 219] = [
+const TABLE: [(&str, &str, i64); 220] = [
     ("inbatch", "SOTC_INBATCH_WAITS", 1),
     ("batch_max", "SOTC_BATCH_MAX", 128),
     ("batch_idle", "SOTC_BATCH_IDLE", 64),
@@ -1633,6 +1637,7 @@ const TABLE: [(&str, &str, i64); 219] = [
     ("job_wake", "SOTC_JOB_WAKE", 1),
     ("prep_loose_indirect", "SOTC_PREP_LOOSE_INDIRECT", 1),
     ("prep_pos", "SOTC_PREP_POS", 1),
+    ("prep_catch_up", "SOTC_PREP_CATCH_UP", 1),
 ];
 const UNSET: i64 = i64::MIN;
 static VALUES: [AtomicI64; TABLE.len()] = [const { AtomicI64::new(UNSET) }; TABLE.len()];

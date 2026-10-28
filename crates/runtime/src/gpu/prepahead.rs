@@ -164,6 +164,31 @@ static SUB: AtomicU64 = AtomicU64::new(0);
 /// The submission the graphics CP executes (`begin`): results of older ones
 /// are stale, those of newer ones wait for theirs.
 static CUR: AtomicU64 = AtomicU64::new(0);
+/// The graphics CP's progress in its submission: draw-engine packets
+/// executed up to its latest draw or dispatch (`progress`).
+static PROGRESS: AtomicU64 = AtomicU64::new(0);
+
+/// The graphics CP at a draw or dispatch, `de_packets` into its submission:
+/// the dry run prepares nothing it is past (`behind`).
+pub fn progress(de_packets: u64) {
+    PROGRESS.store(de_packets, Ordering::Release);
+}
+
+/// Whether the graphics CP is past the dry run's command (`de_packets` into
+/// submission `sub`), or in a later submission: a result made now would not
+/// be taken -- the dry run goes on parsing (register state) and prepares
+/// again once it is ahead (`tune prep_catch_up`). (Behind once, the prepare
+/// thread kept preparing commands the CP had passed: 1,000-1,800 results a
+/// second dropped unused, the CP preparing itself meanwhile -- the queue
+/// held only results at earlier positions, run 20261028-174620.)
+fn behind(sub: u64, de_packets: u64) -> bool {
+    if crate::tune::get(crate::tune::PREP_CATCH_UP) == 0 {
+        return false;
+    }
+    let cur = CUR.load(Ordering::Acquire);
+    cur > sub || (cur == sub && de_packets <= PROGRESS.load(Ordering::Acquire))
+}
+
 /// Signalled when the graphics CP begins a submission (`CUR`).
 static BEGUN: (Mutex<()>, Condvar) = (Mutex::new(()), Condvar::new());
 static STARTED: std::sync::Once = std::sync::Once::new();
@@ -186,8 +211,9 @@ static STARTED: std::sync::Once = std::sync::Once::new();
 /// user data, other SH registers, context registers), no indirect draw
 /// result queued, argument registers outside the vertex stage's user data,
 /// their result further on (past the results scanned), none at all; results
-/// found at a command's position whose key differed (`tune prep_pos`).
-pub static STATS: [AtomicU64; 39] = [const { AtomicU64::new(0) }; 39];
+/// found at a command's position whose key differed (`tune prep_pos`);
+/// commands the dry run left unprepared, the graphics CP past them.
+pub static STATS: [AtomicU64; 40] = [const { AtomicU64::new(0) }; 40];
 
 thread_local! {
     /// The next direct draw's result's `draw_parts` when a direct draw
@@ -240,6 +266,7 @@ fn alive(sub: u64) -> bool {
 /// The graphics CP begins submission `sub` (after starting its graphics
 /// epoch): its results are the ones taken from now on.
 pub fn begin(sub: u64) {
+    PROGRESS.store(0, Ordering::Release);
     CUR.store(sub, Ordering::Release);
     let _g = BEGUN.0.lock();
     BEGUN.1.notify_all();
@@ -317,6 +344,7 @@ fn run() {
             written: crate::gpu::render::FastMap::default(),
         };
         let t0 = std::time::Instant::now();
+        cp.de_packets = 0;
         cp.run(&mut de, &mut ce, &mut hooks);
         if let Some(d) = hooks.out.take() {
             d.publish(&mut hooks.words, hooks.ops, true);
@@ -864,6 +892,10 @@ impl Hooks for PrepHooks {
         if regs.uconfig[0x242] == 9 {
             return;
         }
+        if behind(self.sub, cp.de_packets) {
+            STATS[39].fetch_add(1, Ordering::Relaxed);
+            return;
+        }
         let masked = indirect_masked();
         let key = draw_key_masked(regs, masked.unwrap_or((0, 0)));
         let locs = masked.map(|(v, i)| (v, i, regs.sh[v as usize], regs.sh[i as usize]));
@@ -884,6 +916,10 @@ impl Hooks for PrepHooks {
         push(Entry { sub: self.sub, epoch: self.epoch, key, parts, indirect: super::cp::indirect_draw(), locs, pos: cp.command_pos(), early: self.early, prep: Prep::Draw((vs, ps)), log });
     }
     fn dispatch(&mut self, cp: &CommandProcessor, _x: u32, _y: u32, _z: u32) {
+        if behind(self.sub, cp.de_packets) {
+            STATS[39].fetch_add(1, Ordering::Relaxed);
+            return;
+        }
         let regs = &cp.regs;
         let key = dispatch_key(regs);
         let t0 = std::time::Instant::now();

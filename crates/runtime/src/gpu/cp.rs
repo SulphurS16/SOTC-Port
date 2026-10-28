@@ -529,6 +529,9 @@ pub struct CommandProcessor {
     cur_packet: (u64, bool),
     /// The draw within a multi-draw packet being executed (`command_pos`).
     multi_k: u32,
+    /// Draw-engine packets executed since it was last cleared (the
+    /// submission's progress, `prepahead::progress`).
+    pub de_packets: u64,
     pub index_base: u64,
     pub index_type: u32,
     pub index_size: u32,
@@ -849,6 +852,7 @@ impl CommandProcessor {
             skip_ce_wait: false,
             cur_packet: (0, false),
             multi_k: 0,
+            de_packets: 0,
             index_base: 0,
             index_type: 0,
             index_size: 0,
@@ -985,6 +989,7 @@ impl CommandProcessor {
                 }
                 s.set_cur(cur + 4 + count as u64 * 4);
                 self.stats.packets += 1;
+                self.de_packets += (engine == Engine::Draw) as u64;
                 return Step::Ok;
             }
             3 => {}
@@ -1058,12 +1063,14 @@ impl CommandProcessor {
             }
             s.set_cur(next);
             self.stats.packets += 1;
+            self.de_packets += (engine == Engine::Draw) as u64;
             OPCODES[(opcode as usize) | if self.watch { 0 } else { 256 }].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             title_sync_point(self.queue as usize);
             return Step::Ok;
         }
         s.set_cur(next);
         self.stats.packets += 1;
+        self.de_packets += (engine == Engine::Draw) as u64;
         if self.trace {
             crate::trace!("{} {:?} op {:#04x} len {} at {:#x}", self.name, engine, opcode, count, cur);
         }
@@ -1535,6 +1542,7 @@ impl CommandProcessor {
                     }
                     self.cur_packet = (addr, constant);
                     self.stats.packets += 1;
+                    self.de_packets += !constant as u64;
                     OPCODES[(opcode as usize) | if self.watch { 0 } else { 256 }].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     if self.trace {
                         crate::trace!("{} {} op {:#04x} len {} at {:#x} (decoded)", self.name, if constant { "CE" } else { "DE" }, opcode, n, addr);

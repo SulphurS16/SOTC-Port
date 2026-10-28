@@ -16385,6 +16385,9 @@ impl Hooks for VkHooks {
             STATE_REUSE[2].fetch_add((now == last) as u64, Relaxed);
         }
         let tp = tsc();
+        if cp.queue == 0 {
+            super::prepahead::progress(cp.de_packets);
+        }
         let ahead = (crate::tune::get(crate::tune::PREP_AHEAD) != 0 && cp.queue == 0 && prim != 9).then(|| super::prepahead::take_draw(&cp.regs, cp.command_pos())).flatten();
         let tp = if crate::tune::get(crate::tune::PREP_AHEAD) != 0 { bpart(17, tp) } else { tp };
         let own = ahead.is_none();
@@ -16419,6 +16422,9 @@ impl Hooks for VkHooks {
         let skip = crate::tune::get(crate::tune::SKIP_CMDS);
         if matches!(skip, 1 | 3) || (skip == 6 && (17..=19).contains(&cp.queue)) {
             return;
+        }
+        if cp.queue == 0 {
+            super::prepahead::progress(cp.de_packets);
         }
         let ahead = (crate::tune::get(crate::tune::PREP_AHEAD) != 0 && cp.queue == 0).then(|| super::prepahead::take_dispatch(&cp.regs, cp.command_pos())).flatten();
         let tp = tsc();

@@ -817,6 +817,7 @@ fn gfx_thread() {
                 ce.chain(a, n);
             }
         }
+        cp.de_packets = 0;
         match &decoded {
             Some(d) => cp.run_decoded(d, &mut hooks),
             None => cp.run(&mut de, &mut ce, &mut hooks),
@@ -1890,7 +1891,7 @@ fn perf_log(prev: &mut Option<PerfSnap>) {
                 recorder.push_str(&format!("; ring copies {} by the copy thread ({} by the CPs while it slept, {} woke it), {} waits for them ({} ms)", k.0 - pk.0, copier::INLINE.swap(0, Ordering::Relaxed), copier::WAKES.swap(0, Ordering::Relaxed), k.1 - pk.1, (k.2 - pk.2) / 1_000_000));
             }
             // (Shader stages prepared ahead: used, none made, invalid.)
-            let pa: [u64; 39] = std::array::from_fn(|i| prepahead::STATS[i].swap(0, Ordering::Relaxed));
+            let pa: [u64; 40] = std::array::from_fn(|i| prepahead::STATS[i].swap(0, Ordering::Relaxed));
             if pa.iter().any(|&n| n != 0) {
                 recorder.push_str(&format!("; prepared ahead: {} used, {} without a result ({} none yet, {} none matching), {} invalid, {} dropped unused; CP writes into command memory {}, command reads after a CP write into them {}", pa[0], pa[1], pa[3], pa[4], pa[2], pa[24], pa[5], pa[6]));
                 if pa[1] != 0 {
@@ -1905,7 +1906,7 @@ fn perf_log(prev: &mut Option<PerfSnap>) {
                 if pa[7] + pa[8] != 0 {
                     recorder.push_str(&format!("; decoded submissions: prepare-thread waits for CP writes {}, graphics-CP waits for decoding {} ({:.2} ms; at a submission's start {}, {:.2} ms)", pa[7], pa[8], pa[9] as f64 / 1e6, pa[10], pa[11] as f64 / 1e6));
                 }
-                recorder.push_str(&format!("; prepare thread on submissions {} ms, preparations over 200 us {} ({:.2} ms), submissions left out (the CP past them) {}; indirect draws' results with their argument dwords replaced {}, declined for them {}; results at a command's position with another key {}; indirect draws the prepare thread met with implausible arguments {}", pa[14] / 1_000_000, pa[12], pa[13] as f64 / 1e6, pa[25], pa[27], pa[26], pa[38], cp::DRY_IMPLAUSIBLE.swap(0, Ordering::Relaxed)));
+                recorder.push_str(&format!("; prepare thread on submissions {} ms, preparations over 200 us {} ({:.2} ms), submissions left out (the CP past them) {}; indirect draws' results with their argument dwords replaced {}, declined for them {}; results at a command's position with another key {}; indirect draws the prepare thread met with implausible arguments {}; commands it left unprepared, the graphics CP past them {}", pa[14] / 1_000_000, pa[12], pa[13] as f64 / 1e6, pa[25], pa[27], pa[26], pa[38], cp::DRY_IMPLAUSIBLE.swap(0, Ordering::Relaxed), pa[39]));
                 if pa[28] + pa[29] != 0 {
                     recorder.push_str(&format!(" (checked against a preparation then: the same {}, differing {})", pa[28], pa[29]));
                 }
