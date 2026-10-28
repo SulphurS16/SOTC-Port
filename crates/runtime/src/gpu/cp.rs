@@ -994,8 +994,12 @@ impl CommandProcessor {
             }
             3 => {}
             _ => {
-                crate::error!("{}: unsupported PM4 packet type {} ({:#010x}) at {:#x} (frame end {:#x}, depth {})", self.name, ptype, header, cur, end, s.frames.len());
-                dump_context(cur, end);
+                // (A dry run may read command memory reused since: not the
+                // GPU's error.)
+                if !self.dry {
+                    crate::error!("{}: unsupported PM4 packet type {} ({:#010x}) at {:#x} (frame end {:#x}, depth {})", self.name, ptype, header, cur, end, s.frames.len());
+                    dump_context(cur, end);
+                }
                 s.set_cur(end);
                 return Step::Ok;
             }
@@ -1010,6 +1014,10 @@ impl CommandProcessor {
             }
         }
         let next = cur + 4 + count as u64 * 4;
+        if next > end && self.dry {
+            s.set_cur(end);
+            return Step::Ok;
+        }
         if next > end {
             crate::error!(
                 "{}: packet {:#x} at {:#x} overruns its buffer (frame end {:#x}, depth {}, next top-level buffer {:x?})",

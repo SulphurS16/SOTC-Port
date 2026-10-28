@@ -78,9 +78,11 @@ pub struct ComputeRing {
     /// The submission clock's tick at the doorbell that set `pending_to`.
     pub pending_clock: u64,
     /// The newest doorbell's position and the dwords rung in all
-    /// (`csahead::run`; `pending_to` is taken when its range starts).
+    /// (`csahead::run`; `pending_to` is taken when its range starts), and
+    /// the dwords the queue's CP has executed in all.
     pub rung_to: u32,
     pub rung: u64,
+    pub done: u64,
 }
 
 struct ComputeQueue {
@@ -178,7 +180,11 @@ fn advance(cq: &ComputeQueue, vq: usize, ex: &mut QueueExec, stop: &mut dyn FnMu
         }
         crate::info!("compute vq {vq}: executed [{:#x}, {:#x}) packets {}: {}", r.from, r.to, cp.stats.packets, words.join(" "));
     }
-    cq.ring.lock().read_dw = r.to;
+    {
+        let mut ring = cq.ring.lock();
+        ring.read_dw = r.to;
+        ring.done += (r.to.wrapping_sub(r.from) & (r.size - 1)) as u64;
+    }
     if r.rptr != 0 {
         unsafe { std::ptr::write_volatile(r.rptr as *mut u32, r.to) };
     }
@@ -1221,7 +1227,7 @@ pub fn map_compute_queue(pipe: u32, queue: u32, base: u64, size_dw: u32, read_pt
     cp.queue = vq;
     cp.nonblocking = true;
     let cq: &'static ComputeQueue = Box::leak(Box::new(ComputeQueue {
-        ring: Mutex::new(ComputeRing { base, size_dw, read_ptr_addr: read_ptr, read_dw: 0, pending_to: None, pending_clock: 0, rung_to: 0, rung: 0 }),
+        ring: Mutex::new(ComputeRing { base, size_dw, read_ptr_addr: read_ptr, read_dw: 0, pending_to: None, pending_clock: 0, rung_to: 0, rung: 0, done: 0 }),
         cv: Condvar::new(),
         exec: Mutex::new(QueueExec { cp, hooks: render::VkHooks { fallback: NullRenderer { logged: 0, gfx: false } }, run: None }),
         ahead: csahead::Ahead::default(),
@@ -1282,11 +1288,21 @@ fn compute_thread(cq: &'static ComputeQueue, name: String, vq: usize) {
         // queue; 2: the registers followed only.)
         let ahead = crate::tune::get(crate::tune::CS_PREP_AHEAD);
         if ahead != 0 {
-            let (base, size, to, rung) = {
+            let (base, size, to, rung, done) = {
                 let r = cq.ring.lock();
-                (r.base, r.size_dw, r.rung_to, r.rung)
+                (r.base, r.size_dw, r.rung_to, r.rung, r.done)
             };
-            csahead::run(&cq.ahead, vq, base, size, to, rung, (ahead == 1 || ahead == 3) && gfx_services_compute());
+            // (Behind the queue's CP: its registers, taken while it is
+            // between ranges - at its read position.)
+            let resync = || {
+                let ex = cq.exec.try_lock()?;
+                if ex.run.is_some() {
+                    return None;
+                }
+                let r = cq.ring.lock();
+                Some((ex.cp.regs.clone(), r.read_dw, r.done))
+            };
+            csahead::run(&cq.ahead, vq, base, size, to, rung, done, (ahead == 1 || ahead == 3) && gfx_services_compute(), resync);
         }
         // (`tune cs_on_gfx`: while the graphics CP runs the compute queues,
         // this thread leaves the queue to it - woken by a doorbell, by the
@@ -1959,7 +1975,7 @@ fn perf_log(prev: &mut Option<PerfSnap>) {
             // (Compute queues' dispatches prepared ahead by their threads.)
             let ca: [u64; 6] = std::array::from_fn(|i| csahead::STATS[i].swap(0, Ordering::Relaxed));
             if ca.iter().any(|&n| n != 0) {
-                recorder.push_str(&format!("; compute queues' dispatches prepared ahead {}: taken {}, without a result {}, not valid {}; their dry runs {:.1} ms, skipped ahead {}", ca[0], ca[1], ca[2], ca[3], ca[5] as f64 / 1e6, ca[4]));
+                recorder.push_str(&format!("; compute queues' dispatches prepared ahead {}: taken {}, without a result {}, not valid {}; their dry runs {:.1} ms, restarted from the queue's CP {}", ca[0], ca[1], ca[2], ca[3], ca[5] as f64 / 1e6, ca[4]));
                 let cc: [u64; 2] = std::array::from_fn(|i| csahead::CHECKED[i].swap(0, Ordering::Relaxed));
                 if cc[0] + cc[1] != 0 {
                     recorder.push_str(&format!(" (checked against a preparation then: the same {}, differing {})", cc[0], cc[1]));

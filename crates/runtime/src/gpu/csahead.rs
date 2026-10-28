@@ -46,8 +46,9 @@ pub struct Ahead {
 }
 
 /// Dispatches prepared, taken, without a result, with one that did not
-/// validate; dry runs that skipped ahead (lagging by half a ring), and the
-/// dry-run time (ns) (SOTC_PERF).
+/// validate; dry runs that started again from the queue CP's registers or
+/// skipped ahead (lagging by half a ring), and the dry-run time (ns)
+/// (SOTC_PERF).
 pub static STATS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 
 struct CsHooks<'a> {
@@ -96,8 +97,12 @@ impl Hooks for CsHooks<'_> {
 /// up to `rung_to` (`rung` dwords rung in all), preparing its dispatches
 /// when `prepare` (the graphics CP runs the queue); otherwise only its
 /// registers follow. On the queue's thread, before it waits or runs the
-/// queue itself.
-pub fn run(ahead: &Ahead, vq: usize, base: u64, size: u32, rung_to: u32, rung: u64, prepare: bool) {
+/// queue itself. Behind the queue's CP (`done` dwords executed in all: what
+/// it executed may be rewritten by now -- a dry run read reused command
+/// memory, run 20261028-231330), it starts again from that CP's registers
+/// and read position, `resync`, taken while the CP is between ranges
+/// (otherwise later).
+pub fn run(ahead: &Ahead, vq: usize, base: u64, size: u32, rung_to: u32, rung: u64, done: u64, prepare: bool, resync: impl FnOnce() -> Option<(Regs, u32, u64)>) {
     let mut g = ahead.dry.lock();
     let d = g.get_or_insert_with(|| {
         let mut cp = CommandProcessor::new(&format!("acb-prep{vq}"));
@@ -105,6 +110,12 @@ pub fn run(ahead: &Ahead, vq: usize, base: u64, size: u32, rung_to: u32, rung: u
         cp.queue = vq;
         DryRun { cp, at: 0, done: 0 }
     });
+    if done > d.done {
+        let Some((regs, at, total)) = resync() else { return };
+        d.cp.regs = regs;
+        (d.at, d.done) = (at, total);
+        STATS[4].fetch_add(1, Ordering::Relaxed);
+    }
     if d.at == rung_to {
         return;
     }
