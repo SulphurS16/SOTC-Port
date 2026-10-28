@@ -122,7 +122,9 @@ pub fn lock_report(tsc_hz: f64) -> Option<String> {
         })
         .filter(|(_, d)| d[1] != 0)
         .collect();
-    if rows.is_empty() {
+    // (Lock statistics need `perf_hot`; the job workers' waits are counted
+    // with SOTC_PERF alone.)
+    if rows.is_empty() && JOB_WAIT_STATS[0].load(Ordering::Relaxed) == 0 {
         return None;
     }
     rows.sort_by_key(|(_, d)| std::cmp::Reverse(d[2]));
@@ -133,20 +135,77 @@ pub fn lock_report(tsc_hz: f64) -> Option<String> {
         .take(6)
         .map(|(m, d)| format!("'{}'@{:#x} {} locks, {} contended, wait {:.0} ms, held {:.0} ms", m.name, *m as *const GMutex as u64, d[0], d[1], ms(d[2]), ms(d[3])))
         .collect();
-    Some(format!("guest locks/s: {} contended mutexes, {:.0} ms waited; {}", rows.len(), total_wait, top.join("; ")))
+    let jw: [u64; 3] = std::array::from_fn(|k| JOB_WAIT_STATS[k].swap(0, Ordering::Relaxed));
+    Some(format!(
+        "guest locks/s: {} contended mutexes, {:.0} ms waited; {}; job workers' idle waits {} ({} ended by a change, {} by the time limit)",
+        rows.len(),
+        total_wait,
+        top.join("; "),
+        jw[0],
+        jw[1],
+        jw[2]
+    ))
 }
 
 // (Spins and host-thread yields before a contended lock parks: tune
 // `mutex_spins` / `mutex_yields`.)
 
-/// After an unlock: when it was the title's job scheduler finding no
-/// runnable job (`title_patches::job_idle_unlock`), `tune job_idle` 1
-/// yields the host thread, n >= 2 also sleeps ~0.5 ms after n such rounds
-/// in a row (rounds less than 200 us apart).
-fn job_idle_backoff() {
+/// The job scheduler's idle waits (`tune job_wake`): a count that every
+/// change which can make a job runnable moves -- an unlock of the
+/// scheduler's mutex outside its idle path (a job queued or finished) and
+/// the GPU's end-of-pipe writes (`job_wake`) --, the scheduler's mutex (the
+/// `GMutex` its first idle unlock released), and the idle workers waiting
+/// for the count to move.
+static JOB_GEN: AtomicU64 = AtomicU64::new(0);
+static JOB_MUTEX: AtomicU64 = AtomicU64::new(0);
+static JOB_WAITERS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static JOB_PARK: Mutex<()> = Mutex::new(());
+static JOB_CV: Condvar = Condvar::new();
+/// SOTC_PERF: idle waits, those ended by a change, by the time limit.
+pub static JOB_WAIT_STATS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+thread_local! {
+    /// `JOB_GEN` when this thread last took the scheduler's mutex.
+    static JOB_GEN_AT_LOCK: std::cell::Cell<u64> = const { std::cell::Cell::new(u64::MAX) };
+}
+
+/// Something may have made a job runnable: idle job workers look again.
+pub fn job_wake() {
+    JOB_GEN.fetch_add(1, Ordering::SeqCst);
+    if JOB_WAITERS.load(Ordering::SeqCst) != 0 {
+        let _g = JOB_PARK.lock();
+        JOB_CV.notify_all();
+    }
+}
+
+/// After taking mutex `m`: notes the change count for the scheduler's.
+#[inline]
+fn job_note_lock(m: &GMutex) {
+    if m as *const GMutex as u64 == JOB_MUTEX.load(Ordering::Relaxed) {
+        JOB_GEN_AT_LOCK.set(JOB_GEN.load(Ordering::SeqCst));
+    }
+}
+
+/// After unlocking mutex `m`: when it was the title's job scheduler finding
+/// no runnable job (`title_patches::job_idle_unlock`), `tune job_idle` 1
+/// yields the host thread, n >= 2 also waits after n such rounds in a row
+/// (rounds less than 200 us apart): until a change since this thread took
+/// the mutex (`job_wake`; `tune job_wake` 1), up to ~0.5 ms -- or sleeps
+/// ~0.5 ms (`job_wake` 0). Another unlock of the scheduler's mutex is such
+/// a change.
+fn job_idle_backoff(m: &GMutex) {
     let mode = crate::tune::get(crate::tune::JOB_IDLE);
-    if mode == 0 || !crate::title_patches::job_idle_unlock() {
+    if mode == 0 {
         return;
+    }
+    if !crate::title_patches::job_idle_unlock() {
+        if m as *const GMutex as u64 == JOB_MUTEX.load(Ordering::Relaxed) {
+            job_wake();
+        }
+        return;
+    }
+    if JOB_MUTEX.load(Ordering::Relaxed) == 0 {
+        JOB_MUTEX.store(m as *const GMutex as u64, Ordering::Relaxed);
     }
     thread_local! {
         static STREAK: std::cell::Cell<(Option<Instant>, i64)> = const { std::cell::Cell::new((None, 0)) };
@@ -156,7 +215,24 @@ fn job_idle_backoff() {
         let (last, n) = STREAK.get();
         let n = if last.is_some_and(|t| now.duration_since(t) < Duration::from_micros(200)) { n + 1 } else { 1 };
         if n >= mode {
-            std::thread::sleep(Duration::from_micros(500));
+            let seen = JOB_GEN_AT_LOCK.get();
+            if crate::tune::get(crate::tune::JOB_WAKE) != 0 && seen != u64::MAX {
+                // (Waiters counted before the count is read, `job_wake` the
+                // other way round: one of the two sees the other.)
+                JOB_WAITERS.fetch_add(1, Ordering::SeqCst);
+                let deadline = now + Duration::from_micros(500);
+                let mut g = JOB_PARK.lock();
+                let mut timed_out = false;
+                while JOB_GEN.load(Ordering::SeqCst) == seen && !timed_out {
+                    timed_out = JOB_CV.wait_until(&mut g, deadline).timed_out();
+                }
+                drop(g);
+                JOB_WAITERS.fetch_sub(1, Ordering::SeqCst);
+                JOB_WAIT_STATS[0].fetch_add(1, Ordering::Relaxed);
+                JOB_WAIT_STATS[1 + timed_out as usize].fetch_add(1, Ordering::Relaxed);
+            } else {
+                std::thread::sleep(Duration::from_micros(500));
+            }
             STREAK.set((Some(Instant::now()), 0));
             return;
         }
@@ -298,6 +374,7 @@ impl GMutex {
         }
         if self.try_take(me) {
             self.count.store(1, Ordering::Relaxed);
+            job_note_lock(self);
             if stats {
                 self.taken_at.store(tsc(), Ordering::Relaxed);
             }
@@ -311,6 +388,7 @@ impl GMutex {
             return ETIMEDOUT;
         }
         self.count.store(1, Ordering::Relaxed);
+        job_note_lock(self);
         if stats {
             let t1 = tsc();
             self.stats[1].fetch_add(1, Ordering::Relaxed);
@@ -340,6 +418,9 @@ impl GMutex {
         }
         let n = self.count.swap(0, Ordering::Relaxed);
         self.release();
+        if self as *const GMutex as u64 == JOB_MUTEX.load(Ordering::Relaxed) {
+            job_wake();
+        }
         Ok(n)
     }
 
@@ -349,6 +430,7 @@ impl GMutex {
             self.acquire(me, None);
         }
         self.count.store(count, Ordering::Relaxed);
+        job_note_lock(self);
         if lock_stats_on() {
             self.taken_at.store(tsc(), Ordering::Relaxed);
         }
@@ -851,7 +933,7 @@ sysv! {
         match mutex_from(m) {
             Ok(m) => {
                 let r = m.unlock();
-                job_idle_backoff();
+                job_idle_backoff(m);
                 sce_ret(r)
             }
             Err(e) => sce(e),

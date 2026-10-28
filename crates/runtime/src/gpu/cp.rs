@@ -218,6 +218,8 @@ impl EopAction {
         if self.interrupt && self.gfx {
             super::graphics_eop_interrupt();
         }
+        // (Title jobs may wait for this write: idle job workers look again.)
+        crate::hle::kernel::sync::job_wake();
     }
 }
 

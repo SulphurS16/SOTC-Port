@@ -969,14 +969,17 @@ fn run_user_fx(v: &mut Voice, input: &mut [[f32; MAX_CH]], rate: u32) {
         std::ptr::write_bytes(ctx, 0, 0x40);
         let ptrs = (base + 0x40) as *mut u64;
         for b in 0..nb {
-            let bus: Option<&[[f32; MAX_CH]]> = if b == 0 { Some(&*input) } else { v.side.get(b - 1).map(|x| &x[..]) };
+            let bus: &[[f32; MAX_CH]] = if b == 0 { &*input } else { v.side.get(b - 1).map_or(&[][..], |x| &x[..]) };
+            let n = bus.len().min(grain);
             for c in 0..MAX_CH {
                 let at = chan(b, c);
                 *ptrs.add(b * MAX_CH + c) = at;
-                let dst = at as *mut f32;
-                for i in 0..grain {
-                    *dst.add(i) = bus.and_then(|x| x.get(i)).map_or(0.0, |fr| fr[c]);
+                // (Planar from interleaved; the frames a bus lacks are silence.)
+                let dst = std::slice::from_raw_parts_mut(at as *mut f32, grain);
+                for (d, fr) in dst[..n].iter_mut().zip(bus) {
+                    *d = fr[c];
                 }
+                dst[n..].fill(0.0);
             }
         }
         *(ctx as *mut u64) = base + 0x40;
@@ -989,9 +992,9 @@ fn run_user_fx(v: &mut Voice, input: &mut [[f32; MAX_CH]], rate: u32) {
         *(ctx.add(0x2c) as *mut u32) = rate;
         crate::hle::call_guest(handler, &[base]);
         for c in 0..MAX_CH {
-            let src = chan(0, c) as *const f32;
-            for (i, fr) in input.iter_mut().enumerate() {
-                fr[c] = *src.add(i);
+            let src = std::slice::from_raw_parts(chan(0, c) as *const f32, grain);
+            for (fr, &x) in input.iter_mut().zip(src) {
+                fr[c] = x;
             }
         }
     }

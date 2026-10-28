@@ -1118,13 +1118,16 @@ pub const GPU_SLOADS: usize = 176;
 pub const PREP_INDIRECT: usize = 177;
 
 /// What a title job worker does after its scheduler found no runnable job
-/// (`SOTC_JOB_IDLE`, 64; `title_patches::job_idle_unlock`): 0 nothing (it
+/// (`SOTC_JOB_IDLE`, 4; `title_patches::job_idle_unlock`): 0 nothing (it
 /// searches again at once: ~80% of a core per worker), 1 yields its host
-/// thread, n >= 2 also sleeps ~0.5 ms after n such rounds in a row. 64 vs 0
-/// in one run each, at >= 2 GHz: Valus's fight frame median 74.5 vs 87.1 ms,
-/// process CPU 323 vs 646 ms a frame, the clock 2.79 vs 2.56 GHz with fewer
-/// busy cores (run 20261024-195753); the Shrine 127-132 vs 146-161 ms (run
-/// -194350).
+/// thread, n >= 2 also waits after n such rounds in a row (`job_wake`). 64
+/// vs 0 in one run each, at >= 2 GHz: Valus's fight frame median 74.5 vs
+/// 87.1 ms, process CPU 323 vs 646 ms a frame, the clock 2.79 vs 2.56 GHz
+/// with fewer busy cores (run 20261024-195753); the Shrine 127-132 vs
+/// 146-161 ms (run -194350). 4 vs 64 (run 20261028-010217, Gaius's arena, 4
+/// rounds of 75 s at ~785 MHz): frame medians 179.1/182.2/183.3/180.6 vs
+/// 180.2/185.3/198.3/200.5 ms, the job workers 343 vs 835 ms of CPU a
+/// second, the process 4.69 vs 5.19 cores.
 pub const JOB_IDLE: usize = 178;
 
 /// SOTC's pattern copy kernel over at most this many bytes, when it amounts
@@ -1392,7 +1395,13 @@ pub const IMAGE_CLASSES: usize = 214;
 /// as before).
 pub const LAZY_DISCARD: usize = 215;
 
-const TABLE: [(&str, &str, i64); 216] = [
+/// A job worker idle for `job_idle` rounds waits until something may have
+/// made a job runnable -- its scheduler's mutex unlocked by another thread,
+/// an end-of-pipe write of the GPU (`hle::kernel::sync::job_wake`) -- up to
+/// ~0.5 ms (`SOTC_JOB_WAKE`, 1; 0: sleeps ~0.5 ms).
+pub const JOB_WAKE: usize = 216;
+
+const TABLE: [(&str, &str, i64); 217] = [
     ("inbatch", "SOTC_INBATCH_WAITS", 1),
     ("batch_max", "SOTC_BATCH_MAX", 128),
     ("batch_idle", "SOTC_BATCH_IDLE", 64),
@@ -1571,7 +1580,7 @@ const TABLE: [(&str, &str, i64); 216] = [
     ("arm_split", "SOTC_ARM_SPLIT", 0),
     ("gpu_sloads", "SOTC_GPU_SLOADS", 0),
     ("prep_indirect", "SOTC_PREP_INDIRECT", 1),
-    ("job_idle", "SOTC_JOB_IDLE", 64),
+    ("job_idle", "SOTC_JOB_IDLE", 4),
     ("cpu_pattern_max", "SOTC_CPU_PATTERN_MAX", 4096),
     ("bind_memo", "SOTC_BIND_MEMO", 1),
     ("bind_memo_min_ns", "SOTC_BIND_MEMO_MIN_NS", 0),
@@ -1609,6 +1618,7 @@ const TABLE: [(&str, &str, i64); 216] = [
     ("mirror_chunk_mib", "SOTC_MIRROR_CHUNK_MIB", 4),
     ("image_classes", "SOTC_IMAGE_CLASSES", 1),
     ("lazy_discard", "SOTC_LAZY_DISCARD", 1),
+    ("job_wake", "SOTC_JOB_WAKE", 1),
 ];
 const UNSET: i64 = i64::MIN;
 static VALUES: [AtomicI64; TABLE.len()] = [const { AtomicI64::new(UNSET) }; TABLE.len()];
