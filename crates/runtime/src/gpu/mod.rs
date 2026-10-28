@@ -1800,6 +1800,28 @@ fn perf_log(prev: &mut Option<PerfSnap>) {
         if sw[0] > 0 {
             crate::info!("lazy source lookups that waited/s: {} ({:.2} ms; tune lazy_index {})", sw[0], sw[1] as f64 / 1e6, crate::tune::get(crate::tune::LAZY_INDEX));
         }
+        // (Write-watch queries the kernel took long over.)
+        static LAST_SLOW: Mutex<[u64; 5]> = Mutex::new([0; 5]);
+        let hs: [u64; 5] = std::array::from_fn(|i| crate::mem::HARVEST_SLOW[i].load(Ordering::Relaxed));
+        let dh: [u64; 5] = {
+            let mut last = LAST_SLOW.lock();
+            let d = std::array::from_fn(|i| hs[i].wrapping_sub(last[i]));
+            *last = hs;
+            d
+        };
+        let sc: [u64; 2] = std::array::from_fn(|i| render::SLOW_CHECKS[i].swap(0, Ordering::Relaxed));
+        if dh[0] > 0 || dh[3] > 0 || sc[0] > 0 {
+            crate::info!(
+                "slow write-watch queries/s: {} of 200 us or more ({} of 1 ms or more), {:.1} ms; waits of 100 us or more for the harvest locks {} ({:.1} ms); mirror CPU-write checks of 500 us or more {} ({:.1} ms)",
+                dh[0],
+                dh[1],
+                dh[2] as f64 / 1e6,
+                dh[3],
+                dh[4] as f64 / 1e6,
+                sc[0],
+                sc[1] as f64 / 1e6
+            );
+        }
         // (The submission clock's ticks by source, `tune ww_clock`.)
         let ct: [u64; 4] = std::array::from_fn(|i| CLOCK_TICKS[i].swap(0, Ordering::Relaxed));
         // (Guest mapping changes: each made the write tracker's per-chunk

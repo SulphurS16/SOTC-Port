@@ -302,6 +302,11 @@ pub static HARVESTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64
 pub static HARVEST_PAGES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// Time spent in GetWriteWatch (ns).
 pub static HARVEST_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// GetWriteWatch calls of 200 us and more, of 1 ms and more, and the time
+/// those took (ns) (SOTC_PERF; the first slow ones are logged); then
+/// harvests that waited 100 us or more for the harvest locks and the time
+/// they waited (ns).
+pub static HARVEST_SLOW: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
 
 /// Held while host code writes guest memory and then forgets those writes
 /// (`reset_write_watch`), so a harvest never sees the writes alone (`tune
@@ -338,6 +343,7 @@ pub fn harvest_writes(addr: u64, len: u64, buf: &mut Vec<usize>, out: &mut Vec<u
     if !WRITE_WATCH.load(std::sync::atomic::Ordering::Relaxed) || !is_guest(addr, len) {
         return false;
     }
+    let tw = std::time::Instant::now();
     let _ww = (crate::tune::get(crate::tune::WW_FILTER) == 0).then(|| WRITE_WATCH_LOCK.lock());
     let forgetting = FORGETTING.lock();
     let lo = addr & !0xFFF;
@@ -354,8 +360,24 @@ pub fn harvest_writes(addr: u64, len: u64, buf: &mut Vec<usize>, out: &mut Vec<u
     let r = {
         let _h = HARVEST_LOCK.lock();
         let t0 = std::time::Instant::now();
+        let waited = t0.duration_since(tw).as_nanos() as u64;
+        if waited >= 100_000 {
+            HARVEST_SLOW[3].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            HARVEST_SLOW[4].fetch_add(waited, std::sync::atomic::Ordering::Relaxed);
+        }
         let r = unsafe { GetWriteWatch(WRITE_WATCH_FLAG_RESET, lo as _, (hi - lo) as usize, buf.as_mut_ptr() as *mut *mut core::ffi::c_void, &mut count, &mut granularity) };
-        HARVEST_NS.fetch_add(t0.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+        let ns = t0.elapsed().as_nanos() as u64;
+        HARVEST_NS.fetch_add(ns, std::sync::atomic::Ordering::Relaxed);
+        if ns >= 200_000 {
+            use std::sync::atomic::Ordering::Relaxed;
+            let n = HARVEST_SLOW[0].fetch_add(1, Relaxed);
+            HARVEST_SLOW[1].fetch_add((ns >= 1_000_000) as u64, Relaxed);
+            HARVEST_SLOW[2].fetch_add(ns, Relaxed);
+            // (What was asked and found: the time is the kernel's.)
+            if n < 40 {
+                crate::info!("write-watch query {lo:#x}+{:#x} took {} us, {} pages found written", hi - lo, ns / 1000, count.min(cap));
+            }
+        }
         r
     };
     if r != 0 {

@@ -4589,6 +4589,9 @@ impl FillTimes {
 /// cleared every second.
 pub static SLOW_BINDINGS: parking_lot::Mutex<Option<HashMap<(u8, u64, usize, u64, u64, usize), (u64, u64)>>> = parking_lot::Mutex::new(None);
 const SLOW_BINDING_US: u64 = 20;
+/// SOTC_PERF: mirror CPU-write checks (`vcache_check`'s write-watch part) of
+/// 500 us or more, and their time (ns).
+pub static SLOW_CHECKS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
 /// One buffer binding's time for `SLOW_BINDINGS`: `b` is (stage, shader,
 /// resource index, base, size).
@@ -8769,7 +8772,31 @@ impl Renderer {
             // elsewhere invalidate it explicitly: `note_pending_gpu_write`.)
             let with_gpu = crate::tune::get(crate::tune::MIRROR_GPU_STAMPS) != 0;
             let th = tsc();
+            // (SOTC_PERF: what a slow check spent its time on.)
+            let probe = perf_on().then(|| {
+                use std::sync::atomic::Ordering::Relaxed;
+                (std::time::Instant::now(), crate::mem::HARVESTS.load(Relaxed), crate::mem::HARVEST_PAGES.load(Relaxed), crate::mem::HARVEST_NS.load(Relaxed))
+            });
             let (written, stamp) = m.writes.cpu_changed_since(rlo, rhi - rlo, since, with_gpu);
+            if let Some((t0, h0, p0, n0)) = probe {
+                use std::sync::atomic::Ordering::Relaxed;
+                let ns = t0.elapsed().as_nanos() as u64;
+                let us = ns / 1000;
+                if us >= 500 {
+                    SLOW_CHECKS[0].fetch_add(1, Relaxed);
+                    SLOW_CHECKS[1].fetch_add(ns, Relaxed);
+                }
+                static LOGGED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+                // (The first 20, then one in 10.)
+                if us >= 500 && { let k = LOGGED.fetch_add(1, Relaxed); k < 20 || k % 10 == 0 } {
+                    crate::info!(
+                        "slow CPU-write check {rlo:#x}-{rhi:#x} (binding {base:#x}+{size:#x}): {us} us; write-watch queries {} over {} pages, {} us in the kernel; written {written}",
+                        crate::mem::HARVESTS.load(Relaxed) - h0,
+                        crate::mem::HARVEST_PAGES.load(Relaxed) - p0,
+                        (crate::mem::HARVEST_NS.load(Relaxed) - n0) / 1000
+                    );
+                }
+            }
             bpart(14, th);
             if written {
                 let mut runs = if with_gpu { m.writes.dirty_runs(rlo, rhi, since) } else { m.writes.cpu_dirty_runs(rlo, rhi, since) };
