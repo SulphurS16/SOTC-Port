@@ -322,11 +322,9 @@ scaling = fit
 # smooth (bilinear) or sharp (nearest pixel) scaling.
 filter = smooth
 # game = the game's own frame-rate limit (30 fps in play); 60 = the game's
-# own 60 fps mode (as on a PS4 Pro), for machines that draw 60 frames a
-# second -- some of Wander's movement is tuned per frame for it and responds
-# more slowly when fewer frames are drawn; off = the game's unlocked mode, no
-# limit. The game keeps real-time speed while it draws at least 10 frames a
-# second.
+# own 60 fps mode (as on a PS4 Pro), meant for machines that draw 60 frames
+# a second; off = the game's unlocked mode, no limit. The game keeps
+# real-time speed while it draws at least 10 frames a second.
 frame_cap = game
 # The first time the game shows an effect, its shader is compiled: wait =
 # the game pauses for a moment until it is ready; skip = the frame is drawn
