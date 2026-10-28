@@ -1427,8 +1427,18 @@ pub const PREP_CATCH_UP: usize = 219;
 /// followed without preparing -- the A/B's other side; 3: as 1, each result
 /// taken compared with a preparation then, which is used; 0: neither).
 pub const CS_PREP_AHEAD: usize = 220;
+/// `bind_memo` across context-register changes: the memo's key leaves the
+/// context-register generation out, and the taking draw's render targets
+/// are checked against the ranges its bindings read instead (`SOTC_MEMO_ANY_CTX`,
+/// 0: the generation in the key, as before). Measured without gain (run
+/// 20261028-213823, Gaius, counters on): memo hits 4,908 against 4,840 a
+/// second, 46% of draws either way -- draws binding what the draw before them
+/// bound (3,569 a second) nearly all qualify already (3,539: the next command,
+/// the same context registers); `bind_memo 2` compared 8,038 memos taken with
+/// it against bindings resolved anew: 0 differing (run -211448). Off.
+pub const MEMO_ANY_CTX: usize = 221;
 
-const TABLE: [(&str, &str, i64); 221] = [
+const TABLE: [(&str, &str, i64); 222] = [
     ("inbatch", "SOTC_INBATCH_WAITS", 1),
     ("batch_max", "SOTC_BATCH_MAX", 128),
     ("batch_idle", "SOTC_BATCH_IDLE", 64),
@@ -1650,6 +1660,7 @@ const TABLE: [(&str, &str, i64); 221] = [
     ("prep_pos", "SOTC_PREP_POS", 1),
     ("prep_catch_up", "SOTC_PREP_CATCH_UP", 1),
     ("cs_prep_ahead", "SOTC_CS_PREP_AHEAD", 1),
+    ("memo_any_ctx", "SOTC_MEMO_ANY_CTX", 0),
 ];
 const UNSET: i64 = i64::MIN;
 static VALUES: [AtomicI64; TABLE.len()] = [const { AtomicI64::new(UNSET) }; TABLE.len()];

@@ -11556,6 +11556,10 @@ impl Renderer {
     }
 
     fn bind_key(&mut self, vs: u64, ps: u64, layout: vk::DescriptorSetLayout, ctx_gen: u64) -> BindKey {
+        // (`tune memo_any_ctx`: what resolving the bindings depends on of the
+        // context registers is the render targets, checked when a memo is
+        // taken - `bind_memo_hit`.)
+        let ctx_gen = if crate::tune::get(crate::tune::MEMO_ANY_CTX) != 0 { 0 } else { ctx_gen };
         let (cpu_epoch, epoch) = {
             let m = mem!(self);
             (m.cpu_epoch, m.epoch)
@@ -11576,7 +11580,23 @@ impl Renderer {
             return None;
         }
         let key = self.bind_key(stages[0].addr, stages.get(1).map_or(0, |p| p.addr), layout, ctx_gen);
-        (m.key == key).then_some(m)
+        if m.key != key {
+            return None;
+        }
+        // (`tune memo_any_ctx`: this draw's targets, which may differ from
+        // those of the draw that kept it, must not overlap what it reads, as
+        // when it was kept.)
+        if crate::tune::get(crate::tune::MEMO_ANY_CTX) != 0 {
+            let im = img!(self);
+            let over = |k: &ImageKey| {
+                let hi = k.base + im.images.get(k).map_or(0, |i| i.bytes).max(k.width as u64 * k.height as u64 * k.layers.max(1) as u64 * 16);
+                m.ranges.iter().any(|&(a, b)| a < hi && k.base < b)
+            };
+            if self.cx.draw_targets.iter().any(over) {
+                return None;
+            }
+        }
+        Some(m)
     }
 
     /// A draw's descriptors from the bindings of the draw before it (`tune
