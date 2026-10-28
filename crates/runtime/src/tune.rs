@@ -1416,8 +1416,14 @@ pub const PREP_POS: usize = 218;
 /// progress in draw-engine packets, `prepahead::behind`): behind once, it
 /// parses on to catch up (`SOTC_PREP_CATCH_UP`, 1; 0: prepares everything).
 pub const PREP_CATCH_UP: usize = 219;
+/// A compute queue's thread runs each rung range through a dry command
+/// processor of its own and prepares its dispatches while the graphics CP
+/// runs the queue (`gpu::csahead`; `SOTC_CS_PREP_AHEAD`, 1; 2: its registers
+/// followed without preparing -- the A/B's other side; 3: as 1, each result
+/// taken compared with a preparation then, which is used; 0: neither).
+pub const CS_PREP_AHEAD: usize = 220;
 
-const TABLE: [(&str, &str, i64); 220] = [
+const TABLE: [(&str, &str, i64); 221] = [
     ("inbatch", "SOTC_INBATCH_WAITS", 1),
     ("batch_max", "SOTC_BATCH_MAX", 128),
     ("batch_idle", "SOTC_BATCH_IDLE", 64),
@@ -1638,6 +1644,7 @@ const TABLE: [(&str, &str, i64); 220] = [
     ("prep_loose_indirect", "SOTC_PREP_LOOSE_INDIRECT", 1),
     ("prep_pos", "SOTC_PREP_POS", 1),
     ("prep_catch_up", "SOTC_PREP_CATCH_UP", 1),
+    ("cs_prep_ahead", "SOTC_CS_PREP_AHEAD", 1),
 ];
 const UNSET: i64 = i64::MIN;
 static VALUES: [AtomicI64; TABLE.len()] = [const { AtomicI64::new(UNSET) }; TABLE.len()];

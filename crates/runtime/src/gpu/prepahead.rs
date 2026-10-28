@@ -465,7 +465,7 @@ fn draw_parts(r: &Regs, locs: (u32, u32)) -> [u64; 4] {
 }
 
 /// The registers a dispatch's preparation reads, hashed.
-fn dispatch_key(r: &Regs) -> u64 {
+pub(super) fn dispatch_key(r: &Regs) -> u64 {
     let mut h = crate::gpu::render::FxHasher::default();
     hash_regs(&mut h, &r.sh[0x200..0x280]);
     h.finish() ^ 0x5bd1_e995

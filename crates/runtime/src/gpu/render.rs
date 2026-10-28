@@ -16426,7 +16426,11 @@ impl Hooks for VkHooks {
         if cp.queue == 0 {
             super::prepahead::progress(cp.de_packets);
         }
-        let ahead = (crate::tune::get(crate::tune::PREP_AHEAD) != 0 && cp.queue == 0).then(|| super::prepahead::take_dispatch(&cp.regs, cp.command_pos())).flatten();
+        let ahead = if cp.queue == 0 {
+            (crate::tune::get(crate::tune::PREP_AHEAD) != 0).then(|| super::prepahead::take_dispatch(&cp.regs, cp.command_pos())).flatten()
+        } else {
+            super::take_cs_ahead(cp.queue, &cp.regs, cp.command_pos())
+        };
         let tp = tsc();
         let own = ahead.is_none();
         let pre = ahead.or_else(|| (crate::tune::get(crate::tune::PREPARE_UNLOCKED) != 0).then(|| shaders::prepare(&StageRegs { stage: Stage::Compute, regs: &cp.regs })));
@@ -16456,8 +16460,9 @@ impl Hooks for VkHooks {
         if skip == 6 && (17..=19).contains(&cp.queue) {
             return true;
         }
-        // (`cs_inst 2`: prepared here to choose the renderer, as `dispatch`.)
-        let pre = (cs_separate() && cp.queue != 0).then(|| shaders::prepare(&StageRegs { stage: Stage::Compute, regs: &cp.regs }));
+        // (`cs_inst 2`: prepared here to choose the renderer, as `dispatch`;
+        // else the queue thread's result when there is one.)
+        let pre = (cs_separate() && cp.queue != 0).then(|| shaders::prepare(&StageRegs { stage: Stage::Compute, regs: &cp.regs })).or_else(|| (cp.queue != 0).then(|| super::take_cs_ahead(cp.queue, &cp.regs, cp.command_pos())).flatten());
         let mut g = TimedRenderer::lock_dispatch(cp.queue, pre.as_ref());
         let Some(r) = g.as_mut() else { return false };
         if pre.is_some() {

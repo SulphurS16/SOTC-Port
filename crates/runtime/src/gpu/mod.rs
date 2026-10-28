@@ -3,6 +3,7 @@
 pub mod copier;
 pub mod cp;
 pub mod cpuwatch;
+pub mod csahead;
 pub mod desc;
 pub mod lod_stats;
 pub mod lazywb;
@@ -76,6 +77,10 @@ pub struct ComputeRing {
     pub pending_to: Option<u32>,
     /// The submission clock's tick at the doorbell that set `pending_to`.
     pub pending_clock: u64,
+    /// The newest doorbell's position and the dwords rung in all
+    /// (`csahead::run`; `pending_to` is taken when its range starts).
+    pub rung_to: u32,
+    pub rung: u64,
 }
 
 struct ComputeQueue {
@@ -85,6 +90,8 @@ struct ComputeQueue {
     /// the queue's thread or, while it waits, by the graphics CP
     /// (`run_compute_inline`).
     exec: Mutex<QueueExec>,
+    /// Its dispatches prepared ahead by its thread (`tune cs_prep_ahead`).
+    ahead: csahead::Ahead,
 }
 
 /// A compute queue's command processor (resumable: `nonblocking`) and the
@@ -216,6 +223,29 @@ pub fn run_compute_inline(stop: &mut dyn FnMut() -> bool) -> bool {
         INLINE_RUNS.fetch_add(1, Ordering::Relaxed);
     }
     any
+}
+
+/// The compute stage compute queue `vq`'s thread prepared ahead for its
+/// dispatch at `pos` with these registers (`csahead::take`; `tune
+/// cs_prep_ahead` 1).
+pub fn take_cs_ahead(vq: usize, regs: &cp::Regs, pos: u64) -> Option<Result<shaders::Prepared, String>> {
+    let mode = crate::tune::get(crate::tune::CS_PREP_AHEAD);
+    if mode != 1 && mode != 3 {
+        return None;
+    }
+    let p = CQ_PTRS.get(vq)?.load(Ordering::Acquire);
+    if p.is_null() {
+        return None;
+    }
+    // SAFETY: mapped queues are leaked (`map_compute_queue`).
+    let taken = csahead::take(&unsafe { &*p }.ahead, regs, pos)?;
+    if mode == 3 {
+        // (Checked against a preparation now, which is used.)
+        let now = shaders::prepare(&shaders::StageRegs { stage: gcn::translate::Stage::Compute, regs });
+        csahead::check(&taken, &now);
+        return Some(now);
+    }
+    Some(taken)
 }
 
 /// SOTC_PERF: `run_compute_inline` calls that went on with a compute queue.
@@ -1191,9 +1221,10 @@ pub fn map_compute_queue(pipe: u32, queue: u32, base: u64, size_dw: u32, read_pt
     cp.queue = vq;
     cp.nonblocking = true;
     let cq: &'static ComputeQueue = Box::leak(Box::new(ComputeQueue {
-        ring: Mutex::new(ComputeRing { base, size_dw, read_ptr_addr: read_ptr, read_dw: 0, pending_to: None, pending_clock: 0 }),
+        ring: Mutex::new(ComputeRing { base, size_dw, read_ptr_addr: read_ptr, read_dw: 0, pending_to: None, pending_clock: 0, rung_to: 0, rung: 0 }),
         cv: Condvar::new(),
         exec: Mutex::new(QueueExec { cp, hooks: render::VkHooks { fallback: NullRenderer { logged: 0, gfx: false } }, run: None }),
+        ahead: csahead::Ahead::default(),
     }));
     {
         let mut c = COMPUTE.lock();
@@ -1221,6 +1252,9 @@ pub fn ding_dong(vq: u32, next_dw: u32) {
                 let mut r = cq.ring.lock();
                 r.pending_to = Some(next_dw);
                 r.pending_clock = clock_tick(1);
+                let to = next_dw & (r.size_dw - 1);
+                r.rung += (to.wrapping_sub(r.rung_to) & (r.size_dw - 1)) as u64;
+                r.rung_to = to;
             }
             DOORBELLS.fetch_add(1, Ordering::Relaxed);
             cq.cv.notify_one();
@@ -1243,6 +1277,17 @@ fn compute_thread(cq: &'static ComputeQueue, name: String, vq: usize) {
     crate::log::set_thread_name(&name);
     crate::thread::raise_priority();
     loop {
+        // (`tune cs_prep_ahead`: what was rung, through the queue's dry run
+        // first -- its dispatches prepared while the graphics CP runs the
+        // queue; 2: the registers followed only.)
+        let ahead = crate::tune::get(crate::tune::CS_PREP_AHEAD);
+        if ahead != 0 {
+            let (base, size, to, rung) = {
+                let r = cq.ring.lock();
+                (r.base, r.size_dw, r.rung_to, r.rung)
+            };
+            csahead::run(&cq.ahead, vq, base, size, to, rung, (ahead == 1 || ahead == 3) && gfx_services_compute());
+        }
         // (`tune cs_on_gfx`: while the graphics CP runs the compute queues,
         // this thread leaves the queue to it - woken by a doorbell, by the
         // graphics CP going idle, or after `cs_defer_us` to look again.)
@@ -1909,6 +1954,15 @@ fn perf_log(prev: &mut Option<PerfSnap>) {
                 recorder.push_str(&format!("; prepare thread on submissions {} ms, preparations over 200 us {} ({:.2} ms), submissions left out (the CP past them) {}; indirect draws' results with their argument dwords replaced {}, declined for them {}; results at a command's position with another key {}; indirect draws the prepare thread met with implausible arguments {}; commands it left unprepared, the graphics CP past them {}", pa[14] / 1_000_000, pa[12], pa[13] as f64 / 1e6, pa[25], pa[27], pa[26], pa[38], cp::DRY_IMPLAUSIBLE.swap(0, Ordering::Relaxed), pa[39]));
                 if pa[28] + pa[29] != 0 {
                     recorder.push_str(&format!(" (checked against a preparation then: the same {}, differing {})", pa[28], pa[29]));
+                }
+            }
+            // (Compute queues' dispatches prepared ahead by their threads.)
+            let ca: [u64; 6] = std::array::from_fn(|i| csahead::STATS[i].swap(0, Ordering::Relaxed));
+            if ca.iter().any(|&n| n != 0) {
+                recorder.push_str(&format!("; compute queues' dispatches prepared ahead {}: taken {}, without a result {}, not valid {}; their dry runs {:.1} ms, skipped ahead {}", ca[0], ca[1], ca[2], ca[3], ca[5] as f64 / 1e6, ca[4]));
+                let cc: [u64; 2] = std::array::from_fn(|i| csahead::CHECKED[i].swap(0, Ordering::Relaxed));
+                if cc[0] + cc[1] != 0 {
+                    recorder.push_str(&format!(" (checked against a preparation then: the same {}, differing {})", cc[0], cc[1]));
                 }
             }
             // (Renderer-lock holds that took the image state, by queue class.)
