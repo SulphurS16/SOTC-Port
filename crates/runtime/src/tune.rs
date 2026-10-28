@@ -425,7 +425,12 @@ pub const WW_BULK: usize = 65;
 /// while it sleeps wakes it (a kernel call on the CP; ~4% of the graphics CP
 /// at 31% clock, where draws come more than 50 us apart). Cave, 31% clock:
 /// wakes per frame 890 -> ~4, frame -4 to -6.5% (200 us: -1%). It polls while a CP
-/// records and sleeps through the label waits.
+/// records and sleeps through the label waits. SotC (run 20261028-202944,
+/// Gaius, the laptop's "Silent" scheme at ~610 MHz; with `rec_spin_us`):
+/// 1000 against 50 -- the graphics thread 207 against 220 ms of CPU a flip,
+/// two clean rounds 5 and 12% shorter frames, one 7% longer; the process
+/// ~1,150 against ~1,000 ms of CPU a flip, the clock no higher with less
+/// spinning (the scheme caps the frequency).
 pub const COPY_SPIN_US: usize = 66;
 
 /// A draw reuses the previous draw's render targets when the registers that
