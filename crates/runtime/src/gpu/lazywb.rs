@@ -117,6 +117,8 @@ struct Stats {
     /// in skipped write-backs (bytes).
     carves: u64,
     hot_bytes: u64,
+    /// Eager-for-good ranges watched again (`tune lazy_retry`).
+    retries: u64,
 }
 
 struct State {
@@ -136,7 +138,7 @@ struct State {
 static STATE: parking_lot::Mutex<State> = parking_lot::Mutex::new(State {
     entries: BTreeMap::new(),
     skips: 0,
-    stats: Stats { lazy_writebacks: 0, lazy_bytes: 0, faults: 0, io_touches: 0, readbacks: 0, readback_bytes: 0, readback_ns: 0, submit_waits: 0, protects: 0, carves: 0, hot_bytes: 0 },
+    stats: Stats { lazy_writebacks: 0, lazy_bytes: 0, faults: 0, io_touches: 0, readbacks: 0, readback_bytes: 0, readback_ns: 0, submit_waits: 0, protects: 0, carves: 0, hot_bytes: 0, retries: 0 },
     reading: Vec::new(),
     eager_starts: None,
 });
@@ -795,7 +797,24 @@ pub fn after_write(addr: u64, size: u64, mirror: bool, src: Option<(vk::Buffer, 
     }
     let e = entries.entry(lo).or_insert(Entry { end: hi, quiet: 0, strikes, lazy: None, skip: 0, protected: false, hot: smallvec::SmallVec::new(), run: 0 });
     if e.strikes >= MAX_STRIKES {
-        return;
+        // (`tune lazy_retry`: every that many write-backs an eager-for-good
+        // range is watched again -- one strike short of eager for good, its
+        // pages protected: untouched for `lazy_after` write-backs it goes
+        // lazy, a CPU access makes it eager for good again. Touches early in
+        // a run kept ranges eager for good for all of it: 0x104f450000 +2.25
+        // MiB, read four times by our graphics thread ~5 s after the start,
+        // then written back whole every batch, run 20261029-114245.)
+        let retry = crate::tune::get(crate::tune::LAZY_RETRY);
+        if retry <= 0 {
+            return;
+        }
+        e.quiet = e.quiet.saturating_add(1);
+        if (e.quiet as i64) < retry {
+            return;
+        }
+        e.strikes = MAX_STRIKES - 1;
+        e.quiet = 0;
+        stats.retries += 1;
     }
     e.quiet = e.quiet.saturating_add(1);
     if !e.protected {
@@ -1050,7 +1069,7 @@ pub fn report() {
     let lazy = g.entries.values().filter(|e| e.lazy.is_some()).count();
     let eager_for_good = g.entries.values().filter(|e| e.strikes >= MAX_STRIKES).count();
     crate::info!(
-        "lazy write-backs: {} skipped ({} MiB; hot blocks of them copied out {} MiB), {} faults ({} freed a block alone), {} file I/O touches, {} readbacks ({} MiB, {} ms), {} waits for submission, {} protection changes; {} ranges tracked, {} lazy now, {} eager for good; from mirror windows instead of guest memory: uploads {} ({} MiB), copy-ins left out {} ({} MiB), copy-ins from another window {} ({} MiB)",
+        "lazy write-backs: {} skipped ({} MiB; hot blocks of them copied out {} MiB), {} faults ({} freed a block alone), {} file I/O touches, {} readbacks ({} MiB, {} ms), {} waits for submission, {} protection changes; {} ranges tracked, {} lazy now, {} eager for good ({} watched again); from mirror windows instead of guest memory: uploads {} ({} MiB), copy-ins left out {} ({} MiB), copy-ins from another window {} ({} MiB)",
         s.lazy_writebacks,
         s.lazy_bytes >> 20,
         s.hot_bytes >> 20,
@@ -1065,6 +1084,7 @@ pub fn report() {
         g.entries.len(),
         lazy,
         eager_for_good,
+        s.retries,
         SOURCED[0].load(Ordering::Relaxed),
         SOURCED[1].load(Ordering::Relaxed) >> 20,
         SOURCED[2].load(Ordering::Relaxed),

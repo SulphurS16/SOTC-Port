@@ -1536,8 +1536,17 @@ pub const VCACHE_HELD_READS: usize = 230;
 /// 190 vs 194-199 MiB a second) and frames too (Malus 101.2 ms; the Shrine
 /// in-run 92.3 / 93.3 vs 92.4 / 92.6 ms, run -115526).
 pub const LAZY_EAGER_SOURCE: usize = 231;
+/// Every this many write-backs a lazy write-back range that is eager for good
+/// is watched again (`SOTC_LAZY_RETRY`, 0 = never; `lazywb::after_write`):
+/// one strike short, its pages protected -- untouched it goes lazy, a CPU
+/// access makes it eager for good again. Accesses early in a run kept ranges
+/// eager for good, written back whole every batch, for the rest of it. 256
+/// (run 20261029-120849, the host at ~790 MHz throughout, so no frame times
+/// to compare): 317 ranges watched again, written back per frame 9.3 vs 12.5
+/// MiB in the Shrine and 18 vs 19.8 MiB at Malus against run -114245.
+pub const LAZY_RETRY: usize = 232;
 
-const TABLE: [(&str, &str, i64); 232] = [
+const TABLE: [(&str, &str, i64); 233] = [
     ("inbatch", "SOTC_INBATCH_WAITS", 1),
     ("batch_max", "SOTC_BATCH_MAX", 128),
     ("batch_idle", "SOTC_BATCH_IDLE", 64),
@@ -1770,6 +1779,7 @@ const TABLE: [(&str, &str, i64); 232] = [
     ("lazy_own_free", "SOTC_LAZY_OWN_FREE", 0),
     ("vcache_held_reads", "SOTC_VCACHE_HELD_READS", 0),
     ("lazy_eager_source", "SOTC_LAZY_EAGER_SOURCE", 0),
+    ("lazy_retry", "SOTC_LAZY_RETRY", 0),
 ];
 const UNSET: i64 = i64::MIN;
 static VALUES: [AtomicI64; TABLE.len()] = [const { AtomicI64::new(UNSET) }; TABLE.len()];
