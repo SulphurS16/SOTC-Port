@@ -123,13 +123,43 @@ struct State {
     entries: BTreeMap<u64, Entry>,
     skips: u64,
     stats: Stats,
+    /// Entries being read back with the state let go while the GPU copies
+    /// (`tune lazy_unlocked`): [start, end). The entry stays lazy and
+    /// protected until the copy is installed; whatever would change it or
+    /// its pages waits (`wait_reading`), skips leave it eager.
+    reading: Vec<(u64, u64)>,
+    /// Starts of small ranges the CPU accessed (`strike`, `tune
+    /// lazy_small_kib`): a new entry there is eager for good from the start.
+    eager_starts: Option<std::collections::HashSet<u64>>,
 }
 
 static STATE: parking_lot::Mutex<State> = parking_lot::Mutex::new(State {
     entries: BTreeMap::new(),
     skips: 0,
     stats: Stats { lazy_writebacks: 0, lazy_bytes: 0, faults: 0, io_touches: 0, readbacks: 0, readback_bytes: 0, readback_ns: 0, submit_waits: 0, protects: 0, carves: 0, hot_bytes: 0 },
+    reading: Vec::new(),
+    eager_starts: None,
 });
+/// Signalled when a readback of `State::reading` is installed.
+static READ_DONE: parking_lot::Condvar = parking_lot::Condvar::new();
+
+/// SOTC_PERF: readbacks with the state let go during the GPU copy, their
+/// GPU time and install time (ns), and waits of others for one (count, ns).
+pub static UNLOCKED_STATS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+
+/// Waits (the state let go meanwhile) until no readback in flight overlaps
+/// [lo, hi).
+fn wait_reading(g: &mut parking_lot::MutexGuard<'static, State>, lo: u64, hi: u64) {
+    if !g.reading.iter().any(|&(a, b)| a < hi && lo < b) {
+        return;
+    }
+    let t0 = std::time::Instant::now();
+    while g.reading.iter().any(|&(a, b)| a < hi && lo < b) {
+        READ_DONE.wait(g);
+    }
+    UNLOCKED_STATS[3].fetch_add(1, Ordering::Relaxed);
+    UNLOCKED_STATS[4].fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+}
 /// What `source` needs of the ranges whose newest data a mirror window
 /// holds (lazy and protected): start -> its end, the window buffer and the
 /// start's offset there, its hot blocks. Kept beside `STATE` and changed
@@ -324,6 +354,30 @@ fn overlapping(g: &State, lo: u64, hi: u64) -> Vec<u64> {
     g.entries.range(..hi).rev().take_while(|(_, e)| e.end > lo).map(|(k, _)| *k).collect()
 }
 
+/// A CPU access to entry `lo` while it was protected: a strike, its quiet
+/// write-backs counted anew. A range under `tune lazy_small_kib` is eager
+/// for good from its first: the title reads small GPU-written ranges in a
+/// ring of 1 MiB slots once a cycle (0x1088X05000 +56 KiB, X14000 +76 KiB,
+/// X28000 +80 KiB, X3d000 +72 KiB at Kuromori and Malus, run
+/// 20261029-044231) -- each went lazy between its reads and was read back
+/// up to `MAX_STRIKES` times, 3-6 ms each on the title's main thread and
+/// job workers (13-18 readbacks a second).
+fn strike(e: &mut Entry, lo: u64, starts: &mut Option<std::collections::HashSet<u64>>) {
+    e.strikes += 1;
+    e.quiet = 0;
+    let small = crate::tune::get(crate::tune::LAZY_SMALL_KIB);
+    if small > 0 && e.end - lo < (small as u64) << 10 {
+        e.strikes = e.strikes.max(MAX_STRIKES);
+        // (Its start remembered: the ring's slots are unmapped or replaced
+        // between cycles, ~14 readbacks a second at Kuromori without it.)
+        let set = starts.get_or_insert_with(Default::default);
+        if set.len() >= 1 << 14 {
+            set.clear();
+        }
+        set.insert(lo);
+    }
+}
+
 /// Untouched write-backs after which a range of `bytes` with `strikes`
 /// touches goes lazy: `LAZY_AFTER`, doubled per strike; with `tune
 /// lazy_big_kib` (off) ranges that large never touched, after one (the
@@ -344,9 +398,13 @@ fn lazy_after(bytes: u64, strikes: u32) -> u32 {
 /// blocks, which are still to be copied out. None: copy it out.
 pub fn skip_writeback(lo: u64, hi: u64, buf: vk::Buffer, off: u64) -> Option<(u64, smallvec::SmallVec<[(u64, u64); HOT_MAX]>)> {
     let mut guard = STATE.lock();
-    let State { entries, skips, stats } = &mut *guard;
+    let State { entries, skips, stats, reading, .. } = &mut *guard;
     let e = entries.get_mut(&lo)?;
     if e.end != hi || !e.protected || e.strikes >= MAX_STRIKES || e.quiet < lazy_after(hi - lo, e.strikes) {
+        return None;
+    }
+    // (Being read back: this batch's data goes out eagerly, after it.)
+    if reading.iter().any(|&(a, b)| a < hi && lo < b) {
         return None;
     }
     *skips += 1;
@@ -378,23 +436,24 @@ struct Readback {
 unsafe impl Send for Readback {}
 
 static READBACK: parking_lot::Mutex<Option<Readback>> = parking_lot::Mutex::new(None);
+/// The readbacks that let the state go during the GPU copy (`tune
+/// lazy_unlocked`): their own, so a readback holding the state never waits
+/// for one that waits for the state.
+static READBACK_UNLOCKED: parking_lot::Mutex<Option<Readback>> = parking_lot::Mutex::new(None);
 
-/// Copies [off, off+size) of `buf` into guest memory at `dst`, after all work
-/// submitted so far: the parts of it in `runs` (guest ranges); `unprotect`
-/// makes the pages accessible right before the copy (`guarded`: they were
-/// inaccessible until then).
-fn read_back(buf: vk::Buffer, off: u64, size: u64, dst: u64, guarded: bool, runs: &[(u64, u64)], unprotect: impl FnOnce()) -> Result<(), String> {
+/// Copies [off, off+size) of `buf` into `rb`'s staging buffer after all work
+/// submitted so far; returns the staging's mapping.
+fn stage(rb: &mut Option<Readback>, buf: vk::Buffer, off: u64, size: u64) -> Result<*mut u8, String> {
     let c = super::vk::ctx();
-    let mut g = READBACK.lock();
-    if g.is_none() {
+    if rb.is_none() {
         unsafe {
             let pool = c.device.create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(c.queue_family).flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER), None).map_err(|e| e.to_string())?;
             let cmd = c.device.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(pool).command_buffer_count(1)).map_err(|e| e.to_string())?[0];
             let fence = c.device.create_fence(&vk::FenceCreateInfo::default(), None).map_err(|e| e.to_string())?;
-            *g = Some(Readback { pool, cmd, fence, staging: None });
+            *rb = Some(Readback { pool, cmd, fence, staging: None });
         }
     }
-    let rb = g.as_mut().unwrap();
+    let rb = rb.as_mut().unwrap();
     let _ = rb.pool;
     if rb.staging.as_ref().is_none_or(|s| s.3 < size) {
         if let Some((b, m, _, _)) = rb.staging.take() {
@@ -418,6 +477,13 @@ fn read_back(buf: vk::Buffer, off: u64, size: u64, dst: u64, guarded: bool, runs
     }
     c.submit(rb.cmd, &[], &[], rb.fence)?;
     unsafe { c.device.wait_for_fences(&[rb.fence], true, 10_000_000_000) }.map_err(|e| format!("lazy write-back readback: {e}"))?;
+    Ok(sp)
+}
+
+/// Copies the staged data at `sp` (guest `dst` onwards) into the guest
+/// ranges `runs`; `unprotect` makes the pages accessible right before the
+/// copy (`guarded`: they were inaccessible until then).
+fn install(sp: *mut u8, dst: u64, size: u64, guarded: bool, runs: &[(u64, u64)], unprotect: impl FnOnce()) {
     for &(a, b) in runs {
         super::wbprobe::note_range(a, b - a, 4);
     }
@@ -444,6 +510,16 @@ fn read_back(buf: vk::Buffer, off: u64, size: u64, dst: u64, guarded: bool, runs
     } else {
         install();
     }
+}
+
+/// Copies [off, off+size) of `buf` into guest memory at `dst`, after all work
+/// submitted so far: the parts of it in `runs` (guest ranges); `unprotect`
+/// makes the pages accessible right before the copy (`guarded`: they were
+/// inaccessible until then).
+fn read_back(buf: vk::Buffer, off: u64, size: u64, dst: u64, guarded: bool, runs: &[(u64, u64)], unprotect: impl FnOnce()) -> Result<(), String> {
+    let mut g = READBACK.lock();
+    let sp = stage(&mut g, buf, off, size)?;
+    install(sp, dst, size, guarded, runs, unprotect);
     Ok(())
 }
 
@@ -456,6 +532,7 @@ fn lock_submitted(lo: u64, hi: u64) -> parking_lot::MutexGuard<'static, State> {
     let mut waited = false;
     loop {
         let mut g = STATE.lock();
+        wait_reading(&mut g, lo, hi);
         let need = overlapping(&g, lo, hi).iter().filter_map(|k| g.entries[k].lazy.map(|_| g.entries[k].skip)).max().unwrap_or(0);
         if need <= SUBMITTED.load(Ordering::SeqCst) {
             if waited {
@@ -478,7 +555,7 @@ fn lock_submitted(lo: u64, hi: u64) -> parking_lot::MutexGuard<'static, State> {
 /// Makes entry `lo` accessible, reading it back first when lazy; it is
 /// eager afterwards. `touched`: a CPU access (a strike).
 fn resolve(g: &mut State, lo: u64, touched: bool) {
-    let State { entries, stats, .. } = g;
+    let State { entries, stats, eager_starts, .. } = g;
     let Some(e) = entries.get_mut(&lo) else { return };
     let (hi, lazy) = (e.end, e.lazy.take());
     // (No longer a source from now on: before the readback.)
@@ -494,8 +571,7 @@ fn resolve(g: &mut State, lo: u64, touched: bool) {
         }
     }
     if touched {
-        e.strikes += 1;
-        e.quiet = 0;
+        strike(e, lo, eager_starts);
     }
     match lazy {
         // (The GPU's data is staged while the pages are still inaccessible,
@@ -530,6 +606,71 @@ fn resolve(g: &mut State, lo: u64, touched: bool) {
             }
         }
     }
+}
+
+/// `resolve` of a lazy entry for a fault (`tune lazy_unlocked`): the GPU
+/// copies its data into staging with the state let go, the entry marked
+/// `reading` -- lazy and protected as it was, uploads still sourcing the
+/// mirror -- then it is installed as `resolve` does. Anything that would
+/// change the entry or its pages waits for it (`wait_reading`), skips leave
+/// it eager meanwhile; the graphics CP's skip decisions at each submission,
+/// the completion thread's write-backs elsewhere and faults on other ranges
+/// no longer wait behind the GPU (a readback waits for all work submitted,
+/// 3-6 ms at ~786 MHz; its lock waits were 0.8-2.7% of the graphics thread
+/// at Gaius to Malus, run 20261029-044231). False when the entry is not lazy.
+fn resolve_unlocked(g: &mut parking_lot::MutexGuard<'static, State>, lo: u64, touched: bool) -> bool {
+    let Some((hi, Some((buf, off)))) = g.entries.get(&lo).map(|e| (e.end, e.lazy)) else { return false };
+    super::render::wb_log(if touched { "lazy read-back on CPU access" } else { "lazy read-back" }, lo, hi - lo, 0);
+    let t0 = std::time::Instant::now();
+    g.reading.push((lo, hi));
+    // (Its own staging, taken without the state: never waited for by a
+    // readback that holds the state.)
+    let (staged, rb) = parking_lot::MutexGuard::unlocked(g, || {
+        let mut rb = READBACK_UNLOCKED.lock();
+        let r = stage(&mut rb, buf, off, hi - lo);
+        (r, rb)
+    });
+    let t1 = std::time::Instant::now();
+    let State { entries, stats, reading, eager_starts, .. } = &mut **g;
+    // (Unchanged meanwhile: whatever would change it waited.)
+    if let Some(e) = entries.get_mut(&lo) {
+        e.lazy = None;
+        SOURCES.lock().remove(&lo);
+        let runs = e.cold_runs(lo);
+        let protected = std::mem::replace(&mut e.protected, false);
+        if protected {
+            for &(a, b) in &runs {
+                cover(a, b, false);
+            }
+        }
+        if touched {
+            strike(e, lo, eager_starts);
+        }
+        let mut unprotect = || {
+            if protected {
+                protect_runs(stats, &runs, PAGE_READWRITE);
+            }
+        };
+        match staged {
+            Ok(sp) => install(sp, lo, hi - lo, protected, &runs, unprotect),
+            Err(err) => {
+                crate::error!("lazy write-back of {lo:#x}-{hi:#x}: {err}");
+                // (The pages accessible regardless: nothing else will.)
+                unprotect();
+            }
+        }
+        stats.readbacks += 1;
+        stats.readback_bytes += runs.iter().map(|&(a, b)| b - a).sum::<u64>();
+        stats.readback_ns += t0.elapsed().as_nanos() as u64;
+    }
+    drop(rb);
+    reading.retain(|&r| r != (lo, hi));
+    READ_DONE.notify_all();
+    UNLOCKED_STATS[0].fetch_add(1, Ordering::Relaxed);
+    UNLOCKED_STATS[1].fetch_add((t1 - t0).as_nanos() as u64, Ordering::Relaxed);
+    UNLOCKED_STATS[2].fetch_add(t1.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    slow_readback(lo, hi, t0, if touched { "the range, touched" } else { "the range" });
+    true
 }
 
 /// Readbacks over 300 us (they wait for all submitted GPU work): where and
@@ -626,9 +767,16 @@ pub fn after_write(addr: u64, size: u64, mirror: bool) {
             return;
         }
     }
-    // (Overlapping entries of other extents give way; without tracking, all.)
+    // (Overlapping entries of other extents give way; without tracking, all.
+    // With `tune lazy_small_kib` the new one keeps their strikes: the ring
+    // ranges' extents change with their contents.)
+    let inherit = crate::tune::get(crate::tune::LAZY_SMALL_KIB) > 0;
+    let mut strikes = 0;
     for k in overlapping(&g, lo, hi) {
         if !on || k != lo || g.entries[&k].end != hi {
+            if inherit {
+                strikes = strikes.max(g.entries[&k].strikes);
+            }
             resolve(&mut g, k, false);
             g.entries.remove(&k);
         }
@@ -638,8 +786,13 @@ pub fn after_write(addr: u64, size: u64, mirror: bool) {
         return;
     }
     ACTIVE.store(true, Ordering::SeqCst);
-    let State { entries, stats, .. } = &mut *g;
-    let e = entries.entry(lo).or_insert(Entry { end: hi, quiet: 0, strikes: 0, lazy: None, skip: 0, protected: false, hot: smallvec::SmallVec::new(), run: 0 });
+    let State { entries, stats, eager_starts, .. } = &mut *g;
+    // (A small range where one was accessed before: eager for good.)
+    let small = crate::tune::get(crate::tune::LAZY_SMALL_KIB);
+    if small > 0 && hi - lo < (small as u64) << 10 && eager_starts.as_ref().is_some_and(|s| s.contains(&lo)) {
+        strikes = MAX_STRIKES;
+    }
+    let e = entries.entry(lo).or_insert(Entry { end: hi, quiet: 0, strikes, lazy: None, skip: 0, protected: false, hot: smallvec::SmallVec::new(), run: 0 });
     if e.strikes >= MAX_STRIKES {
         return;
     }
@@ -665,6 +818,7 @@ pub fn release_buffer(buf: vk::Buffer) {
         return;
     }
     let mut g = STATE.lock();
+    wait_reading(&mut g, 0, u64::MAX);
     let keys: Vec<u64> = g.entries.iter().filter(|(_, e)| e.lazy.is_some_and(|(b, _)| b == buf)).map(|(k, _)| *k).collect();
     for k in keys {
         resolve(&mut g, k, false);
@@ -721,6 +875,7 @@ pub fn discard(lo: u64, hi: u64) {
         return settle(lo, hi);
     }
     let mut g = STATE.lock();
+    wait_reading(&mut g, lo, hi);
     // (A range reaching past [lo, hi) keeps data there: settled whole.)
     if overlapping(&g, lo, hi).iter().any(|k| *k < lo || g.entries[k].end > hi) {
         drop(g);
@@ -789,7 +944,7 @@ pub fn fault(addr: u64, exec: bool, who: impl FnOnce() -> String) -> bool {
                 }
                 if carving {
                     carve(&mut g, lo, addr);
-                } else {
+                } else if crate::tune::get(crate::tune::LAZY_UNLOCKED) == 0 || !resolve_unlocked(&mut g, lo, true) {
                     resolve(&mut g, lo, true);
                 }
                 return true;
@@ -900,6 +1055,10 @@ pub fn report() {
         SOURCED[4].load(Ordering::Relaxed),
         SOURCED[5].load(Ordering::Relaxed) >> 20
     );
+    let u: [u64; 5] = std::array::from_fn(|i| UNLOCKED_STATS[i].load(Ordering::Relaxed));
+    if u[0] + u[3] != 0 {
+        crate::info!("lazy write-backs read back with the state let go (`tune lazy_unlocked`): {} (GPU copy {} ms, install {} ms); waits of others for one {} ({} ms)", u[0], u[1] / 1_000_000, u[2] / 1_000_000, u[3], u[4] / 1_000_000);
+    }
 }
 
 #[cfg(test)]

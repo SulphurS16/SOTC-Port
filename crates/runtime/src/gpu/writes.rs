@@ -91,11 +91,12 @@ impl Chunk {
     }
 }
 
-/// SOTC_PERF: validation harvests that queried blocks: calls, block runs,
-/// pages queried, written pages found, calls that found none.
+/// SOTC_PERF: validation harvests that queried blocks: calls, kernel calls
+/// (runs, or runs bridged: `tune ww_bridge`), pages queried, written pages
+/// found, calls that found none.
 pub static HV_STATS: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
-/// SOTC_PERF: bulk queries at round starts (`tune ww_bulk`): rounds, runs,
-/// pages queried, written pages found.
+/// SOTC_PERF: bulk queries at round starts (`tune ww_bulk`): rounds, kernel
+/// calls, pages queried, written pages found.
 pub static BULK_STATS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 /// SOTC_PERF: block queries left out because the lazy write-back keeps the
 /// block inaccessible (`tune lazy_skip`).
@@ -128,8 +129,9 @@ impl Drop for Timed {
     }
 }
 
-/// A queue class's validations since its required epoch last changed
-/// (`WriteTracker::bulk_round`): the block ranges they asked for.
+/// A queue class's validations since the stamp they need last changed
+/// (`WriteTracker::bulk_round`): that stamp and the block ranges they asked
+/// for.
 #[derive(Default)]
 struct Round {
     required: u64,
@@ -247,9 +249,8 @@ impl WriteTracker {
         let (first, last) = (addr >> BLOCK_SHIFT, (hi - 1) >> BLOCK_SHIFT);
         let stamps = self.query_stamps();
         let gap = crate::tune::get(crate::tune::WW_BULK);
-        // (Bulk rounds go by CPU epochs only.)
-        if gap > 0 && !self.clock_mode {
-            self.bulk_round(gap as u64);
+        if gap > 0 {
+            self.bulk_round(gap as u64, stamps);
             let asked = &mut self.rounds[self.class.min(1)].asked;
             match asked.last_mut() {
                 Some(r) if first <= r.1 && r.0 <= last + 1 => {
@@ -266,40 +267,23 @@ impl WriteTracker {
         }
         self.pages.clear();
         let _t = Timed::new(1);
-        let perf = super::render::perf_on();
-        let log = crate::tune::get(crate::tune::WW_LOG) > 0;
-        for (i, &(lo, hi)) in runs.iter().enumerate() {
-            let before = self.pages.len();
-            let t0 = log.then(std::time::Instant::now);
-            let ok = mem::harvest_writes(lo << BLOCK_SHIFT, (hi - lo) << BLOCK_SHIFT, &mut self.buf, &mut self.pages);
-            if let Some(t0) = t0 {
-                let left = crate::tune::get(crate::tune::WW_LOG);
-                let _ = crate::tune::set("ww_log", &(left - 1).max(0).to_string());
-                crate::info!("ww: {}{} r{} {:#x} +{} KiB found {} in {} us (asked {:#x}+{:#x})", if self.clock_mode { "c" } else { "e" }, stamps.0, stamps.1, lo << BLOCK_SHIFT, (hi - lo) << (BLOCK_SHIFT - 10), self.pages.len() - before, t0.elapsed().as_micros(), addr, len);
-            }
-            if !ok {
-                // (Not expected inside the guest range.) The blocks not
-                // queried count as unqueried again.
-                for &(lo, hi) in &runs[i..] {
-                    for b in lo..hi {
-                        if let Some(q) = self.queried.get_mut(&(b >> (CHUNK_SHIFT - BLOCK_SHIFT))) {
-                            q[b as usize & (CHUNK_BLOCKS - 1)] = 0;
-                        }
-                    }
+        let bridge = crate::tune::get(crate::tune::WW_BRIDGE).max(0) as u64;
+        let (ok, calls, pages) = self.query_runs(&runs, bridge, (addr, len, stamps));
+        if super::render::perf_on() {
+            use std::sync::atomic::Ordering::Relaxed;
+            HV_STATS[1].fetch_add(calls, Relaxed);
+            HV_STATS[2].fetch_add(pages, Relaxed);
+            if ok {
+                HV_STATS[0].fetch_add(1, Relaxed);
+                HV_STATS[3].fetch_add(self.pages.len() as u64, Relaxed);
+                if self.pages.is_empty() {
+                    HV_STATS[4].fetch_add(1, Relaxed);
                 }
-                self.stamp_harvest();
-                return false;
             }
         }
-        if perf {
-            use std::sync::atomic::Ordering::Relaxed;
-            HV_STATS[0].fetch_add(1, Relaxed);
-            HV_STATS[1].fetch_add(runs.len() as u64, Relaxed);
-            HV_STATS[2].fetch_add(runs.iter().map(|r| (r.1 - r.0) << (BLOCK_SHIFT - PAGE_SHIFT)).sum::<u64>(), Relaxed);
-            HV_STATS[3].fetch_add(self.pages.len() as u64, Relaxed);
-            if self.pages.is_empty() {
-                HV_STATS[4].fetch_add(1, Relaxed);
-            }
+        if !ok {
+            self.stamp_harvest();
+            return false;
         }
         if cpuwatch::enabled() {
             self.arm_cold(&runs);
@@ -309,46 +293,93 @@ impl WriteTracker {
         true
     }
 
+    /// Queries the OS's records of block runs `runs` (ascending, marked
+    /// queried by `blocks_to_query`) into `self.pages`; runs closer than
+    /// `bridge` blocks share a kernel call (`tune ww_bridge`), the blocks
+    /// between them queried as well - armed or kept inaccessible ones find
+    /// nothing, others are queried again when asked. A bridged call the
+    /// kernel refuses goes as its runs; after a refusal the blocks from there
+    /// on count as unqueried again (not expected inside the guest range) and
+    /// the result is false. Also returns the kernel calls made and the pages
+    /// they covered. `ctx`: the validation's range and stamps (`tune ww_log`).
+    fn query_runs(&mut self, runs: &[(u64, u64)], bridge: u64, ctx: (u64, u64, (u64, u64))) -> (bool, u64, u64) {
+        let log = crate::tune::get(crate::tune::WW_LOG) > 0;
+        let mut calls: smallvec::SmallVec<[(u64, u64); 4]> = smallvec::SmallVec::new();
+        for &(lo, hi) in runs {
+            match calls.last_mut() {
+                Some(c) if lo >= c.1 && lo - c.1 <= bridge => c.1 = hi,
+                _ => calls.push((lo, hi)),
+            }
+        }
+        let (mut kernel_calls, mut pages) = (0u64, 0u64);
+        let mut failed = None;
+        for &(lo, hi) in &calls {
+            let parts: smallvec::SmallVec<[(u64, u64); 4]> = runs.iter().copied().filter(|r| r.0 >= lo && r.1 <= hi).collect();
+            let tries: smallvec::SmallVec<[(u64, u64); 4]> = std::iter::once((lo, hi)).chain(parts.iter().copied().filter(|_| parts.len() > 1)).collect();
+            let mut ok = false;
+            for (k, &(lo, hi)) in tries.iter().enumerate() {
+                // (After a bridged call: its runs.)
+                if k == 1 && ok {
+                    break;
+                }
+                let before = self.pages.len();
+                let t0 = log.then(std::time::Instant::now);
+                ok = mem::harvest_writes(lo << BLOCK_SHIFT, (hi - lo) << BLOCK_SHIFT, &mut self.buf, &mut self.pages);
+                kernel_calls += 1;
+                pages += (hi - lo) << (BLOCK_SHIFT - PAGE_SHIFT);
+                if let Some(t0) = t0 {
+                    let left = crate::tune::get(crate::tune::WW_LOG);
+                    let _ = crate::tune::set("ww_log", &(left - 1).max(0).to_string());
+                    let (addr, len, stamps) = ctx;
+                    crate::info!("ww: {}{} r{} {:#x} +{} KiB found {} in {} us (asked {:#x}+{:#x})", if self.clock_mode { "c" } else { "e" }, stamps.0, stamps.1, lo << BLOCK_SHIFT, (hi - lo) << (BLOCK_SHIFT - 10), self.pages.len() - before, t0.elapsed().as_micros(), addr, len);
+                }
+                if !ok && k > 0 {
+                    failed = Some(lo);
+                    break;
+                }
+            }
+            if !ok {
+                failed = failed.or(Some(lo));
+                break;
+            }
+        }
+        if let Some(from) = failed {
+            for &(lo, hi) in runs.iter().filter(|r| r.1 > from) {
+                for b in lo.max(from)..hi {
+                    if let Some(q) = self.queried.get_mut(&(b >> (CHUNK_SHIFT - BLOCK_SHIFT))) {
+                        q[b as usize & (CHUNK_BLOCKS - 1)] = 0;
+                    }
+                }
+            }
+            return (false, kernel_calls, pages);
+        }
+        (true, kernel_calls, pages)
+    }
+
     /// At the first validation of a new round of the current queue class
-    /// (its required epoch changed): queries the blocks the previous round
-    /// asked for that are due again, in runs merged across gaps of up to
-    /// `gap` blocks - a few kernel calls instead of one per validation that
-    /// finds unqueried blocks. Queried blocks count for this epoch as in
-    /// `blocks_to_query` (gaps included: they were queried as well); runs
-    /// the kernel refuses are left to the validations.
-    fn bulk_round(&mut self, gap: u64) {
+    /// (the stamp its validations need changed: `query_stamps`): queries the
+    /// blocks the previous round asked for that are due again
+    /// (`blocks_to_query`: not armed, kept inaccessible or unmapped), runs
+    /// closer than `gap` blocks in one kernel call (`query_runs`) - a few
+    /// calls instead of one or more per validation. Runs the kernel refuses
+    /// are left to the validations. (By CPU epochs, with gaps of 16 blocks
+    /// merged and queried as well, the rounds queried 3-7 times the pages;
+    /// now by the submission clock too, `tune ww_bulk`.)
+    fn bulk_round(&mut self, gap: u64, stamps: (u64, u64)) {
         let c = self.class.min(1);
-        if self.rounds[c].required == self.required {
+        if self.rounds[c].required == stamps.1 {
             return;
         }
         let _t = Timed::new(0);
-        self.rounds[c].required = self.required;
+        self.rounds[c].required = stamps.1;
         let mut asked = std::mem::take(&mut self.rounds[c].asked);
         asked.sort_unstable();
-        let watching = cpuwatch::enabled();
-        if watching {
-            self.take_disarmed();
-        }
-        let lazy = self.take_cover_events();
-        let required = self.required.max(1);
-        // (`tune ww_pretend`, measurement only: refused blocks left out too.)
-        let skip = if crate::tune::get(crate::tune::WW_PRETEND) != 0 { u64::MAX } else { 0 };
-        let mut runs: Vec<(u64, u64)> = Vec::new();
+        let mut runs: smallvec::SmallVec<[(u64, u64); 4]> = smallvec::SmallVec::new();
         let mut done = 0u64;
         for &(lo, hi) in &asked {
-            for b in lo.max(done)..hi {
-                let (ch, i) = (b >> (CHUNK_SHIFT - BLOCK_SHIFT), b as usize & (CHUNK_BLOCKS - 1));
-                if self.queried.get(&ch).is_some_and(|q| q[i] >= required) || (watching && self.watch.get(&ch).is_some_and(|w| (w.armed | (w.refused & skip)) >> i & 1 != 0)) {
-                    continue;
-                }
-                if lazy && self.lazy_ok.get(&ch).is_some_and(|m| m >> i & 1 != 0) && lazywb::covered(b) {
-                    LAZY_SKIPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    continue;
-                }
-                match runs.last_mut() {
-                    Some(r) if b - r.1 <= gap => r.1 = b + 1,
-                    _ => runs.push((b, b + 1)),
-                }
+            let lo = lo.max(done);
+            if lo < hi {
+                runs.extend(self.blocks_to_query(lo, hi - 1, stamps));
             }
             done = done.max(hi);
         }
@@ -358,54 +389,28 @@ impl WriteTracker {
             return;
         }
         self.pages.clear();
-        let epoch = self.epoch;
-        // (`tune ww_round_log`: the round's runs - start, KiB, pages found, us.)
-        let log = crate::tune::get(crate::tune::WW_ROUND_LOG) > 0;
-        let mut logged: Vec<(u64, u64, usize, u64)> = Vec::new();
-        let t_round = log.then(std::time::Instant::now);
-        runs.retain(|&(lo, hi)| {
-            let (a, n) = (lo << BLOCK_SHIFT, (hi - lo) << BLOCK_SHIFT);
-            let (before, t0) = (self.pages.len(), log.then(std::time::Instant::now));
-            if !mem::is_guest(a, n) || !mem::harvest_writes(a, n, &mut self.buf, &mut self.pages) {
-                return false;
-            }
-            if let Some(t0) = t0 {
-                logged.push((a, n >> 10, self.pages.len() - before, t0.elapsed().as_micros() as u64));
-            }
-            for b in lo..hi {
-                self.queried.entry(b >> (CHUNK_SHIFT - BLOCK_SHIFT)).or_insert([0; CHUNK_BLOCKS])[b as usize & (CHUNK_BLOCKS - 1)] = epoch;
-            }
-            true
-        });
-        if let Some(t0) = t_round {
+        let t0 = (crate::tune::get(crate::tune::WW_ROUND_LOG) > 0).then(std::time::Instant::now);
+        let (ok, calls, pages) = self.query_runs(&runs, gap, (0, 0, stamps));
+        // (`tune ww_round_log`: the next rounds.)
+        if let Some(t0) = t0 {
             let left = crate::tune::get(crate::tune::WW_ROUND_LOG);
             let _ = crate::tune::set("ww_round_log", &(left - 1).max(0).to_string());
-            let span = logged.last().map_or(0, |l| l.0 + (l.1 << 10)) - logged.first().map_or(0, |l| l.0);
-            let list: Vec<String> = logged.iter().map(|l| format!("{:#x}+{}:{}:{}", l.0, l.1, l.2, l.3)).collect();
-            crate::info!(
-                "ww round: e{} r{} class {c}: {} runs, {} KiB, span {} MiB, {} found writes ({} pages), {} us: {}",
-                self.epoch,
-                self.required,
-                logged.len(),
-                logged.iter().map(|l| l.1).sum::<u64>(),
-                span >> 20,
-                logged.iter().filter(|l| l.2 > 0).count(),
-                self.pages.len(),
-                t0.elapsed().as_micros(),
-                list.join(" ")
-            );
+            let span = runs.last().map_or(0, |r| r.1) - runs.first().map_or(0, |r| r.0);
+            crate::info!("ww round: s{} r{} class {c}: {} runs over {} blocks, {} kernel calls, {} pages, {} found written, {} us{}", stamps.0, stamps.1, runs.len(), span, calls, pages, self.pages.len(), t0.elapsed().as_micros(), if ok { "" } else { "; refused" });
         }
         if super::render::perf_on() {
             use std::sync::atomic::Ordering::Relaxed;
             BULK_STATS[0].fetch_add(1, Relaxed);
-            BULK_STATS[1].fetch_add(runs.len() as u64, Relaxed);
-            BULK_STATS[2].fetch_add(runs.iter().map(|r| (r.1 - r.0) << (BLOCK_SHIFT - PAGE_SHIFT)).sum::<u64>(), Relaxed);
+            BULK_STATS[1].fetch_add(calls, Relaxed);
+            BULK_STATS[2].fetch_add(pages, Relaxed);
             BULK_STATS[3].fetch_add(self.pages.len() as u64, Relaxed);
         }
-        if watching {
-            self.arm_cold(&runs);
+        if ok {
+            if cpuwatch::enabled() {
+                self.arm_cold(&runs);
+            }
+            self.note_covered(&runs);
         }
-        self.note_covered(&runs);
         self.stamp_harvest();
     }
 

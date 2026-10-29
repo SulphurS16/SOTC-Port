@@ -416,7 +416,12 @@ pub const WW_LOG: usize = 64;
 /// (A/B in one run, 20261024-173143). Again with cold blocks inside lazily
 /// tracked ranges armed (`arm_tracked`; run 20261026-135053, the Shrine at
 /// ~2.88 GHz, 4 rounds of 45 s): 0 vs 16, frame median 91.3 vs 94.7 ms,
-/// pages 71.5K vs 540.8K and query time 4.25 vs 8.93 ms a flip.
+/// pages 71.5K vs 540.8K and query time 4.25 vs 8.93 ms a flip. Since
+/// 2026-10-29 a round goes by the stamp its validations need (the submission
+/// clock with `ww_clock`; before, by CPU epochs only, so off by default), it
+/// queries only blocks `blocks_to_query` would (not armed, kept inaccessible
+/// or unmapped: those were merged into its runs before), and the gap bridges
+/// runs into one kernel call without marking what lies between as queried.
 pub const WW_BULK: usize = 65;
 
 /// Microseconds the copy thread (`gpu::copier`) keeps polling for the next
@@ -947,8 +952,8 @@ pub const CS_DEFER_US: usize = 147;
 pub const PM4_CAPTURE: usize = 148;
 
 /// Diagnostics: logs the next this many bulk write-watch rounds (`ww round:`
-/// lines: each run's start, KiB, pages found and microseconds), then 0 again
-/// (`SOTC_WW_ROUND_LOG`, 0).
+/// lines: runs, the blocks they span, kernel calls, pages queried and found
+/// written, microseconds), then 0 again (`SOTC_WW_ROUND_LOG`, 0).
 pub const WW_ROUND_LOG: usize = 149;
 
 /// Linear images up to this many KiB that shaders store to are written back
@@ -1464,8 +1469,41 @@ pub const ARM_STRIKE_MAX: usize = 224;
 /// 730-1,705 - what the dry runs read changes before the CP gets there
 /// (not the CP's own writes: those are in the overlay).
 pub const PREP_LEAD: usize = 225;
+/// A validation's write-watch runs closer than this many 64 KiB blocks share
+/// one kernel call (`SOTC_WW_BRIDGE`, 4; `writes::query_runs`): the blocks
+/// between them are queried too, ~0.05 us a page at ~786 MHz, against ~8 us
+/// a call and a TLB flush on every core for each call that finds a written
+/// page (26-47 us; Gaius's harvests made ~1.45 calls each, their runs split
+/// by blocks armed or kept inaccessible by the lazy write-back). 0 vs 4, 4
+/// rounds of 45 s each (run 20261029-071201, ~786 MHz, counters on): the
+/// Shrine -0.3, -4.7, -5.6, -5.8% frame median (the graphics thread's CPU a
+/// flip -0.7 to -5.8%, every per-command cost lower - more than the queries'
+/// own time, 40 -> 39 ms a second, explains), Gaius -1.4, +1.3, -1.5, +1.0%
+/// (kernel calls -16%, pages +8%).
+pub const WW_BRIDGE: usize = 226;
+/// A lazy write-back's readback for a fault lets the write-back state go
+/// while the GPU copies (`SOTC_LAZY_UNLOCKED`, 0; `lazywb::resolve_unlocked`):
+/// the readback waits for all work submitted (3-6 ms at ~786 MHz, 25-85 ms a
+/// second at Gaius to Malus), and the graphics CP's skip decisions at each
+/// submission waited behind it (0.8-2.7% of its time, run 20261029-044231).
+/// 1 vs 0 (run 20261029-082241, the host at 2.1-3.0 GHz, 4 rounds of 45 s):
+/// Kuromori -0.7, -0.5, +4.7, +1.6% frame median (its phases at lower clocks),
+/// Malus +1.7, +2.7, +2.0, -1.8% -- others waited for a readback in flight 45
+/// times in all; at ~2.3 GHz a readback took ~0.65 ms of GPU copy and ~0.9 ms
+/// of install (the guest threads held), ~60 a second at Kuromori.
+pub const LAZY_UNLOCKED: usize = 227;
+/// Lazy write-back ranges smaller than this many KiB stay eager for good
+/// from the first CPU access, a range replacing overlapping ones of other
+/// extents keeps their strikes, and a small range starting where one was
+/// accessed before is eager for good from the start (`SOTC_LAZY_SMALL_KIB`,
+/// 256; 0: four accesses each, a new extent from none; `lazywb::strike`).
+/// The title reads small GPU-written ranges in a ring of 1 MiB slots: at
+/// Kuromori (~788 MHz, run 20261029-085334, 0 then 256 for 3 minutes each,
+/// without the remembered starts) readbacks 17.2 -> 13.6 a second, 6.4 -> 1.4
+/// MiB, 54 -> 37 ms; frame median 153.9 -> 149.4 ms, p90 180.7 -> 173.5.
+pub const LAZY_SMALL_KIB: usize = 228;
 
-const TABLE: [(&str, &str, i64); 226] = [
+const TABLE: [(&str, &str, i64); 229] = [
     ("inbatch", "SOTC_INBATCH_WAITS", 1),
     ("batch_max", "SOTC_BATCH_MAX", 128),
     ("batch_idle", "SOTC_BATCH_IDLE", 64),
@@ -1692,6 +1730,9 @@ const TABLE: [(&str, &str, i64); 226] = [
     ("fill_log_us", "SOTC_FILL_LOG_US", 1000),
     ("arm_strike_max", "SOTC_ARM_STRIKE_MAX", 6),
     ("prep_lead", "SOTC_PREP_LEAD", 0),
+    ("ww_bridge", "SOTC_WW_BRIDGE", 4),
+    ("lazy_unlocked", "SOTC_LAZY_UNLOCKED", 0),
+    ("lazy_small_kib", "SOTC_LAZY_SMALL_KIB", 256),
 ];
 const UNSET: i64 = i64::MIN;
 static VALUES: [AtomicI64; TABLE.len()] = [const { AtomicI64::new(UNSET) }; TABLE.len()];
