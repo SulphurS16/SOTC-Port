@@ -133,7 +133,12 @@ pub const ELIDE_UTILITY: usize = 23;
 /// battle +6.5% (4 KiB +3.1%), Second Flight +2.5% (32 KiB +1.7%), First
 /// Antenna +1.4% (8 KiB +2.5%, sd ~3). The copy each smaller one costs - an
 /// upload with forwards, a GPU copy and a write-back the next write-watch
-/// round finds written again - ~1.6 us against ~1.0 in the mirror.)
+/// round finds written again - ~1.6 us against ~1.0 in the mirror.) SotC at
+/// 2.0 GHz: ~12,500 such small written bindings a second in the Shrine at ~6.2
+/// us against ~4.9 us a mirror-written one (run 20261029-101229); 4 vs 16
+/// in-run (run -134654, pairs at equal clocks only -- the host swung between
+/// ~788 MHz and ~1,988 MHz): the Shrine 92.5 vs 93.3 ms, Gaius 162.1 vs 162.1
+/// and 163.7 vs 161.0 -- 16 stays.
 pub const VCACHE_WRITE_MIN_KIB: usize = 24;
 
 /// Read-only bindings smaller than `vcache_read_min_kib` whose range has GPU
