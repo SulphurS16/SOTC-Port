@@ -288,10 +288,15 @@ fn run() {
             q.pop_front().unwrap()
         };
         // (Not handed over early: as before, once the graphics CP has begun
-        // it - and started its graphics epoch.)
+        // it - and started its graphics epoch -, or with `tune prep_lead` 1
+        // once it has begun the one before: this thread waited for the CP
+        // ~41% of its time in the Shrine while the CP found ~800 commands a
+        // second not prepared yet at its submissions' starts, run
+        // 20261029-051629.)
+        let lead = crate::tune::get(crate::tune::PREP_LEAD).clamp(0, 1) as u64;
         if !job.early {
             let mut g = BEGUN.0.lock();
-            while CUR.load(Ordering::Acquire) < job.sub {
+            while CUR.load(Ordering::Acquire) + lead < job.sub {
                 BEGUN.1.wait(&mut g);
             }
         }
@@ -314,8 +319,19 @@ fn run() {
         }
         // CP writes of the previous submission are in guest memory by now
         // (for an early job maybe not yet: what it reads of them then fails
-        // its validation).
-        shaders::dry_clear();
+        // its validation). Ahead of the CP (`tune prep_lead`), the overlay
+        // keeps the writes of the submissions the CP has not finished - the
+        // dry run of the one it executes now included: the per-frame
+        // constants its packets write (prepared results reading them failed
+        // validation when made before those packets ran, run
+        // 20261026-052247).
+        let cur = CUR.load(Ordering::Acquire);
+        if job.early || cur >= job.sub {
+            shaders::dry_clear();
+        } else {
+            shaders::dry_prune(cur);
+        }
+        shaders::dry_set_sub(job.sub);
         // Shader code is checked for changes once per graphics epoch, which
         // the CP started for this submission before handing it over.
         let epoch = super::GFX_EPOCH.load(Ordering::Acquire);

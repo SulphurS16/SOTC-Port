@@ -1454,8 +1454,18 @@ pub const FILL_LOG_US: usize = 223;
 /// blocks waiting after 5.4 strikes on average - the title's per-frame
 /// pool, written once per cycle of its ring (run 20261029-040213).
 pub const ARM_STRIKE_MAX: usize = 224;
+/// The prepare thread may run a graphics submission once the graphics CP
+/// has begun the one before it (`SOTC_PREP_LEAD`, 0: once the CP begins it):
+/// its dry run keeps the overlay of the CP writes of the submissions the CP
+/// has not finished (`prepahead::run`). Measured worse (run
+/// 20261029-053454, the Shrine, 4 rounds of 45 s at ~786 MHz: +0, +2.7,
+/// +4.0, +4.0% frame median): commands without a result fell from ~1,100
+/// to 116-375 a second, but results failing validation rose from ~60 to
+/// 730-1,705 - what the dry runs read changes before the CP gets there
+/// (not the CP's own writes: those are in the overlay).
+pub const PREP_LEAD: usize = 225;
 
-const TABLE: [(&str, &str, i64); 225] = [
+const TABLE: [(&str, &str, i64); 226] = [
     ("inbatch", "SOTC_INBATCH_WAITS", 1),
     ("batch_max", "SOTC_BATCH_MAX", 128),
     ("batch_idle", "SOTC_BATCH_IDLE", 64),
@@ -1681,6 +1691,7 @@ const TABLE: [(&str, &str, i64); 225] = [
     ("keep_declined", "SOTC_KEEP_DECLINED", 1),
     ("fill_log_us", "SOTC_FILL_LOG_US", 1000),
     ("arm_strike_max", "SOTC_ARM_STRIKE_MAX", 6),
+    ("prep_lead", "SOTC_PREP_LEAD", 0),
 ];
 const UNSET: i64 = i64::MIN;
 static VALUES: [AtomicI64; TABLE.len()] = [const { AtomicI64::new(UNSET) }; TABLE.len()];

@@ -357,6 +357,9 @@ struct Overlay {
 struct OverlayPage {
     words: [u32; 1024],
     valid: [u64; 16],
+    /// The submission whose dry run wrote the page last (`dry_set_sub`,
+    /// `dry_prune`).
+    sub: u64,
 }
 
 impl Overlay {
@@ -371,10 +374,11 @@ impl Overlay {
             let n = (1024 - idx).min(data.len() - i);
             let free = &mut self.free;
             let p = self.pages.entry(a >> 12).or_insert_with(|| {
-                let mut p = free.pop().unwrap_or_else(|| Box::new(OverlayPage { words: [0; 1024], valid: [0; 16] }));
+                let mut p = free.pop().unwrap_or_else(|| Box::new(OverlayPage { words: [0; 1024], valid: [0; 16], sub: 0 }));
                 p.valid = [0; 16];
                 p
             });
+            p.sub = DRY_SUB.get();
             p.words[idx..idx + n].copy_from_slice(&data[i..i + n]);
             for j in idx..idx + n {
                 p.valid[j >> 6] |= 1 << (j & 63);
@@ -407,6 +411,16 @@ impl Overlay {
     fn clear(&mut self) {
         let free = &mut self.free;
         free.extend(self.pages.drain().map(|(_, p)| p));
+    }
+
+    /// Forgets the pages last written by submissions before `sub`.
+    fn prune(&mut self, sub: u64) {
+        let old: smallvec::SmallVec<[u64; 16]> = self.pages.iter().filter(|(_, p)| p.sub < sub).map(|(&k, _)| k).collect();
+        for k in old {
+            if let Some(p) = self.pages.remove(&k) {
+                self.free.push(p);
+            }
+        }
     }
 }
 
@@ -555,6 +569,23 @@ pub fn dry_write(addr: u64, data: &[u32]) {
 /// Forgets the overlay (the real writes are in guest memory now).
 pub fn dry_clear() {
     DRY_OVERLAY.with(|o| o.borrow_mut().clear());
+}
+
+thread_local! {
+    /// The submission this thread's dry run is in (`dry_set_sub`).
+    static DRY_SUB: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// The dry run's writes from now on are submission `sub`'s (`dry_prune`).
+pub fn dry_set_sub(sub: u64) {
+    DRY_SUB.set(sub);
+}
+
+/// Forgets the overlay's pages last written by submissions before `sub`
+/// (the CP has executed those: their writes are in guest memory), keeping
+/// the later ones (`tune prep_lead`: a dry run ahead of the CP).
+pub fn dry_prune(sub: u64) {
+    DRY_OVERLAY.with(|o| o.borrow_mut().prune(sub));
 }
 
 /// Guest dwords at `addr` as the dry-run CP sees them (constant RAM loads).
@@ -839,15 +870,11 @@ pub struct Prepared {
     pub translated: Translated,
     pub resources: Vec<ResolvedRes>,
     pub sgpr_data: Vec<u32>,
-    /// Buffer resources written by the shader (need write-back to guest memory).
-    pub written_buffers: Arc<Vec<usize>>,
-    /// Buffer resources read by the shader (need current guest contents).
-    pub read_buffers: Arc<Vec<usize>>,
-    /// Debug: instruction pcs using each resource (frame traces).
-    pub res_pcs: Arc<Vec<Vec<u32>>>,
-    /// Per resource: images used only by image_load / image_load_mip
-    /// (integer texel coordinates, no sampler or size query).
-    pub load_only: Arc<Vec<bool>>,
+    /// The program's resource usage (`StageInfo`): one shared block per
+    /// program - four reference counts per preparation were ~0.6% of the
+    /// graphics thread in drops alone (their counts moved between the
+    /// prepare thread's and the CP's cores), run 20261029-051629.
+    pub info: Arc<StageInfo>,
     /// Guest memory read while resolving descriptors and scalar loads
     /// (record time), as [lo, hi) bounds pairs, flattened: it must not have
     /// pending GPU writes (`Renderer::guard_read_ranges`).
@@ -978,15 +1005,27 @@ fn match_utility(code: &[gcn::Inst], plan: &Plan) -> Option<Utility> {
     None
 }
 
+/// A program's resource usage, shared by its preparations
+/// (`Prepared::info`).
+#[derive(Default)]
+pub struct StageInfo {
+    /// Buffer resources written by the shader (need write-back to guest memory).
+    pub written_buffers: Vec<usize>,
+    /// Buffer resources read by the shader (need current guest contents).
+    pub read_buffers: Vec<usize>,
+    /// Debug: instruction pcs using each resource (frame traces).
+    pub res_pcs: Vec<Vec<u32>>,
+    /// Per resource: images used only by image_load / image_load_mip
+    /// (integer texel coordinates, no sampler or size query).
+    pub load_only: Vec<bool>,
+}
+
 /// Per-program analysis (independent of user-data values), cached by
 /// (code hash, address, user SGPR count).
 struct Analyzed {
     code: Arc<Vec<gcn::Inst>>,
     plan: Plan,
-    res_pcs: Arc<Vec<Vec<u32>>>,
-    load_only: Arc<Vec<bool>>,
-    written_buffers: Arc<Vec<usize>>,
-    read_buffers: Arc<Vec<usize>>,
+    info: Arc<StageInfo>,
     scatter: Option<(usize, usize)>,
     utility: Option<Utility>,
     /// Exports to pos1..3 (vertex shaders): their use depends on
@@ -1407,7 +1446,7 @@ pub fn prepare_tess(sr: &StageRegs, mut tess: TessSpec) -> Result<Prepared, Stri
                 .collect();
             // (The fetch subroutine's pointer selects code.)
             let user_refs = plan.user_refs() | fetch_sgpr.map_or(0, |s| 3u32 << s.min(30));
-            let a = Arc::new(Analyzed { code, plan, res_pcs: Arc::new(res_pcs), load_only: Arc::new(load_only), written_buffers: Arc::new(written_buffers), read_buffers: Arc::new(read_buffers), scatter, utility, extra_pos, res_block, user_refs });
+            let a = Arc::new(Analyzed { code, plan, info: Arc::new(StageInfo { written_buffers, read_buffers, res_pcs, load_only }), scatter, utility, extra_pos, res_block, user_refs });
             ANALYZED.lock().get_or_insert_with(FastMap::default).insert(akey, a.clone());
             prep_stat(PREP_ANALYSES, ta);
             a
@@ -1708,10 +1747,7 @@ pub fn prepare_tess(sr: &StageRegs, mut tess: TessSpec) -> Result<Prepared, Stri
     for v in &plan.values {
         sgpr_data.push(eval(v, &user, &mut memo).unwrap_or(0));
     }
-    let written_buffers = analyzed.written_buffers.clone();
-    let read_buffers = analyzed.read_buffers.clone();
-    let res_pcs = analyzed.res_pcs.clone();
-    let load_only = analyzed.load_only.clone();
+    let info = analyzed.info.clone();
     let scatter = analyzed.scatter;
     let utility = analyzed.utility;
     // (A pooled vector takes the reads' place in READS.)
@@ -1726,13 +1762,13 @@ pub fn prepare_tess(sr: &StageRegs, mut tess: TessSpec) -> Result<Prepared, Stri
                 if super::render::tess_ring_offset(v.base).is_some() {
                     continue;
                 }
-                let (h, d) = super::render::binding_ring_bytes(v.base, v.size(), written_buffers.contains(&i), scatter.is_some_and(|(_, d)| d == i));
+                let (h, d) = super::render::binding_ring_bytes(v.base, v.size(), info.written_buffers.contains(&i), scatter.is_some_and(|(_, d)| d == i));
                 ring_bytes.0 += h;
                 ring_bytes.1 += d;
             }
         }
     }
-    Ok(Prepared { stage: sr.stage, addr, translated, resources, sgpr_data, written_buffers, read_buffers, res_pcs, load_only, mem_reads, code_hash, scatter, sparse_writes: None, utility, tess: tess.role, ring_bytes, user_refs: analyzed.user_refs })
+    Ok(Prepared { stage: sr.stage, addr, translated, resources, sgpr_data, info, mem_reads, code_hash, scatter, sparse_writes: None, utility, tess: tess.role, ring_bytes, user_refs: analyzed.user_refs })
 }
 
 #[cfg(test)]

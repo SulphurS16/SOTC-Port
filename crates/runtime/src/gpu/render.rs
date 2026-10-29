@@ -170,7 +170,7 @@ fn skip_compiling() -> bool {
 /// those storing to buffers -- occlusion queries' draws wait too, then
 /// through `pcompile::help`).
 fn gfx_waited(vs: &Prepared, ps: Option<&Prepared>) -> bool {
-    !skip_compiling() || !vs.written_buffers.is_empty() || ps.is_some_and(|p| !p.written_buffers.is_empty())
+    !skip_compiling() || !vs.info.written_buffers.is_empty() || ps.is_some_and(|p| !p.info.written_buffers.is_empty())
 }
 
 /// The pipeline manifest's graphics pipeline (`manifest`): made from the
@@ -2068,7 +2068,7 @@ pub static DRAW_REPEATS: [std::sync::atomic::AtomicU64; 5] = [const { std::sync:
 /// The previous draw's bindings (`DRAW_REPEATS`): shader addresses, set
 /// layout, batch, context-register generation, command number, each stage's
 /// resources, written buffers and SGPR data.
-type DrawSig = (u64, u64, vk::DescriptorSetLayout, u64, u64, u64, smallvec::SmallVec<[(Vec<ResolvedRes>, std::sync::Arc<Vec<usize>>, Vec<u32>); 2]>);
+type DrawSig = (u64, u64, vk::DescriptorSetLayout, u64, u64, u64, smallvec::SmallVec<[(Vec<ResolvedRes>, std::sync::Arc<shaders::StageInfo>, Vec<u32>); 2]>);
 
 /// SOTC_PERF (`tune bind_memo`): draws that took the draw before them's
 /// bindings, memos kept, memos dropped by a write to a range they read,
@@ -3028,7 +3028,7 @@ pub(super) struct BatchCtx {
     work_seq: u64,
     /// SOTC_PERF: the previous dispatch's shader, resources, written set, batch
     /// and command number (`DISPATCH_REPEATS`).
-    last_dispatch_sig: Option<(u64, Vec<ResolvedRes>, std::sync::Arc<Vec<usize>>, u64, u64, Vec<u32>)>,
+    last_dispatch_sig: Option<(u64, Vec<ResolvedRes>, std::sync::Arc<shaders::StageInfo>, u64, u64, Vec<u32>)>,
     /// SOTC_PERF: the previous draw's bindings (`DRAW_REPEATS`).
     last_draw_sig: Option<DrawSig>,
     /// The last draw's bindings, for the next one (`tune bind_memo`).
@@ -6181,7 +6181,7 @@ impl Renderer {
         let depth = if depth_used { self.depth_target(regs)? } else { None };
         // (Kept for the next draw only while this one stores nothing but its
         // targets: buffer or storage-image stores may change its images.)
-        let only_targets = [Some(vs), ps].into_iter().flatten().all(|p| p.written_buffers.is_empty() && !p.translated.out.bindings.iter().any(|b| matches!(b.kind, BindingKind::StorageImage(_))));
+        let only_targets = [Some(vs), ps].into_iter().flatten().all(|p| p.info.written_buffers.is_empty() && !p.translated.out.bindings.iter().any(|b| matches!(b.kind, BindingKind::StorageImage(_))));
         if caching && only_targets {
             let current = colors.iter().flatten().map(|a| a.key).chain(depth.map(|d| d.key)).all(|k| img!(self).images.get(&k).is_some_and(|i| !i.guest_newer));
             let newer = if current { img!(self).newer_gen } else { 0 };
@@ -10513,7 +10513,7 @@ impl Renderer {
             for b in &p.translated.out.bindings {
                 if let BindingKind::Image(i) | BindingKind::StorageImage(i) = b.kind {
                     if let ResolvedRes::Image(t) = &p.resources[i] {
-                        if memo_first && b.kind == BindingKind::Image(i) && self.tex_memo_valid(t, p.load_only.get(i).copied().unwrap_or(false)) {
+                        if memo_first && b.kind == BindingKind::Image(i) && self.tex_memo_valid(t, p.info.load_only.get(i).copied().unwrap_or(false)) {
                             continue;
                         }
                         // Images that are GPU-produced or already validated this epoch need no upload.
@@ -10583,7 +10583,7 @@ impl Renderer {
             let (mut h, mut d) = stages.iter().fold((0, 0), |(h, d), p| (h + p.ring_bytes.0, d + p.ring_bytes.1));
             if crate::tune::get(crate::tune::RING_EST) != 0 && !self.cx.writebacks.is_empty() {
                 for p in stages {
-                    for &i in p.written_buffers.iter() {
+                    for &i in p.info.written_buffers.iter() {
                         if let Some(ResolvedRes::Buffer(v)) = p.resources.get(i) {
                             let scatter = p.scatter.is_some_and(|(_, d)| d == i);
                             let extent = guest_extent(v.base, v.size().max(4));
@@ -10883,12 +10883,12 @@ impl Renderer {
                                 } else if cpu_writeback_in_flight(v.base, range) {
                                     wait_cpu_writebacks(v.base, range);
                                 }
-                                if p.read_buffers.contains(&i) && range <= SURFACE_WRITE_MAX {
+                                if p.info.read_buffers.contains(&i) && range <= SURFACE_WRITE_MAX {
                                     self.writeback_images(v.base, range);
                                 }
                             } else {
                                 let size = full.min(64 << 20);
-                                if p.read_buffers.contains(&i) && v.size() <= SURFACE_WRITE_MAX {
+                                if p.info.read_buffers.contains(&i) && v.size() <= SURFACE_WRITE_MAX {
                                     self.writeback_images(v.base, size);
                                 }
                                 // Snapshot at record time: in-place writes of this
@@ -10919,7 +10919,7 @@ impl Renderer {
                                 // (Sampled through the memo: validated in this
                                 // epoch with nothing changed at its base since -
                                 // the checks below would find it so again.)
-                                if b.kind == BindingKind::Image(i) && self.tex_memo_valid_seen(t, p.load_only.get(i).copied().unwrap_or(false)) {
+                                if b.kind == BindingKind::Image(i) && self.tex_memo_valid_seen(t, p.info.load_only.get(i).copied().unwrap_or(false)) {
                                     continue;
                                 }
                                 // Only guest-memory reads need this batch's
@@ -10949,7 +10949,7 @@ impl Renderer {
                                     let storage = matches!(b.kind, BindingKind::StorageImage(_));
                                     if crate::tune::get(crate::tune::EARLY_TEX) == 0 {
                                         self.flush_for(1);
-                                    } else if let Err(e) = self.texture(t, storage, p.load_only.get(i).copied().unwrap_or(false)) {
+                                    } else if let Err(e) = self.texture(t, storage, p.info.load_only.get(i).copied().unwrap_or(false)) {
                                         if e.contains("ring full") {
                                             // (Validated again in a fresh batch.)
                                             self.flushes[2] += 1;
@@ -11006,7 +11006,7 @@ impl Renderer {
         // (`tune bind_memo`: a draw's bindings kept for the next draw when
         // they are all reads of guest memory the memo can watch; the SGPR
         // data entries are written anew then.)
-        let mut memo = self.cx.memo_want.is_some() && ctx().ext_host.is_none() && prepared.iter().all(|p| p.written_buffers.is_empty() && p.tess != TessRole::Ds);
+        let mut memo = self.cx.memo_want.is_some() && ctx().ext_host.is_none() && prepared.iter().all(|p| p.info.written_buffers.is_empty() && p.tess != TessRole::Ds);
         let mut refused = 0usize;
         let t_memo = if memo { unsafe { core::arch::x86_64::_rdtsc() } } else { 0 };
         let mut memo_sgprs: smallvec::SmallVec<[(usize, usize); 2]> = smallvec::SmallVec::new();
@@ -11060,7 +11060,7 @@ impl Renderer {
                     BindingKind::Buffer(i) => {
                         let ResolvedRes::Buffer(v) = &p.resources[i] else { return Err("binding/resource mismatch".into()) };
                         // (This binding is the resource's: `buffer_written` reduced.)
-                        let written = p.written_buffers.contains(&i);
+                        let written = p.info.written_buffers.contains(&i);
                         bpath = 0;
                         if memo {
                             // (What the binding reads: mirror bindings end
@@ -11334,7 +11334,7 @@ impl Renderer {
                             refused = 1;
                             memo_ranges.push((t.base, t.base + texture_span_bound(t)));
                         }
-                        let view = self.texture(t, storage, p.load_only.get(i).copied().unwrap_or(false))?;
+                        let view = self.texture(t, storage, p.info.load_only.get(i).copied().unwrap_or(false))?;
                         infos.push((
                             b.binding,
                             if storage { vk::DescriptorType::STORAGE_IMAGE } else { vk::DescriptorType::SAMPLED_IMAGE },
@@ -11656,7 +11656,7 @@ impl Renderer {
     /// taken out of the context (kept again by `memo_descriptors`).
     fn bind_memo_hit(&mut self, stages: &[&Prepared], layout: vk::DescriptorSetLayout, ctx_gen: u64) -> Option<Box<BindMemo>> {
         let m = self.cx.bind_memo.take()?;
-        if m.seq + 1 != self.cx.work_seq || m.resources.len() != stages.len() || !m.resources.iter().zip(stages).all(|(r, p)| p.written_buffers.is_empty() && *r == p.resources) {
+        if m.seq + 1 != self.cx.work_seq || m.resources.len() != stages.len() || !m.resources.iter().zip(stages).all(|(r, p)| p.info.written_buffers.is_empty() && *r == p.resources) {
             self.cx.memo_spare = Some(m);
             return None;
         }
@@ -12148,8 +12148,8 @@ impl Renderer {
         // buffer stores, occlusion counts.)
         if pslot.as_ref().is_some_and(|s| s.get().is_none())
             && skip_compiling()
-            && vs.written_buffers.is_empty()
-            && ps.as_ref().is_none_or(|p| p.written_buffers.is_empty())
+            && vs.info.written_buffers.is_empty()
+            && ps.as_ref().is_none_or(|p| p.info.written_buffers.is_empty())
             && self.cx.occl_active.is_none()
         {
             SKIPPED_DRAWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -12165,16 +12165,16 @@ impl Renderer {
         if perf && cp.queue == 0 && tess.is_none() {
             // (SOTC_PERF: draws binding what the draw before them bound.)
             use std::sync::atomic::Ordering::Relaxed;
-            let sig: DrawSig = (vs.addr, ps.as_ref().map_or(0, |p| p.addr), set_layout, self.cx.batch, cp.regs.ctx_gen, self.cx.work_seq, stages.iter().map(|p| (p.resources.clone(), p.written_buffers.clone(), p.sgpr_data.clone())).collect());
+            let sig: DrawSig = (vs.addr, ps.as_ref().map_or(0, |p| p.addr), set_layout, self.cx.batch, cp.regs.ctx_gen, self.cx.work_seq, stages.iter().map(|p| (p.resources.clone(), p.info.clone(), p.sgpr_data.clone())).collect());
             DRAW_REPEATS[0].fetch_add(1, Relaxed);
             if let Some(l) = self.cx.last_draw_sig.as_ref().filter(|l| (l.0, l.1, l.2, l.3) == (sig.0, sig.1, sig.2, sig.3) && l.6.len() == sig.6.len()) {
                 DRAW_REPEATS[1].fetch_add(1, Relaxed);
-                if l.6.iter().zip(&sig.6).all(|(a, b)| a.0 == b.0 && a.1 == b.1) {
+                if l.6.iter().zip(&sig.6).all(|(a, b)| a.0 == b.0 && a.1.written_buffers == b.1.written_buffers) {
                     DRAW_REPEATS[2].fetch_add(1, Relaxed);
                     if l.6.iter().zip(&sig.6).all(|(a, b)| a.2 == b.2) {
                         DRAW_REPEATS[3].fetch_add(1, Relaxed);
                     }
-                    if l.4 == sig.4 && l.5 + 1 == sig.5 && sig.6.iter().all(|s| s.1.is_empty()) {
+                    if l.4 == sig.4 && l.5 + 1 == sig.5 && sig.6.iter().all(|s| s.1.written_buffers.is_empty()) {
                         DRAW_REPEATS[4].fetch_add(1, Relaxed);
                     }
                 }
@@ -13380,10 +13380,10 @@ impl Renderer {
                 e[0] += 1;
                 e[1] += (k == 3) as u64;
                 e[2] += (k == 2) as u64;
-                e[3] += (k >= 2 && !cs.written_buffers.is_empty()) as u64;
+                e[3] += (k >= 2 && !cs.info.written_buffers.is_empty()) as u64;
                 e[4] += cs.resources.len() as u64;
             }
-            self.cx.last_dispatch_sig = Some((cs.addr, cs.resources.clone(), cs.written_buffers.clone(), self.cx.batch, self.cx.work_seq, cs.sgpr_data.clone()));
+            self.cx.last_dispatch_sig = Some((cs.addr, cs.resources.clone(), cs.info.clone(), self.cx.batch, self.cx.work_seq, cs.sgpr_data.clone()));
         }
         if let Some((records, dst)) = cs.scatter {
             cs.sparse_writes = self.scatter_ranges(&cs, records, dst, x as u64 * y as u64 * z as u64);
@@ -13439,7 +13439,7 @@ impl Renderer {
                 None => format!("{x}x{y}x{z}"),
             };
             let loads = &cs.sgpr_data[(gcn::translate::SGPR_DATA_USER as usize).min(cs.sgpr_data.len())..];
-            crate::info!("FRAME {} dispatch {groups} cs {:#x} res [{}] written {:?} sgpr data after user [{:x?}]", cp.name, cs.addr, res.join(", "), cs.written_buffers, &loads[..loads.len().min(48)]);
+            crate::info!("FRAME {} dispatch {groups} cs {:#x} res [{}] written {:?} sgpr data after user [{:x?}]", cp.name, cs.addr, res.join(", "), cs.info.written_buffers, &loads[..loads.len().min(48)]);
         }
         phase!(0);
         let key = cs.translated.key_hash ^ cs.addr ^ push_mode_key();
@@ -16162,7 +16162,7 @@ fn to_viewable(f: vk::Format, raw: &[u8], w: u32, h: u32) -> (Option<Vec<u8>>, S
 }
 
 fn buffer_written(p: &Prepared, i: usize) -> bool {
-    p.translated.out.bindings.iter().any(|b| b.kind == BindingKind::Buffer(i)) && p.written_buffers.contains(&i)
+    p.translated.out.bindings.iter().any(|b| b.kind == BindingKind::Buffer(i)) && p.info.written_buffers.contains(&i)
 }
 
 /// Ring space a buffer binding of `size` bytes at `base` may take when it is
@@ -16467,8 +16467,8 @@ impl std::ops::DerefMut for TimedRenderer {
 /// under the renderer lock then find the lines the title's threads wrote on
 /// other cores. (Prefetches never fault.)
 fn prefetch_reads(p: &Prepared) {
-    for &i in p.read_buffers.iter() {
-        if p.written_buffers.contains(&i) {
+    for &i in p.info.read_buffers.iter() {
+        if p.info.written_buffers.contains(&i) {
             continue;
         }
         let Some(ResolvedRes::Buffer(v)) = p.resources.get(i) else { continue };
@@ -16887,7 +16887,7 @@ fn stage_res_summary(p: &Prepared) -> Vec<String> {
     let loads: Vec<String> = if p.stage == Stage::Compute { Vec::new() } else { p.sgpr_data.iter().skip(gcn::translate::SGPR_DATA_USER as usize).take(96).map(|w| format!("{w:x}")).collect() };
     let out = std::iter::once(format!("{tag}ud [{}] reads [{}] loads [{}]", ud.join(" "), reads.join(" "), loads.join(" ")))
         .chain(p.resources.iter().enumerate().map(|(i, r)| {
-            let pcs: Vec<String> = p.res_pcs.get(i).map(|v| v.iter().map(|pc| format!("{pc:x}")).collect()).unwrap_or_default();
+            let pcs: Vec<String> = p.info.res_pcs.get(i).map(|v| v.iter().map(|pc| format!("{pc:x}")).collect()).unwrap_or_default();
             format!("{tag}{i}@{} {}", pcs.join("/"), res_summary(r))
         }))
         .collect();
