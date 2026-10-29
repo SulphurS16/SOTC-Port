@@ -1577,8 +1577,22 @@ pub const SHARED_FINE: usize = 233;
 /// pool's unbounded bindings among them); same-shader misses by resources
 /// ~1,500, by command ~200, by batch ~18 a second.
 pub const CS_MEMO: usize = 234;
+/// Render targets at the size the title samples them (`SOTC_RT_VISIBLE`, 1;
+/// render.rs `to_visible`): a color buffer whose pitch/slice describe padded
+/// dimensions (1920x1088, 2048x1152) and which the title samples or writes
+/// from compute at its visible size (the T#'s 1920x1080) is replaced once by
+/// an image of that size, and later color buffers there render into it: no
+/// shadow copy per sampling, no alias copies between the two sizes (a traced
+/// Shrine frame: 22 shadow and 15 alias copies before, 7 and 2 after -- the
+/// half-size 1024x576 targets sampled as 960x540 stay: that size pads to 544
+/// rows, a different surface). In-run at 2.0 GHz (run 20261029-143331, four
+/// rounds each): Malus frame median 83.5 / 84.0 / 82.7 / 84.1 vs 84.2 / 84.8 /
+/// 85.6 / 84.5 ms, the GPU's execution 27 vs 28-32 ms a frame; the Shrine
+/// 96.2 / 95.4 / 98.2 vs 95.7 / 97.9 / 96.5 / 100.1 (a disturbed round left
+/// out); the same images. 0: the padded targets and their copies.
+pub const RT_VISIBLE: usize = 235;
 
-const TABLE: [(&str, &str, i64); 235] = [
+const TABLE: [(&str, &str, i64); 236] = [
     ("inbatch", "SOTC_INBATCH_WAITS", 1),
     ("batch_max", "SOTC_BATCH_MAX", 128),
     ("batch_idle", "SOTC_BATCH_IDLE", 64),
@@ -1814,6 +1828,7 @@ const TABLE: [(&str, &str, i64); 235] = [
     ("lazy_retry", "SOTC_LAZY_RETRY", 0),
     ("shared_fine", "SOTC_SHARED_FINE", 0),
     ("cs_memo", "SOTC_CS_MEMO", 0),
+    ("rt_visible", "SOTC_RT_VISIBLE", 1),
 ];
 const UNSET: i64 = i64::MIN;
 static VALUES: [AtomicI64; TABLE.len()] = [const { AtomicI64::new(UNSET) }; TABLE.len()];

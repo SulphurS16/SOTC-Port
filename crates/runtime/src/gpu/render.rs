@@ -3356,6 +3356,11 @@ struct ImgState {
     /// textures there sample the stencil values.
     stencil_of: FastMap<u64, ImageKey>,
     shadows: FastMap<(ImageKey, u32, u32, vk::Format), (ImageKey, u64)>,
+    /// `tune rt_visible`: guest base -> (padded width, padded height, visible
+    /// width, visible height, format class) of a color buffer the title
+    /// samples at a smaller size than its pitch/slice describe (`to_visible`);
+    /// a visible width of 0: that size's surface differs, not replaced.
+    visible: FastMap<u64, (u32, u32, u32, u32, u32)>,
     /// VRAM accounting (see `housekeeping`): device memory of all images.
     image_bytes: u64,
     /// Evicted keys with the frame of their eviction (`Renderer::recreated`:
@@ -4207,6 +4212,7 @@ pub fn init() -> Result<(), String> {
             stencil_only: FastMap::default(),
             stencil_of: FastMap::default(),
             shadows: FastMap::default(),
+            visible: FastMap::default(),
             image_bytes: 0,
             evicted_keys: FastMap::default(),
             image_pool: FastMap::default(),
@@ -6354,7 +6360,19 @@ impl Renderer {
         };
         // Storage class: use a canonical (non-sRGB) image format and an sRGB view where needed.
         let storage_fmt = canonical(format);
-        let key = ImageKey { base, width: pitch, height, layers: layers.max(1), levels: 1, format: storage_fmt, depth: false, ty3d: false };
+        let mut key = ImageKey { base, width: pitch, height, layers: layers.max(1), levels: 1, format: storage_fmt, depth: false, ty3d: false };
+        // (`tune rt_visible`: the size the title samples this surface at,
+        // when known -- `to_visible`.)
+        let visible = key.layers == 1
+            && crate::tune::get(crate::tune::RT_VISIBLE) != 0
+            && match img!(self).visible.get(&base) {
+                Some(&(pw, ph, vw, vh, class)) if (pw, ph) == (pitch, height) && vw != 0 && class == format_class(storage_fmt) => {
+                    key.width = vw;
+                    key.height = vh;
+                    true
+                }
+                _ => false,
+            };
         let key = self.find_compatible(key).unwrap_or(key);
         self.init_image_as(key, true)?;
         if img!(self).images[&key].guest_newer {
@@ -6364,6 +6382,10 @@ impl Renderer {
         // CB_COLOR*_ATTRIB.TILE_MODE_INDEX: guest surface layout for write-back.
         let img = img!(self).images.get_mut(&key).unwrap();
         img.tile_index = Some((regs.ctx(r + 5) & 0x1F) as u8);
+        if visible {
+            // (Its guest surface: the color buffer's pitch.)
+            img.pitch = img.pitch.max(pitch);
+        }
         // CB_COLOR*_INFO.FAST_CLEAR: CMASK (4 bits per 8x8 tile) tracks fast clears.
         let cmask = (regs.ctx(r + 7) as u64) << 8;
         let meta = (info & (1 << 13) != 0 && cmask != 0).then(|| (cmask, (pitch.div_ceil(8) as u64 * height.div_ceil(8) as u64).div_ceil(2)));
@@ -6607,6 +6629,111 @@ impl Renderer {
             );
         }
         Ok(())
+    }
+
+    /// `tune rt_visible`: replaces render target `p`, whose color buffer has
+    /// padded dimensions (pitch/slice: 1920x1088, 1024x576, 2048x1152), by
+    /// an image of the size the title samples or writes it at (`w` x `h`,
+    /// its T#: 1920x1080, 960x540) and records that size for the color
+    /// buffers there (`ImgState::visible`, `color_target`). The image is one
+    /// at the address already (a texture, a storage image compute shaders
+    /// write) or a new one, brought up to date from the target. Sampling it
+    /// then binds it: no shadow copy per sampling (`shadow_view`), no alias
+    /// copies between the two sizes (`sync_alias`). Only single-layer
+    /// targets whose visible size pads to the same guest surface (write-
+    /// backs, fills and reloads see the same memory). The visible-size image.
+    fn to_visible(&mut self, p: ImageKey, w: u32, h: u32) -> Result<Option<ImageKey>, String> {
+        let class = format_class(p.format);
+        if self.cx.draw_targets.contains(&p) || is_shadow(&p) || img!(self).visible.get(&p.base).is_some_and(|v| (v.0, v.1, v.2, v.4) == (p.width, p.height, 0, class)) {
+            return Ok(None);
+        }
+        let vkey = ImageKey { width: w, height: h, ..p };
+        let same = {
+            let Some(pi) = img!(self).images.get(&p) else { return Ok(None) };
+            let a = Self::image_guest_layout(&p, pi).map(|g| g.3);
+            a.is_some() && a == Self::guest_layout_of(&vkey, pi.tile_index, pi.pitch.max(p.width)).map(|g| g.3)
+        };
+        if !same {
+            VISIBLE_STATS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            img!(self).visible.insert(p.base, (p.width, p.height, 0, 0, class));
+            return Ok(None);
+        }
+        img!(self).visible.insert(p.base, (p.width, p.height, w, h, class));
+        let v = match self.find_compatible(vkey) {
+            Some(v) => {
+                VISIBLE_STATS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                v
+            }
+            None => {
+                self.init_image_as(vkey, true)?;
+                vkey
+            }
+        };
+        VISIBLE_STATS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        // (The newest contents of the surface, the target's when newer.)
+        self.sync_alias(v)?;
+        self.forget_image(p, v);
+        let n = VISIBLE_STATS[0].load(std::sync::atomic::Ordering::Relaxed);
+        if n <= 40 {
+            crate::info!("render target {:#x} {}x{} {:?} replaced by {}x{} {:?}, the size it is sampled at (`tune rt_visible`)", p.base, p.width, p.height, p.format, v.width, v.height, v.format);
+        }
+        Ok(Some(v))
+    }
+
+    /// Removes image `old`, superseded by `into` at its address with its
+    /// contents (`to_visible`): its index entries go, its guest surface
+    /// (tile mode, pitch, metadata) and a pending write-back pass to `into`,
+    /// and its Vulkan objects are retired once the batches that may use them
+    /// have completed.
+    fn forget_image(&mut self, old: ImageKey, into: ImageKey) {
+        let Some(o) = img!(self).images.remove(&old) else { return };
+        img!(self).newer_gen += 1;
+        bump_base!(img!(self), old.base);
+        bump_base!(img!(self), into.base);
+        if o.guest_stale && img!(self).images.get(&into).is_some_and(|i| !i.guest_stale) {
+            self.mark_stale(into);
+            let n = img!(self).images.get_mut(&into).unwrap();
+            n.guest_stale = true;
+            n.last_write_frame = n.last_write_frame.max(o.last_write_frame);
+        }
+        let n = img!(self).images.get_mut(&into).unwrap();
+        n.tile_index = n.tile_index.or(o.tile_index);
+        n.pitch = n.pitch.max(o.pitch.max(old.width));
+        if n.meta.is_none() && o.meta.is_some() {
+            n.meta = o.meta;
+            n.meta_dirty = o.meta_dirty;
+            n.meta_fill = o.meta_fill;
+        }
+        let list = n.meta.is_some() && !n.meta_listed;
+        n.meta_listed |= list;
+        let m = mem!(self);
+        m.meta_images.retain(|k| *k != old);
+        if list {
+            m.meta_images.push(into);
+        }
+        for ks in m.stale.values_mut() {
+            ks.retain(|k| *k != old);
+        }
+        m.meta_gen += 1;
+        // (`stale_ivals` rebuilt with the next aging.)
+        m.stale_aged = u64::MAX;
+        if let Some(v) = img!(self).by_base.get_mut(&old.base) {
+            v.retain(|x| *x != old);
+        }
+        if let Some(v) = mem!(self).img_bases.get_mut(&old.base) {
+            v.retain(|x| x.0 != old);
+        }
+        if let Some(v) = mem!(self).img_bases_large.get_mut(&old.base) {
+            v.retain(|x| x.0 != old);
+        }
+        img!(self).write_gen.remove(&old);
+        img!(self).stencil_only.remove(&old);
+        img!(self).shadows.retain(|sk, (dk, _)| sk.0 != old && *dk != old);
+        img!(self).image_bytes -= o.bytes;
+        self.cx.readback.retain(|k| *k != old);
+        // (Used by the batch being recorded: freed once it completes, and the
+        // other renderer's.)
+        self.retire_shared(self.open_seq, Retired::Image(o.image, o.memory, o.views.values().copied().collect()));
     }
 
     /// The guest range a stale image may cover (`stale_ivals`).
@@ -8035,9 +8162,48 @@ impl Renderer {
                 p.0.fetch_add(unsafe { core::arch::x86_64::_rdtsc() }.wrapping_sub(tw), std::sync::atomic::Ordering::Relaxed);
                 p.1.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
+            // (`tune rt_visible`: a render target here with padded dimensions,
+            // sampled or written at this smaller size, becomes an image of
+            // this size -- `to_visible`.)
+            let vis = crate::tune::get(crate::tune::RT_VISIBLE) != 0;
+            if vis && depth_layers == 1 && levels == 1 && !ty3d && view_type == vk::ImageViewType::TYPE_2D {
+                let im = img!(self);
+                let p = im.by_base.get(&t.base).and_then(|ks| {
+                    ks.iter()
+                        .copied()
+                        .filter(|k| {
+                            k.layers == 1
+                                && k.levels <= 1
+                                && !k.depth
+                                && !k.ty3d
+                                && (k.width, k.height) != (t.width, t.height)
+                                && k.width >= t.width
+                                && k.height >= t.height
+                                && same_surface(k.width, k.height, t.width, t.height)
+                                && format_class(k.format) == format_class(store_fmt)
+                                && im.images[k].gpu_written
+                                && im.images[k].tile_index.is_some()
+                        })
+                        .max_by_key(|k| im.images[k].last_write)
+                });
+                if let Some(p) = p {
+                    if let Some(v) = self.to_visible(p, t.width, t.height)? {
+                        if trace_frame() {
+                            crate::info!("FRAME texture {:#x} {}x{} {:?}: render target {}x{} {:?} replaced by {}x{} {:?}", t.base, t.width, t.height, vfmt, p.width, p.height, p.format, v.width, v.height, v.format);
+                        }
+                    }
+                }
+            }
             // GPU-written image with the same size at this address?
             if let Some(k) = self.find_compatible(key) {
                 if img!(self).images[&k].gpu_written || storage {
+                    // (A replaced target the draw renders into: sampled from a
+                    // copy, as its padded predecessor's shadow was.)
+                    if vis && !storage && self.cx.draw_targets.contains(&k) && img!(self).visible.get(&k.base).is_some_and(|v| (v.2, v.3) == (k.width, k.height)) {
+                        VISIBLE_STATS[4].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        self.tex_path = 6;
+                        return self.shadow_view(k, t, vfmt, store_fmt, view_type, load_only);
+                    }
                     let k = self.grow_levels(k, view_level, levels)?;
                     self.sync_alias(k)?;
                     if storage {
@@ -8078,12 +8244,20 @@ impl Renderer {
             // A render target at this address with padded dimensions: copy into a
             // shadow image (from the most recently rendered one if several exist).
             let im = img!(self);
+            // (`tune rt_visible`: a replaced target sampled through a larger
+            // T#, its padded size: the image's part.)
+            let replaced = |k: &ImageKey| vis && k.layers == 1 && im.visible.get(&t.base).is_some_and(|v| (v.2, v.3) == (k.width, k.height));
             if let Some(src) = im.by_base.get(&t.base).and_then(|ks| {
                 ks.iter()
                     .copied()
-                    .filter(|k| im.images[k].gpu_written && k.width >= t.width && k.height >= t.height && same_surface(k.width, k.height, t.width, t.height) && format_class(k.format) == format_class(store_fmt) && !k.depth)
+                    .filter(|k| im.images[k].gpu_written && ((k.width >= t.width && k.height >= t.height) || replaced(k)) && same_surface(k.width, k.height, t.width, t.height) && format_class(k.format) == format_class(store_fmt) && !k.depth)
                     .max_by_key(|k| im.images[k].last_write)
             }) {
+                if src.width < t.width || src.height < t.height {
+                    if VISIBLE_STATS[3].fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 8 {
+                        crate::info!("texture {:#x} {}x{} {:?}: larger than its replaced render target {}x{} {:?} (`tune rt_visible`): its part copied", t.base, t.width, t.height, vfmt, src.width, src.height, src.format);
+                    }
+                }
                 if trace_frame() {
                     crate::info!("FRAME texture {:#x} {}x{} {:?}: shadow of {}x{} {:?} (last write {})", t.base, t.width, t.height, vfmt, src.width, src.height, src.format, img!(self).images[&src].last_write);
                 }
@@ -9747,7 +9921,7 @@ impl Renderer {
     fn shadow_view(&mut self, src: ImageKey, t: &Tsharp, vfmt: vk::Format, store_fmt: vk::Format, view_type: vk::ImageViewType, load_only: bool) -> Result<vk::ImageView, String> {
         // Read only by integer texel coordinates (a padded target's smaller
         // T#): the target holds the same texels (`tune shadow_load_view`).
-        let one = t.total_layers() <= 1 && src.layers == 1 && view_type == vk::ImageViewType::TYPE_2D;
+        let one = t.total_layers() <= 1 && src.layers == 1 && view_type == vk::ImageViewType::TYPE_2D && src.width >= t.width && src.height >= t.height;
         if one && load_only {
             SHADOW_VIEWS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             if crate::tune::get(crate::tune::SHADOW_LOAD_VIEW) != 0 {
@@ -9798,7 +9972,7 @@ impl Renderer {
                     src_offset: vk::Offset3D::default(),
                     dst_subresource: vk::ImageSubresourceLayers { aspect_mask: vk::ImageAspectFlags::COLOR, mip_level: 0, base_array_layer: at, layer_count: n },
                     dst_offset: vk::Offset3D::default(),
-                    extent: vk::Extent3D { width: t.width, height: t.height, depth: 1 },
+                    extent: vk::Extent3D { width: t.width.min(k.width), height: t.height.min(k.height), depth: 1 },
                 };
                 unsafe {
                     REC.cmd_copy_image(self.cx.cmd, img!(self).images[&k].image, vk::ImageLayout::GENERAL, img!(self).images[&dst_key].image, vk::ImageLayout::GENERAL, &[region]);
@@ -10775,7 +10949,13 @@ impl Renderer {
     /// Guest surface of a render target: (bits per element, tile mode, padded
     /// height, total bytes), if its layout is known.
     fn image_guest_layout(key: &ImageKey, img: &Image) -> Option<(u32, tiling::TileMode, u32, u64)> {
-        let idx = img.tile_index?;
+        Self::guest_layout_of(key, img.tile_index, img.pitch)
+    }
+
+    /// `image_guest_layout` of an image with tile mode index `tile_index`
+    /// and guest pitch `pitch` (elements; the key's width when larger).
+    fn guest_layout_of(key: &ImageKey, tile_index: Option<u8>, pitch: u32) -> Option<(u32, tiling::TileMode, u32, u64)> {
+        let idx = tile_index?;
         let bpp = match key.format {
             vk::Format::D32_SFLOAT | vk::Format::D32_SFLOAT_S8_UINT => 32,
             vk::Format::D16_UNORM => 16,
@@ -10785,7 +10965,7 @@ impl Renderer {
             },
         };
         let mode = tiling::tile_mode(idx);
-        let (pitch, ph) = tiling::padded(img.pitch.max(key.width), key.height, bpp, mode);
+        let (pitch, ph) = tiling::padded(pitch.max(key.width), key.height, bpp, mode);
         Some((bpp, mode, ph, tiling::slice_bytes(pitch, ph, bpp) * key.layers as u64))
     }
 
@@ -17075,6 +17255,11 @@ pub static DEPTH_VIEWS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::
 /// Color targets sampled through a smaller T# (`shadow_view`): shadow copies
 /// made, lookups read only by texel loads, of them served by the target.
 pub static SHADOW_VIEWS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+/// `tune rt_visible` (`to_visible`): render targets replaced by images of
+/// their visible size, of them by an image there already, not replaced (the
+/// surfaces differ), lookups through a T# larger than a replaced one,
+/// copies for a draw sampling its own replaced target.
+pub static VISIBLE_STATS: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
 /// Debug: image dumps also write the raw texels (control `dumpraw 1`).
 pub static DUMP_RAW: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// Debug: shaders whose buffers traces show whole (`SOTC_TRACE_FULL`, control
