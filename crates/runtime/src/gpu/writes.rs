@@ -458,6 +458,8 @@ impl WriteTracker {
         dirty.dedup();
         let mut arm: smallvec::SmallVec<[(u64, u64); 4]> = smallvec::SmallVec::new();
         let perf = super::render::perf_on();
+        // (`tune arm_strike_max`: the strikes counted into the threshold.)
+        let strike_max = crate::tune::get(crate::tune::ARM_STRIKE_MAX).clamp(0, 6) as u8;
         let mut st = [0u64; 7];
         for &(lo, hi) in runs {
             for b in lo..hi {
@@ -472,7 +474,7 @@ impl WriteTracker {
                 w.clean[i] = w.clean[i].saturating_add(1);
                 if w.armed >> i & 1 != 0 {
                     st[4] += 1;
-                } else if w.clean[i] as u32 >= arm_after() << w.strikes[i] {
+                } else if w.clean[i] as u32 >= arm_after() << w.strikes[i].min(strike_max) {
                     match arm.last_mut() {
                         Some(r) if r.1 == b => r.1 = b + 1,
                         _ => arm.push((b, b + 1)),

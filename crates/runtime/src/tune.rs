@@ -1447,8 +1447,15 @@ pub const KEEP_DECLINED: usize = 222;
 /// microseconds (`SOTC_FILL_LOG_US`, 1000; `shader_stats`, `tune fill_log`
 /// of them).
 pub const FILL_LOG_US: usize = 223;
+/// Strikes counted into a block's arming threshold at most
+/// (`SOTC_ARM_STRIKE_MAX`, 6: `arm_after` << strikes, up to 512 clean
+/// queries): a block written while armed waits that long before it is
+/// armed again. At Gaius ~7,900 block queries a second (80%) were clean
+/// blocks waiting after 5.4 strikes on average - the title's per-frame
+/// pool, written once per cycle of its ring (run 20261029-040213).
+pub const ARM_STRIKE_MAX: usize = 224;
 
-const TABLE: [(&str, &str, i64); 224] = [
+const TABLE: [(&str, &str, i64); 225] = [
     ("inbatch", "SOTC_INBATCH_WAITS", 1),
     ("batch_max", "SOTC_BATCH_MAX", 128),
     ("batch_idle", "SOTC_BATCH_IDLE", 64),
@@ -1673,6 +1680,7 @@ const TABLE: [(&str, &str, i64); 224] = [
     ("memo_any_ctx", "SOTC_MEMO_ANY_CTX", 0),
     ("keep_declined", "SOTC_KEEP_DECLINED", 1),
     ("fill_log_us", "SOTC_FILL_LOG_US", 1000),
+    ("arm_strike_max", "SOTC_ARM_STRIKE_MAX", 6),
 ];
 const UNSET: i64 = i64::MIN;
 static VALUES: [AtomicI64; TABLE.len()] = [const { AtomicI64::new(UNSET) }; TABLE.len()];
