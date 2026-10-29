@@ -1591,8 +1591,21 @@ pub const CS_MEMO: usize = 234;
 /// 96.2 / 95.4 / 98.2 vs 95.7 / 97.9 / 96.5 / 100.1 (a disturbed round left
 /// out); the same images. 0: the padded targets and their copies.
 pub const RT_VISIBLE: usize = 235;
+/// A draw that changed only user-data registers its stages' preparation
+/// does not depend on since the draw before it -- the same shaders, the
+/// context registers preparation reads and the primitive type, no packet in
+/// between that touches memory or waits (`CommandProcessor::impure`), no
+/// memory, mapping or code change and no new pending GPU write since --
+/// takes that draw's prepared stages with those SGPR dwords replaced, instead
+/// of taking a prepared result and guarding its reads again (`SOTC_FOLLOW`,
+/// 1; render.rs `FollowStash`; 2: also prepared as before and compared, the
+/// fresh stages used; 0: off). The Shrine, 2.0 GHz (runs 20261029-194520,
+/// -195851): ~21,000 draws a second follow, 25,600 a second compared with
+/// fresh preparations without a difference; those draws 4.8-5.4 instead of
+/// 8.0-9.0 us (counters on).
+pub const FOLLOW: usize = 236;
 
-const TABLE: [(&str, &str, i64); 236] = [
+const TABLE: [(&str, &str, i64); 237] = [
     ("inbatch", "SOTC_INBATCH_WAITS", 1),
     ("batch_max", "SOTC_BATCH_MAX", 128),
     ("batch_idle", "SOTC_BATCH_IDLE", 64),
@@ -1829,6 +1842,7 @@ const TABLE: [(&str, &str, i64); 236] = [
     ("shared_fine", "SOTC_SHARED_FINE", 0),
     ("cs_memo", "SOTC_CS_MEMO", 0),
     ("rt_visible", "SOTC_RT_VISIBLE", 1),
+    ("follow", "SOTC_FOLLOW", 1),
 ];
 const UNSET: i64 = i64::MIN;
 static VALUES: [AtomicI64; TABLE.len()] = [const { AtomicI64::new(UNSET) }; TABLE.len()];

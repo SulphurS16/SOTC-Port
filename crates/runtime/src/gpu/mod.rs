@@ -753,7 +753,7 @@ fn gfx_thread() {
     let q = gfx_queue();
     let mut cp = CommandProcessor::new("gfx");
     cp.trace = crate::log::enabled(crate::log::Level::Trace);
-    let mut hooks = render::VkHooks { fallback: NullRenderer { logged: 0, gfx: true }, declined: None };
+    let mut hooks = render::VkHooks { fallback: NullRenderer { logged: 0, gfx: true }, declined: None, follow: None };
     let mut busy = std::time::Duration::ZERO;
     let mut processed: u64 = 0;
     let started = std::time::Instant::now();
@@ -1243,7 +1243,7 @@ pub fn map_compute_queue(pipe: u32, queue: u32, base: u64, size_dw: u32, read_pt
     let cq: &'static ComputeQueue = Box::leak(Box::new(ComputeQueue {
         ring: Mutex::new(ComputeRing { base, size_dw, read_ptr_addr: read_ptr, read_dw: 0, pending_to: None, pending_clock: 0, rung_to: 0, rung: 0, done: 0 }),
         cv: Condvar::new(),
-        exec: Mutex::new(QueueExec { cp, hooks: render::VkHooks { fallback: NullRenderer { logged: 0, gfx: false }, declined: None }, run: None }),
+        exec: Mutex::new(QueueExec { cp, hooks: render::VkHooks { fallback: NullRenderer { logged: 0, gfx: false }, declined: None, follow: None }, run: None }),
         ahead: csahead::Ahead::default(),
     }));
     {
@@ -1740,6 +1740,18 @@ fn perf_log(prev: &mut Option<PerfSnap>) {
                 .collect();
             let slow = (render::TEX_SLOW.0.swap(0, Ordering::Relaxed), render::TEX_SLOW.1.swap(0, Ordering::Relaxed));
             crate::info!("texture lookups by path/s: {}; over 100 us: {} ({:.1} ms)", tp.join(", "), slow.1, slow.0 as f64 / hz * 1e3);
+        }
+        // (`tune follow`: draws that took the previous draw's stages.)
+        let fs: [u64; 18] = std::array::from_fn(|i| render::FOLLOW_STATS[i].swap(0, Ordering::Relaxed));
+        if fs.iter().any(|&n| n != 0) {
+            crate::info!(
+                "draws/s following the draw before (`tune follow`): candidates {}, took its stages {}; not taken: no stages kept {}, another command between {}, CPU epoch {}, memory epoch {}, a GPU write pending {}, mappings {}, shader code {}, user data they depend on {}; checked against a fresh preparation (`follow 2`): the same {}, differing {}; not candidates: no stages kept {}, context registers {}, primitive type {}, a packet touching memory between {}, SH registers {}, user data they depend on {}",
+                fs[0], fs[1], fs[2], fs[3], fs[4], fs[5], fs[6], fs[7], fs[8], fs[9], fs[10], fs[11], fs[12], fs[13], fs[14], fs[15], fs[16], fs[17]
+            );
+        }
+        let rb: [u64; 4] = std::array::from_fn(|i| render::RECENT_BINDS[i].swap(0, Ordering::Relaxed));
+        if rb[0] != 0 {
+            crate::info!("draws/s not taking the previous draw's bindings: {}; binding what one of the 32 before bound: in this batch, same epochs {}, in this batch {}, in an earlier batch {}", rb[0], rb[1], rb[2], rb[3]);
         }
         // (Their steps: us each, count.)
         static LAST_BP: Mutex<[(u64, u64); render::BPART_COUNT]> = Mutex::new([(0, 0); render::BPART_COUNT]);

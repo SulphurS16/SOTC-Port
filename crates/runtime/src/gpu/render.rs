@@ -2148,6 +2148,105 @@ struct BindMemo {
     ranges: smallvec::SmallVec<[(u64, u64); 16]>,
 }
 
+/// A draw's prepared stages for the next draw (`tune follow`): kept when
+/// their reads were guarded and they write no buffers; taken by a draw that
+/// only changed user data they do not depend on (`VkHooks::follow_ok`), the
+/// next command on the graphics context, with nothing in `marks` changed.
+struct FollowStash {
+    vs: Prepared,
+    ps: Option<Prepared>,
+    /// The command (`BatchCtx::work_seq`) that kept it.
+    seq: u64,
+    /// `Renderer::follow_marks` when the stages were guarded.
+    marks: [u64; 5],
+}
+
+/// What `VkHooks` compares for `tune follow`: the previous draw's SH
+/// registers 0-0x7F (the stages' programs, resources and user data), context
+/// register generation, primitive type and the CP's `impure` count, and the
+/// user dwords its stages depend on.
+pub struct FollowSnap {
+    sh: [u32; 0x80],
+    ctx_gen: u64,
+    /// The context registers shader preparation reads (`follow_ctx`), for
+    /// when others changed.
+    ctx: [u32; FOLLOW_CTX],
+    prim: u32,
+    impure: u64,
+    vs_refs: u32,
+    /// The pixel stage's (None without one).
+    ps_refs: Option<u32>,
+}
+
+/// The context registers shader preparation reads, as `prepahead`'s draw
+/// key hashes them: SPI_PS_INPUT_CNTL_0-31, six single registers, the color
+/// buffers' CB_COLORn_INFO.
+const FOLLOW_CTX: usize = 32 + 6 + 8;
+
+fn follow_ctx(r: &Regs) -> [u32; FOLLOW_CTX] {
+    let mut c = [0u32; FOLLOW_CTX];
+    c[..32].copy_from_slice(&r.ctx[0x191..0x1B1]);
+    for (i, reg) in [0xA1B4u32, 0xA1B6, 0xA1C5, 0xA207, 0xA2A8, 0xA2A9].into_iter().enumerate() {
+        c[32 + i] = r.ctx(reg);
+    }
+    for m in 0..8u32 {
+        c[38 + m as usize] = r.ctx(0xA31C + m * 0xF);
+    }
+    c
+}
+
+/// SOTC_PERF: graphics draws that did not take the previous draw's bindings,
+/// and of them those binding what one of the 32 draws before them bound in
+/// this batch under the same memory epochs and image generation, in this
+/// batch otherwise, in an earlier batch (`note_recent_binds`).
+pub static RECENT_BINDS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+/// SOTC_PERF, `tune follow`: draws whose registers allowed taking the
+/// previous draw's stages (0), taken (1); not taken: no stash, the stash not
+/// the previous command's, the CPU epoch, the memory epoch, a pending GPU
+/// write, a mapping change, a shader code change since, a dword the stages
+/// depend on changed (2-9); `follow 2`: compared with a fresh preparation,
+/// the same, differing (10, 11); not candidates: no stash kept, the context
+/// registers, the primitive type, a packet touching memory in between, SH
+/// registers beside the user data, user data the stages depend on (12-17).
+pub static FOLLOW_STATS: [std::sync::atomic::AtomicU64; 18] = [const { std::sync::atomic::AtomicU64::new(0) }; 18];
+
+/// `tune follow 2`: the stash's stages for a draw (`follow`) against those
+/// prepared for it as before (`fresh`), counted and the first differences
+/// logged.
+fn follow_verify(fresh: &Prepared, fresh_ps: Option<&Prepared>, follow: &Prepared, follow_ps: Option<&Prepared>) {
+    let differ = |a: &Prepared, b: &Prepared| -> Option<&'static str> {
+        if a.addr != b.addr || a.code_hash != b.code_hash {
+            Some("program")
+        } else if a.translated.key_hash != b.translated.key_hash {
+            Some("translation")
+        } else if a.resources != b.resources {
+            Some("resources")
+        } else if a.sgpr_data != b.sgpr_data {
+            Some("SGPR data")
+        } else if a.mem_reads != b.mem_reads {
+            Some("reads")
+        } else if a.user_refs != b.user_refs || a.ring_bytes != b.ring_bytes {
+            Some("user refs or ring bytes")
+        } else {
+            None
+        }
+    };
+    let why = differ(fresh, follow).or_else(|| match (fresh_ps, follow_ps) {
+        (Some(a), Some(b)) => differ(a, b),
+        (None, None) => None,
+        _ => Some("pixel stage"),
+    });
+    FOLLOW_STATS[if why.is_some() { 11 } else { 10 }].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if let Some(why) = why {
+        static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        if N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 24 {
+            let diff: Vec<usize> = (0..fresh.sgpr_data.len().max(follow.sgpr_data.len())).filter(|&i| fresh.sgpr_data.get(i) != follow.sgpr_data.get(i)).take(8).collect();
+            crate::warn!("follow: vs {:#x} ps {:#x}: the previous draw's stages differ from a fresh preparation in their {why} (VS SGPR data dwords {diff:?}, user refs {:#x})", fresh.addr, fresh_ps.map_or(0, |p| p.addr), fresh.user_refs);
+        }
+    }
+}
+
 /// A compute dispatch's bindings for the next command, when it is the same
 /// dispatch again (`tune cs_memo`): the same shader, resources and SGPR
 /// data, in the same batch, under the same required epoch and clock, with
@@ -3083,9 +3182,18 @@ pub(super) struct BatchCtx {
     last_dispatch_sig: Option<(u64, Vec<ResolvedRes>, std::sync::Arc<shaders::StageInfo>, u64, u64, Vec<u32>)>,
     /// SOTC_PERF: the previous draw's bindings (`DRAW_REPEATS`).
     last_draw_sig: Option<DrawSig>,
+    /// SOTC_PERF: the last 32 graphics draws' bindings by hash, with the
+    /// batch and what a binding memo's key holds (`RECENT_BINDS`).
+    recent_sigs: [(u64, u64, u64, u64, u64); 32],
+    recent_at: usize,
     /// The draw being recorded took the bindings of the draw before it
     /// (`bind_memo`; SOTC_PERF: `DRAW_SPLIT`).
     memo_draw: bool,
+    /// The last draw's prepared stages for the next one (`tune follow`).
+    follow_stash: Option<FollowStash>,
+    /// Set by `VkHooks::draw` for the draw being recorded: it changed only
+    /// user data the stash's stages do not depend on (`tune follow`).
+    follow_req: bool,
     /// The last draw's bindings, for the next one (`tune bind_memo`).
     bind_memo: Option<Box<BindMemo>>,
     /// The last dispatch's bindings for a repeat (`tune cs_memo`).
@@ -3253,6 +3361,9 @@ pub struct MemModel {
     pending_exact: std::collections::VecDeque<(u64, Vec<(u64, u64)>)>,
     /// Batch with a pending GPU write too large to track by page.
     gpu_pending_all: u64,
+    /// Pending GPU writes noted so far (`note_pending_gpu_write`; `tune
+    /// follow`: none since a draw's reads were guarded).
+    pending_gen: u64,
     /// VRAM copies of read-only vertex/index data (`vcache_bind`).
     vcache: Option<VCache>,
     /// Sparse mirror windows' block memory (their binds: `BatchCtx`).
@@ -4055,7 +4166,11 @@ fn new_batch_ctx(c: &'static super::vk::Ctx, ring_bytes: u64, dring_bytes: u64, 
                 work_seq: 0,
                 last_dispatch_sig: None,
                 last_draw_sig: None,
+                recent_sigs: [(0, 0, 0, 0, 0); 32],
+                recent_at: 0,
                 memo_draw: false,
+                follow_stash: None,
+                follow_req: false,
                 bind_memo: None,
                 cs_memo: None,
                 memo_spare: None,
@@ -4178,6 +4293,7 @@ pub fn init() -> Result<(), String> {
             gpu_pending_pages: PageSeqs::default(),
             pending_exact: std::collections::VecDeque::new(),
             gpu_pending_all: 0,
+            pending_gen: 0,
             vcache: None,
             sparse_pool: None,
             trim_pending: false,
@@ -4592,6 +4708,13 @@ pub fn perf_on() -> bool {
         v => v,
     };
     e == 2 && crate::tune::get(crate::tune::PERF_HOT) != 0
+}
+
+/// SOTC_PERF is set, whatever `tune perf_hot` says: counters cheap enough
+/// for the runs whose frame times are measured (`FOLLOW_STATS`).
+pub fn perf_set() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("SOTC_PERF").is_some())
 }
 
 /// `SOTC_PERF=2`: draws whose stages (shader addresses) and resource
@@ -6785,6 +6908,7 @@ impl Renderer {
     /// Registers GPU work in the current batch that writes guest memory
     /// [base, base+len) (in-place stores, write-backs at completion).
     fn note_pending_gpu_write(&mut self, base: u64, len: u64) {
+        mem!(self).pending_gen += 1;
         self.vcache_invalidate(base, len);
         let seq = self.open_seq;
         wb_log("GPU write recorded", base, len, seq);
@@ -12432,25 +12556,55 @@ impl Renderer {
             return Ok(());
         }
         let ds = tess.as_ref().map(|t| t.ds).unwrap_or_default();
+        // (`tune follow`: the stages of the draw before with this draw's
+        // user data, when nothing they hold for has changed - not guarded
+        // again; with `follow 2` compared with a fresh preparation instead.)
+        let follow_req = std::mem::take(&mut self.cx.follow_req) && tess.is_none();
+        let follow_mode = crate::tune::get(crate::tune::FOLLOW);
+        let followed = self.follow_take(regs, follow_req);
+        let pre = if follow_req && followed.is_none() && pre.is_none() && follow_mode == 1 {
+            // (`VkHooks::draw` left the prepared result for the stash: taken now.)
+            (crate::tune::get(crate::tune::PREP_AHEAD) != 0).then(|| super::prepahead::take_draw(regs, cp.command_pos())).flatten()
+        } else {
+            pre
+        };
+        let (followed, check) = match followed {
+            Some(f) if follow_mode == 2 => (None, Some(f)),
+            f => (f, None),
+        };
+        let from_stash = followed.is_some();
         // (Prepared before the lock: not for tessellated draws, whose
         // vertex stage is the domain shader.)
-        let (mut vs, mut ps) = match pre.filter(|_| tess.is_none()) {
-            Some((v, p)) => (v?, p.transpose()?),
-            None => (shaders::prepare_tess(&StageRegs { stage: Stage::Vertex, regs }, ds)?, if ps_addr != 0 { Some(shaders::prepare(&StageRegs { stage: Stage::Fragment, regs })?) } else { None }),
+        let (mut vs, mut ps) = match (followed, pre.filter(|_| tess.is_none())) {
+            (Some(f), _) => f,
+            (None, Some((v, p))) => (v?, p.transpose()?),
+            (None, None) => (shaders::prepare_tess(&StageRegs { stage: Stage::Vertex, regs }, ds)?, if ps_addr != 0 { Some(shaders::prepare(&StageRegs { stage: Stage::Fragment, regs })?) } else { None }),
         };
+        if let Some((cv, cps)) = check {
+            follow_verify(&vs, ps.as_ref(), &cv, cps.as_ref());
+        }
         // Descriptors and scalar loads were read from guest memory just now:
         // pending GPU writes there must land first.
         self.cx.prep_shader = ps.as_ref().map(|p| p.addr).unwrap_or(vs.addr);
         self.cx.prep_vs = vs.addr;
+        let mut guarded = from_stash;
         for _ in 0..3 {
+            if from_stash {
+                break;
+            }
             let ps_reads: &[u64] = ps.as_ref().map_or(&[], |p| &p.mem_reads[..]);
             if !self.guard_read_ranges(&[&vs.mem_reads[..], ps_reads], &[vs.code_hash, ps.as_ref().map_or(0, |p| p.code_hash)]) {
+                guarded = true;
                 break;
             }
             self.begin();
             vs = shaders::prepare_tess(&StageRegs { stage: Stage::Vertex, regs }, ds)?;
             ps = if ps_addr != 0 { Some(shaders::prepare(&StageRegs { stage: Stage::Fragment, regs })?) } else { None };
         }
+        // (What the stages hold for, as of their guard: `follow_take`. Not
+        // after an indirect draw with GPU-read arguments: `VkHooks` has no
+        // record of its registers, `draw_indirect_gpu`.)
+        let keep = (guarded && tess.is_none() && follow_mode != 0 && cp.queue == 0 && self.cx.indirect_draw.is_none() && vs.info.written_buffers.is_empty() && ps.as_ref().is_none_or(|p| p.info.written_buffers.is_empty())).then(|| self.follow_marks());
         {
             let stages: smallvec::SmallVec<[&Prepared; 2]> = std::iter::once(&vs).chain(ps.as_ref()).collect();
             self.cross_precheck(&stages);
@@ -12462,6 +12616,125 @@ impl Renderer {
             self.prof[5] += tp.elapsed();
         }
         phase!(1);
+        let r = self.draw_body(cp, kind, count, index_addr, prim, tess, &vs, &ps, tl);
+        if let Some(marks) = keep {
+            self.cx.follow_stash = Some(FollowStash { vs, ps, seq: self.cx.work_seq, marks });
+        }
+        r
+    }
+
+    /// SOTC_PERF (`RECENT_BINDS`): whether a draw that did not take the
+    /// previous draw's bindings binds what one of the 32 draws before it
+    /// bound -- in this batch under the same epochs and image generation (a
+    /// memo of it would hold), in this batch otherwise, in an earlier batch.
+    fn note_recent_binds(&mut self, stages: &[&Prepared], layout: vk::DescriptorSetLayout, memo: bool) {
+        use std::hash::{Hash, Hasher};
+        let mut h = FxHasher::default();
+        layout.hash(&mut h);
+        for p in stages {
+            p.addr.hash(&mut h);
+            (p.info.written_buffers.is_empty()).hash(&mut h);
+            for r in &p.resources {
+                match r {
+                    ResolvedRes::Buffer(v) => (0u8, v).hash(&mut h),
+                    ResolvedRes::Image(t) => (1u8, t).hash(&mut h),
+                    ResolvedRes::Sampler(s) => (2u8, s).hash(&mut h),
+                }
+            }
+        }
+        let sig = h.finish() | 1;
+        let (epoch, cpu_epoch) = {
+            let m = mem!(self);
+            (m.epoch, m.cpu_epoch)
+        };
+        let img_gen = {
+            let im = img!(self);
+            im.gen_seq ^ im.newer_gen.rotate_left(32)
+        };
+        let batch = self.cx.batch;
+        if !memo {
+            use std::sync::atomic::Ordering::Relaxed;
+            RECENT_BINDS[0].fetch_add(1, Relaxed);
+            let k = self.cx.recent_sigs.iter().filter(|e| e.0 == sig).map(|e| if e.1 == batch && e.2 == epoch && e.3 == cpu_epoch && e.4 == img_gen { 1 } else if e.1 == batch { 2 } else { 3 }).min();
+            if let Some(k) = k {
+                RECENT_BINDS[k].fetch_add(1, Relaxed);
+            }
+        }
+        let at = self.cx.recent_at;
+        self.cx.recent_sigs[at] = (sig, batch, epoch, cpu_epoch, img_gen);
+        self.cx.recent_at = (at + 1) % 32;
+    }
+
+    /// The stages the next draw may take (`tune follow`): what they hold for
+    /// besides the registers `VkHooks` compares -- the memory as the CPU
+    /// and the CP left it, no GPU write noted since their reads were
+    /// guarded, the mappings and shader code.
+    fn follow_marks(&mut self) -> [u64; 5] {
+        let m = mem!(self);
+        [m.cpu_epoch, m.epoch, m.pending_gen, crate::mem::MAP_GEN.load(std::sync::atomic::Ordering::Acquire), super::GFX_EPOCH.load(std::sync::atomic::Ordering::Acquire)]
+    }
+
+    /// The stash's stages for this draw (`tune follow`), its user data in
+    /// their SGPR data: when it was kept by the graphics context's command
+    /// before this one and nothing it holds for has changed (`want`: the
+    /// registers allow it). The stash is used up either way.
+    fn follow_take(&mut self, regs: &Regs, want: bool) -> Option<(Prepared, Option<Prepared>)> {
+        let s = self.cx.follow_stash.take();
+        if !want {
+            return None;
+        }
+        let perf = perf_set();
+        let fail = |i: usize| {
+            if perf {
+                FOLLOW_STATS[i].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+        };
+        let Some(mut s) = s else {
+            fail(2);
+            return None;
+        };
+        if s.seq + 1 != self.cx.work_seq {
+            fail(3);
+            return None;
+        }
+        let now = self.follow_marks();
+        if let Some(i) = (0..5).find(|&i| s.marks[i] != now[i]) {
+            fail(4 + i);
+            return None;
+        }
+        // (The user data the registers hold now: dwords the preparation
+        // depends on otherwise must be unchanged - `VkHooks` checked them.)
+        for (p, base) in std::iter::once((&mut s.vs, 0x4Cusize)).chain(s.ps.as_mut().map(|p| (p, 0x0Cusize))) {
+            for k in 0..16 {
+                let v = regs.sh[base + k];
+                if p.sgpr_data.get(k) != Some(&v) {
+                    if p.user_refs >> k & 1 != 0 || k >= p.sgpr_data.len() {
+                        fail(9);
+                        return None;
+                    }
+                    p.sgpr_data[k] = v;
+                }
+            }
+        }
+        fail(1);
+        Some((s.vs, s.ps))
+    }
+
+    /// `draw_inner` once the draw's shader stages are prepared and their
+    /// reads guarded.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_body(&mut self, cp: &CommandProcessor, kind: &'static str, count: u32, index_addr: u64, prim: u32, tess: Option<TessDraw>, vs: &Prepared, ps: &Option<Prepared>, mut tl: u64) -> Result<(), String> {
+        let perf = perf_on();
+        macro_rules! phase {
+            ($i:expr) => {{
+                if perf {
+                    let t = unsafe { core::arch::x86_64::_rdtsc() };
+                    self.dprof[$i] += t.wrapping_sub(tl);
+                    tl = t;
+                }
+            }};
+        }
+        let regs = &cp.regs;
         self.cx.cur_shader = ps.as_ref().map(|p| p.addr).unwrap_or(vs.addr);
         let rect = prim == 0x11;
         if vs.translated.out.pos_ignored != 0 {
@@ -12478,7 +12751,7 @@ impl Renderer {
         self.apply_meta_clears(regs, &colors, depth);
         bpart(24, tt);
         if trace_frame() {
-            let res: Vec<String> = std::iter::once(&vs).chain(ps.iter()).flat_map(|p| stage_res_summary(p)).collect();
+            let res: Vec<String> = std::iter::once(vs).chain(ps.iter()).flat_map(|p| stage_res_summary(p)).collect();
             crate::info!(
                 "FRAME draw {} n={} prim {:#x} vs {:#x} ps {:#x} rt {:?} depth {:?} ds [dctl {:#x} sctl {:#x} ref {:#x}/{:#x} rc {:#x} su {:#x} bias {}/{}/{}/{} dbfmt {:#x}] blend [{:#x} mask {:#x} cc {:#x}] vp [vte {:#x} x {}/{} y {}/{} z {}/{} clip {:#x} sc {:#x}/{:#x}] res [{}]",
                 kind,
@@ -12659,6 +12932,9 @@ impl Renderer {
         // guest reads were prepared and its bindings resolved already.)
         let memo_on = tess.is_none() && crate::tune::get(crate::tune::BIND_MEMO) != 0;
         let memo = if memo_on { self.bind_memo_hit(&stages, set_layout, regs.ctx_gen) } else { None };
+        if perf && tess.is_none() && cp.queue == 0 {
+            self.note_recent_binds(&stages, set_layout, memo.is_some());
+        }
         let mut from_memo = None;
         if let Some(m) = memo {
             let sgpr_bytes: u64 = stages.iter().map(|p| p.sgpr_data.len() as u64 * 4 + 256).sum();
@@ -16810,6 +17086,65 @@ pub struct VkHooks {
     /// direct dispatch found none and prepared itself -- ~600-1,000 compute
     /// dispatches a second in the Shrine, run 20261029-020000.)
     pub declined: Option<(u64, shaders::Prepared)>,
+    /// The previous draw's registers for `tune follow` (`follow_ok`).
+    pub follow: Option<Box<FollowSnap>>,
+}
+
+impl VkHooks {
+    /// `tune follow`: this draw changed only user data the previous draw's
+    /// stages do not depend on, with nothing in between that touches memory
+    /// (the renderer checks the rest, `Renderer::follow_take`).
+    fn follow_ok(&self, cp: &CommandProcessor, prim: u32) -> bool {
+        let perf = perf_set();
+        let no = |i: usize| {
+            if perf {
+                FOLLOW_STATS[i].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            false
+        };
+        let Some(s) = self.follow.as_deref() else { return no(12) };
+        // (Other context registers may change: targets, blending, depth.)
+        if s.ctx_gen != cp.regs.ctx_gen && follow_ctx(&cp.regs) != s.ctx {
+            return no(13);
+        }
+        if s.prim != prim {
+            return no(14);
+        }
+        if s.impure != cp.impure {
+            return no(15);
+        }
+        let sh = &cp.regs.sh[..0x80];
+        if sh != &s.sh[..] {
+            for i in 0..0x80 {
+                if sh[i] == s.sh[i] {
+                    continue;
+                }
+                match (i, s.ps_refs) {
+                    (0x4C..=0x5B, _) if s.vs_refs >> (i - 0x4C) & 1 == 0 => {}
+                    (0x0C..=0x1B, None) => {}
+                    (0x0C..=0x1B, Some(r)) if r >> (i - 0x0C) & 1 == 0 => {}
+                    (0x4C..=0x5B | 0x0C..=0x1B, _) => return no(17),
+                    _ => return no(16),
+                }
+            }
+        }
+        true
+    }
+
+    /// After a graphics-queue draw: its registers for the next one's
+    /// `follow_ok`, when the renderer kept its stages.
+    fn follow_note(&mut self, cp: &CommandProcessor, prim: u32, stash: Option<(u32, Option<u32>)>) {
+        let Some((vs_refs, ps_refs)) = stash else {
+            self.follow = None;
+            return;
+        };
+        let s = self.follow.get_or_insert_with(|| Box::new(FollowSnap { sh: [0; 0x80], ctx_gen: 0, ctx: [0; FOLLOW_CTX], prim: 0, impure: 0, vs_refs: 0, ps_refs: None }));
+        s.sh.copy_from_slice(&cp.regs.sh[..0x80]);
+        if s.ctx_gen != cp.regs.ctx_gen {
+            s.ctx = follow_ctx(&cp.regs);
+        }
+        (s.ctx_gen, s.prim, s.impure, s.vs_refs, s.ps_refs) = (cp.regs.ctx_gen, prim, cp.impure, vs_refs, ps_refs);
+    }
 }
 
 /// SOTC_PERF: direct dispatches that took the stage their packet's declined
@@ -17009,10 +17344,18 @@ impl Hooks for VkHooks {
         if cp.queue == 0 {
             super::prepahead::progress(cp.de_packets);
         }
-        let ahead = (crate::tune::get(crate::tune::PREP_AHEAD) != 0 && cp.queue == 0 && prim != 9).then(|| super::prepahead::take_draw(&cp.regs, cp.command_pos())).flatten();
+        // (`tune follow`: the previous draw's stages, unless the renderer
+        // finds them out of date - it takes the prepared result then.)
+        let follow_mode = crate::tune::get(crate::tune::FOLLOW);
+        let follow = follow_mode != 0 && cp.queue == 0 && prim != 9 && self.follow_ok(cp, prim);
+        if follow && perf_set() {
+            FOLLOW_STATS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        let skip_prep = follow && follow_mode == 1;
+        let ahead = (crate::tune::get(crate::tune::PREP_AHEAD) != 0 && cp.queue == 0 && prim != 9 && !skip_prep).then(|| super::prepahead::take_draw(&cp.regs, cp.command_pos())).flatten();
         let tp = if crate::tune::get(crate::tune::PREP_AHEAD) != 0 { bpart(17, tp) } else { tp };
-        let own = ahead.is_none();
-        let pre = ahead.or_else(|| (crate::tune::get(crate::tune::PREPARE_UNLOCKED) != 0 && prim != 9).then(|| {
+        let own = ahead.is_none() && !skip_prep;
+        let pre = ahead.or_else(|| (crate::tune::get(crate::tune::PREPARE_UNLOCKED) != 0 && prim != 9 && !skip_prep).then(|| {
             let regs = &cp.regs;
             let ps_addr = ((regs.sh(0x2C08) as u64) | ((regs.sh(0x2C09) as u64) << 32)) << 8;
             let vs = shaders::prepare_tess(&StageRegs { stage: Stage::Vertex, regs }, Default::default());
@@ -17034,17 +17377,22 @@ impl Hooks for VkHooks {
         }
         r.cx.pre_draw = pre;
         r.cx.memo_draw = false;
+        r.cx.follow_req = follow;
         let dp0 = r.dprof;
         if let Err(e) = r.draw_inner(cp, kind, count, index_addr) {
             r.skipped += 1;
             r.report(format!("draw skipped: {e}"));
+        }
+        if cp.queue == 0 && follow_mode != 0 {
+            let stash = r.cx.follow_stash.as_ref().map(|s| (s.vs.user_refs, s.ps.as_ref().map(|p| p.user_refs)));
+            self.follow_note(cp, prim, stash);
         }
         r.maybe_submit();
         // (SOTC_PERF: the whole draw, taking its prepared result included, by
         // whether it took the bindings of the draw before it.)
         if t_all != 0 && cp.queue == 0 {
             let i = if r.cx.memo_draw { 0 } else { 1 };
-            DRAW_SPLIT[i].0.fetch_add(tsc().wrapping_sub(t_all), std::sync::atomic::Ordering::Relaxed);
+            DRAW_SPLIT[i].0.fetch_add(unsafe { core::arch::x86_64::_rdtsc() }.wrapping_sub(t_all), std::sync::atomic::Ordering::Relaxed);
             DRAW_SPLIT[i].1.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             for (k, a) in DRAW_SPLIT_PHASES[i].iter().enumerate() {
                 a.fetch_add(r.dprof[k].wrapping_sub(dp0[k]), std::sync::atomic::Ordering::Relaxed);
@@ -17140,6 +17488,9 @@ impl Hooks for VkHooks {
             }
         };
         if done {
+            // (`tune follow`: the next draw follows none - the renderer kept
+            // no stages for this one.)
+            self.follow = None;
             r.maybe_submit();
         }
         done

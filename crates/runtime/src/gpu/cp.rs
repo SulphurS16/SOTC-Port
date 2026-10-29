@@ -558,6 +558,11 @@ pub struct CommandProcessor {
     /// the dispatch being executed (`SYNC_*` bits; SOTC_PERF).
     pub sync_seen: u8,
     pub last_sync: u8,
+    /// Packets executed that may touch memory, wait or synchronize: all but
+    /// register writes, draws, markers, cache events and acquires (`tune
+    /// follow`: a draw that only changed user data since the previous one,
+    /// with none of these in between, takes that draw's prepared stages).
+    pub impure: u64,
 }
 
 /// Indirect draws a dry run prepared with implausible arguments (SOTC_PERF).
@@ -876,6 +881,7 @@ impl CommandProcessor {
             nonblocking: false,
             sync_seen: 0,
             last_sync: 0,
+            impure: 0,
         }
     }
 
@@ -1148,6 +1154,33 @@ impl CommandProcessor {
             }
             _ => 0,
         };
+        // (`tune follow`: register writes, draws, markers, cache events and
+        // acquires leave memory alone - not events that store a count or
+        // sample to an address -; a flip wait lets the title's CPU go on.)
+        if !matches!(
+            opcode,
+            op::SET_SH_REG
+                | op::SET_CONTEXT_REG
+                | op::SET_UCONFIG_REG
+                | op::SET_CONFIG_REG
+                | op::INDEX_TYPE
+                | op::INDEX_BASE
+                | op::INDEX_BUFFER_SIZE
+                | op::NUM_INSTANCES
+                | op::SET_BASE
+                | op::DRAW_INDEX_AUTO
+                | op::DRAW_INDEX_2
+                | op::DRAW_INDEX_OFFSET_2
+                | op::DRAW_INDIRECT
+                | op::DRAW_INDEX_INDIRECT
+                | op::ACQUIRE_MEM
+                | op::SURFACE_SYNC
+                | op::PFP_SYNC_ME
+        ) && !(opcode == op::NOP && body.first() != Some(&pm4::marker::WAIT_FLIP))
+            && !(opcode == op::EVENT_WRITE && body.len() == 1)
+        {
+            self.impure += 1;
+        }
         // (Events and cache acquires order the work before them at once; a
         // label wait once it is met, below.)
         if matches!(opcode, op::EVENT_WRITE | op::ACQUIRE_MEM | op::SURFACE_SYNC) && !self.dry {
