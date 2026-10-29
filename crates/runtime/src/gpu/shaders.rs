@@ -625,20 +625,32 @@ fn dry_seen(addr: u64, words: &mut [u32]) {
 
 /// Whether guest memory still holds what a dry preparation read.
 pub fn dry_valid(log: &DryLog) -> bool {
+    dry_check(log) == 0
+}
+
+/// `dry_valid` with the reason (SOTC_PERF: `prepahead::STATS`): 0 valid, 1
+/// a read no longer mapped, 2 a word changed.
+pub fn dry_check(log: &DryLog) -> u8 {
     // (Mappings unchanged since the preparation checked its reads: still
     // mapped; `tune dry_map_check` 1 checks every read anyway.)
     let same_maps = log.map_gen != u64::MAX && crate::mem::MAP_GEN.load(std::sync::atomic::Ordering::Acquire) == log.map_gen && crate::tune::get(crate::tune::DRY_MAP_CHECK) == 0;
     if let Some(words) = &log.words {
-        return log.reads.iter().all(|&(addr, n, off)| {
+        for &(addr, n, off) in &log.reads {
             let (n, off) = (n as usize, off as usize);
-            (same_maps || mapped(addr, addr + 4 * n as u64)) && words.get(off..off + n).is_some_and(|w| unsafe { std::slice::from_raw_parts(addr as *const u32, n) } == w)
-        });
+            if !(same_maps || mapped(addr, addr + 4 * n as u64)) {
+                return 1;
+            }
+            if !words.get(off..off + n).is_some_and(|w| unsafe { std::slice::from_raw_parts(addr as *const u32, n) } == w) {
+                return 2;
+            }
+        }
+        return 0;
     }
     let mut buf = [0u32; 64];
     for &(addr, n, h) in &log.reads {
         let end = addr + 4 * n as u64;
         if !same_maps && !mapped(addr, end) {
-            return false;
+            return 1;
         }
         // (Chunks of 64 words: a multiple of 8, as `WordHash::add` needs.)
         let mut hs = WordHash::default();
@@ -651,10 +663,10 @@ pub fn dry_valid(log: &DryLog) -> bool {
             a += 4 * k as u64;
         }
         if hs.finish() != h {
-            return false;
+            return 2;
         }
     }
-    true
+    0
 }
 
 /// Records a guest read [lo, hi) for `Prepared::mem_reads` (bounds pairs,

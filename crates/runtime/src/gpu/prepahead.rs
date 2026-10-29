@@ -213,7 +213,7 @@ static STARTED: std::sync::Once = std::sync::Once::new();
 /// their result further on (past the results scanned), none at all; results
 /// found at a command's position whose key differed (`tune prep_pos`);
 /// commands the dry run left unprepared, the graphics CP past them.
-pub static STATS: [AtomicU64; 40] = [const { AtomicU64::new(0) }; 40];
+pub static STATS: [AtomicU64; 43] = [const { AtomicU64::new(0) }; 43];
 
 thread_local! {
     /// The next direct draw's result's `draw_parts` when a direct draw
@@ -768,8 +768,11 @@ fn take_draw_as(regs: &Regs, pos: u64, masked: Option<(u32, u32)>, patch: bool) 
     let (epoch, locs) = (e.epoch, e.locs);
     let Prep::Draw((mut vs, ps)) = e.prep else { return None };
     let code = code_ok(&vs, epoch, Stage::Vertex, regs) && ps.as_ref().is_none_or(|ps| code_ok(ps, epoch, Stage::Fragment, regs));
-    if !(code && shaders::dry_valid(&e.log)) {
+    let why = if code { shaders::dry_check(&e.log) } else { 3 };
+    if why != 0 {
         STATS[2].fetch_add(1, Ordering::Relaxed);
+        // (Why: a read unmapped, a word changed, the code check.)
+        STATS[39 + why as usize].fetch_add(1, Ordering::Relaxed);
         if code {
             note_stale(&e.log, e.early);
         }
@@ -836,8 +839,10 @@ pub fn take_dispatch(regs: &Regs, pos: u64) -> Option<Result<Prepared, String>> 
     let epoch = e.epoch;
     let Prep::Dispatch(cs) = e.prep else { return None };
     let code = code_ok(&cs, epoch, Stage::Compute, regs);
-    if !(code && shaders::dry_valid(&e.log)) {
+    let why = if code { shaders::dry_check(&e.log) } else { 3 };
+    if why != 0 {
         STATS[2].fetch_add(1, Ordering::Relaxed);
+        STATS[39 + why as usize].fetch_add(1, Ordering::Relaxed);
         if code {
             note_stale(&e.log, e.early);
         }

@@ -1780,16 +1780,26 @@ impl PageSeqs {
 
 /// Disjoint, merged byte intervals [lo, hi), plus a small cache of recent
 /// insertions (intervals only grow, so an exact repeat is covered).
-#[derive(Default)]
-pub struct Ranges(std::collections::BTreeMap<u64, u64>, [(u64, u64); 16]);
+pub struct Ranges(std::collections::BTreeMap<u64, u64>, [(u64, u64); RANGES_CACHE]);
+
+/// `Ranges`' cache of recent insertions, by a hash of the start. (16 slots
+/// by `lo ^ hi` collided: a batch's mirror bindings' B-tree inserts were
+/// 2.2% of the graphics thread at Phalanx, run 20261029-044231.)
+const RANGES_CACHE: usize = 64;
+
+impl Default for Ranges {
+    fn default() -> Ranges {
+        Ranges::new()
+    }
+}
 
 impl Ranges {
     pub const fn new() -> Ranges {
-        Ranges(std::collections::BTreeMap::new(), [(0, 0); 16])
+        Ranges(std::collections::BTreeMap::new(), [(0, 0); RANGES_CACHE])
     }
     pub fn insert(&mut self, lo: u64, hi: u64) {
         let hi = hi.max(lo + 1);
-        let slot = ((lo ^ hi) >> 4) as usize & 15;
+        let slot = ((lo >> 4).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 58) as usize & (RANGES_CACHE - 1);
         if self.1[slot] == (lo, hi) {
             return;
         }
@@ -8520,7 +8530,7 @@ impl Renderer {
                     return Some((buf, off));
                 }
             }
-            if let Some(&(k, wgen, checked, buf, off, _, _)) = mem!(self).vbind.get(&(base, size)) {
+            if let Some(&(k, wgen, checked, buf, off, _, used)) = mem!(self).vbind.get(&(base, size)) {
                 let required = self.cx.required_epoch;
                 // (Stale only by a newer epoch: its blocks' CPU-write checks
                 // again, as the fill would make them; still current when they
@@ -8548,7 +8558,14 @@ impl Renderer {
                         if perf_on() {
                             VBIND_STATS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         }
-                        self.cx.batch_mirror_used.insert(base, base + size);
+                        // (Entered this batch already: as on the fast path.)
+                        let used_id = self.cx.mirror_used_id;
+                        if used != used_id {
+                            self.cx.batch_mirror_used.insert(base, base + size);
+                            if let Some(e) = mem!(self).vbind.get_mut(&(base, size)) {
+                                e.6 = used_id;
+                            }
+                        }
                         return Some((buf, off));
                     }
                 }
