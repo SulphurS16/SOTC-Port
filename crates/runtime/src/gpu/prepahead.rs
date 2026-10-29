@@ -213,7 +213,7 @@ static STARTED: std::sync::Once = std::sync::Once::new();
 /// their result further on (past the results scanned), none at all; results
 /// found at a command's position whose key differed (`tune prep_pos`);
 /// commands the dry run left unprepared, the graphics CP past them.
-pub static STATS: [AtomicU64; 43] = [const { AtomicU64::new(0) }; 43];
+pub static STATS: [AtomicU64; 44] = [const { AtomicU64::new(0) }; 44];
 
 thread_local! {
     /// The next direct draw's result's `draw_parts` when a direct draw
@@ -358,6 +358,7 @@ fn run() {
             limit: FIRST_CHUNK_WORDS,
             ops: 0,
             written: crate::gpu::render::FastMap::default(),
+            follow: None,
         };
         let t0 = std::time::Instant::now();
         cp.de_packets = 0;
@@ -903,6 +904,9 @@ struct PrepHooks {
     limit: usize,
     ops: u64,
     written: crate::gpu::render::FastMap<u64, Vec<(u64, u64, u64)>>,
+    /// The previous draw's registers (`tune follow_prep`): a draw the
+    /// graphics CP takes that draw's stages for is not prepared.
+    follow: Option<Box<crate::gpu::render::FollowSnap>>,
 }
 
 impl PrepHooks {
@@ -950,6 +954,15 @@ impl Hooks for PrepHooks {
             STATS[39].fetch_add(1, Ordering::Relaxed);
             return;
         }
+        // (`tune follow_prep`: the graphics CP takes the previous draw's
+        // stages for this one - `render::follow_regs` there too.)
+        let follow = crate::tune::get(crate::tune::FOLLOW) == 1 && crate::tune::get(crate::tune::FOLLOW_PREP) != 0;
+        if follow && crate::gpu::render::follow_regs(self.follow.as_deref(), cp, regs.uconfig[0x242]).is_ok() {
+            STATS[43].fetch_add(1, Ordering::Relaxed);
+            let refs = self.follow.as_ref().map(|s| s.refs());
+            crate::gpu::render::follow_snap(&mut self.follow, cp, regs.uconfig[0x242], refs);
+            return;
+        }
         let masked = indirect_masked();
         let key = draw_key_masked(regs, masked.unwrap_or((0, 0)));
         let locs = masked.map(|(v, i)| (v, i, regs.sh[v as usize], regs.sh[i as usize]));
@@ -967,6 +980,16 @@ impl Hooks for PrepHooks {
             _ => {}
         }
         let parts = if crate::gpu::render::perf_on() { draw_parts(regs, masked.unwrap_or((0, 0))) } else { [0; 4] };
+        if follow {
+            // (As the renderer keeps them: stages that write no buffers.)
+            let keep = |p: &Prepared| p.info.written_buffers.is_empty();
+            let refs = match (&vs, &ps) {
+                (Ok(v), None) if keep(v) => Some((v.user_refs, None)),
+                (Ok(v), Some(Ok(p))) if keep(v) && keep(p) => Some((v.user_refs, Some(p.user_refs))),
+                _ => None,
+            };
+            crate::gpu::render::follow_snap(&mut self.follow, cp, regs.uconfig[0x242], refs);
+        }
         push(Entry { sub: self.sub, epoch: self.epoch, key, parts, indirect: super::cp::indirect_draw(), locs, pos: cp.command_pos(), early: self.early, prep: Prep::Draw((vs, ps)), log });
     }
     fn dispatch(&mut self, cp: &CommandProcessor, _x: u32, _y: u32, _z: u32) {

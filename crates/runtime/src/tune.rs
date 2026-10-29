@@ -1604,8 +1604,15 @@ pub const RT_VISIBLE: usize = 235;
 /// fresh preparations without a difference; those draws 4.8-5.4 instead of
 /// 8.0-9.0 us (counters on).
 pub const FOLLOW: usize = 236;
+/// With `follow` 1, the prepare thread applies the same register rule
+/// (`render::follow_regs`) and leaves draws the graphics CP follows
+/// unprepared: their results were taken by nothing and drained past by the
+/// next take (`SOTC_FOLLOW_PREP`, 1; 0: every draw prepared). A draw the
+/// renderer then cannot follow (its stash out of date) is prepared on the
+/// graphics CP (`FOLLOW_STATS` 18).
+pub const FOLLOW_PREP: usize = 237;
 
-const TABLE: [(&str, &str, i64); 237] = [
+const TABLE: [(&str, &str, i64); 238] = [
     ("inbatch", "SOTC_INBATCH_WAITS", 1),
     ("batch_max", "SOTC_BATCH_MAX", 128),
     ("batch_idle", "SOTC_BATCH_IDLE", 64),
@@ -1843,6 +1850,7 @@ const TABLE: [(&str, &str, i64); 237] = [
     ("cs_memo", "SOTC_CS_MEMO", 0),
     ("rt_visible", "SOTC_RT_VISIBLE", 1),
     ("follow", "SOTC_FOLLOW", 1),
+    ("follow_prep", "SOTC_FOLLOW_PREP", 1),
 ];
 const UNSET: i64 = i64::MIN;
 static VALUES: [AtomicI64; TABLE.len()] = [const { AtomicI64::new(UNSET) }; TABLE.len()];

@@ -1742,11 +1742,11 @@ fn perf_log(prev: &mut Option<PerfSnap>) {
             crate::info!("texture lookups by path/s: {}; over 100 us: {} ({:.1} ms)", tp.join(", "), slow.1, slow.0 as f64 / hz * 1e3);
         }
         // (`tune follow`: draws that took the previous draw's stages.)
-        let fs: [u64; 18] = std::array::from_fn(|i| render::FOLLOW_STATS[i].swap(0, Ordering::Relaxed));
+        let fs: [u64; 19] = std::array::from_fn(|i| render::FOLLOW_STATS[i].swap(0, Ordering::Relaxed));
         if fs.iter().any(|&n| n != 0) {
             crate::info!(
-                "draws/s following the draw before (`tune follow`): candidates {}, took its stages {}; not taken: no stages kept {}, another command between {}, CPU epoch {}, memory epoch {}, a GPU write pending {}, mappings {}, shader code {}, user data they depend on {}; checked against a fresh preparation (`follow 2`): the same {}, differing {}; not candidates: no stages kept {}, context registers {}, primitive type {}, a packet touching memory between {}, SH registers {}, user data they depend on {}",
-                fs[0], fs[1], fs[2], fs[3], fs[4], fs[5], fs[6], fs[7], fs[8], fs[9], fs[10], fs[11], fs[12], fs[13], fs[14], fs[15], fs[16], fs[17]
+                "draws/s following the draw before (`tune follow`): candidates {}, took its stages {}; not taken: no stages kept {}, another command between {}, CPU epoch {}, memory epoch {}, a GPU write pending {}, mappings {}, shader code {}, user data they depend on {}; checked against a fresh preparation (`follow 2`): the same {}, differing {}; not candidates: no stages kept {}, context registers {}, primitive type {}, a packet touching memory between {}, SH registers {}, user data they depend on {}; not taken and prepared here (the prepare thread followed it too) {}",
+                fs[0], fs[1], fs[2], fs[3], fs[4], fs[5], fs[6], fs[7], fs[8], fs[9], fs[10], fs[11], fs[12], fs[13], fs[14], fs[15], fs[16], fs[17], fs[18]
             );
         }
         let mut fi: Vec<(u64, usize)> = (0..256).map(|i| (render::FOLLOW_IMPURE[i].swap(0, Ordering::Relaxed), i)).filter(|e| e.0 != 0).collect();
@@ -1998,7 +1998,7 @@ fn perf_log(prev: &mut Option<PerfSnap>) {
                 recorder.push_str(&format!("; ring copies {} by the copy thread ({} by the CPs while it slept, {} woke it), {} waits for them ({} ms)", k.0 - pk.0, copier::INLINE.swap(0, Ordering::Relaxed), copier::WAKES.swap(0, Ordering::Relaxed), k.1 - pk.1, (k.2 - pk.2) / 1_000_000));
             }
             // (Shader stages prepared ahead: used, none made, invalid.)
-            let pa: [u64; 43] = std::array::from_fn(|i| prepahead::STATS[i].swap(0, Ordering::Relaxed));
+            let pa: [u64; 44] = std::array::from_fn(|i| prepahead::STATS[i].swap(0, Ordering::Relaxed));
             if pa.iter().any(|&n| n != 0) {
                 recorder.push_str(&format!("; prepared ahead: {} used, {} without a result ({} none yet, {} none matching), {} invalid, {} dropped unused; CP writes into command memory {}, command reads after a CP write into them {}", pa[0], pa[1], pa[3], pa[4], pa[2], pa[24], pa[5], pa[6]));
                 if pa[1] != 0 {
@@ -2013,7 +2013,7 @@ fn perf_log(prev: &mut Option<PerfSnap>) {
                 if pa[7] + pa[8] != 0 {
                     recorder.push_str(&format!("; decoded submissions: prepare-thread waits for CP writes {}, graphics-CP waits for decoding {} ({:.2} ms; at a submission's start {}, {:.2} ms)", pa[7], pa[8], pa[9] as f64 / 1e6, pa[10], pa[11] as f64 / 1e6));
                 }
-                recorder.push_str(&format!("; prepare thread on submissions {} ms, preparations over 200 us {} ({:.2} ms), submissions left out (the CP past them) {}; indirect draws' results with their argument dwords replaced {}, declined for them {}; results at a command's position with another key {}; indirect draws the prepare thread met with implausible arguments {}; commands it left unprepared, the graphics CP past them {}; results not valid: a read unmapped {}, a word changed {}, the code check {}", pa[14] / 1_000_000, pa[12], pa[13] as f64 / 1e6, pa[25], pa[27], pa[26], pa[38], cp::DRY_IMPLAUSIBLE.swap(0, Ordering::Relaxed), pa[39], pa[40], pa[41], pa[42]));
+                recorder.push_str(&format!("; prepare thread on submissions {} ms, preparations over 200 us {} ({:.2} ms), submissions left out (the CP past them) {}; indirect draws' results with their argument dwords replaced {}, declined for them {}; results at a command's position with another key {}; indirect draws the prepare thread met with implausible arguments {}; commands it left unprepared, the graphics CP past them {}; results not valid: a read unmapped {}, a word changed {}, the code check {}; draws it left unprepared, the graphics CP following the draw before (`tune follow_prep`) {}", pa[14] / 1_000_000, pa[12], pa[13] as f64 / 1e6, pa[25], pa[27], pa[26], pa[38], cp::DRY_IMPLAUSIBLE.swap(0, Ordering::Relaxed), pa[39], pa[40], pa[41], pa[42], pa[43]));
                 if pa[28] + pa[29] != 0 {
                     recorder.push_str(&format!(" (checked against a preparation then: the same {}, differing {})", pa[28], pa[29]));
                 }

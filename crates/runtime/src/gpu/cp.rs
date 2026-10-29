@@ -1088,6 +1088,7 @@ impl CommandProcessor {
                 return Step::Blocked;
             }
             s.set_cur(next);
+            self.note_impure(opcode, body);
             self.stats.packets += 1;
             self.de_packets += (engine == Engine::Draw) as u64;
             count_opcode(opcode, self.watch);
@@ -1097,6 +1098,7 @@ impl CommandProcessor {
         s.set_cur(next);
         self.stats.packets += 1;
         self.de_packets += (engine == Engine::Draw) as u64;
+        self.note_impure(opcode, body);
         if self.trace {
             crate::trace!("{} {:?} op {:#04x} len {} at {:#x}", self.name, engine, opcode, count, cur);
         }
@@ -1157,36 +1159,6 @@ impl CommandProcessor {
             }
             _ => 0,
         };
-        // (`tune follow`: register writes - DMA_DATA into registers too, the
-        // title's per-draw L2 prefetches -, draws, markers, cache events and
-        // acquires leave memory alone - not events that store a count or
-        // sample to an address -; a flip wait lets the title's CPU go on.)
-        if !matches!(
-            opcode,
-            op::SET_SH_REG
-                | op::SET_CONTEXT_REG
-                | op::SET_UCONFIG_REG
-                | op::SET_CONFIG_REG
-                | op::INDEX_TYPE
-                | op::INDEX_BASE
-                | op::INDEX_BUFFER_SIZE
-                | op::NUM_INSTANCES
-                | op::SET_BASE
-                | op::DRAW_INDEX_AUTO
-                | op::DRAW_INDEX_2
-                | op::DRAW_INDEX_OFFSET_2
-                | op::DRAW_INDIRECT
-                | op::DRAW_INDEX_INDIRECT
-                | op::ACQUIRE_MEM
-                | op::SURFACE_SYNC
-                | op::PFP_SYNC_ME
-        ) && !(opcode == op::NOP && body.first() != Some(&pm4::marker::WAIT_FLIP))
-            && !(opcode == op::EVENT_WRITE && body.len() == 1)
-            && !(opcode == op::DMA_DATA && body.get(5).is_some_and(|&w| w & (1 << 27) != 0))
-        {
-            self.impure += 1;
-            self.last_impure = opcode;
-        }
         // (Events and cache acquires order the work before them at once; a
         // label wait once it is met, below.)
         if matches!(opcode, op::EVENT_WRITE | op::ACQUIRE_MEM | op::SURFACE_SYNC) && !self.dry {
@@ -1599,6 +1571,7 @@ impl CommandProcessor {
                     self.cur_packet = (addr, constant);
                     self.stats.packets += 1;
                     self.de_packets += !constant as u64;
+                    self.note_impure(opcode, body);
                     count_opcode(opcode, self.watch);
                     if self.trace {
                         crate::trace!("{} {} op {:#04x} len {} at {:#x} (decoded)", self.name, if constant { "CE" } else { "DE" }, opcode, n, addr);
@@ -1774,6 +1747,46 @@ impl CommandProcessor {
                 crate::hle::libs::videoout::wait_flip_done(handle, index);
             }
             _ => {}
+        }
+    }
+
+    /// `tune follow`: counts packets that may touch memory, wait or
+    /// synchronize (`impure`) -- every one but register writes (DMA_DATA
+    /// into registers too, the title's per-draw L2 prefetches), draws,
+    /// indirect buffers, markers, cache events (not those storing a count or
+    /// sample to an address) and acquires; a flip wait lets the title's CPU
+    /// go on. Before a packet runs, in the dry run's CP as in the graphics
+    /// CP's: the prepare thread follows the same draws.
+    #[inline]
+    fn note_impure(&mut self, opcode: u32, body: &[u32]) {
+        let pure = match opcode {
+            op::SET_SH_REG
+            | op::SET_CONTEXT_REG
+            | op::SET_UCONFIG_REG
+            | op::SET_CONFIG_REG
+            | op::INDEX_TYPE
+            | op::INDEX_BASE
+            | op::INDEX_BUFFER_SIZE
+            | op::NUM_INSTANCES
+            | op::SET_BASE
+            | op::DRAW_INDEX_AUTO
+            | op::DRAW_INDEX_2
+            | op::DRAW_INDEX_OFFSET_2
+            | op::DRAW_INDIRECT
+            | op::DRAW_INDEX_INDIRECT
+            | op::INDIRECT_BUFFER
+            | op::INDIRECT_BUFFER_CONST
+            | op::ACQUIRE_MEM
+            | op::SURFACE_SYNC
+            | op::PFP_SYNC_ME => true,
+            op::NOP => body.first() != Some(&pm4::marker::WAIT_FLIP),
+            op::EVENT_WRITE => body.len() == 1,
+            op::DMA_DATA => body.get(5).is_some_and(|&w| w & (1 << 27) != 0),
+            _ => false,
+        };
+        if !pure {
+            self.impure += 1;
+            self.last_impure = opcode;
         }
     }
 

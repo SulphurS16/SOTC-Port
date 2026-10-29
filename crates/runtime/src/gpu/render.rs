@@ -2208,8 +2208,10 @@ pub static RECENT_BINDS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync:
 /// depend on changed (2-9); `follow 2`: compared with a fresh preparation,
 /// the same, differing (10, 11); not candidates: no stash kept, the context
 /// registers, the primitive type, a packet touching memory in between, SH
-/// registers beside the user data, user data the stages depend on (12-17).
-pub static FOLLOW_STATS: [std::sync::atomic::AtomicU64; 18] = [const { std::sync::atomic::AtomicU64::new(0) }; 18];
+/// registers beside the user data, user data the stages depend on (12-17);
+/// not taken and no prepared result either: prepared on the graphics CP
+/// (18; the prepare thread followed the draw, `tune follow_prep`).
+pub static FOLLOW_STATS: [std::sync::atomic::AtomicU64; 19] = [const { std::sync::atomic::AtomicU64::new(0) }; 19];
 
 /// SOTC_PERF, `tune follow`: draws not followers for a packet between them
 /// and the draw before that may touch memory, by the last such packet's
@@ -12568,8 +12570,13 @@ impl Renderer {
         let follow_mode = crate::tune::get(crate::tune::FOLLOW);
         let followed = self.follow_take(regs, follow_req);
         let pre = if follow_req && followed.is_none() && pre.is_none() && follow_mode == 1 {
-            // (`VkHooks::draw` left the prepared result for the stash: taken now.)
-            (crate::tune::get(crate::tune::PREP_AHEAD) != 0).then(|| super::prepahead::take_draw(regs, cp.command_pos())).flatten()
+            // (`VkHooks::draw` left the prepared result for the stash: taken
+            // now - none when the prepare thread followed the draw too.)
+            let r = (crate::tune::get(crate::tune::PREP_AHEAD) != 0).then(|| super::prepahead::take_draw(regs, cp.command_pos())).flatten();
+            if r.is_none() && perf_set() {
+                FOLLOW_STATS[18].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            r
         } else {
             pre
         };
@@ -17095,63 +17102,84 @@ pub struct VkHooks {
     pub follow: Option<Box<FollowSnap>>,
 }
 
+/// `tune follow`: a draw changed only user data the previous draw's stages
+/// (`s`) do not depend on, with nothing in between that touches memory --
+/// for the graphics CP (`VkHooks`; the renderer checks the rest,
+/// `Renderer::follow_take`) and the prepare thread's dry run (`prepahead`),
+/// which leaves such draws unprepared. Err: why not (`FOLLOW_STATS` index).
+pub fn follow_regs(s: Option<&FollowSnap>, cp: &CommandProcessor, prim: u32) -> Result<(), usize> {
+    let Some(s) = s else { return Err(12) };
+    // (Other context registers may change: targets, blending, depth.)
+    if s.ctx_gen != cp.regs.ctx_gen && follow_ctx(&cp.regs) != s.ctx {
+        return Err(13);
+    }
+    if s.prim != prim {
+        return Err(14);
+    }
+    if s.impure != cp.impure {
+        return Err(15);
+    }
+    let sh = &cp.regs.sh[..0x80];
+    if sh != &s.sh[..] {
+        for i in 0..0x80 {
+            if sh[i] == s.sh[i] {
+                continue;
+            }
+            match (i, s.ps_refs) {
+                (0x4C..=0x5B, _) if s.vs_refs >> (i - 0x4C) & 1 == 0 => {}
+                (0x0C..=0x1B, None) => {}
+                (0x0C..=0x1B, Some(r)) if r >> (i - 0x0C) & 1 == 0 => {}
+                (0x4C..=0x5B | 0x0C..=0x1B, _) => return Err(17),
+                _ => return Err(16),
+            }
+        }
+    }
+    Ok(())
+}
+
+/// After a draw: its registers for the next one's `follow_regs` when its
+/// stages were kept (their user refs: vertex, pixel stage), else none.
+pub fn follow_snap(snap: &mut Option<Box<FollowSnap>>, cp: &CommandProcessor, prim: u32, refs: Option<(u32, Option<u32>)>) {
+    let Some((vs_refs, ps_refs)) = refs else {
+        *snap = None;
+        return;
+    };
+    let s = snap.get_or_insert_with(|| Box::new(FollowSnap { sh: [0; 0x80], ctx_gen: 0, ctx: [0; FOLLOW_CTX], prim: 0, impure: 0, vs_refs: 0, ps_refs: None }));
+    s.sh.copy_from_slice(&cp.regs.sh[..0x80]);
+    if s.ctx_gen != cp.regs.ctx_gen {
+        s.ctx = follow_ctx(&cp.regs);
+    }
+    (s.ctx_gen, s.prim, s.impure, s.vs_refs, s.ps_refs) = (cp.regs.ctx_gen, prim, cp.impure, vs_refs, ps_refs);
+}
+
+impl FollowSnap {
+    /// The user refs the snapshot's stages had (vertex, pixel stage).
+    pub fn refs(&self) -> (u32, Option<u32>) {
+        (self.vs_refs, self.ps_refs)
+    }
+}
+
 impl VkHooks {
-    /// `tune follow`: this draw changed only user data the previous draw's
-    /// stages do not depend on, with nothing in between that touches memory
-    /// (the renderer checks the rest, `Renderer::follow_take`).
+    /// `follow_regs` for the graphics CP, counted (`FOLLOW_STATS`).
     fn follow_ok(&self, cp: &CommandProcessor, prim: u32) -> bool {
-        let perf = perf_set();
-        let no = |i: usize| {
-            if perf {
-                FOLLOW_STATS[i].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            }
-            false
-        };
-        let Some(s) = self.follow.as_deref() else { return no(12) };
-        // (Other context registers may change: targets, blending, depth.)
-        if s.ctx_gen != cp.regs.ctx_gen && follow_ctx(&cp.regs) != s.ctx {
-            return no(13);
-        }
-        if s.prim != prim {
-            return no(14);
-        }
-        if s.impure != cp.impure {
-            if perf {
-                FOLLOW_IMPURE[(cp.last_impure & 0xFF) as usize].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            }
-            return no(15);
-        }
-        let sh = &cp.regs.sh[..0x80];
-        if sh != &s.sh[..] {
-            for i in 0..0x80 {
-                if sh[i] == s.sh[i] {
-                    continue;
+        match follow_regs(self.follow.as_deref(), cp, prim) {
+            Ok(()) => true,
+            Err(i) => {
+                if perf_set() {
+                    FOLLOW_STATS[i].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if i == 15 {
+                        FOLLOW_IMPURE[(cp.last_impure & 0xFF) as usize].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
                 }
-                match (i, s.ps_refs) {
-                    (0x4C..=0x5B, _) if s.vs_refs >> (i - 0x4C) & 1 == 0 => {}
-                    (0x0C..=0x1B, None) => {}
-                    (0x0C..=0x1B, Some(r)) if r >> (i - 0x0C) & 1 == 0 => {}
-                    (0x4C..=0x5B | 0x0C..=0x1B, _) => return no(17),
-                    _ => return no(16),
-                }
+                false
             }
         }
-        true
     }
 
     /// After a graphics-queue draw: its registers for the next one's
     /// `follow_ok`, when the renderer kept its stages.
     fn follow_note(&mut self, cp: &CommandProcessor, prim: u32, stash: Option<(u32, Option<u32>)>) {
-        let Some((vs_refs, ps_refs)) = stash else {
-            self.follow = None;
-            return;
-        };
-        let s = self.follow.get_or_insert_with(|| Box::new(FollowSnap { sh: [0; 0x80], ctx_gen: 0, ctx: [0; FOLLOW_CTX], prim: 0, impure: 0, vs_refs: 0, ps_refs: None }));
-        s.sh.copy_from_slice(&cp.regs.sh[..0x80]);
-        if s.ctx_gen != cp.regs.ctx_gen {
-            s.ctx = follow_ctx(&cp.regs);
-        }
-        (s.ctx_gen, s.prim, s.impure, s.vs_refs, s.ps_refs) = (cp.regs.ctx_gen, prim, cp.impure, vs_refs, ps_refs);
+        follow_snap(&mut self.follow, cp, prim, stash);
     }
 }
 
