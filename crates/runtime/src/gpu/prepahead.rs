@@ -473,10 +473,20 @@ pub(super) fn dispatch_key(r: &Regs) -> u64 {
 
 fn push(e: Entry) {
     let mut q = RESULTS.lock();
-    if q.len() < MAX_RESULTS {
-        q.push_back(e);
+    // (Room for every result at once: queued entries never move, so `take`
+    // reads the next one after letting go of the lock.)
+    if q.capacity() < MAX_RESULTS {
+        let n = q.len();
+        q.reserve(MAX_RESULTS - n);
     }
+    let over = if q.len() < MAX_RESULTS {
+        q.push_back(e);
+        None
+    } else {
+        Some(e)
+    };
     drop(q);
+    drop(over);
     // (Results the graphics CP passed over are freed here, not on its
     // thread.)
     if let Some(mut g) = UNUSED.try_lock() {
@@ -518,11 +528,34 @@ fn discard(entries: impl Iterator<Item = Entry>) {
 /// indirect draws a second without theirs, run 20261028-161913.) Then by
 /// key, as before.
 fn take(key: u64, pos: u64, draw: bool, kind: u8) -> Option<Entry> {
+    // (Results passed over are freed and the next one prefetched after the
+    // lock is let go: the prepare thread pushes every result under it.)
+    TAKE_OUT.with_borrow_mut(|out| {
+        let mut next: *const Entry = std::ptr::null();
+        let e = take_locked(key, pos, draw, kind, out, &mut next);
+        if !out.is_empty() {
+            discard(out.drain(..));
+        }
+        if !next.is_null() {
+            // SAFETY: only this thread (the graphics CP) removes queued
+            // entries, and they never move (`push` reserves the room).
+            prefetch_entry(unsafe { &*next });
+        }
+        e
+    })
+}
+
+thread_local! {
+    /// Results `take` passed over, discarded after the lock (`take`).
+    static TAKE_OUT: std::cell::RefCell<Vec<Entry>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn take_locked(key: u64, pos: u64, draw: bool, kind: u8, out: &mut Vec<Entry>, next: &mut *const Entry) -> Option<Entry> {
     let sub = CUR.load(Ordering::Acquire);
     let mut q = RESULTS.lock();
     let stale = q.iter().take_while(|e| e.sub < sub).count();
     if stale > 0 {
-        discard(q.drain(..stale));
+        out.extend(q.drain(..stale));
     }
     if pos != 0 && crate::tune::get(crate::tune::PREP_POS) != 0 {
         // (Else, by key below: a result made for another command with the
@@ -531,20 +564,20 @@ fn take(key: u64, pos: u64, draw: bool, kind: u8) -> Option<Entry> {
         // its arguments replaced; and the prepare thread may be behind.)
         if let Some(i) = q.iter().take(4096).take_while(|e| e.sub <= sub).position(|e| e.pos == pos && matches!(e.prep, Prep::Draw(_)) == draw) {
             if i > 0 {
-                discard(q.drain(..i));
+                out.extend(q.drain(..i));
             }
             let e = q.pop_front()?;
             if e.key == key {
                 if crate::tune::get(crate::tune::PREFETCH_NEXT) != 0 {
                     if let Some(n) = q.front() {
-                        prefetch_entry(n);
+                        *next = n;
                     }
                 }
                 return Some(e);
             }
             // (The registers differ from the dry run's there.)
             STATS[38].fetch_add(1, Ordering::Relaxed);
-            discard(std::iter::once(e));
+            out.push(e);
         }
     }
     // Among the next 8 results, those of indirect draws not counted (up to
@@ -624,14 +657,14 @@ fn take(key: u64, pos: u64, draw: bool, kind: u8) -> Option<Entry> {
         return None;
     };
     if i > 0 {
-        discard(q.drain(..i));
+        out.extend(q.drain(..i));
     }
     let e = q.pop_front();
     // (`tune prefetch_next`: what the CP touches first of the next result -
     // made on the prepare thread's core, cold here.)
     if crate::tune::get(crate::tune::PREFETCH_NEXT) != 0 {
         if let Some(n) = q.front() {
-            prefetch_entry(n);
+            *next = n;
         }
     }
     e
