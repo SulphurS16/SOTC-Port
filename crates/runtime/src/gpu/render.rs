@@ -3605,6 +3605,13 @@ pub fn cs_inst() -> bool {
 /// The compute queues' renderer has its own lock (`tune cs_inst 2`).
 static CS_SEPARATE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// Two renderers with their own locks let the shared state (memory model,
+/// image state) go between a command's bindings and after its descriptors
+/// (`tune shared_fine`; one renderer: nothing to share).
+fn shared_fine() -> bool {
+    cs_separate() && crate::tune::get(crate::tune::SHARED_FINE) != 0
+}
+
 fn cs_separate() -> bool {
     CS_SEPARATE.load(std::sync::atomic::Ordering::Relaxed)
 }
@@ -11103,6 +11110,7 @@ impl Renderer {
         // (SOTC_PERF: the 16 MiB region of the buffer binding being timed,
         // `BIND_REGIONS`.)
         let mut last_region = 0u64;
+        let fine = shared_fine();
         // (`tune bind_memo`: a draw's bindings kept for the next draw when
         // they are all reads of guest memory the memo can watch; the SGPR
         // data entries are written anew then.)
@@ -11124,6 +11132,12 @@ impl Renderer {
                 }
             }
             for b in &p.translated.out.bindings {
+                // (`tune shared_fine`, two renderers with their own locks:
+                // the shared state let go between bindings, so the other
+                // renderer's command can use it meanwhile.)
+                if fine {
+                    self.release_shared();
+                }
                 if perf {
                     let t = unsafe { core::arch::x86_64::_rdtsc() };
                     self.dsub[part] += t.wrapping_sub(tb);
@@ -12328,6 +12342,9 @@ impl Renderer {
                 self.reserve(host + tex + count as u64 * 4, dev);
                 bpart(21, t0);
                 self.prepare_guest_reads(&stages);
+                if shared_fine() {
+                    self.release_shared();
+                }
                 self.begin();
                 // Uploads end any active rendering; record them first.
                 phase!(4);
@@ -12367,6 +12384,9 @@ impl Renderer {
                 fs = self.alloc_set(fl)?;
             }
             fixup_set = Some(fs);
+        }
+        if shared_fine() {
+            self.release_shared();
         }
         phase!(5);
         // Index data.
@@ -13625,6 +13645,9 @@ impl Renderer {
         let tex = self.texture_upload_estimate(&[&cs]);
         self.reserve(host + tex, dev);
         self.prepare_guest_reads(&[&cs]);
+        if shared_fine() {
+            self.release_shared();
+        }
         self.begin();
         // (Before the descriptors: nothing of the dispatch is recorded yet
         // when this declines.)
@@ -13644,6 +13667,9 @@ impl Renderer {
         let (set, wb_before) = self.descriptors_with_retry(set_layout, &[&cs])?;
         if let Some(sd) = sd {
             self.note_shader_desc(1 + class as u8, cs.addr, sd);
+        }
+        if shared_fine() {
+            self.release_shared();
         }
         phase!(3);
         self.flush_forwards();

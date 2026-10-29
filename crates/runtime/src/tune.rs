@@ -1545,8 +1545,22 @@ pub const LAZY_EAGER_SOURCE: usize = 231;
 /// to compare): 317 ranges watched again, written back per frame 9.3 vs 12.5
 /// MiB in the Shrine and 18 vs 19.8 MiB at Malus against run -114245.
 pub const LAZY_RETRY: usize = 232;
+/// With two renderers on their own locks (`cs_inst 2`), a command lets the
+/// shared state -- the memory model and the image state -- go between its
+/// bindings and after its guest reads and descriptors, instead of holding it
+/// from its first use to its end (`SOTC_SHARED_FINE`, 0; render.rs
+/// `shared_fine`): with one renderer they were held 72-76% of the time, and
+/// the compute queues' own renderer was 10-19% slower (STATUS gap 7). At
+/// Gaius, 2.0 GHz, in-run, 3 rounds (run 20261029-124328): compute on the
+/// graphics renderer 73.8 / 77.6 / 77.0 ms frame median, on its own with this
+/// 93.5 / 90.5 / 91.9, and with its threads stepping in sooner (`cs_on_gfx`
+/// 2, `cs_defer_us` 300) 94.5 / 93.8 / 94.0 -- lock waits stayed small (1-5
+/// ms a second; 29-74 with the threads sooner), but batches rose 1,107 ->
+/// 1,435-1,705 a second and CP sync waits 0 -> 78-130 ms; the graphics
+/// renderer still held the memory model 557 ms a second in ~207,000 holds.
+pub const SHARED_FINE: usize = 233;
 
-const TABLE: [(&str, &str, i64); 233] = [
+const TABLE: [(&str, &str, i64); 234] = [
     ("inbatch", "SOTC_INBATCH_WAITS", 1),
     ("batch_max", "SOTC_BATCH_MAX", 128),
     ("batch_idle", "SOTC_BATCH_IDLE", 64),
@@ -1780,6 +1794,7 @@ const TABLE: [(&str, &str, i64); 233] = [
     ("vcache_held_reads", "SOTC_VCACHE_HELD_READS", 0),
     ("lazy_eager_source", "SOTC_LAZY_EAGER_SOURCE", 0),
     ("lazy_retry", "SOTC_LAZY_RETRY", 0),
+    ("shared_fine", "SOTC_SHARED_FINE", 0),
 ];
 const UNSET: i64 = i64::MIN;
 static VALUES: [AtomicI64; TABLE.len()] = [const { AtomicI64::new(UNSET) }; TABLE.len()];
