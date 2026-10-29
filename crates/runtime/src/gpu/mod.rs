@@ -405,7 +405,10 @@ pub static QPROGRESS: [AtomicU64; 64] = [const { AtomicU64::new(0) }; 64];
 pub fn set_qphase(q: usize, p: u8, arg: u64) {
     if let (Some(ph), Some(pr)) = (QPHASE.get(q), QPROGRESS.get(q)) {
         ph.store(((p as u64) << 56) | (arg & ((1 << 56) - 1)), Ordering::Relaxed);
-        pr.fetch_add(1, Ordering::Relaxed);
+        // (A plain increment: a locked one per packet stalled the CP; the
+        // watchdog only needs the value to change - a lost update of two
+        // racing threads still changes it.)
+        pr.store(pr.load(Ordering::Relaxed).wrapping_add(1), Ordering::Relaxed);
     }
 }
 
@@ -425,7 +428,8 @@ pub mod phase {
 #[inline]
 pub fn set_phase(p: u8, arg: u64) {
     PHASE.store(((p as u64) << 56) | (arg & ((1 << 56) - 1)), Ordering::Relaxed);
-    PROGRESS.fetch_add(1, Ordering::Relaxed);
+    // (See `set_qphase`: a plain increment.)
+    PROGRESS.store(PROGRESS.load(Ordering::Relaxed).wrapping_add(1), Ordering::Relaxed);
 }
 
 /// Before the OS itself reads or writes guest memory [addr, addr+len) (file

@@ -1443,8 +1443,12 @@ pub const MEMO_ANY_CTX: usize = 221;
 /// dispatch (`SOTC_KEEP_DECLINED`, 1; 0: the direct dispatch looks for a
 /// prepared-ahead result again - taken already - and prepares itself).
 pub const KEEP_DECLINED: usize = 222;
+/// Slow mirror fills and written mirror bindings are logged from this many
+/// microseconds (`SOTC_FILL_LOG_US`, 1000; `shader_stats`, `tune fill_log`
+/// of them).
+pub const FILL_LOG_US: usize = 223;
 
-const TABLE: [(&str, &str, i64); 223] = [
+const TABLE: [(&str, &str, i64); 224] = [
     ("inbatch", "SOTC_INBATCH_WAITS", 1),
     ("batch_max", "SOTC_BATCH_MAX", 128),
     ("batch_idle", "SOTC_BATCH_IDLE", 64),
@@ -1668,6 +1672,7 @@ const TABLE: [(&str, &str, i64); 223] = [
     ("cs_prep_ahead", "SOTC_CS_PREP_AHEAD", 1),
     ("memo_any_ctx", "SOTC_MEMO_ANY_CTX", 0),
     ("keep_declined", "SOTC_KEEP_DECLINED", 1),
+    ("fill_log_us", "SOTC_FILL_LOG_US", 1000),
 ];
 const UNSET: i64 = i64::MIN;
 static VALUES: [AtomicI64; TABLE.len()] = [const { AtomicI64::new(UNSET) }; TABLE.len()];

@@ -604,6 +604,15 @@ unsafe fn rd(addr: u64) -> u32 {
 /// Type-3 packets executed per opcode (graphics queue; +256 compute queues).
 pub static OPCODES: [std::sync::atomic::AtomicU64; 512] = [const { std::sync::atomic::AtomicU64::new(0) }; 512];
 
+/// Counts a packet in `OPCODES` (graphics CP, else the compute CPs) with a
+/// plain increment: a locked one per packet - ~400,000 a second in the
+/// Shrine - stalled the CPs (two threads may lose a count to each other).
+#[inline]
+fn count_opcode(opcode: u32, gfx: bool) {
+    let c = &OPCODES[(opcode as usize & 0xFF) | if gfx { 0 } else { 256 }];
+    c.store(c.load(std::sync::atomic::Ordering::Relaxed) + 1, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// `CommandProcessor::sync_seen` bits: EVENT_WRITE CS_PARTIAL_FLUSH, other
 /// EVENT_WRITE events, ACQUIRE_MEM/SURFACE_SYNC, WAIT_REG_MEM, end-of-pipe/
 /// shader releases, CP memory writes (WRITE_DATA, COPY_DATA, DMA_DATA), draws.
@@ -1072,7 +1081,7 @@ impl CommandProcessor {
             s.set_cur(next);
             self.stats.packets += 1;
             self.de_packets += (engine == Engine::Draw) as u64;
-            OPCODES[(opcode as usize) | if self.watch { 0 } else { 256 }].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            count_opcode(opcode, self.watch);
             title_sync_point(self.queue as usize);
             return Step::Ok;
         }
@@ -1112,7 +1121,7 @@ impl CommandProcessor {
             hooks.dry_emit(opcode, body, cur, engine == Engine::Constant);
             return step;
         }
-        OPCODES[(opcode as usize) | if self.watch { 0 } else { 256 }].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        count_opcode(opcode, self.watch);
         let step = self.exec_packet(opcode, body, cur, hooks);
         // (`tune cs_on_gfx`: compute queues' work between our packets.)
         if self.watch {
@@ -1551,7 +1560,7 @@ impl CommandProcessor {
                     self.cur_packet = (addr, constant);
                     self.stats.packets += 1;
                     self.de_packets += !constant as u64;
-                    OPCODES[(opcode as usize) | if self.watch { 0 } else { 256 }].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    count_opcode(opcode, self.watch);
                     if self.trace {
                         crate::trace!("{} {} op {:#04x} len {} at {:#x} (decoded)", self.name, if constant { "CE" } else { "DE" }, opcode, n, addr);
                     }

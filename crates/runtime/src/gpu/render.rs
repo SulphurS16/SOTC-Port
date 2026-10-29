@@ -4596,7 +4596,8 @@ impl FillTimes {
     }
     fn report(&self, base: u64, size: u64) {
         let per_us = TSC_PER_US.load(std::sync::atomic::Ordering::Relaxed);
-        if !self.on || per_us == 0 || self.t[7].wrapping_sub(self.t[0]) < 1000 * per_us || super::FRAMES.load(std::sync::atomic::Ordering::Relaxed) < 3000 {
+        let min_us = crate::tune::get(crate::tune::FILL_LOG_US).max(1) as u64;
+        if !self.on || per_us == 0 || self.t[7].wrapping_sub(self.t[0]) < min_us * per_us || super::FRAMES.load(std::sync::atomic::Ordering::Relaxed) < 3000 {
             return;
         }
         // (`tune fill_log`: how many more to log - 100 at start; set again
@@ -4630,6 +4631,32 @@ impl FillTimes {
             if self.hoist { ", hoisted" } else { "" }
         );
     }
+}
+
+/// `shader_stats`: a written mirror binding over `tune fill_log_us`, logged
+/// with its steps (`tune fill_log` of them, as the slow fills): TSC at its
+/// start, after the window bind (fill and CPU-write check included), the
+/// write-back registration, the surface notes, the write notes.
+fn note_slow_written(t: [u64; 5], base: u64, size: u64, shader: u64) {
+    let per_us = TSC_PER_US.load(std::sync::atomic::Ordering::Relaxed);
+    let min_us = crate::tune::get(crate::tune::FILL_LOG_US).max(1) as u64;
+    if per_us == 0 || t[4].wrapping_sub(t[0]) < min_us * per_us || super::FRAMES.load(std::sync::atomic::Ordering::Relaxed) < 3000 {
+        return;
+    }
+    let left = crate::tune::get(crate::tune::FILL_LOG);
+    if left <= 0 {
+        return;
+    }
+    let _ = crate::tune::set("fill_log", &(left - 1).to_string());
+    let us = |a: u64, b: u64| b.wrapping_sub(a) as f64 / per_us as f64;
+    crate::info!(
+        "slow written mirror binding cs {shader:#x} {base:#x}+{size:#x}: {:.0} us (bind {:.0}, write-back {:.0}, surface notes {:.0}, write notes {:.0})",
+        us(t[0], t[4]),
+        us(t[0], t[1]),
+        us(t[1], t[2]),
+        us(t[2], t[3]),
+        us(t[3], t[4])
+    );
 }
 
 /// Buffer bindings that took over `SLOW_BINDING_US` (`shader_stats`): by
@@ -11123,6 +11150,9 @@ impl Renderer {
                             // batch completes (copied out at its end).
                             self.cx.vc_why = "written binding";
                             let t0 = tsc();
+                            // (`shader_stats`: slow ones logged with their
+                            // steps - `tune fill_log_us`.)
+                            let tw = if slow { [t0, 0, 0, 0] } else { [0; 4] };
                             if let Some((vb, voff)) = self.vcache_bind_ex(base, extent, false, extent < VCACHE_MIN) {
                                 let t1 = bpart(0, t0);
                                 bpath = 4;
@@ -11138,7 +11168,10 @@ impl Renderer {
                                 mem!(self).writes.note_gpu_write(base, extent);
                                 let tn = bpart(15, t3);
                                 self.note_mirror_write(vb, base, extent);
-                                bpart(16, tn);
+                                let te = bpart(16, tn);
+                                if tw[0] != 0 {
+                                    note_slow_written([tw[0], t1, t2, t3, te], base, extent, p.addr);
+                                }
                                 let t4 = bpart(3, t3);
                                 self.end_rendering();
                                 // (A dispatch's own write: tracked as its access.)

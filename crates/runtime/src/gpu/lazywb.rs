@@ -418,9 +418,6 @@ fn read_back(buf: vk::Buffer, off: u64, size: u64, dst: u64, guarded: bool, runs
     }
     c.submit(rb.cmd, &[], &[], rb.fence)?;
     unsafe { c.device.wait_for_fences(&[rb.fence], true, 10_000_000_000) }.map_err(|e| format!("lazy write-back readback: {e}"))?;
-    // (Directly: the memory map lock may be held by this thread. Our copy is
-    // not a CPU write of the range: forgotten before a harvest can see it.)
-    let _h = crate::mem::HARVEST_LOCK.lock();
     for &(a, b) in runs {
         super::wbprobe::note_range(a, b - a, 4);
     }
@@ -428,6 +425,13 @@ fn read_back(buf: vk::Buffer, off: u64, size: u64, dst: u64, guarded: bool, runs
     // in, no guest thread runs - `tune lazy_hold`.)
     let install = || {
         unprotect();
+        // (Directly: the memory map lock may be held by this thread. Our copy
+        // is not a CPU write of the range: forgotten before a harvest can see
+        // it - the harvest lock around the copy and the reset only, not the
+        // guest threads' suspension and resumption: harvests of the graphics
+        // CP waited for those, ~2.5% of its time at Malus, run
+        // 20261029-005918.)
+        let _h = crate::mem::HARVEST_LOCK.lock();
         for &(a, b) in runs {
             debug_assert!(dst <= a && b <= dst + size);
             unsafe { std::ptr::copy_nonoverlapping(sp.add((a - dst) as usize), a as *mut u8, (b - a) as usize) };
