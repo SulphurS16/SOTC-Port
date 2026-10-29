@@ -244,7 +244,8 @@ pub fn take_cs_ahead(vq: usize, regs: &cp::Regs, pos: u64) -> Option<Result<shad
         return None;
     }
     // SAFETY: mapped queues are leaked (`map_compute_queue`).
-    let taken = csahead::take(&unsafe { &*p }.ahead, regs, pos)?;
+    let cq: &'static ComputeQueue = unsafe { &*p };
+    let taken = csahead::take(&cq.ahead, regs, pos, || cq.ring.lock().rung)?;
     if mode == 3 {
         // (Checked against a preparation now, which is used.)
         let now = shaders::prepare(&shaders::StageRegs { stage: gcn::translate::Stage::Compute, regs });
@@ -748,7 +749,7 @@ fn gfx_thread() {
     let q = gfx_queue();
     let mut cp = CommandProcessor::new("gfx");
     cp.trace = crate::log::enabled(crate::log::Level::Trace);
-    let mut hooks = render::VkHooks { fallback: NullRenderer { logged: 0, gfx: true } };
+    let mut hooks = render::VkHooks { fallback: NullRenderer { logged: 0, gfx: true }, declined: None };
     let mut busy = std::time::Duration::ZERO;
     let mut processed: u64 = 0;
     let started = std::time::Instant::now();
@@ -1229,7 +1230,7 @@ pub fn map_compute_queue(pipe: u32, queue: u32, base: u64, size_dw: u32, read_pt
     let cq: &'static ComputeQueue = Box::leak(Box::new(ComputeQueue {
         ring: Mutex::new(ComputeRing { base, size_dw, read_ptr_addr: read_ptr, read_dw: 0, pending_to: None, pending_clock: 0, rung_to: 0, rung: 0, done: 0 }),
         cv: Condvar::new(),
-        exec: Mutex::new(QueueExec { cp, hooks: render::VkHooks { fallback: NullRenderer { logged: 0, gfx: false } }, run: None }),
+        exec: Mutex::new(QueueExec { cp, hooks: render::VkHooks { fallback: NullRenderer { logged: 0, gfx: false }, declined: None }, run: None }),
         ahead: csahead::Ahead::default(),
     }));
     {
@@ -1975,7 +1976,8 @@ fn perf_log(prev: &mut Option<PerfSnap>) {
             // (Compute queues' dispatches prepared ahead by their threads.)
             let ca: [u64; 6] = std::array::from_fn(|i| csahead::STATS[i].swap(0, Ordering::Relaxed));
             if ca.iter().any(|&n| n != 0) {
-                recorder.push_str(&format!("; compute queues' dispatches prepared ahead {}: taken {}, without a result {}, not valid {}; their dry runs {:.1} ms, restarted from the queue's CP {}", ca[0], ca[1], ca[2], ca[3], ca[5] as f64 / 1e6, ca[4]));
+                let cm: [u64; 4] = std::array::from_fn(|i| csahead::MISSES[i].swap(0, Ordering::Relaxed));
+                recorder.push_str(&format!("; compute queues' dispatches prepared ahead {}: taken {}, without a result {} (dry run under way {}, its last run without preparing {}, range not run yet {}, run through with none there {}), not valid {}; their dry runs {:.1} ms, restarted from the queue's CP {}; direct dispatches with their declined indirect form's stage {}", ca[0], ca[1], ca[2], cm[0], cm[1], cm[2], cm[3], ca[3], ca[5] as f64 / 1e6, ca[4], render::KEPT_DECLINED.swap(0, Ordering::Relaxed)));
                 let cc: [u64; 2] = std::array::from_fn(|i| csahead::CHECKED[i].swap(0, Ordering::Relaxed));
                 if cc[0] + cc[1] != 0 {
                     recorder.push_str(&format!(" (checked against a preparation then: the same {}, differing {})", cc[0], cc[1]));

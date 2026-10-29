@@ -1437,8 +1437,14 @@ pub const CS_PREP_AHEAD: usize = 220;
 /// the same context registers); `bind_memo 2` compared 8,038 memos taken with
 /// it against bindings resolved anew: 0 differing (run -211448). Off.
 pub const MEMO_ANY_CTX: usize = 221;
+/// An indirect dispatch whose GPU-read form is declined (its kernel needs
+/// the group counts, or its arguments are CPU-performed writes still
+/// pending) keeps the compute stage it prepared for the same packet's direct
+/// dispatch (`SOTC_KEEP_DECLINED`, 1; 0: the direct dispatch looks for a
+/// prepared-ahead result again - taken already - and prepares itself).
+pub const KEEP_DECLINED: usize = 222;
 
-const TABLE: [(&str, &str, i64); 222] = [
+const TABLE: [(&str, &str, i64); 223] = [
     ("inbatch", "SOTC_INBATCH_WAITS", 1),
     ("batch_max", "SOTC_BATCH_MAX", 128),
     ("batch_idle", "SOTC_BATCH_IDLE", 64),
@@ -1661,6 +1667,7 @@ const TABLE: [(&str, &str, i64); 222] = [
     ("prep_catch_up", "SOTC_PREP_CATCH_UP", 1),
     ("cs_prep_ahead", "SOTC_CS_PREP_AHEAD", 1),
     ("memo_any_ctx", "SOTC_MEMO_ANY_CTX", 0),
+    ("keep_declined", "SOTC_KEEP_DECLINED", 1),
 ];
 const UNSET: i64 = i64::MIN;
 static VALUES: [AtomicI64; TABLE.len()] = [const { AtomicI64::new(UNSET) }; TABLE.len()];

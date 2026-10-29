@@ -16,7 +16,7 @@ use super::shaders::{self, Prepared, StageRegs};
 use gcn::translate::Stage;
 use parking_lot::Mutex;
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 /// Results a queue keeps at most (the oldest go first).
 const MAX_RESULTS: usize = 1024;
@@ -43,6 +43,12 @@ struct DryRun {
 pub struct Ahead {
     dry: Mutex<Option<DryRun>>,
     results: Mutex<VecDeque<Entry>>,
+    /// The dry run is stepping (`run`); whether its last run prepared, and
+    /// the dwords rung in all it had run through then (SOTC_PERF: why a
+    /// dispatch found no result, `MISSES`).
+    running: AtomicBool,
+    prepared: AtomicBool,
+    covered: AtomicU64,
 }
 
 /// Dispatches prepared, taken, without a result, with one that did not
@@ -50,6 +56,12 @@ pub struct Ahead {
 /// skipped ahead (lagging by half a ring), and the dry-run time (ns)
 /// (SOTC_PERF).
 pub static STATS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+
+/// Dispatches without a result (SOTC_PERF): the dry run under way, its
+/// last run without preparing (the graphics CP was not running the
+/// queues), the range not run yet (the queue's thread not back), run
+/// through with none at that position.
+pub static MISSES: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
 struct CsHooks<'a> {
     results: &'a Mutex<VecDeque<Entry>>,
@@ -127,8 +139,11 @@ pub fn run(ahead: &Ahead, vq: usize, base: u64, size: u32, rung_to: u32, rung: u
         STATS[4].fetch_add(1, Ordering::Relaxed);
         d.at = rung_to;
         d.done = rung;
+        ahead.prepared.store(false, Ordering::Relaxed);
+        ahead.covered.store(d.done, Ordering::Relaxed);
         return;
     }
+    ahead.running.store(true, Ordering::Relaxed);
     let t0 = std::time::Instant::now();
     // (Shader code checked again in this CPU epoch; the overlay holds the
     // CP's memory writes of this range for what later dispatches read.)
@@ -150,6 +165,9 @@ pub fn run(ahead: &Ahead, vq: usize, base: u64, size: u32, rung_to: u32, rung: u
     }
     d.at = rung_to;
     d.done += n;
+    ahead.prepared.store(prepare, Ordering::Relaxed);
+    ahead.covered.store(d.done, Ordering::Relaxed);
+    ahead.running.store(false, Ordering::Relaxed);
     STATS[5].fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
 }
 
@@ -178,12 +196,26 @@ pub fn check(taken: &Result<Prepared, String>, now: &Result<Prepared, String>) {
 
 /// The prepared compute stage for queue `vq`'s dispatch at `pos` with these
 /// registers, when one was made there and holds now (results before it are
-/// dropped: the queue's CP is past them).
-pub fn take(ahead: &Ahead, regs: &Regs, pos: u64) -> Option<Result<Prepared, String>> {
+/// dropped: the queue's CP is past them). `rung` (SOTC_PERF, on a miss): the
+/// queue's dwords rung in all.
+pub fn take(ahead: &Ahead, regs: &Regs, pos: u64, rung: impl FnOnce() -> u64) -> Option<Result<Prepared, String>> {
     let e = {
         let mut q = ahead.results.lock();
         let Some(i) = q.iter().position(|e| e.pos == pos) else {
+            drop(q);
             STATS[2].fetch_add(1, Ordering::Relaxed);
+            if crate::gpu::render::perf_on() {
+                let why = if ahead.running.load(Ordering::Relaxed) {
+                    0
+                } else if !ahead.prepared.load(Ordering::Relaxed) {
+                    1
+                } else if ahead.covered.load(Ordering::Relaxed) < rung() {
+                    2
+                } else {
+                    3
+                };
+                MISSES[why].fetch_add(1, Ordering::Relaxed);
+            }
             return None;
         };
         q.drain(..i);

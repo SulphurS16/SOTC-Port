@@ -2357,7 +2357,12 @@ impl CommandProcessor {
             }
             return;
         }
-        let w: Vec<u32> = (0..len / 4).map(|i| self.arg_word(addr + i * 4)).collect();
+        // (On the stack: a vector here was a heap allocation and free per
+        // indirect draw, ~0.9% of the graphics thread in the Shrine.)
+        let mut w = [0u32; 5];
+        for (i, x) in w.iter_mut().take((len / 4) as usize).enumerate() {
+            *x = self.arg_word(addr + i as u64 * 4);
+        }
         let (count, mut instances) = (w[0], w[1]);
         if instances == 0 && count != 0 && crate::tune::get(crate::tune::INDIRECT_FORCE) != 0 {
             instances = 1;
@@ -2368,13 +2373,13 @@ impl CommandProcessor {
             crate::info!(
                 "FRAME {} indirect draw args {:x?} at {:#x} (base vertex SGPR {vtx_loc:#x}, start instance SGPR {inst_loc:#x}){}",
                 if indexed { "indexed" } else { "auto" },
-                w,
+                &w[..(len / 4) as usize],
                 addr,
                 if work == 0 { " (nothing to draw)" } else { "" }
             );
         }
         if !self.dry && (N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 24 || work > 1 << 26) {
-            crate::info!("{}: {} indirect draw args {:x?} at {:#x}", self.name, if indexed { "indexed" } else { "auto" }, w, addr);
+            crate::info!("{}: {} indirect draw args {:x?} at {:#x}", self.name, if indexed { "indexed" } else { "auto" }, &w[..(len / 4) as usize], addr);
         }
         if work > 1 << 26 || instances > 1 << 20 {
             // (A dry run prepares it anyway: arguments the GPU has not written

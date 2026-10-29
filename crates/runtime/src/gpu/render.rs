@@ -1722,10 +1722,16 @@ impl PageSeqs {
 
     /// The batch of the newest pending write to `page`, if any.
     fn get(&mut self, page: u64) -> Option<u64> {
+        self.get_with(page, crate::tune::get(crate::tune::PAGE_CACHE), perf_on())
+    }
+
+    /// `get` with `tune page_cache` and `perf_on` read by the caller (once
+    /// for a command's pages: `guard_reads_impl`).
+    #[inline]
+    fn get_with(&mut self, page: u64, mode: i64, perf: bool) -> Option<u64> {
         // (`page_cache 2`: the maps answer; a cached answer is compared.)
-        let mode = crate::tune::get(crate::tune::PAGE_CACHE);
         let on = mode != 0;
-        if perf_on() {
+        if perf {
             PAGE_CACHE_STATS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
         let slot = page as usize % PAGE_CACHE_SLOTS;
@@ -1733,7 +1739,7 @@ impl PageSeqs {
         if on {
             let e = self.2.slots[slot];
             if e.0 == page + 1 && e.1 == self.2.generation {
-                if perf_on() {
+                if perf {
                     PAGE_CACHE_STATS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 }
                 if mode != 2 {
@@ -3027,6 +3033,10 @@ pub(super) struct BatchCtx {
     last_draw_sig: Option<DrawSig>,
     /// The last draw's bindings, for the next one (`tune bind_memo`).
     bind_memo: Option<Box<BindMemo>>,
+    /// A memo no longer kept, its storage reused by the next one (a box and
+    /// the stages' resource vectors were allocated and freed per draw:
+    /// ~1% of the graphics thread in the Shrine, run 20261029-005918).
+    memo_spare: Option<Box<BindMemo>>,
     /// `write_descriptors` for a draw that may keep its bindings: its
     /// context-register generation (`tune bind_memo`).
     memo_want: Option<u64>,
@@ -3147,6 +3157,10 @@ pub(super) struct BatchCtx {
     /// dispatch / draw (`tune prepare_unlocked`).
     pre_cs: Option<Result<shaders::Prepared, String>>,
     pre_draw: Option<(Result<shaders::Prepared, String>, Option<Result<shaders::Prepared, String>>)>,
+    /// The compute stage of an indirect dispatch the GPU-read form declined
+    /// (`dispatch_inner`), for the same packet's direct dispatch once its
+    /// arguments are in (`VkHooks::declined`).
+    declined_cs: Option<shaders::Prepared>,
     /// How the last elided utility kernel was performed (frame traces).
     last_elide: &'static str,
     /// The occlusion query active in the command buffer being recorded.
@@ -3915,6 +3929,7 @@ fn new_batch_ctx(c: &'static super::vk::Ctx, ring_bytes: u64, dring_bytes: u64, 
                 last_dispatch_sig: None,
                 last_draw_sig: None,
                 bind_memo: None,
+                memo_spare: None,
                 memo_want: None,
                 verify_infos: None,
                 target_cache: None,
@@ -3960,6 +3975,7 @@ fn new_batch_ctx(c: &'static super::vk::Ctx, ring_bytes: u64, dring_bytes: u64, 
                 upload_devcopy: false,
                 pre_cs: None,
                 pre_draw: None,
+                declined_cs: None,
                 last_elide: "",
                 occl_active: None,
                 barrier_gen: 0,
@@ -6559,10 +6575,25 @@ impl Renderer {
         let (mut own, mut other) = (need == open, need >= OPEN_MIN && need != open);
         let mut overlapped = 0u32;
         if exact {
-            for (part, pair) in parts.iter().enumerate().flat_map(|(i, r)| r.chunks_exact(2).map(move |p| (i, p))) {
-                let (lo, hi) = (pair[0], pair[1].max(pair[0] + 1));
-                for page in (lo >> 12)..=((hi - 1) >> 12) {
-                    let Some(s) = mem!(self).gpu_pending_pages.get(page).filter(|&s| s > done) else { continue };
+            // (The pages with a pending write first, in one pass over the
+            // page map - nearly always none: the per-page lookups were most
+            // of this guard, ~4.6% of the graphics thread in the Shrine, run
+            // 20261029-005918.)
+            let (cache_mode, perf) = (crate::tune::get(crate::tune::PAGE_CACHE), perf_on());
+            let mut hits: smallvec::SmallVec<[(usize, u64, u64, u64, u64); 8]> = smallvec::SmallVec::new();
+            {
+                let pages = &mut mem!(self).gpu_pending_pages;
+                for (part, pair) in parts.iter().enumerate().flat_map(|(i, r)| r.chunks_exact(2).map(move |p| (i, p))) {
+                    let (lo, hi) = (pair[0], pair[1].max(pair[0] + 1));
+                    for page in (lo >> 12)..=((hi - 1) >> 12) {
+                        if let Some(s) = pages.get_with(page, cache_mode, perf).filter(|&s| s > done) {
+                            hits.push((part, page, s, lo, hi));
+                        }
+                    }
+                }
+            }
+            for (part, page, s, lo, hi) in hits {
+                {
                     if s >= OPEN_MIN && s != open {
                         other = true;
                         need = need.max(s);
@@ -11370,8 +11401,20 @@ impl Renderer {
                     })
                     .collect();
                 let key = self.bind_key(prepared[0].addr, prepared.get(1).map_or(0, |p| p.addr), layout, ctx_gen);
-                let resources = prepared.iter().map(|p| p.resources.clone()).collect();
-                self.cx.bind_memo = Some(Box::new(BindMemo { key, seq: self.cx.work_seq, cost, resources, infos: kept, sgprs: memo_sgprs, ranges: memo_ranges }));
+                let mut m = self.cx.memo_spare.take().unwrap_or_else(|| Box::new(BindMemo { key, seq: 0, cost: 0, resources: smallvec::SmallVec::new(), infos: super::rec::PushWrites::new(), sgprs: smallvec::SmallVec::new(), ranges: smallvec::SmallVec::new() }));
+                (m.key, m.seq, m.cost, m.infos, m.sgprs, m.ranges) = (key, self.cx.work_seq, cost, kept, memo_sgprs, memo_ranges);
+                // (The resource vectors in place: no allocation once they
+                // have the room.)
+                m.resources.truncate(prepared.len());
+                for (i, p) in prepared.iter().enumerate() {
+                    match m.resources.get_mut(i) {
+                        Some(r) => r.clone_from(&p.resources),
+                        None => m.resources.push(p.resources.clone()),
+                    }
+                }
+                if let Some(old) = self.cx.bind_memo.replace(m) {
+                    self.cx.memo_spare = Some(old);
+                }
                 BIND_MEMO_STATS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
             else if perf {
@@ -11386,8 +11429,12 @@ impl Renderer {
             if p.stage == Stage::Compute {
                 self.cx.cur_access.clear();
                 self.cx.cur_unknown = false;
-                for (binding, _, info) in &infos {
-                    let kind = p.translated.out.bindings.iter().find(|b| b.binding == *binding).map(|b| b.kind);
+                // (One info per binding, in the bindings' order - each kind
+                // above pushes one; a search per info was quadratic in the
+                // bindings, ~1-3 us of a compute queue's dispatch.)
+                let same_order = infos.len() == p.translated.out.bindings.len() && infos.iter().zip(&p.translated.out.bindings).all(|(i, b)| i.0 == b.binding);
+                for (k, (binding, _, info)) in infos.iter().enumerate() {
+                    let kind = if same_order { Some(p.translated.out.bindings[k].kind) } else { p.translated.out.bindings.iter().find(|b| b.binding == *binding).map(|b| b.kind) };
                     match (kind, info) {
                         (Some(BindingKind::Buffer(i)), Info::Buf(bi)) => {
                             let n = if bi.range == vk::WHOLE_SIZE { u64::MAX - bi.offset } else { bi.range };
@@ -11577,10 +11624,12 @@ impl Renderer {
     fn bind_memo_hit(&mut self, stages: &[&Prepared], layout: vk::DescriptorSetLayout, ctx_gen: u64) -> Option<Box<BindMemo>> {
         let m = self.cx.bind_memo.take()?;
         if m.seq + 1 != self.cx.work_seq || m.resources.len() != stages.len() || !m.resources.iter().zip(stages).all(|(r, p)| p.written_buffers.is_empty() && *r == p.resources) {
+            self.cx.memo_spare = Some(m);
             return None;
         }
         let key = self.bind_key(stages[0].addr, stages.get(1).map_or(0, |p| p.addr), layout, ctx_gen);
         if m.key != key {
+            self.cx.memo_spare = Some(m);
             return None;
         }
         // (`tune memo_any_ctx`: this draw's targets, which may differ from
@@ -13209,6 +13258,7 @@ impl Renderer {
 
     fn dispatch_inner(&mut self, cp: &CommandProcessor, x: u32, y: u32, z: u32, indirect: Option<u64>) -> Result<bool, String> {
         let pre = self.cx.pre_cs.take();
+        self.cx.declined_cs = None;
         self.cx.work_seq += 1;
         self.cx.draw_targets.clear();
         self.cx.cmd_queue = cp.queue;
@@ -13270,6 +13320,7 @@ impl Renderer {
             // the pending write: `indirect_args`.)
             let pending = ctx().ext_host.is_some() && (self.cx.writebacks.iter().any(|w| w.base < a + 12 && a < w.base + w.size) || cpu_writeback_in_flight(a, 12));
             if cs.scatter.is_some() || cs.utility.is_some() || start != (0, 0, 0) || a % 4 != 0 || pending {
+                self.cx.declined_cs = Some(cs);
                 return Ok(false);
             }
         }
@@ -13433,7 +13484,10 @@ impl Renderer {
         let args_slot = match indirect {
             Some(a) => match self.indirect_args(a)? {
                 Some(slot) => Some(slot),
-                None => return Ok(false),
+                None => {
+                    self.cx.declined_cs = Some(cs);
+                    return Ok(false);
+                }
             },
             None => None,
         };
@@ -16214,7 +16268,18 @@ fn format_class(f: vk::Format) -> u32 {
 /// Hooks implementation that drives the Vulkan renderer.
 pub struct VkHooks {
     pub fallback: super::NullRenderer,
+    /// An indirect dispatch's compute stage, prepared and checked against
+    /// pending GPU writes, whose GPU-read form was declined: the packet's
+    /// command position and the stage, for its direct dispatch once the CP
+    /// has the arguments. (Its prepared-ahead result was taken already: the
+    /// direct dispatch found none and prepared itself -- ~600-1,000 compute
+    /// dispatches a second in the Shrine, run 20261029-020000.)
+    pub declined: Option<(u64, shaders::Prepared)>,
 }
+
+/// SOTC_PERF: direct dispatches that took the stage their packet's declined
+/// indirect form prepared (`VkHooks::declined`).
+pub static KEPT_DECLINED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Per command-processor queue (0: graphics, else the compute queue's
 /// virtual index): nanoseconds spent waiting for the renderer lock and
@@ -16446,11 +16511,20 @@ impl Hooks for VkHooks {
         if cp.queue == 0 {
             super::prepahead::progress(cp.de_packets);
         }
-        let ahead = if cp.queue == 0 {
-            (crate::tune::get(crate::tune::PREP_AHEAD) != 0).then(|| super::prepahead::take_dispatch(&cp.regs, cp.command_pos())).flatten()
-        } else {
-            super::take_cs_ahead(cp.queue, &cp.regs, cp.command_pos())
-        };
+        // (The same packet's indirect form declined: its stage as prepared
+        // then - `declined`, `tune keep_declined`.)
+        let pos = cp.command_pos();
+        let kept = self.declined.take().filter(|(p, _)| *p == pos && crate::tune::get(crate::tune::KEEP_DECLINED) != 0).map(|(_, s)| Ok(s));
+        if kept.is_some() {
+            KEPT_DECLINED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        let ahead = kept.or_else(|| {
+            if cp.queue == 0 {
+                (crate::tune::get(crate::tune::PREP_AHEAD) != 0).then(|| super::prepahead::take_dispatch(&cp.regs, pos)).flatten()
+            } else {
+                super::take_cs_ahead(cp.queue, &cp.regs, pos)
+            }
+        });
         let tp = tsc();
         let own = ahead.is_none();
         let pre = ahead.or_else(|| (crate::tune::get(crate::tune::PREPARE_UNLOCKED) != 0).then(|| shaders::prepare(&StageRegs { stage: Stage::Compute, regs: &cp.regs })));
@@ -16497,6 +16571,8 @@ impl Hooks for VkHooks {
         };
         if done {
             r.maybe_submit();
+        } else {
+            self.declined = r.cx.declined_cs.take().map(|s| (cp.command_pos(), s));
         }
         done
     }
