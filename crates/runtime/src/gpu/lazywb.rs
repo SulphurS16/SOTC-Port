@@ -752,9 +752,10 @@ pub fn before_write(addr: u64, size: u64) {
 }
 
 /// Completion thread, after an eager write-back into [addr, addr+size)
-/// (`mirror`: of data the VRAM mirror holds): its inner pages protected, the
-/// range one write-back quieter.
-pub fn after_write(addr: u64, size: u64, mirror: bool) {
+/// (`mirror`: of data the VRAM mirror holds, at `src` -- buffer and offset
+/// of `addr` -- when known): its inner pages protected, the range one
+/// write-back quieter.
+pub fn after_write(addr: u64, size: u64, mirror: bool, src: Option<(vk::Buffer, u64)>) {
     let on = enabled() && mirror;
     if !on && !active() {
         return;
@@ -806,6 +807,15 @@ pub fn after_write(addr: u64, size: u64, mirror: bool) {
         if e.protected {
             for &(a, b) in &runs {
                 cover(a, b, true);
+            }
+            // (`tune lazy_eager_source`: guest memory and the mirror hold the
+            // same now and the CPU cannot write it unnoticed -- uploads copy
+            // it from the mirror on the GPU instead of reading guest memory,
+            // which would fault and count as a CPU access: the ring copier's
+            // reads kept the title's large GPU-written ranges eager for good,
+            // written back every batch. A touch drops it, as for lazy ranges.)
+            if let Some((buf, off)) = src.filter(|_| crate::tune::get(crate::tune::LAZY_EAGER_SOURCE) != 0) {
+                SOURCES.lock().insert(lo, Src { end: hi, buf, off: off + (lo - addr), hot: e.hot.clone() });
             }
         }
     }

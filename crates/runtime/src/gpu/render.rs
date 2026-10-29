@@ -2448,6 +2448,9 @@ fn completion_thread() {
             let fine = crate::tune::get(crate::tune::WB_LOCK_BUMP) >= 2;
             for (k, &(addr, off, size)) in c.writebacks.iter().enumerate() {
                 wb_log("write-back", addr, size, c.seq);
+                // (The mirror window holding the range's data, for uploads
+                // to copy from once it is protected: `lazywb::after_write`.)
+                let mirror_src = c.dev_writes.iter().find(|d| d.0 <= addr && addr + size <= d.0 + d.3).map(|d| (d.1, d.2 + (addr - d.0)));
                 let ring_ptr = if c.wb_cs.get(k).copied().unwrap_or(false) { c.ring_ptr_cs } else { c.ring_ptr };
                 if bump && k > 0 {
                     if let Some(g) = ww.as_mut() {
@@ -2508,7 +2511,7 @@ fn completion_thread() {
                     if probe {
                         super::wbprobe::after_write(addr, size);
                     }
-                    super::lazywb::after_write(addr, size, true);
+                    super::lazywb::after_write(addr, size, true, mirror_src);
                     continue;
                 }
                 let mirror = c.wb_mirror.get(k).copied().unwrap_or(false);
@@ -2537,7 +2540,7 @@ fn completion_thread() {
                     if probe {
                         super::wbprobe::after_write(addr, size);
                     }
-                    super::lazywb::after_write(addr, size, mirror);
+                    super::lazywb::after_write(addr, size, mirror, mirror_src);
                     continue;
                 }
                 let src = unsafe { std::slice::from_raw_parts(ring_ptr.add(off as usize), size as usize) };
@@ -2551,7 +2554,7 @@ fn completion_thread() {
                 if probe {
                     super::wbprobe::after_write(addr, size);
                 }
-                super::lazywb::after_write(addr, size, mirror);
+                super::lazywb::after_write(addr, size, mirror, mirror_src);
                 if mirror {
                     // (One of `mirror_writes`.)
                     crate::mem::reset_write_watch(addr, size);
@@ -3696,6 +3699,10 @@ static MEM_CELL: std::sync::OnceLock<parking_lot::Mutex<MemModel>> = std::sync::
 fn lock_mem() -> parking_lot::MutexGuard<'static, MemModel> {
     MEM_CELL.get().expect("renderer not initialized").lock()
 }
+
+/// SOTC_PERF: read-only bindings below `vcache_read_min_kib` bound to the
+/// VRAM mirror (`tune vcache_gpu_reads`, `tune vcache_held_reads`).
+pub static HELD_READS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// SOTC_PERF: buffer bindings by 16 MiB region of their base (`base >> 24`):
 /// TSC ticks, count -- where the binding work goes (the title's per-frame
@@ -11221,7 +11228,14 @@ impl Renderer {
                         // (Small ranges with GPU writes not in guest memory yet:
                         // from the mirror, which holds or forwards them.)
                         let gpu_pending = || self.cx.writebacks.iter().any(|w| w.base < base + extent && base < w.base + w.size) || writeback_in_flight(base, extent);
-                        if !written && ctx().ext_host.is_none() && (extent >= read_min || (crate::tune::get(crate::tune::VCACHE_GPU_READS) != 0 && gpu_pending())) {
+                        // (`tune vcache_held_reads`: small ranges in blocks the
+                        // lazy write-back keeps inaccessible -- GPU-written, the
+                        // mirror current -- from the mirror too: the ring
+                        // copier's reads there counted as CPU accesses and kept
+                        // the title's large GPU-written ranges eager, written
+                        // back every batch.)
+                        let held = || crate::tune::get(crate::tune::VCACHE_HELD_READS) != 0 && super::lazywb::covered(base >> 16) && super::lazywb::covered((base + extent - 1) >> 16);
+                        if !written && ctx().ext_host.is_none() && (extent >= read_min || (crate::tune::get(crate::tune::VCACHE_GPU_READS) != 0 && gpu_pending()) || held()) {
                             // Large read-only data: from the VRAM mirror
                             // (copied in once, then per CPU-written page).
                             // Unbounded V#s (pools of hundreds of MiB) are
@@ -11235,6 +11249,9 @@ impl Renderer {
                             if let Some((vb, voff)) = self.vcache_bind_ex(base, n, false, n < VCACHE_MIN) {
                                 bpart(8, t0);
                                 bpath = 3;
+                                if extent < read_min && perf_on() {
+                                    HELD_READS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                }
                                 infos.push((b.binding, vk::DescriptorType::STORAGE_BUFFER, Info::Buf(vk::DescriptorBufferInfo { buffer: vb, offset: voff, range: n.next_multiple_of(4) })));
                                 continue;
                             }

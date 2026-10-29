@@ -1515,8 +1515,29 @@ pub const LAZY_SMALL_KIB: usize = 228;
 /// but the completion side's write-back and readback time 241 vs 136 ms a
 /// second: the uploads do not all come from the mirror, the rest read back.
 pub const LAZY_OWN_FREE: usize = 229;
+/// Read-only bindings smaller than `vcache_read_min_kib` whose 64 KiB blocks
+/// the lazy write-back keeps inaccessible (`lazywb::covered`: GPU-written, the
+/// mirror current there) bind the VRAM mirror instead of a ring upload
+/// (`SOTC_VCACHE_HELD_READS`, 0): the ring copier's reads of such ranges
+/// counted as CPU accesses and made the title's large GPU-written ranges eager
+/// for good, written back every batch (STATUS gap 7, 2026-10-29). 1 against
+/// earlier runs at 2.0 GHz (run 20261029-112642): ~127 bindings a second took
+/// it at Malus, written back 199 vs 194 MiB a second, frame median 101.7 vs
+/// 101.0 ms -- the copier's reads come from elsewhere.
+pub const VCACHE_HELD_READS: usize = 230;
+/// An eager lazy write-back range protected again after its write-back is a
+/// source for uploads (`SOTC_LAZY_EAGER_SOURCE`, 0; `lazywb::after_write`):
+/// they copy its data from the mirror window on the GPU, as for lazy ranges,
+/// instead of the ring copier reading guest memory -- a fault counted as a
+/// CPU access, which kept the title's large GPU-written ranges eager for
+/// good, written back every batch (STATUS gap 7, 2026-10-29). 1 (run
+/// 20261029-114245): uploads from mirror windows 4x (273,672 vs 69,227 in a
+/// session), copy-ins left out 343 vs 31 MiB, but written back the same (Malus
+/// 190 vs 194-199 MiB a second) and frames too (Malus 101.2 ms; the Shrine
+/// in-run 92.3 / 93.3 vs 92.4 / 92.6 ms, run -115526).
+pub const LAZY_EAGER_SOURCE: usize = 231;
 
-const TABLE: [(&str, &str, i64); 230] = [
+const TABLE: [(&str, &str, i64); 232] = [
     ("inbatch", "SOTC_INBATCH_WAITS", 1),
     ("batch_max", "SOTC_BATCH_MAX", 128),
     ("batch_idle", "SOTC_BATCH_IDLE", 64),
@@ -1747,6 +1768,8 @@ const TABLE: [(&str, &str, i64); 230] = [
     ("lazy_unlocked", "SOTC_LAZY_UNLOCKED", 0),
     ("lazy_small_kib", "SOTC_LAZY_SMALL_KIB", 256),
     ("lazy_own_free", "SOTC_LAZY_OWN_FREE", 0),
+    ("vcache_held_reads", "SOTC_VCACHE_HELD_READS", 0),
+    ("lazy_eager_source", "SOTC_LAZY_EAGER_SOURCE", 0),
 ];
 const UNSET: i64 = i64::MIN;
 static VALUES: [AtomicI64; TABLE.len()] = [const { AtomicI64::new(UNSET) }; TABLE.len()];

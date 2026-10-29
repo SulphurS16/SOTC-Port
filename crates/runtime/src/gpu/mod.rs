@@ -2091,7 +2091,7 @@ fn perf_log(prev: &mut Option<PerfSnap>) {
             static LAST_RNS: AtomicU64 = AtomicU64::new(0);
             let (r, rns) = (render::WB_RESETS.load(Ordering::Relaxed), render::WB_RESET_NS.load(Ordering::Relaxed));
             let (resets, reset_ns) = (r - LAST_R.swap(r, Ordering::Relaxed), rns - LAST_RNS.swap(rns, Ordering::Relaxed));
-            crate::info!("write-backs/s: {} MiB registered in {} ranges, {} MiB written back in {} ms (write-watch resets: {resets} in {} ms); largest: {}", total >> 20, wbs.iter().map(|u| u.1).sum::<u64>(), done >> 20, took / 1_000_000, reset_ns / 1_000_000, top.join(", "));
+            crate::info!("write-backs/s: {} MiB registered in {} ranges, {} MiB written back in {} ms (write-watch resets: {resets} in {} ms); small reads from the mirror {}; largest: {}", total >> 20, wbs.iter().map(|u| u.1).sum::<u64>(), done >> 20, took / 1_000_000, reset_ns / 1_000_000, render::HELD_READS.swap(0, Ordering::Relaxed), top.join(", "));
         }
     }
     *prev = Some(now);
