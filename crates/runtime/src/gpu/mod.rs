@@ -1756,6 +1756,14 @@ fn perf_log(prev: &mut Option<PerfSnap>) {
             let h: [u64; 5] = std::array::from_fn(|i| writes::HV_STATS[i].swap(0, Ordering::Relaxed));
             let b: [u64; 4] = std::array::from_fn(|i| writes::BULK_STATS[i].swap(0, Ordering::Relaxed));
             let wt: [u64; 3] = std::array::from_fn(|i| writes::WW_TIMES[i].swap(0, Ordering::Relaxed));
+            let ds: [(u64, u64); 2] = std::array::from_fn(|i| (render::DRAW_SPLIT[i].0.swap(0, Ordering::Relaxed), render::DRAW_SPLIT[i].1.swap(0, Ordering::Relaxed)));
+            let per = |(t, n): (u64, u64)| if n == 0 { 0.0 } else { t as f64 / hz * 1e6 / n as f64 };
+            crate::info!("draws/s by binding memo: memo {} x {:.1} us, others {} x {:.1} us", ds[0].1, per(ds[0]), ds[1].1, per(ds[1]));
+            for (i, name) in ["memo", "other"].iter().enumerate() {
+                let n = ds[i].1.max(1) as f64;
+                let ph: Vec<String> = render::DRAW_PHASES.iter().enumerate().map(|(k, pn)| format!("{pn} {:.2}", render::DRAW_SPLIT_PHASES[i][k].swap(0, Ordering::Relaxed) as f64 / hz * 1e6 / n)).collect();
+                crate::info!("{name} draws µs/draw by phase: {}", ph.join(", "));
+            }
             crate::info!("buffer binding steps/s: {}; read-only copies an earlier batch could have served (SOTC_PERF=2): {} same CPU epoch (1..6+ batches back: {}), {} same required epoch; mirror binding cache {} of {} ({} after a recheck); validation harvests {} ({} kernel calls, {} pages, {} written pages found, {} found none); bulk rounds {} ({} kernel calls, {} pages, {} written pages found); write tracker wall ms: bulk rounds {:.1} (arming inside: see last), validation harvests {:.1}, cold-block arming {:.1}", parts.join("; "), x[0], xb.join("/"), x[1], v[0], v[1], v[2], h[0], h[1], h[2], h[3], h[4], b[0], b[1], b[2], b[3], wt[0] as f64 / 1e6, wt[1] as f64 / 1e6, wt[2] as f64 / 1e6);
             let miss: Vec<String> = (0..2)
                 .map(|c| {

@@ -3083,6 +3083,9 @@ pub(super) struct BatchCtx {
     last_dispatch_sig: Option<(u64, Vec<ResolvedRes>, std::sync::Arc<shaders::StageInfo>, u64, u64, Vec<u32>)>,
     /// SOTC_PERF: the previous draw's bindings (`DRAW_REPEATS`).
     last_draw_sig: Option<DrawSig>,
+    /// The draw being recorded took the bindings of the draw before it
+    /// (`bind_memo`; SOTC_PERF: `DRAW_SPLIT`).
+    memo_draw: bool,
     /// The last draw's bindings, for the next one (`tune bind_memo`).
     bind_memo: Option<Box<BindMemo>>,
     /// The last dispatch's bindings for a repeat (`tune cs_memo`).
@@ -4052,6 +4055,7 @@ fn new_batch_ctx(c: &'static super::vk::Ctx, ring_bytes: u64, dring_bytes: u64, 
                 work_seq: 0,
                 last_dispatch_sig: None,
                 last_draw_sig: None,
+                memo_draw: false,
                 bind_memo: None,
                 cs_memo: None,
                 memo_spare: None,
@@ -12662,6 +12666,7 @@ impl Renderer {
             self.begin();
             if self.cx.batch == m.key.batch {
                 from_memo = self.memo_descriptors(set_layout, &stages, m)?;
+                self.cx.memo_draw = from_memo.is_some();
             }
         }
         // (`bind_memo 2`: the draw binds what it resolves anew; the memo it
@@ -16987,6 +16992,7 @@ impl Hooks for VkHooks {
         if matches!(crate::tune::get(crate::tune::SKIP_CMDS), 1 | 2) {
             return;
         }
+        let t_all = if perf_on() { tsc() } else { 0 };
         // Shader preparation reads registers and guest memory only: before
         // the lock (its reads are checked under it). Not for patches.
         let prim = cp.regs.uconfig[(0xC242 - 0xC000) as usize];
@@ -17027,11 +17033,23 @@ impl Hooks for VkHooks {
             r.classify_stale(s);
         }
         r.cx.pre_draw = pre;
+        r.cx.memo_draw = false;
+        let dp0 = r.dprof;
         if let Err(e) = r.draw_inner(cp, kind, count, index_addr) {
             r.skipped += 1;
             r.report(format!("draw skipped: {e}"));
         }
         r.maybe_submit();
+        // (SOTC_PERF: the whole draw, taking its prepared result included, by
+        // whether it took the bindings of the draw before it.)
+        if t_all != 0 && cp.queue == 0 {
+            let i = if r.cx.memo_draw { 0 } else { 1 };
+            DRAW_SPLIT[i].0.fetch_add(tsc().wrapping_sub(t_all), std::sync::atomic::Ordering::Relaxed);
+            DRAW_SPLIT[i].1.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            for (k, a) in DRAW_SPLIT_PHASES[i].iter().enumerate() {
+                a.fetch_add(r.dprof[k].wrapping_sub(dp0[k]), std::sync::atomic::Ordering::Relaxed);
+            }
+        }
     }
     fn dispatch(&mut self, cp: &CommandProcessor, x: u32, y: u32, z: u32) {
         let skip = crate::tune::get(crate::tune::SKIP_CMDS);
@@ -17255,6 +17273,11 @@ pub static DEPTH_VIEWS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::
 /// Color targets sampled through a smaller T# (`shadow_view`): shadow copies
 /// made, lookups read only by texel loads, of them served by the target.
 pub static SHADOW_VIEWS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+/// SOTC_PERF: graphics-queue draws (time-stamp ticks, count) that took the
+/// bindings of the draw before them (`bind_memo`), and the others.
+pub static DRAW_SPLIT: [(std::sync::atomic::AtomicU64, std::sync::atomic::AtomicU64); 2] = [const { (std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0)) }; 2];
+/// SOTC_PERF: `DRAW_SPLIT`'s draws' `draw_inner` phases (ticks, `DRAW_PHASES`).
+pub static DRAW_SPLIT_PHASES: [[std::sync::atomic::AtomicU64; 8]; 2] = [const { [const { std::sync::atomic::AtomicU64::new(0) }; 8] }; 2];
 /// `tune rt_visible` (`to_visible`): render targets replaced by images of
 /// their visible size, of them by an image there already, not replaced (the
 /// surfaces differ), lookups through a T# larger than a replaced one,
