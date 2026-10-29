@@ -1033,6 +1033,15 @@ fn gfx_thread() {
                 );
                 wbprobe::report();
                 lazywb::report();
+                // (Buffer bindings by 16 MiB region since the last report.)
+                if let Some(m) = render::BIND_REGIONS.lock().take() {
+                    let mut v: Vec<(u64, (u64, u64))> = m.into_iter().collect();
+                    v.sort_by(|a, b| b.1 .0.cmp(&a.1 .0));
+                    let per_us = render::TSC_PER_US.load(Ordering::Relaxed).max(1) as f64;
+                    let total: u64 = v.iter().map(|x| x.1 .0).sum();
+                    let top: Vec<String> = v.iter().take(12).map(|(k, (t, n))| format!("{:#x}: {n} x {:.2} us ({:.0}%)", k << 24, *t as f64 / per_us / *n as f64, 100.0 * *t as f64 / total.max(1) as f64)).collect();
+                    crate::info!("buffer bindings by 16 MiB region since the last report ({} regions, {:.0} ms): {}", v.len(), total as f64 / per_us / 1e3, top.join(", "));
+                }
                 cpuwatch::report();
                 let mut sites: Vec<(u32, u64)> = render::FLUSH_SITES.lock().take().unwrap_or_default().into_iter().collect();
                 sites.sort_by(|a, b| b.1.cmp(&a.1));
@@ -1991,6 +2000,16 @@ fn perf_log(prev: &mut Option<PerfSnap>) {
             let ih: [u64; 4] = std::array::from_fn(|i| render::IMG_HOLDS[i].swap(0, Ordering::Relaxed));
             if ih.iter().any(|&n| n != 0) {
                 recorder.push_str(&format!("; lock holds with the image state: graphics {} of {}, compute queues {} of {}", ih[1], ih[0] + ih[1], ih[3], ih[2] + ih[3]));
+            }
+            // (The shared state's guards per renderer instance: holds and waits.)
+            let sl: [[u64; 8]; 2] = std::array::from_fn(|i| std::array::from_fn(|k| render::SHARED_LOCKS[i][k].swap(0, Ordering::Relaxed)));
+            if sl.iter().flatten().any(|&n| n != 0) {
+                let ms = |t: u64| t as f64 / hz * 1e3;
+                crate::info!(
+                    "shared state/s by renderer (graphics / compute): memory model held {:.1} ms in {} / {:.1} ms in {}, waited {:.1} ms in {} / {:.1} ms in {}; image state held {:.1} ms in {} / {:.1} ms in {}, waited {:.1} ms in {} / {:.1} ms in {}",
+                    ms(sl[0][0]), sl[0][1], ms(sl[1][0]), sl[1][1], ms(sl[0][2]), sl[0][3], ms(sl[1][2]), sl[1][3],
+                    ms(sl[0][4]), sl[0][5], ms(sl[1][4]), sl[1][5], ms(sl[0][6]), sl[0][7], ms(sl[1][6]), sl[1][7]
+                );
             }
             // (Two renderer instances: batches by instance, submissions of one
             // instance's open batch for the other, by rule.)

@@ -3358,6 +3358,9 @@ pub struct Renderer {
     pub dsub: [u64; 6],
     /// Buffer bindings by path (`BUFFER_PATHS`): ticks and count.
     pub bsub: [u64; 11],
+    /// SOTC_PERF: buffer bindings by 16 MiB region of their base: TSC ticks,
+    /// count (merged into `BIND_REGIONS` every 4,096 commands).
+    bind_regions: FastMap<u64, (u64, u64)>,
     pub bcnt: [u64; 11],
     /// Synchronizing flushes by reason (see FLUSH_REASONS).
     pub flushes: [u64; 6],
@@ -3529,6 +3532,9 @@ pub struct Renderer {
     mem_g: Option<parking_lot::MutexGuard<'static, MemModel>>,
     /// The shared image state's guard while this renderer uses it (`img!`).
     img_g: Option<parking_lot::MutexGuard<'static, ImgState>>,
+    /// SOTC_PERF: when `mem_g` and `img_g` were taken (TSC; `SHARED_LOCKS`).
+    mem_t0: u64,
+    img_t0: u64,
     /// The recording context in use (`BatchCtx`): the graphics queue's, or
     /// while a compute CP records, the compute queues' (`select_ctx`).
     cx: Box<BatchCtx>,
@@ -3691,6 +3697,41 @@ fn lock_mem() -> parking_lot::MutexGuard<'static, MemModel> {
     MEM_CELL.get().expect("renderer not initialized").lock()
 }
 
+/// SOTC_PERF: buffer bindings by 16 MiB region of their base (`base >> 24`):
+/// TSC ticks, count -- where the binding work goes (the title's per-frame
+/// pool against static data).
+pub static BIND_REGIONS: parking_lot::Mutex<Option<FastMap<u64, (u64, u64)>>> = parking_lot::Mutex::new(None);
+
+/// SOTC_PERF: the shared state's guards per renderer instance: the memory
+/// model's holds (TSC ticks, count), waits for it (ticks, count), then the
+/// image state's the same -- how much of the commands' time the two
+/// renderers (`cs_inst`) cannot overlap.
+pub static SHARED_LOCKS: [[std::sync::atomic::AtomicU64; 8]; 2] = [const { [const { std::sync::atomic::AtomicU64::new(0) }; 8] }; 2];
+
+/// `lock_mem` for renderer instance `inst`, its wait counted (SOTC_PERF).
+fn lock_mem_timed(inst: usize) -> parking_lot::MutexGuard<'static, MemModel> {
+    if !perf_on() {
+        return lock_mem();
+    }
+    if let Some(g) = MEM_CELL.get().expect("renderer not initialized").try_lock() {
+        return g;
+    }
+    let t0 = tsc();
+    let g = lock_mem();
+    SHARED_LOCKS[inst & 1][2].fetch_add(tsc().wrapping_sub(t0), std::sync::atomic::Ordering::Relaxed);
+    SHARED_LOCKS[inst & 1][3].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    g
+}
+
+/// Counts a shared guard's hold (`SHARED_LOCKS`): `k` 0 the memory model's,
+/// 4 the image state's.
+fn note_shared_hold(inst: u8, k: usize, t0: u64) {
+    if perf_on() && t0 != 0 {
+        SHARED_LOCKS[inst as usize & 1][k].fetch_add(tsc().wrapping_sub(t0), std::sync::atomic::Ordering::Relaxed);
+        SHARED_LOCKS[inst as usize & 1][k + 1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 /// The memory model for this renderer: its guard, taken on first use and
 /// held until the renderer lock is released (or `release_shared`). (The
 /// write tracker's per-command fields are this renderer's whenever it holds
@@ -3698,7 +3739,8 @@ fn lock_mem() -> parking_lot::MutexGuard<'static, MemModel> {
 macro_rules! mem {
     ($s:expr) => {{
         if $s.mem_g.is_none() {
-            let mut g = lock_mem();
+            let mut g = lock_mem_timed($s.inst as usize);
+            $s.mem_t0 = if perf_on() { tsc() } else { 0 };
             g.writes.required = $s.cx.required_epoch;
             g.writes.required_clock = $s.cx.required_clock;
             g.writes.class = $s.cx.req_class;
@@ -3809,11 +3851,23 @@ macro_rules! img {
                 Some(g) => g,
                 None => {
                     if after_mem && cs_separate() {
+                        note_shared_hold($s.inst, 0, $s.mem_t0);
                         $s.mem_g = None;
                     }
-                    lock_img(compute, after_mem, line!())
+                    let t0 = if perf_on() { tsc() } else { 0 };
+                    let g = lock_img(compute, after_mem, line!());
+                    if t0 != 0 {
+                        let w = tsc().wrapping_sub(t0);
+                        // (Only waits worth counting: an uncontended lock is ~100 ticks.)
+                        if w > 2000 {
+                            SHARED_LOCKS[$s.inst as usize & 1][6].fetch_add(w, std::sync::atomic::Ordering::Relaxed);
+                            SHARED_LOCKS[$s.inst as usize & 1][7].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        }
+                    }
+                    g
                 }
             };
+            $s.img_t0 = if perf_on() { tsc() } else { 0 };
             $s.img_g = Some(g);
         }
         &mut **$s.img_g.as_mut().unwrap()
@@ -5160,6 +5214,7 @@ impl Renderer {
         cprof_n: [0; 2],
         dsub: [0; 6],
         bsub: [0; 11],
+        bind_regions: FastMap::default(),
         bcnt: [0; 11],
         ring_retries: 0,
         own_staging: 0,
@@ -5202,6 +5257,8 @@ impl Renderer {
         edge_skips: 0,
         mem_g: None,
         img_g: None,
+        mem_t0: 0,
+        img_t0: 0,
         cx: Box::new(cx),
         cx_park: Box::new(cx_park),
         cx_cs: false,
@@ -5389,9 +5446,25 @@ impl Renderer {
 
     /// Drops the shared-state guards this renderer holds.
     fn release_shared(&mut self) {
+        // (SOTC_PERF: buffer bindings by region, merged now and then.)
+        if !self.bind_regions.is_empty() && (self.bind_regions.len() >= 64 || self.bind_regions.values().map(|v| v.1).sum::<u64>() >= 4096) {
+            let mut g = BIND_REGIONS.lock();
+            let m = g.get_or_insert_with(FastMap::default);
+            for (k, v) in self.bind_regions.drain() {
+                let e = m.entry(k).or_default();
+                e.0 += v.0;
+                e.1 += v.1;
+            }
+        }
         if perf_on() {
             let i = (self.cx.cmd_queue != 0) as usize * 2 + self.img_g.is_some() as usize;
             IMG_HOLDS[i].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        if self.mem_g.is_some() {
+            note_shared_hold(self.inst, 0, self.mem_t0);
+        }
+        if self.img_g.is_some() {
+            note_shared_hold(self.inst, 4, self.img_t0);
         }
         self.mem_g = None;
         self.img_g = None;
@@ -11020,6 +11093,9 @@ impl Renderer {
         // binding index, base, size - for `SLOW_BINDINGS`.)
         let slow = perf && shader_stats();
         let mut last_buf = (0u8, 0u64, 0usize, 0u64, 0u64);
+        // (SOTC_PERF: the 16 MiB region of the buffer binding being timed,
+        // `BIND_REGIONS`.)
+        let mut last_region = 0u64;
         // (`tune bind_memo`: a draw's bindings kept for the next draw when
         // they are all reads of guest memory the memo can watch; the SGPR
         // data entries are written anew then.)
@@ -11050,6 +11126,9 @@ impl Renderer {
                         if slow {
                             note_slow_binding(last_buf, bpath, t.wrapping_sub(tb));
                         }
+                        let e = self.bind_regions.entry(last_region).or_default();
+                        e.0 += t.wrapping_sub(tb);
+                        e.1 += 1;
                     }
                     tb = t;
                 }
@@ -11079,6 +11158,7 @@ impl Renderer {
                         // (This binding is the resource's: `buffer_written` reduced.)
                         let written = p.info.written_buffers.contains(&i);
                         bpath = 0;
+                        last_region = v.base >> 24;
                         if memo {
                             // (What the binding reads: mirror bindings end
                             // at their window's end, ring copies before.)
