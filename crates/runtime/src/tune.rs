@@ -936,12 +936,17 @@ pub const PREFETCH_NEXT: usize = 145;
 pub const CS_ON_GFX: usize = 146;
 
 /// How long (us) a compute queue's thread leaves its work to the graphics CP
-/// (`cs_on_gfx`; `SOTC_CS_DEFER_US`, 2000). Stepping in sooner mostly made the
-/// graphics CP park on the renderer lock behind its dispatches (~6.6% of the
-/// graphics thread in a Shrine profile, run 20261026-220608); in-run A/Bs at
-/// the same clock (runs 20261026-222146, -225533): 2000 against 300 4-8%
-/// shorter frames in every round at Gaius and 7-13% in three of four in the
-/// Shrine; 8000 against 2000 0-6% in the Shrine, mixed at Gaius.
+/// (`cs_on_gfx`; `SOTC_CS_DEFER_US`, 8000 since 2026-10-30, 2000 before).
+/// Stepping in sooner mostly made the graphics CP park on the renderer lock
+/// behind its dispatches (~6.6% of the graphics thread in a Shrine profile,
+/// run 20261026-220608); in-run A/Bs at the same clock (runs 20261026-222146,
+/// -225533): 2000 against 300 4-8% shorter frames in every round at Gaius
+/// and 7-13% in three of four in the Shrine; 8000 against 2000 0-6% in the
+/// Shrine, mixed at Gaius. With the day's followers (runs 20261029-225647,
+/// -231319): 8000 against 2000 better in six of eight rounds (the Shrine at
+/// ~786 MHz -12.4, -2.5, -11.3, -4.5, +3.1, +1.4%; Gaius at 2.0 GHz -0.9,
+/// -0.8%); 32000 against 8000 -1.1, -1.4, -2.9% in the Shrine, -0.5, +3.5% at
+/// Gaius.
 pub const CS_DEFER_US: usize = 147;
 
 /// Command buffers are snapshotted at the title's submission and executed
@@ -1760,7 +1765,7 @@ const TABLE: [(&str, &str, i64); 238] = [
     ("page_seqs_small", "SOTC_PAGE_SEQS_SMALL", 1),
     ("prefetch_next", "SOTC_PREFETCH_NEXT", 1),
     ("cs_on_gfx", "SOTC_CS_ON_GFX", 1),
-    ("cs_defer_us", "SOTC_CS_DEFER_US", 2000),
+    ("cs_defer_us", "SOTC_CS_DEFER_US", 8000),
     ("pm4_capture", "SOTC_PM4_CAPTURE", 0),
     ("ww_round_log", "SOTC_WW_ROUND_LOG", 0),
     ("readback_kib", "SOTC_READBACK_KIB", 256),
