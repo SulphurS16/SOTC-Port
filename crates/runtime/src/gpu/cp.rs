@@ -563,6 +563,8 @@ pub struct CommandProcessor {
     /// follow`: a draw that only changed user data since the previous one,
     /// with none of these in between, takes that draw's prepared stages).
     pub impure: u64,
+    /// The opcode of the last such packet (SOTC_PERF: `FOLLOW_IMPURE`).
+    pub last_impure: u32,
 }
 
 /// Indirect draws a dry run prepared with implausible arguments (SOTC_PERF).
@@ -882,6 +884,7 @@ impl CommandProcessor {
             sync_seen: 0,
             last_sync: 0,
             impure: 0,
+            last_impure: 0,
         }
     }
 
@@ -1180,6 +1183,7 @@ impl CommandProcessor {
             && !(opcode == op::EVENT_WRITE && body.len() == 1)
         {
             self.impure += 1;
+            self.last_impure = opcode;
         }
         // (Events and cache acquires order the work before them at once; a
         // label wait once it is met, below.)

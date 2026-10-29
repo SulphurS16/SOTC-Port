@@ -1749,6 +1749,12 @@ fn perf_log(prev: &mut Option<PerfSnap>) {
                 fs[0], fs[1], fs[2], fs[3], fs[4], fs[5], fs[6], fs[7], fs[8], fs[9], fs[10], fs[11], fs[12], fs[13], fs[14], fs[15], fs[16], fs[17]
             );
         }
+        let mut fi: Vec<(u64, usize)> = (0..256).map(|i| (render::FOLLOW_IMPURE[i].swap(0, Ordering::Relaxed), i)).filter(|e| e.0 != 0).collect();
+        if !fi.is_empty() {
+            fi.sort_unstable_by(|a, b| b.cmp(a));
+            let l: Vec<String> = fi.iter().take(8).map(|&(n, op)| format!("{op:#x} {n}")).collect();
+            crate::info!("draws/s not following for a packet touching memory, by its opcode: {}", l.join(", "));
+        }
         let rb: [u64; 4] = std::array::from_fn(|i| render::RECENT_BINDS[i].swap(0, Ordering::Relaxed));
         if rb[0] != 0 {
             crate::info!("draws/s not taking the previous draw's bindings: {}; binding what one of the 32 before bound: in this batch, same epochs {}, in this batch {}, in an earlier batch {}", rb[0], rb[1], rb[2], rb[3]);

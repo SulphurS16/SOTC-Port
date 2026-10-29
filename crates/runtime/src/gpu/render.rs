@@ -2211,6 +2211,11 @@ pub static RECENT_BINDS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync:
 /// registers beside the user data, user data the stages depend on (12-17).
 pub static FOLLOW_STATS: [std::sync::atomic::AtomicU64; 18] = [const { std::sync::atomic::AtomicU64::new(0) }; 18];
 
+/// SOTC_PERF, `tune follow`: draws not followers for a packet between them
+/// and the draw before that may touch memory, by the last such packet's
+/// opcode.
+pub static FOLLOW_IMPURE: [std::sync::atomic::AtomicU64; 256] = [const { std::sync::atomic::AtomicU64::new(0) }; 256];
+
 /// `tune follow 2`: the stash's stages for a draw (`follow`) against those
 /// prepared for it as before (`fresh`), counted and the first differences
 /// logged.
@@ -17111,6 +17116,9 @@ impl VkHooks {
             return no(14);
         }
         if s.impure != cp.impure {
+            if perf {
+                FOLLOW_IMPURE[(cp.last_impure & 0xFF) as usize].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
             return no(15);
         }
         let sh = &cp.regs.sh[..0x80];
