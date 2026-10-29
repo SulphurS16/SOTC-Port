@@ -1559,8 +1559,21 @@ pub const LAZY_RETRY: usize = 232;
 /// 1,435-1,705 a second and CP sync waits 0 -> 78-130 ms; the graphics
 /// renderer still held the memory model 557 ms a second in ~207,000 holds.
 pub const SHARED_FINE: usize = 233;
+/// A compute dispatch the same as the one before it -- shader, resources,
+/// SGPR data, batch, required epoch, nothing invalidated in between -- binds
+/// that one's descriptors instead of resolving them again (`SOTC_CS_MEMO`, 0;
+/// render.rs `CsMemo`): ~2,700 a second in the Shrine and ~1,000 at Gaius
+/// repeat the dispatch before them by shader, resources and SGPR data, their
+/// descriptors ~21.6 us each at 2.0 GHz (STATUS gap 7). Measured (runs
+/// 20261029-131651, -132409, the Shrine): taken 0 times -- of ~2,900 kept a
+/// second ~1,100 were dropped by a write to a range they bind before the next
+/// dispatch (the CP writes their data in between: not the same dispatch) and
+/// ~1,300 dispatches not kept (a read overlapping a write, the per-frame
+/// pool's unbounded bindings among them); same-shader misses by resources
+/// ~1,500, by command ~200, by batch ~18 a second.
+pub const CS_MEMO: usize = 234;
 
-const TABLE: [(&str, &str, i64); 234] = [
+const TABLE: [(&str, &str, i64); 235] = [
     ("inbatch", "SOTC_INBATCH_WAITS", 1),
     ("batch_max", "SOTC_BATCH_MAX", 128),
     ("batch_idle", "SOTC_BATCH_IDLE", 64),
@@ -1795,6 +1808,7 @@ const TABLE: [(&str, &str, i64); 234] = [
     ("lazy_eager_source", "SOTC_LAZY_EAGER_SOURCE", 0),
     ("lazy_retry", "SOTC_LAZY_RETRY", 0),
     ("shared_fine", "SOTC_SHARED_FINE", 0),
+    ("cs_memo", "SOTC_CS_MEMO", 0),
 ];
 const UNSET: i64 = i64::MIN;
 static VALUES: [AtomicI64; TABLE.len()] = [const { AtomicI64::new(UNSET) }; TABLE.len()];

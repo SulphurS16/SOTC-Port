@@ -1815,6 +1815,12 @@ fn perf_log(prev: &mut Option<PerfSnap>) {
         if ss[0] != 0 {
             let dr: [u64; 5] = std::array::from_fn(|i| render::DRAW_REPEATS[i].swap(0, Ordering::Relaxed));
             let bm: [u64; 4] = std::array::from_fn(|i| render::BIND_MEMO_STATS[i].swap(0, Ordering::Relaxed));
+            // (`tune cs_memo`: dispatches that took the bindings of the one before them.)
+            let cm: [u64; 4] = std::array::from_fn(|i| render::CS_MEMO_STATS[i].swap(0, Ordering::Relaxed));
+            if cm.iter().any(|&n| n != 0) {
+                let mm: [u64; 8] = std::array::from_fn(|i| render::CS_MEMO_MISS[i].swap(0, Ordering::Relaxed));
+                crate::info!("dispatch memos/s (`tune cs_memo`): taken {}, kept {}, dropped by an invalidation {}, not kept {}; same shader missed by command {}, batch {}, required epoch {}, clock {}, mappings {}, resources {}, SGPR data {}, other {}", cm[0], cm[1], cm[2], cm[3], mm[0], mm[1], mm[2], mm[3], mm[4], mm[5], mm[6], mm[7]);
+            }
             let br: [u64; 5] = std::array::from_fn(|i| render::BIND_MEMO_REFUSED[i].swap(0, Ordering::Relaxed));
             let saved_ms = bm[3] as f64 / render::TSC_PER_US.load(Ordering::Relaxed).max(1) as f64 / 1000.0;
             let bv: [u64; 2] = std::array::from_fn(|i| render::BIND_MEMO_VERIFIED[i].swap(0, Ordering::Relaxed));

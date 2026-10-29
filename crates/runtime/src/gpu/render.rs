@@ -2148,6 +2148,45 @@ struct BindMemo {
     ranges: smallvec::SmallVec<[(u64, u64); 16]>,
 }
 
+/// A compute dispatch's bindings for the next command, when it is the same
+/// dispatch again (`tune cs_memo`): the same shader, resources and SGPR
+/// data, in the same batch, under the same required epoch and clock, with
+/// nothing it binds invalidated in between (`vcache_invalidate_src`).
+struct CsMemo {
+    /// The command (`BatchCtx::work_seq`) that resolved or last used it.
+    seq: u64,
+    batch: u64,
+    required: (u64, u64),
+    map_gen: u64,
+    addr: u64,
+    code_hash: u64,
+    set_layout: vk::DescriptorSetLayout,
+    resources: Vec<ResolvedRes>,
+    sgpr_data: Vec<u32>,
+    desc: MemoDesc,
+    /// Its hazard state after the descriptors (`cur_access` stays as it is).
+    cur_unknown: bool,
+    /// The guest ranges its bindings read or write (buffers to their
+    /// mapping's end at most, sampled textures): a write there drops it.
+    ranges: smallvec::SmallVec<[(u64, u64); 16]>,
+}
+
+/// `CsMemo`'s descriptors: the set (allocated from the batch's pool), or a
+/// copy of the push writes.
+enum MemoDesc {
+    Set(vk::DescriptorSet),
+    Push(super::rec::PushWrites),
+}
+
+/// SOTC_PERF (`tune cs_memo`): dispatches that took the bindings of the one
+/// before them, memos kept, memos dropped by an invalidation, dispatches
+/// not kept (special bindings, a read overlapping a write).
+pub static CS_MEMO_STATS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+/// SOTC_PERF: `cs_memo_take` misses for the same shader by the first
+/// condition failed: command, batch, required epoch, required clock, guest
+/// mappings, resources, SGPR data, other.
+pub static CS_MEMO_MISS: [std::sync::atomic::AtomicU64; 8] = [const { std::sync::atomic::AtomicU64::new(0) }; 8];
+
 /// SOTC_PERF frame tail: the batch that ends a frame (`tail_mark`) and when
 /// its fence signalled and its actions were performed (`tail_ns`).
 static TAIL_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
@@ -3046,6 +3085,8 @@ pub(super) struct BatchCtx {
     last_draw_sig: Option<DrawSig>,
     /// The last draw's bindings, for the next one (`tune bind_memo`).
     bind_memo: Option<Box<BindMemo>>,
+    /// The last dispatch's bindings for a repeat (`tune cs_memo`).
+    cs_memo: Option<Box<CsMemo>>,
     /// A memo no longer kept, its storage reused by the next one (a box and
     /// the stages' resource vectors were allocated and freed per draw:
     /// ~1% of the graphics thread in the Shrine, run 20261029-005918).
@@ -4007,6 +4048,7 @@ fn new_batch_ctx(c: &'static super::vk::Ctx, ring_bytes: u64, dring_bytes: u64, 
                 last_dispatch_sig: None,
                 last_draw_sig: None,
                 bind_memo: None,
+                cs_memo: None,
                 memo_spare: None,
                 memo_want: None,
                 verify_infos: None,
@@ -9454,6 +9496,13 @@ impl Renderer {
                 cx.bind_memo = None;
                 BIND_MEMO_STATS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
+            // (A dispatch's kept bindings, when they cover the range.)
+            if cx.cs_memo.as_ref().is_some_and(|m| m.ranges.iter().any(|&(a, z)| a < end && lo < z)) {
+                cx.cs_memo = None;
+                if perf_on() {
+                    CS_MEMO_STATS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
         }
         let (frame, seq) = (super::FRAMES.load(std::sync::atomic::Ordering::Relaxed), self.last_seq + 1);
         let m = mem!(self);
@@ -11778,6 +11827,119 @@ impl Renderer {
         };
         BindKey { vs, ps, layout, batch: self.cx.batch, ctx_gen, cpu_epoch, required: self.cx.required_epoch, epoch, gen_seq, newer_gen }
     }
+    /// The bindings of the dispatch before this one when it was the same
+    /// dispatch (`CsMemo`, `tune cs_memo`): its descriptors and hazard state.
+    fn cs_memo_take(&mut self, cs: &Prepared, set_layout: vk::DescriptorSetLayout) -> Option<(Descriptors, bool)> {
+        if crate::tune::get(crate::tune::CS_MEMO) == 0 {
+            return None;
+        }
+        let (seq, batch, required) = (self.cx.work_seq, self.cx.batch, (self.cx.required_epoch, self.cx.required_clock));
+        let map_gen = crate::mem::MAP_GEN.load(std::sync::atomic::Ordering::Acquire);
+        let m = self.cx.cs_memo.as_mut()?;
+        if m.seq + 1 != seq || m.batch != batch || m.required != required || m.map_gen != map_gen || m.addr != cs.addr || m.code_hash != cs.code_hash || m.set_layout != set_layout || m.resources != cs.resources || m.sgpr_data != cs.sgpr_data {
+            // (SOTC_PERF: the first condition that failed, for the same shader.)
+            if perf_on() && m.addr == cs.addr {
+                let why = if m.seq + 1 != seq {
+                    0
+                } else if m.batch != batch {
+                    1
+                } else if m.required.0 != required.0 {
+                    2
+                } else if m.required.1 != required.1 {
+                    3
+                } else if m.map_gen != map_gen {
+                    4
+                } else if m.resources != cs.resources {
+                    5
+                } else if m.sgpr_data != cs.sgpr_data {
+                    6
+                } else {
+                    7
+                };
+                CS_MEMO_MISS[why].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            return None;
+        }
+        m.seq = seq;
+        let cur_unknown = m.cur_unknown;
+        let d = match &m.desc {
+            MemoDesc::Set(set) => Descriptors::Set(*set),
+            MemoDesc::Push(w) => {
+                let w = w.clone();
+                let mut b = self.push_pool.pop().unwrap_or_default();
+                b.clear();
+                b.extend(w.iter().copied());
+                Descriptors::Push(b)
+            }
+        };
+        if perf_on() {
+            CS_MEMO_STATS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        Some((d, cur_unknown))
+    }
+
+    /// Keeps this dispatch's bindings for a repeat (`cs_memo_take`): direct
+    /// dispatches binding buffers, sampled images and samplers only (with
+    /// their SGPR data and page-mark tables), none of the buffers it reads
+    /// overlapping one it writes or an image it samples -- a repeat sees the
+    /// guest memory the first left, which its reads would not show.
+    fn cs_memo_keep(&mut self, cs: &Prepared, set_layout: vk::DescriptorSetLayout, direct: bool, d: &Descriptors) {
+        self.cx.cs_memo = None;
+        if crate::tune::get(crate::tune::CS_MEMO) == 0 {
+            return;
+        }
+        let special = cs.translated.out.bindings.iter().any(|b| !matches!(b.kind, BindingKind::Buffer(_) | BindingKind::Image(_) | BindingKind::Sampler(_) | BindingKind::SgprData | BindingKind::DirtyInfo | BindingKind::DirtyBits));
+        let mut ranges: smallvec::SmallVec<[(u64, u64); 16]> = smallvec::SmallVec::new();
+        let ok = direct && !special && cs.scatter.is_none() && cs.utility.is_none() && cs.tess == TessRole::None && ctx().ext_host.is_none() && {
+            let mut writes: smallvec::SmallVec<[(u64, u64); 8]> = smallvec::SmallVec::new();
+            let mut reads: smallvec::SmallVec<[(u64, u64); 16]> = smallvec::SmallVec::new();
+            for (i, r) in cs.resources.iter().enumerate() {
+                match r {
+                    ResolvedRes::Buffer(v) => {
+                        // (As bound: to the mapping's end at most.)
+                        let span = (v.base & !15, v.base.saturating_add(guest_extent(v.base, v.size().max(4))));
+                        if cs.info.written_buffers.contains(&i) {
+                            writes.push(span);
+                        } else {
+                            reads.push(span);
+                        }
+                    }
+                    ResolvedRes::Image(t) => reads.push((t.base, t.base.saturating_add(texture_span_bound(t)))),
+                    _ => {}
+                }
+            }
+            ranges.extend(writes.iter().chain(reads.iter()).copied());
+            !writes.iter().any(|&(a, b)| reads.iter().any(|&(c, e)| c < b && a < e))
+        };
+        if !ok {
+            if perf_on() {
+                CS_MEMO_STATS[3].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            return;
+        }
+        let desc = match d {
+            Descriptors::Set(set) => MemoDesc::Set(*set),
+            Descriptors::Push(w) => MemoDesc::Push((**w).clone()),
+        };
+        self.cx.cs_memo = Some(Box::new(CsMemo {
+            seq: self.cx.work_seq,
+            batch: self.cx.batch,
+            required: (self.cx.required_epoch, self.cx.required_clock),
+            map_gen: crate::mem::MAP_GEN.load(std::sync::atomic::Ordering::Acquire),
+            addr: cs.addr,
+            code_hash: cs.code_hash,
+            set_layout,
+            resources: cs.resources.clone(),
+            sgpr_data: cs.sgpr_data.clone(),
+            desc,
+            cur_unknown: self.cx.cur_unknown,
+            ranges,
+        }));
+        if perf_on() {
+            CS_MEMO_STATS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
 
     /// The bindings of the command before this draw, when that was a draw
     /// binding the same resources under the same state (`tune bind_memo`);
@@ -13641,33 +13803,48 @@ impl Renderer {
         }
         let (pipeline, layout, set_layout, pslot) = self.cs_pipes.get_mut(&key).unwrap().take()?;
         phase!(1);
-        let (host, dev) = self.binding_bytes(&[&cs]);
-        let tex = self.texture_upload_estimate(&[&cs]);
-        self.reserve(host + tex, dev);
-        self.prepare_guest_reads(&[&cs]);
-        if shared_fine() {
-            self.release_shared();
-        }
-        self.begin();
-        // (Before the descriptors: nothing of the dispatch is recorded yet
-        // when this declines.)
-        let args_slot = match indirect {
-            Some(a) => match self.indirect_args(a)? {
-                Some(slot) => Some(slot),
-                None => {
-                    self.cx.declined_cs = Some(cs);
-                    return Ok(false);
+        // (`tune cs_memo`: the same dispatch as the one before it binds what
+        // that one bound.)
+        let memo = if indirect.is_none() { self.cs_memo_take(&cs, set_layout) } else { None };
+        let (set, wb_before, args_slot) = match memo {
+            Some((d, cur_unknown)) => {
+                self.begin();
+                self.cx.cur_unknown = cur_unknown;
+                phase!(2);
+                (d, self.cx.writebacks.len() + self.cx.zc_writes.len(), None)
+            }
+            None => {
+                let (host, dev) = self.binding_bytes(&[&cs]);
+                let tex = self.texture_upload_estimate(&[&cs]);
+                self.reserve(host + tex, dev);
+                self.prepare_guest_reads(&[&cs]);
+                if shared_fine() {
+                    self.release_shared();
                 }
-            },
-            None => None,
+                self.begin();
+                // (Before the descriptors: nothing of the dispatch is recorded yet
+                // when this declines.)
+                let args_slot = match indirect {
+                    Some(a) => match self.indirect_args(a)? {
+                        Some(slot) => Some(slot),
+                        None => {
+                            self.cx.declined_cs = Some(cs);
+                            return Ok(false);
+                        }
+                    },
+                    None => None,
+                };
+                self.cx.cur_unknown = true;
+                phase!(2);
+                let sd = shader_stats().then(|| (unsafe { core::arch::x86_64::_rdtsc() }, self.bcnt, self.bsub, self.dsub));
+                let (set, wb_before) = self.descriptors_with_retry(set_layout, &[&cs])?;
+                if let Some(sd) = sd {
+                    self.note_shader_desc(1 + class as u8, cs.addr, sd);
+                }
+                self.cs_memo_keep(&cs, set_layout, indirect.is_none(), &set);
+                (set, wb_before, args_slot)
+            }
         };
-        self.cx.cur_unknown = true;
-        phase!(2);
-        let sd = shader_stats().then(|| (unsafe { core::arch::x86_64::_rdtsc() }, self.bcnt, self.bsub, self.dsub));
-        let (set, wb_before) = self.descriptors_with_retry(set_layout, &[&cs])?;
-        if let Some(sd) = sd {
-            self.note_shader_desc(1 + class as u8, cs.addr, sd);
-        }
         if shared_fine() {
             self.release_shared();
         }
