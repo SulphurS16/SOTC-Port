@@ -119,12 +119,18 @@ pub fn arm(lo: u64, hi: u64) -> bool {
     })
 }
 
+/// Blocks were made writable again since the tracker last took them (set
+/// with each under STATE; `take_disarmed` skips the lock without them: it
+/// runs for every validation harvest, ~1,400 a second).
+static ANY_DISARMED: AtomicBool = AtomicBool::new(false);
+
 /// The blocks made writable again since the last call.
 pub fn take_disarmed(out: &mut Vec<u64>) {
-    if !ACTIVE.load(Ordering::Relaxed) {
+    if !ACTIVE.load(Ordering::Relaxed) || !ANY_DISARMED.load(Ordering::Acquire) {
         return;
     }
     let mut g = STATE.lock();
+    ANY_DISARMED.store(false, Ordering::Relaxed);
     out.append(&mut g.disarmed);
 }
 
@@ -138,6 +144,7 @@ fn restore(g: &mut State, lo: u64, hi: u64) {
         g.armed.remove(&b);
         protect(b << BLOCK_SHIFT, (b + 1) << BLOCK_SHIFT, PAGE_READWRITE);
         g.disarmed.push(b);
+        ANY_DISARMED.store(true, Ordering::Release);
         g.restores += 1;
     }
 }

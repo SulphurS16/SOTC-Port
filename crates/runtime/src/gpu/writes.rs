@@ -596,7 +596,7 @@ impl WriteTracker {
         while b <= last {
             let c = b >> (CHUNK_SHIFT - BLOCK_SHIFT);
             let unmapped = if only_mapped { !self.mapped_bits(c) } else { 0 };
-            let q = self.queried.entry(c).or_insert([0; CHUNK_BLOCKS]);
+            let q = self.queried.entry(c).or_insert_with(|| [0; CHUNK_BLOCKS]);
             // (Armed blocks: unwritten until a write faults; so are blocks
             // the lazy write-back keeps inaccessible.)
             let armed = if watching { self.watch.get(&c).map_or(0, |w| w.armed | (w.refused & skip)) } else { 0 };
