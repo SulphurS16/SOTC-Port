@@ -942,10 +942,17 @@ pub fn fault(addr: u64, exec: bool, who: impl FnOnce() -> String) -> bool {
                         }
                     }
                 }
+                // (`tune lazy_own_free`: our own threads reading an eager
+                // range -- guest memory current there -- is no strike: the
+                // ring copier's uploads made the title's large GPU-written
+                // ranges eager for good, copied back every batch, while
+                // uploads take lazy ranges' data from the mirror window. A
+                // touch that reads a lazy range back still counts.)
+                let touched = !(ours && crate::tune::get(crate::tune::LAZY_OWN_FREE) != 0 && g.entries[&lo].lazy.is_none());
                 if carving {
                     carve(&mut g, lo, addr);
-                } else if crate::tune::get(crate::tune::LAZY_UNLOCKED) == 0 || !resolve_unlocked(&mut g, lo, true) {
-                    resolve(&mut g, lo, true);
+                } else if crate::tune::get(crate::tune::LAZY_UNLOCKED) == 0 || !resolve_unlocked(&mut g, lo, touched) {
+                    resolve(&mut g, lo, touched);
                 }
                 return true;
             }

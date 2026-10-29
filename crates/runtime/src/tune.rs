@@ -1502,8 +1502,21 @@ pub const LAZY_UNLOCKED: usize = 227;
 /// without the remembered starts) readbacks 17.2 -> 13.6 a second, 6.4 -> 1.4
 /// MiB, 54 -> 37 ms; frame median 153.9 -> 149.4 ms, p90 180.7 -> 173.5.
 pub const LAZY_SMALL_KIB: usize = 228;
+/// Our own threads reading a lazy write-back range whose guest memory is
+/// current (eager) count no strike (`SOTC_LAZY_OWN_FREE`, 0; 0: every access
+/// does; `lazywb::fault`): the ring copier's uploads touched the title's large
+/// GPU-written ranges four times and made them eager for good -- written back
+/// every batch: 86 MB over 120 traced submissions in the Shrine, 160 MB at
+/// Malus (run 20261029-103746), write-back copies 3.1-5.5 ms of GPU time a
+/// frame (run -102930) -- while uploads take a lazy range's data from its
+/// mirror window. A touch that reads a lazy range back still counts. 1 vs 0
+/// in two sessions at 2.0 GHz (runs -110007, -104924, counters on): Malus
+/// 166.3 vs 101.0 ms frame median -- written back 126 vs 194 MiB a second,
+/// but the completion side's write-back and readback time 241 vs 136 ms a
+/// second: the uploads do not all come from the mirror, the rest read back.
+pub const LAZY_OWN_FREE: usize = 229;
 
-const TABLE: [(&str, &str, i64); 229] = [
+const TABLE: [(&str, &str, i64); 230] = [
     ("inbatch", "SOTC_INBATCH_WAITS", 1),
     ("batch_max", "SOTC_BATCH_MAX", 128),
     ("batch_idle", "SOTC_BATCH_IDLE", 64),
@@ -1733,6 +1746,7 @@ const TABLE: [(&str, &str, i64); 229] = [
     ("ww_bridge", "SOTC_WW_BRIDGE", 4),
     ("lazy_unlocked", "SOTC_LAZY_UNLOCKED", 0),
     ("lazy_small_kib", "SOTC_LAZY_SMALL_KIB", 256),
+    ("lazy_own_free", "SOTC_LAZY_OWN_FREE", 0),
 ];
 const UNSET: i64 = i64::MIN;
 static VALUES: [AtomicI64; TABLE.len()] = [const { AtomicI64::new(UNSET) }; TABLE.len()];
