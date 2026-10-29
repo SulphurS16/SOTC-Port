@@ -25,6 +25,8 @@ struct Entry {
     /// `CommandProcessor::command_pos` of the dispatch packet.
     pos: u64,
     key: u64,
+    /// The CPU epoch the shader code was checked in (`take`).
+    epoch: u64,
     prep: Result<Prepared, String>,
     log: shaders::DryLog,
 }
@@ -82,7 +84,8 @@ impl CsHooks<'_> {
         if q.len() >= MAX_RESULTS {
             q.pop_front();
         }
-        q.push_back(Entry { pos: cp.command_pos(), key, prep, log });
+        let epoch = super::REQUIRED_EPOCH.with(|r| r.get());
+        q.push_back(Entry { pos: cp.command_pos(), key, epoch, prep, log });
         STATS[0].fetch_add(1, Ordering::Relaxed);
     }
 }
@@ -221,8 +224,10 @@ pub fn take(ahead: &Ahead, regs: &Regs, pos: u64, rung: impl FnOnce() -> u64) ->
         q.drain(..i);
         q.pop_front()?
     };
+    // (Code checked in a CPU epoch no older than the compute queues' now
+    // holds: unchanged since - as the graphics CP's results, `prepahead`.)
     let code = match &e.prep {
-        Ok(p) => shaders::code_hash_now(&StageRegs { stage: Stage::Compute, regs }) == Some(p.code_hash),
+        Ok(p) => e.epoch >= super::CS_EPOCH.load(Ordering::Acquire) || shaders::code_hash_now(&StageRegs { stage: Stage::Compute, regs }) == Some(p.code_hash),
         Err(_) => false,
     };
     if e.key != super::prepahead::dispatch_key(regs) || !code || !shaders::dry_valid(&e.log) {
