@@ -1157,7 +1157,8 @@ impl CommandProcessor {
             }
             _ => 0,
         };
-        // (`tune follow`: register writes, draws, markers, cache events and
+        // (`tune follow`: register writes - DMA_DATA into registers too, the
+        // title's per-draw L2 prefetches -, draws, markers, cache events and
         // acquires leave memory alone - not events that store a count or
         // sample to an address -; a flip wait lets the title's CPU go on.)
         if !matches!(
@@ -1181,6 +1182,7 @@ impl CommandProcessor {
                 | op::PFP_SYNC_ME
         ) && !(opcode == op::NOP && body.first() != Some(&pm4::marker::WAIT_FLIP))
             && !(opcode == op::EVENT_WRITE && body.len() == 1)
+            && !(opcode == op::DMA_DATA && body.get(5).is_some_and(|&w| w & (1 << 27) != 0))
         {
             self.impure += 1;
             self.last_impure = opcode;
@@ -2278,6 +2280,11 @@ impl CommandProcessor {
             if src_sel == 0 && !sas && !saic && !daic && words != 0 && guest_ok(src, bytes) && !reg_watching() && crate::tune::get(crate::tune::DMA_REG_BULK) != 0 {
                 if let Some(run) = self.regs.run_mut(reg, words) {
                     unsafe { std::ptr::copy_nonoverlapping(src as *const u8, run.as_mut_ptr() as *mut u8, words as usize * 4) };
+                    // (Context registers written: their generation moves, as
+                    // for register writes.)
+                    if (0xA000..0xA400).contains(&reg) {
+                        self.regs.ctx_gen += 1;
+                    }
                     return;
                 }
             }
