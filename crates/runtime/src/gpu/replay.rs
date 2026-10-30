@@ -500,6 +500,8 @@ fn drive(iterations: u32, ab: Option<(String, i64, i64)>) {
     CPU_PASSED.lock().clear();
     *RESTORED.lock() = Some(before.iter().flat_map(|(a, b)| (*a & !7..*a + b.len() as u64).step_by(8)).collect());
     let mut runs: Vec<Run> = Vec::new();
+    // (The census counts the iterations' runs from here.)
+    let _ = super::cp::census_report();
     REPLAYING.store(true, Ordering::SeqCst);
     for i in 0..iterations {
         let value = ab.as_ref().map(|(name, a, b)| {
@@ -553,6 +555,7 @@ fn drive(iterations: u32, ab: Option<(String, i64, i64)>) {
         runs.push(r);
     }
     REPLAYING.store(false, Ordering::SeqCst);
+    crate::info!("replay: {} ({} iterations)", super::cp::census_report(), runs.len());
     // The title's view as at the hold.
     write_back(&bufs_end);
     write_back(&rings);

@@ -566,6 +566,156 @@ pub struct CommandProcessor {
     pub impure: u64,
     /// The opcode of the last such packet (SOTC_PERF: `FOLLOW_IMPURE`).
     pub last_impure: u32,
+    /// Where the last run the census scanned ends (`run_census`).
+    census_end: u64,
+}
+
+/// Draw and dispatch packets: the commands a parallel run is made of.
+fn is_command(opcode: u32) -> bool {
+    matches!(
+        opcode,
+        op::DRAW_INDEX_2
+            | op::DRAW_INDEX_AUTO
+            | op::DRAW_INDEX_OFFSET_2
+            | op::DRAW_INDEX_MULTI_AUTO
+            | op::DRAW_INDIRECT
+            | op::DRAW_INDEX_INDIRECT
+            | op::DRAW_INDIRECT_MULTI
+            | op::DRAW_INDEX_INDIRECT_MULTI
+            | op::DRAW_INDEX_INDIRECT_COUNT_MULTI
+            | op::DISPATCH_DIRECT
+            | op::DISPATCH_INDIRECT
+    )
+}
+
+/// Packets a parallel run passes: register state only (a chunk's command
+/// processor applies them from the run's start state).
+fn is_state(opcode: u32) -> bool {
+    matches!(
+        opcode,
+        op::SET_CONTEXT_REG
+            | op::SET_SH_REG
+            | op::SET_UCONFIG_REG
+            | op::SET_CONFIG_REG
+            | op::INDEX_TYPE
+            | op::INDEX_BASE
+            | op::INDEX_BUFFER_SIZE
+            | op::NUM_INSTANCES
+            | op::SET_BASE
+            | op::DRAW_PREAMBLE
+            | op::CONTEXT_CONTROL
+    )
+}
+
+/// The census of parallel runs (the graphics CP while a frame is replayed,
+/// or `tune par_census`): runs of commands between packets other than
+/// register state and markers, by length, and what ends them.
+pub static CENSUS_RUNS: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
+pub static CENSUS_CMDS: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
+/// Run ends by packet (opcode, or 0x100 + EVENT_WRITE's event type, 0x200
+/// the end of the command buffer, 0x300 + a private marker's tag low byte):
+/// (runs, commands before).
+pub static CENSUS_ENDS: parking_lot::Mutex<Option<std::collections::BTreeMap<u32, (u64, u64)>>> = parking_lot::Mutex::new(None);
+/// DMA_DATA packets into register space the census passed.
+pub static CENSUS_DMA_REG: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Length buckets: 1, 2-15, 16-63, 64-127, 128-255, 256+.
+const CENSUS_BUCKETS: [&str; 6] = ["1", "2-15", "16-63", "64-127", "128-255", "256+"];
+
+fn census_on() -> bool {
+    super::replay::replaying() || crate::tune::get(crate::tune::PAR_CENSUS) != 0
+}
+
+/// Scans the run from the command at `from` to the first packet that is
+/// neither a command nor register state or a marker, within its command
+/// buffer [.., end): counts it by length and end, returns where it ends.
+fn run_census(s: &Stream, from: u64, end: u64) -> u64 {
+    let mut c = from;
+    let mut n = 0u64;
+    let why = loop {
+        if c + 4 > end {
+            break 0x200;
+        }
+        let h = s.word(c);
+        match h >> 30 {
+            0 => {
+                c += 4 + (((h >> 16) & 0x3FFF) as u64 + 1) * 4;
+                continue;
+            }
+            2 => {
+                c += 4;
+                continue;
+            }
+            3 => {}
+            _ => break 0x201,
+        }
+        let count = ((h >> 16) & 0x3FFF) as u64 + 1;
+        let opc = (h >> 8) & 0xFF;
+        let next = c + 4 + count * 4;
+        if next > end {
+            break 0x200;
+        }
+        if is_command(opc) {
+            n += 1;
+        } else if opc == op::DMA_DATA && count >= 6 {
+            // (Into register space: the title's shader-code prefetches into
+            // one register -- ~1,450 a Shrine frame, source through L2,
+            // `dma_data` writes the register alone -- and register loads from
+            // memory: state, read from memory where a chunk starts. Memory to
+            // memory ends a run.)
+            let (w0, w5) = (s.word(c + 4), s.word(c + 4 + 5 * 4));
+            if w5 & (1 << 27) == 0 {
+                break 0x400 + (((w0 >> 29) & 3) << 2 | (w0 >> 20) & 3);
+            }
+            CENSUS_DMA_REG.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        } else if opc == op::NOP {
+            let tag = if count >= 1 { s.word(c + 4) } else { 0 };
+            if !matches!(tag, pm4::marker::PUSH | pm4::marker::POP | pm4::marker::SET) && tag >> 16 == 0x4242 {
+                break 0x300 + (tag & 0xFF);
+            }
+        } else if opc == op::EVENT_WRITE {
+            break 0x100 + (s.word(c + 4) & 0x3F);
+        } else if !is_state(opc) {
+            break opc;
+        }
+        c = next;
+    };
+    let b = match n {
+        0 | 1 => 0,
+        2..=15 => 1,
+        16..=63 => 2,
+        64..=127 => 3,
+        128..=255 => 4,
+        _ => 5,
+    };
+    CENSUS_RUNS[b].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    CENSUS_CMDS[b].fetch_add(n.max(1), std::sync::atomic::Ordering::Relaxed);
+    let mut g = CENSUS_ENDS.lock();
+    let e = g.get_or_insert_with(Default::default).entry(why).or_default();
+    e.0 += 1;
+    e.1 += n.max(1);
+    c
+}
+
+/// The census so far as a log line, and its counts reset.
+pub fn census_report() -> String {
+    let runs: Vec<u64> = CENSUS_RUNS.iter().map(|a| a.swap(0, std::sync::atomic::Ordering::Relaxed)).collect();
+    let cmds: Vec<u64> = CENSUS_CMDS.iter().map(|a| a.swap(0, std::sync::atomic::Ordering::Relaxed)).collect();
+    let total: u64 = cmds.iter().sum();
+    let ends = CENSUS_ENDS.lock().take().unwrap_or_default();
+    let mut ends: Vec<(u32, (u64, u64))> = ends.into_iter().collect();
+    ends.sort_by(|a, b| b.1.1.cmp(&a.1.1));
+    let name = |w: u32| match w {
+        0x200 => "buffer end".to_string(),
+        0x201 => "bad packet".to_string(),
+        0x100..=0x1FF => format!("EVENT_WRITE {:#x}", w - 0x100),
+        0x300..=0x3FF => format!("marker {:#x}", w - 0x300),
+        0x400..=0x40F => format!("DMA_DATA to memory (src_sel {}, dst_sel {})", (w - 0x400) >> 2, (w - 0x400) & 3),
+        o => format!("op {o:#04x}"),
+    };
+    let b: Vec<String> = (0..6).map(|i| format!("{} {} runs {} cmds ({:.0}%)", CENSUS_BUCKETS[i], runs[i], cmds[i], 100.0 * cmds[i] as f64 / total.max(1) as f64)).collect();
+    let e: Vec<String> = ends.iter().take(12).map(|(w, (r, c))| format!("{} {r} runs / {c} cmds", name(*w))).collect();
+    let dma = CENSUS_DMA_REG.swap(0, std::sync::atomic::Ordering::Relaxed);
+    format!("parallel-run census (graphics CP): {total} commands; by run length: {}; runs end at: {}; DMA_DATA into registers passed: {dma}", b.join(", "), e.join(", "))
 }
 
 /// A command processor's state saved for a replayed frame
@@ -898,6 +1048,7 @@ impl CommandProcessor {
             last_sync: 0,
             impure: 0,
             last_impure: 0,
+            census_end: 0,
         }
     }
 
@@ -1093,6 +1244,10 @@ impl CommandProcessor {
         }
         if self.dry {
             hooks.dry_sync(cur, next - cur);
+        }
+        // (Parallel-run census: the run ahead of this command, once per run.)
+        if self.watch && !self.dry && census_on() && is_command(opcode) && !(cur < self.census_end && cur >= self.census_end.saturating_sub(1 << 22)) {
+            self.census_end = run_census(s, cur, end);
         }
         // (Most packets are short: no allocation, no initialization.)
         let mut small = [const { std::mem::MaybeUninit::<u32>::uninit() }; 128];

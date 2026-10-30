@@ -1649,8 +1649,12 @@ pub const SPEC_PROBE: usize = 239;
 /// imports over the changed range (`SOTC_ZC_KEEP`, 1); 0 drops every import
 /// and the VRAM mirror at each change (`Renderer::zc_revalidate`).
 pub const ZC_KEEP: usize = 240;
+/// The graphics CP's census of parallel runs (`cp::run_census`): runs of
+/// commands between packets other than register state, by length and end
+/// (always on while a frame is replayed; reported at the replay's end).
+pub const PAR_CENSUS: usize = 241;
 
-const TABLE: [(&str, &str, i64); 241] = [
+const TABLE: [(&str, &str, i64); 242] = [
     ("inbatch", "SOTC_INBATCH_WAITS", 1),
     ("batch_max", "SOTC_BATCH_MAX", 128),
     ("batch_idle", "SOTC_BATCH_IDLE", 64),
@@ -1892,6 +1896,7 @@ const TABLE: [(&str, &str, i64); 241] = [
     ("cs_images", "SOTC_CS_IMAGES", 0),
     ("spec_probe", "SOTC_SPEC_PROBE", 0),
     ("zc_keep", "SOTC_ZC_KEEP", 1),
+    ("par_census", "SOTC_PAR_CENSUS", 0),
 ];
 const UNSET: i64 = i64::MIN;
 static VALUES: [AtomicI64; TABLE.len()] = [const { AtomicI64::new(UNSET) }; TABLE.len()];
