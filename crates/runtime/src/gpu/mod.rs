@@ -8,6 +8,7 @@ pub mod desc;
 pub mod lod_stats;
 pub mod lazywb;
 pub mod manifest;
+pub mod par;
 pub mod pcompile;
 pub mod pm4;
 pub mod prepahead;
@@ -2333,7 +2334,14 @@ fn perf_log(prev: &mut Option<PerfSnap>) {
                 recorder.push_str(&format!("; lock holds with the image state: graphics {} of {}, compute queues {} of {}", ih[1], ih[0] + ih[1], ih[3], ih[2] + ih[3]));
             }
             // (The shared state's guards per renderer instance: holds and waits.)
-            let sl: [[u64; 8]; 2] = std::array::from_fn(|i| std::array::from_fn(|k| render::SHARED_LOCKS[i][k].swap(0, Ordering::Relaxed)));
+            let all: Vec<[u64; 8]> = (0..render::MAX_INST).map(|i| std::array::from_fn(|k| render::SHARED_LOCKS[i][k].swap(0, Ordering::Relaxed))).collect();
+            let sl: [[u64; 8]; 2] = [all[0], all[1]];
+            // (Recording workers, `gpu::par`: their instances summed.)
+            let wk: [u64; 8] = std::array::from_fn(|k| all[2..].iter().map(|a| a[k]).sum());
+            if wk.iter().any(|&n| n != 0) {
+                let ms = |t: u64| t as f64 / hz * 1e3;
+                crate::info!("shared state/s of recording workers: memory model held {:.1} ms in {}, waited {:.1} ms in {}; image state held {:.1} ms in {}, waited {:.1} ms in {}", ms(wk[0]), wk[1], ms(wk[2]), wk[3], ms(wk[4]), wk[5], ms(wk[6]), wk[7]);
+            }
             if sl.iter().flatten().any(|&n| n != 0) {
                 let ms = |t: u64| t as f64 / hz * 1e3;
                 crate::info!(

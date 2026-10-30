@@ -293,6 +293,11 @@ impl Stream {
         }
         self.frames.push(Frame { cur: addr, end, base: addr, data });
     }
+    /// The next packet's address.
+    pub fn position(&self) -> u64 {
+        self.frames.last().map_or(u64::MAX, |f| f.cur)
+    }
+
     fn top(&self) -> (u64, u64) {
         let f = self.frames.last().unwrap();
         (f.cur, f.end)
@@ -568,6 +573,18 @@ pub struct CommandProcessor {
     pub last_impure: u32,
     /// Where the last run the census scanned ends (`run_census`).
     census_end: u64,
+    /// The parallel run under way (`gpu::par`), and the last run considered
+    /// for one ([start, end)).
+    par: Option<Box<ParRun>>,
+    par_seen: (u64, u64),
+}
+
+/// A parallel run of the graphics CP (`gpu::par`): chunk i covers [bounds[i],
+/// bounds[i+1]); chunk 0 is the graphics CP's own, chunk i > 0 worker i-1's.
+pub struct ParRun {
+    bounds: Vec<u64>,
+    /// The next chunk to collect.
+    next: usize,
 }
 
 /// Draw and dispatch packets: the commands a parallel run is made of.
@@ -716,6 +733,169 @@ pub fn census_report() -> String {
     let e: Vec<String> = ends.iter().take(12).map(|(w, (r, c))| format!("{} {r} runs / {c} cmds", name(*w))).collect();
     let dma = CENSUS_DMA_REG.swap(0, std::sync::atomic::Ordering::Relaxed);
     format!("parallel-run census (graphics CP): {total} commands; by run length: {}; runs end at: {}; DMA_DATA into registers passed: {dma}", b.join(", "), e.join(", "))
+}
+
+/// Hooks of the planner's state scan (`par_plan`): register state only.
+struct PlanHooks;
+
+impl Hooks for PlanHooks {
+    fn draw(&mut self, _cp: &CommandProcessor, _kind: &'static str, _count: u32, _index_addr: u64) {}
+    fn dispatch(&mut self, _cp: &CommandProcessor, _x: u32, _y: u32, _z: u32) {}
+    fn flush(&mut self, _cp: &CommandProcessor) {}
+    fn commit(&mut self, _cp: &CommandProcessor, _actions: Vec<EopAction>) {}
+    fn sync_range(&mut self, _cp: &CommandProcessor, _addr: u64, _len: u64) {}
+}
+
+/// The run from the command at `from` (as `run_census` scans it): where each
+/// command's packet ends, where the run ends, and whether it ends at its
+/// command buffer's end (not planned: the stream leaves the buffer there).
+fn run_commands(s: &Stream, from: u64, end: u64) -> (Vec<u64>, u64, bool) {
+    let mut c = from;
+    let mut after = Vec::new();
+    let mut at_end = false;
+    loop {
+        if c + 4 > end {
+            at_end = true;
+            break;
+        }
+        let h = s.word(c);
+        match h >> 30 {
+            0 => {
+                c += 4 + (((h >> 16) & 0x3FFF) as u64 + 1) * 4;
+                continue;
+            }
+            2 => {
+                c += 4;
+                continue;
+            }
+            3 => {}
+            _ => break,
+        }
+        let count = ((h >> 16) & 0x3FFF) as u64 + 1;
+        let opc = (h >> 8) & 0xFF;
+        let next = c + 4 + count * 4;
+        if next > end {
+            at_end = true;
+            break;
+        }
+        if is_command(opc) {
+            after.push(next);
+        } else if opc == op::DMA_DATA && count >= 6 {
+            if s.word(c + 4 + 5 * 4) & (1 << 27) == 0 {
+                break;
+            }
+        } else if opc == op::NOP {
+            let tag = s.word(c + 4);
+            if !matches!(tag, pm4::marker::PUSH | pm4::marker::POP | pm4::marker::SET) && tag >> 16 == 0x4242 {
+                break;
+            }
+        } else if !is_state(opc) {
+            break;
+        }
+        c = next;
+    }
+    (after, c, at_end)
+}
+
+/// Parallel runs planned and chunks stopped (`gpu::par`; SOTC_PERF and the
+/// replay's summary): runs, chunks handed out, chunks stopped, commands the
+/// workers recorded.
+pub static PAR_STATS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+impl CommandProcessor {
+    /// At a command outside runs considered (graphics CP, `gpu::par`): the
+    /// run from it; long enough, split into chunks whose start states a
+    /// scratch command processor finds by stepping the run's register state,
+    /// the chunks after the first handed to the workers.
+    fn par_plan(&mut self, s: &Stream, from: u64, end: u64) {
+        let (after, run_end, at_end) = run_commands(s, from, end);
+        self.par_seen = (from, run_end.max(from + 4));
+        let n = after.len();
+        let k = super::par::workers().min(n / 32);
+        if at_end || n < crate::tune::get(crate::tune::PAR_MIN).max(2) as usize || k == 0 {
+            return;
+        }
+        // (Chunks of equal command counts; a chunk starts after the last
+        // command of the one before.)
+        let per = n / (k + 1);
+        let mut bounds = vec![from];
+        for j in 1..=k {
+            bounds.push(after[j * per - 1]);
+        }
+        bounds.push(run_end);
+        if bounds.windows(2).any(|w| w[0] >= w[1]) {
+            return;
+        }
+        // (The chunks' start states: the run's register writes stepped.)
+        let mut scan = CommandProcessor::new("gfx-plan");
+        scan.restore(&self.snapshot());
+        let mut hooks = PlanHooks;
+        let mut st = Stream::new(from, ((bounds[k] - from) / 4) as u32);
+        let mut starts = Vec::with_capacity(k);
+        for &b in &bounds[1..=k] {
+            while st.position() < b {
+                if !matches!(scan.step(&mut st, Engine::Draw, &mut hooks), Step::Ok) {
+                    break;
+                }
+            }
+            if st.position() != b {
+                return;
+            }
+            starts.push(Box::new(scan.snapshot()));
+        }
+        super::render::set_par_running(true);
+        for (j, start) in starts.into_iter().enumerate() {
+            if !super::par::start(j, super::par::Job { from: bounds[j + 1], to: bounds[j + 2], start }) {
+                // (No worker: this CP records the rest.)
+                bounds.truncate(j + 1);
+                bounds.push(run_end);
+                break;
+            }
+        }
+        if bounds.len() == 2 {
+            return;
+        }
+        PAR_STATS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        PAR_STATS[1].fetch_add(bounds.len() as u64 - 2, std::sync::atomic::Ordering::Relaxed);
+        self.par = Some(Box::new(ParRun { bounds, next: 1 }));
+    }
+
+    /// At chunk `next`'s start (graphics CP): this CP's work before it goes
+    /// to the GPU, then the chunk's batch, in program order; the chunk's end
+    /// state taken over. A chunk its worker stopped is recorded on from the
+    /// stop here; a chunk that ran to its end lets the next be collected.
+    fn par_collect(&mut self, s: &mut Stream, hooks: &mut dyn Hooks) {
+        loop {
+            let (i, last) = {
+                let r = self.par.as_ref().unwrap();
+                (r.next, r.bounds.len() - 1)
+            };
+            if i >= last {
+                self.par = None;
+                super::render::set_par_running(false);
+                return;
+            }
+            self.commit(hooks);
+            super::render::submit_open(0);
+            let done = super::par::wait_recorded(i - 1);
+            super::par::submit_turn(i - 1);
+            self.restore(&done.state);
+            PAR_STATS[3].fetch_add(done.commands, std::sync::atomic::Ordering::Relaxed);
+            let r = self.par.as_mut().unwrap();
+            r.next += 1;
+            match done.stopped {
+                Some(p) => {
+                    PAR_STATS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    s.set_cur(p);
+                    return;
+                }
+                None => {
+                    let b = r.bounds[i + 1];
+                    s.set_cur(b);
+                }
+            }
+        }
+    }
 }
 
 /// A command processor's state saved for a replayed frame
@@ -1049,6 +1229,8 @@ impl CommandProcessor {
             impure: 0,
             last_impure: 0,
             census_end: 0,
+            par: None,
+            par_seen: (0, 0),
         }
     }
 
@@ -1244,6 +1426,18 @@ impl CommandProcessor {
         }
         if self.dry {
             hooks.dry_sync(cur, next - cur);
+        }
+        // (Parallel runs, `gpu::par`: at the next chunk's start, its
+        // collection; at a command outside runs considered, the planning.)
+        if self.watch && !self.dry && self.queue == 0 {
+            if let Some(b) = self.par.as_ref().map(|r| r.bounds[r.next]) {
+                if cur == b {
+                    self.par_collect(s, hooks);
+                    return Step::Ok;
+                }
+            } else if is_command(opcode) && !(self.par_seen.0..self.par_seen.1).contains(&cur) && super::par::workers() > 0 {
+                self.par_plan(s, cur, end);
+            }
         }
         // (Parallel-run census: the run ahead of this command, once per run.)
         if self.watch && !self.dry && census_on() && is_command(opcode) && !(cur < self.census_end && cur >= self.census_end.saturating_sub(1 << 22)) {

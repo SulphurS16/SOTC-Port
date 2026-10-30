@@ -556,6 +556,17 @@ fn drive(iterations: u32, ab: Option<(String, i64, i64)>) {
     }
     REPLAYING.store(false, Ordering::SeqCst);
     crate::info!("replay: {} ({} iterations)", super::cp::census_report(), runs.len());
+    let ps: Vec<u64> = super::cp::PAR_STATS.iter().map(|a| a.swap(0, Ordering::Relaxed)).collect();
+    if ps[0] != 0 {
+        crate::info!(
+            "replay: parallel runs {} ({} chunks to workers, {} stopped, {} commands recorded by workers; waits for unsubmitted batches passed {})",
+            ps[0],
+            ps[1],
+            ps[2],
+            ps[3],
+            super::render::PAR_UNSUBMITTED_WAITS.swap(0, Ordering::Relaxed)
+        );
+    }
     // The title's view as at the hold.
     write_back(&bufs_end);
     write_back(&rings);

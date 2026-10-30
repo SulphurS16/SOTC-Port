@@ -1911,13 +1911,13 @@ pub struct CpView {
     cp_writes: Vec<(u64, u64)>,
 }
 
-static CP_VIEWS: [parking_lot::Mutex<CpView>; 2] = [const { parking_lot::Mutex::new(CpView { pending: Ranges::new(), reads: Ranges::new(), cp_writes: Vec::new() }) }; 2];
+static CP_VIEWS: [parking_lot::Mutex<CpView>; MAX_INST] = [const { parking_lot::Mutex::new(CpView { pending: Ranges::new(), reads: Ranges::new(), cp_writes: Vec::new() }) }; MAX_INST];
 
 /// The CP view of renderer instance `inst` (`queue_inst`).
 fn cp_view(inst: usize) -> &'static parking_lot::Mutex<CpView> {
     &CP_VIEWS[inst]
 }
-static CP_WRITES_QUEUED: [std::sync::atomic::AtomicBool; 2] = [const { std::sync::atomic::AtomicBool::new(false) }; 2];
+static CP_WRITES_QUEUED: [std::sync::atomic::AtomicBool; MAX_INST] = [const { std::sync::atomic::AtomicBool::new(false) }; MAX_INST];
 
 fn cp_view_on() -> bool {
     crate::tune::get(crate::tune::CP_SYNC_VIEW) != 0
@@ -2423,7 +2423,7 @@ pub static WB_RESETS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU6
 pub static WB_RESET_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Batches submitted by renderer instance (SOTC_PERF).
-pub static INST_BATCHES: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+pub static INST_BATCHES: [std::sync::atomic::AtomicU64; MAX_INST] = [const { std::sync::atomic::AtomicU64::new(0) }; MAX_INST];
 
 /// The last batch sequence number assigned (all renderer instances).
 pub fn submitted_seq() -> u64 {
@@ -2450,7 +2450,7 @@ pub fn command_counts() -> (u64, u64) {
 
 fn push_completion(mut c: Completion) {
     if perf_on() {
-        INST_BATCHES[c.inst as usize & 1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        INST_BATCHES[c.inst as usize].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
     let spans = c.writebacks.iter().map(|&(w, _, n)| (w, w + n)).chain(c.actions.iter().filter_map(|a| a.span()).map(|(a, n)| (a, a + n)));
     c.cpu_span = spans.reduce(|x, y| (x.0.min(y.0), x.1.max(y.1)));
@@ -3170,6 +3170,21 @@ fn slot_wait_split(seq: u64, fence: vk::Fence, to_done: bool) {
 
 /// Blocks until the batch with sequence number `seq` (and all before it) completed.
 pub fn wait_done(seq: u64) {
+    // (A recording worker waiting for work not submitted yet - its own or
+    // an earlier chunk's: its chunk stops instead.)
+    if seq > *SUBMIT_SEQ.lock() {
+        if worker_blocked() {
+            worker_stop();
+            return;
+        }
+        // (Parallel runs: a later chunk's open batch, submitted only after
+        // this CP's own work -- waiting would never end; the prototype goes
+        // on, counted.)
+        if PAR_RUNNING.load(std::sync::atomic::Ordering::Relaxed) {
+            PAR_UNSUBMITTED_WAITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return;
+        }
+    }
     let mut d = DONE.lock();
     while *d < seq {
         DONE_CV.wait(&mut d);
@@ -3508,14 +3523,14 @@ pub struct MemModel {
     /// Per renderer instance: guest ranges its open batch copied into mirror
     /// windows or made resident there (the other instance relies on them
     /// once it is submitted).
-    open_copyins: [Ranges; 2],
+    open_copyins: [Ranges; MAX_INST],
     /// Per renderer instance: mirror buffers the other one retired, whose
     /// page-copy sets it releases (`Renderer::dirty_set`).
-    purge_dirty: [Vec<vk::Buffer>; 2],
+    purge_dirty: [Vec<vk::Buffer>; MAX_INST],
     /// Images and mirror windows retired with two renderers: freed once the
     /// batch of each marker (per renderer: its open batch's marker, numbered
     /// at its submission, or a submitted batch) has completed.
-    shared_retired: Vec<([u64; 2], Retired)>,
+    shared_retired: Vec<([u64; MAX_INST], Retired)>,
 }
 
 /// The image state, shared by the renderers (`Renderer::img_g`): the images,
@@ -3570,7 +3585,7 @@ struct ImgState {
     image_pool_n: usize,
     /// Per renderer instance: guest bases of the images its open batch bound
     /// (the other instance relies on them once it is submitted).
-    open_bases: [FastSet<u64>; 2],
+    open_bases: [FastSet<u64>; MAX_INST],
 }
 
 pub struct Renderer {
@@ -3816,18 +3831,118 @@ struct PendingWrite {
     bits: Option<(u64, u64, u32, u64)>,
 }
 
-static RENDERER_CELL: Mutex<Option<Renderer>> = Mutex::new(None);
-static RENDERER_CS_CELL: Mutex<Option<Renderer>> = Mutex::new(None);
+/// Renderer instances: 0 the graphics queue's, 1 the compute queues' (`tune
+/// cs_inst`), the rest recording workers' (each instance's state below is
+/// sized for all of them).
+pub const MAX_INST: usize = 6;
+
+static RENDERER_CELLS: [Mutex<Option<Renderer>>; MAX_INST] = [const { Mutex::new(None) }; MAX_INST];
+/// Which instances were made (`INST_MADE[i]`): retirement and page-copy
+/// purges consider only those.
+static INST_MADE: [std::sync::atomic::AtomicBool; MAX_INST] = [const { std::sync::atomic::AtomicBool::new(false) }; MAX_INST];
+
+/// More than one renderer instance exists: shared objects retire only once
+/// every instance's batches that may use them have completed.
+fn multi_inst() -> bool {
+    cs_inst() || INST_MADE[2].load(std::sync::atomic::Ordering::Acquire)
+}
+
+/// Renderer instance `inst`'s lock.
+pub fn renderer_lock(inst: usize) -> RendererLock {
+    RendererLock(&RENDERER_CELLS[inst], inst)
+}
+
+thread_local! {
+    /// This thread records a parallel run's chunk with renderer instance n
+    /// (`gpu::par`; 0: it is no recording worker).
+    static WORKER_INST: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Its chunk's turn has come: it may submit (in program order).
+    static WORKER_MAY_SUBMIT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// It met work it cannot record without submitting or waiting for
+    /// unsubmitted work: its chunk stops there.
+    static WORKER_STOP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// This thread records parallel runs' chunks with renderer instance `inst`.
+pub fn set_worker(inst: usize) {
+    WORKER_INST.with(|w| w.set(inst));
+}
+
+/// The worker's chunk may submit now (its turn) or not.
+pub fn worker_turn(on: bool) {
+    WORKER_MAY_SUBMIT.with(|w| w.set(on));
+}
+
+/// Whether the worker's chunk met something it cannot record (cleared).
+pub fn take_worker_stop() -> bool {
+    WORKER_STOP.with(|w| w.replace(false))
+}
+
+/// A recording worker before its turn: a submission or a wait for
+/// unsubmitted work here stops its chunk instead.
+fn worker_blocked() -> bool {
+    WORKER_INST.with(|w| w.get()) != 0 && !WORKER_MAY_SUBMIT.with(|w| w.get())
+}
+
+fn worker_stop() {
+    WORKER_STOP.with(|w| w.set(true));
+}
+
+/// Submits the open batch of queue `q`'s renderer (a recording worker's own
+/// instance on its thread, `gpu::par`).
+pub fn submit_open(q: usize) {
+    if let Some(r) = TimedRenderer::lock(q).as_mut() {
+        r.submit_batch(Vec::new());
+    }
+}
+
+/// Waits during parallel runs for a batch not submitted yet (`wait_done`).
+pub static PAR_UNSUBMITTED_WAITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// This thread is a recording worker (`gpu::par`).
+pub fn recording_worker() -> bool {
+    WORKER_INST.with(|w| w.get()) != 0
+}
+
+/// Parallel runs are being recorded (`gpu::par`): the shared state follows
+/// the separate locks' rules (images before the memory model, guards let go
+/// between a command's bindings).
+static PAR_RUNNING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn set_par_running(on: bool) {
+    PAR_RUNNING.store(on, std::sync::atomic::Ordering::Release);
+}
+
+fn separate_locks() -> bool {
+    cs_separate() || PAR_RUNNING.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Makes renderer instance `inst` (a recording worker's, `gpu::par`) unless
+/// it exists: rings smaller than the graphics queue's (a chunk that fills
+/// them stops there).
+pub fn make_worker_instance(inst: usize) -> Result<(), String> {
+    if INST_MADE[inst].load(std::sync::atomic::Ordering::Acquire) {
+        return Ok(());
+    }
+    let c = ctx();
+    let gds = RENDERER.lock().as_ref().map(|r| r.gds).ok_or("no renderer")?;
+    let cx = new_batch_ctx(c, 128 << 20, 96 << 20, 16 << 20, false)?;
+    let cx_park = new_batch_ctx(c, resources::CS_RING_SIZE, resources::CS_DEV_RING_SIZE, resources::CS_BAR_RING_SIZE, true)?;
+    *renderer_lock(inst).lock() = Some(Renderer::build(gds, cx, cx_park, inst as u8));
+    INST_MADE[inst].store(true, std::sync::atomic::Ordering::Release);
+    crate::info!("renderer: instance {inst} made for a recording worker");
+    Ok(())
+}
 
 /// A renderer's lock. Its guard (`RGuard`) releases the shared-state guards
 /// the renderer took while it was held (`Renderer::release_shared`), so none
 /// outlives it and blocks another renderer.
 pub struct RendererLock(&'static Mutex<Option<Renderer>>, usize);
 /// The graphics queue's renderer (instance 0; all queues without `cs_inst`).
-pub static RENDERER: RendererLock = RendererLock(&RENDERER_CELL, 0);
+pub static RENDERER: RendererLock = RendererLock(&RENDERER_CELLS[0], 0);
 /// The compute queues' renderer (instance 1, `tune cs_inst`). For now it is
 /// used under the graphics renderer's lock too: taken after it.
-pub static RENDERER_CS: RendererLock = RendererLock(&RENDERER_CS_CELL, 1);
+pub static RENDERER_CS: RendererLock = RendererLock(&RENDERER_CELLS[1], 1);
 
 impl RendererLock {
     pub fn lock(&self) -> RGuard {
@@ -3856,7 +3971,7 @@ static CS_SEPARATE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBoo
 /// image state) go between a command's bindings and after its descriptors
 /// (`tune shared_fine`; one renderer: nothing to share).
 fn shared_fine() -> bool {
-    cs_separate() && crate::tune::get(crate::tune::SHARED_FINE) != 0
+    (cs_separate() && crate::tune::get(crate::tune::SHARED_FINE) != 0) || PAR_RUNNING.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 fn cs_separate() -> bool {
@@ -3867,18 +3982,18 @@ fn cs_separate() -> bool {
 /// when it starts recording, cleared at its submission), its submissions so
 /// far, and a request from the other renderer to submit its open batch
 /// (served when its current command ends).
-static OPEN_WORK: [std::sync::atomic::AtomicBool; 2] = [const { std::sync::atomic::AtomicBool::new(false) }; 2];
-static SUBMIT_GEN: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
-static SUBMIT_REQ: [std::sync::atomic::AtomicBool; 2] = [const { std::sync::atomic::AtomicBool::new(false) }; 2];
+static OPEN_WORK: [std::sync::atomic::AtomicBool; MAX_INST] = [const { std::sync::atomic::AtomicBool::new(false) }; MAX_INST];
+static SUBMIT_GEN: [std::sync::atomic::AtomicU64; MAX_INST] = [const { std::sync::atomic::AtomicU64::new(0) }; MAX_INST];
+static SUBMIT_REQ: [std::sync::atomic::AtomicBool; MAX_INST] = [const { std::sync::atomic::AtomicBool::new(false) }; MAX_INST];
 /// Per renderer instance: its last submitted batch, and whether a command is
 /// being recorded with it (for `retire_shared`).
-static LAST_SEQS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+static LAST_SEQS: [std::sync::atomic::AtomicU64; MAX_INST] = [const { std::sync::atomic::AtomicU64::new(0) }; MAX_INST];
 
 /// Renderer instance `inst`'s last submitted batch.
 pub fn last_seq(inst: usize) -> u64 {
     LAST_SEQS[inst].load(std::sync::atomic::Ordering::Relaxed)
 }
-static IN_CMD:[std::sync::atomic::AtomicBool; 2] = [const { std::sync::atomic::AtomicBool::new(false) }; 2];
+static IN_CMD: [std::sync::atomic::AtomicBool; MAX_INST] = [const { std::sync::atomic::AtomicBool::new(false) }; MAX_INST];
 
 /// The renderer instance a command processor's queue records with (`tune
 /// cs_route` switches the compute queues back to the graphics renderer).
@@ -3967,7 +4082,7 @@ pub static BIND_REGIONS: parking_lot::Mutex<Option<FastMap<u64, (u64, u64)>>> = 
 /// model's holds (TSC ticks, count), waits for it (ticks, count), then the
 /// image state's the same -- how much of the commands' time the two
 /// renderers (`cs_inst`) cannot overlap.
-pub static SHARED_LOCKS: [[std::sync::atomic::AtomicU64; 8]; 2] = [const { [const { std::sync::atomic::AtomicU64::new(0) }; 8] }; 2];
+pub static SHARED_LOCKS: [[std::sync::atomic::AtomicU64; 8]; MAX_INST] = [const { [const { std::sync::atomic::AtomicU64::new(0) }; 8] }; MAX_INST];
 
 /// `lock_mem` for renderer instance `inst`, its wait counted (SOTC_PERF).
 fn lock_mem_timed(inst: usize) -> parking_lot::MutexGuard<'static, MemModel> {
@@ -3979,8 +4094,8 @@ fn lock_mem_timed(inst: usize) -> parking_lot::MutexGuard<'static, MemModel> {
     }
     let t0 = tsc();
     let g = lock_mem();
-    SHARED_LOCKS[inst & 1][2].fetch_add(tsc().wrapping_sub(t0), std::sync::atomic::Ordering::Relaxed);
-    SHARED_LOCKS[inst & 1][3].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    SHARED_LOCKS[inst][2].fetch_add(tsc().wrapping_sub(t0), std::sync::atomic::Ordering::Relaxed);
+    SHARED_LOCKS[inst][3].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     g
 }
 
@@ -3988,8 +4103,8 @@ fn lock_mem_timed(inst: usize) -> parking_lot::MutexGuard<'static, MemModel> {
 /// 4 the image state's.
 fn note_shared_hold(inst: u8, k: usize, t0: u64) {
     if perf_on() && t0 != 0 {
-        SHARED_LOCKS[inst as usize & 1][k].fetch_add(tsc().wrapping_sub(t0), std::sync::atomic::Ordering::Relaxed);
-        SHARED_LOCKS[inst as usize & 1][k + 1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        SHARED_LOCKS[inst as usize][k].fetch_add(tsc().wrapping_sub(t0), std::sync::atomic::Ordering::Relaxed);
+        SHARED_LOCKS[inst as usize][k + 1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
 }
 
@@ -4108,10 +4223,10 @@ macro_rules! img {
             let (compute, after_mem) = ($s.cx.cmd_queue != 0, $s.mem_g.is_some());
             // (`cs_inst 2`: images before the memory model - its guard let
             // go first when the image state is busy.)
-            let g = match (after_mem && cs_separate()).then(try_lock_img).flatten() {
+            let g = match (after_mem && separate_locks()).then(try_lock_img).flatten() {
                 Some(g) => g,
                 None => {
-                    if after_mem && cs_separate() {
+                    if after_mem && separate_locks() {
                         note_shared_hold($s.inst, 0, $s.mem_t0);
                         $s.mem_g = None;
                     }
@@ -4121,8 +4236,8 @@ macro_rules! img {
                         let w = tsc().wrapping_sub(t0);
                         // (Only waits worth counting: an uncontended lock is ~100 ticks.)
                         if w > 2000 {
-                            SHARED_LOCKS[$s.inst as usize & 1][6].fetch_add(w, std::sync::atomic::Ordering::Relaxed);
-                            SHARED_LOCKS[$s.inst as usize & 1][7].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            SHARED_LOCKS[$s.inst as usize][6].fetch_add(w, std::sync::atomic::Ordering::Relaxed);
+                            SHARED_LOCKS[$s.inst as usize][7].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         }
                     }
                     g
@@ -4400,8 +4515,8 @@ pub fn init() -> Result<(), String> {
             stale_sorted: false,
             stale_span_max: 0,
             stale_unbounded_lo: u64::MAX,
-            open_copyins: [Ranges::new(), Ranges::new()],
-            purge_dirty: [Vec::new(), Vec::new()],
+            open_copyins: std::array::from_fn(|_| Ranges::new()),
+            purge_dirty: std::array::from_fn(|_| Vec::new()),
             shared_retired: Vec::new(),
         })).ok();
         IMG_CELL.set(parking_lot::Mutex::new(ImgState {
@@ -4423,14 +4538,16 @@ pub fn init() -> Result<(), String> {
             evicted_keys: FastMap::default(),
             image_pool: FastMap::default(),
             image_pool_n: 0,
-            open_bases: [FastSet::default(), FastSet::default()],
+            open_bases: std::array::from_fn(|_| FastSet::default()),
         })).ok();
         *RENDERER.lock() = Some(Renderer::build(gds, cx, cx_park, 0));
+        INST_MADE[0].store(true, std::sync::atomic::Ordering::Release);
         if crate::tune::get(crate::tune::CS_INST) != 0 {
             // (Rings as large as the graphics queue's: smaller ones overflow.)
             let cx = new_batch_ctx(c, resources::RING_SIZE, resources::DEV_RING_SIZE, resources::BAR_RING_SIZE, true)?;
             let cx_park = new_batch_ctx(c, resources::CS_RING_SIZE, resources::CS_DEV_RING_SIZE, resources::CS_BAR_RING_SIZE, true)?;
             *RENDERER_CS.lock() = Some(Renderer::build(gds, cx, cx_park, 1));
+            INST_MADE[1].store(true, std::sync::atomic::Ordering::Release);
             CS_INST.store(true, std::sync::atomic::Ordering::Relaxed);
             let separate = crate::tune::get(crate::tune::CS_INST) >= 2 && crate::tune::get(crate::tune::RECORDER) != 0;
             CS_SEPARATE.store(separate, std::sync::atomic::Ordering::Relaxed);
@@ -5343,6 +5460,10 @@ impl Renderer {
     /// synchronizing flush the GPU would otherwise idle until a whole batch
     /// is recorded). See `tune.rs`.
     fn maybe_submit(&mut self) {
+        // (Recording workers submit at their chunk's turn only.)
+        if WORKER_INST.with(|w| w.get()) != 0 {
+            return;
+        }
         if !self.cx.recording || self.cx.batch_cmds == 0 {
             return;
         }
@@ -5619,7 +5740,7 @@ impl Renderer {
         // SAFETY (W4a): the compute queues' renderer is used only with the
         // graphics renderer's lock held by this thread (`TimedRenderer`), and
         // nothing of the graphics renderer is borrowed meanwhile.
-        if let Some(g) = unsafe { (*RENDERER_CELL.data_ptr()).as_mut() } {
+        if let Some(g) = unsafe { (*RENDERER_CELLS[0].data_ptr()).as_mut() } {
             if g.open_work() {
                 if perf_on() {
                     CROSS_SUBMITS[why].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -5638,16 +5759,22 @@ impl Renderer {
     /// command, else after its last submitted one (it cannot find the object
     /// any more: out of the shared state, under the guard).
     fn retire_shared(&mut self, after: u64, r: Retired) {
-        if !cs_inst() {
+        if !multi_inst() {
             self.retired.push((after, r));
             return;
         }
         use std::sync::atomic::Ordering::Acquire;
         let own = self.inst as usize;
-        let other = 1 - own;
-        let mut marks = [0u64; 2];
-        marks[own] = after;
-        marks[other] = if OPEN_WORK[other].load(Acquire) || IN_CMD[other].load(Acquire) { OPEN_SEQ - other as u64 } else { LAST_SEQS[other].load(Acquire) };
+        let mut marks = [0u64; MAX_INST];
+        for (i, m) in marks.iter_mut().enumerate() {
+            *m = if i == own {
+                after
+            } else if OPEN_WORK[i].load(Acquire) || IN_CMD[i].load(Acquire) {
+                OPEN_SEQ - i as u64
+            } else {
+                LAST_SEQS[i].load(Acquire)
+            };
+        }
         if perf_on() {
             CROSS_SUBMITS[4].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
@@ -5659,7 +5786,7 @@ impl Renderer {
         let done = *DONE.lock();
         // (Shared objects whose batches - both renderers' - have completed:
         // moved to this renderer's list, freed below.)
-        if cs_inst() && mem!(self).shared_retired.iter().any(|(m, _)| m[0] <= done && m[1] <= done) {
+        if multi_inst() && mem!(self).shared_retired.iter().any(|(m, _)| m.iter().all(|&s| s <= done)) {
             let m = mem!(self);
             let mut i = 0;
             while i < m.shared_retired.len() {
@@ -6110,6 +6237,11 @@ impl Renderer {
     /// batch's sequence number.
     #[track_caller]
     pub fn submit_batch(&mut self, actions: Vec<super::cp::EopAction>) -> u64 {
+        // (A recording worker before its turn: its chunk stops instead.)
+        if worker_blocked() {
+            worker_stop();
+            return self.last_seq;
+        }
         if self.inst == 1 {
             // (R1: the graphics queue's open work first.)
             self.submit_gfx_first(0);
@@ -15065,7 +15197,7 @@ impl Renderer {
     /// buffers: `src`, the host ring, the device ring).
     fn dirty_set(&mut self, src: vk::Buffer) -> Result<vk::DescriptorSet, String> {
         // (Windows the other renderer retired: their sets released here.)
-        if cs_inst() && !mem!(self).purge_dirty[self.inst as usize].is_empty() {
+        if multi_inst() && !mem!(self).purge_dirty[self.inst as usize].is_empty() {
             let purge = std::mem::take(&mut mem!(self).purge_dirty[self.inst as usize]);
             for b in purge {
                 self.retire_own_dirty_set(b, self.open_seq);
@@ -15098,8 +15230,14 @@ impl Renderer {
     /// `seq`; 0: now, the GPU is idle), and has the other renderer release
     /// its own (`purge_dirty`, before its next lookup).
     fn retire_dirty_set(&mut self, buf: vk::Buffer, seq: u64) {
-        if cs_inst() {
-            mem!(self).purge_dirty[1 - self.inst as usize].push(buf);
+        if multi_inst() {
+            let own = self.inst as usize;
+            let m = mem!(self);
+            for (i, list) in m.purge_dirty.iter_mut().enumerate() {
+                if i != own && INST_MADE[i].load(std::sync::atomic::Ordering::Acquire) {
+                    list.push(buf);
+                }
+            }
         }
         self.retire_own_dirty_set(buf, seq);
     }
@@ -17336,6 +17474,8 @@ struct TimedRenderer {
     q: usize,
     /// When the lock was taken (SOTC_PERF).
     since: Option<std::time::Instant>,
+    /// The instance whose command this is.
+    inst: usize,
 }
 
 impl TimedRenderer {
@@ -17365,6 +17505,16 @@ impl TimedRenderer {
     }
 
     fn lock_as(q: usize, inst: usize) -> TimedRenderer {
+        // (A recording worker: its own instance, nothing else.)
+        let w = WORKER_INST.with(|w| w.get());
+        if w != 0 {
+            let mut g = renderer_lock(w).lock();
+            if let Some(r) = g.as_mut() {
+                r.enter_ctx(q);
+            }
+            IN_CMD[w].store(true, std::sync::atomic::Ordering::Release);
+            return TimedRenderer { g: Some(std::mem::ManuallyDrop::new(g)), c: None, q, since: None, inst: w };
+        }
         let t0 = perf_on().then(std::time::Instant::now);
         // (`tune lock_fair 3`: the graphics CP, the frame's critical path,
         // goes first while it waits.)
@@ -17405,7 +17555,7 @@ impl TimedRenderer {
             QUEUE_LOCK_WAIT_NS[q & 63].fetch_add((now - t0).as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
             now
         });
-        TimedRenderer { g: g.map(std::mem::ManuallyDrop::new), c, q, since }
+        TimedRenderer { g: g.map(std::mem::ManuallyDrop::new), c, q, since, inst }
     }
 }
 
@@ -17415,7 +17565,7 @@ impl Drop for TimedRenderer {
             QUEUE_LOCK_HOLD_NS[self.q & 63].fetch_add(since.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
         }
         // (`cs_inst 2`: the other renderer asked for this one's open batch.)
-        let inst = if self.c.is_some() { 1 } else { 0 };
+        let inst = self.inst;
         IN_CMD[inst].store(false, std::sync::atomic::Ordering::Release);
         if SUBMIT_REQ[inst].load(std::sync::atomic::Ordering::Relaxed) && SUBMIT_REQ[inst].swap(false, std::sync::atomic::Ordering::AcqRel) {
             if let Some(r) = self.as_mut().filter(|r| r.open_work()) {

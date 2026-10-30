@@ -1653,8 +1653,13 @@ pub const ZC_KEEP: usize = 240;
 /// commands between packets other than register state, by length and end
 /// (always on while a frame is replayed; reported at the replay's end).
 pub const PAR_CENSUS: usize = 241;
+/// Recording workers for the graphics queue's long runs (`gpu::par`; 0 off,
+/// a prototype measured on replayed frames; at most 4).
+pub const PAR: usize = 242;
+/// The fewest commands a run is split into parallel chunks at (`gpu::par`).
+pub const PAR_MIN: usize = 243;
 
-const TABLE: [(&str, &str, i64); 242] = [
+const TABLE: [(&str, &str, i64); 244] = [
     ("inbatch", "SOTC_INBATCH_WAITS", 1),
     ("batch_max", "SOTC_BATCH_MAX", 128),
     ("batch_idle", "SOTC_BATCH_IDLE", 64),
@@ -1897,6 +1902,8 @@ const TABLE: [(&str, &str, i64); 242] = [
     ("spec_probe", "SOTC_SPEC_PROBE", 0),
     ("zc_keep", "SOTC_ZC_KEEP", 1),
     ("par_census", "SOTC_PAR_CENSUS", 0),
+    ("par", "SOTC_PAR", 0),
+    ("par_min", "SOTC_PAR_MIN", 128),
 ];
 const UNSET: i64 = i64::MIN;
 static VALUES: [AtomicI64; TABLE.len()] = [const { AtomicI64::new(UNSET) }; TABLE.len()];

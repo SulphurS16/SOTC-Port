@@ -1,0 +1,171 @@
+//! Parallel recording of the graphics queue's long runs (`tune par`: the
+//! recording workers, 0 off; a prototype, measured on replayed frames;
+//! docs/STATUS.md gap 7, C5; adapted in concept from another port's
+//! `gpu/par.rs`, docs/REFERENCE-DS.md).
+//!
+//! At a command outside the runs it considered, the graphics CP scans the
+//! run ahead (commands, register state, markers, DMA_DATA into registers:
+//! `cp::run_commands`); a run of `tune par_min` commands or more is split into
+//! chunks of equal command counts. A scratch command processor steps the
+//! run's register state to each chunk's start; worker k records chunk k+1
+//! from there with a command processor and a renderer instance of its own
+//! (`render::make_worker_instance`), while the graphics CP records chunk 0.
+//! Batches go to the GPU in program order: at each chunk's start the
+//! graphics CP submits its own work, gives the chunk its turn (the worker
+//! submits its batch through the normal path: sequence numbers stay in
+//! submission order) and takes over the chunk's end state. A worker that
+//! meets work it cannot record without submitting or waiting for
+//! unsubmitted work (`render::worker_blocked`) stops its chunk at that
+//! command; the graphics CP records the chunk on from there.
+//!
+//! Known gaps of the prototype: the scratch scan reads indirect draws'
+//! arguments as memory holds them when the run is planned (the renderer may
+//! read some on the GPU instead); a stopped command may have recorded part
+//! of its work in the worker's batch before it stopped.
+
+use super::cp::{CommandProcessor, CpSnap, Engine, Step, Stream};
+use parking_lot::{Condvar, Mutex};
+
+/// A chunk for a worker: [from, to) of the graphics CP's command buffer and
+/// the command processor's state at `from`.
+pub struct Job {
+    pub from: u64,
+    pub to: u64,
+    pub start: Box<CpSnap>,
+}
+
+/// A chunk as its worker left it: where it stopped (None: it ran to its
+/// end), the command processor's state there, commands recorded.
+pub struct Done {
+    pub stopped: Option<u64>,
+    pub state: Box<CpSnap>,
+    pub commands: u64,
+}
+
+#[derive(Default)]
+struct Slot {
+    job: Option<Job>,
+    done: Option<Done>,
+    turn: bool,
+    submitted: bool,
+    started: bool,
+}
+
+static SLOTS: Mutex<Vec<Slot>> = Mutex::new(Vec::new());
+static CV: Condvar = Condvar::new();
+
+/// Recording workers wanted (`tune par`, at most the renderer instances
+/// left after the graphics and compute queues').
+pub fn workers() -> usize {
+    crate::tune::get(crate::tune::PAR).clamp(0, (super::render::MAX_INST - 2) as i64) as usize
+}
+
+/// Gives worker `k` chunk `job` (its thread and renderer instance made on
+/// first use). False when the worker cannot be made.
+pub fn start(k: usize, job: Job) -> bool {
+    let mut g = SLOTS.lock();
+    if g.len() <= k {
+        g.resize_with(k + 1, Slot::default);
+    }
+    if !g[k].started {
+        if let Err(e) = super::render::make_worker_instance(2 + k) {
+            crate::warn!("par: no renderer for worker {k}: {e}");
+            return false;
+        }
+        let name = format!("GPU-par{k}");
+        if let Err(e) = crate::thread::spawn_host(&name.clone(), 8 << 20, Box::new(move || worker(k, &name))) {
+            crate::warn!("par: no thread for worker {k}: {e}");
+            return false;
+        }
+        g[k].started = true;
+    }
+    let s = &mut g[k];
+    s.job = Some(job);
+    s.done = None;
+    s.turn = false;
+    s.submitted = false;
+    CV.notify_all();
+    true
+}
+
+/// Waits until worker `k` has recorded its chunk.
+pub fn wait_recorded(k: usize) -> Done {
+    let mut g = SLOTS.lock();
+    loop {
+        if let Some(d) = g[k].done.take() {
+            return d;
+        }
+        CV.wait(&mut g);
+    }
+}
+
+/// Gives worker `k`'s chunk its turn and waits until it has submitted.
+pub fn submit_turn(k: usize) {
+    let mut g = SLOTS.lock();
+    g[k].turn = true;
+    CV.notify_all();
+    while !g[k].submitted {
+        CV.wait(&mut g);
+    }
+}
+
+fn worker(k: usize, name: &str) {
+    crate::log::set_thread_name(name);
+    crate::thread::raise_priority();
+    super::render::set_worker(2 + k);
+    let mut cp = CommandProcessor::new("gfx-par");
+    cp.queue = 0;
+    let mut hooks = super::render::VkHooks { fallback: super::NullRenderer { logged: 0, gfx: true }, declined: None, follow: None };
+    loop {
+        let job = {
+            let mut g = SLOTS.lock();
+            loop {
+                if let Some(j) = g[k].job.take() {
+                    break j;
+                }
+                CV.wait(&mut g);
+            }
+        };
+        cp.restore(&job.start);
+        hooks.follow = None;
+        super::render::take_worker_stop();
+        let mut s = Stream::new(job.from, ((job.to - job.from) / 4) as u32);
+        let commands0 = cp.stats.draws + cp.stats.dispatches;
+        let mut stopped = None;
+        loop {
+            let at = s.position();
+            if at >= job.to {
+                break;
+            }
+            match cp.step(&mut s, Engine::Draw, &mut hooks) {
+                Step::Ok => {}
+                Step::Done => break,
+                Step::Blocked => {
+                    stopped = Some(at);
+                    break;
+                }
+            }
+            if super::render::take_worker_stop() {
+                stopped = Some(at);
+                break;
+            }
+        }
+        let n = cp.stats.draws + cp.stats.dispatches - commands0;
+        let state = Box::new(cp.snapshot());
+        {
+            let mut g = SLOTS.lock();
+            g[k].done = Some(Done { stopped, state, commands: n });
+            CV.notify_all();
+            while !g[k].turn {
+                CV.wait(&mut g);
+            }
+        }
+        super::render::worker_turn(true);
+        super::render::submit_open(0);
+        super::render::worker_turn(false);
+        let mut g = SLOTS.lock();
+        g[k].submitted = true;
+        g[k].turn = false;
+        CV.notify_all();
+    }
+}

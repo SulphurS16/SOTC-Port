@@ -605,6 +605,15 @@ thread_local! {
 fn take_locked(key: u64, pos: u64, draw: bool, kind: u8, out: &mut Vec<Entry>, next: &mut *const Entry) -> Option<Entry> {
     let sub = CUR.load(Ordering::Acquire);
     let mut q = RESULTS.lock();
+    // (A recording worker, `gpu::par`: its command's result by position,
+    // nothing before it drained -- the graphics CP takes those in order.)
+    if pos != 0 && crate::gpu::render::recording_worker() {
+        let i = q.iter().take(16384).take_while(|e| e.sub <= sub).position(|e| e.pos == pos && matches!(e.prep, Prep::Draw(_)) == draw)?;
+        if q[i].key != key {
+            return None;
+        }
+        return q.remove(i);
+    }
     let stale = q.iter().take_while(|e| e.sub < sub).count();
     if stale > 0 {
         out.extend(q.drain(..stale));

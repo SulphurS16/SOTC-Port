@@ -121,7 +121,7 @@ struct Local(std::cell::UnsafeCell<Queue>);
 // `local`).
 unsafe impl Sync for Local {}
 
-static LOCAL: [Local; 2] = [const { Local(std::cell::UnsafeCell::new(Queue { ops: Vec::new(), data: Vec::new() })) }; 2];
+static LOCAL: [Local; super::render::MAX_INST] = [const { Local(std::cell::UnsafeCell::new(Queue { ops: Vec::new(), data: Vec::new() })) }; super::render::MAX_INST];
 
 thread_local! {
     /// The renderer instance whose lock this thread holds (`set_inst`).
