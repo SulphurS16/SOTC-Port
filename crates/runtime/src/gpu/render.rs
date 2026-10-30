@@ -11,6 +11,7 @@ use super::vk::ctx;
 use ash::vk;
 use gcn::translate::{BindingKind, Stage, TessRole, TessSpec};
 use parking_lot::Mutex;
+use std::sync::atomic::AtomicU64;
 use std::collections::HashMap;
 
 /// GPU work just recorded (or about to be) writes memory and is not ordered
@@ -1007,6 +1008,28 @@ fn next_mirror_used_id() -> u64 {
     MIRROR_USED_IDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1
 }
 
+/// A renderer's cached VRAM-mirror binding (`tune vbind_cache`,
+/// `Renderer::vbind`): the window it was served from (key, generations,
+/// extent), the generation of the parts it touches then, the oldest CPU-check
+/// epoch of its blocks, buffer and offset, the window's generation when it
+/// was last found current, and the mirror-use set it was last entered in
+/// (`vbind_fast`). Its hits take no lock (`WinGens`).
+struct VBind {
+    k: u64,
+    gens: std::sync::Arc<WinGens>,
+    lo: u64,
+    hi: u64,
+    part_gen: u64,
+    checked: u64,
+    buf: vk::Buffer,
+    off: u64,
+    wgen_seen: u64,
+    used_id: u64,
+}
+
+/// Mirror bindings served from the renderers' caches (`Renderer::vbind`).
+pub static VBIND_FAST_HITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// VRAM mirrors of guest memory for read-only vertex/index data: draws fetch
 /// from device memory instead of over PCIe from imported guest memory.
 /// Windows start at 256 MiB boundaries and span 320 MiB, so a binding of up
@@ -1039,6 +1062,7 @@ impl VCache {
 
     fn remove(&mut self, k: u64) -> Option<VWindow> {
         let w = self.windows.remove(&k)?;
+        w.gens.live.store(false, std::sync::atomic::Ordering::Release);
         self.order.remove(&k);
         self.bufs.remove(&w.buf);
         Some(w)
@@ -1060,25 +1084,57 @@ impl VCache {
 /// `tune vbind_part_kib` they touch).
 const VGEN_SHIFT: u32 = 16;
 
+/// A mirror window's generations and age, readable without the memory
+/// model's lock: the renderers' binding caches (`Renderer::vbind`) check
+/// their entries against them (lock-free hits). Written under the lock.
+struct WinGens {
+    /// Changes whenever pages of the window stop being current (unique
+    /// across windows: `MemModel::vgen`).
+    wgen: AtomicU64,
+    /// The same per 64 KiB part of the window (`VGEN_SHIFT`): bindings in one
+    /// part stay served while other parts change.
+    cgen: Box<[AtomicU64]>,
+    /// Frame of the last binding served (released under VRAM pressure).
+    last_used: AtomicU64,
+    /// The window is in service (cleared when it is removed).
+    live: std::sync::atomic::AtomicBool,
+}
+
+impl WinGens {
+    fn new(g: u64, parts: usize) -> std::sync::Arc<WinGens> {
+        std::sync::Arc::new(WinGens { wgen: AtomicU64::new(g), cgen: (0..parts).map(|_| AtomicU64::new(g)).collect(), last_used: AtomicU64::new(0), live: std::sync::atomic::AtomicBool::new(true) })
+    }
+
+    fn wgen(&self) -> u64 {
+        self.wgen.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// The newest generation of the parts of window [lo, hi) that [base,
+    /// base+size) touches (`tune vbind_parts` 0: the window's).
+    fn part_gen(&self, lo: u64, hi: u64, base: u64, size: u64) -> u64 {
+        if crate::tune::get(crate::tune::VBIND_PARTS) == 0 {
+            return self.wgen();
+        }
+        let (a, b) = (((base.max(lo) - lo) >> VGEN_SHIFT) as usize, ((base + size.max(1) - 1).min(hi - 1).saturating_sub(lo) >> VGEN_SHIFT) as usize);
+        // (Widened to whole parts: entries per part, a power of two.)
+        let per = ((crate::tune::get(crate::tune::VBIND_PART_KIB).max(64) as u64) >> (VGEN_SHIFT - 10)).next_power_of_two() as usize;
+        let (a, b) = (a / per * per, (b / per + 1) * per - 1);
+        self.cgen.get(a..=b.min(self.cgen.len().saturating_sub(1))).and_then(|g| g.iter().map(|c| c.load(std::sync::atomic::Ordering::Acquire)).max()).unwrap_or_else(|| self.wgen())
+    }
+}
+
 impl VWindow {
     /// The newest generation of the parts of the window [base, base+size)
     /// touches (`tune vbind_parts` 0: the window's).
     fn part_gen(&self, base: u64, size: u64) -> u64 {
-        if crate::tune::get(crate::tune::VBIND_PARTS) == 0 {
-            return self.wgen;
-        }
-        let (a, b) = (((base.max(self.lo) - self.lo) >> VGEN_SHIFT) as usize, ((base + size.max(1) - 1).min(self.hi - 1).saturating_sub(self.lo) >> VGEN_SHIFT) as usize);
-        // (Widened to whole parts: entries per part, a power of two.)
-        let per = ((crate::tune::get(crate::tune::VBIND_PART_KIB).max(64) as u64) >> (VGEN_SHIFT - 10)).next_power_of_two() as usize;
-        let (a, b) = (a / per * per, (b / per + 1) * per - 1);
-        self.cgen.get(a..=b.min(self.cgen.len().saturating_sub(1))).and_then(|g| g.iter().copied().max()).unwrap_or(self.wgen)
+        self.gens.part_gen(self.lo, self.hi, base, size)
     }
 
     /// Guest [a, b) of the window stopped being current: generation `g`.
     fn bump(&mut self, a: u64, b: u64, g: u64, src: u8) {
         let (i, j) = (((a.max(self.lo) - self.lo) >> VGEN_SHIFT) as usize, ((b.max(a + 1) - 1).min(self.hi - 1).saturating_sub(self.lo) >> VGEN_SHIFT) as usize);
-        for c in self.cgen.iter_mut().take(j + 1).skip(i) {
-            *c = g;
+        for c in self.gens.cgen.iter().take(j + 1).skip(i) {
+            c.store(g, std::sync::atomic::Ordering::Release);
         }
         if perf_on() {
             for c in self.csrc.iter_mut().take(j + 1).skip(i) {
@@ -1091,7 +1147,20 @@ impl VWindow {
     /// generation `g` (`VBIND_MISS_SRC_NAMES`).
     fn bump_src(&self, base: u64, size: u64, g: u64) -> usize {
         let (a, b) = (((base.max(self.lo) - self.lo) >> VGEN_SHIFT) as usize, ((base + size.max(1) - 1).min(self.hi - 1).saturating_sub(self.lo) >> VGEN_SHIFT) as usize);
-        (a..=b.min(self.cgen.len().saturating_sub(1))).filter(|&c| self.cgen[c] > g).max_by_key(|&c| self.cgen[c]).map_or(5, |c| self.csrc[c] as usize)
+        let cg = |c: usize| self.gens.cgen[c].load(std::sync::atomic::Ordering::Relaxed);
+        (a..=b.min(self.gens.cgen.len().saturating_sub(1))).filter(|&c| cg(c) > g).max_by_key(|&c| cg(c)).map_or(5, |c| self.csrc[c] as usize)
+    }
+
+    fn set_wgen(&self, g: u64) {
+        self.gens.wgen.store(g, std::sync::atomic::Ordering::Release);
+    }
+
+    fn used_now(&self) {
+        self.gens.last_used.store(super::FRAMES.load(std::sync::atomic::Ordering::Relaxed), std::sync::atomic::Ordering::Relaxed);
+    }
+
+    fn last_used(&self) -> u64 {
+        self.gens.last_used.load(std::sync::atomic::Ordering::Relaxed)
     }
 }
 
@@ -1108,14 +1177,9 @@ struct VWindow {
     /// stamp it established.
     checked: Vec<u64>,
     stamp: Vec<u64>,
-    /// Frame of the last binding served (released under VRAM pressure).
-    last_used: u64,
-    /// Changes whenever pages of the window stop being current (unique
-    /// across windows: `Renderer::vgen`), for `Renderer::vbind`.
-    wgen: u64,
-    /// The same per 4 MiB of the window (`VGEN_SHIFT`): bindings in one part
-    /// stay served while other parts change (`vbind`).
-    cgen: Vec<u64>,
+    /// Its generations and age (`WinGens`: shared with the renderers'
+    /// binding caches).
+    gens: std::sync::Arc<WinGens>,
     /// Per part: the source of its last invalidation (SOTC_PERF miss reasons).
     csrc: Vec<u8>,
     /// Sparse windows (`Ctx::sparse`): `mem` is null, memory is bound block
@@ -3395,13 +3459,8 @@ pub struct MemModel {
     sparse_pool: Option<BlockPool>,
     /// Some window has released blocks to unbind (`vcache_trim`).
     trim_pending: bool,
-    /// VRAM-mirror bindings served (`tune vbind_cache`): (base, size) ->
-    /// (window, the generation of the parts it touches then, the oldest
-    /// CPU-check epoch of the blocks, buffer, offset, the window's
-    /// generation when the binding was last found current, the mirror-use
-    /// set it was last entered in: `vbind_fast`); and the generation counter
-    /// of the windows.
-    vbind: FastMap<(u64, u64), (u64, u64, u64, vk::Buffer, u64, u64, u64)>,
+    /// The generation counter of the mirror windows (`WinGens`; the
+    /// renderers' binding caches: `Renderer::vbind`).
     vgen: u64,
     /// Texture validation epoch: CPU-sourced textures are re-hashed at most
     /// once per epoch. It advances per title submission and whenever guest
@@ -3610,6 +3669,9 @@ pub struct Renderer {
     /// binding takes the view from here without hashing the T# again (the
     /// T# compared too: an address can be reused).
     memo_seen: smallvec::SmallVec<[(usize, bool, MemoEntry, Tsharp); 8]>,
+    /// This renderer's VRAM-mirror bindings served (`VBind`): (base, size)
+    /// -> entry; hits checked against the windows' atomics, no lock.
+    vbind: FastMap<(u64, u64), VBind>,
     pub tex_memo_hits: u64,
     /// The path the current `texture` call took (`TEX_PATH`).
     tex_path: u8,
@@ -4322,7 +4384,6 @@ pub fn init() -> Result<(), String> {
             vcache: None,
             sparse_pool: None,
             trim_pending: false,
-            vbind: FastMap::default(),
             vgen: 0,
             epoch: 0,
             meta_images: Vec::new(),
@@ -5414,6 +5475,7 @@ impl Renderer {
         tex_memo_epoch: u64::MAX,
         tex_memo_mode: 0,
         memo_seen: smallvec::SmallVec::new(),
+        vbind: FastMap::default(),
         tex_memo_hits: 0,
         tex_path: 0,
         push_pool: Vec::new(),
@@ -8968,23 +9030,26 @@ impl Renderer {
             // mirror-use set holds already is not entered again. Rechecks
             // after a new epoch take the general path below.)
             if crate::tune::get(crate::tune::VBIND_FAST) != 0 {
+                // (Without the memory model's lock: the entry is this
+                // renderer's, the window's generations atomics.)
                 let (required, used_id) = (self.cx.required_epoch, self.cx.mirror_used_id);
-                let m = mem!(self);
-                let hit = match (m.vbind.get_mut(&(base, size)), m.vcache.as_mut()) {
-                    (Some(e), Some(vc)) if e.2 != u64::MAX && e.2 >= required => match vc.windows.get_mut(&e.0) {
-                        Some(w) if w.buf == e.3 && (w.wgen == e.5 || w.part_gen(base, size) == e.1) => {
-                            e.5 = w.wgen;
-                            w.last_used = super::FRAMES.load(std::sync::atomic::Ordering::Relaxed);
-                            vc.hits += 1;
-                            let enter = e.6 != used_id;
-                            e.6 = used_id;
-                            Some((e.3, e.4, enter))
+                let hit = match self.vbind.get_mut(&(base, size)) {
+                    Some(e) if e.checked != u64::MAX && e.checked >= required && e.gens.live.load(std::sync::atomic::Ordering::Acquire) => {
+                        let wg = e.gens.wgen();
+                        if wg == e.wgen_seen || e.gens.part_gen(e.lo, e.hi, base, size) == e.part_gen {
+                            e.wgen_seen = wg;
+                            e.gens.last_used.store(super::FRAMES.load(std::sync::atomic::Ordering::Relaxed), std::sync::atomic::Ordering::Relaxed);
+                            let enter = e.used_id != used_id;
+                            e.used_id = used_id;
+                            Some((e.buf, e.off, enter))
+                        } else {
+                            None
                         }
-                        _ => None,
-                    },
+                    }
                     _ => None,
                 };
                 if let Some((buf, off, enter)) = hit {
+                    VBIND_FAST_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     if perf_on() {
                         VBIND_STATS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     }
@@ -8994,44 +9059,47 @@ impl Renderer {
                     return Some((buf, off));
                 }
             }
-            if let Some(&(k, wgen, checked, buf, off, _, used)) = mem!(self).vbind.get(&(base, size)) {
+            if let Some(e) = self.vbind.get(&(base, size)) {
+                let (k, gens, lo, hi, part_gen, buf, off, used) = (e.k, e.gens.clone(), e.lo, e.hi, e.part_gen, e.buf, e.off, e.used_id);
                 let required = self.cx.required_epoch;
                 // (Stale only by a newer epoch: its blocks' CPU-write checks
                 // again, as the fill would make them; still current when they
                 // invalidate none of it - `tune vbind_recheck`.)
-                let same = |m: &MemModel| m.vcache.as_ref().and_then(|vc| vc.windows.get(&k)).is_some_and(|w| w.buf == buf && w.part_gen(base, size) == wgen);
-                let mut checked = checked;
-                if checked != u64::MAX && checked < required && crate::tune::get(crate::tune::VBIND_RECHECK) != 0 && same(&*mem!(self)) {
+                let same = |g: &WinGens| g.live.load(std::sync::atomic::Ordering::Acquire) && g.part_gen(lo, hi, base, size) == part_gen;
+                let mut checked = e.checked;
+                if checked != u64::MAX && checked < required && crate::tune::get(crate::tune::VBIND_RECHECK) != 0 && same(&gens) {
                     let epoch = mem!(self).cpu_epoch;
-                    if self.vcache_check(k, base, size, epoch, required).is_some() && same(&*mem!(self)) {
-                        let w = &mem!(self).vcache.as_ref().unwrap().windows[&k];
-                        let (b0, b1) = (((base - w.lo) >> 16) as usize, ((base + size - 1 - w.lo) >> 16) as usize);
-                        checked = w.checked[b0..=b1].iter().copied().min().unwrap_or(u64::MAX);
-                        if let Some(e) = mem!(self).vbind.get_mut(&(base, size)) {
-                            e.2 = checked;
-                        }
-                        if perf_on() {
-                            VBIND_STATS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if self.vcache_check(k, base, size, epoch, required).is_some() && same(&gens) {
+                        let blocks = mem!(self).vcache.as_ref().and_then(|vc| vc.windows.get(&k)).filter(|w| std::sync::Arc::ptr_eq(&w.gens, &gens)).map(|w| {
+                            let (b0, b1) = (((base - w.lo) >> 16) as usize, ((base + size - 1 - w.lo) >> 16) as usize);
+                            w.checked[b0..=b1].iter().copied().min().unwrap_or(u64::MAX)
+                        });
+                        if let Some(c) = blocks {
+                            checked = c;
+                            if let Some(e) = self.vbind.get_mut(&(base, size)) {
+                                e.checked = checked;
+                            }
+                            if perf_on() {
+                                VBIND_STATS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            }
                         }
                     }
                 }
-                if let Some(vc) = mem!(self).vcache.as_mut() {
-                    if let Some(w) = vc.windows.get_mut(&k).filter(|w| w.buf == buf && w.part_gen(base, size) == wgen && checked != u64::MAX && checked >= required) {
-                        w.last_used = super::FRAMES.load(std::sync::atomic::Ordering::Relaxed);
-                        vc.hits += 1;
-                        if perf_on() {
-                            VBIND_STATS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        }
-                        // (Entered this batch already: as on the fast path.)
-                        let used_id = self.cx.mirror_used_id;
-                        if used != used_id {
-                            self.cx.batch_mirror_used.insert(base, base + size);
-                            if let Some(e) = mem!(self).vbind.get_mut(&(base, size)) {
-                                e.6 = used_id;
-                            }
-                        }
-                        return Some((buf, off));
+                if same(&gens) && checked != u64::MAX && checked >= required {
+                    gens.last_used.store(super::FRAMES.load(std::sync::atomic::Ordering::Relaxed), std::sync::atomic::Ordering::Relaxed);
+                    VBIND_FAST_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if perf_on() {
+                        VBIND_STATS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     }
+                    // (Entered this batch already: as on the fast path.)
+                    let used_id = self.cx.mirror_used_id;
+                    if used != used_id {
+                        self.cx.batch_mirror_used.insert(base, base + size);
+                        if let Some(e) = self.vbind.get_mut(&(base, size)) {
+                            e.used_id = used_id;
+                        }
+                    }
+                    return Some((buf, off));
                 }
             }
         }
@@ -9039,19 +9107,19 @@ impl Renderer {
             let why = if overwrite {
                 0
             } else {
-                match mem!(self).vbind.get(&(base, size)) {
+                match self.vbind.get(&(base, size)).map(|e| (e.k, e.gens.clone(), e.lo, e.hi, e.part_gen)) {
                     None => 1,
-                    Some(&(k, wgen, _, buf, _, _, _)) => match mem!(self).vcache.as_ref().and_then(|vc| vc.windows.get(&k)) {
-                        Some(w) if w.buf == buf => {
-                            if w.part_gen(base, size) != wgen {
-                                VBIND_MISS_SRC[BPART_CS.get() as usize][w.bump_src(base, size, wgen)].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                                3
-                            } else {
-                                4
-                            }
+                    Some((k, gens, lo, hi, part_gen)) => {
+                        if !gens.live.load(std::sync::atomic::Ordering::Acquire) {
+                            2
+                        } else if gens.part_gen(lo, hi, base, size) != part_gen {
+                            let src = mem!(self).vcache.as_ref().and_then(|vc| vc.windows.get(&k)).filter(|w| std::sync::Arc::ptr_eq(&w.gens, &gens)).map_or(5, |w| w.bump_src(base, size, part_gen));
+                            VBIND_MISS_SRC[BPART_CS.get() as usize][src].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            3
+                        } else {
+                            4
                         }
-                        _ => 2,
-                    },
+                    }
                 }
             };
             VBIND_MISS[BPART_CS.get() as usize][why].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -9122,7 +9190,7 @@ impl Renderer {
         if base < w.lo || base + size > w.hi {
             return None;
         }
-        w.last_used = super::FRAMES.load(std::sync::atomic::Ordering::Relaxed);
+        w.used_now();
         let r = self.vcache_fill(k, base, size, epoch, required, overwrite);
         if r.is_none() && self.inst == 1 && cs_separate() && perf_on() {
             CS_MIRROR_DECLINED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -9173,7 +9241,7 @@ impl Renderer {
             let blocks = ((hi - lo + 0xFFFF) >> 16) as usize;
             let cost = if sparse.is_some() { 0 } else { hi - lo };
             mem!(self).vgen += 1;
-            let w = VWindow { lo, hi, buf, mem, valid: vec![0; pages.div_ceil(64)], touched: vec![0; pages.div_ceil(64)], checked: vec![u64::MAX; blocks], stamp: vec![0; blocks], last_used: 0, wgen: mem!(self).vgen, cgen: vec![mem!(self).vgen; (((hi - lo) >> VGEN_SHIFT) + 1) as usize], csrc: vec![5; (((hi - lo) >> VGEN_SHIFT) + 1) as usize], sparse };
+            let w = VWindow { lo, hi, buf, mem, valid: vec![0; pages.div_ceil(64)], touched: vec![0; pages.div_ceil(64)], checked: vec![u64::MAX; blocks], stamp: vec![0; blocks], gens: WinGens::new(mem!(self).vgen, (((hi - lo) >> VGEN_SHIFT) + 1) as usize), csrc: vec![5; (((hi - lo) >> VGEN_SHIFT) + 1) as usize], sparse };
             let vc = mem!(self).vcache.get_or_insert_with(|| VCache { windows: FastMap::default(), order: Default::default(), bufs: FastSet::default(), bytes: 0, copied: 0, hits: 0 });
             vc.bytes += cost;
             vc.insert(w);
@@ -9383,7 +9451,7 @@ impl Renderer {
                     w.bump(a, b, m.vgen, 1);
                     w.touch(a, b, frame, seq);
                 }
-                w.wgen = m.vgen;
+                w.set_wgen(m.vgen);
             }
             for x in i..j {
                 w.checked[x] = epoch;
@@ -9672,17 +9740,22 @@ impl Renderer {
         let m = mem!(self);
         let vc = m.vcache.as_mut().unwrap();
         vc.hits += 1;
-        if !overwrite {
-            if let Some(w) = vc.windows.get(&k) {
+        let entry = if overwrite {
+            None
+        } else {
+            vc.windows.get(&k).map(|w| {
                 let (b0, b1) = (((base - w.lo) >> 16) as usize, ((base + size - 1 - w.lo) >> 16) as usize);
                 let checked = w.checked[b0..=b1].iter().copied().min().unwrap_or(u64::MAX);
-                // (A fresh table once large, as `tex_paths`: the bindings of a
-                // frame are a few thousand; ~700 new ranges per second.)
-                if m.vbind.len() >= VBIND_MAX {
-                    m.vbind = FastMap::default();
-                }
-                m.vbind.insert((base, size), (k, w.part_gen(base, size), checked, vbuf, base - wlo, w.wgen, 0));
+                VBind { k, gens: w.gens.clone(), lo: w.lo, hi: w.hi, part_gen: w.part_gen(base, size), checked, buf: vbuf, off: base - wlo, wgen_seen: w.gens.wgen(), used_id: 0 }
+            })
+        };
+        if let Some(e) = entry {
+            // (A fresh table once large, as `tex_paths`: the bindings of a
+            // frame are a few thousand; ~700 new ranges per second.)
+            if self.vbind.len() >= VBIND_MAX {
+                self.vbind = FastMap::default();
             }
+            self.vbind.insert((base, size), e);
         }
         Some((vbuf, base - wlo))
     }
@@ -9790,8 +9863,9 @@ impl Renderer {
     /// spreads lookups over more cache lines).
     pub fn map_sizes(&mut self) -> String {
         let n = |len: usize, cap: usize| format!("{len}/{cap}");
+        let vbind = n(self.vbind.len(), self.vbind.capacity());
         let m = mem!(self);
-        let (vbind, chunks) = (n(m.vbind.len(), m.vbind.capacity()), n(m.writes.chunk_count(), m.writes.chunk_capacity()));
+        let chunks = n(m.writes.chunk_count(), m.writes.chunk_capacity());
         let im = img!(self);
         let (images, by_base, base_gen, ready, paths) = (
             n(im.images.len(), im.images.capacity()),
@@ -9809,7 +9883,8 @@ impl Renderer {
     }
 
     pub fn vcache_stats(&mut self) -> Option<(u64, usize, u64, u64)> {
-        mem!(self).vcache.as_ref().map(|v| (v.bytes >> 20, v.windows.len(), v.copied >> 20, v.hits))
+        let fast = VBIND_FAST_HITS.load(std::sync::atomic::Ordering::Relaxed);
+        mem!(self).vcache.as_ref().map(|v| (v.bytes >> 20, v.windows.len(), v.copied >> 20, v.hits + fast))
     }
 
     /// GPU or CP writes to guest [lo, lo+len): mirrored pages there must be
@@ -9854,7 +9929,7 @@ impl Renderer {
                 w.touch(a, b, frame, seq);
                 if !keep {
                     m.vgen += 1;
-                    w.wgen = m.vgen;
+                    w.set_wgen(m.vgen);
                     // (A mirror write landing in another window.)
                     let src = if self.cx.vgen_keep != vk::Buffer::null() { 4 } else { src };
                     w.bump(a, b, m.vgen, src);
@@ -16477,7 +16552,7 @@ impl Renderer {
             let mut gone = Vec::new();
             let mut retire = Vec::new();
             if let Some(vc) = mem!(self).vcache.as_mut() {
-                let idle: Vec<u64> = vc.windows.iter().filter(|(_, w)| w.last_used + age <= frame).map(|(k, _)| *k).collect();
+                let idle: Vec<u64> = vc.windows.iter().filter(|(_, w)| w.last_used() + age <= frame).map(|(k, _)| *k).collect();
                 for k in idle {
                     let w = vc.remove(k).unwrap();
                     super::lazywb::release_buffer(w.buf);
