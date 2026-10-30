@@ -27,6 +27,46 @@ use super::vk::ctx;
 
 type Thunk = Box<dyn FnOnce(&ash::Device) + Send>;
 
+/// Buffers of imported guest memory with their sizes (zero-copy,
+/// `render::zc_binding`): the commands and descriptors recorded on them are
+/// checked against their ends -- one past an import's end faults the GPU
+/// (STATUS gap 9) -- and the first such logged with the render.rs line.
+static ZC_BUFS: Mutex<Option<std::collections::HashMap<vk::Buffer, u64>>> = Mutex::new(None);
+static ZC_CHECK: AtomicBool = AtomicBool::new(false);
+
+/// Buffer `buf` of `size` bytes is imported guest memory (or no longer is:
+/// `size` 0).
+pub fn zc_register(buf: vk::Buffer, size: u64) {
+    let mut g = ZC_BUFS.lock();
+    let m = g.get_or_insert_with(Default::default);
+    if size == 0 {
+        m.remove(&buf);
+    } else {
+        m.insert(buf, size);
+    }
+    ZC_CHECK.store(!m.is_empty(), Ordering::Release);
+}
+
+fn zc_checking() -> bool {
+    ZC_CHECK.load(Ordering::Relaxed)
+}
+
+#[track_caller]
+fn zc_check(buf: vk::Buffer, off: u64, size: u64, what: &str) {
+    if !zc_checking() {
+        return;
+    }
+    let n = ZC_BUFS.lock().as_ref().and_then(|m| m.get(&buf).copied());
+    if let Some(n) = n {
+        if off.checked_add(size).is_none_or(|e| e > n) {
+            static LOGGED: AtomicU32 = AtomicU32::new(0);
+            if LOGGED.fetch_add(1, Ordering::Relaxed) < 32 {
+                crate::error!("zero-copy: {what} past an imported buffer's end: {off:#x}+{size:#x} of {n:#x} ({})", std::panic::Location::caller());
+            }
+        }
+    }
+}
+
 /// One descriptor of a pushed set (`cmd_push_descriptor_set`).
 #[derive(Clone, Copy)]
 pub enum DescInfo {
@@ -622,7 +662,17 @@ impl Rec {
     }
 
     /// vkCmdPushDescriptorSetKHR with the descriptors `w`.
+    #[track_caller]
     pub unsafe fn cmd_push_descriptor_set(&self, cb: vk::CommandBuffer, bp: vk::PipelineBindPoint, layout: vk::PipelineLayout, set: u32, w: &[PushEntry]) {
+        if zc_checking() {
+            for (_, _, info) in w {
+                if let DescInfo::Buf(b) = info {
+                    if b.range != vk::WHOLE_SIZE {
+                        zc_check(b.buffer, b.offset, b.range, "descriptor");
+                    }
+                }
+            }
+        }
         if deferred() {
             // (The data is published with the operation that refers to it.)
             let l = local();
@@ -661,7 +711,9 @@ impl Rec {
         f(&ctx().device)
     }
 
+    #[track_caller]
     pub unsafe fn cmd_dispatch_indirect(&self, cb: vk::CommandBuffer, buf: vk::Buffer, off: u64) {
+        zc_check(buf, off, 12, "indirect dispatch arguments");
         let f = move |d: &ash::Device| {
             if !skipping(vk::PipelineBindPoint::COMPUTE) {
                 unsafe { d.cmd_dispatch_indirect(cb, buf, off) }
@@ -691,7 +743,9 @@ impl Rec {
         }
     }
 
+    #[track_caller]
     pub unsafe fn cmd_draw_indirect(&self, cb: vk::CommandBuffer, buf: vk::Buffer, off: u64, count: u32, stride: u32) {
+        zc_check(buf, off, (count.max(1) as u64 - 1) * stride as u64 + 16, "indirect draw arguments");
         let f = move |d: &ash::Device| {
             if !skipping(vk::PipelineBindPoint::GRAPHICS) {
                 unsafe { d.cmd_draw_indirect(cb, buf, off, count, stride) }
@@ -703,7 +757,9 @@ impl Rec {
         f(&ctx().device)
     }
 
+    #[track_caller]
     pub unsafe fn cmd_draw_indexed_indirect(&self, cb: vk::CommandBuffer, buf: vk::Buffer, off: u64, count: u32, stride: u32) {
+        zc_check(buf, off, (count.max(1) as u64 - 1) * stride as u64 + 20, "indirect indexed draw arguments");
         let f = move |d: &ash::Device| {
             if !skipping(vk::PipelineBindPoint::GRAPHICS) {
                 unsafe { d.cmd_draw_indexed_indirect(cb, buf, off, count, stride) }
@@ -715,21 +771,32 @@ impl Rec {
         f(&ctx().device)
     }
 
+    #[track_caller]
     pub unsafe fn cmd_bind_index_buffer(&self, cb: vk::CommandBuffer, buf: vk::Buffer, off: u64, ty: vk::IndexType) {
+        zc_check(buf, off, 2, "index buffer");
         if deferred() {
             return push(Op::BindIndexBuffer(cb, buf, off, ty), false);
         }
         unsafe { ctx().device.cmd_bind_index_buffer(cb, buf, off, ty) }
     }
 
+    #[track_caller]
     pub unsafe fn cmd_copy_buffer(&self, cb: vk::CommandBuffer, src: vk::Buffer, dst: vk::Buffer, regions: &[vk::BufferCopy]) {
+        if zc_checking() {
+            for r in regions {
+                zc_check(src, r.src_offset, r.size, "copy source");
+                zc_check(dst, r.dst_offset, r.size, "copy destination");
+            }
+        }
         if deferred() {
             return push(Op::CopyBuffer(cb, src, dst, SmallVec::from_slice(regions)), false);
         }
         unsafe { ctx().device.cmd_copy_buffer(cb, src, dst, regions) }
     }
 
+    #[track_caller]
     pub unsafe fn cmd_fill_buffer(&self, cb: vk::CommandBuffer, buf: vk::Buffer, off: u64, size: u64, data: u32) {
+        zc_check(buf, off, if size == vk::WHOLE_SIZE { 0 } else { size }, "fill");
         if deferred() {
             return push(Op::FillBuffer(cb, buf, off, size, data), false);
         }

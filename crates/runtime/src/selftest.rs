@@ -175,6 +175,83 @@ fn spec(plan: &gcn::analysis::Plan, page_marks: u8) -> Spec {
     }
 }
 
+/// Buffer atomics on `target` (`importtest`: imported host memory): each
+/// of 64 lanes adds its lane index to dword `lane` (v_lshlrev_b32 v1, 2, v0;
+/// buffer_atomic_add v0, v1, s[0:3], 0 offen -- Sea Islands opcode 50),
+/// `rounds` dispatches of `groups` workgroups in one command buffer: every
+/// dword ends `groups * rounds * lane` above where it began.
+pub fn atomics_on(target: vk::Buffer, size: u64, rounds: u32, groups: u32) -> Result<(), String> {
+    let c = crate::gpu::vk::ctx();
+    let words = [0x3402_0082u32, 0xE0C8_1000, 0x8000_0001, 0xBF81_0000];
+    let code = gcn::decode_program(&words).map_err(|e| format!("decode: {e:?}"))?;
+    let names: Vec<String> = code.iter().map(|i| i.name().to_string()).collect();
+    if names.get(1).map(String::as_str) != Some("buffer_atomic_add") {
+        return Err(format!("program decodes as {names:?}"));
+    }
+    let plan = gcn::analysis::analyze(&code, 8, 0);
+    if !plan.errors.is_empty() || plan.resources.len() != 1 {
+        return Err(format!("plan: {} resources, errors {:?}", plan.resources.len(), plan.errors));
+    }
+    let out = translate::translate(&code, &plan, &spec(&plan, 3))?;
+    let pages = (size as u32).div_ceil(4096);
+    let bits = HostBuf::new((pages as u64 + 16) * 4)?;
+    let info = HostBuf::new(12 + 16)?;
+    info.words()[0..3].copy_from_slice(&[0, 0, pages - 1]);
+    let sgprs = HostBuf::new(256)?;
+    sgprs.words()[0..4].copy_from_slice(&[0u32, 0, size as u32, 0x24FAC]);
+    let mut bufs: Vec<(u32, vk::Buffer, u64)> = Vec::new();
+    for b in &out.bindings {
+        let (buf, sz) = match b.kind {
+            BindingKind::SgprData => (sgprs.buf, sgprs.size),
+            BindingKind::Buffer(_) => (target, size),
+            BindingKind::DirtyInfo => (info.buf, info.size),
+            BindingKind::DirtyBits => (bits.buf, bits.size),
+            ref k => return Err(format!("unexpected binding {k:?}")),
+        };
+        bufs.push((b.binding, buf, sz));
+    }
+    unsafe {
+        let lb: Vec<vk::DescriptorSetLayoutBinding> = bufs.iter().map(|&(n, _, _)| vk::DescriptorSetLayoutBinding::default().binding(n).descriptor_type(vk::DescriptorType::STORAGE_BUFFER).descriptor_count(1).stage_flags(vk::ShaderStageFlags::COMPUTE)).collect();
+        let set_layout = c.device.create_descriptor_set_layout(&vk::DescriptorSetLayoutCreateInfo::default().bindings(&lb), None).map_err(|e| format!("set layout: {e}"))?;
+        let layouts = [set_layout];
+        let layout = c.device.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().set_layouts(&layouts), None).map_err(|e| format!("pipeline layout: {e}"))?;
+        let module = c.device.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&out.spirv), None).map_err(|e| format!("shader module: {e}"))?;
+        let stage = vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::COMPUTE).module(module).name(c"main");
+        let pipe = c.device.create_compute_pipelines(vk::PipelineCache::null(), &[vk::ComputePipelineCreateInfo::default().stage(stage).layout(layout)], None).map_err(|(_, e)| format!("pipeline: {e}"))?[0];
+        let sizes = [vk::DescriptorPoolSize { ty: vk::DescriptorType::STORAGE_BUFFER, descriptor_count: bufs.len() as u32 }];
+        let dpool = c.device.create_descriptor_pool(&vk::DescriptorPoolCreateInfo::default().max_sets(1).pool_sizes(&sizes), None).map_err(|e| format!("descriptor pool: {e}"))?;
+        let set = c.device.allocate_descriptor_sets(&vk::DescriptorSetAllocateInfo::default().descriptor_pool(dpool).set_layouts(&layouts)).map_err(|e| format!("descriptor set: {e}"))?[0];
+        let infos: Vec<[vk::DescriptorBufferInfo; 1]> = bufs.iter().map(|&(_, b, s)| [vk::DescriptorBufferInfo { buffer: b, offset: 0, range: s }]).collect();
+        let writes: Vec<vk::WriteDescriptorSet> = bufs.iter().zip(&infos).map(|(&(n, _, _), i)| vk::WriteDescriptorSet::default().dst_set(set).dst_binding(n).descriptor_type(vk::DescriptorType::STORAGE_BUFFER).buffer_info(i)).collect();
+        c.device.update_descriptor_sets(&writes, &[]);
+        let pool = c.device.create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(c.queue_family), None).map_err(|e| format!("command pool: {e}"))?;
+        let cmd = c.device.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(pool).command_buffer_count(1)).map_err(|e| format!("command buffer: {e}"))?[0];
+        let fence = c.device.create_fence(&vk::FenceCreateInfo::default(), None).map_err(|e| format!("fence: {e}"))?;
+        c.device.begin_command_buffer(cmd, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)).map_err(|e| format!("begin: {e}"))?;
+        c.device.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, pipe);
+        c.device.cmd_bind_descriptor_sets(cmd, vk::PipelineBindPoint::COMPUTE, layout, 0, &[set], &[]);
+        let mb = vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::SHADER_WRITE).dst_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE | vk::AccessFlags::HOST_READ);
+        for _ in 0..rounds {
+            c.device.cmd_dispatch(cmd, groups, 1, 1);
+            c.device.cmd_pipeline_barrier(cmd, vk::PipelineStageFlags::COMPUTE_SHADER, vk::PipelineStageFlags::COMPUTE_SHADER | vk::PipelineStageFlags::HOST, vk::DependencyFlags::empty(), &[mb], &[], &[]);
+        }
+        c.device.end_command_buffer(cmd).map_err(|e| format!("end: {e}"))?;
+        let t0 = std::time::Instant::now();
+        c.submit(cmd, &[], &[], fence)?;
+        let r = c.device.wait_for_fences(&[fence], true, 10_000_000_000).map_err(|e| format!("wait after {} ms: {e}", t0.elapsed().as_millis()));
+        println!("atomics: {rounds} x {groups} workgroups on the target: {} ms", t0.elapsed().as_millis());
+        c.device.destroy_fence(fence, None);
+        c.device.destroy_command_pool(pool, None);
+        c.device.destroy_descriptor_pool(dpool, None);
+        c.device.destroy_pipeline(pipe, None);
+        c.device.destroy_shader_module(module, None);
+        c.device.destroy_pipeline_layout(layout, None);
+        c.device.destroy_descriptor_set_layout(set_layout, None);
+        r?;
+    }
+    Ok(())
+}
+
 /// Runs the program over `offsets` with page marking `mode`; returns the
 /// written buffer's page bitmap and its contents.
 fn run(gpu: &Gpu, code: &[gcn::Inst], plan: &gcn::analysis::Plan, mode: u8, offsets: &[u32]) -> Result<(Vec<u32>, Vec<u32>), String> {

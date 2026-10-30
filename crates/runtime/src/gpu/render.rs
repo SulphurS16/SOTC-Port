@@ -1019,6 +1019,7 @@ pub fn zc_before_decommit(addr: u64, size: u64) {
     }
     let c = ctx();
     for (start, end, buf, mem) in dying {
+        super::rec::zc_register(buf, 0);
         unsafe {
             c.device.destroy_buffer(buf, None);
             c.free(mem);
@@ -11186,6 +11187,7 @@ impl Renderer {
                     Ok((buf, mem)) => {
                         crate::info!("zero-copy: imported guest memory {start:#x}-{end:#x} ({} MiB)", (end - start) >> 20);
                         mem!(self).zc_spans.push((start, end, buf, mem));
+                        super::rec::zc_register(buf, end - start);
                         if chunks {
                             ZC_IMPORTED.lock().push((start, end));
                             ZC_ANY.store(true, std::sync::atomic::Ordering::Release);

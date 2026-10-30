@@ -201,6 +201,26 @@ pub fn run(args: &[String]) -> i32 {
     }
     stop.store(true, std::sync::atomic::Ordering::Relaxed);
     let writes = writer.join().unwrap_or(0);
+    // (`atomics`: buffer atomics of a translated GCN program on an imported
+    // chunk -- the title's particle kernels count with them -- each lane's
+    // dword checked.)
+    if result == 0 && args.iter().any(|a| a == "atomics") {
+        let before: Vec<u32> = (0..64u64).map(|k| unsafe { std::ptr::read_volatile((base + k * 4) as *const u32) }).collect();
+        let (rounds, groups) = (64u32, 256u32);
+        match crate::selftest::atomics_on(chunks[0].0, 64 * 4, rounds, groups) {
+            Ok(()) => {
+                let wrong = (0..64u64).filter(|&k| unsafe { std::ptr::read_volatile((base + k * 4) as *const u32) } != before[k as usize].wrapping_add(rounds * groups * k as u32)).count();
+                println!("import selftest: atomics on imported memory: {} of 64 dwords wrong", wrong);
+                if wrong != 0 {
+                    result = 1;
+                }
+            }
+            Err(e) => {
+                println!("import selftest: atomics on imported memory: {e}");
+                result = 1;
+            }
+        }
+    }
     let lost = unsafe { c.device.device_wait_idle() }.err();
     println!(
         "import selftest: {ops} operations in {:.1} s, {bad} with wrong results; CPU writes {writes}; write-watch harvests {harvests} ({harvested} pages); ranges closed to the CPU while written {protected}; device {}",
