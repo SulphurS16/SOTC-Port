@@ -585,7 +585,40 @@ pub struct ParRun {
     bounds: Vec<u64>,
     /// The next chunk to collect.
     next: usize,
+    /// Each worker chunk's planned start state (checked at its collection
+    /// against the exact end state of the chunk before it).
+    starts: Vec<Box<CpSnap>>,
+    /// The image write ticks' base: chunk i's range starts at base + i *
+    /// `render::CHUNK_TICKS` (`render::write_tick`).
+    tick_base: u64,
+    /// `tune par_serial`: the worker chunks not handed out yet (each at its
+    /// start).
+    pending: Vec<Option<super::par::Job>>,
 }
+
+/// Registers whose values differ between two states (file, index): the
+/// context, SH, uconfig and config files; the draw state's fields as file
+/// 'd'.
+fn snap_diff(a: &CpSnap, b: &CpSnap) -> Vec<(char, usize)> {
+    let mut d = Vec::new();
+    for (f, x, y) in [('c', &a.regs.ctx, &b.regs.ctx), ('s', &a.regs.sh, &b.regs.sh), ('u', &a.regs.uconfig, &b.regs.uconfig), ('g', &a.regs.config, &b.regs.config)] {
+        d.extend(x.iter().zip(y.iter()).enumerate().filter(|(_, (p, q))| p != q).map(|(i, _)| (f, i)));
+    }
+    if a.index != b.index {
+        d.push(('d', 0));
+    }
+    if a.num_instances != b.num_instances {
+        d.push(('d', 1));
+    }
+    if a.indirect_base != b.indirect_base {
+        d.push(('d', 2));
+    }
+    d
+}
+
+/// Worker chunks whose planned start state differed from the exact one
+/// (`par_collect`), and the first such differences logged.
+pub static PAR_START_MISMATCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Draw and dispatch packets: the commands a parallel run is made of.
 fn is_command(opcode: u32) -> bool {
@@ -779,6 +812,12 @@ fn run_commands(s: &Stream, from: u64, end: u64) -> (Vec<u64>, u64, bool) {
             break;
         }
         if is_command(opc) {
+            // (Dispatches end a parallel run, `tune par_dispatches` 0: they
+            // write what later commands read -- a worker records those
+            // before the GPU or this CP wrote them.)
+            if matches!(opc, op::DISPATCH_DIRECT | op::DISPATCH_INDIRECT) && crate::tune::get(crate::tune::PAR_DISPATCHES) == 0 && !after.is_empty() {
+                break;
+            }
             after.push(next);
         } else if opc == op::DMA_DATA && count >= 6 {
             if s.word(c + 4 + 5 * 4) & (1 << 27) == 0 {
@@ -802,17 +841,31 @@ fn run_commands(s: &Stream, from: u64, end: u64) -> (Vec<u64>, u64, bool) {
 /// workers recorded.
 pub static PAR_STATS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
+/// Parallel runs met since the replayed frame's start (reset where an
+/// iteration restores the graphics CP's state; `tune par_runs`), and the
+/// runs logged this replay (a mask by that index).
+pub static PAR_RUN_INDEX: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static PAR_RUN_LOGGED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 impl CommandProcessor {
     /// At a command outside runs considered (graphics CP, `gpu::par`): the
     /// run from it; long enough, split into chunks whose start states a
     /// scratch command processor finds by stepping the run's register state,
     /// the chunks after the first handed to the workers.
-    fn par_plan(&mut self, s: &Stream, from: u64, end: u64) {
+    fn par_plan(&mut self, s: &Stream, from: u64, end: u64, hooks: &mut dyn Hooks) {
         let (after, run_end, at_end) = run_commands(s, from, end);
         self.par_seen = (from, run_end.max(from + 4));
         let n = after.len();
         let k = super::par::workers().min(n / 32);
         if at_end || n < crate::tune::get(crate::tune::PAR_MIN).max(2) as usize || k == 0 {
+            return;
+        }
+        let idx = PAR_RUN_INDEX.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if idx < 64 && PAR_RUN_LOGGED.fetch_or(1 << idx, std::sync::atomic::Ordering::Relaxed) & (1 << idx) == 0 {
+            crate::info!("par: run {idx} at {from:#x}: {n} commands, markers {:?}", self.markers);
+        }
+        let mask = crate::tune::get(crate::tune::PAR_RUNS);
+        if mask != -1 && (idx >= 63 || mask >> idx & 1 == 0) {
             return;
         }
         // (Chunks of equal command counts; a chunk starts after the last
@@ -829,12 +882,12 @@ impl CommandProcessor {
         // (The chunks' start states: the run's register writes stepped.)
         let mut scan = CommandProcessor::new("gfx-plan");
         scan.restore(&self.snapshot());
-        let mut hooks = PlanHooks;
+        let mut plan_hooks = PlanHooks;
         let mut st = Stream::new(from, ((bounds[k] - from) / 4) as u32);
         let mut starts = Vec::with_capacity(k);
         for &b in &bounds[1..=k] {
             while st.position() < b {
-                if !matches!(scan.step(&mut st, Engine::Draw, &mut hooks), Step::Ok) {
+                if !matches!(scan.step(&mut st, Engine::Draw, &mut plan_hooks), Step::Ok) {
                     break;
                 }
             }
@@ -843,9 +896,25 @@ impl CommandProcessor {
             }
             starts.push(Box::new(scan.snapshot()));
         }
+        // (This CP's recorded work to the GPU first: in flight, every
+        // renderer's checks see its writes -- an open batch's only its own
+        // renderer's, so a worker's indirect draw read arguments the GPU had
+        // yet to write: wrong instances drawn, `replay .. cmp`.)
+        self.commit(hooks);
+        super::render::submit_open(0);
         super::render::set_par_running(true);
+        let kept: Vec<Box<CpSnap>> = starts.iter().cloned().collect();
+        let tick_base = super::render::write_tick_base();
+        let serial = crate::tune::get(crate::tune::PAR_SERIAL) != 0;
+        let mut pending = Vec::new();
         for (j, start) in starts.into_iter().enumerate() {
-            if !super::par::start(j, super::par::Job { from: bounds[j + 1], to: bounds[j + 2], start }) {
+            let tick = tick_base + (j as u64 + 1) * super::render::CHUNK_TICKS;
+            let job = super::par::Job { from: bounds[j + 1], to: bounds[j + 2], start, tick };
+            if serial {
+                pending.push(Some(job));
+                continue;
+            }
+            if !super::par::start(j, job) {
                 // (No worker: this CP records the rest.)
                 bounds.truncate(j + 1);
                 bounds.push(run_end);
@@ -853,11 +922,12 @@ impl CommandProcessor {
             }
         }
         if bounds.len() == 2 {
+            super::render::set_par_running(false);
             return;
         }
         PAR_STATS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         PAR_STATS[1].fetch_add(bounds.len() as u64 - 2, std::sync::atomic::Ordering::Relaxed);
-        self.par = Some(Box::new(ParRun { bounds, next: 1 }));
+        self.par = Some(Box::new(ParRun { bounds, next: 1, starts: kept, tick_base, pending }));
     }
 
     /// At chunk `next`'s start (graphics CP): this CP's work before it goes
@@ -871,15 +941,54 @@ impl CommandProcessor {
                 (r.next, r.bounds.len() - 1)
             };
             if i >= last {
-                self.par = None;
+                // (Later image writes newer than every chunk's.)
+                let r = self.par.take().unwrap();
+                super::render::raise_write_tick(r.tick_base + r.bounds.len() as u64 * super::render::CHUNK_TICKS);
                 super::render::set_par_running(false);
                 return;
             }
             self.commit(hooks);
             super::render::submit_open(0);
+            // (This CP's state here is the exact one at chunk i's start: it
+            // recorded what came before, or took over the end state of the
+            // chunk before.)
+            {
+                let exact = self.snapshot();
+                let planned = &self.par.as_ref().unwrap().starts[i - 1];
+                let d = snap_diff(&exact, planned);
+                if !d.is_empty() {
+                    let n = PAR_START_MISMATCH.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if n < 16 {
+                        let regs: Vec<String> = d.iter().take(12).map(|&(f, i)| format!("{f}{i:#x}")).collect();
+                        crate::info!("par: chunk {i}'s planned start state differs from the exact one in {} registers: {}", d.len(), regs.join(" "));
+                    }
+                }
+            }
+            // (`tune par_serial` 2, diagnosis: the batch splits alone -- this
+            // CP records the chunk.)
+            if crate::tune::get(crate::tune::PAR_SERIAL) == 2 {
+                self.par.as_mut().unwrap().next += 1;
+                return;
+            }
+            // (`tune par_serial`: the chunk's worker starts now.)
+            if let Some(job) = self.par.as_mut().unwrap().pending.get_mut(i - 1).and_then(|j| j.take()) {
+                if !super::par::start(i - 1, job) {
+                    // (No worker: this CP records the rest.)
+                    let r = self.par.take().unwrap();
+                    super::render::raise_write_tick(r.tick_base + r.bounds.len() as u64 * super::render::CHUNK_TICKS);
+                    super::render::set_par_running(false);
+                    return;
+                }
+            }
             let done = super::par::wait_recorded(i - 1);
             super::par::submit_turn(i - 1);
+            // (What this CP records after chunk i -- the rest of a stopped
+            // chunk, then up to the next -- is newer than chunk i's writes
+            // and older than chunk i+1's.)
+            let tb = self.par.as_ref().unwrap().tick_base;
+            super::render::raise_write_tick(tb + i as u64 * super::render::CHUNK_TICKS + super::render::CHUNK_TICKS / 2);
             self.restore(&done.state);
+            super::render::break_sequence(0);
             PAR_STATS[3].fetch_add(done.commands, std::sync::atomic::Ordering::Relaxed);
             let r = self.par.as_mut().unwrap();
             r.next += 1;
@@ -900,6 +1009,7 @@ impl CommandProcessor {
 
 /// A command processor's state saved for a replayed frame
 /// (`CommandProcessor::snapshot`).
+#[derive(Clone)]
 pub struct CpSnap {
     regs: Regs,
     ce_ram: Vec<u32>,
@@ -1436,7 +1546,7 @@ impl CommandProcessor {
                     return Step::Ok;
                 }
             } else if is_command(opcode) && !(self.par_seen.0..self.par_seen.1).contains(&cur) && super::par::workers() > 0 {
-                self.par_plan(s, cur, end);
+                self.par_plan(s, cur, end, hooks);
             }
         }
         // (Parallel-run census: the run ahead of this command, once per run.)

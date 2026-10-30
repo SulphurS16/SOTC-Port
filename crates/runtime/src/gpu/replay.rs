@@ -73,9 +73,11 @@ struct State {
     /// Title submissions and doorbells waiting in `hold`.
     held: u32,
     frame: Vec<Sub>,
+    /// The display buffer the frame flips to (port handle, buffer index).
+    flip: Option<(i32, i32)>,
 }
 
-static ST: Mutex<State> = Mutex::new(State { phase: Phase::Off, held: 0, frame: Vec::new() });
+static ST: Mutex<State> = Mutex::new(State { phase: Phase::Off, held: 0, frame: Vec::new(), flip: None });
 static CV: Condvar = Condvar::new();
 /// A replay is armed or running (checked without the lock per submission).
 static ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -150,7 +152,8 @@ pub fn hold() {
 
 /// A title graphics submission being queued (under the queue's lock: in
 /// queue order).
-pub fn note_submitted(dcb: &[(u64, u32)], ccb: &[(u64, u32)], flip: bool) {
+pub fn note_submitted(dcb: &[(u64, u32)], ccb: &[(u64, u32)], flip_to: Option<(i32, i32)>) {
+    let flip = flip_to.is_some();
     if !ACTIVE.load(Ordering::Relaxed) {
         return;
     }
@@ -167,6 +170,7 @@ pub fn note_submitted(dcb: &[(u64, u32)], ccb: &[(u64, u32)], flip: bool) {
             let copies = dcb.iter().chain(ccb.iter()).map(|&(a, n)| if a != 0 && n != 0 && crate::mem::is_guest(a, 4 * n as u64) { read(a, 4 * n as usize) } else { Vec::new() }).collect();
             g.frame.push(Sub { dcb: dcb.to_vec(), ccb: ccb.to_vec(), copies });
             if g.phase == Phase::Recording && flip {
+                g.flip = flip_to;
                 g.phase = Phase::End;
                 CV.notify_all();
             }
@@ -389,7 +393,7 @@ impl Run {
 }
 
 /// Arms a replay of `iterations` iterations (see the module documentation).
-pub fn start(iterations: u32, ab: Option<(String, i64, i64)>) -> Result<(), String> {
+pub fn start(iterations: u32, ab: Option<(String, i64, i64)>, cmp: bool) -> Result<(), String> {
     if let Some((name, _, _)) = &ab {
         if crate::tune::value(name).is_none() {
             return Err(format!("unknown tunable '{name}'"));
@@ -402,6 +406,7 @@ pub fn start(iterations: u32, ab: Option<(String, i64, i64)>) -> Result<(), Stri
         }
         g.phase = Phase::Armed;
         g.frame.clear();
+        g.flip = None;
     }
     ACTIVE.store(true, Ordering::SeqCst);
     let r = crate::thread::spawn_host(
@@ -409,7 +414,8 @@ pub fn start(iterations: u32, ab: Option<(String, i64, i64)>) -> Result<(), Stri
         1 << 20,
         Box::new(move || {
             crate::log::set_thread_name("gpu-replay");
-            drive(iterations.max(1), ab);
+            super::cp::PAR_RUN_LOGGED.store(0, Ordering::Relaxed);
+            drive(iterations.max(1), ab, cmp);
             RECORDING.store(false, Ordering::SeqCst);
             REPLAYING.store(false, Ordering::SeqCst);
             set_phase(Phase::Off);
@@ -467,10 +473,41 @@ fn record() -> Option<Vec<(usize, u32, u32)>> {
     None
 }
 
-fn drive(iterations: u32, ab: Option<(String, i64, i64)>) {
+/// The displayed image of the recorded frame's flip, as the GPU left it.
+fn capture(target: Option<(u64, u32, u32)>) -> Option<(u32, u32, Vec<u8>)> {
+    let (addr, w, h) = target?;
+    super::render::RENDERER.lock().as_mut().and_then(|r| r.capture(addr, w, h)).map(|px| (w, h, px))
+}
+
+/// Pixels of two captures of one size that differ by more than 2 in a
+/// channel, and the largest difference.
+fn image_diff(a: &[u8], b: &[u8]) -> (u64, u8) {
+    let (mut n, mut m) = (0u64, 0u8);
+    for (x, y) in a.chunks_exact(4).zip(b.chunks_exact(4)) {
+        let d = x.iter().zip(y).map(|(p, q)| p.abs_diff(*q)).max().unwrap_or(0);
+        if d > 2 {
+            n += 1;
+        }
+        m = m.max(d);
+    }
+    (n, m)
+}
+
+fn drive(iterations: u32, ab: Option<(String, i64, i64)>, cmp: bool) {
     crate::info!("replay: armed for {iterations} iteration(s){}", ab.as_ref().map(|(n, a, b)| format!(", {n} alternating {a} / {b}")).unwrap_or_default());
     let Some(ranges) = record() else { return };
-    let frame = ST.lock().frame.clone();
+    let (frame, flip) = {
+        let g = ST.lock();
+        (g.frame.clone(), g.flip)
+    };
+    let target = if cmp { flip.and_then(|(h, i)| crate::hle::libs::videoout::buffer_of(h, i)) } else { None };
+    if cmp && target.is_none() {
+        crate::warn!("replay: no display buffer for the frame's flip {flip:?}: no image comparison");
+    }
+    let mut prev_ops: Vec<(u8, bool, String)> = Vec::new();
+    let _ = std::mem::take(&mut *super::render::OPLOG.lock());
+    // (The last two iterations' images, newest last.)
+    let mut images: std::collections::VecDeque<(Option<i64>, Vec<u8>)> = std::collections::VecDeque::new();
     let before = std::mem::take(&mut BEFORE.lock().0);
     let end: Vec<(u64, Vec<u8>)> = before.iter().map(|(a, b)| (*a, read(*a, b.len()))).collect();
     let bufs_rec = buffers(&frame, false);
@@ -554,6 +591,67 @@ fn drive(iterations: u32, ab: Option<(String, i64, i64)>) {
             s1.passed - s0.passed
         );
         runs.push(r);
+        // (`tune par_oplog`: this iteration's image operations against the
+        // previous iteration's, as multisets, and those of parallel runs.)
+        if crate::tune::get(crate::tune::PAR_OPLOG) != 0 {
+            let ops = std::mem::take(&mut *super::render::OPLOG.lock());
+            let count = |v: &[(u8, bool, String)]| {
+                let mut m: std::collections::BTreeMap<String, i64> = std::collections::BTreeMap::new();
+                for (_, _, s) in v {
+                    *m.entry(s.clone()).or_default() += 1;
+                }
+                m
+            };
+            let (now, before) = (count(&ops), count(&prev_ops));
+            let mut diff: Vec<String> = Vec::new();
+            let mut ndiff = 0;
+            for k in now.keys().chain(before.keys()).collect::<std::collections::BTreeSet<_>>() {
+                let d = now.get(k).copied().unwrap_or(0) - before.get(k).copied().unwrap_or(0);
+                if d != 0 {
+                    ndiff += 1;
+                    if diff.len() < 48 {
+                        diff.push(format!("{d:+} {k}"));
+                    }
+                }
+            }
+            if ndiff > diff.len() {
+                diff.push(format!("... {} more", ndiff - diff.len()));
+            }
+            let par: Vec<String> = ops.iter().filter(|o| o.1).take(24).map(|(i, _, s)| format!("[{i}] {s}")).collect();
+            crate::info!("replay {}/{iterations}: {} image operations; against the iteration before: {}; in parallel runs ({}): {}", i + 1, ops.len(), if diff.is_empty() { "same".to_string() } else { diff.join(", ") }, ops.iter().filter(|o| o.1).count(), par.join(", "));
+            prev_ops = ops;
+        }
+        // (`cmp`: the displayed image against the two iterations before --
+        // the one before ran with the other value, the one before that with
+        // this one: temporal effects alone make that second difference.)
+        if let Some((w, h, px)) = target.and_then(|t| capture(Some(t))) {
+            let d1 = images.back().map(|(_, b)| image_diff(&px, b));
+            let d2 = (images.len() == 2).then(|| image_diff(&px, &images[0].1));
+            crate::info!(
+                "replay {}/{iterations}: image {w}x{h}: against the iteration before {}, two before {}",
+                i + 1,
+                d1.map_or("-".to_string(), |(n, m)| format!("{n} pixels differ (max {m})")),
+                d2.map_or("-".to_string(), |(n, m)| format!("{n} pixels differ (max {m})"))
+            );
+            // (The last of each value, and any differing from the iteration
+            // before by more than 50,000 pixels: the first 4.)
+            static BIG: AtomicU64 = AtomicU64::new(0);
+            let big = d1.is_some_and(|(n, _)| n > 50_000) && BIG.fetch_add(1, Ordering::Relaxed) < 4;
+            if i + 2 >= iterations || big {
+                if let Some(dir) = crate::run_dir() {
+                    let name = match value {
+                        Some(v) if big => format!("replay_{}_{v}_it{}.png", ab.as_ref().unwrap().0, i + 1),
+                        Some(v) => format!("replay_{}_{v}.png", ab.as_ref().unwrap().0),
+                        None => format!("replay_{}.png", i + 1),
+                    };
+                    let _ = std::fs::write(dir.join(name), super::texdump::png(w, h, &px));
+                }
+            }
+            images.push_back((value, px));
+            if images.len() > 2 {
+                images.pop_front();
+            }
+        }
     }
     REPLAYING.store(false, Ordering::SeqCst);
     crate::info!("replay: {} ({} iterations)", super::cp::census_report(), runs.len());
@@ -563,13 +661,16 @@ fn drive(iterations: u32, ab: Option<(String, i64, i64)>) {
     let ps: Vec<u64> = super::cp::PAR_STATS.iter().map(|a| a.swap(0, Ordering::Relaxed)).collect();
     if ps[0] != 0 {
         crate::info!(
-            "replay: parallel runs {} ({} chunks to workers, {} stopped, {} commands recorded by workers; waits for unsubmitted batches passed {})",
+            "replay: parallel runs {} ({} chunks to workers, {} stopped, {} commands recorded by workers; waits for unsubmitted batches passed {}; chunks started from an inexact state {})",
             ps[0],
             ps[1],
             ps[2],
             ps[3],
-            super::render::PAR_UNSUBMITTED_WAITS.swap(0, Ordering::Relaxed)
+            super::render::PAR_UNSUBMITTED_WAITS.swap(0, Ordering::Relaxed),
+            super::cp::PAR_START_MISMATCH.swap(0, Ordering::Relaxed)
         );
+        let sites: Vec<String> = super::render::WORKER_STOP_SITES.lock().take().unwrap_or_default().into_iter().map(|(l, n)| format!("render.rs:{l} {n}")).collect();
+        crate::info!("replay: worker chunks stopped by: {}", sites.join(", "));
     }
     // The title's view as at the hold.
     write_back(&bufs_end);

@@ -18,10 +18,19 @@
 //! unsubmitted work (`render::worker_blocked`) stops its chunk at that
 //! command; the graphics CP records the chunk on from there.
 //!
+//! What a chunk takes over: image write ticks from a range of its own
+//! (program order, `render::write_tick`); no memo of "the command before"
+//! (`render::break_sequence`). A stopped command emits no draw or dispatch
+//! in the worker's batch (its other work, uploads and clears, stays: the
+//! graphics CP's record of it finds them done).
+//!
 //! Known gaps of the prototype: the scratch scan reads indirect draws'
 //! arguments as memory holds them when the run is planned (the renderer may
-//! read some on the GPU instead); a stopped command may have recorded part
-//! of its work in the worker's batch before it stopped.
+//! read some on the GPU instead); a multi-draw packet stopped after its
+//! first draws repeats those when the graphics CP records it.
+//!
+//! Checked against one thread with `replay .. cmp` (STATUS gap 7);
+//! diagnosis: `tune par_runs`, `par_oplog`, `par_serial`, `par_stop_after`.
 
 use super::cp::{CommandProcessor, CpSnap, Engine, Step, Stream};
 use parking_lot::{Condvar, Mutex};
@@ -32,6 +41,8 @@ pub struct Job {
     pub from: u64,
     pub to: u64,
     pub start: Box<CpSnap>,
+    /// The chunk's first image write tick (`render::write_tick`).
+    pub tick: u64,
 }
 
 /// A chunk as its worker left it: where it stopped (None: it ran to its
@@ -127,11 +138,14 @@ fn worker(k: usize, name: &str) {
             }
         };
         cp.restore(&job.start);
+        super::render::set_chunk_tick(job.tick);
+        super::render::break_sequence(0);
         hooks.follow = None;
         super::render::take_worker_stop();
         let mut s = Stream::new(job.from, ((job.to - job.from) / 4) as u32);
         let commands0 = cp.stats.draws + cp.stats.dispatches;
         let mut stopped = None;
+        let limit = crate::tune::get(crate::tune::PAR_STOP_AFTER).max(0) as u64;
         loop {
             let at = s.position();
             if at >= job.to {
@@ -149,7 +163,13 @@ fn worker(k: usize, name: &str) {
                 stopped = Some(at);
                 break;
             }
+            // (`tune par_stop_after`: the CP records on after the limit.)
+            if limit != 0 && cp.stats.draws + cp.stats.dispatches - commands0 >= limit {
+                stopped = Some(s.position());
+                break;
+            }
         }
+        super::render::set_chunk_tick(0);
         let n = cp.stats.draws + cp.stats.dispatches - commands0;
         let state = Box::new(cp.snapshot());
         {

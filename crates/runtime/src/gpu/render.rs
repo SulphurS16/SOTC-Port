@@ -3291,6 +3291,7 @@ fn slot_wait_split(seq: u64, fence: vk::Fence, to_done: bool) {
 }
 
 /// Blocks until the batch with sequence number `seq` (and all before it) completed.
+#[track_caller]
 pub fn wait_done(seq: u64) {
     // (A recording worker waiting for work not submitted yet - its own or
     // an earlier chunk's: its chunk stops instead.)
@@ -4003,14 +4004,68 @@ pub fn take_worker_stop() -> bool {
     WORKER_STOP.with(|w| w.replace(false))
 }
 
+/// Image write ticks (`ImageRes::last_write`: which of the images at one
+/// address holds the newest contents, `sync_alias`), comparable across
+/// renderers and in program order: one counter for all (each renderer's own
+/// command count was the tick: a recording worker's few commands made a
+/// stale 4-layer variant of the cascade shadow array look newer than the
+/// 5-layer array it had just drawn into, and the next draw copied the stale
+/// one over it -- `replay .. par_runs 0 -1 cmp`, ~480,000 pixels of the
+/// Shrine's shadows), and for a parallel run's chunks ranges of their own
+/// (`gpu::par`): chunk j's worker takes [base + j * CHUNK_TICKS, + half),
+/// the graphics CP recording on after chunk j's collection the half above.
+static WRITE_TICK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+pub const CHUNK_TICKS: u64 = 1 << 24;
+
+thread_local! {
+    /// A recording worker's next tick in its chunk's range (0: the counter).
+    static CHUNK_TICK: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+fn write_tick() -> u64 {
+    let t = CHUNK_TICK.with(|c| c.get());
+    if t != 0 {
+        CHUNK_TICK.with(|c| c.set(t + 1));
+        return t;
+    }
+    WRITE_TICK.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+/// The tick counter now: a parallel run's chunk ranges start above it.
+pub fn write_tick_base() -> u64 {
+    WRITE_TICK.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// This thread's ticks from `t` on (a worker's chunk), or the counter's (0).
+pub fn set_chunk_tick(t: u64) {
+    CHUNK_TICK.with(|c| c.set(t));
+}
+
+/// The counter moved to `t` at least (past a chunk's range).
+pub fn raise_write_tick(t: u64) {
+    WRITE_TICK.fetch_max(t, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The worker's chunk stops at the command being recorded (not cleared).
+fn worker_stop_pending() -> bool {
+    WORKER_STOP.with(|w| w.get())
+}
+
 /// A recording worker before its turn: a submission or a wait for
 /// unsubmitted work here stops its chunk instead.
 fn worker_blocked() -> bool {
     WORKER_INST.with(|w| w.get()) != 0 && !WORKER_MAY_SUBMIT.with(|w| w.get())
 }
 
+/// Worker chunk stops by the render.rs line that raised them (`replay`'s
+/// summary): (line, stops).
+pub static WORKER_STOP_SITES: parking_lot::Mutex<Option<std::collections::BTreeMap<u32, u64>>> = parking_lot::Mutex::new(None);
+
+#[track_caller]
 fn worker_stop() {
     WORKER_STOP.with(|w| w.set(true));
+    let line = std::panic::Location::caller().line();
+    *WORKER_STOP_SITES.lock().get_or_insert_with(Default::default).entry(line).or_default() += 1;
 }
 
 /// Submits the open batch of queue `q`'s renderer (a recording worker's own
@@ -4018,6 +4073,17 @@ fn worker_stop() {
 pub fn submit_open(q: usize) {
     if let Some(r) = TimedRenderer::lock(q).as_mut() {
         r.submit_batch(Vec::new());
+    }
+}
+
+/// The next command of queue `q`'s renderer (a worker's own instance on its
+/// thread) does not follow its previous one in program order (`gpu::par`:
+/// a worker's next chunk, the graphics CP on after the chunks between):
+/// the memos of "the command before" (`work_seq`: render targets, pipeline,
+/// bindings, `tune follow`) do not apply to it.
+pub fn break_sequence(q: usize) {
+    if let Some(r) = TimedRenderer::lock(q).as_mut() {
+        r.cx.work_seq += 1;
     }
 }
 
@@ -4255,6 +4321,20 @@ pub fn lock_sites_report() -> String {
         out.push(format!("{name}: {}", top.join("; ")));
     }
     format!("shared-state guards by the line that took them: {}", out.join(" | "))
+}
+
+/// Frame replays (`tune par_oplog`): the operations that change images
+/// outside draws and dispatches -- alias copies, reloads from guest memory,
+/// fast clears, texture uploads, image creations -- in recording order, by
+/// renderer instance and whether a parallel run was under way; compared
+/// between iterations (`replay`).
+pub static OPLOG: parking_lot::Mutex<Vec<(u8, bool, String)>> = parking_lot::Mutex::new(Vec::new());
+
+fn oplog(inst: u8, f: impl FnOnce() -> String) {
+    if crate::tune::get(crate::tune::PAR_OPLOG) != 0 && super::replay::replaying() {
+        let par = PAR_RUNNING.load(std::sync::atomic::Ordering::Relaxed);
+        OPLOG.lock().push((inst, par, f()));
+    }
 }
 
 fn note_shared_hold(inst: u8, k: usize, t0: u64) {
@@ -6432,6 +6512,7 @@ impl Renderer {
     /// performed after it and everything before it has completed. Returns the
     /// batch's sequence number.
     #[track_caller]
+    #[track_caller]
     pub fn submit_batch(&mut self, actions: Vec<super::cp::EopAction>) -> u64 {
         // (A recording worker before its turn: its chunk stops instead.)
         if worker_blocked() {
@@ -6711,6 +6792,7 @@ impl Renderer {
         if img!(self).images.contains_key(&key) {
             return Ok(());
         }
+        oplog(self.inst, || format!("create {:#x} {}x{}x{} {:?}", key.base, key.width, key.height, key.layers, key.format));
         if let Some(at) = img!(self).evicted_keys.remove(&key) {
             let gap = super::FRAMES.load(std::sync::atomic::Ordering::Relaxed).saturating_sub(at);
             self.recreated.0 += 1;
@@ -6833,7 +6915,12 @@ impl Renderer {
                 }
             }
             if depth_used {
-                tregs.extend_from_slice(&[regs.ctx(0xA010), regs.ctx(0xA011), regs.ctx(0xA014), regs.ctx(0xA016), regs.ctx(0xA005)]);
+                // (DB_DEPTH_VIEW too: its slice is the attachment's layer --
+                // without it two draws into different slices of one array
+                // took the first one's slice when they followed each other,
+                // as a recording worker's next chunk follows its previous
+                // one: cascade 2 drawn into cascade 3's slice.)
+                tregs.extend_from_slice(&[regs.ctx(0xA010), regs.ctx(0xA011), regs.ctx(0xA014), regs.ctx(0xA015), regs.ctx(0xA016), regs.ctx(0xA005), regs.ctx(0xA002)]);
             }
             let hit = self.cx.target_cache.as_ref().filter(|c| {
                 c.seq + 1 == self.cx.work_seq
@@ -7155,6 +7242,7 @@ impl Renderer {
         unsafe { REC.cmd_copy_image(self.cx.cmd, img!(self).images[&src].image, vk::ImageLayout::GENERAL, img!(self).images[&dst].image, vk::ImageLayout::GENERAL, &[region]) };
         unordered!(self);
         self.mark(|| "alias copy".into());
+        oplog(self.inst, || format!("alias {:#x} {}x{}x{} <- {}x{}x{}", dst.base, dst.width, dst.height, dst.layers, src.width, src.height, src.layers));
         let im = img!(self);
         let last = im.images[&src].last_write;
         let d = im.images.get_mut(&dst).unwrap();
@@ -7624,7 +7712,7 @@ impl Renderer {
 
     /// Marks `key` as rendered now (its guest memory is stale).
     fn note_image_written(&mut self, key: ImageKey) {
-        let tick = self.draws + self.dispatches + 1;
+        let tick = write_tick();
         let frame = super::FRAMES.load(std::sync::atomic::Ordering::Relaxed);
         let im = img!(self);
         if let Some(img) = im.images.get_mut(&key) {
@@ -8333,7 +8421,7 @@ impl Renderer {
 
     /// Records a shader write to a storage image (for `sync_alias`).
     fn note_storage_write(&mut self, key: ImageKey) {
-        let tick = self.draws + self.dispatches + 1;
+        let tick = write_tick();
         let im = img!(self);
         if let Some(img) = im.images.get_mut(&key) {
             set_gpu_written!(im, img, key.base);
@@ -10624,6 +10712,7 @@ impl Renderer {
     /// `upload_texture` does the whole texture (`tune tex_layers`).
     fn upload_texture_layers(&mut self, key: ImageKey, t: &Tsharp, layers: u32, ranges: &[(u32, u32)]) -> Result<(), String> {
         self.uploads += 1;
+        oplog(self.inst, || format!("upload layers {:#x} {}x{}x{} {ranges:?}", key.base, key.width, key.height, key.layers));
         super::set_phase(super::phase::UPLOAD, t.base);
         let t0 = std::time::Instant::now();
         let (bpp, block) = resources::element_bits(t.dfmt);
@@ -10712,6 +10801,7 @@ impl Renderer {
 
     fn upload_texture(&mut self, key: ImageKey, t: &Tsharp, layers: u32) -> Result<(), String> {
         self.uploads += 1;
+        oplog(self.inst, || format!("upload {:#x} {}x{}x{} {:?}", key.base, key.width, key.height, key.layers, key.format));
         super::set_phase(super::phase::UPLOAD, t.base);
         let t0 = std::time::Instant::now();
         let data = resources::read_texture(t, layers);
@@ -13588,7 +13678,7 @@ impl Renderer {
         // generations compared after the scope - unless state-only paths
         // reset the flag.)
         if !(self.cx.attach_marked && crate::tune::get(crate::tune::ATTACH_ONCE) != 0) {
-            let tick = self.draws + self.dispatches + 1;
+            let tick = write_tick();
             for a in colors.iter().flatten() {
                 self.mark_stale(a.key);
                 let im = img!(self);
@@ -13640,6 +13730,28 @@ impl Renderer {
             self.cx.attach_marked = self.cx.rendering.is_some() && (depth.is_none() || (depth_written.is_some() && (!ro || depth_aspect)));
         }
         phase!(6);
+        // (A recording worker's chunk stopped within this draw -- a submit it
+        // could not make: the graphics CP records the draw again from its
+        // packet. Recorded here as well, it would draw twice: a blended draw
+        // blended twice.)
+        if worker_stop_pending() {
+            return Ok(());
+        }
+        // (`tune par_oplog` 2: each draw's inputs as the renderer resolved
+        // them, to compare iterations draw by draw.)
+        if crate::tune::get(crate::tune::PAR_OPLOG) >= 2 {
+            let h = |p: &Prepared| {
+                use std::hash::{Hash, Hasher};
+                let mut s = std::collections::hash_map::DefaultHasher::new();
+                p.sgpr_data.hash(&mut s);
+                format!("{:?}", p.resources).hash(&mut s);
+                (p.addr, s.finish() & 0xFFFF_FFFF)
+            };
+            let (va, vh) = h(vs);
+            let (pa, ph) = ps.as_ref().map_or((0, 0), h);
+            let att = self.cx.rendering.as_ref().map(|r| (r.depth.map(|d| (d.key.base, d.key.layers, d.layer)), r.extent));
+            oplog(self.inst, || format!("draw {:#x} {kind} n {count} i {} idx {index_addr:#x} vs {va:#x}/{vh:08x} ps {pa:#x}/{ph:08x} att {att:x?} memo {}", cp.command_pos(), cp.num_instances, self.cx.memo_draw));
+        }
         let cmd = self.cx.cmd;
         unsafe {
             if let Some(s) = pslot {
@@ -14896,6 +15008,10 @@ impl Renderer {
             self.cx.hz_unknown |= self.cx.cur_unknown;
         }
         phase!(5);
+        // (As for draws: a stopped worker leaves the dispatch to the CP.)
+        if worker_stop_pending() {
+            return Ok(true);
+        }
         let regs = &cp.regs;
         let (sx, sy, sz) = (regs.sh(0x2E04), regs.sh(0x2E05), regs.sh(0x2E06));
         unsafe {
@@ -16081,6 +16197,7 @@ impl Renderer {
         }
         let Some(img) = img!(self).images.get_mut(&key) else { return Ok(()) };
         img.guest_newer = false;
+        oplog(self.inst, || format!("reload {:#x} {}x{}x{} {:?}", key.base, key.width, key.height, key.layers, key.format));
         let Some((bpp, mode, ph, total)) = Self::image_guest_layout(&key, img) else { return Ok(()) };
         if trace_frame() {
             crate::info!("FRAME reload {:#x} {}x{}x{} {:?} (guest {:#x}+{total:#x}) for {:#x}", key.base, key.width, key.height, key.layers, key.format, key.base, self.cx.cur_shader);
@@ -16132,7 +16249,7 @@ impl Renderer {
                     unsafe { REC.cmd_copy_buffer_to_image(self.cx.cmd, self.cx.dring.buffer, img!(self).images[&key].image, vk::ImageLayout::GENERAL, &[region]) };
                     unordered!(self);
                     *img!(self).write_gen.entry(key).or_default() += 1;
-                    img!(self).images.get_mut(&key).unwrap().last_write = self.draws + self.dispatches + 1;
+                    img!(self).images.get_mut(&key).unwrap().last_write = write_tick();
                     self.gpu_remaps[0] += 1;
                     return Ok(());
                 }
@@ -16175,7 +16292,7 @@ impl Renderer {
         unordered!(self);
         // Shadow copies of the old contents are out of date.
         *img!(self).write_gen.entry(key).or_default() += 1;
-        img!(self).images.get_mut(&key).unwrap().last_write = self.draws + self.dispatches + 1;
+        img!(self).images.get_mut(&key).unwrap().last_write = write_tick();
         static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         if N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 12 {
             crate::info!("render target {:#x} {}x{} {:?} reloaded from guest memory (written by buffer stores)", key.base, key.width, key.height, key.format);
@@ -16265,6 +16382,7 @@ impl Renderer {
             }) else {
                 continue;
             };
+            oplog(self.inst, || format!("meta check {:#x} {}", key.base, if slot.is_some() { "CMASK" } else { "HTILE" }));
             // Written by GPU work not complete yet: decided on the GPU.
             if fill.is_none() {
                 match self.meta_clear_on_gpu(regs, colors, key, slot, mbase, msize) {
@@ -16333,6 +16451,7 @@ impl Renderer {
                         cleared.iter().map(|&(l, aspect)| vk::ImageSubresourceRange { aspect_mask: aspect, base_mip_level: 0, level_count: 1, base_array_layer: l, layer_count: 1 }).collect();
                     unsafe { REC.cmd_clear_depth_stencil_image(self.cx.cmd, img, vk::ImageLayout::GENERAL, &value, &ranges) };
                     unordered!(self);
+                    oplog(self.inst, || format!("htile clear {:#x} {cleared:?}", key.base));
                     static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
                     if N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 8 || trace_frame() {
                         crate::info!("HTILE clear of depth {:#x} (slices/aspects {:?} of {layers}, depth {} stencil {})", key.base, cleared, value.depth, value.stencil);
@@ -16356,6 +16475,7 @@ impl Renderer {
                     let range = vk::ImageSubresourceRange { aspect_mask: vk::ImageAspectFlags::COLOR, base_mip_level: 0, level_count: 1, base_array_layer: 0, layer_count: key.layers };
                     unsafe { REC.cmd_clear_color_image(self.cx.cmd, img, vk::ImageLayout::GENERAL, &value, &[range]) };
                     unordered!(self);
+                    oplog(self.inst, || format!("cmask clear {:#x}", key.base));
                     static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
                     if N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 8 {
                         crate::info!("CMASK fast clear of {:#x} {:?} to {w0:#x}/{w1:#x}", key.base, format);

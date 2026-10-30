@@ -640,14 +640,20 @@ fn poll_control(path: &Path, offset: &mut u64) {
                 // replay <iterations> [<tunable> <a> <b>]: one frame's GPU
                 // work replayed (gpu/replay.rs), the tunable alternating.
                 let n = parts.next().and_then(|v| v.parse::<u32>().ok()).unwrap_or(20).min(1000);
-                let rest: Vec<&str> = parts.by_ref().collect();
+                let mut rest: Vec<&str> = parts.by_ref().collect();
+                // (`cmp` last: each iteration's displayed image compared with
+                // the two before it.)
+                let cmp = rest.last() == Some(&"cmp");
+                if cmp {
+                    rest.pop();
+                }
                 match rest.as_slice() {
-                    [] => gpu::replay::start(n, None),
+                    [] => gpu::replay::start(n, None, cmp),
                     [name, a, b] => match (a.parse::<i64>(), b.parse::<i64>()) {
-                        (Ok(a), Ok(b)) => gpu::replay::start(n, Some((name.to_string(), a, b))),
-                        _ => Err("replay <iterations> [<tunable> <a> <b>]".into()),
+                        (Ok(a), Ok(b)) => gpu::replay::start(n, Some((name.to_string(), a, b)), cmp),
+                        _ => Err("replay <iterations> [<tunable> <a> <b>] [cmp]".into()),
                     },
-                    _ => Err("replay <iterations> [<tunable> <a> <b>]".into()),
+                    _ => Err("replay <iterations> [<tunable> <a> <b>] [cmp]".into()),
                 }
             }
             "display" => {

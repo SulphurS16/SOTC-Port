@@ -818,7 +818,7 @@ pub fn submit(mut s: Submission) {
         let exec = if pm4_capture() { s.captured.clone() } else { std::sync::Arc::new(cp::Captured::new()) };
         s.prep = Some(prepahead::submit(&s.dcb, &s.ccb, exec, decode, crate::tune::get(crate::tune::PREP_EARLY) != 0));
     }
-    replay::note_submitted(&s.dcb, &s.ccb, s.flip.is_some());
+    replay::note_submitted(&s.dcb, &s.ccb, s.flip.as_ref().map(|f| (f.handle, f.index)));
     g.push_back(s);
     q.cv.notify_one();
     let _wait = WaitNs(&SUBMIT_NS[3], std::time::Instant::now());
@@ -919,6 +919,7 @@ fn gfx_thread() {
                     if let Some(snap) = replay::SAVED_GFX.lock()[i].as_ref() {
                         cp.restore(snap);
                     }
+                    cp::PAR_RUN_INDEX.store(0, Ordering::Relaxed);
                     hooks.follow = None;
                 }
             }

@@ -74,6 +74,15 @@ pub struct Port {
 }
 
 static PORT: Mutex<Option<Port>> = Mutex::new(None);
+
+/// Display buffer `index` of port `handle`: its address, width and height
+/// (`gpu::replay`'s image comparison).
+pub fn buffer_of(handle: i32, index: i32) -> Option<(u64, u32, u32)> {
+    if handle != 1 || !(0..16).contains(&index) {
+        return None;
+    }
+    PORT.lock().as_ref().and_then(|p| p.buffers[index as usize].as_ref().map(|b| (b.addr, b.attr.width, b.attr.height)))
+}
 static FLIP_CV: Condvar = Condvar::new();
 /// Signalled when a flip is queued (wakes the vblank thread in immediate mode).
 static QUEUED_CV: Condvar = Condvar::new();

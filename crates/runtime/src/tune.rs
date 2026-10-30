@@ -1661,8 +1661,26 @@ pub const PAR_MIN: usize = 243;
 /// Read guards consult a lock-free summary of the regions with pending GPU
 /// writes first (`render::regions_maybe`; 1, 0 always the maps).
 pub const GUARD_REGIONS: usize = 244;
+/// Graphics-queue dispatches stay inside parallel runs (`gpu::par`; 0: they
+/// end a run -- what they write later commands of the run may read).
+pub const PAR_DISPATCHES: usize = 245;
+/// Which parallel runs go to the workers, by their index since the replayed
+/// frame's start (`cp::PAR_RUN_INDEX`): a mask, -1 all (bisects a rendering
+/// difference to its run, `replay .. par_runs 0 <mask> cmp`).
+pub const PAR_RUNS: usize = 246;
+/// Frame replays log the operations that change images outside draws and
+/// dispatches, per iteration (`render::OPLOG`; 0 off).
+pub const PAR_OPLOG: usize = 247;
+/// Diagnosis (`gpu::par`): workers record their chunks one at a time, each
+/// once the graphics CP has recorded and submitted everything before it --
+/// a difference left is in what a chunk takes over, not a race (1; 0 off).
+pub const PAR_SERIAL: usize = 248;
+/// Diagnosis (`gpu::par`): a worker ends its chunk after this many commands,
+/// the graphics CP recording the rest (0 no limit) -- bisects a rendering
+/// difference to the command a worker records differently.
+pub const PAR_STOP_AFTER: usize = 249;
 
-const TABLE: [(&str, &str, i64); 245] = [
+const TABLE: [(&str, &str, i64); 250] = [
     ("inbatch", "SOTC_INBATCH_WAITS", 1),
     ("batch_max", "SOTC_BATCH_MAX", 128),
     ("batch_idle", "SOTC_BATCH_IDLE", 64),
@@ -1908,6 +1926,11 @@ const TABLE: [(&str, &str, i64); 245] = [
     ("par", "SOTC_PAR", 0),
     ("par_min", "SOTC_PAR_MIN", 128),
     ("guard_regions", "SOTC_GUARD_REGIONS", 1),
+    ("par_dispatches", "SOTC_PAR_DISPATCHES", 0),
+    ("par_runs", "SOTC_PAR_RUNS", -1),
+    ("par_oplog", "SOTC_PAR_OPLOG", 0),
+    ("par_serial", "SOTC_PAR_SERIAL", 0),
+    ("par_stop_after", "SOTC_PAR_STOP_AFTER", 0),
 ];
 const UNSET: i64 = i64::MIN;
 static VALUES: [AtomicI64; TABLE.len()] = [const { AtomicI64::new(UNSET) }; TABLE.len()];
