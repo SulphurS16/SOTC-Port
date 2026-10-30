@@ -5466,11 +5466,19 @@ impl Renderer {
     /// mirror windows or images it bound, that batch is submitted first (R2;
     /// not in the middle of the bindings, whose batch must stay open).
     fn cross_precheck(&mut self, stages: &[&Prepared]) {
-        // (`cs_inst 2`: bindings decline those ranges instead.)
-        if self.inst != 0 || !cs_inst() || cs_separate() {
+        // (`cs_inst 2`: bindings decline those ranges instead - images only
+        // with `tune cs_images`, the compute renderer binding them too.)
+        if self.inst != 0 || !cs_inst() {
             return;
         }
-        let hit = {
+        let separate = cs_separate();
+        if separate && crate::tune::get(crate::tune::CS_IMAGES) == 0 {
+            return;
+        }
+        let hit = if separate {
+            let im = img!(self);
+            !im.open_bases[1].is_empty() && stages.iter().any(|p| p.resources.iter().any(|r| matches!(r, ResolvedRes::Image(t) if im.open_bases[1].contains(&t.base))))
+        } else {
             let im = img!(self);
             let m = mem!(self);
             stages.iter().any(|p| {
@@ -17219,7 +17227,9 @@ impl TimedRenderer {
     /// record it: the graphics one when it binds images.
     fn lock_dispatch(q: usize, pre: Option<&Result<Prepared, String>>) -> TimedRenderer {
         let mut inst = queue_inst(q);
-        if inst == 1 && cs_separate() {
+        // (`tune cs_images`: those binding images too stay on the compute
+        // queues' renderer.)
+        if inst == 1 && cs_separate() && crate::tune::get(crate::tune::CS_IMAGES) == 0 {
             let images = match pre {
                 Some(Ok(p)) => p.translated.out.bindings.iter().any(|b| matches!(b.kind, BindingKind::Image(_) | BindingKind::StorageImage(_))),
                 _ => true,

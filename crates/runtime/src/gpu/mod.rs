@@ -143,7 +143,12 @@ fn advance(cq: &ComputeQueue, vq: usize, ex: &mut QueueExec, stop: &mut dyn FnMu
         };
         // The title may have written guest memory before ringing: textures
         // and cached buffers this queue's work reads are validated again.
-        render::with_queue(vq, |r| r.new_epoch(render::EpochKind::Compute, clock));
+        // (`tune cs_epoch` 0, measurement only: not - the validation the
+        // compute queues' epochs cost; CPU writes before a doorbell can be
+        // missed.)
+        if crate::tune::get(crate::tune::CS_EPOCH) != 0 {
+            render::with_queue(vq, |r| r.new_epoch(render::EpochKind::Compute, clock));
+        }
         let s = if from == to { Stream::empty() } else { Stream::new(base + from as u64 * 4, if to > from { to } else { size } - from) };
         ex.run = Some(RangeRun { base, size, from, to, rptr, pos: from, s });
     }
@@ -671,15 +676,20 @@ fn compute_service() {
             continue;
         }
         // (Nothing ran: until a doorbell, or labels change - a wait may be
-        // met -, polled briefly before sleeping on the label generation.)
-        let t0 = std::time::Instant::now();
+        // met -, polled briefly before sleeping on the label generation. The
+        // poll reads the time-stamp counter: `Instant::now` per iteration
+        // was ~12% of this thread, run 20261030-023557.)
+        let (t0, spin) = (unsafe { core::arch::x86_64::_rdtsc() }, crate::hle::kernel::time::tsc_hz_or(0) / 20_000);
         while DOORBELLS.load(Ordering::Relaxed) == bells && render::label_gen() == seen {
-            if t0.elapsed() > std::time::Duration::from_micros(200) {
-                GFX_SERVICE_TSC.store(unsafe { core::arch::x86_64::_rdtsc() }, Ordering::Relaxed);
+            let now = unsafe { core::arch::x86_64::_rdtsc() };
+            if now.wrapping_sub(t0) > spin {
+                GFX_SERVICE_TSC.store(now, Ordering::Relaxed);
                 render::wait_labels(seen, std::time::Duration::from_micros(500));
                 break;
             }
-            std::hint::spin_loop();
+            for _ in 0..32 {
+                std::hint::spin_loop();
+            }
         }
     }
 }

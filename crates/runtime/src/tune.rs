@@ -254,7 +254,9 @@ pub const LOCK_FAIR: usize = 40;
 /// on the renderer lock (its waits 142 -> ~190 ms/s) and each command costs
 /// more. 2: only for waits of the graphics queue and the device compute queue
 /// 13 (their one-dispatch hand-offs at frame start), not of the per-frame
-/// compute queues 17-19.
+/// compute queues 17-19. (A mode for the compute queues' waits alone, with
+/// two renderers -- after the graphics renderer submits what it recorded --
+/// measured worse, branch `two-renderer-waits-wip`.)
 pub const CROSS_WAITS: usize = 41;
 
 /// Indirect draws whose arguments earlier GPU work is still writing read
@@ -610,7 +612,8 @@ pub const CS_INST: usize = 93;
 /// Labels released early (`SOTC_EARLY_RELEASE`, 0): a queue about to wait for
 /// a value another queue's queued (not yet committed) writes would produce
 /// asks that queue to commit them at its next packet instead of at its own
-/// next commit point (`gpu::cp::COMMIT_REQ`).
+/// next commit point (`gpu::cp::COMMIT_REQ`). (Only the graphics CP's waits
+/// asking, with two renderers: no gain, branch `two-renderer-waits-wip`.)
 pub const EARLY_RELEASE: usize = 94;
 
 /// With `cs_inst`: the compute queues record with their own renderer
@@ -1619,8 +1622,22 @@ pub const FOLLOW: usize = 236;
 /// renderer then cannot follow (its stash out of date) is prepared on the
 /// graphics CP (`FOLLOW_STATS` 18).
 pub const FOLLOW_PREP: usize = 237;
+/// With `SOTC_CS_INST=2` (the compute queues' renderer with its own lock):
+/// their dispatches that bind images record on that renderer too
+/// (`SOTC_CS_IMAGES`, 0: on the graphics renderer, a cross-renderer
+/// submission whenever a queue switches). The graphics renderer then binds
+/// an image the compute renderer's open batch binds only after that batch
+/// is submitted (`cross_precheck`, as with one lock); the other way round
+/// R1 holds already (every compute batch after the graphics renderer's open
+/// work). Every image is in the GENERAL layout: no layout state to share.
+pub const CS_IMAGES: usize = 238;
+/// A compute queue's rung range starts a CPU epoch (`SOTC_CS_EPOCH`, 1): what
+/// its work binds is validated against CPU writes again. 0 is a measurement
+/// of what those validations cost, not a setting: CPU writes before a
+/// doorbell can be missed.
+pub const CS_EPOCH: usize = 239;
 
-const TABLE: [(&str, &str, i64); 238] = [
+const TABLE: [(&str, &str, i64); 240] = [
     ("inbatch", "SOTC_INBATCH_WAITS", 1),
     ("batch_max", "SOTC_BATCH_MAX", 128),
     ("batch_idle", "SOTC_BATCH_IDLE", 64),
@@ -1859,6 +1876,8 @@ const TABLE: [(&str, &str, i64); 238] = [
     ("rt_visible", "SOTC_RT_VISIBLE", 1),
     ("follow", "SOTC_FOLLOW", 1),
     ("follow_prep", "SOTC_FOLLOW_PREP", 1),
+    ("cs_images", "SOTC_CS_IMAGES", 0),
+    ("cs_epoch", "SOTC_CS_EPOCH", 1),
 ];
 const UNSET: i64 = i64::MIN;
 static VALUES: [AtomicI64; TABLE.len()] = [const { AtomicI64::new(UNSET) }; TABLE.len()];
