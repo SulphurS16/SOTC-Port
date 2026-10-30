@@ -502,6 +502,7 @@ fn drive(iterations: u32, ab: Option<(String, i64, i64)>) {
     let mut runs: Vec<Run> = Vec::new();
     // (The census counts the iterations' runs from here.)
     let _ = super::cp::census_report();
+    let _ = super::render::lock_sites_report();
     REPLAYING.store(true, Ordering::SeqCst);
     for i in 0..iterations {
         let value = ab.as_ref().map(|(name, a, b)| {
@@ -556,6 +557,9 @@ fn drive(iterations: u32, ab: Option<(String, i64, i64)>) {
     }
     REPLAYING.store(false, Ordering::SeqCst);
     crate::info!("replay: {} ({} iterations)", super::cp::census_report(), runs.len());
+    if super::render::perf_on() {
+        crate::info!("replay: {}", super::render::lock_sites_report());
+    }
     let ps: Vec<u64> = super::cp::PAR_STATS.iter().map(|a| a.swap(0, Ordering::Relaxed)).collect();
     if ps[0] != 0 {
         crate::info!(

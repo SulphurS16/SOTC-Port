@@ -142,6 +142,31 @@ struct Round {
 /// lock (`prepahead`'s stale-result diagnostics, `tune stale_diag`).
 pub static SEQ_NOW: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// Each chunk's newest stamp (`Chunk::max`, `Chunk::whole`), direct-mapped
+/// (chunks sharing a slot keep their maximum) and readable without the
+/// memory model's lock: `written_since_maybe`.
+const CHUNK_SLOTS: usize = 16384;
+static CHUNK_MAX: [std::sync::atomic::AtomicU64; CHUNK_SLOTS] = [const { std::sync::atomic::AtomicU64::new(0) }; CHUNK_SLOTS];
+
+fn note_chunk_max(c: u64, s: u64) {
+    CHUNK_MAX[c as usize % CHUNK_SLOTS].fetch_max(s, std::sync::atomic::Ordering::Release);
+}
+
+/// Whether registered writes (GPU, and CPU writes harvested) after stamp
+/// `since` may overlap [addr, addr+len): false means `gpu_written_since`
+/// would say no, without the memory model's lock.
+pub fn written_since_maybe(addr: u64, len: u64, since: u64) -> bool {
+    let hi = addr + len.max(1);
+    let mut c = addr >> CHUNK_SHIFT;
+    while (c << CHUNK_SHIFT) < hi {
+        if CHUNK_MAX[c as usize % CHUNK_SLOTS].load(std::sync::atomic::Ordering::Acquire) > since {
+            return true;
+        }
+        c += 1;
+    }
+    false
+}
+
 pub struct WriteTracker {
     /// Stamp counter: advances with every harvest that finds written pages
     /// and every registered GPU write.
@@ -676,6 +701,7 @@ impl WriteTracker {
                 }
             }
             ch.max = s;
+            note_chunk_max(c, s);
             c += 1;
         }
     }
@@ -693,6 +719,7 @@ impl WriteTracker {
             let i = ((p >> PAGE_SHIFT) as usize) & (CHUNK_PAGES - 1);
             c.pages[i] = s;
             c.max = s;
+            note_chunk_max(p >> CHUNK_SHIFT, s);
             c.cpu[i] = s;
             c.cpu_max = s;
         }

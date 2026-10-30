@@ -1658,8 +1658,11 @@ pub const PAR_CENSUS: usize = 241;
 pub const PAR: usize = 242;
 /// The fewest commands a run is split into parallel chunks at (`gpu::par`).
 pub const PAR_MIN: usize = 243;
+/// Read guards consult a lock-free summary of the regions with pending GPU
+/// writes first (`render::regions_maybe`; 1, 0 always the maps).
+pub const GUARD_REGIONS: usize = 244;
 
-const TABLE: [(&str, &str, i64); 244] = [
+const TABLE: [(&str, &str, i64); 245] = [
     ("inbatch", "SOTC_INBATCH_WAITS", 1),
     ("batch_max", "SOTC_BATCH_MAX", 128),
     ("batch_idle", "SOTC_BATCH_IDLE", 64),
@@ -1904,6 +1907,7 @@ const TABLE: [(&str, &str, i64); 244] = [
     ("par_census", "SOTC_PAR_CENSUS", 0),
     ("par", "SOTC_PAR", 0),
     ("par_min", "SOTC_PAR_MIN", 128),
+    ("guard_regions", "SOTC_GUARD_REGIONS", 1),
 ];
 const UNSET: i64 = i64::MIN;
 static VALUES: [AtomicI64; TABLE.len()] = [const { AtomicI64::new(UNSET) }; TABLE.len()];

@@ -29,11 +29,47 @@ macro_rules! set_gpu_written {
     }};
 }
 
+/// The shared state's counters, mirrored for reads without its guards (the
+/// renderers' memos and caches compare them): `MemModel::epoch`,
+/// `ImgState::gen_seq`, `ImgState::newer_gen` (the CPU epoch:
+/// `gpu::CPU_EPOCH`). Written under the guards, with the fields.
+static MEM_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static IMG_GEN_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static IMG_NEWER_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+/// `MemModel::pending_gen` and `ImgState::meta_dirty_gen`, mirrored likewise.
+static PENDING_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static IMG_META_DIRTY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn mem_epoch() -> u64 {
+    MEM_EPOCH.load(std::sync::atomic::Ordering::Acquire)
+}
+
+fn cpu_epoch_now() -> u64 {
+    super::CPU_EPOCH.load(std::sync::atomic::Ordering::Acquire)
+}
+
+fn img_newer_gen() -> u64 {
+    IMG_NEWER_GEN.load(std::sync::atomic::Ordering::Acquire)
+}
+
+/// `MemModel::epoch` advanced (with its mirror).
+fn bump_mem_epoch(m: &mut MemModel) {
+    m.epoch += 1;
+    MEM_EPOCH.store(m.epoch, std::sync::atomic::Ordering::Release);
+}
+
+/// `ImgState::newer_gen` advanced (with its mirror).
+fn bump_newer(im: &mut ImgState) {
+    im.newer_gen += 1;
+    IMG_NEWER_GEN.store(im.newer_gen, std::sync::atomic::Ordering::Release);
+}
+
 /// Images at guest `$base` changed (`ImgState::base_gen`, `$s` the image
 /// state): a generation no state of any base had before.
 macro_rules! bump_base {
     ($s:expr, $base:expr) => {{
         $s.gen_seq += 1;
+        IMG_GEN_SEQ.store($s.gen_seq, std::sync::atomic::Ordering::Release);
         let g = $s.gen_seq;
         $s.base_gen.insert($base, g);
     }};
@@ -1684,7 +1720,38 @@ fn clear_color_for(format: vk::Format, e: &[u8]) -> Option<vk::ClearColorValue> 
 /// a few B-tree operations: ~2% of the graphics CP); a page's batch is the
 /// newer of the two.
 #[derive(Default)]
-struct PageSeqs(std::collections::BTreeMap<u64, (u64, u64)>, FastMap<u64, u64>, PageCache);
+struct PageSeqs(std::collections::BTreeMap<u64, (u64, u64)>, FastMap<u64, u64>, PageCache, Vec<usize>);
+
+/// Which 2 MiB guest regions may hold pages with a pending GPU write
+/// (`MemModel::gpu_pending_pages`), readable without the memory model's lock:
+/// set by `PageSeqs::insert`, rebuilt from the maps by `retain_after`. A
+/// command's read guard whose ranges meet no set bit (and no batch-wide
+/// pending write, `GPU_PENDING_ALL`) needs no lock (`guard_reads_impl`).
+const REGION_SHIFT: u32 = 9;
+const REGION_WORDS: usize = 8192;
+static PENDING_REGIONS: [std::sync::atomic::AtomicU64; REGION_WORDS] = [const { std::sync::atomic::AtomicU64::new(0) }; REGION_WORDS];
+/// `MemModel::gpu_pending_all`, mirrored.
+static GPU_PENDING_ALL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn region_set(lo_page: u64, hi_page: u64) {
+    let (a, b) = (lo_page >> REGION_SHIFT, (hi_page.max(lo_page + 1) - 1) >> REGION_SHIFT);
+    for r in a..=b.min(a + REGION_WORDS as u64 * 64) {
+        let r = r as usize % (REGION_WORDS * 64);
+        PENDING_REGIONS[r / 64].fetch_or(1 << (r % 64), std::sync::atomic::Ordering::Release);
+    }
+}
+
+/// Whether pages [lo_page, hi_page) may hold a pending GPU write.
+fn regions_maybe(lo_page: u64, hi_page: u64) -> bool {
+    let (a, b) = (lo_page >> REGION_SHIFT, (hi_page.max(lo_page + 1) - 1) >> REGION_SHIFT);
+    if b - a >= 64 {
+        return true;
+    }
+    (a..=b).any(|r| {
+        let r = r as usize % (REGION_WORDS * 64);
+        PENDING_REGIONS[r / 64].load(std::sync::atomic::Ordering::Acquire) & (1 << (r % 64)) != 0
+    })
+}
 
 const SMALL_PAGES: u64 = 2;
 
@@ -1714,6 +1781,17 @@ impl PageSeqs {
     /// Pages [lo, hi) are written by batch `seq` (>= every sequence noted).
     /// (`tune page_seqs_small` 0: every write in the B-tree, as before.)
     fn insert(&mut self, lo: u64, hi: u64, seq: u64) {
+        region_set(lo, hi);
+        // (The summary's words this may have set: `retain_after` rebuilds
+        // only those and the ones set before.)
+        let (a, b) = (lo >> REGION_SHIFT, (hi.max(lo + 1) - 1) >> REGION_SHIFT);
+        if b - a >= 64 * 64 {
+            self.3.push(usize::MAX);
+        } else {
+            for w in (a / 64)..=(b / 64) {
+                self.3.push(w as usize % REGION_WORDS);
+            }
+        }
         // (Every page of [lo, hi) now reads `seq`, the newest: cached
         // lookups there become it; a range wider than the cache starts a new
         // generation.)
@@ -1839,8 +1917,49 @@ impl PageSeqs {
         self.2.generation += 1;
         self.0.retain(|_, &mut (_, q)| q > done);
         self.1.retain(|_, q| *q > done);
+        // (The regions summary from what is left, stored word by word where
+        // it changed: a region still pending keeps its bit throughout -
+        // readers take no lock. Inserts hold the same lock as this. Only the
+        // words set before or touched by inserts since change, `self.3`.)
+        let mut bits: FastMap<usize, u64> = FastMap::default();
+        let mut set = |lo: u64, hi: u64| {
+            let (a, b) = (lo >> REGION_SHIFT, (hi.max(lo + 1) - 1) >> REGION_SHIFT);
+            for r in a..=b.min(a + REGION_WORDS as u64 * 64) {
+                let r = r as usize % (REGION_WORDS * 64);
+                *bits.entry(r / 64).or_default() |= 1 << (r % 64);
+            }
+        };
+        for (&lo, &(hi, _)) in self.0.iter() {
+            set(lo, hi);
+        }
+        for &p in self.1.keys() {
+            set(p, p + 1);
+        }
+        let store = |i: usize, b: u64| {
+            if PENDING_REGIONS[i].load(std::sync::atomic::Ordering::Acquire) != b {
+                PENDING_REGIONS[i].store(b, std::sync::atomic::Ordering::Release);
+            }
+        };
+        if self.3.contains(&usize::MAX) {
+            for i in 0..REGION_WORDS {
+                store(i, bits.get(&i).copied().unwrap_or(0));
+            }
+        } else {
+            for &i in &self.3 {
+                store(i, bits.get(&i).copied().unwrap_or(0));
+            }
+            for (&i, &b) in &bits {
+                store(i, b);
+            }
+        }
+        self.3.clear();
+        self.3.extend(bits.keys().copied());
     }
 }
+
+/// Read guards passed by the regions summary without the lock
+/// (`guard_reads_impl`).
+pub static GUARD_REGION_PASSES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Disjoint, merged byte intervals [lo, hi), plus a small cache of recent
 /// insertions (intervals only grow, so an exact repeat is covered).
@@ -3800,6 +3919,9 @@ pub struct Renderer {
     /// SOTC_PERF: when `mem_g` and `img_g` were taken (TSC; `SHARED_LOCKS`).
     mem_t0: u64,
     img_t0: u64,
+    /// render.rs lines that took the guards (SOTC_PERF: `LOCK_SITES`).
+    mem_line: u32,
+    img_line: u32,
     /// The recording context in use (`BatchCtx`): the graphics queue's, or
     /// while a compute CP records, the compute queues' (`select_ctx`).
     cx: Box<BatchCtx>,
@@ -4101,6 +4223,37 @@ fn lock_mem_timed(inst: usize) -> parking_lot::MutexGuard<'static, MemModel> {
 
 /// Counts a shared guard's hold (`SHARED_LOCKS`): `k` 0 the memory model's,
 /// 4 the image state's.
+/// SOTC_PERF: the shared state's guards by the render.rs line that took them
+/// (`LOCK_LINES` lines; 0 the memory model, 1 the image state): takes, TSC
+/// ticks waited for them, ticks held, the takes by recording workers.
+const LOCK_LINES: usize = 20480;
+static LOCK_SITES: [[[std::sync::atomic::AtomicU64; LOCK_LINES]; 2]; 4] = [const { [const { [const { std::sync::atomic::AtomicU64::new(0) }; LOCK_LINES] }; 2] }; 4];
+
+fn note_site(kind: usize, line: u32, metric: usize, v: u64) {
+    LOCK_SITES[metric][kind][(line as usize).min(LOCK_LINES - 1)].fetch_add(v, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The guard sites since the last report (reset): the 12 with the most
+/// ticks waited and held, per guard.
+pub fn lock_sites_report() -> String {
+    let hz = crate::hle::kernel::time::tsc_hz_or(2_592_000_000) as f64;
+    let mut out = Vec::new();
+    for (kind, name) in [(0usize, "memory model"), (1, "image state")] {
+        let mut rows: Vec<(usize, u64, u64, u64, u64)> = (0..LOCK_LINES)
+            .filter_map(|l| {
+                let take = |m: usize| LOCK_SITES[m][kind][l].swap(0, std::sync::atomic::Ordering::Relaxed);
+                let (n, w, h, wk) = (take(0), take(1), take(2), take(3));
+                (n != 0).then_some((l, n, w, h, wk))
+            })
+            .collect();
+        rows.sort_by(|a, b| (b.2 + b.3).cmp(&(a.2 + a.3)));
+        let ms = |t: u64| t as f64 / hz * 1e3;
+        let top: Vec<String> = rows.iter().take(12).map(|&(l, n, w, h, wk)| format!("line {l}: {n} takes ({wk} by workers), waited {:.1} ms, held {:.1} ms", ms(w), ms(h))).collect();
+        out.push(format!("{name}: {}", top.join("; ")));
+    }
+    format!("shared-state guards by the line that took them: {}", out.join(" | "))
+}
+
 fn note_shared_hold(inst: u8, k: usize, t0: u64) {
     if perf_on() && t0 != 0 {
         SHARED_LOCKS[inst as usize][k].fetch_add(tsc().wrapping_sub(t0), std::sync::atomic::Ordering::Relaxed);
@@ -4115,8 +4268,17 @@ fn note_shared_hold(inst: u8, k: usize, t0: u64) {
 macro_rules! mem {
     ($s:expr) => {{
         if $s.mem_g.is_none() {
+            let tw = if perf_on() { tsc() } else { 0 };
             let mut g = lock_mem_timed($s.inst as usize);
             $s.mem_t0 = if perf_on() { tsc() } else { 0 };
+            if tw != 0 {
+                $s.mem_line = line!();
+                note_site(0, line!(), 0, 1);
+                note_site(0, line!(), 1, $s.mem_t0.wrapping_sub(tw));
+                if $s.inst >= 2 {
+                    note_site(0, line!(), 3, 1);
+                }
+            }
             g.writes.required = $s.cx.required_epoch;
             g.writes.required_clock = $s.cx.required_clock;
             g.writes.class = $s.cx.req_class;
@@ -4228,6 +4390,9 @@ macro_rules! img {
                 None => {
                     if after_mem && separate_locks() {
                         note_shared_hold($s.inst, 0, $s.mem_t0);
+                        if $s.mem_t0 != 0 {
+                            note_site(0, $s.mem_line, 2, tsc().wrapping_sub($s.mem_t0));
+                        }
                         $s.mem_g = None;
                     }
                     let t0 = if perf_on() { tsc() } else { 0 };
@@ -4235,6 +4400,7 @@ macro_rules! img {
                     if t0 != 0 {
                         let w = tsc().wrapping_sub(t0);
                         // (Only waits worth counting: an uncontended lock is ~100 ticks.)
+                        note_site(1, line!(), 1, w);
                         if w > 2000 {
                             SHARED_LOCKS[$s.inst as usize][6].fetch_add(w, std::sync::atomic::Ordering::Relaxed);
                             SHARED_LOCKS[$s.inst as usize][7].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -4244,6 +4410,13 @@ macro_rules! img {
                 }
             };
             $s.img_t0 = if perf_on() { tsc() } else { 0 };
+            if $s.img_t0 != 0 {
+                $s.img_line = line!();
+                note_site(1, line!(), 0, 1);
+                if $s.inst >= 2 {
+                    note_site(1, line!(), 3, 1);
+                }
+            }
             $s.img_g = Some(g);
         }
         &mut **$s.img_g.as_mut().unwrap()
@@ -5510,10 +5683,10 @@ impl Renderer {
     /// now, for the CP's own memory accesses; see `super::SUBMIT_CLOCK`).
     pub fn new_epoch(&mut self, kind: EpochKind, clock: u64) {
         use std::sync::atomic::Ordering::{Relaxed, SeqCst};
-        mem!(self).epoch += 1;
+        bump_mem_epoch(mem!(self));
         mem!(self).cpu_epoch += 1;
         mem!(self).writes.epoch = mem!(self).cpu_epoch;
-        super::CPU_EPOCH.store(mem!(self).cpu_epoch, Relaxed);
+        super::CPU_EPOCH.store(mem!(self).cpu_epoch, std::sync::atomic::Ordering::Release);
         let clock = if clock == 0 { super::clock_tick(2) } else { clock };
         super::NEED_CLOCK.fetch_max(clock, SeqCst);
         if kind != EpochKind::Compute {
@@ -5531,9 +5704,14 @@ impl Renderer {
         self.cx.required_epoch = e.load(std::sync::atomic::Ordering::Relaxed);
         self.cx.required_clock = super::NEED_CLOCK.load(std::sync::atomic::Ordering::SeqCst);
         self.cx.req_class = compute_queue as usize;
-        mem!(self).writes.required = self.cx.required_epoch;
-        mem!(self).writes.required_clock = self.cx.required_clock;
-        mem!(self).writes.class = compute_queue as usize;
+        // (The write tracker's per-command fields: set by `mem!` whenever the
+        // guard is taken; here only when this renderer holds it already --
+        // taking it for them held it through the command's first phases.)
+        if let Some(m) = self.mem_g.as_mut() {
+            m.writes.required = self.cx.required_epoch;
+            m.writes.required_clock = self.cx.required_clock;
+            m.writes.class = compute_queue as usize;
+        }
         super::REQUIRED_EPOCH.with(|r| r.set(self.cx.required_epoch));
     }
 
@@ -5545,7 +5723,7 @@ impl Renderer {
             return;
         }
         if !self.cx.writebacks.is_empty() {
-            mem!(self).epoch += 1;
+            bump_mem_epoch(mem!(self));
         }
         super::set_phase(super::phase::SUBMIT_WAIT, self.cx.batch);
         let seq = self.submit_batch(Vec::new());
@@ -5656,6 +5834,8 @@ impl Renderer {
         img_g: None,
         mem_t0: 0,
         img_t0: 0,
+        mem_line: 0,
+        img_line: 0,
         cx: Box::new(cx),
         cx_park: Box::new(cx_park),
         cx_cs: false,
@@ -5873,9 +6053,15 @@ impl Renderer {
         }
         if self.mem_g.is_some() {
             note_shared_hold(self.inst, 0, self.mem_t0);
+            if self.mem_t0 != 0 {
+                note_site(0, self.mem_line, 2, tsc().wrapping_sub(self.mem_t0));
+            }
         }
         if self.img_g.is_some() {
             note_shared_hold(self.inst, 4, self.img_t0);
+            if self.img_t0 != 0 {
+                note_site(1, self.img_line, 2, tsc().wrapping_sub(self.img_t0));
+            }
         }
         self.mem_g = None;
         self.img_g = None;
@@ -6037,6 +6223,12 @@ impl Renderer {
         for &(base, len) in &noted {
             m.gpu_pending_pages.renumber(base >> 12, ((base + len.max(1) - 1) >> 12) + 1, open, seq);
         }
+        // (Completed batches' pages forgotten at each submission: the regions
+        // summary the read guards consult without the lock stays current.)
+        if crate::tune::get(crate::tune::GUARD_REGIONS) != 0 && m.gpu_pending_pages.len() > 0 {
+            let done = *DONE.lock();
+            m.gpu_pending_pages.retain_after(done);
+        }
         if !noted.is_empty() {
             let done = *DONE.lock();
             while m.pending_exact.front().is_some_and(|e| e.0 <= done) {
@@ -6046,6 +6238,7 @@ impl Renderer {
         }
         if m.gpu_pending_all == open {
             m.gpu_pending_all = seq;
+            GPU_PENDING_ALL.store(seq, std::sync::atomic::Ordering::Release);
         }
         m.open_copyins[self.inst as usize] = Ranges::new();
         for (marks, _) in m.shared_retired.iter_mut() {
@@ -6499,7 +6692,7 @@ impl Renderer {
         mem!(self).img_max_bytes = mem!(self).img_max_bytes.max(bytes);
         img!(self).image_bytes += img.bytes;
         img!(self).images.insert(k, img);
-        img!(self).newer_gen += 1;
+        bump_newer(img!(self));
         mem!(self).meta_gen += 1;
         bump_base!(img!(self), k.base);
     }
@@ -6613,7 +6806,7 @@ impl Renderer {
                         && c.ctx_gen == regs.ctx_gen
                         && c.mrt_mask == mrt_mask
                         && c.queue == queue
-                        && (c.newer == img!(self).newer_gen || c.colors.iter().flatten().map(|a| a.key).chain(c.depth.map(|d| d.key)).all(|k| img!(self).images.get(&k).is_some_and(|i| !i.guest_newer)))
+                        && (c.newer == img_newer_gen() || c.colors.iter().flatten().map(|a| a.key).chain(c.depth.map(|d| d.key)).all(|k| img!(self).images.get(&k).is_some_and(|i| !i.guest_newer)))
                 });
             if same {
                 if perf_on() {
@@ -6642,7 +6835,7 @@ impl Renderer {
             let hit = self.cx.target_cache.as_ref().filter(|c| {
                 c.seq + 1 == self.cx.work_seq
                     && c.regs == tregs
-                    && (c.newer == img!(self).newer_gen || c.colors.iter().flatten().map(|a| a.key).chain(c.depth.map(|d| d.key)).all(|k| img!(self).images.get(&k).is_some_and(|i| !i.guest_newer)))
+                    && (c.newer == img_newer_gen() || c.colors.iter().flatten().map(|a| a.key).chain(c.depth.map(|d| d.key)).all(|k| img!(self).images.get(&k).is_some_and(|i| !i.guest_newer)))
             });
             if perf_on() {
                 self.target_hits.0 += hit.is_some() as u64;
@@ -6683,7 +6876,7 @@ impl Renderer {
         let only_targets = [Some(vs), ps].into_iter().flatten().all(|p| p.info.written_buffers.is_empty() && !p.translated.out.bindings.iter().any(|b| matches!(b.kind, BindingKind::StorageImage(_))));
         if caching && only_targets {
             let current = colors.iter().flatten().map(|a| a.key).chain(depth.map(|d| d.key)).all(|k| img!(self).images.get(&k).is_some_and(|i| !i.guest_newer));
-            let newer = if current { img!(self).newer_gen } else { 0 };
+            let newer = if current { img_newer_gen() } else { 0 };
             self.cx.target_cache = Some(TargetCache { regs: tregs, ctx_gen: regs.ctx_gen, mrt_mask, queue: self.cx.cmd_queue, seq: self.cx.work_seq, colors: colors.clone(), blends: blends.clone(), masks: masks.clone(), depth, newer });
         }
         Ok((colors, blends, masks, depth))
@@ -6863,7 +7056,7 @@ impl Renderer {
         self.mark(|| "level grow copy".into());
         // The new image takes over the old one's state and index entries.
         let o = img!(self).images.remove(&old).unwrap();
-        img!(self).newer_gen += 1;
+        bump_newer(img!(self));
         bump_base!(img!(self), old.base);
         bump_base!(img!(self), new.base);
         let n = img!(self).images.get_mut(&new).unwrap();
@@ -7041,7 +7234,7 @@ impl Renderer {
     /// have completed.
     fn forget_image(&mut self, old: ImageKey, into: ImageKey) {
         let Some(o) = img!(self).images.remove(&old) else { return };
-        img!(self).newer_gen += 1;
+        bump_newer(img!(self));
         bump_base!(img!(self), old.base);
         bump_base!(img!(self), into.base);
         if o.guest_stale && img!(self).images.get(&into).is_some_and(|i| !i.guest_stale) {
@@ -7136,6 +7329,7 @@ impl Renderer {
     /// [base, base+len) (in-place stores, write-backs at completion).
     fn note_pending_gpu_write(&mut self, base: u64, len: u64) {
         mem!(self).pending_gen += 1;
+        PENDING_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
         self.vcache_invalidate(base, len);
         let seq = self.open_seq;
         wb_log("GPU write recorded", base, len, seq);
@@ -7147,6 +7341,7 @@ impl Renderer {
         }
         if len > SURFACE_WRITE_MAX {
             mem!(self).gpu_pending_all = seq;
+            GPU_PENDING_ALL.store(seq, std::sync::atomic::Ordering::Release);
             return;
         }
         // (Entries of this batch stay until it completes: a range noted for
@@ -7218,6 +7413,21 @@ impl Renderer {
             return false;
         }
         let done = *DONE.lock();
+        // (No pending write in any region the reads touch, none batch-wide:
+        // nothing to guard, without the memory model's lock. `tune
+        // guard_regions` 0: always the maps.)
+        if crate::tune::get(crate::tune::GUARD_REGIONS) != 0 && GPU_PENDING_ALL.load(std::sync::atomic::Ordering::Acquire) <= done && {
+            // (Byte ranges [lo, hi) when exact, addresses otherwise.)
+            let maybe = if exact {
+                parts.iter().flat_map(|r| r.chunks_exact(2)).any(|p| regions_maybe(p[0] >> 12, ((p[1].max(p[0] + 1) - 1) >> 12) + 1))
+            } else {
+                parts.iter().flat_map(|r| r.iter()).any(|&a| regions_maybe(a >> 12, (a >> 12) + 1))
+            };
+            !maybe
+        } {
+            GUARD_REGION_PASSES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return false;
+        }
         let mut need = if mem!(self).gpu_pending_all > done { mem!(self).gpu_pending_all } else { 0 };
         let open = self.open_seq;
         let (mut own, mut other) = (need == open, need >= OPEN_MIN && need != open);
@@ -7552,7 +7762,7 @@ impl Renderer {
         if bytes <= SURFACE_WRITE_MAX {
             self.note_surface_writes(base, bytes);
         }
-        mem!(self).epoch += 1;
+        bump_mem_epoch(mem!(self));
         Ok(Some((vb, voff)))
     }
 
@@ -8055,7 +8265,7 @@ impl Renderer {
         if bytes <= SURFACE_WRITE_MAX {
             self.note_surface_writes(dst, bytes);
         }
-        mem!(self).epoch += 1;
+        bump_mem_epoch(mem!(self));
         self.dma_mirror += 1;
         self.mark(|| "DMA_DATA copy (GPU, mirror)".into());
         true
@@ -8115,7 +8325,7 @@ impl Renderer {
         if len <= SURFACE_WRITE_MAX {
             self.note_surface_writes(base, len);
         }
-        mem!(self).epoch += 1;
+        bump_mem_epoch(mem!(self));
     }
 
     /// Records a shader write to a storage image (for `sync_alias`).
@@ -8228,7 +8438,7 @@ impl Renderer {
         mem!(self).writes.note_gpu_write(key.base, total);
         self.note_pending_gpu_write(key.base, total);
         img!(self).images.get_mut(&key).unwrap().guest_stale = false;
-        mem!(self).epoch += 1;
+        bump_mem_epoch(mem!(self));
         self.mark(|| "linear image write-back for CPU reads".into());
         true
     }
@@ -8305,7 +8515,7 @@ impl Renderer {
     /// 2`: of the current CPU epoch).
     fn tex_memo_sync(&mut self) {
         let mode = crate::tune::get(crate::tune::TEX_MEMO);
-        let e = if mode == 2 { mem!(self).cpu_epoch } else { mem!(self).epoch };
+        let e = if mode == 2 { cpu_epoch_now() } else { mem_epoch() };
         if self.tex_memo_epoch != e || self.tex_memo_mode != mode {
             self.tex_memo.clear();
             self.tex_memo_epoch = e;
@@ -8322,16 +8532,21 @@ impl Renderer {
     /// the entry was made.
     fn tex_memo_current(&mut self, t: &Tsharp, e: MemoEntry) -> bool {
         let whole = crate::tune::get(crate::tune::MEMO_BASE) == 0;
-        let im = img!(self);
-        if (whole && e.n != im.newer_gen) || (e.seq != im.gen_seq && e.g != base_gen!(im, t.base)) {
+        if whole && e.n != img_newer_gen() {
             return false;
+        }
+        if e.seq != IMG_GEN_SEQ.load(std::sync::atomic::Ordering::Acquire) {
+            let im = img!(self);
+            if e.seq != im.gen_seq && e.g != base_gen!(im, t.base) {
+                return false;
+            }
         }
         if self.tex_memo_mode == 2 {
             let required = self.cx.required_epoch;
             let w = &mem!(self).writes;
             return e.cpu != u64::MAX && e.cpu >= required && (e.stamp == w.stamp() || !w.gpu_written_since(t.base, e.bytes, e.stamp));
         }
-        e.epoch == mem!(self).epoch
+        e.epoch == mem_epoch()
     }
 
     /// `texture_inner`, timed by path in stats mode (`TEX_PATH`).
@@ -9200,7 +9415,7 @@ impl Renderer {
                 let same = |g: &WinGens| g.live.load(std::sync::atomic::Ordering::Acquire) && g.part_gen(lo, hi, base, size) == part_gen;
                 let mut checked = e.checked;
                 if checked != u64::MAX && checked < required && crate::tune::get(crate::tune::VBIND_RECHECK) != 0 && same(&gens) {
-                    let epoch = mem!(self).cpu_epoch;
+                    let epoch = cpu_epoch_now();
                     if self.vcache_check(k, base, size, epoch, required).is_some() && same(&gens) {
                         let blocks = mem!(self).vcache.as_ref().and_then(|vc| vc.windows.get(&k)).filter(|w| std::sync::Arc::ptr_eq(&w.gens, &gens)).map(|w| {
                             let (b0, b1) = (((base - w.lo) >> 16) as usize, ((base + size - 1 - w.lo) >> 16) as usize);
@@ -11087,10 +11302,10 @@ impl Renderer {
     /// needed forwards are not kept (their GPU copies belong to one command).
     fn reused_upload(&mut self, base: u64, size: u64) -> Option<(vk::Buffer, u64)> {
         self.drain_cp_writes();
-        if self.cx.upload_reuse_epoch != mem!(self).cpu_epoch {
+        if self.cx.upload_reuse_epoch != cpu_epoch_now() {
             self.cx.upload_reuse.clear();
             self.cx.reuse_bloom = [0; 16];
-            self.cx.upload_reuse_epoch = mem!(self).cpu_epoch;
+            self.cx.upload_reuse_epoch = cpu_epoch_now();
             return None;
         }
         let &(bytes, buf, off, stamp, queue, batch, slot) = self.cx.upload_reuse.get(&base)?;
@@ -11102,7 +11317,7 @@ impl Renderer {
         if earlier && (slot == usize::MAX || batch + upload_xbatch() < self.cx.batch) {
             return None;
         }
-        if bytes < size || mem!(self).writes.gpu_written_since(base, bytes, stamp) {
+        if bytes < size || (super::writes::written_since_maybe(base, bytes, stamp) && mem!(self).writes.gpu_written_since(base, bytes, stamp)) {
             self.cx.upload_reuse.remove(&base);
             return None;
         }
@@ -11119,10 +11334,10 @@ impl Renderer {
         if self.cx.upload_forwarded || crate::tune::get(crate::tune::UPLOAD_REUSE) == 0 {
             return;
         }
-        if self.cx.upload_reuse_epoch != mem!(self).cpu_epoch {
+        if self.cx.upload_reuse_epoch != cpu_epoch_now() {
             self.cx.upload_reuse.clear();
             self.cx.reuse_bloom = [0; 16];
-            self.cx.upload_reuse_epoch = mem!(self).cpu_epoch;
+            self.cx.upload_reuse_epoch = cpu_epoch_now();
         }
         // (Later batches only reuse copies in the host upload ring - its
         // segments outlive their readers, `RING_SEGS` - that no queued
@@ -11130,7 +11345,7 @@ impl Renderer {
         let later = buf == self.cx.ring.buffer && self.cx.ring_segs == RING_SEGS && upload_xbatch() != 0 && !self.cx.eop_spans.iter().any(|&(a, n, _)| a < base + size && base < a + n);
         let slot = if later { self.cx.cur } else { usize::MAX };
         bloom_add(&mut self.cx.reuse_bloom, base, size);
-        self.cx.upload_reuse.insert(base, (size, buf, off, mem!(self).writes.stamp(), self.cx.cmd_queue, self.cx.batch, slot));
+        self.cx.upload_reuse.insert(base, (size, buf, off, super::writes::SEQ_NOW.load(std::sync::atomic::Ordering::Acquire), self.cx.cmd_queue, self.cx.batch, slot));
     }
 
     /// The CP wrote guest [addr, addr+len) directly: copies of it are stale.
@@ -11450,7 +11665,7 @@ impl Renderer {
                     if let Some(i) = img!(self).images.get_mut(&key) {
                         i.guest_stale = false;
                         i.guest_newer = true;
-                        img!(self).newer_gen += 1;
+                        bump_newer(img!(self));
                         bump_base!(img!(self), key.base);
                     }
                     continue;
@@ -11510,7 +11725,7 @@ impl Renderer {
                         self.note_pending_gpu_write(key.base, total);
                     }
                     img!(self).images.get_mut(&key).unwrap().guest_stale = false;
-                    mem!(self).epoch += 1;
+                    bump_mem_epoch(mem!(self));
                     self.gpu_remaps[1] += 1;
                     return true;
                 }
@@ -11569,7 +11784,7 @@ impl Renderer {
         }
         self.prof[1] += t0.elapsed();
         img!(self).images.get_mut(&key).unwrap().guest_stale = false;
-        mem!(self).epoch += 1;
+        bump_mem_epoch(mem!(self));
         if crate::log::enabled(crate::log::Level::Debug) {
             crate::debug!("render target {:#x} {}x{} {:?} written back to guest memory", key.base, key.width, key.height, key.format);
         }
@@ -12392,14 +12607,8 @@ impl Renderer {
         // context registers is the render targets, checked when a memo is
         // taken - `bind_memo_hit`.)
         let ctx_gen = if crate::tune::get(crate::tune::MEMO_ANY_CTX) != 0 { 0 } else { ctx_gen };
-        let (cpu_epoch, epoch) = {
-            let m = mem!(self);
-            (m.cpu_epoch, m.epoch)
-        };
-        let (gen_seq, newer_gen) = {
-            let im = img!(self);
-            (im.gen_seq, im.newer_gen)
-        };
+        let (cpu_epoch, epoch) = (cpu_epoch_now(), mem_epoch());
+        let (gen_seq, newer_gen) = (IMG_GEN_SEQ.load(std::sync::atomic::Ordering::Acquire), img_newer_gen());
         BindKey { vs, ps, layout, batch: self.cx.batch, ctx_gen, cpu_epoch, required: self.cx.required_epoch, epoch, gen_seq, newer_gen }
     }
     /// The bindings of the dispatch before this one when it was the same
@@ -12915,14 +13124,8 @@ impl Renderer {
             }
         }
         let sig = h.finish() | 1;
-        let (epoch, cpu_epoch) = {
-            let m = mem!(self);
-            (m.epoch, m.cpu_epoch)
-        };
-        let img_gen = {
-            let im = img!(self);
-            im.gen_seq ^ im.newer_gen.rotate_left(32)
-        };
+        let (epoch, cpu_epoch) = (mem_epoch(), cpu_epoch_now());
+        let img_gen = IMG_GEN_SEQ.load(std::sync::atomic::Ordering::Acquire) ^ img_newer_gen().rotate_left(32);
         let batch = self.cx.batch;
         if !memo {
             use std::sync::atomic::Ordering::Relaxed;
@@ -12942,8 +13145,7 @@ impl Renderer {
     /// and the CP left it, no GPU write noted since their reads were
     /// guarded, the mappings and shader code.
     fn follow_marks(&mut self) -> [u64; 5] {
-        let m = mem!(self);
-        [m.cpu_epoch, m.epoch, m.pending_gen, crate::mem::MAP_GEN.load(std::sync::atomic::Ordering::Acquire), super::GFX_EPOCH.load(std::sync::atomic::Ordering::Acquire)]
+        [cpu_epoch_now(), mem_epoch(), PENDING_GEN.load(std::sync::atomic::Ordering::Acquire), crate::mem::MAP_GEN.load(std::sync::atomic::Ordering::Acquire), super::GFX_EPOCH.load(std::sync::atomic::Ordering::Acquire)]
     }
 
     /// The stash's stages for this draw (`tune follow`), its user data in
@@ -13538,7 +13740,7 @@ impl Renderer {
             // Buffer writes: order later consumers; CPU-sourced textures may
             // alias the written memory.
             unordered!(self);
-            mem!(self).epoch += 1;
+            bump_mem_epoch(mem!(self));
         }
         if trace_frame() {
             if vs.translated.out.bindings.iter().any(|b| b.kind == BindingKind::DebugOut) {
@@ -14721,7 +14923,7 @@ impl Renderer {
         self.dispatches += 1;
         self.cx.batch_cmds += 1;
         if self.cx.writebacks.len() + self.cx.zc_writes.len() > wb_before {
-            mem!(self).epoch += 1;
+            bump_mem_epoch(mem!(self));
         }
         if perf {
             self.cprof[class][6] += unsafe { core::arch::x86_64::_rdtsc() }.wrapping_sub(tl);
@@ -14793,7 +14995,7 @@ impl Renderer {
                 }
                 img.guest_newer = true;
                 img.guest_stale = false;
-                im.newer_gen += 1;
+                bump_newer(im);
                 bump_base!(im, k.base);
                 self.cx.attach_marked = false;
             }
@@ -15970,6 +16172,7 @@ impl Renderer {
                 img.meta_dirty = true;
                 img.meta_fill = None;
                 im.meta_dirty_gen += 1;
+                IMG_META_DIRTY.store(im.meta_dirty_gen, std::sync::atomic::Ordering::Release);
             }
         }
         keys.is_empty()
@@ -16012,7 +16215,7 @@ impl Renderer {
         // (The same attachments were found clean and no metadata became dirty
         // since: nothing to apply. The generation is read before the check, so
         // anything dirtied while it runs forces the next one.)
-        let dirty = img!(self).meta_dirty_gen;
+        let dirty = IMG_META_DIRTY.load(std::sync::atomic::Ordering::Acquire);
         let index = crate::tune::get(crate::tune::SCAN_INDEX) != 0;
         if index && self.cx.meta_clean.as_ref().is_some_and(|(g, ks)| *g == dirty && ks[..] == self.cx.draw_targets[..]) {
             return;
@@ -16396,7 +16599,7 @@ impl Renderer {
                 mem!(self).writes.note_gpu_write(dst, n);
                 self.note_pending_gpu_write(dst, n);
                 self.note_buffer_write(dst, n);
-                mem!(self).epoch += 1;
+                bump_mem_epoch(mem!(self));
             }
         }
         unordered!(self);
@@ -16443,6 +16646,7 @@ impl Renderer {
                 base_gen.retain(|b, _| by_base.contains_key(b));
                 base_gen.shrink_to_fit();
                 im.gen_seq += 1;
+                IMG_GEN_SEQ.store(im.gen_seq, std::sync::atomic::Ordering::Release);
                 im.gen_floor = im.gen_seq;
             }
         }
@@ -16636,7 +16840,7 @@ impl Renderer {
         let mut freed = 0;
         for k in &victims {
             let Some(img) = img!(self).images.remove(k) else { continue };
-            img!(self).newer_gen += 1;
+            bump_newer(img!(self));
             bump_base!(img!(self), k.base);
             if img.meta_listed {
                 mem!(self).meta_images.retain(|x| x != k);
