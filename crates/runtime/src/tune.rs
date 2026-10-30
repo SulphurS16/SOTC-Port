@@ -1637,7 +1637,15 @@ pub const FOLLOW_PREP: usize = 237;
 /// work). Every image is in the GENERAL layout: no layout state to share.
 pub const CS_IMAGES: usize = 238;
 
-const TABLE: [(&str, &str, i64); 239] = [
+/// Measures what recording past the graphics CP's waits for compute work
+/// would take (`SOTC_SPEC_PROBE`, 0): at each such wait that blocks, the
+/// compute queues' dry runs (`cs_prep_ahead`) are asked which queue's queued
+/// label write meets it and what the dispatches before it -- and before the
+/// waits those make, across queues -- read and write (`csahead::promise`);
+/// SOTC_PERF counts the waits with a complete answer and their time.
+pub const SPEC_PROBE: usize = 239;
+
+const TABLE: [(&str, &str, i64); 240] = [
     ("inbatch", "SOTC_INBATCH_WAITS", 1),
     ("batch_max", "SOTC_BATCH_MAX", 128),
     ("batch_idle", "SOTC_BATCH_IDLE", 64),
@@ -1877,6 +1885,7 @@ const TABLE: [(&str, &str, i64); 239] = [
     ("follow", "SOTC_FOLLOW", 1),
     ("follow_prep", "SOTC_FOLLOW_PREP", 1),
     ("cs_images", "SOTC_CS_IMAGES", 0),
+    ("spec_probe", "SOTC_SPEC_PROBE", 0),
 ];
 const UNSET: i64 = i64::MIN;
 static VALUES: [AtomicI64; TABLE.len()] = [const { AtomicI64::new(UNSET) }; TABLE.len()];

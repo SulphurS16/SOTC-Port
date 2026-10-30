@@ -261,6 +261,73 @@ pub fn take_cs_ahead(vq: usize, regs: &cp::Regs, pos: u64) -> Option<Result<shad
 /// SOTC_PERF: `run_compute_inline` calls that went on with a compute queue.
 pub static INLINE_RUNS: AtomicU64 = AtomicU64::new(0);
 
+/// `tune spec_probe` (SOTC_PERF): the graphics CP's waits that blocked, by
+/// the compute queues' answer (`csahead::Promise::why`: complete, no queued
+/// write, a wait ahead without producer, a dispatch unprepared) -- counts
+/// [0..4] and wait time ns [4..8]; of the complete ones dispatches [8],
+/// written ranges [9], their bytes when bounded (64 MiB or less) [10],
+/// unbounded ones [11], images written [12], written ranges not 16-byte
+/// aligned [13] (a VRAM mirror binding needs that).
+pub static SPEC_STATS: [AtomicU64; 14] = [const { AtomicU64::new(0) }; 14];
+
+/// What recording past a graphics wait for label `addr` (`func`,
+/// `reference`, `mask` as WAIT_REG_MEM's) would take (`tune spec_probe`):
+/// `csahead::promise` over the mapped compute queues; counted in
+/// `SPEC_STATS`, the first complete ones and the first of each other answer
+/// logged. Returns the answer (`Promise::why`).
+pub fn spec_probe(addr: u64, func: u32, reference: u32, mask: u32) -> u8 {
+    let n = CQ_MAX.load(Ordering::Acquire);
+    let queues: Vec<(usize, &'static csahead::Ahead)> = (0..n)
+        .filter_map(|vq| {
+            let p = CQ_PTRS[vq].load(Ordering::Acquire);
+            // SAFETY: mapped queues are leaked (`map_compute_queue`).
+            (!p.is_null()).then(|| (vq, unsafe { &(*p).ahead }))
+        })
+        .collect();
+    let met = |a: u64, f: u32, r: u32, m: u32| {
+        (crate::mem::is_guest(a, 4) && csahead::holds(f, r, m, unsafe { std::ptr::read_volatile(a as *const u32) })) || render::pending_label_value(a).is_some_and(|v| csahead::holds(f, r, m, v))
+    };
+    let p = csahead::promise(&queues, (addr, func, reference, mask), &met);
+    let why = p.why.min(3);
+    SPEC_STATS[why as usize].fetch_add(1, Ordering::Relaxed);
+    if why == 0 {
+        SPEC_STATS[8].fetch_add(p.dispatches as u64, Ordering::Relaxed);
+        SPEC_STATS[9].fetch_add(p.writes.len() as u64, Ordering::Relaxed);
+        let (bounded, unbounded): (Vec<_>, Vec<_>) = p.writes.iter().partition(|(lo, hi)| hi - lo <= 64 << 20);
+        SPEC_STATS[10].fetch_add(bounded.iter().map(|(lo, hi)| hi - lo).sum::<u64>(), Ordering::Relaxed);
+        SPEC_STATS[11].fetch_add(unbounded.len() as u64, Ordering::Relaxed);
+        SPEC_STATS[12].fetch_add(p.images_written.len() as u64, Ordering::Relaxed);
+        SPEC_STATS[13].fetch_add(p.writes.iter().filter(|(lo, _)| lo % 16 != 0).count() as u64, Ordering::Relaxed);
+    }
+    static LOGGED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+    if LOGGED[why as usize].fetch_add(1, Ordering::Relaxed) < if why == 0 { 6 } else { 2 } {
+        let mut w = p.writes.clone();
+        w.sort_unstable();
+        w.dedup();
+        let shown: Vec<String> = w.iter().take(12).map(|(lo, hi)| format!("{lo:#x}+{:#x}", hi - lo)).collect();
+        let mut iw = p.images_written.clone();
+        iw.sort_unstable();
+        iw.dedup();
+        crate::info!(
+            "spec probe: wait for {addr:#x} (func {func}, ref {reference:#x}): answer {why}, queues {:#x}, {} dispatches, {} distinct written ranges [{}{}], {} read ranges, images written {:x?}, read {}",
+            p.queues,
+            p.dispatches,
+            w.len(),
+            shown.join(", "),
+            if w.len() > 12 { ", ..." } else { "" },
+            p.reads.len(),
+            iw,
+            p.images_read.len()
+        );
+    }
+    why
+}
+
+/// The time a probed wait took (`spec_probe`'s answer `why`).
+pub fn spec_note(why: u8, ns: u64) {
+    SPEC_STATS[4 + why.min(3) as usize].fetch_add(ns, Ordering::Relaxed);
+}
+
 /// Mapped compute queues by virtual queue number, and one past the highest:
 /// the graphics CP looks at them between packets without `COMPUTE`'s lock.
 static CQ_PTRS: [std::sync::atomic::AtomicPtr<ComputeQueue>; 64] = [const { std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()) }; 64];
@@ -1956,6 +2023,28 @@ fn perf_log(prev: &mut Option<PerfSnap>) {
         let sw: [u64; 2] = std::array::from_fn(|i| lazywb::SOURCE_WAITS[i].swap(0, Ordering::Relaxed));
         if sw[0] > 0 {
             crate::info!("lazy source lookups that waited/s: {} ({:.2} ms; tune lazy_index {})", sw[0], sw[1] as f64 / 1e6, crate::tune::get(crate::tune::LAZY_INDEX));
+        }
+        // (`tune spec_probe`: the graphics CP's blocking waits and what
+        // recording past them would take.)
+        let sp: [u64; 14] = std::array::from_fn(|i| SPEC_STATS[i].swap(0, Ordering::Relaxed));
+        if sp[..4].iter().any(|&c| c > 0) {
+            crate::info!(
+                "spec probe/s: blocking graphics waits -- complete answer {} ({:.1} ms waited; {} dispatches, {} written ranges, {:.1} MiB bounded + {} unbounded, {} images written, {} written ranges unaligned), no queued write {} ({:.1} ms), a wait ahead without producer {} ({:.1} ms), a dispatch unprepared {} ({:.1} ms)",
+                sp[0],
+                sp[4] as f64 / 1e6,
+                sp[8],
+                sp[9],
+                sp[10] as f64 / (1 << 20) as f64,
+                sp[11],
+                sp[12],
+                sp[13],
+                sp[1],
+                sp[5] as f64 / 1e6,
+                sp[2],
+                sp[6] as f64 / 1e6,
+                sp[3],
+                sp[7] as f64 / 1e6
+            );
         }
         // (Write-watch queries the kernel took long over.)
         static LAST_SLOW: Mutex<[u64; 5]> = Mutex::new([0; 5]);

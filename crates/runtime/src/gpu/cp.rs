@@ -2052,6 +2052,14 @@ impl CommandProcessor {
         }
         let first = test(unsafe { rd(addr) });
         let _timed = (!first).then(|| Timed(self.queue, Stamp::now()));
+        // (`tune spec_probe`: a blocking wait's answer and its time.)
+        struct ProbeTime(u8, Stamp);
+        impl Drop for ProbeTime {
+            fn drop(&mut self) {
+                super::spec_note(self.0, self.1.elapsed_ns());
+            }
+        }
+        let mut _probe: Option<ProbeTime> = None;
         if !first {
             static VIRTUAL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
             let virtual_waits = *VIRTUAL.get_or_init(|| std::env::var("SOTC_VIRTUAL_WAITS").map(|v| v != "0").unwrap_or(true));
@@ -2093,6 +2101,9 @@ impl CommandProcessor {
                 self.stats.virtual_waits += 1;
                 self.label_log(format_args!("wait {addr:#x} func {func} ref {reference:#x}: virtual (submitted write)"));
                 return true;
+            }
+            if self.queue == 0 && self.watch && !self.dry && crate::tune::get(crate::tune::SPEC_PROBE) != 0 {
+                _probe = Some(ProbeTime(super::spec_probe(addr, func, reference, mask), Stamp::now()));
             }
             let t0 = Stamp::now();
             hooks.sync_range(self, addr, 4);

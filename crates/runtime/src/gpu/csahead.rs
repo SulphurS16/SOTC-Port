@@ -12,18 +12,24 @@
 //! itself: ~4% of its time at Gaius (run 20261028-145105).
 
 use super::cp::{CommandProcessor, EopAction, Engine, Hooks, Regs, Step, Stream};
-use super::shaders::{self, Prepared, StageRegs};
-use gcn::translate::Stage;
+use super::pm4::op;
+use super::shaders::{self, Prepared, ResolvedRes, StageRegs};
+use gcn::translate::{BindingKind, Stage};
 use parking_lot::Mutex;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 /// Results a queue keeps at most (the oldest go first).
 const MAX_RESULTS: usize = 1024;
+/// Label writes and memory waits a queue keeps at most (`marks`).
+const MAX_MARKS: usize = 4096;
 
 struct Entry {
     /// `CommandProcessor::command_pos` of the dispatch packet.
     pos: u64,
+    /// Its place in the queue's stream among the dry run's dispatches and
+    /// marks (`promise`).
+    seq: u64,
     key: u64,
     /// The CPU epoch the shader code was checked in (`take`).
     epoch: u64,
@@ -31,12 +37,23 @@ struct Entry {
     log: shaders::DryLog,
 }
 
+/// What a dry run met besides dispatches, kept in stream order with them
+/// (`promise`): writes of memory that end-of-pipe and end-of-shader events
+/// and the CP perform (`sel` as an end-of-pipe write's data select: 1 the
+/// dword `lo`, 2 the qword `lo`, `hi`), and memory waits.
+#[derive(Clone, Copy, Debug)]
+pub enum Mark {
+    Write { addr: u64, sel: u32, lo: u32, hi: u32 },
+    Wait { addr: u64, func: u32, reference: u32, mask: u32 },
+}
+
 /// A queue's dry run: its command processor, the ring position it reached
-/// and the dwords it ran in all.
+/// and the dwords it ran in all, and its stream count (`Entry::seq`).
 struct DryRun {
     cp: CommandProcessor,
     at: u32,
     done: u64,
+    seq: u64,
 }
 
 /// A compute queue's results and the dry run making them (used by the
@@ -45,6 +62,7 @@ struct DryRun {
 pub struct Ahead {
     dry: Mutex<Option<DryRun>>,
     results: Mutex<VecDeque<Entry>>,
+    marks: Mutex<VecDeque<(u64, Mark)>>,
     /// The dry run is stepping (`run`); whether its last run prepared, and
     /// the dwords rung in all it had run through then (SOTC_PERF: why a
     /// dispatch found no result, `MISSES`).
@@ -67,7 +85,9 @@ pub static MISSES: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
 struct CsHooks<'a> {
     results: &'a Mutex<VecDeque<Entry>>,
+    marks: &'a Mutex<VecDeque<(u64, Mark)>>,
     prepare: bool,
+    seq: u64,
 }
 
 impl CsHooks<'_> {
@@ -85,8 +105,18 @@ impl CsHooks<'_> {
             q.pop_front();
         }
         let epoch = super::REQUIRED_EPOCH.with(|r| r.get());
-        q.push_back(Entry { pos: cp.command_pos(), key, epoch, prep, log });
+        self.seq += 1;
+        q.push_back(Entry { pos: cp.command_pos(), seq: self.seq, key, epoch, prep, log });
         STATS[0].fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn mark(&mut self, m: Mark) {
+        self.seq += 1;
+        let mut q = self.marks.lock();
+        if q.len() >= MAX_MARKS {
+            q.pop_front();
+        }
+        q.push_back((self.seq, m));
     }
 }
 
@@ -102,6 +132,39 @@ impl Hooks for CsHooks<'_> {
     }
     fn dry_write(&mut self, addr: u64, data: &[u32]) {
         shaders::dry_write(addr, data);
+    }
+    // (Label writes and memory waits, for `promise`; only while preparing.)
+    fn dry_emit(&mut self, opcode: u32, body: &[u32], _addr: u64, _constant: bool) {
+        if !self.prepare {
+            return;
+        }
+        match opcode {
+            op::EVENT_WRITE_EOP if body.len() >= 5 => {
+                let addr = (body[1] as u64) | ((body[2] as u64 & 0xFFFF) << 32);
+                self.mark(Mark::Write { addr, sel: (body[2] >> 29) & 7, lo: body[3], hi: body[4] });
+            }
+            op::RELEASE_MEM if body.len() >= 6 => {
+                let addr = (body[2] as u64) | ((body[3] as u64) << 32);
+                self.mark(Mark::Write { addr, sel: (body[1] >> 29) & 7, lo: body[4], hi: body[5] });
+            }
+            op::EVENT_WRITE_EOS if body.len() >= 4 && (body[2] >> 29) & 7 == 2 => {
+                let addr = (body[1] as u64) | ((body[2] as u64 & 0xFFFF) << 32);
+                self.mark(Mark::Write { addr, sel: 1, lo: body[3], hi: 0 });
+            }
+            op::WRITE_DATA if body.len() >= 4 && matches!((body[0] >> 8) & 0xF, 1 | 2 | 5) => {
+                let one_addr = body[0] & (1 << 16) != 0;
+                let addr = (body[1] as u64) | ((body[2] as u64) << 32);
+                for (i, &v) in body[3..].iter().enumerate() {
+                    let a = if one_addr { addr } else { addr + i as u64 * 4 };
+                    self.mark(Mark::Write { addr: a, sel: 1, lo: v, hi: 0 });
+                }
+            }
+            op::WAIT_REG_MEM if body.len() >= 5 && body[0] & (1 << 4) != 0 => {
+                let addr = (body[1] as u64 & !3) | ((body[2] as u64 & 0xFFFF) << 32);
+                self.mark(Mark::Wait { addr, func: body[0] & 7, reference: body[3], mask: body[4] });
+            }
+            _ => {}
+        }
     }
     fn flush(&mut self, _cp: &CommandProcessor) {}
     fn commit(&mut self, _cp: &CommandProcessor, _actions: Vec<EopAction>) {}
@@ -123,7 +186,7 @@ pub fn run(ahead: &Ahead, vq: usize, base: u64, size: u32, rung_to: u32, rung: u
         let mut cp = CommandProcessor::new(&format!("acb-prep{vq}"));
         cp.dry = true;
         cp.queue = vq;
-        DryRun { cp, at: 0, done: 0 }
+        DryRun { cp, at: 0, done: 0, seq: 0 }
     });
     if done > d.done {
         let Some((regs, at, total)) = resync() else { return };
@@ -152,7 +215,7 @@ pub fn run(ahead: &Ahead, vq: usize, base: u64, size: u32, rung_to: u32, rung: u
     // CP's memory writes of this range for what later dispatches read.)
     super::REQUIRED_EPOCH.with(|r| r.set(super::CPU_EPOCH.load(Ordering::Acquire)));
     shaders::dry_clear();
-    let mut hooks = CsHooks { results: &ahead.results, prepare };
+    let mut hooks = CsHooks { results: &ahead.results, marks: &ahead.marks, prepare, seq: d.seq };
     let mut from = d.at;
     while from != rung_to {
         let end = if rung_to > from { rung_to } else { size };
@@ -166,6 +229,7 @@ pub fn run(ahead: &Ahead, vq: usize, base: u64, size: u32, rung_to: u32, rung: u
         }
         from = if end == size { 0 } else { end };
     }
+    d.seq = hooks.seq;
     d.at = rung_to;
     d.done += n;
     ahead.prepared.store(prepare, Ordering::Relaxed);
@@ -224,6 +288,13 @@ pub fn take(ahead: &Ahead, regs: &Regs, pos: u64, rung: impl FnOnce() -> u64) ->
         q.drain(..i);
         q.pop_front()?
     };
+    // (The marks the queue's CP has passed with it.)
+    {
+        let mut m = ahead.marks.lock();
+        while m.front().is_some_and(|(s, _)| *s < e.seq) {
+            m.pop_front();
+        }
+    }
     // (Code checked in a CPU epoch no older than the compute queues' now
     // holds: unchanged since - as the graphics CP's results, `prepahead`.)
     let code = match &e.prep {
@@ -236,4 +307,138 @@ pub fn take(ahead: &Ahead, regs: &Regs, pos: u64, rung: impl FnOnce() -> u64) ->
     }
     STATS[1].fetch_add(1, Ordering::Relaxed);
     Some(e.prep)
+}
+
+/// Whether `v` meets a memory wait's condition (`cp::wait_reg_mem`).
+pub fn holds(func: u32, reference: u32, mask: u32, v: u32) -> bool {
+    let v = v & mask;
+    match func {
+        1 => v < reference,
+        2 => v <= reference,
+        3 => v == reference,
+        4 => v != reference,
+        5 => v >= reference,
+        6 => v > reference,
+        _ => true,
+    }
+}
+
+/// What the compute queues' dry runs say a memory wait for a label takes
+/// (`tune spec_probe`): the queue whose queued write of the label meets the
+/// wait (its first such in stream order), the dispatches ahead of that write
+/// in its stream, and -- through the memory waits among them, not met yet
+/// (`met`) -- those of the queues whose writes they wait for, transitively.
+#[derive(Default, Debug)]
+pub struct Promise {
+    /// 0: complete; 1 no queued write meets the wait; 2 a wait ahead of it
+    /// has no producer either; 3 a dispatch ahead was not prepared.
+    pub why: u8,
+    /// Queues (bit per virtual queue) whose work it takes.
+    pub queues: u64,
+    pub dispatches: u32,
+    /// Buffer ranges written and read ([lo, hi)), image bases written and
+    /// read (storage images: written).
+    pub writes: Vec<(u64, u64)>,
+    pub reads: Vec<(u64, u64)>,
+    pub images_written: Vec<u64>,
+    pub images_read: Vec<u64>,
+}
+
+pub fn promise(queues: &[(usize, &Ahead)], wait: (u64, u32, u32, u32), met: &dyn Fn(u64, u32, u32, u32) -> bool) -> Promise {
+    let mut p = Promise::default();
+    // (Per queue: its stream taken up to this place.)
+    let mut upto: Vec<u64> = vec![0; queues.len()];
+    let mut todo = vec![wait];
+    let mut seen: Vec<(u64, u32, u32, u32)> = Vec::new();
+    while let Some(w) = todo.pop() {
+        if seen.contains(&w) {
+            continue;
+        }
+        seen.push(w);
+        let (addr, func, reference, mask) = w;
+        let found = queues.iter().enumerate().find_map(|(k, (_, a))| {
+            let marks = a.marks.lock();
+            marks
+                .iter()
+                .find_map(|&(seq, m)| match m {
+                    Mark::Write { addr: wa, sel, lo, hi } => {
+                        let v = if wa == addr && matches!(sel, 1 | 2) {
+                            Some(lo)
+                        } else if sel == 2 && wa + 4 == addr {
+                            Some(hi)
+                        } else {
+                            None
+                        };
+                        v.filter(|&v| holds(func, reference, mask, v)).map(|_| seq)
+                    }
+                    Mark::Wait { .. } => None,
+                })
+                .map(|seq| (k, seq))
+        });
+        let Some((k, s)) = found else {
+            if p.why == 0 {
+                p.why = if seen.len() == 1 { 1 } else { 2 };
+            }
+            continue;
+        };
+        if s <= upto[k] {
+            continue;
+        }
+        let a = queues[k].1;
+        p.queues |= 1 << (queues[k].0 & 63);
+        for e in a.results.lock().iter().filter(|e| e.seq > upto[k] && e.seq < s) {
+            p.dispatches += 1;
+            match &e.prep {
+                Ok(pr) => summarize(pr, &mut p),
+                Err(_) => {
+                    if p.why == 0 {
+                        p.why = 3;
+                    }
+                }
+            }
+        }
+        for &(seq, m) in a.marks.lock().iter() {
+            if let Mark::Wait { addr: wa, func: f, reference: r, mask: mk } = m {
+                if seq > upto[k] && seq < s && !met(wa, f, r, mk) {
+                    todo.push((wa, f, r, mk));
+                }
+            }
+        }
+        upto[k] = s;
+    }
+    p
+}
+
+/// A prepared dispatch's buffers and images into `p`, written or read.
+fn summarize(pr: &Prepared, p: &mut Promise) {
+    let storage: smallvec::SmallVec<[usize; 8]> = pr
+        .translated
+        .out
+        .bindings
+        .iter()
+        .filter_map(|b| match b.kind {
+            BindingKind::StorageImage(i) => Some(i),
+            _ => None,
+        })
+        .collect();
+    for (i, r) in pr.resources.iter().enumerate() {
+        match r {
+            ResolvedRes::Buffer(v) => {
+                let range = (v.base, v.base.saturating_add(v.size().max(1)));
+                if pr.info.written_buffers.contains(&i) {
+                    p.writes.push(range);
+                } else {
+                    p.reads.push(range);
+                }
+            }
+            ResolvedRes::Image(t) => {
+                if storage.contains(&i) {
+                    p.images_written.push(t.base);
+                } else {
+                    p.images_read.push(t.base);
+                }
+            }
+            ResolvedRes::Sampler(_) => {}
+        }
+    }
 }
