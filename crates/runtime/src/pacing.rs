@@ -173,13 +173,17 @@ fn stall_kernel_sample(prev: Instant, stalled: bool) {
     }
 }
 
-/// Hitch threshold: `SOTC_HITCH_MS`, else 50 ms or 1.5 frame periods of a
-/// lower frame-rate cap (`SOTC_FPS`), whichever is longer.
+/// Hitch threshold: `SOTC_HITCH_MS`, else with SOTC_PERF 0 (every frame's
+/// line: `tools/pacing.py` summarizes frames from them, and one that sees
+/// only frames over 50 ms misses most of a 35 ms scene's -- Barba's arena at
+/// 2.0 GHz, run 20261030-104436), else 50 ms or 1.5 frame periods of a lower
+/// frame-rate cap (`SOTC_FPS`), whichever is longer.
 fn hitch_ms() -> f32 {
     static H: OnceLock<f32> = OnceLock::new();
     *H.get_or_init(|| {
         let cap = crate::title_patches::target_fps().filter(|&n| n > 0).unwrap_or(30);
-        std::env::var("SOTC_HITCH_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or((1500.0 / cap as f32).max(50.0))
+        let default = if perf_on() { 0.0 } else { (1500.0 / cap as f32).max(50.0) };
+        std::env::var("SOTC_HITCH_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(default)
     })
 }
 
