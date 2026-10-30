@@ -2700,9 +2700,11 @@ pub fn try_early_eop() {
         }
         st.0 = seq;
     }
+    super::timeline::performing(Some(c.inst));
     for a in &c.actions {
         a.perform();
     }
+    super::timeline::performing(None);
     labels_changed();
     EARLY_DONE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 }
@@ -2745,7 +2747,12 @@ fn completion_thread() {
             last_done = now;
             if c.exec != vk::QueryPool::null() {
                 let mut ts = [0u64; 2];
-                if unsafe { ctx().device.get_query_pool_results(c.exec, 0, &mut ts, vk::QueryResultFlags::TYPE_64) }.is_ok() {
+                let stamped = unsafe { ctx().device.get_query_pool_results(c.exec, 0, &mut ts, vk::QueryResultFlags::TYPE_64) }.is_ok();
+                if stamped {
+                    super::timeline::gpu(super::timeline::track_of(c.inst), c.seq, ts[0], ts[1]);
+                }
+                // (The figures below stay the graphics renderers' batches'.)
+                if stamped && c.inst != 1 {
                     let period = ctx().limits.timestamp_period as f64;
                     let ns = (ts[1].saturating_sub(ts[0]) as f64 * period) as u64;
                     GPU_EXEC_NS.fetch_add(ns, std::sync::atomic::Ordering::Relaxed);
@@ -2922,9 +2929,13 @@ fn completion_thread() {
             st.0 == c.seq
         };
         if !early {
+            let tl = if c.actions.is_empty() { None } else { super::timeline::mark() };
+            super::timeline::performing(Some(c.inst));
             for a in &c.actions {
                 a.perform();
             }
+            super::timeline::performing(None);
+            super::timeline::end("gpu-complete", tl, || format!("{} CP effect(s) of {} #{}", c.actions.len(), super::timeline::track_of(c.inst), c.seq));
         }
         labels_changed();
         // (`tune sub_trace`: when batches holding end-of-pipe actions
@@ -3926,6 +3937,10 @@ pub struct Renderer {
     /// render.rs lines that took the guards (SOTC_PERF: `LOCK_SITES`).
     mem_line: u32,
     img_line: u32,
+    /// The open batch's start on the timeline and the command count then
+    /// (`timeline`).
+    tl_open: Option<i64>,
+    tl_cmds: u64,
     /// The recording context in use (`BatchCtx`): the graphics queue's, or
     /// while a compute CP records, the compute queues' (`select_ctx`).
     cx: Box<BatchCtx>,
@@ -3990,6 +4005,11 @@ thread_local! {
     /// Draws and dispatches it emitted for the packet being executed (a
     /// stopped packet's emitted ones are not recorded again).
     static WORKER_EMITTED: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// This thread's renderer instance as a recording worker (0: none).
+pub fn worker_inst() -> usize {
+    WORKER_INST.with(|w| w.get())
 }
 
 /// The draws and dispatches this worker emitted since the last call (reset).
@@ -5591,6 +5611,10 @@ impl Renderer {
         if self.cx.recording {
             return;
         }
+        if self.tl_open.is_none() {
+            self.tl_open = super::timeline::mark();
+            self.tl_cmds = self.draws + self.dispatches;
+        }
         super::rec::set_mode(crate::tune::get(crate::tune::RECORDER) != 0);
         unsafe {
             REC.begin_command_buffer(self.cx.cmd, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)).ok();
@@ -5611,7 +5635,7 @@ impl Renderer {
             None => (u64::MAX, 0, 0, 0),
         };
         let exec = self.cx.slots[self.cx.cur].exec;
-        if exec != vk::QueryPool::null() && !self.cx.compute {
+        if exec != vk::QueryPool::null() && (!self.cx.compute || (self.inst == 1 && !self.cx_cs)) {
             unsafe {
                 REC.cmd_reset_query_pool(self.cx.cmd, exec, 0, 2);
                 REC.cmd_write_timestamp(self.cx.cmd, vk::PipelineStageFlags::TOP_OF_PIPE, exec, 0);
@@ -5931,6 +5955,8 @@ impl Renderer {
         img_t0: 0,
         mem_line: 0,
         img_line: 0,
+        tl_open: None,
+        tl_cmds: 0,
         cx: Box::new(cx),
         cx_park: Box::new(cx_park),
         cx_cs: false,
@@ -6278,7 +6304,7 @@ impl Renderer {
             self.occl_end_query();
             let slot = &self.cx.slots[self.cx.cur];
             unsafe {
-                if slot.exec != vk::QueryPool::null() && !self.cx.compute {
+                if slot.exec != vk::QueryPool::null() && (!self.cx.compute || (self.inst == 1 && !self.cx_cs)) {
                     REC.cmd_write_timestamp(slot.cmd, vk::PipelineStageFlags::BOTTOM_OF_PIPE, slot.exec, 1);
                 }
                 REC.end_command_buffer(slot.cmd).ok();
@@ -6524,7 +6550,6 @@ impl Renderer {
     /// performed after it and everything before it has completed. Returns the
     /// batch's sequence number.
     #[track_caller]
-    #[track_caller]
     pub fn submit_batch(&mut self, actions: Vec<super::cp::EopAction>) -> u64 {
         // (A recording worker before its turn: its chunk stops instead.)
         if worker_blocked() {
@@ -6589,6 +6614,7 @@ impl Renderer {
             *submit += 1;
             self.last_seq = *submit;
             let seq = self.last_seq;
+            self.tl_open = None;
             self.cx.eop_spans.extend(spans.iter().map(|&(a, n)| (a, n, seq)));
             LAST_SEQS[self.inst as usize].store(self.last_seq, std::sync::atomic::Ordering::Release);
             push_completion(Completion { seq: self.last_seq, inst: self.inst, fence: vk::Fence::null(), exec: vk::QueryPool::null(), ring_ptr: rings[0], ring_ptr_cs: rings[1], wb_cs, writebacks, wb_bits, dev_writes, mirror_writes, zc_writes, zc_reads, wb_mirror, actions, submitted: std::time::Instant::now(), profile: None, cpu_span: None, wb_span: None, dev_batches: [(vk::Buffer::null(), 0); 2] });
@@ -6648,6 +6674,11 @@ impl Renderer {
         };
         let seq = *submit + 1;
         let r = REC.submit(&cmds, &waits, fence, lazy, seq, g.batch_copies.max(cs.batch_copies));
+        if let Some(t0) = self.tl_open.take() {
+            let n = self.draws + self.dispatches - self.tl_cmds;
+            let chunk = if self.inst >= 2 { "chunk " } else { "" };
+            super::timeline::end(super::timeline::track_of(self.inst), Some(t0), || format!("{chunk}batch #{seq}, {n} commands"));
+        }
         if let Err(e) = r {
             crate::error!("render submit: {e}");
             if e.contains("lost") {

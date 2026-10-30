@@ -66,6 +66,9 @@ pub struct Ctx {
     pub device_fault: Option<ash::ext::device_fault::Device>,
     /// VK_NV_device_diagnostic_checkpoints (SOTC_GPU_DIAG=1).
     pub checkpoints: Option<ash::nv::device_diagnostic_checkpoints::Device>,
+    /// VK_EXT_calibrated_timestamps with the device's and the performance
+    /// counter's time domains (`calibrate`; the timeline's GPU spans).
+    pub calibrated: Option<ash::ext::calibrated_timestamps::Device>,
     /// sparseBinding + sparseResidencyBuffer on the queue's family: buffers
     /// whose memory is bound block by block (`bind_sparse`; SOTC_SPARSE=0 off).
     pub sparse: bool,
@@ -428,6 +431,15 @@ pub fn init() -> Result<(), String> {
             instance.get_physical_device_features2(pdev, &mut f2);
         }
         let device_fault = fault_supported.device_fault != 0;
+        // (Calibrated timestamps: the timeline puts batches' GPU timestamps
+        // on the performance counter's clock.)
+        let calibrated = has_ext(ash::ext::calibrated_timestamps::NAME)
+            && ash::ext::calibrated_timestamps::Instance::new(&entry, &instance)
+                .get_physical_device_calibrateable_time_domains(pdev)
+                .is_ok_and(|d| d.contains(&vk::TimeDomainEXT::DEVICE) && d.contains(&vk::TimeDomainEXT::QUERY_PERFORMANCE_COUNTER));
+        if calibrated {
+            dexts.push(ash::ext::calibrated_timestamps::NAME.as_ptr());
+        }
         let mut fault_features = vk::PhysicalDeviceFaultFeaturesEXT::default().device_fault(true);
         if device_fault {
             dexts.push(ash::ext::device_fault::NAME.as_ptr());
@@ -514,6 +526,7 @@ pub fn init() -> Result<(), String> {
             cond_render: cond_render.then(|| ash::ext::conditional_rendering::Device::new(&instance, &device)),
             device_fault: device_fault.then(|| ash::ext::device_fault::Device::new(&instance, &device)),
             checkpoints: checkpoints.then(|| ash::nv::device_diagnostic_checkpoints::Device::new(&instance, &device)),
+            calibrated: calibrated.then(|| ash::ext::calibrated_timestamps::Device::new(&instance, &device)),
             sparse,
             clip_cull,
             occl_precise,
@@ -608,6 +621,18 @@ pub fn commit_probe(bytes: u64) {
 }
 
 impl Ctx {
+    /// A GPU timestamp and the performance counter read together
+    /// (VK_EXT_calibrated_timestamps; `timeline`).
+    pub fn calibrate(&self) -> Option<(u64, i64)> {
+        let d = self.calibrated.as_ref()?;
+        let infos = [
+            vk::CalibratedTimestampInfoEXT::default().time_domain(vk::TimeDomainEXT::DEVICE),
+            vk::CalibratedTimestampInfoEXT::default().time_domain(vk::TimeDomainEXT::QUERY_PERFORMANCE_COUNTER),
+        ];
+        let (ts, _) = unsafe { d.get_calibrated_timestamps(&infos) }.ok()?;
+        Some((ts[0], ts[1] as i64))
+    }
+
     /// Device-local memory: (this process's usage, its budget) in bytes from
     /// VK_EXT_memory_budget (None without it). The budget accounts for what
     /// other processes use; beyond it the OS pages video memory.

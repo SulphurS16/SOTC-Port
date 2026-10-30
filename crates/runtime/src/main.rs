@@ -641,20 +641,27 @@ fn poll_control(path: &Path, offset: &mut u64) {
                 // work replayed (gpu/replay.rs), the tunable alternating.
                 let n = parts.next().and_then(|v| v.parse::<u32>().ok()).unwrap_or(20).min(1000);
                 let mut rest: Vec<&str> = parts.by_ref().collect();
-                // (`cmp` last: each iteration's displayed image compared with
-                // the two before it.)
-                let cmp = rest.last() == Some(&"cmp");
-                if cmp {
-                    rest.pop();
-                }
+                // (`cmp`: each iteration's displayed image compared with the
+                // two before it; `tl`: a timeline of the iterations,
+                // gpu/timeline.rs.)
+                let cmp = rest.contains(&"cmp");
+                let tl = rest.contains(&"tl");
+                rest.retain(|w| *w != "cmp" && *w != "tl");
                 match rest.as_slice() {
-                    [] => gpu::replay::start(n, None, cmp),
+                    [] => gpu::replay::start(n, None, cmp, tl),
                     [name, a, b] => match (a.parse::<i64>(), b.parse::<i64>()) {
-                        (Ok(a), Ok(b)) => gpu::replay::start(n, Some((name.to_string(), a, b)), cmp),
-                        _ => Err("replay <iterations> [<tunable> <a> <b>] [cmp]".into()),
+                        (Ok(a), Ok(b)) => gpu::replay::start(n, Some((name.to_string(), a, b)), cmp, tl),
+                        _ => Err("replay <iterations> [<tunable> <a> <b>] [cmp] [tl]".into()),
                     },
-                    _ => Err("replay <iterations> [<tunable> <a> <b>] [cmp]".into()),
+                    _ => Err("replay <iterations> [<tunable> <a> <b>] [cmp] [tl]".into()),
                 }
+            }
+            "timeline" => {
+                // timeline <flips>: the command processors', recorder's and
+                // GPU's spans over the next flips (gpu/timeline.rs;
+                // tools/timeline.py, tools/critpath.py).
+                let n = parts.next().and_then(|v| v.parse::<u32>().ok()).unwrap_or(4).clamp(2, 600);
+                gpu::timeline::start(n)
             }
             "display" => {
                 // display windowed|borderless|fullscreen|toggle: as Alt+Enter / settings.

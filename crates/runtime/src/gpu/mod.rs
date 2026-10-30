@@ -9,6 +9,7 @@ pub mod lod_stats;
 pub mod lazywb;
 pub mod manifest;
 pub mod par;
+pub mod timeline;
 pub mod pcompile;
 pub mod pm4;
 pub mod prepahead;
@@ -211,6 +212,10 @@ pub fn run_compute_inline(stop: &mut dyn FnMut() -> bool) -> bool {
     GFX_SERVICE_TSC.store(unsafe { core::arch::x86_64::_rdtsc() }, Ordering::Relaxed);
     let mut any = false;
     let mut again = false;
+    // (`timeline`: the compute queues' packets this thread executes, a span
+    // when it executed any.)
+    let tl = timeline::mark();
+    let mut ran: u64 = 0;
     // (Lowest queue first: queue 13 hands the graphics CP its work back.)
     for vq in 0..CQ_MAX.load(Ordering::Acquire) {
         let p = CQ_PTRS[vq].load(Ordering::Acquire);
@@ -224,6 +229,7 @@ pub fn run_compute_inline(stop: &mut dyn FnMut() -> bool) -> bool {
         let p = advance(cq, vq, &mut ex, stop, 16);
         again |= matches!(p, Progress::Paused);
         any |= ex.cp.stats.packets != before || matches!(p, Progress::Done);
+        ran += ex.cp.stats.packets - before;
         if any && stop() {
             // (The queues after it: at the next look.)
             again = true;
@@ -232,6 +238,9 @@ pub fn run_compute_inline(stop: &mut dyn FnMut() -> bool) -> bool {
     }
     // (Work left: looked at again at the graphics CP's next packet.)
     SERVICE_AGAIN.set(again);
+    if ran > 0 {
+        timeline::end(timeline::cp_track(0), tl, || format!("inline: compute queues, {ran} packets"));
+    }
     if any && render::perf_on() {
         INLINE_RUNS.fetch_add(1, Ordering::Relaxed);
     }
@@ -898,9 +907,11 @@ fn gfx_thread() {
             }
             if g.is_empty() {
                 GFX_STARVED.store(true, Ordering::Relaxed);
+                let tl = timeline::mark();
                 while g.is_empty() {
                     q.cv.wait(&mut g);
                 }
+                timeline::end("gpu-gfx", tl, || "idle: no title submission".into());
                 GFX_STARVED.store(false, Ordering::Relaxed);
             }
             g.pop_front().unwrap()
@@ -1038,6 +1049,9 @@ fn gfx_thread() {
         }
         if let Some(f) = s.flip {
             let ended = FRAMES.fetch_add(1, Ordering::Relaxed);
+            if !replay::replaying() {
+                timeline::flipped(ended + 1);
+            }
             if render::TRACE_REQUEST.load(Ordering::Relaxed) == ended {
                 render::traced_rehash();
                 crate::info!("FRAME end of traced frame {ended}");
@@ -1620,7 +1634,16 @@ fn compute_thread(cq: &'static ComputeQueue, name: String, vq: usize) {
         // graphics CP is back - each dispatch it records takes the renderer
         // lock.)
         let every = crate::tune::get(crate::tune::CS_STOP_EVERY).clamp(1, 1 << 16) as u32;
-        let p = advance(cq, vq, &mut cq.exec.lock(), &mut gfx_services_compute, every);
+        // (`timeline`: this thread's run of the queue, when it ran packets.)
+        let tl = timeline::mark();
+        let mut ex = cq.exec.lock();
+        let before = ex.cp.stats.packets;
+        let p = advance(cq, vq, &mut ex, &mut gfx_services_compute, every);
+        let ran = ex.cp.stats.packets - before;
+        drop(ex);
+        if ran > 0 {
+            timeline::end("gpu-acb", tl, || format!("queue run: vq {vq}, {ran} packets"));
+        }
         match p {
             Progress::Done | Progress::Paused => {}
             // (A memory wait: retried once labels change or after 100 us -

@@ -199,9 +199,11 @@ fn worker(k: usize, name: &str) {
             let mut g = SLOTS.lock();
             g[k].done = Some(Done { stopped, state, commands: n });
             CV.notify_all();
+            let tl = super::timeline::mark();
             while !g[k].turn {
                 CV.wait(&mut g);
             }
+            super::timeline::end(super::timeline::track_of(2 + k as u8), tl, || "wait: chunk turn".into());
         }
         super::render::worker_turn(true);
         super::render::submit_open(0);

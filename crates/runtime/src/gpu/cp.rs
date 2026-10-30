@@ -211,6 +211,7 @@ impl EopAction {
                         std::ptr::write_volatile(self.addr as *mut u64, val);
                     }
                 }
+                super::timeline::label_written(self.addr, None);
             } else {
                 crate::error!("EOP write to invalid address {:#x}", self.addr);
             }
@@ -539,6 +540,9 @@ pub struct CommandProcessor {
     /// draw): a recording worker stopped in it after emitting the draws
     /// before (`gpu::par`).
     pub multi_skip: (u64, u32),
+    /// A resumable queue's memory wait not met (`timeline`): its packet,
+    /// when it first was not, the label.
+    tl_blocked: Option<(u64, i64, u64)>,
     /// Draw-engine packets executed since it was last cleared (the
     /// submission's progress, `prepahead::progress`).
     pub de_packets: u64,
@@ -984,8 +988,10 @@ impl CommandProcessor {
                     return;
                 }
             }
+            let tl = super::timeline::mark();
             let done = super::par::wait_recorded(i - 1);
             super::par::submit_turn(i - 1);
+            super::timeline::end("gpu-gfx", tl, || format!("wait: parallel chunk {i}"));
             // (What this CP records after chunk i -- the rest of a stopped
             // chunk, then up to the next -- is newer than chunk i's writes
             // and older than chunk i+1's.)
@@ -1327,6 +1333,7 @@ impl CommandProcessor {
             cur_packet: (0, false),
             multi_k: 0,
             multi_skip: (0, 0),
+            tl_blocked: None,
             de_packets: 0,
             index_base: 0,
             index_type: 0,
@@ -1591,7 +1598,15 @@ impl CommandProcessor {
         // stream left on it; met, it is complete.)
         if self.nonblocking && !self.dry && opcode == op::WAIT_REG_MEM {
             if !self.wait_reg_mem(body, hooks, true) {
+                // (`timeline`: blocked from the first try to the one met.)
+                if super::timeline::on() && self.tl_blocked.is_none_or(|b| b.0 != cur) {
+                    self.tl_blocked = Some((cur, super::timeline::now(), (body[1] as u64 & !3) | ((body[2] as u64 & 0xFFFF) << 32)));
+                }
                 return Step::Blocked;
+            }
+            if let Some((at, t0, addr)) = self.tl_blocked.take().filter(|b| b.0 == cur) {
+                super::timeline::end(super::timeline::cp_track(self.queue), Some(t0), || format!("wait: label {addr:#x} (written by {})", super::timeline::label_writer(addr)));
+                let _ = at;
             }
             s.set_cur(next);
             self.note_impure(opcode, body);
@@ -1757,6 +1772,7 @@ impl CommandProcessor {
                                 // `wait_reg_mem`.)
                                 if data.len() <= 2 && !self.dry {
                                     super::render::note_own_label(a, v);
+                                    super::timeline::label_written(a, Some(super::timeline::cp_track(self.queue)));
                                 }
                                 unsafe { std::ptr::write_volatile(a as *mut u32, v) };
                             }
@@ -2659,6 +2675,18 @@ impl CommandProcessor {
             super::set_qphase(self.queue, super::phase::WAIT_REG_MEM, addr);
         }
         let start = Instant::now();
+        // (`timeline`: the wait as a span, with the track whose batch wrote
+        // the label -- or met by a write submitted or queued, not done.)
+        struct TlWait(Option<i64>, &'static str, u64, std::cell::Cell<&'static str>);
+        impl Drop for TlWait {
+            fn drop(&mut self) {
+                if self.0.is_some() {
+                    let (addr, how) = (self.2, self.3.get());
+                    super::timeline::end(self.1, self.0, || if how.is_empty() { format!("wait: label {addr:#x} (written by {})", super::timeline::label_writer(addr)) } else { format!("wait: label {addr:#x} ({how})") });
+                }
+            }
+        }
+        let tl_wait = TlWait(if self.dry { None } else { super::timeline::mark() }, super::timeline::cp_track(self.queue), addr, std::cell::Cell::new(""));
         let mut warned = false;
         let mut spins = 0u32;
         static VIRTUAL_POLL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -2728,11 +2756,13 @@ impl CommandProcessor {
                 if virtual_waits && super::render::pending_label_value(addr).is_some_and(|v| test(v)) {
                     self.stats.virtual_waits += 1;
                     self.label_log(format_args!("wait {addr:#x} func {func} ref {reference:#x}: virtual after {} us", start.elapsed().as_micros()));
+                    tl_wait.3.set("met by a submitted write");
                     return true;
                 }
                 if virtual_waits && cross_waits_for(self.queue) && queued_label_value(addr, self.queue).is_some_and(|v| test(v)) {
                     self.stats.cross_waits += 1;
                     self.label_log(format_args!("wait {addr:#x} func {func} ref {reference:#x}: in batch after {} us (another queue's queued write)", start.elapsed().as_micros()));
+                    tl_wait.3.set("met by a queued write");
                     hooks.order_barrier(self);
                     return true;
                 }

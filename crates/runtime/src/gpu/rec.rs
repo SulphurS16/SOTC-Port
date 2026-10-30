@@ -434,8 +434,11 @@ unsafe fn perform(d: &ash::Device, op: Op, data: &[PushEntry], unsignaled: &mut 
                     waits.retain(|w| w.0 != s);
                 }
                 // (The batch reads the ring bytes its queued copies fill.)
+                let tl = super::timeline::mark();
                 super::copier::wait(copies);
-                if let Err(e) = ctx().submit_cmds(&cmds, &waits, &[], fence) {
+                let r = ctx().submit_cmds(&cmds, &waits, &[], fence);
+                super::timeline::end("vk submit", tl, || format!("#{seq}"));
+                if let Err(e) = r {
                     crate::error!("render submit: {e}");
                     if e.contains("lost") {
                         super::vk::report_device_lost();

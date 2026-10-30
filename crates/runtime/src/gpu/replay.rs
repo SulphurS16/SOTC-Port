@@ -393,7 +393,7 @@ impl Run {
 }
 
 /// Arms a replay of `iterations` iterations (see the module documentation).
-pub fn start(iterations: u32, ab: Option<(String, i64, i64)>, cmp: bool) -> Result<(), String> {
+pub fn start(iterations: u32, ab: Option<(String, i64, i64)>, cmp: bool, tl: bool) -> Result<(), String> {
     if let Some((name, _, _)) = &ab {
         if crate::tune::value(name).is_none() {
             return Err(format!("unknown tunable '{name}'"));
@@ -415,7 +415,7 @@ pub fn start(iterations: u32, ab: Option<(String, i64, i64)>, cmp: bool) -> Resu
         Box::new(move || {
             crate::log::set_thread_name("gpu-replay");
             super::cp::PAR_RUN_LOGGED.store(0, Ordering::Relaxed);
-            drive(iterations.max(1), ab, cmp);
+            drive(iterations.max(1), ab, cmp, tl);
             RECORDING.store(false, Ordering::SeqCst);
             REPLAYING.store(false, Ordering::SeqCst);
             set_phase(Phase::Off);
@@ -493,7 +493,7 @@ fn image_diff(a: &[u8], b: &[u8]) -> (u64, u8) {
     (n, m)
 }
 
-fn drive(iterations: u32, ab: Option<(String, i64, i64)>, cmp: bool) {
+fn drive(iterations: u32, ab: Option<(String, i64, i64)>, cmp: bool, tl: bool) {
     crate::info!("replay: armed for {iterations} iteration(s){}", ab.as_ref().map(|(n, a, b)| format!(", {n} alternating {a} / {b}")).unwrap_or_default());
     let Some(ranges) = record() else { return };
     let (frame, flip) = {
@@ -541,6 +541,13 @@ fn drive(iterations: u32, ab: Option<(String, i64, i64)>, cmp: bool) {
     let _ = super::cp::census_report();
     let _ = super::render::lock_sites_report();
     REPLAYING.store(true, Ordering::SeqCst);
+    // (`tl`: a timeline of the iterations, each a frame between flips at
+    // their starts and the last one's end.)
+    if tl {
+        if let Err(e) = super::timeline::start(iterations + 1) {
+            crate::warn!("replay: no timeline: {e}");
+        }
+    }
     for i in 0..iterations {
         let value = ab.as_ref().map(|(name, a, b)| {
             let v = if i % 2 == 0 { *a } else { *b };
@@ -552,6 +559,7 @@ fn drive(iterations: u32, ab: Option<(String, i64, i64)>, cmp: bool) {
         write_back(&rings);
         write_back(&before);
         states(0, false);
+        super::timeline::flipped(i as u64);
         let s0 = sample();
         for s in &frame {
             super::submit_replayed(&s.dcb, &s.ccb);
@@ -653,6 +661,7 @@ fn drive(iterations: u32, ab: Option<(String, i64, i64)>, cmp: bool) {
             }
         }
     }
+    super::timeline::finish(runs.len() as u64);
     REPLAYING.store(false, Ordering::SeqCst);
     crate::info!("replay: {} ({} iterations)", super::cp::census_report(), runs.len());
     if super::render::perf_on() {
