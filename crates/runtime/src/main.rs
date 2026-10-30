@@ -12,6 +12,7 @@ mod log;
 mod audio;
 mod compile_bench;
 mod selftest;
+mod importtest;
 mod config;
 mod debug_mem;
 mod devcon;
@@ -144,6 +145,10 @@ fn parse_args() -> Config {
             "--gpu-selftest" => {
                 let rest: Vec<String> = args.by_ref().collect();
                 std::process::exit(selftest::run_all(&rest));
+            }
+            "--import-selftest" => {
+                let rest: Vec<String> = args.by_ref().collect();
+                std::process::exit(importtest::run(&rest));
             }
             "--decode-at9" => {
                 let i = args.next().expect("--decode-at9 <in.at9> <out.wav>");
