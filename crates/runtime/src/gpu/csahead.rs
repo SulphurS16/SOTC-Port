@@ -71,6 +71,19 @@ pub struct Ahead {
     covered: AtomicU64,
 }
 
+impl Ahead {
+    /// Forgets the dry run and its results (a replayed frame restored the
+    /// queue's command processor: the next run starts again from its
+    /// registers and position).
+    pub fn reset(&self) {
+        *self.dry.lock() = None;
+        self.results.lock().clear();
+        self.marks.lock().clear();
+        self.prepared.store(false, Ordering::Relaxed);
+        self.covered.store(0, Ordering::Relaxed);
+    }
+}
+
 /// Dispatches prepared, taken, without a result, with one that did not
 /// validate; dry runs that started again from the queue CP's registers or
 /// skipped ahead (lagging by half a ring), and the dry-run time (ns)

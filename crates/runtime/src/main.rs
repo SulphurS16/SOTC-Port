@@ -636,6 +636,20 @@ fn poll_control(path: &Path, offset: &mut u64) {
                 thread::cpu_report();
                 Ok(())
             }
+            "replay" => {
+                // replay <iterations> [<tunable> <a> <b>]: one frame's GPU
+                // work replayed (gpu/replay.rs), the tunable alternating.
+                let n = parts.next().and_then(|v| v.parse::<u32>().ok()).unwrap_or(20).min(1000);
+                let rest: Vec<&str> = parts.by_ref().collect();
+                match rest.as_slice() {
+                    [] => gpu::replay::start(n, None),
+                    [name, a, b] => match (a.parse::<i64>(), b.parse::<i64>()) {
+                        (Ok(a), Ok(b)) => gpu::replay::start(n, Some((name.to_string(), a, b))),
+                        _ => Err("replay <iterations> [<tunable> <a> <b>]".into()),
+                    },
+                    _ => Err("replay <iterations> [<tunable> <a> <b>]".into()),
+                }
+            }
             "display" => {
                 // display windowed|borderless|fullscreen|toggle: as Alt+Enter / settings.
                 let m = match parts.next().unwrap_or("") {
@@ -841,7 +855,15 @@ fn write_pgo_profile() {
 #[cfg(not(sotc_pgo_gen))]
 fn write_pgo_profile() {}
 
+/// The process is shutting down (`shutdown`): waits that would hold it give up.
+static SHUTTING_DOWN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn shutting_down() -> bool {
+    SHUTTING_DOWN.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 pub fn shutdown(code: i32) -> ! {
+    SHUTTING_DOWN.store(true, std::sync::atomic::Ordering::Relaxed);
     // A save being written finishes first.
     hle::libs::savedata::wait_writes(Duration::from_secs(3));
     gpu::vk::window::restore_display();

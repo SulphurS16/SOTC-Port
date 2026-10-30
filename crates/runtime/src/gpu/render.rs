@@ -2366,6 +2366,24 @@ pub fn submitted_seq() -> u64 {
     *SUBMIT_SEQ.lock()
 }
 
+/// The newest batch completed with its end-of-pipe actions performed.
+pub fn completed_seq() -> u64 {
+    *DONE.lock()
+}
+
+/// Draws and dispatches recorded so far by every renderer instance
+/// (`replay`).
+pub fn command_counts() -> (u64, u64) {
+    let mut n = (0, 0);
+    for r in [&RENDERER, &RENDERER_CS] {
+        if let Some(r) = r.lock().as_ref() {
+            n.0 += r.draws;
+            n.1 += r.dispatches;
+        }
+    }
+    n
+}
+
 fn push_completion(mut c: Completion) {
     if perf_on() {
         INST_BATCHES[c.inst as usize & 1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);

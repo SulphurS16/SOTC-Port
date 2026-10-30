@@ -121,6 +121,38 @@ pub fn dump_threads(why: &str) {
 /// kernel's view of them in stall reports (`kernel_view`).
 static HOST_TIDS: Mutex<Vec<(String, u32)>> = Mutex::new(Vec::new());
 
+/// CPU time (cycles the thread ran, `QueryThreadCycleTime`: time-stamp
+/// counter ticks, exact where `GetThreadTimes` counts whole 15.6 ms
+/// scheduler ticks) of the host threads whose names (`log::set_thread_name`)
+/// start with each prefix, summed per prefix.
+pub fn host_cpu_by_prefix(prefixes: &[&str]) -> Vec<u64> {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{OpenThread, THREAD_QUERY_LIMITED_INFORMATION};
+    use windows_sys::Win32::System::WindowsProgramming::QueryThreadCycleTime;
+    let mut out = vec![0u64; prefixes.len()];
+    let names = HOST_TIDS.lock().clone();
+    for (name, tid) in names {
+        let hits: Vec<usize> = prefixes.iter().enumerate().filter(|(_, p)| name.starts_with(*p)).map(|(k, _)| k).collect();
+        if hits.is_empty() {
+            continue;
+        }
+        unsafe {
+            let h = OpenThread(THREAD_QUERY_LIMITED_INFORMATION, 0, tid);
+            if h.is_null() {
+                continue;
+            }
+            let mut cycles = 0u64;
+            if QueryThreadCycleTime(h, &mut cycles) != 0 {
+                for i in hits {
+                    out[i] += cycles;
+                }
+            }
+            CloseHandle(h);
+        }
+    }
+    out
+}
+
 pub fn note_host_thread(name: &str) {
     let tid = unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() };
     let mut v = HOST_TIDS.lock();

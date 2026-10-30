@@ -236,7 +236,7 @@ fn submit(count: u32, dcb: *const u64, dcb_sizes: *const u32, ccb: *const u64, c
             return 0x80D1_1000u32 as i32;
         }
     }
-    let mut s = Submission { dcb: Vec::new(), ccb: Vec::new(), flip, captured: Default::default(), submitted: std::time::Instant::now(), prep: None, clock: 0 };
+    let mut s = Submission { dcb: Vec::new(), ccb: Vec::new(), flip, captured: Default::default(), submitted: std::time::Instant::now(), prep: None, clock: 0, ctl: None };
     if INIT_PENDING.swap(false, std::sync::atomic::Ordering::Relaxed) {
         s.dcb.push(hw_init_buffer());
         s.ccb.push((0, 0));

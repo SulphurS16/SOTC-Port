@@ -13,6 +13,7 @@ pub mod pm4;
 pub mod prepahead;
 pub mod rec;
 pub mod render;
+pub mod replay;
 pub mod resources;
 pub mod suballoc;
 pub mod shaders;
@@ -51,6 +52,8 @@ pub struct Submission {
     pub prep: Option<(u64, Option<std::sync::Arc<prepahead::Decoded>>)>,
     /// The submission clock's tick at submission (`SUBMIT_CLOCK`).
     pub clock: u64,
+    /// No title work: a frame replay's request to the graphics CP (`replay`).
+    pub ctl: Option<replay::CpCtl>,
 }
 
 fn pm4_check() -> bool {
@@ -785,6 +788,8 @@ pub static SUBMIT_NS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 pub static SUBMIT_DWORDS: AtomicU64 = AtomicU64::new(0);
 
 pub fn submit(mut s: Submission) {
+    // (A frame replay may hold the title here: `replay`.)
+    replay::hold();
     let t0 = std::time::Instant::now();
     if pm4_capture() || pm4_check() {
         let t0 = std::time::Instant::now();
@@ -812,6 +817,7 @@ pub fn submit(mut s: Submission) {
         let exec = if pm4_capture() { s.captured.clone() } else { std::sync::Arc::new(cp::Captured::new()) };
         s.prep = Some(prepahead::submit(&s.dcb, &s.ccb, exec, decode, crate::tune::get(crate::tune::PREP_EARLY) != 0));
     }
+    replay::note_submitted(&s.dcb, &s.ccb, s.flip.is_some());
     g.push_back(s);
     q.cv.notify_one();
     let _wait = WaitNs(&SUBMIT_NS[3], std::time::Instant::now());
@@ -898,6 +904,26 @@ fn gfx_thread() {
             }
             g.pop_front().unwrap()
         };
+        // (A frame replay's request: no title work.)
+        if let Some(c) = s.ctl.take() {
+            match c {
+                replay::CpCtl::Finish => {
+                    cp.commit(&mut hooks);
+                    if let Some(r) = render::RENDERER.lock().as_mut() {
+                        r.submit_batch(Vec::new());
+                    }
+                }
+                replay::CpCtl::Save(i) => replay::SAVED_GFX.lock()[i] = Some(Box::new(cp.snapshot())),
+                replay::CpCtl::Restore(i) => {
+                    if let Some(snap) = replay::SAVED_GFX.lock()[i].as_ref() {
+                        cp.restore(snap);
+                    }
+                    hooks.follow = None;
+                }
+            }
+            q.done.notify_all();
+            continue;
+        }
         let t_got = std::time::Instant::now();
         // (SOTC_PERF: what the graphics CP waited for since the last frame.)
         if let Some(t0) = frame_end.take() {
@@ -1373,6 +1399,8 @@ pub fn map_compute_queue(pipe: u32, queue: u32, base: u64, size_dw: u32, read_pt
 }
 
 pub fn ding_dong(vq: u32, next_dw: u32) {
+    // (A frame replay may hold the title here: `replay`.)
+    replay::hold();
     if std::env::var_os("SOTC_COMPUTE_LOG").is_some() {
         crate::info!("DingDong vq {vq} -> {next_dw:#x}");
     }
@@ -1396,6 +1424,139 @@ pub fn ding_dong(vq: u32, next_dw: u32) {
             }
         }
         None => crate::error!("sceGnmDingDong on unmapped vqueue {vq}"),
+    }
+}
+
+/// A frame replay's request to the graphics CP (`replay`), queued behind
+/// its work.
+pub fn gfx_ctl(c: replay::CpCtl) {
+    let q = gfx_queue();
+    let mut g = q.pending.lock();
+    g.push_back(Submission { dcb: Vec::new(), ccb: Vec::new(), flip: None, captured: Default::default(), submitted: std::time::Instant::now(), prep: None, clock: 0, ctl: Some(c) });
+    q.cv.notify_one();
+}
+
+/// The graphics CP has nothing queued and waits for the title.
+pub fn gfx_idle() -> bool {
+    let q = gfx_queue();
+    let g = q.pending.lock();
+    g.is_empty() && GFX_STARVED.load(Ordering::Acquire)
+}
+
+/// A replayed frame's graphics submission (`replay`): queued as the
+/// title's are, without a flip, the hold or back-pressure.
+pub fn submit_replayed(dcb: &[(u64, u32)], ccb: &[(u64, u32)]) {
+    let mut s = Submission { dcb: dcb.to_vec(), ccb: ccb.to_vec(), flip: None, captured: Default::default(), submitted: std::time::Instant::now(), prep: None, clock: clock_tick(0), ctl: None };
+    if pm4_capture() || pm4_check() {
+        let roots: Vec<(u64, u32)> = s.dcb.iter().chain(s.ccb.iter()).copied().filter(|&(a, n)| a != 0 && n != 0).collect();
+        s.captured = std::sync::Arc::new(cp::capture(&roots));
+    }
+    let q = gfx_queue();
+    SUBMITS.fetch_add(1, Ordering::Relaxed);
+    let mut g = q.pending.lock();
+    let decode = crate::tune::get(crate::tune::DECODED_CP) != 0;
+    if decode || crate::tune::get(crate::tune::PREP_AHEAD) != 0 || prepahead::started() {
+        let exec = if pm4_capture() { s.captured.clone() } else { std::sync::Arc::new(cp::Captured::new()) };
+        s.prep = Some(prepahead::submit(&s.dcb, &s.ccb, exec, decode, crate::tune::get(crate::tune::PREP_EARLY) != 0));
+    }
+    g.push_back(s);
+    q.cv.notify_one();
+}
+
+/// Each mapped compute queue's ring position (`replay`): the dword its
+/// command processor has executed up to.
+pub fn compute_positions() -> Vec<(usize, u32)> {
+    let c = COMPUTE.lock();
+    c.iter().enumerate().filter_map(|(vq, q)| q.map(|q| (vq, q.ring.lock().read_dw))).collect()
+}
+
+/// The compute queues' command processor states saved for a replayed
+/// frame, per slot and queue.
+static SAVED_CS: Mutex<[Vec<Option<Box<cp::CpSnap>>>; 2]> = Mutex::new([Vec::new(), Vec::new()]);
+
+/// Saves or restores (`save`) every mapped compute queue's command
+/// processor state in slot `i` (`replay`; the queues idle). A restore also
+/// starts its preparation ahead over (`csahead`).
+pub fn compute_states(i: usize, save: bool) {
+    let c: Vec<Option<&'static ComputeQueue>> = COMPUTE.lock().clone();
+    let mut saved = SAVED_CS.lock();
+    if save {
+        saved[i] = (0..c.len()).map(|_| None).collect();
+    }
+    for (vq, q) in c.iter().enumerate() {
+        let Some(q) = q else { continue };
+        let mut ex = q.exec.lock();
+        if save {
+            saved[i][vq] = Some(Box::new(ex.cp.snapshot()));
+        } else if let Some(snap) = saved[i].get(vq).and_then(|x| x.as_ref()) {
+            ex.cp.restore(snap);
+            ex.hooks.follow = None;
+            q.ahead.reset();
+        }
+    }
+}
+
+fn compute_queue(vq: usize) -> Option<&'static ComputeQueue> {
+    COMPUTE.lock().get(vq).copied().flatten()
+}
+
+/// Compute ring `vq`'s range [f, t) (dwords, wrapping) as guest (address,
+/// bytes) pieces.
+pub fn ring_pieces(vq: usize, f: u32, t: u32) -> Vec<(u64, u64)> {
+    let Some(q) = compute_queue(vq) else { return Vec::new() };
+    let (base, size) = {
+        let r = q.ring.lock();
+        (r.base, r.size_dw)
+    };
+    if f == t {
+        Vec::new()
+    } else if f < t {
+        vec![(base + f as u64 * 4, (t - f) as u64 * 4)]
+    } else {
+        let mut v = vec![(base + f as u64 * 4, (size - f) as u64 * 4)];
+        if t > 0 {
+            v.push((base, t as u64 * 4));
+        }
+        v
+    }
+}
+
+/// Dwords in compute ring `vq`'s range [f, t).
+pub fn ring_span(vq: usize, f: u32, t: u32) -> u32 {
+    compute_queue(vq).map_or(0, |q| t.wrapping_sub(f) & (q.ring.lock().size_dw - 1))
+}
+
+/// Rings compute ring `vq`'s range [f, t) again (`replay`): its position
+/// back to `f`, then a doorbell to `t`.
+pub fn ring_again(vq: usize, f: u32, t: u32) {
+    let Some(q) = compute_queue(vq) else { return };
+    {
+        let mut r = q.ring.lock();
+        r.read_dw = f;
+        r.pending_to = Some(t);
+        r.pending_clock = clock_tick(1);
+        r.rung += (t.wrapping_sub(f) & (r.size_dw - 1)) as u64;
+        r.rung_to = t;
+        if r.read_ptr_addr != 0 {
+            unsafe { std::ptr::write_volatile(r.read_ptr_addr as *mut u32, f) };
+        }
+    }
+    DOORBELLS.fetch_add(1, Ordering::Relaxed);
+    q.cv.notify_one();
+    if crate::tune::get(crate::tune::CS_ON_GFX) == 3 {
+        render::labels_changed();
+    }
+}
+
+/// The compute rings' positions at a replayed frame's end again (`replay`).
+pub fn ring_positions_restore(ranges: &[(usize, u32, u32)]) {
+    for &(vq, _, t) in ranges {
+        let Some(q) = compute_queue(vq) else { continue };
+        let mut r = q.ring.lock();
+        r.read_dw = t;
+        if r.read_ptr_addr != 0 {
+            unsafe { std::ptr::write_volatile(r.read_ptr_addr as *mut u32, t) };
+        }
     }
 }
 

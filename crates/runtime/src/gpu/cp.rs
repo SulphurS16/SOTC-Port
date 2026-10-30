@@ -215,7 +215,8 @@ impl EopAction {
                 crate::error!("EOP write to invalid address {:#x}", self.addr);
             }
         }
-        if self.interrupt && self.gfx {
+        // (Not to the title while a frame is replayed: it is held.)
+        if self.interrupt && self.gfx && !super::replay::replaying() {
             super::graphics_eop_interrupt();
         }
         // (Title jobs may wait for this write: idle job workers look again.)
@@ -567,6 +568,18 @@ pub struct CommandProcessor {
     pub last_impure: u32,
 }
 
+/// A command processor's state saved for a replayed frame
+/// (`CommandProcessor::snapshot`).
+pub struct CpSnap {
+    regs: Regs,
+    ce_ram: Vec<u32>,
+    counts: (u64, u64, bool, bool),
+    index: (u64, u32, u32, u32),
+    num_instances: u32,
+    indirect_base: u64,
+    markers: Vec<String>,
+}
+
 /// Indirect draws a dry run prepared with implausible arguments (SOTC_PERF).
 pub static DRY_IMPLAUSIBLE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
@@ -886,6 +899,34 @@ impl CommandProcessor {
             impure: 0,
             last_impure: 0,
         }
+    }
+
+    /// The state a replayed frame starts from (`replay`): registers, constant
+    /// RAM, engine counters, draw state and the marker stack. Taken with no
+    /// end-of-pipe action queued (the queues idle).
+    pub fn snapshot(&self) -> CpSnap {
+        CpSnap {
+            regs: self.regs.clone(),
+            ce_ram: self.ce_ram.clone(),
+            counts: (self.ce_count, self.de_count, self.skip_de_wait, self.skip_ce_wait),
+            index: (self.index_base, self.index_type, self.index_size, self.draw_index_valid),
+            num_instances: self.num_instances,
+            indirect_base: self.indirect_base,
+            markers: self.markers.clone(),
+        }
+    }
+
+    pub fn restore(&mut self, s: &CpSnap) {
+        self.regs = s.regs.clone();
+        // (Every derived state keyed by the context generation renewed.)
+        self.regs.ctx_gen = self.regs.ctx_gen.wrapping_add(1 << 40);
+        self.ce_ram.copy_from_slice(&s.ce_ram);
+        (self.ce_count, self.de_count, self.skip_de_wait, self.skip_ce_wait) = s.counts;
+        (self.index_base, self.index_type, self.index_size, self.draw_index_valid) = s.index;
+        self.num_instances = s.num_instances;
+        self.indirect_base = s.indirect_base;
+        self.markers = s.markers.clone();
+        self.impure = self.impure.wrapping_add(1);
     }
 
     /// Runs a draw stream and an optional constant stream to completion,
@@ -1503,6 +1544,9 @@ impl CommandProcessor {
                     if guest_ok(addr, 8 * 16) {
                         if let Some(queries) = hooks.occlusion_dump(self, addr % 16 == 0) {
                             self.stats.eops += 1;
+                            if !self.dry {
+                                super::replay::note_cp_write(addr, 8 * 16);
+                            }
                             let gfx = self.watch;
                             self.pending.push(EopAction { addr, data_sel: OCCL_DUMP, lo: 0, hi: 0, interrupt: false, gfx, occl: Some(queries.into_boxed_slice()) });
                         }
@@ -1891,6 +1935,9 @@ impl CommandProcessor {
         }
         for (i, &v) in data.iter().enumerate() {
             let a = if one_addr { addr } else { addr + i as u64 * 4 };
+            if !self.dry {
+                super::replay::note_cp_write(a, 4);
+            }
             self.pending.push(EopAction { addr: a, data_sel: 1, lo: v, hi: 0, interrupt: false, gfx: false, occl: None });
         }
         DEFERRED_WRITES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -1917,6 +1964,13 @@ impl CommandProcessor {
     fn queue_eop(&mut self, addr: u64, data_sel: u32, lo: u32, hi: u32, interrupt: bool) {
         self.stats.eops += 1;
         self.label_log(format_args!("end-of-pipe write {addr:#x} sel {data_sel} value {lo:#x}"));
+        if !self.dry {
+            match data_sel {
+                1 => super::replay::note_cp_write(addr, 4),
+                2..=4 => super::replay::note_cp_write(addr, 8),
+                _ => {}
+            }
+        }
         let gfx = self.watch;
         self.pending.push(EopAction { addr, data_sel, lo, hi, interrupt, gfx, occl: None });
         if matches!(data_sel, 1 | 2) {
@@ -1961,6 +2015,9 @@ impl CommandProcessor {
     /// earlier no longer reads the memory in place.
     #[track_caller]
     fn order_write(&mut self, hooks: &mut dyn Hooks, addr: u64, len: u64) {
+        if !self.dry {
+            super::replay::note_cp_write(addr, len);
+        }
         self.order_access(hooks, addr, len);
         let t0 = Stamp::now();
         hooks.sync_write(self, addr, len);
@@ -2108,6 +2165,19 @@ impl CommandProcessor {
             let t0 = Stamp::now();
             hooks.sync_range(self, addr, 4);
             note_sync(line!(), t0);
+            // (A replayed frame: a wait on a label only the CPU writes, or
+            // one blocked past the replay's limit, passes - `replay`.)
+            if super::replay::replaying() && !test(unsafe { rd(addr) }) {
+                let at = self.cur_packet.0;
+                let passed = if nonblocking {
+                    super::replay::resumable_wait(self.queue, at, addr, || format!("{} wait {addr:#x} func {func} ref {reference:#x} mask {mask:#x}, value {:#x}", self.name, unsafe { rd(addr) }))
+                } else {
+                    super::replay::pass_wait(at, addr)
+                };
+                if passed {
+                    return true;
+                }
+            }
             // (Resumable queues: not met - tried again later, counted then.
             // The queue's phase names the wait whichever thread runs it.)
             if nonblocking && !test(unsafe { rd(addr) }) {
@@ -2202,6 +2272,9 @@ impl CommandProcessor {
                 if virtual_waits && early_release() {
                     request_commit(addr, self.queue, &test);
                 }
+            }
+            if super::replay::replaying() && super::replay::force_wait(self.cur_packet.0, start, || format!("{} wait {addr:#x} func {func} ref {reference:#x} mask {mask:#x}, value {:#x}", self.name, unsafe { rd(addr) })) {
+                return true;
             }
             if !warned && start.elapsed() > Duration::from_millis(250) {
                 warned = true;

@@ -70,6 +70,8 @@ struct Job {
     /// run before the graphics CP begins it; otherwise the prepare thread
     /// waits for that (`begin`).
     early: bool,
+    /// No submission: a frame replay's request (`replay`).
+    ctl: Option<super::replay::CpCtl>,
 }
 
 /// A submission decoded for the graphics CP, in chunks as the prepare thread
@@ -158,6 +160,8 @@ const FIRST_CHUNK_WORDS: usize = 256;
 
 static JOBS: Mutex<VecDeque<Job>> = Mutex::new(VecDeque::new());
 static JOBS_CV: Condvar = Condvar::new();
+/// The prepare thread is on a job (set and cleared under `JOBS`' lock).
+static BUSY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static RESULTS: Mutex<VecDeque<Entry>> = Mutex::new(VecDeque::new());
 /// The newest submission handed to the prepare thread.
 static SUB: AtomicU64 = AtomicU64::new(0);
@@ -252,9 +256,25 @@ pub fn submit(dcb: &[(u64, u32)], ccb: &[(u64, u32)], captured: Arc<Captured>, d
     });
     let sub = SUB.fetch_add(1, Ordering::AcqRel) + 1;
     let d = decoded.then(|| Arc::new(Decoded::new()));
-    JOBS.lock().push_back(Job { sub, dcb: dcb.to_vec(), ccb: ccb.to_vec(), captured, decoded: d.clone(), early });
+    JOBS.lock().push_back(Job { sub, dcb: dcb.to_vec(), ccb: ccb.to_vec(), captured, decoded: d.clone(), early, ctl: None });
     JOBS_CV.notify_one();
     (sub, d)
+}
+
+/// A frame replay's request (`replay`), in order with the submissions'
+/// jobs: the dry run's command processor state saved or restored.
+pub fn ctl(c: super::replay::CpCtl) {
+    if !started() {
+        return;
+    }
+    JOBS.lock().push_back(Job { sub: 0, dcb: Vec::new(), ccb: Vec::new(), captured: Default::default(), decoded: None, early: true, ctl: Some(c) });
+    JOBS_CV.notify_one();
+}
+
+/// The prepare thread has no job queued or under way (or does not run).
+pub fn idle() -> bool {
+    let q = JOBS.lock();
+    q.is_empty() && !BUSY.load(Ordering::Acquire)
 }
 
 /// Whether the graphics CP has not gone past submission `sub` yet (a dry
@@ -281,12 +301,27 @@ fn run() {
         let job = {
             let mut q = JOBS.lock();
             while q.is_empty() {
+                BUSY.store(false, Ordering::Release);
                 JOBS_CV.wait(&mut q);
             }
+            BUSY.store(true, Ordering::Release);
             // (Only the newest submission matters: the CP has moved on from
             // the others. Their register writes still apply, in order.)
             q.pop_front().unwrap()
         };
+        // (A frame replay's request: the dry run's state.)
+        if let Some(c) = job.ctl {
+            match c {
+                super::replay::CpCtl::Save(i) => super::replay::SAVED_PREP.lock()[i] = Some(Box::new(cp.snapshot())),
+                super::replay::CpCtl::Restore(i) => {
+                    if let Some(snap) = super::replay::SAVED_PREP.lock()[i].as_ref() {
+                        cp.restore(snap);
+                    }
+                }
+                super::replay::CpCtl::Finish => {}
+            }
+            continue;
+        }
         // (Not handed over early: as before, once the graphics CP has begun
         // it - and started its graphics epoch -, or with `tune prep_lead` 1
         // once it has begun the one before: this thread waited for the CP
