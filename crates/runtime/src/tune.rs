@@ -1631,13 +1631,8 @@ pub const FOLLOW_PREP: usize = 237;
 /// R1 holds already (every compute batch after the graphics renderer's open
 /// work). Every image is in the GENERAL layout: no layout state to share.
 pub const CS_IMAGES: usize = 238;
-/// A compute queue's rung range starts a CPU epoch (`SOTC_CS_EPOCH`, 1): what
-/// its work binds is validated against CPU writes again. 0 is a measurement
-/// of what those validations cost, not a setting: CPU writes before a
-/// doorbell can be missed.
-pub const CS_EPOCH: usize = 239;
 
-const TABLE: [(&str, &str, i64); 240] = [
+const TABLE: [(&str, &str, i64); 239] = [
     ("inbatch", "SOTC_INBATCH_WAITS", 1),
     ("batch_max", "SOTC_BATCH_MAX", 128),
     ("batch_idle", "SOTC_BATCH_IDLE", 64),
@@ -1877,7 +1872,6 @@ const TABLE: [(&str, &str, i64); 240] = [
     ("follow", "SOTC_FOLLOW", 1),
     ("follow_prep", "SOTC_FOLLOW_PREP", 1),
     ("cs_images", "SOTC_CS_IMAGES", 0),
-    ("cs_epoch", "SOTC_CS_EPOCH", 1),
 ];
 const UNSET: i64 = i64::MIN;
 static VALUES: [AtomicI64; TABLE.len()] = [const { AtomicI64::new(UNSET) }; TABLE.len()];

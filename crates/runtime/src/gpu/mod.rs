@@ -143,12 +143,10 @@ fn advance(cq: &ComputeQueue, vq: usize, ex: &mut QueueExec, stop: &mut dyn FnMu
         };
         // The title may have written guest memory before ringing: textures
         // and cached buffers this queue's work reads are validated again.
-        // (`tune cs_epoch` 0, measurement only: not - the validation the
-        // compute queues' epochs cost; CPU writes before a doorbell can be
-        // missed.)
-        if crate::tune::get(crate::tune::CS_EPOCH) != 0 {
-            render::with_queue(vq, |r| r.new_epoch(render::EpochKind::Compute, clock));
-        }
+        // (Load-bearing for the graphics queue too: without these epochs its
+        // draws read stale texture descriptors within seconds -- 6-150 GB
+        // image allocations, the game frozen; run 20261030-041630.)
+        render::with_queue(vq, |r| r.new_epoch(render::EpochKind::Compute, clock));
         let s = if from == to { Stream::empty() } else { Stream::new(base + from as u64 * 4, if to > from { to } else { size } - from) };
         ex.run = Some(RangeRun { base, size, from, to, rptr, pos: from, s });
     }
