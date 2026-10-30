@@ -117,6 +117,93 @@ pub fn dump_threads(why: &str) {
     crate::gpu::dump_state();
 }
 
+/// Named host threads (`log::set_thread_name`) and their thread ids: the
+/// kernel's view of them in stall reports (`kernel_view`).
+static HOST_TIDS: Mutex<Vec<(String, u32)>> = Mutex::new(Vec::new());
+
+pub fn note_host_thread(name: &str) {
+    let tid = unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() };
+    let mut v = HOST_TIDS.lock();
+    if !v.iter().any(|(_, t)| *t == tid) {
+        v.push((name.to_string(), tid));
+    }
+}
+
+/// The kernel's view of this process (SystemProcessInformation): its hard
+/// and all page faults so far, and per named host thread its state, wait
+/// reason (`KWAIT_REASON`) and kernel + user time (100 ns units). None when
+/// the query fails.
+pub struct KernelView {
+    pub hard_faults: u32,
+    pub faults: u32,
+    pub threads: Vec<(String, u32, u32, u64)>,
+}
+
+pub fn kernel_view() -> Option<KernelView> {
+    use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+    type Query = unsafe extern "system" fn(u32, *mut std::ffi::c_void, u32, *mut u32) -> i32;
+    static QUERY: std::sync::OnceLock<Option<Query>> = std::sync::OnceLock::new();
+    let query = (*QUERY.get_or_init(|| unsafe {
+        let name: Vec<u16> = "ntdll.dll\0".encode_utf16().collect();
+        let m = GetModuleHandleW(name.as_ptr());
+        GetProcAddress(m, b"NtQuerySystemInformation\0".as_ptr()).map(|p| std::mem::transmute::<_, Query>(p))
+    }))?;
+    // (Every process's entry: grown until it fits.)
+    let mut buf: Vec<u64> = vec![0; 1 << 17];
+    loop {
+        let mut need = 0u32;
+        let st = unsafe { query(5, buf.as_mut_ptr().cast(), (buf.len() * 8) as u32, &mut need) };
+        if st == 0xC000_0004u32 as i32 && buf.len() < 1 << 24 {
+            buf.resize((need as usize / 8 + 8192).max(buf.len() * 2), 0);
+            continue;
+        }
+        if st < 0 {
+            return None;
+        }
+        break;
+    }
+    // x64 SYSTEM_PROCESS_INFORMATION: next entry +0, threads +4, hard faults
+    // +0x10, process id +0x50, page faults +0x80, threads from +0x100;
+    // SYSTEM_THREAD_INFORMATION (0x50 bytes): kernel time +0, user time +8,
+    // thread id +0x30, state +0x44, wait reason +0x48.
+    let me = unsafe { windows_sys::Win32::System::Threading::GetCurrentProcessId() } as u64;
+    let base = buf.as_ptr() as *const u8;
+    let rd32 = |o: usize| unsafe { std::ptr::read_unaligned(base.add(o) as *const u32) };
+    let rd64 = |o: usize| unsafe { std::ptr::read_unaligned(base.add(o) as *const u64) };
+    let names = HOST_TIDS.lock().clone();
+    let mut off = 0usize;
+    loop {
+        if rd64(off + 0x50) == me {
+            let n = rd32(off + 4) as usize;
+            let mut threads = Vec::new();
+            for i in 0..n {
+                let t = off + 0x100 + i * 0x50;
+                let tid = rd64(t + 0x30) as u32;
+                if let Some((name, _)) = names.iter().find(|(_, id)| *id == tid) {
+                    threads.push((name.clone(), rd32(t + 0x44), rd32(t + 0x48), rd64(t) + rd64(t + 8)));
+                }
+            }
+            return Some(KernelView { hard_faults: rd32(off + 0x10), faults: rd32(off + 0x80), threads });
+        }
+        let next = rd32(off) as usize;
+        if next == 0 {
+            return None;
+        }
+        off += next;
+    }
+}
+
+/// A thread state and wait reason as the kernel names them (`KTHREAD_STATE`,
+/// `KWAIT_REASON`).
+pub fn kernel_state_name(state: u32, reason: u32) -> String {
+    const STATES: [&str; 10] = ["Initialized", "Ready", "Running", "Standby", "Terminated", "Waiting", "Transition", "DeferredReady", "GateWait", "WaitingForInSwap"];
+    const REASONS: [&str; 43] = [
+        "Executive", "FreePage", "PageIn", "PoolAllocation", "DelayExecution", "Suspended", "UserRequest", "WrExecutive", "WrFreePage", "WrPageIn", "WrPoolAllocation", "WrDelayExecution", "WrSuspended", "WrUserRequest", "WrSpare0", "WrQueue", "WrLpcReceive", "WrLpcReply", "WrVirtualMemory", "WrPageOut", "WrRendezvous", "WrKeyedEvent", "WrTerminated", "WrProcessInSwap", "WrCpuRateControl", "WrCalloutStack", "WrKernel", "WrResource", "WrPushLock", "WrMutex", "WrQuantumEnd", "WrDispatchInt", "WrPreempted", "WrYieldExecution", "WrFastMutex", "WrGuardedMutex", "WrRundown", "WrAlertByThreadId", "WrDeferredPreempt", "WrPhysicalFault", "WrIoRing", "WrMdlCache", "WrRcu",
+    ];
+    let s = STATES.get(state as usize).copied().unwrap_or("?");
+    if state == 5 { format!("{s}/{}", REASONS.get(reason as usize).copied().unwrap_or("?")) } else { s.to_string() }
+}
+
 /// Every thread's CPU time (user + kernel) since the previous call, or since
 /// it started, in ms per second of wall time, busiest first and summed by
 /// name (`cpu` control command): who shares the cores and the power budget
@@ -251,8 +338,10 @@ pub fn place_by_name(name: &str) {
 }
 
 /// Gives the calling thread physical core `core` alone (`tune gfx_core`):
-/// it runs on that core's first logical processor and the process's other
-/// threads on every processor but that core's; -1 undoes it. -2 picks the
+/// it prefers that core's first logical processor (`soft`, the default:
+/// confined to it, it starved for seconds while another process's thread
+/// held it, `tune gfx_core_soft`) and the process's other threads run on
+/// every processor but that core's; -1 undoes it. -2 picks the
 /// third of the fastest cores (highest efficiency class: performance cores
 /// on hybrid CPUs; core 0 takes most interrupts), and only when at least 6
 /// logical processors remain for the rest (Falling Bridge on 4 cores / 8

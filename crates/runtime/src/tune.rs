@@ -531,7 +531,12 @@ pub const GFX_CORE: usize = 80;
 
 /// With `gfx_core`: 1 only prefers that core for the graphics CP thread
 /// (ideal processor; it may run elsewhere) while the other threads still
-/// avoid it (`SOTC_GFX_CORE_SOFT`, 0).
+/// avoid it; 0 confines it to the core's first logical processor
+/// (`SOTC_GFX_CORE_SOFT`, 1). Confined, it waited 0.6-2.2 s at a time for
+/// that one processor -- ready to run, another process's thread on it (the
+/// kernel's view in stall reports, `SOTC_STALL_DUMP_MS`): Gaius at ~790 MHz,
+/// four in-run rounds of 120 s each (run 20261030-075242), 17 frames over
+/// 600 ms confined against 1 preferred, frame median 223 vs 206 ms (-8%).
 pub const GFX_CORE_SOFT: usize = 81;
 
 /// Experiment (`SOTC_CS_CORE`, -1): with a dedicated graphics core, the
@@ -1714,7 +1719,7 @@ const TABLE: [(&str, &str, i64); 239] = [
     ("spin_pauses", "SOTC_SPIN_PAUSES", 1),
     ("hrt_spin", "SOTC_HRT_SPIN", -1),
     ("gfx_core", "SOTC_GFX_CORE", -2),
-    ("gfx_core_soft", "SOTC_GFX_CORE_SOFT", 0),
+    ("gfx_core_soft", "SOTC_GFX_CORE_SOFT", 1),
     ("cs_core", "SOTC_CS_CORE", -1),
     ("shadow_load_view", "SOTC_SHADOW_LOAD_VIEW", 0),
     ("zero_groups", "SOTC_ZERO_GROUPS", 0),

@@ -104,12 +104,72 @@ pub fn vblank_tick() {
     static DUMPED: Mutex<Option<Instant>> = Mutex::new(None);
     static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
     let Some(prev) = STATE.lock().as_ref().and_then(|s| s.last.map(|l| l.0)) else { return };
+    stall_kernel_sample(prev, prev.elapsed() >= Duration::from_millis(ms));
     if prev.elapsed() < Duration::from_millis(ms) || *DUMPED.lock() == Some(prev) {
         return;
     }
     *DUMPED.lock() = Some(prev);
     if N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 60 {
         crate::thread::dump_threads(&format!("no frame for {} ms", prev.elapsed().as_millis()));
+    }
+}
+
+/// While no frame comes (`SOTC_STALL_DUMP_MS`): every ~50 ms the kernel's
+/// state of the named threads (`thread::kernel_view`), counted by state and
+/// wait reason; when the frame comes, one line with the counts, each
+/// thread's CPU time over the stall and the process's page faults -- whether
+/// the graphics thread ran, waited for one of ours or sat in the kernel
+/// (page-ins, push locks: the freezes at Gaius, STATUS gap 7).
+fn stall_kernel_sample(prev: Instant, stalled: bool) {
+    struct Stall {
+        frame: Instant,
+        last: Instant,
+        samples: u32,
+        first: crate::thread::KernelView,
+        counts: std::collections::BTreeMap<(String, String), u32>,
+    }
+    static STALL: Mutex<Option<Stall>> = Mutex::new(None);
+    static LOGGED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let mut g = STALL.lock();
+    if g.as_ref().is_some_and(|s| s.frame != prev) {
+        // (The stalled frame came: its report.)
+        let s = g.take().unwrap();
+        let Some(end) = crate::thread::kernel_view() else { return };
+        if LOGGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) >= 60 {
+            return;
+        }
+        let mut by_thread: std::collections::BTreeMap<&str, Vec<String>> = Default::default();
+        for ((t, st), n) in &s.counts {
+            by_thread.entry(t.as_str()).or_default().push(format!("{st} {n}"));
+        }
+        let cpu = |name: &str| -> Option<f64> {
+            let a = s.first.threads.iter().find(|t| t.0 == name)?.3;
+            let b = end.threads.iter().find(|t| t.0 == name)?.3;
+            Some(b.saturating_sub(a) as f64 / 1e4)
+        };
+        let lines: Vec<String> = by_thread.iter().map(|(t, v)| format!("{t}: {} (cpu {:.0} ms)", v.join(", "), cpu(t).unwrap_or(0.0))).collect();
+        crate::info!(
+            "stall, kernel view ({} samples over {:.0} ms of the stall): process page faults +{} (hard +{}); {}",
+            s.samples,
+            s.last.duration_since(s.frame).as_secs_f64() * 1000.0,
+            end.faults.wrapping_sub(s.first.faults),
+            end.hard_faults.wrapping_sub(s.first.hard_faults),
+            lines.join("; ")
+        );
+        return;
+    }
+    if !stalled || g.as_ref().is_some_and(|s| s.last.elapsed() < Duration::from_millis(50)) {
+        return;
+    }
+    let Some(v) = crate::thread::kernel_view() else { return };
+    let s = g.get_or_insert_with(|| Stall { frame: prev, last: Instant::now(), samples: 0, first: crate::thread::KernelView { hard_faults: v.hard_faults, faults: v.faults, threads: v.threads.clone() }, counts: Default::default() });
+    s.samples += 1;
+    s.last = Instant::now();
+    for (name, state, reason, _) in &v.threads {
+        // (The GPU threads and the title's main ones; the rest are idle.)
+        if name.starts_with("GPU-") || name == "vblank" || name == "GAME_MainThread" || name == "Shadow Game Update" {
+            *s.counts.entry((name.clone(), crate::thread::kernel_state_name(*state, *reason))).or_default() += 1;
+        }
     }
 }
 
