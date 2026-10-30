@@ -961,6 +961,7 @@ fn main() {
     }
     cpu_check();
     exception::install();
+    exception::red_zone_check();
     // (Shader programs into the run dir: development runs, unless
     // SOTC_SHADER_DUMP says otherwise.)
     let dump_programs = match std::env::var("SOTC_SHADER_DUMP").as_deref() {
