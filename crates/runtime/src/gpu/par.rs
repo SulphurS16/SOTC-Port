@@ -46,9 +46,11 @@ pub struct Job {
 }
 
 /// A chunk as its worker left it: where it stopped (None: it ran to its
-/// end), the command processor's state there, commands recorded.
+/// end; the packet to record from and, in a multi-draw packet, the first
+/// draw not emitted), the command processor's state there, commands
+/// recorded.
 pub struct Done {
-    pub stopped: Option<u64>,
+    pub stopped: Option<(u64, u32)>,
     pub state: Box<CpSnap>,
     pub commands: u64,
 }
@@ -61,6 +63,12 @@ struct Slot {
     submitted: bool,
     started: bool,
 }
+
+/// Chunks stopped after their stopped packet's draw or dispatch was emitted
+/// (the graphics CP records on after the packet; a submit or wait the
+/// command asked for after emitting it is not made again): the first
+/// logged with the site (`render::WORKER_STOP_SITES`).
+pub static STOPS_AFTER_EMIT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 static SLOTS: Mutex<Vec<Slot>> = Mutex::new(Vec::new());
 static CV: Condvar = Condvar::new();
@@ -151,21 +159,36 @@ fn worker(k: usize, name: &str) {
             if at >= job.to {
                 break;
             }
+            super::render::take_worker_emitted();
             match cp.step(&mut s, Engine::Draw, &mut hooks) {
                 Step::Ok => {}
                 Step::Done => break,
                 Step::Blocked => {
-                    stopped = Some(at);
+                    stopped = Some((at, 0));
                     break;
                 }
             }
             if super::render::take_worker_stop() {
-                stopped = Some(at);
+                // (What the packet emitted before the stop stays in this
+                // batch: the CP records on after it -- after the packet,
+                // or from its next draw in a multi-draw packet.)
+                let emitted = super::render::take_worker_emitted();
+                let multi = matches!((s.word(at) >> 8) & 0xFF, super::pm4::op::DRAW_INDIRECT_MULTI | super::pm4::op::DRAW_INDEX_INDIRECT_MULTI | super::pm4::op::DRAW_INDEX_INDIRECT_COUNT_MULTI);
+                stopped = Some(match (emitted, multi) {
+                    (0, _) => (at, 0),
+                    (e, true) => (at, e),
+                    (_, false) => {
+                        if STOPS_AFTER_EMIT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 8 {
+                            crate::warn!("par: chunk stopped after its packet at {at:#x} emitted its command (sites so far: {:?})", super::render::WORKER_STOP_SITES.lock().as_ref());
+                        }
+                        (s.position(), 0)
+                    }
+                });
                 break;
             }
             // (`tune par_stop_after`: the CP records on after the limit.)
             if limit != 0 && cp.stats.draws + cp.stats.dispatches - commands0 >= limit {
-                stopped = Some(s.position());
+                stopped = Some((s.position(), 0));
                 break;
             }
         }

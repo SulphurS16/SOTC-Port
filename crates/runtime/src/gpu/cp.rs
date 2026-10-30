@@ -306,7 +306,7 @@ impl Stream {
         self.frames.last_mut().unwrap().cur = cur;
     }
     /// Command word at `addr` in the current buffer.
-    fn word(&self, addr: u64) -> u32 {
+    pub(super) fn word(&self, addr: u64) -> u32 {
         if let Some(f) = self.frames.last() {
             if let Some(d) = &f.data {
                 let i = ((addr - f.base) / 4) as usize;
@@ -535,6 +535,10 @@ pub struct CommandProcessor {
     cur_packet: (u64, bool),
     /// The draw within a multi-draw packet being executed (`command_pos`).
     multi_k: u32,
+    /// A multi-draw packet to resume at a later draw (its address, the
+    /// draw): a recording worker stopped in it after emitting the draws
+    /// before (`gpu::par`).
+    pub multi_skip: (u64, u32),
     /// Draw-engine packets executed since it was last cleared (the
     /// submission's progress, `prepahead::progress`).
     pub de_packets: u64,
@@ -993,9 +997,10 @@ impl CommandProcessor {
             let r = self.par.as_mut().unwrap();
             r.next += 1;
             match done.stopped {
-                Some(p) => {
+                Some((p, skip)) => {
                     PAR_STATS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     s.set_cur(p);
+                    self.multi_skip = if skip > 0 { (p, skip) } else { (0, 0) };
                     return;
                 }
                 None => {
@@ -1321,6 +1326,7 @@ impl CommandProcessor {
             skip_ce_wait: false,
             cur_packet: (0, false),
             multi_k: 0,
+            multi_skip: (0, 0),
             de_packets: 0,
             index_base: 0,
             index_type: 0,
@@ -1931,7 +1937,9 @@ impl CommandProcessor {
                         self.indirect_base + word(0) as u64
                     );
                 }
-                for k in 0..n.min(4096) {
+                // (A worker's stopped packet: its emitted draws not again.)
+                let k0 = if self.multi_skip.0 != 0 && self.multi_skip.0 == self.cur_packet.0 { std::mem::replace(&mut self.multi_skip, (0, 0)).1 } else { 0 };
+                for k in k0..n.min(4096) {
                     if let Some(loc) = draw_index {
                         self.write_reg(pm4::SH_REG_BASE + loc, k);
                     }

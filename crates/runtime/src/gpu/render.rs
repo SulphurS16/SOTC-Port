@@ -3987,6 +3987,18 @@ thread_local! {
     /// It met work it cannot record without submitting or waiting for
     /// unsubmitted work: its chunk stops there.
     static WORKER_STOP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Draws and dispatches it emitted for the packet being executed (a
+    /// stopped packet's emitted ones are not recorded again).
+    static WORKER_EMITTED: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// The draws and dispatches this worker emitted since the last call (reset).
+pub fn take_worker_emitted() -> u32 {
+    WORKER_EMITTED.with(|w| w.replace(0))
+}
+
+fn note_worker_emitted() {
+    WORKER_EMITTED.with(|w| w.set(w.get() + 1));
 }
 
 /// This thread records parallel runs' chunks with renderer instance `inst`.
@@ -13737,6 +13749,7 @@ impl Renderer {
         if worker_stop_pending() {
             return Ok(());
         }
+        note_worker_emitted();
         // (`tune par_oplog` 2: each draw's inputs as the renderer resolved
         // them, to compare iterations draw by draw.)
         if crate::tune::get(crate::tune::PAR_OPLOG) >= 2 {
@@ -15012,6 +15025,7 @@ impl Renderer {
         if worker_stop_pending() {
             return Ok(true);
         }
+        note_worker_emitted();
         let regs = &cp.regs;
         let (sx, sy, sz) = (regs.sh(0x2E04), regs.sh(0x2E05), regs.sh(0x2E06));
         unsafe {

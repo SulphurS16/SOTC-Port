@@ -661,10 +661,11 @@ fn drive(iterations: u32, ab: Option<(String, i64, i64)>, cmp: bool) {
     let ps: Vec<u64> = super::cp::PAR_STATS.iter().map(|a| a.swap(0, Ordering::Relaxed)).collect();
     if ps[0] != 0 {
         crate::info!(
-            "replay: parallel runs {} ({} chunks to workers, {} stopped, {} commands recorded by workers; waits for unsubmitted batches passed {}; chunks started from an inexact state {})",
+            "replay: parallel runs {} ({} chunks to workers, {} stopped -- {} after emitting their command --, {} commands recorded by workers; waits for unsubmitted batches passed {}; chunks started from an inexact state {})",
             ps[0],
             ps[1],
             ps[2],
+            super::par::STOPS_AFTER_EMIT.swap(0, Ordering::Relaxed),
             ps[3],
             super::render::PAR_UNSUBMITTED_WAITS.swap(0, Ordering::Relaxed),
             super::cp::PAR_START_MISMATCH.swap(0, Ordering::Relaxed)
