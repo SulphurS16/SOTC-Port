@@ -952,6 +952,84 @@ struct Rendering {
 /// guest memory imported into Vulkan instead of being copied through the
 /// rings (titles bind multi-GB ranges as scatter destinations).
 const ZC_MIN_BYTES: u64 = 16 << 20;
+
+/// Zero-copy imports cover fixed chunks of guest memory (the committed part
+/// of one aligned chunk each; `tune zc_chunks` 1): a binding must lie in one
+/// chunk; imports outlive mapping changes elsewhere and are released before
+/// their own pages are decommitted (`zc_before_decommit`). 0: whole
+/// committed spans, released after any change over them, as before (GBs
+/// pinned, the device lost: STATUS gap 9).
+const ZC_CHUNK: u64 = 64 << 20;
+
+/// The imported ranges (for `zc_before_decommit`, from the title's threads)
+/// and whether there are any.
+static ZC_IMPORTED: parking_lot::Mutex<Vec<(u64, u64)>> = parking_lot::Mutex::new(Vec::new());
+static ZC_ANY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// SOTC_PERF: imports released before a decommit of their pages, the GPU
+/// drains that took and their time (ns).
+pub static ZC_RELEASES: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+/// Guest memory [addr, addr+size) is about to be decommitted
+/// (`mem::host_decommit`): the imports over it first leave the bindings'
+/// reach, every renderer's open batch goes to the GPU, the GPU completes
+/// everything submitted, and then they are released -- no GPU access to
+/// pages the title has unmapped.
+pub fn zc_before_decommit(addr: u64, size: u64) {
+    if !ZC_ANY.load(std::sync::atomic::Ordering::Acquire) {
+        return;
+    }
+    let end = addr + size;
+    if !ZC_IMPORTED.lock().iter().any(|&(a, b)| a < end && addr < b) {
+        return;
+    }
+    let t0 = std::time::Instant::now();
+    // (Out of the bindings' reach: later bindings find no import there.)
+    let dying: Vec<(u64, u64, vk::Buffer, vk::DeviceMemory)> = {
+        let mut m = lock_mem();
+        let (keep, dying): (Vec<_>, Vec<_>) = std::mem::take(&mut m.zc_spans).into_iter().partition(|s| !(s.0 < end && addr < s.1));
+        m.zc_spans = keep;
+        dying
+    };
+    {
+        let mut g = ZC_IMPORTED.lock();
+        g.retain(|&(a, b)| !(a < end && addr < b));
+        ZC_ANY.store(!g.is_empty(), std::sync::atomic::Ordering::Release);
+    }
+    if dying.is_empty() {
+        return;
+    }
+    // (Bindings of them recorded before: to the GPU, and completed.)
+    for inst in 0..MAX_INST {
+        if INST_MADE[inst].load(std::sync::atomic::Ordering::Acquire) {
+            if let Some(r) = renderer_lock(inst).lock().as_mut() {
+                r.submit_batch(Vec::new());
+            }
+        }
+    }
+    let want = submitted_seq();
+    let mut drained = false;
+    while completed_seq() < want {
+        drained = true;
+        let g = DONE.lock();
+        if *g >= want {
+            break;
+        }
+        let mut g = g;
+        DONE_CV.wait_for(&mut g, std::time::Duration::from_millis(5));
+    }
+    let c = ctx();
+    for (start, end, buf, mem) in dying {
+        unsafe {
+            c.device.destroy_buffer(buf, None);
+            c.free(mem);
+        }
+        crate::debug!("zero-copy: released {start:#x}-{end:#x} before its pages' decommit");
+    }
+    use std::sync::atomic::Ordering::Relaxed;
+    ZC_RELEASES[0].fetch_add(1, Relaxed);
+    ZC_RELEASES[1].fetch_add(drained as u64, Relaxed);
+    ZC_RELEASES[2].fetch_add(t0.elapsed().as_nanos() as u64, Relaxed);
+}
 /// Largest written buffer binding treated as a write of whatever surfaces it
 /// overlaps (render-target reload, HTILE/CMASK checks); larger bindings are
 /// sparse scatter destinations.
@@ -11084,15 +11162,34 @@ impl Renderer {
             return None; // zero-copy disabled (SOTC_ZERO_COPY)
         }
         let max_range = (ctx().limits.max_storage_buffer_range as u64) & !3;
-        let span = match mem!(self).zc_spans.iter().find(|s| s.0 <= base && base < s.1) {
-            Some(s) => (s.0, s.1, s.2),
+        let chunks = crate::tune::get(crate::tune::ZC_CHUNKS) != 0;
+        // (`tune zc_chunks`: the binding within one chunk, all of it in its
+        // import -- else not in place.)
+        let (c0, c1) = (base & !(ZC_CHUNK - 1), (base & !(ZC_CHUNK - 1)) + ZC_CHUNK);
+        if chunks && base + size > c1 {
+            return None;
+        }
+        let found = if chunks { mem!(self).zc_spans.iter().find(|s| s.0 <= base && base + size <= s.1) } else { mem!(self).zc_spans.iter().find(|s| s.0 <= base && base < s.1) }.map(|s| (s.0, s.1, s.2));
+        let span = match found {
+            Some(s) => s,
             None => {
                 let (start, end) = crate::mem::map_read().committed_span(base)?;
+                let (start, end) = if chunks { (start.max(c0), end.min(c1)) } else { (start, end) };
+                // (Chunks: the committed part of the chunk holds the whole
+                // binding, and no import there yet -- one over an earlier
+                // committed part is not imported twice.)
+                if chunks && (base + size > end || mem!(self).zc_spans.iter().any(|s| s.0 < end && start < s.1)) {
+                    return None;
+                }
                 let usage = vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST | vk::BufferUsageFlags::INDEX_BUFFER;
                 match ctx().import_host(start, end - start, usage) {
                     Ok((buf, mem)) => {
                         crate::info!("zero-copy: imported guest memory {start:#x}-{end:#x} ({} MiB)", (end - start) >> 20);
                         mem!(self).zc_spans.push((start, end, buf, mem));
+                        if chunks {
+                            ZC_IMPORTED.lock().push((start, end));
+                            ZC_ANY.store(true, std::sync::atomic::Ordering::Release);
+                        }
                         (start, end, buf)
                     }
                     Err(e) => {
@@ -11128,7 +11225,7 @@ impl Renderer {
         for &(lo, hi) in &changes {
             self.vcache_invalidate_src(lo, hi.saturating_sub(lo), 3);
         }
-        if mem!(self).zc_spans.is_empty() {
+        if mem!(self).zc_spans.is_empty() || crate::tune::get(crate::tune::ZC_CHUNKS) != 0 {
             return;
         }
         // (`tune zc_keep`, 1: only the imports over a changed range are stale

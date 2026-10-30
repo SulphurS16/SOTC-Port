@@ -408,7 +408,64 @@ pub fn reset_write_watch(addr: u64, len: u64) {
 /// limit: RAM plus page file), 0 if none was refused.
 pub static COMMIT_REFUSED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// Host ranges the title unmapped but `tune mem_keep` kept committed (closed
+/// to the CPU): start -> end, disjoint. Mapped again, they are zeroed first.
+/// Imports of them for the GPU's in-place access (`render::zc_binding`) stay
+/// valid across the title's unmaps (STATUS gap 9).
+static KEPT: Mutex<BTreeMap<u64, u64>> = Mutex::new(BTreeMap::new());
+
+/// Removes [lo, hi) from `KEPT`: the parts of it that were kept.
+fn take_kept(lo: u64, hi: u64) -> Vec<(u64, u64)> {
+    let mut g = KEPT.lock();
+    if g.is_empty() {
+        return Vec::new();
+    }
+    let hits: Vec<(u64, u64)> = g.range(..hi).rev().take_while(|&(_, &e)| e > lo).map(|(&s, &e)| (s, e)).collect();
+    let mut out = Vec::new();
+    for (s, e) in hits {
+        g.remove(&s);
+        if s < lo {
+            g.insert(s, lo);
+        }
+        if e > hi {
+            g.insert(hi, e);
+        }
+        out.push((s.max(lo), e.min(hi)));
+    }
+    out
+}
+
+/// Adds [lo, hi) to `KEPT`, merging with neighbours.
+fn put_kept(lo: u64, hi: u64) {
+    let mut g = KEPT.lock();
+    let (mut lo, mut hi) = (lo, hi);
+    let near: Vec<(u64, u64)> = g.range(..=hi).rev().take_while(|&(_, &e)| e >= lo).map(|(&s, &e)| (s, e)).collect();
+    for (s, e) in near {
+        g.remove(&s);
+        lo = lo.min(s);
+        hi = hi.max(e);
+    }
+    g.insert(lo, hi);
+}
+
 fn host_commit(addr: u64, size: u64, prot: u32) -> Result<(), MemError> {
+    // (Kept pages: committed still, holding what was there -- zeroed, as a
+    // fresh commit would be, with write access for the zeroing.)
+    let kept = take_kept(addr, addr + size);
+    if !kept.is_empty() {
+        let p = unsafe { VirtualAlloc(addr as _, size as usize, MEM_COMMIT, PAGE_READWRITE) };
+        if p.is_null() {
+            return Err(MemError::HostFailure(last_error()));
+        }
+        for (a, b) in kept {
+            unsafe { std::ptr::write_bytes(a as *mut u8, 0, (b - a) as usize) };
+        }
+        let mut old = 0u32;
+        if win_prot(prot) != PAGE_READWRITE && unsafe { VirtualProtect(addr as _, size as usize, win_prot(prot), &mut old) } == 0 {
+            return Err(MemError::HostFailure(last_error()));
+        }
+        return Ok(());
+    }
     // A system-managed page file grows when the commit limit is reached, and
     // commits fail while it grows: such a failure is retried for ~3 s.
     // (SOTC_REFUSE_COMMIT=<MiB>: commits of at least that size fail as at the
@@ -543,6 +600,16 @@ pub fn map_hold_report() -> Option<String> {
 }
 
 fn host_decommit(addr: u64, size: u64) {
+    // (`tune mem_keep`: committed still, closed to the CPU -- imports of the
+    // pages stay valid; zeroed when the title maps them again.)
+    if crate::tune::get(crate::tune::MEM_KEEP) != 0 {
+        let mut old = 0u32;
+        unsafe { VirtualProtect(addr as _, size as usize, PAGE_NOACCESS, &mut old) };
+        put_kept(addr, addr + size);
+        return;
+    }
+    // (Imported for the GPU's in-place access: released first.)
+    crate::gpu::render::zc_before_decommit(addr, size);
     unsafe {
         VirtualFree(addr as _, size as usize, MEM_DECOMMIT);
     }

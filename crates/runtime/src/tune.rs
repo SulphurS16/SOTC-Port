@@ -1679,8 +1679,15 @@ pub const PAR_SERIAL: usize = 248;
 /// the graphics CP recording the rest (0 no limit) -- bisects a rendering
 /// difference to the command a worker records differently.
 pub const PAR_STOP_AFTER: usize = 249;
+/// Zero-copy imports in fixed chunks, released before their pages'
+/// decommit (`render::ZC_CHUNK`; 1, 0 whole committed spans as before).
+pub const ZC_CHUNKS: usize = 250;
+/// The title's unmaps keep the host pages committed (closed to the CPU,
+/// zeroed when mapped again) instead of decommitting them: GPU imports of
+/// them outlive the unmaps (`mem::KEPT`; 0, 1 for zero-copy experiments).
+pub const MEM_KEEP: usize = 251;
 
-const TABLE: [(&str, &str, i64); 250] = [
+const TABLE: [(&str, &str, i64); 252] = [
     ("inbatch", "SOTC_INBATCH_WAITS", 1),
     ("batch_max", "SOTC_BATCH_MAX", 128),
     ("batch_idle", "SOTC_BATCH_IDLE", 64),
@@ -1931,6 +1938,8 @@ const TABLE: [(&str, &str, i64); 250] = [
     ("par_oplog", "SOTC_PAR_OPLOG", 0),
     ("par_serial", "SOTC_PAR_SERIAL", 0),
     ("par_stop_after", "SOTC_PAR_STOP_AFTER", 0),
+    ("zc_chunks", "SOTC_ZC_CHUNKS", 1),
+    ("mem_keep", "SOTC_MEM_KEEP", 0),
 ];
 const UNSET: i64 = i64::MIN;
 static VALUES: [AtomicI64; TABLE.len()] = [const { AtomicI64::new(UNSET) }; TABLE.len()];
