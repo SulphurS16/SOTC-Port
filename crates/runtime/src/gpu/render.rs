@@ -10538,10 +10538,37 @@ impl Renderer {
         }
         mem!(self).zc_gen = g;
         // VRAM mirror pages of remapped ranges are stale.
-        for (lo, hi) in crate::mem::take_map_changes() {
+        let changes = crate::mem::take_map_changes();
+        for &(lo, hi) in &changes {
             self.vcache_invalidate_src(lo, hi.saturating_sub(lo), 3);
         }
         if mem!(self).zc_spans.is_empty() {
+            return;
+        }
+        // (`tune zc_keep`, 1: only the imports over a changed range are stale
+        // -- released once the GPU is idle; the others and the VRAM mirror
+        // stay. 0: everything dropped at every change, as before: the same
+        // spans imported and pinned again and again, the device lost at boot
+        // in run 20261030-101519.)
+        if crate::tune::get(crate::tune::ZC_KEEP) != 0 {
+            let stale = |s: &(u64, u64, vk::Buffer, vk::DeviceMemory)| changes.iter().any(|&(lo, hi)| lo < s.1 && s.0 < hi);
+            if !mem!(self).zc_spans.iter().any(stale) {
+                return;
+            }
+            self.flush();
+            let c = ctx();
+            let spans = std::mem::take(&mut mem!(self).zc_spans);
+            for s in spans {
+                if stale(&s) {
+                    unsafe {
+                        c.device.destroy_buffer(s.2, None);
+                        c.free(s.3);
+                    }
+                    crate::debug!("zero-copy: released {:#x}-{:#x} (its mapping changed)", s.0, s.1);
+                } else {
+                    mem!(self).zc_spans.push(s);
+                }
+            }
             return;
         }
         self.flush();
