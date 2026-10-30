@@ -36,6 +36,9 @@ macro_rules! set_gpu_written {
 static MEM_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static IMG_GEN_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static IMG_NEWER_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+/// `MemModel::zc_gen` (the mapping generation the mirrors and imports were
+/// last revalidated for), mirrored.
+static ZC_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// `MemModel::pending_gen` and `ImgState::meta_dirty_gen`, mirrored likewise.
 static PENDING_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static IMG_META_DIRTY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -10973,10 +10976,20 @@ impl Renderer {
     /// Drops imported spans when guest mappings changed (GPU idle first).
     fn zc_revalidate(&mut self) {
         let g = crate::mem::MAP_GEN.load(std::sync::atomic::Ordering::SeqCst);
+        // (`MemModel::zc_gen` mirrored once its invalidations are done:
+        // unchanged mappings need no guard.)
+        if g == ZC_GEN.load(std::sync::atomic::Ordering::Acquire) {
+            return;
+        }
         if g == mem!(self).zc_gen {
             return;
         }
         mem!(self).zc_gen = g;
+        self.zc_revalidate_at();
+        ZC_GEN.store(g, std::sync::atomic::Ordering::Release);
+    }
+
+    fn zc_revalidate_at(&mut self) {
         // VRAM mirror pages of remapped ranges are stale.
         let changes = crate::mem::take_map_changes();
         for &(lo, hi) in &changes {
@@ -13082,6 +13095,10 @@ impl Renderer {
             vs = shaders::prepare_tess(&StageRegs { stage: Stage::Vertex, regs }, ds)?;
             ps = if ps_addr != 0 { Some(shaders::prepare(&StageRegs { stage: Stage::Fragment, regs })?) } else { None };
         }
+        // (Separate locks: the shared state let go after the read guard.)
+        if shared_fine() {
+            self.release_shared();
+        }
         // (What the stages hold for, as of their guard: `follow_take`. Not
         // after an indirect draw with GPU-read arguments: `VkHooks` has no
         // record of its registers, `draw_indirect_gpu`.)
@@ -13292,6 +13309,11 @@ impl Renderer {
         let mut extent = (u32::MAX, u32::MAX);
         for a in colors.iter().flatten().chain(depth.iter()) {
             extent = (extent.0.min(a.key.width), extent.1.min(a.key.height));
+        }
+        // (Separate locks: the shared state let go after the targets - the
+        // pipeline is this renderer's.)
+        if shared_fine() {
+            self.release_shared();
         }
         // Pipeline.
         let (vs_k, ps_k) = (vs.translated.key_hash ^ vs.addr, ps.as_ref().map(|p| p.translated.key_hash ^ p.addr));
