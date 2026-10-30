@@ -4184,6 +4184,20 @@ fn worker_stop() {
 pub fn submit_open(q: usize) {
     if let Some(r) = TimedRenderer::lock(q).as_mut() {
         r.submit_batch(Vec::new());
+        // (Nothing of the shared state stays held: `release_guards`.)
+        r.release_shared();
+    }
+}
+
+/// Lets go of the shared state's guards (memory model, image state) queue
+/// `q`'s renderer holds (a worker's own instance on its thread): before a
+/// parallel run's waits -- a worker for its turn, the graphics CP for a
+/// chunk --, else the waiting one holds what the one it waits for needs (a
+/// worker done with its chunk held the memory model while the graphics CP
+/// and the other worker waited for it: a boot deadlocked at flip 600).
+pub fn release_guards(q: usize) {
+    if let Some(r) = TimedRenderer::lock(q).as_mut() {
+        r.release_shared();
     }
 }
 
@@ -4367,8 +4381,88 @@ impl std::ops::DerefMut for RGuard {
 /// The memory model, shared by the renderers (`Renderer::mem_g`).
 static MEM_CELL: std::sync::OnceLock<parking_lot::Mutex<MemModel>> = std::sync::OnceLock::new();
 
+#[track_caller]
 fn lock_mem() -> parking_lot::MutexGuard<'static, MemModel> {
-    MEM_CELL.get().expect("renderer not initialized").lock()
+    let g = MEM_CELL.get().expect("renderer not initialized").lock();
+    note_taker(&MEM_TAKER);
+    g
+}
+
+/// The shared state's last takers (control `threads`: a deadlock's holder):
+/// host thread id << 32 | render.rs line.
+static MEM_TAKER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static IMG_TAKER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[track_caller]
+fn note_taker(t: &std::sync::atomic::AtomicU64) {
+    let tid = unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() } as u64;
+    t.store(tid << 32 | std::panic::Location::caller().line() as u64, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// SOTC_MEM_EVENTS=1 (deadlock diagnosis): the memory model's last takes and
+/// releases by renderers (host thread, instance, render.rs line; release
+/// line 0), reported by `shared_state_report`.
+static MEM_EVENTS: parking_lot::Mutex<std::collections::VecDeque<(u32, u8, u32, bool, usize)>> = parking_lot::Mutex::new(std::collections::VecDeque::new());
+
+fn mem_events_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("SOTC_MEM_EVENTS").is_ok_and(|v| v == "1"))
+}
+
+fn note_mem_event(inst: u8, line: u32, take: bool, at: usize) {
+    if !mem_events_on() {
+        return;
+    }
+    let tid = unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() };
+    let mut g = MEM_EVENTS.lock();
+    if g.len() >= 48 {
+        g.pop_front();
+    }
+    g.push_back((tid, inst, line, take, at));
+}
+
+/// Whether the memory model and the image state are held now, and who took
+/// them last (control `threads`).
+pub fn shared_state_report() -> String {
+    let who = |t: &std::sync::atomic::AtomicU64| {
+        let v = t.load(std::sync::atomic::Ordering::Relaxed);
+        let tid = (v >> 32) as u32;
+        format!("{} (host thread {tid}) at render.rs:{}", crate::thread::host_thread_name(tid).unwrap_or_else(|| "?".into()), v & 0xFFFF_FFFF)
+    };
+    let mem_held = MEM_CELL.get().is_some_and(|m| m.try_lock().is_none());
+    let img_held = IMG_CELL.get().is_some_and(|m| m.try_lock().is_none());
+    let events: Vec<String> = MEM_EVENTS
+        .lock()
+        .iter()
+        .map(|&(tid, inst, line, take, at)| format!("{} {} inst {inst} ({at:#x}){}", crate::thread::host_thread_name(tid).unwrap_or_else(|| tid.to_string()), if take { "took" } else { "let go" }, if take { format!(" at {line}") } else { String::new() }))
+        .collect();
+    let structs: Vec<String> = (0..MAX_INST)
+        .filter(|&i| INST_MADE[i].load(std::sync::atomic::Ordering::Acquire))
+        .map(|i| match RENDERER_CELLS[i].try_lock() {
+            Some(g) => format!("{i}: {:#x} free, memory model {}", g.as_ref().map_or(0, |r| std::ptr::addr_of!(r.inst) as usize), if g.as_ref().is_some_and(|r| r.mem_g.is_some()) { "held" } else { "not held" }),
+            None => format!("{i}: locked"),
+        })
+        .collect();
+    // (The submission counter is held through a submission: a thread stuck
+    // inside one holds it.)
+    let submit = match SUBMIT_SEQ.try_lock() {
+        Some(s) => format!("submitted {}", *s),
+        None => "submission counter held".into(),
+    };
+    let last: Vec<String> = (0..MAX_INST).filter(|&i| INST_MADE[i].load(std::sync::atomic::Ordering::Acquire)).map(|i| format!("{i}: {}{}", last_seq(i), if OPEN_WORK[i].load(std::sync::atomic::Ordering::Acquire) { " + open" } else { "" })).collect();
+    format!(
+        "shared state: renderers [{}]; memory model {}, last taken by {}; image state {}, last taken by {}; batches {submit}, done {}, completions queued {}, last per renderer [{}]{}{}",
+        structs.join("; "),
+        if mem_held { "held" } else { "free" },
+        who(&MEM_TAKER),
+        if img_held { "held" } else { "free" },
+        who(&IMG_TAKER),
+        DONE.try_lock().map_or("?".into(), |d| d.to_string()),
+        COMPLETIONS.try_lock().map_or("?".into(), |c| c.len().to_string()),
+        last.join(", "),
+        WORKER_STOP_SITES.lock().as_ref().map_or(String::new(), |m| format!("; parallel runs {}, worker chunk stops by render.rs line: {m:?}", super::cp::PAR_RUN_INDEX.load(std::sync::atomic::Ordering::Relaxed))),
+        if events.is_empty() { String::new() } else { format!("; memory model events, oldest first: {}", events.join(", ")) }
+    )
 }
 
 /// SOTC_PERF: read-only bindings below `vcache_read_min_kib` bound to the
@@ -4387,11 +4481,13 @@ pub static BIND_REGIONS: parking_lot::Mutex<Option<FastMap<u64, (u64, u64)>>> = 
 pub static SHARED_LOCKS: [[std::sync::atomic::AtomicU64; 8]; MAX_INST] = [const { [const { std::sync::atomic::AtomicU64::new(0) }; 8] }; MAX_INST];
 
 /// `lock_mem` for renderer instance `inst`, its wait counted (SOTC_PERF).
+#[track_caller]
 fn lock_mem_timed(inst: usize) -> parking_lot::MutexGuard<'static, MemModel> {
     if !perf_on() {
         return lock_mem();
     }
     if let Some(g) = MEM_CELL.get().expect("renderer not initialized").try_lock() {
+        note_taker(&MEM_TAKER);
         return g;
     }
     let t0 = tsc();
@@ -4476,6 +4572,7 @@ macro_rules! mem {
             g.writes.required = $s.cx.required_epoch;
             g.writes.required_clock = $s.cx.required_clock;
             g.writes.class = $s.cx.req_class;
+            note_mem_event($s.inst, line!(), true, std::ptr::addr_of!($s.inst) as usize);
             $s.mem_g = Some(g);
         }
         &mut **$s.mem_g.as_mut().unwrap()
@@ -4568,7 +4665,10 @@ fn lock_img(compute: bool, after_mem: bool, line: u32) -> parking_lot::MutexGuar
         let i = (compute as usize * 2 + after_mem as usize) * IMG_FIRST_LINES + (line as usize).min(IMG_FIRST_LINES - 1);
         IMG_FIRST[i].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
-    IMG_CELL.get().expect("renderer not initialized").lock()
+    let g = IMG_CELL.get().expect("renderer not initialized").lock();
+    let tid = unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() } as u64;
+    IMG_TAKER.store(tid << 32 | line as u64, std::sync::atomic::Ordering::Relaxed);
+    g
 }
 
 /// The image state for this renderer: its guard, taken on first use and held
@@ -4587,6 +4687,7 @@ macro_rules! img {
                         if $s.mem_t0 != 0 {
                             note_site(0, $s.mem_line, 2, tsc().wrapping_sub($s.mem_t0));
                         }
+                        note_mem_event($s.inst, 0, false, std::ptr::addr_of!($s.inst) as usize);
                         $s.mem_g = None;
                     }
                     let t0 = if perf_on() { tsc() } else { 0 };
@@ -6263,6 +6364,9 @@ impl Renderer {
                 note_site(1, self.img_line, 2, tsc().wrapping_sub(self.img_t0));
             }
         }
+        if self.mem_g.is_some() {
+            note_mem_event(self.inst, 0, false, std::ptr::addr_of!(self.inst) as usize);
+        }
         self.mem_g = None;
         self.img_g = None;
     }
@@ -7695,6 +7799,19 @@ impl Renderer {
             }
         }
         if other {
+            // (A recording worker: another instance's open batch writes them
+            // -- the graphics CP's, an earlier or a later chunk's --, which it
+            // cannot submit: its chunk stops here, the graphics CP records the
+            // command in order. `submit_gfx_first` from a worker submitted and
+            // let go of the graphics renderer's state on the worker's thread,
+            // without its lock: the graphics CP then waited for the image
+            // state in its submission holding the submission counter, a
+            // worker held the image state waiting for the memory model, the
+            // other held that waiting for the counter -- boots deadlocked.)
+            if self.inst >= 2 {
+                worker_stop();
+                return true;
+            }
             // (The other renderer instance's open batch writes them: it is
             // submitted, then everything submitted is waited for.)
             self.prepare_syncs += 1;

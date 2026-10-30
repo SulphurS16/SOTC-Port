@@ -256,6 +256,9 @@ pub struct Settings {
     pub filter: Filter,
     pub frame_cap: FrameCap,
     pub new_shaders: NewShaders,
+    /// Threads that record the graphics queue's long runs of draws beside
+    /// its own (0 off, up to 4).
+    pub recording_threads: u32,
     /// "auto" or part of a GPU's name (or its index in the device list).
     pub gpu: String,
     /// Master volume 0-100.
@@ -280,6 +283,7 @@ impl Default for Settings {
             filter: Filter::Smooth,
             frame_cap: FrameCap::Game,
             new_shaders: NewShaders::Wait,
+            recording_threads: 0,
             gpu: "auto".into(),
             volume: 100,
             language: Language::English,
@@ -331,6 +335,11 @@ frame_cap = game
 # without that effect meanwhile (no pause, the effect may be missing for a
 # moment; effects whose results the game reads are always waited for).
 new_shaders = wait
+# Extra threads recording the game's long runs of draws beside the main one
+# (0-4; 0 = off). Same picture either way; whether it is faster depends on
+# free processor cores: on a 6-core laptop it made frames 7-16% longer, on
+# machines with 8 or more cores 2 may make them shorter (not measured yet).
+recording_threads = 0
 # auto (a discrete GPU first) or part of the graphics card's name.
 gpu = auto
 # Master volume, 0-100.
@@ -439,6 +448,10 @@ impl Settings {
                     "skip" => s.new_shaders = NewShaders::Skip,
                     _ => errs.push(bad("wait or skip")),
                 },
+                "recording_threads" => match num(v).filter(|&n| n <= 4) {
+                    Some(n) => s.recording_threads = n,
+                    None => errs.push(bad("0-4")),
+                },
                 "gpu" => s.gpu = if v.is_empty() { "auto".into() } else { v.to_string() },
                 "volume" => match num(v).filter(|&n| n <= 100) {
                     Some(n) => s.volume = n,
@@ -504,6 +517,7 @@ impl Settings {
             NewShaders::Wait => "wait",
             NewShaders::Skip => "skip",
         });
+        f.set("recording_threads", &self.recording_threads.to_string());
         f.set("gpu", &self.gpu);
         f.set("volume", &self.volume.to_string());
         f.set("language", self.language.key());

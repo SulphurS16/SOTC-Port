@@ -1654,7 +1654,8 @@ pub const ZC_KEEP: usize = 240;
 /// (always on while a frame is replayed; reported at the replay's end).
 pub const PAR_CENSUS: usize = 241;
 /// Recording workers for the graphics queue's long runs (`gpu::par`; 0 off,
-/// a prototype measured on replayed frames; at most 4).
+/// at most 4; -1, the default: settings.txt `recording_threads`, 0 unless
+/// set).
 pub const PAR: usize = 242;
 /// The fewest commands a run is split into parallel chunks at (`gpu::par`).
 pub const PAR_MIN: usize = 243;
@@ -1930,7 +1931,7 @@ const TABLE: [(&str, &str, i64); 252] = [
     ("spec_probe", "SOTC_SPEC_PROBE", 0),
     ("zc_keep", "SOTC_ZC_KEEP", 1),
     ("par_census", "SOTC_PAR_CENSUS", 0),
-    ("par", "SOTC_PAR", 0),
+    ("par", "SOTC_PAR", -1),
     ("par_min", "SOTC_PAR_MIN", 128),
     ("guard_regions", "SOTC_GUARD_REGIONS", 1),
     ("par_dispatches", "SOTC_PAR_DISPATCHES", 0),

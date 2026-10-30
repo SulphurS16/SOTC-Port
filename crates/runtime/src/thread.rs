@@ -121,6 +121,11 @@ pub fn dump_threads(why: &str) {
 /// kernel's view of them in stall reports (`kernel_view`).
 static HOST_TIDS: Mutex<Vec<(String, u32)>> = Mutex::new(Vec::new());
 
+/// The name of host thread `tid` (`log::set_thread_name`), if it has one.
+pub fn host_thread_name(tid: u32) -> Option<String> {
+    HOST_TIDS.lock().iter().find(|(_, t)| *t == tid).map(|(n, _)| n.clone())
+}
+
 /// CPU time (cycles the thread ran, `QueryThreadCycleTime`: time-stamp
 /// counter ticks, exact where `GetThreadTimes` counts whole 15.6 ms
 /// scheduler ticks) of the host threads whose names (`log::set_thread_name`)

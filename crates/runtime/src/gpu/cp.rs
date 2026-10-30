@@ -989,6 +989,7 @@ impl CommandProcessor {
                 }
             }
             let tl = super::timeline::mark();
+            super::render::release_guards(0);
             let done = super::par::wait_recorded(i - 1);
             super::par::submit_turn(i - 1);
             super::timeline::end("gpu-gfx", tl, || format!("wait: parallel chunk {i}"));

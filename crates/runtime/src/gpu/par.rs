@@ -73,10 +73,15 @@ pub static STOPS_AFTER_EMIT: std::sync::atomic::AtomicU64 = std::sync::atomic::A
 static SLOTS: Mutex<Vec<Slot>> = Mutex::new(Vec::new());
 static CV: Condvar = Condvar::new();
 
-/// Recording workers wanted (`tune par`, at most the renderer instances
-/// left after the graphics and compute queues').
+/// Recording workers wanted (`tune par`; -1: settings.txt
+/// `recording_threads`), at most the renderer instances left after the
+/// graphics and compute queues'.
 pub fn workers() -> usize {
-    crate::tune::get(crate::tune::PAR).clamp(0, (super::render::MAX_INST - 2) as i64) as usize
+    let v = match crate::tune::get(crate::tune::PAR) {
+        -1 => crate::config::settings().recording_threads as i64,
+        v => v,
+    };
+    v.clamp(0, (super::render::MAX_INST - 2) as i64) as usize
 }
 
 /// Gives worker `k` chunk `job` (its thread and renderer instance made on
@@ -193,6 +198,7 @@ fn worker(k: usize, name: &str) {
             }
         }
         super::render::set_chunk_tick(0);
+        super::render::release_guards(0);
         let n = cp.stats.draws + cp.stats.dispatches - commands0;
         let state = Box::new(cp.snapshot());
         {
