@@ -285,7 +285,8 @@ thread_local! {
 #[inline]
 pub fn service_compute() {
     let mode = crate::tune::get(crate::tune::CS_ON_GFX);
-    if mode == 0 {
+    // (Mode 3: the compute service thread runs them, `compute_service`.)
+    if mode == 0 || mode == 3 {
         return;
     }
     let now = unsafe { core::arch::x86_64::_rdtsc() };
@@ -315,9 +316,10 @@ fn gfx_services_compute() -> bool {
 }
 
 /// The graphics CP goes idle (no submission queued): the compute queues'
-/// threads run them again at once.
+/// threads run them again at once (not in `cs_on_gfx` 3: the compute service
+/// thread goes on).
 fn compute_handback() {
-    if GFX_SERVICE_TSC.swap(0, Ordering::Relaxed) == 0 {
+    if crate::tune::get(crate::tune::CS_ON_GFX) == 3 || GFX_SERVICE_TSC.swap(0, Ordering::Relaxed) == 0 {
         return;
     }
     for vq in 0..CQ_MAX.load(Ordering::Acquire) {
@@ -644,8 +646,42 @@ fn gfx_queue() -> &'static GfxQueue {
         let q = GfxQueue { pending: Mutex::new(VecDeque::new()), cv: Condvar::new(), done: Condvar::new() };
         crate::thread::spawn_host("GPU-gfx", 16 << 20, Box::new(gfx_thread)).expect("gpu thread");
         crate::thread::spawn_host("GPU-watchdog", 1 << 20, Box::new(watchdog)).expect("gpu watchdog");
+        crate::thread::spawn_host("GPU-cservice", 16 << 20, Box::new(compute_service)).expect("compute service thread");
         q
     })
+}
+
+/// `tune cs_on_gfx` 3: a thread of its own runs the compute queues, all of
+/// them in turn as the graphics CP does inline in mode 1 -- with `cs_inst 2`
+/// and `cs_route`, recording on the compute queues' renderer while the
+/// graphics CP records on its own; neither the graphics CP nor the queues'
+/// own threads run them meanwhile (`gfx_services_compute`). Idle in other
+/// modes.
+fn compute_service() {
+    crate::log::set_thread_name("GPU-cservice");
+    crate::thread::raise_priority();
+    loop {
+        if crate::tune::get(crate::tune::CS_ON_GFX) != 3 {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            continue;
+        }
+        let seen = render::label_gen();
+        let bells = DOORBELLS.load(Ordering::Relaxed);
+        if run_compute_inline(&mut || false) {
+            continue;
+        }
+        // (Nothing ran: until a doorbell, or labels change - a wait may be
+        // met -, polled briefly before sleeping on the label generation.)
+        let t0 = std::time::Instant::now();
+        while DOORBELLS.load(Ordering::Relaxed) == bells && render::label_gen() == seen {
+            if t0.elapsed() > std::time::Duration::from_micros(200) {
+                GFX_SERVICE_TSC.store(unsafe { core::arch::x86_64::_rdtsc() }, Ordering::Relaxed);
+                render::wait_labels(seen, std::time::Duration::from_micros(500));
+                break;
+            }
+            std::hint::spin_loop();
+        }
+    }
 }
 
 /// Command buffers (and the indirect buffers they call) snapshotted at
@@ -1278,6 +1314,11 @@ pub fn ding_dong(vq: u32, next_dw: u32) {
             }
             DOORBELLS.fetch_add(1, Ordering::Relaxed);
             cq.cv.notify_one();
+            // (`cs_on_gfx` 3: the compute service thread sleeps on the label
+            // generation.)
+            if crate::tune::get(crate::tune::CS_ON_GFX) == 3 {
+                render::labels_changed();
+            }
         }
         None => crate::error!("sceGnmDingDong on unmapped vqueue {vq}"),
     }

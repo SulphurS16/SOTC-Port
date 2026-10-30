@@ -2158,7 +2158,8 @@ impl CommandProcessor {
         // that can - what it waits for is often their work - instead of
         // sleeping until they have recorded it; first right after its
         // commit.)
-        let inline = self.watch && !self.dry && crate::tune::get(crate::tune::CS_ON_GFX) != 0;
+        // (Mode 3: the compute service thread runs them, not this one.)
+        let inline = self.watch && !self.dry && !matches!(crate::tune::get(crate::tune::CS_ON_GFX), 0 | 3);
         while !test(unsafe { rd(addr) }) {
             poll.polled.set(true);
             spins += 1;

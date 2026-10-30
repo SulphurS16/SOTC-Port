@@ -932,7 +932,10 @@ pub const PREFETCH_NEXT: usize = 145;
 /// compute queue's own thread steps in when the graphics CP has not looked
 /// for `cs_defer_us` (blocked in a GPU wait) and while it is idle. Rotated
 /// in one boot each, uncapped, 1 vs 0: First Antenna +7.6%, Second Flight
-/// +4.8%, the Trico battle +1.7% (2: +1.6%).
+/// +4.8%, the Trico battle +1.7% (2: +1.6%). 3: a compute service thread of
+/// its own runs them all in turn (`GPU-cservice`; with `SOTC_CS_INST=2` and
+/// `cs_route`, on the compute queues' renderer while the graphics CP records
+/// on its own -- two threads recording).
 pub const CS_ON_GFX: usize = 146;
 
 /// How long (us) a compute queue's thread leaves its work to the graphics CP
