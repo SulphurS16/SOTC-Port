@@ -1690,8 +1690,16 @@ pub const MEM_KEEP: usize = 251;
 /// Shader analyses kept for later sessions of the build (`gpu::acache`,
 /// `SOTC_ANA_CACHE`, 1; 0: neither looked up nor written).
 pub const ANA_CACHE: usize = 252;
+/// Texture bindings without the image state where atomic summaries answer
+/// (`render::BASE_GEN_BUCKETS`, `STENCIL_BITS`; 1, 0 the image state for
+/// every check).
+pub const IMG_FAST: usize = 253;
+/// `writeback_images`' test for stale images near a range from a snapshot of
+/// the sorted index without the memory model (`render::StaleSnap`; 1, 0
+/// under the memory model each time).
+pub const STALE_FAST: usize = 254;
 
-const TABLE: [(&str, &str, i64); 253] = [
+const TABLE: [(&str, &str, i64); 255] = [
     ("inbatch", "SOTC_INBATCH_WAITS", 1),
     ("batch_max", "SOTC_BATCH_MAX", 128),
     ("batch_idle", "SOTC_BATCH_IDLE", 64),
@@ -1945,6 +1953,8 @@ const TABLE: [(&str, &str, i64); 253] = [
     ("zc_chunks", "SOTC_ZC_CHUNKS", 1),
     ("mem_keep", "SOTC_MEM_KEEP", 0),
     ("ana_cache", "SOTC_ANA_CACHE", 1),
+    ("img_fast", "SOTC_IMG_FAST", 1),
+    ("stale_fast", "SOTC_STALE_FAST", 1),
 ];
 const UNSET: i64 = i64::MIN;
 static VALUES: [AtomicI64; TABLE.len()] = [const { AtomicI64::new(UNSET) }; TABLE.len()];

@@ -2141,7 +2141,8 @@ fn perf_log(prev: &mut Option<PerfSnap>) {
         }
         let wi = [render::WB_IMAGES[0].swap(0, Ordering::Relaxed), render::WB_IMAGES[1].swap(0, Ordering::Relaxed)];
         if wi[0] != 0 {
-            crate::info!("render-target write-back checks/s: {} (stale intervals {:.1} each)", wi[0], wi[1] as f64 / wi[0] as f64);
+            let sf: [u64; 3] = std::array::from_fn(|i| render::STALE_FAST_STATS[i].swap(0, Ordering::Relaxed));
+            crate::info!("render-target write-back checks/s: {} (stale intervals {:.1} each); without the memory model: {} answered, {} near a stale image, {} without a current snapshot", wi[0], wi[1] as f64 / wi[0] as f64, sf[0], sf[1], sf[2]);
         }
         let ss: [u64; 3] = std::array::from_fn(|i| render::STATE_REUSE[i].swap(0, Ordering::Relaxed));
         if ss[0] != 0 {

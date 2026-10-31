@@ -68,14 +68,45 @@ fn bump_newer(im: &mut ImgState) {
 }
 
 /// Images at guest `$base` changed (`ImgState::base_gen`, `$s` the image
-/// state): a generation no state of any base had before.
+/// state): a generation no state of any base had before (also in its
+/// bucket, `BASE_GEN_BUCKETS`).
 macro_rules! bump_base {
     ($s:expr, $base:expr) => {{
         $s.gen_seq += 1;
         IMG_GEN_SEQ.store($s.gen_seq, std::sync::atomic::Ordering::Release);
         let g = $s.gen_seq;
+        BASE_GEN_BUCKETS[base_bucket($base)].fetch_max(g, std::sync::atomic::Ordering::Release);
         $s.base_gen.insert($base, g);
     }};
+}
+
+/// Per bucket of guest bases (`base_bucket`), the newest generation
+/// `bump_base!` gave a base in it, and `ImgState::gen_floor` mirrored: a
+/// texture memo entry made at `seq` whose base's bucket and the floor are
+/// at most `seq` is current without the image state (`tex_memo_current`,
+/// `tune img_fast`; a bucket another base shares only sends the check to
+/// the image state). Taking the image state for that check, and for the
+/// stencil-plane test below, kept most texture bindings of parallel runs
+/// waiting for each other (the most waited-for sites, run 20261031-003108).
+static BASE_GEN_BUCKETS: [std::sync::atomic::AtomicU64; 1 << 14] = [const { std::sync::atomic::AtomicU64::new(0) }; 1 << 14];
+static GEN_FLOOR: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Bits by bucket of the stencil planes' bases (`ImgState::stencil_of`,
+/// only ever added to; set before the entry): a clear bit is no stencil
+/// plane, without the image state.
+static STENCIL_BITS: [std::sync::atomic::AtomicU64; 64] = [const { std::sync::atomic::AtomicU64::new(0) }; 64];
+
+fn base_bucket(base: u64) -> usize {
+    ((base >> 8).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 50) as usize
+}
+
+fn img_fast() -> bool {
+    crate::tune::get(crate::tune::IMG_FAST) != 0
+}
+
+/// Whether guest `base` may be a stencil plane (`STENCIL_BITS`).
+fn maybe_stencil(base: u64) -> bool {
+    let b = base_bucket(base) & 4095;
+    STENCIL_BITS[b >> 6].load(std::sync::atomic::Ordering::Acquire) >> (b & 63) & 1 != 0
 }
 
 /// The generation of guest `$base` (`ImgState::base_gen`, `$s` the image
@@ -1043,6 +1074,11 @@ const SLOTS: usize = 6;
 const MAX_SLOTS: usize = 16;
 /// Batches back a read-only ring copy may be reused (`tune upload_xbatch`).
 const XBATCH_MAX: u64 = 4;
+/// A recording worker's batches in flight (`gpu::par`): one batch per
+/// chunk, so few -- its small rings in that many segments, each larger
+/// (with six, chunks stopped at the ring's reservation ~0.8 times a parallel
+/// run, run 20261030-232641).
+const WORKER_SLOTS: usize = 3;
 /// Segments of the host upload ring, one per batch in turn: a segment is
 /// written again `RING_SEGS` batches later, once the completion thread has
 /// written back the batch that used it before (and, with `upload_xbatch`,
@@ -3900,6 +3936,12 @@ pub struct Renderer {
     /// This renderer's VRAM-mirror bindings served (`VBind`): (base, size)
     /// -> entry; hits checked against the windows' atomics, no lock.
     vbind: FastMap<(u64, u64), VBind>,
+    /// The stale index's last snapshot this renderer took (`STALE_SNAP`).
+    stale_snap: Option<std::sync::Arc<StaleSnap>>,
+    /// `ImgState::ready_bases` answers this renderer had, with their CPU
+    /// epoch (`texture_upload_estimate` without the shared state; `tune
+    /// img_fast`).
+    ready_local: FastMap<u64, u64>,
     pub tex_memo_hits: u64,
     /// The path the current `texture` call took (`TEX_PATH`).
     tex_path: u8,
@@ -4242,8 +4284,8 @@ pub fn make_worker_instance(inst: usize) -> Result<(), String> {
     }
     let c = ctx();
     let gds = RENDERER.lock().as_ref().map(|r| r.gds).ok_or("no renderer")?;
-    let cx = new_batch_ctx(c, 128 << 20, 96 << 20, 16 << 20, false)?;
-    let cx_park = new_batch_ctx(c, resources::CS_RING_SIZE, resources::CS_DEV_RING_SIZE, resources::CS_BAR_RING_SIZE, true)?;
+    let cx = new_batch_ctx(c, 128 << 20, 96 << 20, 16 << 20, false, WORKER_SLOTS)?;
+    let cx_park = new_batch_ctx(c, resources::CS_RING_SIZE, resources::CS_DEV_RING_SIZE, resources::CS_BAR_RING_SIZE, true, SLOTS)?;
     *renderer_lock(inst).lock() = Some(Renderer::build(gds, cx, cx_park, inst as u8));
     INST_MADE[inst].store(true, std::sync::atomic::Ordering::Release);
     crate::info!("renderer: instance {inst} made for a recording worker");
@@ -4751,14 +4793,16 @@ unsafe fn new_slot(c: &'static super::vk::Ctx, pool: vk::CommandPool) -> Result<
 
 /// A recording context: its command pool, the batch slots (command buffers,
 /// fences, descriptor pools, queries) and rings of the given sizes.
-fn new_batch_ctx(c: &'static super::vk::Ctx, ring_bytes: u64, dring_bytes: u64, bar_bytes: u64, compute: bool) -> Result<BatchCtx, String> {
+/// A batch context with `n` slots (`SLOTS`; fewer for recording workers,
+/// `WORKER_SLOTS`: their small rings in that many segments, fixed).
+fn new_batch_ctx(c: &'static super::vk::Ctx, ring_bytes: u64, dring_bytes: u64, bar_bytes: u64, compute: bool, n: usize) -> Result<BatchCtx, String> {
     unsafe {
         let pool = c
             .device
             .create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(c.queue_family).flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER), None)
             .map_err(|e| e.to_string())?;
-        let mut slots = Vec::with_capacity(SLOTS);
-        for _ in 0..SLOTS {
+        let mut slots = Vec::with_capacity(n);
+        for _ in 0..n {
             slots.push(new_slot(c, pool)?);
         }
         let mut ring = Ring::new(c, ring_bytes)?;
@@ -4768,7 +4812,7 @@ fn new_batch_ctx(c: &'static super::vk::Ctx, ring_bytes: u64, dring_bytes: u64, 
         // batches. The small rings of the compute queues' own contexts: one
         // segment per slot. `SOTC_RING_SEGS=<n>` (6..64) at start, `tune
         // ring_segs` later: the graphics ring in n segments.)
-        let ring_segs = if ring_bytes >= resources::RING_SIZE { RING_SEGS } else { SLOTS };
+        let ring_segs = if ring_bytes >= resources::RING_SIZE { RING_SEGS } else { n };
         let ring_segs = match std::env::var("SOTC_RING_SEGS").ok().and_then(|v| v.trim().parse::<usize>().ok()) {
             Some(n) if ring_bytes >= resources::RING_SIZE && (SLOTS..=64).contains(&n) => n,
             _ => ring_segs,
@@ -4780,14 +4824,14 @@ fn new_batch_ctx(c: &'static super::vk::Ctx, ring_bytes: u64, dring_bytes: u64, 
         // (Up to `MAX_SLOTS` segments of the graphics queue's: `tune slots`
         // needs at least as many as there are slots.)
         let unit = resources::DEV_RING_SIZE / SLOTS as u64;
-        let dring_segs = if dring_bytes >= resources::DEV_RING_SIZE { (dring_bytes / unit) as usize } else { SLOTS };
+        let dring_segs = if dring_bytes >= resources::DEV_RING_SIZE { (dring_bytes / unit) as usize } else { n };
         // (The graphics context's ring is `DEV_RING_SIZE / SLOTS` per
         // segment rounded down, a few bytes short of `DEV_RING_SIZE`.)
-        let dring_max_segs = if !compute { dring_segs.max(MAX_SLOTS) } else { dring_segs };
+        let dring_max_segs = if !compute && n == SLOTS { dring_segs.max(MAX_SLOTS) } else { dring_segs };
         dring.set_segment(0, dring_segs);
         let bar = match Ring::new_bar(c, bar_bytes) {
             Ok(mut b) => {
-                b.set_segment(0, SLOTS);
+                b.set_segment(0, n);
                 crate::info!("BAR ring: {} MiB of device-local host-visible memory for per-draw SGPR data", bar_bytes >> 20);
                 Some(b)
             }
@@ -4802,8 +4846,8 @@ fn new_batch_ctx(c: &'static super::vk::Ctx, ring_bytes: u64, dring_bytes: u64, 
                 desc_pool: slots[0].desc_pool,
                 slots,
                 cur: 0,
-                active: SLOTS,
-                dyn_slots: !compute,
+                active: n,
+                dyn_slots: !compute && n == SLOTS,
                 recording: false,
                 ring,
                 batch: 0,
@@ -4922,7 +4966,7 @@ pub fn init() -> Result<(), String> {
     let c = ctx();
     unsafe {
         let dring_bytes = resources::DEV_RING_SIZE / SLOTS as u64 * dring_segs_default(c) as u64;
-        let cx = new_batch_ctx(c, resources::RING_SIZE, dring_bytes, resources::BAR_RING_SIZE, false)?;
+        let cx = new_batch_ctx(c, resources::RING_SIZE, dring_bytes, resources::BAR_RING_SIZE, false, SLOTS)?;
         crate::info!("device ring: {} MiB in {} segments", dring_bytes >> 20, cx.dring_segs);
         let slots = &cx.slots;
         let (gds, _gds_mem) = c.device_buffer(
@@ -4944,9 +4988,9 @@ pub fn init() -> Result<(), String> {
         // when it is used (`tune cs_ctx` at start; smaller ones overflow every
         // few dispatches), else small ones (nothing records into it).
         let cx_park = if crate::tune::get(crate::tune::CS_CTX) != 0 {
-            new_batch_ctx(c, resources::RING_SIZE, resources::DEV_RING_SIZE, resources::BAR_RING_SIZE, true)?
+            new_batch_ctx(c, resources::RING_SIZE, resources::DEV_RING_SIZE, resources::BAR_RING_SIZE, true, SLOTS)?
         } else {
-            new_batch_ctx(c, resources::CS_RING_SIZE, resources::CS_DEV_RING_SIZE, resources::CS_BAR_RING_SIZE, true)?
+            new_batch_ctx(c, resources::CS_RING_SIZE, resources::CS_DEV_RING_SIZE, resources::CS_BAR_RING_SIZE, true, SLOTS)?
         };
         let occl_pool = c
             .device
@@ -5012,8 +5056,8 @@ pub fn init() -> Result<(), String> {
         INST_MADE[0].store(true, std::sync::atomic::Ordering::Release);
         if crate::tune::get(crate::tune::CS_INST) != 0 {
             // (Rings as large as the graphics queue's: smaller ones overflow.)
-            let cx = new_batch_ctx(c, resources::RING_SIZE, resources::DEV_RING_SIZE, resources::BAR_RING_SIZE, true)?;
-            let cx_park = new_batch_ctx(c, resources::CS_RING_SIZE, resources::CS_DEV_RING_SIZE, resources::CS_BAR_RING_SIZE, true)?;
+            let cx = new_batch_ctx(c, resources::RING_SIZE, resources::DEV_RING_SIZE, resources::BAR_RING_SIZE, true, SLOTS)?;
+            let cx_park = new_batch_ctx(c, resources::CS_RING_SIZE, resources::CS_DEV_RING_SIZE, resources::CS_BAR_RING_SIZE, true, SLOTS)?;
             *RENDERER_CS.lock() = Some(Renderer::build(gds, cx, cx_park, 1));
             INST_MADE[1].store(true, std::sync::atomic::Ordering::Release);
             CS_INST.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -5212,6 +5256,44 @@ impl Descriptors {
 /// SOTC_PERF: `writeback_images` calls and the stale intervals they had to
 /// consider in all (`Renderer::stale_ivals`).
 pub static WB_IMAGES: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// The stale index (`MemModel::stale_ivals` sorted) as `writeback_images`
+/// last sorted it, with the index's generation (`STALE_GEN`) and aging frame
+/// then: while both are current a renderer finds no stale image near a
+/// range without the memory model (`tune stale_fast`). Taking the memory
+/// model for that check -- for every buffer binding, before the mirror
+/// binding's lock-free fast path -- was the most taken site of parallel
+/// runs (18,672 takes in a replay, run 20261031-003108).
+struct StaleSnap {
+    version: u64,
+    aged: u64,
+    ivals: Vec<(u64, u64)>,
+    span_max: u64,
+    unbounded_lo: u64,
+}
+
+impl StaleSnap {
+    /// Whether a stale image may overlap [base, end) (the memory model's test).
+    fn near(&self, base: u64, end: u64) -> bool {
+        if self.unbounded_lo < end {
+            return true;
+        }
+        let i0 = self.ivals.partition_point(|e| e.0 < base.saturating_sub(self.span_max));
+        self.ivals[i0..].iter().take_while(|e| e.0 < end).any(|e| base < e.1)
+    }
+}
+
+/// Bumped (under the memory model) whenever the stale index changes.
+static STALE_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// SOTC_PERF: `writeback_images` calls answered by the snapshot, those it
+/// found a stale image near, and those without a current snapshot.
+pub static STALE_FAST_STATS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+/// The newest snapshot (`StaleSnap`).
+static STALE_SNAP: parking_lot::Mutex<Option<std::sync::Arc<StaleSnap>>> = parking_lot::Mutex::new(None);
+
+fn stale_changed() {
+    STALE_GEN.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+}
 /// SOTC_PERF: graphics-queue draws, those with the previous draw's context
 /// registers (`Regs::ctx_gen`), those also with its shaders and primitive
 /// type.
@@ -6074,6 +6156,8 @@ impl Renderer {
         tex_memo_mode: 0,
         memo_seen: smallvec::SmallVec::new(),
         vbind: FastMap::default(),
+        stale_snap: None,
+        ready_local: FastMap::default(),
         tex_memo_hits: 0,
         tex_path: 0,
         push_pool: Vec::new(),
@@ -7306,6 +7390,8 @@ impl Renderer {
         let sbase = (regs.ctx(0xA015) as u64) << 8;
         if has_stencil && sbase != 0 {
             let im = img!(self);
+            let b = base_bucket(sbase) & 4095;
+            STENCIL_BITS[b >> 6].fetch_or(1 << (b & 63), std::sync::atomic::Ordering::Release);
             if im.stencil_of.insert(sbase, key) != Some(key) {
                 bump_base!(im, sbase);
             }
@@ -7405,6 +7491,7 @@ impl Renderer {
         mem!(self).meta_gen += 1;
         // (`stale_ivals` rebuilt with the next aging.)
         mem!(self).stale_aged = u64::MAX;
+        stale_changed();
         if let Some(v) = img!(self).by_base.get_mut(&old.base) {
             v.retain(|x| *x != old);
         }
@@ -7581,6 +7668,7 @@ impl Renderer {
         m.meta_gen += 1;
         // (`stale_ivals` rebuilt with the next aging.)
         m.stale_aged = u64::MAX;
+        stale_changed();
         if let Some(v) = img!(self).by_base.get_mut(&old.base) {
             v.retain(|x| *x != old);
         }
@@ -7639,6 +7727,7 @@ impl Renderer {
             }
             mem!(self).stale_ivals.push(Self::stale_ival(&key, total));
             mem!(self).stale_sorted = false;
+            stale_changed();
         }
     }
 
@@ -8866,9 +8955,15 @@ impl Renderer {
             return false;
         }
         if e.seq != IMG_GEN_SEQ.load(std::sync::atomic::Ordering::Acquire) {
-            let im = img!(self);
-            if e.seq != im.gen_seq && e.g != base_gen!(im, t.base) {
-                return false;
+            // (No generation in the base's bucket nor a floor newer than the
+            // entry: the base unchanged, without the image state.)
+            use std::sync::atomic::Ordering::Acquire;
+            let unchanged = img_fast() && BASE_GEN_BUCKETS[base_bucket(t.base)].load(Acquire) <= e.seq && GEN_FLOOR.load(Acquire) <= e.seq;
+            if !unchanged {
+                let im = img!(self);
+                if e.seq != im.gen_seq && e.g != base_gen!(im, t.base) {
+                    return false;
+                }
             }
         }
         if self.tex_memo_mode == 2 {
@@ -11794,6 +11889,14 @@ impl Renderer {
 
     /// Upper bound of ring bytes texture uploads of a draw/dispatch may need
     /// (images not produced by the GPU; reloads of stale render targets).
+    /// Keeps a ready base for this renderer (`ready_local`).
+    fn note_ready_local(&mut self, base: u64, cpu_epoch: u64) {
+        if self.ready_local.len() > 1 << 14 {
+            self.ready_local.clear();
+        }
+        self.ready_local.insert(base, cpu_epoch);
+    }
+
     fn texture_upload_estimate(&mut self, stages: &[&Prepared]) -> u64 {
         // (Not skippable when the ring has room: a large estimate submits
         // the batch first, which also leaves the next batch's device ring
@@ -11818,7 +11921,17 @@ impl Renderer {
                         // Images that are GPU-produced or already validated this epoch need no upload.
                         // (A base found ready counts as ready for the rest of
                         // the CPU epoch: an estimate, a short one is retried.)
+                        // (`tune img_fast`: this renderer's own earlier answer in
+                        // this CPU epoch, without the shared state.)
+                        let fast = img_fast();
+                        if fast && self.ready_local.get(&t.base) == Some(&cpu_epoch_now()) {
+                            continue;
+                        }
                         if img!(self).ready_bases.get(&t.base) == Some(&mem!(self).cpu_epoch) {
+                            if fast {
+                                let e = mem!(self).cpu_epoch;
+                                self.note_ready_local(t.base, e);
+                            }
                             continue;
                         }
                         let im = img!(self);
@@ -11849,6 +11962,9 @@ impl Renderer {
                                 ready_bases.clear();
                             }
                             ready_bases.insert(t.base, cpu_epoch);
+                            if fast {
+                                self.note_ready_local(t.base, cpu_epoch);
+                            }
                         } else if !own_staging(bytes, self.cx.ring.segment_size()) {
                             n += bytes;
                             if perf_on() && bytes >= 8 << 20 {
@@ -11951,8 +12067,30 @@ impl Renderer {
         // contents back would corrupt it).
         // Only images in the stale index can be newer than guest memory.
         let frame = super::FRAMES.load(std::sync::atomic::Ordering::Relaxed);
+        // (`tune stale_fast`: this frame's sorted index, unchanged since,
+        // answers without the memory model when no stale image is near.)
+        if crate::tune::get(crate::tune::STALE_FAST) != 0 {
+            use std::sync::atomic::Ordering::Acquire;
+            let version = STALE_GEN.load(Acquire);
+            let current = |s: &StaleSnap| s.version == version && s.aged == frame;
+            if !self.stale_snap.as_deref().is_some_and(current) {
+                self.stale_snap = STALE_SNAP.lock().clone().filter(|s| current(s));
+            }
+            let near = self.stale_snap.as_deref().map(|s| s.near(base, base.saturating_add(size)));
+            if perf_on() {
+                STALE_FAST_STATS[match near { Some(false) => 0, Some(true) => 1, None => 2 }].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            if near == Some(false) {
+                if perf_on() {
+                    WB_IMAGES[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    WB_IMAGES[1].fetch_add(self.stale_snap.as_deref().map_or(0, |s| s.ivals.len()) as u64, std::sync::atomic::Ordering::Relaxed);
+                }
+                return;
+            }
+        }
         if mem!(self).stale_aged != frame {
             mem!(self).stale_aged = frame;
+            stale_changed();
             self.cx.attach_marked = false;
             let mut stale = std::mem::take(&mut mem!(self).stale);
             for ks in stale.values_mut() {
@@ -11978,6 +12116,11 @@ impl Renderer {
             mem!(self).stale_span_max = mem!(self).stale_ivals.iter().filter(|e| e.1 != u64::MAX).map(|e| e.1 - e.0).max().unwrap_or(0);
             mem!(self).stale_unbounded_lo = mem!(self).stale_ivals.iter().filter(|e| e.1 == u64::MAX).map(|e| e.0).min().unwrap_or(u64::MAX);
             mem!(self).stale_sorted = true;
+            // (Published for the lock-free check: this generation, this
+            // frame's aging.)
+            let m = mem!(self);
+            let snap = StaleSnap { version: STALE_GEN.load(std::sync::atomic::Ordering::Acquire), aged: m.stale_aged, ivals: m.stale_ivals.clone(), span_max: m.stale_span_max, unbounded_lo: m.stale_unbounded_lo };
+            *STALE_SNAP.lock() = Some(std::sync::Arc::new(snap));
         }
         let m = mem!(self);
         let near = || {
@@ -12659,7 +12802,7 @@ impl Renderer {
                             // targets are written. Not storage images, nor a
                             // depth target's stencil plane: its copy follows
                             // stencil writes elsewhere in memory.)
-                            memo = !storage && !img!(self).stencil_of.contains_key(&t.base);
+                            memo = !storage && !((!img_fast() || maybe_stencil(t.base)) && img!(self).stencil_of.contains_key(&t.base));
                             refused = 1;
                             memo_ranges.push((t.base, t.base + texture_span_bound(t)));
                         }
@@ -17051,6 +17194,7 @@ impl Renderer {
                 im.gen_seq += 1;
                 IMG_GEN_SEQ.store(im.gen_seq, std::sync::atomic::Ordering::Release);
                 im.gen_floor = im.gen_seq;
+                GEN_FLOOR.store(im.gen_floor, std::sync::atomic::Ordering::Release);
             }
         }
         let (usage, budget) = ctx().vram().unwrap_or((0, 0));
