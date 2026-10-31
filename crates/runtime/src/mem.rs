@@ -1025,10 +1025,14 @@ pub fn report() {
     crate::info!("memmap: shader translations kept: {n}, their SPIR-V in {:.0} MiB ({:.0} MiB as plain words)", mib(held), mib(plain));
     // Vulkan allocations and the process counters.
     if let Some(c) = crate::gpu::vk::try_ctx() {
-        let (local, _) = c.local_allocations();
+        let (local, lby) = c.local_allocations();
         let (system, by) = c.system_allocations();
         let top: Vec<String> = by.iter().take(6).map(|(k, b, n)| format!("{k} {:.0} MiB in {n}", mib(*b))).collect();
         crate::info!("memmap: Vulkan allocations: device-local {:.0} MiB, system memory {:.0} MiB ({})", mib(local), mib(system), top.join(", "));
+        // (By allocating site: what video memory holds besides images and
+        // mirror windows.)
+        let ltop: Vec<String> = lby.iter().take(12).map(|(k, b, n)| format!("{k} {:.0} MiB in {n}", mib(*b))).collect();
+        crate::info!("memmap: device-local allocations by site: {}", ltop.join(", "));
     }
     let mut pmc: PROCESS_MEMORY_COUNTERS_EX = unsafe { std::mem::zeroed() };
     pmc.cb = std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32;
