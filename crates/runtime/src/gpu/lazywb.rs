@@ -197,6 +197,21 @@ pub static SOURCED: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 /// parts from windows (`sources`, `tune lazy_split`): uploads, their bytes
 /// from windows; copy-in spans, their bytes from windows.
 pub static SPLIT: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+/// Readbacks by the thread whose touch made them: our copy thread, our other
+/// threads, the title's.
+pub static READBACK_BY: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// Counts a readback for the calling thread (`READBACK_BY`).
+fn note_readback_thread() {
+    let k = if crate::thread::current().is_some() {
+        2
+    } else if crate::log::thread_name() == "GPU-copy" {
+        0
+    } else {
+        1
+    };
+    READBACK_BY[k].fetch_add(1, Ordering::Relaxed);
+}
 /// Skips are numbered as they are decided; the newest whose batch has been
 /// submitted.
 static SUBMITTED: AtomicU64 = AtomicU64::new(0);
@@ -657,6 +672,7 @@ fn resolve(g: &mut State, lo: u64, touched: bool) {
                 }
             }
             stats.readbacks += 1;
+            note_readback_thread();
             stats.readback_bytes += runs.iter().map(|&(a, b)| b - a).sum::<u64>();
             stats.readback_ns += t0.elapsed().as_nanos() as u64;
             slow_readback(lo, hi, t0, if touched { "the range, touched" } else { "the range" });
@@ -721,6 +737,7 @@ fn resolve_unlocked(g: &mut parking_lot::MutexGuard<'static, State>, lo: u64, to
             }
         }
         stats.readbacks += 1;
+        note_readback_thread();
         stats.readback_bytes += runs.iter().map(|&(a, b)| b - a).sum::<u64>();
         stats.readback_ns += t0.elapsed().as_nanos() as u64;
     }
@@ -779,6 +796,7 @@ fn carve(g: &mut State, lo: u64, addr: u64) {
                 protect(stats, b0, b1, PAGE_READWRITE);
             }
             stats.readbacks += 1;
+            note_readback_thread();
             stats.readback_bytes += b1 - b0;
             stats.readback_ns += t0.elapsed().as_nanos() as u64;
             slow_readback(b0, b1, t0, "its block alone");
@@ -1170,7 +1188,7 @@ pub fn report() {
     let lazy = g.entries.values().filter(|e| e.lazy.is_some()).count();
     let eager_for_good = g.entries.values().filter(|e| e.strikes >= MAX_STRIKES).count();
     crate::info!(
-        "lazy write-backs: {} skipped ({} MiB; hot blocks of them copied out {} MiB), {} faults ({} freed a block alone), {} file I/O touches, {} readbacks ({} MiB, {} ms; their GPU copies on the readback queue {}, {} ms, on the main queue {}, {} ms; guest threads held {} times: stopping {} ms, installing {} ms, resuming {} ms, threads left in gated waits {}), {} waits for submission, {} protection changes; {} ranges tracked, {} lazy now, {} eager for good ({} watched again); from mirror windows instead of guest memory: uploads {} ({} MiB), copy-ins left out {} ({} MiB), copy-ins from another window {} ({} MiB); held parts of other ranges: uploads {} ({} MiB), copy-in spans {} ({} MiB)",
+        "lazy write-backs: {} skipped ({} MiB; hot blocks of them copied out {} MiB), {} faults ({} freed a block alone), {} file I/O touches, {} readbacks ({} MiB, {} ms; their GPU copies on the readback queue {}, {} ms, on the main queue {}, {} ms; guest threads held {} times: stopping {} ms, installing {} ms, resuming {} ms, threads left in gated waits {}), {} waits for submission, {} protection changes; {} ranges tracked, {} lazy now, {} eager for good ({} watched again); from mirror windows instead of guest memory: uploads {} ({} MiB), copy-ins left out {} ({} MiB), copy-ins from another window {} ({} MiB); held parts of other ranges: uploads {} ({} MiB), copy-in spans {} ({} MiB); readbacks by our copy thread {}, our other threads {}, the title's {}",
         s.lazy_writebacks,
         s.lazy_bytes >> 20,
         s.hot_bytes >> 20,
@@ -1204,7 +1222,10 @@ pub fn report() {
         SPLIT[0].load(Ordering::Relaxed),
         SPLIT[1].load(Ordering::Relaxed) >> 20,
         SPLIT[2].load(Ordering::Relaxed),
-        SPLIT[3].load(Ordering::Relaxed) >> 20
+        SPLIT[3].load(Ordering::Relaxed) >> 20,
+        READBACK_BY[0].load(Ordering::Relaxed),
+        READBACK_BY[1].load(Ordering::Relaxed),
+        READBACK_BY[2].load(Ordering::Relaxed)
     );
     let u: [u64; 5] = std::array::from_fn(|i| UNLOCKED_STATS[i].load(Ordering::Relaxed));
     if u[0] + u[3] != 0 {
