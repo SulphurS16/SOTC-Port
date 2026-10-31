@@ -48,6 +48,15 @@ pub static COPIES: AtomicU64 = AtomicU64::new(0);
 pub static INLINE: AtomicU64 = AtomicU64::new(0);
 /// Copies queued while the copy thread slept (each wakes it; SOTC_PERF).
 pub static WAKES: AtomicU64 = AtomicU64::new(0);
+/// Copies a waiting CP made itself (`tune copy_help`; SOTC_PERF).
+pub static HELPS: AtomicU64 = AtomicU64::new(0);
+/// Copies waiting CPs are making: guest [lo, hi) and sequence number.
+static HELPED: Mutex<Vec<(u64, u64, u64)>> = Mutex::new(Vec::new());
+/// Copies finished before an earlier one (`complete`).
+static FINISHED: Mutex<std::collections::BTreeSet<u64>> = Mutex::new(std::collections::BTreeSet::new());
+
+/// The pieces large copies are queued in for waiting CPs to share.
+const HELP_PIECE: usize = 256 << 10;
 
 /// Copies up to this size are made by the CP when the copy thread sleeps
 /// (`tune copy_inline`): waking it costs more than such a copy.
@@ -71,11 +80,20 @@ pub fn copy(dst: *mut u8, src: u64, len: usize) -> u64 {
         INLINE.fetch_add(1, Ordering::Relaxed);
         return 0;
     }
+    // (`tune copy_help`: large copies in pieces, so a waiting CP can make
+    // some while the copy thread makes others -- the loads' texture copies
+    // are megabytes each, which a helper could not share.)
+    let piece = if crate::tune::get(crate::tune::COPY_HELP) != 0 { HELP_PIECE } else { usize::MAX };
     let seq = {
         let mut q = QUEUE.lock();
-        let seq = QUEUED.load(Ordering::Relaxed) + 1;
-        QUEUED.store(seq, Ordering::Release);
-        q.push_back(Job { dst, src, len, seq });
+        let (mut seq, mut off) = (0, 0);
+        while off < len {
+            let n = (len - off).min(piece);
+            seq = QUEUED.load(Ordering::Relaxed) + 1;
+            QUEUED.store(seq, Ordering::Release);
+            q.push_back(Job { dst: unsafe { dst.add(off) }, src: src + off as u64, len: n, seq });
+            off += n;
+        }
         seq
     };
     if SLEEPING.load(Ordering::SeqCst) {
@@ -85,7 +103,49 @@ pub fn copy(dst: *mut u8, src: u64, len: usize) -> u64 {
     seq
 }
 
-/// Waits until copy `seq` and all before it are done.
+/// Copy `seq` done: `DONE` moves past every copy finished in a row from it
+/// (copies finish out of order once waiting CPs help, `tune copy_help`).
+fn complete(seq: u64) {
+    {
+        let mut f = FINISHED.lock();
+        let mut done = DONE.load(Ordering::Acquire);
+        if seq == done + 1 {
+            done = seq;
+            while f.remove(&(done + 1)) {
+                done += 1;
+            }
+            DONE.store(done, Ordering::Release);
+        } else {
+            f.insert(seq);
+        }
+    }
+    if WAITERS.load(Ordering::SeqCst) != 0 {
+        let _g = DONE_LOCK.lock();
+        DONE_CV.notify_all();
+    }
+}
+
+/// The next queued copy for a waiting CP to make: not over memory the lazy
+/// write-back holds or protects (its fault would read the range back on the
+/// CP's thread), nor while the queue or that state is busy.
+fn take_for_help() -> Option<Job> {
+    let mut q = QUEUE.try_lock()?;
+    let j = q.front()?;
+    let (lo, hi) = (j.src, j.src + j.len as u64);
+    if !super::lazywb::readable(lo, hi) {
+        return None;
+    }
+    let j = q.pop_front()?;
+    // (Under the queue's lock: `reads_pending` finds it in one or the other.)
+    HELPED.lock().push((lo, hi, j.seq));
+    Some(j)
+}
+
+/// Waits until copy `seq` and all before it are done. With `tune copy_help`
+/// the waiting thread makes queued copies itself meanwhile: in loads the
+/// copy thread fell behind and the graphics CP waited for it up to ~300 ms
+/// a second, a quarter of the loads' longest submissions (run
+/// 20261031-045042).
 pub fn wait(seq: u64) {
     if DONE.load(Ordering::Acquire) >= seq {
         return;
@@ -97,8 +157,21 @@ pub fn wait(seq: u64) {
         let _q = QUEUE.lock();
         CV.notify_one();
     }
+    let help = crate::tune::get(crate::tune::COPY_HELP) != 0;
     let mut g = DONE_LOCK.lock();
     while DONE.load(Ordering::Acquire) < seq {
+        if help {
+            if let Some(j) = take_for_help() {
+                drop(g);
+                let dst = unsafe { std::slice::from_raw_parts_mut(j.dst, j.len) };
+                super::resources::copy_from_guest_with(dst, j.src, true);
+                HELPED.lock().retain(|e| e.2 != j.seq);
+                HELPS.fetch_add(1, Ordering::Relaxed);
+                complete(j.seq);
+                g = DONE_LOCK.lock();
+                continue;
+            }
+        }
         DONE_CV.wait_for(&mut g, std::time::Duration::from_micros(200));
     }
     drop(g);
@@ -112,8 +185,11 @@ pub fn reads_pending(addr: u64, len: u64) -> bool {
         return false;
     }
     let hi = addr + len.max(1);
-    if QUEUE.lock().iter().any(|j| j.src < hi && addr < j.src + j.len as u64) {
-        return true;
+    {
+        let q = QUEUE.lock();
+        if q.iter().any(|j| j.src < hi && addr < j.src + j.len as u64) || HELPED.lock().iter().any(|e| e.0 < hi && addr < e.1) {
+            return true;
+        }
     }
     let c = *CUR.lock();
     c.2 != 0 && c.0 < hi && addr < c.1
@@ -142,6 +218,8 @@ pub fn wait_overlapping(addr: u64, len: u64) {
             need = c.2;
         }
     }
+    // (Copies waiting CPs are making.)
+    need = HELPED.lock().iter().filter(|e| e.0 < hi && addr < e.1).map(|e| e.2).fold(need, u64::max);
     if need != 0 {
         wait(need);
     }
@@ -174,10 +252,6 @@ fn run() {
         super::resources::copy_from_guest_with(dst, job.src, true);
         *CUR.lock() = (0, 0, 0);
         COPIES.fetch_add(1, Ordering::Relaxed);
-        DONE.store(job.seq, Ordering::Release);
-        if WAITERS.load(Ordering::SeqCst) != 0 {
-            let _g = DONE_LOCK.lock();
-            DONE_CV.notify_all();
-        }
+        complete(job.seq);
     }
 }

@@ -325,6 +325,17 @@ pub fn without_ranges<R>(lo: u64, hi: u64, f: impl FnOnce() -> R) -> Option<R> {
     Some(f())
 }
 
+/// Whether no protected or lazily held range overlaps [lo, hi) -- a read
+/// there cannot fault into a readback (`copier`'s helpers); false while the
+/// state is busy.
+pub fn readable(lo: u64, hi: u64) -> bool {
+    if !enabled() {
+        return true;
+    }
+    let Some(g) = STATE.try_lock() else { return false };
+    !overlapping(&g, lo, hi).iter().any(|k| g.entries[k].protected || g.entries[k].lazy.is_some())
+}
+
 /// SOTC_PERF: the pages of [lo, hi) inside tracked ranges, and of those the
 /// protected (inaccessible) ones.
 pub fn tracked_pages(lo: u64, hi: u64) -> (u64, u64) {

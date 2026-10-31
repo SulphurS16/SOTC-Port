@@ -1521,8 +1521,22 @@ fn vram_pressure(usage: u64, budget: u64) -> u8 {
 }
 
 /// Frames an evictable image may go unused before it is evicted, by
-/// pressure level (from level 2 on, VRAM mirror windows too).
+/// pressure level (from level 2 on, VRAM mirror windows too), at frame rates
+/// up to `EVICT_AGE_FPS` (`evict_age`).
 const EVICT_AGE: [u64; 4] = [5400, 600, 120, 30];
+/// The frame rate `EVICT_AGE` was set at (the port ran at 5-10 fps): above
+/// it an age is that many frames' time, counted in frames at the recent
+/// rate -- at 60 fps 30 frames were half a second, and images evicted under
+/// pressure came back within frames (2,089 evicted textures needed again
+/// 11-79 frames later at ~5 fps under a 3.5 GiB budget, run
+/// 20261031-041829).
+const EVICT_AGE_FPS: f64 = 8.0;
+
+/// Eviction age in frames at pressure `level` for a frame rate `fps`.
+fn evict_age(level: usize, fps: f64) -> u64 {
+    let base = EVICT_AGE[level.min(3)];
+    if fps > EVICT_AGE_FPS { (base as f64 * fps / EVICT_AGE_FPS).round() as u64 } else { base }
+}
 
 /// Idle render targets a housekeeping pass checks for reused memory (`tune
 /// evict_targets`).
@@ -3939,6 +3953,11 @@ pub struct Renderer {
     vbind: FastMap<(u64, u64), VBind>,
     /// The stale index's last snapshot this renderer took (`STALE_SNAP`).
     stale_snap: Option<std::sync::Arc<StaleSnap>>,
+    /// Set and pipeline layouts by binding structure (`layouts`).
+    layout_cache: FastMap<Vec<u32>, (vk::DescriptorSetLayout, vk::PipelineLayout)>,
+    /// `recent_fps`: frame and time of its last measure, and the rate.
+    fps_mark: Option<(u64, std::time::Instant)>,
+    fps: f64,
     /// `ImgState::ready_bases` answers this renderer had, with their CPU
     /// epoch (`texture_upload_estimate` without the shared state; `tune
     /// img_fast`).
@@ -6158,6 +6177,9 @@ impl Renderer {
         memo_seen: smallvec::SmallVec::new(),
         vbind: FastMap::default(),
         stale_snap: None,
+        layout_cache: FastMap::default(),
+        fps_mark: None,
+        fps: 0.0,
         ready_local: FastMap::default(),
         tex_memo_hits: 0,
         tex_path: 0,
@@ -7011,6 +7033,54 @@ impl Renderer {
         let m = unsafe { ctx().device.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(spirv), None) }.map_err(|e| format!("vkCreateShaderModule: {e}"))?;
         self.modules.insert(key, m);
         Ok(m)
+    }
+
+    /// The set and pipeline layouts for `stages`: one pair per binding
+    /// structure, kept with the renderer (`tune layout_cache`). Each new
+    /// pipeline made its own pair -- hundreds in a load, ~5% of the graphics
+    /// thread in the loads' longest submissions (run 20261031-045042). The
+    /// renderer's layouts are never destroyed, so pipelines can share them.
+    fn layouts(&mut self, stages: &[&Prepared]) -> Result<(vk::DescriptorSetLayout, vk::PipelineLayout), String> {
+        let cache = crate::tune::get(crate::tune::LAYOUT_CACHE) != 0;
+        // (What `set_layout_of` builds from: the stages, their bindings'
+        // numbers and descriptor types, the push mode.)
+        let mut key: Vec<u32> = Vec::with_capacity(48);
+        if cache {
+            key.push(crate::tune::get(crate::tune::PUSH_DESC) as u32);
+            for p in stages {
+                let stage = match p.stage {
+                    Stage::Vertex => 0,
+                    Stage::Fragment => 1,
+                    Stage::Compute => 2,
+                };
+                let tess = match p.tess {
+                    TessRole::None => 0,
+                    TessRole::Ls => 1,
+                    TessRole::Hs => 2,
+                    TessRole::Ds => 3,
+                };
+                key.push(stage | tess << 4 | 0x8000_0000);
+                for b in &p.translated.out.bindings {
+                    let ty = match b.kind {
+                        BindingKind::Image(_) => 1,
+                        BindingKind::StorageImage(_) => 2,
+                        BindingKind::Sampler(_) => 3,
+                        _ => 0,
+                    };
+                    key.push(b.binding << 2 | ty);
+                }
+            }
+            if let Some(&pair) = self.layout_cache.get(&key) {
+                return Ok(pair);
+            }
+        }
+        let set_layout = self.set_layout(stages)?;
+        let layouts = [set_layout];
+        let layout = unsafe { ctx().device.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().set_layouts(&layouts), None) }.map_err(|e| e.to_string())?;
+        if cache {
+            self.layout_cache.insert(key, (set_layout, layout));
+        }
+        Ok((set_layout, layout))
     }
 
     fn set_layout(&mut self, stages: &[&Prepared]) -> Result<vk::DescriptorSetLayout, String> {
@@ -14726,9 +14796,7 @@ impl Renderer {
         if let Some(p) = ps {
             stages_p.push(p);
         }
-        let set_layout = self.set_layout(&stages_p)?;
-        let layouts = [set_layout];
-        let layout = unsafe { c.device.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().set_layouts(&layouts), None) }.map_err(|e| e.to_string())?;
+        let (set_layout, layout) = self.layouts(&stages_p)?;
         let t0 = std::time::Instant::now();
         // (`tune pipe_async`: the driver's compile on a worker; the modules
         // and the layout stay alive with the renderer.)
@@ -15001,11 +15069,8 @@ impl Renderer {
     fn tess_dispatch(&mut self, p: &Prepared, groups: u32) -> Result<(), String> {
         let key = p.translated.key_hash ^ p.addr ^ push_mode_key();
         if !self.cs_pipes.contains_key(&key) {
-            let c = ctx();
             let m = self.translated_module(key, &p.translated.spirv)?;
-            let set_layout = self.set_layout(&[p])?;
-            let layouts = [set_layout];
-            let layout = unsafe { c.device.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().set_layouts(&layouts), None) }.map_err(|e| e.to_string())?;
+            let (set_layout, layout) = self.layouts(&[p])?;
             let pipeline = compute_pipeline(m, layout, vk::PipelineCreateFlags::empty(), p.translated.out.wave64)?;
             self.cs_pipes.insert(key, Pipe { pipeline, layout, set_layout, slot: None });
         }
@@ -15232,16 +15297,42 @@ impl Renderer {
         }
         if !self.cs_pipes.contains_key(&key) {
             let c = ctx();
-            let m = self.translated_module(key, &cs.translated.spirv)?;
-            let set_layout = self.set_layout(&[&cs])?;
-            let layouts = [set_layout];
-            let layout = unsafe { c.device.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().set_layouts(&layouts), None) }.map_err(|e| e.to_string())?;
+            let (set_layout, layout) = self.layouts(&[&cs])?;
             let t0 = std::time::Instant::now();
             // (`tune pipe_async`: compiled by a worker, bound once made.)
             let (pipeline, slot) = if super::pcompile::workers() > 0 && !shaders::compile_probe() {
                 let (ca, words, w64) = (cs.addr, cs.translated.spirv.words(), cs.translated.out.wave64);
-                (vk::Pipeline::null(), Some(super::pcompile::spawn(Box::new(move || timed_compile("compute", ca, 0, words, false, || compute_pipeline(m, layout, vk::PipelineCreateFlags::DISPATCH_BASE, w64))), true)))
+                // (`tune module_on_worker`: the worker makes the module too --
+                // unpacked and parsed there -- and destroys it once the
+                // pipeline is made: a compute key's module serves its one
+                // pipeline (`cs_pipes` keeps them). On the graphics thread
+                // module creation was ~6% of the loads' longest
+                // submissions, run 20261031-045042.)
+                let made = match self.modules.get(&key).copied() {
+                    Some(m) => Some(m),
+                    None if crate::tune::get(crate::tune::MODULE_ON_WORKER) != 0 => None,
+                    None => Some(self.translated_module(key, &cs.translated.spirv)?),
+                };
+                let spirv = cs.translated.spirv.clone();
+                (
+                    vk::Pipeline::null(),
+                    Some(super::pcompile::spawn(
+                        Box::new(move || {
+                            let (m, own) = match made {
+                                Some(m) => (m, false),
+                                None => (ahead_module(&spirv.unpack())?, true),
+                            };
+                            let r = timed_compile("compute", ca, 0, words, false, || compute_pipeline(m, layout, vk::PipelineCreateFlags::DISPATCH_BASE, w64));
+                            if own {
+                                unsafe { ctx().device.destroy_shader_module(m, None) };
+                            }
+                            r
+                        }),
+                        true,
+                    )),
+                )
             } else {
+                let m = self.translated_module(key, &cs.translated.spirv)?;
                 let (ca, words, w64) = (cs.addr, cs.translated.spirv.words(), cs.translated.out.wave64);
                 (timed_compile("compute", ca, 0, words, false, || compute_pipeline(m, layout, vk::PipelineCreateFlags::DISPATCH_BASE, w64))?, None)
             };
@@ -17174,6 +17265,21 @@ impl Renderer {
     /// images unused for `EVICT_AGE` frames -- textures from areas left
     /// behind would otherwise accumulate until the OS pages video memory --
     /// and, under pressure, idle VRAM mirror windows.
+    /// The frame rate over at least the last two seconds (housekeeping's
+    /// frames over its wall time; 0 until known).
+    fn recent_fps(&mut self, frame: u64) -> f64 {
+        let now = std::time::Instant::now();
+        match self.fps_mark {
+            Some((f0, t0)) if now.duration_since(t0).as_secs_f64() >= 2.0 => {
+                self.fps = frame.saturating_sub(f0) as f64 / now.duration_since(t0).as_secs_f64();
+                self.fps_mark = Some((frame, now));
+            }
+            None => self.fps_mark = Some((frame, now)),
+            _ => {}
+        }
+        self.fps
+    }
+
     pub fn housekeeping(&mut self) {
         self.free_retired();
         let frame = super::FRAMES.load(std::sync::atomic::Ordering::Relaxed);
@@ -17207,7 +17313,8 @@ impl Renderer {
             }
             img!(self).image_pool_n = 0;
         }
-        let age = forced.unwrap_or(EVICT_AGE[self.pressure as usize]);
+        let fps = self.recent_fps(frame);
+        let age = forced.unwrap_or_else(|| evict_age(self.pressure as usize, fps));
         // (Not recording: every command of this renderer using these has been
         // submitted; the other renderer's: `retire_shared`.)
         let seq = self.last_seq;
@@ -19007,6 +19114,15 @@ mod tests {
         assert_eq!(c(vk::Format::R16G16_SFLOAT, &[0x00, 0x3C, 0x00, 0xB8]), Some([1.0, -0.5, 0.0, 0.0]));
         assert_eq!(c(vk::Format::R32_SFLOAT, &3.25f32.to_le_bytes()), Some([3.25, 0.0, 0.0, 0.0]));
         assert_eq!(c(vk::Format::R8G8B8A8_UNORM, &[0; 8]), None);
+    }
+
+    #[test]
+    fn eviction_ages_keep_their_time_above_the_rate_they_were_set_at() {
+        assert_eq!(evict_age(3, 5.0), 30);
+        assert_eq!(evict_age(3, 0.0), 30);
+        assert_eq!(evict_age(3, 60.0), 225);
+        assert_eq!(evict_age(0, 60.0), 40500);
+        assert_eq!(evict_age(7, 8.0), 30);
     }
 
     #[test]

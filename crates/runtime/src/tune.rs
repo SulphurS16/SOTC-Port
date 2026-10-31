@@ -1698,8 +1698,17 @@ pub const IMG_FAST: usize = 253;
 /// the sorted index without the memory model (`render::StaleSnap`; 1, 0
 /// under the memory model each time).
 pub const STALE_FAST: usize = 254;
+/// A CP waiting for its batch's ring copies makes queued ones itself
+/// (`copier::wait`; 1, 0 waits for the copy thread).
+pub const COPY_HELP: usize = 255;
+/// Pipelines with the same binding structure share their set and pipeline
+/// layouts (`Renderer::layouts`; 1, 0 a pair per pipeline).
+pub const LAYOUT_CACHE: usize = 256;
+/// Compute pipelines compiled by a worker get their shader module made there
+/// too (`Renderer` compute path; 1, 0 made by the CP first).
+pub const MODULE_ON_WORKER: usize = 257;
 
-const TABLE: [(&str, &str, i64); 255] = [
+const TABLE: [(&str, &str, i64); 258] = [
     ("inbatch", "SOTC_INBATCH_WAITS", 1),
     ("batch_max", "SOTC_BATCH_MAX", 128),
     ("batch_idle", "SOTC_BATCH_IDLE", 64),
@@ -1955,6 +1964,9 @@ const TABLE: [(&str, &str, i64); 255] = [
     ("ana_cache", "SOTC_ANA_CACHE", 1),
     ("img_fast", "SOTC_IMG_FAST", 1),
     ("stale_fast", "SOTC_STALE_FAST", 1),
+    ("copy_help", "SOTC_COPY_HELP", 1),
+    ("layout_cache", "SOTC_LAYOUT_CACHE", 1),
+    ("module_on_worker", "SOTC_MODULE_ON_WORKER", 1),
 ];
 const UNSET: i64 = i64::MIN;
 static VALUES: [AtomicI64; TABLE.len()] = [const { AtomicI64::new(UNSET) }; TABLE.len()];
