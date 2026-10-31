@@ -10493,6 +10493,43 @@ impl Renderer {
                     _ => true,
                 })
                 .collect();
+            // (`tune lazy_split`: spans `source` could not answer whole --
+            // over part of a held range, or its hot blocks -- take their held
+            // parts as above and only the rest from guest memory,
+            // `lazywb::sources`.)
+            let spans: Vec<(u64, u64)> = if crate::tune::get(crate::tune::LAZY_SPLIT) == 0 {
+                spans
+            } else {
+                let mut parts: smallvec::SmallVec<[(u64, u64, vk::Buffer, u64); 4]> = smallvec::SmallVec::new();
+                let mut rest = Vec::with_capacity(spans.len());
+                for (off, end) in spans {
+                    super::lazywb::sources(wlo + off, end - off, &mut parts);
+                    let (mut cur, mut split) = (off, false);
+                    for &(lo, hi, b, s) in &parts {
+                        let (po, pe) = (lo - wlo, hi - wlo);
+                        if b == vbuf && s == po {
+                            // (This window holds it.)
+                        } else if b != vbuf && mem!(self).vcache.as_ref().is_some_and(|vc| vc.live(b)) {
+                            held.push((b, vk::BufferCopy { src_offset: s, dst_offset: po, size: pe - po }));
+                        } else {
+                            continue;
+                        }
+                        split = true;
+                        super::lazywb::SPLIT[3].fetch_add(pe - po, std::sync::atomic::Ordering::Relaxed);
+                        if po > cur {
+                            rest.push((cur, po));
+                        }
+                        cur = pe;
+                    }
+                    if split {
+                        super::lazywb::SPLIT[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    if cur < end {
+                        rest.push((cur, end));
+                    }
+                }
+                rest
+            };
             let (src, regions) = if spans.is_empty() {
                 (vbuf, Vec::new())
             } else if ctx().ext_host.is_some() {
@@ -11734,6 +11771,17 @@ impl Renderer {
         // window, guest memory stale and inaccessible. Copied from the window
         // on the GPU, first of the forwards, instead of read on the CPU.)
         let lazy_src = super::lazywb::source(base, size).filter(|&(b, _)| mem!(self).vcache.as_ref().is_some_and(|vc| vc.live(b)));
+        // (`tune lazy_split`: over part of a held range, or over its hot
+        // blocks, the held parts from their windows too and only the rest
+        // from guest memory, `lazywb::sources`.)
+        let mut parts: smallvec::SmallVec<[(u64, u64, vk::Buffer, u64); 4]> = smallvec::SmallVec::new();
+        if lazy_src.is_none() && crate::tune::get(crate::tune::LAZY_SPLIT) != 0 {
+            super::lazywb::sources(base, size, &mut parts);
+            let vc = mem!(self).vcache.as_ref();
+            if !parts.iter().all(|p| vc.is_some_and(|vc| vc.live(p.2))) {
+                parts.clear();
+            }
+        }
         let t0 = perf_now();
         let tc = tsc();
         match lazy_src {
@@ -11741,16 +11789,33 @@ impl Renderer {
                 super::lazywb::SOURCED[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 super::lazywb::SOURCED[1].fetch_add(size, std::sync::atomic::Ordering::Relaxed);
             }
+            None if !parts.is_empty() => {
+                let mut cur = base;
+                for &(lo, hi, _, _) in &parts {
+                    if lo > cur {
+                        self.ring_copy(off + (cur - base), cur, lo - cur);
+                    }
+                    cur = hi;
+                }
+                if cur < base + size {
+                    self.ring_copy(off + (cur - base), cur, base + size - cur);
+                }
+                super::lazywb::SPLIT[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                super::lazywb::SPLIT[1].fetch_add(parts.iter().map(|p| p.1 - p.0).sum::<u64>(), std::sync::atomic::Ordering::Relaxed);
+            }
             None => self.ring_copy(off, base, size),
         }
         let tc = bpart(12, tc);
         if let Some(t0) = t0 {
             self.prof[2] += t0.elapsed();
         }
-        let regions: Vec<(vk::Buffer, vk::BufferCopy)> = if lazy_src.is_none() && inflight.is_empty() && !wb_maybe(&self.cx, base, size) {
+        let regions: Vec<(vk::Buffer, vk::BufferCopy)> = if lazy_src.is_none() && parts.is_empty() && inflight.is_empty() && !wb_maybe(&self.cx, base, size) {
             Vec::new()
         } else {
-            let first = lazy_src.map(|(b, src)| (b, vk::BufferCopy { src_offset: src, dst_offset: off, size }));
+            let first: smallvec::SmallVec<[(vk::Buffer, vk::BufferCopy); 4]> = match lazy_src {
+                Some((b, src)) => smallvec::smallvec![(b, vk::BufferCopy { src_offset: src, dst_offset: off, size })],
+                None => parts.iter().map(|&(lo, hi, b, src)| (b, vk::BufferCopy { src_offset: src, dst_offset: off + (lo - base), size: hi - lo })).collect(),
+            };
             first
                 .into_iter()
                 .chain(

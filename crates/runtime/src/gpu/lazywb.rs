@@ -193,6 +193,10 @@ static ACTIVE: AtomicBool = AtomicBool::new(false);
 /// copy-ins left out (the window being filled holds it); copy-ins copied
 /// from another window on the GPU.
 pub static SOURCED: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+/// Uploads and copy-in spans `source` could not answer whole that took held
+/// parts from windows (`sources`, `tune lazy_split`): uploads, their bytes
+/// from windows; copy-in spans, their bytes from windows.
+pub static SPLIT: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 /// Skips are numbered as they are decided; the newest whose batch has been
 /// submitted.
 static SUBMITTED: AtomicU64 = AtomicU64::new(0);
@@ -1083,6 +1087,47 @@ pub fn source(addr: u64, len: u64) -> Option<(vk::Buffer, u64)> {
     Some((buf, off + (addr - lo)))
 }
 
+/// The parts of [addr, addr+len) whose newest copy a lazy write-back holds
+/// in a mirror window, its hot blocks left out (guest memory has those):
+/// (start, end, window buffer, its offset there), in address order, into
+/// `out` (`tune lazy_split`). `source` answers only a range wholly inside
+/// one held range and clear of its hot blocks; any other upload or copy-in
+/// over held data read guest memory and faulted, block by block or the
+/// whole range brought back (~90% of the touches in loads were our copy
+/// thread's, run 20261031-193440). Uses the index (`tune lazy_index`).
+pub fn sources(addr: u64, len: u64, out: &mut smallvec::SmallVec<[(u64, u64, vk::Buffer, u64); 4]>) {
+    out.clear();
+    if !active() || len == 0 || crate::tune::get(crate::tune::LAZY_SOURCE) == 0 || crate::tune::get(crate::tune::LAZY_INDEX) == 0 {
+        return;
+    }
+    let end = addr + len;
+    let g = lock_timed(&SOURCES);
+    // (Held ranges do not overlap: from the last one starting below the end
+    // back to the first ending past the start.)
+    let mut found: smallvec::SmallVec<[(u64, &Src); 4]> = smallvec::SmallVec::new();
+    for (&lo, s) in g.range(..end).rev() {
+        if s.end <= addr {
+            break;
+        }
+        found.push((lo, s));
+    }
+    for &(lo, s) in found.iter().rev() {
+        let (a, b) = (lo.max(addr), s.end.min(end));
+        let mut hot: smallvec::SmallVec<[(u64, u64); HOT_MAX]> = s.hot.iter().map(|&h| block_of(lo, s.end, h)).filter(|&(h0, h1)| h0 < b && a < h1).collect();
+        hot.sort_unstable();
+        let mut cur = a;
+        for (h0, h1) in hot {
+            if h0 > cur {
+                out.push((cur, h0, s.buf, s.off + (cur - lo)));
+            }
+            cur = cur.max(h1);
+        }
+        if cur < b {
+            out.push((cur, b, s.buf, s.off + (cur - lo)));
+        }
+    }
+}
+
 /// Locks `m` for `source`, counting the times it was held and the wait
 /// (`SOURCE_WAITS`).
 fn lock_timed<T>(m: &'static parking_lot::Mutex<T>) -> parking_lot::MutexGuard<'static, T> {
@@ -1125,7 +1170,7 @@ pub fn report() {
     let lazy = g.entries.values().filter(|e| e.lazy.is_some()).count();
     let eager_for_good = g.entries.values().filter(|e| e.strikes >= MAX_STRIKES).count();
     crate::info!(
-        "lazy write-backs: {} skipped ({} MiB; hot blocks of them copied out {} MiB), {} faults ({} freed a block alone), {} file I/O touches, {} readbacks ({} MiB, {} ms; their GPU copies on the readback queue {}, {} ms, on the main queue {}, {} ms; guest threads held {} times: stopping {} ms, installing {} ms, resuming {} ms, threads left in gated waits {}), {} waits for submission, {} protection changes; {} ranges tracked, {} lazy now, {} eager for good ({} watched again); from mirror windows instead of guest memory: uploads {} ({} MiB), copy-ins left out {} ({} MiB), copy-ins from another window {} ({} MiB)",
+        "lazy write-backs: {} skipped ({} MiB; hot blocks of them copied out {} MiB), {} faults ({} freed a block alone), {} file I/O touches, {} readbacks ({} MiB, {} ms; their GPU copies on the readback queue {}, {} ms, on the main queue {}, {} ms; guest threads held {} times: stopping {} ms, installing {} ms, resuming {} ms, threads left in gated waits {}), {} waits for submission, {} protection changes; {} ranges tracked, {} lazy now, {} eager for good ({} watched again); from mirror windows instead of guest memory: uploads {} ({} MiB), copy-ins left out {} ({} MiB), copy-ins from another window {} ({} MiB); held parts of other ranges: uploads {} ({} MiB), copy-in spans {} ({} MiB)",
         s.lazy_writebacks,
         s.lazy_bytes >> 20,
         s.hot_bytes >> 20,
@@ -1155,7 +1200,11 @@ pub fn report() {
         SOURCED[2].load(Ordering::Relaxed),
         SOURCED[3].load(Ordering::Relaxed) >> 20,
         SOURCED[4].load(Ordering::Relaxed),
-        SOURCED[5].load(Ordering::Relaxed) >> 20
+        SOURCED[5].load(Ordering::Relaxed) >> 20,
+        SPLIT[0].load(Ordering::Relaxed),
+        SPLIT[1].load(Ordering::Relaxed) >> 20,
+        SPLIT[2].load(Ordering::Relaxed),
+        SPLIT[3].load(Ordering::Relaxed) >> 20
     );
     let u: [u64; 5] = std::array::from_fn(|i| UNLOCKED_STATS[i].load(Ordering::Relaxed));
     if u[0] + u[3] != 0 {

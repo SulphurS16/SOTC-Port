@@ -1747,8 +1747,19 @@ pub const CLOSE_COPIES: usize = 261;
 /// compiles 146 against 333 and 346 ms over the five loads (at like clocks
 /// 59 against 109 ms in two of them) -- more than the inflates had cost.
 pub const SPIRV_LAZY: usize = 262;
+/// Uploads and mirror copy-ins over data a lazy write-back holds that
+/// `lazywb::source` cannot answer whole -- part of a held range, or one with
+/// hot blocks -- take the held parts from their windows on the GPU and only
+/// the rest from guest memory (`lazywb::sources`; 0: all from guest memory,
+/// faulting the held pages back). Loads of Quadratus and Gaius alternated,
+/// three rounds (run 20261031-195718, ~750 MHz after the first): readbacks
+/// 47 / 89 and 158 / 153 a load with 0 against 133 / 59 and 164 / 138 with
+/// 1, worst frames and time in long frames level -- the copier's faults
+/// that remain come after the upload was planned (a range made lazy while
+/// its copy waited), the rest from the title and the CP's own reads: off.
+pub const LAZY_SPLIT: usize = 263;
 
-const TABLE: [(&str, &str, i64); 263] = [
+const TABLE: [(&str, &str, i64); 264] = [
     ("inbatch", "SOTC_INBATCH_WAITS", 1),
     ("batch_max", "SOTC_BATCH_MAX", 128),
     ("batch_idle", "SOTC_BATCH_IDLE", 64),
@@ -2012,6 +2023,7 @@ const TABLE: [(&str, &str, i64); 263] = [
     ("hold_gate", "SOTC_HOLD_GATE", 1),
     ("close_copies", "SOTC_CLOSE_COPIES", 0),
     ("spirv_lazy", "SOTC_SPIRV_LAZY", 0),
+    ("lazy_split", "SOTC_LAZY_SPLIT", 0),
 ];
 const UNSET: i64 = i64::MIN;
 static VALUES: [AtomicI64; TABLE.len()] = [const { AtomicI64::new(UNSET) }; TABLE.len()];
