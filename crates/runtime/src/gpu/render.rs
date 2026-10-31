@@ -1548,6 +1548,11 @@ const TRIM_PER_PASS: usize = 4096;
 
 /// Image blocks a housekeeping pass drains at most (`tune block_drain`).
 const DRAIN_PER_PASS: usize = 8;
+/// `tune block_drain 2`: blocks with images in use a pass drains at most,
+/// and the bytes of images they may hold together (re-uploaded at their
+/// next use).
+const DRAIN_HOT_PER_PASS: usize = 2;
+const DRAIN_HOT_BYTES: u64 = 16 << 20;
 
 /// `vcache_trim`: blocks released, their bytes, taken back before their
 /// unbind went out, fills declined while an unbind was in flight, unbinds
@@ -4062,8 +4067,10 @@ pub struct Renderer {
     /// their memory reused by the CPU, and those over unmapped memory.
     pub released_targets: (u64, u64),
     /// Image blocks `housekeeping` drained (`tune block_drain`) and the
-    /// images evicted for it.
+    /// images evicted for it; of them, blocks with images in use and those
+    /// images (`block_drain 2`).
     drained: (u64, u64),
+    drained_hot: (u64, u64),
     /// Texture validations settled by comparing shared edge pages.
     edge_skips: u64,
     /// The shared memory model's guard while this renderer uses it (`mem!`):
@@ -6235,6 +6242,7 @@ impl Renderer {
         reused_targets: 0,
         released_targets: (0, 0),
         drained: (0, 0),
+        drained_hot: (0, 0),
         edge_skips: 0,
         mem_g: None,
         img_g: None,
@@ -6444,7 +6452,8 @@ impl Renderer {
                 p.give(blocks);
             }
             for (k, p) in pooled {
-                if img!(self).image_pool_n < IMAGE_POOL_MAX && self.pressure < 2 {
+                // (Not into the pool from a block being emptied: it would keep it.)
+                if img!(self).image_pool_n < IMAGE_POOL_MAX && self.pressure < 2 && !p.block().is_some_and(super::suballoc::draining) {
                     img!(self).image_pool.entry(k).or_default().push(p);
                     img!(self).image_pool_n += 1;
                 } else {
@@ -17463,33 +17472,82 @@ impl Renderer {
         // destroyed, so the block is released (`suballoc::free`). A few
         // images kept most blocks: 42 blocks of 64 MiB held 669 MiB of
         // images at Barba (run 20261027-172557), 27 of them under 25%.
+        // (`tune block_drain 2`: also blocks under a quarter used whose images
+        // are all evictable but some in use, the fewest bytes first, at most
+        // `DRAIN_HOT_PER_PASS` and `DRAIN_HOT_BYTES` of images a pass: those
+        // images come back at their next use, into fuller blocks. Evicting
+        // single images out of blocks frees no memory -- a block is released
+        // only once empty -- so under pressure 1-2 the oldest-first evictions
+        // went on while usage stayed at 78-84% of the budget: Kuromori's
+        // arena kept 45 blocks (2,880 MiB) for 729 MiB of images, 27 of them
+        // under a quarter used, and each load evicted 162-663 textures, 181-
+        // 469 needed again (run 20261031-084906).)
         let mut drain: FastSet<ImageKey> = FastSet::default();
-        if (self.pressure >= 1 || forced.is_some()) && evict_images && crate::tune::get(crate::tune::BLOCK_DRAIN) != 0 {
-            let sparse: FastSet<u32> = super::suballoc::block_use().into_iter().filter(|&(_, used)| used * 4 < super::suballoc::BLOCK_BYTES).map(|(id, _)| id).collect();
+        let drain_mode = crate::tune::get(crate::tune::BLOCK_DRAIN);
+        if (self.pressure >= 1 || forced.is_some()) && evict_images && drain_mode != 0 {
+            let sparse: FastMap<u32, u64> = super::suballoc::block_use().into_iter().filter(|&(_, used)| used * 4 < super::suballoc::BLOCK_BYTES).collect();
             if !sparse.is_empty() {
-                let mut per: FastMap<u32, (Vec<ImageKey>, bool)> = FastMap::default();
+                // (Per block: its images, all evictable and idle for the age,
+                // all evictable.)
+                let mut per: FastMap<u32, (Vec<ImageKey>, bool, bool)> = FastMap::default();
                 for (k, i) in &img!(self).images {
-                    let Some(b) = i.memory.block().filter(|b| sparse.contains(b)) else { continue };
-                    let e = per.entry(b).or_insert((Vec::new(), true));
+                    let Some(b) = i.memory.block().filter(|b| sparse.contains_key(b)) else { continue };
+                    let e = per.entry(b).or_insert((Vec::new(), true, true));
                     e.0.push(*k);
-                    e.1 &= evictable(k, i) && i.last_used + age <= frame;
+                    let ev = evictable(k, i);
+                    e.1 &= ev && i.last_used + age <= frame;
+                    e.2 &= ev;
                 }
                 let mut blocks: FastSet<u32> = FastSet::default();
-                for (b, (keys, ok)) in per {
-                    if ok && blocks.len() < DRAIN_PER_PASS {
+                let mut hot: Vec<(u64, u32)> = Vec::new();
+                for (&b, (keys, idle, ev)) in &per {
+                    if *idle && blocks.len() < DRAIN_PER_PASS {
                         blocks.insert(b);
-                        drain.extend(keys);
+                        drain.extend(keys.iter().copied());
+                    } else if *ev && !*idle {
+                        hot.push((sparse[&b], b));
+                    }
+                }
+                // (From pressure 2: at 1 -- 70-85% of the budget, an 8 GB
+                // card's usual state -- they lowered usage 3-8 points but
+                // evicted no fewer textures overall and sent 150-200 in use
+                // back at once over a sweep, runs 20261031-100011, -102844.)
+                if drain_mode >= 2 && self.pressure >= 2 {
+                    hot.sort_unstable();
+                    let (mut n, mut bytes) = (0usize, 0u64);
+                    for (used, b) in hot {
+                        if n >= DRAIN_HOT_PER_PASS || bytes + used > DRAIN_HOT_BYTES {
+                            break;
+                        }
+                        // (Only where its images fit into fuller blocks; their
+                        // alignment is not kept: 64 KiB, the largest images
+                        // ask for here.)
+                        let sizes: Vec<(u64, u64)> = {
+                            let im = img!(self);
+                            per[&b].0.iter().filter_map(|k| im.images.get(k).map(|i| (i.memory.size, 64 << 10))).collect()
+                        };
+                        if !super::suballoc::fits_elsewhere(b, &sizes) {
+                            continue;
+                        }
+                        n += 1;
+                        bytes += used;
+                        blocks.insert(b);
+                        let keys = &per[&b].0;
+                        drain.extend(keys.iter().copied());
+                        self.drained_hot.0 += 1;
+                        self.drained_hot.1 += keys.len() as u64;
                     }
                 }
                 // (Blocks holding pooled images alone drain too.)
                 for p in img!(self).image_pool.values().flatten() {
-                    if let Some(b) = p.block().filter(|b| sparse.contains(b)) {
+                    if let Some(b) = p.block().filter(|b| sparse.contains_key(b)) {
                         if blocks.len() < DRAIN_PER_PASS {
                             blocks.insert(b);
                         }
                     }
                 }
                 if !blocks.is_empty() {
+                    super::suballoc::drain(&blocks.iter().copied().collect::<Vec<_>>());
                     let mut gone = 0;
                     for v in img!(self).image_pool.values_mut() {
                         let (keep, out): (Vec<_>, Vec<_>) = std::mem::take(v).into_iter().partition(|p| !p.block().is_some_and(|b| blocks.contains(&b)));
@@ -17706,7 +17764,7 @@ impl Renderer {
         let touched: u64 = wins.iter().map(|w| w.1).sum();
         let wins: Vec<String> = wins.iter().map(|w| format!("{:#x} {}/{}/{}", w.0, w.1 >> 20, w.2 >> 20, w.3 >> 20)).collect();
         format!(
-            "VRAM: {} images {} MiB (textures {} MiB, GPU-written {} MiB, shadow copies {} MiB), mirrors {} MiB ({} MiB ever bound; per window MiB bound/valid/allocated: {}), element maps {} MiB; evicted {} images ({} MiB) so far, {} needed again (after {} frames on average); idle render targets released {} (memory reused) + {} (unmapped); mirror blocks of stale pages released {} MiB ({} blocks taken back before their unbind, {} fills declined during one); image blocks drained {} ({} images evicted for it){pool}{budget}",
+            "VRAM: {} images {} MiB (textures {} MiB, GPU-written {} MiB, shadow copies {} MiB), mirrors {} MiB ({} MiB ever bound; per window MiB bound/valid/allocated: {}), element maps {} MiB; evicted {} images ({} MiB) so far, {} needed again (after {} frames on average); idle render targets released {} (memory reused) + {} (unmapped); mirror blocks of stale pages released {} MiB ({} blocks taken back before their unbind, {} fills declined during one); image blocks drained {} ({} images evicted for it; with images in use {}, {} images){pool}{budget}",
             img!(self).images.len(),
             img!(self).image_bytes >> 20,
             tex >> 20,
@@ -17726,7 +17784,9 @@ impl Renderer {
             MIRROR_TRIM_STATS[2].load(std::sync::atomic::Ordering::Relaxed),
             MIRROR_TRIM_STATS[3].load(std::sync::atomic::Ordering::Relaxed),
             self.drained.0,
-            self.drained.1
+            self.drained.1,
+            self.drained_hot.0,
+            self.drained_hot.1
         )
     }
 

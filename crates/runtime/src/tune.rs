@@ -1406,8 +1406,11 @@ pub const ALLOC_FULLEST: usize = 211;
 /// Under VRAM pressure, image blocks under a quarter used whose images are
 /// all evictable and idle for the eviction age are emptied -- those images
 /// evicted, pooled ones there destroyed -- so the block is released
-/// (`render::housekeeping`; `SOTC_BLOCK_DRAIN`, 1; 0: blocks go only when
-/// their last image does).
+/// (`render::housekeeping`; `SOTC_BLOCK_DRAIN`; 0: blocks go only when
+/// their last image does). 2: also, from pressure 2 and a few a pass,
+/// those whose evictable images are in use (re-uploaded at their next use,
+/// where they fit into fuller blocks): lower usage, a few more re-uploads --
+/// not shown to pay on an 8 GB card or under a 3.5 GB budget (STATUS gap 7).
 pub const BLOCK_DRAIN: usize = 212;
 
 /// Size in MiB of the device allocations sparse mirror blocks are cut from

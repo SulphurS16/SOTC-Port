@@ -106,6 +106,8 @@ struct Block {
     /// Ranges in use and their bytes.
     ranges: u32,
     used: u64,
+    /// Being emptied (`drain`): new images go elsewhere until it is.
+    draining: bool,
 }
 
 #[derive(Default)]
@@ -160,7 +162,7 @@ pub fn alloc(c: &Ctx, image: vk::Image, req: vk::MemoryRequirements, dedicated: 
         // (The fullest block that holds it - `tune alloc_fullest`: emptier
         // blocks drain and are released - else the first.)
         let fullest = crate::tune::get(crate::tune::ALLOC_FULLEST) != 0;
-        let usable = |blk: &Block| blk.ty == ty && blk.target == target && blk.free.fits(req.size, req.alignment);
+        let usable = |blk: &Block| blk.ty == ty && blk.target == target && !blk.draining && blk.free.fits(req.size, req.alignment);
         let pick = if fullest {
             b.blocks.iter().filter(|(_, blk)| usable(blk)).max_by_key(|&(&id, blk)| (blk.used, std::cmp::Reverse(id))).map(|(&id, _)| id)
         } else {
@@ -180,7 +182,7 @@ pub fn alloc(c: &Ctx, image: vk::Image, req: vk::MemoryRequirements, dedicated: 
             let mut free = Ranges::default();
             free.give(0, BLOCK);
             let offset = free.take(req.size, req.alignment).expect("a new block holds the image");
-            b.blocks.insert(id, Block { memory, ty, target, free, ranges: 1, used: req.size });
+            b.blocks.insert(id, Block { memory, ty, target, free, ranges: 1, used: req.size, draining: false });
             return Ok(ImageMem { memory, offset, size: req.size, block: id });
         }
     }
@@ -202,6 +204,7 @@ pub fn free(c: &Ctx, m: ImageMem) {
     blk.ranges -= 1;
     blk.used -= m.size;
     if blk.ranges == 0 {
+        blk.draining = false;
         // (One empty block per memory type and class stays for the next
         // images.)
         let (ty, target) = (blk.ty, blk.target);
@@ -212,6 +215,52 @@ pub fn free(c: &Ctx, m: ImageMem) {
             }
         }
     }
+}
+
+/// Blocks `ids` are being emptied (the renderer evicted their images): no
+/// new image goes there, so they are released once the GPU is done with the
+/// old ones.
+pub fn drain(ids: &[u32]) {
+    let mut g = BLOCKS.lock();
+    let Some(b) = g.as_mut() else { return };
+    for id in ids {
+        if let Some(blk) = b.blocks.get_mut(id) {
+            blk.draining = blk.ranges != 0;
+        }
+    }
+}
+
+/// Whether images of `sizes` (bytes, alignment) -- block `id`'s -- would all
+/// find room in fuller blocks of its memory type and class (the fullest
+/// first, largest image first): emptying it then needs no new block. Without
+/// this, textures in use evicted with a drained block came back into a new
+/// or near-empty block, drained again the next pass (the same three 2048x2048
+/// textures every ~2 s at Gaius, run 20261031-100011).
+pub fn fits_elsewhere(id: u32, sizes: &[(u64, u64)]) -> bool {
+    let g = BLOCKS.lock();
+    let Some(b) = g.as_ref() else { return false };
+    let Some(me) = b.blocks.get(&id) else { return false };
+    let others: Vec<(u64, Ranges)> = b
+        .blocks
+        .iter()
+        .filter(|&(&o, blk)| o != id && blk.ty == me.ty && blk.target == me.target && !blk.draining && blk.used > me.used)
+        .map(|(_, blk)| (blk.used, Ranges(blk.free.0.clone())))
+        .collect();
+    pack(others, sizes)
+}
+
+/// Whether images of `sizes` all find room in `others` (blocks' use and free
+/// ranges), the fullest block first, the largest image first.
+fn pack(mut others: Vec<(u64, Ranges)>, sizes: &[(u64, u64)]) -> bool {
+    others.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+    let mut sizes = sizes.to_vec();
+    sizes.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+    sizes.iter().all(|&(size, align)| others.iter_mut().any(|(used, free)| free.take(size, align).inspect(|_| *used += size).is_some()))
+}
+
+/// Whether block `id` is being emptied (`drain`).
+pub fn draining(id: u32) -> bool {
+    BLOCKS.lock().as_ref().and_then(|b| b.blocks.get(&id)).is_some_and(|blk| blk.draining)
 }
 
 /// Releases the empty blocks (VRAM pressure); returns the bytes freed.
@@ -301,6 +350,26 @@ mod tests {
         assert!(r.fits(16 << 10, 8 << 10) && !r.fits(24 << 10, 8 << 10));
         assert_eq!(r.take(16 << 10, 8 << 10), Some(xs[3]));
         assert!(!r.fits(1, 1));
+    }
+
+    #[test]
+    fn images_pack_into_fuller_blocks() {
+        const M: u64 = 1 << 20;
+        let block = |used: u64, free: &[(u64, u64)]| {
+            let mut r = Ranges::default();
+            for &(off, len) in free {
+                r.give(off * M, len * M);
+            }
+            (used * M, r)
+        };
+        // (16 MiB free in the fuller block, two 4 MiB holes in the other.)
+        let others = || vec![block(40, &[(0, 4), (8, 4)]), block(48, &[(48, 16)])];
+        assert!(pack(others(), &[(4 * M, 64 << 10), (8 * M, 64 << 10), (4 * M, 64 << 10), (4 * M, 64 << 10)]));
+        assert!(pack(others(), &[(16 * M, 64 << 10), (4 * M, 64 << 10), (4 * M, 64 << 10)]));
+        assert!(!pack(others(), &[(16 * M, 64 << 10), (4 * M, 64 << 10), (4 * M, 64 << 10), (1, 1)]));
+        assert!(!pack(others(), &[(20 * M, 64 << 10)]));
+        assert!(pack(Vec::new(), &[]));
+        assert!(!pack(Vec::new(), &[(1, 1)]));
     }
 
     #[test]
