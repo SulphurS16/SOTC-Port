@@ -1479,7 +1479,22 @@ pub fn prepare_tess(sr: &StageRegs, mut tess: TessSpec) -> Result<Prepared, Stri
                 Some((f, _, _)) => Arc::new(translate::inline_fetch(&main, f)),
                 None => main.clone(),
             };
-            let plan = analysis::analyze_ex(&code, user_sgprs, addr, gpu_loads);
+            // (An earlier session's plan if this build has one: `acache`.)
+            let pkey = (akey.0, user_sgprs);
+            let plan = match super::acache::plan(pkey) {
+                // (`tune ana_cache 2`: analyzed anyway and compared.)
+                Some(p) if crate::tune::get(crate::tune::ANA_CACHE) == 2 => {
+                    let fresh = analysis::analyze_ex(&code, user_sgprs, addr, gpu_loads);
+                    super::acache::check(pkey, addr, &p, &fresh);
+                    fresh
+                }
+                Some(p) => (*p).clone(),
+                None => {
+                    let p = analysis::analyze_ex(&code, user_sgprs, addr, gpu_loads);
+                    super::acache::note(pkey, &p);
+                    p
+                }
+            };
             let mut res_pcs = vec![Vec::new(); plan.resources.len()];
             for (&pc, &(r, s)) in &plan.inst_res {
                 if let Some(v) = res_pcs.get_mut(r) {

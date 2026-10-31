@@ -1687,8 +1687,11 @@ pub const ZC_CHUNKS: usize = 250;
 /// zeroed when mapped again) instead of decommitting them: GPU imports of
 /// them outlive the unmaps (`mem::KEPT`; 0, 1 for zero-copy experiments).
 pub const MEM_KEEP: usize = 251;
+/// Shader analyses kept for later sessions of the build (`gpu::acache`,
+/// `SOTC_ANA_CACHE`, 1; 0: neither looked up nor written).
+pub const ANA_CACHE: usize = 252;
 
-const TABLE: [(&str, &str, i64); 252] = [
+const TABLE: [(&str, &str, i64); 253] = [
     ("inbatch", "SOTC_INBATCH_WAITS", 1),
     ("batch_max", "SOTC_BATCH_MAX", 128),
     ("batch_idle", "SOTC_BATCH_IDLE", 64),
@@ -1941,6 +1944,7 @@ const TABLE: [(&str, &str, i64); 252] = [
     ("par_stop_after", "SOTC_PAR_STOP_AFTER", 0),
     ("zc_chunks", "SOTC_ZC_CHUNKS", 1),
     ("mem_keep", "SOTC_MEM_KEEP", 0),
+    ("ana_cache", "SOTC_ANA_CACHE", 1),
 ];
 const UNSET: i64 = i64::MIN;
 static VALUES: [AtomicI64; TABLE.len()] = [const { AtomicI64::new(UNSET) }; TABLE.len()];

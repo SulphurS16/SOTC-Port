@@ -21,6 +21,7 @@ pub mod suballoc;
 pub mod shaders;
 pub mod spvpack;
 pub mod tcache;
+pub mod acache;
 pub mod texdump;
 pub mod tiling;
 pub mod shader_dump;
@@ -2123,9 +2124,12 @@ fn perf_log(prev: &mut Option<PerfSnap>) {
         if ps[shaders::PREP_ANALYSES] + ps[shaders::PREP_TRANSLATIONS] != 0 || ps[shaders::PREP_LOCK_WAIT] >= 1_000_000 {
             let ms = |ns: u64| ns as f64 / 1e6;
             crate::info!(
-                "shader preparation/s: analyses {} ({:.1} ms), translations {} ({:.1} ms; utility kernels {}, other compute {}, graphics stages {}), shader dump {:.1} ms, waits for the translation cache's lock {:.1} ms",
+                "shader preparation/s: analyses {} ({:.1} ms; plans from the analysis cache {}, checked so far {}, differing {}), translations {} ({:.1} ms; utility kernels {}, other compute {}, graphics stages {}), shader dump {:.1} ms, waits for the translation cache's lock {:.1} ms",
                 ps[shaders::PREP_ANALYSES],
                 ms(ps[shaders::PREP_ANALYSES + 1]),
+                acache::TAKEN.swap(0, Ordering::Relaxed),
+                acache::CHECKED[0].load(Ordering::Relaxed),
+                acache::CHECKED[1].load(Ordering::Relaxed),
                 ps[shaders::PREP_TRANSLATIONS],
                 ms(ps[shaders::PREP_TRANSLATIONS + 1]),
                 ps[shaders::PREP_UTILITY],

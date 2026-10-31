@@ -1074,6 +1074,7 @@ fn main() {
             // (Earlier sessions' translations, then their pipelines compiled
             // again into it.)
             gpu::tcache::init(paths.pipeline_cache().with_file_name("translation-cache.bin"));
+            gpu::acache::init(paths.pipeline_cache().with_file_name("analysis-cache.bin"));
             gpu::manifest::init(paths.pipeline_cache().with_file_name("pipeline-manifest.bin"));
         }
         gpu::render::init()
