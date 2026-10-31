@@ -95,6 +95,16 @@ pub fn checkpoint(cmd: vk::CommandBuffer, text: String) {
     crate::gpu::rec::REC.raw(move |_| unsafe { cp.cmd_set_checkpoint(cmd, seq as usize as *const std::ffi::c_void) });
 }
 
+/// `SOTC_VRAM_MIB=<n>`: this process's device-local budget at most n MiB --
+/// a smaller card's eviction pressure, simulated (allocations past it still
+/// succeed here, where a card with that much would page; tested
+/// compatibility it is not). Also the heap size the mirror windows' share
+/// is taken from (`render::vcache_budget`).
+pub fn vram_cap() -> Option<u64> {
+    static C: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *C.get_or_init(|| std::env::var("SOTC_VRAM_MIB").ok().and_then(|v| v.trim().parse::<u64>().ok()).filter(|&n| n >= 512).map(|n| n << 20))
+}
+
 pub fn checkpoints_enabled() -> bool {
     try_ctx().is_some_and(|c| c.checkpoints.is_some())
 }
@@ -652,7 +662,7 @@ impl Ctx {
                 budget += b.heap_budget[i];
             }
         }
-        Some((used, budget))
+        Some((used, budget.min(vram_cap().unwrap_or(u64::MAX))))
     }
 
     pub fn memory_type(&self, bits: u32, want: vk::MemoryPropertyFlags) -> Option<u32> {

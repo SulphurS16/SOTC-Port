@@ -1491,6 +1491,7 @@ fn vcache_budget() -> u64 {
     *B.get_or_init(|| {
         let mp = &ctx().mem_props;
         let heap = mp.memory_heaps[..mp.memory_heap_count as usize].iter().filter(|h| h.flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL)).map(|h| h.size).max().unwrap_or(0);
+        let heap = heap.min(super::vk::vram_cap().unwrap_or(u64::MAX));
         let b = (heap / 3).clamp(256 << 20, 4 << 30);
         crate::info!("VRAM mirrors: up to {} MiB (device-local heap {} MiB)", b >> 20, heap >> 20);
         b
