@@ -5081,16 +5081,35 @@ pub fn init() -> Result<(), String> {
         })).ok();
         *RENDERER.lock() = Some(Renderer::build(gds, cx, cx_park, 0));
         INST_MADE[0].store(true, std::sync::atomic::Ordering::Release);
+        if crate::tune::get(crate::tune::CS_INST) >= 2 && crate::tune::get(crate::tune::RECORDER) != 0 {
+            // (Two renderers on their own locks: their profile -- the compute
+            // service thread runs the compute queues, dispatches binding images
+            // record on their renderer too, and commands let the shared state
+            // go between bindings. Each one's own variable still decides.
+            // Measured as a whole: STATUS gap 7, 2026-10-31.)
+            crate::tune::set_default(crate::tune::CS_ON_GFX, 3);
+            crate::tune::set_default(crate::tune::CS_IMAGES, 1);
+            crate::tune::set_default(crate::tune::SHARED_FINE, 1);
+        }
         if crate::tune::get(crate::tune::CS_INST) != 0 {
-            // (Rings as large as the graphics queue's: smaller ones overflow.)
-            let cx = new_batch_ctx(c, resources::RING_SIZE, resources::DEV_RING_SIZE, resources::BAR_RING_SIZE, true, SLOTS)?;
+            // (Host and BAR rings as large as the graphics queue's: smaller
+            // ones overflow. Its device ring is half as large,
+            // `CS_INST_DEV_RING_SIZE`.)
+            let cx = new_batch_ctx(c, resources::RING_SIZE, resources::CS_INST_DEV_RING_SIZE, resources::BAR_RING_SIZE, true, SLOTS)?;
             let cx_park = new_batch_ctx(c, resources::CS_RING_SIZE, resources::CS_DEV_RING_SIZE, resources::CS_BAR_RING_SIZE, true, SLOTS)?;
             *RENDERER_CS.lock() = Some(Renderer::build(gds, cx, cx_park, 1));
             INST_MADE[1].store(true, std::sync::atomic::Ordering::Release);
             CS_INST.store(true, std::sync::atomic::Ordering::Relaxed);
             let separate = crate::tune::get(crate::tune::CS_INST) >= 2 && crate::tune::get(crate::tune::RECORDER) != 0;
             CS_SEPARATE.store(separate, std::sync::atomic::Ordering::Relaxed);
-            crate::info!("renderer: the compute queues record with their own instance (cs_inst; {})", if separate { "its own lock" } else { "under the graphics renderer's lock" });
+            crate::info!(
+                "renderer: the compute queues record with their own instance (cs_inst; {}; cs_on_gfx {}, cs_images {}, shared_fine {}; device ring {} MiB)",
+                if separate { "its own lock" } else { "under the graphics renderer's lock" },
+                crate::tune::get(crate::tune::CS_ON_GFX),
+                crate::tune::get(crate::tune::CS_IMAGES),
+                crate::tune::get(crate::tune::SHARED_FINE),
+                resources::CS_INST_DEV_RING_SIZE >> 20
+            );
         }
     }
     crate::info!("renderer initialized (ring {} MiB)", resources::RING_SIZE >> 20);

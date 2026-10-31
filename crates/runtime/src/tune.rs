@@ -610,8 +610,12 @@ pub const CS_CTX: usize = 92;
 
 /// The compute queues record with a renderer instance of their own
 /// (`SOTC_CS_INST`, 0; set at start): its own batches and submissions, the
-/// memory model and image state shared with the graphics queue's. For now
-/// under the graphics renderer's lock (`gpu::render::RENDERER_CS`).
+/// memory model and image state shared with the graphics queue's; 1 under
+/// the graphics renderer's lock (`gpu::render::RENDERER_CS`), 2 on its own
+/// lock, which also makes `cs_on_gfx` 3, `cs_images` 1 and `shared_fine` 1
+/// the defaults (their own variables still decide). Against one renderer
+/// running them inline no area of the sweep route gains clearly (Gaius
+/// +15%, Malus -5%; STATUS gap 7, 2026-10-31).
 pub const CS_INST: usize = 93;
 
 /// Labels released early (`SOTC_EARLY_RELEASE`, 0): a queue about to wait for

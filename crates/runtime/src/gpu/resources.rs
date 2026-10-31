@@ -24,6 +24,14 @@ pub const BAR_RING_SIZE: u64 = 48 << 20;
 pub const CS_RING_SIZE: u64 = 12 << 20;
 pub const CS_DEV_RING_SIZE: u64 = 12 << 20;
 pub const CS_BAR_RING_SIZE: u64 = 6 << 20;
+/// The device ring of the compute queues' own renderer (`SOTC_CS_INST`):
+/// little used there (the buffers its dispatches write bind through the VRAM
+/// mirror). Through a sweep of the Shrine and four colossi (run
+/// 20261031-143830, the graphics queue's 85 MiB segments) a segment's peak
+/// stayed under 8 MiB in 348 of 364 reports, at most 17 MiB in gameplay and
+/// 36 MiB once at boot: six ~42 MiB segments instead of 512 MiB of video
+/// memory.
+pub const CS_INST_DEV_RING_SIZE: u64 = 256 << 20;
 
 pub struct Ring {
     pub buffer: vk::Buffer,

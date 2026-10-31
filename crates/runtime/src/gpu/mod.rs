@@ -1124,6 +1124,14 @@ fn gfx_thread() {
         q.done.notify_all();
         let n = processed;
         if n <= 3 || n % 600 == 0 || REPORT_REQUEST.swap(false, Ordering::Relaxed) {
+            // (The compute queues' renderer, `SOTC_CS_INST`: its rings' use,
+            // for their sizes -- `resources::CS_INST_DEV_RING_SIZE`.)
+            if render::cs_inst() {
+                if let Some(r) = render::RENDERER_CS.lock().as_mut() {
+                    let ((hp, hs), (dp, ds)) = r.ring_peaks();
+                    crate::info!("compute renderer's rings since last report: host peak {} of {} MiB per segment, device peak {} of {} MiB", hp >> 20, hs >> 20, dp >> 20, ds >> 20);
+                }
+            }
             crate::info!("gfx: submission {} done; busy {:.1}s of {:.1}s; queued {}; stats {:?}", n, busy.as_secs_f64(), started.elapsed().as_secs_f64(), q.pending.lock().len(), cp.stats);
             if let Some(r) = render::RENDERER.lock().as_mut() {
                 let images = r.image_count();
