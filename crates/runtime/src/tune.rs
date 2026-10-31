@@ -1765,8 +1765,16 @@ pub const LAZY_SPLIT: usize = 263;
 /// one range -- the eager write-backs over held ranges are mostly as large
 /// as the range but shifted against it, not containing it.
 pub const LAZY_COVERED: usize = 264;
+/// A lazy range read back for an eager write-back of another extent -- the
+/// title's GPU-written regions moving between frames -- takes a strike that
+/// the write-back's range inherits (`lazywb::before_write`; 0: no strike):
+/// such regions would stay eager after a few moves. Off: two sessions over
+/// Continue and four loads (runs 20261031-223645 on, -225616 off) had 616
+/// against 659 such readbacks (103-241 against 114-225 a load), totals and
+/// worst frames level -- the moving regions do not form long enough chains.
+pub const LAZY_MOVED: usize = 265;
 
-const TABLE: [(&str, &str, i64); 265] = [
+const TABLE: [(&str, &str, i64); 266] = [
     ("inbatch", "SOTC_INBATCH_WAITS", 1),
     ("batch_max", "SOTC_BATCH_MAX", 128),
     ("batch_idle", "SOTC_BATCH_IDLE", 64),
@@ -2032,6 +2040,7 @@ const TABLE: [(&str, &str, i64); 265] = [
     ("spirv_lazy", "SOTC_SPIRV_LAZY", 0),
     ("lazy_split", "SOTC_LAZY_SPLIT", 0),
     ("lazy_covered", "SOTC_LAZY_COVERED", 0),
+    ("lazy_moved", "SOTC_LAZY_MOVED", 0),
 ];
 const UNSET: i64 = i64::MIN;
 static VALUES: [AtomicI64; TABLE.len()] = [const { AtomicI64::new(UNSET) }; TABLE.len()];

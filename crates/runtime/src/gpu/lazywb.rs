@@ -850,6 +850,8 @@ fn update_active(g: &State) {
 /// Lazy ranges an eager write-back copied out whole (`before_write`, `tune
 /// lazy_covered`): count and bytes.
 pub static DROPPED_COVERED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+/// Lazy ranges struck for a write-back of another extent (`tune lazy_moved`).
+pub static MOVED: AtomicU64 = AtomicU64::new(0);
 
 /// Completion thread, before an eager write-back into [addr, addr+size):
 /// ranges there accessible (lazy ones read back first: the write-back is
@@ -865,6 +867,8 @@ pub fn before_write(addr: u64, size: u64, covered: impl Fn(u64, u64) -> bool) {
         return;
     }
     let drop_covered_on = crate::tune::get(crate::tune::LAZY_COVERED) != 0;
+    let moved_on = crate::tune::get(crate::tune::LAZY_MOVED) != 0;
+    let inner = inner_pages(addr, size);
     let mut g = lock_submitted(addr, addr + size);
     for k in overlapping(&g, addr, addr + size) {
         // (A hot block's own eager copy: its pages are accessible, the rest
@@ -876,6 +880,19 @@ pub fn before_write(addr: u64, size: u64, covered: impl Fn(u64, u64) -> bool) {
         if drop_covered_on && g.entries[&k].lazy.is_some() && addr <= k && end <= addr + size && covered(k, end) {
             drop_covered(&mut g, k);
             continue;
+        }
+        // (`tune lazy_moved`: a lazy range read back for a write-back of
+        // another extent -- the title's GPU-written regions moving between
+        // frames -- takes a strike, which the write-back's own range
+        // inherits (`after_write`): after a few moves such regions stay
+        // eager, an eager copy instead of a readback with the title's
+        // threads held.)
+        if moved_on && g.entries[&k].lazy.is_some() && inner != Some((k, end)) {
+            let State { entries, eager_starts, .. } = &mut *g;
+            if let Some(e) = entries.get_mut(&k) {
+                strike(e, k, eager_starts);
+            }
+            MOVED.fetch_add(1, Ordering::Relaxed);
         }
         // (Named by how the write-back lies over the range: containing it,
         // or overlapping it with that share of its length.)
@@ -1275,7 +1292,7 @@ pub fn report() {
     let lazy = g.entries.values().filter(|e| e.lazy.is_some()).count();
     let eager_for_good = g.entries.values().filter(|e| e.strikes >= MAX_STRIKES).count();
     crate::info!(
-        "lazy write-backs: {} skipped ({} MiB; hot blocks of them copied out {} MiB), {} faults ({} freed a block alone), {} file I/O touches, {} readbacks ({} MiB, {} ms; their GPU copies on the readback queue {}, {} ms, on the main queue {}, {} ms; guest threads held {} times: stopping {} ms, installing {} ms, resuming {} ms, threads left in gated waits {}), {} waits for submission, {} protection changes; {} ranges tracked, {} lazy now, {} eager for good ({} watched again); from mirror windows instead of guest memory: uploads {} ({} MiB), copy-ins left out {} ({} MiB), copy-ins from another window {} ({} MiB); held parts of other ranges: uploads {} ({} MiB), copy-in spans {} ({} MiB); readbacks by our copy thread {}, our other threads {}, the title's {}; lazy ranges an eager write-back copied out whole, dropped unread {} ({} MiB)",
+        "lazy write-backs: {} skipped ({} MiB; hot blocks of them copied out {} MiB), {} faults ({} freed a block alone), {} file I/O touches, {} readbacks ({} MiB, {} ms; their GPU copies on the readback queue {}, {} ms, on the main queue {}, {} ms; guest threads held {} times: stopping {} ms, installing {} ms, resuming {} ms, threads left in gated waits {}), {} waits for submission, {} protection changes; {} ranges tracked, {} lazy now, {} eager for good ({} watched again); from mirror windows instead of guest memory: uploads {} ({} MiB), copy-ins left out {} ({} MiB), copy-ins from another window {} ({} MiB); held parts of other ranges: uploads {} ({} MiB), copy-in spans {} ({} MiB); readbacks by our copy thread {}, our other threads {}, the title's {}; lazy ranges an eager write-back copied out whole, dropped unread {} ({} MiB); struck for a write-back of another extent {}",
         s.lazy_writebacks,
         s.lazy_bytes >> 20,
         s.hot_bytes >> 20,
@@ -1314,7 +1331,8 @@ pub fn report() {
         READBACK_BY[1].load(Ordering::Relaxed),
         READBACK_BY[2].load(Ordering::Relaxed),
         DROPPED_COVERED[0].load(Ordering::Relaxed),
-        DROPPED_COVERED[1].load(Ordering::Relaxed) >> 20
+        DROPPED_COVERED[1].load(Ordering::Relaxed) >> 20,
+        MOVED.load(Ordering::Relaxed)
     );
     if let Some(m) = READBACK_SITES.lock().take().filter(|m| !m.is_empty()) {
         let mut v: Vec<(String, u64)> = m.into_iter().collect();
