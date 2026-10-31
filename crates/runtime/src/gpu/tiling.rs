@@ -231,6 +231,18 @@ pub fn linear_index_map(width: u32, height: u32, pitch: u32, bpp: u32, mode: Til
                 }
             }
         }
+        // (Element sizes are powers of two but for 96-bit formats: shifts
+        // instead of two divisions per element, most of the map's time --
+        // maps of new layouts were ~11% of the loads' longest submissions,
+        // run 20261031-075417.)
+        ArrayMode::Tiled1D | ArrayMode::Tiled2D if eb.is_power_of_two() => {
+            let sh = eb.trailing_zeros();
+            for_each_tiled(width, height, pitch, bpp, mode, |t, l| {
+                if let Some(m) = map.get_mut(t >> sh) {
+                    *m = (l >> sh) as u32;
+                }
+            });
+        }
         ArrayMode::Tiled1D | ArrayMode::Tiled2D => {
             for_each_tiled(width, height, pitch, bpp, mode, |t, l| {
                 if t / eb < slice_elems {
@@ -696,6 +708,33 @@ mod tests {
                 }
                 assert!(cpu_t == gpu_t, "tile mismatch: mode {idx} bpp {bpp}");
             }
+        }
+    }
+    /// The element map's build time against the division form it replaced
+    /// (`cargo test --release -p sotc --bin sotc tile_map_bench -- --ignored
+    /// --nocapture`): a 2048x2048 BC1 surface and a 1920x1080 32-bit one.
+    #[test]
+    #[ignore]
+    fn tile_map_bench() {
+        const NONE: u32 = u32::MAX;
+        for (w, h, bpp, idx) in [(512u32, 512u32, 64u32, 14u8), (1920, 1080, 32, 14), (1024, 1024, 128, 13)] {
+            let mode = tile_mode(idx);
+            let (pitch, ph) = padded(w, h, bpp, mode);
+            let eb = (bpp / 8) as usize;
+            let n = slice_bytes(pitch, ph, bpp) as usize / eb;
+            let t0 = std::time::Instant::now();
+            let new = linear_index_map(w, h, pitch, bpp, mode, n, NONE);
+            let t1 = t0.elapsed();
+            let t0 = std::time::Instant::now();
+            let mut old = vec![NONE; n];
+            for_each_tiled(w, h, pitch, bpp, mode, |t, l| {
+                if t / eb < n {
+                    old[t / eb] = (l / eb) as u32;
+                }
+            });
+            let t2 = t0.elapsed();
+            assert_eq!(new, old);
+            println!("{w}x{h} {bpp}-bit mode {idx}: {:.2} ms, with divisions {:.2} ms", t1.as_secs_f64() * 1e3, t2.as_secs_f64() * 1e3);
         }
     }
     #[test]

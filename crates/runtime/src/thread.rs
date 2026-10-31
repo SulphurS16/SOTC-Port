@@ -68,6 +68,12 @@ pub struct GuestThread {
     /// since when (time stamp counter): what a stuck thread is waiting in (`threads` command).
     pub hle_call: AtomicU64,
     pub hle_since: AtomicU64,
+    /// The host thread's handle for `hold_guest_threads` (0: not opened yet;
+    /// kept open, also after the thread exits).
+    pub hold_handle: std::sync::atomic::AtomicUsize,
+    /// In a wait that passes the hold gate on waking (`gated`): a hold need
+    /// not stop the thread.
+    pub gated: AtomicBool,
 }
 
 /// Records entry into HLE function `name`; returns the previous record for `hle_exit`.
@@ -643,17 +649,41 @@ pub fn hold_guest_threads<R>(f: impl FnOnce() -> R) -> R {
         }
         return f();
     };
-    let tids: Vec<u32> = list.iter().filter(|t| t.exited.try_lock().is_none_or(|e| e.is_none())).map(|t| t.host_tid.load(Ordering::SeqCst) as u32).filter(|&t| t != 0 && t != me).collect();
+    let t0 = std::time::Instant::now();
+    let live: Vec<&'static GuestThread> = list.iter().copied().filter(|t| t.exited.try_lock().is_none_or(|e| e.is_none())).filter(|t| matches!(t.host_tid.load(Ordering::SeqCst) as u32, tid if tid != 0 && tid != me)).collect();
     drop(list);
-    let mut held: Vec<windows_sys::Win32::Foundation::HANDLE> = Vec::with_capacity(tids.len());
-    for tid in tids {
+    // (`tune hold_gate`: threads blocked in a gated wait are left as they
+    // are -- woken meanwhile, they wait at the gate before running on. The
+    // hold is counted before their marks are read, a waking thread clears
+    // its mark before reading the count: one of the two sees the other.)
+    let gate = crate::tune::get(crate::tune::HOLD_GATE) != 0;
+    if gate {
+        HOLD.fetch_add(1, Ordering::SeqCst);
+    }
+    let mut held: Vec<windows_sys::Win32::Foundation::HANDLE> = Vec::with_capacity(live.len());
+    for t in live {
+        if gate && t.gated.load(Ordering::SeqCst) {
+            HOLDS[4].fetch_add(1, Ordering::Relaxed);
+            continue;
+        }
         unsafe {
-            let h = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT, 0, tid);
+            // (Opened once per thread: OpenThread and CloseHandle were two of
+            // the five kernel calls per thread of each hold.)
+            let mut h = t.hold_handle.load(Ordering::Acquire) as windows_sys::Win32::Foundation::HANDLE;
             if h.is_null() {
-                continue;
+                let o = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT, 0, t.host_tid.load(Ordering::SeqCst) as u32);
+                if o.is_null() {
+                    continue;
+                }
+                match t.hold_handle.compare_exchange(0, o as usize, Ordering::AcqRel, Ordering::Acquire) {
+                    Ok(_) => h = o,
+                    Err(other) => {
+                        CloseHandle(o);
+                        h = other as windows_sys::Win32::Foundation::HANDLE;
+                    }
+                }
             }
             if SuspendThread(h) == u32::MAX {
-                CloseHandle(h);
                 continue;
             }
             held.push(h);
@@ -668,14 +698,81 @@ pub fn hold_guest_threads<R>(f: impl FnOnce() -> R) -> R {
             GetThreadContext(h, &mut c.0);
         }
     }
+    let t1 = std::time::Instant::now();
     let r = f();
+    let t2 = std::time::Instant::now();
     for h in held {
         unsafe {
             ResumeThread(h);
-            CloseHandle(h);
         }
     }
+    if gate {
+        let _g = HOLD_LOCK.lock();
+        HOLD.fetch_sub(1, Ordering::SeqCst);
+        HOLD_CV.notify_all();
+    }
+    HOLDS[0].fetch_add(1, Ordering::Relaxed);
+    HOLDS[1].fetch_add((t1 - t0).as_nanos() as u64, Ordering::Relaxed);
+    HOLDS[2].fetch_add((t2 - t1).as_nanos() as u64, Ordering::Relaxed);
+    HOLDS[3].fetch_add(t2.elapsed().as_nanos() as u64, Ordering::Relaxed);
     r
+}
+
+/// `hold_guest_threads` calls and their time (ns): stopping the threads,
+/// the work while they stood, resuming them; threads left in gated waits
+/// (SOTC_PERF).
+pub static HOLDS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+
+/// Holds in progress (`hold_guest_threads` with `tune hold_gate`).
+static HOLD: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static HOLD_LOCK: Mutex<()> = Mutex::new(());
+static HOLD_CV: Condvar = Condvar::new();
+
+/// A blocking wait of the calling guest thread in an HLE function, `f` on
+/// the guard `g` of the object waited on (a condition variable's wait):
+/// marked gated, so a hold (`hold_guest_threads`) does not stop the thread;
+/// woken during one, it waits at the gate -- `g` let go -- before the HLE
+/// function goes on (it may write guest memory next). Stopping every guest
+/// thread took ~1.4-1.9 ms a hold, most of a lazy write-back readback's
+/// time (run 20261031-075417): blocked threads had to be woken to stop.
+pub fn gated<'a, T, R>(g: &mut parking_lot::MutexGuard<'a, T>, f: impl FnOnce(&mut parking_lot::MutexGuard<'a, T>) -> R) -> R {
+    let Some(t) = current().filter(|_| crate::tune::get(crate::tune::HOLD_GATE) != 0) else { return f(g) };
+    t.gated.store(true, Ordering::SeqCst);
+    let r = f(g);
+    t.gated.store(false, Ordering::SeqCst);
+    if HOLD.load(Ordering::SeqCst) != 0 {
+        parking_lot::MutexGuard::unlocked(g, || pass_gate(t));
+    }
+    r
+}
+
+/// `gated` for a wait without a guard (parking, sleeping).
+pub fn gated_plain<R>(f: impl FnOnce() -> R) -> R {
+    let Some(t) = current().filter(|_| crate::tune::get(crate::tune::HOLD_GATE) != 0) else { return f() };
+    t.gated.store(true, Ordering::SeqCst);
+    let r = f();
+    t.gated.store(false, Ordering::SeqCst);
+    if HOLD.load(Ordering::SeqCst) != 0 {
+        pass_gate(t);
+    }
+    r
+}
+
+/// Waits while holds are in progress, marked gated meanwhile.
+fn pass_gate(t: &GuestThread) {
+    loop {
+        t.gated.store(true, Ordering::SeqCst);
+        {
+            let mut g = HOLD_LOCK.lock();
+            while HOLD.load(Ordering::SeqCst) != 0 {
+                HOLD_CV.wait(&mut g);
+            }
+        }
+        t.gated.store(false, Ordering::SeqCst);
+        if HOLD.load(Ordering::SeqCst) == 0 {
+            return;
+        }
+    }
 }
 
 /// The current thread at raised (`raise_priority`) or normal priority.
@@ -872,6 +969,8 @@ pub fn new_thread(name: &str, entry: u64, arg: u64, stack_size: u64, priority: i
         host_tid: AtomicU64::new(0),
         hle_call: AtomicU64::new(0),
         hle_since: AtomicU64::new(0),
+        hold_handle: std::sync::atomic::AtomicUsize::new(0),
+        gated: AtomicBool::new(false),
     }));
     let tp = crate::tls::alloc_thread_area(t.handle());
     t.tp.store(tp, Ordering::SeqCst);

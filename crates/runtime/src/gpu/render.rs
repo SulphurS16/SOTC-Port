@@ -6371,6 +6371,14 @@ impl Renderer {
 
     /// Frees the retired objects whose batches have completed.
     fn free_retired(&mut self) {
+        // (Blocks of windows the `GPU-free` thread has destroyed: free again.)
+        let mut back = Vec::new();
+        super::reclaim::take_blocks(&mut back);
+        if !back.is_empty() {
+            if let Some(p) = mem!(self).sparse_pool.as_mut() {
+                p.give(back);
+            }
+        }
         let done = *DONE.lock();
         // (Shared objects whose batches - both renderers' - have completed:
         // moved to this renderer's list, freed below.)
@@ -6391,6 +6399,7 @@ impl Renderer {
             let mut budget = if self.pressure >= 2 { usize::MAX } else { RETIRE_PER_PASS };
             let mut blocks = Vec::new();
             let mut pooled: Vec<(ImageKey, resources::PooledImage)> = Vec::new();
+            let off_thread = super::reclaim::on();
             self.retired.retain_mut(|(s, r)| {
                 if *s > done || budget == 0 {
                     return true;
@@ -6405,10 +6414,12 @@ impl Renderer {
                             c.device.destroy_image(*i, None);
                             super::suballoc::free(c, *m);
                         }
+                        Retired::Buffer(b, m) if off_thread => super::reclaim::destroy(*b, *m, Vec::new()),
                         Retired::Buffer(b, m) => {
                             c.device.destroy_buffer(*b, None);
                             c.free(*m);
                         }
+                        Retired::Window(b, m, bound) if off_thread => super::reclaim::destroy(*b, *m, std::mem::take(bound)),
                         Retired::Window(b, m, bound) => {
                             c.device.destroy_buffer(*b, None);
                             if *m != vk::DeviceMemory::null() {
@@ -6503,7 +6514,13 @@ impl Renderer {
         // The batch's ring copies first (`copier`): one that faults on a lazy
         // write-back's pages reads them back once the batch of the range's
         // newest skip is submitted - a skip this batch may decide below.
-        if self.cx.recording {
+        // (`tune close_copies` 0: only the copies reading a range are waited
+        // for, right before this batch makes it lazy; the submit waits for
+        // the rest, on the recording thread when that is deferred. The
+        // graphics CP waited here 5-17 ms a second in gameplay at ~2 GHz and
+        // ~1.5-1.8 s in each load at ~780 MHz, runs 20261031-081541, -075417.)
+        let all_copies = crate::tune::get(crate::tune::CLOSE_COPIES) != 0;
+        if self.cx.recording && all_copies {
             super::copier::wait(self.cx.batch_copies);
         }
         if self.cx.recording && perf_on() {
@@ -6527,7 +6544,12 @@ impl Renderer {
             let mut kept = Vec::with_capacity(pending.len());
             for p in pending.drain(..) {
                 let inner = super::lazywb::inner_pages(p.base, p.size).filter(|_| p.mirror);
-                match inner.and_then(|(lo, hi)| super::lazywb::skip_writeback(lo, hi, p.dev_buf, p.dev_off + (lo - p.base)).map(|(t, hot)| (lo, hi, t, hot))) {
+                match inner.and_then(|(lo, hi)| {
+                    if !all_copies {
+                        super::copier::wait_overlapping(lo, hi - lo);
+                    }
+                    super::lazywb::skip_writeback(lo, hi, p.dev_buf, p.dev_off + (lo - p.base)).map(|(t, hot)| (lo, hi, t, hot))
+                }) {
                     Some((lo, hi, t, hot)) => {
                         lazy = Some(t);
                         if lo > p.base {
@@ -16463,11 +16485,12 @@ impl Renderer {
     /// entered in the cache under `mk`: (buffer, elements).
     fn upload_tile_map(&mut self, mk: TileMapKey, map: &[u32]) -> Result<Option<(vk::Buffer, u64)>, String> {
         let n = map.len() as u64;
-        let bytes: Vec<u8> = map.iter().flat_map(|v| v.to_le_bytes()).collect();
+        // (The words' own bytes: little-endian, as the GPU reads them.)
+        let bytes: &[u8] = unsafe { std::slice::from_raw_parts(map.as_ptr() as *const u8, map.len() * 4) };
         let (buf, mem) = ctx().device_buffer(bytes.len() as u64, vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST)?;
         let ring_off = (self.cx.ring.remaining() >= bytes.len() as u64 + 4096).then(|| self.cx.ring.alloc(bytes.len() as u64)).flatten();
         if let Some(off) = ring_off {
-            self.cx.ring.write(off, &bytes);
+            self.cx.ring.write(off, bytes);
         }
         self.begin();
         self.end_rendering();

@@ -489,7 +489,7 @@ unsafe fn perform(d: &ash::Device, op: Op, data: &[PushEntry], unsignaled: &mut 
                 t.store(ns, Ordering::Relaxed);
                 s.store(seq, Ordering::Release);
                 if let Some(t) = lazy {
-                    super::lazywb::submitted(t);
+                    super::lazywb::submitted(t, seq);
                 }
             }
             Op::Fn(f) => f(d),
@@ -606,7 +606,7 @@ impl Rec {
         super::copier::wait(copies);
         let r = ctx().submit_cmds(cmds, waits, &[], fence);
         if let Some(t) = lazy {
-            super::lazywb::submitted(t);
+            super::lazywb::submitted(t, seq);
         }
         r
     }

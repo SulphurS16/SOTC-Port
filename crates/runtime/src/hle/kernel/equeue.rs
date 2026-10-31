@@ -106,12 +106,12 @@ impl Equeue {
             }
             match deadline {
                 Some(d) => {
-                    if self.cv.wait_until(&mut e, d).timed_out() {
+                    if crate::thread::gated(&mut e, |e| self.cv.wait_until(e, d)).timed_out() {
                         // One last check after the timeout.
                         return Self::collect(&mut e, out);
                     }
                 }
-                None => self.cv.wait(&mut e),
+                None => crate::thread::gated(&mut e, |e| self.cv.wait(e)),
             }
         }
     }

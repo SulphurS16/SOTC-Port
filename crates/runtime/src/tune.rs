@@ -1707,8 +1707,25 @@ pub const LAYOUT_CACHE: usize = 256;
 /// Compute pipelines compiled by a worker get their shader module made there
 /// too (`Renderer` compute path; 1, 0 made by the CP first).
 pub const MODULE_ON_WORKER: usize = 257;
+/// Retired mirror windows and buffers destroyed on the `GPU-free` thread
+/// (`gpu::reclaim`; 1, 0 by the renderer that frees them).
+pub const ASYNC_DESTROY: usize = 258;
+/// Lazy write-backs read the data of completed batches back on the readback
+/// queue (`lazywb::own_queue`; 1, 0 on the main queue after all submitted
+/// work). Their GPU copies at boot 1.5 ms each against 4.3 on the main
+/// queue (runs 20261031-075417, -081541); in the loads 1.29 against 1.54
+/// ms, 10.4 against 8.3 ms a MiB (run -075417).
+pub const LAZY_RB_QUEUE: usize = 259;
+/// Holds of the guest threads leave threads blocked in gated HLE waits
+/// running; woken, they wait at the gate (`thread::gated`; 1, 0 every thread
+/// stopped).
+pub const HOLD_GATE: usize = 260;
+/// A closing batch waits for all its ring copies on the graphics CP (1), or
+/// only for those reading a range it makes lazy (0, `Renderer::close_ctx`;
+/// the submit waits for the rest).
+pub const CLOSE_COPIES: usize = 261;
 
-const TABLE: [(&str, &str, i64); 258] = [
+const TABLE: [(&str, &str, i64); 262] = [
     ("inbatch", "SOTC_INBATCH_WAITS", 1),
     ("batch_max", "SOTC_BATCH_MAX", 128),
     ("batch_idle", "SOTC_BATCH_IDLE", 64),
@@ -1967,6 +1984,10 @@ const TABLE: [(&str, &str, i64); 258] = [
     ("copy_help", "SOTC_COPY_HELP", 1),
     ("layout_cache", "SOTC_LAYOUT_CACHE", 1),
     ("module_on_worker", "SOTC_MODULE_ON_WORKER", 1),
+    ("async_destroy", "SOTC_ASYNC_DESTROY", 1),
+    ("lazy_rb_queue", "SOTC_LAZY_RB_QUEUE", 1),
+    ("hold_gate", "SOTC_HOLD_GATE", 1),
+    ("close_copies", "SOTC_CLOSE_COPIES", 0),
 ];
 const UNSET: i64 = i64::MIN;
 static VALUES: [AtomicI64; TABLE.len()] = [const { AtomicI64::new(UNSET) }; TABLE.len()];

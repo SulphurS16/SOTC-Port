@@ -24,6 +24,11 @@ pub struct Ctx {
     /// its waits for the window's images never hold up the game's work
     /// (None with a single queue, or SOTC_PRESENT_QUEUE=0).
     pub present_queue: Option<Mutex<vk::Queue>>,
+    /// Another queue of the family for the lazy write-backs' readbacks of
+    /// completed batches' data (`lazywb::stage`): on `queue` each waited for
+    /// every batch in flight (None without a third queue, or
+    /// SOTC_READBACK_QUEUE=0).
+    pub readback_queue: Option<Mutex<vk::Queue>>,
     pub queue_family: u32,
     pub mem_props: vk::PhysicalDeviceMemoryProperties,
     pub limits: vk::PhysicalDeviceLimits,
@@ -292,9 +297,12 @@ pub fn init() -> Result<(), String> {
             })
             .collect();
         crate::info!("depth formats with linear filtering: {}", linear.join(", "));
-        let two_queues = instance.get_physical_device_queue_family_properties(pdev)[qf as usize].queue_count >= 2 && std::env::var("SOTC_PRESENT_QUEUE").map_or(true, |v| v != "0");
-        let prio = [1.0f32, 1.0];
-        let qci = [vk::DeviceQueueCreateInfo::default().queue_family_index(qf).queue_priorities(&prio[..if two_queues { 2 } else { 1 }])];
+        let family_queues = instance.get_physical_device_queue_family_properties(pdev)[qf as usize].queue_count;
+        let two_queues = family_queues >= 2 && std::env::var("SOTC_PRESENT_QUEUE").map_or(true, |v| v != "0");
+        let rb_index = 1 + two_queues as u32;
+        let rb_queue = family_queues > rb_index && std::env::var("SOTC_READBACK_QUEUE").map_or(true, |v| v != "0");
+        let prio = [1.0f32, 1.0, 1.0];
+        let qci = [vk::DeviceQueueCreateInfo::default().queue_family_index(qf).queue_priorities(&prio[..(rb_index + rb_queue as u32) as usize])];
         let host_import = instance
             .enumerate_device_extension_properties(pdev)
             .unwrap_or_default()
@@ -520,6 +528,7 @@ pub fn init() -> Result<(), String> {
         crate::info!("Vulkan optional features: depth bounds {depth_bounds}, mirror-once addressing {mirror_clamp}, Vulkan 1.3 image robustness {robust_image}, 64-wide compute subgroups {wave64_cs}");
         let queue = device.get_device_queue(qf, 0);
         let present_queue = two_queues.then(|| Mutex::new(device.get_device_queue(qf, 1)));
+        let readback_queue = rb_queue.then(|| Mutex::new(device.get_device_queue(qf, rb_index)));
         let mem_props = instance.get_physical_device_memory_properties(pdev);
         let ctx = Ctx {
             surface_i: ash::khr::surface::Instance::new(&entry, &instance),
@@ -554,6 +563,7 @@ pub fn init() -> Result<(), String> {
             device,
             queue: Mutex::new(queue),
             present_queue,
+            readback_queue,
             queue_family: qf,
             mem_props,
             limits: {
@@ -564,7 +574,7 @@ pub fn init() -> Result<(), String> {
             device_name,
             validation,
         };
-        crate::info!("Vulkan device: {} (queue family {qf}, validation {}, sparse buffers {}, present queue {})", ctx.device_name, validation, ctx.sparse, ctx.present_queue.is_some());
+        crate::info!("Vulkan device: {} (queue family {qf}, validation {}, sparse buffers {}, present queue {}, readback queue {})", ctx.device_name, validation, ctx.sparse, ctx.present_queue.is_some(), ctx.readback_queue.is_some());
         for i in 0..mem_props.memory_heap_count as usize {
             let h = mem_props.memory_heaps[i];
             let types: Vec<String> = (0..mem_props.memory_type_count as usize).filter(|&t| mem_props.memory_types[t].heap_index as usize == i).map(|t| format!("{:?}", mem_props.memory_types[t].property_flags)).collect();

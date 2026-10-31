@@ -14,6 +14,7 @@ pub mod pcompile;
 pub mod pm4;
 pub mod prepahead;
 pub mod rec;
+pub mod reclaim;
 pub mod render;
 pub mod replay;
 pub mod resources;
@@ -2324,7 +2325,7 @@ fn perf_log(prev: &mut Option<PerfSnap>) {
             let k = (copier::COPIES.load(Ordering::Relaxed), copier::WAITS.load(Ordering::Relaxed), copier::WAIT_NS.load(Ordering::Relaxed));
             let pk = std::mem::replace(&mut *LAST_CP.lock(), k);
             if k.0 > pk.0 {
-                recorder.push_str(&format!("; ring copies {} by the copy thread ({} by the CPs while it slept, {} woke it), {} waits for them ({} ms, {} copies made by the waiting CPs)", k.0 - pk.0, copier::INLINE.swap(0, Ordering::Relaxed), copier::WAKES.swap(0, Ordering::Relaxed), k.1 - pk.1, (k.2 - pk.2) / 1_000_000, copier::HELPS.swap(0, Ordering::Relaxed)));
+                recorder.push_str(&format!("; ring copies {} by the copy thread ({} by the CPs while it slept, {} woke it), {} waits for them ({} ms, {} copies made by the waiting CPs); buffers destroyed off the graphics thread {} ({} ms, slowest {:.1})", k.0 - pk.0, copier::INLINE.swap(0, Ordering::Relaxed), copier::WAKES.swap(0, Ordering::Relaxed), k.1 - pk.1, (k.2 - pk.2) / 1_000_000, copier::HELPS.swap(0, Ordering::Relaxed), reclaim::STATS[0].swap(0, Ordering::Relaxed), reclaim::STATS[1].swap(0, Ordering::Relaxed) / 1_000_000, reclaim::STATS[2].swap(0, Ordering::Relaxed) as f64 / 1e6));
             }
             // (Shader stages prepared ahead: used, none made, invalid.)
             let pa: [u64; 44] = std::array::from_fn(|i| prepahead::STATS[i].swap(0, Ordering::Relaxed));

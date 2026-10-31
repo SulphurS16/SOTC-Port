@@ -18,7 +18,9 @@
 //!
 //! A skip is decided while its batch is being submitted; a readback waits
 //! until the batches of the range's skips have been submitted (`submitted`),
-//! so it always includes their writes (it runs after all submitted work).
+//! so it always includes their writes (it runs after all submitted work) --
+//! or, once the batch of the range's newest skip has completed, on a queue
+//! of its own (`own_queue`), behind nothing.
 //! The renderer reads lazy data back before a mirror window that holds it
 //! goes out of service (`release_buffer`) and before an eager write-back
 //! overlapping it lands (`before_write`); the OS's own accesses (file I/O,
@@ -434,8 +436,42 @@ pub fn skip_writeback(lo: u64, hi: u64, buf: vk::Buffer, off: u64) -> Option<(u6
 }
 
 /// The batch with skips up to `skip` has been submitted.
-pub fn submitted(skip: u64) {
+pub fn submitted(skip: u64, seq: u64) {
     SUBMITTED.fetch_max(skip, Ordering::SeqCst);
+    let mut q = SKIP_SEQS.lock();
+    if q.len() >= 1024 {
+        q.pop_front();
+    }
+    q.push_back((skip, seq));
+}
+
+/// Submitted batches' last skips and sequence numbers, in submission order
+/// (the newest 1,024; skips are decided in that order, see `SUBMITTED`).
+static SKIP_SEQS: parking_lot::Mutex<std::collections::VecDeque<(u64, u64)>> = parking_lot::Mutex::new(std::collections::VecDeque::new());
+
+/// Whether the batch holding skip `skip` has completed: the first one
+/// submitted with a last skip at or past it.
+fn skip_completed(skip: u64) -> bool {
+    let seq = match SKIP_SEQS.lock().iter().find(|e| e.0 >= skip) {
+        Some(e) => e.1,
+        None => return false,
+    };
+    super::render::completed_seq() >= seq
+}
+
+/// Readbacks' GPU copies (`read_back`): on the readback queue (the data's
+/// batch had completed) and on the main queue, count and time (ns; SOTC_PERF).
+pub static OWN_QUEUE: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// The readback queue for the data of skip `skip`: when its batch has
+/// completed (`tune lazy_rb_queue`). On the main queue a readback runs after
+/// every batch submitted so far: its GPU copy took 4.3 ms at boot against
+/// 1.5 here (runs 20261031-081541, -075417); in the loads ~1.3-1.5 ms
+/// either way, where stopping the guest threads for the install took more
+/// (`thread::gated`).
+fn own_queue(skip: u64) -> Option<&'static parking_lot::Mutex<vk::Queue>> {
+    let q = super::vk::ctx().readback_queue.as_ref()?;
+    (crate::tune::get(crate::tune::LAZY_RB_QUEUE) != 0 && skip_completed(skip)).then_some(q)
 }
 
 /// Readback service: mirror -> host staging on its own command buffer.
@@ -453,10 +489,13 @@ static READBACK: parking_lot::Mutex<Option<Readback>> = parking_lot::Mutex::new(
 /// lazy_unlocked`): their own, so a readback holding the state never waits
 /// for one that waits for the state.
 static READBACK_UNLOCKED: parking_lot::Mutex<Option<Readback>> = parking_lot::Mutex::new(None);
+/// The readbacks on the readback queue: their own, so none waits behind one
+/// on the main queue.
+static READBACK_OWN: parking_lot::Mutex<Option<Readback>> = parking_lot::Mutex::new(None);
 
 /// Copies [off, off+size) of `buf` into `rb`'s staging buffer after all work
 /// submitted so far; returns the staging's mapping.
-fn stage(rb: &mut Option<Readback>, buf: vk::Buffer, off: u64, size: u64) -> Result<*mut u8, String> {
+fn stage(rb: &mut Option<Readback>, buf: vk::Buffer, off: u64, size: u64, queue: Option<&parking_lot::Mutex<vk::Queue>>) -> Result<*mut u8, String> {
     let c = super::vk::ctx();
     if rb.is_none() {
         unsafe {
@@ -488,7 +527,7 @@ fn stage(rb: &mut Option<Readback>, buf: vk::Buffer, off: u64, size: u64) -> Res
         c.device.cmd_pipeline_barrier(rb.cmd, vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::HOST, vk::DependencyFlags::empty(), &[after], &[], &[]);
         c.device.end_command_buffer(rb.cmd).map_err(|e| e.to_string())?;
     }
-    c.submit(rb.cmd, &[], &[], rb.fence)?;
+    c.submit_to(queue.unwrap_or(&c.queue), &[rb.cmd], &[], &[], rb.fence)?;
     unsafe { c.device.wait_for_fences(&[rb.fence], true, 10_000_000_000) }.map_err(|e| format!("lazy write-back readback: {e}"))?;
     Ok(sp)
 }
@@ -529,9 +568,14 @@ fn install(sp: *mut u8, dst: u64, size: u64, guarded: bool, runs: &[(u64, u64)],
 /// submitted so far: the parts of it in `runs` (guest ranges); `unprotect`
 /// makes the pages accessible right before the copy (`guarded`: they were
 /// inaccessible until then).
-fn read_back(buf: vk::Buffer, off: u64, size: u64, dst: u64, guarded: bool, runs: &[(u64, u64)], unprotect: impl FnOnce()) -> Result<(), String> {
-    let mut g = READBACK.lock();
-    let sp = stage(&mut g, buf, off, size)?;
+fn read_back(buf: vk::Buffer, off: u64, size: u64, dst: u64, guarded: bool, runs: &[(u64, u64)], unprotect: impl FnOnce(), skip: u64) -> Result<(), String> {
+    let queue = own_queue(skip);
+    let t0 = std::time::Instant::now();
+    let mut g = if queue.is_some() { READBACK_OWN.lock() } else { READBACK.lock() };
+    let sp = stage(&mut g, buf, off, size, queue)?;
+    let k = if queue.is_some() { 0 } else { 2 };
+    OWN_QUEUE[k].fetch_add(1, Ordering::Relaxed);
+    OWN_QUEUE[k + 1].fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
     install(sp, dst, size, guarded, runs, unprotect);
     Ok(())
 }
@@ -570,7 +614,7 @@ fn lock_submitted(lo: u64, hi: u64) -> parking_lot::MutexGuard<'static, State> {
 fn resolve(g: &mut State, lo: u64, touched: bool) {
     let State { entries, stats, eager_starts, .. } = g;
     let Some(e) = entries.get_mut(&lo) else { return };
-    let (hi, lazy) = (e.end, e.lazy.take());
+    let (hi, lazy, skip) = (e.end, e.lazy.take(), e.skip);
     // (No longer a source from now on: before the readback.)
     SOURCES.lock().remove(&lo);
     // (Hot blocks are accessible and current: the rest only.)
@@ -601,7 +645,7 @@ fn resolve(g: &mut State, lo: u64, touched: bool) {
                     protect_runs(stats, &runs, PAGE_READWRITE);
                 }
             };
-            if let Err(e) = read_back(buf, off, hi - lo, lo, protected, &runs, unprotect) {
+            if let Err(e) = read_back(buf, off, hi - lo, lo, protected, &runs, unprotect, skip) {
                 crate::error!("lazy write-back of {lo:#x}-{hi:#x}: {e}");
                 // (The pages accessible regardless: nothing else will.)
                 if protected {
@@ -632,7 +676,7 @@ fn resolve(g: &mut State, lo: u64, touched: bool) {
 /// 3-6 ms at ~786 MHz; its lock waits were 0.8-2.7% of the graphics thread
 /// at Gaius to Malus, run 20261029-044231). False when the entry is not lazy.
 fn resolve_unlocked(g: &mut parking_lot::MutexGuard<'static, State>, lo: u64, touched: bool) -> bool {
-    let Some((hi, Some((buf, off)))) = g.entries.get(&lo).map(|e| (e.end, e.lazy)) else { return false };
+    let Some((hi, Some((buf, off)), skip)) = g.entries.get(&lo).map(|e| (e.end, e.lazy, e.skip)) else { return false };
     super::render::wb_log(if touched { "lazy read-back on CPU access" } else { "lazy read-back" }, lo, hi - lo, 0);
     let t0 = std::time::Instant::now();
     g.reading.push((lo, hi));
@@ -640,7 +684,7 @@ fn resolve_unlocked(g: &mut parking_lot::MutexGuard<'static, State>, lo: u64, to
     // readback that holds the state.)
     let (staged, rb) = parking_lot::MutexGuard::unlocked(g, || {
         let mut rb = READBACK_UNLOCKED.lock();
-        let r = stage(&mut rb, buf, off, hi - lo);
+        let r = stage(&mut rb, buf, off, hi - lo, own_queue(skip));
         (r, rb)
     });
     let t1 = std::time::Instant::now();
@@ -707,6 +751,7 @@ fn slow_readback(lo: u64, hi: u64, t0: std::time::Instant, what: &str) {
 fn carve(g: &mut State, lo: u64, addr: u64) {
     let State { entries, stats, .. } = g;
     let Some(e) = entries.get_mut(&lo) else { return };
+    let skip = e.skip;
     let (b0, b1) = block_of(lo, e.end, addr);
     let next = e.hot.last().is_some_and(|&h| block_of(lo, e.end, h).1 == b0);
     e.run = if next { e.run.saturating_add(1) } else { 0 };
@@ -725,7 +770,7 @@ fn carve(g: &mut State, lo: u64, addr: u64) {
             let unprotect = || {
                 protect(stats, b0, b1, PAGE_READWRITE);
             };
-            if let Err(err) = read_back(buf, off + (b0 - lo), b1 - b0, b0, true, &[(b0, b1)], unprotect) {
+            if let Err(err) = read_back(buf, off + (b0 - lo), b1 - b0, b0, true, &[(b0, b1)], unprotect, skip) {
                 crate::error!("lazy write-back of {b0:#x}-{b1:#x}: {err}");
                 protect(stats, b0, b1, PAGE_READWRITE);
             }
@@ -1080,7 +1125,7 @@ pub fn report() {
     let lazy = g.entries.values().filter(|e| e.lazy.is_some()).count();
     let eager_for_good = g.entries.values().filter(|e| e.strikes >= MAX_STRIKES).count();
     crate::info!(
-        "lazy write-backs: {} skipped ({} MiB; hot blocks of them copied out {} MiB), {} faults ({} freed a block alone), {} file I/O touches, {} readbacks ({} MiB, {} ms), {} waits for submission, {} protection changes; {} ranges tracked, {} lazy now, {} eager for good ({} watched again); from mirror windows instead of guest memory: uploads {} ({} MiB), copy-ins left out {} ({} MiB), copy-ins from another window {} ({} MiB)",
+        "lazy write-backs: {} skipped ({} MiB; hot blocks of them copied out {} MiB), {} faults ({} freed a block alone), {} file I/O touches, {} readbacks ({} MiB, {} ms; their GPU copies on the readback queue {}, {} ms, on the main queue {}, {} ms; guest threads held {} times: stopping {} ms, installing {} ms, resuming {} ms, threads left in gated waits {}), {} waits for submission, {} protection changes; {} ranges tracked, {} lazy now, {} eager for good ({} watched again); from mirror windows instead of guest memory: uploads {} ({} MiB), copy-ins left out {} ({} MiB), copy-ins from another window {} ({} MiB)",
         s.lazy_writebacks,
         s.lazy_bytes >> 20,
         s.hot_bytes >> 20,
@@ -1090,6 +1135,15 @@ pub fn report() {
         s.readbacks,
         s.readback_bytes >> 20,
         s.readback_ns / 1_000_000,
+        OWN_QUEUE[0].load(Ordering::Relaxed),
+        OWN_QUEUE[1].load(Ordering::Relaxed) / 1_000_000,
+        OWN_QUEUE[2].load(Ordering::Relaxed),
+        OWN_QUEUE[3].load(Ordering::Relaxed) / 1_000_000,
+        crate::thread::HOLDS[0].load(Ordering::Relaxed),
+        crate::thread::HOLDS[1].load(Ordering::Relaxed) / 1_000_000,
+        crate::thread::HOLDS[2].load(Ordering::Relaxed) / 1_000_000,
+        crate::thread::HOLDS[3].load(Ordering::Relaxed) / 1_000_000,
+        crate::thread::HOLDS[4].load(Ordering::Relaxed),
         s.submit_waits,
         s.protects,
         g.entries.len(),

@@ -102,7 +102,7 @@ pub fn sleep_us(us: u64) {
     if us == 0 {
         std::thread::yield_now();
     } else {
-        std::thread::sleep(Duration::from_micros(us));
+        crate::thread::gated_plain(|| std::thread::sleep(Duration::from_micros(us)));
     }
 }
 

@@ -224,7 +224,7 @@ fn job_idle_backoff(m: &GMutex) {
                 let mut g = JOB_PARK.lock();
                 let mut timed_out = false;
                 while JOB_GEN.load(Ordering::SeqCst) == seen && !timed_out {
-                    timed_out = JOB_CV.wait_until(&mut g, deadline).timed_out();
+                    timed_out = crate::thread::gated(&mut g, |g| JOB_CV.wait_until(g, deadline)).timed_out();
                 }
                 drop(g);
                 JOB_WAITERS.fetch_sub(1, Ordering::SeqCst);
@@ -297,7 +297,7 @@ impl GMutex {
             while self.owner.load(Ordering::SeqCst) != 0 {
                 match deadline {
                     Some(d) => {
-                        if self.cv.wait_until(&mut g, d).timed_out() && self.owner.load(Ordering::SeqCst) != 0 {
+                        if crate::thread::gated(&mut g, |g| self.cv.wait_until(g, d)).timed_out() && self.owner.load(Ordering::SeqCst) != 0 {
                             drop(g);
                             self.waiters.fetch_sub(1, Ordering::SeqCst);
                             return false;
@@ -305,7 +305,7 @@ impl GMutex {
                     }
                     None => {
                         // Diagnostic: a lock held for seconds names its owner once.
-                        if self.cv.wait_for(&mut g, Duration::from_secs(5)).timed_out() && !reported {
+                        if crate::thread::gated(&mut g, |g| self.cv.wait_for(g, Duration::from_secs(5))).timed_out() && !reported {
                             reported = true;
                             let owner = self.owner.load(Ordering::SeqCst);
                             let raw = unsafe { std::slice::from_raw_parts(self as *const Self as *const u64, std::mem::size_of::<Self>() / 8) };
@@ -547,12 +547,12 @@ impl GCond {
         loop {
             match deadline {
                 Some(d) => {
-                    if self.cv.wait_until(&mut g, d).timed_out() {
+                    if crate::thread::gated(&mut g, |g| self.cv.wait_until(g, d)).timed_out() {
                         timed_out = *g == start;
                         break;
                     }
                 }
-                None => self.cv.wait(&mut g),
+                None => crate::thread::gated(&mut g, |g| self.cv.wait(g)),
             }
             if *g != start {
                 break;
@@ -617,11 +617,11 @@ impl GRwLock {
             }
             match deadline {
                 Some(d) => {
-                    if self.cv.wait_until(&mut s, d).timed_out() && s.1 != 0 {
+                    if crate::thread::gated(&mut s, |s| self.cv.wait_until(s, d)).timed_out() && s.1 != 0 {
                         return ETIMEDOUT;
                     }
                 }
-                None => self.cv.wait(&mut s),
+                None => crate::thread::gated(&mut s, |s| self.cv.wait(s)),
             }
         }
         s.0 += 1;
@@ -639,11 +639,11 @@ impl GRwLock {
             }
             match deadline {
                 Some(d) => {
-                    if self.cv.wait_until(&mut s, d).timed_out() && (s.0 != 0 || s.1 != 0) {
+                    if crate::thread::gated(&mut s, |s| self.cv.wait_until(s, d)).timed_out() && (s.0 != 0 || s.1 != 0) {
                         return ETIMEDOUT;
                     }
                 }
-                None => self.cv.wait(&mut s),
+                None => crate::thread::gated(&mut s, |s| self.cv.wait(s)),
             }
         }
         s.1 = me;
@@ -760,9 +760,9 @@ impl GSema {
                         st.waiters.retain(|x| !std::sync::Arc::ptr_eq(x, &w));
                         return ETIMEDOUT;
                     }
-                    std::thread::park_timeout(d - now);
+                    crate::thread::gated_plain(|| std::thread::park_timeout(d - now));
                 }
-                None => std::thread::park(),
+                None => crate::thread::gated_plain(std::thread::park),
             }
             // (Woken to race for the count, `sema_wake 0`, or spuriously.)
             if w.state.load(Ordering::Acquire) == SW_WAITING {
@@ -1121,7 +1121,7 @@ sysv! {
             }
             match deadline {
                 Some(d) => {
-                    if e.cv.wait_until(&mut s, d).timed_out() {
+                    if crate::thread::gated(&mut s, |s| e.cv.wait_until(s, d)).timed_out() {
                         let i = s.waiters.iter().position(|w| w.id == id).unwrap();
                         if let Some(o) = s.waiters[i].outcome {
                             s.waiters.remove(i);
@@ -1131,7 +1131,7 @@ sysv! {
                         break (ETIMEDOUT, s.bits);
                     }
                 }
-                None => e.cv.wait(&mut s),
+                None => crate::thread::gated(&mut s, |s| e.cv.wait(s)),
             }
         };
         if !result.is_null() { *result = bits; }
