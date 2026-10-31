@@ -201,7 +201,34 @@ pub static SPLIT: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 /// threads, the title's.
 pub static READBACK_BY: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
-/// Counts a readback for the calling thread (`READBACK_BY`).
+/// Readbacks by the touch that made them -- the access and its thread, as
+/// `fault` names it -- since the last report (with SOTC_PERF).
+static READBACK_SITES: parking_lot::Mutex<Option<std::collections::HashMap<String, u64>>> = parking_lot::Mutex::new(None);
+
+thread_local! {
+    /// The touch `fault` is resolving on this thread (`READBACK_SITES`).
+    static TOUCHER: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Names the readbacks `f` makes on this thread (`READBACK_SITES`).
+fn as_toucher<R>(name: impl FnOnce() -> String, f: impl FnOnce() -> R) -> R {
+    if sites_on() {
+        let n = name();
+        TOUCHER.with(|t| *t.borrow_mut() = Some(n));
+    }
+    let r = f();
+    TOUCHER.with(|t| *t.borrow_mut() = None);
+    r
+}
+
+/// SOTC_PERF: readbacks are counted by touch (`READBACK_SITES`).
+fn sites_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("SOTC_PERF").is_some())
+}
+
+/// Counts a readback for the calling thread (`READBACK_BY`) and, with
+/// SOTC_PERF, for the touch being resolved (`READBACK_SITES`).
 fn note_readback_thread() {
     let k = if crate::thread::current().is_some() {
         2
@@ -211,6 +238,13 @@ fn note_readback_thread() {
         1
     };
     READBACK_BY[k].fetch_add(1, Ordering::Relaxed);
+    if sites_on() {
+        TOUCHER.with(|t| {
+            if let Some(w) = t.borrow().as_ref() {
+                *READBACK_SITES.lock().get_or_insert_with(Default::default).entry(w.clone()).or_default() += 1;
+            }
+        });
+    }
 }
 /// Skips are numbered as they are decided; the newest whose batch has been
 /// submitted.
@@ -827,7 +861,8 @@ pub fn before_write(addr: u64, size: u64) {
         if g.entries[&k].hot_holds(k, addr, addr + size) {
             continue;
         }
-        resolve(&mut g, k, false);
+        let end = g.entries[&k].end;
+        as_toucher(|| format!("an eager write-back of {}% of the range [{}]", (size.min(end - k) * 100).checked_div(end - k).unwrap_or(0), crate::log::thread_name()), || resolve(&mut g, k, false));
     }
 }
 
@@ -943,7 +978,7 @@ pub fn touch(addr: u64, len: u64) {
     for k in overlapping(&g, addr, addr + len) {
         if g.entries[&k].protected || g.entries[&k].lazy.is_some() {
             g.stats.io_touches += 1;
-            resolve(&mut g, k, true);
+            as_toucher(|| format!("file I/O [{}]", crate::log::thread_name()), || resolve(&mut g, k, true));
         }
     }
 }
@@ -956,7 +991,7 @@ pub fn settle(lo: u64, hi: u64) {
     }
     let mut g = lock_submitted(lo, hi);
     for k in overlapping(&g, lo, hi) {
-        resolve(&mut g, k, false);
+        as_toucher(|| format!("a memory map change [{}]", crate::log::thread_name()), || resolve(&mut g, k, false));
         g.entries.remove(&k);
     }
     update_active(&g);
@@ -1020,6 +1055,11 @@ pub fn fault(addr: u64, exec: bool, who: impl FnOnce() -> String) -> bool {
             let page = addr & !0xFFF;
             if addr < end && protected && !g.entries[&lo].hot_holds(lo, page, page + 0x1000) {
                 g.stats.faults += 1;
+                // (Named once: the touch log, and with SOTC_PERF the
+                // readbacks it makes, `READBACK_SITES`.)
+                let mut who = Some(who);
+                let mut named: Option<String> = None;
+                let mut name = || named.get_or_insert_with(|| who.take().map_or_else(String::new, |f| f())).clone();
                 // (One block of a larger range: that block alone, up to
                 // `HOT_MAX` of them; then the range as a whole. Scans -
                 // texture hashes, copies - start at the range's first page
@@ -1043,9 +1083,9 @@ pub fn fault(addr: u64, exec: bool, who: impl FnOnce() -> String) -> bool {
                     static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
                     if N.fetch_add(1, Ordering::Relaxed) < 200 {
                         if carving {
-                            crate::info!("lazy write-back: {lo:#x}-{end:#x} touched at {addr:#x} by {} (its block alone, {} hot)", who(), g.entries[&lo].hot.len() + 1);
+                            crate::info!("lazy write-back: {lo:#x}-{end:#x} touched at {addr:#x} by {} (its block alone, {} hot)", name(), g.entries[&lo].hot.len() + 1);
                         } else {
-                            crate::info!("lazy write-back: {lo:#x}-{end:#x} touched at {addr:#x} by {} (touch {})", who(), strikes + 1);
+                            crate::info!("lazy write-back: {lo:#x}-{end:#x} touched at {addr:#x} by {} (touch {})", name(), strikes + 1);
                         }
                     }
                 }
@@ -1056,11 +1096,16 @@ pub fn fault(addr: u64, exec: bool, who: impl FnOnce() -> String) -> bool {
                 // uploads take lazy ranges' data from the mirror window. A
                 // touch that reads a lazy range back still counts.)
                 let touched = !(ours && crate::tune::get(crate::tune::LAZY_OWN_FREE) != 0 && g.entries[&lo].lazy.is_none());
+                if sites_on() {
+                    let n = name();
+                    TOUCHER.with(|t| *t.borrow_mut() = Some(n));
+                }
                 if carving {
                     carve(&mut g, lo, addr);
                 } else if crate::tune::get(crate::tune::LAZY_UNLOCKED) == 0 || !resolve_unlocked(&mut g, lo, touched) {
                     resolve(&mut g, lo, touched);
                 }
+                TOUCHER.with(|t| *t.borrow_mut() = None);
                 return true;
             }
         }
@@ -1227,6 +1272,13 @@ pub fn report() {
         READBACK_BY[1].load(Ordering::Relaxed),
         READBACK_BY[2].load(Ordering::Relaxed)
     );
+    if let Some(m) = READBACK_SITES.lock().take().filter(|m| !m.is_empty()) {
+        let mut v: Vec<(String, u64)> = m.into_iter().collect();
+        v.sort_by(|a, b| b.1.cmp(&a.1));
+        let total: u64 = v.iter().map(|e| e.1).sum();
+        let top: Vec<String> = v.iter().take(12).map(|(w, n)| format!("{n}x {w}")).collect();
+        crate::info!("lazy write-back readbacks by touch since the last report ({total}): {}", top.join("; "));
+    }
     let u: [u64; 5] = std::array::from_fn(|i| UNLOCKED_STATS[i].load(Ordering::Relaxed));
     if u[0] + u[3] != 0 {
         crate::info!("lazy write-backs read back with the state let go (`tune lazy_unlocked`): {} (GPU copy {} ms, install {} ms); waits of others for one {} ({} ms)", u[0], u[1] / 1_000_000, u[2] / 1_000_000, u[3], u[4] / 1_000_000);
