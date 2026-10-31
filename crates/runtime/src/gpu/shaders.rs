@@ -143,6 +143,65 @@ pub fn probe_labels() -> (&'static str, &'static str) {
 
 static CACHE: Mutex<Option<FastMap<(u64, u64), Translated>>> = Mutex::new(None);
 
+/// Translations being made now (`prepare`): a thread missing a key another
+/// thread is translating waits for that one instead of translating it too.
+static INFLIGHT: Mutex<Option<std::collections::HashSet<(u64, u64)>>> = Mutex::new(None);
+static INFLIGHT_CV: parking_lot::Condvar = parking_lot::Condvar::new();
+
+/// A thread's claim to translate a key (released, waiters woken, on drop).
+struct Claim((u64, u64));
+
+impl Drop for Claim {
+    fn drop(&mut self) {
+        if let Some(s) = INFLIGHT.lock().as_mut() {
+            s.remove(&self.0);
+        }
+        INFLIGHT_CV.notify_all();
+    }
+}
+
+/// This session's translation of a key (a packed one -- the pipeline
+/// manifest's -- unpacked and kept plain), else a claim to make it. The
+/// cache's lock is held only for lookups and inserts: a translation held it
+/// throughout, and every other thread's lookup, cached shaders too, waited
+/// behind it -- ~12% of the graphics thread in the loads' long submissions
+/// (run 20261031-003108).
+fn cached_or_claim(code_hash: u64, key_hash: u64) -> Result<Translated, Claim> {
+    let key = (code_hash, key_hash);
+    loop {
+        let tl = perf_t0();
+        let g = CACHE.lock();
+        if let Some(t) = tl {
+            PREP_STATS[PREP_LOCK_WAIT].fetch_add(t.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+        }
+        let found = g.as_ref().and_then(|m| m.get(&key).cloned());
+        drop(g);
+        if let Some(t) = found {
+            if !matches!(t.spirv, Spirv::Packed { .. }) {
+                return Ok(t);
+            }
+            let spirv = t.spirv.plain();
+            if let Some(e) = CACHE.lock().as_mut().and_then(|m| m.get_mut(&key)) {
+                if matches!(e.spirv, Spirv::Packed { .. }) {
+                    e.spirv = spirv.clone();
+                }
+            }
+            return Ok(Translated { spirv, ..t });
+        }
+        let mut f = INFLIGHT.lock();
+        if f.as_ref().is_some_and(|s| s.contains(&key)) {
+            INFLIGHT_CV.wait(&mut f);
+            continue;
+        }
+        // (Made between the lookup and the claim: looked up again.)
+        if CACHE.lock().as_ref().is_some_and(|m| m.contains_key(&key)) {
+            continue;
+        }
+        f.get_or_insert_with(Default::default).insert(key);
+        return Err(Claim(key));
+    }
+}
+
 /// The translation key of a specialization (`prepare`).
 pub fn spec_key(spec: &Spec) -> u64 {
     let mut h = super::render::FxHasher::default();
@@ -1650,21 +1709,10 @@ pub fn prepare_tess(sr: &StageRegs, mut tess: TessSpec) -> Result<Prepared, Stri
     spec.debug_capture = if sr.stage == Stage::Vertex && debug_vs_pos(addr) { debug_vs_capture() } else { debug_capture(addr, base_key) };
     let key_hash = if spec.debug_capture.is_empty() { base_key } else { hash_spec(&spec) };
     let translated = {
-        let tl = perf_t0();
-        let mut g = CACHE.lock();
-        if let Some(t) = tl {
-            PREP_STATS[PREP_LOCK_WAIT].fetch_add(t.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
-        }
-        let map = g.get_or_insert_with(FastMap::default);
-        match map.get_mut(&(code_hash, key_hash)) {
-            // (Packed -- the pipeline manifest's -- until a command uses it.)
-            Some(t) => {
-                if matches!(t.spirv, Spirv::Packed { .. }) {
-                    t.spirv = t.spirv.plain();
-                }
-                t.clone()
-            }
-            None => {
+        match cached_or_claim(code_hash, key_hash) {
+            Ok(t) => t,
+            // (Translated without the cache's lock: `cached_or_claim`.)
+            Err(claim) => {
                 dump_timed(stage_name, addr, &user);
                 let tt = perf_t0();
                 let mut out = translate::translate(code, plan, &spec).map_err(|e| format!("{:?} shader {addr:#x}: {e}", sr.stage))?;
@@ -1729,7 +1777,8 @@ pub fn prepare_tess(sr: &StageRegs, mut tess: TessSpec) -> Result<Prepared, Stri
                 };
                 let spirv = Spirv::Plain(Arc::new(std::mem::take(&mut out.spirv)));
                 let t = Translated { out: Arc::new(out), spirv, key_hash, probe, page_marks: spec.page_marks };
-                map.insert((code_hash, key_hash), t.clone());
+                CACHE.lock().get_or_insert_with(FastMap::default).insert((code_hash, key_hash), t.clone());
+                drop(claim);
                 // (For later sessions; not with debug captures.)
                 if spec.debug_capture.is_empty() && !spec.debug_pos_store {
                     super::tcache::note(code_hash, key_hash, spec.page_marks, &t.out, &t.spirv);
