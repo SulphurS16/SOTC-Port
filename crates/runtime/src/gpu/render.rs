@@ -2962,7 +2962,14 @@ fn completion_thread() {
                 if probe {
                     super::wbprobe::before_write(addr, size);
                 }
-                super::lazywb::before_write(addr, size);
+                // (Which pages it copies out: all, or the marked ones --
+                // `lazywb::before_write` drops lazy ranges it covers unread.)
+                let marks = c.wb_bits.get(k).copied().flatten().map(|(bits, words)| unsafe { std::slice::from_raw_parts(ring_ptr.add(bits as usize) as *const u32, words as usize) });
+                let page0 = addr & !0xFFF;
+                super::lazywb::before_write(addr, size, |lo, hi| match marks {
+                    None => true,
+                    Some(bm) => (((lo - page0) >> 12)..((hi - page0) >> 12)).all(|p| bm.get((p / 32) as usize).is_some_and(|w| w >> (p % 32) & 1 != 0)),
+                });
                 if let Some((bits, words)) = c.wb_bits.get(k).copied().flatten() {
                     // Marked pages only (mirror-resident data: the write watch
                     // forgets these writes too), in runs of consecutive pages:

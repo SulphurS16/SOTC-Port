@@ -847,13 +847,24 @@ fn update_active(g: &State) {
     }
 }
 
+/// Lazy ranges an eager write-back copied out whole (`before_write`, `tune
+/// lazy_covered`): count and bytes.
+pub static DROPPED_COVERED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
 /// Completion thread, before an eager write-back into [addr, addr+size):
 /// ranges there accessible (lazy ones read back first: the write-back is
-/// newer only where it lands).
-pub fn before_write(addr: u64, size: u64) {
+/// newer only where it lands). `covered(lo, hi)`: the write-back copies
+/// every page of [lo, hi) out of its window -- copied whole, or all its
+/// pages marked --, so a lazy range inside [addr, addr+size) it covers is
+/// made accessible unread (`tune lazy_covered`; the window's copy is its
+/// newest data, this batch's writes and the rest): such write-backs read
+/// their ranges back only to overwrite them, 471 of 1,615 readbacks in a
+/// session's five loads (run 20261031-212304).
+pub fn before_write(addr: u64, size: u64, covered: impl Fn(u64, u64) -> bool) {
     if !active() {
         return;
     }
+    let drop_covered_on = crate::tune::get(crate::tune::LAZY_COVERED) != 0;
     let mut g = lock_submitted(addr, addr + size);
     for k in overlapping(&g, addr, addr + size) {
         // (A hot block's own eager copy: its pages are accessible, the rest
@@ -862,7 +873,38 @@ pub fn before_write(addr: u64, size: u64) {
             continue;
         }
         let end = g.entries[&k].end;
-        as_toucher(|| format!("an eager write-back of {}% of the range [{}]", (size.min(end - k) * 100).checked_div(end - k).unwrap_or(0), crate::log::thread_name()), || resolve(&mut g, k, false));
+        if drop_covered_on && g.entries[&k].lazy.is_some() && addr <= k && end <= addr + size && covered(k, end) {
+            drop_covered(&mut g, k);
+            continue;
+        }
+        // (Named by how the write-back lies over the range: containing it,
+        // or overlapping it with that share of its length.)
+        let inside = addr <= k && end <= addr + size;
+        as_toucher(
+            || if inside { format!("an eager write-back containing the range [{}]", crate::log::thread_name()) } else { format!("an eager write-back over {}% of the range [{}]", ((end.min(addr + size) - k.max(addr)) * 100).checked_div(end - k).unwrap_or(0), crate::log::thread_name()) },
+            || resolve(&mut g, k, false),
+        );
+    }
+}
+
+/// Makes entry `lo` accessible without reading it back (`resolve` with the
+/// GPU's data dropped): the eager write-back about to land copies every
+/// page of it out (`before_write`).
+fn drop_covered(g: &mut State, lo: u64) {
+    let State { entries, stats, .. } = g;
+    let Some(e) = entries.get_mut(&lo) else { return };
+    let hi = e.end;
+    if e.lazy.take().is_some() {
+        DROPPED_COVERED[0].fetch_add(1, Ordering::Relaxed);
+        DROPPED_COVERED[1].fetch_add(hi - lo, Ordering::Relaxed);
+    }
+    SOURCES.lock().remove(&lo);
+    let runs = e.cold_runs(lo);
+    if std::mem::replace(&mut e.protected, false) {
+        for &(a, b) in &runs {
+            cover(a, b, false);
+        }
+        protect_runs(stats, &runs, PAGE_READWRITE);
     }
 }
 
@@ -1233,7 +1275,7 @@ pub fn report() {
     let lazy = g.entries.values().filter(|e| e.lazy.is_some()).count();
     let eager_for_good = g.entries.values().filter(|e| e.strikes >= MAX_STRIKES).count();
     crate::info!(
-        "lazy write-backs: {} skipped ({} MiB; hot blocks of them copied out {} MiB), {} faults ({} freed a block alone), {} file I/O touches, {} readbacks ({} MiB, {} ms; their GPU copies on the readback queue {}, {} ms, on the main queue {}, {} ms; guest threads held {} times: stopping {} ms, installing {} ms, resuming {} ms, threads left in gated waits {}), {} waits for submission, {} protection changes; {} ranges tracked, {} lazy now, {} eager for good ({} watched again); from mirror windows instead of guest memory: uploads {} ({} MiB), copy-ins left out {} ({} MiB), copy-ins from another window {} ({} MiB); held parts of other ranges: uploads {} ({} MiB), copy-in spans {} ({} MiB); readbacks by our copy thread {}, our other threads {}, the title's {}",
+        "lazy write-backs: {} skipped ({} MiB; hot blocks of them copied out {} MiB), {} faults ({} freed a block alone), {} file I/O touches, {} readbacks ({} MiB, {} ms; their GPU copies on the readback queue {}, {} ms, on the main queue {}, {} ms; guest threads held {} times: stopping {} ms, installing {} ms, resuming {} ms, threads left in gated waits {}), {} waits for submission, {} protection changes; {} ranges tracked, {} lazy now, {} eager for good ({} watched again); from mirror windows instead of guest memory: uploads {} ({} MiB), copy-ins left out {} ({} MiB), copy-ins from another window {} ({} MiB); held parts of other ranges: uploads {} ({} MiB), copy-in spans {} ({} MiB); readbacks by our copy thread {}, our other threads {}, the title's {}; lazy ranges an eager write-back copied out whole, dropped unread {} ({} MiB)",
         s.lazy_writebacks,
         s.lazy_bytes >> 20,
         s.hot_bytes >> 20,
@@ -1270,7 +1312,9 @@ pub fn report() {
         SPLIT[3].load(Ordering::Relaxed) >> 20,
         READBACK_BY[0].load(Ordering::Relaxed),
         READBACK_BY[1].load(Ordering::Relaxed),
-        READBACK_BY[2].load(Ordering::Relaxed)
+        READBACK_BY[2].load(Ordering::Relaxed),
+        DROPPED_COVERED[0].load(Ordering::Relaxed),
+        DROPPED_COVERED[1].load(Ordering::Relaxed) >> 20
     );
     if let Some(m) = READBACK_SITES.lock().take().filter(|m| !m.is_empty()) {
         let mut v: Vec<(String, u64)> = m.into_iter().collect();

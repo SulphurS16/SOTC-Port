@@ -1758,8 +1758,15 @@ pub const SPIRV_LAZY: usize = 262;
 /// that remain come after the upload was planned (a range made lazy while
 /// its copy waited), the rest from the title and the CP's own reads: off.
 pub const LAZY_SPLIT: usize = 263;
+/// A lazy range an eager write-back copies out whole -- inside its range,
+/// copied whole or every page marked -- is made accessible without being
+/// read back first (`lazywb::before_write`; 0: read back, then
+/// overwritten). Off: in alternating loads (run 20261031-215515) it dropped
+/// one range -- the eager write-backs over held ranges are mostly as large
+/// as the range but shifted against it, not containing it.
+pub const LAZY_COVERED: usize = 264;
 
-const TABLE: [(&str, &str, i64); 264] = [
+const TABLE: [(&str, &str, i64); 265] = [
     ("inbatch", "SOTC_INBATCH_WAITS", 1),
     ("batch_max", "SOTC_BATCH_MAX", 128),
     ("batch_idle", "SOTC_BATCH_IDLE", 64),
@@ -2024,6 +2031,7 @@ const TABLE: [(&str, &str, i64); 264] = [
     ("close_copies", "SOTC_CLOSE_COPIES", 0),
     ("spirv_lazy", "SOTC_SPIRV_LAZY", 0),
     ("lazy_split", "SOTC_LAZY_SPLIT", 0),
+    ("lazy_covered", "SOTC_LAZY_COVERED", 0),
 ];
 const UNSET: i64 = i64::MIN;
 static VALUES: [AtomicI64; TABLE.len()] = [const { AtomicI64::new(UNSET) }; TABLE.len()];
