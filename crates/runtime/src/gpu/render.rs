@@ -537,6 +537,17 @@ fn ahead_module(spirv: &[u32]) -> Result<vk::ShaderModule, String> {
     unsafe { ctx().device.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(spirv), None) }.map_err(|e| format!("vkCreateShaderModule: {e}"))
 }
 
+/// Shader modules compile workers made for graphics pipelines (`tune
+/// module_on_worker` 2), by translation key: made once -- a worker needing
+/// one another is making waits for it -- and kept, as the renderers' own.
+static WORKER_MODULES: Mutex<Option<FastMap<u64, std::sync::Arc<std::sync::OnceLock<Result<vk::ShaderModule, String>>>>>> = Mutex::new(None);
+
+/// The module of translation `key` for a compile worker (`WORKER_MODULES`).
+fn worker_module(key: u64, spirv: &shaders::Spirv) -> Result<vk::ShaderModule, String> {
+    let cell = WORKER_MODULES.lock().get_or_insert_with(FastMap::default).entry(key).or_default().clone();
+    cell.get_or_init(|| ahead_module(&spirv.unpack())).clone()
+}
+
 /// The set and pipeline layouts for `stages` (`make_set_layout`), and
 /// whether the set layout is pushed.
 fn ahead_layouts(stages: &[&Prepared]) -> Result<(vk::PipelineLayout, vk::DescriptorSetLayout, bool), String> {
@@ -14836,6 +14847,46 @@ impl Renderer {
     fn create_gfx_pipeline(&mut self, key: &GfxKey, vs: &Prepared, ps: Option<&Prepared>) -> Result<Pipe, String> {
         super::set_phase(super::phase::PIPELINE, vs.addr);
         let c = ctx();
+        // (`tune module_on_worker` 2: a stage this renderer has no module for
+        // whose translation is still packed -- the prepare thread did not
+        // inflate it ahead -- gets its module made by the compile worker,
+        // inflated there and kept for later pipelines (`worker_module`),
+        // instead of inflated on the graphics thread; 3 every graphics
+        // pipeline's. Pipelines waited for compiles 2.3-2.4x as long in
+        // loads either way, runs 20261031-181044, -190002: not the default.)
+        let packed = |r: &Self, k: u64, p: &Prepared| !r.modules.contains_key(&k) && p.translated.spirv.packed();
+        let mow = crate::tune::get(crate::tune::MODULE_ON_WORKER);
+        if super::pcompile::workers() > 0 && !shaders::compile_probe() && key.tess.is_none() && (mow >= 3 || (mow == 2 && (packed(self, key.vs, vs) || ps.is_some_and(|p| packed(self, key.ps.unwrap(), p))))) {
+            let gsm = if key.rect { Some(self.rect_gs(key.gs_params)?) } else { None };
+            let mut stages_p = vec![vs];
+            if let Some(p) = ps {
+                stages_p.push(p);
+            }
+            let (set_layout, layout) = self.layouts(&stages_p)?;
+            let own = |r: &Self, k: u64, p: &Prepared| (k, r.modules.get(&k).copied(), p.translated.spirv.clone());
+            let vs_mod = own(self, key.vs, vs);
+            let ps_mod = ps.map(|p| own(self, key.ps.unwrap(), p));
+            let k = key.clone();
+            let (va, pa, words) = (vs.addr, ps.map_or(0, |p| p.addr), vs.translated.spirv.words() + ps.map_or(0, |p| p.translated.spirv.words()));
+            let slot = super::pcompile::spawn(
+                Box::new(move || {
+                    let module = |(k, made, spirv): &(u64, Option<vk::ShaderModule>, shaders::Spirv)| made.map_or_else(|| worker_module(*k, spirv), Ok);
+                    // (In `gfx_stages`' order.)
+                    let mut stages = GfxStages::new();
+                    stages.push((vk::ShaderStageFlags::VERTEX, module(&vs_mod)?));
+                    if let Some(g) = gsm {
+                        stages.push((vk::ShaderStageFlags::GEOMETRY, g));
+                    }
+                    if let Some(p) = &ps_mod {
+                        stages.push((vk::ShaderStageFlags::FRAGMENT, module(p)?));
+                    }
+                    timed_compile("graphics", va, pa, words, false, || Self::gfx_pipeline_from(&k, &stages, layout))
+                }),
+                gfx_waited(vs, ps),
+            );
+            crate::debug!("compiling graphics pipeline vs {:#x} ps {:?} colors {:?} depth {:?} rect {} (modules on the worker)", vs.addr, ps.map(|p| p.addr), key.colors, key.depth, key.rect);
+            return Ok(Pipe { pipeline: vk::Pipeline::null(), layout, set_layout, slot: Some(slot) });
+        }
         let vsm = self.translated_module(key.vs, &vs.translated.spirv)?;
         let psm = match ps {
             Some(p) => Some(self.translated_module(key.ps.unwrap(), &p.translated.spirv)?),

@@ -1711,8 +1711,12 @@ pub const COPY_HELP: usize = 255;
 /// Pipelines with the same binding structure share their set and pipeline
 /// layouts (`Renderer::layouts`; 1, 0 a pair per pipeline).
 pub const LAYOUT_CACHE: usize = 256;
-/// Compute pipelines compiled by a worker get their shader module made there
-/// too (`Renderer` compute path; 1, 0 made by the CP first).
+/// Pipelines compiled by a worker get their shader modules made there too --
+/// packed translations inflated there (`shaders::Spirv`): 1 compute
+/// pipelines (`Renderer` compute path), 2 graphics pipelines too when a
+/// stage's translation is still packed (the module kept for later
+/// pipelines, `render::worker_module`), 3 every graphics pipeline's (2 and 3:
+/// more compile waits in loads, see `spirv_lazy`); 0 made by the CP first.
 pub const MODULE_ON_WORKER: usize = 257;
 /// Retired mirror windows and buffers destroyed on the `GPU-free` thread
 /// (`gpu::reclaim`; 1, 0 by the renderer that frees them).
@@ -1731,8 +1735,20 @@ pub const HOLD_GATE: usize = 260;
 /// only for those reading a range it makes lazy (0, `Renderer::close_ctx`;
 /// the submit waits for the rest).
 pub const CLOSE_COPIES: usize = 261;
+/// Where a packed translation (`shaders::Spirv`) is inflated: 0 at
+/// preparation by whichever thread prepares it first -- the prepare thread,
+/// ahead of the graphics CP, for most --; 2 there only off the graphics
+/// thread, a graphics pipeline whose stage is still packed then getting its
+/// module made by the compile worker (`module_on_worker` 2); 1 never at
+/// preparation. Loads, warm, counters on, the same route (runs
+/// 20261031-174715 with 0 and `module_on_worker` 1, -181044 with 1 and 3,
+/// -190002 with 2 and 2): with 0 the graphics thread inflated 15-44 modules
+/// a load (6-17 ms at ~2.0 GHz), with 1 or 2 none, but pipelines waited for
+/// compiles 146 against 333 and 346 ms over the five loads (at like clocks
+/// 59 against 109 ms in two of them) -- more than the inflates had cost.
+pub const SPIRV_LAZY: usize = 262;
 
-const TABLE: [(&str, &str, i64); 262] = [
+const TABLE: [(&str, &str, i64); 263] = [
     ("inbatch", "SOTC_INBATCH_WAITS", 1),
     ("batch_max", "SOTC_BATCH_MAX", 128),
     ("batch_idle", "SOTC_BATCH_IDLE", 64),
@@ -1995,6 +2011,7 @@ const TABLE: [(&str, &str, i64); 262] = [
     ("lazy_rb_queue", "SOTC_LAZY_RB_QUEUE", 1),
     ("hold_gate", "SOTC_HOLD_GATE", 1),
     ("close_copies", "SOTC_CLOSE_COPIES", 0),
+    ("spirv_lazy", "SOTC_SPIRV_LAZY", 0),
 ];
 const UNSET: i64 = i64::MIN;
 static VALUES: [AtomicI64; TABLE.len()] = [const { AtomicI64::new(UNSET) }; TABLE.len()];

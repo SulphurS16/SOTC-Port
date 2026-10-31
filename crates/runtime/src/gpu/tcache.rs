@@ -165,7 +165,7 @@ fn decode(p: &[u8]) -> Option<((u64, u64), u8, Output, Spirv)> {
         return None;
     }
     let out = Output { spirv: Vec::new(), bindings, params, mrt_mask, writes_depth: flags & 1 != 0, pos_exports, pos_ignored, warnings: Vec::new(), control_flow, wave: flags & 2 != 0, wave64: flags & 4 != 0 };
-    Some((key, page_marks, out, Spirv::Packed { bytes: packed.into(), words }))
+    Some((key, page_marks, out, Spirv::Packed(std::sync::Arc::new(super::shaders::Packed::new(packed.into(), words)))))
 }
 
 /// Reads the file's records into the translation cache; returns the keys
@@ -239,7 +239,7 @@ fn run(path: std::path::PathBuf, id: String, rx: Receiver<Rec>) {
     while let Some(r) = next {
         if size < MAX_BYTES && known.insert((r.code_hash, r.key_hash)) {
             let packed: Arc<[u8]> = match &r.spirv {
-                Spirv::Packed { bytes, .. } => bytes.clone(),
+                Spirv::Packed(p) => p.bytes.clone(),
                 Spirv::Plain(w) => super::spvpack::pack(w).into(),
             };
             let p = encode(&r, &packed);

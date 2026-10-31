@@ -27,15 +27,55 @@ struct Program {
 static PROGRAMS: Mutex<Option<FastMap<u64, Program>>> = Mutex::new(None);
 
 /// A translation's SPIR-V: the plain words, or packed (`spvpack`, `tune
-/// spirv_pack`) while no command of this session has used it -- the pipeline
-/// manifest's replays of earlier sessions' pipelines (`insert_translation`):
-/// 546 MiB of words in 106 MiB in one session. `prepare` unpacks one for
-/// good when a command uses it (0.9 ms a module; packing 1.3 ms). (The
-/// translation's `Output::spirv` is empty either way.)
+/// spirv_pack`) -- the pipeline manifest's replays of earlier sessions'
+/// pipelines (`insert_translation`) and the translation cache's (`tcache`):
+/// 546 MiB of words in 106 MiB in one session. A packed one is inflated
+/// once (0.9 ms a module; packing 1.3 ms), for all its clones, by the first
+/// thread that needs its words: at preparation, the prepare thread ahead of
+/// the graphics CP for most (`tune spirv_lazy`). (Each preparing thread made
+/// its own plain copy before, one module sometimes inflated by two threads:
+/// on the graphics thread, when the prepare thread lagged, 14.5-17.8% of the
+/// loads' heaviest submissions, runs 20261031-162402, -165036; with one
+/// inflate per module 15-44 a load, 6-17 ms, at ~2.0 GHz, run -174715.)
+/// (The translation's `Output::spirv` is empty either way.)
 #[derive(Clone)]
 pub enum Spirv {
     Plain(Arc<Vec<u32>>),
-    Packed { bytes: Arc<[u8]>, words: usize },
+    Packed(Arc<Packed>),
+}
+
+/// Packed SPIR-V and, once inflated, its words.
+pub struct Packed {
+    pub bytes: Arc<[u8]>,
+    pub words: usize,
+    plain: std::sync::OnceLock<Arc<Vec<u32>>>,
+}
+
+/// Packed modules inflated: on the graphics thread (count, ns), elsewhere
+/// (count, ns) -- SOTC_PERF's "shader preparation/s".
+pub static INFLATES: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+impl Packed {
+    pub fn new(bytes: Arc<[u8]>, words: usize) -> Packed {
+        Packed { bytes, words, plain: std::sync::OnceLock::new() }
+    }
+
+    /// The words, inflated by the first caller.
+    fn plain(&self) -> &Arc<Vec<u32>> {
+        self.plain.get_or_init(|| {
+            // (Counted always: once per translation and session.)
+            let t = std::time::Instant::now();
+            let w = Arc::new(super::spvpack::unpack(&self.bytes, self.words));
+            let i = if crate::log::thread_name() == "GPU-gfx" { 0 } else { 2 };
+            INFLATES[i].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            INFLATES[i + 1].fetch_add(t.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+            w
+        })
+    }
+
+    fn inflated(&self) -> bool {
+        self.plain.get().is_some()
+    }
 }
 
 impl Spirv {
@@ -56,38 +96,36 @@ impl Spirv {
                 return Spirv::Plain(Arc::new(words));
             }
         }
-        Spirv::Packed { bytes: bytes.into(), words: words.len() }
+        Spirv::Packed(Arc::new(Packed::new(bytes.into(), words.len())))
     }
 
     /// Its length in words.
     pub fn words(&self) -> usize {
         match self {
             Spirv::Plain(w) => w.len(),
-            Spirv::Packed { words, .. } => *words,
+            Spirv::Packed(p) => p.words,
         }
     }
 
-    /// The words (unpacked: made anew each call).
+    /// The words (a packed module inflated at the first call, for every
+    /// clone).
     pub fn unpack(&self) -> std::borrow::Cow<'_, [u32]> {
         match self {
             Spirv::Plain(w) => std::borrow::Cow::Borrowed(&w[..]),
-            Spirv::Packed { bytes, words } => std::borrow::Cow::Owned(super::spvpack::unpack(bytes, *words)),
+            Spirv::Packed(p) => std::borrow::Cow::Borrowed(&p.plain()[..]),
         }
     }
 
-    /// The plain words, unpacked if packed.
-    fn plain(&self) -> Spirv {
-        match self {
-            Spirv::Plain(_) => self.clone(),
-            Spirv::Packed { .. } => Spirv::Plain(Arc::new(self.unpack().into_owned())),
-        }
+    /// Packed and not inflated yet.
+    pub fn packed(&self) -> bool {
+        matches!(self, Spirv::Packed(p) if !p.inflated())
     }
 
     /// The bytes it holds.
     pub fn held(&self) -> u64 {
         match self {
             Spirv::Plain(w) => 4 * w.len() as u64,
-            Spirv::Packed { bytes, .. } => bytes.len() as u64,
+            Spirv::Packed(p) => p.bytes.len() as u64 + if p.inflated() { 4 * p.words as u64 } else { 0 },
         }
     }
 }
@@ -161,7 +199,7 @@ impl Drop for Claim {
 }
 
 /// This session's translation of a key (a packed one -- the pipeline
-/// manifest's -- unpacked and kept plain), else a claim to make it. The
+/// manifest's, the translation cache's -- as it is), else a claim to make it. The
 /// cache's lock is held only for lookups and inserts: a translation held it
 /// throughout, and every other thread's lookup, cached shaders too, waited
 /// behind it -- ~12% of the graphics thread in the loads' long submissions
@@ -177,16 +215,15 @@ fn cached_or_claim(code_hash: u64, key_hash: u64) -> Result<Translated, Claim> {
         let found = g.as_ref().and_then(|m| m.get(&key).cloned());
         drop(g);
         if let Some(t) = found {
-            if !matches!(t.spirv, Spirv::Packed { .. }) {
-                return Ok(t);
-            }
-            let spirv = t.spirv.plain();
-            if let Some(e) = CACHE.lock().as_mut().and_then(|m| m.get_mut(&key)) {
-                if matches!(e.spirv, Spirv::Packed { .. }) {
-                    e.spirv = spirv.clone();
+            // (`tune spirv_lazy`: inflated here unless the caller is the
+            // graphics thread -- 2 --, never -- 1 --, always -- 0.)
+            if t.spirv.packed() {
+                let lazy = crate::tune::get(crate::tune::SPIRV_LAZY);
+                if lazy == 0 || (lazy == 2 && !on_gfx_thread()) {
+                    let _ = t.spirv.unpack();
                 }
             }
-            return Ok(Translated { spirv, ..t });
+            return Ok(t);
         }
         let mut f = INFLIGHT.lock();
         if f.as_ref().is_some_and(|s| s.contains(&key)) {
@@ -200,6 +237,14 @@ fn cached_or_claim(code_hash: u64, key_hash: u64) -> Result<Translated, Claim> {
         f.get_or_insert_with(Default::default).insert(key);
         return Err(Claim(key));
     }
+}
+
+/// Whether the calling thread is the graphics CP's (`GPU-gfx`).
+fn on_gfx_thread() -> bool {
+    thread_local! {
+        static ON: std::cell::OnceCell<bool> = const { std::cell::OnceCell::new() };
+    }
+    ON.with(|o| *o.get_or_init(|| crate::log::thread_name() == "GPU-gfx"))
 }
 
 /// The translation key of a specialization (`prepare`).
@@ -1508,7 +1553,9 @@ pub fn prepare_tess(sr: &StageRegs, mut tess: TessSpec) -> Result<Prepared, Stri
                 v.sort_unstable();
             }
             let load_only: Vec<bool> = {
-                let at: std::collections::HashMap<u32, &gcn::Inst> = code.iter().map(|i| (i.pc, i)).collect();
+                // (FxHash: a SipHash map of every instruction was ~4% of the
+                // loads' heaviest submissions in a build's first session.)
+                let at: FastMap<u32, &gcn::Inst> = code.iter().map(|i| (i.pc, i)).collect();
                 plan.resources
                     .iter()
                     .zip(&res_pcs)
