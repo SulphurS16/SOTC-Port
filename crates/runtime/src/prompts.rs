@@ -142,7 +142,7 @@ fn match_contents(t: &Tsharp) -> Option<usize> {
     // of the first texture of their size class -- 128x128 RGBA8, 64 KiB --
     // that appears in one; the entries share one header and size. Then the
     // whole of level 0 is compared: the pad textures share their dark disc,
-    // which a window alone matched in all of them, run 20261101-155858.)
+    // which a window alone matched in all of them, run 20261101-155623.)
     let mut delta = DELTA.lock();
     let d = match *delta {
         Some(d) => d,
