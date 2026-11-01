@@ -874,6 +874,137 @@ pub fn depth_copy_cs() -> Vec<u32> {
     b.module().assemble()
 }
 
+/// The title's temporal AA output written from an upscaler's (`gpu::upscale`):
+/// rgb times the frame's exposure (a float in a buffer the title's
+/// ComputeExposure wrote), alpha the title's per-pixel flags -- bits 2-5 of
+/// the stencil copy, OR'd with `alpha_hi` -- as its TAA leaves them. Set 0:
+/// binding 0 the upscaler's output (sampled, fetched), 1 the stencil copy
+/// (sampled, uint), 2 the exposure buffer (storage, dwords), 3 the title's
+/// output (storage image, rgba16f). Push constants (u32): width, height, the
+/// exposure's dword index in binding 2, flags (1: times the exposure, 2:
+/// alpha from the stencil), alpha_hi. 8x8 invocations per workgroup.
+pub fn upscale_fixup_cs() -> Vec<u32> {
+    let mut b = Builder::new();
+    b.set_version(1, 3);
+    b.capability(spirv::Capability::Shader);
+    b.memory_model(spirv::AddressingModel::Logical, spirv::MemoryModel::GLSL450);
+    let void = b.type_void();
+    let boolt = b.type_bool();
+    let u32t = b.type_int(32, 0);
+    let i32t = b.type_int(32, 1);
+    let f32t = b.type_float(32, None);
+    let v2i = b.type_vector(i32t, 2);
+    let v3u = b.type_vector(u32t, 3);
+    let v4u = b.type_vector(u32t, 4);
+    let v4f = b.type_vector(f32t, 4);
+    let img_t = b.type_image(f32t, spirv::Dim::Dim2D, 0, 0, 0, 1, spirv::ImageFormat::Unknown, None);
+    let uimg_t = b.type_image(u32t, spirv::Dim::Dim2D, 0, 0, 0, 1, spirv::ImageFormat::Unknown, None);
+    let st_t = b.type_image(f32t, spirv::Dim::Dim2D, 0, 0, 0, 2, spirv::ImageFormat::Rgba16f, None);
+    let rt = b.type_runtime_array(u32t);
+    b.decorate(rt, Decoration::ArrayStride, [Operand::LiteralBit32(4)]);
+    let buf_t = b.type_struct([rt]);
+    b.decorate(buf_t, Decoration::Block, []);
+    b.member_decorate(buf_t, 0, Decoration::Offset, [Operand::LiteralBit32(0)]);
+    let p_img = b.type_pointer(None, StorageClass::UniformConstant, img_t);
+    let p_uimg = b.type_pointer(None, StorageClass::UniformConstant, uimg_t);
+    let p_st = b.type_pointer(None, StorageClass::UniformConstant, st_t);
+    let p_buf = b.type_pointer(None, StorageClass::StorageBuffer, buf_t);
+    let p_buf_u = b.type_pointer(None, StorageClass::StorageBuffer, u32t);
+    let src = global(&mut b, p_img, StorageClass::UniformConstant);
+    let stencil = global(&mut b, p_uimg, StorageClass::UniformConstant);
+    let expo = global(&mut b, p_buf, StorageClass::StorageBuffer);
+    let dst = global(&mut b, p_st, StorageClass::UniformConstant);
+    for (v, binding) in [(src, 0), (stencil, 1), (expo, 2), (dst, 3)] {
+        b.decorate(v, Decoration::DescriptorSet, [Operand::LiteralBit32(0)]);
+        b.decorate(v, Decoration::Binding, [Operand::LiteralBit32(binding)]);
+    }
+    b.decorate(expo, Decoration::NonWritable, []);
+    b.decorate(dst, Decoration::NonReadable, []);
+    let pcs = b.type_struct([u32t, u32t, u32t, u32t, u32t]);
+    b.decorate(pcs, Decoration::Block, []);
+    for m in 0..5 {
+        b.member_decorate(pcs, m, Decoration::Offset, [Operand::LiteralBit32(m * 4)]);
+    }
+    let p_pcs = b.type_pointer(None, StorageClass::PushConstant, pcs);
+    let p_pc_u = b.type_pointer(None, StorageClass::PushConstant, u32t);
+    let pc = global(&mut b, p_pcs, StorageClass::PushConstant);
+    let p_in_v3 = b.type_pointer(None, StorageClass::Input, v3u);
+    let gid = global(&mut b, p_in_v3, StorageClass::Input);
+    b.decorate(gid, Decoration::BuiltIn, [Operand::BuiltIn(BuiltIn::GlobalInvocationId)]);
+
+    let fn_ty = b.type_function(void, []);
+    let func = b.begin_function(void, None, spirv::FunctionControl::NONE, fn_ty).unwrap();
+    b.begin_block(None).unwrap();
+    let cu = |b: &mut Builder, v: u32| b.constant_bit32(u32t, v);
+    let lod0 = b.constant_bit32(i32t, 0);
+    let member = |b: &mut Builder, m: u32| {
+        let idx = b.constant_bit32(u32t, m);
+        let p = b.access_chain(p_pc_u, None, pc, [idx]).unwrap();
+        b.load(u32t, None, p, None, []).unwrap()
+    };
+    let w = member(&mut b, 0);
+    let h = member(&mut b, 1);
+    let ei = member(&mut b, 2);
+    let flags = member(&mut b, 3);
+    let alpha_hi = member(&mut b, 4);
+    let g = b.load(v3u, None, gid, None, []).unwrap();
+    let x = b.composite_extract(u32t, None, g, [0]).unwrap();
+    let y = b.composite_extract(u32t, None, g, [1]).unwrap();
+    let in_x = b.u_less_than(boolt, None, x, w).unwrap();
+    let in_y = b.u_less_than(boolt, None, y, h).unwrap();
+    let inside = b.logical_and(boolt, None, in_x, in_y).unwrap();
+    let body = b.id();
+    let merge = b.id();
+    b.selection_merge(merge, spirv::SelectionControl::NONE).unwrap();
+    b.branch_conditional(inside, body, merge, []).unwrap();
+    b.begin_block(Some(body)).unwrap();
+    let xi = b.bitcast(i32t, None, x).unwrap();
+    let yi = b.bitcast(i32t, None, y).unwrap();
+    let at = b.composite_construct(v2i, None, [xi, yi]).unwrap();
+    let si = b.load(img_t, None, src, None, []).unwrap();
+    let c = b.image_fetch(v4f, None, si, at, Some(spirv::ImageOperands::LOD), [Operand::IdRef(lod0)]).unwrap();
+    // The exposure (flags & 1), else 1.
+    let zero = cu(&mut b, 0);
+    let one = cu(&mut b, 1);
+    let two = cu(&mut b, 2);
+    let pe = b.access_chain(p_buf_u, None, expo, [zero, ei]).unwrap();
+    let eu = b.load(u32t, None, pe, None, []).unwrap();
+    let ef = b.bitcast(f32t, None, eu).unwrap();
+    let f1 = b.bitwise_and(u32t, None, flags, one).unwrap();
+    let use_e = b.i_not_equal(boolt, None, f1, zero).unwrap();
+    let onef = b.constant_bit32(f32t, 1f32.to_bits());
+    let e = b.select(f32t, None, use_e, ef, onef).unwrap();
+    let r = b.composite_extract(f32t, None, c, [0]).unwrap();
+    let gg = b.composite_extract(f32t, None, c, [1]).unwrap();
+    let bb = b.composite_extract(f32t, None, c, [2]).unwrap();
+    let a = b.composite_extract(f32t, None, c, [3]).unwrap();
+    let r = b.f_mul(f32t, None, r, e).unwrap();
+    let gg = b.f_mul(f32t, None, gg, e).unwrap();
+    let bb = b.f_mul(f32t, None, bb, e).unwrap();
+    // The alpha (flags & 2): ((stencil >> 2) & 15) | alpha_hi, as a float.
+    let sti = b.load(uimg_t, None, stencil, None, []).unwrap();
+    let s = b.image_fetch(v4u, None, sti, at, Some(spirv::ImageOperands::LOD), [Operand::IdRef(lod0)]).unwrap();
+    let s0 = b.composite_extract(u32t, None, s, [0]).unwrap();
+    let s2 = b.shift_right_logical(u32t, None, s0, two).unwrap();
+    let fifteen = cu(&mut b, 15);
+    let bits = b.bitwise_and(u32t, None, s2, fifteen).unwrap();
+    let bits = b.bitwise_or(u32t, None, bits, alpha_hi).unwrap();
+    let af = b.convert_u_to_f(f32t, None, bits).unwrap();
+    let f2 = b.bitwise_and(u32t, None, flags, two).unwrap();
+    let use_s = b.i_not_equal(boolt, None, f2, zero).unwrap();
+    let a = b.select(f32t, None, use_s, af, a).unwrap();
+    let px = b.composite_construct(v4f, None, [r, gg, bb, a]).unwrap();
+    let di = b.load(st_t, None, dst, None, []).unwrap();
+    b.image_write(di, at, px, None, []).unwrap();
+    b.branch(merge).unwrap();
+    b.begin_block(Some(merge)).unwrap();
+    b.ret().unwrap();
+    b.end_function().unwrap();
+    b.entry_point(ExecutionModel::GLCompute, func, "main", [gid]);
+    b.execution_mode(func, ExecutionMode::LocalSize, [8, 8, 1]);
+    b.module().assemble()
+}
+
 /// The presenter's pass over the finished frame (`gpu::vk::present`):
 /// contrast-adaptive sharpening (AMD FidelityFX CAS's formula, MIT: from the
 /// cross neighbourhood's minimum and maximum each channel's amplitude
@@ -1153,6 +1284,17 @@ mod tests {
         if let Ok(dir) = std::env::var("SOTC_DUMP_KERNELS") {
             let bytes: Vec<u8> = w.iter().flat_map(|x| x.to_le_bytes()).collect();
             std::fs::write(format!("{dir}/present_post.spv"), bytes).unwrap();
+        }
+    }
+
+    #[test]
+    fn upscale_fixup_kernel_assembles() {
+        let w = super::upscale_fixup_cs();
+        assert_eq!(w[0], 0x0723_0203);
+        check_module(&w, "upscale_fixup");
+        if let Ok(dir) = std::env::var("SOTC_DUMP_KERNELS") {
+            let bytes: Vec<u8> = w.iter().flat_map(|x| x.to_le_bytes()).collect();
+            std::fs::write(format!("{dir}/upscale_fixup.spv"), bytes).unwrap();
         }
     }
 

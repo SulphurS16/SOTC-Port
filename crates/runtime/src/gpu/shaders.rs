@@ -1017,6 +1017,9 @@ pub struct Prepared {
     /// in the rest holds once those dwords are replaced (`prepahead`'s
     /// indirect draws).
     pub user_refs: u32,
+    /// The title's temporal AA (its program's marker `s_mov_b32 m0,
+    /// 0xa402ddac`): replaced by an upscaler when one is chosen (`upscale`).
+    pub taa: bool,
 }
 
 /// Engine utility kernels the renderer can perform as image operations when
@@ -1903,7 +1906,8 @@ pub fn prepare_tess(sr: &StageRegs, mut tess: TessSpec) -> Result<Prepared, Stri
             }
         }
     }
-    Ok(Prepared { stage: sr.stage, addr, translated, resources, sgpr_data, info, mem_reads, code_hash, scatter, sparse_writes: None, utility, tess: tess.role, ring_bytes, user_refs: analyzed.user_refs })
+    let taa = sr.stage == Stage::Compute && code.get(1).is_some_and(|i| i.w0 == 0xBEFC_03FF && i.lit == Some(0xA402_DDAC));
+    Ok(Prepared { stage: sr.stage, addr, translated, resources, sgpr_data, info, mem_reads, code_hash, scatter, sparse_writes: None, utility, tess: tess.role, ring_bytes, user_refs: analyzed.user_refs, taa })
 }
 
 #[cfg(test)]

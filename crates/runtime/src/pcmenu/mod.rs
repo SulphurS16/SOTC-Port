@@ -58,6 +58,8 @@ pub enum Store {
     /// A control's binding (index into `bindings::CONTROLS`): value 0 shows its
     /// key, value 1 waits for a new one (`capture_input`).
     Binding(usize),
+    /// A trophy's state (read-only: 0 locked, 1 unlocked; `achievements`).
+    Trophy(u32),
 }
 
 pub struct Row {
@@ -293,9 +295,9 @@ fn build() -> Menu {
         .map(|a| {
             let t = match a {
                 AntiAliasing::Game => "Game (TAA)",
-                AntiAliasing::Fsr => "AMD FSR",
-                AntiAliasing::Dlss => "NVIDIA DLSS",
-                AntiAliasing::Xess => "Intel XeSS",
+                AntiAliasing::Fsr => "AMD FSR Native AA",
+                AntiAliasing::Dlss => "NVIDIA DLAA",
+                AntiAliasing::Xess => "Intel XeSS Native AA",
             };
             (a.key().to_string(), t.to_string())
         })
@@ -303,9 +305,9 @@ fn build() -> Menu {
     pc.push(b.choice(
         "anti_aliasing",
         "Anti-Aliasing",
-        Some("The game's own temporal anti-aliasing or an upscaler's, at the same render resolution: image quality, not frame rate."),
+        Some("The game's own temporal anti-aliasing or an upscaler's, at the same render resolution: image quality, not frame rate. Each needs its maker's library in the upscalers folder; DLAA an NVIDIA RTX card."),
         &aa,
-        Effect::Restart,
+        Effect::Now,
     ));
     let fov: Vec<(String, String)> = (FOV_MIN..=FOV_MAX).step_by(5).map(|f| (f.to_string(), format!("{f}%"))).collect();
     let fov = with_current(fov, cur(&b, "field_of_view").as_deref());
@@ -360,6 +362,7 @@ fn build() -> Menu {
     ));
     pc.push(b.page_row(1, "kbm", "Keyboard and Mouse", "The mouse's settings and the keys and buttons of each control."));
     pc.push(b.page_row(2, "saves", "Saves", "The save folder, automatic backups, and saves imported from a PS4."));
+    pc.push(b.page_row(3, "achievements", "Achievements", "The game's trophies: those unlocked and those still to come."));
 
     let saves = vec![
         b.action("save_folder", "Save Folder", "Choose the folder for your saves (they are copied there)."),
@@ -431,13 +434,41 @@ fn build() -> Menu {
     }
     input_keys.insert(String::new(), b.text("PC_KEY_NONE".into(), "None"));
 
+    // The achievements page: a row per trophy, its state read live.
+    let unlocked = crate::hle::libs::online::trophies_unlocked();
+    let mut trophies = Vec::new();
+    for t in &crate::achievements::set().trophies {
+        let open = unlocked.contains(&(t.id as i32));
+        let name = match (&t.name, t.hidden && !open) {
+            (_, true) => "Hidden Trophy".to_string(),
+            (Some(n), false) => n.clone(),
+            (None, false) => format!("Trophy {}", t.id + 1),
+        };
+        let grade = match t.grade {
+            Some('P') => "Platinum. ",
+            Some('G') => "Gold. ",
+            Some('S') => "Silver. ",
+            Some('B') => "Bronze. ",
+            _ => "",
+        };
+        let tip = match (&t.detail, t.hidden && !open) {
+            (Some(d), false) => format!("{grade}{d}"),
+            _ if t.name.is_none() => format!("{grade}Its name and details need the trophy set prepared (sotc-prep trophies)."),
+            _ => format!("{grade}Unlock it to see what it is."),
+        };
+        b.store = Store::Trophy(t.id);
+        trophies.push(b.choice(&format!("trophy_{}", t.id), &name, Some(&tip), &vals(&[("locked", "Locked"), ("unlocked", "Unlocked")]), Effect::Now));
+    }
+    b.store = Store::Settings;
     let title = b.text("PC_TITLE".into(), "PC");
     let kbm_title = b.text("PC_TITLE_KBM".into(), "Keyboard and Mouse");
     let saves_title = b.text("PC_TITLE_SAVES".into(), "Saves");
+    let achievements_title = b.text("PC_TITLE_ACHIEVEMENTS".into(), "Achievements");
     let pages = vec![
         Page { name: "PCSettings".into(), title, rows: pc },
         Page { name: "PCKeyboardMouse".into(), title: kbm_title, rows: kbm },
         Page { name: "PCSaves".into(), title: saves_title, rows: saves },
+        Page { name: "PCAchievements".into(), title: achievements_title, rows: trophies },
     ];
     let values = b
         .rows
@@ -485,7 +516,11 @@ pub fn event_for_hash(h: u32) -> Option<u32> {
 }
 
 pub fn value(i: u32) -> u32 {
-    menu().and_then(|m| m.values.lock().get(i as usize).copied()).unwrap_or(0)
+    let Some(m) = menu() else { return 0 };
+    if let Some(Store::Trophy(id)) = m.rows.get(i as usize).map(|r| r.store) {
+        return crate::hle::libs::online::trophies_unlocked().contains(&(id as i32)) as u32;
+    }
+    m.values.lock().get(i as usize).copied().unwrap_or(0)
 }
 
 pub fn count(i: u32) -> u32 {
@@ -565,6 +600,10 @@ pub fn apply(i: u32, v: u32) {
         crate::warn!("PC menu: {}: no value {v}", r.id);
         return;
     };
+    // (A trophy's state is the game's to change.)
+    if let Store::Trophy(_) = r.store {
+        return;
+    }
     let old = std::mem::replace(&mut m.values.lock()[i as usize], v);
     if old == v {
         return;
@@ -591,6 +630,7 @@ pub fn apply(i: u32, v: u32) {
             return;
         }
         Store::Settings => {}
+        Store::Trophy(_) => return,
     }
     crate::info!("PC menu: {} = {setting}", r.id);
     crate::config::persist(&r.id, setting);
@@ -678,6 +718,11 @@ fn live(m: &Menu, id: &str, setting: &str) {
         }),
         "field_of_view" => crate::fov::set(setting.parse().unwrap_or(100)),
         "sharpening" => crate::gpu::vk::post::set_sharpening(setting.parse().unwrap_or(0)),
+        "anti_aliasing" => {
+            if let Some(&a) = sotc_config::settings::AntiAliasing::ALL.iter().find(|a| a.key() == setting) {
+                crate::gpu::upscale::set_method(crate::gpu::upscale::Method::from_setting(a));
+            }
+        }
         "texture_filtering" => {
             let _ = crate::tune::set("aniso", if setting == "game" { "0" } else { setting.trim_end_matches('x') });
         }

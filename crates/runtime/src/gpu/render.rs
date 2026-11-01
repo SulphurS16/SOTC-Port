@@ -15707,6 +15707,24 @@ impl Renderer {
             return Ok(true);
         }
         note_worker_emitted();
+        // (`upscale`: the title's temporal AA replaced by the chosen upscaler,
+        // recorded in the dispatch's place from what the dispatch bound.)
+        if cs.taa && super::upscale::wanted() {
+            if let Some(i) = self.upscale_inputs(&cs, &set) {
+                if super::upscale::record(self.cx.cmd, i) {
+                    self.cx.bound_cs = vk::Pipeline::null();
+                    self.mark(|| "upscaler".into());
+                    self.cx.barrier_needed = true;
+                    self.perform_gpu_writebacks();
+                    self.dispatches += 1;
+                    self.cx.batch_cmds += 1;
+                    if self.cx.writebacks.len() + self.cx.zc_writes.len() > wb_before {
+                        bump_mem_epoch(mem!(self));
+                    }
+                    return Ok(true);
+                }
+            }
+        }
         let regs = &cp.regs;
         let (sx, sy, sz) = (regs.sh(0x2E04), regs.sh(0x2E05), regs.sh(0x2E06));
         unsafe {
@@ -15772,6 +15790,57 @@ impl Renderer {
             self.dump_after(&cs, &[], None);
         }
         Ok(true)
+    }
+
+    /// What the title's TAA dispatch bound (`Prepared::taa`; its resources: 0
+    /// the scene, 1 the stencil copy, 2 the depth, 3 the exposure, 4 the
+    /// motion vectors, 9 the output -- run 20261101-165346), with the images
+    /// behind the views, for `upscale::record`. None: not as expected (the
+    /// dispatch then runs as the title's; logged once).
+    fn upscale_inputs(&mut self, cs: &Prepared, set: &Descriptors) -> Option<super::upscale::Inputs> {
+        static LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        let fail = |why: &str| {
+            if !LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                crate::warn!("upscaler: the title's TAA not replaced: {why}");
+            }
+            None
+        };
+        let Descriptors::Push(w) = set else { return fail("its descriptors are a set, not pushed") };
+        let info = |r: usize, storage: bool| -> Option<super::rec::DescInfo> {
+            let b = cs.translated.out.bindings.iter().find(|b| match b.kind {
+                BindingKind::Image(i) => !storage && i == r,
+                BindingKind::StorageImage(i) => storage && i == r,
+                BindingKind::Buffer(i) => i == r,
+                _ => false,
+            })?;
+            w.iter().find(|e| e.0 == b.binding).map(|e| e.2)
+        };
+        let view = |r: usize, storage: bool| match info(r, storage)? {
+            super::rec::DescInfo::Img(i) => Some(i.image_view),
+            _ => None,
+        };
+        let tex = |r: usize| match cs.resources.get(r) {
+            Some(ResolvedRes::Image(t)) => Some(*t),
+            _ => None,
+        };
+        let (Some(ct), Some(mt)) = (tex(0), tex(4)) else { return fail("its resources are not the expected images") };
+        let im = img!(self);
+        let image = |t: &Tsharp, v: vk::ImageView| -> Option<super::upscale::Img> {
+            im.by_base.get(&t.base)?.iter().find_map(|k| {
+                let i = im.images.get(k)?;
+                i.views.iter().find(|(_, vv)| **vv == v).map(|(key, _)| super::upscale::Img { image: i.image, view: v, format: key.0, width: k.width, height: k.height })
+            })
+        };
+        let (Some(cv), Some(mv), Some(dv), Some(sv), Some(ov)) = (view(0, false), view(4, false), view(2, false), view(1, false), view(9, true)) else {
+            return fail("a view it binds was not found");
+        };
+        let (Some(color), Some(mvi)) = (image(&ct, cv), image(&mt, mv)) else { return fail("the scene's or the motion vectors' image was not found") };
+        let Some(super::rec::DescInfo::Buf(exposure)) = info(3, false) else { return fail("no exposure buffer") };
+        let exposure_index = match cs.resources.get(3) {
+            Some(ResolvedRes::Buffer(v)) => ((v.base & 15) / 4) as u32,
+            _ => return fail("no exposure buffer"),
+        };
+        Some(super::upscale::Inputs { size: (ct.width, ct.height), color, mv: mvi, depth_view: dv, stencil_view: sv, exposure, exposure_index, output_view: ov })
     }
 
     /// After a traced dispatch of a compute shader with `psdebug` captures:

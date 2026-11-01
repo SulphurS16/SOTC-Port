@@ -337,6 +337,15 @@ pub fn init() -> Result<(), String> {
         if validation {
             exts.push(ash::ext::debug_utils::NAME.as_ptr());
         }
+        // (The upscalers' own instance extensions, those the loader offers:
+        // `upscale::dlss`, `upscale::xess`.)
+        let avail = entry.enumerate_instance_extension_properties(None).unwrap_or_default();
+        let ups_inst: Vec<std::ffi::CString> = super::upscale::dlss::extensions().0.into_iter().chain(super::upscale::xess::instance_extensions()).collect();
+        for e in &ups_inst {
+            if !exts.iter().any(|&p| CStr::from_ptr(p) == e.as_c_str()) && avail.iter().any(|a| CStr::from_ptr(a.extension_name.as_ptr()) == e.as_c_str()) {
+                exts.push(e.as_ptr());
+            }
+        }
         let ici = vk::InstanceCreateInfo::default().application_info(&app).enabled_layer_names(&layers).enabled_extension_names(&exts);
         let instance = entry.create_instance(&ici, None).map_err(|e| format!("vkCreateInstance: {e}"))?;
         if validation {
@@ -516,7 +525,7 @@ pub fn init() -> Result<(), String> {
             && have.sparse_residency_buffer != 0
             && instance.get_physical_device_queue_family_properties(pdev)[qf as usize].queue_flags.contains(vk::QueueFlags::SPARSE_BINDING)
             && !std::env::var("SOTC_SPARSE").is_ok_and(|v| v == "0");
-        let features = vk::PhysicalDeviceFeatures::default()
+        let mut features = vk::PhysicalDeviceFeatures::default()
             .sparse_binding(sparse)
             .sparse_residency_buffer(sparse)
             .occlusion_query_precise(occl_precise)
@@ -625,6 +634,63 @@ pub fn init() -> Result<(), String> {
         if anti_lag {
             dexts.push(latency::ANTI_LAG_NAME.as_ptr());
         }
+        // (The upscalers' device extensions, those this device offers;
+        // XeSS's features logged -- the port's own cover them so far.)
+        let ups_dev: Vec<std::ffi::CString> = super::upscale::dlss::extensions().1.into_iter().chain(super::upscale::xess::device_extensions(instance.handle(), pdev)).collect();
+        let mut ups_added = Vec::new();
+        for e in &ups_dev {
+            if !dexts.iter().any(|&p| CStr::from_ptr(p) == e.as_c_str()) && has_ext(e.as_c_str()) {
+                dexts.push(e.as_ptr());
+                ups_added.push(e.to_string_lossy().into_owned());
+            }
+        }
+        let xf = super::upscale::xess::device_features(instance.handle(), pdev);
+        crate::info!("upscaler: device extensions added for the upscalers {ups_added:?}; XeSS's feature structures {:?}", xf.iter().map(|f| f.0).collect::<Vec<_>>());
+        // (The features XeSS asks for, where the device has them, OR'd into
+        // the port's own; the mutable descriptor type with its extension;
+        // DLSS: buffer device addresses.)
+        let mut sup12 = vk::PhysicalDeviceVulkan12Features::default();
+        let mut sup13 = vk::PhysicalDeviceVulkan13Features::default();
+        let mut sup_md = vk::PhysicalDeviceMutableDescriptorTypeFeaturesEXT::default();
+        let md_ext = ups_added.iter().any(|e| e.as_bytes() == ash::ext::mutable_descriptor_type::NAME.to_bytes());
+        {
+            let mut f2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut sup12).push_next(&mut sup13);
+            if md_ext {
+                f2 = f2.push_next(&mut sup_md);
+            }
+            instance.get_physical_device_features2(pdev, &mut f2);
+        }
+        let sup10 = instance.get_physical_device_features(pdev);
+        // (Bool32 runs: `n` of them from byte `off`.)
+        let or_bools = |dst: *mut u8, src: *const u8, sup: *const u8, off: usize, n: usize| {
+            for i in 0..n {
+                let o = off + 4 * i;
+                if std::ptr::read_unaligned(src.add(o) as *const u32) != 0 && std::ptr::read_unaligned(sup.add(o) as *const u32) != 0 {
+                    std::ptr::write_unaligned(dst.add(o) as *mut u32, 1);
+                }
+            }
+        };
+        let mut want_md = false;
+        for &(ty, p) in &xf {
+            match ty {
+                vk::StructureType::PHYSICAL_DEVICE_FEATURES_2 => {
+                    let f = &*(p as *const vk::PhysicalDeviceFeatures2);
+                    or_bools(&mut features as *mut _ as *mut u8, &f.features as *const _ as *const u8, &sup10 as *const _ as *const u8, 0, std::mem::size_of::<vk::PhysicalDeviceFeatures>() / 4);
+                }
+                vk::StructureType::PHYSICAL_DEVICE_VULKAN_1_2_FEATURES => {
+                    or_bools(&mut f12 as *mut _ as *mut u8, p as *const u8, &sup12 as *const _ as *const u8, 16, (std::mem::size_of::<vk::PhysicalDeviceVulkan12Features>() - 16) / 4);
+                }
+                vk::StructureType::PHYSICAL_DEVICE_VULKAN_1_3_FEATURES => {
+                    or_bools(&mut f13 as *mut _ as *mut u8, p as *const u8, &sup13 as *const _ as *const u8, 16, (std::mem::size_of::<vk::PhysicalDeviceVulkan13Features>() - 16) / 4);
+                }
+                vk::StructureType::PHYSICAL_DEVICE_MUTABLE_DESCRIPTOR_TYPE_FEATURES_EXT => want_md = md_ext && sup_md.mutable_descriptor_type != 0,
+                _ => {}
+            }
+        }
+        if ups_added.iter().any(|e| e == "VK_KHR_buffer_device_address") && sup12.buffer_device_address != 0 {
+            f12.buffer_device_address = vk::TRUE;
+        }
+        let mut md_features = vk::PhysicalDeviceMutableDescriptorTypeFeaturesEXT::default().mutable_descriptor_type(true);
         let mut dci = vk::DeviceCreateInfo::default()
             .queue_create_infos(&qci)
             .enabled_extension_names(&dexts)
@@ -633,6 +699,9 @@ pub fn init() -> Result<(), String> {
             .push_next(&mut f13);
         if has_robust2 {
             dci = dci.push_next(&mut r2);
+        }
+        if want_md {
+            dci = dci.push_next(&mut md_features);
         }
         if cond_render {
             dci = dci.push_next(&mut cond_features);

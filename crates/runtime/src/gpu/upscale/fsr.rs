@@ -1,0 +1,258 @@
+//! AMD FidelityFX Super Resolution through the FidelityFX API (FSR SDK
+//! 2.4.0: AMD's signed `amd_fidelityfx_loader_vk.dll`, which picks
+//! `amd_fidelityfx_upscaler_vk.dll` beside it; the API's structures as its
+//! MIT-licensed headers declare them). Native AA: render size = output size.
+
+use ash::vk;
+use std::ffi::c_void;
+use std::sync::OnceLock;
+
+use super::{Backend, Frame, Img};
+use crate::gpu::vk::ctx;
+
+type Context = *mut c_void;
+type CreateFn = unsafe extern "C" fn(*mut Context, *mut Header, *const c_void) -> u32;
+type DestroyFn = unsafe extern "C" fn(*mut Context, *const c_void) -> u32;
+type DispatchFn = unsafe extern "C" fn(*mut Context, *const Header) -> u32;
+type MessageFn = unsafe extern "C" fn(u32, *const u16);
+
+struct Api {
+    create: CreateFn,
+    destroy: DestroyFn,
+    dispatch: DispatchFn,
+}
+
+// (Function pointers into a library loaded for the session.)
+unsafe impl Send for Api {}
+unsafe impl Sync for Api {}
+
+fn api() -> Result<&'static Api, String> {
+    static API: OnceLock<Result<Api, String>> = OnceLock::new();
+    API.get_or_init(|| unsafe {
+        // (The upscaler first, by its path: the loader's load by name then
+        // finds it loaded.)
+        super::load_library("amd_fidelityfx_upscaler_vk.dll")?;
+        let lib = super::load_library("amd_fidelityfx_loader_vk.dll")?;
+        Ok(Api {
+            create: std::mem::transmute::<*const c_void, CreateFn>(super::symbol(lib, "ffxCreateContext")?),
+            destroy: std::mem::transmute::<*const c_void, DestroyFn>(super::symbol(lib, "ffxDestroyContext")?),
+            dispatch: std::mem::transmute::<*const c_void, DispatchFn>(super::symbol(lib, "ffxDispatch")?),
+        })
+    })
+    .as_ref()
+    .map_err(|e| e.clone())
+}
+
+#[repr(C)]
+struct Header {
+    ty: u64,
+    next: *mut Header,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Dim {
+    w: u32,
+    h: u32,
+}
+
+#[repr(C)]
+struct CreateUpscale {
+    header: Header,
+    flags: u32,
+    max_render: Dim,
+    max_upscale: Dim,
+    message: Option<MessageFn>,
+}
+
+#[repr(C)]
+struct VkDeviceContext {
+    device: vk::Device,
+    pdev: vk::PhysicalDevice,
+    get_device_proc_addr: vk::PFN_vkGetDeviceProcAddr,
+}
+
+#[repr(C)]
+struct CreateBackendVk {
+    header: Header,
+    device: VkDeviceContext,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct ResourceDesc {
+    ty: u32,
+    format: u32,
+    width: u32,
+    height: u32,
+    depth: u32,
+    mips: u32,
+    flags: u32,
+    usage: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Resource {
+    resource: *mut c_void,
+    desc: ResourceDesc,
+    state: u32,
+}
+
+#[repr(C)]
+struct DispatchUpscale {
+    header: Header,
+    command_list: *mut c_void,
+    color: Resource,
+    depth: Resource,
+    motion_vectors: Resource,
+    exposure: Resource,
+    reactive: Resource,
+    transparency: Resource,
+    output: Resource,
+    jitter: [f32; 2],
+    mv_scale: [f32; 2],
+    render_size: Dim,
+    upscale_size: Dim,
+    enable_sharpening: bool,
+    sharpness: f32,
+    frame_time_delta: f32,
+    pre_exposure: f32,
+    reset: bool,
+    camera_near: f32,
+    camera_far: f32,
+    camera_fov_vertical: f32,
+    view_space_to_meters: f32,
+    flags: u32,
+}
+
+const TYPE_CREATE_UPSCALE: u64 = 0x0001_0000;
+const TYPE_DISPATCH_UPSCALE: u64 = 0x0001_0001;
+const TYPE_BACKEND_VK: u64 = 0x0100_0003;
+
+const ENABLE_HIGH_DYNAMIC_RANGE: u32 = 1 << 0;
+const ENABLE_DEPTH_INVERTED: u32 = 1 << 3;
+const ENABLE_DEPTH_INFINITE: u32 = 1 << 4;
+const ENABLE_AUTO_EXPOSURE: u32 = 1 << 5;
+
+const RESOURCE_TYPE_TEXTURE2D: u32 = 2;
+const USAGE_READ_ONLY: u32 = 0;
+const USAGE_UAV: u32 = 1 << 1;
+/// FFX_API_RESOURCE_STATE_UNORDERED_ACCESS: VK_IMAGE_LAYOUT_GENERAL, where
+/// the port keeps its images (the library transitions as it needs and back).
+const STATE_UNORDERED_ACCESS: u32 = 1 << 1;
+
+fn surface_format(f: vk::Format) -> u32 {
+    match f {
+        vk::Format::R16G16B16A16_SFLOAT => 4,
+        vk::Format::R16G16_SFLOAT => 18,
+        vk::Format::R32_SFLOAT => 28,
+        vk::Format::R32G32_SFLOAT => 6,
+        vk::Format::R8G8B8A8_UNORM => 10,
+        _ => 0,
+    }
+}
+
+fn resource(i: &Img, usage: u32) -> Resource {
+    Resource {
+        resource: ash::vk::Handle::as_raw(i.image) as *mut c_void,
+        desc: ResourceDesc { ty: RESOURCE_TYPE_TEXTURE2D, format: surface_format(i.format), width: i.width, height: i.height, depth: 1, mips: 1, flags: 0, usage },
+        state: STATE_UNORDERED_ACCESS,
+    }
+}
+
+const NO_RESOURCE: Resource = Resource { resource: std::ptr::null_mut(), desc: ResourceDesc { ty: 0, format: 0, width: 0, height: 0, depth: 0, mips: 0, flags: 0, usage: 0 }, state: 0 };
+
+unsafe extern "C" fn message(ty: u32, text: *const u16) {
+    if text.is_null() {
+        return;
+    }
+    let mut n = 0;
+    while unsafe { *text.add(n) } != 0 && n < 4096 {
+        n += 1;
+    }
+    let s = String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(text, n) });
+    static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    if N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 64 {
+        crate::info!("upscaler: FSR {}: {}", if ty == 0 { "error" } else { "warning" }, s.trim());
+    }
+}
+
+pub struct Fsr {
+    ctx: Context,
+}
+
+// (The context is used by one thread at a time: `upscale::STATE`'s lock.)
+unsafe impl Send for Fsr {}
+
+impl Fsr {
+    pub fn new(w: u32, h: u32) -> Result<Fsr, String> {
+        let a = api()?;
+        let c = ctx();
+        let mut backend = CreateBackendVk {
+            header: Header { ty: TYPE_BACKEND_VK, next: std::ptr::null_mut() },
+            device: VkDeviceContext { device: c.device.handle(), pdev: c.pdev, get_device_proc_addr: c.instance.fp_v1_0().get_device_proc_addr },
+        };
+        let mut desc = CreateUpscale {
+            header: Header { ty: TYPE_CREATE_UPSCALE, next: &mut backend.header },
+            // (The scene before exposure, HDR; reversed depth with an infinite
+            // far plane; the library's own exposure.)
+            flags: ENABLE_HIGH_DYNAMIC_RANGE | ENABLE_DEPTH_INVERTED | ENABLE_DEPTH_INFINITE | ENABLE_AUTO_EXPOSURE,
+            max_render: Dim { w, h },
+            max_upscale: Dim { w, h },
+            message: Some(message),
+        };
+        let mut ctx: Context = std::ptr::null_mut();
+        let r = unsafe { (a.create)(&mut ctx, &mut desc.header, std::ptr::null()) };
+        if r != 0 || ctx.is_null() {
+            return Err(format!("ffxCreateContext returned {r}"));
+        }
+        Ok(Fsr { ctx })
+    }
+}
+
+impl Backend for Fsr {
+    fn evaluate(&mut self, cb: vk::CommandBuffer, f: &Frame) -> Result<(), String> {
+        let a = api()?;
+        let d = DispatchUpscale {
+            header: Header { ty: TYPE_DISPATCH_UPSCALE, next: std::ptr::null_mut() },
+            command_list: ash::vk::Handle::as_raw(cb) as *mut c_void,
+            color: resource(f.color, USAGE_READ_ONLY),
+            depth: resource(f.depth, USAGE_READ_ONLY),
+            motion_vectors: resource(f.mv, USAGE_READ_ONLY),
+            exposure: NO_RESOURCE,
+            reactive: NO_RESOURCE,
+            transparency: NO_RESOURCE,
+            output: resource(f.output, USAGE_UAV),
+            jitter: [f.jitter.0, f.jitter.1],
+            mv_scale: [f.mv_scale.0, f.mv_scale.1],
+            render_size: Dim { w: f.size.0, h: f.size.1 },
+            upscale_size: Dim { w: f.size.0, h: f.size.1 },
+            enable_sharpening: false,
+            sharpness: 0.0,
+            frame_time_delta: f.dt_ms,
+            pre_exposure: 1.0,
+            reset: f.reset,
+            // (Approximations: the title's near plane is not read; FSR uses
+            // them for its depth heuristics.)
+            camera_near: 0.1,
+            camera_far: f32::MAX,
+            camera_fov_vertical: 0.9,
+            view_space_to_meters: 1.0,
+            flags: 0,
+        };
+        let r = unsafe { (a.dispatch)(&mut self.ctx, &d.header) };
+        if r != 0 {
+            return Err(format!("ffxDispatch returned {r}"));
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Fsr {
+    fn drop(&mut self) {
+        if let Ok(a) = api() {
+            unsafe { (a.destroy)(&mut self.ctx, std::ptr::null()) };
+        }
+    }
+}

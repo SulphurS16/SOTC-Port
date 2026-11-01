@@ -89,6 +89,28 @@ fn playgo_chunk_count() -> u32 {
     n
 }
 
+/// The console language (LANG): settings.txt `language` (SOTC_LANGUAGE for a
+/// run), as its system code.
+pub fn system_language() -> i32 {
+    static LANG: std::sync::OnceLock<i32> = std::sync::OnceLock::new();
+    *LANG.get_or_init(|| {
+        use sotc_config::settings::Language;
+        let mut l = crate::config::settings().language;
+        if let Ok(v) = std::env::var("SOTC_LANGUAGE") {
+            match Language::ALL.iter().find(|x| x.key() == v.to_ascii_lowercase()) {
+                Some(&x) => l = x,
+                None => crate::warn!("SOTC_LANGUAGE={v}: not a language key (english, spanish, french, portuguese, german, japanese, ...)"),
+            }
+        }
+        // (This title keeps every language in its pak archives, no
+        // per-language archive to choose a variant by: the setting's system
+        // language code.)
+        let n = l.system_code();
+        crate::info!("system language: {} (code {n})", l.key());
+        n
+    })
+}
+
 sysv! {
     // ---- AppContent
     fn sceAppContentInitialize(init: *const u8, boot: *mut u8) -> i32 {
@@ -149,26 +171,7 @@ sysv! {
     fn sceSystemServiceParamGetInt(id: i32, value: *mut i32) -> i32 {
         if value.is_null() { return 0x80A1_0002u32 as i32; }
         *value = match id {
-            1 => {
-                // LANG: settings.txt `language` (SOTC_LANGUAGE for a run).
-                static LANG: std::sync::OnceLock<i32> = std::sync::OnceLock::new();
-                *LANG.get_or_init(|| {
-                    use sotc_config::settings::Language;
-                    let mut l = crate::config::settings().language;
-                    if let Ok(v) = std::env::var("SOTC_LANGUAGE") {
-                        match Language::ALL.iter().find(|x| x.key() == v.to_ascii_lowercase()) {
-                            Some(&x) => l = x,
-                            None => crate::warn!("SOTC_LANGUAGE={v}: not a language key (english, spanish, french, portuguese, german, japanese, ...)"),
-                        }
-                    }
-                    // (This title keeps every language in its pak archives,
-                    // no per-language archive to choose a variant by: the
-                    // setting's system language code.)
-                    let n = l.system_code();
-                    crate::info!("system language: {} (code {n})", l.key());
-                    n
-                })
-            }
+            1 => system_language(),
             2 => 0,    // DATE_FORMAT: YYYYMMDD
             3 => 1,    // TIME_FORMAT: 24 hour
             4 => 0,    // TIME_ZONE (minutes)

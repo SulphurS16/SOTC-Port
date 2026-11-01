@@ -25,6 +25,7 @@ pub mod tcache;
 pub mod acache;
 pub mod texdump;
 pub mod tiling;
+pub mod upscale;
 pub mod shader_dump;
 pub mod vk;
 pub mod wbprobe;
@@ -58,6 +59,8 @@ pub struct Submission {
     pub clock: u64,
     /// No title work: a frame replay's request to the graphics CP (`replay`).
     pub ctl: Option<replay::CpCtl>,
+    /// The title's projection jitter when it submitted (`upscale::capture`).
+    pub jitter: u64,
 }
 
 fn pm4_check() -> bool {
@@ -973,6 +976,7 @@ fn gfx_thread() {
         if let Some(r) = render::RENDERER.lock().as_mut() {
             r.new_epoch(render::EpochKind::Graphics, s.clock);
         }
+        upscale::set_frame(s.jitter);
         let t_start = std::time::Instant::now();
         let has_flip = s.flip.is_some();
         after_flip = after_flip.saturating_add(1);
@@ -1463,7 +1467,7 @@ pub fn ding_dong(vq: u32, next_dw: u32) {
 pub fn gfx_ctl(c: replay::CpCtl) {
     let q = gfx_queue();
     let mut g = q.pending.lock();
-    g.push_back(Submission { dcb: Vec::new(), ccb: Vec::new(), flip: None, captured: Default::default(), submitted: std::time::Instant::now(), prep: None, clock: 0, ctl: Some(c) });
+    g.push_back(Submission { dcb: Vec::new(), ccb: Vec::new(), flip: None, captured: Default::default(), submitted: std::time::Instant::now(), prep: None, clock: 0, ctl: Some(c), jitter: 0 });
     q.cv.notify_one();
 }
 
@@ -1477,7 +1481,7 @@ pub fn gfx_idle() -> bool {
 /// A replayed frame's graphics submission (`replay`): queued as the
 /// title's are, without a flip, the hold or back-pressure.
 pub fn submit_replayed(dcb: &[(u64, u32)], ccb: &[(u64, u32)]) {
-    let mut s = Submission { dcb: dcb.to_vec(), ccb: ccb.to_vec(), flip: None, captured: Default::default(), submitted: std::time::Instant::now(), prep: None, clock: clock_tick(0), ctl: None };
+    let mut s = Submission { dcb: dcb.to_vec(), ccb: ccb.to_vec(), flip: None, captured: Default::default(), submitted: std::time::Instant::now(), prep: None, clock: clock_tick(0), ctl: None, jitter: upscale::capture() };
     if pm4_capture() || pm4_check() {
         let roots: Vec<(u64, u32)> = s.dcb.iter().chain(s.ccb.iter()).copied().filter(|&(a, n)| a != 0 && n != 0).collect();
         s.captured = std::sync::Arc::new(cp::capture(&roots));

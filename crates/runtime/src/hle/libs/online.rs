@@ -30,6 +30,11 @@ fn trophy_unlocked() -> Vec<i32> {
         .unwrap_or_default()
 }
 
+/// The trophies unlocked so far (the PC menu's achievements page).
+pub fn trophies_unlocked() -> Vec<i32> {
+    trophy_unlocked()
+}
+
 /// Records an unlock; false when it was already recorded.
 fn trophy_unlock(id: i32) -> bool {
     let mut ids = trophy_unlocked();
@@ -116,6 +121,9 @@ sysv! {
     fn sceNpTrophyUnlockTrophy(ctx: i32, h: i32, trophy: i32, platinum: *mut i32) -> i32 {
         let first = trophy_unlock(trophy);
         crate::info!("trophy {trophy} unlocked{} (recorded locally only)", if first { "" } else { " again" });
+        if first && trophy >= 0 {
+            crate::achievements::unlocked(trophy as u32);
+        }
         if !platinum.is_null() { *platinum = -1; }
         0
     }

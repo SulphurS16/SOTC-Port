@@ -1786,8 +1786,16 @@ pub const LAZY_DEAD_WINDOW: usize = 267;
 /// samplers (`gpu::resources::Samplers`; not shadow compares): the largest
 /// anisotropy, 2-16; 0 the title's own; -1 settings.txt `texture_filtering`.
 pub const ANISO: usize = 268;
+/// The upscalers' jitter (`gpu::upscale`: the title's NDC offset in the
+/// vendors' pixels): bit 0 negates x, bit 1 negates y, bit 2 passes none
+/// (A/B: a wrong sign blurs a still scene).
+pub const UPSCALE_JITTER: usize = 269;
+/// The upscalers' motion vectors (the title's UV-space current minus
+/// previous, scaled to the vendors' pixels pointing back): bit 0 negates x,
+/// bit 1 negates y.
+pub const UPSCALE_MV: usize = 270;
 
-const TABLE: [(&str, &str, i64); 269] = [
+const TABLE: [(&str, &str, i64); 271] = [
     ("inbatch", "SOTC_INBATCH_WAITS", 1),
     ("batch_max", "SOTC_BATCH_MAX", 128),
     ("batch_idle", "SOTC_BATCH_IDLE", 64),
@@ -2057,6 +2065,8 @@ const TABLE: [(&str, &str, i64); 269] = [
     ("bind_after_copies", "SOTC_BIND_AFTER_COPIES", 1),
     ("lazy_dead_window", "SOTC_LAZY_DEAD_WINDOW", 0),
     ("aniso", "SOTC_ANISO", -1),
+    ("ups_jitter", "SOTC_UPS_JITTER", 0),
+    ("ups_mv", "SOTC_UPS_MV", 0),
 ];
 const UNSET: i64 = i64::MIN;
 static VALUES: [AtomicI64; TABLE.len()] = [const { AtomicI64::new(UNSET) }; TABLE.len()];

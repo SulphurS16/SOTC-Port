@@ -190,6 +190,16 @@ pub fn key_down(vk: u8) -> bool {
     KEYS[vk as usize].load(Ordering::Relaxed)
 }
 
+/// Keys that went down since the last pad read (`take_pressed`): a tap
+/// shorter than the title's frame still reaches it (at a few frames a
+/// second a quick Escape fell between two reads, run 20261101-192722).
+static PRESSED: [AtomicBool; 256] = [const { AtomicBool::new(false) }; 256];
+
+/// The keys pressed since the previous call (the pad read's).
+pub fn take_pressed() -> [bool; 256] {
+    std::array::from_fn(|i| PRESSED[i].swap(false, Ordering::Relaxed))
+}
+
 /// Raw mouse counts and wheel notches since the previous call.
 pub fn take_mouse() -> (i64, i64, i32) {
     (MOUSE_DX.swap(0, Ordering::Relaxed), MOUSE_DY.swap(0, Ordering::Relaxed), WHEEL.swap(0, Ordering::Relaxed))
@@ -307,6 +317,9 @@ pub fn inject_input(vk: Option<u8>, button: Option<u8>, ms: u64) {
 
 fn set_vk(vk: usize, down: bool) {
     KEYS[vk].store(down, Ordering::Relaxed);
+    if down {
+        PRESSED[vk].store(true, Ordering::Relaxed);
+    }
     // The generic modifier is down while either side is.
     let generic = match vk {
         0xA0 | 0xA1 => Some((VK_SHIFT, 0xA0, 0xA1)),
@@ -320,7 +333,7 @@ fn set_vk(vk: usize, down: bool) {
 }
 
 fn clear_input() {
-    for k in KEYS.iter() {
+    for k in KEYS.iter().chain(PRESSED.iter()) {
         k.store(false, Ordering::Relaxed);
     }
     MOUSE_BUTTONS.store(0, Ordering::Relaxed);

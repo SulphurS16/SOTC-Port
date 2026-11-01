@@ -136,6 +136,13 @@ impl Paths {
         self.cache.join("runtime")
     }
 
+    /// Where the vendor upscalers' libraries are looked for (DLSS, FSR,
+    /// XeSS: the runtime's `gpu::upscale`): beside the program, then the
+    /// cache folder's (development: `local\upscalers`).
+    pub fn upscalers(&self) -> Vec<PathBuf> {
+        vec![self.exe_dir.join("upscalers"), self.cache.join("upscalers")]
+    }
+
     pub fn pipeline_cache(&self) -> PathBuf {
         self.cache.join("pipeline-cache.bin")
     }

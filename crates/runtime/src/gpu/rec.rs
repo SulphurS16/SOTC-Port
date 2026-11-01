@@ -731,6 +731,16 @@ impl Rec {
         unsafe { ctx().device.cmd_push_constants(cb, layout, stages, offset, data) }
     }
 
+    /// `f` with the command buffer, in stream order: a library recording into
+    /// it (`upscale`). What it binds stays bound: the renderer's next
+    /// commands bind their own (the caller forgets its bound pipeline).
+    pub unsafe fn cmd_external(&self, cb: vk::CommandBuffer, f: impl FnOnce(vk::CommandBuffer) + Send + 'static) {
+        if deferred() {
+            return thunk(move |_| f(cb));
+        }
+        f(cb)
+    }
+
     pub unsafe fn cmd_dispatch(&self, cb: vk::CommandBuffer, x: u32, y: u32, z: u32) {
         if deferred() {
             return push(Op::Dispatch(cb, x, y, z), false);

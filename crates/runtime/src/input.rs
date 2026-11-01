@@ -529,6 +529,8 @@ fn keyboard_mouse(st: &mut PadState) {
     let mut m = MOUSE.lock();
     let (rs, wheel_up, wheel_down) = mouse_sample(&s, &mut m, in_menu);
     let buttons = window::MOUSE_BUTTONS.load(std::sync::atomic::Ordering::Relaxed);
+    // (Keys tapped since the previous read count as down for this one.)
+    let tapped = window::take_pressed();
     // Mouse buttons pressed in a menu stay menu input until released (and
     // buttons held from play stay play input).
     m.menu_buttons &= buttons;
@@ -551,7 +553,7 @@ fn keyboard_mouse(st: &mut PadState) {
         st.buttons |= BTN_DOWN;
     }
     let active = |i: &Input| match *i {
-        Input::Key(k) => window::key_down(k),
+        Input::Key(k) => window::key_down(k) || tapped[k as usize],
         Input::Mouse(b) => buttons & !menu_buttons & (1 << b) != 0,
         Input::WheelUp => wheel_up && !wheel_menu,
         Input::WheelDown => wheel_down && !wheel_menu,

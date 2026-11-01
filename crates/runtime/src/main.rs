@@ -9,6 +9,7 @@
 
 #[macro_use]
 mod log;
+mod achievements;
 mod audio;
 mod compile_bench;
 mod selftest;
@@ -557,6 +558,29 @@ fn poll_control(path: &Path, offset: &mut u64) {
                         Ok(())
                     }
                     None => Err("sharpen <0-100>".to_string()),
+                }
+            }
+            "achievement" => {
+                // `achievement <id>`: trophy id's pop-up, as at its unlock
+                // (not recorded).
+                match parts.next().and_then(|v| v.parse::<u32>().ok()) {
+                    Some(id) => {
+                        achievements::unlocked(id);
+                        Ok(())
+                    }
+                    None => Err("achievement <id>".to_string()),
+                }
+            }
+            "upscaler" => {
+                // `upscaler <game|fsr|dlss|xess>`: the anti-aliasing (as the PC
+                // menu's row; `tune ups_jitter`, `ups_mv` for its conventions).
+                let a = parts.next().and_then(|v| sotc_config::settings::AntiAliasing::ALL.iter().find(|a| a.key() == v).copied());
+                match a {
+                    Some(a) => {
+                        gpu::upscale::set_method(gpu::upscale::Method::from_setting(a));
+                        Ok(())
+                    }
+                    None => Err("upscaler <game|fsr|dlss|xess>".to_string()),
                 }
             }
             "fov" => {
@@ -1199,6 +1223,7 @@ fn main() {
     }
     latency::set_mode(crate::config::settings().low_latency);
     gpu::vk::post::set_sharpening(crate::config::settings().sharpening);
+    gpu::upscale::set_method(gpu::upscale::Method::from_setting(crate::config::settings().anti_aliasing));
 
     // Guest file system.
     let rt = paths.runtime();

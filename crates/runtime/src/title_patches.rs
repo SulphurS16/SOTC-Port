@@ -351,6 +351,7 @@ pub fn apply(p: &mut Patcher, name: &str) {
     patch_frame_mode(p);
     patch_render_size(p);
     crate::fov::install(p);
+    crate::gpu::upscale::install(p);
     crate::pcmenu::install(p);
     if !crate::mouse::camera_patch_enabled() {
         return;
