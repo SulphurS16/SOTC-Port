@@ -80,8 +80,8 @@ pub fn update() {
 
 /// The T# to sample in place of `t` (a pad prompt while keys are shown).
 pub fn substitute(t: &Tsharp) -> Option<Tsharp> {
-    // (Candidates: square block-compressed 2D textures of a prompt's sizes.)
-    if t.ty != crate::gpu::desc::T_2D || t.width != t.height || !(64..=512).contains(&t.width) || !(35..=41).contains(&t.dfmt) {
+    // (Candidates: square 2D textures of a prompt's sizes.)
+    if t.ty != crate::gpu::desc::T_2D || t.width != t.height || !(64..=512).contains(&t.width) {
         return None;
     }
     let icon = identify(t)?;
@@ -116,7 +116,9 @@ fn identify(t: &Tsharp) -> Option<usize> {
     }
     let r = match_contents(t);
     if let Some(i) = r {
-        crate::info!("prompts: texture {:#x} {}x{} dfmt {} nfmt {} levels {}..{} is the pad's {}", t.base, t.width, t.height, t.dfmt, t.nfmt, t.base_level, t.last_level, ICONS.lock()[i].0);
+        crate::info!("prompts: texture {:#x} {}x{} dfmt {} nfmt {} tiling {} levels {}..{} is the pad's {}", t.base, t.width, t.height, t.dfmt, t.nfmt, t.tiling_index, t.base_level, t.last_level, ICONS.lock()[i].0);
+    } else if std::env::var_os("SOTC_PROMPTS_DEBUG").is_some() {
+        crate::info!("prompts: texture {:#x} {}x{} dfmt {} nfmt {} tiling {} levels {}..{}: no pad texture", t.base, t.width, t.height, t.dfmt, t.nfmt, t.tiling_index, t.base_level, t.last_level);
     }
     SEEN.lock().get_or_insert_with(HashMap::new).insert(key, r);
     r
@@ -127,16 +129,44 @@ fn match_contents(t: &Tsharp) -> Option<usize> {
     if icons.is_empty() {
         return None;
     }
-    // (Level 0 of a block-compressed texture: a byte a texel.)
-    let bytes = (t.width as u64 * t.height as u64).min(16384);
-    if !crate::mem::readable(t.base, bytes) {
+    // (Level 0's first bytes; the pad textures are mostly transparent: a
+    // window with a few non-zero bytes -- 32-bit texels with one channel
+    // set give one in four.)
+    let (bits, _) = crate::gpu::resources::element_bits(t.dfmt);
+    let level0 = (t.width as u64 * t.height as u64 * bits.max(4) as u64 / 8) as usize;
+    if !crate::mem::readable(t.base, level0 as u64) {
         return None;
     }
-    let data = unsafe { std::slice::from_raw_parts(t.base as *const u8, bytes as usize) };
-    let at = (0..data.len().saturating_sub(64)).step_by(16).find(|&o| data[o..o + 64].iter().filter(|&&b| b != 0).count() >= 32)?;
-    let window = &data[at..at + 64];
-    icons.iter().position(|(_, d)| d.windows(64).any(|w| w == window))
+    let data = unsafe { std::slice::from_raw_parts(t.base as *const u8, level0) };
+    // (Where level 0 sits in the archive entries: found once, by a window
+    // of the first texture of their size class -- 128x128 RGBA8, 64 KiB --
+    // that appears in one; the entries share one header and size. Then the
+    // whole of level 0 is compared: the pad textures share their dark disc,
+    // which a window alone matched in all of them, run 20261101-155858.)
+    let mut delta = DELTA.lock();
+    let d = match *delta {
+        Some(d) => d,
+        None => {
+            if level0 != 65536 {
+                return None;
+            }
+            let at = (0..data.len().saturating_sub(64)).step_by(16).find(|&o| data[o..o + 64].iter().filter(|&&b| b != 0).count() >= 10)?;
+            let window = &data[at..at + 64];
+            let p = icons.iter().find_map(|(_, e)| e.windows(64).position(|w| w == window))?;
+            let d = p as isize - at as isize;
+            *delta = Some(d);
+            d
+        }
+    };
+    if d < 0 {
+        return None;
+    }
+    icons.iter().position(|(_, e)| e.get(d as usize..d as usize + level0) == Some(data))
 }
+
+/// Where a pad texture's data starts in its archive entry, less where it
+/// starts in guest memory (`match_contents`).
+static DELTA: Mutex<Option<isize>> = Mutex::new(None);
 
 /// What a cap shows.
 #[derive(Clone, PartialEq, Eq, Hash)]
