@@ -27,7 +27,12 @@ static BACKUPS: parking_lot::RwLock<Option<PathBuf>> = parking_lot::RwLock::new(
 static AUTO_BACKUPS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 
 pub fn root() -> PathBuf {
-    ROOT.read().clone().expect("savedata root")
+    if let Some(r) = ROOT.read().clone() {
+        return r;
+    }
+    // (Before `init`: the PC menu, built first, reads the trophy record for
+    // its achievements page -- the configured folder.)
+    sotc_config::paths::Paths::current().save_dirs(crate::config::settings().save_dir.as_deref()).0
 }
 
 pub fn backups_root() -> Option<PathBuf> {

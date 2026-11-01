@@ -10,6 +10,7 @@
 #[macro_use]
 mod log;
 mod achievements;
+mod quality;
 mod audio;
 mod compile_bench;
 mod selftest;

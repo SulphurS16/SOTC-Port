@@ -51,6 +51,10 @@ pub fn choose(h: &Hardware) -> (Vec<(&'static str, String)>, String) {
     // entry PC, 1280x720 on integrated graphics.)
     v.push(("render_resolution", ["1280x720", "1920x1080", "display", "display"][t as usize].into()));
     v.push(("texture_filtering", ["game", "4x", "8x", "16x"][t as usize].into()));
+    // (The game's own detail and shadows: below the PS4 on integrated
+    // graphics, above it from a mid-range card up.)
+    v.push(("detail", ["low", "ps4", "high", "ultra"][t as usize].into()));
+    v.push(("shadows", ["low", "ps4", "high", "ultra"][t as usize].into()));
     v.push(("frame_cap", if t >= 2 { "60" } else { "game" }.into()));
     // (Reflex and Anti-Lag 2 on the cards that have them; the port's own
     // limit elsewhere costs frame rate on a card already at its limit.)

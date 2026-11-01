@@ -334,6 +334,21 @@ fn build() -> Menu {
         &vals(&[("game", "Game"), ("2x", "2x"), ("4x", "4x"), ("8x", "8x"), ("16x", "16x")]),
         Effect::Now,
     ));
+    let levels = vals(&[("low", "Low"), ("ps4", "PS4"), ("high", "High"), ("ultra", "Ultra")]);
+    pc.push(b.choice(
+        "detail",
+        "Level of Detail",
+        Some("How far the finer models and textures reach. PS4: as on the PS4; High and Ultra reach further (more GPU time), Low less."),
+        &levels,
+        Effect::Now,
+    ));
+    pc.push(b.choice(
+        "shadows",
+        "Shadows",
+        Some("How far the sun's shadows reach. PS4: as on the PS4; High and Ultra reach further (more GPU time), Low less."),
+        &levels,
+        Effect::Now,
+    ));
     pc.push(b.choice("motion_blur", "Motion Blur", None, &vals(ON_OFF), Effect::Now));
     pc.push(b.choice("film_grain", "Film Grain", None, &vals(ON_OFF), Effect::Now));
     pc.push(b.choice("depth_of_field", "Depth of Field", None, &vals(ON_OFF), Effect::Now));
@@ -644,6 +659,9 @@ pub fn apply(i: u32, v: u32) {
         "depth_of_field" if on => vec!["r_dofEnable 1".into(), "r_dofOverrideEnable 0".into()],
         "depth_of_field" => vec!["r_dofEnable 0".into(), "r_dofNearAmount 0".into(), "r_dofFarAmount 0".into(), "r_dofOverrideEnable 1".into()],
         "bloom" => vec![format!("r_bloomEnable {}", on as u32)],
+        // (Both levels' variables: the other from its row.)
+        "detail" => crate::quality::commands(crate::quality::parse(setting), crate::quality::parse(&setting_of(m, "shadows").unwrap_or_default())),
+        "shadows" => crate::quality::commands(crate::quality::parse(&setting_of(m, "detail").unwrap_or_default()), crate::quality::parse(setting)),
         _ => Vec::new(),
     };
     for c in con {
@@ -757,6 +775,7 @@ pub fn title_args() -> Vec<String> {
     if !s.depth_of_field {
         a.extend(["+r_dofNearAmount=0", "+r_dofFarAmount=0", "+r_dofOverrideEnable=1"].map(String::from));
     }
+    a.extend(crate::quality::title_args(s.detail, s.shadows));
     a
 }
 

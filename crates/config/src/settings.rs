@@ -114,6 +114,30 @@ impl AntiAliasing {
     }
 }
 
+/// A quality level of the game's own settings: below the PS4's, the PS4's,
+/// or above it (`detail`, `shadows`; the runtime's `quality` turns them into
+/// the title's console variables).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Quality {
+    Low,
+    Ps4,
+    High,
+    Ultra,
+}
+
+impl Quality {
+    pub const ALL: [Quality; 4] = [Quality::Low, Quality::Ps4, Quality::High, Quality::Ultra];
+
+    pub fn key(self) -> &'static str {
+        match self {
+            Quality::Low => "low",
+            Quality::Ps4 => "ps4",
+            Quality::High => "high",
+            Quality::Ultra => "ultra",
+        }
+    }
+}
+
 /// Field of view range (percent of the game's).
 pub const FOV_MIN: u32 = 50;
 pub const FOV_MAX: u32 = 150;
@@ -409,6 +433,10 @@ pub struct Settings {
     pub anti_aliasing: AntiAliasing,
     /// Anisotropic filtering forced on the game's textures: 2-16, 0 the game's own.
     pub texture_filtering: u32,
+    /// Level of detail: how far finer models and textures reach.
+    pub detail: Quality,
+    /// Sun shadows: how far they reach and their resolution.
+    pub shadows: Quality,
     /// Timestamped copies of the saves the game writes.
     pub save_backups: bool,
     /// Where `saves` and `save-backups` live; None: the user folder.
@@ -448,6 +476,8 @@ impl Default for Settings {
             bloom: true,
             anti_aliasing: AntiAliasing::Game,
             texture_filtering: 0,
+            detail: Quality::Ps4,
+            shadows: Quality::Ps4,
             save_backups: true,
             save_dir: None,
             language: Language::English,
@@ -541,6 +571,10 @@ anti_aliasing = game
 # Texture filtering: game (as on the PS4) or 2x, 4x, 8x, 16x anisotropic
 # filtering (sharper textures at an angle; 16x costs a little GPU time).
 texture_filtering = game
+# Level of detail and shadows: low (below the PS4), ps4, high or ultra (above it:
+# finer models further away; shadows further and sharper -- more GPU time).
+detail = ps4
+shadows = ps4
 # Copies of the saves the game writes, with their date and time, in
 # save-backups beside the saves (the newest 20 kept): on or off.
 save_backups = on
@@ -712,6 +746,11 @@ impl Settings {
                     _ => errs.push(bad("on or off")),
                 },
                 "save_dir" => s.save_dir = (!v.is_empty()).then(|| PathBuf::from(v)),
+                "detail" | "shadows" => match Quality::ALL.iter().find(|q| q.key() == lv) {
+                    Some(&q) if k == "detail" => s.detail = q,
+                    Some(&q) => s.shadows = q,
+                    None => errs.push(bad("low, ps4, high or ultra")),
+                },
                 "texture_filtering" => match lv.trim_end_matches('x') {
                     "game" | "" => s.texture_filtering = 0,
                     n => match num(n).filter(|n| [2, 4, 8, 16].contains(n)) {
@@ -795,6 +834,8 @@ impl Settings {
         f.set("bloom", on_off(self.bloom));
         f.set("anti_aliasing", self.anti_aliasing.key());
         f.set("texture_filtering", &if self.texture_filtering == 0 { "game".to_string() } else { format!("{}x", self.texture_filtering) });
+        f.set("detail", self.detail.key());
+        f.set("shadows", self.shadows.key());
         f.set("save_backups", on_off(self.save_backups));
         f.set("save_dir", &self.save_dir.as_ref().map(|p| p.display().to_string()).unwrap_or_default());
         f.set("language", self.language.key());
@@ -917,6 +958,8 @@ mod tests {
             motion_blur: false,
             bloom: false,
             anti_aliasing: AntiAliasing::Fsr,
+            detail: Quality::Ultra,
+            shadows: Quality::Low,
             game_dir: Some(PathBuf::from(r"E:\Games\CUSA08809")),
             save_backups: false,
             low_latency: LowLatency::Boost,

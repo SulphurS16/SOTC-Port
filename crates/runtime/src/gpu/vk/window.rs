@@ -19,7 +19,7 @@
 use crate::config::DisplayMode;
 use parking_lot::Mutex;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicU32, AtomicU64, Ordering};
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -190,14 +190,22 @@ pub fn key_down(vk: u8) -> bool {
     KEYS[vk as usize].load(Ordering::Relaxed)
 }
 
-/// Keys that went down since the last pad read (`take_pressed`): a tap
-/// shorter than the title's frame still reaches it (at a few frames a
-/// second a quick Escape fell between two reads, run 20261101-192722).
-static PRESSED: [AtomicBool; 256] = [const { AtomicBool::new(false) }; 256];
+/// The frame (flip) up to which a key counts as down after it went down
+/// (`take_pressed`; 0: none): a tap shorter than the title's frames still
+/// reaches it -- at a few frames a second a quick Escape fell between two
+/// pad reads (run 20261101-192722), and the title opens its pause menu only
+/// for Options held over more than one frame (1-frame presses never did,
+/// 2-frame ones did: runs 20261101-180016, -192722).
+static PRESSED: [AtomicU64; 256] = [const { AtomicU64::new(0) }; 256];
+const TAP_FRAMES: u64 = 2;
 
-/// The keys pressed since the previous call (the pad read's).
+/// The keys tapped recently, for this pad read.
 pub fn take_pressed() -> [bool; 256] {
-    std::array::from_fn(|i| PRESSED[i].swap(false, Ordering::Relaxed))
+    let now = crate::gpu::FRAMES.load(Ordering::Relaxed);
+    std::array::from_fn(|i| {
+        let until = PRESSED[i].load(Ordering::Relaxed);
+        until != 0 && now <= until
+    })
 }
 
 /// Raw mouse counts and wheel notches since the previous call.
@@ -318,7 +326,7 @@ pub fn inject_input(vk: Option<u8>, button: Option<u8>, ms: u64) {
 fn set_vk(vk: usize, down: bool) {
     KEYS[vk].store(down, Ordering::Relaxed);
     if down {
-        PRESSED[vk].store(true, Ordering::Relaxed);
+        PRESSED[vk].store(crate::gpu::FRAMES.load(Ordering::Relaxed) + TAP_FRAMES, Ordering::Relaxed);
     }
     // The generic modifier is down while either side is.
     let generic = match vk {
@@ -333,8 +341,11 @@ fn set_vk(vk: usize, down: bool) {
 }
 
 fn clear_input() {
-    for k in KEYS.iter().chain(PRESSED.iter()) {
+    for k in KEYS.iter() {
         k.store(false, Ordering::Relaxed);
+    }
+    for p in PRESSED.iter() {
+        p.store(0, Ordering::Relaxed);
     }
     MOUSE_BUTTONS.store(0, Ordering::Relaxed);
     MOUSE_DX.store(0, Ordering::Relaxed);
