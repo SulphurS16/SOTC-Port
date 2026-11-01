@@ -179,6 +179,7 @@ pub fn apply(p: &mut Patcher, name: &str) {
     }
     EBOOT.store(p.base, Ordering::Relaxed);
     patch_frame_mode(p);
+    crate::pcmenu::install(p);
     if !crate::mouse::camera_patch_enabled() {
         return;
     }

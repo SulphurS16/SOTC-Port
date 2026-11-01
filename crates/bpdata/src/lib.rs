@@ -6,3 +6,4 @@ pub mod ctxt;
 pub mod md5;
 pub mod psarc;
 pub mod resource;
+pub mod scene;

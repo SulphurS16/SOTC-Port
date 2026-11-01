@@ -78,6 +78,41 @@ fn shim(base: u64) -> Vec<u8> {
     c
 }
 
+/// Runs the console command `text` now on this thread -- a title thread the
+/// console may run on (the game update thread: the PC menu's apply, which
+/// runs there) -- through a shim page of its own. Returns the execution's
+/// status (-1: nothing parsed).
+pub fn run_now(text: &str) -> Result<i64, String> {
+    static NOW: parking_lot::Mutex<u64> = parking_lot::Mutex::new(0);
+    let m = crate::loader::main_module().ok_or("no main module")?;
+    if text.is_empty() || text.len() > MAX_TEXT {
+        return Err(format!("the command must have 1-{MAX_TEXT} bytes"));
+    }
+    let mut page = NOW.lock();
+    if *page == 0 {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READWRITE, VirtualAlloc};
+        *page = unsafe { VirtualAlloc(std::ptr::null(), 4096, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE) as u64 };
+        if *page == 0 {
+            return Err("no page for the shim".into());
+        }
+        let code = shim(m.base);
+        unsafe { std::ptr::copy_nonoverlapping(code.as_ptr(), *page as *mut u8, code.len()) };
+    }
+    let p = *page;
+    // SAFETY: the page is ours (4096 bytes), used under the lock.
+    unsafe {
+        let data = p + STRING + 32;
+        std::ptr::copy_nonoverlapping(text.as_ptr(), data as *mut u8, text.len());
+        *((data + text.len() as u64) as *mut u8) = 0;
+        let string = (p + STRING) as *mut u64;
+        *string = data;
+        *string.add(1) = text.len() as u64;
+        *string.add(2) = 0;
+        *string.add(3) = 0;
+        Ok(crate::hle::call_guest(p, &[p + STRING]) as i64)
+    }
+}
+
 /// Arms the console command `text` (see the module docs).
 pub fn run(text: &str) -> Result<(), String> {
     let m = crate::loader::main_module().ok_or("no main module")?;

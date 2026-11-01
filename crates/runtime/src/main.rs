@@ -508,6 +508,11 @@ fn poll_control(path: &Path, offset: &mut u64) {
                     }
                 }
             }
+            "breakwhen" => {
+                // `breakwhen <expr> <mask> <v|lo-hi>,..` / `breakwhen -`: hits are
+                // logged only when the expression's masked value matches.
+                exception::parse_break_when(parts).map(|w| *exception::BREAK_WHEN.lock() = w)
+            }
             "breaklog" => {
                 let n = parts.next().and_then(|v| v.parse().ok()).unwrap_or(1000);
                 exception::BREAK_VERBOSE.store(n, std::sync::atomic::Ordering::Relaxed);
@@ -1124,6 +1129,9 @@ fn main() {
         config::FrameCap::Fps60 => title_defaults.push("+TargetFramesPerSeconds=1".to_string()),
         config::FrameCap::Off => title_defaults.push("+TargetFramesPerSeconds=0".to_string()),
         config::FrameCap::Game => {}
+    }
+    if pcmenu::enabled() {
+        title_defaults.extend(pcmenu::title_args());
     }
     if let Some(l) = title_args_layer(&app_dirs, &rt.join("app0-args"), &title_defaults, &cfg.title_args) {
         app_layers.insert(0, l);

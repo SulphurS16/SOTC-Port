@@ -713,6 +713,35 @@ unsafe fn patch_code_byte(addr: u64, byte: u8) {
 /// Remaining breakpoint hits to log unconditionally (control `breaklog N`).
 pub static BREAK_VERBOSE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// Breakpoint hits logged only when an expression's value, masked, is one of the
+/// values or in one of the ranges (control `breakwhen <expr> <mask> <v|lo-hi>,..`,
+/// hex; `breakwhen -` logs every hit again): a message dispatcher's hits for some
+/// message numbers. Others are counted, not logged.
+pub struct BreakWhen {
+    pub expr: String,
+    pub mask: u64,
+    pub ranges: Vec<(u64, u64)>,
+}
+
+pub static BREAK_WHEN: parking_lot::Mutex<Option<BreakWhen>> = parking_lot::Mutex::new(None);
+
+pub fn parse_break_when(mut parts: std::str::SplitWhitespace) -> Result<Option<BreakWhen>, String> {
+    let expr = parts.next().ok_or("breakwhen <expr> <mask> <v|lo-hi>,.. or -")?;
+    if expr == "-" {
+        return Ok(None);
+    }
+    let hex = |t: &str| u64::from_str_radix(t.trim().trim_start_matches("0x"), 16).map_err(|_| format!("'{t}' is not hex"));
+    let mask = hex(parts.next().ok_or("no mask")?)?;
+    let mut ranges = Vec::new();
+    for t in parts.next().ok_or("no values")?.split(',').filter(|t| !t.is_empty()) {
+        ranges.push(match t.split_once('-') {
+            Some((a, b)) => (hex(a)?, hex(b)?),
+            None => (hex(t)?, hex(t)?),
+        });
+    }
+    Ok(Some(BreakWhen { expr: expr.to_string(), mask, ranges }))
+}
+
 /// A guest function call injected at a hook (`call` control: the title's own
 /// debug functions, e.g. the console callback of `shadow_jumpToBoss`, have no
 /// other way in). The first thread that executes the hook instruction calls
@@ -1003,8 +1032,29 @@ unsafe fn handle_breakpoint(ctx: &mut CONTEXT) -> bool {
             }
             *BREAK_STATS.lock().get_or_insert_with(Default::default).entry((bp, key)).or_insert(0) += 1;
         }
-        let verbose = BREAK_VERBOSE.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| v.checked_sub(1)).is_ok();
-        if !break_stats_enabled() && (n <= 64 || n.is_power_of_two() || verbose) {
+        let mut pass = true;
+        if let Some(w) = BREAK_WHEN.lock().as_ref() {
+            let regs = [
+                ("rdi", ctx.Rdi),
+                ("rsi", ctx.Rsi),
+                ("rdx", ctx.Rdx),
+                ("rcx", ctx.Rcx),
+                ("r8", ctx.R8),
+                ("r9", ctx.R9),
+                ("rsp", ctx.Rsp),
+                ("rax", ctx.Rax),
+                ("rbx", ctx.Rbx),
+                ("rbp", ctx.Rbp),
+                ("r12", ctx.R12),
+                ("r13", ctx.R13),
+                ("r14", ctx.R14),
+                ("r15", ctx.R15),
+            ];
+            let v = eval_peek(&w.expr, &regs).map(|v| v & w.mask);
+            pass = v.is_some_and(|v| w.ranges.iter().any(|&(a, b)| (a..=b).contains(&v)));
+        }
+        let verbose = pass && BREAK_VERBOSE.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| v.checked_sub(1)).is_ok();
+        if pass && !break_stats_enabled() && (n <= 64 || n.is_power_of_two() || verbose) {
             let ret = *(ctx.Rsp as *const u64);
             // SOTC_BREAK_PEEK: comma-separated expressions logged with each hit.
             let mut extra = String::new();

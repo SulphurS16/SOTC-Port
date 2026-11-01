@@ -56,6 +56,57 @@ pub enum FrameCap {
 /// its own (asked at its first start, Settings > Language): with it saved,
 /// the system language changes nothing -- german (code 4), czech and thai
 /// each showed the English menu (runs 20261027-150708, -150922, -151137).
+/// The picture's shape: the display's own, or a fixed ratio.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Aspect {
+    Display,
+    R16x9,
+    R16x10,
+    R21x9,
+    R32x9,
+}
+
+impl Aspect {
+    pub const ALL: [Aspect; 5] = [Aspect::Display, Aspect::R16x9, Aspect::R16x10, Aspect::R21x9, Aspect::R32x9];
+
+    pub fn key(self) -> &'static str {
+        match self {
+            Aspect::Display => "display",
+            Aspect::R16x9 => "16:9",
+            Aspect::R16x10 => "16:10",
+            Aspect::R21x9 => "21:9",
+            Aspect::R32x9 => "32:9",
+        }
+    }
+}
+
+/// Anti-aliasing: the game's own temporal AA, or an upscaler's at the same
+/// render resolution (image quality, not frame rate).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AntiAliasing {
+    Game,
+    Fsr,
+    Dlss,
+    Xess,
+}
+
+impl AntiAliasing {
+    pub const ALL: [AntiAliasing; 4] = [AntiAliasing::Game, AntiAliasing::Fsr, AntiAliasing::Dlss, AntiAliasing::Xess];
+
+    pub fn key(self) -> &'static str {
+        match self {
+            AntiAliasing::Game => "game",
+            AntiAliasing::Fsr => "fsr",
+            AntiAliasing::Dlss => "dlss",
+            AntiAliasing::Xess => "xess",
+        }
+    }
+}
+
+/// Field of view range (percent of the game's).
+pub const FOV_MIN: u32 = 50;
+pub const FOV_MAX: u32 = 150;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Language {
     English,
@@ -263,6 +314,14 @@ pub struct Settings {
     pub gpu: String,
     /// Master volume 0-100.
     pub volume: u32,
+    pub aspect: Aspect,
+    /// Field of view, percent of the game's (FOV_MIN-FOV_MAX).
+    pub field_of_view: u32,
+    pub motion_blur: bool,
+    pub film_grain: bool,
+    pub depth_of_field: bool,
+    pub bloom: bool,
+    pub anti_aliasing: AntiAliasing,
     pub language: Language,
     pub game_dir: Option<PathBuf>,
     pub update_dir: Option<PathBuf>,
@@ -286,6 +345,13 @@ impl Default for Settings {
             recording_threads: Some(0),
             gpu: "auto".into(),
             volume: 100,
+            aspect: Aspect::Display,
+            field_of_view: 100,
+            motion_blur: true,
+            film_grain: true,
+            depth_of_field: true,
+            bloom: true,
+            anti_aliasing: AntiAliasing::Game,
             language: Language::English,
             game_dir: None,
             update_dir: None,
@@ -347,6 +413,18 @@ recording_threads = 0
 gpu = auto
 # Master volume, 0-100.
 volume = 100
+# The picture's shape: display (the display's own) or 16:9, 16:10, 21:9, 32:9.
+aspect_ratio = display
+# Field of view, percent of the game's (50-150).
+field_of_view = 100
+# The game's effects, on or off.
+motion_blur = on
+film_grain = on
+depth_of_field = on
+bloom = on
+# Anti-aliasing: game (its own temporal AA), fsr, dlss or xess -- at the same
+# render resolution (image quality, not frame rate).
+anti_aliasing = game
 # The console language the game is told. The game keeps a language setting
 # of its own (asked at its first start; Settings > Language in its main
 # menu), which decides once it exists. english, spanish, french, portuguese,
@@ -461,6 +539,30 @@ impl Settings {
                     Some(n) => s.volume = n,
                     None => errs.push(bad("0-100")),
                 },
+                "aspect_ratio" => match Aspect::ALL.iter().find(|a| a.key() == lv) {
+                    Some(&a) => s.aspect = a,
+                    None => errs.push(bad("display, 16:9, 16:10, 21:9 or 32:9")),
+                },
+                "field_of_view" => match num(lv.trim_end_matches('%').trim()).filter(|n| (FOV_MIN..=FOV_MAX).contains(n)) {
+                    Some(n) => s.field_of_view = n,
+                    None => errs.push(bad(&format!("{FOV_MIN}-{FOV_MAX}"))),
+                },
+                "motion_blur" | "film_grain" | "depth_of_field" | "bloom" => match lv.as_str() {
+                    "on" | "off" => {
+                        let on = lv == "on";
+                        match k.as_str() {
+                            "motion_blur" => s.motion_blur = on,
+                            "film_grain" => s.film_grain = on,
+                            "depth_of_field" => s.depth_of_field = on,
+                            _ => s.bloom = on,
+                        }
+                    }
+                    _ => errs.push(bad("on or off")),
+                },
+                "anti_aliasing" => match AntiAliasing::ALL.iter().find(|a| a.key() == lv) {
+                    Some(&a) => s.anti_aliasing = a,
+                    None => errs.push(bad("game, fsr, dlss or xess")),
+                },
                 // (The first four also by their first two letters, as before.)
                 "language" => match Language::ALL.iter().enumerate().find(|&(i, l)| l.key() == lv || (i < 4 && l.key()[..2] == lv)) {
                     Some((_, &l)) => s.language = l,
@@ -524,6 +626,14 @@ impl Settings {
         f.set("recording_threads", &self.recording_threads.map_or("auto".to_string(), |n| n.to_string()));
         f.set("gpu", &self.gpu);
         f.set("volume", &self.volume.to_string());
+        f.set("aspect_ratio", self.aspect.key());
+        f.set("field_of_view", &self.field_of_view.to_string());
+        let on_off = |b: bool| if b { "on" } else { "off" };
+        f.set("motion_blur", on_off(self.motion_blur));
+        f.set("film_grain", on_off(self.film_grain));
+        f.set("depth_of_field", on_off(self.depth_of_field));
+        f.set("bloom", on_off(self.bloom));
+        f.set("anti_aliasing", self.anti_aliasing.key());
         f.set("language", self.language.key());
         f.set("game_dir", &self.game_dir.as_ref().map(|p| p.display().to_string()).unwrap_or_default());
         f.set("update_dir", &self.update_dir.as_ref().map(|p| p.display().to_string()).unwrap_or_default());
@@ -631,6 +741,11 @@ mod tests {
             frame_cap: FrameCap::Fps60,
             new_shaders: NewShaders::Skip,
             recording_threads: None,
+            aspect: Aspect::R21x9,
+            field_of_view: 115,
+            motion_blur: false,
+            bloom: false,
+            anti_aliasing: AntiAliasing::Fsr,
             game_dir: Some(PathBuf::from(r"E:\Games\CUSA08809")),
             ..Settings::default()
         };

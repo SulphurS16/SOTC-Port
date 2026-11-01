@@ -310,9 +310,40 @@ fn xinput(st: &mut PadState) {
     st.ry = axis(g.sThumbRY, true);
 }
 
+/// The bindings the PC menu set (`set_bindings`), replacing the loaded ones.
+static CHANGED: parking_lot::RwLock<Option<std::sync::Arc<Bindings>>> = parking_lot::RwLock::new(None);
+
+/// The keyboard and mouse bindings in effect.
+pub fn bindings() -> std::sync::Arc<Bindings> {
+    settings()
+}
+
+/// New bindings from the PC menu: in effect at once, saved to input.txt (not
+/// in safe mode).
+pub fn set_bindings(b: Bindings) {
+    crate::gpu::vk::window::RELEASE_KEY.store(b.release_key as u32, std::sync::atomic::Ordering::Relaxed);
+    if !crate::config::safe_mode() {
+        if let Some(p) = crate::config::try_paths() {
+            if let Err(e) = b.save(&p.input_file()) {
+                crate::warn!("input: saving {}: {e}", p.input_file().display());
+            }
+        }
+    }
+    *CHANGED.write() = Some(std::sync::Arc::new(b));
+}
+
+/// The bindings in effect, as a reference for one call's use.
+fn settings() -> std::sync::Arc<Bindings> {
+    if let Some(b) = CHANGED.read().as_ref() {
+        return b.clone();
+    }
+    static LOADED: OnceLock<std::sync::Arc<Bindings>> = OnceLock::new();
+    LOADED.get_or_init(|| std::sync::Arc::new(loaded().clone())).clone()
+}
+
 /// The keyboard and mouse bindings: input.txt over the defaults (safe mode:
 /// the defaults, the file left alone).
-fn settings() -> &'static Bindings {
+fn loaded() -> &'static Bindings {
     static S: OnceLock<Bindings> = OnceLock::new();
     S.get_or_init(|| {
         let s = match crate::config::try_paths() {
@@ -478,7 +509,7 @@ fn keyboard_mouse(st: &mut PadState) {
         }
     }
     let mut m = MOUSE.lock();
-    let (rs, wheel_up, wheel_down) = mouse_sample(s, &mut m, in_menu);
+    let (rs, wheel_up, wheel_down) = mouse_sample(&s, &mut m, in_menu);
     let buttons = window::MOUSE_BUTTONS.load(std::sync::atomic::Ordering::Relaxed);
     // Mouse buttons pressed in a menu stay menu input until released (and
     // buttons held from play stay play input).
