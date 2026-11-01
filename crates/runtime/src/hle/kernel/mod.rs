@@ -8,6 +8,7 @@ pub mod misc;
 pub mod pthread;
 pub mod sync;
 pub mod time;
+pub mod vpak;
 
 use crate::hle::Registry;
 

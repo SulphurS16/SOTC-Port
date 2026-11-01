@@ -14,6 +14,7 @@ path = "src/main.rs"
 sce-elf = { path = "../sce-elf" }
 gcn = { path = "../gcn" }
 sotc-config = { path = "../config" }
+bpdata = { path = "../bpdata" }
 parking_lot = "0.12"
 smallvec = "1.16"
 ash = { version = "0.38", default-features = false, features = ["loaded", "std", "debug"] }

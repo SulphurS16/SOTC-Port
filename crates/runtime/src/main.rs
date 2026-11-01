@@ -30,6 +30,7 @@ mod mouse;
 mod pacing;
 mod padhid;
 mod patch;
+mod pcmenu;
 mod sse4a;
 mod thread;
 mod title_patches;
@@ -546,25 +547,19 @@ fn poll_control(path: &Path, offset: &mut u64) {
                 // `breaksave <ptr expr> <len expr> [match <text>] [follow <n>]
                 // [max <n>]` / `breaksave -`: guest bytes saved at each
                 // breakpoint hit (exception::BreakSave), default max 64.
-                let ptr = parts.next().unwrap_or("").to_string();
-                if ptr == "-" || ptr.is_empty() {
+                let rest: Vec<&str> = parts.collect();
+                if rest.first().is_none_or(|p| *p == "-") {
                     *exception::BREAK_SAVE.lock() = None;
                     Ok(())
                 } else {
-                    let len = parts.next().unwrap_or("").to_string();
-                    let (mut matching, mut follow, mut max) = (None, 0u32, 64u32);
-                    while let Some(k) = parts.next() {
-                        let v = parts.next().unwrap_or("");
-                        match k {
-                            "match" => matching = Some(v.as_bytes().to_vec()),
-                            "follow" => follow = v.parse().unwrap_or(0),
-                            "max" => max = v.parse().unwrap_or(64),
-                            _ => {}
+                    match exception::parse_break_save(rest.into_iter()) {
+                        Some(s) => {
+                            info!("breaksave armed: [{}, +{}) match {:?} follow {} max {}", s.ptr, s.len, s.matching.as_deref().map(String::from_utf8_lossy), s.follow, s.max);
+                            *exception::BREAK_SAVE.lock() = Some(s);
+                            Ok(())
                         }
+                        None => Err("breaksave <ptr expr> <len expr> [match <text>] [follow <n>] [max <n>]".into()),
                     }
-                    info!("breaksave armed: [{ptr}, +{len}) match {:?} follow {follow} max {max}", matching.as_deref().map(String::from_utf8_lossy));
-                    *exception::BREAK_SAVE.lock() = Some(exception::BreakSave::new(ptr, len, matching, follow, max));
-                    Ok(())
                 }
             }
             "watch" => {
@@ -1134,6 +1129,7 @@ fn main() {
         app_layers.insert(0, l);
     }
     hle::kernel::fs::mount("/app0", app_layers.clone(), false);
+    pcmenu::init();
     hle::kernel::fs::mount("/hostapp", app_layers, false);
     hle::kernel::fs::mount("/temp0", vec![rt.join("temp0")], true);
     hle::kernel::fs::mount("/temp", vec![rt.join("temp0")], true);
@@ -1220,6 +1216,7 @@ fn main() {
                 *(params as *mut u32) = 1;
                 *((params + 8) as *mut u64) = mem::arena_cstr("eboot.bin");
             }
+            exception::break_save_from_env();
             if let Ok(list) = std::env::var("SOTC_BREAK") {
                 for tok in list.split(',').map(str::trim).filter(|t| !t.is_empty()) {
                     let Ok(off) = u64::from_str_radix(tok.trim_start_matches("0x"), 16) else {

@@ -1,0 +1,11 @@
+[package]
+name = "bpdata"
+version = "0.1.0"
+description = "The title's data formats the port rewrites: PSARC tables, resource footers, string tables, UI scenes"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+miniz_oxide = "0.8"

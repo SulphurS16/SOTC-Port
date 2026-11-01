@@ -92,6 +92,8 @@ pub fn host_path_existing(guest: &str) -> Option<PathBuf> {
 
 pub enum Kind {
     File { file: File, writable: bool },
+    /// A title archive with files of the port's replaced (`vpak`), read-only.
+    Archive(Arc<super::vpak::VPak>),
     Dir { entries: Vec<(String, bool)> },
     Console(i32),
 }
@@ -161,6 +163,12 @@ fn io_errno(e: &std::io::Error) -> i32 {
 
 /// Opens a guest path. Returns fd or SCE error.
 pub fn vfs_open(path: &str, flags: i32, _mode: u32) -> i32 {
+    // (SOTC_TRACE_OPENS=1: every guest open with its path and host file.)
+    static TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *TRACE.get_or_init(|| std::env::var_os("SOTC_TRACE_OPENS").is_some()) {
+        let host = resolve(path).and_then(|r| r.candidates.into_iter().find(|p| p.exists()));
+        crate::info!("open '{path}' flags {flags:#x} -> {}", host.map_or("(none)".to_string(), |p| p.display().to_string()));
+    }
     let Some(r) = resolve(path) else {
         crate::warn!("open '{path}': no mount");
         return sce(ENOENT);
@@ -194,6 +202,11 @@ pub fn vfs_open(path: &str, flags: i32, _mode: u32) -> i32 {
         return sce(ENOENT);
     }
     let host = existing.unwrap_or_else(|| r.candidates[0].clone());
+    if !wants_write {
+        if let Some(v) = super::vpak::get(path, &host) {
+            return alloc_fd(Fd { kind: Kind::Archive(v), pos: Mutex::new(0), path: path.to_string() });
+        }
+    }
     let mut oo = OpenOptions::new();
     oo.read(true);
     if wants_write {
@@ -238,6 +251,8 @@ fn console_write(fd: i32, data: &[u8]) {
 }
 
 pub fn pread_fd(fd: i32, buf: &mut [u8], off: u64) -> Result<usize, i32> {
+    // (SOTC_TRACE_READS=<substring>: every read of files whose guest path holds it.)
+    static TRACE: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
     let f = get_fd(fd).ok_or(EBADF)?;
     match &f.kind {
         Kind::File { file, .. } => {
@@ -250,6 +265,21 @@ pub fn pread_fd(fd: i32, buf: &mut [u8], off: u64) -> Result<usize, i32> {
                     Err(e) => return Err(io_errno(&e)),
                 }
             }
+            if let Some(s) = TRACE.get_or_init(|| std::env::var("SOTC_TRACE_READS").ok().filter(|s| !s.is_empty())) {
+                if f.path.contains(s.as_str()) {
+                    crate::info!("read '{}' at {off:#x} {:#x} bytes: {done:#x}", f.path, buf.len());
+                }
+            }
+            Ok(done)
+        }
+        Kind::Archive(v) => {
+            crate::gpu::os_access(buf.as_ptr() as u64, buf.len() as u64);
+            let done = v.read_at(buf, off).map_err(|e| io_errno(&e))?;
+            if let Some(s) = TRACE.get_or_init(|| std::env::var("SOTC_TRACE_READS").ok().filter(|s| !s.is_empty())) {
+                if f.path.contains(s.as_str()) {
+                    crate::info!("read '{}' (served) at {off:#x} {:#x} bytes: {done:#x}", f.path, buf.len());
+                }
+            }
             Ok(done)
         }
         Kind::Dir { .. } => Err(EISDIR),
@@ -260,7 +290,7 @@ pub fn pread_fd(fd: i32, buf: &mut [u8], off: u64) -> Result<usize, i32> {
 pub fn vfs_read(fd: i32, buf: &mut [u8]) -> Result<usize, i32> {
     let f = get_fd(fd).ok_or(EBADF)?;
     match &f.kind {
-        Kind::File { .. } => {
+        Kind::File { .. } | Kind::Archive(_) => {
             let mut pos = f.pos.lock();
             let n = pread_fd(fd, buf, *pos)?;
             *pos += n as u64;
@@ -293,6 +323,7 @@ pub fn pwrite_fd(fd: i32, data: &[u8], off: Option<u64>) -> Result<usize, i32> {
             }
             Ok(done)
         }
+        Kind::Archive(_) => Err(EBADF),
         Kind::Dir { .. } => Err(EISDIR),
         Kind::Console(c) => {
             console_write(*c, data);
@@ -305,6 +336,7 @@ pub fn vfs_lseek(fd: i32, off: i64, whence: i32) -> i64 {
     let Some(f) = get_fd(fd) else { return sce(EBADF) as i64 };
     let size = match &f.kind {
         Kind::File { file, .. } => file.metadata().map(|m| m.len()).unwrap_or(0),
+        Kind::Archive(v) => v.len(),
         Kind::Dir { entries } => entries.len() as u64,
         Kind::Console(_) => return sce(ESPIPE) as i64,
     };
@@ -387,7 +419,12 @@ pub fn stat_path(path: &str, out: *mut Stat) -> i32 {
     };
     match std::fs::metadata(&p) {
         Ok(md) => {
-            unsafe { std::ptr::write_unaligned(out, fill_stat(&md)) };
+            let mut st = fill_stat(&md);
+            if let Some(n) = md.is_file().then(|| super::vpak::served_len(path, &p)).flatten() {
+                st.size = n as i64;
+                st.blocks = (st.size + 511) / 512;
+            }
+            unsafe { std::ptr::write_unaligned(out, st) };
             0
         }
         Err(e) => sce(io_errno(&e)),
@@ -399,6 +436,10 @@ pub fn fstat_fd(fd: i32, out: *mut Stat) -> i32 {
     let st = match &f.kind {
         Kind::File { file, .. } => match file.metadata() {
             Ok(md) => fill_stat(&md),
+            Err(e) => return sce(io_errno(&e)),
+        },
+        Kind::Archive(v) => match v.metadata() {
+            Ok(md) => Stat { size: v.len() as i64, blocks: (v.len() as i64 + 511) / 512, ..fill_stat(&md) },
             Err(e) => return sce(io_errno(&e)),
         },
         Kind::Dir { .. } => Stat { mode: S_IFDIR | 0o777, nlink: 2, blksize: 0x10000, size: 0x10000, ..Default::default() },

@@ -304,6 +304,34 @@ impl BreakSave {
 
 pub static BREAK_SAVE: parking_lot::Mutex<Option<BreakSave>> = parking_lot::Mutex::new(None);
 
+/// `breaksave`'s arguments (`<ptr> <len> [match <text>] [follow <n>] [max
+/// <n>]`) parsed; also `SOTC_BREAK_SAVE` at start, with `SOTC_BREAK`.
+pub fn parse_break_save<'a>(mut parts: impl Iterator<Item = &'a str>) -> Option<BreakSave> {
+    let ptr = parts.next()?.to_string();
+    let len = parts.next()?.to_string();
+    let (mut matching, mut follow, mut max) = (None, 0u32, 64u32);
+    while let Some(k) = parts.next() {
+        let v = parts.next().unwrap_or("");
+        match k {
+            "match" => matching = Some(v.as_bytes().to_vec()),
+            "follow" => follow = v.parse().unwrap_or(0),
+            "max" => max = v.parse().unwrap_or(64),
+            _ => {}
+        }
+    }
+    Some(BreakSave::new(ptr, len, matching, follow, max))
+}
+
+/// Arms `SOTC_BREAK_SAVE` from the environment (at start).
+pub fn break_save_from_env() {
+    if let Ok(v) = std::env::var("SOTC_BREAK_SAVE") {
+        if let Some(s) = parse_break_save(v.split_whitespace()) {
+            crate::info!("breaksave armed from SOTC_BREAK_SAVE: [{}, +{}) match {:?} follow {} max {}", s.ptr, s.len, s.matching.as_deref().map(String::from_utf8_lossy), s.follow, s.max);
+            *BREAK_SAVE.lock() = Some(s);
+        }
+    }
+}
+
 /// `BREAK_SAVE` at hit `n` of breakpoint `bp`, with the thread's registers.
 unsafe fn break_save(bp: u64, n: u64, regs: &[(&str, u64)]) {
     let mut g = BREAK_SAVE.lock();
@@ -316,9 +344,11 @@ unsafe fn break_save(bp: u64, n: u64, regs: &[(&str, u64)]) {
         return;
     }
     let data = unsafe { std::slice::from_raw_parts(ptr as *const u8, len as usize) };
+    // (Alternatives separated by '|'.)
+    let found = |m: &[u8]| m.split(|&b| b == b'|').filter(|p| !p.is_empty()).any(|p| data.windows(p.len()).any(|w| w == p));
     let take = match &s.matching {
         None => true,
-        Some(m) if data.windows(m.len()).any(|w| w == m.as_slice()) => {
+        Some(m) if found(m) => {
             s.following = s.follow;
             true
         }
