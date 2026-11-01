@@ -179,6 +179,20 @@ pub fn wait(seq: u64) {
     WAIT_NS.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
 }
 
+/// The copy thread's state, for stall reports.
+pub fn state_report() -> String {
+    let c = *CUR.lock();
+    let queued = QUEUE.try_lock().map_or("?".to_string(), |q| q.len().to_string());
+    format!(
+        "copies #{} done of #{} ({queued} in the queue; copying {}; {} waiting, {} being made by waiting CPs)",
+        DONE.load(Ordering::Acquire),
+        QUEUED.load(Ordering::Acquire),
+        if c.2 != 0 { format!("{:#x}-{:#x} #{}", c.0, c.1, c.2) } else { "nothing".into() },
+        WAITERS.load(Ordering::Relaxed),
+        HELPED.try_lock().map_or(0, |h| h.len())
+    )
+}
+
 /// Whether a queued or running copy reads guest [addr, addr+len).
 pub fn reads_pending(addr: u64, len: u64) -> bool {
     if DONE.load(Ordering::Acquire) >= QUEUED.load(Ordering::Acquire) {

@@ -1773,8 +1773,17 @@ pub const LAZY_COVERED: usize = 264;
 /// against 659 such readbacks (103-241 against 114-225 a load), totals and
 /// worst frames level -- the moving regions do not form long enough chains.
 pub const LAZY_MOVED: usize = 265;
+/// A batch's sparse binds wait for its ring copies (`rec::Rec::bind_sparse`;
+/// 0: bound at once, the copies waited for at the submit -- the order the
+/// device losses of 2026-11-01 met, STATUS gap 7).
+pub const BIND_AFTER_COPIES: usize = 266;
+/// Mirror write-backs are held lazily even when their window was replaced
+/// in their batch (`render::close_ctx`; 0, the default since 2026-11-01:
+/// written back at once -- held, their later readback copied the replaced
+/// window's freed memory and lost the device, STATUS gap 7). A/B only.
+pub const LAZY_DEAD_WINDOW: usize = 267;
 
-const TABLE: [(&str, &str, i64); 266] = [
+const TABLE: [(&str, &str, i64); 268] = [
     ("inbatch", "SOTC_INBATCH_WAITS", 1),
     ("batch_max", "SOTC_BATCH_MAX", 128),
     ("batch_idle", "SOTC_BATCH_IDLE", 64),
@@ -2041,6 +2050,8 @@ const TABLE: [(&str, &str, i64); 266] = [
     ("lazy_split", "SOTC_LAZY_SPLIT", 0),
     ("lazy_covered", "SOTC_LAZY_COVERED", 0),
     ("lazy_moved", "SOTC_LAZY_MOVED", 0),
+    ("bind_after_copies", "SOTC_BIND_AFTER_COPIES", 1),
+    ("lazy_dead_window", "SOTC_LAZY_DEAD_WINDOW", 0),
 ];
 const UNSET: i64 = i64::MIN;
 static VALUES: [AtomicI64; TABLE.len()] = [const { AtomicI64::new(UNSET) }; TABLE.len()];

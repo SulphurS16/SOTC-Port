@@ -2109,6 +2109,9 @@ impl PageSeqs {
 /// Read guards passed by the regions summary without the lock
 /// (`guard_reads_impl`).
 pub static GUARD_REGION_PASSES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Mirror write-backs not held lazily because their window was replaced in
+/// their batch (`close_ctx`; reported with the lazy write-back counts).
+pub static LAZY_DEAD_SKIPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Disjoint, merged byte intervals [lo, hi), plus a small cache of recent
 /// insertions (intervals only grow, so an exact repeat is covered).
@@ -6589,7 +6592,23 @@ impl Renderer {
             // Lazy ranges: only the partial pages at their ends are copied out.
             let mut kept = Vec::with_capacity(pending.len());
             for p in pending.drain(..) {
-                let inner = super::lazywb::inner_pages(p.base, p.size).filter(|_| p.mirror);
+                // (Only data in a live window may stay there: a window this
+                // batch replaced -- a new one over its slot when the mapping
+                // grew -- is destroyed once the batch completes, and its lazy
+                // data was read back at the replacement, before this skip.
+                // Held there, the range's later readback copied freed memory:
+                // the GPU's copy never completed and the device was lost
+                // three times on 2026-11-01, each a few seconds after such a
+                // replacement -- runs 20261101-051907, -073925, -091204,
+                // STATUS gap 7. `tune lazy_dead_window` 1: held anyway.)
+                let live = p.mirror && (crate::tune::get(crate::tune::LAZY_DEAD_WINDOW) != 0 || mem!(self).vcache.as_ref().is_some_and(|vc| vc.live(p.dev_buf)));
+                if p.mirror && !live {
+                    let n = LAZY_DEAD_SKIPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if n < 20 {
+                        crate::info!("lazy write-back: {:#x}+{:#x} written in window {:?}, replaced in this batch: written back now", p.base, p.size, p.dev_buf);
+                    }
+                }
+                let inner = super::lazywb::inner_pages(p.base, p.size).filter(|_| live);
                 match inner.and_then(|(lo, hi)| {
                     if !all_copies {
                         super::copier::wait_overlapping(lo, hi - lo);
@@ -7018,7 +7037,7 @@ impl Renderer {
             }
         }
         if !binds.is_empty() {
-            match REC.bind_sparse(binds, self.cx.bind_sem) {
+            match REC.bind_sparse(binds, self.cx.bind_sem, g.batch_copies.max(cs.batch_copies)) {
                 Ok(()) => waits.push((self.cx.bind_sem, vk::PipelineStageFlags::ALL_COMMANDS)),
                 Err(e) => crate::error!("render: {e}"),
             }

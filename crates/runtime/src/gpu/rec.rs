@@ -116,7 +116,9 @@ enum Op {
     Begin(vk::CommandBuffer),
     End(vk::CommandBuffer),
     Reset(vk::CommandBuffer),
-    BindSparse(Vec<(vk::Buffer, Vec<vk::SparseMemoryBind>)>, vk::Semaphore),
+    /// Sparse binds and their semaphore, with the ring copies the batch they
+    /// belong to waits for (`Rec::bind_sparse`).
+    BindSparse(Vec<(vk::Buffer, Vec<vk::SparseMemoryBind>)>, vk::Semaphore, u64),
     Submit { cmds: SmallVec<[vk::CommandBuffer; 2]>, waits: SmallVec<[(vk::Semaphore, vk::PipelineStageFlags); 1]>, fence: vk::Fence, lazy: Option<u64>, seq: u64, copies: u64 },
     Fn(Thunk),
 }
@@ -182,6 +184,24 @@ fn local() -> &'static mut Queue {
 }
 
 static QUEUE: Mutex<Queue> = Mutex::new(Queue { ops: Vec::new(), data: Vec::new() });
+/// What the recorder thread is doing (diagnostics, `phase_report`): the low
+/// byte 1 waiting for a batch's copies before its submit, 2 submitting, 3
+/// waiting for copies before a sparse bind, 4 binding, 0 otherwise; above it
+/// the batch's sequence number (the copies' for binds).
+static PHASE: AtomicU64 = AtomicU64::new(0);
+
+/// The recorder thread's phase, for stall reports.
+pub fn phase_report() -> String {
+    let p = PHASE.load(Ordering::Relaxed);
+    let what = match p & 0xFF {
+        1 => "waiting for the copies of batch",
+        2 => "submitting batch",
+        3 => "waiting before a sparse bind for copies up to",
+        4 => "binding sparse memory for copies up to",
+        _ => return "recorder elsewhere".into(),
+    };
+    format!("recorder {what} #{}", p >> 8)
+}
 static CV: Condvar = Condvar::new();
 static SLEEPING: AtomicBool = AtomicBool::new(false);
 /// Operations queued and performed so far.
@@ -463,8 +483,16 @@ unsafe fn perform(d: &ash::Device, op: Op, data: &[PushEntry], unsignaled: &mut 
                     crate::error!("recorder: vkResetCommandBuffer: {e}");
                 }
             }
-            Op::BindSparse(binds, sem) => {
-                if let Err(e) = ctx().bind_sparse(&binds, sem) {
+            Op::BindSparse(binds, sem, copies) => {
+                // (The batch's copies first, see `Rec::bind_sparse`.)
+                if crate::tune::get(crate::tune::BIND_AFTER_COPIES) != 0 {
+                    PHASE.store(copies << 8 | 3, Ordering::Relaxed);
+                    super::copier::wait(copies);
+                }
+                PHASE.store(copies << 8 | 4, Ordering::Relaxed);
+                let r = ctx().bind_sparse(&binds, sem);
+                PHASE.store(copies << 8, Ordering::Relaxed);
+                if let Err(e) = r {
                     crate::error!("render: {e}");
                     *unsignaled = Some(sem);
                 }
@@ -475,8 +503,11 @@ unsafe fn perform(d: &ash::Device, op: Op, data: &[PushEntry], unsignaled: &mut 
                 }
                 // (The batch reads the ring bytes its queued copies fill.)
                 let tl = super::timeline::mark();
+                PHASE.store(seq << 8 | 1, Ordering::Relaxed);
                 super::copier::wait(copies);
+                PHASE.store(seq << 8 | 2, Ordering::Relaxed);
                 let r = ctx().submit_cmds(&cmds, &waits, &[], fence);
+                PHASE.store(seq << 8, Ordering::Relaxed);
                 super::timeline::end("vk submit", tl, || format!("#{seq}"));
                 if let Err(e) = r {
                     crate::error!("render submit: {e}");
@@ -586,11 +617,21 @@ impl Rec {
     }
 
     /// `Ctx::bind_sparse` in queue order (a failure is logged by the
-    /// recorder, whose submit then skips the semaphore).
-    pub fn bind_sparse(&self, binds: Vec<(vk::Buffer, Vec<vk::SparseMemoryBind>)>, signal: vk::Semaphore) -> Result<(), String> {
+    /// recorder, whose submit then skips the semaphore), once the ring copies
+    /// up to `copies` -- those of the batch the binds belong to -- are done:
+    /// the bind and its batch's submit then follow each other with no wait
+    /// between, and no bind is pending while the recorder waits. Bound
+    /// first, a copy of the batch that faulted on lazily held data read the
+    /// range back with the bind already queued ahead of the submit that
+    /// waited for that copy: in two device losses that readback's GPU copy
+    /// never completed (runs 20261101-051907, -073925; STATUS gap 7).
+    pub fn bind_sparse(&self, binds: Vec<(vk::Buffer, Vec<vk::SparseMemoryBind>)>, signal: vk::Semaphore, copies: u64) -> Result<(), String> {
         if deferred() {
-            push(Op::BindSparse(binds, signal), false);
+            push(Op::BindSparse(binds, signal, copies), false);
             return Ok(());
+        }
+        if crate::tune::get(crate::tune::BIND_AFTER_COPIES) != 0 {
+            super::copier::wait(copies);
         }
         ctx().bind_sparse(&binds, signal)
     }

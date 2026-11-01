@@ -565,6 +565,9 @@ fn watchdog() {
         if tick % 2 == 0 {
             pool_watch(tick);
         }
+        if tick % 5 == 0 {
+            vk::sparse_binds_check();
+        }
         if tick % 10 == 0 {
             perf_log(&mut perf_prev);
         }
@@ -610,11 +613,13 @@ fn watchdog() {
             reported = true;
             let p = (ph >> 56) as usize;
             crate::warn!(
-                "GPU stall: no progress for {} ms in {} ({:#x}); queued submissions {}",
+                "GPU stall: no progress for {} ms in {} ({:#x}); queued submissions {}; {}; {}",
                 since.elapsed().as_millis(),
                 phase::NAMES.get(p).copied().unwrap_or("?"),
                 ph & ((1 << 56) - 1),
-                GFX.get().map(|q| q.pending.lock().len()).unwrap_or(0)
+                GFX.get().map(|q| q.pending.lock().len()).unwrap_or(0),
+                rec::phase_report(),
+                copier::state_report()
             );
         }
     }

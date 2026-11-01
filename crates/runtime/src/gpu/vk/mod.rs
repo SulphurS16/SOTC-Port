@@ -115,6 +115,81 @@ pub fn checkpoint_now(cmd: vk::CommandBuffer, text: impl FnOnce() -> String) {
     unsafe { cp.cmd_set_checkpoint(cmd, seq as usize as *const std::ffi::c_void) };
 }
 
+/// SOTC_GPU_DIAG: sparse binds in flight (`Ctx::bind_sparse` with a fence,
+/// the time and what it bound), polled by the watchdog: a bind still
+/// pending after a second is logged, and so are those in flight when a
+/// readback times out or the device is lost (the losses of 2026-11-01 left
+/// the main queue with no command buffer in flight: STATUS gap 7).
+struct PendingBind {
+    fence: vk::Fence,
+    at: std::time::Instant,
+    what: String,
+    logged: bool,
+}
+
+static BINDS_PENDING: Mutex<Vec<PendingBind>> = Mutex::new(Vec::new());
+static BIND_FENCES: Mutex<Vec<vk::Fence>> = Mutex::new(Vec::new());
+
+fn bind_fence(c: &Ctx) -> vk::Fence {
+    if let Some(f) = BIND_FENCES.lock().pop() {
+        return f;
+    }
+    unsafe { c.device.create_fence(&vk::FenceCreateInfo::default(), None) }.unwrap_or(vk::Fence::null())
+}
+
+/// The watchdog's poll of the sparse binds in flight (SOTC_GPU_DIAG).
+pub fn sparse_binds_check() {
+    let Some(c) = try_ctx() else { return };
+    let mut done = Vec::new();
+    {
+        let mut p = BINDS_PENDING.lock();
+        if p.is_empty() {
+            return;
+        }
+        p.retain_mut(|b| match unsafe { c.device.get_fence_status(b.fence) } {
+            Ok(true) => {
+                if b.logged {
+                    crate::warn!("sparse bind done after {} ms: {}", b.at.elapsed().as_millis(), b.what);
+                }
+                done.push(b.fence);
+                false
+            }
+            Ok(false) => {
+                if !b.logged && b.at.elapsed() > std::time::Duration::from_secs(1) {
+                    b.logged = true;
+                    crate::warn!("sparse bind pending for {} ms: {}", b.at.elapsed().as_millis(), b.what);
+                }
+                true
+            }
+            // (The device lost: the fences are left as they are.)
+            Err(_) => true,
+        });
+    }
+    if !done.is_empty() && unsafe { c.device.reset_fences(&done) }.is_ok() {
+        BIND_FENCES.lock().extend(done);
+    }
+}
+
+/// The sparse binds not done yet (SOTC_GPU_DIAG; 0 without it).
+pub fn binds_in_flight() -> usize {
+    let Some(c) = try_ctx().filter(|c| c.checkpoints.is_some()) else { return 0 };
+    BINDS_PENDING.lock().iter().filter(|b| unsafe { c.device.get_fence_status(b.fence) } != Ok(true)).count()
+}
+
+/// Logs the sparse binds in flight now (SOTC_GPU_DIAG), for `why`.
+pub fn log_pending_binds(why: &str) {
+    if !checkpoints_enabled() {
+        return;
+    }
+    let p = BINDS_PENDING.lock();
+    if p.is_empty() {
+        crate::warn!("{why}: no sparse bind in flight");
+    }
+    for b in p.iter() {
+        crate::warn!("{why}: sparse bind in flight for {} ms: {}", b.at.elapsed().as_millis(), b.what);
+    }
+}
+
 /// `SOTC_VRAM_MIB=<n>`: this process's device-local budget at most n MiB --
 /// a smaller card's eviction pressure, simulated (allocations past it still
 /// succeed here, where a card with that much would page; tested
@@ -170,6 +245,7 @@ pub fn report_device_lost() {
                 }
             }
         }
+        log_pending_binds("device lost");
         // (Checkpoints first, logged and flushed: the fault query below
         // may crash the driver, see above.)
         crate::log::try_flush();
@@ -935,8 +1011,27 @@ impl Ctx {
         let infos: Vec<vk::SparseBufferMemoryBindInfo> = binds.iter().map(|(b, v)| vk::SparseBufferMemoryBindInfo::default().buffer(*b).binds(v)).collect();
         let sig = [signal];
         let bi = vk::BindSparseInfo::default().buffer_binds(&infos).signal_semaphores(&sig);
+        // (SOTC_GPU_DIAG: each bind with a fence, watched -- `sparse_binds_check`.)
+        let fence = if self.checkpoints.is_some() { bind_fence(self) } else { vk::Fence::null() };
         let q = self.queue.lock();
-        unsafe { self.device.queue_bind_sparse(*q, &[bi], vk::Fence::null()) }.map_err(|e| format!("vkQueueBindSparse: {e}"))
+        let r = unsafe { self.device.queue_bind_sparse(*q, &[bi], fence) }.map_err(|e| format!("vkQueueBindSparse: {e}"));
+        drop(q);
+        if fence != vk::Fence::null() {
+            if r.is_ok() {
+                let (mut n, mut unbinds, mut bytes) = (0usize, 0usize, 0u64);
+                for (_, v) in binds {
+                    n += v.len();
+                    unbinds += v.iter().filter(|b| b.memory == vk::DeviceMemory::null()).count();
+                    bytes += v.iter().map(|b| b.size).sum::<u64>();
+                }
+                let bufs: Vec<String> = binds.iter().take(4).map(|(b, _)| format!("{b:?}")).collect();
+                let what = format!("{} buffer(s) [{}{}], {n} blocks ({unbinds} unbound), {} KiB", binds.len(), bufs.join(", "), if binds.len() > 4 { ", .." } else { "" }, bytes >> 10);
+                BINDS_PENDING.lock().push(PendingBind { fence, at: std::time::Instant::now(), what, logged: false });
+            } else {
+                unsafe { self.device.destroy_fence(fence, None) };
+            }
+        }
+        r
     }
 
     pub fn submit(&self, cmd: vk::CommandBuffer, wait: &[(vk::Semaphore, vk::PipelineStageFlags)], signal: &[vk::Semaphore], fence: vk::Fence) -> Result<(), String> {

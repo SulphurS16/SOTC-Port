@@ -570,6 +570,7 @@ fn stage(rb: &mut Option<Readback>, buf: vk::Buffer, off: u64, size: u64, queue:
         rb.staging = Some((b, m, p, n));
     }
     let (sb, _, sp, _) = *rb.staging.as_ref().unwrap();
+    let on = if queue.is_some() { "readback" } else { "main" };
     unsafe {
         c.device.reset_fences(&[rb.fence]).map_err(|e| e.to_string())?;
         c.device.begin_command_buffer(rb.cmd, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)).map_err(|e| e.to_string())?;
@@ -578,7 +579,6 @@ fn stage(rb: &mut Option<Readback>, buf: vk::Buffer, off: u64, size: u64, queue:
         // (SOTC_GPU_DIAG: the copy between two checkpoints -- two of three
         // device losses on 2026-11-01 followed a readback whose copy never
         // completed.)
-        let on = if queue.is_some() { "readback" } else { "main" };
         super::vk::checkpoint_now(rb.cmd, || format!("lazy readback copy of {buf:?} +{off:#x} {size:#x} on the {on} queue begins"));
         c.device.cmd_copy_buffer(rb.cmd, buf, sb, &[vk::BufferCopy { src_offset: off, dst_offset: 0, size }]);
         super::vk::checkpoint_now(rb.cmd, || format!("lazy readback copy of {buf:?} +{off:#x} {size:#x} done"));
@@ -586,8 +586,32 @@ fn stage(rb: &mut Option<Readback>, buf: vk::Buffer, off: u64, size: u64, queue:
         c.device.cmd_pipeline_barrier(rb.cmd, vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::HOST, vk::DependencyFlags::empty(), &[after], &[], &[]);
         c.device.end_command_buffer(rb.cmd).map_err(|e| e.to_string())?;
     }
+    // (SOTC_GPU_DIAG: readbacks that start with sparse binds in flight, and
+    // how long they take -- the device losses' suspected wait, STATUS gap 7.)
+    let binds = super::vk::binds_in_flight();
+    let t0 = std::time::Instant::now();
     c.submit_to(queue.unwrap_or(&c.queue), &[rb.cmd], &[], &[], rb.fence)?;
-    unsafe { c.device.wait_for_fences(&[rb.fence], true, 10_000_000_000) }.map_err(|e| format!("lazy write-back readback: {e}"))?;
+    unsafe { c.device.wait_for_fences(&[rb.fence], true, 10_000_000_000) }.map_err(|e| {
+        // (What the other GPU threads were doing: two device losses on
+        // 2026-11-01 followed such a timeout, STATUS gap 7. SOTC_GPU_DIAG:
+        // the sparse binds in flight too.)
+        crate::error!(
+            "lazy readback on the {on} queue [{}] not done after 10 s: {}; {}; {}",
+            crate::log::thread_name(),
+            super::rec::phase_report(),
+            super::copier::state_report(),
+            super::render::shared_state_report()
+        );
+        super::vk::log_pending_binds(&format!("readback on the {on} queue timed out ({binds} binds in flight at its start)"));
+        format!("lazy write-back readback: {e}")
+    })?;
+    if binds > 0 {
+        static N: AtomicU64 = AtomicU64::new(0);
+        let n = N.fetch_add(1, Ordering::Relaxed);
+        if n < 40 || n % 50 == 0 {
+            crate::info!("lazy readback #{} on the {on} queue [{}] with {binds} sparse bind(s) in flight at its start: {} us", n + 1, crate::log::thread_name(), t0.elapsed().as_micros());
+        }
+    }
     Ok(sp)
 }
 
@@ -1030,6 +1054,9 @@ pub fn release_buffer(buf: vk::Buffer) {
     for k in keys {
         resolve(&mut g, k, false);
     }
+    // (Eager ranges' sources there too, `tune lazy_eager_source`: the buffer's
+    // handle may come back for another window.)
+    SOURCES.lock().retain(|_, s| s.buf != buf);
 }
 
 /// Before the OS itself reads or writes guest memory [addr, addr+len) (file
@@ -1298,7 +1325,7 @@ pub fn report() {
     let lazy = g.entries.values().filter(|e| e.lazy.is_some()).count();
     let eager_for_good = g.entries.values().filter(|e| e.strikes >= MAX_STRIKES).count();
     crate::info!(
-        "lazy write-backs: {} skipped ({} MiB; hot blocks of them copied out {} MiB), {} faults ({} freed a block alone), {} file I/O touches, {} readbacks ({} MiB, {} ms; their GPU copies on the readback queue {}, {} ms, on the main queue {}, {} ms; guest threads held {} times: stopping {} ms, installing {} ms, resuming {} ms, threads left in gated waits {}), {} waits for submission, {} protection changes; {} ranges tracked, {} lazy now, {} eager for good ({} watched again); from mirror windows instead of guest memory: uploads {} ({} MiB), copy-ins left out {} ({} MiB), copy-ins from another window {} ({} MiB); held parts of other ranges: uploads {} ({} MiB), copy-in spans {} ({} MiB); readbacks by our copy thread {}, our other threads {}, the title's {}; lazy ranges an eager write-back copied out whole, dropped unread {} ({} MiB); struck for a write-back of another extent {}",
+        "lazy write-backs: {} skipped ({} MiB; hot blocks of them copied out {} MiB), {} faults ({} freed a block alone), {} file I/O touches, {} readbacks ({} MiB, {} ms; their GPU copies on the readback queue {}, {} ms, on the main queue {}, {} ms; guest threads held {} times: stopping {} ms, installing {} ms, resuming {} ms, threads left in gated waits {}), {} waits for submission, {} protection changes; {} ranges tracked, {} lazy now, {} eager for good ({} watched again); from mirror windows instead of guest memory: uploads {} ({} MiB), copy-ins left out {} ({} MiB), copy-ins from another window {} ({} MiB); held parts of other ranges: uploads {} ({} MiB), copy-in spans {} ({} MiB); readbacks by our copy thread {}, our other threads {}, the title's {}; lazy ranges an eager write-back copied out whole, dropped unread {} ({} MiB); struck for a write-back of another extent {}; written back at once as their window was replaced in their batch {}",
         s.lazy_writebacks,
         s.lazy_bytes >> 20,
         s.hot_bytes >> 20,
@@ -1338,7 +1365,8 @@ pub fn report() {
         READBACK_BY[2].load(Ordering::Relaxed),
         DROPPED_COVERED[0].load(Ordering::Relaxed),
         DROPPED_COVERED[1].load(Ordering::Relaxed) >> 20,
-        MOVED.load(Ordering::Relaxed)
+        MOVED.load(Ordering::Relaxed),
+        super::render::LAZY_DEAD_SKIPS.load(Ordering::Relaxed)
     );
     if let Some(m) = READBACK_SITES.lock().take().filter(|m| !m.is_empty()) {
         let mut v: Vec<(String, u64)> = m.into_iter().collect();
