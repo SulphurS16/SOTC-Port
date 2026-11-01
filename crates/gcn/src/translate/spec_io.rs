@@ -198,6 +198,12 @@ impl Spec {
         w.bool(self.reg_cache);
         w.bool(self.gpu_data_loads);
         w.bool(self.uniform_lanes);
+        w.bool(self.uv_remap.is_some());
+        if let Some((pc, k)) = self.uv_remap {
+            w.u32(pc);
+            w.u32(k[0]);
+            w.u32(k[1]);
+        }
     }
 
     /// The specialization `encode` wrote, or None for bytes it did not.
@@ -284,6 +290,7 @@ impl Spec {
         let gpu_data_loads = r.bool()?;
         // (Added within layout 3: records written before it end here.)
         let uniform_lanes = if r.0.is_empty() { true } else { r.bool()? };
+        let uv_remap = if !r.0.is_empty() && r.bool()? { Some((r.u32()?, [r.u32()?, r.u32()?])) } else { None };
         Some(Spec {
             stage,
             user_sgprs,
@@ -320,6 +327,7 @@ impl Spec {
             reg_cache,
             gpu_data_loads,
             uniform_lanes,
+            uv_remap,
         })
     }
 }
@@ -366,16 +374,23 @@ mod tests {
             reg_cache: true,
             gpu_data_loads: true,
             uniform_lanes: false,
+            uv_remap: None,
         };
         let mut b = Vec::new();
         spec.encode(&mut b);
         let mut r = Reader(&b);
         assert_eq!(Spec::decode(&mut r).as_ref(), Some(&spec));
         assert!(r.0.is_empty());
-        // A record written before `uniform_lanes` (its last byte): read with
-        // the default; cut shorter or with a bad tag: no specialization.
-        assert_eq!(Spec::decode(&mut Reader(&b[..b.len() - 1])), Some(Spec { uniform_lanes: true, ..spec.clone() }));
-        assert!(Spec::decode(&mut Reader(&b[..b.len() - 2])).is_none());
+        // A record written before `uv_remap` (its flag byte, the last) and
+        // before `uniform_lanes` too: read with the defaults; cut shorter or
+        // with a bad tag: no specialization.
+        assert_eq!(Spec::decode(&mut Reader(&b[..b.len() - 1])), Some(spec.clone()));
+        assert_eq!(Spec::decode(&mut Reader(&b[..b.len() - 2])), Some(Spec { uniform_lanes: true, ..spec.clone() }));
+        assert!(Spec::decode(&mut Reader(&b[..b.len() - 3])).is_none());
+        let remap = Spec { uv_remap: Some((0x54, [1.333f32.to_bits(), 1f32.to_bits()])), ..spec.clone() };
+        let mut b2 = Vec::new();
+        remap.encode(&mut b2);
+        assert_eq!(Spec::decode(&mut Reader(&b2)), Some(remap));
         let mut bad = b.clone();
         bad[0] = 9;
         assert!(Spec::decode(&mut Reader(&bad)).is_none());

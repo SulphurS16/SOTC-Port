@@ -172,6 +172,7 @@ fn spec(plan: &gcn::analysis::Plan, page_marks: u8) -> Spec {
         reg_cache: true,
         gpu_data_loads: false,
         uniform_lanes: true,
+        uv_remap: None,
     }
 }
 

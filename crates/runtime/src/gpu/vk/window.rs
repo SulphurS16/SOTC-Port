@@ -143,9 +143,14 @@ pub fn pointer_state() -> (Option<(f32, f32)>, bool, bool) {
     if !ok || x1 <= x0 || y1 <= y0 || p.x < x0 || p.y < y0 || p.x >= x1 || p.y >= y1 {
         return (None, left, right);
     }
-    let cx = (p.x - x0) as f32 * 1920.0 / (x1 - x0) as f32;
-    let cy = (p.y - y0) as f32 * 1080.0 / (y1 - y0) as f32;
-    (Some((cx, cy)), left, right)
+    // (The canvas at 16:9 in a frame of another shape: `title_patches::hud_scale`.)
+    let (ku, kv) = crate::title_patches::hud_scale();
+    let u = ((p.x - x0) as f32 / (x1 - x0) as f32 - 0.5) * ku + 0.5;
+    let v = ((p.y - y0) as f32 / (y1 - y0) as f32 - 0.5) * kv + 0.5;
+    if !(0.0..1.0).contains(&u) || !(0.0..1.0).contains(&v) {
+        return (None, left, right);
+    }
+    (Some((u * 1920.0, v * 1080.0)), left, right)
 }
 
 /// Switches the display mode from another thread (control `display`):

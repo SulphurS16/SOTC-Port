@@ -1534,6 +1534,21 @@ fn sample(tr: &mut T, ins: &Inst, image: Word, img_ty: Word, si: Option<usize>, 
         let v = next(tr)?;
         cs.push(tr.to_f(v)?);
     }
+    // (`Spec::uv_remap`: this sample's u and v scaled about the centre.)
+    if let Some((pc, k)) = tr.spec.uv_remap {
+        if ins.pc == pc {
+            for (c, &k) in cs.iter_mut().zip(&k) {
+                if k == 1f32.to_bits() {
+                    continue;
+                }
+                let (half, kk, zero, one) = (tr.f(0.5), tr.f(f32::from_bits(k)), tr.f(0.0), tr.f(1.0));
+                let d = e(tr.b.f_sub(tr.t.f32, None, *c, half))?;
+                let m = e(tr.b.f_mul(tr.t.f32, None, d, kk))?;
+                let s = e(tr.b.f_add(tr.t.f32, None, m, half))?;
+                *c = tr.glsl3(tr.t.f32, GLOp::FClamp, s, zero, one)?;
+            }
+        }
+    }
     let lod_or_clamp = if has_l || has_cl { Some(next(tr)?) } else { None };
     // Offsets of non-gather 2D samples move the coordinates by that many
     // texels of the sampled level (Vulkan allows a non-constant Offset image

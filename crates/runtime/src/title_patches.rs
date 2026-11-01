@@ -27,7 +27,7 @@
 //! (`target_fps` stays `None`).
 
 use crate::patch::Patcher;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 /// The title's own measured frame time, where a patch exposes it.
 pub fn guest_frame_ms() -> Option<f32> {
@@ -177,6 +177,38 @@ const SIZE_IMMS: [(u64, u8, u32, bool); 8] = [
     (0x95d7c, 0xb9, 0x438, false), // render height (ecx)
 ];
 
+/// The HUD's scale on the frame (u, v as f32 bits; 1.0 each on a 16:9
+/// frame). The title draws its HUD and menus on a 1920x1080 canvas that its
+/// composite (R::HudResolve) stretches over the whole frame (run
+/// 20261101-172010, traced at 2560x1080); on a frame of another shape the
+/// composite's HUD sample is scaled about the centre instead
+/// (`Spec::uv_remap`, `gpu::shaders`), so the canvas sits at 16:9 in the
+/// frame's middle -- pillarboxed when wider, letterboxed when narrower -- and
+/// the menu pointer maps through the same scale. SOTC_HUD_STRETCH=1: the
+/// title's stretch (A/B).
+static HUD_SCALE: [AtomicU32; 2] = [AtomicU32::new(0x3f80_0000), AtomicU32::new(0x3f80_0000)];
+
+pub fn hud_scale() -> (f32, f32) {
+    (f32::from_bits(HUD_SCALE[0].load(Ordering::Relaxed)), f32::from_bits(HUD_SCALE[1].load(Ordering::Relaxed)))
+}
+
+fn set_hud_scale(w: u32, h: u32) {
+    if std::env::var("SOTC_HUD_STRETCH").is_ok_and(|v| v == "1") {
+        return;
+    }
+    let (frame, hud) = (w as f32 / h as f32, 16.0 / 9.0);
+    let (ku, kv) = if frame > hud * 1.002 {
+        (frame / hud, 1.0)
+    } else if frame < hud / 1.002 {
+        (1.0, hud / frame)
+    } else {
+        return;
+    };
+    HUD_SCALE[0].store(f32::to_bits(ku), Ordering::Relaxed);
+    HUD_SCALE[1].store(f32::to_bits(kv), Ordering::Relaxed);
+    crate::info!("render size: the HUD kept 16:9 on the {w}x{h} frame (its sample scaled by {ku:.4} x {kv:.4})");
+}
+
 /// Whether the render size needs the title's PS4 Pro path (above 1920x1080
 /// in either direction; `hle::kernel::misc::neo_mode`).
 pub fn wants_pro_path() -> bool {
@@ -209,6 +241,7 @@ fn patch_render_size(p: &mut Patcher) {
         let i = off as usize + 1;
         p.image[i..i + 4].copy_from_slice(&(if width { w } else { h }).to_le_bytes());
     }
+    set_hud_scale(w, h);
     crate::info!("render size: the title renders and displays at {w}x{h} (its 1920x1080 replaced)");
 }
 
@@ -254,6 +287,7 @@ fn patch_render_size_neo(p: &mut Patcher, w: u32, h: u32) {
             p.image[i + 1..i + 5].copy_from_slice(&(if width { w } else { h }).to_le_bytes());
         }
     }
+    set_hud_scale(w, h);
     crate::info!("render size: PS4 Pro path at {w}x{h}, fixed (its dynamic resolution's lower bound raised to it), displayed at {w}x{h}");
 }
 

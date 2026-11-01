@@ -283,6 +283,12 @@ pub struct Spec {
     /// invocation's own (`uniform.rs`) instead of the lane-exchange scratch
     /// and its workgroup barrier.
     pub uniform_lanes: bool,
+    /// The sample at this pc reads its u and v coordinates scaled about the
+    /// centre by these factors (f32 bits) and clamped to 0..1: the title's
+    /// HUD composite when the frame is not 16:9 like its HUD
+    /// (`title_patches::hud_scale`), the HUD then pillarboxed or letterboxed
+    /// instead of stretched.
+    pub uv_remap: Option<(u32, [u32; 2])>,
     /// How buffer stores mark their pages (`mem::mark_dirty`): 1 = kept per
     /// invocation and flushed when a store moves on to another bitmap word
     /// and before the program ends; 0 = one subgroup-coalesced mark per store
@@ -2411,6 +2417,7 @@ mod tests {
             reg_cache: true,
             gpu_data_loads: false,
             uniform_lanes: true,
+            uv_remap: None,
             page_marks: 1,
         }
     }

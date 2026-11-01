@@ -1697,6 +1697,7 @@ pub fn prepare_tess(sr: &StageRegs, mut tess: TessSpec) -> Result<Prepared, Stri
         gpu_data_loads: gpu_loads,
         uniform_lanes: crate::tune::get(crate::tune::UNIFORM_LANES) != 0,
         page_marks: crate::tune::get(crate::tune::PAGE_MARKS).clamp(0, 3) as u8,
+        uv_remap: None,
     };
     match sr.stage {
         Stage::Fragment => {
@@ -1729,6 +1730,17 @@ pub fn prepare_tess(sr: &StageRegs, mut tess: TessSpec) -> Result<Prepared, Stri
                 let info = r.ctx(0xA31C + m * 0xF);
                 let nt = (info >> 8) & 7;
                 spec.mrt[m as usize] = MrtSpec { export_format: ((col >> (m * 4)) & 0xF) as u8, class: match nt { 4 => 2, 5 => 1, _ => 0 } };
+            }
+            // The title's HUD composite (R::HudResolve: its program's marker
+            // `s_mov_b32 m0, 0x1adda495`, the HUD's image_sample at 0x54, the
+            // frame's at 0x64): the HUD kept 16:9 on a frame of another
+            // shape (`title_patches::hud_scale`).
+            let marker = code.get(1).is_some_and(|i| i.w0 == 0xBEFC_03FF && i.lit == Some(0x1ADD_A495));
+            if marker && code.iter().any(|i| i.pc == 0x54 && matches!(i.enc, gcn::Enc::Mimg)) {
+                let (ku, kv) = crate::title_patches::hud_scale();
+                if (ku, kv) != (1.0, 1.0) {
+                    spec.uv_remap = Some((0x54, [ku.to_bits(), kv.to_bits()]));
+                }
             }
         }
         Stage::Compute => match tess.role {
