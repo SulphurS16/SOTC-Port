@@ -78,6 +78,17 @@ impl Aspect {
             Aspect::R32x9 => "32:9",
         }
     }
+
+    /// The shape as width:height (None: the display's own).
+    pub fn ratio(self) -> Option<(u32, u32)> {
+        match self {
+            Aspect::Display => None,
+            Aspect::R16x9 => Some((16, 9)),
+            Aspect::R16x10 => Some((16, 10)),
+            Aspect::R21x9 => Some((64, 27)),
+            Aspect::R32x9 => Some((32, 9)),
+        }
+    }
 }
 
 /// Anti-aliasing: the game's own temporal AA, or an upscaler's at the same
@@ -257,6 +268,25 @@ pub enum NewShaders {
     Skip,
 }
 
+/// The on-screen button prompts: the pad's while it is in use and keys while
+/// keyboard and mouse are (auto), or always one of them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ButtonPrompts {
+    Auto,
+    Controller,
+    Keyboard,
+}
+
+impl ButtonPrompts {
+    pub fn key(self) -> &'static str {
+        match self {
+            ButtonPrompts::Auto => "auto",
+            ButtonPrompts::Controller => "controller",
+            ButtonPrompts::Keyboard => "keyboard",
+        }
+    }
+}
+
 /// Lower input lag: the game's next frame starts only as the GPU is ready
 /// for it (NVIDIA Reflex, AMD Anti-Lag 2, else the port's own frame limit).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -277,9 +307,9 @@ impl LowLatency {
     }
 }
 
-/// Render resolutions accepted (the tested range).
+/// Render resolutions accepted (widths past 3840 for ultrawide shapes).
 pub const RENDER_MIN: (u32, u32) = (640, 360);
-pub const RENDER_MAX: (u32, u32) = (3840, 2160);
+pub const RENDER_MAX: (u32, u32) = (7680, 2160);
 
 pub fn render_size_ok((w, h): (u32, u32)) -> bool {
     (RENDER_MIN.0..=RENDER_MAX.0).contains(&w) && (RENDER_MIN.1..=RENDER_MAX.1).contains(&h)
@@ -289,9 +319,20 @@ pub fn render_size_ok((w, h): (u32, u32)) -> bool {
 /// largest 16:9 size inside it in the accepted range, its width a multiple
 /// of 16 and its height even (as in all the game's own display modes).
 pub fn render_size_for(w: u32, h: u32) -> (u32, u32) {
-    let w = (w as u64).min(h as u64 * 16 / 9) as u32;
-    let w = (w & !15).clamp(RENDER_MIN.0, RENDER_MAX.0);
-    (w, (w * 9 / 16) & !1)
+    render_size_shaped(w, h, Some((16, 9)))
+}
+
+/// The largest size of the shape `ratio` (width:height; None: the area's own)
+/// inside a display area and the accepted range, its width a multiple of 16
+/// and its height even.
+pub fn render_size_shaped(w: u32, h: u32, ratio: Option<(u32, u32)>) -> (u32, u32) {
+    let (rn, rd) = ratio.unwrap_or((w.max(1), h.max(1)));
+    let (w, h) = (w.min(RENDER_MAX.0) as u64, h.min(RENDER_MAX.1) as u64);
+    let (rn, rd) = (rn as u64, rd as u64);
+    let (fw, fh) = if w * rd <= h * rn { (w, w * rd / rn) } else { (h * rn / rd, h) };
+    let fw = (fw as u32 & !15).max(RENDER_MIN.0);
+    let fh = if ratio.is_some() { ((fw as u64 * rd / rn) as u32) & !1 } else { fh as u32 & !1 };
+    (fw, fh.max(RENDER_MIN.1))
 }
 
 /// The windowed client size on a monitor with work area `work`: the
@@ -328,6 +369,7 @@ pub struct Settings {
     pub frame_cap: FrameCap,
     pub new_shaders: NewShaders,
     pub low_latency: LowLatency,
+    pub button_prompts: ButtonPrompts,
     /// Threads that record the graphics queue's long runs of draws beside
     /// its own (0 off, up to 4; None: auto, by the logical processor count).
     pub recording_threads: Option<u32>,
@@ -370,6 +412,7 @@ impl Default for Settings {
             frame_cap: FrameCap::Game,
             new_shaders: NewShaders::Wait,
             low_latency: LowLatency::Off,
+            button_prompts: ButtonPrompts::Auto,
             recording_threads: Some(0),
             gpu: "auto".into(),
             volume: 100,
@@ -436,6 +479,10 @@ new_shaders = wait
 # ready for it (NVIDIA Reflex, AMD Anti-Lag 2, or else the port's own frame
 # limit): off, on, or boost (on, with Reflex's higher clocks too).
 low_latency = off
+# The on-screen button prompts: auto (keys and mouse buttons while keyboard
+# and mouse are in use, the pad's buttons while a pad is), controller or
+# keyboard.
+button_prompts = auto
 # Extra threads recording the game's long runs of draws beside the main one
 # (0-4 or auto; 0 = off). Same picture either way; they need free processor
 # cores. auto = 2 with 12 or more logical processors, else 0: on a
@@ -572,6 +619,12 @@ impl Settings {
                     "skip" => s.new_shaders = NewShaders::Skip,
                     _ => errs.push(bad("wait or skip")),
                 },
+                "button_prompts" => match lv.as_str() {
+                    "auto" => s.button_prompts = ButtonPrompts::Auto,
+                    "controller" | "pad" => s.button_prompts = ButtonPrompts::Controller,
+                    "keyboard" | "kbm" => s.button_prompts = ButtonPrompts::Keyboard,
+                    _ => errs.push(bad("auto, controller or keyboard")),
+                },
                 "low_latency" => match lv.as_str() {
                     "off" => s.low_latency = LowLatency::Off,
                     "on" => s.low_latency = LowLatency::On,
@@ -686,6 +739,7 @@ impl Settings {
             NewShaders::Skip => "skip",
         });
         f.set("low_latency", self.low_latency.key());
+        f.set("button_prompts", self.button_prompts.key());
         f.set("recording_threads", &self.recording_threads.map_or("auto".to_string(), |n| n.to_string()));
         f.set("gpu", &self.gpu);
         f.set("volume", &self.volume.to_string());
@@ -784,6 +838,14 @@ mod tests {
         assert_eq!(render_size_for(1366, 768), (1360, 764));
         assert_eq!(render_size_for(5120, 2880), (3840, 2160));
         assert_eq!(render_size_for(300, 200), (640, 360));
+        // Other shapes: a 3440x1440 screen's own, 21:9 and 32:9 inside 16:9
+        // screens (letterboxed), 16:9 inside an ultrawide one.
+        assert_eq!(render_size_shaped(3440, 1440, None), (3440, 1440));
+        assert_eq!(render_size_shaped(2560, 1440, Some((64, 27))), (2560, 1080));
+        assert_eq!(render_size_shaped(5120, 1440, None), (5120, 1440));
+        assert_eq!(render_size_shaped(3840, 2160, Some((32, 9))), (3840, 1080));
+        assert_eq!(render_size_shaped(3440, 1440, Some((16, 9))), (2560, 1440));
+        assert_eq!(render_size_shaped(1920, 1200, Some((16, 10))), (1920, 1200));
         // Automatic windows render 1:1 (work areas of 2560x1440, 1920x1080
         // and 1366x768 screens).
         let s = Settings::default();
@@ -815,6 +877,7 @@ mod tests {
             game_dir: Some(PathBuf::from(r"E:\Games\CUSA08809")),
             save_backups: false,
             low_latency: LowLatency::Boost,
+            button_prompts: ButtonPrompts::Keyboard,
             save_dir: Some(PathBuf::from(r"D:\Saves\SOTC")),
             ..Settings::default()
         };

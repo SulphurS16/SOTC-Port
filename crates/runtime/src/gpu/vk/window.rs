@@ -112,6 +112,11 @@ pub fn test_pointer(p: Option<(f32, f32)>, left: bool, right: bool) {
     }
 }
 
+/// Whether a menu with the pointer is open (`pcmenu::pointer`).
+pub fn pointer_mode() -> bool {
+    POINTER_MODE.load(Ordering::Relaxed)
+}
+
 /// Pointer mode on or off (the pad read, at each menu change).
 pub fn set_pointer_mode(on: bool) {
     if POINTER_MODE.swap(on, Ordering::SeqCst) != on {
@@ -251,7 +256,18 @@ fn specific_vk(wp: WPARAM, lp: LPARAM) -> usize {
 }
 
 fn set_key(wp: WPARAM, lp: LPARAM, down: bool) {
+    if down {
+        KBM_ACTIVITY.store(true, Ordering::Relaxed);
+    }
     set_vk(specific_vk(wp, lp), down);
+}
+
+/// Keyboard or mouse input since the last pad read (`take_kbm_activity`:
+/// which device the prompts show, `prompts`).
+static KBM_ACTIVITY: AtomicBool = AtomicBool::new(false);
+
+pub fn take_kbm_activity() -> bool {
+    KBM_ACTIVITY.swap(false, Ordering::Relaxed)
 }
 
 /// Debug (control `key <input> [ms]`): a key (virtual-key code, modifiers
@@ -264,6 +280,7 @@ pub fn inject_input(vk: Option<u8>, button: Option<u8>, ms: u64) {
     if input.is_some_and(crate::pcmenu::capture_input) {
         return;
     }
+    KBM_ACTIVITY.store(true, Ordering::Relaxed);
     let set = move |down: bool| {
         if let Some(vk) = vk {
             set_vk(vk as usize, down);
@@ -352,6 +369,7 @@ unsafe fn raw_input(lp: LPARAM) {
         return;
     }
     let m = unsafe { ri.data.mouse };
+    KBM_ACTIVITY.store(true, Ordering::Relaxed);
     // (Absolute-position devices such as tablets and remote desktops are not
     // raw counts: MOUSE_MOVE_ABSOLUTE.)
     // (Into the game camera at once - `input::mouse_motion` - or kept for
@@ -451,12 +469,13 @@ fn windowed_client(m: &Monitor) -> (i32, i32) {
     (w as i32, h as i32)
 }
 
-/// The size the game renders at (fixed when its executable loads): the
-/// setting `render_resolution` (development override SOTC_RENDER_SIZE), or
-/// 16:9 within the display - the exclusive mode, the monitor (borderless)
-/// or the window's client area (windowed).
+/// The size the game renders at (fixed when its executable loads,
+/// `title_patches::patch_render_size`): the setting `render_resolution`
+/// (development override SOTC_RENDER_SIZE), or the display -- the exclusive
+/// mode, the monitor (borderless) or the window's client area (windowed) --
+/// in the shape of the setting `aspect_ratio` (the display's own by default).
 pub fn render_size() -> (u32, u32) {
-    use sotc_config::settings::{render_size_for, render_size_ok};
+    use sotc_config::settings::{render_size_ok, render_size_shaped};
     let dev = std::env::var("SOTC_RENDER_SIZE").ok().and_then(|v| {
         let (w, h) = v.split_once('x')?;
         Some((w.trim().parse().ok()?, h.trim().parse().ok()?))
@@ -478,7 +497,9 @@ pub fn render_size() -> (u32, u32) {
             (w as u32, h as u32)
         }
     };
-    render_size_for(w, h)
+    // (The aspect ratio setting: the display's own shape, or a fixed one
+    // inside it -- the picture then letterboxed or pillarboxed.)
+    render_size_shaped(w, h, s.aspect.ratio())
 }
 
 /// Switches the monitor to the exclusive mode (only what differs from its
@@ -690,6 +711,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             DefWindowProcW(hwnd, msg, wp, lp)
         },
         WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN if POINTER_MODE.load(Ordering::Relaxed) => {
+            KBM_ACTIVITY.store(true, Ordering::Relaxed);
             // (Menus with the pointer: a click is the menu's.)
             match msg {
                 WM_LBUTTONDOWN => POINTER_LEFT.fetch_add(1, Ordering::Relaxed),
@@ -699,6 +721,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             0
         }
         WM_MOUSEWHEEL if POINTER_MODE.load(Ordering::Relaxed) => {
+            KBM_ACTIVITY.store(true, Ordering::Relaxed);
             let delta = ((wp >> 16) & 0xFFFF) as u16 as i16;
             WHEEL.fetch_add(delta as i32 / 120, Ordering::Relaxed);
             0

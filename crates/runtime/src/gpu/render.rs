@@ -9134,6 +9134,13 @@ impl Renderer {
 
     /// `texture_inner`, timed by path in stats mode (`TEX_PATH`).
     fn texture(&mut self, t: &Tsharp, storage: bool, load_only: bool) -> Result<vk::ImageView, String> {
+        // (Keyboard and mouse prompts: a pad button texture sampled as the key
+        // cap the port drew, `prompts`.)
+        if !storage && crate::prompts::ACTIVE.load(std::sync::atomic::Ordering::Relaxed) {
+            if let Some(sub) = crate::prompts::substitute(t) {
+                return self.texture(&sub, storage, load_only);
+            }
+        }
         if !shader_stats() {
             return self.texture_inner(t, storage, load_only);
         }

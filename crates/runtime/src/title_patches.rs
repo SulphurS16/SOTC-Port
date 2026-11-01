@@ -162,6 +162,106 @@ fn patch_frame_mode(p: &mut Patcher) {
     crate::info!("frame rate: the title's {} mode -- {patched} of its writes of a slower mode store it instead (and +TargetFramesPerSeconds={mode} at start)", if mode == 1 { "60 fps" } else { "unlocked" });
 }
 
+/// The title's fixed sizes in its display setup (0x95b80..; docs/PC-SETTINGS.md
+/// "Render size"): on a base PS4 the render target, the display target and the
+/// display target's two views are 1920x1080. Each: the instruction's offset,
+/// its opcode (`mov r32, imm32`), the immediate, whether it is a width.
+const SIZE_IMMS: [(u64, u8, u32, bool); 8] = [
+    (0x95bec, 0xb9, 0x438, false), // display target height (ecx)
+    (0x95bf7, 0xb8, 0x780, true),  // display target width (eax)
+    (0x95c91, 0xba, 0x780, true),  // first view (edx, ecx)
+    (0x95c96, 0xb9, 0x438, false),
+    (0x95d34, 0xba, 0x780, true), // second view
+    (0x95d39, 0xb9, 0x438, false),
+    (0x95d61, 0xb8, 0x780, true), // render width (eax)
+    (0x95d7c, 0xb9, 0x438, false), // render height (ecx)
+];
+
+/// Whether the render size needs the title's PS4 Pro path (above 1920x1080
+/// in either direction; `hle::kernel::misc::neo_mode`).
+pub fn wants_pro_path() -> bool {
+    let (w, h) = crate::gpu::vk::window::render_size();
+    w > 1920 || h > 1080
+}
+
+/// The game rendered and displayed at the chosen size instead of 1920x1080
+/// (`window::render_size`: settings.txt `render_resolution` -- `display`: the
+/// screen's or the window's --, SOTC_RENDER_SIZE): sizes up to 1920x1080
+/// through the base path's immediates, larger ones through the Pro path's.
+fn patch_render_size(p: &mut Patcher) {
+    let (w, h) = crate::gpu::vk::window::render_size();
+    if (w, h) == (1920, 1080) {
+        return;
+    }
+    if crate::hle::kernel::misc::neo_mode() {
+        patch_render_size_neo(p, w, h);
+        return;
+    }
+    let ok = SIZE_IMMS.iter().all(|&(off, op, imm, _)| {
+        let i = off as usize;
+        p.image.get(i) == Some(&op) && p.image.get(i + 1..i + 5).is_some_and(|b| b == imm.to_le_bytes())
+    });
+    if !ok {
+        crate::warn!("render size: the title's display setup is not as expected: it renders at 1920x1080");
+        return;
+    }
+    for &(off, _, _, width) in &SIZE_IMMS {
+        let i = off as usize + 1;
+        p.image[i..i + 4].copy_from_slice(&(if width { w } else { h }).to_le_bytes());
+    }
+    crate::info!("render size: the title renders and displays at {w}x{h} (its 1920x1080 replaced)");
+}
+
+/// The PS4 Pro path's sizes (`SOTC_NEO=1`): render 2560x1440 (`mov r13d`,
+/// `mov r15d` with REX prefixes), display 3840x2160, and the dynamic
+/// resolution's lower bound {1600, 900} in the {1600, 900, 1920, 1080} the
+/// title copies with them (data at 0xF9F300; run 20261101-145644 rendered at
+/// that bound): the bound set to the render size keeps it fixed.
+const NEO_SIZE_IMMS: [(u64, [u8; 2], u32, bool); 4] = [
+    (0x95d5b, [0x41, 0xbd], 0xa00, true),  // render width (r13d)
+    (0x95d76, [0x41, 0xbf], 0x5a0, false), // render height (r15d)
+    (0x95bfc, [0x41, 0xbc], 0xf00, true),  // display target width (r12d)
+    (0x95bf1, [0x41, 0xbf], 0x870, false), // display target height (r15d)
+];
+const DRS_BOUND: u64 = 0xf9f300;
+
+fn patch_render_size_neo(p: &mut Patcher, w: u32, h: u32) {
+    let bound = DRS_BOUND as usize;
+    let ok = NEO_SIZE_IMMS.iter().all(|&(off, op, imm, _)| {
+        let i = off as usize;
+        p.image.get(i..i + 2).is_some_and(|b| b == op) && p.image.get(i + 2..i + 6).is_some_and(|b| b == imm.to_le_bytes())
+    }) && p.image.get(bound..bound + 16).is_some_and(|b| b == [0x40, 6, 0, 0, 0x84, 3, 0, 0, 0x80, 7, 0, 0, 0x38, 4, 0, 0]);
+    if !ok {
+        crate::warn!("render size: the title's PS4 Pro display setup is not as expected: its own sizes kept");
+        return;
+    }
+    // (The display target: at least the render size, the Pro's 3840x2160 kept
+    // when larger.)
+    for &(off, _, imm, width) in &NEO_SIZE_IMMS {
+        let i = off as usize + 2;
+        let v = match (off, width) {
+            (0x95d5b, _) => w,
+            (0x95d76, _) => h,
+            (_, true) => imm.max(w),
+            (_, false) => imm.max(h),
+        };
+        p.image[i..i + 4].copy_from_slice(&v.to_le_bytes());
+    }
+    p.image[bound..bound + 4].copy_from_slice(&w.to_le_bytes());
+    p.image[bound + 4..bound + 8].copy_from_slice(&h.to_le_bytes());
+    // (The display target's two views, the buffers a 1080p TV gets: the
+    // render size, so the title's own output is at that size. A TV of more
+    // lines takes its 4K output path instead, which showed nothing in run
+    // 20261101-151628.)
+    for &(off, op, imm, width) in &SIZE_IMMS[2..6] {
+        let i = off as usize;
+        if p.image.get(i) == Some(&op) && p.image.get(i + 1..i + 5).is_some_and(|b| b == imm.to_le_bytes()) {
+            p.image[i + 1..i + 5].copy_from_slice(&(if width { w } else { h }).to_le_bytes());
+        }
+    }
+    crate::info!("render size: PS4 Pro path at {w}x{h}, fixed (its dynamic resolution's lower bound raised to it), displayed at {w}x{h}");
+}
+
 /// The frame-rate mode switched while the game runs (the PC menu): the title's
 /// stores of its mode (`FPS_WRITES`) store the chosen one as `patch_frame_mode`
 /// makes them at start, or their own values again (`game`), the ConVar is set
@@ -220,6 +320,7 @@ pub fn apply(p: &mut Patcher, name: &str) {
     }
     EBOOT.store(p.base, Ordering::Relaxed);
     patch_frame_mode(p);
+    patch_render_size(p);
     crate::pcmenu::install(p);
     if !crate::mouse::camera_patch_enabled() {
         return;

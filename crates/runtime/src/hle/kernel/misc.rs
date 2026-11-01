@@ -115,14 +115,21 @@ pub fn rtld_exit_fn() -> u64 {
     rtld_exit_callback as usize as u64
 }
 
-/// Whether the title is told it runs on a PS4 Pro (`SOTC_NEO=1`: its Pro
-/// paths -- higher resolutions, more shadow cascades; experimental).
+/// Whether the title is told it runs on a PS4 Pro: its Pro path holds render
+/// targets above 1920x1080 (`title_patches::patch_render_size`), which the base
+/// path's memory does not (run 20261101-151123 faulted at 2560x1440). Also
+/// `SOTC_NEO=1` (0: never).
 pub fn neo_mode() -> bool {
     static NEO: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *NEO.get_or_init(|| {
-        let on = std::env::var("SOTC_NEO").is_ok_and(|v| v == "1");
+        let env = std::env::var("SOTC_NEO").ok();
+        let on = match env.as_deref() {
+            Some("1") => true,
+            Some("0") => false,
+            _ => crate::title_patches::wants_pro_path(),
+        };
         if on {
-            crate::info!("PS4 Pro mode: the title is told it runs on a PS4 Pro (SOTC_NEO=1)");
+            crate::info!("PS4 Pro mode: the title is told it runs on a PS4 Pro ({})", if env.is_some() { "SOTC_NEO" } else { "render size above 1920x1080" });
         }
         on
     })

@@ -34,6 +34,7 @@ mod padhid;
 mod patch;
 mod pcmenu;
 mod photo;
+mod prompts;
 mod sse4a;
 mod thread;
 mod title_patches;
@@ -1196,6 +1197,7 @@ fn main() {
     }
     hle::kernel::fs::mount("/app0", app_layers.clone(), false);
     pcmenu::init();
+    prompts::init();
     hle::kernel::fs::mount("/hostapp", app_layers, false);
     hle::kernel::fs::mount("/temp0", vec![rt.join("temp0")], true);
     hle::kernel::fs::mount("/temp", vec![rt.join("temp0")], true);

@@ -379,6 +379,18 @@ fn build() -> Menu {
         &vals(ON_OFF),
         Effect::Now,
     ));
+    // (A settings.txt row on this page: the store switches for it.)
+    let input_kv = std::mem::replace(&mut b.current, settings_kv);
+    b.store = Store::Settings;
+    kbm.push(b.choice(
+        "button_prompts",
+        "Button Prompts",
+        Some("The buttons the game shows: keys and mouse buttons while you play with them and the pad's while you use a pad (Auto), or always one of them."),
+        &vals(&[("auto", "Auto"), ("controller", "Controller"), ("keyboard", "Keyboard and Mouse")]),
+        Effect::Now,
+    ));
+    let settings_kv = std::mem::replace(&mut b.current, input_kv);
+    b.store = Store::Input;
     b.text("PC_T_BIND".into(), "Left or right, then press the new key or mouse button for it. Escape cancels.");
     b.text("PC_V_CAPTURE".into(), "Press a key...");
     for ci in 0..sotc_config::bindings::CONTROLS.len() {
@@ -619,6 +631,15 @@ fn live(m: &Menu, id: &str, setting: &str) {
             let _ = crate::tune::set("new_shaders", if setting == "skip" { "1" } else { "0" });
         }
         "save_backups" => crate::hle::libs::savedata::set_auto_backups(setting == "on"),
+        "button_prompts" => {
+            use sotc_config::settings::ButtonPrompts;
+            crate::config::set_button_prompts(match setting {
+                "controller" => ButtonPrompts::Controller,
+                "keyboard" => ButtonPrompts::Keyboard,
+                _ => ButtonPrompts::Auto,
+            });
+            crate::prompts::update();
+        }
         "low_latency" => crate::latency::set_mode(match setting {
             "on" => sotc_config::settings::LowLatency::On,
             "boost" => sotc_config::settings::LowLatency::Boost,

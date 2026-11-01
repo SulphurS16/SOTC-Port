@@ -67,6 +67,31 @@ static LIVE_VSYNC: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::ne
 static LIVE_SCALING: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 static LIVE_FILTER: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
+static LIVE_PROMPTS: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// The button prompts in force (the PC menu's change, else settings.txt's).
+pub fn button_prompts() -> sotc_config::settings::ButtonPrompts {
+    use sotc_config::settings::ButtonPrompts;
+    match LIVE_PROMPTS.load(Ordering::Relaxed) {
+        1 => ButtonPrompts::Auto,
+        2 => ButtonPrompts::Controller,
+        3 => ButtonPrompts::Keyboard,
+        _ => settings().button_prompts,
+    }
+}
+
+pub fn set_button_prompts(p: sotc_config::settings::ButtonPrompts) {
+    use sotc_config::settings::ButtonPrompts;
+    LIVE_PROMPTS.store(
+        match p {
+            ButtonPrompts::Auto => 1,
+            ButtonPrompts::Controller => 2,
+            ButtonPrompts::Keyboard => 3,
+        },
+        Ordering::Relaxed,
+    );
+}
+
 /// V-sync in force (the PC menu's change, else settings.txt's).
 pub fn vsync() -> VSync {
     match LIVE_VSYNC.load(Ordering::Relaxed) {

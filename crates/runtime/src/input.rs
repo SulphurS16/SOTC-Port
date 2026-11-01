@@ -641,6 +641,10 @@ pub fn pad_state() -> PadState {
     let mut st = PadState::default();
     xinput(&mut st);
     hid(&mut st);
+    // (The device in use, for the button prompts: the pad's buttons or a
+    // stick off centre, or keyboard and mouse input since the last read.)
+    let pad = st.buttons != 0 || st.l2 > 30 || st.r2 > 30 || [st.lx, st.ly, st.rx, st.ry].iter().any(|&v| (v as i32 - 128).abs() > 48);
+    crate::prompts::set_device(crate::gpu::vk::window::take_kbm_activity(), pad);
     keyboard_mouse(&mut st);
     scripted(&mut st, crate::gpu::FRAMES.load(std::sync::atomic::Ordering::Relaxed));
     if st.l2 > 30 {
