@@ -14,6 +14,7 @@
 
 pub mod hooks;
 pub mod oodle;
+pub mod pointer;
 pub mod scene;
 
 use crate::hle::kernel::vpak;

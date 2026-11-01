@@ -125,6 +125,31 @@ pub fn served_len(guest: &str, host: &Path) -> Option<u64> {
     get(guest, host).map(|v| v.len())
 }
 
+/// Development (SOTC_DUMP_RESOURCES=<substring>): the archive's entries whose
+/// path holds the substring, decoded as the title does (its resource footer,
+/// its Oodle), into `<run>/resources/` -- game-derived data, in the run folder
+/// under `local` only.
+fn dump(host: &Path, toc: &bpdata::psarc::Toc, read: &mut dyn FnMut(u64, usize) -> std::io::Result<Vec<u8>>) {
+    let Ok(sub) = std::env::var("SOTC_DUMP_RESOURCES") else { return };
+    let Some(dir) = crate::run_dir().map(|d| d.join("resources")) else { return };
+    let Ok(manifest) = toc.read_entry(0, read) else { return };
+    let names: Vec<String> = String::from_utf8_lossy(&manifest).split(['\n', '\0']).map(str::to_string).collect();
+    let mut n = 0;
+    for name in names.iter().filter(|x| !x.is_empty() && x.contains(sub.as_str())) {
+        let Some(i) = toc.find(&bpdata::md5::md5(name.as_bytes())) else { continue };
+        let Ok(raw) = toc.read_entry(i, read) else { continue };
+        let data = match bpdata::resource::contents(&raw, &|p, k, st| crate::pcmenu::oodle::decompress(p, k, st)) {
+            Ok((d, _)) => d,
+            Err(_) => raw,
+        };
+        let _ = std::fs::create_dir_all(&dir);
+        if std::fs::write(dir.join(name.replace(['/', '\\'], "_")), &data).is_ok() {
+            n += 1;
+        }
+    }
+    crate::info!("resources: {n} entries of {} dumped to {} ('{sub}')", host.display(), dir.display());
+}
+
 fn build(host: &Path) -> Result<Option<(VPak, Vec<String>)>, String> {
     let base = File::open(host).map_err(|e| e.to_string())?;
     let base_len = base.metadata().map_err(|e| e.to_string())?.len();
@@ -142,6 +167,7 @@ fn build(host: &Path) -> Result<Option<(VPak, Vec<String>)>, String> {
     let header = read(0, bpdata::psarc::HEADER).map_err(|e| e.to_string())?;
     let table_len = bpdata::psarc::Toc::table_len(&header)?;
     let toc = bpdata::psarc::Toc::parse(&read(0, table_len as usize).map_err(|e| e.to_string())?)?;
+    dump(host, &toc, &mut |off, n| read(off, n));
     let overrides = OVERRIDES.lock();
     let mut replace = Vec::new();
     let mut names = Vec::new();

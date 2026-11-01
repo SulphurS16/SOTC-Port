@@ -70,6 +70,62 @@ static DISPLAY: Mutex<Display> = Mutex::new(Display { mode: DisplayMode::Windowe
 /// Posted to the window: switch the display mode (WPARAM 0 toggle, 1
 /// windowed, 2 borderless, 3 fullscreen).
 const WM_APP_DISPLAY: u32 = WM_APP + 10;
+/// Posted to the window: pointer mode on (WPARAM 1) or off.
+const WM_APP_POINTER: u32 = WM_APP + 11;
+
+/// Menus with the mouse pointer (`pcmenu::pointer`): the cursor shown and free,
+/// clicks counted for the menu instead of capturing the mouse.
+static POINTER_MODE: AtomicBool = AtomicBool::new(false);
+/// The mouse was captured when a menu took it: captured again after.
+static RECAPTURE: AtomicBool = AtomicBool::new(false);
+static POINTER_LEFT: AtomicU32 = AtomicU32::new(0);
+static POINTER_RIGHT: AtomicU32 = AtomicU32::new(0);
+
+/// A canvas point standing in for the cursor (control `pointer`, tests).
+static TEST_POINTER: parking_lot::Mutex<Option<(f32, f32)>> = parking_lot::Mutex::new(None);
+
+/// Control `pointer <x> <y> [click|rclick]` / `pointer -`: the cursor at that
+/// canvas point (1920 x 1080), clicked if asked, as a mouse would.
+pub fn test_pointer(p: Option<(f32, f32)>, left: bool, right: bool) {
+    *TEST_POINTER.lock() = p;
+    if left {
+        POINTER_LEFT.fetch_add(1, Ordering::Relaxed);
+    }
+    if right {
+        POINTER_RIGHT.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// Pointer mode on or off (the pad read, at each menu change).
+pub fn set_pointer_mode(on: bool) {
+    if POINTER_MODE.swap(on, Ordering::SeqCst) != on {
+        crate::info!("input: menu pointer {}", if on { "on" } else { "off" });
+        if let Some(w) = WINDOW.get() {
+            unsafe { PostMessageW(w.hwnd as HWND, WM_APP_POINTER, on as usize, 0) };
+        }
+    }
+}
+
+/// The cursor on the 1920 x 1080 UI canvas (None outside the picture or the
+/// window), and whether the left and right buttons were clicked since the
+/// last call.
+pub fn pointer_state() -> (Option<(f32, f32)>, bool, bool) {
+    let left = POINTER_LEFT.swap(0, Ordering::Relaxed) > 0;
+    let right = POINTER_RIGHT.swap(0, Ordering::Relaxed) > 0;
+    if let Some(p) = *TEST_POINTER.lock() {
+        return (Some(p), left, right);
+    }
+    let Some(w) = WINDOW.get() else { return (None, left, right) };
+    let mut p = POINT { x: 0, y: 0 };
+    let ok = unsafe { GetCursorPos(&mut p) != 0 && ScreenToClient(w.hwnd as HWND, &mut p) != 0 };
+    let ((x0, y0, x1, y1), _) = *super::present::LAST_DST.lock();
+    if !ok || x1 <= x0 || y1 <= y0 || p.x < x0 || p.y < y0 || p.x >= x1 || p.y >= y1 {
+        return (None, left, right);
+    }
+    let cx = (p.x - x0) as f32 * 1920.0 / (x1 - x0) as f32;
+    let cy = (p.y - y0) as f32 * 1080.0 / (y1 - y0) as f32;
+    (Some((cx, cy)), left, right)
+}
 
 /// Switches the display mode from another thread (control `display`):
 /// None toggles as Alt+Enter does.
@@ -605,6 +661,31 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             raw_input(lp);
             DefWindowProcW(hwnd, msg, wp, lp)
         },
+        WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN if POINTER_MODE.load(Ordering::Relaxed) => {
+            // (Menus with the pointer: a click is the menu's.)
+            match msg {
+                WM_LBUTTONDOWN => POINTER_LEFT.fetch_add(1, Ordering::Relaxed),
+                WM_RBUTTONDOWN => POINTER_RIGHT.fetch_add(1, Ordering::Relaxed),
+                _ => 0,
+            };
+            0
+        }
+        WM_MOUSEWHEEL if POINTER_MODE.load(Ordering::Relaxed) => {
+            let delta = ((wp >> 16) & 0xFFFF) as u16 as i16;
+            WHEEL.fetch_add(delta as i32 / 120, Ordering::Relaxed);
+            0
+        }
+        WM_APP_POINTER => {
+            if wp != 0 {
+                if CAPTURED.load(Ordering::Relaxed) {
+                    RECAPTURE.store(true, Ordering::Relaxed);
+                    unsafe { release() };
+                }
+            } else if RECAPTURE.swap(false, Ordering::Relaxed) && unsafe { GetForegroundWindow() } == hwnd {
+                unsafe { capture(hwnd) };
+            }
+            0
+        }
         WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN => {
             // The first click captures the mouse; it is not a game input.
             if !CAPTURED.load(Ordering::Relaxed) && crate::input::mouse_capture_enabled() {

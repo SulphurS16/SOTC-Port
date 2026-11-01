@@ -508,6 +508,25 @@ fn poll_control(path: &Path, offset: &mut u64) {
                     }
                 }
             }
+            "pointer" => {
+                // `pointer <x> <y> [click|rclick]` / `pointer -`: the menu
+                // pointer at that point of the 1920 x 1080 UI canvas.
+                let a = parts.next().unwrap_or("-");
+                if a == "-" {
+                    gpu::vk::window::test_pointer(None, false, false);
+                    Ok(())
+                } else {
+                    match (a.parse::<f32>(), parts.next().unwrap_or("").parse::<f32>()) {
+                        (Ok(x), Ok(y)) => {
+                            let c = parts.next().unwrap_or("");
+                            gpu::vk::window::test_pointer(Some((x, y)), c == "click", c == "rclick");
+                            info!("{}", pcmenu::pointer::describe(x, y));
+                            Ok(())
+                        }
+                        _ => Err("pointer <x> <y> [click|rclick] or -".to_string()),
+                    }
+                }
+            }
             "breakwhen" => {
                 // `breakwhen <expr> <mask> <v|lo-hi>,..` / `breakwhen -`: hits are
                 // logged only when the expression's masked value matches.

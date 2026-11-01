@@ -48,6 +48,9 @@ const VALUE: (u64, &[u8]) = (0x4cc3d0, &[0x55, 0x48, 0x89, 0xE5, 0x41, 0x57]);
 /// itself, but for options 0x150-0x250 only past its own cases: the port's rows
 /// are answered at its entry (eax = 1, handled), on the UI's thread.
 const SET_VALUE: (u64, &[u8]) = (0x4ccbd0, &[0x55, 0x48, 0x89, 0xE5, 0x41, 0x57]);
+/// A menu grid's per-frame draw (rdi = the grid): the pointer's grids
+/// (`pointer.rs`).
+const GRID_DRAW: (u64, &[u8]) = (0x3225e0, &[0x55, 0x48, 0x89, 0xE5, 0x41, 0x57]);
 const LOCALISATION: u64 = 0x32f4fe0;
 const LOOKUP_TEXT: u64 = 0xa2eee0;
 
@@ -262,6 +265,20 @@ fn set_code(at: u64) -> Result<Vec<u8>, String> {
     a.assemble(at).map_err(ef)
 }
 
+/// The grid draw's detour: records the grid, every argument register kept.
+fn grid_code(at: u64) -> Result<Vec<u8>, String> {
+    use iced_x86::code_asm::*;
+    let mut a = Asm::new(64).map_err(ef)?;
+    for r in [rdi, rsi, rdx, rcx, r8, r9, r10, r11] {
+        a.push(r).map_err(ef)?;
+    }
+    call_aligned(&mut a, super::pointer::grid_drawn as usize as u64)?;
+    for r in [r11, r10, r9, r8, rcx, rdx, rsi, rdi] {
+        a.pop(r).map_err(ef)?;
+    }
+    a.assemble(at).map_err(ef)
+}
+
 /// Installs the detours (title_patches::apply, the main module at load).
 pub fn install(p: &mut Patcher) -> Result<(), String> {
     let base = p.base;
@@ -272,5 +289,6 @@ pub fn install(p: &mut Patcher) -> Result<(), String> {
     p.detour(TEXT.0, TEXT.1, |t| text_code(t, base))?;
     p.detour(VALUE.0, VALUE.1, value_code)?;
     p.detour(SET_VALUE.0, SET_VALUE.1, set_code)?;
+    p.detour(GRID_DRAW.0, GRID_DRAW.1, grid_code)?;
     Ok(())
 }

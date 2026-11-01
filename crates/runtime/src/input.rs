@@ -508,6 +508,19 @@ fn keyboard_mouse(st: &mut PadState) {
             crate::info!("input: {} (keyboard/mouse menu mapping {})", if in_menu { "menu" } else { "play" }, if in_menu { "on" } else { "off" });
         }
     }
+    // The pointer in menus (`pcmenu::pointer`): the cursor shown and free
+    // while a menu is open, the row under it selected, a click confirming.
+    let pointer = s.menu_mouse && in_menu && crate::pcmenu::enabled();
+    window::set_pointer_mode(pointer);
+    if pointer {
+        let (point, left, right) = window::pointer_state();
+        st.buttons |= crate::pcmenu::pointer::buttons(point, left);
+        if right {
+            st.buttons |= BTN_CIRCLE;
+        }
+    } else {
+        crate::pcmenu::pointer::clear();
+    }
     let mut m = MOUSE.lock();
     let (rs, wheel_up, wheel_down) = mouse_sample(&s, &mut m, in_menu);
     let buttons = window::MOUSE_BUTTONS.load(std::sync::atomic::Ordering::Relaxed);
