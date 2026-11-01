@@ -595,14 +595,18 @@ pub fn apply(i: u32, v: u32) {
     crate::info!("PC menu: {} = {setting}", r.id);
     crate::config::persist(&r.id, setting);
     let on = setting == "on";
-    let con = match r.id.as_str() {
-        "motion_blur" => Some(format!("r_motionBlurEnable {}", on as u32)),
-        "film_grain" => Some(format!("filmGrain_enable {}", on as u32)),
-        "depth_of_field" => Some(format!("r_dofEnable {}", on as u32)),
-        "bloom" => Some(format!("r_bloomEnable {}", on as u32)),
-        _ => None,
+    // (Depth of field: `r_dofEnable` leaves the title's ApplyDOF pass as it is,
+    // run 20261101-165346; its override with zero amounts takes the blur
+    // out. Motion blur and bloom: their passes go, the same run.)
+    let con: Vec<String> = match r.id.as_str() {
+        "motion_blur" => vec![format!("r_motionBlurEnable {}", on as u32)],
+        "film_grain" => vec![format!("filmGrain_enable {}", on as u32)],
+        "depth_of_field" if on => vec!["r_dofEnable 1".into(), "r_dofOverrideEnable 0".into()],
+        "depth_of_field" => vec!["r_dofEnable 0".into(), "r_dofNearAmount 0".into(), "r_dofFarAmount 0".into(), "r_dofOverrideEnable 1".into()],
+        "bloom" => vec![format!("r_bloomEnable {}", on as u32)],
+        _ => Vec::new(),
     };
-    if let Some(c) = con {
+    for c in con {
         match crate::devcon::run_now(&c) {
             Ok(r) => crate::info!("PC menu: '{c}' returned {r}"),
             Err(e) => crate::warn!("PC menu: '{c}': {e}"),
@@ -704,6 +708,9 @@ pub fn title_args() -> Vec<String> {
         if !on {
             a.push(format!("+{var}=0"));
         }
+    }
+    if !s.depth_of_field {
+        a.extend(["+r_dofNearAmount=0", "+r_dofFarAmount=0", "+r_dofOverrideEnable=1"].map(String::from));
     }
     a
 }

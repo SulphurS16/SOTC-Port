@@ -235,17 +235,12 @@ fn patch_render_size_neo(p: &mut Patcher, w: u32, h: u32) {
         crate::warn!("render size: the title's PS4 Pro display setup is not as expected: its own sizes kept");
         return;
     }
-    // (The display target: at least the render size, the Pro's 3840x2160 kept
-    // when larger.)
-    for &(off, _, imm, width) in &NEO_SIZE_IMMS {
+    // (The display target: the render size too. The Pro's 3840x2160 serves its
+    // 4K output path, which the port does not take; behind a 2560x1080
+    // render it left a 16:9 target under 21:9 views, run 20261101-153814.)
+    for &(off, _, _, width) in &NEO_SIZE_IMMS {
         let i = off as usize + 2;
-        let v = match (off, width) {
-            (0x95d5b, _) => w,
-            (0x95d76, _) => h,
-            (_, true) => imm.max(w),
-            (_, false) => imm.max(h),
-        };
-        p.image[i..i + 4].copy_from_slice(&v.to_le_bytes());
+        p.image[i..i + 4].copy_from_slice(&(if width { w } else { h }).to_le_bytes());
     }
     p.image[bound..bound + 4].copy_from_slice(&w.to_le_bytes());
     p.image[bound + 4..bound + 8].copy_from_slice(&h.to_le_bytes());
