@@ -80,14 +80,19 @@ extern "sysv64" fn text_hash(option: u32, has: u32, value: u32) -> u32 {
     super::value_key(i, v).map_or(0, bpdata::ctxt::fnv1a)
 }
 
-/// A row's value (slot 1's rax: the minimum, 0, above it).
+/// A row's value (slot 1's rax: the minimum, 0, above it; a read-only row's
+/// minimum is its value, so the widget has nothing to step to).
 extern "sysv64" fn int_value(option: u32) -> u64 {
-    super::value(option - OPTION_BASE) as u64
+    let i = option - OPTION_BASE;
+    let v = super::value(i) as u64;
+    if super::read_only(i) { v | v << 32 } else { v }
 }
 
 /// A row's largest value and the handled flag (slot 1's rdx).
 extern "sysv64" fn int_range(option: u32) -> u64 {
-    super::count(option - OPTION_BASE).saturating_sub(1) as u64 | 1 << 32
+    let i = option - OPTION_BASE;
+    let max = if super::read_only(i) { super::value(i) } else { super::count(i).saturating_sub(1) };
+    max as u64 | 1 << 32
 }
 
 extern "sysv64" fn set_value(option: u32, value: u32) {

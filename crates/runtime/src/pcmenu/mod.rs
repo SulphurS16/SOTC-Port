@@ -349,10 +349,10 @@ fn build() -> Menu {
         &levels,
         Effect::Now,
     ));
-    pc.push(b.choice("motion_blur", "Motion Blur", None, &vals(ON_OFF), Effect::Now));
-    pc.push(b.choice("film_grain", "Film Grain", None, &vals(ON_OFF), Effect::Now));
-    pc.push(b.choice("depth_of_field", "Depth of Field", None, &vals(ON_OFF), Effect::Now));
-    pc.push(b.choice("bloom", "Bloom", None, &vals(ON_OFF), Effect::Now));
+    pc.push(b.choice("motion_blur", "Motion Blur", Some("Off: no motion blur, whatever the Display page's Motion Blur slider is set to."), &vals(ON_OFF), Effect::Now));
+    pc.push(b.choice("film_grain", "Film Grain", Some("Off: no film grain, even with a display filter's Film Grain on (Display > Filter)."), &vals(ON_OFF), Effect::Now));
+    pc.push(b.choice("depth_of_field", "Depth of Field", Some("The blur of what is out of focus, in cutscenes and some views. Off: everything sharp."), &vals(ON_OFF), Effect::Now));
+    pc.push(b.choice("bloom", "Bloom", Some("The glow around bright light."), &vals(ON_OFF), Effect::Now));
     pc.push(b.choice(
         "scaling",
         "Scaling",
@@ -536,6 +536,11 @@ pub fn value(i: u32) -> u32 {
         return crate::hle::libs::online::trophies_unlocked().contains(&(id as i32)) as u32;
     }
     m.values.lock().get(i as usize).copied().unwrap_or(0)
+}
+
+/// Rows showing a state the menu cannot change (a trophy's).
+pub fn read_only(i: u32) -> bool {
+    menu().and_then(|m| m.rows.get(i as usize)).is_some_and(|r| matches!(r.store, Store::Trophy(_)))
 }
 
 pub fn count(i: u32) -> u32 {
@@ -799,6 +804,7 @@ fn build_scene(orig: &[u8]) -> Result<Vec<u8>, String> {
                 .map(|&i| {
                     let r = &m.rows[i];
                     let (kind, hash) = match r.kind {
+                        Kind::Choice(_) if matches!(r.store, Store::Trophy(_)) => (scene::RowKind::Status, option_hash(&r.id)),
                         Kind::Choice(_) => (scene::RowKind::Choice, option_hash(&r.id)),
                         Kind::Page(pg) => (scene::RowKind::Button, event_hash(&m.pages[pg].name)),
                         Kind::Action => (scene::RowKind::Button, action_hash(&r.id)),

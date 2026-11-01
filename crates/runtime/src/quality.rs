@@ -30,16 +30,19 @@ fn shadow_scale(q: Quality) -> f32 {
 }
 
 /// The console variables for a detail and a shadows level: (name, value).
+/// Only the far cascade's split and the reach scale: the near cascades keep
+/// the PS4's splits (and so their texel density -- scaling them too spread
+/// the first cascade's map over 6.2 m instead of 2.6 at Ultra).
 pub fn convars(detail: Quality, shadows: Quality) -> Vec<(&'static str, String)> {
     let k = shadow_scale(shadows);
-    let f = |v: f32| format!("{:.2}", v * k);
+    let f = |v: f32| format!("{v:.2}");
     vec![
         ("r_forceViewportHeightForPixelSizeCalc", lod_height(detail).to_string()),
-        ("sunShadowMaxDistance", f(250.0)),
+        ("sunShadowMaxDistance", f(250.0 * k)),
         ("sunShadowCascadeDistance0", f(2.6)),
         ("sunShadowCascadeDistance1", f(8.0)),
         ("sunShadowCascadeDistance2", f(24.0)),
-        ("sunShadowCascadeDistance3", f(100.0)),
+        ("sunShadowCascadeDistance3", f(100.0 * k)),
     ]
 }
 
@@ -74,6 +77,8 @@ mod tests {
         let a = title_args(Quality::Ultra, Quality::Low);
         assert!(a.contains(&"+r_forceViewportHeightForPixelSizeCalc=2160".to_string()));
         assert!(a.contains(&"+sunShadowMaxDistance=150.00".to_string()));
+        assert!(a.contains(&"+sunShadowCascadeDistance0=2.60".to_string()));
+        assert!(a.contains(&"+sunShadowCascadeDistance3=60.00".to_string()));
         assert_eq!(commands(Quality::Ps4, Quality::Ps4)[1], "sunShadowMaxDistance 250.00");
     }
 }

@@ -25,6 +25,9 @@ const CLASS_ENABLED_CONDITION: u32 = 0x65559dd2;
 /// FitRelativeToParent behaviour sets at layout (property 623216eb's Value).
 const CLASS_ELEMENT: u32 = 0x8efd67a5;
 const ELEMENT_X: [u32; 1] = [0xb7b2364b];
+/// Its Width and Height (CRC-32 of the names, as X's).
+const ELEMENT_W: [u32; 1] = [0x4ddb6a2b];
+const ELEMENT_H: [u32; 1] = [0xf2e1e039];
 const CLASS_FIT_RELATIVE: u32 = 0x8fa13a0d;
 const FIT_X: [u32; 2] = [0x623216eb, 0xdcb67730];
 /// The scroll bar's X in the PC pages: the title's pages put its frame at 1500
@@ -36,6 +39,9 @@ const SCROLLBAR_X: f32 = 1545.0;
 pub enum RowKind {
     /// Left/right through values (the title's own row with ◀ value ▶).
     Choice,
+    /// A value shown without its arrows (a state the menu cannot change):
+    /// a Choice row whose arrow elements are made 0 x 0.
+    Status,
     /// A bar from min to max.
     Slider,
     /// Opens a page (the row's event).
@@ -80,6 +86,45 @@ fn label_key(o: &Object) -> Option<String> {
     k
 }
 
+/// An object's tree: each object's name and its components' classes
+/// (SOTC_PCMENU_TREE=1, to find the elements a row is made of).
+fn tree(o: &Object, depth: usize) -> String {
+    let classes: Vec<String> = o.comps.iter().map(|c| c.class().map_or("-".into(), |k| format!("{k:08x}"))).collect();
+    let mut s = format!("{}{} flags {:#x} [{}]\n", "  ".repeat(depth), o.name, o.flags, classes.join(" "));
+    if o.name.ends_with("Arrow") {
+        for c in &o.comps {
+            let mut props = Vec::new();
+            c.visit(&mut |path, v| {
+                let p: Vec<String> = path.iter().map(|k| format!("{k:08x}")).collect();
+                let hex: String = v.iter().take(16).map(|b| format!("{b:02x}")).collect();
+                props.push(format!("{}={hex}", p.join(">")));
+            });
+            s.push_str(&format!("{}  {:08x}: {}\n", "  ".repeat(depth), c.class().unwrap_or(0), props.join(" ")));
+        }
+    }
+    for c in &o.children {
+        s.push_str(&tree(c, depth + 1));
+    }
+    s
+}
+
+/// A Choice row's LeftArrow and RightArrow made 0 x 0 (their Element's Width
+/// and Height, 40 each in the title's row): the value stands alone; the
+/// elements stay, so nothing referring to them breaks.
+fn hide_arrows(o: &mut Object) -> Result<(), String> {
+    let zero = 0f32.to_le_bytes().to_vec();
+    let mut sized = 0;
+    for arrow in o.children.iter_mut().filter(|c| c.name == "LeftArrow" || c.name == "RightArrow") {
+        for c in arrow.comps.iter_mut().filter(|c| c.class() == Some(CLASS_ELEMENT)) {
+            sized += c.edit(&mut |path, v| ((path == ELEMENT_W || path == ELEMENT_H) && v.len() == 4).then(|| zero.clone()));
+        }
+    }
+    if sized != 4 {
+        return Err(format!("arrows' sizes set {sized} times"));
+    }
+    Ok(())
+}
+
 fn template<'a>(s: &'a Scene, path: &str) -> Result<&'a Object, String> {
     s.find(path).ok_or_else(|| format!("{path} not in the scene"))
 }
@@ -121,6 +166,11 @@ pub fn build(s: &mut Scene, entry: &EntrySpec, pages: &[PageSpec]) -> Result<(),
     let button_t = template(s, "DisplaySettings/GameMenuScreen/MenuItems/DisplayFilter")?.clone();
     let page_t = template(s, "GameSettings")?.clone();
     let entry_t = template(s, "Options/OptionsScreen/MenuItems/DisplaySettings")?.clone();
+    if std::env::var("SOTC_PCMENU_TREE").is_ok_and(|v| v == "1") {
+        for t in [&choice_t, &button_t] {
+            crate::info!("PC menu: template tree\n{}", tree(t, 0));
+        }
+    }
     // (The page's title text: a key in its screen's own components.)
     let page_title = "UI_TITLE_GAME_SETTINGS";
 
@@ -154,11 +204,15 @@ pub fn build(s: &mut Scene, entry: &EntrySpec, pages: &[PageSpec]) -> Result<(),
         let mut rows = Vec::new();
         for (i, r) in p.rows.iter().enumerate() {
             let t = match r.kind {
-                RowKind::Choice => &choice_t,
+                RowKind::Choice | RowKind::Status => &choice_t,
                 RowKind::Slider => &slider_t,
                 RowKind::Button => &button_t,
             };
-            rows.push(row(t, r, &format!("pcmenu/{}/{i}", p.name))?);
+            let mut o = row(t, r, &format!("pcmenu/{}/{i}", p.name))?;
+            if let RowKind::Status = r.kind {
+                hide_arrows(&mut o).map_err(|e| format!("{}: {e}", r.name))?;
+            }
+            rows.push(o);
         }
         pg.find_path("GameMenuScreen/MenuItems").ok_or("page without rows")?.children = rows;
         let bar = pg.find_path("GameMenuScreen/OptionsScrollbarFrame").ok_or("page without a scroll bar")?;
