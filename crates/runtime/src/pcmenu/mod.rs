@@ -45,13 +45,26 @@ pub enum Kind {
     Page(usize),
 }
 
+/// Where a row's value lives.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Store {
+    Settings,
+    /// input.txt (the mouse's settings).
+    Input,
+    /// A control's binding (index into `bindings::CONTROLS`): value 0 shows its
+    /// key, value 1 waits for a new one (`capture_input`).
+    Binding(usize),
+}
+
 pub struct Row {
-    /// The settings.txt key (rows that open a page: the page's name).
+    /// The settings.txt or input.txt key (rows that open a page: the page's
+    /// name; binding rows: the control's name).
     pub id: String,
     pub label: String,
     pub tooltip: Option<String>,
     pub kind: Kind,
     pub effect: Effect,
+    pub store: Store,
 }
 
 pub struct Page {
@@ -67,6 +80,8 @@ pub struct Menu {
     /// The menu's strings (key, English text).
     pub strings: Vec<(String, String)>,
     values: Mutex<Vec<u32>>,
+    /// Each input's text key, by its input.txt name.
+    input_keys: std::collections::HashMap<String, String>,
 }
 
 static MENU: OnceLock<Menu> = OnceLock::new();
@@ -82,6 +97,7 @@ struct Builder {
     rows: Vec<Row>,
     strings: Vec<(String, String)>,
     current: sotc_config::kv::KvFile,
+    store: Store,
 }
 
 impl Builder {
@@ -115,7 +131,25 @@ impl Builder {
                 (v.clone(), key)
             })
             .collect();
-        self.rows.push(Row { id: id.into(), label, tooltip, kind: Kind::Choice(vals), effect });
+        self.rows.push(Row { id: id.into(), label, tooltip, kind: Kind::Choice(vals), effect, store: self.store });
+        self.rows.len() - 1
+    }
+
+    /// A row opening a page.
+    fn page_row(&mut self, page: usize, name: &str, label: &str, tooltip: &str) -> usize {
+        let label = self.text(format!("PC_O_{}", name.to_ascii_uppercase()), label);
+        let tooltip = Some(self.text(format!("PC_T_{}", name.to_ascii_uppercase()), tooltip));
+        self.rows.push(Row { id: name.into(), label, tooltip, kind: Kind::Page(page), effect: Effect::Now, store: Store::Settings });
+        self.rows.len() - 1
+    }
+
+    /// A control's binding row.
+    fn binding(&mut self, ci: usize) -> usize {
+        let c = &sotc_config::bindings::CONTROLS[ci];
+        let label = self.text(format!("PC_O_BIND_{}", c.name.to_ascii_uppercase()), c.label);
+        let tooltip = Some("PC_T_BIND".to_string());
+        let vals = vec![(String::new(), String::new()), ("capture".to_string(), "PC_V_CAPTURE".to_string())];
+        self.rows.push(Row { id: c.name.into(), label, tooltip, kind: Kind::Choice(vals), effect: Effect::Now, store: Store::Binding(ci) });
         self.rows.len() - 1
     }
 }
@@ -170,7 +204,7 @@ fn build() -> Menu {
     let s = crate::config::settings();
     let mut current = sotc_config::kv::KvFile::parse("");
     s.store(&mut current);
-    let mut b = Builder { rows: Vec::new(), strings: Vec::new(), current };
+    let mut b = Builder { rows: Vec::new(), strings: Vec::new(), current, store: Store::Settings };
     b.text(ENTRY_LABEL.into(), "PC");
     let (sizes, rates) = display_modes();
     let cur = |b: &Builder, k: &str| b.current.get(k).map(str::to_string);
@@ -274,20 +308,64 @@ fn build() -> Menu {
         &vals(&[("auto", "Auto"), ("0", "Off"), ("1", "1"), ("2", "2"), ("3", "3"), ("4", "4")]),
         Effect::Restart,
     ));
+    pc.push(b.page_row(1, "kbm", "Keyboard and Mouse", "The mouse's settings and the keys and buttons of each control."));
+
+    // The keyboard and mouse page: input.txt.
+    let mut input = sotc_config::kv::KvFile::parse("");
+    crate::input::bindings().store(&mut input);
+    let settings_kv = std::mem::replace(&mut b.current, input);
+    b.store = Store::Input;
+    let mut kbm = Vec::new();
+    kbm.push(b.choice("mouse_look", "Mouse Look", Some("The mouse turns the camera: raw movement, no acceleration, smoothing or dead zone."), &vals(ON_OFF), Effect::Now));
+    let sens: Vec<(String, String)> =
+        ["0.25", "0.5", "0.75", "1", "1.25", "1.5", "1.75", "2", "2.5", "3", "4", "5"].iter().map(|v| (v.to_string(), v.to_string())).collect();
+    for (id, label) in [("mouse_sensitivity_x", "Horizontal Sensitivity"), ("mouse_sensitivity_y", "Vertical Sensitivity")] {
+        let v = with_current(sens.clone(), cur(&b, id).as_deref());
+        kbm.push(b.choice(id, label, Some("How far the camera turns for the mouse's movement."), &v, Effect::Now));
+    }
+    kbm.push(b.choice("mouse_invert_x", "Invert Horizontal", None, &vals(ON_OFF), Effect::Now));
+    kbm.push(b.choice("mouse_invert_y", "Invert Vertical", None, &vals(ON_OFF), Effect::Now));
+    kbm.push(b.choice(
+        "menu_mouse",
+        "Mouse in Menus",
+        Some("In menus the left button confirms, the right goes back and the wheel moves the selection."),
+        &vals(ON_OFF),
+        Effect::Now,
+    ));
+    b.text("PC_T_BIND".into(), "Left or right, then press the new key or mouse button for it. Escape cancels.");
+    b.text("PC_V_CAPTURE".into(), "Press a key...");
+    for ci in 0..sotc_config::bindings::CONTROLS.len() {
+        kbm.push(b.binding(ci));
+    }
+    let mouse_kv = std::mem::replace(&mut b.current, settings_kv);
+    // Every input's name as a string (the binding rows show them).
+    let mut input_keys = std::collections::HashMap::new();
+    let mut inputs: Vec<sotc_config::bindings::Input> = (1..=254u8).map(sotc_config::bindings::Input::Key).collect();
+    inputs.extend((0..5).map(sotc_config::bindings::Input::Mouse));
+    inputs.extend([sotc_config::bindings::Input::WheelUp, sotc_config::bindings::Input::WheelDown]);
+    for i in inputs {
+        let name = sotc_config::bindings::input_name(i);
+        let key = b.text(format!("PC_KEY_{}", name.to_ascii_uppercase()), &sotc_config::bindings::input_label(i));
+        input_keys.insert(name, key);
+    }
+    input_keys.insert(String::new(), b.text("PC_KEY_NONE".into(), "None"));
+
     let title = b.text("PC_TITLE".into(), "PC");
-    let pages = vec![Page { name: "PCSettings".into(), title, rows: pc }];
+    let kbm_title = b.text("PC_TITLE_KBM".into(), "Keyboard and Mouse");
+    let pages = vec![Page { name: "PCSettings".into(), title, rows: pc }, Page { name: "PCKeyboardMouse".into(), title: kbm_title, rows: kbm }];
     let values = b
         .rows
         .iter()
-        .map(|r| match &r.kind {
-            Kind::Choice(v) => {
-                let c = b.current.get(&r.id).unwrap_or("");
+        .map(|r| match (&r.kind, r.store) {
+            (Kind::Choice(v), Store::Settings | Store::Input) => {
+                let kv = if r.store == Store::Input { &mouse_kv } else { &b.current };
+                let c = kv.get(&r.id).unwrap_or("");
                 v.iter().position(|(x, _)| x.eq_ignore_ascii_case(c)).unwrap_or(0) as u32
             }
-            Kind::Page(_) => 0,
+            _ => 0,
         })
         .collect();
-    Menu { rows: b.rows, pages, strings: b.strings, values: Mutex::new(values) }
+    Menu { rows: b.rows, pages, strings: b.strings, values: Mutex::new(values), input_keys }
 }
 
 /// The option ids' hashes in rows (and the pages' events'): CRC-32 of a name in
@@ -319,12 +397,49 @@ pub fn count(i: u32) -> u32 {
     }
 }
 
-/// The key of a row's value's text.
+/// The key of a row's value's text (a binding row's value 0: its control's
+/// first input's).
 pub fn value_key(i: u32, v: u32) -> Option<&'static str> {
-    match &menu()?.rows.get(i as usize)?.kind {
+    let m = menu()?;
+    let r = m.rows.get(i as usize)?;
+    if let (Store::Binding(ci), 0) = (r.store, v) {
+        let c = sotc_config::bindings::CONTROLS[ci].control;
+        let b = crate::input::bindings();
+        let name = b.inputs(c).first().map(|i| sotc_config::bindings::input_name(*i)).unwrap_or_default();
+        return m.input_keys.get(&name).map(String::as_str);
+    }
+    match &r.kind {
         Kind::Choice(vals) => vals.get(v as usize).map(|(_, k)| k.as_str()),
         Kind::Page(_) => None,
     }
+}
+
+/// The binding row waiting for a new input (row index + 1; 0: none).
+static CAPTURE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// A key or mouse button pressed in the game window (window.rs): taken as the
+/// waiting binding row's new input (Escape cancels). True: the input is used up.
+pub fn capture_input(input: sotc_config::bindings::Input) -> bool {
+    use std::sync::atomic::Ordering;
+    let row = CAPTURE.load(Ordering::Relaxed);
+    if row == 0 || CAPTURE.compare_exchange(row, 0, Ordering::AcqRel, Ordering::Relaxed).is_err() {
+        return false;
+    }
+    let Some(m) = menu() else { return false };
+    let i = row - 1;
+    let Store::Binding(ci) = m.rows[i].store else { return false };
+    m.values.lock()[i] = 0;
+    if input == sotc_config::bindings::Input::Key(0x1B) {
+        crate::info!("PC menu: binding of {} kept", m.rows[i].id);
+        return true;
+    }
+    let c = sotc_config::bindings::CONTROLS[ci].control;
+    let mut b = (*crate::input::bindings()).clone();
+    b.unbind_elsewhere(input, c);
+    b.set_slot(c, 0, Some(input));
+    crate::info!("PC menu: {} bound to {}", m.rows[i].id, sotc_config::bindings::input_name(input));
+    crate::input::set_bindings(b);
+    true
 }
 
 /// A page event: the page's NUL-terminated name, or 0.
@@ -348,6 +463,29 @@ pub fn apply(i: u32, v: u32) {
     let old = std::mem::replace(&mut m.values.lock()[i as usize], v);
     if old == v {
         return;
+    }
+    match r.store {
+        Store::Binding(_) => {
+            use std::sync::atomic::Ordering;
+            if v == 1 {
+                CAPTURE.store(i as usize + 1, Ordering::Relaxed);
+                crate::info!("PC menu: {}: waiting for a key", r.id);
+            } else {
+                let _ = CAPTURE.compare_exchange(i as usize + 1, 0, Ordering::AcqRel, Ordering::Relaxed);
+            }
+            return;
+        }
+        Store::Input => {
+            let (b, errs) = sotc_config::bindings::Bindings::parse(&format!("{} = {setting}", r.id), Some(&crate::input::bindings()));
+            if !errs.is_empty() {
+                crate::warn!("PC menu: {}: {errs:?}", r.id);
+                return;
+            }
+            crate::info!("PC menu: {} = {setting} (input.txt)", r.id);
+            crate::input::set_bindings(b);
+            return;
+        }
+        Store::Settings => {}
     }
     crate::info!("PC menu: {} = {setting}", r.id);
     crate::config::persist(&r.id, setting);

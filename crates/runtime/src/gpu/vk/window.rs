@@ -174,6 +174,12 @@ fn set_key(wp: WPARAM, lp: LPARAM, down: bool) {
 /// by their left/right codes) or a mouse button (bit, as `MOUSE_BUTTONS`)
 /// held for `ms` as if pressed in the window.
 pub fn inject_input(vk: Option<u8>, button: Option<u8>, ms: u64) {
+    // (As a press in the window: a binding row of the PC menu waiting for an
+    // input takes it.)
+    let input = vk.map(sotc_config::bindings::Input::Key).or(button.map(sotc_config::bindings::Input::Mouse));
+    if input.is_some_and(crate::pcmenu::capture_input) {
+        return;
+    }
     let set = move |down: bool| {
         if let Some(vk) = vk {
             set_vk(vk as usize, down);
@@ -274,7 +280,8 @@ unsafe fn raw_input(lp: LPARAM) {
     let data = unsafe { m.Anonymous.Anonymous.usButtonData } as i16;
     for b in 0..5 {
         let (down, up) = (1u32 << (2 * b), 2u32 << (2 * b));
-        if flags & down != 0 {
+        // (A binding row of the PC menu waiting for an input takes it.)
+        if flags & down != 0 && !crate::pcmenu::capture_input(sotc_config::bindings::Input::Mouse(b as u8)) {
             MOUSE_BUTTONS.fetch_or(1 << b, Ordering::Relaxed);
         }
         if flags & up != 0 {
@@ -282,7 +289,10 @@ unsafe fn raw_input(lp: LPARAM) {
         }
     }
     if flags & RI_MOUSE_WHEEL as u32 != 0 {
-        WHEEL.fetch_add(data as i32 / 120, Ordering::Relaxed);
+        let wheel = if data > 0 { sotc_config::bindings::Input::WheelUp } else { sotc_config::bindings::Input::WheelDown };
+        if data == 0 || !crate::pcmenu::capture_input(wheel) {
+            WHEEL.fetch_add(data as i32 / 120, Ordering::Relaxed);
+        }
     }
 }
 
@@ -615,6 +625,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 if !repeat {
                     unsafe { toggle_full(hwnd) };
                 }
+                return 0;
+            }
+            if !repeat && crate::pcmenu::capture_input(sotc_config::bindings::Input::Key(specific_vk(wp, lp) as u8)) {
                 return 0;
             }
             set_key(wp, lp, true);
