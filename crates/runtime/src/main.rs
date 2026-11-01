@@ -27,6 +27,7 @@ mod input;
 mod loader;
 mod mem;
 mod mouse;
+mod fov;
 mod hwprobe;
 mod latency;
 mod pacing;
@@ -539,6 +540,34 @@ fn poll_control(path: &Path, offset: &mut u64) {
                         }
                         _ => Err("pointer <x> <y> [click|rclick] or -".to_string()),
                     }
+                }
+            }
+            "postshot" => {
+                // `postshot <name>`: the presenter's post pass output (sharpening,
+                // pop-ups) to <run>/shot_<name>.png.
+                gpu::vk::post::request_capture(parts.next().unwrap_or("post"));
+                Ok(())
+            }
+            "sharpen" => {
+                // `sharpen <0-100>`: the sharpening (as the PC menu's row).
+                match parts.next().and_then(|v| v.parse::<u32>().ok()) {
+                    Some(p) => {
+                        gpu::vk::post::set_sharpening(p);
+                        info!("sharpening: {p}%");
+                        Ok(())
+                    }
+                    None => Err("sharpen <0-100>".to_string()),
+                }
+            }
+            "fov" => {
+                // `fov <percent>`: the field of view (as the PC menu's row).
+                match parts.next().and_then(|v| v.parse::<u32>().ok()) {
+                    Some(p) => {
+                        fov::set(p);
+                        info!("field of view: {p}%");
+                        Ok(())
+                    }
+                    None => Err("fov <percent>".to_string()),
                 }
             }
             "latency" => {
@@ -1169,6 +1198,7 @@ fn main() {
         );
     }
     latency::set_mode(crate::config::settings().low_latency);
+    gpu::vk::post::set_sharpening(crate::config::settings().sharpening);
 
     // Guest file system.
     let rt = paths.runtime();

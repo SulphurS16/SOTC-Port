@@ -281,6 +281,13 @@ fn build() -> Menu {
         &vals(&[("off", "Off"), ("on", "On"), ("boost", "On + Boost")]),
         Effect::Now,
     ));
+    pc.push(b.choice(
+        "audio_channels",
+        "Audio Channels",
+        Some("7.1 surround from the game's own 7.1 mix, or stereo. Auto: 7.1 when the sound device has surround channels."),
+        &vals(&[("auto", "Auto"), ("stereo", "Stereo"), ("7.1", "7.1 Surround")]),
+        Effect::Now,
+    ));
     let aa: Vec<(String, String)> = AntiAliasing::ALL
         .iter()
         .map(|a| {
@@ -302,7 +309,22 @@ fn build() -> Menu {
     ));
     let fov: Vec<(String, String)> = (FOV_MIN..=FOV_MAX).step_by(5).map(|f| (f.to_string(), format!("{f}%"))).collect();
     let fov = with_current(fov, cur(&b, "field_of_view").as_deref());
-    pc.push(b.choice("field_of_view", "Field of View", Some("The camera's field of view, in percent of the game's."), &fov, Effect::Restart));
+    pc.push(b.choice(
+        "field_of_view",
+        "Field of View",
+        Some("The camera's field of view, in percent of the game's own (which changes with the camera: riding, climbing, cutscenes)."),
+        &fov,
+        Effect::Now,
+    ));
+    let sharp: Vec<(String, String)> = std::iter::once(("0".to_string(), "Off".to_string())).chain((10..=100).step_by(10).map(|v| (v.to_string(), format!("{v}%")))).collect();
+    let sharp = with_current(sharp, cur(&b, "sharpening").as_deref());
+    pc.push(b.choice(
+        "sharpening",
+        "Sharpening",
+        Some("Sharpens the finished picture, most where it is soft (contrast-adaptive, as AMD's CAS)."),
+        &sharp,
+        Effect::Now,
+    ));
     pc.push(b.choice(
         "texture_filtering",
         "Texture Filtering",
@@ -631,6 +653,11 @@ fn live(m: &Menu, id: &str, setting: &str) {
             let _ = crate::tune::set("new_shaders", if setting == "skip" { "1" } else { "0" });
         }
         "save_backups" => crate::hle::libs::savedata::set_auto_backups(setting == "on"),
+        "audio_channels" => crate::audio::set_channels(match setting {
+            "stereo" => sotc_config::settings::AudioChannels::Stereo,
+            "7.1" => sotc_config::settings::AudioChannels::Surround,
+            _ => sotc_config::settings::AudioChannels::Auto,
+        }),
         "button_prompts" => {
             use sotc_config::settings::ButtonPrompts;
             crate::config::set_button_prompts(match setting {
@@ -645,6 +672,8 @@ fn live(m: &Menu, id: &str, setting: &str) {
             "boost" => sotc_config::settings::LowLatency::Boost,
             _ => sotc_config::settings::LowLatency::Off,
         }),
+        "field_of_view" => crate::fov::set(setting.parse().unwrap_or(100)),
+        "sharpening" => crate::gpu::vk::post::set_sharpening(setting.parse().unwrap_or(0)),
         "texture_filtering" => {
             let _ = crate::tune::set("aniso", if setting == "game" { "0" } else { setting.trim_end_matches('x') });
         }

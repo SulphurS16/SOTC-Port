@@ -95,13 +95,13 @@ sysv! {
         match ports.get_mut((h - 1) as usize) { Some(p @ Some(_)) => { *p = None; crate::audio::close_port((h - 1) as usize); 0 } _ => 0x8026_0004u32 as i32 }
     }
     fn sceAudioOutOutput(h: i32, ptr: *const u8) -> i32 {
-        let (frames, ch, float) = {
+        let (frames, ch, float, std_order) = {
             let ports = PORTS.lock();
             let Some(Some(p)) = ports.get((h - 1) as usize) else { return 0x8026_0004u32 as i32 };
-            (p.len as usize, port_channels(p.format) as usize, matches!(p.format & 0xFF, 3 | 4 | 5 | 7))
+            (p.len as usize, port_channels(p.format) as usize, matches!(p.format & 0xFF, 3 | 4 | 5 | 7), matches!(p.format & 0xFF, 6 | 7))
         };
         // Played and paced by the host device when there is one.
-        if !ptr.is_null() && crate::audio::output((h - 1) as usize, ptr, frames, ch, float) {
+        if !ptr.is_null() && crate::audio::output((h - 1) as usize, ptr, frames, ch, float, std_order) {
             return 0;
         }
         let wait = {

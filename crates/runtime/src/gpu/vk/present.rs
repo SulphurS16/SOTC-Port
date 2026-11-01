@@ -28,6 +28,8 @@ struct Slot {
     image: Option<(vk::Image, vk::DeviceMemory, u32, u32, vk::Format)>,
     /// Staging buffer of `Source::Pixels`.
     staging: Option<(vk::Buffer, vk::DeviceMemory, *mut u8, u64)>,
+    /// The post pass's output (`post`: sharpening, pop-ups).
+    post: Option<super::post::Slot>,
 }
 
 struct Presenter {
@@ -186,6 +188,7 @@ pub fn init(title: &str) -> Result<(), String> {
                 fence: c.device.create_fence(&vk::FenceCreateInfo::default().flags(vk::FenceCreateFlags::SIGNALED), None).map_err(|e| e.to_string())?,
                 image: None,
                 staging: None,
+                post: None,
             });
         }
         let mut p = Presenter {
@@ -346,7 +349,21 @@ pub fn present(src: Source) -> bool {
                 c.device.cmd_copy_buffer_to_image(cmd, sb, copy_img, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &[region]);
             }
         }
-        barrier(c, cmd, copy_img, vk::ImageLayout::TRANSFER_DST_OPTIMAL, vk::ImageLayout::TRANSFER_SRC_OPTIMAL);
+        // (Sharpening or a pop-up: the post pass, its output blitted.)
+        let mut blit_src = copy_img;
+        let post = super::post::active() && super::post::ensure_slot(&mut p.slots[k].post, copy_img, fmt, sw, sh).is_ok();
+        if post {
+            barrier(c, cmd, copy_img, vk::ImageLayout::TRANSFER_DST_OPTIMAL, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
+            let ps = p.slots[k].post.as_ref().unwrap();
+            if super::post::record(cmd, ps, sw, sh) {
+                blit_src = super::post::output(ps);
+            } else {
+                barrier(c, cmd, copy_img, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL, vk::ImageLayout::TRANSFER_SRC_OPTIMAL);
+            }
+        } else {
+            barrier(c, cmd, copy_img, vk::ImageLayout::TRANSFER_DST_OPTIMAL, vk::ImageLayout::TRANSFER_SRC_OPTIMAL);
+        }
+        let s = &p.slots[k];
         c.device.end_command_buffer(cmd).ok();
         let copied: &[vk::Semaphore] = if two { std::slice::from_ref(&s.copied) } else { &[] };
         if let Err(e) = c.submit(cmd, &[], copied, vk::Fence::null()) {
@@ -377,7 +394,7 @@ pub fn present(src: Source) -> bool {
             crate::config::Filter::Smooth => vk::Filter::LINEAR,
             crate::config::Filter::Sharp => vk::Filter::NEAREST,
         };
-        c.device.cmd_blit_image(cmd, copy_img, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, dst, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &[blit], filter);
+        c.device.cmd_blit_image(cmd, blit_src, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, dst, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &[blit], filter);
         barrier(c, cmd, dst, vk::ImageLayout::TRANSFER_DST_OPTIMAL, vk::ImageLayout::PRESENT_SRC_KHR);
         c.device.end_command_buffer(cmd).ok();
         let done = p.done[idx as usize];
@@ -460,6 +477,10 @@ unsafe fn prepare_slot(s: &mut Slot, w: u32, h: u32, fmt: vk::Format, src: &Sour
     let c = ctx();
     unsafe {
         if s.image.is_none_or(|i| (i.2, i.3, i.4) != (w, h, fmt)) {
+            // (The post pass's view of the old image goes with it.)
+            if let Some(ps) = s.post.take() {
+                super::post::destroy_slot(ps);
+            }
             if let Some((img, mem, ..)) = s.image.take() {
                 c.device.destroy_image(img, None);
                 c.free(mem);
@@ -472,7 +493,7 @@ unsafe fn prepare_slot(s: &mut Slot, w: u32, h: u32, fmt: vk::Format, src: &Sour
                 .array_layers(1)
                 .samples(vk::SampleCountFlags::TYPE_1)
                 .tiling(vk::ImageTiling::OPTIMAL)
-                .usage(vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::TRANSFER_SRC);
+                .usage(vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::SAMPLED);
             let img = c.device.create_image(&ici, None).map_err(|e| e.to_string())?;
             let mem = c.alloc(c.device.get_image_memory_requirements(img), vk::MemoryPropertyFlags::DEVICE_LOCAL)?;
             c.device.bind_image_memory(img, mem, 0).map_err(|e| e.to_string())?;

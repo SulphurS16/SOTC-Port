@@ -46,6 +46,10 @@ pub const TIER_NAMES: [&str; 4] = ["integrated or small", "entry", "mid-range", 
 pub fn choose(h: &Hardware) -> (Vec<(&'static str, String)>, String) {
     let t = tier(h);
     let mut v: Vec<(&'static str, String)> = vec![("display_mode", "borderless".into())];
+    // (The screen's own resolution from mid-range up -- above 1920x1080 the
+    // game's PS4 Pro path, with its higher detail; the PS4's 1920x1080 for an
+    // entry PC, 1280x720 on integrated graphics.)
+    v.push(("render_resolution", ["1280x720", "1920x1080", "display", "display"][t as usize].into()));
     v.push(("texture_filtering", ["game", "4x", "8x", "16x"][t as usize].into()));
     v.push(("frame_cap", if t >= 2 { "60" } else { "game" }.into()));
     // (Reflex and Anti-Lag 2 on the cards that have them; the port's own

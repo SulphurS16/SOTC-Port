@@ -24,7 +24,8 @@ pub const RATE: u32 = 48000;
 const MAX_QUEUED: usize = 2048;
 
 struct Port {
-    fifo: VecDeque<[f32; 2]>,
+    /// Frames in the output's layout (`Mixer::out_ch` channels used).
+    fifo: VecDeque<[f32; 8]>,
     /// Has had audio (underruns count only after that).
     started: bool,
     /// Ran dry in the last mix: its next frames fade in (`FADE`).
@@ -43,9 +44,43 @@ struct Mixer {
     started: bool,
     /// The output limiter's peak envelope (`mix`).
     limit_env: f32,
+    /// The output's channels: 2 (stereo, the ports downmixed) or 8 (7.1,
+    /// Windows' order FL FR FC LFE BL BR SL SR).
+    out_ch: usize,
+    /// 7.1: each channel's sum of squares and the frames since the last
+    /// levels line (`note_levels`).
+    levels: [f64; 8],
+    level_frames: u64,
 }
 
-static MIXER: Mutex<Mixer> = Mutex::new(Mixer { ports: Vec::new(), playing: false, started: false, limit_env: 0.0 });
+static MIXER: Mutex<Mixer> = Mutex::new(Mixer { ports: Vec::new(), playing: false, started: false, limit_env: 0.0, out_ch: 2, levels: [0.0; 8], level_frames: 0 });
+/// The device is opened again with the channels of the setting in force
+/// (the PC menu's Audio Channels).
+static REOPEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// The setting in force (0: settings.txt's; 1 auto, 2 stereo, 3 7.1).
+static LIVE_CHANNELS: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// Audio channels from now on (the PC menu): the device is opened again.
+pub fn set_channels(c: sotc_config::settings::AudioChannels) {
+    use sotc_config::settings::AudioChannels;
+    let v = match c {
+        AudioChannels::Auto => 1,
+        AudioChannels::Stereo => 2,
+        AudioChannels::Surround => 3,
+    };
+    LIVE_CHANNELS.store(v, std::sync::atomic::Ordering::Relaxed);
+    REOPEN.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn channels_setting() -> sotc_config::settings::AudioChannels {
+    use sotc_config::settings::AudioChannels;
+    match LIVE_CHANNELS.load(std::sync::atomic::Ordering::Relaxed) {
+        1 => AudioChannels::Auto,
+        2 => AudioChannels::Stereo,
+        3 => AudioChannels::Surround,
+        _ => crate::config::settings().audio_channels,
+    }
+}
 static CV: Condvar = Condvar::new();
 /// Frames written to each port's SOTC_AUDIO_DUMP file (for placing logged
 /// events in the dump).
@@ -123,17 +158,40 @@ fn downmix(s: &[f32], vol: &[f32; 8]) -> [f32; 2] {
     }
 }
 
+/// One frame of `ch` channels in 7.1's layout (Windows' order: FL FR FC LFE
+/// BL BR SL SR). The PS4's 8-channel formats order their surround pairs
+/// side then back (L R C LFE Ls Rs Lb Rb); its `_STD` formats (6, 7) are in
+/// Windows' order already. Mono and stereo ports go to the front pair.
+fn surround(s: &[f32], vol: &[f32; 8], std_order: bool) -> [f32; 8] {
+    let g = |i: usize| s[i] * vol[i];
+    match s.len() {
+        1 => [g(0), g(0), 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        2 => [g(0), g(1), 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        _ if std_order => [g(0), g(1), g(2), g(3), g(4), g(5), g(6), g(7)],
+        _ => [g(0), g(1), g(2), g(3), g(6), g(7), g(4), g(5)],
+    }
+}
+
+/// A 7.1 frame (Windows' order) to stereo, for dumps.
+fn surround_to_stereo(f: &[f32; 8]) -> [f32; 2] {
+    const C: f32 = 0.7071;
+    let (sl, sr) = (f[4] + f[6], f[5] + f[7]);
+    [0.8 * (f[0] + C * f[2] + C * sl), 0.8 * (f[1] + C * f[2] + C * sr)]
+}
+
 /// Queues one block of `frames` frames with `channels` channels (16-bit or
-/// float samples) for port `idx`. Returns false when no device plays the
-/// audio (the caller then paces in real time).
+/// float samples; `std_order`: the PS4's `_STD` 8-channel order) for port
+/// `idx`. Returns false when no device plays the audio (the caller then
+/// paces in real time).
 ///
 /// # Safety
 /// `data` must point to `frames * channels` samples.
-pub unsafe fn output(idx: usize, data: *const u8, frames: usize, channels: usize, float: bool) -> bool {
+pub unsafe fn output(idx: usize, data: *const u8, frames: usize, channels: usize, float: bool, std_order: bool) -> bool {
     let ch = channels.clamp(1, 8);
     let mut m = MIXER.lock();
     let Some(Some(port)) = m.ports.get(idx) else { return false };
     let vol = port.volume;
+    let wide = m.out_ch == 8;
     let mut block = Vec::with_capacity(frames);
     if !data.is_null() {
         let mut frame = [0f32; 8];
@@ -142,13 +200,20 @@ pub unsafe fn output(idx: usize, data: *const u8, frames: usize, channels: usize
                 let i = f * ch + c;
                 *v = if float { std::ptr::read_unaligned((data as *const f32).add(i)) } else { std::ptr::read_unaligned((data as *const i16).add(i)) as f32 / 32768.0 };
             }
-            block.push(downmix(&frame[..ch], &vol));
+            block.push(if wide {
+                surround(&frame[..ch], &vol, std_order)
+            } else {
+                let [l, r] = downmix(&frame[..ch], &vol);
+                [l, r, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+            });
         }
     }
     if let Some(Some(port)) = m.ports.get_mut(idx) {
         if let Some(f) = &mut port.dump {
+            // (Dumps stay stereo: `audiodump` and its tools.)
             let n = block.len().min(port.dump_left);
-            let bytes: Vec<u8> = block[..n].iter().flat_map(|s| s.iter().flat_map(|v| v.to_le_bytes())).collect();
+            let bytes: Vec<u8> =
+                block[..n].iter().flat_map(|s| if wide { surround_to_stereo(s) } else { [s[0], s[1]] }).flat_map(|v| v.to_le_bytes()).collect();
             let _ = f.write_all(&bytes);
             port.dump_left -= n;
             if let Some(d) = DUMPED.get(idx) {
@@ -179,13 +244,15 @@ pub unsafe fn output(idx: usize, data: *const u8, frames: usize, channels: usize
     m.playing
 }
 
-/// Mixes the ports into `out` (interleaved stereo frames).
+/// Mixes the ports into `out` (interleaved frames of `Mixer::out_ch`
+/// channels).
 fn mix(out: &mut [f32]) {
     out.fill(0.0);
     let mut m = MIXER.lock();
+    let ch = m.out_ch;
     let mut short = 0usize;
     for p in m.ports.iter_mut().flatten() {
-        let want = out.len() / 2;
+        let want = out.len() / ch;
         // (A port that has started and then runs dry: an underrun, heard as a gap.)
         if p.fifo.len() < want && p.started {
             short += want - p.fifo.len();
@@ -197,8 +264,8 @@ fn mix(out: &mut [f32]) {
         // instead of stepping to silence and back, which clicked.
         let n = p.fifo.len().min(want);
         let gap = n < want && p.started;
-        for (k, frame) in out.chunks_exact_mut(2).take(n).enumerate() {
-            let s = p.fifo.pop_front().unwrap_or([0.0; 2]);
+        for (k, frame) in out.chunks_exact_mut(ch).take(n).enumerate() {
+            let s = p.fifo.pop_front().unwrap_or([0.0; 8]);
             let mut g = 1.0;
             if p.dry && k < FADE {
                 g = (k + 1) as f32 / FADE as f32;
@@ -206,8 +273,9 @@ fn mix(out: &mut [f32]) {
             if gap && n - k <= FADE {
                 g *= (n - k) as f32 / (FADE + 1) as f32;
             }
-            frame[0] += s[0] * g;
-            frame[1] += s[1] * g;
+            for (o, v) in frame.iter_mut().zip(s.iter()) {
+                *o += v * g;
+            }
         }
         p.dry = gap;
     }
@@ -215,16 +283,33 @@ fn mix(out: &mut [f32]) {
     let gain = master_gain();
     // (The downmix of 8 channels each limited at full scale can exceed it:
     // gain reduction - a peak envelope that jumps to each new peak and
-    // decays in 100 ms - instead of clipping; the clamp only as a safety.)
+    // decays in 100 ms - instead of clipping; the clamp only as a safety.
+    // The same over every channel in 7.1.)
     let mut env = m.limit_env;
-    for frame in out.chunks_exact_mut(2) {
-        let (l, r) = (frame[0] * gain, frame[1] * gain);
-        env = l.abs().max(r.abs()).max(env * LIMIT_DECAY);
+    let mut levels = [0f64; 8];
+    for frame in out.chunks_exact_mut(ch) {
+        let peak = frame.iter().fold(0f32, |a, v| a.max((v * gain).abs()));
+        env = peak.max(env * LIMIT_DECAY);
         let g = if env > LIMIT { LIMIT / env } else { 1.0 };
-        frame[0] = (l * g).clamp(-1.0, 1.0);
-        frame[1] = (r * g).clamp(-1.0, 1.0);
+        for (c, v) in frame.iter_mut().enumerate() {
+            *v = (*v * gain * g).clamp(-1.0, 1.0);
+            levels[c] += (*v as f64) * (*v as f64);
+        }
     }
     m.limit_env = if env < 1e-20 { 0.0 } else { env };
+    if ch == 8 {
+        for (a, l) in m.levels.iter_mut().zip(levels) {
+            *a += l;
+        }
+        m.level_frames += (out.len() / ch) as u64;
+        if m.level_frames >= RATE as u64 * 10 {
+            let n = m.level_frames as f64;
+            let db: Vec<String> = m.levels.iter().map(|s| format!("{:.0}", 10.0 * (s / n).max(1e-12).log10())).collect();
+            crate::info!("audio: 7.1 levels over 10 s, dBFS FL FR FC LFE BL BR SL SR: {}", db.join(" "));
+            m.levels = [0.0; 8];
+            m.level_frames = 0;
+        }
+    }
     drop(m);
     CV.notify_all();
 }
@@ -285,9 +370,25 @@ fn device_thread() {
             }
             failures += 1;
         }
-        std::thread::sleep(std::time::Duration::from_secs(2));
+        // (A change of channels opens the device again at once.)
+        if !REOPEN.swap(false, std::sync::atomic::Ordering::Relaxed) {
+            std::thread::sleep(std::time::Duration::from_secs(2));
+        }
     }
 }
+
+/// 7.1 in Windows' layout: WAVEFORMATEXTENSIBLE, float, channel mask
+/// FL FR FC LFE BL BR SL SR.
+#[repr(C, packed(1))]
+struct WaveFormatExtensible {
+    format: windows::Win32::Media::Audio::WAVEFORMATEX,
+    valid_bits: u16,
+    channel_mask: u32,
+    sub_format: windows::core::GUID,
+}
+
+/// KSDATAFORMAT_SUBTYPE_IEEE_FLOAT.
+const SUBTYPE_FLOAT: windows::core::GUID = windows::core::GUID::from_u128(0x00000003_0000_0010_8000_00aa00389b71);
 
 unsafe fn run_device() -> windows::core::Result<()> {
     use windows::Win32::Foundation::HANDLE;
@@ -299,14 +400,39 @@ unsafe fn run_device() -> windows::core::Result<()> {
     let enumerator: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
     let device = enumerator.GetDefaultAudioEndpoint(eRender, eConsole)?;
     let client: IAudioClient = device.Activate(CLSCTX_ALL, None)?;
-    let wf = WAVEFORMATEX {
-        wFormatTag: 3, // WAVE_FORMAT_IEEE_FLOAT
-        nChannels: 2,
-        nSamplesPerSec: RATE,
-        nAvgBytesPerSec: RATE * 8,
-        nBlockAlign: 8,
-        wBitsPerSample: 32,
-        cbSize: 0,
+    // The layout: 7.1 when the setting asks, or (auto) when the device mixes
+    // six channels or more; Windows fits 7.1 to the device's own channels.
+    let device_ch = {
+        let p = client.GetMixFormat()?;
+        let n = (*p).nChannels;
+        CoTaskMemFree(Some(p as *const _));
+        n
+    };
+    use sotc_config::settings::AudioChannels;
+    let ch: u16 = match channels_setting() {
+        AudioChannels::Stereo => 2,
+        AudioChannels::Surround => 8,
+        AudioChannels::Auto => {
+            if device_ch >= 6 {
+                8
+            } else {
+                2
+            }
+        }
+    };
+    let wf = WaveFormatExtensible {
+        format: WAVEFORMATEX {
+            wFormatTag: if ch == 2 { 3 } else { 0xFFFE }, // WAVE_FORMAT_IEEE_FLOAT / EXTENSIBLE
+            nChannels: ch,
+            nSamplesPerSec: RATE,
+            nAvgBytesPerSec: RATE * 4 * ch as u32,
+            nBlockAlign: 4 * ch,
+            wBitsPerSample: 32,
+            cbSize: if ch == 2 { 0 } else { 22 },
+        },
+        valid_bits: 32,
+        channel_mask: 0x63F,
+        sub_format: SUBTYPE_FLOAT,
     };
     // 30 ms shared-mode buffer; rate/format conversion by the audio engine.
     client.Initialize(
@@ -314,7 +440,7 @@ unsafe fn run_device() -> windows::core::Result<()> {
         AUDCLNT_STREAMFLAGS_EVENTCALLBACK | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
         300_000,
         0,
-        &wf,
+        &wf as *const WaveFormatExtensible as *const WAVEFORMATEX,
         None,
     )?;
     let event = CreateEventW(std::ptr::null(), 0, 0, std::ptr::null());
@@ -322,18 +448,38 @@ unsafe fn run_device() -> windows::core::Result<()> {
     let render: IAudioRenderClient = client.GetService()?;
     let total = client.GetBufferSize()?;
     client.Start()?;
-    crate::info!("audio: WASAPI shared-mode output, 48 kHz float stereo, buffer {total} frames, volume {}%", crate::config::settings().volume);
-    MIXER.lock().playing = true;
+    crate::info!(
+        "audio: WASAPI shared-mode output, 48 kHz float {} (the device mixes {device_ch} channels; audio_channels {}), buffer {total} frames, volume {}%",
+        if ch == 8 { "7.1" } else { "stereo" },
+        channels_setting().key(),
+        crate::config::settings().volume
+    );
+    {
+        // (Queued frames are in the old layout: dropped.)
+        let mut m = MIXER.lock();
+        if m.out_ch != ch as usize {
+            for p in m.ports.iter_mut().flatten() {
+                p.fifo.clear();
+            }
+            m.out_ch = ch as usize;
+        }
+        m.playing = true;
+    }
     CV.notify_all();
-    let mut buf = vec![0f32; total as usize * 2];
+    let ch = ch as usize;
+    let mut buf = vec![0f32; total as usize * ch];
     loop {
         WaitForSingleObject(event, 100);
+        if REOPEN.load(std::sync::atomic::Ordering::Relaxed) {
+            let _ = client.Stop();
+            return Ok(());
+        }
         let padding = client.GetCurrentPadding()?;
         let n = total.saturating_sub(padding);
         if n == 0 {
             continue;
         }
-        let out = &mut buf[..n as usize * 2];
+        let out = &mut buf[..n as usize * ch];
         mix(out);
         let p = render.GetBuffer(n)? as *mut f32;
         std::ptr::copy_nonoverlapping(out.as_ptr(), p, out.len());

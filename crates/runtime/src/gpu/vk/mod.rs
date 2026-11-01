@@ -1,6 +1,7 @@
 //! Vulkan device context shared by the renderer and the presenter.
 
 pub mod latency;
+pub mod post;
 pub mod present;
 pub mod requirements;
 pub mod window;

@@ -268,6 +268,25 @@ pub enum NewShaders {
     Skip,
 }
 
+/// The audio's channels: 7.1 when the output device has surround channels
+/// (auto), always stereo, or always 7.1 (Windows then fits it to the device).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AudioChannels {
+    Auto,
+    Stereo,
+    Surround,
+}
+
+impl AudioChannels {
+    pub fn key(self) -> &'static str {
+        match self {
+            AudioChannels::Auto => "auto",
+            AudioChannels::Stereo => "stereo",
+            AudioChannels::Surround => "7.1",
+        }
+    }
+}
+
 /// The on-screen button prompts: the pad's while it is in use and keys while
 /// keyboard and mouse are (auto), or always one of them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -370,6 +389,9 @@ pub struct Settings {
     pub new_shaders: NewShaders,
     pub low_latency: LowLatency,
     pub button_prompts: ButtonPrompts,
+    pub audio_channels: AudioChannels,
+    /// Sharpening of the finished frame, 0-100 (0: off).
+    pub sharpening: u32,
     /// Threads that record the graphics queue's long runs of draws beside
     /// its own (0 off, up to 4; None: auto, by the logical processor count).
     pub recording_threads: Option<u32>,
@@ -413,6 +435,8 @@ impl Default for Settings {
             new_shaders: NewShaders::Wait,
             low_latency: LowLatency::Off,
             button_prompts: ButtonPrompts::Auto,
+            audio_channels: AudioChannels::Auto,
+            sharpening: 0,
             recording_threads: Some(0),
             gpu: "auto".into(),
             volume: 100,
@@ -483,6 +507,13 @@ low_latency = off
 # and mouse are in use, the pad's buttons while a pad is), controller or
 # keyboard.
 button_prompts = auto
+# The audio's channels: auto (7.1 surround when the output device has
+# surround channels, else stereo), stereo, or 7.1 (Windows fits it to the
+# device).
+audio_channels = auto
+# Sharpening of the finished picture (contrast-adaptive, as AMD's CAS), 0-100;
+# 0 = off.
+sharpening = 0
 # Extra threads recording the game's long runs of draws beside the main one
 # (0-4 or auto; 0 = off). Same picture either way; they need free processor
 # cores. auto = 2 with 12 or more logical processors, else 0: on a
@@ -619,6 +650,16 @@ impl Settings {
                     "skip" => s.new_shaders = NewShaders::Skip,
                     _ => errs.push(bad("wait or skip")),
                 },
+                "sharpening" => match num(lv.trim_end_matches('%').trim()).filter(|&n| n <= 100) {
+                    Some(n) => s.sharpening = n,
+                    None => errs.push(bad("0-100")),
+                },
+                "audio_channels" => match lv.as_str() {
+                    "auto" => s.audio_channels = AudioChannels::Auto,
+                    "stereo" | "2.0" => s.audio_channels = AudioChannels::Stereo,
+                    "7.1" | "surround" => s.audio_channels = AudioChannels::Surround,
+                    _ => errs.push(bad("auto, stereo or 7.1")),
+                },
                 "button_prompts" => match lv.as_str() {
                     "auto" => s.button_prompts = ButtonPrompts::Auto,
                     "controller" | "pad" => s.button_prompts = ButtonPrompts::Controller,
@@ -740,6 +781,8 @@ impl Settings {
         });
         f.set("low_latency", self.low_latency.key());
         f.set("button_prompts", self.button_prompts.key());
+        f.set("audio_channels", self.audio_channels.key());
+        f.set("sharpening", &self.sharpening.to_string());
         f.set("recording_threads", &self.recording_threads.map_or("auto".to_string(), |n| n.to_string()));
         f.set("gpu", &self.gpu);
         f.set("volume", &self.volume.to_string());
@@ -878,6 +921,8 @@ mod tests {
             save_backups: false,
             low_latency: LowLatency::Boost,
             button_prompts: ButtonPrompts::Keyboard,
+            audio_channels: AudioChannels::Surround,
+            sharpening: 40,
             save_dir: Some(PathBuf::from(r"D:\Saves\SOTC")),
             ..Settings::default()
         };

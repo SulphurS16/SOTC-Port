@@ -874,6 +874,211 @@ pub fn depth_copy_cs() -> Vec<u32> {
     b.module().assemble()
 }
 
+/// The presenter's pass over the finished frame (`gpu::vk::present`):
+/// contrast-adaptive sharpening (AMD FidelityFX CAS's formula, MIT: from the
+/// cross neighbourhood's minimum and maximum each channel's amplitude
+/// sqrt(min(mn, 1 - mx) / mx), weighted by -1 / mix(8, 5, sharpness)), then
+/// an overlay -- a pop-up drawn by the port -- blended at its rectangle.
+/// Set 0: binding 0 the frame (sampled), 1 the output (storage, rgba8),
+/// 2 the overlay (sampled). Push constants: width, height (u32), sharpness
+/// (f32, 0 = off), overlay x, y (i32), width, height (u32), opacity (f32).
+pub fn present_post_cs() -> Vec<u32> {
+    let mut b = Builder::new();
+    b.set_version(1, 3);
+    b.capability(spirv::Capability::Shader);
+    b.memory_model(spirv::AddressingModel::Logical, spirv::MemoryModel::GLSL450);
+    let glsl = b.ext_inst_import("GLSL.std.450");
+    let void = b.type_void();
+    let boolt = b.type_bool();
+    let u32t = b.type_int(32, 0);
+    let i32t = b.type_int(32, 1);
+    let f32t = b.type_float(32, None);
+    let v2i = b.type_vector(i32t, 2);
+    let v3u = b.type_vector(u32t, 3);
+    let v3f = b.type_vector(f32t, 3);
+    let v4f = b.type_vector(f32t, 4);
+    let img_t = b.type_image(f32t, spirv::Dim::Dim2D, 0, 0, 0, 1, spirv::ImageFormat::Unknown, None);
+    let st_t = b.type_image(f32t, spirv::Dim::Dim2D, 0, 0, 0, 2, spirv::ImageFormat::Rgba8, None);
+    let p_img = b.type_pointer(None, StorageClass::UniformConstant, img_t);
+    let p_st = b.type_pointer(None, StorageClass::UniformConstant, st_t);
+    let src = global(&mut b, p_img, StorageClass::UniformConstant);
+    let dst = global(&mut b, p_st, StorageClass::UniformConstant);
+    let ovl = global(&mut b, p_img, StorageClass::UniformConstant);
+    for (v, binding) in [(src, 0), (dst, 1), (ovl, 2)] {
+        b.decorate(v, Decoration::DescriptorSet, [Operand::LiteralBit32(0)]);
+        b.decorate(v, Decoration::Binding, [Operand::LiteralBit32(binding)]);
+    }
+    b.decorate(dst, Decoration::NonReadable, []);
+    let pcs = b.type_struct([u32t, u32t, f32t, i32t, i32t, u32t, u32t, f32t]);
+    b.decorate(pcs, Decoration::Block, []);
+    for m in 0..8 {
+        b.member_decorate(pcs, m, Decoration::Offset, [Operand::LiteralBit32(m * 4)]);
+    }
+    let p_pcs = b.type_pointer(None, StorageClass::PushConstant, pcs);
+    let p_pc_u = b.type_pointer(None, StorageClass::PushConstant, u32t);
+    let p_pc_i = b.type_pointer(None, StorageClass::PushConstant, i32t);
+    let p_pc_f = b.type_pointer(None, StorageClass::PushConstant, f32t);
+    let pc = global(&mut b, p_pcs, StorageClass::PushConstant);
+    let p_in_v3 = b.type_pointer(None, StorageClass::Input, v3u);
+    let gid = global(&mut b, p_in_v3, StorageClass::Input);
+    b.decorate(gid, Decoration::BuiltIn, [Operand::BuiltIn(BuiltIn::GlobalInvocationId)]);
+
+    let fn_ty = b.type_function(void, []);
+    let func = b.begin_function(void, None, spirv::FunctionControl::NONE, fn_ty).unwrap();
+    b.begin_block(None).unwrap();
+    let ci = |b: &mut Builder, v: i32| b.constant_bit32(i32t, v as u32);
+    let cu = |b: &mut Builder, v: u32| b.constant_bit32(u32t, v);
+    let cf = |b: &mut Builder, v: f32| b.constant_bit32(f32t, v.to_bits());
+    let lod0 = ci(&mut b, 0);
+    let member = |b: &mut Builder, ty: u32, ptr_ty: u32, m: u32| {
+        let idx = b.constant_bit32(u32t, m);
+        let p = b.access_chain(ptr_ty, None, pc, [idx]).unwrap();
+        b.load(ty, None, p, None, []).unwrap()
+    };
+    let w = member(&mut b, u32t, p_pc_u, 0);
+    let h = member(&mut b, u32t, p_pc_u, 1);
+    let sharp = member(&mut b, f32t, p_pc_f, 2);
+    let ox = member(&mut b, i32t, p_pc_i, 3);
+    let oy = member(&mut b, i32t, p_pc_i, 4);
+    let ow = member(&mut b, u32t, p_pc_u, 5);
+    let oh = member(&mut b, u32t, p_pc_u, 6);
+    let opacity = member(&mut b, f32t, p_pc_f, 7);
+    let g = b.load(v3u, None, gid, None, []).unwrap();
+    let x = b.composite_extract(u32t, None, g, [0]).unwrap();
+    let y = b.composite_extract(u32t, None, g, [1]).unwrap();
+    let in_x = b.u_less_than(boolt, None, x, w).unwrap();
+    let in_y = b.u_less_than(boolt, None, y, h).unwrap();
+    let inside = b.logical_and(boolt, None, in_x, in_y).unwrap();
+    let body = b.id();
+    let merge = b.id();
+    b.selection_merge(merge, spirv::SelectionControl::NONE).unwrap();
+    b.branch_conditional(inside, body, merge, []).unwrap();
+    b.begin_block(Some(body)).unwrap();
+    let xi = b.bitcast(i32t, None, x).unwrap();
+    let yi = b.bitcast(i32t, None, y).unwrap();
+    let wi = b.bitcast(i32t, None, w).unwrap();
+    let hi = b.bitcast(i32t, None, h).unwrap();
+    let one_i = ci(&mut b, 1);
+    let zero_i = ci(&mut b, 0);
+    let wm1 = b.i_sub(i32t, None, wi, one_i).unwrap();
+    let hm1 = b.i_sub(i32t, None, hi, one_i).unwrap();
+    // The frame at (x + dx, y + dy), clamped to the image: its rgb.
+    let fetch = |b: &mut Builder, img: u32, px: u32, py: u32| -> u32 {
+        let at = b.composite_construct(v2i, None, [px, py]).unwrap();
+        let im = b.load(img_t, None, img, None, []).unwrap();
+        b.image_fetch(v4f, None, im, at, Some(spirv::ImageOperands::LOD), [Operand::IdRef(lod0)]).unwrap()
+    };
+    let rgb = |b: &mut Builder, v: u32| b.vector_shuffle(v3f, None, v, v, [0, 1, 2]).unwrap();
+    let clamp_i = |b: &mut Builder, v: u32, hi_: u32| b.ext_inst(i32t, None, glsl, 45, [Operand::IdRef(v), Operand::IdRef(zero_i), Operand::IdRef(hi_)]).unwrap();
+    let xl = b.i_sub(i32t, None, xi, one_i).unwrap();
+    let xl = clamp_i(&mut b, xl, wm1);
+    let xr = b.i_add(i32t, None, xi, one_i).unwrap();
+    let xr = clamp_i(&mut b, xr, wm1);
+    let yu = b.i_sub(i32t, None, yi, one_i).unwrap();
+    let yu = clamp_i(&mut b, yu, hm1);
+    let yd = b.i_add(i32t, None, yi, one_i).unwrap();
+    let yd = clamp_i(&mut b, yd, hm1);
+    let e4 = fetch(&mut b, src, xi, yi);
+    let e = rgb(&mut b, e4);
+    let bn = fetch(&mut b, src, xi, yu);
+    let bn = rgb(&mut b, bn);
+    let dn = fetch(&mut b, src, xl, yi);
+    let dn = rgb(&mut b, dn);
+    let fn_ = fetch(&mut b, src, xr, yi);
+    let fn_ = rgb(&mut b, fn_);
+    let hn = fetch(&mut b, src, xi, yd);
+    let hn = rgb(&mut b, hn);
+    let fmin = |b: &mut Builder, a: u32, c: u32| b.ext_inst(v3f, None, glsl, 37, [Operand::IdRef(a), Operand::IdRef(c)]).unwrap();
+    let fmax = |b: &mut Builder, a: u32, c: u32| b.ext_inst(v3f, None, glsl, 40, [Operand::IdRef(a), Operand::IdRef(c)]).unwrap();
+    let splat = |b: &mut Builder, s: u32| b.composite_construct(v3f, None, [s, s, s]).unwrap();
+    let m1 = fmin(&mut b, bn, dn);
+    let m2 = fmin(&mut b, fn_, hn);
+    let m3 = fmin(&mut b, m1, m2);
+    let mn = fmin(&mut b, m3, e);
+    let x1 = fmax(&mut b, bn, dn);
+    let x2 = fmax(&mut b, fn_, hn);
+    let x3 = fmax(&mut b, x1, x2);
+    let mx = fmax(&mut b, x3, e);
+    // amp = sqrt(clamp(min(mn, 1 - mx) / max(mx, 1/1024), 0, 1))
+    let one_f = cf(&mut b, 1.0);
+    let zero_f = cf(&mut b, 0.0);
+    let one3 = splat(&mut b, one_f);
+    let zero3 = splat(&mut b, zero_f);
+    let tiny = cf(&mut b, 1.0 / 1024.0);
+    let tiny3 = splat(&mut b, tiny);
+    let inv = b.f_sub(v3f, None, one3, mx).unwrap();
+    let lo = fmin(&mut b, mn, inv);
+    let den = fmax(&mut b, mx, tiny3);
+    let q = b.f_div(v3f, None, lo, den).unwrap();
+    let q = b.ext_inst(v3f, None, glsl, 43, [Operand::IdRef(q), Operand::IdRef(zero3), Operand::IdRef(one3)]).unwrap();
+    let amp = b.ext_inst(v3f, None, glsl, 31, [Operand::IdRef(q)]).unwrap();
+    // peak = -1 / mix(8, 5, sharpness); weight = amp * peak
+    let eight = cf(&mut b, 8.0);
+    let five = cf(&mut b, 5.0);
+    let s01 = b.ext_inst(f32t, None, glsl, 43, [Operand::IdRef(sharp), Operand::IdRef(zero_f), Operand::IdRef(one_f)]).unwrap();
+    let lerp = b.ext_inst(f32t, None, glsl, 46, [Operand::IdRef(eight), Operand::IdRef(five), Operand::IdRef(s01)]).unwrap();
+    let minus_one = cf(&mut b, -1.0);
+    let peak = b.f_div(f32t, None, minus_one, lerp).unwrap();
+    let peak3 = splat(&mut b, peak);
+    let wgt = b.f_mul(v3f, None, amp, peak3).unwrap();
+    // out = ((b + d + f + h) * weight + e) / (1 + 4 * weight)
+    let s1 = b.f_add(v3f, None, bn, dn).unwrap();
+    let s2 = b.f_add(v3f, None, fn_, hn).unwrap();
+    let sum = b.f_add(v3f, None, s1, s2).unwrap();
+    let num = b.f_mul(v3f, None, sum, wgt).unwrap();
+    let num = b.f_add(v3f, None, num, e).unwrap();
+    let four = cf(&mut b, 4.0);
+    let four3 = splat(&mut b, four);
+    let den = b.f_mul(v3f, None, wgt, four3).unwrap();
+    let den = b.f_add(v3f, None, den, one3).unwrap();
+    let cas = b.f_div(v3f, None, num, den).unwrap();
+    let cas = b.ext_inst(v3f, None, glsl, 43, [Operand::IdRef(cas), Operand::IdRef(zero3), Operand::IdRef(one3)]).unwrap();
+    let on = b.f_ord_greater_than(boolt, None, sharp, zero_f).unwrap();
+    let bv3 = b.type_vector(boolt, 3);
+    let on3 = b.composite_construct(bv3, None, [on, on, on]).unwrap();
+    let out = b.select(v3f, None, on3, cas, e).unwrap();
+    // The overlay: its texel where the pixel falls in its rectangle.
+    let lx = b.i_sub(i32t, None, xi, ox).unwrap();
+    let ly = b.i_sub(i32t, None, yi, oy).unwrap();
+    let owi = b.bitcast(i32t, None, ow).unwrap();
+    let ohi = b.bitcast(i32t, None, oh).unwrap();
+    let a1 = b.s_greater_than_equal(boolt, None, lx, zero_i).unwrap();
+    let a2 = b.s_less_than(boolt, None, lx, owi).unwrap();
+    let a3 = b.s_greater_than_equal(boolt, None, ly, zero_i).unwrap();
+    let a4 = b.s_less_than(boolt, None, ly, ohi).unwrap();
+    let in1 = b.logical_and(boolt, None, a1, a2).unwrap();
+    let in2 = b.logical_and(boolt, None, a3, a4).unwrap();
+    let in_ovl = b.logical_and(boolt, None, in1, in2).unwrap();
+    let owm1 = b.i_sub(i32t, None, owi, one_i).unwrap();
+    let owm1 = b.ext_inst(i32t, None, glsl, 42, [Operand::IdRef(owm1), Operand::IdRef(zero_i)]).unwrap();
+    let ohm1 = b.i_sub(i32t, None, ohi, one_i).unwrap();
+    let ohm1 = b.ext_inst(i32t, None, glsl, 42, [Operand::IdRef(ohm1), Operand::IdRef(zero_i)]).unwrap();
+    let lxc = clamp_i(&mut b, lx, owm1);
+    let lyc = clamp_i(&mut b, ly, ohm1);
+    let o = fetch(&mut b, ovl, lxc, lyc);
+    let orgb = rgb(&mut b, o);
+    let oa = b.composite_extract(f32t, None, o, [3]).unwrap();
+    let oa = b.f_mul(f32t, None, oa, opacity).unwrap();
+    let oa = b.select(f32t, None, in_ovl, oa, zero_f).unwrap();
+    let oa3 = splat(&mut b, oa);
+    let out = b.ext_inst(v3f, None, glsl, 46, [Operand::IdRef(out), Operand::IdRef(orgb), Operand::IdRef(oa3)]).unwrap();
+    let r = b.composite_extract(f32t, None, out, [0]).unwrap();
+    let gg = b.composite_extract(f32t, None, out, [1]).unwrap();
+    let bb = b.composite_extract(f32t, None, out, [2]).unwrap();
+    let px = b.composite_construct(v4f, None, [r, gg, bb, one_f]).unwrap();
+    let at = b.composite_construct(v2i, None, [xi, yi]).unwrap();
+    let di = b.load(st_t, None, dst, None, []).unwrap();
+    b.image_write(di, at, px, None, []).unwrap();
+    let _ = cu;
+    b.branch(merge).unwrap();
+    b.begin_block(Some(merge)).unwrap();
+    b.ret().unwrap();
+    b.end_function().unwrap();
+    b.entry_point(ExecutionModel::GLCompute, func, "main", [gid]);
+    b.execution_mode(func, ExecutionMode::LocalSize, [8, 8, 1]);
+    b.module().assemble()
+}
+
 fn global(b: &mut Builder, ptr: u32, sc: StorageClass) -> u32 {
     let id = b.id();
     let inst = rspirv::dr::Instruction::new(spirv::Op::Variable, Some(ptr), Some(id), vec![Operand::StorageClass(sc)]);
@@ -937,6 +1142,17 @@ mod tests {
         if let Ok(dir) = std::env::var("SOTC_DUMP_KERNELS") {
             let bytes: Vec<u8> = w.iter().flat_map(|x| x.to_le_bytes()).collect();
             std::fs::write(format!("{dir}/depth_copy.spv"), bytes).unwrap();
+        }
+    }
+
+    #[test]
+    fn present_post_kernel_assembles() {
+        let w = super::present_post_cs();
+        assert_eq!(w[0], 0x0723_0203);
+        check_module(&w, "present_post");
+        if let Ok(dir) = std::env::var("SOTC_DUMP_KERNELS") {
+            let bytes: Vec<u8> = w.iter().flat_map(|x| x.to_le_bytes()).collect();
+            std::fs::write(format!("{dir}/present_post.spv"), bytes).unwrap();
         }
     }
 
