@@ -31,6 +31,7 @@ mod pacing;
 mod padhid;
 mod patch;
 mod pcmenu;
+mod photo;
 mod sse4a;
 mod thread;
 mod title_patches;

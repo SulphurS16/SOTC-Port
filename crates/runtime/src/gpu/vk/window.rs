@@ -141,6 +141,18 @@ pub fn request_mode(m: Option<DisplayMode>) -> Result<(), String> {
     Ok(())
 }
 
+/// The exclusive fullscreen mode changed while the game runs (the PC menu):
+/// (width, height; None the desktop's) and Hz (0 the desktop's), taken at
+/// once when the window is in exclusive fullscreen.
+pub fn set_exclusive(res: Option<(u32, u32)>, hz: u32) -> Result<(), String> {
+    let full = {
+        let mut d = DISPLAY.lock();
+        d.exclusive = (res.map_or(0, |r| r.0), res.map_or(0, |r| r.1), hz);
+        d.mode == DisplayMode::Fullscreen
+    };
+    if full { request_mode(Some(DisplayMode::Fullscreen)) } else { Ok(()) }
+}
+
 /// The monitor whose display mode was switched (device name, NUL-terminated).
 static SWITCHED: Mutex<Option<Vec<u16>>> = Mutex::new(None);
 

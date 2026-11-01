@@ -771,17 +771,30 @@ pub struct Samplers {
     /// `tune::CMP_FILTER` the cached samplers were made with (a change
     /// starts a new cache; the old samplers may still be in use: kept).
     cmp_filter: i64,
+    /// The forced anisotropy they were made with (`forced_aniso`; a change, too).
+    aniso: u32,
+}
+
+/// The anisotropy forced on the title's samplers (`tune aniso`, else
+/// settings.txt `texture_filtering`; 0: the title's own).
+pub fn forced_aniso() -> u32 {
+    match crate::tune::get(crate::tune::ANISO) {
+        -1 => crate::config::settings().texture_filtering,
+        v => v.clamp(0, 16) as u32,
+    }
 }
 
 impl Samplers {
     pub fn new() -> Samplers {
-        Samplers { map: HashMap::new(), cmp_filter: 0 }
+        Samplers { map: HashMap::new(), cmp_filter: 0, aniso: 0 }
     }
     pub fn get(&mut self, s: &Ssharp) -> Result<vk::Sampler, String> {
         let cmp_filter = crate::tune::get(crate::tune::CMP_FILTER);
-        if cmp_filter != self.cmp_filter {
+        let forced = forced_aniso();
+        if cmp_filter != self.cmp_filter || forced != self.aniso {
             self.map = HashMap::new();
             self.cmp_filter = cmp_filter;
+            self.aniso = forced;
         }
         if let Some(&v) = self.map.get(&s.0) {
             return Ok(v);
@@ -793,7 +806,14 @@ impl Samplers {
             2 if s.compare_func() != 0 => (vk::Filter::LINEAR, vk::Filter::LINEAR),
             _ => (filt(s.mag_filter()), filt(s.min_filter() & 1)),
         };
-        let aniso = s.min_filter() >= 2 && s.max_aniso() > 0;
+        let mut aniso = s.min_filter() >= 2 && s.max_aniso() > 0;
+        let mut max_aniso = (1u32 << s.max_aniso()).min(16);
+        // (The texture filtering setting: anisotropy on mipmapped samplers
+        // filtering linearly, not on shadow compares or point samplers.)
+        if forced >= 2 && s.compare_func() == 0 && s.mip_filter() != 0 && s.mag_filter() != 0 && s.min_filter() != 0 {
+            aniso = true;
+            max_aniso = max_aniso.max(forced.min(16));
+        }
         let sci = vk::SamplerCreateInfo::default()
             .mag_filter(mag)
             .min_filter(min)
@@ -803,7 +823,7 @@ impl Samplers {
             .address_mode_w(desc::vk_address_mode(s.clamp(2)))
             .mip_lod_bias(s.lod_bias())
             .anisotropy_enable(aniso)
-            .max_anisotropy((1u32 << s.max_aniso()).min(16) as f32)
+            .max_anisotropy(max_aniso as f32)
             .compare_enable(s.compare_func() != 0)
             .compare_op(desc::vk_compare(s.compare_func()))
             .min_lod(s.min_lod())

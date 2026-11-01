@@ -510,7 +510,20 @@ sysv! {
     }
     fn sceVideoOutGetResolutionStatus(h: i32, st: *mut u32) -> i32 {
         if st.is_null() { return 0x8029_0001u32 as i32; }
-        *st = 1920; *st.add(1) = 1080; *st.add(2) = 1920; *st.add(3) = 1080;
+        // (Development: SOTC_VIDEO_SIZE=WxH reports another output size -- what
+        // the title renders at for it, native resolution and other shapes.)
+        let (w, h) = std::env::var("SOTC_VIDEO_SIZE")
+            .ok()
+            .and_then(|v| {
+                let (w, h) = v.split_once('x')?;
+                Some((w.trim().parse::<u32>().ok()?, h.trim().parse::<u32>().ok()?))
+            })
+            .unwrap_or((1920, 1080));
+        static LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if !LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            crate::info!("sceVideoOutGetResolutionStatus: {w}x{h}");
+        }
+        *st = w; *st.add(1) = h; *st.add(2) = w; *st.add(3) = h;
         *(st.add(4) as *mut u64) = 3; // 59.94 Hz class
         *(st.add(6) as *mut f32) = 50.0;
         0
@@ -570,9 +583,40 @@ fn present_buffer(b: &DisplayBuffer) -> Option<(Duration, Duration, Option<crate
 /// SOTC_SCREENSHOT=n1,n2,... writes the displayed image of those flips as PNG.
 /// Screenshot requested through the control channel (file name stem).
 pub static SHOT_REQUEST: Mutex<Option<String>> = Mutex::new(None);
+/// The player's screenshot key (`photo::screenshot`): the next displayed
+/// frame into the screenshots folder beside the saves.
+pub static PLAYER_SHOT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// Screenshot of the image a given GPU frame displays (`traceshot`): frame
 /// number (as tagged on its flip) and file name stem.
 pub static SHOT_FRAME: Mutex<Option<(u64, String)>> = Mutex::new(None);
+
+/// The player's screenshot: the displayed frame as PNG in
+/// `<user folder>/screenshots/SOTC_<local date and time>.png`.
+fn player_screenshot(b: &DisplayBuffer, flip: u64) {
+    let (w, h) = (b.attr.width, b.attr.height);
+    let Some(px) = crate::gpu::render::RENDERER.lock().as_mut().and_then(|r| r.capture(b.addr, w, h)) else {
+        crate::warn!("screenshot of flip {flip}: no rendered image");
+        return;
+    };
+    let Some(p) = crate::config::try_paths() else { return };
+    let dir = p.user.join("screenshots");
+    let t = unsafe {
+        let mut t: windows_sys::Win32::Foundation::SYSTEMTIME = std::mem::zeroed();
+        windows_sys::Win32::System::SystemInformation::GetLocalTime(&mut t);
+        t
+    };
+    let name = format!("SOTC_{:04}-{:02}-{:02}_{:02}-{:02}-{:02}.png", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond);
+    let path = dir.join(name);
+    let _ = std::thread::Builder::new().name("screenshot".into()).spawn(move || {
+        let _ = std::fs::create_dir_all(&dir);
+        let tmp = path.with_extension("png.tmp");
+        match std::fs::write(&tmp, crate::gpu::texdump::png(w, h, &px)).and_then(|_| std::fs::rename(&tmp, &path)) {
+            Ok(()) => crate::info!("screenshot: {} ({w}x{h})", path.display()),
+            Err(e) => crate::warn!("screenshot: {}: {e}", path.display()),
+        }
+    });
+}
 
 fn maybe_screenshot(b: &DisplayBuffer, flip: u64, frame: u64) {
     let requested = {
@@ -590,6 +634,10 @@ fn maybe_screenshot(b: &DisplayBuffer, flip: u64, frame: u64) {
     }
     .or_else(|| SHOT_REQUEST.lock().take());
     let listed = std::env::var("SOTC_SCREENSHOT").is_ok_and(|list| list.split(',').any(|s| s.trim().parse::<u64>().ok() == Some(flip)));
+    let player = PLAYER_SHOT.swap(false, std::sync::atomic::Ordering::Relaxed);
+    if player {
+        player_screenshot(b, flip);
+    }
     if requested.is_none() && !listed {
         return;
     }

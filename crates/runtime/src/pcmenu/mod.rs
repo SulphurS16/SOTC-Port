@@ -221,11 +221,11 @@ fn build() -> Menu {
     let mut res = vals(&[("desktop", "Desktop")]);
     res.extend(sizes.iter().map(|(w, h)| (format!("{w}x{h}"), format!("{w} × {h}"))));
     let res = with_current(res, cur(&b, "resolution").as_deref());
-    pc.push(b.choice("resolution", "Full Screen Resolution", Some("The screen's mode in exclusive full screen."), &res, Effect::Restart));
+    pc.push(b.choice("resolution", "Full Screen Resolution", Some("The screen's mode in exclusive full screen."), &res, Effect::Now));
     let mut hz = vals(&[("desktop", "Desktop")]);
     hz.extend(rates.iter().map(|r| (r.to_string(), format!("{r} Hz"))));
     let hz = with_current(hz, cur(&b, "refresh_rate").as_deref());
-    pc.push(b.choice("refresh_rate", "Refresh Rate", Some("The screen's refresh rate in exclusive full screen."), &hz, Effect::Restart));
+    pc.push(b.choice("refresh_rate", "Refresh Rate", Some("The screen's refresh rate in exclusive full screen."), &hz, Effect::Now));
     let mut rr = vals(&[("display", "Display")]);
     for (w, h) in [(1280, 720), (1600, 900), (1920, 1080), (2560, 1440), (3200, 1800), (3840, 2160)] {
         rr.push((format!("{w}x{h}"), format!("{w} × {h}")));
@@ -252,14 +252,14 @@ fn build() -> Menu {
         "Frame Rate",
         Some("The game's own frame-rate modes: 30, 60 (as on a PS4 Pro) or unlocked. The game keeps real-time speed in each."),
         &vals(&[("game", "30"), ("60", "60"), ("off", "Unlocked")]),
-        Effect::Restart,
+        Effect::Now,
     ));
     pc.push(b.choice(
         "vsync",
         "V-Sync",
         Some("On: no tearing. Off: lowest latency, may tear. Fast: no tearing, no waiting, where the driver offers it."),
         &vals(&[("on", "On"), ("off", "Off"), ("fast", "Fast")]),
-        Effect::Restart,
+        Effect::Now,
     ));
     let aa: Vec<(String, String)> = AntiAliasing::ALL
         .iter()
@@ -283,6 +283,13 @@ fn build() -> Menu {
     let fov: Vec<(String, String)> = (FOV_MIN..=FOV_MAX).step_by(5).map(|f| (f.to_string(), format!("{f}%"))).collect();
     let fov = with_current(fov, cur(&b, "field_of_view").as_deref());
     pc.push(b.choice("field_of_view", "Field of View", Some("The camera's field of view, in percent of the game's."), &fov, Effect::Restart));
+    pc.push(b.choice(
+        "texture_filtering",
+        "Texture Filtering",
+        Some("Anisotropic filtering: textures stay sharp at an angle. Game: as on the PS4."),
+        &vals(&[("game", "Game"), ("2x", "2x"), ("4x", "4x"), ("8x", "8x"), ("16x", "16x")]),
+        Effect::Now,
+    ));
     pc.push(b.choice("motion_blur", "Motion Blur", None, &vals(ON_OFF), Effect::Now));
     pc.push(b.choice("film_grain", "Film Grain", None, &vals(ON_OFF), Effect::Now));
     pc.push(b.choice("depth_of_field", "Depth of Field", None, &vals(ON_OFF), Effect::Now));
@@ -292,22 +299,22 @@ fn build() -> Menu {
         "Scaling",
         Some("Where the window's shape differs from the picture's: fit keeps the shape (black bars), stretch fills the window."),
         &vals(&[("fit", "Fit"), ("stretch", "Stretch")]),
-        Effect::Restart,
+        Effect::Now,
     ));
-    pc.push(b.choice("filter", "Scaling Filter", Some("Smooth (bilinear) or sharp (nearest pixel) scaling."), &vals(&[("smooth", "Smooth"), ("sharp", "Sharp")]), Effect::Restart));
+    pc.push(b.choice("filter", "Scaling Filter", Some("Smooth (bilinear) or sharp (nearest pixel) scaling."), &vals(&[("smooth", "Smooth"), ("sharp", "Sharp")]), Effect::Now));
     pc.push(b.choice(
         "new_shaders",
         "New Effects",
         Some("The first time the game shows an effect its shader is compiled. Wait: the game pauses for a moment. Skip: no pause, the effect may be missing for a moment."),
         &vals(&[("wait", "Wait"), ("skip", "Skip")]),
-        Effect::Restart,
+        Effect::Now,
     ));
     pc.push(b.choice(
         "recording_threads",
         "Recording Threads",
         Some("Extra threads recording the game's drawing beside the main one. They need free processor cores."),
         &vals(&[("auto", "Auto"), ("0", "Off"), ("1", "1"), ("2", "2"), ("3", "3"), ("4", "4")]),
-        Effect::Restart,
+        Effect::Now,
     ));
     pc.push(b.page_row(1, "kbm", "Keyboard and Mouse", "The mouse's settings and the keys and buttons of each control."));
 
@@ -504,6 +511,7 @@ pub fn apply(i: u32, v: u32) {
             Err(e) => crate::warn!("PC menu: '{c}': {e}"),
         }
     }
+    live(m, &r.id, setting);
     if r.id == "display_mode" {
         let mode = match setting.as_str() {
             "borderless" => sotc_config::settings::DisplayMode::Borderless,
@@ -513,6 +521,58 @@ pub fn apply(i: u32, v: u32) {
         if let Err(e) = crate::gpu::vk::window::request_mode(Some(mode)) {
             crate::warn!("PC menu: display mode: {e}");
         }
+    }
+}
+
+/// The current setting of another row (its value in the menu).
+fn setting_of(m: &Menu, id: &str) -> Option<String> {
+    let i = m.rows.iter().position(|r| r.id == id)?;
+    let Kind::Choice(vals) = &m.rows[i].kind else { return None };
+    let v = *m.values.lock().get(i)?;
+    vals.get(v as usize).map(|(s, _)| s.clone())
+}
+
+/// Settings the port applies while the game runs.
+fn live(m: &Menu, id: &str, setting: &str) {
+    use crate::config::{Filter, FrameCap, Scaling, VSync};
+    match id {
+        "frame_cap" => crate::title_patches::set_frame_mode(match setting {
+            "60" => FrameCap::Fps60,
+            "off" => FrameCap::Off,
+            _ => FrameCap::Game,
+        }),
+        "vsync" => {
+            crate::config::set_vsync(match setting {
+                "off" => VSync::Off,
+                "fast" => VSync::Fast,
+                _ => VSync::On,
+            });
+            // (The swapchain is made again with the new present mode.)
+            crate::gpu::vk::window::RESIZED.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+        "scaling" => crate::config::set_scaling(if setting == "stretch" { Scaling::Stretch } else { Scaling::Fit }),
+        "filter" => crate::config::set_filter(if setting == "sharp" { Filter::Sharp } else { Filter::Smooth }),
+        "new_shaders" => {
+            let _ = crate::tune::set("new_shaders", if setting == "skip" { "1" } else { "0" });
+        }
+        "texture_filtering" => {
+            let _ = crate::tune::set("aniso", if setting == "game" { "0" } else { setting.trim_end_matches('x') });
+        }
+        "recording_threads" => {
+            let n = if setting == "auto" { crate::gpu::par::auto_workers().to_string() } else { setting.to_string() };
+            let _ = crate::tune::set("par", &n);
+        }
+        "resolution" | "refresh_rate" => {
+            let res = setting_of(m, "resolution").and_then(|r| {
+                let (w, h) = r.split_once('x')?;
+                Some((w.parse().ok()?, h.parse().ok()?))
+            });
+            let hz = setting_of(m, "refresh_rate").and_then(|r| r.parse().ok()).unwrap_or(0);
+            if let Err(e) = crate::gpu::vk::window::set_exclusive(res, hz) {
+                crate::warn!("PC menu: exclusive mode: {e}");
+            }
+        }
+        _ => {}
     }
 }
 

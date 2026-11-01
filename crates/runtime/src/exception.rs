@@ -697,7 +697,7 @@ unsafe fn note_hw_watch(ctx: &CONTEXT) {
 
 /// Writes one code byte. The page is left writable: restoring its protection
 /// would race with other threads patching the same page.
-unsafe fn patch_code_byte(addr: u64, byte: u8) {
+pub(crate) unsafe fn patch_code_byte(addr: u64, byte: u8) {
     use windows_sys::Win32::System::Memory::{PAGE_EXECUTE_READWRITE, VirtualProtect};
     static LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
     let _g = LOCK.lock();

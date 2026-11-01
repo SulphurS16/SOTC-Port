@@ -56,6 +56,12 @@ pub enum Control {
     Walk,
     /// Options while playing, Circle (back) in menus.
     PauseBack,
+    /// The game's photo mode (opened in play, whatever its own option).
+    PhotoMode,
+    /// The free camera (the game's debug camera: flies anywhere).
+    FreeCamera,
+    /// A screenshot into the screenshots folder.
+    Screenshot,
 }
 
 pub struct ControlInfo {
@@ -100,6 +106,9 @@ pub const CONTROLS: &[ControlInfo] = &[
     ci("pause_back", Control::PauseBack, "Pause / back (Options in play, Circle in menus)", "Menus"),
     ci("options", Control::Button(BTN_OPTIONS), "Options (pause menu)", "Menus"),
     ci("touchpad", Control::Button(BTN_TOUCHPAD), "World map (touchpad)", "Menus"),
+    ci("photo_mode", Control::PhotoMode, "Photo mode", "Photo"),
+    ci("free_camera", Control::FreeCamera, "Free camera (on/off)", "Photo"),
+    ci("screenshot", Control::Screenshot, "Screenshot", "Photo"),
 ];
 
 /// The commented file written on first use (also the defaults).
@@ -159,6 +168,12 @@ pause_back = Escape
 options = Tab
 # World map
 touchpad = M
+# Photo tools: the game's photo mode (in play), the free camera (flies
+# anywhere; the mouse looks around with it), a screenshot (into the
+# screenshots folder beside the saves).
+photo_mode = F10
+free_camera = F9
+screenshot = F12
 
 # Mouse: a click into the window captures the mouse; release_mouse (or
 # switching away from the window) frees it. Mouse look turns the game camera

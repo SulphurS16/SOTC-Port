@@ -162,6 +162,47 @@ fn patch_frame_mode(p: &mut Patcher) {
     crate::info!("frame rate: the title's {} mode -- {patched} of its writes of a slower mode store it instead (and +TargetFramesPerSeconds={mode} at start)", if mode == 1 { "60 fps" } else { "unlocked" });
 }
 
+/// The frame-rate mode switched while the game runs (the PC menu): the title's
+/// stores of its mode (`FPS_WRITES`) store the chosen one as `patch_frame_mode`
+/// makes them at start, or their own values again (`game`), the ConVar is set
+/// through the console (2: the title's 30 fps mode in play) and the flip rate
+/// follows (`tune frame_cap`).
+pub fn set_frame_mode(cap: crate::config::FrameCap) {
+    use crate::config::FrameCap;
+    let base = EBOOT.load(Ordering::Relaxed);
+    if base == 0 {
+        return;
+    }
+    let mode = match cap {
+        FrameCap::Game => None,
+        FrameCap::Fps60 => Some(1u8),
+        FrameCap::Off => Some(0),
+    };
+    for &(imm, _, value) in &FPS_WRITES {
+        let v = match mode {
+            Some(m) if value > m => m,
+            _ => value,
+        };
+        // (One byte of the immediate: the values are 0-2.)
+        unsafe { crate::exception::patch_code_byte(base + imm, v) };
+    }
+    let tune = match cap {
+        FrameCap::Game => "1",
+        FrameCap::Fps60 => "60",
+        FrameCap::Off => "0",
+    };
+    let _ = crate::tune::set("frame_cap", tune);
+    let con = format!("TargetFramesPerSeconds {}", mode.unwrap_or(2));
+    match crate::devcon::run_now(&con) {
+        Ok(_) => crate::info!("frame rate: switched to the title's {} mode ('{con}')", match cap {
+            FrameCap::Game => "30 fps",
+            FrameCap::Fps60 => "60 fps",
+            FrameCap::Off => "unlocked",
+        }),
+        Err(e) => crate::warn!("frame rate: '{con}': {e}"),
+    }
+}
+
 /// The 60 fps frame cap's time step forced by the port (another port's
 /// patch): not needed here -- the cap is the title's own 60 fps mode
 /// (`+TargetFramesPerSeconds=1`, main.rs), which sets its flip rate and

@@ -129,7 +129,7 @@ fn present_mode(surface: vk::SurfaceKHR) -> vk::PresentModeKHR {
         Ok("mailbox") => vk::PresentModeKHR::MAILBOX,
         Ok("immediate") => vk::PresentModeKHR::IMMEDIATE,
         Ok("fifo") => vk::PresentModeKHR::FIFO,
-        _ => match crate::config::settings().vsync {
+        _ => match crate::config::vsync() {
             VSync::On => vk::PresentModeKHR::FIFO,
             VSync::Off => vk::PresentModeKHR::IMMEDIATE,
             VSync::Fast => vk::PresentModeKHR::MAILBOX,
@@ -222,7 +222,7 @@ pub static LAST_DST: parking_lot::Mutex<((i32, i32, i32, i32), (u32, u32))> = pa
 /// (`scaling = stretch`), or the largest centred area of the frame's shape
 /// (`fit`; the rest black).
 fn dst_rect(sw: u32, sh: u32, dw: u32, dh: u32) -> (i32, i32, i32, i32) {
-    let r = if crate::config::settings().scaling == crate::config::Scaling::Stretch || sw == 0 || sh == 0 {
+    let r = if crate::config::scaling() == crate::config::Scaling::Stretch || sw == 0 || sh == 0 {
         (0, 0, dw as i32, dh as i32)
     } else {
         fit_rect(sw, sh, dw, dh)
@@ -364,7 +364,7 @@ pub fn present(src: Source) -> bool {
             dst_subresource: layers,
             dst_offsets: [vk::Offset3D { x: dx0, y: dy0, z: 0 }, vk::Offset3D { x: dx1, y: dy1, z: 1 }],
         };
-        let filter = match crate::config::settings().filter {
+        let filter = match crate::config::filter() {
             crate::config::Filter::Smooth => vk::Filter::LINEAR,
             crate::config::Filter::Sharp => vk::Filter::NEAREST,
         };

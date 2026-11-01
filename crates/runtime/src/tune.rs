@@ -1782,8 +1782,12 @@ pub const BIND_AFTER_COPIES: usize = 266;
 /// written back at once -- held, their later readback copied the replaced
 /// window's freed memory and lost the device, STATUS gap 7). A/B only.
 pub const LAZY_DEAD_WINDOW: usize = 267;
+/// Anisotropic filtering forced on the title's mipmapped, linearly filtered
+/// samplers (`gpu::resources::Samplers`; not shadow compares): the largest
+/// anisotropy, 2-16; 0 the title's own; -1 settings.txt `texture_filtering`.
+pub const ANISO: usize = 268;
 
-const TABLE: [(&str, &str, i64); 268] = [
+const TABLE: [(&str, &str, i64); 269] = [
     ("inbatch", "SOTC_INBATCH_WAITS", 1),
     ("batch_max", "SOTC_BATCH_MAX", 128),
     ("batch_idle", "SOTC_BATCH_IDLE", 64),
@@ -2052,6 +2056,7 @@ const TABLE: [(&str, &str, i64); 268] = [
     ("lazy_moved", "SOTC_LAZY_MOVED", 0),
     ("bind_after_copies", "SOTC_BIND_AFTER_COPIES", 1),
     ("lazy_dead_window", "SOTC_LAZY_DEAD_WINDOW", 0),
+    ("aniso", "SOTC_ANISO", -1),
 ];
 const UNSET: i64 = i64::MIN;
 static VALUES: [AtomicI64; TABLE.len()] = [const { AtomicI64::new(UNSET) }; TABLE.len()];

@@ -43,6 +43,58 @@ pub fn settings() -> &'static Settings {
     SETTINGS.get_or_init(Settings::default)
 }
 
+// Settings the PC menu changes while the game runs (0: settings.txt's).
+static LIVE_VSYNC: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+static LIVE_SCALING: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+static LIVE_FILTER: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// V-sync in force (the PC menu's change, else settings.txt's).
+pub fn vsync() -> VSync {
+    match LIVE_VSYNC.load(Ordering::Relaxed) {
+        1 => VSync::On,
+        2 => VSync::Off,
+        3 => VSync::Fast,
+        _ => settings().vsync,
+    }
+}
+
+pub fn set_vsync(v: VSync) {
+    LIVE_VSYNC.store(
+        match v {
+            VSync::On => 1,
+            VSync::Off => 2,
+            VSync::Fast => 3,
+        },
+        Ordering::Relaxed,
+    );
+}
+
+/// Scaling in force (the PC menu's change, else settings.txt's).
+pub fn scaling() -> Scaling {
+    match LIVE_SCALING.load(Ordering::Relaxed) {
+        1 => Scaling::Fit,
+        2 => Scaling::Stretch,
+        _ => settings().scaling,
+    }
+}
+
+pub fn set_scaling(s: Scaling) {
+    LIVE_SCALING.store(if s == Scaling::Stretch { 2 } else { 1 }, Ordering::Relaxed);
+}
+
+/// The scaling filter in force (the PC menu's change, else settings.txt's).
+pub fn filter() -> Filter {
+    match LIVE_FILTER.load(Ordering::Relaxed) {
+        1 => Filter::Smooth,
+        2 => Filter::Sharp,
+        _ => settings().filter,
+    }
+}
+
+pub fn set_filter(f: Filter) {
+    LIVE_FILTER.store(if f == Filter::Sharp { 2 } else { 1 }, Ordering::Relaxed);
+}
+
 pub fn safe_mode() -> bool {
     SAFE_MODE.load(Ordering::Relaxed)
 }

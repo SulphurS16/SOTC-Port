@@ -428,9 +428,11 @@ fn mouse_sample(s: &Bindings, m: &mut MouseState, in_menu: bool) -> ((f32, f32),
         let rad = DEG_PER_COUNT.to_radians();
         m.rs = (0.0, 0.0);
         if !captured || !s.mouse_look {
-        } else if crate::title_patches::add_camera_turn(-(dx as f32) * rad * sx, -(dy as f32) * rad * sy) {
+        } else if !crate::photo::free_camera() && crate::title_patches::add_camera_turn(-(dx as f32) * rad * sx, -(dy as f32) * rad * sy) {
             // Straight into the game camera (right: turn right; forward: look up).
-        } else if !crate::title_patches::camera_hooked() {
+        } else if crate::photo::free_camera() || !crate::title_patches::camera_hooked() {
+            // (The free camera -- the game's debug camera -- turns by the
+            // right stick only.)
             // (No camera hook - another executable, SOTC_MOUSE_CAMERA=0: the
             // right stick is the only way.)
             let secs = (dt.min(250.0) / 1000.0) as f32;
@@ -554,6 +556,8 @@ fn keyboard_mouse(st: &mut PadState) {
     let mut dirs: Vec<Stick> = Vec::new();
     let mut walk = false;
     let mut pause = false;
+    // (The photo tools' keys: bit 0 photo mode, 1 free camera, 2 screenshot.)
+    let mut photo = 0u32;
     for (control, inputs) in &s.map {
         if !inputs.iter().any(active) {
             continue;
@@ -563,7 +567,25 @@ fn keyboard_mouse(st: &mut PadState) {
             Control::Stick(d) => dirs.push(d),
             Control::Walk => walk = true,
             Control::PauseBack => pause = true,
+            Control::PhotoMode => photo |= 1,
+            Control::FreeCamera => photo |= 2,
+            Control::Screenshot => photo |= 4,
         }
+    }
+    {
+        // (Acted on when they go down.)
+        static HELD: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let down = photo & !HELD.swap(photo, std::sync::atomic::Ordering::Relaxed);
+        if down & 1 != 0 && !in_menu {
+            crate::photo::photo_mode();
+        }
+        if down & 2 != 0 && !in_menu {
+            crate::photo::toggle_free_camera();
+        }
+        if down & 4 != 0 {
+            crate::photo::screenshot();
+        }
+        st.buttons |= crate::photo::buttons();
     }
     // Pause / back: decided when it goes down.
     if pause {

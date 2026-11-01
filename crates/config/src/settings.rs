@@ -322,6 +322,8 @@ pub struct Settings {
     pub depth_of_field: bool,
     pub bloom: bool,
     pub anti_aliasing: AntiAliasing,
+    /// Anisotropic filtering forced on the game's textures: 2-16, 0 the game's own.
+    pub texture_filtering: u32,
     pub language: Language,
     pub game_dir: Option<PathBuf>,
     pub update_dir: Option<PathBuf>,
@@ -352,6 +354,7 @@ impl Default for Settings {
             depth_of_field: true,
             bloom: true,
             anti_aliasing: AntiAliasing::Game,
+            texture_filtering: 0,
             language: Language::English,
             game_dir: None,
             update_dir: None,
@@ -425,6 +428,9 @@ bloom = on
 # Anti-aliasing: game (its own temporal AA), fsr, dlss or xess -- at the same
 # render resolution (image quality, not frame rate).
 anti_aliasing = game
+# Texture filtering: game (as on the PS4) or 2x, 4x, 8x, 16x anisotropic
+# filtering (sharper textures at an angle; 16x costs a little GPU time).
+texture_filtering = game
 # The console language the game is told. The game keeps a language setting
 # of its own (asked at its first start; Settings > Language in its main
 # menu), which decides once it exists. english, spanish, french, portuguese,
@@ -563,6 +569,13 @@ impl Settings {
                     Some(&a) => s.anti_aliasing = a,
                     None => errs.push(bad("game, fsr, dlss or xess")),
                 },
+                "texture_filtering" => match lv.trim_end_matches('x') {
+                    "game" | "" => s.texture_filtering = 0,
+                    n => match num(n).filter(|n| [2, 4, 8, 16].contains(n)) {
+                        Some(n) => s.texture_filtering = n,
+                        None => errs.push(bad("game, 2x, 4x, 8x or 16x")),
+                    },
+                },
                 // (The first four also by their first two letters, as before.)
                 "language" => match Language::ALL.iter().enumerate().find(|&(i, l)| l.key() == lv || (i < 4 && l.key()[..2] == lv)) {
                     Some((_, &l)) => s.language = l,
@@ -634,6 +647,7 @@ impl Settings {
         f.set("depth_of_field", on_off(self.depth_of_field));
         f.set("bloom", on_off(self.bloom));
         f.set("anti_aliasing", self.anti_aliasing.key());
+        f.set("texture_filtering", &if self.texture_filtering == 0 { "game".to_string() } else { format!("{}x", self.texture_filtering) });
         f.set("language", self.language.key());
         f.set("game_dir", &self.game_dir.as_ref().map(|p| p.display().to_string()).unwrap_or_default());
         f.set("update_dir", &self.update_dir.as_ref().map(|p| p.display().to_string()).unwrap_or_default());
