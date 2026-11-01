@@ -100,6 +100,21 @@ pub fn checkpoint(cmd: vk::CommandBuffer, text: String) {
     crate::gpu::rec::REC.raw(move |_| unsafe { cp.cmd_set_checkpoint(cmd, seq as usize as *const std::ffi::c_void) });
 }
 
+/// `checkpoint` in a command buffer its caller records itself, not through
+/// the recorder (the lazy write-back readbacks' copies, `lazywb::stage`).
+pub fn checkpoint_now(cmd: vk::CommandBuffer, text: impl FnOnce() -> String) {
+    let Some(cp) = try_ctx().and_then(|c| c.checkpoints.as_ref()) else { return };
+    let seq = DIAG_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    {
+        let mut n = DIAG_NOTES.lock();
+        n.push_back((seq, text()));
+        if n.len() > 1 << 16 {
+            n.pop_front();
+        }
+    }
+    unsafe { cp.cmd_set_checkpoint(cmd, seq as usize as *const std::ffi::c_void) };
+}
+
 /// `SOTC_VRAM_MIB=<n>`: this process's device-local budget at most n MiB --
 /// a smaller card's eviction pressure, simulated (allocations past it still
 /// succeed here, where a card with that much would page; tested
@@ -126,21 +141,33 @@ pub fn report_device_lost() {
             crate::error!("device lost (SOTC_GPU_DIAG=1 for the driver's fault report and checkpoints)");
         }
         if let Some(cp) = &c.checkpoints {
-            let q = *c.queue.lock();
-            let n = cp.get_queue_checkpoint_data_len(q);
-            let mut data = vec![vk::CheckpointDataNV::default(); n];
-            cp.get_queue_checkpoint_data(q, &mut data);
             let notes = DIAG_NOTES.lock();
-            let mut last = 0;
-            for d in &data {
-                let seq = d.p_checkpoint_marker as usize as u64;
-                let text = notes.iter().find(|(s, _)| *s == seq).map(|(_, t)| t.as_str()).unwrap_or("?");
-                crate::error!("last checkpoint at {:?}: #{seq} {text}", d.stage);
-                last = last.max(seq);
-            }
-            // (A checkpoint follows its command: the hang is in a command recorded after it.)
-            for (s, t) in notes.iter().filter(|(s, _)| *s > last).take(8) {
-                crate::error!("  recorded after it: #{s} {t}");
+            // (The main queue, then the readback queue's copies, `lazywb`: a
+            // loss on 2026-11-01 left nothing in flight on the main queue
+            // while a readback's copy never completed.)
+            let rb = c.readback_queue.as_ref().and_then(|m| m.try_lock().map(|q| *q));
+            for (name, q) in [("main", Some(*c.queue.lock())), ("readback", rb)] {
+                let Some(q) = q else { continue };
+                let n = cp.get_queue_checkpoint_data_len(q);
+                let mut data = vec![vk::CheckpointDataNV::default(); n];
+                cp.get_queue_checkpoint_data(q, &mut data);
+                if data.is_empty() {
+                    crate::error!("no checkpoint in flight on the {name} queue");
+                    continue;
+                }
+                let mut last = 0;
+                for d in &data {
+                    let seq = d.p_checkpoint_marker as usize as u64;
+                    let text = notes.iter().find(|(s, _)| *s == seq).map(|(_, t)| t.as_str()).unwrap_or("?");
+                    crate::error!("last checkpoint on the {name} queue at {:?}: #{seq} {text}", d.stage);
+                    last = last.max(seq);
+                }
+                // (A checkpoint follows its command: the hang is in a command recorded after it.)
+                if name == "main" {
+                    for (s, t) in notes.iter().filter(|(s, _)| *s > last).take(8) {
+                        crate::error!("  recorded after it: #{s} {t}");
+                    }
+                }
             }
         }
         // (Checkpoints first, logged and flushed: the fault query below

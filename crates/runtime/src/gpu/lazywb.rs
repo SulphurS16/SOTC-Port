@@ -575,7 +575,13 @@ fn stage(rb: &mut Option<Readback>, buf: vk::Buffer, off: u64, size: u64, queue:
         c.device.begin_command_buffer(rb.cmd, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)).map_err(|e| e.to_string())?;
         let before = vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::MEMORY_WRITE).dst_access_mask(vk::AccessFlags::TRANSFER_READ);
         c.device.cmd_pipeline_barrier(rb.cmd, vk::PipelineStageFlags::ALL_COMMANDS, vk::PipelineStageFlags::TRANSFER, vk::DependencyFlags::empty(), &[before], &[], &[]);
+        // (SOTC_GPU_DIAG: the copy between two checkpoints -- two of three
+        // device losses on 2026-11-01 followed a readback whose copy never
+        // completed.)
+        let on = if queue.is_some() { "readback" } else { "main" };
+        super::vk::checkpoint_now(rb.cmd, || format!("lazy readback copy of {buf:?} +{off:#x} {size:#x} on the {on} queue begins"));
         c.device.cmd_copy_buffer(rb.cmd, buf, sb, &[vk::BufferCopy { src_offset: off, dst_offset: 0, size }]);
+        super::vk::checkpoint_now(rb.cmd, || format!("lazy readback copy of {buf:?} +{off:#x} {size:#x} done"));
         let after = vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::TRANSFER_WRITE).dst_access_mask(vk::AccessFlags::HOST_READ);
         c.device.cmd_pipeline_barrier(rb.cmd, vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::HOST, vk::DependencyFlags::empty(), &[after], &[], &[]);
         c.device.end_command_buffer(rb.cmd).map_err(|e| e.to_string())?;
