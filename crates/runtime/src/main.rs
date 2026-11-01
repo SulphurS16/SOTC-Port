@@ -542,6 +542,31 @@ fn poll_control(path: &Path, offset: &mut u64) {
                 *exception::BREAK_PEEK.lock() = if spec.is_empty() || spec == "-" { None } else { Some(spec) };
                 Ok(())
             }
+            "breaksave" => {
+                // `breaksave <ptr expr> <len expr> [match <text>] [follow <n>]
+                // [max <n>]` / `breaksave -`: guest bytes saved at each
+                // breakpoint hit (exception::BreakSave), default max 64.
+                let ptr = parts.next().unwrap_or("").to_string();
+                if ptr == "-" || ptr.is_empty() {
+                    *exception::BREAK_SAVE.lock() = None;
+                    Ok(())
+                } else {
+                    let len = parts.next().unwrap_or("").to_string();
+                    let (mut matching, mut follow, mut max) = (None, 0u32, 64u32);
+                    while let Some(k) = parts.next() {
+                        let v = parts.next().unwrap_or("");
+                        match k {
+                            "match" => matching = Some(v.as_bytes().to_vec()),
+                            "follow" => follow = v.parse().unwrap_or(0),
+                            "max" => max = v.parse().unwrap_or(64),
+                            _ => {}
+                        }
+                    }
+                    info!("breaksave armed: [{ptr}, +{len}) match {:?} follow {follow} max {max}", matching.as_deref().map(String::from_utf8_lossy));
+                    *exception::BREAK_SAVE.lock() = Some(exception::BreakSave::new(ptr, len, matching, follow, max));
+                    Ok(())
+                }
+            }
             "watch" => {
                 // `watch <addr> [hex len]` (address expressions as for peek;
                 // default 8 bytes) or `watch -`: data watchpoint, see

@@ -280,6 +280,69 @@ pub static BREAKPOINTS: parking_lot::Mutex<Vec<(u64, u64, u8, bool)>> = parking_
 /// None: `SOTC_BREAK_PEEK`.
 pub static BREAK_PEEK: parking_lot::Mutex<Option<String>> = parking_lot::Mutex::new(None);
 
+/// `breaksave <ptr expr> <len expr> [match <text>] [follow <n>] [max <n>]`
+/// (control): at each breakpoint hit, the guest bytes [ptr, ptr+len) --
+/// expressions as `breakpeek`'s -- saved to `<run>/breaksave/` (with a
+/// match: only buffers holding that text, and the `follow` hits after each
+/// such one), at most `max` files. Reads the title's data as its code
+/// leaves it, e.g. each block its archive reader decompressed.
+pub struct BreakSave {
+    pub ptr: String,
+    pub len: String,
+    pub matching: Option<Vec<u8>>,
+    pub follow: u32,
+    pub max: u32,
+    following: u32,
+    saved: u32,
+}
+
+impl BreakSave {
+    pub fn new(ptr: String, len: String, matching: Option<Vec<u8>>, follow: u32, max: u32) -> BreakSave {
+        BreakSave { ptr, len, matching, follow, max, following: 0, saved: 0 }
+    }
+}
+
+pub static BREAK_SAVE: parking_lot::Mutex<Option<BreakSave>> = parking_lot::Mutex::new(None);
+
+/// `BREAK_SAVE` at hit `n` of breakpoint `bp`, with the thread's registers.
+unsafe fn break_save(bp: u64, n: u64, regs: &[(&str, u64)]) {
+    let mut g = BREAK_SAVE.lock();
+    let Some(s) = g.as_mut() else { return };
+    if s.saved >= s.max {
+        return;
+    }
+    let (Some(ptr), Some(len)) = (unsafe { eval_peek(&s.ptr, regs) }, unsafe { eval_peek(&s.len, regs) }) else { return };
+    if len == 0 || len > 64 << 20 || !crate::mem::is_guest(ptr, len) {
+        return;
+    }
+    let data = unsafe { std::slice::from_raw_parts(ptr as *const u8, len as usize) };
+    let take = match &s.matching {
+        None => true,
+        Some(m) if data.windows(m.len()).any(|w| w == m.as_slice()) => {
+            s.following = s.follow;
+            true
+        }
+        Some(_) if s.following > 0 => {
+            s.following -= 1;
+            true
+        }
+        Some(_) => false,
+    };
+    if !take {
+        return;
+    }
+    let Some(dir) = crate::run_dir().map(|d| d.join("breaksave")) else { return };
+    let _ = std::fs::create_dir_all(&dir);
+    let name = dir.join(format!("{:04}_{:x}_hit{n}_{ptr:x}_{len:x}.bin", s.saved, bp));
+    match std::fs::write(&name, data) {
+        Ok(()) => {
+            s.saved += 1;
+            crate::info!("breaksave: {len:#x} bytes at {ptr:#x} (hit {n}) -> {}", name.display());
+        }
+        Err(e) => crate::warn!("breaksave: {}: {e}", name.display()),
+    }
+}
+
 /// `SOTC_BREAK_STATS=1`: hits are counted per (breakpoint, caller chain) instead
 /// of being logged one by one (logging slows the title enough to change its
 /// behavior); `dump_break_stats` prints and resets the table.
@@ -871,6 +934,27 @@ unsafe fn handle_breakpoint(ctx: &mut CONTEXT) -> bool {
         if *(bp as *const u8) != 0xCC && rip == bp {
             // Restored by another thread's step: just execute the instruction.
             return true;
+        }
+        if BREAK_SAVE.lock().is_some() {
+            let regs = [
+                ("rdi", ctx.Rdi),
+                ("rsi", ctx.Rsi),
+                ("rdx", ctx.Rdx),
+                ("rcx", ctx.Rcx),
+                ("r8", ctx.R8),
+                ("r9", ctx.R9),
+                ("r10", ctx.R10),
+                ("r11", ctx.R11),
+                ("rsp", ctx.Rsp),
+                ("rax", ctx.Rax),
+                ("rbx", ctx.Rbx),
+                ("rbp", ctx.Rbp),
+                ("r12", ctx.R12),
+                ("r13", ctx.R13),
+                ("r14", ctx.R14),
+                ("r15", ctx.R15),
+            ];
+            break_save(bp, n, &regs);
         }
         if break_stats_enabled() {
             // Return address (meaningful at function entries) and rbp chain.
