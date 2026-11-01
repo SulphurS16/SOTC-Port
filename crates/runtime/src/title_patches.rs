@@ -287,8 +287,35 @@ fn patch_render_size_neo(p: &mut Patcher, w: u32, h: u32) {
             p.image[i + 1..i + 5].copy_from_slice(&(if width { w } else { h }).to_le_bytes());
         }
     }
+    patch_rt_heap(p, w, h);
     set_hud_scale(w, h);
     crate::info!("render size: PS4 Pro path at {w}x{h}, fixed (its dynamic resolution's lower bound raised to it), displayed at {w}x{h}");
+}
+
+/// The Pro path's render-target heap ("RTAllocator"): `mov eax,23D10000h`
+/// at 0x9b760, 573 MiB (the base path's `mov esi,14280000h`, 322 MiB) --
+/// sized for the title's own 2560x1440: at 3616x1016 its targets took 525
+/// MiB of it ("RenderTargets are overallocating memory", run
+/// 20261101-203646), at 3840x1080 one allocation failed and the title
+/// stopped (`int 41h`, runs -203351, -210026). Scaled with the render size's
+/// pixels; the title's direct memory grows by as much (`mem::add_dmem`), so
+/// its other heaps keep theirs.
+const RT_HEAP: (u64, u32) = (0x9b760, 0x23D1_0000);
+
+fn patch_rt_heap(p: &mut Patcher, w: u32, h: u32) {
+    let (off, own) = RT_HEAP;
+    let i = off as usize;
+    if p.image.get(i) != Some(&0xb8) || p.image.get(i + 1..i + 5).is_none_or(|b| b != own.to_le_bytes()) {
+        crate::warn!("render size: the title's render-target heap is not as expected: sizes above 2560x1440 may not fit");
+        return;
+    }
+    let need = (own as u64 * w as u64 * h as u64).div_ceil(2560 * 1440).next_multiple_of(0x10000);
+    if need <= own as u64 || need > u32::MAX as u64 {
+        return;
+    }
+    p.image[i + 1..i + 5].copy_from_slice(&(need as u32).to_le_bytes());
+    crate::mem::add_dmem(need - own as u64);
+    crate::info!("render size: the title's render-target heap {} MiB instead of {} (its direct memory as much larger)", need >> 20, own >> 20);
 }
 
 /// The frame-rate mode switched while the game runs (the PC menu): the title's
