@@ -498,12 +498,34 @@ fn windowed_client(m: &Monitor) -> (i32, i32) {
     (w as i32, h as i32)
 }
 
+/// The most pixels a frame the title renders may have: its PS4 Pro path holds
+/// its render targets in a heap made for its own 2560x1440 -- at 3840x1080
+/// (12% more) creating its particle targets faulted at start (run
+/// 20261101-203351), 2560x1080 and 2560x1440 run.
+pub const RENDER_PIXELS_MAX: u64 = 2560 * 1440;
+
 /// The size the game renders at (fixed when its executable loads,
-/// `title_patches::patch_render_size`): the setting `render_resolution`
-/// (development override SOTC_RENDER_SIZE), or the display -- the exclusive
-/// mode, the monitor (borderless) or the window's client area (windowed) --
-/// in the shape of the setting `aspect_ratio` (the display's own by default).
+/// `title_patches::patch_render_size`): `render_size_wanted`, scaled down to
+/// `RENDER_PIXELS_MAX` pixels, its shape kept (the presenter scales it to the
+/// display).
 pub fn render_size() -> (u32, u32) {
+    let (w, h) = render_size_wanted();
+    let n = w as u64 * h as u64;
+    if n <= RENDER_PIXELS_MAX {
+        return (w, h);
+    }
+    let k = (RENDER_PIXELS_MAX as f64 / n as f64).sqrt();
+    let c = (((w as f64 * k) as u32) & !7, ((h as f64 * k) as u32) & !7);
+    static LOGGED: std::sync::Once = std::sync::Once::new();
+    LOGGED.call_once(|| crate::info!("render size: {w}x{h} is more than the title's targets hold: {}x{} instead", c.0, c.1));
+    c
+}
+
+/// The setting `render_resolution` (development override SOTC_RENDER_SIZE),
+/// or the display -- the exclusive mode, the monitor (borderless) or the
+/// window's client area (windowed) -- in the shape of the setting
+/// `aspect_ratio` (the display's own by default).
+fn render_size_wanted() -> (u32, u32) {
     use sotc_config::settings::{render_size_ok, render_size_shaped};
     let dev = std::env::var("SOTC_RENDER_SIZE").ok().and_then(|v| {
         let (w, h) = v.split_once('x')?;
