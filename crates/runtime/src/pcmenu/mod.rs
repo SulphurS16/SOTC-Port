@@ -15,6 +15,7 @@
 pub mod hooks;
 pub mod oodle;
 pub mod pointer;
+pub mod saves;
 pub mod scene;
 
 use crate::hle::kernel::vpak;
@@ -44,6 +45,8 @@ pub enum Kind {
     Choice(Vec<(String, String)>),
     /// Opens a page (index into `Menu::pages`).
     Page(usize),
+    /// A button doing something (`saves::action`).
+    Action,
 }
 
 /// Where a row's value lives.
@@ -141,6 +144,14 @@ impl Builder {
         let label = self.text(format!("PC_O_{}", name.to_ascii_uppercase()), label);
         let tooltip = Some(self.text(format!("PC_T_{}", name.to_ascii_uppercase()), tooltip));
         self.rows.push(Row { id: name.into(), label, tooltip, kind: Kind::Page(page), effect: Effect::Now, store: Store::Settings });
+        self.rows.len() - 1
+    }
+
+    /// A button row (`Kind::Action`, its id the action's).
+    fn action(&mut self, id: &str, label: &str, tooltip: &str) -> usize {
+        let label = self.text(format!("PC_O_{}", id.to_ascii_uppercase()), label);
+        let tooltip = Some(self.text(format!("PC_T_{}", id.to_ascii_uppercase()), tooltip));
+        self.rows.push(Row { id: id.into(), label, tooltip, kind: Kind::Action, effect: Effect::Now, store: Store::Settings });
         self.rows.len() - 1
     }
 
@@ -261,6 +272,15 @@ fn build() -> Menu {
         &vals(&[("on", "On"), ("off", "Off"), ("fast", "Fast")]),
         Effect::Now,
     ));
+    pc.push(b.choice(
+        "low_latency",
+        "Low Latency",
+        Some(
+            "Less input lag: each frame starts only as the graphics card is ready for it. NVIDIA Reflex, AMD Anti-Lag 2, or else the port's own frame limit (Intel's XeLL has no Vulkan version). Boost: with Reflex, higher clocks too.",
+        ),
+        &vals(&[("off", "Off"), ("on", "On"), ("boost", "On + Boost")]),
+        Effect::Now,
+    ));
     let aa: Vec<(String, String)> = AntiAliasing::ALL
         .iter()
         .map(|a| {
@@ -317,6 +337,25 @@ fn build() -> Menu {
         Effect::Now,
     ));
     pc.push(b.page_row(1, "kbm", "Keyboard and Mouse", "The mouse's settings and the keys and buttons of each control."));
+    pc.push(b.page_row(2, "saves", "Saves", "The save folder, automatic backups, and saves imported from a PS4."));
+
+    let saves = vec![
+        b.action("save_folder", "Save Folder", "Choose the folder for your saves (they are copied there)."),
+        b.action("open_saves", "Open Save Folder", "Shows your saves in Explorer."),
+        b.choice(
+            "save_backups",
+            "Automatic Backups",
+            Some("A dated copy of each save the game writes, at most every five minutes, the newest 20 kept."),
+            &vals(ON_OFF),
+            Effect::Now,
+        ),
+        b.action("open_backups", "Open Backups Folder", "Shows the backups in Explorer. To go back to one, import it."),
+        b.action(
+            "import_saves",
+            "Import Saves",
+            "A decrypted PS4 save (its folder, as a PS4 save tool exports it), a folder of saves or a backup: put in place the next time the game starts.",
+        ),
+    ];
 
     // The keyboard and mouse page: input.txt.
     let mut input = sotc_config::kv::KvFile::parse("");
@@ -360,7 +399,12 @@ fn build() -> Menu {
 
     let title = b.text("PC_TITLE".into(), "PC");
     let kbm_title = b.text("PC_TITLE_KBM".into(), "Keyboard and Mouse");
-    let pages = vec![Page { name: "PCSettings".into(), title, rows: pc }, Page { name: "PCKeyboardMouse".into(), title: kbm_title, rows: kbm }];
+    let saves_title = b.text("PC_TITLE_SAVES".into(), "Saves");
+    let pages = vec![
+        Page { name: "PCSettings".into(), title, rows: pc },
+        Page { name: "PCKeyboardMouse".into(), title: kbm_title, rows: kbm },
+        Page { name: "PCSaves".into(), title: saves_title, rows: saves },
+    ];
     let values = b
         .rows
         .iter()
@@ -386,12 +430,24 @@ pub fn event_hash(page: &str) -> u32 {
     bpdata::scene::crc32(&format!("pcmenu/page/{page}"))
 }
 
+pub fn action_hash(id: &str) -> u32 {
+    bpdata::scene::crc32(&format!("pcmenu/action/{id}"))
+}
+
+/// The action rows, in event order (after the pages').
+fn actions(m: &Menu) -> impl Iterator<Item = &Row> {
+    m.rows.iter().filter(|r| matches!(r.kind, Kind::Action))
+}
+
 pub fn option_for_hash(h: u32) -> Option<u32> {
     menu()?.rows.iter().position(|r| matches!(r.kind, Kind::Choice(_)) && option_hash(&r.id) == h).map(|i| i as u32)
 }
 
+/// Events: the pages', then the action rows'.
 pub fn event_for_hash(h: u32) -> Option<u32> {
-    menu()?.pages.iter().position(|p| event_hash(&p.name) == h).map(|i| i as u32)
+    let m = menu()?;
+    let page = m.pages.iter().position(|p| event_hash(&p.name) == h);
+    page.or_else(|| actions(m).position(|r| action_hash(&r.id) == h).map(|i| m.pages.len() + i)).map(|i| i as u32)
 }
 
 pub fn value(i: u32) -> u32 {
@@ -418,7 +474,7 @@ pub fn value_key(i: u32, v: u32) -> Option<&'static str> {
     }
     match &r.kind {
         Kind::Choice(vals) => vals.get(v as usize).map(|(_, k)| k.as_str()),
-        Kind::Page(_) => None,
+        Kind::Page(_) | Kind::Action => None,
     }
 }
 
@@ -450,12 +506,19 @@ pub fn capture_input(input: sotc_config::bindings::Input) -> bool {
     true
 }
 
-/// A page event: the page's NUL-terminated name, or 0.
+/// An event: a page's NUL-terminated name, or 0 (an action row's, done here).
 pub fn event(ev: u32) -> u64 {
     static NAMES: OnceLock<Vec<std::ffi::CString>> = OnceLock::new();
     let Some(m) = menu() else { return 0 };
     let names = NAMES.get_or_init(|| m.pages.iter().map(|p| std::ffi::CString::new(p.name.as_str()).unwrap()).collect());
-    names.get(ev as usize).map_or(0, |n| n.as_ptr() as u64)
+    if let Some(n) = names.get(ev as usize) {
+        return n.as_ptr() as u64;
+    }
+    if let Some(r) = actions(m).nth(ev as usize - m.pages.len()) {
+        crate::info!("PC menu: {}", r.id);
+        saves::action(&r.id);
+    }
+    0
 }
 
 /// A row's new value (the title's SetValue on its UI thread, or its apply on
@@ -555,6 +618,12 @@ fn live(m: &Menu, id: &str, setting: &str) {
         "new_shaders" => {
             let _ = crate::tune::set("new_shaders", if setting == "skip" { "1" } else { "0" });
         }
+        "save_backups" => crate::hle::libs::savedata::set_auto_backups(setting == "on"),
+        "low_latency" => crate::latency::set_mode(match setting {
+            "on" => sotc_config::settings::LowLatency::On,
+            "boost" => sotc_config::settings::LowLatency::Boost,
+            _ => sotc_config::settings::LowLatency::Off,
+        }),
         "texture_filtering" => {
             let _ = crate::tune::set("aniso", if setting == "game" { "0" } else { setting.trim_end_matches('x') });
         }
@@ -611,6 +680,7 @@ fn build_scene(orig: &[u8]) -> Result<Vec<u8>, String> {
                     let (kind, hash) = match r.kind {
                         Kind::Choice(_) => (scene::RowKind::Choice, option_hash(&r.id)),
                         Kind::Page(pg) => (scene::RowKind::Button, event_hash(&m.pages[pg].name)),
+                        Kind::Action => (scene::RowKind::Button, action_hash(&r.id)),
                     };
                     scene::RowSpec { name: format!("PC_{}", r.id), kind, label: r.label.clone(), tooltip: r.tooltip.clone(), hash }
                 })

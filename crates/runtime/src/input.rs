@@ -445,6 +445,9 @@ fn mouse_sample(s: &Bindings, m: &mut MouseState, in_menu: bool) -> ((f32, f32),
         }
         if wheel != 0 {
             m.wheel_menu = in_menu && s.menu_mouse;
+            if m.wheel_menu {
+                crate::info!("input: wheel {wheel} in a menu");
+            }
         }
         if wheel > 0 {
             m.wheel_up_until = now + WHEEL_PRESS_MS;

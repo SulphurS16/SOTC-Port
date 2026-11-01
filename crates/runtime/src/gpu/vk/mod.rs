@@ -1,5 +1,6 @@
 //! Vulkan device context shared by the renderer and the presenter.
 
+pub mod latency;
 pub mod present;
 pub mod requirements;
 pub mod window;
@@ -598,6 +599,31 @@ pub fn init() -> Result<(), String> {
         if checkpoints {
             dexts.push(ash::nv::device_diagnostic_checkpoints::NAME.as_ptr());
         }
+        // Lower input lag (`latency`): NVIDIA Reflex (VK_NV_low_latency2,
+        // present ids from VK_KHR_present_id) or AMD Anti-Lag 2.
+        let want_reflex = has_ext(ash::nv::low_latency2::NAME) && has_ext(ash::khr::present_id::NAME);
+        let want_anti_lag = has_ext(latency::ANTI_LAG_NAME);
+        let mut pid_supported = vk::PhysicalDevicePresentIdFeaturesKHR::default();
+        let mut al_supported = latency::AntiLagFeatures::new(false);
+        if want_reflex || want_anti_lag {
+            let mut f2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut pid_supported);
+            if want_anti_lag {
+                al_supported.p_next = f2.p_next;
+                f2.p_next = &mut al_supported as *mut latency::AntiLagFeatures as *mut std::ffi::c_void;
+            }
+            instance.get_physical_device_features2(pdev, &mut f2);
+        }
+        let reflex = want_reflex && pid_supported.present_id != 0;
+        let anti_lag = !reflex && want_anti_lag && al_supported.anti_lag != 0;
+        let mut pid_features = vk::PhysicalDevicePresentIdFeaturesKHR::default().present_id(true);
+        let mut al_features = latency::AntiLagFeatures::new(true);
+        if reflex {
+            dexts.push(ash::nv::low_latency2::NAME.as_ptr());
+            dexts.push(ash::khr::present_id::NAME.as_ptr());
+        }
+        if anti_lag {
+            dexts.push(latency::ANTI_LAG_NAME.as_ptr());
+        }
         let mut dci = vk::DeviceCreateInfo::default()
             .queue_create_infos(&qci)
             .enabled_extension_names(&dexts)
@@ -618,6 +644,13 @@ pub fn init() -> Result<(), String> {
         }
         if max_reconverge {
             dci = dci.push_next(&mut mr_features).push_next(&mut sucf_features);
+        }
+        if reflex {
+            dci = dci.push_next(&mut pid_features);
+        }
+        if anti_lag {
+            al_features.p_next = dci.p_next as *mut std::ffi::c_void;
+            dci.p_next = &al_features as *const latency::AntiLagFeatures as *const std::ffi::c_void;
         }
         let device = instance.create_device(pdev, &dci, None).map_err(|e| format!("vkCreateDevice: {e}"))?;
         crate::info!("Vulkan diagnostics: device fault reports {device_fault}, checkpoints {checkpoints} (SOTC_GPU_DIAG); fragment shader barycentrics {barycentric}; maximal reconvergence {max_reconverge}");
@@ -703,6 +736,7 @@ pub fn init() -> Result<(), String> {
             );
         }
         CTX.set(ctx).ok();
+        latency::init(self::ctx(), reflex, anti_lag);
         Ok(())
     }
 }

@@ -183,6 +183,8 @@ fn vblank_thread() {
         }
         let mut fired: Vec<(u64, u64, i64)> = Vec::new();
         let mut show: Option<(DisplayBuffer, u64, Option<crate::pacing::FlipTiming>, Duration)> = None;
+        // (A flip of the title's frames: `latency` counts it presented.)
+        let mut gpu_flip = false;
         {
             let mut g = PORT.lock();
             let Some(p) = g.as_mut() else { continue };
@@ -201,6 +203,7 @@ fn vblank_thread() {
                     });
                 }
                 let f = p.pending.pop_front().unwrap();
+                gpu_flip = f.gpu;
                 if f.index >= 0 {
                     p.pending_per_buffer[f.index as usize] -= 1;
                 }
@@ -230,6 +233,9 @@ fn vblank_thread() {
             if let Some((lock_wait, present, prof)) = present_buffer(&b) {
                 crate::pacing::presented(n, lock_wait, present, prof, crate::title_patches::guest_frame_ms(), timing, flip_wait);
             }
+        }
+        if gpu_flip {
+            crate::latency::presented();
         }
         if !fired.is_empty() {
             // (SOTC_PERF frame boundary: when the title learns of the flip.)
@@ -285,6 +291,7 @@ pub fn gpu_flip_requested(handle: i32) {
 
 /// Flip requested by the GPU after its command buffers completed.
 pub fn gpu_flip(handle: i32, index: i32, _mode: u32, arg: i64, timing: crate::pacing::FlipTiming) {
+    crate::latency::flip_reached();
     let r = submit_flip(handle, index, arg, true, Some(timing));
     if r != 0 {
         crate::error!("GPU flip of buffer {index} failed: {r:#x}");

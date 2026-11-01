@@ -108,6 +108,14 @@ impl Paths {
         self.user.join("save-backups")
     }
 
+    /// The saves and their backups: under settings.txt's `save_dir` when set.
+    pub fn save_dirs(&self, save_dir: Option<&Path>) -> (PathBuf, PathBuf) {
+        match save_dir {
+            Some(d) => (d.join("saves"), d.join("save-backups")),
+            None => (self.saves(), self.save_backups()),
+        }
+    }
+
     /// One directory per run (log, crash report, screenshots).
     pub fn logs(&self) -> PathBuf {
         match self.layout {

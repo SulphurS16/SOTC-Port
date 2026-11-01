@@ -115,6 +115,19 @@ pub fn rtld_exit_fn() -> u64 {
     rtld_exit_callback as usize as u64
 }
 
+/// Whether the title is told it runs on a PS4 Pro (`SOTC_NEO=1`: its Pro
+/// paths -- higher resolutions, more shadow cascades; experimental).
+pub fn neo_mode() -> bool {
+    static NEO: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *NEO.get_or_init(|| {
+        let on = std::env::var("SOTC_NEO").is_ok_and(|v| v == "1");
+        if on {
+            crate::info!("PS4 Pro mode: the title is told it runs on a PS4 Pro (SOTC_NEO=1)");
+        }
+        on
+    })
+}
+
 sysv! {
     fn __error() -> *mut i32 {
         match crate::thread::current() {
@@ -191,8 +204,8 @@ sysv! {
     }
     fn __pthread_cxa_finalize(info: u64) {}
     fn _is_signal_return(addr: u64) -> i32 { 0 }
-    fn sceKernelIsNeoMode() -> i32 { 0 }
-    fn sceKernelHasNeoMode() -> i32 { 0 }
+    fn sceKernelIsNeoMode() -> i32 { neo_mode() as i32 }
+    fn sceKernelHasNeoMode() -> i32 { neo_mode() as i32 }
     fn sceKernelGetCompiledSdkVersion(ver: *mut u32) -> i32 {
         if ver.is_null() { return sce(EINVAL); }
         *ver = SDK_VERSION.load(Ordering::Relaxed) as u32;

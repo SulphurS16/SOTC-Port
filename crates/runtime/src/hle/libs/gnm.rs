@@ -266,9 +266,14 @@ fn submit(count: u32, dcb: *const u64, dcb_sizes: *const u32, ccb: *const u64, c
     if let Some(f) = &s.flip {
         crate::hle::libs::videoout::gpu_flip_requested(f.handle);
     }
+    let flips = s.flip.is_some();
     // (After every CPU write the submission reads, ours included.)
     s.clock = gpu::clock_tick(0);
     gpu::submit(s);
+    if flips {
+        // (The title's frame ends here: low latency's wait, `latency`.)
+        crate::latency::frame_submitted();
+    }
     0
 }
 

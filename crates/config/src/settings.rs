@@ -257,6 +257,26 @@ pub enum NewShaders {
     Skip,
 }
 
+/// Lower input lag: the game's next frame starts only as the GPU is ready
+/// for it (NVIDIA Reflex, AMD Anti-Lag 2, else the port's own frame limit).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LowLatency {
+    Off,
+    On,
+    /// On, and the GPU's clocks kept up (Reflex's boost; elsewhere as On).
+    Boost,
+}
+
+impl LowLatency {
+    pub fn key(self) -> &'static str {
+        match self {
+            LowLatency::Off => "off",
+            LowLatency::On => "on",
+            LowLatency::Boost => "boost",
+        }
+    }
+}
+
 /// Render resolutions accepted (the tested range).
 pub const RENDER_MIN: (u32, u32) = (640, 360);
 pub const RENDER_MAX: (u32, u32) = (3840, 2160);
@@ -307,6 +327,7 @@ pub struct Settings {
     pub filter: Filter,
     pub frame_cap: FrameCap,
     pub new_shaders: NewShaders,
+    pub low_latency: LowLatency,
     /// Threads that record the graphics queue's long runs of draws beside
     /// its own (0 off, up to 4; None: auto, by the logical processor count).
     pub recording_threads: Option<u32>,
@@ -324,6 +345,10 @@ pub struct Settings {
     pub anti_aliasing: AntiAliasing,
     /// Anisotropic filtering forced on the game's textures: 2-16, 0 the game's own.
     pub texture_filtering: u32,
+    /// Timestamped copies of the saves the game writes.
+    pub save_backups: bool,
+    /// Where `saves` and `save-backups` live; None: the user folder.
+    pub save_dir: Option<PathBuf>,
     pub language: Language,
     pub game_dir: Option<PathBuf>,
     pub update_dir: Option<PathBuf>,
@@ -344,6 +369,7 @@ impl Default for Settings {
             filter: Filter::Smooth,
             frame_cap: FrameCap::Game,
             new_shaders: NewShaders::Wait,
+            low_latency: LowLatency::Off,
             recording_threads: Some(0),
             gpu: "auto".into(),
             volume: 100,
@@ -355,6 +381,8 @@ impl Default for Settings {
             bloom: true,
             anti_aliasing: AntiAliasing::Game,
             texture_filtering: 0,
+            save_backups: true,
+            save_dir: None,
             language: Language::English,
             game_dir: None,
             update_dir: None,
@@ -404,6 +432,10 @@ frame_cap = game
 # without that effect meanwhile (no pause, the effect may be missing for a
 # moment; effects whose results the game reads are always waited for).
 new_shaders = wait
+# Lower input lag: the game starts each frame only as the graphics card is
+# ready for it (NVIDIA Reflex, AMD Anti-Lag 2, or else the port's own frame
+# limit): off, on, or boost (on, with Reflex's higher clocks too).
+low_latency = off
 # Extra threads recording the game's long runs of draws beside the main one
 # (0-4 or auto; 0 = off). Same picture either way; they need free processor
 # cores. auto = 2 with 12 or more logical processors, else 0: on a
@@ -431,6 +463,11 @@ anti_aliasing = game
 # Texture filtering: game (as on the PS4) or 2x, 4x, 8x, 16x anisotropic
 # filtering (sharper textures at an angle; 16x costs a little GPU time).
 texture_filtering = game
+# Copies of the saves the game writes, with their date and time, in
+# save-backups beside the saves (the newest 20 kept): on or off.
+save_backups = on
+# The folder holding the saves and save-backups: empty = the user folder.
+save_dir =
 # The console language the game is told. The game keeps a language setting
 # of its own (asked at its first start; Settings > Language in its main
 # menu), which decides once it exists. english, spanish, french, portuguese,
@@ -535,6 +572,12 @@ impl Settings {
                     "skip" => s.new_shaders = NewShaders::Skip,
                     _ => errs.push(bad("wait or skip")),
                 },
+                "low_latency" => match lv.as_str() {
+                    "off" => s.low_latency = LowLatency::Off,
+                    "on" => s.low_latency = LowLatency::On,
+                    "boost" => s.low_latency = LowLatency::Boost,
+                    _ => errs.push(bad("off, on or boost")),
+                },
                 "recording_threads" => match num(v).filter(|&n| n <= 4) {
                     _ if lv == "auto" || lv.is_empty() => s.recording_threads = None,
                     Some(n) => s.recording_threads = Some(n),
@@ -569,6 +612,12 @@ impl Settings {
                     Some(&a) => s.anti_aliasing = a,
                     None => errs.push(bad("game, fsr, dlss or xess")),
                 },
+                "save_backups" => match lv.as_str() {
+                    "on" => s.save_backups = true,
+                    "off" => s.save_backups = false,
+                    _ => errs.push(bad("on or off")),
+                },
+                "save_dir" => s.save_dir = (!v.is_empty()).then(|| PathBuf::from(v)),
                 "texture_filtering" => match lv.trim_end_matches('x') {
                     "game" | "" => s.texture_filtering = 0,
                     n => match num(n).filter(|n| [2, 4, 8, 16].contains(n)) {
@@ -636,6 +685,7 @@ impl Settings {
             NewShaders::Wait => "wait",
             NewShaders::Skip => "skip",
         });
+        f.set("low_latency", self.low_latency.key());
         f.set("recording_threads", &self.recording_threads.map_or("auto".to_string(), |n| n.to_string()));
         f.set("gpu", &self.gpu);
         f.set("volume", &self.volume.to_string());
@@ -648,6 +698,8 @@ impl Settings {
         f.set("bloom", on_off(self.bloom));
         f.set("anti_aliasing", self.anti_aliasing.key());
         f.set("texture_filtering", &if self.texture_filtering == 0 { "game".to_string() } else { format!("{}x", self.texture_filtering) });
+        f.set("save_backups", on_off(self.save_backups));
+        f.set("save_dir", &self.save_dir.as_ref().map(|p| p.display().to_string()).unwrap_or_default());
         f.set("language", self.language.key());
         f.set("game_dir", &self.game_dir.as_ref().map(|p| p.display().to_string()).unwrap_or_default());
         f.set("update_dir", &self.update_dir.as_ref().map(|p| p.display().to_string()).unwrap_or_default());
@@ -761,6 +813,9 @@ mod tests {
             bloom: false,
             anti_aliasing: AntiAliasing::Fsr,
             game_dir: Some(PathBuf::from(r"E:\Games\CUSA08809")),
+            save_backups: false,
+            low_latency: LowLatency::Boost,
+            save_dir: Some(PathBuf::from(r"D:\Saves\SOTC")),
             ..Settings::default()
         };
         let mut f = KvFile::parse(TEMPLATE);

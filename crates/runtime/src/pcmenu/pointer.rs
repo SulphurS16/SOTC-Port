@@ -158,9 +158,10 @@ pub fn buttons(point: Option<(f32, f32)>, click: bool) -> u32 {
     let mut t = TARGET.lock();
     let moved = {
         let mut last = LAST_POINT.lock();
+        // (The first point after a menu opens is where the cursor rests, not a
+        // move: a mouse left over the window does not take the selection.)
         let m = match (*last, point) {
             (Some(a), Some(b)) => (a.0 - b.0).abs() + (a.1 - b.1).abs() > 0.5,
-            (None, Some(_)) => true,
             _ => false,
         };
         *last = point;
@@ -181,6 +182,9 @@ pub fn buttons(point: Option<(f32, f32)>, click: bool) -> u32 {
                 Act::Confirm
             };
             let keep = t.as_ref().is_some_and(|x| x.grid == h.grid && x.index == h.index && x.act != Act::None && act == Act::None);
+            if !keep && t.as_ref().is_none_or(|x| x.grid != h.grid || x.index != h.index || act != Act::None) {
+                crate::info!("menu pointer: item {} of grid {:#x} ({:?}){}", h.index, h.grid, (cx as i32, cy as i32), if click { ", clicked" } else { "" });
+            }
             if !keep {
                 *t = Some(Target { grid: h.grid, index: h.index, act, since: Instant::now(), steps: 0 });
             }

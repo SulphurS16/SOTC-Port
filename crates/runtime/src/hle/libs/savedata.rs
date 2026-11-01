@@ -7,7 +7,6 @@ use crate::hle::{Registry, cstr};
 use crate::{fixed, reg, sysv};
 use parking_lot::Mutex;
 use std::path::PathBuf;
-use std::sync::OnceLock;
 
 const ERR_PARAMETER: i32 = 0x809F_0000u32 as i32;
 const ERR_NOT_MOUNTED: i32 = 0x809F_0004u32 as i32;
@@ -20,8 +19,31 @@ const MOUNT_RDONLY: u32 = 1;
 const MOUNT_CREATE: u32 = 4;
 const MOUNT_CREATE2: u32 = 32;
 
-static ROOT: OnceLock<PathBuf> = OnceLock::new();
-static BACKUPS: OnceLock<PathBuf> = OnceLock::new();
+/// The saves folder and the backups folder (the PC menu can move them).
+static ROOT: parking_lot::RwLock<Option<PathBuf>> = parking_lot::RwLock::new(None);
+static BACKUPS: parking_lot::RwLock<Option<PathBuf>> = parking_lot::RwLock::new(None);
+/// Timestamped backups of the saves the title writes (settings.txt
+/// `save_backups`; the PC menu switches it).
+static AUTO_BACKUPS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+pub fn root() -> PathBuf {
+    ROOT.read().clone().expect("savedata root")
+}
+
+pub fn backups_root() -> Option<PathBuf> {
+    BACKUPS.read().clone()
+}
+
+/// The saves and backups folders from now on (the PC menu's save folder).
+pub fn set_root(root: PathBuf, backups: PathBuf) {
+    crate::info!("saves now in {}, backups in {}", root.display(), backups.display());
+    *ROOT.write() = Some(root);
+    *BACKUPS.write() = Some(backups);
+}
+
+pub fn set_auto_backups(on: bool) {
+    AUTO_BACKUPS.store(on, std::sync::atomic::Ordering::Relaxed);
+}
 static MOUNTS: Mutex<[Option<PathBuf>; 16]> = Mutex::new([const { None }; 16]);
 /// Capacity (32 KiB blocks) of each mounted save: the blocks it was created
 /// with (kept in `sce_sys/blocks`), else the blocks of the mount request.
@@ -49,8 +71,81 @@ const BACKUP_EVERY: std::time::Duration = std::time::Duration::from_secs(300);
 
 pub fn init(root: PathBuf, backups: PathBuf) {
     crate::info!("saves in {}, backups in {}", root.display(), backups.display());
-    ROOT.set(root).ok();
-    BACKUPS.set(backups).ok();
+    *ROOT.write() = Some(root);
+    *BACKUPS.write() = Some(backups);
+    AUTO_BACKUPS.store(crate::config::settings().save_backups, std::sync::atomic::Ordering::Relaxed);
+    apply_imports();
+}
+
+/// Saves the PC menu imported wait here for the next start (the title holds
+/// its profile from its start on): `<saves>/pending-import/<dir>`.
+pub fn pending_import_dir() -> PathBuf {
+    root().join("pending-import")
+}
+
+/// Whether a save is mounted (being read or written).
+pub fn mounted() -> bool {
+    MOUNTS.lock().iter().any(Option::is_some)
+}
+
+/// Moves the saves imported in the PC menu into place, the saves they replace
+/// backed up first (`<backups>/<UTC stamp>-before-import/<dir>`).
+fn apply_imports() {
+    let pending = pending_import_dir();
+    let Ok(rd) = std::fs::read_dir(&pending) else { return };
+    let stamp = sotc_config::saves::utc_stamp(std::time::SystemTime::now());
+    let target = user_root(super::app::USER_ID, std::ptr::null());
+    for e in rd.flatten() {
+        let (src, name) = (e.path(), e.file_name());
+        if !src.is_dir() {
+            continue;
+        }
+        let dst = target.join(&name);
+        if dst.exists() {
+            let keep = backups_root().unwrap_or_else(|| pending.clone()).join(format!("{stamp}-before-import")).join(&name);
+            if let Err(e) = copy_tree(&dst, &keep) {
+                crate::warn!("save import: backing up {} failed ({e}): not imported", dst.display());
+                continue;
+            }
+            crate::info!("save import: {} backed up to {}", dst.display(), keep.display());
+        }
+        match replace_tree(&src, &dst) {
+            Ok(()) => {
+                let _ = std::fs::remove_dir_all(&src);
+                crate::info!("save imported: {}", dst.display());
+            }
+            Err(e) => crate::warn!("save import of {} failed: {e}", src.display()),
+        }
+    }
+    let _ = std::fs::remove_dir(&pending);
+}
+
+/// Copies a save directory the title has just written (unmounted) into
+/// `<backups>/<UTC stamp>/<dir>` -- at most one copy of each directory per
+/// `BACKUP_EVERY`, the newest `sotc_config::saves::KEEP` stamps kept.
+fn backup_written_dir(dir: &std::path::Path) {
+    if !AUTO_BACKUPS.load(std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
+    let (Some(bdir), Some(name)) = (backups_root(), dir.file_name().map(|n| n.to_os_string())) else { return };
+    static LAST: Mutex<Vec<(std::ffi::OsString, std::time::Instant)>> = Mutex::new(Vec::new());
+    {
+        let mut last = LAST.lock();
+        if last.iter().any(|(n, t)| *n == name && t.elapsed() < BACKUP_EVERY) {
+            return;
+        }
+        last.retain(|(n, _)| *n != name);
+        last.push((name.clone(), std::time::Instant::now()));
+    }
+    let stamp = sotc_config::saves::utc_stamp(std::time::SystemTime::now());
+    let dst = bdir.join(&stamp).join(&name);
+    match copy_tree(dir, &dst) {
+        Ok(()) => {
+            sotc_config::saves::prune(&bdir, sotc_config::saves::KEEP);
+            crate::info!("save backed up: {}", dst.display());
+        }
+        Err(e) => crate::warn!("save backup of {} failed: {e}", dir.display()),
+    }
 }
 
 /// Waits (up to `limit`) for a save-data memory write in progress.
@@ -60,7 +155,7 @@ pub fn wait_writes(limit: std::time::Duration) {
 
 /// Where locally recorded trophy unlocks of the running title live.
 pub fn trophy_file() -> PathBuf {
-    ROOT.get().expect("savedata root").join(format!("trophies-{}.txt", title_id()))
+    root().join(format!("trophies-{}.txt", title_id()))
 }
 
 fn title_id() -> String {
@@ -73,7 +168,7 @@ fn title_id() -> String {
 fn user_root(user: i32, title: *const u8) -> PathBuf {
     let t = if title.is_null() { title_id() } else { unsafe { cstr(title) }.to_string() };
     let t = if t.is_empty() { title_id() } else { t };
-    ROOT.get().expect("savedata root").join(format!("{user}")).join(t)
+    root().join(format!("{user}")).join(t)
 }
 
 fn valid_dir_name(s: &str) -> bool {
@@ -192,13 +287,13 @@ fn sdmem_store(user: i32, data: &[u8]) -> std::io::Result<()> {
 /// Copies the save about to be replaced into the backups folder, unless the
 /// newest backup is recent.
 fn backup_before_write(mem: &std::path::Path) {
-    let Some(dir) = BACKUPS.get() else { return };
+    let Some(dir) = backups_root().filter(|_| AUTO_BACKUPS.load(std::sync::atomic::Ordering::Relaxed)) else { return };
     let now = std::time::SystemTime::now();
-    let recent = sotc_config::saves::newest_backup_time(dir).and_then(|t| now.duration_since(t).ok()).is_some_and(|age| age < BACKUP_EVERY);
+    let recent = sotc_config::saves::newest_backup_time(&dir).and_then(|t| now.duration_since(t).ok()).is_some_and(|age| age < BACKUP_EVERY);
     if recent {
         return;
     }
-    match sotc_config::saves::backup(mem, dir, &sotc_config::saves::utc_stamp(now)) {
+    match sotc_config::saves::backup(mem, &dir, &sotc_config::saves::utc_stamp(now)) {
         Ok(d) => crate::info!("save-data memory: previous save backed up to {}", d.display()),
         Err(e) => crate::warn!("save-data memory: backup into {} failed: {e}", dir.display()),
     }
@@ -237,7 +332,7 @@ fn backup_dir(save: &std::path::Path) -> Option<PathBuf> {
     Some(save.parent()?.join(".backup").join(name))
 }
 
-fn copy_tree(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()> {
+pub(crate) fn copy_tree(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()> {
     std::fs::create_dir_all(to)?;
     for e in std::fs::read_dir(from)? {
         let e = e?;
@@ -253,7 +348,7 @@ fn copy_tree(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()
 
 /// Replaces `to` with a copy of `from`, staging it first so an interrupted copy
 /// never leaves `to` half-written.
-fn replace_tree(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()> {
+pub(crate) fn replace_tree(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()> {
     let stage = to.with_extension("staging");
     let old = to.with_extension("old");
     let _ = std::fs::remove_dir_all(&stage);
@@ -329,10 +424,13 @@ sysv! {
     }
     fn sceSaveDataUmount(mp: *const u8) -> i32 {
         let Some(i) = mount_point_index(mp) else { return ERR_PARAMETER };
-        let mut mounts = MOUNTS.lock();
-        if mounts[i].take().is_none() { return ERR_NOT_MOUNTED; }
+        let Some(dir) = MOUNTS.lock()[i].take() else { return ERR_NOT_MOUNTED };
         crate::hle::kernel::fs::unmount(cstr(mp));
+        let written = WRITABLE.load(std::sync::atomic::Ordering::SeqCst) & (1 << i) != 0;
         set_writable(i, false);
+        if written {
+            backup_written_dir(&dir);
+        }
         0
     }
     /// Unmounts and keeps a backup copy of the (now consistent) save directory.
@@ -345,7 +443,11 @@ sysv! {
             Ok(()) => { crate::info!("save backup written: {}", bak.display()); 0 }
             Err(e) => { crate::error!("save backup of {} failed: {e}", dir.display()); ERR_INTERNAL }
         };
+        let written = WRITABLE.load(std::sync::atomic::Ordering::SeqCst) & (1 << i) != 0;
         set_writable(i, false);
+        if written {
+            backup_written_dir(&dir);
+        }
         r
     }
     /// {user, -, title*, dir*, param*, icon*}: whether a backup exists (and its parameters).

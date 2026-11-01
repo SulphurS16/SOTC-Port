@@ -27,6 +27,7 @@ mod input;
 mod loader;
 mod mem;
 mod mouse;
+mod latency;
 mod pacing;
 mod padhid;
 mod patch;
@@ -526,6 +527,19 @@ fn poll_control(path: &Path, offset: &mut u64) {
                         }
                         _ => Err("pointer <x> <y> [click|rclick] or -".to_string()),
                     }
+                }
+            }
+            "saves" => {
+                // `saves folder|import <path>`: the PC menu's save actions with
+                // that folder picked, results logged; `saves <action>`: as the
+                // menu's button (dialogs).
+                let what = parts.next().unwrap_or("").to_string();
+                let rest: Vec<&str> = parts.by_ref().collect();
+                if rest.is_empty() {
+                    pcmenu::saves::action(&what);
+                    Ok(())
+                } else {
+                    pcmenu::saves::control(&what, std::path::Path::new(&rest.join(" ")))
                 }
             }
             "breakwhen" => {
@@ -1130,6 +1144,7 @@ fn main() {
             1,
         );
     }
+    latency::set_mode(crate::config::settings().low_latency);
 
     // Guest file system.
     let rt = paths.runtime();
@@ -1170,7 +1185,8 @@ fn main() {
         hle::kernel::fs::ensure_dir(&logs);
         hle::kernel::fs::mount("/app0/logs", vec![logs], true);
     }
-    hle::libs::savedata::init(paths.saves(), paths.save_backups());
+    let (saves, save_backups) = paths.save_dirs(crate::config::settings().save_dir.as_deref());
+    hle::libs::savedata::init(saves, save_backups);
 
     // Modules.
     let t0 = Instant::now();

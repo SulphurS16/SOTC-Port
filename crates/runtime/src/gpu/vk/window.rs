@@ -72,6 +72,22 @@ static DISPLAY: Mutex<Display> = Mutex::new(Display { mode: DisplayMode::Windowe
 const WM_APP_DISPLAY: u32 = WM_APP + 10;
 /// Posted to the window: pointer mode on (WPARAM 1) or off.
 const WM_APP_POINTER: u32 = WM_APP + 11;
+/// Posted to the window: run a closure on its thread (LPARAM: a boxed
+/// `Box<dyn FnOnce(isize) + Send>`, `run_on_window`).
+const WM_APP_CALL: u32 = WM_APP + 12;
+
+/// Runs `f` on the window's thread with the window's handle: dialogs the
+/// window owns are modal there, and the window keeps its display mode (a
+/// dialog of another thread is another application to exclusive full screen).
+pub fn run_on_window(f: Box<dyn FnOnce(isize) + Send>) -> bool {
+    let Some(w) = WINDOW.get() else { return false };
+    let p = Box::into_raw(Box::new(f));
+    if unsafe { PostMessageW(w.hwnd as HWND, WM_APP_CALL, 0, p as isize) } == 0 {
+        drop(unsafe { Box::from_raw(p) });
+        return false;
+    }
+    true
+}
 
 /// Menus with the mouse pointer (`pcmenu::pointer`): the cursor shown and free,
 /// clicks counted for the menu instead of capturing the mouse.
@@ -687,6 +703,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             WHEEL.fetch_add(delta as i32 / 120, Ordering::Relaxed);
             0
         }
+        WM_APP_CALL => {
+            let f = unsafe { Box::from_raw(lp as *mut Box<dyn FnOnce(isize) + Send>) };
+            f(hwnd as isize);
+            0
+        }
         WM_APP_POINTER => {
             if wp != 0 {
                 if CAPTURED.load(Ordering::Relaxed) {
@@ -722,6 +743,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
             if !repeat && crate::pcmenu::capture_input(sotc_config::bindings::Input::Key(specific_vk(wp, lp) as u8)) {
                 return 0;
+            }
+            if !repeat && POINTER_MODE.load(Ordering::Relaxed) {
+                // (What moved a menu's selection, in the log.)
+                crate::info!("input: key {vk:#04x} in a menu");
             }
             set_key(wp, lp, true);
             // Alt+F4 still closes the window.

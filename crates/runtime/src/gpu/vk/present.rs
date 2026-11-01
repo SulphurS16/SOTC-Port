@@ -50,6 +50,8 @@ struct Presenter {
     /// and then: no GPU work completed again (the threads' stacks showed this
     /// one in vkDeviceWaitIdle, the rest waiting for fences).
     retired: Vec<(usize, vk::SwapchainKHR, Vec<vk::Semaphore>)>,
+    /// The last present id given (`latency`: ids must grow).
+    last_present_id: u64,
 }
 
 unsafe impl Send for Presenter {}
@@ -102,7 +104,13 @@ unsafe fn create_swapchain(p: &mut Presenter) -> Result<(), String> {
             .present_mode(present_mode(p.surface))
             .clipped(true)
             .old_swapchain(old);
+        // (Reflex: its sleep and markers name this swapchain, `latency`.)
+        let mut lci = vk::SwapchainLatencyCreateInfoNV::default().latency_mode_enable(true);
+        let sci = if super::latency::reflex() { sci.push_next(&mut lci) } else { sci };
+        let mut current = super::latency::SWAPCHAIN.write();
         let sc = c.swapchain_d.create_swapchain(&sci, None).map_err(|e| format!("create swapchain: {e}"))?;
+        super::latency::swapchain_created(sc, &mut current);
+        drop(current);
         if old != vk::SwapchainKHR::null() {
             let done = std::mem::take(&mut p.done);
             p.retired.push((p.frame, old, done));
@@ -192,6 +200,7 @@ pub fn init(title: &str) -> Result<(), String> {
             frame: 0,
             skipped: 0,
             retired: Vec::new(),
+            last_present_id: 0,
         };
         create_swapchain(&mut p)?;
         *PRESENTER.lock() = Some(p);
@@ -386,12 +395,27 @@ pub fn present(src: Source) -> bool {
         let idxs = [idx];
         let waits = [done];
         let pi = vk::PresentInfoKHR::default().wait_semaphores(&waits).swapchains(&scs).image_indices(&idxs);
+        // (Low latency: the title's frame number as the present's id, ids
+        // only ever growing.)
+        let id = crate::latency::presenting();
+        let ids = [id];
+        let mut pid = vk::PresentIdKHR::default().present_ids(&ids);
+        let with_id = super::latency::reflex() && crate::latency::mode() != sotc_config::settings::LowLatency::Off && id > p.last_present_id;
+        let pi = if with_id {
+            p.last_present_id = id;
+            pi.push_next(&mut pid)
+        } else {
+            pi
+        };
+        super::latency::present_begin(p.swapchain, id);
         let q = queue.lock();
         match c.swapchain_d.queue_present(*q, &pi) {
             Ok(false) => {}
             Ok(true) | Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => window::RESIZED.store(true, std::sync::atomic::Ordering::SeqCst),
             Err(e) => crate::error!("present: {e}"),
         }
+        drop(q);
+        super::latency::present_end(p.swapchain, id);
     }
     true
 }
@@ -412,6 +436,8 @@ unsafe fn release_retired(p: &mut Presenter) {
             return true;
         }
         unsafe {
+            // (Not while a low-latency call on the title's thread uses it.)
+            let _w = super::latency::SWAPCHAIN.write();
             c.swapchain_d.destroy_swapchain(*sc, None);
             for &s in sems {
                 c.device.destroy_semaphore(s, None);
