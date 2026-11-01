@@ -257,8 +257,8 @@ pub struct Settings {
     pub frame_cap: FrameCap,
     pub new_shaders: NewShaders,
     /// Threads that record the graphics queue's long runs of draws beside
-    /// its own (0 off, up to 4).
-    pub recording_threads: u32,
+    /// its own (0 off, up to 4; None: auto, by the logical processor count).
+    pub recording_threads: Option<u32>,
     /// "auto" or part of a GPU's name (or its index in the device list).
     pub gpu: String,
     /// Master volume 0-100.
@@ -283,7 +283,7 @@ impl Default for Settings {
             filter: Filter::Smooth,
             frame_cap: FrameCap::Game,
             new_shaders: NewShaders::Wait,
-            recording_threads: 0,
+            recording_threads: Some(0),
             gpu: "auto".into(),
             volume: 100,
             language: Language::English,
@@ -336,9 +336,12 @@ frame_cap = game
 # moment; effects whose results the game reads are always waited for).
 new_shaders = wait
 # Extra threads recording the game's long runs of draws beside the main one
-# (0-4; 0 = off). Same picture either way; whether it is faster depends on
-# free processor cores: on a 6-core laptop it made frames 7-16% longer, on
-# machines with 8 or more cores 2 may make them shorter (not measured yet).
+# (0-4 or auto; 0 = off). Same picture either way; they need free processor
+# cores. auto = 2 with 12 or more logical processors, else 0: on a
+# 6-core/12-thread laptop with nothing else running, two made the heaviest
+# scene's frames ~12% shorter and others level; under heavier load there
+# they had made frames 7-16% longer. Off by default while their stability
+# over long sessions is still being checked.
 recording_threads = 0
 # auto (a discrete GPU first) or part of the graphics card's name.
 gpu = auto
@@ -449,8 +452,9 @@ impl Settings {
                     _ => errs.push(bad("wait or skip")),
                 },
                 "recording_threads" => match num(v).filter(|&n| n <= 4) {
-                    Some(n) => s.recording_threads = n,
-                    None => errs.push(bad("0-4")),
+                    _ if lv == "auto" || lv.is_empty() => s.recording_threads = None,
+                    Some(n) => s.recording_threads = Some(n),
+                    None => errs.push(bad("auto or 0-4")),
                 },
                 "gpu" => s.gpu = if v.is_empty() { "auto".into() } else { v.to_string() },
                 "volume" => match num(v).filter(|&n| n <= 100) {
@@ -517,7 +521,7 @@ impl Settings {
             NewShaders::Wait => "wait",
             NewShaders::Skip => "skip",
         });
-        f.set("recording_threads", &self.recording_threads.to_string());
+        f.set("recording_threads", &self.recording_threads.map_or("auto".to_string(), |n| n.to_string()));
         f.set("gpu", &self.gpu);
         f.set("volume", &self.volume.to_string());
         f.set("language", self.language.key());
@@ -626,6 +630,7 @@ mod tests {
             filter: Filter::Sharp,
             frame_cap: FrameCap::Fps60,
             new_shaders: NewShaders::Skip,
+            recording_threads: None,
             game_dir: Some(PathBuf::from(r"E:\Games\CUSA08809")),
             ..Settings::default()
         };

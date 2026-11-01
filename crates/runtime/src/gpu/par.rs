@@ -78,10 +78,18 @@ static CV: Condvar = Condvar::new();
 /// graphics and compute queues'.
 pub fn workers() -> usize {
     let v = match crate::tune::get(crate::tune::PAR) {
-        -1 => crate::config::settings().recording_threads as i64,
+        -1 => crate::config::settings().recording_threads.map_or_else(auto_workers, |n| n as i64),
         v => v,
     };
     v.clamp(0, (super::render::MAX_INST - 2) as i64) as usize
+}
+
+/// `recording_threads = auto`: two workers with 12 or more logical
+/// processors, none below -- measured on 12 (6 cores) with nothing else
+/// running: STATUS gap 7, 2026-11-01.
+pub fn auto_workers() -> i64 {
+    static AUTO: std::sync::OnceLock<i64> = std::sync::OnceLock::new();
+    *AUTO.get_or_init(|| if std::thread::available_parallelism().map_or(1, |p| p.get()) >= 12 { 2 } else { 0 })
 }
 
 /// Gives worker `k` chunk `job` (its thread and renderer instance made on

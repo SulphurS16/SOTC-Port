@@ -997,7 +997,7 @@ fn main() {
         let s = config::settings();
         info!(
             "settings: {:?} on {} (window {}x{}, fullscreen {:?} @ {} Hz), vsync {:?}, scaling {:?} {:?}, frame cap {:?}, new shaders {:?}, recording threads {}, gpu {}, volume {}",
-            s.display_mode, s.monitor, s.window_width, s.window_height, s.resolution, s.refresh_rate, s.vsync, s.scaling, s.filter, s.frame_cap, s.new_shaders, s.recording_threads, s.gpu, s.volume
+            s.display_mode, s.monitor, s.window_width, s.window_height, s.resolution, s.refresh_rate, s.vsync, s.scaling, s.filter, s.frame_cap, s.new_shaders, s.recording_threads.map_or_else(|| format!("auto ({})", gpu::par::auto_workers()), |n| n.to_string()), s.gpu, s.volume
         );
     }
     cpu_check();

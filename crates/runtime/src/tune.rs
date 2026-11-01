@@ -1662,7 +1662,7 @@ pub const ZC_KEEP: usize = 240;
 pub const PAR_CENSUS: usize = 241;
 /// Recording workers for the graphics queue's long runs (`gpu::par`; 0 off,
 /// at most 4; -1, the default: settings.txt `recording_threads`, 0 unless
-/// set).
+/// set; `auto` there: `par::auto_workers`).
 pub const PAR: usize = 242;
 /// The fewest commands a run is split into parallel chunks at (`gpu::par`).
 pub const PAR_MIN: usize = 243;
