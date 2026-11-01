@@ -27,6 +27,7 @@ mod input;
 mod loader;
 mod mem;
 mod mouse;
+mod hwprobe;
 mod latency;
 mod pacing;
 mod padhid;
@@ -139,6 +140,16 @@ fn parse_args() -> Config {
         match a.as_str() {
             "--probe-media" => {
                 hle::libs::avplayer::probe(Path::new(&args.next().expect("--probe-media needs a file")));
+                std::process::exit(0);
+            }
+            "--probe-hardware" => {
+                // (What a first start would choose for this PC: `sotc_config::auto`.)
+                let hw = hwprobe::probe();
+                let (values, summary) = sotc_config::auto::choose(&hw);
+                println!("{summary}");
+                for (k, v) in values {
+                    println!("{k} = {v}");
+                }
                 std::process::exit(0);
             }
             "--compile-bench" => {
@@ -527,6 +538,15 @@ fn poll_control(path: &Path, offset: &mut u64) {
                         }
                         _ => Err("pointer <x> <y> [click|rclick] or -".to_string()),
                     }
+                }
+            }
+            "latency" => {
+                // `latency off|on|boost`: low latency's mode (as the PC menu's row).
+                match parts.next().unwrap_or("") {
+                    "off" => Ok(latency::set_mode(sotc_config::settings::LowLatency::Off)),
+                    "on" => Ok(latency::set_mode(sotc_config::settings::LowLatency::On)),
+                    "boost" => Ok(latency::set_mode(sotc_config::settings::LowLatency::Boost)),
+                    _ => Err("latency off|on|boost".to_string()),
                 }
             }
             "saves" => {
@@ -1008,7 +1028,7 @@ fn main() {
             std::process::exit(2);
         }
     };
-    if std::env::args().any(|a| a == "--decode-at9" || a == "--probe-media") {
+    if std::env::args().any(|a| a == "--decode-at9" || a == "--probe-media" || a == "--probe-hardware") {
         unsafe { windows_sys::Win32::System::Console::AttachConsole(windows_sys::Win32::System::Console::ATTACH_PARENT_PROCESS) };
     }
     dpi_aware();
@@ -1028,6 +1048,9 @@ fn main() {
     }
     RUN_DIR.set(run_dir.clone()).ok();
     log::set_thread_name("host");
+    if let Some(s) = config::first_start() {
+        info!("first start: settings chosen for this PC: {s}");
+    }
     // (Left behind if this run does not exit cleanly: the launcher offers safe mode.)
     let _ = std::fs::write(paths.running_marker(), format!("pid {}\nrun {}\n", std::process::id(), run_dir.display()));
     let app_dirs = app_dirs(&cfg, config::settings());

@@ -125,8 +125,8 @@ pub fn served_len(guest: &str, host: &Path) -> Option<u64> {
     get(guest, host).map(|v| v.len())
 }
 
-/// Development (SOTC_DUMP_RESOURCES=<substring>): the archive's entries whose
-/// path holds the substring, decoded as the title does (its resource footer,
+/// Development (SOTC_DUMP_RESOURCES=<substring>[,<substring>..]): the archive's
+/// entries whose path holds one of the substrings, decoded as the title does (its resource footer,
 /// its Oodle), into `<run>/resources/` -- game-derived data, in the run folder
 /// under `local` only.
 fn dump(host: &Path, toc: &bpdata::psarc::Toc, read: &mut dyn FnMut(u64, usize) -> std::io::Result<Vec<u8>>) {
@@ -135,7 +135,8 @@ fn dump(host: &Path, toc: &bpdata::psarc::Toc, read: &mut dyn FnMut(u64, usize) 
     let Ok(manifest) = toc.read_entry(0, read) else { return };
     let names: Vec<String> = String::from_utf8_lossy(&manifest).split(['\n', '\0']).map(str::to_string).collect();
     let mut n = 0;
-    for name in names.iter().filter(|x| !x.is_empty() && x.contains(sub.as_str())) {
+    let subs: Vec<&str> = sub.split(',').filter(|s| !s.is_empty()).collect();
+    for name in names.iter().filter(|x| !x.is_empty() && subs.iter().any(|s| x.contains(s))) {
         let Some(i) = toc.find(&bpdata::md5::md5(name.as_bytes())) else { continue };
         let Ok(raw) = toc.read_entry(i, read) else { continue };
         let data = match bpdata::resource::contents(&raw, &|p, k, st| crate::pcmenu::oodle::decompress(p, k, st)) {

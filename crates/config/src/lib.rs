@@ -4,6 +4,7 @@
 //! input.txt). Both files are `name = value` lines with `#` comments (`kv`);
 //! rewriting a value keeps the other lines as they are.
 
+pub mod auto;
 pub mod bindings;
 pub mod carry;
 pub mod kv;

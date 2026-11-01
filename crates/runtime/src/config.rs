@@ -22,13 +22,32 @@ pub fn init(paths: Paths, safe_mode: bool, dialogs: bool) -> Vec<String> {
     if safe_mode {
         s = Settings { game_dir: s.game_dir, update_dir: s.update_dir, ..Settings::default() };
     } else if !file.exists() {
-        // (A commented file to edit; the launcher writes the same.)
+        // The first start: settings chosen for this PC (`sotc_config::auto`;
+        // a development layout keeps its window), in a commented file to edit.
+        let hw = crate::hwprobe::probe();
+        let (values, summary) = sotc_config::auto::choose(&hw);
+        let mut f = sotc_config::kv::KvFile::parse(sotc_config::settings::TEMPLATE);
+        for (k, v) in values.iter().filter(|(k, _)| !(paths.layout == Layout::Dev && *k == "display_mode")) {
+            f.set(k, v);
+        }
+        let (chosen, _) = Settings::from_kv(&f);
+        s = chosen;
         let _ = std::fs::create_dir_all(&paths.user);
-        let _ = std::fs::write(&file, sotc_config::settings::TEMPLATE.replace('\n', "\r\n"));
+        let text = format!("# Chosen for this PC at the first start: {summary}.\n{}", f.text());
+        let _ = std::fs::write(&file, text.replace('\n', "\r\n"));
+        let set: Vec<String> = values.iter().map(|(k, v)| format!("{k} = {v}")).collect();
+        FIRST_START.set(format!("{summary}; {}", set.join(", "))).ok();
     }
     PATHS.set(paths).ok();
     SETTINGS.set(s).ok();
     errs
+}
+
+/// The first start's hardware and the settings chosen for it (logged).
+static FIRST_START: OnceLock<String> = OnceLock::new();
+
+pub fn first_start() -> Option<&'static str> {
+    FIRST_START.get().map(String::as_str)
 }
 
 pub fn paths() -> &'static Paths {
