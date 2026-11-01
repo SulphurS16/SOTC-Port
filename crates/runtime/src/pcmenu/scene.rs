@@ -21,6 +21,17 @@ const CLASS_SCENE: u32 = 0x18b8c0de;
 const CLASS_STATIC_INTEGERS: u32 = 0x86007a07;
 const CLASS_TOOLTIP: u32 = 0xf36126b6;
 const CLASS_ENABLED_CONDITION: u32 = 0x65559dd2;
+/// An element's layout (class `Element`) and its X; the X its
+/// FitRelativeToParent behaviour sets at layout (property 623216eb's Value).
+const CLASS_ELEMENT: u32 = 0x8efd67a5;
+const ELEMENT_X: [u32; 1] = [0xb7b2364b];
+const CLASS_FIT_RELATIVE: u32 = 0x8fa13a0d;
+const FIT_X: [u32; 2] = [0x623216eb, 0xdcb67730];
+/// The scroll bar's X in the PC pages: the title's pages put its frame at 1500
+/// of their 1920-wide canvas, where a row's right arrow is -- they never show it
+/// beside such rows (too few to scroll); the PC pages scroll, so it goes right
+/// of the value column (the arrows end at ~1510, the bar is 16 wide).
+const SCROLLBAR_X: f32 = 1545.0;
 
 pub enum RowKind {
     /// Left/right through values (the title's own row with ◀ value ▶).
@@ -150,6 +161,20 @@ pub fn build(s: &mut Scene, entry: &EntrySpec, pages: &[PageSpec]) -> Result<(),
             rows.push(row(t, r, &format!("pcmenu/{}/{i}", p.name))?);
         }
         pg.find_path("GameMenuScreen/MenuItems").ok_or("page without rows")?.children = rows;
+        let bar = pg.find_path("GameMenuScreen/OptionsScrollbarFrame").ok_or("page without a scroll bar")?;
+        let x = SCROLLBAR_X.to_le_bytes().to_vec();
+        let mut moved = 0;
+        for c in &mut bar.comps {
+            let path_x: &[u32] = match c.class() {
+                Some(CLASS_ELEMENT) => &ELEMENT_X,
+                Some(CLASS_FIT_RELATIVE) => &FIT_X,
+                _ => continue,
+            };
+            moved += c.edit(&mut |path, v| (path == path_x && v.len() == 4).then(|| x.clone()));
+        }
+        if moved != 2 {
+            return Err(format!("page {}: scroll bar's X set {moved} times", p.name));
+        }
         s.tops.push(pg);
     }
     Ok(())
