@@ -1825,8 +1825,16 @@ pub const PAR_WEIGHT: usize = 273;
 /// too); live at Gaius, three rounds of 40 s a side at ~750 MHz, frame
 /// median 174-192 against 202-210 ms (run 20261102-093626).
 pub const SHARED_SPIN_NS: usize = 274;
+/// A render target stale and in the stale list already is marked without
+/// the memory model, and the bind memo's overlap check bounds a draw's
+/// targets without the image state (`SOTC_MARK_LIGHT`, 1; `Renderer::mark_stale`,
+/// `BatchCtx::draw_target_ends`). The Shrine's replayed frame without ~3,000
+/// memory-model and ~1,900 image-state takes, waits at the marks' image-state
+/// site -37%; wall 0.951-0.992 there, 1.000-1.034 at Gaius (images equal), live
+/// at Gaius level to -2.5% (run 20261102-111231).
+pub const MARK_LIGHT: usize = 275;
 
-const TABLE: [(&str, &str, i64); 275] = [
+const TABLE: [(&str, &str, i64); 276] = [
     ("inbatch", "SOTC_INBATCH_WAITS", 1),
     ("batch_max", "SOTC_BATCH_MAX", 128),
     ("batch_idle", "SOTC_BATCH_IDLE", 64),
@@ -2102,6 +2110,7 @@ const TABLE: [(&str, &str, i64); 275] = [
     ("prep_par_progress", "SOTC_PREP_PAR_PROGRESS", 1),
     ("par_weight", "SOTC_PAR_WEIGHT", 0),
     ("shared_spin_ns", "SOTC_SHARED_SPIN_NS", 30000),
+    ("mark_light", "SOTC_MARK_LIGHT", 1),
 ];
 const UNSET: i64 = i64::MIN;
 static VALUES: [AtomicI64; TABLE.len()] = [const { AtomicI64::new(UNSET) }; TABLE.len()];

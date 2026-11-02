@@ -3703,6 +3703,12 @@ pub(super) struct BatchCtx {
     /// Attachments of the draw being prepared: their images keep their keys
     /// until it is recorded (`grow_levels` leaves them alone).
     draw_targets: smallvec::SmallVec<[ImageKey; 9]>,
+    /// Guest ranges of the attachments `ends_for` as the bind memo's overlap
+    /// checks bound them (base, end), taken where a rendering scope's first
+    /// draw marks its attachments (`tune mark_light`: the checks of the
+    /// scope's later draws without the image state).
+    draw_target_ends: smallvec::SmallVec<[(u64, u64); 9]>,
+    ends_for: smallvec::SmallVec<[ImageKey; 9]>,
     /// The attachments `apply_meta_clears` last found with clean metadata,
     /// and `meta_dirty_gen` before that check.
     meta_clean: Option<(u64, smallvec::SmallVec<[ImageKey; 9]>)>,
@@ -5012,6 +5018,8 @@ fn new_batch_ctx(c: &'static super::vk::Ctx, ring_bytes: u64, dring_bytes: u64, 
                 sparse_binds: Vec::new(),
                 bind_sem: if c.sparse { c.device.create_semaphore(&vk::SemaphoreCreateInfo::default(), None).map_err(|e| format!("semaphore: {e}"))? } else { vk::Semaphore::null() },
                 draw_targets: smallvec::SmallVec::new(),
+                draw_target_ends: smallvec::SmallVec::new(),
+                ends_for: smallvec::SmallVec::new(),
                 meta_clean: None,
                 indirect_draw: None,
                 vs_sgpr: None,
@@ -7679,6 +7687,8 @@ impl Renderer {
         n.pitch = o.pitch;
         n.guest_stale = o.guest_stale;
         n.stale_stamp = o.stale_stamp;
+        // (Its list entries renamed below.)
+        n.stale_listed = o.stale_listed;
         n.reuse_checked = o.reuse_checked;
         n.edges = o.edges;
         n.last_write = o.last_write;
@@ -7917,6 +7927,12 @@ impl Renderer {
 
     /// Adds `key` to the index of images that may be newer than guest memory.
     fn mark_stale(&mut self, key: ImageKey) {
+        // (Stale and in the list already, as at most rendering scopes' first
+        // draws: nothing to change, and the memory model the rest needs not
+        // taken -- `tune mark_light`.)
+        if crate::tune::get(crate::tune::MARK_LIGHT) != 0 && img!(self).images.get(&key).is_some_and(|i| i.guest_stale && i.stale_listed) {
+            return;
+        }
         // Becoming stale: CPU writes to the image's memory from now on mean
         // the title has reused it (see `writeback_images`).
         if let Some(total) = img!(self).images.get(&key).filter(|i| !i.guest_stale).and_then(|i| Self::image_guest_layout(&key, i)).map(|g| g.3) {
@@ -7935,6 +7951,9 @@ impl Renderer {
             mem!(self).stale_ivals.push(Self::stale_ival(&key, total));
             mem!(self).stale_sorted = false;
             stale_changed();
+        }
+        if let Some(i) = img!(self).images.get_mut(&key) {
+            i.stale_listed = true;
         }
     }
 
@@ -12368,6 +12387,11 @@ impl Renderer {
             }
         }
         if mem!(self).stale_aged != frame {
+            // (The image state first: taken inside the list's walk below
+            // while the memory model is held, it lets the memory model go
+            // when busy (`img!`, parallel runs) -- another renderer could then
+            // add entries to the list taken out here, lost at its return.)
+            let _ = img!(self);
             mem!(self).stale_aged = frame;
             stale_changed();
             self.cx.attach_marked = false;
@@ -12378,6 +12402,8 @@ impl Renderer {
                         if i.guest_stale && i.last_write_frame + 2 < frame {
                             i.guest_stale = false;
                         }
+                        // (Dropped from the list: `Image::stale_listed`.)
+                        i.stale_listed &= i.guest_stale;
                         i.guest_stale
                     }
                     None => false,
@@ -13162,8 +13188,14 @@ impl Renderer {
             BIND_MEMO_REFUSED[refused].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
         if let Some(ctx_gen) = self.cx.memo_want.filter(|_| memo) {
-            let im = img!(self);
+            // (`tune mark_light`: the targets' ranges as their phase bounded
+            // them, without the image state.)
+            let fast = crate::tune::get(crate::tune::MARK_LIGHT) != 0 && self.cx.ends_for == self.cx.draw_targets;
+            let ends = self.cx.draw_target_ends.clone();
+            let over_fast = ends.iter().any(|&(lo, hi)| memo_ranges.iter().any(|&(a, b)| a < hi && lo < b));
+            let im = if fast { None } else { Some(img!(self)) };
             let over = |k: &ImageKey| {
+                let Some(im) = im.as_ref() else { return over_fast };
                 let hi = k.base + im.images.get(k).map_or(0, |i| i.bytes).max(k.width as u64 * k.height as u64 * k.layers.max(1) as u64 * 16);
                 memo_ranges.iter().any(|&(a, b)| a < hi && k.base < b)
             };
@@ -14359,6 +14391,14 @@ impl Renderer {
         // generations compared after the scope - unless state-only paths
         // reset the flag.)
         if !(self.cx.attach_marked && crate::tune::get(crate::tune::ATTACH_ONCE) != 0) {
+            // (The attachments' guest ranges for the bind memo's checks in
+            // the scope's later draws, `tune mark_light`.)
+            if crate::tune::get(crate::tune::MARK_LIGHT) != 0 && self.cx.ends_for != self.cx.draw_targets {
+                let im = img!(self);
+                let ends = self.cx.draw_targets.iter().map(|k| (k.base, k.base + im.images.get(k).map_or(0, |i| i.bytes).max(k.width as u64 * k.height as u64 * k.layers.max(1) as u64 * 16))).collect();
+                self.cx.draw_target_ends = ends;
+                self.cx.ends_for = self.cx.draw_targets.clone();
+            }
             let tick = write_tick();
             for a in colors.iter().flatten() {
                 self.mark_stale(a.key);
