@@ -468,7 +468,8 @@ impl Default for Settings {
             button_prompts: ButtonPrompts::Auto,
             audio_channels: AudioChannels::Auto,
             sharpening: 0,
-            recording_threads: Some(0),
+            // (auto, as a first start chooses: `auto::choose`.)
+            recording_threads: None,
             gpu: "auto".into(),
             volume: 100,
             aspect: Aspect::Display,
@@ -554,10 +555,9 @@ sharpening = 0
 # (0-4 or auto; 0 = off). Same picture either way; they need free processor
 # cores. auto = 2 with 12 or more logical processors, else 0: on a
 # 6-core/12-thread laptop with nothing else running, two made the heaviest
-# scene's frames ~12% shorter and others level; under heavier load there
-# they had made frames 7-16% longer. Off by default while their stability
-# over long sessions is still being checked.
-recording_threads = 0
+# scene's frames ~12% shorter and others level; while another game ran
+# there they had made frames 7-16% longer (0 then).
+recording_threads = auto
 # auto (a discrete GPU first) or part of the graphics card's name.
 gpu = auto
 # Master volume, 0-100.
