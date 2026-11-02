@@ -1543,6 +1543,11 @@ const EVICT_AGE: [u64; 4] = [5400, 600, 120, 30];
 /// 20261031-041829).
 const EVICT_AGE_FPS: f64 = 8.0;
 
+/// An evicted image created again within this many frames counts a strike
+/// (`ImgState::evict_strikes`): 2.5 minutes at this laptop's ~10 fps, 25 s at
+/// 60.
+const STRIKE_GAP: u64 = 1500;
+
 /// Eviction age in frames at pressure `level` for a frame rate `fps`.
 fn evict_age(level: usize, fps: f64) -> u64 {
     let base = EVICT_AGE[level.min(3)];
@@ -3869,6 +3874,12 @@ struct ImgState {
     /// Evicted keys with the frame of their eviction (`Renderer::recreated`:
     /// how often one was needed again).
     evicted_keys: FastMap<ImageKey, u64>,
+    /// Images needed again soon after an eviction (`tune evict_strikes`):
+    /// each strike doubles the idle age that evicts them next time (at most
+    /// 16x). Thrash under VRAM pressure: 6,016 evicted images needed again
+    /// in one session, textures back 135-165 frames after an eviction at 120
+    /// (run 20261101-233648).
+    evict_strikes: FastMap<ImageKey, u8>,
     /// Evicted small images kept for reuse (`tune image_pool`), by their
     /// creation parameters (the key with base 0), and how many there are.
     image_pool: FastMap<ImageKey, Vec<resources::PooledImage>>,
@@ -5096,6 +5107,7 @@ pub fn init() -> Result<(), String> {
             visible: FastMap::default(),
             image_bytes: 0,
             evicted_keys: FastMap::default(),
+            evict_strikes: FastMap::default(),
             image_pool: FastMap::default(),
             image_pool_n: 0,
             open_bases: std::array::from_fn(|_| FastSet::default()),
@@ -7265,6 +7277,15 @@ impl Renderer {
             let gap = super::FRAMES.load(std::sync::atomic::Ordering::Relaxed).saturating_sub(at);
             self.recreated.0 += 1;
             self.recreated.1 += gap;
+            // (Back within `STRIKE_GAP` frames: kept longer next time.)
+            if crate::tune::get(crate::tune::EVICT_STRIKES) != 0 && gap < STRIKE_GAP {
+                let im = img!(self);
+                if im.evict_strikes.len() >= 1 << 16 {
+                    im.evict_strikes.clear();
+                }
+                let s = im.evict_strikes.entry(key).or_insert(0);
+                *s = (*s + 1).min(4);
+            }
             if self.recreated.0 <= 20 || gap < 300 {
                 crate::info!("VRAM: evicted image needed again after {gap} frames: {:#x} {}x{}x{} {:?}", key.base, key.width, key.height, key.layers, key.format);
             }
@@ -17656,12 +17677,16 @@ impl Renderer {
                 }
             }
         }
-        let mut candidates: Vec<(u64, u64, ImageKey)> = img!(self)
+        let im = img!(self);
+        let none = FastMap::default();
+        let strikes = if crate::tune::get(crate::tune::EVICT_STRIKES) != 0 { &im.evict_strikes } else { &none };
+        let mut candidates: Vec<(u64, u64, ImageKey)> = im
             .images
             .iter()
             .filter(|(k, i)| {
                 let tiny = small_idle(k, i, SMALL_IMAGE_AGE.min(age)) || recycle.contains(*k);
-                evictable(k, i) && (tiny || (evict_images && (evict_shadows || !is_shadow(k)) && i.last_used + age <= frame))
+                let aged = i.last_used + (age << strikes.get(*k).copied().unwrap_or(0)) <= frame;
+                evictable(k, i) && (tiny || (evict_images && (evict_shadows || !is_shadow(k)) && aged))
             })
             .map(|(k, i)| (i.last_used, i.bytes, *k))
             .collect();

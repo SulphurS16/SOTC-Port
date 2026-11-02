@@ -1794,8 +1794,17 @@ pub const UPSCALE_JITTER: usize = 269;
 /// previous, scaled to the vendors' pixels pointing back): bit 0 negates x,
 /// bit 1 negates y.
 pub const UPSCALE_MV: usize = 270;
+/// Images needed again soon after an eviction (within `STRIKE_GAP` frames)
+/// wait twice as long idle before the next one, per strike up to 16x
+/// (`SOTC_EVICT_STRIKES`, 1; 0: the plain age, A/B). Malus's fight under a
+/// 6,000 MiB budget, four alternating rounds each (run 20261102-040949,
+/// ~750 MHz): 0 against 1 -- evicted 3,143 against 1,495 images (8.9 against
+/// 4.3 GB), needed again 2,495 against 1,137; frame median / p90 / max 186.6
+/// / 248.4 / 1,676 against 176.0 / 216.6 / 671 ms; the GPU's longest frame
+/// 1,272 against 60 ms.
+pub const EVICT_STRIKES: usize = 271;
 
-const TABLE: [(&str, &str, i64); 271] = [
+const TABLE: [(&str, &str, i64); 272] = [
     ("inbatch", "SOTC_INBATCH_WAITS", 1),
     ("batch_max", "SOTC_BATCH_MAX", 128),
     ("batch_idle", "SOTC_BATCH_IDLE", 64),
@@ -2067,6 +2076,7 @@ const TABLE: [(&str, &str, i64); 271] = [
     ("aniso", "SOTC_ANISO", -1),
     ("ups_jitter", "SOTC_UPS_JITTER", 0),
     ("ups_mv", "SOTC_UPS_MV", 0),
+    ("evict_strikes", "SOTC_EVICT_STRIKES", 1),
 ];
 const UNSET: i64 = i64::MIN;
 static VALUES: [AtomicI64; TABLE.len()] = [const { AtomicI64::new(UNSET) }; TABLE.len()];
