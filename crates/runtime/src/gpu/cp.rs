@@ -602,6 +602,9 @@ pub struct ParRun {
     /// `tune par_serial`: the worker chunks not handed out yet (each at its
     /// start).
     pending: Vec<Option<super::par::Job>>,
+    /// The time this CP waited for the workers' chunks at their collection
+    /// (ns; `par::note_main_wait`).
+    waited: u64,
 }
 
 /// Registers whose values differ between two states (file, index): the
@@ -876,12 +879,15 @@ impl CommandProcessor {
         if mask != -1 && (idx >= 63 || mask >> idx & 1 == 0) {
             return;
         }
-        // (Chunks of equal command counts; a chunk starts after the last
+        // (Chunks of equal command counts, this CP's weighted against a
+        // worker's -- `par::main_weight`; a chunk starts after the last
         // command of the one before.)
-        let per = n / (k + 1);
+        let w = super::par::main_weight();
+        let n0 = ((n as f64 * w / (w + k as f64)).round() as usize).clamp(1, n - k);
+        let per = (n - n0) / k;
         let mut bounds = vec![from];
         for j in 1..=k {
-            bounds.push(after[j * per - 1]);
+            bounds.push(after[n0 + (j - 1) * per - 1]);
         }
         bounds.push(run_end);
         if bounds.windows(2).any(|w| w[0] >= w[1]) {
@@ -935,7 +941,7 @@ impl CommandProcessor {
         }
         PAR_STATS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         PAR_STATS[1].fetch_add(bounds.len() as u64 - 2, std::sync::atomic::Ordering::Relaxed);
-        self.par = Some(Box::new(ParRun { bounds, next: 1, starts: kept, tick_base, pending }));
+        self.par = Some(Box::new(ParRun { bounds, next: 1, starts: kept, tick_base, pending, waited: 0 }));
     }
 
     /// At chunk `next`'s start (graphics CP): this CP's work before it goes
@@ -951,6 +957,7 @@ impl CommandProcessor {
             if i >= last {
                 // (Later image writes newer than every chunk's.)
                 let r = self.par.take().unwrap();
+                super::par::note_main_wait(r.waited);
                 super::render::raise_write_tick(r.tick_base + r.bounds.len() as u64 * super::render::CHUNK_TICKS);
                 super::render::set_par_running(false);
                 return;
@@ -990,7 +997,9 @@ impl CommandProcessor {
             }
             let tl = super::timeline::mark();
             super::render::release_guards(0);
+            let tw = std::time::Instant::now();
             let done = super::par::wait_recorded(i - 1);
+            self.par.as_mut().unwrap().waited += tw.elapsed().as_nanos() as u64;
             super::par::submit_turn(i - 1);
             super::timeline::end("gpu-gfx", tl, || format!("wait: parallel chunk {i}"));
             // (What this CP records after chunk i -- the rest of a stopped

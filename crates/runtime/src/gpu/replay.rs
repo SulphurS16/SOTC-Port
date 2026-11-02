@@ -679,6 +679,8 @@ fn drive(iterations: u32, ab: Option<(String, i64, i64)>, cmp: bool, tl: bool) {
             super::render::PAR_UNSUBMITTED_WAITS.swap(0, Ordering::Relaxed),
             super::cp::PAR_START_MISMATCH.swap(0, Ordering::Relaxed)
         );
+        let mw: [u64; 2] = std::array::from_fn(|i| super::par::MAIN_WAIT[i].swap(0, Ordering::Relaxed));
+        crate::info!("replay: the graphics CP waited for the workers' chunks {:.1} ms over {} runs; its chunk's weight {:.3}", mw[0] as f64 / 1e6, mw[1], super::par::main_weight());
         let sites: Vec<String> = super::render::WORKER_STOP_SITES.lock().take().unwrap_or_default().into_iter().map(|(l, n)| format!("render.rs:{l} {n}")).collect();
         crate::info!("replay: worker chunks stopped by: {}", sites.join(", "));
     }

@@ -87,6 +87,29 @@ pub fn workers() -> usize {
     v.clamp(0, (super::render::MAX_INST - 2) as i64) as usize
 }
 
+/// The graphics CP's waits for the workers' chunks at their collection: ns
+/// and runs (`replay`'s summary).
+pub static MAIN_WAIT: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// The graphics CP's chunk relative to a worker's (`tune par_weight`, in
+/// 1/1000; 0: equal). Another port adapts it to the main command
+/// processor's waits at collection (`par::main_weight`, docs/REFERENCE-DS.md);
+/// here the Shrine's replayed frame took as long with 0.5 and 0.7 as with
+/// equal chunks, though this CP waited at every weight (run
+/// 20261102-072532), and that rule raised it to 1.1 for nothing.
+pub fn main_weight() -> f64 {
+    match crate::tune::get(crate::tune::PAR_WEIGHT) {
+        w if w > 0 => w.min(4000) as f64 / 1000.0,
+        _ => 1.0,
+    }
+}
+
+/// A parallel run collected: the graphics CP waited `ns` for its workers.
+pub fn note_main_wait(ns: u64) {
+    MAIN_WAIT[0].fetch_add(ns, std::sync::atomic::Ordering::Relaxed);
+    MAIN_WAIT[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// `recording_threads = auto`: two workers with 12 or more logical
 /// processors, none below -- measured on 12 (6 cores) with nothing else
 /// running: STATUS gap 7, 2026-11-01.

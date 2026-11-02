@@ -1814,8 +1814,11 @@ pub const EVICT_STRIKES: usize = 271;
 /// result 717 against 2,467 a second, frame p90 313 against 368 ms, the
 /// stutters' time 14.0 against 16.6 s, the median 217 against 209 ms.
 pub const PREP_PAR_PROGRESS: usize = 272;
+/// The graphics CP's chunk of a parallel run relative to a worker's, in
+/// 1/1000 (`SOTC_PAR_WEIGHT`, 0: equal; `par::main_weight`).
+pub const PAR_WEIGHT: usize = 273;
 
-const TABLE: [(&str, &str, i64); 273] = [
+const TABLE: [(&str, &str, i64); 274] = [
     ("inbatch", "SOTC_INBATCH_WAITS", 1),
     ("batch_max", "SOTC_BATCH_MAX", 128),
     ("batch_idle", "SOTC_BATCH_IDLE", 64),
@@ -2089,6 +2092,7 @@ const TABLE: [(&str, &str, i64); 273] = [
     ("ups_mv", "SOTC_UPS_MV", 0),
     ("evict_strikes", "SOTC_EVICT_STRIKES", 1),
     ("prep_par_progress", "SOTC_PREP_PAR_PROGRESS", 1),
+    ("par_weight", "SOTC_PAR_WEIGHT", 0),
 ];
 const UNSET: i64 = i64::MIN;
 static VALUES: [AtomicI64; TABLE.len()] = [const { AtomicI64::new(UNSET) }; TABLE.len()];
