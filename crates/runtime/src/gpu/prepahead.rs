@@ -173,8 +173,14 @@ static CUR: AtomicU64 = AtomicU64::new(0);
 static PROGRESS: AtomicU64 = AtomicU64::new(0);
 
 /// The graphics CP at a draw or dispatch, `de_packets` into its submission:
-/// the dry run prepares nothing it is past (`behind`).
+/// the dry run prepares nothing it is past (`behind`). (A recording
+/// worker's count is its own, never reset: the graphics CP counts its
+/// chunk's packets when it takes over the end state, `tune
+/// prep_par_progress`.)
 pub fn progress(de_packets: u64) {
+    if crate::tune::get(crate::tune::PREP_PAR_PROGRESS) != 0 && crate::gpu::render::recording_worker() {
+        return;
+    }
     PROGRESS.store(de_packets, Ordering::Release);
 }
 

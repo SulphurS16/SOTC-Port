@@ -53,6 +53,9 @@ pub struct Done {
     pub stopped: Option<(u64, u32)>,
     pub state: Box<CpSnap>,
     pub commands: u64,
+    /// Draw-engine packets executed before where the graphics CP goes on
+    /// (`prepahead::progress`).
+    pub de_packets: u64,
 }
 
 #[derive(Default)]
@@ -165,6 +168,10 @@ fn worker(k: usize, name: &str) {
         super::render::take_worker_stop();
         let mut s = Stream::new(job.from, ((job.to - job.from) / 4) as u32);
         let commands0 = cp.stats.draws + cp.stats.dispatches;
+        let de0 = cp.de_packets;
+        // (Packets before the one being executed: a chunk stopped in a
+        // packet leaves it to the graphics CP, which counts it then.)
+        let mut de_before = de0;
         let mut stopped = None;
         let limit = crate::tune::get(crate::tune::PAR_STOP_AFTER).max(0) as u64;
         loop {
@@ -173,6 +180,7 @@ fn worker(k: usize, name: &str) {
                 break;
             }
             super::render::take_worker_emitted();
+            de_before = cp.de_packets;
             match cp.step(&mut s, Engine::Draw, &mut hooks) {
                 Step::Ok => {}
                 Step::Done => break,
@@ -208,10 +216,15 @@ fn worker(k: usize, name: &str) {
         super::render::set_chunk_tick(0);
         super::render::release_guards(0);
         let n = cp.stats.draws + cp.stats.dispatches - commands0;
+        let de_packets = match stopped {
+            Some((p, _)) if p == s.position() => cp.de_packets - de0,
+            Some(_) => de_before - de0,
+            None => cp.de_packets - de0,
+        };
         let state = Box::new(cp.snapshot());
         {
             let mut g = SLOTS.lock();
-            g[k].done = Some(Done { stopped, state, commands: n });
+            g[k].done = Some(Done { stopped, state, commands: n, de_packets });
             CV.notify_all();
             let tl = super::timeline::mark();
             while !g[k].turn {

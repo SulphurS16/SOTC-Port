@@ -999,6 +999,11 @@ impl CommandProcessor {
             let tb = self.par.as_ref().unwrap().tick_base;
             super::render::raise_write_tick(tb + i as u64 * super::render::CHUNK_TICKS + super::render::CHUNK_TICKS / 2);
             self.restore(&done.state);
+            // (The chunk's packets counted: the dry run's count meets this
+            // CP's again, `prepahead::progress`.)
+            if crate::tune::get(crate::tune::PREP_PAR_PROGRESS) != 0 {
+                self.de_packets += done.de_packets;
+            }
             super::render::break_sequence(0);
             PAR_STATS[3].fetch_add(done.commands, std::sync::atomic::Ordering::Relaxed);
             let r = self.par.as_mut().unwrap();
