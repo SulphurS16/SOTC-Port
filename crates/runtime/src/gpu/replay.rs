@@ -538,7 +538,7 @@ fn drive(iterations: u32, ab: Option<(String, i64, i64)>, cmp: bool, tl: bool) {
     *RESTORED.lock() = Some(before.iter().flat_map(|(a, b)| (*a & !7..*a + b.len() as u64).step_by(8)).collect());
     let mut runs: Vec<Run> = Vec::new();
     // (The census counts the iterations' runs from here.)
-    let _ = (super::cp::census_report(0), super::cp::census_report(1));
+    let _ = (super::cp::census_report(0), super::cp::census_report(1), super::cp::census_report(2), super::cp::census_report(3));
     let _ = super::render::lock_sites_report();
     REPLAYING.store(true, Ordering::SeqCst);
     // (`tl`: a timeline of the iterations, each a frame between flips at
@@ -665,6 +665,8 @@ fn drive(iterations: u32, ab: Option<(String, i64, i64)>, cmp: bool, tl: bool) {
     REPLAYING.store(false, Ordering::SeqCst);
     crate::info!("replay: {} ({} iterations)", super::cp::census_report(0), runs.len());
     crate::info!("replay: {} ({} iterations)", super::cp::census_report(1), runs.len());
+    crate::info!("replay: {} ({} iterations)", super::cp::census_report(2), runs.len());
+    crate::info!("replay: {} ({} iterations)", super::cp::census_report(3), runs.len());
     if super::render::perf_on() {
         crate::info!("replay: {}", super::render::lock_sites_report());
     }
