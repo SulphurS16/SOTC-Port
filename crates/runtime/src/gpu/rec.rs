@@ -223,6 +223,9 @@ pub static OPS: AtomicU64 = AtomicU64::new(0);
 pub static WAKES: AtomicU64 = AtomicU64::new(0);
 /// Recorder thread time in driver calls (ns).
 pub static BUSY_NS: AtomicU64 = AtomicU64::new(0);
+/// Sparse binds (SOTC_PERF): calls, blocks bound or unbound, ns in
+/// vkQueueBindSparse, ns waiting for the batch's ring copies before it.
+pub static BINDS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
 /// Queued operations at which a sleeping recorder is woken (submits and
 /// `drain` always wake it).
@@ -485,13 +488,19 @@ unsafe fn perform(d: &ash::Device, op: Op, data: &[PushEntry], unsignaled: &mut 
             }
             Op::BindSparse(binds, sem, copies) => {
                 // (The batch's copies first, see `Rec::bind_sparse`.)
+                let t0 = std::time::Instant::now();
                 if crate::tune::get(crate::tune::BIND_AFTER_COPIES) != 0 {
                     PHASE.store(copies << 8 | 3, Ordering::Relaxed);
                     super::copier::wait(copies);
                 }
+                let t1 = std::time::Instant::now();
                 PHASE.store(copies << 8 | 4, Ordering::Relaxed);
                 let r = ctx().bind_sparse(&binds, sem);
                 PHASE.store(copies << 8, Ordering::Relaxed);
+                BINDS[0].fetch_add(1, Ordering::Relaxed);
+                BINDS[1].fetch_add(binds.iter().map(|(_, v)| v.len() as u64).sum(), Ordering::Relaxed);
+                BINDS[2].fetch_add(t1.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                BINDS[3].fetch_add((t1 - t0).as_nanos() as u64, Ordering::Relaxed);
                 if let Err(e) = r {
                     crate::error!("render: {e}");
                     *unsignaled = Some(sem);

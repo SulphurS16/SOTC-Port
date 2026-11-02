@@ -2342,6 +2342,12 @@ fn perf_log(prev: &mut Option<PerfSnap>) {
             let r = (rec::OPS.load(Ordering::Relaxed), rec::BUSY_NS.load(Ordering::Relaxed), rec::WAKES.load(Ordering::Relaxed));
             let pr = std::mem::replace(&mut *LAST_REC.lock(), r);
             let mut recorder = if r.0 > pr.0 { format!("; recorder {} ops, busy {} ms, woken {}x", r.0 - pr.0, (r.1 - pr.1) / 1_000_000, r.2 - pr.2) } else { String::new() };
+            // (Its sparse binds: calls, blocks, ms in vkQueueBindSparse, ms
+            // waiting for the batch's ring copies first.)
+            let b: [u64; 4] = std::array::from_fn(|i| rec::BINDS[i].swap(0, Ordering::Relaxed));
+            if b[0] != 0 {
+                recorder.push_str(&format!("; sparse binds {} ({} blocks, {:.1} ms in the call, {:.1} ms waiting for copies first)", b[0], b[1], b[2] as f64 / 1e6, b[3] as f64 / 1e6));
+            }
             // (Asynchronous ring copies: done, and waits for them.)
             static LAST_CP: Mutex<(u64, u64, u64)> = Mutex::new((0, 0, 0));
             let k = (copier::COPIES.load(Ordering::Relaxed), copier::WAITS.load(Ordering::Relaxed), copier::WAIT_NS.load(Ordering::Relaxed));
