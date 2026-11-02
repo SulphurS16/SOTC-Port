@@ -460,7 +460,10 @@ impl Default for Settings {
             scaling: Scaling::Fit,
             filter: Filter::Smooth,
             frame_cap: FrameCap::Game,
-            new_shaders: NewShaders::Wait,
+            // (Skip: on a first play, waiting for each new effect's compile
+            // made a walk at Valus present 42 frames in 75 s against 139 --
+            // run 20261102-023511.)
+            new_shaders: NewShaders::Skip,
             low_latency: LowLatency::Off,
             button_prompts: ButtonPrompts::Auto,
             audio_channels: AudioChannels::Auto,
@@ -524,11 +527,14 @@ filter = smooth
 # a second; off = the game's unlocked mode, no limit. The game keeps
 # real-time speed while it draws at least 10 frames a second.
 frame_cap = game
-# The first time the game shows an effect, its shader is compiled: wait =
-# the game pauses for a moment until it is ready; skip = the frame is drawn
-# without that effect meanwhile (no pause, the effect may be missing for a
-# moment; effects whose results the game reads are always waited for).
-new_shaders = wait
+# The first time the game shows an effect, its shader is compiled: skip =
+# the frame is drawn without that effect meanwhile (no pause, the effect may
+# be missing for a moment; effects whose results the game reads are always
+# waited for); wait = the game pauses until it is ready. On a first play every
+# new place has many such effects, and waiting turns walking into seconds-long
+# pauses; once compiled they come from the graphics driver's cache in about a
+# millisecond and the two settings play alike.
+new_shaders = skip
 # Lower input lag: the game starts each frame only as the graphics card is
 # ready for it (NVIDIA Reflex, AMD Anti-Lag 2, or else the port's own frame
 # limit): off, on, or boost (on, with Reflex's higher clocks too).
