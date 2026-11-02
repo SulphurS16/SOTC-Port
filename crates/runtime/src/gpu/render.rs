@@ -4482,9 +4482,37 @@ impl std::ops::DerefMut for RGuard {
 /// The memory model, shared by the renderers (`Renderer::mem_g`).
 static MEM_CELL: std::sync::OnceLock<parking_lot::Mutex<MemModel>> = std::sync::OnceLock::new();
 
+/// Takes `m`, spinning up to `tune shared_spin_ns` before it parks: the
+/// shared state's holds are tens of microseconds, and a parked waiter pays
+/// a system call and a wake-up the loaded host may schedule late.
+fn lock_spin<T>(m: &'static parking_lot::Mutex<T>) -> parking_lot::MutexGuard<'static, T> {
+    if let Some(g) = m.try_lock() {
+        return g;
+    }
+    let ns = crate::tune::get(crate::tune::SHARED_SPIN_NS);
+    let hz = crate::hle::kernel::time::tsc_hz_or(0);
+    if ns > 0 && hz > 0 {
+        let end = unsafe { core::arch::x86_64::_rdtsc() } + (ns as u64).saturating_mul(hz / 1000) / 1_000_000;
+        loop {
+            for _ in 0..16 {
+                std::hint::spin_loop();
+            }
+            if !m.is_locked() {
+                if let Some(g) = m.try_lock() {
+                    return g;
+                }
+            }
+            if unsafe { core::arch::x86_64::_rdtsc() } >= end {
+                break;
+            }
+        }
+    }
+    m.lock()
+}
+
 #[track_caller]
 fn lock_mem() -> parking_lot::MutexGuard<'static, MemModel> {
-    let g = MEM_CELL.get().expect("renderer not initialized").lock();
+    let g = lock_spin(MEM_CELL.get().expect("renderer not initialized"));
     note_taker(&MEM_TAKER);
     g
 }
@@ -4766,7 +4794,7 @@ fn lock_img(compute: bool, after_mem: bool, line: u32) -> parking_lot::MutexGuar
         let i = (compute as usize * 2 + after_mem as usize) * IMG_FIRST_LINES + (line as usize).min(IMG_FIRST_LINES - 1);
         IMG_FIRST[i].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
-    let g = IMG_CELL.get().expect("renderer not initialized").lock();
+    let g = lock_spin(IMG_CELL.get().expect("renderer not initialized"));
     let tid = unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() } as u64;
     IMG_TAKER.store(tid << 32 | line as u64, std::sync::atomic::Ordering::Relaxed);
     g
