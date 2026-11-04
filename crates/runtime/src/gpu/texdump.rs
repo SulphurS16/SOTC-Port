@@ -99,6 +99,55 @@ fn bc4_alpha(b: &[u8]) -> [u8; 16] {
     out
 }
 
+/// Block-compressed texels (dfmt 35 BC1, 37 BC3, 38 BC4, 39 BC5) as RGBA8.
+pub fn bc_rgba(dfmt: u8, w: u32, h: u32, data: &[u8]) -> Vec<u8> {
+    let mut out = vec![0u8; (w * h * 4) as usize];
+    let bw = w.div_ceil(4);
+    let bh = h.div_ceil(4);
+    let bsz = if dfmt == 35 || dfmt == 38 { 8 } else { 16 };
+    for by in 0..bh {
+        for bx in 0..bw {
+            let o = ((by * bw + bx) * bsz) as usize;
+            if o + bsz as usize > data.len() {
+                continue;
+            }
+            let b = &data[o..o + bsz as usize];
+            let mut px = [[0u8; 4]; 16];
+            match dfmt {
+                35 => bc1_block(b, &mut px, false),
+                37 => {
+                    bc1_block(&b[8..], &mut px, true);
+                    let a = bc4_alpha(&b[..8]);
+                    for i in 0..16 {
+                        px[i][3] = a[i];
+                    }
+                }
+                38 => {
+                    let a = bc4_alpha(b);
+                    for i in 0..16 {
+                        px[i] = [a[i], a[i], a[i], 255];
+                    }
+                }
+                _ => {
+                    let r = bc4_alpha(&b[..8]);
+                    let g = bc4_alpha(&b[8..]);
+                    for i in 0..16 {
+                        px[i] = [r[i], g[i], 0, 255];
+                    }
+                }
+            }
+            for i in 0..16u32 {
+                let (x, y) = (bx * 4 + i % 4, by * 4 + i / 4);
+                if x < w && y < h {
+                    let d = ((y * w + x) * 4) as usize;
+                    out[d..d + 4].copy_from_slice(&px[i as usize]);
+                }
+            }
+        }
+    }
+    out
+}
+
 /// Converts linear texture data to RGBA8 for viewing.
 pub fn to_rgba(t: &Tsharp, data: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
     let (w, h) = (t.width, t.height);
@@ -122,51 +171,7 @@ pub fn to_rgba(t: &Tsharp, data: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
                 out[i * 4..i * 4 + 4].copy_from_slice(&[v, v, v, 255]);
             }
         }
-        35 | 37 | 38 | 39 => {
-            let bw = w.div_ceil(4);
-            let bh = h.div_ceil(4);
-            let bsz = if t.dfmt == 35 || t.dfmt == 38 { 8 } else { 16 };
-            for by in 0..bh {
-                for bx in 0..bw {
-                    let o = ((by * bw + bx) * bsz) as usize;
-                    if o + bsz as usize > data.len() {
-                        continue;
-                    }
-                    let b = &data[o..o + bsz as usize];
-                    let mut px = [[0u8; 4]; 16];
-                    match t.dfmt {
-                        35 => bc1_block(b, &mut px, false),
-                        37 => {
-                            bc1_block(&b[8..], &mut px, true);
-                            let a = bc4_alpha(&b[..8]);
-                            for i in 0..16 {
-                                px[i][3] = a[i];
-                            }
-                        }
-                        38 => {
-                            let a = bc4_alpha(b);
-                            for i in 0..16 {
-                                px[i] = [a[i], a[i], a[i], 255];
-                            }
-                        }
-                        _ => {
-                            let r = bc4_alpha(&b[..8]);
-                            let g = bc4_alpha(&b[8..]);
-                            for i in 0..16 {
-                                px[i] = [r[i], g[i], 0, 255];
-                            }
-                        }
-                    }
-                    for i in 0..16u32 {
-                        let (x, y) = (bx * 4 + i % 4, by * 4 + i / 4);
-                        if x < w && y < h {
-                            let d = ((y * w + x) * 4) as usize;
-                            out[d..d + 4].copy_from_slice(&px[i as usize]);
-                        }
-                    }
-                }
-            }
-        }
+        35 | 37 | 38 | 39 => out = bc_rgba(t.dfmt, w, h, data),
         _ => return None,
     }
     Some((w, h, out))

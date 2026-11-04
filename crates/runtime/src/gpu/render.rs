@@ -10452,6 +10452,7 @@ impl Renderer {
                 }
                 m.vgen += 1;
                 for (a, b) in runs {
+                    crate::addrlog::note("mirror CPU write", a, b, epoch);
                     bits_set(&mut w.valid, ((a - w.lo) >> 12) as usize, ((b - w.lo + 0xFFF) >> 12) as usize, false);
                     w.bump(a, b, m.vgen, 1);
                     w.touch(a, b, frame, seq);
@@ -10515,6 +10516,11 @@ impl Renderer {
             // CPU-performed writes (end-of-pipe actions), or from batches whose
             // device-ring segment may be reused: those are waited for.
             let abs: Vec<(u64, u64)> = runs.iter().map(|&(a, b)| (wlo + ((a as u64) << 12), (wlo + ((b as u64) << 12)).min(whi))).collect();
+            if crate::addrlog::enabled() {
+                for &(a, b) in &abs {
+                    crate::addrlog::note("mirror copy-in", a, b, epoch);
+                }
+            }
             // (The window's own pending writes are left out of the copy-in:
             // the window holds their data already.)
             let fwd = self.mirror_forwards_keep(&abs, vbuf);
@@ -18221,6 +18227,9 @@ impl Renderer {
     /// "level <level>" beyond level 0); depth+stencil images: the stencil
     /// plane too (`dump_stencil`).
     fn dump_image_level(&mut self, dir: &std::path::Path, k: ImageKey, layer: u32, level: u32, prefix: &str) {
+        if let Some(bits) = bc_block_bits(k.format) {
+            return self.dump_bc_level(dir, k, layer, level, prefix, bits);
+        }
         // Depth targets: the depth aspect as floats (D16 as 16-bit unorm).
         let (texel, aspect, view_fmt) = match k.format {
             vk::Format::D32_SFLOAT | vk::Format::D32_SFLOAT_S8_UINT => (4, vk::ImageAspectFlags::DEPTH, vk::Format::R32_SFLOAT),
@@ -18263,6 +18272,50 @@ impl Renderer {
         }
         if k.format == vk::Format::D32_SFLOAT_S8_UINT && level == 0 {
             self.dump_stencil(dir, k, layer, prefix);
+        }
+    }
+
+    /// `dump_image_level` of a block-compressed image: its blocks as the GPU
+    /// holds them, decoded where `texdump` can, with the share of texel rows
+    /// nearly constant along them in the log (STATUS gap 2).
+    fn dump_bc_level(&mut self, dir: &std::path::Path, k: ImageKey, layer: u32, level: u32, prefix: &str, bits: u32) {
+        let (w, h) = ((k.width >> level).max(1), (k.height >> level).max(1));
+        let size = (w.div_ceil(4) * h.div_ceil(4) * bits / 8) as u64;
+        self.flush();
+        self.begin();
+        full_barrier!(self);
+        let Some(off) = self.cx.ring.alloc(size) else { return };
+        let region = vk::BufferImageCopy {
+            buffer_offset: off,
+            buffer_row_length: 0,
+            buffer_image_height: 0,
+            image_subresource: vk::ImageSubresourceLayers { aspect_mask: vk::ImageAspectFlags::COLOR, mip_level: level, base_array_layer: layer, layer_count: 1 },
+            image_offset: vk::Offset3D::default(),
+            image_extent: vk::Extent3D { width: w, height: h, depth: 1 },
+        };
+        unsafe { REC.cmd_copy_image_to_buffer(self.cx.cmd, img!(self).images[&k].image, vk::ImageLayout::GENERAL, self.cx.ring.buffer, &[region]) };
+        self.flush();
+        let raw = unsafe { std::slice::from_raw_parts(self.cx.ring.ptr.add(off as usize), size as usize) }.to_vec();
+        use vk::Format as F;
+        let dfmt = match k.format {
+            F::BC1_RGB_UNORM_BLOCK | F::BC1_RGB_SRGB_BLOCK | F::BC1_RGBA_UNORM_BLOCK | F::BC1_RGBA_SRGB_BLOCK => 35,
+            F::BC3_UNORM_BLOCK | F::BC3_SRGB_BLOCK => 37,
+            F::BC4_UNORM_BLOCK => 38,
+            F::BC5_UNORM_BLOCK => 39,
+            _ => 0,
+        };
+        let name = format!("{prefix}img_{:x}_{}x{}_l{}_m{level}_{:?}", k.base, k.width, k.height, layer, k.format);
+        let zero = raw.iter().filter(|&&b| b == 0).count() * 100 / raw.len().max(1);
+        let mut flat = 0;
+        if dfmt != 0 {
+            let px = super::texdump::bc_rgba(dfmt, w, h, &raw);
+            let stride = w as usize * 4;
+            flat = px.chunks_exact(stride).filter(|r| r.chunks_exact(4).zip(r[4..].chunks_exact(4)).map(|(a, b)| a.iter().zip(b).map(|(x, y)| x.abs_diff(*y) as u64).sum::<u64>()).sum::<u64>() < w as u64).count() * 100 / h as usize;
+            let _ = std::fs::write(dir.join(format!("{name}.png")), super::texdump::png(w, h, &px));
+        }
+        crate::info!("dump {prefix}{:#x} {}x{} layer {layer} level {level} {:?}: zero bytes {zero}%, flat rows {flat}%", k.base, k.width, k.height, k.format);
+        if dump_raw() {
+            let _ = std::fs::write(dir.join(format!("{name}.bin")), &raw);
         }
     }
 

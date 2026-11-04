@@ -250,19 +250,64 @@ fn console_write(fd: i32, data: &[u8]) {
     }
 }
 
+/// One read into guest memory. The OS fails on pages closed to writes
+/// (ERROR_NOACCESS: no fault for our handler to serve), and the title takes a
+/// failed read as data, half loaded (STATUS gap 2). `gpu::os_read` opens them
+/// and keeps them open; what closes them all the same is logged and opened
+/// again here.
+pub(super) fn guest_read(file: &File, buf: &mut [u8], off: u64) -> std::io::Result<usize> {
+    const ERROR_NOACCESS: i32 = 998;
+    static LOGGED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let mut tries = 0;
+    loop {
+        match file.seek_read(buf, off) {
+            Err(e) if e.raw_os_error() == Some(ERROR_NOACCESS) && tries < 16 => {
+                tries += 1;
+                if LOGGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 64 {
+                    crate::warn!("file read into guest memory {:#x}+{:#x} refused (try {tries}): first closed page {:x?}", buf.as_ptr() as u64, buf.len(), closed_page(buf));
+                }
+                crate::gpu::os_access(buf.as_ptr() as u64, buf.len() as u64);
+                std::thread::yield_now();
+            }
+            r => return r,
+        }
+    }
+}
+
+/// The first page of `buf` not open to writes, and its protection.
+fn closed_page(buf: &[u8]) -> Option<(u64, u32)> {
+    use windows_sys::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, PAGE_READWRITE, VirtualQuery};
+    let (mut at, end) = (buf.as_ptr() as u64, buf.as_ptr() as u64 + buf.len() as u64);
+    while at < end {
+        let mut m: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        if unsafe { VirtualQuery(at as _, &mut m, std::mem::size_of::<MEMORY_BASIC_INFORMATION>()) } == 0 {
+            return Some((at, 0));
+        }
+        if m.Protect != PAGE_READWRITE {
+            return Some((at, m.Protect));
+        }
+        at = m.BaseAddress as u64 + m.RegionSize as u64;
+    }
+    None
+}
+
 pub fn pread_fd(fd: i32, buf: &mut [u8], off: u64) -> Result<usize, i32> {
     // (SOTC_TRACE_READS=<substring>: every read of files whose guest path holds it.)
     static TRACE: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
     let f = get_fd(fd).ok_or(EBADF)?;
     match &f.kind {
         Kind::File { file, .. } => {
-            crate::gpu::os_access(buf.as_ptr() as u64, buf.len() as u64);
+            let _open = crate::gpu::os_read(buf.as_ptr() as u64, buf.len() as u64);
+            crate::addrlog::note("file read", buf.as_ptr() as u64, buf.as_ptr() as u64 + buf.len() as u64, off);
             let mut done = 0;
             while done < buf.len() {
-                match file.seek_read(&mut buf[done..], off + done as u64) {
+                match guest_read(file, &mut buf[done..], off + done as u64) {
                     Ok(0) => break,
                     Ok(n) => done += n,
-                    Err(e) => return Err(io_errno(&e)),
+                    Err(e) => {
+                        crate::warn!("read of '{}' at {off:#x} ({:#x} bytes, {done:#x} done) failed: {e}", f.path, buf.len());
+                        return Err(io_errno(&e));
+                    }
                 }
             }
             if let Some(s) = TRACE.get_or_init(|| std::env::var("SOTC_TRACE_READS").ok().filter(|s| !s.is_empty())) {
@@ -273,8 +318,12 @@ pub fn pread_fd(fd: i32, buf: &mut [u8], off: u64) -> Result<usize, i32> {
             Ok(done)
         }
         Kind::Archive(v) => {
-            crate::gpu::os_access(buf.as_ptr() as u64, buf.len() as u64);
-            let done = v.read_at(buf, off).map_err(|e| io_errno(&e))?;
+            let _open = crate::gpu::os_read(buf.as_ptr() as u64, buf.len() as u64);
+            crate::addrlog::note("archive read", buf.as_ptr() as u64, buf.as_ptr() as u64 + buf.len() as u64, off);
+            let done = v.read_at(buf, off).map_err(|e| {
+                crate::warn!("read of '{}' at {off:#x} ({:#x} bytes) failed: {e}", f.path, buf.len());
+                io_errno(&e)
+            })?;
             if let Some(s) = TRACE.get_or_init(|| std::env::var("SOTC_TRACE_READS").ok().filter(|s| !s.is_empty())) {
                 if f.path.contains(s.as_str()) {
                     crate::info!("read '{}' (served) at {off:#x} {:#x} bytes: {done:#x}", f.path, buf.len());

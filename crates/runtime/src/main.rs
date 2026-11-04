@@ -9,6 +9,7 @@
 
 #[macro_use]
 mod log;
+mod addrlog;
 mod achievements;
 mod quality;
 mod audio;
@@ -457,6 +458,40 @@ fn poll_control(path: &Path, offset: &mut u64) {
                     Ok(())
                 }
             }
+            "addrlog" => {
+                // addrlog <addr> <hex bytes> [max]: the events SOTC_ADDRLOG
+                // kept over that range (`addrlog.rs`).
+                let addr = debug_mem::parse_addr(parts.next().unwrap_or(""));
+                let len = parts.next().and_then(|v| u64::from_str_radix(v.trim_start_matches("0x"), 16).ok());
+                let max = parts.next().and_then(|v| v.parse().ok()).unwrap_or(200);
+                match (addr, len) {
+                    (Ok(a), Some(n)) if n > 0 => {
+                        addrlog::report(a, a + n, max);
+                        Ok(())
+                    }
+                    (Err(e), _) => Err(e),
+                    _ => Err("addrlog <addr> <hex bytes> [max]".to_string()),
+                }
+            }
+            "memfile" => {
+                // memfile <addr> <hex bytes>: guest memory as the CPU sees it
+                // (bytes not mapped read as zero) to <run>/memfile_<addr>.bin,
+                // to compare with `gpuread`.
+                let addr = debug_mem::parse_addr(parts.next().unwrap_or(""));
+                let len = parts.next().and_then(|v| u64::from_str_radix(v.trim_start_matches("0x"), 16).ok());
+                match (addr, len) {
+                    (Ok(a), Some(n)) if n > 0 && n <= 1 << 30 => {
+                        let mut b = vec![0u8; n as usize];
+                        gpu::resources::copy_from_guest(&mut b, a);
+                        match gpu::shader_dump::DIR.get().and_then(|d| d.parent()) {
+                            Some(d) => std::fs::write(d.join(format!("memfile_{a:x}.bin")), &b).map_err(|e| format!("memfile: {e}")),
+                            None => Err("memfile: no run directory".to_string()),
+                        }
+                    }
+                    (Err(e), _) => Err(e),
+                    _ => Err("memfile <addr> <hex bytes>".to_string()),
+                }
+            }
             "gpuread" => {
                 // `gpuread <addr> <hex bytes>`: guest memory as the GPU sees it
                 // (VRAM mirror pages included) to <run>/gpuread_<addr>_<flip>.bin
@@ -850,7 +885,10 @@ fn poll_control(path: &Path, offset: &mut u64) {
                 // their float values) in the log, up to 4 KiB.
                 let addr = parts.next().and_then(|v| u64::from_str_radix(v.trim_start_matches("0x"), 16).ok()).unwrap_or(0);
                 let len = parts.next().and_then(|v| v.parse::<u64>().ok()).unwrap_or(64).clamp(4, 4096) & !3;
-                if addr == 0 || addr % 4 != 0 || !mem::is_guest(addr, len) {
+                // (Reserved: the title's streamed textures leave their finest
+                // levels so -- a read here would be fatal.)
+                let mapped = mem::map_read().find(addr).is_some_and(|v| v.kind != mem::VmaKind::Reserved && addr + len <= v.end());
+                if addr == 0 || addr % 4 != 0 || !mem::is_guest(addr, len) || !mapped {
                     Err(format!("memdump: {addr:#x}+{len:#x} is not mapped guest memory"))
                 } else {
                     for row in (0..len).step_by(32) {

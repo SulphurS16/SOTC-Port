@@ -3108,10 +3108,12 @@ impl CommandProcessor {
         let work = count as u64 * instances as u64;
         if !self.dry && super::render::trace_frame() {
             crate::info!(
-                "FRAME {} indirect draw args {:x?} at {:#x} (base vertex SGPR {vtx_loc:#x}, start instance SGPR {inst_loc:#x}){}",
+                "FRAME {} indirect draw args {:x?} at {:#x} (index base {:#x} type {}, base vertex SGPR {vtx_loc:#x}, start instance SGPR {inst_loc:#x}){}",
                 if indexed { "indexed" } else { "auto" },
                 &w[..(len / 4) as usize],
                 addr,
+                self.index_base,
+                self.index_type,
                 if work == 0 { " (nothing to draw)" } else { "" }
             );
         }

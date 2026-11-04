@@ -532,6 +532,22 @@ pub fn os_access(addr: u64, len: u64) {
     cpuwatch::touch(addr, len);
 }
 
+/// A file read into guest memory [addr, addr+len) in flight: as `os_access`,
+/// and those pages stay open until it is dropped (`cpuwatch::os_begin`).
+pub struct OsRead(u64, u64);
+
+pub fn os_read(addr: u64, len: u64) -> OsRead {
+    cpuwatch::os_begin(addr, addr + len);
+    os_access(addr, len);
+    OsRead(addr, addr + len)
+}
+
+impl Drop for OsRead {
+    fn drop(&mut self) {
+        cpuwatch::os_end(self.0, self.1);
+    }
+}
+
 /// Logs what the graphics ring and every compute ring are doing (diagnosing hangs).
 pub fn dump_state() {
     let fmt = |ph: u64| format!("{} {:#x}", phase::NAMES.get((ph >> 56) as usize).copied().unwrap_or("?"), ph & ((1 << 56) - 1));

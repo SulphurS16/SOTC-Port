@@ -387,7 +387,13 @@ pub fn harvest_writes(addr: u64, len: u64, buf: &mut Vec<usize>, out: &mut Vec<u
         out.extend(buf[..count.min(cap)].iter().map(|&p| p as u64));
     } else {
         // (Host writes being forgotten: whole pages inside such a range.)
-        out.extend(buf[..count.min(cap)].iter().map(|&p| p as u64).filter(|&p| !forgetting.iter().any(|&(a, b)| p >= a && p + 0x1000 <= b)));
+        out.extend(buf[..count.min(cap)].iter().map(|&p| p as u64).filter(|&p| {
+            let keep = !forgetting.iter().any(|&(a, b)| p >= a && p + 0x1000 <= b);
+            if !keep {
+                crate::addrlog::note("harvest forgot", p, p + 0x1000, 0);
+            }
+            keep
+        }));
     }
     true
 }
@@ -399,6 +405,7 @@ pub fn reset_write_watch(addr: u64, len: u64) {
     if hi <= lo || !WRITE_WATCH.load(std::sync::atomic::Ordering::Relaxed) || !is_guest(lo, hi - lo) {
         return;
     }
+    crate::addrlog::note("write watch reset", lo, hi, 0);
     unsafe {
         ResetWriteWatch(lo as _, (hi - lo) as usize);
     }
@@ -543,6 +550,7 @@ fn slow_map_op(what: &str, start: u64, end: u64, total: std::time::Duration, set
 /// took 5-13 ms each, 810 ms of the mappings held in Gaius's load (run
 /// 20261027-212844), every lookup behind them.
 pub fn unmap(start: u64, end: u64) {
+    crate::addrlog::note("unmap", start, end, 0);
     if crate::tune::get(crate::tune::LAZY_DISCARD) == 0 {
         return MEM.write().unmap_range(start, end);
     }
@@ -730,6 +738,7 @@ impl MemState {
         if !is_guest(addr, size) || size == 0 {
             return Err(MemError::Invalid);
         }
+        crate::addrlog::note("map", addr, addr + size, prot as u64);
         let t0 = std::time::Instant::now();
         let existing = self.overlapping(addr, addr + size);
         if !existing.is_empty() {

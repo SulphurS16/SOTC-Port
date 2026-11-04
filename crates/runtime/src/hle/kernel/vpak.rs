@@ -65,7 +65,7 @@ impl VPak {
                 n
             } else if at < data_end {
                 let want = ((data_end - at) as usize).min(buf.len() - done);
-                match self.base.seek_read(&mut buf[done..done + want], at - self.shift)? {
+                match super::fs::guest_read(&self.base, &mut buf[done..done + want], at - self.shift)? {
                     0 => break,
                     n => n,
                 }

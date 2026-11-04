@@ -104,6 +104,13 @@ pub fn arm(lo: u64, hi: u64) -> bool {
             return false;
         }
         let mut g = STATE.lock();
+        // (Before the check: an `os_begin` it misses finds this set and
+        // waits in `touch` for this lock, then restores the block.)
+        ACTIVE.store(true, Ordering::SeqCst);
+        if OS_READS.lock().iter().any(|r| r.0 < hi && lo < r.1) {
+            REFUSALS[0].fetch_add(1, Ordering::Relaxed);
+            return false;
+        }
         if !protect(lo, hi, PAGE_READONLY) {
             REFUSALS[3].fetch_add(1, Ordering::Relaxed);
             return false;
@@ -117,6 +124,25 @@ pub fn arm(lo: u64, hi: u64) -> bool {
         REFUSALS[0].fetch_add(1, Ordering::Relaxed);
         false
     })
+}
+
+/// Ranges of guest memory the OS is reading files into now (`os_begin`): a
+/// read takes milliseconds, quiet blocks are armed within tens of them, and
+/// the OS fails on read-only pages instead of faulting -- the title's data
+/// stayed half loaded (STATUS gap 2).
+static OS_READS: parking_lot::Mutex<Vec<(u64, u64)>> = parking_lot::Mutex::new(Vec::new());
+
+/// A file read into [lo, hi) starts: no block there is armed until `os_end`.
+/// Before `touch`, which makes those armed already writable.
+pub fn os_begin(lo: u64, hi: u64) {
+    OS_READS.lock().push((lo, hi));
+}
+
+pub fn os_end(lo: u64, hi: u64) {
+    let mut g = OS_READS.lock();
+    if let Some(i) = g.iter().position(|&r| r == (lo, hi)) {
+        g.swap_remove(i);
+    }
 }
 
 /// Blocks were made writable again since the tracker last took them (set
