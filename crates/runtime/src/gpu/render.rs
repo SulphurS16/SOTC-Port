@@ -3513,6 +3513,10 @@ pub(super) struct BatchCtx {
     /// (`tune attach_once`): later draws in it skip that. Reset when the
     /// scope ends and by paths changing image state without ending it.
     attach_marked: bool,
+    /// The scope's color targets are marked (`tune attach_once` 2): its later
+    /// draws leave them alone, though a depth target read-only so far keeps
+    /// `attach_marked` false.
+    colors_marked: bool,
     barrier_needed: bool,
     /// `BARRIERS` count when GPU work other than dispatches' tracked buffer
     /// accesses was last left unordered (`unordered!`; u64::MAX: never).
@@ -4955,6 +4959,7 @@ fn new_batch_ctx(c: &'static super::vk::Ctx, ring_bytes: u64, dring_bytes: u64, 
                 batch: 0,
                 rendering: None,
                 attach_marked: false,
+                colors_marked: false,
                 barrier_needed: false,
                 unordered_gen: u64::MAX,
                 hz: smallvec::SmallVec::new(),
@@ -6109,7 +6114,7 @@ impl Renderer {
     }
 
     fn end_rendering(&mut self) {
-        self.cx.attach_marked = false;
+        (self.cx.attach_marked, self.cx.colors_marked) = (false, false);
         if self.cx.rendering.take().is_some() {
             unsafe { REC.cmd_end_rendering(self.cx.cmd) };
             unordered!(self);
@@ -9051,7 +9056,7 @@ impl Renderer {
             let Some(img) = img!(self).images.get(&key).filter(|i| i.guest_stale && !i.guest_newer) else { continue };
             let tight = img.pitch <= key.width;
             let Some((_, _, _, total)) = Self::image_guest_layout(&key, img) else { continue };
-            self.cx.attach_marked = false;
+            (self.cx.attach_marked, self.cx.colors_marked) = (false, false);
             let gpu = (tight && self.readback_linear(key, total)) || self.write_back_image(key);
             self.readbacks[gpu as usize] += 1;
         }
@@ -9167,7 +9172,7 @@ impl Renderer {
     /// 2`: of the current CPU epoch).
     fn tex_memo_sync(&mut self) {
         let mode = crate::tune::get(crate::tune::TEX_MEMO);
-        let e = if mode == 2 { cpu_epoch_now() } else { mem_epoch() };
+        let e = if mode >= 2 { cpu_epoch_now() } else { mem_epoch() };
         if self.tex_memo_epoch != e || self.tex_memo_mode != mode {
             self.tex_memo.clear();
             self.tex_memo_epoch = e;
@@ -9199,10 +9204,17 @@ impl Renderer {
                 }
             }
         }
-        if self.tex_memo_mode == 2 {
+        if self.tex_memo_mode >= 2 {
             let required = self.cx.required_epoch;
+            if e.cpu == u64::MAX || e.cpu < required {
+                return false;
+            }
+            // (3: no chunk of it written since, without the memory model.)
+            if self.tex_memo_mode >= 3 && !super::writes::written_since_maybe(t.base, e.bytes, e.stamp) {
+                return true;
+            }
             let w = &mem!(self).writes;
-            return e.cpu != u64::MAX && e.cpu >= required && (e.stamp == w.stamp() || !w.gpu_written_since(t.base, e.bytes, e.stamp));
+            return e.stamp == w.stamp() || !w.gpu_written_since(t.base, e.bytes, e.stamp);
         }
         e.epoch == mem_epoch()
     }
@@ -12425,7 +12437,7 @@ impl Renderer {
             let _ = img!(self);
             mem!(self).stale_aged = frame;
             stale_changed();
-            self.cx.attach_marked = false;
+            (self.cx.attach_marked, self.cx.colors_marked) = (false, false);
             let mut stale = std::mem::take(&mut mem!(self).stale);
             for ks in stale.values_mut() {
                 ks.retain(|k| match img!(self).images.get_mut(k) {
@@ -12484,7 +12496,7 @@ impl Renderer {
             }
         }
         if !keys.is_empty() {
-            self.cx.attach_marked = false;
+            (self.cx.attach_marked, self.cx.colors_marked) = (false, false);
         }
         for key in keys {
             let Some((_, _, _, total)) = Self::image_guest_layout(&key, &img!(self).images[&key]) else { continue };
@@ -14431,7 +14443,12 @@ impl Renderer {
                 self.cx.ends_for = self.cx.draw_targets.clone();
             }
             let tick = write_tick();
-            for a in colors.iter().flatten() {
+            // (`attach_once` 2: once per scope also under a read-only depth
+            // target, as most of the G-buffer pass draws: ~3,000 takes of the
+            // image state a Shrine frame, a third of them, the recording
+            // workers' longest waits.)
+            let colors_again = !(self.cx.colors_marked && crate::tune::get(crate::tune::ATTACH_ONCE) >= 2);
+            for a in colors.iter().flatten().filter(|_| colors_again) {
                 self.mark_stale(a.key);
                 let im = img!(self);
                 if let Some(img) = im.images.get_mut(&a.key) {
@@ -14480,6 +14497,7 @@ impl Renderer {
             // draw has marked the depth target as depth-written; one that
             // left it alone or wrote only stencil leaves later draws to mark.)
             self.cx.attach_marked = self.cx.rendering.is_some() && (depth.is_none() || (depth_written.is_some() && (!ro || depth_aspect)));
+            self.cx.colors_marked = self.cx.rendering.is_some();
         }
         phase!(6);
         // (A recording worker's chunk stopped within this draw -- a submit it
@@ -16019,7 +16037,7 @@ impl Renderer {
                 img.guest_stale = false;
                 bump_newer(im);
                 bump_base!(im, k.base);
-                self.cx.attach_marked = false;
+                (self.cx.attach_marked, self.cx.colors_marked) = (false, false);
             }
         }
         false

@@ -588,8 +588,10 @@ pub const FRAME_CAP: usize = 89;
 
 /// A draw's attachments are marked GPU-written (stale index, generations,
 /// last write) once per rendering scope instead of at every draw
-/// (`SOTC_ATTACH_ONCE`, 1): within one scope nothing else changes them
+/// (`SOTC_ATTACH_ONCE`, 2): within one scope nothing else changes them
 /// (commands that would end the scope; the state-only paths reset it).
+/// 1: only once the depth target is marked depth-written, colors at every
+/// draw under a read-only one.
 pub const ATTACH_ONCE: usize = 90;
 
 /// Measurement only (`SOTC_EARLY_EOP`, 0): a batch's end-of-pipe actions
@@ -648,7 +650,8 @@ pub const SCAN_INDEX: usize = 97;
 /// and none of the image set changed (`SOTC_TEX_MEMO`, 1; with `tex_cache`);
 /// the guest-read checks skip such textures. 2: for the CPU epoch instead,
 /// while no GPU write registered since overlaps the texture (the validation
-/// epoch moves after every command that writes buffers).
+/// epoch moves after every command that writes buffers). 3: as 2, answered
+/// without the memory model where no chunk of the texture was written.
 pub const TEX_MEMO: usize = 98;
 
 /// The `descriptors by shader` report with `SOTC_PERF=1` too (`SOTC_SHADER_STATS`,
@@ -1818,12 +1821,14 @@ pub const PREP_PAR_PROGRESS: usize = 272;
 /// 1/1000 (`SOTC_PAR_WEIGHT`, 0: equal; `par::main_weight`).
 pub const PAR_WEIGHT: usize = 273;
 /// A renderer waiting for the shared state (memory model, image state)
-/// spins this many ns before it parks (`SOTC_SHARED_SPIN_NS`, 30,000; 0:
+/// spins this many ns before it parks (`SOTC_SHARED_SPIN_NS`, 100,000; 0:
 /// parks as `parking_lot` does; `render::lock_spin`). With two recording
 /// workers, replayed frames 0.962-0.976 of the time in the Shrine and
 /// 0.909-0.962 at Gaius (30 and 100 us, six A/Bs, CPU per command lower
 /// too); live at Gaius, three rounds of 40 s a side at ~750 MHz, frame
-/// median 174-192 against 202-210 ms (run 20261102-093626).
+/// median 174-192 against 202-210 ms (run 20261102-093626). At full clocks
+/// 100 against 30 us: -0.5% in the Shrine, -2.1% at Gaius (run
+/// 20261104-223223, `autotune.py`, five to six rounds of 30 s).
 pub const SHARED_SPIN_NS: usize = 274;
 /// A render target stale and in the stale list already is marked without
 /// the memory model, and the bind memo's overlap check bounds a draw's
@@ -1925,7 +1930,7 @@ const TABLE: [(&str, &str, i64); 276] = [
     ("vbind_recheck", "SOTC_VBIND_RECHECK", 1),
     ("hz_dedupe", "SOTC_HZ_DEDUPE", 1),
     ("frame_cap", "SOTC_FRAME_CAP", -1),
-    ("attach_once", "SOTC_ATTACH_ONCE", 1),
+    ("attach_once", "SOTC_ATTACH_ONCE", 2),
     ("early_eop", "SOTC_EARLY_EOP", 0),
     ("cs_ctx", "SOTC_CS_CTX", 0),
     ("cs_inst", "SOTC_CS_INST", 0),
@@ -2109,7 +2114,7 @@ const TABLE: [(&str, &str, i64); 276] = [
     ("evict_strikes", "SOTC_EVICT_STRIKES", 1),
     ("prep_par_progress", "SOTC_PREP_PAR_PROGRESS", 1),
     ("par_weight", "SOTC_PAR_WEIGHT", 0),
-    ("shared_spin_ns", "SOTC_SHARED_SPIN_NS", 30000),
+    ("shared_spin_ns", "SOTC_SHARED_SPIN_NS", 100000),
     ("mark_light", "SOTC_MARK_LIGHT", 1),
 ];
 const UNSET: i64 = i64::MIN;
