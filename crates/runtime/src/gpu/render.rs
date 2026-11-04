@@ -2209,7 +2209,6 @@ struct Closed {
     zc_reads: Ranges,
     lazy: Option<u64>,
     batch_copies: u64,
-    sparse_binds: Vec<(vk::Buffer, Vec<vk::SparseMemoryBind>)>,
     ring_ptr: *mut u8,
     /// The context's device ring and its batch number (`dev_copy_intact`).
     dring: vk::Buffer,
@@ -2958,6 +2957,7 @@ fn completion_thread() {
             let fine = crate::tune::get(crate::tune::WB_LOCK_BUMP) >= 2;
             for (k, &(addr, off, size)) in c.writebacks.iter().enumerate() {
                 wb_log("write-back", addr, size, c.seq);
+                crate::addrlog::note("write-back", addr, addr + size, c.seq);
                 // (The mirror window holding the range's data, for uploads
                 // to copy from once it is protected: `lazywb::after_write`.)
                 let mirror_src = c.dev_writes.iter().find(|d| d.0 <= addr && addr + size <= d.0 + d.3).map(|d| (d.1, d.2 + (addr - d.0)));
@@ -3696,9 +3696,8 @@ pub(super) struct BatchCtx {
     /// The newest asynchronous ring copy of the batch being recorded
     /// (`copier`; its submit waits for it).
     batch_copies: u64,
-    /// Sparse mirror-window binds queued for the next submission and the
-    /// semaphore it waits for them on.
-    sparse_binds: Vec<(vk::Buffer, Vec<vk::SparseMemoryBind>)>,
+    /// The semaphore a submission waits on for the sparse binds it takes
+    /// (`SPARSE_PENDING`).
     bind_sem: vk::Semaphore,
     /// Attachments of the draw being prepared: their images keep their keys
     /// until it is recorded (`grow_levels` leaves them alone).
@@ -4488,6 +4487,16 @@ impl std::ops::DerefMut for RGuard {
 /// The memory model, shared by the renderers (`Renderer::mem_g`).
 static MEM_CELL: std::sync::OnceLock<parking_lot::Mutex<MemModel>> = std::sync::OnceLock::new();
 
+/// Sparse mirror-window binds not submitted yet, every renderer's. A block
+/// counts as resident from the moment one renderer asks for it, so another's
+/// batch may copy into it: the next batch submitted, whichever it is, takes
+/// the binds. (Kept with the batch that asked, a recording worker's bind went
+/// out after the graphics CP's earlier batch, whose copy-in into the block
+/// was dropped by the GPU with its pages marked current: those index and
+/// vertex pages then held what the block's memory held before -- zeros, or
+/// an earlier load's data: streaks of stretched triangles, STATUS gap 2.)
+static SPARSE_PENDING: parking_lot::Mutex<Vec<(vk::Buffer, Vec<vk::SparseMemoryBind>)>> = parking_lot::Mutex::new(Vec::new());
+
 /// Takes `m`, spinning up to `tune shared_spin_ns` before it parks: the
 /// shared state's holds are tens of microseconds, and a parked waiter pays
 /// a system call and a wake-up the loaded host may schedule late.
@@ -5015,7 +5024,6 @@ fn new_batch_ctx(c: &'static super::vk::Ctx, ring_bytes: u64, dring_bytes: u64, 
                 upload_seen: FastMap::default(),
                 cmd_queue: 0,
                 batch_copies: 0,
-                sparse_binds: Vec::new(),
                 bind_sem: if c.sparse { c.device.create_semaphore(&vk::SemaphoreCreateInfo::default(), None).map_err(|e| format!("semaphore: {e}"))? } else { vk::Semaphore::null() },
                 draw_targets: smallvec::SmallVec::new(),
                 draw_target_ends: smallvec::SmallVec::new(),
@@ -6751,7 +6759,6 @@ impl Renderer {
             zc_reads: std::mem::take(&mut self.cx.zc_reads),
             lazy,
             batch_copies: self.cx.batch_copies,
-            sparse_binds: std::mem::take(&mut self.cx.sparse_binds),
             ring_ptr: self.cx.ring.ptr,
             dring: self.cx.dring.buffer,
             batch: self.cx.batch,
@@ -7055,7 +7062,7 @@ impl Renderer {
         }
         // Memory for sparse mirror blocks this batch uses: bound first.
         let mut waits = smallvec::SmallVec::<[(vk::Semaphore, vk::PipelineStageFlags); 1]>::new();
-        let mut binds: Vec<(vk::Buffer, Vec<vk::SparseMemoryBind>)> = g.sparse_binds.into_iter().chain(cs.sparse_binds).collect();
+        let mut binds = std::mem::take(&mut *SPARSE_PENDING.lock());
         // (Blocks `vcache_trim` released: unbound ahead of this batch, their
         // memory back to the pool once it has completed.)
         if mem!(self).trim_pending {
@@ -10255,9 +10262,10 @@ impl Renderer {
     }
 
     /// Binds memory to the blocks of sparse window `k` that [base, base+size)
-    /// covers and that lack it; the binds go out before the batch is
-    /// submitted (`submit_batch`). False when block memory is unavailable or
-    /// a block's unbind has not completed yet (`vcache_trim`).
+    /// covers and that lack it; the binds go out with the next batch
+    /// submitted, whichever renderer's (`SPARSE_PENDING`). False when block
+    /// memory is unavailable or a block's unbind has not completed yet
+    /// (`vcache_trim`).
     fn vcache_resident(&mut self, k: u64, base: u64, size: u64) -> bool {
         // (This batch's number once submitted: one renderer, `vcache_trim`.)
         let (frame, seq) = (super::FRAMES.load(std::sync::atomic::Ordering::Relaxed), self.last_seq + 1);
@@ -10317,9 +10325,10 @@ impl Renderer {
                 m.open_copyins[1].insert(span.0, span.1);
             }
             let buf = w.buf;
-            match self.cx.sparse_binds.iter_mut().find(|(b, _)| *b == buf) {
+            let mut pending = SPARSE_PENDING.lock();
+            match pending.iter_mut().find(|(b, _)| *b == buf) {
                 Some((_, v)) => v.extend(binds),
-                None => self.cx.sparse_binds.push((buf, binds)),
+                None => pending.push((buf, binds)),
             }
         }
         if !ok && !unbinding {
@@ -11750,7 +11759,7 @@ impl Renderer {
                 // (The GPU is idle: released now.)
                 super::lazywb::release_buffer(w.buf);
                 self.retire_dirty_set(w.buf, 0);
-                self.cx.sparse_binds.retain(|(b, _)| *b != w.buf);
+                SPARSE_PENDING.lock().retain(|(b, _)| *b != w.buf);
                 unsafe { ctx().device.destroy_buffer(w.buf, None) };
                 if w.mem != vk::DeviceMemory::null() {
                     ctx().free(w.mem);

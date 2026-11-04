@@ -17,13 +17,19 @@ struct Event {
 
 static EVENTS: parking_lot::Mutex<VecDeque<Event>> = parking_lot::Mutex::new(VecDeque::new());
 
+/// SOTC_ADDRLOG=<hex address>: on, for events above that address (0: off,
+/// 1: all).
+fn floor() -> Option<u64> {
+    static ON: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("SOTC_ADDRLOG").ok().and_then(|v| u64::from_str_radix(v.trim_start_matches("0x"), 16).ok()).filter(|&v| v != 0))
+}
+
 pub fn enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("SOTC_ADDRLOG").is_some_and(|v| v != "0"))
+    floor().is_some()
 }
 
 pub fn note(what: &'static str, lo: u64, hi: u64, extra: u64) {
-    if !enabled() {
+    if !floor().is_some_and(|f| hi > f) {
         return;
     }
     let flip = crate::gpu::FRAMES.load(std::sync::atomic::Ordering::Relaxed);

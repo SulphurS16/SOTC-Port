@@ -621,6 +621,7 @@ fn stage(rb: &mut Option<Readback>, buf: vk::Buffer, off: u64, size: u64, queue:
 fn install(sp: *mut u8, dst: u64, size: u64, guarded: bool, runs: &[(u64, u64)], unprotect: impl FnOnce()) {
     for &(a, b) in runs {
         super::wbprobe::note_range(a, b - a, 4);
+        crate::addrlog::note(if guarded { "lazy readback, guarded" } else { "lazy readback, open" }, a, b, 0);
     }
     // (`unprotect` makes the pages accessible: from then until the copy is
     // in, no guest thread runs - `tune lazy_hold`.)

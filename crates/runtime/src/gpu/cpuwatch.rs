@@ -116,6 +116,7 @@ pub fn arm(lo: u64, hi: u64) -> bool {
             return false;
         }
         g.armed.extend((lo >> BLOCK_SHIFT)..(hi >> BLOCK_SHIFT));
+        crate::addrlog::note("cold block armed", lo, hi, 0);
         g.arms += (hi - lo) >> BLOCK_SHIFT;
         ACTIVE.store(true, Ordering::SeqCst);
         true
@@ -169,6 +170,7 @@ fn restore(g: &mut State, lo: u64, hi: u64) {
     for b in blocks {
         g.armed.remove(&b);
         protect(b << BLOCK_SHIFT, (b + 1) << BLOCK_SHIFT, PAGE_READWRITE);
+        crate::addrlog::note("cold block open", b << BLOCK_SHIFT, (b + 1) << BLOCK_SHIFT, 0);
         g.disarmed.push(b);
         ANY_DISARMED.store(true, Ordering::Release);
         g.restores += 1;
