@@ -10115,6 +10115,21 @@ impl Renderer {
                 }
             }
         }
+        // (Recording workers: pages a later chunk's open batch copies in count
+        // as current, but that batch reaches the GPU after this one: read
+        // from guest memory for this batch instead.)
+        if !overwrite && self.cx.vc_why != "written binding" && PAR_RUNNING.load(std::sync::atomic::Ordering::Relaxed) {
+            // (Chunks in order: the graphics CP's, then worker k's as chunk k + 1.)
+            let rank = |i: usize| if i == 0 { 0 } else { i - 1 };
+            let me = self.inst as usize;
+            let later = mem!(self).open_copyins.iter().enumerate().any(|(i, r)| i != 1 && rank(i) > rank(me) && !r.is_empty() && r.overlaps(base, base + size.max(1)));
+            if later {
+                if perf_on() {
+                    GFX_MIRROR_DECLINED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+                return None;
+            }
+        }
         if perf_on() {
             let why = if overwrite {
                 0
@@ -10761,10 +10776,11 @@ impl Renderer {
                 }
                 unordered!(self);
             }
+            let par = PAR_RUNNING.load(std::sync::atomic::Ordering::Relaxed);
             let m = mem!(self);
-            if self.inst == 1 {
+            if self.inst == 1 || par {
                 for &(a, b) in &abs {
-                    m.open_copyins[1].insert(a, b);
+                    m.open_copyins[self.inst as usize].insert(a, b);
                 }
             }
             let vc = m.vcache.as_mut().unwrap();
