@@ -13327,13 +13327,27 @@ impl Renderer {
                                 // VRAM mirror copy-ins (see the binding) read
                                 // guest memory at record time: device-ring
                                 // write-backs of this batch must land first,
-                                // unless the copy-in can forward them.
+                                // unless the copy-in can forward them. (Those
+                                // spans alone: over a whole binding, 64 MiB of
+                                // a V# without a real size, any write of a
+                                // batch too old to forward from would stop
+                                // the CP once a frame; `vcache_fill` looks at
+                                // the pages it really takes.)
                                 // (Mirror-resident writes keep the mirror current.)
                                 if ctx().ext_host.is_none()
                                     && size >= VCACHE_MIN
                                     && wb_maybe(&self.cx, v.base, size)
-                                    && self.cx.writebacks.iter().any(|w| !w.mirror && w.base < v.base + size && v.base < w.base + w.size)
-                                    && self.mirror_forwards(&[(v.base, v.base + size)], vk::Buffer::null()).is_none()
+                                    && {
+                                        let mut own: smallvec::SmallVec<[(u64, u64); 4]> = self
+                                            .cx
+                                            .writebacks
+                                            .iter()
+                                            .filter(|w| !w.mirror && w.base < v.base + size && v.base < w.base + w.size)
+                                            .map(|w| (w.base.max(v.base), (w.base + w.size).min(v.base + size)))
+                                            .collect();
+                                        own.sort_unstable();
+                                        !own.is_empty() && self.mirror_forwards(&own, vk::Buffer::null()).is_none()
+                                    }
                                 {
                                     static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
                                     if N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 16 {
@@ -18320,7 +18334,11 @@ impl Renderer {
     fn meta_clear_on_gpu(&mut self, regs: &Regs, colors: &[Option<Attachment>], key: ImageKey, slot: Option<u32>, mbase: u64, msize: u64) -> Result<bool, String> {
         let c = ctx();
         let Some(cond) = c.cond_render.as_ref() else { return meta_decline("no conditional rendering") };
-        if crate::tune::get(crate::tune::META_GPU) == 0 || key.layers > 1 || msize < 128 || msize % 4 != 0 || mbase % 4 != 0 || msize / 4 > u32::MAX as u64 {
+        // (Depth arrays, their HTILE back to back: a probe, an expansion and
+        // a clear per slice, as the CPU path decides per slice.)
+        let layers = key.layers.max(1);
+        let per = (msize / layers as u64) & !3;
+        if crate::tune::get(crate::tune::META_GPU) == 0 || (layers > 1 && (slot.is_some() || layers > 8)) || per < 128 || msize % 4 != 0 || mbase % 4 != 0 || msize / 4 > u32::MAX as u64 {
             static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
             if N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 16 {
                 crate::info!("fast clear on the CPU: image {:#x} {}x{} {:?} layers {} slot {slot:?}, metadata {mbase:#x}+{msize:#x}", key.base, key.width, key.height, key.format, key.layers);
@@ -18342,6 +18360,7 @@ impl Renderer {
             return meta_decline(if in_batch { "in-batch writes (zero-copy)" } else { "CPU-performed writes pending (zero-copy)" });
         }
         // What a clear writes (from the registers now, as the CPU path).
+        #[derive(Clone, Copy)]
         enum Clear {
             Depth { value: vk::ClearDepthStencilValue, stencil_tiles: bool },
             Color { format: vk::Format, layer: u32, value: vk::ClearColorValue },
@@ -18377,66 +18396,91 @@ impl Renderer {
         };
         let (set_layout, layout, probe, expand) = self.meta_pipes()?;
         let batch = self.cx.batch;
-        let set = self.alloc_set(set_layout)?;
-        if self.cx.batch != batch {
-            return meta_decline("batch closed");
+        // (Per slice its set and predicates.)
+        let mut slices: smallvec::SmallVec<[(vk::DescriptorSet, u64); 2]> = smallvec::SmallVec::new();
+        for _ in 0..layers {
+            let set = self.alloc_set(set_layout)?;
+            if self.cx.batch != batch {
+                return meta_decline("batch closed");
+            }
+            let Some(pred) = self.cx.dring.alloc(16) else { return meta_decline("device ring full") };
+            slices.push((set, pred));
         }
-        let Some(pred) = self.cx.dring.alloc(16) else { return meta_decline("device ring full") };
-        let infos = [vk::DescriptorBufferInfo { buffer: zbuf, offset: zoff, range: span }, vk::DescriptorBufferInfo { buffer: self.cx.dring.buffer, offset: pred, range: 16 }];
-        let writes: Vec<vk::WriteDescriptorSet> = (0..2)
-            .map(|i| vk::WriteDescriptorSet::default().dst_set(set).dst_binding(i as u32).descriptor_type(vk::DescriptorType::STORAGE_BUFFER).buffer_info(std::slice::from_ref(&infos[i])))
+        let dring = self.cx.dring.buffer;
+        let infos: smallvec::SmallVec<[[vk::DescriptorBufferInfo; 2]; 2]> = slices
+            .iter()
+            .map(|&(_, pred)| [vk::DescriptorBufferInfo { buffer: zbuf, offset: zoff, range: span }, vk::DescriptorBufferInfo { buffer: dring, offset: pred, range: 16 }])
             .collect();
-        let (first, n) = (((mbase - base) / 4) as u32, (msize / 4) as u32);
-        let pc = match clear {
-            Clear::Depth { stencil_tiles, .. } => [first, n, 0, stencil_tiles as u32],
-            Clear::Color { .. } => [first, n, 1, 0],
+        let writes: Vec<vk::WriteDescriptorSet> = slices
+            .iter()
+            .zip(&infos)
+            .flat_map(|(&(set, _), info)| {
+                (0..2).map(move |i| vk::WriteDescriptorSet::default().dst_set(set).dst_binding(i as u32).descriptor_type(vk::DescriptorType::STORAGE_BUFFER).buffer_info(std::slice::from_ref(&info[i])))
+            })
+            .collect();
+        let (first, n) = (((mbase - base) / 4) as u32, (per / 4) as u32);
+        let pc = |l: u32| -> Vec<u8> {
+            let v = match clear {
+                Clear::Depth { stencil_tiles, .. } => [first + l * n, n, 0, stencil_tiles as u32],
+                Clear::Color { .. } => [first, n, 1, 0],
+            };
+            v.iter().flat_map(|v| v.to_le_bytes()).collect()
         };
-        let bytes: Vec<u8> = pc.iter().flat_map(|v| v.to_le_bytes()).collect();
         self.begin();
         self.end_rendering();
         full_barrier!(self);
         unsafe {
             super::life::writes(self.cx.cmd, &writes); c.device.update_descriptor_sets(&writes, &[]);
             REC.cmd_bind_pipeline(self.cx.cmd, vk::PipelineBindPoint::COMPUTE, probe); self.cx.bound_cs = vk::Pipeline::null();
-            REC.cmd_bind_descriptor_sets(self.cx.cmd, vk::PipelineBindPoint::COMPUTE, layout, 0, &[set], &[]);
-            REC.cmd_push_constants(self.cx.cmd, layout, vk::ShaderStageFlags::COMPUTE, 0, &bytes);
-            REC.cmd_dispatch(self.cx.cmd, 1, 1, 1);
+            for (l, &(set, _)) in slices.iter().enumerate() {
+                REC.cmd_bind_descriptor_sets(self.cx.cmd, vk::PipelineBindPoint::COMPUTE, layout, 0, &[set], &[]);
+                REC.cmd_push_constants(self.cx.cmd, layout, vk::ShaderStageFlags::COMPUTE, 0, &pc(l as u32));
+                REC.cmd_dispatch(self.cx.cmd, 1, 1, 1);
+            }
         }
         // (The predicates: visible to the expand kernel and to conditional
         // rendering; the probe's reads precede the expanded state's writes.)
         full_barrier!(self);
         unsafe {
-            // (Same layout: the set and push constants stay bound.)
             REC.cmd_bind_pipeline(self.cx.cmd, vk::PipelineBindPoint::COMPUTE, expand); self.cx.bound_cs = vk::Pipeline::null();
-            REC.cmd_dispatch(self.cx.cmd, n.div_ceil(64), 1, 1);
+            for (l, &(set, _)) in slices.iter().enumerate() {
+                // (One slice: the set and push constants stay bound.)
+                if layers > 1 {
+                    REC.cmd_bind_descriptor_sets(self.cx.cmd, vk::PipelineBindPoint::COMPUTE, layout, 0, &[set], &[]);
+                    REC.cmd_push_constants(self.cx.cmd, layout, vk::ShaderStageFlags::COMPUTE, 0, &pc(l as u32));
+                }
+                REC.cmd_dispatch(self.cx.cmd, n.div_ceil(64), 1, 1);
+            }
         }
         // The clears, each gated by its predicate.
         let extent = (key.width, key.height);
         let rect = vk::ClearRect { rect: vk::Rect2D { offset: vk::Offset2D::default(), extent: vk::Extent2D { width: extent.0, height: extent.1 } }, base_array_layer: 0, layer_count: 1 };
-        let mut clears: smallvec::SmallVec<[(u64, vk::ClearAttachment); 2]> = smallvec::SmallVec::new();
-        match clear {
-            Clear::Depth { value, stencil_tiles } => {
-                self.begin_rendering(&[], Some(Attachment { key, view_format: key.format, layer: 0 }), extent)?;
-                clears.push((0, vk::ClearAttachment { aspect_mask: vk::ImageAspectFlags::DEPTH, color_attachment: 0, clear_value: vk::ClearValue { depth_stencil: value } }));
-                if stencil_tiles {
-                    clears.push((4, vk::ClearAttachment { aspect_mask: vk::ImageAspectFlags::STENCIL, color_attachment: 0, clear_value: vk::ClearValue { depth_stencil: value } }));
+        for (l, &(_, pred)) in slices.iter().enumerate() {
+            let mut clears: smallvec::SmallVec<[(u64, vk::ClearAttachment); 2]> = smallvec::SmallVec::new();
+            match clear {
+                Clear::Depth { value, stencil_tiles } => {
+                    self.begin_rendering(&[], Some(Attachment { key, view_format: key.format, layer: l as u32 }), extent)?;
+                    clears.push((0, vk::ClearAttachment { aspect_mask: vk::ImageAspectFlags::DEPTH, color_attachment: 0, clear_value: vk::ClearValue { depth_stencil: value } }));
+                    if stencil_tiles {
+                        clears.push((4, vk::ClearAttachment { aspect_mask: vk::ImageAspectFlags::STENCIL, color_attachment: 0, clear_value: vk::ClearValue { depth_stencil: value } }));
+                    }
+                }
+                Clear::Color { format, layer, value } => {
+                    self.begin_rendering(&[Some(Attachment { key, view_format: format, layer })], None, extent)?;
+                    clears.push((8, vk::ClearAttachment { aspect_mask: vk::ImageAspectFlags::COLOR, color_attachment: 0, clear_value: vk::ClearValue { color: value } }));
                 }
             }
-            Clear::Color { format, layer, value } => {
-                self.begin_rendering(&[Some(Attachment { key, view_format: format, layer })], None, extent)?;
-                clears.push((8, vk::ClearAttachment { aspect_mask: vk::ImageAspectFlags::COLOR, color_attachment: 0, clear_value: vk::ClearValue { color: value } }));
+            for (off, ca) in clears {
+                let (cmd, buf, off) = (self.cx.cmd, dring, pred + off);
+                REC.raw(move |d| unsafe {
+                    let info = vk::ConditionalRenderingBeginInfoEXT::default().buffer(buf).offset(off);
+                    (cond.fp().cmd_begin_conditional_rendering_ext)(cmd, &info);
+                    d.cmd_clear_attachments(cmd, &[ca], &[rect]);
+                    (cond.fp().cmd_end_conditional_rendering_ext)(cmd);
+                });
             }
+            self.end_rendering();
         }
-        for (off, ca) in clears {
-            let (cmd, buf, off) = (self.cx.cmd, self.cx.dring.buffer, pred + off);
-            REC.raw(move |d| unsafe {
-                let info = vk::ConditionalRenderingBeginInfoEXT::default().buffer(buf).offset(off);
-                (cond.fp().cmd_begin_conditional_rendering_ext)(cmd, &info);
-                d.cmd_clear_attachments(cmd, &[ca], &[rect]);
-                (cond.fp().cmd_end_conditional_rendering_ext)(cmd);
-            });
-        }
-        self.end_rendering();
         unordered!(self);
         if mirror {
             // The expanded state (when a clear applied) is in the mirror:
