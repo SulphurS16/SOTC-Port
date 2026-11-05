@@ -2901,6 +2901,9 @@ static EARLY_STATE: Mutex<(u64, u64)> = Mutex::new((0, 0));
 
 /// Waits for submitted batches, then performs their buffer write-backs and
 /// end-of-pipe actions in order.
+/// Batches whose fence signalled before their end stamp was available.
+static FENCE_EARLY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 fn completion_thread() {
     crate::log::set_thread_name("GPU-complete");
     crate::thread::raise_priority();
@@ -2937,6 +2940,14 @@ fn completion_thread() {
                 let stamped = unsafe { ctx().device.get_query_pool_results(c.exec, 0, &mut ts, vk::QueryResultFlags::TYPE_64) }.is_ok();
                 if stamped {
                     super::timeline::gpu(super::timeline::track_of(c.inst), c.seq, ts[0], ts[1]);
+                } else {
+                    // (A fence that reports its batch done before the batch's
+                    // last command ran would free what the GPU still uses:
+                    // the fence races of `rec::wait_submitted`.)
+                    let n = FENCE_EARLY.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if n < 20 || n.is_power_of_two() {
+                        crate::error!("batch {} (renderer {}, {} commands): its fence signalled, its end stamp not there yet ({} such)", c.seq, c.inst, c.note.cmds, n + 1);
+                    }
                 }
                 // (The figures below stay the graphics renderers' batches'.)
                 if stamped && c.inst != 1 {
@@ -9452,7 +9463,9 @@ impl Renderer {
             desc::T_1D => vk::ImageViewType::TYPE_1D,
             desc::T_3D => vk::ImageViewType::TYPE_3D,
             desc::T_CUBE => {
-                if layers > 6 { vk::ImageViewType::CUBE_ARRAY } else { vk::ImageViewType::CUBE }
+                // (As the shader's image is declared: `shaders` takes a range
+                // of slices for an array, also six slices of one cube.)
+                if layers > 6 || t.last_array > t.base_array { vk::ImageViewType::CUBE_ARRAY } else { vk::ImageViewType::CUBE }
             }
             desc::T_1D_ARRAY => vk::ImageViewType::TYPE_1D_ARRAY,
             desc::T_2D_ARRAY | desc::T_2D_MSAA_ARRAY => vk::ImageViewType::TYPE_2D_ARRAY,

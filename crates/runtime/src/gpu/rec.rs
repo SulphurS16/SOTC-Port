@@ -339,7 +339,7 @@ fn note_submitted(seq: u64) {
 /// has nothing to wait for there: every wait on a batch's fence comes here
 /// first.
 pub fn wait_submitted(seq: u64) {
-    if SUBMITTED_SEQ.load(Ordering::SeqCst) >= seq {
+    if SUBMITTED_SEQ.load(Ordering::SeqCst) >= seq || crate::tune::get(crate::tune::WAIT_SUBMITTED) == 0 {
         return;
     }
     SUBMIT_WAITERS.fetch_add(1, Ordering::SeqCst);

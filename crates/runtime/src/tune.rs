@@ -1875,8 +1875,14 @@ pub const PAR_CHECK: usize = 283;
 /// With `par_cores`: a recording worker on one logical processor of its core,
 /// the other left to the other threads (`SOTC_PAR_SOFT`, 0).
 pub const PAR_SOFT: usize = 284;
+/// Fence waits come after the recorder's submit of their batch
+/// (`rec::wait_submitted`; `SOTC_WAIT_SUBMITTED`, 1). 0: as before 2026-11-05,
+/// the waits racing vkQueueSubmit -- an experiment only: against the
+/// specification, and the completion thread reports a fence that signalled
+/// before its batch's end stamp.
+pub const WAIT_SUBMITTED: usize = 285;
 
-const TABLE: [(&str, &str, i64); 285] = [
+const TABLE: [(&str, &str, i64); 286] = [
     ("inbatch", "SOTC_INBATCH_WAITS", 1),
     ("batch_max", "SOTC_BATCH_MAX", 128),
     ("batch_idle", "SOTC_BATCH_IDLE", 64),
@@ -2162,6 +2168,7 @@ const TABLE: [(&str, &str, i64); 285] = [
     ("poll_core", "SOTC_POLL_CORE", -1),
     ("par_check", "SOTC_PAR_CHECK", 0),
     ("par_soft", "SOTC_PAR_SOFT", 0),
+    ("wait_submitted", "SOTC_WAIT_SUBMITTED", 1),
 ];
 const UNSET: i64 = i64::MIN;
 static VALUES: [AtomicI64; TABLE.len()] = [const { AtomicI64::new(UNSET) }; TABLE.len()];
