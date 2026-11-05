@@ -316,6 +316,41 @@ pub fn drain() {
     DRAINERS.fetch_sub(1, Ordering::SeqCst);
 }
 
+/// The newest batch handed to the driver.
+static SUBMITTED_SEQ: AtomicU64 = AtomicU64::new(0);
+static SUBMIT_WAITERS: AtomicU32 = AtomicU32::new(0);
+static SUBMIT_LOCK: Mutex<()> = Mutex::new(());
+static SUBMIT_CV: Condvar = Condvar::new();
+
+/// Batch `seq` is with the driver (or failed to get there).
+fn note_submitted(seq: u64) {
+    SUBMITTED_SEQ.fetch_max(seq, Ordering::SeqCst);
+    if SUBMIT_WAITERS.load(Ordering::SeqCst) != 0 {
+        let _g = SUBMIT_LOCK.lock();
+        SUBMIT_CV.notify_all();
+    }
+}
+
+/// Waits until the recorder has handed batch `seq` to the driver. A fence may
+/// not be waited on while vkQueueSubmit takes it (its host access is to be
+/// synchronized by the application: the validation layer's threading errors
+/// of 2026-11-05, on nearly every batch, the completion thread being ahead
+/// of the recorder), and a wait going into the driver before the submission
+/// has nothing to wait for there: every wait on a batch's fence comes here
+/// first.
+pub fn wait_submitted(seq: u64) {
+    if SUBMITTED_SEQ.load(Ordering::SeqCst) >= seq {
+        return;
+    }
+    SUBMIT_WAITERS.fetch_add(1, Ordering::SeqCst);
+    let mut g = SUBMIT_LOCK.lock();
+    while SUBMITTED_SEQ.load(Ordering::SeqCst) < seq {
+        SUBMIT_CV.wait_for(&mut g, std::time::Duration::from_millis(1));
+    }
+    drop(g);
+    SUBMIT_WAITERS.fetch_sub(1, Ordering::SeqCst);
+}
+
 /// When the recorder submitted batch `seq`, if it did (and still knows).
 pub fn submit_time(seq: u64) -> Option<std::time::Instant> {
     let (s, ns) = &SUBMITS[(seq % 64) as usize];
@@ -530,6 +565,7 @@ unsafe fn perform(d: &ash::Device, op: Op, data: &[PushEntry], unsignaled: &mut 
                 let (s, t) = &SUBMITS[(seq % 64) as usize];
                 t.store(ns, Ordering::Relaxed);
                 s.store(seq, Ordering::Release);
+                note_submitted(seq);
                 if let Some(t) = lazy {
                     super::lazywb::submitted(t, seq);
                 }
@@ -659,6 +695,7 @@ impl Rec {
         }
         super::copier::wait(copies);
         let r = ctx().submit_cmds(cmds, waits, &[], fence);
+        note_submitted(seq);
         if let Some(t) = lazy {
             super::lazywb::submitted(t, seq);
         }

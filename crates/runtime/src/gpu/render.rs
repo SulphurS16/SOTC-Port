@@ -2920,6 +2920,7 @@ fn completion_thread() {
         // time before it, ms.)
         let mut gpu_ms: Option<(f64, f64)> = None;
         if c.fence != vk::Fence::null() {
+            super::rec::wait_submitted(c.seq);
             if let Err(e) = unsafe { ctx().device.wait_for_fences(&[c.fence], true, 10_000_000_000) } {
                 crate::error!("render wait: {e} (GPU hang or device lost)");
                 if e == vk::Result::ERROR_DEVICE_LOST {
@@ -7021,6 +7022,7 @@ impl Renderer {
             // the write-backs of the batch that used it before, read from
             // there.)
             if crate::tune::get(crate::tune::SLOT_FENCE) != 0 && !gpu_profile_on() && *DONE.lock() < prev {
+                super::rec::wait_submitted(prev);
                 let s = &mut self.cx.slots[cur];
                 if let Err(e) = unsafe { c.device.wait_for_fences(&[s.fence], true, 10_000_000_000) } {
                     crate::error!("render slot wait: {e} (GPU hang or device lost)");
