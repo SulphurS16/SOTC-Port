@@ -17281,7 +17281,7 @@ impl Renderer {
         let bindings: Vec<vk::DescriptorSetLayoutBinding> = (0..3)
             .map(|i| vk::DescriptorSetLayoutBinding::default().binding(i).descriptor_type(vk::DescriptorType::STORAGE_BUFFER).descriptor_count(1).stage_flags(vk::ShaderStageFlags::COMPUTE))
             .collect();
-        let set_layout = unsafe { c.device.create_descriptor_set_layout(&vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings), None) }.map_err(|e| e.to_string())?;
+        let set_layout = unsafe { c.device.create_descriptor_set_layout(&vk::DescriptorSetLayoutCreateInfo::default().flags(vk::DescriptorSetLayoutCreateFlags::PUSH_DESCRIPTOR_KHR).bindings(&bindings), None) }.map_err(|e| e.to_string())?;
         let pcr = [vk::PushConstantRange { stage_flags: vk::ShaderStageFlags::COMPUTE, offset: 0, size: 20 }];
         let sls = [set_layout];
         let layout = unsafe { c.device.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().set_layouts(&sls).push_constant_ranges(&pcr), None) }.map_err(|e| e.to_string())?;
@@ -17331,22 +17331,16 @@ impl Renderer {
             let at = off & !(align - 1);
             (buf, at, off + 12 - at, ((off - at) / 4) as u32)
         };
-        let (set_layout, layout, pipeline) = self.indirect_pipe()?;
+        let (_, layout, pipeline) = self.indirect_pipe()?;
         let Some((diag, _, _)) = self.indirect_diag else { return Ok(None) };
-        let batch = self.cx.batch;
-        let set = self.alloc_set(set_layout)?;
-        if self.cx.batch != batch {
-            return Ok(None);
-        }
         let Some(slot) = self.cx.dring.alloc(16) else { return Ok(None) };
         let infos = [
             vk::DescriptorBufferInfo { buffer: sbuf, offset: soff, range: span },
             vk::DescriptorBufferInfo { buffer: self.cx.dring.buffer, offset: slot, range: 16 },
             vk::DescriptorBufferInfo { buffer: diag, offset: 0, range: 16 },
         ];
-        let writes: Vec<vk::WriteDescriptorSet> = (0..3)
-            .map(|i| vk::WriteDescriptorSet::default().dst_set(set).dst_binding(i as u32).descriptor_type(vk::DescriptorType::STORAGE_BUFFER).buffer_info(std::slice::from_ref(&infos[i])))
-            .collect();
+        let mut pushed = super::rec::PushWrites::new();
+        pushed.extend(infos.iter().enumerate().map(|(i, info)| (i as u32, vk::DescriptorType::STORAGE_BUFFER, super::rec::DescInfo::Buf(*info))));
         let lim = c.limits.max_compute_work_group_count;
         let pc = [first, lim[0], lim[1], lim[2], 1 << 22];
         let bytes: Vec<u8> = pc.iter().flat_map(|v| v.to_le_bytes()).collect();
@@ -17354,9 +17348,8 @@ impl Renderer {
         self.end_rendering();
         full_barrier!(self);
         unsafe {
-            super::life::writes(self.cx.cmd, &writes); c.device.update_descriptor_sets(&writes, &[]);
             REC.cmd_bind_pipeline(self.cx.cmd, vk::PipelineBindPoint::COMPUTE, pipeline); self.cx.bound_cs = vk::Pipeline::null();
-            REC.cmd_bind_descriptor_sets(self.cx.cmd, vk::PipelineBindPoint::COMPUTE, layout, 0, &[set], &[]);
+            REC.cmd_push_descriptor_set(self.cx.cmd, vk::PipelineBindPoint::COMPUTE, layout, 0, &pushed);
             REC.cmd_push_constants(self.cx.cmd, layout, vk::ShaderStageFlags::COMPUTE, 0, &bytes);
             REC.cmd_dispatch(self.cx.cmd, 1, 1, 1);
         }

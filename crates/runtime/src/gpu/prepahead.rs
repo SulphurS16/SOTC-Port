@@ -993,7 +993,6 @@ thread_local! {
     static INDIRECT_SEEN: std::cell::RefCell<crate::gpu::render::FastSet<u64>> = Default::default();
 }
 
-/// The dry-run CP's hooks: preparation of every draw and dispatch.
 /// `tune repeat_stat` (SOTC_PERF): how much of the draws the dry run sees repeat
 /// by what they would record: a draw's fingerprint is its context registers,
 /// the stages' programs, its parameters and its resources (read-only buffers
@@ -1112,6 +1111,7 @@ fn fp_res(p: &Prepared, h: &mut crate::gpu::render::FxHasher) {
     }
 }
 
+/// The dry-run CP's hooks: preparation of every draw and dispatch.
 struct PrepHooks {
     fp: Option<Box<FpState>>,
     sub: u64,

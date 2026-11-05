@@ -42,6 +42,9 @@ pub struct Job {
     pub from: u64,
     pub to: u64,
     pub start: Box<CpSnap>,
+    /// `start` is the state here: the worker steps the register writes up to
+    /// `from` itself (`tune par_scan`).
+    pub scan_from: Option<u64>,
     /// The chunk's first image write tick (`render::write_tick`).
     pub tick: u64,
     /// The run's last chunk: the graphics CP goes on from its end state.
@@ -241,6 +244,41 @@ fn worker(k: usize, name: &str) {
             }
         };
         cp.restore(&job.start);
+        // (To the chunk's start; a step that does not get there leaves the chunk
+        // to the graphics CP, whose state there is the exact one.)
+        if let Some(scan_from) = job.scan_from {
+            let tl = super::timeline::mark();
+            let mut st = Stream::new(scan_from, ((job.from - scan_from) / 4) as u32);
+            let mut plan_hooks = super::cp::PlanHooks;
+            while st.position() < job.from {
+                if !matches!(cp.step(&mut st, Engine::Draw, &mut plan_hooks), Step::Ok) {
+                    break;
+                }
+            }
+            super::timeline::end(super::timeline::track_of(2 + k as u8), tl, || "scan to the chunk".into());
+            if st.position() != job.from {
+                let mut g = SLOTS.lock();
+                g[k].done = Some(Done { stopped: Some((job.from, 0)), state: None, commands: 0, de_packets: 0 });
+                RECORDED[k].store(true, Ordering::Release);
+                CV_MAIN.notify_one();
+                drop(g);
+                spin_for(&TURN[k]);
+                let mut g = SLOTS.lock();
+                while !g[k].turn {
+                    CV_WORKER[k].wait(&mut g);
+                }
+                drop(g);
+                super::render::worker_turn(true);
+                super::render::submit_open(0);
+                super::render::worker_turn(false);
+                let mut g = SLOTS.lock();
+                g[k].submitted = true;
+                g[k].turn = false;
+                SUBMITTED[k].store(true, Ordering::Release);
+                CV_MAIN.notify_one();
+                continue;
+            }
+        }
         super::render::set_chunk_tick(job.tick);
         super::render::break_sequence(0);
         hooks.follow = None;

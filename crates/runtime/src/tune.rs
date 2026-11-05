@@ -1901,8 +1901,11 @@ pub const BATCH_MARKS: usize = 289;
 /// `SOTC_MULTI_DRAW`, 1; vertex programs are translated for it unless 0: a new
 /// translation; 2 keeps those translations but draws one at a time, for A/Bs).
 pub const MULTI_DRAW: usize = 290;
+/// Recording workers step a run's register writes up to their chunks
+/// themselves, the graphics CP recording meanwhile (`SOTC_PAR_SCAN`, 1).
+pub const PAR_SCAN: usize = 291;
 
-const TABLE: [(&str, &str, i64); 291] = [
+const TABLE: [(&str, &str, i64); 292] = [
     ("inbatch", "SOTC_INBATCH_WAITS", 1),
     ("batch_max", "SOTC_BATCH_MAX", 128),
     ("batch_idle", "SOTC_BATCH_IDLE", 64),
@@ -2194,6 +2197,7 @@ const TABLE: [(&str, &str, i64); 291] = [
     ("repeat_stat", "SOTC_REPEAT_STAT", 0),
     ("batch_marks", "SOTC_BATCH_MARKS", 0),
     ("multi_draw", "SOTC_MULTI_DRAW", 1),
+    ("par_scan", "SOTC_PAR_SCAN", 1),
 ];
 const UNSET: i64 = i64::MIN;
 static VALUES: [AtomicI64; TABLE.len()] = [const { AtomicI64::new(UNSET) }; TABLE.len()];

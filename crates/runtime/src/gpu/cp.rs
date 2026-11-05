@@ -858,7 +858,7 @@ pub fn census_report(class: usize) -> String {
 }
 
 /// Hooks of the planner's state scan (`par_plan`): register state only.
-struct PlanHooks;
+pub(super) struct PlanHooks;
 
 impl Hooks for PlanHooks {
     fn draw(&mut self, _cp: &CommandProcessor, _kind: &'static str, _count: u32, _index_addr: u64) {}
@@ -1092,27 +1092,37 @@ impl CommandProcessor {
         if bounds.windows(2).any(|w| w[0] >= w[1]) {
             return;
         }
-        // (The chunks' start states: the run's register writes stepped.)
-        let mut scan = self.plan_scan.take().unwrap_or_else(|| Box::new(CommandProcessor::new("gfx-plan")));
-        let here = self.snapshot();
-        scan.restore(&here);
-        drop(here);
-        let mut plan_hooks = PlanHooks;
-        let mut st = Stream::new(from, ((bounds[k] - from) / 4) as u32);
+        // (The chunks' start states: the run's register writes stepped -- by
+        // each worker up to its chunk, `tune par_scan` 1, while this CP records
+        // its own: here they were ~6% of this thread, ahead of all recording.)
+        let worker_scan = crate::tune::get(crate::tune::PAR_SCAN) != 0 && crate::tune::get(crate::tune::PAR_CHECK) == 0;
         let mut starts = Vec::with_capacity(k);
-        for &b in &bounds[1..=k] {
-            while st.position() < b {
-                if !matches!(scan.step(&mut st, Engine::Draw, &mut plan_hooks), Step::Ok) {
-                    break;
+        if worker_scan {
+            let here = Box::new(self.snapshot());
+            for _ in 0..k {
+                starts.push(here.clone());
+            }
+        } else {
+            let mut scan = self.plan_scan.take().unwrap_or_else(|| Box::new(CommandProcessor::new("gfx-plan")));
+            let here = self.snapshot();
+            scan.restore(&here);
+            drop(here);
+            let mut plan_hooks = PlanHooks;
+            let mut st = Stream::new(from, ((bounds[k] - from) / 4) as u32);
+            for &b in &bounds[1..=k] {
+                while st.position() < b {
+                    if !matches!(scan.step(&mut st, Engine::Draw, &mut plan_hooks), Step::Ok) {
+                        break;
+                    }
                 }
+                if st.position() != b {
+                    self.plan_scan = Some(scan);
+                    return;
+                }
+                starts.push(Box::new(scan.snapshot()));
             }
-            if st.position() != b {
-                self.plan_scan = Some(scan);
-                return;
-            }
-            starts.push(Box::new(scan.snapshot()));
+            self.plan_scan = Some(scan);
         }
-        self.plan_scan = Some(scan);
         // (This CP's recorded work to the GPU first: in flight, every
         // renderer's checks see its writes -- an open batch's only its own
         // renderer's, so a worker's indirect draw read arguments the GPU had
@@ -1126,7 +1136,7 @@ impl CommandProcessor {
         let mut pending = Vec::new();
         for (j, start) in starts.into_iter().enumerate() {
             let tick = tick_base + (j as u64 + 1) * super::render::CHUNK_TICKS;
-            let job = super::par::Job { from: bounds[j + 1], to: bounds[j + 2], start, tick, last: j + 3 == bounds.len() };
+            let job = super::par::Job { from: bounds[j + 1], to: bounds[j + 2], start, scan_from: if worker_scan { Some(from) } else { None }, tick, last: j + 3 == bounds.len() };
             if serial {
                 pending.push(Some(job));
                 continue;
