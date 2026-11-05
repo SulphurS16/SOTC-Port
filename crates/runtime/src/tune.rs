@@ -1881,8 +1881,12 @@ pub const PAR_SOFT: usize = 284;
 /// specification, and the completion thread reports a fence that signalled
 /// before its batch's end stamp.
 pub const WAIT_SUBMITTED: usize = 285;
+/// `rec::wait_submitted` polls this long before it parks (ns;
+/// `SOTC_WAIT_SPIN_NS`, 50,000): the recorder is usually about to submit, and
+/// a wake-up delays every batch's completion.
+pub const WAIT_SPIN_NS: usize = 286;
 
-const TABLE: [(&str, &str, i64); 286] = [
+const TABLE: [(&str, &str, i64); 287] = [
     ("inbatch", "SOTC_INBATCH_WAITS", 1),
     ("batch_max", "SOTC_BATCH_MAX", 128),
     ("batch_idle", "SOTC_BATCH_IDLE", 64),
@@ -2169,6 +2173,7 @@ const TABLE: [(&str, &str, i64); 286] = [
     ("par_check", "SOTC_PAR_CHECK", 0),
     ("par_soft", "SOTC_PAR_SOFT", 0),
     ("wait_submitted", "SOTC_WAIT_SUBMITTED", 1),
+    ("wait_spin_ns", "SOTC_WAIT_SPIN_NS", 50000),
 ];
 const UNSET: i64 = i64::MIN;
 static VALUES: [AtomicI64; TABLE.len()] = [const { AtomicI64::new(UNSET) }; TABLE.len()];

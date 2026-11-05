@@ -342,6 +342,19 @@ pub fn wait_submitted(seq: u64) {
     if SUBMITTED_SEQ.load(Ordering::SeqCst) >= seq || crate::tune::get(crate::tune::WAIT_SUBMITTED) == 0 {
         return;
     }
+    let spin = crate::tune::get(crate::tune::WAIT_SPIN_NS);
+    if spin > 0 {
+        let t0 = std::time::Instant::now();
+        let spin = std::time::Duration::from_nanos(spin as u64);
+        while t0.elapsed() < spin {
+            for _ in 0..32 {
+                std::hint::spin_loop();
+            }
+            if SUBMITTED_SEQ.load(Ordering::SeqCst) >= seq {
+                return;
+            }
+        }
+    }
     SUBMIT_WAITERS.fetch_add(1, Ordering::SeqCst);
     let mut g = SUBMIT_LOCK.lock();
     while SUBMITTED_SEQ.load(Ordering::SeqCst) < seq {
