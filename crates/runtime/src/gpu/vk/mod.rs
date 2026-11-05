@@ -293,6 +293,14 @@ pub fn report_device_lost() {
             while crate::hle::libs::savedata::writing() && t0.elapsed() < std::time::Duration::from_secs(10) {
                 std::thread::sleep(std::time::Duration::from_millis(50));
             }
+            // (Told in words: the window just went away before.)
+            window::restore_display();
+            crate::config::user_error(
+                "Shadow of the Colossus (sotc)",
+                "The graphics driver stopped responding and reset the GPU, so the game has to close.
+
+Your saved games are safe; progress since the last save is lost. The run's log holds what the GPU was doing.",
+            );
             crate::fatal_exit(3, "GPU device lost (the driver reset the GPU; Windows logs nvlddmkm event 153 for it): the game cannot continue");
         });
     });
