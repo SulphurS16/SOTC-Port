@@ -632,6 +632,7 @@ pub(crate) fn emit(tr: &mut T, code: &[Inst], ranges: &[std::ops::Range<usize>],
                 tr.b.branch(hdr).map_err(ef)?;
                 e(tr.b.begin_block(Some(merge)))?;
                 tr.lds_since = [true; 3];
+                super::loop_cap_note(tr)?;
                 if !*exits {
                     // (Reached only past the iteration cap: the program ends.)
                     if capped.is_some() {

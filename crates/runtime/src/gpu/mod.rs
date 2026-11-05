@@ -596,6 +596,9 @@ fn watchdog() {
         if tick % 10 == 0 {
             perf_log(&mut perf_prev);
         }
+        if tick % 5 == 0 {
+            render::loop_marks_poll();
+        }
         if tick % 300 == 0 && life::on() {
             crate::info!("{}", life::summary());
         }

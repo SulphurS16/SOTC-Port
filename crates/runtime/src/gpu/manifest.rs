@@ -291,7 +291,7 @@ fn replay_one(kind: u8, recs: &[Arc<StageRec>], key: &[u8]) {
 /// pipeline uses it. Translations with debug captures are not recorded.
 #[allow(clippy::too_many_arguments)]
 pub fn note_stage(code_hash: u64, key_hash: u64, addr: u64, user_sgprs: u16, main: Vec<u32>, fetch: Vec<u32>, spec: &Spec) {
-    if !on() || !spec.debug_capture.is_empty() || spec.debug_pos_store || main.len() > MAX_CODE || fetch.len() > MAX_CODE {
+    if !on() || !spec.debug_capture.is_empty() || spec.debug_pos_store || spec.loop_mark != 0 || main.len() > MAX_CODE || fetch.len() > MAX_CODE {
         return;
     }
     let mut g = STATE.lock();
@@ -385,6 +385,7 @@ mod tests {
             vs_out_cntl: 0,
             denorm_flush32: false,
             debug_pos_store: false,
+            loop_mark: 0,
             tess: Default::default(),
             ps_input_addr: 0,
             ps_inputs: Vec::new(),

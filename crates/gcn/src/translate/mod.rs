@@ -162,6 +162,10 @@ pub struct Spec {
     /// Debug (vertex shaders): also store each vertex's position export in
     /// a `DebugOut` buffer.
     pub debug_pos_store: bool,
+    /// Debug (`tune loop_mark`, nonzero: this program's tag): an invocation
+    /// leaving its loops past `LOOP_CAP` counts itself and leaves the tag in
+    /// the `LoopMark` buffer.
+    pub loop_mark: u32,
     /// Debug (with `debug_pos_store`): `DebugOut` slots by instance and
     /// vertex (instance * 64 + vertex index & 63, the instance from v3)
     /// instead of by vertex index: instanced draws keep every instance's
@@ -364,6 +368,9 @@ pub enum BindingKind {
     /// u32 array (tessellation stages): the LDS of every threadgroup of the
     /// draw, `TessSpec::lds_dwords` each.
     Lds,
+    /// u32 array (debug, `Spec::loop_mark`): invocations past `LOOP_CAP`, the
+    /// tag of the last program.
+    LoopMark,
     /// u32 array, 3 dwords per plan resource (written buffers): the dword
     /// index in `DirtyBits` of the bitmap of the pages the shader writes, the
     /// binding's byte offset within its first page, and the highest bitmap
@@ -566,6 +573,8 @@ pub(crate) struct T<'a> {
     pub cf_depth: u32,
     /// Lockstep hazards found inside control flow (left without a barrier).
     pub lds_hazards_nested: u32,
+    /// The `LoopMark` buffer (`Spec::loop_mark`).
+    pub loop_mark_var: Option<Word>,
     /// Wave mode: loop iterations of this invocation so far (`LOOP_CAP`).
     pub loop_ctr: Option<Word>,
     /// Outside wave mode: v_readlane of another lane's value (not an SGPR
@@ -1601,6 +1610,7 @@ fn translate_as(code: &[Inst], plan: &Plan, spec: &Spec, force_wave: bool) -> R<
         bary: [None, None],
         frag_coord: None,
         lds: None,
+        loop_mark_var: None,
         lds_len: 0,
         local_index: None,
         wg_id: None,
@@ -2223,6 +2233,7 @@ fn emit_dispatch_loop(tr: &mut T, code: &[Inst], starts: &BTreeSet<u32>) -> R<()
     }
     tr.b.branch_conditional(done, exit, header, []).map_err(|x| format!("{x:?}"))?;
     e(tr.b.begin_block(Some(exit)))?;
+    loop_cap_note(tr)?;
     program_end(tr)?;
     tr.b.ret().map_err(|x| format!("{x:?}"))?;
     Ok(())
@@ -2240,6 +2251,38 @@ pub(crate) fn loop_cap_reached(tr: &mut T) -> R<Option<Word>> {
     tr.b.store(ctr, n1, None, []).map_err(|x| format!("{x:?}"))?;
     let cap = tr.u(LOOP_CAP);
     Ok(Some(e(tr.b.u_greater_than(tr.t.bool_, None, n1, cap))?))
+}
+
+/// `Spec::loop_mark`: past the iteration cap, this invocation counts itself
+/// and leaves the program's tag (at a loop's exit: its header cannot hold the
+/// branch).
+pub(crate) fn loop_cap_note(tr: &mut T) -> R<()> {
+    let tag = tr.spec.loop_mark;
+    let Some(ctr) = tr.loop_ctr.filter(|_| tag != 0) else { return Ok(()) };
+    let var = match tr.loop_mark_var {
+        Some(v) => v,
+        None => {
+            let v = tr.sb_var(false);
+            let bnd = tr.alloc_binding(BindingKind::LoopMark);
+            tr.decorate_binding(v, bnd);
+            tr.loop_mark_var = Some(v);
+            v
+        }
+    };
+    let u = tr.t.u32;
+    let n = e(tr.b.load(u, None, ctr, None, []))?;
+    let cap = tr.u(LOOP_CAP);
+    let over = e(tr.b.u_greater_than(tr.t.bool_, None, n, cap))?;
+    mem::guarded(tr, over, &mut |tr| {
+        let (z, one) = (tr.u(0), tr.u(1));
+        let scope = tr.u(spirv::Scope::Device as u32);
+        let p = e(tr.b.access_chain(tr.t.sb_u32, None, var, [z, z]))?;
+        e(tr.b.atomic_i_add(tr.t.u32, None, p, scope, z, one))?;
+        let p = e(tr.b.access_chain(tr.t.sb_u32, None, var, [z, one]))?;
+        let t = tr.u(tag);
+        tr.b.store(p, t, None, []).map_err(|x| format!("{x:?}"))?;
+        Ok(())
+    })
 }
 
 /// The condition under which `s_branch` / `s_cbranch_*` (SOPP `op`) is taken;
@@ -2394,6 +2437,7 @@ mod tests {
             vs_out_cntl,
             denorm_flush32: false,
             debug_pos_store: false,
+            loop_mark: 0,
             debug_vs_instanced: false,
             tess: TessSpec::default(),
             ps_input_addr: 0,

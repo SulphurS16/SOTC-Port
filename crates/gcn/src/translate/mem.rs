@@ -1940,7 +1940,7 @@ pub fn export(tr: &mut T, ins: &Inst) -> R<()> {
 // LDS / GDS
 
 /// Emits `f` in a block executed only when `act` holds.
-fn guarded(tr: &mut T, act: Word, f: &mut dyn FnMut(&mut T) -> R<()>) -> R<()> {
+pub(super) fn guarded(tr: &mut T, act: Word, f: &mut dyn FnMut(&mut T) -> R<()>) -> R<()> {
     let merge = tr.b.id();
     let body = tr.b.id();
     tr.b.selection_merge(merge, spirv::SelectionControl::NONE).map_err(|x| format!("{x:?}"))?;

@@ -89,6 +89,7 @@ fn kind_code(k: BindingKind) -> (u8, u32) {
         BindingKind::Lds => (7, 0),
         BindingKind::DirtyInfo => (8, 0),
         BindingKind::DirtyBits => (9, 0),
+        BindingKind::LoopMark => (10, 0),
     }
 }
 
@@ -105,6 +106,7 @@ fn kind_of(c: u8, i: u32) -> Option<BindingKind> {
         7 => BindingKind::Lds,
         8 => BindingKind::DirtyInfo,
         9 => BindingKind::DirtyBits,
+        10 => BindingKind::LoopMark,
         _ => return None,
     })
 }

@@ -1885,8 +1885,12 @@ pub const WAIT_SUBMITTED: usize = 285;
 /// `SOTC_WAIT_SPIN_NS`, 50,000): the recorder is usually about to submit, and
 /// a wake-up delays every batch's completion.
 pub const WAIT_SPIN_NS: usize = 286;
+/// Shaders report invocations leaving their loops at the iteration cap
+/// (`SOTC_LOOP_MARK`, 0; at start: translations change, compiled anew; logged
+/// as "shader loops past the iteration cap", "loop mark" names the programs).
+pub const LOOP_MARK: usize = 287;
 
-const TABLE: [(&str, &str, i64); 287] = [
+const TABLE: [(&str, &str, i64); 288] = [
     ("inbatch", "SOTC_INBATCH_WAITS", 1),
     ("batch_max", "SOTC_BATCH_MAX", 128),
     ("batch_idle", "SOTC_BATCH_IDLE", 64),
@@ -2174,6 +2178,7 @@ const TABLE: [(&str, &str, i64); 287] = [
     ("par_soft", "SOTC_PAR_SOFT", 0),
     ("wait_submitted", "SOTC_WAIT_SUBMITTED", 1),
     ("wait_spin_ns", "SOTC_WAIT_SPIN_NS", 50000),
+    ("loop_mark", "SOTC_LOOP_MARK", 0),
 ];
 const UNSET: i64 = i64::MIN;
 static VALUES: [AtomicI64; TABLE.len()] = [const { AtomicI64::new(UNSET) }; TABLE.len()];

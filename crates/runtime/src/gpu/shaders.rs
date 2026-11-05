@@ -1671,6 +1671,7 @@ pub fn prepare_tess(sr: &StageRegs, mut tess: TessSpec) -> Result<Prepared, Stri
         // SOTC_VS_POS=<vs addr>: that vertex shader also stores its position
         // exports (traced frames analyse them, see `render::check_vs_positions`).
         debug_pos_store: sr.stage == Stage::Vertex && tess.role == TessRole::None && debug_vs_pos(addr),
+        loop_mark: if crate::tune::get(crate::tune::LOOP_MARK) != 0 { code_hash as u32 | 1 } else { 0 },
         debug_vs_instanced: sr.stage == Stage::Vertex && tess.role == TessRole::None && debug_vs_pos(addr) && vs_debug().instanced,
         tess,
         ps_input_addr: 0,
@@ -1784,7 +1785,7 @@ pub fn prepare_tess(sr: &StageRegs, mut tess: TessSpec) -> Result<Prepared, Stri
     // may differ, so captures can name a shader by it.
     let base_key = hash_spec(&spec);
     spec.debug_capture = if sr.stage == Stage::Vertex && debug_vs_pos(addr) { debug_vs_capture() } else { debug_capture(addr, base_key) };
-    let key_hash = if spec.debug_capture.is_empty() { base_key } else { hash_spec(&spec) };
+    let key_hash = if spec.debug_capture.is_empty() && spec.loop_mark == 0 { base_key } else { hash_spec(&spec) };
     let translated = {
         match cached_or_claim(code_hash, key_hash) {
             Ok(t) => t,
@@ -1856,8 +1857,11 @@ pub fn prepare_tess(sr: &StageRegs, mut tess: TessSpec) -> Result<Prepared, Stri
                 let t = Translated { out: Arc::new(out), spirv, key_hash, probe, page_marks: spec.page_marks };
                 CACHE.lock().get_or_insert_with(FastMap::default).insert((code_hash, key_hash), t.clone());
                 drop(claim);
+                if t.out.bindings.iter().any(|b| b.kind == translate::BindingKind::LoopMark) {
+                    crate::info!("loop mark {:#x}: {:?} shader {addr:#x}", spec.loop_mark, sr.stage);
+                }
                 // (For later sessions; not with debug captures.)
-                if spec.debug_capture.is_empty() && !spec.debug_pos_store {
+                if spec.debug_capture.is_empty() && !spec.debug_pos_store && spec.loop_mark == 0 {
                     super::tcache::note(code_hash, key_hash, spec.page_marks, &t.out, &t.spirv);
                 }
                 t

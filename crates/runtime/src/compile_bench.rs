@@ -34,6 +34,7 @@ fn spec(plan: &gcn::analysis::Plan, salt: u32) -> Spec {
         vs_out_cntl: 0,
         denorm_flush32: c.denorm_flush32 && t(crate::tune::FTZ) != 0,
         debug_pos_store: false,
+        loop_mark: 0,
         debug_vs_instanced: false,
         tess: TessSpec::default(),
         ps_input_addr: 0,

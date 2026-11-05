@@ -758,7 +758,7 @@ fn set_layout_of(stages: &[(Stage, TessRole, &[gcn::translate::Binding])]) -> Re
         }
         for b in stage_bindings {
             let ty = match b.kind {
-                BindingKind::SgprData | BindingKind::Buffer(_) | BindingKind::Gds | BindingKind::DebugOut | BindingKind::Lds | BindingKind::DirtyInfo | BindingKind::DirtyBits => vk::DescriptorType::STORAGE_BUFFER,
+                BindingKind::SgprData | BindingKind::Buffer(_) | BindingKind::Gds | BindingKind::DebugOut | BindingKind::LoopMark | BindingKind::Lds | BindingKind::DirtyInfo | BindingKind::DirtyBits => vk::DescriptorType::STORAGE_BUFFER,
                 BindingKind::Image(_) => vk::DescriptorType::SAMPLED_IMAGE,
                 BindingKind::StorageImage(_) => vk::DescriptorType::STORAGE_IMAGE,
                 BindingKind::Sampler(_) => vk::DescriptorType::SAMPLER,
@@ -4636,6 +4636,31 @@ fn note_mem_event(inst: u8, line: u32, take: bool, at: usize) {
         g.pop_front();
     }
     g.push_back((tid, inst, line, take, at));
+}
+
+/// The `LoopMark` buffer (`tune loop_mark`): invocations past the iteration
+/// cap, the last program's tag. Host memory, read by `loop_marks_poll`.
+fn loop_mark_buffer() -> Result<(vk::Buffer, usize), String> {
+    static BUF: std::sync::OnceLock<Result<(vk::Buffer, usize), String>> = std::sync::OnceLock::new();
+    BUF.get_or_init(|| {
+        let (buf, _, ptr) = ctx().host_buffer(64, vk::BufferUsageFlags::STORAGE_BUFFER)?;
+        unsafe { std::ptr::write_bytes(ptr, 0, 64) };
+        Ok((buf, ptr as usize))
+    })
+    .clone()
+}
+
+/// The watchdog's look at the `LoopMark` buffer.
+pub fn loop_marks_poll() {
+    static LAST: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    if crate::tune::get(crate::tune::LOOP_MARK) == 0 {
+        return;
+    }
+    let Ok((_, p)) = loop_mark_buffer() else { return };
+    let (n, tag) = unsafe { (std::ptr::read_volatile(p as *const u32), std::ptr::read_volatile((p as *const u32).add(1))) };
+    if n != LAST.swap(n, std::sync::atomic::Ordering::Relaxed) {
+        crate::warn!("shader loops past the iteration cap: {n} invocations so far, the last in program {tag:#x} (`loop mark` lines name it)");
+    }
 }
 
 /// When the GPU has stopped making progress (the watchdog): what is in
@@ -13334,6 +13359,10 @@ impl Renderer {
                     BindingKind::DirtyBits => {
                         (memo, refused) = (false, if memo { 2 } else { refused });
                         infos.push((b.binding, vk::DescriptorType::STORAGE_BUFFER, Info::Buf(vk::DescriptorBufferInfo { buffer: self.cx.dring.buffer, offset: 0, range: vk::WHOLE_SIZE })));
+                    }
+                    BindingKind::LoopMark => {
+                        let (buf, _) = loop_mark_buffer()?;
+                        infos.push((b.binding, vk::DescriptorType::STORAGE_BUFFER, Info::Buf(vk::DescriptorBufferInfo { buffer: buf, offset: 0, range: 64 })));
                     }
                     BindingKind::DebugOut => {
                         (memo, refused) = (false, if memo { 2 } else { refused });

@@ -144,6 +144,7 @@ fn spec(plan: &gcn::analysis::Plan, page_marks: u8) -> Spec {
         vs_out_cntl: 0,
         denorm_flush32: false,
         debug_pos_store: false,
+        loop_mark: 0,
         debug_vs_instanced: false,
         tess: TessSpec::default(),
         ps_input_addr: 0,
@@ -334,6 +335,72 @@ fn run(gpu: &Gpu, code: &[gcn::Inst], plan: &gcn::analysis::Plan, mode: u8, offs
         marks
     };
     Ok((bitmap, target.words().to_vec()))
+}
+
+/// `sotc --loop-cap-test`: a program that branches to itself for ever, as
+/// translated: it must end at the iteration cap and report itself in the
+/// `LoopMark` buffer. The time is what the cap costs a wave doing nothing else.
+pub fn loop_cap(_args: &[String]) -> i32 {
+    if let Err(e) = crate::gpu::vk::init() {
+        eprintln!("Vulkan: {e}");
+        return 3;
+    }
+    let c = crate::gpu::vk::ctx();
+    let run = || -> Result<(), String> {
+        // s_branch to itself; s_endpgm.
+        let code = gcn::decode_program(&[0xBF82_FFFF, 0xBF81_0000]).map_err(|e| format!("decode: {e:?}"))?;
+        let plan = gcn::analysis::analyze(&code, 8, 0);
+        let mut s = spec(&plan, 0);
+        s.loop_mark = 0x1235;
+        let out = translate::translate(&code, &plan, &s)?;
+        let sgprs = HostBuf::new(256)?;
+        let mark = HostBuf::new(64)?;
+        let mut bufs: Vec<(u32, vk::Buffer, u64)> = Vec::new();
+        for b in &out.bindings {
+            bufs.push(match b.kind {
+                BindingKind::SgprData => (b.binding, sgprs.buf, sgprs.size),
+                BindingKind::LoopMark => (b.binding, mark.buf, mark.size),
+                ref k => return Err(format!("unexpected binding {k:?}")),
+            });
+        }
+        unsafe {
+            let lb: Vec<vk::DescriptorSetLayoutBinding> = bufs.iter().map(|&(n, _, _)| vk::DescriptorSetLayoutBinding::default().binding(n).descriptor_type(vk::DescriptorType::STORAGE_BUFFER).descriptor_count(1).stage_flags(vk::ShaderStageFlags::COMPUTE)).collect();
+            let set_layout = c.device.create_descriptor_set_layout(&vk::DescriptorSetLayoutCreateInfo::default().bindings(&lb), None).map_err(|e| e.to_string())?;
+            let layouts = [set_layout];
+            let layout = c.device.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().set_layouts(&layouts), None).map_err(|e| e.to_string())?;
+            let module = c.device.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&out.spirv), None).map_err(|e| e.to_string())?;
+            let stage = vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::COMPUTE).module(module).name(c"main");
+            let pipe = c.device.create_compute_pipelines(vk::PipelineCache::null(), &[vk::ComputePipelineCreateInfo::default().stage(stage).layout(layout)], None).map_err(|(_, e)| e.to_string())?[0];
+            let sizes = [vk::DescriptorPoolSize { ty: vk::DescriptorType::STORAGE_BUFFER, descriptor_count: bufs.len() as u32 }];
+            let dpool = c.device.create_descriptor_pool(&vk::DescriptorPoolCreateInfo::default().max_sets(1).pool_sizes(&sizes), None).map_err(|e| e.to_string())?;
+            let set = c.device.allocate_descriptor_sets(&vk::DescriptorSetAllocateInfo::default().descriptor_pool(dpool).set_layouts(&layouts)).map_err(|e| e.to_string())?[0];
+            let infos: Vec<[vk::DescriptorBufferInfo; 1]> = bufs.iter().map(|&(_, b, s)| [vk::DescriptorBufferInfo { buffer: b, offset: 0, range: s }]).collect();
+            let writes: Vec<vk::WriteDescriptorSet> = bufs.iter().zip(&infos).map(|(&(n, _, _), i)| vk::WriteDescriptorSet::default().dst_set(set).dst_binding(n).descriptor_type(vk::DescriptorType::STORAGE_BUFFER).buffer_info(i)).collect();
+            c.device.update_descriptor_sets(&writes, &[]);
+            let pool = c.device.create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(c.queue_family), None).map_err(|e| e.to_string())?;
+            let cmd = c.device.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(pool).command_buffer_count(1)).map_err(|e| e.to_string())?[0];
+            let fence = c.device.create_fence(&vk::FenceCreateInfo::default(), None).map_err(|e| e.to_string())?;
+            c.device.begin_command_buffer(cmd, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)).map_err(|e| e.to_string())?;
+            c.device.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, pipe);
+            c.device.cmd_bind_descriptor_sets(cmd, vk::PipelineBindPoint::COMPUTE, layout, 0, &[set], &[]);
+            c.device.cmd_dispatch(cmd, 1, 1, 1);
+            let mb = vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::SHADER_WRITE).dst_access_mask(vk::AccessFlags::HOST_READ);
+            c.device.cmd_pipeline_barrier(cmd, vk::PipelineStageFlags::COMPUTE_SHADER, vk::PipelineStageFlags::HOST, vk::DependencyFlags::empty(), &[mb], &[], &[]);
+            c.device.end_command_buffer(cmd).map_err(|e| e.to_string())?;
+            let t0 = std::time::Instant::now();
+            c.submit(cmd, &[], &[], fence)?;
+            let r = c.device.wait_for_fences(&[fence], true, 10_000_000_000);
+            println!("loop cap: {r:?} after {} ms; {} invocations marked, tag {:#x}", t0.elapsed().as_millis(), mark.words()[0], mark.words()[1]);
+            r.map_err(|e| e.to_string())
+        }
+    };
+    match run() {
+        Ok(()) => 0,
+        Err(e) => {
+            println!("failed: {e}");
+            1
+        }
+    }
 }
 
 /// `sotc --lds-oob-test <hex index> [write]`: what the device does with a
