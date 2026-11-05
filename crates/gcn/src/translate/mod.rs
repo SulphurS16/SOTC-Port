@@ -1456,15 +1456,14 @@ pub fn plan_survey(code: &[Inst]) -> Result<String, String> {
     Ok(format!("structured: {} blocks, {} loops, {} ifs{ballots}", p.blocks, p.loops, p.ifs))
 }
 
-/// Loop iterations an invocation may run in wave mode before its loops are
-/// left (a safety net: a branch decided wrongly for the whole workgroup must
-/// not loop until the device is lost; legitimate loops run far fewer).
+/// Loop iterations an invocation may run before its loops are left (a safety
+/// net: a branch decided wrongly for a whole workgroup in wave mode, or a loop
+/// bound or list read from data the title has not written yet, must not hold
+/// the GPU until the driver resets it; legitimate loops run far fewer). At
+/// ~300 ns an iteration with a dependent load: a third of a second, well
+/// short of the driver's two seconds. It bounds one invocation: a dispatch
+/// whose waves all run to it can still take longer.
 pub const LOOP_CAP: u32 = 1 << 20;
-/// The same outside wave mode, per invocation: a loop bound read from data the
-/// title has not written yet (a level's buffers during a load) must not hold
-/// the GPU until the driver resets it. Far past the title's loops, and short
-/// of the driver's two seconds for a wave alone.
-pub const LANE_LOOP_CAP: u32 = 1 << 24;
 /// Whether `ins` may write EXEC (conservatively: any scalar destination
 /// field naming exec_lo/exec_hi counts, also where the encoding has none).
 pub fn may_write_exec(ins: &Inst) -> bool {
@@ -2231,7 +2230,7 @@ fn emit_dispatch_loop(tr: &mut T, code: &[Inst], starts: &BTreeSet<u32>) -> R<()
 
 /// Counts a loop iteration of this invocation; true once `LOOP_CAP` is
 /// passed (in wave mode the same in every invocation: its branches are decided
-/// for the workgroup) or outside wave mode `LANE_LOOP_CAP`.
+/// for the workgroup).
 pub(crate) fn loop_cap_reached(tr: &mut T) -> R<Option<Word>> {
     let Some(ctr) = tr.loop_ctr else { return Ok(None) };
     let u = tr.t.u32;
@@ -2239,7 +2238,7 @@ pub(crate) fn loop_cap_reached(tr: &mut T) -> R<Option<Word>> {
     let one = tr.u(1);
     let n1 = e(tr.b.i_add(u, None, n, one))?;
     tr.b.store(ctr, n1, None, []).map_err(|x| format!("{x:?}"))?;
-    let cap = tr.u(if tr.wave { LOOP_CAP } else { LANE_LOOP_CAP });
+    let cap = tr.u(LOOP_CAP);
     Ok(Some(e(tr.b.u_greater_than(tr.t.bool_, None, n1, cap))?))
 }
 

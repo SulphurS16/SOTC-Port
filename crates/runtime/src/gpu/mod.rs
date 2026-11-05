@@ -645,6 +645,8 @@ fn watchdog() {
                 rec::phase_report(),
                 copier::state_report()
             );
+            crate::warn!("{}", render::stall_report());
+            vk::log_pending_binds("GPU stall");
         }
     }
 }

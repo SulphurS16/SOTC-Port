@@ -2233,10 +2233,23 @@ struct Closed {
     /// The context's device ring and its batch number (`dev_copy_intact`).
     dring: vk::Buffer,
     batch: u64,
+    /// Draws and dispatches in it, and the last shader bound (`stall_report`).
+    n_cmds: u64,
+    last_shader: u64,
+}
+
+/// What a batch held, for stall reports: draws and dispatches, the last
+/// shader, whether it waits for a sparse bind.
+#[derive(Clone, Copy, Default)]
+struct BatchNote {
+    cmds: u64,
+    shader: u64,
+    bind: bool,
 }
 
 /// Work performed (in submission order) when a batch completes.
 struct Completion {
+    note: BatchNote,
     seq: u64,
     /// The renderer instance that submitted it.
     inst: u8,
@@ -4444,6 +4457,18 @@ pub fn last_seq(inst: usize) -> u64 {
 }
 static IN_CMD: [std::sync::atomic::AtomicBool; MAX_INST] = [const { std::sync::atomic::AtomicBool::new(false) }; MAX_INST];
 
+/// A command starts on renderer `inst`. (With no batch open, the window
+/// lookups' lock-free hits, `WinGens::live`, and `retire_shared` meet as
+/// store-then-load on both sides: the fences there keep one of them seeing
+/// the other. With a batch open `OPEN_WORK` already holds the retirement back.)
+#[inline]
+fn enter_cmd(inst: usize) {
+    IN_CMD[inst].store(true, std::sync::atomic::Ordering::Release);
+    if !OPEN_WORK[inst].load(std::sync::atomic::Ordering::Relaxed) {
+        std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
 /// The renderer instance a command processor's queue records with (`tune
 /// cs_route` switches the compute queues back to the graphics renderer).
 pub fn queue_inst(q: usize) -> usize {
@@ -4598,6 +4623,41 @@ fn note_mem_event(inst: u8, line: u32, take: bool, at: usize) {
         g.pop_front();
     }
     g.push_back((tid, inst, line, take, at));
+}
+
+/// When the GPU has stopped making progress (the watchdog): what is in
+/// flight -- each queued batch's number, renderer, fence state and age,
+/// oldest first -- and the shared state, while the driver has not reset yet.
+pub fn stall_report() -> String {
+    let now = std::time::Instant::now();
+    let c = ctx();
+    let list: Vec<String> = COMPLETIONS.try_lock().map_or(vec!["(locked)".into()], |q| {
+        q.iter()
+            .take(16)
+            .map(|b| {
+                let fence = if b.fence == vk::Fence::null() {
+                    "none".to_string()
+                } else {
+                    match unsafe { c.device.get_fence_status(b.fence) } {
+                        Ok(true) => "signaled".into(),
+                        Ok(false) => "unsignaled".into(),
+                        Err(e) => format!("{e:?}"),
+                    }
+                };
+                let recorded = super::rec::submit_time(b.seq).map_or("not yet submitted to the driver".to_string(), |t| format!("{} ms in the driver", now.saturating_duration_since(t).as_millis()));
+                format!(
+                    "#{} inst {} fence {fence}, {} commands, last shader {:#x}{}, {} ms old, {recorded}",
+                    b.seq,
+                    b.inst,
+                    b.note.cmds,
+                    b.note.shader,
+                    if b.note.bind { ", after a sparse bind" } else { "" },
+                    now.saturating_duration_since(b.submitted).as_millis()
+                )
+            })
+            .collect()
+    });
+    format!("batches in flight: {}; recent sparse binds: {}; {}", list.join("; "), super::vk::recent_binds(), shared_state_report())
 }
 
 /// Whether the memory model and the image state are held now, and who took
@@ -6493,6 +6553,8 @@ impl Renderer {
             return;
         }
         use std::sync::atomic::Ordering::Acquire;
+        // (See `enter_cmd`.)
+        std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
         let own = self.inst as usize;
         let mut marks = [0u64; MAX_INST];
         for (i, m) in marks.iter_mut().enumerate() {
@@ -6673,6 +6735,7 @@ impl Renderer {
             e.0 += 1;
             e.1 += self.cx.batch_cmds;
         }
+        let n_cmds = self.cx.batch_cmds;
         self.cx.batch_cmds = 0;
         let mut pending = std::mem::take(&mut self.cx.writebacks);
         self.cx.wb_bloom = [0; 4];
@@ -6799,6 +6862,8 @@ impl Renderer {
             ring_ptr: self.cx.ring.ptr,
             dring: self.cx.dring.buffer,
             batch: self.cx.batch,
+            n_cmds,
+            last_shader: self.cx.cur_shader,
         }
     }
 
@@ -7087,7 +7152,7 @@ impl Renderer {
             self.tl_open = None;
             self.cx.eop_spans.extend(spans.iter().map(|&(a, n)| (a, n, seq)));
             LAST_SEQS[self.inst as usize].store(self.last_seq, std::sync::atomic::Ordering::Release);
-            push_completion(Completion { seq: self.last_seq, inst: self.inst, fence: vk::Fence::null(), exec: vk::QueryPool::null(), ring_ptr: rings[0], ring_ptr_cs: rings[1], wb_cs, writebacks, wb_bits, dev_writes, mirror_writes, zc_writes, zc_reads, wb_mirror, actions, submitted: std::time::Instant::now(), profile: None, cpu_span: None, wb_span: None, dev_batches: [(vk::Buffer::null(), 0); 2] });
+            push_completion(Completion { note: BatchNote::default(), seq: self.last_seq, inst: self.inst, fence: vk::Fence::null(), exec: vk::QueryPool::null(), ring_ptr: rings[0], ring_ptr_cs: rings[1], wb_cs, writebacks, wb_bits, dev_writes, mirror_writes, zc_writes, zc_reads, wb_mirror, actions, submitted: std::time::Instant::now(), profile: None, cpu_span: None, wb_span: None, dev_batches: [(vk::Buffer::null(), 0); 2] });
             // (In COMPLETIONS now: the view may forget them.)
             cp_view(self.inst as usize).lock().pending = Ranges::new();
             self.seal_open(self.last_seq);
@@ -7176,7 +7241,8 @@ impl Renderer {
             (queries, m)
         });
         let dev_batches = [(if g.recording { g.dring } else { vk::Buffer::null() }, g.batch), (if cs.recording { cs.dring } else { vk::Buffer::null() }, cs.batch)];
-        push_completion(Completion { seq, inst: self.inst, fence, exec, ring_ptr: rings[0], ring_ptr_cs: rings[1], wb_cs, writebacks, wb_bits, dev_writes, mirror_writes, zc_writes, zc_reads, wb_mirror, actions, submitted: std::time::Instant::now(), profile, cpu_span: None, wb_span: None, dev_batches });
+        let note = BatchNote { cmds: g.n_cmds + cs.n_cmds, shader: if g.recording { g.last_shader } else { cs.last_shader }, bind: !waits.is_empty() };
+        push_completion(Completion { note, seq, inst: self.inst, fence, exec, ring_ptr: rings[0], ring_ptr_cs: rings[1], wb_cs, writebacks, wb_bits, dev_writes, mirror_writes, zc_writes, zc_reads, wb_mirror, actions, submitted: std::time::Instant::now(), profile, cpu_span: None, wb_span: None, dev_batches });
         // (In COMPLETIONS now: the view may forget them.)
         {
             let mut v = cp_view(self.inst as usize).lock();
@@ -18946,7 +19012,7 @@ impl TimedRenderer {
             if let Some(r) = g.as_mut() {
                 r.enter_ctx(q);
             }
-            IN_CMD[w].store(true, std::sync::atomic::Ordering::Release);
+            enter_cmd(w);
             return TimedRenderer { g: Some(std::mem::ManuallyDrop::new(g)), c: None, q, since: None, inst: w };
         }
         let t0 = perf_on().then(std::time::Instant::now);
@@ -18983,7 +19049,7 @@ impl TimedRenderer {
                 r.enter_ctx(q);
             }
         }
-        IN_CMD[inst].store(true, std::sync::atomic::Ordering::Release);
+        enter_cmd(inst);
         let since = t0.map(|t0| {
             let now = std::time::Instant::now();
             QUEUE_LOCK_WAIT_NS[q & 63].fetch_add((now - t0).as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);

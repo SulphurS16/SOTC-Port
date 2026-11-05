@@ -139,6 +139,17 @@ fn bind_fence(c: &Ctx) -> vk::Fence {
     unsafe { c.device.create_fence(&vk::FenceCreateInfo::default(), None) }.unwrap_or(vk::Fence::null())
 }
 
+/// The last sparse binds: when, the call's microseconds, buffers, blocks,
+/// those unbound (`recent_binds`).
+static LAST_BINDS: Mutex<std::collections::VecDeque<(std::time::Instant, u64, usize, usize, usize)>> = Mutex::new(std::collections::VecDeque::new());
+
+/// The last sparse binds, for stall reports.
+pub fn recent_binds() -> String {
+    let l = LAST_BINDS.lock();
+    let v: Vec<String> = l.iter().map(|&(at, us, bufs, n, unbinds)| format!("{} ms ago ({us} us in the call): {bufs} buffers, {n} blocks, {unbinds} unbound", at.elapsed().as_millis())).collect();
+    v.join("; ")
+}
+
 /// The watchdog's poll of the sparse binds in flight (SOTC_GPU_DIAG).
 pub fn sparse_binds_check() {
     let Some(c) = try_ctx() else { return };
@@ -1115,11 +1126,23 @@ impl Ctx {
         let infos: Vec<vk::SparseBufferMemoryBindInfo> = binds.iter().map(|(b, v)| vk::SparseBufferMemoryBindInfo::default().buffer(*b).binds(v)).collect();
         let sig = [signal];
         let bi = vk::BindSparseInfo::default().buffer_binds(&infos).signal_semaphores(&sig);
-        // (SOTC_GPU_DIAG: each bind with a fence, watched -- `sparse_binds_check`.)
-        let fence = if self.checkpoints.is_some() { bind_fence(self) } else { vk::Fence::null() };
+        // (SOTC_GPU_DIAG: each bind with a fence, watched -- `sparse_binds_check`;
+        // SOTC_GPU_DIAG_FENCE=0 leaves the fences out, as without diagnostics.)
+        static FENCED: OnceLock<bool> = OnceLock::new();
+        let fenced = *FENCED.get_or_init(|| std::env::var("SOTC_GPU_DIAG_FENCE").map_or(true, |v| v != "0"));
+        let fence = if self.checkpoints.is_some() && fenced { bind_fence(self) } else { vk::Fence::null() };
+        let t0 = std::time::Instant::now();
         let q = self.queue.lock();
         let r = unsafe { self.device.queue_bind_sparse(*q, &[bi], fence) }.map_err(|e| format!("vkQueueBindSparse: {e}"));
         drop(q);
+        {
+            let mut l = LAST_BINDS.lock();
+            if l.len() >= 6 {
+                l.pop_front();
+            }
+            let (n, unbinds) = binds.iter().fold((0usize, 0usize), |(n, u), (_, v)| (n + v.len(), u + v.iter().filter(|b| b.memory == vk::DeviceMemory::null()).count()));
+            l.push_back((t0, t0.elapsed().as_micros() as u64, binds.len(), n, unbinds));
+        }
         if fence != vk::Fence::null() {
             if r.is_ok() {
                 let (mut n, mut unbinds, mut bytes) = (0usize, 0usize, 0u64);
