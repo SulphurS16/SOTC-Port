@@ -536,26 +536,6 @@ pub fn dedicate_core(core: i64, soft: bool, cs_core: i64, ccd: i64) -> String {
         };
         let cs: Vec<u32> = cc.map(|cc| sets.iter().filter(|s| s.2 == cc).map(|s| s.0).collect()).unwrap_or_default();
         let rest: Vec<u32> = sets.iter().filter(|s| s.2 != c && Some(s.2) != cc).map(|s| s.0).collect();
-        // (`tune par_cores`: the recording workers on cores of their own, the
-        // last ones: core 0 takes most interrupts.)
-        let wanted = crate::tune::get(crate::tune::PAR_CORES).max(0) as usize;
-        let free: Vec<u8> = cores.iter().rev().copied().filter(|&x| x != c && Some(x) != cc).take(wanted).collect();
-        let keeps = sets.iter().filter(|s| s.2 != c && Some(s.2) != cc && !free.contains(&s.2)).count();
-        let free = if keeps >= 4 { free } else { Vec::new() };
-        let par_sets: Vec<Vec<u32>> = free.iter().map(|&x| sets.iter().filter(|s| s.2 == x).map(|s| s.0).collect()).collect();
-        let rest: Vec<u32> = rest.into_iter().filter(|id| !par_sets.iter().any(|p| p.contains(id))).collect();
-        // (`tune poll_core`: the threads that poll for work on one core, what
-        // they leave of its execution units not taken from the title's.)
-        let poll: Vec<u32> = if crate::tune::get(crate::tune::POLL_CORE) != 0 {
-            cores.iter().rev().copied().find(|&x| x != c && Some(x) != cc && !free.contains(&x)).map_or(Vec::new(), |x| sets.iter().filter(|s| s.2 == x).map(|s| s.0).collect())
-        } else {
-            Vec::new()
-        };
-        let poll = if rest.len() >= poll.len() + 4 { poll } else { Vec::new() };
-        let rest: Vec<u32> = rest.into_iter().filter(|id| !poll.contains(id)).collect();
-        *POLL_SET.lock() = poll;
-        *PAR_SETS.lock() = par_sets;
-        PAR_SETS_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
         if mine.is_empty() || rest.is_empty() {
             return format!("core {core}: nothing to split");
         }
@@ -572,6 +552,36 @@ pub fn dedicate_core(core: i64, soft: bool, cs_core: i64, ccd: i64) -> String {
             }
             _ => (rest, cs, false),
         };
+        // (`tune par_cores`, `poll_core`, on one cache: the recording workers
+        // on cores of their own, the last ones -- core 0 takes most
+        // interrupts --, then the threads that poll for work on one core.
+        // Two cores at least stay for the title and the others.)
+        let (mut par_sets, mut poll): (Vec<Vec<u32>>, Vec<u32>) = (Vec::new(), Vec::new());
+        if !split {
+            let mut free: Vec<u8> = cores.iter().rev().copied().filter(|&x| x != c && Some(x) != cc).collect();
+            let auto = cores.len() >= 6;
+            let want_poll = match crate::tune::get(crate::tune::POLL_CORE) {
+                -1 => auto,
+                v => v != 0,
+            } as usize;
+            let want_par = match crate::tune::get(crate::tune::PAR_CORES) {
+                -1 if auto => crate::gpu::par_workers(),
+                -1 => 0,
+                v => v.max(0) as usize,
+            };
+            let spare = free.len().saturating_sub(2);
+            for &x in free.iter().take(want_par.min(spare)) {
+                par_sets.push(sets.iter().filter(|s| s.2 == x).map(|s| s.0).collect());
+            }
+            free.drain(..want_par.min(spare));
+            if want_poll != 0 && free.len() > 2 {
+                poll = sets.iter().filter(|s| s.2 == free[0]).map(|s| s.0).collect();
+            }
+        }
+        let rest: Vec<u32> = rest.into_iter().filter(|id| !poll.contains(id) && !par_sets.iter().any(|p| p.contains(id))).collect();
+        *POLL_SET.lock() = poll;
+        *PAR_SETS.lock() = par_sets;
+        PAR_SETS_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
         *GPU_SETS.lock() = if split { cs.clone() } else { Vec::new() };
         let ok1 = if soft {
             // Anywhere, preferably there.

@@ -1853,14 +1853,21 @@ pub const VBIND_CLOCK: usize = 277;
 pub const DELAY_CP_NS: usize = 278;
 pub const DELAY_WORKER_NS: usize = 279;
 /// With `gfx_core`: this many recording workers on physical cores of their
-/// own, the other threads off them (`SOTC_PAR_CORES`, 0; `thread::dedicate_core`).
+/// own, the other threads off them (`SOTC_PAR_CORES`, -1: every worker with 6
+/// cores or more, two left for the title's threads and the others;
+/// `thread::dedicate_core`). A hyperthread sibling costs a worker what it cost
+/// the graphics CP, and runs end with their slowest chunk: 2 against 0 with
+/// `poll_core` on, the Shrine -1.5 to -3.3%, Gaius -1.5 to -6.4% (Gaius without
+/// `poll_core` +1.9%: the title's threads short of processors; run
+/// 20261105-045335; the clock 100-150 MHz higher with fewer cores busy).
 pub const PAR_CORES: usize = 280;
 /// Parallel runs are split by bytes of the command stream, each command
 /// counting this many more (`SOTC_PAR_BYTES`; -1: equal command counts).
 pub const PAR_BYTES: usize = 281;
 /// With `gfx_core`: the recorder and the copy thread, which poll for work, on
-/// one physical core, the other threads off it (`SOTC_POLL_CORE`, 0;
-/// `thread::dedicate_core`).
+/// one physical core, the other threads off it (`SOTC_POLL_CORE`, -1: with 6
+/// cores or more; `thread::dedicate_core`). -2.7% in the Shrine, -2.6% at
+/// Gaius (run 20261105-043318).
 pub const POLL_CORE: usize = 282;
 
 const TABLE: [(&str, &str, i64); 283] = [
@@ -2144,9 +2151,9 @@ const TABLE: [(&str, &str, i64); 283] = [
     ("vbind_clock", "SOTC_VBIND_CLOCK", 1),
     ("delay_cp_ns", "SOTC_DELAY_CP_NS", 0),
     ("delay_worker_ns", "SOTC_DELAY_WORKER_NS", 0),
-    ("par_cores", "SOTC_PAR_CORES", 0),
+    ("par_cores", "SOTC_PAR_CORES", -1),
     ("par_bytes", "SOTC_PAR_BYTES", 64),
-    ("poll_core", "SOTC_POLL_CORE", 0),
+    ("poll_core", "SOTC_POLL_CORE", -1),
 ];
 const UNSET: i64 = i64::MIN;
 static VALUES: [AtomicI64; TABLE.len()] = [const { AtomicI64::new(UNSET) }; TABLE.len()];

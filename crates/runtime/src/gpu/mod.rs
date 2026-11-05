@@ -441,6 +441,11 @@ fn thread_cpu_100ns() -> u64 {
     ft(k) + ft(u)
 }
 
+/// Recording workers wanted (`par::workers`).
+pub fn par_workers() -> usize {
+    par::workers()
+}
+
 /// CPU-write epochs (see `render::Renderer::new_epoch`): a sequence number
 /// bumped whenever the title may have written guest memory for the GPU, and
 /// its value at the last graphics submission / compute queue doorbell. A
