@@ -72,6 +72,7 @@ fn spec(plan: &gcn::analysis::Plan, salt: u32) -> Spec {
         reg_cache: t(crate::tune::REG_CACHE) != 0,
         gpu_data_loads: false,
         uniform_lanes: t(crate::tune::UNIFORM_LANES) != 0,
+        sgpr_stride: 0,
         uv_remap: None,
     }
 }

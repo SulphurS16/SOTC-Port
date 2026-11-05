@@ -287,6 +287,10 @@ pub struct Spec {
     /// invocation's own (`uniform.rs`) instead of the lane-exchange scratch
     /// and its workgroup barrier.
     pub uniform_lanes: bool,
+    /// Vertex stages (nonzero): dwords between the SGPR data of the draws of
+    /// a multi-draw; the program reads its own at `DrawIndex` times this
+    /// (`Renderer::try_multi`). 0 for a program drawn one draw at a time.
+    pub sgpr_stride: u32,
     /// The sample at this pc reads its u and v coordinates scaled about the
     /// centre by these factors (f32 bits) and clamped to 0..1: the title's
     /// HUD composite when the frame is not 16:9 like its HUD
@@ -446,6 +450,11 @@ pub fn values_offset(plan: &Plan) -> u32 {
     bias_offset(plan) + plan.resources.len() as u32
 }
 
+/// Dwords of a stage's SGPR data.
+pub fn sgpr_data_dwords(plan: &Plan) -> u32 {
+    values_offset(plan) + plan.values.len() as u32
+}
+
 /// SGPR data index of the per-draw values the renderer appends for LS and
 /// HS programs (after the plan's values): LS `[vertex count, vertex id per
 /// control point...]`, HS `[patch count]`.
@@ -515,6 +524,8 @@ pub(crate) struct T<'a> {
     pub consts: HashMap<(Word, u32), Word>,
     pub interface: Vec<Word>,
     pub sgpr_data: Word,
+    /// Where this draw's SGPR data starts (`Spec::sgpr_stride`).
+    pub sgpr_base: Option<Word>,
     pub load_offsets: Vec<u32>,
     pub buffers: HashMap<usize, Word>,
     pub images: HashMap<usize, ImageRes>,
@@ -935,7 +946,10 @@ impl<'a> T<'a> {
     /// Reads dword `idx` of the SGPR data buffer.
     pub fn sgpr_data(&mut self, idx: u32) -> R<Word> {
         let z = self.u(0);
-        let i = self.u(idx);
+        let mut i = self.u(idx);
+        if let Some(b) = self.sgpr_base {
+            i = e(self.b.i_add(self.t.u32, None, b, i))?;
+        }
         let p = e(self.b.access_chain(self.t.sb_u32, None, self.sgpr_data, [z, i]))?;
         e(self.b.load(self.t.u32, None, p, None, []))
     }
@@ -1594,6 +1608,7 @@ fn translate_as(code: &[Inst], plan: &Plan, spec: &Spec, force_wave: bool) -> R<
         consts: HashMap::default(),
         interface: Vec::new(),
         sgpr_data: 0,
+        sgpr_base: None,
         load_offsets: load_offsets(plan),
         buffers: HashMap::default(),
         images: HashMap::default(),
@@ -1866,6 +1881,14 @@ fn translate_as(code: &[Inst], plan: &Plan, spec: &Spec, force_wave: bool) -> R<
     tr.set_sreg(crate::OP_VCC_LO as u32, zero)?;
     tr.set_sreg(crate::OP_VCC_HI as u32, zero)?;
     tr.set_sreg(crate::OP_M0 as u32, zero)?;
+    if spec.sgpr_stride != 0 && spec.stage == Stage::Vertex && spec.tess.role == TessRole::None {
+        tr.b.capability(Capability::DrawParameters);
+        let id = tr.input(tr.t.i32, Some(BuiltIn::DrawIndex), None);
+        let v = e(tr.b.load(tr.t.i32, None, id, None, []))?;
+        let v = tr.to_u(v)?;
+        let stride = tr.u(spec.sgpr_stride);
+        tr.sgpr_base = Some(e(tr.b.i_mul(tr.t.u32, None, v, stride))?);
+    }
     for i in 0..spec.user_sgprs.min(16) as u32 {
         let v = tr.sgpr_data(i)?;
         tr.set_sreg(i, v)?;
@@ -2465,6 +2488,7 @@ mod tests {
             reg_cache: true,
             gpu_data_loads: false,
             uniform_lanes: true,
+            sgpr_stride: 0,
             uv_remap: None,
             page_marks: 1,
         }

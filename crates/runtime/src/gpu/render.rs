@@ -2254,6 +2254,42 @@ struct BatchNote {
     every: u32,
 }
 
+/// Draws a multi-draw takes at most (`Renderer::try_multi`).
+const MULTI_MAX: u32 = 64;
+
+/// Whether vertex programs are translated for multi-draws.
+pub fn multi_draw_on() -> bool {
+    crate::tune::get(crate::tune::MULTI_DRAW) != 0 && ctx().multi_draw
+}
+
+/// Multi-draws (SOTC_PERF): draws that joined the draw before, multi-draws made.
+pub static MULTI_STATS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+/// `try_multi`'s refusals by reason.
+pub static MULTI_WHY: [std::sync::atomic::AtomicU64; 17] = [const { std::sync::atomic::AtomicU64::new(0) }; 17];
+
+/// The indexed draw last recorded, for the next to join (`Renderer::try_multi`).
+struct MultiDraw {
+    /// The command (`BatchCtx::work_seq`) last in it.
+    seq: u64,
+    batch: u64,
+    pipeline: vk::Pipeline,
+    index: (vk::Buffer, vk::IndexType),
+    /// Its vertex stage's SGPR data: buffer, offset of the first draw's, bytes
+    /// between draws, draws its binding reaches.
+    sgpr: (vk::Buffer, u64, u64, u32),
+    /// Draws in it.
+    n: u32,
+    /// The ring offset of its commands, once there are two.
+    cmds: Option<u64>,
+    /// The pixel stage's SGPR data, shared by its draws.
+    ps: Vec<u32>,
+}
+
+/// Draws in a multi-draw whose last has index `at`.
+fn md_count(at: u64) -> u32 {
+    at as u32 + 1
+}
+
 /// One command of a batch (`tune batch_marks`, `stall_report`).
 #[derive(Clone, Copy)]
 struct CmdNote {
@@ -2286,6 +2322,8 @@ pub static RESOLVED_STATS: [std::sync::atomic::AtomicU64; 24] = [const { std::sy
 /// bindings' sizes, the SGPR data, seen 1-2 frames ago on their own; the head
 /// with each of them.
 pub static RESOLVED_PARTS: [std::sync::atomic::AtomicU64; 22] = [const { std::sync::atomic::AtomicU64::new(0) }; 22];
+/// Commands sampling images GPU work wrote, by kind.
+pub static RESOLVED_TARGET_READS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 static RESOLVED_SEEN: Mutex<Option<HashMap<u64, (u64, u64)>>> = Mutex::new(None);
 /// `tune repeat_stat` 3: the last user data of commands with the same head, by
 /// stage, for `RESOLVED_SLOTS`: per kind and stage (draws: vertex, pixel;
@@ -3772,6 +3810,11 @@ pub(super) struct BatchCtx {
     /// stamps for this batch (0: none).
     cmd_log: Vec<CmdNote>,
     log_every: u32,
+    /// `Renderer::try_multi`.
+    multi: Option<MultiDraw>,
+    /// The index buffer bound in this batch (at offset 0: draws start at their
+    /// offset by their first index) and its index type.
+    bound_index: Option<(vk::Buffer, vk::IndexType)>,
     /// `note_resolved`: the open chunk's hash, commands, whether a command
     /// in it binds from a ring or writes buffers; the barrier count last seen.
     res_chunk: (u64, u64, bool, u64),
@@ -5272,6 +5315,8 @@ fn new_batch_ctx(c: &'static super::vk::Ctx, ring_bytes: u64, dring_bytes: u64, 
                 cmd_log: Vec::new(),
                 log_every: 0,
                 res_chunk: (0, 0, false, 0),
+                multi: None,
+                bound_index: None,
                 desc_retry: false,
                 marks: Vec::new(),
                 pending_noted: FastSet::default(),
@@ -6299,6 +6344,8 @@ impl Renderer {
         self.cx.mirror_used_id = next_mirror_used_id();
         self.cx.recording = true;
         OPEN_WORK[self.inst as usize].store(true, std::sync::atomic::Ordering::Release);
+        self.cx.bound_index = None;
+        self.cx.multi = None;
         self.cx.dyn_state = None;
         self.cx.bound_gfx = vk::Pipeline::null();
         self.cx.bound_cs = vk::Pipeline::null();
@@ -6454,6 +6501,11 @@ impl Renderer {
             resolved_seen(m, k, frame)
         };
         s[0].fetch_add(1, Relaxed);
+        {
+            let im = img!(self);
+            let target = stages.iter().flat_map(|p| p.resources.iter()).any(|r| matches!(r, ResolvedRes::Image(t) if im.by_base.get(&t.base).is_some_and(|ks| ks.iter().any(|k| im.images[k].gpu_written))));
+            RESOLVED_TARGET_READS[kind].fetch_add(target as u64, Relaxed);
+        }
         for (i, &p) in parts.iter().enumerate() {
             if seen(p.wrapping_add(i as u64 + 1)) {
                 RESOLVED_PARTS[kind * 11 + i].fetch_add(1, Relaxed);
@@ -13266,6 +13318,7 @@ impl Renderer {
         let t_memo = if memo { unsafe { core::arch::x86_64::_rdtsc() } } else { 0 };
         let mut memo_sgprs: smallvec::SmallVec<[(usize, usize); 2]> = smallvec::SmallVec::new();
         let mut memo_ranges: smallvec::SmallVec<[(u64, u64); 16]> = smallvec::SmallVec::new();
+        let mut vs_sgpr_entry = None;
         for (si, p) in prepared.iter().enumerate() {
             // Per resource: page bitmap of its writes (`BindingKind::DirtyInfo`);
             // writes not tracked mark the sink.
@@ -13315,7 +13368,14 @@ impl Renderer {
                 };
                 match b.kind {
                     BindingKind::SgprData => {
-                        let info = self.write_sgpr_data(p)?;
+                        // (A vertex stage's last in the ring: a draw joining
+                        // this one puts its data right behind, `try_multi`.)
+                        let info = if p.sgpr_stride != 0 {
+                            vs_sgpr_entry = Some((infos.len(), si));
+                            vk::DescriptorBufferInfo::default()
+                        } else {
+                            self.write_sgpr_data(p)?
+                        };
                         if memo {
                             memo_sgprs.push((infos.len(), si));
                         }
@@ -13764,6 +13824,9 @@ impl Renderer {
                 }
             }
         }
+        if let Some((e, si)) = vs_sgpr_entry {
+            infos[e].2 = Info::Buf(self.write_sgpr_data(prepared[si])?);
+        }
         if super::life::on() {
             for (_, _, info) in infos.iter() {
                 match info {
@@ -13883,21 +13946,26 @@ impl Renderer {
         // (Little-endian host: the dwords' bytes as they are.)
         let bytes = unsafe { std::slice::from_raw_parts(p.sgpr_data.as_ptr() as *const u8, p.sgpr_data.len() * 4) };
         let bar = self.cx.bar.as_mut().filter(|_| crate::tune::get(crate::tune::BAR_SGPR) != 0).and_then(|r| r.alloc(bytes.len() as u64).map(|off| (r, off)));
-        let (buffer, off) = match bar {
+        let (buffer, off, size) = match bar {
             Some((r, off)) => {
                 r.write(off, bytes);
-                (r.buffer, off)
+                (r.buffer, off, r.size)
             }
             None => {
                 let off = self.cx.ring.alloc(bytes.len() as u64).ok_or("ring full: sgpr data")?;
                 self.cx.ring.write(off, bytes);
-                (self.cx.ring.buffer, off)
+                (self.cx.ring.buffer, off, self.cx.ring.size)
             }
         };
+        let mut range = bytes.len() as u64;
         if p.stage == Stage::Vertex {
             self.cx.vs_sgpr = Some((buffer, off, bytes.len() as u64));
+            // (Draws joining this one follow it in the ring: `try_multi`.)
+            if p.sgpr_stride != 0 {
+                range = (MULTI_MAX as u64 * p.sgpr_stride as u64 * 4).min(size - off).max(range);
+            }
         }
-        Ok(vk::DescriptorBufferInfo { buffer, offset: off, range: bytes.len() as u64 })
+        Ok(vk::DescriptorBufferInfo { buffer, offset: off, range })
     }
 
     /// The state a draw's bindings are resolved under now (`BindMemo`).
@@ -14093,7 +14161,8 @@ impl Renderer {
         if self.cx.batch != m.key.batch {
             return Ok(None);
         }
-        for i in 0..m.sgprs.len() {
+        // (The vertex stage's last: `write_descriptors`.)
+        for i in (0..m.sgprs.len()).rev() {
             let (e, si) = m.sgprs[i];
             let Some(&p) = stages.get(si) else { return Ok(None) };
             let Ok(info) = self.write_sgpr_data(p) else { return Ok(None) };
@@ -14533,6 +14602,91 @@ impl Renderer {
         Some((s.vs, s.ps))
     }
 
+    /// This draw as one more of the indexed draw recorded just before it,
+    /// whose bindings it took (`bind_memo`), when the two differ only in
+    /// their parameters and the vertex stage's SGPR data: the data follows in
+    /// the ring (the program reads its own by `DrawIndex`), the commands go
+    /// to the ring and the recorded draw becomes a multi-draw. Most of the
+    /// Shrine's draws repeat the draw before like this (STATUS gap 7).
+    #[allow(clippy::too_many_arguments)]
+    fn try_multi(&mut self, cp: &CommandProcessor, kind: &'static str, count: u32, index_addr: u64, prim: u32, vs: &Prepared, ps: Option<&Prepared>, pipeline: vk::Pipeline, colors: &[Option<Attachment>], depth: Option<Attachment>, extent: (u32, u32)) -> bool {
+        let regs = &cp.regs;
+        let indexed = kind == "index2" || kind == "index_offset2";
+        let Some(md) = self.cx.multi.as_ref() else { return { MULTI_WHY[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed); false } };
+        if !indexed || md.seq + 1 != self.cx.work_seq || md.batch != self.cx.batch || md.pipeline != pipeline || pipeline != self.cx.bound_gfx || prim == 0x11 || vs.sgpr_stride == 0 {
+            return { MULTI_WHY[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed); false };
+        }
+        if md.n >= md.sgpr.3 || md.ps[..] != *ps.map_or(&[][..], |p| &p.sgpr_data[..]) || vs.sgpr_stride as u64 * 4 != md.sgpr.2 {
+            return { MULTI_WHY[3].fetch_add(1, std::sync::atomic::Ordering::Relaxed); false };
+        }
+        if !self.cx.rendering.as_ref().is_some_and(|r| r.colors[..] == *colors && r.depth == depth) || self.occl_windows > 0 {
+            return { MULTI_WHY[4].fetch_add(1, std::sync::atomic::Ordering::Relaxed); false };
+        }
+        // (No marks this draw would make.)
+        if !(self.cx.attach_marked && crate::tune::get(crate::tune::ATTACH_ONCE) != 0) {
+            let ro = crate::tune::get(crate::tune::DEPTH_RO) != 0;
+            let depth_written = depth.is_some() && (!ro || depth_stencil_writes(regs));
+            let depth_again = ro && !depth_aspect_writes(regs) && self.cx.stencil_marked && crate::tune::get(crate::tune::ATTACH_ONCE) >= 3;
+            if !(self.cx.colors_marked && crate::tune::get(crate::tune::ATTACH_ONCE) >= 2) || (depth_written && !depth_again) {
+                return { MULTI_WHY[5].fetch_add(1, std::sync::atomic::Ordering::Relaxed); false };
+            }
+        }
+        // (Its dynamic state is the draw's before, whichever registers made it.)
+        let key = (regs.ctx_gen, self.cx.cmd_queue, extent, prim, depth.is_some());
+        if self.cx.dyn_state.is_none() || (self.cx.dyn_key != key && Some(self.dyn_state_of(regs, extent, prim, depth.is_some()).0) != self.cx.dyn_state) {
+            return { MULTI_WHY[6].fetch_add(1, std::sync::atomic::Ordering::Relaxed); false };
+        }
+        // Its indices: from the buffer the draw before bound, as `draw_body` finds them.
+        let isz: u64 = if cp.index_type == 1 { 4 } else { 2 };
+        let ty = if isz == 4 { vk::IndexType::UINT32 } else { vk::IndexType::UINT16 };
+        let n = count as u64 * isz;
+        if count > cp.draw_index_valid || index_addr % isz != 0 || ctx().ext_host.is_some() || crate::tune::get(crate::tune::INDEX_MIRROR) == 0 {
+            return { MULTI_WHY[7].fetch_add(1, std::sync::atomic::Ordering::Relaxed); false };
+        }
+        if (wb_maybe(&self.cx, index_addr, n) && self.cx.writebacks.iter().any(|w| w.base < index_addr + n && index_addr < w.base + w.size)) || cpu_writeback_in_flight(index_addr, n) {
+            return { MULTI_WHY[8].fetch_add(1, std::sync::atomic::Ordering::Relaxed); false };
+        }
+        self.cx.vc_why = "index data";
+        let Some((vb, voff)) = self.vcache_bind_ex(index_addr & !15, n + (index_addr & 15), false, true) else { return { MULTI_WHY[9].fetch_add(1, std::sync::atomic::Ordering::Relaxed); false } };
+        let off = voff + (index_addr & 15);
+        let md = self.cx.multi.as_ref().unwrap();
+        if (vb, ty) != md.index || self.cx.bound_index != Some(md.index) || off % isz != 0 {
+            return { MULTI_WHY[10].fetch_add(1, std::sync::atomic::Ordering::Relaxed); false };
+        }
+        let Some(tail) = REC.tail_draw(self.cx.cmd) else { return { MULTI_WHY[11].fetch_add(1, std::sync::atomic::Ordering::Relaxed); false } };
+        if worker_stop_pending() {
+            return { MULTI_WHY[12].fetch_add(1, std::sync::atomic::Ordering::Relaxed); false };
+        }
+        // The vertex stage's SGPR data, in its place after the draws before.
+        let (sbuf, soff, stride, _) = md.sgpr;
+        let at = md.n as u64;
+        let Ok(info) = self.write_sgpr_data(vs) else { return { MULTI_WHY[13].fetch_add(1, std::sync::atomic::Ordering::Relaxed); false } };
+        if info.buffer != sbuf || info.offset != soff + at * stride {
+            return { MULTI_WHY[14].fetch_add(1, std::sync::atomic::Ordering::Relaxed); false };
+        }
+        let cmds = match self.cx.multi.as_ref().unwrap().cmds {
+            Some(c) => c,
+            None => {
+                let super::rec::TailDraw::One { indices, instances, first_index, vertex_offset, first_instance } = tail else { return { MULTI_WHY[15].fetch_add(1, std::sync::atomic::Ordering::Relaxed); false } };
+                let Some(c) = self.cx.ring.alloc_top(MULTI_MAX as u64 * 20) else { return { MULTI_WHY[16].fetch_add(1, std::sync::atomic::Ordering::Relaxed); false } };
+                let first = [indices, instances, first_index, vertex_offset as u32, first_instance];
+                self.cx.ring.write(c, unsafe { std::slice::from_raw_parts(first.as_ptr() as *const u8, 20) });
+                MULTI_STATS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                c
+            }
+        };
+        let cmd = [count, cp.num_instances.max(1), (off / isz) as u32, regs.ctx(0xA102), 0];
+        self.cx.ring.write(cmds + at * 20, unsafe { std::slice::from_raw_parts(cmd.as_ptr() as *const u8, 20) });
+        REC.tail_multi(self.cx.cmd, self.cx.ring.buffer, cmds, md_count(at));
+        let md = self.cx.multi.as_mut().unwrap();
+        md.n += 1;
+        md.cmds = Some(cmds);
+        md.seq = self.cx.work_seq;
+        note_worker_emitted();
+        MULTI_STATS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        true
+    }
+
     /// `draw_inner` once the draw's shader stages are prepared and their
     /// reads guarded.
     #[allow(clippy::too_many_arguments)]
@@ -14756,9 +14910,22 @@ impl Renderer {
         let mut from_memo = None;
         if let Some(m) = memo {
             let sgpr_bytes: u64 = stages.iter().map(|p| p.sgpr_data.len() as u64 * 4 + 256).sum();
-            self.reserve(sgpr_bytes + count as u64 * 4, 0);
+            self.reserve(sgpr_bytes + count as u64 * 4 + MULTI_MAX as u64 * 20, 0);
             self.begin();
             if self.cx.batch == m.key.batch {
+                if pslot.is_none() && tess.is_none() && self.try_multi(cp, kind, count, index_addr, prim, vs, ps.as_ref(), pipeline, &colors, depth, extent) {
+                    let mut m = m;
+                    m.seq = self.cx.work_seq;
+                    self.cx.bind_memo = Some(m);
+                    self.cx.memo_draw = true;
+                    let label_addr = ps.as_ref().map(|p| p.addr).unwrap_or(vs.addr);
+                    self.mark(|| format!("draw ps {label_addr:#x} (joined)"));
+                    self.note_cmd(label_addr, [0; 3], CmdKind::Draw);
+                    self.perform_gpu_writebacks();
+                    self.draws += 1;
+                    self.cx.batch_cmds += 1;
+                    return Ok(());
+                }
                 from_memo = self.memo_descriptors(set_layout, &stages, m)?;
                 self.cx.memo_draw = from_memo.is_some();
             }
@@ -15025,6 +15192,8 @@ impl Renderer {
             self.note_resolved(0, head, &set, &stage_list, !same, indirect_slot.is_some());
         }
         let cmd = self.cx.cmd;
+        let mut kept_for_multi = false;
+        let compiling = pslot.is_some();
         unsafe {
             if let Some(s) = pslot {
                 // (Still compiling: bound by the recorder once made; the
@@ -15067,12 +15236,30 @@ impl Renderer {
                 // One vertex per patch (PrimitiveId selects its factors and LDS).
                 _ if tess.is_some() => REC.cmd_draw(cmd, tess.as_ref().map_or(0, |t| t.patches), 1, 0, 0),
                 Some((buf, off, ty)) => {
-                    REC.cmd_bind_index_buffer(cmd, buf, off, ty);
+                    let isz = if ty == vk::IndexType::UINT32 { 4 } else { 2 };
                     match indirect_slot {
-                        Some(slot) => REC.cmd_draw_indexed_indirect(cmd, self.cx.dring.buffer, slot, 1, 20),
+                        Some(slot) => {
+                            REC.cmd_bind_index_buffer(cmd, buf, off, ty);
+                            self.cx.bound_index = None;
+                            REC.cmd_draw_indexed_indirect(cmd, self.cx.dring.buffer, slot, 1, 20);
+                        }
                         None => {
                             let base_vertex = regs.ctx(0xA102) as i32;
-                            REC.cmd_draw_indexed(cmd, count, instances, 0, base_vertex, 0);
+                            // (Bound at its start, the draw at its offset: the next
+                            // draw from this buffer binds nothing.)
+                            let first = if off % isz == 0 {
+                                if self.cx.bound_index != Some((buf, ty)) {
+                                    REC.cmd_bind_index_buffer(cmd, buf, 0, ty);
+                                    self.cx.bound_index = Some((buf, ty));
+                                }
+                                (off / isz) as u32
+                            } else {
+                                REC.cmd_bind_index_buffer(cmd, buf, off, ty);
+                                self.cx.bound_index = None;
+                                0
+                            };
+                            REC.cmd_draw_indexed(cmd, count, instances, first, base_vertex, 0);
+                            kept_for_multi = off % isz == 0 && !rect;
                         }
                     }
                 }
@@ -15086,6 +15273,20 @@ impl Renderer {
         if perf {
             self.dprof_draws += 1;
         }
+        // (The next draw may join this one.)
+        self.cx.multi = match self.cx.vs_sgpr {
+            Some((buf, off, _)) if kept_for_multi && !compiling && vs.sgpr_stride != 0 && crate::tune::get(crate::tune::MULTI_DRAW) == 1 && !trace_frame() => {
+                let bytes = vs.sgpr_stride as u64 * 4;
+                let room = self.cx.ring.size.saturating_sub(off);
+                let mut ps_data = self.cx.multi.take().map_or_else(Vec::new, |m| m.ps);
+                ps_data.clear();
+                if let Some(p) = ps.as_ref() {
+                    ps_data.extend_from_slice(&p.sgpr_data);
+                }
+                indexed.map(|(ib, _, ty)| MultiDraw { seq: self.cx.work_seq, batch: self.cx.batch, pipeline, index: (ib, ty), sgpr: (buf, off, bytes, (room / bytes).min(MULTI_MAX as u64) as u32), n: 1, cmds: None, ps: ps_data })
+            }
+            _ => None,
+        };
         if trace_frame() {
             // SOTC_TRACE_ATTR=<vs addr>:<resource>:<byte>: histogram of that byte
             // of every record of the vertex shader's buffer resource, and of
@@ -15399,6 +15600,22 @@ impl Renderer {
         if self.cx.dyn_state.is_some() && self.cx.dyn_key == key && crate::tune::get(crate::tune::SAME_STATE) != 0 {
             return;
         }
+        let (n, vp, cull, topo, (blo, bhi), bias) = self.dyn_state_of(regs, extent, prim, has_depth);
+        let o = self.cx.dyn_state;
+        self.cx.dyn_key = key;
+        if o == Some(n) {
+            return;
+        }
+        let cmd = self.cx.cmd;
+        unsafe {
+            self.apply_dyn_state(cmd, o, n, vp, cull, topo, blo, bhi, bias);
+        }
+        self.cx.dyn_state = Some(n);
+    }
+
+    /// The dynamic state these registers ask for, with some of its values as
+    /// Vulkan takes them.
+    fn dyn_state_of(&mut self, regs: &Regs, extent: (u32, u32), prim: u32, has_depth: bool) -> (DynState, vk::Viewport, vk::CullModeFlags, vk::PrimitiveTopology, (f32, f32), [f32; 3]) {
         let vte = regs.ctx(0xA206);
         let (xs, xo, ys, yo, zs, zo) = (f32r(regs.ctx(0xA10F)), f32r(regs.ctx(0xA110)), f32r(regs.ctx(0xA111)), f32r(regs.ctx(0xA112)), f32r(regs.ctx(0xA113)), f32r(regs.ctx(0xA114)));
         let vp = if vte & 0x3F == 0x3F && xs != 0.0 {
@@ -15505,12 +15722,12 @@ impl Renderer {
             bias: bias.map(f32::to_bits),
             blend_constants: [regs.ctx(0xA105), regs.ctx(0xA106), regs.ctx(0xA107), regs.ctx(0xA108)],
         };
-        let o = self.cx.dyn_state;
-        self.cx.dyn_key = key;
-        if o == Some(n) {
-            return;
-        }
-        let cmd = self.cx.cmd;
+        (n, vp, cull, topo, (blo, bhi), bias)
+    }
+
+    /// Records what changes from dynamic state `o` to `n`.
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn apply_dyn_state(&mut self, cmd: vk::CommandBuffer, o: Option<DynState>, n: DynState, vp: vk::Viewport, cull: vk::CullModeFlags, topo: vk::PrimitiveTopology, blo: f32, bhi: f32, bias: [f32; 3]) {
         unsafe {
             if o.is_none() {
                 // Fixed for every draw.
@@ -15579,7 +15796,6 @@ impl Renderer {
                 REC.cmd_set_blend_constants(cmd, &n.blend_constants.map(f32::from_bits));
             }
         }
-        self.cx.dyn_state = Some(n);
     }
 
     fn create_gfx_pipeline(&mut self, key: &GfxKey, vs: &Prepared, ps: Option<&Prepared>) -> Result<Pipe, String> {

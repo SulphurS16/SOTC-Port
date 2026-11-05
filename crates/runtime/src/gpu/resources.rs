@@ -52,6 +52,7 @@ impl Ring {
     pub fn new(c: &Ctx, size: u64) -> Result<Ring, String> {
         let usage = vk::BufferUsageFlags::STORAGE_BUFFER
             | vk::BufferUsageFlags::INDEX_BUFFER
+            | vk::BufferUsageFlags::INDIRECT_BUFFER
             | vk::BufferUsageFlags::TRANSFER_SRC
             | vk::BufferUsageFlags::TRANSFER_DST
             | vk::BufferUsageFlags::UNIFORM_BUFFER;
@@ -88,6 +89,16 @@ impl Ring {
         let (buffer, memory) = c.device_buffer(size, usage)?;
         let align = c.limits.min_storage_buffer_offset_alignment.max(16);
         Ok(Ring { buffer, memory, ptr: std::ptr::null_mut(), size, used: 0, align, seg_lo: 0, seg_hi: size, peak: 0 })
+    }
+    /// Allocates `n` bytes at the current segment's end, out of the way of what
+    /// `alloc` hands out one after the other; returns the offset or None.
+    pub fn alloc_top(&mut self, n: u64) -> Option<u64> {
+        let off = self.seg_hi.checked_sub(n)? / self.align * self.align;
+        if off < self.used {
+            return None;
+        }
+        self.seg_hi = off;
+        Some(off)
     }
     /// Allocates `n` bytes in the current segment; returns the offset or None
     /// if the segment is full.

@@ -607,6 +607,16 @@ fn watchdog() {
                 v[0], v[11], v[12], pc(v[8]), pc(v[1]), pc(v[2]), pc(v[3]), pc(v[4]), pc(v[5]), pc(v[6]), pc(v[7]), pc(v[9]), pc(v[10])
             );
         }
+        if tick % 50 == 0 && crate::tune::get(crate::tune::REPEAT_STAT) != 0 {
+            let v: Vec<u64> = prepahead::FP_STATS.iter().map(|c| c.swap(0, Ordering::Relaxed)).collect();
+            let pc = |n: u64| n as f64 * 100.0 / v[0].max(1) as f64;
+            crate::info!(
+                "draw fingerprints (5 s): {} draws, seen 1-3 frames ago {:.1}%; in chunks seen, by mean chunk length 4: {:.1}% of {} chunks, 8: {:.1}% of {}, 16: {:.1}% of {}, 32: {:.1}% of {}",
+                v[0], pc(v[1]), pc(v[2]), v[6], pc(v[3]), v[7], pc(v[4]), v[8], pc(v[5]), v[9]
+            );
+            let tr: Vec<u64> = render::RESOLVED_TARGET_READS.iter().map(|c| c.swap(0, Ordering::Relaxed)).collect();
+            crate::info!("commands sampling GPU-written images (5 s): draws {}, dispatches {}", tr[0], tr[1]);
+        }
         if tick % 50 == 0 && crate::tune::get(crate::tune::REPEAT_STAT) >= 3 {
             for (name, s) in ["vertex", "pixel", "compute"].iter().zip(render::RESOLVED_SLOTS.iter()) {
                 let v: Vec<u64> = s.iter().map(|c| c.swap(0, Ordering::Relaxed)).collect();
@@ -2271,6 +2281,12 @@ fn perf_log(prev: &mut Option<PerfSnap>) {
             );
         }
         crate::info!(
+                "multi-draws/s: {} draws joined the draw before, in {} multi-draws; refused by reason {:?}",
+                render::MULTI_STATS[0].swap(0, Ordering::Relaxed),
+                render::MULTI_STATS[1].swap(0, Ordering::Relaxed),
+                render::MULTI_WHY.iter().map(|c| c.swap(0, Ordering::Relaxed)).collect::<Vec<_>>()
+            );
+            crate::info!(
             "perf/s: flips {} draws {} dispatches {} passes {} barriers {} batches {} cpu epochs {} write-watch queries {} ({} pages, {} ms; {} checks answered by this epoch's) uploads {} hashed {} MB | gpu busy {}ms (executing {}ms), cp sync waits {}ms, GPU thread CPU {}ms, process CPU {}ms, core clock {:.0} MHz | flushes [{}] | {}{}",
             now.frames - p.frames,
             now.draws - p.draws,

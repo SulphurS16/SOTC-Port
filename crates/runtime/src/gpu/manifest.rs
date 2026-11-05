@@ -414,6 +414,7 @@ mod tests {
             reg_cache: true,
             gpu_data_loads: false,
         uniform_lanes: true,
+        sgpr_stride: 0,
         uv_remap: None,
         };
         let rec = StageRec { code_hash: 7, key_hash: 9, addr: 0x1130_0000, user_sgprs: 4, main: vec![0xBF81_0000], fetch: Vec::new(), spec: spec.clone() };

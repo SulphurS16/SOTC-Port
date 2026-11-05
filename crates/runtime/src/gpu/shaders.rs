@@ -1020,6 +1020,8 @@ pub struct Prepared {
     /// The title's temporal AA (its program's marker `s_mov_b32 m0,
     /// 0xa402ddac`): replaced by an upscaler when one is chosen (`upscale`).
     pub taa: bool,
+    /// `Spec::sgpr_stride`.
+    pub sgpr_stride: u32,
 }
 
 /// Engine utility kernels the renderer can perform as image operations when
@@ -1700,6 +1702,13 @@ pub fn prepare_tess(sr: &StageRegs, mut tess: TessSpec) -> Result<Prepared, Stri
         reg_cache: crate::tune::get(crate::tune::REG_CACHE) != 0,
         gpu_data_loads: gpu_loads,
         uniform_lanes: crate::tune::get(crate::tune::UNIFORM_LANES) != 0,
+        sgpr_stride: if sr.stage == Stage::Vertex && tess.role == TessRole::None && super::render::multi_draw_on() {
+            // (As the ring allocates them, one after the other.)
+            let unit = (super::vk::ctx().limits.min_storage_buffer_offset_alignment.max(16) / 4) as u32;
+            gcn::translate::sgpr_data_dwords(&plan).next_multiple_of(unit)
+        } else {
+            0
+        },
         page_marks: crate::tune::get(crate::tune::PAGE_MARKS).clamp(0, 3) as u8,
         uv_remap: None,
     };
@@ -1868,6 +1877,7 @@ pub fn prepare_tess(sr: &StageRegs, mut tess: TessSpec) -> Result<Prepared, Stri
             }
         }
     };
+    let spec_stride = spec.sgpr_stride;
     // Scalar-load data (resolved now, per draw).
     sgpr_data.reserve(translate::SGPR_DATA_USER as usize + plan.loads.iter().map(|l| l.dwords as usize).sum::<usize>() + resources.len());
     sgpr_data.extend_from_slice(&user);
@@ -1911,7 +1921,8 @@ pub fn prepare_tess(sr: &StageRegs, mut tess: TessSpec) -> Result<Prepared, Stri
         }
     }
     let taa = sr.stage == Stage::Compute && code.get(1).is_some_and(|i| i.w0 == 0xBEFC_03FF && i.lit == Some(0xA402_DDAC));
-    Ok(Prepared { stage: sr.stage, addr, translated, resources, sgpr_data, info, mem_reads, code_hash, scatter, sparse_writes: None, utility, tess: tess.role, ring_bytes, user_refs: analyzed.user_refs, taa })
+    let sgpr_stride = spec_stride;
+    Ok(Prepared { stage: sr.stage, addr, translated, resources, sgpr_data, info, mem_reads, code_hash, scatter, sparse_writes: None, utility, tess: tess.role, ring_bytes, user_refs: analyzed.user_refs, taa, sgpr_stride })
 }
 
 #[cfg(test)]

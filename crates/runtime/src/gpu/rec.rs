@@ -105,6 +105,8 @@ enum Op {
     Dispatch(vk::CommandBuffer, u32, u32, u32),
     Draw(vk::CommandBuffer, u32, u32, u32, u32),
     DrawIndexed(vk::CommandBuffer, u32, u32, u32, i32, u32),
+    /// Draws at an offset of a buffer (`Rec::tail_multi`): count, stride.
+    DrawIndexedIndirect(vk::CommandBuffer, vk::Buffer, u64, u32, u32),
     BindIndexBuffer(vk::CommandBuffer, vk::Buffer, u64, vk::IndexType),
     CopyBuffer(vk::CommandBuffer, vk::Buffer, vk::Buffer, SmallVec<[vk::BufferCopy; 2]>),
     FillBuffer(vk::CommandBuffer, vk::Buffer, u64, u64, u32),
@@ -121,6 +123,12 @@ enum Op {
     BindSparse(Vec<(vk::Buffer, Vec<vk::SparseMemoryBind>)>, vk::Semaphore, u64),
     Submit { cmds: SmallVec<[vk::CommandBuffer; 2]>, waits: SmallVec<[(vk::Semaphore, vk::PipelineStageFlags); 1]>, fence: vk::Fence, lazy: Option<u64>, seq: u64, copies: u64 },
     Fn(Thunk),
+}
+
+/// What `Rec::tail_draw` found.
+pub enum TailDraw {
+    One { indices: u32, instances: u32, first_index: u32, vertex_offset: i32, first_instance: u32 },
+    Many(u32),
 }
 
 /// Dynamic-state settings (one per setter).
@@ -491,6 +499,11 @@ unsafe fn perform(d: &ash::Device, op: Op, data: &[PushEntry], unsignaled: &mut 
             Op::DrawIndexed(cb, a, b, c, v, e) => {
                 if !skipping(vk::PipelineBindPoint::GRAPHICS) {
                     d.cmd_draw_indexed(cb, a, b, c, v, e)
+                }
+            }
+            Op::DrawIndexedIndirect(cb, buf, off, count, stride) => {
+                if !skipping(vk::PipelineBindPoint::GRAPHICS) {
+                    d.cmd_draw_indexed_indirect(cb, buf, off, count, stride)
                 }
             }
             Op::BindIndexBuffer(cb, buf, off, ty) => d.cmd_bind_index_buffer(cb, buf, off, ty),
@@ -878,6 +891,29 @@ impl Rec {
         }
         if !skipping(vk::PipelineBindPoint::GRAPHICS) {
             unsafe { ctx().device.cmd_draw_indexed(cb, indices, instances, first_index, vertex_offset, first_instance) }
+        }
+    }
+
+    /// The indexed draw the operations queued for `cb` end with, not yet
+    /// published: a further draw with its pipeline, bindings and state can
+    /// join it (`Renderer::try_multi`). Anything queued after it, or a
+    /// publication, ends that.
+    pub fn tail_draw(&self, cb: vk::CommandBuffer) -> Option<TailDraw> {
+        if !deferred() {
+            return None;
+        }
+        match local().ops.last() {
+            Some(&Op::DrawIndexed(c, indices, instances, first_index, vertex_offset, first_instance)) if c == cb => Some(TailDraw::One { indices, instances, first_index, vertex_offset, first_instance }),
+            Some(&Op::DrawIndexedIndirect(c, _, _, count, _)) if c == cb => Some(TailDraw::Many(count)),
+            _ => None,
+        }
+    }
+
+    /// That draw becomes `count` draws from the commands at `buf`+`off`
+    /// (20 bytes each).
+    pub fn tail_multi(&self, cb: vk::CommandBuffer, buf: vk::Buffer, off: u64, count: u32) {
+        if let Some(op) = local().ops.last_mut() {
+            *op = Op::DrawIndexedIndirect(cb, buf, off, count, 20);
         }
     }
 

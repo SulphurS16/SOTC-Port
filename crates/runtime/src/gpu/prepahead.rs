@@ -303,6 +303,7 @@ fn run() {
     let mut cp = CommandProcessor::new("gfx-prep");
     cp.dry = true;
     let mut raised = None;
+    let mut fp: Option<Box<FpState>> = None;
     loop {
         let job = {
             let mut q = JOBS.lock();
@@ -390,6 +391,7 @@ fn run() {
             }
         }
         let mut hooks = PrepHooks {
+            fp: if crate::tune::get(crate::tune::REPEAT_STAT) != 0 { Some(fp.take().unwrap_or_default()) } else { None },
             sub: job.sub,
             epoch,
             early: job.early,
@@ -406,6 +408,10 @@ fn run() {
         cp.run(&mut de, &mut ce, &mut hooks);
         if let Some(d) = hooks.out.take() {
             d.publish(&mut hooks.words, hooks.ops, true);
+        }
+        if let Some(mut s) = hooks.fp.take() {
+            s.cut();
+            fp = Some(s);
         }
         STATS[14].fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
         // (Diagnostics: CP writes into command memory of the submission.)
@@ -988,7 +994,126 @@ thread_local! {
 }
 
 /// The dry-run CP's hooks: preparation of every draw and dispatch.
+/// `tune repeat_stat` (SOTC_PERF): how much of the draws the dry run sees repeat
+/// by what they would record: a draw's fingerprint is its context registers,
+/// the stages' programs, its parameters and its resources (read-only buffers
+/// under 16 KiB by size alone: their bases move each frame); chunks are cut by
+/// the fingerprints (1 in 2^k draws for k = 2, 3, 4, 5), at each new set of
+/// render targets and at anything else than a draw. 0 draws, 1 fingerprints
+/// seen 1-2 frames ago, then per cut rate: draws in chunks seen 1-2 frames ago,
+/// chunks.
+pub static FP_STATS: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
+
+#[derive(Default)]
+struct FpState {
+    ctx_gen: u64,
+    ctx_hash: u64,
+    scope: u64,
+    res: u64,
+    /// Per cut rate: the open chunk's hash and draws.
+    open: [(u64, u64); 4],
+    seen: std::collections::HashMap<u64, (u64, u64)>,
+}
+
+impl FpState {
+    fn seen(&mut self, k: u64, frame: u64) -> bool {
+        if self.seen.len() > 1 << 22 {
+            self.seen.clear();
+        }
+        let e = self.seen.entry(k).or_insert((0, 0));
+        if e.0 != frame {
+            *e = (frame, e.0);
+        }
+        e.1 != 0 && frame - e.1 <= 3
+    }
+    fn close(&mut self, i: usize, frame: u64) {
+        let (h, n) = self.open[i];
+        if n != 0 {
+            FP_STATS[6 + i].fetch_add(1, Ordering::Relaxed);
+            if self.seen(h ^ (i as u64 + 1) << 56, frame) {
+                FP_STATS[2 + i].fetch_add(n, Ordering::Relaxed);
+            }
+        }
+        self.open[i] = (0, 0);
+    }
+    fn cut(&mut self) {
+        let frame = crate::gpu::FRAMES.load(Ordering::Relaxed) as u64;
+        for i in 0..4 {
+            self.close(i, frame);
+        }
+    }
+    fn note(&mut self, cp: &CommandProcessor, count: u32, index_addr: u64, res: Option<u64>) {
+        let r = &cp.regs;
+        let frame = crate::gpu::FRAMES.load(Ordering::Relaxed) as u64;
+        if self.ctx_gen != r.ctx_gen {
+            self.ctx_gen = r.ctx_gen;
+            let mut h = crate::gpu::render::FxHasher::default();
+            hash_regs(&mut h, &r.ctx);
+            self.ctx_hash = h.finish();
+            let mut s = crate::gpu::render::FxHasher::default();
+            for m in 0..8 {
+                s.write_u32(r.ctx(0xA318 + m * 0xF));
+                s.write_u32(r.ctx(0xA31C + m * 0xF));
+            }
+            for reg in [0xA010u32, 0xA011, 0xA012, 0xA013, 0xA014, 0xA015] {
+                s.write_u32(r.ctx(reg));
+            }
+            let scope = s.finish();
+            if scope != self.scope {
+                self.scope = scope;
+                self.cut();
+            }
+        }
+        if let Some(x) = res {
+            self.res = x;
+        }
+        let mut h = crate::gpu::render::FxHasher::default();
+        h.write_u64(self.ctx_hash);
+        h.write_u64(self.res);
+        h.write_u64(index_addr);
+        h.write_u32(count);
+        h.write_u32(cp.num_instances);
+        for reg in [0x2C08u32, 0x2C09, 0x2C0A, 0x2C0B, 0x2C48, 0x2C49, 0x2C4A, 0x2C4B] {
+            h.write_u32(r.sh(reg));
+        }
+        h.write_u32(r.uconfig[0x242]);
+        let f = h.finish();
+        FP_STATS[0].fetch_add(1, Ordering::Relaxed);
+        if self.seen(f, frame) {
+            FP_STATS[1].fetch_add(1, Ordering::Relaxed);
+        }
+        for i in 0..4 {
+            let o = &mut self.open[i];
+            o.0 = o.0.rotate_left(7) ^ f;
+            o.1 += 1;
+            if f >> (62 - i) == 0 || o.1 >= 64 {
+                self.close(i, frame);
+            }
+        }
+    }
+}
+
+fn fp_res(p: &Prepared, h: &mut crate::gpu::render::FxHasher) {
+    use std::hash::Hash;
+    p.addr.hash(h);
+    p.translated.key_hash.hash(h);
+    for (i, r) in p.resources.iter().enumerate() {
+        match r {
+            shaders::ResolvedRes::Buffer(v) => {
+                if v.size() < 16 << 10 && !p.info.written_buffers.contains(&i) {
+                    (v.size(), v.stride, v.dst_sel, v.nfmt, v.dfmt).hash(h);
+                } else {
+                    v.hash(h);
+                }
+            }
+            shaders::ResolvedRes::Image(t) => t.hash(h),
+            shaders::ResolvedRes::Sampler(s) => s.hash(h),
+        }
+    }
+}
+
 struct PrepHooks {
+    fp: Option<Box<FpState>>,
     sub: u64,
     epoch: u64,
     early: bool,
@@ -1048,10 +1173,17 @@ impl Hooks for PrepHooks {
         let regs = &cp.regs;
         // (Patches: their stages are prepared under the lock, see `VkHooks::draw`.)
         if regs.uconfig[0x242] == 9 {
+            if let Some(s) = &mut self.fp {
+                s.cut();
+            }
             return;
         }
         if behind(self.sub, cp.de_packets) {
             STATS[39].fetch_add(1, Ordering::Relaxed);
+            if let Some(s) = &mut self.fp {
+                s.cut();
+                FP_STATS[0].fetch_add(1, Ordering::Relaxed);
+            }
             return;
         }
         // (`tune follow_prep`: the graphics CP takes the previous draw's
@@ -1061,6 +1193,9 @@ impl Hooks for PrepHooks {
             STATS[43].fetch_add(1, Ordering::Relaxed);
             let refs = self.follow.as_ref().map(|s| s.refs());
             crate::gpu::render::follow_snap(&mut self.follow, cp, regs.uconfig[0x242], refs);
+            if let Some(s) = &mut self.fp {
+                s.note(cp, _count, _index_addr, None);
+            }
             return;
         }
         let masked = indirect_masked();
@@ -1079,6 +1214,16 @@ impl Hooks for PrepHooks {
             (Ok(v), Some(Ok(p))) => crate::gpu::render::ahead_draw(regs, v, Some(p)),
             _ => {}
         }
+        if let Some(s) = &mut self.fp {
+            let mut h = crate::gpu::render::FxHasher::default();
+            if let Ok(v) = &vs {
+                fp_res(v, &mut h);
+            }
+            if let Some(Ok(p)) = &ps {
+                fp_res(p, &mut h);
+            }
+            s.note(cp, _count, _index_addr, Some(h.finish()));
+        }
         let parts = if crate::gpu::render::perf_on() { draw_parts(regs, masked.unwrap_or((0, 0))) } else { [0; 4] };
         if follow {
             // (As the renderer keeps them: stages that write no buffers.)
@@ -1093,6 +1238,9 @@ impl Hooks for PrepHooks {
         push(Entry { sub: self.sub, epoch: self.epoch, key, parts, indirect: super::cp::indirect_draw(), locs, pos: cp.command_pos(), early: self.early, prep: Prep::Draw((vs, ps)), log });
     }
     fn dispatch(&mut self, cp: &CommandProcessor, _x: u32, _y: u32, _z: u32) {
+        if let Some(s) = &mut self.fp {
+            s.cut();
+        }
         if behind(self.sub, cp.de_packets) {
             STATS[39].fetch_add(1, Ordering::Relaxed);
             return;

@@ -65,6 +65,8 @@ pub struct Ctx {
     /// VK_KHR_shader_maximal_reconvergence enabled: programs may declare
     /// MaximallyReconvergesKHR (`gcn::translate::Spec::max_reconverge`).
     pub max_reconverge: bool,
+    /// Multi-draws: `multiDrawIndirect` and `shaderDrawParameters`.
+    pub multi_draw: bool,
     /// VkPhysicalDevicePushDescriptorPropertiesKHR::maxPushDescriptors.
     pub push_max: u32,
     pub device_name: String,
@@ -567,7 +569,16 @@ pub fn init() -> Result<(), String> {
             .vertex_pipeline_stores_and_atomics(true)
             .fragment_stores_and_atomics(true)
             // Non-constant texel offsets (GCN sample/gather offsets come from registers).
-            .shader_image_gather_extended(have.shader_image_gather_extended != 0);
+            .shader_image_gather_extended(have.shader_image_gather_extended != 0)
+            // (Multi-draws, `render::try_multi`; off without them.)
+            .multi_draw_indirect(have.multi_draw_indirect != 0);
+        let multi_draw = have.multi_draw_indirect != 0 && {
+            let mut s11 = vk::PhysicalDeviceVulkan11Features::default();
+            let mut f2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut s11);
+            instance.get_physical_device_features2(pdev, &mut f2);
+            s11.shader_draw_parameters != 0
+        };
+        let mut f11 = vk::PhysicalDeviceVulkan11Features::default().shader_draw_parameters(multi_draw);
         let mut f12 = vk::PhysicalDeviceVulkan12Features::default().timeline_semaphore(true).sampler_mirror_clamp_to_edge(mirror_clamp);
         // (Without robustness2's image robustness: Vulkan 1.3's, so
         // out-of-range image accesses stay defined.)
@@ -714,6 +725,7 @@ pub fn init() -> Result<(), String> {
             .queue_create_infos(&qci)
             .enabled_extension_names(&dexts)
             .enabled_features(&features)
+            .push_next(&mut f11)
             .push_next(&mut f12)
             .push_next(&mut f13);
         if has_robust2 {
@@ -781,6 +793,7 @@ pub fn init() -> Result<(), String> {
             barycentric,
             subgroup_size,
             max_reconverge,
+            multi_draw,
             push_max,
             entry,
             instance,
