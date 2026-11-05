@@ -165,6 +165,10 @@ fn parse_args() -> Config {
                 let rest: Vec<String> = args.by_ref().collect();
                 std::process::exit(selftest::run_all(&rest));
             }
+            "--lds-oob-test" => {
+                let rest: Vec<String> = args.by_ref().collect();
+                std::process::exit(selftest::lds_oob(&rest));
+            }
             "--import-selftest" => {
                 let rest: Vec<String> = args.by_ref().collect();
                 std::process::exit(importtest::run(&rest));

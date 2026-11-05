@@ -336,6 +336,66 @@ fn run(gpu: &Gpu, code: &[gcn::Inst], plan: &gcn::analysis::Plan, mode: u8, offs
     Ok((bitmap, target.words().to_vec()))
 }
 
+/// `sotc --lds-oob-test <hex index> [write]`: what the device does with a
+/// workgroup-memory index past the array (`kernels::lds_oob_cs`). May hang the
+/// GPU until the driver resets it: no game or other GPU work beside it.
+pub fn lds_oob(args: &[String]) -> i32 {
+    let Some(index) = args.first().and_then(|a| u32::from_str_radix(a.trim_start_matches("0x"), 16).ok()) else {
+        eprintln!("--lds-oob-test <hex index> [write]");
+        return 2;
+    };
+    let write = args.get(1).is_some_and(|a| a == "write");
+    if let Err(e) = crate::gpu::vk::init() {
+        eprintln!("Vulkan: {e}");
+        return 3;
+    }
+    let c = crate::gpu::vk::ctx();
+    let run = || -> Result<(), String> {
+        let out = HostBuf::new(64 * 4)?;
+        out.words().fill(0xDEAD_BEEF);
+        let spirv = gcn::translate::kernels::lds_oob_cs(write);
+        unsafe {
+            let lb = [vk::DescriptorSetLayoutBinding::default().binding(0).descriptor_type(vk::DescriptorType::STORAGE_BUFFER).descriptor_count(1).stage_flags(vk::ShaderStageFlags::COMPUTE)];
+            let set_layout = c.device.create_descriptor_set_layout(&vk::DescriptorSetLayoutCreateInfo::default().bindings(&lb), None).map_err(|e| e.to_string())?;
+            let layouts = [set_layout];
+            let pcr = [vk::PushConstantRange { stage_flags: vk::ShaderStageFlags::COMPUTE, offset: 0, size: 4 }];
+            let layout = c.device.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().set_layouts(&layouts).push_constant_ranges(&pcr), None).map_err(|e| e.to_string())?;
+            let module = c.device.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&spirv), None).map_err(|e| e.to_string())?;
+            let stage = vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::COMPUTE).module(module).name(c"main");
+            let pipe = c.device.create_compute_pipelines(vk::PipelineCache::null(), &[vk::ComputePipelineCreateInfo::default().stage(stage).layout(layout)], None).map_err(|(_, e)| e.to_string())?[0];
+            let sizes = [vk::DescriptorPoolSize { ty: vk::DescriptorType::STORAGE_BUFFER, descriptor_count: 1 }];
+            let dpool = c.device.create_descriptor_pool(&vk::DescriptorPoolCreateInfo::default().max_sets(1).pool_sizes(&sizes), None).map_err(|e| e.to_string())?;
+            let set = c.device.allocate_descriptor_sets(&vk::DescriptorSetAllocateInfo::default().descriptor_pool(dpool).set_layouts(&layouts)).map_err(|e| e.to_string())?[0];
+            let info = [vk::DescriptorBufferInfo { buffer: out.buf, offset: 0, range: out.size }];
+            let w = [vk::WriteDescriptorSet::default().dst_set(set).dst_binding(0).descriptor_type(vk::DescriptorType::STORAGE_BUFFER).buffer_info(&info)];
+            c.device.update_descriptor_sets(&w, &[]);
+            let pool = c.device.create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(c.queue_family), None).map_err(|e| e.to_string())?;
+            let cmd = c.device.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(pool).command_buffer_count(1)).map_err(|e| e.to_string())?[0];
+            let fence = c.device.create_fence(&vk::FenceCreateInfo::default(), None).map_err(|e| e.to_string())?;
+            c.device.begin_command_buffer(cmd, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)).map_err(|e| e.to_string())?;
+            c.device.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, pipe);
+            c.device.cmd_bind_descriptor_sets(cmd, vk::PipelineBindPoint::COMPUTE, layout, 0, &[set], &[]);
+            c.device.cmd_push_constants(cmd, layout, vk::ShaderStageFlags::COMPUTE, 0, &index.to_le_bytes());
+            c.device.cmd_dispatch(cmd, 1, 1, 1);
+            let mb = vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::SHADER_WRITE).dst_access_mask(vk::AccessFlags::HOST_READ);
+            c.device.cmd_pipeline_barrier(cmd, vk::PipelineStageFlags::COMPUTE_SHADER, vk::PipelineStageFlags::HOST, vk::DependencyFlags::empty(), &[mb], &[], &[]);
+            c.device.end_command_buffer(cmd).map_err(|e| e.to_string())?;
+            let t0 = std::time::Instant::now();
+            c.submit(cmd, &[], &[], fence)?;
+            let r = c.device.wait_for_fences(&[fence], true, 12_000_000_000);
+            println!("index {index:#x}{}: {r:?} after {} ms; out[0..4] {:x?}", if write { " (write)" } else { "" }, t0.elapsed().as_millis(), &out.words()[0..4]);
+            r.map_err(|e| e.to_string())
+        }
+    };
+    match run() {
+        Ok(()) => 0,
+        Err(e) => {
+            println!("failed: {e}");
+            1
+        }
+    }
+}
+
 pub fn run_all(_args: &[String]) -> i32 {
     if let Err(e) = crate::gpu::vk::init() {
         eprintln!("Vulkan: {e}");

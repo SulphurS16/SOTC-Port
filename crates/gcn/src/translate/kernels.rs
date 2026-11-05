@@ -7,6 +7,71 @@ use rspirv::spirv::{self, BuiltIn, Decoration, ExecutionMode, ExecutionModel, St
 /// Marks a tiled element with no linear counterpart (surface padding).
 pub const NO_ELEMENT: u32 = 0xFFFF_FFFF;
 
+/// `sotc --lds-oob-test`: 64 invocations with 1,024 dwords of workgroup memory:
+/// each fills its own slot, then reads (`write`: stores) the slot at its own
+/// index plus push constant 0, unchecked, and stores what it got in the
+/// buffer at binding 0. What the device does with an index past the array.
+pub fn lds_oob_cs(write: bool) -> Vec<u32> {
+    let mut b = Builder::new();
+    b.set_version(1, 3);
+    b.capability(spirv::Capability::Shader);
+    b.extension("SPV_KHR_storage_buffer_storage_class");
+    b.memory_model(spirv::AddressingModel::Logical, spirv::MemoryModel::GLSL450);
+    let void = b.type_void();
+    let u32t = b.type_int(32, 0);
+    let rta = b.type_runtime_array(u32t);
+    b.decorate(rta, Decoration::ArrayStride, [Operand::LiteralBit32(4)]);
+    let st = b.type_struct([rta]);
+    b.decorate(st, Decoration::Block, []);
+    b.member_decorate(st, 0, Decoration::Offset, [Operand::LiteralBit32(0)]);
+    let p_st = b.type_pointer(None, StorageClass::StorageBuffer, st);
+    let p_sb_u = b.type_pointer(None, StorageClass::StorageBuffer, u32t);
+    let out = global(&mut b, p_st, StorageClass::StorageBuffer);
+    b.decorate(out, Decoration::DescriptorSet, [Operand::LiteralBit32(0)]);
+    b.decorate(out, Decoration::Binding, [Operand::LiteralBit32(0)]);
+    let pcs = b.type_struct([u32t]);
+    b.decorate(pcs, Decoration::Block, []);
+    b.member_decorate(pcs, 0, Decoration::Offset, [Operand::LiteralBit32(0)]);
+    let p_pcs = b.type_pointer(None, StorageClass::PushConstant, pcs);
+    let p_pc_u = b.type_pointer(None, StorageClass::PushConstant, u32t);
+    let pc = global(&mut b, p_pcs, StorageClass::PushConstant);
+    let p_in_u = b.type_pointer(None, StorageClass::Input, u32t);
+    let lidx = global(&mut b, p_in_u, StorageClass::Input);
+    b.decorate(lidx, Decoration::BuiltIn, [Operand::BuiltIn(BuiltIn::LocalInvocationIndex)]);
+    let n = b.constant_bit32(u32t, 1024);
+    let arr = b.type_array(u32t, n);
+    let p_arr = b.type_pointer(None, StorageClass::Workgroup, arr);
+    let p_wg_u = b.type_pointer(None, StorageClass::Workgroup, u32t);
+    let lds = global(&mut b, p_arr, StorageClass::Workgroup);
+    let fn_ty = b.type_function(void, []);
+    let func = b.begin_function(void, None, spirv::FunctionControl::NONE, fn_ty).unwrap();
+    b.begin_block(None).unwrap();
+    let c0 = b.constant_bit32(u32t, 0);
+    let wg = b.constant_bit32(u32t, spirv::Scope::Workgroup as u32);
+    let sem = b.constant_bit32(u32t, (spirv::MemorySemantics::ACQUIRE_RELEASE | spirv::MemorySemantics::WORKGROUP_MEMORY).bits());
+    let i = b.load(u32t, None, lidx, None, []).unwrap();
+    let ppc = b.access_chain(p_pc_u, None, pc, [c0]).unwrap();
+    let idx = b.load(u32t, None, ppc, None, []).unwrap();
+    let own = b.access_chain(p_wg_u, None, lds, [i]).unwrap();
+    b.store(own, i, None, []).unwrap();
+    b.control_barrier(wg, wg, sem).unwrap();
+    let at = b.i_add(u32t, None, idx, i).unwrap();
+    let p = b.access_chain(p_wg_u, None, lds, [at]).unwrap();
+    let v = if write {
+        b.store(p, i, None, []).unwrap();
+        i
+    } else {
+        b.load(u32t, None, p, None, []).unwrap()
+    };
+    let po = b.access_chain(p_sb_u, None, out, [c0, i]).unwrap();
+    b.store(po, v, None, []).unwrap();
+    b.ret().unwrap();
+    b.end_function().unwrap();
+    b.entry_point(ExecutionModel::GLCompute, func, "main", [lidx]);
+    b.execution_mode(func, ExecutionMode::LocalSize, [64, 1, 1]);
+    b.module().assemble()
+}
+
 /// Element copy between a tiled surface (in guest memory, accessed in its
 /// own memory order so host-memory traffic stays contiguous) and a linear
 /// element array (device memory), for (de)tiling on the GPU.
