@@ -610,7 +610,7 @@ pub(crate) fn emit(tr: &mut T, code: &[Inst], ranges: &[std::ops::Range<usize>],
                 let (hdr, start, cont, merge) = (tr.b.id(), tr.b.id(), tr.b.id(), tr.b.id());
                 tr.b.branch(hdr).map_err(ef)?;
                 e(tr.b.begin_block(Some(hdr)))?;
-                // (Wave mode: the iteration cap, `LOOP_CAP`, leaves the loop.)
+                // (The iteration cap, `LOOP_CAP`, leaves the loop.)
                 let capped = super::loop_cap_reached(tr)?;
                 tr.b.loop_merge(merge, cont, spirv::LoopControl::NONE, []).map_err(ef)?;
                 match capped {

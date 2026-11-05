@@ -44,15 +44,18 @@ pub struct Job {
     pub start: Box<CpSnap>,
     /// The chunk's first image write tick (`render::write_tick`).
     pub tick: u64,
+    /// The run's last chunk: the graphics CP goes on from its end state.
+    pub last: bool,
 }
 
 /// A chunk as its worker left it: where it stopped (None: it ran to its
 /// end; the packet to record from and, in a multi-draw packet, the first
 /// draw not emitted), the command processor's state there, commands
-/// recorded.
+/// recorded. (The state only when the graphics CP goes on from it, or
+/// `tune par_check` compares it.)
 pub struct Done {
     pub stopped: Option<(u64, u32)>,
-    pub state: Box<CpSnap>,
+    pub state: Option<Box<CpSnap>>,
     pub commands: u64,
     /// Draw-engine packets executed before where the graphics CP goes on
     /// (`prepahead::progress`).
@@ -145,25 +148,37 @@ pub fn auto_workers() -> i64 {
     *AUTO.get_or_init(|| if std::thread::available_parallelism().map_or(1, |p| p.get()) >= 12 { 2 } else { 0 })
 }
 
-/// Gives worker `k` chunk `job` (its thread and renderer instance made on
-/// first use). False when the worker cannot be made.
-pub fn start(k: usize, job: Job) -> bool {
+/// How many of the first `n` workers there are (their threads and renderer
+/// instances made on first use).
+pub fn ready(n: usize) -> usize {
     let mut g = SLOTS.lock();
-    if g.len() <= k {
-        g.resize_with(k + 1, Slot::default);
+    if g.len() < n {
+        g.resize_with(n, Slot::default);
     }
-    if !g[k].started {
+    for k in 0..n {
+        if g[k].started {
+            continue;
+        }
         if let Err(e) = super::render::make_worker_instance(2 + k) {
             crate::warn!("par: no renderer for worker {k}: {e}");
-            return false;
+            return k;
         }
         let name = format!("GPU-par{k}");
         if let Err(e) = crate::thread::spawn_host(&name.clone(), 8 << 20, Box::new(move || worker(k, &name))) {
             crate::warn!("par: no thread for worker {k}: {e}");
-            return false;
+            return k;
         }
         g[k].started = true;
     }
+    n
+}
+
+/// Gives worker `k` chunk `job`. False when the worker cannot be made.
+pub fn start(k: usize, job: Job) -> bool {
+    if ready(k + 1) <= k {
+        return false;
+    }
+    let mut g = SLOTS.lock();
     let s = &mut g[k];
     s.job = Some(job);
     s.done = None;
@@ -287,7 +302,7 @@ fn worker(k: usize, name: &str) {
             Some(_) => de_before - de0,
             None => cp.de_packets - de0,
         };
-        let state = Box::new(cp.snapshot());
+        let state = (job.last || stopped.is_some() || crate::tune::get(crate::tune::PAR_CHECK) != 0).then(|| Box::new(cp.snapshot()));
         {
             let mut g = SLOTS.lock();
             g[k].done = Some(Done { stopped, state, commands: n, de_packets });

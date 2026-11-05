@@ -570,8 +570,12 @@ pub fn dedicate_core(core: i64, soft: bool, cs_core: i64, ccd: i64) -> String {
                 v => v.max(0) as usize,
             };
             let spare = free.len().saturating_sub(2);
+            // (`tune par_soft`: a worker on one logical processor of its core,
+            // the sibling left to the rest: Windows fills idle cores first,
+            // so it is used when the title's threads need it.)
+            let soft = crate::tune::get(crate::tune::PAR_SOFT) != 0;
             for &x in free.iter().take(want_par.min(spare)) {
-                par_sets.push(sets.iter().filter(|s| s.2 == x).map(|s| s.0).collect());
+                par_sets.push(sets.iter().filter(|s| s.2 == x).map(|s| s.0).take(if soft { 1 } else { usize::MAX }).collect());
             }
             free.drain(..want_par.min(spare));
             if want_poll != 0 && free.len() > 2 {

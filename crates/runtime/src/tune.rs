@@ -1869,8 +1869,14 @@ pub const PAR_BYTES: usize = 281;
 /// cores or more; `thread::dedicate_core`). -2.7% in the Shrine, -2.6% at
 /// Gaius (run 20261105-043318).
 pub const POLL_CORE: usize = 282;
+/// Each worker chunk's planned start state compared with the exact end state
+/// of the chunk before it (`SOTC_PAR_CHECK`, 0; `CommandProcessor::par_collect`).
+pub const PAR_CHECK: usize = 283;
+/// With `par_cores`: a recording worker on one logical processor of its core,
+/// the other left to the other threads (`SOTC_PAR_SOFT`, 0).
+pub const PAR_SOFT: usize = 284;
 
-const TABLE: [(&str, &str, i64); 283] = [
+const TABLE: [(&str, &str, i64); 285] = [
     ("inbatch", "SOTC_INBATCH_WAITS", 1),
     ("batch_max", "SOTC_BATCH_MAX", 128),
     ("batch_idle", "SOTC_BATCH_IDLE", 64),
@@ -2154,6 +2160,8 @@ const TABLE: [(&str, &str, i64); 283] = [
     ("par_cores", "SOTC_PAR_CORES", -1),
     ("par_bytes", "SOTC_PAR_BYTES", 64),
     ("poll_core", "SOTC_POLL_CORE", -1),
+    ("par_check", "SOTC_PAR_CHECK", 0),
+    ("par_soft", "SOTC_PAR_SOFT", 0),
 ];
 const UNSET: i64 = i64::MIN;
 static VALUES: [AtomicI64; TABLE.len()] = [const { AtomicI64::new(UNSET) }; TABLE.len()];

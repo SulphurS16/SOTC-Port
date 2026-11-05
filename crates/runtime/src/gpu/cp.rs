@@ -24,6 +24,14 @@ impl Regs {
     pub fn new() -> Regs {
         Regs { ctx: vec![0; 0x400], sh: vec![0; 0x400], uconfig: vec![0; 0x400], config: vec![0; 0xC00], ctx_gen: 0 }
     }
+    /// `o`'s registers, without allocating.
+    pub fn copy_from(&mut self, o: &Regs) {
+        self.ctx.copy_from_slice(&o.ctx);
+        self.sh.copy_from_slice(&o.sh);
+        self.uconfig.copy_from_slice(&o.uconfig);
+        self.config.copy_from_slice(&o.config);
+        self.ctx_gen = o.ctx_gen;
+    }
     pub fn ctx(&self, reg: u32) -> u32 {
         self.ctx[(reg - pm4::CONTEXT_REG_BASE) as usize]
     }
@@ -526,6 +534,12 @@ pub struct CommandProcessor {
     pending: Vec<EopAction>,
     pub regs: Regs,
     pub ce_ram: Vec<u32>,
+    /// The constant RAM as a snapshot holds it, while it is unchanged since:
+    /// 48 KiB not copied for each of a parallel run's states.
+    ce_snap: Option<std::sync::Arc<Vec<u32>>>,
+    /// The command processor stepping parallel runs' register state
+    /// (`par_plan`), kept for the next run.
+    plan_scan: Option<Box<CommandProcessor>>,
     pub ce_count: u64,
     pub de_count: u64,
     /// Let the next draw/constant engine counter wait pass (it cannot be
@@ -935,6 +949,10 @@ impl CommandProcessor {
         if at_end || n < crate::tune::get(crate::tune::PAR_MIN).max(2) as usize || k == 0 {
             return;
         }
+        let k = super::par::ready(k);
+        if k == 0 {
+            return;
+        }
         let idx = PAR_RUN_INDEX.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         if idx < 64 && PAR_RUN_LOGGED.fetch_or(1 << idx, std::sync::atomic::Ordering::Relaxed) & (1 << idx) == 0 {
             crate::info!("par: run {idx} at {from:#x}: {n} commands, markers {:?}", self.markers);
@@ -979,8 +997,10 @@ impl CommandProcessor {
             return;
         }
         // (The chunks' start states: the run's register writes stepped.)
-        let mut scan = CommandProcessor::new("gfx-plan");
-        scan.restore(&self.snapshot());
+        let mut scan = self.plan_scan.take().unwrap_or_else(|| Box::new(CommandProcessor::new("gfx-plan")));
+        let here = self.snapshot();
+        scan.restore(&here);
+        drop(here);
         let mut plan_hooks = PlanHooks;
         let mut st = Stream::new(from, ((bounds[k] - from) / 4) as u32);
         let mut starts = Vec::with_capacity(k);
@@ -991,10 +1011,12 @@ impl CommandProcessor {
                 }
             }
             if st.position() != b {
+                self.plan_scan = Some(scan);
                 return;
             }
             starts.push(Box::new(scan.snapshot()));
         }
+        self.plan_scan = Some(scan);
         // (This CP's recorded work to the GPU first: in flight, every
         // renderer's checks see its writes -- an open batch's only its own
         // renderer's, so a worker's indirect draw read arguments the GPU had
@@ -1002,13 +1024,13 @@ impl CommandProcessor {
         self.commit(hooks);
         super::render::submit_open(0);
         super::render::set_par_running(true);
-        let kept: Vec<Box<CpSnap>> = starts.iter().cloned().collect();
+        let kept: Vec<Box<CpSnap>> = if crate::tune::get(crate::tune::PAR_CHECK) != 0 { starts.iter().cloned().collect() } else { Vec::new() };
         let tick_base = super::render::write_tick_base();
         let serial = crate::tune::get(crate::tune::PAR_SERIAL) != 0;
         let mut pending = Vec::new();
         for (j, start) in starts.into_iter().enumerate() {
             let tick = tick_base + (j as u64 + 1) * super::render::CHUNK_TICKS;
-            let job = super::par::Job { from: bounds[j + 1], to: bounds[j + 2], start, tick };
+            let job = super::par::Job { from: bounds[j + 1], to: bounds[j + 2], start, tick, last: j + 3 == bounds.len() };
             if serial {
                 pending.push(Some(job));
                 continue;
@@ -1051,8 +1073,8 @@ impl CommandProcessor {
             super::render::submit_open(0);
             // (This CP's state here is the exact one at chunk i's start: it
             // recorded what came before, or took over the end state of the
-            // chunk before.)
-            {
+            // chunk before. `tune par_check`.)
+            if crate::tune::get(crate::tune::PAR_CHECK) != 0 {
                 let exact = self.snapshot();
                 let planned = &self.par.as_ref().unwrap().starts[i - 1];
                 let d = snap_diff(&exact, planned);
@@ -1092,7 +1114,11 @@ impl CommandProcessor {
             // and older than chunk i+1's.)
             let tb = self.par.as_ref().unwrap().tick_base;
             super::render::raise_write_tick(tb + i as u64 * super::render::CHUNK_TICKS + super::render::CHUNK_TICKS / 2);
-            self.restore(&done.state);
+            // (Chunks that ran to their end, but for the run's last: the next
+            // chunk's state replaces theirs.)
+            if let Some(state) = &done.state {
+                self.restore(state);
+            }
             // (The chunk's packets counted: the dry run's count meets this
             // CP's again, `prepahead::progress`.)
             if crate::tune::get(crate::tune::PREP_PAR_PROGRESS) != 0 {
@@ -1123,7 +1149,7 @@ impl CommandProcessor {
 #[derive(Clone)]
 pub struct CpSnap {
     regs: Regs,
-    ce_ram: Vec<u32>,
+    ce_ram: std::sync::Arc<Vec<u32>>,
     counts: (u64, u64, bool, bool),
     index: (u64, u32, u32, u32),
     num_instances: u32,
@@ -1426,6 +1452,8 @@ impl CommandProcessor {
             pending: Vec::new(),
             regs: Regs::new(),
             ce_ram: vec![0; CE_RAM_DWORDS],
+            ce_snap: None,
+            plan_scan: None,
             ce_count: 0,
             de_count: 0,
             skip_de_wait: false,
@@ -1462,10 +1490,10 @@ impl CommandProcessor {
     /// The state a replayed frame starts from (`replay`): registers, constant
     /// RAM, engine counters, draw state and the marker stack. Taken with no
     /// end-of-pipe action queued (the queues idle).
-    pub fn snapshot(&self) -> CpSnap {
+    pub fn snapshot(&mut self) -> CpSnap {
         CpSnap {
             regs: self.regs.clone(),
-            ce_ram: self.ce_ram.clone(),
+            ce_ram: self.shared_ce_ram(),
             counts: (self.ce_count, self.de_count, self.skip_de_wait, self.skip_ce_wait),
             index: (self.index_base, self.index_type, self.index_size, self.draw_index_valid),
             num_instances: self.num_instances,
@@ -1475,16 +1503,27 @@ impl CommandProcessor {
     }
 
     pub fn restore(&mut self, s: &CpSnap) {
-        self.regs = s.regs.clone();
+        self.regs.copy_from(&s.regs);
         // (Every derived state keyed by the context generation renewed.)
         self.regs.ctx_gen = self.regs.ctx_gen.wrapping_add(1 << 40);
-        self.ce_ram.copy_from_slice(&s.ce_ram);
+        if !self.ce_snap.as_ref().is_some_and(|a| std::sync::Arc::ptr_eq(a, &s.ce_ram)) {
+            self.ce_ram.copy_from_slice(&s.ce_ram);
+            self.ce_snap = Some(s.ce_ram.clone());
+        }
         (self.ce_count, self.de_count, self.skip_de_wait, self.skip_ce_wait) = s.counts;
         (self.index_base, self.index_type, self.index_size, self.draw_index_valid) = s.index;
         self.num_instances = s.num_instances;
         self.indirect_base = s.indirect_base;
         self.markers = s.markers.clone();
         self.impure = self.impure.wrapping_add(1);
+    }
+
+    /// The constant RAM for a snapshot.
+    fn shared_ce_ram(&mut self) -> std::sync::Arc<Vec<u32>> {
+        if self.ce_snap.is_none() {
+            self.ce_snap = Some(std::sync::Arc::new(self.ce_ram.clone()));
+        }
+        self.ce_snap.clone().unwrap()
     }
 
     /// Runs a draw stream and an optional constant stream to completion,
@@ -1949,6 +1988,7 @@ impl CommandProcessor {
                 let off = (body[0] & 0xFFFF) as usize / 4;
                 self.ce_log("WRITE_CONST_RAM", off * 4, &body[1..]);
                 for (i, &v) in body[1..].iter().enumerate() {
+                    self.ce_snap = None;
                     if let Some(d) = self.ce_ram.get_mut(off + i) {
                         *d = v;
                     }
@@ -1978,6 +2018,7 @@ impl CommandProcessor {
                     self.ce_log(&format!("LOAD_CONST_RAM {n} dwords from {addr:#x} to"), off * 4, &head);
                 }
                 if guest_ok(addr, n as u64 * 4) && off + n <= CE_RAM_DWORDS {
+                    self.ce_snap = None;
                     unsafe { std::ptr::copy_nonoverlapping(addr as *const u32, self.ce_ram[off..].as_mut_ptr(), n) };
                 }
             }
@@ -2277,6 +2318,7 @@ impl CommandProcessor {
                 let n = (body[2] & 0x7FFF) as usize;
                 let off = (body[3] & 0xFFFF) as usize / 4;
                 if guest_ok(addr, n as u64 * 4) && off + n <= CE_RAM_DWORDS {
+                    self.ce_snap = None;
                     super::shaders::dry_read(addr, &mut self.ce_ram[off..off + n]);
                 }
                 true
