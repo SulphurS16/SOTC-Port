@@ -1186,6 +1186,10 @@ struct VBind {
     hi: u64,
     part_gen: u64,
     checked: u64,
+    /// The submission clock its blocks' CPU writes were applied up to
+    /// (`VWindow::clock`): it stays current past later CPU epochs, while
+    /// the clock commands need has not passed this (`tune vbind_clock`).
+    clock: u64,
     buf: vk::Buffer,
     off: u64,
     wgen_seen: u64,
@@ -1274,6 +1278,17 @@ impl WinGens {
         self.wgen.load(std::sync::atomic::Ordering::Acquire)
     }
 
+    /// A binding of the window served now. (Stored when the frame changed:
+    /// the word shares its cache line with the generations each recorder
+    /// reads per binding.)
+    fn note_used(&self) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let f = super::FRAMES.load(Relaxed);
+        if self.last_used.load(Relaxed) != f {
+            self.last_used.store(f, Relaxed);
+        }
+    }
+
     /// The newest generation of the parts of window [lo, hi) that [base,
     /// base+size) touches (`tune vbind_parts` 0: the window's).
     fn part_gen(&self, lo: u64, hi: u64, base: u64, size: u64) -> u64 {
@@ -1321,7 +1336,7 @@ impl VWindow {
     }
 
     fn used_now(&self) {
-        self.gens.last_used.store(super::FRAMES.load(std::sync::atomic::Ordering::Relaxed), std::sync::atomic::Ordering::Relaxed);
+        self.gens.note_used();
     }
 
     fn last_used(&self) -> u64 {
@@ -1342,6 +1357,11 @@ struct VWindow {
     /// stamp it established.
     checked: Vec<u64>,
     stamp: Vec<u64>,
+    /// Per block, the submission clock its CPU writes were applied to
+    /// `valid` up to: the oldest clock its write-watch queries were stamped
+    /// with when `vcache_check` last looked. (A query since, by another
+    /// range's validation, may have found pages not applied yet.)
+    clock: Vec<u64>,
     /// Its generations and age (`WinGens`: shared with the renderers'
     /// binding caches).
     gens: std::sync::Arc<WinGens>,
@@ -3517,6 +3537,9 @@ pub(super) struct BatchCtx {
     /// draws leave them alone, though a depth target read-only so far keeps
     /// `attach_marked` false.
     colors_marked: bool,
+    /// The scope's depth target is marked as written by a draw that wrote
+    /// only stencil (`tune attach_once` 3).
+    stencil_marked: bool,
     barrier_needed: bool,
     /// `BARRIERS` count when GPU work other than dispatches' tracked buffer
     /// accesses was last left unordered (`unordered!`; u64::MAX: never).
@@ -4491,6 +4514,14 @@ impl std::ops::DerefMut for RGuard {
 /// The memory model, shared by the renderers (`Renderer::mem_g`).
 static MEM_CELL: std::sync::OnceLock<parking_lot::Mutex<MemModel>> = std::sync::OnceLock::new();
 
+/// The number of each renderer's open batch: advances at its submission.
+static OPEN_BATCH: [std::sync::atomic::AtomicU64; MAX_INST] = [const { std::sync::atomic::AtomicU64::new(0) }; MAX_INST];
+/// Images uploaded again for an earlier chunk (`Image::born`).
+pub static LATER_BORN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Bindings of an earlier chunk served from guest memory over a later
+/// chunk's copy-ins (`vcache_bind_ex`).
+pub static LATER_COPYINS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// Sparse mirror-window binds not submitted yet, every renderer's. A block
 /// counts as resident from the moment one renderer asks for it, so another's
 /// batch may copy into it: the next batch submitted, whichever it is, takes
@@ -4960,6 +4991,7 @@ fn new_batch_ctx(c: &'static super::vk::Ctx, ring_bytes: u64, dring_bytes: u64, 
                 rendering: None,
                 attach_marked: false,
                 colors_marked: false,
+                stencil_marked: false,
                 barrier_needed: false,
                 unordered_gen: u64::MAX,
                 hz: smallvec::SmallVec::new(),
@@ -6114,7 +6146,7 @@ impl Renderer {
     }
 
     fn end_rendering(&mut self) {
-        (self.cx.attach_marked, self.cx.colors_marked) = (false, false);
+        (self.cx.attach_marked, self.cx.colors_marked, self.cx.stencil_marked) = (false, false, false);
         if self.cx.rendering.take().is_some() {
             unsafe { REC.cmd_end_rendering(self.cx.cmd) };
             unordered!(self);
@@ -6799,6 +6831,7 @@ impl Renderer {
             GPU_PENDING_ALL.store(seq, std::sync::atomic::Ordering::Release);
         }
         m.open_copyins[self.inst as usize] = Ranges::new();
+        OPEN_BATCH[self.inst as usize].fetch_add(1, std::sync::atomic::Ordering::Release);
         for (marks, _) in m.shared_retired.iter_mut() {
             if marks[self.inst as usize] == open {
                 marks[self.inst as usize] = seq;
@@ -7114,7 +7147,7 @@ impl Renderer {
         if let Some(t0) = self.tl_open.take() {
             let n = self.draws + self.dispatches - self.tl_cmds;
             let chunk = if self.inst >= 2 { "chunk " } else { "" };
-            super::timeline::end(super::timeline::track_of(self.inst), Some(t0), || format!("{chunk}batch #{seq}, {n} commands"));
+            super::timeline::end(super::timeline::track_of(self.inst), Some(t0), || format!("{chunk}batch #{seq}, {n} commands @ {}", super::timeline::markers()));
         }
         if let Err(e) = r {
             crate::error!("render submit: {e}");
@@ -8069,7 +8102,9 @@ impl Renderer {
             };
             !maybe
         } {
-            GUARD_REGION_PASSES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if perf_on() {
+                GUARD_REGION_PASSES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
             return false;
         }
         let mut need = if mem!(self).gpu_pending_all > done { mem!(self).gpu_pending_all } else { 0 };
@@ -8109,7 +8144,9 @@ impl Renderer {
                             overlapped |= 1 << part.min(31);
                         }
                         None => {
-                            GUARD_EXACT_SKIPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            if perf_on() {
+                                GUARD_EXACT_SKIPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            }
                         }
                     }
                 }
@@ -9056,7 +9093,7 @@ impl Renderer {
             let Some(img) = img!(self).images.get(&key).filter(|i| i.guest_stale && !i.guest_newer) else { continue };
             let tight = img.pitch <= key.width;
             let Some((_, _, _, total)) = Self::image_guest_layout(&key, img) else { continue };
-            (self.cx.attach_marked, self.cx.colors_marked) = (false, false);
+            (self.cx.attach_marked, self.cx.colors_marked, self.cx.stencil_marked) = (false, false, false);
             let gpu = (tight && self.readback_linear(key, total)) || self.write_back_image(key);
             self.readbacks[gpu as usize] += 1;
         }
@@ -9526,9 +9563,28 @@ impl Renderer {
                 img!(self).tex_paths.insert((*t, load_only), g);
             }
         }
+        let new_image = !img!(self).images.contains_key(&key);
         self.init_image_as(key, storage && !load_only)?;
         self.tex_path = 7;
         let batch = mem!(self).epoch;
+        // (Recording workers: an image a later chunk's open batch uploads
+        // first is undefined for this batch, which reaches the GPU before
+        // that one: uploaded again here.)
+        let me = self.inst as usize;
+        if new_image {
+            img!(self).images.get_mut(&key).unwrap().born = (self.inst, OPEN_BATCH[me].load(std::sync::atomic::Ordering::Acquire));
+        } else if PAR_RUNNING.load(std::sync::atomic::Ordering::Relaxed) {
+            let rank = |i: usize| if i == 0 { 0 } else { i - 1 };
+            let img = img!(self).images.get_mut(&key).unwrap();
+            let (i, id) = (img.born.0 as usize, img.born.1);
+            if !img.gpu_written && i != 1 && rank(i) > rank(me) && OPEN_BATCH[i].load(std::sync::atomic::Ordering::Acquire) == id {
+                img.upload_batch = u64::MAX;
+                img.validated = None;
+                img.cpu_checked = u64::MAX;
+                img.born = (self.inst, OPEN_BATCH[me].load(std::sync::atomic::Ordering::Acquire));
+                LATER_BORN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
         let mut needs_upload = {
             let img = &img!(self).images[&key];
             !img.gpu_written && img.upload_batch != batch
@@ -10057,12 +10113,13 @@ impl Renderer {
                 // (Without the memory model's lock: the entry is this
                 // renderer's, the window's generations atomics.)
                 let (required, used_id) = (self.cx.required_epoch, self.cx.mirror_used_id);
+                let need_clock = if crate::tune::get(crate::tune::VBIND_CLOCK) != 0 { self.cx.required_clock.max(1) } else { u64::MAX };
                 let hit = match self.vbind.get_mut(&(base, size)) {
-                    Some(e) if e.checked != u64::MAX && e.checked >= required && e.gens.live.load(std::sync::atomic::Ordering::Acquire) => {
+                    Some(e) if e.checked != u64::MAX && (e.checked >= required || e.clock >= need_clock) && e.gens.live.load(std::sync::atomic::Ordering::Acquire) => {
                         let wg = e.gens.wgen();
                         if wg == e.wgen_seen || e.gens.part_gen(e.lo, e.hi, base, size) == e.part_gen {
                             e.wgen_seen = wg;
-                            e.gens.last_used.store(super::FRAMES.load(std::sync::atomic::Ordering::Relaxed), std::sync::atomic::Ordering::Relaxed);
+                            e.gens.note_used();
                             let enter = e.used_id != used_id;
                             e.used_id = used_id;
                             Some((e.buf, e.off, enter))
@@ -10073,8 +10130,8 @@ impl Renderer {
                     _ => None,
                 };
                 if let Some((buf, off, enter)) = hit {
-                    VBIND_FAST_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     if perf_on() {
+                        VBIND_FAST_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         VBIND_STATS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     }
                     if enter {
@@ -10096,12 +10153,13 @@ impl Renderer {
                     if self.vcache_check(k, base, size, epoch, required).is_some() && same(&gens) {
                         let blocks = mem!(self).vcache.as_ref().and_then(|vc| vc.windows.get(&k)).filter(|w| std::sync::Arc::ptr_eq(&w.gens, &gens)).map(|w| {
                             let (b0, b1) = (((base - w.lo) >> 16) as usize, ((base + size - 1 - w.lo) >> 16) as usize);
-                            w.checked[b0..=b1].iter().copied().min().unwrap_or(u64::MAX)
+                            (w.checked[b0..=b1].iter().copied().min().unwrap_or(u64::MAX), w.clock[b0..=b1].iter().copied().min().unwrap_or(0))
                         });
-                        if let Some(c) = blocks {
+                        if let Some((c, clock)) = blocks {
                             checked = c;
                             if let Some(e) = self.vbind.get_mut(&(base, size)) {
                                 e.checked = checked;
+                                e.clock = clock;
                             }
                             if perf_on() {
                                 VBIND_STATS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -10110,9 +10168,9 @@ impl Renderer {
                     }
                 }
                 if same(&gens) && checked != u64::MAX && checked >= required {
-                    gens.last_used.store(super::FRAMES.load(std::sync::atomic::Ordering::Relaxed), std::sync::atomic::Ordering::Relaxed);
-                    VBIND_FAST_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    gens.note_used();
                     if perf_on() {
+                        VBIND_FAST_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         VBIND_STATS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     }
                     // (Entered this batch already: as on the fast path.)
@@ -10136,9 +10194,7 @@ impl Renderer {
             let me = self.inst as usize;
             let later = mem!(self).open_copyins.iter().enumerate().any(|(i, r)| i != 1 && rank(i) > rank(me) && !r.is_empty() && r.overlaps(base, base + size.max(1)));
             if later {
-                if perf_on() {
-                    GFX_MIRROR_DECLINED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                }
+                LATER_COPYINS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 return None;
             }
         }
@@ -10280,7 +10336,7 @@ impl Renderer {
             let blocks = ((hi - lo + 0xFFFF) >> 16) as usize;
             let cost = if sparse.is_some() { 0 } else { hi - lo };
             mem!(self).vgen += 1;
-            let w = VWindow { lo, hi, buf, mem, valid: vec![0; pages.div_ceil(64)], touched: vec![0; pages.div_ceil(64)], checked: vec![u64::MAX; blocks], stamp: vec![0; blocks], gens: WinGens::new(mem!(self).vgen, (((hi - lo) >> VGEN_SHIFT) + 1) as usize), csrc: vec![5; (((hi - lo) >> VGEN_SHIFT) + 1) as usize], sparse };
+            let w = VWindow { lo, hi, buf, mem, valid: vec![0; pages.div_ceil(64)], touched: vec![0; pages.div_ceil(64)], checked: vec![u64::MAX; blocks], stamp: vec![0; blocks], clock: vec![0; blocks], gens: WinGens::new(mem!(self).vgen, (((hi - lo) >> VGEN_SHIFT) + 1) as usize), csrc: vec![5; (((hi - lo) >> VGEN_SHIFT) + 1) as usize], sparse };
             let vc = mem!(self).vcache.get_or_insert_with(|| VCache { windows: FastMap::default(), order: Default::default(), bufs: FastSet::default(), bytes: 0, copied: 0, hits: 0 });
             vc.bytes += cost;
             vc.insert(w);
@@ -10495,9 +10551,11 @@ impl Renderer {
                 }
                 w.set_wgen(m.vgen);
             }
+            let clock = m.writes.query_floor(rlo, rhi - rlo);
             for x in i..j {
                 w.checked[x] = epoch;
                 w.stamp[x] = stamp;
+                w.clock[x] = clock;
             }
             i = j;
         }
@@ -10831,7 +10889,8 @@ impl Renderer {
             vc.windows.get(&k).map(|w| {
                 let (b0, b1) = (((base - w.lo) >> 16) as usize, ((base + size - 1 - w.lo) >> 16) as usize);
                 let checked = w.checked[b0..=b1].iter().copied().min().unwrap_or(u64::MAX);
-                VBind { k, gens: w.gens.clone(), lo: w.lo, hi: w.hi, part_gen: w.part_gen(base, size), checked, buf: vbuf, off: base - wlo, wgen_seen: w.gens.wgen(), used_id: 0 }
+                let clock = w.clock[b0..=b1].iter().copied().min().unwrap_or(0);
+                VBind { k, gens: w.gens.clone(), lo: w.lo, hi: w.hi, part_gen: w.part_gen(base, size), checked, clock, buf: vbuf, off: base - wlo, wgen_seen: w.gens.wgen(), used_id: 0 }
             })
         };
         if let Some(e) = entry {
@@ -12437,7 +12496,7 @@ impl Renderer {
             let _ = img!(self);
             mem!(self).stale_aged = frame;
             stale_changed();
-            (self.cx.attach_marked, self.cx.colors_marked) = (false, false);
+            (self.cx.attach_marked, self.cx.colors_marked, self.cx.stencil_marked) = (false, false, false);
             let mut stale = std::mem::take(&mut mem!(self).stale);
             for ks in stale.values_mut() {
                 ks.retain(|k| match img!(self).images.get_mut(k) {
@@ -12496,7 +12555,7 @@ impl Renderer {
             }
         }
         if !keys.is_empty() {
-            (self.cx.attach_marked, self.cx.colors_marked) = (false, false);
+            (self.cx.attach_marked, self.cx.colors_marked, self.cx.stencil_marked) = (false, false, false);
         }
         for key in keys {
             let Some((_, _, _, total)) = Self::image_guest_layout(&key, &img!(self).images[&key]) else { continue };
@@ -13787,6 +13846,7 @@ impl Renderer {
         BPART_CS.set(false);
         self.cx.work_seq += 1;
         spin_ns(crate::tune::get(crate::tune::DELAY_GFX_NS));
+        spin_ns(crate::tune::get(if self.inst >= 2 { crate::tune::DELAY_WORKER_NS } else { crate::tune::DELAY_CP_NS }));
         let pre = self.cx.pre_draw.take();
         self.cx.draw_targets.clear();
         self.cx.cmd_queue = cp.queue;
@@ -14476,7 +14536,12 @@ impl Renderer {
             let ro = crate::tune::get(crate::tune::DEPTH_RO) != 0;
             let depth_written = depth.filter(|_| !ro || depth_stencil_writes(regs));
             let depth_aspect = depth_aspect_writes(regs);
-            if let Some(d) = depth_written {
+            // (`attach_once` 3: stencil-only draws too -- most of the Shrine's
+            // G-buffer draws mark materials in the stencil plane: a take of
+            // the image state each, ~3,000 a frame, the workers' longest
+            // waits. Generations are compared after the scope, as above.)
+            let depth_again = ro && !depth_aspect && self.cx.stencil_marked && crate::tune::get(crate::tune::ATTACH_ONCE) >= 3;
+            if let Some(d) = depth_written.filter(|_| !depth_again) {
                 self.mark_stale(d.key);
                 let im = img!(self);
                 if let Some(img) = im.images.get_mut(&d.key) {
@@ -14498,6 +14563,7 @@ impl Renderer {
             // left it alone or wrote only stencil leaves later draws to mark.)
             self.cx.attach_marked = self.cx.rendering.is_some() && (depth.is_none() || (depth_written.is_some() && (!ro || depth_aspect)));
             self.cx.colors_marked = self.cx.rendering.is_some();
+            self.cx.stencil_marked |= self.cx.rendering.is_some() && depth_written.is_some() && ro && !depth_aspect;
         }
         phase!(6);
         // (A recording worker's chunk stopped within this draw -- a submit it
@@ -16037,7 +16103,7 @@ impl Renderer {
                 img.guest_stale = false;
                 bump_newer(im);
                 bump_base!(im, k.base);
-                (self.cx.attach_marked, self.cx.colors_marked) = (false, false);
+                (self.cx.attach_marked, self.cx.colors_marked, self.cx.stencil_marked) = (false, false, false);
             }
         }
         false

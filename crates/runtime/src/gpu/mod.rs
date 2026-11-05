@@ -915,9 +915,9 @@ fn gfx_thread() {
     // operations, `render::AFTER_FLIP_PROFILE`.)
     let mut after_flip: u32 = 0;
     // (Experiment `tune gfx_core`: applied when it changes.)
-    let mut core = (-1i64, 0i64, -1i64, 0i64);
+    let mut core = (-1i64, 0i64, -1i64, 0i64, 0i64, 0i64);
     loop {
-        let want = (crate::tune::get(crate::tune::GFX_CORE), crate::tune::get(crate::tune::GFX_CORE_SOFT), crate::tune::get(crate::tune::CS_CORE), crate::tune::get(crate::tune::CCD_SPLIT));
+        let want = (crate::tune::get(crate::tune::GFX_CORE), crate::tune::get(crate::tune::GFX_CORE_SOFT), crate::tune::get(crate::tune::CS_CORE), crate::tune::get(crate::tune::CCD_SPLIT), crate::tune::get(crate::tune::PAR_CORES), crate::tune::get(crate::tune::POLL_CORE));
         if want != core {
             core = want;
             crate::info!("gfx_core: {}", crate::thread::dedicate_core(core.0, core.1 != 0, core.2, core.3));
@@ -1157,6 +1157,11 @@ fn gfx_thread() {
                     crate::info!("compute renderer's rings since last report: host peak {} of {} MiB per segment, device peak {} of {} MiB", hp >> 20, hs >> 20, dp >> 20, ds >> 20);
                 }
             }
+            crate::info!(
+                "recording workers, what an earlier chunk could not take from a later one's open batch: images uploaded again {}, mirror bindings left to guest memory {}",
+                render::LATER_BORN.load(Ordering::Relaxed),
+                render::LATER_COPYINS.load(Ordering::Relaxed)
+            );
             crate::info!("gfx: submission {} done; busy {:.1}s of {:.1}s; queued {}; stats {:?}", n, busy.as_secs_f64(), started.elapsed().as_secs_f64(), q.pending.lock().len(), cp.stats);
             if let Some(r) = render::RENDERER.lock().as_mut() {
                 let images = r.image_count();
@@ -2373,6 +2378,8 @@ fn perf_log(prev: &mut Option<PerfSnap>) {
             }
             // (Shader stages prepared ahead: used, none made, invalid.)
             let pa: [u64; 44] = std::array::from_fn(|i| prepahead::STATS[i].swap(0, Ordering::Relaxed));
+            let wt: [u64; 3] = std::array::from_fn(|i| prepahead::WORKER_TAKES[i].swap(0, Ordering::Relaxed));
+            crate::info!("recording workers' prepared results/s: taken {}, none for the command {}, another key at its position {}", wt[0], wt[1], wt[2]);
             if pa.iter().any(|&n| n != 0) {
                 recorder.push_str(&format!("; prepared ahead: {} used, {} without a result ({} none yet, {} none matching), {} invalid, {} dropped unused; CP writes into command memory {}, command reads after a CP write into them {}", pa[0], pa[1], pa[3], pa[4], pa[2], pa[24], pa[5], pa[6]));
                 if pa[1] != 0 {

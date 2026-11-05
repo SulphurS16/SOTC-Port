@@ -590,7 +590,8 @@ fn take(key: u64, pos: u64, draw: bool, kind: u8) -> Option<Entry> {
     // lock is let go: the prepare thread pushes every result under it.)
     TAKE_OUT.with_borrow_mut(|out| {
         let mut next: *const Entry = std::ptr::null();
-        let e = take_locked(key, pos, draw, kind, out, &mut next);
+        let worker = pos != 0 && crate::gpu::render::recording_worker();
+        let e = if worker { take_worker(key, pos, draw, out) } else { take_locked(key, pos, draw, kind, out, &mut next) };
         if !out.is_empty() {
             discard(out.drain(..));
         }
@@ -606,20 +607,69 @@ fn take(key: u64, pos: u64, draw: bool, kind: u8) -> Option<Entry> {
 thread_local! {
     /// Results `take` passed over, discarded after the lock (`take`).
     static TAKE_OUT: std::cell::RefCell<Vec<Entry>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// A recording worker's chunk [from, to) and the results of its commands
+    /// taken out of `RESULTS` so far, in command order.
+    static CHUNK: std::cell::Cell<(u64, u64)> = const { std::cell::Cell::new((0, 0)) };
+    static CHUNK_RESULTS: std::cell::RefCell<VecDeque<Entry>> = const { std::cell::RefCell::new(VecDeque::new()) };
+}
+
+/// A recording worker starts the chunk [from, to) (`command_pos` units) of the graphics CP's
+/// command buffer, or (0, 0) ended one (what is left of its results goes:
+/// the graphics CP prepares a stopped chunk's rest itself).
+pub fn worker_chunk(from: u64, to: u64) {
+    CHUNK.with(|c| c.set((from, to)));
+    CHUNK_RESULTS.with_borrow_mut(|l| {
+        if !l.is_empty() {
+            discard(l.drain(..));
+        }
+    });
+}
+
+/// SOTC_PERF: recording workers' `take_worker`: results taken, commands with
+/// none, results at their command with another key.
+pub static WORKER_TAKES: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// `take` for a recording worker: its command's result by position, nothing
+/// of the shared queue passed over -- the graphics CP takes those in order.
+/// Results come out of `RESULTS` many at a time: scanning past the earlier
+/// chunks' and removing one from the middle for each draw, under the lock
+/// every recorder and the prepare thread take, was 5% of a worker's time.
+fn take_worker(key: u64, pos: u64, draw: bool, out: &mut Vec<Entry>) -> Option<Entry> {
+    let (from, to) = CHUNK.with(|c| c.get());
+    CHUNK_RESULTS.with_borrow_mut(|l| {
+        let at = |l: &VecDeque<Entry>| l.iter().position(|e| e.pos == pos && matches!(e.prep, Prep::Draw(_)) == draw);
+        let mut found = at(l);
+        // (Results past it here: every one before them came out too, this
+        // command has none.)
+        if found.is_none() && !l.back().is_some_and(|e| e.pos > pos) {
+            let sub = CUR.load(Ordering::Acquire);
+            let mut q = RESULTS.lock();
+            let start = q.iter().take(16384).take_while(|e| e.sub <= sub).position(|e| e.pos >= from && e.pos < to && e.pos >= pos.min(to));
+            if let Some(i) = start {
+                let n = q.iter().skip(i).take(512).take_while(|e| e.sub <= sub && e.pos >= from && e.pos < to).count();
+                l.extend(q.drain(i..i + n));
+                drop(q);
+                found = at(l);
+            }
+        }
+        let Some(i) = found else {
+            WORKER_TAKES[1].fetch_add(1, Ordering::Relaxed);
+            return None;
+        };
+        if l[i].key != key {
+            WORKER_TAKES[2].fetch_add(1, Ordering::Relaxed);
+            return None;
+        }
+        WORKER_TAKES[0].fetch_add(1, Ordering::Relaxed);
+        // (Commands passed over: indirect draws the GPU reads the arguments of.)
+        out.extend(l.drain(..i));
+        l.pop_front()
+    })
 }
 
 fn take_locked(key: u64, pos: u64, draw: bool, kind: u8, out: &mut Vec<Entry>, next: &mut *const Entry) -> Option<Entry> {
     let sub = CUR.load(Ordering::Acquire);
     let mut q = RESULTS.lock();
-    // (A recording worker, `gpu::par`: its command's result by position,
-    // nothing before it drained -- the graphics CP takes those in order.)
-    if pos != 0 && crate::gpu::render::recording_worker() {
-        let i = q.iter().take(16384).take_while(|e| e.sub <= sub).position(|e| e.pos == pos && matches!(e.prep, Prep::Draw(_)) == draw)?;
-        if q[i].key != key {
-            return None;
-        }
-        return q.remove(i);
-    }
     let stale = q.iter().take_while(|e| e.sub < sub).count();
     if stale > 0 {
         out.extend(q.drain(..stale));

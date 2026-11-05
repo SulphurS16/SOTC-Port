@@ -102,6 +102,29 @@ pub fn end(track: &str, t0: Option<i64>, name: impl FnOnce() -> String) {
 }
 
 thread_local! {
+    /// This thread's command processor's innermost title markers.
+    static MARKERS: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+}
+
+/// The title's debug markers open at this thread's command processor now.
+pub fn note_markers(m: &[String]) {
+    MARKERS.with_borrow_mut(|s| {
+        s.clear();
+        for x in m.iter().rev().take(3).rev() {
+            if !s.is_empty() {
+                s.push_str(" / ");
+            }
+            s.push_str(x);
+        }
+    });
+}
+
+/// `note_markers`' last answer.
+pub fn markers() -> String {
+    MARKERS.with_borrow(|s| s.clone())
+}
+
+thread_local! {
     /// The batch whose end-of-pipe actions this thread performs (its
     /// renderer instance): the labels they write are its track's.
     static PERFORMING: std::cell::Cell<Option<u8>> = const { std::cell::Cell::new(None) };

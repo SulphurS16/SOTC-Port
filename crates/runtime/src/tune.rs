@@ -588,10 +588,11 @@ pub const FRAME_CAP: usize = 89;
 
 /// A draw's attachments are marked GPU-written (stale index, generations,
 /// last write) once per rendering scope instead of at every draw
-/// (`SOTC_ATTACH_ONCE`, 2): within one scope nothing else changes them
+/// (`SOTC_ATTACH_ONCE`, 3): within one scope nothing else changes them
 /// (commands that would end the scope; the state-only paths reset it).
 /// 1: only once the depth target is marked depth-written, colors at every
-/// draw under a read-only one.
+/// draw under a read-only one. 2: not the depth target for draws that write
+/// only stencil, at every draw.
 pub const ATTACH_ONCE: usize = 90;
 
 /// Measurement only (`SOTC_EARLY_EOP`, 0): a batch's end-of-pipe actions
@@ -915,7 +916,8 @@ pub const MOUSE_DIRECT: usize = 140;
 /// refused (lazy write-back ranges overlap) are left out of write-watch
 /// queries as armed blocks are, but nothing faults on a write there: CPU
 /// writes are missed (`SOTC_WW_PRETEND`, 0; the upper bound of arming them,
-/// writes.rs `Watch::refused`).
+/// writes.rs `Watch::refused`). 2: every block left out (in replayed frames:
+/// what the queries cost).
 pub const WW_PRETEND: usize = 141;
 
 /// Segments of the graphics queue's device ring, SLOTS..its size (render.rs
@@ -1838,8 +1840,30 @@ pub const SHARED_SPIN_NS: usize = 274;
 /// site -37%; wall 0.951-0.992 there, 1.000-1.034 at Gaius (images equal), live
 /// at Gaius level to -2.5% (run 20261102-111231).
 pub const MARK_LIGHT: usize = 275;
+/// How long a recording worker or the graphics CP polls a hand-over of a
+/// parallel run before it parks, ns (`SOTC_PAR_SPIN_NS`; `par::spin_for`).
+pub const PAR_SPIN_NS: usize = 276;
+/// A mirror binding whose blocks' CPU writes were applied up to the
+/// submission clock commands need stays current past new CPU epochs, without
+/// the memory model (`SOTC_VBIND_CLOCK`, 1; `render::VBind::clock`).
+pub const VBIND_CLOCK: usize = 277;
+/// Measurement only, as `delay_gfx_ns`: per draw on the graphics CP, per draw
+/// on a recording worker (`SOTC_DELAY_CP_NS`, `SOTC_DELAY_WORKER_NS`, 0): which
+/// of them the frame time follows.
+pub const DELAY_CP_NS: usize = 278;
+pub const DELAY_WORKER_NS: usize = 279;
+/// With `gfx_core`: this many recording workers on physical cores of their
+/// own, the other threads off them (`SOTC_PAR_CORES`, 0; `thread::dedicate_core`).
+pub const PAR_CORES: usize = 280;
+/// Parallel runs are split by bytes of the command stream, each command
+/// counting this many more (`SOTC_PAR_BYTES`; -1: equal command counts).
+pub const PAR_BYTES: usize = 281;
+/// With `gfx_core`: the recorder and the copy thread, which poll for work, on
+/// one physical core, the other threads off it (`SOTC_POLL_CORE`, 0;
+/// `thread::dedicate_core`).
+pub const POLL_CORE: usize = 282;
 
-const TABLE: [(&str, &str, i64); 276] = [
+const TABLE: [(&str, &str, i64); 283] = [
     ("inbatch", "SOTC_INBATCH_WAITS", 1),
     ("batch_max", "SOTC_BATCH_MAX", 128),
     ("batch_idle", "SOTC_BATCH_IDLE", 64),
@@ -1930,7 +1954,7 @@ const TABLE: [(&str, &str, i64); 276] = [
     ("vbind_recheck", "SOTC_VBIND_RECHECK", 1),
     ("hz_dedupe", "SOTC_HZ_DEDUPE", 1),
     ("frame_cap", "SOTC_FRAME_CAP", -1),
-    ("attach_once", "SOTC_ATTACH_ONCE", 2),
+    ("attach_once", "SOTC_ATTACH_ONCE", 3),
     ("early_eop", "SOTC_EARLY_EOP", 0),
     ("cs_ctx", "SOTC_CS_CTX", 0),
     ("cs_inst", "SOTC_CS_INST", 0),
@@ -2116,6 +2140,13 @@ const TABLE: [(&str, &str, i64); 276] = [
     ("par_weight", "SOTC_PAR_WEIGHT", 0),
     ("shared_spin_ns", "SOTC_SHARED_SPIN_NS", 100000),
     ("mark_light", "SOTC_MARK_LIGHT", 1),
+    ("par_spin_ns", "SOTC_PAR_SPIN_NS", 50000),
+    ("vbind_clock", "SOTC_VBIND_CLOCK", 1),
+    ("delay_cp_ns", "SOTC_DELAY_CP_NS", 0),
+    ("delay_worker_ns", "SOTC_DELAY_WORKER_NS", 0),
+    ("par_cores", "SOTC_PAR_CORES", 0),
+    ("par_bytes", "SOTC_PAR_BYTES", 64),
+    ("poll_core", "SOTC_POLL_CORE", 0),
 ];
 const UNSET: i64 = i64::MIN;
 static VALUES: [AtomicI64; TABLE.len()] = [const { AtomicI64::new(UNSET) }; TABLE.len()];

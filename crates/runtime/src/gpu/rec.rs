@@ -333,7 +333,9 @@ fn run() {
     // (A failed sparse bind never signals its semaphore: the submit waiting
     // for it must not.)
     let mut unsignaled: Option<vk::Semaphore> = None;
+    let mut placed = 0;
     loop {
+        crate::thread::place_poller(&mut placed);
         let taken = {
             let mut q = QUEUE.lock();
             if q.ops.is_empty() {

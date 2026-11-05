@@ -947,11 +947,32 @@ impl CommandProcessor {
         // worker's -- `par::main_weight`; a chunk starts after the last
         // command of the one before.)
         let w = super::par::main_weight();
-        let n0 = ((n as f64 * w / (w + k as f64)).round() as usize).clamp(1, n - k);
-        let per = (n - n0) / k;
         let mut bounds = vec![from];
-        for j in 1..=k {
-            bounds.push(after[n0 + (j - 1) * per - 1]);
+        // (`tune par_bytes`: by the command stream's bytes -- a material
+        // change writes many registers and takes many times a repeated
+        // draw's time, so equal counts left one chunk far behind -- plus
+        // that many bytes for each command.)
+        let per_cmd = crate::tune::get(crate::tune::PAR_BYTES);
+        if per_cmd >= 0 {
+            let total = (run_end - from) as f64 + (per_cmd as u64 * n as u64) as f64;
+            let mut j = 1usize;
+            let target = |j: usize| total * (w + (j - 1) as f64) / (w + k as f64);
+            for (i, &a) in after.iter().enumerate() {
+                let done = (a - from) as f64 + (per_cmd as u64 * (i as u64 + 1)) as f64;
+                if j <= k && done >= target(j) && n - (i + 1) >= k + 1 - j {
+                    bounds.push(a);
+                    j += 1;
+                }
+            }
+            if j <= k {
+                return;
+            }
+        } else {
+            let n0 = ((n as f64 * w / (w + k as f64)).round() as usize).clamp(1, n - k);
+            let per = (n - n0) / k;
+            for j in 1..=k {
+                bounds.push(after[n0 + (j - 1) * per - 1]);
+            }
         }
         bounds.push(run_end);
         if bounds.windows(2).any(|w| w[0] >= w[1]) {
@@ -2338,6 +2359,9 @@ impl CommandProcessor {
                     crate::info!("FRAME {} marker push '{}' (depth {})", self.name, s, self.markers.len() + 1);
                 }
                 self.markers.push(s);
+                if super::timeline::on() {
+                    super::timeline::note_markers(&self.markers);
+                }
             }
             pm4::marker::POP => {
                 if super::render::trace_frame() {
@@ -2347,6 +2371,9 @@ impl CommandProcessor {
                     if self.spare_markers.len() < 64 {
                         self.spare_markers.push(s);
                     }
+                }
+                if super::timeline::on() {
+                    super::timeline::note_markers(&self.markers);
                 }
             }
             pm4::marker::SET => {

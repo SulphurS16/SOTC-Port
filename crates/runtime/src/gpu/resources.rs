@@ -307,6 +307,10 @@ pub struct Image {
     /// (None until first uploaded).
     pub validated: Option<u64>,
     pub upload_batch: u64,
+    /// The renderer whose open batch first uploads it and that batch's number
+    /// (`render::OPEN_BATCH`): a batch reaching the GPU before that one finds
+    /// it undefined.
+    pub born: (u8, u64),
     pub storage_ok: bool,
     /// The uses the image was created for (views ask for a part of them).
     pub usage: vk::ImageUsageFlags,
@@ -449,7 +453,7 @@ pub fn create_image(key: ImageKey, target: bool) -> Result<Image, String> {
             return Err(format!("bind image memory {key:?}: {e}"));
         }
         let last_used = super::FRAMES.load(std::sync::atomic::Ordering::Relaxed);
-        Ok(Image { key, image, memory, views: Default::default(), gpu_written: false, uploaded_hash: 0, validated: None, upload_batch: u64::MAX, storage_ok, usage, tile_index: None, cpu_checked: u64::MAX, pitch: 0, guest_stale: false, stale_stamp: 0, stale_listed: false, reuse_checked: 0, edges: None, last_write: 0, last_write_frame: 0, meta: None, meta_dirty: false, meta_fill: None, meta_listed: false, guest_newer: false, bytes: req.size, last_used })
+        Ok(Image { key, image, memory, views: Default::default(), gpu_written: false, uploaded_hash: 0, validated: None, upload_batch: u64::MAX, born: (0, 0), storage_ok, usage, tile_index: None, cpu_checked: u64::MAX, pitch: 0, guest_stale: false, stale_stamp: 0, stale_listed: false, reuse_checked: 0, edges: None, last_write: 0, last_write_frame: 0, meta: None, meta_dirty: false, meta_fill: None, meta_listed: false, guest_newer: false, bytes: req.size, last_used })
     }
 }
 
@@ -492,7 +496,7 @@ impl PooledImage {
 /// state of a newly created one; its contents are undefined until cleared.
 pub fn reuse_image(key: ImageKey, p: PooledImage) -> Image {
     let last_used = super::FRAMES.load(std::sync::atomic::Ordering::Relaxed);
-    Image { key, image: p.image, memory: p.memory, views: p.views, gpu_written: false, uploaded_hash: 0, validated: None, upload_batch: u64::MAX, storage_ok: p.storage_ok, usage: p.usage, tile_index: None, cpu_checked: u64::MAX, pitch: 0, guest_stale: false, stale_stamp: 0, stale_listed: false, reuse_checked: 0, edges: None, last_write: 0, last_write_frame: 0, meta: None, meta_dirty: false, meta_fill: None, meta_listed: false, guest_newer: false, bytes: p.bytes, last_used }
+    Image { key, image: p.image, memory: p.memory, views: p.views, gpu_written: false, uploaded_hash: 0, validated: None, upload_batch: u64::MAX, born: (0, 0), storage_ok: p.storage_ok, usage: p.usage, tile_index: None, cpu_checked: u64::MAX, pitch: 0, guest_stale: false, stale_stamp: 0, stale_listed: false, reuse_checked: 0, edges: None, last_write: 0, last_write_frame: 0, meta: None, meta_dirty: false, meta_fill: None, meta_listed: false, guest_newer: false, bytes: p.bytes, last_used }
 }
 
 pub fn aspect(f: vk::Format) -> vk::ImageAspectFlags {

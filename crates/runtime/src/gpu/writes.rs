@@ -616,7 +616,8 @@ impl WriteTracker {
         }
         let lazy = self.take_cover_events();
         // (`tune ww_pretend`, measurement only: refused blocks left out too.)
-        let skip = if crate::tune::get(crate::tune::WW_PRETEND) != 0 { u64::MAX } else { 0 };
+        let pretend = crate::tune::get(crate::tune::WW_PRETEND);
+        let skip = if pretend != 0 { u64::MAX } else { 0 };
         let only_mapped = self.skip_unmapped && crate::tune::get(crate::tune::WW_UNMAPPED) != 0;
         let mut runs: smallvec::SmallVec<[(u64, u64); 4]> = smallvec::SmallVec::new();
         // (Counted here, added once: atomics per block were ~0.3% of the
@@ -629,7 +630,7 @@ impl WriteTracker {
             let q = self.queried.entry(c).or_insert_with(|| [0; CHUNK_BLOCKS]);
             // (Armed blocks: unwritten until a write faults; so are blocks
             // the lazy write-back keeps inaccessible.)
-            let armed = if watching { self.watch.get(&c).map_or(0, |w| w.armed | (w.refused & skip)) } else { 0 };
+            let armed = if pretend >= 2 { u64::MAX } else if watching { self.watch.get(&c).map_or(0, |w| w.armed | (w.refused & skip)) } else { 0 };
             let lazy_ok = if lazy { self.lazy_ok.get(&c).copied().unwrap_or(0) } else { 0 };
             let stop = last.min(((c + 1) << (CHUNK_SHIFT - BLOCK_SHIFT)) - 1);
             while b <= stop {
@@ -661,6 +662,28 @@ impl WriteTracker {
             LAZY_SKIPS.fetch_add(lazy_n, std::sync::atomic::Ordering::Relaxed);
         }
         runs
+    }
+
+    /// The oldest stamp the blocks of [addr, addr+len) were last queried
+    /// at, with `tune ww_clock` (0 without): a CPU write before that tick of
+    /// the submission clock is in the page stamps by now.
+    pub fn query_floor(&self, addr: u64, len: u64) -> u64 {
+        if !self.clock_mode {
+            return 0;
+        }
+        let (first, last) = (addr >> BLOCK_SHIFT, (addr + len.max(1) - 1) >> BLOCK_SHIFT);
+        let mut floor = u64::MAX;
+        let mut b = first;
+        while b <= last {
+            let c = b >> (CHUNK_SHIFT - BLOCK_SHIFT);
+            let Some(q) = self.queried.get(&c) else { return 0 };
+            let stop = last.min(((c + 1) << (CHUNK_SHIFT - BLOCK_SHIFT)) - 1);
+            while b <= stop {
+                floor = floor.min(q[b as usize & (CHUNK_BLOCKS - 1)]);
+                b += 1;
+            }
+        }
+        floor
     }
 
     /// Chunks with page stamps (`map_sizes`), and their map's capacity.

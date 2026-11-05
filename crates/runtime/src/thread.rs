@@ -361,6 +361,40 @@ pub fn spin_until(limit: std::time::Duration, mut done: impl FnMut() -> bool) ->
 /// with `ccd`); empty while it is off.
 static GPU_SETS: parking_lot::Mutex<Vec<u32>> = parking_lot::Mutex::new(Vec::new());
 
+/// The CPU sets of the recording workers' cores (`tune par_cores`), and their
+/// generation: a worker applies them at its next chunk (`place_par_worker`).
+static PAR_SETS: parking_lot::Mutex<Vec<Vec<u32>>> = parking_lot::Mutex::new(Vec::new());
+static PAR_SETS_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Recording worker `k`: on its own core if `tune par_cores` gave it one.
+/// `seen`: the generation it applied last.
+pub fn place_par_worker(k: usize, seen: &mut u64) {
+    let g = PAR_SETS_GEN.load(std::sync::atomic::Ordering::Acquire);
+    if g == *seen {
+        return;
+    }
+    *seen = g;
+    use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadSelectedCpuSets};
+    let s = PAR_SETS.lock().get(k).cloned().unwrap_or_default();
+    unsafe { SetThreadSelectedCpuSets(GetCurrentThread(), if s.is_empty() { std::ptr::null() } else { s.as_ptr() }, s.len() as u32) };
+}
+
+/// The CPU sets of the recorder's and copy thread's core (`tune poll_core`).
+static POLL_SET: parking_lot::Mutex<Vec<u32>> = parking_lot::Mutex::new(Vec::new());
+
+/// The recorder or the copy thread: on `tune poll_core`'s core, if any.
+/// `seen`: the generation it applied last.
+pub fn place_poller(seen: &mut u64) {
+    let g = PAR_SETS_GEN.load(std::sync::atomic::Ordering::Acquire);
+    if g == *seen {
+        return;
+    }
+    *seen = g;
+    use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadSelectedCpuSets};
+    let s = POLL_SET.lock().clone();
+    unsafe { SetThreadSelectedCpuSets(GetCurrentThread(), if s.is_empty() { std::ptr::null() } else { s.as_ptr() }, s.len() as u32) };
+}
+
 /// Our GPU threads (`GPU-*` but the graphics CP, `hrtimer`).
 fn gpu_side(name: &str) -> bool {
     (name.starts_with("GPU-") && name != "GPU-gfx") || name == "hrtimer"
@@ -502,6 +536,26 @@ pub fn dedicate_core(core: i64, soft: bool, cs_core: i64, ccd: i64) -> String {
         };
         let cs: Vec<u32> = cc.map(|cc| sets.iter().filter(|s| s.2 == cc).map(|s| s.0).collect()).unwrap_or_default();
         let rest: Vec<u32> = sets.iter().filter(|s| s.2 != c && Some(s.2) != cc).map(|s| s.0).collect();
+        // (`tune par_cores`: the recording workers on cores of their own, the
+        // last ones: core 0 takes most interrupts.)
+        let wanted = crate::tune::get(crate::tune::PAR_CORES).max(0) as usize;
+        let free: Vec<u8> = cores.iter().rev().copied().filter(|&x| x != c && Some(x) != cc).take(wanted).collect();
+        let keeps = sets.iter().filter(|s| s.2 != c && Some(s.2) != cc && !free.contains(&s.2)).count();
+        let free = if keeps >= 4 { free } else { Vec::new() };
+        let par_sets: Vec<Vec<u32>> = free.iter().map(|&x| sets.iter().filter(|s| s.2 == x).map(|s| s.0).collect()).collect();
+        let rest: Vec<u32> = rest.into_iter().filter(|id| !par_sets.iter().any(|p| p.contains(id))).collect();
+        // (`tune poll_core`: the threads that poll for work on one core, what
+        // they leave of its execution units not taken from the title's.)
+        let poll: Vec<u32> = if crate::tune::get(crate::tune::POLL_CORE) != 0 {
+            cores.iter().rev().copied().find(|&x| x != c && Some(x) != cc && !free.contains(&x)).map_or(Vec::new(), |x| sets.iter().filter(|s| s.2 == x).map(|s| s.0).collect())
+        } else {
+            Vec::new()
+        };
+        let poll = if rest.len() >= poll.len() + 4 { poll } else { Vec::new() };
+        let rest: Vec<u32> = rest.into_iter().filter(|id| !poll.contains(id)).collect();
+        *POLL_SET.lock() = poll;
+        *PAR_SETS.lock() = par_sets;
+        PAR_SETS_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
         if mine.is_empty() || rest.is_empty() {
             return format!("core {core}: nothing to split");
         }

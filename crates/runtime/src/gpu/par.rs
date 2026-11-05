@@ -34,6 +34,7 @@
 
 use super::cp::{CommandProcessor, CpSnap, Engine, Step, Stream};
 use parking_lot::{Condvar, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// A chunk for a worker: [from, to) of the graphics CP's command buffer and
 /// the command processor's state at `from`.
@@ -74,7 +75,33 @@ struct Slot {
 pub static STOPS_AFTER_EMIT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 static SLOTS: Mutex<Vec<Slot>> = Mutex::new(Vec::new());
-static CV: Condvar = Condvar::new();
+/// The graphics CP's waits, and each worker's.
+static CV_MAIN: Condvar = Condvar::new();
+static CV_WORKER: [Condvar; MAX_WORKERS] = [const { Condvar::new() }; MAX_WORKERS];
+const MAX_WORKERS: usize = 8;
+/// Per worker, what `Slot` holds for those who spin before they park: chunk
+/// recorded, its turn given, its batch submitted, a chunk waiting.
+static RECORDED: [AtomicBool; MAX_WORKERS] = [const { AtomicBool::new(false) }; MAX_WORKERS];
+static TURN: [AtomicBool; MAX_WORKERS] = [const { AtomicBool::new(false) }; MAX_WORKERS];
+static SUBMITTED: [AtomicBool; MAX_WORKERS] = [const { AtomicBool::new(false) }; MAX_WORKERS];
+static JOB: [AtomicBool; MAX_WORKERS] = [const { AtomicBool::new(false) }; MAX_WORKERS];
+
+/// Polls `flag` up to `tune par_spin_ns` before the caller parks: the
+/// hand-overs of a run are tens of microseconds apart, a parked thread's
+/// wake-up as long, ten runs and four hand-overs a worker a frame.
+fn spin_for(flag: &AtomicBool) {
+    let ns = crate::tune::get(crate::tune::PAR_SPIN_NS);
+    let hz = crate::hle::kernel::time::tsc_hz_or(0);
+    if ns <= 0 || hz == 0 {
+        return;
+    }
+    let end = unsafe { core::arch::x86_64::_rdtsc() } + (ns as u64).saturating_mul(hz / 1000) / 1_000_000;
+    while !flag.load(Ordering::Acquire) && unsafe { core::arch::x86_64::_rdtsc() } < end {
+        for _ in 0..8 {
+            std::hint::spin_loop();
+        }
+    }
+}
 
 /// Recording workers wanted (`tune par`; -1: settings.txt
 /// `recording_threads`), at most the renderer instances left after the
@@ -84,7 +111,7 @@ pub fn workers() -> usize {
         -1 => crate::config::settings().recording_threads.map_or_else(auto_workers, |n| n as i64),
         v => v,
     };
-    v.clamp(0, (super::render::MAX_INST - 2) as i64) as usize
+    v.clamp(0, ((super::render::MAX_INST - 2) as i64).min(MAX_WORKERS as i64)) as usize
 }
 
 /// The graphics CP's waits for the workers' chunks at their collection: ns
@@ -142,28 +169,38 @@ pub fn start(k: usize, job: Job) -> bool {
     s.done = None;
     s.turn = false;
     s.submitted = false;
-    CV.notify_all();
+    RECORDED[k].store(false, Ordering::Release);
+    TURN[k].store(false, Ordering::Release);
+    SUBMITTED[k].store(false, Ordering::Release);
+    JOB[k].store(true, Ordering::Release);
+    CV_WORKER[k].notify_one();
     true
 }
 
 /// Waits until worker `k` has recorded its chunk.
 pub fn wait_recorded(k: usize) -> Done {
+    spin_for(&RECORDED[k]);
     let mut g = SLOTS.lock();
     loop {
         if let Some(d) = g[k].done.take() {
             return d;
         }
-        CV.wait(&mut g);
+        CV_MAIN.wait(&mut g);
     }
 }
 
 /// Gives worker `k`'s chunk its turn and waits until it has submitted.
 pub fn submit_turn(k: usize) {
+    {
+        let mut g = SLOTS.lock();
+        g[k].turn = true;
+        TURN[k].store(true, Ordering::Release);
+        CV_WORKER[k].notify_one();
+    }
+    spin_for(&SUBMITTED[k]);
     let mut g = SLOTS.lock();
-    g[k].turn = true;
-    CV.notify_all();
     while !g[k].submitted {
-        CV.wait(&mut g);
+        CV_MAIN.wait(&mut g);
     }
 }
 
@@ -174,14 +211,18 @@ fn worker(k: usize, name: &str) {
     let mut cp = CommandProcessor::new("gfx-par");
     cp.queue = 0;
     let mut hooks = super::render::VkHooks { fallback: super::NullRenderer { logged: 0, gfx: true }, declined: None, follow: None };
+    let mut placed = 0;
     loop {
+        crate::thread::place_par_worker(k, &mut placed);
+        spin_for(&JOB[k]);
         let job = {
             let mut g = SLOTS.lock();
             loop {
                 if let Some(j) = g[k].job.take() {
+                    JOB[k].store(false, Ordering::Release);
                     break j;
                 }
-                CV.wait(&mut g);
+                CV_WORKER[k].wait(&mut g);
             }
         };
         cp.restore(&job.start);
@@ -189,6 +230,7 @@ fn worker(k: usize, name: &str) {
         super::render::break_sequence(0);
         hooks.follow = None;
         super::render::take_worker_stop();
+        super::prepahead::worker_chunk(job.from << 12, job.to << 12);
         let mut s = Stream::new(job.from, ((job.to - job.from) / 4) as u32);
         let commands0 = cp.stats.draws + cp.stats.dispatches;
         let de0 = cp.de_packets;
@@ -236,6 +278,7 @@ fn worker(k: usize, name: &str) {
                 break;
             }
         }
+        super::prepahead::worker_chunk(0, 0);
         super::render::set_chunk_tick(0);
         super::render::release_guards(0);
         let n = cp.stats.draws + cp.stats.dispatches - commands0;
@@ -248,10 +291,14 @@ fn worker(k: usize, name: &str) {
         {
             let mut g = SLOTS.lock();
             g[k].done = Some(Done { stopped, state, commands: n, de_packets });
-            CV.notify_all();
+            RECORDED[k].store(true, Ordering::Release);
+            CV_MAIN.notify_one();
+            drop(g);
             let tl = super::timeline::mark();
+            spin_for(&TURN[k]);
+            let mut g = SLOTS.lock();
             while !g[k].turn {
-                CV.wait(&mut g);
+                CV_WORKER[k].wait(&mut g);
             }
             super::timeline::end(super::timeline::track_of(2 + k as u8), tl, || "wait: chunk turn".into());
         }
@@ -261,6 +308,7 @@ fn worker(k: usize, name: &str) {
         let mut g = SLOTS.lock();
         g[k].submitted = true;
         g[k].turn = false;
-        CV.notify_all();
+        SUBMITTED[k].store(true, Ordering::Release);
+        CV_MAIN.notify_one();
     }
 }

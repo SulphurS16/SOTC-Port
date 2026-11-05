@@ -242,7 +242,9 @@ pub fn wait_overlapping(addr: u64, len: u64) {
 fn run() {
     crate::log::set_thread_name("GPU-copy");
     crate::thread::raise_priority();
+    let mut placed = 0;
     loop {
+        crate::thread::place_poller(&mut placed);
         let job = {
             let mut q = QUEUE.lock();
             if q.is_empty() {
