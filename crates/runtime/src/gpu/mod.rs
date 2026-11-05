@@ -607,6 +607,13 @@ fn watchdog() {
                 v[0], v[11], v[12], pc(v[8]), pc(v[1]), pc(v[2]), pc(v[3]), pc(v[4]), pc(v[5]), pc(v[6]), pc(v[7]), pc(v[9]), pc(v[10])
             );
         }
+        if tick % 50 == 0 && crate::tune::get(crate::tune::REPEAT_STAT) >= 3 {
+            for (name, s) in ["vertex", "pixel", "compute"].iter().zip(render::RESOLVED_SLOTS.iter()) {
+                let v: Vec<u64> = s.iter().map(|c| c.swap(0, Ordering::Relaxed)).collect();
+                let pc: Vec<String> = (0..16).map(|k| format!("{:.0}", v[k] as f64 * 100.0 / v[16].max(1) as f64)).collect();
+                crate::info!("user data differing from a frame before, {name} stage (% of {} by slot): {}", v[16], pc.join(" "));
+            }
+        }
         if tick % 50 == 0 && crate::tune::get(crate::tune::REPEAT_STAT) >= 2 {
             let v: Vec<u64> = render::RESOLVED_STATS.iter().map(|c| c.swap(0, Ordering::Relaxed)).collect();
             for (kind, s) in ["draws", "dispatches"].iter().zip(v.chunks_exact(12)) {
@@ -615,6 +622,9 @@ fn watchdog() {
                     "resolved {kind} (5 s): {} in {} chunks; signature seen 1-2 frames ago {:.1}%, without ring bindings {:.1}%; bindings {:.1} a command, ring {:.2}; writing buffers {:.1}%, new scope {:.1}%, indirect {:.1}%, after a barrier {:.1}%; in chunks seen {:.1}%, clean ones {:.1}%",
                     s[0], s[11], pc(s[1]), pc(s[2]), s[3] as f64 / s[0].max(1) as f64, s[4] as f64 / s[0].max(1) as f64, pc(s[5]), pc(s[6]), pc(s[7]), pc(s[8]), pc(s[9]), pc(s[10])
                 );
+                let k = if *kind == "draws" { 0 } else { 11 };
+                let p: Vec<f64> = (0..11).map(|i| pc(render::RESOLVED_PARTS[k + i].swap(0, Ordering::Relaxed))).collect();
+                crate::info!("resolved {kind} parts seen: head {:.1}%, images {:.1}%, buffers {:.1}%, ring sizes {:.1}%, user data {:.1}%, other SGPR data {:.1}%; with the head: images {:.1}%, buffers {:.1}%, ring sizes {:.1}%, user data {:.1}%, other SGPR data {:.1}%", p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7], p[8], p[9], p[10]);
             }
         }
         if tick % 300 == 0 && life::on() {

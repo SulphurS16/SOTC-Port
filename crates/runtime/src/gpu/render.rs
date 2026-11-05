@@ -2281,7 +2281,28 @@ enum CmdKind {
 /// ~16 commands, and at each rendering scope) seen 1-2 frames ago; 10 in such
 /// chunks without ring bindings but SGPR data's or buffer writes; 11 chunks.
 pub static RESOLVED_STATS: [std::sync::atomic::AtomicU64; 24] = [const { std::sync::atomic::AtomicU64::new(0) }; 24];
-static RESOLVED_SEEN: Mutex<Option<HashMap<u64, u64>>> = Mutex::new(None);
+/// Of `RESOLVED_STATS`, per kind: the head alone (pipeline, counts, targets,
+/// state), the images and samplers, the buffers outside the rings, the ring
+/// bindings' sizes, the SGPR data, seen 1-2 frames ago on their own; the head
+/// with each of them.
+pub static RESOLVED_PARTS: [std::sync::atomic::AtomicU64; 22] = [const { std::sync::atomic::AtomicU64::new(0) }; 22];
+static RESOLVED_SEEN: Mutex<Option<HashMap<u64, (u64, u64)>>> = Mutex::new(None);
+/// `tune repeat_stat` 3: the last user data of commands with the same head, by
+/// stage, for `RESOLVED_SLOTS`: per kind and stage (draws: vertex, pixel;
+/// dispatches: compute), how often each of the 16 user dwords differed from
+/// the same command's a frame before.
+static RESOLVED_USER: Mutex<Option<HashMap<u64, ([u32; 16], u64)>>> = Mutex::new(None);
+pub static RESOLVED_SLOTS: [[std::sync::atomic::AtomicU64; 17]; 3] = [const { [const { std::sync::atomic::AtomicU64::new(0) }; 17] }; 3];
+
+/// `RESOLVED_SEEN`: whether `k` came 1-2 frames before this one (this frame's
+/// earlier occurrences do not count).
+fn resolved_seen(m: &mut HashMap<u64, (u64, u64)>, k: u64, frame: u64) -> bool {
+    let e = m.entry(k).or_insert((0, 0));
+    if e.0 != frame {
+        *e = (frame, e.0);
+    }
+    e.1 != 0 && frame - e.1 <= 2
+}
 
 /// Time stamps a batch can hold beyond its start and end, one every
 /// `tune batch_marks` commands: how far a batch got before the GPU hung
@@ -6364,44 +6385,83 @@ impl Renderer {
         let s = &RESOLVED_STATS[kind * 12..kind * 12 + 12];
         let frame = super::FRAMES.load(Relaxed) as u64;
         let (ring, dring) = (self.cx.ring.buffer, self.cx.dring.buffer);
-        let mut h = FxHasher::default();
-        head.hash(&mut h);
+        let (mut hi, mut hb, mut hr, mut hs, mut hu) = (FxHasher::default(), FxHasher::default(), FxHasher::default(), FxHasher::default(), FxHasher::default());
         let (mut bindings, mut rings) = (0u64, 0u64);
         if let Descriptors::Push(w) = d {
             for (b, ty, info) in w.iter() {
                 bindings += 1;
-                (*b, ty.as_raw()).hash(&mut h);
                 match info {
                     super::rec::DescInfo::Buf(i) => {
                         if i.buffer == ring || i.buffer == dring {
                             rings += 1;
-                            i.range.hash(&mut h);
+                            (*b, ty.as_raw(), i.range).hash(&mut hr);
                         } else {
-                            (vk::Handle::as_raw(i.buffer), i.offset, i.range).hash(&mut h);
+                            (*b, ty.as_raw(), vk::Handle::as_raw(i.buffer), i.offset, i.range).hash(&mut hb);
                         }
                     }
-                    super::rec::DescInfo::Img(i) => (vk::Handle::as_raw(i.image_view), vk::Handle::as_raw(i.sampler)).hash(&mut h),
+                    super::rec::DescInfo::Img(i) => (*b, ty.as_raw(), vk::Handle::as_raw(i.image_view), vk::Handle::as_raw(i.sampler)).hash(&mut hi),
                 }
             }
         }
         let mut sgpr_rings = 0;
         let mut written = false;
         for p in stages {
-            p.sgpr_data.hash(&mut h);
+            let user = (gcn::translate::SGPR_DATA_USER as usize).min(p.sgpr_data.len());
+            p.sgpr_data[..user].hash(&mut hu);
+            p.sgpr_data[user..].hash(&mut hs);
             sgpr_rings += p.translated.out.bindings.iter().filter(|b| b.kind == BindingKind::SgprData).count() as u64;
             written |= !p.info.written_buffers.is_empty();
         }
         let rings = rings.saturating_sub(sgpr_rings);
-        let sig = h.finish();
+        if crate::tune::get(crate::tune::REPEAT_STAT) >= 3 {
+            let mut g = RESOLVED_USER.lock();
+            let m = g.get_or_insert_with(HashMap::new);
+            if m.len() > 1 << 20 {
+                m.clear();
+            }
+            for (si, p) in stages.iter().enumerate() {
+                let which = if kind == 1 { 2 } else { si.min(1) };
+                let mut user = [0u32; 16];
+                let n = p.sgpr_data.len().min(16);
+                user[..n].copy_from_slice(&p.sgpr_data[..n]);
+                let e = m.entry(head ^ (p.addr << 2) ^ si as u64).or_insert((user, 0));
+                if e.1 != frame {
+                    if e.1 != 0 && frame - e.1 <= 2 {
+                        RESOLVED_SLOTS[which][16].fetch_add(1, Relaxed);
+                        for k in 0..16 {
+                            if e.0[k] != user[k] {
+                                RESOLVED_SLOTS[which][k].fetch_add(1, Relaxed);
+                                static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+                                let i = N.fetch_add(1, Relaxed);
+                                if i % 4096 == 0 && i < 4096 * 48 {
+                                    crate::info!("user data {} of {:#x} (stage {which}): {:#x} -> {:#x} a frame later; all now {:x?}", k, p.addr, e.0[k], user[k], &user[..n]);
+                                }
+                            }
+                        }
+                    }
+                    *e = (user, frame);
+                }
+            }
+        }
+        let parts = [head, hi.finish(), hb.finish(), hr.finish(), hu.finish(), hs.finish()];
+        let sig = parts.iter().fold(0u64, |a, &p| a.rotate_left(13) ^ p.wrapping_mul(0x9E37_79B9_7F4A_7C15));
         let seen = |k: u64| {
             let mut g = RESOLVED_SEEN.lock();
             let m = g.get_or_insert_with(HashMap::new);
             if m.len() > 1 << 22 {
                 m.clear();
             }
-            m.insert(k, frame).is_some_and(|f| (1..=2).contains(&frame.saturating_sub(f)))
+            resolved_seen(m, k, frame)
         };
         s[0].fetch_add(1, Relaxed);
+        for (i, &p) in parts.iter().enumerate() {
+            if seen(p.wrapping_add(i as u64 + 1)) {
+                RESOLVED_PARTS[kind * 11 + i].fetch_add(1, Relaxed);
+            }
+            if i != 0 && seen(p.rotate_left(17) ^ head) {
+                RESOLVED_PARTS[kind * 11 + 5 + i].fetch_add(1, Relaxed);
+            }
+        }
         let same = seen(sig);
         if same {
             s[1].fetch_add(1, Relaxed);
@@ -6438,7 +6498,7 @@ impl Renderer {
         let same = {
             let mut g = RESOLVED_SEEN.lock();
             let m = g.get_or_insert_with(HashMap::new);
-            m.insert(hash ^ 0x5151, frame).is_some_and(|f| (1..=2).contains(&frame.saturating_sub(f)))
+            resolved_seen(m, hash ^ 0x5151, frame)
         };
         s[11].fetch_add(1, Relaxed);
         if same {

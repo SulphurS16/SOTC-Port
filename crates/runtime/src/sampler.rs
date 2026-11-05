@@ -94,6 +94,11 @@ fn module_range() -> (u64, u64) {
     }
 }
 
+/// DbgHelp is single-threaded: every thread's symbol work one at a time (three
+/// samplers reporting at once corrupted the heap, exit 0xC0000374, run
+/// 20261105-155330).
+static SYMBOLS: parking_lot::Mutex<bool> = parking_lot::Mutex::new(false);
+
 fn run(h: HANDLE, name: String) {
     if let Some(after) = std::env::var("SOTC_SAMPLE_AFTER").ok().and_then(|v| v.trim().parse::<u64>().ok()) {
         while crate::gpu::FRAMES.load(std::sync::atomic::Ordering::Relaxed) < after {
@@ -116,7 +121,6 @@ fn run(h: HANDLE, name: String) {
     let mut n = 0u64;
     let mut last = std::time::Instant::now();
     let mut names: HashMap<u64, String> = HashMap::new();
-    let mut sym_ready = false;
     let mut recent: std::collections::VecDeque<(std::time::Instant, Vec<u64>)> = std::collections::VecDeque::with_capacity(KEEP);
     // (The last spike window this thread reported.)
     let mut spikes_seen = SPIKE_SEQ.load(std::sync::atomic::Ordering::Relaxed);
@@ -201,9 +205,10 @@ fn run(h: HANDLE, name: String) {
             out
         };
         for (t0, t1, label) in ready {
-            if !sym_ready {
+            let mut sym_ready = SYMBOLS.lock();
+            if !*sym_ready {
                 init_sym();
-                sym_ready = true;
+                *sym_ready = true;
             }
             report_spike(&name, t0, t1, &label, &recent, (lo, hi), &mut names);
         }
@@ -241,9 +246,10 @@ fn run(h: HANDLE, name: String) {
             }
         }
         if last.elapsed() >= std::time::Duration::from_secs(10) {
-            if !sym_ready {
+            let mut sym_ready = SYMBOLS.lock();
+            if !*sym_ready {
                 init_sym();
-                sym_ready = true;
+                *sym_ready = true;
             }
             report(&name, n, &leaf, &incl, &outside, &mut names);
             write_stacks(&name, &stacks);
