@@ -2236,15 +2236,73 @@ struct Closed {
     /// Draws and dispatches in it, and the last shader bound (`stall_report`).
     n_cmds: u64,
     last_shader: u64,
+    /// `tune batch_marks`: those commands.
+    cmd_log: Vec<CmdNote>,
+    log_every: u32,
 }
 
 /// What a batch held, for stall reports: draws and dispatches, the last
 /// shader, whether it waits for a sparse bind.
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Default)]
 struct BatchNote {
     cmds: u64,
     shader: u64,
     bind: bool,
+    /// `tune batch_marks`: its draws and dispatches in order.
+    log: Vec<CmdNote>,
+    /// Commands between its time stamps (`Renderer::note_cmd`; 0: none).
+    every: u32,
+}
+
+/// One command of a batch (`tune batch_marks`, `stall_report`).
+#[derive(Clone, Copy)]
+struct CmdNote {
+    shader: u64,
+    /// The group counts; for an indirect dispatch 0, its entry in
+    /// `indirect_log`, 0.
+    groups: [u32; 3],
+    kind: CmdKind,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum CmdKind {
+    Draw,
+    Dispatch,
+    Indirect,
+}
+
+/// `tune repeat_stat` 2: how much of what commands resolve to repeats earlier
+/// frames'. Per kind (0 draws, 1 dispatches), 12 counters: 0 commands; 1 the
+/// same signature (pipeline, bindings as resolved, ring bindings by kind and
+/// size only, SGPR data, targets, state) 1-2 frames ago; 2 of those, none bound
+/// from a ring but its SGPR data; 3 bindings; 4 ring bindings, SGPR data's
+/// left out; 5 writing buffers; 6 starting a rendering scope; 7 indirect; 8 after
+/// a full barrier since the command before; 9 in chunks (cut by content,
+/// ~16 commands, and at each rendering scope) seen 1-2 frames ago; 10 in such
+/// chunks without ring bindings but SGPR data's or buffer writes; 11 chunks.
+pub static RESOLVED_STATS: [std::sync::atomic::AtomicU64; 24] = [const { std::sync::atomic::AtomicU64::new(0) }; 24];
+static RESOLVED_SEEN: Mutex<Option<HashMap<u64, u64>>> = Mutex::new(None);
+
+/// Time stamps a batch can hold beyond its start and end, one every
+/// `tune batch_marks` commands: how far a batch got before the GPU hung
+/// (`stall_report`), without the checkpoints' cost.
+const BATCH_MARKS: u32 = 126;
+
+/// Entries of `indirect_log`.
+const INDIRECT_LOG: u32 = 4096;
+
+/// `tune batch_marks`: where the arguments of the last indirect dispatches
+/// are copied before each dispatch runs (a host buffer: readable while the GPU
+/// hangs), 16 bytes each.
+fn indirect_log() -> Result<(vk::Buffer, usize), String> {
+    static BUF: std::sync::OnceLock<Result<(vk::Buffer, usize), String>> = std::sync::OnceLock::new();
+    BUF.get_or_init(|| {
+        let bytes = INDIRECT_LOG as u64 * 16;
+        let (buf, _, ptr) = ctx().host_buffer(bytes, vk::BufferUsageFlags::TRANSFER_DST)?;
+        unsafe { std::ptr::write_bytes(ptr, 0, bytes as usize) };
+        Ok((buf, ptr as usize))
+    })
+    .clone()
 }
 
 /// Work performed (in submission order) when a batch completes.
@@ -3461,7 +3519,7 @@ fn swap_sync(fence: vk::Fence, exec: vk::QueryPool, seq: u64) -> (vk::Fence, vk:
     });
     let new = free.pop().or_else(|| unsafe {
         let f = c.device.create_fence(&vk::FenceCreateInfo::default(), None).ok()?;
-        let e = if exec == vk::QueryPool::null() { exec } else { c.device.create_query_pool(&vk::QueryPoolCreateInfo::default().query_type(vk::QueryType::TIMESTAMP).query_count(2), None).unwrap_or(vk::QueryPool::null()) };
+        let e = if exec == vk::QueryPool::null() { exec } else { c.device.create_query_pool(&vk::QueryPoolCreateInfo::default().query_type(vk::QueryType::TIMESTAMP).query_count(2 + BATCH_MARKS), None).unwrap_or(vk::QueryPool::null()) };
         Some((f, e))
     });
     match new {
@@ -3689,6 +3747,13 @@ pub(super) struct BatchCtx {
     prep_vs: u64,
     /// Commands recorded in the current batch.
     batch_cmds: u64,
+    /// `tune batch_marks`: those commands, and the commands between time
+    /// stamps for this batch (0: none).
+    cmd_log: Vec<CmdNote>,
+    log_every: u32,
+    /// `note_resolved`: the open chunk's hash, commands, whether a command
+    /// in it binds from a ring or writes buffers; the barrier count last seen.
+    res_chunk: (u64, u64, bool, u64),
     /// Descriptor writing is in its retry in a new batch (see
     /// `dring_for_detile`: no second retry).
     desc_retry: bool,
@@ -4666,6 +4731,37 @@ pub fn loop_marks_poll() {
 /// When the GPU has stopped making progress (the watchdog): what is in
 /// flight -- each queued batch's number, renderer, fence state and age,
 /// oldest first -- and the shared state, while the driver has not reset yet.
+/// `tune batch_marks`: how far a batch that began and did not end got, and
+/// the commands after its last time stamp: one of them has not finished.
+fn hung_commands(b: &Completion) -> String {
+    let (every, log) = (b.note.every as usize, &b.note.log);
+    if every == 0 || log.is_empty() {
+        return String::new();
+    }
+    let c = ctx();
+    let n = (log.len() / every).min(BATCH_MARKS as usize);
+    let mut marks = vec![[0u64; 2]; n];
+    if n != 0 {
+        let _ = unsafe { c.device.get_query_pool_results(b.exec, 2, &mut marks, vk::QueryResultFlags::TYPE_64 | vk::QueryResultFlags::WITH_AVAILABILITY) };
+    }
+    let reached = marks.iter().rposition(|s| s[1] != 0).map_or(0, |k| k + 1);
+    let from = reached * every;
+    let to = log.len().min(from + every);
+    let args = indirect_log().ok().map(|(_, p)| p);
+    let list: Vec<String> = log[from..to]
+        .iter()
+        .map(|n| match n.kind {
+            CmdKind::Draw => format!("draw ps {:#x}", n.shader),
+            CmdKind::Dispatch => format!("cs {:#x} {}x{}x{}", n.shader, n.groups[0], n.groups[1], n.groups[2]),
+            CmdKind::Indirect => {
+                let g = args.map_or([0; 3], |p| unsafe { std::ptr::read_volatile((p as *const [u32; 3]).byte_add(n.groups[1] as usize * 16)) });
+                format!("cs {:#x} indirect {}x{}x{}", n.shader, g[0], g[1], g[2])
+            }
+        })
+        .collect();
+    format!(" (reached command {from} of {}; next: {})", log.len(), list.join(", "))
+}
+
 pub fn stall_report() -> String {
     let now = std::time::Instant::now();
     let c = ctx();
@@ -4694,7 +4790,7 @@ pub fn stall_report() -> String {
                 } else {
                     let _ = unsafe { c.device.get_query_pool_results(b.exec, 0, &mut stamps, vk::QueryResultFlags::TYPE_64 | vk::QueryResultFlags::WITH_AVAILABILITY) };
                     let us = |s: [u64; 2]| if s[1] != 0 { (((s[0] as f64 * c.limits.timestamp_period as f64) / 1000.0) as u64 % 1_000_000_000).to_string() } else { "-".to_string() };
-                    format!(", GPU {} to {}", us(stamps[0]), us(stamps[1]))
+                    format!(", GPU {} to {}{}", us(stamps[0]), us(stamps[1]), if stamps[0][1] != 0 && stamps[1][1] == 0 { hung_commands(b) } else { String::new() })
                 };
                 format!(
                     "#{} inst {} fence {fence}{run}, {} commands, last shader {:#x}{}, {} ms old, {recorded}",
@@ -5034,7 +5130,7 @@ unsafe fn new_slot(c: &'static super::vk::Ctx, pool: vk::CommandPool) -> Result<
         } else {
             vk::QueryPool::null()
         },
-        exec: c.device.create_query_pool(&vk::QueryPoolCreateInfo::default().query_type(vk::QueryType::TIMESTAMP).query_count(2), None).unwrap_or(vk::QueryPool::null()),
+        exec: c.device.create_query_pool(&vk::QueryPoolCreateInfo::default().query_type(vk::QueryType::TIMESTAMP).query_count(2 + BATCH_MARKS), None).unwrap_or(vk::QueryPool::null()),
         seq: 0,
     })
 }
@@ -5152,6 +5248,9 @@ fn new_batch_ctx(c: &'static super::vk::Ctx, ring_bytes: u64, dring_bytes: u64, 
                 prep_shader: 0,
                 prep_vs: 0,
                 batch_cmds: 0,
+                cmd_log: Vec::new(),
+                log_every: 0,
+                res_chunk: (0, 0, false, 0),
                 desc_retry: false,
                 marks: Vec::new(),
                 pending_noted: FastSet::default(),
@@ -6169,8 +6268,9 @@ impl Renderer {
         };
         let exec = self.cx.slots[self.cx.cur].exec;
         if exec != vk::QueryPool::null() && (!self.cx.compute || (self.inst == 1 && !self.cx_cs)) {
+            self.cx.log_every = crate::tune::get(crate::tune::BATCH_MARKS).max(0) as u32;
             unsafe {
-                REC.cmd_reset_query_pool(self.cx.cmd, exec, 0, 2);
+                REC.cmd_reset_query_pool(self.cx.cmd, exec, 0, 2 + if self.cx.log_every != 0 { BATCH_MARKS } else { 0 });
                 REC.cmd_write_timestamp(self.cx.cmd, vk::PipelineStageFlags::TOP_OF_PIPE, exec, 0);
             }
         }
@@ -6253,6 +6353,117 @@ impl Renderer {
             }
             unsafe { REC.cmd_write_timestamp(self.cx.cmd, vk::PipelineStageFlags::BOTTOM_OF_PIPE, q, self.cx.marks.len() as u32) };
             self.cx.marks.push(text);
+        }
+    }
+
+    /// `tune repeat_stat` 2 (`RESOLVED_STATS`): a command about to be recorded.
+    #[allow(clippy::too_many_arguments)]
+    fn note_resolved(&mut self, kind: usize, head: u64, d: &Descriptors, stages: &[&Prepared], new_scope: bool, indirect: bool) {
+        use std::hash::{Hash, Hasher};
+        use std::sync::atomic::Ordering::Relaxed;
+        let s = &RESOLVED_STATS[kind * 12..kind * 12 + 12];
+        let frame = super::FRAMES.load(Relaxed) as u64;
+        let (ring, dring) = (self.cx.ring.buffer, self.cx.dring.buffer);
+        let mut h = FxHasher::default();
+        head.hash(&mut h);
+        let (mut bindings, mut rings) = (0u64, 0u64);
+        if let Descriptors::Push(w) = d {
+            for (b, ty, info) in w.iter() {
+                bindings += 1;
+                (*b, ty.as_raw()).hash(&mut h);
+                match info {
+                    super::rec::DescInfo::Buf(i) => {
+                        if i.buffer == ring || i.buffer == dring {
+                            rings += 1;
+                            i.range.hash(&mut h);
+                        } else {
+                            (vk::Handle::as_raw(i.buffer), i.offset, i.range).hash(&mut h);
+                        }
+                    }
+                    super::rec::DescInfo::Img(i) => (vk::Handle::as_raw(i.image_view), vk::Handle::as_raw(i.sampler)).hash(&mut h),
+                }
+            }
+        }
+        let mut sgpr_rings = 0;
+        let mut written = false;
+        for p in stages {
+            p.sgpr_data.hash(&mut h);
+            sgpr_rings += p.translated.out.bindings.iter().filter(|b| b.kind == BindingKind::SgprData).count() as u64;
+            written |= !p.info.written_buffers.is_empty();
+        }
+        let rings = rings.saturating_sub(sgpr_rings);
+        let sig = h.finish();
+        let seen = |k: u64| {
+            let mut g = RESOLVED_SEEN.lock();
+            let m = g.get_or_insert_with(HashMap::new);
+            if m.len() > 1 << 22 {
+                m.clear();
+            }
+            m.insert(k, frame).is_some_and(|f| (1..=2).contains(&frame.saturating_sub(f)))
+        };
+        s[0].fetch_add(1, Relaxed);
+        let same = seen(sig);
+        if same {
+            s[1].fetch_add(1, Relaxed);
+            if rings == 0 {
+                s[2].fetch_add(1, Relaxed);
+            }
+        }
+        s[3].fetch_add(bindings, Relaxed);
+        s[4].fetch_add(rings, Relaxed);
+        s[5].fetch_add(written as u64, Relaxed);
+        s[6].fetch_add(new_scope as u64, Relaxed);
+        s[7].fetch_add(indirect as u64, Relaxed);
+        let barrier = self.cx.res_chunk.3 != self.cx.barrier_gen;
+        self.cx.res_chunk.3 = self.cx.barrier_gen;
+        s[8].fetch_add(barrier as u64, Relaxed);
+        // (A chunk ends before a new scope and after a command cutting it.)
+        if new_scope && self.cx.res_chunk.1 != 0 {
+            self.close_resolved_chunk(kind);
+        }
+        let c = &mut self.cx.res_chunk;
+        c.0 = c.0.rotate_left(7) ^ sig;
+        c.1 += 1;
+        c.2 |= rings != 0 || written;
+        if sig >> 60 == 0 {
+            self.close_resolved_chunk(kind);
+        }
+    }
+
+    fn close_resolved_chunk(&mut self, kind: usize) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let s = &RESOLVED_STATS[kind * 12..kind * 12 + 12];
+        let frame = super::FRAMES.load(Relaxed) as u64;
+        let (hash, n, unclean, _) = self.cx.res_chunk;
+        let same = {
+            let mut g = RESOLVED_SEEN.lock();
+            let m = g.get_or_insert_with(HashMap::new);
+            m.insert(hash ^ 0x5151, frame).is_some_and(|f| (1..=2).contains(&frame.saturating_sub(f)))
+        };
+        s[11].fetch_add(1, Relaxed);
+        if same {
+            s[9].fetch_add(n, Relaxed);
+            if !unclean {
+                s[10].fetch_add(n, Relaxed);
+            }
+        }
+        (self.cx.res_chunk.0, self.cx.res_chunk.1, self.cx.res_chunk.2) = (0, 0, false);
+    }
+
+    /// `tune batch_marks`: a draw or dispatch recorded: kept for `stall_report`,
+    /// with a time stamp after every n: all commands before it have finished
+    /// when it is there.
+    #[inline]
+    fn note_cmd(&mut self, shader: u64, groups: [u32; 3], kind: CmdKind) {
+        let every = self.cx.log_every;
+        if every == 0 {
+            return;
+        }
+        self.cx.cmd_log.push(CmdNote { shader, groups, kind });
+        let n = self.cx.cmd_log.len() as u32;
+        if n % every == 0 && n / every <= BATCH_MARKS {
+            let exec = self.cx.slots[self.cx.cur].exec;
+            unsafe { REC.cmd_write_timestamp(self.cx.cmd, vk::PipelineStageFlags::BOTTOM_OF_PIPE, exec, 1 + n / every) };
         }
     }
 
@@ -6917,6 +7128,8 @@ impl Renderer {
             batch: self.cx.batch,
             n_cmds,
             last_shader: self.cx.cur_shader,
+            cmd_log: std::mem::take(&mut self.cx.cmd_log),
+            log_every: std::mem::take(&mut self.cx.log_every),
         }
     }
 
@@ -7296,7 +7509,7 @@ impl Renderer {
             (queries, m)
         });
         let dev_batches = [(if g.recording { g.dring } else { vk::Buffer::null() }, g.batch), (if cs.recording { cs.dring } else { vk::Buffer::null() }, cs.batch)];
-        let note = BatchNote { cmds: g.n_cmds + cs.n_cmds, shader: if g.recording { g.last_shader } else { cs.last_shader }, bind: !waits.is_empty() };
+        let note = BatchNote { cmds: g.n_cmds + cs.n_cmds, shader: if g.recording { g.last_shader } else { cs.last_shader }, bind: !waits.is_empty(), every: g.log_every, log: g.cmd_log };
         push_completion(Completion { note, seq, inst: self.inst, fence, exec, ring_ptr: rings[0], ring_ptr_cs: rings[1], wb_cs, writebacks, wb_bits, dev_writes, mirror_writes, zc_writes, zc_reads, wb_mirror, actions, submitted: std::time::Instant::now(), profile, cpu_span: None, wb_span: None, dev_batches });
         // (In COMPLETIONS now: the view may forget them.)
         {
@@ -14732,6 +14945,25 @@ impl Renderer {
             let att = self.cx.rendering.as_ref().map(|r| (r.depth.map(|d| (d.key.base, d.key.layers, d.layer)), r.extent));
             oplog(self.inst, || format!("draw {:#x} {kind} n {count} i {} idx {index_addr:#x} vs {va:#x}/{vh:08x} ps {pa:#x}/{ph:08x} att {att:x?} memo {}", cp.command_pos(), cp.num_instances, self.cx.memo_draw));
         }
+        if crate::tune::get(crate::tune::REPEAT_STAT) >= 2 {
+            use std::hash::{Hash, Hasher};
+            let mut h = FxHasher::default();
+            (vk::Handle::as_raw(pipeline), vs.addr, count, cp.num_instances, regs.ctx(0xA102)).hash(&mut h);
+            if let Some((b, o, _)) = indexed {
+                if b != self.cx.ring.buffer {
+                    (vk::Handle::as_raw(b), o).hash(&mut h);
+                }
+            }
+            for r in [0xA094u32, 0xA095, 0xA10F, 0xA110, 0xA111, 0xA112, 0xA113, 0xA114, 0xA10C, 0xA10D, 0xA2DF, 0xA2E0, 0xA2E1, 0xA2E3] {
+                regs.ctx(r).hash(&mut h);
+            }
+            for a in colors.iter().flatten().chain(depth.iter()) {
+                (a.key.base, a.layer).hash(&mut h);
+            }
+            let head = h.finish();
+            let stage_list: smallvec::SmallVec<[&Prepared; 2]> = std::iter::once(vs).chain(ps.as_ref()).collect();
+            self.note_resolved(0, head, &set, &stage_list, !same, indirect_slot.is_some());
+        }
         let cmd = self.cx.cmd;
         unsafe {
             if let Some(s) = pslot {
@@ -14847,6 +15079,7 @@ impl Renderer {
         }
         let label_addr = ps.as_ref().map(|p| p.addr).unwrap_or(vs.addr);
         self.mark(|| format!("draw ps {label_addr:#x}"));
+        self.note_cmd(label_addr, [0; 3], CmdKind::Draw);
         self.perform_gpu_writebacks();
         self.draws += 1;
         self.cx.batch_cmds += 1;
@@ -16072,8 +16305,16 @@ impl Renderer {
                 }
             }
         }
+        if crate::tune::get(crate::tune::REPEAT_STAT) >= 2 {
+            use std::hash::{Hash, Hasher};
+            let mut h = FxHasher::default();
+            (vk::Handle::as_raw(pipeline), cs.addr, x, y, z).hash(&mut h);
+            let head = h.finish();
+            self.note_resolved(1, head, &set, &[&cs], false, args_slot.is_some());
+        }
         let regs = &cp.regs;
         let (sx, sy, sz) = (regs.sh(0x2E04), regs.sh(0x2E05), regs.sh(0x2E06));
+        let mut indirect_at = None;
         unsafe {
             if let Some(s) = pslot {
                 // (Still compiling: bound by the recorder once made.)
@@ -16090,6 +16331,14 @@ impl Renderer {
             if zero {
                 REC.cmd_dispatch(self.cx.cmd, 0, 0, 0);
             } else if let Some(slot) = args_slot {
+                if self.cx.log_every != 0 {
+                    if let Ok((log, _)) = indirect_log() {
+                        static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+                        let at = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % INDIRECT_LOG;
+                        indirect_at = Some(at);
+                        REC.cmd_copy_buffer(self.cx.cmd, self.cx.dring.buffer, log, &[vk::BufferCopy { src_offset: slot, dst_offset: at as u64 * 16, size: 12 }]);
+                    }
+                }
                 REC.cmd_dispatch_indirect(self.cx.cmd, self.cx.dring.buffer, slot);
             } else {
                 // Groups [s, end) per dimension; beyond the device's
@@ -16115,6 +16364,10 @@ impl Renderer {
         }
         // (SOTC_GPU_PROFILE: by queue; single-workgroup dispatches and those
         // behind a full barrier apart.)
+        match indirect_at {
+            Some(at) => self.note_cmd(cs.addr, [0, at, 0], CmdKind::Indirect),
+            None => self.note_cmd(cs.addr, [x, y, z], CmdKind::Dispatch),
+        }
         self.mark(|| format!("q{} cs {:#x}{}{}", cp.queue, cs.addr, if x.max(1) * y.max(1) * z.max(1) == 1 && args_slot.is_none() { " 1 group" } else { "" }, if need { " +barrier" } else { "" }));
         self.cx.barrier_needed = true; // (its accesses: `hz`)
         self.perform_gpu_writebacks();

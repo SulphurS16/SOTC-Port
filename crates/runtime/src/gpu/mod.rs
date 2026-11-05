@@ -599,6 +599,24 @@ fn watchdog() {
         if tick % 5 == 0 {
             render::loop_marks_poll();
         }
+        if tick % 50 == 0 && crate::tune::get(crate::tune::REPEAT_STAT) != 0 {
+            let v: Vec<u64> = cp::REPEAT_STATS.iter().map(|c| c.swap(0, Ordering::Relaxed)).collect();
+            let pc = |n: u64| n as f64 * 100.0 / v[0].max(1) as f64;
+            crate::info!(
+                "repeating commands (5 s): {} commands in {} runs, {} chunks; same bytes this frame {:.1}%, 1 frame ago {:.1}%, 2 {:.1}%, 3 {:.1}%, older {:.1}%, new {:.1}%; same but for user data {:.1}%; in streaks of 16+ {:.1}%; in runs seen 1-2 frames ago {:.1}%, chunks {:.1}%",
+                v[0], v[11], v[12], pc(v[8]), pc(v[1]), pc(v[2]), pc(v[3]), pc(v[4]), pc(v[5]), pc(v[6]), pc(v[7]), pc(v[9]), pc(v[10])
+            );
+        }
+        if tick % 50 == 0 && crate::tune::get(crate::tune::REPEAT_STAT) >= 2 {
+            let v: Vec<u64> = render::RESOLVED_STATS.iter().map(|c| c.swap(0, Ordering::Relaxed)).collect();
+            for (kind, s) in ["draws", "dispatches"].iter().zip(v.chunks_exact(12)) {
+                let pc = |n: u64| n as f64 * 100.0 / s[0].max(1) as f64;
+                crate::info!(
+                    "resolved {kind} (5 s): {} in {} chunks; signature seen 1-2 frames ago {:.1}%, without ring bindings {:.1}%; bindings {:.1} a command, ring {:.2}; writing buffers {:.1}%, new scope {:.1}%, indirect {:.1}%, after a barrier {:.1}%; in chunks seen {:.1}%, clean ones {:.1}%",
+                    s[0], s[11], pc(s[1]), pc(s[2]), s[3] as f64 / s[0].max(1) as f64, s[4] as f64 / s[0].max(1) as f64, pc(s[5]), pc(s[6]), pc(s[7]), pc(s[8]), pc(s[9]), pc(s[10])
+                );
+            }
+        }
         if tick % 300 == 0 && life::on() {
             crate::info!("{}", life::summary());
         }

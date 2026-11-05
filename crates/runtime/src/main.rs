@@ -807,7 +807,7 @@ fn poll_control(path: &Path, offset: &mut u64) {
             }
             "threads" => {
                 thread::dump_threads("control");
-                info!("{}", gpu::render::shared_state_report());
+                info!("{}", gpu::render::stall_report());
                 Ok(())
             }
             "fibers" => {

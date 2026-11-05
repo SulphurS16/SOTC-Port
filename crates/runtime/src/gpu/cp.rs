@@ -925,6 +925,99 @@ fn run_commands(s: &Stream, from: u64, end: u64) -> (Vec<u64>, u64, bool) {
     (after, c, at_end)
 }
 
+/// `tune repeat_stat`: how much of the graphics queue's run commands repeat
+/// earlier frames', hashing each command's packets (state and draw): the
+/// counts by how many frames ago the same bytes came last, and with the user
+/// data's values left out. 0 commands, 1-3 the same bytes 1-3 frames ago, 4
+/// older, 5 new, 6 structure seen within 3 frames, 7 in streaks of 16 or more
+/// repeating commands, 8 the same bytes earlier in the same frame, 9 in whole
+/// runs seen 1-2 frames ago, 10 in chunks (cut by content, ~16 commands each)
+/// seen 1-2 frames ago, 11 runs, 12 chunks.
+pub static REPEAT_STATS: [std::sync::atomic::AtomicU64; 13] = [const { std::sync::atomic::AtomicU64::new(0) }; 13];
+static REPEAT_SEEN: parking_lot::Mutex<Option<(FastSeen, FastSeen)>> = parking_lot::Mutex::new(None);
+type FastSeen = std::collections::HashMap<u64, u64>;
+
+fn repeat_note(s: &Stream, from: u64, after: &[u64]) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let frame = super::FRAMES.load(Relaxed) as u64;
+    let mut g = REPEAT_SEEN.lock();
+    let (bytes, shape) = g.get_or_insert_with(Default::default);
+    if bytes.len() > 1 << 22 {
+        bytes.clear();
+        shape.clear();
+    }
+    let mut prev = from;
+    let mut streak = 0u64;
+    let (mut run_hash, mut chunk_hash, mut chunk_n) = (0u64, 0u64, 0u64);
+    let seen = |m: &mut FastSeen, h: u64| m.insert(h ^ 0x5151, frame).is_some_and(|f| (1..=2).contains(&frame.saturating_sub(f)));
+    for &end in after {
+        let (mut h1, mut h2) = (0xcbf2_9ce4_8422_2325u64, 0xcbf2_9ce4_8422_2325u64);
+        let mix = |h: &mut u64, w: u32| {
+            *h ^= w as u64;
+            *h = h.wrapping_mul(0x0000_0100_0000_01B3);
+        };
+        let mut c = prev;
+        while c < end {
+            let hd = s.word(c);
+            mix(&mut h1, hd);
+            mix(&mut h2, hd);
+            let (n, opc) = if hd >> 30 == 3 { (((hd >> 16) & 0x3FFF) as u64 + 1, (hd >> 8) & 0xFF) } else if hd >> 30 == 0 { (((hd >> 16) & 0x3FFF) as u64 + 1, 0) } else { (0, 0) };
+            for k in 0..n {
+                let w = s.word(c + 4 + k * 4);
+                mix(&mut h1, w);
+                if opc != op::SET_SH_REG || k == 0 {
+                    mix(&mut h2, w);
+                }
+            }
+            c += 4 + n * 4;
+        }
+        prev = end;
+        REPEAT_STATS[0].fetch_add(1, Relaxed);
+        let last = bytes.insert(h1, frame);
+        let age = last.map(|f| frame.saturating_sub(f));
+        let slot = match age {
+            Some(0) => 8,
+            Some(1) => 1,
+            Some(2) => 2,
+            Some(3) => 3,
+            Some(_) => 4,
+            None => 5,
+        };
+        REPEAT_STATS[slot].fetch_add(1, Relaxed);
+        if shape.insert(h2, frame).is_some_and(|f| frame.saturating_sub(f) <= 3) {
+            REPEAT_STATS[6].fetch_add(1, Relaxed);
+        }
+        run_hash = run_hash.rotate_left(7) ^ h1;
+        chunk_hash = chunk_hash.rotate_left(7) ^ h1;
+        chunk_n += 1;
+        if h1 >> 60 == 0 {
+            REPEAT_STATS[12].fetch_add(1, Relaxed);
+            if seen(bytes, chunk_hash) {
+                REPEAT_STATS[10].fetch_add(chunk_n, Relaxed);
+            }
+            (chunk_hash, chunk_n) = (0, 0);
+        }
+        if slot <= 3 || slot == 8 {
+            streak += 1;
+        } else {
+            if streak >= 16 {
+                REPEAT_STATS[7].fetch_add(streak, Relaxed);
+            }
+            streak = 0;
+        }
+    }
+    if streak >= 16 {
+        REPEAT_STATS[7].fetch_add(streak, Relaxed);
+    }
+    if chunk_n != 0 && seen(bytes, chunk_hash) {
+        REPEAT_STATS[10].fetch_add(chunk_n, Relaxed);
+    }
+    REPEAT_STATS[11].fetch_add(1, Relaxed);
+    if seen(bytes, run_hash) {
+        REPEAT_STATS[9].fetch_add(after.len() as u64, Relaxed);
+    }
+}
+
 /// Parallel runs planned and chunks stopped (`gpu::par`; SOTC_PERF and the
 /// replay's summary): runs, chunks handed out, chunks stopped, commands the
 /// workers recorded.
@@ -944,6 +1037,9 @@ impl CommandProcessor {
     fn par_plan(&mut self, s: &Stream, from: u64, end: u64, hooks: &mut dyn Hooks) {
         let (after, run_end, at_end) = run_commands(s, from, end);
         self.par_seen = (from, run_end.max(from + 4));
+        if crate::tune::get(crate::tune::REPEAT_STAT) != 0 {
+            repeat_note(s, from, &after);
+        }
         let n = after.len();
         let k = super::par::workers().min(n / 32);
         if at_end || n < crate::tune::get(crate::tune::PAR_MIN).max(2) as usize || k == 0 {

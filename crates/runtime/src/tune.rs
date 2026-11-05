@@ -1889,8 +1889,15 @@ pub const WAIT_SPIN_NS: usize = 286;
 /// (`SOTC_LOOP_MARK`, 0; at start: translations change, compiled anew; logged
 /// as "shader loops past the iteration cap", "loop mark" names the programs).
 pub const LOOP_MARK: usize = 287;
+/// SOTC_PERF: how much of the graphics queue's commands repeats earlier
+/// frames' (`cp::REPEAT_STATS`; `SOTC_REPEAT_STAT`, 0).
+pub const REPEAT_STAT: usize = 288;
+/// Commands between a batch's time stamps, its draws and dispatches logged, the
+/// indirect dispatches' arguments copied to the host: how far a batch got when
+/// the GPU hung, in the stall report (`SOTC_BATCH_MARKS`, 0: none).
+pub const BATCH_MARKS: usize = 289;
 
-const TABLE: [(&str, &str, i64); 288] = [
+const TABLE: [(&str, &str, i64); 290] = [
     ("inbatch", "SOTC_INBATCH_WAITS", 1),
     ("batch_max", "SOTC_BATCH_MAX", 128),
     ("batch_idle", "SOTC_BATCH_IDLE", 64),
@@ -2179,6 +2186,8 @@ const TABLE: [(&str, &str, i64); 288] = [
     ("wait_submitted", "SOTC_WAIT_SUBMITTED", 1),
     ("wait_spin_ns", "SOTC_WAIT_SPIN_NS", 50000),
     ("loop_mark", "SOTC_LOOP_MARK", 0),
+    ("repeat_stat", "SOTC_REPEAT_STAT", 0),
+    ("batch_marks", "SOTC_BATCH_MARKS", 0),
 ];
 const UNSET: i64 = i64::MIN;
 static VALUES: [AtomicI64; TABLE.len()] = [const { AtomicI64::new(UNSET) }; TABLE.len()];
