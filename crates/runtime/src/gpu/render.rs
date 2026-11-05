@@ -4645,8 +4645,21 @@ pub fn stall_report() -> String {
                     }
                 };
                 let recorded = super::rec::submit_time(b.seq).map_or("not yet submitted to the driver".to_string(), |t| format!("{} ms in the driver", now.saturating_duration_since(t).as_millis()));
+                // (Its start and end on the GPU's clock, microseconds, "-" when not
+                // reached: a batch that began and did not end hangs inside; one
+                // that did not begin is held before it, by a wait or by the
+                // batch before. A batch the GPU has not reached still shows its
+                // slot's previous stamps: older than the batch before's.)
+                let mut stamps = [[0u64; 2]; 2];
+                let run = if b.exec == vk::QueryPool::null() {
+                    String::new()
+                } else {
+                    let _ = unsafe { c.device.get_query_pool_results(b.exec, 0, &mut stamps, vk::QueryResultFlags::TYPE_64 | vk::QueryResultFlags::WITH_AVAILABILITY) };
+                    let us = |s: [u64; 2]| if s[1] != 0 { (((s[0] as f64 * c.limits.timestamp_period as f64) / 1000.0) as u64 % 1_000_000_000).to_string() } else { "-".to_string() };
+                    format!(", GPU {} to {}", us(stamps[0]), us(stamps[1]))
+                };
                 format!(
-                    "#{} inst {} fence {fence}, {} commands, last shader {:#x}{}, {} ms old, {recorded}",
+                    "#{} inst {} fence {fence}{run}, {} commands, last shader {:#x}{}, {} ms old, {recorded}",
                     b.seq,
                     b.inst,
                     b.note.cmds,
