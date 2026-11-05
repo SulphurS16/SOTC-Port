@@ -2238,6 +2238,7 @@ struct Closed {
     last_shader: u64,
     /// `tune batch_marks`: those commands.
     cmd_log: Vec<CmdNote>,
+    cmd_marks: Vec<u16>,
     log_every: u32,
 }
 
@@ -2248,10 +2249,13 @@ struct BatchNote {
     cmds: u64,
     shader: u64,
     bind: bool,
-    /// `tune batch_marks`: its draws and dispatches in order.
+    /// `tune batch_marks`: its draws, dispatches and the like in order.
     log: Vec<CmdNote>,
-    /// Commands between its time stamps (`Renderer::note_cmd`; 0: none).
-    every: u32,
+    /// Commands logged when each of its time stamps was written
+    /// (`Renderer::note_cmd`).
+    marks: Vec<u16>,
+    /// Whether the batch was logged.
+    logged: bool,
 }
 
 /// Draws a multi-draw takes at most (`Renderer::try_multi`).
@@ -2305,6 +2309,12 @@ enum CmdKind {
     Draw,
     Dispatch,
     Indirect,
+    /// The kernel validating an indirect dispatch's arguments.
+    Args,
+    /// The page copies of a batch's end.
+    DirtyCopies,
+    /// The whole-range copies of a batch's end.
+    WriteBacks,
 }
 
 /// `tune repeat_stat` 2: how much of what commands resolve to repeats earlier
@@ -2352,7 +2362,8 @@ const INDIRECT_LOG: u32 = 4096;
 
 /// `tune batch_marks`: where the arguments of the last indirect dispatches
 /// are copied before each dispatch runs (a host buffer: readable while the GPU
-/// hangs), 16 bytes each.
+/// hangs), 16 bytes each: all ones until the copy has run, so the entries also
+/// tell how far the GPU got.
 fn indirect_log() -> Result<(vk::Buffer, usize), String> {
     static BUF: std::sync::OnceLock<Result<(vk::Buffer, usize), String>> = std::sync::OnceLock::new();
     BUF.get_or_init(|| {
@@ -2881,6 +2892,18 @@ fn push_completion(mut c: Completion) {
     c.cpu_span = spans.reduce(|x, y| (x.0.min(y.0), x.1.max(y.1)));
     c.wb_span = c.writebacks.iter().map(|&(w, _, n)| (w, w + n)).chain(c.zc_writes.iter().map(|&(w, n)| (w, w + n))).reduce(|x, y| (x.0.min(y.0), x.1.max(y.1)));
     inflight_count(&c, true);
+    if crate::tune::get(crate::tune::WB_CENSUS) != 0 {
+        let mut m = WB_CENSUS.lock();
+        m.0 += 1;
+        m.1 += !c.writebacks.is_empty() as u64;
+        for (k, w) in c.writebacks.iter().enumerate() {
+            let e = m.2.entry(w.0).or_default();
+            e.0 += 1;
+            e.1 = e.1.max(w.2);
+            e.2 += w.2;
+            e.3 |= c.wb_mirror.get(k).copied().unwrap_or(false);
+        }
+    }
     COMPLETIONS.lock().push_back(std::sync::Arc::new(c));
     COMPLETIONS_CV.notify_one();
     // (Its end-of-pipe writes now meet waits in GPU order: `pending_label_value`.)
@@ -3001,6 +3024,13 @@ pub fn try_early_eop() {
         if st.1 >= seq {
             return;
         }
+    }
+    {
+        // (The completion thread may be performing them already.)
+        let mut st = EARLY_STATE.lock();
+        if st.1 >= seq {
+            return;
+        }
         st.0 = seq;
     }
     super::timeline::performing(Some(c.inst));
@@ -3010,6 +3040,28 @@ pub fn try_early_eop() {
     super::timeline::performing(None);
     labels_changed();
     EARLY_DONE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// `tune wb_census`: batches, those with eager write-backs, and per range
+/// start its write-backs, largest size, bytes and whether of mirror data.
+static WB_CENSUS: Mutex<(u64, u64, std::collections::BTreeMap<u64, (u64, u64, u64, bool)>)> = Mutex::new((0, 0, std::collections::BTreeMap::new()));
+
+/// The report of `tune wb_census` since the last one.
+pub fn wb_census_report() -> Option<String> {
+    let (n, with, map) = {
+        let mut g = WB_CENSUS.lock();
+        if g.0 == 0 {
+            return None;
+        }
+        (std::mem::take(&mut g.0), std::mem::take(&mut g.1), std::mem::take(&mut g.2))
+    };
+    let total: u64 = map.values().map(|e| e.0).sum();
+    let bytes: u64 = map.values().map(|e| e.2).sum();
+    let mut v: Vec<(u64, (u64, u64, u64, bool))> = map.into_iter().collect();
+    v.sort_by(|a, b| b.1.0.cmp(&a.1.0));
+    let ranges = v.len();
+    let top: Vec<String> = v.iter().take(24).map(|&(a, (k, s, _, m))| format!("{a:#x}+{s:#x} x{k}{} ({})", if m { "" } else { " copy" }, super::lazywb::describe(a, s))).collect();
+    Some(format!("eager write-backs since the last report: {n} batches, {with} with write-backs, {total} write-backs of {ranges} ranges, {} MiB: {}", bytes >> 20, top.join("; ")))
 }
 
 /// (Batch whose actions `try_early_eop` performed, batch whose actions the
@@ -3041,6 +3093,14 @@ fn completion_thread() {
         let mut gpu_ms: Option<(f64, f64)> = None;
         if c.fence != vk::Fence::null() {
             super::rec::wait_submitted(c.seq);
+            let spin = crate::tune::get(crate::tune::COMPLETE_SPIN_US);
+            if spin > 0 {
+                let t0 = std::time::Instant::now();
+                let spin = std::time::Duration::from_micros(spin as u64);
+                while t0.elapsed() < spin && unsafe { ctx().device.get_fence_status(c.fence) } != Ok(true) {
+                    std::hint::spin_loop();
+                }
+            }
             if let Err(e) = unsafe { ctx().device.wait_for_fences(&[c.fence], true, 10_000_000_000) } {
                 crate::error!("render wait: {e} (GPU hang or device lost)");
                 if e == vk::Result::ERROR_DEVICE_LOST {
@@ -3071,6 +3131,9 @@ fn completion_thread() {
                     let period = ctx().limits.timestamp_period as f64;
                     let ns = (ts[1].saturating_sub(ts[0]) as f64 * period) as u64;
                     GPU_EXEC_NS.fetch_add(ns, std::sync::atomic::Ordering::Relaxed);
+                    if c.note.logged && ns >= SLOW_BATCH_NS {
+                        slow_batch_report(&c, ts, ns);
+                    }
                     let gap = if prev_end != 0 && ts[0] > prev_end { (ts[0] - prev_end) as f64 * period / 1e6 } else { 0.0 };
                     gpu_ms = Some((ns as f64 / 1e6, gap));
                     if perf_on() {
@@ -3265,11 +3328,13 @@ fn completion_thread() {
         // completed, against the graphics CP's submission lines.)
         if crate::tune::get(crate::tune::SUB_TRACE) > 0 {
             let sent = super::rec::submit_time(c.seq).unwrap_or(c.submitted);
-            let w: Vec<String> = c.actions.iter().take(4).map(|a| format!("{:#x}={:#x}{}", a.addr, a.lo, if a.interrupt { "!" } else { "" })).collect();
+            let w: Vec<String> = c.actions.iter().filter(|a| a.data_sel <= 2).take(32).map(|a| format!("{:#x}={:#x}{}{}", a.addr, a.lo, if a.interrupt { "!" } else { "" }, if a.gfx { "g" } else { "" })).collect();
             let (g, gap) = gpu_ms.unwrap_or((0.0, 0.0));
             crate::info!(
-                "sub_trace: batch {} done {:.2} ms after its submit (on the GPU {g:.2} ms after {gap:.2} ms idle; fence waited {:.2} ms, write-backs {:.2} ms, {} bytes): {} end-of-pipe actions {}",
+                "sub_trace: batch {} ({} commands, last shader {:#x}) done {:.2} ms after its submit (on the GPU {g:.2} ms after {gap:.2} ms idle; fence waited {:.2} ms, write-backs {:.2} ms, {} bytes): {} end-of-pipe actions {}",
                 c.seq,
+                c.note.cmds,
+                c.note.shader,
                 sent.elapsed().as_secs_f64() * 1e3,
                 (tw - tf).as_secs_f64() * 1e3,
                 tw.elapsed().as_secs_f64() * 1e3,
@@ -3806,9 +3871,11 @@ pub(super) struct BatchCtx {
     prep_vs: u64,
     /// Commands recorded in the current batch.
     batch_cmds: u64,
-    /// `tune batch_marks`: those commands, and the commands between time
-    /// stamps for this batch (0: none).
+    /// `tune batch_marks`: those commands, the commands logged at each time
+    /// stamp, and the draws between time stamps for this batch (0: none;
+    /// dispatches get one each).
     cmd_log: Vec<CmdNote>,
+    cmd_marks: Vec<u16>,
     log_every: u32,
     /// `Renderer::try_multi`.
     multi: Option<MultiDraw>,
@@ -4088,6 +4155,9 @@ pub struct Renderer {
     gfx_pipes: FastMap<GfxKey, Pipe>,
     cs_pipes: FastMap<u64, Pipe>,
     /// Barriers before dispatches emitted, and skipped by the tracking.
+    /// `tune args_trust`: per queue, what the dispatch before wrote when it
+    /// was the title's argument kernel ([lo, hi)).
+    args_written: [(u64, u64); 64],
     pub hz_stats: (u64, u64),
     /// Why those barriers were needed (SOTC_PERF): indirect arguments,
     /// untracked resources, conflicting accesses; and by the render.rs line
@@ -4795,34 +4865,75 @@ pub fn loop_marks_poll() {
 /// When the GPU has stopped making progress (the watchdog): what is in
 /// flight -- each queued batch's number, renderer, fence state and age,
 /// oldest first -- and the shared state, while the driver has not reset yet.
+/// A batch this long on the GPU is reported (`tune batch_marks`).
+const SLOW_BATCH_NS: u64 = 20_000_000;
+
+/// One logged command as text.
+fn cmd_text(n: &CmdNote, args: Option<usize>) -> String {
+    match n.kind {
+        CmdKind::Draw => format!("draw ps {:#x}", n.shader),
+        CmdKind::Dispatch => format!("cs {:#x} {}x{}x{}", n.shader, n.groups[0], n.groups[1], n.groups[2]),
+        CmdKind::Indirect => {
+            let g = args.map_or([0; 3], |p| unsafe { std::ptr::read_volatile((p as *const [u32; 3]).byte_add(n.groups[1] as usize * 16)) });
+            if g[0] == u32::MAX {
+                format!("cs {:#x} indirect (its arguments not copied yet)", n.shader)
+            } else {
+                format!("cs {:#x} indirect {}x{}x{}", n.shader, g[0], g[1], g[2])
+            }
+        }
+        CmdKind::Args => format!("the arguments kernel of {:#x}", n.shader),
+        CmdKind::DirtyCopies => format!("{} page copies", n.groups[0]),
+        CmdKind::WriteBacks => format!("{} write-back copies", n.groups[0]),
+    }
+}
+
+/// A batch that took long on the GPU: its slowest stretch between time stamps
+/// and the commands in it (`tune batch_marks`). What ends a hang short of the
+/// driver's reset leaves its kernel here.
+fn slow_batch_report(c: &Completion, ts: [u64; 2], ns: u64) {
+    static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let k = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if k >= 64 && !k.is_power_of_two() {
+        return;
+    }
+    let (at, log) = (&c.note.marks, &c.note.log);
+    let mut marks = vec![0u64; at.len()];
+    if !marks.is_empty() && unsafe { ctx().device.get_query_pool_results(c.exec, 2, &mut marks, vk::QueryResultFlags::TYPE_64) }.is_err() {
+        return;
+    }
+    let period = ctx().limits.timestamp_period as f64;
+    // (Stretch i ends at mark i, the last at the batch's end.)
+    let (mut slowest, mut from, mut prev) = (0u64, 0usize, ts[0]);
+    for (i, &m) in marks.iter().chain(std::iter::once(&ts[1])).enumerate() {
+        let d = m.saturating_sub(prev);
+        if d > slowest {
+            (slowest, from) = (d, i);
+        }
+        prev = prev.max(m);
+    }
+    let args = indirect_log().ok().map(|(_, p)| p);
+    let a = if from == 0 { 0 } else { at[from - 1] as usize }.min(log.len());
+    let z = at.get(from).map_or(log.len(), |&m| m as usize).min(log.len());
+    let list: Vec<String> = log[a..z].iter().map(|n| cmd_text(n, args)).collect();
+    crate::warn!("slow batch #{}: {:.1} ms on the GPU, {} commands; {:.1} ms of it in commands {a}..{z}: {}", c.seq, ns as f64 / 1e6, log.len(), slowest as f64 * period / 1e6, list.join(", "));
+}
+
 /// `tune batch_marks`: how far a batch that began and did not end got, and
 /// the commands after its last time stamp: one of them has not finished.
 fn hung_commands(b: &Completion) -> String {
-    let (every, log) = (b.note.every as usize, &b.note.log);
-    if every == 0 || log.is_empty() {
+    let (at, log) = (&b.note.marks, &b.note.log);
+    if log.is_empty() {
         return String::new();
     }
     let c = ctx();
-    let n = (log.len() / every).min(BATCH_MARKS as usize);
-    let mut marks = vec![[0u64; 2]; n];
-    if n != 0 {
+    let mut marks = vec![[0u64; 2]; at.len()];
+    if !marks.is_empty() {
         let _ = unsafe { c.device.get_query_pool_results(b.exec, 2, &mut marks, vk::QueryResultFlags::TYPE_64 | vk::QueryResultFlags::WITH_AVAILABILITY) };
     }
-    let reached = marks.iter().rposition(|s| s[1] != 0).map_or(0, |k| k + 1);
-    let from = reached * every;
-    let to = log.len().min(from + every);
+    let from = marks.iter().rposition(|s| s[1] != 0).map_or(0, |k| at[k] as usize).min(log.len());
+    let to = log.len().min(from + 12);
     let args = indirect_log().ok().map(|(_, p)| p);
-    let list: Vec<String> = log[from..to]
-        .iter()
-        .map(|n| match n.kind {
-            CmdKind::Draw => format!("draw ps {:#x}", n.shader),
-            CmdKind::Dispatch => format!("cs {:#x} {}x{}x{}", n.shader, n.groups[0], n.groups[1], n.groups[2]),
-            CmdKind::Indirect => {
-                let g = args.map_or([0; 3], |p| unsafe { std::ptr::read_volatile((p as *const [u32; 3]).byte_add(n.groups[1] as usize * 16)) });
-                format!("cs {:#x} indirect {}x{}x{}", n.shader, g[0], g[1], g[2])
-            }
-        })
-        .collect();
+    let list: Vec<String> = log[from..to].iter().map(|n| cmd_text(n, args)).collect();
     format!(" (reached command {from} of {}; next: {})", log.len(), list.join(", "))
 }
 
@@ -5313,6 +5424,7 @@ fn new_batch_ctx(c: &'static super::vk::Ctx, ring_bytes: u64, dring_bytes: u64, 
                 prep_vs: 0,
                 batch_cmds: 0,
                 cmd_log: Vec::new(),
+                cmd_marks: Vec::new(),
                 log_every: 0,
                 res_chunk: (0, 0, false, 0),
                 multi: None,
@@ -6562,9 +6674,9 @@ impl Renderer {
         (self.cx.res_chunk.0, self.cx.res_chunk.1, self.cx.res_chunk.2) = (0, 0, false);
     }
 
-    /// `tune batch_marks`: a draw or dispatch recorded: kept for `stall_report`,
-    /// with a time stamp after every n: all commands before it have finished
-    /// when it is there.
+    /// `tune batch_marks`: a draw, dispatch or the like recorded: kept for
+    /// `stall_report`, with a time stamp after each dispatch and every n draws:
+    /// all commands before it have finished when it is there.
     #[inline]
     fn note_cmd(&mut self, shader: u64, groups: [u32; 3], kind: CmdKind) {
         let every = self.cx.log_every;
@@ -6573,9 +6685,11 @@ impl Renderer {
         }
         self.cx.cmd_log.push(CmdNote { shader, groups, kind });
         let n = self.cx.cmd_log.len() as u32;
-        if n % every == 0 && n / every <= BATCH_MARKS {
+        let k = self.cx.cmd_marks.len() as u32;
+        if (kind != CmdKind::Draw || n - self.cx.cmd_marks.last().map_or(0, |&m| m as u32) >= every) && k < BATCH_MARKS {
             let exec = self.cx.slots[self.cx.cur].exec;
-            unsafe { REC.cmd_write_timestamp(self.cx.cmd, vk::PipelineStageFlags::BOTTOM_OF_PIPE, exec, 1 + n / every) };
+            unsafe { REC.cmd_write_timestamp(self.cx.cmd, vk::PipelineStageFlags::BOTTOM_OF_PIPE, exec, 2 + k) };
+            self.cx.cmd_marks.push(n.min(u16::MAX as u32) as u16);
         }
     }
 
@@ -6718,6 +6832,7 @@ impl Renderer {
         modules: FastMap::default(),
         gfx_pipes: FastMap::default(),
         cs_pipes: FastMap::default(),
+        args_written: [(0, 0); 64],
         hz_stats: (0, 0),
         hz_reasons: [0; 3],
         hz_other_lines: FastMap::default(),
@@ -7179,6 +7294,7 @@ impl Renderer {
                     p.bits = None;
                 }
             }
+            self.note_cmd(0, [pending.iter().filter(|p| p.bits.is_some()).count() as u32, 0, 0], CmdKind::DirtyCopies);
             let mut srcs: smallvec::SmallVec<[vk::Buffer; 4]> = pending.iter().filter(|p| p.bits.is_none()).map(|p| p.dev_buf).collect();
             srcs.sort_unstable();
             srcs.dedup();
@@ -7188,6 +7304,7 @@ impl Renderer {
                     let regions: Vec<vk::BufferCopy> = pending.iter().filter(|p| p.dev_buf == src && p.bits.is_none()).map(|p| vk::BufferCopy { src_offset: p.dev_off, dst_offset: p.host_off, size: p.size }).collect();
                     REC.cmd_copy_buffer(self.cx.cmd, src, self.cx.ring.buffer, &regions);
                 }
+                self.note_cmd(0, [pending.iter().filter(|p| p.bits.is_none()).count() as u32, 0, 0], CmdKind::WriteBacks);
                 REC.cmd_pipeline_barrier(self.cx.cmd, vk::PipelineStageFlags::TRANSFER | vk::PipelineStageFlags::COMPUTE_SHADER, vk::PipelineStageFlags::HOST, vk::DependencyFlags::empty(), &[mb], &[], &[]);
             }
             self.mark(|| "buffer write-back copies".into());
@@ -7241,6 +7358,7 @@ impl Renderer {
             n_cmds,
             last_shader: self.cx.cur_shader,
             cmd_log: std::mem::take(&mut self.cx.cmd_log),
+            cmd_marks: std::mem::take(&mut self.cx.cmd_marks),
             log_every: std::mem::take(&mut self.cx.log_every),
         }
     }
@@ -7518,7 +7636,11 @@ impl Renderer {
             zc_reads.insert(lo, hi);
         }
         let lazy = g.lazy.max(cs.lazy);
-        let early = crate::tune::get(crate::tune::EARLY_EOP) != 0 && actions.iter().any(|a| a.interrupt && a.gfx);
+        let early = match crate::tune::get(crate::tune::EARLY_EOP) {
+            0 => false,
+            1 => actions.iter().any(|a| a.interrupt && a.gfx),
+            _ => !actions.is_empty(),
+        };
         let rings = [g.ring_ptr, cs.ring_ptr];
         if !g.recording && !cs.recording {
             self.select_ctx(was_cs);
@@ -7621,7 +7743,7 @@ impl Renderer {
             (queries, m)
         });
         let dev_batches = [(if g.recording { g.dring } else { vk::Buffer::null() }, g.batch), (if cs.recording { cs.dring } else { vk::Buffer::null() }, cs.batch)];
-        let note = BatchNote { cmds: g.n_cmds + cs.n_cmds, shader: if g.recording { g.last_shader } else { cs.last_shader }, bind: !waits.is_empty(), every: g.log_every, log: g.cmd_log };
+        let note = BatchNote { cmds: g.n_cmds + cs.n_cmds, shader: if g.recording { g.last_shader } else { cs.last_shader }, bind: !waits.is_empty(), logged: g.log_every != 0, log: g.cmd_log, marks: g.cmd_marks };
         push_completion(Completion { note, seq, inst: self.inst, fence, exec, ring_ptr: rings[0], ring_ptr_cs: rings[1], wb_cs, writebacks, wb_bits, dev_writes, mirror_writes, zc_writes, zc_reads, wb_mirror, actions, submitted: std::time::Instant::now(), profile, cpu_span: None, wb_span: None, dev_batches });
         // (In COMPLETIONS now: the view may forget them.)
         {
@@ -8852,7 +8974,7 @@ impl Renderer {
         }
         let ext = crate::tune::get(crate::tune::ELIDE_EXT);
         match u {
-            shaders::Utility::Pattern { .. } => Ok(false),
+            shaders::Utility::Pattern { .. } | shaders::Utility::ArgsPrep { .. } => Ok(false),
             shaders::Utility::Copy { src, dst } => {
                 let (ResolvedRes::Buffer(sv), ResolvedRes::Buffer(dv)) = (&cs.resources[src], &cs.resources[dst]) else { return Ok(false) };
                 if sv.stride != 4 || dv.stride != 4 || sv.dfmt != 4 || dv.dfmt != 4 {
@@ -10747,7 +10869,7 @@ impl Renderer {
     /// Allocates the VRAM mirror window [lo, hi) (all pages not yet current).
     fn vcache_new_window(&mut self, lo: u64, hi: u64) -> Option<()> {
         {
-            let usage = vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST | vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::INDEX_BUFFER;
+            let usage = vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST | vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::INDEX_BUFFER | vk::BufferUsageFlags::INDIRECT_BUFFER;
             let made = if sparse_mirrors() {
                 // (Rounded to 1 MiB, a multiple of any block size: the last
                 // block is bound whole.)
@@ -13213,6 +13335,11 @@ impl Renderer {
                                     && self.cx.writebacks.iter().any(|w| !w.mirror && w.base < v.base + size && v.base < w.base + w.size)
                                     && self.mirror_forwards(&[(v.base, v.base + size)], vk::Buffer::null()).is_none()
                                 {
+                                    static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+                                    if N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 16 {
+                                        let w: Vec<String> = self.cx.writebacks.iter().filter(|w| !w.mirror && w.base < v.base + size && v.base < w.base + w.size).take(4).map(|w| format!("{:#x}+{:#x}", w.base, w.size)).collect();
+                                        crate::info!("binding {:#x}+{size:#x} of shader {:#x} (binding {}) waits for this batch: its write-backs {} forward not (reason {}), written {}", v.base, p.addr, b.binding, w.join(" "), FWD_FAIL.get(), buffer_written(p, i));
+                                    }
                                     self.flush_for(1);
                                 }
                             }
@@ -16180,6 +16307,13 @@ impl Renderer {
 
     fn dispatch_inner(&mut self, cp: &CommandProcessor, x: u32, y: u32, z: u32, indirect: Option<u64>) -> Result<bool, String> {
         let pre = self.cx.pre_cs.take();
+        // (Only for the dispatch right after it on its queue.)
+        let args_before = std::mem::take(&mut self.args_written[cp.queue as usize & 63]);
+        // (No workgroups: nothing runs, nothing to bind. The title's direct
+        // dispatches of counts it found to be 0, ~20 a frame in the Shrine.)
+        if indirect.is_none() && x as u64 * y as u64 * z as u64 == 0 {
+            return Ok(true);
+        }
         self.cx.declined_cs = None;
         self.cx.work_seq += 1;
         self.cx.draw_targets.clear();
@@ -16310,7 +16444,7 @@ impl Renderer {
                 self.dispatches += 1;
                 if trace_frame() {
                     let dst = match u {
-                        shaders::Utility::Copy { dst, .. } | shaders::Utility::Fill { dst, .. } | shaders::Utility::Pattern { dst, .. } => dst,
+                        shaders::Utility::Copy { dst, .. } | shaders::Utility::Fill { dst, .. } | shaders::Utility::Pattern { dst, .. } | shaders::Utility::ArgsPrep { dst } => dst,
                     };
                     let target = match cs.resources.get(dst) {
                         Some(ResolvedRes::Buffer(v)) => format!("{:#x}+{:#x}", v.base, v.num_records as u64 * v.stride.max(1) as u64),
@@ -16444,7 +16578,7 @@ impl Renderer {
                 // (Before the descriptors: nothing of the dispatch is recorded yet
                 // when this declines.)
                 let args_slot = match indirect {
-                    Some(a) => match self.indirect_args(a)? {
+                    Some(a) => match self.indirect_args(a, args_before.0 <= a && a + 12 <= args_before.1)? {
                         Some(slot) => Some(slot),
                         None => {
                             self.cx.declined_cs = Some(cs);
@@ -16606,16 +16740,17 @@ impl Renderer {
             let zero = zm != 0 && args_slot.is_none() && (zm >> cp.queue.min(29)) & 1 != 0 && (zm & (1 << 30) == 0 || x.max(1) * y.max(1) * z.max(1) == 1);
             if zero {
                 REC.cmd_dispatch(self.cx.cmd, 0, 0, 0);
-            } else if let Some(slot) = args_slot {
+            } else if let Some((abuf, slot)) = args_slot {
                 if self.cx.log_every != 0 {
-                    if let Ok((log, _)) = indirect_log() {
+                    if let Ok((log, entries)) = indirect_log() {
                         static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
                         let at = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % INDIRECT_LOG;
                         indirect_at = Some(at);
-                        REC.cmd_copy_buffer(self.cx.cmd, self.cx.dring.buffer, log, &[vk::BufferCopy { src_offset: slot, dst_offset: at as u64 * 16, size: 12 }]);
+                        std::ptr::write_volatile((entries as *mut u32).add(at as usize * 4), u32::MAX);
+                        REC.cmd_copy_buffer(self.cx.cmd, abuf, log, &[vk::BufferCopy { src_offset: slot, dst_offset: at as u64 * 16, size: 12 }]);
                     }
                 }
-                REC.cmd_dispatch_indirect(self.cx.cmd, self.cx.dring.buffer, slot);
+                REC.cmd_dispatch_indirect(self.cx.cmd, abuf, slot);
             } else {
                 // Groups [s, end) per dimension; beyond the device's
                 // group-count limit (65,535 on many GPUs) in parts.
@@ -16645,6 +16780,11 @@ impl Renderer {
             None => self.note_cmd(cs.addr, [x, y, z], CmdKind::Dispatch),
         }
         self.mark(|| format!("q{} cs {:#x}{}{}", cp.queue, cs.addr, if x.max(1) * y.max(1) * z.max(1) == 1 && args_slot.is_none() { " 1 group" } else { "" }, if need { " +barrier" } else { "" }));
+        if let Some(shaders::Utility::ArgsPrep { dst }) = cs.utility {
+            if let ResolvedRes::Buffer(v) = &cs.resources[dst] {
+                self.args_written[cp.queue as usize & 63] = (v.base, v.base + v.size());
+            }
+        }
         self.cx.barrier_needed = true; // (its accesses: `hz`)
         self.perform_gpu_writebacks();
         self.dispatches += 1;
@@ -17301,8 +17441,15 @@ impl Renderer {
     /// device-ring slot for vkCmdDispatchIndirect. Returns the slot, or None
     /// when not possible here (memory not importable, descriptor pool or
     /// device ring exhausted).
-    fn indirect_args(&mut self, addr: u64) -> Result<Option<u64>, String> {
+    fn indirect_args(&mut self, addr: u64, trusted: bool) -> Result<Option<(vk::Buffer, u64)>, String> {
         let c = ctx();
+        // (`tune args_trust`: read where the title's argument kernel wrote
+        // them, a barrier from here at the dispatch.)
+        if trusted && crate::tune::get(crate::tune::ARGS_TRUST) != 0 && ctx().ext_host.is_none() {
+            if let Some((buf, off)) = self.device_copy_of(addr, 12).filter(|&(_, o)| o % 4 == 0) {
+                return Ok(Some((buf, off)));
+            }
+        }
         // Rejections since the last look (the kernel counts them).
         if let Some((_, _, p)) = self.indirect_diag {
             let d = |i: usize| unsafe { std::ptr::read_volatile((p as *const u32).add(i)) };
@@ -17353,13 +17500,14 @@ impl Renderer {
             REC.cmd_push_constants(self.cx.cmd, layout, vk::ShaderStageFlags::COMPUTE, 0, &bytes);
             REC.cmd_dispatch(self.cx.cmd, 1, 1, 1);
         }
+        self.note_cmd(self.cx.cur_shader, [0; 3], CmdKind::Args);
         unordered!(self);
         // (Read in place: CP writes of the arguments wait for this batch.)
         if ctx().ext_host.is_some() {
             self.zc_read(addr, addr + 12);
         }
         self.mark(|| "indirect dispatch arguments".into());
-        Ok(Some(slot))
+        Ok(Some((self.cx.dring.buffer, slot)))
     }
 
     fn indirect_draw_pipe(&mut self) -> Result<(vk::DescriptorSetLayout, vk::PipelineLayout, vk::Pipeline), String> {
@@ -18173,6 +18321,10 @@ impl Renderer {
         let c = ctx();
         let Some(cond) = c.cond_render.as_ref() else { return meta_decline("no conditional rendering") };
         if crate::tune::get(crate::tune::META_GPU) == 0 || key.layers > 1 || msize < 128 || msize % 4 != 0 || mbase % 4 != 0 || msize / 4 > u32::MAX as u64 {
+            static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            if N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 16 {
+                crate::info!("fast clear on the CPU: image {:#x} {}x{} {:?} layers {} slot {slot:?}, metadata {mbase:#x}+{msize:#x}", key.base, key.width, key.height, key.format, key.layers);
+            }
             return meta_decline("layered, tiny or unaligned metadata");
         }
         // Without the import (the default) the probe reads the metadata in

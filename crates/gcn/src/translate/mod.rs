@@ -1482,11 +1482,13 @@ pub fn plan_survey(code: &[Inst]) -> Result<String, String> {
 /// Loop iterations an invocation may run before its loops are left (a safety
 /// net: a branch decided wrongly for a whole workgroup in wave mode, or a loop
 /// bound or list read from data the title has not written yet, must not hold
-/// the GPU until the driver resets it; legitimate loops run far fewer). At
-/// ~300 ns an iteration with a dependent load: a third of a second, well
-/// short of the driver's two seconds. It bounds one invocation: a dispatch
-/// whose waves all run to it can still take longer.
-pub const LOOP_CAP: u32 = 1 << 20;
+/// the GPU until the driver resets it; legitimate loops run far fewer: none
+/// reached it in a survey of every area with `tune loop_mark`). At ~300 ns an
+/// iteration with a dependent load, ~2 us with atomics: 20-130 ms. It bounds one
+/// invocation, and a dispatch's waves run in turns: a big dispatch whose waves
+/// all run to it takes many times that: short of the driver's two seconds only
+/// with a cap this low (2^20 with atomics: ~2 s for a single wave).
+pub const LOOP_CAP: u32 = 1 << 16;
 /// Whether `ins` may write EXEC (conservatively: any scalar destination
 /// field naming exec_lo/exec_hi counts, also where the encoding has none).
 pub fn may_write_exec(ins: &Inst) -> bool {

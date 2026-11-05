@@ -226,6 +226,23 @@ fn vblank_thread() {
                 FLIP_CV.notify_all();
             }
         }
+        // (The title's next frame starts from this event: it does not wait
+        // for our presenting, ~1-2 ms with the renderer's lock.)
+        let raise = |fired: &mut Vec<(u64, u64, i64)>| {
+            if !fired.is_empty() {
+                // (SOTC_PERF frame boundary: when the title learns of the flip.)
+                crate::gpu::FLIP_EVENT_NS.store(crate::gpu::render::tail_ns(), std::sync::atomic::Ordering::Release);
+            }
+            for (eq, _ud, arg) in fired.drain(..) {
+                if let Some(q) = unsafe { crate::hle::kernel::equeue::from_handle(eq) } {
+                    // Hardware layout: the internal id in the low 16 bits, the flip argument above.
+                    q.trigger(EVENT_FLIP, crate::hle::kernel::equeue::EVFILT_DISPLAY, Some(EVENT_FLIP | ((arg as u64) << 16)), None);
+                }
+            }
+        };
+        if crate::tune::get(crate::tune::FLIP_FIRST) != 0 {
+            raise(&mut fired);
+        }
         if let Some((b, frame, timing, flip_wait)) = show {
             let n = PORT.lock().as_ref().map(|p| p.count).unwrap_or(0);
             crate::title_patches::camlog_tick(n);
@@ -237,16 +254,7 @@ fn vblank_thread() {
         if gpu_flip {
             crate::latency::presented();
         }
-        if !fired.is_empty() {
-            // (SOTC_PERF frame boundary: when the title learns of the flip.)
-            crate::gpu::FLIP_EVENT_NS.store(crate::gpu::render::tail_ns(), std::sync::atomic::Ordering::Release);
-        }
-        for (eq, _ud, arg) in fired {
-            if let Some(q) = unsafe { crate::hle::kernel::equeue::from_handle(eq) } {
-                // Hardware layout: the internal id in the low 16 bits, the flip argument above.
-                q.trigger(EVENT_FLIP, crate::hle::kernel::equeue::EVFILT_DISPLAY, Some(EVENT_FLIP | ((arg as u64) << 16)), None);
-            }
-        }
+        raise(&mut fired);
         if tick {
             crate::pacing::vblank_tick();
         }

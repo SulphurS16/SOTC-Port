@@ -1041,6 +1041,11 @@ pub enum Utility {
     /// are dwords 0 and 1 of `params`. m = 0 (1) is a fill, a period at
     /// least as long as the dispatch a copy.
     Pattern { src: usize, dst: usize, params: usize, modulo: bool },
+    /// SOTC's "prep indirect compute": one thread stores the next indirect
+    /// dispatch's arguments {max(1, ceil(n / 64)), 1, 1, n, ..} to `dst`, n
+    /// bounded by the title's own limit. Run as the kernel it is; what it
+    /// stores needs no validation (`Renderer::indirect_args`).
+    ArgsPrep { dst: usize },
 }
 
 fn match_utility(code: &[gcn::Inst], plan: &Plan) -> Option<Utility> {
@@ -1081,6 +1086,10 @@ fn match_utility(code: &[gcn::Inst], plan: &Plan) -> Option<Utility> {
                 return Some(Utility::Pattern { src: res(n - 4)?, dst: res(n - 2)?, params, modulo });
             }
         }
+    }
+    const ARGS_PREP: [&str; 59] = ["s_mov_b32", "s_mov_b32", "s_ttracedata", "s_load_dwordx2", "s_mov_b32", "s_load_dword", "s_cmp_lg_u32", "s_cbranch_scc0", "s_load_dword", "s_load_dwordx4", "s_mul_i32", "s_buffer_load_dword", "s_min_u32", "s_load_dword", "s_load_dwordx4", "s_load_dword", "s_mul_i32", "s_buffer_load_dword", "s_mul_i32", "s_cmp_eq_u32", "s_cselect_b64", "s_cmp_lg_u32", "s_cselect_b64", "s_and_b64", "s_cbranch_vccz", "s_trap", "v_mov_b32", "s_load_dword", "s_load_dwordx4", "v_mov_b32", "s_min_u32", "s_add_i32", "s_lshr_b32", "s_max_u32", "v_mov_b32", "v_mov_b32", "v_mov_b32", "v_mov_b32", "v_mov_b32", "s_mov_b64", "v_cmpx_gt_u32", "buffer_store_format_x", "s_mov_b64", "s_mov_b64", "v_cmpx_gt_u32", "buffer_store_format_x", "s_mov_b64", "s_mov_b64", "v_cmpx_gt_u32", "buffer_store_format_x", "s_mov_b64", "v_mov_b32", "s_mov_b64", "v_cmpx_gt_u32", "buffer_store_format_x", "s_mov_b64", "v_cmpx_gt_u32", "buffer_store_format_x", "s_endpgm"];
+    if is(&ARGS_PREP) {
+        return Some(Utility::ArgsPrep { dst: res(41)? });
     }
     const COPY: [&str; 8] = ["s_mov_b32", "s_lshl_b32", "v_add_i32", "buffer_load_format_x", "v_cmp_gt_u32", "s_and_saveexec_b64", "buffer_store_format_x", "s_endpgm"];
     const FILL1: [&str; 10] = ["s_mov_b32", "s_lshl_b32", "v_add_i32", "s_buffer_load_dwordx4", "v_mov_b32", "v_mov_b32", "v_mov_b32", "v_mov_b32", "buffer_store_format_xyzw", "s_endpgm"];

@@ -404,6 +404,30 @@ fn gfx_services_compute() -> bool {
     t != 0 && unsafe { core::arch::x86_64::_rdtsc() }.wrapping_sub(t) < defer
 }
 
+/// No submission queued: this CP goes on with the compute queues until one
+/// comes or `limit_us` pass without work for them. The frame's first compute
+/// work comes here, between the title's submissions: on the queues' threads
+/// it woke them, waited for the renderer lock and ran on the two cores the
+/// title's job workers -- the next hop of the same chain -- need then.
+fn serve_compute_idle(q: &GfxQueue, limit_us: u64) {
+    let limit = std::time::Duration::from_micros(limit_us);
+    let mut last = std::time::Instant::now();
+    loop {
+        let seen = render::label_gen();
+        if !q.pending.lock().is_empty() {
+            return;
+        }
+        if run_compute_inline(&mut || !q.pending.lock().is_empty()) {
+            last = std::time::Instant::now();
+            continue;
+        }
+        if last.elapsed() >= limit {
+            return;
+        }
+        render::wait_labels(seen, std::time::Duration::from_micros(50));
+    }
+}
+
 /// The graphics CP goes idle (no submission queued): the compute queues'
 /// threads run them again at once (not in `cs_on_gfx` 3: the compute service
 /// thread goes on).
@@ -908,6 +932,10 @@ pub fn submit(mut s: Submission) {
     replay::note_submitted(&s.dcb, &s.ccb, s.flip.as_ref().map(|f| (f.handle, f.index)));
     g.push_back(s);
     q.cv.notify_one();
+    // (`serve_compute_idle` waits on the labels.)
+    if GFX_STARVED.load(Ordering::Relaxed) {
+        render::labels_changed();
+    }
     let _wait = WaitNs(&SUBMIT_NS[3], std::time::Instant::now());
     // Back-pressure: like a full submission ring, keep the title from running
     // far ahead of the GPU. Titles recycle per-frame memory (constants,
@@ -978,6 +1006,18 @@ fn gfx_thread() {
         let t_pop = std::time::Instant::now();
         let mut s = {
             let mut g = q.pending.lock();
+            // (`tune cp_idle_us`: first this CP, while there is work for the
+            // compute queues.)
+            let idle_us = crate::tune::get(crate::tune::CP_IDLE_US);
+            if g.is_empty() && idle_us > 0 && !matches!(crate::tune::get(crate::tune::CS_ON_GFX), 0 | 3) {
+                drop(g);
+                GFX_STARVED.store(true, Ordering::Relaxed);
+                let tl = timeline::mark();
+                serve_compute_idle(q, idle_us as u64);
+                timeline::end("gpu-gfx", tl, || "idle: no title submission, compute queues served".into());
+                GFX_STARVED.store(false, Ordering::Relaxed);
+                g = q.pending.lock();
+            }
             // (`tune cs_on_gfx`: the compute queues' threads run them while
             // this waits for the title.)
             if g.is_empty() {
@@ -1512,6 +1552,9 @@ pub fn ding_dong(vq: u32, next_dw: u32) {
     if std::env::var_os("SOTC_COMPUTE_LOG").is_some() {
         crate::info!("DingDong vq {vq} -> {next_dw:#x}");
     }
+    if crate::tune::get(crate::tune::SUB_TRACE) > 0 {
+        crate::info!("sub_trace: compute queue {vq} rung to {next_dw:#x}");
+    }
     let c = COMPUTE.lock().get(vq as usize).copied().flatten();
     match c {
         Some(cq) => {
@@ -1526,8 +1569,8 @@ pub fn ding_dong(vq: u32, next_dw: u32) {
             DOORBELLS.fetch_add(1, Ordering::Relaxed);
             cq.cv.notify_one();
             // (`cs_on_gfx` 3: the compute service thread sleeps on the label
-            // generation.)
-            if crate::tune::get(crate::tune::CS_ON_GFX) == 3 {
+            // generation; so does `serve_compute_idle`.)
+            if crate::tune::get(crate::tune::CS_ON_GFX) == 3 || GFX_STARVED.load(Ordering::Relaxed) {
                 render::labels_changed();
             }
         }
@@ -2539,6 +2582,13 @@ fn perf_log(prev: &mut Option<PerfSnap>) {
             *last = now_sub;
             d
         };
+        {
+            use crate::hle::kernel::time::SLEEPS;
+            crate::info!("title sleeps/s: {} yielded, {} slept", SLEEPS[0].swap(0, Ordering::Relaxed), SLEEPS[1].swap(0, Ordering::Relaxed));
+            if let Some(s) = render::wb_census_report() {
+                crate::info!("{s}");
+            }
+        }
         crate::info!("submits/s: {} ({} MiB captured); in submit: capture {} ms, queue lock {} ms, back-pressure {} ms", d[0], d[1] * 4 >> 20, d[2] / 1_000_000, d[3] / 1_000_000, d[4] / 1_000_000);
         if let Some(s) = crate::hle::kernel::sync::lock_report(hz) {
             crate::info!("{s}");

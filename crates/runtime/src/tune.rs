@@ -1904,8 +1904,42 @@ pub const MULTI_DRAW: usize = 290;
 /// Recording workers step a run's register writes up to their chunks
 /// themselves, the graphics CP recording meanwhile (`SOTC_PAR_SCAN`, 1).
 pub const PAR_SCAN: usize = 291;
+/// Measurement only: per pushed descriptor set on the recorder
+/// (`SOTC_DELAY_REC_NS`, 0): whether the frame follows the recorder's work.
+pub const DELAY_REC_NS: usize = 292;
+/// With no submission queued the graphics CP goes on running the compute
+/// queues itself, on its own core, until this long has passed without any
+/// work for them (us; `SOTC_CP_IDLE_US`, 2000; 0: their threads take over at
+/// once, on the cores the title's job workers need then).
+pub const CP_IDLE_US: usize = 293;
+/// The title's sleeps up to this long (us) only yield the processor
+/// (`SOTC_USLEEP_YIELD`, 8; 0: all sleep): its spin waits call usleep(1) every
+/// 1,000 pauses, a few microseconds on the console, ~0.5-1 ms in a Windows
+/// sleep (timers fire on a grid), so what they wait for was seen that late.
+pub const USLEEP_YIELD: usize = 294;
+/// New small blocks from the thread-caching allocator (`SOTC_FAST_ALLOC`, 1;
+/// 0: the system heap; `falloc.rs`).
+pub const FAST_ALLOC: usize = 295;
+/// An indirect dispatch right behind the title's argument kernel on its queue
+/// reads the arguments where that kernel wrote them, without the validating
+/// kernel and its barrier: they are bounded by what wrote them
+/// (`SOTC_ARGS_TRUST`, 1; `shaders::Utility::ArgsPrep`).
+pub const ARGS_TRUST: usize = 296;
+/// SOTC_PERF: the eager write-backs by range, what stands between the title
+/// and labels met at submission (`SOTC_WB_CENSUS`, 0).
+pub const WB_CENSUS: usize = 297;
+/// The title's flip event is raised before the frame is presented, once the
+/// flip is done as the title sees it (`SOTC_FLIP_FIRST`, 1); 0: after.
+pub const FLIP_FIRST: usize = 298;
+/// The completion thread polls a batch's fence this long (us) before it sleeps
+/// on it (`SOTC_COMPLETE_SPIN_US`, 0): a label reaches the title that much
+/// sooner, the wake-up of a fence wait is 50-150 us at best.
+pub const COMPLETE_SPIN_US: usize = 299;
+/// SOTC_TRACE_HLE's calls are logged (`SOTC_HLE_TRACE`, 1): 0 at start and 1
+/// for a moment traces a few frames of gameplay without a boot's worth of log.
+pub const HLE_TRACE: usize = 300;
 
-const TABLE: [(&str, &str, i64); 292] = [
+const TABLE: [(&str, &str, i64); 301] = [
     ("inbatch", "SOTC_INBATCH_WAITS", 1),
     ("batch_max", "SOTC_BATCH_MAX", 128),
     ("batch_idle", "SOTC_BATCH_IDLE", 64),
@@ -2198,6 +2232,15 @@ const TABLE: [(&str, &str, i64); 292] = [
     ("batch_marks", "SOTC_BATCH_MARKS", 0),
     ("multi_draw", "SOTC_MULTI_DRAW", 1),
     ("par_scan", "SOTC_PAR_SCAN", 1),
+    ("delay_rec_ns", "SOTC_DELAY_REC_NS", 0),
+    ("cp_idle_us", "SOTC_CP_IDLE_US", 2000),
+    ("usleep_yield", "SOTC_USLEEP_YIELD", 8),
+    ("fast_alloc", "SOTC_FAST_ALLOC", 1),
+    ("args_trust", "SOTC_ARGS_TRUST", 1),
+    ("wb_census", "SOTC_WB_CENSUS", 0),
+    ("flip_first", "SOTC_FLIP_FIRST", 1),
+    ("complete_spin_us", "SOTC_COMPLETE_SPIN_US", 0),
+    ("hle_trace", "SOTC_HLE_TRACE", 1),
 ];
 const UNSET: i64 = i64::MIN;
 static VALUES: [AtomicI64; TABLE.len()] = [const { AtomicI64::new(UNSET) }; TABLE.len()];
@@ -2243,5 +2286,8 @@ pub fn set(name: &str, value: &str) -> Result<(), String> {
     let i = TABLE.iter().position(|t| t.0 == name).ok_or_else(|| format!("unknown tunable '{name}' (known: {})", TABLE.map(|t| t.0).join(", ")))?;
     let v: i64 = value.parse().map_err(|_| format!("tune {name}: '{value}' is not an integer"))?;
     VALUES[i].store(v, Ordering::Relaxed);
+    if i == FAST_ALLOC {
+        crate::falloc::ON.store(v != 0, Ordering::Relaxed);
+    }
     Ok(())
 }

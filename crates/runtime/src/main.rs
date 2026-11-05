@@ -10,6 +10,8 @@
 #[macro_use]
 mod log;
 mod addrlog;
+mod falloc;
+mod queueprobe;
 mod achievements;
 mod quality;
 mod audio;
@@ -176,6 +178,10 @@ fn parse_args() -> Config {
             "--import-selftest" => {
                 let rest: Vec<String> = args.by_ref().collect();
                 std::process::exit(importtest::run(&rest));
+            }
+            "--queue-probe" => {
+                let rest: Vec<String> = args.by_ref().collect();
+                std::process::exit(queueprobe::run(&rest));
             }
             "--decode-at9" => {
                 let i = args.next().expect("--decode-at9 <in.at9> <out.wav>");
@@ -1116,7 +1122,11 @@ fn read_proc_param(m: &loader::LoadedModule) -> (u64, String, i32) {
     (stack, name, prio)
 }
 
+#[global_allocator]
+static ALLOCATOR: falloc::Falloc = falloc::Falloc;
+
 fn main() {
+    falloc::ON.store(tune::get(tune::FAST_ALLOC) != 0, std::sync::atomic::Ordering::Relaxed);
     // The guest address range must be reserved before the process grows.
     if let Err(e) = mem::reserve_guest_range() {
         eprintln!("{e}");

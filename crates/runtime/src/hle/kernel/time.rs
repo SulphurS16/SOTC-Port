@@ -98,10 +98,15 @@ unsafe fn write_ts(ts: *mut i64, d: Duration) {
     }
 }
 
+/// SOTC_PERF: the title's sleeps that yielded, and that slept.
+pub static SLEEPS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
 pub fn sleep_us(us: u64) {
-    if us == 0 {
+    if us as i64 <= crate::tune::get(crate::tune::USLEEP_YIELD) {
+        SLEEPS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         std::thread::yield_now();
     } else {
+        SLEEPS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         crate::thread::gated_plain(|| std::thread::sleep(Duration::from_micros(us)));
     }
 }

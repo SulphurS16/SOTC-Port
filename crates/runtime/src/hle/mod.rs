@@ -233,7 +233,7 @@ pub fn trace_selected_cached(cache: &std::sync::atomic::AtomicU8, name: &str) ->
             cache.store(if v { 2 } else { 1 }, Ordering::Relaxed);
             v
         }
-        v => v == 2,
+        v => v == 2 && crate::tune::get(crate::tune::HLE_TRACE) != 0,
     }
 }
 

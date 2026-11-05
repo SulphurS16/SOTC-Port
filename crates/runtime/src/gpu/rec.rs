@@ -484,7 +484,16 @@ unsafe fn perform(d: &ash::Device, op: Op, data: &[PushEntry], unsignaled: &mut 
             }
             Op::BindPipelineSlot(cb, bp, s) => bind_slot(d, cb, bp, &s),
             Op::BindSet(cb, bp, layout, first, set) => d.cmd_bind_descriptor_sets(cb, bp, layout, first, &[set], &[]),
-            Op::PushSet(cb, bp, layout, set, start, len) => push_set_now(cb, bp, layout, set, &data[start as usize..(start + len) as usize]),
+            Op::PushSet(cb, bp, layout, set, start, len) => {
+                let ns = crate::tune::get(crate::tune::DELAY_REC_NS);
+                if ns > 0 {
+                    let t0 = std::time::Instant::now();
+                    while (t0.elapsed().as_nanos() as i64) < ns {
+                        std::hint::spin_loop();
+                    }
+                }
+                push_set_now(cb, bp, layout, set, &data[start as usize..(start + len) as usize])
+            }
             Op::PushConstants(cb, layout, stages, off, data) => d.cmd_push_constants(cb, layout, stages, off, &data),
             Op::Dispatch(cb, x, y, z) => {
                 if !skipping(vk::PipelineBindPoint::COMPUTE) {
