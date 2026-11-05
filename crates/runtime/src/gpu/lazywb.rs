@@ -571,6 +571,7 @@ fn stage(rb: &mut Option<Readback>, buf: vk::Buffer, off: u64, size: u64, queue:
     }
     let (sb, _, sp, _) = *rb.staging.as_ref().unwrap();
     let on = if queue.is_some() { "readback" } else { "main" };
+    super::life::alive(super::life::BUFFER, vk::Handle::as_raw(buf), "lazy readback");
     unsafe {
         c.device.reset_fences(&[rb.fence]).map_err(|e| e.to_string())?;
         c.device.begin_command_buffer(rb.cmd, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)).map_err(|e| e.to_string())?;

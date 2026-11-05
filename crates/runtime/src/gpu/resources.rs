@@ -70,6 +70,7 @@ impl Ring {
         unsafe {
             let bi = vk::BufferCreateInfo::default().size(size).usage(usage).sharing_mode(vk::SharingMode::EXCLUSIVE);
             let buffer = c.device.create_buffer(&bi, None).map_err(|e| format!("vkCreateBuffer: {e}"))?;
+            super::life::created(super::life::BUFFER, vk::Handle::as_raw(buffer), size);
             let req = c.device.get_buffer_memory_requirements(buffer);
             let memory = c.alloc(req, vk::MemoryPropertyFlags::DEVICE_LOCAL | vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT).inspect_err(|_| c.device.destroy_buffer(buffer, None))?;
             c.device.bind_buffer_memory(buffer, memory, 0).map_err(|e| format!("bind buffer: {e}"))?;
@@ -434,6 +435,7 @@ pub fn create_image(key: ImageKey, target: bool) -> Result<Image, String> {
         .initial_layout(vk::ImageLayout::UNDEFINED);
     unsafe {
         let image = c.device.create_image(&ici, None).map_err(|e| format!("vkCreateImage {key:?}: {e}"))?;
+        super::life::created(super::life::IMAGE, vk::Handle::as_raw(image), 0);
         // (Whether the driver wants an allocation of its own for it.)
         let mut ded = vk::MemoryDedicatedRequirements::default();
         let mut req2 = vk::MemoryRequirements2::default().push_next(&mut ded);
@@ -484,8 +486,10 @@ impl PooledImage {
         let c = ctx();
         unsafe {
             for (_, v) in self.views {
+                super::life::destroyed(super::life::VIEW, vk::Handle::as_raw(v));
                 c.device.destroy_image_view(v, None);
             }
+            super::life::destroyed(super::life::IMAGE, vk::Handle::as_raw(self.image));
             c.device.destroy_image(self.image, None);
         }
         super::suballoc::free(c, self.memory);
@@ -598,6 +602,7 @@ impl Image {
             })
             .push_next(&mut usage_ci);
         let v = unsafe { c.device.create_image_view(&vci, None) }.map_err(|e| format!("vkCreateImageView {fmt:?} {view_type:?}: {e}"))?;
+        super::life::created(super::life::VIEW, vk::Handle::as_raw(v), 0);
         self.views.insert(key, v);
         Ok(v)
     }

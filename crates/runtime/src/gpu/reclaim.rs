@@ -60,6 +60,7 @@ fn run() {
         };
         for j in jobs {
             let t0 = std::time::Instant::now();
+            super::life::destroyed(super::life::BUFFER, vk::Handle::as_raw(j.buf));
             unsafe { ctx().device.destroy_buffer(j.buf, None) };
             if j.mem != vk::DeviceMemory::null() {
                 ctx().free(j.mem);

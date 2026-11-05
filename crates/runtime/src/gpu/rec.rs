@@ -619,6 +619,7 @@ impl Rec {
     }
 
     pub unsafe fn reset_command_buffer(&self, cb: vk::CommandBuffer, flags: vk::CommandBufferResetFlags) -> ash::prelude::VkResult<()> {
+        super::life::reset(cb);
         if deferred() {
             debug_assert!(flags.is_empty());
             push(Op::Reset(cb), false);
@@ -651,6 +652,7 @@ impl Rec {
     /// to `copies` are done (`copier`); `lazy`: the batch's last lazy
     /// write-back skip (`lazywb::submitted` once submitted).
     pub fn submit(&self, cmds: &[vk::CommandBuffer], waits: &[(vk::Semaphore, vk::PipelineStageFlags)], fence: vk::Fence, lazy: Option<u64>, seq: u64, copies: u64) -> Result<(), String> {
+        super::life::submitted(seq, cmds);
         if deferred() {
             push(Op::Submit { cmds: SmallVec::from_slice(cmds), waits: SmallVec::from_slice(waits), fence, lazy, seq, copies }, true);
             return Ok(());
@@ -663,6 +665,7 @@ impl Rec {
         r
     }
 
+    #[track_caller]
     pub unsafe fn cmd_pipeline_barrier(
         &self,
         cb: vk::CommandBuffer,
@@ -673,6 +676,14 @@ impl Rec {
         buf: &[vk::BufferMemoryBarrier<'_>],
         img: &[vk::ImageMemoryBarrier<'_>],
     ) {
+        if super::life::on() {
+            for b in buf {
+                super::life::used_range(cb, b.buffer, b.offset, b.size);
+            }
+            for i in img {
+                super::life::used(cb, super::life::IMAGE, vk::Handle::as_raw(i.image));
+            }
+        }
         if !deferred() {
             return unsafe { ctx().device.cmd_pipeline_barrier(cb, src, dst, dep, mem, buf, img) };
         }
@@ -702,7 +713,13 @@ impl Rec {
         unsafe { bind_slot(&ctx().device, cb, bp, &slot) }
     }
 
+    #[track_caller]
     pub unsafe fn cmd_bind_descriptor_sets(&self, cb: vk::CommandBuffer, bp: vk::PipelineBindPoint, layout: vk::PipelineLayout, first: u32, sets: &[vk::DescriptorSet], dynamic: &[u32]) {
+        if super::life::on() {
+            for s in sets {
+                super::life::bound(cb, *s);
+            }
+        }
         if !deferred() {
             return unsafe { ctx().device.cmd_bind_descriptor_sets(cb, bp, layout, first, sets, dynamic) };
         }
@@ -716,6 +733,14 @@ impl Rec {
     /// vkCmdPushDescriptorSetKHR with the descriptors `w`.
     #[track_caller]
     pub unsafe fn cmd_push_descriptor_set(&self, cb: vk::CommandBuffer, bp: vk::PipelineBindPoint, layout: vk::PipelineLayout, set: u32, w: &[PushEntry]) {
+        if super::life::on() {
+            for (_, _, info) in w {
+                match info {
+                    DescInfo::Buf(b) => super::life::used_range(cb, b.buffer, b.offset, b.range),
+                    DescInfo::Img(i) => super::life::used(cb, super::life::VIEW, vk::Handle::as_raw(i.image_view)),
+                }
+            }
+        }
         if zc_checking() {
             for (_, _, info) in w {
                 if let DescInfo::Buf(b) = info {
@@ -775,6 +800,7 @@ impl Rec {
 
     #[track_caller]
     pub unsafe fn cmd_dispatch_indirect(&self, cb: vk::CommandBuffer, buf: vk::Buffer, off: u64) {
+        super::life::used_range(cb, buf, off, 12);
         zc_check(buf, off, 12, "indirect dispatch arguments");
         let f = move |d: &ash::Device| {
             if !skipping(vk::PipelineBindPoint::COMPUTE) {
@@ -807,6 +833,7 @@ impl Rec {
 
     #[track_caller]
     pub unsafe fn cmd_draw_indirect(&self, cb: vk::CommandBuffer, buf: vk::Buffer, off: u64, count: u32, stride: u32) {
+        super::life::used_range(cb, buf, off, 16);
         zc_check(buf, off, (count.max(1) as u64 - 1) * stride as u64 + 16, "indirect draw arguments");
         let f = move |d: &ash::Device| {
             if !skipping(vk::PipelineBindPoint::GRAPHICS) {
@@ -821,6 +848,7 @@ impl Rec {
 
     #[track_caller]
     pub unsafe fn cmd_draw_indexed_indirect(&self, cb: vk::CommandBuffer, buf: vk::Buffer, off: u64, count: u32, stride: u32) {
+        super::life::used_range(cb, buf, off, 20);
         zc_check(buf, off, (count.max(1) as u64 - 1) * stride as u64 + 20, "indirect indexed draw arguments");
         let f = move |d: &ash::Device| {
             if !skipping(vk::PipelineBindPoint::GRAPHICS) {
@@ -835,6 +863,7 @@ impl Rec {
 
     #[track_caller]
     pub unsafe fn cmd_bind_index_buffer(&self, cb: vk::CommandBuffer, buf: vk::Buffer, off: u64, ty: vk::IndexType) {
+        super::life::used_range(cb, buf, off, 0);
         zc_check(buf, off, 2, "index buffer");
         if deferred() {
             return push(Op::BindIndexBuffer(cb, buf, off, ty), false);
@@ -844,6 +873,12 @@ impl Rec {
 
     #[track_caller]
     pub unsafe fn cmd_copy_buffer(&self, cb: vk::CommandBuffer, src: vk::Buffer, dst: vk::Buffer, regions: &[vk::BufferCopy]) {
+        if super::life::on() {
+            for r in regions {
+                super::life::used_range(cb, src, r.src_offset, r.size);
+                super::life::used_range(cb, dst, r.dst_offset, r.size);
+            }
+        }
         if zc_checking() {
             for r in regions {
                 zc_check(src, r.src_offset, r.size, "copy source");
@@ -858,6 +893,7 @@ impl Rec {
 
     #[track_caller]
     pub unsafe fn cmd_fill_buffer(&self, cb: vk::CommandBuffer, buf: vk::Buffer, off: u64, size: u64, data: u32) {
+        super::life::used_range(cb, buf, off, size);
         zc_check(buf, off, if size == vk::WHOLE_SIZE { 0 } else { size }, "fill");
         if deferred() {
             return push(Op::FillBuffer(cb, buf, off, size, data), false);
@@ -893,7 +929,14 @@ impl Rec {
         unsafe { ctx().device.cmd_end_query(cb, pool, query) }
     }
 
+    #[track_caller]
     pub unsafe fn cmd_begin_rendering(&self, cb: vk::CommandBuffer, info: &vk::RenderingInfo<'_>) {
+        if super::life::on() {
+            let colors = unsafe { std::slice::from_raw_parts(info.p_color_attachments, info.color_attachment_count as usize) };
+            for a in colors.iter().chain(unsafe { info.p_depth_attachment.as_ref() }).chain(unsafe { info.p_stencil_attachment.as_ref() }) {
+                super::life::used(cb, super::life::VIEW, vk::Handle::as_raw(a.image_view));
+            }
+        }
         if !deferred() {
             return unsafe { ctx().device.cmd_begin_rendering(cb, info) };
         }
@@ -929,7 +972,9 @@ impl Rec {
         unsafe { ctx().device.cmd_clear_attachments(cb, attachments, rects) }
     }
 
+    #[track_caller]
     pub unsafe fn cmd_clear_color_image(&self, cb: vk::CommandBuffer, image: vk::Image, layout: vk::ImageLayout, value: &vk::ClearColorValue, ranges: &[vk::ImageSubresourceRange]) {
+        super::life::used(cb, super::life::IMAGE, vk::Handle::as_raw(image));
         if deferred() {
             let (v, r) = (*value, ranges.to_vec());
             return thunk(move |d| unsafe { d.cmd_clear_color_image(cb, image, layout, &v, &r) });
@@ -937,7 +982,9 @@ impl Rec {
         unsafe { ctx().device.cmd_clear_color_image(cb, image, layout, value, ranges) }
     }
 
+    #[track_caller]
     pub unsafe fn cmd_clear_depth_stencil_image(&self, cb: vk::CommandBuffer, image: vk::Image, layout: vk::ImageLayout, value: &vk::ClearDepthStencilValue, ranges: &[vk::ImageSubresourceRange]) {
+        super::life::used(cb, super::life::IMAGE, vk::Handle::as_raw(image));
         if deferred() {
             let (v, r) = (*value, ranges.to_vec());
             return thunk(move |d| unsafe { d.cmd_clear_depth_stencil_image(cb, image, layout, &v, &r) });
@@ -945,7 +992,10 @@ impl Rec {
         unsafe { ctx().device.cmd_clear_depth_stencil_image(cb, image, layout, value, ranges) }
     }
 
+    #[track_caller]
     pub unsafe fn cmd_copy_buffer_to_image(&self, cb: vk::CommandBuffer, src: vk::Buffer, dst: vk::Image, layout: vk::ImageLayout, regions: &[vk::BufferImageCopy]) {
+        super::life::used_range(cb, src, 0, 0);
+        super::life::used(cb, super::life::IMAGE, vk::Handle::as_raw(dst));
         if deferred() {
             let r = regions.to_vec();
             return thunk(move |d| unsafe { d.cmd_copy_buffer_to_image(cb, src, dst, layout, &r) });
@@ -953,7 +1003,10 @@ impl Rec {
         unsafe { ctx().device.cmd_copy_buffer_to_image(cb, src, dst, layout, regions) }
     }
 
+    #[track_caller]
     pub unsafe fn cmd_copy_image_to_buffer(&self, cb: vk::CommandBuffer, src: vk::Image, layout: vk::ImageLayout, dst: vk::Buffer, regions: &[vk::BufferImageCopy]) {
+        super::life::used(cb, super::life::IMAGE, vk::Handle::as_raw(src));
+        super::life::used_range(cb, dst, 0, 0);
         if deferred() {
             let r = regions.to_vec();
             return thunk(move |d| unsafe { d.cmd_copy_image_to_buffer(cb, src, layout, dst, &r) });
@@ -961,7 +1014,10 @@ impl Rec {
         unsafe { ctx().device.cmd_copy_image_to_buffer(cb, src, layout, dst, regions) }
     }
 
+    #[track_caller]
     pub unsafe fn cmd_copy_image(&self, cb: vk::CommandBuffer, src: vk::Image, src_layout: vk::ImageLayout, dst: vk::Image, dst_layout: vk::ImageLayout, regions: &[vk::ImageCopy]) {
+        super::life::used(cb, super::life::IMAGE, vk::Handle::as_raw(src));
+        super::life::used(cb, super::life::IMAGE, vk::Handle::as_raw(dst));
         if deferred() {
             let r = regions.to_vec();
             return thunk(move |d| unsafe { d.cmd_copy_image(cb, src, src_layout, dst, dst_layout, &r) });

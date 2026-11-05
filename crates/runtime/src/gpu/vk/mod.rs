@@ -791,6 +791,7 @@ pub fn init() -> Result<(), String> {
             device_name,
             validation,
         };
+        crate::gpu::life::init();
         crate::info!("Vulkan device: {} (queue family {qf}, validation {}, sparse buffers {}, present queue {}, readback queue {})", ctx.device_name, validation, ctx.sparse, ctx.present_queue.is_some(), ctx.readback_queue.is_some());
         for i in 0..mem_props.memory_heap_count as usize {
             let h = mem_props.memory_heaps[i];
@@ -1039,6 +1040,7 @@ impl Ctx {
         unsafe {
             let bi = vk::BufferCreateInfo::default().size(size).usage(usage).sharing_mode(vk::SharingMode::EXCLUSIVE);
             let buf = self.device.create_buffer(&bi, None).map_err(|e| format!("vkCreateBuffer: {e}"))?;
+            crate::gpu::life::created(crate::gpu::life::BUFFER, vk::Handle::as_raw(buf), size);
             let req = self.device.get_buffer_memory_requirements(buf);
             let mem = self.alloc(req, vk::MemoryPropertyFlags::DEVICE_LOCAL)?;
             self.device.bind_buffer_memory(buf, mem, 0).map_err(|e| format!("bind buffer: {e}"))?;
@@ -1060,6 +1062,7 @@ impl Ctx {
             let mut ebi = vk::ExternalMemoryBufferCreateInfo::default().handle_types(ht);
             let bi = vk::BufferCreateInfo::default().size(size).usage(usage).sharing_mode(vk::SharingMode::EXCLUSIVE).push_next(&mut ebi);
             let buf = self.device.create_buffer(&bi, None).map_err(|e| format!("vkCreateBuffer: {e}"))?;
+            crate::gpu::life::created(crate::gpu::life::BUFFER, vk::Handle::as_raw(buf), size);
             let req = self.device.get_buffer_memory_requirements(buf);
             let bits = req.memory_type_bits & props.memory_type_bits;
             let hv = vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
@@ -1095,6 +1098,7 @@ impl Ctx {
         unsafe {
             let bi = vk::BufferCreateInfo::default().size(size).usage(usage).sharing_mode(vk::SharingMode::EXCLUSIVE);
             let buf = self.device.create_buffer(&bi, None).map_err(|e| format!("vkCreateBuffer: {e}"))?;
+            crate::gpu::life::created(crate::gpu::life::BUFFER, vk::Handle::as_raw(buf), size);
             let req = self.device.get_buffer_memory_requirements(buf);
             // Prefer cached host memory: results are read back by the CPU
             // (buffer write-back), which is very slow from write-combined memory.
@@ -1116,6 +1120,7 @@ impl Ctx {
             .flags(vk::BufferCreateFlags::SPARSE_BINDING | vk::BufferCreateFlags::SPARSE_RESIDENCY);
         unsafe {
             let buf = self.device.create_buffer(&bi, None).map_err(|e| format!("vkCreateBuffer (sparse): {e}"))?;
+            crate::gpu::life::created(crate::gpu::life::BUFFER, vk::Handle::as_raw(buf), size);
             Ok((buf, self.device.get_buffer_memory_requirements(buf)))
         }
     }

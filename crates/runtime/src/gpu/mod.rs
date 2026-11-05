@@ -7,6 +7,7 @@ pub mod csahead;
 pub mod desc;
 pub mod lod_stats;
 pub mod lazywb;
+pub mod life;
 pub mod manifest;
 pub mod par;
 pub mod timeline;
@@ -594,6 +595,9 @@ fn watchdog() {
         }
         if tick % 10 == 0 {
             perf_log(&mut perf_prev);
+        }
+        if tick % 300 == 0 && life::on() {
+            crate::info!("{}", life::summary());
         }
         if tick % 20 == 0 && std::env::var_os("SOTC_PERF").is_some() {
             let v: Vec<String> = cp::OPCODES.iter().enumerate().filter_map(|(i, c)| {

@@ -1063,7 +1063,7 @@ pub fn zc_before_decommit(addr: u64, size: u64) {
     for (start, end, buf, mem) in dying {
         super::rec::zc_register(buf, 0);
         unsafe {
-            c.device.destroy_buffer(buf, None);
+            super::life::destroyed(super::life::BUFFER, vk::Handle::as_raw(buf)); c.device.destroy_buffer(buf, None);
             c.free(mem);
         }
         crate::debug!("zero-copy: released {start:#x}-{end:#x} before its pages' decommit");
@@ -3161,6 +3161,7 @@ fn completion_thread() {
         if let Some(g) = gone {
             inflight_count(&g, false);
         }
+        super::life::done(c.seq);
         *DONE.lock() = c.seq;
         DONE_CV.notify_all();
         if c.seq >= TAIL_SEQ.load(std::sync::atomic::Ordering::SeqCst) {
@@ -4670,7 +4671,7 @@ pub fn stall_report() -> String {
             })
             .collect()
     });
-    format!("batches in flight: {}; recent sparse binds: {}; {}", list.join("; "), super::vk::recent_binds(), shared_state_report())
+    format!("batches in flight: {}; recent sparse binds: {}; {}; {}", list.join("; "), super::vk::recent_binds(), super::life::summary(), shared_state_report())
 }
 
 /// Whether the memory model and the image state are held now, and who took
@@ -6625,19 +6626,21 @@ impl Renderer {
                     match r {
                         Retired::Image(i, m, views) => {
                             for &v in views.iter() {
+                                super::life::destroyed(super::life::VIEW, vk::Handle::as_raw(v));
                                 c.device.destroy_image_view(v, None);
                             }
+                            super::life::destroyed(super::life::IMAGE, vk::Handle::as_raw(*i));
                             c.device.destroy_image(*i, None);
                             super::suballoc::free(c, *m);
                         }
                         Retired::Buffer(b, m) if off_thread => super::reclaim::destroy(*b, *m, Vec::new()),
                         Retired::Buffer(b, m) => {
-                            c.device.destroy_buffer(*b, None);
+                            super::life::destroyed(super::life::BUFFER, vk::Handle::as_raw(*b)); c.device.destroy_buffer(*b, None);
                             c.free(*m);
                         }
                         Retired::Window(b, m, bound) if off_thread => super::reclaim::destroy(*b, *m, std::mem::take(bound)),
                         Retired::Window(b, m, bound) => {
-                            c.device.destroy_buffer(*b, None);
+                            super::life::destroyed(super::life::BUFFER, vk::Handle::as_raw(*b)); c.device.destroy_buffer(*b, None);
                             if *m != vk::DeviceMemory::null() {
                                 c.free(*m);
                             }
@@ -7022,6 +7025,7 @@ impl Renderer {
                 if let Err(e) = unsafe { c.device.wait_for_fences(&[s.fence], true, 10_000_000_000) } {
                     crate::error!("render slot wait: {e} (GPU hang or device lost)");
                 }
+                super::life::done(prev);
                 (s.fence, s.exec) = swap_sync(s.fence, s.exec, prev);
                 SLOT_SWAPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             } else {
@@ -10042,7 +10046,7 @@ impl Renderer {
         let pc = [n as u32, bpp / 32, 0, 0];
         let pcb: Vec<u8> = pc.iter().flat_map(|v| v.to_le_bytes()).collect();
         unsafe {
-            ctx().device.update_descriptor_sets(&writes, &[]);
+            super::life::writes(self.cx.cmd, &writes); ctx().device.update_descriptor_sets(&writes, &[]);
             REC.cmd_bind_pipeline(self.cx.cmd, vk::PipelineBindPoint::COMPUTE, detile);
             self.cx.bound_cs = vk::Pipeline::null();
             REC.cmd_bind_descriptor_sets(self.cx.cmd, vk::PipelineBindPoint::COMPUTE, layout, 0, &[set], &[]);
@@ -10388,14 +10392,14 @@ impl Renderer {
                         (Some(ty), block) if block.is_power_of_two() && block <= SPARSE_CHUNK && (1 << 20) % block == 0 => {
                             let pool = mem!(self).sparse_pool.get_or_insert_with(|| BlockPool { block, ty, chunks: FastMap::default(), nfree: 0 });
                             if pool.block != block || pool.ty != ty {
-                                unsafe { ctx().device.destroy_buffer(buf, None) };
+                                unsafe { super::life::destroyed(super::life::BUFFER, vk::Handle::as_raw(buf)); ctx().device.destroy_buffer(buf, None) };
                                 return Err(format!("sparse block {block:#x} / memory type {ty} differ from the pool's"));
                             }
                             let n = (hi - lo).div_ceil(block) as usize;
                             Ok((buf, vk::DeviceMemory::null(), Some(SparseMem { block, resident: vec![0; n.div_ceil(64)], bound: FastMap::default(), touch_frame: vec![0; n], touch_seq: vec![0; n], unbind: Vec::new(), unbinding: FastMap::default() })))
                         }
                         _ => {
-                            unsafe { ctx().device.destroy_buffer(buf, None) };
+                            unsafe { super::life::destroyed(super::life::BUFFER, vk::Handle::as_raw(buf)); ctx().device.destroy_buffer(buf, None) };
                             Err(format!("sparse buffer: unusable requirements {req:?}"))
                         }
                     }
@@ -11301,7 +11305,7 @@ impl Renderer {
                 a = b;
             }
             unsafe {
-                ctx().device.destroy_buffer(hbuf, None);
+                super::life::destroyed(super::life::BUFFER, vk::Handle::as_raw(hbuf)); ctx().device.destroy_buffer(hbuf, None);
                 ctx().device.free_memory(hmem, None);
             }
         }
@@ -11366,7 +11370,7 @@ impl Renderer {
         ];
         let pc: Vec<u8> = [w, h].iter().flat_map(|v| v.to_le_bytes()).collect();
         unsafe {
-            c.device.update_descriptor_sets(&writes, &[]);
+            super::life::writes(self.cx.cmd, &writes); c.device.update_descriptor_sets(&writes, &[]);
             full_barrier!(self);
             REC.cmd_bind_pipeline(self.cx.cmd, vk::PipelineBindPoint::COMPUTE, pipeline); self.cx.bound_cs = vk::Pipeline::null();
             REC.cmd_bind_descriptor_sets(self.cx.cmd, vk::PipelineBindPoint::COMPUTE, layout, 0, &[set], &[]);
@@ -11909,7 +11913,7 @@ impl Renderer {
             for s in spans {
                 if stale(&s) {
                     unsafe {
-                        c.device.destroy_buffer(s.2, None);
+                        super::life::destroyed(super::life::BUFFER, vk::Handle::as_raw(s.2)); c.device.destroy_buffer(s.2, None);
                         c.free(s.3);
                     }
                     crate::debug!("zero-copy: released {:#x}-{:#x} (its mapping changed)", s.0, s.1);
@@ -11926,7 +11930,7 @@ impl Renderer {
                 super::lazywb::release_buffer(w.buf);
                 self.retire_dirty_set(w.buf, 0);
                 SPARSE_PENDING.lock().retain(|(b, _)| *b != w.buf);
-                unsafe { ctx().device.destroy_buffer(w.buf, None) };
+                unsafe { super::life::destroyed(super::life::BUFFER, vk::Handle::as_raw(w.buf)); ctx().device.destroy_buffer(w.buf, None) };
                 if w.mem != vk::DeviceMemory::null() {
                     ctx().free(w.mem);
                 }
@@ -11938,7 +11942,7 @@ impl Renderer {
         let c = ctx();
         for (start, end, buf, mem) in mem!(self).zc_spans.drain(..) {
             unsafe {
-                c.device.destroy_buffer(buf, None);
+                super::life::destroyed(super::life::BUFFER, vk::Handle::as_raw(buf)); c.device.destroy_buffer(buf, None);
                 c.free(mem);
             }
             crate::debug!("zero-copy: released {start:#x}-{end:#x} (guest mappings changed)");
@@ -13443,6 +13447,14 @@ impl Renderer {
                 }
             }
         }
+        if super::life::on() {
+            for (_, _, info) in infos.iter() {
+                match info {
+                    Info::Buf(b) => super::life::used_range(self.cx.cmd, b.buffer, b.offset, b.range),
+                    Info::Img(i) => super::life::used(self.cx.cmd, super::life::VIEW, vk::Handle::as_raw(i.image_view)),
+                }
+            }
+        }
         if set == vk::DescriptorSet::null() {
             let mut w = self.push_pool.pop().unwrap_or_default();
             w.clear();
@@ -13489,7 +13501,7 @@ impl Renderer {
             .collect();
         let t = if perf { unsafe { core::arch::x86_64::_rdtsc() } } else { 0 };
         self.dsub[4] += t.wrapping_sub(tb);
-        unsafe { c.device.update_descriptor_sets(&writes, &[]) };
+        unsafe { super::life::writes(self.cx.cmd, &writes); c.device.update_descriptor_sets(&writes, &[]) };
         if perf {
             self.dsub[5] += unsafe { core::arch::x86_64::_rdtsc() }.wrapping_sub(t);
         }
@@ -13770,6 +13782,14 @@ impl Renderer {
             let Ok(info) = self.write_sgpr_data(p) else { return Ok(None) };
             m.infos[e].2 = super::rec::DescInfo::Buf(info);
         }
+        if super::life::on() {
+            for (_, _, info) in m.infos.iter() {
+                match info {
+                    super::rec::DescInfo::Buf(b) => super::life::used_range(self.cx.cmd, b.buffer, b.offset, b.range),
+                    super::rec::DescInfo::Img(i) => super::life::used(self.cx.cmd, super::life::VIEW, vk::Handle::as_raw(i.image_view)),
+                }
+            }
+        }
         let d = if push {
             let mut w = self.push_pool.pop().unwrap_or_default();
             w.clear();
@@ -13802,7 +13822,7 @@ impl Renderer {
                             }
                         })
                         .collect();
-                    unsafe { c.device.update_descriptor_sets(&writes, &[]) };
+                    unsafe { super::life::writes(self.cx.cmd, &writes); c.device.update_descriptor_sets(&writes, &[]) };
                 }
             }
             Descriptors::Set(set)
@@ -16307,7 +16327,7 @@ impl Renderer {
                 .collect();
             let per_layer = lin_sizes[i] / layers as u64;
             unsafe {
-                c.device.update_descriptor_sets(&writes, &[]);
+                super::life::writes(self.cx.cmd, &writes); c.device.update_descriptor_sets(&writes, &[]);
                 REC.cmd_bind_pipeline(self.cx.cmd, vk::PipelineBindPoint::COMPUTE, detile); self.cx.bound_cs = vk::Pipeline::null();
                 REC.cmd_bind_descriptor_sets(self.cx.cmd, vk::PipelineBindPoint::COMPUTE, layout, 0, &[set], &[]);
                 for s in 0..layers as u64 {
@@ -16421,7 +16441,7 @@ impl Renderer {
                 }
             }
             if let Some((b, m)) = own {
-                unsafe { ctx().device.destroy_buffer(b, None) };
+                unsafe { super::life::destroyed(super::life::BUFFER, vk::Handle::as_raw(b)); ctx().device.destroy_buffer(b, None) };
                 ctx().free(m);
             }
             crate::info!(
@@ -16604,8 +16624,9 @@ impl Renderer {
         let writes: Vec<vk::WriteDescriptorSet> = (0..3)
             .map(|i| vk::WriteDescriptorSet::default().dst_set(set).dst_binding(i as u32).descriptor_type(vk::DescriptorType::STORAGE_BUFFER).buffer_info(std::slice::from_ref(&infos[i])))
             .collect();
-        unsafe { c.device.update_descriptor_sets(&writes, &[]) };
+        unsafe { super::life::writes(self.cx.cmd, &writes); c.device.update_descriptor_sets(&writes, &[]) };
         if live {
+            super::life::kept(&writes);
             self.dirty_sets.insert(src, set);
         } else {
             self.retired.push((self.open_seq, Retired::Set(pool, set)));
@@ -16760,7 +16781,7 @@ impl Renderer {
         self.end_rendering();
         full_barrier!(self);
         unsafe {
-            c.device.update_descriptor_sets(&writes, &[]);
+            super::life::writes(self.cx.cmd, &writes); c.device.update_descriptor_sets(&writes, &[]);
             REC.cmd_bind_pipeline(self.cx.cmd, vk::PipelineBindPoint::COMPUTE, pipeline); self.cx.bound_cs = vk::Pipeline::null();
             REC.cmd_bind_descriptor_sets(self.cx.cmd, vk::PipelineBindPoint::COMPUTE, layout, 0, &[set], &[]);
             REC.cmd_push_constants(self.cx.cmd, layout, vk::ShaderStageFlags::COMPUTE, 0, &bytes);
@@ -16888,7 +16909,7 @@ impl Renderer {
         // (After the writers of the arguments; before the draw's reads.)
         full_barrier!(self);
         unsafe {
-            c.device.update_descriptor_sets(&writes, &[]);
+            super::life::writes(self.cx.cmd, &writes); c.device.update_descriptor_sets(&writes, &[]);
             REC.cmd_bind_pipeline(self.cx.cmd, vk::PipelineBindPoint::COMPUTE, pipeline); self.cx.bound_cs = vk::Pipeline::null();
             REC.cmd_bind_descriptor_sets(self.cx.cmd, vk::PipelineBindPoint::COMPUTE, layout, 0, &[set], &[]);
             REC.cmd_push_constants(self.cx.cmd, layout, vk::ShaderStageFlags::COMPUTE, 0, &bytes);
@@ -17035,7 +17056,7 @@ impl Renderer {
                 let staged = ctx().host_buffer(bytes.len() as u64, vk::BufferUsageFlags::TRANSFER_SRC);
                 let Ok((sb, sm, sp)) = staged else {
                     unsafe {
-                        ctx().device.destroy_buffer(buf, None);
+                        super::life::destroyed(super::life::BUFFER, vk::Handle::as_raw(buf)); ctx().device.destroy_buffer(buf, None);
                         ctx().free(mem);
                     }
                     return Ok(None);
@@ -17118,7 +17139,7 @@ impl Renderer {
         let pc = [n as u32, step, 0, 0];
         let pcb: Vec<u8> = pc.iter().flat_map(|v| v.to_le_bytes()).collect();
         unsafe {
-            ctx().device.update_descriptor_sets(&writes, &[]);
+            super::life::writes(self.cx.cmd, &writes); ctx().device.update_descriptor_sets(&writes, &[]);
             REC.cmd_bind_pipeline(self.cx.cmd, vk::PipelineBindPoint::COMPUTE, pipe);
             self.cx.bound_cs = vk::Pipeline::null();
             REC.cmd_bind_descriptor_sets(self.cx.cmd, vk::PipelineBindPoint::COMPUTE, layout, 0, &[set], &[]);
@@ -17205,7 +17226,7 @@ impl Renderer {
             .collect();
         let c = ctx();
         unsafe {
-            c.device.update_descriptor_sets(&writes, &[]);
+            super::life::writes(self.cx.cmd, &writes); c.device.update_descriptor_sets(&writes, &[]);
             REC.cmd_bind_pipeline(self.cx.cmd, vk::PipelineBindPoint::COMPUTE, if tile { tilep } else { detile }); self.cx.bound_cs = vk::Pipeline::null();
             REC.cmd_bind_descriptor_sets(self.cx.cmd, vk::PipelineBindPoint::COMPUTE, layout, 0, &[set], &[]);
             for l in 0..layers {
@@ -17657,7 +17678,7 @@ impl Renderer {
         self.end_rendering();
         full_barrier!(self);
         unsafe {
-            c.device.update_descriptor_sets(&writes, &[]);
+            super::life::writes(self.cx.cmd, &writes); c.device.update_descriptor_sets(&writes, &[]);
             REC.cmd_bind_pipeline(self.cx.cmd, vk::PipelineBindPoint::COMPUTE, probe); self.cx.bound_cs = vk::Pipeline::null();
             REC.cmd_bind_descriptor_sets(self.cx.cmd, vk::PipelineBindPoint::COMPUTE, layout, 0, &[set], &[]);
             REC.cmd_push_constants(self.cx.cmd, layout, vk::ShaderStageFlags::COMPUTE, 0, &bytes);
