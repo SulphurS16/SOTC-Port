@@ -2602,6 +2602,15 @@ fn perf_log(prev: &mut Option<PerfSnap>) {
         if let Some(s) = render::copyin_report() {
             crate::info!("{s}");
         }
+        {
+            static LAST: Mutex<[u64; 5]> = Mutex::new([0; 5]);
+            let now: [u64; 5] = std::array::from_fn(|i| copier::TWIN_STATS[i].load(Ordering::Relaxed));
+            let mut l = LAST.lock();
+            if now[0] != l[0] {
+                crate::info!("twin copies/s: {} of {} MiB, {} KiB written, {} ms on their thread, the completion thread waited {} ms", now[0] - l[0], (now[3] - l[3]) >> 20, (now[4] - l[4]) >> 10, (now[1] - l[1]) / 1_000_000, (now[2] - l[2]) / 1_000_000);
+            }
+            *l = now;
+        }
         let mut fills: Vec<((u64, u64, &'static str), (u64, u64))> = render::VCACHE_FILL_SITES.lock().take().map(|m| m.into_iter().collect()).unwrap_or_default();
         if !fills.is_empty() {
             fills.sort_by_key(|&(_, (_, bytes))| std::cmp::Reverse(bytes));

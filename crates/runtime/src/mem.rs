@@ -411,6 +411,19 @@ pub fn reset_write_watch(addr: u64, len: u64) {
     }
 }
 
+/// Whether every byte of guest [addr, addr+len) is mapped.
+pub fn all_mapped(addr: u64, len: u64) -> bool {
+    let st = map_read();
+    let (mut a, hi) = (addr, addr + len);
+    while a < hi {
+        match st.find(a) {
+            Some(v) if v.kind != VmaKind::Reserved => a = v.end(),
+            _ => return false,
+        }
+    }
+    true
+}
+
 /// Bytes of the last commit Windows refused for lack of memory (its commit
 /// limit: RAM plus page file), 0 if none was refused.
 pub static COMMIT_REFUSED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);

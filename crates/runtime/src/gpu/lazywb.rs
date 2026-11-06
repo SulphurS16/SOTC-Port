@@ -44,8 +44,8 @@ const LAZY_AFTER: u32 = 4;
 const MAX_STRIKES: u32 = 4;
 /// Blocks of a range a touch frees alone (`tune lazy_carve`) before a touch
 /// resolves the whole range again (the Shrine's 4 MiB descriptor table: ~6
-/// blocks read by shader preparation).
-pub const HOT_MAX: usize = 16;
+/// blocks read by shader preparation; `tune lazy_hot_max` up to this).
+pub const HOT_MAX: usize = 32;
 /// The unit a touch frees: 64 KiB, aligned (`block_of`).
 const BLOCK: u64 = 1 << 16;
 
@@ -86,7 +86,7 @@ impl Entry {
     }
 
     /// [lo, end) without the hot blocks, in order.
-    fn cold_runs(&self, lo: u64) -> smallvec::SmallVec<[(u64, u64); HOT_MAX + 1]> {
+    fn cold_runs(&self, lo: u64) -> smallvec::SmallVec<[(u64, u64); 36]> {
         let mut hs: smallvec::SmallVec<[(u64, u64); HOT_MAX]> = self.hot.iter().map(|&h| block_of(lo, self.end, h)).collect();
         hs.sort_unstable();
         let mut out = smallvec::SmallVec::new();
@@ -389,6 +389,41 @@ pub fn readable(lo: u64, hi: u64) -> bool {
     }
     let Some(g) = STATE.try_lock() else { return false };
     !overlapping(&g, lo, hi).iter().any(|k| g.entries[k].protected || g.entries[k].lazy.is_some())
+}
+
+/// Whether the CPU has read or written in guest [lo, hi) since it was first
+/// tracked: a touch, or blocks kept hot.
+pub fn touched(lo: u64, hi: u64) -> bool {
+    if !active() {
+        return false;
+    }
+    let Some(g) = STATE.try_lock() else { return false };
+    overlapping(&g, lo, hi).iter().any(|k| g.entries[k].strikes > 0 || !g.entries[k].hot.is_empty())
+}
+
+/// Graphics CP, before a thread of ours writes guest [lo, hi) outside the
+/// write-backs (`copier::twin`): the entries over it given up, data they hold
+/// read back. False when that would wait for a batch not submitted yet or a
+/// readback going on.
+pub fn release_range(lo: u64, hi: u64) -> bool {
+    if !active() {
+        return true;
+    }
+    let Some(mut g) = STATE.try_lock() else { return false };
+    let keys = overlapping(&g, lo, hi);
+    if keys.is_empty() {
+        return true;
+    }
+    let submitted = SUBMITTED.load(Ordering::SeqCst);
+    if g.reading.iter().any(|&(a, b)| a < hi && lo < b) || keys.iter().any(|k| g.entries[k].lazy.is_some() && g.entries[k].skip > submitted) {
+        return false;
+    }
+    for k in keys {
+        resolve(&mut g, k, false);
+        g.entries.remove(&k);
+    }
+    update_active(&g);
+    true
 }
 
 /// SOTC_PERF: the pages of [lo, hi) inside tracked ranges, and of those the
@@ -1164,13 +1199,13 @@ pub fn fault(addr: u64, exec: bool, who: impl FnOnce() -> String) -> bool {
                 let (b0, _) = block_of(lo, end, addr);
                 let e = &g.entries[&lo];
                 let next = e.hot.last().is_some_and(|&h| block_of(lo, end, h).1 == b0);
-                let scan = addr - lo < 0x1000 || (next && e.run >= 1);
+                let scan = addr - lo < 0x1000 || (next && e.run as i64 >= crate::tune::get(crate::tune::LAZY_SCAN_RUN));
                 // (Only for our own threads, which read a few words or
                 // write as the CP orders: a title thread's write into a hot
                 // block could be buried under the block's whole copy-out
                 // where a page-marked write-back would have left it.)
                 let ours = crate::thread::current().is_none();
-                let carving = crate::tune::get(crate::tune::LAZY_CARVE) != 0 && ours && strikes < MAX_STRIKES && end - lo > BLOCK && g.entries[&lo].hot.len() < HOT_MAX && !scan;
+                let carving = crate::tune::get(crate::tune::LAZY_CARVE) != 0 && ours && strikes < MAX_STRIKES && end - lo > BLOCK && (g.entries[&lo].hot.len() as i64) < crate::tune::get(crate::tune::LAZY_HOT_MAX).min(HOT_MAX as i64) && !scan;
                 // (The first touches of each large range, while it can still
                 // go lazy: who keeps it eager.)
                 if strikes < MAX_STRIKES && end - lo >= 1 << 20 {

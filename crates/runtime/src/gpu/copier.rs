@@ -193,8 +193,130 @@ pub fn state_report() -> String {
     )
 }
 
+/// A copy in guest memory (`twin`).
+#[derive(Clone, Copy)]
+struct Twin {
+    dst: u64,
+    src: u64,
+    len: u64,
+    seq: u64,
+}
+
+static TWINS: Mutex<VecDeque<Twin>> = Mutex::new(VecDeque::new());
+static TWIN_CV: Condvar = Condvar::new();
+static TWIN_DONE: AtomicU64 = AtomicU64::new(0);
+static TWIN_QUEUED: AtomicU64 = AtomicU64::new(0);
+static TWIN_DONE_LOCK: Mutex<()> = Mutex::new(());
+static TWIN_DONE_CV: Condvar = Condvar::new();
+static TWIN_STARTED: std::sync::Once = std::sync::Once::new();
+
+/// Queues a copy of guest [src, src+len) to guest `dst` (`Renderer::twin_copy`)
+/// on a thread of its own: a large one here would hold up the ring copies
+/// queued behind it. Returns its number for `twin_wait`. Only the pages that
+/// differ are written: most of what the title copies repeats, and a written
+/// page costs a write-watch fault and a reset; each run of them reaches the
+/// renderers as a CP write, its mirror pages stale from then on.
+pub fn twin(dst: u64, src: u64, len: u64) -> u64 {
+    TWIN_STARTED.call_once(|| {
+        crate::thread::spawn_host("GPU-twin", 1 << 20, Box::new(twin_run)).expect("twin copy thread");
+    });
+    let mut q = TWINS.lock();
+    let seq = TWIN_QUEUED.fetch_add(1, Ordering::AcqRel) + 1;
+    q.push_back(Twin { dst, src, len, seq });
+    TWIN_CV.notify_one();
+    seq
+}
+
+/// Waits until `twin`'s copy `seq` and those before it are done.
+pub fn twin_wait(seq: u64) {
+    if TWIN_DONE.load(Ordering::Acquire) >= seq {
+        return;
+    }
+    let t0 = std::time::Instant::now();
+    let mut g = TWIN_DONE_LOCK.lock();
+    while TWIN_DONE.load(Ordering::Acquire) < seq {
+        TWIN_DONE_CV.wait_for(&mut g, std::time::Duration::from_micros(200));
+    }
+    TWIN_STATS[2].fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+}
+
+/// `twin` copies made, their ns on the copying thread, ns the completion
+/// thread waited for them, bytes compared, bytes written (SOTC_PERF).
+pub static TWIN_STATS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+
+/// The newest `twin` copy reading or writing guest [addr, addr+len) (0: none).
+pub fn twin_over(addr: u64, len: u64) -> u64 {
+    if TWIN_DONE.load(Ordering::Acquire) >= TWIN_QUEUED.load(Ordering::Acquire) {
+        return 0;
+    }
+    let hi = addr + len.max(1);
+    let q = TWINS.lock();
+    q.iter().rev().find(|t| (t.src < hi && addr < t.src + t.len) || (t.dst < hi && addr < t.dst + t.len)).map_or(0, |t| t.seq)
+}
+
+fn twin_flush(run: (u64, u64), t: &Twin) {
+    let (a, b) = run;
+    let n = b - a;
+    super::cpuwatch::touch(a, n);
+    crate::mem::forget_begin(a, n);
+    unsafe { std::ptr::copy_nonoverlapping((t.src + (a - t.dst)) as *const u8, a as *mut u8, n as usize) };
+    crate::mem::reset_write_watch(a, n);
+    crate::mem::forget_end(a, n);
+    super::render::note_cp_write(a, n);
+    TWIN_STATS[4].fetch_add(n, Ordering::Relaxed);
+}
+
+fn twin_run() {
+    crate::log::set_thread_name("GPU-twin");
+    crate::thread::raise_priority();
+    loop {
+        // (It stays in the queue until done: `twin_over`.)
+        let t = {
+            let mut q = TWINS.lock();
+            while q.is_empty() {
+                TWIN_CV.wait(&mut q);
+            }
+            q[0]
+        };
+        let t0 = std::time::Instant::now();
+        let (mut a, hi) = (t.dst, t.dst + t.len);
+        let mut run: Option<(u64, u64)> = None;
+        while a < hi {
+            let b = ((a & !0xFFF) + 0x1000).min(hi);
+            let n = (b - a) as usize;
+            // SAFETY: both ranges were mapped when the copy was queued
+            // (`Renderer::twin_copy`), and the title neither unmaps nor
+            // reuses them before the label behind this copy.
+            let same = unsafe { std::slice::from_raw_parts((t.src + (a - t.dst)) as *const u8, n) == std::slice::from_raw_parts(a as *const u8, n) };
+            match (same, run) {
+                (false, Some((r0, _))) => run = Some((r0, b)),
+                (false, None) => run = Some((a, b)),
+                (true, Some(r)) => {
+                    twin_flush(r, &t);
+                    run = None;
+                }
+                (true, None) => {}
+            }
+            a = b;
+        }
+        if let Some(r) = run {
+            twin_flush(r, &t);
+        }
+        TWIN_STATS[0].fetch_add(1, Ordering::Relaxed);
+        TWIN_STATS[1].fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        TWIN_STATS[3].fetch_add(t.len, Ordering::Relaxed);
+        TWINS.lock().pop_front();
+        TWIN_DONE.store(t.seq, Ordering::Release);
+        let _g = TWIN_DONE_LOCK.lock();
+        TWIN_DONE_CV.notify_all();
+    }
+}
+
 /// Whether a queued or running copy reads guest [addr, addr+len).
 pub fn reads_pending(addr: u64, len: u64) -> bool {
+    if twin_over(addr, len) != 0 {
+        return true;
+    }
     if DONE.load(Ordering::Acquire) >= QUEUED.load(Ordering::Acquire) {
         return false;
     }
@@ -212,6 +334,10 @@ pub fn reads_pending(addr: u64, len: u64) -> bool {
 /// Before guest [addr, addr+len) is written by the CP: waits for the queued
 /// copies that read it.
 pub fn wait_overlapping(addr: u64, len: u64) {
+    let t = twin_over(addr, len);
+    if t != 0 {
+        twin_wait(t);
+    }
     if DONE.load(Ordering::Acquire) >= QUEUED.load(Ordering::Acquire) {
         return;
     }

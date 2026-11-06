@@ -2245,6 +2245,20 @@ struct Closed {
 
 /// What a batch held, for stall reports: draws and dispatches, the last
 /// shader, whether it waits for a sparse bind.
+/// Copies `Renderer::twin_copy` made.
+pub static TWIN_COPIES: AtomicU64 = AtomicU64::new(0);
+/// Destinations of `Renderer::twin_copy` the CPU reads.
+static TWIN_RANGES: Mutex<std::collections::BTreeSet<(u64, u64)>> = Mutex::new(std::collections::BTreeSet::new());
+
+/// Guest [addr, addr+len) written by a thread of ours as a CP writes it: each
+/// renderer drops what it holds of it at its next binding (`drain_cp_writes`).
+pub fn note_cp_write(addr: u64, len: u64) {
+    for inst in (0..1 + cs_inst() as usize).chain(2..2 + super::par::workers()) {
+        cp_view(inst).lock().cp_writes.push((addr, len));
+        CP_WRITES_QUEUED[inst].store(true, std::sync::atomic::Ordering::Release);
+    }
+}
+
 /// `tune copyin_hash`: per guest page the hash of its last copy-in; per 4 MiB
 /// of guest address, pages copied in and those unchanged.
 static COPYIN_HASHES: Mutex<Option<(HashMap<u64, u64>, std::collections::BTreeMap<u64, (u64, u64)>)>> = Mutex::new(None);
@@ -2451,6 +2465,8 @@ struct Completion {
     zc_reads: Ranges,
     /// Per write-back: whether it is of data the VRAM mirror holds (`lazywb`).
     wb_mirror: Vec<bool>,
+    /// Per write-back: `PendingWrite::twin`.
+    wb_twin: Vec<u64>,
     actions: Vec<super::cp::EopAction>,
     submitted: std::time::Instant,
     /// Timestamp query pool and the label of each written timestamp.
@@ -3236,6 +3252,12 @@ fn completion_thread() {
             let bump = crate::tune::get(crate::tune::WB_LOCK_BUMP) != 0;
             let fine = crate::tune::get(crate::tune::WB_LOCK_BUMP) >= 2;
             for (k, &(addr, off, size)) in c.writebacks.iter().enumerate() {
+                // (Guest memory gets it from the copy thread: long done, the
+                // copy started when the batch was recorded.)
+                if let Some(&t) = c.wb_twin.get(k).filter(|&&t| t != 0) {
+                    super::copier::twin_wait(t);
+                    continue;
+                }
                 wb_log("write-back", addr, size, c.seq);
                 crate::addrlog::note("write-back", addr, addr + size, c.seq);
                 // (The mirror window holding the range's data, for uploads
@@ -3949,6 +3971,8 @@ pub(super) struct BatchCtx {
     log_every: u32,
     /// Its end-of-batch copies (`stall_report`).
     wb_log: Vec<WbNote>,
+    /// `Renderer::twin_copy`'s copies of this batch: guest base, size, number.
+    twins: Vec<(u64, u64, u64)>,
     /// `Renderer::try_multi`.
     multi: Option<MultiDraw>,
     /// The index buffer bound in this batch (at offset 0: draws start at their
@@ -4479,6 +4503,9 @@ struct PendingWrite {
     /// the word map the shaders mark instead - `Spec::page_marks` 3 - or
     /// u64::MAX). Only marked pages are copied out and written back.
     bits: Option<(u64, u64, u32, u64)>,
+    /// Guest memory gets the data from `copier::twin`'s copy of this number
+    /// (0: from this write-back's copy out).
+    twin: u64,
 }
 
 /// Renderer instances: 0 the graphics queue's, 1 the compute queues' (`tune
@@ -5502,6 +5529,7 @@ fn new_batch_ctx(c: &'static super::vk::Ctx, ring_bytes: u64, dring_bytes: u64, 
                 cmd_log: Vec::new(),
                 cmd_marks: Vec::new(),
                 wb_log: Vec::new(),
+                twins: Vec::new(),
                 log_every: 0,
                 res_chunk: (0, 0, false, 0),
                 multi: None,
@@ -7309,13 +7337,18 @@ impl Renderer {
         self.cx.wb_bloom = [0; 4];
         self.cx.wb_ranges = Ranges::new();
         // (In-flight forwards see the whole written ranges, lazy ones too.)
-        let dev_writes: Vec<(u64, vk::Buffer, u64, u64)> = pending.iter().map(|p| (p.base, p.dev_buf, p.dev_off, p.size)).collect();
+        let dev_writes: Vec<(u64, vk::Buffer, u64, u64)> = pending.iter().filter(|p| p.twin == 0).map(|p| (p.base, p.dev_buf, p.dev_off, p.size)).collect();
         // (Numbers of the skips, for `lazywb::submitted`.)
         let mut lazy = None;
         if self.cx.recording && super::lazywb::enabled() {
             // Lazy ranges: only the partial pages at their ends are copied out.
             let mut kept = Vec::with_capacity(pending.len());
             for p in pending.drain(..) {
+                // (Guest memory gets it from the copy thread.)
+                if p.twin != 0 {
+                    kept.push(p);
+                    continue;
+                }
                 // (Only data in a live window may stay there: a window this
                 // batch replaced -- a new one over its slot when the mapping
                 // grew -- is destroyed once the batch completes, and its lazy
@@ -7342,16 +7375,16 @@ impl Renderer {
                     Some((lo, hi, t, hot)) => {
                         lazy = Some(t);
                         if lo > p.base {
-                            kept.push(PendingWrite { base: p.base, size: lo - p.base, host_off: p.host_off, dev_off: p.dev_off, dev_buf: p.dev_buf, mirror: true, bits: None });
+                            kept.push(PendingWrite { base: p.base, size: lo - p.base, host_off: p.host_off, dev_off: p.dev_off, dev_buf: p.dev_buf, mirror: true, bits: None, twin: 0 });
                         }
                         // (The range's hot blocks: copied out whole, every
                         // time - `lazywb::carve`.)
                         for (h0, h1) in hot {
-                            kept.push(PendingWrite { base: h0, size: h1 - h0, host_off: p.host_off + (h0 - p.base), dev_off: p.dev_off + (h0 - p.base), dev_buf: p.dev_buf, mirror: true, bits: None });
+                            kept.push(PendingWrite { base: h0, size: h1 - h0, host_off: p.host_off + (h0 - p.base), dev_off: p.dev_off + (h0 - p.base), dev_buf: p.dev_buf, mirror: true, bits: None, twin: 0 });
                         }
                         let end = p.base + p.size;
                         if end > hi {
-                            kept.push(PendingWrite { base: hi, size: end - hi, host_off: p.host_off + (hi - p.base), dev_off: p.dev_off + (hi - p.base), dev_buf: p.dev_buf, mirror: true, bits: None });
+                            kept.push(PendingWrite { base: hi, size: end - hi, host_off: p.host_off + (hi - p.base), dev_off: p.dev_off + (hi - p.base), dev_buf: p.dev_buf, mirror: true, bits: None, twin: 0 });
                         }
                     }
                     None => kept.push(p),
@@ -7359,7 +7392,7 @@ impl Renderer {
             }
             pending = kept;
         }
-        if self.cx.recording && !pending.is_empty() {
+        if self.cx.recording && pending.iter().any(|p| p.twin == 0) {
             // Shader-written data: device ring -> host ring, visible to the host
             // once the batch's fence signals. Ranges with a page bitmap: only
             // the marked pages, and the bitmap for the completion's write-back.
@@ -7372,7 +7405,7 @@ impl Renderer {
                 }
             }
             self.note_cmd(0, [pending.iter().filter(|p| p.bits.is_some()).count() as u32, 0, 0], CmdKind::DirtyCopies);
-            let mut srcs: smallvec::SmallVec<[vk::Buffer; 4]> = pending.iter().filter(|p| p.bits.is_none()).map(|p| p.dev_buf).collect();
+            let mut srcs: smallvec::SmallVec<[vk::Buffer; 4]> = pending.iter().filter(|p| p.bits.is_none() && p.twin == 0).map(|p| p.dev_buf).collect();
             srcs.sort_unstable();
             srcs.dedup();
             let mb = vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::TRANSFER_WRITE | vk::AccessFlags::SHADER_WRITE).dst_access_mask(vk::AccessFlags::HOST_READ);
@@ -7381,7 +7414,7 @@ impl Renderer {
             }
             unsafe {
                 for src in srcs {
-                    let regions: Vec<vk::BufferCopy> = pending.iter().filter(|p| p.dev_buf == src && p.bits.is_none()).map(|p| vk::BufferCopy { src_offset: p.dev_off, dst_offset: p.host_off, size: p.size }).collect();
+                    let regions: Vec<vk::BufferCopy> = pending.iter().filter(|p| p.dev_buf == src && p.bits.is_none() && p.twin == 0).map(|p| vk::BufferCopy { src_offset: p.dev_off, dst_offset: p.host_off, size: p.size }).collect();
                     REC.cmd_copy_buffer(self.cx.cmd, src, self.cx.ring.buffer, &regions);
                 }
                 self.note_cmd(0, [pending.iter().filter(|p| p.bits.is_none()).count() as u32, 0, 0], CmdKind::WriteBacks);
@@ -7423,6 +7456,8 @@ impl Renderer {
             cmds.push(slot.cmd);
             self.cx.pro_recording = false;
         }
+        // (`twin_copy`: no copy out, and nothing to forward from.)
+        pending.extend(self.cx.twins.drain(..).map(|(base, size, twin)| PendingWrite { base, size, host_off: 0, dev_off: 0, dev_buf: vk::Buffer::null(), mirror: false, bits: None, twin }));
         Closed {
             recording,
             cmds,
@@ -7704,12 +7739,14 @@ impl Renderer {
         let mut wb_bits: Vec<Option<(u64, u32)>> = Vec::new();
         let mut mirror_writes: Vec<(u64, u64)> = Vec::new();
         let mut wb_mirror: Vec<bool> = Vec::new();
+        let mut wb_twin: Vec<u64> = Vec::new();
         let mut wb_cs: Vec<bool> = Vec::new();
         for (k, part) in parts.iter().enumerate() {
             writebacks.extend(part.pending.iter().map(|p| (p.base, p.host_off, p.size)));
             wb_bits.extend(part.pending.iter().map(|p| p.bits.map(|(_, host, words, _)| (host, words))));
             mirror_writes.extend(part.pending.iter().filter(|p| p.mirror && p.bits.is_none()).map(|p| (p.base, p.size)));
             wb_mirror.extend(part.pending.iter().map(|p| p.mirror));
+            wb_twin.extend(part.pending.iter().map(|p| p.twin));
             wb_cs.extend(part.pending.iter().map(|_| k == 1));
         }
         let dev_writes: Vec<(u64, vk::Buffer, u64, u64)> = g.dev_writes.iter().chain(cs.dev_writes.iter()).copied().collect();
@@ -7737,7 +7774,7 @@ impl Renderer {
             self.tl_open = None;
             self.cx.eop_spans.extend(spans.iter().map(|&(a, n)| (a, n, seq)));
             LAST_SEQS[self.inst as usize].store(self.last_seq, std::sync::atomic::Ordering::Release);
-            push_completion(Completion { note: BatchNote::default(), seq: self.last_seq, inst: self.inst, fence: vk::Fence::null(), exec: vk::QueryPool::null(), ring_ptr: rings[0], ring_ptr_cs: rings[1], wb_cs, writebacks, wb_bits, dev_writes, mirror_writes, zc_writes, zc_reads, wb_mirror, actions, submitted: std::time::Instant::now(), profile: None, cpu_span: None, wb_span: None, dev_batches: [(vk::Buffer::null(), 0); 2] });
+            push_completion(Completion { note: BatchNote::default(), seq: self.last_seq, inst: self.inst, fence: vk::Fence::null(), exec: vk::QueryPool::null(), ring_ptr: rings[0], ring_ptr_cs: rings[1], wb_cs, writebacks, wb_bits, dev_writes, mirror_writes, zc_writes, zc_reads, wb_mirror, wb_twin, actions, submitted: std::time::Instant::now(), profile: None, cpu_span: None, wb_span: None, dev_batches: [(vk::Buffer::null(), 0); 2] });
             // (In COMPLETIONS now: the view may forget them.)
             cp_view(self.inst as usize).lock().pending = Ranges::new();
             self.seal_open(self.last_seq);
@@ -7827,7 +7864,7 @@ impl Renderer {
         });
         let dev_batches = [(if g.recording { g.dring } else { vk::Buffer::null() }, g.batch), (if cs.recording { cs.dring } else { vk::Buffer::null() }, cs.batch)];
         let note = BatchNote { cmds: g.n_cmds + cs.n_cmds, shader: if g.recording { g.last_shader } else { cs.last_shader }, bind: !waits.is_empty(), logged: g.log_every != 0, log: g.cmd_log, marks: g.cmd_marks, wb: g.wb_log };
-        push_completion(Completion { note, seq, inst: self.inst, fence, exec, ring_ptr: rings[0], ring_ptr_cs: rings[1], wb_cs, writebacks, wb_bits, dev_writes, mirror_writes, zc_writes, zc_reads, wb_mirror, actions, submitted: std::time::Instant::now(), profile, cpu_span: None, wb_span: None, dev_batches });
+        push_completion(Completion { note, seq, inst: self.inst, fence, exec, ring_ptr: rings[0], ring_ptr_cs: rings[1], wb_cs, writebacks, wb_bits, dev_writes, mirror_writes, zc_writes, zc_reads, wb_mirror, wb_twin, actions, submitted: std::time::Instant::now(), profile, cpu_span: None, wb_span: None, dev_batches });
         // (In COMPLETIONS now: the view may forget them.)
         {
             let mut v = cp_view(self.inst as usize).lock();
@@ -8656,9 +8693,14 @@ impl Renderer {
     /// Registers GPU work in the current batch that writes guest memory
     /// [base, base+len) (in-place stores, write-backs at completion).
     fn note_pending_gpu_write(&mut self, base: u64, len: u64) {
+        self.vcache_invalidate(base, len);
+        self.note_pending_pages(base, len);
+    }
+
+    /// `note_pending_gpu_write` without the mirror's invalidation.
+    fn note_pending_pages(&mut self, base: u64, len: u64) {
         mem!(self).pending_gen += 1;
         PENDING_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
-        self.vcache_invalidate(base, len);
         let seq = self.open_seq;
         wb_log("GPU write recorded", base, len, seq);
         if perf_on() {
@@ -9138,7 +9180,7 @@ impl Renderer {
         // (The word map right after the bitmap: zeroed together.)
         let bits = self.zeroed_words(words as u64 + if map { pages } else { 0 })?;
         let m = if map { bits + 4 * words as u64 } else { u64::MAX };
-        self.push_writeback(PendingWrite { base, size, host_off, dev_off: off, dev_buf: buf, mirror: true, bits: Some((bits, bits_host, words, m)) });
+        self.push_writeback(PendingWrite { base, size, host_off, dev_off: off, dev_buf: buf, mirror: true, bits: Some((bits, bits_host, words, m)), twin: 0 });
         Ok(if map { (m, pages as u32, head) } else { (bits, words, head) })
     }
 
@@ -9184,7 +9226,7 @@ impl Renderer {
             return Ok(());
         }
         let host_off = self.cx.ring.alloc(size).ok_or_else(|| format!("ring full: {size:#x}-byte write-back of {base:#x} (segment {:#x})", self.cx.ring.segment_size()))?;
-        self.push_writeback(PendingWrite { base, size, host_off, dev_off: off, dev_buf: buf, mirror: true, bits: None });
+        self.push_writeback(PendingWrite { base, size, host_off, dev_off: off, dev_buf: buf, mirror: true, bits: None, twin: 0 });
         Ok(())
     }
 
@@ -9255,7 +9297,87 @@ impl Renderer {
             copy_refused(dv.base, n * 4, 1);
             return false;
         }
+        if n * 4 > max {
+            return self.twin_copy(cp, sv, dv, n);
+        }
         self.cpu_copy_n(cp, sv, dv, n, max)
+    }
+
+    /// A large engine copy of CPU-written data (`tune twin_min_kib`) made in
+    /// guest memory by `copier::twin`, the pages that differ alone, instead of
+    /// by the GPU: the title's descriptor table went CPU, bus, mirror, mirror,
+    /// bus, guest memory every frame, 4 MiB each way for a few changed pages:
+    /// 1.15 ms of the GPU and 1.4 ms of the completion thread after the
+    /// copy-in, every label behind them, and the title starts its next frame
+    /// on one of those labels. The changed pages reach the renderers as CP
+    /// writes: their mirror pages go stale and the next binding takes them
+    /// from guest memory (`vcache_bind_ex` waits for a copy running over its
+    /// range). Entered as a write-back of its batch that has no copy out, so
+    /// readers of guest memory wait for the batch as for any GPU write, and
+    /// the completion thread for the copy before the batch's labels.
+    /// Conditions as `cpu_copy_n`'s: nothing recorded or in flight writes
+    /// either range, no image lies over either.
+    fn twin_copy(&mut self, cp: &CommandProcessor, sv: &desc::Vsharp, dv: &desc::Vsharp, n: u64) -> bool {
+        let min = crate::tune::get(crate::tune::TWIN_MIN_KIB).max(0) as u64;
+        let bytes = n * 4;
+        let (s, d) = (sv.base, dv.base);
+        if min == 0
+            || bytes < min << 10
+            || ctx().ext_host.is_some()
+            || !cp_view_on()
+            || (sv.stride, dv.stride, sv.dfmt, dv.dfmt) != (4, 4, 4, 4)
+            || sv.nfmt != dv.nfmt
+            || sv.dst_sel & 7 != 4
+            || sv.add_tid
+            || dv.add_tid
+            || sv.swizzle
+            || dv.swizzle
+            || s % 4 != 0
+            || d % 4 != 0
+            || (s < d + bytes && d < s + bytes)
+            || !crate::mem::is_guest(s, bytes)
+            || !crate::mem::is_guest(d, bytes)
+            || !crate::mem::all_mapped(s, bytes)
+            || !crate::mem::all_mapped(d, bytes)
+        {
+            return false;
+        }
+        let (plo, phi) = (d & !0xFFF, (d + bytes).next_multiple_of(0x1000));
+        for (a, len) in [(s, bytes), (plo, phi - plo)] {
+            if cp.pending_overlaps(a, len) || self.pending_write_overlaps(a, len) || cpu_writeback_in_flight(a, len) || writeback_in_flight(a, len) {
+                return false;
+            }
+        }
+        // (Only what the CPU reads: what it leaves alone stays in the mirror,
+        // lazily, and the GPU's copy is the cheap one; an 8 MiB copy of new
+        // data each frame in the Shrine came back over the bus for its next
+        // reader. Known once touched: `release_range` forgets the touches.)
+        if !TWIN_RANGES.lock().contains(&(d, bytes)) {
+            if !super::lazywb::touched(plo, phi) {
+                return false;
+            }
+            TWIN_RANGES.lock().insert((d, bytes));
+        }
+        if self.image_overlaps(s, bytes, false)
+            || self.image_overlaps(d, bytes, true)
+            || super::copier::reads_pending(d, bytes)
+            || !super::lazywb::readable(s, s + bytes)
+            || !super::lazywb::release_range(plo, phi)
+        {
+            return false;
+        }
+        self.begin();
+        let twin = super::copier::twin(d, s, bytes);
+        self.cx.twins.push((d, bytes, twin));
+        // (Readers of guest memory wait for the batch, as for a GPU write.)
+        cp_view(self.inst as usize).lock().pending.insert(d, d + bytes);
+        self.note_pending_pages(d, bytes);
+        // (No memo or prepared result outlives it: they read the old table.)
+        self.cx.bind_memo = None;
+        bump_mem_epoch(mem!(self));
+        self.cx.last_elide = "twin copy";
+        TWIN_COPIES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        true
     }
 
     /// The first `n` 32-bit elements of `sv` copied to `dv` in guest memory
@@ -9779,7 +9901,7 @@ impl Renderer {
         };
         unsafe { REC.cmd_copy_image_to_buffer(self.cx.cmd, img!(self).images[&key].image, vk::ImageLayout::GENERAL, self.cx.dring.buffer, &[region]) };
         unordered!(self);
-        self.push_writeback(PendingWrite { base: key.base, size: total, host_off, dev_off, dev_buf: self.cx.dring.buffer, mirror: false, bits: None });
+        self.push_writeback(PendingWrite { base: key.base, size: total, host_off, dev_off, dev_buf: self.cx.dring.buffer, mirror: false, bits: None, twin: 0 });
         mem!(self).writes.note_gpu_write(key.base, total);
         self.note_pending_gpu_write(key.base, total);
         img!(self).images.get_mut(&key).unwrap().guest_stale = false;
@@ -10476,7 +10598,8 @@ impl Renderer {
         // counts the pages they write as changed and reloads them from guest
         // memory before the write-back: detiling the title screen's tiled
         // render targets from the mirror gave a black background.)
-        if wb_maybe(&self.cx, t.base, bytes) && self.cx.writebacks.iter().any(|w| w.base < t.base + bytes && t.base < w.base + w.size) {
+        let mirror_ok = crate::tune::get(crate::tune::DETILE_MIRROR) != 0;
+        if wb_maybe(&self.cx, t.base, bytes) && self.cx.writebacks.iter().any(|w| !(mirror_ok && w.mirror) && w.base < t.base + bytes && t.base < w.base + w.size) {
             self.report(format!("texture {:#x} {}x{}: GPU detiling declined (pending write-back)", t.base, t.width, t.height));
             return Ok(false);
         }
@@ -10736,6 +10859,11 @@ impl Renderer {
     /// pages entirely inside it need no copy-in.
     /// (`small`: ranges below VCACHE_MIN too, in windows that exist.)
     fn vcache_bind_ex(&mut self, base: u64, size: u64, overwrite: bool, small: bool) -> Option<(vk::Buffer, u64)> {
+        // (`twin_copy`: the mirror learns of the pages it changes at its end.)
+        let twin = super::copier::twin_over(base, size);
+        if twin != 0 {
+            super::copier::twin_wait(twin);
+        }
         self.drain_cp_writes();
         // (`cs_inst 2`: not over what the compute renderer's open batch copied
         // in or bound - its own copy instead.)
@@ -12744,6 +12872,11 @@ impl Renderer {
     /// Copies guest [addr, addr+n) to ring offset `off`: by the copy thread
     /// (`tune async_copies`; the batch's submit waits for it) or now.
     fn ring_copy(&mut self, off: u64, addr: u64, n: u64) {
+        // (`twin_copy`: guest memory is current once its copy is done.)
+        let twin = super::copier::twin_over(addr, n);
+        if twin != 0 {
+            super::copier::twin_wait(twin);
+        }
         if crate::tune::get(crate::tune::ASYNC_COPIES) != 0 && n != 0 {
             // (The newest queued copy of the batch: 0 for one made at once.)
             self.cx.batch_copies = self.cx.batch_copies.max(super::copier::copy(unsafe { self.cx.ring.ptr.add(off as usize) }, addr, n as usize));
@@ -13877,7 +14010,7 @@ impl Renderer {
                             unsafe { REC.cmd_copy_buffer(self.cx.cmd, self.cx.ring.buffer, self.cx.dring.buffer, &[region]) };
                             unordered!(self);
                         }
-                        self.push_writeback(PendingWrite { base, size, host_off: off, dev_off, dev_buf: self.cx.dring.buffer, mirror: false, bits: None });
+                        self.push_writeback(PendingWrite { base, size, host_off: off, dev_off, dev_buf: self.cx.dring.buffer, mirror: false, bits: None, twin: 0 });
                         let tn = bpart(10, t0);
                         mem!(self).writes.note_gpu_write(base, size);
                         self.note_pending_gpu_write(base, size);
@@ -18440,7 +18573,10 @@ impl Renderer {
         // in this batch need no drain either.
         let mirror = c.ext_host.is_none();
         let in_batch = self.cx.writebacks.iter().any(|w| w.base < mbase + msize && mbase < w.base + w.size);
-        if !(self.zc_overlaps(mbase, msize) || writeback_in_flight(mbase, msize) || (mirror && in_batch)) {
+        // (Held lazily: a read here would fault and bring it back, and count
+        // as a touch: what kept metadata eager, 1.5 MiB a frame.)
+        let held = mirror && !super::lazywb::readable(mbase, mbase + msize);
+        if !(self.zc_overlaps(mbase, msize) || writeback_in_flight(mbase, msize) || (mirror && in_batch) || held) {
             return meta_decline("nothing pending");
         }
         // (In-flight write-backs: the mirror binding forwards them, or waits
@@ -18657,7 +18793,7 @@ impl Renderer {
                 full_barrier!(self);
                 let region = vk::BufferCopy { src_offset: o, dst_offset: dev_off, size: n };
                 unsafe { REC.cmd_copy_buffer(self.cx.cmd, self.gds, self.cx.dring.buffer, &[region]) };
-                self.push_writeback(PendingWrite { base: dst, size: n, host_off, dev_off, dev_buf: self.cx.dring.buffer, mirror: false, bits: None });
+                self.push_writeback(PendingWrite { base: dst, size: n, host_off, dev_off, dev_buf: self.cx.dring.buffer, mirror: false, bits: None, twin: 0 });
                 mem!(self).writes.note_gpu_write(dst, n);
                 self.note_pending_gpu_write(dst, n);
                 self.note_buffer_write(dst, n);

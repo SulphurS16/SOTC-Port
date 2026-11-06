@@ -433,7 +433,7 @@ pub const WW_LOG: usize = 64;
 pub const WW_BULK: usize = 65;
 
 /// Microseconds the copy thread (`gpu::copier`) keeps polling for the next
-/// copy before it sleeps (`SOTC_COPY_SPIN_US`, 1000, 50 with 8 or fewer logical
+/// copy before it sleeps (`SOTC_COPY_SPIN_US`, 150, 50 with 8 or fewer logical
 /// processors - `thread::apply_cpu_budget`; was 50): each copy queued
 /// while it sleeps wakes it (a kernel call on the CP; ~4% of the graphics CP
 /// at 31% clock, where draws come more than 50 us apart). Cave, 31% clock:
@@ -443,7 +443,9 @@ pub const WW_BULK: usize = 65;
 /// 1000 against 50 -- the graphics thread 207 against 220 ms of CPU a flip,
 /// two clean rounds 5 and 12% shorter frames, one 7% longer; the process
 /// ~1,150 against ~1,000 ms of CPU a flip, the clock no higher with less
-/// spinning (the scheme caps the frequency).
+/// spinning (the scheme caps the frequency). At full clocks (2026-11-06, the
+/// Shrine in-run) 150 against 1000: -1.8%, 4 of 5 rounds, and the recorder's
+/// likewise -1.4%, 4 of 4: fewer cores busy, a higher clock for the others.
 pub const COPY_SPIN_US: usize = 66;
 
 /// A draw reuses the previous draw's render targets when the registers that
@@ -480,7 +482,7 @@ pub const PERF_HOT: usize = 71;
 pub const DMA_REG_LAST: usize = 72;
 
 /// The recorder thread polls this many microseconds for more operations
-/// before it sleeps (`SOTC_REC_SPIN_US`, 1000; 50 with 8 or fewer logical
+/// before it sleeps (`SOTC_REC_SPIN_US`, 150; 50 with 8 or fewer logical
 /// processors, `thread::apply_cpu_budget`): a CP publishes every few
 /// commands, and waking the sleeping recorder costs the CP a system call.
 pub const REC_SPIN_US: usize = 73;
@@ -1571,7 +1573,7 @@ pub const VCACHE_HELD_READS: usize = 230;
 /// in-run 92.3 / 93.3 vs 92.4 / 92.6 ms, run -115526).
 pub const LAZY_EAGER_SOURCE: usize = 231;
 /// Every this many write-backs a lazy write-back range that is eager for good
-/// is watched again (`SOTC_LAZY_RETRY`, 0 = never; `lazywb::after_write`):
+/// is watched again (`SOTC_LAZY_RETRY`, 256; 0 = never; `lazywb::after_write`):
 /// one strike short, its pages protected -- untouched it goes lazy, a CPU
 /// access makes it eager for good again. Accesses early in a run kept ranges
 /// eager for good, written back whole every batch, for the rest of it. 256
@@ -1951,8 +1953,29 @@ pub const COPYIN_HASH: usize = 303;
 /// SET_PREDICATION does not end a parallel run (`SOTC_PAR_PRED`, 1): it is
 /// not emulated, and ended 13-24 runs a frame.
 pub const PAR_PRED: usize = 304;
+/// Blocks in a row a touch of a lazy range carves before the next counts as a
+/// scan of the range (`SOTC_LAZY_SCAN_RUN`, 3; `lazywb::fault`). 1 was the
+/// third block in a row: shader preparation reading three neighbours of the 4
+/// MiB descriptor table made it eager for good, 4 MiB written back every
+/// frame: 1.15 ms of the GPU, 1.4 ms of the completion thread, every label
+/// behind them.
+pub const LAZY_SCAN_RUN: usize = 305;
+/// Blocks of a range a touch carves alone (`SOTC_LAZY_HOT_MAX`, at most
+/// `lazywb::HOT_MAX`).
+pub const LAZY_HOT_MAX: usize = 306;
+/// Engine copies of at least this many KiB of CPU-written data
+/// (`SOTC_TWIN_MIN_KIB`, 256; 0: off; `Renderer::twin_copy`) made by a thread
+/// of ours in guest memory, the pages that differ alone, instead of by the
+/// GPU: the title's descriptor table crossed the bus twice every frame, 4
+/// MiB each way, for a few changed pages.
+pub const TWIN_MIN_KIB: usize = 307;
+/// GPU detiling of a texture this batch wrote through the mirror, in queue
+/// order (`SOTC_DETILE_MIRROR`, 1: not declined for mirror-resident writes,
+/// `gpu_texture_validate`): declined, the CPU path reads and hashes it, and
+/// those reads kept the 2.25 MiB 8-bit surface written back every frame.
+pub const DETILE_MIRROR: usize = 308;
 
-const TABLE: [(&str, &str, i64); 305] = [
+const TABLE: [(&str, &str, i64); 309] = [
     ("inbatch", "SOTC_INBATCH_WAITS", 1),
     ("batch_max", "SOTC_BATCH_MAX", 128),
     ("batch_idle", "SOTC_BATCH_IDLE", 16),
@@ -2019,14 +2042,14 @@ const TABLE: [(&str, &str, i64); 305] = [
     ("delay_cs_ns", "SOTC_DELAY_CS_NS", 0),
     ("ww_log", "SOTC_WW_LOG", 0),
     ("ww_bulk", "SOTC_WW_BULK", 0),
-    ("copy_spin_us", "SOTC_COPY_SPIN_US", 1000),
+    ("copy_spin_us", "SOTC_COPY_SPIN_US", 150),
     ("target_cache", "SOTC_TARGET_CACHE", 1),
     ("dma_reg_bulk", "SOTC_DMA_REG_BULK", 1),
     ("desc_templates", "SOTC_DESC_TEMPLATES", 1),
     ("tex_cache", "SOTC_TEX_CACHE", 1),
     ("perf_hot", "SOTC_PERF_HOT", 1),
     ("dma_reg_last", "SOTC_DMA_REG_LAST", 1),
-    ("rec_spin_us", "SOTC_REC_SPIN_US", 1000),
+    ("rec_spin_us", "SOTC_REC_SPIN_US", 150),
     ("vbind_part_kib", "SOTC_VBIND_PART_KIB", 64),
     ("yield_queues", "SOTC_YIELD_QUEUES", 0),
     ("sema_wake", "SOTC_SEMA_WAKE", 1),
@@ -2185,7 +2208,7 @@ const TABLE: [(&str, &str, i64); 305] = [
     ("lazy_own_free", "SOTC_LAZY_OWN_FREE", 0),
     ("vcache_held_reads", "SOTC_VCACHE_HELD_READS", 0),
     ("lazy_eager_source", "SOTC_LAZY_EAGER_SOURCE", 0),
-    ("lazy_retry", "SOTC_LAZY_RETRY", 0),
+    ("lazy_retry", "SOTC_LAZY_RETRY", 256),
     ("shared_fine", "SOTC_SHARED_FINE", 0),
     ("cs_memo", "SOTC_CS_MEMO", 0),
     ("rt_visible", "SOTC_RT_VISIBLE", 1),
@@ -2258,6 +2281,10 @@ const TABLE: [(&str, &str, i64); 305] = [
     ("par_breaks", "SOTC_PAR_BREAKS", 0),
     ("copyin_hash", "SOTC_COPYIN_HASH", 0),
     ("par_pred", "SOTC_PAR_PRED", 1),
+    ("lazy_scan_run", "SOTC_LAZY_SCAN_RUN", 3),
+    ("lazy_hot_max", "SOTC_LAZY_HOT_MAX", 32),
+    ("twin_min_kib", "SOTC_TWIN_MIN_KIB", 256),
+    ("detile_mirror", "SOTC_DETILE_MIRROR", 1),
 ];
 const UNSET: i64 = i64::MIN;
 static VALUES: [AtomicI64; TABLE.len()] = [const { AtomicI64::new(UNSET) }; TABLE.len()];
