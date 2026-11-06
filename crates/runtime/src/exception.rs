@@ -876,6 +876,9 @@ pub fn install_breakpoint(addr: u64, module_base: u64) -> Result<(), String> {
                 return Err(format!("{addr:#x}: already a breakpoint"));
             }
             b.3 = true;
+            // (Counting anew: a hot getter's count from earlier uses would log
+            // only at powers of two, and `actors.py find` waited 90 s in vain.)
+            b.1 = 0;
             drop(bps);
             unsafe { patch_code_byte(addr, 0xCC) };
             return Ok(());

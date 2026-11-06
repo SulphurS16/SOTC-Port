@@ -70,6 +70,107 @@ pub fn spike(t0: std::time::Instant, t1: std::time::Instant, label: String) {
     }
 }
 
+/// The thread's instruction pointer and callers, the thread suspended only
+/// while they are copied out: nothing here may allocate, it may hold the
+/// heap's lock. None when it cannot be suspended.
+unsafe fn capture(h: HANDLE, frames: &mut [u64; DEPTH]) -> Option<usize> {
+    let mut k = 0usize;
+    unsafe {
+        if SuspendThread(h) == u32::MAX {
+            return None;
+        }
+        let mut ctx: AlignedContext = std::mem::zeroed();
+        ctx.0.ContextFlags = CONTEXT_FULL_AMD64;
+        if GetThreadContext(h, &mut ctx.0) != 0 {
+            let c = &mut ctx.0;
+            let rsp0 = c.Rsp;
+            while k < DEPTH {
+                let rip = c.Rip;
+                frames[k] = rip;
+                k += 1;
+                let mut image = 0u64;
+                let f = RtlLookupFunctionEntry(rip, &mut image, std::ptr::null_mut());
+                if f.is_null() && k > 1 {
+                    // No unwind data past the leaf: guest code and the HLE
+                    // entry trampolines keep an rbp frame chain.
+                    let rbp = c.Rbp;
+                    let mut pair = [0u64; 2];
+                    // (Checked read: a stale rbp may point anywhere.)
+                    if rbp < c.Rsp || rbp >= rsp0 + STACK_SPAN || rbp % 8 != 0 || ReadProcessMemory(GetCurrentProcess(), rbp as _, pair.as_mut_ptr() as _, 16, std::ptr::null_mut()) == 0 {
+                        break;
+                    }
+                    c.Rip = pair[1];
+                    c.Rsp = rbp + 16;
+                    c.Rbp = pair[0];
+                } else if f.is_null() {
+                    // A leaf function may lack unwind data.
+                    c.Rip = std::ptr::read_unaligned(c.Rsp as *const u64);
+                    c.Rsp += 8;
+                } else {
+                    let mut hd = std::ptr::null_mut();
+                    let mut est = 0u64;
+                    RtlVirtualUnwind(UNW_FLAG_NHANDLER, image, rip, f, c, &mut hd, &mut est, std::ptr::null_mut());
+                }
+                if c.Rip == 0 || c.Rsp < rsp0 || c.Rsp >= rsp0 + STACK_SPAN {
+                    break;
+                }
+            }
+        }
+        ResumeThread(h);
+    }
+    Some(k)
+}
+
+/// `addr` as module+offset (`sotc.exe+0x..`: llvm-symbolizer at 0x140000000 +
+/// offset); guest and generated code as the bare address.
+fn module_offset(addr: u64) -> String {
+    use windows_sys::Win32::System::LibraryLoader::{GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, GetModuleFileNameW, GetModuleHandleExW};
+    unsafe {
+        let mut m = std::ptr::null_mut();
+        if GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, addr as *const u16, &mut m) == 0 {
+            return format!("{addr:#x}");
+        }
+        let mut buf = [0u16; 260];
+        let n = GetModuleFileNameW(m, buf.as_mut_ptr(), 260) as usize;
+        let path = String::from_utf16_lossy(&buf[..n]);
+        format!("{}+{:#x}", path.rsplit(['\\', '/']).next().unwrap_or("?"), addr - m as u64)
+    }
+}
+
+/// Logs each named host thread starting with `prefix`: its state as the
+/// kernel sees it (Ready: runnable without a processor; else the wait reason),
+/// its CPU time and its stack, innermost first (`stacks` control command; GPU
+/// stalls by themselves). All frames are taken first and formatted after,
+/// with the threads running again.
+pub fn log_stacks(what: &str, prefix: &str) {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{OpenThread, THREAD_GET_CONTEXT, THREAD_QUERY_INFORMATION, THREAD_SUSPEND_RESUME};
+    let view = crate::thread::kernel_view();
+    let mut taken: Vec<(String, [u64; DEPTH], usize)> = Vec::new();
+    for (name, tid) in crate::thread::host_threads() {
+        if !name.starts_with(prefix) {
+            continue;
+        }
+        unsafe {
+            let h = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION, 0, tid);
+            if h.is_null() {
+                continue;
+            }
+            let mut frames = [0u64; DEPTH];
+            if let Some(k) = capture(h, &mut frames) {
+                taken.push((name, frames, k));
+            }
+            CloseHandle(h);
+        }
+    }
+    for (name, frames, k) in &taken {
+        let state = view.as_ref().and_then(|v| v.threads.iter().find(|t| t.0 == *name));
+        let st = state.map_or("?".to_string(), |t| format!("{}, {} ms CPU", crate::thread::kernel_state_name(t.1, t.2), t.3 / 10_000));
+        let stack: Vec<String> = frames[..*k].iter().map(|&a| module_offset(a)).collect();
+        crate::info!("stacks ({what}): {name} {st}: {}", stack.join(" < "));
+    }
+}
+
 /// Called by threads when they name themselves: starts sampling the thread
 /// SOTC_SAMPLE names.
 pub fn register_current_thread(name: &str) {
@@ -137,50 +238,8 @@ fn run(h: HANDLE, name: String) {
     loop {
         std::thread::sleep(std::time::Duration::from_millis(1));
         let mut frames = [0u64; DEPTH];
-        let mut k = 0usize;
-        unsafe {
-            if SuspendThread(h) == u32::MAX {
-                break;
-            }
-            let mut ctx: AlignedContext = std::mem::zeroed();
-            ctx.0.ContextFlags = CONTEXT_FULL_AMD64;
-            if GetThreadContext(h, &mut ctx.0) != 0 {
-                let c = &mut ctx.0;
-                let rsp0 = c.Rsp;
-                while k < DEPTH {
-                    let rip = c.Rip;
-                    frames[k] = rip;
-                    k += 1;
-                    let mut image = 0u64;
-                    let f = RtlLookupFunctionEntry(rip, &mut image, std::ptr::null_mut());
-                    if f.is_null() && k > 1 {
-                        // No unwind data past the leaf: guest code and the HLE
-                        // entry trampolines keep an rbp frame chain.
-                        let rbp = c.Rbp;
-                        let mut pair = [0u64; 2];
-                        // (Checked read: a stale rbp may point anywhere.)
-                        if rbp < c.Rsp || rbp >= rsp0 + STACK_SPAN || rbp % 8 != 0 || ReadProcessMemory(GetCurrentProcess(), rbp as _, pair.as_mut_ptr() as _, 16, std::ptr::null_mut()) == 0 {
-                            break;
-                        }
-                        c.Rip = pair[1];
-                        c.Rsp = rbp + 16;
-                        c.Rbp = pair[0];
-                    } else if f.is_null() {
-                        // A leaf function may lack unwind data.
-                        c.Rip = std::ptr::read_unaligned(c.Rsp as *const u64);
-                        c.Rsp += 8;
-                    } else {
-                        let mut hd = std::ptr::null_mut();
-                        let mut est = 0u64;
-                        RtlVirtualUnwind(UNW_FLAG_NHANDLER, image, rip, f, c, &mut hd, &mut est, std::ptr::null_mut());
-                    }
-                    if c.Rip == 0 || c.Rsp < rsp0 || c.Rsp >= rsp0 + STACK_SPAN {
-                        break;
-                    }
-                }
-            }
-            ResumeThread(h);
-        }
+        // SAFETY: `h` is a duplicated handle of a thread other than this one.
+        let Some(k) = (unsafe { capture(h, &mut frames) }) else { break };
         if k == 0 {
             continue;
         }

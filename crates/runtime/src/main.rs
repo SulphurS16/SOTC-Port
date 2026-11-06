@@ -811,6 +811,10 @@ fn poll_control(path: &Path, offset: &mut u64) {
                     None => Err("no run directory".to_string()),
                 }
             }
+            "stacks" => {
+                sampler::log_stacks("control", parts.next().unwrap_or("GPU-"));
+                Ok(())
+            }
             "threads" => {
                 thread::dump_threads("control");
                 info!("{}", gpu::render::stall_report());

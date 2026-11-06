@@ -603,6 +603,7 @@ fn watchdog() {
     let mut last = PROGRESS.load(Ordering::Relaxed);
     let mut since = std::time::Instant::now();
     let mut reported = false;
+    let mut stall_stacks = 0u64;
     let mut tick = 0u64;
     let mut perf_prev: Option<PerfSnap> = None;
     let mut qlast = [0u64; 64];
@@ -700,7 +701,15 @@ fn watchdog() {
             last = now;
             since = std::time::Instant::now();
             reported = false;
+            stall_stacks = 0;
             continue;
+        }
+        // (Where the GPU threads stand, three times: what a stall is made of --
+        // about once an hour one of 1-2 s with the recorder in vkQueueSubmit
+        // and the GPU idle, run 20261106-070450.)
+        if reported && stall_stacks < 3 && since.elapsed().as_millis() as u64 > 500 * (stall_stacks + 1) {
+            stall_stacks += 1;
+            crate::sampler::log_stacks("GPU stall", "GPU-");
         }
         if !reported && since.elapsed() > std::time::Duration::from_millis(500) {
             reported = true;

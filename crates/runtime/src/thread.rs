@@ -164,6 +164,11 @@ pub fn host_cpu_by_prefix(prefixes: &[&str]) -> Vec<u64> {
     out
 }
 
+/// The named host threads: name and thread id.
+pub fn host_threads() -> Vec<(String, u32)> {
+    HOST_TIDS.lock().clone()
+}
+
 pub fn note_host_thread(name: &str) {
     let tid = unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() };
     let mut v = HOST_TIDS.lock();
