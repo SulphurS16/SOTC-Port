@@ -709,6 +709,7 @@ impl Rec {
     /// waited for that copy: in two device losses that readback's GPU copy
     /// never completed (runs 20261101-051907, -073925; STATUS gap 7).
     pub fn bind_sparse(&self, binds: Vec<(vk::Buffer, Vec<vk::SparseMemoryBind>)>, signal: vk::Semaphore, copies: u64) -> Result<(), String> {
+        super::life::sparse_bound(&binds);
         if deferred() {
             push(Op::BindSparse(binds, signal, copies), false);
             return Ok(());

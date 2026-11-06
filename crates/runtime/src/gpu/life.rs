@@ -3,8 +3,9 @@
 //! image and image view the renderers record is noted per command buffer,
 //! moved to its batch at submission and forgotten when the batch completes.
 //! An object destroyed while a batch uses it, an object used after it was
-//! destroyed and a copy past a buffer's end are logged at once, with the
-//! call sites -- whether or not the GPU happens to touch it in that moment.
+//! destroyed, a copy past a buffer's end and a batch using a sparse buffer's
+//! block not bound when it is submitted are logged at once, with the call
+//! sites -- whether or not the GPU happens to touch it in that moment.
 //!
 //! A GPU access to freed memory does not fault visibly here: the engine stops
 //! and the driver resets it seconds later (the losses of 2026-11-01, STATUS
@@ -44,6 +45,10 @@ struct State {
     sets: HashMap<u64, Vec<(u8, u64)>>,
     /// Command buffers in flight: their batches.
     cbs: HashMap<u64, u64>,
+    /// Sparse buffers: block size and blocks bound, as submitted so far.
+    sparse: HashMap<u64, (u64, Vec<u64>)>,
+    /// What the open command buffers use of sparse buffers.
+    ranges: HashMap<u64, Vec<(u64, u64, u64, Site)>>,
     /// `SOTC_LIFE_CHECK=2`: the check's own test is still to come.
     test: bool,
 }
@@ -89,6 +94,51 @@ pub fn created(kind: u8, h: u64, size: u64) {
     });
 }
 
+/// Sparse buffer `buf`, of `blocks` blocks of `block` bytes, none bound.
+pub fn sparse_created(buf: vk::Buffer, block: u64, blocks: u64) {
+    if !on() {
+        return;
+    }
+    with(|s| {
+        s.sparse.insert(buf.as_raw(), (block, vec![0; blocks.div_ceil(64) as usize + 1]));
+    });
+}
+
+/// Binds going to the queue ahead of the next batch submitted.
+pub fn sparse_bound(binds: &[(vk::Buffer, Vec<vk::SparseMemoryBind>)]) {
+    if !on() {
+        return;
+    }
+    with(|s| {
+        for (buf, v) in binds {
+            let Some((block, bits)) = s.sparse.get_mut(&buf.as_raw()) else { continue };
+            for b in v {
+                let (i0, i1) = (b.resource_offset / *block, (b.resource_offset + b.size).div_ceil(*block));
+                for i in i0..i1 {
+                    let (w, m) = ((i / 64) as usize, 1u64 << (i % 64));
+                    if w < bits.len() {
+                        if b.memory == vk::DeviceMemory::null() {
+                            bits[w] &= !m;
+                        } else {
+                            bits[w] |= m;
+                        }
+                    }
+                }
+            }
+        }
+    });
+}
+
+fn check_ranges(s: &mut State, seq: u64, v: Vec<(u64, u64, u64, Site)>) {
+    for (h, off, size, at) in v {
+        let Some((block, bits)) = s.sparse.get(&h) else { continue };
+        let (i0, i1) = (off / block, (off + size.max(1) - 1) / block);
+        if let Some(i) = (i0..=i1).find(|&i| bits.get((i / 64) as usize).is_none_or(|w| w >> (i % 64) & 1 == 0)) {
+            problem(format!("batch {seq} uses {off:#x}+{size:#x} of sparse buffer {h:#x}, recorded at {at}: block {i} is not bound"));
+        }
+    }
+}
+
 fn note(s: &mut State, cb: u64, kind: u8, h: u64, at: Site) {
     if let Some(d) = s.dead.get(&(kind, h)) {
         problem(format!("{} {h:#x} recorded at {at} was destroyed at {d}", NAMES[kind as usize]));
@@ -122,6 +172,9 @@ pub fn used_range(cb: vk::CommandBuffer, buf: vk::Buffer, off: u64, size: u64) {
             if size != vk::WHOLE_SIZE && off.saturating_add(size) > n {
                 problem(format!("buffer {h:#x} of {n:#x} bytes used at {off:#x}+{size:#x}, past its end, recorded at {at}"));
             }
+        }
+        if size != vk::WHOLE_SIZE && size != 0 && s.sparse.contains_key(&h) {
+            s.ranges.entry(cb.as_raw()).or_default().push((h, off, size, at));
         }
     });
 }
@@ -205,6 +258,9 @@ pub fn submitted(seq: u64, cmds: &[vk::CommandBuffer]) {
             if let Some(u) = s.open.remove(&c.as_raw()) {
                 all.extend(u);
             }
+            if let Some(v) = s.ranges.remove(&c.as_raw()) {
+                check_ranges(s, seq, v);
+            }
             s.cbs.insert(c.as_raw(), seq);
         }
         // (`SOTC_LIFE_CHECK=2`: an object of this batch reported as destroyed,
@@ -231,6 +287,7 @@ pub fn reset(cb: vk::CommandBuffer) {
             problem(format!("command buffer {:#x} reset while batch {seq} in flight runs it", cb.as_raw()));
         }
         s.open.remove(&cb.as_raw());
+        s.ranges.remove(&cb.as_raw());
     });
 }
 

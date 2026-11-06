@@ -2240,10 +2240,54 @@ struct Closed {
     cmd_log: Vec<CmdNote>,
     cmd_marks: Vec<u16>,
     log_every: u32,
+    wb_log: Vec<WbNote>,
 }
 
 /// What a batch held, for stall reports: draws and dispatches, the last
 /// shader, whether it waits for a sparse bind.
+/// `tune copyin_hash`: per guest page the hash of its last copy-in; per 4 MiB
+/// of guest address, pages copied in and those unchanged.
+static COPYIN_HASHES: Mutex<Option<(HashMap<u64, u64>, std::collections::BTreeMap<u64, (u64, u64)>)>> = Mutex::new(None);
+
+fn copyin_hash_note(addr: u64, size: u64) {
+    let mut g = COPYIN_HASHES.lock();
+    let (pages, sum) = g.get_or_insert_with(Default::default);
+    let mut a = addr & !0xFFF;
+    while a < addr + size {
+        if crate::mem::is_guest(a, 0x1000) {
+            let mut h = 0xcbf2_9ce4_8422_2325u64;
+            for k in 0..512 {
+                let v = unsafe { std::ptr::read_unaligned((a + k * 8) as *const u64) };
+                h = (h ^ v).wrapping_mul(0x0000_0100_0000_01b3).rotate_left(29);
+            }
+            let same = pages.insert(a, h) == Some(h);
+            let e = sum.entry(a >> 22).or_default();
+            e.0 += 1;
+            e.1 += same as u64;
+        }
+        a += 0x1000;
+    }
+}
+
+/// The report of `tune copyin_hash` since the last one.
+pub fn copyin_report() -> Option<String> {
+    let mut g = COPYIN_HASHES.lock();
+    let (_, sum) = g.as_mut()?;
+    let m = std::mem::take(sum);
+    if m.is_empty() {
+        return None;
+    }
+    let (n, same) = m.values().fold((0, 0), |a, e| (a.0 + e.0, a.1 + e.1));
+    let mut v: Vec<(u64, (u64, u64))> = m.into_iter().collect();
+    v.sort_by_key(|e| std::cmp::Reverse(e.1.0));
+    let top: Vec<String> = v.iter().take(12).map(|&(k, (p, s))| format!("{:#x}: {p} pages, {s} unchanged", k << 22)).collect();
+    Some(format!("mirror copy-ins by content/s: {n} pages, {same} holding what their last copy-in held; {}", top.join("; ")))
+}
+
+/// `tune batch_marks`: an end-of-batch copy for the stall report: guest base,
+/// size, source buffer and offset, host ring offset, in a mirror, by bitmap.
+type WbNote = (u64, u64, u64, u64, u64, bool, bool);
+
 #[derive(Clone, Default)]
 struct BatchNote {
     cmds: u64,
@@ -2254,6 +2298,8 @@ struct BatchNote {
     /// Commands logged when each of its time stamps was written
     /// (`Renderer::note_cmd`).
     marks: Vec<u16>,
+    /// Its end-of-batch copies.
+    wb: Vec<WbNote>,
     /// Whether the batch was logged.
     logged: bool,
 }
@@ -3044,6 +3090,9 @@ pub fn try_early_eop() {
 
 /// `tune wb_census`: batches, those with eager write-backs, and per range
 /// start its write-backs, largest size, bytes and whether of mirror data.
+/// `tune wb_census`: per range what the completion thread copied: write-backs,
+/// bytes, runs of pages.
+static WB_REAL: Mutex<std::collections::BTreeMap<u64, (u64, u64, u64)>> = Mutex::new(std::collections::BTreeMap::new());
 static WB_CENSUS: Mutex<(u64, u64, std::collections::BTreeMap<u64, (u64, u64, u64, bool)>)> = Mutex::new((0, 0, std::collections::BTreeMap::new()));
 
 /// The report of `tune wb_census` since the last one.
@@ -3061,7 +3110,13 @@ pub fn wb_census_report() -> Option<String> {
     v.sort_by(|a, b| b.1.0.cmp(&a.1.0));
     let ranges = v.len();
     let top: Vec<String> = v.iter().take(24).map(|&(a, (k, s, _, m))| format!("{a:#x}+{s:#x} x{k}{} ({})", if m { "" } else { " copy" }, super::lazywb::describe(a, s))).collect();
-    Some(format!("eager write-backs since the last report: {n} batches, {with} with write-backs, {total} write-backs of {ranges} ranges, {} MiB: {}", bytes >> 20, top.join("; ")))
+    v.sort_by(|a, b| b.1.2.cmp(&a.1.2));
+    let big: Vec<String> = v.iter().take(12).map(|&(a, (k, s, t, m))| format!("{a:#x}+{s:#x} x{k}{} {} KiB ({})", if m { "" } else { " copy" }, t >> 10, super::lazywb::describe(a, s))).collect();
+    let mut real: Vec<(u64, (u64, u64, u64))> = std::mem::take(&mut *WB_REAL.lock()).into_iter().collect();
+    real.sort_by_key(|e| std::cmp::Reverse(e.1.1));
+    let copied: u64 = real.iter().map(|e| e.1.1).sum();
+    let reals: Vec<String> = real.iter().take(12).map(|&(a, (k, b, r))| format!("{a:#x} x{k} {} KiB in {r} runs", b >> 10)).collect();
+    Some(format!("eager write-backs since the last report: {n} batches, {with} with write-backs, {total} write-backs of {ranges} ranges, {} MiB: {}; by size: {}; really copied {} MiB: {}", bytes >> 20, top.join("; "), big.join("; "), copied >> 20, reals.join("; ")))
 }
 
 /// (Batch whose actions `try_early_eop` performed, batch whose actions the
@@ -3204,6 +3259,7 @@ fn completion_thread() {
                     Some(bm) => (((lo - page0) >> 12)..((hi - page0) >> 12)).all(|p| bm.get((p / 32) as usize).is_some_and(|w| w >> (p % 32) & 1 != 0)),
                 });
                 if let Some((bits, words)) = c.wb_bits.get(k).copied().flatten() {
+                    let bytes0 = wb_bytes;
                     // Marked pages only (mirror-resident data: the write watch
                     // forgets these writes too), in runs of consecutive pages:
                     // each reset is a system call costing tens of microseconds.
@@ -3254,6 +3310,13 @@ fn completion_thread() {
                         super::wbprobe::after_write(addr, size);
                     }
                     super::lazywb::after_write(addr, size, true, mirror_src);
+                    if crate::tune::get(crate::tune::WB_CENSUS) != 0 {
+                        let mut g = WB_REAL.lock();
+                        let e = g.entry(addr).or_default();
+                        e.0 += 1;
+                        e.1 += wb_bytes - bytes0;
+                        e.2 += runs as u64;
+                    }
                     continue;
                 }
                 let mirror = c.wb_mirror.get(k).copied().unwrap_or(false);
@@ -3284,6 +3347,13 @@ fn completion_thread() {
                     }
                     super::lazywb::after_write(addr, size, mirror, mirror_src);
                     continue;
+                }
+                if crate::tune::get(crate::tune::WB_CENSUS) != 0 {
+                    let mut g = WB_REAL.lock();
+                    let e = g.entry(addr).or_default();
+                    e.0 += 1;
+                    e.1 += size;
+                    e.2 += 1;
                 }
                 let src = unsafe { std::slice::from_raw_parts(ring_ptr.add(off as usize), size as usize) };
                 if mirror {
@@ -3877,6 +3947,8 @@ pub(super) struct BatchCtx {
     cmd_log: Vec<CmdNote>,
     cmd_marks: Vec<u16>,
     log_every: u32,
+    /// Its end-of-batch copies (`stall_report`).
+    wb_log: Vec<WbNote>,
     /// `Renderer::try_multi`.
     multi: Option<MultiDraw>,
     /// The index buffer bound in this batch (at offset 0: draws start at their
@@ -4934,7 +5006,11 @@ fn hung_commands(b: &Completion) -> String {
     let to = log.len().min(from + 12);
     let args = indirect_log().ok().map(|(_, p)| p);
     let list: Vec<String> = log[from..to].iter().map(|n| cmd_text(n, args)).collect();
-    format!(" (reached command {from} of {}; next: {})", log.len(), list.join(", "))
+    // (All reached: what follows is the end-of-batch copies' barrier, whose
+    // copies may still run behind the last stamp.)
+    let wb: Vec<String> = b.note.wb.iter().take(48).map(|&(base, size, buf, off, host, mirror, bits)| format!("{base:#x}+{size:#x} from {buf:#x}+{off:#x} to ring {host:#x}{}{}", if mirror { " mirror" } else { "" }, if bits { " bitmap" } else { "" })).collect();
+    let wb = if wb.is_empty() || from + 2 < log.len() { String::new() } else { format!("; its {} end-of-batch copies: {}", b.note.wb.len(), wb.join(", ")) };
+    format!(" (reached command {from} of {}; next: {}{wb})", log.len(), list.join(", "))
 }
 
 pub fn stall_report() -> String {
@@ -5425,6 +5501,7 @@ fn new_batch_ctx(c: &'static super::vk::Ctx, ring_bytes: u64, dring_bytes: u64, 
                 batch_cmds: 0,
                 cmd_log: Vec::new(),
                 cmd_marks: Vec::new(),
+                wb_log: Vec::new(),
                 log_every: 0,
                 res_chunk: (0, 0, false, 0),
                 multi: None,
@@ -6731,7 +6808,7 @@ impl Renderer {
         }
         let max = crate::tune::get(crate::tune::BATCH_MAX).max(1) as u64;
         let idle = crate::tune::get(crate::tune::BATCH_IDLE).max(1) as u64;
-        if self.cx.batch_cmds >= max || (self.cx.batch_cmds >= idle && COMPLETIONS.lock().is_empty()) {
+        if self.cx.batch_cmds >= max || (self.cx.batch_cmds >= idle && COMPLETIONS.lock().len() <= crate::tune::get(crate::tune::BATCH_LOW).max(0) as usize) {
             self.submit_batch(Vec::new());
         }
     }
@@ -7299,6 +7376,9 @@ impl Renderer {
             srcs.sort_unstable();
             srcs.dedup();
             let mb = vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::TRANSFER_WRITE | vk::AccessFlags::SHADER_WRITE).dst_access_mask(vk::AccessFlags::HOST_READ);
+            if self.cx.log_every != 0 {
+                self.cx.wb_log = pending.iter().map(|p| (p.base, p.size, vk::Handle::as_raw(p.dev_buf), p.dev_off, p.host_off, p.mirror, p.bits.is_some())).collect();
+            }
             unsafe {
                 for src in srcs {
                     let regions: Vec<vk::BufferCopy> = pending.iter().filter(|p| p.dev_buf == src && p.bits.is_none()).map(|p| vk::BufferCopy { src_offset: p.dev_off, dst_offset: p.host_off, size: p.size }).collect();
@@ -7360,6 +7440,7 @@ impl Renderer {
             cmd_log: std::mem::take(&mut self.cx.cmd_log),
             cmd_marks: std::mem::take(&mut self.cx.cmd_marks),
             log_every: std::mem::take(&mut self.cx.log_every),
+            wb_log: std::mem::take(&mut self.cx.wb_log),
         }
     }
 
@@ -7489,6 +7570,7 @@ impl Renderer {
             // (Back-pressure: the GPU has not finished the batch recorded
             // `active` batches ago.)
             let t0 = std::time::Instant::now();
+            let tl = super::timeline::mark();
             let prev = self.cx.slots[cur].seq;
             if perf_on() {
                 slot_wait_split(prev, self.cx.slots[cur].fence, crate::tune::get(crate::tune::SLOT_FENCE) == 0 || gpu_profile_on());
@@ -7518,6 +7600,7 @@ impl Renderer {
                 wait_done(last);
             }
             self.prof[6] += t0.elapsed();
+            super::timeline::end(super::timeline::track_of(self.inst), tl, || "wait: batch slot".into());
             let next = &self.cx.slots[cur];
             unsafe {
                 REC.reset_command_buffer(next.cmd, vk::CommandBufferResetFlags::empty()).ok();
@@ -7743,7 +7826,7 @@ impl Renderer {
             (queries, m)
         });
         let dev_batches = [(if g.recording { g.dring } else { vk::Buffer::null() }, g.batch), (if cs.recording { cs.dring } else { vk::Buffer::null() }, cs.batch)];
-        let note = BatchNote { cmds: g.n_cmds + cs.n_cmds, shader: if g.recording { g.last_shader } else { cs.last_shader }, bind: !waits.is_empty(), logged: g.log_every != 0, log: g.cmd_log, marks: g.cmd_marks };
+        let note = BatchNote { cmds: g.n_cmds + cs.n_cmds, shader: if g.recording { g.last_shader } else { cs.last_shader }, bind: !waits.is_empty(), logged: g.log_every != 0, log: g.cmd_log, marks: g.cmd_marks, wb: g.wb_log };
         push_completion(Completion { note, seq, inst: self.inst, fence, exec, ring_ptr: rings[0], ring_ptr_cs: rings[1], wb_cs, writebacks, wb_bits, dev_writes, mirror_writes, zc_writes, zc_reads, wb_mirror, actions, submitted: std::time::Instant::now(), profile, cpu_span: None, wb_span: None, dev_batches });
         // (In COMPLETIONS now: the view may forget them.)
         {
@@ -10883,6 +10966,7 @@ impl Renderer {
                                 return Err(format!("sparse block {block:#x} / memory type {ty} differ from the pool's"));
                             }
                             let n = (hi - lo).div_ceil(block) as usize;
+                            super::life::sparse_created(buf, block, n as u64);
                             Ok((buf, vk::DeviceMemory::null(), Some(SparseMem { block, resident: vec![0; n.div_ceil(64)], bound: FastMap::default(), touch_frame: vec![0; n], touch_seq: vec![0; n], unbind: Vec::new(), unbinding: FastMap::default() })))
                         }
                         _ => {
@@ -11340,6 +11424,11 @@ impl Renderer {
             };
             // Forwards land after the copy-in and earlier forwards they
             // overlap (a barrier then), in program order.
+            if crate::tune::get(crate::tune::COPYIN_HASH) != 0 {
+                for r in &regions {
+                    copyin_hash_note(wlo + r.dst_offset, r.size);
+                }
+            }
             ft.at(6);
             ft.bytes = regions.iter().map(|r| r.size).sum();
             ft.staged = src != self.cx.ring.buffer && src != vbuf;

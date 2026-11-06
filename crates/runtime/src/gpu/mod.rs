@@ -2596,6 +2596,12 @@ fn perf_log(prev: &mut Option<PerfSnap>) {
         if let Some(s) = crate::mem::map_hold_report() {
             crate::info!("{s}");
         }
+        if let Some(s) = cp::run_breaks_report() {
+            crate::info!("{s}");
+        }
+        if let Some(s) = render::copyin_report() {
+            crate::info!("{s}");
+        }
         let mut fills: Vec<((u64, u64, &'static str), (u64, u64))> = render::VCACHE_FILL_SITES.lock().take().map(|m| m.into_iter().collect()).unwrap_or_default();
         if !fills.is_empty() {
             fills.sort_by_key(|&(_, (_, bytes))| std::cmp::Reverse(bytes));

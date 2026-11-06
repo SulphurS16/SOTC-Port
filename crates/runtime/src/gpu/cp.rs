@@ -917,12 +917,54 @@ fn run_commands(s: &Stream, from: u64, end: u64) -> (Vec<u64>, u64, bool) {
             if !matches!(tag, pm4::marker::PUSH | pm4::marker::POP | pm4::marker::SET) && tag >> 16 == 0x4242 {
                 break;
             }
-        } else if !is_state(opc) {
+        } else if !is_state(opc) && !(opc == op::SET_PREDICATION && crate::tune::get(crate::tune::PAR_PRED) != 0) {
             break;
         }
         c = next;
     }
     (after, c, at_end)
+}
+
+/// `tune par_breaks`: per packet that ended a run (opcode; NOPs with their
+/// tag; 0x10000: the stream's end): runs, their commands, commands in runs
+/// too short to split.
+static RUN_BREAKS: parking_lot::Mutex<Option<std::collections::BTreeMap<u64, (u64, u64, u64)>>> = parking_lot::Mutex::new(None);
+
+fn note_run_break(s: &Stream, at: u64, at_end: bool, n: u64) {
+    let key = if at_end {
+        0x10000
+    } else {
+        let h = s.word(at);
+        let opc = ((h >> 8) & 0xFF) as u64;
+        if h >> 30 != 3 {
+            0x20000
+        } else if opc == op::NOP as u64 {
+            0x30000 | (s.word(at + 4) as u64 >> 16 & 0xFFFF) << 20
+        } else if opc == op::EVENT_WRITE as u64 {
+            0x40000 | (s.word(at + 4) as u64 & 0x3F) << 20
+        } else {
+            opc
+        }
+    };
+    let short = n < crate::tune::get(crate::tune::PAR_MIN).max(2) as u64;
+    let mut g = RUN_BREAKS.lock();
+    let e = g.get_or_insert_with(Default::default).entry(key).or_default();
+    e.0 += 1;
+    e.1 += n;
+    if short {
+        e.2 += n;
+    }
+}
+
+/// The report of `tune par_breaks` since the last one.
+pub fn run_breaks_report() -> Option<String> {
+    let m = RUN_BREAKS.lock().take()?;
+    let mut v: Vec<(u64, (u64, u64, u64))> = m.into_iter().collect();
+    v.sort_by_key(|e| std::cmp::Reverse(e.1.2));
+    let total: u64 = v.iter().map(|e| e.1.1).sum();
+    let short: u64 = v.iter().map(|e| e.1.2).sum();
+    let top: Vec<String> = v.iter().take(14).map(|&(k, (r, c, sh))| format!("{k:#x}: {r} runs, {c} commands, {sh} in short ones")).collect();
+    Some(format!("what ended the graphics queue's runs/s: {total} commands, {short} in runs too short to split; {}", top.join("; ")))
 }
 
 /// `tune repeat_stat`: how much of the graphics queue's run commands repeat
@@ -1037,6 +1079,9 @@ impl CommandProcessor {
     fn par_plan(&mut self, s: &Stream, from: u64, end: u64, hooks: &mut dyn Hooks) {
         let (after, run_end, at_end) = run_commands(s, from, end);
         self.par_seen = (from, run_end.max(from + 4));
+        if crate::tune::get(crate::tune::PAR_BREAKS) != 0 {
+            note_run_break(s, run_end, at_end, after.len() as u64);
+        }
         if crate::tune::get(crate::tune::REPEAT_STAT) != 0 {
             repeat_note(s, from, &after);
         }

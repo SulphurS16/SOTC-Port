@@ -14,8 +14,9 @@ pub const INBATCH_WAITS: usize = 0;
 /// through GPU-heavy passes (6 batch slots in flight).
 pub const BATCH_MAX: usize = 1;
 /// Commands after which a batch is submitted while the GPU has no submitted
-/// work left (`SOTC_BATCH_IDLE`, 64; 4 submitted ~2,400 small batches/s, each
-/// vkQueueSubmit costing tens of microseconds).
+/// work left (`SOTC_BATCH_IDLE`, 16; 4 submitted ~2,400 small batches/s, each
+/// vkQueueSubmit costing tens of microseconds; at full clocks 16 against 64
+/// the Shrine -3.5% in 3 of 3 rounds, colossus 5 -1.6%, 8 and 32 level with 16).
 pub const BATCH_IDLE: usize = 2;
 
 /// Draws fetch read-only vertex/index data from VRAM copies (`SOTC_VCACHE`, 1).
@@ -1938,11 +1939,23 @@ pub const COMPLETE_SPIN_US: usize = 299;
 /// SOTC_TRACE_HLE's calls are logged (`SOTC_HLE_TRACE`, 1): 0 at start and 1
 /// for a moment traces a few frames of gameplay without a boot's worth of log.
 pub const HLE_TRACE: usize = 300;
+/// `batch_idle` applies with at most this many batches in flight
+/// (`SOTC_BATCH_LOW`, 0): 1 submits before the GPU runs out of work.
+pub const BATCH_LOW: usize = 301;
+/// What ends the graphics queue's runs, in the SOTC_PERF log
+/// (`SOTC_PAR_BREAKS`, 0): by the packet, runs and their commands.
+pub const PAR_BREAKS: usize = 302;
+/// Measurement (`SOTC_COPYIN_HASH`, 0): the pages of mirror copy-ins hashed,
+/// how many hold what their last copy-in held (SOTC_PERF, `copyin_report`).
+pub const COPYIN_HASH: usize = 303;
+/// SET_PREDICATION does not end a parallel run (`SOTC_PAR_PRED`, 1): it is
+/// not emulated, and ended 13-24 runs a frame.
+pub const PAR_PRED: usize = 304;
 
-const TABLE: [(&str, &str, i64); 301] = [
+const TABLE: [(&str, &str, i64); 305] = [
     ("inbatch", "SOTC_INBATCH_WAITS", 1),
     ("batch_max", "SOTC_BATCH_MAX", 128),
-    ("batch_idle", "SOTC_BATCH_IDLE", 64),
+    ("batch_idle", "SOTC_BATCH_IDLE", 16),
     ("vcache", "SOTC_VCACHE", 1),
     ("gpu_textures", "SOTC_GPU_TEXTURES", 1),
     ("elide_ext", "SOTC_ELIDE_EXT", 11),
@@ -2241,6 +2254,10 @@ const TABLE: [(&str, &str, i64); 301] = [
     ("flip_first", "SOTC_FLIP_FIRST", 1),
     ("complete_spin_us", "SOTC_COMPLETE_SPIN_US", 0),
     ("hle_trace", "SOTC_HLE_TRACE", 1),
+    ("batch_low", "SOTC_BATCH_LOW", 0),
+    ("par_breaks", "SOTC_PAR_BREAKS", 0),
+    ("copyin_hash", "SOTC_COPYIN_HASH", 0),
+    ("par_pred", "SOTC_PAR_PRED", 1),
 ];
 const UNSET: i64 = i64::MIN;
 static VALUES: [AtomicI64; TABLE.len()] = [const { AtomicI64::new(UNSET) }; TABLE.len()];
