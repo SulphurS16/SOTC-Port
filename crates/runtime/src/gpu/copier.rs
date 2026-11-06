@@ -36,8 +36,11 @@ static SLEEPING: AtomicBool = AtomicBool::new(false);
 /// Sequence numbers of the last queued and the last finished copy.
 static QUEUED: AtomicU64 = AtomicU64::new(0);
 static DONE: AtomicU64 = AtomicU64::new(0);
-/// The copy in progress: guest [lo, hi) and its sequence number (0: none).
-static CUR: Mutex<(u64, u64, u64)> = Mutex::new((0, 0, 0));
+/// The copies the copy thread took from the queue, not all done yet: guest
+/// [lo, hi) and sequence number. A few at a time (`TAKE_BYTES`): 200,000 copies
+/// a second, each taking the queue's lock from the CPs queuing them, were 1.6%
+/// of the graphics CP's time parked on it at colossus 13.
+static TAKEN: Mutex<Vec<(u64, u64, u64)>> = Mutex::new(Vec::new());
 static DONE_LOCK: Mutex<()> = Mutex::new(());
 static DONE_CV: Condvar = Condvar::new();
 static WAITERS: AtomicU64 = AtomicU64::new(0);
@@ -57,6 +60,10 @@ static FINISHED: Mutex<std::collections::BTreeSet<u64>> = Mutex::new(std::collec
 
 /// The pieces large copies are queued in for waiting CPs to share.
 const HELP_PIECE: usize = 256 << 10;
+/// The copy thread takes copies up to this many bytes at a time (at least one).
+const TAKE_BYTES: usize = 32 << 10;
+/// And at most this many.
+const TAKE_MAX: usize = 32;
 
 /// Copies up to this size are made by the CP when the copy thread sleeps
 /// (`tune copy_inline`): waking it costs more than such a copy.
@@ -181,7 +188,7 @@ pub fn wait(seq: u64) {
 
 /// The copy thread's state, for stall reports.
 pub fn state_report() -> String {
-    let c = *CUR.lock();
+    let c = TAKEN.lock().first().copied().unwrap_or_default();
     let queued = QUEUE.try_lock().map_or("?".to_string(), |q| q.len().to_string());
     format!(
         "copies #{} done of #{} ({queued} in the queue; copying {}; {} waiting, {} being made by waiting CPs)",
@@ -205,8 +212,7 @@ pub fn reads_pending(addr: u64, len: u64) -> bool {
             return true;
         }
     }
-    let c = *CUR.lock();
-    c.2 != 0 && c.0 < hi && addr < c.1
+    TAKEN.lock().iter().any(|c| c.0 < hi && addr < c.1)
 }
 
 /// Before guest [addr, addr+len) is written by the CP: waits for the queued
@@ -227,10 +233,7 @@ pub fn wait_overlapping(addr: u64, len: u64) {
         }
     }
     if need == 0 {
-        let c = *CUR.lock();
-        if c.2 != 0 && c.0 < hi && addr < c.1 {
-            need = c.2;
-        }
+        need = TAKEN.lock().iter().filter(|c| c.0 < hi && addr < c.1).map(|c| c.2).max().unwrap_or(0);
     }
     // (Copies waiting CPs are making.)
     need = HELPED.lock().iter().filter(|e| e.0 < hi && addr < e.1).map(|e| e.2).fold(need, u64::max);
@@ -243,9 +246,10 @@ fn run() {
     crate::log::set_thread_name("GPU-copy");
     crate::thread::raise_priority();
     let mut placed = 0;
+    let mut jobs: Vec<Job> = Vec::with_capacity(TAKE_MAX);
     loop {
         crate::thread::place_poller(&mut placed);
-        let job = {
+        {
             let mut q = QUEUE.lock();
             if q.is_empty() {
                 drop(q);
@@ -260,14 +264,26 @@ fn run() {
                     SLEEPING.store(false, Ordering::SeqCst);
                 }
             }
-            let j = q.pop_front().unwrap();
-            *CUR.lock() = (j.src, j.src + j.len as u64, j.seq);
-            j
-        };
-        let dst = unsafe { std::slice::from_raw_parts_mut(job.dst, job.len) };
-        super::resources::copy_from_guest_with(dst, job.src, true);
-        *CUR.lock() = (0, 0, 0);
-        COPIES.fetch_add(1, Ordering::Relaxed);
-        complete(job.seq);
+            // (Under the queue's lock: `reads_pending` finds them in one or
+            // the other.)
+            let mut taken = TAKEN.lock();
+            let mut bytes = 0;
+            while let Some(j) = q.front() {
+                if !jobs.is_empty() && (bytes + j.len > TAKE_BYTES || jobs.len() == TAKE_MAX) {
+                    break;
+                }
+                bytes += j.len;
+                let j = q.pop_front().unwrap();
+                taken.push((j.src, j.src + j.len as u64, j.seq));
+                jobs.push(j);
+            }
+        }
+        for job in jobs.drain(..) {
+            let dst = unsafe { std::slice::from_raw_parts_mut(job.dst, job.len) };
+            super::resources::copy_from_guest_with(dst, job.src, true);
+            COPIES.fetch_add(1, Ordering::Relaxed);
+            complete(job.seq);
+        }
+        TAKEN.lock().clear();
     }
 }
