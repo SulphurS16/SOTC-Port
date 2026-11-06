@@ -1963,19 +1963,14 @@ pub const LAZY_SCAN_RUN: usize = 305;
 /// Blocks of a range a touch carves alone (`SOTC_LAZY_HOT_MAX`, at most
 /// `lazywb::HOT_MAX`).
 pub const LAZY_HOT_MAX: usize = 306;
-/// Engine copies of at least this many KiB of CPU-written data
-/// (`SOTC_TWIN_MIN_KIB`, 256; 0: off; `Renderer::twin_copy`) made by a thread
-/// of ours in guest memory, the pages that differ alone, instead of by the
-/// GPU: the title's descriptor table crossed the bus twice every frame, 4
-/// MiB each way, for a few changed pages.
-pub const TWIN_MIN_KIB: usize = 307;
 /// GPU detiling of a texture this batch wrote through the mirror, in queue
-/// order (`SOTC_DETILE_MIRROR`, 1: not declined for mirror-resident writes,
+/// order (`SOTC_DETILE_MIRROR`, 0; 1: not declined for mirror-resident writes,
 /// `gpu_texture_validate`): declined, the CPU path reads and hashes it, and
-/// those reads kept the 2.25 MiB 8-bit surface written back every frame.
-pub const DETILE_MIRROR: usize = 308;
+/// those reads kept the 2.25 MiB 8-bit surface written back every frame. 1
+/// against 0 at colossus 5, uncapped: +3 to +4.6% in 4 of 5 rounds.
+pub const DETILE_MIRROR: usize = 307;
 
-const TABLE: [(&str, &str, i64); 309] = [
+const TABLE: [(&str, &str, i64); 308] = [
     ("inbatch", "SOTC_INBATCH_WAITS", 1),
     ("batch_max", "SOTC_BATCH_MAX", 128),
     ("batch_idle", "SOTC_BATCH_IDLE", 16),
@@ -2283,8 +2278,7 @@ const TABLE: [(&str, &str, i64); 309] = [
     ("par_pred", "SOTC_PAR_PRED", 1),
     ("lazy_scan_run", "SOTC_LAZY_SCAN_RUN", 3),
     ("lazy_hot_max", "SOTC_LAZY_HOT_MAX", 32),
-    ("twin_min_kib", "SOTC_TWIN_MIN_KIB", 256),
-    ("detile_mirror", "SOTC_DETILE_MIRROR", 1),
+    ("detile_mirror", "SOTC_DETILE_MIRROR", 0),
 ];
 const UNSET: i64 = i64::MIN;
 static VALUES: [AtomicI64; TABLE.len()] = [const { AtomicI64::new(UNSET) }; TABLE.len()];

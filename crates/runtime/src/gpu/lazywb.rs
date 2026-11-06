@@ -391,41 +391,6 @@ pub fn readable(lo: u64, hi: u64) -> bool {
     !overlapping(&g, lo, hi).iter().any(|k| g.entries[k].protected || g.entries[k].lazy.is_some())
 }
 
-/// Whether the CPU has read or written in guest [lo, hi) since it was first
-/// tracked: a touch, or blocks kept hot.
-pub fn touched(lo: u64, hi: u64) -> bool {
-    if !active() {
-        return false;
-    }
-    let Some(g) = STATE.try_lock() else { return false };
-    overlapping(&g, lo, hi).iter().any(|k| g.entries[k].strikes > 0 || !g.entries[k].hot.is_empty())
-}
-
-/// Graphics CP, before a thread of ours writes guest [lo, hi) outside the
-/// write-backs (`copier::twin`): the entries over it given up, data they hold
-/// read back. False when that would wait for a batch not submitted yet or a
-/// readback going on.
-pub fn release_range(lo: u64, hi: u64) -> bool {
-    if !active() {
-        return true;
-    }
-    let Some(mut g) = STATE.try_lock() else { return false };
-    let keys = overlapping(&g, lo, hi);
-    if keys.is_empty() {
-        return true;
-    }
-    let submitted = SUBMITTED.load(Ordering::SeqCst);
-    if g.reading.iter().any(|&(a, b)| a < hi && lo < b) || keys.iter().any(|k| g.entries[k].lazy.is_some() && g.entries[k].skip > submitted) {
-        return false;
-    }
-    for k in keys {
-        resolve(&mut g, k, false);
-        g.entries.remove(&k);
-    }
-    update_active(&g);
-    true
-}
-
 /// SOTC_PERF: the pages of [lo, hi) inside tracked ranges, and of those the
 /// protected (inaccessible) ones.
 pub fn tracked_pages(lo: u64, hi: u64) -> (u64, u64) {
