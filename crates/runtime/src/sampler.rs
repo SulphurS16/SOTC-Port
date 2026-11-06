@@ -144,11 +144,13 @@ fn module_offset(addr: u64) -> String {
 /// with the threads running again.
 pub fn log_stacks(what: &str, prefix: &str) {
     use windows_sys::Win32::Foundation::CloseHandle;
-    use windows_sys::Win32::System::Threading::{OpenThread, THREAD_GET_CONTEXT, THREAD_QUERY_INFORMATION, THREAD_SUSPEND_RESUME};
+    use windows_sys::Win32::System::Threading::{GetCurrentThreadId, OpenThread, THREAD_GET_CONTEXT, THREAD_QUERY_INFORMATION, THREAD_SUSPEND_RESUME};
     let view = crate::thread::kernel_view();
     let mut taken: Vec<(String, [u64; DEPTH], usize)> = Vec::new();
+    let me = unsafe { GetCurrentThreadId() };
     for (name, tid) in crate::thread::host_threads() {
-        if !name.starts_with(prefix) {
+        // (Suspending itself it would never go on.)
+        if !name.starts_with(prefix) || tid == me {
             continue;
         }
         unsafe {
