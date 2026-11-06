@@ -313,6 +313,11 @@ pub fn destroyed(kind: u8, h: u64) {
     let at = Location::caller();
     COUNTS[2].fetch_add(1, Ordering::Relaxed);
     with(|s| {
+        // (Its handle may come back as an ordinary buffer: three "not bound"
+        // reports of tile maps, run 20261106-145448, were that.)
+        if kind == BUFFER {
+            s.sparse.remove(&h);
+        }
         let name = NAMES[kind as usize];
         for (seq, u) in s.flight.iter() {
             if let Some(site) = u.get(&(kind, h)) {
