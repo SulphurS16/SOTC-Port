@@ -307,6 +307,12 @@ pub struct Spec {
     /// of its own, ~1.2x the unmarked shaders' compile time against ~2x
     /// with 1.
     pub page_marks: u8,
+    /// `buffer_store_format_x` loads what is there first and stores, and marks
+    /// its page, only when the value differs: the engine's pattern copy
+    /// (`shaders::Utility::Pattern`) rewrites a 4 MiB descriptor table every
+    /// frame in which a few dozen dwords change, and every marked page goes
+    /// back over the bus.
+    pub store_changed: bool,
 }
 
 /// Clip/cull distances of a vertex shader's extra position exports
@@ -2493,6 +2499,7 @@ mod tests {
             sgpr_stride: 0,
             uv_remap: None,
             page_marks: 1,
+            store_changed: false,
         }
     }
 

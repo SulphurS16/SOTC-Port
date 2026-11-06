@@ -1720,6 +1720,7 @@ pub fn prepare_tess(sr: &StageRegs, mut tess: TessSpec) -> Result<Prepared, Stri
         },
         page_marks: crate::tune::get(crate::tune::PAGE_MARKS).clamp(0, 3) as u8,
         uv_remap: None,
+        store_changed: matches!(analyzed.utility, Some(Utility::Pattern { .. })) && crate::tune::get(crate::tune::STORE_CHANGED) != 0,
     };
     match sr.stage {
         Stage::Fragment => {

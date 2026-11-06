@@ -416,6 +416,7 @@ mod tests {
         uniform_lanes: true,
         sgpr_stride: 0,
         uv_remap: None,
+        store_changed: false,
         };
         let rec = StageRec { code_hash: 7, key_hash: 9, addr: 0x1130_0000, user_sgprs: 4, main: vec![0xBF81_0000], fetch: Vec::new(), spec: spec.clone() };
         let mut file = Vec::new();

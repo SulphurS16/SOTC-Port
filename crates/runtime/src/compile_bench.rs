@@ -74,6 +74,7 @@ fn spec(plan: &gcn::analysis::Plan, salt: u32) -> Spec {
         uniform_lanes: t(crate::tune::UNIFORM_LANES) != 0,
         sgpr_stride: 0,
         uv_remap: None,
+        store_changed: false,
     }
 }
 

@@ -1078,6 +1078,29 @@ fn store_formatted(tr: &mut T, var: Word, addr: Word, vd: u32, n: u32, dfmt: u8,
     tr.b.selection_merge(merge, spirv::SelectionControl::NONE).map_err(|x| format!("{x:?}"))?;
     tr.b.branch_conditional(act, body, merge, []).map_err(|x| format!("{x:?}"))?;
     e(tr.b.begin_block(Some(body)))?;
+    // (`Spec::store_changed`: nothing stored or marked where the value is
+    // there already.)
+    if tr.spec.store_changed && dfmt == 4 && n == 1 {
+        let two = tr.u(2);
+        let idx = e(tr.b.shift_right_logical(u, None, addr, two))?;
+        let old = load_dword(tr, var, idx)?;
+        let v = tr.vreg(vd)?;
+        let bt = tr.t.bool_;
+        let differs = e(tr.b.i_not_equal(bt, None, old, v))?;
+        let (changed, joined) = (tr.b.id(), tr.b.id());
+        tr.b.selection_merge(joined, spirv::SelectionControl::NONE).map_err(|x| format!("{x:?}"))?;
+        tr.b.branch_conditional(differs, changed, joined, []).map_err(|x| format!("{x:?}"))?;
+        e(tr.b.begin_block(Some(changed)))?;
+        if let Some((r, a, l)) = mark {
+            mark_dirty(tr, r, a, l)?;
+        }
+        store_dword(tr, var, idx, v)?;
+        tr.b.branch(joined).map_err(|x| format!("{x:?}"))?;
+        e(tr.b.begin_block(Some(joined)))?;
+        tr.b.branch(merge).map_err(|x| format!("{x:?}"))?;
+        e(tr.b.begin_block(Some(merge)))?;
+        return Ok(());
+    }
     if let Some((r, a, l)) = mark {
         mark_dirty(tr, r, a, l)?;
     }

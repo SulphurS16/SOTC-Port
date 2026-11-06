@@ -1969,8 +1969,11 @@ pub const LAZY_HOT_MAX: usize = 306;
 /// those reads kept the 2.25 MiB 8-bit surface written back every frame. 1
 /// against 0 at colossus 5, uncapped: +3 to +4.6% in 4 of 5 rounds.
 pub const DETILE_MIRROR: usize = 307;
+/// The engine's pattern copy stores and marks only what changes
+/// (`SOTC_STORE_CHANGED`, 1; `gcn::translate::Spec::store_changed`).
+pub const STORE_CHANGED: usize = 308;
 
-const TABLE: [(&str, &str, i64); 308] = [
+const TABLE: [(&str, &str, i64); 309] = [
     ("inbatch", "SOTC_INBATCH_WAITS", 1),
     ("batch_max", "SOTC_BATCH_MAX", 128),
     ("batch_idle", "SOTC_BATCH_IDLE", 16),
@@ -2279,6 +2282,7 @@ const TABLE: [(&str, &str, i64); 308] = [
     ("lazy_scan_run", "SOTC_LAZY_SCAN_RUN", 3),
     ("lazy_hot_max", "SOTC_LAZY_HOT_MAX", 32),
     ("detile_mirror", "SOTC_DETILE_MIRROR", 0),
+    ("store_changed", "SOTC_STORE_CHANGED", 1),
 ];
 const UNSET: i64 = i64::MIN;
 static VALUES: [AtomicI64; TABLE.len()] = [const { AtomicI64::new(UNSET) }; TABLE.len()];

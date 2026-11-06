@@ -3223,6 +3223,7 @@ fn completion_thread() {
         let fence_ns = tail_ns();
         LAST_FENCE_NS.store((tw - tf).as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
         let mut wb_bytes = 0;
+        let tl_wb = if c.writebacks.is_empty() { None } else { super::timeline::mark() };
         {
             // (Write-backs of mirror-resident data are forgotten by the write
             // watch together with their copy: each copy is registered with
@@ -3374,6 +3375,11 @@ fn completion_thread() {
                 }
             }
         }
+        super::timeline::end("gpu-complete", tl_wb, || {
+            // (The largest range, what the time went to.)
+            let big = c.writebacks.iter().max_by_key(|w| w.2).map_or((0, 0), |w| (w.0, w.2));
+            format!("write-backs of #{}: {} ranges, {} KiB copied (largest {:#x} {} KiB)", c.seq, c.writebacks.len(), wb_bytes >> 10, big.0, big.1 >> 10)
+        });
         LAST_WB_NS.store(tw.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
         WB_NS_SUM.fetch_add(tw.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
         LAST_WB_BYTES.store(wb_bytes, std::sync::atomic::Ordering::Relaxed);
@@ -4450,6 +4456,8 @@ pub struct Renderer {
     /// (`timeline`).
     tl_open: Option<i64>,
     tl_cmds: u64,
+    /// `dprof` and the dispatches' phases as the batch's span began.
+    tl_prof: ([u64; 8], u64),
     /// The recording context in use (`BatchCtx`): the graphics queue's, or
     /// while a compute CP records, the compute queues' (`select_ctx`).
     cx: Box<BatchCtx>,
@@ -6501,6 +6509,7 @@ impl Renderer {
         if self.tl_open.is_none() {
             self.tl_open = super::timeline::mark();
             self.tl_cmds = self.draws + self.dispatches;
+            self.tl_prof = (self.dprof, self.cprof.iter().flatten().sum());
         }
         super::rec::set_mode(crate::tune::get(crate::tune::RECORDER) != 0);
         unsafe {
@@ -7011,6 +7020,7 @@ impl Renderer {
         img_line: 0,
         tl_open: None,
         tl_cmds: 0,
+        tl_prof: ([0; 8], 0),
         cx: Box::new(cx),
         cx_park: Box::new(cx_park),
         cx_cs: false,
@@ -7662,6 +7672,24 @@ impl Renderer {
         self.select_ctx(compute);
     }
 
+    /// (Timelines with SOTC_PERF's counters on) The time of this batch's
+    /// draws by phase and its dispatches, us, for its span's label.
+    fn tl_phases(&self) -> String {
+        if !perf_on() {
+            return String::new();
+        }
+        let per_us = crate::hle::kernel::time::tsc_hz_or(0).max(1) as f64 / 1e6;
+        let mut v: Vec<String> = DRAW_PHASES.iter().enumerate().filter_map(|(i, n)| {
+            let us = self.dprof[i].wrapping_sub(self.tl_prof.0[i]) as f64 / per_us;
+            (us >= 1.0).then(|| format!("{n} {us:.0}"))
+        }).collect();
+        let cs = self.cprof.iter().flatten().sum::<u64>().wrapping_sub(self.tl_prof.1) as f64 / per_us;
+        if cs >= 1.0 {
+            v.push(format!("dispatches {cs:.0}"));
+        }
+        format!(" [{}]", v.join(", "))
+    }
+
     /// Submits the recorded work (if any) without waiting; `actions` are
     /// performed after it and everything before it has completed. Returns the
     /// batch's sequence number.
@@ -7797,7 +7825,8 @@ impl Renderer {
         if let Some(t0) = self.tl_open.take() {
             let n = self.draws + self.dispatches - self.tl_cmds;
             let chunk = if self.inst >= 2 { "chunk " } else { "" };
-            super::timeline::end(super::timeline::track_of(self.inst), Some(t0), || format!("{chunk}batch #{seq}, {n} commands @ {}", super::timeline::markers()));
+            let phases = self.tl_phases();
+            super::timeline::end(super::timeline::track_of(self.inst), Some(t0), || format!("{chunk}batch #{seq}, {n} commands @ {}{phases}", super::timeline::markers()));
         }
         if let Err(e) = r {
             crate::error!("render submit: {e}");
