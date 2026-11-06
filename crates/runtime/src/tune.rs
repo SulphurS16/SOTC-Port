@@ -1981,8 +1981,21 @@ pub const PAR_ADAPT: usize = 310;
 /// The prepare thread leaves recording workers' chunks to them while no
 /// pipeline compiles (`SOTC_PREP_SKIP_CHUNKS`, 1; `prepahead::workers_take`).
 pub const PREP_SKIP_CHUNKS: usize = 311;
+/// Measurement only (`SOTC_SKIP_QUEUE`, 0): a compute queue's dispatches
+/// (its number, pipe * 8 + queue + 1) are not recorded: what they cost the
+/// frame, GPU and CPU (frames then show nothing valid of what they compute).
+pub const SKIP_QUEUE: usize = 312;
+/// Measurement only (`SOTC_PRESENT_OFF`, 0): no frame goes to the window: what
+/// presenting costs the frame (over Remote Desktop, ~11 frames a second).
+pub const PRESENT_OFF: usize = 313;
+/// How long the slot wait polls the batch's fence before it blocks in
+/// vkWaitForFences (`SOTC_SLOT_SPIN_US`, 200; 0: at once): 137 waits a Shrine
+/// frame, 39 us each, a third of their time with the GPU idle: the wake-up of
+/// a fence wait is the wait. Walking, the Shrine -2.3%, 6 rounds of 7 (runs
+/// 20261106-170930, -174728).
+pub const SLOT_SPIN_US: usize = 314;
 
-const TABLE: [(&str, &str, i64); 312] = [
+const TABLE: [(&str, &str, i64); 315] = [
     ("inbatch", "SOTC_INBATCH_WAITS", 1),
     ("batch_max", "SOTC_BATCH_MAX", 128),
     ("batch_idle", "SOTC_BATCH_IDLE", 16),
@@ -2295,6 +2308,9 @@ const TABLE: [(&str, &str, i64); 312] = [
     ("par_fast_scan", "SOTC_PAR_FAST_SCAN", 1),
     ("par_adapt", "SOTC_PAR_ADAPT", 1),
     ("prep_skip_chunks", "SOTC_PREP_SKIP_CHUNKS", 1),
+    ("skip_queue", "SOTC_SKIP_QUEUE", 0),
+    ("present_off", "SOTC_PRESENT_OFF", 0),
+    ("slot_spin_us", "SOTC_SLOT_SPIN_US", 200),
 ];
 const UNSET: i64 = i64::MIN;
 static VALUES: [AtomicI64; TABLE.len()] = [const { AtomicI64::new(UNSET) }; TABLE.len()];

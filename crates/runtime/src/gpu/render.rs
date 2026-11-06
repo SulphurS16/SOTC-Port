@@ -7595,6 +7595,11 @@ impl Renderer {
             if crate::tune::get(crate::tune::SLOT_FENCE) != 0 && !gpu_profile_on() && *DONE.lock() < prev {
                 super::rec::wait_submitted(prev);
                 let s = &mut self.cx.slots[cur];
+                let spin = crate::tune::get(crate::tune::SLOT_SPIN_US);
+                if spin > 0 {
+                    let fence = s.fence;
+                    crate::thread::spin_until(std::time::Duration::from_micros(spin as u64), || unsafe { c.device.get_fence_status(fence) } != Ok(false));
+                }
                 if let Err(e) = unsafe { c.device.wait_for_fences(&[s.fence], true, 10_000_000_000) } {
                     crate::error!("render slot wait: {e} (GPU hang or device lost)");
                 }
@@ -20135,7 +20140,7 @@ impl Hooks for VkHooks {
     }
     fn dispatch(&mut self, cp: &CommandProcessor, x: u32, y: u32, z: u32) {
         let skip = crate::tune::get(crate::tune::SKIP_CMDS);
-        if matches!(skip, 1 | 3) || (skip == 6 && (17..=19).contains(&cp.queue)) {
+        if matches!(skip, 1 | 3) || (skip == 6 && (17..=19).contains(&cp.queue)) || (cp.queue != 0 && crate::tune::get(crate::tune::SKIP_QUEUE) == cp.queue as i64) {
             return;
         }
         if cp.queue == 0 {
@@ -20181,7 +20186,7 @@ impl Hooks for VkHooks {
         if crate::tune::get(crate::tune::GPU_INDIRECT) == 0 || matches!(skip, 1..=3) {
             return false;
         }
-        if skip == 6 && (17..=19).contains(&cp.queue) {
+        if (skip == 6 && (17..=19).contains(&cp.queue)) || (cp.queue != 0 && crate::tune::get(crate::tune::SKIP_QUEUE) == cp.queue as i64) {
             return true;
         }
         // (`cs_inst 2`: prepared here to choose the renderer, as `dispatch`;

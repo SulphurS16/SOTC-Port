@@ -277,6 +277,9 @@ mod tests {
 /// Presents one frame. Returns false if it was not shown (a minimized
 /// window, or the window still holding the images of earlier frames).
 pub fn present(src: Source) -> bool {
+    if crate::tune::get(crate::tune::PRESENT_OFF) != 0 {
+        return false;
+    }
     // (The frame's batches are submitted ahead of the copy: queue order.)
     crate::gpu::rec::drain();
     let c = ctx();
