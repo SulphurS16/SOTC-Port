@@ -337,8 +337,11 @@ fn title_args_layer(app_dirs: &[PathBuf], dir: &Path, defaults: &[String], expli
     Some(dir.to_path_buf())
 }
 
-/// Keeps the newest run directories (and any containing a KEEP marker).
-fn prune_runs(runs: &Path, keep: usize) {
+/// Keeps the newest run directories whole (and any containing a KEEP marker).
+/// Older ones lose their bulk -- shader dumps, shots, raw captures -- and keep
+/// their logs and reports while those stay within `slim_budget` bytes, the
+/// newest first; past it, or with no budget, they go whole.
+fn prune_runs(runs: &Path, keep: usize, slim_budget: u64) {
     let Ok(rd) = std::fs::read_dir(runs) else { return };
     let mut dirs: Vec<PathBuf> = rd.flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect();
     dirs.sort();
@@ -346,11 +349,49 @@ fn prune_runs(runs: &Path, keep: usize) {
         return;
     }
     let n = dirs.len() - keep;
-    for d in dirs.into_iter().take(n) {
-        if !d.join("KEEP").exists() {
+    let mut used = 0u64;
+    for d in dirs.into_iter().take(n).rev() {
+        if d.join("KEEP").exists() {
+            continue;
+        }
+        if slim_budget != 0 {
+            slim_run(&d);
+            used += dir_bytes(&d);
+        }
+        if slim_budget == 0 || used > slim_budget {
             let _ = std::fs::remove_dir_all(&d);
         }
     }
+}
+
+/// Leaves a run its logs and reports: top-level text, the title's logs.
+fn slim_run(run: &Path) {
+    let marker = run.join("SLIM");
+    if marker.exists() {
+        return;
+    }
+    let Ok(rd) = std::fs::read_dir(run) else { return };
+    for e in rd.flatten() {
+        let p = e.path();
+        if p.is_dir() {
+            if e.file_name() != "game-logs" {
+                let _ = std::fs::remove_dir_all(&p);
+            }
+        } else if !matches!(p.extension().and_then(|x| x.to_str()), Some("log" | "txt" | "json" | "csv")) {
+            let _ = std::fs::remove_file(&p);
+        }
+    }
+    let _ = std::fs::write(marker, b"");
+}
+
+/// The bytes of a slimmed run: its files and `game-logs`.
+fn dir_bytes(dir: &Path) -> u64 {
+    let Ok(rd) = std::fs::read_dir(dir) else { return 0 };
+    rd.flatten().map(|e| match e.metadata() {
+        Ok(m) if m.is_dir() => dir_bytes(&e.path()),
+        Ok(m) => m.len(),
+        Err(_) => 0,
+    }).sum()
 }
 
 /// Development control channel (`--control <file>`): executes complete lines
@@ -1155,7 +1196,7 @@ fn main() {
     }
     let paths = config::paths();
     let runs = paths.logs();
-    prune_runs(&runs, paths.logs_kept());
+    prune_runs(&runs, paths.logs_kept(), paths.logs_slim_budget());
     let run_dir = runs.join(utc_stamp());
     if let Err(e) = std::fs::create_dir_all(&run_dir).and_then(|_| log::init(&run_dir.join("sotc.log"))) {
         config::user_error("Shadow of the Colossus (sotc)", &format!("Cannot write the log folder {}: {e}", run_dir.display()));
@@ -1458,5 +1499,55 @@ fn main() {
                 shutdown(0);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod prune_tests {
+    use super::*;
+
+    /// A run with a log, a shot, a shader dump and the title's log.
+    fn make_run(runs: &Path, name: &str, log_bytes: usize) -> PathBuf {
+        let d = runs.join(name);
+        std::fs::create_dir_all(d.join("shaders")).unwrap();
+        std::fs::create_dir_all(d.join("game-logs")).unwrap();
+        std::fs::write(d.join("sotc.log"), vec![b'x'; log_bytes]).unwrap();
+        std::fs::write(d.join("shot_a.png"), b"png").unwrap();
+        std::fs::write(d.join("timeline-1.json"), b"{}").unwrap();
+        std::fs::write(d.join("shaders").join("cs_1.bin"), b"code").unwrap();
+        std::fs::write(d.join("game-logs").join("t.log"), b"title").unwrap();
+        d
+    }
+
+    fn scratch(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("sotc-prune-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn older_runs_keep_their_logs_within_the_budget() {
+        let runs = scratch("slim");
+        let (old, mid, new) = (make_run(&runs, "1", 100), make_run(&runs, "2", 100), make_run(&runs, "3", 100));
+        // (One whole, room for one slimmed run: the older of the two goes.)
+        prune_runs(&runs, 1, 150);
+        assert!(new.join("shot_a.png").exists() && new.join("shaders").exists(), "the newest stays whole");
+        assert!(mid.join("sotc.log").exists() && mid.join("timeline-1.json").exists() && mid.join("game-logs").join("t.log").exists());
+        assert!(!mid.join("shaders").exists() && !mid.join("shot_a.png").exists() && mid.join("SLIM").exists());
+        assert!(!old.exists(), "past the budget it goes");
+        let _ = std::fs::remove_dir_all(&runs);
+    }
+
+    #[test]
+    fn keep_marker_and_no_budget() {
+        let runs = scratch("keep");
+        let (kept, gone, new) = (make_run(&runs, "1", 10), make_run(&runs, "2", 10), make_run(&runs, "3", 10));
+        std::fs::write(kept.join("KEEP"), b"").unwrap();
+        // (A player's folder: no budget, as before.)
+        prune_runs(&runs, 1, 0);
+        assert!(kept.join("shaders").exists(), "KEEP protects a run whole");
+        assert!(!gone.exists() && new.exists());
+        let _ = std::fs::remove_dir_all(&runs);
     }
 }

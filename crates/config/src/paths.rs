@@ -124,11 +124,21 @@ impl Paths {
         }
     }
 
-    /// How many run directories to keep.
+    /// How many run directories to keep whole.
     pub fn logs_kept(&self) -> usize {
         match self.layout {
             Layout::Dev => 30,
             _ => 10,
+        }
+    }
+
+    /// Bytes of older runs to keep slimmed to their logs and reports (0: older
+    /// runs go whole). Development sessions come dozens a day, and the 30th run
+    /// back can be this morning's baseline.
+    pub fn logs_slim_budget(&self) -> u64 {
+        match self.layout {
+            Layout::Dev => 6 << 30,
+            _ => 0,
         }
     }
 
