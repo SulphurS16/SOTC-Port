@@ -280,6 +280,54 @@ pub fn present(src: Source) -> bool {
     if crate::tune::get(crate::tune::PRESENT_OFF) != 0 {
         return false;
     }
+    let shown = present_frame(src);
+    note_flip(shown);
+    shown
+}
+
+/// Flips and frames the window took since the last look, and the batch count
+/// then (`note_flip`).
+static FLIPS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+static STARVED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The window takes too few frames for the driver's latency statistics: larger
+/// batches meanwhile (`tune batch_idle_starved`).
+pub fn starved() -> bool {
+    STARVED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Every 64 flips: the driver keeps a ring of 1,024 records of submissions,
+/// consumed by presents, ~4 frames behind (256 batches a present). A window
+/// that takes few frames -- over Remote Desktop ~11 a second, whatever the
+/// frame rate -- lets the count run past it, and the next pause in presents
+/// costs a pass over all of it on the submitting thread: a freeze of ~1 us a
+/// batch, seconds after some minutes (STATUS gap 7). Fewer, larger batches
+/// stay under it; they cost ~5% where frames are short, so only then. A window
+/// that takes every frame is under the limit by itself.
+fn note_flip(shown: bool) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let flips = FLIPS[0].fetch_add(1, Relaxed) + 1;
+    if shown {
+        FLIPS[1].fetch_add(1, Relaxed);
+    }
+    if flips < 64 {
+        return;
+    }
+    FLIPS[0].store(0, Relaxed);
+    let taken = FLIPS[1].swap(0, Relaxed);
+    let now = crate::gpu::render::batches_submitted();
+    let per = (now - FLIPS[2].swap(now, Relaxed)) / taken.max(1);
+    let was = STARVED.load(Relaxed);
+    // (Larger batches bring the count a present down: left by the window's
+    // share alone.)
+    let is = if was { taken * 10 < flips * 8 } else { taken * 10 < flips * 6 && per > 200 };
+    if is != was {
+        STARVED.store(is, Relaxed);
+        crate::info!("present: the window took {taken} of {flips} frames, {per} batches each: {}", if is { "larger batches" } else { "batches as usual" });
+    }
+}
+
+fn present_frame(src: Source) -> bool {
     // (The frame's batches are submitted ahead of the copy: queue order.)
     crate::gpu::rec::drain();
     let c = ctx();

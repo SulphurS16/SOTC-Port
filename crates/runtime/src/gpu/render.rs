@@ -3766,6 +3766,11 @@ fn slot_wait_split(seq: u64, fence: vk::Fence, to_done: bool) {
     }
 }
 
+/// Batches submitted so far.
+pub fn batches_submitted() -> u64 {
+    *SUBMIT_SEQ.lock()
+}
+
 /// Blocks until the batch with sequence number `seq` (and all before it) completed.
 #[track_caller]
 pub fn wait_done(seq: u64) {
@@ -6816,7 +6821,10 @@ impl Renderer {
             return;
         }
         let max = crate::tune::get(crate::tune::BATCH_MAX).max(1) as u64;
-        let idle = crate::tune::get(crate::tune::BATCH_IDLE).max(1) as u64;
+        let mut idle = crate::tune::get(crate::tune::BATCH_IDLE).max(1) as u64;
+        if super::vk::present::starved() {
+            idle = idle.max(crate::tune::get(crate::tune::BATCH_IDLE_STARVED).max(0) as u64);
+        }
         if self.cx.batch_cmds >= max || (self.cx.batch_cmds >= idle && COMPLETIONS.lock().len() <= crate::tune::get(crate::tune::BATCH_LOW).max(0) as usize) {
             self.submit_batch(Vec::new());
         }

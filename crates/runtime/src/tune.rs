@@ -1994,8 +1994,11 @@ pub const PRESENT_OFF: usize = 313;
 /// a fence wait is the wait. Walking, the Shrine -2.3%, 6 rounds of 7 (runs
 /// 20261106-170930, -174728).
 pub const SLOT_SPIN_US: usize = 314;
+/// While the window takes too few frames: `batch_idle` this high
+/// (`SOTC_BATCH_IDLE_STARVED`, 256; 0: never; `vk::present::note_flip`).
+pub const BATCH_IDLE_STARVED: usize = 315;
 
-const TABLE: [(&str, &str, i64); 315] = [
+const TABLE: [(&str, &str, i64); 316] = [
     ("inbatch", "SOTC_INBATCH_WAITS", 1),
     ("batch_max", "SOTC_BATCH_MAX", 128),
     ("batch_idle", "SOTC_BATCH_IDLE", 16),
@@ -2311,6 +2314,7 @@ const TABLE: [(&str, &str, i64); 315] = [
     ("skip_queue", "SOTC_SKIP_QUEUE", 0),
     ("present_off", "SOTC_PRESENT_OFF", 0),
     ("slot_spin_us", "SOTC_SLOT_SPIN_US", 200),
+    ("batch_idle_starved", "SOTC_BATCH_IDLE_STARVED", 256),
 ];
 const UNSET: i64 = i64::MIN;
 static VALUES: [AtomicI64; TABLE.len()] = [const { AtomicI64::new(UNSET) }; TABLE.len()];
