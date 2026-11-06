@@ -1972,8 +1972,14 @@ pub const DETILE_MIRROR: usize = 307;
 /// The engine's pattern copy stores and marks only what changes
 /// (`SOTC_STORE_CHANGED`, 1; `gcn::translate::Spec::store_changed`).
 pub const STORE_CHANGED: usize = 308;
+/// Workers step register writes on their way to a chunk without the general
+/// packet path (`SOTC_PAR_FAST_SCAN`, 1; `CommandProcessor::scan_to`).
+pub const PAR_FAST_SCAN: usize = 309;
+/// A run's chunks divided by what they took in the same place of the frame
+/// before (`SOTC_PAR_ADAPT`, 1; `CommandProcessor::par_adapt`).
+pub const PAR_ADAPT: usize = 310;
 
-const TABLE: [(&str, &str, i64); 309] = [
+const TABLE: [(&str, &str, i64); 311] = [
     ("inbatch", "SOTC_INBATCH_WAITS", 1),
     ("batch_max", "SOTC_BATCH_MAX", 128),
     ("batch_idle", "SOTC_BATCH_IDLE", 16),
@@ -2283,6 +2289,8 @@ const TABLE: [(&str, &str, i64); 309] = [
     ("lazy_hot_max", "SOTC_LAZY_HOT_MAX", 32),
     ("detile_mirror", "SOTC_DETILE_MIRROR", 0),
     ("store_changed", "SOTC_STORE_CHANGED", 1),
+    ("par_fast_scan", "SOTC_PAR_FAST_SCAN", 1),
+    ("par_adapt", "SOTC_PAR_ADAPT", 1),
 ];
 const UNSET: i64 = i64::MIN;
 static VALUES: [AtomicI64; TABLE.len()] = [const { AtomicI64::new(UNSET) }; TABLE.len()];

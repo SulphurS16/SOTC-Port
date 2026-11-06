@@ -394,7 +394,7 @@ pub fn capture(roots: &[(u64, u32)]) -> Captured {
 /// and scanning them for indirect buffers (with the rest of the loop).
 pub static CAPTURE_PARTS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
 
-#[derive(PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Engine {
     Draw,
     Constant,
@@ -602,6 +602,24 @@ pub struct CommandProcessor {
     /// for one ([start, end)).
     par: Option<Box<ParRun>>,
     par_seen: (u64, u64),
+    /// `tune par_adapt`: runs planned this frame, and how each place in the
+    /// frame was divided last.
+    par_run_no: usize,
+    par_shares: Vec<RunShares>,
+}
+
+/// How a run of the frame was divided last time (`tune par_adapt`): frames
+/// repeat, and chunks of equal bytes do not take equal time: a material change
+/// costs more than its bytes, and the graphics CP's chunk carries the compute
+/// queues' slices -- in the Shrine runs took 26 ms a frame where balanced
+/// chunks would have taken 22.5, at colossus 15 31 against 26.5.
+#[derive(Clone, Copy, Default)]
+struct RunShares {
+    /// The run's commands and workers: another run in this place starts anew.
+    n: u32,
+    k: u8,
+    /// Each chunk's part of the run, by the measure `par_plan` divides.
+    share: [f32; 9],
 }
 
 /// A parallel run of the graphics CP (`gpu::par`): chunk i covers [bounds[i],
@@ -622,6 +640,12 @@ pub struct ParRun {
     /// The time this CP waited for the workers' chunks at their collection
     /// (ns; `par::note_main_wait`).
     waited: u64,
+    /// `tune par_adapt`: the run's place in the frame, the division it was
+    /// given, when it began, what each chunk took (ns; 0: not measured).
+    run_no: usize,
+    shares: RunShares,
+    began: Instant,
+    took: [u64; 9],
 }
 
 /// Registers whose values differ between two states (file, index): the
@@ -1106,6 +1130,17 @@ impl CommandProcessor {
         // worker's -- `par::main_weight`; a chunk starts after the last
         // command of the one before.)
         let w = super::par::main_weight();
+        let run_no = self.par_run_no;
+        self.par_run_no += 1;
+        let mut shares = RunShares { n: n as u32, k: k as u8, share: [0.0; 9] };
+        for (j, s) in shares.share.iter_mut().enumerate().take(k + 1) {
+            *s = ((if j == 0 { w } else { 1.0 }) / (w + k as f64)) as f32;
+        }
+        if crate::tune::get(crate::tune::PAR_ADAPT) != 0 {
+            if let Some(h) = self.par_shares.get(run_no).filter(|h| h.k == k as u8 && (h.n as i64 - n as i64).abs() * 4 <= n as i64) {
+                shares.share = h.share;
+            }
+        }
         let mut bounds = vec![from];
         // (`tune par_bytes`: by the command stream's bytes -- a material
         // change writes many registers and takes many times a repeated
@@ -1115,7 +1150,7 @@ impl CommandProcessor {
         if per_cmd >= 0 {
             let total = (run_end - from) as f64 + (per_cmd as u64 * n as u64) as f64;
             let mut j = 1usize;
-            let target = |j: usize| total * (w + (j - 1) as f64) / (w + k as f64);
+            let target = |j: usize| total * shares.share[..j].iter().sum::<f32>() as f64;
             for (i, &a) in after.iter().enumerate() {
                 let done = (a - from) as f64 + (per_cmd as u64 * (i as u64 + 1)) as f64;
                 if j <= k && done >= target(j) && n - (i + 1) >= k + 1 - j {
@@ -1155,12 +1190,7 @@ impl CommandProcessor {
             let mut plan_hooks = PlanHooks;
             let mut st = Stream::new(from, ((bounds[k] - from) / 4) as u32);
             for &b in &bounds[1..=k] {
-                while st.position() < b {
-                    if !matches!(scan.step(&mut st, Engine::Draw, &mut plan_hooks), Step::Ok) {
-                        break;
-                    }
-                }
-                if st.position() != b {
+                if !scan.scan_to(&mut st, b, Engine::Draw, &mut plan_hooks) {
                     self.plan_scan = Some(scan);
                     return;
                 }
@@ -1199,7 +1229,90 @@ impl CommandProcessor {
         }
         PAR_STATS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         PAR_STATS[1].fetch_add(bounds.len() as u64 - 2, std::sync::atomic::Ordering::Relaxed);
-        self.par = Some(Box::new(ParRun { bounds, next: 1, starts: kept, tick_base, pending, waited: 0 }));
+        self.par = Some(Box::new(ParRun { bounds, next: 1, starts: kept, tick_base, pending, waited: 0, run_no, shares, began: Instant::now(), took: [0; 9] }));
+    }
+
+    /// Steps the state over the packets of `s` up to `to`, as `step` with
+    /// `PlanHooks` does, register writes and register loads from memory -- most
+    /// of the packets -- without `step`'s work per packet: a worker's way to
+    /// its chunk took up to 0.5 ms of a run, 2.9 ms of the Shrine's frame,
+    /// while the CP waited at the chunks' collection (STATUS gap 7). False when
+    /// a step does not go on. (`tune par_check` compares the states it gives.)
+    pub(super) fn scan_to(&mut self, s: &mut Stream, to: u64, engine: Engine, hooks: &mut PlanHooks) -> bool {
+        let fast = crate::tune::get(crate::tune::PAR_FAST_SCAN) != 0;
+        let mut body = [0u32; 128];
+        while s.position() < to {
+            let cur = s.position();
+            let h = s.word(cur);
+            if fast && h >> 30 == 3 && h & 1 == 0 {
+                let count = (((h >> 16) & 0x3FFF) + 1) as usize;
+                let opc = (h >> 8) & 0xFF;
+                let next = cur + 4 + count as u64 * 4;
+                let known = match opc {
+                    op::SET_CONTEXT_REG | op::SET_SH_REG | op::SET_UCONFIG_REG | op::SET_CONFIG_REG | op::NOP | op::DRAW_INDEX_AUTO | op::DRAW_INDEX_2 | op::DRAW_INDEX_OFFSET_2 => true,
+                    op::INDEX_TYPE | op::INDEX_BASE | op::INDEX_BUFFER_SIZE | op::NUM_INSTANCES | op::SET_BASE | op::DRAW_INDIRECT | op::DRAW_INDEX_INDIRECT => true,
+                    op::DMA_DATA => count >= 6 && s.word(cur + 4 + 5 * 4) & (1 << 27) != 0 && (s.word(cur + 4) >> 29) & 3 == 0,
+                    _ => false,
+                };
+                if known && next <= to && count <= body.len() {
+                    for (i, w) in body[..count].iter_mut().enumerate() {
+                        *w = s.word(cur + 4 + i as u64 * 4);
+                    }
+                    let b = &body[..count];
+                    match opc {
+                        op::SET_CONTEXT_REG => self.set_regs(pm4::CONTEXT_REG_BASE, b),
+                        op::SET_SH_REG => self.set_regs(pm4::SH_REG_BASE, b),
+                        op::SET_UCONFIG_REG => self.set_regs(pm4::UCONFIG_REG_BASE, b),
+                        op::SET_CONFIG_REG => self.set_regs(pm4::CONFIG_REG_BASE, b),
+                        op::DMA_DATA => self.dma_data(b),
+                        op::NOP => self.nop(b),
+                        op::INDEX_TYPE => self.index_type = b[0] & 3,
+                        op::INDEX_BASE => self.index_base = (b[0] as u64 & !1) | ((b[1] as u64 & 0xFFFF) << 32),
+                        op::INDEX_BUFFER_SIZE => self.index_size = b[0],
+                        op::NUM_INSTANCES => self.num_instances = b[0].max(1),
+                        op::SET_BASE if b[0] & 0xF == 1 => self.indirect_base = (b[1] as u64 & !7) | ((b[2] as u64 & 0xFFFF) << 32),
+                        op::DRAW_INDIRECT | op::DRAW_INDEX_INDIRECT => self.draw_indirect(hooks, self.indirect_base + b[0] as u64, opc == op::DRAW_INDEX_INDIRECT, b[1] & 0xFFFF, b[2] & 0xFFFF),
+                        // (Direct draws change no state.)
+                        _ => {}
+                    }
+                    s.set_cur(next);
+                    continue;
+                }
+            }
+            if !matches!(self.step(s, engine, hooks), Step::Ok) {
+                return false;
+            }
+        }
+        s.position() == to
+    }
+
+    /// A run collected: its chunks' shares for the same place in the next
+    /// frame, each moved halfway (by the square root of its ratio) towards
+    /// what would have made them equal.
+    fn par_adapt(&mut self, r: &ParRun) {
+        let k = r.shares.k as usize;
+        let t = &r.took[..=k];
+        if crate::tune::get(crate::tune::PAR_ADAPT) == 0 || t.iter().any(|&x| x == 0) {
+            return;
+        }
+        let mean = t.iter().sum::<u64>() as f32 / (k + 1) as f32;
+        let mut s = r.shares;
+        for j in 0..=k {
+            s.share[j] = (s.share[j] * (mean / t[j] as f32).sqrt()).clamp(0.08, 0.8);
+        }
+        let sum: f32 = s.share[..=k].iter().sum();
+        for v in &mut s.share[..=k] {
+            *v /= sum;
+        }
+        if self.par_shares.len() <= r.run_no {
+            self.par_shares.resize(r.run_no + 1, RunShares::default());
+        }
+        self.par_shares[r.run_no] = s;
+    }
+
+    /// A new frame: runs count from its first again (`tune par_adapt`).
+    pub fn par_new_frame(&mut self) {
+        self.par_run_no = 0;
     }
 
     /// At chunk `next`'s start (graphics CP): this CP's work before it goes
@@ -1207,6 +1320,10 @@ impl CommandProcessor {
     /// state taken over. A chunk its worker stopped is recorded on from the
     /// stop here; a chunk that ran to its end lets the next be collected.
     fn par_collect(&mut self, s: &mut Stream, hooks: &mut dyn Hooks) {
+        // (This CP's chunk: done when its first collection comes.)
+        if let Some(r) = self.par.as_mut().filter(|r| r.next == 1) {
+            r.took[0] = r.began.elapsed().as_nanos() as u64;
+        }
         loop {
             let (i, last) = {
                 let r = self.par.as_ref().unwrap();
@@ -1215,6 +1332,7 @@ impl CommandProcessor {
             if i >= last {
                 // (Later image writes newer than every chunk's.)
                 let r = self.par.take().unwrap();
+                self.par_adapt(&r);
                 super::par::note_main_wait(r.waited);
                 super::render::raise_write_tick(r.tick_base + r.bounds.len() as u64 * super::render::CHUNK_TICKS);
                 super::render::set_par_running(false);
@@ -1278,6 +1396,10 @@ impl CommandProcessor {
             super::render::break_sequence(0);
             PAR_STATS[3].fetch_add(done.commands, std::sync::atomic::Ordering::Relaxed);
             let r = self.par.as_mut().unwrap();
+            // (A stopped chunk says nothing of its share.)
+            if let Some(t) = r.took.get_mut(i) {
+                *t = if done.stopped.is_some() { 0 } else { done.ns };
+            }
             r.next += 1;
             match done.stopped {
                 Some((p, skip)) => {
@@ -1635,6 +1757,8 @@ impl CommandProcessor {
             census_end3: 0,
             par: None,
             par_seen: (0, 0),
+            par_run_no: 0,
+            par_shares: Vec::new(),
         }
     }
 

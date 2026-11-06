@@ -63,6 +63,8 @@ pub struct Done {
     /// Draw-engine packets executed before where the graphics CP goes on
     /// (`prepahead::progress`).
     pub de_packets: u64,
+    /// The time from taking the chunk to having recorded it (`tune par_adapt`).
+    pub ns: u64,
 }
 
 #[derive(Default)]
@@ -243,6 +245,7 @@ fn worker(k: usize, name: &str) {
                 CV_WORKER[k].wait(&mut g);
             }
         };
+        let t_job = std::time::Instant::now();
         cp.restore(&job.start);
         // (To the chunk's start; a step that does not get there leaves the chunk
         // to the graphics CP, whose state there is the exact one.)
@@ -250,15 +253,11 @@ fn worker(k: usize, name: &str) {
             let tl = super::timeline::mark();
             let mut st = Stream::new(scan_from, ((job.from - scan_from) / 4) as u32);
             let mut plan_hooks = super::cp::PlanHooks;
-            while st.position() < job.from {
-                if !matches!(cp.step(&mut st, Engine::Draw, &mut plan_hooks), Step::Ok) {
-                    break;
-                }
-            }
+            let reached = cp.scan_to(&mut st, job.from, Engine::Draw, &mut plan_hooks);
             super::timeline::end(super::timeline::track_of(2 + k as u8), tl, || "scan to the chunk".into());
-            if st.position() != job.from {
+            if !reached {
                 let mut g = SLOTS.lock();
-                g[k].done = Some(Done { stopped: Some((job.from, 0)), state: None, commands: 0, de_packets: 0 });
+                g[k].done = Some(Done { stopped: Some((job.from, 0)), state: None, commands: 0, de_packets: 0, ns: 0 });
                 RECORDED[k].store(true, Ordering::Release);
                 CV_MAIN.notify_one();
                 drop(g);
@@ -343,7 +342,7 @@ fn worker(k: usize, name: &str) {
         let state = (job.last || stopped.is_some() || crate::tune::get(crate::tune::PAR_CHECK) != 0).then(|| Box::new(cp.snapshot()));
         {
             let mut g = SLOTS.lock();
-            g[k].done = Some(Done { stopped, state, commands: n, de_packets });
+            g[k].done = Some(Done { stopped, state, commands: n, de_packets, ns: t_job.elapsed().as_nanos() as u64 });
             RECORDED[k].store(true, Ordering::Release);
             CV_MAIN.notify_one();
             drop(g);

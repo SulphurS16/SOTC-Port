@@ -1208,6 +1208,7 @@ fn gfx_thread() {
             }
             let timing = crate::pacing::FlipTiming { submitted: s.submitted, queue: t_start.saturating_duration_since(s.submitted), process: t_start.elapsed() };
             crate::hle::libs::videoout::gpu_flip(f.handle, f.index, f.mode, f.arg, timing);
+            cp.par_new_frame();
             if render::perf_on() {
                 if let Some(seq) = render::RENDERER.lock().as_ref().map(|r| r.last_seq) {
                     render::tail_mark(seq);
