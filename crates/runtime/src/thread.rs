@@ -164,6 +164,32 @@ pub fn host_cpu_by_prefix(prefixes: &[&str]) -> Vec<u64> {
     out
 }
 
+/// Every thread of this process, named or not.
+pub fn process_thread_ids() -> Vec<u32> {
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{CreateToolhelp32Snapshot, THREADENTRY32, TH32CS_SNAPTHREAD, Thread32First, Thread32Next};
+    use windows_sys::Win32::System::Threading::GetCurrentProcessId;
+    let mut out = Vec::new();
+    unsafe {
+        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+        if snap == INVALID_HANDLE_VALUE {
+            return out;
+        }
+        let pid = GetCurrentProcessId();
+        let mut e: THREADENTRY32 = std::mem::zeroed();
+        e.dwSize = std::mem::size_of::<THREADENTRY32>() as u32;
+        let mut ok = Thread32First(snap, &mut e) != 0;
+        while ok {
+            if e.th32OwnerProcessID == pid {
+                out.push(e.th32ThreadID);
+            }
+            ok = Thread32Next(snap, &mut e) != 0;
+        }
+        CloseHandle(snap);
+    }
+    out
+}
+
 /// The named host threads: name and thread id.
 pub fn host_threads() -> Vec<(String, u32)> {
     HOST_TIDS.lock().clone()
@@ -260,9 +286,9 @@ pub fn cpu_report() {
     use windows_sys::Win32::Foundation::{CloseHandle, FILETIME, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::System::Diagnostics::ToolHelp::{CreateToolhelp32Snapshot, THREADENTRY32, TH32CS_SNAPTHREAD, Thread32First, Thread32Next};
     use windows_sys::Win32::System::Threading::{GetCurrentProcessId, GetThreadDescription, GetThreadTimes, OpenThread, THREAD_QUERY_LIMITED_INFORMATION};
-    static LAST: Mutex<Option<(std::time::Instant, std::collections::HashMap<u32, u64>)>> = Mutex::new(None);
+    static LAST: Mutex<Option<(std::time::Instant, std::collections::HashMap<u32, (u64, u64)>)>> = Mutex::new(None);
     let ft = |f: &FILETIME| ((f.dwHighDateTime as u64) << 32) | f.dwLowDateTime as u64;
-    let mut now: std::collections::HashMap<u32, (String, u64)> = std::collections::HashMap::new();
+    let mut now: std::collections::HashMap<u32, (String, u64, u64)> = std::collections::HashMap::new();
     unsafe {
         let snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
         if snap == INVALID_HANDLE_VALUE {
@@ -288,7 +314,7 @@ pub fn cpu_report() {
                         if name.is_empty() {
                             name = format!("tid {}", e.th32ThreadID);
                         }
-                        now.insert(e.th32ThreadID, (name, ft(&k) + ft(&u)));
+                        now.insert(e.th32ThreadID, (name, ft(&k) + ft(&u), ft(&k)));
                     }
                     CloseHandle(h);
                 }
@@ -300,28 +326,32 @@ pub fn cpu_report() {
     let mut last = LAST.lock();
     let (since, prev) = last.take().unwrap_or_else(|| (crate::log::start_instant(), std::collections::HashMap::new()));
     let secs = since.elapsed().as_secs_f64().max(1e-3);
-    let mut by_name: std::collections::HashMap<String, (f64, usize)> = std::collections::HashMap::new();
-    for (tid, (name, t)) in &now {
-        let ms = t.saturating_sub(prev.get(tid).copied().unwrap_or(0)) as f64 / 1e4 / secs;
+    let mut by_name: std::collections::HashMap<String, (f64, usize, f64)> = std::collections::HashMap::new();
+    for (tid, (name, t, kt)) in &now {
+        let (p0, p1) = prev.get(tid).copied().unwrap_or((0, 0));
+        let ms = t.saturating_sub(p0) as f64 / 1e4 / secs;
+        let kms = kt.saturating_sub(p1) as f64 / 1e4 / secs;
         // Numbered siblings (job workers) summed under one name.
         let key = name.trim_end_matches(|c: char| c.is_ascii_digit()).to_string();
         let v = by_name.entry(key).or_default();
         v.0 += ms;
         v.1 += 1;
+        v.2 += kms;
     }
     let total: f64 = by_name.values().map(|v| v.0).sum();
-    let mut rows: Vec<(String, (f64, usize))> = by_name.into_iter().filter(|r| r.1.0 >= 5.0).collect();
+    let kernel: f64 = by_name.values().map(|v| v.2).sum();
+    let mut rows: Vec<(String, (f64, usize, f64))> = by_name.into_iter().filter(|r| r.1.0 >= 5.0).collect();
     rows.sort_by(|a, b| b.1.0.total_cmp(&a.1.0));
-    let list: Vec<String> = rows.iter().map(|(n, (ms, k))| if *k > 1 { format!("{n}* x{k} {ms:.0}") } else { format!("{n} {ms:.0}") }).collect();
+    let list: Vec<String> = rows.iter().map(|(n, (ms, k, kms))| if *k > 1 { format!("{n}* x{k} {ms:.0} (kernel {kms:.0})") } else { format!("{n} {ms:.0} (kernel {kms:.0})") }).collect();
     let hrt: [u64; 3] = std::array::from_fn(|i| crate::hle::kernel::equeue::HRT_STATS[i].swap(0, Ordering::Relaxed));
     crate::info!(
-        "thread CPU over {secs:.1} s (ms per s; threads under 5 left out): total {total:.0}; {}; HR timers {:.0}/s ({:.0} us each, final spins {:.0} ms per s)",
+        "thread CPU over {secs:.1} s (ms per s; threads under 5 left out): total {total:.0}, kernel {kernel:.0}; {}; HR timers {:.0}/s ({:.0} us each, final spins {:.0} ms per s)",
         list.join(", "),
         hrt[0] as f64 / secs,
         hrt[1] as f64 / hrt[0].max(1) as f64,
         hrt[2] as f64 / 1e3 / secs
     );
-    *last = Some((std::time::Instant::now(), now.into_iter().map(|(k, v)| (k, v.1)).collect()));
+    *last = Some((std::time::Instant::now(), now.into_iter().map(|(tid, (_, t, k))| (tid, (t, k))).collect()));
 }
 
 /// Spins until `done()` holds or `limit` has passed; returns `done()`.

@@ -705,8 +705,7 @@ fn watchdog() {
             continue;
         }
         // (Where the GPU threads stand, three times: what a stall is made of --
-        // about once an hour one of 1-2 s with the recorder in vkQueueSubmit
-        // and the GPU idle, run 20261106-070450.)
+        // STATUS gap 7, 2026-11-06: 1-5 s in vkQueueSubmit with the GPU idle.)
         if reported && stall_stacks < 3 && since.elapsed().as_millis() as u64 > 500 * (stall_stacks + 1) {
             stall_stacks += 1;
             crate::sampler::log_stacks("GPU stall", "GPU-");

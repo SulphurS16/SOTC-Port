@@ -587,8 +587,13 @@ unsafe fn perform(d: &ash::Device, op: Op, data: &[PushEntry], unsignaled: &mut 
                 PHASE.store(seq << 8 | 1, Ordering::Relaxed);
                 super::copier::wait(copies);
                 PHASE.store(seq << 8 | 2, Ordering::Relaxed);
+                let t_sub = std::time::Instant::now();
                 let r = ctx().submit_cmds(&cmds, &waits, &[], fence);
                 PHASE.store(seq << 8, Ordering::Relaxed);
+                if t_sub.elapsed() > std::time::Duration::from_millis(100) {
+                    crate::info!("slow vkQueueSubmit: batch #{seq}, {} ms, {} command buffers, {} waits", t_sub.elapsed().as_millis(), cmds.len(), waits.len());
+                    crate::sampler::spike(t_sub, std::time::Instant::now(), format!("vkQueueSubmit #{seq}"));
+                }
                 super::timeline::end("vk submit", tl, || format!("#{seq}"));
                 if let Err(e) = r {
                     crate::error!("render submit: {e}");

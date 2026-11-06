@@ -165,6 +165,27 @@ pub fn log_stacks(what: &str, prefix: &str) {
             CloseHandle(h);
         }
     }
+    // (The driver's own threads and any other in a driver: not named.)
+    let named: Vec<u32> = crate::thread::host_threads().iter().map(|t| t.1).collect();
+    for tid in crate::thread::process_thread_ids() {
+        if tid == me || named.contains(&tid) {
+            continue;
+        }
+        unsafe {
+            let h = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION, 0, tid);
+            if h.is_null() {
+                continue;
+            }
+            let mut frames = [0u64; DEPTH];
+            if let Some(k) = capture(h, &mut frames) {
+                let stack: Vec<String> = frames[..k].iter().map(|&a| module_offset(a)).collect();
+                if stack.iter().any(|s| s.starts_with("nv") || s.starts_with("win32u") || s.starts_with("gdi32")) {
+                    crate::info!("stacks ({what}): thread {tid}: {}", stack.join(" < "));
+                }
+            }
+            CloseHandle(h);
+        }
+    }
     for (name, frames, k) in &taken {
         let state = view.as_ref().and_then(|v| v.threads.iter().find(|t| t.0 == *name));
         let st = state.map_or("?".to_string(), |t| format!("{}, {} ms CPU", crate::thread::kernel_state_name(t.1, t.2), t.3 / 10_000));
