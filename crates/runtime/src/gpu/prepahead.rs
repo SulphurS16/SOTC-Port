@@ -172,6 +172,37 @@ static CUR: AtomicU64 = AtomicU64::new(0);
 /// executed up to its latest draw or dispatch (`progress`).
 static PROGRESS: AtomicU64 = AtomicU64::new(0);
 
+/// The worker chunks of the parallel run the graphics CP planned last: packet
+/// addresses [from, to). The workers start at once in the run's middle, where
+/// the dry run gets later: 1,400 of 22,000 commands a second found a result
+/// there, while the rest of that work kept the dry run from getting ahead of
+/// the graphics CP, 8.6% of its time in preparations of its own (the Shrine,
+/// run 20261106-155947).
+static WORKER_CHUNKS: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+/// Commands left to the workers (SOTC_PERF).
+pub static LEFT_TO_WORKERS: AtomicU64 = AtomicU64::new(0);
+
+/// The graphics CP planned a run: its workers take [from, to).
+pub fn note_worker_chunks(from: u64, to: u64) {
+    WORKER_CHUNKS[0].store(from, Ordering::Relaxed);
+    WORKER_CHUNKS[1].store(to, Ordering::Release);
+}
+
+/// The dry run's command is a recording worker's: nothing to prepare. Not
+/// while pipelines compile: starting new ones early is worth its time then
+/// (`ahead_draw`: a first visit's stalls).
+fn workers_take(cp: &CommandProcessor) -> bool {
+    if crate::tune::get(crate::tune::PREP_SKIP_CHUNKS) == 0 || super::pcompile::busy() {
+        return false;
+    }
+    let at = cp.command_pos() >> 12;
+    let take = at < WORKER_CHUNKS[1].load(Ordering::Acquire) && at >= WORKER_CHUNKS[0].load(Ordering::Relaxed);
+    if take {
+        LEFT_TO_WORKERS.fetch_add(1, Ordering::Relaxed);
+    }
+    take
+}
+
 /// The graphics CP at a draw or dispatch, `de_packets` into its submission:
 /// the dry run prepares nothing it is past (`behind`). (A recording
 /// worker's count is its own, never reset: the graphics CP counts its
@@ -1184,6 +1215,9 @@ impl Hooks for PrepHooks {
                 s.cut();
                 FP_STATS[0].fetch_add(1, Ordering::Relaxed);
             }
+            return;
+        }
+        if workers_take(cp) {
             return;
         }
         // (`tune follow_prep`: the graphics CP takes the previous draw's

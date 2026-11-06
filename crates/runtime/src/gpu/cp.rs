@@ -1205,6 +1205,7 @@ impl CommandProcessor {
         self.commit(hooks);
         super::render::submit_open(0);
         super::render::set_par_running(true);
+        super::prepahead::note_worker_chunks(bounds[1], *bounds.last().unwrap());
         let kept: Vec<Box<CpSnap>> = if crate::tune::get(crate::tune::PAR_CHECK) != 0 { starts.iter().cloned().collect() } else { Vec::new() };
         let tick_base = super::render::write_tick_base();
         let serial = crate::tune::get(crate::tune::PAR_SERIAL) != 0;

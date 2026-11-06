@@ -1978,8 +1978,11 @@ pub const PAR_FAST_SCAN: usize = 309;
 /// A run's chunks divided by what they took in the same place of the frame
 /// before (`SOTC_PAR_ADAPT`, 1; `CommandProcessor::par_adapt`).
 pub const PAR_ADAPT: usize = 310;
+/// The prepare thread leaves recording workers' chunks to them while no
+/// pipeline compiles (`SOTC_PREP_SKIP_CHUNKS`, 1; `prepahead::workers_take`).
+pub const PREP_SKIP_CHUNKS: usize = 311;
 
-const TABLE: [(&str, &str, i64); 311] = [
+const TABLE: [(&str, &str, i64); 312] = [
     ("inbatch", "SOTC_INBATCH_WAITS", 1),
     ("batch_max", "SOTC_BATCH_MAX", 128),
     ("batch_idle", "SOTC_BATCH_IDLE", 16),
@@ -2291,6 +2294,7 @@ const TABLE: [(&str, &str, i64); 311] = [
     ("store_changed", "SOTC_STORE_CHANGED", 1),
     ("par_fast_scan", "SOTC_PAR_FAST_SCAN", 1),
     ("par_adapt", "SOTC_PAR_ADAPT", 1),
+    ("prep_skip_chunks", "SOTC_PREP_SKIP_CHUNKS", 1),
 ];
 const UNSET: i64 = i64::MIN;
 static VALUES: [AtomicI64; TABLE.len()] = [const { AtomicI64::new(UNSET) }; TABLE.len()];

@@ -300,6 +300,11 @@ fn worker() {
     }
 }
 
+/// A compile is queued or running.
+pub fn busy() -> bool {
+    IN_FLIGHT.load(Ordering::Relaxed) != 0
+}
+
 /// Waits (at most `timeout`) until no compile is queued or running: before
 /// the pipeline cache is written at exit, so it holds them.
 pub fn idle(timeout: std::time::Duration) {
