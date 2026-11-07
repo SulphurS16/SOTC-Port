@@ -2088,8 +2088,15 @@ pub const FWD_FOREIGN: usize = 328;
 /// waited 0.3-1.3 ms for such a batch to land, a 92-byte written copy 3-6
 /// ms (colossus 7, run 20261107-163314).
 pub const UPLOAD_LATE: usize = 329;
+/// Ring copies (`upload_guest_ex`, the BAR ring's uploads) wait for an
+/// in-flight batch's end-of-pipe writes over their range -- labels,
+/// timestamps, occlusion dumps the CPU performs at the batch's completion,
+/// which no device copy holds -- as the mirror's fills do (forward reason
+/// 3); 0: only write-backs and in-place writes are waited for, as before
+/// 2026-11-07 (`SOTC_UPLOAD_ACTIONS`; census `UPLOAD_ACTIONS`).
+pub const UPLOAD_ACTIONS: usize = 330;
 
-const TABLE: [(&str, &str, i64); 330] = [
+const TABLE: [(&str, &str, i64); 331] = [
     ("inbatch", "SOTC_INBATCH_WAITS", 1),
     ("batch_max", "SOTC_BATCH_MAX", 128),
     ("batch_idle", "SOTC_BATCH_IDLE", 16),
@@ -2420,6 +2427,7 @@ const TABLE: [(&str, &str, i64); 330] = [
     ("est_epoch", "SOTC_EST_EPOCH", 0),
     ("fwd_foreign", "SOTC_FWD_FOREIGN", 0),
     ("upload_late", "SOTC_UPLOAD_LATE", 0),
+    ("upload_actions", "SOTC_UPLOAD_ACTIONS", 1),
 ];
 const UNSET: i64 = i64::MIN;
 static VALUES: [AtomicI64; TABLE.len()] = [const { AtomicI64::new(UNSET) }; TABLE.len()];

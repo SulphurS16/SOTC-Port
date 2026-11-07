@@ -3730,6 +3730,16 @@ fn newest_pieces(regions: &[(vk::Buffer, vk::BufferCopy)]) -> Vec<(vk::Buffer, v
     pieces
 }
 
+/// Whether a submitted, not yet completed batch has end-of-pipe writes
+/// (labels, timestamps, occlusion dumps: performed by the CPU at its
+/// completion) overlapping guest memory [addr, addr+len).
+fn action_in_flight(addr: u64, len: u64) -> bool {
+    if !inflight_maybe(addr, len) {
+        return false;
+    }
+    COMPLETIONS.lock().iter().any(|c| c.cpu_span.is_some_and(|(lo, hi)| lo < addr + len && addr < hi) && c.actions.iter().any(|a| a.overlaps(addr, len)))
+}
+
 /// Whether a submitted, not yet completed batch will write back GPU-written
 /// buffer data overlapping guest memory [addr, addr+len).
 fn writeback_in_flight(addr: u64, len: u64) -> bool {
@@ -12850,11 +12860,15 @@ impl Renderer {
         // rather than waited for.
         let mut inflight: Vec<(u64, vk::Buffer, u64, u64)> = Vec::new();
         let tf = tsc();
-        let in_flight = writeback_in_flight(base, size);
+        // (`tune upload_actions`: an in-flight batch's end-of-pipe writes
+        // over the range -- values the CPU writes at its completion, which no
+        // device copy holds -- are waited for too, as the mirror's fills do,
+        // `mirror_forwards_keep`'s reason 3. SOTC_PERF census
+        // `UPLOAD_ACTIONS`: such copies, and whether they waited.)
+        let actions_on = crate::tune::get(crate::tune::UPLOAD_ACTIONS) != 0;
+        let act = (actions_on || perf_on()) && action_in_flight(base, size);
+        let in_flight = writeback_in_flight(base, size) || (actions_on && act);
         bpart(11, tf);
-        // (SOTC_PERF census, `UPLOAD_ACTIONS`: an in-flight batch's
-        // end-of-pipe write over the range, and whether this copy waits.)
-        let act = perf_on() && inflight_maybe(base, size) && COMPLETIONS.lock().iter().any(|c| c.actions.iter().any(|a| a.overlaps(base, size)));
         let mut waited = false;
         if in_flight {
             let oldest = self.forward_oldest();
@@ -12903,10 +12917,11 @@ impl Renderer {
                         continue;
                     }
                 }
-                if c.zc_writes.iter().any(|&(w, n)| overlaps(w, n)) || (c.writebacks.iter().any(|&(w, _, n)| overlaps(w, n)) && (c.seq < oldest || c.fence == vk::Fence::null())) {
+                let over_actions = actions_on && c.actions.iter().any(|a| a.overlaps(base, size));
+                if over_actions || c.zc_writes.iter().any(|&(w, n)| overlaps(w, n)) || (c.writebacks.iter().any(|&(w, _, n)| overlaps(w, n)) && (c.seq < oldest || c.fence == vk::Fence::null())) {
                     // (SOTC_PERF: refused for the batch's age alone, its
                     // overlapping writes all in mirror windows.)
-                    mirror_only = perf_on() && c.fence != vk::Fence::null() && !c.zc_writes.iter().any(|&(w, n)| overlaps(w, n)) && !c.dev_writes.iter().any(|&(w, b, _, n)| overlaps(w, n) && b == self.cx.dring.buffer);
+                    mirror_only = perf_on() && !over_actions && c.fence != vk::Fence::null() && !c.zc_writes.iter().any(|&(w, n)| overlaps(w, n)) && !c.dev_writes.iter().any(|&(w, b, _, n)| overlaps(w, n) && b == self.cx.dring.buffer);
                     forward = false;
                     break;
                 }
@@ -12965,7 +12980,7 @@ impl Renderer {
                 }
             }
         }
-        if act {
+        if act && perf_on() {
             UPLOAD_ACTIONS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             if !waited {
                 UPLOAD_ACTIONS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -13121,7 +13136,16 @@ impl Renderer {
     fn upload_guest_ro(&mut self, base: u64, size: u64) -> Result<(vk::Buffer, u64), String> {
         // (The BAR ring is filled on the CPU: not for data a lazy write-back
         // holds, which `upload_guest_ex` copies from its mirror window.)
-        if size <= BAR_UPLOAD_MAX && crate::tune::get(crate::tune::BAR_UPLOADS) != 0 && self.cx.bar.is_some() && !self.cx.writebacks.iter().any(|p| p.base < base + size && base < p.base + p.size) && !writeback_in_flight(base, size) && super::lazywb::source(base, size).is_none() {
+        // (Nor over an in-flight batch's end-of-pipe writes, `tune
+        // upload_actions`: `upload_guest_ex` waits for those.)
+        if size <= BAR_UPLOAD_MAX
+            && crate::tune::get(crate::tune::BAR_UPLOADS) != 0
+            && self.cx.bar.is_some()
+            && !self.cx.writebacks.iter().any(|p| p.base < base + size && base < p.base + p.size)
+            && !writeback_in_flight(base, size)
+            && !(crate::tune::get(crate::tune::UPLOAD_ACTIONS) != 0 && action_in_flight(base, size))
+            && super::lazywb::source(base, size).is_none()
+        {
             let r = self.cx.bar.as_mut().unwrap();
             match r.alloc(size) {
                 Some(off) => {
