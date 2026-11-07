@@ -121,6 +121,14 @@ struct Blocks {
 
 static BLOCKS: Mutex<Option<Blocks>> = Mutex::new(None);
 
+/// The bytes free for textures in the blocks (ranges of at least 256 KiB; not
+/// blocks being emptied or those of images the GPU writes).
+pub fn free_bytes() -> u64 {
+    let g = BLOCKS.lock();
+    let Some(b) = g.as_ref() else { return 0 };
+    b.blocks.values().filter(|blk| !blk.target && !blk.draining).map(|blk| blk.free.0.values().filter(|&&len| len >= 256 << 10).sum::<u64>()).sum()
+}
+
 /// Whether images take ranges of blocks (`tune image_blocks`).
 pub fn on() -> bool {
     crate::tune::get(crate::tune::IMAGE_BLOCKS) != 0

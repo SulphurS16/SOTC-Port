@@ -254,8 +254,12 @@ pub fn presented(flip: u64, lock_wait: Duration, present: Duration, prof: Option
             g.push_back((prev, now));
         }
         if interval > hitch_ms() {
+            // (Since the last hitch line: with SOTC_PERF that is the frame.)
+            static FAULTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let faults = crate::mem::process_page_faults();
+            let faults = faults.saturating_sub(FAULTS.swap(faults, std::sync::atomic::Ordering::Relaxed));
             crate::info!(
-                "hitch: {interval:.1} ms before flip {flip} at {t:.1} s (phase {}; {} flips since the previous present): title submitted it {} ms after the previous frame, GPU queue {} ms, GPU processing {} ms, flip wait {:.1} ms, renderer lock wait {:.1} ms, present {:.1} ms; game frame {game} ms; GPU thread since the previous present: shader prep {:.1} ms, submit+wait {:.1} ms, slot wait {:.1} ms, texture read {:.1} ms, texture hash {:.1} ms, buffer upload {:.1} ms, writeback {:.1} ms",
+                "hitch: {interval:.1} ms before flip {flip} at {t:.1} s (phase {}; {} flips since the previous present): title submitted it {} ms after the previous frame, GPU queue {} ms, GPU processing {} ms, flip wait {:.1} ms, renderer lock wait {:.1} ms, present {:.1} ms; game frame {game} ms; GPU thread since the previous present: shader prep {:.1} ms, submit+wait {:.1} ms, slot wait {:.1} ms, texture read {:.1} ms, texture hash {:.1} ms, buffer upload {:.1} ms, writeback {:.1} ms; page faults {faults}",
                 s.phase.name,
                 flip.saturating_sub(prev_flip),
                 opt(submit_interval),

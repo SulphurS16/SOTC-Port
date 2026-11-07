@@ -919,12 +919,12 @@ fn poll_control(path: &Path, offset: &mut u64) {
                 }
             }
             "sample" => {
-                // sample <ms> [starved|hitch]: only while the graphics CP
+                // sample <ms> [starved|hitch|gap]: only while the graphics CP
                 // waits for the title's next submission / during frames over
-                // SOTC_LONG_FRAME_MS (150).
+                // SOTC_LONG_FRAME_MS (150) / both.
                 let ms = parts.next().and_then(|v| v.parse().ok()).unwrap_or(3000);
                 let mode = parts.next();
-                thread::sample_threads(ms, mode == Some("starved"), mode == Some("hitch"));
+                thread::sample_threads(ms, mode == Some("starved"), mode == Some("hitch") || mode == Some("gap"), mode == Some("gap"));
                 Ok(())
             }
             "tune" => {

@@ -12283,7 +12283,7 @@ impl Renderer {
         let t0 = std::time::Instant::now();
         let tl = super::timeline::mark();
         let data = resources::read_texture(t, layers);
-        super::timeline::end_long("images", tl, 200, || format!("read {}x{}x{} tiling {} {} KiB", t.width, t.height, layers, t.tiling_index, data.len() >> 10));
+        super::timeline::end_long("images", tl, 200, || format!("read {}x{}x{} dfmt {} tiling {} levels {} {} KiB", t.width, t.height, layers, t.dfmt, t.tiling_index, key.levels, data.len() >> 10));
         self.prof[4] += t0.elapsed();
         if perf_on() {
             let s = format!("{:#x} {}x{}x{} dfmt {} nfmt {} tiling {} ({} KiB)", t.base, t.width, t.height, layers, t.dfmt, t.nfmt, t.tiling_index, data.len() >> 10);
@@ -18877,6 +18877,17 @@ impl Renderer {
         }
         let fps = self.recent_fps(frame);
         let age = forced.unwrap_or_else(|| evict_age(self.pressure as usize, fps));
+        // Textures are evicted for what they would free: the free ranges of
+        // the image blocks hold the next images, and evicting more of them
+        // only adds ranges, a block going back once empty (`tune evict_holes`:
+        // the blocks' free ranges count as free). At 85% of the budget with
+        // 1.9 GB free in 49 blocks, texture memory fell from 2.3 to 1.2 GB
+        // for nothing, and 8,394 of 12,793 evicted textures came back (run
+        // 20261106-234727; seconds with a frame over 100 ms had 23 of them).
+        let holes = if crate::tune::get(crate::tune::EVICT_HOLES) != 0 { super::suballoc::free_bytes() } else { 0 };
+        let tex_usage = usage.saturating_sub(holes);
+        let tex_pressure = vram_pressure(tex_usage, budget);
+        let tex_age = forced.unwrap_or_else(|| evict_age(tex_pressure as usize, fps));
         // (Not recording: every command of this renderer using these has been
         // submitted; the other renderer's: `retire_shared`.)
         let seq = self.last_seq;
@@ -18956,13 +18967,13 @@ impl Renderer {
             .images
             .iter()
             .filter(|(k, i)| {
-                let tiny = small_idle(k, i, SMALL_IMAGE_AGE.min(age)) || recycle.contains(*k);
-                let aged = i.last_used + (age << strikes.get(*k).copied().unwrap_or(0)) <= frame;
+                let tiny = small_idle(k, i, SMALL_IMAGE_AGE.min(tex_age)) || recycle.contains(*k);
+                let aged = i.last_used + (tex_age << strikes.get(*k).copied().unwrap_or(0)) <= frame;
                 evictable(k, i) && (tiny || (evict_images && (evict_shadows || !is_shadow(k)) && aged))
             })
             .map(|(k, i)| (i.last_used, i.bytes, *k))
             .collect();
-        if self.pressure < 2 && forced.is_none() {
+        if tex_pressure < 2 && forced.is_none() {
             candidates.sort_unstable_by_key(|c| c.0);
             // (Small textures under a cap of their own: cheap to destroy, and
             // they arrive faster than the general cap would take them.)
@@ -18985,7 +18996,7 @@ impl Renderer {
             // 20261027-153825) that evicted 29.6 GB of textures, up to 2 GB
             // in one pass, and 2,665 of them were needed again, uploaded once
             // more, many within seconds.
-            let need = usage.saturating_sub(budget / 100 * crate::tune::get(crate::tune::EVICT_TARGET).clamp(1, 100) as u64);
+            let need = tex_usage.saturating_sub(budget / 100 * crate::tune::get(crate::tune::EVICT_TARGET).clamp(1, 100) as u64);
             candidates.sort_unstable_by_key(|c| c.0);
             let (mut bytes, mut small_n) = (0u64, 0usize);
             candidates.retain(|c| {
@@ -19019,7 +19030,9 @@ impl Renderer {
         let mut drain: FastSet<ImageKey> = FastSet::default();
         let drain_mode = crate::tune::get(crate::tune::BLOCK_DRAIN);
         if (self.pressure >= 1 || forced.is_some()) && evict_images && drain_mode != 0 {
-            let sparse: FastMap<u32, u64> = super::suballoc::block_use().into_iter().filter(|&(_, used)| used * 4 < super::suballoc::BLOCK_BYTES).collect();
+            // (Near the budget half-used blocks too: memory has to go back.)
+            let share = if self.pressure >= 3 { 2 } else { 4 };
+            let sparse: FastMap<u32, u64> = super::suballoc::block_use().into_iter().filter(|&(_, used)| used * share < super::suballoc::BLOCK_BYTES).collect();
             if !sparse.is_empty() {
                 // (Per block: its images, all evictable and idle for the age,
                 // all evictable.)

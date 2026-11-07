@@ -916,8 +916,10 @@ pub fn set_raised_priority(raised: bool) {
 /// the title's next submission (`gpu::GFX_STARVED`; CPU use stays the
 /// whole window's); `hitch`: only the samples taken during frames longer
 /// than `pacing::long_frame_ms` (`pacing::LONG_FRAMES`) -- what the title's
-/// threads did in its long frames.
-pub fn sample_threads(ms: u64, starved: bool, hitch: bool) {
+/// threads did in its long frames; `gap`: of those, the samples while the
+/// graphics CP waited for the title (`hitch` too): what the title was doing
+/// instead of submitting, with the job workers' guest code over all of them.
+pub fn sample_threads(ms: u64, starved: bool, hitch: bool, gap: bool) {
     let _ = std::thread::Builder::new().name("sampler".into()).spawn(move || {
         use windows_sys::Win32::System::Diagnostics::Debug::{CONTEXT, GetThreadContext};
         use windows_sys::Win32::System::Threading::{OpenThread, ResumeThread, SuspendThread, THREAD_GET_CONTEXT, THREAD_QUERY_INFORMATION, THREAD_SUSPEND_RESUME};
@@ -929,6 +931,7 @@ pub fn sample_threads(ms: u64, starved: bool, hitch: bool) {
         // (Location, HLE call, sampling round; `round_at`: each round's time.)
         let mut samples: Vec<Vec<(u64, u64, u32)>> = vec![Vec::new(); threads.len()];
         let mut round_at: Vec<std::time::Instant> = Vec::new();
+        let mut round_gap: Vec<bool> = Vec::new();
         // CPU time (user + kernel, 100 ns units) of each thread.
         let cpu = |h: windows_sys::Win32::Foundation::HANDLE| -> u64 {
             use windows_sys::Win32::Foundation::FILETIME;
@@ -953,6 +956,7 @@ pub fn sample_threads(ms: u64, starved: bool, hitch: bool) {
             rounds.1 += 1;
             let round = round_at.len() as u32;
             round_at.push(std::time::Instant::now());
+            round_gap.push(crate::gpu::GFX_STARVED.load(Ordering::Relaxed));
             for (k, &h) in handles.iter().enumerate() {
                 if h.is_null() {
                     continue;
@@ -985,7 +989,7 @@ pub fn sample_threads(ms: u64, starved: bool, hitch: bool) {
             // (The rounds inside a long frame, the frames that began or ended
             // in the window.)
             let spans: Vec<(std::time::Instant, std::time::Instant)> = crate::pacing::LONG_FRAMES.lock().iter().copied().filter(|&(a, b)| b >= t0 && a <= end).collect();
-            let inside: Vec<bool> = round_at.iter().map(|&t| spans.iter().any(|&(a, b)| a <= t && t <= b)).collect();
+            let inside: Vec<bool> = round_at.iter().zip(&round_gap).map(|(&t, &g)| (g || !gap) && spans.iter().any(|&(a, b)| a <= t && t <= b)).collect();
             for v in samples.iter_mut() {
                 v.retain(|&(_, _, r)| inside[r as usize]);
             }
@@ -1008,6 +1012,33 @@ pub fn sample_threads(ms: u64, starved: bool, hitch: bool) {
                 format!("{name}+{:#x}", rip - m as u64)
             }
         };
+        if gap {
+            // (The job workers together: guest code in 256-byte buckets, and
+            // what they were in otherwise.)
+            let mut hist: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+            let mut n = 0usize;
+            for (k, (name, _, _)) in threads.iter().enumerate() {
+                if !name.contains("JobWorker") {
+                    continue;
+                }
+                for &(rip, call, _) in &samples[k] {
+                    n += 1;
+                    let what = if crate::mem::is_guest(rip, 1) {
+                        crate::loader::describe_addr(rip & !0xFF)
+                    } else if call != 0 {
+                        format!("HLE {}", unsafe { *(call as *const &'static str) })
+                    } else {
+                        "host".to_string()
+                    };
+                    *hist.entry(what).or_default() += 1;
+                }
+            }
+            let mut v: Vec<(String, usize)> = hist.into_iter().collect();
+            v.sort_by(|a, b| b.1.cmp(&a.1));
+            let top: Vec<String> = v.iter().take(40).map(|(w, c)| format!("{w} {:.1}%", *c as f64 * 100.0 / n.max(1) as f64)).collect();
+            s.push_str(&format!("
+  job workers together ({n} samples): {}", top.join(", ")));
+        }
         for (k, (name, _, _)) in threads.iter().enumerate() {
             let n = samples[k].len().max(1);
             let mut hist: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
