@@ -538,7 +538,25 @@ fn gpu_side(name: &str) -> bool {
 /// A thread of ours named `name` started (`log::set_thread_name`): with the
 /// CCD split on, a GPU thread joins the graphics CP's cache - threads made
 /// after the split took the process default, the title's side.
+/// Our helper threads for `tune par_helpers`: the prepare thread, the
+/// completion thread and the compute queues' threads.
+fn helper_thread(name: &str) -> bool {
+    name == "GPU-prep" || name == "GPU-complete" || name.starts_with("GPU-acb") || name == "GPU-cservice"
+}
+
+/// The recording workers' cores' sibling logical processors (`tune
+/// par_helpers`; empty: off).
+static HELPER_SET: parking_lot::Mutex<Vec<u32>> = parking_lot::Mutex::new(Vec::new());
+
 pub fn place_by_name(name: &str) {
+    if helper_thread(name) {
+        let sets = HELPER_SET.lock().clone();
+        if !sets.is_empty() {
+            use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadSelectedCpuSets};
+            unsafe { SetThreadSelectedCpuSets(GetCurrentThread(), sets.as_ptr(), sets.len() as u32) };
+            return;
+        }
+    }
     if !gpu_side(name) {
         return;
     }
@@ -717,7 +735,18 @@ pub fn dedicate_core(core: i64, soft: bool, cs_core: i64, ccd: i64) -> String {
                 poll = sets.iter().filter(|s| s.2 == free[0]).map(|s| s.0).collect();
             }
         }
-        let rest: Vec<u32> = rest.into_iter().filter(|id| !poll.contains(id) && !par_sets.iter().any(|p| p.contains(id))).collect();
+        // (`tune par_helpers`: the workers keep their cores' first logical
+        // processors, our helper threads get the siblings.)
+        let mut helpers: Vec<u32> = Vec::new();
+        if crate::tune::get(crate::tune::PAR_HELPERS) != 0 && crate::tune::get(crate::tune::PAR_SOFT) == 0 {
+            for p in par_sets.iter_mut() {
+                if p.len() > 1 {
+                    helpers.extend(p.drain(1..));
+                }
+            }
+        }
+        let rest: Vec<u32> = rest.into_iter().filter(|id| !poll.contains(id) && !helpers.contains(id) && !par_sets.iter().any(|p| p.contains(id))).collect();
+        *HELPER_SET.lock() = helpers.clone();
         *POLL_SET.lock() = poll;
         *PAR_SETS.lock() = par_sets;
         PAR_SETS_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
@@ -736,7 +765,12 @@ pub fn dedicate_core(core: i64, soft: bool, cs_core: i64, ccd: i64) -> String {
             SetThreadSelectedCpuSets(GetCurrentThread(), mine.as_ptr(), 1) != 0
         };
         let ok2 = SetProcessDefaultCpuSets(GetCurrentProcess(), rest.as_ptr(), rest.len() as u32) != 0;
-        let n = others(&rest, &cs, if split { &gpu_threads } else { &cs_threads });
+        let helper_threads = |n: &str| helper_thread(n);
+        let n = if !helpers.is_empty() && cs.is_empty() && !split {
+            others(&rest, &helpers, &helper_threads)
+        } else {
+            others(&rest, &cs, if split { &gpu_threads } else { &cs_threads })
+        };
         let lps: Vec<u8> = sets.iter().filter(|s| s.2 == c).map(|s| s.1).collect();
         let cs_lps: Vec<u8> = if split {
             sets.iter().filter(|s| cs.contains(&s.0)).map(|s| s.1).collect()
@@ -744,7 +778,8 @@ pub fn dedicate_core(core: i64, soft: bool, cs_core: i64, ccd: i64) -> String {
             sets.iter().filter(|s| Some(s.2) == cc).map(|s| s.1).collect()
         };
         let what = if split { "our GPU threads" } else { "compute CPs and completion" };
-        format!("the core of logical processors {lps:?} dedicated{}{}: thread {ok1}, process default {ok2}, {n} other threads on the other {} sets", if soft { " (preferred only)" } else { "" }, if cs.is_empty() { String::new() } else { format!(", {what} on {cs_lps:?}") }, rest.len())
+        let helper_note = if helpers.is_empty() { String::new() } else { format!(" (our helper threads on the workers' siblings, {} sets)", helpers.len()) };
+        format!("the core of logical processors {lps:?} dedicated{}{}: thread {ok1}, process default {ok2}, {n} other threads on the other {} sets{helper_note}", if soft { " (preferred only)" } else { "" }, if cs.is_empty() { String::new() } else { format!(", {what} on {cs_lps:?}") }, rest.len())
     }
 }
 

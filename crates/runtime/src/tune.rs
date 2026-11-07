@@ -2054,8 +2054,15 @@ pub const GPU_TEX_OWN: usize = 323;
 /// the Shrine's frames over 50 ms 0.26% against 1.42%, p99 44.9 against 51.4.
 /// Their job workers above normal (`guest_prio` 600) was worse in all 6.
 pub const JOB_STREAK: usize = 324;
+/// With `par_cores`: each recording worker on the first logical processor of
+/// its core, the siblings a set of their own for our prepare, completion and
+/// compute-queue threads (`SOTC_PAR_HELPERS`, 0; `thread::dedicate_core`):
+/// those took ~27 ms a frame of the title's four logical processors (the
+/// Shrine, run 20261107-142245) while the workers' cores idled 71% of the
+/// time; `par_soft` gave the siblings to every thread of the title's set.
+pub const PAR_HELPERS: usize = 325;
 
-const TABLE: [(&str, &str, i64); 325] = [
+const TABLE: [(&str, &str, i64); 326] = [
     ("inbatch", "SOTC_INBATCH_WAITS", 1),
     ("batch_max", "SOTC_BATCH_MAX", 128),
     ("batch_idle", "SOTC_BATCH_IDLE", 16),
@@ -2381,6 +2388,7 @@ const TABLE: [(&str, &str, i64); 325] = [
     ("cs_pipe_ahead", "SOTC_CS_PIPE_AHEAD", 0),
     ("gpu_tex_own", "SOTC_GPU_TEX_OWN", 1),
     ("job_streak", "SOTC_JOB_STREAK", 1),
+    ("par_helpers", "SOTC_PAR_HELPERS", 0),
 ];
 const UNSET: i64 = i64::MIN;
 static VALUES: [AtomicI64; TABLE.len()] = [const { AtomicI64::new(UNSET) }; TABLE.len()];

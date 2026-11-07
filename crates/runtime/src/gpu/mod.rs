@@ -1019,9 +1019,9 @@ fn gfx_thread() {
     // operations, `render::AFTER_FLIP_PROFILE`.)
     let mut after_flip: u32 = 0;
     // (Experiment `tune gfx_core`: applied when it changes.)
-    let mut core = (-1i64, 0i64, -1i64, 0i64, 0i64, 0i64, 0i64);
+    let mut core = (-1i64, 0i64, -1i64, 0i64, 0i64, 0i64, 0i64, 0i64);
     loop {
-        let want = (crate::tune::get(crate::tune::GFX_CORE), crate::tune::get(crate::tune::GFX_CORE_SOFT), crate::tune::get(crate::tune::CS_CORE), crate::tune::get(crate::tune::CCD_SPLIT), crate::tune::get(crate::tune::PAR_CORES), crate::tune::get(crate::tune::POLL_CORE), crate::tune::get(crate::tune::PAR_SOFT));
+        let want = (crate::tune::get(crate::tune::GFX_CORE), crate::tune::get(crate::tune::GFX_CORE_SOFT), crate::tune::get(crate::tune::CS_CORE), crate::tune::get(crate::tune::CCD_SPLIT), crate::tune::get(crate::tune::PAR_CORES), crate::tune::get(crate::tune::POLL_CORE), crate::tune::get(crate::tune::PAR_SOFT), crate::tune::get(crate::tune::PAR_HELPERS));
         if want != core {
             core = want;
             crate::info!("gfx_core: {}", crate::thread::dedicate_core(core.0, core.1 != 0, core.2, core.3));
