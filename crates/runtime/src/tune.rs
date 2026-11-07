@@ -2061,8 +2061,35 @@ pub const JOB_STREAK: usize = 324;
 /// Shrine, run 20261107-142245) while the workers' cores idled 71% of the
 /// time; `par_soft` gave the siblings to every thread of the title's set.
 pub const PAR_HELPERS: usize = 325;
+/// A mirror binding whose window part changed elsewhere stays served when
+/// every page of its own range is current and its blocks were checked for
+/// the required epoch (`SOTC_VBIND_PAGES`; `Renderer::vcache_bind_ex`): the
+/// part generations are 64 KiB wide, and the title's CPU writes beside a
+/// binding sent it through a fill that found nothing to copy (STATUS gap 7,
+/// the validation census of 2026-11-07).
+pub const VBIND_PAGES: usize = 326;
+/// The texture upload estimate's readiness answers (`ready_local`,
+/// `ready_bases`) count for every command whose required epoch they meet,
+/// not only in the CPU epoch they were made in (`SOTC_EST_EPOCH`;
+/// `Renderer::texture_upload_estimate`): compute doorbells start half the
+/// CPU epochs without changing what a draw requires, and the estimate was
+/// 2.7% of the graphics thread (the Shrine, run 20261107-142245).
+pub const EST_EPOCH: usize = 327;
+/// The graphics CP forwards GPU writes from a recording worker's device ring
+/// while the worker has not opened the batch that reuses their segment
+/// (`SOTC_FWD_FOREIGN`; `Renderer::foreign_copy_intact`): its open batch
+/// reaches the GPU before any worker batch opened later. Without it such a
+/// fill waits for the write-back: colossus 13 10-18 ms a second at ~0.75-
+/// 0.95 ms each (forward reason 6, run 20261107-163314).
+pub const FWD_FOREIGN: usize = 328;
+/// Ring copies forward an older batch's GPU writes from its device-ring
+/// copies while those are intact (`SOTC_UPLOAD_LATE`; `tune late_fwd` for
+/// the mirror's fills already): 36-byte copies in the per-frame region
+/// waited 0.3-1.3 ms for such a batch to land, a 92-byte written copy 3-6
+/// ms (colossus 7, run 20261107-163314).
+pub const UPLOAD_LATE: usize = 329;
 
-const TABLE: [(&str, &str, i64); 326] = [
+const TABLE: [(&str, &str, i64); 330] = [
     ("inbatch", "SOTC_INBATCH_WAITS", 1),
     ("batch_max", "SOTC_BATCH_MAX", 128),
     ("batch_idle", "SOTC_BATCH_IDLE", 16),
@@ -2389,6 +2416,10 @@ const TABLE: [(&str, &str, i64); 326] = [
     ("gpu_tex_own", "SOTC_GPU_TEX_OWN", 1),
     ("job_streak", "SOTC_JOB_STREAK", 1),
     ("par_helpers", "SOTC_PAR_HELPERS", 0),
+    ("vbind_pages", "SOTC_VBIND_PAGES", 1),
+    ("est_epoch", "SOTC_EST_EPOCH", 0),
+    ("fwd_foreign", "SOTC_FWD_FOREIGN", 0),
+    ("upload_late", "SOTC_UPLOAD_LATE", 0),
 ];
 const UNSET: i64 = i64::MIN;
 static VALUES: [AtomicI64; TABLE.len()] = [const { AtomicI64::new(UNSET) }; TABLE.len()];

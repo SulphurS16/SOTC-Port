@@ -491,29 +491,38 @@ impl WriteTracker {
         // (`tune arm_strike_max`: the strikes counted into the threshold.)
         let strike_max = crate::tune::get(crate::tune::ARM_STRIKE_MAX).clamp(0, 6) as u8;
         let mut st = [0u64; 7];
+        // (One watch lookup per chunk of a run, not per block.)
+        let after = arm_after();
         for &(lo, hi) in runs {
-            for b in lo..hi {
-                let i = b as usize & (CHUNK_BLOCKS - 1);
-                let w = self.watch.entry(b >> (CHUNK_SHIFT - BLOCK_SHIFT)).or_insert_with(|| Watch { armed: 0, clean: [0; CHUNK_BLOCKS], strikes: [0; CHUNK_BLOCKS], refused: 0 });
-                if dirty.binary_search(&b).is_ok() {
-                    w.refused &= !(1 << i);
-                    w.clean[i] = 0;
-                    st[0] += 1;
-                    continue;
-                }
-                w.clean[i] = w.clean[i].saturating_add(1);
-                if w.armed >> i & 1 != 0 {
-                    st[4] += 1;
-                } else if w.clean[i] as u32 >= arm_after() << w.strikes[i].min(strike_max) {
-                    match arm.last_mut() {
-                        Some(r) if r.1 == b => r.1 = b + 1,
-                        _ => arm.push((b, b + 1)),
+            let mut b = lo;
+            while b < hi {
+                let c = b >> (CHUNK_SHIFT - BLOCK_SHIFT);
+                let stop = hi.min((c + 1) << (CHUNK_SHIFT - BLOCK_SHIFT));
+                let w = self.watch.entry(c).or_insert_with(|| Watch { armed: 0, clean: [0; CHUNK_BLOCKS], strikes: [0; CHUNK_BLOCKS], refused: 0 });
+                while b < stop {
+                    let i = b as usize & (CHUNK_BLOCKS - 1);
+                    if dirty.binary_search(&b).is_ok() {
+                        w.refused &= !(1 << i);
+                        w.clean[i] = 0;
+                        st[0] += 1;
+                        b += 1;
+                        continue;
                     }
-                } else if w.strikes[i] == 0 {
-                    st[1] += 1;
-                } else {
-                    st[2] += 1;
-                    st[3] += w.strikes[i] as u64;
+                    w.clean[i] = w.clean[i].saturating_add(1);
+                    if w.armed >> i & 1 != 0 {
+                        st[4] += 1;
+                    } else if w.clean[i] as u32 >= after << w.strikes[i].min(strike_max) {
+                        match arm.last_mut() {
+                            Some(r) if r.1 == b => r.1 = b + 1,
+                            _ => arm.push((b, b + 1)),
+                        }
+                    } else if w.strikes[i] == 0 {
+                        st[1] += 1;
+                    } else {
+                        st[2] += 1;
+                        st[3] += w.strikes[i] as u64;
+                    }
+                    b += 1;
                 }
             }
         }
@@ -737,14 +746,23 @@ impl WriteTracker {
         self.seq += 1;
         SEQ_NOW.store(self.seq, std::sync::atomic::Ordering::Release);
         let s = self.seq;
-        for &p in &self.pages {
-            let c = self.chunks.entry(p >> CHUNK_SHIFT).or_insert_with(Chunk::new);
-            let i = ((p >> PAGE_SHIFT) as usize) & (CHUNK_PAGES - 1);
-            c.pages[i] = s;
-            c.max = s;
-            note_chunk_max(p >> CHUNK_SHIFT, s);
-            c.cpu[i] = s;
-            c.cpu_max = s;
+        // (The OS lists a query's pages in address order: one chunk lookup
+        // and one summary update per run of pages in a chunk, not per page.
+        // A 31 MiB check of the title's per-frame data took 1.1 ms, 148 us of
+        // it in the kernel; run 20261107-163314.)
+        let mut i = 0;
+        while i < self.pages.len() {
+            let c = self.pages[i] >> CHUNK_SHIFT;
+            let ch = self.chunks.entry(c).or_insert_with(Chunk::new);
+            while i < self.pages.len() && self.pages[i] >> CHUNK_SHIFT == c {
+                let k = ((self.pages[i] >> PAGE_SHIFT) as usize) & (CHUNK_PAGES - 1);
+                ch.pages[k] = s;
+                ch.cpu[k] = s;
+                i += 1;
+            }
+            ch.max = s;
+            ch.cpu_max = s;
+            note_chunk_max(c, s);
         }
     }
 
@@ -843,13 +861,21 @@ impl WriteTracker {
     }
 
     fn runs_after(&self, lo: u64, hi: u64, since: u64, cpu_only: bool) -> Vec<(u64, u64)> {
-        let mut runs: Vec<(u64, u64)> = Vec::new();
+        // (Chunks and their pages are visited in address order: runs are
+        // merged as they are found, without a run per page sorted after.)
+        fn add(out: &mut Vec<(u64, u64)>, a: u64, b: u64) {
+            match out.last_mut() {
+                Some(m) if a <= m.1 => m.1 = m.1.max(b),
+                _ => out.push((a, b)),
+            }
+        }
+        let mut out: Vec<(u64, u64)> = Vec::new();
         let mut c = lo >> CHUNK_SHIFT;
         while (c << CHUNK_SHIFT) < hi {
             if let Some(ch) = self.chunks.get(&c).filter(|ch| if cpu_only { ch.cpu_max > since } else { ch.max > since }) {
                 let base = c << CHUNK_SHIFT;
                 if !cpu_only && ch.whole > since {
-                    runs.push((lo.max(base), hi.min(base + (1 << CHUNK_SHIFT))));
+                    add(&mut out, lo.max(base), hi.min(base + (1 << CHUNK_SHIFT)));
                     c += 1;
                     continue;
                 }
@@ -859,19 +885,11 @@ impl WriteTracker {
                 for p in first..last.min(CHUNK_PAGES) {
                     if stamps[p] > since || (!cpu_only && ch.blocks[p / BLOCK_PAGES] > since) {
                         let a = base + ((p as u64) << PAGE_SHIFT);
-                        runs.push((a.max(lo), (a + (1 << PAGE_SHIFT)).min(hi)));
+                        add(&mut out, a.max(lo), (a + (1 << PAGE_SHIFT)).min(hi));
                     }
                 }
             }
             c += 1;
-        }
-        runs.sort_unstable();
-        let mut out: Vec<(u64, u64)> = Vec::with_capacity(runs.len());
-        for (a, b) in runs {
-            match out.last_mut() {
-                Some(m) if a <= m.1 => m.1 = m.1.max(b),
-                _ => out.push((a, b)),
-            }
         }
         out
     }

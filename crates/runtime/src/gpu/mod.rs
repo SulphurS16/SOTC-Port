@@ -158,6 +158,7 @@ fn advance(cq: &ComputeQueue, vq: usize, ex: &mut QueueExec, stop: &mut dyn FnMu
         // draws read stale texture descriptors within seconds -- 6-150 GB
         // image allocations, the game frozen; run 20261030-041630.)
         render::with_queue(vq, |r| r.new_epoch(render::EpochKind::Compute, clock));
+        render::note_queue_epoch(vq);
         let s = if from == to { Stream::empty() } else { Stream::new(base + from as u64 * 4, if to > from { to } else { size } - from) };
         ex.run = Some(RangeRun { base, size, from, to, rptr, pos: from, s });
     }
@@ -2253,6 +2254,8 @@ fn perf_log(prev: &mut Option<PerfSnap>) {
                 })
                 .collect();
             crate::info!("mirror binding cache misses/s by queue and reason: {}", miss.join("; "));
+            let vc: [u64; 8] = std::array::from_fn(|i| render::VCENSUS[i].swap(0, Ordering::Relaxed));
+            crate::info!("validation census/s (measurement): compute-queue mirror bindings stale by the required epoch {} (current as of their own queue's view {}); compute-queue window blocks to check {} (checked as of their queue's view {}); misses for an invalidated part {} (every page of the binding current {}); written buffer bindings {} (a range the batch wrote already {}); served by their own pages (`vbind_pages`) {}; forwards from a worker's ring (`fwd_foreign`) {}, refused {}; draws prepared by their recorder: graphics CP {} direct / {} indirect, workers {} / {}; ring copies forwarding older batches' writes (`upload_late`) {}", vc[0], vc[1], vc[2], vc[3], vc[4], vc[5], vc[6], vc[7], render::VBIND_PAGE_HITS.swap(0, Ordering::Relaxed), render::FWD_FOREIGN_STATS[0].swap(0, Ordering::Relaxed), render::FWD_FOREIGN_STATS[1].swap(0, Ordering::Relaxed), render::OWN_PREPS[0][0].swap(0, Ordering::Relaxed), render::OWN_PREPS[0][1].swap(0, Ordering::Relaxed), render::OWN_PREPS[1][0].swap(0, Ordering::Relaxed), render::OWN_PREPS[1][1].swap(0, Ordering::Relaxed), render::UPLOAD_LATE_N.swap(0, Ordering::Relaxed));
             let a: [u64; 7] = std::array::from_fn(|i| writes::ARM_STATS[i].swap(0, Ordering::Relaxed));
             // (Mirror fills whose forwards failed, by reason / what they waited for.)
             let fw: Vec<String> = (0..27)

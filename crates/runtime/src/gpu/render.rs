@@ -1295,6 +1295,9 @@ struct VBind {
 
 /// Mirror bindings served from the renderers' caches (`Renderer::vbind`).
 pub static VBIND_FAST_HITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Of them, those served by their own pages after their part changed
+/// (`tune vbind_pages`).
+pub static VBIND_PAGE_HITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// VRAM mirrors of guest memory for read-only vertex/index data: draws fetch
 /// from device memory instead of over PCIe from imported guest memory.
@@ -4125,6 +4128,9 @@ pub(super) struct BatchCtx {
     upload_seen: FastMap<(u64, u64), (u64, u64, u64, usize, u64)>,
     /// The CP queue of the command being recorded.
     cmd_queue: usize,
+    /// SOTC_PERF census (`VCENSUS`): the batch and the written buffer
+    /// ranges its commands bound so far.
+    census_written: (u64, FastSet<(u64, u64)>),
     /// The newest asynchronous ring copy of the batch being recorded
     /// (`copier`; its submit waits for it).
     batch_copies: u64,
@@ -4938,6 +4944,20 @@ static MEM_CELL: std::sync::OnceLock<parking_lot::Mutex<MemModel>> = std::sync::
 
 /// The number of each renderer's open batch: advances at its submission.
 static OPEN_BATCH: [std::sync::atomic::AtomicU64; MAX_INST] = [const { std::sync::atomic::AtomicU64::new(0) }; MAX_INST];
+/// Per renderer instance: its context's device ring (raw handle), the ring's
+/// segments and the context's open batch number, as of its last rotation
+/// (`Renderer::foreign_copy_intact`, `tune fwd_foreign`).
+static RING_OWNER: [std::sync::atomic::AtomicU64; MAX_INST] = [const { std::sync::atomic::AtomicU64::new(0) }; MAX_INST];
+static DRING_SEGS_OF: [std::sync::atomic::AtomicU64; MAX_INST] = [const { std::sync::atomic::AtomicU64::new(0) }; MAX_INST];
+static RING_BATCH: [std::sync::atomic::AtomicU64; MAX_INST] = [const { std::sync::atomic::AtomicU64::new(0) }; MAX_INST];
+/// Ring copies that forwarded an older batch's writes (`tune upload_late`).
+pub static UPLOAD_LATE_N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// SOTC_PERF census: draws prepared by their recorder for want of a
+/// prepared result, by [graphics CP, recording worker][direct, indirect].
+pub static OWN_PREPS: [[std::sync::atomic::AtomicU64; 2]; 2] = [const { [const { std::sync::atomic::AtomicU64::new(0) }; 2] }; 2];
+/// SOTC_PERF: forwards from another instance's device ring (`tune
+/// fwd_foreign`): taken, refused as their segment was reused or unknown.
+pub static FWD_FOREIGN_STATS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 /// Images uploaded again for an earlier chunk (`Image::born`).
 pub static LATER_BORN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// Bindings of an earlier chunk served from guest memory over a later
@@ -5650,6 +5670,7 @@ fn new_batch_ctx(c: &'static super::vk::Ctx, ring_bytes: u64, dring_bytes: u64, 
                 dring_hist: vec![(u64::MAX, 0); dring_max_segs.max(dring_segs)],
                 upload_seen: FastMap::default(),
                 cmd_queue: 0,
+                census_written: (u64::MAX, FastSet::default()),
                 batch_copies: 0,
                 bind_sem: if c.sparse { c.device.create_semaphore(&vk::SemaphoreCreateInfo::default(), None).map_err(|e| format!("semaphore: {e}"))? } else { vk::Semaphore::null() },
                 draw_targets: smallvec::SmallVec::new(),
@@ -6103,6 +6124,32 @@ pub static VBIND_STATS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::
 /// reason (`VBIND_MISS_NAMES`).
 pub static VBIND_MISS: [[std::sync::atomic::AtomicU64; 5]; 2] = [const { [const { std::sync::atomic::AtomicU64::new(0) }; 5] }; 2];
 pub const VBIND_MISS_NAMES: [&str; 5] = ["written whole", "not bound before", "window replaced", "part of the window invalidated", "not checked this round"];
+/// SOTC_PERF census for the validation redesign (measurement only; STATUS
+/// gap 7, 2026-11-07): [0] compute-queue mirror bindings stale only by the
+/// required epoch, [1] of them checked at or after their own queue's view
+/// (its last doorbell or a CPU-wide epoch: what per-queue views would pass,
+/// label adoption left out); [2] compute-queue window blocks not checked at
+/// the required epoch (`vcache_check`), [3] of them checked as of their
+/// queue's view; [4] misses for a part of the window invalidated, [5] of
+/// them with every page of the binding current; [6] written buffer
+/// bindings, [7] of them binding a range a command of the same batch wrote
+/// already.
+pub static VCENSUS: [std::sync::atomic::AtomicU64; 8] = [const { std::sync::atomic::AtomicU64::new(0) }; 8];
+/// Per CP queue: the CPU epoch its own last doorbell started (`VCENSUS`).
+static QUEUE_EPOCH: [std::sync::atomic::AtomicU64; 64] = [const { std::sync::atomic::AtomicU64::new(0) }; 64];
+/// The last CPU-wide epoch (`EpochKind::Both`).
+static BOTH_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// A compute queue's doorbell started the current CPU epoch (`VCENSUS`).
+pub fn note_queue_epoch(q: usize) {
+    QUEUE_EPOCH[q % 64].store(cpu_epoch_now(), std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The epoch a queue's own synchronization requires (`VCENSUS`).
+fn queue_view(q: usize) -> u64 {
+    QUEUE_EPOCH[q % 64].load(std::sync::atomic::Ordering::Relaxed).max(BOTH_EPOCH.load(std::sync::atomic::Ordering::Relaxed))
+}
+
 /// Misses of invalidated parts by what invalidated them, per queue class.
 pub static VBIND_MISS_SRC: [[std::sync::atomic::AtomicU64; 6]; 2] = [const { [const { std::sync::atomic::AtomicU64::new(0) }; 6] }; 2];
 pub const VBIND_MISS_SRC_NAMES: [&str; 6] = ["GPU writes", "CPU writes found", "CP writes", "remapped memory", "GPU writes in an overlapping window", "none found"];
@@ -6990,6 +7037,9 @@ impl Renderer {
         if kind != EpochKind::Graphics {
             super::CS_EPOCH.store(mem!(self).cpu_epoch, Relaxed);
         }
+        if kind == EpochKind::Both {
+            BOTH_EPOCH.store(mem!(self).cpu_epoch, Relaxed);
+        }
     }
 
     /// Selects the CPU epoch validations must reach for the next command
@@ -7632,6 +7682,14 @@ impl Renderer {
         }
         self.cx.recording = false;
         self.cx.batch += 1;
+        // (The ring's owner and position for other instances' forwards: the
+        // segment of batch b is written again by batch b + segments.)
+        if let Some(i) = Some(self.inst as usize).filter(|&i| i < MAX_INST) {
+            use std::sync::atomic::Ordering::Release;
+            RING_OWNER[i].store(vk::Handle::as_raw(self.cx.dring.buffer), Release);
+            DRING_SEGS_OF[i].store(self.cx.dring_segs as u64, Release);
+            RING_BATCH[i].store(self.cx.batch, Release);
+        }
         // (`tune slots`, the graphics context: batches in flight. A change
         // waits for every submitted batch and for the recorder - new slots
         // take command buffers from the context's pool - and keeps the rings'
@@ -10929,6 +10987,12 @@ impl Renderer {
                 // invalidate none of it - `tune vbind_recheck`.)
                 let same = |g: &WinGens| g.live.load(std::sync::atomic::Ordering::Acquire) && g.part_gen(lo, hi, base, size) == part_gen;
                 let mut checked = e.checked;
+                if perf_on() && self.cx.cmd_queue != 0 && checked != u64::MAX && checked < required && same(&gens) {
+                    VCENSUS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if checked >= queue_view(self.cx.cmd_queue) {
+                        VCENSUS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
+                }
                 if checked != u64::MAX && checked < required && crate::tune::get(crate::tune::VBIND_RECHECK) != 0 && same(&gens) {
                     let epoch = cpu_epoch_now();
                     if self.vcache_check(k, base, size, epoch, required).is_some() && same(&gens) {
@@ -10964,20 +11028,47 @@ impl Renderer {
                     }
                     return Some((buf, off));
                 }
+                // (`tune vbind_pages`: the part changed, maybe beside the
+                // binding: served when its own pages are all current and its
+                // blocks checked for the required epoch - what a fill would
+                // find, without the fill. Not over a later recording chunk's
+                // copy-ins: those reach the GPU after this batch.)
+                if checked != u64::MAX && crate::tune::get(crate::tune::VBIND_PAGES) != 0 && gens.live.load(std::sync::atomic::Ordering::Acquire) && !self.later_copyins(base, size) {
+                    if checked < required {
+                        let epoch = cpu_epoch_now();
+                        let _ = self.vcache_check(k, base, size, epoch, required);
+                    }
+                    let now = mem!(self).vcache.as_ref().and_then(|vc| vc.windows.get(&k)).filter(|w| std::sync::Arc::ptr_eq(&w.gens, &gens) && base >= w.lo && base + size <= w.hi).and_then(|w| {
+                        let (b0, b1) = (((base - w.lo) >> 16) as usize, ((base + size - 1 - w.lo) >> 16) as usize);
+                        let c = w.checked[b0..=b1].iter().copied().min().unwrap_or(u64::MAX);
+                        let current = c != u64::MAX && c >= required && bits_clear_runs(&w.valid, ((base - w.lo) >> 12) as usize, ((base + size - w.lo + 0xFFF) >> 12) as usize).is_empty();
+                        current.then(|| (c, w.clock[b0..=b1].iter().copied().min().unwrap_or(0), w.part_gen(base, size), w.gens.wgen()))
+                    });
+                    if let Some((c, clock, part, wg)) = now {
+                        gens.note_used();
+                        if perf_on() {
+                            VBIND_FAST_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            VBIND_STATS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            VBIND_PAGE_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        }
+                        let used_id = self.cx.mirror_used_id;
+                        if used != used_id {
+                            self.cx.batch_mirror_used.insert(base, base + size);
+                        }
+                        if let Some(e) = self.vbind.get_mut(&(base, size)) {
+                            (e.checked, e.clock, e.part_gen, e.wgen_seen, e.used_id) = (c, clock, part, wg, used_id);
+                        }
+                        return Some((buf, off));
+                    }
+                }
             }
         }
         // (Recording workers: pages a later chunk's open batch copies in count
         // as current, but that batch reaches the GPU after this one: read
         // from guest memory for this batch instead.)
-        if !overwrite && self.cx.vc_why != "written binding" && PAR_RUNNING.load(std::sync::atomic::Ordering::Relaxed) {
-            // (Chunks in order: the graphics CP's, then worker k's as chunk k + 1.)
-            let rank = |i: usize| if i == 0 { 0 } else { i - 1 };
-            let me = self.inst as usize;
-            let later = mem!(self).open_copyins.iter().enumerate().any(|(i, r)| i != 1 && rank(i) > rank(me) && !r.is_empty() && r.overlaps(base, base + size.max(1)));
-            if later {
-                LATER_COPYINS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                return None;
-            }
+        if !overwrite && self.cx.vc_why != "written binding" && self.later_copyins(base, size) {
+            LATER_COPYINS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return None;
         }
         if perf_on() {
             let why = if overwrite {
@@ -10989,6 +11080,11 @@ impl Renderer {
                         if !gens.live.load(std::sync::atomic::Ordering::Acquire) {
                             2
                         } else if gens.part_gen(lo, hi, base, size) != part_gen {
+                            let cur = mem!(self).vcache.as_ref().and_then(|vc| vc.windows.get(&k)).filter(|w| std::sync::Arc::ptr_eq(&w.gens, &gens) && base >= w.lo && base + size <= w.hi).map(|w| bits_clear_runs(&w.valid, ((base - w.lo) >> 12) as usize, ((base + size - w.lo + 0xFFF) >> 12) as usize).is_empty());
+                            VCENSUS[4].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            if cur == Some(true) {
+                                VCENSUS[5].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            }
                             let src = mem!(self).vcache.as_ref().and_then(|vc| vc.windows.get(&k)).filter(|w| std::sync::Arc::ptr_eq(&w.gens, &gens)).map_or(5, |w| w.bump_src(base, size, part_gen));
                             VBIND_MISS_SRC[BPART_CS.get() as usize][src].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                             3
@@ -11075,6 +11171,19 @@ impl Renderer {
             self.cx.batch_mirror_used.insert(base, base + size);
         }
         r
+    }
+
+    /// Whether a later recording chunk's open batch copies pages of guest
+    /// [base, base+size) into the mirror (while workers record): they count
+    /// as current there, but reach the GPU after this renderer's batch.
+    fn later_copyins(&mut self, base: u64, size: u64) -> bool {
+        if !PAR_RUNNING.load(std::sync::atomic::Ordering::Relaxed) {
+            return false;
+        }
+        // (Chunks in order: the graphics CP's, then worker k's as chunk k + 1.)
+        let rank = |i: usize| if i == 0 { 0 } else { i - 1 };
+        let me = self.inst as usize;
+        mem!(self).open_copyins.iter().enumerate().any(|(i, r)| i != 1 && rank(i) > rank(me) && !r.is_empty() && r.overlaps(base, base + size.max(1)))
     }
 
     /// Allocates the VRAM mirror window [lo, hi) (all pages not yet current).
@@ -11272,6 +11381,9 @@ impl Renderer {
     /// (their parts' generations bumped).
     fn vcache_check(&mut self, k: u64, base: u64, size: u64, epoch: u64, required: u64) -> Option<()> {
         let (frame, seq) = (super::FRAMES.load(std::sync::atomic::Ordering::Relaxed), self.last_seq + 1);
+        // (SOTC_PERF census, `VCENSUS`: compute queues' blocks.)
+        let census_q = if perf_on() { self.cx.cmd_queue } else { 0 };
+        let census_view = if census_q != 0 { queue_view(census_q) } else { 0 };
         let m = mem!(self);
         let vc = m.vcache.as_mut().unwrap();
         let w = vc.windows.get_mut(&k)?;
@@ -11288,6 +11400,11 @@ impl Renderer {
             while j <= b1 && !valid(w.checked[j]) {
                 since = since.min(w.stamp[j]);
                 j += 1;
+            }
+            if census_q != 0 {
+                VCENSUS[2].fetch_add((j - i) as u64, std::sync::atomic::Ordering::Relaxed);
+                let n = w.checked[i..j].iter().filter(|&&c| c != u64::MAX && c >= census_view).count();
+                VCENSUS[3].fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
             }
             let (rlo, rhi) = (w.lo + ((i as u64) << 16), (w.lo + ((j as u64) << 16)).min(w.hi));
             // (The GPU's own writes to the window keep it current; GPU writes
@@ -11721,6 +11838,8 @@ impl Renderer {
         // the late forwards taken, and how many.)
         let (mut reserve, mut late_n) = (0u64, 0u64);
         let late_on = crate::tune::get(crate::tune::LATE_FWD) != 0;
+        // (Other instances' device rings found intact, `foreign_copy_intact`.)
+        let mut foreign: smallvec::SmallVec<[vk::Buffer; 2]> = smallvec::SmallVec::new();
         if cpu_writeback_in_flight(lo, hi - lo) || writeback_in_flight(lo, hi - lo) {
             let oldest = self.forward_oldest();
             for c in COMPLETIONS.lock().iter() {
@@ -11742,7 +11861,13 @@ impl Renderer {
                                 reserve = reserve.max(end);
                                 true
                             }
-                            None => false,
+                            None => {
+                                let ok = self.foreign_copy_intact(c, b);
+                                if ok && !foreign.contains(&b) {
+                                    foreign.push(b);
+                                }
+                                ok
+                            }
                         });
                     if late {
                         late_n += 1;
@@ -11763,16 +11888,39 @@ impl Renderer {
                     });
                     return None;
                 }
+                // (`tune fwd_foreign`: a recording worker's ring, its segment
+                // not written again yet - every such entry, or none: the
+                // ring's older batches may have had theirs reused.)
+                for &(w, b, _, n) in c.dev_writes.iter() {
+                    if overlaps(w, n) && b != self.cx.dring.buffer && self.foreign_ring(b) {
+                        if !self.foreign_copy_intact(c, b) {
+                            FWD_FAIL.set(6);
+                            if perf_on() && crate::tune::get(crate::tune::FWD_FOREIGN) != 0 {
+                                FWD_FOREIGN_STATS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            }
+                            return None;
+                        }
+                        if !foreign.contains(&b) {
+                            foreign.push(b);
+                        }
+                    }
+                }
                 out.extend(c.dev_writes.iter().filter(|&&(w, _, _, n)| overlaps(w, n)).copied());
             }
         }
         out.extend(self.cx.writebacks.iter().filter(|p| overlaps(p.base, p.size)).map(|p| (p.base, p.dev_buf, p.dev_off, p.size)));
         let (dring, vc) = (self.cx.dring.buffer, mem!(self).vcache.as_ref());
-        let live = |b: vk::Buffer| b == dring || vc.is_some_and(|vc| vc.live(b));
+        let live = |b: vk::Buffer| b == dring || vc.is_some_and(|vc| vc.live(b)) || foreign.contains(&b);
         let (keep, out): (Vec<_>, Vec<_>) = out.into_iter().partition(|e| exclude != vk::Buffer::null() && e.1 == exclude);
         if out.iter().any(|e| !live(e.1)) {
             FWD_FAIL.set(6);
+            if perf_on() && crate::tune::get(crate::tune::FWD_FOREIGN) != 0 {
+                FWD_FOREIGN_STATS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
             return None;
+        }
+        if !foreign.is_empty() && perf_on() {
+            FWD_FOREIGN_STATS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
         let keep: Vec<(u64, u64)> = keep.iter().map(|e| (e.0, e.0 + e.3)).collect();
         if out.iter().any(|e| keep.iter().any(|&(a, b)| e.0 < b && a < e.0 + e.3)) {
@@ -12704,8 +12852,39 @@ impl Renderer {
             let oldest = self.forward_oldest();
             let mut forward = true;
             let mut mirror_only = false;
+            // (`tune fwd_foreign`: recording workers' rings whose segments
+            // are not written again yet - every such entry, or no forward.)
+            let mut foreign: smallvec::SmallVec<[vk::Buffer; 2]> = smallvec::SmallVec::new();
+            // (`tune upload_late`: an older batch's device-ring copies still
+            // intact - the open batch allocating past them where it reuses
+            // their segment, as `mirror_forwards_keep`'s late forwards.)
+            let late_on = crate::tune::get(crate::tune::UPLOAD_LATE) != 0;
+            let mut reserve = 0u64;
             for c in COMPLETIONS.lock().iter() {
                 let overlaps = |w: u64, n: u64| w < base + size && base < w + n;
+                if late_on && c.fence != vk::Fence::null() && c.seq < oldest && !c.zc_writes.iter().any(|&(w, n)| overlaps(w, n)) && c.writebacks.iter().any(|&(w, _, n)| overlaps(w, n)) {
+                    let mut res = reserve;
+                    let mut fr = foreign.clone();
+                    let late = c.dev_writes.iter().filter(|&&(w, _, _, n)| overlaps(w, n)).all(|&(_, b, off, n)| match self.dev_copy_intact(c, b, off, n) {
+                        Some(end) => {
+                            res = res.max(end);
+                            true
+                        }
+                        None => {
+                            let ok = self.foreign_ring(b) && self.foreign_copy_intact(c, b);
+                            if ok && !fr.contains(&b) {
+                                fr.push(b);
+                            }
+                            ok
+                        }
+                    });
+                    if late {
+                        (reserve, foreign) = (res, fr);
+                        UPLOAD_LATE_N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        inflight.extend(c.dev_writes.iter().filter(|&&(w, _, _, n)| overlaps(w, n)).copied());
+                        continue;
+                    }
+                }
                 if c.zc_writes.iter().any(|&(w, n)| overlaps(w, n)) || (c.writebacks.iter().any(|&(w, _, n)| overlaps(w, n)) && (c.seq < oldest || c.fence == vk::Fence::null())) {
                     // (SOTC_PERF: refused for the batch's age alone, its
                     // overlapping writes all in mirror windows.)
@@ -12713,14 +12892,39 @@ impl Renderer {
                     forward = false;
                     break;
                 }
+                for &(w, b, _, n) in c.dev_writes.iter() {
+                    if overlaps(w, n) && b != self.cx.dring.buffer && self.foreign_ring(b) {
+                        if self.foreign_copy_intact(c, b) {
+                            if !foreign.contains(&b) {
+                                foreign.push(b);
+                            }
+                        } else {
+                            forward = false;
+                        }
+                    }
+                }
+                if !forward {
+                    break;
+                }
                 inflight.extend(c.dev_writes.iter().filter(|&&(w, _, _, n)| overlaps(w, n)).copied());
+            }
+            if forward && !foreign.is_empty() && perf_on() {
+                FWD_FOREIGN_STATS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
             // (Mirror windows hold data until they are released: only live
             // ones can be forwarded from.)
             let (dring, vc) = (self.cx.dring.buffer, mem!(self).vcache.as_ref());
-            let live = |b: vk::Buffer| b == dring || vc.is_some_and(|vc| vc.live(b));
+            let live = |b: vk::Buffer| b == dring || vc.is_some_and(|vc| vc.live(b)) || foreign.contains(&b);
             if !inflight.iter().all(|e| live(e.1)) {
                 forward = false;
+            }
+            // (Late forwards' sources in a segment the open batch reuses: it
+            // allocates past them, so nothing it records lands there.)
+            if forward && reserve != 0 {
+                let r = &mut self.cx.dring;
+                if reserve > r.used && reserve <= r.seg_hi {
+                    r.used = reserve;
+                }
             }
             if !forward {
                 inflight.clear();
@@ -13102,6 +13306,7 @@ impl Renderer {
         if memo_first {
             self.memo_seen.clear();
         }
+        let (by_required, required_now) = (crate::tune::get(crate::tune::EST_EPOCH) != 0, self.cx.required_epoch);
         for p in stages {
             for b in &p.translated.out.bindings {
                 if let BindingKind::Image(i) | BindingKind::StorageImage(i) = b.kind {
@@ -13115,10 +13320,14 @@ impl Renderer {
                         // (`tune img_fast`: this renderer's own earlier answer in
                         // this CPU epoch, without the shared state.)
                         let fast = img_fast();
-                        if fast && self.ready_local.get(&t.base) == Some(&cpu_epoch_now()) {
+                        // (`tune est_epoch`: answers made since the epoch
+                        // this command requires.)
+                        let fresh = |e: u64, now: u64| if by_required { e != u64::MAX && e >= required_now } else { e == now };
+                        if fast && self.ready_local.get(&t.base).is_some_and(|&e| fresh(e, cpu_epoch_now())) {
                             continue;
                         }
-                        if img!(self).ready_bases.get(&t.base) == Some(&mem!(self).cpu_epoch) {
+                        let now = mem!(self).cpu_epoch;
+                        if img!(self).ready_bases.get(&t.base).is_some_and(|&e| fresh(e, now)) {
                             if fast {
                                 let e = mem!(self).cpu_epoch;
                                 self.note_ready_local(t.base, e);
@@ -13747,6 +13956,18 @@ impl Renderer {
                         let ResolvedRes::Buffer(v) = &p.resources[i] else { return Err("binding/resource mismatch".into()) };
                         // (This binding is the resource's: `buffer_written` reduced.)
                         let written = p.info.written_buffers.contains(&i);
+                        if written && perf {
+                            let batch = self.cx.batch;
+                            let cw = &mut self.cx.census_written;
+                            if cw.0 != batch {
+                                cw.0 = batch;
+                                cw.1.clear();
+                            }
+                            VCENSUS[6].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            if !cw.1.insert((v.base, v.size())) {
+                                VCENSUS[7].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            }
+                        }
                         bpath = 0;
                         last_region = v.base >> 24;
                         if memo {
@@ -17928,6 +18149,34 @@ impl Renderer {
     /// the open batch reuses the segment and must allocate past `end`
     /// before anything is recorded over it. Only the current context's ring:
     /// forwards from the other one are refused anyway (`live`).
+    /// (`tune fwd_foreign`) Whether batch `c`'s copy in the device ring `buf`
+    /// of another renderer instance (a recording worker's) is intact for
+    /// the graphics CP: that instance has not opened the batch that writes
+    /// its segment again. Batches it opens later are later chunks, which
+    /// reach the GPU after this CP's open batch. One context per instance
+    /// only (not with `cs_ctx` or `cs_inst`).
+    /// Whether `buf` is another renderer instance's device ring (`tune
+    /// fwd_foreign`).
+    fn foreign_ring(&self, buf: vk::Buffer) -> bool {
+        let raw = vk::Handle::as_raw(buf);
+        raw != 0 && (0..MAX_INST).any(|i| i != self.inst as usize && RING_OWNER[i].load(std::sync::atomic::Ordering::Acquire) == raw)
+    }
+
+    fn foreign_copy_intact(&self, c: &Completion, buf: vk::Buffer) -> bool {
+        use std::sync::atomic::Ordering::Acquire;
+        let i = c.inst as usize;
+        if self.inst != 0 || c.inst == self.inst || i >= MAX_INST || cs_inst() || crate::tune::get(crate::tune::CS_CTX) != 0 || crate::tune::get(crate::tune::FWD_FOREIGN) == 0 {
+            return false;
+        }
+        let raw = vk::Handle::as_raw(buf);
+        if raw == 0 || RING_OWNER[i].load(Acquire) != raw {
+            return false;
+        }
+        let Some(cb) = c.dev_batches.iter().find(|d| d.0 == buf).map(|d| d.1) else { return false };
+        let (segs, now) = (DRING_SEGS_OF[i].load(Acquire), RING_BATCH[i].load(Acquire));
+        segs > 0 && now < cb + segs
+    }
+
     fn dev_copy_intact(&self, c: &Completion, buf: vk::Buffer, off: u64, len: u64) -> Option<u64> {
         let cx = &self.cx;
         if buf != cx.dring.buffer {
@@ -20261,6 +20510,10 @@ impl Hooks for VkHooks {
         }));
         if own {
             bpart(18, tp);
+            // (SOTC_PERF census: who prepares draws itself, `OWN_PREPS`.)
+            if perf_on() {
+                OWN_PREPS[recording_worker() as usize][super::cp::indirect_draw() as usize].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
         }
         let mut g = TimedRenderer::lock(cp.queue);
         let Some(r) = g.as_mut() else { return self.fallback.draw(cp, kind, count, index_addr) };
