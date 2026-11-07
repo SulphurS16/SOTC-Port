@@ -1249,15 +1249,19 @@ unsafe extern "system" fn veh(info: *mut EXCEPTION_POINTERS) -> i32 {
         }
         if code == 0xC0000005 && rec.NumberParameters >= 2 {
             let rip = (*(*info).ContextRecord).Rip;
+            let tl = crate::gpu::timeline::mark();
             // (Armed cold blocks first: no system call. Lazy write-back
             // ranges are never armed - cpuwatch.rs, `lazywb::after_write`.)
             if rec.ExceptionInformation[0] == 1 && crate::gpu::cpuwatch::fault_armed(rec.ExceptionInformation[1] as u64) {
+                crate::gpu::timeline::end_long("fault", tl, 20, || "write to a cold block".into());
                 return -1;
             }
             if crate::gpu::lazywb::fault(rec.ExceptionInformation[1] as u64, rec.ExceptionInformation[0] == 8, || format!("{} {} [{}]", if rec.ExceptionInformation[0] == 1 { "a write" } else { "a read" }, describe(rip), crate::log::thread_name())) {
+                crate::gpu::timeline::end_long("fault", tl, 20, || "lazy write-back".into());
                 return -1;
             }
             if rec.ExceptionInformation[0] == 1 && crate::gpu::cpuwatch::fault(rec.ExceptionInformation[1] as u64) {
+                crate::gpu::timeline::end_long("fault", tl, 20, || "write watch".into());
                 return -1;
             }
             if crate::gpu::wbprobe::fault(rec.ExceptionInformation[1] as u64, rec.ExceptionInformation[0] == 1, rip, || format!("{} [{}]", describe(rip), crate::log::thread_name())) {

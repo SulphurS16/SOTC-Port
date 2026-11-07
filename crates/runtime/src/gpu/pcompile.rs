@@ -25,6 +25,11 @@ impl PipeSlot {
         Arc::new(PipeSlot { state: Mutex::new(None), cv: Condvar::new() })
     }
 
+    /// A slot for a pipeline made already.
+    pub fn done(p: vk::Pipeline) -> Arc<PipeSlot> {
+        Arc::new(PipeSlot { state: Mutex::new(Some(Ok(p))), cv: Condvar::new() })
+    }
+
     fn finish(&self, r: Result<vk::Pipeline, String>) {
         *self.state.lock() = Some(r);
         self.cv.notify_all();

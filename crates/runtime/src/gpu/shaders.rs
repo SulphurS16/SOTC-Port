@@ -1442,6 +1442,12 @@ fn salt_applies(addr: u64, insts: usize) -> bool {
 }
 
 /// SOTC_SPIRV_SALT=<n> or `tune salt <n>` (debug): see `Spec::salt`.
+/// Whether this session's shaders are salted from its start (`Spec::salt`):
+/// nothing recorded fits them.
+pub fn salted_at_start() -> bool {
+    crate::tune::get(crate::tune::SALT) != 0
+}
+
 fn spirv_salt() -> u32 {
     let s = crate::tune::get(crate::tune::SALT) as u32;
     if s != 0 {
@@ -1805,9 +1811,28 @@ pub fn prepare_tess(sr: &StageRegs, mut tess: TessSpec) -> Result<Prepared, Stri
     let base_key = hash_spec(&spec);
     spec.debug_capture = if sr.stage == Stage::Vertex && debug_vs_pos(addr) { debug_vs_capture() } else { debug_capture(addr, base_key) };
     let key_hash = if spec.debug_capture.is_empty() && spec.loop_mark == 0 { base_key } else { hash_spec(&spec) };
+    // (Its inputs, for the pipeline manifest.)
+    let note_inputs = |spec: &Spec| {
+        if super::manifest::on() && !super::manifest::stage_known(code_hash, key_hash) {
+            if let Some(main_words) = program_words(addr) {
+                let fetch_words = match &fetch {
+                    Some((_, _, fa)) => program_words(*fa),
+                    None => Some(Vec::new()),
+                };
+                if let Some(fw) = fetch_words {
+                    super::manifest::note_stage(code_hash, key_hash, addr, user_sgprs, main_words, fw, spec);
+                }
+            }
+        }
+    };
     let translated = {
         match cached_or_claim(code_hash, key_hash) {
-            Ok(t) => t,
+            // (From the manifest's replay or the translation cache: not
+            // noted when it was made, in an earlier session perhaps.)
+            Ok(t) => {
+                note_inputs(&spec);
+                t
+            }
             // (Translated without the cache's lock: `cached_or_claim`.)
             Err(claim) => {
                 dump_timed(stage_name, addr, &user);
@@ -1818,18 +1843,7 @@ pub fn prepare_tess(sr: &StageRegs, mut tess: TessSpec) -> Result<Prepared, Stri
                     let kind = if analyzed.utility.is_some() { PREP_UTILITY } else if sr.stage == Stage::Compute { PREP_COMPUTE } else { PREP_GRAPHICS };
                     PREP_STATS[kind].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 }
-                // (Its inputs, for the pipeline manifest.)
-                if super::manifest::on() {
-                    if let Some(main_words) = program_words(addr) {
-                        let fetch_words = match &fetch {
-                            Some((_, _, fa)) => program_words(*fa),
-                            None => Some(Vec::new()),
-                        };
-                        if let Some(fw) = fetch_words {
-                            super::manifest::note_stage(code_hash, key_hash, addr, user_sgprs, main_words, fw, &spec);
-                        }
-                    }
-                }
+                note_inputs(&spec);
                 if !spec.debug_capture.is_empty() {
                     crate::info!("{:?} shader {addr:#x} (key {base_key:016x}): translated with debug captures {:x?}", sr.stage, spec.debug_capture);
                 }

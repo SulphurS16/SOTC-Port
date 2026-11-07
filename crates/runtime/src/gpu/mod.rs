@@ -1193,7 +1193,7 @@ fn gfx_thread() {
             }
             // New pipelines reach the on-disk cache within half a minute.
             render::save_pipeline_cache(std::time::Duration::from_secs(30));
-            manifest::flush();
+            manifest::flush_soon();
             if let Some(r) = render::RENDERER.lock().as_mut() {
                 // Submit (no wait): presentation is ordered after it on the queue.
                 r.submit_batch(Vec::new());
@@ -2065,7 +2065,7 @@ fn perf_log(prev: &mut Option<PerfSnap>) {
         let pns = render::PIPELINE_NS.swap(0, Ordering::Relaxed);
         let slowest = render::PIPELINE_SLOWEST.lock().take();
         let cw: [u64; 2] = std::array::from_fn(|i| rec::COMPILE_WAITS[i].swap(0, Ordering::Relaxed));
-        let vram = format!("{vram} | pipelines {made} in {} ms, recorder waits for compiles {} ({} ms; compiled them itself {}, burst workers compiled {})", pns / 1_000_000, cw[0], cw[1] / 1_000_000, pcompile::HELPED.swap(0, Ordering::Relaxed), pcompile::BURST_DONE.swap(0, Ordering::Relaxed));
+        let vram = format!("{vram} | pipelines {made} in {} ms, found ready {}, recorder waits for compiles {} ({} ms; compiled them itself {}, burst workers compiled {})", pns / 1_000_000, manifest::READY_TAKEN.swap(0, Ordering::Relaxed), cw[0], cw[1] / 1_000_000, pcompile::HELPED.swap(0, Ordering::Relaxed), pcompile::BURST_DONE.swap(0, Ordering::Relaxed));
         if let Some((ns, what)) = slowest.filter(|s| s.0 >= 500_000_000) {
             crate::info!("slow pipeline creation: {} ms ({what})", ns / 1_000_000);
         }

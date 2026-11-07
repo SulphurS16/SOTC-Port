@@ -804,6 +804,8 @@ struct EfState {
     bits: u64,
     waiters: Vec<EfWaiter>,
     next_id: u64,
+    /// The thread that set bits last, while a timeline records.
+    setter: String,
 }
 
 struct EfWaiter {
@@ -1065,7 +1067,7 @@ sysv! {
     // Event flags
     fn sceKernelCreateEventFlag(out: *mut u64, name: *const u8, attr: u32, init: u64, opt: u64) -> i32 {
         if out.is_null() { return sce(EINVAL); }
-        let st = Mutex::new(EfState { bits: init, waiters: Vec::new(), next_id: 0 });
+        let st = Mutex::new(EfState { bits: init, waiters: Vec::new(), next_id: 0, setter: String::new() });
         let e: &'static GEventFlag = Box::leak(Box::new(GEventFlag { magic: EF_MAGIC, name: cstr(name).to_string(), attr, st, cv: Condvar::new() }));
         FLAGS.lock().push(e);
         *out = e as *const _ as u64;
@@ -1081,6 +1083,9 @@ sysv! {
         let Some(e) = ef_from(h) else { return sce(ESRCH) };
         let mut s = e.st.lock();
         s.bits |= bits;
+        if crate::gpu::timeline::on() {
+            s.setter = crate::log::thread_name();
+        }
         e.release(&mut s);
         0
     }
@@ -1134,6 +1139,7 @@ sysv! {
                 None => crate::thread::gated(&mut s, |s| e.cv.wait(s)),
             }
         };
+        crate::gpu::timeline::detail(|| format!("{} (set by {})", e.name, s.setter));
         if !result.is_null() { *result = bits; }
         if !timeout.is_null() {
             *timeout = if err == ETIMEDOUT { 0 } else { (*timeout).saturating_sub(start.elapsed().as_micros() as u32) };

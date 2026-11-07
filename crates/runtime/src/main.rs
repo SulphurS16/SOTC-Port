@@ -893,9 +893,16 @@ fn poll_control(path: &Path, offset: &mut u64) {
             "timeline" => {
                 // timeline <flips>: the command processors', recorder's and
                 // GPU's spans over the next flips (gpu/timeline.rs;
-                // tools/timeline.py, tools/critpath.py).
-                let n = parts.next().and_then(|v| v.parse::<u32>().ok()).unwrap_or(4).clamp(2, 600);
-                gpu::timeline::start(n)
+                // tools/timeline.py, tools/critpath.py). timeline hitch <ms>:
+                // from now on, each frame of that many ms or more with the
+                // frames around it (tools/hitchmap.py; 0 stops).
+                let first = parts.next();
+                if first == Some("hitch") {
+                    gpu::timeline::start_hitch(parts.next().and_then(|v| v.parse::<u32>().ok()).unwrap_or(100))
+                } else {
+                    let n = first.and_then(|v| v.parse::<u32>().ok()).unwrap_or(4).clamp(2, 600);
+                    gpu::timeline::start(n)
+                }
             }
             "display" => {
                 // display windowed|borderless|fullscreen|toggle: as Alt+Enter / settings.

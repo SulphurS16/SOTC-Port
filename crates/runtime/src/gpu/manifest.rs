@@ -7,16 +7,19 @@
 //! `pipeline-manifest.bin` beside the pipeline cache. At the start of a
 //! session the recorded pipelines are translated and compiled again on the
 //! compile workers, behind the session's own compiles
-//! (`pcompile::spawn_low`), into the pipeline cache, then dropped: when the
-//! game first needs one, the driver takes it from the cache in milliseconds.
-//! After an update that changes the translator - which makes every pipeline
-//! new - the places the player has been then do not stall on first sight
-//! again. (Nothing is gained on a first run; with the pipelines still in the
-//! cache the replay's compiles come from it too.) The replayed translations
-//! stay in the translation cache, so the prepare thread does not make them
-//! again. The replay runs once per build of sotc (and translation settings)
-//! - another build may translate differently - or when the pipeline cache
-//! starts empty; a replay cut short by the session's end runs again.
+//! (`pcompile::spawn_low`), and kept (`tune pipe_ready`): when the game first
+//! needs one, every renderer finds it made (`ready_gfx`, `ready_cs`). From
+//! the pipeline cache a pipeline takes milliseconds, but the recorder waits
+//! for it and the GPU runs dry behind it: hundreds came at first use in each
+//! area, the most frequent cause of frames over 70 ms in play (run
+//! 20261106-215036). After an update that changes the translator - which
+//! makes every pipeline new - the places the player has been then do not
+//! stall on first sight again. (Nothing is gained on a first run.) The
+//! replayed translations stay in the translation cache, so the prepare
+//! thread does not make them again. With `pipe_ready` 0 the replay runs once
+//! per build of sotc (and translation settings) - another build may
+//! translate differently - or when the pipeline cache starts empty, a replay
+//! cut short by the session's end again, and drops the pipelines.
 
 use super::render::FastMap;
 use gcn::translate::Spec;
@@ -25,6 +28,7 @@ use parking_lot::Mutex;
 use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use super::render::ReadyPipe;
 
 const MAGIC: &[u8; 8] = b"SOTCPMN1";
 /// Record kinds: a translation's inputs, a graphics pipeline (its stages'
@@ -93,6 +97,41 @@ static REPLAY_NS: AtomicU64 = AtomicU64::new(0);
 static REPLAY_T0: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
 /// Where a finished replay notes the build it was for, and that build.
 static REPLAYED: std::sync::OnceLock<(std::path::PathBuf, String)> = std::sync::OnceLock::new();
+
+/// The pipelines kept (`tune pipe_ready`), by `pipe_payload` of the stages'
+/// translations as this session made them, and the push mode's byte behind
+/// compute records' (`ready_key`).
+static READY: parking_lot::RwLock<Option<FastMap<Vec<u8>, ReadyPipe>>> = parking_lot::RwLock::new(None);
+static READY_ANY: AtomicBool = AtomicBool::new(false);
+/// This session keeps what it replays.
+static KEEP: AtomicBool = AtomicBool::new(false);
+/// Pipelines renderers found made (SOTC_PERF).
+pub static READY_TAKEN: AtomicU64 = AtomicU64::new(0);
+
+/// Whether any pipeline has been kept (asked at each new pipeline).
+pub fn ready_any() -> bool {
+    READY_ANY.load(Ordering::Relaxed)
+}
+
+fn ready_take(key: &[u8]) -> Option<ReadyPipe> {
+    let r = READY.read().as_ref()?.get(key).copied();
+    if r.is_some() {
+        READY_TAKEN.fetch_add(1, Ordering::Relaxed);
+    }
+    r
+}
+
+/// The graphics pipeline of these stages' translations (vertex, pixel) and
+/// render state (as `note_gfx`), if made.
+pub fn ready_gfx(key: &[u8], vs: (u64, u64), ps: Option<(u64, u64)>) -> Option<ReadyPipe> {
+    let stages: smallvec::SmallVec<[(u64, u64); 2]> = std::iter::once(vs).chain(ps).collect();
+    ready_take(&pipe_payload(&stages, key))
+}
+
+/// The compute pipeline of this translation, with push descriptors or not.
+pub fn ready_cs(cs: (u64, u64), push: bool) -> Option<ReadyPipe> {
+    ready_take(&pipe_payload(&[cs], &[push as u8]))
+}
 
 /// This build of sotc and the settings its translations depend on: the
 /// executable's size and time, the page marks, `SOTC_SPIRV_NONCE`.
@@ -187,31 +226,69 @@ pub fn init(path: std::path::PathBuf) {
         crate::info!("pipeline manifest {}: another layout, started anew", path.display());
     }
     let (stages, pipes) = parsed.unwrap_or_default();
+    drop(data);
     // (Not again for the build that replayed last, unless the pipeline
     // cache lost its pipelines.)
     let side = path.with_extension("built");
     let id = build_identity();
     let empty = super::render::pipeline_cache_started_empty();
-    let replay = id.is_empty() || std::fs::read_to_string(&side).map_or(true, |last| last != id) || empty;
+    let keep = crate::tune::get(crate::tune::PIPE_READY) != 0 && !super::shaders::salted_at_start() && !super::shaders::compile_probe();
+    KEEP.store(keep, Ordering::Relaxed);
+    let replay = keep || id.is_empty() || std::fs::read_to_string(&side).map_or(true, |last| last != id) || empty;
     if !id.is_empty() {
         let _ = REPLAYED.set((side, id));
     }
-    let mut state = State { path, stages_known: stages.keys().copied().collect(), pipes_known: HashSet::new(), stages: FastMap::default(), pending: Vec::new(), fresh };
-    // Translations shared by pipelines are decoded once.
-    let mut decoded: FastMap<(u64, u64), Option<Arc<StageRec>>> = FastMap::default();
+    // Each translation under the key this build gives its inputs: a change
+    // to `Spec` changes every key, and the session's translations and
+    // pipelines then matched nothing recorded. (Pipelines stopped being
+    // recorded with it: the replay had made their translations, so no stage
+    // was noted for them. Of 11,797 translations 11,613 had an old key, and
+    // of the pipelines a survey needed 72% were not recorded; run
+    // 20261106-224820.)
+    let marks = crate::tune::get(crate::tune::PAGE_MARKS).clamp(0, 3) as u8;
+    let mut recs: FastMap<(u64, u64), Arc<StageRec>> = FastMap::default();
+    let mut by_file: FastMap<(u64, u64), (u64, u64)> = FastMap::default();
+    let mut rekeyed = 0;
+    for (k, b) in &stages {
+        let Some(mut r) = StageRec::decode(b) else { continue };
+        r.spec.page_marks = marks;
+        let key = super::shaders::spec_key(&r.spec);
+        if key != r.key_hash {
+            r.key_hash = key;
+            rekeyed += 1;
+        }
+        by_file.insert(*k, (r.code_hash, key));
+        recs.entry((r.code_hash, key)).or_insert_with(|| Arc::new(r));
+    }
+    drop(stages);
+    let mut state = State { path, stages_known: recs.keys().copied().collect(), pipes_known: HashSet::new(), stages: FastMap::default(), pending: Vec::new(), fresh };
     let mut jobs = Vec::new();
+    let mut kept: Vec<(u8, Vec<u8>)> = Vec::new();
     for (kind, p) in pipes {
-        // (Known even when it cannot be replayed: not recorded twice.)
-        if !state.pipes_known.insert(p.clone()) {
-            continue;
-        }
-        if !replay {
-            continue;
-        }
         let Some((keys, key)) = pipe_stages(&p) else { continue };
-        let recs: Option<Vec<Arc<StageRec>>> = keys.iter().map(|k| decoded.entry(*k).or_insert_with(|| stages.get(k).and_then(|b| StageRec::decode(b)).map(Arc::new)).clone()).collect();
-        if let Some(recs) = recs.filter(|r| !r.is_empty()) {
-            jobs.push((kind, recs, key.to_vec()));
+        let Some(keys) = keys.iter().map(|k| by_file.get(k).copied()).collect::<Option<Vec<_>>>() else { continue };
+        // (Known even when it cannot be replayed: not recorded twice.)
+        let payload = pipe_payload(&keys, key);
+        if !state.pipes_known.insert(payload.clone()) {
+            continue;
+        }
+        if replay {
+            let stage_recs: Vec<Arc<StageRec>> = keys.iter().map(|k| recs[k].clone()).collect();
+            if !stage_recs.is_empty() {
+                jobs.push((kind, stage_recs, key.to_vec()));
+            }
+        }
+        kept.push((kind, payload));
+    }
+    // (Written anew at the first flush.)
+    if rekeyed > 0 {
+        crate::info!("pipeline manifest: {rekeyed} of {} translations under this build's keys, {} pipelines", recs.len(), kept.len());
+        state.fresh = true;
+        for r in recs.values() {
+            record(&mut state.pending, STAGE, &r.encode());
+        }
+        for (kind, p) in &kept {
+            record(&mut state.pending, *kind, p);
         }
     }
     let queued = jobs.len();
@@ -221,7 +298,7 @@ pub fn init(path: std::path::PathBuf) {
         super::pcompile::spawn_low(Box::new(move || replay_one(kind, &recs, &key)));
     }
     if queued > 0 {
-        crate::info!("pipeline manifest: {queued} pipelines of earlier sessions ({} translations) queued to compile again behind this session's{}", decoded.len(), if empty { " (the pipeline cache started empty)" } else { "" });
+        crate::info!("pipeline manifest: {queued} pipelines of earlier sessions ({} translations) queued to make again behind this session's{}", recs.len(), if empty { " (the pipeline cache started empty)" } else { "" });
     } else {
         if !replay {
             crate::info!("pipeline manifest: {} pipelines of earlier sessions, compiled before by this build", state.pipes_known.len());
@@ -251,15 +328,27 @@ fn translated(rec: &StageRec) -> Result<super::shaders::Translated, String> {
     Ok(super::shaders::insert_translation(rec.code_hash, key_hash, out, spec.page_marks))
 }
 
-/// One recorded pipeline: translated and compiled into the pipeline cache.
+/// One recorded pipeline: translated, made through the pipeline cache, and
+/// kept (`KEEP`) by what this session's translations are.
 fn replay_one(kind: u8, recs: &[Arc<StageRec>], key: &[u8]) {
     let t0 = std::time::Instant::now();
     let r = (|| -> Result<bool, String> {
         let outs: Vec<super::shaders::Translated> = recs.iter().map(|r| translated(r)).collect::<Result<_, _>>()?;
-        match kind {
+        let made = match kind {
             GFX => super::render::replay_gfx(key, &outs[0], recs[0].spec.tess.role, outs.get(1)),
             _ => super::render::replay_cs(&outs[0], recs[0].spec.tess.role),
+        }?;
+        let Some(p) = made else { return Ok(false) };
+        if !KEEP.load(Ordering::Relaxed) {
+            p.drop_pipeline();
+            return Ok(true);
         }
+        let stages: smallvec::SmallVec<[(u64, u64); 2]> = recs.iter().zip(&outs).map(|(r, o)| (r.code_hash, o.key_hash)).collect();
+        let push = crate::tune::get(crate::tune::PUSH_DESC) != 0;
+        let k = if kind == GFX { pipe_payload(&stages, key) } else { pipe_payload(&stages, &[push as u8]) };
+        READY.write().get_or_insert_with(FastMap::default).insert(k, p);
+        READY_ANY.store(true, Ordering::Relaxed);
+        Ok(true)
     })();
     REPLAY_NS.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
     match r {
@@ -287,8 +376,14 @@ fn replay_one(kind: u8, recs: &[Arc<StageRec>], key: &[u8]) {
     }
 }
 
-/// A translation made this session (`shaders::prepare`): kept until a
-/// pipeline uses it. Translations with debug captures are not recorded.
+/// Whether translation (`code_hash`, `key_hash`) is recorded or noted.
+pub fn stage_known(code_hash: u64, key_hash: u64) -> bool {
+    let k = (code_hash, key_hash);
+    STATE.lock().as_ref().is_none_or(|s| s.stages_known.contains(&k) || s.stages.contains_key(&k))
+}
+
+/// A translation made or found this session (`shaders::prepare`): kept until
+/// a pipeline uses it. Translations with debug captures are not recorded.
 #[allow(clippy::too_many_arguments)]
 pub fn note_stage(code_hash: u64, key_hash: u64, addr: u64, user_sgprs: u16, main: Vec<u32>, fetch: Vec<u32>, spec: &Spec) {
     if !on() || !spec.debug_capture.is_empty() || spec.debug_pos_store || spec.loop_mark != 0 || main.len() > MAX_CODE || fetch.len() > MAX_CODE {
@@ -344,9 +439,27 @@ pub fn note_cs(cs: (u64, u64)) {
     note_pipeline(CS, &[cs], &[]);
 }
 
-/// Appends the records made since the last call to the file (with the
-/// pipeline cache's saves).
+/// Records to write, on a thread of its own: called at each flip, and a
+/// write there held up the graphics thread.
+pub fn flush_soon() {
+    static WRITING: AtomicBool = AtomicBool::new(false);
+    if STATE.lock().as_ref().is_none_or(|s| s.pending.is_empty()) || WRITING.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let spawned = std::thread::Builder::new().name("pipeline-manifest".into()).spawn(|| {
+        flush();
+        WRITING.store(false, Ordering::Release);
+    });
+    if spawned.is_err() {
+        WRITING.store(false, Ordering::Release);
+    }
+}
+
+/// Appends the records made since the last call to the file (at exit, and
+/// from `flush_soon`).
 pub fn flush() {
+    static WRITE: Mutex<()> = Mutex::new(());
+    let _w = WRITE.lock();
     let (path, data, fresh) = {
         let mut g = STATE.lock();
         let Some(s) = g.as_mut() else { return };

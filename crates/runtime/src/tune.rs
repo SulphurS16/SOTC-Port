@@ -1998,7 +1998,16 @@ pub const SLOT_SPIN_US: usize = 314;
 /// (`SOTC_BATCH_IDLE_STARVED`, 256; 0: never; `vk::present::note_flip`).
 pub const BATCH_IDLE_STARVED: usize = 315;
 
-const TABLE: [(&str, &str, i64); 316] = [
+/// One pipeline per key for all renderers (`SOTC_PIPE_SHARE`, 1; with
+/// `pipe_ahead`): 0 each renderer makes its own (`render::ahead_take`).
+pub const PIPE_SHARE: usize = 316;
+
+/// The pipeline manifest's pipelines made in every session and kept
+/// (`SOTC_PIPE_READY`, 1; `gpu::manifest`): 0 once per build, into the
+/// pipeline cache, and dropped. Read at start.
+pub const PIPE_READY: usize = 317;
+
+const TABLE: [(&str, &str, i64); 318] = [
     ("inbatch", "SOTC_INBATCH_WAITS", 1),
     ("batch_max", "SOTC_BATCH_MAX", 128),
     ("batch_idle", "SOTC_BATCH_IDLE", 16),
@@ -2315,6 +2324,8 @@ const TABLE: [(&str, &str, i64); 316] = [
     ("present_off", "SOTC_PRESENT_OFF", 0),
     ("slot_spin_us", "SOTC_SLOT_SPIN_US", 200),
     ("batch_idle_starved", "SOTC_BATCH_IDLE_STARVED", 256),
+    ("pipe_share", "SOTC_PIPE_SHARE", 1),
+    ("pipe_ready", "SOTC_PIPE_READY", 1),
 ];
 const UNSET: i64 = i64::MIN;
 static VALUES: [AtomicI64; TABLE.len()] = [const { AtomicI64::new(UNSET) }; TABLE.len()];

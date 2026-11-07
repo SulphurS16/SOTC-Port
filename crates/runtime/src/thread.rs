@@ -94,8 +94,30 @@ pub fn hle_enter(name: &'static &'static str) -> (u64, u64) {
 #[inline]
 pub fn hle_exit(prev: (u64, u64)) {
     if let Some(t) = current() {
+        if crate::gpu::timeline::on() {
+            hle_span(t);
+        }
         t.hle_call.store(prev.0, Ordering::Relaxed);
         t.hle_since.store(prev.1, Ordering::Relaxed);
+    }
+}
+
+/// While a timeline records: the HLE call ending now on `t`, when long.
+#[cold]
+fn hle_span(t: &GuestThread) {
+    let call = t.hle_call.load(Ordering::Relaxed);
+    if call == 0 {
+        return;
+    }
+    let ticks = unsafe { core::arch::x86_64::_rdtsc() }.wrapping_sub(t.hle_since.load(Ordering::Relaxed));
+    let hz = crate::hle::kernel::time::tsc_hz_or(1_000_000_000);
+    if ticks >= hz / 5000 {
+        // (A fiber's switch away ends when it is switched back to: a pause of
+        // that fiber, not of the thread.)
+        let name = unsafe { *(call as *const &'static str) };
+        if !name.starts_with("sceFiber") {
+            crate::gpu::timeline::guest_call(name, ticks as f64 / hz as f64);
+        }
     }
 }
 

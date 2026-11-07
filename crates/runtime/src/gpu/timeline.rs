@@ -24,6 +24,7 @@ static STATE: Mutex<Option<State>> = Mutex::new(None);
 /// Spans kept at most (a Shrine frame makes a few thousand).
 const MAX_SPANS: usize = 1 << 20;
 
+#[derive(Clone)]
 struct Span {
     track: String,
     name: String,
@@ -39,7 +40,19 @@ struct State {
     started: i64,
     /// The track whose batch (or CP write) last wrote each label.
     writers: std::collections::HashMap<u64, &'static str>,
+    /// `timeline hitch <ms>`: frames of that length or more, 0 off.
+    hitch_ms: u32,
+    /// The last flips: `spans` then, and their time.
+    flips: std::collections::VecDeque<(usize, i64)>,
+    /// The flip to write the frames kept at (the slow frame's GPU spans come
+    /// in after it), and files written.
+    dump_at: Option<u64>,
+    dumps: u32,
 }
+
+/// `timeline hitch`: frames kept around a slow one, and files at most.
+const HITCH_FRAMES: usize = 5;
+const HITCH_DUMPS: u32 = 60;
 
 pub fn on() -> bool {
     ON.load(Ordering::Relaxed)
@@ -97,6 +110,51 @@ pub fn end(track: &str, t0: Option<i64>, name: impl FnOnce() -> String) {
     if let Some(s) = STATE.lock().as_mut() {
         if s.spans.len() < MAX_SPANS {
             s.spans.push(Span { track: track.to_string(), name, t0, t1 });
+        }
+    }
+}
+
+/// `end` for spans worth a look: those of at least `us` microseconds, on a
+/// track of this thread (`<what> <thread>`).
+pub fn end_long(what: &str, t0: Option<i64>, us: i64, name: impl FnOnce() -> String) {
+    let Some(t0) = t0 else { return };
+    let t1 = now();
+    if (t1 - t0) * 1_000_000 < us * freq() {
+        return;
+    }
+    let track = format!("{what} {}", crate::log::thread_name());
+    let name = name();
+    if let Some(s) = STATE.lock().as_mut() {
+        if s.spans.len() < MAX_SPANS {
+            s.spans.push(Span { track, name, t0, t1 });
+        }
+    }
+}
+
+thread_local! {
+    /// What this thread's HLE call waits for (`detail`).
+    static DETAIL: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+}
+
+/// While recording: what the HLE call running on this thread waited for, for
+/// its span (`guest_call`).
+pub fn detail(f: impl FnOnce() -> String) {
+    if on() {
+        DETAIL.with(|d| *d.borrow_mut() = f());
+    }
+}
+
+/// An HLE call of `secs` ending now on this guest thread (those over 200 us,
+/// `thread::hle_span`), on the thread's track: its waits, by what they wait in.
+pub fn guest_call(call: &str, secs: f64) {
+    let t1 = now();
+    let t0 = t1 - (secs * freq() as f64) as i64;
+    let d = DETAIL.with(|d| std::mem::take(&mut *d.borrow_mut()));
+    let name = if d.is_empty() { call.to_string() } else { format!("{call} {d}") };
+    let track = format!("guest {}", crate::log::thread_name());
+    if let Some(s) = STATE.lock().as_mut() {
+        if s.spans.len() < MAX_SPANS {
+            s.spans.push(Span { track, name, t0, t1 });
         }
     }
 }
@@ -161,10 +219,71 @@ pub fn start(flips: u32) -> Result<(), String> {
     if cal.is_none() {
         crate::warn!("timeline: no calibrated timestamps (VK_EXT_calibrated_timestamps): GPU spans are left out");
     }
-    *STATE.lock() = Some(State { spans: Vec::with_capacity(1 << 16), cal, started: now(), writers: Default::default() });
+    *STATE.lock() = Some(State { spans: Vec::with_capacity(1 << 16), cal, started: now(), writers: Default::default(), hitch_ms: 0, flips: Default::default(), dump_at: None, dumps: 0 });
     FLIPS_LEFT.store(flips.max(1), Ordering::SeqCst);
     ON.store(true, Ordering::SeqCst);
     Ok(())
+}
+
+/// Records from now on, keeping the last frames: each frame of `ms` or more
+/// goes to a file with the frames around it, up to `HITCH_DUMPS` (`timeline
+/// hitch <ms>`; 0 stops). `tools/hitchmap.py` reads them.
+pub fn start_hitch(ms: u32) -> Result<(), String> {
+    if ms == 0 {
+        ON.store(false, Ordering::SeqCst);
+        *STATE.lock() = None;
+        return Ok(());
+    }
+    start(u32::MAX)?;
+    if let Some(s) = STATE.lock().as_mut() {
+        s.hitch_ms = ms;
+    }
+    static CLOCK: std::sync::Once = std::sync::Once::new();
+    CLOCK.call_once(|| {
+        std::thread::spawn(clock_watch);
+    });
+    Ok(())
+}
+
+/// While the timeline records: the cores' clock every millisecond or so, by a
+/// dependent multiply-rotate chain (4 cycles a step, `clock_probe_mhz`) timed
+/// by this thread's cycle counter, and a span on track `clock` where it falls
+/// under 70% of its usual: the laptop's short dips show in the slow frames
+/// they cause, all recording threads slowing at once.
+fn clock_watch() {
+    use windows_sys::Win32::System::Threading::GetCurrentThread;
+    use windows_sys::Win32::System::WindowsProgramming::QueryThreadCycleTime;
+    const STEPS: u32 = 5_000;
+    let hz = crate::hle::kernel::time::tsc_hz_or(0) as f64;
+    let a = std::hint::black_box(0x5851_F42D_4C95_7F2Du64);
+    let mut usual = 0f64;
+    let mut low: Option<(i64, f64)> = None;
+    loop {
+        if !on() {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            low = None;
+            continue;
+        }
+        let (mut c0, mut c1) = (0u64, 0u64);
+        unsafe { QueryThreadCycleTime(GetCurrentThread(), &mut c0) };
+        let mut x = std::hint::black_box(1u64);
+        for _ in 0..STEPS {
+            x = x.wrapping_mul(a).rotate_left(17);
+        }
+        std::hint::black_box(x);
+        unsafe { QueryThreadCycleTime(GetCurrentThread(), &mut c1) };
+        let mhz = (STEPS * 4) as f64 * hz / c1.saturating_sub(c0).max(1) as f64 / 1e6;
+        usual = (usual * 0.9995).max(mhz);
+        if mhz < usual * 0.7 {
+            low = Some(low.map_or((now(), mhz), |(t, m)| (t, m.min(mhz))));
+        } else if let Some((t0, m)) = low.take() {
+            let t1 = now();
+            if let Some(s) = STATE.lock().as_mut() {
+                s.spans.push(Span { track: "clock".to_string(), name: format!("clock {m:.0} MHz"), t0, t1 });
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
 }
 
 /// A batch's execution on the GPU between its timestamps `begin` and `end`
@@ -193,11 +312,37 @@ pub fn flipped(n: u64) {
     }
     let t = now();
     let cal = super::vk::try_ctx().and_then(|c| c.calibrate());
+    let mut hitch = false;
     if let Some(s) = STATE.lock().as_mut() {
         s.spans.push(Span { track: "flips".to_string(), name: format!("flip {n}"), t0: t, t1: t });
         if cal.is_some() {
             s.cal = cal;
         }
+        if s.hitch_ms != 0 {
+            hitch = true;
+            let last = s.flips.back().map_or(t, |f| f.1);
+            s.flips.push_back((s.spans.len(), t));
+            if s.dump_at.is_none() && s.dumps < HITCH_DUMPS && (t - last) as f64 * 1e3 / freq() as f64 >= s.hitch_ms as f64 {
+                s.dump_at = Some(n + 2);
+            }
+            if s.dump_at.is_some_and(|d| n >= d) {
+                s.dump_at = None;
+                s.dumps += 1;
+                let out = State { spans: s.spans.clone(), cal: None, started: s.started, writers: Default::default(), hitch_ms: 0, flips: Default::default(), dump_at: None, dumps: 0 };
+                std::thread::spawn(move || write(out, n));
+            }
+            // (What the frames kept need; not while a slow frame waits to be written.)
+            if s.dump_at.is_none() {
+                while s.flips.len() > HITCH_FRAMES {
+                    let (k, _) = s.flips.pop_front().unwrap();
+                    s.spans.drain(..k);
+                    s.flips.iter_mut().for_each(|f| f.0 -= k);
+                }
+            }
+        }
+    }
+    if hitch {
+        return;
     }
     if FLIPS_LEFT.fetch_sub(1, Ordering::SeqCst) == 1 {
         ON.store(false, Ordering::SeqCst);

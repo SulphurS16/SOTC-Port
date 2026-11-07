@@ -244,20 +244,38 @@ fn gfx_waited(vs: &Prepared, ps: Option<&Prepared>) -> bool {
     !skip_compiling() || !vs.info.written_buffers.is_empty() || ps.is_some_and(|p| !p.info.written_buffers.is_empty())
 }
 
+/// A pipeline of earlier sessions made at this session's start (`manifest`):
+/// never destroyed, so every renderer can use it.
+#[derive(Clone, Copy)]
+pub struct ReadyPipe {
+    pipeline: vk::Pipeline,
+    layout: vk::PipelineLayout,
+    set_layout: vk::DescriptorSetLayout,
+    /// The set layout is pushed (`make_set_layout`).
+    push: bool,
+}
+
+impl ReadyPipe {
+    /// Destroys the pipeline (the layouts are shared, `shared_layouts`).
+    pub fn drop_pipeline(self) {
+        unsafe { ctx().device.destroy_pipeline(self.pipeline, None) };
+    }
+}
+
 /// The pipeline manifest's graphics pipeline (`manifest`): made from the
 /// stages' translations and the recorded render state on a compile worker,
-/// into the pipeline cache, and dropped. Tessellation (stages of the
-/// renderer's own) is not made: false.
-pub fn replay_gfx(key: &[u8], vs: &shaders::Translated, vs_tess: TessRole, ps: Option<&shaders::Translated>) -> Result<bool, String> {
+/// through the pipeline cache. Tessellation (stages of the renderer's own)
+/// is not made: None.
+pub fn replay_gfx(key: &[u8], vs: &shaders::Translated, vs_tess: TessRole, ps: Option<&shaders::Translated>) -> Result<Option<ReadyPipe>, String> {
     let key = GfxKey::decode(key).ok_or("unreadable render state")?;
     if key.tess.is_some() || vs_tess != TessRole::None {
-        return Ok(false);
+        return Ok(None);
     }
     let mut st: smallvec::SmallVec<[(Stage, TessRole, &[gcn::translate::Binding]); 2]> = smallvec::smallvec![(Stage::Vertex, TessRole::None, vs.out.bindings.as_slice())];
     if let Some(p) = ps {
         st.push((Stage::Fragment, TessRole::None, p.out.bindings.as_slice()));
     }
-    let (layout, set_layout) = replay_layouts(&st)?;
+    let (set_layout, layout, push) = shared_layouts(&st)?;
     let c = ctx();
     let mut mods: smallvec::SmallVec<[(vk::ShaderStageFlags, vk::ShaderModule); 2]> = smallvec::SmallVec::new();
     let mut r = ahead_module(&vs.spirv.unpack()).map(|m| mods.push((vk::ShaderStageFlags::VERTEX, m)));
@@ -270,57 +288,118 @@ pub fn replay_gfx(key: &[u8], vs: &shaders::Translated, vs_tess: TessRole, ps: O
     }
     let made = r.and_then(|()| Renderer::gfx_pipeline_from(&key, &mods, layout));
     unsafe {
-        if let Ok(p) = made {
-            c.device.destroy_pipeline(p, None);
-        }
         for &(_, m) in &mods {
             c.device.destroy_shader_module(m, None);
         }
-        c.device.destroy_pipeline_layout(layout, None);
-        c.device.destroy_descriptor_set_layout(set_layout, None);
     }
-    made.map(|_| {
+    made.map(|pipeline| {
         pipeline_cache_dirty();
-        true
+        Some(ReadyPipe { pipeline, layout, set_layout, push })
     })
 }
 
 /// The pipeline manifest's compute pipeline (as `replay_gfx`).
-pub fn replay_cs(cs: &shaders::Translated, tess: TessRole) -> Result<bool, String> {
+pub fn replay_cs(cs: &shaders::Translated, tess: TessRole) -> Result<Option<ReadyPipe>, String> {
     if tess != TessRole::None {
-        return Ok(false);
+        return Ok(None);
     }
-    let (layout, set_layout) = replay_layouts(&[(Stage::Compute, TessRole::None, cs.out.bindings.as_slice())])?;
+    let (set_layout, layout, push) = shared_layouts(&[(Stage::Compute, TessRole::None, cs.out.bindings.as_slice())])?;
     let c = ctx();
     let m = ahead_module(&cs.spirv.unpack());
     let made = m.as_ref().map_err(|e| e.clone()).and_then(|&m| compute_pipeline(m, layout, vk::PipelineCreateFlags::DISPATCH_BASE, cs.out.wave64));
     unsafe {
-        if let Ok(p) = made {
-            c.device.destroy_pipeline(p, None);
-        }
         if let Ok(m) = m {
             c.device.destroy_shader_module(m, None);
         }
-        c.device.destroy_pipeline_layout(layout, None);
-        c.device.destroy_descriptor_set_layout(set_layout, None);
     }
-    made.map(|_| {
+    made.map(|pipeline| {
         pipeline_cache_dirty();
-        true
+        Some(ReadyPipe { pipeline, layout, set_layout, push })
     })
 }
 
-/// The set and pipeline layouts the renderer makes for these stages.
-fn replay_layouts(stages: &[(Stage, TessRole, &[gcn::translate::Binding])]) -> Result<(vk::PipelineLayout, vk::DescriptorSetLayout), String> {
-    let (set_layout, _) = set_layout_of(stages)?;
-    let layouts = [set_layout];
-    match unsafe { ctx().device.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().set_layouts(&layouts), None) } {
-        Ok(l) => Ok((l, set_layout)),
-        Err(e) => {
-            unsafe { ctx().device.destroy_descriptor_set_layout(set_layout, None) };
-            Err(e.to_string())
+/// `key`'s pipeline when the manifest's replay has made it (`ReadyPipe`).
+fn ready_gfx(key: &GfxKey, vs: &Prepared, ps: Option<&Prepared>) -> Option<ReadyPipe> {
+    if key.tess.is_some() || !super::manifest::ready_any() {
+        return None;
+    }
+    // (The stages by their translations: the key's stage fields hold their
+    // addresses, which differ between sessions.)
+    let state = GfxKey { vs: 0, ps: key.ps.map(|_| 0), ..key.clone() };
+    super::manifest::ready_gfx(&state.encode(), (vs.code_hash, vs.translated.key_hash), ps.map(|p| (p.code_hash, p.translated.key_hash)))
+}
+
+/// A compute program's pipeline when the manifest's replay has made it.
+fn ready_cs(cs: &Prepared) -> Option<ReadyPipe> {
+    if !super::manifest::ready_any() {
+        return None;
+    }
+    super::manifest::ready_cs((cs.code_hash, cs.translated.key_hash), push_mode_key() != 0)
+}
+
+/// What `set_layout_of` builds a layout from: the stages, their bindings'
+/// numbers and descriptor types, the push mode.
+fn layout_key(stages: &[(Stage, TessRole, &[gcn::translate::Binding])]) -> Vec<u32> {
+    let mut key: Vec<u32> = Vec::with_capacity(48);
+    key.push(crate::tune::get(crate::tune::PUSH_DESC) as u32);
+    for &(stage, tess, bindings) in stages {
+        let stage = match stage {
+            Stage::Vertex => 0,
+            Stage::Fragment => 1,
+            Stage::Compute => 2,
+        };
+        let tess = match tess {
+            TessRole::None => 0,
+            TessRole::Ls => 1,
+            TessRole::Hs => 2,
+            TessRole::Ds => 3,
+        };
+        key.push(stage | tess << 4 | 0x8000_0000);
+        for b in bindings {
+            let ty = match b.kind {
+                BindingKind::Image(_) => 1,
+                BindingKind::StorageImage(_) => 2,
+                BindingKind::Sampler(_) => 3,
+                _ => 0,
+            };
+            key.push(b.binding << 2 | ty);
         }
     }
+    key
+}
+
+type LayoutPair = (vk::DescriptorSetLayout, vk::PipelineLayout, bool);
+static LAYOUTS: Mutex<Option<FastMap<Vec<u32>, LayoutPair>>> = Mutex::new(None);
+
+/// The set and pipeline layouts for `stages` and whether the set layout is
+/// pushed: one pair per binding structure for all renderers and threads
+/// (`tune layout_cache`), never destroyed, so pipelines can share them. Each
+/// new pipeline made its own pair -- hundreds in a load, ~5% of the graphics
+/// thread in the loads' longest submissions (run 20261031-045042).
+fn shared_layouts(stages: &[(Stage, TessRole, &[gcn::translate::Binding])]) -> Result<LayoutPair, String> {
+    let make = || -> Result<LayoutPair, String> {
+        let (set_layout, push) = set_layout_of(stages)?;
+        let layouts = [set_layout];
+        match unsafe { ctx().device.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().set_layouts(&layouts), None) } {
+            Ok(l) => Ok((set_layout, l, push)),
+            Err(e) => {
+                unsafe { ctx().device.destroy_descriptor_set_layout(set_layout, None) };
+                Err(e.to_string())
+            }
+        }
+    };
+    if crate::tune::get(crate::tune::LAYOUT_CACHE) == 0 {
+        return make();
+    }
+    let key = layout_key(stages);
+    let mut g = LAYOUTS.lock();
+    let m = g.get_or_insert_with(FastMap::default);
+    if let Some(&p) = m.get(&key) {
+        return Ok(p);
+    }
+    let p = make()?;
+    m.insert(key, p);
+    Ok(p)
 }
 
 /// A tessellated draw whose LS and HS stages have been dispatched (see
@@ -440,10 +519,17 @@ fn note_pipeline(t0: std::time::Instant, what: impl FnOnce() -> String) {
     }
 }
 
-/// Pipelines the prepare thread started compiling ahead of the graphics CP
-/// (`tune pipe_ahead`: `ahead_draw`, `ahead_dispatch`), by key. The CP
-/// adopts one when it first needs its key (`ahead_take`); keys it made a
-/// pipeline for itself are known (nothing to start for them).
+/// Pipelines by key for all renderers (`tune pipe_ahead`): those the prepare
+/// thread started compiling ahead of the graphics CP (`ahead_draw`,
+/// `ahead_dispatch`) and, `tune pipe_share`, those a renderer made itself
+/// (`ahead_publish`). A renderer adopts one when it first needs its key
+/// (`ahead_take`): the graphics queue's, the compute queues' and each
+/// recording worker's renderer keep their own maps, and without this each
+/// made its own copy of a pipeline and each copy stalled its first use
+/// (10,968 pipelines made in a survey, 6,147 by renderers for keys that
+/// mostly had one, 2,595 recorder waits; run 20261106-215036). Keys a
+/// renderer is making a pipeline for itself are known (nothing to start for
+/// them).
 enum Ahead {
     Known,
     /// Its modules and layouts being made by the prepare thread.
@@ -451,6 +537,7 @@ enum Ahead {
     Started(AheadPipe),
 }
 
+#[derive(Clone)]
 struct AheadPipe {
     layout: vk::PipelineLayout,
     set_layout: vk::DescriptorSetLayout,
@@ -520,14 +607,34 @@ fn ahead_start<K: Eq + std::hash::Hash>(map: fn(&mut AheadMaps) -> &mut FastMap<
     true
 }
 
-/// The CP needs `key`'s pipeline and has not made it: the one the prepare
-/// thread started, the CP's from now on; else None, and the key is known
-/// (the CP makes it).
+/// A renderer needs `key`'s pipeline and has none: the one started or made
+/// for it, the other renderers' too (`tune pipe_share`); else None, and the
+/// key is known (the renderer makes it).
 fn ahead_take<K: Eq + std::hash::Hash + Clone>(map: fn(&mut AheadMaps) -> &mut FastMap<K, Ahead>, key: &K) -> Option<AheadPipe> {
     let mut g = AHEAD.lock();
-    match map(g.get_or_insert_with(Default::default)).insert(key.clone(), Ahead::Known) {
+    let m = map(g.get_or_insert_with(Default::default));
+    if crate::tune::get(crate::tune::PIPE_SHARE) != 0 {
+        if let Some(Ahead::Started(p)) = m.get(key) {
+            return Some(p.clone());
+        }
+    }
+    match m.insert(key.clone(), Ahead::Known) {
         Some(Ahead::Started(p)) => Some(p),
         _ => None,
+    }
+}
+
+/// A renderer made `key`'s pipeline: the others take it from now on (the
+/// first of two made at the same time).
+fn ahead_publish<K: Eq + std::hash::Hash + Clone>(map: fn(&mut AheadMaps) -> &mut FastMap<K, Ahead>, key: &K, p: &Pipe, push: bool) {
+    if !ahead_on() || crate::tune::get(crate::tune::PIPE_SHARE) == 0 {
+        return;
+    }
+    let slot = p.slot.clone().unwrap_or_else(|| super::pcompile::PipeSlot::done(p.pipeline));
+    let mut g = AHEAD.lock();
+    let m = map(g.get_or_insert_with(Default::default));
+    if !matches!(m.get(key), Some(Ahead::Started(_))) {
+        m.insert(key.clone(), Ahead::Started(AheadPipe { layout: p.layout, set_layout: p.set_layout, push, slot, queued: std::time::Instant::now() }));
     }
 }
 
@@ -548,30 +655,18 @@ fn worker_module(key: u64, spirv: &shaders::Spirv) -> Result<vk::ShaderModule, S
     cell.get_or_init(|| ahead_module(&spirv.unpack())).clone()
 }
 
-/// The set and pipeline layouts for `stages` (`make_set_layout`), and
-/// whether the set layout is pushed.
-fn ahead_layouts(stages: &[&Prepared]) -> Result<(vk::PipelineLayout, vk::DescriptorSetLayout, bool), String> {
-    let (set_layout, push) = make_set_layout(stages)?;
-    let layouts = [set_layout];
-    match unsafe { ctx().device.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().set_layouts(&layouts), None) } {
-        Ok(layout) => Ok((layout, set_layout, push)),
-        Err(e) => {
-            unsafe { ctx().device.destroy_descriptor_set_layout(set_layout, None) };
-            Err(e.to_string())
-        }
-    }
+/// The set and pipeline layouts for `stages` (`shared_layouts`).
+fn prepared_layouts(stages: &[&Prepared]) -> Result<LayoutPair, String> {
+    let st: smallvec::SmallVec<[(Stage, TessRole, &[gcn::translate::Binding]); 2]> = stages.iter().map(|p| (p.stage, p.tess, p.translated.out.bindings.as_slice())).collect();
+    shared_layouts(&st)
 }
 
-/// Destroys what the prepare thread made for a pipeline it did not start.
-fn ahead_discard(modules: &[vk::ShaderModule], layouts: Option<(vk::PipelineLayout, vk::DescriptorSetLayout)>) {
+/// Destroys the modules the prepare thread made for a pipeline.
+fn ahead_discard(modules: &[vk::ShaderModule]) {
     let d = &ctx().device;
     unsafe {
         for &m in modules {
             d.destroy_shader_module(m, None);
-        }
-        if let Some((l, s)) = layouts {
-            d.destroy_pipeline_layout(l, None);
-            d.destroy_descriptor_set_layout(s, None);
         }
     }
 }
@@ -655,6 +750,10 @@ pub fn ahead_draw(regs: &Regs, vs: &Prepared, ps: Option<&Prepared>) {
     if !ahead_claim(gfx_map, &key) {
         return;
     }
+    if ready_gfx(&key, vs, ps).is_some() {
+        ahead_take(gfx_map, &key);
+        return;
+    }
     let gs = key.rect.then(|| gcn::translate::gs::rect_list_gs(key.gs_params));
     let mut stages = GfxStages::new();
     let mut made = Ok(());
@@ -668,13 +767,13 @@ pub fn ahead_draw(regs: &Regs, vs: &Prepared, ps: Option<&Prepared>) {
         }
     }
     let p_stages: smallvec::SmallVec<[&Prepared; 2]> = std::iter::once(vs).chain(ps).collect();
-    let made = made.and_then(|_| ahead_layouts(&p_stages));
+    let made = made.and_then(|_| prepared_layouts(&p_stages));
     let modules: smallvec::SmallVec<[vk::ShaderModule; 4]> = stages.iter().map(|s| s.1).collect();
-    let (layout, set_layout, push) = match made {
+    let (set_layout, layout, push) = match made {
         Ok(l) => l,
         Err(e) => {
             crate::debug!("pipeline ahead for vs {:#x}: {e}", vs.addr);
-            ahead_discard(&modules, None);
+            ahead_discard(&modules);
             ahead_take(gfx_map, &key);
             return;
         }
@@ -683,14 +782,14 @@ pub fn ahead_draw(regs: &Regs, vs: &Prepared, ps: Option<&Prepared>) {
     let (va, pa, words) = (vs.addr, ps.map_or(0, |p| p.addr), vs.translated.spirv.words() + ps.map_or(0, |p| p.translated.spirv.words()));
     let job: super::pcompile::Job = Box::new(move || {
         let r = timed_compile("graphics", va, pa, words, true, || Renderer::gfx_pipeline_from(&k, &stages, layout));
-        ahead_discard(&stages.iter().map(|s| s.1).collect::<smallvec::SmallVec<[vk::ShaderModule; 4]>>(), None);
+        ahead_discard(&stages.iter().map(|s| s.1).collect::<smallvec::SmallVec<[vk::ShaderModule; 4]>>());
         r
     });
     if ahead_start(gfx_map, &key, layout, set_layout, push, job, gfx_waited(vs, ps)) {
         ahead_count(0);
     } else {
         ahead_count(7);
-        ahead_discard(&modules, Some((layout, set_layout)));
+        ahead_discard(&modules);
     }
 }
 
@@ -704,14 +803,18 @@ pub fn ahead_dispatch(cs: &Prepared) {
     if !ahead_claim(cs_map, &key) {
         return;
     }
-    let made = ahead_module(&cs.translated.spirv.unpack()).and_then(|m| match ahead_layouts(&[cs]) {
+    if ready_cs(cs).is_some() {
+        ahead_take(cs_map, &key);
+        return;
+    }
+    let made = ahead_module(&cs.translated.spirv.unpack()).and_then(|m| match prepared_layouts(&[cs]) {
         Ok(l) => Ok((m, l)),
         Err(e) => {
-            ahead_discard(&[m], None);
+            ahead_discard(&[m]);
             Err(e)
         }
     });
-    let (m, (layout, set_layout, push)) = match made {
+    let (m, (set_layout, layout, push)) = match made {
         Ok(r) => r,
         Err(e) => {
             crate::debug!("pipeline ahead for cs {:#x}: {e}", cs.addr);
@@ -722,14 +825,14 @@ pub fn ahead_dispatch(cs: &Prepared) {
     let (ca, words, w64) = (cs.addr, cs.translated.spirv.words(), cs.translated.out.wave64);
     let job: super::pcompile::Job = Box::new(move || {
         let r = timed_compile("compute", ca, 0, words, true, || compute_pipeline(m, layout, vk::PipelineCreateFlags::DISPATCH_BASE, w64));
-        ahead_discard(&[m], None);
+        ahead_discard(&[m]);
         r
     });
     if ahead_start(cs_map, &key, layout, set_layout, push, job, true) {
         ahead_count(1);
     } else {
         ahead_count(7);
-        ahead_discard(&[m], Some((layout, set_layout)));
+        ahead_discard(&[m]);
     }
 }
 
@@ -737,12 +840,6 @@ pub fn ahead_dispatch(cs: &Prepared) {
 /// pushed (`tune push_desc`: pushed into the command buffer per command, no
 /// set to allocate and write on the CP thread; up to the device's limit of
 /// push descriptors).
-fn make_set_layout(stages: &[&Prepared]) -> Result<(vk::DescriptorSetLayout, bool), String> {
-    let st: smallvec::SmallVec<[(Stage, TessRole, &[gcn::translate::Binding]); 2]> = stages.iter().map(|p| (p.stage, p.tess, p.translated.out.bindings.as_slice())).collect();
-    set_layout_of(&st)
-}
-
-/// `make_set_layout` from the stages' kinds and bindings.
 fn set_layout_of(stages: &[(Stage, TessRole, &[gcn::translate::Binding])]) -> Result<(vk::DescriptorSetLayout, bool), String> {
     let mut bindings = Vec::new();
     for &(stage, tess, stage_bindings) in stages {
@@ -4857,10 +4954,18 @@ static SPARSE_PENDING: parking_lot::Mutex<Vec<(vk::Buffer, Vec<vk::SparseMemoryB
 /// Takes `m`, spinning up to `tune shared_spin_ns` before it parks: the
 /// shared state's holds are tens of microseconds, and a parked waiter pays
 /// a system call and a wake-up the loaded host may schedule late.
-fn lock_spin<T>(m: &'static parking_lot::Mutex<T>) -> parking_lot::MutexGuard<'static, T> {
+fn lock_spin<T>(m: &'static parking_lot::Mutex<T>, what: &str, taker: &std::sync::atomic::AtomicU64) -> parking_lot::MutexGuard<'static, T> {
     if let Some(g) = m.try_lock() {
         return g;
     }
+    let tl = super::timeline::mark();
+    let holder = taker.load(std::sync::atomic::Ordering::Relaxed);
+    let g = lock_spin_wait(m);
+    super::timeline::end_long("wait", tl, 200, || format!("{what}, last taken at render.rs:{} by thread {}", holder & 0xFFFF_FFFF, holder >> 32));
+    g
+}
+
+fn lock_spin_wait<T>(m: &'static parking_lot::Mutex<T>) -> parking_lot::MutexGuard<'static, T> {
     let ns = crate::tune::get(crate::tune::SHARED_SPIN_NS);
     let hz = crate::hle::kernel::time::tsc_hz_or(0);
     if ns > 0 && hz > 0 {
@@ -4884,7 +4989,7 @@ fn lock_spin<T>(m: &'static parking_lot::Mutex<T>) -> parking_lot::MutexGuard<'s
 
 #[track_caller]
 fn lock_mem() -> parking_lot::MutexGuard<'static, MemModel> {
-    let g = lock_spin(MEM_CELL.get().expect("renderer not initialized"));
+    let g = lock_spin(MEM_CELL.get().expect("renderer not initialized"), "memory model", &MEM_TAKER);
     note_taker(&MEM_TAKER);
     g
 }
@@ -5315,7 +5420,7 @@ fn lock_img(compute: bool, after_mem: bool, line: u32) -> parking_lot::MutexGuar
         let i = (compute as usize * 2 + after_mem as usize) * IMG_FIRST_LINES + (line as usize).min(IMG_FIRST_LINES - 1);
         IMG_FIRST[i].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
-    let g = lock_spin(IMG_CELL.get().expect("renderer not initialized"));
+    let g = lock_spin(IMG_CELL.get().expect("renderer not initialized"), "image state", &IMG_TAKER);
     let tid = unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() } as u64;
     IMG_TAKER.store(tid << 32 | line as u64, std::sync::atomic::Ordering::Relaxed);
     g
@@ -7908,63 +8013,25 @@ impl Renderer {
         Ok(m)
     }
 
-    /// The set and pipeline layouts for `stages`: one pair per binding
-    /// structure, kept with the renderer (`tune layout_cache`). Each new
-    /// pipeline made its own pair -- hundreds in a load, ~5% of the graphics
-    /// thread in the loads' longest submissions (run 20261031-045042). The
-    /// renderer's layouts are never destroyed, so pipelines can share them.
+    /// The set and pipeline layouts for `stages` (`shared_layouts`).
     fn layouts(&mut self, stages: &[&Prepared]) -> Result<(vk::DescriptorSetLayout, vk::PipelineLayout), String> {
-        let cache = crate::tune::get(crate::tune::LAYOUT_CACHE) != 0;
-        // (What `set_layout_of` builds from: the stages, their bindings'
-        // numbers and descriptor types, the push mode.)
-        let mut key: Vec<u32> = Vec::with_capacity(48);
-        if cache {
-            key.push(crate::tune::get(crate::tune::PUSH_DESC) as u32);
-            for p in stages {
-                let stage = match p.stage {
-                    Stage::Vertex => 0,
-                    Stage::Fragment => 1,
-                    Stage::Compute => 2,
-                };
-                let tess = match p.tess {
-                    TessRole::None => 0,
-                    TessRole::Ls => 1,
-                    TessRole::Hs => 2,
-                    TessRole::Ds => 3,
-                };
-                key.push(stage | tess << 4 | 0x8000_0000);
-                for b in &p.translated.out.bindings {
-                    let ty = match b.kind {
-                        BindingKind::Image(_) => 1,
-                        BindingKind::StorageImage(_) => 2,
-                        BindingKind::Sampler(_) => 3,
-                        _ => 0,
-                    };
-                    key.push(b.binding << 2 | ty);
-                }
-            }
-            if let Some(&pair) = self.layout_cache.get(&key) {
-                return Ok(pair);
-            }
-        }
-        let set_layout = self.set_layout(stages)?;
-        let layouts = [set_layout];
-        let layout = unsafe { ctx().device.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().set_layouts(&layouts), None) }.map_err(|e| e.to_string())?;
-        if cache {
-            self.layout_cache.insert(key, (set_layout, layout));
+        let (set_layout, layout, push) = prepared_layouts(stages)?;
+        if push {
+            self.push_layouts.insert(set_layout);
         }
         Ok((set_layout, layout))
     }
 
-    fn set_layout(&mut self, stages: &[&Prepared]) -> Result<vk::DescriptorSetLayout, String> {
-        let (l, push) = make_set_layout(stages)?;
-        if push {
-            self.push_layouts.insert(l);
+    /// A pipeline of earlier sessions as this renderer's.
+    fn ready_pipe(&mut self, r: ReadyPipe) -> Pipe {
+        if r.push {
+            self.push_layouts.insert(r.set_layout);
         }
-        Ok(l)
+        Pipe { pipeline: r.pipeline, layout: r.layout, set_layout: r.set_layout, slot: None }
     }
 
-    /// A pipeline the prepare thread started (`ahead_take`) as the CP's.
+    /// A pipeline started or made for its key (`ahead_take`) as this
+    /// renderer's.
     fn adopt(&mut self, a: AheadPipe) -> Pipe {
         if a.slot.get().is_some() {
             ahead_count(10);
@@ -8066,6 +8133,7 @@ impl Renderer {
         }
         // (Pooled images are evicted textures, in textures' blocks: not for
         // images the GPU writes.)
+        let tl = super::timeline::mark();
         let pooled = if crate::tune::get(crate::tune::IMAGE_POOL) != 0 && !(target && crate::tune::get(crate::tune::IMAGE_CLASSES) != 0) { img!(self).image_pool.get_mut(&ImageKey { base: 0, ..key }).and_then(|v| v.pop()) } else { None };
         let img = match pooled {
             Some(p) => {
@@ -8079,6 +8147,7 @@ impl Renderer {
                 resources::create_image(key, target)?
             }
         };
+        super::timeline::end_long("images", tl, 200, || format!("create {}x{}x{} {:?}", key.width, key.height, key.layers, key.format));
         if perf_on() {
             let mut g = NEW_IMAGES.lock();
             let e = g.get_or_insert_with(HashMap::new).entry((key.width, key.height, key.layers, key.levels, key.format)).or_default();
@@ -12212,7 +12281,9 @@ impl Renderer {
         oplog(self.inst, || format!("upload {:#x} {}x{}x{} {:?}", key.base, key.width, key.height, key.layers, key.format));
         super::set_phase(super::phase::UPLOAD, t.base);
         let t0 = std::time::Instant::now();
+        let tl = super::timeline::mark();
         let data = resources::read_texture(t, layers);
+        super::timeline::end_long("images", tl, 200, || format!("read {}x{}x{} tiling {} {} KiB", t.width, t.height, layers, t.tiling_index, data.len() >> 10));
         self.prof[4] += t0.elapsed();
         if perf_on() {
             let s = format!("{:#x} {}x{}x{} dfmt {} nfmt {} tiling {} ({} KiB)", t.base, t.width, t.height, layers, t.dfmt, t.nfmt, t.tiling_index, data.len() >> 10);
@@ -15107,6 +15178,13 @@ impl Renderer {
                 match known {
                     Some(r) => r?,
                     None => {
+                        if !self.gfx_pipes.contains_key(&key) {
+                            if let Some(r) = ready_gfx(&key, &vs, ps.as_ref()) {
+                                ahead_take(gfx_map, &key);
+                                let p = self.ready_pipe(r);
+                                self.gfx_pipes.insert(key.clone(), p);
+                            }
+                        }
                         if !self.gfx_pipes.contains_key(&key) && key.tess.is_none() && super::manifest::on() {
                             // (The stages by their translations: the key's stage fields
                             // hold their addresses, which differ between sessions.)
@@ -15126,6 +15204,10 @@ impl Renderer {
                             let ms = t0.elapsed().as_millis();
                             if ms >= 100 {
                                 crate::info!("graphics pipeline for vs {:#x} ps {:#x} took {ms} ms to create", vs.addr, ps.as_ref().map(|p| p.addr).unwrap_or(0));
+                            }
+                            if key.tess.is_none() {
+                                let push = self.push_layouts.contains(&p.set_layout);
+                                ahead_publish(gfx_map, &key, &p, push);
                             }
                             self.gfx_pipes.insert(key.clone(), p);
                         }
@@ -16612,6 +16694,13 @@ impl Renderer {
         }
         phase!(0);
         let key = cs.translated.key_hash ^ cs.addr ^ push_mode_key();
+        if !self.cs_pipes.contains_key(&key) {
+            if let Some(r) = ready_cs(&cs) {
+                ahead_take(cs_map, &key);
+                let p = self.ready_pipe(r);
+                self.cs_pipes.insert(key, p);
+            }
+        }
         if !self.cs_pipes.contains_key(&key) && super::manifest::on() {
             super::manifest::note_cs((cs.code_hash, cs.translated.key_hash));
         }
@@ -16698,7 +16787,10 @@ impl Renderer {
             if ms >= 100 {
                 crate::info!("compute pipeline for cs {:#x} ({} SPIR-V words) took {ms} ms to create", cs.addr, cs.translated.spirv.words());
             }
-            self.cs_pipes.insert(key, Pipe { pipeline, layout, set_layout, slot });
+            let p = Pipe { pipeline, layout, set_layout, slot };
+            let push = self.push_layouts.contains(&set_layout);
+            ahead_publish(cs_map, &key, &p, push);
+            self.cs_pipes.insert(key, p);
         }
         let (pipeline, layout, set_layout, pslot) = self.cs_pipes.get_mut(&key).unwrap().take()?;
         phase!(1);

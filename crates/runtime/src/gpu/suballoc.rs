@@ -176,7 +176,10 @@ pub fn alloc(c: &Ctx, image: vk::Image, req: vk::MemoryRequirements, dedicated: 
                 return Ok(ImageMem { memory: blk.memory, offset, size: req.size, block: id });
             }
         }
-        if let Some(memory) = c.alloc_type(BLOCK, ty) {
+        let tl = super::timeline::mark();
+        let made = c.alloc_type(BLOCK, ty);
+        super::timeline::end_long("images", tl, 200, || format!("new image block ({} blocks)", b.blocks.len()));
+        if let Some(memory) = made {
             let id = b.next;
             b.next += 1;
             let mut free = Ranges::default();
