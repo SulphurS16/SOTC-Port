@@ -2598,6 +2598,11 @@ fn perf_log(prev: &mut Option<PerfSnap>) {
                 crate::info!("{s}");
             }
         }
+        {
+            let n = crate::falloc::LARGE_ALLOCS[0].swap(0, Ordering::Relaxed);
+            let bytes = crate::falloc::LARGE_ALLOCS[1].swap(0, Ordering::Relaxed);
+            crate::info!("large blocks from the system heap/s: {n} ({} MiB); page faults so far {}", bytes >> 20, crate::mem::process_page_faults());
+        }
         crate::info!("submits/s: {} ({} MiB captured); in submit: capture {} ms, queue lock {} ms, back-pressure {} ms", d[0], d[1] * 4 >> 20, d[2] / 1_000_000, d[3] / 1_000_000, d[4] / 1_000_000);
         if let Some(s) = crate::hle::kernel::sync::lock_report(hz) {
             crate::info!("{s}");

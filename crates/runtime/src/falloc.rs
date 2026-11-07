@@ -56,6 +56,11 @@ static POOL: Pool = Pool { chains: UnsafeCell::new([std::ptr::null_mut(); CLASSE
 static POOL_LOCK: AtomicBool = AtomicBool::new(false);
 /// The arena's start (0: not reserved yet, 1: reservation failed).
 static BASE: AtomicUsize = AtomicUsize::new(0);
+/// Blocks of `LARGE` bytes and more from the system heap, and their bytes
+/// (SOTC_PERF): the heap takes those from the system each time, and every page
+/// is a page fault at first touch.
+const LARGE: usize = 128 << 10;
+pub static LARGE_ALLOCS: [AtomicUsize; 2] = [AtomicUsize::new(0), AtomicUsize::new(0)];
 /// New blocks from here (`tune fast_alloc`).
 pub static ON: AtomicBool = AtomicBool::new(true);
 
@@ -184,6 +189,10 @@ unsafe impl GlobalAlloc for Falloc {
                     return p;
                 }
             }
+        }
+        if size >= LARGE {
+            LARGE_ALLOCS[0].fetch_add(1, Ordering::Relaxed);
+            LARGE_ALLOCS[1].fetch_add(size, Ordering::Relaxed);
         }
         unsafe { System.alloc(l) }
     }
