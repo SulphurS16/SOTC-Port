@@ -2045,11 +2045,14 @@ pub const CS_PIPE_AHEAD: usize = 322;
 /// with SOTC_GPU_TEX_VERIFY).
 pub const GPU_TEX_OWN: usize = 323;
 /// The job workers' idle rounds count as a streak (`job_idle`) by the time
-/// from the previous round's end, its yield included (`SOTC_JOB_STREAK`, 0):
+/// from the previous round's end, its yield included (`SOTC_JOB_STREAK`, 1):
 /// counted from its start, a yield that lost the processor for 10-15 ms
 /// broke every streak, and a crowded set of processors kept the workers
 /// yielding instead of waiting (76 idle waits in a slow second against
-/// ~3,000; run 20261107-021016).
+/// ~3,000; run 20261107-021016). Walking A/B (run 20261107-111046, 3 rounds of
+/// 30 s): medians better in 5 of 6 rounds (colossus 14 29.5 against 31.0 ms),
+/// the Shrine's frames over 50 ms 0.26% against 1.42%, p99 44.9 against 51.4.
+/// Their job workers above normal (`guest_prio` 600) was worse in all 6.
 pub const JOB_STREAK: usize = 324;
 
 const TABLE: [(&str, &str, i64); 325] = [
@@ -2377,7 +2380,7 @@ const TABLE: [(&str, &str, i64); 325] = [
     ("label_wake", "SOTC_LABEL_WAKE", 1),
     ("cs_pipe_ahead", "SOTC_CS_PIPE_AHEAD", 0),
     ("gpu_tex_own", "SOTC_GPU_TEX_OWN", 1),
-    ("job_streak", "SOTC_JOB_STREAK", 0),
+    ("job_streak", "SOTC_JOB_STREAK", 1),
 ];
 const UNSET: i64 = i64::MIN;
 static VALUES: [AtomicI64; TABLE.len()] = [const { AtomicI64::new(UNSET) }; TABLE.len()];
