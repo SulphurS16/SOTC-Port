@@ -455,7 +455,13 @@ fn put_kept(lo: u64, hi: u64) {
     g.insert(lo, hi);
 }
 
+/// Guest memory committed and decommitted for the title's maps and unmaps,
+/// bytes (SOTC_PERF): each page committed anew is a demand-zero fault at its
+/// first touch.
+pub static COMMITTED: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
 fn host_commit(addr: u64, size: u64, prot: u32) -> Result<(), MemError> {
+    COMMITTED[0].fetch_add(size, std::sync::atomic::Ordering::Relaxed);
     // (Kept pages: committed still, holding what was there -- zeroed, as a
     // fresh commit would be, with write access for the zeroing.)
     let kept = take_kept(addr, addr + size);
@@ -608,6 +614,7 @@ pub fn map_hold_report() -> Option<String> {
 }
 
 fn host_decommit(addr: u64, size: u64) {
+    COMMITTED[1].fetch_add(size, std::sync::atomic::Ordering::Relaxed);
     // (`tune mem_keep`: committed still, closed to the CPU -- imports of the
     // pages stay valid; zeroed when the title maps them again.)
     if crate::tune::get(crate::tune::MEM_KEEP) != 0 {

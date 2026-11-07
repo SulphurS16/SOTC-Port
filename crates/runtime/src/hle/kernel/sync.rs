@@ -200,6 +200,7 @@ fn job_idle_backoff(m: &GMutex) {
     }
     if !crate::title_patches::job_idle_unlock() {
         if m as *const GMutex as u64 == JOB_MUTEX.load(Ordering::Relaxed) {
+            crate::gpu::timeline::detail(|| "job wake".to_string());
             job_wake();
         }
         return;
@@ -216,6 +217,7 @@ fn job_idle_backoff(m: &GMutex) {
         let n = if last.is_some_and(|t| now.duration_since(t) < Duration::from_micros(200)) { n + 1 } else { 1 };
         if n >= mode {
             let seen = JOB_GEN_AT_LOCK.get();
+            crate::gpu::timeline::detail(|| "job idle wait".to_string());
             if crate::tune::get(crate::tune::JOB_WAKE) != 0 && seen != u64::MAX {
                 // (Waiters counted before the count is read, `job_wake` the
                 // other way round: one of the two sees the other.)
@@ -238,7 +240,13 @@ fn job_idle_backoff(m: &GMutex) {
         }
         STREAK.set((Some(now), n));
     }
+    crate::gpu::timeline::detail(|| "job yield".to_string());
     std::thread::yield_now();
+    // (`tune job_streak`: the next round is timed from here.)
+    if mode >= 2 && crate::tune::get(crate::tune::JOB_STREAK) != 0 {
+        let (_, n) = STREAK.get();
+        STREAK.set((Some(Instant::now()), n));
+    }
 }
 
 #[repr(C)]

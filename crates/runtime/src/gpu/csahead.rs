@@ -113,6 +113,11 @@ impl CsHooks<'_> {
         shaders::dry_begin();
         let prep = shaders::prepare(&StageRegs { stage: Stage::Compute, regs });
         let log = shaders::dry_end();
+        if crate::tune::get(crate::tune::CS_PIPE_AHEAD) != 0 {
+            if let Ok(c) = &prep {
+                super::render::ahead_dispatch(c);
+            }
+        }
         let mut q = self.results.lock();
         if q.len() >= MAX_RESULTS {
             q.pop_front();

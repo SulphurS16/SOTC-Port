@@ -2010,8 +2010,49 @@ pub const PIPE_READY: usize = 317;
 /// Textures are evicted for what is not free inside the image blocks already
 /// (`SOTC_EVICT_HOLES`, 1; `render::housekeeping`): 0 by device-local use alone.
 pub const EVICT_HOLES: usize = 318;
+/// Lazy write-backs (lazywb.rs): a GPU-written range of this many KiB or more
+/// the lazy write-back has no entry for -- written for the first time, as the
+/// title's streamed world data is -- is skipped and protected at its first
+/// write-back already instead of copied out four times first
+/// (`lazywb::skip_writeback`; `SOTC_LAZY_FIRST_KIB`, 0 = off).
+pub const LAZY_FIRST_KIB: usize = 319;
+/// A renderer lets go of the shared state (memory model, image state) before
+/// it waits for a batch slot (`Renderer::rotate_ctx`; `SOTC_SLOT_RELEASE`, 1;
+/// 0 holds it through the wait, as before 2026-11-07). Walking A/B (run
+/// 20261107-094801, 3 rounds of 30 s): the Shrine's p99 50.3 against 61.6 ms,
+/// frames over 50 ms 1.1% against 5.5%, medians 32.1 / 32.1 / 33.9 against
+/// 38.7 / 33.4 / 34.4; colossus 14 even but for a burst of the title's own.
+pub const SLOT_RELEASE: usize = 320;
+/// A command processor's immediate label writes (`WRITE_DATA` to memory) wake
+/// the title's idle job workers, as end-of-pipe writes do (`SOTC_LABEL_WAKE`,
+/// 1): a job waiting for such a label otherwise noticed it when the idle
+/// wait ran out, 2-3.4 ms later (`sync::job_idle_backoff`, run
+/// 20261107-091648). Walking A/B (run 20261107-094801, 3 rounds of 30 s):
+/// colossus 14's medians 26.8 / 25.7 / 26.1 against 32.0 / 26.5 / 27.2 ms,
+/// p99 37.3 against 51.7; the Shrine's frames over 50 ms 2.0% against 9.1%.
+pub const LABEL_WAKE: usize = 321;
+/// The compute queues' dry runs (`csahead`) start the pipelines of the
+/// dispatches they prepare, as the prepare thread does for the graphics
+/// queue's (`render::ahead_dispatch`; `SOTC_CS_PIPE_AHEAD`, 0): a rung range's
+/// new compute pipelines compile together from when the title rang the queue,
+/// not one after another as its CP reaches each dispatch -- six new ones of
+/// 0.5-0.95 s each made a 2.4 s frame on a first visit (run 20261107-091648).
+pub const CS_PIPE_AHEAD: usize = 322;
+/// A mip chain's GPU detiling writes its linear copy to a device buffer of its
+/// own, freed after the batch, when the device ring cannot take it now,
+/// instead of leaving the texture to the CPU path (`Renderer::
+/// gpu_texture_levels`; `SOTC_GPU_TEX_OWN`, 1; 2 always, to check the path
+/// with SOTC_GPU_TEX_VERIFY).
+pub const GPU_TEX_OWN: usize = 323;
+/// The job workers' idle rounds count as a streak (`job_idle`) by the time
+/// from the previous round's end, its yield included (`SOTC_JOB_STREAK`, 0):
+/// counted from its start, a yield that lost the processor for 10-15 ms
+/// broke every streak, and a crowded set of processors kept the workers
+/// yielding instead of waiting (76 idle waits in a slow second against
+/// ~3,000; run 20261107-021016).
+pub const JOB_STREAK: usize = 324;
 
-const TABLE: [(&str, &str, i64); 319] = [
+const TABLE: [(&str, &str, i64); 325] = [
     ("inbatch", "SOTC_INBATCH_WAITS", 1),
     ("batch_max", "SOTC_BATCH_MAX", 128),
     ("batch_idle", "SOTC_BATCH_IDLE", 16),
@@ -2331,6 +2372,12 @@ const TABLE: [(&str, &str, i64); 319] = [
     ("pipe_share", "SOTC_PIPE_SHARE", 1),
     ("pipe_ready", "SOTC_PIPE_READY", 1),
     ("evict_holes", "SOTC_EVICT_HOLES", 1),
+    ("lazy_first_kib", "SOTC_LAZY_FIRST_KIB", 0),
+    ("slot_release", "SOTC_SLOT_RELEASE", 1),
+    ("label_wake", "SOTC_LABEL_WAKE", 1),
+    ("cs_pipe_ahead", "SOTC_CS_PIPE_AHEAD", 0),
+    ("gpu_tex_own", "SOTC_GPU_TEX_OWN", 1),
+    ("job_streak", "SOTC_JOB_STREAK", 0),
 ];
 const UNSET: i64 = i64::MIN;
 static VALUES: [AtomicI64; TABLE.len()] = [const { AtomicI64::new(UNSET) }; TABLE.len()];

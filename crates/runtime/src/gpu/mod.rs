@@ -165,7 +165,10 @@ fn advance(cq: &ComputeQueue, vq: usize, ex: &mut QueueExec, stop: &mut dyn FnMu
     let r = run.as_mut().unwrap();
     let mut n = 0u32;
     while r.pos != r.to {
-        match cp.step(&mut r.s, Engine::Compute, hooks) {
+        let tl = timeline::mark();
+        let step = cp.step(&mut r.s, Engine::Compute, hooks);
+        timeline::end_long("packet", tl, 1000, || format!("compute queue {vq}: {}", last_phase()));
+        match step {
             cp::Step::Ok => {
                 n += 1;
                 if n % every.max(1) == 0 && stop() {
@@ -545,9 +548,22 @@ pub mod phase {
     pub const NAMES: [&str; 9] = ["idle", "packet", "WAIT_REG_MEM", "draw", "dispatch", "submit+wait", "pipeline creation", "texture upload", "flip wait"];
 }
 
+thread_local! {
+    /// This thread's last `set_phase`.
+    static LAST_PHASE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// This thread's last `set_phase`, for a slow packet's span.
+pub fn last_phase() -> String {
+    let v = LAST_PHASE.get();
+    format!("{} {:#x}", phase::NAMES.get((v >> 56) as usize).copied().unwrap_or("?"), v & ((1 << 56) - 1))
+}
+
 #[inline]
 pub fn set_phase(p: u8, arg: u64) {
-    PHASE.store(((p as u64) << 56) | (arg & ((1 << 56) - 1)), Ordering::Relaxed);
+    let v = ((p as u64) << 56) | (arg & ((1 << 56) - 1));
+    LAST_PHASE.set(v);
+    PHASE.store(v, Ordering::Relaxed);
     // (See `set_qphase`: a plain increment.)
     PROGRESS.store(PROGRESS.load(Ordering::Relaxed).wrapping_add(1), Ordering::Relaxed);
 }
@@ -2601,7 +2617,9 @@ fn perf_log(prev: &mut Option<PerfSnap>) {
         {
             let n = crate::falloc::LARGE_ALLOCS[0].swap(0, Ordering::Relaxed);
             let bytes = crate::falloc::LARGE_ALLOCS[1].swap(0, Ordering::Relaxed);
-            crate::info!("large blocks from the system heap/s: {n} ({} MiB); page faults so far {}", bytes >> 20, crate::mem::process_page_faults());
+            let c = crate::mem::COMMITTED[0].swap(0, Ordering::Relaxed);
+            let d = crate::mem::COMMITTED[1].swap(0, Ordering::Relaxed);
+            crate::info!("large blocks from the system heap/s: {n} ({} MiB); guest memory committed {} MiB, decommitted {} MiB; page faults so far {}", bytes >> 20, c >> 20, d >> 20, crate::mem::process_page_faults());
         }
         crate::info!("submits/s: {} ({} MiB captured); in submit: capture {} ms, queue lock {} ms, back-pressure {} ms", d[0], d[1] * 4 >> 20, d[2] / 1_000_000, d[3] / 1_000_000, d[4] / 1_000_000);
         if let Some(s) = crate::hle::kernel::sync::lock_report(hz) {

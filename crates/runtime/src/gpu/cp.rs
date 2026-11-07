@@ -2202,6 +2202,9 @@ impl CommandProcessor {
                                 unsafe { std::ptr::write_volatile(a as *mut u32, v) };
                             }
                             super::render::labels_changed();
+                            if !self.dry && crate::tune::get(crate::tune::LABEL_WAKE) != 0 {
+                                crate::hle::kernel::sync::job_wake();
+                            }
                         } else {
                             crate::error!("{}: WRITE_DATA to invalid address {:#x}", self.name, addr);
                         }

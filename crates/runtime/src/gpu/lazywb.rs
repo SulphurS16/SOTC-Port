@@ -106,6 +106,8 @@ impl Entry {
 
 #[derive(Default)]
 struct Stats {
+    /// Ranges skipped at their first write-back (`tune lazy_first_kib`).
+    firsts: u64,
     lazy_writebacks: u64,
     lazy_bytes: u64,
     faults: u64,
@@ -140,7 +142,7 @@ struct State {
 static STATE: parking_lot::Mutex<State> = parking_lot::Mutex::new(State {
     entries: BTreeMap::new(),
     skips: 0,
-    stats: Stats { lazy_writebacks: 0, lazy_bytes: 0, faults: 0, io_touches: 0, readbacks: 0, readback_bytes: 0, readback_ns: 0, submit_waits: 0, protects: 0, carves: 0, hot_bytes: 0, retries: 0 },
+    stats: Stats { firsts: 0, lazy_writebacks: 0, lazy_bytes: 0, faults: 0, io_touches: 0, readbacks: 0, readback_bytes: 0, readback_ns: 0, submit_waits: 0, protects: 0, carves: 0, hot_bytes: 0, retries: 0 },
     reading: Vec::new(),
     eager_starts: None,
 });
@@ -466,6 +468,26 @@ fn lazy_after(bytes: u64, strikes: u32) -> u32 {
 /// blocks, which are still to be copied out. None: copy it out.
 pub fn skip_writeback(lo: u64, hi: u64, buf: vk::Buffer, off: u64) -> Option<(u64, smallvec::SmallVec<[(u64, u64); HOT_MAX]>)> {
     let mut guard = STATE.lock();
+    // (`tune lazy_first_kib`: a large range written for the first time --
+    // nothing tracked over it -- protected now, before its batch runs, and
+    // skipped like a lazy one: guest memory there holds what the mirror held
+    // when its pages were made current for this batch, as an eager write-back
+    // would leave it, and any access before or after the batch completes
+    // reads the GPU's data back. Streamed world data, written once and read
+    // by the GPU alone: ~90 MB written back in 100 ms each time, first
+    // touches of new pages most of it, run 20261107-084005.)
+    let first = crate::tune::get(crate::tune::LAZY_FIRST_KIB);
+    if first > 0 && hi - lo >= (first as u64) << 10 && enabled() && overlapping(&guard, lo, hi).is_empty() {
+        super::cpuwatch::touch(lo, hi - lo);
+        let runs = [(lo, hi)];
+        let State { entries, stats, .. } = &mut *guard;
+        if protect_all(stats, &runs) {
+            cover(lo, hi, true);
+            ACTIVE.store(true, Ordering::SeqCst);
+            entries.insert(lo, Entry { end: hi, quiet: LAZY_AFTER, strikes: 0, lazy: None, skip: 0, protected: true, hot: smallvec::SmallVec::new(), run: 0 });
+            stats.firsts += 1;
+        }
+    }
     let State { entries, skips, stats, reading, .. } = &mut *guard;
     let e = entries.get_mut(&lo)?;
     if e.end != hi || !e.protected || e.strikes >= MAX_STRIKES || e.quiet < lazy_after(hi - lo, e.strikes) {
@@ -1327,8 +1349,9 @@ pub fn report() {
     let lazy = g.entries.values().filter(|e| e.lazy.is_some()).count();
     let eager_for_good = g.entries.values().filter(|e| e.strikes >= MAX_STRIKES).count();
     crate::info!(
-        "lazy write-backs: {} skipped ({} MiB; hot blocks of them copied out {} MiB), {} faults ({} freed a block alone), {} file I/O touches, {} readbacks ({} MiB, {} ms; their GPU copies on the readback queue {}, {} ms, on the main queue {}, {} ms; guest threads held {} times: stopping {} ms, installing {} ms, resuming {} ms, threads left in gated waits {}), {} waits for submission, {} protection changes; {} ranges tracked, {} lazy now, {} eager for good ({} watched again); from mirror windows instead of guest memory: uploads {} ({} MiB), copy-ins left out {} ({} MiB), copy-ins from another window {} ({} MiB); held parts of other ranges: uploads {} ({} MiB), copy-in spans {} ({} MiB); readbacks by our copy thread {}, our other threads {}, the title's {}; lazy ranges an eager write-back copied out whole, dropped unread {} ({} MiB); struck for a write-back of another extent {}; written back at once as their window was replaced in their batch {}",
+        "lazy write-backs: {} skipped ({} ranges at their first write-back; {} MiB; hot blocks of them copied out {} MiB), {} faults ({} freed a block alone), {} file I/O touches, {} readbacks ({} MiB, {} ms; their GPU copies on the readback queue {}, {} ms, on the main queue {}, {} ms; guest threads held {} times: stopping {} ms, installing {} ms, resuming {} ms, threads left in gated waits {}), {} waits for submission, {} protection changes; {} ranges tracked, {} lazy now, {} eager for good ({} watched again); from mirror windows instead of guest memory: uploads {} ({} MiB), copy-ins left out {} ({} MiB), copy-ins from another window {} ({} MiB); held parts of other ranges: uploads {} ({} MiB), copy-in spans {} ({} MiB); readbacks by our copy thread {}, our other threads {}, the title's {}; lazy ranges an eager write-back copied out whole, dropped unread {} ({} MiB); struck for a write-back of another extent {}; written back at once as their window was replaced in their batch {}",
         s.lazy_writebacks,
+        s.firsts,
         s.lazy_bytes >> 20,
         s.hot_bytes >> 20,
         s.faults,

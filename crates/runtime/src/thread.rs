@@ -118,6 +118,9 @@ fn hle_span(t: &GuestThread) {
         if !name.starts_with("sceFiber") {
             crate::gpu::timeline::guest_call(name, ticks as f64 / hz as f64);
         }
+    } else {
+        // (What a short call noted is not a later long call's.)
+        crate::gpu::timeline::detail_clear();
     }
 }
 
@@ -235,7 +238,9 @@ pub struct KernelView {
     pub threads: Vec<(String, u32, u32, u64)>,
 }
 
-pub fn kernel_view() -> Option<KernelView> {
+/// NtQuerySystemInformation of `class` into `buf`, grown until it fits: the
+/// bytes returned.
+fn system_query(class: u32, buf: &mut Vec<u64>) -> Option<usize> {
     use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
     type Query = unsafe extern "system" fn(u32, *mut std::ffi::c_void, u32, *mut u32) -> i32;
     static QUERY: std::sync::OnceLock<Option<Query>> = std::sync::OnceLock::new();
@@ -244,20 +249,93 @@ pub fn kernel_view() -> Option<KernelView> {
         let m = GetModuleHandleW(name.as_ptr());
         GetProcAddress(m, b"NtQuerySystemInformation\0".as_ptr()).map(|p| std::mem::transmute::<_, Query>(p))
     }))?;
-    // (Every process's entry: grown until it fits.)
-    let mut buf: Vec<u64> = vec![0; 1 << 17];
+    // (Some classes take only their exact size: processor information
+    // answers a larger buffer with a mismatch and the size it wants.)
+    let mut len = buf.len() * 8;
+    let mut exact = false;
     loop {
         let mut need = 0u32;
-        let st = unsafe { query(5, buf.as_mut_ptr().cast(), (buf.len() * 8) as u32, &mut need) };
-        if st == 0xC000_0004u32 as i32 && buf.len() < 1 << 24 {
-            buf.resize((need as usize / 8 + 8192).max(buf.len() * 2), 0);
-            continue;
+        let st = unsafe { query(class, buf.as_mut_ptr().cast(), len as u32, &mut need) };
+        if st == 0xC000_0004u32 as i32 {
+            if !exact && need != 0 && (need as usize) < len {
+                exact = true;
+                len = need as usize;
+                continue;
+            }
+            if buf.len() < 1 << 24 {
+                buf.resize((need as usize / 8 + 8192).max(buf.len() * 2), 0);
+                len = buf.len() * 8;
+                continue;
+            }
         }
-        if st < 0 {
-            return None;
-        }
-        break;
+        return (st >= 0).then_some(need as usize);
     }
+}
+
+/// One look at the whole machine (`machine_view`, for `timeline hitch`):
+/// what else used the processors while the title's threads did not run.
+pub struct MachineView {
+    /// Every process: id, image name, cycles so far.
+    pub processes: Vec<(u64, String, u64)>,
+    /// This process's named threads: name, state, wait reason, context
+    /// switches so far.
+    pub threads: Vec<(String, u32, u32, u32)>,
+    /// This process's page faults so far.
+    pub faults: u32,
+    /// Per logical processor: idle, kernel (with idle), user, DPC, interrupt
+    /// time so far (100 ns units).
+    pub cpus: Vec<[u64; 5]>,
+}
+
+/// See `MachineView`; `buf` is kept between calls.
+pub fn machine_view(buf: &mut Vec<u64>) -> Option<MachineView> {
+    system_query(5, buf)?;
+    // (Layouts: `kernel_view`; cycles +0x18, the image name's length +0x38
+    // and buffer +0x40, a thread's context switches +0x40.)
+    let me = unsafe { windows_sys::Win32::System::Threading::GetCurrentProcessId() } as u64;
+    let base = buf.as_ptr() as *const u8;
+    let rd16 = |o: usize| unsafe { std::ptr::read_unaligned(base.add(o) as *const u16) };
+    let rd32 = |o: usize| unsafe { std::ptr::read_unaligned(base.add(o) as *const u32) };
+    let rd64 = |o: usize| unsafe { std::ptr::read_unaligned(base.add(o) as *const u64) };
+    let names = HOST_TIDS.lock().clone();
+    let mut v = MachineView { processes: Vec::with_capacity(512), threads: Vec::new(), faults: 0, cpus: Vec::new() };
+    let mut off = 0usize;
+    loop {
+        let id = rd64(off + 0x50);
+        let len = rd16(off + 0x38) as usize / 2;
+        let p = rd64(off + 0x40) as *const u16;
+        let name = if p.is_null() || len == 0 { "Idle".to_string() } else { String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(p, len) }) };
+        v.processes.push((id, name, rd64(off + 0x18)));
+        if id == me {
+            v.faults = rd32(off + 0x80);
+            for i in 0..rd32(off + 4) as usize {
+                let t = off + 0x100 + i * 0x50;
+                let tid = rd64(t + 0x30) as u32;
+                if let Some((name, _)) = names.iter().find(|(_, id)| *id == tid) {
+                    v.threads.push((name.clone(), rd32(t + 0x44), rd32(t + 0x48), rd32(t + 0x40)));
+                }
+            }
+        }
+        let next = rd32(off) as usize;
+        if next == 0 {
+            break;
+        }
+        off += next;
+    }
+    // (SYSTEM_PROCESSOR_PERFORMANCE_INFORMATION, 0x30 bytes a processor.)
+    let n = system_query(8, buf)? / 0x30;
+    let base = buf.as_ptr() as *const u8;
+    for i in 0..n {
+        let rd = |k: usize| unsafe { std::ptr::read_unaligned(base.add(i * 0x30 + k * 8) as *const u64) };
+        v.cpus.push([rd(0), rd(1), rd(2), rd(3), rd(4)]);
+    }
+    Some(v)
+}
+
+pub fn kernel_view() -> Option<KernelView> {
+    // (Every process's entry.)
+    let mut buf: Vec<u64> = vec![0; 1 << 17];
+    system_query(5, &mut buf)?;
     // x64 SYSTEM_PROCESS_INFORMATION: next entry +0, threads +4, hard faults
     // +0x10, process id +0x50, page faults +0x80, threads from +0x100;
     // SYSTEM_THREAD_INFORMATION (0x50 bytes): kernel time +0, user time +8,

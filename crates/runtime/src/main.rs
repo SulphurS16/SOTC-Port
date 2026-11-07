@@ -404,8 +404,29 @@ fn dir_bytes(dir: &Path) -> u64 {
 ///   tune <name> <value>      change a run-time tunable (see `tune.rs`)
 ///   mark <text>              log a marker (scripts/session/ab.sh)
 ///   quit                     orderly shutdown
+/// `con` commands waiting for the one armed before them (the title runs one
+/// injected call at a time, at its next game update): armed in order by
+/// `poll_control`. Refused before, the second of two commands sent together
+/// was lost -- `tools/flyperf.sh`'s camera placements, 1,973 of 1,974 in run
+/// 20261107-084005.
+static CON_QUEUE: parking_lot::Mutex<std::collections::VecDeque<String>> = parking_lot::Mutex::new(std::collections::VecDeque::new());
+
+/// Arms queued `con` commands while none is pending.
+fn arm_queued_con() {
+    let mut q = CON_QUEUE.lock();
+    while let Some(text) = q.front() {
+        match devcon::run(text) {
+            Ok(()) => info!("console command armed: {text}"),
+            Err(e) if e.contains("still pending") => return,
+            Err(e) => warn!("control: 'con {text}': {e}"),
+        }
+        q.pop_front();
+    }
+}
+
 fn poll_control(path: &Path, offset: &mut u64) {
     use std::io::{Read, Seek, SeekFrom};
+    arm_queued_con();
     let Ok(mut f) = std::fs::File::open(path) else { return };
     let len = f.metadata().map(|m| m.len()).unwrap_or(0);
     if len < *offset {
@@ -569,7 +590,18 @@ fn poll_control(path: &Path, offset: &mut u64) {
                 // `con shadow_jumpToBoss 0`) on its game update thread, in
                 // gameplay (see devcon.rs).
                 let text = parts.collect::<Vec<_>>().join(" ");
-                devcon::run(&text).map(|()| info!("console command armed: {text}"))
+                let queued = !CON_QUEUE.lock().is_empty();
+                match if queued { Err("queued behind others".to_string()) } else { devcon::run(&text) } {
+                    Ok(()) => {
+                        info!("console command armed: {text}");
+                        Ok(())
+                    }
+                    Err(e) if queued || e.contains("still pending") => {
+                        CON_QUEUE.lock().push_back(text);
+                        Ok(())
+                    }
+                    Err(e) => Err(e),
+                }
             }
             "mouse" => {
                 // mouse <dx> <dy> [ms]: raw counts as if the captured mouse moved.

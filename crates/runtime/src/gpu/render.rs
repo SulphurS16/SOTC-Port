@@ -1557,7 +1557,10 @@ impl BlockPool {
             // 20261027-174812.)
             let size = ((crate::tune::get(crate::tune::MIRROR_CHUNK_MIB).clamp(1, (SPARSE_CHUNK >> 20) as i64) as u64) << 20).max(self.block);
             let req = vk::MemoryRequirements { size, alignment: self.block, memory_type_bits: 1 << self.ty };
-            let mem = ctx().alloc(req, vk::MemoryPropertyFlags::DEVICE_LOCAL).ok()?;
+            let tl = super::timeline::mark();
+            let mem = ctx().alloc(req, vk::MemoryPropertyFlags::DEVICE_LOCAL).ok();
+            super::timeline::end_long("images", tl, 200, || format!("new mirror chunk {} MiB", size >> 20));
+            let mem = mem?;
             let n = size / self.block;
             self.chunks.insert(vk::Handle::as_raw(mem), (mem, (0..n).rev().map(|i| i * self.block).collect(), n as usize));
             self.nfree += n as usize;
@@ -1720,8 +1723,8 @@ const RETIRE_PER_PASS: usize = 64;
 /// `gpu_texture_levels` outcomes (SOTC_PERF report): uploads, then declines
 /// by reason (element size or 3D, pending write-back, layout, guest memory
 /// binding, tile map, device ring, descriptor pool).
-pub static GPU_MIP_STATS: [std::sync::atomic::AtomicU64; 8] = [const { std::sync::atomic::AtomicU64::new(0) }; 8];
-pub const GPU_MIP_STAT_NAMES: [&str; 8] = ["uploads", "element", "write-back", "layout", "binding", "tile map", "ring", "pool"];
+pub static GPU_MIP_STATS: [std::sync::atomic::AtomicU64; 9] = [const { std::sync::atomic::AtomicU64::new(0) }; 9];
+pub const GPU_MIP_STAT_NAMES: [&str; 9] = ["uploads", "element", "write-back", "layout", "binding", "tile map", "ring", "pool", "own buffer"];
 /// Array textures uploaded again in their written layers alone
 /// (`upload_texture_layers`; SOTC_PERF report): uploads, layers, bytes.
 pub static LAYER_UPLOADS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
@@ -4961,7 +4964,11 @@ fn lock_spin<T>(m: &'static parking_lot::Mutex<T>, what: &str, taker: &std::sync
     let tl = super::timeline::mark();
     let holder = taker.load(std::sync::atomic::Ordering::Relaxed);
     let g = lock_spin_wait(m);
-    super::timeline::end_long("wait", tl, 200, || format!("{what}, last taken at render.rs:{} by thread {}", holder & 0xFFFF_FFFF, holder >> 32));
+    super::timeline::end_long("wait", tl, 200, || {
+        let tid = (holder >> 32) as u32;
+        let name = crate::thread::host_threads().into_iter().find(|t| t.1 == tid).map_or_else(|| tid.to_string(), |t| t.0);
+        format!("{what}, last taken at render.rs:{} by {name}", holder & 0xFFFF_FFFF)
+    });
     g
 }
 
@@ -7692,6 +7699,15 @@ impl Renderer {
         if self.cx.slots[cur].seq != 0 {
             // (Back-pressure: the GPU has not finished the batch recorded
             // `active` batches ago.)
+            // (`tune slot_release`: the shared state is let go first -- the
+            // wait needs none of it, and `submit_inner` took both parts. Held
+            // through it, the other renderers -- recording workers, compute
+            // queues -- waited as long as this one waited for the GPU: 13-21
+            // ms in streaming frames, the slot wait 85% of the graphics CP's
+            // slow submissions; runs 20261107-084005, -091648.)
+            if crate::tune::get(crate::tune::SLOT_RELEASE) != 0 {
+                self.release_shared();
+            }
             let t0 = std::time::Instant::now();
             let tl = super::timeline::mark();
             let prev = self.cx.slots[cur].seq;
@@ -11064,6 +11080,7 @@ impl Renderer {
     /// Allocates the VRAM mirror window [lo, hi) (all pages not yet current).
     fn vcache_new_window(&mut self, lo: u64, hi: u64) -> Option<()> {
         {
+            let tl = super::timeline::mark();
             let usage = vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST | vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::INDEX_BUFFER | vk::BufferUsageFlags::INDIRECT_BUFFER;
             let made = if sparse_mirrors() {
                 // (Rounded to 1 MiB, a multiple of any block size: the last
@@ -11097,6 +11114,7 @@ impl Renderer {
                     return None;
                 }
             };
+            super::timeline::end_long("images", tl, 200, || format!("new mirror window {} MiB", (hi - lo) >> 20));
             crate::info!("VRAM mirror window {lo:#x}-{hi:#x} ({} MiB{}) for read-only vertex/index data", (hi - lo) >> 20, if sparse.is_some() { ", sparse" } else { "" });
             let pages = ((hi - lo) >> 12) as usize;
             let blocks = ((hi - lo + 0xFFFF) >> 16) as usize;
@@ -17244,9 +17262,31 @@ impl Renderer {
             wait_cpu_writebacks(t.base, bytes);
             self.prof[0] += t0.elapsed();
         }
-        let Some(lin_off) = self.dring_for_detile(lin_total)? else {
-            mip_stat(6);
-            return Ok(false);
+        // (`tune gpu_tex_own`: a linear copy the device ring cannot take now
+        // goes to a buffer of its own -- retired with this batch at once, so
+        // a decline below frees it too -- instead of the CPU path: 2048x2048
+        // BC5 with 12 levels, 5.4 MB, took a recording worker 4-7 ms there
+        // with the image state held, the other renderers waiting; run
+        // 20261107-091648.)
+        let own_mode = crate::tune::get(crate::tune::GPU_TEX_OWN);
+        let ring = if own_mode == 2 { None } else { self.dring_for_detile(lin_total)? };
+        let (lin_buf, lin_off) = match ring {
+            Some(off) => (self.cx.dring.buffer, off),
+            None if own_mode != 0 => match ctx().device_buffer(lin_total, vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_SRC) {
+                Ok((b, m)) => {
+                    self.retired.push((self.open_seq, Retired::Buffer(b, m)));
+                    mip_stat(8);
+                    (b, 0)
+                }
+                Err(_) => {
+                    mip_stat(6);
+                    return Ok(false);
+                }
+            },
+            None => {
+                mip_stat(6);
+                return Ok(false);
+            }
         };
         let Some((zbuf, zoff)) = self.guest_surface_source(t.base, bytes, true)? else {
             mip_stat(4);
@@ -17271,7 +17311,7 @@ impl Renderer {
             let infos = [
                 vk::DescriptorBufferInfo { buffer: zbuf, offset: zoff, range: bytes.next_multiple_of(4) },
                 vk::DescriptorBufferInfo { buffer: map, offset: 0, range: n * 4 },
-                vk::DescriptorBufferInfo { buffer: self.cx.dring.buffer, offset: lin_off, range: lin_total },
+                vk::DescriptorBufferInfo { buffer: lin_buf, offset: lin_off, range: lin_total },
             ];
             let writes: Vec<vk::WriteDescriptorSet> = (0..3)
                 .map(|k| vk::WriteDescriptorSet::default().dst_set(set).dst_binding(k as u32).descriptor_type(vk::DescriptorType::STORAGE_BUFFER).buffer_info(std::slice::from_ref(&infos[k])))
@@ -17313,7 +17353,7 @@ impl Renderer {
             });
             pos += lin_sizes[i];
         }
-        unsafe { REC.cmd_copy_buffer_to_image(self.cx.cmd, self.cx.dring.buffer, img!(self).images[&key].image, vk::ImageLayout::GENERAL, &regions) };
+        unsafe { REC.cmd_copy_buffer_to_image(self.cx.cmd, lin_buf, img!(self).images[&key].image, vk::ImageLayout::GENERAL, &regions) };
         unordered!(self);
         self.uploads += 1;
         self.gpu_tex_uploads += 1;

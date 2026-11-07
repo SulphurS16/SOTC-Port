@@ -144,6 +144,11 @@ pub fn detail(f: impl FnOnce() -> String) {
     }
 }
 
+/// Forgets this thread's `detail`.
+pub fn detail_clear() {
+    DETAIL.with(|d| d.borrow_mut().clear());
+}
+
 /// An HLE call of `secs` ending now on this guest thread (those over 200 us,
 /// `thread::hle_span`), on the thread's track: its waits, by what they wait in.
 pub fn guest_call(call: &str, secs: f64) {
@@ -241,6 +246,7 @@ pub fn start_hitch(ms: u32) -> Result<(), String> {
     static CLOCK: std::sync::Once = std::sync::Once::new();
     CLOCK.call_once(|| {
         std::thread::spawn(clock_watch);
+        std::thread::spawn(machine_watch);
     });
     Ok(())
 }
@@ -284,6 +290,81 @@ fn clock_watch() {
         }
         std::thread::sleep(std::time::Duration::from_millis(1));
     }
+}
+
+/// While the timeline records: the machine every ~20 ms on track `machine`
+/// (`machine_line`), at a high priority so it looks when the title's threads
+/// cannot run.
+fn machine_watch() {
+    use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_HIGHEST};
+    unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST) };
+    let mut buf: Vec<u64> = vec![0; 1 << 17];
+    let mut prev: Option<(i64, crate::thread::MachineView)> = None;
+    loop {
+        std::thread::sleep(std::time::Duration::from_millis(if on() { 20 } else { 50 }));
+        if !on() {
+            prev = None;
+            continue;
+        }
+        let t = now();
+        let Some(v) = crate::thread::machine_view(&mut buf) else { continue };
+        let took = now() - t;
+        if let Some((t0, p)) = &prev {
+            let name = machine_line(p, &v, (t - t0) as f64 / freq() as f64, took as f64 * 1e6 / freq() as f64);
+            if let Some(s) = STATE.lock().as_mut() {
+                s.spans.push(Span { track: "machine".to_string(), name, t0: *t0, t1: t });
+            }
+        }
+        prev = Some((t, v));
+    }
+}
+
+/// What changed between two looks `secs` apart, for `tools/hitchmap.py`:
+/// `cpu`: each logical processor's busy percent; `dpc`, `int`: of that, in
+/// deferred procedure calls and interrupts; `others`: other processes' ms;
+/// `ours`: this process's ms; `faults`; `switches`: the job workers' context
+/// switches; `states`: the title's threads as the kernel has them now.
+fn machine_line(a: &crate::thread::MachineView, b: &crate::thread::MachineView, secs: f64, took_us: f64) -> String {
+    use std::fmt::Write;
+    let span = (secs * 1e7).max(1.0);
+    let pct = |x: u64| (x as f64 / span * 100.0).round().min(100.0) as u32;
+    let mut s = String::with_capacity(320);
+    let d = |i: usize, k: usize| b.cpus[i][k].saturating_sub(a.cpus[i][k]);
+    let n = a.cpus.len().min(b.cpus.len());
+    let row = |f: &dyn Fn(usize) -> u32| (0..n).map(|i| f(i).to_string()).collect::<Vec<_>>().join(",");
+    let busy = row(&|i| pct(d(i, 1).saturating_sub(d(i, 0)) + d(i, 2)));
+    let _ = write!(s, "cpu {busy}; dpc {}; int {}", row(&|i| pct(d(i, 3))), row(&|i| pct(d(i, 4))));
+    let hz = crate::hle::kernel::time::tsc_hz_or(1_000_000_000) as f64;
+    let me = unsafe { windows_sys::Win32::System::Threading::GetCurrentProcessId() } as u64;
+    let before: std::collections::HashMap<u64, u64> = a.processes.iter().map(|p| (p.0, p.2)).collect();
+    let mut others: Vec<(f64, &str)> = Vec::new();
+    let mut ours = 0.0;
+    for (id, name, cycles) in &b.processes {
+        let ms = cycles.saturating_sub(before.get(id).copied().unwrap_or(*cycles)) as f64 / hz * 1e3;
+        if *id == me {
+            ours = ms;
+        } else if *id != 0 && ms >= 0.5 {
+            others.push((ms, name));
+        }
+    }
+    others.sort_by(|x, y| y.0.total_cmp(&x.0));
+    let list: Vec<String> = others.iter().take(6).map(|(ms, name)| format!("{name}:{ms:.1}")).collect();
+    let _ = write!(s, "; others {}; ours {ours:.1}; faults {}", list.join(","), b.faults.wrapping_sub(a.faults));
+    let mut switches = 0u32;
+    let mut states: Vec<String> = Vec::new();
+    for (name, state, reason, n) in &b.threads {
+        let job = name.starts_with("BPE JobWorkerThread");
+        if job {
+            let was = a.threads.iter().find(|t| t.0 == *name).map_or(*n, |t| t.3);
+            switches += n.wrapping_sub(was);
+        }
+        if job || name == "GAME_MainThread" || name == "Game Render" || name == "Shadow Game Update" {
+            let short = name.replace("BPE JobWorkerThread CPU", "W").replace("GAME_MainThread", "Main").replace("Game Render", "Render").replace("Shadow Game Update", "Update");
+            states.push(format!("{short}={}", crate::thread::kernel_state_name(*state, *reason)));
+        }
+    }
+    let _ = write!(s, "; switches {switches}; states {}; took {took_us:.0} us", states.join(","));
+    s
 }
 
 /// A batch's execution on the GPU between its timestamps `begin` and `end`
