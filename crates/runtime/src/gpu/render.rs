@@ -4950,6 +4950,10 @@ static OPEN_BATCH: [std::sync::atomic::AtomicU64; MAX_INST] = [const { std::sync
 static RING_OWNER: [std::sync::atomic::AtomicU64; MAX_INST] = [const { std::sync::atomic::AtomicU64::new(0) }; MAX_INST];
 static DRING_SEGS_OF: [std::sync::atomic::AtomicU64; MAX_INST] = [const { std::sync::atomic::AtomicU64::new(0) }; MAX_INST];
 static RING_BATCH: [std::sync::atomic::AtomicU64; MAX_INST] = [const { std::sync::atomic::AtomicU64::new(0) }; MAX_INST];
+/// SOTC_PERF census: ring copies over an in-flight batch's end-of-pipe
+/// write (labels, timestamps, occlusion dumps the CPU performs at its
+/// completion), and of them those that did not wait for it.
+pub static UPLOAD_ACTIONS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 /// Ring copies that forwarded an older batch's writes (`tune upload_late`).
 pub static UPLOAD_LATE_N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// SOTC_PERF census: draws prepared by their recorder for want of a
@@ -12848,6 +12852,10 @@ impl Renderer {
         let tf = tsc();
         let in_flight = writeback_in_flight(base, size);
         bpart(11, tf);
+        // (SOTC_PERF census, `UPLOAD_ACTIONS`: an in-flight batch's
+        // end-of-pipe write over the range, and whether this copy waits.)
+        let act = perf_on() && inflight_maybe(base, size) && COMPLETIONS.lock().iter().any(|c| c.actions.iter().any(|a| a.overlaps(base, size)));
+        let mut waited = false;
         if in_flight {
             let oldest = self.forward_oldest();
             let mut forward = true;
@@ -12862,7 +12870,10 @@ impl Renderer {
             let mut reserve = 0u64;
             for c in COMPLETIONS.lock().iter() {
                 let overlaps = |w: u64, n: u64| w < base + size && base < w + n;
-                if late_on && c.fence != vk::Fence::null() && c.seq < oldest && !c.zc_writes.iter().any(|&(w, n)| overlaps(w, n)) && c.writebacks.iter().any(|&(w, _, n)| overlaps(w, n)) {
+                // (Not over the batch's end-of-pipe actions: values the CPU
+                // writes at its completion, which no device copy holds - the
+                // mirror's fills refuse those too, `mirror_forwards_keep`.)
+                if late_on && c.fence != vk::Fence::null() && c.seq < oldest && !c.zc_writes.iter().any(|&(w, n)| overlaps(w, n)) && !c.actions.iter().any(|a| a.overlaps(base, size)) && c.writebacks.iter().any(|&(w, _, n)| overlaps(w, n)) {
                     let mut res = reserve;
                     let mut fr = foreign.clone();
                     let late = c.dev_writes.iter().filter(|&&(w, _, _, n)| overlaps(w, n)).all(|&(_, b, off, n)| match self.dev_copy_intact(c, b, off, n) {
@@ -12929,6 +12940,7 @@ impl Renderer {
             if !forward {
                 inflight.clear();
                 self.flushes[1] += 1;
+                waited = true;
                 let t0 = std::time::Instant::now();
                 wait_overlapping(base, size);
                 self.prof[0] += t0.elapsed();
@@ -12944,6 +12956,12 @@ impl Renderer {
                     UPLOAD_WAITS[i].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     UPLOAD_WAITS[i + 1].fetch_add(t0.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
                 }
+            }
+        }
+        if act {
+            UPLOAD_ACTIONS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if !waited {
+                UPLOAD_ACTIONS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
         }
         if devcopy {

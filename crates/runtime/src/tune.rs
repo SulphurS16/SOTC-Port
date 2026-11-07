@@ -2419,7 +2419,7 @@ const TABLE: [(&str, &str, i64); 330] = [
     ("vbind_pages", "SOTC_VBIND_PAGES", 1),
     ("est_epoch", "SOTC_EST_EPOCH", 0),
     ("fwd_foreign", "SOTC_FWD_FOREIGN", 0),
-    ("upload_late", "SOTC_UPLOAD_LATE", 1),
+    ("upload_late", "SOTC_UPLOAD_LATE", 0),
 ];
 const UNSET: i64 = i64::MIN;
 static VALUES: [AtomicI64; TABLE.len()] = [const { AtomicI64::new(UNSET) }; TABLE.len()];
