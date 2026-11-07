@@ -12892,6 +12892,13 @@ impl Renderer {
                     if late {
                         (reserve, foreign) = (res, fr);
                         UPLOAD_LATE_N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        // (The first ones logged: which batch's copies a ring
+                        // copy took, for the device losses with this on.)
+                        static LOGGED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+                        if LOGGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 200 {
+                            let w: Vec<String> = c.dev_writes.iter().filter(|&&(w, _, _, n)| overlaps(w, n)).map(|&(w, b, o, n)| format!("{w:#x}+{n:#x} at {:#x}+{o:#x}", vk::Handle::as_raw(b))).collect();
+                            crate::info!("upload_late: copy of {base:#x}+{size:#x} for shader {:#x} (batch {}) forwards batch {} (oldest forwardable {oldest}, reserve {res:#x}, dring used {:#x}): {}", self.cx.cur_shader, self.open_seq, c.seq, self.cx.dring.used, w.join(", "));
+                        }
                         inflight.extend(c.dev_writes.iter().filter(|&&(w, _, _, n)| overlaps(w, n)).copied());
                         continue;
                     }
