@@ -18,6 +18,7 @@ mod audio;
 mod compile_bench;
 mod selftest;
 mod importtest;
+mod faultbench;
 mod config;
 mod debug_mem;
 mod devcon;
@@ -182,6 +183,10 @@ fn parse_args() -> Config {
             "--queue-probe" => {
                 let rest: Vec<String> = args.by_ref().collect();
                 std::process::exit(queueprobe::run(&rest));
+            }
+            "--fault-bench" => {
+                let rest: Vec<String> = args.by_ref().collect();
+                std::process::exit(faultbench::run(&rest));
             }
             "--decode-at9" => {
                 let i = args.next().expect("--decode-at9 <in.at9> <out.wav>");

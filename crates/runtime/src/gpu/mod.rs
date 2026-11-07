@@ -1290,7 +1290,7 @@ fn gfx_thread() {
                 let ((hp, hs), (dp, ds)) = r.ring_peaks();
                 crate::info!("rings since last report: host peak {} of {} MiB per segment, device peak {} of {} MiB", hp >> 20, hs >> 20, dp >> 20, ds >> 20);
                 let mips: Vec<String> = render::GPU_MIP_STAT_NAMES.iter().zip(render::GPU_MIP_STATS.iter()).map(|(n, v)| format!("{n} {}", v.load(Ordering::Relaxed))).collect();
-                crate::info!("GPU mip-chain/BC texture path: {}", mips.join(", "));
+                crate::info!("GPU mip-chain/BC texture path: {}; sources read from their host-ring copy (`tune detile_ring_src`) {}", mips.join(", "), render::DETILE_RING_SOURCES.load(Ordering::Relaxed));
                 let vols: Vec<String> = render::VOLUME_STAT_NAMES.iter().zip(render::VOLUME_STATS.iter()).map(|(n, v)| format!("{n} {}", v.load(Ordering::Relaxed))).collect();
                 crate::info!("thick volume textures on the GPU (left to the CPU by reason): {} ({} MiB)", vols.join(", "), render::VOLUME_EDGE_BYTES.load(Ordering::Relaxed) >> 20);
                 let (clean, dirty) = (r.mem().writes.clean, r.mem().writes.dirty);

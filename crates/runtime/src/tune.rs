@@ -2104,8 +2104,16 @@ pub const UPLOAD_ACTIONS: usize = 330;
 /// the graphics CP waited 34-57 ms for it in frames of 120-270 ms (run
 /// 20261107-201020, `timeline hitch 120`).
 pub const TEX_UNLOCKED: usize = 331;
+/// GPU detiling reads a texture's guest data from its host-ring copy itself
+/// (`SOTC_DETILE_RING_SRC`, 1; `render::guest_surface_source`) instead of a
+/// device-ring copy of it, which took as much of the device ring again as
+/// the detiled result: a recording worker's draw binding three new 2048x2048
+/// BC textures (5.4 MB each) overflowed its 32 MiB segment even after the
+/// retry in a fresh batch, and the third was detiled on the CPU, 3-7 ms with
+/// the image state held (368 times in a flight, run 20261107-214057's log).
+pub const DETILE_RING_SRC: usize = 332;
 
-const TABLE: [(&str, &str, i64); 332] = [
+const TABLE: [(&str, &str, i64); 333] = [
     ("inbatch", "SOTC_INBATCH_WAITS", 1),
     ("batch_max", "SOTC_BATCH_MAX", 128),
     ("batch_idle", "SOTC_BATCH_IDLE", 16),
@@ -2438,6 +2446,7 @@ const TABLE: [(&str, &str, i64); 332] = [
     ("upload_late", "SOTC_UPLOAD_LATE", 0),
     ("upload_actions", "SOTC_UPLOAD_ACTIONS", 1),
     ("tex_unlocked", "SOTC_TEX_UNLOCKED", 1),
+    ("detile_ring_src", "SOTC_DETILE_RING_SRC", 1),
 ];
 const UNSET: i64 = i64::MIN;
 static VALUES: [AtomicI64; TABLE.len()] = [const { AtomicI64::new(UNSET) }; TABLE.len()];

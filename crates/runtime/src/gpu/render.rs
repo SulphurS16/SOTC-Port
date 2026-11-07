@@ -4864,6 +4864,10 @@ fn tex_unlock(bytes: u64) -> bool {
 /// shared state, and lookups that found their image replaced meanwhile.
 pub static TEX_UNLOCKS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
 
+/// SOTC_PERF (`tune detile_ring_src`): GPU detiling sources read from their
+/// host-ring copy.
+pub static DETILE_RING_SOURCES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 fn cs_separate() -> bool {
     CS_SEPARATE.load(std::sync::atomic::Ordering::Relaxed)
 }
@@ -17543,6 +17547,25 @@ impl Renderer {
         let element_ok = if block == 1 { format_class(key.format) * 8 == bpp } else { bc_block_bits(key.format) == Some(bpp) };
         if !Self::gpu_remap_eligible(bpp) || key.ty3d || !element_ok || crate::tune::get(crate::tune::GPU_TEXTURES) == 0 {
             mip_stat(1);
+            // (The first ones, and one in 500 after: what the CPU detiles.)
+            static LOGGED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            let n = LOGGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if n < 24 || n % 500 == 0 {
+                crate::info!(
+                    "GPU mip-chain path declined (element): texture {:#x} {}x{}x{} dfmt {} nfmt {} tiling {} levels {} as {:?} (bpp {bpp}, block {block}, eligible {}, 3D {}, element match {element_ok})",
+                    t.base,
+                    t.width,
+                    t.height,
+                    key.layers,
+                    t.dfmt,
+                    t.nfmt,
+                    t.tiling_index,
+                    key.levels,
+                    key.format,
+                    Self::gpu_remap_eligible(bpp),
+                    key.ty3d
+                );
+            }
             return Ok(false);
         }
         let layers = key.layers.max(1);
@@ -17611,7 +17634,34 @@ impl Renderer {
                 return Ok(false);
             }
         };
-        let Some((zbuf, zoff)) = self.guest_surface_source(t.base, bytes, true)? else {
+        let src = self.guest_surface_source(t.base, bytes, true, true)?;
+        if src.is_none() {
+            // (The first ones, then one in 50: why a texture's GPU detiling
+            // found no source -- SOTC_PERF diagnostics.)
+            static LOGGED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            let n = LOGGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if n < 24 || n % 50 == 0 {
+                let later = self.later_copyins(t.base, bytes.next_multiple_of(4));
+                crate::info!(
+                    "GPU mip-chain path declined (binding): texture {:#x} {}x{}x{} dfmt {} {} KiB on instance {}; host ring {:#x} of {:#x} left, device ring {:#x} of {:#x}; retried {}; later copy-ins {}; pressure {}",
+                    t.base,
+                    t.width,
+                    t.height,
+                    layers,
+                    t.dfmt,
+                    bytes >> 10,
+                    self.inst,
+                    self.cx.ring.remaining(),
+                    self.cx.ring.segment_size(),
+                    self.cx.dring.remaining(),
+                    self.cx.dring.segment_size(),
+                    self.cx.desc_retry,
+                    later,
+                    self.pressure
+                );
+            }
+        }
+        let Some((zbuf, zoff)) = src else {
             mip_stat(4);
             return Ok(false);
         };
@@ -17785,9 +17835,11 @@ impl Renderer {
 
     /// Where GPU detiling reads guest surface [base, base+bytes): the
     /// imported guest memory in place, or without the import a device-ring
-    /// copy staged now (pending GPU writes forwarded, see `upload_guest`).
-    /// None: not possible (the caller detiles on the CPU).
-    fn guest_surface_source(&mut self, base: u64, bytes: u64, retry: bool) -> Result<Option<(vk::Buffer, u64)>, String> {
+    /// copy staged now (pending GPU writes forwarded, see `upload_guest`);
+    /// `read_only` (the GPU only reads it) with `tune detile_ring_src`, the
+    /// host-ring copy itself. None: not possible (the caller detiles on the
+    /// CPU).
+    fn guest_surface_source(&mut self, base: u64, bytes: u64, retry: bool, read_only: bool) -> Result<Option<(vk::Buffer, u64)>, String> {
         if ctx().ext_host.is_some() {
             let Some((zbuf, zoff, zrange)) = self.zc_binding(base, bytes) else { return Ok(None) };
             if zrange < bytes || zoff % ctx().limits.min_storage_buffer_offset_alignment.max(4) != 0 {
@@ -17804,13 +17856,17 @@ impl Renderer {
                 return Ok(Some(m));
             }
         }
-        if self.cx.ring.remaining() < size + 4096 || self.cx.dring.remaining() < size + 4096 {
+        // (`tune detile_ring_src`: the host-ring copy is the source itself --
+        // no device-ring copy of it.)
+        let ring_src = read_only && crate::tune::get(crate::tune::DETILE_RING_SRC) != 0;
+        let dneed = if ring_src { 0 } else { size + 4096 };
+        if self.cx.ring.remaining() < size + 4096 || self.cx.dring.remaining() < dneed {
             // (`retry`: a texture's detiling inside descriptor writing. When
             // a fresh batch's rings would hold the copy -- and the detiled
             // result, at most as large -- the command is retried there, as
             // `dring_for_detile` has it, instead of detiling on the CPU:
             // single 2048x2048 BC textures took 3-18 ms there in loads.)
-            let fresh = size + 4096 <= self.cx.ring.segment_size() && 2 * size + 8192 <= self.cx.dring.segment_size();
+            let fresh = size + 4096 <= self.cx.ring.segment_size() && size + 4096 + dneed <= self.cx.dring.segment_size();
             if retry && fresh && !self.cx.desc_retry && (self.cx.ring.remaining() < self.cx.ring.segment_size() || self.cx.dring.remaining() < self.cx.dring.segment_size()) {
                 return Err(format!("ring full: {size:#x} bytes of guest surface for GPU detiling"));
             }
@@ -17820,6 +17876,17 @@ impl Renderer {
         self.begin();
         let up = self.upload_guest(base, size)?;
         self.flush_forwards();
+        if ring_src {
+            if self.cx.batch != batch {
+                return Ok(None);
+            }
+            // (The forwards just recorded, and the copy thread's copy -- in
+            // before the batch is submitted -- ahead of the kernel's reads.)
+            self.end_rendering();
+            full_barrier!(self);
+            DETILE_RING_SOURCES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return Ok(Some((self.cx.ring.buffer, up)));
+        }
         let Some(dev) = self.cx.dring.alloc(size) else { return Ok(None) };
         if self.cx.batch != batch {
             return Ok(None);
@@ -18446,7 +18513,7 @@ impl Renderer {
                 (m, n, step)
             }
         };
-        let Some((src, soff)) = self.guest_surface_source(key.base, total, false)? else { return Ok(false) };
+        let Some((src, soff)) = self.guest_surface_source(key.base, total, false, true)? else { return Ok(false) };
         let (set_layout, layout, _, _) = self.remap_pipes()?;
         let pipe = match self.gather8_pipe {
             Some(p) => p,
@@ -18528,7 +18595,7 @@ impl Renderer {
             self.cx.vc_why = "render target tiling";
             self.vcache_bind_ex(key.base, total, false, true)
         } else {
-            self.guest_surface_source(key.base, total, false)?
+            self.guest_surface_source(key.base, total, false, false)?
         };
         let Some((zbuf, zoff)) = dest else { return Ok(false) };
         self.begin();
