@@ -1,6 +1,6 @@
 //! Parallel recording of the graphics queue's long runs (`tune par`: the
 //! recording workers, 0 off; a prototype, measured on replayed frames;
-//! docs/STATUS.md gap 7, C5; adapted in concept from another port's
+//! docs/archive/STATUS-to-2026-11-07.md gap 7, C5; adapted in concept from another port's
 //! `gpu/par.rs`, docs/REFERENCE-DS.md).
 //!
 //! At a command outside the runs it considered, the graphics CP scans the

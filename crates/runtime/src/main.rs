@@ -234,7 +234,7 @@ fn parse_args() -> Config {
     // ballots were fixed it draws the static world whole, and some game
     // paths have static geometry only as XPR sections (a stage jump's
     // Shrine). --no-xpr switches it off (the engine's regular mesh path;
-    // A/B and the old default, docs/STATUS.md gap 1).
+    // A/B and the old default, docs/archive/STATUS-to-2026-11-07.md gap 1).
     // GPU index-buffer culling off (`doIndexBufferCulling`: a compute pass
     // per culled draw writing a compacted index buffer -- the commonest
     // dispatch, each costing the graphics CP descriptors and bindings): the
