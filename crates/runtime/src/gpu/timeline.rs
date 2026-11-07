@@ -292,7 +292,7 @@ fn clock_watch() {
     }
 }
 
-/// While the timeline records: the machine every ~20 ms on track `machine`
+/// While the timeline records: the machine every ~50 ms on track `machine`
 /// (`machine_line`), at a high priority so it looks when the title's threads
 /// cannot run.
 fn machine_watch() {
@@ -301,7 +301,8 @@ fn machine_watch() {
     let mut buf: Vec<u64> = vec![0; 1 << 17];
     let mut prev: Option<(i64, crate::thread::MachineView)> = None;
     loop {
-        std::thread::sleep(std::time::Duration::from_millis(if on() { 20 } else { 50 }));
+        // (Each look is ~4 ms of a processor in the title's set: every 50 ms.)
+        std::thread::sleep(std::time::Duration::from_millis(50));
         if !on() {
             prev = None;
             continue;
