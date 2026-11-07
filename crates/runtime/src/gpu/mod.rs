@@ -1401,7 +1401,16 @@ fn gfx_thread() {
                     crate::info!("CP commits by call site since last report (each closes the batch): {}", cs.join(", "));
                     let mut up: Vec<(String, (u64, u64))> = render::UPLOAD_SITES.lock().take().unwrap_or_default().into_iter().collect();
                     up.sort_by(|x, y| y.1 .1.cmp(&x.1 .1));
-                    crate::info!("texture uploads since last report: {} textures, {} uploads, {} ms reading", up.len(), up.iter().map(|x| x.1 .0).sum::<u64>(), up.iter().map(|x| x.1 .1).sum::<u64>() / 1000);
+                    let tu: [u64; 3] = std::array::from_fn(|i| render::TEX_UNLOCKS[i].swap(0, Ordering::Relaxed));
+                    crate::info!(
+                        "texture uploads since last report: {} textures, {} uploads, {} ms reading; without the shared state (`tune tex_unlocked`): {} hashes, {} reads, {} images replaced meanwhile",
+                        up.len(),
+                        up.iter().map(|x| x.1 .0).sum::<u64>(),
+                        up.iter().map(|x| x.1 .1).sum::<u64>() / 1000,
+                        tu[0],
+                        tu[1],
+                        tu[2]
+                    );
                     for (s, (n, us)) in up.iter().take(8) {
                         crate::info!("  {n:5}x {:7.1} ms  {s}", *us as f64 / 1000.0);
                     }

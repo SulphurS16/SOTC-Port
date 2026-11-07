@@ -4849,6 +4849,21 @@ fn shared_fine() -> bool {
     (cs_separate() && crate::tune::get(crate::tune::SHARED_FINE) != 0) || PAR_RUNNING.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// Textures of this many bytes and more are hashed and read without the
+/// shared state while other renderers record (`tune tex_unlocked`).
+const TEX_UNLOCK_MIN: u64 = 64 << 10;
+
+/// Whether a texture of `bytes` is hashed / read without the shared state
+/// (`tune tex_unlocked`): only while other renderers record in parallel --
+/// alone, nobody waits for it.
+fn tex_unlock(bytes: u64) -> bool {
+    bytes >= TEX_UNLOCK_MIN && shared_fine() && crate::tune::get(crate::tune::TEX_UNLOCKED) != 0
+}
+
+/// SOTC_PERF (`tune tex_unlocked`): textures hashed and read without the
+/// shared state, and lookups that found their image replaced meanwhile.
+pub static TEX_UNLOCKS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
 fn cs_separate() -> bool {
     CS_SEPARATE.load(std::sync::atomic::Ordering::Relaxed)
 }
@@ -10460,6 +10475,10 @@ impl Renderer {
             // GPU wrote there) since the last validation.
             let since = img!(self).images[&key].validated;
             let (written, stamp) = mem!(self).writes.changed_since(t.base, bytes, since.unwrap_or(0));
+            // (The CPU epoch this check answers for, taken with it: the
+            // shared state may be let go before the image is marked checked,
+            // `tune tex_unlocked`.)
+            let checked_epoch = mem!(self).cpu_epoch;
             let mut changed = false;
             let mut h = 0;
             // SOTC_WRITE_WATCH_VERIFY=1: hash anyway and report changes the
@@ -10494,7 +10513,20 @@ impl Renderer {
                         crate::info!("texture {:#x} {}x{} ({} bytes) hashed for GPU writes registered over it: {:x?}", t.base, t.width, t.height, bytes, &runs[..runs.len().min(4)]);
                     }
                 }
+                // (`tune tex_unlocked`: hashed without the shared state while
+                // other renderers record.)
+                let unlock = tex_unlock(bytes);
+                if unlock {
+                    self.release_shared();
+                }
                 h = resources::hash_guest(t.base, bytes);
+                if unlock {
+                    TEX_UNLOCKS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if !img!(self).images.contains_key(&key) {
+                        TEX_UNLOCKS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        return Err(format!("texture {:#x}: its image was replaced while it was hashed", t.base));
+                    }
+                }
                 self.hashed_bytes += bytes;
                 changed = since.is_none() || img!(self).images[&key].uploaded_hash != h;
                 if changed && !written && since.is_some() {
@@ -10519,7 +10551,7 @@ impl Renderer {
             }
             let img = img!(self).images.get_mut(&key).unwrap();
             img.validated = Some(stamp);
-            img.cpu_checked = mem!(self).cpu_epoch;
+            img.cpu_checked = checked_epoch;
         }
         if storage {
             self.sync_alias(key)?;
@@ -12380,6 +12412,11 @@ impl Renderer {
         let mut data: Vec<u8> = Vec::new();
         let mut regions: smallvec::SmallVec<[vk::BufferImageCopy; 16]> = smallvec::SmallVec::new();
         let mut src = Vec::new();
+        // (`tune tex_unlocked`, as `upload_texture`.)
+        if tex_unlock(resources::texture_bytes(t, layers)) {
+            self.release_shared();
+            TEX_UNLOCKS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
         for &(s0, s1) in ranges {
             for (li, l) in lv.iter().enumerate() {
                 let per_layer = l.width as usize * l.height as usize * eb;
@@ -12439,8 +12476,12 @@ impl Renderer {
             full_barrier!(self);
             self.cx.barrier_needed = false;
         }
+        let Some(dst) = img!(self).images.get(&key).map(|i| i.image) else {
+            TEX_UNLOCKS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return Err(format!("texture {:#x}: its image was replaced while its layers were read", t.base));
+        };
         unsafe {
-            REC.cmd_copy_buffer_to_image(self.cx.cmd, buf, img!(self).images[&key].image, vk::ImageLayout::GENERAL, &regions);
+            REC.cmd_copy_buffer_to_image(self.cx.cmd, buf, dst, vk::ImageLayout::GENERAL, &regions);
         }
         unordered!(self);
         self.mark(|| "texture upload (layers)".into());
@@ -12462,6 +12503,14 @@ impl Renderer {
         super::set_phase(super::phase::UPLOAD, t.base);
         let t0 = std::time::Instant::now();
         let tl = super::timeline::mark();
+        // (`tune tex_unlocked`: read and detiled without the shared state
+        // while other renderers record; the image is looked up again for its
+        // copy below.)
+        let unlock = tex_unlock(resources::texture_bytes(t, layers));
+        if unlock {
+            self.release_shared();
+            TEX_UNLOCKS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
         let data = resources::read_texture(t, layers);
         super::timeline::end_long("images", tl, 200, || format!("read {}x{}x{} dfmt {} tiling {} levels {} {} KiB", t.width, t.height, layers, t.dfmt, t.tiling_index, key.levels, data.len() >> 10));
         self.prof[4] += t0.elapsed();
@@ -12518,8 +12567,12 @@ impl Renderer {
             });
             pos += lv.width as u64 * lv.height as u64 * (bpp / 8) as u64 * layers as u64;
         }
+        let Some(dst) = img!(self).images.get(&key).map(|i| i.image) else {
+            TEX_UNLOCKS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return Err(format!("texture {:#x}: its image was replaced while it was read", t.base));
+        };
         unsafe {
-            REC.cmd_copy_buffer_to_image(self.cx.cmd, src, img!(self).images[&key].image, vk::ImageLayout::GENERAL, &regions);
+            REC.cmd_copy_buffer_to_image(self.cx.cmd, src, dst, vk::ImageLayout::GENERAL, &regions);
         }
         // SOTC_DUMP_TEX_MATCH=<w>x<h>:<dfmt>:<nfmt>[;...]: every level of the
         // textures of that size and format as uploaded, block-compressed

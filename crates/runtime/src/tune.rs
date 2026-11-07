@@ -2095,8 +2095,17 @@ pub const UPLOAD_LATE: usize = 329;
 /// 3); 0: only write-backs and in-place writes are waited for, as before
 /// 2026-11-07 (`SOTC_UPLOAD_ACTIONS`; census `UPLOAD_ACTIONS`).
 pub const UPLOAD_ACTIONS: usize = 330;
+/// While other renderers record in parallel (`render::shared_fine`), a
+/// texture's CPU passes over its guest memory -- the hash that decides an
+/// upload, the read and detile of the upload itself -- run without the
+/// shared memory model and image state (`SOTC_TEX_UNLOCKED`, 1; textures of
+/// `render::TEX_UNLOCK_MIN` bytes and more). Streaming at riding speed the
+/// workers' 2048x2048 BC reads took 3-7 ms each with the image state held:
+/// the graphics CP waited 34-57 ms for it in frames of 120-270 ms (run
+/// 20261107-201020, `timeline hitch 120`).
+pub const TEX_UNLOCKED: usize = 331;
 
-const TABLE: [(&str, &str, i64); 331] = [
+const TABLE: [(&str, &str, i64); 332] = [
     ("inbatch", "SOTC_INBATCH_WAITS", 1),
     ("batch_max", "SOTC_BATCH_MAX", 128),
     ("batch_idle", "SOTC_BATCH_IDLE", 16),
@@ -2428,6 +2437,7 @@ const TABLE: [(&str, &str, i64); 331] = [
     ("fwd_foreign", "SOTC_FWD_FOREIGN", 0),
     ("upload_late", "SOTC_UPLOAD_LATE", 0),
     ("upload_actions", "SOTC_UPLOAD_ACTIONS", 1),
+    ("tex_unlocked", "SOTC_TEX_UNLOCKED", 1),
 ];
 const UNSET: i64 = i64::MIN;
 static VALUES: [AtomicI64; TABLE.len()] = [const { AtomicI64::new(UNSET) }; TABLE.len()];
