@@ -7922,8 +7922,12 @@ impl Renderer {
             if perf_on() {
                 slot_wait_split(prev, self.cx.slots[cur].fence, crate::tune::get(crate::tune::SLOT_FENCE) == 0 || gpu_profile_on());
             }
-            // (Slow slot waits, below: the state they began in -- cheap loads.)
-            let at_start = (super::rec::phase_now(), super::copier::counts(), super::par::flags(), *DONE.lock(), super::compute_queues_idle());
+            // (Slow slot waits, below: the state they began in, taken only when
+            // the slot's batch is not done -- atomics alone. Taken on every
+            // rotation with two more locks, it cost ~3% of the graphics
+            // thread's time a command, runs 20261108-050917, -053917.)
+            let done_now = *DONE.lock();
+            let at_start = (done_now < prev).then(|| (super::rec::phase_now(), super::copier::counts(), super::par::flags(), done_now));
             let mut t_sub = std::time::Duration::ZERO;
             // (`tune slot_fence`: once the GPU has finished the slot's batch
             // its command buffers and descriptor pool are free, though the
@@ -7932,7 +7936,7 @@ impl Renderer {
             // others. The host-ring segment this batch writes into waits for
             // the write-backs of the batch that used it before, read from
             // there.)
-            if crate::tune::get(crate::tune::SLOT_FENCE) != 0 && !gpu_profile_on() && *DONE.lock() < prev {
+            if crate::tune::get(crate::tune::SLOT_FENCE) != 0 && !gpu_profile_on() && done_now < prev {
                 super::rec::wait_submitted(prev);
                 t_sub = t0.elapsed();
                 let s = &mut self.cx.slots[cur];
@@ -7966,15 +7970,15 @@ impl Renderer {
             // the GPU idle, runs 20261108-024638.. -034354. The first 40,
             // then 2 a second.)
             let total = t0.elapsed();
-            if total.as_millis() >= 30 {
+            if let Some(((phase, submitted), (queued, copied), flags, done)) = at_start.filter(|_| total.as_millis() >= 30) {
                 static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
                 static BUDGET: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
                 if N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 40 || crate::mem::log_budget(&BUDGET, 2) {
-                    let ((phase, submitted), (queued, copied), flags, done, cq_idle) = at_start;
+                    let cq_idle = super::compute_queues_idle();
                     let ms = |d: std::time::Duration| d.as_secs_f64() * 1e3;
                     let workers: Vec<String> = (0..4).filter(|k| flags >> (4 * k) & 0xF != 0).map(|k| format!("w{k}:{}{}{}{}", if flags >> (4 * k) & 1 != 0 { "j" } else { "" }, if flags >> (4 * k + 1) & 1 != 0 { "r" } else { "" }, if flags >> (4 * k + 2) & 1 != 0 { "t" } else { "" }, if flags >> (4 * k + 3) & 1 != 0 { "s" } else { "" })).collect();
                     crate::info!(
-                        "slow slot wait (renderer {}): {:.1} ms for batch #{prev} (done {done}, submitted {submitted} when it began; its submission {:.1} ms, the slot {:.1}, the segment's earlier batch #{last} {:.1}); then: {}; copies queued {queued} done {copied}; workers [{}] (j job, r recorded, t turn, s submitted); compute queues {}",
+                        "slow slot wait (renderer {}): {:.1} ms for batch #{prev} (done {done}, submitted {submitted} when it began; its submission {:.1} ms, the slot {:.1}, the segment's earlier batch #{last} {:.1}); then: {}; copies queued {queued} done {copied}; workers [{}] (j job, r recorded, t turn, s submitted); compute queues {} after it",
                         self.inst,
                         ms(total),
                         ms(t_sub),
