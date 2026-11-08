@@ -1088,6 +1088,9 @@ fn repeat_note(s: &Stream, from: u64, after: &[u64]) {
 /// replay's summary): runs, chunks handed out, chunks stopped, commands the
 /// workers recorded.
 pub static PAR_STATS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+/// The same chunks handed out and stopped, for SOTC_PERF's per-second line
+/// (`PAR_STATS` is the replay's).
+pub static PAR_SECOND: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
 /// Parallel runs met since the replayed frame's start (reset where an
 /// iteration restores the graphics CP's state; `tune par_runs`), and the
@@ -1230,6 +1233,7 @@ impl CommandProcessor {
         }
         PAR_STATS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         PAR_STATS[1].fetch_add(bounds.len() as u64 - 2, std::sync::atomic::Ordering::Relaxed);
+        PAR_SECOND[0].fetch_add(bounds.len() as u64 - 2, std::sync::atomic::Ordering::Relaxed);
         self.par = Some(Box::new(ParRun { bounds, next: 1, starts: kept, tick_base, pending, waited: 0, run_no, shares, began: Instant::now(), took: [0; 9] }));
     }
 
@@ -1408,6 +1412,7 @@ impl CommandProcessor {
             match done.stopped {
                 Some((p, skip)) => {
                     PAR_STATS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    PAR_SECOND[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     s.set_cur(p);
                     self.multi_skip = if skip > 0 { (p, skip) } else { (0, 0) };
                     return;

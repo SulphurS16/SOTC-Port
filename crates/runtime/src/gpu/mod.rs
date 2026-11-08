@@ -2522,7 +2522,18 @@ fn perf_log(prev: &mut Option<PerfSnap>) {
             // (Shader stages prepared ahead: used, none made, invalid.)
             let pa: [u64; 44] = std::array::from_fn(|i| prepahead::STATS[i].swap(0, Ordering::Relaxed));
             let wt: [u64; 3] = std::array::from_fn(|i| prepahead::WORKER_TAKES[i].swap(0, Ordering::Relaxed));
-            crate::info!("recording workers' prepared results/s: taken {}, none for the command {}, another key at its position {}; left to them by the prepare thread {}", wt[0], wt[1], wt[2], prepahead::LEFT_TO_WORKERS.swap(0, Ordering::Relaxed));
+            crate::info!(
+                "recording workers' prepared results/s: taken {}, none for the command {}, another key at its position {}; left to them by the prepare thread {}; chunks {}, stopped {} ({} at a ring reservation); upload estimate's texture re-checks: unchanged {}, changed {}",
+                wt[0],
+                wt[1],
+                wt[2],
+                prepahead::LEFT_TO_WORKERS.swap(0, Ordering::Relaxed),
+                cp::PAR_SECOND[0].swap(0, Ordering::Relaxed),
+                cp::PAR_SECOND[1].swap(0, Ordering::Relaxed),
+                render::RESERVE_STOPS.swap(0, Ordering::Relaxed),
+                render::EST_RECHECKS[0].swap(0, Ordering::Relaxed),
+                render::EST_RECHECKS[1].swap(0, Ordering::Relaxed)
+            );
             if pa.iter().any(|&n| n != 0) {
                 recorder.push_str(&format!("; prepared ahead: {} used, {} without a result ({} none yet, {} none matching), {} invalid, {} dropped unused; CP writes into command memory {}, command reads after a CP write into them {}", pa[0], pa[1], pa[3], pa[4], pa[2], pa[24], pa[5], pa[6]));
                 if pa[1] != 0 {

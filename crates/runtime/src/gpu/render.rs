@@ -6718,6 +6718,12 @@ pub static GUARD_EXACT_SKIPS: std::sync::atomic::AtomicU64 = std::sync::atomic::
 /// SOTC_PERF: `reserve`'s submissions by the ring that was short (host,
 /// device): count, largest request, submissions of an empty batch.
 pub static RESERVE_WHY: [[std::sync::atomic::AtomicU64; 3]; 2] = [const { [const { std::sync::atomic::AtomicU64::new(0) }; 3] }; 2];
+/// Recording workers' chunks stopped at a ring reservation (`reserve`: the
+/// batch would need a submit before the worker's turn; SOTC_PERF).
+pub static RESERVE_STOPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// `tune est_validate`: textures the upload estimate re-checked, found
+/// unchanged (no upload counted) and changed (SOTC_PERF).
+pub static EST_RECHECKS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
 /// SOTC_PERF: CPU-sourced texture hashes by reason (first validation, pages
 /// the CPU wrote, GPU writes registered over the texture): count, bytes.
@@ -13572,6 +13578,9 @@ impl Renderer {
         let empty = self.cx.ring.remaining() == self.cx.ring.segment_size() && self.cx.dring.remaining() == self.cx.dring.segment_size();
         if !empty && (self.cx.ring.remaining() < need_host || self.cx.dring.remaining() < need_dev) {
             self.flushes[2] += 1;
+            if worker_blocked() {
+                RESERVE_STOPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
             if perf_on() {
                 let by_dev = self.cx.ring.remaining() >= need_host;
                 let r = &RESERVE_WHY[by_dev as usize];
@@ -13673,7 +13682,41 @@ impl Renderer {
                                     || (!img.gpu_written && img.cpu_checked != u64::MAX && img.cpu_checked >= required && img.validated.is_some_and(|v| !writes.gpu_written_since(t.base, bytes, v)))
                             })
                         });
-                        if ready {
+                        // (`tune est_validate`: the one image here, CPU-sourced,
+                        // with the key the lookup will use and validated before:
+                        // only its re-check in this CPU epoch is due. The write
+                        // tracker answers now, as the lookup would, over the same
+                        // bytes, and the image is marked as the lookup marks it --
+                        // unchanged, it needs no upload and counts nothing.)
+                        let recheck = (!ready && crate::tune::get(crate::tune::EST_VALIDATE) != 0)
+                            .then(|| {
+                                let ks = im.by_base.get(&t.base)?;
+                                let k = *ks.first().filter(|_| ks.len() == 1)?;
+                                let fmt = desc::vk_format(t.dfmt, t.nfmt).map(canonical)?;
+                                let ty3d = t.ty == desc::T_3D;
+                                let img = &im.images[&k];
+                                (!img.gpu_written && k.width == t.width && k.height == t.height && k.layers == layers && k.ty3d == ty3d && k.format == fmt).then_some(())?;
+                                img.validated.map(|v| (k, v))
+                            })
+                            .flatten();
+                        let mut validated_now = false;
+                        if let Some((k, v)) = recheck {
+                            let (written, stamp) = mem!(self).writes.changed_since(t.base, bytes, v);
+                            if !written {
+                                let (cpu_epoch, epoch) = {
+                                    let m = mem!(self);
+                                    (m.cpu_epoch, m.epoch)
+                                };
+                                if let Some(img) = img!(self).images.get_mut(&k) {
+                                    img.validated = Some(stamp);
+                                    img.cpu_checked = cpu_epoch;
+                                    img.upload_batch = epoch;
+                                    validated_now = true;
+                                }
+                            }
+                            EST_RECHECKS[!validated_now as usize].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        }
+                        if ready || validated_now {
                             let cpu_epoch = mem!(self).cpu_epoch;
                             let ready_bases = &mut img!(self).ready_bases;
                             if ready_bases.len() > 1 << 14 {
