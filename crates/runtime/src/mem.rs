@@ -314,8 +314,24 @@ pub static HARVEST_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU
 /// GetWriteWatch calls of 200 us and more, of 1 ms and more, and the time
 /// those took (ns) (SOTC_PERF; the first slow ones are logged); then
 /// harvests that waited 100 us or more for the harvest locks and the time
-/// they waited (ns).
-pub static HARVEST_SLOW: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+/// they waited (ns); the slow calls' own CPU (TSC ticks, `tune ww_cycles`).
+pub static HARVEST_SLOW: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
+
+/// This thread's CPU so far in TSC ticks (QueryThreadCycleTime): beside the
+/// wall time it tells a kernel call that worked from one that waited (for a
+/// lock in the kernel, or for a processor).
+pub fn thread_cycles() -> u64 {
+    use windows_sys::Win32::System::Threading::GetCurrentThread;
+    use windows_sys::Win32::System::WindowsProgramming::QueryThreadCycleTime;
+    let mut c = 0u64;
+    unsafe { QueryThreadCycleTime(GetCurrentThread(), &mut c) };
+    c
+}
+
+/// TSC ticks as ms.
+pub fn ticks_ms(t: u64) -> f64 {
+    t as f64 * 1e3 / crate::hle::kernel::time::tsc_hz_or(2_592_000_000).max(1) as f64
+}
 
 /// Held while host code writes guest memory and then forgets those writes
 /// (`reset_write_watch`), so a harvest never sees the writes alone (`tune
@@ -374,18 +390,23 @@ pub fn harvest_writes(addr: u64, len: u64, buf: &mut Vec<usize>, out: &mut Vec<u
             HARVEST_SLOW[3].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             HARVEST_SLOW[4].fetch_add(waited, std::sync::atomic::Ordering::Relaxed);
         }
+        let cyc = crate::tune::get(crate::tune::WW_CYCLES) != 0;
+        let c0 = if cyc { thread_cycles() } else { 0 };
         let r = unsafe { GetWriteWatch(WRITE_WATCH_FLAG_RESET, lo as _, (hi - lo) as usize, buf.as_mut_ptr() as *mut *mut core::ffi::c_void, &mut count, &mut granularity) };
         let ns = t0.elapsed().as_nanos() as u64;
         HARVEST_NS.fetch_add(ns, std::sync::atomic::Ordering::Relaxed);
         if ns >= 200_000 {
             use std::sync::atomic::Ordering::Relaxed;
+            let c = if cyc { thread_cycles().wrapping_sub(c0) } else { 0 };
             let n = HARVEST_SLOW[0].fetch_add(1, Relaxed);
             HARVEST_SLOW[1].fetch_add((ns >= 1_000_000) as u64, Relaxed);
             HARVEST_SLOW[2].fetch_add(ns, Relaxed);
+            HARVEST_SLOW[5].fetch_add(c, Relaxed);
             // (What was asked and found: the time is the kernel's. The
             // first 40, then those of 1 ms and more, 3 a second.)
             if n < 40 || (ns >= 1_000_000 && log_budget(&SLOW_QUERY_LOG, 3)) {
-                crate::info!("write-watch query {lo:#x}+{:#x} took {} us, {} pages found written", hi - lo, ns / 1000, count.min(cap));
+                let own = if cyc { format!(" (its thread's CPU {:.0} us)", ticks_ms(c) * 1e3) } else { String::new() };
+                crate::info!("write-watch query {lo:#x}+{:#x} took {} us{own}, {} pages found written", hi - lo, ns / 1000, count.min(cap));
             }
         }
         r
@@ -620,6 +641,23 @@ thread_local! {
     /// watches (`before_map_change`, `unmap_vmas`), decommits, commits, the
     /// direct mappings' aliasing check.
     static MAP_PHASES: std::cell::Cell<[u64; 6]> = const { std::cell::Cell::new([0; 6]) };
+    /// This thread's own CPU in its decommits and commits since
+    /// `map_cpu_take`, TSC ticks (`thread_cycles`).
+    static MAP_CPU: std::cell::Cell<[u64; 2]> = const { std::cell::Cell::new([0; 2]) };
+}
+
+/// Adds `ticks` of this thread's CPU to its decommits (0) or commits (1).
+fn map_cpu(i: usize, ticks: u64) {
+    MAP_CPU.with(|p| {
+        let mut a = p.get();
+        a[i] += ticks;
+        p.set(a);
+    });
+}
+
+/// This thread's CPU in decommits and commits since the last take (ticks).
+pub fn map_cpu_take() -> [u64; 2] {
+    MAP_CPU.with(|p| p.replace([0; 2]))
 }
 
 /// Adds the time since `t0` to this thread's map phase `i` (`MAP_PHASES`).
@@ -642,8 +680,10 @@ pub fn map_phases_take() -> [u64; 6] {
 }
 
 /// `sceKernelBatchMap` calls of 2 ms and more since the previous report:
-/// calls, their ns, and their ns by map phase (`MAP_PHASES`).
-pub static SLOW_BATCH_MAPS: [std::sync::atomic::AtomicU64; 8] = [const { std::sync::atomic::AtomicU64::new(0) }; 8];
+/// calls, their ns, and their ns by map phase (`MAP_PHASES`); then their
+/// thread's own CPU in them, in their decommits and in their commits (TSC
+/// ticks, `MAP_CPU`).
+pub static SLOW_BATCH_MAPS: [std::sync::atomic::AtomicU64; 11] = [const { std::sync::atomic::AtomicU64::new(0) }; 11];
 
 /// `slow_map_op`'s counters: operations timed, those of 1 ms and more, their
 /// microseconds holding the mappings and settling write-backs.
@@ -662,10 +702,10 @@ pub fn map_hold_report() -> Option<String> {
     let mut last = LAST.lock();
     let d: [u64; 13] = std::array::from_fn(|k| now[k].wrapping_sub(last[k]));
     *last = now;
-    let sb: [u64; 8] = std::array::from_fn(|k| SLOW_BATCH_MAPS[k].swap(0, Relaxed));
+    let sb: [u64; 11] = std::array::from_fn(|k| SLOW_BATCH_MAPS[k].swap(0, Relaxed));
     let slow = if sb[0] != 0 {
         format!(
-            "; sceKernelBatchMap calls of 2 ms or more {} ({:.1} ms: waiting for the mappings {:.1}, lazy write-backs and watches {:.1}, decommits {:.1}, commits {:.1}, aliasing checks {:.1}, map-change notes and flexible reads {:.1})",
+            "; sceKernelBatchMap calls of 2 ms or more {} ({:.1} ms: waiting for the mappings {:.1}, lazy write-backs and watches {:.1}, decommits {:.1}, commits {:.1}, aliasing checks {:.1}, map-change notes and flexible reads {:.1}; their thread's own CPU {:.1}: in decommits {:.1}, in commits {:.1})",
             sb[0],
             sb[1] as f64 / 1e6,
             sb[2] as f64 / 1e6,
@@ -673,7 +713,10 @@ pub fn map_hold_report() -> Option<String> {
             sb[4] as f64 / 1e6,
             sb[5] as f64 / 1e6,
             sb[6] as f64 / 1e6,
-            sb[7] as f64 / 1e6
+            sb[7] as f64 / 1e6,
+            ticks_ms(sb[8]),
+            ticks_ms(sb[9]),
+            ticks_ms(sb[10])
         )
     } else {
         String::new()
@@ -698,10 +741,10 @@ pub fn map_hold_report() -> Option<String> {
         }
     };
     // (`tune decommit_async`: the decommit thread's work since the last line.)
-    let dc: [u64; 5] = std::array::from_fn(|k| DECOMMIT_STATS[k].swap(0, Relaxed));
+    let dc: [u64; 6] = std::array::from_fn(|k| DECOMMIT_STATS[k].swap(0, Relaxed));
     let slow = if dc.iter().any(|&n| n != 0) {
         let queued = DECOMMITS.try_lock().map_or(0, |g| g.len());
-        format!("{slow}; decommit thread: ranges queued {} ({} MiB), pieces {} ({:.1} ms), ranges commits settled themselves {}, queued now {queued}", dc[0], dc[1] >> 20, dc[2], dc[3] as f64 / 1e6, dc[4])
+        format!("{slow}; decommit thread: ranges queued {} ({} MiB), pieces {} ({:.1} ms, its CPU {:.1}), ranges commits settled themselves {}, queued now {queued}", dc[0], dc[1] >> 20, dc[2], dc[3] as f64 / 1e6, ticks_ms(dc[5]), dc[4])
     } else {
         slow
     };
@@ -764,6 +807,7 @@ fn host_decommit(addr: u64, size: u64) {
 fn decommit_pieces(addr: u64, size: u64) {
     let piece = (crate::tune::get(crate::tune::DECOMMIT_PIECE_KIB).max(0) as u64) << 10;
     let piece = if piece == 0 { size } else { piece };
+    let c0 = thread_cycles();
     let mut a = addr;
     while a < addr + size {
         let n = piece.min(addr + size - a);
@@ -772,6 +816,7 @@ fn decommit_pieces(addr: u64, size: u64) {
         }
         a += n;
     }
+    map_cpu(0, thread_cycles().wrapping_sub(c0));
 }
 
 /// Host ranges unmapped and not decommitted yet (`tune decommit_async`), in
@@ -782,8 +827,9 @@ static DECOMMITS: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
 static DECOMMIT_CV: parking_lot::Condvar = parking_lot::Condvar::new();
 static DECOMMIT_STARTED: std::sync::Once = std::sync::Once::new();
 /// SOTC_PERF: ranges queued for the decommit thread and their bytes; its
-/// pieces and their ns; ranges commits settled themselves.
-pub static DECOMMIT_STATS: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+/// pieces and their ns; ranges commits settled themselves; the pieces' own
+/// CPU (TSC ticks).
+pub static DECOMMIT_STATS: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
 
 fn decommit_thread() {
     crate::log::set_thread_name("mem-decommit");
@@ -800,11 +846,13 @@ fn decommit_thread() {
         let piece = (crate::tune::get(crate::tune::DECOMMIT_PIECE_KIB).max(0) as u64) << 10;
         let n = if piece == 0 { hi - lo } else { piece.min(hi - lo) };
         let t0 = std::time::Instant::now();
+        let c0 = thread_cycles();
         unsafe {
             VirtualFree(lo as _, n as usize, MEM_DECOMMIT);
         }
         DECOMMIT_STATS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         DECOMMIT_STATS[3].fetch_add(t0.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+        DECOMMIT_STATS[5].fetch_add(thread_cycles().wrapping_sub(c0), std::sync::atomic::Ordering::Relaxed);
         if lo + n >= hi {
             g.remove(0);
         } else {
@@ -967,7 +1015,10 @@ impl MemState {
         let unmapped = t0.elapsed();
         if kind != VmaKind::Reserved {
             let tc = std::time::Instant::now();
-            host_commit(addr, size, prot)?;
+            let c0 = thread_cycles();
+            let r = host_commit(addr, size, prot);
+            map_cpu(1, thread_cycles().wrapping_sub(c0));
+            r?;
             map_phase(3, tc);
             crate::exception::arm_data_watch(addr, addr + size, prot);
         }

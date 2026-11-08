@@ -1344,9 +1344,12 @@ impl CommandProcessor {
             // (This CP's state here is the exact one at chunk i's start: it
             // recorded what came before, or took over the end state of the
             // chunk before. `tune par_check`.)
-            if crate::tune::get(crate::tune::PAR_CHECK) != 0 {
+            // (A run planned before `par_check` was switched on kept no start
+            // states: nothing to compare -- indexing them aborted the process,
+            // run 20261108-122228.)
+            if let Some(planned) = (crate::tune::get(crate::tune::PAR_CHECK) != 0).then(|| self.par.as_ref().unwrap().starts.get(i - 1).cloned()).flatten() {
                 let exact = self.snapshot();
-                let planned = &self.par.as_ref().unwrap().starts[i - 1];
+                let planned = &planned;
                 let d = snap_diff(&exact, planned);
                 if !d.is_empty() {
                     let n = PAR_START_MISMATCH.fetch_add(1, std::sync::atomic::Ordering::Relaxed);

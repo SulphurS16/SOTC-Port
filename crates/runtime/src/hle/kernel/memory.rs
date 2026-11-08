@@ -158,7 +158,9 @@ fn batch_map(entries: *const BatchEntry, n: i32, out: *mut i32, flags: i32) -> i
     // streaming the title's job workers spent 10-40 ms of a hitch frame in
     // this call, single calls up to 17 ms, runs 20261107-201020, -215657.)
     let t_all = std::time::Instant::now();
+    let c_all = mem::thread_cycles();
     mem::map_phases_take();
+    mem::map_cpu_take();
     let mut ops = [0u32; 5];
     let mut bytes = 0u64;
     for i in 0..n.max(0) as usize {
@@ -201,12 +203,19 @@ fn batch_map(entries: *const BatchEntry, n: i32, out: *mut i32, flags: i32) -> i
     if total.as_micros() >= 2000 {
         use std::sync::atomic::Ordering::Relaxed;
         let ph = mem::map_phases_take();
+        // (The thread's own CPU in the call: a call that took long on little
+        // CPU waited -- for a lock in the kernel, or for a processor.)
+        let own = mem::thread_cycles().wrapping_sub(c_all);
+        let cpu = mem::map_cpu_take();
         let s = &mem::SLOW_BATCH_MAPS;
         s[0].fetch_add(1, Relaxed);
         s[1].fetch_add(total.as_nanos() as u64, Relaxed);
         for k in 0..6 {
             s[2 + k].fetch_add(ph[k], Relaxed);
         }
+        s[8].fetch_add(own, Relaxed);
+        s[9].fetch_add(cpu[0], Relaxed);
+        s[10].fetch_add(cpu[1], Relaxed);
         // (The first 200, then 2 a second.)
         static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         static BUDGET: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -214,7 +223,7 @@ fn batch_map(entries: *const BatchEntry, n: i32, out: *mut i32, flags: i32) -> i
             let ms = |ns: u64| ns as f64 / 1e6;
             let rest = (total.as_nanos() as u64).saturating_sub(ph.iter().sum());
             crate::info!(
-                "mem: sceKernelBatchMap of {n} entries (map {}, unmap {}, protect {}, flexible {}; {} KiB) took {:.1} ms: waiting for the mappings {:.1}, lazy write-backs and watches {:.1}, decommits {:.1}, commits {:.1}, aliasing checks {:.1}, map-change notes and flexible reads {:.1}, the rest {:.1}",
+                "mem: sceKernelBatchMap of {n} entries (map {}, unmap {}, protect {}, flexible {}; {} KiB) took {:.1} ms: waiting for the mappings {:.1}, lazy write-backs and watches {:.1}, decommits {:.1}, commits {:.1}, aliasing checks {:.1}, map-change notes and flexible reads {:.1}, the rest {:.1}; its thread's own CPU {:.1} (in decommits {:.1}, in commits {:.1})",
                 ops[0],
                 ops[1],
                 ops[2] + ops[4],
@@ -227,7 +236,10 @@ fn batch_map(entries: *const BatchEntry, n: i32, out: *mut i32, flags: i32) -> i
                 ms(ph[3]),
                 ms(ph[4]),
                 ms(ph[5]),
-                ms(rest)
+                ms(rest),
+                mem::ticks_ms(own),
+                mem::ticks_ms(cpu[0]),
+                mem::ticks_ms(cpu[1])
             );
         }
     }

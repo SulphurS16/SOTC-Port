@@ -2153,8 +2153,19 @@ pub const DECOMMIT_ASYNC_KIB: usize = 337;
 /// call; measured with `decommit_async` at 256, see there): the kernel's other callers -- page faults, our write-watch
 /// queries -- get the address space between them (`mem::decommit_pieces`).
 pub const DECOMMIT_PIECE_KIB: usize = 338;
+/// Write-watch queries timed by their thread's CPU too (`SOTC_WW_CYCLES`, 0;
+/// diagnostic: two QueryThreadCycleTime calls a query): a slow query that
+/// used little CPU waited (for the address space, or for a processor).
+pub const WW_CYCLES: usize = 339;
+/// Pending fast clears and reloads from guest memory taken in program order
+/// (`SOTC_META_ORDER`, 1; `render::apply_meta_clears`, `refresh_from_guest`):
+/// a recording worker meeting one stops its chunk there and the graphics CP
+/// takes it in order. 0 (A/B only): the first renderer to meet it takes it --
+/// a later chunk's worker cleared the sun cascades after an earlier chunk had
+/// drawn into them, one frame in ~10 lit as if no shadow fell (2026-11-08).
+pub const META_ORDER: usize = 340;
 
-const TABLE: [(&str, &str, i64); 339] = [
+const TABLE: [(&str, &str, i64); 341] = [
     ("inbatch", "SOTC_INBATCH_WAITS", 1),
     ("batch_max", "SOTC_BATCH_MAX", 128),
     ("batch_idle", "SOTC_BATCH_IDLE", 64),
@@ -2494,6 +2505,8 @@ const TABLE: [(&str, &str, i64); 339] = [
     ("decommit_async", "SOTC_DECOMMIT_ASYNC", 0),
     ("decommit_async_kib", "SOTC_DECOMMIT_ASYNC_KIB", 256),
     ("decommit_piece_kib", "SOTC_DECOMMIT_PIECE_KIB", 0),
+    ("ww_cycles", "SOTC_WW_CYCLES", 0),
+    ("meta_order", "SOTC_META_ORDER", 1),
 ];
 const UNSET: i64 = i64::MIN;
 static VALUES: [AtomicI64; TABLE.len()] = [const { AtomicI64::new(UNSET) }; TABLE.len()];

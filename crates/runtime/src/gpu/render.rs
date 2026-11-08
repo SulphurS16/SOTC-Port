@@ -42,6 +42,10 @@ static ZC_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(
 /// `MemModel::pending_gen` and `ImgState::meta_dirty_gen`, mirrored likewise.
 static PENDING_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static IMG_META_DIRTY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Recording workers' chunks stopped at a pending fast clear (low 32 bits,
+/// `apply_meta_clears`) or a reload from guest memory (high 32 bits,
+/// `refresh_from_guest`), left to the graphics CP in program order (SOTC_PERF).
+pub static META_WORKER_STOPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 fn mem_epoch() -> u64 {
     MEM_EPOCH.load(std::sync::atomic::Ordering::Acquire)
@@ -19000,6 +19004,16 @@ impl Renderer {
     /// writes made guest memory newer. Must run before descriptor
     /// allocation of the current draw/dispatch (it may wait for write-backs).
     fn refresh_from_guest(&mut self, key: ImageKey, may_submit: bool) -> Result<(), String> {
+        // (A recording worker never reloads, as it never takes a fast clear
+        // (`apply_meta_clears`): the reload belongs to the image's first user
+        // in program order; taken first by a later chunk's worker it would go
+        // into that chunk's batch, after an earlier chunk's draws or reads on
+        // the GPU. Its chunk stops here; the graphics CP reloads in order.)
+        if recording_worker() && crate::tune::get(crate::tune::META_ORDER) != 0 {
+            META_WORKER_STOPS.fetch_add(1 << 32, std::sync::atomic::Ordering::Relaxed);
+            worker_stop();
+            return Ok(());
+        }
         if perf_on() {
             let s = format!("{:#x} {}x{}x{} {:?} (at {:#x})", key.base, key.width, key.height, key.layers, key.format, self.cx.cur_shader);
             *RELOAD_SITES.lock().get_or_insert_with(HashMap::new).entry(s).or_default() += 1;
@@ -19183,6 +19197,25 @@ impl Renderer {
             if img!(self).images.get(&d.key).is_some_and(|i| i.meta_dirty) {
                 todo.push((d.key, None));
             }
+        }
+        // (A recording worker never takes a fast clear: it belongs to the
+        // target's first user in program order, and an earlier chunk -- the
+        // graphics CP's or another worker's, recorded at the same time -- may
+        // render into the target before this one. Taken first by a later
+        // chunk's worker, the clear went into that chunk's batch, after the
+        // earlier chunk's draws on the GPU, and wiped them: the five sun
+        // shadow cascades (0x10526e0000) lost their first chunk's casters in
+        // about one frame of ten, the main menu's tower and every lit scene
+        // flickering into full sunlight -- `replay 24 cmp` with `tune
+        // par_oplog 1`, run 20261108-123217: the two differing iterations of
+        // 24 were the two where a worker made the HTILE clear. The chunk
+        // stops at this draw; the graphics CP records it in order and takes
+        // the clear unless an earlier chunk did.)
+        if !todo.is_empty() && recording_worker() && crate::tune::get(crate::tune::META_ORDER) != 0 {
+            self.cx.meta_clean = None;
+            META_WORKER_STOPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            worker_stop();
+            return;
         }
         for (key, slot) in todo {
             let Some(((mbase, msize), fill)) = img!(self).images.get_mut(&key).and_then(|i| {

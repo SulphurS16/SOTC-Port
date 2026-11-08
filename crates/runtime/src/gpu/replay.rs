@@ -673,14 +673,16 @@ fn drive(iterations: u32, ab: Option<(String, i64, i64)>, cmp: bool, tl: bool) {
     let ps: Vec<u64> = super::cp::PAR_STATS.iter().map(|a| a.swap(0, Ordering::Relaxed)).collect();
     if ps[0] != 0 {
         crate::info!(
-            "replay: parallel runs {} ({} chunks to workers, {} stopped -- {} after emitting their command --, {} commands recorded by workers; waits for unsubmitted batches passed {}; chunks started from an inexact state {})",
+            "replay: parallel runs {} ({} chunks to workers, {} stopped -- {} after emitting their command --, {} commands recorded by workers; waits for unsubmitted batches passed {}; chunks started from an inexact state {}; stopped at a fast clear {}, at a reload {})",
             ps[0],
             ps[1],
             ps[2],
             super::par::STOPS_AFTER_EMIT.swap(0, Ordering::Relaxed),
             ps[3],
             super::render::PAR_UNSUBMITTED_WAITS.swap(0, Ordering::Relaxed),
-            super::cp::PAR_START_MISMATCH.swap(0, Ordering::Relaxed)
+            super::cp::PAR_START_MISMATCH.swap(0, Ordering::Relaxed),
+            super::render::META_WORKER_STOPS.load(Ordering::Relaxed) & 0xFFFF_FFFF,
+            super::render::META_WORKER_STOPS.swap(0, Ordering::Relaxed) >> 32
         );
         let mw: [u64; 2] = std::array::from_fn(|i| super::par::MAIN_WAIT[i].swap(0, Ordering::Relaxed));
         crate::info!("replay: the graphics CP waited for the workers' chunks {:.1} ms over {} runs; its chunk's weight {:.3}", mw[0] as f64 / 1e6, mw[1], super::par::main_weight());

@@ -476,6 +476,15 @@ fn poll_control(path: &Path, offset: &mut u64) {
                 *hle::libs::videoout::SHOT_REQUEST.lock() = Some(name);
                 Ok(())
             }
+            "shots" => {
+                // A burst: `shots <name> <count> [every]` (count <= 120).
+                let name: String = parts.next().unwrap_or("b").chars().filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-').collect();
+                let count = parts.next().and_then(|v| v.parse::<u32>().ok()).unwrap_or(8).clamp(1, 120);
+                let every = parts.next().and_then(|v| v.parse::<u32>().ok()).unwrap_or(1).max(1);
+                info!("shots {name}: {count} of the next flips, every {every}, from flip {flip}");
+                *hle::libs::videoout::SHOT_BURST.lock() = Some((name, count, every, 0, 0));
+                Ok(())
+            }
             "dump" => {
                 gpu::DUMP_REQUEST.store(true, std::sync::atomic::Ordering::Relaxed);
                 Ok(())

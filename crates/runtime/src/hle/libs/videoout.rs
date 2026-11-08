@@ -606,6 +606,12 @@ pub static PLAYER_SHOT: std::sync::atomic::AtomicBool = std::sync::atomic::Atomi
 /// number (as tagged on its flip) and file name stem.
 pub static SHOT_FRAME: Mutex<Option<(u64, String)>> = Mutex::new(None);
 
+/// A burst of screenshots (control `shots <name> <count> [every]`): the
+/// displayed frames of the next flips, every `every`-th, as
+/// `shot_<name>_<nn>.png` -- flicker shows between consecutive frames, never
+/// in one shot. (name, shots left, every, flips to skip, next index)
+pub static SHOT_BURST: Mutex<Option<(String, u32, u32, u32, u32)>> = Mutex::new(None);
+
 /// The player's screenshot: the displayed frame as PNG in
 /// `<user folder>/screenshots/SOTC_<local date and time>.png`.
 fn player_screenshot(b: &DisplayBuffer, flip: u64) {
@@ -647,7 +653,24 @@ fn maybe_screenshot(b: &DisplayBuffer, flip: u64, frame: u64) {
             _ => None,
         }
     }
-    .or_else(|| SHOT_REQUEST.lock().take());
+    .or_else(|| SHOT_REQUEST.lock().take())
+    .or_else(|| {
+        let mut g = SHOT_BURST.lock();
+        let (name, left, every, skip, idx) = g.as_mut()?;
+        if *skip > 0 {
+            *skip -= 1;
+            return None;
+        }
+        let n = format!("{name}_{idx:02}");
+        *idx += 1;
+        *left -= 1;
+        *skip = every.saturating_sub(1);
+        if *left == 0 {
+            crate::info!("shots {name}: the last at flip {flip}");
+            *g = None;
+        }
+        Some(n)
+    });
     let listed = std::env::var("SOTC_SCREENSHOT").is_ok_and(|list| list.split(',').any(|s| s.trim().parse::<u64>().ok() == Some(flip)));
     let player = PLAYER_SHOT.swap(false, std::sync::atomic::Ordering::Relaxed);
     if player {
