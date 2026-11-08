@@ -80,7 +80,10 @@ fn map_common(addr_io: *mut u64, len: u64, prot: i32, flags: i32, kind: VmaKind,
         let tb = std::time::Instant::now();
         before_map_change(hint, hint + len, true);
         mem::map_phase(1, tb);
-        if crate::tune::get(crate::tune::LAZY_DISCARD) != 0 && mem::map_read().any_mapped(hint, hint + len) {
+        let tr = std::time::Instant::now();
+        let mapped = crate::tune::get(crate::tune::LAZY_DISCARD) != 0 && mem::map_read().any_mapped(hint, hint + len);
+        mem::map_phase(0, tr);
+        if mapped {
             mem::unmap(hint, hint + len);
         }
     }
