@@ -279,6 +279,8 @@ fn worker(k: usize, name: &str) {
                     CV_WORKER[k].wait(&mut g);
                 }
                 drop(g);
+                // (What the scan queued belongs to the chunks before.)
+                let _ = cp.take_pending();
                 super::render::worker_turn(true);
                 super::render::submit_open(0);
                 super::render::worker_turn(false);
@@ -290,6 +292,9 @@ fn worker(k: usize, name: &str) {
                 continue;
             }
         }
+        // (`tune par_eop`: end-of-pipe writes the scan to the chunk queued are
+        // the chunks' before -- their recorders submit them.)
+        let _ = cp.take_pending();
         super::render::set_chunk_tick(job.tick);
         super::render::break_sequence(0);
         hooks.follow = None;
@@ -366,8 +371,12 @@ fn worker(k: usize, name: &str) {
             }
             super::timeline::end(super::timeline::track_of(2 + k as u8), tl, || "wait: chunk turn".into());
         }
+        // (`tune par_eop`: the chunk's end-of-pipe writes go with its batch,
+        // performed once it and everything before it completed -- a stopped
+        // chunk's too: the CP records on after them.)
+        let actions = cp.take_pending();
         super::render::worker_turn(true);
-        super::render::submit_open(0);
+        super::render::submit_open_with(0, actions);
         super::render::worker_turn(false);
         let mut g = SLOTS.lock();
         g[k].submitted = true;

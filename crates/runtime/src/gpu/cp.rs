@@ -941,7 +941,12 @@ fn run_commands(s: &Stream, from: u64, end: u64) -> (Vec<u64>, u64, bool) {
             if !matches!(tag, pm4::marker::PUSH | pm4::marker::POP | pm4::marker::SET) && tag >> 16 == 0x4242 {
                 break;
             }
-        } else if !is_state(opc) && !(opc == op::SET_PREDICATION && crate::tune::get(crate::tune::PAR_PRED) != 0) {
+        } else if !is_state(opc)
+            && !(opc == op::SET_PREDICATION && crate::tune::get(crate::tune::PAR_PRED) != 0)
+            // (`tune par_eop`: queued by the chunk's recorder, submitted with
+            // its batch after the chunk's work -- `par::worker`.)
+            && !(matches!(opc, op::EVENT_WRITE_EOP | op::RELEASE_MEM) && crate::tune::get(crate::tune::PAR_EOP) != 0)
+        {
             break;
         }
         c = next;
@@ -1187,6 +1192,8 @@ impl CommandProcessor {
             }
         } else {
             let mut scan = self.plan_scan.take().unwrap_or_else(|| Box::new(CommandProcessor::new("gfx-plan")));
+            // (End-of-pipe writes an earlier scan queued: nothing's to submit.)
+            let _ = scan.take_pending();
             let here = self.snapshot();
             scan.restore(&here);
             drop(here);
@@ -2889,6 +2896,12 @@ impl CommandProcessor {
         }
     }
 
+    /// The end-of-pipe writes this CP queued and has not committed (a
+    /// recording worker's, submitted with its chunk's batch: `tune par_eop`).
+    pub fn take_pending(&mut self) -> Vec<EopAction> {
+        std::mem::take(&mut self.pending)
+    }
+
     fn queue_eop(&mut self, addr: u64, data_sel: u32, lo: u32, hi: u32, interrupt: bool) {
         self.stats.eops += 1;
         self.label_log(format_args!("end-of-pipe write {addr:#x} sel {data_sel} value {lo:#x}"));
@@ -2901,7 +2914,9 @@ impl CommandProcessor {
         }
         let gfx = self.watch;
         self.pending.push(EopAction { addr, data_sel, lo, hi, interrupt, gfx, occl: None });
-        if matches!(data_sel, 1 | 2) {
+        // (A recording worker's or the run planner's CP: its queued writes are
+        // not the graphics CP's to publish -- `tune par_eop`.)
+        if matches!(data_sel, 1 | 2) && !matches!(self.name.as_str(), "gfx-par" | "gfx-plan") {
             self.note_release(addr);
             self.publish_pending();
         }

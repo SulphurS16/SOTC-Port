@@ -4861,8 +4861,14 @@ fn worker_stop() {
 /// Submits the open batch of queue `q`'s renderer (a recording worker's own
 /// instance on its thread, `gpu::par`).
 pub fn submit_open(q: usize) {
+    submit_open_with(q, Vec::new());
+}
+
+/// `submit_open` with end-of-pipe actions performed after the batch (a
+/// recording worker's chunk's, `tune par_eop`).
+pub fn submit_open_with(q: usize, actions: Vec<super::cp::EopAction>) {
     if let Some(r) = TimedRenderer::lock(q).as_mut() {
-        r.submit_batch(Vec::new());
+        r.submit_batch(actions);
         // (Nothing of the shared state stays held: `release_guards`.)
         r.release_shared();
     }
