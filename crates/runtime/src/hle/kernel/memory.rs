@@ -113,7 +113,9 @@ fn map_common(addr_io: *mut u64, len: u64, prot: i32, flags: i32, kind: VmaKind,
 
 fn flexible(addr_io: *mut u64, len: u64, prot: i32, flags: i32, name: &str) -> i32 {
     {
+        let tr = std::time::Instant::now();
         let st = mem::map_read();
+        mem::map_phase(5, tr);
         if st.flexible_used + mem::align_up(len, PAGE) > FLEXIBLE_TOTAL {
             crate::warn!("flexible memory exhausted ({:#x} used, {:#x} requested)", st.flexible_used, len);
             return sce(ENOMEM);
@@ -202,7 +204,7 @@ fn batch_map(entries: *const BatchEntry, n: i32, out: *mut i32, flags: i32) -> i
         let s = &mem::SLOW_BATCH_MAPS;
         s[0].fetch_add(1, Relaxed);
         s[1].fetch_add(total.as_nanos() as u64, Relaxed);
-        for k in 0..5 {
+        for k in 0..6 {
             s[2 + k].fetch_add(ph[k], Relaxed);
         }
         // (The first 200, then 2 a second.)
@@ -212,7 +214,7 @@ fn batch_map(entries: *const BatchEntry, n: i32, out: *mut i32, flags: i32) -> i
             let ms = |ns: u64| ns as f64 / 1e6;
             let rest = (total.as_nanos() as u64).saturating_sub(ph.iter().sum());
             crate::info!(
-                "mem: sceKernelBatchMap of {n} entries (map {}, unmap {}, protect {}, flexible {}; {} KiB) took {:.1} ms: waiting for the mappings {:.1}, lazy write-backs and watches {:.1}, decommits {:.1}, commits {:.1}, aliasing checks {:.1}, the rest {:.1}",
+                "mem: sceKernelBatchMap of {n} entries (map {}, unmap {}, protect {}, flexible {}; {} KiB) took {:.1} ms: waiting for the mappings {:.1}, lazy write-backs and watches {:.1}, decommits {:.1}, commits {:.1}, aliasing checks {:.1}, map-change notes and flexible reads {:.1}, the rest {:.1}",
                 ops[0],
                 ops[1],
                 ops[2] + ops[4],
@@ -224,6 +226,7 @@ fn batch_map(entries: *const BatchEntry, n: i32, out: *mut i32, flags: i32) -> i
                 ms(ph[2]),
                 ms(ph[3]),
                 ms(ph[4]),
+                ms(ph[5]),
                 ms(rest)
             );
         }

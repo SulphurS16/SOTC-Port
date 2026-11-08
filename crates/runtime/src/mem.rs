@@ -619,7 +619,7 @@ thread_local! {
     /// the guest mappings alone, lazy write-backs settled or dropped and CPU
     /// watches (`before_map_change`, `unmap_vmas`), decommits, commits, the
     /// direct mappings' aliasing check.
-    static MAP_PHASES: std::cell::Cell<[u64; 5]> = const { std::cell::Cell::new([0; 5]) };
+    static MAP_PHASES: std::cell::Cell<[u64; 6]> = const { std::cell::Cell::new([0; 6]) };
 }
 
 /// Adds the time since `t0` to this thread's map phase `i` (`MAP_PHASES`).
@@ -637,13 +637,13 @@ pub fn map_phase_ns(i: usize, ns: u64) {
 }
 
 /// This thread's map phases since the previous take (`MAP_PHASES`), reset.
-pub fn map_phases_take() -> [u64; 5] {
-    MAP_PHASES.with(|p| p.replace([0; 5]))
+pub fn map_phases_take() -> [u64; 6] {
+    MAP_PHASES.with(|p| p.replace([0; 6]))
 }
 
 /// `sceKernelBatchMap` calls of 2 ms and more since the previous report:
 /// calls, their ns, and their ns by map phase (`MAP_PHASES`).
-pub static SLOW_BATCH_MAPS: [std::sync::atomic::AtomicU64; 7] = [const { std::sync::atomic::AtomicU64::new(0) }; 7];
+pub static SLOW_BATCH_MAPS: [std::sync::atomic::AtomicU64; 8] = [const { std::sync::atomic::AtomicU64::new(0) }; 8];
 
 /// `slow_map_op`'s counters: operations timed, those of 1 ms and more, their
 /// microseconds holding the mappings and settling write-backs.
@@ -662,17 +662,18 @@ pub fn map_hold_report() -> Option<String> {
     let mut last = LAST.lock();
     let d: [u64; 13] = std::array::from_fn(|k| now[k].wrapping_sub(last[k]));
     *last = now;
-    let sb: [u64; 7] = std::array::from_fn(|k| SLOW_BATCH_MAPS[k].swap(0, Relaxed));
+    let sb: [u64; 8] = std::array::from_fn(|k| SLOW_BATCH_MAPS[k].swap(0, Relaxed));
     let slow = if sb[0] != 0 {
         format!(
-            "; sceKernelBatchMap calls of 2 ms or more {} ({:.1} ms: waiting for the mappings {:.1}, lazy write-backs and watches {:.1}, decommits {:.1}, commits {:.1}, aliasing checks {:.1})",
+            "; sceKernelBatchMap calls of 2 ms or more {} ({:.1} ms: waiting for the mappings {:.1}, lazy write-backs and watches {:.1}, decommits {:.1}, commits {:.1}, aliasing checks {:.1}, map-change notes and flexible reads {:.1})",
             sb[0],
             sb[1] as f64 / 1e6,
             sb[2] as f64 / 1e6,
             sb[3] as f64 / 1e6,
             sb[4] as f64 / 1e6,
             sb[5] as f64 / 1e6,
-            sb[6] as f64 / 1e6
+            sb[6] as f64 / 1e6,
+            sb[7] as f64 / 1e6
         )
     } else {
         String::new()
@@ -907,7 +908,9 @@ impl MemState {
     /// settling lazy write-backs and CPU watches).
     fn unmap_vmas(&mut self, start: u64, end: u64) -> (Vec<(u64, u64)>, std::time::Duration) {
         let t0 = std::time::Instant::now();
+        let tn = std::time::Instant::now();
         note_map_change(start, end);
+        map_phase(5, tn);
         // (The pages are decommitted next: lazily held GPU data inside the
         // range is dropped, not read back - `lazywb::discard`.)
         crate::gpu::lazywb::discard(start, end);
@@ -976,7 +979,9 @@ impl MemState {
         let v = Vma { start: addr, size, kind, prot, phys, mtype, name: name.to_string() };
         self.dphys_add(&v);
         self.vmas.insert(addr, v);
+        let tn = std::time::Instant::now();
         note_map_change(addr, addr + size);
+        map_phase(5, tn);
         Ok(addr)
     }
 
