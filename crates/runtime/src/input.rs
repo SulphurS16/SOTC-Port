@@ -363,6 +363,15 @@ fn loaded() -> &'static Bindings {
             }
             _ => Bindings::default(),
         };
+        // (SOTC_MENU_MOUSE=0, for driven sessions: no menu pointer -- a mouse
+        // resting over the window in a Remote Desktop session jittered a few
+        // pixels and re-selected "New Game" 54 times while the driver pressed
+        // Up towards Continue, run 20261108-181816. tools/drive.ps1 sets it.)
+        let mut s = s;
+        if std::env::var("SOTC_MENU_MOUSE").is_ok_and(|v| v.trim() == "0") {
+            s.menu_mouse = false;
+            crate::info!("input: the menu pointer off (SOTC_MENU_MOUSE=0)");
+        }
         let conflicts = s.conflicts();
         if !conflicts.is_empty() {
             let list: Vec<String> = conflicts.iter().map(|(i, cs)| format!("{} -> {} controls", sotc_config::bindings::input_name(*i), cs.len())).collect();
