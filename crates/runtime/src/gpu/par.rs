@@ -94,6 +94,18 @@ static TURN: [AtomicBool; MAX_WORKERS] = [const { AtomicBool::new(false) }; MAX_
 static SUBMITTED: [AtomicBool; MAX_WORKERS] = [const { AtomicBool::new(false) }; MAX_WORKERS];
 static JOB: [AtomicBool; MAX_WORKERS] = [const { AtomicBool::new(false) }; MAX_WORKERS];
 
+/// The recording workers' hand-over flags as bits (cheap, for slow slot
+/// waits): per worker k, bit 4k a job given, 4k+1 its chunk recorded,
+/// 4k+2 its turn given, 4k+3 its batch submitted.
+pub fn flags() -> u64 {
+    let mut v = 0u64;
+    for k in 0..MAX_WORKERS.min(16) {
+        let b = |f: &AtomicBool, i: u32| (f.load(Ordering::Acquire) as u64) << (4 * k as u32 + i);
+        v |= b(&JOB[k], 0) | b(&RECORDED[k], 1) | b(&TURN[k], 2) | b(&SUBMITTED[k], 3);
+    }
+    v
+}
+
 /// Polls `flag` up to `tune par_spin_ns` before the caller parks: the
 /// hand-overs of a run are tens of microseconds apart, a parked thread's
 /// wake-up as long, ten runs and four hand-overs a worker a frame.

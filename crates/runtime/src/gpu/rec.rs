@@ -198,6 +198,24 @@ static QUEUE: Mutex<Queue> = Mutex::new(Queue { ops: Vec::new(), data: Vec::new(
 /// the batch's sequence number (the copies' for binds).
 static PHASE: AtomicU64 = AtomicU64::new(0);
 
+/// The recorder thread's raw phase and the newest batch submitted (cheap,
+/// for `Renderer::rotate_ctx`'s slow slot waits: `phase_text` formats it).
+pub fn phase_now() -> (u64, u64) {
+    (PHASE.load(Ordering::Relaxed), SUBMITTED_SEQ.load(Ordering::SeqCst))
+}
+
+/// `phase_report` for a phase taken earlier (`phase_now`).
+pub fn phase_text(p: u64) -> String {
+    let what = match p & 0xFF {
+        1 => "waiting for the copies of batch",
+        2 => "submitting batch",
+        3 => "waiting before a sparse bind for copies up to",
+        4 => "binding sparse memory for copies up to",
+        _ => return "recorder elsewhere".into(),
+    };
+    format!("recorder {what} #{}", p >> 8)
+}
+
 /// The recorder thread's phase, for stall reports.
 pub fn phase_report() -> String {
     let p = PHASE.load(Ordering::Relaxed);

@@ -186,6 +186,11 @@ pub fn wait(seq: u64) {
     WAIT_NS.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
 }
 
+/// Copies queued and done so far (cheap, for slow slot waits).
+pub fn counts() -> (u64, u64) {
+    (QUEUED.load(Ordering::Acquire), DONE.load(Ordering::Acquire))
+}
+
 /// The copy thread's state, for stall reports.
 pub fn state_report() -> String {
     let c = TAKEN.lock().first().copied().unwrap_or_default();
