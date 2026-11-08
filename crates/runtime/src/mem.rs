@@ -686,6 +686,17 @@ pub fn map_hold_report() -> Option<String> {
         }
         None => slow,
     };
+    // (The machine's memory: in-game decommits and write-watch queries ran
+    // ~15x slower than alone, `sotc --ww-bench` -- pressure is a suspect.)
+    let slow = {
+        let mut ms: windows_sys::Win32::System::SystemInformation::MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+        ms.dwLength = std::mem::size_of_val(&ms) as u32;
+        if unsafe { windows_sys::Win32::System::SystemInformation::GlobalMemoryStatusEx(&mut ms) } != 0 {
+            format!("{slow}; system memory {}% in use, {} MiB available of {}, commit {} MiB free of {}", ms.dwMemoryLoad, ms.ullAvailPhys >> 20, ms.ullTotalPhys >> 20, ms.ullAvailPageFile >> 20, ms.ullTotalPageFile >> 20)
+        } else {
+            slow
+        }
+    };
     // (`tune decommit_async`: the decommit thread's work since the last line.)
     let dc: [u64; 5] = std::array::from_fn(|k| DECOMMIT_STATS[k].swap(0, Relaxed));
     let slow = if dc.iter().any(|&n| n != 0) {
