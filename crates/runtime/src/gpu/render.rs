@@ -10622,6 +10622,7 @@ impl Renderer {
             let img = &img!(self).images[&key];
             !img.gpu_written && img.upload_batch != batch
         };
+        let uploads_before = self.uploads;
         // Within one CPU epoch only GPU writes (tracked as ranges) can have
         // changed the texture: no write-watch query needed.
         if needs_upload {
@@ -10721,6 +10722,14 @@ impl Renderer {
             let img = img!(self).images.get_mut(&key).unwrap();
             img.validated = Some(stamp);
             img.cpu_checked = checked_epoch;
+        }
+        // (Any upload, not only the first, names its batch in `born`: an
+        // earlier chunk meeting the image while that later chunk's batch is
+        // open uploads it again in its own (above) -- it would otherwise read
+        // the version before the CPU's change on the GPU, as `meta_order`'s
+        // fast clears were taken out of program order.)
+        if self.uploads != uploads_before && PAR_RUNNING.load(std::sync::atomic::Ordering::Relaxed) {
+            img!(self).images.get_mut(&key).unwrap().born = (self.inst, OPEN_BATCH[me].load(std::sync::atomic::Ordering::Acquire));
         }
         if storage {
             self.sync_alias(key)?;

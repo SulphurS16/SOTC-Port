@@ -602,7 +602,7 @@ pub fn unmap(start: u64, end: u64) {
     let held = t0.elapsed();
     let g = parking_lot::RwLockWriteGuard::downgrade_to_upgradable(w);
     let td = std::time::Instant::now();
-    for (a, n) in decommit {
+    for (a, n) in merge_for_async(decommit) {
         host_decommit(a, n);
     }
     map_phase(2, td);
@@ -798,6 +798,28 @@ fn host_decommit(addr: u64, size: u64) {
     decommit_pieces(addr, size);
 }
 
+/// With `tune decommit_async`: an unmap's host ranges (one per mapping, as
+/// `unmap_vmas` gives them) merged where adjacent, so the decommit thread
+/// gets them whole -- the title maps its memory in 64 KiB pieces, each under
+/// `decommit_async_kib`, and those stayed on its own threads (runs
+/// 20261108-130705, -132248: 225-314 ms a leg of its unmaps' decommits,
+/// 90% of it waiting, with the thread on). Ranges come in address order.
+fn merge_for_async(v: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
+    if crate::tune::get(crate::tune::DECOMMIT_ASYNC) == 0 || v.len() < 2 {
+        return v;
+    }
+    let mut out: Vec<(u64, u64)> = Vec::with_capacity(v.len());
+    for (a, n) in v {
+        // (Not across the main range's start: the module window below it is
+        // a reservation of its own, and a decommit stays inside one.)
+        match out.last_mut() {
+            Some((pa, pn)) if *pa + *pn == a && a != GUEST_BASE => *pn += n,
+            _ => out.push((a, n)),
+        }
+    }
+    out
+}
+
 /// Decommits [addr, addr+size) in pieces of `tune decommit_piece_kib` (0:
 /// one call): a decommit holds the process's address space in the kernel,
 /// and while the title's 1-16 MiB unmaps did so in one call the graphics
@@ -820,10 +842,18 @@ fn decommit_pieces(addr: u64, size: u64) {
 }
 
 /// Host ranges unmapped and not decommitted yet (`tune decommit_async`), in
-/// queue order: the decommit thread takes them a piece at a time, holding
-/// the queue; a commit over one waits for that piece, then decommits what
-/// overlaps it itself (`settle_decommits`).
+/// queue order: the decommit thread takes them a piece at a time, the queue
+/// held only to take the piece (`DECOMMIT_INFLIGHT` while it decommits); a
+/// commit over a queued range decommits that part itself, over the piece in
+/// flight it waits for it (`settle_decommits`). (Held through the piece's
+/// VirtualFree, the queue made the title's unmaps wait behind the thread:
+/// their decommit phase 2-3x longer than decommitting themselves, runs
+/// 20261108-130705.)
 static DECOMMITS: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
+/// The piece the decommit thread is decommitting (taken from `DECOMMITS`
+/// with the queue held, cleared when done: `DECOMMIT_DONE`).
+static DECOMMIT_INFLIGHT: Mutex<Option<(u64, u64)>> = Mutex::new(None);
+static DECOMMIT_DONE: parking_lot::Condvar = parking_lot::Condvar::new();
 static DECOMMIT_CV: parking_lot::Condvar = parking_lot::Condvar::new();
 static DECOMMIT_STARTED: std::sync::Once = std::sync::Once::new();
 /// SOTC_PERF: ranges queued for the decommit thread and their bytes; its
@@ -838,13 +868,24 @@ fn decommit_thread() {
         // (The recorder's and copy thread's core when `tune poll_core`
         // gave them one: off the title's processors.)
         crate::thread::place_poller(&mut seen);
-        let mut g = DECOMMITS.lock();
-        while g.is_empty() {
-            DECOMMIT_CV.wait(&mut g);
-        }
-        let (lo, hi) = g[0];
-        let piece = (crate::tune::get(crate::tune::DECOMMIT_PIECE_KIB).max(0) as u64) << 10;
-        let n = if piece == 0 { hi - lo } else { piece.min(hi - lo) };
+        let (lo, n) = {
+            let mut g = DECOMMITS.lock();
+            while g.is_empty() {
+                DECOMMIT_CV.wait(&mut g);
+            }
+            let (lo, hi) = g[0];
+            let piece = (crate::tune::get(crate::tune::DECOMMIT_PIECE_KIB).max(0) as u64) << 10;
+            let n = if piece == 0 { hi - lo } else { piece.min(hi - lo) };
+            if lo + n >= hi {
+                g.remove(0);
+            } else {
+                g[0].0 = lo + n;
+            }
+            // (In flight before the queue is let go: a commit finds the
+            // piece in one or the other.)
+            *DECOMMIT_INFLIGHT.lock() = Some((lo, lo + n));
+            (lo, n)
+        };
         let t0 = std::time::Instant::now();
         let c0 = thread_cycles();
         unsafe {
@@ -853,12 +894,8 @@ fn decommit_thread() {
         DECOMMIT_STATS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         DECOMMIT_STATS[3].fetch_add(t0.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
         DECOMMIT_STATS[5].fetch_add(thread_cycles().wrapping_sub(c0), std::sync::atomic::Ordering::Relaxed);
-        if lo + n >= hi {
-            g.remove(0);
-        } else {
-            g[0].0 = lo + n;
-        }
-        drop(g);
+        *DECOMMIT_INFLIGHT.lock() = None;
+        DECOMMIT_DONE.notify_all();
         // (The kernel's other callers -- page faults, the title's maps, our
         // write-watch queries -- between pieces.)
         std::thread::yield_now();
@@ -872,6 +909,15 @@ fn settle_decommits(lo: u64, hi: u64) {
         return;
     }
     let mut g = DECOMMITS.lock();
+    // (The piece in flight: waited for. It left the queue under the queue's
+    // lock, so it is in one or the other; no overlapping range is queued
+    // meanwhile -- maps and unmaps hold the mappings.)
+    {
+        let mut f = DECOMMIT_INFLIGHT.lock();
+        while f.is_some_and(|(a, b)| a < hi && lo < b) {
+            DECOMMIT_DONE.wait(&mut f);
+        }
+    }
     if !g.iter().any(|&(a, b)| a < hi && lo < b) {
         return;
     }
@@ -955,7 +1001,7 @@ impl MemState {
         let (decommit, settled) = self.unmap_vmas(start, end);
         map_phase_ns(1, settled.as_nanos() as u64);
         let td = std::time::Instant::now();
-        for (a, n) in decommit {
+        for (a, n) in merge_for_async(decommit) {
             host_decommit(a, n);
         }
         map_phase(2, td);

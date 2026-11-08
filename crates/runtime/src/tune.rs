@@ -2146,7 +2146,11 @@ pub const ALIAS_INDEX: usize = 335;
 /// queries in decommit seconds were unchanged (10.8 against 10.5 ms a second)
 /// and colossus 7's leg no better (52 against 27 stutters; that leg varies
 /// 27-52 between runs alike), the thread on the title's processors (runs
-/// 20261108-033310, -034354).
+/// 20261108-033310, -034354). Again with the thread on the polling core,
+/// the queue let go during each piece and an unmap's adjacent ranges merged
+/// (run 20261108-133828): the title's decommit phase 14-33 against 171-337
+/// ms a leg, the pieces 98% on CPU (the title's own decommits 75-85% waiting
+/// for a processor), but stutters and our slow write-watch queries level.
 pub const DECOMMIT_ASYNC: usize = 336;
 pub const DECOMMIT_ASYNC_KIB: usize = 337;
 /// Decommits in pieces of this many KiB (`SOTC_DECOMMIT_PIECE_KIB`, 0: one
