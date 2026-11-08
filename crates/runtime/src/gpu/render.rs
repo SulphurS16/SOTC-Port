@@ -1729,8 +1729,9 @@ const RETIRE_PER_PASS: usize = 64;
 pub static GPU_MIP_STATS: [std::sync::atomic::AtomicU64; 9] = [const { std::sync::atomic::AtomicU64::new(0) }; 9];
 pub const GPU_MIP_STAT_NAMES: [&str; 9] = ["uploads", "element", "write-back", "layout", "binding", "tile map", "ring", "pool", "own buffer"];
 /// Array textures uploaded again in their written layers alone
-/// (`upload_texture_layers`; SOTC_PERF report): uploads, layers, bytes.
-pub static LAYER_UPLOADS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+/// (`upload_texture_layers`; SOTC_PERF report): uploads, layers, bytes;
+/// then those detiled on the GPU (`gpu_texture_layers`): uploads, layers.
+pub static LAYER_UPLOADS: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
 
 fn mip_stat(i: usize) {
     GPU_MIP_STATS[i].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -3231,6 +3232,115 @@ static EARLY_STATE: Mutex<(u64, u64)> = Mutex::new((0, 0));
 /// Batches whose fence signalled before their end stamp was available.
 static FENCE_EARLY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// `tune fwd_verify` (diagnostic): a ring copy that took an older batch's
+/// device-ring copy by an `upload_late` forward -- the guest range, the
+/// batch it came from, where the copy's bytes are in this batch's host ring.
+struct FwdCheck {
+    src: u64,
+    lo: u64,
+    len: u64,
+    ptr: usize,
+    /// An `upload_late` forward (else an ordinary one from a recent batch:
+    /// the control).
+    late: bool,
+    /// Guest memory's bytes there when the copy was recorded (what the copy
+    /// thread's copy under the forward would hold).
+    guest: Vec<u8>,
+}
+
+/// `tune fwd_verify`: guest ranges to keep of each source batch's write-back
+/// data (by batch), what was kept (by batch and range start), and the
+/// forwarding batches' checks (by batch).
+static FWD_SRC: parking_lot::Mutex<Option<HashMap<u64, Vec<(u64, u64)>>>> = parking_lot::Mutex::new(None);
+static FWD_STASH: parking_lot::Mutex<Option<HashMap<(u64, u64), Vec<u8>>>> = parking_lot::Mutex::new(None);
+static FWD_DST: parking_lot::Mutex<Option<HashMap<u64, Vec<FwdCheck>>>> = parking_lot::Mutex::new(None);
+/// `tune fwd_verify`: checks that matched, differed, could not be made (no
+/// write-back data of the source batch for the range).
+pub static FWD_VERIFIED: [std::sync::atomic::AtomicU64; 8] = [const { std::sync::atomic::AtomicU64::new(0) }; 8];
+
+/// `tune fwd_verify`, at a batch's completion (its write-backs done): the
+/// ranges later batches forwarded from it kept, as its write-back read them
+/// from its device ring; its own forwarded copies compared with what their
+/// source batches kept.
+fn fwd_verify_complete(c: &Completion) {
+    use std::sync::atomic::Ordering::Relaxed;
+    if let Some(rs) = FWD_SRC.lock().as_mut().and_then(|m| m.remove(&c.seq)) {
+        for (lo, hi) in rs {
+            // (Every write-back of the batch over the range, in order -- a
+            // range written twice lands its later write -- as the guest gets
+            // them; each byte covered, page-marked ones on marked pages.)
+            let mut bytes = vec![0u8; (hi - lo) as usize];
+            let mut covered = vec![false; (hi - lo) as usize];
+            let mut ok = true;
+            for (k, &(addr, off, n)) in c.writebacks.iter().enumerate() {
+                let (a, z) = (addr.max(lo), (addr + n).min(hi));
+                if a >= z {
+                    continue;
+                }
+                let ring_ptr = if c.wb_cs.get(k).copied().unwrap_or(false) { c.ring_ptr_cs } else { c.ring_ptr };
+                if let Some((bits, words)) = c.wb_bits.get(k).copied().flatten() {
+                    let bm = unsafe { std::slice::from_raw_parts(ring_ptr.add(bits as usize) as *const u32, words as usize) };
+                    let page0 = addr & !0xFFF;
+                    let all = (((a & !0xFFF) - page0) >> 12..=((z - 1) - page0) >> 12).all(|p| bm.get((p / 32) as usize).is_some_and(|w| w >> (p % 32) & 1 != 0));
+                    if !all {
+                        ok = false;
+                        break;
+                    }
+                }
+                let src = unsafe { std::slice::from_raw_parts(ring_ptr.add((off + (a - addr)) as usize), (z - a) as usize) };
+                bytes[(a - lo) as usize..(z - lo) as usize].copy_from_slice(src);
+                covered[(a - lo) as usize..(z - lo) as usize].iter_mut().for_each(|x| *x = true);
+            }
+            if !ok || !covered.iter().all(|&x| x) {
+                continue;
+            }
+            let mut g = FWD_STASH.lock();
+            let m = g.get_or_insert_with(HashMap::new);
+            // (Kept for the batches after it: forwarded into several copies.)
+            m.retain(|&(s, _), _| s + 4096 > c.seq);
+            m.insert((c.seq, lo), bytes);
+        }
+    }
+    if let Some(checks) = FWD_DST.lock().as_mut().and_then(|m| m.remove(&c.seq)) {
+        for ch in checks {
+            let stash = FWD_STASH.lock().as_ref().and_then(|m| m.get(&(ch.src, ch.lo)).cloned());
+            let at = if ch.late { 0 } else { 3 };
+            let Some(want) = stash.filter(|w| w.len() as u64 == ch.len) else {
+                FWD_VERIFIED[at + 2].fetch_add(1, Relaxed);
+                continue;
+            };
+            let got = unsafe { std::slice::from_raw_parts(ch.ptr as *const u8, ch.len as usize) };
+            if got == &want[..] {
+                FWD_VERIFIED[at].fetch_add(1, Relaxed);
+            } else {
+                let n = FWD_VERIFIED[at + 1].fetch_add(1, Relaxed);
+                // (Of the differing ones: the copy holding what guest memory
+                // held when it was recorded -- the forward's bytes not on top.)
+                let as_guest = got == &ch.guest[..];
+                if as_guest {
+                    FWD_VERIFIED[6 + ch.late as usize].fetch_add(1, Relaxed);
+                }
+                let first = got.iter().zip(&want).position(|(a, b)| a != b).unwrap_or(0);
+                let differ = got.iter().zip(&want).filter(|(a, b)| a != b).count();
+                if n < 40 {
+                    crate::error!(
+                        "fwd_verify: batch {} copied {:#x}+{:#x} from batch {} by {} forward: {differ} bytes differ from that batch's write-back (first at +{first:#x}: {:02x?} against {:02x?}; guest memory then {:02x?}{})",
+                        c.seq,
+                        ch.lo,
+                        ch.len,
+                        ch.src,
+                        if ch.late { "a late" } else { "an ordinary" },
+                        &got[first..(first + 8).min(got.len())],
+                        &want[first..(first + 8).min(want.len())],
+                        &ch.guest[first.min(ch.guest.len())..(first + 8).min(ch.guest.len())],
+                        if as_guest { ", the copy holds it" } else { "" }
+                    );
+                }
+            }
+        }
+    }
+}
+
 fn completion_thread() {
     crate::log::set_thread_name("GPU-complete");
     crate::thread::raise_priority();
@@ -3484,6 +3594,9 @@ fn completion_thread() {
             format!("write-backs of #{}: {} ranges, {} KiB copied (largest {:#x} {} KiB)", c.seq, c.writebacks.len(), wb_bytes >> 10, big.0, big.1 >> 10)
         });
         LAST_WB_NS.store(tw.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+        if crate::tune::get(crate::tune::FWD_VERIFY) != 0 {
+            fwd_verify_complete(&c);
+        }
         WB_NS_SUM.fetch_add(tw.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
         LAST_WB_BYTES.store(wb_bytes, std::sync::atomic::Ordering::Relaxed);
         WB_BYTES_SUM.fetch_add(wb_bytes, std::sync::atomic::Ordering::Relaxed);
@@ -4514,6 +4627,9 @@ pub struct Renderer {
     tile_map_bytes: u64,
     pub evicted: (u64, u64),
     retired: Vec<(u64, Retired)>,
+    /// `tune fwd_verify`: this renderer's open batch's ring copies made
+    /// from `upload_late` forwards, checked when it completes.
+    fwd_checks: Vec<FwdCheck>,
     next_trim: u64,
     pressure: u8,
     pressure_reported: Option<std::time::Instant>,
@@ -7193,6 +7309,7 @@ impl Renderer {
         tile_map_bytes: 0,
         evicted: (0, 0),
         retired: Vec::new(),
+        fwd_checks: Vec::new(),
         next_trim: 0,
         pressure: 0,
         pressure_reported: None,
@@ -8081,6 +8198,10 @@ impl Renderer {
         });
         let dev_batches = [(if g.recording { g.dring } else { vk::Buffer::null() }, g.batch), (if cs.recording { cs.dring } else { vk::Buffer::null() }, cs.batch)];
         let note = BatchNote { cmds: g.n_cmds + cs.n_cmds, shader: if g.recording { g.last_shader } else { cs.last_shader }, bind: !waits.is_empty(), logged: g.log_every != 0, log: g.cmd_log, marks: g.cmd_marks, wb: g.wb_log };
+        if !self.fwd_checks.is_empty() {
+            let checks = std::mem::take(&mut self.fwd_checks);
+            FWD_DST.lock().get_or_insert_with(HashMap::new).insert(seq, checks);
+        }
         push_completion(Completion { note, seq, inst: self.inst, fence, exec, ring_ptr: rings[0], ring_ptr_cs: rings[1], wb_cs, writebacks, wb_bits, dev_writes, mirror_writes, zc_writes, zc_reads, wb_mirror, actions, submitted: std::time::Instant::now(), profile, cpu_span: None, wb_span: None, dev_batches });
         // (In COMPLETIONS now: the view may forget them.)
         {
@@ -10542,7 +10663,10 @@ impl Renderer {
             self.prof[3] += t0.elapsed();
             img!(self).images.get_mut(&key).unwrap().upload_batch = batch;
             if let Some(ranges) = part {
-                self.upload_texture_layers(key, t, depth_layers, &ranges)?;
+                // (`tune gpu_tex_layers`: on the GPU when it can, else here.)
+                if !self.gpu_texture_layers(key, t, depth_layers, &ranges)? {
+                    self.upload_texture_layers(key, t, depth_layers, &ranges)?;
+                }
                 // (The hash no longer stands for the contents uploaded; the
                 // edge pages' bytes, as uploaded, for `edges_unchanged`.)
                 let edges = page_edges(t.base, bytes);
@@ -12916,6 +13040,10 @@ impl Renderer {
         // their slot is reused, which the queue orders after this batch)
         // rather than waited for.
         let mut inflight: Vec<(u64, vk::Buffer, u64, u64)> = Vec::new();
+        // (`tune fwd_verify`: the late forwards taken -- source batch, its
+        // entries in `inflight`, the guest range.)
+        let verify = crate::tune::get(crate::tune::FWD_VERIFY) != 0;
+        let mut late_srcs: smallvec::SmallVec<[(u64, usize, usize, u64, u64, bool); 2]> = smallvec::SmallVec::new();
         let tf = tsc();
         // (`tune upload_actions`: an in-flight batch's end-of-pipe writes
         // over the range -- values the CPU writes at its completion, which no
@@ -12970,7 +13098,14 @@ impl Renderer {
                             let w: Vec<String> = c.dev_writes.iter().filter(|&&(w, _, _, n)| overlaps(w, n)).map(|&(w, b, o, n)| format!("{w:#x}+{n:#x} at {:#x}+{o:#x}", vk::Handle::as_raw(b))).collect();
                             crate::info!("upload_late: copy of {base:#x}+{size:#x} for shader {:#x} (batch {}) forwards batch {} (oldest forwardable {oldest}, reserve {res:#x}, dring used {:#x}): {}", self.cx.cur_shader, self.open_seq, c.seq, self.cx.dring.used, w.join(", "));
                         }
+                        let i0 = inflight.len();
                         inflight.extend(c.dev_writes.iter().filter(|&&(w, _, _, n)| overlaps(w, n)).copied());
+                        if verify {
+                            for k in i0..inflight.len() {
+                                let e = inflight[k];
+                                late_srcs.push((c.seq, i0, inflight.len(), e.0.max(base), (e.0 + e.3).min(base + size), true));
+                            }
+                        }
                         continue;
                     }
                 }
@@ -12996,7 +13131,17 @@ impl Renderer {
                 if !forward {
                     break;
                 }
+                let i0 = inflight.len();
                 inflight.extend(c.dev_writes.iter().filter(|&&(w, _, _, n)| overlaps(w, n)).copied());
+                // (`tune fwd_verify`: ordinary forwards too, the control.)
+                if verify && c.fence != vk::Fence::null() {
+                    for k in i0..inflight.len() {
+                        let e = inflight[k];
+                        if e.1 == self.cx.dring.buffer {
+                            late_srcs.push((c.seq, i0, inflight.len(), e.0.max(base), (e.0 + e.3).min(base + size), false));
+                        }
+                    }
+                }
             }
             if forward && !foreign.is_empty() && perf_on() {
                 FWD_FOREIGN_STATS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -13018,6 +13163,9 @@ impl Renderer {
             }
             if !forward {
                 inflight.clear();
+                // (`tune fwd_verify`: no forward taken -- the copy reads guest
+                // memory after the wait, newer batches' data included.)
+                late_srcs.clear();
                 self.flushes[1] += 1;
                 waited = true;
                 let t0 = std::time::Instant::now();
@@ -13126,6 +13274,20 @@ impl Renderer {
                 .collect()
         };
         bpart(13, tc);
+        // (`tune fwd_verify`: ranges whose bytes come from one late forward
+        // alone -- no other forward, no write of this batch, no lazy source
+        // over them -- checked against their source batch's write-back.)
+        for &(seq, i0, i1, lo, hi, late) in &late_srcs {
+            let others = inflight.iter().enumerate().any(|(j, e)| (j < i0 || j >= i1) && e.0 < hi && lo < e.0 + e.3);
+            let in_batch = self.cx.writebacks.iter().any(|p| p.base < hi && lo < p.base + p.size);
+            if lo >= hi || others || in_batch || lazy_src.is_some() || !parts.is_empty() {
+                continue;
+            }
+            FWD_SRC.lock().get_or_insert_with(HashMap::new).entry(seq).or_default().push((lo, hi));
+            let mut guest = vec![0u8; (hi - lo) as usize];
+            resources::copy_from_guest(&mut guest, lo);
+            self.fwd_checks.push(FwdCheck { src: seq, lo, len: hi - lo, ptr: self.cx.ring.ptr as usize + (off + (lo - base)) as usize, late, guest });
+        }
         // (`tune hoist_fwd`: forwards from batches in flight only go into the
         // prologue, which runs behind them - the range is complete before the
         // batch, no barrier in it. With a write of this batch over the range
@@ -14965,9 +15127,12 @@ impl Renderer {
             self.dsub[0] += unsafe { core::arch::x86_64::_rdtsc() }.wrapping_sub(t0);
         }
         let wb_before = self.cx.writebacks.len() + self.cx.zc_writes.len();
+        let fwd_checks = self.fwd_checks.len();
         match self.write_descriptors(set, set_layout, stages) {
             Ok(w) => Ok((Descriptors::new(set, w), wb_before)),
             Err(e) if e.contains("ring full") => {
+                // (`tune fwd_verify`: the abandoned attempt's copies.)
+                self.fwd_checks.truncate(fwd_checks);
                 self.flushes[2] += 1;
                 self.ring_retries += 1;
                 self.cx.gpu_wb.clear();
@@ -17737,6 +17902,134 @@ impl Renderer {
         img.upload_batch = batch;
         img.validated = Some(stamp);
         img.cpu_checked = cpu_epoch;
+        Ok(true)
+    }
+
+    /// Layers `ranges` ([first, end) each) of array texture `t` (`layers` of
+    /// them), every level, detiled on the GPU (`tune gpu_tex_layers`) as
+    /// `gpu_texture_levels` does whole textures: per range and level only
+    /// those slices are staged (`guest_surface_source`), detiled into a
+    /// linear copy and copied into the image's layers. False: declined (the
+    /// caller detiles them on the CPU, `upload_texture_layers`). The streamed
+    /// 1024x1024x64 BC3 array (85.6 MiB, more than a host-ring segment, so
+    /// never on the whole-texture path) had 4-12 changed layers detiled on
+    /// the graphics CP's CPU ~120 times a flight, ~5 ms each (run
+    /// 20261107-204557).
+    fn gpu_texture_layers(&mut self, key: ImageKey, t: &Tsharp, layers: u32, ranges: &[(u32, u32)]) -> Result<bool, String> {
+        if crate::tune::get(crate::tune::GPU_TEX_LAYERS) == 0 || crate::tune::get(crate::tune::GPU_TEXTURES) == 0 || ctx().ext_host.is_some() || ranges.is_empty() {
+            return Ok(false);
+        }
+        let (bpp, block) = resources::element_bits(t.dfmt);
+        let element_ok = if block == 1 { format_class(key.format) * 8 == bpp } else { bc_block_bits(key.format) == Some(bpp) };
+        if !Self::gpu_remap_eligible(bpp) || key.ty3d || !element_ok || ranges.iter().any(|&(a, b)| a >= b || b > layers) {
+            return Ok(false);
+        }
+        let bytes = resources::texture_bytes(t, layers);
+        if wb_maybe(&self.cx, t.base, bytes) && self.cx.writebacks.iter().any(|w| w.base < t.base + bytes && t.base < w.base + w.size) {
+            return Ok(false);
+        }
+        let levels: Vec<tiling::MipLevel> = resources::texture_layout(t, layers).into_iter().take(key.levels.max(1) as usize).collect();
+        if levels.iter().any(|l| l.slice_bytes % 4 != 0 || l.offset % 4 != 0 || l.offset + l.slice_bytes * layers as u64 > bytes) {
+            return Ok(false);
+        }
+        let eb = (bpp / 8) as u64;
+        let per_layer: Vec<u64> = levels.iter().map(|l| l.width as u64 * l.height as u64 * eb).collect();
+        let n_layers: u64 = ranges.iter().map(|&(a, b)| (b - a) as u64).sum();
+        let lin_total: u64 = per_layer.iter().sum::<u64>() * n_layers;
+        let mut maps = Vec::with_capacity(levels.len());
+        for l in &levels {
+            let mode_key = 0x80 | ((l.mode.array as u8) << 4) | l.mode.micro as u8;
+            let Some(m) = self.tile_map_raw(l.width, l.height, l.pitch, bpp, l.mode, mode_key, l.slice_bytes)? else { return Ok(false) };
+            maps.push(m);
+        }
+        if cpu_writeback_in_flight(t.base, bytes) {
+            self.flushes[1] += 1;
+            let t0 = std::time::Instant::now();
+            wait_cpu_writebacks(t.base, bytes);
+            self.prof[0] += t0.elapsed();
+        }
+        let ring = self.dring_for_detile(lin_total)?;
+        let (lin_buf, lin_off) = match ring {
+            Some(off) => (self.cx.dring.buffer, off),
+            None => match ctx().device_buffer(lin_total, vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_SRC) {
+                Ok((b, m)) => {
+                    self.retired.push((self.open_seq, Retired::Buffer(b, m)));
+                    (b, 0)
+                }
+                Err(_) => return Ok(false),
+            },
+        };
+        let (set_layout, layout, detile, _) = self.remap_pipes()?;
+        let c = ctx();
+        let cmd_batch = self.cx.batch;
+        let mut regions: smallvec::SmallVec<[vk::BufferImageCopy; 16]> = smallvec::SmallVec::new();
+        let mut lin_at = 0u64;
+        for &(s0, s1) in ranges {
+            let n = (s1 - s0) as u64;
+            for (i, l) in levels.iter().enumerate() {
+                // (Only this range's slices of the level: contiguous in guest
+                // memory, one layer after another.)
+                let src_base = t.base + l.offset + l.slice_bytes * s0 as u64;
+                let src_bytes = l.slice_bytes * n;
+                let Some((zbuf, zoff)) = self.guest_surface_source(src_base, src_bytes, true, true)? else { return Ok(false) };
+                self.begin();
+                self.end_rendering();
+                full_barrier!(self);
+                let set = self.alloc_set(set_layout)?;
+                if self.cx.batch != cmd_batch {
+                    // (The descriptor pool ran out and the batch was submitted:
+                    // the staged copies belong to the previous batch.)
+                    return Ok(false);
+                }
+                let (map, words) = maps[i];
+                let infos = [
+                    vk::DescriptorBufferInfo { buffer: zbuf, offset: zoff, range: src_bytes.next_multiple_of(4) },
+                    vk::DescriptorBufferInfo { buffer: map, offset: 0, range: words * 4 },
+                    vk::DescriptorBufferInfo { buffer: lin_buf, offset: lin_off, range: lin_total },
+                ];
+                let writes: Vec<vk::WriteDescriptorSet> = (0..3)
+                    .map(|k| vk::WriteDescriptorSet::default().dst_set(set).dst_binding(k as u32).descriptor_type(vk::DescriptorType::STORAGE_BUFFER).buffer_info(std::slice::from_ref(&infos[k])))
+                    .collect();
+                unsafe {
+                    super::life::writes(self.cx.cmd, &writes);
+                    c.device.update_descriptor_sets(&writes, &[]);
+                    REC.cmd_bind_pipeline(self.cx.cmd, vk::PipelineBindPoint::COMPUTE, detile);
+                    self.cx.bound_cs = vk::Pipeline::null();
+                    REC.cmd_bind_descriptor_sets(self.cx.cmd, vk::PipelineBindPoint::COMPUTE, layout, 0, &[set], &[]);
+                    for s in 0..n {
+                        let pc = [words as u32, bpp / 32, ((s * l.slice_bytes) / 4) as u32, ((lin_at + s * per_layer[i]) / 4) as u32];
+                        let pcb: Vec<u8> = pc.iter().flat_map(|v| v.to_le_bytes()).collect();
+                        REC.cmd_push_constants(self.cx.cmd, layout, vk::ShaderStageFlags::COMPUTE, 0, &pcb);
+                        self.dispatch_1d((words as u32).div_ceil(64));
+                    }
+                }
+                regions.push(vk::BufferImageCopy {
+                    buffer_offset: lin_off + lin_at,
+                    buffer_row_length: l.width * block,
+                    buffer_image_height: l.height * block,
+                    image_subresource: vk::ImageSubresourceLayers { aspect_mask: vk::ImageAspectFlags::COLOR, mip_level: i as u32, base_array_layer: s0, layer_count: s1 - s0 },
+                    image_offset: vk::Offset3D::default(),
+                    image_extent: vk::Extent3D { width: (t.width >> i).max(1), height: (t.height >> i).max(1), depth: 1 },
+                });
+                lin_at += per_layer[i] * n;
+            }
+        }
+        full_barrier!(self);
+        let Some(dst) = img!(self).images.get(&key).map(|i| i.image) else { return Ok(false) };
+        unsafe { REC.cmd_copy_buffer_to_image(self.cx.cmd, lin_buf, dst, vk::ImageLayout::GENERAL, &regions) };
+        unordered!(self);
+        self.uploads += 1;
+        self.gpu_tex_uploads += 1;
+        self.mark(|| "texture detiling, layers (GPU)".into());
+        LAYER_UPLOADS[3].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        LAYER_UPLOADS[4].fetch_add(n_layers, std::sync::atomic::Ordering::Relaxed);
+        // (`SOTC_GPU_TEX_VERIFY`: the whole image compared at the next flip.)
+        static VERIFY: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+        static QUEUED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let verify = *VERIFY.get_or_init(|| std::env::var("SOTC_GPU_TEX_VERIFY").ok().and_then(|v| v.parse().ok()).unwrap_or(0));
+        if verify > 0 && QUEUED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < verify {
+            VERIFY_QUEUE.lock().push((key, *t, layers));
+        }
         Ok(true)
     }
 

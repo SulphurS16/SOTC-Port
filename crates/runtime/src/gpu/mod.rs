@@ -1291,11 +1291,15 @@ fn gfx_thread() {
                 crate::info!("rings since last report: host peak {} of {} MiB per segment, device peak {} of {} MiB", hp >> 20, hs >> 20, dp >> 20, ds >> 20);
                 let mips: Vec<String> = render::GPU_MIP_STAT_NAMES.iter().zip(render::GPU_MIP_STATS.iter()).map(|(n, v)| format!("{n} {}", v.load(Ordering::Relaxed))).collect();
                 crate::info!("GPU mip-chain/BC texture path: {}; sources read from their host-ring copy (`tune detile_ring_src`) {}", mips.join(", "), render::DETILE_RING_SOURCES.load(Ordering::Relaxed));
+                if crate::tune::get(crate::tune::FWD_VERIFY) != 0 {
+                    let fv: [u64; 8] = std::array::from_fn(|i| render::FWD_VERIFIED[i].load(Ordering::Relaxed));
+                    crate::info!("fwd_verify: ring copies of forwards against their source batch's write-back so far: `upload_late` ones {} matched, {} differed ({} holding guest memory's bytes), {} not checkable; ordinary ones {} matched, {} differed ({} holding guest memory's bytes), {} not checkable", fv[0], fv[1], fv[7], fv[2], fv[3], fv[4], fv[6], fv[5]);
+                }
                 let vols: Vec<String> = render::VOLUME_STAT_NAMES.iter().zip(render::VOLUME_STATS.iter()).map(|(n, v)| format!("{n} {}", v.load(Ordering::Relaxed))).collect();
                 crate::info!("thick volume textures on the GPU (left to the CPU by reason): {} ({} MiB)", vols.join(", "), render::VOLUME_EDGE_BYTES.load(Ordering::Relaxed) >> 20);
                 let (clean, dirty) = (r.mem().writes.clean, r.mem().writes.dirty);
-                let lu: [u64; 3] = std::array::from_fn(|i| render::LAYER_UPLOADS[i].load(Ordering::Relaxed));
-                crate::info!("texture validations: {clean} unwritten, {dirty} hashed ({} MiB hashed in total); array textures uploaded again in their written layers alone {} times ({} layers, {} MiB)", r.hashed_bytes >> 20, lu[0], lu[1], lu[2] >> 20);
+                let lu: [u64; 5] = std::array::from_fn(|i| render::LAYER_UPLOADS[i].load(Ordering::Relaxed));
+                crate::info!("texture validations: {clean} unwritten, {dirty} hashed ({} MiB hashed in total); array textures uploaded again in their written layers alone {} times ({} layers, {} MiB), on the GPU (`tune gpu_tex_layers`) {} times ({} layers)", r.hashed_bytes >> 20, lu[0], lu[1], lu[2] >> 20, lu[3], lu[4]);
                 let hw: Vec<String> = ["first", "CPU writes", "GPU writes"].iter().zip(render::HASH_WHY.iter()).map(|(n, w)| format!("{n} {} ({} MiB)", w[0].swap(0, Ordering::Relaxed), w[1].swap(0, Ordering::Relaxed) >> 20)).collect();
                 crate::info!("texture hashes since last report by reason: {}", hw.join(", "));
                 let rw: Vec<String> = ["host", "device"].iter().zip(render::RESERVE_WHY.iter()).map(|(n, w)| format!("{n} ring {} (largest request {} KiB, {} with an empty batch)", w[0].swap(0, Ordering::Relaxed), w[1].swap(0, Ordering::Relaxed) >> 10, w[2].swap(0, Ordering::Relaxed))).collect();

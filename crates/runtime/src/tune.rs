@@ -2112,8 +2112,20 @@ pub const TEX_UNLOCKED: usize = 331;
 /// retry in a fresh batch, and the third was detiled on the CPU, 3-7 ms with
 /// the image state held (368 times in a flight, run 20261107-214057's log).
 pub const DETILE_RING_SRC: usize = 332;
+/// Array textures' changed layers detiled on the GPU (`SOTC_GPU_TEX_LAYERS`,
+/// 1; `Renderer::gpu_texture_layers`), only those slices staged; 0: on the
+/// CPU (`upload_texture_layers`), as before -- the streamed 85.6 MiB BC3
+/// array's 4-12 changed layers took the graphics CP ~5 ms each, ~120 times
+/// a flight (run 20261107-204557).
+pub const GPU_TEX_LAYERS: usize = 333;
+/// Diagnostic (`SOTC_FWD_VERIFY`, 0): every ring copy that took an older
+/// batch's device-ring copy by an `upload_late` forward is compared, when
+/// its batch completes, with what that batch's write-back read from the same
+/// device copy (`render::fwd_verify_complete`): a difference means the source
+/// was not intact when forwarded (`Renderer::dev_copy_intact`).
+pub const FWD_VERIFY: usize = 334;
 
-const TABLE: [(&str, &str, i64); 333] = [
+const TABLE: [(&str, &str, i64); 335] = [
     ("inbatch", "SOTC_INBATCH_WAITS", 1),
     ("batch_max", "SOTC_BATCH_MAX", 128),
     ("batch_idle", "SOTC_BATCH_IDLE", 16),
@@ -2447,6 +2459,8 @@ const TABLE: [(&str, &str, i64); 333] = [
     ("upload_actions", "SOTC_UPLOAD_ACTIONS", 1),
     ("tex_unlocked", "SOTC_TEX_UNLOCKED", 1),
     ("detile_ring_src", "SOTC_DETILE_RING_SRC", 1),
+    ("gpu_tex_layers", "SOTC_GPU_TEX_LAYERS", 1),
+    ("fwd_verify", "SOTC_FWD_VERIFY", 0),
 ];
 const UNSET: i64 = i64::MIN;
 static VALUES: [AtomicI64; TABLE.len()] = [const { AtomicI64::new(UNSET) }; TABLE.len()];
