@@ -862,8 +862,10 @@ impl MemState {
     }
 
     /// Some mapping (reserved ranges included) overlaps [start, end).
+    /// (Without `overlapping`'s copies: each map asked it twice, under the
+    /// mappings held alone the second time.)
     pub fn any_mapped(&self, start: u64, end: u64) -> bool {
-        !self.overlapping(start, end).is_empty()
+        self.vmas.range(..start).next_back().is_some_and(|(_, v)| v.end() > start) || self.vmas.range(start..end).next().is_some()
     }
 
     /// Ensures a VMA boundary exists at `addr`.
@@ -884,19 +886,6 @@ impl MemState {
             self.vmas.insert(lo.start, lo);
             self.vmas.insert(hi.start, hi);
         }
-    }
-
-    fn overlapping(&self, start: u64, end: u64) -> Vec<Vma> {
-        let mut out = Vec::new();
-        if let Some((_, v)) = self.vmas.range(..start).next_back() {
-            if v.end() > start {
-                out.push(v.clone());
-            }
-        }
-        for (_, v) in self.vmas.range(start..end) {
-            out.push(v.clone());
-        }
-        out
     }
 
     /// Removes mappings in [start, end), decommitting host pages. Reserved ranges
@@ -958,8 +947,7 @@ impl MemState {
         }
         crate::addrlog::note("map", addr, addr + size, prot as u64);
         let t0 = std::time::Instant::now();
-        let existing = self.overlapping(addr, addr + size);
-        if !existing.is_empty() {
+        if self.any_mapped(addr, addr + size) {
             self.unmap_range(addr, addr + size);
         }
         let unmapped = t0.elapsed();
@@ -1379,6 +1367,12 @@ mod tests {
         assert_eq!(s.dphys_alias(0x20_c000, 0x1000), None);
         assert_eq!(s.dphys_alias(0x20_4000, 0x1000), Some(va));
         assert_eq!(s.counts(), (1, 1));
+        // (`any_mapped` without copies: a mapping reaching in, one starting
+        // inside, none.)
+        assert!(s.any_mapped(va + 0x4000, va + 0x5000));
+        assert!(s.any_mapped(va - 0x1000, va + 0x1000));
+        assert!(!s.any_mapped(va + 0x8000, va + 0x9000));
+        assert!(!s.any_mapped(va - 0x2000, va));
     }
 
     /// Cost of GetWriteWatch(RESET) by range size and dirty pages (run with
