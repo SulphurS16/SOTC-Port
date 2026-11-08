@@ -14,9 +14,17 @@ pub const INBATCH_WAITS: usize = 0;
 /// through GPU-heavy passes (6 batch slots in flight).
 pub const BATCH_MAX: usize = 1;
 /// Commands after which a batch is submitted while the GPU has no submitted
-/// work left (`SOTC_BATCH_IDLE`, 16; 4 submitted ~2,400 small batches/s, each
-/// vkQueueSubmit costing tens of microseconds; at full clocks 16 against 64
-/// the Shrine -3.5% in 3 of 3 rounds, colossus 5 -1.6%, 8 and 32 level with 16).
+/// work left (`SOTC_BATCH_IDLE`, 64; 4 submitted ~2,400 small batches/s, each
+/// vkQueueSubmit costing tens of microseconds; 2026-11-05 at full clocks 16
+/// against 64 the Shrine -3.5% in 3 of 3 rounds, colossus 5 -1.6%, 8 and 32
+/// level with 16. 2026-11-08, as a local display runs it (no
+/// `batch_idle_starved`): frame replays 64/16 the graphics thread's CPU
+/// 0.83-0.93 in 5 of 6; standing rounds the Shrine -2.7% (4 of 4), a riding
+/// view -2.5% (3 of 4), colossus 5 -2.7%, the clock 1-6% higher in 14 of 16
+/// rounds: fewer batches spare the other threads' CPU too. Each batch
+/// boundary also costs the next draw its bind memo (`BindKey::batch`):
+/// ~14 us; a Shrine frame 206 -> 129 batches, under the driver's 256 a
+/// present with more room. LOG 2026-11-08 midday.)
 pub const BATCH_IDLE: usize = 2;
 
 /// Draws fetch read-only vertex/index data from VRAM copies (`SOTC_VCACHE`, 1).
@@ -2149,7 +2157,7 @@ pub const DECOMMIT_PIECE_KIB: usize = 338;
 const TABLE: [(&str, &str, i64); 339] = [
     ("inbatch", "SOTC_INBATCH_WAITS", 1),
     ("batch_max", "SOTC_BATCH_MAX", 128),
-    ("batch_idle", "SOTC_BATCH_IDLE", 16),
+    ("batch_idle", "SOTC_BATCH_IDLE", 64),
     ("vcache", "SOTC_VCACHE", 1),
     ("gpu_textures", "SOTC_GPU_TEXTURES", 1),
     ("elide_ext", "SOTC_ELIDE_EXT", 11),
