@@ -188,6 +188,10 @@ fn parse_args() -> Config {
                 let rest: Vec<String> = args.by_ref().collect();
                 std::process::exit(faultbench::run(&rest));
             }
+            "--ww-bench" => {
+                let rest: Vec<String> = args.by_ref().collect();
+                std::process::exit(faultbench::ww_bench(&rest));
+            }
             "--decode-at9" => {
                 let i = args.next().expect("--decode-at9 <in.at9> <out.wav>");
                 let o = args.next().expect("--decode-at9 <in.at9> <out.wav>");

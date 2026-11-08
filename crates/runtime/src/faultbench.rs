@@ -85,3 +85,70 @@ pub fn run(args: &[String]) -> i32 {
     }
     0
 }
+
+/// `sotc --ww-bench [seconds]`: a 64 KiB write-watch query's latency (with
+/// reset, a few pages written before each) alone, then while another thread
+/// commits, touches and decommits 16 MiB ranges of its own write-watch
+/// reservation -- the title's unmaps while riding, when the graphics
+/// thread's small queries took 4-8.6 ms (LOG 2026-11-08 morning). Standalone.
+pub fn ww_bench(args: &[String]) -> i32 {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use windows_sys::Win32::System::Memory::GetWriteWatch;
+    let secs: f64 = args.first().and_then(|a| a.parse().ok()).unwrap_or(4.0);
+    const Q: usize = 64 << 10;
+    const BIG: usize = 16 << 20;
+    let q = unsafe { VirtualAlloc(std::ptr::null(), Q, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE) } as *mut u8;
+    let big = unsafe { VirtualAlloc(std::ptr::null(), BIG * 8, MEM_RESERVE | MEM_WRITE_WATCH, PAGE_NOACCESS) } as usize;
+    if q.is_null() || big == 0 {
+        println!("reservation failed");
+        return 1;
+    }
+    let measure = |label: &str| {
+        let mut lat: Vec<f64> = Vec::new();
+        let mut buf = vec![std::ptr::null_mut::<core::ffi::c_void>(); Q / PAGE];
+        let t_end = std::time::Instant::now() + std::time::Duration::from_secs_f64(secs);
+        while std::time::Instant::now() < t_end {
+            for k in 0..4 {
+                unsafe { std::ptr::write_volatile(q.add(k * 3 * PAGE), 1u8) };
+            }
+            let mut count = buf.len();
+            let mut gran = 0u32;
+            let t0 = std::time::Instant::now();
+            unsafe { GetWriteWatch(1, q as _, Q, buf.as_mut_ptr(), &mut count, &mut gran) };
+            lat.push(t0.elapsed().as_secs_f64() * 1e6);
+            std::thread::sleep(std::time::Duration::from_micros(200));
+        }
+        lat.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        let pct = |p: f64| lat[((lat.len() - 1) as f64 * p) as usize];
+        let over = |us: f64| lat.iter().filter(|&&v| v >= us).count();
+        println!("{label}: {} queries; us p50 {:.1} p99 {:.1} max {:.0}; 1 ms+ {}, 4 ms+ {}", lat.len(), pct(0.5), pct(0.99), lat[lat.len() - 1], over(1000.0), over(4000.0));
+    };
+    measure("alone");
+    let stop = std::sync::Arc::new(AtomicBool::new(false));
+    let s2 = stop.clone();
+    let h = std::thread::spawn(move || {
+        let mut i = 0usize;
+        let mut decommits = 0u64;
+        let mut ns = 0u128;
+        while !s2.load(Ordering::Relaxed) {
+            let a = big + (i % 8) * BIG;
+            unsafe { VirtualAlloc(a as _, BIG, MEM_COMMIT, PAGE_READWRITE) };
+            touch(a as *mut u8, BIG);
+            let t0 = std::time::Instant::now();
+            unsafe { VirtualFree(a as _, BIG, MEM_DECOMMIT) };
+            ns += t0.elapsed().as_nanos();
+            decommits += 1;
+            i += 1;
+        }
+        (decommits, ns)
+    });
+    measure("with 16 MiB commit-touch-decommit cycles beside");
+    stop.store(true, Ordering::Relaxed);
+    let (n, ns) = h.join().unwrap_or((0, 0));
+    println!("the other thread: {n} decommits of 16 MiB, {:.2} ms each", ns as f64 / n.max(1) as f64 / 1e6);
+    unsafe {
+        VirtualFree(q as _, 0, MEM_RELEASE);
+        VirtualFree(big as _, 0, MEM_RELEASE);
+    }
+    0
+}
