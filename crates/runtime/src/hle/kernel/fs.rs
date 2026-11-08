@@ -310,6 +310,7 @@ pub fn pread_fd(fd: i32, buf: &mut [u8], off: u64) -> Result<usize, i32> {
                     }
                 }
             }
+            crate::gpu::render::note_io(buf.as_ptr() as u64, done as u64);
             if let Some(s) = TRACE.get_or_init(|| std::env::var("SOTC_TRACE_READS").ok().filter(|s| !s.is_empty())) {
                 if f.path.contains(s.as_str()) {
                     crate::info!("read '{}' at {off:#x} {:#x} bytes: {done:#x}", f.path, buf.len());
@@ -324,6 +325,7 @@ pub fn pread_fd(fd: i32, buf: &mut [u8], off: u64) -> Result<usize, i32> {
                 crate::warn!("read of '{}' at {off:#x} ({:#x} bytes) failed: {e}", f.path, buf.len());
                 io_errno(&e)
             })?;
+            crate::gpu::render::note_io(buf.as_ptr() as u64, done as u64);
             if let Some(s) = TRACE.get_or_init(|| std::env::var("SOTC_TRACE_READS").ok().filter(|s| !s.is_empty())) {
                 if f.path.contains(s.as_str()) {
                     crate::info!("read '{}' (served) at {off:#x} {:#x} bytes: {done:#x}", f.path, buf.len());

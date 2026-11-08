@@ -1077,6 +1077,14 @@ fn poll_control(path: &Path, offset: &mut u64) {
                 gpu::render::EVICT_NOW.store(age, std::sync::atomic::Ordering::Relaxed);
                 Ok(())
             }
+            "reupload" => {
+                // reupload [n]: the n largest CPU-sourced textures in use (100
+                // by default) uploaded again at the next frame -- an upload
+                // burst without new images (`render::REUPLOAD_NOW`).
+                let n = parts.next().and_then(|v| v.parse::<i64>().ok()).unwrap_or(100).max(0);
+                gpu::render::REUPLOAD_NOW.store(n, std::sync::atomic::Ordering::Relaxed);
+                Ok(())
+            }
             "dumpraw" => {
                 // dumpraw <0|1>: image dumps also write raw texels (.bin).
                 let on = parts.next().is_none_or(|v| v != "0");

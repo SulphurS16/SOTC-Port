@@ -1741,6 +1741,18 @@ fn mip_stat(i: usize) {
     GPU_MIP_STATS[i].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// `gpu_texture_levels` uploads by kind (SOTC_PERF report, per second):
+/// first uploads (never validated: new images, evicted ones made again,
+/// `reupload`), uploads again after writes into the texture's memory, and
+/// first uploads whose view starts above level 0 (a mip chain the title
+/// may still be streaming in) -- [uploads, bytes] each.
+pub static MIP_UPLOAD_KINDS: [[std::sync::atomic::AtomicU64; 2]; 3] = [const { [const { std::sync::atomic::AtomicU64::new(0) }; 2] }; 3];
+
+fn mip_upload_kind(k: usize, bytes: u64) {
+    MIP_UPLOAD_KINDS[k][0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    MIP_UPLOAD_KINDS[k][1].fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// Images uploaded by `gpu_texture_levels` to verify (SOTC_GPU_TEX_VERIFY).
 static VERIFY_QUEUE: parking_lot::Mutex<Vec<(ImageKey, Tsharp, u32)>> = parking_lot::Mutex::new(Vec::new());
 /// Volumes `gpu_volume_validate` detiled, to check at the next flip
@@ -8102,7 +8114,17 @@ impl Renderer {
             self.free_retired();
             return seq;
         }
-        self.submit_inner(actions)
+        let seq = self.submit_inner(actions);
+        // (Recording workers free what they retired at their submissions:
+        // nothing else did -- their own linear copies for GPU detiling,
+        // staging buffers and descriptor sets were kept for good, 290 MiB of
+        // VRAM in 74 buffers after a riding flight and eight upload bursts,
+        // run 20261108-195110. The graphics instance's are freed at flips,
+        // `housekeeping`.)
+        if self.inst >= 2 && crate::tune::get(crate::tune::WORKER_FREE) != 0 {
+            self.free_retired();
+        }
+        seq
     }
 
     #[track_caller]
@@ -10609,6 +10631,8 @@ impl Renderer {
             }
         }
         let new_image = !img!(self).images.contains_key(&key);
+        // (SOTC_PERF `IO_LEAD`: an evicted image made again.)
+        let again = new_image && perf_env() && img!(self).evicted_keys.contains_key(&key);
         self.init_image_as(key, storage && !load_only)?;
         self.tex_path = 7;
         let batch = mem!(self).epoch;
@@ -10742,6 +10766,9 @@ impl Renderer {
         // fast clears were taken out of program order.)
         if self.uploads != uploads_before && PAR_RUNNING.load(std::sync::atomic::Ordering::Relaxed) {
             img!(self).images.get_mut(&key).unwrap().born = (self.inst, OPEN_BATCH[me].load(std::sync::atomic::Ordering::Acquire));
+        }
+        if new_image && self.uploads != uploads_before && perf_env() {
+            note_first_upload(t.base, resources::texture_bytes(t, depth_layers.max(1)), again);
         }
         if storage {
             self.sync_alias(key)?;
@@ -12722,19 +12749,33 @@ impl Renderer {
         // upload failed, was retried in a fresh batch and failed again ~9
         // times a second, and the draws sampling it were left out; run
         // 20261024-141854.)
-        let (src, off) = if own_staging(data.len() as u64 + pad, self.cx.ring.segment_size()) {
-            let (sb, sm, sp) = ctx().host_buffer(data.len() as u64, vk::BufferUsageFlags::TRANSFER_SRC).map_err(|e| format!("staging buffer for the {:#x}-byte texture {:#x}: {e}", data.len(), t.base))?;
-            unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), sp, data.len()) };
-            self.retired.push((self.open_seq, Retired::Buffer(sb, sm)));
-            self.own_staging += 1;
-            (sb, 0)
-        } else {
-            let Some(off) = self.cx.ring.alloc(data.len() as u64 + pad) else {
-                return Err(format!("upload ring full: {:#x}-byte texture {:#x} {}x{}x{} (segment {:#x})", data.len(), t.base, t.width, t.height, layers, self.cx.ring.segment_size()));
-            };
-            let off = if pad != 0 { off.next_multiple_of(48) } else { off };
-            self.cx.ring.write(off, &data);
-            (self.cx.ring.buffer, off)
+        // (In a command's retry in a fresh batch -- `descriptors_with_retry`
+        // -- a texture the ring still cannot take is staged in a buffer of
+        // its own too: a recording worker's draw with several new 2048x2048
+        // BC textures needed more than its whole 42.6 MiB segment, and the
+        // draw was skipped, about once in a riding run and six times in the
+        // survey of run 20261108-151740.)
+        let own = own_staging(data.len() as u64 + pad, self.cx.ring.segment_size());
+        let ring_off = if own { None } else { self.cx.ring.alloc(data.len() as u64 + pad) };
+        if ring_off.is_none() && !own && !self.cx.desc_retry {
+            return Err(format!("upload ring full: {:#x}-byte texture {:#x} {}x{}x{} (segment {:#x})", data.len(), t.base, t.width, t.height, layers, self.cx.ring.segment_size()));
+        }
+        let (src, off) = match ring_off {
+            Some(off) => {
+                let off = if pad != 0 { off.next_multiple_of(48) } else { off };
+                self.cx.ring.write(off, &data);
+                (self.cx.ring.buffer, off)
+            }
+            None => {
+                let (sb, sm, sp) = ctx().host_buffer(data.len() as u64, vk::BufferUsageFlags::TRANSFER_SRC).map_err(|e| format!("staging buffer for the {:#x}-byte texture {:#x}: {e}", data.len(), t.base))?;
+                unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), sp, data.len()) };
+                self.retired.push((self.open_seq, Retired::Buffer(sb, sm)));
+                self.own_staging += 1;
+                if !own {
+                    RETRY_OWN_STAGING.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+                (sb, 0)
+            }
         };
         self.begin();
         self.end_rendering();
@@ -17994,8 +18035,24 @@ impl Renderer {
         unordered!(self);
         self.uploads += 1;
         self.gpu_tex_uploads += 1;
-        self.mark(|| "texture detiling, mip chain (GPU)".into());
+        // (SOTC_GPU_PROFILE: by where the kernel read the guest data -- the
+        // host ring over the bus, a device-ring copy, a VRAM mirror window --
+        // and by size.)
+        let (ring_buf, dring_buf) = (self.cx.ring.buffer, self.cx.dring.buffer);
+        self.mark(|| {
+            let from = if zbuf == ring_buf { "host ring" } else if zbuf == dring_buf { "device copy" } else { "mirror" };
+            let size = match bytes >> 20 {
+                0 => "under 1 MiB",
+                1..=3 => "1-4 MiB",
+                _ => "4 MiB+",
+            };
+            format!("texture detiling, mip chain (GPU, {from}, {size})")
+        });
         mip_stat(0);
+        mip_upload_kind(since.is_some() as usize, bytes);
+        if since.is_none() && t.base_level > 0 {
+            mip_upload_kind(2, bytes);
+        }
         let cpu_epoch = mem!(self).cpu_epoch;
         let img = img!(self).images.get_mut(&key).unwrap();
         img.upload_batch = batch;
@@ -19721,9 +19778,39 @@ impl Renderer {
         self.fps
     }
 
+    /// `REUPLOAD_NOW` (control `reupload <n>`): the n largest CPU-sourced
+    /// textures used in the last two frames are marked as never uploaded
+    /// (as `texture_inner` does for one a later chunk uploads first), their
+    /// bases' generations advanced so no texture memo or path cache skips
+    /// their next lookup.
+    fn reupload_now(&mut self, frame: u64) {
+        let n = REUPLOAD_NOW.swap(-1, std::sync::atomic::Ordering::Relaxed);
+        if n < 0 {
+            return;
+        }
+        let im = img!(self);
+        let mut v: Vec<(u64, ImageKey)> = im.images.iter().filter(|(k, i)| !i.gpu_written && !k.depth && i.validated.is_some() && i.last_used + 2 >= frame).map(|(k, i)| (i.bytes, *k)).collect();
+        v.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.base.cmp(&b.1.base)));
+        v.truncate(n as usize);
+        for (_, k) in &v {
+            let i = im.images.get_mut(k).expect("listed image");
+            i.upload_batch = u64::MAX;
+            i.validated = None;
+            i.cpu_checked = u64::MAX;
+            i.uploaded_hash = 0;
+            bump_base!(im, k.base);
+        }
+        let bytes: u64 = v.iter().map(|x| x.0).sum();
+        let big = v.iter().filter(|x| x.0 >= 4 << 20).count();
+        crate::info!("reupload: {} textures ({} MiB, {} of 4 MiB or more) marked for upload at flip {frame}", v.len(), bytes >> 20, big);
+    }
+
     pub fn housekeeping(&mut self) {
         self.free_retired();
         let frame = super::FRAMES.load(std::sync::atomic::Ordering::Relaxed);
+        if REUPLOAD_NOW.load(std::sync::atomic::Ordering::Relaxed) >= 0 && !self.cx.recording && self.cx.rendering.is_none() {
+            self.reupload_now(frame);
+        }
         // (A pass the control command `evict` asked for: now, at its age.)
         let forced = EVICT_NOW.load(std::sync::atomic::Ordering::Relaxed);
         if (frame < self.next_trim && forced < 0) || self.cx.recording || self.cx.rendering.is_some() || crate::tune::get(crate::tune::EVICT) == 0 {
@@ -21405,6 +21492,62 @@ pub static NOSTENCIL_PS: Mutex<Vec<u64>> = Mutex::new(Vec::new());
 /// are evictable), whatever `tune evict_images` and the VRAM pressure say;
 /// -1: none asked for.
 pub static EVICT_NOW: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(-1);
+/// Control `reupload <n>`: at the next `housekeeping` the n largest
+/// CPU-sourced textures used in the last two frames lose their validation,
+/// so the next frame uploads them again by their usual path -- a texture
+/// upload burst like a streaming one, without `evict`'s new images and the
+/// memory churn (re-created views went over the VRAM budget and froze
+/// frames for 0.9-2 s, run 20261108-192837); -1: none asked for.
+pub static REUPLOAD_NOW: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(-1);
+/// CPU-path texture uploads staged in a buffer of their own because a
+/// command's retry in a fresh batch still found no room in the ring
+/// (`upload_texture`; before 2026-11-08 the draw was skipped).
+pub static RETRY_OWN_STAGING: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// SOTC_PERF: the title's file reads into guest memory (start, end, when),
+/// the newest last, for `IO_LEAD`.
+static IO_READS: parking_lot::Mutex<std::collections::VecDeque<(u64, u64, std::time::Instant)>> = parking_lot::Mutex::new(std::collections::VecDeque::new());
+/// `IO_LEAD`'s bins: under 16, 50, 100, 250, 500, 1000, 2000 ms, longer, no
+/// read of the bytes seen (among the last `IO_READS_KEPT`).
+pub const IO_LEAD_BINS: [&str; 9] = ["<16 ms", "<50", "<100", "<250", "<500", "<1 s", "<2 s", "longer", "no read seen"];
+const IO_READS_KEPT: usize = 16384;
+/// SOTC_PERF: textures' first uploads by the time since the newest file read
+/// overlapping their bytes -- [new images, evicted ones made again], per bin
+/// (`IO_LEAD_BINS`): uploads and bytes. How long the title's streaming reads
+/// precede the first use decides whether moving the bytes to the GPU at the
+/// read would take them out of the frames that first draw them.
+pub static IO_LEAD: [[[std::sync::atomic::AtomicU64; 2]; 9]; 2] = [const { [const { [const { std::sync::atomic::AtomicU64::new(0) }; 2] }; 9] }; 2];
+
+/// A file read of `len` bytes into guest memory at `addr` (`hle::kernel::fs`).
+pub fn note_io(addr: u64, len: u64) {
+    if len == 0 || !perf_env() {
+        return;
+    }
+    let mut q = IO_READS.lock();
+    if q.len() >= IO_READS_KEPT {
+        q.pop_front();
+    }
+    q.push_back((addr, addr + len, std::time::Instant::now()));
+}
+
+/// SOTC_PERF set (the per-second report), whatever `tune perf_hot` says
+/// (`perf_on` needs both).
+fn perf_env() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("SOTC_PERF").is_some())
+}
+
+/// `IO_LEAD` for a texture uploaded the first time at [base, base+bytes).
+fn note_first_upload(base: u64, bytes: u64, again: bool) {
+    let lead = IO_READS.lock().iter().rev().find(|&&(a, b, _)| a < base + bytes && base < b).map(|&(_, _, t)| t.elapsed().as_secs_f64() * 1000.0);
+    let bin = match lead {
+        None => 8,
+        Some(ms) => [16.0, 50.0, 100.0, 250.0, 500.0, 1000.0, 2000.0].iter().position(|&l| ms < l).unwrap_or(7),
+    };
+    let e = &IO_LEAD[again as usize][bin];
+    e[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    e[1].fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
+}
 
 /// Debugging (`SOTC_DUMP_BASES`, control command `dumpbases`): the guest
 /// bases `dump_images` limits itself to (None: not read yet; empty: all

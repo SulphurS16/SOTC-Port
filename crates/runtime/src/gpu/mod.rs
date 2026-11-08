@@ -1286,7 +1286,7 @@ fn gfx_thread() {
                 crate::info!("renderer: draws {} dispatches {} skipped {} images {} pipelines {}; write-backs skipped for reused memory {}; reused render targets sampled from guest memory {}; texture validations settled by edge pages {}; depth views: cropped copies {} ({} by compute), direct for texel loads {}; color shadows: copies {}, texel-load lookups {} ({} served by the target); visible-size targets (`tune rt_visible`): {} replaced ({} by an image there), {} not (surfaces differ), {} larger lookups, {} own-target copies", r.draws, r.dispatches, r.skipped, images, r.pipeline_count(), r.reused_skips(), r.reused_targets(), r.edge_skips(), render::DEPTH_VIEWS[0].load(std::sync::atomic::Ordering::Relaxed), render::DEPTH_VIEWS[2].load(std::sync::atomic::Ordering::Relaxed), render::DEPTH_VIEWS[1].load(std::sync::atomic::Ordering::Relaxed), render::SHADOW_VIEWS[0].load(std::sync::atomic::Ordering::Relaxed), render::SHADOW_VIEWS[1].load(std::sync::atomic::Ordering::Relaxed), render::SHADOW_VIEWS[2].load(std::sync::atomic::Ordering::Relaxed), render::VISIBLE_STATS[0].load(std::sync::atomic::Ordering::Relaxed), render::VISIBLE_STATS[1].load(std::sync::atomic::Ordering::Relaxed), render::VISIBLE_STATS[2].load(std::sync::atomic::Ordering::Relaxed), render::VISIBLE_STATS[3].load(std::sync::atomic::Ordering::Relaxed), render::VISIBLE_STATS[4].load(std::sync::atomic::Ordering::Relaxed));
                 let ub = r.upload_bytes;
                 crate::info!("buffer copies: written {} MiB, misaligned {} MiB, pending writes {} MiB, indices {} MiB; read-only copies reused {} times ({} MiB; {} made by an earlier batch); read-only copies into the BAR ring {} ({} MiB; {} to the host ring for want of room); index data from the mirror {} draws ({} MiB)", ub[0] >> 20, ub[1] >> 20, ub[2] >> 20, ub[3] >> 20, r.upload_reused.0, r.upload_reused.1 >> 20, r.upload_xreused, r.bar_uploads.0, r.bar_uploads.1 >> 20, r.bar_uploads.2, r.index_mirrored.0, r.index_mirrored.1 >> 20);
-                crate::info!("render targets (de)tiled on the GPU: reloads {}, write-backs {}; linear images written back for CPU reads {} ({} on the CPU); textures detiled on the GPU {} (8-bit surfaces {}); ring-full retries {}; texture uploads staged in a buffer of their own {}", r.gpu_remaps[0], r.gpu_remaps[1], r.readbacks()[0] + r.readbacks()[1], r.readbacks()[0], r.gpu_tex_uploads, render::GATHER8_UPLOADS.load(Ordering::Relaxed), r.ring_retries, r.own_staging);
+                crate::info!("render targets (de)tiled on the GPU: reloads {}, write-backs {}; linear images written back for CPU reads {} ({} on the CPU); textures detiled on the GPU {} (8-bit surfaces {}); ring-full retries {}; texture uploads staged in a buffer of their own {} ({} in a retry the ring could not take, all renderers)", r.gpu_remaps[0], r.gpu_remaps[1], r.readbacks()[0] + r.readbacks()[1], r.readbacks()[0], r.gpu_tex_uploads, render::GATHER8_UPLOADS.load(Ordering::Relaxed), r.ring_retries, r.own_staging, render::RETRY_OWN_STAGING.load(Ordering::Relaxed));
                 let ((hp, hs), (dp, ds)) = r.ring_peaks();
                 crate::info!("rings since last report: host peak {} of {} MiB per segment, device peak {} of {} MiB", hp >> 20, hs >> 20, dp >> 20, ds >> 20);
                 let mips: Vec<String> = render::GPU_MIP_STAT_NAMES.iter().zip(render::GPU_MIP_STATS.iter()).map(|(n, v)| format!("{n} {}", v.load(Ordering::Relaxed))).collect();
@@ -2534,6 +2534,35 @@ fn perf_log(prev: &mut Option<PerfSnap>) {
                 render::EST_RECHECKS[0].swap(0, Ordering::Relaxed),
                 render::EST_RECHECKS[1].swap(0, Ordering::Relaxed)
             );
+            // (New textures' first uploads by the time since the title's file
+            // read of their bytes: `render::IO_LEAD`.)
+            let lead: Vec<String> = (0..2)
+                .filter_map(|c| {
+                    let bins: Vec<String> = (0..9)
+                        .filter_map(|b| {
+                            let n = render::IO_LEAD[c][b][0].swap(0, Ordering::Relaxed);
+                            let bytes = render::IO_LEAD[c][b][1].swap(0, Ordering::Relaxed);
+                            (n != 0).then(|| format!("{} {n} ({} MiB)", render::IO_LEAD_BINS[b], bytes >> 20))
+                        })
+                        .collect();
+                    (!bins.is_empty()).then(|| format!("{}: {}", if c == 0 { "new images" } else { "evicted ones made again" }, bins.join(", ")))
+                })
+                .collect();
+            if !lead.is_empty() {
+                crate::info!("textures' first uploads/s by the time since the file read of their bytes: {}", lead.join("; "));
+            }
+            let mk: [[u64; 2]; 3] = std::array::from_fn(|k| std::array::from_fn(|i| render::MIP_UPLOAD_KINDS[k][i].swap(0, Ordering::Relaxed)));
+            if mk.iter().any(|k| k[0] != 0) {
+                crate::info!(
+                    "GPU mip-chain uploads/s: first {} ({} MiB; views starting above level 0 {}, {} MiB), again after writes {} ({} MiB)",
+                    mk[0][0],
+                    mk[0][1] >> 20,
+                    mk[2][0],
+                    mk[2][1] >> 20,
+                    mk[1][0],
+                    mk[1][1] >> 20
+                );
+            }
             if pa.iter().any(|&n| n != 0) {
                 recorder.push_str(&format!("; prepared ahead: {} used, {} without a result ({} none yet, {} none matching), {} invalid, {} dropped unused; CP writes into command memory {}, command reads after a CP write into them {}", pa[0], pa[1], pa[3], pa[4], pa[2], pa[24], pa[5], pa[6]));
                 if pa[1] != 0 {
