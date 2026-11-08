@@ -2192,8 +2192,26 @@ pub const PAR_EOP: usize = 342;
 /// 290 MiB of VRAM in 74 such buffers after a riding flight and eight
 /// upload bursts (run 20261108-195110).
 pub const WORKER_FREE: usize = 343;
+/// Image blocks under half used whose images are all uploaded CPU-sourced
+/// textures are emptied by moving those images into fuller blocks -- a new
+/// image and a GPU copy each, at most `MOVE_IMAGES_PER_PASS` a pass under VRAM
+/// pressure once the blocks' free ranges hold `MOVE_HOLES_MIN` -- so the
+/// emptied blocks are released (`SOTC_BLOCK_MOVE`; `render::move_sparse_blocks`).
+/// `block_drain` empties blocks only by evicting their images, which come
+/// back as uploads.
+pub const BLOCK_MOVE: usize = 344;
+/// Frames (at up to `render::EVICT_AGE_FPS`, time above it) a texture may
+/// go unused at VRAM pressure 1 (70-85% of the budget, the image blocks' free
+/// ranges counted free) before it is evicted (`SOTC_EVICT_AGE1`; 600 = 75 s
+/// is `render::EVICT_AGE[1]`).
+pub const EVICT_AGE1: usize = 345;
+/// Image blocks drain (`block_drain`: their images evicted together) once
+/// their images are idle for the textures' age rather than the overall
+/// pressure's (`SOTC_DRAIN_TEX_AGE`; 0: the pressure's -- 3.75-15 s while
+/// riding at pressure 2-3).
+pub const DRAIN_TEX_AGE: usize = 346;
 
-const TABLE: [(&str, &str, i64); 344] = [
+const TABLE: [(&str, &str, i64); 347] = [
     ("inbatch", "SOTC_INBATCH_WAITS", 1),
     ("batch_max", "SOTC_BATCH_MAX", 128),
     ("batch_idle", "SOTC_BATCH_IDLE", 64),
@@ -2538,6 +2556,9 @@ const TABLE: [(&str, &str, i64); 344] = [
     ("est_validate", "SOTC_EST_VALIDATE", 1),
     ("par_eop", "SOTC_PAR_EOP", 0),
     ("worker_free", "SOTC_WORKER_FREE", 1),
+    ("block_move", "SOTC_BLOCK_MOVE", 1),
+    ("evict_age1", "SOTC_EVICT_AGE1", 600),
+    ("drain_tex_age", "SOTC_DRAIN_TEX_AGE", 0),
 ];
 const UNSET: i64 = i64::MIN;
 static VALUES: [AtomicI64; TABLE.len()] = [const { AtomicI64::new(UNSET) }; TABLE.len()];

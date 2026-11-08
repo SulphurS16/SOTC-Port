@@ -1677,7 +1677,8 @@ const STRIKE_GAP: u64 = 1500;
 
 /// Eviction age in frames at pressure `level` for a frame rate `fps`.
 fn evict_age(level: usize, fps: f64) -> u64 {
-    let base = EVICT_AGE[level.min(3)];
+    // (Level 1 from `tune evict_age1`: its 600 frames are the default.)
+    let base = if level == 1 { crate::tune::get(crate::tune::EVICT_AGE1).max(1) as u64 } else { EVICT_AGE[level.min(3)] };
     if fps > EVICT_AGE_FPS { (base as f64 * fps / EVICT_AGE_FPS).round() as u64 } else { base }
 }
 
@@ -1691,6 +1692,27 @@ const TRIM_PER_PASS: usize = 4096;
 
 /// Image blocks a housekeeping pass drains at most (`tune block_drain`).
 const DRAIN_PER_PASS: usize = 8;
+/// `tune block_move`: moves start once the texture blocks' free ranges hold
+/// this much; at most this many images and bytes are moved a pass (each a
+/// new image and a GPU copy at the flip), from blocks under half used.
+const MOVE_HOLES_MIN: u64 = 192 << 20;
+const MOVE_IMAGES_PER_PASS: usize = 12;
+const MOVE_BYTES_PER_PASS: u64 = 48 << 20;
+/// `tune block_move` (SOTC_PERF report): images moved, their MiB, blocks
+/// taken on, passes skipped because another renderer had open work, images
+/// that could not be moved (their new image failed).
+pub static MOVE_STATS: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+/// Evictions by reason -- aged (idle for the textures' age, or under
+/// pressure the oldest first), a block drained (`tune block_drain`), small
+/// textures (their own age and caps) -- [evicted, bytes, made again, their
+/// bytes] (SOTC_PERF report, per second; `ImgState::evicted_keys` keeps the
+/// reason in its frame's top bits).
+pub static EVICT_REASONS: [[std::sync::atomic::AtomicU64; 4]; 3] = [const { [const { std::sync::atomic::AtomicU64::new(0) }; 4] }; 3];
+const EVICT_FRAME_MASK: u64 = (1 << 62) - 1;
+/// Control `movetest <n>`: textures to move at the next flip (0: none).
+pub static MOVE_TEST: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+/// Control `compact [passes]`: move passes still to run, one a flip.
+pub static MOVE_FORCE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 /// `tune block_drain 2`: blocks with images in use a pass drains at most,
 /// and the bytes of images they may hold together (re-uploaded at their
 /// next use).
@@ -8417,7 +8439,12 @@ impl Renderer {
             return Ok(());
         }
         oplog(self.inst, || format!("create {:#x} {}x{}x{} {:?}", key.base, key.width, key.height, key.layers, key.format));
-        if let Some(at) = img!(self).evicted_keys.remove(&key) {
+        let mut again_why = None;
+        if let Some(v) = img!(self).evicted_keys.remove(&key) {
+            // (The eviction's frame, its reason in the top bits: `EVICT_REASONS`.)
+            let (at, why) = (v & EVICT_FRAME_MASK, (v >> 62) as usize);
+            EVICT_REASONS[why][2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            again_why = Some(why);
             let gap = super::FRAMES.load(std::sync::atomic::Ordering::Relaxed).saturating_sub(at);
             self.recreated.0 += 1;
             self.recreated.1 += gap;
@@ -8451,6 +8478,9 @@ impl Renderer {
             }
         };
         super::timeline::end_long("images", tl, 200, || format!("create {}x{}x{} {:?}", key.width, key.height, key.layers, key.format));
+        if let Some(why) = again_why {
+            EVICT_REASONS[why][3].fetch_add(img.bytes, std::sync::atomic::Ordering::Relaxed);
+        }
         if perf_on() {
             let mut g = NEW_IMAGES.lock();
             let e = g.get_or_insert_with(HashMap::new).entry((key.width, key.height, key.layers, key.levels, key.format)).or_default();
@@ -19778,6 +19808,158 @@ impl Renderer {
         self.fps
     }
 
+    /// `tune block_move`: the images of image blocks under half used -- all
+    /// CPU-sourced textures already uploaded -- move into fuller blocks (a
+    /// new image there, a GPU copy, the old image retired with the batches
+    /// that may still use it), so the emptied block is released. Free ranges
+    /// in blocks are VRAM the driver counts as used: mid-flight 54 blocks
+    /// held 2,584 MiB of images in 3,456 MiB, and textures evicted to stay
+    /// under the budget, made again, were more than half of the upload bytes
+    /// while riding (run 20261108-200535); `block_drain` empties blocks only
+    /// by evicting. Only while no other renderer has open work or is inside a
+    /// command: an upload it recorded into the old image would land after
+    /// the copy.
+    fn move_sparse_blocks(&mut self, force: bool) {
+        use std::sync::atomic::Ordering::{Acquire, Relaxed};
+        if PAR_RUNNING.load(Acquire) || (!force && super::suballoc::free_bytes() < MOVE_HOLES_MIN) {
+            return;
+        }
+        // (The image state first: the other renderers' lookups wait for it.)
+        let _ = img!(self).images.len();
+        if (1..MAX_INST).any(|i| INST_MADE[i].load(Acquire) && (OPEN_WORK[i].load(Acquire) || IN_CMD[i].load(Acquire))) {
+            MOVE_STATS[3].fetch_add(1, Relaxed);
+            return;
+        }
+        let half = super::suballoc::BLOCK_BYTES / 2;
+        let mut blocks: Vec<(u64, u32)> = super::suballoc::block_use().into_iter().filter(|&(_, used)| used > 0 && used < half).map(|(id, used)| (used, id)).collect();
+        blocks.sort_unstable();
+        let movable = |k: &ImageKey, i: &Image| !i.gpu_written && !is_shadow(k) && !i.guest_stale && !k.depth && i.validated.is_some() && i.meta.is_none();
+        let (mut n, mut bytes) = (0usize, 0u64);
+        for (_, id) in blocks {
+            if n >= MOVE_IMAGES_PER_PASS || bytes >= MOVE_BYTES_PER_PASS {
+                break;
+            }
+            let draining = super::suballoc::draining(id);
+            let (keys, all) = {
+                let im = img!(self);
+                let mut keys: Vec<(u64, ImageKey)> = Vec::new();
+                let mut all = true;
+                for (k, i) in im.images.iter().filter(|(_, i)| i.memory.block() == Some(id)) {
+                    if movable(k, i) {
+                        keys.push((i.memory.size, *k));
+                    } else {
+                        all = false;
+                    }
+                }
+                (keys, all)
+            };
+            // (A block not being emptied yet: only when all of it can go and
+            // fits into fuller blocks -- else its images would come back to
+            // a new block.)
+            if keys.is_empty() || (!draining && !all) {
+                continue;
+            }
+            let sizes: Vec<(u64, u64)> = keys.iter().map(|&(s, _)| (s, 64 << 10)).collect();
+            if !super::suballoc::fits_elsewhere(id, &sizes) {
+                continue;
+            }
+            if !draining {
+                super::suballoc::drain(&[id]);
+                MOVE_STATS[2].fetch_add(1, Relaxed);
+                // (Pooled images there are idle -- the GPU finished with them:
+                // destroyed, as a drain does.)
+                let mut gone = 0;
+                for v in img!(self).image_pool.values_mut() {
+                    let (keep, out): (Vec<_>, Vec<_>) = std::mem::take(v).into_iter().partition(|p| p.block() != Some(id));
+                    gone += out.len();
+                    *v = keep;
+                    out.into_iter().for_each(resources::PooledImage::destroy);
+                }
+                img!(self).image_pool_n -= gone;
+            }
+            for (size, k) in keys {
+                if n >= MOVE_IMAGES_PER_PASS || bytes >= MOVE_BYTES_PER_PASS {
+                    break;
+                }
+                match self.move_image(k, false) {
+                    Ok(()) => {
+                        n += 1;
+                        bytes += size;
+                    }
+                    Err(e) => {
+                        if MOVE_STATS[4].fetch_add(1, Relaxed) < 8 {
+                            crate::warn!("image move of {:#x} {}x{}x{} {:?}: {e}", k.base, k.width, k.height, k.layers, k.format);
+                        }
+                    }
+                }
+            }
+        }
+        if n > 0 {
+            MOVE_STATS[0].fetch_add(n as u64, Relaxed);
+            MOVE_STATS[1].fetch_add(bytes, Relaxed);
+        }
+    }
+
+    /// `move_sparse_blocks`: image `k` (a CPU-sourced texture, uploaded)
+    /// copied into a new image of the same key wherever the suballocator puts
+    /// it now (its old block is draining), which takes over the entry; the
+    /// old image and its views are retired.
+    fn move_image(&mut self, k: ImageKey, test: bool) -> Result<(), String> {
+        let fresh = resources::create_image(k, false)?;
+        let old_block = img!(self).images.get(&k).and_then(|i| i.memory.block());
+        if !test && fresh.memory.block().is_some() && fresh.memory.block() == old_block {
+            // (Never: the old block is draining. Undone, kept where it is.)
+            unsafe {
+                super::life::destroyed(super::life::IMAGE, vk::Handle::as_raw(fresh.image));
+                ctx().device.destroy_image(fresh.image, None);
+            }
+            super::suballoc::free(ctx(), fresh.memory);
+            return Err("its new image landed in the same block".into());
+        }
+        self.begin();
+        self.end_rendering();
+        // (After every earlier command: an upload into the old image this
+        // batch recorded lands before the copy.)
+        full_barrier!(self);
+        let color = vk::ImageSubresourceRange { aspect_mask: vk::ImageAspectFlags::COLOR, base_mip_level: 0, level_count: vk::REMAINING_MIP_LEVELS, base_array_layer: 0, layer_count: vk::REMAINING_ARRAY_LAYERS };
+        let b = vk::ImageMemoryBarrier::default()
+            .src_access_mask(vk::AccessFlags::empty())
+            .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+            .old_layout(vk::ImageLayout::UNDEFINED)
+            .new_layout(vk::ImageLayout::GENERAL)
+            .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .image(fresh.image)
+            .subresource_range(color);
+        let layers = if k.ty3d { 1 } else { k.layers.max(1) };
+        let regions: Vec<vk::ImageCopy> = (0..k.levels.max(1))
+            .map(|l| {
+                let sub = vk::ImageSubresourceLayers { aspect_mask: vk::ImageAspectFlags::COLOR, mip_level: l, base_array_layer: 0, layer_count: layers };
+                let depth = if k.ty3d { (k.layers >> l).max(1) } else { 1 };
+                vk::ImageCopy { src_subresource: sub, src_offset: vk::Offset3D::default(), dst_subresource: sub, dst_offset: vk::Offset3D::default(), extent: vk::Extent3D { width: (k.width >> l).max(1), height: (k.height >> l).max(1), depth } }
+            })
+            .collect();
+        let old_image = img!(self).images[&k].image;
+        unsafe {
+            REC.cmd_pipeline_barrier(self.cx.cmd, vk::PipelineStageFlags::TOP_OF_PIPE, vk::PipelineStageFlags::TRANSFER, vk::DependencyFlags::empty(), &[], &[], &[b]);
+            REC.cmd_copy_image(self.cx.cmd, old_image, vk::ImageLayout::GENERAL, fresh.image, vk::ImageLayout::GENERAL, &regions);
+        }
+        unordered!(self);
+        self.mark(|| "image move (block compaction)".into());
+        let im = img!(self);
+        let e = im.images.get_mut(&k).expect("moved image");
+        let old_image = std::mem::replace(&mut e.image, fresh.image);
+        let old_memory = std::mem::replace(&mut e.memory, fresh.memory);
+        let old_views: Vec<vk::ImageView> = std::mem::take(&mut e.views).into_values().collect();
+        e.usage = fresh.usage;
+        e.storage_ok = fresh.storage_ok;
+        // (Views and memo entries of the old image go stale.)
+        bump_newer(im);
+        bump_base!(im, k.base);
+        self.retire_shared(self.open_seq, Retired::Image(old_image, old_memory, old_views));
+        Ok(())
+    }
+
     /// `REUPLOAD_NOW` (control `reupload <n>`): the n largest CPU-sourced
     /// textures used in the last two frames are marked as never uploaded
     /// (as `texture_inner` does for one a later chunk uploads first), their
@@ -19810,6 +19992,32 @@ impl Renderer {
         let frame = super::FRAMES.load(std::sync::atomic::Ordering::Relaxed);
         if REUPLOAD_NOW.load(std::sync::atomic::Ordering::Relaxed) >= 0 && !self.cx.recording && self.cx.rendering.is_none() {
             self.reupload_now(frame);
+        }
+        // (Control `movetest <n>`: the n most recently used movable textures
+        // moved now, wherever their new images land -- for screenshot checks
+        // that a moved texture renders the same.)
+        let n = MOVE_TEST.swap(0, std::sync::atomic::Ordering::Relaxed);
+        if n > 0 && !self.cx.recording && self.cx.rendering.is_none() {
+            let im = img!(self);
+            let mut v: Vec<(u64, u64, ImageKey)> = im.images.iter().filter(|(k, i)| !i.gpu_written && !is_shadow(k) && !i.guest_stale && !k.depth && i.validated.is_some() && i.meta.is_none() && i.memory.block().is_some()).map(|(k, i)| (i.last_used, i.bytes, *k)).collect();
+            v.sort_unstable_by(|a, b| (b.0, b.1, b.2.base).cmp(&(a.0, a.1, a.2.base)));
+            v.truncate(n as usize);
+            let (mut moved, mut bytes, mut kinds) = (0u64, 0u64, std::collections::BTreeMap::<String, u32>::new());
+            for (_, size, k) in v {
+                if self.move_image(k, true).is_ok() {
+                    moved += 1;
+                    bytes += size;
+                    *kinds.entry(format!("{:?}{}", k.format, if k.ty3d { " 3D" } else if k.layers > 1 { " array" } else { "" })).or_default() += 1;
+                }
+            }
+            crate::info!("movetest: {moved} textures moved ({} MiB) at flip {frame}: {:?}", bytes >> 20, kinds);
+        }
+        // (Control `compact [passes]`: a move pass at each flip whatever the
+        // pressure, `tune block_move` or the free ranges say.)
+        if MOVE_FORCE.load(std::sync::atomic::Ordering::Relaxed) > 0 && !self.cx.recording && self.cx.rendering.is_none() {
+            MOVE_FORCE.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+            self.move_sparse_blocks(true);
+            crate::info!("compact: {}", super::suballoc::report());
         }
         // (A pass the control command `evict` asked for: now, at its age.)
         let forced = EVICT_NOW.load(std::sync::atomic::Ordering::Relaxed);
@@ -19995,6 +20203,13 @@ impl Renderer {
         // 469 needed again (run 20261031-084906).)
         let mut drain: FastSet<ImageKey> = FastSet::default();
         let drain_mode = crate::tune::get(crate::tune::BLOCK_DRAIN);
+        // (`tune drain_tex_age`: blocks drain once their images are idle for
+        // the textures' age, not the overall pressure's -- 3.75-15 s while
+        // riding at pressure 2-3, so whole blocks of textures just behind the
+        // camera were evicted and came back; `block_move` empties sparse
+        // blocks without evicting.)
+        let drain_age = if crate::tune::get(crate::tune::DRAIN_TEX_AGE) != 0 { tex_age.max(age) } else { age };
+        let mut drained_only: FastSet<ImageKey> = FastSet::default();
         if (self.pressure >= 1 || forced.is_some()) && evict_images && drain_mode != 0 {
             // (Near the budget half-used blocks too: memory has to go back.)
             let share = if self.pressure >= 3 { 2 } else { 4 };
@@ -20008,7 +20223,7 @@ impl Renderer {
                     let e = per.entry(b).or_insert((Vec::new(), true, true));
                     e.0.push(*k);
                     let ev = evictable(k, i);
-                    e.1 &= ev && i.last_used + age <= frame;
+                    e.1 &= ev && i.last_used + drain_age <= frame;
                     e.2 &= ev;
                 }
                 let mut blocks: FastSet<u32> = FastSet::default();
@@ -20075,6 +20290,7 @@ impl Renderer {
                         if !have.contains(k) {
                             let i = &img!(self).images[k];
                             candidates.push((i.last_used, i.bytes, *k));
+                            drained_only.insert(*k);
                         }
                     }
                     self.drained.0 += blocks.len() as u64;
@@ -20118,7 +20334,10 @@ impl Renderer {
             if img!(self).evicted_keys.len() >= 1 << 16 {
                 img!(self).evicted_keys.clear();
             }
-            img!(self).evicted_keys.insert(*k, frame);
+            let why = if drained_only.contains(k) { 1 } else if img.bytes <= SMALL_IMAGE_BYTES { 2 } else { 0 };
+            EVICT_REASONS[why][0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            EVICT_REASONS[why][1].fetch_add(img.bytes, std::sync::atomic::Ordering::Relaxed);
+            img!(self).evicted_keys.insert(*k, (frame & EVICT_FRAME_MASK) | (why as u64) << 62);
             freed += img.bytes;
             img!(self).image_bytes -= img.bytes;
             if img.bytes <= SMALL_IMAGE_BYTES && crate::tune::get(crate::tune::IMAGE_POOL) != 0 && !drain.contains(k) {
@@ -20175,6 +20394,9 @@ impl Renderer {
         // age 0, a stress test of unbinding and binding again); below
         // pressure 2 the pool's empty chunks freed here (their blocks came
         // back since the last pass).
+        if self.pressure >= 1 && forced.is_none() && crate::tune::get(crate::tune::BLOCK_MOVE) != 0 {
+            self.move_sparse_blocks(false);
+        }
         let trim = crate::tune::get(crate::tune::MIRROR_TRIM);
         if (self.pressure >= 1 || forced.is_some() || trim >= 2) && trim != 0 {
             let trimmed = self.vcache_trim(if trim >= 2 { 0 } else { age }, frame);

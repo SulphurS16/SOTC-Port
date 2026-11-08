@@ -2551,6 +2551,15 @@ fn perf_log(prev: &mut Option<PerfSnap>) {
             if !lead.is_empty() {
                 crate::info!("textures' first uploads/s by the time since the file read of their bytes: {}", lead.join("; "));
             }
+            let ev: [[u64; 4]; 3] = std::array::from_fn(|r| std::array::from_fn(|i| render::EVICT_REASONS[r][i].swap(0, Ordering::Relaxed)));
+            if ev.iter().flatten().any(|&v| v != 0) {
+                let part = |r: usize, n: &str| format!("{n} {} ({} MiB; made again {}, {} MiB)", ev[r][0], ev[r][1] >> 20, ev[r][2], ev[r][3] >> 20);
+                crate::info!("texture evictions/s by reason: {}, {}, {}", part(0, "aged"), part(1, "block drained"), part(2, "small"));
+            }
+            let mv: [u64; 5] = std::array::from_fn(|i| render::MOVE_STATS[i].swap(0, Ordering::Relaxed));
+            if mv.iter().any(|&v| v != 0) {
+                crate::info!("image block moves/s (`tune block_move`): images {} ({} MiB), blocks taken on {}, passes skipped for other renderers' open work {}, moves failed {}", mv[0], mv[1] >> 20, mv[2], mv[3], mv[4]);
+            }
             let mk: [[u64; 2]; 3] = std::array::from_fn(|k| std::array::from_fn(|i| render::MIP_UPLOAD_KINDS[k][i].swap(0, Ordering::Relaxed)));
             if mk.iter().any(|k| k[0] != 0) {
                 crate::info!(

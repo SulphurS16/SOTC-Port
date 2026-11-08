@@ -1077,6 +1077,22 @@ fn poll_control(path: &Path, offset: &mut u64) {
                 gpu::render::EVICT_NOW.store(age, std::sync::atomic::Ordering::Relaxed);
                 Ok(())
             }
+            "movetest" => {
+                // movetest <n>: the n most recently used movable textures
+                // moved to new images at the next flip (a check that moved
+                // textures render the same; `render::MOVE_TEST`).
+                let n = parts.next().and_then(|v| v.parse::<u32>().ok()).unwrap_or(100);
+                gpu::render::MOVE_TEST.store(n, std::sync::atomic::Ordering::Relaxed);
+                Ok(())
+            }
+            "compact" => {
+                // compact [passes]: image-block move passes at the next flips
+                // (4 by default) whatever the VRAM pressure says
+                // (`render::MOVE_FORCE`, `tune block_move`).
+                let n = parts.next().and_then(|v| v.parse::<u32>().ok()).unwrap_or(4);
+                gpu::render::MOVE_FORCE.store(n, std::sync::atomic::Ordering::Relaxed);
+                Ok(())
+            }
             "reupload" => {
                 // reupload [n]: the n largest CPU-sourced textures in use (100
                 // by default) uploaded again at the next frame -- an upload
