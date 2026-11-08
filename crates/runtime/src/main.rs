@@ -1077,6 +1077,12 @@ fn poll_control(path: &Path, offset: &mut u64) {
                 gpu::render::EVICT_NOW.store(age, std::sync::atomic::Ordering::Relaxed);
                 Ok(())
             }
+            "imagelist" => {
+                // imagelist: the images in VRAM by kind at the next flip
+                // (`Renderer::image_list`).
+                gpu::render::IMAGE_LIST.store(true, std::sync::atomic::Ordering::Relaxed);
+                Ok(())
+            }
             "movetest" => {
                 // movetest <n>: the n most recently used movable textures
                 // moved to new images at the next flip (a check that moved

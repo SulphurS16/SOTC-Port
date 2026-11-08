@@ -2556,6 +2556,10 @@ fn perf_log(prev: &mut Option<PerfSnap>) {
                 let part = |r: usize, n: &str| format!("{n} {} ({} MiB; made again {}, {} MiB)", ev[r][0], ev[r][1] >> 20, ev[r][2], ev[r][3] >> 20);
                 crate::info!("texture evictions/s by reason: {}, {}, {}", part(0, "aged"), part(1, "block drained"), part(2, "small"));
             }
+            let md: [u64; 8] = std::array::from_fn(|i| render::MIP_DEFER_STATS[i].swap(0, Ordering::Relaxed));
+            if md.iter().any(|&v| v != 0) {
+                crate::info!("deferred top mip levels/s (`tune mip_defer`): textures {} ({} MiB deferred), completed {} ({} MiB; {} for a view that needed them), dropped for changed guest data {}, completion passes skipped for open work {}, failures {}", md[0], md[1] >> 20, md[2], md[3] >> 20, md[4], md[6], md[5], md[7]);
+            }
             let mv: [u64; 5] = std::array::from_fn(|i| render::MOVE_STATS[i].swap(0, Ordering::Relaxed));
             if mv.iter().any(|&v| v != 0) {
                 crate::info!("image block moves/s (`tune block_move`): images {} ({} MiB), blocks taken on {}, passes skipped for other renderers' open work {}, moves failed {}", mv[0], mv[1] >> 20, mv[2], mv[3], mv[4]);

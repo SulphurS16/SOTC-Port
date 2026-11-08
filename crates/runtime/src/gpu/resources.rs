@@ -371,6 +371,9 @@ pub struct Image {
     /// for VRAM accounting and eviction.
     pub bytes: u64,
     pub last_used: u64,
+    /// Levels below this one are not uploaded yet (`tune mip_defer`): its
+    /// sampled views clamp to it (VK_EXT_image_view_min_lod); 0: all there.
+    pub min_lod: u32,
 }
 
 pub fn is_depth(f: vk::Format) -> bool {
@@ -466,7 +469,7 @@ pub fn create_image(key: ImageKey, target: bool) -> Result<Image, String> {
             return Err(format!("bind image memory {key:?}: {e}"));
         }
         let last_used = super::FRAMES.load(std::sync::atomic::Ordering::Relaxed);
-        Ok(Image { key, image, memory, views: Default::default(), gpu_written: false, uploaded_hash: 0, validated: None, upload_batch: u64::MAX, born: (0, 0), storage_ok, usage, tile_index: None, cpu_checked: u64::MAX, pitch: 0, guest_stale: false, stale_stamp: 0, stale_listed: false, reuse_checked: 0, edges: None, last_write: 0, last_write_frame: 0, meta: None, meta_dirty: false, meta_fill: None, meta_listed: false, guest_newer: false, bytes: req.size, last_used })
+        Ok(Image { key, image, memory, views: Default::default(), gpu_written: false, uploaded_hash: 0, validated: None, upload_batch: u64::MAX, born: (0, 0), storage_ok, usage, tile_index: None, cpu_checked: u64::MAX, pitch: 0, guest_stale: false, stale_stamp: 0, stale_listed: false, reuse_checked: 0, edges: None, last_write: 0, last_write_frame: 0, meta: None, meta_dirty: false, meta_fill: None, meta_listed: false, guest_newer: false, bytes: req.size, last_used, min_lod: 0 })
     }
 }
 
@@ -511,7 +514,7 @@ impl PooledImage {
 /// state of a newly created one; its contents are undefined until cleared.
 pub fn reuse_image(key: ImageKey, p: PooledImage) -> Image {
     let last_used = super::FRAMES.load(std::sync::atomic::Ordering::Relaxed);
-    Image { key, image: p.image, memory: p.memory, views: p.views, gpu_written: false, uploaded_hash: 0, validated: None, upload_batch: u64::MAX, born: (0, 0), storage_ok: p.storage_ok, usage: p.usage, tile_index: None, cpu_checked: u64::MAX, pitch: 0, guest_stale: false, stale_stamp: 0, stale_listed: false, reuse_checked: 0, edges: None, last_write: 0, last_write_frame: 0, meta: None, meta_dirty: false, meta_fill: None, meta_listed: false, guest_newer: false, bytes: p.bytes, last_used }
+    Image { key, image: p.image, memory: p.memory, views: p.views, gpu_written: false, uploaded_hash: 0, validated: None, upload_batch: u64::MAX, born: (0, 0), storage_ok: p.storage_ok, usage: p.usage, tile_index: None, cpu_checked: u64::MAX, pitch: 0, guest_stale: false, stale_stamp: 0, stale_listed: false, reuse_checked: 0, edges: None, last_write: 0, last_write_frame: 0, meta: None, meta_dirty: false, meta_fill: None, meta_listed: false, guest_newer: false, bytes: p.bytes, last_used, min_lod: 0 }
 }
 
 pub fn aspect(f: vk::Format) -> vk::ImageAspectFlags {
@@ -599,6 +602,10 @@ impl Image {
             return Err(format!("a {fmt:?} view cannot serve {want:?} (image usage {:?}, format features {feats:?})", self.usage));
         }
         let mut usage_ci = vk::ImageViewUsageCreateInfo::default().usage(view_usage);
+        // (Sampled views of an image whose top levels are still to come
+        // clamp to the first level there: `min_lod`.)
+        let mut min_lod_ci = vk::ImageViewMinLodCreateInfoEXT::default().min_lod(self.min_lod as f32);
+        let clamp = self.min_lod > 0 && !storage && c.min_lod && base_level + level_count > self.min_lod;
         let vci = vk::ImageViewCreateInfo::default()
             .image(self.image)
             .view_type(view_type)
@@ -612,6 +619,7 @@ impl Image {
                 layer_count,
             })
             .push_next(&mut usage_ci);
+        let vci = if clamp { vci.push_next(&mut min_lod_ci) } else { vci };
         let v = unsafe { c.device.create_image_view(&vci, None) }.map_err(|e| format!("vkCreateImageView {fmt:?} {view_type:?}: {e}"))?;
         super::life::created(super::life::VIEW, vk::Handle::as_raw(v), 0);
         self.views.insert(key, v);

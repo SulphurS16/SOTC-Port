@@ -1709,6 +1709,20 @@ pub static MOVE_STATS: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::a
 /// reason in its frame's top bits).
 pub static EVICT_REASONS: [[std::sync::atomic::AtomicU64; 4]; 3] = [const { [const { std::sync::atomic::AtomicU64::new(0) }; 4] }; 3];
 const EVICT_FRAME_MASK: u64 = (1 << 62) - 1;
+/// `tune mip_defer`: deferred top levels skip textures with fewer bytes
+/// than this in those levels.
+const MIP_DEFER_MIN: u64 = 256 << 10;
+/// This frame's first-upload bytes so far (`Renderer::mip_defer_levels`;
+/// cleared at each flip).
+static FRAME_FIRST_UPLOADS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// `tune mip_defer` (SOTC_PERF report, per second): textures deferred and
+/// their deferred bytes, completed and their bytes, completed for a view
+/// that needed them at once, completion passes skipped for other renderers'
+/// open work, deferred textures whose guest data changed first (uploaded
+/// whole at their next use), completions that failed.
+pub static MIP_DEFER_STATS: [std::sync::atomic::AtomicU64; 8] = [const { std::sync::atomic::AtomicU64::new(0) }; 8];
+/// Control `imagelist`: `Renderer::image_list` at the next flip.
+pub static IMAGE_LIST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// Control `movetest <n>`: textures to move at the next flip (0: none).
 pub static MOVE_TEST: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 /// Control `compact [passes]`: move passes still to run, one a flip.
@@ -1823,6 +1837,8 @@ enum Retired {
     Blocks(Vec<(vk::DeviceMemory, u64)>),
     /// A persistent descriptor set (pool, set).
     Set(vk::DescriptorPool, vk::DescriptorSet),
+    /// Views of a live image (made for an earlier `Image::min_lod`).
+    Views(Vec<vk::ImageView>),
 }
 
 /// `spans` minus the ranges `cut` (all half-open, in the same units).
@@ -4478,6 +4494,10 @@ struct ImgState {
     /// Evicted keys with the frame of their eviction (`Renderer::recreated`:
     /// how often one was needed again).
     evicted_keys: FastMap<ImageKey, u64>,
+    /// Images whose top levels wait (`tune mip_defer`): the T# they came
+    /// from, the first level uploaded, the write-tracker stamp of their
+    /// guest data (`Renderer::complete_levels`).
+    partial: FastMap<ImageKey, (Tsharp, u32, u64)>,
     /// Images needed again soon after an eviction (`tune evict_strikes`):
     /// each strike doubles the idle age that evicts them next time (at most
     /// 16x). Thrash under VRAM pressure: 6,016 evicted images needed again
@@ -5992,6 +6012,7 @@ pub fn init() -> Result<(), String> {
             visible: FastMap::default(),
             image_bytes: 0,
             evicted_keys: FastMap::default(),
+            partial: FastMap::default(),
             evict_strikes: FastMap::default(),
             image_pool: FastMap::default(),
             image_pool_n: 0,
@@ -7583,6 +7604,12 @@ impl Renderer {
                         }
                         Retired::Set(pool, set) => {
                             c.device.free_descriptor_sets(*pool, &[*set]).ok();
+                        }
+                        Retired::Views(views) => {
+                            for &v in views.iter() {
+                                super::life::destroyed(super::life::VIEW, vk::Handle::as_raw(v));
+                                c.device.destroy_image_view(v, None);
+                            }
                         }
                         Retired::Pooled(k, p) => {
                             pooled.push((*k, std::mem::take(p)));
@@ -10784,6 +10811,9 @@ impl Renderer {
             } else if changed {
                 self.upload_texture(key, t, depth_layers.max(1))?;
                 img!(self).images.get_mut(&key).unwrap().uploaded_hash = h;
+                // (Every level is there now: `tune mip_defer`'s clamp goes.)
+                img!(self).partial.remove(&key);
+                self.set_min_lod(key, 0);
             }
             let img = img!(self).images.get_mut(&key).unwrap();
             img.validated = Some(stamp);
@@ -10804,6 +10834,10 @@ impl Renderer {
             self.sync_alias(key)?;
             self.note_storage_write(key);
             self.note_readback(key, t);
+        }
+        // (`tune mip_defer`: a view of deferred levels alone has them now.)
+        if img!(self).images.get(&key).is_some_and(|i| i.min_lod > 0 && view_level + view_levels <= i.min_lod) && self.complete_levels(key)? > 0 {
+            MIP_DEFER_STATS[4].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
         let img = img!(self).images.get_mut(&key).unwrap();
         let view = img.view_levels(if storage { canonical(vfmt) } else { vfmt }, t.dst_sel, view_type, storage, view_base, layers, view_level, view_levels)?;
@@ -17921,26 +17955,73 @@ impl Renderer {
         }
         let levels: Vec<tiling::MipLevel> = resources::texture_layout(t, layers).into_iter().take(key.levels.max(1) as usize).collect();
         let eb = (bpp / 8) as u64;
-        let lin_sizes: Vec<u64> = levels.iter().map(|l| l.width as u64 * l.height as u64 * eb * layers as u64).collect();
-        let lin_total: u64 = lin_sizes.iter().sum();
         if levels.iter().any(|l| l.slice_bytes % 4 != 0 || l.offset + l.slice_bytes * layers as u64 > bytes) {
             mip_stat(3);
             return Ok(false);
         }
+        // (`tune mip_defer`: in a frame already full of new textures, this
+        // one's top levels come in later frames.)
+        let lo = self.mip_defer_levels(key, &levels, layers, eb, since.is_none());
+        if !self.gpu_upload_levels(key, t, &levels, layers, bpp, block, bytes, lo, levels.len())? {
+            if lo > 0 {
+                // (Not deferred after all: its bytes no longer count.)
+                MIP_DEFER_STATS[0].fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            return Ok(false);
+        }
+        mip_upload_kind(since.is_some() as usize, bytes);
+        if since.is_none() && t.base_level > 0 {
+            mip_upload_kind(2, bytes);
+        }
+        let cpu_epoch = mem!(self).cpu_epoch;
+        let img = img!(self).images.get_mut(&key).unwrap();
+        img.upload_batch = batch;
+        img.validated = Some(stamp);
+        img.cpu_checked = cpu_epoch;
+        if lo > 0 {
+            img!(self).partial.insert(key, (*t, lo as u32, stamp));
+        } else {
+            img!(self).partial.remove(&key);
+        }
+        self.set_min_lod(key, lo as u32);
+        Ok(true)
+    }
+
+    /// Levels [lo, hi) of texture `t` (`levels`, `layers`, `bytes` of guest
+    /// data in all) detiled on the GPU into image `key`: only those levels'
+    /// guest bytes staged (`guest_surface_source`), each level remapped into
+    /// a linear copy by the remap kernel (each level's own tile map: small
+    /// levels switch to 1D tiling), then one buffer-to-image copy per level.
+    /// False: declined (the caller detiles on the CPU, or leaves deferred
+    /// levels for later).
+    #[allow(clippy::too_many_arguments)]
+    fn gpu_upload_levels(&mut self, key: ImageKey, t: &Tsharp, levels: &[tiling::MipLevel], layers: u32, bpp: u32, block: u32, bytes: u64, lo: usize, hi: usize) -> Result<bool, String> {
+        let eb = (bpp / 8) as u64;
+        let part = |i: usize| (lo..hi).contains(&i);
+        let lin_sizes: Vec<u64> = levels.iter().enumerate().map(|(i, l)| if part(i) { l.width as u64 * l.height as u64 * eb * layers as u64 } else { 0 }).collect();
+        let lin_total: u64 = lin_sizes.iter().sum();
+        if lin_total == 0 {
+            return Ok(false);
+        }
+        // (These levels' guest bytes alone: from 256 bytes below the first
+        // of them to the end of the last.)
+        let src_lo = levels[lo..hi].iter().map(|l| l.offset).min().unwrap_or(0) & !0xFF;
+        let src_hi = levels[lo..hi].iter().map(|l| l.offset + l.slice_bytes * layers as u64).max().unwrap_or(bytes).min(bytes);
+        let src_bytes = src_hi - src_lo;
         // Tile maps first (their uploads are recorded in this batch too).
-        let mut maps = Vec::with_capacity(levels.len());
-        for l in &levels {
+        let mut maps = vec![(vk::Buffer::null(), 0u64); levels.len()];
+        for (i, l) in levels.iter().enumerate().filter(|(i, _)| part(*i)) {
             let mode_key = 0x80 | ((l.mode.array as u8) << 4) | l.mode.micro as u8;
             let Some(m) = self.tile_map_raw(l.width, l.height, l.pitch, bpp, l.mode, mode_key, l.slice_bytes)? else {
                 mip_stat(5);
                 return Ok(false);
             };
-            maps.push(m);
+            maps[i] = m;
         }
-        if cpu_writeback_in_flight(t.base, bytes) {
+        if cpu_writeback_in_flight(t.base + src_lo, src_bytes) {
             self.flushes[1] += 1;
             let t0 = std::time::Instant::now();
-            wait_cpu_writebacks(t.base, bytes);
+            wait_cpu_writebacks(t.base + src_lo, src_bytes);
             self.prof[0] += t0.elapsed();
         }
         // (`tune gpu_tex_own`: a linear copy the device ring cannot take now
@@ -17969,14 +18050,14 @@ impl Renderer {
                 return Ok(false);
             }
         };
-        let src = self.guest_surface_source(t.base, bytes, true, true)?;
+        let src = self.guest_surface_source(t.base + src_lo, src_bytes, true, true)?;
         if src.is_none() {
             // (The first ones, then one in 50: why a texture's GPU detiling
             // found no source -- SOTC_PERF diagnostics.)
             static LOGGED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
             let n = LOGGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             if n < 24 || n % 50 == 0 {
-                let later = self.later_copyins(t.base, bytes.next_multiple_of(4));
+                let later = self.later_copyins(t.base + src_lo, src_bytes.next_multiple_of(4));
                 crate::info!(
                     "GPU mip-chain path declined (binding): texture {:#x} {}x{}x{} dfmt {} {} KiB on instance {}; host ring {:#x} of {:#x} left, device ring {:#x} of {:#x}; retried {}; later copy-ins {}; pressure {}",
                     t.base,
@@ -17984,7 +18065,7 @@ impl Renderer {
                     t.height,
                     layers,
                     t.dfmt,
-                    bytes >> 10,
+                    src_bytes >> 10,
                     self.inst,
                     self.cx.ring.remaining(),
                     self.cx.ring.segment_size(),
@@ -18007,7 +18088,7 @@ impl Renderer {
         let c = ctx();
         let mut lin_at = 0u64;
         let cmd_batch = self.cx.batch;
-        for (i, l) in levels.iter().enumerate() {
+        for (i, l) in levels.iter().enumerate().filter(|(i, _)| part(*i)) {
             let (map, n) = maps[i];
             let set = self.alloc_set(set_layout)?;
             if self.cx.batch != cmd_batch {
@@ -18017,7 +18098,7 @@ impl Renderer {
                 return Ok(false);
             }
             let infos = [
-                vk::DescriptorBufferInfo { buffer: zbuf, offset: zoff, range: bytes.next_multiple_of(4) },
+                vk::DescriptorBufferInfo { buffer: zbuf, offset: zoff, range: src_bytes.next_multiple_of(4) },
                 vk::DescriptorBufferInfo { buffer: map, offset: 0, range: n * 4 },
                 vk::DescriptorBufferInfo { buffer: lin_buf, offset: lin_off, range: lin_total },
             ];
@@ -18030,7 +18111,7 @@ impl Renderer {
                 REC.cmd_bind_pipeline(self.cx.cmd, vk::PipelineBindPoint::COMPUTE, detile); self.cx.bound_cs = vk::Pipeline::null();
                 REC.cmd_bind_descriptor_sets(self.cx.cmd, vk::PipelineBindPoint::COMPUTE, layout, 0, &[set], &[]);
                 for s in 0..layers as u64 {
-                    let pc = [n as u32, bpp / 32, ((l.offset + s * l.slice_bytes) / 4) as u32, ((lin_at + s * per_layer) / 4) as u32];
+                    let pc = [n as u32, bpp / 32, ((l.offset - src_lo + s * l.slice_bytes) / 4) as u32, ((lin_at + s * per_layer) / 4) as u32];
                     let pcb: Vec<u8> = pc.iter().flat_map(|v| v.to_le_bytes()).collect();
                     REC.cmd_push_constants(self.cx.cmd, layout, vk::ShaderStageFlags::COMPUTE, 0, &pcb);
                     self.dispatch_1d((n as u32).div_ceil(64));
@@ -18040,17 +18121,17 @@ impl Renderer {
         }
         full_barrier!(self);
         if ctx().ext_host.is_some() {
-            self.zc_read(t.base, t.base + bytes);
+            self.zc_read(t.base + src_lo, t.base + src_hi);
         }
         static VERIFY: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
         static QUEUED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let verify = *VERIFY.get_or_init(|| std::env::var("SOTC_GPU_TEX_VERIFY").ok().and_then(|v| v.parse().ok()).unwrap_or(0));
-        if verify > 0 && QUEUED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < verify {
+        if verify > 0 && lo == 0 && hi == levels.len() && QUEUED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < verify {
             VERIFY_QUEUE.lock().push((key, *t, layers));
         }
         let mut regions: smallvec::SmallVec<[vk::BufferImageCopy; 16]> = smallvec::SmallVec::new();
         let mut pos = lin_off;
-        for (i, l) in levels.iter().enumerate() {
+        for (i, l) in levels.iter().enumerate().filter(|(i, _)| part(*i)) {
             regions.push(vk::BufferImageCopy {
                 buffer_offset: pos,
                 buffer_row_length: l.width * block,
@@ -18067,28 +18148,155 @@ impl Renderer {
         self.gpu_tex_uploads += 1;
         // (SOTC_GPU_PROFILE: by where the kernel read the guest data -- the
         // host ring over the bus, a device-ring copy, a VRAM mirror window --
-        // and by size.)
+        // and by size; deferred levels' uploads apart.)
         let (ring_buf, dring_buf) = (self.cx.ring.buffer, self.cx.dring.buffer);
+        let later = lo == 0 && hi < levels.len();
         self.mark(|| {
             let from = if zbuf == ring_buf { "host ring" } else if zbuf == dring_buf { "device copy" } else { "mirror" };
-            let size = match bytes >> 20 {
+            let size = match src_bytes >> 20 {
                 0 => "under 1 MiB",
                 1..=3 => "1-4 MiB",
                 _ => "4 MiB+",
             };
-            format!("texture detiling, mip chain (GPU, {from}, {size})")
+            format!("texture detiling, mip chain (GPU, {from}, {size}{})", if later { ", deferred levels" } else { "" })
         });
         mip_stat(0);
-        mip_upload_kind(since.is_some() as usize, bytes);
-        if since.is_none() && t.base_level > 0 {
-            mip_upload_kind(2, bytes);
-        }
-        let cpu_epoch = mem!(self).cpu_epoch;
-        let img = img!(self).images.get_mut(&key).unwrap();
-        img.upload_batch = batch;
-        img.validated = Some(stamp);
-        img.cpu_checked = cpu_epoch;
         Ok(true)
+    }
+
+    /// `tune mip_defer`: how many top levels of a texture's first upload
+    /// wait for later frames (`complete_partial`) -- BC textures (sampled
+    /// only: never render targets or storage images) with at least
+    /// `MIP_DEFER_MIN` bytes in those levels, once this frame's first
+    /// uploads passed `tune mip_defer_free` MiB, on devices with
+    /// VK_EXT_image_view_min_lod (views clamp to the levels there). A
+    /// streaming burst of 300-340 new textures (~700 MB) held the GPU
+    /// 154-194 ms over a link of ~5 GB/s (run 20261108-192014); a 2048x2048
+    /// texture's level 0 is 75% of its bytes. 0: all levels now.
+    fn mip_defer_levels(&mut self, key: ImageKey, levels: &[tiling::MipLevel], layers: u32, eb: u64, first: bool) -> usize {
+        use std::sync::atomic::Ordering::Relaxed;
+        if !first {
+            return 0;
+        }
+        let lin = |l: &tiling::MipLevel| l.width as u64 * l.height as u64 * eb * layers as u64;
+        let total: u64 = levels.iter().map(lin).sum();
+        let k = crate::tune::get(crate::tune::MIP_DEFER).clamp(0, 4) as usize;
+        let skipped: u64 = levels.iter().take(k).map(lin).sum();
+        let free = (crate::tune::get(crate::tune::MIP_DEFER_FREE).max(0) as u64) << 20;
+        if k == 0 || levels.len() <= k || !ctx().min_lod || bc_block_bits(key.format).is_none() || key.ty3d || layers > 1 || skipped < MIP_DEFER_MIN || FRAME_FIRST_UPLOADS.load(Relaxed) < free {
+            FRAME_FIRST_UPLOADS.fetch_add(total, Relaxed);
+            return 0;
+        }
+        FRAME_FIRST_UPLOADS.fetch_add(total - skipped, Relaxed);
+        MIP_DEFER_STATS[0].fetch_add(1, Relaxed);
+        MIP_DEFER_STATS[1].fetch_add(skipped, Relaxed);
+        k
+    }
+
+    /// Image `key`'s first uploaded level (`Image::min_lod`, 0: all): views
+    /// made for the old one retire, memo entries holding them go stale.
+    fn set_min_lod(&mut self, key: ImageKey, lod: u32) {
+        let im = img!(self);
+        let Some(e) = im.images.get_mut(&key) else { return };
+        if e.min_lod == lod {
+            return;
+        }
+        e.min_lod = lod;
+        let views: Vec<vk::ImageView> = std::mem::take(&mut e.views).into_values().collect();
+        bump_newer(im);
+        bump_base!(im, key.base);
+        if !views.is_empty() {
+            self.retire_shared(self.open_seq, Retired::Views(views));
+        }
+    }
+
+    /// The deferred top levels of image `key` (`ImgState::partial`) uploaded
+    /// in this batch from the guest data its other levels came from; the
+    /// image's views no longer clamp. When that data changed since, the image
+    /// is left for a whole upload at its next use. Returns the guest bytes
+    /// uploaded (0: none).
+    fn complete_levels(&mut self, key: ImageKey) -> Result<u64, String> {
+        use std::sync::atomic::Ordering::Relaxed;
+        let Some(&(t, k, stamp)) = img!(self).partial.get(&key) else { return Ok(0) };
+        // (Its lookups re-validate it -- a newer `validated` stamp each time --
+        // without changing it: still partial while the clamp is unchanged; the
+        // guest data is checked against the partial upload's stamp below.)
+        let current = img!(self).images.get(&key).is_some_and(|i| i.validated.is_some() && i.min_lod == k);
+        if !current {
+            img!(self).partial.remove(&key);
+            return Ok(0);
+        }
+        let layers = key.layers.max(1);
+        let bytes = resources::texture_bytes(&t, layers);
+        let (written, _) = mem!(self).writes.changed_since(t.base, bytes, stamp);
+        if written {
+            // (Uploaded whole at its next use, when its views stop clamping.)
+            let e = img!(self).images.get_mut(&key).expect("partial image");
+            e.validated = None;
+            e.upload_batch = u64::MAX;
+            e.cpu_checked = u64::MAX;
+            img!(self).partial.remove(&key);
+            bump_base!(img!(self), key.base);
+            MIP_DEFER_STATS[6].fetch_add(1, Relaxed);
+            return Ok(0);
+        }
+        let (bpp, block) = resources::element_bits(t.dfmt);
+        let levels: Vec<tiling::MipLevel> = resources::texture_layout(&t, layers).into_iter().take(key.levels.max(1) as usize).collect();
+        let k = (k as usize).min(levels.len());
+        if !self.gpu_upload_levels(key, &t, &levels, layers, bpp, block, bytes, 0, k)? {
+            return Ok(0);
+        }
+        img!(self).partial.remove(&key);
+        self.set_min_lod(key, 0);
+        let up: u64 = levels[..k].iter().map(|l| l.slice_bytes * layers as u64).sum();
+        MIP_DEFER_STATS[2].fetch_add(1, Relaxed);
+        MIP_DEFER_STATS[3].fetch_add(up, Relaxed);
+        Ok(up.max(1))
+    }
+
+    /// `tune mip_defer`: deferred top levels uploaded at the flip, the most
+    /// recently used textures first, up to `tune mip_complete_mib` MiB a
+    /// frame, only while no other renderer has open work or is inside a
+    /// command (as `move_sparse_blocks`).
+    fn complete_partial(&mut self) {
+        use std::sync::atomic::Ordering::{Acquire, Relaxed};
+        let budget = (crate::tune::get(crate::tune::MIP_COMPLETE_MIB).max(0) as u64) << 20;
+        if budget == 0 || img!(self).partial.is_empty() {
+            return;
+        }
+        // (`tune mip_complete_idle_x` times as much while the GPU has little
+        // queued -- at most one batch in flight at the flip. 3 was not shown
+        // better than 1 on riding legs, runs 20261108-220622, -221600.)
+        let x = crate::tune::get(crate::tune::MIP_COMPLETE_IDLE_X).max(1) as u64;
+        let budget = if x > 1 && COMPLETIONS.lock().len() <= 1 { budget * x } else { budget };
+        if PAR_RUNNING.load(Acquire) {
+            MIP_DEFER_STATS[5].fetch_add(1, Relaxed);
+            return;
+        }
+        if (1..MAX_INST).any(|i| INST_MADE[i].load(Acquire) && (OPEN_WORK[i].load(Acquire) || IN_CMD[i].load(Acquire))) {
+            MIP_DEFER_STATS[5].fetch_add(1, Relaxed);
+            return;
+        }
+        let mut v: Vec<(u64, ImageKey)> = {
+            let im = img!(self);
+            im.partial.keys().map(|k| (im.images.get(k).map_or(0, |i| i.last_used), *k)).collect()
+        };
+        v.sort_unstable_by(|a, b| b.0.cmp(&a.0).then(a.1.base.cmp(&b.1.base)));
+        let mut spent = 0u64;
+        for (_, key) in v {
+            if spent >= budget {
+                break;
+            }
+            match self.complete_levels(key) {
+                Ok(n) => spent += n,
+                Err(e) => {
+                    if MIP_DEFER_STATS[7].fetch_add(1, Relaxed) < 8 {
+                        crate::warn!("deferred levels of {:#x} {}x{}x{} {:?}: {e}", key.base, key.width, key.height, key.layers, key.format);
+                    }
+                    break;
+                }
+            }
+        }
     }
 
     /// Layers `ranges` ([first, end) each) of array texture `t` (`layers` of
@@ -19993,6 +20201,13 @@ impl Renderer {
         if REUPLOAD_NOW.load(std::sync::atomic::Ordering::Relaxed) >= 0 && !self.cx.recording && self.cx.rendering.is_none() {
             self.reupload_now(frame);
         }
+        if IMAGE_LIST.swap(false, std::sync::atomic::Ordering::Relaxed) {
+            self.image_list();
+        }
+        FRAME_FIRST_UPLOADS.store(0, std::sync::atomic::Ordering::Relaxed);
+        if !self.cx.recording && self.cx.rendering.is_none() {
+            self.complete_partial();
+        }
         // (Control `movetest <n>`: the n most recently used movable textures
         // moved now, wherever their new images land -- for screenshot checks
         // that a moved texture renders the same.)
@@ -20340,7 +20555,8 @@ impl Renderer {
             img!(self).evicted_keys.insert(*k, (frame & EVICT_FRAME_MASK) | (why as u64) << 62);
             freed += img.bytes;
             img!(self).image_bytes -= img.bytes;
-            if img.bytes <= SMALL_IMAGE_BYTES && crate::tune::get(crate::tune::IMAGE_POOL) != 0 && !drain.contains(k) {
+            img!(self).partial.remove(k);
+            if img.bytes <= SMALL_IMAGE_BYTES && crate::tune::get(crate::tune::IMAGE_POOL) != 0 && !drain.contains(k) && img.min_lod == 0 {
                 self.retire_shared(seq, Retired::Pooled(ImageKey { base: 0, ..*k }, resources::PooledImage::of(img)));
             } else {
                 self.retire_shared(seq, Retired::Image(img.image, img.memory, img.views.values().copied().collect()));
@@ -20470,6 +20686,47 @@ impl Renderer {
             idle[2],
             idle[3]
         )
+    }
+
+    /// Control `imagelist`: what the images in VRAM are -- GPU-written ones
+    /// (render targets, storage images, copies' destinations) grouped by
+    /// size and format with their MiB, how long the least and most idle of
+    /// them went unused and how many have an allocation of their own;
+    /// textures and shadow copies by idle time.
+    pub fn image_list(&mut self) {
+        let frame = super::FRAMES.load(std::sync::atomic::Ordering::Relaxed);
+        let fps = self.fps.max(1.0);
+        let secs = |idle: u64| idle as f64 / fps;
+        // ((w, h, layers, levels, format), count, bytes, own allocations, least and most idle frames)
+        let mut targets: std::collections::BTreeMap<(u32, u32, u32, u32, String), (u32, u64, u32, u64, u64)> = std::collections::BTreeMap::new();
+        let bins = [1.0, 10.0, 60.0, 300.0, f64::MAX];
+        let mut tex = [(0u32, 0u64); 5];
+        let mut shadow = [(0u32, 0u64); 5];
+        for (k, i) in &img!(self).images {
+            let idle = frame.saturating_sub(i.last_used);
+            let b = bins.iter().position(|&s| secs(idle) < s).unwrap_or(4);
+            if is_shadow(k) {
+                shadow[b].0 += 1;
+                shadow[b].1 += i.bytes;
+            } else if i.gpu_written {
+                let e = targets.entry((k.width, k.height, k.layers, k.levels, format!("{:?}", k.format))).or_insert((0, 0, 0, u64::MAX, 0));
+                e.0 += 1;
+                e.1 += i.bytes;
+                e.2 += i.memory.block().is_none() as u32;
+                e.3 = e.3.min(idle);
+                e.4 = e.4.max(idle);
+            } else {
+                tex[b].0 += 1;
+                tex[b].1 += i.bytes;
+            }
+        }
+        let mut t: Vec<_> = targets.into_iter().collect();
+        t.sort_by(|a, b| b.1 .1.cmp(&a.1 .1));
+        let total: u64 = t.iter().map(|x| x.1 .1).sum();
+        crate::info!("imagelist at flip {frame} ({fps:.0} fps): GPU-written {} MiB in {} kinds; textures by idle time (<1 s, <10 s, <1 min, <5 min, more): {}; shadow copies: {}", total >> 20, t.len(), tex.iter().map(|(n, b)| format!("{n} ({} MiB)", b >> 20)).collect::<Vec<_>>().join(", "), shadow.iter().map(|(n, b)| format!("{n} ({} MiB)", b >> 20)).collect::<Vec<_>>().join(", "));
+        for ((w, h, l, lv, f), (n, bytes, own, lo, hi)) in t.iter().take(40) {
+            crate::info!("  {:7.1} MiB {n:4}x {w}x{h}x{l} levels {lv} {f}: own allocations {own}, idle {:.1}-{:.1} s", *bytes as f64 / 1048576.0, secs(*lo), secs(*hi));
+        }
     }
 
     pub fn vram_report(&mut self) -> String {

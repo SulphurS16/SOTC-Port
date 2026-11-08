@@ -2210,8 +2210,23 @@ pub const EVICT_AGE1: usize = 345;
 /// pressure's (`SOTC_DRAIN_TEX_AGE`; 0: the pressure's -- 3.75-15 s while
 /// riding at pressure 2-3).
 pub const DRAIN_TEX_AGE: usize = 346;
+/// Top levels of a new BC texture uploaded in later frames once a frame's
+/// first uploads passed `mip_defer_free` MiB (`SOTC_MIP_DEFER`, levels: 2; 0 off;
+/// `render::mip_defer_levels`): its views clamp to the levels there
+/// (VK_EXT_image_view_min_lod) until `mip_complete_mib` MiB a frame of deferred
+/// levels arrive (`render::complete_partial`). Streaming bursts of ~700 MB held
+/// the GPU 154-194 ms on this laptop's PCIe Gen3 x8 link.
+pub const MIP_DEFER: usize = 347;
+/// `mip_defer`: a frame's first-upload MiB before textures' top levels wait
+/// (`SOTC_MIP_DEFER_FREE`).
+pub const MIP_DEFER_FREE: usize = 348;
+/// `mip_defer`: deferred levels' MiB uploaded a frame (`SOTC_MIP_COMPLETE_MIB`).
+pub const MIP_COMPLETE_MIB: usize = 349;
+/// `mip_defer`: the completion budget times this while at most one batch is
+/// in flight at the flip (`SOTC_MIP_COMPLETE_IDLE_X`; 1: no boost).
+pub const MIP_COMPLETE_IDLE_X: usize = 350;
 
-const TABLE: [(&str, &str, i64); 347] = [
+const TABLE: [(&str, &str, i64); 351] = [
     ("inbatch", "SOTC_INBATCH_WAITS", 1),
     ("batch_max", "SOTC_BATCH_MAX", 128),
     ("batch_idle", "SOTC_BATCH_IDLE", 64),
@@ -2559,6 +2574,10 @@ const TABLE: [(&str, &str, i64); 347] = [
     ("block_move", "SOTC_BLOCK_MOVE", 1),
     ("evict_age1", "SOTC_EVICT_AGE1", 600),
     ("drain_tex_age", "SOTC_DRAIN_TEX_AGE", 0),
+    ("mip_defer", "SOTC_MIP_DEFER", 2),
+    ("mip_defer_free", "SOTC_MIP_DEFER_FREE", 32),
+    ("mip_complete_mib", "SOTC_MIP_COMPLETE_MIB", 16),
+    ("mip_complete_idle_x", "SOTC_MIP_COMPLETE_IDLE_X", 1),
 ];
 const UNSET: i64 = i64::MIN;
 static VALUES: [AtomicI64; TABLE.len()] = [const { AtomicI64::new(UNSET) }; TABLE.len()];

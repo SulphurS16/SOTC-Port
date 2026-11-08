@@ -59,6 +59,9 @@ pub struct Ctx {
     pub denorm_flush32: bool,
     /// VK_KHR_fragment_shader_barycentric enabled.
     pub barycentric: bool,
+    /// VK_EXT_image_view_min_lod enabled: views can clamp sampling to the
+    /// levels uploaded so far (`tune mip_defer`).
+    pub min_lod: bool,
     /// Subgroup size of compute shaders when they support ballots (0: no
     /// ballot support; `gcn::translate::Spec::wave_ballot`).
     pub subgroup_size: u32,
@@ -635,6 +638,18 @@ pub fn init() -> Result<(), String> {
             dexts.push(ash::khr::shader_subgroup_uniform_control_flow::NAME.as_ptr());
             dexts.push(ash::khr::shader_maximal_reconvergence::NAME.as_ptr());
         }
+        // Image views clamped to a minimum level of detail: textures whose top
+        // levels are uploaded later (`tune mip_defer`).
+        let mut minlod_supported = vk::PhysicalDeviceImageViewMinLodFeaturesEXT::default();
+        if has_ext(ash::ext::image_view_min_lod::NAME) {
+            let mut f2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut minlod_supported);
+            instance.get_physical_device_features2(pdev, &mut f2);
+        }
+        let min_lod = minlod_supported.min_lod != 0;
+        let mut minlod_features = vk::PhysicalDeviceImageViewMinLodFeaturesEXT::default().min_lod(true);
+        if min_lod {
+            dexts.push(ash::ext::image_view_min_lod::NAME.as_ptr());
+        }
         let checkpoints = std::env::var("SOTC_GPU_DIAG").is_ok_and(|v| v != "0") && has_ext(ash::nv::device_diagnostic_checkpoints::NAME);
         if checkpoints {
             dexts.push(ash::nv::device_diagnostic_checkpoints::NAME.as_ptr());
@@ -743,6 +758,9 @@ pub fn init() -> Result<(), String> {
         if barycentric {
             dci = dci.push_next(&mut bary_features);
         }
+        if min_lod {
+            dci = dci.push_next(&mut minlod_features);
+        }
         if max_reconverge {
             dci = dci.push_next(&mut mr_features).push_next(&mut sucf_features);
         }
@@ -754,7 +772,7 @@ pub fn init() -> Result<(), String> {
             dci.p_next = &al_features as *const latency::AntiLagFeatures as *const std::ffi::c_void;
         }
         let device = instance.create_device(pdev, &dci, None).map_err(|e| format!("vkCreateDevice: {e}"))?;
-        crate::info!("Vulkan diagnostics: device fault reports {device_fault}, checkpoints {checkpoints} (SOTC_GPU_DIAG); fragment shader barycentrics {barycentric}; maximal reconvergence {max_reconverge}");
+        crate::info!("Vulkan diagnostics: device fault reports {device_fault}, checkpoints {checkpoints} (SOTC_GPU_DIAG); fragment shader barycentrics {barycentric}; maximal reconvergence {max_reconverge}; image view min LOD {min_lod}");
         crate::info!(
             "Vulkan robustness: robustBufferAccess, robustness2 {} (buffer {}, image {}, null descriptors {})",
             has_robust2,
@@ -791,6 +809,7 @@ pub fn init() -> Result<(), String> {
             wave64_cs,
             denorm_flush32,
             barycentric,
+            min_lod,
             subgroup_size,
             max_reconverge,
             multi_draw,
