@@ -2225,8 +2225,12 @@ pub const MIP_COMPLETE_MIB: usize = 349;
 /// `mip_defer`: the completion budget times this while at most one batch is
 /// in flight at the flip (`SOTC_MIP_COMPLETE_IDLE_X`; 1: no boost).
 pub const MIP_COMPLETE_IDLE_X: usize = 350;
+/// Sparse buffers for VRAM mirror windows made ahead on a thread of their own
+/// (`SOTC_SPARSE_AHEAD`, 1; `gpu::sparsepool`): making one took 1-2.5 ms on the
+/// recording thread that needed a new window.
+pub const SPARSE_AHEAD: usize = 351;
 
-const TABLE: [(&str, &str, i64); 351] = [
+const TABLE: [(&str, &str, i64); 352] = [
     ("inbatch", "SOTC_INBATCH_WAITS", 1),
     ("batch_max", "SOTC_BATCH_MAX", 128),
     ("batch_idle", "SOTC_BATCH_IDLE", 64),
@@ -2578,6 +2582,7 @@ const TABLE: [(&str, &str, i64); 351] = [
     ("mip_defer_free", "SOTC_MIP_DEFER_FREE", 32),
     ("mip_complete_mib", "SOTC_MIP_COMPLETE_MIB", 16),
     ("mip_complete_idle_x", "SOTC_MIP_COMPLETE_IDLE_X", 1),
+    ("sparse_ahead", "SOTC_SPARSE_AHEAD", 1),
 ];
 const UNSET: i64 = i64::MIN;
 static VALUES: [AtomicI64; TABLE.len()] = [const { AtomicI64::new(UNSET) }; TABLE.len()];

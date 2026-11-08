@@ -11521,7 +11521,10 @@ impl Renderer {
             let made = if sparse_mirrors() {
                 // (Rounded to 1 MiB, a multiple of any block size: the last
                 // block is bound whole.)
-                ctx().sparse_buffer((hi - lo).next_multiple_of(1 << 20), usage).and_then(|(buf, req)| {
+                // (`tune sparse_ahead`: one made ahead when there is one.)
+                let size = (hi - lo).next_multiple_of(1 << 20);
+                let ahead = if super::sparsepool::on() { super::sparsepool::take(size, usage) } else { None };
+                ahead.map(Ok).unwrap_or_else(|| ctx().sparse_buffer(size, usage)).and_then(|(buf, req)| {
                     let ty = ctx().memory_type(req.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL);
                     match (ty, req.alignment) {
                         (Some(ty), block) if block.is_power_of_two() && block <= SPARSE_CHUNK && (1 << 20) % block == 0 => {

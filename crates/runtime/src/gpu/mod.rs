@@ -22,6 +22,7 @@ pub mod resources;
 pub mod suballoc;
 pub mod shaders;
 pub mod spvpack;
+pub mod sparsepool;
 pub mod tcache;
 pub mod acache;
 pub mod texdump;
@@ -2555,6 +2556,10 @@ fn perf_log(prev: &mut Option<PerfSnap>) {
             if ev.iter().flatten().any(|&v| v != 0) {
                 let part = |r: usize, n: &str| format!("{n} {} ({} MiB; made again {}, {} MiB)", ev[r][0], ev[r][1] >> 20, ev[r][2], ev[r][3] >> 20);
                 crate::info!("texture evictions/s by reason: {}, {}, {}", part(0, "aged"), part(1, "block drained"), part(2, "small"));
+            }
+            let sp: [u64; 4] = std::array::from_fn(|i| sparsepool::STATS[i].swap(0, Ordering::Relaxed));
+            if sp.iter().any(|&v| v != 0) {
+                crate::info!("mirror-window sparse buffers/s (`tune sparse_ahead`): taken ready {}, made on the spot {}, made ahead {} ({:.1} ms)", sp[0], sp[1], sp[2], sp[3] as f64 / 1e6);
             }
             let md: [u64; 8] = std::array::from_fn(|i| render::MIP_DEFER_STATS[i].swap(0, Ordering::Relaxed));
             if md.iter().any(|&v| v != 0) {
