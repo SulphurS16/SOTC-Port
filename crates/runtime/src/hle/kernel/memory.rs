@@ -77,12 +77,16 @@ fn map_common(addr_io: *mut u64, len: u64, prot: i32, flags: i32, kind: VmaKind,
     // when it fails instead: what is there stays, data and all. What it
     // replaces is unmapped first: its decommits with lookups going on.)
     if flags & MAP_FIXED != 0 && flags & MAP_NO_OVERWRITE == 0 && hint % PAGE == 0 && mem::is_guest(hint, len) {
+        let tb = std::time::Instant::now();
         before_map_change(hint, hint + len, true);
+        mem::map_phase(1, tb);
         if crate::tune::get(crate::tune::LAZY_DISCARD) != 0 && mem::map_read().any_mapped(hint, hint + len) {
             mem::unmap(hint, hint + len);
         }
     }
+    let tw = std::time::Instant::now();
     let mut st = MEM.write();
+    mem::map_phase(0, tw);
     let addr = match choose_addr(&st, hint, len, align, flags) {
         Ok(a) => a,
         Err(e) => return sce(e),
@@ -126,37 +130,54 @@ struct BatchEntry {
     operation: i32,
 }
 
+/// A batch map entry's protection change (operations 2 and 4), timed by map
+/// phase (`mem::MAP_PHASES`).
+fn batch_protect(e: &BatchEntry) -> i32 {
+    let tb = std::time::Instant::now();
+    before_map_change(e.start, e.start + e.length, false);
+    mem::map_phase(1, tb);
+    let tw = std::time::Instant::now();
+    let mut st = MEM.write();
+    mem::map_phase(0, tw);
+    match st.protect(e.start, e.start + e.length, e.protection as u32) {
+        Ok(()) => 0,
+        Err(_) => sce(EINVAL),
+    }
+}
+
 fn batch_map(entries: *const BatchEntry, n: i32, out: *mut i32, flags: i32) -> i32 {
     let mut done = 0;
     let mut result = 0;
+    // (Slow calls -- 2 ms and more -- logged with their time by map phase
+    // and counted for SOTC_PERF's `map holds/s` line: in riding-speed
+    // streaming the title's job workers spent 10-40 ms of a hitch frame in
+    // this call, single calls up to 17 ms, runs 20261107-201020, -215657.)
+    let t_all = std::time::Instant::now();
+    mem::map_phases_take();
+    let mut ops = [0u32; 5];
+    let mut bytes = 0u64;
     for i in 0..n.max(0) as usize {
         let e = unsafe { &*entries.add(i) };
         let mut a = e.start;
         if mem_log() && matches!(e.operation, 1 | 2 | 4) {
             crate::info!("mem: batch operation {} {:#x}+{:#x} prot={:#x}", e.operation, e.start, e.length, e.protection);
         }
+        if let Some(k) = ops.get_mut(e.operation.max(0) as usize) {
+            *k += 1;
+        }
+        bytes += e.length;
         let r = match e.operation {
             0 => map_common(&mut a, e.length, e.protection as i32, flags | MAP_FIXED, VmaKind::Direct, e.offset, 0, "batch"),
             1 => {
+                let tb = std::time::Instant::now();
                 before_map_change(e.start, e.start + e.length, true);
+                mem::map_phase(1, tb);
                 mem::unmap(e.start, e.start + e.length);
                 0
             }
-            2 => {
-                before_map_change(e.start, e.start + e.length, false);
-                match MEM.write().protect(e.start, e.start + e.length, e.protection as u32) {
-                    Ok(()) => 0,
-                    Err(_) => sce(EINVAL),
-                }
-            }
+            2 => batch_protect(e),
             3 => flexible(&mut a, e.length, e.protection as i32, flags | MAP_FIXED, "batch-flex"),
-            4 => {
-                before_map_change(e.start, e.start + e.length, false);
-                match MEM.write().protect(e.start, e.start + e.length, e.protection as u32) {
-                    Ok(()) => 0,
-                    Err(_) => sce(EINVAL),
-                }
-            }
+            4 => batch_protect(e),
             op => {
                 crate::error!("sceKernelBatchMap: unsupported operation {op}");
                 sce(EINVAL)
@@ -170,6 +191,39 @@ fn batch_map(entries: *const BatchEntry, n: i32, out: *mut i32, flags: i32) -> i
     }
     if !out.is_null() {
         unsafe { *out = done };
+    }
+    let total = t_all.elapsed();
+    if total.as_micros() >= 2000 {
+        use std::sync::atomic::Ordering::Relaxed;
+        let ph = mem::map_phases_take();
+        let s = &mem::SLOW_BATCH_MAPS;
+        s[0].fetch_add(1, Relaxed);
+        s[1].fetch_add(total.as_nanos() as u64, Relaxed);
+        for k in 0..5 {
+            s[2 + k].fetch_add(ph[k], Relaxed);
+        }
+        // (The first 200, then 2 a second.)
+        static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        static BUDGET: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        if N.fetch_add(1, Relaxed) < 200 || mem::log_budget(&BUDGET, 2) {
+            let ms = |ns: u64| ns as f64 / 1e6;
+            let rest = (total.as_nanos() as u64).saturating_sub(ph.iter().sum());
+            crate::info!(
+                "mem: sceKernelBatchMap of {n} entries (map {}, unmap {}, protect {}, flexible {}; {} KiB) took {:.1} ms: waiting for the mappings {:.1}, lazy write-backs and watches {:.1}, decommits {:.1}, commits {:.1}, aliasing checks {:.1}, the rest {:.1}",
+                ops[0],
+                ops[1],
+                ops[2] + ops[4],
+                ops[3],
+                bytes >> 10,
+                total.as_secs_f64() * 1e3,
+                ms(ph[0]),
+                ms(ph[1]),
+                ms(ph[2]),
+                ms(ph[3]),
+                ms(ph[4]),
+                ms(rest)
+            );
+        }
     }
     result
 }

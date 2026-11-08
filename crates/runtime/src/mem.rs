@@ -112,6 +112,14 @@ pub struct MemState {
     pub dmem: BTreeMap<u64, DmemBlock>,
     pub flexible_used: u64,
     internal_cursor: u64,
+    /// The direct mappings by physical range: (physical start, VA start) ->
+    /// physical end. `map`'s aliasing check looks here instead of going over
+    /// every mapping (`tune alias_index`): that pass ran under the mappings
+    /// held alone for each direct map -- tens of thousands of mappings, the
+    /// title maps its memory in 64 KiB pieces -- and was most of the title's
+    /// slow `sceKernelBatchMap` calls while riding (2.4 of 3.1 s over a
+    /// flight leg, run 20261108-024638), with every lookup waiting behind it.
+    dphys: BTreeMap<(u64, u64), u64>,
 }
 
 /// Incremented whenever guest mappings change (GPU zero-copy imports of guest
@@ -172,6 +180,7 @@ pub fn take_map_changes() -> Vec<(u64, u64)> {
 pub static MEM: RwLock<MemState> = RwLock::new(MemState {
     vmas: BTreeMap::new(),
     dmem: BTreeMap::new(),
+    dphys: BTreeMap::new(),
     flexible_used: 0,
     internal_cursor: INTERNAL_BASE,
 });
@@ -373,8 +382,9 @@ pub fn harvest_writes(addr: u64, len: u64, buf: &mut Vec<usize>, out: &mut Vec<u
             let n = HARVEST_SLOW[0].fetch_add(1, Relaxed);
             HARVEST_SLOW[1].fetch_add((ns >= 1_000_000) as u64, Relaxed);
             HARVEST_SLOW[2].fetch_add(ns, Relaxed);
-            // (What was asked and found: the time is the kernel's.)
-            if n < 40 {
+            // (What was asked and found: the time is the kernel's. The
+            // first 40, then those of 1 ms and more, 3 a second.)
+            if n < 40 || (ns >= 1_000_000 && log_budget(&SLOW_QUERY_LOG, 3)) {
                 crate::info!("write-watch query {lo:#x}+{:#x} took {} us, {} pages found written", hi - lo, ns / 1000, count.min(cap));
             }
         }
@@ -462,6 +472,9 @@ pub static COMMITTED: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::at
 
 fn host_commit(addr: u64, size: u64, prot: u32) -> Result<(), MemError> {
     COMMITTED[0].fetch_add(size, std::sync::atomic::Ordering::Relaxed);
+    // (Pages of an earlier unmap still queued for the decommit thread: gone
+    // first, so the commit makes them fresh -- `tune decommit_async`.)
+    settle_decommits(addr, addr + size);
     // (Kept pages: committed still, holding what was there -- zeroed, as a
     // fresh commit would be, with write access for the zeroing.)
     let kept = take_kept(addr, addr + size);
@@ -562,12 +575,16 @@ pub fn unmap(start: u64, end: u64) {
     }
     let t0 = std::time::Instant::now();
     let mut w = MEM.write();
+    map_phase(0, t0);
     let (decommit, settled) = w.unmap_vmas(start, end);
+    map_phase_ns(1, settled.as_nanos() as u64);
     let held = t0.elapsed();
     let g = parking_lot::RwLockWriteGuard::downgrade_to_upgradable(w);
+    let td = std::time::Instant::now();
     for (a, n) in decommit {
         host_decommit(a, n);
     }
+    map_phase(2, td);
     drop(g);
     slow_map_op("unmap", start, end, held, settled);
     MAP_DECOMMIT_US.fetch_add((t0.elapsed() - held).as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
@@ -575,6 +592,58 @@ pub fn unmap(start: u64, end: u64) {
 
 /// Microseconds `unmap` decommitted with lookups going on.
 static MAP_DECOMMIT_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// `log_budget`'s state for the slow write-watch query lines.
+static SLOW_QUERY_LOG: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// A rate limit for diagnostic lines: true for at most `per_sec` calls in
+/// each second of the process's life (`slot` holds the second and its count).
+pub fn log_budget(slot: &std::sync::atomic::AtomicU64, per_sec: u64) -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    let sec = START.get_or_init(std::time::Instant::now).elapsed().as_secs();
+    let mut cur = slot.load(Relaxed);
+    loop {
+        let (s, n) = (cur >> 16, cur & 0xFFFF);
+        let next = if s == sec { if n >= per_sec { return false } else { cur + 1 } } else { (sec << 16) | 1 };
+        match slot.compare_exchange_weak(cur, next, Relaxed, Relaxed) {
+            Ok(_) => return true,
+            Err(v) => cur = v,
+        }
+    }
+}
+
+thread_local! {
+    /// This thread's map changes since `map_phases_take`, ns by phase (the
+    /// slow `sceKernelBatchMap` lines, `hle::kernel::memory`): waiting for
+    /// the guest mappings alone, lazy write-backs settled or dropped and CPU
+    /// watches (`before_map_change`, `unmap_vmas`), decommits, commits, the
+    /// direct mappings' aliasing check.
+    static MAP_PHASES: std::cell::Cell<[u64; 5]> = const { std::cell::Cell::new([0; 5]) };
+}
+
+/// Adds the time since `t0` to this thread's map phase `i` (`MAP_PHASES`).
+pub fn map_phase(i: usize, t0: std::time::Instant) {
+    map_phase_ns(i, t0.elapsed().as_nanos() as u64);
+}
+
+/// Adds `ns` to this thread's map phase `i` (`MAP_PHASES`).
+pub fn map_phase_ns(i: usize, ns: u64) {
+    MAP_PHASES.with(|p| {
+        let mut a = p.get();
+        a[i] += ns;
+        p.set(a);
+    });
+}
+
+/// This thread's map phases since the previous take (`MAP_PHASES`), reset.
+pub fn map_phases_take() -> [u64; 5] {
+    MAP_PHASES.with(|p| p.replace([0; 5]))
+}
+
+/// `sceKernelBatchMap` calls of 2 ms and more since the previous report:
+/// calls, their ns, and their ns by map phase (`MAP_PHASES`).
+pub static SLOW_BATCH_MAPS: [std::sync::atomic::AtomicU64; 7] = [const { std::sync::atomic::AtomicU64::new(0) }; 7];
 
 /// `slow_map_op`'s counters: operations timed, those of 1 ms and more, their
 /// microseconds holding the mappings and settling write-backs.
@@ -593,9 +662,40 @@ pub fn map_hold_report() -> Option<String> {
     let mut last = LAST.lock();
     let d: [u64; 13] = std::array::from_fn(|k| now[k].wrapping_sub(last[k]));
     *last = now;
+    let sb: [u64; 7] = std::array::from_fn(|k| SLOW_BATCH_MAPS[k].swap(0, Relaxed));
+    let slow = if sb[0] != 0 {
+        format!(
+            "; sceKernelBatchMap calls of 2 ms or more {} ({:.1} ms: waiting for the mappings {:.1}, lazy write-backs and watches {:.1}, decommits {:.1}, commits {:.1}, aliasing checks {:.1})",
+            sb[0],
+            sb[1] as f64 / 1e6,
+            sb[2] as f64 / 1e6,
+            sb[3] as f64 / 1e6,
+            sb[4] as f64 / 1e6,
+            sb[5] as f64 / 1e6,
+            sb[6] as f64 / 1e6
+        )
+    } else {
+        String::new()
+    };
+    // (The guest mappings and direct mappings kept, when the map is free.)
+    let slow = match MEM.try_read() {
+        Some(g) => {
+            let (v, dp) = g.counts();
+            format!("{slow}; mappings {v} (direct {dp})")
+        }
+        None => slow,
+    };
+    // (`tune decommit_async`: the decommit thread's work since the last line.)
+    let dc: [u64; 5] = std::array::from_fn(|k| DECOMMIT_STATS[k].swap(0, Relaxed));
+    let slow = if dc.iter().any(|&n| n != 0) {
+        let queued = DECOMMITS.try_lock().map_or(0, |g| g.len());
+        format!("{slow}; decommit thread: ranges queued {} ({} MiB), pieces {} ({:.1} ms), ranges commits settled themselves {}, queued now {queued}", dc[0], dc[1] >> 20, dc[2], dc[3] as f64 / 1e6, dc[4])
+    } else {
+        slow
+    };
     (d[0] != 0).then(|| {
         format!(
-            "map holds/s: {} map/unmap/protect operations, {} of 1 ms or more holding the mappings {:.1} ms ({:.1} ms settling write-backs; by kind, holds/settling ms: unmap {}/{:.1}, map {}/{:.1}, protect {}/{:.1}); decommitted with lookups going on {:.1} ms; lazy ranges dropped unread at unmaps {} ({} KiB)",
+            "map holds/s: {} map/unmap/protect operations, {} of 1 ms or more holding the mappings {:.1} ms ({:.1} ms settling write-backs; by kind, holds/settling ms: unmap {}/{:.1}, map {}/{:.1}, protect {}/{:.1}); decommitted with lookups going on {:.1} ms; lazy ranges dropped unread at unmaps {} ({} KiB){slow}",
             d[0],
             d[1],
             d[2] as f64 / 1e3,
@@ -625,9 +725,113 @@ fn host_decommit(addr: u64, size: u64) {
     }
     // (Imported for the GPU's in-place access: released first.)
     crate::gpu::render::zc_before_decommit(addr, size);
-    unsafe {
-        VirtualFree(addr as _, size as usize, MEM_DECOMMIT);
+    // (`tune decommit_async`: large ranges to the decommit thread -- the
+    // title's unmap returns without waiting for the kernel.)
+    let async_min = (crate::tune::get(crate::tune::DECOMMIT_ASYNC_KIB).max(0) as u64) << 10;
+    if crate::tune::get(crate::tune::DECOMMIT_ASYNC) != 0 && async_min != 0 && size >= async_min {
+        DECOMMIT_STARTED.call_once(|| {
+            if crate::thread::spawn_host("mem-decommit", 256 << 10, Box::new(decommit_thread)).is_err() {
+                crate::warn!("memory: the decommit thread did not start; decommits stay on the unmapping threads");
+            }
+        });
+        DECOMMIT_STATS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        DECOMMIT_STATS[1].fetch_add(size, std::sync::atomic::Ordering::Relaxed);
+        DECOMMITS.lock().push((addr, addr + size));
+        DECOMMIT_CV.notify_one();
+        return;
     }
+    decommit_pieces(addr, size);
+}
+
+/// Decommits [addr, addr+size) in pieces of `tune decommit_piece_kib` (0:
+/// one call): a decommit holds the process's address space in the kernel,
+/// and while the title's 1-16 MiB unmaps did so in one call the graphics
+/// thread's write-watch queries waited behind them -- in riding seconds
+/// with 10 ms or more of such decommits its slow queries took 19-22 ms
+/// against 1.3-1.4 ms in the others (runs 20261108-030646, -031828).
+fn decommit_pieces(addr: u64, size: u64) {
+    let piece = (crate::tune::get(crate::tune::DECOMMIT_PIECE_KIB).max(0) as u64) << 10;
+    let piece = if piece == 0 { size } else { piece };
+    let mut a = addr;
+    while a < addr + size {
+        let n = piece.min(addr + size - a);
+        unsafe {
+            VirtualFree(a as _, n as usize, MEM_DECOMMIT);
+        }
+        a += n;
+    }
+}
+
+/// Host ranges unmapped and not decommitted yet (`tune decommit_async`), in
+/// queue order: the decommit thread takes them a piece at a time, holding
+/// the queue; a commit over one waits for that piece, then decommits what
+/// overlaps it itself (`settle_decommits`).
+static DECOMMITS: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
+static DECOMMIT_CV: parking_lot::Condvar = parking_lot::Condvar::new();
+static DECOMMIT_STARTED: std::sync::Once = std::sync::Once::new();
+/// SOTC_PERF: ranges queued for the decommit thread and their bytes; its
+/// pieces and their ns; ranges commits settled themselves.
+pub static DECOMMIT_STATS: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+
+fn decommit_thread() {
+    crate::log::set_thread_name("mem-decommit");
+    let mut seen = 0u64;
+    loop {
+        // (The recorder's and copy thread's core when `tune poll_core`
+        // gave them one: off the title's processors.)
+        crate::thread::place_poller(&mut seen);
+        let mut g = DECOMMITS.lock();
+        while g.is_empty() {
+            DECOMMIT_CV.wait(&mut g);
+        }
+        let (lo, hi) = g[0];
+        let piece = (crate::tune::get(crate::tune::DECOMMIT_PIECE_KIB).max(0) as u64) << 10;
+        let n = if piece == 0 { hi - lo } else { piece.min(hi - lo) };
+        let t0 = std::time::Instant::now();
+        unsafe {
+            VirtualFree(lo as _, n as usize, MEM_DECOMMIT);
+        }
+        DECOMMIT_STATS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        DECOMMIT_STATS[3].fetch_add(t0.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+        if lo + n >= hi {
+            g.remove(0);
+        } else {
+            g[0].0 = lo + n;
+        }
+        drop(g);
+        // (The kernel's other callers -- page faults, the title's maps, our
+        // write-watch queries -- between pieces.)
+        std::thread::yield_now();
+    }
+}
+
+/// Before [lo, hi) is committed again: its pages still queued for the
+/// decommit thread are decommitted here and leave the queue.
+fn settle_decommits(lo: u64, hi: u64) {
+    if !DECOMMIT_STARTED.is_completed() {
+        return;
+    }
+    let mut g = DECOMMITS.lock();
+    if !g.iter().any(|&(a, b)| a < hi && lo < b) {
+        return;
+    }
+    let mut keep = Vec::with_capacity(g.len() + 1);
+    for &(a, b) in g.iter() {
+        if a < hi && lo < b {
+            let (s, e) = (a.max(lo), b.min(hi));
+            decommit_pieces(s, e - s);
+            DECOMMIT_STATS[4].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if a < s {
+                keep.push((a, s));
+            }
+            if e < b {
+                keep.push((e, b));
+            }
+        } else {
+            keep.push((a, b));
+        }
+    }
+    *g = keep;
 }
 
 pub fn host_protect(addr: u64, size: u64, prot: u32) -> Result<(), MemError> {
@@ -674,6 +878,9 @@ impl MemState {
                 hi.phys += lo.size;
             }
             hi.start = addr;
+            // (`lo` keeps the original's key in `dphys`, with its new end.)
+            self.dphys_add(&lo);
+            self.dphys_add(&hi);
             self.vmas.insert(lo.start, lo);
             self.vmas.insert(hi.start, hi);
         }
@@ -697,9 +904,12 @@ impl MemState {
     pub fn unmap_range(&mut self, start: u64, end: u64) {
         let t0 = std::time::Instant::now();
         let (decommit, settled) = self.unmap_vmas(start, end);
+        map_phase_ns(1, settled.as_nanos() as u64);
+        let td = std::time::Instant::now();
         for (a, n) in decommit {
             host_decommit(a, n);
         }
+        map_phase(2, td);
         slow_map_op("unmap", start, end, t0.elapsed(), settled);
     }
 
@@ -720,6 +930,7 @@ impl MemState {
         let mut decommit = Vec::new();
         for k in keys {
             let v = self.vmas.remove(&k).unwrap();
+            self.dphys_remove(&v);
             if v.kind != VmaKind::Reserved {
                 decommit.push((v.start, v.size));
             }
@@ -753,30 +964,62 @@ impl MemState {
         }
         let unmapped = t0.elapsed();
         if kind != VmaKind::Reserved {
+            let tc = std::time::Instant::now();
             host_commit(addr, size, prot)?;
+            map_phase(3, tc);
             crate::exception::arm_data_watch(addr, addr + size, prot);
         }
         slow_map_op("map", addr, addr + size, t0.elapsed(), unmapped);
         if kind == VmaKind::Direct {
-            for v in self.vmas.values() {
-                if v.kind == VmaKind::Direct && phys < v.phys + v.size && v.phys < phys + size {
-                    crate::warn!(
-                        "direct memory aliasing: phys {:#x}+{:#x} already mapped at {:#x} (new va {:#x}); contents are NOT shared",
-                        phys,
-                        size,
-                        v.start,
-                        addr
-                    );
-                    break;
-                }
+            let ta = std::time::Instant::now();
+            let alias = if crate::tune::get(crate::tune::ALIAS_INDEX) != 0 {
+                self.dphys_alias(phys, size)
+            } else {
+                self.vmas.values().find(|v| v.kind == VmaKind::Direct && phys < v.phys + v.size && v.phys < phys + size).map(|v| v.start)
+            };
+            if let Some(va) = alias {
+                crate::warn!("direct memory aliasing: phys {:#x}+{:#x} already mapped at {:#x} (new va {:#x}); contents are NOT shared", phys, size, va, addr);
             }
+            map_phase(4, ta);
         }
         if kind == VmaKind::Flexible {
             self.flexible_used += size;
         }
-        self.vmas.insert(addr, Vma { start: addr, size, kind, prot, phys, mtype, name: name.to_string() });
+        let v = Vma { start: addr, size, kind, prot, phys, mtype, name: name.to_string() };
+        self.dphys_add(&v);
+        self.vmas.insert(addr, v);
         note_map_change(addr, addr + size);
         Ok(addr)
+    }
+
+    /// `dphys` gets a direct mapping (`Vma`s of other kinds are not kept).
+    fn dphys_add(&mut self, v: &Vma) {
+        if v.kind == VmaKind::Direct {
+            self.dphys.insert((v.phys, v.start), v.phys + v.size);
+        }
+    }
+
+    /// `dphys` loses a direct mapping.
+    fn dphys_remove(&mut self, v: &Vma) {
+        if v.kind == VmaKind::Direct {
+            self.dphys.remove(&(v.phys, v.start));
+        }
+    }
+
+    /// The VA of a direct mapping of physical memory overlapping [p, p + n):
+    /// one starting inside it, else the one starting last before it when it
+    /// reaches in (mappings that overlap each other -- earlier aliasing,
+    /// warned about then -- can hide a second one there).
+    fn dphys_alias(&self, p: u64, n: u64) -> Option<u64> {
+        if let Some((&(_, va), _)) = self.dphys.range((p, 0)..(p + n, 0)).next() {
+            return Some(va);
+        }
+        self.dphys.range(..(p, 0)).next_back().filter(|e| *e.1 > p).map(|e| e.0 .1)
+    }
+
+    /// Mappings and direct mappings kept (SOTC_PERF's `map holds/s` line).
+    pub fn counts(&self) -> (usize, usize) {
+        (self.vmas.len(), self.dphys.len())
     }
 
     /// Maximal run of adjacent committed direct/flexible mappings containing
@@ -1107,6 +1350,35 @@ mod tests {
             note_map_change(b + (k << 20), b + (k << 20) + 0x1000);
         }
         assert_eq!(unchanged_since(g1, a, a + 0x1000), None);
+    }
+
+    /// The direct mappings' physical-range index (`MemState::dphys`): its
+    /// overlap answers, and splits keeping both halves with their ranges.
+    #[test]
+    fn direct_mapping_index() {
+        let mut s = MemState { vmas: BTreeMap::new(), dmem: BTreeMap::new(), flexible_used: 0, internal_cursor: INTERNAL_BASE, dphys: BTreeMap::new() };
+        let va = 0x10_0000_0000u64;
+        let v = Vma { start: va, size: 0x10000, kind: VmaKind::Direct, prot: 3, phys: 0x20_0000, mtype: 0, name: String::new() };
+        s.dphys_add(&v);
+        s.vmas.insert(va, v.clone());
+        assert_eq!(s.dphys_alias(0x20_0000, 0x1000), Some(va));
+        assert_eq!(s.dphys_alias(0x20_8000, 0x1000), Some(va));
+        assert_eq!(s.dphys_alias(0x1F_0000, 0x2_0000), Some(va));
+        assert_eq!(s.dphys_alias(0x21_0000, 0x1000), None);
+        assert_eq!(s.dphys_alias(0x1F_0000, 0x1_0000), None);
+        // (Flexible and reserved mappings are not indexed.)
+        s.dphys_add(&Vma { start: va + 0x10_0000, size: 0x10000, kind: VmaKind::Flexible, prot: 3, phys: 0x40_0000, mtype: 0, name: String::new() });
+        assert_eq!(s.dphys_alias(0x40_0000, 0x1000), None);
+        s.split_at(va + 0x8000);
+        assert_eq!(s.dphys.len(), 2);
+        assert_eq!(s.dphys.get(&(0x20_0000, va)), Some(&0x20_8000));
+        assert_eq!(s.dphys.get(&(0x20_8000, va + 0x8000)), Some(&0x21_0000));
+        assert_eq!(s.dphys_alias(0x20_c000, 0x1000), Some(va + 0x8000));
+        let hi = s.vmas.remove(&(va + 0x8000)).unwrap();
+        s.dphys_remove(&hi);
+        assert_eq!(s.dphys_alias(0x20_c000, 0x1000), None);
+        assert_eq!(s.dphys_alias(0x20_4000, 0x1000), Some(va));
+        assert_eq!(s.counts(), (1, 1));
     }
 
     /// Cost of GetWriteWatch(RESET) by range size and dirty pages (run with

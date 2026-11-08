@@ -2124,8 +2124,29 @@ pub const GPU_TEX_LAYERS: usize = 333;
 /// device copy (`render::fwd_verify_complete`): a difference means the source
 /// was not intact when forwarded (`Renderer::dev_copy_intact`).
 pub const FWD_VERIFY: usize = 334;
+/// Direct maps' aliasing check by the physical-range index (`SOTC_ALIAS_INDEX`,
+/// 1; `mem::MemState::dphys`) instead of a pass over every mapping under the
+/// mappings held alone: that pass was most of the title's slow
+/// `sceKernelBatchMap` calls while riding (run 20261108-024638). 0: the pass.
+pub const ALIAS_INDEX: usize = 335;
+/// Unmapped host ranges of `decommit_async_kib` (256) KiB and more decommitted
+/// by a thread of their own (`SOTC_DECOMMIT_ASYNC`, 0; `mem::decommit_thread`),
+/// a piece at a time: the title's unmaps return without the kernel's decommit
+/// (its slow `sceKernelBatchMap` calls were half decommits while riding, a
+/// 16 MiB unmap 15 ms); a commit over a queued range decommits its part first.
+/// Off: with it and 256 KiB pieces the graphics thread's slow write-watch
+/// queries in decommit seconds were unchanged (10.8 against 10.5 ms a second)
+/// and colossus 7's leg no better (52 against 27 stutters; that leg varies
+/// 27-52 between runs alike), the thread on the title's processors (runs
+/// 20261108-033310, -034354).
+pub const DECOMMIT_ASYNC: usize = 336;
+pub const DECOMMIT_ASYNC_KIB: usize = 337;
+/// Decommits in pieces of this many KiB (`SOTC_DECOMMIT_PIECE_KIB`, 0: one
+/// call; measured with `decommit_async` at 256, see there): the kernel's other callers -- page faults, our write-watch
+/// queries -- get the address space between them (`mem::decommit_pieces`).
+pub const DECOMMIT_PIECE_KIB: usize = 338;
 
-const TABLE: [(&str, &str, i64); 335] = [
+const TABLE: [(&str, &str, i64); 339] = [
     ("inbatch", "SOTC_INBATCH_WAITS", 1),
     ("batch_max", "SOTC_BATCH_MAX", 128),
     ("batch_idle", "SOTC_BATCH_IDLE", 16),
@@ -2461,6 +2482,10 @@ const TABLE: [(&str, &str, i64); 335] = [
     ("detile_ring_src", "SOTC_DETILE_RING_SRC", 1),
     ("gpu_tex_layers", "SOTC_GPU_TEX_LAYERS", 1),
     ("fwd_verify", "SOTC_FWD_VERIFY", 0),
+    ("alias_index", "SOTC_ALIAS_INDEX", 1),
+    ("decommit_async", "SOTC_DECOMMIT_ASYNC", 0),
+    ("decommit_async_kib", "SOTC_DECOMMIT_ASYNC_KIB", 256),
+    ("decommit_piece_kib", "SOTC_DECOMMIT_PIECE_KIB", 0),
 ];
 const UNSET: i64 = i64::MIN;
 static VALUES: [AtomicI64; TABLE.len()] = [const { AtomicI64::new(UNSET) }; TABLE.len()];
