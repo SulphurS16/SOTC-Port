@@ -210,31 +210,27 @@ fn parse_args() -> Config {
             "--headless" => headless = true,
             // A development checkout's root (its `local\` holds everything).
             "--root" => {
-                let local = PathBuf::from(args.next().expect("--root needs a path")).join("local");
+                let local = PathBuf::from(need(&mut args, "--root needs a path")).join("local");
                 paths = config::Paths { layout: config::Layout::Dev, exe_dir: paths.exe_dir.clone(), user: local.clone(), cache: local.clone(), game_root: local.join("game") };
             }
-            "--game" => game = Some(PathBuf::from(args.next().expect("--game needs a path"))),
-            "--update" => update = Some(PathBuf::from(args.next().expect("--update needs a path"))),
+            "--game" => game = Some(PathBuf::from(need(&mut args, "--game needs a path"))),
+            "--update" => update = Some(PathBuf::from(need(&mut args, "--update needs a path"))),
             // The base application alone (01.00), ignoring a prepared update overlay.
             "--no-update" => no_update = true,
-            "--control" => control = Some(PathBuf::from(args.next().expect("--control needs a path"))),
+            "--control" => control = Some(PathBuf::from(need(&mut args, "--control needs a path"))),
             "--xpr" => xpr = true,
             "--no-xpr" => xpr = false,
             "--title-arg" => {
-                let a = args.next().expect("--title-arg needs +name=value");
+                let a = need(&mut args, "--title-arg needs +name=value");
                 if !a.starts_with('+') || !a.contains('=') {
-                    eprintln!("--title-arg expects +name=value, got '{a}'");
-                    std::process::exit(2);
+                    early_failure(&format!("--title-arg expects +name=value, got '{a}' (check the game's launch options)."));
                 }
                 title_args.push(a);
             }
             "--safe-mode" => safe_mode = true,
             "--launcher" => launcher = true,
             "--no-dialogs" => no_dialogs = true,
-            other => {
-                eprintln!("unknown argument {other}");
-                std::process::exit(2);
-            }
+            other => early_failure(&format!("Unknown argument '{other}' (check the game's launch options).")),
         }
     }
     let dialogs = !no_dialogs && !headless && control.is_none() && seconds.is_none() && paths.layout != config::Layout::Dev;
@@ -1248,6 +1244,33 @@ fn offer_safe_mode(log: &str) -> bool {
     unsafe { MessageBoxW(std::ptr::null_mut(), t.as_ptr(), c.as_ptr(), MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2 | MB_SETFOREGROUND) == IDYES }
 }
 
+/// A value after a command-line option, or `early_failure`.
+fn need(args: &mut impl Iterator<Item = String>, what: &str) -> String {
+    args.next().unwrap_or_else(|| early_failure(&format!("{what} (check the game's launch options).")))
+}
+
+/// A failure before the log exists (the guest address range, the TLS slot,
+/// the command line): saved as `startup-error.txt` in the logs folder and
+/// shown, unless the command line turns dialogs off (scripted runs); then
+/// exit. Players had seen nothing at all -- printed to a console a window
+/// program does not have -- as another port's issue #14 reported (a crash at
+/// the start under Proton, no log).
+fn early_failure(text: &str) -> ! {
+    eprintln!("{text}");
+    let dir = config::Paths::current().logs();
+    let file = dir.join("startup-error.txt");
+    let saved = std::fs::create_dir_all(&dir).and_then(|_| std::fs::write(&file, format!("{} sotc {}: {}\r\n", utc_stamp(), env!("CARGO_PKG_VERSION"), text.replace('\n', "\r\n")))).is_ok();
+    let quiet = std::env::args().any(|a| matches!(a.as_str(), "--no-dialogs" | "--headless" | "--seconds" | "--control"));
+    if !quiet {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MB_SETFOREGROUND, MessageBoxW};
+        let shown = if saved { format!("{text}\n\n(Saved in {})", file.display()) } else { text.to_string() };
+        let wide = |s: &str| s.encode_utf16().chain(std::iter::once(0)).collect::<Vec<u16>>();
+        let (t, c) = (wide(&shown), wide("Shadow of the Colossus (sotc)"));
+        unsafe { MessageBoxW(std::ptr::null_mut(), t.as_ptr(), c.as_ptr(), MB_OK | MB_ICONERROR | MB_SETFOREGROUND) };
+    }
+    std::process::exit(2);
+}
+
 /// Player-facing startup failure: logged, shown (with dialogs on), exit.
 fn startup_failure(title: &str, text: &str, code: u32) -> ! {
     config::user_error(title, text);
@@ -1338,15 +1361,13 @@ fn main() {
     falloc::ON.store(tune::get(tune::FAST_ALLOC) != 0, std::sync::atomic::Ordering::Relaxed);
     // The guest address range must be reserved before the process grows.
     if let Err(e) = mem::reserve_guest_range() {
-        eprintln!("{e}");
-        std::process::exit(2);
+        early_failure(&format!(
+            "The game's memory could not be set up: {e}.\n\nThe PS4 program needs fixed addresses in this process, and something else is loaded there -- an overlay or other software that injects itself into games, or Wine/Proton's layout. Close such software and start the game again."
+        ));
     }
     let slot = match tls::init_slot() {
         Ok(s) => s,
-        Err(e) => {
-            eprintln!("{e}");
-            std::process::exit(2);
-        }
+        Err(e) => early_failure(&format!("Windows could not give the game the thread storage it needs: {e}.\n\nSoftware injected into the game may have taken it; close such software and start again.")),
     };
     if std::env::args().any(|a| a == "--decode-at9" || a == "--probe-media" || a == "--probe-hardware") {
         unsafe { windows_sys::Win32::System::Console::AttachConsole(windows_sys::Win32::System::Console::ATTACH_PARENT_PROCESS) };
