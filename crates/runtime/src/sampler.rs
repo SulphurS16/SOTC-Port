@@ -148,9 +148,11 @@ pub fn log_stacks(what: &str, prefix: &str) {
     let view = crate::thread::kernel_view();
     let mut taken: Vec<(String, [u64; DEPTH], usize)> = Vec::new();
     let me = unsafe { GetCurrentThreadId() };
+    // (Several prefixes: `GPU-|vblank`.)
+    let prefixes: Vec<&str> = prefix.split('|').collect();
     for (name, tid) in crate::thread::host_threads() {
         // (Suspending itself it would never go on.)
-        if !name.starts_with(prefix) || tid == me {
+        if !prefixes.iter().any(|p| name.starts_with(p)) || tid == me {
             continue;
         }
         unsafe {

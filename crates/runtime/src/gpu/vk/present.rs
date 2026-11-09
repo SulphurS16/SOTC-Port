@@ -361,7 +361,17 @@ fn present_frame(src: Source) -> bool {
     unsafe {
         if window::RESIZED.swap(false, std::sync::atomic::Ordering::SeqCst) {
             if let Err(e) = create_swapchain(p) {
-                crate::debug!("swapchain recreate: {e}");
+                // (Asked again: the next frame retries -- the request had
+                // been dropped with the failure, the old swapchain used on.
+                // A minimized window is the usual reason: logged at debug.)
+                window::RESIZED.store(true, std::sync::atomic::Ordering::SeqCst);
+                static FAILS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                let n = FAILS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if e.contains("minimized") {
+                    crate::debug!("swapchain recreate: {e}");
+                } else if n < 8 || n.is_power_of_two() {
+                    crate::warn!("swapchain recreate failed ({} so far): {e}", n + 1);
+                }
                 return false;
             }
         }

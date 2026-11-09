@@ -740,6 +740,43 @@ fn poll_control(path: &Path, offset: &mut u64) {
                     None => Err("fov <percent>".to_string()),
                 }
             }
+            "vsync" => {
+                // `vsync on|off|fast` (as the PC menu's row: the swapchain made
+                // again with the present mode).
+                let v = match parts.next().unwrap_or("") {
+                    "on" => Some(config::VSync::On),
+                    "off" => Some(config::VSync::Off),
+                    "fast" => Some(config::VSync::Fast),
+                    _ => None,
+                };
+                match v {
+                    Some(v) => {
+                        config::set_vsync(v);
+                        gpu::vk::window::RESIZED.store(true, std::sync::atomic::Ordering::SeqCst);
+                        Ok(())
+                    }
+                    None => Err("vsync on|off|fast".to_string()),
+                }
+            }
+            "framemode" => {
+                // `framemode game|60|off`: the frame-rate mode (as the PC menu's
+                // row: the title's mode stores, its ConVar and the flip cap).
+                let cap = match parts.next().unwrap_or("") {
+                    "game" | "30" => Some(config::FrameCap::Game),
+                    "60" => Some(config::FrameCap::Fps60),
+                    "off" | "unlocked" => Some(config::FrameCap::Off),
+                    _ => None,
+                };
+                match cap {
+                    Some(c) => {
+                        // (On the control thread: the console command armed
+                        // for the game update thread.)
+                        title_patches::set_frame_mode(c, false);
+                        Ok(())
+                    }
+                    None => Err("framemode game|60|off".to_string()),
+                }
+            }
             "latency" => {
                 // `latency off|on|boost`: low latency's mode (as the PC menu's row).
                 match parts.next().unwrap_or("") {

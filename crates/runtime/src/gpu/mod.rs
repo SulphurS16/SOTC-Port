@@ -726,7 +726,10 @@ fn watchdog() {
         // STATUS gap 7, 2026-11-06: 1-5 s in vkQueueSubmit with the GPU idle.)
         if reported && stall_stacks < 3 && since.elapsed().as_millis() as u64 > 500 * (stall_stacks + 1) {
             stall_stacks += 1;
-            crate::sampler::log_stacks("GPU stall", "GPU-");
+            // (The presenting thread too: a graphics CP waiting for a flip
+            // waits for it -- run 20261109-162413 stalled so after a V-Sync
+            // switch, its stack not in the report.)
+            crate::sampler::log_stacks("GPU stall", "GPU-|vblank|host");
             // (A thread holding the write-watch harvest's locks: who and
             // where -- a graphics CP hung waiting in a harvest with the
             // holder unknown, 2026-11-09.)

@@ -335,8 +335,12 @@ fn patch_rt_heap(p: &mut Patcher, w: u32, h: u32) {
 /// stores of its mode (`FPS_WRITES`) store the chosen one as `patch_frame_mode`
 /// makes them at start, or their own values again (`game`), the ConVar is set
 /// through the console (2: the title's 30 fps mode in play) and the flip rate
-/// follows (`tune frame_cap`).
-pub fn set_frame_mode(cap: crate::config::FrameCap) {
+/// follows (`tune frame_cap`). `title_thread`: the caller is a title thread
+/// the console may run on (the PC menu's apply) and the command runs now;
+/// otherwise it is armed for the game update thread (`devcon::run`) -- run
+/// on the control thread it faulted in the title's code (run
+/// 20261109-155544).
+pub fn set_frame_mode(cap: crate::config::FrameCap, title_thread: bool) {
     use crate::config::FrameCap;
     let base = EBOOT.load(Ordering::Relaxed);
     if base == 0 {
@@ -362,7 +366,8 @@ pub fn set_frame_mode(cap: crate::config::FrameCap) {
     };
     let _ = crate::tune::set("frame_cap", tune);
     let con = format!("TargetFramesPerSeconds {}", mode.unwrap_or(2));
-    match crate::devcon::run_now(&con) {
+    let ran = if title_thread { crate::devcon::run_now(&con).map(|_| ()) } else { crate::devcon::run(&con) };
+    match ran {
         Ok(_) => crate::info!("frame rate: switched to the title's {} mode ('{con}')", match cap {
             FrameCap::Game => "30 fps",
             FrameCap::Fps60 => "60 fps",

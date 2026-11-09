@@ -812,11 +812,14 @@ fn setting_of(m: &Menu, id: &str) -> Option<String> {
 fn live(m: &Menu, id: &str, setting: &str) {
     use crate::config::{Filter, FrameCap, Scaling, VSync};
     match id {
-        "frame_cap" => crate::title_patches::set_frame_mode(match setting {
-            "60" => FrameCap::Fps60,
-            "off" => FrameCap::Off,
-            _ => FrameCap::Game,
-        }),
+        "frame_cap" => crate::title_patches::set_frame_mode(
+            match setting {
+                "60" => FrameCap::Fps60,
+                "off" => FrameCap::Off,
+                _ => FrameCap::Game,
+            },
+            true,
+        ),
         "vsync" => {
             crate::config::set_vsync(match setting {
                 "off" => VSync::Off,
