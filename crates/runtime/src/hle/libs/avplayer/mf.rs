@@ -61,12 +61,74 @@ pub struct AudioFrame {
 const ALL_STREAMS: u32 = MF_SOURCE_READER_ALL_STREAMS.0 as u32;
 const MEDIA_SOURCE: u32 = MF_SOURCE_READER_MEDIASOURCE.0 as u32;
 
+/// Media Foundation's free functions, loaded at their first use rather than
+/// imported: Windows' "N" editions lack mfplat.dll and mfreadwrite.dll until
+/// the Media Feature Pack is installed, and with them imported the program
+/// would not start at all; without them only the game's videos are missing.
+/// (The interfaces they return need no imports.) `SOTC_NO_MF=1`: as on such
+/// a PC, a test.
+struct Api {
+    startup: unsafe extern "system" fn(u32, u32) -> windows::core::HRESULT,
+    create_attributes: unsafe extern "system" fn(*mut *mut std::ffi::c_void, u32) -> windows::core::HRESULT,
+    create_media_type: unsafe extern "system" fn(*mut *mut std::ffi::c_void) -> windows::core::HRESULT,
+    create_reader_from_url: unsafe extern "system" fn(windows::core::PCWSTR, *mut std::ffi::c_void, *mut *mut std::ffi::c_void) -> windows::core::HRESULT,
+}
+
+fn api() -> Result<&'static Api, String> {
+    static API: std::sync::OnceLock<Result<Api, String>> = std::sync::OnceLock::new();
+    API.get_or_init(|| unsafe {
+        use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+        if std::env::var("SOTC_NO_MF").is_ok_and(|v| v == "1") {
+            return Err("Media Foundation off (SOTC_NO_MF)".into());
+        }
+        let load = |dll: &str| {
+            let w: Vec<u16> = dll.encode_utf16().chain(std::iter::once(0)).collect();
+            let h = LoadLibraryW(w.as_ptr());
+            if h.is_null() {
+                Err(format!("{dll} is missing: Windows' Media Feature Pack (N editions) is needed for the game's videos"))
+            } else {
+                Ok(h)
+            }
+        };
+        let (plat, rw) = (load("mfplat.dll")?, load("mfreadwrite.dll")?);
+        let get = |h, name: &[u8]| GetProcAddress(h, name.as_ptr()).ok_or_else(|| format!("{} not found", String::from_utf8_lossy(&name[..name.len() - 1])));
+        Ok(Api {
+            startup: std::mem::transmute(get(plat, b"MFStartup\0")?),
+            create_attributes: std::mem::transmute(get(plat, b"MFCreateAttributes\0")?),
+            create_media_type: std::mem::transmute(get(plat, b"MFCreateMediaType\0")?),
+            create_reader_from_url: std::mem::transmute(get(rw, b"MFCreateSourceReaderFromURL\0")?),
+        })
+    })
+    .as_ref()
+    .map_err(|e| {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| crate::warn!("videos: {e}"));
+        e.clone()
+    })
+}
+
 fn startup() -> Result<(), String> {
     static STARTED: std::sync::OnceLock<Result<(), String>> = std::sync::OnceLock::new();
+    let api = api()?;
     unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
     }
-    STARTED.get_or_init(|| unsafe { MFStartup(MF_VERSION, MFSTARTUP_FULL).map_err(|e| format!("MFStartup: {e}")) }).clone()
+    STARTED.get_or_init(|| unsafe { (api.startup)(MF_VERSION, MFSTARTUP_FULL).ok().map_err(|e| format!("MFStartup: {e}")) }).clone()
+}
+
+/// MFCreateSourceReaderFromURL through `api`.
+unsafe fn source_reader(path: &Path, attrs: Option<&IMFAttributes>) -> Result<IMFSourceReader, String> {
+    use windows::core::Interface;
+    let api = api()?;
+    let url = HSTRING::from(path.as_os_str());
+    let mut r = std::ptr::null_mut();
+    unsafe {
+        (api.create_reader_from_url)(windows::core::PCWSTR(url.as_ptr()), attrs.map_or(std::ptr::null_mut(), |a| a.as_raw()), &mut r).ok().map_err(|e| format!("MFCreateSourceReaderFromURL: {e}"))?;
+        if r.is_null() {
+            return Err("MFCreateSourceReaderFromURL: no reader".into());
+        }
+        Ok(IMFSourceReader::from_raw(r))
+    }
 }
 
 /// Media types of the file's tracks in `moov` order (true = video), from the
@@ -147,7 +209,7 @@ fn track_order(path: &Path) -> Result<Vec<bool>, String> {
 pub fn probe(path: &Path) -> Result<MediaInfo, String> {
     startup()?;
     unsafe {
-        let r = MFCreateSourceReaderFromURL(&HSTRING::from(path.as_os_str()), None).map_err(|e| format!("MFCreateSourceReaderFromURL: {e}"))?;
+        let r = source_reader(path, None)?;
         let mut info = MediaInfo::default();
         if let Ok(v) = r.GetPresentationAttribute(MEDIA_SOURCE, &MF_PD_DURATION) {
             // PROPVARIANT VT_UI8 in 100 ns units.
@@ -184,18 +246,28 @@ pub fn probe(path: &Path) -> Result<MediaInfo, String> {
 }
 
 fn reader(path: &Path, stream: u32, video: bool) -> Result<IMFSourceReader, String> {
+    use windows::core::Interface;
+    let api = api()?;
     unsafe {
-        let mut attrs: Option<IMFAttributes> = None;
-        MFCreateAttributes(&mut attrs, 2).map_err(|e| format!("MFCreateAttributes: {e}"))?;
-        let attrs = attrs.ok_or("no attributes")?;
+        let mut a = std::ptr::null_mut();
+        (api.create_attributes)(&mut a, 2).ok().map_err(|e| format!("MFCreateAttributes: {e}"))?;
+        if a.is_null() {
+            return Err("no attributes".into());
+        }
+        let attrs = IMFAttributes::from_raw(a);
         if video {
             // Lets the reader insert a converter when the decoder cannot emit NV12 directly.
             attrs.SetUINT32(&MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING, 1).map_err(|e| e.to_string())?;
         }
-        let r = MFCreateSourceReaderFromURL(&HSTRING::from(path.as_os_str()), &attrs).map_err(|e| format!("MFCreateSourceReaderFromURL: {e}"))?;
+        let r = source_reader(path, Some(&attrs))?;
         r.SetStreamSelection(ALL_STREAMS, false).map_err(|e| e.to_string())?;
         r.SetStreamSelection(stream, true).map_err(|e| format!("select stream: {e}"))?;
-        let mt = MFCreateMediaType().map_err(|e| e.to_string())?;
+        let mut m = std::ptr::null_mut();
+        (api.create_media_type)(&mut m).ok().map_err(|e| format!("MFCreateMediaType: {e}"))?;
+        if m.is_null() {
+            return Err("MFCreateMediaType: no media type".into());
+        }
+        let mt = IMFMediaType::from_raw(m);
         if video {
             mt.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video).map_err(|e| e.to_string())?;
             mt.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_NV12).map_err(|e| e.to_string())?;

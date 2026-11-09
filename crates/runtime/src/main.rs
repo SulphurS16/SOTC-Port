@@ -1187,6 +1187,67 @@ pub fn fatal_exit(code: u32, reason: &str) -> ! {
     }
 }
 
+/// The game's folder chosen by the player (a first start finding none):
+/// the folder holding eboot.bin, or one with the prepared copy's
+/// `CUSA08809` inside; remembered in settings.txt `game_dir`. None:
+/// cancelled.
+fn choose_game_folder() -> Option<PathBuf> {
+    for _ in 0..3 {
+        let dir = pcmenu::saves::pick_folder(0, "Choose your Shadow of the Colossus game folder (the one holding eboot.bin)", None)?;
+        let found = [dir.clone(), dir.join("CUSA08809")].into_iter().find(|d| d.join("eboot.bin").is_file());
+        match found {
+            Some(d) => {
+                info!("game folder chosen: {}", d.display());
+                config::persist("game_dir", &d.display().to_string());
+                return Some(d);
+            }
+            None => config::user_error("Shadow of the Colossus (sotc)", &format!("{} holds no eboot.bin: choose the folder of the prepared game (sotc-prep extract's --out).", dir.display())),
+        }
+    }
+    None
+}
+
+/// The previous start did not close properly: its marker is left
+/// (`Paths::running_marker`, removed at a clean exit) and the program it
+/// names no longer runs (a second start while the game runs is no crash).
+/// Its log folder.
+fn unclean_previous(paths: &config::Paths) -> Option<String> {
+    let text = std::fs::read_to_string(paths.running_marker()).ok()?;
+    let pid: u32 = text.lines().find_map(|l| l.strip_prefix("pid "))?.trim().parse().ok()?;
+    if pid == std::process::id() || process_alive(pid) {
+        return None;
+    }
+    Some(text.lines().find_map(|l| l.strip_prefix("run ")).unwrap_or("").trim().to_string())
+}
+
+fn process_alive(pid: u32) -> bool {
+    use windows_sys::Win32::Foundation::{CloseHandle, STILL_ACTIVE};
+    use windows_sys::Win32::System::Threading::{GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+    unsafe {
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if h.is_null() {
+            return false;
+        }
+        let mut code = 0u32;
+        let alive = GetExitCodeProcess(h, &mut code) != 0 && code == STILL_ACTIVE as u32;
+        CloseHandle(h);
+        alive
+    }
+}
+
+/// Asks whether to start in safe mode (the default settings for this start;
+/// settings.txt stays as it is). True: safe mode.
+fn offer_safe_mode(log: &str) -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{IDYES, MB_DEFBUTTON2, MB_ICONWARNING, MB_SETFOREGROUND, MB_YESNO, MessageBoxW};
+    let wide = |s: &str| s.encode_utf16().chain(std::iter::once(0)).collect::<Vec<u16>>();
+    let where_ = if log.is_empty() { String::new() } else { format!("\n\nIts log: {log}\\sotc.log") };
+    let text = format!(
+        "Shadow of the Colossus did not close properly the last time it ran.{where_}\n\nStart in safe mode this time? Safe mode uses the default settings for this one start; your own settings stay as they are for the next.\n\nYes: safe mode. No: your settings."
+    );
+    let (t, c) = (wide(&text), wide("Shadow of the Colossus (sotc)"));
+    unsafe { MessageBoxW(std::ptr::null_mut(), t.as_ptr(), c.as_ptr(), MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2 | MB_SETFOREGROUND) == IDYES }
+}
+
 /// Player-facing startup failure: logged, shown (with dialogs on), exit.
 fn startup_failure(title: &str, text: &str, code: u32) -> ! {
     config::user_error(title, text);
@@ -1291,7 +1352,15 @@ fn main() {
         unsafe { windows_sys::Win32::System::Console::AttachConsole(windows_sys::Win32::System::Console::ATTACH_PARENT_PROCESS) };
     }
     dpi_aware();
-    let cfg = parse_args();
+    let mut cfg = parse_args();
+    // (The start after one that did not close properly -- a crash, or the
+    // game ended from outside -- offers safe mode: with no launcher, the
+    // player's way past settings that keep it from starting.)
+    if cfg.dialogs && !cfg.safe_mode {
+        if let Some(log) = unclean_previous(&cfg.paths) {
+            cfg.safe_mode = offer_safe_mode(&log);
+        }
+    }
     let setting_errors = config::init(cfg.paths.clone(), cfg.safe_mode, cfg.dialogs);
     if !single_instance() {
         config::user_error("Shadow of the Colossus (sotc)", "The game is already running.");
@@ -1310,9 +1379,10 @@ fn main() {
     if let Some(s) = config::first_start() {
         info!("first start: settings chosen for this PC: {s}");
     }
-    // (Left behind if this run does not exit cleanly: the launcher offers safe mode.)
+    // (Left behind if this run does not exit cleanly: the next start offers
+    // safe mode, `unclean_previous`.)
     let _ = std::fs::write(paths.running_marker(), format!("pid {}\nrun {}\n", std::process::id(), run_dir.display()));
-    let app_dirs = app_dirs(&cfg, config::settings());
+    let mut app_dirs = app_dirs(&cfg, config::settings());
     if cfg.debug || cfg.trace {
         log::LEVEL.store(log::Level::Debug as u8, std::sync::atomic::Ordering::Relaxed);
     }
@@ -1390,11 +1460,21 @@ fn main() {
     // window that could not be shown) render offscreen; screenshots still work.
     // The game files first: nothing else is worth starting without them.
     info!("game folders (highest priority first): {:?}", app_dirs);
+    // (A first start without the game where the settings say: the player
+    // chooses its folder, remembered in settings.txt `game_dir`.)
+    if !app_dirs.iter().any(|d| d.join("eboot.bin").exists()) {
+        if let Some(dir) = cfg.dialogs.then(choose_game_folder).flatten() {
+            app_dirs = vec![dir];
+        }
+    }
     let Some(eboot_path) = app_dirs.iter().map(|d| d.join("eboot.bin")).find(|p| p.exists()) else {
         let dirs: Vec<String> = app_dirs.iter().map(|d| format!("  {}", d.display())).collect();
         startup_failure(
             "Game files not found",
-            &format!("No game files (eboot.bin) were found in:\n{}\n\nChoose the game folders in the launcher (sotc-launcher.exe).", dirs.join("\n")),
+            &format!(
+                "No game files (eboot.bin) were found in:\n{}\n\nPrepare the game from your own PS4 package with sotc-prep (README.txt says how), then start again and choose its folder (or set game_dir in settings.txt).",
+                dirs.join("\n")
+            ),
             1,
         );
     };
@@ -1476,7 +1556,7 @@ fn main() {
     // Modules.
     let t0 = Instant::now();
     let eboot = loader::load(&eboot_path, true).unwrap_or_else(|e| {
-        startup_failure("Game files unusable", &format!("Loading {} failed: {e}\n\nCheck the game folders in the launcher.", eboot_path.display()), 1);
+        startup_failure("Game files unusable", &format!("Loading {} failed: {e}\n\nCheck the game folder (settings.txt game_dir; empty it to choose again).", eboot_path.display()), 1);
     });
     let mut libs: Vec<Arc<loader::LoadedModule>> = Vec::new();
     for name in ["libc.prx", "libSceFios2.prx"] {
@@ -1484,7 +1564,7 @@ fn main() {
         match p {
             Some(p) => match loader::load(&p, false) {
                 Ok(m) => libs.push(m),
-                Err(e) => startup_failure("Game files unusable", &format!("Loading {} failed: {e}\n\nCheck the game folders in the launcher.", p.display()), 1),
+                Err(e) => startup_failure("Game files unusable", &format!("Loading {} failed: {e}\n\nCheck the game folder (settings.txt game_dir; empty it to choose again).", p.display()), 1),
             },
             None => warn!("{name} not found in sce_module"),
         }
@@ -1652,5 +1732,29 @@ mod prune_tests {
         assert!(kept.join("shaders").exists(), "KEEP protects a run whole");
         assert!(!gone.exists() && new.exists());
         let _ = std::fs::remove_dir_all(&runs);
+    }
+}
+
+#[cfg(test)]
+mod marker_tests {
+    use super::*;
+
+    #[test]
+    fn a_start_after_an_unclean_exit_is_noticed() {
+        let dir = std::env::temp_dir().join(format!("sotc-marker-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let paths = config::Paths { layout: config::Layout::Portable, exe_dir: dir.clone(), user: dir.clone(), cache: dir.clone(), game_root: dir.clone() };
+        // No marker: the last run closed properly.
+        assert_eq!(unclean_previous(&paths), None);
+        // This process's own (a start of it still running): none.
+        std::fs::write(paths.running_marker(), format!("pid {}\nrun X\n", std::process::id())).unwrap();
+        assert_eq!(unclean_previous(&paths), None);
+        // A program that has ended: its log folder.
+        let mut child = std::process::Command::new("cmd").args(["/c", "exit"]).spawn().unwrap();
+        let pid = child.id();
+        child.wait().unwrap();
+        std::fs::write(paths.running_marker(), format!("pid {pid}\nrun C:/logs/run1\n")).unwrap();
+        assert_eq!(unclean_previous(&paths).as_deref(), Some("C:/logs/run1"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -478,6 +478,10 @@ pub struct Settings {
     pub audio_channels: AudioChannels,
     /// Sharpening of the finished frame, 0-100 (0: off).
     pub sharpening: u32,
+    /// HDR10 output where the display is in HDR mode (Windows' HDR on).
+    pub hdr: bool,
+    /// HDR10 output: the game's white in nits.
+    pub hdr_white: u32,
     /// Threads that record the graphics queue's long runs of draws beside
     /// its own (0 off, up to 4; None: auto, by the logical processor count).
     pub recording_threads: Option<u32>,
@@ -503,6 +507,8 @@ pub struct Settings {
     pub shadows: Quality,
     /// Hidden trophies' names and details shown before they are unlocked.
     pub hidden_trophies: bool,
+    /// The logos at the start skipped (the title's `+skipSplash=1`).
+    pub skip_logos: bool,
     /// Timestamped copies of the saves the game writes.
     pub save_backups: bool,
     /// Where `saves` and `save-backups` live; None: the user folder.
@@ -534,6 +540,8 @@ impl Default for Settings {
             button_prompts: ButtonPrompts::Auto,
             audio_channels: AudioChannels::Auto,
             sharpening: 0,
+            hdr: true,
+            hdr_white: 200,
             // (auto, as a first start chooses: `auto::choose`.)
             recording_threads: None,
             gpu: "auto".into(),
@@ -550,6 +558,7 @@ impl Default for Settings {
             detail: Quality::Ps4,
             shadows: Quality::Ps4,
             hidden_trophies: false,
+            skip_logos: false,
             save_backups: true,
             save_dir: None,
             language: Language::English,
@@ -619,6 +628,12 @@ audio_channels = auto
 # Sharpening of the finished picture (contrast-adaptive, as AMD's CAS), 0-100;
 # 0 = off.
 sharpening = 0
+# HDR displays: auto (a real HDR10 picture while Windows' HDR is on for the
+# display; else as SDR) or off (SDR, which Windows shows dimmer with HDR on).
+hdr = auto
+# HDR10: how bright the game's white is, in nits (80-1000; 200 suits most
+# HDR monitors' SDR brightness).
+hdr_white = 200
 # Extra threads recording the game's long runs of draws beside the main one
 # (0-4 or auto; 0 = off). Same picture either way; they need free processor
 # cores. auto = 2 with 12 or more logical processors, else 0: on a
@@ -660,6 +675,8 @@ shadows = ps4
 # Achievements: the names and details of hidden trophies before they are
 # unlocked -- hide (as on the PS4) or show.
 hidden_trophies = hide
+# The logos at the start (SIE, JAPAN Studio, Bluepoint): show or skip.
+intro_logos = show
 # Copies of the saves the game writes, with their date and time, in
 # save-backups beside the saves (the newest 20 kept): on or off.
 save_backups = on
@@ -773,6 +790,15 @@ impl Settings {
                     Some(n) => s.sharpening = n,
                     None => errs.push(bad("0-100")),
                 },
+                "hdr" => match lv.as_str() {
+                    "auto" | "on" => s.hdr = true,
+                    "off" => s.hdr = false,
+                    _ => errs.push(bad("auto or off")),
+                },
+                "hdr_white" => match num(lv.trim_end_matches("nits").trim()).filter(|n| (80..=1000).contains(n)) {
+                    Some(n) => s.hdr_white = n,
+                    None => errs.push(bad("80-1000 (nits)")),
+                },
                 "audio_channels" => match lv.as_str() {
                     "auto" => s.audio_channels = AudioChannels::Auto,
                     "stereo" | "2.0" => s.audio_channels = AudioChannels::Stereo,
@@ -833,6 +859,11 @@ impl Settings {
                     "on" => s.save_backups = true,
                     "off" => s.save_backups = false,
                     _ => errs.push(bad("on or off")),
+                },
+                "intro_logos" => match lv.as_str() {
+                    "show" | "on" => s.skip_logos = false,
+                    "skip" | "off" => s.skip_logos = true,
+                    _ => errs.push(bad("show or skip")),
                 },
                 "hidden_trophies" => match lv.as_str() {
                     "hide" | "hidden" | "off" => s.hidden_trophies = false,
@@ -916,6 +947,8 @@ impl Settings {
         f.set("button_prompts", self.button_prompts.key());
         f.set("audio_channels", self.audio_channels.key());
         f.set("sharpening", &self.sharpening.to_string());
+        f.set("hdr", if self.hdr { "auto" } else { "off" });
+        f.set("hdr_white", &self.hdr_white.to_string());
         f.set("recording_threads", &self.recording_threads.map_or("auto".to_string(), |n| n.to_string()));
         f.set("gpu", &self.gpu);
         f.set("volume", &self.volume.to_string());
@@ -932,6 +965,7 @@ impl Settings {
         f.set("detail", self.detail.key());
         f.set("shadows", self.shadows.key());
         f.set("hidden_trophies", if self.hidden_trophies { "show" } else { "hide" });
+        f.set("intro_logos", if self.skip_logos { "skip" } else { "show" });
         f.set("save_backups", on_off(self.save_backups));
         f.set("save_dir", &self.save_dir.as_ref().map(|p| p.display().to_string()).unwrap_or_default());
         f.set("language", self.language.key());
@@ -1068,11 +1102,14 @@ mod tests {
             shadows: Quality::Low,
             game_dir: Some(PathBuf::from(r"E:\Games\CUSA08809")),
             hidden_trophies: true,
+            skip_logos: true,
             save_backups: false,
             low_latency: LowLatency::Boost,
             button_prompts: ButtonPrompts::Keyboard,
             audio_channels: AudioChannels::Surround,
             sharpening: 40,
+            hdr: false,
+            hdr_white: 320,
             save_dir: Some(PathBuf::from(r"D:\Saves\SOTC")),
             ..Settings::default()
         };

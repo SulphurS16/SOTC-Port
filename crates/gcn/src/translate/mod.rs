@@ -426,9 +426,9 @@ pub struct Output {
     /// Translated in wave mode (`Spec::wave_mode`, `Spec::wave_loops`).
     pub wave: bool,
     /// Compute: LDS shared between lanes inside per-lane control flow kept
-    /// no barrier - correct while each 64 invocations run as one wave, as
-    /// on the console (the runtime asks for 64-wide subgroups where the
-    /// device offers them).
+    /// no barrier, or subgroup ballots of a workgroup wider than 32 lanes -
+    /// correct while each 64 invocations run as one wave, as on the console
+    /// (the runtime asks for 64-wide subgroups where the device offers them).
     pub wave64: bool,
 }
 
@@ -1827,7 +1827,10 @@ fn translate_as(code: &[Inst], plan: &Plan, spec: &Spec, force_wave: bool) -> R<
             tr.ballot_regs.insert(r);
             let v = tr.b.variable(tr.t.fn_u32, None, StorageClass::Function, None);
             tr.ballot_vars.insert(r, v);
-            if tr.ballot_wg {
+            // (The high word: lanes 32-63, a workgroup ballot's or -- one
+            // 64-wide host subgroup, AMD's -- the subgroup ballot's second
+            // word.)
+            if tr.ballot_wg || n_local > 32 {
                 let h = tr.b.variable(tr.t.fn_u32, None, StorageClass::Function, None);
                 tr.ballot_hi_vars.insert(r, h);
             }
@@ -2101,7 +2104,9 @@ fn translate_as(code: &[Inst], plan: &Plan, spec: &Spec, force_wave: bool) -> R<
         warnings: tr.warnings,
         control_flow,
         wave: tr.wave,
-        wave64: tr.lds_hazards_nested > 0 && !tr.wave,
+        // (Also subgroup ballots of more than 32 lanes: they hold the whole
+        // workgroup only in one 64-wide subgroup.)
+        wave64: (tr.lds_hazards_nested > 0 || (!tr.ballot_vars.is_empty() && !tr.ballot_wg && n_local > 32)) && !tr.wave,
     };
     Ok((out, WaveWant { wanted: wave_wanted, cross_lane_reads: tr.cross_lane_reads }))
 }
@@ -2647,6 +2652,42 @@ mod tests {
         assert_eq!(translate(&branchy, &plan, &spec(true)).unwrap().control_flow, ControlFlow::Structured);
         assert_eq!(translate(&branchy, &plan, &spec(false)).unwrap().control_flow, ControlFlow::Dispatcher);
         assert_eq!(declared(&branchy, &spec(true)), (true, true));
+    }
+
+    #[test]
+    fn wide_subgroup_ballots_keep_the_high_lanes() {
+        // v_cmp_ne_u32 s[0:1], 0, v0; v_mov_b32 v1, s1; s_endpgm -- the
+        // compare's high word read as data. In one 64-wide host subgroup
+        // (AMD's) it is the ballot's second word: kept as 0, the title's
+        // triangle compaction counted only lanes 0-31.
+        let code = crate::decode_program(&[0xD18A_0000, 0x0002_0080, 0x7E02_0201, 0xBF81_0000]).unwrap();
+        let plan = crate::analysis::analyze(&code, 0, 0);
+        let spec = |lanes: u32, sg: u32| Spec { stage: Stage::Compute, cs_local_size: [lanes, 1, 1], wave_ballot: true, subgroup_size: sg, max_reconverge: true, ..vertex_spec(0) };
+        // (A 64-lane subgroup ballot asks for 64-wide subgroups.)
+        assert!(translate(&code, &plan, &spec(64, 64)).unwrap().wave64);
+        assert!(!translate(&code, &plan, &spec(32, 64)).unwrap().wave64);
+        let extracts = |lanes: u32, sg: u32| -> Vec<u32> {
+            let out = translate(&code, &plan, &spec(lanes, sg)).unwrap();
+            let m = rspirv::dr::load_words(&out.spirv).unwrap();
+            let insts: Vec<&rspirv::dr::Instruction> = m.functions.iter().flat_map(|f| f.blocks.iter()).flat_map(|b| b.instructions.iter()).collect();
+            let ballots: Vec<Word> = insts.iter().filter(|i| i.class.opcode == spirv::Op::GroupNonUniformBallot).filter_map(|i| i.result_id).collect();
+            let mut words: Vec<u32> = insts
+                .iter()
+                .filter(|i| i.class.opcode == spirv::Op::CompositeExtract && matches!(i.operands.first(), Some(Operand::IdRef(w)) if ballots.contains(w)))
+                .filter_map(|i| match i.operands.get(1) {
+                    Some(Operand::LiteralBit32(k)) => Some(*k),
+                    _ => None,
+                })
+                .collect();
+            words.sort_unstable();
+            words
+        };
+        assert_eq!(extracts(64, 64), vec![0, 1]);
+        // 32 lanes: no lane above 31, the low word only.
+        assert_eq!(extracts(32, 32), vec![0]);
+        assert_eq!(extracts(32, 64), vec![0]);
+        // 64 lanes over 32-wide subgroups (NVIDIA's): workgroup ballots.
+        assert_eq!(extracts(64, 32), Vec::<u32>::new());
     }
 
     #[test]

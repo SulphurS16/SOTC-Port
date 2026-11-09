@@ -396,6 +396,22 @@ fn build() -> Menu {
         Effect::Now,
     ));
     pc.push(b.choice(
+        "hdr",
+        "HDR",
+        Some("HDR displays: Auto sends a real HDR picture while Windows' HDR is on for the display (else the picture is as on any screen). Off: Windows shows the picture dimmer with HDR on."),
+        &vals(&[("auto", "Auto"), ("off", "Off")]),
+        Effect::Now,
+    ));
+    let whites: Vec<(String, String)> = (100..=400).step_by(20).map(|n| (n.to_string(), format!("{n} nits"))).collect();
+    let whites = with_current(whites, cur(&b, "hdr_white").as_deref());
+    pc.push(b.choice(
+        "hdr_white",
+        "HDR White Level",
+        Some("With HDR: how bright the game's white is. About your HDR monitor's brightness for everyday windows (200 for most)."),
+        &whites,
+        Effect::Now,
+    ));
+    pc.push(b.choice(
         "texture_filtering",
         "Texture Filtering",
         Some("Anisotropic filtering: textures stay sharp at an angle. Game: as on the PS4."),
@@ -429,6 +445,13 @@ fn build() -> Menu {
         Effect::Now,
     ));
     pc.push(b.choice("filter", "Scaling Filter", Some("Smooth (bilinear) or sharp (nearest pixel) scaling."), &vals(&[("smooth", "Smooth"), ("sharp", "Sharp")]), Effect::Now));
+    pc.push(b.choice(
+        "intro_logos",
+        "Intro Logos",
+        Some("The logos at the start (SIE, JAPAN Studio, Bluepoint): shown, or skipped straight to the title."),
+        &vals(&[("show", "Show"), ("skip", "Skip")]),
+        Effect::Restart,
+    ));
     pc.push(b.choice(
         "new_shaders",
         "New Effects",
@@ -834,6 +857,8 @@ fn live(m: &Menu, id: &str, setting: &str) {
         }),
         "field_of_view" => crate::fov::set(setting.parse().unwrap_or(100)),
         "sharpening" => crate::gpu::vk::post::set_sharpening(setting.parse().unwrap_or(0)),
+        "hdr" => crate::gpu::vk::set_hdr(Some(setting != "off"), None),
+        "hdr_white" => crate::gpu::vk::set_hdr(None, setting.parse().ok()),
         "anti_aliasing" => {
             if let Some(&a) = sotc_config::settings::AntiAliasing::ALL.iter().find(|a| a.key() == setting) {
                 crate::gpu::upscale::set_method(crate::gpu::upscale::Method::from_setting(a));
@@ -874,6 +899,9 @@ pub fn title_args() -> Vec<String> {
         a.extend(["+r_dofNearAmount=0", "+r_dofFarAmount=0", "+r_dofOverrideEnable=1"].map(String::from));
     }
     a.extend(crate::quality::title_args(s.detail, s.shadows));
+    if s.skip_logos {
+        a.push("+skipSplash=1".into());
+    }
     a
 }
 

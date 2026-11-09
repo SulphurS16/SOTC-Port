@@ -754,6 +754,12 @@ fn write_mask(tr: &mut T, sdst: u16, c: Word) -> R<()> {
             let sg = tr.u(rspirv::spirv::Scope::Subgroup as u32);
             let v4 = tr.b.type_vector(tr.t.u32, 4);
             let bal = e(tr.b.group_non_uniform_ballot(v4, None, sg, c))?;
+            // (Lanes 32-63 of a 64-wide subgroup -- AMD's -- in its second
+            // word: their bits are the mask's high half.)
+            if let Some(&hv) = tr.ballot_hi_vars.get(&(sdst as u32)) {
+                let hi = e(tr.b.composite_extract(tr.t.u32, None, bal, [1]))?;
+                tr.b.store(hv, hi, None, []).map_err(|x| format!("{x:?}"))?;
+            }
             e(tr.b.composite_extract(tr.t.u32, None, bal, [0]))?
         };
         tr.b.store(var, lo, None, []).map_err(|x| format!("{x:?}"))?;
@@ -763,9 +769,9 @@ fn write_mask(tr: &mut T, sdst: u16, c: Word) -> R<()> {
 }
 
 /// Ballot mode: the wave mask a read of SGPR `s` as data sees (low half: the
-/// stored ballot; high half: the stored high word of a workgroup ballot, 0
-/// for a subgroup ballot -- the workgroup has at most 32 lanes), when a
-/// compare's ballot is current for it.
+/// stored ballot; high half: the stored high word of a workgroup ballot or
+/// of a 64-wide subgroup's, 0 when the workgroup has at most 32 lanes), when
+/// a compare's ballot is current for it.
 fn ballot_read(tr: &mut T, s: u16) -> R<Option<Word>> {
     let s = s as u32;
     if tr.ballot_valid.contains(&s) {

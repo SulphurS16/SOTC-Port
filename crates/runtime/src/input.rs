@@ -363,13 +363,7 @@ fn loaded() -> &'static Bindings {
             }
             _ => Bindings::default(),
         };
-        // (SOTC_MENU_MOUSE=0, for driven sessions: no menu pointer -- a mouse
-        // resting over the window in a Remote Desktop session jittered a few
-        // pixels and re-selected "New Game" 54 times while the driver pressed
-        // Up towards Continue, run 20261108-181816. tools/drive.ps1 sets it.)
-        let mut s = s;
-        if std::env::var("SOTC_MENU_MOUSE").is_ok_and(|v| v.trim() == "0") {
-            s.menu_mouse = false;
+        if menu_mouse_off() {
             crate::info!("input: the menu pointer off (SOTC_MENU_MOUSE=0)");
         }
         let conflicts = s.conflicts();
@@ -382,11 +376,28 @@ fn loaded() -> &'static Bindings {
     })
 }
 
+/// SOTC_MENU_MOUSE=0, for driven sessions: no menu pointer -- a mouse
+/// resting over the window in a Remote Desktop session jittered a few pixels
+/// and re-selected "New Game" 54 times while the driver pressed Up towards
+/// Continue, run 20261108-181816. tools/drive.ps1 sets it. Applied where the
+/// setting is used, not to the bindings: the PC menu shows input.txt's value
+/// and saves it unchanged (a sweep's step and back had written the session's
+/// "off" into input.txt, run 20261109-134720).
+fn menu_mouse_off() -> bool {
+    static OFF: OnceLock<bool> = OnceLock::new();
+    *OFF.get_or_init(|| std::env::var("SOTC_MENU_MOUSE").is_ok_and(|v| v.trim() == "0"))
+}
+
+/// The menu mouse in effect (`menu_mouse_off`).
+fn menu_mouse(s: &Bindings) -> bool {
+    s.menu_mouse && !menu_mouse_off()
+}
+
 /// Whether a click captures the mouse (mouse look, menu mouse or a mouse
 /// button bound).
 pub fn mouse_capture_enabled() -> bool {
     let s = settings();
-    s.mouse_look || s.menu_mouse || s.map.iter().any(|(_, ins)| ins.iter().any(|i| !matches!(i, Input::Key(_))))
+    s.mouse_look || menu_mouse(&s) || s.map.iter().any(|(_, ins)| ins.iter().any(|i| !matches!(i, Input::Key(_))))
 }
 
 /// Wheel notches turn into presses of this length.
@@ -453,7 +464,7 @@ fn mouse_sample(s: &Bindings, m: &mut MouseState, in_menu: bool) -> ((f32, f32),
             note_dropped_motion(dx.unsigned_abs() + dy.unsigned_abs());
         }
         if wheel != 0 {
-            m.wheel_menu = in_menu && s.menu_mouse;
+            m.wheel_menu = in_menu && menu_mouse(s);
             if m.wheel_menu {
                 crate::info!("input: wheel {wheel} in a menu");
             }
@@ -524,7 +535,7 @@ fn keyboard_mouse(st: &mut PadState) {
     }
     // The pointer in menus (`pcmenu::pointer`): the cursor shown and free
     // while a menu is open, the row under it selected, a click confirming.
-    let pointer = s.menu_mouse && in_menu && crate::pcmenu::enabled();
+    let pointer = menu_mouse(&s) && in_menu && crate::pcmenu::enabled();
     window::set_pointer_mode(pointer);
     if pointer {
         let (point, left, right) = window::pointer_state();
@@ -543,7 +554,7 @@ fn keyboard_mouse(st: &mut PadState) {
     // Mouse buttons pressed in a menu stay menu input until released (and
     // buttons held from play stay play input).
     m.menu_buttons &= buttons;
-    if s.menu_mouse && in_menu {
+    if menu_mouse(&s) && in_menu {
         m.menu_buttons |= buttons & !m.prev_buttons;
     }
     m.prev_buttons = buttons;

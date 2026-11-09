@@ -383,10 +383,39 @@ pub fn set_step_60(_on: bool) -> bool {
 /// Per displayed flip (another port's camera log): nothing for this title.
 pub fn camlog_tick(_flip: u64) {}
 
+/// The executable the port's patches were made for: EU 1.01 (CUSA08809,
+/// master 01.01) -- its eboot.bin's size and FNV-1a 64 over its
+/// little-endian 64-bit words (zero-padded).
+const KNOWN_EBOOT: (u64, u64) = (65_314_052, 0x38c4_4ec7_6dd4_d56f);
+
+/// Another version of the game (another region or update): the patches
+/// check their bytes and leave out what does not match, so the PC options
+/// they carry would just not work -- another port's issue #15. Logged and
+/// told in a notice (a thread of its own: the file is 62 MiB).
+fn check_version() {
+    let _ = std::thread::Builder::new().name("version-check".into()).spawn(|| {
+        let Some(path) = crate::hle::kernel::fs::host_path_existing("/app0/eboot.bin") else { return };
+        let Ok(d) = std::fs::read(&path) else { return };
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        for c in d.chunks(8) {
+            let mut w = [0u8; 8];
+            w[..c.len()].copy_from_slice(c);
+            h = (h ^ u64::from_le_bytes(w)).wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        if (d.len() as u64, h) == KNOWN_EBOOT {
+            crate::info!("game version: the port's (EU 1.01, eboot.bin {} bytes)", d.len());
+            return;
+        }
+        crate::warn!("game version: eboot.bin is not the EU 1.01 the port was made for ({} bytes, hash {h:#x}; expected {} bytes, {:#x}): PC options that change the game's code may be missing (the log names each one left out)", d.len(), KNOWN_EBOOT.0, KNOWN_EBOOT.1);
+        crate::achievements::notice("Not the game version the port was made for", "Some PC options may not work");
+    });
+}
+
 pub fn apply(p: &mut Patcher, name: &str) {
     if name != "Shadow_Shipping" {
         return;
     }
+    check_version();
     EBOOT.store(p.base, Ordering::Relaxed);
     patch_frame_mode(p);
     patch_render_size(p);

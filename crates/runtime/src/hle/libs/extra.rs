@@ -209,7 +209,7 @@ sysv! {
                 &format!("Windows could not give the game the memory it needs ({} MiB were refused: the memory and page file in use reached Windows' limit). Close other programs, or let Windows manage the page file size, then start the game again.{log}", refused >> 20),
             );
         } else {
-            crate::config::user_error("The game stopped", &format!("The game met an error it could not continue from and asked to restart itself. Start it again from the launcher.{log}"));
+            crate::config::user_error("The game stopped", &format!("The game met an error it could not continue from and asked to restart itself. Start it again.{log}"));
         }
         crate::fatal_exit(3, "sceSystemServiceLoadExec");
     }

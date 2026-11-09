@@ -1079,6 +1079,18 @@ pub fn upscale_fixup_cs() -> Vec<u32> {
 /// 2 the overlay (sampled). Push constants: width, height (u32), sharpness
 /// (f32, 0 = off), overlay x, y (i32), width, height (u32), opacity (f32).
 pub fn present_post_cs() -> Vec<u32> {
+    present_post(false)
+}
+
+/// `present_post_cs` for an HDR10 swapchain: the result (the game's
+/// sRGB-encoded picture, sharpened, the pop-up over it) decoded to linear
+/// BT.709, taken to BT.2020, scaled to the paper white (push constant 8,
+/// nits) and PQ-encoded (SMPTE ST 2084) into an A2B10G10R10 image.
+pub fn present_post_hdr_cs() -> Vec<u32> {
+    present_post(true)
+}
+
+fn present_post(hdr: bool) -> Vec<u32> {
     let mut b = Builder::new();
     b.set_version(1, 3);
     b.capability(spirv::Capability::Shader);
@@ -1094,7 +1106,12 @@ pub fn present_post_cs() -> Vec<u32> {
     let v3f = b.type_vector(f32t, 3);
     let v4f = b.type_vector(f32t, 4);
     let img_t = b.type_image(f32t, spirv::Dim::Dim2D, 0, 0, 0, 1, spirv::ImageFormat::Unknown, None);
-    let st_t = b.type_image(f32t, spirv::Dim::Dim2D, 0, 0, 0, 2, spirv::ImageFormat::Rgba8, None);
+    // (HDR: the A2B10G10R10 image written without a format in the shader --
+    // shaderStorageImageWriteWithoutFormat, which the port requires.)
+    if hdr {
+        b.capability(spirv::Capability::StorageImageWriteWithoutFormat);
+    }
+    let st_t = b.type_image(f32t, spirv::Dim::Dim2D, 0, 0, 0, 2, if hdr { spirv::ImageFormat::Unknown } else { spirv::ImageFormat::Rgba8 }, None);
     let p_img = b.type_pointer(None, StorageClass::UniformConstant, img_t);
     let p_st = b.type_pointer(None, StorageClass::UniformConstant, st_t);
     let src = global(&mut b, p_img, StorageClass::UniformConstant);
@@ -1105,9 +1122,9 @@ pub fn present_post_cs() -> Vec<u32> {
         b.decorate(v, Decoration::Binding, [Operand::LiteralBit32(binding)]);
     }
     b.decorate(dst, Decoration::NonReadable, []);
-    let pcs = b.type_struct([u32t, u32t, f32t, i32t, i32t, u32t, u32t, f32t]);
+    let pcs = b.type_struct([u32t, u32t, f32t, i32t, i32t, u32t, u32t, f32t, f32t]);
     b.decorate(pcs, Decoration::Block, []);
-    for m in 0..8 {
+    for m in 0..9 {
         b.member_decorate(pcs, m, Decoration::Offset, [Operand::LiteralBit32(m * 4)]);
     }
     let p_pcs = b.type_pointer(None, StorageClass::PushConstant, pcs);
@@ -1139,6 +1156,7 @@ pub fn present_post_cs() -> Vec<u32> {
     let ow = member(&mut b, u32t, p_pc_u, 5);
     let oh = member(&mut b, u32t, p_pc_u, 6);
     let opacity = member(&mut b, f32t, p_pc_f, 7);
+    let white = member(&mut b, f32t, p_pc_f, 8);
     let g = b.load(v3u, None, gid, None, []).unwrap();
     let x = b.composite_extract(u32t, None, g, [0]).unwrap();
     let y = b.composite_extract(u32t, None, g, [1]).unwrap();
@@ -1258,6 +1276,63 @@ pub fn present_post_cs() -> Vec<u32> {
     let oa = b.select(f32t, None, in_ovl, oa, zero_f).unwrap();
     let oa3 = splat(&mut b, oa);
     let out = b.ext_inst(v3f, None, glsl, 46, [Operand::IdRef(out), Operand::IdRef(orgb), Operand::IdRef(oa3)]).unwrap();
+    let out = if hdr {
+        // sRGB -> linear: c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055)^2.4.
+        let k_lo = cf(&mut b, 0.04045);
+        let k_lo3 = splat(&mut b, k_lo);
+        let k1292 = cf(&mut b, 1.0 / 12.92);
+        let k1292_3 = splat(&mut b, k1292);
+        let k055 = cf(&mut b, 0.055);
+        let k055_3 = splat(&mut b, k055);
+        let k1055 = cf(&mut b, 1.0 / 1.055);
+        let k1055_3 = splat(&mut b, k1055);
+        let k24 = cf(&mut b, 2.4);
+        let k24_3 = splat(&mut b, k24);
+        let c = b.ext_inst(v3f, None, glsl, 43, [Operand::IdRef(out), Operand::IdRef(zero3), Operand::IdRef(one3)]).unwrap();
+        let lo = b.f_mul(v3f, None, c, k1292_3).unwrap();
+        let t = b.f_add(v3f, None, c, k055_3).unwrap();
+        let t = b.f_mul(v3f, None, t, k1055_3).unwrap();
+        let hi_ = b.ext_inst(v3f, None, glsl, 26, [Operand::IdRef(t), Operand::IdRef(k24_3)]).unwrap();
+        let small = b.f_ord_less_than_equal(bv3, None, c, k_lo3).unwrap();
+        let lin = b.select(v3f, None, small, lo, hi_).unwrap();
+        // BT.709 -> BT.2020 (ITU-R BT.2087), rows.
+        let row = |b: &mut Builder, k: [f32; 3]| -> u32 {
+            let kk: Vec<u32> = k.iter().map(|&v| b.constant_bit32(f32t, v.to_bits())).collect();
+            let kv = b.composite_construct(v3f, None, kk).unwrap();
+            b.dot(f32t, None, lin, kv).unwrap()
+        };
+        let r2 = row(&mut b, [0.6274, 0.3293, 0.0433]);
+        let g2 = row(&mut b, [0.0691, 0.9195, 0.0114]);
+        let b2 = row(&mut b, [0.0164, 0.0880, 0.8956]);
+        let rgb2020 = b.composite_construct(v3f, None, [r2, g2, b2]).unwrap();
+        // Y = nits / 10000, the paper white `white` nits for 1.0.
+        let k1e4 = cf(&mut b, 1.0 / 10000.0);
+        let scale = b.f_mul(f32t, None, white, k1e4).unwrap();
+        let scale3 = splat(&mut b, scale);
+        let y = b.f_mul(v3f, None, rgb2020, scale3).unwrap();
+        let y = b.ext_inst(v3f, None, glsl, 43, [Operand::IdRef(y), Operand::IdRef(zero3), Operand::IdRef(one3)]).unwrap();
+        // PQ: ((c1 + c2 * Y^m1) / (1 + c3 * Y^m1))^m2.
+        let m1 = cf(&mut b, 0.159_301_76);
+        let m1_3 = splat(&mut b, m1);
+        let m2 = cf(&mut b, 78.84375);
+        let m2_3 = splat(&mut b, m2);
+        let c1 = cf(&mut b, 0.8359375);
+        let c1_3 = splat(&mut b, c1);
+        let c2 = cf(&mut b, 18.851_562);
+        let c2_3 = splat(&mut b, c2);
+        let c3 = cf(&mut b, 18.6875);
+        let c3_3 = splat(&mut b, c3);
+        let ym = b.ext_inst(v3f, None, glsl, 26, [Operand::IdRef(y), Operand::IdRef(m1_3)]).unwrap();
+        let num = b.f_mul(v3f, None, c2_3, ym).unwrap();
+        let num = b.f_add(v3f, None, num, c1_3).unwrap();
+        let den = b.f_mul(v3f, None, c3_3, ym).unwrap();
+        let den = b.f_add(v3f, None, den, one3).unwrap();
+        let q = b.f_div(v3f, None, num, den).unwrap();
+        b.ext_inst(v3f, None, glsl, 26, [Operand::IdRef(q), Operand::IdRef(m2_3)]).unwrap()
+    } else {
+        let _ = white;
+        out
+    };
     let r = b.composite_extract(f32t, None, out, [0]).unwrap();
     let gg = b.composite_extract(f32t, None, out, [1]).unwrap();
     let bb = b.composite_extract(f32t, None, out, [2]).unwrap();
@@ -1343,12 +1418,13 @@ mod tests {
 
     #[test]
     fn present_post_kernel_assembles() {
-        let w = super::present_post_cs();
-        assert_eq!(w[0], 0x0723_0203);
-        check_module(&w, "present_post");
-        if let Ok(dir) = std::env::var("SOTC_DUMP_KERNELS") {
-            let bytes: Vec<u8> = w.iter().flat_map(|x| x.to_le_bytes()).collect();
-            std::fs::write(format!("{dir}/present_post.spv"), bytes).unwrap();
+        for (w, name) in [(super::present_post_cs(), "present_post"), (super::present_post_hdr_cs(), "present_post_hdr")] {
+            assert_eq!(w[0], 0x0723_0203);
+            check_module(&w, name);
+            if let Ok(dir) = std::env::var("SOTC_DUMP_KERNELS") {
+                let bytes: Vec<u8> = w.iter().flat_map(|x| x.to_le_bytes()).collect();
+                std::fs::write(format!("{dir}/{name}.spv"), bytes).unwrap();
+            }
         }
     }
 

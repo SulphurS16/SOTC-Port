@@ -93,6 +93,44 @@ pub struct Ctx {
 
 static CTX: OnceLock<Ctx> = OnceLock::new();
 
+/// settings.txt `hdr` and `hdr_white` as they are now (the PC menu changes
+/// them live: the swapchain is made again).
+static HDR_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+static HDR_WHITE_NITS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(200);
+static HDR_INIT: std::sync::Once = std::sync::Once::new();
+
+fn hdr_init() {
+    HDR_INIT.call_once(|| {
+        let s = crate::config::settings();
+        HDR_ON.store(s.hdr, std::sync::atomic::Ordering::Relaxed);
+        HDR_WHITE_NITS.store(s.hdr_white, std::sync::atomic::Ordering::Relaxed);
+    });
+}
+
+/// Whether HDR10 output is wanted where the display offers it.
+pub fn hdr_wanted() -> bool {
+    hdr_init();
+    HDR_ON.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// The HDR10 output's paper white: the game's white in nits.
+pub fn hdr_white() -> f32 {
+    hdr_init();
+    HDR_WHITE_NITS.load(std::sync::atomic::Ordering::Relaxed) as f32
+}
+
+/// The PC menu's HDR rows: the swapchain is made again with them.
+pub fn set_hdr(on: Option<bool>, white: Option<u32>) {
+    hdr_init();
+    if let Some(on) = on {
+        HDR_ON.store(on, std::sync::atomic::Ordering::Relaxed);
+    }
+    if let Some(w) = white {
+        HDR_WHITE_NITS.store(w, std::sync::atomic::Ordering::Relaxed);
+    }
+    window::RESIZED.store(true, std::sync::atomic::Ordering::SeqCst);
+}
+
 /// Descriptions of recent checkpoints (sequence number -> recorded command).
 static DIAG_NOTES: Mutex<std::collections::VecDeque<(u64, String)>> = Mutex::new(std::collections::VecDeque::new());
 static DIAG_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
@@ -368,6 +406,10 @@ pub fn init() -> Result<(), String> {
         }
         // (VK_EXT_full_screen_exclusive's instance side, where offered.)
         let inst_avail = entry.enumerate_instance_extension_properties(None).unwrap_or_default();
+        // (HDR10's color space among the surface's formats: VK_EXT_swapchain_colorspace.)
+        if inst_avail.iter().any(|a| CStr::from_ptr(a.extension_name.as_ptr()) == ash::ext::swapchain_colorspace::NAME) {
+            exts.push(ash::ext::swapchain_colorspace::NAME.as_ptr());
+        }
         let surface_caps2 = inst_avail.iter().any(|a| CStr::from_ptr(a.extension_name.as_ptr()) == ash::khr::get_surface_capabilities2::NAME);
         if surface_caps2 {
             exts.push(ash::khr::get_surface_capabilities2::NAME.as_ptr());
@@ -431,6 +473,17 @@ pub fn init() -> Result<(), String> {
         if !auto && named.is_none() {
             crate::warn!("Vulkan: no device matches gpu = '{want}'; choosing automatically");
         }
+        // (A named device that cannot run the game gives way to one that can
+        // -- a laptop's integrated GPU with an old driver, say -- with a
+        // warning, rather than no game.)
+        let named = match named {
+            Some(n) if !n.3.is_empty() && chosen.as_ref().is_some_and(|c| c.3.is_empty()) => {
+                let name = |p: &vk::PhysicalDeviceProperties| CStr::from_ptr(p.device_name.as_ptr()).to_string_lossy().into_owned();
+                crate::warn!("Vulkan: gpu = '{want}' is {}, which lacks {}: using {} instead", name(&n.2), n.3.join(", "), chosen.as_ref().map(|c| name(&c.2)).unwrap_or_default());
+                None
+            }
+            n => n,
+        };
         let (pdev, qf, props, missing) = named.or(chosen).ok_or("no Vulkan device with a graphics and compute queue")?;
         let device_name = CStr::from_ptr(props.device_name.as_ptr()).to_string_lossy().into_owned();
         if !missing.is_empty() {
@@ -960,7 +1013,18 @@ impl Ctx {
 
     pub fn memory_type(&self, bits: u32, want: vk::MemoryPropertyFlags) -> Option<u32> {
         (0..self.mem_props.memory_type_count)
-            .find(|&i| bits & (1 << i) != 0 && self.mem_props.memory_types[i as usize].property_flags.contains(want))
+            .find(|&i| bits & (1 << i) != 0 && self.usable_type(i) && self.mem_props.memory_types[i as usize].property_flags.contains(want))
+    }
+
+    /// Whether the port may allocate from memory type `i`: not AMD's
+    /// device-coherent ones (VK_AMD_device_coherent_memory: they need a
+    /// feature the port does not enable, and the GPU does not cache them)
+    /// nor protected ones (protected memory is not enabled either). Types
+    /// are matched by the flags they contain, and AMD's drivers list such
+    /// types with DEVICE_LOCAL and HOST_VISIBLE among their flags.
+    fn usable_type(&self, i: u32) -> bool {
+        let avoid = vk::MemoryPropertyFlags::DEVICE_COHERENT_AMD | vk::MemoryPropertyFlags::DEVICE_UNCACHED_AMD | vk::MemoryPropertyFlags::PROTECTED;
+        !self.mem_props.memory_types[i as usize].property_flags.intersects(avoid)
     }
 
     /// Allocates memory (recorded with the caller's source location for the
@@ -977,7 +1041,7 @@ impl Ctx {
                 let rest = want & !vk::MemoryPropertyFlags::DEVICE_LOCAL;
                 let sys = (0..self.mem_props.memory_type_count).find(|&i| {
                     let t = self.mem_props.memory_types[i as usize];
-                    req.memory_type_bits & (1 << i) != 0 && t.property_flags.contains(rest) && !self.mem_props.memory_heaps[t.heap_index as usize].flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL)
+                    req.memory_type_bits & (1 << i) != 0 && self.usable_type(i) && t.property_flags.contains(rest) && !self.mem_props.memory_heaps[t.heap_index as usize].flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL)
                 });
                 let Some(sys) = sys else { return Err(format!("vkAllocateMemory({}): out of video memory", req.size)) };
                 static ONCE: std::sync::Once = std::sync::Once::new();
@@ -1015,7 +1079,7 @@ impl Ctx {
         let local = vk::MemoryPropertyFlags::DEVICE_LOCAL;
         let system = (0..self.mem_props.memory_type_count).find(|&i| {
             let t = self.mem_props.memory_types[i as usize];
-            req.memory_type_bits & (1 << i) != 0 && !self.mem_props.memory_heaps[t.heap_index as usize].flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL)
+            req.memory_type_bits & (1 << i) != 0 && self.usable_type(i) && !self.mem_props.memory_heaps[t.heap_index as usize].flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL)
         });
         let types = [self.memory_type(req.memory_type_bits, local), system];
         let mut last = String::from("no suitable memory type");

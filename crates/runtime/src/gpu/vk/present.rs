@@ -76,13 +76,33 @@ unsafe fn create_swapchain(p: &mut Presenter) -> Result<(), String> {
         // (8-bit sRGB targets are stored as UNORM, A2R10G10B10 sRGB has no
         // sRGB format), which a blit must pass through unchanged; an sRGB
         // swapchain would encode them a second time.
-        let fmt = formats
-            .iter()
-            .find(|f| f.format == vk::Format::B8G8R8A8_UNORM)
-            .or_else(|| formats.iter().find(|f| f.format == vk::Format::R8G8B8A8_UNORM))
-            .or_else(|| formats.first())
-            .copied()
-            .ok_or("no surface format")?;
+        // HDR10 (settings.txt `hdr`, Windows' HDR on for the display: only
+        // then does the surface offer ST 2084): the post pass converts.
+        let hdr10 = super::hdr_wanted()
+            .then(|| {
+                formats
+                    .iter()
+                    .find(|f| f.color_space == vk::ColorSpaceKHR::HDR10_ST2084_EXT && matches!(f.format, vk::Format::A2B10G10R10_UNORM_PACK32 | vk::Format::A2R10G10B10_UNORM_PACK32))
+                    .copied()
+            })
+            .flatten();
+        let test = std::env::var("SOTC_HDR_TEST").is_ok_and(|v| v == "1");
+        let fmt = match hdr10 {
+            Some(f) => f,
+            None => formats
+                .iter()
+                .find(|f| f.format == vk::Format::B8G8R8A8_UNORM && f.color_space == vk::ColorSpaceKHR::SRGB_NONLINEAR)
+                .or_else(|| formats.iter().find(|f| f.format == vk::Format::R8G8B8A8_UNORM && f.color_space == vk::ColorSpaceKHR::SRGB_NONLINEAR))
+                .or_else(|| formats.iter().find(|f| f.color_space == vk::ColorSpaceKHR::SRGB_NONLINEAR))
+                .or_else(|| formats.first())
+                .copied()
+                .ok_or("no surface format")?,
+        };
+        if super::hdr_wanted() && hdr10.is_none() {
+            static ONCE: std::sync::Once = std::sync::Once::new();
+            ONCE.call_once(|| crate::info!("present: HDR wanted, but the display offers no HDR10 format (Windows' HDR off for it?): SDR"));
+        }
+        super::post::set_hdr((hdr10.is_some() || test).then(super::hdr_white));
         let mut extent = caps.current_extent;
         if extent.width == u32::MAX {
             extent = vk::Extent2D { width: window::CLIENT_W.load(std::sync::atomic::Ordering::Relaxed), height: window::CLIENT_H.load(std::sync::atomic::Ordering::Relaxed) };
@@ -129,7 +149,7 @@ unsafe fn create_swapchain(p: &mut Presenter) -> Result<(), String> {
         for _ in 0..p.images.len() {
             p.done.push(c.device.create_semaphore(&vk::SemaphoreCreateInfo::default(), None).map_err(|e| e.to_string())?);
         }
-        crate::info!("swapchain {}x{} {:?} ({} images, {:?})", extent.width, extent.height, fmt.format, p.images.len(), sci.present_mode);
+        crate::info!("swapchain {}x{} {:?} {:?} ({} images, {:?}{})", extent.width, extent.height, fmt.format, fmt.color_space, p.images.len(), sci.present_mode, if c.fse && !exclusive { ", exclusive full screen disallowed" } else { "" });
     }
     Ok(())
 }

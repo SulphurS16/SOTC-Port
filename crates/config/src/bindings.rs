@@ -113,9 +113,10 @@ pub const CONTROLS: &[ControlInfo] = &[
 
 /// The commented file written on first use (also the defaults).
 pub const DEFAULTS: &str = "\
-# Shadow of the Colossus (sotc): keyboard and mouse settings. The launcher's
-# Controls page edits this file; changes apply the next time the game starts.
-# Delete the file to get the defaults back.
+# Shadow of the Colossus (sotc): keyboard and mouse settings. The game's
+# Settings > PC > Keyboard and Mouse page edits this file while it runs;
+# changes made here apply the next time the game starts. Delete the file to
+# get the defaults back.
 #
 # Bindings: <control> = <input>[, <input>...], or none. Controls are the
 # DualShock 4's: cross circle square triangle up down left right (d-pad) l1

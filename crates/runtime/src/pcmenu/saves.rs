@@ -83,7 +83,7 @@ fn message(hwnd: isize, text: &str, ask: bool) -> bool {
 }
 
 /// The Windows folder picker (None: cancelled).
-fn pick_folder(hwnd: isize, title: &str, start: Option<&Path>) -> Option<PathBuf> {
+pub(crate) fn pick_folder(hwnd: isize, title: &str, start: Option<&Path>) -> Option<PathBuf> {
     use windows::Win32::Foundation::HWND;
     use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, COINIT, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoCreateInstance, CoInitializeEx, CoTaskMemFree, IBindCtx};
     use windows::Win32::UI::Shell::{FOS_FORCEFILESYSTEM, FOS_PICKFOLDERS, FileOpenDialog, IFileOpenDialog, IShellItem, SHCreateItemFromParsingName, SIGDN_FILESYSPATH};
@@ -222,8 +222,10 @@ fn save_name(dir: &Path) -> Option<String> {
     [from_sfo, Some(folder)].into_iter().flatten().find(|n| n.starts_with(DIR_PREFIX) && n.len() <= 32 && n.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'))
 }
 
-/// The saves in `src` (it, its folders and theirs), and notes on what was not
-/// usable.
+/// The saves in `src` (it and the folders below it, three deep: a copy of the
+/// port's own `saves` folder holds them in `1\CUSA08809\`), and notes on what
+/// was not usable. (The port's `.backup` copies and staged imports are not
+/// saves to import.)
 fn find_saves(src: &Path) -> (Vec<(PathBuf, String)>, Vec<String>) {
     let mut found: Vec<(PathBuf, String)> = Vec::new();
     let mut notes = Vec::new();
@@ -243,7 +245,7 @@ fn find_saves(src: &Path) -> (Vec<(PathBuf, String)>, Vec<String>) {
             let name = e.file_name().to_string_lossy().into_owned();
             if name.starts_with("sdimg_") {
                 notes.push(format!("{} is an encrypted PS4 save: it needs decrypting on a PS4 first.", e.path().display()));
-            } else if depth < 2 && e.file_type().is_ok_and(|t| t.is_dir()) && name != "sce_sys" {
+            } else if depth < 3 && e.file_type().is_ok_and(|t| t.is_dir()) && name != "sce_sys" && name != ".backup" && name != "pending-import" {
                 dirs.push((e.path(), depth + 1));
             }
         }
