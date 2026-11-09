@@ -2551,6 +2551,19 @@ fn perf_log(prev: &mut Option<PerfSnap>) {
                 render::EST_RECHECKS[0].swap(0, Ordering::Relaxed),
                 render::EST_RECHECKS[1].swap(0, Ordering::Relaxed)
             );
+            // (Read guards by outcome: `render::GUARD_OUTCOMES`.)
+            let g: [u64; 6] = std::array::from_fn(|i| render::GUARD_OUTCOMES[i].swap(0, Ordering::Relaxed));
+            if g[0] != 0 {
+                crate::info!(
+                    "read guards/s: {} (without the lock {}; to the lock by a batch-wide pending write {}, by a region's bit {}; under the lock nothing pending {}, synchronized {})",
+                    g[0],
+                    g[1],
+                    g[2],
+                    g[3],
+                    g[4],
+                    g[5]
+                );
+            }
             // (The title's copies of CPU-written blocks: `instcopy.rs`.)
             if let Some(line) = crate::instcopy::report() {
                 crate::info!("{line}");

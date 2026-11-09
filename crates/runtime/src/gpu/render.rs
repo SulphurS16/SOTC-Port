@@ -2330,6 +2330,13 @@ impl PageSeqs {
 /// Read guards passed by the regions summary without the lock
 /// (`guard_reads_impl`).
 pub static GUARD_REGION_PASSES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// SOTC_PERF: read guards (`guard_reads_impl`) by outcome -- calls, passed
+/// without the lock, sent to the lock by a batch-wide pending write, by a
+/// region's summary bit; under the lock, found nothing pending, synced.
+/// (At colossus 15 ~14,500 a second went to the lock and found nothing; a
+/// page bitmap passing them without it made nothing faster: TRIED
+/// `guard_pages`.)
+pub static GUARD_OUTCOMES: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
 /// Mirror write-backs not held lazily because their window was replaced in
 /// their batch (`close_ctx`; reported with the lazy write-back counts).
 pub static LAZY_DEAD_SKIPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -9298,22 +9305,33 @@ impl Renderer {
             return false;
         }
         let done = *DONE.lock();
+        let perf = perf_on();
+        let outcome = |k: usize| {
+            if perf {
+                GUARD_OUTCOMES[k].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+        };
+        outcome(0);
         // (No pending write in any region the reads touch, none batch-wide:
         // nothing to guard, without the memory model's lock. `tune
         // guard_regions` 0: always the maps.)
-        if crate::tune::get(crate::tune::GUARD_REGIONS) != 0 && GPU_PENDING_ALL.load(std::sync::atomic::Ordering::Acquire) <= done && {
+        if crate::tune::get(crate::tune::GUARD_REGIONS) != 0 {
+            let all = GPU_PENDING_ALL.load(std::sync::atomic::Ordering::Acquire) > done;
             // (Byte ranges [lo, hi) when exact, addresses otherwise.)
-            let maybe = if exact {
-                parts.iter().flat_map(|r| r.chunks_exact(2)).any(|p| regions_maybe(p[0] >> 12, ((p[1].max(p[0] + 1) - 1) >> 12) + 1))
-            } else {
-                parts.iter().flat_map(|r| r.iter()).any(|&a| regions_maybe(a >> 12, (a >> 12) + 1))
-            };
-            !maybe
-        } {
-            if perf_on() {
-                GUARD_REGION_PASSES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let maybe = !all
+                && if exact {
+                    parts.iter().flat_map(|r| r.chunks_exact(2)).any(|p| regions_maybe(p[0] >> 12, ((p[1].max(p[0] + 1) - 1) >> 12) + 1))
+                } else {
+                    parts.iter().flat_map(|r| r.iter()).any(|&a| regions_maybe(a >> 12, (a >> 12) + 1))
+                };
+            if !all && !maybe {
+                if perf {
+                    GUARD_REGION_PASSES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+                outcome(1);
+                return false;
             }
-            return false;
+            outcome(if all { 2 } else { 3 });
         }
         let mut need = if mem!(self).gpu_pending_all > done { mem!(self).gpu_pending_all } else { 0 };
         let open = self.open_seq;
@@ -9371,6 +9389,7 @@ impl Renderer {
             }
         }
         if other {
+            outcome(5);
             // (A recording worker: another instance's open batch writes them
             // -- the graphics CP's, an earlier or a later chunk's --, which it
             // cannot submit: its chunk stops here, the graphics CP records the
@@ -9406,8 +9425,10 @@ impl Renderer {
             mem!(self).gpu_pending_pages.retain_after(done);
         }
         if need == 0 {
+            outcome(4);
             return false;
         }
+        outcome(5);
         for (i, &c) in codes.iter().enumerate() {
             if overlapped >> i.min(31) & 1 != 0 {
                 shaders::note_gpu_loads(c);
