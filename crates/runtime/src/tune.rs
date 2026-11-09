@@ -2247,8 +2247,20 @@ pub const FWD_OLD_MIRROR: usize = 353;
 /// guides ask, so textures keep the output size's detail; 0 none. Read when
 /// a shader is translated: set before the session's first frames.
 pub const UPS_LOD_BIAS: usize = 354;
+/// The title's particle systems with no placed instance within their LOD
+/// fade distance for this many frames have their emitters left out of
+/// UpdateSimulation's five dispatch steps (`particles.rs`; 0 off): they
+/// spawn nothing there, and their particles have died by then (1800: 30 s
+/// at 60 fps; the systems seen idle held none after 1,187 frames). The
+/// Shrine 2026-11-09: 23 of 51 systems, ~220 dispatches a frame, frames
+/// -6 to -7% standing and walking.
+pub const PARTICLE_SKIP: usize = 355;
+/// `particle_skip` also counts as idle the systems in range none of whose
+/// live instances can spawn (each one's no-spawn flag set: the enqueue
+/// kernels test it with the weight; `particles::spawners`), 0 range only.
+pub const PARTICLE_FLAGS: usize = 356;
 
-const TABLE: [(&str, &str, i64); 355] = [
+const TABLE: [(&str, &str, i64); 357] = [
     ("inbatch", "SOTC_INBATCH_WAITS", 1),
     ("batch_max", "SOTC_BATCH_MAX", 128),
     ("batch_idle", "SOTC_BATCH_IDLE", 64),
@@ -2604,6 +2616,8 @@ const TABLE: [(&str, &str, i64); 355] = [
     ("img_unlocked", "SOTC_IMG_UNLOCKED", 0),
     ("fwd_old_mirror", "SOTC_FWD_OLD_MIRROR", 0),
     ("ups_lod_bias", "SOTC_UPS_LOD_BIAS", 100),
+    ("particle_skip", "SOTC_PARTICLE_SKIP", 1800),
+    ("particle_flags", "SOTC_PARTICLE_FLAGS", 0),
 ];
 const UNSET: i64 = i64::MIN;
 static VALUES: [AtomicI64; TABLE.len()] = [const { AtomicI64::new(UNSET) }; TABLE.len()];

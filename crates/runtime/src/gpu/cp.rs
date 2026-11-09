@@ -2429,6 +2429,9 @@ impl CommandProcessor {
                         let (x, y, z) = unsafe { (rd(a), rd(a + 4), rd(a + 8)) };
                         static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
                         let groups = x as u64 * y as u64 * z as u64;
+                        if super::render::trace_frame() {
+                            crate::info!("FRAME {} dispatch indirect read on the CPU: {x}x{y}x{z} (args at {a:#x})", self.name);
+                        }
                         if N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 24 || groups > 1 << 22 {
                             crate::info!("{}: DISPATCH_INDIRECT {}x{}x{} (args at {:#x})", self.name, x, y, z, a);
                         }

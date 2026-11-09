@@ -37,6 +37,7 @@ mod fov;
 mod hwprobe;
 mod latency;
 mod pacing;
+mod particles;
 mod padhid;
 mod patch;
 mod pcmenu;
@@ -1010,6 +1011,8 @@ fn poll_control(path: &Path, offset: &mut u64) {
                     None => Err("display: windowed, borderless, fullscreen or toggle".into()),
                 }
             }
+            // The title's particle systems once (`particles.rs`).
+            "particles" => particles::report(),
             "sample" => {
                 // sample <ms> [starved|hitch|gap]: only while the graphics CP
                 // waits for the title's next submission / during frames over
