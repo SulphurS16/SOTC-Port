@@ -698,7 +698,7 @@ fn install(sp: *mut u8, dst: u64, size: u64, guarded: bool, runs: &[(u64, u64)],
         // guest threads' suspension and resumption: harvests of the graphics
         // CP waited for those, ~2.5% of its time at Malus, run
         // 20261029-005918.)
-        let _h = crate::mem::HARVEST_LOCK.lock();
+        let _h = crate::mem::harvest_lock();
         for &(a, b) in runs {
             debug_assert!(dst <= a && b <= dst + size);
             unsafe { std::ptr::copy_nonoverlapping(sp.add((a - dst) as usize), a as *mut u8, (b - a) as usize) };

@@ -727,6 +727,19 @@ fn watchdog() {
         if reported && stall_stacks < 3 && since.elapsed().as_millis() as u64 > 500 * (stall_stacks + 1) {
             stall_stacks += 1;
             crate::sampler::log_stacks("GPU stall", "GPU-");
+            // (A thread holding the write-watch harvest's locks: who and
+            // where -- a graphics CP hung waiting in a harvest with the
+            // holder unknown, 2026-11-09.)
+            for (lock, holder) in [("HARVEST_LOCK", &crate::mem::HARVEST_HOLDER), ("FORGETTING", &crate::mem::FORGETTING_HOLDER)] {
+                let tid = holder.load(Ordering::Relaxed);
+                if tid != 0 {
+                    let name = crate::thread::host_threads().into_iter().find(|t| t.1 == tid).map(|t| t.0);
+                    crate::warn!("GPU stall: {lock} held by thread {tid} ({})", name.as_deref().unwrap_or("unnamed"));
+                    if let Some(n) = name.filter(|n| !n.starts_with("GPU-")) {
+                        crate::sampler::log_stacks("GPU stall: lock holder", &n);
+                    }
+                }
+            }
         }
         if !reported && since.elapsed() > std::time::Duration::from_millis(500) {
             reported = true;
@@ -2280,7 +2293,7 @@ fn perf_log(prev: &mut Option<PerfSnap>) {
                 })
                 .collect();
             let uw: [u64; 4] = std::array::from_fn(|i| render::UPLOAD_WAITS[i].swap(0, Ordering::Relaxed));
-            crate::info!("forwards that failed/s: mirror fills [{}]; ring copies waiting for write-backs {} x {:.0} us (+ {} x {:.0} us whose writes were all in mirror windows); late forwards from intact device-ring copies {} (tune late_fwd {})", fw.join(", "), uw[0], uw[1] as f64 / uw[0].max(1) as f64 / 1e3, uw[2], uw[3] as f64 / uw[2].max(1) as f64 / 1e3, render::LATE_FWDS.swap(0, Ordering::Relaxed), crate::tune::get(crate::tune::LATE_FWD));
+            crate::info!("forwards that failed/s: mirror fills [{}]; ring copies waiting for write-backs {} x {:.0} us (+ {} x {:.0} us whose writes were all in mirror windows); late forwards from intact device-ring copies {} (tune late_fwd {}); from older batches' live mirror windows {} (tune fwd_old_mirror {})", fw.join(", "), uw[0], uw[1] as f64 / uw[0].max(1) as f64 / 1e3, uw[2], uw[3] as f64 / uw[2].max(1) as f64 / 1e3, render::LATE_FWDS.swap(0, Ordering::Relaxed), crate::tune::get(crate::tune::LATE_FWD), render::OLD_MIRROR_FWDS.swap(0, Ordering::Relaxed), crate::tune::get(crate::tune::FWD_OLD_MIRROR));
             let rp: [u64; 3] = std::array::from_fn(|i| writes::REFUSED_PAGES[i].swap(0, Ordering::Relaxed));
             crate::info!("queried blocks/s for cold-block arming: {} written, {} clean below the threshold, {} clean waiting after strikes ({:.1} strikes each), {} armed when queried, {} to arm ({} of them refused: lazy write-back {}, not committed {}, protection {} (last {:#x}), protect failed {}; their pages {}, in the lazy write-back's ranges {}, protected {}); left out as kept inaccessible by the lazy write-back {}, as unmapped {}", a[0], a[1], a[2], a[3] as f64 / a[2].max(1) as f64, a[4], a[5], a[6], cpuwatch::REFUSALS[0].swap(0, Ordering::Relaxed), cpuwatch::REFUSALS[1].swap(0, Ordering::Relaxed), cpuwatch::REFUSALS[2].swap(0, Ordering::Relaxed), cpuwatch::REFUSALS[4].load(Ordering::Relaxed), cpuwatch::REFUSALS[3].swap(0, Ordering::Relaxed), rp[0], rp[1], rp[2], writes::LAZY_SKIPS.swap(0, Ordering::Relaxed), writes::UNMAPPED_SKIPS.swap(0, Ordering::Relaxed));
         }

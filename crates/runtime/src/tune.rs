@@ -2233,8 +2233,13 @@ pub const SPARSE_AHEAD: usize = 351;
 /// record (`SOTC_IMG_UNLOCKED`; `render::init_image_as`): 0.7-2.4 ms each for
 /// 2048x2048 BC textures with the image state held.
 pub const IMG_UNLOCKED: usize = 352;
+/// An older batch's writes that all lie in live mirror windows forwarded from
+/// those windows as they are now (`SOTC_FWD_OLD_MIRROR`, 0: an experiment;
+/// `render::mirror_forwards_keep`): colossus 15's copy-ins waited ~300 ms a
+/// second for such write-backs (LOG 2026-11-09).
+pub const FWD_OLD_MIRROR: usize = 353;
 
-const TABLE: [(&str, &str, i64); 353] = [
+const TABLE: [(&str, &str, i64); 354] = [
     ("inbatch", "SOTC_INBATCH_WAITS", 1),
     ("batch_max", "SOTC_BATCH_MAX", 128),
     ("batch_idle", "SOTC_BATCH_IDLE", 64),
@@ -2588,6 +2593,7 @@ const TABLE: [(&str, &str, i64); 353] = [
     ("mip_complete_idle_x", "SOTC_MIP_COMPLETE_IDLE_X", 1),
     ("sparse_ahead", "SOTC_SPARSE_AHEAD", 1),
     ("img_unlocked", "SOTC_IMG_UNLOCKED", 0),
+    ("fwd_old_mirror", "SOTC_FWD_OLD_MIRROR", 0),
 ];
 const UNSET: i64 = i64::MIN;
 static VALUES: [AtomicI64; TABLE.len()] = [const { AtomicI64::new(UNSET) }; TABLE.len()];

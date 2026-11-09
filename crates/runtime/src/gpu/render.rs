@@ -6631,6 +6631,9 @@ pub static FILL_WAITS: [(std::sync::atomic::AtomicU64, std::sync::atomic::Atomic
 /// Forwards taken from batches older than `forward_oldest` whose device-ring
 /// copies were intact (`tune late_fwd`).
 pub static LATE_FWDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Forwards taken from older batches' writes in live mirror windows (`tune
+/// fwd_old_mirror`).
+pub static OLD_MIRROR_FWDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// SOTC_PERF: ring copies that waited for write-backs in flight they could not
 /// forward (`upload_guest_ex`): count, ns; then the same for those refused
 /// only for the batch's age with all overlapping writes in mirror windows.
@@ -12327,6 +12330,22 @@ impl Renderer {
                         late_n += 1;
                         out.extend(c.dev_writes.iter().filter(|&&(w, _, _, n)| overlaps(w, n)).copied());
                         continue;
+                    }
+                    // (`tune fwd_old_mirror`, an experiment: an older batch's
+                    // writes that all lie in live mirror windows forwarded
+                    // from those windows as they are now -- the waits for
+                    // their write-backs held colossus 15's graphics CP ~300 ms
+                    // a second, LOG 2026-11-09. Unproven: a window's pages
+                    // could have changed since that batch.)
+                    if crate::tune::get(crate::tune::FWD_OLD_MIRROR) != 0 && c.fence != vk::Fence::null() {
+                        let dring = self.cx.dring.buffer;
+                        let vc = mem!(self).vcache.as_ref();
+                        let mirror_only = c.dev_writes.iter().filter(|&&(w, _, _, n)| overlaps(w, n)).all(|&(_, b, _, _)| b != dring && vc.is_some_and(|vc| vc.live(b)));
+                        if mirror_only {
+                            OLD_MIRROR_FWDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            out.extend(c.dev_writes.iter().filter(|&&(w, _, _, n)| overlaps(w, n)).copied());
+                            continue;
+                        }
                     }
                     let (wb, wn) = c.writebacks.iter().find(|&&(w, _, n)| overlaps(w, n)).map_or((0, 0), |&(w, _, n)| (w, n));
                     FWD_FAIL_AT.set((c.seq, oldest, wb, wn));

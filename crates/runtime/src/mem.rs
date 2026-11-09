@@ -364,13 +364,48 @@ pub fn forget_end(addr: u64, len: u64) {
 /// while it is held.
 pub static HARVEST_LOCK: Mutex<()> = Mutex::new(());
 
+/// The OS threads holding `HARVEST_LOCK` and `FORGETTING` for a harvest (0:
+/// none), for stall reports: a graphics CP hung waiting in a harvest, the
+/// holder unknown (LOG 2026-11-09).
+pub static HARVEST_HOLDER: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+pub static FORGETTING_HOLDER: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// A lock guard whose holder is noted in an atomic until it is dropped.
+pub struct Noted<'a, T> {
+    guard: parking_lot::MutexGuard<'a, T>,
+    holder: &'static std::sync::atomic::AtomicU32,
+}
+
+impl<T> std::ops::Deref for Noted<'_, T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        &self.guard
+    }
+}
+
+impl<T> Drop for Noted<'_, T> {
+    fn drop(&mut self) {
+        self.holder.store(0, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+fn noted<'a, T>(guard: parking_lot::MutexGuard<'a, T>, holder: &'static std::sync::atomic::AtomicU32) -> Noted<'a, T> {
+    holder.store(unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() }, std::sync::atomic::Ordering::Relaxed);
+    Noted { guard, holder }
+}
+
+/// `HARVEST_LOCK`, its holder noted.
+pub fn harvest_lock() -> Noted<'static, ()> {
+    noted(HARVEST_LOCK.lock(), &HARVEST_HOLDER)
+}
+
 pub fn harvest_writes(addr: u64, len: u64, buf: &mut Vec<usize>, out: &mut Vec<u64>) -> bool {
     if !WRITE_WATCH.load(std::sync::atomic::Ordering::Relaxed) || !is_guest(addr, len) {
         return false;
     }
     let tw = std::time::Instant::now();
     let _ww = (crate::tune::get(crate::tune::WW_FILTER) == 0).then(|| WRITE_WATCH_LOCK.lock());
-    let forgetting = FORGETTING.lock();
+    let forgetting = noted(FORGETTING.lock(), &FORGETTING_HOLDER);
     let lo = addr & !0xFFF;
     let hi = (addr + len.max(1) + 0xFFF) & !0xFFF;
     let cap = ((hi - lo) >> 12) as usize;
@@ -383,7 +418,7 @@ pub fn harvest_writes(addr: u64, len: u64, buf: &mut Vec<usize>, out: &mut Vec<u
     let mut count = cap;
     let mut granularity = 0u32;
     let r = {
-        let _h = HARVEST_LOCK.lock();
+        let _h = harvest_lock();
         let t0 = std::time::Instant::now();
         let waited = t0.duration_since(tw).as_nanos() as u64;
         if waited >= 100_000 {
