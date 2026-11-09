@@ -1,9 +1,11 @@
 //! Achievements: the title's trophies (`sceNpTrophyUnlockTrophy`, recorded
-//! locally by `hle::libs::online`) shown as a pop-up the port draws over the
-//! frame (`gpu::vk::post`) -- the trophy's own icon from the package's
-//! `trophy00.trp`, "Trophy Unlocked", its name and grade when the set's names
-//! were prepared (`sotc-prep trophies`: encrypted in the package; their
-//! decrypted files in `<cache>\trophies`) -- and listed in the PC menu.
+//! locally by `hle::libs::online`, the platinum granted as the console does)
+//! shown as a pop-up the port draws over the frame (`gpu::vk::post`) -- the
+//! trophy's own icon from the package's `trophy00.trp`, "Trophy Unlocked",
+//! its name and grade when the set's names were prepared (`sotc-prep
+//! trophies`, or `extract --trophy-key`: encrypted in the package; their
+//! decrypted files in `<cache>\trophies` or beside trophy00.trp) -- one
+//! after another, and listed in the PC menu.
 
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
@@ -16,6 +18,8 @@ pub struct Trophy {
     /// B, S, G or P.
     pub grade: Option<char>,
     pub hidden: bool,
+    /// The platinum it counts towards (TROPCONF's `pid`; -1: none).
+    pub pid: Option<i32>,
 }
 
 pub struct Set {
@@ -63,11 +67,22 @@ pub fn set() -> &'static Set {
     })
 }
 
-/// The prepared names: TROP_<language>.SFM, else TROP.SFM, with the grades
-/// and hidden flags of TROPCONF.SFM.
+/// Where the prepared names may be: `<cache>\trophies` (`sotc-prep
+/// trophies --out`), then beside the game's trophy00.trp (`sotc-prep extract
+/// --trophy-key`).
+fn name_dirs() -> Vec<std::path::PathBuf> {
+    let mut dirs = vec![sotc_config::paths::Paths::current().cache.join("trophies")];
+    if let Some(p) = crate::hle::kernel::fs::host_path_existing("/app0/sce_sys/trophy") {
+        dirs.push(p);
+    }
+    dirs
+}
+
+/// The prepared names: TROP_<language>.SFM, else TROP.SFM, with the grades,
+/// hidden flags and platinum links of TROPCONF.SFM.
 fn names() -> Vec<Trophy> {
-    let dir = sotc_config::paths::Paths::current().cache.join("trophies");
     let lang = crate::hle::libs::app::system_language();
+    let Some(dir) = name_dirs().into_iter().find(|d| d.join("TROPCONF.SFM").is_file()) else { return Vec::new() };
     let main = std::fs::read_to_string(dir.join(format!("TROP_{lang:02}.SFM"))).or_else(|_| std::fs::read_to_string(dir.join("TROP.SFM"))).unwrap_or_default();
     let conf = std::fs::read_to_string(dir.join("TROPCONF.SFM")).unwrap_or_default();
     let mut out = parse(&main);
@@ -76,11 +91,51 @@ fn names() -> Vec<Trophy> {
             Some(t) => {
                 t.grade = t.grade.or(c.grade);
                 t.hidden |= c.hidden;
+                t.pid = t.pid.or(c.pid);
             }
             None => out.push(c),
         }
     }
     out
+}
+
+/// The platinum to grant now: the set's platinum when it is still locked
+/// and every trophy counting towards it is unlocked (none without the
+/// prepared names: the grades are in the encrypted TROPCONF).
+pub fn platinum_due(unlocked: &[i32]) -> Option<u32> {
+    platinum_due_in(&set().trophies, unlocked)
+}
+
+fn platinum_due_in(trophies: &[Trophy], unlocked: &[i32]) -> Option<u32> {
+    let p = trophies.iter().find(|t| t.grade == Some('P'))?.id;
+    if unlocked.contains(&(p as i32)) {
+        return None;
+    }
+    let towards: Vec<&Trophy> = trophies.iter().filter(|t| t.pid == Some(p as i32)).collect();
+    (!towards.is_empty() && towards.iter().all(|t| unlocked.contains(&(t.id as i32)))).then_some(p)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_platinum_comes_with_the_last_trophy() {
+        let xml = "<trophyconf><trophy id=\"000\" hidden=\"no\" ttype=\"P\" pid=\"-1\"><name>All</name></trophy>\
+                   <trophy id=\"001\" hidden=\"no\" ttype=\"G\" pid=\"000\"><name>A</name><detail>Do A</detail></trophy>\
+                   <trophy id=\"002\" hidden=\"yes\" ttype=\"B\" pid=\"000\"><name>B &amp; C</name></trophy></trophyconf>";
+        let t = parse(xml);
+        assert_eq!(t.len(), 3);
+        assert_eq!((t[0].grade, t[0].pid, t[1].pid), (Some('P'), Some(-1), Some(0)));
+        assert_eq!(t[1].detail.as_deref(), Some("Do A"));
+        assert_eq!((t[2].name.as_deref(), t[2].hidden), (Some("B & C"), true));
+        assert_eq!(platinum_due_in(&t, &[1]), None);
+        assert_eq!(platinum_due_in(&t, &[1, 2]), Some(0));
+        assert_eq!(platinum_due_in(&t, &[0, 1, 2]), None);
+        // (Without the prepared names no grade is known: no platinum.)
+        let bare: Vec<Trophy> = (0..3).map(|id| Trophy { id, ..Default::default() }).collect();
+        assert_eq!(platinum_due_in(&bare, &[0, 1, 2]), None);
+    }
 }
 
 fn attr(tag: &str, name: &str) -> Option<String> {
@@ -117,6 +172,7 @@ fn parse(xml: &str) -> Vec<Trophy> {
                 detail: element(body, "detail"),
                 grade: attr(tag, "ttype").and_then(|g| g.chars().next()),
                 hidden: attr(tag, "hidden").is_some_and(|h| h == "yes"),
+                pid: attr(tag, "pid").and_then(|v| v.parse().ok()),
             });
         }
         rest = &rest[body_end.min(rest.len())..];
@@ -269,21 +325,32 @@ fn grade_name(g: Option<char>) -> &'static str {
 /// Unlocked" and the name in the game's serif style.
 pub fn compose(id: u32, frame_h: u32) -> (u32, u32, Vec<u8>) {
     let t = set().trophies.iter().find(|t| t.id == id).cloned().unwrap_or(Trophy { id, ..Default::default() });
-    let k = frame_h as f32 / 1080.0;
-    let (w, h) = ((560.0 * k) as u32, (112.0 * k) as u32);
-    const SS: i32 = 4;
-    let (sw, sh) = (w as i32 * SS, h as i32 * SS);
-    let pad = (14.0 * k) as i32 * SS;
-    let icon_px = h as i32 * SS - 2 * pad;
-    let tx = pad * 2 + icon_px;
     let head = match grade_name(t.grade) {
         "" => "Trophy Unlocked".to_string(),
         g => format!("{g} Trophy Unlocked"),
     };
     let name = t.name.clone().unwrap_or_else(|| format!("Trophy {}", t.id + 1));
-    let lines = [(head.as_str(), (21.0 * k) as i32 * SS, 500, tx, pad + (6.0 * k) as i32 * SS), (name.as_str(), (30.0 * k) as i32 * SS, 600, tx, pad + (36.0 * k) as i32 * SS)];
+    card(&head, &name, t.detail.as_deref(), Some(icon(id)), frame_h)
+}
+
+/// The pop-up's card: the heading, the larger line and, for a trophy, its
+/// details beside its icon in a light frame (`icon`: Some, its picture when
+/// there is one), or the two lines alone (None: a notice).
+fn card(head: &str, name: &str, detail: Option<&str>, icon: Option<Option<(u32, u32, Vec<u8>)>>, frame_h: u32) -> (u32, u32, Vec<u8>) {
+    let k = frame_h as f32 / 1080.0;
+    let (w, h) = if detail.is_some() { ((660.0 * k) as u32, (132.0 * k) as u32) } else { ((560.0 * k) as u32, (112.0 * k) as u32) };
+    const SS: i32 = 4;
+    let (sw, sh) = (w as i32 * SS, h as i32 * SS);
+    let pad = (14.0 * k) as i32 * SS;
+    let icon_px = if icon.is_some() { h as i32 * SS - 2 * pad } else { -pad };
+    let tx = pad * 2 + icon_px;
+    let mut lines = vec![(head, (21.0 * k) as i32 * SS, 500, tx, pad + (6.0 * k) as i32 * SS), (name, (30.0 * k) as i32 * SS, 600, tx, pad + (34.0 * k) as i32 * SS)];
+    if let Some(d) = detail {
+        lines.push((d, (18.0 * k) as i32 * SS, 400, tx, pad + (74.0 * k) as i32 * SS));
+    }
     let mask = unsafe { text_mask(sw, sh, &lines) };
-    let ic = icon(id);
+    let framed = icon.is_some();
+    let ic = icon.flatten();
     let mut out = vec![0u8; (w * h * 4) as usize];
     let ipad = pad / SS;
     let isz = icon_px / SS;
@@ -295,7 +362,7 @@ pub fn compose(id: u32, frame_h: u32) -> (u32, u32, Vec<u8>) {
             let mut a = 0.82 * fade;
             // The icon, framed by a light line.
             let (ix, iy) = (x - ipad, y - ipad);
-            if ix >= -1 && iy >= -1 && ix <= isz && iy <= isz {
+            if framed && ix >= -1 && iy >= -1 && ix <= isz && iy <= isz {
                 if ix < 0 || iy < 0 || ix == isz || iy == isz {
                     c = [206.0, 203.0, 196.0];
                     a = 1.0;
@@ -310,21 +377,30 @@ pub fn compose(id: u32, frame_h: u32) -> (u32, u32, Vec<u8>) {
                     a = a.max(ia);
                 }
             }
-            // The text: the heading in the game's warm gray, the name near-white.
-            let mut cov = [0f32; 2];
+            // The text: the heading in the game's warm gray, the name
+            // near-white, the details a lighter gray.
+            let mut cov = [0f32; 3];
             for dy in 0..SS {
                 for dx in 0..SS {
                     let v = mask[((y * SS + dy) * sw + x * SS + dx) as usize] as f32 / 255.0;
-                    let line = if y * SS + dy < pad + (34.0 * k) as i32 * SS { 0 } else { 1 };
+                    let yy = y * SS + dy;
+                    let line = if yy < pad + (32.0 * k) as i32 * SS {
+                        0
+                    } else if yy < pad + (72.0 * k) as i32 * SS {
+                        1
+                    } else {
+                        2
+                    };
                     cov[line] += v;
                 }
             }
-            let (c0, c1) = (cov[0] / (SS * SS) as f32, cov[1] / (SS * SS) as f32);
+            let cv = cov.map(|v| v / (SS * SS) as f32);
             for k2 in 0..3 {
-                c[k2] += ([186.0, 176.0, 150.0][k2] - c[k2]) * c0;
-                c[k2] += ([244.0, 242.0, 236.0][k2] - c[k2]) * c1;
+                c[k2] += ([186.0, 176.0, 150.0][k2] - c[k2]) * cv[0];
+                c[k2] += ([244.0, 242.0, 236.0][k2] - c[k2]) * cv[1];
+                c[k2] += ([206.0, 200.0, 186.0][k2] - c[k2]) * cv[2];
             }
-            a = a.max(c0).max(c1);
+            a = a.max(cv[0]).max(cv[1]).max(cv[2]);
             let o = ((y as u32 * w + x as u32) * 4) as usize;
             out[o..o + 3].copy_from_slice(&c.map(|v| v.round().clamp(0.0, 255.0) as u8));
             out[o + 3] = (a * 255.0).round() as u8;
@@ -333,20 +409,135 @@ pub fn compose(id: u32, frame_h: u32) -> (u32, u32, Vec<u8>) {
     (w, h, out)
 }
 
-/// A trophy unlocked for the first time: its pop-up for six seconds.
+/// The set's names decrypted with a trophy key the player copied
+/// (Achievements > Trophy Names): `sotc_trophy` on the game's trophy00.trp
+/// and npbind.dat, written into `<cache>\trophies`; told in a notice. The
+/// key itself is not kept.
+pub fn key_from_clipboard() {
+    names_from_key(clipboard_text());
+}
+
+/// As `key_from_clipboard` with the key's text given (control `trophykey`).
+pub fn key_from_text(text: &str) {
+    names_from_key(Some(text.to_string()));
+}
+
+fn names_from_key(text: Option<String>) {
+    // (Err: the notice's short line, the log's reason.)
+    let r = (|| -> Result<(), (&'static str, String)> {
+        let text = text.ok_or(("Copy the key first", "no text on the clipboard".to_string()))?;
+        let key = sotc_trophy::parse_key(text.trim()).map_err(|e| ("Not a trophy key", e))?;
+        let trp_path = crate::hle::kernel::fs::host_path_existing("/app0/sce_sys/trophy/trophy00.trp").ok_or(("No trophy file found", "the game's sce_sys/trophy/trophy00.trp is missing".to_string()))?;
+        let trp = std::fs::read(&trp_path).map_err(|e| ("No trophy file found", format!("{}: {e}", trp_path.display())))?;
+        let npbind = crate::hle::kernel::fs::host_path_existing("/app0/sce_sys/npbind.dat").and_then(|p| std::fs::read(p).ok());
+        let d = sotc_trophy::decrypt_set(&trp, npbind.as_deref(), &key).map_err(|e| ("This key does not fit", e))?;
+        let out = sotc_config::paths::Paths::current().cache.join("trophies");
+        sotc_trophy::write_set(&d, &out).map_err(|e| ("Could not save them", e))?;
+        crate::info!("achievements: the set {} decrypted with the pasted key into {} ({} files)", d.np_comm_id, out.display(), d.files.len());
+        Ok(())
+    })();
+    match r {
+        Ok(()) => notice("Trophy names ready", "Shown from the next start"),
+        Err((short, why)) => {
+            crate::warn!("achievements: trophy names not decrypted: {why}");
+            notice("Trophy names not decrypted", short);
+        }
+    }
+}
+
+/// The clipboard's text (CF_UNICODETEXT).
+fn clipboard_text() -> Option<String> {
+    use windows_sys::Win32::System::DataExchange::{CloseClipboard, GetClipboardData, OpenClipboard};
+    use windows_sys::Win32::System::Memory::{GlobalLock, GlobalUnlock};
+    const CF_UNICODETEXT: u32 = 13;
+    unsafe {
+        if OpenClipboard(std::ptr::null_mut()) == 0 {
+            return None;
+        }
+        let h = GetClipboardData(CF_UNICODETEXT);
+        let text = if h.is_null() {
+            None
+        } else {
+            let p = GlobalLock(h as _) as *const u16;
+            let t = (!p.is_null()).then(|| {
+                let mut n = 0;
+                while *p.add(n) != 0 && n < 4096 {
+                    n += 1;
+                }
+                String::from_utf16_lossy(std::slice::from_raw_parts(p, n))
+            });
+            GlobalUnlock(h as _);
+            t
+        };
+        CloseClipboard();
+        text
+    }
+}
+
+/// A pop-up: a trophy's, or a notice's two lines.
+enum Popup {
+    Trophy(u32),
+    Notice(String, String),
+}
+
+/// Pop-ups waiting for the one on screen (a trophy and the platinum it
+/// completes come together), and whether their thread runs.
+static QUEUE: parking_lot::Mutex<(std::collections::VecDeque<Popup>, bool)> = parking_lot::Mutex::new((std::collections::VecDeque::new(), false));
+
+/// A notice in the pop-up's place (a heading and a line), after the ones
+/// before it: what the player should know at once (an upscaler that could
+/// not run).
+pub fn notice(head: &str, text: &str) {
+    crate::info!("notice: {head}: {text}");
+    show(Popup::Notice(head.to_string(), text.to_string()));
+}
+
+/// How long a pop-up stays (its fade included) before the next one.
+const SHOWN: Duration = Duration::from_secs(6);
+
+/// A trophy unlocked for the first time: its pop-up for six seconds, after
+/// the ones before it; the PC menu's hidden rows learn of it.
 pub fn unlocked(id: u32) {
-    std::thread::Builder::new()
-        .name("achievement".into())
-        .spawn(move || {
-            let (_, fh) = crate::gpu::vk::window::render_size();
-            let (w, h, rgba) = compose(id, fh);
+    crate::pcmenu::trophies_changed();
+    show(Popup::Trophy(id));
+}
+
+fn show(p: Popup) {
+    let mut q = QUEUE.lock();
+    q.0.push_back(p);
+    if q.1 {
+        return;
+    }
+    q.1 = true;
+    drop(q);
+    let r = std::thread::Builder::new().name("achievement".into()).spawn(|| {
+        loop {
+            let next = {
+                let mut q = QUEUE.lock();
+                let next = q.0.pop_front();
+                if next.is_none() {
+                    q.1 = false;
+                }
+                next
+            };
+            let Some(p) = next else { return };
+            let (fw, fh) = crate::gpu::vk::window::output_size();
+            let (w, h, rgba) = match &p {
+                Popup::Trophy(id) => compose(*id, fh),
+                Popup::Notice(head, text) => card(head, text, None, None, fh),
+            };
             let k = fh as f32 / 1080.0;
-            let (fw, _) = crate::gpu::vk::window::render_size();
             // (Top centre, inside the 16:9 HUD area on wider frames.)
             let x = (fw as i32 - w as i32) / 2;
             let y = (40.0 * k) as i32;
-            crate::gpu::vk::post::show(crate::gpu::vk::post::Overlay { rgba, w, h, x, y, until: Instant::now() + Duration::from_secs(6), fade: Duration::from_millis(500) });
-            crate::info!("achievements: trophy {id} pop-up shown");
-        })
-        .ok();
+            crate::gpu::vk::post::show(crate::gpu::vk::post::Overlay { rgba, w, h, x, y, until: Instant::now() + SHOWN, fade: Duration::from_millis(500) });
+            if let Popup::Trophy(id) = p {
+                crate::info!("achievements: trophy {id} pop-up shown");
+            }
+            std::thread::sleep(SHOWN + Duration::from_millis(300));
+        }
+    });
+    if r.is_err() {
+        QUEUE.lock().1 = false;
+    }
 }

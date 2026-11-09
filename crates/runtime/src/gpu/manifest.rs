@@ -264,6 +264,11 @@ pub fn init(path: std::path::PathBuf) {
     let mut state = State { path, stages_known: recs.keys().copied().collect(), pipes_known: HashSet::new(), stages: FastMap::default(), pending: Vec::new(), fresh };
     let mut jobs = Vec::new();
     let mut kept: Vec<(u8, Vec<u8>)> = Vec::new();
+    // (Pixel stages translated for another upscaling mode -- their texture
+    // LOD bias is not this session's, `Spec::lod_bias` -- are kept for a
+    // session in that mode but not made now.)
+    let bias = super::upscale::lod_bias_bits();
+    let mut other_mode = 0;
     for (kind, p) in pipes {
         let Some((keys, key)) = pipe_stages(&p) else { continue };
         let Some(keys) = keys.iter().map(|k| by_file.get(k).copied()).collect::<Option<Vec<_>>>() else { continue };
@@ -274,7 +279,9 @@ pub fn init(path: std::path::PathBuf) {
         }
         if replay {
             let stage_recs: Vec<Arc<StageRec>> = keys.iter().map(|k| recs[k].clone()).collect();
-            if !stage_recs.is_empty() {
+            if stage_recs.iter().any(|r| r.spec.lod_bias != 0 && r.spec.lod_bias != bias) {
+                other_mode += 1;
+            } else if !stage_recs.is_empty() {
                 jobs.push((kind, stage_recs, key.to_vec()));
             }
         }
@@ -292,6 +299,9 @@ pub fn init(path: std::path::PathBuf) {
         }
     }
     let queued = jobs.len();
+    if other_mode > 0 {
+        crate::info!("pipeline manifest: {other_mode} pipelines of another upscaling mode's texture bias kept, not made now");
+    }
     REPLAY[0].store(queued, Ordering::Relaxed);
     let _ = REPLAY_T0.set(std::time::Instant::now());
     for (kind, recs, key) in jobs {
@@ -530,6 +540,7 @@ mod tests {
         sgpr_stride: 0,
         uv_remap: None,
         store_changed: false,
+        lod_bias: 0,
         };
         let rec = StageRec { code_hash: 7, key_hash: 9, addr: 0x1130_0000, user_sgprs: 4, main: vec![0xBF81_0000], fetch: Vec::new(), spec: spec.clone() };
         let mut file = Vec::new();

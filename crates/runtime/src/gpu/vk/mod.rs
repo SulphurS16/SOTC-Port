@@ -84,6 +84,11 @@ pub struct Ctx {
     /// sparseBinding + sparseResidencyBuffer on the queue's family: buffers
     /// whose memory is bound block by block (`bind_sparse`; SOTC_SPARSE=0 off).
     pub sparse: bool,
+    /// VK_EXT_full_screen_exclusive: windowed and borderless swapchains
+    /// tell the driver not to take the screen exclusively (NVIDIA's took a
+    /// borderless window covering the monitor and switched its mode -- another port
+    /// port issue #4's class).
+    pub fse: bool,
 }
 
 static CTX: OnceLock<Ctx> = OnceLock::new();
@@ -361,6 +366,12 @@ pub fn init() -> Result<(), String> {
         if validation {
             exts.push(ash::ext::debug_utils::NAME.as_ptr());
         }
+        // (VK_EXT_full_screen_exclusive's instance side, where offered.)
+        let inst_avail = entry.enumerate_instance_extension_properties(None).unwrap_or_default();
+        let surface_caps2 = inst_avail.iter().any(|a| CStr::from_ptr(a.extension_name.as_ptr()) == ash::khr::get_surface_capabilities2::NAME);
+        if surface_caps2 {
+            exts.push(ash::khr::get_surface_capabilities2::NAME.as_ptr());
+        }
         // (The upscalers' own instance extensions, those the loader offers:
         // `upscale::dlss`, `upscale::xess`.)
         let avail = entry.enumerate_instance_extension_properties(None).unwrap_or_default();
@@ -450,6 +461,11 @@ pub fn init() -> Result<(), String> {
         if host_import {
             dexts.push(ash::ext::external_memory_host::NAME.as_ptr());
         }
+        let fse = surface_caps2
+            && instance.enumerate_device_extension_properties(pdev).unwrap_or_default().iter().any(|e| CStr::from_ptr(e.extension_name.as_ptr()) == ash::ext::full_screen_exclusive::NAME);
+        if fse {
+            dexts.push(ash::ext::full_screen_exclusive::NAME.as_ptr());
+        }
         let mem_budget = instance
             .enumerate_device_extension_properties(pdev)
             .unwrap_or_default()
@@ -520,6 +536,13 @@ pub fn init() -> Result<(), String> {
             instance.get_physical_device_properties2(pdev, &mut p2);
             let ok = sp.supported_stages.contains(vk::ShaderStageFlags::COMPUTE) && sp.supported_operations.contains(vk::SubgroupFeatureFlags::BALLOT);
             crate::info!("Vulkan subgroups: size {}, compute ballots {}", sp.subgroup_size, ok);
+            // (The game's shaders swizzle across 32 lanes (ds_swizzle's
+            // bit mode, as subgroup shuffles): their SPIR-V 1.3 runs at this
+            // size. NVIDIA reports 32, AMD 64, Intel 32; a smaller one --
+            // untested -- would read the wrong lanes.)
+            if sp.subgroup_size < 32 {
+                crate::warn!("Vulkan subgroups of {} lanes: the game's cross-lane shader operations expect at least 32 -- some effects may draw wrongly on this GPU", sp.subgroup_size);
+            }
             if ok { sp.subgroup_size } else { 0 }
         };
         let clip_cull = (have.shader_clip_distance != 0, have.shader_cull_distance != 0);
@@ -802,6 +825,7 @@ pub fn init() -> Result<(), String> {
             checkpoints: checkpoints.then(|| ash::nv::device_diagnostic_checkpoints::Device::new(&instance, &device)),
             calibrated: calibrated.then(|| ash::ext::calibrated_timestamps::Device::new(&instance, &device)),
             sparse,
+            fse,
             clip_cull,
             occl_precise,
             depth_bounds,
@@ -1213,6 +1237,38 @@ impl Ctx {
     /// `submit` of several command buffers, executed in order.
     pub fn submit_cmds(&self, cmds: &[vk::CommandBuffer], wait: &[(vk::Semaphore, vk::PipelineStageFlags)], signal: &[vk::Semaphore], fence: vk::Fence) -> Result<(), String> {
         self.submit_to(&self.queue, cmds, wait, signal, fence)
+    }
+
+    /// Waits for a submitted `fence` through timeouts, for up to two minutes:
+    /// Ok once it signals, Err for a lost device or after that long. A wait
+    /// is not taken as done when it times out -- a suspended PC, a slow GPU
+    /// -- and one that returns at once without the fence (AMD's Windows
+    /// drivers answer a wait for a fence not yet submitted so) pauses before
+    /// the next (adapted from another port 0.7.2, its GitHub issue #7).
+    pub fn wait_fence(&self, fence: vk::Fence, what: &str) -> Result<(), vk::Result> {
+        let t0 = std::time::Instant::now();
+        let mut told = false;
+        loop {
+            let t = std::time::Instant::now();
+            match unsafe { self.device.wait_for_fences(&[fence], true, 1_000_000_000) } {
+                Ok(()) => {
+                    if told {
+                        crate::warn!("{what}: the fence signalled after {:.1} s", t0.elapsed().as_secs_f64());
+                    }
+                    return Ok(());
+                }
+                Err(vk::Result::TIMEOUT) if t0.elapsed() < std::time::Duration::from_secs(120) => {
+                    if t.elapsed() < std::time::Duration::from_millis(1) {
+                        std::thread::sleep(std::time::Duration::from_micros(500));
+                    }
+                    if !told && t0.elapsed() > std::time::Duration::from_secs(10) {
+                        told = true;
+                        crate::warn!("{what}: still waiting for a fence after 10 s (a GPU hang, a suspended PC or a very slow GPU)");
+                    }
+                }
+                Err(e) => return Err(e),
+            }
+        }
     }
 
     /// `submit_cmds` to a given queue (`queue` or `present_queue`).

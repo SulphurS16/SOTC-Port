@@ -701,6 +701,15 @@ fn poll_control(path: &Path, offset: &mut u64) {
                     None => Err("sharpen <0-100>".to_string()),
                 }
             }
+            "trophykey" => {
+                // `trophykey <file|hex>`: the Achievements page's Trophy Names
+                // with this key instead of the clipboard's text.
+                let rest: Vec<&str> = parts.collect();
+                let k = rest.join(" ");
+                let text = std::fs::read_to_string(&k).unwrap_or(k);
+                achievements::key_from_text(&text);
+                Ok(())
+            }
             "achievement" => {
                 // `achievement <id>`: trophy id's pop-up, as at its unlock
                 // (not recorded).

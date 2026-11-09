@@ -1,6 +1,22 @@
-//! The title's temporal anti-aliasing replaced by a vendor upscaler at the
-//! render size (settings.txt `anti_aliasing`: `dlaa`, `fsr`, `xess` -- DLSS's
-//! DLAA, FSR Native AA, XeSS Native AA; image options, not a frame-rate gain).
+//! The title's temporal anti-aliasing replaced by a vendor upscaler
+//! (settings.txt `anti_aliasing`: `dlss`, `fsr`, `xess`), at the render
+//! size (`upscaling = native`: DLAA, FSR Native AA, XeSS Native AA) or from
+//! below the output size up to it (the other `upscaling` modes).
+//!
+//! Upscaling: the title renders and post-processes at the render size
+//! (`render_scale`, `title_patches::patch_render_size`) and its HUD
+//! composite (R::HudResolve, `Prepared::hud`) scales the finished picture up
+//! to its display target as it draws the HUD over it. With a vendor
+//! upscaler, the title's TAA passes the jittered scene through (exposed, its
+//! flags kept: `fixup` from the scene), its depth and motion vectors are
+//! copied, and at the HUD composite the upscaler brings the finished
+//! picture (LDR) up to the output size in an image of the port's, which the
+//! composite samples instead of the title's picture (`record_hud`,
+//! `render.rs`). The vendors' guides take the scene before post-processing;
+//! here the post-processing (bloom, depth of field, tone mapping) runs at
+//! the render size before it, as in another port's upscaling. Without a TAA
+//! that frame (menus, loads) the picture is scaled smoothly instead and the
+//! upscaler's history starts again.
 //!
 //! The title's TAA (marker `TemporalAA`: one compute dispatch, its program
 //! marked `s_mov_b32 m0, 0xa402ddac`, `shaders::Prepared::taa`) reads the lit
@@ -68,6 +84,30 @@ impl Method {
         }
     }
 
+    /// The method's name for a backend's sizes: its native mode's, or the
+    /// upscaling's with the render scale.
+    pub fn name_for(self, k: Key) -> String {
+        if k.render == k.output {
+            return self.name().to_string();
+        }
+        let vendor = match self {
+            Method::Game => "the game's TAA",
+            Method::Dlss => "DLSS",
+            Method::Fsr => "FSR",
+            Method::Xess => "XeSS",
+        };
+        format!("{vendor} upscaling ({:.0}%)", k.render.0 as f32 * 100.0 / k.output.0.max(1) as f32)
+    }
+
+    pub fn vendor_name(self) -> &'static str {
+        match self {
+            Method::Game => "The game's TAA",
+            Method::Dlss => "NVIDIA DLSS",
+            Method::Fsr => "AMD FSR",
+            Method::Xess => "Intel XeSS",
+        }
+    }
+
     pub fn name(self) -> &'static str {
         match self {
             Method::Game => "the game's TAA",
@@ -78,14 +118,60 @@ impl Method {
     }
 }
 
+/// The render size's fraction of the output size for this session
+/// (settings.txt `upscaling` as the game started; development override
+/// SOTC_RENDER_SCALE=<0.33-1>): 1 renders at the output size.
+pub fn render_scale() -> f32 {
+    static SCALE: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+    *SCALE.get_or_init(|| {
+        let dev = std::env::var("SOTC_RENDER_SCALE").ok().and_then(|v| v.trim().parse::<f32>().ok()).filter(|s| (0.25..=1.0).contains(s));
+        let s = dev.unwrap_or_else(|| crate::config::settings().upscaling.scale());
+        if s < 0.999 {
+            crate::info!("upscaling: the game renders at {:.0}% of the output size per side{}", s * 100.0, if dev.is_some() { " (SOTC_RENDER_SCALE)" } else { "" });
+        }
+        s
+    })
+}
+
+/// Whether the game renders below the output size this session.
+pub fn upscaling() -> bool {
+    render_scale() < 0.999
+}
+
+/// The texture LOD bias for the pixel shaders' implicit-LOD reads (f32
+/// bits; 0 none): upscaling's log2(render / output), scaled by `tune
+/// ups_lod_bias` (percent) -- the vendors' guides' bias, so textures keep
+/// the output size's detail (`Spec::lod_bias`). A session constant: the
+/// render scale is fixed at the start.
+pub fn lod_bias_bits() -> u32 {
+    if !upscaling() {
+        return 0;
+    }
+    let pct = crate::tune::get(crate::tune::UPS_LOD_BIAS).clamp(0, 200) as f32 / 100.0;
+    let b = render_scale().log2() * pct;
+    if b.abs() < 0.01 { 0 } else { b.to_bits() }
+}
+
 static METHOD: AtomicU8 = AtomicU8::new(0);
 /// Methods that failed this session (bit per method): the title's TAA again.
 static FAILED: AtomicU8 = AtomicU8::new(0);
 
 pub fn set_method(m: Method) {
     if METHOD.swap(m as u8, Ordering::Relaxed) != m as u8 {
-        crate::info!("upscaler: {}", m.name());
+        let k = Key { render: super::vk::window::render_size(), output: super::vk::window::output_size(), ldr: upscaling() };
+        crate::info!("upscaler: {}", m.name_for(k));
     }
+    update_jitter();
+}
+
+/// A method that failed: the game's anti-aliasing for the rest of the
+/// session, its jitter as the title's; the player is told (a notice over
+/// the picture).
+fn mark_failed(m: Method) {
+    if FAILED.fetch_or(1 << m as u8, Ordering::Relaxed) & (1 << m as u8) == 0 {
+        crate::achievements::notice(&format!("{} could not start (see the log)", m.vendor_name()), "Using the game's anti-aliasing");
+    }
+    update_jitter();
 }
 
 pub fn method() -> Method {
@@ -101,6 +187,39 @@ pub fn wanted() -> bool {
 /// The folders the vendors' libraries are looked for in.
 fn folders() -> Vec<std::path::PathBuf> {
     sotc_config::paths::Paths::current().upscalers()
+}
+
+/// Whether `m` can run on this PC as far as can be told before its first
+/// use (the PC menu lists those): its libraries are present, and for DLSS
+/// an NVIDIA graphics card whose driver has NGX. Err: why not.
+pub fn available(m: Method) -> Result<(), String> {
+    let has = |name: &str| folders().iter().any(|d| d.join(name).is_file());
+    match m {
+        Method::Game => Ok(()),
+        Method::Fsr => {
+            if has("amd_fidelityfx_loader_vk.dll") && has("amd_fidelityfx_upscaler_vk.dll") {
+                Ok(())
+            } else {
+                Err("AMD FSR's libraries are not in the upscalers folder".into())
+            }
+        }
+        Method::Xess => if has("libxess.dll") { Ok(()) } else { Err("Intel XeSS's libxess.dll is not in the upscalers folder".into()) },
+        Method::Dlss => {
+            let c = ctx();
+            if unsafe { c.instance.get_physical_device_properties(c.pdev) }.vendor_id != 0x10DE {
+                return Err("NVIDIA DLSS needs an NVIDIA RTX graphics card".into());
+            }
+            if !dlss::has_ngx() {
+                return Err("this NVIDIA driver has no NGX (DLSS needs an RTX card and a recent driver)".into());
+            }
+            let beside = sotc_config::paths::Paths::current().exe_dir.join("nvngx_dlss.dll").is_file();
+            if beside || has("nvngx_dlss.dll") {
+                Ok(())
+            } else {
+                Err("NVIDIA's nvngx_dlss.dll is not in the upscalers folder (see the readme: it is not included)".into())
+            }
+        }
+    }
 }
 
 /// A vendor library from the upscalers folders, loaded (kept for the
@@ -158,8 +277,76 @@ static FRAME_JITTER: AtomicU64 = AtomicU64::new(0);
 /// returned it; its argument at [rbp-30h], the scale).
 const SITE: (u64, &[u8]) = (0xbbbb1, &[0xc5, 0xf8, 0x13, 0x83, 0x80, 0x00, 0x00, 0x00]);
 
+/// The jitter's caller (0xbbb00): `vmovss xmm0,[rcx+rax*4]` takes its scale
+/// per pixel from {0.5, 1.0} at 0xfa06e0 by a mode byte (eax; 0 in this
+/// build: +-0.25 px), and `mov rdi,r14; vdivss xmm0,xmm1,xmm0` follows its
+/// phase count (`mov edx,8`; the jitter function takes up to 47 of its
+/// 48-entry Halton (2,3) table, eboot 0xbb950).
+const SCALE_SITE: (u64, &[u8]) = (0xbbb50, &[0xc5, 0xfa, 0x10, 0x04, 0x81]);
+const PHASES_SITE: (u64, &[u8]) = (0xbbb96, &[0x4c, 0x89, 0xf7, 0xc5, 0xf2, 0x5e, 0xc0]);
+
+/// A vendor upscaler's jitter (`update_jitter`): nonzero = the scale 1.0
+/// (samples over the whole pixel, +-0.5 px) and `JITTER_PHASES` phases --
+/// NVIDIA's guide: 8 x (output / render)^2 -- instead of the title's 0.5
+/// and 8, which its own TAA keeps.
+static JITTER_FULL: AtomicU8 = AtomicU8::new(0);
+static JITTER_PHASES: AtomicU32 = AtomicU32::new(8);
+/// Both jitter detours are in.
+static JITTER_OK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The jitter for the method in use (its choice and failures).
+fn update_jitter() {
+    if !JITTER_OK.load(Ordering::Relaxed) || crate::tune::get(crate::tune::UPSCALE_JITTER) & 8 != 0 {
+        JITTER_FULL.store(0, Ordering::Relaxed);
+        return;
+    }
+    let full = wanted();
+    let s = render_scale().max(0.25);
+    let phases = ((8.0 / (s * s)).round() as u32).clamp(8, 47);
+    JITTER_PHASES.store(phases, Ordering::Relaxed);
+    if JITTER_FULL.swap(full as u8, Ordering::Relaxed) != full as u8 {
+        crate::info!("upscaler: the title's jitter {}", if full { format!("over the whole pixel in {phases} phases") } else { "as the title's (+-0.25 px, 8 phases)".into() });
+    }
+}
+
 /// At load (title_patches::apply).
 pub fn install(p: &mut crate::patch::Patcher) {
+    let scale = p.detour(SCALE_SITE.0, SCALE_SITE.1, |at| {
+        use iced_x86::code_asm::*;
+        let ef = |e: IcedError| e.to_string();
+        let mut a = CodeAssembler::new(64).map_err(ef)?;
+        let mut keep = a.create_label();
+        // (r11 is free here: the next call clobbers it.)
+        a.mov(r11, JITTER_FULL.as_ptr() as u64).map_err(ef)?;
+        a.cmp(byte_ptr(r11), 0).map_err(ef)?;
+        a.je(keep).map_err(ef)?;
+        a.mov(eax, 1).map_err(ef)?;
+        a.set_label(&mut keep).map_err(ef)?;
+        a.nop().map_err(ef)?;
+        a.assemble(at).map_err(ef)
+    });
+    let phases = p.detour(PHASES_SITE.0, PHASES_SITE.1, |at| {
+        use iced_x86::code_asm::*;
+        let ef = |e: IcedError| e.to_string();
+        let mut a = CodeAssembler::new(64).map_err(ef)?;
+        let mut keep = a.create_label();
+        a.mov(r11, JITTER_FULL.as_ptr() as u64).map_err(ef)?;
+        a.cmp(byte_ptr(r11), 0).map_err(ef)?;
+        a.je(keep).map_err(ef)?;
+        a.mov(r11, JITTER_PHASES.as_ptr() as u64).map_err(ef)?;
+        a.mov(edx, dword_ptr(r11)).map_err(ef)?;
+        a.set_label(&mut keep).map_err(ef)?;
+        a.nop().map_err(ef)?;
+        a.assemble(at).map_err(ef)
+    });
+    match scale.and(phases) {
+        Ok(_) => {
+            JITTER_OK.store(true, Ordering::Relaxed);
+            update_jitter();
+        }
+        // (Both or neither: the title's own jitter then.)
+        Err(e) => crate::warn!("upscaler: the title's jitter not widened ({e}): its own for every method"),
+    }
     let r = p.detour(SITE.0, SITE.1, |at| {
         use iced_x86::code_asm::*;
         let ef = |e: IcedError| e.to_string();
@@ -244,22 +431,34 @@ pub struct Frame<'a> {
     pub depth: &'a Img,
     /// The port's RGBA16F image it writes.
     pub output: &'a Img,
+    /// The render size (the inputs' region) and the output size.
     pub size: (u32, u32),
+    pub out_size: (u32, u32),
     pub jitter: (f32, f32),
     pub mv_scale: (f32, f32),
     pub reset: bool,
     pub dt_ms: f32,
 }
 
+/// How a backend is made: the render and output sizes and its input --
+/// the lit scene before exposure (HDR, the native modes at the title's TAA)
+/// or the finished picture (LDR, upscaling at the HUD composite).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Key {
+    pub render: (u32, u32),
+    pub output: (u32, u32),
+    pub ldr: bool,
+}
+
 trait Backend: Send {
     fn evaluate(&mut self, cb: vk::CommandBuffer, f: &Frame) -> Result<(), String>;
 }
 
-fn make(m: Method, w: u32, h: u32) -> Result<Box<dyn Backend>, String> {
+fn make(m: Method, k: Key) -> Result<Box<dyn Backend>, String> {
     match m {
-        Method::Fsr => Ok(Box::new(fsr::Fsr::new(w, h)?)),
-        Method::Dlss => Ok(Box::new(dlss::Dlss::new(w, h)?)),
-        Method::Xess => Ok(Box::new(xess::Xess::new(w, h)?)),
+        Method::Fsr => Ok(Box::new(fsr::Fsr::new(k)?)),
+        Method::Dlss => Ok(Box::new(dlss::Dlss::new(k)?)),
+        Method::Xess => Ok(Box::new(xess::Xess::new(k)?)),
         Method::Game => Err("no upscaler".into()),
     }
 }
@@ -352,17 +551,33 @@ struct Images {
     fresh: bool,
 }
 
+/// Upscaling's images: the motion vectors' copy at the render size and
+/// the output-size picture the HUD composite samples (made when that draw
+/// is recorded: its view goes into the draw's descriptors).
+struct HudImages {
+    mv: Option<Own>,
+    out: Option<(Own, bool)>,
+}
+
 #[derive(Default)]
 struct State {
     kernels: Option<Kernels>,
     images: Option<Images>,
-    backend: Option<(Method, (u32, u32), Box<dyn Backend>)>,
+    backend: Option<(Method, Key, Box<dyn Backend>)>,
     /// GPU frame of the last replaced TAA, and when.
     last: Option<(u64, std::time::Instant)>,
     frames: u64,
+    /// Upscaling: the frame the TAA pass-through prepared (its jitter, its
+    /// render size), taken by that frame's HUD composite.
+    prepared: Option<((f32, f32), (u32, u32))>,
+    /// Upscaling: the HUD composite's last frame and whether the upscaler
+    /// ran there (a frame without starts its history again).
+    hud_frames: u64,
+    reset_next: bool,
 }
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
+static HUD: Mutex<HudImages> = Mutex::new(HudImages { mv: None, out: None });
 
 /// Records the replacement of the title's TAA into `cmd` in stream order.
 /// False: not now (the dispatch runs as the title's).
@@ -372,16 +587,89 @@ pub fn record(cmd: vk::CommandBuffer, i: Inputs) -> bool {
     }
     let m = method();
     let jitter = jitter_px(i.size);
+    if upscaling() {
+        // (The motion vectors' copy, made here: its size is known now.)
+        if let Err(e) = hud_mv(i.size) {
+            crate::warn!("upscaler: the motion vectors' copy could not be made ({e}): the game's anti-aliasing for this session");
+            mark_failed(m);
+            return false;
+        }
+        TAA_FRAME.store(super::FRAMES.load(Ordering::Relaxed), Ordering::Relaxed);
+        unsafe { REC.cmd_external(cmd, move |cb| run_prepare(cb, &i, jitter)) };
+        return true;
+    }
     unsafe { REC.cmd_external(cmd, move |cb| run(cb, m, &i, jitter)) };
     true
+}
+
+/// The GPU frame (`gpu::FRAMES`, as the CP saw it) of the last TAA the
+/// pass-through replaced: a HUD composite later than the next frame finds
+/// none to take (menus, loads).
+static TAA_FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
+
+fn hud_mv(size: (u32, u32)) -> Result<(), String> {
+    let mut h = HUD.lock();
+    if h.mv.as_ref().is_some_and(|o| (o.img.width, o.img.height) == size) {
+        return Ok(());
+    }
+    if let Some(old) = h.mv.take() {
+        unsafe {
+            let _ = ctx().device.device_wait_idle();
+        }
+        old.destroy();
+    }
+    h.mv = Some(Own::new(size.0, size.1, vk::Format::R16G16_SFLOAT)?);
+    // (Its layout: GENERAL at the first copy, `run_prepare`.)
+    MV_FRESH.store(true, Ordering::Relaxed);
+    Ok(())
+}
+
+static MV_FRESH: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The HUD composite's frame sample, upscaling: records the chosen
+/// upscaler from the finished picture (`frame`, `render` its region) to the
+/// output size and returns the view the composite samples instead (None: the
+/// title's own picture and scaling).
+pub fn record_hud(cmd: vk::CommandBuffer, frame: Img, render: (u32, u32), output: (u32, u32)) -> Option<vk::ImageView> {
+    if !upscaling() || !wanted() || render == output {
+        return None;
+    }
+    let m = method();
+    let view = {
+        let mut h = HUD.lock();
+        if !h.out.as_ref().is_some_and(|(o, _)| (o.img.width, o.img.height) == output) {
+            if let Some((old, _)) = h.out.take() {
+                unsafe {
+                    let _ = ctx().device.device_wait_idle();
+                }
+                old.destroy();
+            }
+            match Own::new(output.0, output.1, vk::Format::R16G16B16A16_SFLOAT) {
+                Ok(o) => h.out = Some((o, true)),
+                Err(e) => {
+                    crate::warn!("upscaler: the output-size picture could not be made ({e}): the game's own scaling");
+                    mark_failed(m);
+                    return None;
+                }
+            }
+        }
+        h.out.as_ref().unwrap().0.img.view
+    };
+    // (A TAA replaced this frame or the one before -- the composite may be
+    // recorded by a worker after the CP passed the next frame's TAA.)
+    let taa = TAA_FRAME.load(Ordering::Relaxed);
+    let now = super::FRAMES.load(Ordering::Relaxed);
+    let with = taa != u64::MAX && now <= taa + 1;
+    unsafe { REC.cmd_external(cmd, move |cb| run_hud(cb, m, frame, render, output, with)) };
+    Some(view)
 }
 
 fn run(cb: vk::CommandBuffer, m: Method, i: &Inputs, jitter: (f32, f32)) {
     let mut g = STATE.lock();
     let st = g.get_or_insert_with(State::default);
     if let Err(e) = st.run(cb, m, i, jitter) {
-        crate::warn!("upscaler: {} failed ({e}): the game's anti-aliasing for this session", m.name());
-        FAILED.fetch_or(1 << m as u8, Ordering::Relaxed);
+        crate::warn!("upscaler: {} failed ({e}): the game's anti-aliasing for this session", m.vendor_name());
+        mark_failed(m);
         st.backend = None;
         // (This frame: the scene as it is, exposed, so the frame is whole.)
         if let Err(e) = st.plain(cb, i) {
@@ -390,9 +678,89 @@ fn run(cb: vk::CommandBuffer, m: Method, i: &Inputs, jitter: (f32, f32)) {
     }
 }
 
+/// Upscaling, at the TAA: the depth and motion vectors copied, the scene
+/// passed through (exposed, its flags kept), the frame's jitter kept for its
+/// HUD composite.
+fn run_prepare(cb: vk::CommandBuffer, i: &Inputs, jitter: (f32, f32)) {
+    let mut g = STATE.lock();
+    let st = g.get_or_insert_with(State::default);
+    if let Err(e) = st.prepare(cb, i, jitter) {
+        crate::warn!("upscaler: the pass-through failed ({e})");
+    }
+}
+
+fn run_hud(cb: vk::CommandBuffer, m: Method, frame: Img, render: (u32, u32), output: (u32, u32), with: bool) {
+    let mut g = STATE.lock();
+    let st = g.get_or_insert_with(State::default);
+    let h = HUD.lock();
+    let Some((out, fresh)) = h.out.as_ref() else { return };
+    let out = out.img;
+    let fresh = *fresh;
+    drop(h);
+    if fresh {
+        layout_general(cb, &[out.image]);
+        if let Some((_, f)) = HUD.lock().out.as_mut() {
+            *f = false;
+        }
+    }
+    let prepared = st.prepared.take();
+    let r = match (with, prepared) {
+        (true, Some((jitter, size))) if size == render => st.hud(cb, m, &frame, &out, render, output, jitter),
+        _ => {
+            st.reset_next = true;
+            blit(cb, &frame, render, &out);
+            Ok(())
+        }
+    };
+    if let Err(e) = r {
+        crate::warn!("upscaler: {} failed ({e}): the game's anti-aliasing for this session", m.vendor_name());
+        mark_failed(m);
+        st.backend = None;
+        blit(cb, &frame, render, &out);
+    }
+}
+
 fn barrier(cb: vk::CommandBuffer) {
     let mb = vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::MEMORY_WRITE).dst_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE);
     unsafe { ctx().device.cmd_pipeline_barrier(cb, vk::PipelineStageFlags::ALL_COMMANDS, vk::PipelineStageFlags::ALL_COMMANDS, vk::DependencyFlags::empty(), &[mb], &[], &[]) };
+}
+
+fn color_range() -> vk::ImageSubresourceRange {
+    vk::ImageSubresourceRange { aspect_mask: vk::ImageAspectFlags::COLOR, base_mip_level: 0, level_count: 1, base_array_layer: 0, layer_count: 1 }
+}
+
+/// New images of the port's into GENERAL layout.
+fn layout_general(cb: vk::CommandBuffer, images: &[vk::Image]) {
+    let b: Vec<vk::ImageMemoryBarrier> = images
+        .iter()
+        .map(|&image| {
+            vk::ImageMemoryBarrier::default()
+                .old_layout(vk::ImageLayout::UNDEFINED)
+                .new_layout(vk::ImageLayout::GENERAL)
+                .src_access_mask(vk::AccessFlags::empty())
+                .dst_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE)
+                .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .image(image)
+                .subresource_range(color_range())
+        })
+        .collect();
+    unsafe { ctx().device.cmd_pipeline_barrier(cb, vk::PipelineStageFlags::TOP_OF_PIPE, vk::PipelineStageFlags::ALL_COMMANDS, vk::DependencyFlags::empty(), &[], &[], &b) };
+}
+
+/// The picture's `render` region scaled smoothly over `out` (no upscaler
+/// this frame).
+fn blit(cb: vk::CommandBuffer, src: &Img, render: (u32, u32), out: &Img) {
+    barrier(cb);
+    let sub = vk::ImageSubresourceLayers { aspect_mask: vk::ImageAspectFlags::COLOR, mip_level: 0, base_array_layer: 0, layer_count: 1 };
+    let region = vk::ImageBlit {
+        src_subresource: sub,
+        src_offsets: [vk::Offset3D { x: 0, y: 0, z: 0 }, vk::Offset3D { x: render.0.min(src.width) as i32, y: render.1.min(src.height) as i32, z: 1 }],
+        dst_subresource: sub,
+        dst_offsets: [vk::Offset3D { x: 0, y: 0, z: 0 }, vk::Offset3D { x: out.width as i32, y: out.height as i32, z: 1 }],
+    };
+    unsafe { ctx().device.cmd_blit_image(cb, src.image, vk::ImageLayout::GENERAL, out.image, vk::ImageLayout::GENERAL, &[region], vk::Filter::LINEAR) };
+    barrier(cb);
 }
 
 fn image_info(view: vk::ImageView) -> vk::DescriptorImageInfo {
@@ -438,77 +806,92 @@ impl State {
     /// The new images into GENERAL layout.
     fn layouts(&mut self, cb: vk::CommandBuffer) {
         let Some(im) = self.images.as_mut().filter(|i| i.fresh) else { return };
-        let range = vk::ImageSubresourceRange { aspect_mask: vk::ImageAspectFlags::COLOR, base_mip_level: 0, level_count: 1, base_array_layer: 0, layer_count: 1 };
-        let b: Vec<vk::ImageMemoryBarrier> = [im.depth.img.image, im.output.img.image]
-            .iter()
-            .map(|&image| {
-                vk::ImageMemoryBarrier::default()
-                    .old_layout(vk::ImageLayout::UNDEFINED)
-                    .new_layout(vk::ImageLayout::GENERAL)
-                    .src_access_mask(vk::AccessFlags::empty())
-                    .dst_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE)
-                    .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                    .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                    .image(image)
-                    .subresource_range(range)
-            })
-            .collect();
-        unsafe { ctx().device.cmd_pipeline_barrier(cb, vk::PipelineStageFlags::TOP_OF_PIPE, vk::PipelineStageFlags::ALL_COMMANDS, vk::DependencyFlags::empty(), &[], &[], &b) };
+        layout_general(cb, &[im.depth.img.image, im.output.img.image]);
         im.fresh = false;
+    }
+
+    /// The backend for `m` and `k`, made anew when either changed (history
+    /// reset: true).
+    fn backend(&mut self, m: Method, k: Key) -> Result<bool, String> {
+        if self.backend.as_ref().is_some_and(|b| b.0 == m && b.1 == k) {
+            return Ok(false);
+        }
+        if self.backend.take().is_some() {
+            unsafe {
+                let _ = ctx().device.device_wait_idle();
+            }
+        }
+        let t0 = std::time::Instant::now();
+        let b = make(m, k)?;
+        crate::info!(
+            "upscaler: {} from {}x{} to {}x{}{} ({:.0} ms to set up)",
+            m.name_for(k),
+            k.render.0,
+            k.render.1,
+            k.output.0,
+            k.output.1,
+            if k.ldr { ", the finished picture" } else { "" },
+            t0.elapsed().as_secs_f64() * 1e3
+        );
+        self.backend = Some((m, k, b));
+        self.frames = 0;
+        Ok(true)
+    }
+
+    /// The time since the last upscaled frame and whether the history is
+    /// stale (a pause of the TAA: menus, loads).
+    fn timing(&mut self) -> (f32, bool) {
+        let frame = super::FRAMES.load(Ordering::Relaxed);
+        let now = std::time::Instant::now();
+        let r = match self.last {
+            Some((f, t)) => ((now - t).as_secs_f32() * 1e3, frame > f + 4),
+            None => (16.7, false),
+        };
+        self.last = Some((frame, now));
+        self.frames += 1;
+        (r.0.clamp(1.0, 100.0), r.1)
+    }
+
+    fn mv_scale(size: (u32, u32)) -> (f32, f32) {
+        let mt = crate::tune::get(crate::tune::UPSCALE_MV);
+        (if mt & 1 != 0 { size.0 as f32 } else { -(size.0 as f32) }, if mt & 2 != 0 { size.1 as f32 } else { -(size.1 as f32) })
+    }
+
+    /// The depth as R32F into the port's copy.
+    fn depth_copy(&mut self, cb: vk::CommandBuffer, i: &Inputs) -> Result<(), String> {
+        let (w, h) = i.size;
+        let c = ctx();
+        let k = &self.kernels()?.depth;
+        let (pipeline, layout) = (k.pipeline, k.layout);
+        let dst_view = self.images.as_ref().ok_or("no depth image")?.depth.img.view;
+        barrier(cb);
+        unsafe {
+            c.device.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, pipeline);
+            let src = [image_info(i.depth_view)];
+            let dst = [image_info(dst_view)];
+            let w0 = [
+                vk::WriteDescriptorSet::default().dst_binding(0).descriptor_type(vk::DescriptorType::SAMPLED_IMAGE).image_info(&src),
+                vk::WriteDescriptorSet::default().dst_binding(1).descriptor_type(vk::DescriptorType::STORAGE_IMAGE).image_info(&dst),
+            ];
+            c.push_desc.cmd_push_descriptor_set(cb, vk::PipelineBindPoint::COMPUTE, layout, 0, &w0);
+            let pc: Vec<u8> = [w, h].iter().flat_map(|v| v.to_le_bytes()).collect();
+            c.device.cmd_push_constants(cb, layout, vk::ShaderStageFlags::COMPUTE, 0, &pc);
+            c.device.cmd_dispatch(cb, w.div_ceil(8), h.div_ceil(8), 1);
+        }
+        barrier(cb);
+        Ok(())
     }
 
     fn run(&mut self, cb: vk::CommandBuffer, m: Method, i: &Inputs, jitter: (f32, f32)) -> Result<(), String> {
         let (w, h) = i.size;
         self.kernels()?;
         self.images(cb, i.size)?;
-        let mut reset = false;
-        if !self.backend.as_ref().is_some_and(|b| b.0 == m && b.1 == i.size) {
-            if self.backend.take().is_some() {
-                unsafe {
-                    let _ = ctx().device.device_wait_idle();
-                }
-            }
-            let t0 = std::time::Instant::now();
-            let b = make(m, w, h)?;
-            crate::info!("upscaler: {} at {w}x{h} ({:.0} ms to set up)", m.name(), t0.elapsed().as_secs_f64() * 1e3);
-            self.backend = Some((m, i.size, b));
-            reset = true;
-            self.frames = 0;
-        }
-        // (After a pause of the TAA -- menus, loads -- the history is stale.)
-        let frame = super::FRAMES.load(Ordering::Relaxed);
-        let now = std::time::Instant::now();
-        let dt_ms = match self.last {
-            Some((f, t)) => {
-                reset |= frame > f + 4;
-                (now - t).as_secs_f32() * 1e3
-            }
-            None => 16.7,
-        };
-        self.last = Some((frame, now));
-        self.frames += 1;
-        let c = ctx();
-        let k = self.kernels.as_ref().unwrap();
+        let mut reset = self.backend(m, Key { render: i.size, output: i.size, ldr: false })?;
+        let (dt_ms, stale) = self.timing();
+        reset |= stale;
+        self.depth_copy(cb, i)?;
         let im = self.images.as_ref().unwrap();
-        barrier(cb);
-        unsafe {
-            // The depth as R32F.
-            c.device.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, k.depth.pipeline);
-            let src = [image_info(i.depth_view)];
-            let dst = [image_info(im.depth.img.view)];
-            let w0 = [
-                vk::WriteDescriptorSet::default().dst_binding(0).descriptor_type(vk::DescriptorType::SAMPLED_IMAGE).image_info(&src),
-                vk::WriteDescriptorSet::default().dst_binding(1).descriptor_type(vk::DescriptorType::STORAGE_IMAGE).image_info(&dst),
-            ];
-            c.push_desc.cmd_push_descriptor_set(cb, vk::PipelineBindPoint::COMPUTE, k.depth.layout, 0, &w0);
-            let pc: Vec<u8> = [w, h].iter().flat_map(|v| v.to_le_bytes()).collect();
-            c.device.cmd_push_constants(cb, k.depth.layout, vk::ShaderStageFlags::COMPUTE, 0, &pc);
-            c.device.cmd_dispatch(cb, w.div_ceil(8), h.div_ceil(8), 1);
-        }
-        barrier(cb);
-        let mt = crate::tune::get(crate::tune::UPSCALE_MV);
-        let mv_scale = (if mt & 1 != 0 { w as f32 } else { -(w as f32) }, if mt & 2 != 0 { h as f32 } else { -(h as f32) });
-        let f = Frame { color: &i.color, mv: &i.mv, depth: &im.depth.img, output: &im.output.img, size: i.size, jitter, mv_scale, reset, dt_ms: dt_ms.clamp(1.0, 100.0) };
+        let f = Frame { color: &i.color, mv: &i.mv, depth: &im.depth.img, output: &im.output.img, size: i.size, out_size: i.size, jitter, mv_scale: Self::mv_scale(i.size), reset, dt_ms };
         let out = im.output.img.view;
         let (_, _, b) = self.backend.as_mut().unwrap();
         b.evaluate(cb, &f)?;
@@ -516,6 +899,61 @@ impl State {
         self.fixup(cb, out, i, 3)?;
         if self.frames <= 3 || self.frames % 3600 == 0 {
             crate::info!("upscaler: {} frame {} at {w}x{h}, jitter ({:.3}, {:.3}) px{}", m.name(), self.frames, jitter.0, jitter.1, if reset { ", history reset" } else { "" });
+        }
+        Ok(())
+    }
+
+    /// Upscaling, at the TAA (`run_prepare`).
+    fn prepare(&mut self, cb: vk::CommandBuffer, i: &Inputs, jitter: (f32, f32)) -> Result<(), String> {
+        self.kernels()?;
+        self.images(cb, i.size)?;
+        self.depth_copy(cb, i)?;
+        // The motion vectors' copy (their region).
+        let h = HUD.lock();
+        let mv = h.mv.as_ref().ok_or("no motion vectors' image")?.img;
+        drop(h);
+        if MV_FRESH.swap(false, Ordering::Relaxed) {
+            layout_general(cb, &[mv.image]);
+        }
+        let (w, hh) = (i.size.0.min(i.mv.width).min(mv.width), i.size.1.min(i.mv.height).min(mv.height));
+        let sub = vk::ImageSubresourceLayers { aspect_mask: vk::ImageAspectFlags::COLOR, mip_level: 0, base_array_layer: 0, layer_count: 1 };
+        let region = vk::ImageCopy { src_subresource: sub, src_offset: vk::Offset3D::default(), dst_subresource: sub, dst_offset: vk::Offset3D::default(), extent: vk::Extent3D { width: w, height: hh, depth: 1 } };
+        unsafe { ctx().device.cmd_copy_image(cb, i.mv.image, vk::ImageLayout::GENERAL, mv.image, vk::ImageLayout::GENERAL, &[region]) };
+        barrier(cb);
+        // The scene through, exposed, its flags kept.
+        self.fixup(cb, i.color.view, i, 3)?;
+        self.prepared = Some((jitter, i.size));
+        Ok(())
+    }
+
+    /// Upscaling, at the HUD composite: the finished picture up to the
+    /// output size.
+    #[allow(clippy::too_many_arguments)]
+    fn hud(&mut self, cb: vk::CommandBuffer, m: Method, frame: &Img, out: &Img, render: (u32, u32), output: (u32, u32), jitter: (f32, f32)) -> Result<(), String> {
+        let mut reset = self.backend(m, Key { render, output, ldr: true })?;
+        let (dt_ms, stale) = self.timing();
+        reset |= stale | std::mem::take(&mut self.reset_next);
+        let depth = self.images.as_ref().ok_or("no depth copy")?.depth.img;
+        let mv = HUD.lock().mv.as_ref().ok_or("no motion vectors' copy")?.img;
+        barrier(cb);
+        let f = Frame { color: frame, mv: &mv, depth: &depth, output: out, size: render, out_size: output, jitter, mv_scale: Self::mv_scale(render), reset, dt_ms };
+        let (_, _, b) = self.backend.as_mut().unwrap();
+        b.evaluate(cb, &f)?;
+        barrier(cb);
+        self.hud_frames += 1;
+        if self.hud_frames <= 3 || self.hud_frames % 3600 == 0 {
+            crate::info!(
+                "upscaler: {} frame {} from {}x{} to {}x{}, jitter ({:.3}, {:.3}) px{}",
+                m.name_for(Key { render, output, ldr: true }),
+                self.hud_frames,
+                render.0,
+                render.1,
+                output.0,
+                output.1,
+                jitter.0,
+                jitter.1,
+                if reset { ", history reset" } else { "" }
+            );
         }
         Ok(())
     }

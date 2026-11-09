@@ -1825,6 +1825,21 @@ fn is_shadow(k: &ImageKey) -> bool {
     matches!(k.base >> 60, 0x4 | 0x8)
 }
 
+/// The image behind a bound view of a texture at `base` (`upscale`'s
+/// inputs): an image at that base, or the shadow copy the lookup made in
+/// its place (a view of another shape or format: its base tagged), else any
+/// image holding the view.
+fn view_owner(im: &ImgState, base: u64, v: vk::ImageView) -> Option<super::upscale::Img> {
+    let found = |k: &ImageKey| {
+        let i = im.images.get(k)?;
+        i.views.iter().find(|(_, vv)| **vv == v).map(|(key, _)| super::upscale::Img { image: i.image, view: v, format: key.0, width: k.width, height: k.height })
+    };
+    [base, base ^ 0x8000_0000_0000_0000, base ^ 0x4000_0000_0000_0000]
+        .iter()
+        .find_map(|b| im.by_base.get(b)?.iter().find_map(found))
+        .or_else(|| im.images.keys().find_map(found))
+}
+
 /// Images whose contents can be rebuilt when needed again: CPU-sourced
 /// textures (re-uploaded from guest memory) and shadow copies (copied again
 /// from their render targets). Images the GPU wrote are kept: their contents
@@ -3446,7 +3461,7 @@ fn completion_thread() {
                     std::hint::spin_loop();
                 }
             }
-            if let Err(e) = unsafe { ctx().device.wait_for_fences(&[c.fence], true, 10_000_000_000) } {
+            if let Err(e) = ctx().wait_fence(c.fence, "render wait") {
                 crate::error!("render wait: {e} (GPU hang or device lost)");
                 if e == vk::Result::ERROR_DEVICE_LOST {
                     super::vk::report_device_lost();
@@ -4055,9 +4070,10 @@ fn slot_wait_split(seq: u64, fence: vk::Fence, to_done: bool) {
     while super::rec::deferred() && super::rec::submit_time(seq).is_none() && !done() {
         std::thread::yield_now();
     }
+    super::rec::wait_submitted(seq);
     let t1 = std::time::Instant::now();
     if !done() {
-        unsafe { ctx().device.wait_for_fences(&[fence], true, 10_000_000_000).ok() };
+        ctx().wait_fence(fence, "slot wait").ok();
     }
     let t2 = std::time::Instant::now();
     if to_done {
@@ -8066,7 +8082,7 @@ impl Renderer {
                     let fence = s.fence;
                     crate::thread::spin_until(std::time::Duration::from_micros(spin as u64), || unsafe { c.device.get_fence_status(fence) } != Ok(false));
                 }
-                if let Err(e) = unsafe { c.device.wait_for_fences(&[s.fence], true, 10_000_000_000) } {
+                if let Err(e) = c.wait_fence(s.fence, "render slot wait") {
                     crate::error!("render slot wait: {e} (GPU hang or device lost)");
                 }
                 super::life::done(prev);
@@ -15709,6 +15725,19 @@ impl Renderer {
             self.prof[5] += tp.elapsed();
         }
         phase!(1);
+        // (`upscale`, upscaling: the title's scaling HUD composite takes the
+        // upscaler's output-size picture 1:1 -- its picture-size constants
+        // set to that size (`Prepared::hud_sizes`); `hud_upscale` puts the
+        // picture in.)
+        if let Some(p) = ps.as_mut() {
+            if let Some(at) = p.hud_sizes.filter(|&at| at + 4 <= p.sgpr_data.len()) {
+                if super::upscale::upscaling() && super::upscale::wanted() {
+                    let (w, h) = super::vk::window::output_size();
+                    let (w, h) = (w as f32, h as f32);
+                    p.sgpr_data[at..at + 4].copy_from_slice(&[w.to_bits(), h.to_bits(), (1.0 / w).to_bits(), (1.0 / h).to_bits()]);
+                }
+            }
+        }
         let r = self.draw_body(cp, kind, count, index_addr, prim, tess, &vs, &ps, tl);
         if let Some(marks) = keep {
             self.cx.follow_stash = Some(FollowStash { vs, ps, seq: self.cx.work_seq, marks });
@@ -16276,8 +16305,21 @@ impl Renderer {
             (Some(d), Some(fs)) => Some(self.indirect_draw_fixup(&d, fs, regs.ctx(0xA102))?),
             _ => None,
         };
+        // (`upscale`, upscaling: the title's HUD composite samples the chosen
+        // upscaler's output-size picture instead of its render-size one --
+        // the upscaler recorded before the draw, outside a pass.)
+        let mut hud_swapped = false;
+        if let Some(ri) = ps.as_ref().and_then(|p| p.hud) {
+            static SEEN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            if SEEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 2 {
+                crate::info!("upscaler: the HUD composite's draw (its picture resource {ri}): upscaling {}, upscaler wanted {}", super::upscale::upscaling(), super::upscale::wanted());
+            }
+            if super::upscale::upscaling() && super::upscale::wanted() {
+                hud_swapped = self.hud_upscale(ps.as_ref().unwrap(), ri, &mut set, extent);
+            }
+        }
         // Begin rendering if attachments changed.
-        let same = self.cx.rendering.as_ref().is_some_and(|r| r.colors[..] == colors[..] && r.depth == depth);
+        let same = !hud_swapped && self.cx.rendering.as_ref().is_some_and(|r| r.colors[..] == colors[..] && r.depth == depth);
         if !same {
             self.end_rendering();
             if self.cx.barrier_needed && crate::tune::get(crate::tune::PASS_BARRIER) != 0 {
@@ -17906,6 +17948,54 @@ impl Renderer {
         Ok(true)
     }
 
+    /// Upscaling at the title's HUD composite (`Prepared::hud`: `ri` its
+    /// picture's resource): the chosen upscaler recorded from that picture
+    /// up to the composite's target size (`extent`), its output's view put in
+    /// the picture's place in `set`. False: the title's picture and scaling.
+    fn hud_upscale(&mut self, ps: &Prepared, ri: usize, set: &mut Descriptors, extent: (u32, u32)) -> bool {
+        static LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        let fail = |why: &str| {
+            if !LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                crate::warn!("upscaler: the HUD composite keeps the title's own scaling: {why}");
+            }
+            false
+        };
+        let Descriptors::Push(w) = set else { return fail("its descriptors are a set, not pushed") };
+        let Some(ResolvedRes::Image(t)) = ps.resources.get(ri) else { return fail("its picture is not an image") };
+        let t = *t;
+        let Some(binding) = ps.translated.out.bindings.iter().find(|b| b.kind == BindingKind::Image(ri)).map(|b| b.binding) else {
+            return fail("its picture has no binding");
+        };
+        let Some(pos) = w.iter().position(|e| e.0 == binding) else { return fail("its picture's binding was not written") };
+        let super::rec::DescInfo::Img(info) = w[pos].2 else { return fail("its picture's binding is not an image") };
+        let frame = view_owner(img!(self), t.base, info.image_view);
+        let Some(frame) = frame else { return fail("its picture's image was not found") };
+        let render = (t.width.min(frame.width), t.height.min(frame.height));
+        // (The output: the display target's own size -- its attachment's
+        // extent may be padded, 1920x1088 for 1080 lines.)
+        let output = super::vk::window::output_size();
+        if output.0 > extent.0 || output.1 > extent.1 {
+            return fail("the composite's target is smaller than the output size");
+        }
+        // (Our commands go outside the pass; the draw begins its own.)
+        self.end_rendering();
+        full_barrier!(self);
+        let Some(view) = super::upscale::record_hud(self.cx.cmd, frame, render, output) else { return false };
+        full_barrier!(self);
+        self.cx.bound_gfx = vk::Pipeline::null();
+        self.cx.bound_cs = vk::Pipeline::null();
+        self.cx.barrier_needed = false;
+        if let super::rec::DescInfo::Img(ref mut i) = w[pos].2 {
+            i.image_view = view;
+            i.image_layout = vk::ImageLayout::GENERAL;
+        }
+        static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        if N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 2 {
+            crate::info!("upscaler: the HUD composite (ps {:#x}) samples the upscaled picture: {}x{} {:?} up to {}x{}", ps.addr, render.0, render.1, frame.format, output.0, output.1);
+        }
+        true
+    }
+
     /// What the title's TAA dispatch bound (`Prepared::taa`; its resources: 0
     /// the scene, 1 the stencil copy, 2 the depth, 3 the exposure, 4 the
     /// motion vectors, 9 the output -- run 20261101-165346), with the images
@@ -17939,16 +18029,22 @@ impl Renderer {
         };
         let (Some(ct), Some(mt)) = (tex(0), tex(4)) else { return fail("its resources are not the expected images") };
         let im = img!(self);
-        let image = |t: &Tsharp, v: vk::ImageView| -> Option<super::upscale::Img> {
-            im.by_base.get(&t.base)?.iter().find_map(|k| {
-                let i = im.images.get(k)?;
-                i.views.iter().find(|(_, vv)| **vv == v).map(|(key, _)| super::upscale::Img { image: i.image, view: v, format: key.0, width: k.width, height: k.height })
-            })
-        };
+        let image = |t: &Tsharp, v: vk::ImageView| view_owner(im, t.base, v);
         let (Some(cv), Some(mv), Some(dv), Some(sv), Some(ov)) = (view(0, false), view(4, false), view(2, false), view(1, false), view(9, true)) else {
             return fail("a view it binds was not found");
         };
-        let (Some(color), Some(mvi)) = (image(&ct, cv), image(&mt, mv)) else { return fail("the scene's or the motion vectors' image was not found") };
+        let (Some(color), Some(mvi)) = (image(&ct, cv), image(&mt, mv)) else {
+            let describe = |t: &Tsharp, v: vk::ImageView| {
+                let keys = im.by_base.get(&t.base).map(|k| k.len()).unwrap_or(0);
+                let owner = im.images.iter().find(|(_, i)| i.views.iter().any(|(_, vv)| *vv == v)).map(|(k, _)| format!("{:#x} {}x{}", k.base, k.width, k.height));
+                format!("T# {:#x} {}x{} dfmt {}: {keys} image(s) there, the bound view's image {owner:?}", t.base, t.width, t.height, t.dfmt)
+            };
+            static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            if N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 4 {
+                crate::warn!("upscaler: TAA inputs: scene {}; motion vectors {}", describe(&ct, cv), describe(&mt, mv));
+            }
+            return fail("the scene's or the motion vectors' image was not found");
+        };
         let Some(super::rec::DescInfo::Buf(exposure)) = info(3, false) else { return fail("no exposure buffer") };
         let exposure_index = match cs.resources.get(3) {
             Some(ResolvedRes::Buffer(v)) => ((v.base & 15) / 4) as u32,

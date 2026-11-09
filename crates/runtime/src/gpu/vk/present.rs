@@ -109,6 +109,11 @@ unsafe fn create_swapchain(p: &mut Presenter) -> Result<(), String> {
         // (Reflex: its sleep and markers name this swapchain, `latency`.)
         let mut lci = vk::SwapchainLatencyCreateInfoNV::default().latency_mode_enable(true);
         let sci = if super::latency::reflex() { sci.push_next(&mut lci) } else { sci };
+        // (Windowed and borderless: the driver is not to take the screen
+        // exclusively and switch its mode; exclusive fullscreen: its choice.)
+        let exclusive = window::display_mode() == sotc_config::settings::DisplayMode::Fullscreen;
+        let mut fsi = vk::SurfaceFullScreenExclusiveInfoEXT::default().full_screen_exclusive(if exclusive { vk::FullScreenExclusiveEXT::DEFAULT } else { vk::FullScreenExclusiveEXT::DISALLOWED });
+        let sci = if c.fse { sci.push_next(&mut fsi) } else { sci };
         let mut current = super::latency::SWAPCHAIN.write();
         let sc = c.swapchain_d.create_swapchain(&sci, None).map_err(|e| format!("create swapchain: {e}"))?;
         super::latency::swapchain_created(sc, &mut current);

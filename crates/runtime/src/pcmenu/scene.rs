@@ -125,6 +125,23 @@ fn hide_arrows(o: &mut Object) -> Result<(), String> {
     Ok(())
 }
 
+/// A copy of the button template's tooltip component `c` naming text key
+/// `tip`, with a GUID of its own (derived from `salt`). None: not the
+/// expected shape (its body starts `01` and a GUID at bytes 6..23, and one
+/// string starting `UI_` names the text).
+fn tooltip_for(c: &bpdata::scene::Component, tip: &str, salt: &str) -> Option<bpdata::scene::Component> {
+    let mut t = c.clone();
+    let old = t.guid()?;
+    let new = bpdata::md5::md5(&[&old[..], salt.as_bytes(), b"/tooltip"].concat());
+    if t.data.get(6) != Some(&1) || t.data.get(7..23)? != old {
+        return None;
+    }
+    t.data[7..23].copy_from_slice(&new);
+    let key = string_value(tip);
+    let n = t.edit(&mut |_, v| as_string(v).filter(|s| s.starts_with("UI_")).map(|_| key.clone()));
+    (n == 1).then_some(t)
+}
+
 fn template<'a>(s: &'a Scene, path: &str) -> Result<&'a Object, String> {
     s.find(path).ok_or_else(|| format!("{path} not in the scene"))
 }
@@ -170,7 +187,14 @@ pub fn build(s: &mut Scene, entry: &EntrySpec, pages: &[PageSpec]) -> Result<(),
         for t in [&choice_t, &button_t] {
             crate::info!("PC menu: template tree\n{}", tree(t, 0));
         }
+        for c in button_t.comps.iter().filter(|c| c.class() == Some(CLASS_TOOLTIP)) {
+            let hex: String = c.data.iter().map(|b| format!("{b:02x}")).collect();
+            crate::info!("PC menu: the button template's tooltip component ({} bytes): {hex}", c.data.len());
+        }
     }
+    // (The button template's tooltip component: self-contained -- its key in
+    // one nested property, no references -- 145 bytes in this build.)
+    let tooltip_t = button_t.comps.iter().find(|c| c.class() == Some(CLASS_TOOLTIP)).cloned();
     // (The page's title text: a key in its screen's own components.)
     let page_title = "UI_TITLE_GAME_SETTINGS";
 
@@ -208,9 +232,19 @@ pub fn build(s: &mut Scene, entry: &EntrySpec, pages: &[PageSpec]) -> Result<(),
                 RowKind::Slider => &slider_t,
                 RowKind::Button => &button_t,
             };
-            let mut o = row(t, r, &format!("pcmenu/{}/{i}", p.name))?;
+            let salt = format!("pcmenu/{}/{i}", p.name);
+            let mut o = row(t, r, &salt)?;
             if let RowKind::Status = r.kind {
                 hide_arrows(&mut o).map_err(|e| format!("{}: {e}", r.name))?;
+            }
+            // (The title's choice rows have no tooltip -- its own Game page
+            // shows none -- its button rows do: a copy of the button
+            // template's for choice and status rows with a tooltip, so the
+            // PC rows' and the trophies' texts show.)
+            if let (Some(tip), Some(c)) = (&r.tooltip, tooltip_t.as_ref()) {
+                if !o.comps.iter().any(|c| c.class() == Some(CLASS_TOOLTIP)) {
+                    o.comps.push(tooltip_for(c, tip, &salt).ok_or_else(|| format!("{}: tooltip not made", r.name))?);
+                }
             }
             rows.push(o);
         }

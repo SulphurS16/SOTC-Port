@@ -1,13 +1,14 @@
 //! AMD FidelityFX Super Resolution through the FidelityFX API (FSR SDK
 //! 2.4.0: AMD's signed `amd_fidelityfx_loader_vk.dll`, which picks
 //! `amd_fidelityfx_upscaler_vk.dll` beside it; the API's structures as its
-//! MIT-licensed headers declare them). Native AA: render size = output size.
+//! MIT-licensed headers declare them). Native AA: render size = output size;
+//! upscaling: the finished picture (LDR, exposed) from the render size up.
 
 use ash::vk;
 use std::ffi::c_void;
 use std::sync::OnceLock;
 
-use super::{Backend, Frame, Img};
+use super::{Backend, Frame, Img, Key};
 use crate::gpu::vk::ctx;
 
 type Context = *mut c_void;
@@ -149,6 +150,13 @@ fn surface_format(f: vk::Format) -> u32 {
         vk::Format::R32_SFLOAT => 28,
         vk::Format::R32G32_SFLOAT => 6,
         vk::Format::R8G8B8A8_UNORM => 10,
+        // (The finished picture's possible formats, upscaling.)
+        vk::Format::R32G32B32A32_SFLOAT => 3,
+        vk::Format::R8G8B8A8_SRGB => 12,
+        vk::Format::B8G8R8A8_UNORM => 14,
+        vk::Format::B8G8R8A8_SRGB => 15,
+        vk::Format::B10G11R11_UFLOAT_PACK32 => 16,
+        vk::Format::A2B10G10R10_UNORM_PACK32 => 17,
         _ => 0,
     }
 }
@@ -186,7 +194,7 @@ pub struct Fsr {
 unsafe impl Send for Fsr {}
 
 impl Fsr {
-    pub fn new(w: u32, h: u32) -> Result<Fsr, String> {
+    pub fn new(k: Key) -> Result<Fsr, String> {
         let a = api()?;
         let c = ctx();
         let mut backend = CreateBackendVk {
@@ -195,11 +203,12 @@ impl Fsr {
         };
         let mut desc = CreateUpscale {
             header: Header { ty: TYPE_CREATE_UPSCALE, next: &mut backend.header },
-            // (The scene before exposure, HDR; reversed depth with an infinite
-            // far plane; the library's own exposure.)
-            flags: ENABLE_HIGH_DYNAMIC_RANGE | ENABLE_DEPTH_INVERTED | ENABLE_DEPTH_INFINITE | ENABLE_AUTO_EXPOSURE,
-            max_render: Dim { w, h },
-            max_upscale: Dim { w, h },
+            // (Native AA: the scene before exposure, HDR, the library's own
+            // exposure; upscaling: the finished picture, LDR, exposed.
+            // Reversed depth with an infinite far plane either way.)
+            flags: if k.ldr { ENABLE_DEPTH_INVERTED | ENABLE_DEPTH_INFINITE } else { ENABLE_HIGH_DYNAMIC_RANGE | ENABLE_DEPTH_INVERTED | ENABLE_DEPTH_INFINITE | ENABLE_AUTO_EXPOSURE },
+            max_render: Dim { w: k.render.0, h: k.render.1 },
+            max_upscale: Dim { w: k.output.0, h: k.output.1 },
             message: Some(message),
         };
         let mut ctx: Context = std::ptr::null_mut();
@@ -227,7 +236,7 @@ impl Backend for Fsr {
             jitter: [f.jitter.0, f.jitter.1],
             mv_scale: [f.mv_scale.0, f.mv_scale.1],
             render_size: Dim { w: f.size.0, h: f.size.1 },
-            upscale_size: Dim { w: f.size.0, h: f.size.1 },
+            upscale_size: Dim { w: f.out_size.0, h: f.out_size.1 },
             enable_sharpening: false,
             sharpness: 0.0,
             frame_time_delta: f.dt_ms,

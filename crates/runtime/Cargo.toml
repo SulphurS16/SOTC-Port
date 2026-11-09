@@ -15,6 +15,7 @@ sce-elf = { path = "../sce-elf" }
 gcn = { path = "../gcn" }
 sotc-config = { path = "../config" }
 bpdata = { path = "../bpdata" }
+sotc-trophy = { path = "../trophy" }
 parking_lot = "0.12"
 smallvec = "1.16"
 ash = { version = "0.38", default-features = false, features = ["loaded", "std", "debug"] }
@@ -38,6 +39,8 @@ windows-sys = { version = "0.61", features = [
     "Win32_System_ProcessStatus",
     "Win32_System_Console",
     "Win32_System_Threading",
+    "Win32_System_Power",
+    "Win32_System_DataExchange",
     "Win32_System_Console",
     "Win32_System_Diagnostics_Debug",
     "Win32_System_Diagnostics_ToolHelp",

@@ -21,13 +21,23 @@ fn next_id() -> i32 {
 static NET_ERRNO: AtomicI32 = AtomicI32::new(0);
 
 // ---- Locally recorded trophies (one unlocked id per line; no PSN sync).
-static TROPHY_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+/// The record's file and its ids as last read or written (the PC menu asks
+/// for them each time it draws a trophy's row).
+static TROPHIES: parking_lot::Mutex<Option<(std::path::PathBuf, Vec<i32>)>> = parking_lot::Mutex::new(None);
+
+/// The record's ids (read from its file when the file is new to the cache:
+/// the first call, or another save folder).
+fn record(g: &mut Option<(std::path::PathBuf, Vec<i32>)>) -> &mut Vec<i32> {
+    let f = super::savedata::trophy_file();
+    if g.as_ref().is_none_or(|(p, _)| *p != f) {
+        let ids = std::fs::read_to_string(&f).map(|t| t.lines().filter_map(|l| l.trim().parse().ok()).collect()).unwrap_or_default();
+        *g = Some((f, ids));
+    }
+    &mut g.as_mut().unwrap().1
+}
 
 fn trophy_unlocked() -> Vec<i32> {
-    let _g = TROPHY_LOCK.lock();
-    std::fs::read_to_string(super::savedata::trophy_file())
-        .map(|t| t.lines().filter_map(|l| l.trim().parse().ok()).collect())
-        .unwrap_or_default()
+    record(&mut TROPHIES.lock()).clone()
 }
 
 /// The trophies unlocked so far (the PC menu's achievements page).
@@ -37,13 +47,13 @@ pub fn trophies_unlocked() -> Vec<i32> {
 
 /// Records an unlock; false when it was already recorded.
 fn trophy_unlock(id: i32) -> bool {
-    let mut ids = trophy_unlocked();
+    let mut g = TROPHIES.lock();
+    let ids = record(&mut g);
     if ids.contains(&id) {
         return false;
     }
     ids.push(id);
     ids.sort();
-    let _g = TROPHY_LOCK.lock();
     let text: String = ids.iter().map(|i| format!("{i}\n")).collect();
     let f = super::savedata::trophy_file();
     let tmp = f.with_extension("tmp");
@@ -51,6 +61,19 @@ fn trophy_unlock(id: i32) -> bool {
         crate::warn!("trophy {id}: could not record the unlock in {}", f.display());
     }
     true
+}
+
+/// The platinum, as the console grants it: once every trophy that counts
+/// towards it is unlocked (TROPCONF's `pid`), recorded and shown. Its id,
+/// or -1 (SCE_NP_TROPHY_INVALID_TROPHY_ID).
+fn award_platinum() -> i32 {
+    let Some(p) = crate::achievements::platinum_due(&trophy_unlocked()) else { return -1 };
+    if !trophy_unlock(p as i32) {
+        return -1;
+    }
+    crate::info!("trophy {p} unlocked: the platinum, every trophy towards it unlocked (recorded locally only)");
+    crate::achievements::unlocked(p);
+    p as i32
 }
 
 /// Trophies in the title's set: the TROPnnn.PNG icon entries of the plain
@@ -112,6 +135,9 @@ sysv! {
     // ---- libSceNpTrophy
     fn sceNpTrophyCreateContext(ctx: *mut i32, user: i32, label: u32, opts: u64) -> i32 {
         if !ctx.is_null() { *ctx = 1; }
+        // (A record that holds the rest already -- unlocked before the port
+        // granted platinums -- gets it now.)
+        award_platinum();
         0
     }
     fn sceNpTrophyCreateHandle(h: *mut i32) -> i32 {
@@ -124,7 +150,8 @@ sysv! {
         if first && trophy >= 0 {
             crate::achievements::unlocked(trophy as u32);
         }
-        if !platinum.is_null() { *platinum = -1; }
+        let p = if first { award_platinum() } else { -1 };
+        if !platinum.is_null() { *platinum = p; }
         0
     }
     /// SceNpTrophyFlagArray (128 bits) of the locally recorded unlocks; `count`

@@ -35,6 +35,8 @@ pub struct Window {
 
 static WINDOW: OnceLock<Window> = OnceLock::new();
 pub static CLOSED: AtomicBool = AtomicBool::new(false);
+/// The game is the active app (WM_ACTIVATEAPP).
+static ACTIVE: AtomicBool = AtomicBool::new(false);
 pub static RESIZED: AtomicBool = AtomicBool::new(false);
 pub static CLIENT_W: AtomicU32 = AtomicU32::new(1280);
 pub static CLIENT_H: AtomicU32 = AtomicU32::new(720);
@@ -66,6 +68,11 @@ struct Display {
 }
 
 static DISPLAY: Mutex<Display> = Mutex::new(Display { mode: DisplayMode::Windowed, full: DisplayMode::Borderless, windowed: None, exclusive: (0, 0, 0) });
+
+/// The display mode the window is in now.
+pub fn display_mode() -> DisplayMode {
+    DISPLAY.lock().mode
+}
 
 /// Posted to the window: switch the display mode (WPARAM 0 toggle, 1
 /// windowed, 2 borderless, 3 fullscreen).
@@ -500,12 +507,27 @@ fn windowed_client(m: &Monitor) -> (i32, i32) {
 
 /// The size the game renders at (fixed when its executable loads,
 /// `title_patches::patch_render_size`, which also grows the title's
-/// render-target heap for sizes above its own 2560x1440): the setting
+/// render-target heap for sizes above its own 2560x1440): the output size,
+/// or below it by an upscaling mode's scale (`upscale::render_scale`: the
+/// title then renders and post-processes at this size, and its HUD
+/// composite -- or the chosen upscaler before it -- brings the picture up to
+/// the output size, the HUD drawn there).
+pub fn render_size() -> (u32, u32) {
+    let (w, h) = output_size();
+    let s = crate::gpu::upscale::render_scale();
+    if s >= 0.999 {
+        return (w, h);
+    }
+    sotc_config::settings::scaled_render_size((w, h), s)
+}
+
+/// The size of the picture the game shows (its display target and the
+/// buffers it flips; the render size too without upscaling): the setting
 /// `render_resolution` (development override SOTC_RENDER_SIZE), or the
 /// display -- the exclusive mode, the monitor (borderless) or the window's
 /// client area (windowed) -- in the shape of the setting `aspect_ratio` (the
 /// display's own by default).
-pub fn render_size() -> (u32, u32) {
+pub fn output_size() -> (u32, u32) {
     use sotc_config::settings::{render_size_ok, render_size_shaped};
     let dev = std::env::var("SOTC_RENDER_SIZE").ok().and_then(|v| {
         let (w, h) = v.split_once('x')?;
@@ -719,12 +741,23 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             0
         }
         WM_DISPLAYCHANGE => {
+            // (Logged: a mode change nobody asked for -- a driver taking a
+            // borderless window for exclusive fullscreen -- shows here.)
+            crate::info!("display: the monitor's mode changed to {}x{} ({} bits per pixel) in {:?} mode", lp & 0xFFFF, (lp >> 16) & 0xFFFF, wp, DISPLAY.lock().mode);
             unsafe { refit(hwnd) };
             unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
         }
         WM_ACTIVATEAPP => {
             // Exclusive fullscreen: the desktop mode while switched away.
             let active = wp != 0;
+            // (While the game is the active app the display and the PC stay
+            // awake: a pad's input does not count as the user's for
+            // Windows' idle timers -- another port issue #19's class.)
+            ACTIVE.store(active, Ordering::Relaxed);
+            unsafe {
+                use windows_sys::Win32::System::Power::{ES_CONTINUOUS, ES_DISPLAY_REQUIRED, ES_SYSTEM_REQUIRED, SetThreadExecutionState};
+                SetThreadExecutionState(if active { ES_CONTINUOUS | ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED } else { ES_CONTINUOUS });
+            }
             if DISPLAY.lock().mode == DisplayMode::Fullscreen {
                 if active {
                     unsafe {
@@ -831,6 +864,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
             unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
         }
+        // (The screen saver and the monitor's power-off ask the active
+        // window first: refused while the game is in front -- the execution
+        // state above does not stop a screen saver.)
+        WM_SYSCOMMAND if ACTIVE.load(Ordering::Relaxed) && matches!((wp & 0xFFF0) as u32, SC_SCREENSAVE | SC_MONITORPOWER) => 0,
         WM_KILLFOCUS => {
             unsafe { release() };
             clear_input();

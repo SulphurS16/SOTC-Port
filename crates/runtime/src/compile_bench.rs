@@ -75,6 +75,7 @@ fn spec(plan: &gcn::analysis::Plan, salt: u32) -> Spec {
         sgpr_stride: 0,
         uv_remap: None,
         store_changed: false,
+        lod_bias: 0,
     }
 }
 

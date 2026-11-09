@@ -209,24 +209,30 @@ fn set_hud_scale(w: u32, h: u32) {
     crate::info!("render size: the HUD kept 16:9 on the {w}x{h} frame (its sample scaled by {ku:.4} x {kv:.4})");
 }
 
-/// Whether the render size needs the title's PS4 Pro path (above 1920x1080
-/// in either direction; `hle::kernel::misc::neo_mode`).
+/// Whether the render or output size needs the title's PS4 Pro path (above
+/// 1920x1080 in either direction; `hle::kernel::misc::neo_mode`).
 pub fn wants_pro_path() -> bool {
     let (w, h) = crate::gpu::vk::window::render_size();
-    w > 1920 || h > 1080
+    let (ow, oh) = crate::gpu::vk::window::output_size();
+    w.max(ow) > 1920 || h.max(oh) > 1080
 }
 
-/// The game rendered and displayed at the chosen size instead of 1920x1080
-/// (`window::render_size`: settings.txt `render_resolution` -- `display`: the
-/// screen's or the window's --, SOTC_RENDER_SIZE): sizes up to 1920x1080
-/// through the base path's immediates, larger ones through the Pro path's.
+/// The game rendered and displayed at the chosen sizes instead of 1920x1080
+/// (`window::render_size`, `window::output_size`: settings.txt
+/// `render_resolution` -- `display`: the screen's or the window's --,
+/// SOTC_RENDER_SIZE, and `upscaling`): sizes up to 1920x1080 through the
+/// base path's immediates, larger ones through the Pro path's. The display
+/// target and its views (the buffers the title flips) take the output size,
+/// the render target the render size: the title's HUD composite scales the
+/// picture up between them (R::HudResolve samples it by UV).
 fn patch_render_size(p: &mut Patcher) {
     let (w, h) = crate::gpu::vk::window::render_size();
-    if (w, h) == (1920, 1080) {
+    let (ow, oh) = crate::gpu::vk::window::output_size();
+    if (w, h) == (1920, 1080) && (ow, oh) == (1920, 1080) {
         return;
     }
     if crate::hle::kernel::misc::neo_mode() {
-        patch_render_size_neo(p, w, h);
+        patch_render_size_neo(p, w, h, ow, oh);
         return;
     }
     let ok = SIZE_IMMS.iter().all(|&(off, op, imm, _)| {
@@ -237,12 +243,15 @@ fn patch_render_size(p: &mut Patcher) {
         crate::warn!("render size: the title's display setup is not as expected: it renders at 1920x1080");
         return;
     }
-    for &(off, _, _, width) in &SIZE_IMMS {
+    for (k, &(off, _, _, width)) in SIZE_IMMS.iter().enumerate() {
         let i = off as usize + 1;
-        p.image[i..i + 4].copy_from_slice(&(if width { w } else { h }).to_le_bytes());
+        // (The first six: the display target and its views; the last two the
+        // render target.)
+        let (vw, vh) = if k < 6 { (ow, oh) } else { (w, h) };
+        p.image[i..i + 4].copy_from_slice(&(if width { vw } else { vh }).to_le_bytes());
     }
-    set_hud_scale(w, h);
-    crate::info!("render size: the title renders and displays at {w}x{h} (its 1920x1080 replaced)");
+    set_hud_scale(ow, oh);
+    crate::info!("render size: the title renders at {w}x{h} and displays at {ow}x{oh} (its 1920x1080 replaced)");
 }
 
 /// The PS4 Pro path's sizes (`SOTC_NEO=1`): render 2560x1440 (`mov r13d`,
@@ -258,7 +267,7 @@ const NEO_SIZE_IMMS: [(u64, [u8; 2], u32, bool); 4] = [
 ];
 const DRS_BOUND: u64 = 0xf9f300;
 
-fn patch_render_size_neo(p: &mut Patcher, w: u32, h: u32) {
+fn patch_render_size_neo(p: &mut Patcher, w: u32, h: u32, ow: u32, oh: u32) {
     let bound = DRS_BOUND as usize;
     let ok = NEO_SIZE_IMMS.iter().all(|&(off, op, imm, _)| {
         let i = off as usize;
@@ -268,28 +277,32 @@ fn patch_render_size_neo(p: &mut Patcher, w: u32, h: u32) {
         crate::warn!("render size: the title's PS4 Pro display setup is not as expected: its own sizes kept");
         return;
     }
-    // (The display target: the render size too. The Pro's 3840x2160 serves its
-    // 4K output path, which the port does not take; behind a 2560x1080
-    // render it left a 16:9 target under 21:9 views, run 20261101-153814.)
-    for &(off, _, _, width) in &NEO_SIZE_IMMS {
+    // (The display target: the output size -- the render size without
+    // upscaling. The Pro's own 3840x2160 serves its 4K output path, which
+    // the port does not take; behind a 2560x1080 render it left a 16:9
+    // target under 21:9 views, run 20261101-153814.)
+    for (k, &(off, _, _, width)) in NEO_SIZE_IMMS.iter().enumerate() {
         let i = off as usize + 2;
-        p.image[i..i + 4].copy_from_slice(&(if width { w } else { h }).to_le_bytes());
+        let (vw, vh) = if k < 2 { (w, h) } else { (ow, oh) };
+        p.image[i..i + 4].copy_from_slice(&(if width { vw } else { vh }).to_le_bytes());
     }
     p.image[bound..bound + 4].copy_from_slice(&w.to_le_bytes());
     p.image[bound + 4..bound + 8].copy_from_slice(&h.to_le_bytes());
     // (The display target's two views, the buffers a 1080p TV gets: the
-    // render size, so the title's own output is at that size. A TV of more
+    // output size, so the title's own output is at that size. A TV of more
     // lines takes its 4K output path instead, which showed nothing in run
     // 20261101-151628.)
     for &(off, op, imm, width) in &SIZE_IMMS[2..6] {
         let i = off as usize;
         if p.image.get(i) == Some(&op) && p.image.get(i + 1..i + 5).is_some_and(|b| b == imm.to_le_bytes()) {
-            p.image[i + 1..i + 5].copy_from_slice(&(if width { w } else { h }).to_le_bytes());
+            p.image[i + 1..i + 5].copy_from_slice(&(if width { ow } else { oh }).to_le_bytes());
         }
     }
-    patch_rt_heap(p, w, h);
-    set_hud_scale(w, h);
-    crate::info!("render size: PS4 Pro path at {w}x{h}, fixed (its dynamic resolution's lower bound raised to it), displayed at {w}x{h}");
+    // (The heap holds the render targets; the display target is sized by
+    // the output, so the larger of the two decides.)
+    patch_rt_heap(p, w.max(ow), h.max(oh));
+    set_hud_scale(ow, oh);
+    crate::info!("render size: PS4 Pro path at {w}x{h}, fixed (its dynamic resolution's lower bound raised to it), displayed at {ow}x{oh}");
 }
 
 /// The Pro path's render-target heap ("RTAllocator"): `mov eax,23D10000h`

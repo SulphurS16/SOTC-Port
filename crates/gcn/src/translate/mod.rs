@@ -313,6 +313,11 @@ pub struct Spec {
     /// frame in which a few dozen dwords change, and every marked page goes
     /// back over the bus.
     pub store_changed: bool,
+    /// Fragment stages: a bias added to the LOD of implicit-LOD samples that
+    /// are no depth compares (f32 bits; 0 none) -- upscaling's negative
+    /// bias, log2(render / output), so textures keep the output size's
+    /// detail; explicit-LOD reads (render targets' mip chains) unchanged.
+    pub lod_bias: u32,
 }
 
 /// Clip/cull distances of a vertex shader's extra position exports
@@ -2500,6 +2505,7 @@ mod tests {
             uv_remap: None,
             page_marks: 1,
             store_changed: false,
+            lod_bias: 0,
         }
     }
 

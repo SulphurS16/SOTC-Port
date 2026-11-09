@@ -176,6 +176,7 @@ fn spec(plan: &gcn::analysis::Plan, page_marks: u8) -> Spec {
         sgpr_stride: 0,
         uv_remap: None,
         store_changed: false,
+        lod_bias: 0,
     }
 }
 

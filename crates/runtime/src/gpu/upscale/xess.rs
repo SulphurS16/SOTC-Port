@@ -1,5 +1,7 @@
 //! Intel XeSS Super Resolution at the render size (XeSS Native AA: quality
-//! setting AA) through Intel's `libxess.dll` (XeSS SDK 3.0.2's Vulkan API, its
+//! setting AA) or upscaling (the preset whose input range holds the render
+//! size: `xessGetOptimalInputResolution`) through Intel's `libxess.dll`
+//! (XeSS SDK 3.0.2's Vulkan API, its
 //! structures as its headers declare them). It asks for its own instance and
 //! device extensions and features (`extensions`, `device_features`), and
 //! takes its inputs in SHADER_READ_ONLY_OPTIMAL (transitioned around its
@@ -9,11 +11,15 @@ use ash::vk;
 use std::ffi::{c_char, c_void, CString};
 use std::sync::OnceLock;
 
-use super::{Backend, Frame, Img};
+use super::{Backend, Frame, Img, Key};
 use crate::gpu::vk::ctx;
 
 const QUALITY_AA: u32 = 106;
+/// The presets from 3x (ultra performance, 100) to 1.3x (ultra quality
+/// plus, 105).
+const QUALITY_PRESETS: std::ops::RangeInclusive<u32> = 100..=105;
 const FLAG_INVERTED_DEPTH: u32 = 1 << 1;
+const FLAG_LDR_INPUT_COLOR: u32 = 1 << 6;
 const FLAG_ENABLE_AUTOEXPOSURE: u32 = 1 << 8;
 
 type Context = *mut c_void;
@@ -26,6 +32,7 @@ struct Api {
     init: unsafe extern "C" fn(Context, *const InitParams) -> i32,
     execute: unsafe extern "C" fn(Context, vk::CommandBuffer, *const ExecParams) -> i32,
     set_velocity_scale: unsafe extern "C" fn(Context, f32, f32) -> i32,
+    optimal_input: unsafe extern "C" fn(Context, *const [u32; 2], u32, *mut [u32; 2], *mut [u32; 2], *mut [u32; 2]) -> i32,
     destroy: unsafe extern "C" fn(Context) -> i32,
 }
 
@@ -46,6 +53,7 @@ fn api() -> Result<&'static Api, String> {
             init: std::mem::transmute(s("xessVKInit")?),
             execute: std::mem::transmute(s("xessVKExecute")?),
             set_velocity_scale: std::mem::transmute(s("xessSetVelocityScale")?),
+            optimal_input: std::mem::transmute(s("xessGetOptimalInputResolution")?),
             destroy: std::mem::transmute(s("xessDestroyContext")?),
         })
     })
@@ -160,7 +168,7 @@ pub struct Xess {
 unsafe impl Send for Xess {}
 
 impl Xess {
-    pub fn new(w: u32, h: u32) -> Result<Xess, String> {
+    pub fn new(k: Key) -> Result<Xess, String> {
         let a = api()?;
         let c = ctx();
         let mut x: Context = std::ptr::null_mut();
@@ -168,10 +176,39 @@ impl Xess {
         if r != 0 || x.is_null() {
             return Err(format!("xessVKCreateContext returned {r}"));
         }
+        // (Upscaling: the preset whose input range holds the render size,
+        // the nearest optimum first.)
+        let quality = if k.render == k.output {
+            QUALITY_AA
+        } else {
+            let out = [k.output.0, k.output.1];
+            let mut best: Option<(u32, u32)> = None;
+            for q in QUALITY_PRESETS {
+                let (mut opt, mut min, mut max) = ([0u32; 2], [0u32; 2], [0u32; 2]);
+                if unsafe { (a.optimal_input)(x, &out, q, &mut opt, &mut min, &mut max) } != 0 {
+                    continue;
+                }
+                if (min[0]..=max[0]).contains(&k.render.0) && (min[1]..=max[1]).contains(&k.render.1) {
+                    let d = opt[0].abs_diff(k.render.0);
+                    if best.is_none_or(|(_, bd)| d < bd) {
+                        best = Some((q, d));
+                    }
+                }
+            }
+            match best {
+                Some((q, _)) => q,
+                None => {
+                    unsafe { (a.destroy)(x) };
+                    return Err(format!("no XeSS preset takes {}x{} up to {}x{}", k.render.0, k.render.1, k.output.0, k.output.1));
+                }
+            }
+        };
         let p = InitParams {
-            output: [w, h],
-            quality: QUALITY_AA,
-            flags: FLAG_INVERTED_DEPTH | FLAG_ENABLE_AUTOEXPOSURE,
+            output: [k.output.0, k.output.1],
+            quality,
+            // (Native AA: the scene before exposure, XeSS's own exposure;
+            // upscaling: the finished picture, LDR.)
+            flags: if k.ldr { FLAG_INVERTED_DEPTH | FLAG_LDR_INPUT_COLOR } else { FLAG_INVERTED_DEPTH | FLAG_ENABLE_AUTOEXPOSURE },
             creation_node_mask: 1,
             visible_node_mask: 1,
             temp_buffer_heap: vk::DeviceMemory::null(),

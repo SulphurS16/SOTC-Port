@@ -114,6 +114,59 @@ impl AntiAliasing {
     }
 }
 
+/// Upscaling: the game renders below the output size and the anti-aliasing
+/// choice brings the picture up (DLSS, FSR or XeSS; the game's own TAA: its
+/// own smooth scaling), the HUD and menus drawn at the output size. Native:
+/// the render size is the output size (DLAA, FSR and XeSS Native AA).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Upscaling {
+    Native,
+    UltraQuality,
+    Quality,
+    Balanced,
+    Performance,
+    UltraPerformance,
+}
+
+impl Upscaling {
+    pub const ALL: [Upscaling; 6] = [Upscaling::Native, Upscaling::UltraQuality, Upscaling::Quality, Upscaling::Balanced, Upscaling::Performance, Upscaling::UltraPerformance];
+
+    pub fn key(self) -> &'static str {
+        match self {
+            Upscaling::Native => "native",
+            Upscaling::UltraQuality => "ultra_quality",
+            Upscaling::Quality => "quality",
+            Upscaling::Balanced => "balanced",
+            Upscaling::Performance => "performance",
+            Upscaling::UltraPerformance => "ultra_performance",
+        }
+    }
+
+    /// The render size's fraction of the output size, per side (the
+    /// vendors' common ratios: 1.3x, 1.5x, 1.72x, 2x and 3x).
+    pub fn scale(self) -> f32 {
+        match self {
+            Upscaling::Native => 1.0,
+            Upscaling::UltraQuality => 0.77,
+            Upscaling::Quality => 0.667,
+            Upscaling::Balanced => 0.58,
+            Upscaling::Performance => 0.5,
+            Upscaling::UltraPerformance => 0.333,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Upscaling::Native => "Native",
+            Upscaling::UltraQuality => "Ultra Quality",
+            Upscaling::Quality => "Quality",
+            Upscaling::Balanced => "Balanced",
+            Upscaling::Performance => "Performance",
+            Upscaling::UltraPerformance => "Ultra Performance",
+        }
+    }
+}
+
 /// A quality level of the game's own settings: below the PS4's, the PS4's,
 /// or above it (`detail`, `shadows`; the runtime's `quality` turns them into
 /// the title's console variables).
@@ -358,6 +411,15 @@ pub fn render_size_ok((w, h): (u32, u32)) -> bool {
     (RENDER_MIN.0..=RENDER_MAX.0).contains(&w) && (RENDER_MIN.1..=RENDER_MAX.1).contains(&h)
 }
 
+/// The render size below `output` by `scale` (an upscaling mode): its width
+/// a multiple of 16 and its height even, the output's shape kept, within the
+/// accepted range.
+pub fn scaled_render_size(output: (u32, u32), scale: f32) -> (u32, u32) {
+    let w = ((output.0 as f32 * scale).round() as u32 & !15).clamp(RENDER_MIN.0, output.0.max(RENDER_MIN.0));
+    let h = (((w as u64 * output.1 as u64) / output.0.max(1) as u64) as u32 & !1).clamp(RENDER_MIN.1, output.1.max(RENDER_MIN.1));
+    (w, h)
+}
+
 /// The render size for a display area (`render_resolution = display`): the
 /// largest 16:9 size inside it in the accepted range, its width a multiple
 /// of 16 and its height even (as in all the game's own display modes).
@@ -431,12 +493,16 @@ pub struct Settings {
     pub depth_of_field: bool,
     pub bloom: bool,
     pub anti_aliasing: AntiAliasing,
+    /// Rendering below the output size, brought up by `anti_aliasing`.
+    pub upscaling: Upscaling,
     /// Anisotropic filtering forced on the game's textures: 2-16, 0 the game's own.
     pub texture_filtering: u32,
     /// Level of detail: how far finer models and textures reach.
     pub detail: Quality,
     /// Sun shadows: how far they reach and their resolution.
     pub shadows: Quality,
+    /// Hidden trophies' names and details shown before they are unlocked.
+    pub hidden_trophies: bool,
     /// Timestamped copies of the saves the game writes.
     pub save_backups: bool,
     /// Where `saves` and `save-backups` live; None: the user folder.
@@ -479,9 +545,11 @@ impl Default for Settings {
             depth_of_field: true,
             bloom: true,
             anti_aliasing: AntiAliasing::Game,
+            upscaling: Upscaling::Native,
             texture_filtering: 0,
             detail: Quality::Ps4,
             shadows: Quality::Ps4,
+            hidden_trophies: false,
             save_backups: true,
             save_dir: None,
             language: Language::English,
@@ -571,9 +639,17 @@ motion_blur = on
 film_grain = on
 depth_of_field = on
 bloom = on
-# Anti-aliasing: game (its own temporal AA), fsr, dlss or xess -- at the same
-# render resolution (image quality, not frame rate).
+# Anti-aliasing: game (its own temporal AA), fsr (AMD FSR), dlss (NVIDIA
+# DLSS; needs an RTX card and NVIDIA's nvngx_dlss.dll in the upscalers
+# folder) or xess (Intel XeSS).
 anti_aliasing = game
+# Upscaling (set when the game starts): native (the game renders at the
+# output size: DLAA, FSR Native AA, XeSS Native AA) or below it, brought up
+# by the anti-aliasing choice -- ultra_quality (77% per side), quality (67%),
+# balanced (58%), performance (50%) or ultra_performance (33%). Faster, a
+# little softer; the menus and HUD stay sharp. With the game's TAA: its own
+# smooth scaling.
+upscaling = native
 # Texture filtering: game (as on the PS4) or 2x, 4x, 8x, 16x anisotropic
 # filtering (sharper textures at an angle; 16x costs a little GPU time).
 texture_filtering = game
@@ -581,6 +657,9 @@ texture_filtering = game
 # finer models further away; shadows further and sharper -- more GPU time).
 detail = ps4
 shadows = ps4
+# Achievements: the names and details of hidden trophies before they are
+# unlocked -- hide (as on the PS4) or show.
+hidden_trophies = hide
 # Copies of the saves the game writes, with their date and time, in
 # save-backups beside the saves (the newest 20 kept): on or off.
 save_backups = on
@@ -746,10 +825,19 @@ impl Settings {
                     Some(&a) => s.anti_aliasing = a,
                     None => errs.push(bad("game, fsr, dlss or xess")),
                 },
+                "upscaling" => match Upscaling::ALL.iter().find(|u| u.key() == lv.replace(' ', "_")) {
+                    Some(&u) => s.upscaling = u,
+                    None => errs.push(bad("native, ultra_quality, quality, balanced, performance or ultra_performance")),
+                },
                 "save_backups" => match lv.as_str() {
                     "on" => s.save_backups = true,
                     "off" => s.save_backups = false,
                     _ => errs.push(bad("on or off")),
+                },
+                "hidden_trophies" => match lv.as_str() {
+                    "hide" | "hidden" | "off" => s.hidden_trophies = false,
+                    "show" | "shown" | "on" => s.hidden_trophies = true,
+                    _ => errs.push(bad("hide or show")),
                 },
                 "save_dir" => s.save_dir = (!v.is_empty()).then(|| PathBuf::from(v)),
                 "detail" | "shadows" => match Quality::ALL.iter().find(|q| q.key() == lv) {
@@ -839,9 +927,11 @@ impl Settings {
         f.set("depth_of_field", on_off(self.depth_of_field));
         f.set("bloom", on_off(self.bloom));
         f.set("anti_aliasing", self.anti_aliasing.key());
+        f.set("upscaling", self.upscaling.key());
         f.set("texture_filtering", &if self.texture_filtering == 0 { "game".to_string() } else { format!("{}x", self.texture_filtering) });
         f.set("detail", self.detail.key());
         f.set("shadows", self.shadows.key());
+        f.set("hidden_trophies", if self.hidden_trophies { "show" } else { "hide" });
         f.set("save_backups", on_off(self.save_backups));
         f.set("save_dir", &self.save_dir.as_ref().map(|p| p.display().to_string()).unwrap_or_default());
         f.set("language", self.language.key());
@@ -936,6 +1026,15 @@ mod tests {
         assert_eq!(render_size_shaped(3840, 2160, Some((32, 9))), (3840, 1080));
         assert_eq!(render_size_shaped(3440, 1440, Some((16, 9))), (2560, 1440));
         assert_eq!(render_size_shaped(1920, 1200, Some((16, 10))), (1920, 1200));
+        // Upscaling's render sizes: the output's shape, width a multiple of
+        // 16, at least the accepted minimum.
+        assert_eq!(scaled_render_size((1920, 1080), Upscaling::Quality.scale()), (1280, 720));
+        assert_eq!(scaled_render_size((1920, 1080), Upscaling::Performance.scale()), (960, 540));
+        assert_eq!(scaled_render_size((1920, 1080), Upscaling::UltraPerformance.scale()), (640, 360));
+        assert_eq!(scaled_render_size((1920, 1080), Upscaling::Balanced.scale()), (1104, 620));
+        assert_eq!(scaled_render_size((3840, 2160), Upscaling::Quality.scale()), (2560, 1440));
+        assert_eq!(scaled_render_size((2560, 1080), Upscaling::Quality.scale()), (1696, 714));
+        assert_eq!(scaled_render_size((1280, 720), Upscaling::UltraPerformance.scale()), (640, 360));
         // Automatic windows render 1:1 (work areas of 2560x1440, 1920x1080
         // and 1366x768 screens).
         let s = Settings::default();
@@ -964,9 +1063,11 @@ mod tests {
             motion_blur: false,
             bloom: false,
             anti_aliasing: AntiAliasing::Fsr,
+            upscaling: Upscaling::Balanced,
             detail: Quality::Ultra,
             shadows: Quality::Low,
             game_dir: Some(PathBuf::from(r"E:\Games\CUSA08809")),
+            hidden_trophies: true,
             save_backups: false,
             low_latency: LowLatency::Boost,
             button_prompts: ButtonPrompts::Keyboard,

@@ -1020,6 +1020,20 @@ pub struct Prepared {
     /// The title's temporal AA (its program's marker `s_mov_b32 m0,
     /// 0xa402ddac`): replaced by an upscaler when one is chosen (`upscale`).
     pub taa: bool,
+    /// The title's HUD composite (R::HudResolve): the picture's resource
+    /// index. Its pixel shader at the render size (marker `s_mov_b32 m0,
+    /// 0x1adda495`; the HUD's image_sample at 0x54, the picture's at 0x64),
+    /// or below the output size (marker 0x9e6767fc: the picture scaled up
+    /// by a 5-tap Catmull-Rom filter with a luma clamp -- image_sample_lz at
+    /// 0x1b4.. -- the HUD's sample at 0x1f4). With upscaling the picture
+    /// sample takes the chosen upscaler's output-size picture
+    /// (`upscale::record_hud`).
+    pub hud: Option<usize>,
+    /// The scaling composite's picture size constants (s16..s19: width,
+    /// height, 1/width, 1/height, a scalar load at 0x24): their index in
+    /// `sgpr_data`. Set to the output size with an upscaler's picture, the
+    /// filter's taps fall on its texels and it copies them 1:1.
+    pub hud_sizes: Option<usize>,
     /// `Spec::sgpr_stride`.
     pub sgpr_stride: u32,
 }
@@ -1727,9 +1741,22 @@ pub fn prepare_tess(sr: &StageRegs, mut tess: TessSpec) -> Result<Prepared, Stri
         page_marks: crate::tune::get(crate::tune::PAGE_MARKS).clamp(0, 3) as u8,
         uv_remap: None,
         store_changed: matches!(analyzed.utility, Some(Utility::Pattern { .. })) && crate::tune::get(crate::tune::STORE_CHANGED) != 0,
+        lod_bias: 0,
     };
     match sr.stage {
         Stage::Fragment => {
+            // (Only programs with implicit-LOD texture reads that are no
+            // depth compares -- image_sample, _cl, _b, _b_cl and their _o
+            // forms -- take upscaling's bias: the others keep their keys.)
+            let implicit = code.iter().any(|i| {
+                matches!(i.enc, gcn::Enc::Mimg) && (32..64).contains(&i.op) && {
+                    let b = (i.op - 32) & 15;
+                    b < 8 && matches!(b & 7, 0 | 1 | 5 | 6)
+                }
+            });
+            if implicit {
+                spec.lod_bias = super::upscale::lod_bias_bits();
+            }
             spec.ps_input_addr = r.ctx(0xA1B4);
             let num_interp = r.ctx(0xA1B6) & 0x3F;
             spec.ps_inputs.reserve_exact(num_interp.min(32) as usize);
@@ -1945,8 +1972,26 @@ pub fn prepare_tess(sr: &StageRegs, mut tess: TessSpec) -> Result<Prepared, Stri
         }
     }
     let taa = sr.stage == Stage::Compute && code.get(1).is_some_and(|i| i.w0 == 0xBEFC_03FF && i.lit == Some(0xA402_DDAC));
+    // (The HUD composites: the picture's sample, and the scaling one's size
+    // constants -- their scalar load's dwords in `sgpr_data`.)
+    let marker = (sr.stage == Stage::Fragment).then(|| code.get(1).filter(|i| i.w0 == 0xBEFC_03FF).and_then(|i| i.lit)).flatten();
+    let image_at = |pc: u32| plan.inst_res.get(&pc).map(|r| r.0).filter(|&r| matches!(resources.get(r), Some(ResolvedRes::Image(_))));
+    let (hud, hud_sizes) = match marker {
+        Some(0x1ADD_A495) => (image_at(0x64), None),
+        Some(0x9E67_67FC) => {
+            let sizes = plan.inst_load.get(&0x24).copied().filter(|&k| plan.loads.get(k).is_some_and(|l| l.dwords == 4)).map(|k| translate::SGPR_DATA_USER as usize + plan.loads[..k].iter().map(|l| l.dwords as usize).sum::<usize>());
+            (image_at(0x1b4), sizes)
+        }
+        _ => (None, None),
+    };
+    if marker.is_some_and(|m| m == 0x1ADD_A495 || m == 0x9E67_67FC) {
+        static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        if N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 4 {
+            crate::info!("ps {addr:#x}: the HUD composite ({:#x}); its picture's resource {hud:?}, size constants at {hud_sizes:?}", marker.unwrap_or(0));
+        }
+    }
     let sgpr_stride = spec_stride;
-    Ok(Prepared { stage: sr.stage, addr, translated, resources, sgpr_data, info, mem_reads, code_hash, scatter, sparse_writes: None, utility, tess: tess.role, ring_bytes, user_refs: analyzed.user_refs, taa, sgpr_stride })
+    Ok(Prepared { stage: sr.stage, addr, translated, resources, sgpr_data, info, mem_reads, code_hash, scatter, sparse_writes: None, utility, tess: tess.role, ring_bytes, user_refs: analyzed.user_refs, taa, hud, hud_sizes, sgpr_stride })
 }
 
 #[cfg(test)]

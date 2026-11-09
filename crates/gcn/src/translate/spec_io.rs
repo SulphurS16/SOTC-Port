@@ -206,6 +206,7 @@ impl Spec {
         }
         w.u32(self.sgpr_stride);
         w.bool(self.store_changed);
+        w.u32(self.lod_bias);
     }
 
     /// The specialization `encode` wrote, or None for bytes it did not.
@@ -295,6 +296,7 @@ impl Spec {
         let uv_remap = if !r.0.is_empty() && r.bool()? { Some((r.u32()?, [r.u32()?, r.u32()?])) } else { None };
         let sgpr_stride = if r.0.is_empty() { 0 } else { r.u32()? };
         let store_changed = !r.0.is_empty() && r.bool()?;
+        let lod_bias = if r.0.is_empty() { 0 } else { r.u32()? };
         Some(Spec {
             stage,
             user_sgprs,
@@ -335,6 +337,7 @@ impl Spec {
             sgpr_stride,
             uv_remap,
             store_changed,
+            lod_bias,
         })
     }
 }
@@ -385,21 +388,28 @@ mod tests {
             sgpr_stride: 0,
             uv_remap: None,
             store_changed: false,
+            lod_bias: 0,
         };
         let mut b = Vec::new();
         spec.encode(&mut b);
         let mut r = Reader(&b);
         assert_eq!(Spec::decode(&mut r).as_ref(), Some(&spec));
         assert!(r.0.is_empty());
-        // A record written before `store_changed` (the last byte),
-        // `sgpr_stride` (the dword before), `uv_remap` (its flag byte) and
-        // `uniform_lanes` too: read with the defaults; cut shorter or with a
-        // bad tag: no specialization.
-        assert_eq!(Spec::decode(&mut Reader(&b[..b.len() - 1])), Some(spec.clone()));
+        // A record written before `lod_bias` (the last dword),
+        // `store_changed` (the byte before), `sgpr_stride` (the dword
+        // before), `uv_remap` (its flag byte) and `uniform_lanes` too: read
+        // with the defaults; cut shorter or with a bad tag: no
+        // specialization.
+        assert_eq!(Spec::decode(&mut Reader(&b[..b.len() - 4])), Some(spec.clone()));
         assert_eq!(Spec::decode(&mut Reader(&b[..b.len() - 5])), Some(spec.clone()));
-        assert_eq!(Spec::decode(&mut Reader(&b[..b.len() - 6])), Some(spec.clone()));
-        assert_eq!(Spec::decode(&mut Reader(&b[..b.len() - 7])), Some(Spec { uniform_lanes: true, ..spec.clone() }));
-        assert!(Spec::decode(&mut Reader(&b[..b.len() - 8])).is_none());
+        assert_eq!(Spec::decode(&mut Reader(&b[..b.len() - 9])), Some(spec.clone()));
+        assert_eq!(Spec::decode(&mut Reader(&b[..b.len() - 10])), Some(spec.clone()));
+        assert_eq!(Spec::decode(&mut Reader(&b[..b.len() - 11])), Some(Spec { uniform_lanes: true, ..spec.clone() }));
+        assert!(Spec::decode(&mut Reader(&b[..b.len() - 12])).is_none());
+        let biased = Spec { lod_bias: (-1.0f32).to_bits(), ..spec.clone() };
+        let mut b3 = Vec::new();
+        biased.encode(&mut b3);
+        assert_eq!(Spec::decode(&mut Reader(&b3)), Some(biased));
         let remap = Spec { uv_remap: Some((0x54, [1.333f32.to_bits(), 1f32.to_bits()])), ..spec.clone() };
         let mut b2 = Vec::new();
         remap.encode(&mut b2);

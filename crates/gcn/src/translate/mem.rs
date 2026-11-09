@@ -1671,8 +1671,21 @@ fn sample(tr: &mut T, ins: &Inst, image: Word, img_ty: Word, si: Option<usize>, 
         operands.push(Operand::IdRef(lod));
         explicit = true;
     } else {
-        if let Some(bv) = bias {
-            let bf = tr.to_f(bv)?;
+        // (`Spec::lod_bias`: upscaling's bias, on top of the shader's own,
+        // for the texture reads that pick their level -- not gathers or
+        // depth compares.)
+        let extra = (tr.spec.lod_bias != 0 && !gather && zcmp.is_none()).then(|| f32::from_bits(tr.spec.lod_bias));
+        let bf = match (bias, extra) {
+            (Some(bv), Some(x)) => {
+                let b = tr.to_f(bv)?;
+                let k = tr.f(x);
+                Some(e(tr.b.f_add(tr.t.f32, None, b, k))?)
+            }
+            (Some(bv), None) => Some(tr.to_f(bv)?),
+            (None, Some(x)) => Some(tr.f(x)),
+            (None, None) => None,
+        };
+        if let Some(bf) = bf {
             mask |= ImageOperands::BIAS;
             operands.insert(0, Operand::IdRef(bf));
         }

@@ -20,7 +20,7 @@ pub mod scene;
 
 use crate::hle::kernel::vpak;
 use parking_lot::Mutex;
-use sotc_config::settings::{AntiAliasing, Aspect, FOV_MAX, FOV_MIN};
+use sotc_config::settings::{AntiAliasing, Aspect, Upscaling, FOV_MAX, FOV_MIN};
 use std::sync::OnceLock;
 
 /// The title's UI string tables (`text/common/_cmn/ui.<lang>.ctxt`, pakN).
@@ -88,6 +88,45 @@ pub struct Menu {
     values: Mutex<Vec<u32>>,
     /// Each input's text key, by its input.txt name.
     input_keys: std::collections::HashMap<String, String>,
+    /// Hidden trophies' rows: (trophy, label key, tooltip key); each key's
+    /// shown text under the same key + `_SHOWN`.
+    hidden: Vec<(u32, String, String)>,
+}
+
+/// String keys the title's text lookup answers with another key's text
+/// (`hooks`: its entry compares the key hash with each pair's first and
+/// takes the second): a hidden trophy's label and tooltip, the hidden
+/// text's key while hidden, its shown text's once unlocked or with
+/// `hidden_trophies = show`. [count, (from, to)...]; the count is set once,
+/// after the pairs.
+pub static REDIRECTS: [std::sync::atomic::AtomicU32; 1 + 2 * MAX_REDIRECTS] = [const { std::sync::atomic::AtomicU32::new(0) }; 1 + 2 * MAX_REDIRECTS];
+pub const MAX_REDIRECTS: usize = 128;
+
+/// `hidden_trophies` as the menu last set it.
+static SHOW_HIDDEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The hidden rows' texts for the trophies unlocked now and the setting:
+/// after an unlock, a change of the setting, and once at the start.
+pub fn trophies_changed() {
+    use std::sync::atomic::Ordering;
+    let Some(m) = menu() else { return };
+    let unlocked = crate::hle::libs::online::trophies_unlocked();
+    let show = SHOW_HIDDEN.load(Ordering::Relaxed);
+    let mut n = 0;
+    for (id, label, tip) in &m.hidden {
+        let open = show || unlocked.contains(&(*id as i32));
+        for key in [label, tip] {
+            if n >= MAX_REDIRECTS {
+                break;
+            }
+            let from = bpdata::ctxt::fnv1a(key);
+            let to = if open { bpdata::ctxt::fnv1a(&format!("{key}_SHOWN")) } else { from };
+            REDIRECTS[1 + 2 * n].store(from, Ordering::Relaxed);
+            REDIRECTS[2 + 2 * n].store(to, Ordering::Release);
+            n += 1;
+        }
+    }
+    REDIRECTS[0].store(n as u32, Ordering::Release);
 }
 
 static MENU: OnceLock<Menu> = OnceLock::new();
@@ -232,7 +271,7 @@ fn build() -> Menu {
         Effect::Now,
     ));
     let mut res = vals(&[("desktop", "Desktop")]);
-    res.extend(sizes.iter().map(|(w, h)| (format!("{w}x{h}"), format!("{w} × {h}"))));
+    res.extend(sizes.iter().map(|(w, h)| (format!("{w}x{h}"), format!("{w} x {h}"))));
     let res = with_current(res, cur(&b, "resolution").as_deref());
     pc.push(b.choice("resolution", "Full Screen Resolution", Some("The screen's mode in exclusive full screen."), &res, Effect::Now));
     let mut hz = vals(&[("desktop", "Desktop")]);
@@ -241,13 +280,13 @@ fn build() -> Menu {
     pc.push(b.choice("refresh_rate", "Refresh Rate", Some("The screen's refresh rate in exclusive full screen."), &hz, Effect::Now));
     let mut rr = vals(&[("display", "Display")]);
     for (w, h) in [(1280, 720), (1600, 900), (1920, 1080), (2560, 1440), (3200, 1800), (3840, 2160)] {
-        rr.push((format!("{w}x{h}"), format!("{w} × {h}")));
+        rr.push((format!("{w}x{h}"), format!("{w} x {h}")));
     }
     let rr = with_current(rr, cur(&b, "render_resolution").as_deref());
     pc.push(b.choice(
         "render_resolution",
         "Render Resolution",
-        Some("The resolution the game draws at. Display: the screen's or the window's own."),
+        Some("The resolution of the game's picture. Display: the screen's or the window's own. With Upscaling the game renders below it and the anti-aliasing choice brings the picture up to it."),
         &rr,
         Effect::Restart,
     ));
@@ -290,24 +329,53 @@ fn build() -> Menu {
         &vals(&[("auto", "Auto"), ("stereo", "Stereo"), ("7.1", "7.1 Surround")]),
         Effect::Now,
     ));
+    // (Only the upscalers this PC can run, as far as can be told before
+    // their first use: `upscale::available`.)
+    let mut missing = Vec::new();
     let aa: Vec<(String, String)> = AntiAliasing::ALL
         .iter()
+        .filter(|a| match crate::gpu::upscale::available(crate::gpu::upscale::Method::from_setting(**a)) {
+            Ok(()) => true,
+            Err(why) => {
+                missing.push(why);
+                false
+            }
+        })
         .map(|a| {
             let t = match a {
                 AntiAliasing::Game => "Game (TAA)",
-                AntiAliasing::Fsr => "AMD FSR Native AA",
-                AntiAliasing::Dlss => "NVIDIA DLAA",
-                AntiAliasing::Xess => "Intel XeSS Native AA",
+                AntiAliasing::Fsr => "AMD FSR",
+                AntiAliasing::Dlss => "NVIDIA DLSS",
+                AntiAliasing::Xess => "Intel XeSS",
             };
             (a.key().to_string(), t.to_string())
         })
         .collect();
+    for why in &missing {
+        crate::info!("PC menu: anti-aliasing: {why}: not listed");
+    }
+    let aa = with_current(aa, cur(&b, "anti_aliasing").as_deref());
     pc.push(b.choice(
         "anti_aliasing",
         "Anti-Aliasing",
-        Some("The game's own temporal anti-aliasing or an upscaler's, at the same render resolution: image quality, not frame rate. Each needs its maker's library in the upscalers folder; DLAA an NVIDIA RTX card."),
+        Some(
+            "The game's own temporal anti-aliasing, or NVIDIA DLSS, AMD FSR or Intel XeSS in its place (at Native upscaling: DLAA, FSR Native AA, XeSS Native AA). DLSS needs an NVIDIA RTX card and NVIDIA's nvngx_dlss.dll in the upscalers folder (not included; see the readme).",
+        ),
         &aa,
         Effect::Now,
+    ));
+    let ups: Vec<(String, String)> = Upscaling::ALL
+        .iter()
+        .map(|u| (u.key().to_string(), if *u == Upscaling::Native { u.label().to_string() } else { format!("{} ({:.0}%)", u.label(), u.scale() * 100.0) }))
+        .collect();
+    pc.push(b.choice(
+        "upscaling",
+        "Upscaling",
+        Some(
+            "Renders below the output resolution (the percentage per side) and lets the anti-aliasing choice bring the picture up: faster, a little softer; menus and the HUD stay sharp. Native: no upscaling. With the game's TAA: its own smooth scaling.",
+        ),
+        &ups,
+        Effect::Restart,
     ));
     let fov: Vec<(String, String)> = (FOV_MIN..=FOV_MAX).step_by(5).map(|f| (f.to_string(), format!("{f}%"))).collect();
     let fov = with_current(fov, cur(&b, "field_of_view").as_deref());
@@ -449,16 +517,27 @@ fn build() -> Menu {
     }
     input_keys.insert(String::new(), b.text("PC_KEY_NONE".into(), "None"));
 
-    // The achievements page: a row per trophy, its state read live.
-    let unlocked = crate::hle::libs::online::trophies_unlocked();
-    let mut trophies = Vec::new();
+    // The achievements page: whether hidden trophies show, then a row per
+    // trophy, its state read live; a hidden one's name and details come
+    // through the text lookup's redirects (`trophies_changed`) once it is
+    // unlocked or shown.
+    // (settings.txt rows: the store the keyboard page left as input.txt's.)
+    b.store = Store::Settings;
+    let mut trophies = vec![b.action(
+        "trophy_key",
+        "Trophy Names",
+        "The names and details are encrypted in the game's files: copy the PS4 trophy key (32 hexadecimal digits) and choose this to decrypt them. Shown from the next start. The port does not include the key.",
+    )];
+    trophies.push(b.choice(
+        "hidden_trophies",
+        "Hidden Trophies",
+        Some("Hide: a hidden trophy's name and details stay secret until it is unlocked, as on the PS4. Show: every trophy's (spoilers)."),
+        &vals(&[("hide", "Hide"), ("show", "Show")]),
+        Effect::Now,
+    ));
+    let mut hidden = Vec::new();
     for t in &crate::achievements::set().trophies {
-        let open = unlocked.contains(&(t.id as i32));
-        let name = match (&t.name, t.hidden && !open) {
-            (_, true) => "Hidden Trophy".to_string(),
-            (Some(n), false) => n.clone(),
-            (None, false) => format!("Trophy {}", t.id + 1),
-        };
+        let name = t.name.clone().unwrap_or_else(|| format!("Trophy {}", t.id + 1));
         let grade = match t.grade {
             Some('P') => "Platinum. ",
             Some('G') => "Gold. ",
@@ -466,13 +545,22 @@ fn build() -> Menu {
             Some('B') => "Bronze. ",
             _ => "",
         };
-        let tip = match (&t.detail, t.hidden && !open) {
-            (Some(d), false) => format!("{grade}{d}"),
-            _ if t.name.is_none() => format!("{grade}Its name and details need the trophy set prepared (sotc-prep trophies)."),
-            _ => format!("{grade}Unlock it to see what it is."),
+        let tip = match &t.detail {
+            Some(d) => format!("{grade}{d}"),
+            None => format!("{grade}Its name and details need the trophy set prepared (sotc-prep trophies, with the PS4 trophy key)."),
         };
         b.store = Store::Trophy(t.id);
-        trophies.push(b.choice(&format!("trophy_{}", t.id), &name, Some(&tip), &vals(&[("locked", "Locked"), ("unlocked", "Unlocked")]), Effect::Now));
+        let id = format!("trophy_{}", t.id);
+        if t.hidden && t.name.is_some() {
+            let row = b.choice(&id, "Hidden Trophy", Some(&format!("{grade}A hidden trophy: unlock it to see what it is.")), &vals(&[("locked", "Locked"), ("unlocked", "Unlocked")]), Effect::Now);
+            let (label, tooltip) = (b.rows[row].label.clone(), b.rows[row].tooltip.clone().unwrap_or_default());
+            b.text(format!("{label}_SHOWN"), &name);
+            b.text(format!("{tooltip}_SHOWN"), &tip);
+            hidden.push((t.id, label, tooltip));
+            trophies.push(row);
+        } else {
+            trophies.push(b.choice(&id, &name, Some(&tip), &vals(&[("locked", "Locked"), ("unlocked", "Unlocked")]), Effect::Now));
+        }
     }
     b.store = Store::Settings;
     let title = b.text("PC_TITLE".into(), "PC");
@@ -497,7 +585,8 @@ fn build() -> Menu {
             _ => 0,
         })
         .collect();
-    Menu { rows: b.rows, pages, strings: b.strings, values: Mutex::new(values), input_keys }
+    SHOW_HIDDEN.store(s.hidden_trophies, std::sync::atomic::Ordering::Relaxed);
+    Menu { rows: b.rows, pages, strings: b.strings, values: Mutex::new(values), input_keys, hidden }
 }
 
 /// The option ids' hashes in rows (and the pages' events'): CRC-32 of a name in
@@ -720,6 +809,10 @@ fn live(m: &Menu, id: &str, setting: &str) {
             let _ = crate::tune::set("new_shaders", if setting == "skip" { "1" } else { "0" });
         }
         "save_backups" => crate::hle::libs::savedata::set_auto_backups(setting == "on"),
+        "hidden_trophies" => {
+            SHOW_HIDDEN.store(setting == "show", std::sync::atomic::Ordering::Relaxed);
+            trophies_changed();
+        }
         "audio_channels" => crate::audio::set_channels(match setting {
             "stereo" => sotc_config::settings::AudioChannels::Stereo,
             "7.1" => sotc_config::settings::AudioChannels::Surround,
@@ -847,7 +940,8 @@ pub fn init() {
         return;
     }
     let m = MENU.get_or_init(build);
-    crate::info!("PC menu: {} rows on {} page(s), {} strings", m.rows.len(), m.pages.len(), m.strings.len());
+    trophies_changed();
+    crate::info!("PC menu: {} rows on {} page(s), {} strings, {} hidden trophies", m.rows.len(), m.pages.len(), m.strings.len(), m.hidden.len());
     for lang in LANGUAGES {
         vpak::register(
             &format!("text/common/_cmn/ui.{lang}.ctxt"),

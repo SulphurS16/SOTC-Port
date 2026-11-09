@@ -652,7 +652,7 @@ fn stage(rb: &mut Option<Readback>, buf: vk::Buffer, off: u64, size: u64, queue:
         flight_end(id);
     }
     r?;
-    let waited = unsafe { c.device.wait_for_fences(&[rb.fence], true, 10_000_000_000) };
+    let waited = c.wait_fence(rb.fence, "lazy write-back readback");
     if waited.is_ok() {
         flight_end(id);
     }
@@ -661,7 +661,7 @@ fn stage(rb: &mut Option<Readback>, buf: vk::Buffer, off: u64, size: u64, queue:
         // 2026-11-01 followed such a timeout, STATUS gap 7. SOTC_GPU_DIAG:
         // the sparse binds in flight too.)
         crate::error!(
-            "lazy readback on the {on} queue [{}] not done after 10 s: {}; {}; {}",
+            "lazy readback on the {on} queue [{}] not done (the fence waited through timeouts for 2 minutes, or the device was lost): {}; {}; {}",
             crate::log::thread_name(),
             super::rec::phase_report(),
             super::copier::state_report(),

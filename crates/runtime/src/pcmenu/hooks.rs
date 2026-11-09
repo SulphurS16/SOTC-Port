@@ -53,6 +53,10 @@ const SET_VALUE: (u64, &[u8]) = (0x4ccbd0, &[0x55, 0x48, 0x89, 0xE5, 0x41, 0x57]
 const GRID_DRAW: (u64, &[u8]) = (0x3225e0, &[0x55, 0x48, 0x89, 0xE5, 0x41, 0x57]);
 const LOCALISATION: u64 = 0x32f4fe0;
 const LOOKUP_TEXT: u64 = 0xa2eee0;
+/// The text lookup's entry (rdi = the localisation object, esi = the key's
+/// hash): `super::REDIRECTS` turns a hidden trophy's keys into its shown
+/// texts' (every text of the title's goes through it, so the pairs are few).
+const LOOKUP: (u64, &[u8]) = (LOOKUP_TEXT, &[0x55, 0x48, 0x89, 0xE5, 0x41, 0x57]);
 
 extern "sysv64" fn option_for_hash(h: u32) -> i32 {
     super::option_for_hash(h).map_or(-1, |i| (OPTION_BASE + i) as i32)
@@ -270,6 +274,32 @@ fn set_code(at: u64) -> Result<Vec<u8>, String> {
     a.assemble(at).map_err(ef)
 }
 
+/// The text lookup's detour: esi through the redirect pairs ([count], then
+/// (from, to) u32 pairs). r10, r11 and the flags are free at a call.
+fn lookup_code(at: u64) -> Result<Vec<u8>, String> {
+    use iced_x86::code_asm::*;
+    let mut a = Asm::new(64).map_err(ef)?;
+    let mut next = a.create_label();
+    let mut hit = a.create_label();
+    let mut done = a.create_label();
+    a.mov(r11, super::REDIRECTS.as_ptr() as u64).map_err(ef)?;
+    a.mov(r10d, dword_ptr(r11)).map_err(ef)?;
+    a.test(r10d, r10d).map_err(ef)?;
+    a.jz(done).map_err(ef)?;
+    a.set_label(&mut next).map_err(ef)?;
+    a.cmp(esi, dword_ptr(r11 + 4)).map_err(ef)?;
+    a.je(hit).map_err(ef)?;
+    a.add(r11, 8).map_err(ef)?;
+    a.dec(r10d).map_err(ef)?;
+    a.jnz(next).map_err(ef)?;
+    a.jmp(done).map_err(ef)?;
+    a.set_label(&mut hit).map_err(ef)?;
+    a.mov(esi, dword_ptr(r11 + 8)).map_err(ef)?;
+    a.set_label(&mut done).map_err(ef)?;
+    a.nop().map_err(ef)?;
+    a.assemble(at).map_err(ef)
+}
+
 /// The grid draw's detour: records the grid, every argument register kept.
 fn grid_code(at: u64) -> Result<Vec<u8>, String> {
     use iced_x86::code_asm::*;
@@ -295,5 +325,6 @@ pub fn install(p: &mut Patcher) -> Result<(), String> {
     p.detour(VALUE.0, VALUE.1, value_code)?;
     p.detour(SET_VALUE.0, SET_VALUE.1, set_code)?;
     p.detour(GRID_DRAW.0, GRID_DRAW.1, grid_code)?;
+    p.detour(LOOKUP.0, LOOKUP.1, lookup_code)?;
     Ok(())
 }

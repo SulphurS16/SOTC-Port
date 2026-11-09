@@ -33,6 +33,10 @@ pub fn action(id: &str) {
             open(if own.is_dir() { &own } else { &saves });
             return;
         }
+        "trophy_key" => {
+            crate::achievements::key_from_clipboard();
+            return;
+        }
         "open_backups" => {
             if let Some(b) = savedata::backups_root() {
                 let _ = std::fs::create_dir_all(&b);

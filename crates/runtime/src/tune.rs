@@ -1804,7 +1804,10 @@ pub const LAZY_DEAD_WINDOW: usize = 267;
 pub const ANISO: usize = 268;
 /// The upscalers' jitter (`gpu::upscale`: the title's NDC offset in the
 /// vendors' pixels): bit 0 negates x, bit 1 negates y, bit 2 passes none
-/// (A/B: a wrong sign blurs a still scene).
+/// (A/B: a wrong sign blurs a still scene); bit 3 keeps the title's own
+/// jitter (+-0.25 px, 8 phases) under a vendor upscaler instead of the
+/// whole pixel in 8 x (output / render)^2 phases (read when the method
+/// changes).
 pub const UPSCALE_JITTER: usize = 269;
 /// The upscalers' motion vectors (the title's UV-space current minus
 /// previous, scaled to the vendors' pixels pointing back): bit 0 negates x,
@@ -2238,8 +2241,14 @@ pub const IMG_UNLOCKED: usize = 352;
 /// `render::mirror_forwards_keep`): colossus 15's copy-ins waited ~300 ms a
 /// second for such write-backs (LOG 2026-11-09).
 pub const FWD_OLD_MIRROR: usize = 353;
+/// Upscaling's texture LOD bias (`gpu::upscale::lod_bias`): this percent
+/// of log2(render / output) -- -1 level at 50% -- added to the pixel
+/// shaders' implicit-LOD texture reads (`Spec::lod_bias`), as the vendors'
+/// guides ask, so textures keep the output size's detail; 0 none. Read when
+/// a shader is translated: set before the session's first frames.
+pub const UPS_LOD_BIAS: usize = 354;
 
-const TABLE: [(&str, &str, i64); 354] = [
+const TABLE: [(&str, &str, i64); 355] = [
     ("inbatch", "SOTC_INBATCH_WAITS", 1),
     ("batch_max", "SOTC_BATCH_MAX", 128),
     ("batch_idle", "SOTC_BATCH_IDLE", 64),
@@ -2594,6 +2603,7 @@ const TABLE: [(&str, &str, i64); 354] = [
     ("sparse_ahead", "SOTC_SPARSE_AHEAD", 1),
     ("img_unlocked", "SOTC_IMG_UNLOCKED", 0),
     ("fwd_old_mirror", "SOTC_FWD_OLD_MIRROR", 0),
+    ("ups_lod_bias", "SOTC_UPS_LOD_BIAS", 100),
 ];
 const UNSET: i64 = i64::MIN;
 static VALUES: [AtomicI64; TABLE.len()] = [const { AtomicI64::new(UNSET) }; TABLE.len()];

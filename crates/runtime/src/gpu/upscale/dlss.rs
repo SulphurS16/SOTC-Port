@@ -1,4 +1,4 @@
-//! NVIDIA DLSS at the render size (DLAA) through the driver's NGX core
+//! NVIDIA DLSS (DLAA at the render size, or upscaling) through the driver's NGX core
 //! (`_nvngx.dll`, its folder in NVIDIA's registry value HKLM\SOFTWARE\NVIDIA
 //! Corporation\Global\NGXCore FullPath) and NVIDIA's `nvngx_dlss.dll`, which
 //! NGX loads from the folder of the module calling it -- the program's: it is
@@ -17,12 +17,11 @@ use ash::vk;
 use std::ffi::{c_char, c_void, CString};
 use std::sync::OnceLock;
 
-use super::{Backend, Frame, Img};
+use super::{Backend, Frame, Img, Key};
 use crate::gpu::vk::ctx;
 
 const SDK_VERSION: u32 = 0x15;
 const FEATURE_SUPER_SAMPLING: u32 = 1;
-const PERF_QUALITY_DLAA: i32 = 5;
 const FLAG_IS_HDR: i32 = 1 << 0;
 const FLAG_MV_LOW_RES: i32 = 1 << 1;
 const FLAG_DEPTH_INVERTED: i32 = 1 << 3;
@@ -99,6 +98,11 @@ struct Ngx {
 // (Function pointers into the driver's library, loaded for the session.)
 unsafe impl Send for Ngx {}
 unsafe impl Sync for Ngx {}
+
+/// Whether the driver registers an NGX core (NVIDIA's; DLSS needs it).
+pub fn has_ngx() -> bool {
+    core_dir().is_some_and(|d| d.join("_nvngx.dll").is_file())
+}
 
 /// The NGX core's folder (NVIDIA's registry value).
 fn core_dir() -> Option<std::path::PathBuf> {
@@ -261,7 +265,7 @@ fn resource(i: &Img, rw: bool) -> Resource {
 }
 
 pub struct Dlss {
-    size: (u32, u32),
+    key: Key,
     params: *mut Param,
     handle: *mut c_void,
 }
@@ -269,14 +273,30 @@ pub struct Dlss {
 // (Used by one thread at a time: `upscale::STATE`'s lock.)
 unsafe impl Send for Dlss {}
 
+/// NVSDK_NGX_PerfQuality_Value for a render size's fraction of the output
+/// (DLAA at the output size; NVIDIA's ratios 0.67, 0.58, 0.5, 0.33 -- its
+/// Ultra Quality is no mode of DLSS 3.x: creating it answers 0xbad00010,
+/// unsupported parameter, run 20261109-122218 -- so 77% takes Quality's
+/// model with the larger input, inside its dynamic range).
+fn perf_quality(k: Key) -> i32 {
+    let r = k.render.0 as f32 / k.output.0.max(1) as f32;
+    match r {
+        r if r >= 0.99 => 5, // DLAA
+        r if r >= 0.62 => 2, // MaxQuality
+        r if r >= 0.54 => 1, // Balanced
+        r if r >= 0.42 => 0, // MaxPerf
+        _ => 3,              // UltraPerformance
+    }
+}
+
 impl Dlss {
-    pub fn new(w: u32, h: u32) -> Result<Dlss, String> {
+    pub fn new(k: Key) -> Result<Dlss, String> {
         let n = init()?;
         let mut params: *mut Param = std::ptr::null_mut();
         if !ok(unsafe { (n.allocate_parameters)(&mut params) }) || params.is_null() {
             return Err("NGX gave no parameter object".into());
         }
-        Ok(Dlss { size: (w, h), params, handle: std::ptr::null_mut() })
+        Ok(Dlss { key: k, params, handle: std::ptr::null_mut() })
     }
 }
 
@@ -285,14 +305,17 @@ impl Backend for Dlss {
         let n = init()?;
         let p = unsafe { &mut *self.params };
         if self.handle.is_null() {
-            // (The feature is made in the frame's command buffer.)
-            let (w, h) = self.size;
-            p.set_ui("Width", w);
-            p.set_ui("Height", h);
-            p.set_ui("OutWidth", w);
-            p.set_ui("OutHeight", h);
-            p.set_i("PerfQualityValue", PERF_QUALITY_DLAA);
-            p.set_i("DLSS.Feature.Create.Flags", FLAG_IS_HDR | FLAG_MV_LOW_RES | FLAG_DEPTH_INVERTED | FLAG_AUTO_EXPOSURE);
+            // (The feature is made in the frame's command buffer. Native:
+            // the scene before exposure, HDR, DLSS's own exposure;
+            // upscaling: the finished picture, LDR.)
+            let k = self.key;
+            p.set_ui("Width", k.render.0);
+            p.set_ui("Height", k.render.1);
+            p.set_ui("OutWidth", k.output.0);
+            p.set_ui("OutHeight", k.output.1);
+            p.set_i("PerfQualityValue", perf_quality(k));
+            let flags = if k.ldr { FLAG_MV_LOW_RES | FLAG_DEPTH_INVERTED } else { FLAG_IS_HDR | FLAG_MV_LOW_RES | FLAG_DEPTH_INVERTED | FLAG_AUTO_EXPOSURE };
+            p.set_i("DLSS.Feature.Create.Flags", flags);
             p.set_i("DLSS.Enable.Output.Subrects", 0);
             p.set_ui("CreationNodeMask", 1);
             p.set_ui("VisibilityNodeMask", 1);
