@@ -25,6 +25,26 @@ macro_rules! set_gpu_written {
         if !$img.gpu_written {
             $img.gpu_written = true;
             bump_base!($s, $base);
+            bump_stencil_planes!($s, $img.key);
+        }
+    }};
+}
+
+/// A depth target's GPU-written flag changing: the bases of its stencil
+/// planes (`ImgState::stencil_of`) move on too. Textures there sample the
+/// stencil through the depth image while it is GPU-written and guest memory
+/// otherwise; a cached or memoized guest-memory answer at the plane's base
+/// outlived the depth target's change (only its own base moved) -- the
+/// lakes' water read a stale stencil from guest memory every frame, flat
+/// dark water without waves or reflections (2026-11-09).
+macro_rules! bump_stencil_planes {
+    ($s:expr, $key:expr) => {{
+        let k: ImageKey = $key;
+        if k.depth && !$s.stencil_of.is_empty() {
+            let planes: smallvec::SmallVec<[u64; 2]> = $s.stencil_of.iter().filter(|(_, v)| **v == k).map(|(b, _)| *b).collect();
+            for sb in planes {
+                bump_base!($s, sb);
+            }
         }
     }};
 }
@@ -10425,6 +10445,51 @@ impl Renderer {
         e.epoch == mem_epoch()
     }
 
+    /// `SOTC_TEX_LOG=<w>x<h>:<dfmt>[,..]` (or `*`: every texture) with the
+    /// control `texlog N`: the next N lookups of textures of those sizes and
+    /// data formats -- the path that answered, the view, the images at the
+    /// base -- whatever their address (scratchpad `texlogdiff.py`-style
+    /// comparisons of two settings found the lakes' stale stencil plane,
+    /// 2026-11-09).
+    fn tex_log(&mut self, t: &Tsharp, storage: bool, r: &Result<vk::ImageView, String>) {
+        static TEX_LOG: std::sync::OnceLock<Vec<(u32, u32, u32)>> = std::sync::OnceLock::new();
+        let filters = TEX_LOG.get_or_init(|| {
+            let Ok(v) = std::env::var("SOTC_TEX_LOG") else { return Vec::new() };
+            v.split(',')
+                .filter_map(|s| {
+                    if s == "*" {
+                        return Some((0, 0, 0));
+                    }
+                    let (size, f) = s.split_once(':')?;
+                    let (w, h) = size.split_once('x')?;
+                    Some((w.parse().ok()?, h.parse().ok()?, f.parse().ok()?))
+                })
+                .collect()
+        });
+        if !filters.is_empty() {
+            if filters.iter().any(|&(w, h, f)| (w, h, f) == (0, 0, 0) || (t.width == w && t.height == h && t.dfmt as u32 == f)) && TEX_LOG_LEFT.fetch_update(std::sync::atomic::Ordering::Relaxed, std::sync::atomic::Ordering::Relaxed, |v| v.checked_sub(1)).is_ok() {
+                let im = img!(self);
+                let here: Vec<String> = im.by_base.get(&t.base).map(|ks| ks.iter().map(|k| { let i = &im.images[k]; format!("levels {} gw {} newer {} validated {:?} lw {}", k.levels, i.gpu_written, i.guest_newer, i.validated, i.last_write) }).collect()).unwrap_or_default();
+                crate::info!(
+                    "texlog {:#x} {}x{} dfmt {} levels {}..{}{} tiling {} for {:#x} [{}]: path {} view {:?}; images here [{}]",
+                    t.base,
+                    t.width,
+                    t.height,
+                    t.dfmt,
+                    t.base_level,
+                    t.last_level,
+                    if storage { " (storage)" } else { "" },
+                    t.tiling_index,
+                    self.cx.cur_shader,
+                    crate::log::thread_name(),
+                    TEX_PATH_NAMES[self.tex_path as usize],
+                    r.as_ref().ok(),
+                    here.join("; ")
+                );
+            }
+        }
+    }
+
     /// `texture_inner`, timed by path in stats mode (`TEX_PATH`).
     fn texture(&mut self, t: &Tsharp, storage: bool, load_only: bool) -> Result<vk::ImageView, String> {
         // (Keyboard and mouse prompts: a pad button texture sampled as the key
@@ -10435,7 +10500,9 @@ impl Renderer {
             }
         }
         if !shader_stats() {
-            return self.texture_inner(t, storage, load_only);
+            let r = self.texture_inner(t, storage, load_only);
+            self.tex_log(t, storage, &r);
+            return r;
         }
         let t0 = unsafe { core::arch::x86_64::_rdtsc() };
         self.tex_path = 0;
@@ -10443,6 +10510,7 @@ impl Renderer {
         let (hashed, waited, flushes, made) = (self.hashed_bytes, self.prof[0], self.flushes, self.image_reuse);
         let (ww, ww_ns, rounds) = (crate::mem::HARVESTS.load(Relaxed), crate::mem::HARVEST_NS.load(Relaxed), super::writes::BULK_STATS[0].load(Relaxed));
         let r = self.texture_inner(t, storage, load_only);
+        self.tex_log(t, storage, &r);
         let dt = unsafe { core::arch::x86_64::_rdtsc() }.wrapping_sub(t0);
         let p = &TEX_PATH[self.tex_path as usize];
         p.0.fetch_add(dt, Relaxed);
@@ -10555,7 +10623,7 @@ impl Renderer {
         let key = ImageKey { base: t.base, width: t.width, height: t.height, layers: depth_layers, levels, format: store_fmt, depth: false, ty3d };
         if !trace_frame() && alias_log(t.base) {
             let im = img!(self);
-            let here: Vec<String> = im.by_base.get(&t.base).map(|ks| ks.iter().map(|k| format!("{}x{} {:?} gw {} lw {}", k.width, k.height, k.format, im.images[k].gpu_written, im.images[k].last_write)).collect()).unwrap_or_default();
+            let here: Vec<String> = im.by_base.get(&t.base).map(|ks| ks.iter().map(|k| format!("{}x{} {:?} levels {} gw {} lw {}", k.width, k.height, k.format, k.levels, im.images[k].gpu_written, im.images[k].last_write)).collect()).unwrap_or_default();
             crate::info!(
                 "texture {:#x} {}x{}{} at tick {} for {:#x} [{}]: images here [{}]",
                 t.base,
@@ -10578,6 +10646,9 @@ impl Renderer {
         if perf_on() && caching {
             self.tex_path_hits.0 += hit as u64;
             self.tex_path_hits.1 += 1;
+        }
+        if hit && alias_log(t.base) {
+            crate::info!("texture {:#x} levels {}..{} ({} levels): the texture cache's guest-memory path (image key levels {})", t.base, t.base_level, t.last_level, levels, key.levels);
         }
         if !hit {
             // Render targets here whose memory the title reused (see
@@ -10953,6 +11024,7 @@ impl Renderer {
         }
         img.gpu_written = false;
         bump_base!(im, k.base);
+        bump_stencil_planes!(im, k);
         img.guest_stale = false;
         img.guest_newer = false;
         img.validated = None;
@@ -20382,6 +20454,7 @@ impl Renderer {
                     img.upload_batch = u64::MAX;
                     img.cpu_checked = u64::MAX;
                     bump_base!(img!(self), k.base);
+                    bump_stencil_planes!(img!(self), k);
                     self.released_targets.1 += 1;
                 }
             }
@@ -22094,6 +22167,8 @@ pub static DUMP_BASES: Mutex<Option<Vec<u64>>> = Mutex::new(None);
 /// texture lookups at the `DUMP_BASES` bases (any base without) are logged
 /// in normal frames too.
 pub static ALIAS_LOG: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Lookups `SOTC_TEX_LOG` still logs (control `texlog <n>`).
+pub static TEX_LOG_LEFT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// `ALIAS_LOG`: whether to log an event at `base` (counts it).
 fn alias_log(base: u64) -> bool {

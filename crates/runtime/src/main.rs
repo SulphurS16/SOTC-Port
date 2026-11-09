@@ -1062,6 +1062,13 @@ fn poll_control(path: &Path, offset: &mut u64) {
                 *gpu::render::DUMP_BASES.lock() = Some(gpu::render::parse_hex_list(parts.next().unwrap_or("")));
                 Ok(())
             }
+            "texlog" => {
+                // texlog <n>: log the next n lookups of textures `SOTC_TEX_LOG`
+                // selects (sizes and data formats).
+                let n = parts.next().and_then(|v| v.parse().ok()).unwrap_or(100);
+                gpu::render::TEX_LOG_LEFT.store(n, std::sync::atomic::Ordering::Relaxed);
+                Ok(())
+            }
             "aliaslog" => {
                 // aliaslog <n>: log the next n alias copies and texture
                 // lookups of images at the `dumpbases` bases (all without).
