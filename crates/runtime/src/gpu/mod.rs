@@ -2557,6 +2557,10 @@ fn perf_log(prev: &mut Option<PerfSnap>) {
                 let part = |r: usize, n: &str| format!("{n} {} ({} MiB; made again {}, {} MiB)", ev[r][0], ev[r][1] >> 20, ev[r][2], ev[r][3] >> 20);
                 crate::info!("texture evictions/s by reason: {}, {}, {}", part(0, "aged"), part(1, "block drained"), part(2, "small"));
             }
+            let iu: [u64; 2] = std::array::from_fn(|i| render::IMG_UNLOCK_STATS[i].swap(0, Ordering::Relaxed));
+            if iu.iter().any(|&v| v != 0) {
+                crate::info!("texture images made without the shared state/s (`tune img_unlocked`): {}, made meanwhile by another renderer {}", iu[0], iu[1]);
+            }
             let sp: [u64; 4] = std::array::from_fn(|i| sparsepool::STATS[i].swap(0, Ordering::Relaxed));
             if sp.iter().any(|&v| v != 0) {
                 crate::info!("mirror-window sparse buffers/s (`tune sparse_ahead`): taken ready {}, made on the spot {}, made ahead {} ({:.1} ms)", sp[0], sp[1], sp[2], sp[3] as f64 / 1e6);

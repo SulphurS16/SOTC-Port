@@ -1721,6 +1721,9 @@ static FRAME_FIRST_UPLOADS: std::sync::atomic::AtomicU64 = std::sync::atomic::At
 /// open work, deferred textures whose guest data changed first (uploaded
 /// whole at their next use), completions that failed.
 pub static MIP_DEFER_STATS: [std::sync::atomic::AtomicU64; 8] = [const { std::sync::atomic::AtomicU64::new(0) }; 8];
+/// `tune img_unlocked` (SOTC_PERF): textures' images made without the
+/// shared state, and those another renderer made meanwhile (ours dropped).
+pub static IMG_UNLOCK_STATS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 /// Control `imagelist`: `Renderer::image_list` at the next flip.
 pub static IMAGE_LIST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// Control `movetest <n>`: textures to move at the next flip (0: none).
@@ -4677,6 +4680,12 @@ pub struct Renderer {
     scratch_mem: Option<vk::DeviceMemory>,
     /// Images replaced by ones with more mip levels (`grow_levels`).
     grown: u64,
+    /// `tune img_unlocked`: the next `init_image_as` comes from a texture
+    /// lookup and may make its image without the shared state.
+    unlock_create: bool,
+    /// `tune img_unlocked`: another renderer made the image while this one
+    /// made its own (dropped): the lookup treats the image as not its new one.
+    create_race_lost: bool,
     /// VRAM accounting (see `housekeeping`): device memory of the GPU
     /// (de)tiling element maps (the images': `ImgState::image_bytes`); images
     /// evicted (count, bytes); released objects with the batch sequence after
@@ -7377,6 +7386,8 @@ impl Renderer {
         retired_scratch: Vec::new(),
         scratch_mem: None,
         grown: 0,
+        unlock_create: false,
+        create_race_lost: false,
         tile_map_bytes: 0,
         evicted: (0, 0),
         retired: Vec::new(),
@@ -8501,7 +8512,33 @@ impl Renderer {
             }
             None => {
                 self.image_reuse.0 += 1;
-                resources::create_image(key, target)?
+                // (`tune img_unlocked`: a texture's image made without the
+                // shared state while other renderers record -- for 2048x2048
+                // BC textures vkCreateImage, its memory and its binding took
+                // 0.7-2.4 ms with the image state held, the recording workers
+                // waiting 29-34 ms on it in riding's worst frames (run
+                // 20261108-223450). Another renderer may make the same image
+                // meanwhile: ours then goes unused, and the lookup is told
+                // (`create_race_lost`) so it treats the image as another's.)
+                let unlock = std::mem::take(&mut self.unlock_create) && !target && crate::tune::get(crate::tune::IMG_UNLOCKED) != 0 && tex_unlock(key.width as u64 * key.height as u64 * key.layers.max(1) as u64 / 2);
+                if unlock {
+                    self.release_shared();
+                }
+                let made = resources::create_image(key, target)?;
+                if unlock {
+                    if img!(self).images.contains_key(&key) {
+                        unsafe {
+                            super::life::destroyed(super::life::IMAGE, vk::Handle::as_raw(made.image));
+                            ctx().device.destroy_image(made.image, None);
+                        }
+                        super::suballoc::free(ctx(), made.memory);
+                        IMG_UNLOCK_STATS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        self.create_race_lost = true;
+                        return Ok(());
+                    }
+                    IMG_UNLOCK_STATS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+                made
             }
         };
         super::timeline::end_long("images", tl, 200, || format!("create {}x{}x{} {:?}", key.width, key.height, key.layers, key.format));
@@ -10690,7 +10727,12 @@ impl Renderer {
         let new_image = !img!(self).images.contains_key(&key);
         // (SOTC_PERF `IO_LEAD`: an evicted image made again.)
         let again = new_image && perf_env() && img!(self).evicted_keys.contains_key(&key);
+        self.unlock_create = !storage;
         self.init_image_as(key, storage && !load_only)?;
+        self.unlock_create = false;
+        // (`tune img_unlocked`: made by another renderer meanwhile -- its
+        // `born` decides below whether this one uploads it again.)
+        let new_image = new_image && !std::mem::take(&mut self.create_race_lost);
         self.tex_path = 7;
         let batch = mem!(self).epoch;
         // (Recording workers: an image a later chunk's open batch uploads

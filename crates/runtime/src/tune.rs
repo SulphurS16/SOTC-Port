@@ -2229,8 +2229,12 @@ pub const MIP_COMPLETE_IDLE_X: usize = 350;
 /// (`SOTC_SPARSE_AHEAD`, 1; `gpu::sparsepool`): making one took 1-2.5 ms on the
 /// recording thread that needed a new window.
 pub const SPARSE_AHEAD: usize = 351;
+/// Textures' images made without the shared state while other renderers
+/// record (`SOTC_IMG_UNLOCKED`; `render::init_image_as`): 0.7-2.4 ms each for
+/// 2048x2048 BC textures with the image state held.
+pub const IMG_UNLOCKED: usize = 352;
 
-const TABLE: [(&str, &str, i64); 352] = [
+const TABLE: [(&str, &str, i64); 353] = [
     ("inbatch", "SOTC_INBATCH_WAITS", 1),
     ("batch_max", "SOTC_BATCH_MAX", 128),
     ("batch_idle", "SOTC_BATCH_IDLE", 64),
@@ -2583,6 +2587,7 @@ const TABLE: [(&str, &str, i64); 352] = [
     ("mip_complete_mib", "SOTC_MIP_COMPLETE_MIB", 16),
     ("mip_complete_idle_x", "SOTC_MIP_COMPLETE_IDLE_X", 1),
     ("sparse_ahead", "SOTC_SPARSE_AHEAD", 1),
+    ("img_unlocked", "SOTC_IMG_UNLOCKED", 0),
 ];
 const UNSET: i64 = i64::MIN;
 static VALUES: [AtomicI64; TABLE.len()] = [const { AtomicI64::new(UNSET) }; TABLE.len()];
