@@ -2259,8 +2259,19 @@ pub const PARTICLE_SKIP: usize = 355;
 /// live instances can spawn (each one's no-spawn flag set: the enqueue
 /// kernels test it with the weight; `particles::spawners`), 0 range only.
 pub const PARTICLE_FLAGS: usize = 356;
+/// Measurement only (`SOTC_SKIP_CS`, 0): the dispatches of the compute
+/// shader at this address are not recorded (decimal; e.g. the title's
+/// pattern copy kernel, its instance-data copies) -- what they cost.
+pub const SKIP_CS: usize = 357;
+/// The title's instance-data copies that bring their destination the bytes
+/// it already holds are left out, but for one every this many frames per
+/// destination (`instcopy.rs`; `SOTC_COPY_SKIP`, 60; 0 off): ~98% of
+/// colossus 13's ~1,100 a frame, ~93% of the Shrine's ~200. Colossus 13
+/// 2026-11-09: standing -10.5% (median 47.7 -> 42.7 ms), walking -11.6%,
+/// colossus 12 (~180 a frame) level. LOG 2026-11-09 night, later.
+pub const COPY_SKIP: usize = 358;
 
-const TABLE: [(&str, &str, i64); 357] = [
+const TABLE: [(&str, &str, i64); 359] = [
     ("inbatch", "SOTC_INBATCH_WAITS", 1),
     ("batch_max", "SOTC_BATCH_MAX", 128),
     ("batch_idle", "SOTC_BATCH_IDLE", 64),
@@ -2618,6 +2629,8 @@ const TABLE: [(&str, &str, i64); 357] = [
     ("ups_lod_bias", "SOTC_UPS_LOD_BIAS", 100),
     ("particle_skip", "SOTC_PARTICLE_SKIP", 1800),
     ("particle_flags", "SOTC_PARTICLE_FLAGS", 0),
+    ("skip_cs", "SOTC_SKIP_CS", 0),
+    ("copy_skip", "SOTC_COPY_SKIP", 60),
 ];
 const UNSET: i64 = i64::MIN;
 static VALUES: [AtomicI64; TABLE.len()] = [const { AtomicI64::new(UNSET) }; TABLE.len()];

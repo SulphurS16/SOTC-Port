@@ -2551,6 +2551,10 @@ fn perf_log(prev: &mut Option<PerfSnap>) {
                 render::EST_RECHECKS[0].swap(0, Ordering::Relaxed),
                 render::EST_RECHECKS[1].swap(0, Ordering::Relaxed)
             );
+            // (The title's copies of CPU-written blocks: `instcopy.rs`.)
+            if let Some(line) = crate::instcopy::report() {
+                crate::info!("{line}");
+            }
             // (The title's particle systems: `particles.rs`.)
             if let Some((frames, systems, hidden, emitters)) = crate::particles::stats().filter(|s| s.0 > 0) {
                 crate::info!("title particles/s: {frames} simulations, {systems:.1} systems each, {hidden:.1} of them hidden ({emitters:.1} emitters; tune particle_skip {})", crate::tune::get(crate::tune::PARTICLE_SKIP));

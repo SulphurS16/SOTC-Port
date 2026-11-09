@@ -36,6 +36,7 @@ mod mouse;
 mod fov;
 mod hwprobe;
 mod latency;
+mod instcopy;
 mod pacing;
 mod particles;
 mod padhid;

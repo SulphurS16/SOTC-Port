@@ -21953,6 +21953,11 @@ impl Hooks for VkHooks {
         if cp.queue == 0 {
             super::prepahead::progress(cp.de_packets);
         }
+        // (Measurement: one compute shader's dispatches left out, `tune skip_cs`.)
+        let skip_cs = crate::tune::get(crate::tune::SKIP_CS);
+        if skip_cs != 0 && ((cp.regs.sh(0x2E0C) as u64) | ((cp.regs.sh(0x2E0D) as u64) << 32)) << 8 == skip_cs as u64 {
+            return;
+        }
         // (The same packet's indirect form declined: its stage as prepared
         // then - `declined`, `tune keep_declined`.)
         let pos = cp.command_pos();
