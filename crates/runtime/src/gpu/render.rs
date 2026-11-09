@@ -21864,9 +21864,26 @@ fn prefetch_reads(p: &Prepared) {
     }
 }
 
+/// A title marker's name as `tune skip_marker` takes it (FNV-1a 64, the
+/// sign bit cleared; control `markerhash <name>` prints it).
+pub fn marker_hash(name: &str) -> i64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in name.bytes() {
+        h = (h ^ b as u64).wrapping_mul(0x100_0000_01b3);
+    }
+    (h & 0x7FFF_FFFF_FFFF_FFFF) as i64
+}
+
+/// Measurement only (`tune skip_marker`): the command lies under a title
+/// marker of that name hash on its CP's marker stack.
+fn skip_marked(cp: &CommandProcessor) -> bool {
+    let h = crate::tune::get(crate::tune::SKIP_MARKER);
+    h != 0 && cp.markers.iter().any(|m| marker_hash(m) == h)
+}
+
 impl Hooks for VkHooks {
     fn draw(&mut self, cp: &CommandProcessor, kind: &'static str, count: u32, index_addr: u64) {
-        if matches!(crate::tune::get(crate::tune::SKIP_CMDS), 1 | 2) {
+        if matches!(crate::tune::get(crate::tune::SKIP_CMDS), 1 | 2) || skip_marked(cp) {
             return;
         }
         let t_all = if perf_on() { tsc() } else { 0 };
@@ -21953,9 +21970,13 @@ impl Hooks for VkHooks {
         if cp.queue == 0 {
             super::prepahead::progress(cp.de_packets);
         }
-        // (Measurement: one compute shader's dispatches left out, `tune skip_cs`.)
+        // (Measurement: one compute shader's dispatches left out, `tune
+        // skip_cs`; those under one title marker, `tune skip_marker`.)
         let skip_cs = crate::tune::get(crate::tune::SKIP_CS);
         if skip_cs != 0 && ((cp.regs.sh(0x2E0C) as u64) | ((cp.regs.sh(0x2E0D) as u64) << 32)) << 8 == skip_cs as u64 {
+            return;
+        }
+        if skip_marked(cp) {
             return;
         }
         // (The same packet's indirect form declined: its stage as prepared
@@ -21998,6 +22019,9 @@ impl Hooks for VkHooks {
         if crate::tune::get(crate::tune::GPU_INDIRECT) == 0 || matches!(skip, 1..=3) {
             return false;
         }
+        if skip_marked(cp) {
+            return true;
+        }
         if (skip == 6 && (17..=19).contains(&cp.queue)) || (cp.queue != 0 && crate::tune::get(crate::tune::SKIP_QUEUE) == cp.queue as i64) {
             return true;
         }
@@ -22026,6 +22050,9 @@ impl Hooks for VkHooks {
     fn draw_indirect_gpu(&mut self, cp: &CommandProcessor, addr: u64, indexed: bool, vtx_loc: u32, inst_loc: u32) -> bool {
         if matches!(crate::tune::get(crate::tune::SKIP_CMDS), 1..=3) {
             return false;
+        }
+        if skip_marked(cp) {
+            return true;
         }
         let mut g = TimedRenderer::lock(cp.queue);
         let Some(r) = g.as_mut() else { return false };

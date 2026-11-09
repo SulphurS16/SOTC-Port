@@ -2270,8 +2270,13 @@ pub const SKIP_CS: usize = 357;
 /// 2026-11-09: standing -10.5% (median 47.7 -> 42.7 ms), walking -11.6%,
 /// colossus 12 (~180 a frame) level. LOG 2026-11-09 night, later.
 pub const COPY_SKIP: usize = 358;
+/// Measurement only (`SOTC_SKIP_MARKER`, 0): the draws and dispatches under
+/// the title marker whose name hashes to this (`render::marker_hash`;
+/// control `markerhash <name>`) are not recorded -- with replays, what a
+/// marker group costs (the frame is then wrong).
+pub const SKIP_MARKER: usize = 359;
 
-const TABLE: [(&str, &str, i64); 359] = [
+const TABLE: [(&str, &str, i64); 360] = [
     ("inbatch", "SOTC_INBATCH_WAITS", 1),
     ("batch_max", "SOTC_BATCH_MAX", 128),
     ("batch_idle", "SOTC_BATCH_IDLE", 64),
@@ -2631,6 +2636,7 @@ const TABLE: [(&str, &str, i64); 359] = [
     ("particle_flags", "SOTC_PARTICLE_FLAGS", 0),
     ("skip_cs", "SOTC_SKIP_CS", 0),
     ("copy_skip", "SOTC_COPY_SKIP", 60),
+    ("skip_marker", "SOTC_SKIP_MARKER", 0),
 ];
 const UNSET: i64 = i64::MIN;
 static VALUES: [AtomicI64; TABLE.len()] = [const { AtomicI64::new(UNSET) }; TABLE.len()];

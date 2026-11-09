@@ -1014,6 +1014,12 @@ fn poll_control(path: &Path, offset: &mut u64) {
             }
             // The title's particle systems once (`particles.rs`).
             "particles" => particles::report(),
+            // `markerhash <title marker name>`: the value `tune skip_marker` takes.
+            "markerhash" => {
+                let name = parts.by_ref().collect::<Vec<_>>().join(" ");
+                info!("marker hash of '{name}': {}", gpu::render::marker_hash(&name));
+                Ok(())
+            }
             "sample" => {
                 // sample <ms> [starved|hitch|gap]: only while the graphics CP
                 // waits for the title's next submission / during frames over
