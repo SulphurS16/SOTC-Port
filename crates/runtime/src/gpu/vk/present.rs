@@ -459,6 +459,7 @@ fn present_frame(src: Source) -> bool {
             crate::error!("{e}");
             return false;
         }
+        TIMES.lock().0[k] = Some(std::time::Instant::now());
         let scs = [p.swapchain];
         let idxs = [idx];
         let waits = [done];
@@ -477,11 +478,13 @@ fn present_frame(src: Source) -> bool {
         };
         super::latency::present_begin(p.swapchain, id);
         let q = queue.lock();
+        TIMES.lock().1 = Some(std::time::Instant::now());
         match c.swapchain_d.queue_present(*q, &pi) {
             Ok(false) => {}
             Ok(true) | Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => window::RESIZED.store(true, std::sync::atomic::Ordering::SeqCst),
             Err(e) => crate::error!("present: {e}"),
         }
+        TIMES.lock().2 = Some(std::time::Instant::now());
         drop(q);
         super::latency::present_end(p.swapchain, id);
     }
@@ -513,6 +516,47 @@ unsafe fn release_retired(p: &mut Presenter) {
         }
         false
     });
+}
+
+/// The present path's last steps (`present_report`): each slot's last blit
+/// submission, the last present call's start and its return.
+type Times = ([Option<std::time::Instant>; FRAMES], Option<std::time::Instant>, Option<std::time::Instant>);
+static TIMES: Mutex<Times> = Mutex::new(([None; FRAMES], None, None));
+
+/// The present queue's state (the stall report: a hang outside the main
+/// queue's batches, LOG 2026-11-09): each slot's blit fence and how long ago
+/// its blit was submitted, the last present call.
+pub fn present_report() -> String {
+    let c = ctx();
+    let now = std::time::Instant::now();
+    let ago = |t: Option<std::time::Instant>| t.map_or("never".to_string(), |t| format!("{} ms ago", now.saturating_duration_since(t).as_millis()));
+    let Some(t) = TIMES.try_lock().map(|t| *t) else { return "present: (locked)".into() };
+    let slots = match PRESENTER.try_lock() {
+        Some(g) => match g.as_ref() {
+            Some(p) => p
+                .slots
+                .iter()
+                .enumerate()
+                .map(|(k, s)| {
+                    let st = match unsafe { c.device.get_fence_status(s.fence) } {
+                        Ok(true) => "done".to_string(),
+                        Ok(false) => "not done".to_string(),
+                        Err(e) => format!("{e:?}"),
+                    };
+                    format!("slot {k} blit {st}, submitted {}", ago(t.0[k]))
+                })
+                .collect::<Vec<_>>()
+                .join(", "),
+            None => "no presenter".into(),
+        },
+        None => "(presenter locked)".into(),
+    };
+    let call = match (t.1, t.2) {
+        (Some(a), Some(b)) if b >= a => format!("the last present call began {} and took {} us", ago(Some(a)), b.duration_since(a).as_micros()),
+        (Some(a), _) => format!("a present call in progress since {}", ago(Some(a))),
+        _ => "no present call yet".into(),
+    };
+    format!("present: {slots}; {call}")
 }
 
 /// Logs the first frames left out and then every 300th.

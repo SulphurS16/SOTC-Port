@@ -568,6 +568,39 @@ static READBACK_UNLOCKED: parking_lot::Mutex<Option<Readback>> = parking_lot::Mu
 /// on the main queue.
 static READBACK_OWN: parking_lot::Mutex<Option<Readback>> = parking_lot::Mutex::new(None);
 
+/// Readback copies submitted and not seen done (`flight_report`, for the
+/// stall report): (id, on the readback queue, submitted, bytes); and the
+/// last one seen done.
+static FLIGHT: parking_lot::Mutex<(u64, Vec<(u64, bool, std::time::Instant, u64)>, Option<std::time::Instant>)> = parking_lot::Mutex::new((0, Vec::new(), None));
+
+fn flight_begin(own: bool, bytes: u64) -> u64 {
+    let mut f = FLIGHT.lock();
+    f.0 += 1;
+    let id = f.0;
+    f.1.push((id, own, std::time::Instant::now(), bytes));
+    id
+}
+
+fn flight_end(id: u64) {
+    let mut f = FLIGHT.lock();
+    f.1.retain(|e| e.0 != id);
+    f.2 = Some(std::time::Instant::now());
+}
+
+/// The readback copies in flight now, oldest first, and when the last one
+/// ended (the stall report: a hang outside the main queue's batches, LOG
+/// 2026-11-09).
+pub fn flight_report() -> String {
+    let Some(f) = FLIGHT.try_lock() else { return "readbacks: (locked)".into() };
+    let now = std::time::Instant::now();
+    let last = f.2.map_or("none done yet".to_string(), |t| format!("the last done {} ms ago", now.saturating_duration_since(t).as_millis()));
+    if f.1.is_empty() {
+        return format!("readbacks in flight: none ({last})");
+    }
+    let v: Vec<String> = f.1.iter().map(|&(_, own, t, b)| format!("{} KiB on the {} queue for {} ms", b >> 10, if own { "readback" } else { "main" }, now.saturating_duration_since(t).as_millis())).collect();
+    format!("readbacks in flight: {} ({last})", v.join(", "))
+}
+
 /// Copies [off, off+size) of `buf` into `rb`'s staging buffer after all work
 /// submitted so far; returns the staging's mapping.
 fn stage(rb: &mut Option<Readback>, buf: vk::Buffer, off: u64, size: u64, queue: Option<&parking_lot::Mutex<vk::Queue>>) -> Result<*mut u8, String> {
@@ -613,8 +646,17 @@ fn stage(rb: &mut Option<Readback>, buf: vk::Buffer, off: u64, size: u64, queue:
     // how long they take -- the device losses' suspected wait, STATUS gap 7.)
     let binds = super::vk::binds_in_flight();
     let t0 = std::time::Instant::now();
-    c.submit_to(queue.unwrap_or(&c.queue), &[rb.cmd], &[], &[], rb.fence)?;
-    unsafe { c.device.wait_for_fences(&[rb.fence], true, 10_000_000_000) }.map_err(|e| {
+    let id = flight_begin(queue.is_some(), size);
+    let r = c.submit_to(queue.unwrap_or(&c.queue), &[rb.cmd], &[], &[], rb.fence);
+    if r.is_err() {
+        flight_end(id);
+    }
+    r?;
+    let waited = unsafe { c.device.wait_for_fences(&[rb.fence], true, 10_000_000_000) };
+    if waited.is_ok() {
+        flight_end(id);
+    }
+    waited.map_err(|e| {
         // (What the other GPU threads were doing: two device losses on
         // 2026-11-01 followed such a timeout, STATUS gap 7. SOTC_GPU_DIAG:
         // the sparse binds in flight too.)

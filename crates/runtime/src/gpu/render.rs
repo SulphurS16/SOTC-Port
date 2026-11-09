@@ -5422,7 +5422,17 @@ pub fn stall_report() -> String {
             })
             .collect()
     });
-    format!("batches in flight: {}; recent sparse binds: {}; {}; {}", list.join("; "), super::vk::recent_binds(), super::life::summary(), shared_state_report())
+    // (The other queues too: on 2026-11-09 a loss's batches had all run to
+    // their end stamps with no fence signalled -- the hang lay outside them.)
+    format!(
+        "batches in flight: {}; recent sparse binds: {}; {}; {}; {}; {}",
+        list.join("; "),
+        super::vk::recent_binds(),
+        super::lazywb::flight_report(),
+        super::vk::present::present_report(),
+        super::life::summary(),
+        shared_state_report()
+    )
 }
 
 /// Whether the memory model and the image state are held now, and who took
