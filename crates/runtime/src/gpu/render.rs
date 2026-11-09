@@ -18006,7 +18006,9 @@ impl Renderer {
         }
         // (`tune mip_defer`: in a frame already full of new textures, this
         // one's top levels come in later frames.)
-        let lo = self.mip_defer_levels(key, &levels, layers, eb, since.is_none());
+        // (Not where this descriptor views deferred levels alone: the lookup
+        // would bring them at once.)
+        let lo = self.mip_defer_levels(key, &levels, layers, eb, since.is_none() && t.last_level as usize >= crate::tune::get(crate::tune::MIP_DEFER).max(0) as usize);
         if !self.gpu_upload_levels(key, t, &levels, layers, bpp, block, bytes, lo, levels.len())? {
             if lo > 0 {
                 // (Not deferred after all: its bytes no longer count.)
