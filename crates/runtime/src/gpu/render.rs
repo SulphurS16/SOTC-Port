@@ -4732,7 +4732,7 @@ pub struct Renderer {
     /// `tune fill_unlocked`: the write-backs in flight a mirror fill would
     /// have waited for holding the shared state (guest range): waited for
     /// without it, then the binding made again (`vcache_bind_ex`).
-    fill_wait: Option<(u64, u64)>,
+    fill_wait: Option<(u64, u64, u8)>,
     /// `tune fill_unlocked`: bindings being made again after such a wait
     /// (their fills wait holding it, as before).
     fill_retry: u32,
@@ -6664,22 +6664,33 @@ thread_local! {
     /// Why `mirror_forwards_keep` last returned None (`FillTimes`): 1 import
     /// or no spans, 2 in-place writes in flight, 3 end-of-pipe actions in
     /// flight, 4 a batch without a fence, 5 a batch whose slot may be
-    /// reused, 6 from a released window, 7 overlapping the window's own.
+    /// reused, 6 another renderer's device ring no longer intact, 7
+    /// overlapping the window's own, 8 reason 5 with the writes outside
+    /// this renderer's ring, 9 a source not live (another renderer's ring
+    /// with `fwd_foreign` 0, a released window).
     static FWD_FAIL: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
     /// With reasons 4, 5 and 8: the batch that failed it, the oldest one
     /// forwards may come from, and the overlapping write-back (base, size).
     static FWD_FAIL_AT: std::cell::Cell<(u64, u64, u64, u64)> = const { std::cell::Cell::new((0, 0, 0, 0)) };
+    /// With reasons 4-6, 8 and 9: the failing write's buffer (raw handle)
+    /// and the renderer instance whose batch made it (u64::MAX: unknown).
+    static FWD_FAIL_BUF: std::cell::Cell<(u64, u64)> = const { std::cell::Cell::new((0, u64::MAX)) };
 }
 
-/// SOTC_PERF: mirror fills whose forwards failed, by `FWD_FAIL` reason (0-8;
-/// 8: reason 5 with the overlapping writes all in mirror windows) times what
+/// SOTC_PERF: mirror fills whose forwards failed, by `FWD_FAIL` reason (0-9;
+/// 8: reason 5 with the overlapping writes all outside this renderer's ring) times what
 /// they then did (0 nothing, 1 this batch's write-back waited for, 2 CPU
 /// write-backs in flight waited for): (count, ns).
-pub static FILL_WAITS: [(std::sync::atomic::AtomicU64, std::sync::atomic::AtomicU64); 27] = [const { (std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0)) }; 27];
+pub static FILL_WAITS: [(std::sync::atomic::AtomicU64, std::sync::atomic::AtomicU64); 30] = [const { (std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0)) }; 30];
 /// SOTC_PERF, `tune fill_unlocked`: mirror fills' waits for write-backs in
 /// flight made without the shared state (count, ns), and the bindings made
 /// again after them that were served by the mirror.
 pub static FILL_UNLOCKED_STATS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+/// SOTC_PERF, `tune fill_partial`: fills that left pages not current under
+/// writes they did not forward; the writes left out by reason: an older
+/// batch's, another renderer's ring, a source not live, over the window's
+/// own.
+pub static FILL_PARTIAL_STATS: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
 /// Forwards taken from batches older than `forward_oldest` whose device-ring
 /// copies were intact (`tune late_fwd`).
 pub static LATE_FWDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -11687,15 +11698,21 @@ impl Renderer {
         }
         w.used_now();
         let r = self.vcache_fill(k, base, size, epoch, required, overwrite);
-        if let Some((lo, hi)) = self.fill_wait.take() {
+        if let Some((lo, hi, reason)) = self.fill_wait.take() {
             // (`tune fill_unlocked`: the fill's wait without the shared
             // state, then the binding again -- found current, filled, or
             // left to guest memory as any other.)
             self.release_shared();
             let t0 = std::time::Instant::now();
             wait_cpu_writebacks(lo, hi - lo);
+            let ns = t0.elapsed().as_nanos() as u64;
             FILL_UNLOCKED_STATS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            FILL_UNLOCKED_STATS[1].fetch_add(t0.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+            FILL_UNLOCKED_STATS[1].fetch_add(ns, std::sync::atomic::Ordering::Relaxed);
+            if perf_on() {
+                let i = reason.min(9) as usize * 3 + 2;
+                FILL_WAITS[i].0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                FILL_WAITS[i].1.fetch_add(ns, std::sync::atomic::Ordering::Relaxed);
+            }
             self.fill_retry += 1;
             let r = self.vcache_bind_ex(base, size, overwrite, small);
             self.fill_retry -= 1;
@@ -11711,6 +11728,47 @@ impl Renderer {
             self.cx.batch_mirror_used.insert(base, base + size);
         }
         r
+    }
+
+    /// SOTC_PERF: a mirror copy-in about to wait for write-backs in flight
+    /// over [lo, hi) after its forwards failed (`FWD_FAIL`): the first 24
+    /// of each reason, then one in 500 -- the waiting renderer, the binding,
+    /// the failing write (its batch and that batch's renderer, where its
+    /// data lies), the batches waited for, who registered the write.
+    fn log_fill_wait(&mut self, lo: u64, hi: u64) {
+        use std::sync::atomic::Ordering::Relaxed;
+        static LOGGED: [std::sync::atomic::AtomicU32; 10] = [const { std::sync::atomic::AtomicU32::new(0) }; 10];
+        let reason = FWD_FAIL.get().min(9);
+        let k = LOGGED[reason as usize].fetch_add(1, Relaxed);
+        if k >= 24 && k % 500 != 0 {
+            return;
+        }
+        let (fseq, oldest, wb, wn) = FWD_FAIL_AT.get();
+        let (raw, by) = FWD_FAIL_BUF.get();
+        let (newest, n) = {
+            let g = COMPLETIONS.lock();
+            let v: Vec<u64> = g.iter().filter(|c| c.cpu_write_overlaps(lo, hi - lo)).map(|c| c.seq).collect();
+            (v.iter().copied().max().unwrap_or(0), v.len())
+        };
+        let own = vk::Handle::as_raw(self.cx.dring.buffer);
+        let owner = (0..MAX_INST).find(|&i| raw != 0 && RING_OWNER[i].load(Relaxed) == raw);
+        let live = raw != 0 && mem!(self).vcache.as_ref().is_some_and(|vc| vc.live(vk::Handle::from_raw(raw)));
+        let place = match owner {
+            _ if raw == 0 => "no device copy".to_string(),
+            _ if raw == own => "this renderer's device ring".to_string(),
+            Some(i) => format!("renderer {i}'s device ring"),
+            None if live => "a live mirror window".to_string(),
+            None => format!("buffer {raw:#x} (not a ring, not a live window)"),
+        };
+        let who = mem!(self).pending_log.iter().rev().find(|e| e.0 < wb + wn.max(1) && wb < e.0 + e.1.max(1)).map(|e| format!("registered by shader {:#x} as {:#x}+{:#x} in batch {}", e.2, e.0, e.1, e.3)).unwrap_or_else(|| "registration not in the log".into());
+        let by = if by == u64::MAX { "?".to_string() } else { by.to_string() };
+        crate::info!(
+            "mirror copy-in {lo:#x}-{hi:#x} ({}, shader {:#x}, renderer {}) waits for {n} batches' write-backs up to {newest}: forward reason {reason} (#{k}), the write {wb:#x}+{wn:#x} of batch {fseq} (renderer {by}) in {place}; oldest forwardable {oldest}, last submitted {}; {who}",
+            self.cx.vc_why,
+            self.cx.cur_shader,
+            self.inst,
+            self.last_seq
+        );
     }
 
     /// Whether a later recording chunk's open batch copies pages of guest
@@ -12042,6 +12100,8 @@ impl Renderer {
         bits_set(&mut w.touched, p0, p1, true);
         let runs = bits_clear_runs(&w.valid, p0, p1);
         let (wlo, whi, vbuf) = (w.lo, w.hi, w.buf);
+        // (`tune fill_partial`: writes left out of the forwards, guest ranges.)
+        let mut fill_skipped: Vec<(u64, u64)> = Vec::new();
         if !runs.is_empty() {
             let (lo, hi) = (wlo + ((runs[0].0 as u64) << 12), (wlo + ((runs[runs.len() - 1].1 as u64) << 12)).min(whi));
             ft.at(3);
@@ -12061,7 +12121,13 @@ impl Renderer {
             }
             // (The window's own pending writes are left out of the copy-in:
             // the window holds their data already.)
-            let fwd = self.mirror_forwards_keep(&abs, vbuf);
+            // (`tune fill_partial`: read-only bindings need only their own
+            // bytes current.)
+            let need = if !overwrite && crate::tune::get(crate::tune::FILL_PARTIAL) != 0 && matches!(self.cx.vc_why, "index data" | "read binding") { (base, base + size) } else { (0, 0) };
+            let fwd = self.mirror_forwards_need(&abs, vbuf, need).map(|(out, keep, skipped)| {
+                fill_skipped = skipped;
+                (out, keep)
+            });
             ft.at(4);
             ft.fwd = fwd.as_ref().map_or(usize::MAX, |f| f.0.len());
             if fwd.is_none() {
@@ -12083,38 +12149,23 @@ impl Renderer {
                     // renderer may change the window meanwhile. Not for pages
                     // the caller overwrites: marked current above, before
                     // their copy-in is noted.)
+                    // (SOTC_PERF: the first 24 waits of each reason, then one
+                    // in 500: what was read, by which shader, what wrote it,
+                    // where the write lies and how many batches back.)
+                    if perf_on() {
+                        self.log_fill_wait(lo, hi);
+                    }
                     if !overwrite && self.fill_retry == 0 && shared_fine() && crate::tune::get(crate::tune::FILL_UNLOCKED) != 0 {
-                        self.fill_wait = Some((lo, hi));
+                        self.fill_wait = Some((lo, hi, FWD_FAIL.get()));
                         return None;
                     }
-                    // (The first such waits behind a batch too old to forward
-                    // from: what was read, by which shader, what wrote it and
-                    // how many batches back, and the newest batch waited for.)
-                    static LOGGED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-                    let log = FWD_FAIL.get() == 5 && LOGGED.load(std::sync::atomic::Ordering::Relaxed) < 48;
-                    let note = log.then(|| {
-                        let (fseq, oldest, wb, wn) = FWD_FAIL_AT.get();
-                        let newest = COMPLETIONS.lock().iter().filter(|c| c.cpu_write_overlaps(lo, hi - lo)).map(|c| c.seq).max().unwrap_or(0);
-                        let who = mem!(self).pending_log.iter().rev().find(|e| e.0 < wb + wn.max(1) && wb < e.0 + e.1.max(1)).map(|e| format!("registered by {:#x} as {:#x}+{:#x} in batch {}", e.2, e.0, e.1, e.3)).unwrap_or_else(|| "registration not in the log".into());
-                        (fseq, oldest, wb, wn, newest, who, std::time::Instant::now())
-                    });
                     wait_cpu_writebacks(lo, hi - lo);
-                    if let Some((fseq, oldest, wb, wn, newest, who, t0)) = note {
-                        LOGGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        crate::info!(
-                            "mirror copy-in {lo:#x}-{hi:#x} ({}, shader {:#x}) waited {} us for write-backs up to batch {newest}: the write-back {wb:#x}+{wn:#x} of batch {fseq} is older than the oldest forwardable {oldest} (last submitted {}); {who}",
-                            self.cx.vc_why,
-                            self.cx.cur_shader,
-                            t0.elapsed().as_micros(),
-                            self.last_seq
-                        );
-                    }
                     ft.wait = 2;
                     kind = 2;
                 }
                 // (SOTC_PERF: fills whose forwards failed, by why and what they waited for.)
                 if let Some(tw) = tw {
-                    let i = FWD_FAIL.get().min(8) as usize * 3 + kind;
+                    let i = FWD_FAIL.get().min(9) as usize * 3 + kind;
                     FILL_WAITS[i].0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     FILL_WAITS[i].1.fetch_add(tw.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
                 }
@@ -12317,6 +12368,17 @@ impl Renderer {
             for &(a, b) in &runs {
                 bits_set(&mut w.valid, a, b, true);
             }
+            // (`tune fill_partial`: the pages under writes left out stay not
+            // current -- copied in for the binding's bytes only.)
+            if !fill_skipped.is_empty() {
+                FILL_PARTIAL_STATS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                for &(a, b) in &fill_skipped {
+                    let (a, b) = (a.max(wlo), b.min(whi));
+                    if a < b {
+                        bits_set(&mut w.valid, ((a - wlo) >> 12) as usize, ((b - wlo + 0xFFF) >> 12) as usize, false);
+                    }
+                }
+            }
             let copied = regions.iter().map(|r| r.size).sum::<u64>();
             vc.copied += copied;
             if perf_on() {
@@ -12379,7 +12441,24 @@ impl Renderer {
     /// returned as guest ranges to leave out of the copy-in instead of
     /// failing, unless a forward overlaps one (their order is not known).
     fn mirror_forwards_keep(&mut self, spans: &[(u64, u64)], exclude: vk::Buffer) -> Option<(Vec<(u64, vk::Buffer, u64, u64)>, Vec<(u64, u64)>)> {
+        self.mirror_forwards_need(spans, exclude, (0, 0)).map(|(out, keep, _)| (out, keep))
+    }
+
+    /// `mirror_forwards_keep` for a read-only binding of guest [need.0,
+    /// need.1) (`tune fill_partial`; an empty `need`: as that): writes in
+    /// flight that cannot be forwarded but lie outside `need` -- from a
+    /// batch whose ring segment may be reused, another renderer's ring, a
+    /// source no longer live, over the window's own -- are left out instead
+    /// of failing, and returned as guest ranges (third): the copy-in leaves
+    /// their pages not current. Colossus 15: recording workers' index data
+    /// shares 4 KiB pages with the indirect arguments the graphics CP's
+    /// compute shaders write (20 bytes in its ring), ~50 fills a second
+    /// waiting ~3 ms for those (LOG 2026-11-10).
+    fn mirror_forwards_need(&mut self, spans: &[(u64, u64)], exclude: vk::Buffer, need: (u64, u64)) -> Option<(Vec<(u64, vk::Buffer, u64, u64)>, Vec<(u64, u64)>, Vec<(u64, u64)>)> {
         FWD_FAIL.set(0);
+        let skip_ok = need.0 < need.1;
+        let in_need = |w: u64, n: u64| w < need.1 && need.0 < w + n.max(1);
+        let mut skipped: Vec<(u64, u64)> = Vec::new();
         if ctx().ext_host.is_some() || spans.is_empty() {
             FWD_FAIL.set(1);
             return None;
@@ -12443,8 +12522,17 @@ impl Renderer {
                             continue;
                         }
                     }
+                    // (`tune fill_partial`: all its writes here outside the
+                    // binding -- left out, their pages not current.)
+                    if skip_ok && c.fence != vk::Fence::null() && !c.writebacks.iter().any(|&(w, _, n)| overlaps(w, n) && in_need(w, n)) && !c.dev_writes.iter().any(|&(w, _, _, n)| overlaps(w, n) && in_need(w, n)) {
+                        skipped.extend(c.writebacks.iter().filter(|&&(w, _, n)| overlaps(w, n)).map(|&(w, _, n)| (w, w + n)));
+                        skipped.extend(c.dev_writes.iter().filter(|&&(w, _, _, n)| overlaps(w, n)).map(|&(w, _, _, n)| (w, w + n)));
+                        FILL_PARTIAL_STATS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        continue;
+                    }
                     let (wb, wn) = c.writebacks.iter().find(|&&(w, _, n)| overlaps(w, n)).map_or((0, 0), |&(w, _, n)| (w, n));
                     FWD_FAIL_AT.set((c.seq, oldest, wb, wn));
+                    FWD_FAIL_BUF.set((c.dev_writes.iter().find(|&&(w, _, _, n)| overlaps(w, n)).map_or(0, |&(_, b, _, _)| vk::Handle::as_raw(b)), c.inst as u64));
                     // (SOTC_PERF: reason 5 split - 5 the overlapping writes include
                     // a device-ring copy, 8 they are all in mirror windows.)
                     let dring_src = c.dev_writes.iter().any(|&(w, b, _, n)| overlaps(w, n) && b == self.cx.dring.buffer);
@@ -12460,10 +12548,20 @@ impl Renderer {
                 // (`tune fwd_foreign`: a recording worker's ring, its segment
                 // not written again yet - every such entry, or none: the
                 // ring's older batches may have had theirs reused.)
+                let mut left: smallvec::SmallVec<[(u64, u64); 2]> = smallvec::SmallVec::new();
                 for &(w, b, _, n) in c.dev_writes.iter() {
                     if overlaps(w, n) && b != self.cx.dring.buffer && self.foreign_ring(b) {
                         if !self.foreign_copy_intact(c, b) {
+                            // (`tune fill_partial`: outside the binding.)
+                            if skip_ok && !in_need(w, n) {
+                                left.push((w, n));
+                                skipped.push((w, w + n));
+                                FILL_PARTIAL_STATS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                continue;
+                            }
                             FWD_FAIL.set(6);
+                            FWD_FAIL_AT.set((c.seq, oldest, w, n));
+                            FWD_FAIL_BUF.set((vk::Handle::as_raw(b), c.inst as u64));
                             if perf_on() && crate::tune::get(crate::tune::FWD_FOREIGN) != 0 {
                                 FWD_FOREIGN_STATS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                             }
@@ -12474,15 +12572,26 @@ impl Renderer {
                         }
                     }
                 }
-                out.extend(c.dev_writes.iter().filter(|&&(w, _, _, n)| overlaps(w, n)).copied());
+                out.extend(c.dev_writes.iter().filter(|&&(w, _, _, n)| overlaps(w, n) && !left.contains(&(w, n))).copied());
             }
         }
         out.extend(self.cx.writebacks.iter().filter(|p| overlaps(p.base, p.size)).map(|p| (p.base, p.dev_buf, p.dev_off, p.size)));
         let (dring, vc) = (self.cx.dring.buffer, mem!(self).vcache.as_ref());
         let live = |b: vk::Buffer| b == dring || vc.is_some_and(|vc| vc.live(b)) || foreign.contains(&b);
-        let (keep, out): (Vec<_>, Vec<_>) = out.into_iter().partition(|e| exclude != vk::Buffer::null() && e.1 == exclude);
-        if out.iter().any(|e| !live(e.1)) {
-            FWD_FAIL.set(6);
+        let (keep, mut out): (Vec<_>, Vec<_>) = out.into_iter().partition(|e| exclude != vk::Buffer::null() && e.1 == exclude);
+        // (`tune fill_partial`: sources not live outside the binding.)
+        if skip_ok && out.iter().any(|e| !live(e.1)) && !out.iter().any(|e| !live(e.1) && in_need(e.0, e.3)) {
+            skipped.extend(out.iter().filter(|e| !live(e.1)).map(|e| (e.0, e.0 + e.3)));
+            out.retain(|e| live(e.1));
+            FILL_PARTIAL_STATS[3].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        if let Some(&e) = out.iter().find(|e| !live(e.1)) {
+            FWD_FAIL.set(9);
+            if perf_on() {
+                let src = COMPLETIONS.lock().iter().find(|c| c.dev_writes.iter().any(|d| *d == e)).map(|c| (c.seq, c.inst as u64));
+                FWD_FAIL_AT.set((src.map_or(0, |s| s.0), self.forward_oldest(), e.0, e.3));
+                FWD_FAIL_BUF.set((vk::Handle::as_raw(e.1), src.map_or(u64::MAX, |s| s.1)));
+            }
             if perf_on() && crate::tune::get(crate::tune::FWD_FOREIGN) != 0 {
                 FWD_FOREIGN_STATS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
@@ -12492,7 +12601,19 @@ impl Renderer {
             FWD_FOREIGN_STATS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
         let keep: Vec<(u64, u64)> = keep.iter().map(|e| (e.0, e.0 + e.3)).collect();
-        if out.iter().any(|e| keep.iter().any(|&(a, b)| e.0 < b && a < e.0 + e.3)) {
+        let over_keep = |e: &(u64, vk::Buffer, u64, u64)| keep.iter().any(|&(a, b)| e.0 < b && a < e.0 + e.3);
+        if skip_ok && out.iter().any(over_keep) && !out.iter().any(|e| over_keep(e) && in_need(e.0, e.3)) {
+            // (`tune fill_partial`: those forwards and the window's own
+            // writes under them outside the binding: their pages not
+            // current.)
+            for e in out.iter().filter(|e| over_keep(e)) {
+                skipped.push((e.0, e.0 + e.3));
+                skipped.extend(keep.iter().filter(|&&(a, b)| e.0 < b && a < e.0 + e.3).copied());
+            }
+            out.retain(|e| !over_keep(e));
+            FILL_PARTIAL_STATS[4].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        if out.iter().any(over_keep) {
             FWD_FAIL.set(7);
             return None;
         }
@@ -12503,7 +12624,7 @@ impl Renderer {
             r.used = reserve;
         }
         LATE_FWDS.fetch_add(late_n, std::sync::atomic::Ordering::Relaxed);
-        Some((out, keep))
+        Some((out, keep, skipped))
     }
 
     /// VRAM buffer cache statistics: (MiB allocated, windows, MiB copied in,

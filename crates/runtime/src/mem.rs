@@ -369,11 +369,38 @@ pub static HARVEST_LOCK: Mutex<()> = Mutex::new(());
 /// holder unknown (LOG 2026-11-09).
 pub static HARVEST_HOLDER: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 pub static FORGETTING_HOLDER: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+/// Per harvest lock (0 `HARVEST_LOCK`, 1 `FORGETTING` as harvests take it):
+/// takes, releases, the OS threads that took and released it last -- for
+/// stall reports: the graphics CP and the ring copier both parked on
+/// `HARVEST_LOCK` with no holder noted (run 20261110-011043, LOG 2026-11-10).
+pub static LOCK_TAKES: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+pub static LOCK_GIVES: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+pub static LOCK_LAST: [std::sync::atomic::AtomicU32; 2] = [const { std::sync::atomic::AtomicU32::new(0) }; 2];
+pub static LOCK_LAST_GIVE: [std::sync::atomic::AtomicU32; 2] = [const { std::sync::atomic::AtomicU32::new(0) }; 2];
+
+/// The harvest locks' counts for a stall report (`LOCK_TAKES`).
+pub fn harvest_locks_report() -> String {
+    use std::sync::atomic::Ordering::Relaxed;
+    let name = |tid: u32| crate::thread::host_threads().into_iter().find(|t| t.1 == tid).map_or_else(|| format!("{tid}"), |t| format!("{tid} {}", t.0));
+    ["HARVEST_LOCK", "FORGETTING (harvests)"]
+        .iter()
+        .enumerate()
+        .map(|(i, n)| format!("{n}: taken {} times, released {}; last taken by {}, last released by {}", LOCK_TAKES[i].load(Relaxed), LOCK_GIVES[i].load(Relaxed), name(LOCK_LAST[i].load(Relaxed)), name(LOCK_LAST_GIVE[i].load(Relaxed))))
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+/// Whether `HARVEST_LOCK` was taken more often than released (held now).
+pub fn harvest_lock_held() -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    LOCK_TAKES[0].load(Relaxed) != LOCK_GIVES[0].load(Relaxed)
+}
 
 /// A lock guard whose holder is noted in an atomic until it is dropped.
 pub struct Noted<'a, T> {
     guard: parking_lot::MutexGuard<'a, T>,
     holder: &'static std::sync::atomic::AtomicU32,
+    idx: usize,
 }
 
 impl<T> std::ops::Deref for Noted<'_, T> {
@@ -385,18 +412,25 @@ impl<T> std::ops::Deref for Noted<'_, T> {
 
 impl<T> Drop for Noted<'_, T> {
     fn drop(&mut self) {
-        self.holder.store(0, std::sync::atomic::Ordering::Relaxed);
+        use std::sync::atomic::Ordering::Relaxed;
+        self.holder.store(0, Relaxed);
+        LOCK_LAST_GIVE[self.idx].store(unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() }, Relaxed);
+        LOCK_GIVES[self.idx].fetch_add(1, Relaxed);
     }
 }
 
-fn noted<'a, T>(guard: parking_lot::MutexGuard<'a, T>, holder: &'static std::sync::atomic::AtomicU32) -> Noted<'a, T> {
-    holder.store(unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() }, std::sync::atomic::Ordering::Relaxed);
-    Noted { guard, holder }
+fn noted<'a, T>(guard: parking_lot::MutexGuard<'a, T>, holder: &'static std::sync::atomic::AtomicU32, idx: usize) -> Noted<'a, T> {
+    use std::sync::atomic::Ordering::Relaxed;
+    let me = unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() };
+    LOCK_TAKES[idx].fetch_add(1, Relaxed);
+    LOCK_LAST[idx].store(me, Relaxed);
+    holder.store(me, Relaxed);
+    Noted { guard, holder, idx }
 }
 
 /// `HARVEST_LOCK`, its holder noted.
 pub fn harvest_lock() -> Noted<'static, ()> {
-    noted(HARVEST_LOCK.lock(), &HARVEST_HOLDER)
+    noted(HARVEST_LOCK.lock(), &HARVEST_HOLDER, 0)
 }
 
 pub fn harvest_writes(addr: u64, len: u64, buf: &mut Vec<usize>, out: &mut Vec<u64>) -> bool {
@@ -405,7 +439,7 @@ pub fn harvest_writes(addr: u64, len: u64, buf: &mut Vec<usize>, out: &mut Vec<u
     }
     let tw = std::time::Instant::now();
     let _ww = (crate::tune::get(crate::tune::WW_FILTER) == 0).then(|| WRITE_WATCH_LOCK.lock());
-    let forgetting = noted(FORGETTING.lock(), &FORGETTING_HOLDER);
+    let forgetting = noted(FORGETTING.lock(), &FORGETTING_HOLDER, 1);
     let lo = addr & !0xFFF;
     let hi = (addr + len.max(1) + 0xFFF) & !0xFFF;
     let cap = ((hi - lo) >> 12) as usize;

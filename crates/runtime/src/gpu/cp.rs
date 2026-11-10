@@ -598,6 +598,7 @@ pub struct CommandProcessor {
     census_end: u64,
     census_end2: u64,
     census_end3: u64,
+    census_end4: u64,
     /// The parallel run under way (`gpu::par`), and the last run considered
     /// for one ([start, end)).
     par: Option<Box<ParRun>>,
@@ -712,21 +713,23 @@ fn is_state(opcode: u32) -> bool {
 /// The census of parallel runs (while a frame is replayed, or `tune
 /// par_census`), by class -- the graphics CP [0], the compute queues' CPs
 /// [1], those again with end-of-pipe label writes passed [2], and with those,
-/// events, cache actions and waits met by a label the run wrote passed [3]:
+/// events, cache actions and waits met by a label the run wrote passed [3],
+/// the graphics CP's with all of those passed [4] (what-if: what its runs
+/// would be if the workers took such packets inside their chunks):
 /// runs of commands between packets other than register state and markers,
 /// by length, and what ends them.
-pub static CENSUS_RUNS: [[std::sync::atomic::AtomicU64; 6]; 4] = [const { [const { std::sync::atomic::AtomicU64::new(0) }; 6] }; 4];
-pub static CENSUS_CMDS: [[std::sync::atomic::AtomicU64; 6]; 4] = [const { [const { std::sync::atomic::AtomicU64::new(0) }; 6] }; 4];
+pub static CENSUS_RUNS: [[std::sync::atomic::AtomicU64; 6]; 5] = [const { [const { std::sync::atomic::AtomicU64::new(0) }; 6] }; 5];
+pub static CENSUS_CMDS: [[std::sync::atomic::AtomicU64; 6]; 5] = [const { [const { std::sync::atomic::AtomicU64::new(0) }; 6] }; 5];
 /// Run ends by packet (opcode, or 0x100 + EVENT_WRITE's event type, 0x200
 /// the end of the command buffer, 0x300 + a private marker's tag low byte):
 /// (runs, commands before).
-pub static CENSUS_ENDS: [parking_lot::Mutex<Option<std::collections::BTreeMap<u32, (u64, u64)>>>; 4] = [const { parking_lot::Mutex::new(None) }; 4];
+pub static CENSUS_ENDS: [parking_lot::Mutex<Option<std::collections::BTreeMap<u32, (u64, u64)>>>; 5] = [const { parking_lot::Mutex::new(None) }; 5];
 /// DMA_DATA packets into register space the census passed (classes 2 and 3:
 /// and end-of-pipe label writes).
-pub static CENSUS_DMA_REG: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
-/// Class 3's passed packets: events, cache actions, waits met by the run's
-/// own label writes, waits on registers.
-pub static CENSUS_PASSED: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+pub static CENSUS_DMA_REG: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+/// Classes 3 and 4's passed packets: events, cache actions, waits met by the
+/// run's own label writes, waits on registers.
+pub static CENSUS_PASSED: [[std::sync::atomic::AtomicU64; 4]; 2] = [const { [const { std::sync::atomic::AtomicU64::new(0) }; 4] }; 2];
 /// Length buckets: 1, 2-15, 16-63, 64-127, 128-255, 256+.
 const CENSUS_BUCKETS: [&str; 6] = ["1", "2-15", "16-63", "64-127", "128-255", "256+"];
 
@@ -784,8 +787,8 @@ fn run_census(s: &Stream, from: u64, end: u64, class: usize) -> u64 {
             if !matches!(tag, pm4::marker::PUSH | pm4::marker::POP | pm4::marker::SET) && tag >> 16 == 0x4242 {
                 break 0x300 + (tag & 0xFF);
             }
-        } else if class == 3 && matches!(opc, op::EVENT_WRITE | op::ACQUIRE_MEM) {
-            CENSUS_PASSED[if opc == op::EVENT_WRITE { 0 } else { 1 }].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        } else if class >= 3 && matches!(opc, op::EVENT_WRITE | op::ACQUIRE_MEM) {
+            CENSUS_PASSED[class - 3][if opc == op::EVENT_WRITE { 0 } else { 1 }].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         } else if opc == op::EVENT_WRITE {
             break 0x100 + (s.word(c + 4) & 0x3F);
         } else if class >= 2 && matches!(opc, op::RELEASE_MEM | op::EVENT_WRITE_EOP | op::EVENT_WRITE_EOS) {
@@ -798,15 +801,15 @@ fn run_census(s: &Stream, from: u64, end: u64, class: usize) -> u64 {
                 op::EVENT_WRITE_EOS if count >= 4 && (w(2) >> 29) & 7 == 2 => ((w(1) as u64) | ((w(2) as u64 & 0xFFFF) << 32), 1, w(3)),
                 _ => (0, 0, 0),
             };
-            if class == 3 && matches!(sel, 1 | 2) {
+            if class >= 3 && matches!(sel, 1 | 2) {
                 labels.retain(|l| l.0 != addr & !3);
                 labels.push((addr & !3, lo));
             }
-        } else if class == 3 && opc == op::WAIT_REG_MEM && count >= 5 {
+        } else if class >= 3 && opc == op::WAIT_REG_MEM && count >= 5 {
             let w = |i: u64| s.word(c + 4 + 4 * i);
             let (b0, addr, reference, mask) = (w(0), (w(1) as u64 & !3) | ((w(2) as u64 & 0xFFFF) << 32), w(3), w(4));
             if b0 & (1 << 4) == 0 {
-                CENSUS_PASSED[3].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                CENSUS_PASSED[class - 3][3].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             } else {
                 let met = labels.iter().find(|l| l.0 == addr).is_some_and(|l| {
                     let v = l.1 & mask;
@@ -825,7 +828,7 @@ fn run_census(s: &Stream, from: u64, end: u64, class: usize) -> u64 {
                     // (Whether the label is one the run wrote, met or not.)
                     break if labels.iter().any(|l| l.0 == addr) { 0x500 } else { 0x501 };
                 }
-                CENSUS_PASSED[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                CENSUS_PASSED[class - 3][2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
         } else if !is_state(opc) {
             break opc;
@@ -871,9 +874,9 @@ pub fn census_report(class: usize) -> String {
     let b: Vec<String> = (0..6).map(|i| format!("{} {} runs {} cmds ({:.0}%)", CENSUS_BUCKETS[i], runs[i], cmds[i], 100.0 * cmds[i] as f64 / total.max(1) as f64)).collect();
     let e: Vec<String> = ends.iter().take(12).map(|(w, (r, c))| format!("{} {r} runs / {c} cmds", name(*w))).collect();
     let dma = CENSUS_DMA_REG[class].swap(0, std::sync::atomic::Ordering::Relaxed);
-    let who = ["graphics CP", "compute queues' CPs", "compute queues' CPs, end-of-pipe label writes passed", "compute queues' CPs, label writes, events, cache actions and waits on the run's own labels passed"][class.min(3)];
-    let passed = if class == 3 {
-        let p: Vec<u64> = CENSUS_PASSED.iter().map(|a| a.swap(0, std::sync::atomic::Ordering::Relaxed)).collect();
+    let who = ["graphics CP", "compute queues' CPs", "compute queues' CPs, end-of-pipe label writes passed", "compute queues' CPs, label writes, events, cache actions and waits on the run's own labels passed", "graphics CP, label writes, events, cache actions and waits on the run's own labels passed (what-if)"][class.min(4)];
+    let passed = if class >= 3 {
+        let p: Vec<u64> = CENSUS_PASSED[class - 3].iter().map(|a| a.swap(0, std::sync::atomic::Ordering::Relaxed)).collect();
         format!("; passed: events {}, cache actions {}, waits on own labels {}, waits on registers {}", p[0], p[1], p[2], p[3])
     } else {
         String::new()
@@ -1771,6 +1774,7 @@ impl CommandProcessor {
             census_end: 0,
             census_end2: 0,
             census_end3: 0,
+            census_end4: 0,
             par: None,
             par_seen: (0, 0),
             par_run_no: 0,
@@ -2005,6 +2009,10 @@ impl CommandProcessor {
         }
         if self.queue != 0 && !self.dry && census_on() && is_command(opcode) && !(cur < self.census_end3 && cur >= self.census_end3.saturating_sub(1 << 22)) {
             self.census_end3 = run_census(s, cur, end, 3);
+        }
+        // (The graphics CP's runs with class 3's packets passed: what-if.)
+        if self.watch && self.queue == 0 && !self.dry && census_on() && is_command(opcode) && !(cur < self.census_end4 && cur >= self.census_end4.saturating_sub(1 << 22)) {
+            self.census_end4 = run_census(s, cur, end, 4);
         }
         // (Most packets are short: no allocation, no initialization.)
         let mut small = [const { std::mem::MaybeUninit::<u32>::uninit() }; 128];
