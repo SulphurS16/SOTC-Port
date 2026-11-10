@@ -206,8 +206,18 @@ pub fn register_current_thread(name: &str) {
     let mut h: HANDLE = std::ptr::null_mut();
     unsafe { DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &mut h, 0, 0, DUPLICATE_SAME_ACCESS) };
     let h = h as usize;
+    let tid = unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() };
     let name = name.to_string();
-    std::thread::Builder::new().name("sampler".into()).spawn(move || run(h as HANDLE, name)).ok();
+    std::thread::Builder::new().name("sampler".into()).spawn(move || run(h as HANDLE, name, tid)).ok();
+}
+
+/// A stack's root frame for samples taken while the sampled thread held
+/// the renderer's memory model (`render::mem_holder`): `profile.py --within
+/// memory_model_held` shows the work done under that lock (its own site
+/// report charges a hold to the line that took it).
+#[inline(never)]
+pub extern "C" fn memory_model_held() -> u64 {
+    std::hint::black_box(0x4D45_4D48_454C_44)
 }
 
 /// [start, end) of sotc.exe in memory.
@@ -225,7 +235,7 @@ fn module_range() -> (u64, u64) {
 /// 20261105-155330).
 static SYMBOLS: parking_lot::Mutex<bool> = parking_lot::Mutex::new(false);
 
-fn run(h: HANDLE, name: String) {
+fn run(h: HANDLE, name: String, tid: u32) {
     if let Some(after) = std::env::var("SOTC_SAMPLE_AFTER").ok().and_then(|v| v.trim().parse::<u64>().ok()) {
         while crate::gpu::FRAMES.load(std::sync::atomic::Ordering::Relaxed) < after {
             std::thread::sleep(std::time::Duration::from_millis(100));
@@ -262,11 +272,18 @@ fn run(h: HANDLE, name: String) {
     };
     loop {
         std::thread::sleep(std::time::Duration::from_millis(1));
-        let mut frames = [0u64; DEPTH];
+        let mut frames = [0u64; DEPTH + 1];
         // SAFETY: `h` is a duplicated handle of a thread other than this one.
-        let Some(k) = (unsafe { capture(h, &mut frames) }) else { break };
+        let Some(mut k) = (unsafe { capture(h, (&mut frames[..DEPTH]).try_into().unwrap()) }) else { break };
         if k == 0 {
             continue;
+        }
+        // (Held the memory model when sampled: the marker frame at the root,
+        // one byte into the function -- `profile.py` looks up callers' frames
+        // a byte back, at their call instruction.)
+        if crate::gpu::render::mem_holder() == tid {
+            frames[k] = memory_model_held as extern "C" fn() -> u64 as usize as u64 + 1;
+            k += 1;
         }
         if recent.len() == KEEP {
             recent.pop_front();

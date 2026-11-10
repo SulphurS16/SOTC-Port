@@ -4729,6 +4729,13 @@ pub struct Renderer {
     /// `tune img_unlocked`: another renderer made the image while this one
     /// made its own (dropped): the lookup treats the image as not its new one.
     create_race_lost: bool,
+    /// `tune fill_unlocked`: the write-backs in flight a mirror fill would
+    /// have waited for holding the shared state (guest range): waited for
+    /// without it, then the binding made again (`vcache_bind_ex`).
+    fill_wait: Option<(u64, u64)>,
+    /// `tune fill_unlocked`: bindings being made again after such a wait
+    /// (their fills wait holding it, as before).
+    fill_retry: u32,
     /// VRAM accounting (see `housekeeping`): device memory of the GPU
     /// (de)tiling element maps (the images': `ImgState::image_bytes`); images
     /// evicted (count, bytes); released objects with the batch sequence after
@@ -5286,6 +5293,22 @@ fn lock_mem() -> parking_lot::MutexGuard<'static, MemModel> {
     g
 }
 
+/// The host thread holding the memory model through a renderer's guard (0:
+/// none), kept only while a thread is sampled (`SOTC_SAMPLE`): the sampler
+/// marks the samples taken under the lock (`sampler::memory_model_held`).
+static MEM_HOLDER: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+pub fn mem_holder() -> u32 {
+    MEM_HOLDER.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+fn note_mem_holder(held: bool) {
+    if crate::sampler::active() {
+        let v = if held { unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() } } else { 0 };
+        MEM_HOLDER.store(v, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 /// The shared state's last takers (control `threads`: a deadlock's holder):
 /// host thread id << 32 | render.rs line.
 static MEM_TAKER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -5631,6 +5654,7 @@ macro_rules! mem {
             g.writes.class = $s.cx.req_class;
             note_mem_event($s.inst, line!(), true, std::ptr::addr_of!($s.inst) as usize);
             $s.mem_g = Some(g);
+            note_mem_holder(true);
         }
         &mut **$s.mem_g.as_mut().unwrap()
     }};
@@ -5745,6 +5769,7 @@ macro_rules! img {
                             note_site(0, $s.mem_line, 2, tsc().wrapping_sub($s.mem_t0));
                         }
                         note_mem_event($s.inst, 0, false, std::ptr::addr_of!($s.inst) as usize);
+                        note_mem_holder(false);
                         $s.mem_g = None;
                     }
                     let t0 = if perf_on() { tsc() } else { 0 };
@@ -6651,6 +6676,10 @@ thread_local! {
 /// they then did (0 nothing, 1 this batch's write-back waited for, 2 CPU
 /// write-backs in flight waited for): (count, ns).
 pub static FILL_WAITS: [(std::sync::atomic::AtomicU64, std::sync::atomic::AtomicU64); 27] = [const { (std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0)) }; 27];
+/// SOTC_PERF, `tune fill_unlocked`: mirror fills' waits for write-backs in
+/// flight made without the shared state (count, ns), and the bindings made
+/// again after them that were served by the mirror.
+pub static FILL_UNLOCKED_STATS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
 /// Forwards taken from batches older than `forward_oldest` whose device-ring
 /// copies were intact (`tune late_fwd`).
 pub static LATE_FWDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -7444,6 +7473,8 @@ impl Renderer {
         grown: 0,
         unlock_create: false,
         create_race_lost: false,
+        fill_wait: None,
+        fill_retry: 0,
         tile_map_bytes: 0,
         evicted: (0, 0),
         retired: Vec::new(),
@@ -7730,6 +7761,7 @@ impl Renderer {
         }
         if self.mem_g.is_some() {
             note_mem_event(self.inst, 0, false, std::ptr::addr_of!(self.inst) as usize);
+            note_mem_holder(false);
         }
         self.mem_g = None;
         self.img_g = None;
@@ -11655,6 +11687,23 @@ impl Renderer {
         }
         w.used_now();
         let r = self.vcache_fill(k, base, size, epoch, required, overwrite);
+        if let Some((lo, hi)) = self.fill_wait.take() {
+            // (`tune fill_unlocked`: the fill's wait without the shared
+            // state, then the binding again -- found current, filled, or
+            // left to guest memory as any other.)
+            self.release_shared();
+            let t0 = std::time::Instant::now();
+            wait_cpu_writebacks(lo, hi - lo);
+            FILL_UNLOCKED_STATS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            FILL_UNLOCKED_STATS[1].fetch_add(t0.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+            self.fill_retry += 1;
+            let r = self.vcache_bind_ex(base, size, overwrite, small);
+            self.fill_retry -= 1;
+            if r.is_some() {
+                FILL_UNLOCKED_STATS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            return r;
+        }
         if r.is_none() && self.inst == 1 && cs_separate() && perf_on() {
             CS_MIRROR_DECLINED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
@@ -12028,6 +12077,16 @@ impl Renderer {
                     kind = 1;
                 } else if cpu_writeback_in_flight(lo, hi - lo) {
                     self.flushes[1] += 1;
+                    // (`tune fill_unlocked`: while other renderers record in
+                    // parallel, the wait made by `vcache_bind_ex` without the
+                    // shared state, the binding made again after it -- another
+                    // renderer may change the window meanwhile. Not for pages
+                    // the caller overwrites: marked current above, before
+                    // their copy-in is noted.)
+                    if !overwrite && self.fill_retry == 0 && shared_fine() && crate::tune::get(crate::tune::FILL_UNLOCKED) != 0 {
+                        self.fill_wait = Some((lo, hi));
+                        return None;
+                    }
                     // (The first such waits behind a batch too old to forward
                     // from: what was read, by which shader, what wrote it and
                     // how many batches back, and the newest batch waited for.)

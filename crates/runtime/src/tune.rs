@@ -2275,8 +2275,16 @@ pub const COPY_SKIP: usize = 358;
 /// control `markerhash <name>`) are not recorded -- with replays, what a
 /// marker group costs (the frame is then wrong).
 pub const SKIP_MARKER: usize = 359;
+/// While other renderers record in parallel, a mirror fill that must wait
+/// for write-backs in flight over the pages it copies in lets go of the
+/// shared state for the wait and makes the binding again after it
+/// (`render::vcache_bind_ex`; `SOTC_FILL_UNLOCKED`). Held through it, the
+/// other renderers waited as long: colossus 15 2026-11-10, ~45 such waits a
+/// second of ~3 ms, a recording worker parked in them 14% of its time
+/// holding the memory model, the graphics CP waiting for it 17.7%.
+pub const FILL_UNLOCKED: usize = 360;
 
-const TABLE: [(&str, &str, i64); 360] = [
+const TABLE: [(&str, &str, i64); 361] = [
     ("inbatch", "SOTC_INBATCH_WAITS", 1),
     ("batch_max", "SOTC_BATCH_MAX", 128),
     ("batch_idle", "SOTC_BATCH_IDLE", 64),
@@ -2637,6 +2645,7 @@ const TABLE: [(&str, &str, i64); 360] = [
     ("skip_cs", "SOTC_SKIP_CS", 0),
     ("copy_skip", "SOTC_COPY_SKIP", 60),
     ("skip_marker", "SOTC_SKIP_MARKER", 0),
+    ("fill_unlocked", "SOTC_FILL_UNLOCKED", 1),
 ];
 const UNSET: i64 = i64::MIN;
 static VALUES: [AtomicI64; TABLE.len()] = [const { AtomicI64::new(UNSET) }; TABLE.len()];
