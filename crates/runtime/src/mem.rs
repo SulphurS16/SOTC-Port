@@ -428,9 +428,40 @@ fn noted<'a, T>(guard: parking_lot::MutexGuard<'a, T>, holder: &'static std::syn
     Noted { guard, holder, idx }
 }
 
-/// `HARVEST_LOCK`, its holder noted.
-pub fn harvest_lock() -> Noted<'static, ()> {
-    noted(HARVEST_LOCK.lock(), &HARVEST_HOLDER, 0)
+/// `HARVEST_LOCK` gone unusable (`harvest_lock`): harvests and lazy readbacks
+/// go on without it.
+static HARVEST_BROKEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// How long `harvest_lock` waits before it goes on without the lock: holds
+/// are microseconds, the slowest queries a few ms (riding's 4-8 ms).
+const HARVEST_WAIT: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// `HARVEST_LOCK`, its holder noted -- or None once it could not be taken
+/// in `HARVEST_WAIT`: then never again. Twice on 2026-11-10 (runs
+/// 20261110-011043, -035811, LOG) the graphics CP and the ring copier (in a
+/// lazy readback, guest threads held) both parked on it for good while
+/// every take had been released -- a lost hand-off, cause unknown. Without
+/// the lock a harvest may see a readback's copy before its reset: those
+/// pages count as CPU-written and are copied in again (extra work, not
+/// stale data: guest threads stay held through the copy, so no title write
+/// is lost to the reset).
+pub fn harvest_lock() -> Option<Noted<'static, ()>> {
+    use std::sync::atomic::Ordering::Relaxed;
+    if HARVEST_BROKEN.load(Relaxed) {
+        return None;
+    }
+    if let Some(g) = HARVEST_LOCK.try_lock_for(HARVEST_WAIT) {
+        return Some(noted(g, &HARVEST_HOLDER, 0));
+    }
+    if !HARVEST_BROKEN.swap(true, Relaxed) {
+        crate::error!(
+            "write-watch harvest lock not taken in {} ms ({}; holder noted {}): harvests and lazy readbacks go on without it from now on",
+            HARVEST_WAIT.as_millis(),
+            harvest_locks_report(),
+            HARVEST_HOLDER.load(Relaxed)
+        );
+    }
+    None
 }
 
 pub fn harvest_writes(addr: u64, len: u64, buf: &mut Vec<usize>, out: &mut Vec<u64>) -> bool {
