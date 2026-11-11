@@ -84,10 +84,12 @@ unsafe fn capture(h: HANDLE, frames: &mut [u64; DEPTH]) -> Option<usize> {
         if GetThreadContext(h, &mut ctx.0) != 0 {
             let c = &mut ctx.0;
             let rsp0 = c.Rsp;
-            // (Once the rbp chain stood in for missing unwind data, the other
-            // registers are guesses: unwinding from them read through garbage
-            // inside ntdll and ended the process, run 20261111-224449 -- the
-            // chain alone from there, its reads checked.)
+            // (Once a guess stood in for missing unwind data -- the rbp chain,
+            // or [rsp] as a leaf's return address --, the other registers do
+            // not belong to the frame: unwinding from them read through
+            // garbage inside ntdll and ended the process, runs 20261111-224449
+            // and -230610 -- the chain alone from there, its reads checked.
+            // `RtlVirtualUnwind` runs only on a chain from the real context.)
             let mut chain = false;
             while k < DEPTH {
                 let rip = c.Rip;
@@ -112,7 +114,11 @@ unsafe fn capture(h: HANDLE, frames: &mut [u64; DEPTH]) -> Option<usize> {
                     c.Rsp = rbp + 16;
                     c.Rbp = pair[0];
                 } else if f.is_null() {
-                    // A leaf function may lack unwind data.
+                    // A leaf function may lack unwind data. (A guess too:
+                    // had it pushed anything, [rsp] is not its return
+                    // address -- unwinding on from there read through a frame
+                    // register's garbage, -1, run 20261111-230610.)
+                    chain = true;
                     c.Rip = std::ptr::read_unaligned(c.Rsp as *const u64);
                     c.Rsp += 8;
                 } else {
