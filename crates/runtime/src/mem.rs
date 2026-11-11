@@ -440,7 +440,9 @@ const HARVEST_WAIT: std::time::Duration = std::time::Duration::from_millis(250);
 /// in `HARVEST_WAIT`: then never again. Twice on 2026-11-10 (runs
 /// 20261110-011043, -035811, LOG) the graphics CP and the ring copier (in a
 /// lazy readback, guest threads held) both parked on it for good while
-/// every take had been released -- a lost hand-off, cause unknown. Without
+/// every take had been released: a held guest thread stopped inside the
+/// parking_lot bucket lock this lock hashes to (`harvest_lock_spin`, which
+/// readbacks under a hold take instead since; LOG 2026-11-11). Without
 /// the lock a harvest may see a readback's copy before its reset: those
 /// pages count as CPU-written and are copied in again (extra work, not
 /// stale data: guest threads stay held through the copy, so no title write
@@ -463,6 +465,47 @@ pub fn harvest_lock() -> Option<Noted<'static, ()>> {
     }
     None
 }
+
+/// `harvest_lock` for a thread that holds every guest thread
+/// (`thread::hold_guest_threads`): taken by spinning, never by parking, and
+/// to be let go only once the guest threads run again. parking_lot parks and
+/// unparks through a global table of bucket locks that guest threads take
+/// too, at every park and unpark on their own mutexes; one stopped holding
+/// the bucket this lock hashes to blocked the holder's park for good -- and
+/// the graphics CP's unlock, counted released already: the hangs of
+/// 2026-11-09/10, three job workers stuck in `scePthreadMutexUnlock`
+/// meanwhile (LOG 2026-11-11 late evening). After `HOLD_SPIN` without it:
+/// Err, the copy goes on without it this once (a harvest may then count its
+/// pages as CPU-written: extra work, not stale data).
+pub fn harvest_lock_spin() -> Result<Option<Noted<'static, ()>>, ()> {
+    use std::sync::atomic::Ordering::Relaxed;
+    if HARVEST_BROKEN.load(Relaxed) {
+        return Ok(None);
+    }
+    let t0 = std::time::Instant::now();
+    let mut n = 0u32;
+    loop {
+        if let Some(g) = HARVEST_LOCK.try_lock() {
+            return Ok(Some(noted(g, &HARVEST_HOLDER, 0)));
+        }
+        n += 1;
+        if n < 64 {
+            std::hint::spin_loop();
+            continue;
+        }
+        if t0.elapsed() >= HOLD_SPIN {
+            HOLD_SPIN_TIMEOUTS.fetch_add(1, Relaxed);
+            return Err(());
+        }
+        std::thread::yield_now();
+    }
+}
+
+/// How long `harvest_lock_spin` tries: a harvest holds the lock microseconds
+/// to a few ms (riding's slowest queries 4-8 ms).
+const HOLD_SPIN: std::time::Duration = std::time::Duration::from_millis(50);
+/// `harvest_lock_spin` gave up.
+pub static HOLD_SPIN_TIMEOUTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 pub fn harvest_writes(addr: u64, len: u64, buf: &mut Vec<usize>, out: &mut Vec<u64>) -> bool {
     if !WRITE_WATCH.load(std::sync::atomic::Ordering::Relaxed) || !is_guest(addr, len) {

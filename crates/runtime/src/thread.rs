@@ -1380,3 +1380,158 @@ mod tests {
         assert_eq!(std::hint::black_box(tiny * 1e-10f32), 0.0);
     }
 }
+
+/// What hung the harvest lock (LOG 2026-11-11 late evening): parking_lot parks
+/// and unparks through a global table of bucket locks; a thread suspended
+/// while it holds one (its own mutex's park or unpark) blocks every thread
+/// that then parks or unparks on any lock hashing to that bucket -- the
+/// suspending thread too, until it resumes the threads it suspended. Stress
+/// tests (`cargo test --release -p sotc --bin sotc hold_ -- --ignored
+/// --nocapture`): "guest" threads contend on mutexes in its bucket, two "GPU" threads
+/// take a harvest-like lock, a holder suspends the guests and takes that lock
+/// -- parking inside the hold (the old `lazywb::install`), or spinning and
+/// letting go only after the guests run again (`mem::harvest_lock_spin`).
+#[cfg(test)]
+mod hold_tests {
+    use std::os::windows::io::AsRawHandle;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::*};
+    use std::sync::Arc;
+    use windows_sys::Win32::System::Diagnostics::Debug::{CONTEXT, GetThreadContext};
+    use windows_sys::Win32::System::Threading::{ResumeThread, SuspendThread};
+
+    static H_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+
+    #[repr(C, align(16))]
+    struct Ctx(CONTEXT);
+
+    /// Holds made before the holder made no progress for 2 s (None: all done).
+    /// The guests' mutexes are chosen to share `H_LOCK`'s parking_lot bucket
+    /// (parking_lot_core 0.9: the key times 0x9E3779B97F4A7C15, its top bits;
+    /// the same top 10 bits share a bucket in every table up to 1,024
+    /// buckets), as a game session whose job mutex happens to does; held long
+    /// enough that their waiters park.
+    fn run(old: bool, holds: u64) -> Option<u64> {
+        let stop = Arc::new(AtomicBool::new(false));
+        let top = |k: usize| k.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> (64 - 10);
+        let hkey = top(&H_LOCK as *const _ as usize);
+        let pool: &'static [parking_lot::Mutex<()>] = Box::leak((0..1 << 16).map(|_| parking_lot::Mutex::new(())).collect::<Vec<_>>().into_boxed_slice());
+        let ms: Arc<Vec<&'static parking_lot::Mutex<()>>> = Arc::new(pool.iter().filter(|m| top(*m as *const _ as usize) == hkey).take(6).collect());
+        assert!(!ms.is_empty());
+        let mut guests = Vec::new();
+        for t in 0..12u64 {
+            let (stop, ms) = (stop.clone(), ms.clone());
+            guests.push(std::thread::spawn(move || {
+                let mut x = t * 7919 + 1;
+                while !stop.load(Relaxed) {
+                    x ^= x << 13;
+                    x ^= x >> 7;
+                    x ^= x << 17;
+                    let g = ms[(x % ms.len() as u64) as usize].lock();
+                    for _ in 0..500 {
+                        std::hint::spin_loop();
+                    }
+                    drop(g);
+                }
+            }));
+        }
+        let mut gpus = Vec::new();
+        for _ in 0..2 {
+            let stop = stop.clone();
+            gpus.push(std::thread::spawn(move || {
+                while !stop.load(Relaxed) {
+                    let g = H_LOCK.lock();
+                    for _ in 0..3000 {
+                        std::hint::spin_loop();
+                    }
+                    drop(g);
+                    for _ in 0..1000 {
+                        std::hint::spin_loop();
+                    }
+                }
+            }));
+        }
+        let handles: Arc<Vec<usize>> = Arc::new(guests.iter().map(|j| j.as_raw_handle() as usize).collect());
+        let progress = Arc::new(AtomicU64::new(0));
+        let holder = {
+            let (stop, handles, progress) = (stop.clone(), handles.clone(), progress.clone());
+            std::thread::spawn(move || {
+                for _ in 0..holds {
+                    if stop.load(Relaxed) {
+                        break;
+                    }
+                    for &h in handles.iter() {
+                        unsafe { SuspendThread(h as _) };
+                    }
+                    for &h in handles.iter() {
+                        let mut c: Ctx = unsafe { std::mem::zeroed() };
+                        c.0.ContextFlags = 0x0010_0001;
+                        unsafe { GetThreadContext(h as _, &mut c.0) };
+                    }
+                    let kept = if old {
+                        drop(H_LOCK.try_lock_for(std::time::Duration::from_millis(250)));
+                        None
+                    } else {
+                        let t0 = std::time::Instant::now();
+                        loop {
+                            if let Some(g) = H_LOCK.try_lock() {
+                                break Some(g);
+                            }
+                            if t0.elapsed() >= std::time::Duration::from_millis(50) {
+                                break None;
+                            }
+                            std::thread::yield_now();
+                        }
+                    };
+                    for &h in handles.iter() {
+                        unsafe { ResumeThread(h as _) };
+                    }
+                    drop(kept);
+                    progress.fetch_add(1, Relaxed);
+                }
+            })
+        };
+        let (mut last, mut since, mut stuck) = (u64::MAX, std::time::Instant::now(), None);
+        while !holder.is_finished() {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            let p = progress.load(Relaxed);
+            if p != last {
+                (last, since) = (p, std::time::Instant::now());
+            } else if since.elapsed() > std::time::Duration::from_secs(2) {
+                stuck = Some(p);
+                break;
+            }
+        }
+        stop.store(true, Relaxed);
+        // (A stuck holder waits for a guest it suspended: resumed here.)
+        if stuck.is_some() {
+            for &h in handles.iter() {
+                loop {
+                    let c = unsafe { ResumeThread(h as _) };
+                    if c == u32::MAX || c <= 1 {
+                        break;
+                    }
+                }
+            }
+        }
+        holder.join().unwrap();
+        for j in guests.into_iter().chain(gpus) {
+            j.join().unwrap();
+        }
+        stuck
+    }
+
+    #[test]
+    #[ignore]
+    fn hold_parking_inside_hangs() {
+        let r = run(true, 20_000);
+        eprintln!("parking inside the hold: {}", r.map_or("no hang in 20,000 holds".to_string(), |n| format!("hung after {n} holds")));
+    }
+
+    #[test]
+    #[ignore]
+    fn hold_spinning_inside_does_not_hang() {
+        let r = run(false, 20_000);
+        eprintln!("spinning inside the hold: {}", r.map_or("no hang in 20,000 holds".to_string(), |n| format!("hung after {n} holds")));
+        assert!(r.is_none());
+    }
+}

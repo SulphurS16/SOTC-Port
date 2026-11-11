@@ -688,28 +688,43 @@ fn install(sp: *mut u8, dst: u64, size: u64, guarded: bool, runs: &[(u64, u64)],
         super::wbprobe::note_range(a, b - a, 4);
         crate::addrlog::note(if guarded { "lazy readback, guarded" } else { "lazy readback, open" }, a, b, 0);
     }
-    // (`unprotect` makes the pages accessible: from then until the copy is
-    // in, no guest thread runs - `tune lazy_hold`.)
-    let install = || {
-        unprotect();
-        // (Directly: the memory map lock may be held by this thread. Our copy
-        // is not a CPU write of the range: forgotten before a harvest can see
-        // it - the harvest lock around the copy and the reset only, not the
-        // guest threads' suspension and resumption: harvests of the graphics
-        // CP waited for those, ~2.5% of its time at Malus, run
-        // 20261029-005918.)
-        let _h = crate::mem::harvest_lock();
+    // (Directly: the memory map lock may be held by this thread. Our copy is
+    // not a CPU write of the range: forgotten before a harvest can see it --
+    // the harvest lock around the copy and the reset, not the guest threads'
+    // suspension: harvests of the graphics CP waited for that, ~2.5% of its
+    // time at Malus, run 20261029-005918.)
+    let copy = || {
         for &(a, b) in runs {
             debug_assert!(dst <= a && b <= dst + size);
             unsafe { std::ptr::copy_nonoverlapping(sp.add((a - dst) as usize), a as *mut u8, (b - a) as usize) };
             crate::mem::reset_write_watch(a, b - a);
         }
     };
-    // (Pages that were accessible all along: nothing to hold the threads for.)
+    // (`unprotect` makes the pages accessible: from then until the copy is
+    // in, no guest thread runs - `tune lazy_hold`. The harvest lock is then
+    // taken without parking and let go once they run again: a park or an
+    // unpark there could wait for a bucket lock a held guest thread holds,
+    // `mem::harvest_lock_spin`. Pages that were accessible all along:
+    // nothing to hold the threads for.)
     if guarded && crate::tune::get(crate::tune::LAZY_HOLD) != 0 {
-        crate::thread::hold_guest_threads(install);
+        let h = crate::thread::hold_guest_threads(|| {
+            unprotect();
+            let h = crate::mem::harvest_lock_spin();
+            copy();
+            h
+        });
+        let gave_up = h.is_err();
+        drop(h);
+        if gave_up {
+            static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            if N.fetch_add(1, Ordering::Relaxed) < 10 {
+                crate::warn!("lazy write-back: readback of {dst:#x}+{size:#x} went on without the harvest lock (not taken in 50 ms with the guest threads held; {})", crate::mem::harvest_locks_report());
+            }
+        }
     } else {
-        install();
+        unprotect();
+        let _h = crate::mem::harvest_lock();
+        copy();
     }
 }
 
