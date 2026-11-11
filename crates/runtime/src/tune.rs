@@ -2290,8 +2290,15 @@ pub const FILL_UNLOCKED: usize = 360;
 /// `SOTC_FILL_PARTIAL`). Colossus 15: ~50 fills a second had waited ~3 ms
 /// for 20-byte indirect arguments on their index data's pages.
 pub const FILL_PARTIAL: usize = 361;
+/// A release of one of the title's pooled handles whose released flag is
+/// set already is left out (`handlepool.rs`; `SOTC_HANDLE_ONCE`, 1): pushed
+/// onto the release list again, a handle whose memory its owner may reuse
+/// corrupted the list -- the crashes at colossus 11 (2026-10-24,
+/// 2026-11-11); a material teardown released one twice 2 minutes after a
+/// jump there (run 20261111-143908).
+pub const HANDLE_ONCE: usize = 362;
 
-const TABLE: [(&str, &str, i64); 362] = [
+const TABLE: [(&str, &str, i64); 363] = [
     ("inbatch", "SOTC_INBATCH_WAITS", 1),
     ("batch_max", "SOTC_BATCH_MAX", 128),
     ("batch_idle", "SOTC_BATCH_IDLE", 64),
@@ -2654,6 +2661,7 @@ const TABLE: [(&str, &str, i64); 362] = [
     ("skip_marker", "SOTC_SKIP_MARKER", 0),
     ("fill_unlocked", "SOTC_FILL_UNLOCKED", 1),
     ("fill_partial", "SOTC_FILL_PARTIAL", 1),
+    ("handle_once", "SOTC_HANDLE_ONCE", 1),
 ];
 const UNSET: i64 = i64::MIN;
 static VALUES: [AtomicI64; TABLE.len()] = [const { AtomicI64::new(UNSET) }; TABLE.len()];

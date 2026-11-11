@@ -36,6 +36,7 @@ mod mouse;
 mod fov;
 mod hwprobe;
 mod latency;
+mod handlepool;
 mod instcopy;
 mod pacing;
 mod particles;
@@ -1013,6 +1014,10 @@ fn poll_control(path: &Path, offset: &mut u64) {
                 }
             }
             // The title's particle systems once (`particles.rs`).
+            "handles" => {
+                handlepool::report();
+                Ok(())
+            }
             "particles" => particles::report(),
             // `markerhash <title marker name>`: the value `tune skip_marker` takes.
             "markerhash" => {

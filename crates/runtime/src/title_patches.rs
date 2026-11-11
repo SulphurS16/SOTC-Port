@@ -429,6 +429,7 @@ pub fn apply(p: &mut Patcher, name: &str) {
     crate::pcmenu::install(p);
     crate::particles::install(p);
     crate::instcopy::install(p);
+    crate::handlepool::install(p);
     if !crate::mouse::camera_patch_enabled() {
         return;
     }
