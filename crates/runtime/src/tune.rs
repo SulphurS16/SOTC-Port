@@ -2297,8 +2297,20 @@ pub const FILL_PARTIAL: usize = 361;
 /// 2026-11-11); a material teardown released one twice 2 minutes after a
 /// jump there (run 20261111-143908).
 pub const HANDLE_ONCE: usize = 362;
+/// While recording workers record in parallel, a mirror binding over pages
+/// a later chunk's open batch copied in copies those pages in again in its
+/// own batch -- ahead of the later chunk's in GPU order, from the same guest
+/// memory -- and takes the rest of the binding from the mirror as current
+/// (`render::vcache_bind_ex`, `later_force`; `SOTC_LATER_FILL`, 1). Without it
+/// the binding is uploaded whole from guest memory: colossus 15 2026-11-11,
+/// ~1,000 a second, mostly 34-574 KiB read bindings for one shared page,
+/// whose uploads read back what the lazy write-back held in their other
+/// pages and made those ranges eager for good. With it there: ~7 page
+/// copy-ins a frame instead of ~200 uploads, read-only upload bytes -36%,
+/// replays' pixels as without it (2026-11-11 evening, LOG).
+pub const LATER_FILL: usize = 363;
 
-const TABLE: [(&str, &str, i64); 363] = [
+const TABLE: [(&str, &str, i64); 364] = [
     ("inbatch", "SOTC_INBATCH_WAITS", 1),
     ("batch_max", "SOTC_BATCH_MAX", 128),
     ("batch_idle", "SOTC_BATCH_IDLE", 64),
@@ -2662,6 +2674,7 @@ const TABLE: [(&str, &str, i64); 363] = [
     ("fill_unlocked", "SOTC_FILL_UNLOCKED", 1),
     ("fill_partial", "SOTC_FILL_PARTIAL", 1),
     ("handle_once", "SOTC_HANDLE_ONCE", 1),
+    ("later_fill", "SOTC_LATER_FILL", 1),
 ];
 const UNSET: i64 = i64::MIN;
 static VALUES: [AtomicI64; TABLE.len()] = [const { AtomicI64::new(UNSET) }; TABLE.len()];

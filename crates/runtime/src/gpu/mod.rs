@@ -1300,9 +1300,16 @@ fn gfx_thread() {
                 }
             }
             crate::info!(
-                "recording workers, what an earlier chunk could not take from a later one's open batch: images uploaded again {}, mirror bindings left to guest memory {}",
+                "recording workers, what an earlier chunk could not take from a later one's open batch: images uploaded again {}, mirror bindings left to guest memory {}; `later_fill`: bindings with its pages copied in again {} ({} pages; fills ahead of the batch {}, inside it {}), found copied in by the batch already {}, left to guest memory as read from the mirror in the batch already {}; overwrites over pages not current noted as copy-ins {}",
                 render::LATER_BORN.load(Ordering::Relaxed),
-                render::LATER_COPYINS.load(Ordering::Relaxed)
+                render::LATER_COPYINS.load(Ordering::Relaxed),
+                render::LATER_FILL_STATS[0].load(Ordering::Relaxed),
+                render::LATER_FILL_STATS[2].load(Ordering::Relaxed),
+                render::LATER_FILL_STATS[3].load(Ordering::Relaxed),
+                render::LATER_FILL_STATS[4].load(Ordering::Relaxed),
+                render::LATER_FILL_STATS[1].load(Ordering::Relaxed),
+                render::LATER_FILL_STATS[6].load(Ordering::Relaxed),
+                render::LATER_FILL_STATS[5].load(Ordering::Relaxed)
             );
             crate::info!("gfx: submission {} done; busy {:.1}s of {:.1}s; queued {}; stats {:?}", n, busy.as_secs_f64(), started.elapsed().as_secs_f64(), q.pending.lock().len(), cp.stats);
             if let Some(r) = render::RENDERER.lock().as_mut() {

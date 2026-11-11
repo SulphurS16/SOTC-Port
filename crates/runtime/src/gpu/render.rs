@@ -2389,6 +2389,28 @@ impl Ranges {
     pub fn overlaps(&self, lo: u64, hi: u64) -> bool {
         self.0.range(..hi).next_back().is_some_and(|(_, &e)| e > lo)
     }
+    /// The ranges overlapping [lo, hi), clipped to it (descending).
+    pub fn overlapping(&self, lo: u64, hi: u64) -> Vec<(u64, u64)> {
+        self.0.range(..hi).rev().take_while(|e| *e.1 > lo).map(|(&a, &e)| (a.max(lo), e.min(hi))).collect()
+    }
+    /// Takes [lo, hi) out of the set.
+    pub fn remove(&mut self, lo: u64, hi: u64) {
+        if hi <= lo || !self.overlaps(lo, hi) {
+            return;
+        }
+        // (The insert memo no longer holds.)
+        self.1 = [(0, 0); RANGES_CACHE];
+        let over: Vec<(u64, u64)> = self.0.range(..hi).rev().take_while(|e| *e.1 > lo).map(|(&a, &e)| (a, e)).collect();
+        for (a, e) in over {
+            self.0.remove(&a);
+            if a < lo {
+                self.0.insert(a, lo);
+            }
+            if e > hi {
+                self.0.insert(hi, e);
+            }
+        }
+    }
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
     }
@@ -4485,6 +4507,11 @@ pub struct MemModel {
     /// windows or made resident there (the other instance relies on them
     /// once it is submitted).
     open_copyins: [Ranges; MAX_INST],
+    /// `tune later_fill`, per renderer instance while recording workers
+    /// record: guest ranges its open batch copied into mirror windows since
+    /// they last stopped being current -- current for that batch whatever
+    /// later chunks' batches copy in there (`Renderer::later_force`).
+    later_done: [Ranges; MAX_INST],
     /// Per renderer instance: mirror buffers the other one retired, whose
     /// page-copy sets it releases (`Renderer::dirty_set`).
     purge_dirty: [Vec<vk::Buffer>; MAX_INST],
@@ -4736,6 +4763,10 @@ pub struct Renderer {
     /// `tune fill_unlocked`: bindings being made again after such a wait
     /// (their fills wait holding it, as before).
     fill_retry: u32,
+    /// `tune later_fill`: pages the next fill copies in although they count
+    /// as current -- later chunks' open batches copied them in (guest
+    /// ranges; `vcache_bind_ex` sets it for its `vcache_fill`).
+    fill_force: Vec<(u64, u64)>,
     /// VRAM accounting (see `housekeeping`): device memory of the GPU
     /// (de)tiling element maps (the images': `ImgState::image_bytes`); images
     /// evicted (count, bytes); released objects with the batch sequence after
@@ -5235,6 +5266,12 @@ pub static LATER_BORN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU
 /// Bindings of an earlier chunk served from guest memory over a later
 /// chunk's copy-ins (`vcache_bind_ex`).
 pub static LATER_COPYINS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// `tune later_fill`: bindings over later chunks' copy-ins whose pages were
+/// copied in again, those this batch had copied in already; the pages copied
+/// in again; their fills' copy-ins ahead of the batch, inside it; page runs
+/// not current that overwrites made current, noted as copy-ins; bindings
+/// left to guest memory as their pages were read from the mirror already.
+pub static LATER_FILL_STATS: [std::sync::atomic::AtomicU64; 7] = [const { std::sync::atomic::AtomicU64::new(0) }; 7];
 
 /// Sparse mirror-window binds not submitted yet, every renderer's. A block
 /// counts as resident from the moment one renderer asks for it, so another's
@@ -6079,6 +6116,7 @@ pub fn init() -> Result<(), String> {
             stale_span_max: 0,
             stale_unbounded_lo: u64::MAX,
             open_copyins: std::array::from_fn(|_| Ranges::new()),
+            later_done: std::array::from_fn(|_| Ranges::new()),
             purge_dirty: std::array::from_fn(|_| Vec::new()),
             shared_retired: Vec::new(),
         })).ok();
@@ -7486,6 +7524,7 @@ impl Renderer {
         create_race_lost: false,
         fill_wait: None,
         fill_retry: 0,
+        fill_force: Vec::new(),
         tile_map_bytes: 0,
         evicted: (0, 0),
         retired: Vec::new(),
@@ -7990,6 +8029,7 @@ impl Renderer {
             GPU_PENDING_ALL.store(seq, std::sync::atomic::Ordering::Release);
         }
         m.open_copyins[self.inst as usize] = Ranges::new();
+        m.later_done[self.inst as usize] = Ranges::new();
         OPEN_BATCH[self.inst as usize].fetch_add(1, std::sync::atomic::Ordering::Release);
         for (marks, _) in m.shared_retired.iter_mut() {
             if marks[self.inst as usize] == open {
@@ -11599,9 +11639,44 @@ impl Renderer {
         }
         // (Recording workers: pages a later chunk's open batch copies in count
         // as current, but that batch reaches the GPU after this one: read
-        // from guest memory for this batch instead.)
-        if !overwrite && self.cx.vc_why != "written binding" && self.later_copyins(base, size) {
-            LATER_COPYINS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        // from guest memory for this batch instead -- or, `tune later_fill`,
+        // those pages copied in again by this batch, the rest of the binding
+        // from the mirror. Not over pages this batch read from the mirror
+        // already: their copy-in could not go ahead of the batch, and inside
+        // it it ends the render pass -- the Shrine ~14% of them, 2026-11-11.)
+        let mut force = Vec::new();
+        let later = !overwrite && self.cx.vc_why != "written binding" && self.later_copyins(base, size);
+        let forced = later && crate::tune::get(crate::tune::LATER_FILL) != 0 && {
+            force = self.later_force(base, size);
+            let used = force.iter().any(|&(a, b)| self.cx.batch_mirror_used.overlaps(a, b));
+            LATER_FILL_STATS[if used { 6 } else { force.is_empty() as usize }].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            !used
+        };
+        if later && !forced {
+            let n = LATER_COPYINS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            // (SOTC_PERF: the first 40 and one in 2,000 after -- which
+            // binding, the later chunks' copy-ins over it, and what the lazy
+            // write-back holds there: such a binding is uploaded from guest
+            // memory, which reads lazily held data back.)
+            if perf_on() && (n < 40 || n % 2000 == 0) {
+                let rank = |i: usize| if i == 0 { 0 } else { i - 1 };
+                let me = self.inst as usize;
+                let hi = base + size.max(1);
+                let over: Vec<String> = mem!(self)
+                    .open_copyins
+                    .iter()
+                    .enumerate()
+                    .filter(|&(i, r)| i != 1 && rank(i) > rank(me) && !r.is_empty())
+                    .flat_map(|(i, r)| r.overlapping(base, hi).into_iter().map(move |(a, e)| format!("renderer {i} {a:#x}-{e:#x}")))
+                    .collect();
+                crate::info!(
+                    "binding {base:#x}+{size:#x} ({}, shader {:#x}, renderer {me}) left to guest memory (#{n}): later chunks' copy-ins over it [{}]; lazy write-back there: {}",
+                    self.cx.vc_why,
+                    self.cx.cur_shader,
+                    over.join(", "),
+                    super::lazywb::describe(base, size)
+                );
+            }
             return None;
         }
         if perf_on() {
@@ -11697,6 +11772,7 @@ impl Renderer {
             return None;
         }
         w.used_now();
+        self.fill_force = force;
         let r = self.vcache_fill(k, base, size, epoch, required, overwrite);
         if let Some((lo, hi, reason)) = self.fill_wait.take() {
             // (`tune fill_unlocked`: the fill's wait without the shared
@@ -11782,6 +11858,39 @@ impl Renderer {
         let rank = |i: usize| if i == 0 { 0 } else { i - 1 };
         let me = self.inst as usize;
         mem!(self).open_copyins.iter().enumerate().any(|(i, r)| i != 1 && rank(i) > rank(me) && !r.is_empty() && r.overlaps(base, base + size.max(1)))
+    }
+
+    /// `tune later_fill`: the pages of guest [base, base+size) later chunks'
+    /// open batches copied in that this renderer's open batch has not copied
+    /// in since they were last not current (page-aligned guest ranges,
+    /// ascending): its fill copies them in again.
+    fn later_force(&mut self, base: u64, size: u64) -> Vec<(u64, u64)> {
+        let rank = |i: usize| if i == 0 { 0 } else { i - 1 };
+        let me = self.inst as usize;
+        let hi = base + size.max(1);
+        let m = mem!(self);
+        let mut over: Vec<(u64, u64)> = Vec::new();
+        for (i, r) in m.open_copyins.iter().enumerate() {
+            if i != 1 && rank(i) > rank(me) && !r.is_empty() {
+                over.extend(r.overlapping(base, hi).into_iter().map(|(a, e)| (a & !0xFFF, (e + 0xFFF) & !0xFFF)));
+            }
+        }
+        over.sort_unstable();
+        let mut merged: Vec<(u64, u64)> = Vec::with_capacity(over.len());
+        for (a, e) in over {
+            match merged.last_mut() {
+                Some(l) if a <= l.1 => l.1 = l.1.max(e),
+                _ => merged.push((a, e)),
+            }
+        }
+        let (Some(&(lo, _)), Some(&(_, end))) = (merged.first(), merged.last()) else {
+            return merged;
+        };
+        let done = m.later_done[me].overlapping(lo, end);
+        if done.is_empty() {
+            return merged;
+        }
+        subtract_ranges(&merged, &done)
     }
 
     /// Allocates the VRAM mirror window [lo, hi) (all pages not yet current).
@@ -12067,6 +12176,8 @@ impl Renderer {
     fn vcache_fill(&mut self, k: u64, base: u64, size: u64, epoch: u64, required: u64, overwrite: bool) -> Option<(vk::Buffer, u64)> {
         // (`shader_stats`: phase times of slow fills, `FillTimes`.)
         let mut ft = FillTimes::start();
+        // (`tune later_fill`: pages copied in although current, guest ranges.)
+        let force = std::mem::take(&mut self.fill_force);
         if !self.vcache_resident(k, base, size) {
             return None;
         }
@@ -12093,13 +12204,72 @@ impl Renderer {
             // Whole pages the caller overwrites: current once it has.
             let (f0, f1) = (((base - w.lo + 0xFFF) >> 12) as usize, ((base + size - w.lo) >> 12) as usize);
             if f0 < f1 {
+                // (While recording workers record, or on the compute
+                // renderer: those not current before are current only from
+                // this batch's write on, which an earlier chunk's batch
+                // precedes -- noted like this batch's copy-ins, so earlier
+                // chunks do not read the mirror's older data there
+                // (`later_copyins`); the other renderers' `later_fill`
+                // copies there are older than the CPU write that made them
+                // not current.)
+                let par = PAR_RUNNING.load(std::sync::atomic::Ordering::Relaxed);
+                if self.inst == 1 || par {
+                    let me = self.inst as usize;
+                    let (wl, wh) = (w.lo, w.hi);
+                    let later_fill = par && crate::tune::get(crate::tune::LATER_FILL) != 0;
+                    for (a, b) in bits_clear_runs(&w.valid, f0, f1) {
+                        let (ga, gb) = (wl + ((a as u64) << 12), (wl + ((b as u64) << 12)).min(wh));
+                        m.open_copyins[me].insert(ga, gb);
+                        LATER_FILL_STATS[5].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if later_fill {
+                            m.later_done[me].insert(ga, gb);
+                            for (i, d) in m.later_done.iter_mut().enumerate() {
+                                if i != me {
+                                    d.remove(ga, gb);
+                                }
+                            }
+                        }
+                    }
+                }
                 bits_set(&mut w.valid, f0, f1, true);
             }
         }
         let (p0, p1) = (((base - w.lo) >> 12) as usize, ((base + size - w.lo + 0xFFF) >> 12) as usize);
         bits_set(&mut w.touched, p0, p1, true);
-        let runs = bits_clear_runs(&w.valid, p0, p1);
+        let mut runs = bits_clear_runs(&w.valid, p0, p1);
         let (wlo, whi, vbuf) = (w.lo, w.hi, w.buf);
+        // (`tune later_fill`: the pages not current -- a CPU write or a GPU
+        // write elsewhere since they were last copied in, guest ranges -- and
+        // those later chunks' batches copied in, copied in with them.)
+        let stale: Vec<(u64, u64)> = if PAR_RUNNING.load(std::sync::atomic::Ordering::Relaxed) { runs.iter().map(|&(a, b)| (wlo + ((a as u64) << 12), (wlo + ((b as u64) << 12)).min(whi))).collect() } else { Vec::new() };
+        let mut forced = 0u64;
+        if !force.is_empty() {
+            let mut all: Vec<(usize, usize)> = force
+                .iter()
+                .filter_map(|&(a, b)| {
+                    let (a, b) = (a.max(wlo), b.min(whi));
+                    if a >= b {
+                        return None;
+                    }
+                    let (x, y) = ((((a - wlo) >> 12) as usize).max(p0), (((b - wlo + 0xFFF) >> 12) as usize).min(p1));
+                    (x < y).then_some((x, y))
+                })
+                .collect();
+            if !all.is_empty() {
+                let before: usize = runs.iter().map(|&(a, b)| b - a).sum();
+                all.extend(runs.iter().copied());
+                all.sort_unstable();
+                let mut merged: Vec<(usize, usize)> = Vec::with_capacity(all.len());
+                for (a, b) in all {
+                    match merged.last_mut() {
+                        Some(l) if a <= l.1 => l.1 = l.1.max(b),
+                        _ => merged.push((a, b)),
+                    }
+                }
+                forced = (merged.iter().map(|&(a, b)| b - a).sum::<usize>() - before) as u64;
+                runs = merged;
+            }
+        }
         // (`tune fill_partial`: writes left out of the forwards, guest ranges.)
         let mut fill_skipped: Vec<(u64, u64)> = Vec::new();
         if !runs.is_empty() {
@@ -12309,6 +12479,10 @@ impl Renderer {
                 && (fwd_copies.is_empty() || (crate::tune::get(crate::tune::HOIST_FWD) != 0 && !fwd_batch))
                 && !abs.iter().any(|&(a, b)| self.cx.batch_mirror_used.overlaps(a, b) || self.cx.zc_writes.iter().any(|&(x, y)| x < b && a < y));
             COPYIN_STATS[hoist as usize].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if forced != 0 {
+                LATER_FILL_STATS[2].fetch_add(forced, std::sync::atomic::Ordering::Relaxed);
+                LATER_FILL_STATS[3 + !hoist as usize].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
             self.begin();
             if hoist {
                 let pro = self.prologue_cmd();
@@ -12361,6 +12535,21 @@ impl Renderer {
             if self.inst == 1 || par {
                 for &(a, b) in &abs {
                     m.open_copyins[self.inst as usize].insert(a, b);
+                }
+            }
+            // (`tune later_fill`: current for this batch from here; where
+            // pages were not current, the other renderers' copies are older.)
+            if par && crate::tune::get(crate::tune::LATER_FILL) != 0 {
+                let me = self.inst as usize;
+                for &(a, b) in &abs {
+                    m.later_done[me].insert(a, b);
+                }
+                for &(a, b) in &stale {
+                    for (i, d) in m.later_done.iter_mut().enumerate() {
+                        if i != me {
+                            d.remove(a, b);
+                        }
+                    }
                 }
             }
             let vc = m.vcache.as_mut().unwrap();
