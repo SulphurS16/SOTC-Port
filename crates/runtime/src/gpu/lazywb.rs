@@ -963,6 +963,10 @@ fn update_active(g: &State) {
 pub static DROPPED_COVERED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// Lazy ranges struck for a write-back of another extent (`tune lazy_moved`).
 pub static MOVED: AtomicU64 = AtomicU64::new(0);
+/// `tune lazy_untouched`: lazy ranges an eager write-back landed on none of,
+/// left as they were before it and after it; write-backs not tracked for
+/// such a range inside their extent.
+pub static UNTOUCHED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
 /// Completion thread, before an eager write-back into [addr, addr+size):
 /// ranges there accessible (lazy ones read back first: the write-back is
@@ -973,12 +977,16 @@ pub static MOVED: AtomicU64 = AtomicU64::new(0);
 /// newest data, this batch's writes and the rest): such write-backs read
 /// their ranges back only to overwrite them, 471 of 1,615 readbacks in a
 /// session's five loads (run 20261031-212304).
-pub fn before_write(addr: u64, size: u64, covered: impl Fn(u64, u64) -> bool) {
+/// (`src`: the window and offset of `addr` the write-back copies from, when
+/// known; `marked(lo, hi)`: how many pages of [lo, hi) it copies -- SOTC_PERF's
+/// samples of the readbacks it makes.)
+pub fn before_write(addr: u64, size: u64, covered: impl Fn(u64, u64) -> bool, src: Option<(vk::Buffer, u64)>, marked: impl Fn(u64, u64) -> u64) {
     if !active() {
         return;
     }
     let drop_covered_on = crate::tune::get(crate::tune::LAZY_COVERED) != 0;
     let moved_on = crate::tune::get(crate::tune::LAZY_MOVED) != 0;
+    let untouched_on = crate::tune::get(crate::tune::LAZY_UNTOUCHED) != 0;
     let inner = inner_pages(addr, size);
     let mut g = lock_submitted(addr, addr + size);
     for k in overlapping(&g, addr, addr + size) {
@@ -988,6 +996,15 @@ pub fn before_write(addr: u64, size: u64, covered: impl Fn(u64, u64) -> bool) {
             continue;
         }
         let end = g.entries[&k].end;
+        // (`tune lazy_untouched`: none of its pages is written back here --
+        // it stays lazy and protected, its data where it was.)
+        if untouched_on && g.entries[&k].lazy.is_some() {
+            let (a, e) = (k.max(addr & !0xFFF), end.min((addr + size + 0xFFF) & !0xFFF));
+            if e > a && marked(a, e) == 0 {
+                UNTOUCHED[0].fetch_add(1, Ordering::Relaxed);
+                continue;
+            }
+        }
         if drop_covered_on && g.entries[&k].lazy.is_some() && addr <= k && end <= addr + size && covered(k, end) {
             drop_covered(&mut g, k);
             continue;
@@ -1008,6 +1025,34 @@ pub fn before_write(addr: u64, size: u64, covered: impl Fn(u64, u64) -> bool) {
         // (Named by how the write-back lies over the range: containing it,
         // or overlapping it with that share of its length.)
         let inside = addr <= k && end <= addr + size;
+        // (SOTC_PERF: the first 40 such readbacks and one in 300 after --
+        // the write-back's extent, the pages it copies of the range, and
+        // whether the range's data lies in the window it copies from.)
+        if sites_on() && g.entries[&k].lazy.is_some() {
+            static N: AtomicU64 = AtomicU64::new(0);
+            let n = N.fetch_add(1, Ordering::Relaxed);
+            if n < 40 || n % 300 == 0 {
+                let (lbuf, loff) = g.entries[&k].lazy.unwrap();
+                let (a, e) = (k.max(addr & !0xFFF), end.min((addr + size + 0xFFF) & !0xFFF));
+                let same = src.map_or("no window known".to_string(), |(sb, so)| {
+                    if sb != lbuf {
+                        "another window".to_string()
+                    } else if so as i128 + (k as i128 - addr as i128) == loff as i128 {
+                        "the same window, same offsets".to_string()
+                    } else {
+                        format!("the same window, offsets {:#x} apart", (so as i128 + (k as i128 - addr as i128) - loff as i128))
+                    }
+                });
+                crate::info!(
+                    "lazy write-back: readback #{n} for an eager write-back {addr:#x}+{size:#x} [{}] over lazy {k:#x}-{end:#x} ({} pages, {} of the {} it lands on copied by it; inside {inside}); the range's data in {}",
+                    crate::log::thread_name(),
+                    (end - k) >> 12,
+                    if e > a { marked(a, e) } else { 0 },
+                    if e > a { (e - a) >> 12 } else { 0 },
+                    same
+                );
+            }
+        }
         as_toucher(
             || if inside { format!("an eager write-back containing the range [{}]", crate::log::thread_name()) } else { format!("an eager write-back over {}% of the range [{}]", ((end.min(addr + size) - k.max(addr)) * 100).checked_div(end - k).unwrap_or(0), crate::log::thread_name()) },
             || resolve(&mut g, k, false),
@@ -1039,8 +1084,8 @@ fn drop_covered(g: &mut State, lo: u64) {
 /// Completion thread, after an eager write-back into [addr, addr+size)
 /// (`mirror`: of data the VRAM mirror holds, at `src` -- buffer and offset
 /// of `addr` -- when known): its inner pages protected, the range one
-/// write-back quieter.
-pub fn after_write(addr: u64, size: u64, mirror: bool, src: Option<(vk::Buffer, u64)>) {
+/// write-back quieter. (`landed(lo, hi)`: it wrote a page of [lo, hi).)
+pub fn after_write(addr: u64, size: u64, mirror: bool, src: Option<(vk::Buffer, u64)>, landed: impl Fn(u64, u64) -> bool) {
     let on = enabled() && mirror;
     if !on && !active() {
         return;
@@ -1057,9 +1102,18 @@ pub fn after_write(addr: u64, size: u64, mirror: bool, src: Option<(vk::Buffer, 
     // With `tune lazy_small_kib` the new one keeps their strikes: the ring
     // ranges' extents change with their contents.)
     let inherit = crate::tune::get(crate::tune::LAZY_SMALL_KIB) > 0;
+    let untouched_on = on && crate::tune::get(crate::tune::LAZY_UNTOUCHED) != 0;
     let mut strikes = 0;
+    let mut kept = false;
     for k in overlapping(&g, lo, hi) {
         if !on || k != lo || g.entries[&k].end != hi {
+            // (`tune lazy_untouched`: a lazy range it wrote no page of stays
+            // as it is -- and this extent untracked, entries being disjoint.)
+            if untouched_on && g.entries[&k].lazy.is_some() && !landed(k.max(lo), g.entries[&k].end.min(hi)) {
+                kept = true;
+                UNTOUCHED[1].fetch_add(1, Ordering::Relaxed);
+                continue;
+            }
             if inherit {
                 strikes = strikes.max(g.entries[&k].strikes);
             }
@@ -1069,6 +1123,10 @@ pub fn after_write(addr: u64, size: u64, mirror: bool, src: Option<(vk::Buffer, 
     }
     if !on {
         update_active(&g);
+        return;
+    }
+    if kept {
+        UNTOUCHED[2].fetch_add(1, Ordering::Relaxed);
         return;
     }
     ACTIVE.store(true, Ordering::SeqCst);
@@ -1406,7 +1464,7 @@ pub fn report() {
     let lazy = g.entries.values().filter(|e| e.lazy.is_some()).count();
     let eager_for_good = g.entries.values().filter(|e| e.strikes >= MAX_STRIKES).count();
     crate::info!(
-        "lazy write-backs: {} skipped ({} ranges at their first write-back; {} MiB; hot blocks of them copied out {} MiB), {} faults ({} freed a block alone), {} file I/O touches, {} readbacks ({} MiB, {} ms; their GPU copies on the readback queue {}, {} ms, on the main queue {}, {} ms; guest threads held {} times: stopping {} ms, installing {} ms, resuming {} ms, threads left in gated waits {}), {} waits for submission, {} protection changes; {} ranges tracked, {} lazy now, {} eager for good ({} watched again); from mirror windows instead of guest memory: uploads {} ({} MiB), copy-ins left out {} ({} MiB), copy-ins from another window {} ({} MiB); held parts of other ranges: uploads {} ({} MiB), copy-in spans {} ({} MiB); readbacks by our copy thread {}, our other threads {}, the title's {}; lazy ranges an eager write-back copied out whole, dropped unread {} ({} MiB); struck for a write-back of another extent {}; written back at once as their window was replaced in their batch {}",
+        "lazy write-backs: {} skipped ({} ranges at their first write-back; {} MiB; hot blocks of them copied out {} MiB), {} faults ({} freed a block alone), {} file I/O touches, {} readbacks ({} MiB, {} ms; their GPU copies on the readback queue {}, {} ms, on the main queue {}, {} ms; guest threads held {} times: stopping {} ms, installing {} ms, resuming {} ms, threads left in gated waits {}), {} waits for submission, {} protection changes; {} ranges tracked, {} lazy now, {} eager for good ({} watched again); from mirror windows instead of guest memory: uploads {} ({} MiB), copy-ins left out {} ({} MiB), copy-ins from another window {} ({} MiB); held parts of other ranges: uploads {} ({} MiB), copy-in spans {} ({} MiB); readbacks by our copy thread {}, our other threads {}, the title's {}; lazy ranges an eager write-back copied out whole, dropped unread {} ({} MiB); struck for a write-back of another extent {}; written back at once as their window was replaced in their batch {}; left as they were by write-backs landing on none of their pages (`lazy_untouched`) {} before, {} after, those write-backs untracked {}",
         s.lazy_writebacks,
         s.firsts,
         s.lazy_bytes >> 20,
@@ -1448,7 +1506,10 @@ pub fn report() {
         DROPPED_COVERED[0].load(Ordering::Relaxed),
         DROPPED_COVERED[1].load(Ordering::Relaxed) >> 20,
         MOVED.load(Ordering::Relaxed),
-        super::render::LAZY_DEAD_SKIPS.load(Ordering::Relaxed)
+        super::render::LAZY_DEAD_SKIPS.load(Ordering::Relaxed),
+        UNTOUCHED[0].load(Ordering::Relaxed),
+        UNTOUCHED[1].load(Ordering::Relaxed),
+        UNTOUCHED[2].load(Ordering::Relaxed)
     );
     if let Some(m) = READBACK_SITES.lock().take().filter(|m| !m.is_empty()) {
         let mut v: Vec<(String, u64)> = m.into_iter().collect();

@@ -2309,8 +2309,19 @@ pub const HANDLE_ONCE: usize = 362;
 /// copy-ins a frame instead of ~200 uploads, read-only upload bytes -36%,
 /// replays' pixels as without it (2026-11-11 evening, LOG).
 pub const LATER_FILL: usize = 363;
+/// A lazy range an eager write-back of marked pages lands on none of --
+/// the title's sub-ranges inside a larger written binding, its marks
+/// elsewhere -- stays lazy and protected: no readback, not removed; that
+/// write-back's own extent is then not tracked (entries stay disjoint)
+/// (`lazywb::before_write`, `after_write`; `SOTC_LAZY_UNTOUCHED`).
+/// Colossi 15, 13 and 7 2026-11-11: 34 of 42 sampled readbacks under eager
+/// write-backs were such, every held range's data in the write-back's own
+/// window at the same offsets. Off: walking, readback time the Shrine -69%,
+/// colossus 15 +28% (the title then writes kept ranges itself), at most
+/// ~0.15 ms a frame either way (LOG 2026-11-11 late evening).
+pub const LAZY_UNTOUCHED: usize = 364;
 
-const TABLE: [(&str, &str, i64); 364] = [
+const TABLE: [(&str, &str, i64); 365] = [
     ("inbatch", "SOTC_INBATCH_WAITS", 1),
     ("batch_max", "SOTC_BATCH_MAX", 128),
     ("batch_idle", "SOTC_BATCH_IDLE", 64),
@@ -2675,6 +2686,7 @@ const TABLE: [(&str, &str, i64); 364] = [
     ("fill_partial", "SOTC_FILL_PARTIAL", 1),
     ("handle_once", "SOTC_HANDLE_ONCE", 1),
     ("later_fill", "SOTC_LATER_FILL", 1),
+    ("lazy_untouched", "SOTC_LAZY_UNTOUCHED", 0),
 ];
 const UNSET: i64 = i64::MIN;
 static VALUES: [AtomicI64; TABLE.len()] = [const { AtomicI64::new(UNSET) }; TABLE.len()];

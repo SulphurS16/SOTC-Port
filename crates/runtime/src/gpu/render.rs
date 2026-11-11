@@ -3589,10 +3589,19 @@ fn completion_thread() {
                 // `lazywb::before_write` drops lazy ranges it covers unread.)
                 let marks = c.wb_bits.get(k).copied().flatten().map(|(bits, words)| unsafe { std::slice::from_raw_parts(ring_ptr.add(bits as usize) as *const u32, words as usize) });
                 let page0 = addr & !0xFFF;
-                super::lazywb::before_write(addr, size, |lo, hi| match marks {
-                    None => true,
-                    Some(bm) => (((lo - page0) >> 12)..((hi - page0) >> 12)).all(|p| bm.get((p / 32) as usize).is_some_and(|w| w >> (p % 32) & 1 != 0)),
-                });
+                super::lazywb::before_write(
+                    addr,
+                    size,
+                    |lo, hi| match marks {
+                        None => true,
+                        Some(bm) => (((lo - page0) >> 12)..((hi - page0) >> 12)).all(|p| bm.get((p / 32) as usize).is_some_and(|w| w >> (p % 32) & 1 != 0)),
+                    },
+                    mirror_src,
+                    |lo, hi| match marks {
+                        None => (hi - lo) >> 12,
+                        Some(bm) => (((lo - page0) >> 12)..((hi - page0) >> 12)).filter(|&p| bm.get((p / 32) as usize).is_some_and(|w| w >> (p % 32) & 1 != 0)).count() as u64,
+                    },
+                );
                 if let Some((bits, words)) = c.wb_bits.get(k).copied().flatten() {
                     let bytes0 = wb_bytes;
                     // Marked pages only (mirror-resident data: the write watch
@@ -3644,7 +3653,7 @@ fn completion_thread() {
                     if probe {
                         super::wbprobe::after_write(addr, size);
                     }
-                    super::lazywb::after_write(addr, size, true, mirror_src);
+                    super::lazywb::after_write(addr, size, true, mirror_src, |lo, hi| (((lo - page0) >> 12)..((hi - page0 + 0xFFF) >> 12)).any(&marked));
                     if crate::tune::get(crate::tune::WB_CENSUS) != 0 {
                         let mut g = WB_REAL.lock();
                         let e = g.entry(addr).or_default();
@@ -3680,7 +3689,7 @@ fn completion_thread() {
                     if probe {
                         super::wbprobe::after_write(addr, size);
                     }
-                    super::lazywb::after_write(addr, size, mirror, mirror_src);
+                    super::lazywb::after_write(addr, size, mirror, mirror_src, |_, _| true);
                     continue;
                 }
                 if crate::tune::get(crate::tune::WB_CENSUS) != 0 {
@@ -3701,7 +3710,7 @@ fn completion_thread() {
                 if probe {
                     super::wbprobe::after_write(addr, size);
                 }
-                super::lazywb::after_write(addr, size, mirror, mirror_src);
+                super::lazywb::after_write(addr, size, mirror, mirror_src, |_, _| true);
                 if mirror {
                     // (One of `mirror_writes`.)
                     crate::mem::reset_write_watch(addr, size);
