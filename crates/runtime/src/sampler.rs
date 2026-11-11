@@ -84,15 +84,24 @@ unsafe fn capture(h: HANDLE, frames: &mut [u64; DEPTH]) -> Option<usize> {
         if GetThreadContext(h, &mut ctx.0) != 0 {
             let c = &mut ctx.0;
             let rsp0 = c.Rsp;
+            // (Once the rbp chain stood in for missing unwind data, the other
+            // registers are guesses: unwinding from them read through garbage
+            // inside ntdll and ended the process, run 20261111-224449 -- the
+            // chain alone from there, its reads checked.)
+            let mut chain = false;
             while k < DEPTH {
                 let rip = c.Rip;
                 frames[k] = rip;
                 k += 1;
                 let mut image = 0u64;
-                let f = RtlLookupFunctionEntry(rip, &mut image, std::ptr::null_mut());
+                let f = if chain { std::ptr::null_mut() } else { RtlLookupFunctionEntry(rip, &mut image, std::ptr::null_mut()) };
+                if !f.is_null() && image == 0 {
+                    break;
+                }
                 if f.is_null() && k > 1 {
                     // No unwind data past the leaf: guest code and the HLE
                     // entry trampolines keep an rbp frame chain.
+                    chain = true;
                     let rbp = c.Rbp;
                     let mut pair = [0u64; 2];
                     // (Checked read: a stale rbp may point anywhere.)
