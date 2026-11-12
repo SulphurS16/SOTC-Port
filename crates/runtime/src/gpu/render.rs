@@ -2518,6 +2518,8 @@ struct BatchNote {
     cmds: u64,
     shader: u64,
     bind: bool,
+    /// Command buffers in its submission (2: with a prologue).
+    cbs: u8,
     /// `tune batch_marks`: its draws, dispatches and the like in order.
     log: Vec<CmdNote>,
     /// Commands logged when each of its time stamps was written
@@ -3476,12 +3478,124 @@ fn fwd_verify_complete(c: &Completion) {
     }
 }
 
+/// The batches in flight when the watchdog reported a stall (`stall_report`):
+/// [lo, hi] by sequence number, and each one's GPU stamps as it is harvested
+/// (sequence, renderer, start, end in timestamp ticks, submission time). After
+/// a stall the device survives, `stall_watch_harvested` logs the order the
+/// GPU ran them in: on 2026-11-12 the recording workers' batches of every
+/// loss of one kind had not begun while graphics batches submitted after them
+/// to the same queue had run -- held in the driver, or run out of order.
+struct StallWatch {
+    lo: u64,
+    hi: u64,
+    at: std::time::Instant,
+    seen: Vec<(u64, u8, u64, u64, Option<std::time::Instant>)>,
+}
+static STALL_WATCH: Mutex<Option<StallWatch>> = Mutex::new(None);
+
+fn stall_watch_harvested(c: &Completion) {
+    let mut g = STALL_WATCH.lock();
+    let Some(w) = g.as_mut() else { return };
+    if c.seq < w.lo {
+        return;
+    }
+    if c.seq <= w.hi && c.exec != vk::QueryPool::null() {
+        let mut ts = [0u64; 2];
+        if unsafe { ctx().device.get_query_pool_results(c.exec, 0, &mut ts, vk::QueryResultFlags::TYPE_64) }.is_ok() {
+            w.seen.push((c.seq, c.inst, ts[0], ts[1], super::rec::submit_time(c.seq)));
+        }
+    }
+    if c.seq < w.hi {
+        return;
+    }
+    let w = g.take().unwrap();
+    drop(g);
+    let period = ctx().limits.timestamp_period as f64;
+    let t0 = w.seen.iter().map(|s| s.2).min().unwrap_or(0);
+    let s0 = w.seen.iter().filter_map(|s| s.4).min();
+    // (In the GPU's order: by start stamp. Microseconds from the earliest
+    // start; submissions from the earliest submission.)
+    let mut by_start = w.seen.clone();
+    by_start.sort_by_key(|s| s.2);
+    let us = |t: u64| (t.saturating_sub(t0) as f64 * period / 1e3) as u64;
+    let list: Vec<String> = by_start
+        .iter()
+        .map(|&(seq, inst, a, b, sub)| {
+            let sub = match (sub, s0) {
+                (Some(s), Some(s0)) => format!(" (submitted at {:.3} ms)", s.saturating_duration_since(s0).as_secs_f64() * 1e3),
+                _ => String::new(),
+            };
+            format!("#{seq} r{inst} {}-{}{sub}", us(a), us(b))
+        })
+        .collect();
+    let in_order = by_start.windows(2).all(|p| p[0].0 < p[1].0);
+    crate::warn!(
+        "after the stall ({:.0} ms after its report): the GPU ran batches #{}-#{} {} -- by start, microseconds from the first: {}",
+        w.at.elapsed().as_secs_f64() * 1e3,
+        w.lo,
+        w.hi,
+        if in_order { "in submission order" } else { "OUT OF submission order" },
+        list.join(", ")
+    );
+}
+
+/// Batches the GPU began before the batch submitted ahead of them on the same
+/// queue had reached its end stamp (`order_check`): (inversions, of them with
+/// a recording worker's batch the earlier one, with one the later one). Every
+/// batch starts with a full barrier, so in submission order none may begin
+/// before the one before has ended; the losses of 2026-11-12 had recording
+/// workers' batches not begun while later ones had run.
+pub static ORDER_INVERSIONS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+fn order_check(prev: &mut Option<(u64, u8, u64, u64)>, c: &Completion, ts: [u64; 2]) {
+    let cur = (c.seq, c.inst, ts[0], ts[1]);
+    // (The compute queues' renderer's batches keep their own stamps' rules.)
+    if c.inst == 1 {
+        return;
+    }
+    if let Some(p) = prev.replace(cur) {
+        // (Consecutive in submission order only: a batch between without
+        // stamps says nothing either way.)
+        if p.0 + 1 != c.seq || ts[0] >= p.3 {
+            return;
+        }
+        use std::sync::atomic::Ordering::Relaxed;
+        let n = ORDER_INVERSIONS[0].fetch_add(1, Relaxed);
+        if p.1 >= 2 {
+            ORDER_INVERSIONS[1].fetch_add(1, Relaxed);
+        }
+        if c.inst >= 2 {
+            ORDER_INVERSIONS[2].fetch_add(1, Relaxed);
+        }
+        static BUDGET: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        if n < 40 || crate::mem::log_budget(&BUDGET, 1) {
+            let period = ctx().limits.timestamp_period as f64;
+            let us = |a: u64, b: u64| (a as f64 - b as f64) * period / 1e3;
+            crate::warn!(
+                "GPU order: batch #{} (r{}) began {:.1} us before #{} (r{}, submitted ahead of it) ended; #{} ran {:.1} us, #{} {:.1} us ({} such so far)",
+                c.seq,
+                c.inst,
+                us(p.3, ts[0]),
+                p.0,
+                p.1,
+                p.0,
+                us(p.3, p.2),
+                c.seq,
+                us(ts[1], ts[0]),
+                n + 1
+            );
+        }
+    }
+}
+
 fn completion_thread() {
     crate::log::set_thread_name("GPU-complete");
     crate::thread::raise_priority();
     let mut last_done = std::time::Instant::now();
     // (The previous timed batch's end on the GPU, in timestamp ticks.)
     let mut prev_end = 0u64;
+    // (The previous stamped batch, for `order_check`.)
+    let mut prev_stamp: Option<(u64, u8, u64, u64)> = None;
     loop {
         let c = {
             let mut q = COMPLETIONS.lock();
@@ -3520,6 +3634,7 @@ fn completion_thread() {
                 let stamped = unsafe { ctx().device.get_query_pool_results(c.exec, 0, &mut ts, vk::QueryResultFlags::TYPE_64) }.is_ok();
                 if stamped {
                     super::timeline::gpu(super::timeline::track_of(c.inst), c.seq, ts[0], ts[1]);
+                    order_check(&mut prev_stamp, &c, ts);
                 } else {
                     // (A fence that reports its batch done before the batch's
                     // last command ran would free what the GPU still uses:
@@ -3564,6 +3679,7 @@ fn completion_thread() {
                 }
             }
         }
+        stall_watch_harvested(&c);
         if let Some((pool, labels)) = &c.profile {
             record_profile(*pool, labels);
         }
@@ -5653,6 +5769,11 @@ pub fn stall_report() -> String {
     let now = std::time::Instant::now();
     let c = ctx();
     let list: Vec<String> = COMPLETIONS.try_lock().map_or(vec!["(locked)".into()], |q| {
+        // (Watched until harvested: `stall_watch_harvested` logs the order the
+        // GPU ran them in, if the device survives.)
+        if let (Some(lo), Some(hi)) = (q.iter().map(|b| b.seq).min(), q.iter().take(16).map(|b| b.seq).max()) {
+            *STALL_WATCH.lock() = Some(StallWatch { lo, hi, at: now, seen: Vec::new() });
+        }
         q.iter()
             .take(16)
             .map(|b| {
@@ -5682,13 +5803,16 @@ pub fn stall_report() -> String {
                     let us = |s: [u64; 2]| if s[1] != 0 { (((s[0] as f64 * c.limits.timestamp_period as f64) / 1000.0) as u64 % 1_000_000_000).to_string() } else { "-".to_string() };
                     format!(", GPU {} to {}{}", us(stamps[0]), us(stamps[1]), if stamps[0][1] != 0 && stamps[1][1] == 0 { hung_commands(b) } else { String::new() })
                 };
+                // (Its context's batch number: the breadcrumbs' unit.)
+                let bn = if b.dev_batches[0].0 != vk::Buffer::null() { format!(" b{}", b.dev_batches[0].1 as u32) } else if b.dev_batches[1].0 != vk::Buffer::null() { format!(" cs b{}", b.dev_batches[1].1 as u32) } else { String::new() };
                 format!(
-                    "#{} inst {} fence {fence}{run}, {} commands, last shader {:#x}{}, {} ms old, {recorded}",
+                    "#{}{bn} inst {} fence {fence}{run}, {} commands, last shader {:#x}{}{}, {} ms old, {recorded}",
                     b.seq,
                     b.inst,
                     b.note.cmds,
                     b.note.shader,
                     if b.note.bind { ", after a sparse bind" } else { "" },
+                    if b.note.cbs > 1 { format!(", {} command buffers", b.note.cbs) } else { String::new() },
                     now.saturating_duration_since(b.submitted).as_millis()
                 )
             })
@@ -5697,8 +5821,9 @@ pub fn stall_report() -> String {
     // (The other queues too: on 2026-11-09 a loss's batches had all run to
     // their end stamps with no fence signalled -- the hang lay outside them.)
     format!(
-        "batches in flight: {}; recent sparse binds: {}; {}; {}; {}; {}",
+        "batches in flight: {}; {}; recent sparse binds: {}; {}; {}; {}; {}",
         list.join("; "),
+        crumbs_text(),
         super::vk::recent_binds(),
         super::lazywb::flight_report(),
         super::vk::present::present_report(),
@@ -6271,6 +6396,11 @@ pub fn init() -> Result<(), String> {
             .create_query_pool(&vk::QueryPoolCreateInfo::default().query_type(vk::QueryType::OCCLUSION).query_count(OCCL_QUERIES), None)
             .map_err(|e| format!("occlusion query pool: {e}"))?;
         OCCL_POOL.set(occl_pool).ok();
+        // (Breadcrumbs, `tune crumbs`: kept for the whole run.)
+        if let Ok((buf, _mem, ptr)) = c.host_buffer(CRUMB_BYTES, vk::BufferUsageFlags::TRANSFER_DST) {
+            unsafe { std::ptr::write_bytes(ptr, 0, CRUMB_BYTES as usize) };
+            CRUMBS.set((buf, ptr as usize)).ok();
+        }
         crate::thread::spawn_host("GPU-complete", 1 << 20, Box::new(completion_thread)).map_err(|e| e.to_string())?;
         MEM_CELL.set(parking_lot::Mutex::new(MemModel {
             zc_spans: Vec::new(),
@@ -6399,6 +6529,38 @@ pub(super) fn tess_ring_offset(base: u64) -> Option<u64> {
 
 /// SOTC_VS_POS buffer size.
 const DEBUG_OUT_BYTES: u64 = gcn::translate::DEBUG_OUT_VERTICES as u64 * gcn::translate::DEBUG_OUT_STRIDE as u64 * 4;
+
+/// Breadcrumbs (`tune crumbs`): per renderer instance and context (graphics,
+/// compute), four 32-bit words in host-visible memory -- the batch number
+/// (`BatchCtx::batch`) of the latest prologue the GPU entered, of the latest
+/// batch it entered (its first command, before its start barrier), of the
+/// latest whose last command it reached (after its end stamp: not proof its
+/// work had finished), and a spare. Written by fills in the command stream,
+/// read by `stall_report` beside the timestamp pools.
+static CRUMBS: std::sync::OnceLock<(vk::Buffer, usize)> = std::sync::OnceLock::new();
+const CRUMB_BYTES: u64 = (MAX_INST as u64) * 2 * 16;
+const CRUMB_PROLOGUE: u64 = 0;
+const CRUMB_START: u64 = 1;
+const CRUMB_END: u64 = 2;
+
+/// The breadcrumbs as read now: per (instance, compute) with any written,
+/// "r<inst>[cs]: prologue b.., start b.., last command b..".
+pub fn crumbs_text() -> String {
+    let Some(&(_, ptr)) = CRUMBS.get() else { return "no breadcrumbs".into() };
+    let mut out = Vec::new();
+    for inst in 0..MAX_INST {
+        for cs in 0..2 {
+            let base = ptr as *const u32;
+            let i = (inst * 2 + cs) * 4;
+            let w = unsafe { [std::ptr::read_volatile(base.add(i)), std::ptr::read_volatile(base.add(i + 1)), std::ptr::read_volatile(base.add(i + 2))] };
+            if w == [0, 0, 0] {
+                continue;
+            }
+            out.push(format!("r{inst}{}: prologue b{}, start b{}, last command b{}", if cs == 1 { "cs" } else { "" }, w[0], w[1], w[2]));
+        }
+    }
+    format!("breadcrumbs (batch numbers the GPU reached): {}", out.join("; "))
+}
 
 /// Occlusion queries (see `Renderer::occlusion_dump`).
 const OCCL_QUERIES: u32 = 4096;
@@ -7228,6 +7390,8 @@ impl Renderer {
         unsafe {
             REC.begin_command_buffer(self.cx.cmd, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)).ok();
         }
+        // (Before the start barrier: whether the GPU entered the batch at all.)
+        self.crumb(self.cx.cmd, CRUMB_START);
         full_barrier!(self);
         // The page bitmaps of this batch's write-backs, zeroed once here
         // (no fill and barrier for each). After the batch-start barrier:
@@ -7280,6 +7444,17 @@ impl Renderer {
         if self.occl_windows > 0 && !self.cx.compute {
             self.occl_begin_query();
         }
+    }
+
+    /// A breadcrumb (`tune crumbs`, `CRUMBS`): command buffer `cb` writes this
+    /// context's batch number to its word `which`.
+    fn crumb(&self, cb: vk::CommandBuffer, which: u64) {
+        if crate::tune::get(crate::tune::CRUMBS) == 0 {
+            return;
+        }
+        let Some(&(buf, _)) = CRUMBS.get() else { return };
+        let i = (self.inst as u64 * 2 + self.cx.compute as u64) * 4 + which;
+        unsafe { REC.cmd_fill_buffer(cb, buf, i * 4, 4, self.cx.batch as u32) };
     }
 
     /// Starts a Vulkan occlusion query (outside rendering, in the command
@@ -7557,6 +7732,7 @@ impl Renderer {
         let pro = self.cx.slots[self.cx.cur].pro;
         if !self.cx.pro_recording {
             unsafe { REC.begin_command_buffer(pro, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)).ok() };
+            self.crumb(pro, CRUMB_PROLOGUE);
             // (SOTC_GPU_DIAG: the prologue runs before the batch's own
             // command buffer, its copies after this barrier.)
             if super::vk::checkpoints_enabled() {
@@ -8192,6 +8368,7 @@ impl Renderer {
                 if slot.exec != vk::QueryPool::null() && (!self.cx.compute || (self.inst == 1 && !self.cx_cs)) {
                     REC.cmd_write_timestamp(slot.cmd, vk::PipelineStageFlags::BOTTOM_OF_PIPE, slot.exec, 1);
                 }
+                self.crumb(slot.cmd, CRUMB_END);
                 REC.end_command_buffer(slot.cmd).ok();
                 if self.cx.pro_recording {
                     prologue_barrier(slot.pro);
@@ -8708,7 +8885,7 @@ impl Renderer {
             (queries, m)
         });
         let dev_batches = [(if g.recording { g.dring } else { vk::Buffer::null() }, g.batch), (if cs.recording { cs.dring } else { vk::Buffer::null() }, cs.batch)];
-        let note = BatchNote { cmds: g.n_cmds + cs.n_cmds, shader: if g.recording { g.last_shader } else { cs.last_shader }, bind: !waits.is_empty(), logged: g.log_every != 0, log: g.cmd_log, marks: g.cmd_marks, wb: g.wb_log };
+        let note = BatchNote { cmds: g.n_cmds + cs.n_cmds, shader: if g.recording { g.last_shader } else { cs.last_shader }, bind: !waits.is_empty(), cbs: cmds.len() as u8, logged: g.log_every != 0, log: g.cmd_log, marks: g.cmd_marks, wb: g.wb_log };
         if !self.fwd_checks.is_empty() {
             let checks = std::mem::take(&mut self.fwd_checks);
             FWD_DST.lock().get_or_insert_with(HashMap::new).insert(seq, checks);

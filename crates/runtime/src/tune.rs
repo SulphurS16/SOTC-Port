@@ -2357,8 +2357,15 @@ pub const WB_EXACT: usize = 367;
 /// value won) -- the precise measure; costs ~20% there (3.6 GB/s of
 /// snapshots and their barriers: 15.76 against 19.71 fps), so off.
 pub const WB_DIFF: usize = 368;
+/// Breadcrumbs: each batch's first command writes its batch number to a
+/// host-visible buffer, its prologue's first command and its last command
+/// too (`render::crumb`); stall reports read them beside the timestamps --
+/// whether the GPU entered a batch that shows none (2026-11-12: recording
+/// workers' batches that never began while later ones ran). Three 4-byte
+/// fills a batch (`SOTC_CRUMBS`, 1; 0 off).
+pub const CRUMBS: usize = 369;
 
-const TABLE: [(&str, &str, i64); 369] = [
+const TABLE: [(&str, &str, i64); 370] = [
     ("inbatch", "SOTC_INBATCH_WAITS", 1),
     ("batch_max", "SOTC_BATCH_MAX", 128),
     ("batch_idle", "SOTC_BATCH_IDLE", 64),
@@ -2728,6 +2735,7 @@ const TABLE: [(&str, &str, i64); 369] = [
     ("flip_wait", "SOTC_FLIP_WAIT", 0),
     ("wb_exact", "SOTC_WB_EXACT", 0),
     ("wb_diff", "SOTC_WB_DIFF", 0),
+    ("crumbs", "SOTC_CRUMBS", 1),
 ];
 const UNSET: i64 = i64::MIN;
 static VALUES: [AtomicI64; TABLE.len()] = [const { AtomicI64::new(UNSET) }; TABLE.len()];

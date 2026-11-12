@@ -16,6 +16,47 @@ use std::sync::OnceLock;
 type AllocMap = std::collections::HashMap<u64, (u64, bool, &'static std::panic::Location<'static>)>;
 static ALLOCS: std::sync::LazyLock<Mutex<AllocMap>> = std::sync::LazyLock::new(|| Mutex::new(AllocMap::new()));
 
+/// The latest allocations and frees through `Ctx::alloc*` / `Ctx::free`
+/// (when, bytes -- negative for a free --, device-local, the allocating
+/// source location), for a stall's report (`recent_memory`): whether new
+/// memory, which the driver must make resident before the work that uses it
+/// runs, came just before submissions that never began (2026-11-12).
+static MEM_EVENTS: Mutex<std::collections::VecDeque<(std::time::Instant, i64, bool, &'static std::panic::Location<'static>)>> = Mutex::new(std::collections::VecDeque::new());
+
+fn note_mem(size: i64, local: bool, at: &'static std::panic::Location<'static>) {
+    let mut e = MEM_EVENTS.lock();
+    if e.len() >= 512 {
+        e.pop_front();
+    }
+    e.push_back((std::time::Instant::now(), size, local, at));
+}
+
+/// Allocations and frees in the last `ms` milliseconds, summed and listed
+/// (the latest 24), for stall reports.
+pub fn recent_memory(ms: u64) -> String {
+    let e = MEM_EVENTS.lock();
+    let now = std::time::Instant::now();
+    let w = std::time::Duration::from_millis(ms);
+    let recent: Vec<_> = e.iter().filter(|x| now.saturating_duration_since(x.0) <= w).collect();
+    let (mut na, mut ba, mut nf, mut bf) = (0, 0i64, 0, 0i64);
+    for x in &recent {
+        if x.1 >= 0 {
+            na += 1;
+            ba += x.1;
+        } else {
+            nf += 1;
+            bf -= x.1;
+        }
+    }
+    let list: Vec<String> = recent
+        .iter()
+        .rev()
+        .take(24)
+        .map(|x| format!("-{} ms {}{} KiB {} {}:{}", now.saturating_duration_since(x.0).as_millis(), if x.1 >= 0 { "+" } else { "-" }, x.1.unsigned_abs() >> 10, if x.2 { "local" } else { "system" }, x.3.file().rsplit(['/', '\\']).next().unwrap_or(""), x.3.line()))
+        .collect();
+    format!("device memory in the last {ms} ms: {na} allocations ({} MiB), {nf} frees ({} MiB); latest first: {}", ba >> 20, bf >> 20, list.join(", "))
+}
+
 pub struct Ctx {
     pub entry: ash::Entry,
     pub instance: ash::Instance,
@@ -284,6 +325,7 @@ pub fn report_device_lost() {
         } else {
             crate::error!("device lost: asking the driver for its fault report (the query has crashed this driver at every loss so far)");
         }
+        crate::error!("device lost: {}", crate::gpu::render::crumbs_text());
         if let Some(cp) = &c.checkpoints {
             let notes = DIAG_NOTES.lock();
             // (The main queue, then the readback queue's copies, `lazywb`: a
@@ -1064,6 +1106,7 @@ impl Ctx {
                 let heap = self.mem_props.memory_types[sys as usize].heap_index as usize;
                 let local = self.mem_props.memory_heaps[heap].flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL);
                 ALLOCS.lock().insert(vk::Handle::as_raw(m), (req.size, local, std::panic::Location::caller()));
+                note_mem(req.size as i64, local, std::panic::Location::caller());
                 return Ok(m);
             }
             Err(e) => return Err(format!("vkAllocateMemory({}): {e}", req.size)),
@@ -1073,6 +1116,7 @@ impl Ctx {
         let live = {
             let mut a = ALLOCS.lock();
             a.insert(vk::Handle::as_raw(mem), (req.size, local, std::panic::Location::caller()));
+            note_mem(req.size as i64, local, std::panic::Location::caller());
             a.len() as u64
         };
         // (Each image has an allocation of its own: First Antenna holds
@@ -1104,6 +1148,7 @@ impl Ctx {
                     let heap = self.mem_props.memory_types[ty as usize].heap_index as usize;
                     let on_device = self.mem_props.memory_heaps[heap].flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL);
                     ALLOCS.lock().insert(vk::Handle::as_raw(mem), (req.size, on_device, std::panic::Location::caller()));
+                    note_mem(req.size as i64, on_device, std::panic::Location::caller());
                     return Ok(mem);
                 }
                 Err(e) => last = format!("vkAllocateMemory(dedicated, {}): {e}", req.size),
@@ -1122,6 +1167,7 @@ impl Ctx {
         let heap = self.mem_props.memory_types[ty as usize].heap_index as usize;
         let local = self.mem_props.memory_heaps[heap].flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL);
         ALLOCS.lock().insert(vk::Handle::as_raw(mem), (size, local, std::panic::Location::caller()));
+        note_mem(size as i64, local, std::panic::Location::caller());
         Some(mem)
     }
 
@@ -1132,7 +1178,9 @@ impl Ctx {
 
     /// Frees memory from `alloc` (or imported).
     pub fn free(&self, mem: vk::DeviceMemory) {
-        ALLOCS.lock().remove(&vk::Handle::as_raw(mem));
+        if let Some((size, local, at)) = ALLOCS.lock().remove(&vk::Handle::as_raw(mem)) {
+            note_mem(-(size as i64), local, at);
+        }
         unsafe { self.device.free_memory(mem, None) };
     }
 

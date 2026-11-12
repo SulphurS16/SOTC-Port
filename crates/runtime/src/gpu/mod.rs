@@ -748,6 +748,8 @@ fn watchdog() {
             // `HARVEST_LOCK` held, every thread's stack once -- guest
             // threads too: a holder may be one of them.)
             crate::warn!("GPU stall: harvest locks: {}", crate::mem::harvest_locks_report());
+            // (Whether the GPU moves on meanwhile: the breadcrumbs again.)
+            crate::warn!("GPU stall, {} ms: {}", since.elapsed().as_millis(), render::crumbs_text());
             if stall_stacks == 1 && crate::mem::harvest_lock_held() {
                 crate::sampler::log_stacks("GPU stall: every thread", "");
             }
@@ -766,6 +768,8 @@ fn watchdog() {
             );
             crate::warn!("{}", render::stall_report());
             vk::log_pending_binds("GPU stall");
+            // (New memory the driver had to make resident just before?)
+            crate::warn!("GPU stall: {}", vk::recent_memory(2000));
         }
     }
 }
@@ -2583,6 +2587,12 @@ fn perf_log(prev: &mut Option<PerfSnap>) {
                 render::EST_RECHECKS[0].swap(0, Ordering::Relaxed),
                 render::EST_RECHECKS[1].swap(0, Ordering::Relaxed)
             );
+            // (Batches the GPU began before the one submitted ahead of them
+            // had ended: `render::order_check`.)
+            let inv: [u64; 3] = std::array::from_fn(|i| render::ORDER_INVERSIONS[i].load(Ordering::Relaxed));
+            if inv[0] != 0 {
+                crate::info!("GPU order inversions so far: {} (the earlier batch a recording worker's {}, the later one {})", inv[0], inv[1], inv[2]);
+            }
             // (Read guards by outcome: `render::GUARD_OUTCOMES`.)
             let g: [u64; 6] = std::array::from_fn(|i| render::GUARD_OUTCOMES[i].swap(0, Ordering::Relaxed));
             if g[0] != 0 {
