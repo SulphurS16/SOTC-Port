@@ -2364,8 +2364,21 @@ pub const WB_DIFF: usize = 368;
 /// workers' batches that never began while later ones ran). Three 4-byte
 /// fills a batch (`SOTC_CRUMBS`, 1; 0 off).
 pub const CRUMBS: usize = 369;
+/// Recording workers' batches go in the next submission on the main queue,
+/// in the same vkQueueSubmit (`SOTC_PAR_MERGE`, 1; `rec::Held`): every device
+/// loss since 2026-11-10 had the workers' own submissions held below the API
+/// while graphics batches submitted after them ran. A held batch completes
+/// with the taking submission's fence; it goes on its own before a sparse
+/// bind, for a drain, or after `par_merge_us` microseconds without one
+/// (`SOTC_PAR_MERGE_US`, 1000).
+pub const PAR_MERGE: usize = 370;
+pub const PAR_MERGE_US: usize = 371;
+/// With `par_merge`: at a parallel run's end the graphics CP submits a batch
+/// of its own -- an empty one if none is open -- to take the chunks' held
+/// batches at once (`SOTC_PAR_MERGE_CARRY`, 1; `render::carry_held`).
+pub const PAR_MERGE_CARRY: usize = 372;
 
-const TABLE: [(&str, &str, i64); 370] = [
+const TABLE: [(&str, &str, i64); 373] = [
     ("inbatch", "SOTC_INBATCH_WAITS", 1),
     ("batch_max", "SOTC_BATCH_MAX", 128),
     ("batch_idle", "SOTC_BATCH_IDLE", 64),
@@ -2736,6 +2749,9 @@ const TABLE: [(&str, &str, i64); 370] = [
     ("wb_exact", "SOTC_WB_EXACT", 0),
     ("wb_diff", "SOTC_WB_DIFF", 0),
     ("crumbs", "SOTC_CRUMBS", 1),
+    ("par_merge", "SOTC_PAR_MERGE", 1),
+    ("par_merge_us", "SOTC_PAR_MERGE_US", 1000),
+    ("par_merge_carry", "SOTC_PAR_MERGE_CARRY", 1),
 ];
 const UNSET: i64 = i64::MIN;
 static VALUES: [AtomicI64; TABLE.len()] = [const { AtomicI64::new(UNSET) }; TABLE.len()];

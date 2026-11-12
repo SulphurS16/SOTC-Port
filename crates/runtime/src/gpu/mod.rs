@@ -2602,6 +2602,18 @@ fn perf_log(prev: &mut Option<PerfSnap>) {
             if inv[0] != 0 {
                 crate::info!("GPU order inversions so far: {} (the earlier batch a recording worker's {}, the later one {})", inv[0], inv[1], inv[2]);
             }
+            // (`tune par_merge`: workers' batches held for the next submission.)
+            let ms: [u64; 4] = std::array::from_fn(|i| rec::MERGE_STATS[i].swap(0, Ordering::Relaxed));
+            if ms[1] + ms[2] > 0 {
+                crate::info!(
+                    "merged submissions/s (`tune par_merge`): {} took {} held worker batches ({} of them the graphics CP's batches made to carry them at a run's end); {} held batches went on their own; held {:.3} ms on average",
+                    ms[0],
+                    ms[1],
+                    render::CARRIES.swap(0, Ordering::Relaxed),
+                    ms[2],
+                    ms[3] as f64 / 1e6 / (ms[1] + ms[2]).max(1) as f64
+                );
+            }
             // (Read guards by outcome: `render::GUARD_OUTCOMES`.)
             let g: [u64; 6] = std::array::from_fn(|i| render::GUARD_OUTCOMES[i].swap(0, Ordering::Relaxed));
             if g[0] != 0 {

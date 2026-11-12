@@ -122,7 +122,101 @@ enum Op {
     /// belong to waits for (`Rec::bind_sparse`).
     BindSparse(Vec<(vk::Buffer, Vec<vk::SparseMemoryBind>)>, vk::Semaphore, u64),
     Submit { cmds: SmallVec<[vk::CommandBuffer; 2]>, waits: SmallVec<[(vk::Semaphore, vk::PipelineStageFlags); 1]>, fence: vk::Fence, lazy: Option<u64>, seq: u64, copies: u64 },
+    /// A recording worker's batch held for the next submission on the main
+    /// queue (`Rec::defer`, `tune par_merge`).
+    Defer(Held),
     Fn(Thunk),
+}
+
+/// A batch the recorder holds to go with the next submission on the main
+/// queue (`tune par_merge`): its command buffers and waits, its own fence
+/// (used only when it goes without one), its lazy write-back skip, number,
+/// ring copies, and when it was held.
+pub struct Held {
+    cmds: SmallVec<[vk::CommandBuffer; 2]>,
+    waits: SmallVec<[(vk::Semaphore, vk::PipelineStageFlags); 1]>,
+    fence: vk::Fence,
+    lazy: Option<u64>,
+    seq: u64,
+    copies: u64,
+    at: std::time::Instant,
+}
+
+/// Batches held now (the recorder's `held`), for `drain` and the CPs.
+static HELD_N: AtomicU64 = AtomicU64::new(0);
+/// A batch was deferred (`Rec::defer`) since the last submission was queued
+/// (both under the submission counter's lock): the next submission takes it.
+static DEFER_PENDING: AtomicBool = AtomicBool::new(false);
+
+/// Whether a deferred batch waits for a submission to take it
+/// (`render::carry_held`).
+pub fn defer_pending() -> bool {
+    DEFER_PENDING.load(Ordering::Acquire)
+}
+/// A thread waits in `drain`: held batches go at once.
+static FLUSH_HELD: AtomicBool = AtomicBool::new(false);
+/// Which fence a held batch's completion waits for once it was submitted:
+/// the submission that took it (`MERGED[seq % 256]`: sequence number, raw
+/// fence handle).
+static MERGED: [(AtomicU64, AtomicU64); 256] = [const { (AtomicU64::new(0), AtomicU64::new(0)) }; 256];
+/// Merged submissions (SOTC_PERF): submissions that took held batches,
+/// batches they took, held batches that went on their own (before a sparse
+/// bind, for a drain, or idle past `tune par_merge_us`), and the held time
+/// (ns) in all.
+pub static MERGE_STATS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// The fence batch `seq` completes with when it went in another batch's
+/// submission (`tune par_merge`), once it was submitted (`wait_submitted`).
+pub fn merged_fence(seq: u64) -> Option<vk::Fence> {
+    let (s, f) = &MERGED[(seq % 256) as usize];
+    (s.load(Ordering::Acquire) == seq).then(|| vk::Handle::from_raw(f.load(Ordering::Relaxed)))
+}
+
+fn note_merged(seq: u64, fence: vk::Fence) {
+    let (s, f) = &MERGED[(seq % 256) as usize];
+    f.store(vk::Handle::as_raw(fence), Ordering::Relaxed);
+    s.store(seq, Ordering::Release);
+}
+
+/// When the recorder submitted batch `seq` (`SUBMITS`).
+fn note_submit_time(seq: u64) {
+    let ns = EPOCH.get().map_or(0, |t| t.elapsed().as_nanos() as u64);
+    let (s, t) = &SUBMITS[(seq % 64) as usize];
+    t.store(ns, Ordering::Relaxed);
+    s.store(seq, Ordering::Release);
+}
+
+/// The held batches, submitted in one call with the last one's own fence (no
+/// submission came to take them: a sparse bind follows, a drain waits, or
+/// none came in time).
+fn flush_held(held: &mut Vec<Held>, _why: usize) {
+    if held.is_empty() {
+        return;
+    }
+    let copies = held.iter().map(|h| h.copies).max().unwrap_or(0);
+    super::copier::wait(copies);
+    let fence = held.last().unwrap().fence;
+    let batches: Vec<(&[(vk::Semaphore, vk::PipelineStageFlags)], &[vk::CommandBuffer])> = held.iter().map(|h| (&h.waits[..], &h.cmds[..])).collect();
+    if let Err(e) = ctx().submit_batches(&batches, fence) {
+        crate::error!("render submit (held batches): {e}");
+        if e.contains("lost") {
+            super::vk::report_device_lost();
+        }
+    }
+    let last = held.last().unwrap().seq;
+    for h in held.iter() {
+        note_merged(h.seq, fence);
+        note_submit_time(h.seq);
+        MERGE_STATS[3].fetch_add(h.at.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    }
+    MERGE_STATS[2].fetch_add(held.len() as u64, Ordering::Relaxed);
+    note_submitted(last);
+    for h in held.drain(..) {
+        if let Some(t) = h.lazy {
+            super::lazywb::submitted(t, h.seq);
+        }
+    }
+    HELD_N.store(0, Ordering::Release);
 }
 
 /// What `Rec::tail_draw` found.
@@ -326,6 +420,7 @@ fn thunk(f: impl FnOnce(&ash::Device) + Send + 'static) {
 pub fn drain() {
     let target = PUSHED.load(Ordering::Acquire);
     if DONE.load(Ordering::Acquire) >= target {
+        drain_held();
         return;
     }
     DRAINERS.fetch_add(1, Ordering::SeqCst);
@@ -339,7 +434,27 @@ pub fn drain() {
         DRAIN_CV.wait_for(&mut g, std::time::Duration::from_millis(1));
     }
     drop(g);
+    drain_held();
     DRAINERS.fetch_sub(1, Ordering::SeqCst);
+}
+
+/// Held batches (`tune par_merge`) submitted before a drain returns: what
+/// waits for "everything queued so far" waits for them too.
+fn drain_held() {
+    if HELD_N.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    FLUSH_HELD.store(true, Ordering::SeqCst);
+    {
+        let _q = QUEUE.lock();
+        CV.notify_one();
+    }
+    let mut g = DRAIN_LOCK.lock();
+    while HELD_N.load(Ordering::Acquire) != 0 {
+        DRAIN_CV.wait_for(&mut g, std::time::Duration::from_millis(1));
+    }
+    drop(g);
+    FLUSH_HELD.store(false, Ordering::SeqCst);
 }
 
 /// The newest batch handed to the driver.
@@ -407,6 +522,9 @@ fn run() {
     // (A failed sparse bind never signals its semaphore: the submit waiting
     // for it must not.)
     let mut unsignaled: Option<vk::Semaphore> = None;
+    // (Recording workers' batches held for the next submission, `tune
+    // par_merge`.)
+    let mut held: Vec<Held> = Vec::new();
     let mut placed = 0;
     loop {
         crate::thread::place_poller(&mut placed);
@@ -420,6 +538,22 @@ fn run() {
                 crate::thread::spin_until(spin, || PUSHED.load(Ordering::Acquire) != DONE.load(Ordering::Acquire));
                 q = QUEUE.lock();
                 while q.ops.is_empty() {
+                    // (Held batches: no longer than `tune par_merge_us` for a
+                    // submission to take them, and not past a drain.)
+                    if !held.is_empty() {
+                        let limit = std::time::Duration::from_micros(crate::tune::get(crate::tune::PAR_MERGE_US).max(0) as u64);
+                        let until = held[0].at + limit;
+                        if FLUSH_HELD.load(Ordering::SeqCst) || std::time::Instant::now() >= until {
+                            drop(q);
+                            flush_held(&mut held, 1);
+                            q = QUEUE.lock();
+                            continue;
+                        }
+                        SLEEPING.store(true, Ordering::SeqCst);
+                        CV.wait_until(&mut q, until);
+                        SLEEPING.store(false, Ordering::SeqCst);
+                        continue;
+                    }
                     SLEEPING.store(true, Ordering::SeqCst);
                     CV.wait(&mut q);
                     SLEEPING.store(false, Ordering::SeqCst);
@@ -434,7 +568,10 @@ fn run() {
         let t0 = std::time::Instant::now();
         let d = &ctx().device;
         for op in ops.drain(..) {
-            unsafe { perform(d, op, &data, &mut unsignaled) };
+            unsafe { perform(d, op, &data, &mut unsignaled, &mut held) };
+        }
+        if FLUSH_HELD.load(Ordering::SeqCst) {
+            flush_held(&mut held, 2);
         }
         data.clear();
         spare_data = data;
@@ -492,7 +629,7 @@ unsafe fn bind_slot(d: &ash::Device, cb: vk::CommandBuffer, bp: vk::PipelineBind
     }
 }
 
-unsafe fn perform(d: &ash::Device, op: Op, data: &[PushEntry], unsignaled: &mut Option<vk::Semaphore>) {
+unsafe fn perform(d: &ash::Device, op: Op, data: &[PushEntry], unsignaled: &mut Option<vk::Semaphore>, held: &mut Vec<Held>) {
     unsafe {
         match op {
             Op::Barrier(cb, src, dst, mb) => d.cmd_pipeline_barrier(cb, src, dst, vk::DependencyFlags::empty(), &[mb], &[], &[]),
@@ -576,7 +713,14 @@ unsafe fn perform(d: &ash::Device, op: Op, data: &[PushEntry], unsignaled: &mut 
                     crate::error!("recorder: vkResetCommandBuffer: {e}");
                 }
             }
+            Op::Defer(h) => {
+                held.push(h);
+                HELD_N.store(held.len() as u64, Ordering::Release);
+            }
             Op::BindSparse(binds, sem, copies) => {
+                // (Held batches go first: the bind is behind them in queue
+                // order -- it may unbind blocks they read.)
+                flush_held(held, 3);
                 // (The batch's copies first, see `Rec::bind_sparse`.)
                 let t0 = std::time::Instant::now();
                 if crate::tune::get(crate::tune::BIND_AFTER_COPIES) != 0 {
@@ -603,10 +747,26 @@ unsafe fn perform(d: &ash::Device, op: Op, data: &[PushEntry], unsignaled: &mut 
                 // (The batch reads the ring bytes its queued copies fill.)
                 let tl = super::timeline::mark();
                 PHASE.store(seq << 8 | 1, Ordering::Relaxed);
+                let copies = held.iter().map(|h| h.copies).max().unwrap_or(0).max(copies);
                 super::copier::wait(copies);
                 PHASE.store(seq << 8 | 2, Ordering::Relaxed);
                 let t_sub = std::time::Instant::now();
-                let r = ctx().submit_cmds(&cmds, &waits, &[], fence);
+                // (Held batches first, in one call: `tune par_merge`.)
+                let r = if held.is_empty() {
+                    ctx().submit_cmds(&cmds, &waits, &[], fence)
+                } else {
+                    let mut batches: Vec<(&[(vk::Semaphore, vk::PipelineStageFlags)], &[vk::CommandBuffer])> = held.iter().map(|h| (&h.waits[..], &h.cmds[..])).collect();
+                    batches.push((&waits[..], &cmds[..]));
+                    let r = ctx().submit_batches(&batches, fence);
+                    MERGE_STATS[0].fetch_add(1, Ordering::Relaxed);
+                    MERGE_STATS[1].fetch_add(held.len() as u64, Ordering::Relaxed);
+                    for h in held.iter() {
+                        note_merged(h.seq, fence);
+                        note_submit_time(h.seq);
+                        MERGE_STATS[3].fetch_add(h.at.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                    }
+                    r
+                };
                 PHASE.store(seq << 8, Ordering::Relaxed);
                 if t_sub.elapsed() > std::time::Duration::from_millis(100) {
                     crate::info!("slow vkQueueSubmit: batch #{seq}, {} ms, {} command buffers, {} waits", t_sub.elapsed().as_millis(), cmds.len(), waits.len());
@@ -624,6 +784,12 @@ unsafe fn perform(d: &ash::Device, op: Op, data: &[PushEntry], unsignaled: &mut 
                 t.store(ns, Ordering::Relaxed);
                 s.store(seq, Ordering::Release);
                 note_submitted(seq);
+                for h in held.drain(..) {
+                    if let Some(t) = h.lazy {
+                        super::lazywb::submitted(t, h.seq);
+                    }
+                }
+                HELD_N.store(0, Ordering::Release);
                 if let Some(t) = lazy {
                     super::lazywb::submitted(t, seq);
                 }
@@ -748,6 +914,7 @@ impl Rec {
     /// write-back skip (`lazywb::submitted` once submitted).
     pub fn submit(&self, cmds: &[vk::CommandBuffer], waits: &[(vk::Semaphore, vk::PipelineStageFlags)], fence: vk::Fence, lazy: Option<u64>, seq: u64, copies: u64) -> Result<(), String> {
         super::life::submitted(seq, cmds);
+        DEFER_PENDING.store(false, Ordering::Release);
         if deferred() {
             push(Op::Submit { cmds: SmallVec::from_slice(cmds), waits: SmallVec::from_slice(waits), fence, lazy, seq, copies }, true);
             return Ok(());
@@ -759,6 +926,17 @@ impl Rec {
             super::lazywb::submitted(t, seq);
         }
         r
+    }
+
+    /// `submit` of a recording worker's batch held for the next submission
+    /// on the main queue, to go in the same call (`tune par_merge`): batch
+    /// `seq` completes with that submission's fence (`merged_fence`).
+    /// Deferred recording only.
+    pub fn defer(&self, cmds: &[vk::CommandBuffer], waits: &[(vk::Semaphore, vk::PipelineStageFlags)], fence: vk::Fence, lazy: Option<u64>, seq: u64, copies: u64) {
+        super::life::submitted(seq, cmds);
+        debug_assert!(deferred());
+        push(Op::Defer(Held { cmds: SmallVec::from_slice(cmds), waits: SmallVec::from_slice(waits), fence, lazy, seq, copies, at: std::time::Instant::now() }), true);
+        DEFER_PENDING.store(true, Ordering::Release);
     }
 
     #[track_caller]

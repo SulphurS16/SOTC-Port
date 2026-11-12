@@ -1396,6 +1396,17 @@ impl Ctx {
         }
     }
 
+    /// Several batches in one vkQueueSubmit on the main queue, in order, each
+    /// with its waits and command buffers; `fence` signals after all of them
+    /// (`rec`'s merged submissions, `tune par_merge`).
+    pub fn submit_batches(&self, batches: &[(&[(vk::Semaphore, vk::PipelineStageFlags)], &[vk::CommandBuffer])], fence: vk::Fence) -> Result<(), String> {
+        let ws: Vec<Vec<vk::Semaphore>> = batches.iter().map(|b| b.0.iter().map(|w| w.0).collect()).collect();
+        let wst: Vec<Vec<vk::PipelineStageFlags>> = batches.iter().map(|b| b.0.iter().map(|w| w.1).collect()).collect();
+        let infos: Vec<vk::SubmitInfo> = batches.iter().enumerate().map(|(i, b)| vk::SubmitInfo::default().command_buffers(b.1).wait_semaphores(&ws[i]).wait_dst_stage_mask(&wst[i])).collect();
+        let q = self.queue.lock();
+        unsafe { self.device.queue_submit(*q, &infos, fence) }.map_err(|e| format!("vkQueueSubmit ({} batches): {e}", batches.len()))
+    }
+
     /// `submit_cmds` to a given queue (`queue` or `present_queue`).
     pub fn submit_to(&self, queue: &Mutex<vk::Queue>, cmds: &[vk::CommandBuffer], wait: &[(vk::Semaphore, vk::PipelineStageFlags)], signal: &[vk::Semaphore], fence: vk::Fence) -> Result<(), String> {
         let ws: Vec<vk::Semaphore> = wait.iter().map(|w| w.0).collect();

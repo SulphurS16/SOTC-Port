@@ -1234,6 +1234,9 @@ struct Slot {
     exec: vk::QueryPool,
     /// Sequence number of the batch last submitted from this slot (0 = none).
     seq: u64,
+    /// That batch went in another batch's submission (`tune par_merge`): its
+    /// own fence was never submitted -- the slot waits for its completion.
+    merged: bool,
 }
 
 /// Fast non-cryptographic hasher for the renderer's hot maps (keys are
@@ -2654,6 +2657,9 @@ struct Completion {
     seq: u64,
     /// The renderer instance that submitted it.
     inst: u8,
+    /// It went in another batch's submission (`tune par_merge`): it completes
+    /// with that one's fence (`rec::merged_fence`), not with `fence`.
+    merged: bool,
     fence: vk::Fence,
     /// The batch's start/end timestamps (null: none).
     exec: vk::QueryPool,
@@ -3588,6 +3594,27 @@ fn order_check(prev: &mut Option<(u64, u8, u64, u64)>, c: &Completion, ts: [u64;
     }
 }
 
+/// The fence a held batch (`tune par_merge`) completes with, once the
+/// recorder has submitted it (whatever `tune wait_submitted` says).
+fn merged_fence_wait(seq: u64) -> Option<vk::Fence> {
+    let t0 = std::time::Instant::now();
+    let mut warned = false;
+    loop {
+        if let Some(f) = super::rec::merged_fence(seq) {
+            return Some(f);
+        }
+        if !warned && t0.elapsed() > std::time::Duration::from_secs(10) {
+            warned = true;
+            crate::warn!("render wait: batch #{seq} held for the next submission for 10 s");
+        }
+        if t0.elapsed() > std::time::Duration::from_secs(120) {
+            crate::error!("render wait: batch #{seq} never submitted (held)");
+            return None;
+        }
+        std::thread::sleep(std::time::Duration::from_micros(50));
+    }
+}
+
 fn completion_thread() {
     crate::log::set_thread_name("GPU-complete");
     crate::thread::raise_priority();
@@ -3610,15 +3637,16 @@ fn completion_thread() {
         let mut gpu_ms: Option<(f64, f64)> = None;
         if c.fence != vk::Fence::null() {
             super::rec::wait_submitted(c.seq);
+            let fence = if c.merged { merged_fence_wait(c.seq).unwrap_or(c.fence) } else { c.fence };
             let spin = crate::tune::get(crate::tune::COMPLETE_SPIN_US);
             if spin > 0 {
                 let t0 = std::time::Instant::now();
                 let spin = std::time::Duration::from_micros(spin as u64);
-                while t0.elapsed() < spin && unsafe { ctx().device.get_fence_status(c.fence) } != Ok(true) {
+                while t0.elapsed() < spin && unsafe { ctx().device.get_fence_status(fence) } != Ok(true) {
                     std::hint::spin_loop();
                 }
             }
-            if let Err(e) = ctx().wait_fence(c.fence, "render wait") {
+            if let Err(e) = ctx().wait_fence(fence, "render wait") {
                 crate::error!("render wait: {e} (GPU hang or device lost)");
                 if e == vk::Result::ERROR_DEVICE_LOST {
                     super::vk::report_device_lost();
@@ -5300,6 +5328,28 @@ pub fn submit_open_with(q: usize, actions: Vec<super::cp::EopAction>) {
     }
 }
 
+/// `tune par_merge`: the graphics renderer submits a batch now -- an empty
+/// one if it has none open -- when recording workers' batches wait in the
+/// recorder for a submission to take them: at a parallel run's end, so they
+/// go to the GPU at once rather than with the graphics CP's next batch (held
+/// 0.7-0.9 ms on average without it, run 20261112-165958).
+pub fn carry_held() {
+    if !super::rec::defer_pending() || crate::tune::get(crate::tune::PAR_MERGE_CARRY) == 0 {
+        return;
+    }
+    if let Some(r) = TimedRenderer::lock(0).as_mut() {
+        if super::rec::defer_pending() {
+            CARRIES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            r.begin();
+            r.submit_batch(Vec::new());
+            r.release_shared();
+        }
+    }
+}
+
+/// Batches `carry_held` submitted (SOTC_PERF).
+pub static CARRIES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// Lets go of the shared state's guards (memory model, image state) queue
 /// `q`'s renderer holds (a worker's own instance on its thread): before a
 /// parallel run's waits -- a worker for its turn, the graphics CP for a
@@ -5779,8 +5829,11 @@ pub fn stall_report() -> String {
             .map(|b| {
                 let fence = if b.fence == vk::Fence::null() {
                     "none".to_string()
+                } else if b.merged && super::rec::merged_fence(b.seq).is_none() {
+                    "held for the next submission".to_string()
                 } else {
-                    match unsafe { c.device.get_fence_status(b.fence) } {
+                    let f = if b.merged { super::rec::merged_fence(b.seq).unwrap_or(b.fence) } else { b.fence };
+                    match unsafe { c.device.get_fence_status(f) } {
                         Ok(true) => "signaled".into(),
                         Ok(false) => "unsignaled".into(),
                         Err(e) => format!("{e:?}"),
@@ -6159,6 +6212,7 @@ unsafe fn new_slot(c: &'static super::vk::Ctx, pool: vk::CommandPool) -> Result<
         },
         exec: c.device.create_query_pool(&vk::QueryPoolCreateInfo::default().query_type(vk::QueryType::TIMESTAMP).query_count(2 + BATCH_MARKS), None).unwrap_or(vk::QueryPool::null()),
         seq: 0,
+        merged: false,
     })
 }
 
@@ -8556,7 +8610,12 @@ impl Renderer {
             let t0 = std::time::Instant::now();
             let tl = super::timeline::mark();
             let prev = self.cx.slots[cur].seq;
-            if perf_on() {
+            // (Its batch went in another one's submission, `tune par_merge`:
+            // its fence was never submitted. Nor is a parked compute
+            // context's: a submission carries the selected context's slot
+            // fence for both -- waited on here, it would never signal.)
+            let merged = std::mem::take(&mut self.cx.slots[cur].merged) || self.cx_cs;
+            if perf_on() && !merged {
                 slot_wait_split(prev, self.cx.slots[cur].fence, crate::tune::get(crate::tune::SLOT_FENCE) == 0 || gpu_profile_on());
             }
             // (Slow slot waits, below: the state they began in, taken only when
@@ -8573,7 +8632,7 @@ impl Renderer {
             // others. The host-ring segment this batch writes into waits for
             // the write-backs of the batch that used it before, read from
             // there.)
-            if crate::tune::get(crate::tune::SLOT_FENCE) != 0 && !gpu_profile_on() && done_now < prev {
+            if crate::tune::get(crate::tune::SLOT_FENCE) != 0 && !gpu_profile_on() && done_now < prev && !merged {
                 super::rec::wait_submitted(prev);
                 t_sub = t0.elapsed();
                 let s = &mut self.cx.slots[cur];
@@ -8795,7 +8854,7 @@ impl Renderer {
             self.tl_open = None;
             self.cx.eop_spans.extend(spans.iter().map(|&(a, n)| (a, n, seq)));
             LAST_SEQS[self.inst as usize].store(self.last_seq, std::sync::atomic::Ordering::Release);
-            push_completion(Completion { note: BatchNote::default(), seq: self.last_seq, inst: self.inst, fence: vk::Fence::null(), exec: vk::QueryPool::null(), ring_ptr: rings[0], ring_ptr_cs: rings[1], wb_cs, writebacks, wb_bits, dev_writes, mirror_writes, zc_writes, zc_reads, wb_mirror, wb_snap, wb_diff, actions, submitted: std::time::Instant::now(), profile: None, cpu_span: None, wb_span: None, dev_batches: [(vk::Buffer::null(), 0); 2] });
+            push_completion(Completion { note: BatchNote::default(), seq: self.last_seq, inst: self.inst, merged: false, fence: vk::Fence::null(), exec: vk::QueryPool::null(), ring_ptr: rings[0], ring_ptr_cs: rings[1], wb_cs, writebacks, wb_bits, dev_writes, mirror_writes, zc_writes, zc_reads, wb_mirror, wb_snap, wb_diff, actions, submitted: std::time::Instant::now(), profile: None, cpu_span: None, wb_span: None, dev_batches: [(vk::Buffer::null(), 0); 2] });
             // (In COMPLETIONS now: the view may forget them.)
             cp_view(self.inst as usize).lock().pending = Ranges::new();
             self.seal_open(self.last_seq);
@@ -8851,7 +8910,18 @@ impl Renderer {
             (slot.fence, if g.recording { slot.exec } else { vk::QueryPool::null() }, slot.queries)
         };
         let seq = *submit + 1;
-        let r = REC.submit(&cmds, &waits, fence, lazy, seq, g.batch_copies.max(cs.batch_copies));
+        // (`tune par_merge`: a recording worker's batch goes in the next
+        // submission on the main queue, in the same call -- the device losses
+        // of 2026-11-12 had the workers' own submissions held below the API
+        // while later ones ran.)
+        let merge = self.inst >= 2 && crate::tune::get(crate::tune::PAR_MERGE) != 0 && super::rec::deferred();
+        let r = if merge {
+            REC.defer(&cmds, &waits, fence, lazy, seq, g.batch_copies.max(cs.batch_copies));
+            Ok(())
+        } else {
+            REC.submit(&cmds, &waits, fence, lazy, seq, g.batch_copies.max(cs.batch_copies))
+        };
+        self.cx.slots[self.cx.cur].merged = merge;
         if let Some(t0) = self.tl_open.take() {
             let n = self.draws + self.dispatches - self.tl_cmds;
             let chunk = if self.inst >= 2 { "chunk " } else { "" };
@@ -8890,7 +8960,7 @@ impl Renderer {
             let checks = std::mem::take(&mut self.fwd_checks);
             FWD_DST.lock().get_or_insert_with(HashMap::new).insert(seq, checks);
         }
-        push_completion(Completion { note, seq, inst: self.inst, fence, exec, ring_ptr: rings[0], ring_ptr_cs: rings[1], wb_cs, writebacks, wb_bits, dev_writes, mirror_writes, zc_writes, zc_reads, wb_mirror, wb_snap, wb_diff, actions, submitted: std::time::Instant::now(), profile, cpu_span: None, wb_span: None, dev_batches });
+        push_completion(Completion { note, seq, inst: self.inst, merged: merge, fence, exec, ring_ptr: rings[0], ring_ptr_cs: rings[1], wb_cs, writebacks, wb_bits, dev_writes, mirror_writes, zc_writes, zc_reads, wb_mirror, wb_snap, wb_diff, actions, submitted: std::time::Instant::now(), profile, cpu_span: None, wb_span: None, dev_batches });
         // (In COMPLETIONS now: the view may forget them.)
         {
             let mut v = cp_view(self.inst as usize).lock();

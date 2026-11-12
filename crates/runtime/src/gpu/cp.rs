@@ -1345,6 +1345,9 @@ impl CommandProcessor {
                 (r.next, r.bounds.len() - 1)
             };
             if i >= last {
+                // (`tune par_merge`: the chunks' batches the recorder holds go
+                // now, in a batch of this CP's.)
+                super::render::carry_held();
                 // (Later image writes newer than every chunk's.)
                 let r = self.par.take().unwrap();
                 self.par_adapt(&r);
