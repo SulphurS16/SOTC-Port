@@ -31,6 +31,7 @@ pub mod upscale;
 pub mod shader_dump;
 pub mod vk;
 pub mod wbprobe;
+pub mod wblost;
 pub mod writes;
 
 use cp::{CommandProcessor, Engine, Hooks, Stream};
@@ -2744,6 +2745,18 @@ fn perf_log(prev: &mut Option<PerfSnap>) {
             crate::info!("title sleeps/s: {} yielded, {} slept", SLEEPS[0].swap(0, Ordering::Relaxed), SLEEPS[1].swap(0, Ordering::Relaxed));
             if let Some(s) = render::wb_census_report() {
                 crate::info!("{s}");
+            }
+            if let Some(s) = wblost::report() {
+                crate::info!("{s}");
+            }
+            if crate::tune::get(crate::tune::WB_EXACT) != 0 {
+                let (all, wrote) = (render::WB_EXACT_BYTES[0].swap(0, Ordering::Relaxed), render::WB_EXACT_BYTES[1].swap(0, Ordering::Relaxed));
+                crate::info!("written copies/s (`tune wb_exact`): {} KiB, of them changed by their shaders and written back {} KiB", all >> 10, wrote >> 10);
+            }
+            if crate::tune::get(crate::tune::FLIP_WAIT) != 0 {
+                use crate::hle::libs::videoout::FLIP_WAITS;
+                let (n, ns) = (FLIP_WAITS[0].swap(0, Ordering::Relaxed), FLIP_WAITS[1].swap(0, Ordering::Relaxed));
+                crate::info!("flips/s that waited for their frame's batches (`tune flip_wait`): {n}, {:.1} ms", ns as f64 / 1e6);
             }
         }
         {

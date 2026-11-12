@@ -2676,6 +2676,8 @@ struct Completion {
     zc_reads: Ranges,
     /// Per write-back: whether it is of data the VRAM mirror holds (`lazywb`).
     wb_mirror: Vec<bool>,
+    /// Per write-back: `PendingWrite::snap` (`tune wb_exact`).
+    wb_snap: Vec<u64>,
     actions: Vec<super::cp::EopAction>,
     submitted: std::time::Instant,
     /// Timestamp query pool and the label of each written timestamp.
@@ -3313,6 +3315,10 @@ pub fn try_early_eop() {
     EARLY_DONE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// SOTC_PERF (`tune wb_exact`): written copies' bytes, and of them those
+/// that differed from their upload (written back).
+pub static WB_EXACT_BYTES: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
 /// `tune wb_census`: batches, those with eager write-backs, and per range
 /// start its write-backs, largest size, bytes and whether of mirror data.
 /// `tune wb_census`: per range what the completion thread copied: write-backs,
@@ -3642,6 +3648,9 @@ fn completion_thread() {
                         // (Armed cold blocks there writable at once: the
                         // copy would fault on each.)
                         super::cpuwatch::touch(addr + start, end - start);
+                        if super::wblost::on() {
+                            super::wblost::before_copy(addr + start, src, "marked-page", (addr, size), c.seq, c.wb_cs.get(k).copied().unwrap_or(false));
+                        }
                         resources::copy_to_guest(src, addr + start);
                         let tr = std::time::Instant::now();
                         crate::mem::reset_write_watch(addr + start, end - start);
@@ -3680,6 +3689,9 @@ fn completion_thread() {
                         crate::mem::forget_begin(a, b - a);
                         super::wbprobe::note_range(a, b - a, 2);
                         super::cpuwatch::touch(a, b - a);
+                        if super::wblost::on() {
+                            super::wblost::before_copy(a, src, "mirror", (addr, size), c.seq, c.wb_cs.get(k).copied().unwrap_or(false));
+                        }
                         resources::copy_to_guest(src, a);
                         crate::mem::reset_write_watch(a, b - a);
                         crate::mem::forget_end(a, b - a);
@@ -3705,7 +3717,31 @@ fn completion_thread() {
                 }
                 super::wbprobe::note_range(addr, size, 3);
                 super::cpuwatch::touch(addr, size);
-                resources::copy_to_guest(src, addr);
+                // (`tune wb_exact`: a written copy's bytes the shader changed
+                // from its upload, the rest of the range as the guest has it.)
+                let snap = c.wb_snap.get(k).copied().filter(|&s| s != u64::MAX && !mirror);
+                let old = snap.map(|s| unsafe { std::slice::from_raw_parts(ring_ptr.add(s as usize), size as usize) });
+                if super::wblost::on() {
+                    match old {
+                        Some(old) => {
+                            // (What the copy writes: unchanged bytes keep the guest's.)
+                            let guest = unsafe { std::slice::from_raw_parts(addr as *const u8, size as usize) };
+                            let eff: Vec<u8> = (0..size as usize).map(|i| if src[i] != old[i] { src[i] } else { guest[i] }).collect();
+                            super::wblost::before_copy(addr, &eff, "copy", (addr, size), c.seq, c.wb_cs.get(k).copied().unwrap_or(false));
+                        }
+                        None => super::wblost::before_copy(addr, src, if mirror { "mirror" } else { "copy" }, (addr, size), c.seq, c.wb_cs.get(k).copied().unwrap_or(false)),
+                    }
+                }
+                match old {
+                    Some(old) => {
+                        let (n, _) = resources::copy_changed_to_guest(src, old, addr);
+                        WB_EXACT_BYTES[0].fetch_add(size, std::sync::atomic::Ordering::Relaxed);
+                        WB_EXACT_BYTES[1].fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    None => {
+                        resources::copy_to_guest(src, addr);
+                    }
+                }
                 wb_bytes += size;
                 if probe {
                     super::wbprobe::after_write(addr, size);
@@ -4126,6 +4162,22 @@ fn slot_wait_split(seq: u64, fence: vk::Fence, to_done: bool) {
 /// Batches submitted so far.
 pub fn batches_submitted() -> u64 {
     *SUBMIT_SEQ.lock()
+}
+
+/// The newest batch completed (write-backs and end-of-pipe actions done).
+pub fn done_seq() -> u64 {
+    *DONE.lock()
+}
+
+/// Waits until batch `seq` completed or `deadline` passed: whether it did.
+pub fn wait_done_until(seq: u64, deadline: std::time::Instant) -> bool {
+    let mut d = DONE.lock();
+    while *d < seq {
+        if DONE_CV.wait_until(&mut d, deadline).timed_out() {
+            return *d >= seq;
+        }
+    }
+    true
 }
 
 /// Blocks until the batch with sequence number `seq` (and all before it) completed.
@@ -4881,6 +4933,10 @@ struct PendingWrite {
     /// the word map the shaders mark instead - `Spec::page_marks` 3 - or
     /// u64::MAX). Only marked pages are copied out and written back.
     bits: Option<(u64, u64, u32, u64)>,
+    /// A written copy's upload (`tune wb_exact`): the host-ring offset of
+    /// the data the shader started from -- only bytes that differ from it
+    /// are written back; u64::MAX: none (the range is written whole).
+    snap: u64,
 }
 
 /// Renderer instances: 0 the graphics queue's, 1 the compute queues' (`tune
@@ -5508,7 +5564,10 @@ pub fn stall_report() -> String {
                         Err(e) => format!("{e:?}"),
                     }
                 };
-                let recorded = super::rec::submit_time(b.seq).map_or("not yet submitted to the driver".to_string(), |t| format!("{} ms in the driver", now.saturating_duration_since(t).as_millis()));
+                // (To the microsecond: the submission order, which the batch
+                // numbers need not follow -- a worker's batch goes at its
+                // chunk's turn; a loss of 2026-11-12 left that open.)
+                let recorded = super::rec::submit_time(b.seq).map_or("not yet submitted to the driver".to_string(), |t| format!("{:.3} ms in the driver", now.saturating_duration_since(t).as_secs_f64() * 1e3));
                 // (Its start and end on the GPU's clock, microseconds, "-" when not
                 // reached: a batch that began and did not end hangs inside; one
                 // that did not begin is held before it, by a wait or by the
@@ -7907,16 +7966,16 @@ impl Renderer {
                     Some((lo, hi, t, hot)) => {
                         lazy = Some(t);
                         if lo > p.base {
-                            kept.push(PendingWrite { base: p.base, size: lo - p.base, host_off: p.host_off, dev_off: p.dev_off, dev_buf: p.dev_buf, mirror: true, bits: None });
+                            kept.push(PendingWrite { base: p.base, size: lo - p.base, host_off: p.host_off, dev_off: p.dev_off, dev_buf: p.dev_buf, mirror: true, bits: None, snap: u64::MAX });
                         }
                         // (The range's hot blocks: copied out whole, every
                         // time - `lazywb::carve`.)
                         for (h0, h1) in hot {
-                            kept.push(PendingWrite { base: h0, size: h1 - h0, host_off: p.host_off + (h0 - p.base), dev_off: p.dev_off + (h0 - p.base), dev_buf: p.dev_buf, mirror: true, bits: None });
+                            kept.push(PendingWrite { base: h0, size: h1 - h0, host_off: p.host_off + (h0 - p.base), dev_off: p.dev_off + (h0 - p.base), dev_buf: p.dev_buf, mirror: true, bits: None, snap: u64::MAX });
                         }
                         let end = p.base + p.size;
                         if end > hi {
-                            kept.push(PendingWrite { base: hi, size: end - hi, host_off: p.host_off + (hi - p.base), dev_off: p.dev_off + (hi - p.base), dev_buf: p.dev_buf, mirror: true, bits: None });
+                            kept.push(PendingWrite { base: hi, size: end - hi, host_off: p.host_off + (hi - p.base), dev_off: p.dev_off + (hi - p.base), dev_buf: p.dev_buf, mirror: true, bits: None, snap: u64::MAX });
                         }
                     }
                     None => kept.push(p),
@@ -8358,12 +8417,14 @@ impl Renderer {
         let mut mirror_writes: Vec<(u64, u64)> = Vec::new();
         let mut wb_mirror: Vec<bool> = Vec::new();
         let mut wb_cs: Vec<bool> = Vec::new();
+        let mut wb_snap: Vec<u64> = Vec::new();
         for (k, part) in parts.iter().enumerate() {
             writebacks.extend(part.pending.iter().map(|p| (p.base, p.host_off, p.size)));
             wb_bits.extend(part.pending.iter().map(|p| p.bits.map(|(_, host, words, _)| (host, words))));
             mirror_writes.extend(part.pending.iter().filter(|p| p.mirror && p.bits.is_none()).map(|p| (p.base, p.size)));
             wb_mirror.extend(part.pending.iter().map(|p| p.mirror));
             wb_cs.extend(part.pending.iter().map(|_| k == 1));
+            wb_snap.extend(part.pending.iter().map(|p| p.snap));
         }
         let dev_writes: Vec<(u64, vk::Buffer, u64, u64)> = g.dev_writes.iter().chain(cs.dev_writes.iter()).copied().collect();
         let zc_writes: Vec<(u64, u64)> = g.zc_writes.iter().chain(cs.zc_writes.iter()).copied().collect();
@@ -8390,7 +8451,7 @@ impl Renderer {
             self.tl_open = None;
             self.cx.eop_spans.extend(spans.iter().map(|&(a, n)| (a, n, seq)));
             LAST_SEQS[self.inst as usize].store(self.last_seq, std::sync::atomic::Ordering::Release);
-            push_completion(Completion { note: BatchNote::default(), seq: self.last_seq, inst: self.inst, fence: vk::Fence::null(), exec: vk::QueryPool::null(), ring_ptr: rings[0], ring_ptr_cs: rings[1], wb_cs, writebacks, wb_bits, dev_writes, mirror_writes, zc_writes, zc_reads, wb_mirror, actions, submitted: std::time::Instant::now(), profile: None, cpu_span: None, wb_span: None, dev_batches: [(vk::Buffer::null(), 0); 2] });
+            push_completion(Completion { note: BatchNote::default(), seq: self.last_seq, inst: self.inst, fence: vk::Fence::null(), exec: vk::QueryPool::null(), ring_ptr: rings[0], ring_ptr_cs: rings[1], wb_cs, writebacks, wb_bits, dev_writes, mirror_writes, zc_writes, zc_reads, wb_mirror, wb_snap, actions, submitted: std::time::Instant::now(), profile: None, cpu_span: None, wb_span: None, dev_batches: [(vk::Buffer::null(), 0); 2] });
             // (In COMPLETIONS now: the view may forget them.)
             cp_view(self.inst as usize).lock().pending = Ranges::new();
             self.seal_open(self.last_seq);
@@ -8485,7 +8546,7 @@ impl Renderer {
             let checks = std::mem::take(&mut self.fwd_checks);
             FWD_DST.lock().get_or_insert_with(HashMap::new).insert(seq, checks);
         }
-        push_completion(Completion { note, seq, inst: self.inst, fence, exec, ring_ptr: rings[0], ring_ptr_cs: rings[1], wb_cs, writebacks, wb_bits, dev_writes, mirror_writes, zc_writes, zc_reads, wb_mirror, actions, submitted: std::time::Instant::now(), profile, cpu_span: None, wb_span: None, dev_batches });
+        push_completion(Completion { note, seq, inst: self.inst, fence, exec, ring_ptr: rings[0], ring_ptr_cs: rings[1], wb_cs, writebacks, wb_bits, dev_writes, mirror_writes, zc_writes, zc_reads, wb_mirror, wb_snap, actions, submitted: std::time::Instant::now(), profile, cpu_span: None, wb_span: None, dev_batches });
         // (In COMPLETIONS now: the view may forget them.)
         {
             let mut v = cp_view(self.inst as usize).lock();
@@ -9808,7 +9869,7 @@ impl Renderer {
         // (The word map right after the bitmap: zeroed together.)
         let bits = self.zeroed_words(words as u64 + if map { pages } else { 0 })?;
         let m = if map { bits + 4 * words as u64 } else { u64::MAX };
-        self.push_writeback(PendingWrite { base, size, host_off, dev_off: off, dev_buf: buf, mirror: true, bits: Some((bits, bits_host, words, m)) });
+        self.push_writeback(PendingWrite { base, size, host_off, dev_off: off, dev_buf: buf, mirror: true, bits: Some((bits, bits_host, words, m)), snap: u64::MAX });
         Ok(if map { (m, pages as u32, head) } else { (bits, words, head) })
     }
 
@@ -9854,7 +9915,7 @@ impl Renderer {
             return Ok(());
         }
         let host_off = self.cx.ring.alloc(size).ok_or_else(|| format!("ring full: {size:#x}-byte write-back of {base:#x} (segment {:#x})", self.cx.ring.segment_size()))?;
-        self.push_writeback(PendingWrite { base, size, host_off, dev_off: off, dev_buf: buf, mirror: true, bits: None });
+        self.push_writeback(PendingWrite { base, size, host_off, dev_off: off, dev_buf: buf, mirror: true, bits: None, snap: u64::MAX });
         Ok(())
     }
 
@@ -9978,6 +10039,9 @@ impl Renderer {
         resources::copy_from_guest(&mut buf[..sbytes as usize], s);
         if !resources::copy_to_guest(&buf, d) {
             return false;
+        }
+        if super::wblost::on() {
+            super::wblost::ours_data(d, &buf);
         }
         for inst in 0..1 + cs_inst() as usize {
             cp_view(inst).lock().cp_writes.push((d, bytes));
@@ -10449,7 +10513,7 @@ impl Renderer {
         };
         unsafe { REC.cmd_copy_image_to_buffer(self.cx.cmd, img!(self).images[&key].image, vk::ImageLayout::GENERAL, self.cx.dring.buffer, &[region]) };
         unordered!(self);
-        self.push_writeback(PendingWrite { base: key.base, size: total, host_off, dev_off, dev_buf: self.cx.dring.buffer, mirror: false, bits: None });
+        self.push_writeback(PendingWrite { base: key.base, size: total, host_off, dev_off, dev_buf: self.cx.dring.buffer, mirror: false, bits: None, snap: u64::MAX });
         mem!(self).writes.note_gpu_write(key.base, total);
         self.note_pending_gpu_write(key.base, total);
         img!(self).images.get_mut(&key).unwrap().guest_stale = false;
@@ -14721,6 +14785,9 @@ impl Renderer {
         }
         super::wbprobe::note_range(key.base, total, 5);
         resources::copy_to_guest(&tiled, key.base);
+        if super::wblost::on() {
+            super::wblost::ours_data(key.base, &tiled);
+        }
         mem!(self).writes.note_gpu_write(key.base, total);
         // (A new baseline: these CPU writes are ours, not the title's.)
         let (_, stamp) = mem!(self).writes.cpu_written_since(key.base, total, u64::MAX);
@@ -15263,7 +15330,13 @@ impl Renderer {
                             unsafe { REC.cmd_copy_buffer(self.cx.cmd, self.cx.ring.buffer, self.cx.dring.buffer, &[region]) };
                             unordered!(self);
                         }
-                        self.push_writeback(PendingWrite { base, size, host_off: off, dev_off, dev_buf: self.cx.dring.buffer, mirror: false, bits: None });
+                        // (`tune wb_exact`: the copy-out beside the upload,
+                        // which stays as the bytes the shader started from.)
+                        let (host_off, snap) = match (crate::tune::get(crate::tune::WB_EXACT) != 0).then(|| self.cx.ring.alloc(size)).flatten() {
+                            Some(h) => (h, off),
+                            None => (off, u64::MAX),
+                        };
+                        self.push_writeback(PendingWrite { base, size, host_off, dev_off, dev_buf: self.cx.dring.buffer, mirror: false, bits: None, snap });
                         let tn = bpart(10, t0);
                         mem!(self).writes.note_gpu_write(base, size);
                         self.note_pending_gpu_write(base, size);
@@ -20333,6 +20406,12 @@ impl Renderer {
             if crate::mem::is_guest(mbase, msize) {
                 resources::fill_guest(mbase, msize, 0xFF);
                 mem!(self).writes.note_gpu_write(mbase, msize);
+                // (`tune wb_lost`: a write of ours in the GPU's order, not
+                // the title's -- the title's next fast clear rewrites the
+                // metadata on the GPU, and its write-back is that order's.)
+                if super::wblost::on() {
+                    super::wblost::ours_fill(mbase, msize, 0xFF);
+                }
             }
         }
     }
@@ -20612,7 +20691,7 @@ impl Renderer {
                 full_barrier!(self);
                 let region = vk::BufferCopy { src_offset: o, dst_offset: dev_off, size: n };
                 unsafe { REC.cmd_copy_buffer(self.cx.cmd, self.gds, self.cx.dring.buffer, &[region]) };
-                self.push_writeback(PendingWrite { base: dst, size: n, host_off, dev_off, dev_buf: self.cx.dring.buffer, mirror: false, bits: None });
+                self.push_writeback(PendingWrite { base: dst, size: n, host_off, dev_off, dev_buf: self.cx.dring.buffer, mirror: false, bits: None, snap: u64::MAX });
                 mem!(self).writes.note_gpu_write(dst, n);
                 self.note_pending_gpu_write(dst, n);
                 self.note_buffer_write(dst, n);

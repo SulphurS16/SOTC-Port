@@ -2320,8 +2320,27 @@ pub const LATER_FILL: usize = 363;
 /// colossus 15 +28% (the title then writes kept ranges itself), at most
 /// ~0.15 ms a frame either way (LOG 2026-11-11 late evening).
 pub const LAZY_UNTOUCHED: usize = 364;
+/// Diagnostic (`SOTC_WB_LOST`, 0): CPU writes that eager write-backs
+/// overwrite -- each written-back page kept as it was right after our last
+/// copy into it, compared at the next one (`gpu::wblost`; SOTC_PERF report).
+pub const WB_LOST: usize = 365;
+/// A frame's flip -- the title's flip event, its flip count and buffer --
+/// waits until the GPU has completed the batches submitted with it, as the
+/// console flips once the GPU is past the frame (`SOTC_FLIP_WAIT`, 0;
+/// `videoout`). Without it the title hears of a flip once our CP has only
+/// recorded the frame, and may reuse that frame's memory while write-backs
+/// of its GPU work have yet to land there (`tune wb_lost`, 2026-11-12).
+pub const FLIP_WAIT: usize = 366;
+/// A written copy (a buffer a shader writes through a device-ring copy of
+/// it) is written back by the bytes that differ from the data uploaded for
+/// it, not whole: the title's CPU writes to other bytes of the range made
+/// while the batch was in flight stay (`SOTC_WB_EXACT`; the write-back data
+/// gets ring space of its own beside the upload). The Shrine 2026-11-12:
+/// ~150 pages a second of such writes undone by whole copies (`tune
+/// wb_lost`).
+pub const WB_EXACT: usize = 367;
 
-const TABLE: [(&str, &str, i64); 365] = [
+const TABLE: [(&str, &str, i64); 368] = [
     ("inbatch", "SOTC_INBATCH_WAITS", 1),
     ("batch_max", "SOTC_BATCH_MAX", 128),
     ("batch_idle", "SOTC_BATCH_IDLE", 64),
@@ -2687,6 +2706,9 @@ const TABLE: [(&str, &str, i64); 365] = [
     ("handle_once", "SOTC_HANDLE_ONCE", 1),
     ("later_fill", "SOTC_LATER_FILL", 1),
     ("lazy_untouched", "SOTC_LAZY_UNTOUCHED", 0),
+    ("wb_lost", "SOTC_WB_LOST", 0),
+    ("flip_wait", "SOTC_FLIP_WAIT", 0),
+    ("wb_exact", "SOTC_WB_EXACT", 0),
 ];
 const UNSET: i64 = i64::MIN;
 static VALUES: [AtomicI64; TABLE.len()] = [const { AtomicI64::new(UNSET) }; TABLE.len()];

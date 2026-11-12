@@ -52,7 +52,24 @@ struct Flip {
     /// When it was queued, and (GPU flips) its submission's timing.
     queued: Instant,
     timing: Option<crate::pacing::FlipTiming>,
+    /// GPU flips: the last batch submitted with the frame (`tune
+    /// flip_wait`: the flip waits for it to complete); 0 for CPU flips.
+    seq: u64,
 }
+
+/// `tune flip_wait`: whether a pending flip may go now (its frame's batches
+/// completed, or no wait asked for); otherwise the batch to wait for.
+fn flip_ready(f: &Flip) -> Result<(), u64> {
+    if f.seq == 0 || crate::tune::get(crate::tune::FLIP_WAIT) == 0 || crate::gpu::render::done_seq() >= f.seq {
+        Ok(())
+    } else {
+        Err(f.seq)
+    }
+}
+
+/// SOTC_PERF (`tune flip_wait`): flips that waited for their frame's
+/// batches, and the time they waited past being due (ns).
+pub static FLIP_WAITS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
 pub struct Port {
     pub buffers: [Option<DisplayBuffer>; 16],
@@ -161,6 +178,19 @@ fn vblank_thread() {
                     break;
                 }
                 let pending = immediate && g.as_ref().is_some_and(|p| !p.pending.is_empty());
+                // (`tune flip_wait`: a flip whose frame the GPU is still on
+                // waits for its completion, up to the next vblank.)
+                if pending && flip_at.is_none_or(|t| t <= now) {
+                    if let Some(Err(seq)) = g.as_ref().and_then(|p| p.pending.front()).map(flip_ready) {
+                        drop(g);
+                        let t0 = Instant::now();
+                        let done = crate::gpu::render::wait_done_until(seq, next);
+                        FLIP_WAITS[0].fetch_add(done as u64, std::sync::atomic::Ordering::Relaxed);
+                        FLIP_WAITS[1].fetch_add(t0.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+                        g = PORT.lock();
+                        continue;
+                    }
+                }
                 if pending {
                     match flip_at {
                         Some(t) if t > now => {
@@ -195,7 +225,8 @@ fn vblank_thread() {
             let interval = if immediate { 1 } else { flip_rate_in_force(p.flip_rate).unwrap_or(p.flip_rate) as u64 + 1 };
             let now = Instant::now();
             let due = flip_at.is_none_or(|t| now >= t);
-            if !p.pending.is_empty() && ((immediate && due) || (!immediate && p.vblanks - p.last_flip_vblank >= interval)) {
+            let ready = p.pending.front().is_some_and(|f| flip_ready(f).is_ok());
+            if !p.pending.is_empty() && ready && ((immediate && due) || (!immediate && p.vblanks - p.last_flip_vblank >= interval)) {
                 if immediate {
                     flip_at = flip_interval(p.flip_rate).map(|iv| match flip_at {
                         Some(t) if now < t + SCHEDULE_SLACK => t + iv,
@@ -262,6 +293,8 @@ fn vblank_thread() {
 }
 
 fn submit_flip(handle: i32, index: i32, arg: i64, gpu: bool, timing: Option<crate::pacing::FlipTiming>) -> i32 {
+    // (A GPU flip follows its frame's last submission: what it waits for.)
+    let seq = if gpu { crate::gpu::render::batches_submitted() } else { 0 };
     if handle != 1 {
         return ERR_INVALID_HANDLE;
     }
@@ -280,7 +313,7 @@ fn submit_flip(handle: i32, index: i32, arg: i64, gpu: bool, timing: Option<crat
         p.pending_per_buffer[index as usize] += 1;
     }
     let frame = if gpu { crate::gpu::FRAMES.load(std::sync::atomic::Ordering::Relaxed) } else { 0 };
-    p.pending.push_back(Flip { index, arg, submit_tsc: unsafe { core::arch::x86_64::_rdtsc() }, gpu, frame, queued: Instant::now(), timing });
+    p.pending.push_back(Flip { index, arg, submit_tsc: unsafe { core::arch::x86_64::_rdtsc() }, gpu, frame, queued: Instant::now(), timing, seq });
     QUEUED_CV.notify_all();
     0
 }

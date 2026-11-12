@@ -246,6 +246,54 @@ pub fn fill_guest(addr: u64, n: u64, byte: u8) -> bool {
 /// Copies to guest memory, mapping by mapping (a range may span several:
 /// the title maps its per-frame memory in 64 KiB pieces of direct memory);
 /// bytes that are not mapped are dropped. Returns whether all were written.
+/// Writes into guest memory at `addr` the bytes of `src` that differ from
+/// `old` (the data `src` was made from), in runs; the rest of the range
+/// keeps what it holds now. Returns the bytes written and the runs. A range
+/// not inside one committed mapping is copied whole, as `copy_to_guest`.
+pub fn copy_changed_to_guest(src: &[u8], old: &[u8], addr: u64) -> (u64, u64) {
+    debug_assert_eq!(src.len(), old.len());
+    let n = src.len() as u64;
+    let whole = {
+        let st = crate::mem::map_read();
+        st.find(addr).is_some_and(|v| v.kind != crate::mem::VmaKind::Reserved && addr + n <= v.end())
+    };
+    if !whole {
+        copy_to_guest(src, addr);
+        return (n, 1);
+    }
+    let (mut written, mut runs) = (0u64, 0u64);
+    for (start, end) in changed_runs(src, old) {
+        // SAFETY: inside one committed guest mapping (checked above).
+        unsafe { std::ptr::copy_nonoverlapping(src[start..].as_ptr(), (addr + start as u64) as *mut u8, end - start) };
+        written += (end - start) as u64;
+        runs += 1;
+    }
+    (written, runs)
+}
+
+/// The runs [start, end) of bytes where `src` differs from `old`, in order.
+pub fn changed_runs<'a>(src: &'a [u8], old: &'a [u8]) -> impl Iterator<Item = (usize, usize)> + 'a {
+    let mut i = 0usize;
+    std::iter::from_fn(move || {
+        while i < src.len() {
+            if i + 8 <= src.len() && src[i..i + 8] == old[i..i + 8] {
+                i += 8;
+                continue;
+            }
+            if src[i] == old[i] {
+                i += 1;
+                continue;
+            }
+            let start = i;
+            while i < src.len() && src[i] != old[i] {
+                i += 1;
+            }
+            return Some((start, i));
+        }
+        None
+    })
+}
+
 pub fn copy_to_guest(src: &[u8], addr: u64) -> bool {
     let n = src.len() as u64;
     let st = crate::mem::map_read();
@@ -869,5 +917,25 @@ impl Samplers {
         let v = unsafe { c.device.create_sampler(&sci, None) }.map_err(|e| format!("vkCreateSampler: {e}"))?;
         self.map.insert(s.0, v);
         Ok(v)
+    }
+}
+
+#[cfg(test)]
+mod changed_runs_tests {
+    use super::changed_runs;
+
+    #[test]
+    fn runs_of_changed_bytes() {
+        let old = [0u8; 40];
+        let mut src = old;
+        src[3] = 1;
+        src[4] = 2;
+        src[17] = 9;
+        src[39] = 5;
+        let runs: Vec<(usize, usize)> = changed_runs(&src, &old).collect();
+        assert_eq!(runs, vec![(3, 5), (17, 18), (39, 40)]);
+        assert_eq!(changed_runs(&old, &old).count(), 0);
+        let all = [7u8; 13];
+        assert_eq!(changed_runs(&all, &old[..13]).collect::<Vec<_>>(), vec![(0, 13)]);
     }
 }
