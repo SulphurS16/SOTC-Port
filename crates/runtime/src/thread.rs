@@ -582,12 +582,6 @@ pub fn place_by_name(name: &str) {
 /// among them - on the cores of the other caches; 1 whenever there are
 /// two caches, -1 when each side has at least 8 logical processors.
 /// Returns what it did.
-/// Physical cores the default placement leaves to the title's threads and
-/// the process's other ones before recording workers get cores of their own
-/// (`tune par_cores` -1): four -- on six cores the workers then share, from
-/// eight on they are placed as before.
-const TITLE_CORES: usize = 4;
-
 pub fn dedicate_core(core: i64, soft: bool, cs_core: i64, ccd: i64) -> String {
     use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::System::Diagnostics::ToolHelp::{CreateToolhelp32Snapshot, THREADENTRY32, TH32CS_SNAPTHREAD, Thread32First, Thread32Next};
@@ -729,15 +723,15 @@ pub fn dedicate_core(core: i64, soft: bool, cs_core: i64, ccd: i64) -> String {
                 -1 => 0,
                 v => v.max(0) as usize,
             };
-            // (By default `TITLE_CORES` stay for the title's threads and the
-            // others, the polling core too: with two left on this six-core
-            // laptop the title's job workers waited for a processor through
-            // the slow frames while our cores idled -- sharing the workers'
-            // cores lowered the worst frame in 5 of 6 area comparisons and
-            // stutter time 16%, medians -3 to +7%, LOG 2026-11-12 morning.
-            // An explicit `par_cores` keeps the old minimum of two.)
-            let keep = if par_tune >= 0 { 2 } else { TITLE_CORES + want_poll };
-            let spare = free.len().saturating_sub(keep);
+            // (Two cores at least stay for the title and the others. Four, so
+            // that the workers shared theirs on six cores, was tried on
+            // 2026-11-12: walking at the Shrine and colossi 15 and 14 the
+            // worst frames fell in 5 of 6 comparisons, but riding every leg
+            // got worse -- medians +3 to +15%, worst frames 173 / 138 / 124
+            // against 163 / 100 / 97 ms, stutter time +24%, the CP's own
+            // "queue" stutters: streaming bursts need the workers' cores --
+            // so not kept; LOG 2026-11-12 morning.)
+            let spare = free.len().saturating_sub(2);
             // (`tune par_soft`: a worker on one logical processor of its core,
             // the sibling left to the rest: Windows fills idle cores first,
             // so it is used when the title's threads need it.)

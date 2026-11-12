@@ -1868,18 +1868,18 @@ pub const DELAY_CP_NS: usize = 278;
 pub const DELAY_WORKER_NS: usize = 279;
 /// With `gfx_core`: this many recording workers on physical cores of their
 /// own, the other threads off them (`SOTC_PAR_CORES`, -1: every worker with 6
-/// cores or more as long as four cores stay for the title's threads and the
-/// others, the polling core besides -- none on six cores, two from eight;
-/// an explicit n leaves two; `thread::dedicate_core`). A hyperthread sibling
-/// costs a worker what it cost the graphics CP, and runs end with their
-/// slowest chunk: 2 against 0 with `poll_core` on, the Shrine -1.5 to -3.3%,
-/// Gaius -1.5 to -6.4% (2026-11-05: Gaius without `poll_core` +1.9%: the
-/// title's threads short of processors; run 20261105-045335). On 2026-11-12,
-/// walking (in-run, two sessions, the Shrine and colossi 15 and 14), 0
-/// against 2 lowered the worst frame in 5 of 6 comparisons (76-84 against
-/// 92-104 ms in the second session), stutter time 2.20 against 2.61 s,
-/// medians -3 to +7%: the slow frames had the title's job workers waiting for
-/// one of the 4 logical processors left them while ours idled.
+/// cores or more, two left for the title's threads and the others;
+/// `thread::dedicate_core`). A hyperthread sibling costs a worker what it cost
+/// the graphics CP, and runs end with their slowest chunk: 2 against 0 with
+/// `poll_core` on, the Shrine -1.5 to -3.3%, Gaius -1.5 to -6.4% (Gaius without
+/// `poll_core` +1.9%: the title's threads short of processors; run
+/// 20261105-045335). On 2026-11-12, walking (in-run, two sessions, the Shrine
+/// and colossi 15 and 14), 0 against 2 lowered the worst frame in 5 of 6
+/// comparisons (stutter time 2.20 against 2.61 s, medians -3 to +7%: the
+/// title's job workers waited for its 4 logical processors), but riding
+/// (legs 1 2 10) 0 was worse on every leg -- medians +3 to +15%, worst frames
+/// 173 / 138 / 124 against 163 / 100 / 97 ms, stutter time +24%, the CP's own
+/// stutters: 2 stays.
 pub const PAR_CORES: usize = 280;
 /// Parallel runs are split by bytes of the command stream, each command
 /// counting this many more (`SOTC_PAR_BYTES`; -1: equal command counts).
