@@ -7251,6 +7251,12 @@ impl Renderer {
                 REC.cmd_write_timestamp(self.cx.cmd, vk::PipelineStageFlags::TOP_OF_PIPE, exec, 0);
             }
         }
+        // (SOTC_GPU_DIAG: where a batch's own commands start -- after its
+        // start barriers and arena fill; the losses of 2026-11-12 had the
+        // recording workers' batches not reach their query reset.)
+        if super::vk::checkpoints_enabled() {
+            super::vk::checkpoint(self.cx.cmd, format!("[r{} b{}] batch start (after its barriers and arena fill)", self.inst, self.cx.batch));
+        }
         self.cx.batch_mirror_used = Ranges::new();
         self.cx.mirror_used_id = next_mirror_used_id();
         self.cx.recording = true;
@@ -7324,7 +7330,10 @@ impl Renderer {
         }
         let text = label();
         if diag {
-            super::vk::checkpoint(self.cx.cmd, text.clone());
+            // (Renderer instance and its batch number: the graphics CP and the
+            // recording workers record at once, so the notes after the last
+            // checkpoint reached interleave theirs.)
+            super::vk::checkpoint(self.cx.cmd, format!("[r{} b{}] {text}", self.inst, self.cx.batch));
         }
         if profile {
             if self.cx.rendering.is_none() && gpu_profile_serial() {
@@ -7548,7 +7557,15 @@ impl Renderer {
         let pro = self.cx.slots[self.cx.cur].pro;
         if !self.cx.pro_recording {
             unsafe { REC.begin_command_buffer(pro, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)).ok() };
+            // (SOTC_GPU_DIAG: the prologue runs before the batch's own
+            // command buffer, its copies after this barrier.)
+            if super::vk::checkpoints_enabled() {
+                super::vk::checkpoint(pro, format!("[r{} b{}] prologue start", self.inst, self.cx.batch));
+            }
             prologue_barrier(pro);
+            if super::vk::checkpoints_enabled() {
+                super::vk::checkpoint(pro, format!("[r{} b{}] prologue after its barrier", self.inst, self.cx.batch));
+            }
             self.cx.pro_recording = true;
         }
         self.pro_ops += 1;
@@ -8121,6 +8138,9 @@ impl Renderer {
             // the marked pages, and the bitmap for the completion's write-back.
             self.end_rendering();
             full_barrier!(self);
+            if super::vk::checkpoints_enabled() {
+                super::vk::checkpoint(self.cx.cmd, format!("[r{} b{}] end-of-batch copies: {} ranges", self.inst, self.cx.batch, pending.len()));
+            }
             if pending.iter().any(|p| p.bits.is_some()) && self.record_dirty_copies(&pending).is_err() {
                 // (Without the kernel: whole ranges, as before.)
                 for p in &mut pending {
@@ -8165,6 +8185,9 @@ impl Renderer {
             self.end_rendering();
             self.occl_end_query();
             let slot = &self.cx.slots[self.cx.cur];
+            if super::vk::checkpoints_enabled() {
+                super::vk::checkpoint(slot.cmd, format!("[r{} b{}] batch end (its end stamp next)", self.inst, self.cx.batch));
+            }
             unsafe {
                 if slot.exec != vk::QueryPool::null() && (!self.cx.compute || (self.inst == 1 && !self.cx_cs)) {
                     REC.cmd_write_timestamp(slot.cmd, vk::PipelineStageFlags::BOTTOM_OF_PIPE, slot.exec, 1);
@@ -8253,6 +8276,13 @@ impl Renderer {
     /// batch has completed (after a submission that used its current slot).
     fn rotate_ctx(&mut self, seq: u64) {
         let c = ctx();
+        // (Recording workers' device-ring peaks for the rings report, which
+        // takes no worker's lock; the graphics renderer's are read there.)
+        if self.inst >= 2 && (self.inst as usize) < MAX_INST {
+            let (p, s) = self.cx.dring.take_peak();
+            WORKER_DRING_PEAKS[self.inst as usize].fetch_max(p, std::sync::atomic::Ordering::Relaxed);
+            WORKER_DRING_SEG[self.inst as usize].store(s, std::sync::atomic::Ordering::Relaxed);
+        }
         self.cx.slots[self.cx.cur].seq = seq;
         let segs = self.cx.ring_segs as u64;
         self.cx.seg_seqs[(self.cx.batch % segs) as usize] = seq;
@@ -22932,6 +22962,11 @@ pub static RETRY_OWN_STAGING: std::sync::atomic::AtomicU64 = std::sync::atomic::
 /// the command's retry in a fresh batch found no room): [count, bytes], all
 /// renderers, since the start.
 pub static DRING_OWN: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// Recording workers' device rings by instance: the highest segment use
+/// since the rings report last took it, and the segment size (`rotate_ctx`).
+pub static WORKER_DRING_PEAKS: [std::sync::atomic::AtomicU64; MAX_INST] = [const { std::sync::atomic::AtomicU64::new(0) }; MAX_INST];
+pub static WORKER_DRING_SEG: [std::sync::atomic::AtomicU64; MAX_INST] = [const { std::sync::atomic::AtomicU64::new(0) }; MAX_INST];
 
 /// SOTC_PERF: the title's file reads into guest memory (start, end, when),
 /// the newest last, for `IO_LEAD`.

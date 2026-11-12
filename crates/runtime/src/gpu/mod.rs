@@ -1329,6 +1329,13 @@ fn gfx_thread() {
                     render::DRING_OWN[0].load(Ordering::Relaxed),
                     render::DRING_OWN[1].load(Ordering::Relaxed) >> 20
                 );
+                let wk: Vec<String> = (2..render::MAX_INST)
+                    .filter(|&i| render::WORKER_DRING_SEG[i].load(Ordering::Relaxed) != 0)
+                    .map(|i| format!("{}: peak {} of {} MiB", i, render::WORKER_DRING_PEAKS[i].swap(0, Ordering::Relaxed) >> 20, render::WORKER_DRING_SEG[i].load(Ordering::Relaxed) >> 20))
+                    .collect();
+                if !wk.is_empty() {
+                    crate::info!("recording workers' device rings since last report: {}", wk.join(", "));
+                }
                 let mips: Vec<String> = render::GPU_MIP_STAT_NAMES.iter().zip(render::GPU_MIP_STATS.iter()).map(|(n, v)| format!("{n} {}", v.load(Ordering::Relaxed))).collect();
                 crate::info!("GPU mip-chain/BC texture path: {}; sources read from their host-ring copy (`tune detile_ring_src`) {}", mips.join(", "), render::DETILE_RING_SOURCES.load(Ordering::Relaxed));
                 if crate::tune::get(crate::tune::FWD_VERIFY) != 0 {

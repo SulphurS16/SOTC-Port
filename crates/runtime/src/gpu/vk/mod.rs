@@ -306,9 +306,14 @@ pub fn report_device_lost() {
                     crate::error!("last checkpoint on the {name} queue at {:?}: #{seq} {text}", d.stage);
                     last = last.max(seq);
                 }
-                // (A checkpoint follows its command: the hang is in a command recorded after it.)
+                // (A checkpoint follows its command: the hang is in a command
+                // recorded after it. Notes carry their renderer and batch
+                // ("[r<inst> b<batch>]"): the graphics CP and the recording
+                // workers record at once, so these interleave -- the batch
+                // starts and ends among them say which of their batches the
+                // GPU had reached.)
                 if name == "main" {
-                    for (s, t) in notes.iter().filter(|(s, _)| *s > last).take(8) {
+                    for (s, t) in notes.iter().filter(|(s, _)| *s > last).take(40) {
                         crate::error!("  recorded after it: #{s} {t}");
                     }
                 }
