@@ -206,6 +206,13 @@ pub fn writes(cb: vk::CommandBuffer, w: &[vk::WriteDescriptorSet<'_>]) {
     let at = Location::caller();
     let v = written(w);
     with(|s| {
+        // (A set handle written here is a batch's own set: one a freed kept
+        // set had held comes back with other contents -- its old entry would
+        // have `bound` blame this set for the old set's buffers, as a "used
+        // after destruction" of a page-copy set did, run 20261112-225840.)
+        for d in w {
+            s.sets.remove(&d.dst_set.as_raw());
+        }
         for (k, h) in v {
             if h != 0 {
                 note(s, cb.as_raw(), k, h, at);
