@@ -2485,6 +2485,15 @@ fn perf_log(prev: &mut Option<PerfSnap>) {
             *last = hs;
             d
         };
+        // (Pages armed again: their next writes trap, ~0.48 us each with no
+        // page fault counted -- `sotc --fault-bench`.)
+        {
+            let found = crate::mem::WW_FOUND.swap(0, Ordering::Relaxed);
+            let reset = crate::mem::WW_RESET.swap(0, Ordering::Relaxed);
+            if found + reset > 0 {
+                crate::info!("write-watch pages armed again/s: {found} found written by the harvests, {reset} reset after host writes (their next writes trap: ~{:.0} ms at 0.48 us a page)", (found + reset) as f64 * 0.48e-3);
+            }
+        }
         let sc: [u64; 2] = std::array::from_fn(|i| render::SLOW_CHECKS[i].swap(0, Ordering::Relaxed));
         if dh[0] > 0 || dh[3] > 0 || sc[0] > 0 {
             crate::info!(

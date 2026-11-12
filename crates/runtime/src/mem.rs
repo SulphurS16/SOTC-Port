@@ -309,6 +309,13 @@ fn occupied(lo: u64, hi: u64) -> String {
 /// Write-watch queries and pages queried (SOTC_PERF).
 pub static HARVESTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub static HARVEST_PAGES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Pages the harvests found written, and pages `reset_write_watch` reset
+/// (host writes forgotten): each was armed again, and the next write to it
+/// traps into the kernel -- 0.48 us a page against 0.008 without the write
+/// watch, no page fault counted (`sotc --fault-bench`, 2026-11-12). Taken
+/// by the per-second report.
+pub static WW_FOUND: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static WW_RESET: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// Time spent in GetWriteWatch (ns).
 pub static HARVEST_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// GetWriteWatch calls of 200 us and more, of 1 ms and more, and the time
@@ -557,6 +564,7 @@ pub fn harvest_writes(addr: u64, len: u64, buf: &mut Vec<usize>, out: &mut Vec<u
     if r != 0 {
         return false;
     }
+    WW_FOUND.fetch_add(count.min(cap) as u64, std::sync::atomic::Ordering::Relaxed);
     if forgetting.is_empty() {
         out.extend(buf[..count.min(cap)].iter().map(|&p| p as u64));
     } else {
@@ -580,6 +588,7 @@ pub fn reset_write_watch(addr: u64, len: u64) {
         return;
     }
     crate::addrlog::note("write watch reset", lo, hi, 0);
+    WW_RESET.fetch_add((hi - lo) >> 12, std::sync::atomic::Ordering::Relaxed);
     unsafe {
         ResetWriteWatch(lo as _, (hi - lo) as usize);
     }

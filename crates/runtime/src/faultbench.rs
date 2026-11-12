@@ -71,6 +71,57 @@ pub fn run(args: &[String]) -> i32 {
             b_f += faults() - f0;
             unsafe { VirtualFree(base as _, size, MEM_DECOMMIT) };
         }
+        // C: pages already present, each round the write watch reset and
+        // every page written again -- what the title's (and our write-backs')
+        // writes cost after each of our harvests resets the watch. Counted
+        // three ways: time, the process's page faults, the working-set
+        // watch's entries (a census by that watch, tried 2026-11-12 and
+        // removed, had it return ~660 entries a call in play with no fault
+        // counted, run 20261112-153833: not a fault record here).
+        {
+            use windows_sys::Win32::System::Memory::ResetWriteWatch;
+            use windows_sys::Win32::System::ProcessStatus::{GetWsChangesEx, InitializeProcessForWsWatch, PSAPI_WS_WATCH_INFORMATION_EX};
+            static WS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            let ws = *WS.get_or_init(|| unsafe { InitializeProcessForWsWatch(proc) } != 0);
+            let mut wbuf: Vec<PSAPI_WS_WATCH_INFORMATION_EX> = vec![unsafe { std::mem::zeroed() }; 1 << 16];
+            let mut ws_entries = |wbuf: &mut Vec<PSAPI_WS_WATCH_INFORMATION_EX>| -> u64 {
+                let mut cb = (wbuf.len() * std::mem::size_of::<PSAPI_WS_WATCH_INFORMATION_EX>()) as u32;
+                if unsafe { GetWsChangesEx(proc, wbuf.as_mut_ptr(), &mut cb) } == 0 {
+                    return 0;
+                }
+                let n = wbuf.iter().take_while(|e| !e.BasicInfo.FaultingPc.is_null()).count();
+                for e in wbuf.iter_mut().take(n) {
+                    *e = unsafe { std::mem::zeroed() };
+                }
+                n as u64
+            };
+            unsafe { VirtualAlloc(base as _, size, MEM_COMMIT, PAGE_READWRITE) };
+            touch(base, size);
+            ws_entries(&mut wbuf);
+            let (mut c_us, mut c_f, mut c_ws) = (0f64, 0u64, 0u64);
+            for _ in 0..rounds {
+                if ww {
+                    unsafe { ResetWriteWatch(base as _, size) };
+                }
+                ws_entries(&mut wbuf);
+                let (f0, t0) = (faults(), std::time::Instant::now());
+                touch(base, size);
+                c_us += t0.elapsed().as_secs_f64() * 1e6;
+                c_f += faults() - f0;
+                c_ws += if ws { ws_entries(&mut wbuf) } else { 0 };
+            }
+            unsafe { VirtualFree(base as _, size, MEM_DECOMMIT) };
+            let n = rounds as f64;
+            println!(
+                "{}: present pages written again{} {:.3} us a page ({:.3} faults a page; working-set watch {:.3} entries a page{})",
+                if ww { "MEM_WRITE_WATCH reservation" } else { "plain reservation" },
+                if ww { " after ResetWriteWatch" } else { "" },
+                c_us / n / pages,
+                c_f as f64 / n / pages,
+                c_ws as f64 / n / pages,
+                if ws { "" } else { ", the watch not started" }
+            );
+        }
         unsafe { VirtualFree(base as _, 0, MEM_RELEASE) };
         let n = rounds as f64;
         println!(
