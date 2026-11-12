@@ -466,6 +466,118 @@ pub fn lds_oob(args: &[String]) -> i32 {
     }
 }
 
+/// `tune wb_diff`'s copy-out (`kernels::dirty_copy_cs` with a snapshot): a
+/// range with a head offset, some of its pages marked; the source differs
+/// from the snapshot in chosen dwords. The marked pages must arrive whole,
+/// each page's mask must name exactly its differing dwords and their
+/// snapshot values must arrive at the range's offsets; without a snapshot
+/// (`with_snap` false: what play runs) only the copy, nothing else written.
+/// Errors as text.
+fn dirty_diff(gpu: &Gpu, with_snap: bool) -> Result<String, String> {
+    let c = crate::gpu::vk::ctx();
+    const HEAD: u32 = 0x120;
+    const BYTES: u32 = 5 * 4096 - 0x200;
+    let pages = (HEAD + BYTES).div_ceil(4096);
+    let dwords = BYTES / 4;
+    // Source (the mirror after the batch), snapshot (before), changes.
+    let src = HostBuf::new(BYTES as u64)?;
+    let before: Vec<u32> = (0..dwords).map(|i| i.wrapping_mul(2654435761)).collect();
+    let mut after = before.clone();
+    let changes: Vec<u32> = vec![0, 1, 7, 31, 32, 900, 1023 - HEAD / 4, 1024 - HEAD / 4, 2000, 2047, 3000, 4100, dwords - 1];
+    for &i in &changes {
+        after[i as usize] ^= 0x8000_0001;
+    }
+    src.words().copy_from_slice(&after);
+    // Binding 2: the page bitmap (pages 0, 1, 3, 4 marked; 2 not), the
+    // snapshot behind it.
+    let snap_dw = 16u32;
+    let bits = HostBuf::new((snap_dw + dwords) as u64 * 4)?;
+    bits.words()[0] = 0b11011;
+    bits.words()[snap_dw as usize..(snap_dw + dwords) as usize].copy_from_slice(&before);
+    // Binding 1: the copy-out, the masks (32 dwords a page), the values.
+    let mask_dw = dwords;
+    let before_dw = mask_dw + pages * 32;
+    let dst = HostBuf::new((before_dw + dwords) as u64 * 4)?;
+    for w in dst.words().iter_mut() {
+        *w = 0xDEAD_BEEF;
+    }
+    unsafe {
+        let lb: Vec<vk::DescriptorSetLayoutBinding> = (0..3).map(|n| vk::DescriptorSetLayoutBinding::default().binding(n).descriptor_type(vk::DescriptorType::STORAGE_BUFFER).descriptor_count(1).stage_flags(vk::ShaderStageFlags::COMPUTE)).collect();
+        let set_layout = c.device.create_descriptor_set_layout(&vk::DescriptorSetLayoutCreateInfo::default().bindings(&lb), None).map_err(|e| format!("set layout: {e}"))?;
+        let layouts = [set_layout];
+        let pcr = [vk::PushConstantRange { stage_flags: vk::ShaderStageFlags::COMPUTE, offset: 0, size: 40 }];
+        let layout = c.device.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().set_layouts(&layouts).push_constant_ranges(&pcr), None).map_err(|e| format!("pipeline layout: {e}"))?;
+        let spirv = gcn::translate::kernels::dirty_copy_cs();
+        let module = c.device.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&spirv), None).map_err(|e| format!("shader module: {e}"))?;
+        let stage = vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::COMPUTE).module(module).name(c"main");
+        let ci = vk::ComputePipelineCreateInfo::default().stage(stage).layout(layout);
+        let pipe = c.device.create_compute_pipelines(vk::PipelineCache::null(), &[ci], None).map_err(|(_, e)| format!("pipeline: {e}"))?[0];
+        let sizes = [vk::DescriptorPoolSize { ty: vk::DescriptorType::STORAGE_BUFFER, descriptor_count: 3 }];
+        let dpool = c.device.create_descriptor_pool(&vk::DescriptorPoolCreateInfo::default().max_sets(1).pool_sizes(&sizes), None).map_err(|e| format!("descriptor pool: {e}"))?;
+        let set = c.device.allocate_descriptor_sets(&vk::DescriptorSetAllocateInfo::default().descriptor_pool(dpool).set_layouts(&layouts)).map_err(|e| format!("descriptor set: {e}"))?[0];
+        let bufs = [(src.buf, src.size), (dst.buf, dst.size), (bits.buf, bits.size)];
+        let infos: Vec<[vk::DescriptorBufferInfo; 1]> = bufs.iter().map(|&(b, s)| [vk::DescriptorBufferInfo { buffer: b, offset: 0, range: s }]).collect();
+        let writes: Vec<vk::WriteDescriptorSet> = infos.iter().enumerate().map(|(n, i)| vk::WriteDescriptorSet::default().dst_set(set).dst_binding(n as u32).descriptor_type(vk::DescriptorType::STORAGE_BUFFER).buffer_info(i)).collect();
+        c.device.update_descriptor_sets(&writes, &[]);
+        let pc = [pages, HEAD, BYTES, 0, 0, 0, u32::MAX, if with_snap { snap_dw } else { u32::MAX }, mask_dw, before_dw];
+        let pcb: Vec<u8> = pc.iter().flat_map(|v| v.to_le_bytes()).collect();
+        c.device.reset_command_buffer(gpu.cmd, vk::CommandBufferResetFlags::empty()).map_err(|e| format!("reset: {e}"))?;
+        c.device.begin_command_buffer(gpu.cmd, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)).map_err(|e| format!("begin: {e}"))?;
+        c.device.cmd_bind_pipeline(gpu.cmd, vk::PipelineBindPoint::COMPUTE, pipe);
+        c.device.cmd_bind_descriptor_sets(gpu.cmd, vk::PipelineBindPoint::COMPUTE, layout, 0, &[set], &[]);
+        c.device.cmd_push_constants(gpu.cmd, layout, vk::ShaderStageFlags::COMPUTE, 0, &pcb);
+        c.device.cmd_dispatch(gpu.cmd, pages, 1, 1);
+        let mb = vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::SHADER_WRITE).dst_access_mask(vk::AccessFlags::HOST_READ);
+        c.device.cmd_pipeline_barrier(gpu.cmd, vk::PipelineStageFlags::COMPUTE_SHADER, vk::PipelineStageFlags::HOST, vk::DependencyFlags::empty(), &[mb], &[], &[]);
+        c.device.end_command_buffer(gpu.cmd).map_err(|e| format!("end: {e}"))?;
+        c.device.reset_fences(&[gpu.fence]).map_err(|e| format!("reset fence: {e}"))?;
+        c.submit(gpu.cmd, &[], &[], gpu.fence)?;
+        c.device.wait_for_fences(&[gpu.fence], true, 10_000_000_000).map_err(|e| format!("wait: {e}"))?;
+        c.device.destroy_descriptor_pool(dpool, None);
+        c.device.destroy_pipeline(pipe, None);
+        c.device.destroy_shader_module(module, None);
+        c.device.destroy_pipeline_layout(layout, None);
+        c.device.destroy_descriptor_set_layout(set_layout, None);
+    }
+    let out = dst.words();
+    let marked = |q: u32| q != 2;
+    let page_of = |i: u32| (i * 4 + HEAD) >> 12;
+    let mut errors = Vec::new();
+    for i in 0..dwords {
+        let q = page_of(i);
+        let got = out[i as usize];
+        let want = if marked(q) { after[i as usize] } else { 0xDEAD_BEEF };
+        if got != want {
+            errors.push(format!("copy dword {i} (page {q}): {got:#x} want {want:#x}"));
+        }
+        if !with_snap {
+            continue;
+        }
+        let slot = ((i * 4 + HEAD) & 0xFFF) >> 2;
+        let m = out[(mask_dw + q * 32 + (slot >> 5)) as usize];
+        let bit = m >> (slot & 31) & 1 != 0;
+        let differs = after[i as usize] != before[i as usize];
+        if marked(q) && bit != differs {
+            errors.push(format!("mask of dword {i} (page {q}): {bit} want {differs}"));
+        }
+        if marked(q) && differs && out[(before_dw + i) as usize] != before[i as usize] {
+            errors.push(format!("earlier value of dword {i}: {:#x} want {:#x}", out[(before_dw + i) as usize], before[i as usize]));
+        }
+    }
+    if !with_snap && out[mask_dw as usize..].iter().any(|&w| w != 0xDEAD_BEEF) {
+        errors.push("without a snapshot, masks or earlier values were written".to_string());
+    }
+    if errors.is_empty() {
+        Ok(if with_snap {
+            format!("{} pages ({} marked), {} changed dwords: copy, masks and earlier values right", pages, (0..pages).filter(|&q| marked(q)).count(), changes.len())
+        } else {
+            format!("{} pages ({} marked): copy right, nothing else written", pages, (0..pages).filter(|&q| marked(q)).count())
+        })
+    } else {
+        Err(format!("{} errors: {}", errors.len(), errors[..errors.len().min(6)].join("; ")))
+    }
+}
+
 pub fn run_all(_args: &[String]) -> i32 {
     if let Err(e) = crate::gpu::vk::init() {
         eprintln!("Vulkan: {e}");
@@ -501,6 +613,16 @@ pub fn run_all(_args: &[String]) -> i32 {
         Gpu { pool, cmd, fence }
     };
     let mut failed = 0;
+    for snap in [true, false] {
+        let what = if snap { "dirty copy with snapshot" } else { "dirty copy without snapshot" };
+        match dirty_diff(&gpu, snap) {
+            Ok(s) => println!("{what}: {s}"),
+            Err(e) => {
+                println!("{what}: {e}");
+                failed += 1;
+            }
+        }
+    }
     for p in patterns() {
         // The pages written and the dwords expected.
         let mut want_pages = std::collections::BTreeSet::new();

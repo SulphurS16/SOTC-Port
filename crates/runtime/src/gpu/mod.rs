@@ -2749,6 +2749,10 @@ fn perf_log(prev: &mut Option<PerfSnap>) {
             if let Some(s) = wblost::report() {
                 crate::info!("{s}");
             }
+            if crate::tune::get(crate::tune::WB_DIFF) != 0 {
+                let d: [u64; 6] = std::array::from_fn(|i| render::WB_DIFF_STATS[i].swap(0, Ordering::Relaxed));
+                crate::info!("page-marked write-backs/s merged by dword (`tune wb_diff`): snapshots {} ({} MiB), without room {}; pages merged {} (dwords the CPU's value won {}), pages written whole {}", d[0], d[1] >> 20, d[2], d[3], d[4], d[5]);
+            }
             if crate::tune::get(crate::tune::WB_EXACT) != 0 {
                 let (all, wrote) = (render::WB_EXACT_BYTES[0].swap(0, Ordering::Relaxed), render::WB_EXACT_BYTES[1].swap(0, Ordering::Relaxed));
                 crate::info!("written copies/s (`tune wb_exact`): {} KiB, of them changed by their shaders and written back {} KiB", all >> 10, wrote >> 10);

@@ -2328,19 +2328,31 @@ pub const WB_LOST: usize = 365;
 /// waits until the GPU has completed the batches submitted with it, as the
 /// console flips once the GPU is past the frame (`SOTC_FLIP_WAIT`, 0;
 /// `videoout`). Without it the title hears of a flip once our CP has only
-/// recorded the frame, and may reuse that frame's memory while write-backs
-/// of its GPU work have yet to land there (`tune wb_lost`, 2026-11-12).
+/// recorded the frame. Measured 2026-11-12 against `tune wb_lost`'s counts:
+/// no change (those are program order), frames level -- off.
 pub const FLIP_WAIT: usize = 366;
 /// A written copy (a buffer a shader writes through a device-ring copy of
 /// it) is written back by the bytes that differ from the data uploaded for
 /// it, not whole: the title's CPU writes to other bytes of the range made
 /// while the batch was in flight stay (`SOTC_WB_EXACT`; the write-back data
 /// gets ring space of its own beside the upload). The Shrine 2026-11-12:
-/// ~150 pages a second of such writes undone by whole copies (`tune
-/// wb_lost`).
+/// 9% of written-copy bytes differ; `tune wb_lost`'s counts of that kind
+/// stayed (they are program-order reuse, see `wb_diff`).
 pub const WB_EXACT: usize = 367;
+/// Page-marked write-backs merged by dword (`SOTC_WB_DIFF`, 0): a range is
+/// copied in VRAM when its batch first binds it written; at the batch's end
+/// the copy-out kernel marks the dwords that differ from that copy and
+/// passes their earlier values; a page the CPU changed since is merged --
+/// a changed dword lands only where the guest still holds its earlier value
+/// (else the CPU wrote it after the GPU work was recorded, which wins, as on
+/// the console where that work ran right after submission) -- and keeps its
+/// write-watch bit so the mirror takes the CPU's bytes. 2026-11-12: pages
+/// merged the Shrine 0, colossus 15 ~22 a second (~20,800 dwords the CPU's
+/// value won) -- the precise measure; costs ~20% there (3.6 GB/s of
+/// snapshots and their barriers: 15.76 against 19.71 fps), so off.
+pub const WB_DIFF: usize = 368;
 
-const TABLE: [(&str, &str, i64); 368] = [
+const TABLE: [(&str, &str, i64); 369] = [
     ("inbatch", "SOTC_INBATCH_WAITS", 1),
     ("batch_max", "SOTC_BATCH_MAX", 128),
     ("batch_idle", "SOTC_BATCH_IDLE", 64),
@@ -2709,6 +2721,7 @@ const TABLE: [(&str, &str, i64); 368] = [
     ("wb_lost", "SOTC_WB_LOST", 0),
     ("flip_wait", "SOTC_FLIP_WAIT", 0),
     ("wb_exact", "SOTC_WB_EXACT", 0),
+    ("wb_diff", "SOTC_WB_DIFF", 0),
 ];
 const UNSET: i64 = i64::MIN;
 static VALUES: [AtomicI64; TABLE.len()] = [const { AtomicI64::new(UNSET) }; TABLE.len()];

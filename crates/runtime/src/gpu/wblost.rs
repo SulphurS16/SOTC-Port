@@ -19,6 +19,12 @@
 //! 20261112-005244: an allocation behind a held thread's heap lock); their
 //! bytes come from the mirror, so a later write-back finds them unchanged
 //! or counts a race.
+//! An upper bound: "since our last copy" takes in CPU writes made before
+//! the GPU work that rewrote the bytes was recorded -- program order, where
+//! the GPU's value is right (the title reusing memory: ~4,000 pages a
+//! second at colossus 15 2026-11-12). Only a record-time snapshot tells the
+//! undone ones apart: `tune wb_diff`'s merged pages (~22 a second there, the
+//! Shrine none).
 //! Counted per second (SOTC_PERF report), the first ones logged with the
 //! values around them. Costs a compare of every byte written back and up to
 //! `MAX_PAGES` kept pages (when full, one not copied into since the clock

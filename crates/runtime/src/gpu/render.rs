@@ -2678,6 +2678,9 @@ struct Completion {
     wb_mirror: Vec<bool>,
     /// Per write-back: `PendingWrite::snap` (`tune wb_exact`).
     wb_snap: Vec<u64>,
+    /// Per write-back: the host-ring masks and earlier values of
+    /// `PendingWrite::diff` (`tune wb_diff`).
+    wb_diff: Vec<Option<(u64, u64)>>,
     actions: Vec<super::cp::EopAction>,
     submitted: std::time::Instant,
     /// Timestamp query pool and the label of each written timestamp.
@@ -3315,6 +3318,11 @@ pub fn try_early_eop() {
     EARLY_DONE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// SOTC_PERF (`tune wb_diff`): snapshots taken and their bytes, ranges
+/// without room for one; pages merged (the CPU had changed them), dwords the
+/// CPU's value won in, pages written whole.
+pub static WB_DIFF_STATS: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
+
 /// SOTC_PERF (`tune wb_exact`): written copies' bytes, and of them those
 /// that differed from their upload (written back).
 pub static WB_EXACT_BYTES: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
@@ -3640,24 +3648,101 @@ fn completion_thread() {
                             }
                         }
                         runs += 1;
-                        let start = (first * 4096).saturating_sub(head);
-                        let end = (page * 4096 - head).min(size);
-                        let src = unsafe { std::slice::from_raw_parts(ring_ptr.add((off + start) as usize), (end - start) as usize) };
-                        crate::mem::forget_begin(addr + start, end - start);
-                        super::wbprobe::note_range(addr + start, end - start, 1);
-                        // (Armed cold blocks there writable at once: the
-                        // copy would fault on each.)
-                        super::cpuwatch::touch(addr + start, end - start);
-                        if super::wblost::on() {
-                            super::wblost::before_copy(addr + start, src, "marked-page", (addr, size), c.seq, c.wb_cs.get(k).copied().unwrap_or(false));
+                        // (`tune wb_diff`: a page the CPU changed since the
+                        // batch's snapshot is merged by dword on its own, the
+                        // others go whole as before.)
+                        let diff = c.wb_diff.get(k).copied().flatten();
+                        let span = |q: u64| ((q * 4096).saturating_sub(head), ((q + 1) * 4096 - head).min(size));
+                        // (Dword `o` of the range: whether the copy-out found it
+                        // changed, from the page's mask.)
+                        let changed = |mk: u64, q: u64, o: u64| {
+                            let slot = ((o + head) & 0xFFF) >> 2;
+                            let w = unsafe { std::ptr::read((ring_ptr.add((mk + q * 128) as usize) as *const u32).add((slot >> 5) as usize)) };
+                            w >> (slot & 31) & 1 != 0
+                        };
+                        let dw = |base_off: u64, o: u64| unsafe { std::ptr::read_unaligned(ring_ptr.add((base_off + o) as usize) as *const u32) };
+                        let guest_dw = |o: u64| unsafe { std::ptr::read_volatile((addr + o) as *const u32) };
+                        // (The CPU changed page `q` since the snapshot: a changed
+                        // dword the guest no longer holds as before, or another
+                        // the guest holds other than the copy-out.)
+                        let cpu_page = |q: u64| {
+                            let Some((mk, bf)) = diff else { return false };
+                            let (ps, pe) = span(q);
+                            let mut o = ps;
+                            while o + 4 <= pe {
+                                let g = guest_dw(o);
+                                if if changed(mk, q, o) { g != dw(bf, o) } else { g != dw(off, o) } {
+                                    return true;
+                                }
+                                o += 4;
+                            }
+                            false
+                        };
+                        let mut q = first;
+                        while q < page {
+                            let s0 = q;
+                            while q < page && !cpu_page(q) {
+                                q += 1;
+                            }
+                            if q > s0 {
+                                let start = (s0 * 4096).saturating_sub(head);
+                                let end = (q * 4096 - head).min(size);
+                                let src = unsafe { std::slice::from_raw_parts(ring_ptr.add((off + start) as usize), (end - start) as usize) };
+                                crate::mem::forget_begin(addr + start, end - start);
+                                super::wbprobe::note_range(addr + start, end - start, 1);
+                                // (Armed cold blocks there writable at once: the
+                                // copy would fault on each.)
+                                super::cpuwatch::touch(addr + start, end - start);
+                                if super::wblost::on() {
+                                    super::wblost::before_copy(addr + start, src, "marked-page", (addr, size), c.seq, c.wb_cs.get(k).copied().unwrap_or(false));
+                                }
+                                resources::copy_to_guest(src, addr + start);
+                                let tr = std::time::Instant::now();
+                                crate::mem::reset_write_watch(addr + start, end - start);
+                                crate::mem::forget_end(addr + start, end - start);
+                                WB_RESET_NS.fetch_add(tr.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+                                WB_RESETS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                wb_bytes += end - start;
+                                if diff.is_some() {
+                                    WB_DIFF_STATS[5].fetch_add(q - s0, std::sync::atomic::Ordering::Relaxed);
+                                }
+                            }
+                            if q < page {
+                                // The merge: a changed dword lands where the guest
+                                // still holds its earlier value; the rest stays as
+                                // the guest has it. No forgetting, no reset: the
+                                // write watch keeps the page for the mirror.
+                                let (mk, bf) = diff.unwrap();
+                                let (ps, pe) = span(q);
+                                super::cpuwatch::touch(addr + ps, pe - ps);
+                                if super::wblost::on() {
+                                    let eff: Vec<u8> = (ps..pe)
+                                        .step_by(4)
+                                        .flat_map(|o| {
+                                            let g = guest_dw(o);
+                                            (if changed(mk, q, o) && g == dw(bf, o) { dw(off, o) } else { g }).to_le_bytes()
+                                        })
+                                        .collect();
+                                    super::wblost::before_copy(addr + ps, &eff, "marked-page", (addr, size), c.seq, c.wb_cs.get(k).copied().unwrap_or(false));
+                                }
+                                let mut won = 0u64;
+                                let mut o = ps;
+                                while o + 4 <= pe {
+                                    if changed(mk, q, o) {
+                                        if guest_dw(o) == dw(bf, o) {
+                                            unsafe { std::ptr::write_volatile((addr + o) as *mut u32, dw(off, o)) };
+                                            wb_bytes += 4;
+                                        } else {
+                                            won += 1;
+                                        }
+                                    }
+                                    o += 4;
+                                }
+                                WB_DIFF_STATS[3].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                WB_DIFF_STATS[4].fetch_add(won, std::sync::atomic::Ordering::Relaxed);
+                                q += 1;
+                            }
                         }
-                        resources::copy_to_guest(src, addr + start);
-                        let tr = std::time::Instant::now();
-                        crate::mem::reset_write_watch(addr + start, end - start);
-                        crate::mem::forget_end(addr + start, end - start);
-                        WB_RESET_NS.fetch_add(tr.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
-                        WB_RESETS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        wb_bytes += end - start;
                     }
                     if probe {
                         super::wbprobe::after_write(addr, size);
@@ -4937,6 +5022,11 @@ struct PendingWrite {
     /// the data the shader started from -- only bytes that differ from it
     /// are written back; u64::MAX: none (the range is written whole).
     snap: u64,
+    /// `tune wb_diff` (page-marked write-backs): the range's snapshot in the
+    /// device ring, and in the host ring the copy-out's changed-dword masks
+    /// (32 dwords a page) and the snapshot's values of the changed dwords
+    /// (at the range's offsets).
+    diff: Option<(u64, u64, u64)>,
 }
 
 /// Renderer instances: 0 the graphics queue's, 1 the compute queues' (`tune
@@ -7966,16 +8056,16 @@ impl Renderer {
                     Some((lo, hi, t, hot)) => {
                         lazy = Some(t);
                         if lo > p.base {
-                            kept.push(PendingWrite { base: p.base, size: lo - p.base, host_off: p.host_off, dev_off: p.dev_off, dev_buf: p.dev_buf, mirror: true, bits: None, snap: u64::MAX });
+                            kept.push(PendingWrite { base: p.base, size: lo - p.base, host_off: p.host_off, dev_off: p.dev_off, dev_buf: p.dev_buf, mirror: true, bits: None, snap: u64::MAX, diff: None });
                         }
                         // (The range's hot blocks: copied out whole, every
                         // time - `lazywb::carve`.)
                         for (h0, h1) in hot {
-                            kept.push(PendingWrite { base: h0, size: h1 - h0, host_off: p.host_off + (h0 - p.base), dev_off: p.dev_off + (h0 - p.base), dev_buf: p.dev_buf, mirror: true, bits: None, snap: u64::MAX });
+                            kept.push(PendingWrite { base: h0, size: h1 - h0, host_off: p.host_off + (h0 - p.base), dev_off: p.dev_off + (h0 - p.base), dev_buf: p.dev_buf, mirror: true, bits: None, snap: u64::MAX, diff: None });
                         }
                         let end = p.base + p.size;
                         if end > hi {
-                            kept.push(PendingWrite { base: hi, size: end - hi, host_off: p.host_off + (hi - p.base), dev_off: p.dev_off + (hi - p.base), dev_buf: p.dev_buf, mirror: true, bits: None, snap: u64::MAX });
+                            kept.push(PendingWrite { base: hi, size: end - hi, host_off: p.host_off + (hi - p.base), dev_off: p.dev_off + (hi - p.base), dev_buf: p.dev_buf, mirror: true, bits: None, snap: u64::MAX, diff: None });
                         }
                     }
                     None => kept.push(p),
@@ -8418,6 +8508,7 @@ impl Renderer {
         let mut wb_mirror: Vec<bool> = Vec::new();
         let mut wb_cs: Vec<bool> = Vec::new();
         let mut wb_snap: Vec<u64> = Vec::new();
+        let mut wb_diff: Vec<Option<(u64, u64)>> = Vec::new();
         for (k, part) in parts.iter().enumerate() {
             writebacks.extend(part.pending.iter().map(|p| (p.base, p.host_off, p.size)));
             wb_bits.extend(part.pending.iter().map(|p| p.bits.map(|(_, host, words, _)| (host, words))));
@@ -8425,6 +8516,7 @@ impl Renderer {
             wb_mirror.extend(part.pending.iter().map(|p| p.mirror));
             wb_cs.extend(part.pending.iter().map(|_| k == 1));
             wb_snap.extend(part.pending.iter().map(|p| p.snap));
+            wb_diff.extend(part.pending.iter().map(|p| p.diff.map(|(_, m, b)| (m, b))));
         }
         let dev_writes: Vec<(u64, vk::Buffer, u64, u64)> = g.dev_writes.iter().chain(cs.dev_writes.iter()).copied().collect();
         let zc_writes: Vec<(u64, u64)> = g.zc_writes.iter().chain(cs.zc_writes.iter()).copied().collect();
@@ -8451,7 +8543,7 @@ impl Renderer {
             self.tl_open = None;
             self.cx.eop_spans.extend(spans.iter().map(|&(a, n)| (a, n, seq)));
             LAST_SEQS[self.inst as usize].store(self.last_seq, std::sync::atomic::Ordering::Release);
-            push_completion(Completion { note: BatchNote::default(), seq: self.last_seq, inst: self.inst, fence: vk::Fence::null(), exec: vk::QueryPool::null(), ring_ptr: rings[0], ring_ptr_cs: rings[1], wb_cs, writebacks, wb_bits, dev_writes, mirror_writes, zc_writes, zc_reads, wb_mirror, wb_snap, actions, submitted: std::time::Instant::now(), profile: None, cpu_span: None, wb_span: None, dev_batches: [(vk::Buffer::null(), 0); 2] });
+            push_completion(Completion { note: BatchNote::default(), seq: self.last_seq, inst: self.inst, fence: vk::Fence::null(), exec: vk::QueryPool::null(), ring_ptr: rings[0], ring_ptr_cs: rings[1], wb_cs, writebacks, wb_bits, dev_writes, mirror_writes, zc_writes, zc_reads, wb_mirror, wb_snap, wb_diff, actions, submitted: std::time::Instant::now(), profile: None, cpu_span: None, wb_span: None, dev_batches: [(vk::Buffer::null(), 0); 2] });
             // (In COMPLETIONS now: the view may forget them.)
             cp_view(self.inst as usize).lock().pending = Ranges::new();
             self.seal_open(self.last_seq);
@@ -8546,7 +8638,7 @@ impl Renderer {
             let checks = std::mem::take(&mut self.fwd_checks);
             FWD_DST.lock().get_or_insert_with(HashMap::new).insert(seq, checks);
         }
-        push_completion(Completion { note, seq, inst: self.inst, fence, exec, ring_ptr: rings[0], ring_ptr_cs: rings[1], wb_cs, writebacks, wb_bits, dev_writes, mirror_writes, zc_writes, zc_reads, wb_mirror, wb_snap, actions, submitted: std::time::Instant::now(), profile, cpu_span: None, wb_span: None, dev_batches });
+        push_completion(Completion { note, seq, inst: self.inst, fence, exec, ring_ptr: rings[0], ring_ptr_cs: rings[1], wb_cs, writebacks, wb_bits, dev_writes, mirror_writes, zc_writes, zc_reads, wb_mirror, wb_snap, wb_diff, actions, submitted: std::time::Instant::now(), profile, cpu_span: None, wb_span: None, dev_batches });
         // (In COMPLETIONS now: the view may forget them.)
         {
             let mut v = cp_view(self.inst as usize).lock();
@@ -9869,7 +9961,31 @@ impl Renderer {
         // (The word map right after the bitmap: zeroed together.)
         let bits = self.zeroed_words(words as u64 + if map { pages } else { 0 })?;
         let m = if map { bits + 4 * words as u64 } else { u64::MAX };
-        self.push_writeback(PendingWrite { base, size, host_off, dev_off: off, dev_buf: buf, mirror: true, bits: Some((bits, bits_host, words, m)), snap: u64::MAX });
+        // (`tune wb_diff`: the range as the mirror holds it before the
+        // batch's first write -- the guest's at record time -- for the
+        // copy-out to compare with; without room, written back as before.)
+        // (Either way of marking: the copy-out compares by dword whichever
+        // pages it copies.)
+        let eligible = crate::tune::get(crate::tune::WB_DIFF) != 0 && size % 4 == 0 && off % 4 == 0 && base % 4 == 0;
+        let diff = eligible
+            .then(|| {
+                let snap = self.cx.dring.alloc(size)?;
+                let masks = self.cx.ring.alloc(pages * 128)?;
+                let before = self.cx.ring.alloc(size)?;
+                Some((snap, masks, before))
+            })
+            .flatten();
+        if let Some((snap, _, _)) = diff {
+            self.end_rendering();
+            full_barrier!(self);
+            unsafe { REC.cmd_copy_buffer(self.cx.cmd, buf, self.cx.dring.buffer, &[vk::BufferCopy { src_offset: off, dst_offset: snap, size }]) };
+            full_barrier!(self);
+            WB_DIFF_STATS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            WB_DIFF_STATS[1].fetch_add(size, std::sync::atomic::Ordering::Relaxed);
+        } else if eligible {
+            WB_DIFF_STATS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        self.push_writeback(PendingWrite { base, size, host_off, dev_off: off, dev_buf: buf, mirror: true, bits: Some((bits, bits_host, words, m)), snap: u64::MAX, diff });
         Ok(if map { (m, pages as u32, head) } else { (bits, words, head) })
     }
 
@@ -9915,7 +10031,7 @@ impl Renderer {
             return Ok(());
         }
         let host_off = self.cx.ring.alloc(size).ok_or_else(|| format!("ring full: {size:#x}-byte write-back of {base:#x} (segment {:#x})", self.cx.ring.segment_size()))?;
-        self.push_writeback(PendingWrite { base, size, host_off, dev_off: off, dev_buf: buf, mirror: true, bits: None, snap: u64::MAX });
+        self.push_writeback(PendingWrite { base, size, host_off, dev_off: off, dev_buf: buf, mirror: true, bits: None, snap: u64::MAX, diff: None });
         Ok(())
     }
 
@@ -10513,7 +10629,7 @@ impl Renderer {
         };
         unsafe { REC.cmd_copy_image_to_buffer(self.cx.cmd, img!(self).images[&key].image, vk::ImageLayout::GENERAL, self.cx.dring.buffer, &[region]) };
         unordered!(self);
-        self.push_writeback(PendingWrite { base: key.base, size: total, host_off, dev_off, dev_buf: self.cx.dring.buffer, mirror: false, bits: None, snap: u64::MAX });
+        self.push_writeback(PendingWrite { base: key.base, size: total, host_off, dev_off, dev_buf: self.cx.dring.buffer, mirror: false, bits: None, snap: u64::MAX, diff: None });
         mem!(self).writes.note_gpu_write(key.base, total);
         self.note_pending_gpu_write(key.base, total);
         img!(self).images.get_mut(&key).unwrap().guest_stale = false;
@@ -15336,7 +15452,7 @@ impl Renderer {
                             Some(h) => (h, off),
                             None => (off, u64::MAX),
                         };
-                        self.push_writeback(PendingWrite { base, size, host_off, dev_off, dev_buf: self.cx.dring.buffer, mirror: false, bits: None, snap });
+                        self.push_writeback(PendingWrite { base, size, host_off, dev_off, dev_buf: self.cx.dring.buffer, mirror: false, bits: None, snap, diff: None });
                         let tn = bpart(10, t0);
                         mem!(self).writes.note_gpu_write(base, size);
                         self.note_pending_gpu_write(base, size);
@@ -19371,7 +19487,7 @@ impl Renderer {
             .map(|i| vk::DescriptorSetLayoutBinding::default().binding(i).descriptor_type(vk::DescriptorType::STORAGE_BUFFER).descriptor_count(1).stage_flags(vk::ShaderStageFlags::COMPUTE))
             .collect();
         let set_layout = unsafe { c.device.create_descriptor_set_layout(&vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings), None) }.map_err(|e| e.to_string())?;
-        let pcr = [vk::PushConstantRange { stage_flags: vk::ShaderStageFlags::COMPUTE, offset: 0, size: 28 }];
+        let pcr = [vk::PushConstantRange { stage_flags: vk::ShaderStageFlags::COMPUTE, offset: 0, size: 40 }];
         let sls = [set_layout];
         let layout = unsafe { c.device.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().set_layouts(&sls).push_constant_ranges(&pcr), None) }.map_err(|e| e.to_string())?;
         let m = self.module(0x4449_5254_5900_0000, &gcn::translate::kernels::dirty_copy_cs())?;
@@ -19458,7 +19574,11 @@ impl Renderer {
             let pages = (head + p.size).div_ceil(4096) as u32;
             mapped |= map != u64::MAX;
             let map_dw = if map == u64::MAX { u32::MAX } else { (map / 4) as u32 };
-            let pc = [pages, head as u32, p.size as u32, (p.dev_off / 4) as u32, (p.host_off / 4) as u32, (bits / 4) as u32, map_dw];
+            let (snap_dw, mask_dw, before_dw) = match p.diff {
+                Some((s, m, b)) => ((s / 4) as u32, (m / 4) as u32, (b / 4) as u32),
+                None => (u32::MAX, 0, 0),
+            };
+            let pc = [pages, head as u32, p.size as u32, (p.dev_off / 4) as u32, (p.host_off / 4) as u32, (bits / 4) as u32, map_dw, snap_dw, mask_dw, before_dw];
             let bytes: Vec<u8> = pc.iter().flat_map(|v| v.to_le_bytes()).collect();
             unsafe {
                 REC.cmd_bind_descriptor_sets(self.cx.cmd, vk::PipelineBindPoint::COMPUTE, layout, 0, &[set], &[]);
@@ -20691,7 +20811,7 @@ impl Renderer {
                 full_barrier!(self);
                 let region = vk::BufferCopy { src_offset: o, dst_offset: dev_off, size: n };
                 unsafe { REC.cmd_copy_buffer(self.cx.cmd, self.gds, self.cx.dring.buffer, &[region]) };
-                self.push_writeback(PendingWrite { base: dst, size: n, host_off, dev_off, dev_buf: self.cx.dring.buffer, mirror: false, bits: None, snap: u64::MAX });
+                self.push_writeback(PendingWrite { base: dst, size: n, host_off, dev_off, dev_buf: self.cx.dring.buffer, mirror: false, bits: None, snap: u64::MAX, diff: None });
                 mem!(self).writes.note_gpu_write(dst, n);
                 self.note_pending_gpu_write(dst, n);
                 self.note_buffer_write(dst, n);

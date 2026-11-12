@@ -300,10 +300,16 @@ pub fn gather8_cs() -> Vec<u32> {
 /// before) for the host's write-back.
 ///
 /// Bindings (set 0): 0 = source dwords, 1 = destination dwords, 2 = bitmap
-/// and word-map dwords (whole buffers). Push constants (7 x u32): page
+/// and word-map dwords (whole buffers). Push constants (10 x u32): page
 /// count, byte offset of the range within its first page, range bytes,
 /// source, destination, bitmap and word-map base (dwords; u32::MAX: no word
-/// map). One workgroup of 64 per page; the range's bytes [p*4096 - head,
+/// map), then (`tune wb_diff`) the base of the range's snapshot taken before
+/// the batch wrote it (binding 2's dwords; u32::MAX: none), of the
+/// changed-dword masks (binding 1's dwords: 32 per page, bit k of word w for
+/// the page's dword 32w+k -- set where the range differs from its snapshot)
+/// and of the snapshot's values of the changed dwords (binding 1's dwords, at
+/// the range's offsets; the others not written).
+/// One workgroup of 64 per page; the range's bytes [p*4096 - head,
 /// (p+1)*4096 - head) ∩ [0, bytes) of page p.
 pub fn dirty_copy_cs() -> Vec<u32> {
     let mut b = Builder::new();
@@ -331,11 +337,17 @@ pub fn dirty_copy_cs() -> Vec<u32> {
         })
         .collect();
     let (src, dst, bits) = (bufs[0], bufs[1], bufs[2]);
-    let pcs = b.type_struct([u32t, u32t, u32t, u32t, u32t, u32t, u32t]);
+    let pcs = b.type_struct([u32t, u32t, u32t, u32t, u32t, u32t, u32t, u32t, u32t, u32t]);
     b.decorate(pcs, Decoration::Block, []);
-    for m in 0..7 {
+    for m in 0..10 {
         b.member_decorate(pcs, m, Decoration::Offset, [Operand::LiteralBit32(m * 4)]);
     }
+    // (The page's changed-dword mask, built in workgroup memory.)
+    let c32n = b.constant_bit32(u32t, 32);
+    let marr = b.type_array(u32t, c32n);
+    let p_marr = b.type_pointer(None, StorageClass::Workgroup, marr);
+    let p_wg_u = b.type_pointer(None, StorageClass::Workgroup, u32t);
+    let masks = global(&mut b, p_marr, StorageClass::Workgroup);
     let p_pcs = b.type_pointer(None, StorageClass::PushConstant, pcs);
     let p_pc_u = b.type_pointer(None, StorageClass::PushConstant, u32t);
     let pc = global(&mut b, p_pcs, StorageClass::PushConstant);
@@ -363,6 +375,7 @@ pub fn dirty_copy_cs() -> Vec<u32> {
     let (npages, head, bytes) = (pc_field(&mut b, 0), pc_field(&mut b, 1), pc_field(&mut b, 2));
     let (src_dw, dst_dw, bits_dw) = (pc_field(&mut b, 3), pc_field(&mut b, 4), pc_field(&mut b, 5));
     let map_dw = pc_field(&mut b, 6);
+    let (snap_dw, mask_dw, before_dw) = (pc_field(&mut b, 7), pc_field(&mut b, 8), pc_field(&mut b, 9));
     let g = b.load(v3u, None, wg, None, []).unwrap();
     let page = b.composite_extract(u32t, None, g, [0]).unwrap();
     let l = b.load(v3u, None, lid, None, []).unwrap();
@@ -406,6 +419,31 @@ pub fn dirty_copy_cs() -> Vec<u32> {
     b.atomic_or(u32t, None, pw, dev, c0, one_bit).unwrap();
     b.branch(sm).unwrap();
     b.begin_block(Some(sm)).unwrap();
+    let has_snap = b.i_not_equal(boolt, None, snap_dw, cmax).unwrap();
+    let wscope = b.constant_bit32(u32t, spirv::Scope::Workgroup as u32);
+    let wsem = b.constant_bit32(u32t, (spirv::MemorySemantics::ACQUIRE_RELEASE | spirv::MemorySemantics::WORKGROUP_MEMORY).bits());
+    let low32 = b.u_less_than(boolt, None, lane, c32n).unwrap();
+    // (Only with a snapshot -- a push constant, the same for the whole
+    // workgroup, so its barriers stay in uniform control flow.)
+    {
+        let hb = b.id();
+        let hm = b.id();
+        b.selection_merge(hm, spirv::SelectionControl::NONE).unwrap();
+        b.branch_conditional(has_snap, hb, hm, []).unwrap();
+        b.begin_block(Some(hb)).unwrap();
+        let zb = b.id();
+        let zm = b.id();
+        b.selection_merge(zm, spirv::SelectionControl::NONE).unwrap();
+        b.branch_conditional(low32, zb, zm, []).unwrap();
+        b.begin_block(Some(zb)).unwrap();
+        let pm0 = b.access_chain(p_wg_u, None, masks, [lane]).unwrap();
+        b.store(pm0, c0, None, []).unwrap();
+        b.branch(zm).unwrap();
+        b.begin_block(Some(zm)).unwrap();
+        b.control_barrier(wscope, wscope, wsem).unwrap();
+        b.branch(hm).unwrap();
+        b.begin_block(Some(hm)).unwrap();
+    }
     // [start, end) in range bytes.
     let pstart = b.shift_left_logical(u32t, None, page, c12).unwrap();
     let past = b.u_greater_than(boolt, None, pstart, head).unwrap();
@@ -433,8 +471,72 @@ pub fn dirty_copy_cs() -> Vec<u32> {
         let t = b.i_add(u32t, None, d, dst_dw).unwrap();
         let pd = b.access_chain(p_sb_u, None, dst, [c0, t]).unwrap();
         b.store(pd, v, None, []).unwrap();
+        // (`tune wb_diff`: against the snapshot; a changed dword's bit.)
+        {
+            let sb2 = b.id();
+            let sm2 = b.id();
+            b.selection_merge(sm2, spirv::SelectionControl::NONE).unwrap();
+            b.branch_conditional(has_snap, sb2, sm2, []).unwrap();
+            b.begin_block(Some(sb2)).unwrap();
+            let si = b.i_add(u32t, None, d, snap_dw).unwrap();
+            let pse = b.access_chain(p_sb_u, None, bits, [c0, si]).unwrap();
+            let before = b.load(u32t, None, pse, None, []).unwrap();
+            let differs = b.i_not_equal(boolt, None, v, before).unwrap();
+            let db = b.id();
+            let dm = b.id();
+            b.selection_merge(dm, spirv::SelectionControl::NONE).unwrap();
+            b.branch_conditional(differs, db, dm, []).unwrap();
+            b.begin_block(Some(db)).unwrap();
+            // (Its value before, for the host's merge.)
+            let bi2 = b.i_add(u32t, None, d, before_dw).unwrap();
+            let pbo = b.access_chain(p_sb_u, None, dst, [c0, bi2]).unwrap();
+            b.store(pbo, before, None, []).unwrap();
+            // (The dword's slot in its page: (d*4 + head) mod 4096, / 4.)
+            let byte = b.shift_left_logical(u32t, None, d, c2).unwrap();
+            let byte = b.i_add(u32t, None, byte, head).unwrap();
+            let c4095 = b.constant_bit32(u32t, 4095);
+            let byte = b.bitwise_and(u32t, None, byte, c4095).unwrap();
+            let slot = b.shift_right_logical(u32t, None, byte, c2).unwrap();
+            let word = b.shift_right_logical(u32t, None, slot, c5).unwrap();
+            let bitn = b.bitwise_and(u32t, None, slot, c31).unwrap();
+            let one = b.shift_left_logical(u32t, None, c1, bitn).unwrap();
+            let pmw = b.access_chain(p_wg_u, None, masks, [word]).unwrap();
+            b.atomic_or(u32t, None, pmw, wscope, c0, one).unwrap();
+            b.branch(dm).unwrap();
+            b.begin_block(Some(dm)).unwrap();
+            b.branch(sm2).unwrap();
+            b.begin_block(Some(sm2)).unwrap();
+        }
         b.branch(done).unwrap();
         b.begin_block(Some(done)).unwrap();
+    }
+    // The page's mask to the destination (`tune wb_diff`).
+    {
+        let hb = b.id();
+        let hm = b.id();
+        b.selection_merge(hm, spirv::SelectionControl::NONE).unwrap();
+        b.branch_conditional(has_snap, hb, hm, []).unwrap();
+        b.begin_block(Some(hb)).unwrap();
+        b.control_barrier(wscope, wscope, wsem).unwrap();
+        b.branch(hm).unwrap();
+        b.begin_block(Some(hm)).unwrap();
+    }
+    {
+        let ob = b.id();
+        let om = b.id();
+        let o = b.logical_and(boolt, None, has_snap, low32).unwrap();
+        b.selection_merge(om, spirv::SelectionControl::NONE).unwrap();
+        b.branch_conditional(o, ob, om, []).unwrap();
+        b.begin_block(Some(ob)).unwrap();
+        let pm1 = b.access_chain(p_wg_u, None, masks, [lane]).unwrap();
+        let mv = b.load(u32t, None, pm1, None, []).unwrap();
+        let pw32 = b.i_mul(u32t, None, page, c32n).unwrap();
+        let mi2 = b.i_add(u32t, None, pw32, mask_dw).unwrap();
+        let mi2 = b.i_add(u32t, None, mi2, lane).unwrap();
+        let pmo = b.access_chain(p_sb_u, None, dst, [c0, mi2]).unwrap();
+        b.store(pmo, mv, None, []).unwrap();
+        b.branch(om).unwrap();
+        b.begin_block(Some(om)).unwrap();
     }
     b.branch(merge).unwrap();
     b.begin_block(Some(merge)).unwrap();
