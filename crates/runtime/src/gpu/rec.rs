@@ -156,9 +156,12 @@ pub fn defer_pending() -> bool {
 /// A thread waits in `drain`: held batches go at once.
 static FLUSH_HELD: AtomicBool = AtomicBool::new(false);
 /// Which fence a held batch's completion waits for once it was submitted:
-/// the submission that took it (`MERGED[seq % 256]`: sequence number, raw
-/// fence handle).
-static MERGED: [(AtomicU64, AtomicU64); 256] = [const { (AtomicU64::new(0), AtomicU64::new(0)) }; 256];
+/// the submission that took it (`MERGED[seq % MERGED_N]`: sequence number,
+/// raw fence handle). (Batches in flight are bounded by the renderers' slots
+/// and ring segments, tens of batches: an entry is long read when a batch
+/// `MERGED_N` numbers later takes it over.)
+const MERGED_N: u64 = 4096;
+static MERGED: [(AtomicU64, AtomicU64); MERGED_N as usize] = [const { (AtomicU64::new(0), AtomicU64::new(0)) }; MERGED_N as usize];
 /// Merged submissions (SOTC_PERF): submissions that took held batches,
 /// batches they took, held batches that went on their own (before a sparse
 /// bind, for a drain, or idle past `tune par_merge_us`), and the held time
@@ -168,13 +171,21 @@ pub static MERGE_STATS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 /// The fence batch `seq` completes with when it went in another batch's
 /// submission (`tune par_merge`), once it was submitted (`wait_submitted`).
 pub fn merged_fence(seq: u64) -> Option<vk::Fence> {
-    let (s, f) = &MERGED[(seq % 256) as usize];
-    (s.load(Ordering::Acquire) == seq).then(|| vk::Handle::from_raw(f.load(Ordering::Relaxed)))
+    let (s, f) = &MERGED[(seq % MERGED_N) as usize];
+    if s.load(Ordering::Acquire) != seq {
+        return None;
+    }
+    let raw = f.load(Ordering::Acquire);
+    // (Still this batch's entry once the handle is read.)
+    (s.load(Ordering::Acquire) == seq).then(|| vk::Handle::from_raw(raw))
 }
 
 fn note_merged(seq: u64, fence: vk::Fence) {
-    let (s, f) = &MERGED[(seq % 256) as usize];
-    f.store(vk::Handle::as_raw(fence), Ordering::Relaxed);
+    let (s, f) = &MERGED[(seq % MERGED_N) as usize];
+    // (The number cleared first: a reader never pairs this fence with the
+    // entry's previous batch.)
+    s.store(0, Ordering::Release);
+    f.store(vk::Handle::as_raw(fence), Ordering::Release);
     s.store(seq, Ordering::Release);
 }
 
