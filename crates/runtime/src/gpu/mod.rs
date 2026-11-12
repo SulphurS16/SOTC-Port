@@ -2669,6 +2669,10 @@ fn perf_log(prev: &mut Option<PerfSnap>) {
             if md.iter().any(|&v| v != 0) {
                 crate::info!("deferred top mip levels/s (`tune mip_defer`): textures {} ({} MiB deferred), completed {} ({} MiB; {} for a view that needed them), dropped for changed guest data {}, completion passes skipped for open work {}, failures {}", md[0], md[1] >> 20, md[2], md[3] >> 20, md[4], md[6], md[5], md[7]);
             }
+            let tr: [u64; 2] = std::array::from_fn(|i| render::TEX_RESIDENT_STATS[i].swap(0, Ordering::Relaxed));
+            if tr.iter().any(|&v| v != 0) {
+                crate::info!("streamed textures as their resident levels/s (`tune tex_resident`): descriptors {}, left whole for a different layout {}", tr[0], tr[1]);
+            }
             let mv: [u64; 5] = std::array::from_fn(|i| render::MOVE_STATS[i].swap(0, Ordering::Relaxed));
             if mv.iter().any(|&v| v != 0) {
                 crate::info!("image block moves/s (`tune block_move`): images {} ({} MiB), blocks taken on {}, passes skipped for other renderers' open work {}, moves failed {}", mv[0], mv[1] >> 20, mv[2], mv[3], mv[4]);

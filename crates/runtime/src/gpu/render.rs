@@ -1744,6 +1744,52 @@ static FRAME_FIRST_UPLOADS: std::sync::atomic::AtomicU64 = std::sync::atomic::At
 /// open work, deferred textures whose guest data changed first (uploaded
 /// whole at their next use), completions that failed.
 pub static MIP_DEFER_STATS: [std::sync::atomic::AtomicU64; 8] = [const { std::sync::atomic::AtomicU64::new(0) }; 8];
+/// `tune tex_resident`: `t`'s levels from BASE_LEVEL on as a texture of their
+/// own -- the descriptor, and that level's offset from `t`'s base -- when their
+/// layout in the chain is that texture's, level by level (2D textures of one
+/// slice with BASE_LEVEL above 0).
+fn resident_layout(t: &Tsharp) -> Option<(Tsharp, u64)> {
+    let b = t.base_level;
+    if b == 0 || b > t.last_level || t.ty != desc::T_2D || t.total_layers() != 1 || t.base_array != 0 {
+        return None;
+    }
+    // (Block-compressed: the title's streamed textures, never GPU-written.)
+    if !(35..=41).contains(&t.dfmt) {
+        return None;
+    }
+    if resources::texture_levels(t) != t.last_level + 1 {
+        return None;
+    }
+    let chain = resources::texture_layout(t, 1);
+    let top = *chain.get(b as usize)?;
+    let (w, h) = ((t.width >> b).max(1), (t.height >> b).max(1));
+    let r = Tsharp { base: t.base + top.offset, width: w, height: h, pitch: (t.pitch.max(t.width) >> b).max(w), base_level: 0, last_level: t.last_level - b, ..*t };
+    let own = resources::texture_layout(&r, 1);
+    let same = own.len() + b as usize == chain.len()
+        && own.iter().zip(&chain[b as usize..]).all(|(l, c)| {
+            l.offset + top.offset == c.offset && l.width == c.width && l.height == c.height && l.pitch == c.pitch && l.pheight == c.pheight && l.slice_bytes == c.slice_bytes && l.slices == c.slices && l.mode.array == c.mode.array && l.mode.micro == c.mode.micro
+        });
+    if !same {
+        TEX_RESIDENT_STATS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        if N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 12 {
+            let d = |v: &[tiling::MipLevel]| v.iter().take(3).map(|l| format!("+{:#x} {}x{} p{} ph{} {:?}", l.offset, l.width, l.height, l.pitch, l.pheight, l.mode.array)).collect::<Vec<_>>().join(", ");
+            crate::info!("tex_resident: {:#x} {}x{} dfmt {} pitch {} levels {}..{} tiling {} pow2 {} left whole: the chain's levels [{}] against [{}]", t.base, t.width, t.height, t.dfmt, t.pitch, b, t.last_level, t.tiling_index, t.pow2_pad, d(&chain[b as usize..]), d(&own));
+        }
+        return None;
+    }
+    Some((r, top.offset))
+}
+
+/// `tune tex_resident`: frames a descriptor's decision is kept for (~10 s at
+/// 60 fps; a texture streamed in or out shows as another descriptor).
+const RESIDENT_REDECIDE: u64 = 600;
+
+/// `tune tex_resident` (SOTC_PERF, per second): descriptors taken as the
+/// texture of their resident levels (decisions, once per descriptor and
+/// mapping generation), and those left whole because the resident levels'
+/// layout differed from a texture of their size.
+pub static TEX_RESIDENT_STATS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 /// `tune img_unlocked` (SOTC_PERF): textures' images made without the
 /// shared state, and those another renderer made meanwhile (ours dropped).
 pub static IMG_UNLOCK_STATS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
@@ -4969,6 +5015,9 @@ pub struct Renderer {
     /// `tune tex_memo`: by (T#, load-only) the view the guest-memory path
     /// returned (`MemoEntry`); and the lookups it served (SOTC_PERF).
     tex_memo: FastMap<(Tsharp, bool), MemoEntry>,
+    /// `tune tex_resident`: by descriptor, the texture of its resident levels
+    /// (`resident_tsharp`), with the frame it was decided in.
+    resident_memo: FastMap<Tsharp, (u64, Option<Tsharp>)>,
     /// The epoch `tex_memo`'s entries belong to (the validation epoch, with
     /// `tex_memo 2` the CPU epoch) and the mode: cleared when either moves
     /// (older entries cannot match).
@@ -7913,6 +7962,7 @@ impl Renderer {
         push_layouts: FastSet::default(),
         tex_path_hits: (0, 0),
         tex_memo: FastMap::default(),
+        resident_memo: FastMap::default(),
         tex_memo_epoch: u64::MAX,
         tex_memo_mode: 0,
         memo_seen: smallvec::SmallVec::new(),
@@ -11133,6 +11183,13 @@ impl Renderer {
                 return self.texture(&sub, storage, load_only);
             }
         }
+        // (`tune tex_resident`: a streamed texture as the texture of its
+        // resident levels; that descriptor's BASE_LEVEL is 0.)
+        if !storage && t.base_level != 0 {
+            if let Some(r) = self.resident_tsharp(t) {
+                return self.texture(&r, storage, load_only);
+            }
+        }
         if !shader_stats() {
             let r = self.texture_inner(t, storage, load_only);
             self.tex_log(t, storage, &r);
@@ -11187,6 +11244,61 @@ impl Renderer {
             }
         }
         r
+    }
+
+    /// `tune tex_resident`: the descriptor of a streamed texture's resident
+    /// levels when the title left its finest levels unmapped -- BASE_LEVEL b
+    /// above 0, the guest page at the base reserved or unmapped, level b's
+    /// mapped: the base moved to level b, the sizes halved b times, levels
+    /// 0..=LAST_LEVEL-b. SotC streams most of its 2048x2048 textures without
+    /// their top level (the title's own dump, `con tx_dump_stats`: ~1,000 of
+    /// ~2,000 at the second level, run 20261112-195535; 362,231 of the
+    /// lookups of run 20261112-132457 were 2048x2048 views of levels 1..11):
+    /// images of all levels held and uploaded that level as zeros, 75% of the
+    /// bytes. Sampling is the same: Vulkan takes LOD, size queries and the
+    /// sampler's clamps from a view's base level. Only 2D textures of one
+    /// slice whose resident levels lie as a texture of their size would
+    /// (checked level by level), with no GPU-written image at the base (a
+    /// render target's mip chain stays one image; block-compressed formats
+    /// alone, which nothing renders). Decided once per descriptor and again
+    /// after `RESIDENT_REDECIDE` frames: by mapping generation it was decided
+    /// ~20,000 times a second at the Shrine (the title maps and unmaps memory
+    /// all the time; run 20261112-210930).
+    fn resident_tsharp(&mut self, t: &Tsharp) -> Option<Tsharp> {
+        if crate::tune::get(crate::tune::TEX_RESIDENT) == 0 {
+            return None;
+        }
+        let frame = super::FRAMES.load(std::sync::atomic::Ordering::Relaxed);
+        if let Some(&(at, r)) = self.resident_memo.get(t) {
+            if frame.wrapping_sub(at) < RESIDENT_REDECIDE {
+                return r;
+            }
+        }
+        let r = self.resident_tsharp_now(t);
+        if self.resident_memo.len() >= 1 << 14 {
+            self.resident_memo.clear();
+        }
+        self.resident_memo.insert(*t, (frame, r));
+        if r.is_some() {
+            TEX_RESIDENT_STATS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        r
+    }
+
+    fn resident_tsharp_now(&mut self, t: &Tsharp) -> Option<Tsharp> {
+        let (r, off) = resident_layout(t)?;
+        {
+            let st = crate::mem::map_read();
+            let unmapped = |a: u64| st.find(a).is_none_or(|v| v.kind == crate::mem::VmaKind::Reserved);
+            if !unmapped(t.base) || unmapped(t.base + off) {
+                return None;
+            }
+        }
+        let im = img!(self);
+        if im.by_base.get(&t.base).is_some_and(|ks| ks.iter().any(|k| im.images.get(k).is_some_and(|i| i.gpu_written))) {
+            return None;
+        }
+        Some(r)
     }
 
     fn texture_inner(&mut self, t: &Tsharp, storage: bool, load_only: bool) -> Result<vk::ImageView, String> {
@@ -23539,6 +23651,31 @@ mod tests {
         assert_eq!(evict_age(3, 60.0), 225);
         assert_eq!(evict_age(0, 60.0), 40500);
         assert_eq!(evict_age(7, 8.0), 30);
+    }
+
+    #[test]
+    fn streamed_textures_resident_levels_lie_as_a_texture_of_their_size() {
+        // (SotC's streamed textures: 2048x2048 BC1 / BC5 in tile mode 13,
+        // levels 1..11 or 2..11 resident.)
+        for dfmt in [35u8, 39] {
+            for b in 1..=3u32 {
+                let t = Tsharp { base: 0x10_4000_0000, dfmt, nfmt: 9, width: 2048, height: 2048, depth: 1, pitch: 2048, dst_sel: 0xFAC, base_level: b, last_level: 11, tiling_index: 13, pow2_pad: true, ty: desc::T_2D, base_array: 0, last_array: 0 };
+                let (r, off) = resident_layout(&t).expect("resident levels as a texture");
+                let chain = resources::texture_layout(&t, 1);
+                assert_eq!(off, chain[b as usize].offset);
+                assert_eq!((r.base, r.width, r.height, r.base_level, r.last_level), (t.base + off, 2048 >> b, 2048 >> b, 0, 11 - b));
+                // (The image of the resident levels: a quarter of the bytes
+                // per level left out.)
+                let own: u64 = resources::texture_layout(&r, 1).iter().map(|l| l.slice_bytes).sum();
+                let all: u64 = chain.iter().map(|l| l.slice_bytes).sum();
+                assert!(own * 3 < all, "{own} of {all}");
+            }
+        }
+        // (Nothing for a descriptor from level 0, a cube or an array.)
+        let t = Tsharp { base: 0x10_4000_0000, dfmt: 35, nfmt: 9, width: 2048, height: 2048, depth: 1, pitch: 2048, dst_sel: 0xFAC, base_level: 0, last_level: 11, tiling_index: 13, pow2_pad: true, ty: desc::T_2D, base_array: 0, last_array: 0 };
+        assert!(resident_layout(&t).is_none());
+        assert!(resident_layout(&Tsharp { base_level: 1, ty: desc::T_CUBE, ..t }).is_none());
+        assert!(resident_layout(&Tsharp { base_level: 1, ty: desc::T_2D_ARRAY, depth: 4, last_array: 3, ..t }).is_none());
     }
 
     #[test]

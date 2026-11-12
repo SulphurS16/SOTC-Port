@@ -2377,8 +2377,22 @@ pub const PAR_MERGE_US: usize = 371;
 /// of its own -- an empty one if none is open -- to take the chunks' held
 /// batches at once (`SOTC_PAR_MERGE_CARRY`, 1; `render::carry_held`).
 pub const PAR_MERGE_CARRY: usize = 372;
+/// A streamed texture whose finest levels the title left unmapped (its
+/// descriptor's BASE_LEVEL above 0 over reserved memory: most of SotC's
+/// 2048x2048 textures stand at their second level) is taken as the texture
+/// of its resident levels -- its image holds those alone, where it held
+/// levels from 0 whose top, never sampled, was uploaded as zeros (75% of a
+/// texture's bytes for one level). Only where the resident levels' layout in
+/// the chain is that of a texture of their size, level by level, and no
+/// GPU-written image stands at the base (`SOTC_TEX_RESIDENT`, 0: off since
+/// 2026-11-12 -- with it textures took ~1.5 GiB less VRAM and first uploads
+/// carried no zero levels (95% of their bytes had been views starting above
+/// level 0), but frame replays against full chains differed beyond the
+/// scene's noise and two device losses came in its first hour of play;
+/// LOG 2026-11-12 evening; `render::resident_tsharp`).
+pub const TEX_RESIDENT: usize = 373;
 
-const TABLE: [(&str, &str, i64); 373] = [
+const TABLE: [(&str, &str, i64); 374] = [
     ("inbatch", "SOTC_INBATCH_WAITS", 1),
     ("batch_max", "SOTC_BATCH_MAX", 128),
     ("batch_idle", "SOTC_BATCH_IDLE", 64),
@@ -2752,6 +2766,7 @@ const TABLE: [(&str, &str, i64); 373] = [
     ("par_merge", "SOTC_PAR_MERGE", 1),
     ("par_merge_us", "SOTC_PAR_MERGE_US", 1000),
     ("par_merge_carry", "SOTC_PAR_MERGE_CARRY", 1),
+    ("tex_resident", "SOTC_TEX_RESIDENT", 0),
 ];
 const UNSET: i64 = i64::MIN;
 static VALUES: [AtomicI64; TABLE.len()] = [const { AtomicI64::new(UNSET) }; TABLE.len()];
