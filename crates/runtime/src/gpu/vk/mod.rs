@@ -270,11 +270,19 @@ pub fn report_device_lost() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| unsafe {
         let Some(c) = try_ctx() else { return };
-        // (The fault query itself crashed this driver after each of three
-        // device losses, nvoglv64.dll+0xe8707c: only with SOTC_GPU_DIAG.)
-        let query = std::env::var("SOTC_GPU_DIAG").is_ok_and(|v| v != "0");
+        // (The fault query itself crashed this driver after each of four
+        // device losses, nvoglv64.dll+0xe8707c, a write through a null
+        // pointer -- October 2026's driver, and again on 2026-11-12, run
+        // 20261112-034358: only with SOTC_GPU_DIAG (after the checkpoints,
+        // logged and flushed below), or SOTC_FAULT_QUERY=1 for the query
+        // alone -- development sessions, for a later driver -- and not while
+        // a save is being written: a crash here would cut it.)
+        let diag = std::env::var("SOTC_GPU_DIAG").is_ok_and(|v| v != "0");
+        let query = (diag || std::env::var("SOTC_FAULT_QUERY").is_ok_and(|v| v == "1")) && !crate::hle::libs::savedata::writing();
         if !query {
-            crate::error!("device lost (SOTC_GPU_DIAG=1 for the driver's fault report and checkpoints)");
+            crate::error!("device lost (SOTC_GPU_DIAG=1 for the driver's fault report and checkpoints, SOTC_FAULT_QUERY=1 for the report alone)");
+        } else {
+            crate::error!("device lost: asking the driver for its fault report (the query has crashed this driver at every loss so far)");
         }
         if let Some(cp) = &c.checkpoints {
             let notes = DIAG_NOTES.lock();

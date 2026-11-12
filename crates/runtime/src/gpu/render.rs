@@ -4374,8 +4374,10 @@ pub(super) struct BatchCtx {
     /// (`tune vbind_fast`).
     mirror_used_id: u64,
     /// Device-ring copies of shader-written buffers to copy back to guest
-    /// memory after the current command: (ring offset, guest buffer, offset, size).
-    gpu_wb: Vec<(u64, vk::Buffer, u64, u64)>,
+    /// memory after the current command: (their buffer -- the device ring
+    /// or one of their own, `written_copy_room` --, its offset, guest
+    /// buffer, offset, size).
+    gpu_wb: Vec<(vk::Buffer, u64, vk::Buffer, u64, u64)>,
     /// Linear images the current command stores to, written back to guest
     /// memory after it for the title's CPU reads (`note_readback`).
     readback: Vec<ImageKey>,
@@ -4497,8 +4499,10 @@ pub(super) struct BatchCtx {
     /// `SLOTS` for small rings).
     ring_segs: usize,
     /// Segments of `dring`, used in turn by batch number (`tune dring_segs`;
-    /// `SLOTS` for small rings), and how many it may be divided into (each
-    /// at least `DEV_RING_SIZE / SLOTS`). A segment's data stays intact until
+    /// `SLOTS` for small rings), and how many it may be divided into (the
+    /// graphics context's up to `MAX_SLOTS`, for `tune slots`; a binding
+    /// larger than a segment takes a buffer of its own, `written_copy_room`).
+    /// A segment's data stays intact until
     /// the batch `dring_segs` later: copies there can be forwarded from that
     /// long (`forward_oldest`); its previous user has finished on the GPU by
     /// then (slots wait for the batch `SLOTS` back).
@@ -4921,6 +4925,13 @@ pub struct Renderer {
     tile_map_bytes: u64,
     pub evicted: (u64, u64),
     retired: Vec<(u64, Retired)>,
+    /// Written bindings' buffers of their own (`written_copy_room`) by the
+    /// batch that wrote them (`open_seq` until its submission numbers it).
+    /// Forwards may read a batch's device copies until its completion is
+    /// harvested -- any renderer's open batch may have taken one --, so
+    /// once it is, they are retired like shared objects (`retire_shared`,
+    /// in `free_retired`): after every batch open then.
+    own_bufs: Vec<(u64, vk::Buffer, vk::DeviceMemory)>,
     /// `tune fwd_verify`: this renderer's open batch's ring copies made
     /// from `upload_late` forwards, checked when it completes.
     fwd_checks: Vec<FwdCheck>,
@@ -6208,10 +6219,27 @@ fn dring_segs_default(c: &super::vk::Ctx) -> usize {
     if local >= 12 << 30 { 2 * SLOTS } else { SLOTS }
 }
 
+/// The graphics renderer's device ring: `DEV_RING_SIZE` per `SLOTS`
+/// segments (`dring_segs_default`: twice that on cards of 12 GiB or more);
+/// on smaller cards half of it. Over the soak of run 20261112-023203 its
+/// segments' peak use was 7 MiB median and 39 MiB at the 99th percentile of
+/// 1,298 reports (76 at most, twice a session a full one), while colossus 15
+/// ran at 85% of this 8 GB card's budget and evicted textures it needed
+/// again within seconds (made again 8 GiB in 23 minutes). Bindings larger
+/// than a segment take a buffer of their own (`written_copy_room`).
+/// `SOTC_DRING_MIB=<n>` (64..2048) sets it.
+fn dring_bytes(c: &super::vk::Ctx) -> u64 {
+    if let Some(n) = std::env::var("SOTC_DRING_MIB").ok().and_then(|v| v.trim().parse::<u64>().ok()) {
+        return n.clamp(64, 2048) << 20;
+    }
+    let segs = dring_segs_default(c);
+    if segs > SLOTS { resources::DEV_RING_SIZE / SLOTS as u64 * segs as u64 } else { resources::DEV_RING_SIZE / 2 }
+}
+
 pub fn init() -> Result<(), String> {
     let c = ctx();
     unsafe {
-        let dring_bytes = resources::DEV_RING_SIZE / SLOTS as u64 * dring_segs_default(c) as u64;
+        let dring_bytes = dring_bytes(c);
         let cx = new_batch_ctx(c, resources::RING_SIZE, dring_bytes, resources::BAR_RING_SIZE, false, SLOTS)?;
         crate::info!("device ring: {} MiB in {} segments", dring_bytes >> 20, cx.dring_segs);
         let slots = &cx.slots;
@@ -7686,6 +7714,7 @@ impl Renderer {
         tile_map_bytes: 0,
         evicted: (0, 0),
         retired: Vec::new(),
+        own_bufs: Vec::new(),
         fwd_checks: Vec::new(),
         next_trim: 0,
         pressure: 0,
@@ -7856,6 +7885,19 @@ impl Renderer {
             }
         }
         let done = *DONE.lock();
+        // (Own buffers of written bindings whose batch is harvested: no
+        // forward can take them now; retired after the batches open now.)
+        if self.own_bufs.iter().any(|o| o.0 <= done) {
+            let mut i = 0;
+            while i < self.own_bufs.len() {
+                if self.own_bufs[i].0 <= done {
+                    let (_, b, m) = self.own_bufs.swap_remove(i);
+                    self.retire_shared(self.open_seq, Retired::Buffer(b, m));
+                } else {
+                    i += 1;
+                }
+            }
+        }
         // (Shared objects whose batches - both renderers' - have completed:
         // moved to this renderer's list, freed below.)
         if multi_inst() && mem!(self).shared_retired.iter().any(|(m, _)| m.iter().all(|&s| s <= done)) {
@@ -8199,6 +8241,9 @@ impl Renderer {
         noted.clear();
         self.cx.pending_noted = noted;
         for r in self.retired.iter_mut().filter(|r| r.0 == open) {
+            r.0 = seq;
+        }
+        for r in self.own_bufs.iter_mut().filter(|r| r.0 == open) {
             r.0 = seq;
         }
         img!(self).open_bases[self.inst as usize].clear();
@@ -9745,8 +9790,8 @@ impl Renderer {
         if !self.cx.gpu_wb.is_empty() {
             self.end_rendering();
             full_barrier!(self);
-            for (dev_off, zbuf, zoff, size) in std::mem::take(&mut self.cx.gpu_wb) {
-                unsafe { REC.cmd_copy_buffer(self.cx.cmd, self.cx.dring.buffer, zbuf, &[vk::BufferCopy { src_offset: dev_off, dst_offset: zoff, size }]) };
+            for (dev_buf, dev_off, zbuf, zoff, size) in std::mem::take(&mut self.cx.gpu_wb) {
+                unsafe { REC.cmd_copy_buffer(self.cx.cmd, dev_buf, zbuf, &[vk::BufferCopy { src_offset: dev_off, dst_offset: zoff, size }]) };
             }
             unordered!(self);
             self.mark(|| "written buffer write-back copies (GPU)".into());
@@ -15351,17 +15396,17 @@ impl Renderer {
                                 // command, both as bulk copies on the GPU
                                 // timeline (shader stores into host memory crawl).
                                 bpath = 7;
-                                let dev_off = self.cx.dring.alloc(size).ok_or("device ring full")?;
+                                let (dev_buf, dev_off) = self.written_copy_room(size)?;
                                 self.end_rendering();
                                 full_barrier!(self);
-                                unsafe { REC.cmd_copy_buffer(self.cx.cmd, zbuf, self.cx.dring.buffer, &[vk::BufferCopy { src_offset: zoff, dst_offset: dev_off, size }]) };
+                                unsafe { REC.cmd_copy_buffer(self.cx.cmd, zbuf, dev_buf, &[vk::BufferCopy { src_offset: zoff, dst_offset: dev_off, size }]) };
                                 unordered!(self);
-                                self.cx.gpu_wb.push((dev_off, zbuf, zoff, size));
+                                self.cx.gpu_wb.push((dev_buf, dev_off, zbuf, zoff, size));
                                 self.push_zc_write(base, size);
                                 mem!(self).writes.note_gpu_write(base, size);
                                 self.note_pending_gpu_write(base, size);
                                 self.mark(|| "written buffer setup copy".into());
-                                infos.push((b.binding, vk::DescriptorType::STORAGE_BUFFER, Info::Buf(vk::DescriptorBufferInfo { buffer: self.cx.dring.buffer, offset: dev_off, range: size.next_multiple_of(4) })));
+                                infos.push((b.binding, vk::DescriptorType::STORAGE_BUFFER, Info::Buf(vk::DescriptorBufferInfo { buffer: dev_buf, offset: dev_off, range: size.next_multiple_of(4) })));
                                 continue;
                             }
                         }
@@ -15427,7 +15472,7 @@ impl Renderer {
                         let forwarded = self.cx.upload_forwarded;
                         let hoisted = self.cx.upload_hoisted;
                         self.flush_forwards();
-                        let dev_off = self.cx.dring.alloc(size).ok_or("device ring full")?;
+                        let (dev_buf, dev_off) = self.written_copy_room(size)?;
                         let region = vk::BufferCopy { src_offset: off, dst_offset: dev_off, size };
                         if !forwarded && crate::tune::get(crate::tune::PROLOGUE) != 0 {
                             // (The guest data as copied now, into a range
@@ -15437,13 +15482,13 @@ impl Renderer {
                             if hoisted {
                                 prologue_barrier(pro);
                             }
-                            unsafe { REC.cmd_copy_buffer(pro, self.cx.ring.buffer, self.cx.dring.buffer, &[region]) };
+                            unsafe { REC.cmd_copy_buffer(pro, self.cx.ring.buffer, dev_buf, &[region]) };
                         } else {
                             self.end_rendering();
                             if forwarded {
                                 full_barrier!(self);
                             }
-                            unsafe { REC.cmd_copy_buffer(self.cx.cmd, self.cx.ring.buffer, self.cx.dring.buffer, &[region]) };
+                            unsafe { REC.cmd_copy_buffer(self.cx.cmd, self.cx.ring.buffer, dev_buf, &[region]) };
                             unordered!(self);
                         }
                         // (`tune wb_exact`: the copy-out beside the upload,
@@ -15452,13 +15497,13 @@ impl Renderer {
                             Some(h) => (h, off),
                             None => (off, u64::MAX),
                         };
-                        self.push_writeback(PendingWrite { base, size, host_off, dev_off, dev_buf: self.cx.dring.buffer, mirror: false, bits: None, snap, diff: None });
+                        self.push_writeback(PendingWrite { base, size, host_off, dev_off, dev_buf, mirror: false, bits: None, snap, diff: None });
                         let tn = bpart(10, t0);
                         mem!(self).writes.note_gpu_write(base, size);
                         self.note_pending_gpu_write(base, size);
                         self.mark(|| "written buffer setup copy".into());
                         bpart(26, tn);
-                        infos.push((b.binding, vk::DescriptorType::STORAGE_BUFFER, Info::Buf(vk::DescriptorBufferInfo { buffer: self.cx.dring.buffer, offset: dev_off, range: size.next_multiple_of(4) })));
+                        infos.push((b.binding, vk::DescriptorType::STORAGE_BUFFER, Info::Buf(vk::DescriptorBufferInfo { buffer: dev_buf, offset: dev_off, range: size.next_multiple_of(4) })));
                     }
                     BindingKind::Image(i) | BindingKind::StorageImage(i) => {
                         let ResolvedRes::Image(t) = &p.resources[i] else { return Err("binding/resource mismatch".into()) };
@@ -19422,6 +19467,30 @@ impl Renderer {
     /// makes descriptor writing retry the command once in a new batch (or the
     /// early validation submit first) instead of declining to the CPU
     /// detiler (~150 ms for a 64 MiB shadow map). None: decline.
+    /// Device-local room for a written buffer binding's working copy: the
+    /// device ring's; when the current segment lacks it, a "device ring
+    /// full" error makes descriptor writing retry the command in a new
+    /// batch; when not even an empty segment holds it (bindings go up to 64
+    /// MiB, the segments of a smaller card's ring are ~42, `dring_bytes`) or
+    /// the retry still found no room, a buffer of its own (its end-of-batch
+    /// copy and any forward read it by `dev_buf`), kept until no forward can
+    /// take it (`own_bufs`). Rare: large aligned written bindings go to the
+    /// VRAM mirror; here come small, misaligned and scatter ones and extents
+    /// over `VCACHE_MAX` (clamped to 64 MiB).
+    fn written_copy_room(&mut self, size: u64) -> Result<(vk::Buffer, u64), String> {
+        if let Some(off) = self.cx.dring.alloc(size) {
+            return Ok((self.cx.dring.buffer, off));
+        }
+        if !self.cx.desc_retry && size + 4096 <= self.cx.dring.segment_size() {
+            return Err("device ring full".into());
+        }
+        let (b, m) = ctx().device_buffer(size.next_multiple_of(256), vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST)?;
+        self.own_bufs.push((self.open_seq, b, m));
+        DRING_OWN[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        DRING_OWN[1].fetch_add(size, std::sync::atomic::Ordering::Relaxed);
+        Ok((b, 0))
+    }
+
     fn dring_for_detile(&mut self, bytes: u64) -> Result<Option<u64>, String> {
         if self.cx.dring.remaining() >= bytes + 4096 {
             return Ok(self.cx.dring.alloc(bytes));
@@ -22857,6 +22926,12 @@ pub static REUPLOAD_NOW: std::sync::atomic::AtomicI64 = std::sync::atomic::Atomi
 /// command's retry in a fresh batch still found no room in the ring
 /// (`upload_texture`; before 2026-11-08 the draw was skipped).
 pub static RETRY_OWN_STAGING: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Written buffer bindings whose working copy took a buffer of its own
+/// (`written_copy_room`: not even an empty device-ring segment held it, or
+/// the command's retry in a fresh batch found no room): [count, bytes], all
+/// renderers, since the start.
+pub static DRING_OWN: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
 /// SOTC_PERF: the title's file reads into guest memory (start, end, when),
 /// the newest last, for `IO_LEAD`.

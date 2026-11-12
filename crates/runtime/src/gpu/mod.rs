@@ -1320,7 +1320,15 @@ fn gfx_thread() {
                 crate::info!("buffer copies: written {} MiB, misaligned {} MiB, pending writes {} MiB, indices {} MiB; read-only copies reused {} times ({} MiB; {} made by an earlier batch); read-only copies into the BAR ring {} ({} MiB; {} to the host ring for want of room); index data from the mirror {} draws ({} MiB)", ub[0] >> 20, ub[1] >> 20, ub[2] >> 20, ub[3] >> 20, r.upload_reused.0, r.upload_reused.1 >> 20, r.upload_xreused, r.bar_uploads.0, r.bar_uploads.1 >> 20, r.bar_uploads.2, r.index_mirrored.0, r.index_mirrored.1 >> 20);
                 crate::info!("render targets (de)tiled on the GPU: reloads {}, write-backs {}; linear images written back for CPU reads {} ({} on the CPU); textures detiled on the GPU {} (8-bit surfaces {}); ring-full retries {}; texture uploads staged in a buffer of their own {} ({} in a retry the ring could not take, all renderers)", r.gpu_remaps[0], r.gpu_remaps[1], r.readbacks()[0] + r.readbacks()[1], r.readbacks()[0], r.gpu_tex_uploads, render::GATHER8_UPLOADS.load(Ordering::Relaxed), r.ring_retries, r.own_staging, render::RETRY_OWN_STAGING.load(Ordering::Relaxed));
                 let ((hp, hs), (dp, ds)) = r.ring_peaks();
-                crate::info!("rings since last report: host peak {} of {} MiB per segment, device peak {} of {} MiB", hp >> 20, hs >> 20, dp >> 20, ds >> 20);
+                crate::info!(
+                    "rings since last report: host peak {} of {} MiB per segment, device peak {} of {} MiB; written bindings in a buffer of their own (the device ring's segment too small or full in a retry) {} ({} MiB) so far",
+                    hp >> 20,
+                    hs >> 20,
+                    dp >> 20,
+                    ds >> 20,
+                    render::DRING_OWN[0].load(Ordering::Relaxed),
+                    render::DRING_OWN[1].load(Ordering::Relaxed) >> 20
+                );
                 let mips: Vec<String> = render::GPU_MIP_STAT_NAMES.iter().zip(render::GPU_MIP_STATS.iter()).map(|(n, v)| format!("{n} {}", v.load(Ordering::Relaxed))).collect();
                 crate::info!("GPU mip-chain/BC texture path: {}; sources read from their host-ring copy (`tune detile_ring_src`) {}", mips.join(", "), render::DETILE_RING_SOURCES.load(Ordering::Relaxed));
                 if crate::tune::get(crate::tune::FWD_VERIFY) != 0 {
