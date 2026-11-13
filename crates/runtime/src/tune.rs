@@ -2391,8 +2391,19 @@ pub const PAR_MERGE_CARRY: usize = 372;
 /// scene's noise and two device losses came in its first hour of play;
 /// LOG 2026-11-12 evening; `render::resident_tsharp`).
 pub const TEX_RESIDENT: usize = 373;
+/// A streamed texture's top levels the title left unmapped (its descriptor's
+/// BASE_LEVEL b above 0 over a reserved base page) are not uploaded: its
+/// image keeps every level and its views as before, the upload starts at
+/// level b (`render::unmapped_top_levels`; no view clamp -- the descriptor
+/// views from level b on --, the image notes them, `skipped_top`). They were
+/// uploaded as zeros -- 95% of
+/// the first-upload bytes of a 105-minute soak were such textures, 75% of a
+/// 2048x2048 texture's bytes for one level. An image viewed from above its
+/// skipped levels later -- they came in -- is uploaded again whole
+/// (`SOTC_TEX_SKIP_TOP`, 1; 0: every level, as before).
+pub const TEX_SKIP_TOP: usize = 374;
 
-const TABLE: [(&str, &str, i64); 374] = [
+const TABLE: [(&str, &str, i64); 375] = [
     ("inbatch", "SOTC_INBATCH_WAITS", 1),
     ("batch_max", "SOTC_BATCH_MAX", 128),
     ("batch_idle", "SOTC_BATCH_IDLE", 64),
@@ -2767,6 +2778,7 @@ const TABLE: [(&str, &str, i64); 374] = [
     ("par_merge_us", "SOTC_PAR_MERGE_US", 1000),
     ("par_merge_carry", "SOTC_PAR_MERGE_CARRY", 1),
     ("tex_resident", "SOTC_TEX_RESIDENT", 0),
+    ("tex_skip_top", "SOTC_TEX_SKIP_TOP", 1),
 ];
 const UNSET: i64 = i64::MIN;
 static VALUES: [AtomicI64; TABLE.len()] = [const { AtomicI64::new(UNSET) }; TABLE.len()];

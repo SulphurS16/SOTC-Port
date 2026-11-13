@@ -1785,6 +1785,28 @@ fn resident_layout(t: &Tsharp) -> Option<(Tsharp, u64)> {
 /// 60 fps; a texture streamed in or out shows as another descriptor).
 const RESIDENT_REDECIDE: u64 = 600;
 
+/// `tune tex_skip_top`: how many top levels of texture `t` (`levels`, its
+/// chain) need no upload -- BASE_LEVEL b of a 2D texture of one slice whose
+/// base page the title left reserved or unmapped while level b's first page
+/// is mapped: its streamed textures without their top levels. 0 otherwise.
+fn unmapped_top_levels(t: &Tsharp, levels: &[tiling::MipLevel]) -> usize {
+    let b = t.base_level as usize;
+    if b == 0 || b >= levels.len() || t.ty != desc::T_2D || t.total_layers() != 1 || crate::tune::get(crate::tune::TEX_SKIP_TOP) == 0 {
+        return 0;
+    }
+    let st = crate::mem::map_read();
+    let unmapped = |a: u64| st.find(a).is_none_or(|v| v.kind == crate::mem::VmaKind::Reserved);
+    if !unmapped(t.base) || unmapped(t.base + levels[b].offset) {
+        return 0;
+    }
+    b
+}
+
+/// `tune tex_skip_top` (SOTC_PERF, per second): uploads that left unmapped
+/// top levels out and the bytes they did not upload; images uploaded again
+/// whole because a view wanted levels they had left out.
+pub static TEX_SKIP_STATS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
 /// `tune tex_resident` (SOTC_PERF, per second): descriptors taken as the
 /// texture of their resident levels (decisions, once per descriptor and
 /// mapping generation), and those left whole because the resident levels'
@@ -11580,6 +11602,21 @@ impl Renderer {
                 LATER_BORN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
         }
+        // (`tune tex_skip_top`: an image uploaded without the top levels the
+        // title had left unmapped, viewed now from above them -- they came
+        // in since: uploaded again, from the levels this view starts at. A
+        // deferral's clamp is `partial`'s to lift, `complete_levels`.)
+        let skipped_view = {
+            let im = img!(self);
+            im.images.get(&key).is_some_and(|i| i.skipped_top > view_level && !i.gpu_written && i.validated.is_some()) && !im.partial.contains_key(&key)
+        };
+        if skipped_view && !storage {
+            let i = img!(self).images.get_mut(&key).unwrap();
+            i.validated = None;
+            i.upload_batch = u64::MAX;
+            i.cpu_checked = u64::MAX;
+            TEX_SKIP_STATS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
         let mut needs_upload = {
             let img = &img!(self).images[&key];
             !img.gpu_written && img.upload_batch != batch
@@ -11680,6 +11717,7 @@ impl Renderer {
             } else if changed {
                 self.upload_texture(key, t, depth_layers.max(1))?;
                 img!(self).images.get_mut(&key).unwrap().uploaded_hash = h;
+                img!(self).images.get_mut(&key).unwrap().skipped_top = 0;
                 // (Every level is there now: `tune mip_defer`'s clamp goes.)
                 img!(self).partial.remove(&key);
                 self.set_min_lod(key, 0);
@@ -19227,7 +19265,16 @@ impl Renderer {
         // one's top levels come in later frames.)
         // (Not where this descriptor views deferred levels alone: the lookup
         // would bring them at once.)
-        let lo = self.mip_defer_levels(key, &levels, layers, eb, since.is_none() && t.last_level as usize >= crate::tune::get(crate::tune::MIP_DEFER).max(0) as usize);
+        // (`tune tex_skip_top`: levels the title left unmapped are not
+        // uploaded -- nor counted as this frame's upload bytes.)
+        let skip = unmapped_top_levels(t, &levels);
+        let lo = self.mip_defer_levels(key, &levels, layers, eb, since.is_none() && t.last_level as usize >= crate::tune::get(crate::tune::MIP_DEFER).max(0) as usize, skip);
+        let lo = lo.max(skip);
+        if skip > 0 {
+            use std::sync::atomic::Ordering::Relaxed;
+            TEX_SKIP_STATS[0].fetch_add(1, Relaxed);
+            TEX_SKIP_STATS[1].fetch_add(levels[..skip].iter().map(|l| l.slice_bytes * layers as u64).sum(), Relaxed);
+        }
         if !self.gpu_upload_levels(key, t, &levels, layers, bpp, block, bytes, lo, levels.len())? {
             if lo > 0 {
                 // (Not deferred after all: its bytes no longer count.)
@@ -19244,12 +19291,15 @@ impl Renderer {
         img.upload_batch = batch;
         img.validated = Some(stamp);
         img.cpu_checked = cpu_epoch;
-        if lo > 0 {
+        // (`tune tex_skip_top`: the levels left out need no clamp -- this
+        // descriptor views from `skip` on --, only a deferral beyond them.)
+        img.skipped_top = skip as u32;
+        if lo > skip {
             img!(self).partial.insert(key, (*t, lo as u32, stamp));
         } else {
             img!(self).partial.remove(&key);
         }
-        self.set_min_lod(key, lo as u32);
+        self.set_min_lod(key, if lo > skip { lo as u32 } else { 0 });
         Ok(true)
     }
 
@@ -19439,17 +19489,20 @@ impl Renderer {
     /// streaming burst of 300-340 new textures (~700 MB) held the GPU
     /// 154-194 ms over a link of ~5 GB/s (run 20261108-192014); a 2048x2048
     /// texture's level 0 is 75% of its bytes. 0: all levels now.
-    fn mip_defer_levels(&mut self, key: ImageKey, levels: &[tiling::MipLevel], layers: u32, eb: u64, first: bool) -> usize {
+    fn mip_defer_levels(&mut self, key: ImageKey, levels: &[tiling::MipLevel], layers: u32, eb: u64, first: bool, unmapped: usize) -> usize {
         use std::sync::atomic::Ordering::Relaxed;
         if !first {
             return 0;
         }
+        // (`unmapped`: top levels `tune tex_skip_top` leaves out -- neither
+        // uploaded now nor deferred; a deferral reaching no further changes
+        // nothing.)
         let lin = |l: &tiling::MipLevel| l.width as u64 * l.height as u64 * eb * layers as u64;
-        let total: u64 = levels.iter().map(lin).sum();
+        let total: u64 = levels.iter().skip(unmapped).map(lin).sum();
         let k = crate::tune::get(crate::tune::MIP_DEFER).clamp(0, 4) as usize;
-        let skipped: u64 = levels.iter().take(k).map(lin).sum();
+        let skipped: u64 = levels.iter().take(k).skip(unmapped).map(lin).sum();
         let free = (crate::tune::get(crate::tune::MIP_DEFER_FREE).max(0) as u64) << 20;
-        if k == 0 || levels.len() <= k || !ctx().min_lod || bc_block_bits(key.format).is_none() || key.ty3d || layers > 1 || skipped < MIP_DEFER_MIN || FRAME_FIRST_UPLOADS.load(Relaxed) < free {
+        if k <= unmapped || levels.len() <= k || !ctx().min_lod || bc_block_bits(key.format).is_none() || key.ty3d || layers > 1 || skipped < MIP_DEFER_MIN || FRAME_FIRST_UPLOADS.load(Relaxed) < free {
             FRAME_FIRST_UPLOADS.fetch_add(total, Relaxed);
             return 0;
         }
@@ -19509,12 +19562,17 @@ impl Renderer {
         let (bpp, block) = resources::element_bits(t.dfmt);
         let levels: Vec<tiling::MipLevel> = resources::texture_layout(&t, layers).into_iter().take(key.levels.max(1) as usize).collect();
         let k = (k as usize).min(levels.len());
-        if !self.gpu_upload_levels(key, &t, &levels, layers, bpp, block, bytes, 0, k)? {
+        // (`tune tex_skip_top`: levels still unmapped stay out.)
+        let s = unmapped_top_levels(&t, &levels).min(k);
+        if s < k && !self.gpu_upload_levels(key, &t, &levels, layers, bpp, block, bytes, s, k)? {
             return Ok(0);
         }
         img!(self).partial.remove(&key);
         self.set_min_lod(key, 0);
-        let up: u64 = levels[..k].iter().map(|l| l.slice_bytes * layers as u64).sum();
+        if let Some(i) = img!(self).images.get_mut(&key) {
+            i.skipped_top = s as u32;
+        }
+        let up: u64 = levels[s..k].iter().map(|l| l.slice_bytes * layers as u64).sum();
         MIP_DEFER_STATS[2].fetch_add(1, Relaxed);
         MIP_DEFER_STATS[3].fetch_add(up, Relaxed);
         Ok(up.max(1))

@@ -422,6 +422,11 @@ pub struct Image {
     /// Levels below this one are not uploaded yet (`tune mip_defer`): its
     /// sampled views clamp to it (VK_EXT_image_view_min_lod); 0: all there.
     pub min_lod: u32,
+    /// Top levels its last upload left out because the title had left them
+    /// unmapped (`tune tex_skip_top`): no clamp -- the descriptor that
+    /// uploaded it views from there on --, but a view from above them has the
+    /// image uploaded again (`render::texture_inner`).
+    pub skipped_top: u32,
 }
 
 pub fn is_depth(f: vk::Format) -> bool {
@@ -517,7 +522,7 @@ pub fn create_image(key: ImageKey, target: bool) -> Result<Image, String> {
             return Err(format!("bind image memory {key:?}: {e}"));
         }
         let last_used = super::FRAMES.load(std::sync::atomic::Ordering::Relaxed);
-        Ok(Image { key, image, memory, views: Default::default(), gpu_written: false, uploaded_hash: 0, validated: None, upload_batch: u64::MAX, born: (0, 0), storage_ok, usage, tile_index: None, cpu_checked: u64::MAX, pitch: 0, guest_stale: false, stale_stamp: 0, stale_listed: false, reuse_checked: 0, edges: None, last_write: 0, last_write_frame: 0, meta: None, meta_dirty: false, meta_fill: None, meta_listed: false, guest_newer: false, bytes: req.size, last_used, min_lod: 0 })
+        Ok(Image { key, image, memory, views: Default::default(), gpu_written: false, uploaded_hash: 0, validated: None, upload_batch: u64::MAX, born: (0, 0), storage_ok, usage, tile_index: None, cpu_checked: u64::MAX, pitch: 0, guest_stale: false, stale_stamp: 0, stale_listed: false, reuse_checked: 0, edges: None, last_write: 0, last_write_frame: 0, meta: None, meta_dirty: false, meta_fill: None, meta_listed: false, guest_newer: false, bytes: req.size, last_used, min_lod: 0, skipped_top: 0 })
     }
 }
 
@@ -562,7 +567,7 @@ impl PooledImage {
 /// state of a newly created one; its contents are undefined until cleared.
 pub fn reuse_image(key: ImageKey, p: PooledImage) -> Image {
     let last_used = super::FRAMES.load(std::sync::atomic::Ordering::Relaxed);
-    Image { key, image: p.image, memory: p.memory, views: p.views, gpu_written: false, uploaded_hash: 0, validated: None, upload_batch: u64::MAX, born: (0, 0), storage_ok: p.storage_ok, usage: p.usage, tile_index: None, cpu_checked: u64::MAX, pitch: 0, guest_stale: false, stale_stamp: 0, stale_listed: false, reuse_checked: 0, edges: None, last_write: 0, last_write_frame: 0, meta: None, meta_dirty: false, meta_fill: None, meta_listed: false, guest_newer: false, bytes: p.bytes, last_used, min_lod: 0 }
+    Image { key, image: p.image, memory: p.memory, views: p.views, gpu_written: false, uploaded_hash: 0, validated: None, upload_batch: u64::MAX, born: (0, 0), storage_ok: p.storage_ok, usage: p.usage, tile_index: None, cpu_checked: u64::MAX, pitch: 0, guest_stale: false, stale_stamp: 0, stale_listed: false, reuse_checked: 0, edges: None, last_write: 0, last_write_frame: 0, meta: None, meta_dirty: false, meta_fill: None, meta_listed: false, guest_newer: false, bytes: p.bytes, last_used, min_lod: 0, skipped_top: 0 }
 }
 
 pub fn aspect(f: vk::Format) -> vk::ImageAspectFlags {
