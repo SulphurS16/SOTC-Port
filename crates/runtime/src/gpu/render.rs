@@ -1786,9 +1786,10 @@ fn resident_layout(t: &Tsharp) -> Option<(Tsharp, u64)> {
 const RESIDENT_REDECIDE: u64 = 600;
 
 /// `tune tex_skip_top`: how many top levels of texture `t` (`levels`, its
-/// chain) need no upload -- BASE_LEVEL b of a 2D texture of one slice whose
-/// base page the title left reserved or unmapped while level b's first page
-/// is mapped: its streamed textures without their top levels. 0 otherwise.
+/// chain) need no upload -- of a 2D texture of one slice viewed from
+/// BASE_LEVEL b with level b's first page mapped, the leading levels the
+/// title left reserved or unmapped (at most b): its streamed textures
+/// without their top levels. 0 otherwise.
 fn unmapped_top_levels(t: &Tsharp, levels: &[tiling::MipLevel]) -> usize {
     let b = t.base_level as usize;
     if b == 0 || b >= levels.len() || t.ty != desc::T_2D || t.total_layers() != 1 || crate::tune::get(crate::tune::TEX_SKIP_TOP) == 0 {
@@ -1796,10 +1797,14 @@ fn unmapped_top_levels(t: &Tsharp, levels: &[tiling::MipLevel]) -> usize {
     }
     let st = crate::mem::map_read();
     let unmapped = |a: u64| st.find(a).is_none_or(|v| v.kind == crate::mem::VmaKind::Reserved);
-    if !unmapped(t.base) || unmapped(t.base + levels[b].offset) {
+    if unmapped(t.base + levels[b].offset) {
         return 0;
     }
-    b
+    // (Only the levels still unmapped: one the title mapped -- and wrote --
+    // before its descriptor moved there goes up now, not in a second upload
+    // once it does, which ~530 re-uploads a riding leg were, runs
+    // 20261113-034932, -040358.)
+    (0..b).find(|&i| !unmapped(t.base + levels[i].offset)).unwrap_or(b)
 }
 
 /// `tune tex_skip_top` (SOTC_PERF, per second): uploads that left unmapped
