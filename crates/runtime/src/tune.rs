@@ -2414,8 +2414,14 @@ pub const TEX_SKIP_TOP: usize = 374;
 /// (`render::Renderer::sparse_bind_levels`, `vk::Ctx::bind_image_sparse`;
 /// `SOTC_TEX_SPARSE`; needs sparseResidencyImage2D, SOTC_SPARSE_IMAGES=0 off).
 pub const TEX_SPARSE: usize = 375;
+/// With `tex_sparse`: sparse textures of the shapes lately asked for made
+/// ahead by a thread of their own, levels 1.. and the mip tail bound in
+/// groups of 8 by one call on the bind queue; a new texture takes one and
+/// needs no bind, inline ones bind from level 1 too (`texpool`; needs the
+/// bind queue; `SOTC_TEX_SPARSE_AHEAD`).
+pub const TEX_SPARSE_AHEAD: usize = 376;
 
-const TABLE: [(&str, &str, i64); 376] = [
+const TABLE: [(&str, &str, i64); 377] = [
     ("inbatch", "SOTC_INBATCH_WAITS", 1),
     ("batch_max", "SOTC_BATCH_MAX", 128),
     ("batch_idle", "SOTC_BATCH_IDLE", 64),
@@ -2792,6 +2798,7 @@ const TABLE: [(&str, &str, i64); 376] = [
     ("tex_resident", "SOTC_TEX_RESIDENT", 0),
     ("tex_skip_top", "SOTC_TEX_SKIP_TOP", 1),
     ("tex_sparse", "SOTC_TEX_SPARSE", 0),
+    ("tex_sparse_ahead", "SOTC_TEX_SPARSE_AHEAD", 1),
 ];
 const UNSET: i64 = i64::MIN;
 static VALUES: [AtomicI64; TABLE.len()] = [const { AtomicI64::new(UNSET) }; TABLE.len()];

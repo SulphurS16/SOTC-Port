@@ -1824,7 +1824,7 @@ pub static TEX_SPARSE_STATS: [std::sync::atomic::AtomicU64; 7] = [const { std::s
 /// its mip tail: the binds to hand to the queue and the bytes they add (the
 /// image's `bytes` counts them). None: not sparse-resident, or nothing to
 /// bind. On a failure nothing is taken.
-fn sparse_level_binds(img: &mut resources::Image, from: u32) -> Result<Option<(super::vk::ImageBind, u64)>, String> {
+pub(super) fn sparse_level_binds(img: &mut resources::Image, from: u32) -> Result<Option<(super::vk::ImageBind, u64)>, String> {
     let (key, image) = (img.key, img.image);
     let Some(s) = img.sparse.as_mut() else { return Ok(None) };
     let from = from.min(key.levels);
@@ -9330,7 +9330,9 @@ impl Renderer {
                 if unlock {
                     self.release_shared();
                 }
-                let made = match (sparse_skip > 0 && !target).then(|| resources::create_sparse_image(key)) {
+                // (`tune tex_sparse_ahead`: one made and bound ahead when ready.)
+                let ahead = if sparse_skip > 0 && !target && super::texpool::on() { super::texpool::take(key) } else { None };
+                let made = match ahead.map(Ok).or_else(|| (sparse_skip > 0 && !target).then(|| resources::create_sparse_image(key))) {
                     Some(Ok(i)) => i,
                     Some(Err(e)) => {
                         if TEX_SPARSE_STATS[5].fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 8 {
@@ -9342,6 +9344,14 @@ impl Renderer {
                 };
                 if unlock {
                     if img!(self).images.contains_key(&key) {
+                        // (One made ahead is bound -- maybe not yet done: back
+                        // to its pool, not destroyed.)
+                        if made.sparse.as_ref().is_some_and(|s| s.bound_from < key.levels) {
+                            super::texpool::give_back(made);
+                            IMG_UNLOCK_STATS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            self.create_race_lost = true;
+                            return Ok(());
+                        }
                         unsafe {
                             super::life::destroyed(super::life::IMAGE, vk::Handle::as_raw(made.image));
                             ctx().device.destroy_image(made.image, None);
@@ -9361,7 +9371,10 @@ impl Renderer {
         // submitted after the bind and waits for it.)
         let mut img = img;
         if img.sparse.is_some() {
-            match sparse_level_binds(&mut img, sparse_skip) {
+            // (`tune tex_sparse_ahead`: from level 1 on, as those made ahead --
+            // the levels the title maps next need no bind of their own.)
+            let from = if super::texpool::on() { sparse_skip.min(1) } else { sparse_skip };
+            match sparse_level_binds(&mut img, from) {
                 Ok(Some((bind, added))) => {
                     use std::sync::atomic::Ordering::Relaxed;
                     let s = img.sparse.as_ref().expect("sparse-resident");
@@ -21795,6 +21808,7 @@ impl Renderer {
         }
         let (usage, budget) = ctx().vram().unwrap_or((0, 0));
         self.pressure = vram_pressure(usage, budget);
+        super::texpool::set_pressure(self.pressure as usize);
         if self.pressure >= 2 && img!(self).image_pool_n > 0 {
             // (Pooled images are idle: the GPU finished with them.)
             for (_, v) in img!(self).image_pool.drain() {

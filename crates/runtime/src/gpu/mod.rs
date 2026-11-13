@@ -26,6 +26,7 @@ pub mod sparsepool;
 pub mod tcache;
 pub mod acache;
 pub mod texdump;
+pub mod texpool;
 pub mod tiling;
 pub mod upscale;
 pub mod shader_dump;
@@ -2689,6 +2690,10 @@ fn perf_log(prev: &mut Option<PerfSnap>) {
                     ib[1],
                     ib[2] as f64 / 1e6
                 );
+            }
+            let ta: [u64; 5] = std::array::from_fn(|i| texpool::STATS[i].swap(0, Ordering::Relaxed));
+            if ta.iter().any(|&v| v != 0) {
+                crate::info!("sparse textures ahead/s (`tune tex_sparse_ahead`): taken ready {}, none ready {}, made ahead {} in {} bind calls ({:.2} ms making and binding)", ta[0], ta[1], ta[2], ta[3], ta[4] as f64 / 1e6);
             }
             let tr: [u64; 2] = std::array::from_fn(|i| render::TEX_RESIDENT_STATS[i].swap(0, Ordering::Relaxed));
             if tr.iter().any(|&v| v != 0) {
