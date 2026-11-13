@@ -1812,6 +1812,83 @@ fn unmapped_top_levels(t: &Tsharp, levels: &[tiling::MipLevel]) -> usize {
 /// whole because a view wanted levels they had left out.
 pub static TEX_SKIP_STATS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
 
+/// `tune tex_sparse` (SOTC_PERF, per second): sparse-resident textures made,
+/// the bytes bound for them and the bytes their unmapped top levels would
+/// have taken; level binds later (levels the title mapped since) and their
+/// bytes; textures made whole for a failure; views starting above the first
+/// bound level (sampling zeros there: none expected).
+pub static TEX_SPARSE_STATS: [std::sync::atomic::AtomicU64; 7] = [const { std::sync::atomic::AtomicU64::new(0) }; 7];
+
+/// `tune tex_sparse`: memory from image blocks (`suballoc`) for the levels
+/// from `from` on of sparse-resident image `img` that have none, and for
+/// its mip tail: the binds to hand to the queue and the bytes they add (the
+/// image's `bytes` counts them). None: not sparse-resident, or nothing to
+/// bind. On a failure nothing is taken.
+fn sparse_level_binds(img: &mut resources::Image, from: u32) -> Result<Option<(super::vk::ImageBind, u64)>, String> {
+    let (key, image) = (img.key, img.image);
+    let Some(s) = img.sparse.as_mut() else { return Ok(None) };
+    let from = from.min(key.levels);
+    if from >= s.bound_from && (s.tail.is_some() || s.tail_size == 0) {
+        return Ok(None);
+    }
+    let c = ctx();
+    let (block, type_bits) = (s.block, s.type_bits);
+    let alloc = |size: u64| super::suballoc::alloc(c, image, vk::MemoryRequirements { size, alignment: block, memory_type_bits: type_bits }, false, false);
+    let mut levels = Vec::new();
+    let mut taken: Vec<(Option<usize>, super::suballoc::ImageMem)> = Vec::new();
+    let mut fail = None;
+    for l in from..s.bound_from.min(s.tail_first) {
+        if s.levels[l as usize].is_some() {
+            continue;
+        }
+        let size = s.level_bytes(key.width, key.height, l);
+        match alloc(size) {
+            Ok(m) => {
+                levels.push(vk::SparseImageMemoryBind {
+                    subresource: vk::ImageSubresource { aspect_mask: vk::ImageAspectFlags::COLOR, mip_level: l, array_layer: 0 },
+                    offset: vk::Offset3D::default(),
+                    extent: vk::Extent3D { width: (key.width >> l).max(1), height: (key.height >> l).max(1), depth: 1 },
+                    memory: m.memory,
+                    memory_offset: m.offset,
+                    flags: vk::SparseMemoryBindFlags::empty(),
+                });
+                taken.push((Some(l as usize), m));
+            }
+            Err(e) => {
+                fail = Some(e);
+                break;
+            }
+        }
+    }
+    let mut tail = Vec::new();
+    if fail.is_none() && s.tail.is_none() && s.tail_size > 0 {
+        match alloc(s.tail_size.next_multiple_of(block)) {
+            Ok(m) => {
+                tail.push(vk::SparseMemoryBind { resource_offset: s.tail_offset, size: s.tail_size, memory: m.memory, memory_offset: m.offset, flags: vk::SparseMemoryBindFlags::empty() });
+                taken.push((None, m));
+            }
+            Err(e) => fail = Some(e),
+        }
+    }
+    if let Some(e) = fail {
+        for (_, m) in taken {
+            super::suballoc::free(c, m);
+        }
+        return Err(format!("sparse texture {:#x} {}x{} {:?}: {e}", key.base, key.width, key.height, key.format));
+    }
+    let mut added = 0;
+    for (l, m) in taken {
+        added += m.size;
+        match l {
+            Some(l) => s.levels[l] = Some(m),
+            None => s.tail = Some(m),
+        }
+    }
+    s.bound_from = s.bound_from.min(from);
+    img.bytes += added;
+    Ok(Some((super::vk::ImageBind { image, levels, tail }, added)))
+}
+
 /// `tune tex_resident` (SOTC_PERF, per second): descriptors taken as the
 /// texture of their resident levels (decisions, once per descriptor and
 /// mapping generation), and those left whole because the resident levels'
@@ -1940,7 +2017,9 @@ struct IndirectDraw {
 /// Vulkan objects released by the caches, destroyed once the batches that
 /// may use them have completed.
 enum Retired {
-    Image(vk::Image, super::suballoc::ImageMem, Vec<vk::ImageView>),
+    /// An image, its memory, its views; a sparse-resident image's level
+    /// and tail memory (`tune tex_sparse`).
+    Image(vk::Image, super::suballoc::ImageMem, Vec<vk::ImageView>, Vec<super::suballoc::ImageMem>),
     /// A small evicted image for the pool once the GPU is done with it.
     Pooled(ImageKey, resources::PooledImage),
     Buffer(vk::Buffer, vk::DeviceMemory),
@@ -5123,6 +5202,9 @@ pub struct Renderer {
     /// `tune img_unlocked`: the next `init_image_as` comes from a texture
     /// lookup and may make its image without the shared state.
     unlock_create: bool,
+    /// `tune tex_sparse`: the next `init_image_as` makes a sparse-resident
+    /// texture with memory bound from this level on (0: a whole image).
+    sparse_create: u32,
     /// `tune img_unlocked`: another renderer made the image while this one
     /// made its own (dropped): the lookup treats the image as not its new one.
     create_race_lost: bool,
@@ -8031,6 +8113,7 @@ impl Renderer {
         scratch_mem: None,
         grown: 0,
         unlock_create: false,
+        sparse_create: 0,
         create_race_lost: false,
         fill_wait: None,
         fill_retry: 0,
@@ -8249,7 +8332,7 @@ impl Renderer {
                 budget -= 1;
                 unsafe {
                     match r {
-                        Retired::Image(i, m, views) => {
+                        Retired::Image(i, m, views, sparse) => {
                             for &v in views.iter() {
                                 super::life::destroyed(super::life::VIEW, vk::Handle::as_raw(v));
                                 c.device.destroy_image_view(v, None);
@@ -8257,6 +8340,9 @@ impl Renderer {
                             super::life::destroyed(super::life::IMAGE, vk::Handle::as_raw(*i));
                             c.device.destroy_image(*i, None);
                             super::suballoc::free(c, *m);
+                            for x in sparse.drain(..) {
+                                super::suballoc::free(c, x);
+                            }
                         }
                         Retired::Buffer(b, m) if off_thread => super::reclaim::destroy(*b, *m, Vec::new()),
                         Retired::Buffer(b, m) => {
@@ -9169,10 +9255,30 @@ impl Renderer {
         self.init_image_as(key, false)
     }
 
+    /// `tune tex_sparse`: image `key`'s levels from `from` on bound before
+    /// they are written -- levels the title mapped since the image was made
+    /// (nothing for other images, or once bound).
+    fn sparse_bind_levels(&mut self, key: ImageKey, from: u32) -> Result<(), String> {
+        let r = {
+            let Some(img) = img!(self).images.get_mut(&key) else { return Ok(()) };
+            if img.sparse.is_none() {
+                return Ok(());
+            }
+            sparse_level_binds(img, from)?
+        };
+        let Some((bind, added)) = r else { return Ok(()) };
+        img!(self).image_bytes += added;
+        TEX_SPARSE_STATS[3].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        TEX_SPARSE_STATS[4].fetch_add(added, std::sync::atomic::Ordering::Relaxed);
+        REC.bind_image_sparse(vec![bind])
+    }
+
     /// `init_image` of an image the GPU will write (`target`: render and
     /// depth targets, copy destinations, storage textures), whose memory
     /// comes from image blocks of their own (`tune image_classes`).
     fn init_image_as(&mut self, key: ImageKey, target: bool) -> Result<(), String> {
+        // (`tune tex_sparse`: asked for by the lookup making this image only.)
+        let sparse_skip = std::mem::take(&mut self.sparse_create);
         if img!(self).images.contains_key(&key) {
             return Ok(());
         }
@@ -9224,7 +9330,16 @@ impl Renderer {
                 if unlock {
                     self.release_shared();
                 }
-                let made = resources::create_image(key, target)?;
+                let made = match (sparse_skip > 0 && !target).then(|| resources::create_sparse_image(key)) {
+                    Some(Ok(i)) => i,
+                    Some(Err(e)) => {
+                        if TEX_SPARSE_STATS[5].fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 8 {
+                            crate::warn!("{e}: made whole (`tune tex_sparse`)");
+                        }
+                        resources::create_image(key, target)?
+                    }
+                    None => resources::create_image(key, target)?,
+                };
                 if unlock {
                     if img!(self).images.contains_key(&key) {
                         unsafe {
@@ -9241,6 +9356,41 @@ impl Renderer {
                 made
             }
         };
+        // (`tune tex_sparse`: its mapped levels and mip tail bound now, before
+        // the image is registered -- a batch of any renderer that uses it is
+        // submitted after the bind and waits for it.)
+        let mut img = img;
+        if img.sparse.is_some() {
+            match sparse_level_binds(&mut img, sparse_skip) {
+                Ok(Some((bind, added))) => {
+                    use std::sync::atomic::Ordering::Relaxed;
+                    let s = img.sparse.as_ref().expect("sparse-resident");
+                    let whole: u64 = (0..s.tail_first).map(|l| s.level_bytes(key.width, key.height, l)).sum::<u64>() + s.tail_size.next_multiple_of(s.block);
+                    TEX_SPARSE_STATS[0].fetch_add(1, Relaxed);
+                    TEX_SPARSE_STATS[1].fetch_add(added, Relaxed);
+                    TEX_SPARSE_STATS[2].fetch_add(whole.saturating_sub(added), Relaxed);
+                    if let Err(e) = REC.bind_image_sparse(vec![bind]) {
+                        let mems = img.sparse_mems();
+                        unsafe {
+                            super::life::destroyed(super::life::IMAGE, vk::Handle::as_raw(img.image));
+                            ctx().device.destroy_image(img.image, None);
+                        }
+                        for m in mems {
+                            super::suballoc::free(ctx(), m);
+                        }
+                        return Err(e);
+                    }
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    unsafe {
+                        super::life::destroyed(super::life::IMAGE, vk::Handle::as_raw(img.image));
+                        ctx().device.destroy_image(img.image, None);
+                    }
+                    return Err(e);
+                }
+            }
+        }
         super::timeline::end_long("images", tl, 200, || format!("create {}x{}x{} {:?}", key.width, key.height, key.layers, key.format));
         if let Some(why) = again_why {
             EVICT_REASONS[why][3].fetch_add(img.bytes, std::sync::atomic::Ordering::Relaxed);
@@ -9576,7 +9726,9 @@ impl Renderer {
         unordered!(self);
         self.mark(|| "level grow copy".into());
         // The new image takes over the old one's state and index entries.
-        let o = img!(self).images.remove(&old).unwrap();
+        let mut o = img!(self).images.remove(&old).unwrap();
+        // (`tune tex_sparse`: its memory records out before its fields move.)
+        let sparse = o.sparse_mems();
         bump_newer(img!(self));
         bump_base!(img!(self), old.base);
         bump_base!(img!(self), new.base);
@@ -9632,7 +9784,7 @@ impl Renderer {
         img!(self).image_bytes -= o.bytes;
         // (Used by the batch being recorded: freed once it completes, and the
         // other renderer's.)
-        self.retire_shared(self.open_seq, Retired::Image(o.image, o.memory, o.views.values().copied().collect()));
+        self.retire_shared(self.open_seq, Retired::Image(o.image, o.memory, o.views.values().copied().collect(), sparse));
         self.grown += 1;
         if self.grown <= 20 {
             crate::info!("image {:#x} {}x{}x{} {:?}: {} -> {} mip levels (view of level {level})", old.base, old.width, old.height, old.layers, old.format, old.levels, levels);
@@ -9758,7 +9910,7 @@ impl Renderer {
     /// and its Vulkan objects are retired once the batches that may use them
     /// have completed.
     fn forget_image(&mut self, old: ImageKey, into: ImageKey) {
-        let Some(o) = img!(self).images.remove(&old) else { return };
+        let Some(mut o) = img!(self).images.remove(&old) else { return };
         bump_newer(img!(self));
         bump_base!(img!(self), old.base);
         bump_base!(img!(self), into.base);
@@ -9806,7 +9958,8 @@ impl Renderer {
         self.cx.readback.retain(|k| *k != old);
         // (Used by the batch being recorded: freed once it completes, and the
         // other renderer's.)
-        self.retire_shared(self.open_seq, Retired::Image(o.image, o.memory, o.views.values().copied().collect()));
+        let sparse = o.sparse_mems();
+        self.retire_shared(self.open_seq, Retired::Image(o.image, o.memory, o.views.values().copied().collect(), sparse));
     }
 
     /// The guest range a stale image may cover (`stale_ivals`).
@@ -11582,8 +11735,16 @@ impl Renderer {
         // (SOTC_PERF `IO_LEAD`: an evicted image made again.)
         let again = new_image && perf_env() && img!(self).evicted_keys.contains_key(&key);
         self.unlock_create = !storage;
+        // (`tune tex_sparse`: a new texture of 1024x1024 or more whose top
+        // levels the title left unmapped is made sparse-resident, memory bound
+        // from its first mapped level on.)
+        if new_image && !storage && depth_layers == 1 && !ty3d && key.width as u64 * key.height as u64 >= 1 << 20 && crate::tune::get(crate::tune::TEX_SPARSE) != 0 && resources::sparse_ok(ctx(), key.format) {
+            let tl: Vec<tiling::MipLevel> = resources::texture_layout(t, 1).into_iter().take(key.levels.max(1) as usize).collect();
+            self.sparse_create = unmapped_top_levels(t, &tl) as u32;
+        }
         self.init_image_as(key, storage && !load_only)?;
         self.unlock_create = false;
+        self.sparse_create = 0;
         // (`tune img_unlocked`: made by another renderer meanwhile -- its
         // `born` decides below whether this one uploads it again.)
         let new_image = new_image && !std::mem::take(&mut self.create_race_lost);
@@ -11720,6 +11881,8 @@ impl Renderer {
                 img.uploaded_hash = 0;
                 img.edges = edges;
             } else if changed {
+                // (`tune tex_sparse`: every level is written.)
+                self.sparse_bind_levels(key, 0)?;
                 self.upload_texture(key, t, depth_layers.max(1))?;
                 img!(self).images.get_mut(&key).unwrap().uploaded_hash = h;
                 img!(self).images.get_mut(&key).unwrap().skipped_top = 0;
@@ -11752,6 +11915,12 @@ impl Renderer {
             MIP_DEFER_STATS[4].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
         let img = img!(self).images.get_mut(&key).unwrap();
+        // (`tune tex_sparse`: a view reaching unbound levels would sample zeros.)
+        if let Some(s) = img.sparse.as_ref().filter(|s| view_level < s.bound_from) {
+            if TEX_SPARSE_STATS[6].fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 8 {
+                crate::warn!("sparse texture {:#x} {}x{} {:?}: viewed from level {view_level}, bound from {} (skipped {})", key.base, key.width, key.height, key.format, s.bound_from, img.skipped_top);
+            }
+        }
         let view = img.view_levels(if storage { canonical(vfmt) } else { vfmt }, t.dst_sel, view_type, storage, view_base, layers, view_level, view_levels)?;
         // (Only for an image validated in this epoch - by this lookup or an
         // earlier one - when nothing moved the epoch during the lookup.)
@@ -19273,6 +19442,8 @@ impl Renderer {
         // (`tune tex_skip_top`: levels the title left unmapped are not
         // uploaded -- nor counted as this frame's upload bytes.)
         let skip = unmapped_top_levels(t, &levels);
+        // (`tune tex_sparse`: the levels uploaded now or later have memory.)
+        self.sparse_bind_levels(key, skip as u32)?;
         let lo = self.mip_defer_levels(key, &levels, layers, eb, since.is_none() && t.last_level as usize >= crate::tune::get(crate::tune::MIP_DEFER).max(0) as usize, skip);
         let lo = lo.max(skip);
         if skip > 0 {
@@ -19569,6 +19740,9 @@ impl Renderer {
         let k = (k as usize).min(levels.len());
         // (`tune tex_skip_top`: levels still unmapped stay out.)
         let s = unmapped_top_levels(&t, &levels).min(k);
+        if s < k {
+            self.sparse_bind_levels(key, s as u32)?;
+        }
         if s < k && !self.gpu_upload_levels(key, &t, &levels, layers, bpp, block, bytes, s, k)? {
             return Ok(0);
         }
@@ -21527,7 +21701,8 @@ impl Renderer {
         // (Views and memo entries of the old image go stale.)
         bump_newer(im);
         bump_base!(im, k.base);
-        self.retire_shared(self.open_seq, Retired::Image(old_image, old_memory, old_views));
+        // (Moved images are in blocks: never sparse-resident.)
+        self.retire_shared(self.open_seq, Retired::Image(old_image, old_memory, old_views, Vec::new()));
         Ok(())
     }
 
@@ -21883,7 +22058,7 @@ impl Renderer {
         let victims: Vec<ImageKey> = candidates.into_iter().map(|c| c.2).collect();
         let mut freed = 0;
         for k in &victims {
-            let Some(img) = img!(self).images.remove(k) else { continue };
+            let Some(mut img) = img!(self).images.remove(k) else { continue };
             bump_newer(img!(self));
             bump_base!(img!(self), k.base);
             if img.meta_listed {
@@ -21920,10 +22095,12 @@ impl Renderer {
             freed += img.bytes;
             img!(self).image_bytes -= img.bytes;
             img!(self).partial.remove(k);
-            if img.bytes <= SMALL_IMAGE_BYTES && crate::tune::get(crate::tune::IMAGE_POOL) != 0 && !drain.contains(k) && img.min_lod == 0 {
+            // (Not a sparse-resident image: its memory is per level.)
+            if img.bytes <= SMALL_IMAGE_BYTES && crate::tune::get(crate::tune::IMAGE_POOL) != 0 && !drain.contains(k) && img.min_lod == 0 && img.sparse.is_none() {
                 self.retire_shared(seq, Retired::Pooled(ImageKey { base: 0, ..*k }, resources::PooledImage::of(img)));
             } else {
-                self.retire_shared(seq, Retired::Image(img.image, img.memory, img.views.values().copied().collect()));
+                let sparse = img.sparse_mems();
+                self.retire_shared(seq, Retired::Image(img.image, img.memory, img.views.values().copied().collect(), sparse));
             }
         }
         if !victims.is_empty() {

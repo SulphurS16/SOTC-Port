@@ -2673,6 +2673,23 @@ fn perf_log(prev: &mut Option<PerfSnap>) {
             if ts.iter().any(|&v| v != 0) {
                 crate::info!("unmapped top levels left out of uploads/s (`tune tex_skip_top`): textures {} ({} MiB not uploaded), uploaded again whole for a view above them {}", ts[0], ts[1] >> 20, ts[2]);
             }
+            let sp: [u64; 7] = std::array::from_fn(|i| render::TEX_SPARSE_STATS[i].swap(0, Ordering::Relaxed));
+            let ib: [u64; 3] = std::array::from_fn(|i| rec::IMAGE_BINDS[i].swap(0, Ordering::Relaxed));
+            if sp.iter().chain(ib.iter()).any(|&v| v != 0) {
+                crate::info!(
+                    "sparse-resident textures/s (`tune tex_sparse`): made {} ({} MiB bound, {} MiB of unmapped levels left without memory), levels bound later {} ({} MiB), made whole for a failure {}, views above the bound levels {}; image binds {} calls for {} images, {:.2} ms in vkQueueBindSparse",
+                    sp[0],
+                    sp[1] >> 20,
+                    sp[2] >> 20,
+                    sp[3],
+                    sp[4] >> 20,
+                    sp[5],
+                    sp[6],
+                    ib[0],
+                    ib[1],
+                    ib[2] as f64 / 1e6
+                );
+            }
             let tr: [u64; 2] = std::array::from_fn(|i| render::TEX_RESIDENT_STATS[i].swap(0, Ordering::Relaxed));
             if tr.iter().any(|&v| v != 0) {
                 crate::info!("streamed textures as their resident levels/s (`tune tex_resident`): descriptors {}, left whole for a different layout {}", tr[0], tr[1]);

@@ -125,11 +125,34 @@ pub struct Ctx {
     /// sparseBinding + sparseResidencyBuffer on the queue's family: buffers
     /// whose memory is bound block by block (`bind_sparse`; SOTC_SPARSE=0 off).
     pub sparse: bool,
+    /// sparseResidencyImage2D besides `sparse`: streamed textures' images
+    /// with memory bound only to the levels the title mapped (`tune
+    /// tex_sparse`, `bind_image_sparse`; SOTC_SPARSE_IMAGES=0 off).
+    pub sparse_images: bool,
+    /// The image binds' timeline semaphore and the last value a bind handed
+    /// to the main queue signals: every later submission there waits for it
+    /// (`bind_image_sparse`, `submit_to`, `submit_batches`).
+    pub img_bind_sem: vk::Semaphore,
+    pub img_bind_value: std::sync::atomic::AtomicU64,
+    /// The highest value of `img_bind_sem` seen signalled (`bind_wait`).
+    pub img_bind_done: std::sync::atomic::AtomicU64,
+    /// The queue image binds go to (another of the main queue's family), if
+    /// the family has one free: there a bind does not wait for the main
+    /// queue's work.
+    pub bind_queue: Option<Mutex<vk::Queue>>,
     /// VK_EXT_full_screen_exclusive: windowed and borderless swapchains
     /// tell the driver not to take the screen exclusively (NVIDIA's took a
     /// borderless window covering the monitor and switched its mode -- another port
     /// port issue #4's class).
     pub fse: bool,
+}
+
+/// One sparse-resident image's binds (`Ctx::bind_image_sparse`): whole
+/// levels below its mip tail, and the tail (an opaque range) when bound now.
+pub struct ImageBind {
+    pub image: vk::Image,
+    pub levels: Vec<vk::SparseImageMemoryBind>,
+    pub tail: Vec<vk::SparseMemoryBind>,
 }
 
 static CTX: OnceLock<Ctx> = OnceLock::new();
@@ -558,8 +581,14 @@ pub fn init() -> Result<(), String> {
         let two_queues = family_queues >= 2 && std::env::var("SOTC_PRESENT_QUEUE").map_or(true, |v| v != "0");
         let rb_index = 1 + two_queues as u32;
         let rb_queue = family_queues > rb_index && std::env::var("SOTC_READBACK_QUEUE").map_or(true, |v| v != "0");
-        let prio = [1.0f32, 1.0, 1.0];
-        let qci = [vk::DeviceQueueCreateInfo::default().queue_family_index(qf).queue_priorities(&prio[..(rb_index + rb_queue as u32) as usize])];
+        // (`tune tex_sparse`: sparse textures' binds on a queue of their own --
+        // on the main queue a bind waited for the work before it and the work
+        // after waited for the bind, 0.3-1 ms of an idle GPU a bind, `sotc
+        // --sparse-probe`; SOTC_BIND_QUEUE=0: the main queue.)
+        let bind_index = rb_index + rb_queue as u32;
+        let bind_queue = family_queues > bind_index && std::env::var("SOTC_BIND_QUEUE").map_or(true, |v| v != "0");
+        let prio = [1.0f32, 1.0, 1.0, 1.0];
+        let qci = [vk::DeviceQueueCreateInfo::default().queue_family_index(qf).queue_priorities(&prio[..(bind_index + bind_queue as u32) as usize])];
         let host_import = instance
             .enumerate_device_extension_properties(pdev)
             .unwrap_or_default()
@@ -680,9 +709,12 @@ pub fn init() -> Result<(), String> {
             && have.sparse_residency_buffer != 0
             && instance.get_physical_device_queue_family_properties(pdev)[qf as usize].queue_flags.contains(vk::QueueFlags::SPARSE_BINDING)
             && !std::env::var("SOTC_SPARSE").is_ok_and(|v| v == "0");
+        // (`tune tex_sparse`: streamed textures as sparse-resident images.)
+        let sparse_images = sparse && have.sparse_residency_image2_d != 0 && !std::env::var("SOTC_SPARSE_IMAGES").is_ok_and(|v| v == "0");
         let mut features = vk::PhysicalDeviceFeatures::default()
             .sparse_binding(sparse)
             .sparse_residency_buffer(sparse)
+            .sparse_residency_image2_d(sparse_images)
             .occlusion_query_precise(occl_precise)
             .shader_clip_distance(clip_cull.0)
             .shader_cull_distance(clip_cull.1)
@@ -915,7 +947,12 @@ pub fn init() -> Result<(), String> {
         let queue = device.get_device_queue(qf, 0);
         let present_queue = two_queues.then(|| Mutex::new(device.get_device_queue(qf, 1)));
         let readback_queue = rb_queue.then(|| Mutex::new(device.get_device_queue(qf, rb_index)));
+        let bind_queue = bind_queue.then(|| Mutex::new(device.get_device_queue(qf, bind_index)));
         let mem_props = instance.get_physical_device_memory_properties(pdev);
+        let img_bind_sem = {
+            let mut ty = vk::SemaphoreTypeCreateInfo::default().semaphore_type(vk::SemaphoreType::TIMELINE).initial_value(0);
+            device.create_semaphore(&vk::SemaphoreCreateInfo::default().push_next(&mut ty), None).map_err(|e| format!("vkCreateSemaphore (timeline): {e}"))?
+        };
         let ctx = Ctx {
             surface_i: ash::khr::surface::Instance::new(&entry, &instance),
             win32_i: ash::khr::win32_surface::Instance::new(&entry, &instance),
@@ -933,6 +970,11 @@ pub fn init() -> Result<(), String> {
             checkpoints: checkpoints.then(|| ash::nv::device_diagnostic_checkpoints::Device::new(&instance, &device)),
             calibrated: calibrated.then(|| ash::ext::calibrated_timestamps::Device::new(&instance, &device)),
             sparse,
+            sparse_images,
+            img_bind_sem,
+            img_bind_value: std::sync::atomic::AtomicU64::new(0),
+            img_bind_done: std::sync::atomic::AtomicU64::new(0),
+            bind_queue,
             fse,
             clip_cull,
             occl_precise,
@@ -964,7 +1006,7 @@ pub fn init() -> Result<(), String> {
             validation,
         };
         crate::gpu::life::init();
-        crate::info!("Vulkan device: {} (queue family {qf}, validation {}, sparse buffers {}, present queue {}, readback queue {})", ctx.device_name, validation, ctx.sparse, ctx.present_queue.is_some(), ctx.readback_queue.is_some());
+        crate::info!("Vulkan device: {} (queue family {qf}, validation {}, sparse buffers {}, sparse images {}, present queue {}, readback queue {}, bind queue {})", ctx.device_name, validation, ctx.sparse, ctx.sparse_images, ctx.present_queue.is_some(), ctx.readback_queue.is_some(), ctx.bind_queue.is_some());
         for i in 0..mem_props.memory_heap_count as usize {
             let h = mem_props.memory_heaps[i];
             let types: Vec<String> = (0..mem_props.memory_type_count as usize).filter(|&t| mem_props.memory_types[t].heap_index as usize == i).map(|t| format!("{:?}", mem_props.memory_types[t].property_flags)).collect();
@@ -1399,20 +1441,87 @@ impl Ctx {
     /// Several batches in one vkQueueSubmit on the main queue, in order, each
     /// with its waits and command buffers; `fence` signals after all of them
     /// (`rec`'s merged submissions, `tune par_merge`).
+    /// The value of `img_bind_sem` a submission to the main queue now must
+    /// wait for (0: none) -- the last bind handed to a queue, unless done
+    /// already: a wait for another queue's signal cost ~0.5 ms of the GPU's
+    /// time even when met (`sotc --sparse-probe`).
+    fn bind_wait(&self) -> u64 {
+        use std::sync::atomic::Ordering;
+        let issued = self.img_bind_value.load(Ordering::Acquire);
+        if issued == 0 || issued <= self.img_bind_done.load(Ordering::Relaxed) {
+            return 0;
+        }
+        let done = unsafe { self.device.get_semaphore_counter_value(self.img_bind_sem) }.unwrap_or(0);
+        self.img_bind_done.fetch_max(done, Ordering::Relaxed);
+        if done >= issued { 0 } else { issued }
+    }
+
     pub fn submit_batches(&self, batches: &[(&[(vk::Semaphore, vk::PipelineStageFlags)], &[vk::CommandBuffer])], fence: vk::Fence) -> Result<(), String> {
-        let ws: Vec<Vec<vk::Semaphore>> = batches.iter().map(|b| b.0.iter().map(|w| w.0).collect()).collect();
-        let wst: Vec<Vec<vk::PipelineStageFlags>> = batches.iter().map(|b| b.0.iter().map(|w| w.1).collect()).collect();
-        let infos: Vec<vk::SubmitInfo> = batches.iter().enumerate().map(|(i, b)| vk::SubmitInfo::default().command_buffers(b.1).wait_semaphores(&ws[i]).wait_dst_stage_mask(&wst[i])).collect();
         let q = self.queue.lock();
+        // (Behind the image binds handed to a queue so far and not done, each
+        // batch: `bind_image_sparse`.)
+        let bind = self.bind_wait();
+        let extra = (bind != 0).then_some((self.img_bind_sem, vk::PipelineStageFlags::ALL_COMMANDS));
+        let ws: Vec<Vec<vk::Semaphore>> = batches.iter().map(|b| b.0.iter().map(|w| w.0).chain(extra.map(|e| e.0)).collect()).collect();
+        let wst: Vec<Vec<vk::PipelineStageFlags>> = batches.iter().map(|b| b.0.iter().map(|w| w.1).chain(extra.map(|e| e.1)).collect()).collect();
+        let vals: Vec<Vec<u64>> = ws.iter().map(|w| (0..w.len()).map(|i| if extra.is_some() && i + 1 == w.len() { bind } else { 0 }).collect()).collect();
+        let mut ts: Vec<vk::TimelineSemaphoreSubmitInfo> = vals.iter().map(|v| vk::TimelineSemaphoreSubmitInfo::default().wait_semaphore_values(v)).collect();
+        let infos: Vec<vk::SubmitInfo> = batches
+            .iter()
+            .zip(ts.iter_mut())
+            .enumerate()
+            .map(|(i, (b, t))| {
+                let si = vk::SubmitInfo::default().command_buffers(b.1).wait_semaphores(&ws[i]).wait_dst_stage_mask(&wst[i]);
+                if extra.is_some() { si.push_next(t) } else { si }
+            })
+            .collect();
         unsafe { self.device.queue_submit(*q, &infos, fence) }.map_err(|e| format!("vkQueueSubmit ({} batches): {e}", batches.len()))
     }
 
     /// `submit_cmds` to a given queue (`queue` or `present_queue`).
     pub fn submit_to(&self, queue: &Mutex<vk::Queue>, cmds: &[vk::CommandBuffer], wait: &[(vk::Semaphore, vk::PipelineStageFlags)], signal: &[vk::Semaphore], fence: vk::Fence) -> Result<(), String> {
-        let ws: Vec<vk::Semaphore> = wait.iter().map(|w| w.0).collect();
-        let wst: Vec<vk::PipelineStageFlags> = wait.iter().map(|w| w.1).collect();
-        let si = vk::SubmitInfo::default().command_buffers(cmds).wait_semaphores(&ws).wait_dst_stage_mask(&wst).signal_semaphores(signal);
+        let mut ws: Vec<vk::Semaphore> = wait.iter().map(|w| w.0).collect();
+        let mut wst: Vec<vk::PipelineStageFlags> = wait.iter().map(|w| w.1).collect();
         let q = queue.lock();
+        // (On the main queue, behind the image binds handed to it so far:
+        // `bind_image_sparse`.)
+        let bind = if std::ptr::eq(queue, &self.queue) { self.bind_wait() } else { 0 };
+        let mut vals: Vec<u64> = Vec::new();
+        if bind != 0 {
+            ws.push(self.img_bind_sem);
+            wst.push(vk::PipelineStageFlags::ALL_COMMANDS);
+            vals.resize(ws.len(), 0);
+            *vals.last_mut().expect("a wait") = bind;
+        }
+        let mut ts = vk::TimelineSemaphoreSubmitInfo::default().wait_semaphore_values(&vals);
+        let si = vk::SubmitInfo::default().command_buffers(cmds).wait_semaphores(&ws).wait_dst_stage_mask(&wst).signal_semaphores(signal);
+        let si = if bind != 0 { si.push_next(&mut ts) } else { si };
         unsafe { self.device.queue_submit(*q, &[si], fence) }.map_err(|e| format!("vkQueueSubmit: {e}"))
+    }
+
+    /// Memory bound to sparse-resident images' levels and mip tails
+    /// (`tune tex_sparse`), on the bind queue where there is one (else the
+    /// main queue): the bind signals the next value of `img_bind_sem`, and a
+    /// submission to the main queue handed over after it waits for that value
+    /// unless the bind is done already (`bind_wait`) -- a batch of any
+    /// renderer that uses the image is submitted after its bind (the image is
+    /// registered once the bind is queued: `render::Renderer::sparse_bind_levels`).
+    pub fn bind_image_sparse(&self, binds: &[ImageBind]) -> Result<(), String> {
+        let iinfos: Vec<vk::SparseImageMemoryBindInfo> = binds.iter().filter(|b| !b.levels.is_empty()).map(|b| vk::SparseImageMemoryBindInfo::default().image(b.image).binds(&b.levels)).collect();
+        let oinfos: Vec<vk::SparseImageOpaqueMemoryBindInfo> = binds.iter().filter(|b| !b.tail.is_empty()).map(|b| vk::SparseImageOpaqueMemoryBindInfo::default().image(b.image).binds(&b.tail)).collect();
+        if iinfos.is_empty() && oinfos.is_empty() {
+            return Ok(());
+        }
+        let sig = [self.img_bind_sem];
+        let q = self.bind_queue.as_ref().unwrap_or(&self.queue).lock();
+        let value = self.img_bind_value.load(std::sync::atomic::Ordering::Acquire) + 1;
+        let vals = [value];
+        let mut ts = vk::TimelineSemaphoreSubmitInfo::default().signal_semaphore_values(&vals);
+        let bi = vk::BindSparseInfo::default().image_binds(&iinfos).image_opaque_binds(&oinfos).signal_semaphores(&sig).push_next(&mut ts);
+        let r = unsafe { self.device.queue_bind_sparse(*q, &[bi], vk::Fence::null()) }.map_err(|e| format!("vkQueueBindSparse (images): {e}"));
+        if r.is_ok() {
+            self.img_bind_value.store(value, std::sync::atomic::Ordering::Release);
+        }
+        r
     }
 }

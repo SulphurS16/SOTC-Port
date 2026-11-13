@@ -121,6 +121,9 @@ enum Op {
     /// Sparse binds and their semaphore, with the ring copies the batch they
     /// belong to waits for (`Rec::bind_sparse`).
     BindSparse(Vec<(vk::Buffer, Vec<vk::SparseMemoryBind>)>, vk::Semaphore, u64),
+    /// Sparse-resident images' binds (`Rec::bind_image_sparse`, `tune
+    /// tex_sparse`): every submission after them waits for them.
+    BindImages(Vec<super::vk::ImageBind>),
     Submit { cmds: SmallVec<[vk::CommandBuffer; 2]>, waits: SmallVec<[(vk::Semaphore, vk::PipelineStageFlags); 1]>, fence: vk::Fence, lazy: Option<u64>, seq: u64, copies: u64 },
     /// A recording worker's batch held for the next submission on the main
     /// queue (`Rec::defer`, `tune par_merge`).
@@ -197,6 +200,29 @@ fn note_submit_time(seq: u64) {
     s.store(seq, Ordering::Release);
 }
 
+/// Image binds the recorder took (`Op::BindImages`, `tune tex_sparse`), handed
+/// to the queue in one call before its next submission or buffer bind and at
+/// the end of the operations it took: one vkQueueBindSparse a texture took
+/// ~0.3 ms in play, up to 87 ms of the recorder's second in a load (run
+/// 20261113-083505).
+static PENDING_IMG: Mutex<Vec<super::vk::ImageBind>> = Mutex::new(Vec::new());
+
+fn flush_image_binds() {
+    let binds = std::mem::take(&mut *PENDING_IMG.lock());
+    if binds.is_empty() {
+        return;
+    }
+    let t0 = std::time::Instant::now();
+    let prev = PHASE.swap(5, Ordering::Relaxed);
+    if let Err(e) = ctx().bind_image_sparse(&binds) {
+        crate::error!("render: {e}");
+    }
+    PHASE.store(prev, Ordering::Relaxed);
+    IMAGE_BINDS[0].fetch_add(1, Ordering::Relaxed);
+    IMAGE_BINDS[1].fetch_add(binds.len() as u64, Ordering::Relaxed);
+    IMAGE_BINDS[2].fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+}
+
 /// The held batches, submitted in one call with the last one's own fence (no
 /// submission came to take them: a sparse bind follows, a drain waits, or
 /// none came in time).
@@ -204,6 +230,7 @@ fn flush_held(held: &mut Vec<Held>, _why: usize) {
     if held.is_empty() {
         return;
     }
+    flush_image_binds();
     let copies = held.iter().map(|h| h.copies).max().unwrap_or(0);
     super::copier::wait(copies);
     let fence = held.last().unwrap().fence;
@@ -299,8 +326,9 @@ fn local() -> &'static mut Queue {
 static QUEUE: Mutex<Queue> = Mutex::new(Queue { ops: Vec::new(), data: Vec::new() });
 /// What the recorder thread is doing (diagnostics, `phase_report`): the low
 /// byte 1 waiting for a batch's copies before its submit, 2 submitting, 3
-/// waiting for copies before a sparse bind, 4 binding, 0 otherwise; above it
-/// the batch's sequence number (the copies' for binds).
+/// waiting for copies before a sparse bind, 4 binding, 5 binding sparse
+/// textures' memory (`flush_image_binds`), 0 otherwise; above it the batch's
+/// sequence number (the copies' for binds).
 static PHASE: AtomicU64 = AtomicU64::new(0);
 
 /// The recorder thread's raw phase and the newest batch submitted (cheap,
@@ -316,6 +344,7 @@ pub fn phase_text(p: u64) -> String {
         2 => "submitting batch",
         3 => "waiting before a sparse bind for copies up to",
         4 => "binding sparse memory for copies up to",
+        5 => return "recorder binding sparse textures' memory".into(),
         _ => return "recorder elsewhere".into(),
     };
     format!("recorder {what} #{}", p >> 8)
@@ -329,6 +358,7 @@ pub fn phase_report() -> String {
         2 => "submitting batch",
         3 => "waiting before a sparse bind for copies up to",
         4 => "binding sparse memory for copies up to",
+        5 => return "recorder binding sparse textures' memory".into(),
         _ => return "recorder elsewhere".into(),
     };
     format!("recorder {what} #{}", p >> 8)
@@ -357,6 +387,9 @@ pub static BUSY_NS: AtomicU64 = AtomicU64::new(0);
 /// Sparse binds (SOTC_PERF): calls, blocks bound or unbound, ns in
 /// vkQueueBindSparse, ns waiting for the batch's ring copies before it.
 pub static BINDS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+/// Image binds (SOTC_PERF, `tune tex_sparse`): calls, images, ns in
+/// vkQueueBindSparse.
+pub static IMAGE_BINDS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
 /// Queued operations at which a sleeping recorder is woken (submits and
 /// `drain` always wake it).
@@ -581,6 +614,7 @@ fn run() {
         for op in ops.drain(..) {
             unsafe { perform(d, op, &data, &mut unsignaled, &mut held) };
         }
+        flush_image_binds();
         if FLUSH_HELD.load(Ordering::SeqCst) {
             flush_held(&mut held, 2);
         }
@@ -729,6 +763,7 @@ unsafe fn perform(d: &ash::Device, op: Op, data: &[PushEntry], unsignaled: &mut 
                 HELD_N.store(held.len() as u64, Ordering::Release);
             }
             Op::BindSparse(binds, sem, copies) => {
+                flush_image_binds();
                 // (Held batches go first: the bind is behind them in queue
                 // order -- it may unbind blocks they read.)
                 flush_held(held, 3);
@@ -751,7 +786,12 @@ unsafe fn perform(d: &ash::Device, op: Op, data: &[PushEntry], unsignaled: &mut 
                     *unsignaled = Some(sem);
                 }
             }
+            Op::BindImages(binds) => {
+                PENDING_IMG.lock().extend(binds);
+            }
             Op::Submit { cmds, mut waits, fence, lazy, seq, copies } => {
+                // (The image binds taken before it go first: it waits for them.)
+                flush_image_binds();
                 if let Some(s) = unsignaled.take() {
                     waits.retain(|w| w.0 != s);
                 }
@@ -918,6 +958,23 @@ impl Rec {
             super::copier::wait(copies);
         }
         ctx().bind_sparse(&binds, signal)
+    }
+
+    /// `Ctx::bind_image_sparse` in queue order (`tune tex_sparse`), handed to
+    /// the recorder at once: the renderer registers the image after this, so
+    /// a batch of any renderer that uses it is queued after the bind, and
+    /// every submission after the bind waits for it (`Ctx::submit_to`).
+    pub fn bind_image_sparse(&self, binds: Vec<super::vk::ImageBind>) -> Result<(), String> {
+        if deferred() {
+            push(Op::BindImages(binds), true);
+            return Ok(());
+        }
+        let t0 = std::time::Instant::now();
+        let r = ctx().bind_image_sparse(&binds);
+        IMAGE_BINDS[0].fetch_add(1, Ordering::Relaxed);
+        IMAGE_BINDS[1].fetch_add(binds.len() as u64, Ordering::Relaxed);
+        IMAGE_BINDS[2].fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        r
     }
 
     /// `Ctx::submit_cmds` of batch `seq` in queue order once the copies up

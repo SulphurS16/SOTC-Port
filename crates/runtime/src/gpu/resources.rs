@@ -427,6 +427,124 @@ pub struct Image {
     /// uploaded it views from there on --, but a view from above them has the
     /// image uploaded again (`render::texture_inner`).
     pub skipped_top: u32,
+    /// A sparse-resident texture (`tune tex_sparse`): memory only for its
+    /// levels from `SparseImg::bound_from` on and its mip tail -- the title
+    /// left the levels above unmapped, nothing uploads or samples them --,
+    /// `memory` empty.
+    pub sparse: Option<Box<SparseImg>>,
+}
+
+/// A sparse-resident texture's memory (`tune tex_sparse`): each bound level
+/// below the mip tail and the tail hold a range of image blocks
+/// (`suballoc`), bound on the main queue (`Ctx::bind_image_sparse`).
+pub struct SparseImg {
+    /// The first level in the mip tail; the tail's bytes and its offset in
+    /// the image's opaque range.
+    pub tail_first: u32,
+    pub tail_size: u64,
+    pub tail_offset: u64,
+    /// The sparse block's texels (width, height) and bytes; the memory
+    /// types the image allows.
+    pub gran: (u32, u32),
+    pub block: u64,
+    pub type_bits: u32,
+    /// Each level's memory below the tail (None: unbound); the tail's.
+    pub levels: Vec<Option<super::suballoc::ImageMem>>,
+    pub tail: Option<super::suballoc::ImageMem>,
+    /// The first bound level: the levels from it on all have memory.
+    pub bound_from: u32,
+}
+
+impl SparseImg {
+    /// Its memory ranges, taken out (released once the GPU is done with
+    /// the image).
+    pub fn take_mems(&mut self) -> Vec<super::suballoc::ImageMem> {
+        let mut v: Vec<super::suballoc::ImageMem> = self.levels.iter_mut().filter_map(|m| m.take()).collect();
+        v.extend(self.tail.take());
+        v
+    }
+
+    /// The bytes of memory level `l` (below the tail) takes: its blocks.
+    pub fn level_bytes(&self, width: u32, height: u32, l: u32) -> u64 {
+        let (w, h) = ((width >> l).max(1), (height >> l).max(1));
+        w.div_ceil(self.gran.0) as u64 * h.div_ceil(self.gran.1) as u64 * self.block
+    }
+}
+
+impl Image {
+    /// The memory ranges of a sparse-resident image (none otherwise), taken
+    /// out for its retirement.
+    pub fn sparse_mems(&mut self) -> Vec<super::suballoc::ImageMem> {
+        self.sparse.as_mut().map_or(Vec::new(), |s| s.take_mems())
+    }
+}
+
+/// Whether textures of format `f` can be sparse-resident here (`tune
+/// tex_sparse`): BC formats only (sampled and transfers, MUTABLE_FORMAT, as
+/// `create_image` makes them), with the standard block shape.
+pub fn sparse_ok(c: &Ctx, f: vk::Format) -> bool {
+    if !c.sparse_images || !matches!(f.as_raw(), 131..=146) {
+        return false;
+    }
+    static CACHE: parking_lot::Mutex<Option<HashMap<i32, bool>>> = parking_lot::Mutex::new(None);
+    if let Some(&v) = CACHE.lock().as_ref().and_then(|m| m.get(&f.as_raw())) {
+        return v;
+    }
+    let usage = vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::TRANSFER_SRC;
+    let flags = vk::ImageCreateFlags::MUTABLE_FORMAT | vk::ImageCreateFlags::SPARSE_BINDING | vk::ImageCreateFlags::SPARSE_RESIDENCY;
+    let v = unsafe {
+        c.instance.get_physical_device_image_format_properties(c.pdev, f, vk::ImageType::TYPE_2D, vk::ImageTiling::OPTIMAL, usage, flags).is_ok()
+            && c.instance
+                .get_physical_device_sparse_image_format_properties(c.pdev, f, vk::ImageType::TYPE_2D, vk::SampleCountFlags::TYPE_1, usage, vk::ImageTiling::OPTIMAL)
+                .iter()
+                .any(|p| p.aspect_mask.contains(vk::ImageAspectFlags::COLOR) && !p.flags.contains(vk::SparseImageFormatFlags::NONSTANDARD_BLOCK_SIZE))
+    };
+    CACHE.lock().get_or_insert_with(HashMap::new).insert(f.as_raw(), v);
+    v
+}
+
+/// A sparse-resident texture image for `key` (`tune tex_sparse`; a 2D BC
+/// texture of one layer, `sparse_ok`), no memory bound yet: the renderer
+/// binds its levels (`Renderer::sparse_bind_levels`) before anything uses it.
+pub fn create_sparse_image(key: ImageKey) -> Result<Image, String> {
+    let c = ctx();
+    let usage = vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::TRANSFER_SRC;
+    let ici = vk::ImageCreateInfo::default()
+        .flags(vk::ImageCreateFlags::MUTABLE_FORMAT | vk::ImageCreateFlags::SPARSE_BINDING | vk::ImageCreateFlags::SPARSE_RESIDENCY)
+        .image_type(vk::ImageType::TYPE_2D)
+        .format(key.format)
+        .extent(vk::Extent3D { width: key.width, height: key.height, depth: 1 })
+        .mip_levels(key.levels)
+        .array_layers(1)
+        .samples(vk::SampleCountFlags::TYPE_1)
+        .tiling(vk::ImageTiling::OPTIMAL)
+        .usage(usage)
+        .initial_layout(vk::ImageLayout::UNDEFINED);
+    unsafe {
+        let image = c.device.create_image(&ici, None).map_err(|e| format!("vkCreateImage (sparse) {key:?}: {e}"))?;
+        let req = c.device.get_image_memory_requirements(image);
+        let sreq = c.device.get_image_sparse_memory_requirements(image);
+        let Some(s) = sreq.iter().find(|s| s.format_properties.aspect_mask.contains(vk::ImageAspectFlags::COLOR)) else {
+            c.device.destroy_image(image, None);
+            return Err(format!("sparse image {key:?}: no color requirements"));
+        };
+        super::life::created(super::life::IMAGE, vk::Handle::as_raw(image), 0);
+        let g = s.format_properties.image_granularity;
+        let tail_first = s.image_mip_tail_first_lod.min(key.levels);
+        let sparse = SparseImg {
+            tail_first,
+            tail_size: if tail_first < key.levels { s.image_mip_tail_size } else { 0 },
+            tail_offset: s.image_mip_tail_offset,
+            gran: (g.width.max(1), g.height.max(1)),
+            block: req.alignment.max(1),
+            type_bits: req.memory_type_bits,
+            levels: vec![None; tail_first as usize],
+            tail: None,
+            bound_from: key.levels,
+        };
+        let last_used = super::FRAMES.load(std::sync::atomic::Ordering::Relaxed);
+        Ok(Image { key, image, memory: Default::default(), views: Default::default(), gpu_written: false, uploaded_hash: 0, validated: None, upload_batch: u64::MAX, born: (0, 0), storage_ok: false, usage, tile_index: None, cpu_checked: u64::MAX, pitch: 0, guest_stale: false, stale_stamp: 0, stale_listed: false, reuse_checked: 0, edges: None, last_write: 0, last_write_frame: 0, meta: None, meta_dirty: false, meta_fill: None, meta_listed: false, guest_newer: false, bytes: 0, last_used, min_lod: 0, skipped_top: 0, sparse: Some(Box::new(sparse)) })
+    }
 }
 
 pub fn is_depth(f: vk::Format) -> bool {
@@ -522,7 +640,7 @@ pub fn create_image(key: ImageKey, target: bool) -> Result<Image, String> {
             return Err(format!("bind image memory {key:?}: {e}"));
         }
         let last_used = super::FRAMES.load(std::sync::atomic::Ordering::Relaxed);
-        Ok(Image { key, image, memory, views: Default::default(), gpu_written: false, uploaded_hash: 0, validated: None, upload_batch: u64::MAX, born: (0, 0), storage_ok, usage, tile_index: None, cpu_checked: u64::MAX, pitch: 0, guest_stale: false, stale_stamp: 0, stale_listed: false, reuse_checked: 0, edges: None, last_write: 0, last_write_frame: 0, meta: None, meta_dirty: false, meta_fill: None, meta_listed: false, guest_newer: false, bytes: req.size, last_used, min_lod: 0, skipped_top: 0 })
+        Ok(Image { key, image, memory, views: Default::default(), gpu_written: false, uploaded_hash: 0, validated: None, upload_batch: u64::MAX, born: (0, 0), storage_ok, usage, tile_index: None, cpu_checked: u64::MAX, pitch: 0, guest_stale: false, stale_stamp: 0, stale_listed: false, reuse_checked: 0, edges: None, last_write: 0, last_write_frame: 0, meta: None, meta_dirty: false, meta_fill: None, meta_listed: false, guest_newer: false, bytes: req.size, last_used, min_lod: 0, skipped_top: 0, sparse: None })
     }
 }
 
@@ -567,7 +685,7 @@ impl PooledImage {
 /// state of a newly created one; its contents are undefined until cleared.
 pub fn reuse_image(key: ImageKey, p: PooledImage) -> Image {
     let last_used = super::FRAMES.load(std::sync::atomic::Ordering::Relaxed);
-    Image { key, image: p.image, memory: p.memory, views: p.views, gpu_written: false, uploaded_hash: 0, validated: None, upload_batch: u64::MAX, born: (0, 0), storage_ok: p.storage_ok, usage: p.usage, tile_index: None, cpu_checked: u64::MAX, pitch: 0, guest_stale: false, stale_stamp: 0, stale_listed: false, reuse_checked: 0, edges: None, last_write: 0, last_write_frame: 0, meta: None, meta_dirty: false, meta_fill: None, meta_listed: false, guest_newer: false, bytes: p.bytes, last_used, min_lod: 0, skipped_top: 0 }
+    Image { key, image: p.image, memory: p.memory, views: p.views, gpu_written: false, uploaded_hash: 0, validated: None, upload_batch: u64::MAX, born: (0, 0), storage_ok: p.storage_ok, usage: p.usage, tile_index: None, cpu_checked: u64::MAX, pitch: 0, guest_stale: false, stale_stamp: 0, stale_listed: false, reuse_checked: 0, edges: None, last_write: 0, last_write_frame: 0, meta: None, meta_dirty: false, meta_fill: None, meta_listed: false, guest_newer: false, bytes: p.bytes, last_used, min_lod: 0, skipped_top: 0, sparse: None }
 }
 
 pub fn aspect(f: vk::Format) -> vk::ImageAspectFlags {

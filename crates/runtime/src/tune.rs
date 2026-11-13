@@ -2402,8 +2402,20 @@ pub const TEX_RESIDENT: usize = 373;
 /// skipped levels later -- they came in -- is uploaded again whole
 /// (`SOTC_TEX_SKIP_TOP`, 1; 0: every level, as before).
 pub const TEX_SKIP_TOP: usize = 374;
+/// Streamed textures whose top levels the title left unmapped (as
+/// `tex_skip_top` finds them) are sparse-resident images: the whole mip chain
+/// and its views as before -- sampling unchanged --, memory bound only to
+/// the levels mapped and the mip tail (2048x2048 BC: 1.4 of 5.4 MiB with
+/// level 0 unmapped; ~1.5 GiB of textures in play, LOG 2026-11-12 evening).
+/// Levels mapped later are bound before they are uploaded; binds go to a
+/// queue of their own in the recorder's order (on the main queue each one
+/// idled the GPU 0.3-1 ms: it waited for the work before it), and a later
+/// main-queue submission waits for one not done yet
+/// (`render::Renderer::sparse_bind_levels`, `vk::Ctx::bind_image_sparse`;
+/// `SOTC_TEX_SPARSE`; needs sparseResidencyImage2D, SOTC_SPARSE_IMAGES=0 off).
+pub const TEX_SPARSE: usize = 375;
 
-const TABLE: [(&str, &str, i64); 375] = [
+const TABLE: [(&str, &str, i64); 376] = [
     ("inbatch", "SOTC_INBATCH_WAITS", 1),
     ("batch_max", "SOTC_BATCH_MAX", 128),
     ("batch_idle", "SOTC_BATCH_IDLE", 64),
@@ -2779,6 +2791,7 @@ const TABLE: [(&str, &str, i64); 375] = [
     ("par_merge_carry", "SOTC_PAR_MERGE_CARRY", 1),
     ("tex_resident", "SOTC_TEX_RESIDENT", 0),
     ("tex_skip_top", "SOTC_TEX_SKIP_TOP", 1),
+    ("tex_sparse", "SOTC_TEX_SPARSE", 0),
 ];
 const UNSET: i64 = i64::MIN;
 static VALUES: [AtomicI64; TABLE.len()] = [const { AtomicI64::new(UNSET) }; TABLE.len()];

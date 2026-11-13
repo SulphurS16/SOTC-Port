@@ -12,6 +12,7 @@ mod log;
 mod addrlog;
 mod falloc;
 mod queueprobe;
+mod sparseprobe;
 mod achievements;
 mod quality;
 mod audio;
@@ -186,6 +187,10 @@ fn parse_args() -> Config {
             "--queue-probe" => {
                 let rest: Vec<String> = args.by_ref().collect();
                 std::process::exit(queueprobe::run(&rest));
+            }
+            "--sparse-probe" => {
+                let rest: Vec<String> = args.by_ref().collect();
+                std::process::exit(sparseprobe::run(&rest));
             }
             "--fault-bench" => {
                 let rest: Vec<String> = args.by_ref().collect();
