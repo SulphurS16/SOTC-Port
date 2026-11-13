@@ -2413,6 +2413,9 @@ pub const TEX_SKIP_TOP: usize = 374;
 /// main-queue submission waits for one not done yet
 /// (`render::Renderer::sparse_bind_levels`, `vk::Ctx::bind_image_sparse`;
 /// `SOTC_TEX_SPARSE`; needs sparseResidencyImage2D, SOTC_SPARSE_IMAGES=0 off).
+/// -1 (default): on where the device-local budget is under 6.5 GiB, off on
+/// larger cards (walks' worst frames 10-40 ms higher with it on this 8 GB
+/// laptop, `render::tex_sparse_on`); 0 off, 1 on.
 pub const TEX_SPARSE: usize = 375;
 /// With `tex_sparse`: sparse textures of the shapes lately asked for made
 /// ahead by a thread of their own, levels 1.. and the mip tail bound in
@@ -2797,7 +2800,7 @@ const TABLE: [(&str, &str, i64); 377] = [
     ("par_merge_carry", "SOTC_PAR_MERGE_CARRY", 1),
     ("tex_resident", "SOTC_TEX_RESIDENT", 0),
     ("tex_skip_top", "SOTC_TEX_SKIP_TOP", 1),
-    ("tex_sparse", "SOTC_TEX_SPARSE", 0),
+    ("tex_sparse", "SOTC_TEX_SPARSE", -1),
     ("tex_sparse_ahead", "SOTC_TEX_SPARSE_AHEAD", 1),
 ];
 const UNSET: i64 = i64::MIN;

@@ -1824,6 +1824,30 @@ pub static TEX_SPARSE_STATS: [std::sync::atomic::AtomicU64; 7] = [const { std::s
 /// its mip tail: the binds to hand to the queue and the bytes they add (the
 /// image's `bytes` counts them). None: not sparse-resident, or nothing to
 /// bind. On a failure nothing is taken.
+/// `tune tex_sparse` (-1 auto): whether new streamed textures may be
+/// sparse-resident. Auto: on where the device-local budget is under 6.5 GiB
+/// -- a 4-6 GB card, whose textures' unmapped levels (1.2-1.6 GiB in play)
+/// are what keeps it from paging --, off on larger cards: on this 8 GB laptop
+/// walks' worst frames were 10-40 ms higher with them, the GPU slower in
+/// those frames with no bind near (LOG 2026-11-13 night). Decided once.
+fn tex_sparse_on() -> bool {
+    match crate::tune::get(crate::tune::TEX_SPARSE) {
+        0 => false,
+        v if v > 0 => true,
+        _ => {
+            static AUTO: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            *AUTO.get_or_init(|| {
+                let c = ctx();
+                let heap: u64 = (0..c.mem_props.memory_heap_count as usize).filter(|&i| c.mem_props.memory_heaps[i].flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL)).map(|i| c.mem_props.memory_heaps[i].size).sum();
+                let budget = c.vram().map_or(heap.min(super::vk::vram_cap().unwrap_or(u64::MAX)), |v| v.1);
+                let on = c.sparse_images && budget < 6656 << 20;
+                crate::info!("sparse-resident textures (`tune tex_sparse` auto): {} -- device-local budget {} MiB ({} below 6656)", if on { "on" } else { "off" }, budget >> 20, if budget < 6656 << 20 { "" } else { "not " });
+                on
+            })
+        }
+    }
+}
+
 pub(super) fn sparse_level_binds(img: &mut resources::Image, from: u32) -> Result<Option<(super::vk::ImageBind, u64)>, String> {
     let (key, image) = (img.key, img.image);
     let Some(s) = img.sparse.as_mut() else { return Ok(None) };
@@ -11751,7 +11775,7 @@ impl Renderer {
         // (`tune tex_sparse`: a new texture of 1024x1024 or more whose top
         // levels the title left unmapped is made sparse-resident, memory bound
         // from its first mapped level on.)
-        if new_image && !storage && depth_layers == 1 && !ty3d && key.width as u64 * key.height as u64 >= 1 << 20 && crate::tune::get(crate::tune::TEX_SPARSE) != 0 && resources::sparse_ok(ctx(), key.format) {
+        if new_image && !storage && depth_layers == 1 && !ty3d && key.width as u64 * key.height as u64 >= 1 << 20 && tex_sparse_on() && resources::sparse_ok(ctx(), key.format) {
             let tl: Vec<tiling::MipLevel> = resources::texture_layout(t, 1).into_iter().take(key.levels.max(1) as usize).collect();
             self.sparse_create = unmapped_top_levels(t, &tl) as u32;
         }
