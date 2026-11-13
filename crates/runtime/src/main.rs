@@ -1477,6 +1477,18 @@ fn main() {
     for e in &setting_errors {
         warn!("{e} (default used)");
     }
+    // (Before anything counts the logical processors: the settings line below
+    // reports the automatic worker count, kept for the session.)
+    // SOTC_CPU_AFFINITY=<hex mask>: run on those logical CPUs only (e.g. 0xfff:
+    // six cores with SMT, to measure a smaller CPU than the host's).
+    if let Some(mask) = std::env::var("SOTC_CPU_AFFINITY").ok().and_then(|v| usize::from_str_radix(v.trim().trim_start_matches("0x"), 16).ok()) {
+        use windows_sys::Win32::System::Threading::{GetCurrentProcess, SetProcessAffinityMask};
+        if unsafe { SetProcessAffinityMask(GetCurrentProcess(), mask) } != 0 {
+            info!("CPU affinity {mask:#x} ({} logical CPUs)", mask.count_ones());
+        } else {
+            warn!("SOTC_CPU_AFFINITY {mask:#x}: SetProcessAffinityMask failed");
+        }
+    }
     {
         let s = config::settings();
         info!(
@@ -1507,16 +1519,6 @@ fn main() {
     if period != 0 {
         let r = unsafe { windows_sys::Win32::Media::timeBeginPeriod(period) };
         info!("timer resolution {period} ms: {}", if r == 0 { "set" } else { "refused" });
-    }
-    // SOTC_CPU_AFFINITY=<hex mask>: run on those logical CPUs only (e.g. 0xfff:
-    // six cores with SMT, to measure a smaller CPU than the host's).
-    if let Some(mask) = std::env::var("SOTC_CPU_AFFINITY").ok().and_then(|v| usize::from_str_radix(v.trim().trim_start_matches("0x"), 16).ok()) {
-        use windows_sys::Win32::System::Threading::{GetCurrentProcess, SetProcessAffinityMask};
-        if unsafe { SetProcessAffinityMask(GetCurrentProcess(), mask) } != 0 {
-            info!("CPU affinity {mask:#x} ({} logical CPUs)", mask.count_ones());
-        } else {
-            warn!("SOTC_CPU_AFFINITY {mask:#x}: SetProcessAffinityMask failed");
-        }
     }
     {
         let n = thread::apply_cpu_budget();

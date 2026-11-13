@@ -134,7 +134,7 @@ pub fn report() {
     };
     let cpu = process_cpu_100ns();
     let dt = last_t.elapsed().as_secs_f64().max(1e-3);
-    let cores = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1) as f64;
+    let cores = crate::thread::logical_processors() as f64;
     let ours = (cpu - *last_cpu) as f64 / 1e7 / dt / cores * 100.0;
     *last_cpu = cpu;
     *last_t = std::time::Instant::now();

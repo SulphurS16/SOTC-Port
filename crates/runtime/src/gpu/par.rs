@@ -162,7 +162,7 @@ pub fn note_main_wait(ns: u64) {
 /// running: STATUS gap 7, 2026-11-01.
 pub fn auto_workers() -> i64 {
     static AUTO: std::sync::OnceLock<i64> = std::sync::OnceLock::new();
-    *AUTO.get_or_init(|| if std::thread::available_parallelism().map_or(1, |p| p.get()) >= 12 { 2 } else { 0 })
+    *AUTO.get_or_init(|| if crate::thread::logical_processors() >= 12 { 2 } else { 0 })
 }
 
 /// How many of the first `n` workers there are (their threads and renderer

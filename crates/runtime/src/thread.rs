@@ -804,6 +804,16 @@ pub fn process_mask() -> u64 {
     }
 }
 
+/// The logical processors this process may run on: its affinity mask's
+/// (`SOTC_CPU_AFFINITY` simulates a smaller CPU), at most what the system
+/// reports -- for every automatic count of threads (`std::thread::
+/// available_parallelism` ignores the mask: a 4-core simulation started
+/// the recording workers of a 6-core CPU, run 20261113-005832).
+pub fn logical_processors() -> usize {
+    let sys = std::thread::available_parallelism().map_or(1, |p| p.get());
+    (process_mask().count_ones() as usize).clamp(1, sys)
+}
+
 /// Spin-wait defaults for the logical processors the process has (`tune
 /// copy_spin_us`, `rec_spin_us`, `mutex_spins`, `hrt_spin`; their
 /// environment variables still decide). With 8 or fewer, the copy and

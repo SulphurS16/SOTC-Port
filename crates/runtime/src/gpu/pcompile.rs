@@ -83,7 +83,7 @@ pub fn workers() -> usize {
         n if n < 0 => {
             // (Asked at every draw by the prepare thread, `render::ahead_draw`.)
             static AUTO: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-            *AUTO.get_or_init(|| std::thread::available_parallelism().map_or(2, |p| p.get().saturating_sub(4)).clamp(2, 8))
+            *AUTO.get_or_init(|| crate::thread::logical_processors().saturating_sub(4).clamp(2, 8))
         }
         n => n.min(8) as usize,
     }
@@ -95,7 +95,7 @@ pub fn burst_workers() -> usize {
     match crate::tune::get(crate::tune::PIPE_BURST) {
         n if n < 0 => {
             static AUTO: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-            *AUTO.get_or_init(|| std::thread::available_parallelism().map_or(1, |p| p.get()).saturating_sub(1).saturating_sub(workers()))
+            *AUTO.get_or_init(|| crate::thread::logical_processors().saturating_sub(1).saturating_sub(workers()))
         }
         n => n.min(32) as usize,
     }

@@ -6,7 +6,7 @@ use ash::vk;
 use sotc_config::auto::Hardware;
 
 pub fn probe() -> Hardware {
-    let mut h = Hardware { threads: std::thread::available_parallelism().map_or(1, |n| n.get()), ..Hardware::default() };
+    let mut h = Hardware { threads: crate::thread::logical_processors(), ..Hardware::default() };
     unsafe {
         use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
         let mut ms: MEMORYSTATUSEX = std::mem::zeroed();
