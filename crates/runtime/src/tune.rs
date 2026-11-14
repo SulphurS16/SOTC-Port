@@ -2426,7 +2426,8 @@ pub const TEX_SPARSE_AHEAD: usize = 376;
 /// The mirror block pool's empty chunks freed under VRAM pressure (1); 0
 /// keeps them as free blocks -- a test for the device losses under
 /// mirror-block churn (the stress losses of 2026-11-14 came 1-38 s after
-/// a chunk was freed; `SOTC_MIRROR_CHUNK_FREE`).
+/// a chunk was freed); 2 frees only chunks empty for 20 s
+/// (`SOTC_MIRROR_CHUNK_FREE`).
 pub const MIRROR_CHUNK_FREE: usize = 377;
 /// With batch marks: each prologue operation followed by a barrier and a
 /// breadcrumb (the last one completed, for a loss's report); 0 leaves them

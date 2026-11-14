@@ -1572,7 +1572,13 @@ struct BlockPool {
     chunks: FastMap<u64, (vk::DeviceMemory, Vec<u64>, usize)>,
     /// Free blocks in all.
     nfree: usize,
+    /// Chunks with every block free: since when (`tune mirror_chunk_free`
+    /// 2 frees only those empty for `CHUNK_HOLD`).
+    empty_since: FastMap<u64, std::time::Instant>,
 }
+
+/// `tune mirror_chunk_free` 2: how long a chunk stays empty before it is freed.
+const CHUNK_HOLD: std::time::Duration = std::time::Duration::from_secs(20);
 
 const SPARSE_CHUNK: u64 = 16 << 20;
 
@@ -1596,21 +1602,27 @@ impl BlockPool {
             self.nfree += n as usize;
         }
         let fullest = crate::tune::get(crate::tune::ALLOC_FULLEST) != 0;
-        let c = if fullest {
-            self.chunks.values_mut().filter(|c| !c.1.is_empty()).min_by_key(|c| c.1.len())
+        let (&k, c) = if fullest {
+            self.chunks.iter_mut().filter(|(_, c)| !c.1.is_empty()).min_by_key(|(_, c)| c.1.len())
         } else {
-            self.chunks.values_mut().find(|c| !c.1.is_empty())
+            self.chunks.iter_mut().find(|(_, c)| !c.1.is_empty())
         }?;
         let off = c.1.pop()?;
         self.nfree -= 1;
-        Some((c.0, off))
+        let m = c.0;
+        self.empty_since.remove(&k);
+        Some((m, off))
     }
 
     fn give(&mut self, blocks: impl IntoIterator<Item = (vk::DeviceMemory, u64)>) {
         for (m, off) in blocks {
-            if let Some(c) = self.chunks.get_mut(&vk::Handle::as_raw(m)) {
+            let k = vk::Handle::as_raw(m);
+            if let Some(c) = self.chunks.get_mut(&k) {
                 c.1.push(off);
                 self.nfree += 1;
+                if c.1.len() == c.2 {
+                    self.empty_since.entry(k).or_insert_with(std::time::Instant::now);
+                }
             }
         }
     }
@@ -1627,17 +1639,25 @@ impl BlockPool {
     }
 
     /// Frees the chunks no window uses; returns the bytes freed (`tune
-    /// mirror_chunk_free` 0: none, a test).
+    /// mirror_chunk_free` 0: none, a test; 2: only those empty for
+    /// `CHUNK_HOLD`).
     fn trim(&mut self) -> u64 {
-        if crate::tune::get(crate::tune::MIRROR_CHUNK_FREE) == 0 {
+        let mode = crate::tune::get(crate::tune::MIRROR_CHUNK_FREE);
+        if mode == 0 {
             return 0;
         }
-        let empty: Vec<u64> = self.chunks.iter().filter(|(_, c)| c.1.len() == c.2).map(|(k, _)| *k).collect();
+        let empty: Vec<u64> = self
+            .chunks
+            .iter()
+            .filter(|(k, c)| c.1.len() == c.2 && (mode != 2 || self.empty_since.get(*k).is_some_and(|t| t.elapsed() >= CHUNK_HOLD)))
+            .map(|(k, _)| *k)
+            .collect();
         let mut freed = 0;
         for k in &empty {
             if let Some((m, _, n)) = self.chunks.remove(k) {
                 self.nfree -= n;
                 freed += n as u64 * self.block;
+                self.empty_since.remove(k);
                 ctx().free(m);
             }
         }
@@ -12928,7 +12948,7 @@ impl Renderer {
                     let ty = ctx().memory_type(req.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL);
                     match (ty, req.alignment) {
                         (Some(ty), block) if block.is_power_of_two() && block <= SPARSE_CHUNK && (1 << 20) % block == 0 => {
-                            let pool = mem!(self).sparse_pool.get_or_insert_with(|| BlockPool { block, ty, chunks: FastMap::default(), nfree: 0 });
+                            let pool = mem!(self).sparse_pool.get_or_insert_with(|| BlockPool { block, ty, chunks: FastMap::default(), nfree: 0, empty_since: FastMap::default() });
                             if pool.block != block || pool.ty != ty {
                                 unsafe { super::life::destroyed(super::life::BUFFER, vk::Handle::as_raw(buf)); ctx().device.destroy_buffer(buf, None) };
                                 return Err(format!("sparse block {block:#x} / memory type {ty} differ from the pool's"));
