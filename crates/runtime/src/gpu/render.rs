@@ -5195,6 +5195,10 @@ pub struct Renderer {
     /// the GPU path, the wait for the metadata, the probe reads, the clear
     /// recorded, `mark_stale`, the expanded state written.
     meta_steps: [u64; 6],
+    /// SOTC_PERF: what the CPU path's wait for the metadata waited for --
+    /// this batch's graphics writes, the parked compute context's, write-
+    /// backs in flight (bits 0-2).
+    meta_why: u8,
     indirect_diag: Option<(vk::Buffer, vk::DeviceMemory, usize)>,
     indirect_rejected: u32,
     /// Element maps per surface layout (`TileMapKey`): device buffer and
@@ -8320,6 +8324,7 @@ impl Renderer {
         meta_pipes: None,
         meta_gpu: 0,
         meta_steps: [0; 6],
+        meta_why: 0,
         indirect_diag: None,
         indirect_rejected: 0,
         tile_maps: FastMap::default(),
@@ -17514,7 +17519,7 @@ impl Renderer {
                     let names: Vec<String> = colors.iter().flatten().map(|a| format!("{:#x} {}x{} {:?}", a.key.base, a.key.width, a.key.height, a.key.format)).chain(depth.iter().map(|d| format!("depth {:#x} {}x{}", d.key.base, d.key.width, d.key.height))).collect();
                     let s = self.meta_steps.map(|t| t as f64 * 1e3 / hz);
                     crate::info!(
-                        "slow meta clears on {}: {ms:.2} ms ({}; GPU path {:.2}, wait {:.2}, probe {:.2}, clear {:.2}, mark_stale {:.2}, expanded {:.2})",
+                        "slow meta clears on {}: {ms:.2} ms ({}; GPU path {:.2}, wait {:.2}, probe {:.2}, clear {:.2}, mark_stale {:.2}, expanded {:.2}; pending: graphics {}, compute {}, in flight {})",
                         crate::log::thread_name(),
                         names.join(", "),
                         s[0],
@@ -17522,7 +17527,10 @@ impl Renderer {
                         s[2],
                         s[3],
                         s[4],
-                        s[5]
+                        s[5],
+                        self.meta_why & 1 != 0,
+                        self.meta_why & 2 != 0,
+                        self.meta_why & 4 != 0
                     );
                 }
             }
@@ -21446,6 +21454,7 @@ impl Renderer {
             return;
         }
         self.meta_steps = [0; 6];
+        self.meta_why = 0;
         let perf = perf_on();
         let mut tq = if perf { tsc() } else { 0 };
         macro_rules! step {
@@ -21479,6 +21488,10 @@ impl Renderer {
             step!(0);
             // The metadata must have landed in guest memory (waits if needed)
             // unless the GPU filled all of it with a known dword.
+            if perf && fill.is_none() {
+                let over = |cx: &BatchCtx| (wb_maybe(cx, mbase, msize) && cx.writebacks.iter().any(|p| p.base < mbase + msize && mbase < p.base + p.size)) || cx.zc_writes.iter().any(|&(w, n)| w < mbase + msize && mbase < w + n);
+                self.meta_why |= over(&self.cx) as u8 | (over(&self.cx_park) as u8) << 1 | (writeback_in_flight(mbase, msize) as u8) << 2;
+            }
             if fill.is_none() && self.sync_guest(mbase, msize) && perf_on() {
                 *META_DECLINES.lock().get_or_insert_with(HashMap::new).entry("(CPU path waited for the GPU)").or_default() += 1;
             }
