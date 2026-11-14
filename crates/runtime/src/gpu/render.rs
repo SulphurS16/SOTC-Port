@@ -6899,6 +6899,10 @@ impl SlowTarget {
 /// wrote (`tune meta_parked`).
 pub static META_PARKED_SUBMITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// SOTC_PERF: fast-clear checks (`apply_meta_clears`) of 1 ms or more, their
+/// microseconds (per second in the "slow meta clears/s" line).
+pub static SLOW_META: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
 /// Slow render-target setups (`SlowTarget`).
 pub static SLOW_TARGETS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
@@ -17518,6 +17522,8 @@ impl Renderer {
             let hz = crate::hle::kernel::time::tsc_hz_or(2_592_000_000) as f64;
             let ms = tsc().wrapping_sub(tm) as f64 * 1e3 / hz;
             if ms >= 1.0 {
+                SLOW_META[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                SLOW_META[1].fetch_add((ms * 1e3) as u64, std::sync::atomic::Ordering::Relaxed);
                 static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
                 if N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 60 {
                     let names: Vec<String> = colors.iter().flatten().map(|a| format!("{:#x} {}x{} {:?}", a.key.base, a.key.width, a.key.height, a.key.format)).chain(depth.iter().map(|d| format!("depth {:#x} {}x{}", d.key.base, d.key.width, d.key.height))).collect();

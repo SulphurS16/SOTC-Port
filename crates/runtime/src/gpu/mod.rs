@@ -2312,6 +2312,11 @@ fn perf_log(prev: &mut Option<PerfSnap>) {
             let ds: [(u64, u64); 2] = std::array::from_fn(|i| (render::DRAW_SPLIT[i].0.swap(0, Ordering::Relaxed), render::DRAW_SPLIT[i].1.swap(0, Ordering::Relaxed)));
             let per = |(t, n): (u64, u64)| if n == 0 { 0.0 } else { t as f64 / hz * 1e6 / n as f64 };
             crate::info!("draws/s by binding memo: memo {} x {:.1} us, others {} x {:.1} us", ds[0].1, per(ds[0]), ds[1].1, per(ds[1]));
+            // (Fast-clear checks of 1 ms or more: `render::SLOW_META`.)
+            let sm = [render::SLOW_META[0].swap(0, Ordering::Relaxed), render::SLOW_META[1].swap(0, Ordering::Relaxed)];
+            if sm[0] != 0 {
+                crate::info!("slow meta clears/s: {} ({:.1} ms)", sm[0], sm[1] as f64 / 1e3);
+            }
             for (i, name) in ["memo", "other"].iter().enumerate() {
                 let n = ds[i].1.max(1) as f64;
                 let ph: Vec<String> = render::DRAW_PHASES.iter().enumerate().map(|(k, pn)| format!("{pn} {:.2}", render::DRAW_SPLIT_PHASES[i][k].swap(0, Ordering::Relaxed) as f64 / hz * 1e6 / n)).collect();
