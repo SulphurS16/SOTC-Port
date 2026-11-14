@@ -6934,6 +6934,8 @@ const CRUMB_PRO_BARRIER: u64 = 3;
 /// batch's prologue log -- each operation then followed by a barrier and
 /// this mark (three losses of 2026-11-14 stopped among a prologue's copies).
 const CRUMB_PRO_OP: u64 = 4;
+/// Barriers `tune pro_serial` put between prologue operations.
+pub static PRO_SERIAL_BARRIERS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// Prologue operations logged per batch with batch marks (a loss of
 /// 2026-11-14 had more than the 64 logged before).
 const PRO_LOG_MAX: usize = 1024;
@@ -8134,6 +8136,16 @@ impl Renderer {
                     crate::error!("prologue {what}: suspicious copy {:#x}+{:#x} -> {:#x}+{:#x}, {:#x} bytes (renderer {} batch {})", raw(src), r.src_offset, raw(dst), r.dst_offset, r.size, self.inst, self.cx.batch);
                 }
             }
+        }
+        // (`tune pro_serial`: the operation complete before the next starts --
+        // a transfer barrier behind each; with batch marks `pro_marks` 1 puts
+        // its own. Device losses of 2026-11-14 stood at a prologue's closing
+        // barrier with every operation issued and one never complete.)
+        if crate::tune::get(crate::tune::PRO_SERIAL) != 0 && !(self.cx.log_every != 0 && crate::tune::get(crate::tune::PRO_MARKS) == 1 && crate::tune::get(crate::tune::CRUMBS) != 0) {
+            let pro = self.cx.slots[self.cx.cur].pro;
+            let mb = vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::TRANSFER_WRITE).dst_access_mask(vk::AccessFlags::TRANSFER_READ | vk::AccessFlags::TRANSFER_WRITE);
+            unsafe { REC.cmd_pipeline_barrier(pro, vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::TRANSFER, vk::DependencyFlags::empty(), &[mb], &[], &[]) };
+            PRO_SERIAL_BARRIERS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
         if self.cx.log_every != 0 && self.cx.pro_log.len() < PRO_LOG_MAX {
             let total: u64 = regions.iter().map(|r| r.size).sum();

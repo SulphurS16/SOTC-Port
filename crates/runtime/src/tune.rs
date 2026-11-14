@@ -2442,8 +2442,15 @@ pub const PRO_MARKS: usize = 378;
 /// path submitting and waiting for it, ~2 ms a frame while riding
 /// (2026-11-14; `SOTC_META_PARKED`).
 pub const META_PARKED: usize = 379;
+/// Each batch-prologue operation (uploads, copy-ins, forwards, bitmap
+/// fills) completes before the next starts: a transfer barrier behind each.
+/// The device losses of 2026-11-14 stood at a prologue's closing barrier with
+/// every operation issued and one never completing; with the operations
+/// serialized (`pro_marks 1`) the stress mode ran without a loss
+/// (`SOTC_PRO_SERIAL`).
+pub const PRO_SERIAL: usize = 380;
 
-const TABLE: [(&str, &str, i64); 380] = [
+const TABLE: [(&str, &str, i64); 381] = [
     ("inbatch", "SOTC_INBATCH_WAITS", 1),
     ("batch_max", "SOTC_BATCH_MAX", 128),
     ("batch_idle", "SOTC_BATCH_IDLE", 64),
@@ -2824,6 +2831,7 @@ const TABLE: [(&str, &str, i64); 380] = [
     ("mirror_chunk_free", "SOTC_MIRROR_CHUNK_FREE", 1),
     ("pro_marks", "SOTC_PRO_MARKS", 1),
     ("meta_parked", "SOTC_META_PARKED", 0),
+    ("pro_serial", "SOTC_PRO_SERIAL", 0),
 ];
 const UNSET: i64 = i64::MIN;
 static VALUES: [AtomicI64; TABLE.len()] = [const { AtomicI64::new(UNSET) }; TABLE.len()];

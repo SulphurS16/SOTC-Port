@@ -2233,7 +2233,7 @@ fn perf_log(prev: &mut Option<PerfSnap>) {
         let fg = [render::FORGETS[0].swap(0, Ordering::Relaxed), render::FORGETS[1].swap(0, Ordering::Relaxed)];
         let hf = [render::HOISTED_FWD[0].swap(0, Ordering::Relaxed), render::HOISTED_FWD[1].swap(0, Ordering::Relaxed)];
         let sc = [render::STAGED_COPYINS[0].swap(0, Ordering::Relaxed), render::STAGED_COPYINS[1].swap(0, Ordering::Relaxed)];
-        crate::info!("buffer bindings/s by path: {}; batch prologue operations {} (prologue barriers {}; forwards there for {} uploads, {} mirror copy-ins; copy-ins staged through buffers of their own {} ({} KiB)); upload-copy forgets {} over {} entries", bp.join(", "), now.pro_ops - p.pro_ops, now.pro_barriers - p.pro_barriers, hf[0], hf[1], sc[0], sc[1] >> 10, fg[0], fg[1]);
+        crate::info!("buffer bindings/s by path: {}; batch prologue operations {} (prologue barriers {}; forwards there for {} uploads, {} mirror copy-ins; copy-ins staged through buffers of their own {} ({} KiB); barriers between its operations, `tune pro_serial`: {}); upload-copy forgets {} over {} entries", bp.join(", "), now.pro_ops - p.pro_ops, now.pro_barriers - p.pro_barriers, hf[0], hf[1], sc[0], sc[1] >> 10, render::PRO_SERIAL_BARRIERS.swap(0, Ordering::Relaxed), fg[0], fg[1]);
         // (SOTC_PERF=2: the shaders whose commands' descriptors cost most.)
         if let Some(m) = render::SHADER_DESC.lock().take() {
             let mut v: Vec<((u8, u64), render::ShaderDesc)> = m.into_iter().collect();
