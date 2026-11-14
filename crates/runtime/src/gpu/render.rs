@@ -6899,6 +6899,11 @@ impl SlowTarget {
 /// wrote (`tune meta_parked`).
 pub static META_PARKED_SUBMITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// Mirror copy-ins the upload ring could not take: staged through a host
+/// buffer of their own (made for the copy, freed after its batch), and their
+/// bytes (per second beside the prologue operations).
+pub static STAGED_COPYINS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
 /// SOTC_PERF: fast-clear checks (`apply_meta_clears`) of 1 ms or more, their
 /// microseconds (per second in the "slow meta clears/s" line).
 pub static SLOW_META: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
@@ -13588,6 +13593,8 @@ impl Renderer {
                             }
                         };
                         self.retired.push((self.open_seq, Retired::Buffer(sb, sm)));
+                        STAGED_COPYINS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        STAGED_COPYINS[1].fetch_add(total, std::sync::atomic::Ordering::Relaxed);
                         (sb, 0, Some(sp))
                     }
                 };
