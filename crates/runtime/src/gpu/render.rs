@@ -2649,6 +2649,8 @@ struct Closed {
     cmd_marks: Vec<u16>,
     log_every: u32,
     wb_log: Vec<WbNote>,
+    /// `tune batch_marks`: its prologue's operations (`Renderer::pro_note`).
+    pro_log: Vec<String>,
 }
 
 /// What a batch held, for stall reports: draws and dispatches, the last
@@ -2710,6 +2712,8 @@ struct BatchNote {
     marks: Vec<u16>,
     /// Its end-of-batch copies.
     wb: Vec<WbNote>,
+    /// Its prologue's operations (`tune batch_marks`).
+    pro: Vec<String>,
     /// Whether the batch was logged.
     logged: bool,
 }
@@ -4780,6 +4784,8 @@ pub(super) struct BatchCtx {
     log_every: u32,
     /// Its end-of-batch copies (`stall_report`).
     wb_log: Vec<WbNote>,
+    /// Its prologue's operations (`tune batch_marks`, `Renderer::pro_note`).
+    pro_log: Vec<String>,
     /// `Renderer::try_multi`.
     multi: Option<MultiDraw>,
     /// The index buffer bound in this batch (at offset 0: draws start at their
@@ -5982,8 +5988,10 @@ fn slow_batch_report(c: &Completion, ts: [u64; 2], ns: u64) {
 /// the commands after its last time stamp: one of them has not finished.
 fn hung_commands(b: &Completion) -> String {
     let (at, log) = (&b.note.marks, &b.note.log);
+    // (Its prologue's operations: three losses stopped inside prologues.)
+    let pro = if b.note.pro.is_empty() { String::new() } else { format!(" (prologue: {})", b.note.pro.iter().take(16).cloned().collect::<Vec<_>>().join("; ")) };
     if log.is_empty() {
-        return String::new();
+        return pro;
     }
     let c = ctx();
     let mut marks = vec![[0u64; 2]; at.len()];
@@ -5998,7 +6006,7 @@ fn hung_commands(b: &Completion) -> String {
     // copies may still run behind the last stamp.)
     let wb: Vec<String> = b.note.wb.iter().take(48).map(|&(base, size, buf, off, host, mirror, bits)| format!("{base:#x}+{size:#x} from {buf:#x}+{off:#x} to ring {host:#x}{}{}", if mirror { " mirror" } else { "" }, if bits { " bitmap" } else { "" })).collect();
     let wb = if wb.is_empty() || from + 2 < log.len() { String::new() } else { format!("; its {} end-of-batch copies: {}", b.note.wb.len(), wb.join(", ")) };
-    format!(" (reached command {from} of {}; next: {}{wb})", log.len(), list.join(", "))
+    format!(" (reached command {from} of {}; next: {}{wb}){pro}", log.len(), list.join(", "))
 }
 
 pub fn stall_report() -> String {
@@ -6518,6 +6526,7 @@ fn new_batch_ctx(c: &'static super::vk::Ctx, ring_bytes: u64, dring_bytes: u64, 
                 cmd_log: Vec::new(),
                 cmd_marks: Vec::new(),
                 wb_log: Vec::new(),
+                pro_log: Vec::new(),
                 log_every: 0,
                 res_chunk: (0, 0, false, 0),
                 multi: None,
@@ -7966,6 +7975,29 @@ impl Renderer {
         }
     }
 
+    /// A prologue operation (copies or a fill, as `regions`): kept for the
+    /// stall report (`tune batch_marks`), its regions checked always -- a copy
+    /// of nothing or of more than 128 MiB, an offset past 1 TiB is logged at
+    /// once (three device losses of 2026-11-14 stopped inside prologues'
+    /// copies, past their barrier).
+    fn pro_note(&mut self, what: &str, src: vk::Buffer, dst: vk::Buffer, regions: &[vk::BufferCopy]) {
+        let raw = |h: vk::Buffer| vk::Handle::as_raw(h);
+        for r in regions {
+            if r.size == 0 || r.size > 128 << 20 || r.src_offset > 1 << 40 || r.dst_offset > 1 << 40 {
+                static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+                if N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 16 {
+                    crate::error!("prologue {what}: suspicious copy {:#x}+{:#x} -> {:#x}+{:#x}, {:#x} bytes (renderer {} batch {})", raw(src), r.src_offset, raw(dst), r.dst_offset, r.size, self.inst, self.cx.batch);
+                }
+            }
+        }
+        if self.cx.log_every != 0 && self.cx.pro_log.len() < 64 {
+            let total: u64 = regions.iter().map(|r| r.size).sum();
+            let lo = regions.iter().map(|r| r.dst_offset).min().unwrap_or(0);
+            let hi = regions.iter().map(|r| r.dst_offset + r.size).max().unwrap_or(0);
+            self.cx.pro_log.push(format!("{what} {:#x} -> {:#x}: {} regions, {:#x} bytes, dst {lo:#x}..{hi:#x}", raw(src), raw(dst), regions.len(), total));
+        }
+    }
+
     /// The current batch's prologue command buffer (begun on first use,
     /// after a barrier behind earlier batches: ring segments they read are
     /// overwritten). It is submitted ahead of the batch with a barrier
@@ -8647,6 +8679,7 @@ impl Renderer {
             cmd_marks: std::mem::take(&mut self.cx.cmd_marks),
             log_every: std::mem::take(&mut self.cx.log_every),
             wb_log: std::mem::take(&mut self.cx.wb_log),
+            pro_log: std::mem::take(&mut self.cx.pro_log),
         }
     }
 
@@ -9151,7 +9184,7 @@ impl Renderer {
             (queries, m)
         });
         let dev_batches = [(if g.recording { g.dring } else { vk::Buffer::null() }, g.batch), (if cs.recording { cs.dring } else { vk::Buffer::null() }, cs.batch)];
-        let note = BatchNote { cmds: g.n_cmds + cs.n_cmds, shader: if g.recording { g.last_shader } else { cs.last_shader }, bind: !waits.is_empty(), cbs: cmds.len() as u8, logged: g.log_every != 0, log: g.cmd_log, marks: g.cmd_marks, wb: g.wb_log };
+        let note = BatchNote { cmds: g.n_cmds + cs.n_cmds, shader: if g.recording { g.last_shader } else { cs.last_shader }, bind: !waits.is_empty(), cbs: cmds.len() as u8, logged: g.log_every != 0, log: g.cmd_log, marks: g.cmd_marks, wb: g.wb_log, pro: g.pro_log };
         if !self.fwd_checks.is_empty() {
             let checks = std::mem::take(&mut self.fwd_checks);
             FWD_DST.lock().get_or_insert_with(HashMap::new).insert(seq, checks);
@@ -10608,6 +10641,8 @@ impl Renderer {
         if crate::tune::get(crate::tune::PROLOGUE) != 0 {
             let pro = self.prologue_cmd();
             unsafe { REC.cmd_fill_buffer(pro, self.cx.dring.buffer, off, n * 4, 0) };
+            let dring = self.cx.dring.buffer;
+            self.pro_note("zero fill", vk::Buffer::null(), dring, &[vk::BufferCopy { src_offset: 0, dst_offset: off, size: n * 4 }]);
         } else {
             self.end_rendering();
             unsafe { REC.cmd_fill_buffer(self.cx.cmd, self.cx.dring.buffer, off, n * 4, 0) };
@@ -13375,10 +13410,12 @@ impl Renderer {
                 let pro = self.prologue_cmd();
                 if !regions.is_empty() {
                     unsafe { REC.cmd_copy_buffer(pro, src, vbuf, &regions) };
+                    self.pro_note("copy-in", src, vbuf, &regions);
                 }
                 // (Pages other spans than the guest copy's.)
                 for (b, r) in &held {
                     unsafe { REC.cmd_copy_buffer(pro, *b, vbuf, std::slice::from_ref(r)) };
+                    self.pro_note("copy-in held page", *b, vbuf, std::slice::from_ref(r));
                 }
                 // (The forwards land after the copy-in and the earlier
                 // forwards they overlap, as below.)
@@ -13390,6 +13427,7 @@ impl Renderer {
                     }
                     since.extend(over.iter().map(|r| (r.dst_offset, r.dst_offset + r.size)));
                     unsafe { REC.cmd_copy_buffer(pro, *pbuf, vbuf, over) };
+                    self.pro_note("forward into the window", *pbuf, vbuf, over);
                 }
                 if !fwd_copies.is_empty() && perf_on() {
                     HOISTED_FWD[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -14928,7 +14966,9 @@ impl Renderer {
                     since.clear();
                 }
                 since.push((a, b));
-                unsafe { REC.cmd_copy_buffer(pro, *buf, self.cx.ring.buffer, std::slice::from_ref(r)) };
+                let ring = self.cx.ring.buffer;
+                unsafe { REC.cmd_copy_buffer(pro, *buf, ring, std::slice::from_ref(r)) };
+                self.pro_note("forward into the ring", *buf, ring, std::slice::from_ref(r));
             }
             if perf_on() {
                 HOISTED_FWD[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -16135,7 +16175,9 @@ impl Renderer {
                             if hoisted {
                                 prologue_barrier(pro);
                             }
-                            unsafe { REC.cmd_copy_buffer(pro, self.cx.ring.buffer, dev_buf, &[region]) };
+                            let ring = self.cx.ring.buffer;
+                            unsafe { REC.cmd_copy_buffer(pro, ring, dev_buf, &[region]) };
+                            self.pro_note("upload", ring, dev_buf, &[region]);
                         } else {
                             self.end_rendering();
                             if forwarded {
