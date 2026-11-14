@@ -2446,7 +2446,9 @@ pub const META_PARKED: usize = 379;
 /// fills) completes before the next starts: a transfer barrier behind each.
 /// The device losses of 2026-11-14 stood at a prologue's closing barrier with
 /// every operation issued and one never completing; with the operations
-/// serialized (`pro_marks 1`) the stress mode ran without a loss
+/// serialized the stress mode (`mirror_trim 2`) ran 3.6 hours without a
+/// loss (m8, m11, m12) where it lost one about every 45 minutes without.
+/// Cost: the Shrine level, colossus 15 +2% (in-run rounds). 1 by default
 /// (`SOTC_PRO_SERIAL`).
 pub const PRO_SERIAL: usize = 380;
 
@@ -2831,7 +2833,7 @@ const TABLE: [(&str, &str, i64); 381] = [
     ("mirror_chunk_free", "SOTC_MIRROR_CHUNK_FREE", 1),
     ("pro_marks", "SOTC_PRO_MARKS", 1),
     ("meta_parked", "SOTC_META_PARKED", 0),
-    ("pro_serial", "SOTC_PRO_SERIAL", 0),
+    ("pro_serial", "SOTC_PRO_SERIAL", 1),
 ];
 const UNSET: i64 = i64::MIN;
 static VALUES: [AtomicI64; TABLE.len()] = [const { AtomicI64::new(UNSET) }; TABLE.len()];
