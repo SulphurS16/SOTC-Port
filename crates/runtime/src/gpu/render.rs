@@ -1626,8 +1626,12 @@ impl BlockPool {
         format!("mirror block pool {} chunks, {} MiB, {} blocks free (chunks by use <25% {}, <50% {}, <75% {}, more {})", self.chunks.len(), bytes >> 20, self.nfree, quarters[0], quarters[1], quarters[2], quarters[3])
     }
 
-    /// Frees the chunks no window uses; returns the bytes freed.
+    /// Frees the chunks no window uses; returns the bytes freed (`tune
+    /// mirror_chunk_free` 0: none, a test).
     fn trim(&mut self) -> u64 {
+        if crate::tune::get(crate::tune::MIRROR_CHUNK_FREE) == 0 {
+            return 0;
+        }
         let empty: Vec<u64> = self.chunks.iter().filter(|(_, c)| c.1.len() == c.2).map(|(k, _)| *k).collect();
         let mut freed = 0;
         for k in &empty {
@@ -2630,6 +2634,8 @@ fn cp_view_on() -> bool {
 /// A recording context's part of a submission (`Renderer::close_ctx`).
 struct Closed {
     recording: bool,
+    /// SOTC_GPU_PROFILE: its prologue's time was stamped.
+    pro_profiled: bool,
     cmds: smallvec::SmallVec<[vk::CommandBuffer; 2]>,
     pending: Vec<PendingWrite>,
     dev_writes: Vec<(u64, vk::Buffer, u64, u64)>,
@@ -2876,7 +2882,7 @@ struct Completion {
     actions: Vec<super::cp::EopAction>,
     submitted: std::time::Instant,
     /// Timestamp query pool and the label of each written timestamp.
-    profile: Option<(vk::QueryPool, Vec<String>)>,
+    profile: Option<(vk::QueryPool, Vec<String>, bool)>,
     /// Bounds of `writebacks` and `actions` (set by `push_completion`): the
     /// scans for pending CPU-performed writes check it first (they run for
     /// every bound buffer and texture: ~3% of the GPU thread at 38 fps).
@@ -3892,8 +3898,8 @@ fn completion_thread() {
             }
         }
         stall_watch_harvested(&c);
-        if let Some((pool, labels)) = &c.profile {
-            record_profile(*pool, labels);
+        if let Some((pool, labels, pro)) = &c.profile {
+            record_profile(*pool, labels, *pro);
         }
         let tw = std::time::Instant::now();
         let fence_ns = tail_ns();
@@ -4247,11 +4253,15 @@ pub fn gpu_profile_on() -> bool {
 }
 
 const PROFILE_QUERIES: u32 = 16384;
+/// The last two of a slot's profile queries: its batch's prologue, from past
+/// its barrier to its end (written in the prologue's command buffer, so the
+/// batch's own reset at its start leaves them).
+const PROFILE_PRO: u32 = PROFILE_QUERIES - 2;
 
 /// Accumulated GPU time per label: (count, nanoseconds).
 static GPU_PROFILE: parking_lot::Mutex<Option<std::collections::HashMap<String, (u64, u64)>>> = parking_lot::Mutex::new(None);
 
-fn record_profile(pool: vk::QueryPool, labels: &[String]) {
+fn record_profile(pool: vk::QueryPool, labels: &[String], prologue: bool) {
     let n = labels.len();
     let mut ts = vec![0u64; n];
     let ok = unsafe { ctx().device.get_query_pool_results(pool, 0, &mut ts, vk::QueryResultFlags::TYPE_64 | vk::QueryResultFlags::WAIT) };
@@ -4259,8 +4269,17 @@ fn record_profile(pool: vk::QueryPool, labels: &[String]) {
         return;
     }
     let period = ctx().limits.timestamp_period as f64;
+    // (Its prologue: past its barrier -- earlier batches done -- to its end.)
+    let mut pro = [0u64; 2];
+    let pro_ok = prologue && unsafe { ctx().device.get_query_pool_results(pool, PROFILE_PRO, &mut pro, vk::QueryResultFlags::TYPE_64 | vk::QueryResultFlags::WAIT) }.is_ok();
     let mut g = GPU_PROFILE.lock();
     let map = g.get_or_insert_with(std::collections::HashMap::new);
+    if pro_ok {
+        let ns = (pro[1].saturating_sub(pro[0]) as f64 * period) as u64;
+        let e = map.entry("(prologue: its copies and fills, past its barrier)".to_string()).or_insert((0, 0));
+        e.0 += 1;
+        e.1 += ns;
+    }
     for i in 1..n {
         let ns = (ts[i].saturating_sub(ts[i - 1]) as f64 * period) as u64;
         let e = map.entry(labels[i].clone()).or_insert((0, 0));
@@ -4883,6 +4902,8 @@ pub(super) struct BatchCtx {
     vgen_keep: vk::Buffer,
     /// The current slot's prologue is being recorded; operations put there.
     pro_recording: bool,
+    /// SOTC_GPU_PROFILE: the prologue's time is stamped (`PROFILE_PRO`).
+    pro_profiled: bool,
     /// The last `upload_guest_ex` bound a pending write's device copy.
     upload_devcopy: bool,
     /// Shader stages the CP prepared before taking the lock for the next
@@ -6565,6 +6586,7 @@ fn new_batch_ctx(c: &'static super::vk::Ctx, ring_bytes: u64, dring_bytes: u64, 
                 vs_sgpr: None,
                 vgen_keep: vk::Buffer::null(),
                 pro_recording: false,
+                pro_profiled: false,
                 upload_devcopy: false,
                 pre_cs: None,
                 pre_draw: None,
@@ -7700,7 +7722,7 @@ impl Renderer {
         let q = self.cx.slots[self.cx.cur].queries;
         if q != vk::QueryPool::null() {
             unsafe {
-                REC.cmd_reset_query_pool(self.cx.cmd, q, 0, PROFILE_QUERIES);
+                REC.cmd_reset_query_pool(self.cx.cmd, q, 0, PROFILE_PRO);
                 REC.cmd_write_timestamp(self.cx.cmd, vk::PipelineStageFlags::BOTTOM_OF_PIPE, q, 0);
             }
             self.cx.marks.push("(batch start)".into());
@@ -7764,7 +7786,7 @@ impl Renderer {
     /// mark, attributed to `label`.
     fn mark(&mut self, label: impl FnOnce() -> String) {
         let q = self.cx.slots[self.cx.cur].queries;
-        let profile = q != vk::QueryPool::null() && self.cx.recording && self.cx.marks.len() < PROFILE_QUERIES as usize;
+        let profile = q != vk::QueryPool::null() && self.cx.recording && self.cx.marks.len() < PROFILE_PRO as usize;
         let diag = self.cx.recording && super::vk::checkpoints_enabled();
         if !profile && !diag {
             return;
@@ -8085,6 +8107,15 @@ impl Renderer {
             }
             prologue_barrier(pro);
             self.crumb(pro, CRUMB_PRO_BARRIER);
+            // (SOTC_GPU_PROFILE: its time from here to its end.)
+            let q = self.cx.slots[self.cx.cur].queries;
+            if q != vk::QueryPool::null() {
+                unsafe {
+                    REC.cmd_reset_query_pool(pro, q, PROFILE_PRO, 2);
+                    REC.cmd_write_timestamp(pro, vk::PipelineStageFlags::BOTTOM_OF_PIPE, q, PROFILE_PRO);
+                }
+                self.cx.pro_profiled = true;
+            }
             if super::vk::checkpoints_enabled() {
                 super::vk::checkpoint(pro, format!("[r{} b{}] prologue after its barrier", self.inst, self.cx.batch));
             }
@@ -8723,6 +8754,9 @@ impl Renderer {
                 REC.end_command_buffer(slot.cmd).ok();
                 if self.cx.pro_recording {
                     prologue_barrier(slot.pro);
+                    if self.cx.pro_profiled && slot.queries != vk::QueryPool::null() {
+                        REC.cmd_write_timestamp(slot.pro, vk::PipelineStageFlags::BOTTOM_OF_PIPE, slot.queries, PROFILE_PRO + 1);
+                    }
                     REC.end_command_buffer(slot.pro).ok();
                     cmds.push(slot.pro);
                 }
@@ -8732,6 +8766,7 @@ impl Renderer {
         }
         Closed {
             recording,
+            pro_profiled: std::mem::take(&mut self.cx.pro_profiled),
             cmds,
             pending,
             dev_writes,
@@ -9250,7 +9285,7 @@ impl Renderer {
                     l.insert_str(0, &p);
                 }
             }
-            (queries, m)
+            (queries, m, g.pro_profiled)
         });
         let dev_batches = [(if g.recording { g.dring } else { vk::Buffer::null() }, g.batch), (if cs.recording { cs.dring } else { vk::Buffer::null() }, cs.batch)];
         let note = BatchNote { cmds: g.n_cmds + cs.n_cmds, shader: if g.recording { g.last_shader } else { cs.last_shader }, bind: !waits.is_empty(), cbs: cmds.len() as u8, logged: g.log_every != 0, log: g.cmd_log, marks: g.cmd_marks, wb: g.wb_log, pro: g.pro_log };
