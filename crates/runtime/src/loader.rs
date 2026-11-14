@@ -464,6 +464,11 @@ pub fn report_patch(m: &LoadedModule, s: &PatchStats) {
     for rel in s.syscalls.iter().take(20) {
         crate::info!("{}+{:#x}: syscall replaced by ud2", m.name, rel);
     }
+    // (Logged once: whether the title's SSE4a instructions run as they are.)
+    static SSE4A_NOTED: std::sync::Once = std::sync::Once::new();
+    if crate::sse4a::host_has_sse4a() {
+        SSE4A_NOTED.call_once(|| crate::info!("SSE4a: this CPU implements it: the title's EXTRQ/INSERTQ run natively (no trampolines)"));
+    }
     if s.sse4a_patched + s.sse4a_trapped.len() > 0 {
         crate::info!(
             "{}: SSE4a (not implemented by this CPU): {} sites emulated by trampolines, {} by trap emulation",

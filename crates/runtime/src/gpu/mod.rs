@@ -2034,31 +2034,58 @@ fn process_cpu_100ns() -> u64 {
     ft(k) + ft(u)
 }
 
+/// A dependent chain of `8 * iters` 64-bit register adds: one cycle each on
+/// every x86-64 core, the clock probes' yardstick. (Until 2026-11-14 the
+/// probes timed a multiply-rotate chain in Rust, assumed 4 cycles a step; it
+/// compiles to `imul` + `shld` here, 4 cycles on the laptop's Intel but 5 on
+/// the desktop's Zen 3, whose readings were 4/5 of its clock: 3.5-3.65 GHz
+/// shown for ~4.4-4.6 GHz, checked against add and imul chains in assembly.)
+#[inline(never)]
+pub(crate) fn add_chain(iters: u64) {
+    let mut x: u64 = 1;
+    let mut n = iters.max(1);
+    // SAFETY: registers only; no memory or stack use.
+    unsafe {
+        core::arch::asm!(
+            "2:",
+            "add {x}, {y}",
+            "add {x}, {y}",
+            "add {x}, {y}",
+            "add {x}, {y}",
+            "add {x}, {y}",
+            "add {x}, {y}",
+            "add {x}, {y}",
+            "add {x}, {y}",
+            "dec {n}",
+            "jnz 2b",
+            x = inout(reg) x,
+            y = in(reg) 3u64,
+            n = inout(reg) n,
+            options(nomem, nostack),
+        );
+    }
+    std::hint::black_box((x, n));
+}
+
 /// Debug (SOTC_PERF=1): the clock the cores run at, in MHz, from a dependent
-/// multiply-rotate chain (4 cycles a step: 3 for the 64-bit multiply, 1 for
-/// the rotate; no algebra shortens it) timed by this thread's own cycle
-/// counter (time-stamp counter ticks, `tsc_hz`, while it runs: preemption
-/// does not count; the shortest of three runs). The host's power management
-/// moves it severalfold within and between runs: compare per-unit costs at
+/// chain of adds (`add_chain`, one cycle each) timed by this thread's own
+/// cycle counter (time-stamp counter ticks, `tsc_hz`, while it runs:
+/// preemption does not count; the shortest of three runs). The host's power
+/// management moves it within and between runs: compare per-unit costs at
 /// similar clocks.
 fn clock_probe_mhz(tsc_hz: f64) -> f64 {
     use windows_sys::Win32::System::Threading::GetCurrentThread;
     use windows_sys::Win32::System::WindowsProgramming::QueryThreadCycleTime;
-    const STEPS: u32 = 100_000;
-    let a = std::hint::black_box(0x5851_F42D_4C95_7F2Du64);
+    const ITERS: u64 = 50_000;
     let mut best = u64::MAX;
     for _ in 0..3 {
         let (mut c0, mut c1) = (0u64, 0u64);
         unsafe { QueryThreadCycleTime(GetCurrentThread(), &mut c0) };
-        let mut x = std::hint::black_box(1u64);
-        for _ in 0..STEPS {
-            x = x.wrapping_mul(a).rotate_left(17);
-        }
-        std::hint::black_box(x);
+        add_chain(ITERS);
         unsafe { QueryThreadCycleTime(GetCurrentThread(), &mut c1) };
         best = best.min(c1.saturating_sub(c0).max(1));
     }
-    (STEPS * 4) as f64 * tsc_hz / best as f64 / 1e6
+    (ITERS * 8) as f64 * tsc_hz / best as f64 / 1e6
 }
 
 /// Debug (SOTC_PERF=1): per-second GPU-thread activity.

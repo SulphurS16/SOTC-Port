@@ -252,16 +252,15 @@ pub fn start_hitch(ms: u32) -> Result<(), String> {
 }
 
 /// While the timeline records: the cores' clock every millisecond or so, by a
-/// dependent multiply-rotate chain (4 cycles a step, `clock_probe_mhz`) timed
-/// by this thread's cycle counter, and a span on track `clock` where it falls
-/// under 70% of its usual: the laptop's short dips show in the slow frames
-/// they cause, all recording threads slowing at once.
+/// dependent chain of adds (`super::add_chain`, one cycle each) timed by this
+/// thread's cycle counter, and a span on track `clock` where it falls under
+/// 70% of its usual: the laptop's short dips show in the slow frames they
+/// cause, all recording threads slowing at once.
 fn clock_watch() {
     use windows_sys::Win32::System::Threading::GetCurrentThread;
     use windows_sys::Win32::System::WindowsProgramming::QueryThreadCycleTime;
-    const STEPS: u32 = 5_000;
+    const ITERS: u64 = 2_500;
     let hz = crate::hle::kernel::time::tsc_hz_or(0) as f64;
-    let a = std::hint::black_box(0x5851_F42D_4C95_7F2Du64);
     let mut usual = 0f64;
     let mut low: Option<(i64, f64)> = None;
     loop {
@@ -272,13 +271,9 @@ fn clock_watch() {
         }
         let (mut c0, mut c1) = (0u64, 0u64);
         unsafe { QueryThreadCycleTime(GetCurrentThread(), &mut c0) };
-        let mut x = std::hint::black_box(1u64);
-        for _ in 0..STEPS {
-            x = x.wrapping_mul(a).rotate_left(17);
-        }
-        std::hint::black_box(x);
+        super::add_chain(ITERS);
         unsafe { QueryThreadCycleTime(GetCurrentThread(), &mut c1) };
-        let mhz = (STEPS * 4) as f64 * hz / c1.saturating_sub(c0).max(1) as f64 / 1e6;
+        let mhz = (ITERS * 8) as f64 * hz / c1.saturating_sub(c0).max(1) as f64 / 1e6;
         usual = (usual * 0.9995).max(mhz);
         if mhz < usual * 0.7 {
             low = Some(low.map_or((now(), mhz), |(t, m)| (t, m.min(mhz))));
