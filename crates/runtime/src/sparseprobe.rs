@@ -16,6 +16,16 @@ pub fn run(args: &[String]) -> i32 {
     if args.first().is_some_and(|a| a == "buffers") {
         return unbound_buffer_tests();
     }
+    if args.first().is_some_and(|a| a == "churnfree") {
+        let secs = args.get(1).and_then(|s| s.parse::<u64>().ok()).unwrap_or(600);
+        return match unsafe { churn_free(secs) } {
+            Ok(()) => 0,
+            Err(e) => {
+                println!("sparse churnfree: {e}");
+                1
+            }
+        };
+    }
     if args.first().is_some_and(|a| a == "churn") {
         let secs = args.get(1).and_then(|s| s.parse::<u64>().ok()).unwrap_or(600);
         return match unsafe { churn(secs) } {
@@ -676,6 +686,222 @@ unsafe fn churn(secs: u64) -> Result<(), String> {
         device.destroy_buffer(sbuf, None);
         for c in chunks {
             device.free_memory(c, None);
+        }
+        device.destroy_device(None);
+        instance.destroy_instance(None);
+        r.map_err(|e| format!("device wait idle: {e}"))
+    }
+}
+
+/// `sotc --sparse-probe churnfree [seconds]`: `churn` with the mirror block
+/// pool's memory life -- blocks come from 4 MiB chunks allocated on demand;
+/// a block an unbind released is free once the submission after that bind
+/// call has completed (the unbind executed), and a chunk whose blocks are
+/// all free is freed (one spare kept), as `BlockPool::trim` does under VRAM
+/// pressure. Each submission also copies host-memory data into bound blocks
+/// (the prologues' copy-ins). The stress losses of 2026-11-14 came 1-38 s
+/// after such a free: does the driver lose the device on this pattern alone?
+unsafe fn churn_free(secs: u64) -> Result<(), String> {
+    unsafe {
+        let entry = ash::Entry::load().map_err(|e| format!("{e}"))?;
+        let app = vk::ApplicationInfo::default().api_version(vk::make_api_version(0, 1, 3, 0));
+        let instance = entry.create_instance(&vk::InstanceCreateInfo::default().application_info(&app), None).map_err(|e| format!("instance: {e}"))?;
+        let pdevs = instance.enumerate_physical_devices().map_err(|e| format!("{e}"))?;
+        let pdev = *pdevs.iter().find(|&&p| instance.get_physical_device_properties(p).device_type == vk::PhysicalDeviceType::DISCRETE_GPU).or(pdevs.first()).ok_or("no device")?;
+        let qfs = instance.get_physical_device_queue_family_properties(pdev);
+        let gfx = qfs.iter().position(|q| q.queue_flags.contains(vk::QueueFlags::GRAPHICS | vk::QueueFlags::SPARSE_BINDING)).ok_or("no sparse graphics family")? as u32;
+        let prio = [1.0f32];
+        let qci = [vk::DeviceQueueCreateInfo::default().queue_family_index(gfx).queue_priorities(&prio)];
+        let df = vk::PhysicalDeviceFeatures::default().sparse_binding(true).sparse_residency_buffer(true);
+        let device = instance.create_device(pdev, &vk::DeviceCreateInfo::default().queue_create_infos(&qci).enabled_features(&df), None).map_err(|e| format!("device: {e}"))?;
+        let queue = device.get_device_queue(gfx, 0);
+        let mem_props = instance.get_physical_device_memory_properties(pdev);
+        let find = |bits: u32, want: vk::MemoryPropertyFlags| (0..mem_props.memory_type_count).find(|&i| bits >> i & 1 != 0 && mem_props.memory_types[i as usize].property_flags.contains(want));
+        const NB: usize = 4096; // blocks of the sparse buffer (256 MiB of 64 KiB)
+        const PER: usize = 64; // blocks a chunk (4 MiB)
+        const TARGET: usize = 1536; // blocks kept bound (~96 MiB)
+        let sbuf = device
+            .create_buffer(&vk::BufferCreateInfo::default().size(NB as u64 * (64 << 10)).usage(vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST | vk::BufferUsageFlags::STORAGE_BUFFER).flags(vk::BufferCreateFlags::SPARSE_BINDING | vk::BufferCreateFlags::SPARSE_RESIDENCY), None)
+            .map_err(|e| format!("sparse buffer: {e}"))?;
+        let req = device.get_buffer_memory_requirements(sbuf);
+        let block = req.alignment.max(64 << 10);
+        let mt = find(req.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL).ok_or("no device-local type")?;
+        // Host staging: the copy-ins' source.
+        let hbuf = device.create_buffer(&vk::BufferCreateInfo::default().size(4 << 20).usage(vk::BufferUsageFlags::TRANSFER_SRC), None).map_err(|e| format!("{e}"))?;
+        let hreq = device.get_buffer_memory_requirements(hbuf);
+        let ht = find(hreq.memory_type_bits, vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT).ok_or("no host type")?;
+        let hmem = device.allocate_memory(&vk::MemoryAllocateInfo::default().allocation_size(hreq.size).memory_type_index(ht), None).map_err(|e| format!("{e}"))?;
+        device.bind_buffer_memory(hbuf, hmem, 0).map_err(|e| format!("{e}"))?;
+        let hp = device.map_memory(hmem, 0, hreq.size, vk::MemoryMapFlags::empty()).map_err(|e| format!("{e}"))? as *mut u32;
+        for i in 0..(hreq.size as usize / 4) {
+            *hp.add(i) = i as u32 ^ 0x5A5A_5A5A;
+        }
+        let pool = device.create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(gfx).flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER), None).map_err(|e| format!("{e}"))?;
+        const FLIGHT: usize = 4;
+        let cmds = device.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(pool).command_buffer_count(FLIGHT as u32)).map_err(|e| format!("{e}"))?;
+        let fences: Vec<vk::Fence> = (0..FLIGHT).map(|_| device.create_fence(&vk::FenceCreateInfo::default().flags(vk::FenceCreateFlags::SIGNALED), None)).collect::<Result<_, _>>().map_err(|e| format!("{e}"))?;
+        let sems: Vec<vk::Semaphore> = (0..FLIGHT).map(|_| device.create_semaphore(&vk::SemaphoreCreateInfo::default(), None)).collect::<Result<_, _>>().map_err(|e| format!("{e}"))?;
+        // Chunks: memory, free slots, slots in use (bound or awaiting release).
+        let mut chunks: Vec<Option<(vk::DeviceMemory, Vec<usize>, usize)>> = Vec::new();
+        // Buffer block -> (chunk, slot); releases awaiting their submission.
+        let mut at: Vec<Option<(usize, usize)>> = vec![None; NB];
+        // (The submission that last used each block: unbound only once it
+        // has completed, as the trim's blocks.)
+        let mut last_use: Vec<u64> = vec![0; NB];
+        let mut releasing: Vec<(u64, usize, usize)> = Vec::new();
+        let mut slot_sub: [u64; FLIGHT] = [0; FLIGHT];
+        let mut rng: u64 = 0x2545_F491_4F6C_DD1D;
+        let mut next = || {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng
+        };
+        let t0 = std::time::Instant::now();
+        let (mut calls, mut subs, mut allocs, mut frees, mut bound_n) = (0u64, 0u64, 0u64, 0u64, 0usize);
+        let mut done_sub = 0u64;
+        let mut k = 0usize;
+        while t0.elapsed().as_secs() < secs {
+            let slot = k % FLIGHT;
+            k += 1;
+            match device.wait_for_fences(&[fences[slot]], true, 5_000_000_000) {
+                Ok(()) => {}
+                Err(e) => return Err(format!("after {:.1} s, {calls} bind calls, {subs} submissions, {allocs} chunks allocated, {frees} freed: fence wait {e}", t0.elapsed().as_secs_f64())),
+            }
+            device.reset_fences(&[fences[slot]]).ok();
+            // (Submissions complete in order: this slot's was the oldest.)
+            done_sub = done_sub.max(slot_sub[slot]);
+            // Releases whose unbind executed: their slots free again.
+            releasing.retain(|&(s, c, i)| {
+                if s > done_sub {
+                    return true;
+                }
+                if let Some(ch) = chunks[c].as_mut() {
+                    ch.1.push(i);
+                    ch.2 -= 1;
+                }
+                false
+            });
+            // Chunks with every slot free: freed, one spare kept.
+            let empty: Vec<usize> = (0..chunks.len()).filter(|&c| chunks[c].as_ref().is_some_and(|ch| ch.2 == 0)).collect();
+            for &c in empty.iter().skip(1) {
+                if let Some((m, _, _)) = chunks[c].take() {
+                    device.free_memory(m, None);
+                    frees += 1;
+                }
+            }
+            let mut keep: Vec<usize> = (0..NB).filter(|&i| at[i].is_some()).collect();
+            let mut binds = Vec::new();
+            // Unbind 32 bound blocks (more when over the target).
+            let n_un = if bound_n > TARGET { 64 } else { 32 };
+            for _ in 0..n_un {
+                if keep.len() <= 64 {
+                    break;
+                }
+                let j = (next() as usize) % keep.len();
+                if last_use[keep[j]] > done_sub {
+                    continue;
+                }
+                let i = keep.swap_remove(j);
+                let (c, s) = at[i].take().unwrap();
+                // (Free once the submission after this call has completed.)
+                releasing.push((subs + 1, c, s));
+                bound_n -= 1;
+                binds.push(vk::SparseMemoryBind { resource_offset: i as u64 * block, size: block, memory: vk::DeviceMemory::null(), memory_offset: 0, flags: vk::SparseMemoryBindFlags::empty() });
+            }
+            // Bind 32 (fewer when over the target), new chunks as needed.
+            let n_b = if bound_n > TARGET { 16 } else { 32 };
+            let mut newly = Vec::new();
+            for _ in 0..n_b {
+                let c = match (0..chunks.len()).find(|&c| chunks[c].as_ref().is_some_and(|ch| !ch.1.is_empty())) {
+                    Some(c) => c,
+                    None => {
+                        let m = device.allocate_memory(&vk::MemoryAllocateInfo::default().allocation_size(block * PER as u64).memory_type_index(mt), None).map_err(|e| format!("chunk allocation: {e}"))?;
+                        allocs += 1;
+                        let ch = Some((m, (0..PER).rev().collect::<Vec<usize>>(), 0));
+                        match chunks.iter().position(|c| c.is_none()) {
+                            Some(c) => {
+                                chunks[c] = ch;
+                                c
+                            }
+                            None => {
+                                chunks.push(ch);
+                                chunks.len() - 1
+                            }
+                        }
+                    }
+                };
+                let ch = chunks[c].as_mut().unwrap();
+                let s = ch.1.pop().unwrap();
+                ch.2 += 1;
+                let i = loop {
+                    let i = (next() as usize) % NB;
+                    if at[i].is_none() && !binds.iter().any(|b| b.resource_offset == i as u64 * block) {
+                        break i;
+                    }
+                };
+                at[i] = Some((c, s));
+                bound_n += 1;
+                newly.push(i);
+                binds.push(vk::SparseMemoryBind { resource_offset: i as u64 * block, size: block, memory: ch.0, memory_offset: s as u64 * block, flags: vk::SparseMemoryBindFlags::empty() });
+            }
+            let bi = [vk::SparseBufferMemoryBindInfo::default().buffer(sbuf).binds(&binds)];
+            let sig = [sems[slot]];
+            device.queue_bind_sparse(queue, &[vk::BindSparseInfo::default().buffer_binds(&bi).signal_semaphores(&sig)], vk::Fence::null()).map_err(|e| format!("after {calls} calls: vkQueueBindSparse {e}"))?;
+            calls += 1;
+            keep.extend(newly.iter().copied());
+            let cb = cmds[slot];
+            device.begin_command_buffer(cb, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)).map_err(|e| format!("{e}"))?;
+            let mb = vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::MEMORY_WRITE).dst_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE);
+            // (A prologue: a full barrier, then copy-ins into the new blocks.)
+            device.cmd_pipeline_barrier(cb, vk::PipelineStageFlags::ALL_COMMANDS, vk::PipelineStageFlags::ALL_COMMANDS, vk::DependencyFlags::empty(), &[mb], &[], &[]);
+            for &i in &newly {
+                last_use[i] = subs + 1;
+                let src = (next() % 64) * block;
+                device.cmd_copy_buffer(cb, hbuf, sbuf, &[vk::BufferCopy { src_offset: src, dst_offset: i as u64 * block, size: block }]);
+            }
+            device.cmd_pipeline_barrier(cb, vk::PipelineStageFlags::ALL_COMMANDS, vk::PipelineStageFlags::ALL_COMMANDS, vk::DependencyFlags::empty(), &[mb], &[], &[]);
+            for _ in 0..48 {
+                if keep.len() < 2 {
+                    break;
+                }
+                let a = keep[(next() as usize) % keep.len()];
+                let c = keep[(next() as usize) % keep.len()];
+                last_use[a] = subs + 1;
+                last_use[c] = subs + 1;
+                match next() % 3 {
+                    0 => device.cmd_fill_buffer(cb, sbuf, a as u64 * block, block, next() as u32),
+                    1 if a != c => device.cmd_copy_buffer(cb, sbuf, sbuf, &[vk::BufferCopy { src_offset: a as u64 * block, dst_offset: c as u64 * block, size: block }]),
+                    _ => device.cmd_copy_buffer(cb, hbuf, sbuf, &[vk::BufferCopy { src_offset: (next() % 64) * block, dst_offset: a as u64 * block, size: block }]),
+                }
+                let tb = vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::TRANSFER_WRITE).dst_access_mask(vk::AccessFlags::TRANSFER_READ | vk::AccessFlags::TRANSFER_WRITE);
+                device.cmd_pipeline_barrier(cb, vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::TRANSFER, vk::DependencyFlags::empty(), &[tb], &[], &[]);
+            }
+            device.end_command_buffer(cb).map_err(|e| format!("{e}"))?;
+            let cbs = [cb];
+            let ws = [sems[slot]];
+            let wst = [vk::PipelineStageFlags::ALL_COMMANDS];
+            device.queue_submit(queue, &[vk::SubmitInfo::default().command_buffers(&cbs).wait_semaphores(&ws).wait_dst_stage_mask(&wst)], fences[slot]).map_err(|e| format!("after {calls} calls: vkQueueSubmit {e}"))?;
+            subs += 1;
+            slot_sub[slot] = subs;
+            if subs % 20000 == 0 {
+                println!("sparse churnfree: {:.0} s, {calls} bind calls, {subs} submissions, {bound_n} blocks bound, chunks {} alive, {allocs} allocated, {frees} freed", t0.elapsed().as_secs_f64(), chunks.iter().filter(|c| c.is_some()).count());
+            }
+        }
+        let r = device.device_wait_idle();
+        println!("sparse churnfree: {:.0} s, {calls} bind calls, {subs} submissions, {allocs} chunks allocated, {frees} freed, the device {}", t0.elapsed().as_secs_f64(), if r.is_ok() { "fine" } else { "LOST" });
+        for f in fences {
+            device.destroy_fence(f, None);
+        }
+        for s in sems {
+            device.destroy_semaphore(s, None);
+        }
+        device.destroy_command_pool(pool, None);
+        device.destroy_buffer(sbuf, None);
+        device.destroy_buffer(hbuf, None);
+        device.free_memory(hmem, None);
+        for (m, _, _) in chunks.into_iter().flatten() {
+            device.free_memory(m, None);
         }
         device.destroy_device(None);
         instance.destroy_instance(None);
