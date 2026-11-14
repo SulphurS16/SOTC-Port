@@ -1342,7 +1342,8 @@ struct VCache {
     /// invalidations and forwards was ~2% of the graphics thread, run
     /// 20261028-145105). Kept by `insert`/`remove`.
     order: std::collections::BTreeMap<u64, u64>,
-    bufs: FastSet<vk::Buffer>,
+    /// Live windows' buffers and their keys.
+    bufs: FastMap<vk::Buffer, u64>,
     bytes: u64,
     /// Bytes copied in, bindings served (SOTC_PERF).
     copied: u64,
@@ -1352,7 +1353,7 @@ struct VCache {
 impl VCache {
     fn insert(&mut self, w: VWindow) {
         self.order.insert(w.lo, w.hi);
-        self.bufs.insert(w.buf);
+        self.bufs.insert(w.buf, w.lo);
         self.windows.insert(w.lo, w);
     }
 
@@ -1372,7 +1373,13 @@ impl VCache {
 
     /// Whether `b` is a live window's buffer.
     fn live(&self, b: vk::Buffer) -> bool {
-        self.bufs.contains(&b)
+        self.bufs.contains_key(&b)
+    }
+
+    /// The live window whose buffer is `b`.
+    fn by_buf(&mut self, b: vk::Buffer) -> Option<&mut VWindow> {
+        let k = *self.bufs.get(&b)?;
+        self.windows.get_mut(&k)
     }
 }
 
@@ -8092,7 +8099,7 @@ impl Renderer {
         if let Some(s) = m.zc_spans.iter().find(|s| s.2 == b) {
             return format!("zc {:#x}-{:#x}", s.0, s.1);
         }
-        if let Some(w) = m.vcache.as_ref().and_then(|vc| vc.windows.values().find(|w| w.buf == b)) {
+        if let Some(w) = m.vcache.as_mut().and_then(|vc| vc.by_buf(b)) {
             let (mut unbound, mut unbinding) = (0, 0);
             if let Some(sp) = w.sparse.as_ref().filter(|_| hi > lo) {
                 for i in lo / sp.block..=(hi - 1) / sp.block {
@@ -12980,7 +12987,7 @@ impl Renderer {
             let cost = if sparse.is_some() { 0 } else { hi - lo };
             mem!(self).vgen += 1;
             let w = VWindow { lo, hi, buf, mem, valid: vec![0; pages.div_ceil(64)], touched: vec![0; pages.div_ceil(64)], checked: vec![u64::MAX; blocks], stamp: vec![0; blocks], clock: vec![0; blocks], gens: WinGens::new(mem!(self).vgen, (((hi - lo) >> VGEN_SHIFT) + 1) as usize), csrc: vec![5; (((hi - lo) >> VGEN_SHIFT) + 1) as usize], sparse };
-            let vc = mem!(self).vcache.get_or_insert_with(|| VCache { windows: FastMap::default(), order: Default::default(), bufs: FastSet::default(), bytes: 0, copied: 0, hits: 0 });
+            let vc = mem!(self).vcache.get_or_insert_with(|| VCache { windows: FastMap::default(), order: Default::default(), bufs: FastMap::default(), bytes: 0, copied: 0, hits: 0 });
             vc.bytes += cost;
             vc.insert(w);
         }
@@ -13461,7 +13468,7 @@ impl Renderer {
                 let (frame, seq) = (super::FRAMES.load(std::sync::atomic::Ordering::Relaxed), self.last_seq + 1);
                 if let Some(vc) = mem!(self).vcache.as_mut() {
                     for (b, r) in &held {
-                        if let Some(sw) = vc.windows.values_mut().find(|sw| sw.buf == *b) {
+                        if let Some(sw) = vc.by_buf(*b) {
                             let g = sw.lo + r.src_offset;
                             sw.touch(g, g + r.size, frame, seq);
                         }
