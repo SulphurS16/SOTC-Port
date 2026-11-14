@@ -13452,6 +13452,22 @@ impl Renderer {
                 }
                 rest
             };
+            // (The held pages' source blocks count as used by this batch, so
+            // the trim leaves them until it is done: their lazy range settled
+            // meanwhile no longer protects them, and an unbind going out in
+            // this batch's bind call would have the copy read an unbound
+            // block -- zeros marked current here.)
+            if !held.is_empty() {
+                let (frame, seq) = (super::FRAMES.load(std::sync::atomic::Ordering::Relaxed), self.last_seq + 1);
+                if let Some(vc) = mem!(self).vcache.as_mut() {
+                    for (b, r) in &held {
+                        if let Some(sw) = vc.windows.values_mut().find(|sw| sw.buf == *b) {
+                            let g = sw.lo + r.src_offset;
+                            sw.touch(g, g + r.size, frame, seq);
+                        }
+                    }
+                }
+            }
             let (src, regions) = if spans.is_empty() {
                 (vbuf, Vec::new())
             } else if ctx().ext_host.is_some() {
