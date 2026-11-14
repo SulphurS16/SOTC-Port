@@ -5191,6 +5191,10 @@ pub struct Renderer {
     meta_pipes: Option<(vk::DescriptorSetLayout, vk::PipelineLayout, vk::Pipeline, vk::Pipeline)>,
     /// Fast clears decided on the GPU (no drain to read the metadata).
     pub meta_gpu: u64,
+    /// SOTC_PERF: `apply_meta_clears`' steps in the current call (TSC ticks):
+    /// the GPU path, the wait for the metadata, the probe reads, the clear
+    /// recorded, `mark_stale`, the expanded state written.
+    meta_steps: [u64; 6],
     indirect_diag: Option<(vk::Buffer, vk::DeviceMemory, usize)>,
     indirect_rejected: u32,
     /// Element maps per surface layout (`TileMapKey`): device buffer and
@@ -8315,6 +8319,7 @@ impl Renderer {
         dirty_sets: FastMap::default(),
         meta_pipes: None,
         meta_gpu: 0,
+        meta_steps: [0; 6],
         indirect_diag: None,
         indirect_rejected: 0,
         tile_maps: FastMap::default(),
@@ -17507,7 +17512,18 @@ impl Renderer {
                 static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
                 if N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 60 {
                     let names: Vec<String> = colors.iter().flatten().map(|a| format!("{:#x} {}x{} {:?}", a.key.base, a.key.width, a.key.height, a.key.format)).chain(depth.iter().map(|d| format!("depth {:#x} {}x{}", d.key.base, d.key.width, d.key.height))).collect();
-                    crate::info!("slow meta clears on {}: {ms:.2} ms ({})", crate::log::thread_name(), names.join(", "));
+                    let s = self.meta_steps.map(|t| t as f64 * 1e3 / hz);
+                    crate::info!(
+                        "slow meta clears on {}: {ms:.2} ms ({}; GPU path {:.2}, wait {:.2}, probe {:.2}, clear {:.2}, mark_stale {:.2}, expanded {:.2})",
+                        crate::log::thread_name(),
+                        names.join(", "),
+                        s[0],
+                        s[1],
+                        s[2],
+                        s[3],
+                        s[4],
+                        s[5]
+                    );
                 }
             }
         }
@@ -21429,6 +21445,18 @@ impl Renderer {
             worker_stop();
             return;
         }
+        self.meta_steps = [0; 6];
+        let perf = perf_on();
+        let mut tq = if perf { tsc() } else { 0 };
+        macro_rules! step {
+            ($i:expr) => {{
+                if perf {
+                    let t = tsc();
+                    self.meta_steps[$i] += t.wrapping_sub(tq);
+                    tq = t;
+                }
+            }};
+        }
         for (key, slot) in todo {
             let Some(((mbase, msize), fill)) = img!(self).images.get_mut(&key).and_then(|i| {
                 i.meta_dirty = false;
@@ -21440,16 +21468,21 @@ impl Renderer {
             // Written by GPU work not complete yet: decided on the GPU.
             if fill.is_none() {
                 match self.meta_clear_on_gpu(regs, colors, key, slot, mbase, msize) {
-                    Ok(true) => continue,
+                    Ok(true) => {
+                        step!(0);
+                        continue;
+                    }
                     Ok(false) => {}
                     Err(e) => self.report(format!("fast clear decided on the GPU failed (metadata read on the CPU instead): {e}")),
                 }
             }
+            step!(0);
             // The metadata must have landed in guest memory (waits if needed)
             // unless the GPU filled all of it with a known dword.
             if fill.is_none() && self.sync_guest(mbase, msize) && perf_on() {
                 *META_DECLINES.lock().get_or_insert_with(HashMap::new).entry("(CPU path waited for the GPU)").or_default() += 1;
             }
+            step!(1);
             let probe = |off: u64| -> Option<u32> {
                 if let Some(p) = fill {
                     return Some(p);
@@ -21459,6 +21492,7 @@ impl Renderer {
             };
             let offs: Vec<u64> = (0..16).map(|k| k * 4).chain((0..16).map(|k| ((msize / 2) & !3) + k * 4)).chain((0..16).map(|k| msize.saturating_sub(64) + k * 4)).collect();
             let words: Vec<u32> = offs.iter().filter_map(|&o| probe(o)).collect();
+            step!(2);
             if words.is_empty() {
                 continue;
             }
@@ -21506,6 +21540,7 @@ impl Renderer {
                     unsafe { REC.cmd_clear_depth_stencil_image(self.cx.cmd, img, vk::ImageLayout::GENERAL, &value, &ranges) };
                     unordered!(self);
                     oplog(self.inst, || format!("htile clear {:#x} {cleared:?}", key.base));
+                    step!(3);
                     static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
                     if N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 8 || trace_frame() {
                         crate::info!("HTILE clear of depth {:#x} (slices/aspects {:?} of {layers}, depth {} stencil {})", key.base, cleared, value.depth, value.stencil);
@@ -21530,6 +21565,7 @@ impl Renderer {
                     unsafe { REC.cmd_clear_color_image(self.cx.cmd, img, vk::ImageLayout::GENERAL, &value, &[range]) };
                     unordered!(self);
                     oplog(self.inst, || format!("cmask clear {:#x}", key.base));
+                    step!(3);
                     static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
                     if N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 8 {
                         crate::info!("CMASK fast clear of {:#x} {:?} to {w0:#x}/{w1:#x}", key.base, format);
@@ -21537,6 +21573,7 @@ impl Renderer {
                 }
             }
             self.mark_stale(key);
+            step!(4);
             let im = img!(self);
             if let Some(i) = im.images.get_mut(&key) {
                 set_gpu_written!(im, i, key.base);
@@ -21556,6 +21593,7 @@ impl Renderer {
                     super::wblost::ours_fill(mbase, msize, 0xFF);
                 }
             }
+            step!(5);
         }
     }
 
