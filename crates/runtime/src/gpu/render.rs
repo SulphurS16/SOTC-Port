@@ -8037,7 +8037,7 @@ impl Renderer {
             self.cx.pro_log.push(format!("#{k} {what} {:#x} [{sk}] -> {:#x} [{dk}]: {} regions, {:#x} bytes, src {slo:#x}..{shi:#x}, dst {lo:#x}..{hi:#x}", raw(src), raw(dst), regions.len(), total));
             // (Its completion marked: a barrier behind it, then the mark --
             // the stall report's "prologue operation k done".)
-            if let (true, Some(&(cbuf, _))) = (crate::tune::get(crate::tune::CRUMBS) != 0, CRUMBS.get()) {
+            if let (true, Some(&(cbuf, _))) = (crate::tune::get(crate::tune::CRUMBS) != 0 && crate::tune::get(crate::tune::PRO_MARKS) != 0, CRUMBS.get()) {
                 let pro = self.cx.slots[self.cx.cur].pro;
                 let mb = vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::TRANSFER_WRITE).dst_access_mask(vk::AccessFlags::TRANSFER_READ | vk::AccessFlags::TRANSFER_WRITE);
                 let i = (self.inst as u64 * 2 + self.cx.compute as u64) * CRUMB_WORDS + CRUMB_PRO_OP;
