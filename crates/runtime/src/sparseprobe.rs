@@ -748,6 +748,10 @@ unsafe fn churn_free(secs: u64) -> Result<(), String> {
         // (The submission that last used each block: unbound only once it
         // has completed, as the trim's blocks.)
         let mut last_use: Vec<u64> = vec![0; NB];
+        // (A chunk being emptied, as the trim empties the pool's chunks: its
+        // bound blocks unbound first, none bound from it, freed once all its
+        // blocks' unbinds have executed.)
+        let mut draining: Option<usize> = None;
         let mut releasing: Vec<(u64, usize, usize)> = Vec::new();
         let mut slot_sub: [u64; FLIGHT] = [0; FLIGHT];
         let mut rng: u64 = 0x2545_F491_4F6C_DD1D;
@@ -782,7 +786,15 @@ unsafe fn churn_free(secs: u64) -> Result<(), String> {
                 }
                 false
             });
-            // Chunks with every slot free: freed, one spare kept.
+            // Chunks with every slot free: the drained one freed, the others
+            // beyond one spare too.
+            if let Some(c) = draining.filter(|&c| chunks[c].as_ref().is_some_and(|ch| ch.2 == 0)) {
+                if let Some((m, _, _)) = chunks[c].take() {
+                    device.free_memory(m, None);
+                    frees += 1;
+                }
+                draining = None;
+            }
             let empty: Vec<usize> = (0..chunks.len()).filter(|&c| chunks[c].as_ref().is_some_and(|ch| ch.2 == 0)).collect();
             for &c in empty.iter().skip(1) {
                 if let Some((m, _, _)) = chunks[c].take() {
@@ -790,8 +802,29 @@ unsafe fn churn_free(secs: u64) -> Result<(), String> {
                     frees += 1;
                 }
             }
+            // (A new drain every so often: the chunk with the fewest blocks in use.)
+            if draining.is_none() && k % 64 == 0 {
+                draining = (0..chunks.len()).filter(|&c| chunks[c].as_ref().is_some_and(|ch| ch.2 > 0)).min_by_key(|&c| chunks[c].as_ref().map_or(usize::MAX, |ch| ch.2));
+            }
             let mut keep: Vec<usize> = (0..NB).filter(|&i| at[i].is_some()).collect();
             let mut binds = Vec::new();
+            if let Some(dc) = draining {
+                let mut n = 0;
+                let mut j = 0;
+                while j < keep.len() && n < 64 {
+                    let i = keep[j];
+                    if at[i].is_some_and(|(c, _)| c == dc) && last_use[i] <= done_sub {
+                        keep.swap_remove(j);
+                        let (c, s) = at[i].take().unwrap();
+                        releasing.push((subs + 1, c, s));
+                        bound_n -= 1;
+                        n += 1;
+                        binds.push(vk::SparseMemoryBind { resource_offset: i as u64 * block, size: block, memory: vk::DeviceMemory::null(), memory_offset: 0, flags: vk::SparseMemoryBindFlags::empty() });
+                    } else {
+                        j += 1;
+                    }
+                }
+            }
             // Unbind 32 bound blocks (more when over the target).
             let n_un = if bound_n > TARGET { 64 } else { 32 };
             for _ in 0..n_un {
@@ -813,7 +846,7 @@ unsafe fn churn_free(secs: u64) -> Result<(), String> {
             let n_b = if bound_n > TARGET { 16 } else { 32 };
             let mut newly = Vec::new();
             for _ in 0..n_b {
-                let c = match (0..chunks.len()).find(|&c| chunks[c].as_ref().is_some_and(|ch| !ch.1.is_empty())) {
+                let c = match (0..chunks.len()).find(|&c| Some(c) != draining && chunks[c].as_ref().is_some_and(|ch| !ch.1.is_empty())) {
                     Some(c) => c,
                     None => {
                         let m = device.allocate_memory(&vk::MemoryAllocateInfo::default().allocation_size(block * PER as u64).memory_type_index(mt), None).map_err(|e| format!("chunk allocation: {e}"))?;
