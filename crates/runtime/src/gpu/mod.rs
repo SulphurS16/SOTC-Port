@@ -1418,6 +1418,7 @@ fn gfx_thread() {
                     crate::info!("buffer bindings by 16 MiB region since the last report ({} regions, {:.0} ms): {}", v.len(), total as f64 / per_us / 1e3, top.join(", "));
                 }
                 cpuwatch::report();
+                crate::faulthost::report();
                 let mut sites: Vec<(u32, u64)> = render::FLUSH_SITES.lock().take().unwrap_or_default().into_iter().collect();
                 sites.sort_by(|a, b| b.1.cmp(&a.1));
                 crate::info!("synchronizing flushes by render.rs line (count; 100000+line: wait microseconds) since last report: {:?}", &sites[..sites.len().min(12)]);

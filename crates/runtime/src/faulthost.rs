@@ -1,0 +1,485 @@
+//! The fault host: a child process attached as this process's debugger that
+//! moves title-code faults off the title's red zone.
+//!
+//! The title's System V leaf functions keep values in the 128 bytes below the
+//! stack pointer. A fault handled inside the process overwrites part of them
+//! on some machines (the exception frame Windows builds on the faulting
+//! thread's stack: the user's Ryzen 9 5900X, slots -56..-128; the laptop's
+//! i7-10750H left them alone), so `exception::red_zone_check` turned block
+//! arming (`cpu_watch`) and the lazy write-back (`lazy_wb`) off there -- their
+//! faults land in title code -- at a price of 14-27% of the frame walking
+//! (LOG 2026-11-14 evening). A debugger hears of a fault before Windows
+//! builds that frame (another port's finding, its `hosted.rs`), so:
+//!
+//! - this process starts `sotc --fault-host <pid> <mapping>` (hidden, the
+//!   same executable), which attaches with `DebugActiveProcess`;
+//! - for a first-chance access violation whose instruction lies in title code
+//!   (the code ranges published here, `add_code`), the host writes a record
+//!   (the faulting RIP and RSP, the address and access) below the red zone,
+//!   points the thread's RSP at it and its RIP at `sotc_fault_trampoline`,
+//!   and lets it go on;
+//! - the trampoline saves the flags, the integer registers and the whole
+//!   extended state (XSAVE), runs this process's own fault logic
+//!   (`exception::handle_guest_av`: cold blocks, lazy write-backs, the
+//!   write-back probe), restores everything and resumes the faulting
+//!   instruction with the original RSP -- through a slot just below the red
+//!   zone, so nothing at or above RSP - 128 is ever written;
+//! - a fault that logic does not claim is retried once more and passed on to
+//!   the process's own handlers (the crash report).
+//!
+//! Everything else -- our own threads' faults, breakpoints, other exceptions --
+//! goes to the process's handlers as before. Each redirected fault costs a
+//! debug event (the process stopped while the host answers: tens of
+//! microseconds); the lazy write-back takes ~10 such faults a second.
+//! `SOTC_FAULT_HOST=0` never starts the host; `1` starts it where the red
+//! zone is safe too (to test the path).
+
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+
+const MAGIC: u64 = 0x534f_5443_4648_3031; // "SOTCFH01"
+/// Code ranges the host redirects faults from (the title's modules).
+const MAX_CODE: usize = 32;
+/// (thread, RIP) pairs a fault of which is passed on once (not claimed).
+const PASS: usize = 64;
+
+/// The record the host writes below the faulting thread's red zone (the
+/// trampoline's argument).
+#[repr(C)]
+pub struct Redirect {
+    pub rip: u64,
+    pub rsp: u64,
+    pub addr: u64,
+    /// The access: 0 read, 1 write, 8 execute.
+    pub kind: u64,
+}
+
+/// Bytes below the faulting RSP: the red zone (128), the return slot at
+/// RSP - 136, the record above 16-byte alignment.
+const BELOW: u64 = 192;
+/// The return slot (the faulting RIP) below the red zone.
+const RETURN_SLOT: u64 = 136;
+
+/// The mapping shared with the host.
+#[repr(C)]
+struct Shared {
+    magic: u64,
+    /// The trampoline's address in this process.
+    trampoline: u64,
+    /// Set by the host once attached (its first breakpoint continued).
+    attached: AtomicU32,
+    /// Set here to ask the host to detach and exit.
+    quit: AtomicU32,
+    host_pid: AtomicU32,
+    n_code: AtomicU32,
+    /// [lo, hi) code ranges; a range is written before `n_code` counts it.
+    code: [[AtomicU64; 2]; MAX_CODE],
+    /// (thread id, RIP) of faults passed on next time.
+    pass: [[AtomicU64; 2]; PASS],
+    /// The host's counts: faults redirected, redirects that failed, faults
+    /// passed on after a retry, debug events by code (1-9), the host's time
+    /// on redirects (ns).
+    redirected: AtomicU64,
+    failed: AtomicU64,
+    passed: AtomicU64,
+    events: [AtomicU64; 10],
+    redirect_ns: AtomicU64,
+}
+
+static SHARED: AtomicU64 = AtomicU64::new(0);
+/// The trampoline's extended-state area (CPUID leaf 0xD: the XSAVE size for
+/// the features enabled), plus alignment slack; set before the host starts.
+static XSAVE_RESERVE: AtomicU64 = AtomicU64::new(4096 + 64);
+/// Faults the trampoline ran the fault logic for, and those it claimed.
+static TRAMPOLINE_RUNS: AtomicU64 = AtomicU64::new(0);
+static TRAMPOLINE_CLAIMED: AtomicU64 = AtomicU64::new(0);
+
+fn shared() -> Option<&'static Shared> {
+    let p = SHARED.load(Ordering::Acquire);
+    (p != 0).then(|| unsafe { &*(p as *const Shared) })
+}
+
+/// Whether the host is attached (faults in title code are redirected).
+pub fn active() -> bool {
+    shared().is_some_and(|s| s.attached.load(Ordering::Acquire) != 0)
+}
+
+/// Publishes a code range faults are redirected from (a title module, or a
+/// probe of ours while it runs).
+pub fn add_code(lo: u64, hi: u64) {
+    let Some(s) = shared() else { return };
+    let n = s.n_code.load(Ordering::Acquire) as usize;
+    if n >= MAX_CODE {
+        crate::warn!("fault host: code range {lo:#x}-{hi:#x} not published (table full)");
+        return;
+    }
+    s.code[n][0].store(lo, Ordering::Release);
+    s.code[n][1].store(hi, Ordering::Release);
+    s.n_code.store(n as u32 + 1, Ordering::Release);
+}
+
+/// Takes the last published code range back (`add_code` for a probe).
+pub fn pop_code() {
+    if let Some(s) = shared() {
+        let n = s.n_code.load(Ordering::Acquire);
+        if n > 0 {
+            s.n_code.store(n - 1, Ordering::Release);
+        }
+    }
+}
+
+// The trampoline. Entry: RSP = the record (16-byte aligned), every other
+// register as at the fault. Saves the flags and the integer registers (16
+// qwords), then the extended state on a 64-byte aligned area below them,
+// calls `fault_redirected(record)` (Win64), restores all of it, writes the
+// faulting RIP to the return slot below the red zone and jumps there with
+// the original RSP. (`cld`: the Win64 ABI wants the direction flag clear;
+// MXCSR and the x87 control word to their defaults for our code -- XRSTOR
+// puts the title's back.)
+core::arch::global_asm!(
+    ".globl sotc_fault_trampoline",
+    "sotc_fault_trampoline:",
+    "pushfq",
+    "cld",
+    "push rax",
+    "push rcx",
+    "push rdx",
+    "push rbx",
+    "push rbp",
+    "push rsi",
+    "push rdi",
+    "push r8",
+    "push r9",
+    "push r10",
+    "push r11",
+    "push r12",
+    "push r13",
+    "push r14",
+    "push r15",
+    "mov rbp, rsp",
+    "lea rbx, [rsp + 128]",
+    "sub rsp, qword ptr [rip + {reserve}]",
+    "and rsp, -64",
+    "xor eax, eax",
+    "mov qword ptr [rsp + 512], rax",
+    "mov qword ptr [rsp + 520], rax",
+    "mov qword ptr [rsp + 528], rax",
+    "mov qword ptr [rsp + 536], rax",
+    "mov qword ptr [rsp + 544], rax",
+    "mov qword ptr [rsp + 552], rax",
+    "mov qword ptr [rsp + 560], rax",
+    "mov qword ptr [rsp + 568], rax",
+    "mov eax, -1",
+    "mov edx, -1",
+    "xsave64 [rsp]",
+    "sub rsp, 64",
+    "mov dword ptr [rsp + 48], 0x1f80",
+    "ldmxcsr dword ptr [rsp + 48]",
+    "mov word ptr [rsp + 56], 0x027f",
+    "fldcw word ptr [rsp + 56]",
+    "mov rcx, rbx",
+    "call {handler}",
+    "add rsp, 64",
+    "mov eax, -1",
+    "mov edx, -1",
+    "xrstor64 [rsp]",
+    "mov rax, qword ptr [rbx]",
+    "mov rcx, qword ptr [rbx + 8]",
+    "mov qword ptr [rcx - 136], rax",
+    "mov rsp, rbp",
+    "pop r15",
+    "pop r14",
+    "pop r13",
+    "pop r12",
+    "pop r11",
+    "pop r10",
+    "pop r9",
+    "pop r8",
+    "pop rdi",
+    "pop rsi",
+    "pop rbp",
+    "pop rbx",
+    "pop rdx",
+    "pop rcx",
+    "pop rax",
+    "popfq",
+    "mov rsp, qword ptr [rsp + 8]",
+    "jmp qword ptr [rsp - 136]",
+    handler = sym fault_redirected,
+    reserve = sym XSAVE_RESERVE,
+);
+
+unsafe extern "C" {
+    fn sotc_fault_trampoline();
+}
+
+/// The trampoline's call: this process's fault logic for a title-code fault
+/// the host redirected; a fault it does not claim is marked to be passed on
+/// when the instruction faults again.
+extern "win64" fn fault_redirected(rec: *mut Redirect) {
+    let r = unsafe { &*rec };
+    TRAMPOLINE_RUNS.fetch_add(1, Ordering::Relaxed);
+    if crate::exception::handle_guest_av(r.kind, r.addr, r.rip) {
+        TRAMPOLINE_CLAIMED.fetch_add(1, Ordering::Relaxed);
+        return;
+    }
+    if let Some(s) = shared() {
+        let tid = unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() } as u64;
+        let slot = &s.pass[(tid as usize) % PASS];
+        slot[1].store(r.rip, Ordering::Release);
+        slot[0].store(tid, Ordering::Release);
+    }
+}
+
+fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+/// The XSAVE size for the features the OS enabled (CPUID 0xD.0 EBX).
+fn xsave_size() -> u64 {
+    let r = unsafe { core::arch::x86_64::__cpuid_count(0xD, 0) };
+    (r.ebx as u64).max(576).next_multiple_of(64)
+}
+
+/// Starts the host and waits up to `wait_ms` for it to attach. Whether it did.
+pub fn start(wait_ms: u64) -> bool {
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Memory::{CreateFileMappingW, FILE_MAP_ALL_ACCESS, MapViewOfFile, PAGE_READWRITE};
+    use windows_sys::Win32::System::Threading::{CREATE_NO_WINDOW, CreateProcessW, PROCESS_INFORMATION, STARTUPINFOW};
+    if std::env::var("SOTC_FAULT_HOST").is_ok_and(|v| v == "0") {
+        crate::info!("fault host: not started (SOTC_FAULT_HOST=0)");
+        return false;
+    }
+    if !std::arch::is_x86_feature_detected!("xsave") {
+        crate::warn!("fault host: this CPU lacks XSAVE: not started");
+        return false;
+    }
+    XSAVE_RESERVE.store(xsave_size() + 64, Ordering::Release);
+    let pid = std::process::id();
+    let name = format!("Local\\sotc-fault-host-{pid}");
+    let size = std::mem::size_of::<Shared>();
+    let s = unsafe {
+        let h = CreateFileMappingW(INVALID_HANDLE_VALUE, std::ptr::null(), PAGE_READWRITE, 0, size as u32, wide(&name).as_ptr());
+        if h.is_null() {
+            crate::warn!("fault host: CreateFileMapping failed ({})", std::io::Error::last_os_error());
+            return false;
+        }
+        let v = MapViewOfFile(h, FILE_MAP_ALL_ACCESS, 0, 0, size);
+        if v.Value.is_null() {
+            crate::warn!("fault host: MapViewOfFile failed ({})", std::io::Error::last_os_error());
+            return false;
+        }
+        // (The mapping stays for the process's life.)
+        let s = v.Value as *mut Shared;
+        (*s).magic = MAGIC;
+        (*s).trampoline = sotc_fault_trampoline as usize as u64;
+        s
+    };
+    SHARED.store(s as u64, Ordering::Release);
+    let Ok(exe) = std::env::current_exe() else { return false };
+    let cmdline = format!("\"{}\" --fault-host {pid} {name}", exe.display());
+    let mut cmd = wide(&cmdline);
+    let mut si: STARTUPINFOW = unsafe { std::mem::zeroed() };
+    si.cb = std::mem::size_of::<STARTUPINFOW>() as u32;
+    let mut pi: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
+    let t0 = std::time::Instant::now();
+    if unsafe { CreateProcessW(std::ptr::null(), cmd.as_mut_ptr(), std::ptr::null(), std::ptr::null(), 0, CREATE_NO_WINDOW, std::ptr::null(), std::ptr::null(), &si, &mut pi) } == 0 {
+        crate::warn!("fault host: CreateProcess failed ({})", std::io::Error::last_os_error());
+        return false;
+    }
+    unsafe {
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+    }
+    let sh = unsafe { &*s };
+    while sh.attached.load(Ordering::Acquire) == 0 {
+        if t0.elapsed().as_millis() as u64 >= wait_ms {
+            crate::warn!("fault host: pid {} did not attach within {wait_ms} ms", pi.dwProcessId);
+            return false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    crate::info!(
+        "fault host: pid {} attached in {:.0} ms (XSAVE area {} bytes): faults in title code are answered off its red zone",
+        pi.dwProcessId,
+        t0.elapsed().as_secs_f64() * 1e3,
+        xsave_size()
+    );
+    true
+}
+
+/// Asks the host to detach and exit (at a clean exit; it also leaves when this
+/// process ends).
+pub fn stop() {
+    if let Some(s) = shared() {
+        s.quit.store(1, Ordering::Release);
+    }
+}
+
+/// A report line (with the renderer's reports).
+pub fn report() {
+    let Some(s) = shared() else { return };
+    if s.attached.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    let r = s.redirected.load(Ordering::Relaxed);
+    let ev: Vec<String> = (1..10).filter_map(|k| {
+        let n = s.events[k].load(Ordering::Relaxed);
+        (n > 0).then(|| format!("{}:{n}", ["", "exception", "thread", "process", "thread exit", "process exit", "dll", "dll unload", "debug string", "rip"][k]))
+    }).collect();
+    crate::info!(
+        "fault host: {r} faults redirected ({:.1} us each in the host), {} redirects failed, {} passed on; trampoline ran {} ({} claimed); debug events {}",
+        s.redirect_ns.load(Ordering::Relaxed) as f64 / 1e3 / r.max(1) as f64,
+        s.failed.load(Ordering::Relaxed),
+        s.passed.load(Ordering::Relaxed),
+        TRAMPOLINE_RUNS.load(Ordering::Relaxed),
+        TRAMPOLINE_CLAIMED.load(Ordering::Relaxed),
+        ev.join(", ")
+    );
+}
+
+/// The host process (`sotc --fault-host <pid> <mapping>`): never returns when
+/// asked to host; `None` for other command lines.
+pub fn host_entry() -> Option<i32> {
+    let mut a = std::env::args().skip(1);
+    if a.next().as_deref() != Some("--fault-host") {
+        return None;
+    }
+    let pid: u32 = a.next()?.parse().ok()?;
+    let name = a.next()?;
+    Some(run_host(pid, &name))
+}
+
+#[repr(C, align(16))]
+struct Ctx(windows_sys::Win32::System::Diagnostics::Debug::CONTEXT);
+
+fn run_host(pid: u32, name: &str) -> i32 {
+    use windows_sys::Win32::Foundation::{DBG_CONTINUE, DBG_EXCEPTION_NOT_HANDLED, HANDLE};
+    use windows_sys::Win32::System::Diagnostics::Debug::*;
+    use windows_sys::Win32::System::Memory::{FILE_MAP_ALL_ACCESS, MapViewOfFile, OpenFileMappingW};
+    // (CONTEXT_CONTROL for x64: RIP, RSP, EFLAGS, CS, SS.)
+    const CONTEXT_CONTROL: u32 = 0x0010_0001;
+    let size = std::mem::size_of::<Shared>();
+    let s: &Shared = unsafe {
+        let h = OpenFileMappingW(FILE_MAP_ALL_ACCESS, 0, wide(name).as_ptr());
+        if h.is_null() {
+            return 2;
+        }
+        let v = MapViewOfFile(h, FILE_MAP_ALL_ACCESS, 0, 0, size);
+        if v.Value.is_null() {
+            return 2;
+        }
+        &*(v.Value as *const Shared)
+    };
+    if s.magic != MAGIC {
+        return 2;
+    }
+    if unsafe { DebugActiveProcess(pid) } == 0 {
+        return 3;
+    }
+    // (This process ending leaves the game running, unhosted.)
+    unsafe { DebugSetProcessKillOnExit(0) };
+    s.host_pid.store(std::process::id(), Ordering::Release);
+    let mut process: HANDLE = std::ptr::null_mut();
+    let mut threads: std::collections::HashMap<u32, HANDLE> = std::collections::HashMap::new();
+    let mut first_bp = true;
+    let in_code = |rip: u64| {
+        let n = (s.n_code.load(Ordering::Acquire) as usize).min(MAX_CODE);
+        (0..n).any(|i| (s.code[i][0].load(Ordering::Acquire)..s.code[i][1].load(Ordering::Acquire)).contains(&rip))
+    };
+    loop {
+        let mut ev: DEBUG_EVENT = unsafe { std::mem::zeroed() };
+        if unsafe { WaitForDebugEvent(&mut ev, 200) } == 0 {
+            if s.quit.load(Ordering::Acquire) != 0 {
+                unsafe { DebugActiveProcessStop(pid) };
+                return 0;
+            }
+            continue;
+        }
+        let code = ev.dwDebugEventCode;
+        s.events[(code as usize).min(9)].fetch_add(1, Ordering::Relaxed);
+        let mut status = DBG_CONTINUE;
+        match code {
+            CREATE_PROCESS_DEBUG_EVENT => unsafe {
+                let i = ev.u.CreateProcessInfo;
+                process = i.hProcess;
+                threads.insert(ev.dwThreadId, i.hThread);
+                if !i.hFile.is_null() {
+                    windows_sys::Win32::Foundation::CloseHandle(i.hFile);
+                }
+            },
+            CREATE_THREAD_DEBUG_EVENT => unsafe {
+                threads.insert(ev.dwThreadId, ev.u.CreateThread.hThread);
+            },
+            EXIT_THREAD_DEBUG_EVENT => {
+                threads.remove(&ev.dwThreadId);
+            }
+            LOAD_DLL_DEBUG_EVENT => unsafe {
+                let f = ev.u.LoadDll.hFile;
+                if !f.is_null() {
+                    windows_sys::Win32::Foundation::CloseHandle(f);
+                }
+            },
+            EXIT_PROCESS_DEBUG_EVENT => {
+                unsafe { ContinueDebugEvent(ev.dwProcessId, ev.dwThreadId, DBG_CONTINUE) };
+                return 0;
+            }
+            EXCEPTION_DEBUG_EVENT => unsafe {
+                let e = ev.u.Exception;
+                let rec = e.ExceptionRecord;
+                let exc = rec.ExceptionCode as u32;
+                let rip = rec.ExceptionAddress as u64;
+                if exc == 0x8000_0003 && first_bp {
+                    // The attach's own breakpoint.
+                    first_bp = false;
+                    s.attached.store(1, Ordering::Release);
+                } else if exc == 0xC000_0005 && e.dwFirstChance != 0 && rec.NumberParameters >= 2 && in_code(rip) {
+                    let tid = ev.dwThreadId as u64;
+                    let slot = &s.pass[(tid as usize) % PASS];
+                    if slot[0].load(Ordering::Acquire) == tid && slot[1].load(Ordering::Acquire) == rip {
+                        // Its fault logic did not claim it: the process's own
+                        // handlers take it (a crash report).
+                        slot[0].store(0, Ordering::Release);
+                        s.passed.fetch_add(1, Ordering::Relaxed);
+                        status = DBG_EXCEPTION_NOT_HANDLED;
+                    } else {
+                        let t = std::time::Instant::now();
+                        let ok = match threads.get(&ev.dwThreadId) {
+                            Some(&h) => {
+                                let mut c: Ctx = std::mem::zeroed();
+                                c.0.ContextFlags = CONTEXT_CONTROL;
+                                if GetThreadContext(h, &mut c.0) != 0 && c.0.Rip == rip {
+                                    let at = (c.0.Rsp - BELOW) & !0xF;
+                                    let r = Redirect { rip, rsp: c.0.Rsp, addr: rec.ExceptionInformation[1] as u64, kind: rec.ExceptionInformation[0] as u64 };
+                                    let mut written = 0usize;
+                                    if WriteProcessMemory(process, at as _, &r as *const Redirect as _, std::mem::size_of::<Redirect>(), &mut written) != 0 {
+                                        c.0.Rip = s.trampoline;
+                                        c.0.Rsp = at;
+                                        SetThreadContext(h, &c.0) != 0
+                                    } else {
+                                        false
+                                    }
+                                } else {
+                                    false
+                                }
+                            }
+                            None => false,
+                        };
+                        if ok {
+                            s.redirected.fetch_add(1, Ordering::Relaxed);
+                            s.redirect_ns.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                        } else {
+                            s.failed.fetch_add(1, Ordering::Relaxed);
+                            status = DBG_EXCEPTION_NOT_HANDLED;
+                        }
+                    }
+                } else {
+                    status = DBG_EXCEPTION_NOT_HANDLED;
+                }
+            },
+            _ => {}
+        }
+        unsafe { ContinueDebugEvent(ev.dwProcessId, ev.dwThreadId, status) };
+    }
+}
+
+const _: () = assert!(RETURN_SLOT < BELOW - 16 && RETURN_SLOT > 128);

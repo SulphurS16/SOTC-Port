@@ -222,6 +222,29 @@ pub fn red_zone_check() {
     if faults == 0 {
         crate::warn!("red zone check: no probe fault was handled; assuming in-process faults are unsafe for title code");
     }
+    // Where they are not safe -- or when asked to (`SOTC_FAULT_HOST=1`) -- the
+    // fault host answers title-code faults off the red zone (faulthost.rs);
+    // the probe runs again through it, its code published as title code for
+    // the while.
+    let force = std::env::var("SOTC_FAULT_HOST").is_ok_and(|v| v == "1");
+    if (!safe || force) && crate::faulthost::start(5000) {
+        let (a, b) = (red_zone_probe as usize as u64, frame_probe as usize as u64);
+        crate::faulthost::add_code(a, a + 0x300);
+        crate::faulthost::add_code(b, b + 0x300);
+        let (hf, hmask, hnear, hcount) = probe_faults(16);
+        crate::faulthost::pop_code();
+        crate::faulthost::pop_code();
+        if hf > 0 && hmask == 0 {
+            RED_ZONE_SAFE.store(true, Ordering::Relaxed);
+            crate::info!(
+                "red zone check: in-process faults {} here (slots {mask:#06x}, nearest write {near} bytes below the stack pointer); through the fault host {hf} faults left the 128 bytes below it intact (nearest write {hnear} bytes below, {hcount} qwords): cold-block arming and lazy write-back stay on",
+                if safe { "were safe" } else { "overwrite the red zone" }
+            );
+            return;
+        }
+        crate::warn!("red zone check: through the fault host the probe still saw the red zone changed ({hf} faults, slots {hmask:#06x}, nearest write {hnear} bytes below): the host's path is not used");
+        crate::faulthost::stop();
+    }
     if safe {
         crate::info!("red zone check: {faults} faults handled in-process left the 128 bytes below the stack pointer intact (the exception frame starts {near} bytes below it, {count} qwords written)");
     } else {
@@ -1211,6 +1234,38 @@ unsafe fn recover_host_fault(addr: u64, write: bool, rip: u64) -> bool {
     }
 }
 
+/// The access-violation logic for memory our protections guard (an access
+/// `kind` 0 read, 1 write, 8 execute at `addr` by the instruction at `rip`):
+/// armed cold blocks, lazy write-back ranges, the write-back probe, and the
+/// red-zone probe's page. Whether it was claimed (the access can be retried).
+/// Called by the vectored handler, and by the fault host's trampoline for
+/// faults in title code (`faulthost.rs`: there off the title's red zone).
+pub(crate) fn handle_guest_av(kind: u64, addr: u64, rip: u64) -> bool {
+    let page = PROBE_PAGE.load(Ordering::SeqCst);
+    if page != 0 && addr & !0xFFF == page {
+        PROBE_FAULTS.fetch_add(1, Ordering::SeqCst);
+        let mut old = 0u32;
+        unsafe { windows_sys::Win32::System::Memory::VirtualProtect(page as _, 0x1000, windows_sys::Win32::System::Memory::PAGE_READWRITE, &mut old) };
+        return true;
+    }
+    let tl = crate::gpu::timeline::mark();
+    // (Armed cold blocks first: no system call. Lazy write-back ranges are
+    // never armed - cpuwatch.rs, `lazywb::after_write`.)
+    if kind == 1 && crate::gpu::cpuwatch::fault_armed(addr) {
+        crate::gpu::timeline::end_long("fault", tl, 20, || "write to a cold block".into());
+        return true;
+    }
+    if crate::gpu::lazywb::fault(addr, kind == 8, || format!("{} {} [{}]", if kind == 1 { "a write" } else { "a read" }, describe(rip), crate::log::thread_name())) {
+        crate::gpu::timeline::end_long("fault", tl, 20, || "lazy write-back".into());
+        return true;
+    }
+    if kind == 1 && crate::gpu::cpuwatch::fault(addr) {
+        crate::gpu::timeline::end_long("fault", tl, 20, || "write watch".into());
+        return true;
+    }
+    crate::gpu::wbprobe::fault(addr, kind == 1, rip, || format!("{} [{}]", describe(rip), crate::log::thread_name()))
+}
+
 unsafe extern "system" fn veh(info: *mut EXCEPTION_POINTERS) -> i32 {
     unsafe {
         let rec = &*(*info).ExceptionRecord;
@@ -1249,22 +1304,7 @@ unsafe extern "system" fn veh(info: *mut EXCEPTION_POINTERS) -> i32 {
         }
         if code == 0xC0000005 && rec.NumberParameters >= 2 {
             let rip = (*(*info).ContextRecord).Rip;
-            let tl = crate::gpu::timeline::mark();
-            // (Armed cold blocks first: no system call. Lazy write-back
-            // ranges are never armed - cpuwatch.rs, `lazywb::after_write`.)
-            if rec.ExceptionInformation[0] == 1 && crate::gpu::cpuwatch::fault_armed(rec.ExceptionInformation[1] as u64) {
-                crate::gpu::timeline::end_long("fault", tl, 20, || "write to a cold block".into());
-                return -1;
-            }
-            if crate::gpu::lazywb::fault(rec.ExceptionInformation[1] as u64, rec.ExceptionInformation[0] == 8, || format!("{} {} [{}]", if rec.ExceptionInformation[0] == 1 { "a write" } else { "a read" }, describe(rip), crate::log::thread_name())) {
-                crate::gpu::timeline::end_long("fault", tl, 20, || "lazy write-back".into());
-                return -1;
-            }
-            if rec.ExceptionInformation[0] == 1 && crate::gpu::cpuwatch::fault(rec.ExceptionInformation[1] as u64) {
-                crate::gpu::timeline::end_long("fault", tl, 20, || "write watch".into());
-                return -1;
-            }
-            if crate::gpu::wbprobe::fault(rec.ExceptionInformation[1] as u64, rec.ExceptionInformation[0] == 1, rip, || format!("{} [{}]", describe(rip), crate::log::thread_name())) {
+            if handle_guest_av(rec.ExceptionInformation[0] as u64, rec.ExceptionInformation[1] as u64, rip) {
                 return -1;
             }
             if rec.ExceptionInformation[0] != 8 && crate::thread::current().is_none() && recover_host_fault(rec.ExceptionInformation[1] as u64, rec.ExceptionInformation[0] == 1, rip) {

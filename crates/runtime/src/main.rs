@@ -28,6 +28,7 @@ mod tune;
 mod ehframe;
 mod envmon;
 mod exception;
+mod faulthost;
 mod gpu;
 mod hle;
 mod input;
@@ -1415,6 +1416,11 @@ fn read_proc_param(m: &loader::LoadedModule) -> (u64, String, i32) {
 static ALLOCATOR: falloc::Falloc = falloc::Falloc;
 
 fn main() {
+    // (The fault host -- this executable started by itself to answer title-code
+    // faults off the red zone, faulthost.rs -- does nothing else.)
+    if let Some(code) = faulthost::host_entry() {
+        std::process::exit(code);
+    }
     falloc::ON.store(tune::get(tune::FAST_ALLOC) != 0, std::sync::atomic::Ordering::Relaxed);
     // The guest address range must be reserved before the process grows.
     if let Err(e) = mem::reserve_guest_range() {
