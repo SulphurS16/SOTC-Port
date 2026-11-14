@@ -6832,6 +6832,64 @@ pub(super) fn tess_ring_offset(base: u64) -> Option<u64> {
 /// SOTC_VS_POS buffer size.
 const DEBUG_OUT_BYTES: u64 = gcn::translate::DEBUG_OUT_VERTICES as u64 * gcn::translate::DEBUG_OUT_STRIDE as u64 * 4;
 
+/// SOTC_PERF: a render target's setup timed step by step (finding a
+/// compatible image, making it, its reload from guest memory, its aliases'
+/// sync); one of 1 ms or more is logged ("slow target") -- riding's slow
+/// draws spent 3-4.5 ms a frame in one draw's target phase (2026-11-14).
+struct SlowTarget {
+    t: u64,
+    steps: [u64; 4],
+}
+
+impl SlowTarget {
+    fn start() -> SlowTarget {
+        SlowTarget { t: if perf_on() { tsc() } else { 0 }, steps: [0; 4] }
+    }
+
+    fn lap(&mut self, i: usize) {
+        if self.t != 0 {
+            let now = tsc();
+            self.steps[i] = now.wrapping_sub(self.t);
+            self.t = now;
+        }
+    }
+
+    fn report(&self, what: &str, key: ImageKey, made: bool, reload: bool) {
+        if self.t == 0 {
+            return;
+        }
+        let hz = crate::hle::kernel::time::tsc_hz_or(2_592_000_000) as f64;
+        let total: u64 = self.steps.iter().sum();
+        if total as f64 >= hz / 1000.0 {
+            SLOW_TARGETS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            static BUDGET: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            if N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 60 || crate::mem::log_budget(&BUDGET, 4) {
+                let ms = |t: u64| t as f64 * 1e3 / hz;
+                crate::info!(
+                    "slow target on {}: {what} {:#x} {}x{}x{} {:?}{}{}: {:.2} ms (find {:.2}, make {:.2}, reload {:.2}, aliases {:.2})",
+                    crate::log::thread_name(),
+                    key.base,
+                    key.width,
+                    key.height,
+                    key.layers,
+                    key.format,
+                    if made { " new" } else { "" },
+                    if reload { " reloaded" } else { "" },
+                    ms(total),
+                    ms(self.steps[0]),
+                    ms(self.steps[1]),
+                    ms(self.steps[2]),
+                    ms(self.steps[3])
+                );
+            }
+        }
+    }
+}
+
+/// Slow render-target setups (`SlowTarget`).
+pub static SLOW_TARGETS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// Breadcrumbs (`tune crumbs`): per renderer instance and context (graphics,
 /// compute), eight 32-bit words in host-visible memory -- the batch number
 /// (`BatchCtx::batch`) of the latest prologue the GPU entered, of the latest
@@ -9799,12 +9857,20 @@ impl Renderer {
                 }
                 _ => false,
             };
+        let mut st = SlowTarget::start();
         let key = self.find_compatible(key).unwrap_or(key);
+        st.lap(0);
+        let made = !img!(self).images.contains_key(&key);
         self.init_image_as(key, true)?;
-        if img!(self).images[&key].guest_newer {
+        st.lap(1);
+        let reload = img!(self).images[&key].guest_newer;
+        if reload {
             self.refresh_from_guest(key, true)?;
         }
+        st.lap(2);
         self.sync_alias(key)?;
+        st.lap(3);
+        st.report("color", key, made, reload);
         // CB_COLOR*_ATTRIB.TILE_MODE_INDEX: guest surface layout for write-back.
         let img = img!(self).images.get_mut(&key).unwrap();
         img.tile_index = Some((regs.ctx(r + 5) & 0x1F) as u8);
@@ -9857,12 +9923,20 @@ impl Renderer {
             layers = slice_start + 1;
         }
         let key = ImageKey { base, width: pitch, height, layers, levels: 1, format, depth: true, ty3d: false };
+        let mut st = SlowTarget::start();
         let key = self.find_compatible(key).unwrap_or(key);
+        st.lap(0);
+        let made = !img!(self).images.contains_key(&key);
         self.init_image_as(key, true)?;
-        if img!(self).images[&key].guest_newer {
+        st.lap(1);
+        let reload = img!(self).images[&key].guest_newer;
+        if reload {
             self.refresh_from_guest(key, true)?;
         }
+        st.lap(2);
         self.sync_alias(key)?;
+        st.lap(3);
+        st.report("depth", key, made, reload);
         // The stencil plane (DB_STENCIL_WRITE_BASE): textures there sample
         // the stencil values (a new pairing ends cached guest-memory paths
         // of textures there).
@@ -17423,7 +17497,20 @@ impl Renderer {
         let tt = tsc();
         let (colors, blends, masks, depth) = self.draw_attachments(regs, &vs, ps.as_ref())?;
         self.cx.draw_targets = colors.iter().flatten().map(|a| a.key).chain(depth.map(|d| d.key)).collect();
+        let tm = if perf_on() { tsc() } else { 0 };
         self.apply_meta_clears(regs, &colors, depth);
+        // (SOTC_PERF: a slow one logged beside the slow targets.)
+        if tm != 0 {
+            let hz = crate::hle::kernel::time::tsc_hz_or(2_592_000_000) as f64;
+            let ms = tsc().wrapping_sub(tm) as f64 * 1e3 / hz;
+            if ms >= 1.0 {
+                static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+                if N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 60 {
+                    let names: Vec<String> = colors.iter().flatten().map(|a| format!("{:#x} {}x{} {:?}", a.key.base, a.key.width, a.key.height, a.key.format)).chain(depth.iter().map(|d| format!("depth {:#x} {}x{}", d.key.base, d.key.width, d.key.height))).collect();
+                    crate::info!("slow meta clears on {}: {ms:.2} ms ({})", crate::log::thread_name(), names.join(", "));
+                }
+            }
+        }
         bpart(24, tt);
         if trace_frame() {
             let res: Vec<String> = std::iter::once(vs).chain(ps.iter()).flat_map(|p| stage_res_summary(p)).collect();
