@@ -6048,7 +6048,11 @@ pub fn stall_report() -> String {
                 } else {
                     let _ = unsafe { c.device.get_query_pool_results(b.exec, 0, &mut stamps, vk::QueryResultFlags::TYPE_64 | vk::QueryResultFlags::WITH_AVAILABILITY) };
                     let us = |s: [u64; 2]| if s[1] != 0 { (((s[0] as f64 * c.limits.timestamp_period as f64) / 1000.0) as u64 % 1_000_000_000).to_string() } else { "-".to_string() };
-                    format!(", GPU {} to {}{}", us(stamps[0]), us(stamps[1]), if stamps[0][1] != 0 && stamps[1][1] == 0 { hung_commands(b) } else { String::new() })
+                    // (Its prologue's operations, whatever the stamps say: a GPU
+                    // stopped inside a prologue leaves the batch's stamps at its
+                    // slot's earlier batch's.)
+                    let pro = if b.note.pro.is_empty() || (stamps[0][1] != 0 && stamps[1][1] == 0) { String::new() } else { format!(" (prologue: {})", b.note.pro.iter().take(8).cloned().collect::<Vec<_>>().join("; ")) };
+                    format!(", GPU {} to {}{}{pro}", us(stamps[0]), us(stamps[1]), if stamps[0][1] != 0 && stamps[1][1] == 0 { hung_commands(b) } else { String::new() })
                 };
                 // (Its context's batch number: the breadcrumbs' unit.)
                 let bn = if b.dev_batches[0].0 != vk::Buffer::null() { format!(" b{}", b.dev_batches[0].1 as u32) } else if b.dev_batches[1].0 != vk::Buffer::null() { format!(" cs b{}", b.dev_batches[1].1 as u32) } else { String::new() };
@@ -7977,13 +7981,14 @@ impl Renderer {
 
     /// A prologue operation (copies or a fill, as `regions`): kept for the
     /// stall report (`tune batch_marks`), its regions checked always -- a copy
-    /// of nothing or of more than 128 MiB, an offset past 1 TiB is logged at
+    /// of nothing or of more than 512 MiB (loads' whole-mesh copy-ins reach
+    /// ~170), an offset past 1 TiB is logged at
     /// once (three device losses of 2026-11-14 stopped inside prologues'
     /// copies, past their barrier).
     fn pro_note(&mut self, what: &str, src: vk::Buffer, dst: vk::Buffer, regions: &[vk::BufferCopy]) {
         let raw = |h: vk::Buffer| vk::Handle::as_raw(h);
         for r in regions {
-            if r.size == 0 || r.size > 128 << 20 || r.src_offset > 1 << 40 || r.dst_offset > 1 << 40 {
+            if r.size == 0 || r.size > 512 << 20 || r.src_offset > 1 << 40 || r.dst_offset > 1 << 40 {
                 static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
                 if N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 16 {
                     crate::error!("prologue {what}: suspicious copy {:#x}+{:#x} -> {:#x}+{:#x}, {:#x} bytes (renderer {} batch {})", raw(src), r.src_offset, raw(dst), r.dst_offset, r.size, self.inst, self.cx.batch);
