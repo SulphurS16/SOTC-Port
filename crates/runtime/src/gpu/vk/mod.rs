@@ -1220,6 +1220,7 @@ impl Ctx {
 
     /// Frees memory from `alloc` (or imported).
     pub fn free(&self, mem: vk::DeviceMemory) {
+        crate::gpu::sparsecheck::memory_freed(vk::Handle::as_raw(mem));
         if let Some((size, local, at)) = ALLOCS.lock().remove(&vk::Handle::as_raw(mem)) {
             note_mem(-(size as i64), local, at);
         }
@@ -1371,6 +1372,9 @@ impl Ctx {
         let q = self.queue.lock();
         let r = unsafe { self.device.queue_bind_sparse(*q, &[bi], fence) }.map_err(|e| format!("vkQueueBindSparse: {e}"));
         drop(q);
+        if r.is_ok() {
+            crate::gpu::sparsecheck::binds(binds);
+        }
         {
             let mut l = LAST_BINDS.lock();
             if l.len() >= 6 {

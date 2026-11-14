@@ -314,6 +314,9 @@ pub fn done(seq: u64) {
 /// `kind` object `h` is being destroyed.
 #[track_caller]
 pub fn destroyed(kind: u8, h: u64) {
+    if kind == BUFFER && h != 0 {
+        super::sparsecheck::buffer_destroyed(h);
+    }
     if h == 0 || !on() {
         return;
     }

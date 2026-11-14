@@ -22,6 +22,7 @@ pub mod resources;
 pub mod suballoc;
 pub mod shaders;
 pub mod spvpack;
+pub mod sparsecheck;
 pub mod sparsepool;
 pub mod tcache;
 pub mod acache;
@@ -680,6 +681,11 @@ fn watchdog() {
                 let k = if *kind == "draws" { 0 } else { 11 };
                 let p: Vec<f64> = (0..11).map(|i| pc(render::RESOLVED_PARTS[k + i].swap(0, Ordering::Relaxed))).collect();
                 crate::info!("resolved {kind} parts seen: head {:.1}%, images {:.1}%, buffers {:.1}%, ring sizes {:.1}%, user data {:.1}%, other SGPR data {:.1}%; with the head: images {:.1}%, buffers {:.1}%, ring sizes {:.1}%, user data {:.1}%, other SGPR data {:.1}%", p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7], p[8], p[9], p[10]);
+            }
+        }
+        if tick % 300 == 0 && sparsecheck::on() {
+            if let Some(r) = sparsecheck::report() {
+                crate::info!("{r}");
             }
         }
         if tick % 300 == 0 && life::on() {

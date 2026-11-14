@@ -23309,6 +23309,22 @@ impl Hooks for VkHooks {
             for (k, a) in DRAW_SPLIT_PHASES[i].iter().enumerate() {
                 a.fetch_add(r.dprof[k].wrapping_sub(dp0[k]), std::sync::atomic::Ordering::Relaxed);
             }
+            // (SOTC_PERF with `perf_hot`: draws of 2 ms and more by phase --
+            // what riding bursts' chunks spend 260-500 us a command on.)
+            let hz = crate::hle::kernel::time::tsc_hz_or(2_592_000_000);
+            let dt = tsc().wrapping_sub(t_all);
+            if dt >= hz / 500 {
+                static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+                static BUDGET: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                SLOW_DRAWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 60 || crate::mem::log_budget(&BUDGET, 4) {
+                    let us = |t: u64| t as f64 * 1e6 / hz as f64;
+                    let phases: Vec<String> = DRAW_PHASES.iter().enumerate().map(|(k, n)| format!("{n} {:.0}", us(r.dprof[k].wrapping_sub(dp0[k])))).collect();
+                    let vs = ((cp.regs.sh(0x2C48) as u64) | ((cp.regs.sh(0x2C49) as u64) << 32)) << 8;
+                    let ps = ((cp.regs.sh(0x2C08) as u64) | ((cp.regs.sh(0x2C09) as u64) << 32)) << 8;
+                    crate::info!("slow draw on {}: {:.2} ms ({} us; memo {}); vs {vs:#x} ps {ps:#x}", crate::log::thread_name(), us(dt) / 1e3, phases.join(", "), r.cx.memo_draw);
+                }
+            }
         }
     }
     fn dispatch(&mut self, cp: &CommandProcessor, x: u32, y: u32, z: u32) {
@@ -23553,6 +23569,9 @@ pub static DEPTH_VIEWS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::
 pub static SHADOW_VIEWS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
 /// SOTC_PERF: graphics-queue draws (time-stamp ticks, count) that took the
 /// bindings of the draw before them (`bind_memo`), and the others.
+/// Draws of 2 ms and more (SOTC_PERF with `perf_hot`; logged with their
+/// phases, the first 60 then 4 a second).
+pub static SLOW_DRAWS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub static DRAW_SPLIT: [(std::sync::atomic::AtomicU64, std::sync::atomic::AtomicU64); 2] = [const { (std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0)) }; 2];
 /// SOTC_PERF: `DRAW_SPLIT`'s draws' `draw_inner` phases (ticks, `DRAW_PHASES`).
 pub static DRAW_SPLIT_PHASES: [[std::sync::atomic::AtomicU64; 8]; 2] = [const { [const { std::sync::atomic::AtomicU64::new(0) }; 8] }; 2];
