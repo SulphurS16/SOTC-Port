@@ -5199,6 +5199,9 @@ pub struct Renderer {
     /// this batch's graphics writes, the parked compute context's, write-
     /// backs in flight (bits 0-2).
     meta_why: u8,
+    /// `tune meta_window`: the binding being made may create a mirror
+    /// window for a range under `VCACHE_MIN` (fast-clear metadata).
+    vc_small_new: bool,
     indirect_diag: Option<(vk::Buffer, vk::DeviceMemory, usize)>,
     indirect_rejected: u32,
     /// Element maps per surface layout (`TileMapKey`): device buffer and
@@ -6898,6 +6901,9 @@ impl SlowTarget {
 /// Batches submitted for fast-clear metadata the parked compute context
 /// wrote (`tune meta_parked`).
 pub static META_PARKED_SUBMITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Mirror windows made for fast-clear metadata under `VCACHE_MIN`
+/// (`tune meta_window`).
+pub static META_WINDOWS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Mirror copy-ins the upload ring could not take: staged through a host
 /// buffer of their own (made for the copy, freed after its batch), and their
@@ -8358,6 +8364,7 @@ impl Renderer {
         meta_gpu: 0,
         meta_steps: [0; 6],
         meta_why: 0,
+        vc_small_new: false,
         indirect_diag: None,
         indirect_rejected: 0,
         tile_maps: FastMap::default(),
@@ -10801,7 +10808,12 @@ impl Renderer {
         }
         // (Pages the fill/copy covers entirely need no copy-in first.)
         self.cx.vc_why = "fill/copy target";
-        let Some((vb, voff)) = self.vcache_bind_ex(base, bytes, true, true) else { return Ok(None) };
+        // (`tune meta_window`: over fast-clear metadata a window is made
+        // for it, so the fill is done in place and its value known.)
+        self.vc_small_new = bytes < VCACHE_MIN && crate::tune::get(crate::tune::META_WINDOW) != 0 && !self.meta_overlapping(base, bytes, false).is_empty();
+        let r = self.vcache_bind_ex(base, bytes, true, true);
+        self.vc_small_new = false;
+        let Some((vb, voff)) = r else { return Ok(None) };
         // (Every byte of the range is written.)
         self.mirror_write_back_full(base, bytes, vb, voff)?;
         mem!(self).writes.note_gpu_write(base, bytes);
@@ -12883,7 +12895,8 @@ impl Renderer {
             Some(k) => k,
             // (Smaller ranges only in windows that exist: elided fills and
             // copies next to mirrored data.)
-            None if size < VCACHE_MIN => return None,
+            // (`tune meta_window`: fast-clear metadata may make one.)
+            None if size < VCACHE_MIN && !self.vc_small_new => return None,
             None => {
                 let (start, end) = crate::mem::map_read().committed_span(base)?;
                 let slot = base >> VWIN_SHIFT << VWIN_SHIFT;
@@ -12926,6 +12939,13 @@ impl Renderer {
                     return None;
                 }
                 self.vcache_new_window(lo, hi)?;
+                if size < VCACHE_MIN {
+                    META_WINDOWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+                    if N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 16 {
+                        crate::info!("mirror window {lo:#x}-{hi:#x} made for {base:#x}+{size:#x} ({}): fast-clear metadata, `tune meta_window`", self.cx.vc_why);
+                    }
+                }
                 lo
             }
         };
@@ -21745,7 +21765,10 @@ impl Renderer {
         let span = mbase + msize - base;
         let (zbuf, zoff) = if mirror {
             self.cx.vc_why = "fast-clear metadata";
-            match self.vcache_bind_ex(base, span, false, true) {
+            self.vc_small_new = crate::tune::get(crate::tune::META_WINDOW) != 0;
+            let r = self.vcache_bind_ex(base, span, false, true);
+            self.vc_small_new = false;
+            match r {
                 Some((b, o)) if o % align == 0 => (b, o),
                 _ => return meta_decline("no mirror binding"),
             }

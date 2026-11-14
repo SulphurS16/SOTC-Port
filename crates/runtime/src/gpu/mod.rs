@@ -1394,7 +1394,7 @@ fn gfx_thread() {
                 let mut declines: Vec<(&str, u64)> = render::META_DECLINES.lock().take().unwrap_or_default().into_iter().collect();
                 declines.sort_by(|a, b| b.1.cmp(&a.1));
                 crate::info!(
-                    "shader preparations synchronized with GPU writes: {} (pending pages read without an overlapping write, no synchronization: {}); scatter dispatches narrowed: {}; copy/fill kernels as image operations: {}; mirror copy-ins around the window's own writes: {}; DMA copies on the GPU through mirrors: {}; fast clears decided on the GPU: {} (left to the CPU since last report: {:?}; batches submitted for metadata the parked compute context wrote, `tune meta_parked`: {})",
+                    "shader preparations synchronized with GPU writes: {} (pending pages read without an overlapping write, no synchronization: {}); scatter dispatches narrowed: {}; copy/fill kernels as image operations: {}; mirror copy-ins around the window's own writes: {}; DMA copies on the GPU through mirrors: {}; fast clears decided on the GPU: {} (left to the CPU since last report: {:?}; batches submitted for metadata the parked compute context wrote, `tune meta_parked`: {}; mirror windows made for metadata, `tune meta_window`: {})",
                     r.prepare_syncs,
                     render::GUARD_EXACT_SKIPS.load(Ordering::Relaxed),
                     r.scatters,
@@ -1403,7 +1403,8 @@ fn gfx_thread() {
                     r.dma_mirror,
                     r.meta_gpu,
                     declines,
-                    render::META_PARKED_SUBMITS.load(Ordering::Relaxed)
+                    render::META_PARKED_SUBMITS.load(Ordering::Relaxed),
+                    render::META_WINDOWS.load(Ordering::Relaxed)
                 );
                 wbprobe::report();
                 lazywb::report();

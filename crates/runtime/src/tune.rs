@@ -2451,8 +2451,18 @@ pub const META_PARKED: usize = 379;
 /// Cost: the Shrine level, colossus 15 +2% (in-run rounds). 1 by default
 /// (`SOTC_PRO_SERIAL`).
 pub const PRO_SERIAL: usize = 380;
+/// Fast-clear metadata (CMASK/HTILE) smaller than a mirror binding (64 KiB)
+/// with no mirror window over it: the metadata check and fills over
+/// metadata make the window, as larger bindings do. Without it the title's
+/// clear fill of a target's CMASK ran as a shader into a ring copy, and the
+/// check before the next draw found no binding for the GPU path: the CPU
+/// path submitted the batch and waited for it, ~2 ms each, dozens a second
+/// while riding (a 256x128 R8 target, 2026-11-14). With the window the
+/// fill is done in place and its value known. 1 by default
+/// (`SOTC_META_WINDOW`).
+pub const META_WINDOW: usize = 381;
 
-const TABLE: [(&str, &str, i64); 381] = [
+const TABLE: [(&str, &str, i64); 382] = [
     ("inbatch", "SOTC_INBATCH_WAITS", 1),
     ("batch_max", "SOTC_BATCH_MAX", 128),
     ("batch_idle", "SOTC_BATCH_IDLE", 64),
@@ -2834,6 +2844,7 @@ const TABLE: [(&str, &str, i64); 381] = [
     ("pro_marks", "SOTC_PRO_MARKS", 1),
     ("meta_parked", "SOTC_META_PARKED", 0),
     ("pro_serial", "SOTC_PRO_SERIAL", 1),
+    ("meta_window", "SOTC_META_WINDOW", 1),
 ];
 const UNSET: i64 = i64::MIN;
 static VALUES: [AtomicI64; TABLE.len()] = [const { AtomicI64::new(UNSET) }; TABLE.len()];
