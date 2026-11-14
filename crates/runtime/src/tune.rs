@@ -2433,8 +2433,15 @@ pub const MIRROR_CHUNK_FREE: usize = 377;
 /// breadcrumb (the last one completed, for a loss's report); 0 leaves them
 /// out -- the timing of the stress losses' sessions (`SOTC_PRO_MARKS`).
 pub const PRO_MARKS: usize = 378;
+/// Fast-clear metadata that the parked compute context's open batch writes
+/// (the title clears a target's CMASK with a dispatch right before drawing
+/// to it): that batch goes to the GPU at once, without a wait, so the GPU
+/// path decides the clear with the write in flight -- instead of the CPU
+/// path submitting and waiting for it, ~2 ms a frame while riding
+/// (2026-11-14; `SOTC_META_PARKED`).
+pub const META_PARKED: usize = 379;
 
-const TABLE: [(&str, &str, i64); 379] = [
+const TABLE: [(&str, &str, i64); 380] = [
     ("inbatch", "SOTC_INBATCH_WAITS", 1),
     ("batch_max", "SOTC_BATCH_MAX", 128),
     ("batch_idle", "SOTC_BATCH_IDLE", 64),
@@ -2814,6 +2821,7 @@ const TABLE: [(&str, &str, i64); 379] = [
     ("tex_sparse_ahead", "SOTC_TEX_SPARSE_AHEAD", 1),
     ("mirror_chunk_free", "SOTC_MIRROR_CHUNK_FREE", 1),
     ("pro_marks", "SOTC_PRO_MARKS", 1),
+    ("meta_parked", "SOTC_META_PARKED", 0),
 ];
 const UNSET: i64 = i64::MIN;
 static VALUES: [AtomicI64; TABLE.len()] = [const { AtomicI64::new(UNSET) }; TABLE.len()];

@@ -6895,6 +6895,10 @@ impl SlowTarget {
     }
 }
 
+/// Batches submitted for fast-clear metadata the parked compute context
+/// wrote (`tune meta_parked`).
+pub static META_PARKED_SUBMITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// Slow render-target setups (`SlowTarget`).
 pub static SLOW_TARGETS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
@@ -21668,6 +21672,14 @@ impl Renderer {
         // (Held lazily: a read here would fault and bring it back, and count
         // as a touch: what kept metadata eager, 1.5 MiB a frame.)
         let held = mirror && !super::lazywb::readable(mbase, mbase + msize);
+        // (`tune meta_parked`: written by the parked compute context's open
+        // batch -- the CPU path would submit it and wait: submitted now
+        // without the wait, the write is in flight below.)
+        let parked = |cx: &BatchCtx| (wb_maybe(cx, mbase, msize) && cx.writebacks.iter().any(|p| p.base < mbase + msize && mbase < p.base + p.size)) || cx.zc_writes.iter().any(|&(w, n)| w < mbase + msize && mbase < w + n);
+        if crate::tune::get(crate::tune::META_PARKED) != 0 && !in_batch && parked(&self.cx_park) {
+            META_PARKED_SUBMITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.submit_batch(Vec::new());
+        }
         if !(self.zc_overlaps(mbase, msize) || writeback_in_flight(mbase, msize) || (mirror && in_batch) || held) {
             return meta_decline("nothing pending");
         }
