@@ -6107,7 +6107,7 @@ pub fn stall_report() -> String {
                     // (Its prologue's operations, whatever the stamps say: a GPU
                     // stopped inside a prologue leaves the batch's stamps at its
                     // slot's earlier batch's.)
-                    let pro = if b.note.pro.is_empty() || (stamps[0][1] != 0 && stamps[1][1] == 0) { String::new() } else { format!(" (prologue: {})", b.note.pro.iter().take(64).cloned().collect::<Vec<_>>().join("; ")) };
+                    let pro = if b.note.pro.is_empty() || (stamps[0][1] != 0 && stamps[1][1] == 0) { String::new() } else { format!(" (prologue: {})", b.note.pro.iter().take(PRO_LOG_MAX).cloned().collect::<Vec<_>>().join("; ")) };
                     format!(", GPU {} to {}{}{pro}", us(stamps[0]), us(stamps[1]), if stamps[0][1] != 0 && stamps[1][1] == 0 { hung_commands(b) } else { String::new() })
                 };
                 // (Its context's batch number: the breadcrumbs' unit.)
@@ -6934,6 +6934,9 @@ const CRUMB_PRO_BARRIER: u64 = 3;
 /// batch's prologue log -- each operation then followed by a barrier and
 /// this mark (three losses of 2026-11-14 stopped among a prologue's copies).
 const CRUMB_PRO_OP: u64 = 4;
+/// Prologue operations logged per batch with batch marks (a loss of
+/// 2026-11-14 had more than the 64 logged before).
+const PRO_LOG_MAX: usize = 1024;
 
 /// The breadcrumbs as read now: per (instance, compute) with any written,
 /// "r<inst>[cs]: prologue b.., start b.., last command b..".
@@ -8132,7 +8135,7 @@ impl Renderer {
                 }
             }
         }
-        if self.cx.log_every != 0 && self.cx.pro_log.len() < 64 {
+        if self.cx.log_every != 0 && self.cx.pro_log.len() < PRO_LOG_MAX {
             let total: u64 = regions.iter().map(|r| r.size).sum();
             let lo = regions.iter().map(|r| r.dst_offset).min().unwrap_or(0);
             let hi = regions.iter().map(|r| r.dst_offset + r.size).max().unwrap_or(0);
@@ -8149,7 +8152,12 @@ impl Renderer {
                 let i = (self.inst as u64 * 2 + self.cx.compute as u64) * CRUMB_WORDS + CRUMB_PRO_OP;
                 let mark = ((self.cx.batch as u32 & 0xfffff) << 12) | (k as u32).min(0xfff);
                 unsafe {
-                    REC.cmd_pipeline_barrier(pro, vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::TRANSFER, vk::DependencyFlags::empty(), &[mb], &[], &[]);
+                    // (`pro_marks 2`: the mark alone, the operations left to
+                    // run as they do -- the last mark then says how far the
+                    // GPU got, not what completed.)
+                    if crate::tune::get(crate::tune::PRO_MARKS) != 2 {
+                        REC.cmd_pipeline_barrier(pro, vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::TRANSFER, vk::DependencyFlags::empty(), &[mb], &[], &[]);
+                    }
                     REC.cmd_fill_buffer(pro, cbuf, i * 4, 4, mark);
                 }
             }

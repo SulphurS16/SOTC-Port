@@ -2431,7 +2431,9 @@ pub const TEX_SPARSE_AHEAD: usize = 376;
 pub const MIRROR_CHUNK_FREE: usize = 377;
 /// With batch marks: each prologue operation followed by a barrier and a
 /// breadcrumb (the last one completed, for a loss's report); 0 leaves them
-/// out -- the timing of the stress losses' sessions (`SOTC_PRO_MARKS`).
+/// out -- the timing of the stress losses' sessions; 2 the breadcrumb
+/// alone, no barrier (how far the GPU got, the operations not serialized)
+/// (`SOTC_PRO_MARKS`).
 pub const PRO_MARKS: usize = 378;
 /// Fast-clear metadata that the parked compute context's open batch writes
 /// (the title clears a target's CMASK with a dispatch right before drawing
