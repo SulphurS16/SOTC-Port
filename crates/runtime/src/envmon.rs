@@ -97,6 +97,21 @@ fn gpu_3d(c: PDH_HCOUNTER) -> Option<(f64, f64)> {
     by.into_values().max_by(|a, b| a.0.total_cmp(&b.0))
 }
 
+/// AC power and the battery (CallNtPowerInformation, SystemBatteryState): a
+/// battery discharging while on AC means the adapter does not keep up -- on
+/// the evening of 2026-11-13 the CPU capped at ~770 MHz under load then.
+fn power() -> String {
+    use windows_sys::Win32::System::Power::{CallNtPowerInformation, SystemBatteryState, SYSTEM_BATTERY_STATE};
+    let mut s: SYSTEM_BATTERY_STATE = unsafe { std::mem::zeroed() };
+    let r = unsafe { CallNtPowerInformation(SystemBatteryState, std::ptr::null(), 0, &mut s as *mut SYSTEM_BATTERY_STATE as *mut core::ffi::c_void, std::mem::size_of::<SYSTEM_BATTERY_STATE>() as u32) };
+    if r != 0 || !s.BatteryPresent {
+        return String::new();
+    }
+    let pct = if s.MaxCapacity > 0 { s.RemainingCapacity as f64 * 100.0 / s.MaxCapacity as f64 } else { f64::NAN };
+    let state = if s.Charging { "charging" } else if s.Discharging { "discharging" } else { "idle" };
+    format!(", power: {}, battery {pct:.0}% {state} at {:.1} W", if s.AcOnLine { "AC" } else { "battery" }, s.Rate as i32 as f64 / 1000.0)
+}
+
 /// Logs one environment line (the first call only primes the counters).
 pub fn report() {
     let mut g = STATE.lock();
@@ -138,5 +153,6 @@ pub fn report() {
     let ours = (cpu - *last_cpu) as f64 / 1e7 / dt / cores * 100.0;
     *last_cpu = cpu;
     *last_t = std::time::Instant::now();
-    crate::info!("env: machine CPU load {load:.0}%, CPU performance {perf:.0}% of nominal, this process {ours:.0}% of {cores} logical CPUs{gpu}{thermal}");
+    let power = power();
+    crate::info!("env: machine CPU load {load:.0}%, CPU performance {perf:.0}% of nominal, this process {ours:.0}% of {cores} logical CPUs{gpu}{thermal}{power}");
 }

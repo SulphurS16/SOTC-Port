@@ -12,7 +12,10 @@
 use ash::vk;
 use std::time::Instant;
 
-pub fn run(_args: &[String]) -> i32 {
+pub fn run(args: &[String]) -> i32 {
+    if args.first().is_some_and(|a| a == "buffers") {
+        return unbound_buffer_tests();
+    }
     match unsafe { probe() } {
         Ok(()) => 0,
         Err(e) => {
@@ -412,5 +415,115 @@ unsafe fn probe() -> Result<(), String> {
         instance.destroy_instance(None);
         println!("{}", if all_ok { "sparse probe: every round trip identical" } else { "sparse probe: a round trip failed" });
         Ok(())
+    }
+}
+
+/// `sotc --sparse-probe buffers`: transfers into and out of an unbound block
+/// of a sparse buffer (sparseResidencyBuffer; the mirror windows' kind), each
+/// on a device of its own: with non-resident strict, writes there are to be
+/// dropped and reads to give zeros -- or does the device fault? The device
+/// losses of 2026-11-14 stopped inside batch prologues' copies while mirror
+/// blocks were being unbound.
+fn unbound_buffer_tests() -> i32 {
+    let tests: [(&str, u32); 6] = [
+        ("copy into the bound block (control)", 0),
+        ("copy into an unbound block", 1),
+        ("fill of an unbound block", 2),
+        ("update of an unbound block", 3),
+        ("copy out of an unbound block", 4),
+        ("copy across bound and unbound blocks", 5),
+    ];
+    let mut failed = false;
+    for (name, kind) in tests {
+        match unsafe { unbound_buffer_test(kind) } {
+            Ok(r) => println!("{name}: {r}"),
+            Err(e) => {
+                failed = true;
+                println!("{name}: {e}");
+            }
+        }
+    }
+    failed as i32
+}
+
+unsafe fn unbound_buffer_test(kind: u32) -> Result<String, String> {
+    unsafe {
+        let entry = ash::Entry::load().map_err(|e| format!("{e}"))?;
+        let app = vk::ApplicationInfo::default().api_version(vk::make_api_version(0, 1, 3, 0));
+        let instance = entry.create_instance(&vk::InstanceCreateInfo::default().application_info(&app), None).map_err(|e| format!("instance: {e}"))?;
+        let pdevs = instance.enumerate_physical_devices().map_err(|e| format!("{e}"))?;
+        let pdev = *pdevs.iter().find(|&&p| instance.get_physical_device_properties(p).device_type == vk::PhysicalDeviceType::DISCRETE_GPU).or(pdevs.first()).ok_or("no device")?;
+        let qfs = instance.get_physical_device_queue_family_properties(pdev);
+        let gfx = qfs.iter().position(|q| q.queue_flags.contains(vk::QueueFlags::GRAPHICS | vk::QueueFlags::SPARSE_BINDING)).ok_or("no sparse graphics family")? as u32;
+        let prio = [1.0f32];
+        let qci = [vk::DeviceQueueCreateInfo::default().queue_family_index(gfx).queue_priorities(&prio)];
+        let df = vk::PhysicalDeviceFeatures::default().sparse_binding(true).sparse_residency_buffer(true);
+        let device = instance.create_device(pdev, &vk::DeviceCreateInfo::default().queue_create_infos(&qci).enabled_features(&df), None).map_err(|e| format!("device: {e}"))?;
+        let queue = device.get_device_queue(gfx, 0);
+        let mem_props = instance.get_physical_device_memory_properties(pdev);
+        let find = |bits: u32, want: vk::MemoryPropertyFlags| (0..mem_props.memory_type_count).find(|&i| bits >> i & 1 != 0 && mem_props.memory_types[i as usize].property_flags.contains(want));
+        // A sparse buffer of 4 blocks, block 0 bound.
+        let usage = vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST | vk::BufferUsageFlags::STORAGE_BUFFER;
+        let sbuf = device
+            .create_buffer(&vk::BufferCreateInfo::default().size(256 << 10).usage(usage).flags(vk::BufferCreateFlags::SPARSE_BINDING | vk::BufferCreateFlags::SPARSE_RESIDENCY), None)
+            .map_err(|e| format!("sparse buffer: {e}"))?;
+        let req = device.get_buffer_memory_requirements(sbuf);
+        let block = req.alignment.max(64 << 10);
+        let mt = find(req.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL).ok_or("no device-local type")?;
+        let mem = device.allocate_memory(&vk::MemoryAllocateInfo::default().allocation_size(block).memory_type_index(mt), None).map_err(|e| format!("{e}"))?;
+        let binds = [vk::SparseMemoryBind { resource_offset: 0, size: block, memory: mem, memory_offset: 0, flags: vk::SparseMemoryBindFlags::empty() }];
+        let bi = [vk::SparseBufferMemoryBindInfo::default().buffer(sbuf).binds(&binds)];
+        let fence = device.create_fence(&vk::FenceCreateInfo::default(), None).map_err(|e| format!("{e}"))?;
+        device.queue_bind_sparse(queue, &[vk::BindSparseInfo::default().buffer_binds(&bi)], fence).map_err(|e| format!("bind: {e}"))?;
+        device.wait_for_fences(&[fence], true, 5_000_000_000).map_err(|e| format!("bind wait: {e}"))?;
+        device.reset_fences(&[fence]).ok();
+        // A host buffer: source and destination of the copies.
+        let hbuf = device.create_buffer(&vk::BufferCreateInfo::default().size(256 << 10).usage(vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST), None).map_err(|e| format!("{e}"))?;
+        let hreq = device.get_buffer_memory_requirements(hbuf);
+        let hmt = find(hreq.memory_type_bits, vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT).ok_or("no host memory")?;
+        let hmem = device.allocate_memory(&vk::MemoryAllocateInfo::default().allocation_size(hreq.size).memory_type_index(hmt), None).map_err(|e| format!("{e}"))?;
+        device.bind_buffer_memory(hbuf, hmem, 0).map_err(|e| format!("{e}"))?;
+        let hp = device.map_memory(hmem, 0, 256 << 10, vk::MemoryMapFlags::empty()).map_err(|e| format!("{e}"))? as *mut u8;
+        std::ptr::write_bytes(hp, 0xAB, 256 << 10);
+        let pool = device.create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(gfx), None).map_err(|e| format!("{e}"))?;
+        let cmd = device.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(pool).command_buffer_count(1)).map_err(|e| format!("{e}"))?[0];
+        device.begin_command_buffer(cmd, &vk::CommandBufferBeginInfo::default()).map_err(|e| format!("{e}"))?;
+        let unb = 2 * block; // block 2: never bound
+        match kind {
+            0 => device.cmd_copy_buffer(cmd, hbuf, sbuf, &[vk::BufferCopy { src_offset: 0, dst_offset: 0, size: 4096 }]),
+            1 => device.cmd_copy_buffer(cmd, hbuf, sbuf, &[vk::BufferCopy { src_offset: 0, dst_offset: unb, size: 4096 }]),
+            2 => device.cmd_fill_buffer(cmd, sbuf, unb, 4096, 0x1234_5678),
+            3 => device.cmd_update_buffer(cmd, sbuf, unb, &[0x5Au8; 256]),
+            4 => device.cmd_copy_buffer(cmd, sbuf, hbuf, &[vk::BufferCopy { src_offset: unb, dst_offset: 0, size: 4096 }]),
+            _ => device.cmd_copy_buffer(cmd, hbuf, sbuf, &[vk::BufferCopy { src_offset: 0, dst_offset: block - 2048, size: 4096 }]),
+        }
+        device.end_command_buffer(cmd).map_err(|e| format!("{e}"))?;
+        let cmds = [cmd];
+        let t0 = std::time::Instant::now();
+        let r = device.queue_submit(queue, &[vk::SubmitInfo::default().command_buffers(&cmds)], fence).and_then(|_| device.wait_for_fences(&[fence], true, 5_000_000_000));
+        let out = match r {
+            Ok(()) => {
+                let read = std::slice::from_raw_parts(hp, 4096);
+                let note = if kind == 4 {
+                    if read.iter().all(|&x| x == 0) { ", read zeros" } else { ", read NON-ZERO data" }
+                } else {
+                    ""
+                };
+                Ok(format!("completed in {:.2} ms{note}", t0.elapsed().as_secs_f64() * 1e3))
+            }
+            Err(vk::Result::TIMEOUT) => Err("TIMED OUT (5 s): the GPU hung".to_string()),
+            Err(e) => Err(format!("FAILED: {e}")),
+        };
+        // (A lost device may still be destroyed.)
+        let _ = device.device_wait_idle();
+        device.destroy_command_pool(pool, None);
+        device.destroy_fence(fence, None);
+        device.destroy_buffer(hbuf, None);
+        device.free_memory(hmem, None);
+        device.destroy_buffer(sbuf, None);
+        device.free_memory(mem, None);
+        device.destroy_device(None);
+        instance.destroy_instance(None);
+        out
     }
 }

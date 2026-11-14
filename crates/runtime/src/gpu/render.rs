@@ -1712,6 +1712,10 @@ const TARGET_CHECKS: usize = 32;
 /// Sparse mirror blocks a housekeeping pass releases at most (`vcache_trim`:
 /// 256 MiB of 64 KiB blocks, one bind operation's unbinds).
 const TRIM_PER_PASS: usize = 4096;
+/// `vcache_trim`: blocks touched in this many frames are never released --
+/// open batches (with recording workers, their touches' batch numbers say
+/// nothing) are no older.
+const TRIM_MIN_AGE: u64 = 3;
 
 /// Image blocks a housekeeping pass drains at most (`tune block_drain`).
 const DRAIN_PER_PASS: usize = 8;
@@ -6778,6 +6782,10 @@ const CRUMB_BYTES: u64 = (MAX_INST as u64) * 2 * 16;
 const CRUMB_PROLOGUE: u64 = 0;
 const CRUMB_START: u64 = 1;
 const CRUMB_END: u64 = 2;
+/// The spare word: the latest prologue whose barrier the GPU passed (its
+/// copies follow): a stall between the prologue's mark and the batch's start
+/// is the barrier (earlier work not done) or the copies.
+const CRUMB_PRO_BARRIER: u64 = 3;
 
 /// The breadcrumbs as read now: per (instance, compute) with any written,
 /// "r<inst>[cs]: prologue b.., start b.., last command b..".
@@ -6788,11 +6796,11 @@ pub fn crumbs_text() -> String {
         for cs in 0..2 {
             let base = ptr as *const u32;
             let i = (inst * 2 + cs) * 4;
-            let w = unsafe { [std::ptr::read_volatile(base.add(i)), std::ptr::read_volatile(base.add(i + 1)), std::ptr::read_volatile(base.add(i + 2))] };
-            if w == [0, 0, 0] {
+            let w = unsafe { [std::ptr::read_volatile(base.add(i)), std::ptr::read_volatile(base.add(i + 1)), std::ptr::read_volatile(base.add(i + 2)), std::ptr::read_volatile(base.add(i + 3))] };
+            if w == [0, 0, 0, 0] {
                 continue;
             }
-            out.push(format!("r{inst}{}: prologue b{}, start b{}, last command b{}", if cs == 1 { "cs" } else { "" }, w[0], w[1], w[2]));
+            out.push(format!("r{inst}{}: prologue b{} (past its barrier b{}), start b{}, last command b{}", if cs == 1 { "cs" } else { "" }, w[0], w[3], w[1], w[2]));
         }
     }
     format!("breadcrumbs (batch numbers the GPU reached): {}", out.join("; "))
@@ -7975,6 +7983,7 @@ impl Renderer {
                 super::vk::checkpoint(pro, format!("[r{} b{}] prologue start", self.inst, self.cx.batch));
             }
             prologue_barrier(pro);
+            self.crumb(pro, CRUMB_PRO_BARRIER);
             if super::vk::checkpoints_enabled() {
                 super::vk::checkpoint(pro, format!("[r{} b{}] prologue after its barrier", self.inst, self.cx.batch));
             }
@@ -12906,10 +12915,16 @@ impl Renderer {
     /// 526 MiB of it current, after ten arenas (run 20261027-153825).
     /// Returns the bytes released.
     fn vcache_trim(&mut self, age: u64, frame: u64) -> u64 {
-        // (Batch numbers of touches assume one renderer.)
+        // (Batch numbers of touches assume one renderer: a renderer stamps
+        // its touches with its own last batch + 1, and with recording
+        // workers the batches of the others come between, so a block an
+        // open batch reads can look done. Blocks touched in the last
+        // `TRIM_MIN_AGE` frames stay whatever the age -- open batches are no
+        // older; `mirror_trim 2`'s age 0 had released them.)
         if cs_inst() || !sparse_mirrors() {
             return 0;
         }
+        let age = age.max(TRIM_MIN_AGE);
         let done = *DONE.lock();
         let m = mem!(self);
         let Some(vc) = m.vcache.as_mut() else { return 0 };
