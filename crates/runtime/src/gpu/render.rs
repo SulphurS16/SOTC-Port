@@ -6051,7 +6051,7 @@ pub fn stall_report() -> String {
                     // (Its prologue's operations, whatever the stamps say: a GPU
                     // stopped inside a prologue leaves the batch's stamps at its
                     // slot's earlier batch's.)
-                    let pro = if b.note.pro.is_empty() || (stamps[0][1] != 0 && stamps[1][1] == 0) { String::new() } else { format!(" (prologue: {})", b.note.pro.iter().take(8).cloned().collect::<Vec<_>>().join("; ")) };
+                    let pro = if b.note.pro.is_empty() || (stamps[0][1] != 0 && stamps[1][1] == 0) { String::new() } else { format!(" (prologue: {})", b.note.pro.iter().take(64).cloned().collect::<Vec<_>>().join("; ")) };
                     format!(", GPU {} to {}{}{pro}", us(stamps[0]), us(stamps[1]), if stamps[0][1] != 0 && stamps[1][1] == 0 { hung_commands(b) } else { String::new() })
                 };
                 // (Its context's batch number: the breadcrumbs' unit.)
@@ -6784,14 +6784,16 @@ pub(super) fn tess_ring_offset(base: u64) -> Option<u64> {
 const DEBUG_OUT_BYTES: u64 = gcn::translate::DEBUG_OUT_VERTICES as u64 * gcn::translate::DEBUG_OUT_STRIDE as u64 * 4;
 
 /// Breadcrumbs (`tune crumbs`): per renderer instance and context (graphics,
-/// compute), four 32-bit words in host-visible memory -- the batch number
+/// compute), eight 32-bit words in host-visible memory -- the batch number
 /// (`BatchCtx::batch`) of the latest prologue the GPU entered, of the latest
 /// batch it entered (its first command, before its start barrier), of the
 /// latest whose last command it reached (after its end stamp: not proof its
 /// work had finished), and a spare. Written by fills in the command stream,
 /// read by `stall_report` beside the timestamp pools.
 static CRUMBS: std::sync::OnceLock<(vk::Buffer, usize)> = std::sync::OnceLock::new();
-const CRUMB_BYTES: u64 = (MAX_INST as u64) * 2 * 16;
+const CRUMB_BYTES: u64 = (MAX_INST as u64) * 2 * CRUMB_WORDS * 4;
+/// Words per instance and context.
+const CRUMB_WORDS: u64 = 8;
 const CRUMB_PROLOGUE: u64 = 0;
 const CRUMB_START: u64 = 1;
 const CRUMB_END: u64 = 2;
@@ -6799,6 +6801,11 @@ const CRUMB_END: u64 = 2;
 /// copies follow): a stall between the prologue's mark and the batch's start
 /// is the barrier (earlier work not done) or the copies.
 const CRUMB_PRO_BARRIER: u64 = 3;
+/// With `tune batch_marks` (`Renderer::pro_note`): the latest prologue
+/// operation the GPU completed, as (batch number << 12) | its index in the
+/// batch's prologue log -- each operation then followed by a barrier and
+/// this mark (three losses of 2026-11-14 stopped among a prologue's copies).
+const CRUMB_PRO_OP: u64 = 4;
 
 /// The breadcrumbs as read now: per (instance, compute) with any written,
 /// "r<inst>[cs]: prologue b.., start b.., last command b..".
@@ -6808,12 +6815,14 @@ pub fn crumbs_text() -> String {
     for inst in 0..MAX_INST {
         for cs in 0..2 {
             let base = ptr as *const u32;
-            let i = (inst * 2 + cs) * 4;
-            let w = unsafe { [std::ptr::read_volatile(base.add(i)), std::ptr::read_volatile(base.add(i + 1)), std::ptr::read_volatile(base.add(i + 2)), std::ptr::read_volatile(base.add(i + 3))] };
-            if w == [0, 0, 0, 0] {
+            let i = (inst * 2 + cs) * CRUMB_WORDS as usize;
+            let w = unsafe { [std::ptr::read_volatile(base.add(i)), std::ptr::read_volatile(base.add(i + 1)), std::ptr::read_volatile(base.add(i + 2)), std::ptr::read_volatile(base.add(i + 3)), std::ptr::read_volatile(base.add(i + 4))] };
+            if w == [0, 0, 0, 0, 0] {
                 continue;
             }
-            out.push(format!("r{inst}{}: prologue b{} (past its barrier b{}), start b{}, last command b{}", if cs == 1 { "cs" } else { "" }, w[0], w[3], w[1], w[2]));
+            // (The prologue operation mark: its batch's low 20 bits, the index.)
+            let op = if w[4] != 0 { format!(", prologue operation {} of b..{:05x} done", w[4] & 0xfff, w[4] >> 12) } else { String::new() };
+            out.push(format!("r{inst}{}: prologue b{} (past its barrier b{}{op}), start b{}, last command b{}", if cs == 1 { "cs" } else { "" }, w[0], w[3], w[1], w[2]));
         }
     }
     format!("breadcrumbs (batch numbers the GPU reached): {}", out.join("; "))
@@ -7710,7 +7719,7 @@ impl Renderer {
             return;
         }
         let Some(&(buf, _)) = CRUMBS.get() else { return };
-        let i = (self.inst as u64 * 2 + self.cx.compute as u64) * 4 + which;
+        let i = (self.inst as u64 * 2 + self.cx.compute as u64) * CRUMB_WORDS + which;
         unsafe { REC.cmd_fill_buffer(cb, buf, i * 4, 4, self.cx.batch as u32) };
     }
 
@@ -7999,8 +8008,63 @@ impl Renderer {
             let total: u64 = regions.iter().map(|r| r.size).sum();
             let lo = regions.iter().map(|r| r.dst_offset).min().unwrap_or(0);
             let hi = regions.iter().map(|r| r.dst_offset + r.size).max().unwrap_or(0);
-            self.cx.pro_log.push(format!("{what} {:#x} -> {:#x}: {} regions, {:#x} bytes, dst {lo:#x}..{hi:#x}", raw(src), raw(dst), regions.len(), total));
+            let slo = regions.iter().map(|r| r.src_offset).min().unwrap_or(0);
+            let shi = regions.iter().map(|r| r.src_offset + r.size).max().unwrap_or(0);
+            let (sk, dk) = (self.buf_kind(src, (slo, shi)), self.buf_kind(dst, (lo, hi)));
+            let k = self.cx.pro_log.len();
+            self.cx.pro_log.push(format!("#{k} {what} {:#x} [{sk}] -> {:#x} [{dk}]: {} regions, {:#x} bytes, src {slo:#x}..{shi:#x}, dst {lo:#x}..{hi:#x}", raw(src), raw(dst), regions.len(), total));
+            // (Its completion marked: a barrier behind it, then the mark --
+            // the stall report's "prologue operation k done".)
+            if let (true, Some(&(cbuf, _))) = (crate::tune::get(crate::tune::CRUMBS) != 0, CRUMBS.get()) {
+                let pro = self.cx.slots[self.cx.cur].pro;
+                let mb = vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::TRANSFER_WRITE).dst_access_mask(vk::AccessFlags::TRANSFER_READ | vk::AccessFlags::TRANSFER_WRITE);
+                let i = (self.inst as u64 * 2 + self.cx.compute as u64) * CRUMB_WORDS + CRUMB_PRO_OP;
+                let mark = ((self.cx.batch as u32 & 0xfffff) << 12) | (k as u32).min(0xfff);
+                unsafe {
+                    REC.cmd_pipeline_barrier(pro, vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::TRANSFER, vk::DependencyFlags::empty(), &[mb], &[], &[]);
+                    REC.cmd_fill_buffer(pro, cbuf, i * 4, 4, mark);
+                }
+            }
         }
+    }
+
+    /// What buffer `b` is, for the prologue log: this renderer's host or
+    /// device ring, a zero-copy import, a mirror window (its guest range; of
+    /// [lo, hi) the blocks not bound now and those being unbound), an own
+    /// buffer of a written binding, or another (staging buffers, other
+    /// renderers' rings).
+    fn buf_kind(&mut self, b: vk::Buffer, (lo, hi): (u64, u64)) -> String {
+        if b == vk::Buffer::null() {
+            return "-".into();
+        }
+        if b == self.cx.ring.buffer {
+            return "ring".into();
+        }
+        if b == self.cx.dring.buffer {
+            return "dring".into();
+        }
+        if self.own_bufs.iter().any(|o| o.1 == b) {
+            return "own".into();
+        }
+        let m = mem!(self);
+        if let Some(s) = m.zc_spans.iter().find(|s| s.2 == b) {
+            return format!("zc {:#x}-{:#x}", s.0, s.1);
+        }
+        if let Some(w) = m.vcache.as_ref().and_then(|vc| vc.windows.values().find(|w| w.buf == b)) {
+            let (mut unbound, mut unbinding) = (0, 0);
+            if let Some(sp) = w.sparse.as_ref().filter(|_| hi > lo) {
+                for i in lo / sp.block..=(hi - 1) / sp.block {
+                    if sp.resident.get(i as usize / 64).is_none_or(|&x| x >> (i % 64) & 1 == 0) {
+                        unbound += 1;
+                    }
+                    if sp.unbinding.contains_key(&i) || sp.unbind.iter().any(|u| u.0 == i) {
+                        unbinding += 1;
+                    }
+                }
+            }
+            return format!("window {:#x}-{:#x}{}{}", w.lo, w.hi, if unbound > 0 { format!(", {unbound} blocks unbound") } else { String::new() }, if unbinding > 0 { format!(", {unbinding} being unbound") } else { String::new() });
+        }
+        "other".into()
     }
 
     /// The current batch's prologue command buffer (begun on first use,
