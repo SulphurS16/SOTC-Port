@@ -318,7 +318,35 @@ pub fn start(wait_ms: u64) -> bool {
         t0.elapsed().as_secs_f64() * 1e3,
         xsave_size()
     );
+    if std::env::var("SOTC_PERF").is_ok_and(|v| v != "0") {
+        let _ = std::thread::Builder::new().name("freeze-watch".into()).spawn(freeze_watch);
+    }
     true
+}
+
+/// SOTC_PERF with the host: a time-critical thread wakes every millisecond
+/// (the process's timer period is 1 ms) and counts how late it woke. A debug
+/// event holds every thread of the game until the host continues it -- a late
+/// wake is such a hold, or the machine keeping even a time-critical thread
+/// off its processors. Late (over 4 ms): wakes, their lateness in all and the
+/// longest (us), since the last report.
+static FREEZE: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+fn freeze_watch() {
+    use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_TIME_CRITICAL};
+    crate::log::set_thread_name("freeze-watch");
+    unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL) };
+    loop {
+        let t0 = std::time::Instant::now();
+        std::thread::sleep(std::time::Duration::from_millis(1));
+        let us = t0.elapsed().as_micros() as u64;
+        if us > 4000 {
+            let late = us - 1000;
+            FREEZE[0].fetch_add(1, Ordering::Relaxed);
+            FREEZE[1].fetch_add(late, Ordering::Relaxed);
+            FREEZE[2].fetch_max(late, Ordering::Relaxed);
+        }
+    }
 }
 
 /// Asks the host to detach and exit (at a clean exit; it also leaves when this
@@ -353,6 +381,10 @@ pub fn report() {
         s.turn_slow.load(Ordering::Relaxed),
         ev.join(", ")
     );
+    let fz: [u64; 3] = std::array::from_fn(|i| FREEZE[i].swap(0, Ordering::Relaxed));
+    if fz[0] > 0 {
+        crate::info!("fault host: freeze watch woke late {} times since the last report ({:.1} ms in all, the longest {:.1} ms)", fz[0], fz[1] as f64 / 1e3, fz[2] as f64 / 1e3);
+    }
     // (The exceptions passed on: each held the game's threads for a round trip.)
     let mut kinds: Vec<(usize, u64, u64, u64)> = (0..=OTHERS)
         .map(|i| (i, s.others[i][0].load(Ordering::Relaxed), s.others[i][1].load(Ordering::Relaxed), s.others[i][2].load(Ordering::Acquire)))
