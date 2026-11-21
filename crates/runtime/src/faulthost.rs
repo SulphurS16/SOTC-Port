@@ -83,6 +83,12 @@ struct Shared {
     passed: AtomicU64,
     events: [AtomicU64; 10],
     redirect_ns: AtomicU64,
+    /// Exception events' turnaround in the host, from WaitForDebugEvent's
+    /// return to ContinueDebugEvent (the game's threads are all held through
+    /// it): total and longest (ns), events over 1 ms.
+    turn_ns: AtomicU64,
+    turn_max_ns: AtomicU64,
+    turn_slow: AtomicU64,
 }
 
 static SHARED: AtomicU64 = AtomicU64::new(0);
@@ -326,13 +332,17 @@ pub fn report() {
         let n = s.events[k].load(Ordering::Relaxed);
         (n > 0).then(|| format!("{}:{n}", ["", "exception", "thread", "process", "thread exit", "process exit", "dll", "dll unload", "debug string", "rip"][k]))
     }).collect();
+    let exc = s.events[1].load(Ordering::Relaxed);
     crate::info!(
-        "fault host: {r} faults redirected ({:.1} us each in the host), {} redirects failed, {} passed on; trampoline ran {} ({} claimed); debug events {}",
+        "fault host: {r} faults redirected ({:.1} us each in the host), {} redirects failed, {} passed on; trampoline ran {} ({} claimed); exception events' turnaround {:.1} us on average, longest {:.2} ms, {} over 1 ms; debug events {}",
         s.redirect_ns.load(Ordering::Relaxed) as f64 / 1e3 / r.max(1) as f64,
         s.failed.load(Ordering::Relaxed),
         s.passed.load(Ordering::Relaxed),
         TRAMPOLINE_RUNS.load(Ordering::Relaxed),
         TRAMPOLINE_CLAIMED.load(Ordering::Relaxed),
+        s.turn_ns.load(Ordering::Relaxed) as f64 / 1e3 / exc.max(1) as f64,
+        s.turn_max_ns.load(Ordering::Relaxed) as f64 / 1e6,
+        s.turn_slow.load(Ordering::Relaxed),
         ev.join(", ")
     );
 }
@@ -378,6 +388,15 @@ fn run_host(pid: u32, name: &str) -> i32 {
     }
     // (This process ending leaves the game running, unhosted.)
     unsafe { DebugSetProcessKillOnExit(0) };
+    // (Every debug event -- each fault of any of the game's threads -- holds
+    // all of the game's threads until this loop continues it: the loop runs
+    // time-critical, so a desktop whose cores other programs keep busy does
+    // not leave the game frozen while it waits for a processor. It sleeps
+    // in WaitForDebugEvent between events, ~50 us of work each.)
+    {
+        use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_TIME_CRITICAL};
+        unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL) };
+    }
     s.host_pid.store(std::process::id(), Ordering::Release);
     let mut process: HANDLE = std::ptr::null_mut();
     let mut threads: std::collections::HashMap<u32, HANDLE> = std::collections::HashMap::new();
@@ -397,6 +416,7 @@ fn run_host(pid: u32, name: &str) -> i32 {
         }
         let code = ev.dwDebugEventCode;
         s.events[(code as usize).min(9)].fetch_add(1, Ordering::Relaxed);
+        let woke = std::time::Instant::now();
         let mut status = DBG_CONTINUE;
         match code {
             CREATE_PROCESS_DEBUG_EVENT => unsafe {
@@ -477,6 +497,14 @@ fn run_host(pid: u32, name: &str) -> i32 {
                 }
             },
             _ => {}
+        }
+        if code == EXCEPTION_DEBUG_EVENT {
+            let ns = woke.elapsed().as_nanos() as u64;
+            s.turn_ns.fetch_add(ns, Ordering::Relaxed);
+            s.turn_max_ns.fetch_max(ns, Ordering::Relaxed);
+            if ns >= 1_000_000 {
+                s.turn_slow.fetch_add(1, Ordering::Relaxed);
+            }
         }
         unsafe { ContinueDebugEvent(ev.dwProcessId, ev.dwThreadId, status) };
     }

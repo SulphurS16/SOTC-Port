@@ -1601,7 +1601,8 @@ impl BlockPool {
             let size = ((crate::tune::get(crate::tune::MIRROR_CHUNK_MIB).clamp(1, (SPARSE_CHUNK >> 20) as i64) as u64) << 20).max(self.block);
             let req = vk::MemoryRequirements { size, alignment: self.block, memory_type_bits: 1 << self.ty };
             let tl = super::timeline::mark();
-            let mem = ctx().alloc(req, vk::MemoryPropertyFlags::DEVICE_LOCAL).ok();
+            // (`tune chunk_ahead`: one made ahead by `GPU-chunks` when ready.)
+            let mem = super::sparsepool::take_chunk(size, self.block, self.ty).or_else(|| ctx().alloc(req, vk::MemoryPropertyFlags::DEVICE_LOCAL).ok());
             super::timeline::end_long("images", tl, 200, || format!("new mirror chunk {} MiB", size >> 20));
             let mem = mem?;
             let n = size / self.block;
@@ -5437,8 +5438,10 @@ struct PendingWrite {
 
 /// Renderer instances: 0 the graphics queue's, 1 the compute queues' (`tune
 /// cs_inst`), the rest recording workers' (each instance's state below is
-/// sized for all of them).
-pub const MAX_INST: usize = 6;
+/// sized for all of them; an instance is made on first use). 8 since
+/// 2026-11-22: up to six workers (`tune par`) on the desktop's 24 logical
+/// processors, where four beat two in frame replays.
+pub const MAX_INST: usize = 8;
 
 static RENDERER_CELLS: [Mutex<Option<Renderer>>; MAX_INST] = [const { Mutex::new(None) }; MAX_INST];
 /// Which instances were made (`INST_MADE[i]`): retirement and page-copy
@@ -22243,6 +22246,7 @@ impl Renderer {
         let (usage, budget) = ctx().vram().unwrap_or((0, 0));
         self.pressure = vram_pressure(usage, budget);
         super::texpool::set_pressure(self.pressure as usize);
+        super::sparsepool::set_pressure(self.pressure as u64);
         if self.pressure >= 2 && img!(self).image_pool_n > 0 {
             // (Pooled images are idle: the GPU finished with them.)
             for (_, v) in img!(self).image_pool.drain() {

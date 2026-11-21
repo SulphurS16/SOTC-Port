@@ -2709,6 +2709,10 @@ fn perf_log(prev: &mut Option<PerfSnap>) {
             if sp.iter().any(|&v| v != 0) {
                 crate::info!("mirror-window sparse buffers/s (`tune sparse_ahead`): taken ready {}, made on the spot {}, made ahead {} ({:.1} ms)", sp[0], sp[1], sp[2], sp[3] as f64 / 1e6);
             }
+            let ch: [u64; 4] = std::array::from_fn(|i| sparsepool::CHUNK_STATS[i].swap(0, Ordering::Relaxed));
+            if ch.iter().any(|&v| v != 0) {
+                crate::info!("mirror block chunks/s (`tune chunk_ahead`): taken ready {}, allocated on the spot {}, made ahead {} ({:.1} ms)", ch[0], ch[1], ch[2], ch[3] as f64 / 1e6);
+            }
             let md: [u64; 8] = std::array::from_fn(|i| render::MIP_DEFER_STATS[i].swap(0, Ordering::Relaxed));
             if md.iter().any(|&v| v != 0) {
                 crate::info!("deferred top mip levels/s (`tune mip_defer`): textures {} ({} MiB deferred), completed {} ({} MiB; {} for a view that needed them), dropped for changed guest data {}, completion passes skipped for open work {}, failures {}", md[0], md[1] >> 20, md[2], md[3] >> 20, md[4], md[6], md[5], md[7]);

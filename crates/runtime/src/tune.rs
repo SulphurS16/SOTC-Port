@@ -2469,8 +2469,14 @@ pub const META_WINDOW: usize = 381;
 /// headless runs batched as over Remote Desktop. 1 by default
 /// (`SOTC_HEADLESS_PRESENT`); 0: nothing presented, as until 2026-11-21.
 pub const HEADLESS_PRESENT: usize = 382;
+/// Device-memory chunks for the sparse mirror windows' block pool kept ready
+/// by the `GPU-chunks` thread (`gpu::sparsepool::take_chunk`; `SOTC_CHUNK_AHEAD`,
+/// 8; 0: each chunk allocated where the pool runs out, as until 2026-11-22):
+/// a chunk took 1-3 ms on the recording thread under the memory model's lock,
+/// ~100 a riding leg in bursts.
+pub const CHUNK_AHEAD: usize = 383;
 
-const TABLE: [(&str, &str, i64); 383] = [
+const TABLE: [(&str, &str, i64); 384] = [
     ("inbatch", "SOTC_INBATCH_WAITS", 1),
     ("batch_max", "SOTC_BATCH_MAX", 128),
     ("batch_idle", "SOTC_BATCH_IDLE", 64),
@@ -2854,6 +2860,7 @@ const TABLE: [(&str, &str, i64); 383] = [
     ("pro_serial", "SOTC_PRO_SERIAL", 1),
     ("meta_window", "SOTC_META_WINDOW", 1),
     ("headless_present", "SOTC_HEADLESS_PRESENT", 1),
+    ("chunk_ahead", "SOTC_CHUNK_AHEAD", 8),
 ];
 const UNSET: i64 = i64::MIN;
 static VALUES: [AtomicI64; TABLE.len()] = [const { AtomicI64::new(UNSET) }; TABLE.len()];

@@ -94,3 +94,120 @@ fn fill() {
         }
     }
 }
+
+/// Device-memory chunks for the sparse mirror windows' block pool made ahead
+/// (`render::BlockPool`; `tune chunk_ahead`, the number kept ready, 0: none).
+/// A pool with no free block allocated its next chunk (`tune
+/// mirror_chunk_mib`, 4 MiB) on the recording thread that bound a block,
+/// under the memory model's lock: 1-3 ms each on the desktop's driver, ~100
+/// a riding leg, bursts of 21-31 within two seconds (run 20261121-223554:
+/// 5-12 ms of chunks in one 283 ms frame on the graphics CP and a compute
+/// queue). The `GPU-chunks` thread keeps that many chunks of the pool's size
+/// and memory type ready; none are made at VRAM pressure 2 or more (the
+/// ready ones are freed then), as the texture pool does.
+struct Chunks {
+    size: u64,
+    align: u64,
+    ty: u32,
+    ready: Vec<(vk::DeviceMemory, u64)>,
+}
+
+static CHUNKS: Mutex<Option<Chunks>> = Mutex::new(None);
+static CHUNK_CV: Condvar = Condvar::new();
+static CHUNK_STARTED: std::sync::Once = std::sync::Once::new();
+/// The renderer's VRAM pressure (`set_pressure`): no chunks made at 2 and above.
+static CHUNK_PRESSURE: AtomicU64 = AtomicU64::new(0);
+/// SOTC_PERF: chunks taken ready, pool growths that found none (allocated on
+/// the spot), chunks made ahead, their time (ns).
+pub static CHUNK_STATS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+fn chunks_wanted() -> usize {
+    crate::tune::get(crate::tune::CHUNK_AHEAD).clamp(0, 64) as usize
+}
+
+/// A ready chunk of `size` bytes (alignment `align`) in memory type `ty`, for
+/// the block pool; None: none ready (the caller allocates one). The first call
+/// starts the thread that keeps chunks of that size ready.
+pub fn take_chunk(size: u64, align: u64, ty: u32) -> Option<vk::DeviceMemory> {
+    if chunks_wanted() == 0 {
+        return None;
+    }
+    let r = {
+        let mut g = CHUNKS.lock();
+        let c = g.get_or_insert_with(|| Chunks { size, align, ty, ready: Vec::new() });
+        // (Another size or type -- `tune mirror_chunk_mib` changed: the thread
+        // frees the old ones.)
+        (c.size, c.align, c.ty) = (size, align, ty);
+        c.ready.iter().rposition(|&(_, s)| s == size).map(|i| c.ready.swap_remove(i).0)
+    };
+    CHUNK_STARTED.call_once(|| {
+        if let Err(e) = crate::thread::spawn_host("GPU-chunks", 1 << 20, Box::new(fill_chunks)) {
+            crate::warn!("mirror chunks made ahead: no thread ({e})");
+        }
+    });
+    CHUNK_CV.notify_one();
+    CHUNK_STATS[if r.is_some() { 0 } else { 1 }].fetch_add(1, Ordering::Relaxed);
+    r
+}
+
+/// The renderer's VRAM pressure (0-3): chunks are made below 2 only.
+pub fn set_pressure(p: u64) {
+    if CHUNK_PRESSURE.swap(p, Ordering::Relaxed) != p {
+        CHUNK_CV.notify_one();
+    }
+}
+
+fn fill_chunks() {
+    crate::log::set_thread_name("GPU-chunks");
+    let mut failed = 0u32;
+    loop {
+        // (What to free -- another size, more than wanted, pressure -- and
+        // whether to make one.)
+        let (free, make) = {
+            let mut g = CHUNKS.lock();
+            loop {
+                let c = g.as_mut().expect("made by take_chunk");
+                let tight = CHUNK_PRESSURE.load(Ordering::Relaxed) >= 2;
+                let want = if tight { 0 } else { chunks_wanted() };
+                let size = c.size;
+                let mut free: Vec<vk::DeviceMemory> = Vec::new();
+                c.ready.retain(|&(m, s)| {
+                    let keep = s == size;
+                    if !keep {
+                        free.push(m);
+                    }
+                    keep
+                });
+                while c.ready.len() > want {
+                    free.push(c.ready.pop().expect("more than wanted").0);
+                }
+                let make = (c.ready.len() < want).then_some((c.size, c.align, c.ty));
+                if !free.is_empty() || make.is_some() {
+                    break (free, make);
+                }
+                // (Pressure and the knob are looked at again now and then.)
+                CHUNK_CV.wait_for(&mut g, std::time::Duration::from_secs(1));
+            }
+        };
+        for m in free {
+            unsafe { ctx().device.free_memory(m, None) };
+        }
+        let Some((size, align, ty)) = make else { continue };
+        let t0 = std::time::Instant::now();
+        let req = vk::MemoryRequirements { size, alignment: align, memory_type_bits: 1 << ty };
+        match ctx().alloc(req, vk::MemoryPropertyFlags::DEVICE_LOCAL) {
+            Ok(m) => {
+                CHUNKS.lock().as_mut().expect("chunks").ready.push((m, size));
+                CHUNK_STATS[2].fetch_add(1, Ordering::Relaxed);
+                CHUNK_STATS[3].fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            }
+            Err(e) => {
+                failed += 1;
+                if failed <= 4 {
+                    crate::warn!("mirror chunks made ahead: {e}");
+                }
+                std::thread::sleep(std::time::Duration::from_secs(1));
+            }
+        }
+    }
+}
