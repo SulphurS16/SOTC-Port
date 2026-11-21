@@ -138,7 +138,7 @@ unsafe fn capture(h: HANDLE, frames: &mut [u64; DEPTH]) -> Option<usize> {
 
 /// `addr` as module+offset (`sotc.exe+0x..`: llvm-symbolizer at 0x140000000 +
 /// offset); guest and generated code as the bare address.
-fn module_offset(addr: u64) -> String {
+pub(crate) fn module_offset(addr: u64) -> String {
     use windows_sys::Win32::System::LibraryLoader::{GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, GetModuleFileNameW, GetModuleHandleExW};
     unsafe {
         let mut m = std::ptr::null_mut();

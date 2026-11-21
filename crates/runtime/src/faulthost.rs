@@ -89,7 +89,15 @@ struct Shared {
     turn_ns: AtomicU64,
     turn_max_ns: AtomicU64,
     turn_slow: AtomicU64,
+    /// Exceptions passed on to the game's own handlers (not title-code faults
+    /// redirected): [RIP's 4 KiB page | 1 if first chance, code, count] of
+    /// the first `OTHERS` kinds seen, then one more slot counting the rest
+    /// (written by the host's one thread only).
+    others: [[AtomicU64; 3]; OTHERS + 1],
 }
+
+/// Distinct kinds of passed-on exceptions counted (`Shared::others`).
+const OTHERS: usize = 15;
 
 static SHARED: AtomicU64 = AtomicU64::new(0);
 /// The trampoline's extended-state area (CPUID leaf 0xD: the XSAVE size for
@@ -345,6 +353,19 @@ pub fn report() {
         s.turn_slow.load(Ordering::Relaxed),
         ev.join(", ")
     );
+    // (The exceptions passed on: each held the game's threads for a round trip.)
+    let mut kinds: Vec<(usize, u64, u64, u64)> = (0..=OTHERS)
+        .map(|i| (i, s.others[i][0].load(Ordering::Relaxed), s.others[i][1].load(Ordering::Relaxed), s.others[i][2].load(Ordering::Acquire)))
+        .filter(|&(_, _, _, n)| n > 0)
+        .collect();
+    kinds.sort_by(|a, b| b.3.cmp(&a.3));
+    if !kinds.is_empty() {
+        let shown: Vec<String> = kinds
+            .iter()
+            .map(|&(i, page, code, n)| if i == OTHERS { format!("others {n}") } else { format!("{code:#010x}{} at {}: {n}", if page & 1 != 0 { "" } else { " (second chance)" }, crate::sampler::module_offset(page & !0xFFF)) })
+            .collect();
+        crate::info!("fault host: exceptions passed on to the game's handlers by code and code page (module+offset of the page): {}", shown.join(", "));
+    }
 }
 
 /// The host process (`sotc --fault-host <pid> <mapping>`): never returns when
@@ -494,6 +515,17 @@ fn run_host(pid: u32, name: &str) -> i32 {
                     }
                 } else {
                     status = DBG_EXCEPTION_NOT_HANDLED;
+                    // (What it was: the RIP's page with first chance, and the code.)
+                    let page = (rip & !0xFFF) | (e.dwFirstChance as u64 & 1);
+                    let slot = (0..OTHERS)
+                        .find(|&i| s.others[i][2].load(Ordering::Relaxed) != 0 && s.others[i][0].load(Ordering::Relaxed) == page && s.others[i][1].load(Ordering::Relaxed) == exc as u64)
+                        .or_else(|| {
+                            let i = (0..OTHERS).find(|&i| s.others[i][2].load(Ordering::Relaxed) == 0)?;
+                            s.others[i][0].store(page, Ordering::Relaxed);
+                            s.others[i][1].store(exc as u64, Ordering::Relaxed);
+                            Some(i)
+                        });
+                    s.others[slot.unwrap_or(OTHERS)][2].fetch_add(1, Ordering::Release);
                 }
             },
             _ => {}
