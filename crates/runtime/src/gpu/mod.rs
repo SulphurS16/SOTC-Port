@@ -1419,6 +1419,7 @@ fn gfx_thread() {
                 }
                 cpuwatch::report();
                 crate::faulthost::report();
+                vk::present::hidden_report();
                 let mut sites: Vec<(u32, u64)> = render::FLUSH_SITES.lock().take().unwrap_or_default().into_iter().collect();
                 sites.sort_by(|a, b| b.1.cmp(&a.1));
                 crate::info!("synchronizing flushes by render.rs line (count; 100000+line: wait microseconds) since last report: {:?}", &sites[..sites.len().min(12)]);

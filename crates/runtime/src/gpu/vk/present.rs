@@ -357,7 +357,12 @@ fn present_frame(src: Source) -> bool {
     crate::gpu::rec::drain();
     let c = ctx();
     let mut g = PRESENTER.lock();
-    let Some(p) = g.as_mut() else { return false };
+    let Some(p) = g.as_mut() else {
+        // (No window: the hidden swapchain's present, on its own thread.)
+        drop(g);
+        headless_present();
+        return false;
+    };
     unsafe {
         if window::RESIZED.swap(false, std::sync::atomic::Ordering::SeqCst) {
             if let Err(e) = create_swapchain(p) {
@@ -595,6 +600,246 @@ pub fn present_report() -> String {
 }
 
 /// Logs the first frames left out and then every 300th.
+/// Runs without a window (`--headless`: the session scripts' runs) present
+/// too: one 64x64 image a flip to a swapchain on a window that is never
+/// shown. A process that presents nothing is left at a low clock by the
+/// driver's power management (the desktop's RTX 4090 at P3-P5, 1,155-1,545 of
+/// its 2,760 MHz early in a headless survey, 2026-11-21), and `note_flip` saw
+/// a window that takes no frames: the larger batches meant for Remote
+/// Desktop. Each hidden present counts as a frame taken. `tune
+/// headless_present 0` (`SOTC_HEADLESS_PRESENT=0`): none, as until then.
+///
+/// Adapted from another port (docs/PROVENANCE.md): it runs on a
+/// thread of its own (`gpu-hidden`, woken by each flip; the flip never waits
+/// for it) and on the present queue (`Ctx::present_queue`; on a device with
+/// one queue nothing is presented: that port's presents on its main queue
+/// once blocked in the driver holding the queue's lock and hung the game).
+/// Its image is asked for with a fence and presented only once free (a later
+/// flip if not yet), at most one in `HIDDEN_GAP`.
+struct Hidden {
+    swapchain: vk::SwapchainKHR,
+    cmds: Vec<vk::CommandBuffer>,
+    fences: Vec<vk::Fence>,
+    /// Per slot: the fence an image asked for signals once it is free.
+    acquired: Vec<vk::Fence>,
+    done: Vec<vk::Semaphore>,
+    images: Vec<vk::Image>,
+    frame: usize,
+    /// An image asked for and its slot, not free yet at the flip that asked.
+    pending: Option<(u32, usize)>,
+    last: Option<std::time::Instant>,
+    presented: u64,
+    skipped: u64,
+    held: u64,
+    waited: u64,
+}
+
+/// The least time between two hidden presents (some 83 a second at most).
+const HIDDEN_GAP: std::time::Duration = std::time::Duration::from_millis(12);
+// (Vulkan handles; used under the lock.)
+unsafe impl Send for Hidden {}
+
+static HIDDEN: Mutex<Option<Hidden>> = Mutex::new(None);
+static HIDDEN_FAILED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+unsafe fn hidden_make() -> Result<Hidden, String> {
+    let c = ctx();
+    let (hwnd, hinstance) = window::create_hidden()?;
+    unsafe {
+        let sci = vk::Win32SurfaceCreateInfoKHR::default().hinstance(hinstance).hwnd(hwnd);
+        let surface = c.win32_i.create_win32_surface(&sci, None).map_err(|e| format!("create surface: {e}"))?;
+        if !c.surface_i.get_physical_device_surface_support(c.pdev, c.queue_family, surface).unwrap_or(false) {
+            return Err("queue family cannot present".into());
+        }
+        let caps = c.surface_i.get_physical_device_surface_capabilities(c.pdev, surface).map_err(|e| format!("surface caps: {e}"))?;
+        let formats = c.surface_i.get_physical_device_surface_formats(c.pdev, surface).map_err(|e| format!("surface formats: {e}"))?;
+        let fmt = formats.first().copied().ok_or("no surface format")?;
+        let modes = c.surface_i.get_physical_device_surface_present_modes(c.pdev, surface).unwrap_or_default();
+        // (Never held back by a display's refresh: the flips have their own clock.)
+        let mode = [vk::PresentModeKHR::IMMEDIATE, vk::PresentModeKHR::MAILBOX].into_iter().find(|m| modes.contains(m)).unwrap_or(vk::PresentModeKHR::FIFO);
+        let extent = if caps.current_extent.width == u32::MAX || caps.current_extent.width == 0 { vk::Extent2D { width: 64, height: 64 } } else { caps.current_extent };
+        let count = (caps.min_image_count + 1).min(if caps.max_image_count == 0 { u32::MAX } else { caps.max_image_count });
+        let sci = vk::SwapchainCreateInfoKHR::default()
+            .surface(surface)
+            .min_image_count(count)
+            .image_format(fmt.format)
+            .image_color_space(fmt.color_space)
+            .image_extent(extent)
+            .image_array_layers(1)
+            .image_usage(vk::ImageUsageFlags::COLOR_ATTACHMENT)
+            .image_sharing_mode(vk::SharingMode::EXCLUSIVE)
+            .pre_transform(caps.current_transform)
+            .composite_alpha(vk::CompositeAlphaFlagsKHR::OPAQUE)
+            .present_mode(mode)
+            .clipped(true);
+        let swapchain = c.swapchain_d.create_swapchain(&sci, None).map_err(|e| format!("create swapchain: {e}"))?;
+        let images = c.swapchain_d.get_swapchain_images(swapchain).map_err(|e| format!("swapchain images: {e}"))?;
+        let pool = c
+            .device
+            .create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(c.queue_family).flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER), None)
+            .map_err(|e| e.to_string())?;
+        let cmds = c.device.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(pool).command_buffer_count(FRAMES as u32)).map_err(|e| e.to_string())?;
+        let mut h = Hidden { swapchain, cmds, fences: Vec::new(), acquired: Vec::new(), done: Vec::new(), images, frame: 0, pending: None, last: None, presented: 0, skipped: 0, held: 0, waited: 0 };
+        for _ in 0..FRAMES {
+            h.fences.push(c.device.create_fence(&vk::FenceCreateInfo::default().flags(vk::FenceCreateFlags::SIGNALED), None).map_err(|e| e.to_string())?);
+            h.acquired.push(c.device.create_fence(&vk::FenceCreateInfo::default(), None).map_err(|e| e.to_string())?);
+        }
+        // (A present's semaphore per image, as the window's presenter has them:
+        // an image comes back only after its present let go of the semaphore.)
+        for _ in 0..h.images.len() {
+            h.done.push(c.device.create_semaphore(&vk::SemaphoreCreateInfo::default(), None).map_err(|e| e.to_string())?);
+        }
+        crate::info!("present: no window: one {}x{} image a flip presented to a swapchain that is never shown ({mode:?}, {} images; `tune headless_present`)", extent.width, extent.height, h.images.len());
+        Ok(h)
+    }
+}
+
+/// Flips seen (`headless_present`), for the hidden present's thread.
+static HIDDEN_KICK: (Mutex<u64>, parking_lot::Condvar) = (Mutex::new(0), parking_lot::Condvar::new());
+static HIDDEN_THREAD: std::sync::Once = std::sync::Once::new();
+
+/// A flip of a run without a window: the hidden present's thread woken
+/// (started at the first); nothing waited for here.
+fn headless_present() {
+    if crate::tune::get(crate::tune::HEADLESS_PRESENT) == 0 || HIDDEN_FAILED.load(std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
+    HIDDEN_THREAD.call_once(|| {
+        if ctx().present_queue.is_none() {
+            crate::info!("present: no window and no second queue of the graphics family: nothing presented (the driver may keep the GPU's clock low)");
+            HIDDEN_FAILED.store(true, std::sync::atomic::Ordering::Relaxed);
+            return;
+        }
+        let spawned = std::thread::Builder::new().name("gpu-hidden".into()).spawn(|| {
+            crate::log::set_thread_name("gpu-hidden");
+            let mut seen = 0u64;
+            loop {
+                {
+                    let mut k = HIDDEN_KICK.0.lock();
+                    while *k == seen {
+                        HIDDEN_KICK.1.wait(&mut k);
+                    }
+                    seen = *k;
+                }
+                hidden_present_once();
+                if HIDDEN_FAILED.load(std::sync::atomic::Ordering::Relaxed) {
+                    return;
+                }
+            }
+        });
+        if let Err(e) = spawned {
+            crate::warn!("present: no hidden present thread ({e})");
+            HIDDEN_FAILED.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    });
+    *HIDDEN_KICK.0.lock() += 1;
+    HIDDEN_KICK.1.notify_one();
+}
+
+/// The hidden present's work for a flip (its own thread): skipped while the
+/// slot's last submission or a free image is not there yet, or the last
+/// present was less than `HIDDEN_GAP` ago (nothing here waits, on the CPU or
+/// on the GPU).
+fn hidden_present_once() {
+    let c = ctx();
+    let Some(pq) = c.present_queue.as_ref() else { return };
+    let mut g = HIDDEN.lock();
+    if g.is_none() {
+        match unsafe { hidden_make() } {
+            Ok(h) => *g = Some(h),
+            Err(e) => {
+                crate::warn!("present: no window and no hidden swapchain ({e})");
+                HIDDEN_FAILED.store(true, std::sync::atomic::Ordering::Relaxed);
+                return;
+            }
+        }
+    }
+    let h = g.as_mut().unwrap();
+    if h.last.is_some_and(|t| t.elapsed() < HIDDEN_GAP) {
+        h.held += 1;
+        return;
+    }
+    unsafe {
+        // (An image asked for at an earlier flip: presented once it is free.)
+        let (idx, f) = match h.pending {
+            Some(p) => p,
+            None => {
+                let f = h.frame % FRAMES;
+                if c.device.get_fence_status(h.fences[f]) != Ok(true) {
+                    h.skipped += 1;
+                    return;
+                }
+                match c.swapchain_d.acquire_next_image(h.swapchain, 0, vk::Semaphore::null(), h.acquired[f]) {
+                    Ok((i, _)) => {
+                        h.pending = Some((i, f));
+                        (i, f)
+                    }
+                    Err(_) => {
+                        h.skipped += 1;
+                        return;
+                    }
+                }
+            }
+        };
+        if c.device.get_fence_status(h.acquired[f]) != Ok(true) {
+            h.waited += 1;
+            return;
+        }
+        h.pending = None;
+        h.frame += 1;
+        let cmd = h.cmds[f];
+        c.device.reset_fences(&[h.fences[f], h.acquired[f]]).ok();
+        c.device.reset_command_buffer(cmd, vk::CommandBufferResetFlags::empty()).ok();
+        c.device.begin_command_buffer(cmd, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)).ok();
+        let range = vk::ImageSubresourceRange { aspect_mask: vk::ImageAspectFlags::COLOR, base_mip_level: 0, level_count: 1, base_array_layer: 0, layer_count: 1 };
+        let to_present = vk::ImageMemoryBarrier::default()
+            .image(h.images[idx as usize])
+            .old_layout(vk::ImageLayout::UNDEFINED)
+            .new_layout(vk::ImageLayout::PRESENT_SRC_KHR)
+            .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .subresource_range(range);
+        c.device.cmd_pipeline_barrier(cmd, vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT, vk::PipelineStageFlags::BOTTOM_OF_PIPE, vk::DependencyFlags::empty(), &[], &[], &[to_present]);
+        c.device.end_command_buffer(cmd).ok();
+        // (No wait: the image's fence said it is free.)
+        let signal = [h.done[idx as usize]];
+        let cmds = [cmd];
+        let si = vk::SubmitInfo::default().command_buffers(&cmds).signal_semaphores(&signal);
+        let scs = [h.swapchain];
+        let idxs = [idx];
+        let pi = vk::PresentInfoKHR::default().wait_semaphores(&signal).swapchains(&scs).image_indices(&idxs);
+        let q = pq.lock();
+        if c.device.queue_submit(*q, &[si], h.fences[f]).is_ok() {
+            let _ = c.swapchain_d.queue_present(*q, &pi);
+            h.presented += 1;
+            h.last = Some(std::time::Instant::now());
+            // (A frame the "window" took: `note_flip`'s batching as with a
+            // window that shows every frame.)
+            FLIPS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+}
+
+/// The hidden swapchain's presents since the start (`headless_present`), for
+/// the per-run report; nothing when none was made.
+pub fn hidden_report() {
+    // (Without waiting: a present stuck in the driver holds the lock.)
+    let Some(g) = HIDDEN.try_lock() else {
+        crate::info!("hidden swapchain: busy (a present in the driver)");
+        return;
+    };
+    if let Some(h) = g.as_ref() {
+        crate::info!(
+            "hidden swapchain: {} flips presented, {} skipped (no free image or the slot's submission still running), {} within {} ms of the last, {} waited for their image to be free",
+            h.presented,
+            h.skipped,
+            h.held,
+            HIDDEN_GAP.as_millis(),
+            h.waited
+        );
+    }
+}
+
 fn note_skipped(n: u64) {
     if n <= 3 || n % 300 == 0 {
         crate::info!("present: {n} frames not shown so far (the window was not taking images)");

@@ -2461,8 +2461,16 @@ pub const PRO_SERIAL: usize = 380;
 /// fill is done in place and its value known. 1 by default
 /// (`SOTC_META_WINDOW`).
 pub const META_WINDOW: usize = 381;
+/// Runs without a window present one 64x64 image a flip to a swapchain that
+/// is never shown (`vk::present::headless_present`, adapted from another port
+///  port): without any present the driver left the desktop's RTX 4090 at
+/// P3-P5 (1,155-1,545 MHz of 2,760) in headless runs, and the presenter's
+/// starvation check (`batch_idle_starved`) saw a window taking no frames, so
+/// headless runs batched as over Remote Desktop. 1 by default
+/// (`SOTC_HEADLESS_PRESENT`); 0: nothing presented, as until 2026-11-21.
+pub const HEADLESS_PRESENT: usize = 382;
 
-const TABLE: [(&str, &str, i64); 382] = [
+const TABLE: [(&str, &str, i64); 383] = [
     ("inbatch", "SOTC_INBATCH_WAITS", 1),
     ("batch_max", "SOTC_BATCH_MAX", 128),
     ("batch_idle", "SOTC_BATCH_IDLE", 64),
@@ -2845,6 +2853,7 @@ const TABLE: [(&str, &str, i64); 382] = [
     ("meta_parked", "SOTC_META_PARKED", 0),
     ("pro_serial", "SOTC_PRO_SERIAL", 1),
     ("meta_window", "SOTC_META_WINDOW", 1),
+    ("headless_present", "SOTC_HEADLESS_PRESENT", 1),
 ];
 const UNSET: i64 = i64::MIN;
 static VALUES: [AtomicI64; TABLE.len()] = [const { AtomicI64::new(UNSET) }; TABLE.len()];
