@@ -122,6 +122,35 @@ unsafe fn capture(h: HANDLE, frames: &mut [u64; DEPTH]) -> Option<usize> {
                     c.Rip = std::ptr::read_unaligned(c.Rsp as *const u64);
                     c.Rsp += 8;
                 } else {
+                    // (A frame register the function's unwind data names --
+                    // UNWIND_INFO byte 3, low nibble -- must point into the
+                    // stack above the thread's RSP: RtlVirtualUnwind takes the
+                    // frame from it, and a garbage one made it read 0xa and end
+                    // the process, run 20261122-090613.)
+                    let info = (image + std::ptr::read_unaligned((f as *const u32).add(2)) as u64) as *const u8;
+                    let fr = std::ptr::read(info.add(3)) & 0xF;
+                    if fr != 0 {
+                        let v = match fr {
+                            1 => c.Rcx,
+                            2 => c.Rdx,
+                            3 => c.Rbx,
+                            4 => c.Rsp,
+                            5 => c.Rbp,
+                            6 => c.Rsi,
+                            7 => c.Rdi,
+                            8 => c.R8,
+                            9 => c.R9,
+                            10 => c.R10,
+                            11 => c.R11,
+                            12 => c.R12,
+                            13 => c.R13,
+                            14 => c.R14,
+                            _ => c.R15,
+                        };
+                        if v < rsp0 || v >= rsp0 + STACK_SPAN {
+                            break;
+                        }
+                    }
                     let mut hd = std::ptr::null_mut();
                     let mut est = 0u64;
                     RtlVirtualUnwind(UNW_FLAG_NHANDLER, image, rip, f, c, &mut hd, &mut est, std::ptr::null_mut());
