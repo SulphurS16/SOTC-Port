@@ -157,12 +157,19 @@ pub fn note_main_wait(ns: u64) {
     MAIN_WAIT[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 }
 
-/// `recording_threads = auto`: two workers with 12 or more logical
-/// processors, none below -- measured on 12 (6 cores) with nothing else
-/// running: STATUS gap 7, 2026-11-01.
+/// `recording_threads = auto`: four workers with 20 or more logical
+/// processors, two with 12 or more, none below -- two measured on 12 (6
+/// cores) with nothing else running (STATUS gap 7, 2026-11-01); four on the
+/// desktop's 24 (frame replays the Shrine 0.85-0.92 of two's wall time,
+/// colossus 15 0.94-1.03, walking colossus 15 ~-10%; six no better than
+/// four; LOG 2026-11-21/22). Each worker's rings take ~96 MiB of VRAM.
 pub fn auto_workers() -> i64 {
     static AUTO: std::sync::OnceLock<i64> = std::sync::OnceLock::new();
-    *AUTO.get_or_init(|| if crate::thread::logical_processors() >= 12 { 2 } else { 0 })
+    *AUTO.get_or_init(|| match crate::thread::logical_processors() {
+        n if n >= 20 => 4,
+        n if n >= 12 => 2,
+        _ => 0,
+    })
 }
 
 /// How many of the first `n` workers there are (their threads and renderer

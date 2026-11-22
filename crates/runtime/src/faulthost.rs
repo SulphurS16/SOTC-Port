@@ -89,6 +89,11 @@ struct Shared {
     turn_ns: AtomicU64,
     turn_max_ns: AtomicU64,
     turn_slow: AtomicU64,
+    /// Of those over 1 ms: redirected title faults (the host's kernel calls
+    /// on the thread), and their longest (ns); the rest did nothing in the
+    /// host but continue (the loop itself kept from a processor).
+    turn_slow_redirect: AtomicU64,
+    turn_slow_redirect_max_ns: AtomicU64,
     /// Exceptions passed on to the game's own handlers (not title-code faults
     /// redirected): [RIP's 4 KiB page | 1 if first chance, code, count] of
     /// the first `OTHERS` kinds seen, then one more slot counting the rest
@@ -370,7 +375,7 @@ pub fn report() {
     }).collect();
     let exc = s.events[1].load(Ordering::Relaxed);
     crate::info!(
-        "fault host: {r} faults redirected ({:.1} us each in the host), {} redirects failed, {} passed on; trampoline ran {} ({} claimed); exception events' turnaround {:.1} us on average, longest {:.2} ms, {} over 1 ms; debug events {}",
+        "fault host: {r} faults redirected ({:.1} us each in the host), {} redirects failed, {} passed on; trampoline ran {} ({} claimed); exception events' turnaround {:.1} us on average, longest {:.2} ms, {} over 1 ms ({} of them redirects, the longest {:.2} ms); debug events {}",
         s.redirect_ns.load(Ordering::Relaxed) as f64 / 1e3 / r.max(1) as f64,
         s.failed.load(Ordering::Relaxed),
         s.passed.load(Ordering::Relaxed),
@@ -379,6 +384,8 @@ pub fn report() {
         s.turn_ns.load(Ordering::Relaxed) as f64 / 1e3 / exc.max(1) as f64,
         s.turn_max_ns.load(Ordering::Relaxed) as f64 / 1e6,
         s.turn_slow.load(Ordering::Relaxed),
+        s.turn_slow_redirect.load(Ordering::Relaxed),
+        s.turn_slow_redirect_max_ns.load(Ordering::Relaxed) as f64 / 1e6,
         ev.join(", ")
     );
     let fz: [u64; 3] = std::array::from_fn(|i| FREEZE[i].swap(0, Ordering::Relaxed));
@@ -470,6 +477,7 @@ fn run_host(pid: u32, name: &str) -> i32 {
         let code = ev.dwDebugEventCode;
         s.events[(code as usize).min(9)].fetch_add(1, Ordering::Relaxed);
         let woke = std::time::Instant::now();
+        let mut redirected_now = false;
         let mut status = DBG_CONTINUE;
         match code {
             CREATE_PROCESS_DEBUG_EVENT => unsafe {
@@ -538,6 +546,7 @@ fn run_host(pid: u32, name: &str) -> i32 {
                             None => false,
                         };
                         if ok {
+                            redirected_now = true;
                             s.redirected.fetch_add(1, Ordering::Relaxed);
                             s.redirect_ns.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
                         } else {
@@ -568,6 +577,10 @@ fn run_host(pid: u32, name: &str) -> i32 {
             s.turn_max_ns.fetch_max(ns, Ordering::Relaxed);
             if ns >= 1_000_000 {
                 s.turn_slow.fetch_add(1, Ordering::Relaxed);
+                if redirected_now {
+                    s.turn_slow_redirect.fetch_add(1, Ordering::Relaxed);
+                    s.turn_slow_redirect_max_ns.fetch_max(ns, Ordering::Relaxed);
+                }
             }
         }
         unsafe { ContinueDebugEvent(ev.dwProcessId, ev.dwThreadId, status) };

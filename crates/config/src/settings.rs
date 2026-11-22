@@ -636,10 +636,11 @@ hdr = auto
 hdr_white = 200
 # Extra threads recording the game's long runs of draws beside the main one
 # (0-4 or auto; 0 = off). Same picture either way; they need free processor
-# cores. auto = 2 with 12 or more logical processors, else 0: on a
-# 6-core/12-thread laptop with nothing else running, two made the heaviest
-# scene's frames ~12% shorter and others level; while another game ran
-# there they had made frames 7-16% longer (0 then).
+# cores. auto = 4 with 20 or more logical processors, 2 with 12 or more,
+# else 0: on a 6-core/12-thread laptop with nothing else running, two made
+# the heaviest scene's frames ~12% shorter and others level (while another
+# game ran there they had made frames 7-16% longer); on a 12-core/24-thread
+# desktop four beat two by up to ~12% where the game draws most.
 recording_threads = auto
 # auto (a discrete GPU first) or part of the graphics card's name.
 gpu = auto
