@@ -94,6 +94,10 @@ struct Shared {
     /// host but continue (the loop itself kept from a processor).
     turn_slow_redirect: AtomicU64,
     turn_slow_redirect_max_ns: AtomicU64,
+    /// A redirect's three calls on the game's thread, each one's longest (ns):
+    /// GetThreadContext, WriteProcessMemory (the record onto its stack),
+    /// SetThreadContext.
+    step_max_ns: [AtomicU64; 3],
     /// Exceptions passed on to the game's own handlers (not title-code faults
     /// redirected): [RIP's 4 KiB page | 1 if first chance, code, count] of
     /// the first `OTHERS` kinds seen, then one more slot counting the rest
@@ -375,7 +379,7 @@ pub fn report() {
     }).collect();
     let exc = s.events[1].load(Ordering::Relaxed);
     crate::info!(
-        "fault host: {r} faults redirected ({:.1} us each in the host), {} redirects failed, {} passed on; trampoline ran {} ({} claimed); exception events' turnaround {:.1} us on average, longest {:.2} ms, {} over 1 ms ({} of them redirects, the longest {:.2} ms); debug events {}",
+        "fault host: {r} faults redirected ({:.1} us each in the host), {} redirects failed, {} passed on; trampoline ran {} ({} claimed); exception events' turnaround {:.1} us on average, longest {:.2} ms, {} over 1 ms ({} of them redirects, the longest {:.2} ms; a redirect's longest GetThreadContext {:.2}, WriteProcessMemory {:.2}, SetThreadContext {:.2} ms); debug events {}",
         s.redirect_ns.load(Ordering::Relaxed) as f64 / 1e3 / r.max(1) as f64,
         s.failed.load(Ordering::Relaxed),
         s.passed.load(Ordering::Relaxed),
@@ -386,6 +390,9 @@ pub fn report() {
         s.turn_slow.load(Ordering::Relaxed),
         s.turn_slow_redirect.load(Ordering::Relaxed),
         s.turn_slow_redirect_max_ns.load(Ordering::Relaxed) as f64 / 1e6,
+        s.step_max_ns[0].load(Ordering::Relaxed) as f64 / 1e6,
+        s.step_max_ns[1].load(Ordering::Relaxed) as f64 / 1e6,
+        s.step_max_ns[2].load(Ordering::Relaxed) as f64 / 1e6,
         ev.join(", ")
     );
     let fz: [u64; 3] = std::array::from_fn(|i| FREEZE[i].swap(0, Ordering::Relaxed));
@@ -528,14 +535,26 @@ fn run_host(pid: u32, name: &str) -> i32 {
                             Some(&h) => {
                                 let mut c: Ctx = std::mem::zeroed();
                                 c.0.ContextFlags = CONTEXT_CONTROL;
-                                if GetThreadContext(h, &mut c.0) != 0 && c.0.Rip == rip {
+                                let step = |i: usize, t: std::time::Instant| {
+                                    s.step_max_ns[i].fetch_max(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                                };
+                                let t0 = std::time::Instant::now();
+                                let got = GetThreadContext(h, &mut c.0) != 0;
+                                step(0, t0);
+                                if got && c.0.Rip == rip {
                                     let at = (c.0.Rsp - BELOW) & !0xF;
                                     let r = Redirect { rip, rsp: c.0.Rsp, addr: rec.ExceptionInformation[1] as u64, kind: rec.ExceptionInformation[0] as u64 };
                                     let mut written = 0usize;
-                                    if WriteProcessMemory(process, at as _, &r as *const Redirect as _, std::mem::size_of::<Redirect>(), &mut written) != 0 {
+                                    let t1 = std::time::Instant::now();
+                                    let wrote = WriteProcessMemory(process, at as _, &r as *const Redirect as _, std::mem::size_of::<Redirect>(), &mut written) != 0;
+                                    step(1, t1);
+                                    if wrote {
                                         c.0.Rip = s.trampoline;
                                         c.0.Rsp = at;
-                                        SetThreadContext(h, &c.0) != 0
+                                        let t2 = std::time::Instant::now();
+                                        let set = SetThreadContext(h, &c.0) != 0;
+                                        step(2, t2);
+                                        set
                                     } else {
                                         false
                                     }
