@@ -144,9 +144,16 @@ pub static MAIN_WAIT: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::at
 /// here the Shrine's replayed frame took as long with 0.5 and 0.7 as with
 /// equal chunks, though this CP waited at every weight (run
 /// 20261102-072532), and that rule raised it to 1.1 for nothing.
+/// By default (0) half a worker's with four workers or more: the graphics
+/// CP's own recording and inline compute are the critical path there, and
+/// with five chunks a run its equal share kept it from that work (quiet
+/// replays at the desktop's four workers, 500 against 1000: the Shrine
+/// 0.983 / 0.969 / 0.956, colossus 7 0.958 / 1.009 / 0.957, colossus 13
+/// 0.976 / 1.038 / 1.000; LOG 2026-11-22); equal with fewer.
 pub fn main_weight() -> f64 {
     match crate::tune::get(crate::tune::PAR_WEIGHT) {
         w if w > 0 => w.min(4000) as f64 / 1000.0,
+        _ if workers() >= 4 => 0.5,
         _ => 1.0,
     }
 }

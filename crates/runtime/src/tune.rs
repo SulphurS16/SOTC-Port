@@ -1834,7 +1834,8 @@ pub const EVICT_STRIKES: usize = 271;
 /// stutters' time 14.0 against 16.6 s, the median 217 against 209 ms.
 pub const PREP_PAR_PROGRESS: usize = 272;
 /// The graphics CP's chunk of a parallel run relative to a worker's, in
-/// 1/1000 (`SOTC_PAR_WEIGHT`, 0: equal; `par::main_weight`).
+/// 1/1000 (`SOTC_PAR_WEIGHT`, 0: half with four workers or more, else
+/// equal; `par::main_weight`).
 pub const PAR_WEIGHT: usize = 273;
 /// A renderer waiting for the shared state (memory model, image state)
 /// spins this many ns before it parks (`SOTC_SHARED_SPIN_NS`, 100,000; 0:
