@@ -663,7 +663,10 @@ pub const SCAN_INDEX: usize = 97;
 /// the guest-read checks skip such textures. 2: for the CPU epoch instead,
 /// while no GPU write registered since overlaps the texture (the validation
 /// epoch moves after every command that writes buffers). 3: as 2, answered
-/// without the memory model where no chunk of the texture was written.
+/// without the memory model where no chunk of the texture was written. -1,
+/// the default since 2026-11-22: 3 with four recording workers or more, else
+/// 1 (`render::tex_memo_mode`: frame replays with four workers on the
+/// desktop; mixed with two on the laptop).
 pub const TEX_MEMO: usize = 98;
 
 /// The `descriptors by shader` report with `SOTC_PERF=1` too (`SOTC_SHADER_STATS`,
@@ -2585,7 +2588,7 @@ const TABLE: [(&str, &str, i64); 385] = [
     ("cs_route", "SOTC_CS_ROUTE", 1),
     ("upload_xbatch", "SOTC_UPLOAD_XBATCH", 0),
     ("scan_index", "SOTC_SCAN_INDEX", 1),
-    ("tex_memo", "SOTC_TEX_MEMO", 1),
+    ("tex_memo", "SOTC_TEX_MEMO", -1),
     ("shader_stats", "SOTC_SHADER_STATS", 0),
     ("memo_base", "SOTC_MEMO_BASE", 1),
     ("page_marks", "SOTC_PAGE_MARKS", 3),

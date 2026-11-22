@@ -5725,6 +5725,22 @@ const TEX_UNLOCK_MIN: u64 = 64 << 10;
 /// Whether a texture of `bytes` is hashed / read without the shared state
 /// (`tune tex_unlocked`): only while other renderers record in parallel --
 /// alone, nobody waits for it.
+/// The texture memo's mode (`tune tex_memo`; -1, the default: 3 with four
+/// recording workers or more, else 1). With four workers the image state is
+/// contended -- the graphics CP spun 3.6% of its time for it, the workers
+/// waited 237 ms a second -- and mode 3's memo, valid for the CPU epoch and
+/// checked without the memory model, took the graphics thread's CPU down in
+/// 13 of 17 frame replays (the Shrine, colossi 15, 11, 7; wall median
+/// ~0.955, images as the same-value controls'); with two workers on the
+/// laptop it was mixed (LOG 2026-11-22 midday, TRIED).
+fn tex_memo_mode() -> i64 {
+    match crate::tune::get(crate::tune::TEX_MEMO) {
+        m if m >= 0 => m,
+        _ if super::par::workers() >= 4 => 3,
+        _ => 1,
+    }
+}
+
 fn tex_unlock(bytes: u64) -> bool {
     bytes >= TEX_UNLOCK_MIN && shared_fine() && crate::tune::get(crate::tune::TEX_UNLOCKED) != 0
 }
@@ -11590,7 +11606,7 @@ impl Renderer {
     /// (`Prepared::load_only`).
     /// Whether `texture` would answer a sampled T# from the memo (`tune tex_memo`).
     fn tex_memo_valid(&mut self, t: &Tsharp, load_only: bool) -> bool {
-        if crate::tune::get(crate::tune::TEX_MEMO) == 0 || crate::tune::get(crate::tune::TEX_CACHE) == 0 || trace_frame() {
+        if tex_memo_mode() == 0 || crate::tune::get(crate::tune::TEX_CACHE) == 0 || trace_frame() {
             return false;
         }
         self.tex_memo_sync();
@@ -11618,7 +11634,7 @@ impl Renderer {
     /// `tex_memo` holds entries of the current validation epoch only (`tex_memo
     /// 2`: of the current CPU epoch).
     fn tex_memo_sync(&mut self) {
-        let mode = crate::tune::get(crate::tune::TEX_MEMO);
+        let mode = tex_memo_mode();
         let e = if mode >= 2 { cpu_epoch_now() } else { mem_epoch() };
         if self.tex_memo_epoch != e || self.tex_memo_mode != mode {
             self.tex_memo.clear();
@@ -11845,7 +11861,7 @@ impl Renderer {
         }
         // (`tune tex_memo`: validated in this epoch by the guest-memory path,
         // which a later lookup would take again with nothing to validate.)
-        let memo = !storage && crate::tune::get(crate::tune::TEX_MEMO) != 0 && crate::tune::get(crate::tune::TEX_CACHE) != 0 && !trace_frame();
+        let memo = !storage && tex_memo_mode() != 0 && crate::tune::get(crate::tune::TEX_CACHE) != 0 && !trace_frame();
         if memo {
             self.tex_memo_sync();
             let addr = t as *const Tsharp as usize;
