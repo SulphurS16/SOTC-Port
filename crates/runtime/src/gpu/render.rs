@@ -1715,7 +1715,8 @@ fn vram_pressure(usage: u64, budget: u64) -> u8 {
 
 /// Frames an evictable image may go unused before it is evicted, by
 /// pressure level (from level 2 on, VRAM mirror windows too), at frame rates
-/// up to `EVICT_AGE_FPS` (`evict_age`).
+/// up to `EVICT_AGE_FPS` (`evict_age`; levels 0 and 1 are `tune evict_age0`
+/// and `evict_age1`, whose defaults these are).
 const EVICT_AGE: [u64; 4] = [5400, 600, 120, 30];
 /// The frame rate `EVICT_AGE` was set at (the port ran at 5-10 fps): above
 /// it an age is that many frames' time, counted in frames at the recent
@@ -1730,11 +1731,23 @@ const EVICT_AGE_FPS: f64 = 8.0;
 /// 60.
 const STRIKE_GAP: u64 = 1500;
 
+/// An eviction age no image reaches (`tune evict_age0` 0): its callers add
+/// it to frame numbers and shift it by strikes, so not `u64::MAX`.
+const EVICT_NEVER: u64 = 1 << 40;
+
 /// Eviction age in frames at pressure `level` for a frame rate `fps`.
 fn evict_age(level: usize, fps: f64) -> u64 {
-    // (Level 1 from `tune evict_age1`: its 600 frames are the default.)
-    let base = if level == 1 { crate::tune::get(crate::tune::EVICT_AGE1).max(1) as u64 } else { EVICT_AGE[level.min(3)] };
-    if fps > EVICT_AGE_FPS { (base as f64 * fps / EVICT_AGE_FPS).round() as u64 } else { base }
+    // (Levels 0 and 1 from `tune evict_age0` / `evict_age1`: 5400 and 600
+    // frames by default; level 0's 0 evicts nothing for age.)
+    let base = match level {
+        0 => match crate::tune::get(crate::tune::EVICT_AGE0) {
+            a if a <= 0 => return EVICT_NEVER,
+            a => a as u64,
+        },
+        1 => crate::tune::get(crate::tune::EVICT_AGE1).max(1) as u64,
+        _ => EVICT_AGE[level.min(3)],
+    };
+    if fps > EVICT_AGE_FPS { ((base as f64 * fps / EVICT_AGE_FPS).round() as u64).min(EVICT_NEVER) } else { base }
 }
 
 /// Idle render targets a housekeeping pass checks for reused memory (`tune
@@ -23722,6 +23735,14 @@ impl Hooks for VkHooks {
                     let vs = ((cp.regs.sh(0x2C48) as u64) | ((cp.regs.sh(0x2C49) as u64) << 32)) << 8;
                     let ps = ((cp.regs.sh(0x2C08) as u64) | ((cp.regs.sh(0x2C09) as u64) << 32)) << 8;
                     crate::info!("slow draw on {}: {:.2} ms ({} us; memo {}); vs {vs:#x} ps {ps:#x}", crate::log::thread_name(), us(dt) / 1e3, phases.join(", "), r.cx.memo_draw);
+                }
+                // (`SOTC_SAMPLE` with `SOTC_SAMPLE_SPIKE_MS`: the sampled
+                // threads' stacks over a draw that long -- the renderer
+                // holding the shared state the others wait for among them.)
+                let ns = (dt as u128 * 1_000_000_000 / hz.max(1) as u128) as u64;
+                if crate::sampler::active() && std::time::Duration::from_nanos(ns) >= crate::sampler::spike_threshold() {
+                    let t1 = std::time::Instant::now();
+                    crate::sampler::spike(t1 - std::time::Duration::from_nanos(ns), t1, format!("slow draw on {} ({:.2} ms)", crate::log::thread_name(), ns as f64 / 1e6));
                 }
             }
         }

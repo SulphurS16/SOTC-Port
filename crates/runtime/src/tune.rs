@@ -2477,8 +2477,16 @@ pub const HEADLESS_PRESENT: usize = 382;
 /// a chunk took 1-3 ms on the recording thread under the memory model's lock,
 /// ~100 a riding leg in bursts.
 pub const CHUNK_AHEAD: usize = 383;
+/// Frames (at up to `render::EVICT_AGE_FPS`, time above it) a texture may go
+/// unused at VRAM pressure 0 (below 70% of the budget) before it is evicted
+/// (`SOTC_EVICT_AGE0`, 5400 = ~11 minutes, as `render::EVICT_AGE[0]`; 0:
+/// none evicted for age at pressure 0). On the desktop's 24 GiB a warm riding
+/// pass made ~230 aged textures again (legs revisited 10-15 minutes apart,
+/// VRAM ~20% used): each a new image and an upload, some with the shared
+/// state held (LOG 2026-11-22 late morning).
+pub const EVICT_AGE0: usize = 384;
 
-const TABLE: [(&str, &str, i64); 384] = [
+const TABLE: [(&str, &str, i64); 385] = [
     ("inbatch", "SOTC_INBATCH_WAITS", 1),
     ("batch_max", "SOTC_BATCH_MAX", 128),
     ("batch_idle", "SOTC_BATCH_IDLE", 64),
@@ -2863,6 +2871,7 @@ const TABLE: [(&str, &str, i64); 384] = [
     ("meta_window", "SOTC_META_WINDOW", 1),
     ("headless_present", "SOTC_HEADLESS_PRESENT", 1),
     ("chunk_ahead", "SOTC_CHUNK_AHEAD", 8),
+    ("evict_age0", "SOTC_EVICT_AGE0", 5400),
 ];
 const UNSET: i64 = i64::MIN;
 static VALUES: [AtomicI64; TABLE.len()] = [const { AtomicI64::new(UNSET) }; TABLE.len()];
