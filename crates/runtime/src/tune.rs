@@ -2488,8 +2488,17 @@ pub const CHUNK_AHEAD: usize = 383;
 /// VRAM ~20% used): each a new image and an upload, some with the shared
 /// state held (LOG 2026-11-22 late morning).
 pub const EVICT_AGE0: usize = 384;
+/// The read guard's waits for the GPU (record-time reads of guest memory a
+/// pending GPU write covers: shader preparation's descriptors and scalar
+/// loads, the engine's copy parameters) let go of the shared state first
+/// while other renderers record (`SOTC_GUARD_UNLOCKED`; 0: held through the
+/// wait, as before): the caller prepares again after such a wait, taking it
+/// anew. In riding's slow draws the graphics CP held the memory model in 8.4
+/// of its 9.4% of samples waiting for the GPU there, the workers waiting for
+/// it (run 20261122-112737).
+pub const GUARD_UNLOCKED: usize = 385;
 
-const TABLE: [(&str, &str, i64); 385] = [
+const TABLE: [(&str, &str, i64); 386] = [
     ("inbatch", "SOTC_INBATCH_WAITS", 1),
     ("batch_max", "SOTC_BATCH_MAX", 128),
     ("batch_idle", "SOTC_BATCH_IDLE", 64),
@@ -2875,6 +2884,7 @@ const TABLE: [(&str, &str, i64); 385] = [
     ("headless_present", "SOTC_HEADLESS_PRESENT", 1),
     ("chunk_ahead", "SOTC_CHUNK_AHEAD", 8),
     ("evict_age0", "SOTC_EVICT_AGE0", 5400),
+    ("guard_unlocked", "SOTC_GUARD_UNLOCKED", 0),
 ];
 const UNSET: i64 = i64::MIN;
 static VALUES: [AtomicI64; TABLE.len()] = [const { AtomicI64::new(UNSET) }; TABLE.len()];

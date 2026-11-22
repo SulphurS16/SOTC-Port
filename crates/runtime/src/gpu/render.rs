@@ -2565,6 +2565,9 @@ pub static GUARD_REGION_PASSES: std::sync::atomic::AtomicU64 = std::sync::atomic
 /// page bitmap passing them without it made nothing faster: TRIED
 /// `guard_pages`.)
 pub static GUARD_OUTCOMES: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
+/// SOTC_PERF (`tune guard_unlocked`): read guards' GPU waits that let go of
+/// the shared state first.
+pub static GUARD_RELEASES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// Mirror write-backs not held lazily because their window was replaced in
 /// their batch (`close_ctx`; reported with the lazy write-back counts).
 pub static LAZY_DEAD_SKIPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -10432,7 +10435,7 @@ impl Renderer {
     /// overlapped a pending write reads its data-only scalar loads itself
     /// from then on (`shaders::note_gpu_loads`).
     fn guard_read_ranges(&mut self, parts: &[&[u64]], codes: &[u64]) -> bool {
-        self.guard_reads_impl(parts, crate::tune::get(crate::tune::GUARD_EXACT) != 0, codes)
+        self.guard_reads_impl(parts, crate::tune::get(crate::tune::GUARD_EXACT) != 0, codes, true)
     }
 
     /// `guard_read_ranges` for the CP's record-time reads of guest bytes
@@ -10445,10 +10448,10 @@ impl Renderer {
         // range's first and last byte.)
         if crate::tune::get(crate::tune::GUARD_EXACT) != 1 {
             let pages: smallvec::SmallVec<[u64; 4]> = reads.iter().flat_map(|&(lo, n)| [lo, lo + n.max(1) - 1]).collect();
-            return self.guard_reads_impl(&[&pages[..]], false, &[]);
+            return self.guard_reads_impl(&[&pages[..]], false, &[], false);
         }
         let pairs: smallvec::SmallVec<[u64; 4]> = reads.iter().flat_map(|&(lo, n)| [lo, lo + n.max(1)]).collect();
-        self.guard_reads_impl(&[&pairs[..]], true, &[])
+        self.guard_reads_impl(&[&pairs[..]], true, &[], false)
     }
 
     /// The newest batch with a pending GPU write overlapping guest [lo, hi):
@@ -10463,7 +10466,9 @@ impl Renderer {
         mem!(self).pending_exact.iter().rev().filter(|e| e.0 > done && (s == open || e.0 <= s)).find(|e| e.1.iter().any(ov)).map(|e| e.0)
     }
 
-    fn guard_reads_impl(&mut self, parts: &[&[u64]], exact: bool, codes: &[u64]) -> bool {
+    /// (`unlock`: the caller prepares again after a wait, so `tune
+    /// guard_unlocked` may let go of the shared state for it.)
+    fn guard_reads_impl(&mut self, parts: &[&[u64]], exact: bool, codes: &[u64], unlock: bool) -> bool {
         if parts.iter().all(|r| r.is_empty()) {
             return false;
         }
@@ -10575,10 +10580,13 @@ impl Renderer {
                 self.submit_gfx_first(3);
             }
             if own {
-                self.flush_for(1);
+                self.flush_guarded(1, unlock);
             } else {
                 let last = *SUBMIT_SEQ.lock();
                 let t0 = std::time::Instant::now();
+                if unlock {
+                    self.release_for_guard();
+                }
                 wait_done(last);
                 SYNC_WAIT_NS.fetch_add(t0.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
             }
@@ -10620,13 +10628,55 @@ impl Renderer {
         }
         if own {
             // (The open batch writes them.)
-            self.flush_for(1);
+            self.flush_guarded(1, unlock);
         } else {
             let t0 = std::time::Instant::now();
+            if unlock {
+                self.release_for_guard();
+            }
             wait_done(need);
             SYNC_WAIT_NS.fetch_add(t0.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
         }
         true
+    }
+
+    /// `tune guard_unlocked`: the shared state let go before a read guard's
+    /// wait for the GPU while other renderers record -- the guard's caller
+    /// prepares again after it, taking the state anew.
+    fn release_for_guard(&mut self) {
+        if crate::tune::get(crate::tune::GUARD_UNLOCKED) != 0 && shared_fine() {
+            if perf_on() && (self.mem_g.is_some() || self.img_g.is_some()) {
+                GUARD_RELEASES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            self.release_shared();
+        }
+    }
+
+    /// `flush_for` for the read guard: the open batch submitted, then (`tune
+    /// guard_unlocked`) the shared state let go for the wait.
+    #[track_caller]
+    fn flush_guarded(&mut self, why: usize, unlock: bool) {
+        if !unlock || crate::tune::get(crate::tune::GUARD_UNLOCKED) == 0 || !shared_fine() {
+            self.flush_for(why);
+            return;
+        }
+        if self.cx.recording {
+            self.flushes[why.min(5)] += 1;
+            let loc = std::panic::Location::caller().line();
+            *FLUSH_SITES.lock().get_or_insert_with(HashMap::new).entry(loc).or_default() += 1;
+        }
+        if !self.cx.recording && *DONE.lock() >= self.last_seq {
+            return;
+        }
+        if !self.cx.writebacks.is_empty() {
+            bump_mem_epoch(mem!(self));
+        }
+        super::set_phase(super::phase::SUBMIT_WAIT, self.cx.batch);
+        let seq = self.submit_batch(Vec::new());
+        self.release_for_guard();
+        let t0 = std::time::Instant::now();
+        wait_done(seq);
+        self.prof[0] += t0.elapsed();
     }
 
     /// Byte ranges of the destination dwords the scatter kernel's records
