@@ -263,6 +263,9 @@ fn scripted(st: &mut PadState, flip: u64) {
 }
 
 pub fn xinput_state() -> Option<XINPUT_STATE> {
+    if crate::testrun::no_devices() {
+        return None;
+    }
     for i in 0..4 {
         let mut s: XINPUT_STATE = unsafe { std::mem::zeroed() };
         if unsafe { XInputGetState(i, &mut s) } == 0 {

@@ -109,6 +109,9 @@ static STARTED: AtomicBool = AtomicBool::new(false);
 
 /// The connected controller's latest state (reported within the last 0.5 s).
 pub fn state() -> Option<HidState> {
+    if crate::testrun::no_devices() {
+        return None;
+    }
     if !STARTED.swap(true, Ordering::Relaxed) && std::env::var("SOTC_HID").map(|v| v != "0").unwrap_or(true) {
         std::thread::Builder::new().name("hid-pad".into()).spawn(reader).ok();
     }

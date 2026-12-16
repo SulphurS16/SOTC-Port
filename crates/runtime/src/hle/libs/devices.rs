@@ -203,7 +203,7 @@ sysv! {
         0
     }
     fn scePadSetVibration(h: i32, param: *const u8) -> i32 {
-        if !param.is_null() {
+        if !param.is_null() && !crate::testrun::no_devices() {
             let mut v = XINPUT_VIBRATION { wLeftMotorSpeed: (*param as u16) * 257, wRightMotorSpeed: (*param.add(1) as u16) * 257 };
             XInputSetState(0, &mut v);
         }

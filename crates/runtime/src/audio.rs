@@ -93,7 +93,7 @@ pub fn dumped_frames(idx: usize) -> u64 {
 
 fn enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("SOTC_AUDIO").map(|v| v != "0").unwrap_or(true))
+    *ON.get_or_init(|| std::env::var("SOTC_AUDIO").map(|v| v != "0").unwrap_or(!crate::testrun::no_devices()))
 }
 
 pub fn open_port(idx: usize) {

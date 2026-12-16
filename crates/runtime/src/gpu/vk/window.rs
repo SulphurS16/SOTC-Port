@@ -143,6 +143,9 @@ pub fn pointer_state() -> (Option<(f32, f32)>, bool, bool) {
     if let Some(p) = *TEST_POINTER.lock() {
         return (Some(p), left, right);
     }
+    if crate::testrun::behind() {
+        return (None, left, right);
+    }
     let Some(w) = WINDOW.get() else { return (None, left, right) };
     let mut p = POINT { x: 0, y: 0 };
     let ok = unsafe { GetCursorPos(&mut p) != 0 && ScreenToClient(w.hwnd as HWND, &mut p) != 0 };
@@ -598,6 +601,8 @@ pub fn restore_display() -> bool {
 /// Puts the window into `mode` (ui thread). (No lock is held across calls
 /// that send messages: the window procedure takes the same locks.)
 unsafe fn apply_mode(hwnd: HWND, mode: DisplayMode) {
+    // (A test run never covers the screen or changes its mode.)
+    let mode = if crate::testrun::behind() { DisplayMode::Windowed } else { mode };
     let (was, exclusive) = {
         let d = DISPLAY.lock();
         (d.mode, d.exclusive)
@@ -630,7 +635,7 @@ unsafe fn apply_mode(hwnd: HWND, mode: DisplayMode) {
                         RECT { left: x, top: y, right: x + fw, bottom: y + fh }
                     }
                 };
-                SetWindowPos(hwnd, HWND_NOTOPMOST, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_FRAMECHANGED | SWP_SHOWWINDOW);
+                SetWindowPos(hwnd, HWND_NOTOPMOST, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_FRAMECHANGED | SWP_SHOWWINDOW | if crate::testrun::behind() { SWP_NOACTIVATE } else { 0 });
             }
             DisplayMode::Borderless | DisplayMode::Fullscreen => {
                 let Some(mut m) = window_monitor(hwnd) else { return };
@@ -697,6 +702,19 @@ unsafe fn remember_size(hwnd: HWND) {
 }
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if crate::testrun::behind() {
+        match msg {
+            WM_MOUSEACTIVATE => return MA_NOACTIVATEANDEAT as LRESULT,
+            WM_KEYDOWN | WM_SYSKEYDOWN | WM_KEYUP | WM_SYSKEYUP | WM_CHAR | WM_SYSCHAR | WM_INPUT | WM_MOUSEFIRST..=WM_MOUSELAST | WM_ACTIVATE | WM_ACTIVATEAPP => return 0,
+            WM_WINDOWPOSCHANGING => {
+                // Whatever moves it in the stack puts it last again.
+                let p = unsafe { &mut *(lp as *mut WINDOWPOS) };
+                p.hwndInsertAfter = HWND_BOTTOM;
+                p.flags = (p.flags & !SWP_NOZORDER) | SWP_NOACTIVATE;
+            }
+            _ => {}
+        }
+    }
     match msg {
         WM_CLOSE => {
             CLOSED.store(true, Ordering::SeqCst);
@@ -927,8 +945,9 @@ pub fn create(title: &str) -> Result<&'static Window, String> {
             let (cw, ch) = windowed_client(&m);
             let t = wide(&title);
             // Created hidden at the monitor's work area, sized for its DPI below.
+            let behind = crate::testrun::behind();
             let hwnd = CreateWindowExW(
-                0,
+                if behind { WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW } else { 0 },
                 class.as_ptr(),
                 t.as_ptr(),
                 WINDOWED_STYLE,
@@ -947,7 +966,7 @@ pub fn create(title: &str) -> Result<&'static Window, String> {
             }
             // Raw mouse input (generic desktop page, mouse usage) for this window.
             let dev = RAWINPUTDEVICE { usUsagePage: 1, usUsage: 2, dwFlags: 0, hwndTarget: hwnd };
-            if RegisterRawInputDevices(&dev, 1, std::mem::size_of::<RAWINPUTDEVICE>() as u32) == 0 {
+            if !behind && RegisterRawInputDevices(&dev, 1, std::mem::size_of::<RAWINPUTDEVICE>() as u32) == 0 {
                 crate::warn!("raw mouse input unavailable: mouse look disabled");
             }
             let (fw, fh) = frame_for_client(hwnd, cw, ch);
@@ -967,8 +986,14 @@ pub fn create(title: &str) -> Result<&'static Window, String> {
             GetClientRect(hwnd, &mut r);
             CLIENT_W.store((r.right - r.left).max(1) as u32, Ordering::Relaxed);
             CLIENT_H.store((r.bottom - r.top).max(1) as u32, Ordering::Relaxed);
-            ShowWindow(hwnd, SW_SHOW);
-            SetForegroundWindow(hwnd);
+            if behind {
+                ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+                SetWindowPos(hwnd, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+                crate::info!("window: a test run, kept behind the others; no keyboard, mouse or controller is read");
+            } else {
+                ShowWindow(hwnd, SW_SHOW);
+                SetForegroundWindow(hwnd);
+            }
             let _ = tx.send(Ok((hwnd as isize, hinst as isize)));
             let mut msg: MSG = std::mem::zeroed();
             while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {

@@ -48,6 +48,7 @@ mod pcmenu;
 mod photo;
 mod prompts;
 mod sse4a;
+mod testrun;
 mod thread;
 mod title_patches;
 mod tls;
@@ -142,6 +143,7 @@ fn parse_args() -> Config {
     let mut lenient = false;
     let mut debug = false;
     let mut headless = false;
+    let mut behind = false;
     let mut control = None;
     let mut xpr = true;
     let mut title_args = Vec::new();
@@ -217,6 +219,7 @@ fn parse_args() -> Config {
             "--lenient" => lenient = true,
             "--debug" => debug = true,
             "--headless" => headless = true,
+            "--behind" => behind = true,
             // A development checkout's root (its `local\` holds everything).
             "--root" => {
                 let local = PathBuf::from(need(&mut args, "--root needs a path")).join("local");
@@ -242,7 +245,8 @@ fn parse_args() -> Config {
             other => early_failure(&format!("Unknown argument '{other}' (check the game's launch options).")),
         }
     }
-    let dialogs = !no_dialogs && !headless && control.is_none() && seconds.is_none() && paths.layout != config::Layout::Dev;
+    testrun::set(behind, headless);
+    let dialogs = !no_dialogs && !headless && !behind && control.is_none() && seconds.is_none() && paths.layout != config::Layout::Dev;
     // The title's static-world renderer (XPR: GPU fragment/triangle culling
     // and indirect draws) is on as on the PS4: since its culling kernels'
     // ballots were fixed it draws the static world whole, and some game
@@ -1318,7 +1322,7 @@ fn early_failure(text: &str) -> ! {
     let dir = config::Paths::current().logs();
     let file = dir.join("startup-error.txt");
     let saved = std::fs::create_dir_all(&dir).and_then(|_| std::fs::write(&file, format!("{} sotc {}: {}\r\n", utc_stamp(), env!("CARGO_PKG_VERSION"), text.replace('\n', "\r\n")))).is_ok();
-    let quiet = std::env::args().any(|a| matches!(a.as_str(), "--no-dialogs" | "--headless" | "--seconds" | "--control"));
+    let quiet = std::env::args().any(|a| matches!(a.as_str(), "--no-dialogs" | "--headless" | "--behind" | "--seconds" | "--control"));
     if !quiet {
         use windows_sys::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MB_SETFOREGROUND, MessageBoxW};
         let shown = if saved { format!("{text}\n\n(Saved in {})", file.display()) } else { text.to_string() };
