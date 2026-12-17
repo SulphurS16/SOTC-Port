@@ -106,7 +106,8 @@ extern "sysv64" fn create(buffer: u64, kind: u32, stride: u32, count: u32, flags
     let bytes = stride as u64 * count as u64;
     if moving() && !STILL_WRITTEN.iter().any(|r| (r.0..r.1).contains(&from)) && flags & (READ_BACK | PER_FRAME | BORROWED) == 0 && (data != 0 || flags & (WRITTEN | ARGUMENTS) != 0) && bytes != 0 {
         let c = super::core();
-        if let Some(a) = c.arena.take(&c.space, bytes) {
+        // (Types 24 and 25: indices.)
+        if let Some(a) = if matches!(kind, 24 | 25) { c.arena.take_indices(&c.space, bytes) } else { c.arena.take(&c.space, bytes) } {
             if data != 0 {
                 // SAFETY: the caller's data, as many bytes as it says.
                 if let Err(e) = c.arena.put(a, unsafe { std::slice::from_raw_parts(data as *const u8, bytes as usize) }) {

@@ -1,0 +1,512 @@
+//! The static world: the sections the engine builds out of models that never move (docs/native/BACKEND.md; its "XPR"), drawn
+//! in whole passes.
+//!
+//! The engine has the card cull every fragment (a mesh's part in one place, with one material) for every view, waits in the
+//! middle of the frame until it has the answer, a bit for each, and then records a draw for each bit. Here the card's answer
+//! stays with the card: a program of ours (`programs/gather.comp`) puts each visible fragment's draw into the list of its
+//! bucket, all that share programs and state; the processor only records one call for each bucket ("as many as there are").
+//! What tells the draws of a bucket apart, the table of their resources, their programs fetch by the draw's number
+//! (`shaders::Variant::record`).
+
+use super::calls::{self, of};
+use super::own::{GATHER, address};
+use super::patch::{base, own, rd, wr};
+use super::core;
+use gnm::context::{Counted, Prepared};
+use parking_lot::Mutex;
+use std::collections::{BTreeMap, HashMap};
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering::*};
+
+own! {
+    section_made(also): 0x19aad0, fn(u64, u64, u64, u64), section_made;
+    section_gone(also): 0x19a950, fn(u64), section_gone;
+    cull_main(also): 0x19b760, fn(u64, u64, u64, u64), cull_main;
+    cull_shadow(also): 0x19c1a0, fn(f32, u64, u64, u32, u64, u64, u32), cull_shadow;
+    main_views(also): 0xc6f70, fn(u64), main_views;
+    shadow_views(also): 0xc6bd0, fn(u64), shadow_views;
+    draw_pass(also): 0x11d7a0, fn(u64, u64, u64, u64), draw_pass;
+}
+
+/// Whether the card makes the static world's draws (`SOTC_NATIVE_STATICS=0`: the engine, as on the console).
+pub fn by_card() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("SOTC_NATIVE_STATICS").is_ok_and(|v| v == "0"))
+}
+
+// Of a section: its data, its number among those there can be.
+const DATA: u64 = 0x18;
+const NUMBER: u64 = 0x148;
+// Of its data: each fragment's arguments and tables of resources, the processor's lists, how many of what.
+const TABLES: u64 = 0x38;
+const ARGUMENTS: u64 = 0x40;
+const LISTS: u64 = 0x50;
+const GROUPS: u64 = 0x60;
+const FRAGMENTS: u64 = 0x64;
+// Of the job's parameters: what the frame made visible, the render settings' globals, the frame's labels, the technique.
+const VISIBLE: u64 = 0x38;
+const LABELS: u64 = 0xE8;
+const TECHNIQUE: u64 = 0xF4;
+
+/// The kinds of passes a fragment says by bits whether it takes part in, and which of a material's programs each draws with.
+/// 0 shadows, 1 depth, 2 and 3 colours (light baked into vertices, or by probes), 4, 5 and 7 the same for what fades in or out
+/// (depth, depth inverted, shadows).
+const KINDS: usize = 8;
+const TECHNIQUES: [Option<u32>; KINDS] = [Some(0), Some(1), Some(2), Some(4), Some(10), Some(12), None, Some(13)];
+/// Passes: 0 to 3 shadows of the sun, 4 to 7 of what fades, 8 to 15 the same for other lights, then the main view's.
+const PASSES: usize = 0x16;
+
+/// What a bucket's draws share.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct State {
+    programs: [usize; 2],
+    stages: u32,
+    blend: [u32; 2],
+    /// How the material chooses its states: raster, the two special cases of blending.
+    choice: [u32; 3],
+    /// Colour passes: the mark in the stencil.
+    stencil: u8,
+    /// Which buffer the indices lie in (the upper half of its address), and how wide they are.
+    indices: u32,
+    wide: bool,
+}
+
+/// (Never freed: there are some hundred kinds of state in the whole game.)
+struct Bucket {
+    state: State,
+    /// The materials drawn in it, by the section they belong to: any of them sets its state; and a table of resources each.
+    materials: Mutex<Vec<(u64, u64, u64)>>,
+    /// For each pass what its draws need, and under which circumstances that holds.
+    prepared: [Mutex<Option<(u64, Prepared)>>; PASSES],
+}
+
+#[derive(Default)]
+struct Kind {
+    numbers: HashMap<State, u32>,
+    buckets: Vec<&'static Bucket>,
+}
+
+struct Section {
+    fragments: u32,
+    /// For the card: the fragments, and for each kind the bucket of each group of fragments of one mesh.
+    records: u64,
+    buckets: [u64; KINDS],
+    /// For each kind: buckets and how many fragments they have.
+    shares: [Vec<(u32, u32)>; KINDS],
+}
+
+#[derive(Default)]
+struct World {
+    sections: BTreeMap<u64, Section>,
+    kinds: [Kind; KINDS],
+}
+static WORLD: Mutex<Option<World>> = Mutex::new(None);
+
+/// What one pass draws this frame.
+#[derive(Default)]
+struct Pass {
+    epoch: u64,
+    /// Bucket, place of its first draw, how many it may be, its counter.
+    buckets: Vec<(&'static Bucket, u32, u32, u64)>,
+    draws: u64,
+    records: u64,
+}
+static PLAN: [Mutex<Pass>; PASSES] = [const { Mutex::new(Pass { epoch: 0, buckets: Vec::new(), draws: 0, records: 0 }) }; PASSES];
+
+/// Culling recorded by the job under way: the section, where the answer lies, for which pass and of which kind.
+static ANSWERS: Mutex<Vec<(u64, u64, usize, usize)>> = Mutex::new(Vec::new());
+
+/// The card's memory for all passes' draws: where, for how many. The two jobs of a frame share it.
+static ROOM: Mutex<(u64, u32)> = Mutex::new((0, 0));
+/// How many places this frame's passes have taken so far, and which frame that is.
+static TAKEN: Mutex<(u64, u32)> = Mutex::new((0, 0));
+static EPOCH: AtomicU64 = AtomicU64::new(1);
+
+/// A frame has been recorded.
+pub fn next_frame() {
+    EPOCH.fetch_add(1, Relaxed);
+}
+
+// --- Sections come and go -----------------------------------------------------------------------------------------------------
+
+extern "sysv64" fn section_made(section: u64, models: u64, c: u64, d: u64) {
+    if let Some(f) = own::section_made() {
+        f(section, models, c, d);
+    }
+    // SAFETY: as below.
+    super::decals::forget(unsafe { rd(section + 0x20) });
+    if by_card() {
+        // SAFETY: the engine's section, just built.
+        match unsafe { take(section) } {
+            Ok(()) => {}
+            Err(e) => crate::error!("native: a section of the static world can't be drawn: {e}"),
+        }
+    }
+}
+extern "sysv64" fn section_gone(section: u64) {
+    // SAFETY: the engine's section, about to go: its list of decals.
+    super::decals::forget(unsafe { rd(section + 0x20) });
+    if let Some(w) = WORLD.lock().as_mut() {
+        if let Some(s) = w.sections.remove(&section) {
+            let a = &core().arena;
+            for p in s.buckets.into_iter().chain([s.records]).filter(|p| *p != 0) {
+                a.give(p);
+            }
+            for b in w.kinds.iter_mut().flat_map(|k| &mut k.buckets) {
+                b.materials.lock().retain(|m| m.0 != section);
+            }
+        }
+    }
+    if let Some(f) = own::section_gone() {
+        f(section);
+    }
+}
+
+/// Reads a section: its fragments for the card, the buckets they belong to.
+///
+/// # Safety
+/// `section` is one of the engine's, whole.
+unsafe fn take(section: u64) -> Result<(), String> {
+    unsafe {
+        let d: u64 = rd(section + DATA);
+        if d == 0 {
+            return Ok(());
+        }
+        let n = rd::<u16>(d + FRAGMENTS) as usize;
+        let groups: u32 = rd(d + GROUPS);
+        let (materials, meshes) = ((groups & 0xFFFF) as usize, (groups >> 16) as usize);
+        let [material_begins, mesh_begins, material_list, mesh_list, kinds]: [u64; 5] = rd(rd::<u64>(d + LISTS));
+        let (tables, arguments): (u64, u64) = (rd(d + TABLES), rd(d + ARGUMENTS));
+        let begin = |p: u64, i: usize, count: usize| if i < count { rd::<u16>(p + i as u64 * 2) as usize } else { n };
+        let c = core();
+        let mut fragments: Vec<[u32; 8]> = Vec::with_capacity(n);
+        let mut s = Section { fragments: n as u32, records: 0, buckets: [0; KINDS], shares: Default::default() };
+        let mut numbers = vec![[0u32; KINDS]; meshes];
+        let mut shares: [HashMap<u32, u32>; KINDS] = Default::default();
+        let mut w = WORLD.lock();
+        let w = w.get_or_insert_with(World::default);
+        let mut m = 0;
+        for k in 0..meshes {
+            let (from, to) = (begin(mesh_begins, k, meshes), begin(mesh_begins, k + 1, meshes));
+            while m + 1 < materials && begin(material_begins, m + 1, materials) <= from {
+                m += 1;
+            }
+            let material: u64 = rd(material_list + m as u64 * 8);
+            // The mesh: where its indices lie, its table of resources, its mark in the stencil.
+            let mesh = mesh_list + k as u64 * 0x20;
+            let v: [u32; 2] = rd(mesh + 8);
+            let indices = v[0] as u64 | ((v[1] & 0xFFF) as u64) << 32;
+            let wide = v[1] & 0x3FFF_0000 == 0x4_0000;
+            let table = tables + rd::<u16>(mesh + 0x18) as u64 * 4;
+            let Some((_, at)) = c.space.find(indices) else { return Err(format!("indices at {indices:#x}, where the card has nothing")) };
+            let first = (at / if wide { 4 } else { 2 }) as u32;
+            let mut has = 0u32;
+            for i in from..to {
+                let a: [u32; 5] = rd(arguments + i as u64 * 20);
+                let bits: u32 = rd(kinds + i as u64 * 4);
+                has |= bits;
+                fragments.push([a[0], a[2] + first, a[4], bits, table as u32, (table >> 32) as u32, k as u32, 0]);
+                for q in 0..KINDS {
+                    if bits >> q & 1 != 0 && TECHNIQUES[q].is_some() {
+                        numbers[k][q] += 1;
+                    }
+                }
+            }
+            for q in 0..KINDS {
+                let Some(t) = TECHNIQUES[q].filter(|_| has >> q & 1 != 0) else { continue };
+                let of = material + t as u64 * 0x48;
+                let program = |p: u64| if p == 0 { 0 } else { calls::program(rd(p + 8)).map_or(0, |p| p as *const _ as usize) };
+                let state = State {
+                    programs: [program(rd(of + 0x70)), program(rd(of + 0x90))],
+                    stages: rd(of + 0x98),
+                    blend: rd(material + 0x560),
+                    choice: [rd::<u32>(material + 0x45c), (rd::<u32>(material + 0x458) == 7) as u32, (rd::<u32>(material + 0x460).wrapping_sub(7) < 2) as u32],
+                    stencil: if matches!(t, 2 | 4) { rd(mesh + 0x1a) } else { 0 },
+                    indices: (indices >> 32) as u32,
+                    wide,
+                };
+                let kind = &mut w.kinds[q];
+                let next = kind.buckets.len() as u32;
+                let b = *kind.numbers.entry(state).or_insert(next);
+                if b == next {
+                    kind.buckets.push(Box::leak(Box::new(Bucket { state, materials: Default::default(), prepared: [const { Mutex::new(None) }; PASSES] })));
+                }
+                let mut l = kind.buckets[b as usize].materials.lock();
+                if !l.iter().any(|x| x.0 == section) {
+                    l.push((section, material, table));
+                }
+                *shares[q].entry(b).or_default() += std::mem::replace(&mut numbers[k][q], b);
+            }
+        }
+        for q in 0..KINDS {
+            s.shares[q] = shares[q].drain().collect();
+            s.shares[q].sort_unstable();
+        }
+        let put = |bytes: &[u8]| -> Result<u64, String> {
+            let a = c.arena.take(&c.space, bytes.len() as u64).ok_or("no video memory")?;
+            c.arena.put(a, bytes)?;
+            Ok(a)
+        };
+        let bytes = |w: &[u32]| std::slice::from_raw_parts(w.as_ptr() as *const u8, w.len() * 4);
+        if n > 0 {
+            s.records = put(bytes(fragments.as_flattened()))?;
+            for q in 0..KINDS {
+                if !s.shares[q].is_empty() {
+                    s.buckets[q] = put(bytes(&numbers.iter().map(|x| x[q]).collect::<Vec<_>>()))?;
+                }
+            }
+        }
+        w.sections.insert(section, s);
+    }
+    Ok(())
+}
+
+// --- Culling --------------------------------------------------------------------------------------------------------------------
+
+/// Where a frame keeps the answers for a section.
+unsafe fn answers(params: u64, section: u64) -> u64 {
+    // SAFETY: the caller's.
+    unsafe { rd::<u64>(params + VISIBLE) + rd::<u32>(section + NUMBER) as u64 * 0xA8 }
+}
+
+extern "sysv64" fn cull_main(section: u64, params: u64, view: u64, planes: u64) {
+    if let Some(f) = own::cull_main() {
+        f(section, params, view, planes);
+    }
+    // SAFETY: the engine's section and job parameters; its function has just put the answers' addresses there.
+    unsafe {
+        if by_card() && rd::<u64>(section + DATA) != 0 {
+            let a = answers(params, section);
+            let mut l = ANSWERS.lock();
+            for (at, pass, kind) in [(8u64, 0x10, 1), (0x10, 0x11, 4), (0x18, 0x12, 5), (0, 0x13, 2), (0, 0x14, 3)] {
+                l.push((section, rd(a + at), pass, kind));
+            }
+        }
+    }
+}
+extern "sysv64" fn cull_shadow(scale: f32, section: u64, params: u64, view: u32, a: u64, b: u64, c: u32) {
+    if let Some(f) = own::cull_shadow() {
+        f(scale, section, params, view, a, b, c);
+    }
+    // SAFETY: as above.
+    unsafe {
+        if by_card() && rd::<u64>(section + DATA) != 0 && view < 8 {
+            let at = answers(params, section) + view as u64 * 8;
+            let pass = if view < 4 { view as usize } else { 4 + view as usize };
+            let mut l = ANSWERS.lock();
+            l.push((section, rd(at + 0x20), pass, 0));
+            l.push((section, rd(at + 0x60), pass + 4, 7));
+        }
+    }
+}
+
+extern "sysv64" fn main_views(params: u64) {
+    if let Some(f) = own::main_views() {
+        f(params);
+    }
+    gather(params, 0x68, 0x10..0x15);
+}
+extern "sysv64" fn shadow_views(params: u64) {
+    if let Some(f) = own::shadow_views() {
+        f(params);
+    }
+    gather(params, 0x40, 0..0x10);
+}
+
+/// Has the card turn the answers of the culling just recorded into draws; then lets the jobs go on that wait for it.
+fn gather(params: u64, label: u64, passes: std::ops::Range<usize>) {
+    if !by_card() {
+        return;
+    }
+    let l = std::mem::take(&mut *ANSWERS.lock());
+    let epoch = EPOCH.load(Relaxed);
+    if let Err(e) = plan(params, epoch, &l, passes) {
+        crate::error!("native: the static world isn't drawn: {e}");
+    }
+    // SAFETY: the frame's labels.
+    unsafe { wr(rd::<u64>(params + LABELS) + label, 1u64) };
+}
+
+fn plan(params: u64, epoch: u64, l: &[(u64, u64, usize, usize)], passes: std::ops::Range<usize>) -> Result<(), String> {
+    let c = core();
+    let mut plans: Vec<_> = passes.clone().map(|p| PLAN[p].lock()).collect();
+    let w = WORLD.lock();
+    for p in &mut plans {
+        p.epoch = epoch;
+        p.buckets.clear();
+    }
+    let Some(w) = w.as_ref() else { return Ok(()) };
+    if l.is_empty() {
+        return Ok(());
+    }
+    // How many draws each bucket may get in each pass: all of its fragments in the sections that were culled for it.
+    let mut most: Vec<Vec<u32>> = plans.iter().map(|_| vec![]).collect();
+    for &(section, _, pass, kind) in l {
+        let Some(s) = w.sections.get(&section) else { continue };
+        let m = &mut most[pass - passes.start];
+        m.resize(w.kinds[kind].buckets.len(), 0);
+        for &(b, n) in &s.shares[kind] {
+            m[b as usize] += n;
+        }
+    }
+    let all: u32 = most.iter().flatten().sum();
+    let counters = most.iter().flatten().filter(|n| **n > 0).count() as u64;
+    if all == 0 {
+        return Ok(());
+    }
+    let frames = c.frames().ok_or("no memory for a frame's tables")?;
+    // The place for them in the card's memory, behind what the frame's other job took.
+    let (room, mut next) = {
+        let mut t = TAKEN.lock();
+        if t.0 != epoch {
+            *t = (epoch, 0);
+        }
+        let first = t.1;
+        t.1 += all;
+        let mut r = ROOM.lock();
+        if r.1 < t.1 {
+            // (Twice what is needed: more sections come while one rides. What was planned in the old place is drawn from there.)
+            let n = (t.1 * 2).max(1 << 18);
+            let a = c.arena.take(&c.space, n as u64 * 28).ok_or("no video memory for its draws")?;
+            if r.0 != 0 {
+                c.arena.give(r.0);
+            }
+            crate::info!("native: room for {n} draws of the static world");
+            *r = (a, n);
+        }
+        (*r, first)
+    };
+    let (draws, records) = (room.0, room.0 + room.1 as u64 * 20);
+    let counts = frames.take(counters * 4, 16).ok_or("no memory for a frame's counters")?;
+    // SAFETY: memory of this frame, ours alone.
+    unsafe { std::ptr::write_bytes(counts as *mut u8, 0, counters as usize * 4) };
+    let mut counter = 0u32;
+    let mut places = vec![0u64; plans.len()];
+    let mut kinds = vec![0; plans.len()];
+    l.iter().for_each(|x| kinds[x.2 - passes.start] = x.3);
+    for (k, m) in most.iter().enumerate() {
+        if m.is_empty() {
+            continue;
+        }
+        let t = frames.take(m.len() as u64 * 8, 16).ok_or("no memory for a frame's places")?;
+        places[k] = t;
+        for (b, &n) in m.iter().enumerate().filter(|x| *x.1 > 0) {
+            // SAFETY: as above.
+            unsafe { wr(t + b as u64 * 8, [next, counter]) };
+            plans[k].buckets.push((w.kinds[kinds[k]].buckets[b], next, n, counts + counter as u64 * 4));
+            next += n;
+            counter += 1;
+        }
+        (plans[k].draws, plans[k].records) = (draws, records);
+    }
+    // SAFETY: the engine's job parameters begin with its render context.
+    let x = of(unsafe { rd(params) }).ok_or("no list to record into")?;
+    let p = GATHER.pipeline().ok_or("no program for it")?;
+    let (Some(counts), Some(draws), Some(records)) = (address(counts), address(draws), address(records)) else { return Err("no address for its draws".into()) };
+    x.barrier();
+    for &(section, bits, pass, kind) in l {
+        let Some(s) = w.sections.get(&section).filter(|s| !s.shares[kind].is_empty()) else { continue };
+        let (Some(bits), Some(f), Some(b), Some(t)) = (address(bits), address(s.records), address(s.buckets[kind]), address(places[pass - passes.start])) else { continue };
+        let words = [bits[0], bits[1], f[0], f[1], b[0], b[1], t[0], t[1], counts[0], counts[1], draws[0], draws[1], records[0], records[1], s.fragments, kind as u32];
+        x.run("static draws", p, &words, [s.fragments.div_ceil(32 * 64), 1, 1]);
+    }
+    x.barrier();
+    Ok(())
+}
+
+// --- Drawing --------------------------------------------------------------------------------------------------------------------
+
+/// Whether the next passes tell what they draw.
+static TELL: AtomicU64 = AtomicU64::new(0);
+
+/// Draws the sections of a list in one pass.
+extern "sysv64" fn draw_pass(world: u64, list: u64, params: u64, pass: u64) {
+    let pass = pass & 0xFFFF_FFFF;
+    // SAFETY: the engine's list, job parameters and frame, as its own function reads them.
+    unsafe {
+        if rd::<u64>(list + 0x10) == rd::<u64>(list + 8) {
+            return;
+        }
+        let entry = rd::<u64>(params + VISIBLE) + 0xA800 + pass * 0x28;
+        let kind = rd::<u32>(entry + 0x20) as usize;
+        let technique: u32 = rd(params + TECHNIQUE);
+        if !by_card() || pass as usize >= PASSES || kind >= KINDS || TECHNIQUES[kind] != Some(technique) {
+            if let Some(f) = own::draw_pass() {
+                f(world, list, params, pass);
+            }
+            return;
+        }
+        // (The job that records the culling comes first: on the console this waits for the card as well.)
+        let wait: extern "sysv64" fn(u64, u64, u64, u32, u8) = std::mem::transmute(base() + 0x35590);
+        wait(rd(base() + 0x2ea4718), rd(entry), 1, 0, 1);
+        let plan = PLAN[pass as usize].lock();
+        if plan.epoch != EPOCH.load(Relaxed) {
+            return;
+        }
+        let rc: u64 = rd(params);
+        let triangles: extern "sysv64" fn(u64, u32) = std::mem::transmute(base() + 0x94bf0);
+        let state: extern "sysv64" fn(u64, u64) = std::mem::transmute(base() + 0xf8990);
+        let tables: extern "sysv64" fn(u64, u64) = std::mem::transmute(base() + 0xae150);
+        triangles(rc, 0);
+        // (Ours is borrowed anew after each of the game's functions: they reach it as well.)
+        // What the pass has set: its three choices of raster state, the masks beside the stencil's mark.
+        let masks = [rd::<u32>(rc + 0x124) & 0xFFFF00, rd::<u32>(rc + 0x128) & 0xFFFF00];
+        let set: [u32; 9] = rd(rc + 0x210);
+        let Some(now) = of(rc).map(|c| c.circumstances(&[technique, masks[0], masks[1], set[0], set[1], set[2], set[3], set[4], set[5], set[6], set[7], set[8]])) else { return };
+        let mut made = 0;
+        for &(b, first, most, count) in &plan.buckets {
+            let mut p = b.prepared[pass as usize].lock();
+            let holds = p.as_ref().is_some_and(|p| p.0 == now);
+            if !holds {
+                // Through the engine's own functions, once.
+                let Some(&(_, material, table)) = b.materials.lock().first() else { continue };
+                state(material, params);
+                tables(rc, table);
+                let Some(c) = of(rc) else { return };
+                if matches!(technique, 2 | 4) {
+                    // (The engine keeps what it has set last.)
+                    let v = masks.map(|m| m | b.state.stencil as u32 | 0x100_0000);
+                    wr(rc + 0x124, v[0]);
+                    wr(rc + 0x128, v[1]);
+                    c.stencil_ref(v[0], v[1]);
+                }
+                made += 1;
+                let Some((x, settled)) = c.prepare() else { continue };
+                // (A program whose images may still turn out to be others is asked again.)
+                *p = Some((if settled { now } else { !now }, x));
+            }
+            let (Some((_, x)), Some(c)) = (p.as_ref(), of(rc)) else { continue };
+            c.draw_counted(
+                x,
+                &Counted {
+                    draws: plan.draws + first as u64 * 20,
+                    count,
+                    records: plan.records + first as u64 * 8,
+                    most,
+                    indices: (b.state.indices as u64) << 32,
+                    wide: b.state.wide,
+                },
+            );
+        }
+        // (The engine's own memory of the index buffer holds no longer.)
+        wr(rc + 0x1C0, 0u64);
+        wr(rc + 0x1C8, u32::MAX);
+        if TELL.load(Relaxed) > 0 && TELL.fetch_sub(1, Relaxed) > 0 {
+            crate::info!("native: static pass {pass:#x} kind {kind} view {}: {} buckets of up to {} draws, {made} worked out anew", rd::<u32>(entry + 0x24), plan.buckets.len(), plan.buckets.iter().map(|x| x.2 as u64).sum::<u64>());
+        }
+    }
+}
+
+/// Where the passes stand, for the report of a run that stands still.
+pub fn report() {
+    crate::info!("native: static world: frame {}, its passes planned for {:?}", EPOCH.load(Relaxed), PLAN.iter().map(|p| p.try_lock().map_or(0, |p| p.epoch)).collect::<Vec<_>>());
+    crate::info!("native: locks free: world {}, answers {}, room {}, taken {}", WORLD.try_lock().is_some(), ANSWERS.try_lock().is_some(), ROOM.try_lock().is_some(), TAKEN.try_lock().is_some());
+}
+
+/// What the sections hold, in numbers (`native statics`).
+pub fn survey() {
+    TELL.store(28, Relaxed);
+    if let Some(w) = WORLD.lock().as_ref() {
+        crate::info!("native: {} sections of {} fragments; buckets by kind: {:?}", w.sections.len(), w.sections.values().map(|s| s.fragments as u64).sum::<u64>(), w.kinds.iter().map(|k| k.buckets.len()).collect::<Vec<_>>());
+    }
+}

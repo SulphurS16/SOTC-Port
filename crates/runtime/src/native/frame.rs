@@ -23,7 +23,7 @@ pub fn show_in(surface: Surface, size: (u32, u32), sync: Present) -> Result<(), 
 }
 
 /// What the lists of the frame under way did.
-static COUNTS: Mutex<gnm::Counts> = Mutex::new(gnm::Counts { draws: 0, dispatches: 0, passes: 0, barriers: 0, lost: 0 });
+static COUNTS: Mutex<gnm::Counts> = Mutex::new(gnm::Counts { draws: 0, dispatches: 0, passes: 0, barriers: 0, pipelines: 0, lost: 0 });
 /// The last submission of each of the latest frames, by the frame's number, and who waits for one.
 static DONE: Mutex<[(u64, u64); 8]> = Mutex::new([(0, 0); 8]);
 static MORE: Condvar = Condvar::new();
@@ -237,7 +237,7 @@ fn count(shown: Duration) {
     let (used, held) = core().g.memory_used();
     let told = core().frames().map_or((0, 0), |f| f.used());
     crate::info!(
-        "native: {} frames in {:.1} s, ms median {:.2}, 95 % {:.2}, worst {:.2}; presenting {:.2}; last frame {} draws, {} dispatches, {} passes, {} waits, {} lost; pipelines {} made ({} waited for, {} ms), {} to translate; {} textures, {} of {} MiB of the card's, {} of {} in the game's buffers; told {} KiB a frame at most ({} KiB over), {} KiB copied; the game holds {:?} MiB",
+        "native: {} frames in {:.1} s, ms median {:.2}, 95 % {:.2}, worst {:.2}; presenting {:.2}; last frame {} draws, {} dispatches, {} passes, {} waits, {} lost; pipelines {} made ({} waited for, {} ms), {} to translate; {} textures, {} of {} MiB of the card's, {} of {} in the game's buffers; told {} KiB a frame at most ({} KiB over), {} KiB copied; the game holds {:?} MiB; decals recorded of all {:?}",
         f.len(),
         (now - s.began).as_secs_f32(),
         at(0.5),
@@ -261,7 +261,8 @@ fn count(shown: Duration) {
         told.0 >> 10,
         told.1 >> 10,
         super::memory::copied() >> 10,
-        super::memory::held()
+        super::memory::held(),
+        super::decals::counts()
     );
     *s = Second { began: now, last: now, frames: vec![], shown: Duration::ZERO, counts: k, waited };
 }

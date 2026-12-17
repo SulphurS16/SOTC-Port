@@ -59,15 +59,20 @@ pub struct Key {
     pub lines: bool,
     /// The programs were made again for their images: bit 0 the vertex program, bit 1 the pixel program.
     pub again: u8,
+    /// Draws whose arguments and own pointers the card wrote: the register each program has that pointer in (`NO_RECORD`: it
+    /// takes none).
+    pub record: [u8; 2],
 }
+pub const NO_RECORD: u8 = 0xFF;
 
 pub struct Programs {
     g: &'static Gpu,
     options: Options,
     by_hash: Mutex<HashMap<u64, &'static Program>>,
     pipelines: RwLock<HashMap<Key, Option<&'static Pipeline>>>,
-    /// Pixel programs joined with a vertex program that lacks some of their inputs, or with targets of another kind.
-    variants: Mutex<HashMap<(usize, u32, u8, u8), &'static Option<Module>>>,
+    /// Programs for a special use: pixel programs joined with a vertex program that lacks some of their inputs, or with targets
+    /// of another kind, and those for draws of the card's own making (program, inputs, targets, images, register).
+    variants: Mutex<HashMap<(usize, u32, u8, bool, u8), &'static Option<Module>>>,
     queue: Mutex<VecDeque<&'static Program>>,
     more: Condvar,
     /// Programs whose images had to be put right in earlier runs, by their hash; and the file that remembers.
@@ -291,6 +296,18 @@ impl Programs {
         self.waited.1.fetch_add(t.elapsed().as_micros() as u64, Relaxed);
     }
 
+    /// A program for a special use.
+    fn variant(&self, p: &'static Program, missing: u32, flip: u8, record: u8) -> Option<&'static Module> {
+        let k = (p as *const Program as usize, missing, flip, p.again(), record);
+        if let Some(m) = self.variants.lock().get(&k) {
+            return m.as_ref();
+        }
+        let images = p.images.get().cloned().unwrap_or_default();
+        let v = Variant { missing_inputs: missing, flip_targets: flip, images, record: (record != NO_RECORD).then_some(record), ..Default::default() };
+        let m = p.source.translate(&self.options, &v).and_then(|s| self.g.module(&s.spirv)).map_err(|e| gpu::say(2, &format!("{}: {e}", p.name))).ok();
+        self.variants.lock().entry(k).or_insert_with(|| Box::leak(Box::new(m))).as_ref()
+    }
+
     /// The pipeline of a draw; made now if it is new.
     pub fn graphics(&self, k: &Key) -> Option<&'static Pipeline> {
         if let Some(p) = self.pipelines.read().get(k) {
@@ -304,9 +321,10 @@ impl Programs {
 
     fn make(&self, k: &Key) -> Result<Pipeline, String> {
         // SAFETY: programs are never freed; the key was made from references to them.
-        let (v, p) = unsafe { (&*(k.vertex as *const Program), (k.pixel as *const Program).as_ref()) };
+        let (v, p): (&'static Program, Option<&'static Program>) = unsafe { (&*(k.vertex as *const Program), (k.pixel as *const Program).as_ref()) };
         let vs = self.shader(v).ok_or_else(|| format!("{}: no vertex program", v.name))?;
-        let vm = self.module(v).ok_or_else(|| format!("{}: no vertex program", v.name))?;
+        let vm = if k.record[0] == NO_RECORD { self.module(v) } else { self.variant(v, 0, 0, k.record[0]) };
+        let vm = vm.ok_or_else(|| format!("{}: no vertex program", v.name))?;
         // (What lies beyond the near or far plane is drawn with the depth held there.)
         let mut d = PipelineDesc { vertex: Some(vm), depth: k.depth, colors: k.colors, topology: k.topology, samples: 1, wireframe: k.lines, clamp_depth: true, ..Default::default() };
         let mut written = 0;
@@ -320,17 +338,7 @@ impl Programs {
                     flip |= 1 << i;
                 }
             }
-            d.pixel = if missing == 0 && flip == 0 {
-                self.module(p)
-            } else {
-                let mut l = self.variants.lock();
-                let m: &'static Option<Module> = l.entry((k.pixel, missing, flip, k.again)).or_insert_with(|| {
-                    let images = p.images.get().cloned().unwrap_or_default();
-                    let s = p.source.translate(&self.options, &Variant { missing_inputs: missing, flip_targets: flip, images, ..Default::default() });
-                    Box::leak(Box::new(s.and_then(|s| self.g.module(&s.spirv)).map_err(|e| gpu::say(2, &format!("{}: {e}", p.name))).ok()))
-                });
-                m.as_ref()
-            };
+            d.pixel = if missing == 0 && flip == 0 && k.record[1] == NO_RECORD { self.module(p) } else { self.variant(p, missing, flip, k.record[1]) };
             if d.pixel.is_none() {
                 return Err(format!("{}: no pixel program", p.name));
             }

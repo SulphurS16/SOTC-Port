@@ -75,6 +75,8 @@ pub fn control(line: &str) {
         Some("times") => TIMES.store(1, Relaxed),
         // What every thread does over a few frames, into timeline.txt.
         Some("timeline") => super::timeline::take(w.next().and_then(|v| v.parse().ok()).unwrap_or(80)),
+        // What the static world is made of.
+        Some("statics") => super::statics::survey(),
         // Who makes the buffers that stay in the processor's memory.
         Some("makers") => super::buffers::makers(),
         _ => crate::warn!("native: look NAME [level] [layer] | list [NAME] | watch HASH [runs] [words] | trace | times"),

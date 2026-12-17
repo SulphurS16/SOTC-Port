@@ -12,6 +12,8 @@ const FIRST: u64 = 0x30;
 const WINDOWS: u64 = 16;
 pub const START: u64 = FIRST << 32;
 pub const END: u64 = (FIRST + WINDOWS) << 32;
+/// The last of them hold indices alone, so that draws of many meshes can share one index buffer.
+const INDICES: u64 = 4;
 const STRETCH: u64 = 256 << 20;
 /// Blocks begin at multiples of this: what programs want of constants, textures' descriptions and whole cache lines.
 const ALIGN: u64 = 64;
@@ -22,7 +24,9 @@ const PIECE: u64 = 16 << 20;
 
 #[derive(Default)]
 struct Blocks {
-    /// How many stretches there are.
+    /// The first window, how many there may be, how many stretches there are.
+    first: u64,
+    windows: u64,
     stretches: u64,
     /// Free room by address, and by size and address.
     holes: BTreeMap<u64, u64>,
@@ -67,7 +71,8 @@ enum Work {
 
 pub struct Arena {
     g: &'static Gpu,
-    blocks: Mutex<Blocks>,
+    /// For everything, for indices.
+    blocks: [Mutex<Blocks>; 2],
     /// The piece of staging memory in use and how far it is.
     staging: Mutex<Option<(Arc<Buffer>, u64)>>,
     waiting: Mutex<Vec<Work>>,
@@ -75,7 +80,12 @@ pub struct Arena {
 
 impl Arena {
     pub fn new(g: &'static Gpu) -> Arena {
-        Arena { g, blocks: Mutex::default(), staging: Mutex::new(None), waiting: Mutex::default() }
+        Arena {
+            g,
+            blocks: [(FIRST, WINDOWS - INDICES), (FIRST + WINDOWS - INDICES, INDICES)].map(|(first, windows)| Mutex::new(Blocks { first, windows, ..Default::default() })),
+            staging: Mutex::new(None),
+            waiting: Mutex::default(),
+        }
     }
 
     pub fn has(&self, address: u64) -> bool {
@@ -84,19 +94,26 @@ impl Arena {
 
     /// Room for `n` bytes; None: there is none (the caller keeps its buffer where it was).
     pub fn take(&self, space: &Space, n: u64) -> Option<u64> {
+        self.take_from(0, space, n)
+    }
+    /// The same for indices.
+    pub fn take_indices(&self, space: &Space, n: u64) -> Option<u64> {
+        self.take_from(1, space, n).or_else(|| self.take_from(0, space, n))
+    }
+    fn take_from(&self, part: usize, space: &Space, n: u64) -> Option<u64> {
         let n = n.max(1).next_multiple_of(ALIGN);
         if n > STRETCH {
             return None;
         }
-        let mut b = self.blocks.lock();
+        let mut b = self.blocks[part].lock();
         let found = b.sizes.range((n, 0)..).next().map(|x| x.1);
         let at = match found {
             Some(a) => a,
             None => {
-                if b.stretches == WINDOWS {
+                if b.stretches == b.windows {
                     return None;
                 }
-                let base = START + (b.stretches << 32);
+                let base = (b.first + b.stretches) << 32;
                 match self.g.buffer(STRETCH) {
                     Ok(x) => space.add(base, x, crate::space::Twin::No),
                     Err(e) => {
@@ -120,24 +137,25 @@ impl Arena {
 
     /// The game gave a block back; lists of the last frames may still read it.
     pub fn give(&self, address: u64) {
-        let mut b = self.blocks.lock();
+        let mut b = self.blocks[(address >> 32 >= FIRST + WINDOWS - INDICES) as usize].lock();
         let f = b.frame;
         b.gone.push_back((f, address));
     }
 
     pub fn frame(&self) {
-        let mut b = self.blocks.lock();
-        b.frame += 1;
-        while b.gone.front().is_some_and(|x| x.0 + KEPT <= b.frame) {
-            let a = b.gone.pop_front().unwrap().1;
-            b.give(a);
+        for b in &self.blocks {
+            let mut b = b.lock();
+            b.frame += 1;
+            while b.gone.front().is_some_and(|x| x.0 + KEPT <= b.frame) {
+                let a = b.gone.pop_front().unwrap().1;
+                b.give(a);
+            }
         }
     }
 
     /// Bytes in use, and taken from the card.
     pub fn used(&self) -> (u64, u64) {
-        let b = self.blocks.lock();
-        (b.used, b.stretches * STRETCH)
+        self.blocks.iter().map(|b| b.lock()).fold((0, 0), |s, b| (s.0 + b.used, s.1 + b.stretches * STRETCH))
     }
 
     /// Fills a block with data, before the next lists.

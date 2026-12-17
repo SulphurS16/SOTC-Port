@@ -229,6 +229,32 @@ pub fn interp(tr: &mut T, ins: &Inst) -> R<()> {
     tr.set_vreg(ins.vdst() as u32, v)
 }
 
+/// The draw's own pointer into user registers `r` and `r + 1` (`Variant::record`).
+pub fn record(tr: &mut T, r: u32) -> R<()> {
+    let v2 = tr.t.v2u;
+    let at = Some(crate::RECORD_LOCATION);
+    let v = if tr.spec.stage == Stage::Vertex {
+        tr.b.capability(spirv::Capability::DrawParameters);
+        let var = tr.input(tr.t.i32, Some(BuiltIn::DrawIndex), None);
+        let n = e(tr.b.load(tr.t.i32, None, var, None, []))?;
+        let n = tr.to_u(n)?;
+        let v = super::memory::record(tr, r, n)?;
+        let out = tr.output(v2, None, at);
+        tr.b.decorate(out, Decoration::Flat, []);
+        ok(tr.b.store(out, v, None, []))?;
+        v
+    } else {
+        let var = tr.input(v2, None, at);
+        tr.b.decorate(var, Decoration::Flat, []);
+        e(tr.b.load(v2, None, var, None, []))?
+    };
+    for k in 0..2 {
+        let w = e(tr.b.composite_extract(tr.t.u32, None, v, [k]))?;
+        tr.set_sreg(r + k, w)?;
+    }
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------
 // Exports
 

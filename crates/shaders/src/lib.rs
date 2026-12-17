@@ -23,6 +23,8 @@ pub const SAMPLERS_BINDING: u32 = 2;
 pub const GLOBALS_BINDING: u32 = 3;
 pub const IMAGES_ARRAYS_BINDING: u32 = 4;
 pub const STORAGE_ARRAYS_BINDING: u32 = 5;
+/// Where a draw's own pointer goes from the vertex to the pixel program (`Variant::record`); no program of the game uses it.
+pub const RECORD_LOCATION: u32 = 31;
 /// The T#'s word that holds the texture's number.
 pub const TEXTURE_WORD: u32 = 7;
 /// Where the sampler's number stands in the S#'s last word.
@@ -70,6 +72,10 @@ pub struct Variant {
     pub flip_targets: u8,
     /// Images that are something else than their use suggests (resource number, shape, kind of number).
     pub images: Vec<(u32, Shape, Class)>,
+    /// Many draws in one go, whose arguments the card wrote: the first of the two user registers that hold a draw's own
+    /// pointer. A vertex program finds there the card's address of a list of such pointers instead, takes the one of its draw's
+    /// number, and hands it on at location `RECORD_LOCATION`; a pixel program takes what it is handed.
+    pub record: Option<u8>,
     /// For looking for faults: before the instruction at each of these places (bytes) count the lanes at work, and keep a
     /// register (from 256 on a vector register) of one of them. Two words each in the buffer `ROW_IMAGES` names in words 2, 3.
     pub probes: Vec<(u32, Option<u16>)>,

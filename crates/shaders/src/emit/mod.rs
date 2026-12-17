@@ -1432,6 +1432,9 @@ fn translate_as(program: &Program, options: &Options, variant: &Variant, code: &
         tr.set_sreg(i, v)?;
     }
     stage::inputs(&mut tr)?;
+    if let Some(r) = variant.record {
+        stage::record(&mut tr, r as u32)?;
+    }
     if tr.wave {
         let n = tr.u(T::SCRATCH_DWORDS);
         let arr = tr.b.type_array(tr.t.u32, n);

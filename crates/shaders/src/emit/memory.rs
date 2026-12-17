@@ -223,6 +223,18 @@ fn offset(tr: &mut T, at: Word, by: Word) -> R<Word> {
     Ok(a)
 }
 
+/// Two words: number `n` of the list whose address (the card's) stands in registers `r`, `r + 1`.
+pub fn record(tr: &mut T, r: u32, n: Word) -> R<Word> {
+    let (lo, hi) = (tr.sreg(r)?, tr.sreg(r + 1)?);
+    let v = e(tr.b.composite_construct(tr.t.v2u, None, [lo, hi]))?;
+    let list = e(tr.b.bitcast(tr.t.u64, None, v))?;
+    let k = tr.u(8);
+    let by = e(tr.b.i_mul(tr.t.u32, None, n, k))?;
+    let at = offset(tr, list, by)?;
+    let w = load(tr, at, 0, 2, false)?;
+    e(tr.b.composite_construct(tr.t.v2u, None, [w[0], w[1]]))
+}
+
 /// Counts the lanes at work here in word 2 * `i` of the probes' buffer, and keeps a register of one of them in the next.
 pub fn probe(tr: &mut T, i: u32, reg: Option<u16>) -> R<()> {
     let act = tr.active()?;

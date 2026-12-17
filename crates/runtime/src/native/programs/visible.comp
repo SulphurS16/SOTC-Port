@@ -1,0 +1,21 @@
+// Turns a culling program's answer, a bit for each thing, into the arguments of one indexed draw each: no instance for what
+// can't be seen.
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference_uvec2 : require
+layout(local_size_x = 64) in;
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer Bits { uint w[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer Draws { uint w[]; };
+layout(push_constant) uniform Told { uvec2 bits; uvec2 draws; uint count; uint indices; uint first; } t;
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= t.count) return;
+    uint seen = Bits(t.bits).w[i >> 5] >> (i & 31u) & 1u;
+    Draws d = Draws(t.draws);
+    d.w[i * 5u] = t.indices;
+    d.w[i * 5u + 1u] = seen;
+    d.w[i * 5u + 2u] = t.first;
+    d.w[i * 5u + 3u] = 0u;
+    d.w[i * 5u + 4u] = 0u;
+}

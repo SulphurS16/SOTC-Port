@@ -4,7 +4,7 @@
 //! The state words are the console's; they are taken apart when they are set, so a draw only puts together what changed.
 
 use crate::Core;
-use crate::programs::{Key, Program};
+use crate::programs::{Key, NO_RECORD, Program};
 use crate::textures::Texture;
 use gpu::{Access, Commands, Compare, Format, Load, Pass, Pipeline, RasterState, Rect, Region, StencilFace, Submission, Topology, Viewport};
 use std::sync::Arc;
@@ -73,8 +73,33 @@ pub struct Counts {
     pub dispatches: u32,
     pub passes: u32,
     pub barriers: u32,
+    /// Pipelines put in place.
+    pub pipelines: u32,
     /// Draws and dispatches left out because something was missing.
     pub lost: u32,
+}
+
+/// Draws the card has counted (`Context::draw_counted`): addresses of the game's for the first one's arguments (20 bytes
+/// each), the word that says how many there are, the first one's pointer (8 bytes each); the indices' buffer.
+pub struct Counted {
+    pub draws: u64,
+    pub count: u64,
+    pub records: u64,
+    pub most: u32,
+    pub indices: u64,
+    pub wide: bool,
+}
+
+/// What a kind of draw needs, worked out once (`Context::prepare`).
+#[derive(Clone)]
+pub struct Prepared {
+    pipeline: &'static Pipeline,
+    raster: RasterState,
+    indices: (u64, bool),
+    /// The vertex program's first register for a draw's own pointer; how many registers each program takes, and what they hold.
+    record: u8,
+    registers: [usize; 2],
+    user: [[u32; 16]; 2],
 }
 
 pub struct Context {
@@ -106,6 +131,9 @@ pub struct Context {
     wide: bool,
     instances: u32,
     arguments: u64,
+    /// Where the next draws' arguments lie, though the game gives them itself (`drawn_by`), and what those draws needed.
+    by: Option<u64>,
+    kept: Vec<(Prepared, bool)>,
     wait: bool,
     told: Told,
     pub counts: Counts,
@@ -122,7 +150,7 @@ pub struct Context {
 /// SAFETY: a context moves between threads only as a whole; the addresses in it are the game's.
 unsafe impl Send for Context {}
 
-const NO_KEY: Key = Key { vertex: 0, pixel: 0, blend: [0; 8], mask: 0, colors: [Format::NONE; 8], depth: Format::NONE, topology: Topology::Triangles, lines: false, again: 0 };
+const NO_KEY: Key = Key { vertex: 0, pixel: 0, blend: [0; 8], mask: 0, colors: [Format::NONE; 8], depth: Format::NONE, topology: Topology::Triangles, lines: false, again: 0, record: [NO_RECORD; 2] };
 
 /// # Safety
 /// `a` is readable memory of the game.
@@ -176,6 +204,8 @@ impl Context {
             wide: false,
             instances: 1,
             arguments: 0,
+            by: None,
+            kept: Vec::new(),
             wait: false,
             told: Told::default(),
             counts: Counts::default(),
@@ -651,7 +681,14 @@ impl Context {
 
     /// Everything a draw needs. False: something is missing, the draw is left out.
     fn ready(&mut self) -> bool {
+        self.ready_for([NO_RECORD; 2])
+    }
+    fn ready_for(&mut self, record: [u8; 2]) -> bool {
         let Some(vertex) = self.stages[VERTEX].program else { return false };
+        if self.key.record != record {
+            self.key.record = record;
+            self.key_changed = true;
+        }
         self.hand_over(VERTEX);
         self.hand_over(PIXEL);
         for (stage, bit) in [(VERTEX, 1u8), (PIXEL, 2)] {
@@ -687,30 +724,8 @@ impl Context {
         let mut raster = self.raster;
         raster.depth_test &= has_depth;
         raster.stencil &= has_depth;
-        // The rectangle drawn to is cut to the targets: nothing may go beyond them.
-        let v = self.viewport;
-        let s = if self.scissor_on { self.scissor } else { [0, 0, 16384, 16384] };
-        let (x0, y0) = (s[0].max(v.x as i32).max(0), s[1].max(v.y as i32).max(0));
-        let (x1, y1) = (s[2].min((v.x + v.width) as i32).min(self.area.0 as i32), s[3].min((v.y + v.height) as i32).min(self.area.1 as i32));
-        let rect = Rect { x: x0, y: y0, width: (x1 - x0).max(0) as u32, height: (y1 - y0).max(0) as u32 };
+        self.place(pipeline, &raster);
         let (c, told) = (self.c.as_mut().unwrap(), &mut self.told);
-        let a = pipeline as *const Pipeline as usize;
-        if told.graphics != a {
-            told.graphics = a;
-            c.pipeline(pipeline);
-        }
-        if told.raster != Some(raster) {
-            c.raster(&raster, told.raster.as_ref());
-            told.raster = Some(raster);
-        }
-        if told.view != Some((v, rect)) {
-            told.view = Some((v, rect));
-            c.viewports(&[v], &[rect]);
-        }
-        if told.topology != Some(self.topology) {
-            told.topology = Some(self.topology);
-            c.topology(self.topology);
-        }
         Self::words(c, told, 0, &self.stages[VERTEX].user[..(vertex.registers as usize).max(1)]);
         if let Some(p) = self.stages[PIXEL].program {
             Self::words(c, told, 1, &self.stages[PIXEL].user[..(p.registers as usize).max(1)]);
@@ -722,6 +737,36 @@ impl Context {
             crate::watch::say(self.core, "vertices", &vertex.name, &self.stages[VERTEX].user);
         }
         true
+    }
+
+    /// Tells the card a draw's pipeline and state, as far as it doesn't know them.
+    #[inline]
+    fn place(&mut self, pipeline: &'static Pipeline, raster: &RasterState) {
+        // The rectangle drawn to is cut to the targets: nothing may go beyond them.
+        let v = self.viewport;
+        let s = if self.scissor_on { self.scissor } else { [0, 0, 16384, 16384] };
+        let (x0, y0) = (s[0].max(v.x as i32).max(0), s[1].max(v.y as i32).max(0));
+        let (x1, y1) = (s[2].min((v.x + v.width) as i32).min(self.area.0 as i32), s[3].min((v.y + v.height) as i32).min(self.area.1 as i32));
+        let rect = Rect { x: x0, y: y0, width: (x1 - x0).max(0) as u32, height: (y1 - y0).max(0) as u32 };
+        let (c, told) = (self.c.as_mut().unwrap(), &mut self.told);
+        let a = pipeline as *const Pipeline as usize;
+        if told.graphics != a {
+            told.graphics = a;
+            self.counts.pipelines += 1;
+            c.pipeline(pipeline);
+        }
+        if told.raster != Some(*raster) {
+            c.raster(raster, told.raster.as_ref());
+            told.raster = Some(*raster);
+        }
+        if told.view != Some((v, rect)) {
+            told.view = Some((v, rect));
+            c.viewports(&[v], &[rect]);
+        }
+        if told.topology != Some(self.topology) {
+            told.topology = Some(self.topology);
+            c.topology(self.topology);
+        }
     }
 
     /// Tells the card the user registers of a half that it doesn't know yet.
@@ -764,7 +809,47 @@ impl Context {
         self.c.as_mut().unwrap().draw(count, self.instances, 0, first);
     }
 
+    /// The indexed draws to come take their arguments from there, whatever the game says: the card has had its word on them.
+    pub fn drawn_by(&mut self, arguments: u64) {
+        self.by = Some(arguments);
+    }
+    /// No longer. What those draws needed is given back, to draw them again without asking the game (`draw_again`); `true`: that
+    /// holds as long as the circumstances do.
+    pub fn drawn(&mut self) -> (Vec<Prepared>, bool) {
+        self.by = None;
+        let l = std::mem::take(&mut self.kept);
+        let settled = l.iter().all(|x| x.1);
+        (l.into_iter().map(|x| x.0).collect(), settled)
+    }
+    /// A draw as it was before, with arguments from memory.
+    pub fn draw_again(&mut self, p: &Prepared, arguments: u64) {
+        let Some((b, at)) = self.core.space.find(arguments) else { return self.lose("a draw") };
+        if (self.wait || self.targets_changed || !self.in_pass) && !self.begin_pass() {
+            return self.lose("a draw");
+        }
+        self.place(p.pipeline, &p.raster);
+        (self.index, self.wide) = p.indices;
+        if !self.indices() {
+            return self.lose("a draw");
+        }
+        let (c, told) = (self.c.as_mut().unwrap(), &mut self.told);
+        Self::words(c, told, 0, &p.user[0][..p.registers[0]]);
+        Self::words(c, told, 1, &p.user[1][..p.registers[1]]);
+        self.counts.draws += 1;
+        c.draw_indirect(b, at, true, 1, 0);
+        self.step(Some((arguments, 5)), |s| format!("a draw again with {}", s.drawn_with()));
+    }
+
     pub fn draw_indexed(&mut self, first: u32, count: u32) {
+        if let Some(a) = self.by {
+            let before = std::mem::replace(&mut self.arguments, a);
+            self.draw_indirect(0, true);
+            self.arguments = before;
+            if let Some(p) = self.prepared(NO_RECORD) {
+                self.kept.push(p);
+            }
+            return;
+        }
         if !self.ready() || !self.indices() {
             self.lose("a draw");
             return;
@@ -773,6 +858,76 @@ impl Context {
         self.counts.draws += 1;
         self.step(None, |s| format!("draw indexed {count} from {first} x {} with {}", s.instances, s.drawn_with()));
         self.c.as_mut().unwrap().draw_indexed(count, self.instances, first, 0, instance);
+    }
+
+    /// What of the state at this moment, apart from what a material sets, decides about a draw: if it is the same, so is what
+    /// `prepare` gives. `more`: what the caller knows besides.
+    pub fn circumstances(&self, more: &[u32]) -> u64 {
+        let r = &self.raster;
+        let mut h = 0xCBF2_9CE4_8422_2325u64;
+        let mut add = |v: u32| h = (h ^ v as u64).wrapping_mul(0x100_0000_01B3).rotate_left(23);
+        for t in &self.colors {
+            add(t.as_ref().map_or(0, |t| t.format.0 as u32));
+        }
+        add(self.depth.as_ref().map_or(0, |t| t.format.0 as u32));
+        let on = [self.colors_off, r.depth_test, r.depth_write, r.stencil].iter().fold(0, |w, b| w << 1 | *b as u32);
+        add(on << 8 | r.depth_compare as u32);
+        for f in [&r.front, &r.back] {
+            add(u32::from_le_bytes([f.ops[0], f.ops[1], f.ops[2], f.compare]));
+        }
+        more.iter().for_each(|v| add(*v));
+        h
+    }
+
+    /// Works out what draws with the programs, tables and state set now need, for `draw_counted`: each takes a pointer of its
+    /// own in place of the table of resources set last (which only has to be one of its kind). None: not now. `true`: it holds
+    /// for as long as the circumstances do.
+    pub fn prepare(&mut self) -> Option<(Prepared, bool)> {
+        let register = |b: &Bound| {
+            // SAFETY: Sony's table of the program's slots: where the pointer goes, how many words it has.
+            let (first, n) = if b.slots == 0 { (0, 0) } else { unsafe { (rd::<u8>(b.slots + 0x10), rd::<u8>(b.slots + 0x11)) } };
+            if b.program.is_some() && n == 2 && first < 15 { first } else { NO_RECORD }
+        };
+        let record = [register(&self.stages[VERTEX]), register(&self.stages[PIXEL])];
+        if !self.ready_for(record) {
+            return None;
+        }
+        self.prepared(record[0])
+    }
+    /// What the draw needs that was just made ready.
+    fn prepared(&self, record: u8) -> Option<(Prepared, bool)> {
+        let has_depth = self.key.depth != Format::NONE;
+        let mut raster = self.raster;
+        raster.depth_test &= has_depth;
+        raster.stencil &= has_depth;
+        let count = |s: usize| self.stages[s].program.map_or(0, |p| (p.registers as usize).max(1));
+        let settled = [VERTEX, PIXEL].iter().all(|s| self.stages[*s].program.is_none_or(|p| p.settled()));
+        Some((Prepared { pipeline: self.pipeline?, raster, indices: (self.index, self.wide), record, registers: [count(VERTEX), count(PIXEL)], user: [self.stages[VERTEX].user, self.stages[PIXEL].user] }, settled))
+    }
+
+    /// As many indexed draws as the card has counted, with arguments it wrote.
+    pub fn draw_counted(&mut self, p: &Prepared, d: &Counted) {
+        let find = |a: u64| self.core.space.find(a);
+        let (Some((b, at)), Some((n, n_at)), Some((r, r_at))) = (find(d.draws), find(d.count), find(d.records)) else { return self.lose("counted draws") };
+        if (self.wait || self.targets_changed || !self.in_pass) && !self.begin_pass() {
+            return self.lose("counted draws");
+        }
+        self.place(p.pipeline, &p.raster);
+        (self.index, self.wide) = (d.indices, d.wide);
+        if !self.indices() {
+            return self.lose("counted draws");
+        }
+        let (c, told) = (self.c.as_mut().unwrap(), &mut self.told);
+        let mut u = p.user[0];
+        if p.record != NO_RECORD {
+            let a = r.address + r_at;
+            (u[p.record as usize], u[p.record as usize + 1]) = (a as u32, (a >> 32) as u32);
+        }
+        Self::words(c, told, 0, &u[..p.registers[0]]);
+        Self::words(c, told, 1, &p.user[1][..p.registers[1]]);
+        self.counts.draws += 1;
+        c.draw_counted(b, at, n, n_at, d.most, 20);
+        self.step(Some((d.count, 1)), |s| format!("up to {} draws with {}", d.most, s.drawn_with()));
     }
 
     /// A draw whose arguments lie in memory, at an offset from where `arguments` says.
@@ -838,6 +993,25 @@ impl Context {
         } else {
             self.lose("a dispatch");
         }
+    }
+
+    /// A program of the port's own, with the words it takes.
+    pub fn run(&mut self, name: &str, p: &Pipeline, words: &[u32], groups: [u32; 3]) {
+        if self.outside().is_none() {
+            return;
+        }
+        let (c, a) = (self.c.as_mut().unwrap(), p as *const Pipeline as usize);
+        if self.told.compute != a {
+            self.told.compute = a;
+            c.pipeline(p);
+        }
+        self.told.known[0] = 0;
+        c.words(0, words);
+        c.dispatch(groups[0], groups[1], groups[2]);
+        self.counts.dispatches += 1;
+        self.did(|s| format!("{} {name}", s.part.join(" / ")));
+        self.mark(|_| format!("{groups:?} of {name}"));
+        self.step(None, |_| format!("dispatch {groups:?} of {name}"));
     }
 
     // --- Clears, copies, labels -------------------------------------------------------------------------------------------

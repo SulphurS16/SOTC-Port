@@ -1,0 +1,37 @@
+// Turns the culling's answer for one section of the static world in one view, a bit for each fragment, into draws: each goes
+// to the end of the list of its kind (its bucket: the same programs and state), with its pointer to its own table of resources.
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference_uvec2 : require
+layout(local_size_x = 64) in;
+struct Fragment { uint count, first, instance, kinds; uvec2 table; uint group, unused; };
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer Words { uint w[]; };
+layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer Fragments { Fragment f[]; };
+layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer Places { uvec2 p[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer Counts { uint w[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer Draws { uint w[]; };
+layout(buffer_reference, std430, buffer_reference_align = 8) writeonly buffer Records { uvec2 r[]; };
+// buckets: a bucket's number for each of the section's groups; places: for each bucket its list's beginning and its counter.
+layout(push_constant) uniform Told { uvec2 seen, fragments, buckets, places, counts, draws, records; uint n, kind; } t;
+
+void main() {
+    uint w = gl_GlobalInvocationID.x;
+    if (w * 32u >= t.n) return;
+    uint m = Words(t.seen).w[w];
+    while (m != 0u) {
+        uint i = w * 32u + uint(findLSB(m));
+        m &= m - 1u;
+        if (i >= t.n) return;
+        Fragment f = Fragments(t.fragments).f[i];
+        if ((f.kinds >> t.kind & 1u) == 0u) continue;
+        uvec2 p = Places(t.places).p[Words(t.buckets).w[f.group]];
+        uint at = p.x + atomicAdd(Counts(t.counts).w[p.y], 1u);
+        Draws d = Draws(t.draws);
+        d.w[at * 5u] = f.count;
+        d.w[at * 5u + 1u] = 1u;
+        d.w[at * 5u + 2u] = f.first;
+        d.w[at * 5u + 3u] = 0u;
+        d.w[at * 5u + 4u] = f.instance;
+        Records(t.records).r[at] = f.table;
+    }
+}

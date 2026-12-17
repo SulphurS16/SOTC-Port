@@ -48,7 +48,7 @@ pub fn give_back(c: &'static mut Context) {
 }
 
 /// The program of one of Sony's shader objects: the loader put it where the code's address was (`textures::programs`).
-fn program(shader: u64) -> Option<&'static Program> {
+pub fn program(shader: u64) -> Option<&'static Program> {
     if shader == 0 {
         return None;
     }
@@ -421,6 +421,11 @@ extern "sysv64" fn labels(rc: u64, n: u32, first: u64) -> u64 {
 static WRITTEN: Mutex<std::collections::VecDeque<(u64, u64)>> = Mutex::new(std::collections::VecDeque::new());
 pub fn report() {
     let frame = LABELS.load(Acquire);
+    if frame != 0 {
+        // SAFETY: the frame's labels.
+        crate::info!("native: the frame's labels: {:?}", unsafe { rd::<[u64; 32]>(frame) });
+    }
+    super::statics::report();
     for (a, v) in WRITTEN.lock().iter() {
         // SAFETY: the game's memory for labels, read as its own code does.
         let now: u64 = unsafe { rd(*a) };
@@ -428,12 +433,13 @@ pub fn report() {
     }
 }
 
-/// Whether the game's processor code looks at a label, so that the card must write it: three of the frame's labels (the
-/// culling's results lie ready), and any that doesn't lie among a list's own commands.
+/// Whether the game's processor code looks at a label, so that the card must write it: any that doesn't lie among a list's own
+/// commands, and where the engine draws the static world two of the frame's (the culling's results lie ready; those of the
+/// decals, 0x78, go to the card alone).
 fn watched(ctx: u64, address: u64) -> bool {
     let frame = LABELS.load(Acquire);
     if (frame..frame + 39 * 8).contains(&address) {
-        return matches!(address - frame, 0x40 | 0x68 | 0x78);
+        return matches!(address - frame, 0x40 | 0x68);
     }
     // SAFETY: the context's command buffer: where its memory begins and ends.
     let (begin, end) = unsafe { (rd::<u64>(ctx), rd::<u64>(ctx + 0x138)) };
@@ -445,6 +451,9 @@ extern "sysv64" fn write_at_end(ctx: u64, _event: u32, _to: u32, address: u64, s
         return;
     }
     let Some(c) = cx(ctx) else { return };
+    if super::statics::by_card() && matches!(address.wrapping_sub(LABELS.load(Acquire)), 0x40 | 0x68) {
+        return; // (Theirs to write, once its draws are planned.)
+    }
     // SAFETY: the label the game names. What nobody waits for on the processor counts as written at once: with one queue
     // the order of the lists is all its readers need.
     unsafe {
@@ -486,7 +495,7 @@ extern "sysv64" fn mip_demand(_ctx: u64, to: u64, bytes: u32) {
 
 extern "sysv64" fn push_marker(ctx: u64, text: u64) {
     if let (Some(c), true) = (cx(ctx), text != 0) {
-        if core().g.validating() || gnm::trail::on().is_some() || gnm::trail::tracing() {
+        if core().g.validating() || gnm::trail::on().is_some() || gnm::trail::tracing() || gnm::trail::timing() {
             // SAFETY: a C string of the game's.
             let s = unsafe { std::ffi::CStr::from_ptr(text as *const _) }.to_string_lossy();
             c.label(&s);
