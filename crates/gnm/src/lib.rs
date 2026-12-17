@@ -73,8 +73,8 @@ impl Core {
         Uploads { frame: self.frames().map(|f| f.copies()).unwrap_or_default(), buffers: self.arena.take_work(), textures: self.textures.take_work() }
     }
 
-    /// Commands of a whole frame: its uploads, then its lists in their order.
-    pub fn build(&self, u: Uploads, lists: Vec<tape::Tape>) -> Vec<Submission> {
+    /// Commands of a whole frame: its uploads, then its lists in their order (`last`: the one that came with the flip).
+    pub fn build(&self, u: Uploads, f: tape::Frame, last: Option<tape::Tape>) -> Vec<Submission> {
         let mut out = vec![];
         if !u.frame.is_empty() || !u.buffers.is_empty() || !u.textures.is_empty() {
             match self.g.commands() {
@@ -92,7 +92,8 @@ impl Core {
                 Err(e) => gpu::say(2, &format!("recording uploads: {e}")),
             }
         }
-        out.extend(tape::build(self, &lists));
+        let (l, lists) = f.finish(self, last);
+        out.extend(l);
         let mut t = self.tapes.lock();
         for mut l in lists {
             l.clear();

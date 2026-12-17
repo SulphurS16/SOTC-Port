@@ -119,8 +119,8 @@ own! {
 
     write_at_end: 0x86eb60, fn(u64, u32, u32, u64, u32, u64), write_at_end;
     write_after_shader: 0x86f5e0, fn(u64, u32, u64, u32), write_after_shader;
-    wait_label: 0x86edc0, fn(u64), wait;
-    wait_label_stall: 0x86eec0, fn(u64), wait;
+    wait_label: 0x86edc0, fn(u64, u64, u32, u32, u32), wait_label;
+    wait_label_stall: 0x86eec0, fn(u64, u64, u32, u32), wait_label_stall;
     stall: 0x86ee70, fn(u64), wait;
     flush: 0x86f1d0, fn(u64), wait;
     wait_writes: 0x86cf40, fn(u64), wait;
@@ -398,6 +398,17 @@ extern "sysv64" fn dispatch_indirect(ctx: u64, offset: u32, _mode: u32) {
 extern "sysv64" fn wait(ctx: u64) {
     if let Some(c) = cx(ctx) {
         c.barrier();
+    }
+}
+/// A wait for a label: the card's work that follows waits for what wrote it.
+extern "sysv64" fn wait_label(ctx: u64, address: u64, _mask: u32, function: u32, value: u32) {
+    if let Some(c) = cx(ctx) {
+        c.wait_for(address, function, value);
+    }
+}
+extern "sysv64" fn wait_label_stall(ctx: u64, address: u64, _mask: u32, value: u32) {
+    if let Some(c) = cx(ctx) {
+        c.wait_for(address, 5, value);
     }
 }
 extern "sysv64" fn wait_rc(rc: u64) {

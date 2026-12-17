@@ -494,6 +494,11 @@ impl Context {
     pub fn barrier(&mut self) {
         self.wait = true;
     }
+    /// What comes after waits for a label (`function` 5: at least `value`, 3: equal).
+    pub fn wait_for(&mut self, address: u64, function: u32, value: u32) {
+        self.wait = true;
+        self.step(None, |_| format!("wait for label {address:#x} {} {value}", if function == 3 { "==" } else { ">=" }));
+    }
     /// What the list couldn't do, for the list of a frame's steps.
     fn lose(&mut self, what: &str) {
         self.counts.lost += 1;
@@ -1071,6 +1076,7 @@ impl Context {
         let n = words.len().min(16);
         w[..n].copy_from_slice(&words[..n]);
         self.barrier();
+        self.step(None, |_| format!("label {address:#x} = {:x?}", &words[..n]));
         let t = Touch::Memory { from: address, to: address + n as u64 * 4, how: How::Written };
         let shared = self.core.space.shared(address);
         self.add(Step { pipeline: None, program: None, what: What::Write { b, at, shared }, words: w, count: n as u8, own: (0, 0), name: None }, &[t]);

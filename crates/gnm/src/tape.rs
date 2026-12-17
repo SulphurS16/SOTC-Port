@@ -414,8 +414,14 @@ fn play_run(lists: &[Tape], r: &Run, part: Range<usize>, c: &mut Commands, times
     }
 }
 
-/// Microseconds spent putting compute work in order and making commands, since this was last asked.
-pub static BUILT: [std::sync::atomic::AtomicU32; 2] = [const { std::sync::atomic::AtomicU32::new(0) }; 2];
+/// Microseconds spent putting compute work in order and making commands, and after a frame's last list, since this was last asked.
+pub static BUILT: [std::sync::atomic::AtomicU32; 3] = [const { std::sync::atomic::AtomicU32::new(0) }; 3];
+
+/// Entries per thread's share (`SOTC_SHARE` for trying others).
+fn share_size() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| std::env::var("SOTC_SHARE").ok().and_then(|v| v.parse().ok()).unwrap_or(SHARE))
+}
 
 /// Whether compute work is put into a new order (`SOTC_NATIVE_ORDER=0`: as the game has it).
 fn ordering() -> bool {
@@ -423,97 +429,161 @@ fn ordering() -> bool {
     *ON.get_or_init(|| std::env::var("SOTC_NATIVE_ORDER").map_or(true, |v| v != "0"))
 }
 
-/// Makes the card's commands of lists, in their order, on several threads.
-pub fn build(core: &Core, lists: &[Tape]) -> Vec<Submission> {
-    // Compute work apart from the rest: steps with only waits between them, also across lists.
-    let (mut parts, mut runs): (Vec<Part>, Vec<Run>) = (vec![], vec![]);
-    let (mut open, mut epoch) = (false, 0);
-    let wait = |o: &Op| matches!(o, Op::Order(..));
-    for (t, l) in lists.iter().enumerate() {
+/// A frame's commands, made as its lists come: what is whole is made at once, on several threads; compute work that may go on in
+/// the next list waits for it. So after the flip only the last lists are left to make.
+#[derive(Default)]
+pub struct Frame {
+    lists: Vec<Tape>,
+    parts: Vec<Part>,
+    runs: Vec<Run>,
+    /// Runs put in order, parts made into commands so far.
+    ordered: usize,
+    made_parts: usize,
+    /// Whether the last run may go on in the next list, and how many of the game's waits it has seen.
+    open: bool,
+    epoch: u32,
+    /// Steps of the frame put in order so far, steps, levels, and steps that may write more than is known.
+    counts: [u32; 4],
+    made: Vec<(Submission, Times)>,
+    /// Entries handed over since commands were last made.
+    waiting: usize,
+}
+
+/// Entries that are worth making commands of before the frame's end: enough for every thread of the crew.
+const BATCH: usize = 8 * SHARE;
+
+impl Frame {
+    /// A list handed over.
+    pub fn add(&mut self, core: &Core, l: Tape) {
+        self.waiting += l.ops.len();
+        self.scan(l);
+        if self.waiting >= BATCH {
+            self.waiting = 0;
+            self.make(core, false);
+        }
+    }
+
+    fn scan(&mut self, l: Tape) {
+        let t = self.lists.len();
+        let wait = |o: &Op| matches!(o, Op::Order(..));
         let mut from = 0;
         for (k, &at) in l.at.iter().enumerate().filter(|_| ordering()) {
             let between = &l.ops[from..at as usize];
-            if open && between.iter().all(|o| wait(o) || matches!(o, Op::Carry)) {
-                epoch += between.iter().any(wait) as u32;
+            if self.open && between.iter().all(|o| wait(o) || matches!(o, Op::Carry)) {
+                self.epoch += between.iter().any(wait) as u32;
             } else {
-                l.entries(t, from..at as usize, &mut parts);
-                parts.push(Part::Steps(runs.len(), 0..0));
-                runs.push(Run::default());
-                (open, epoch) = (true, 0);
+                l.entries(t, from..at as usize, &mut self.parts);
+                self.parts.push(Part::Steps(self.runs.len(), 0..0));
+                self.runs.push(Run::default());
+                (self.open, self.epoch) = (true, 0);
             }
-            runs.last_mut().unwrap().steps.push((t as u32, k as u32, epoch));
+            self.runs.last_mut().unwrap().steps.push((t as u32, k as u32, self.epoch));
             from = at as usize + 1;
         }
         let rest = &l.ops[from..];
-        if open && rest.iter().all(|o| wait(o) || matches!(o, Op::Carry)) {
-            epoch += rest.iter().any(wait) as u32;
+        if self.open && rest.iter().all(|o| wait(o) || matches!(o, Op::Carry)) {
+            self.epoch += rest.iter().any(wait) as u32;
         } else {
-            l.entries(t, from..l.ops.len(), &mut parts);
-            open = false;
+            l.entries(t, from..l.ops.len(), &mut self.parts);
+            self.open = false;
         }
+        self.lists.push(l);
     }
-    let t = std::time::Instant::now();
-    order::order(core, &core.crew, lists, &mut runs);
-    BUILT[0].fetch_add(t.elapsed().as_micros() as u32, std::sync::atomic::Ordering::Relaxed);
-    let t = std::time::Instant::now();
-    // Shares of about the same size.
-    let mut shares: Vec<Vec<Part>> = vec![];
-    let mut room = 0usize;
-    for p in parts {
-        // (A step counts as three entries.)
-        let (mut from, end, weight) = match &p {
-            Part::Entries(_, r, _) => (r.start, r.end, 1),
-            Part::Steps(r, _) => (0, runs[*r].placed.len(), 3),
-        };
-        while from < end {
-            if room == 0 {
-                shares.push(vec![]);
-                room = SHARE;
-            }
-            let s = shares.last_mut().unwrap();
-            match &p {
-                Part::Entries(t, r, state) => {
-                    // (Parts of one list that follow each other stay one part.)
-                    match s.last_mut() {
-                        Some(Part::Entries(t0, r0, _)) if t0 == t && r0.end == r.start => r0.end = r.end,
-                        _ => s.push(Part::Entries(*t, r.clone(), *state)),
-                    }
-                    room = room.saturating_sub(end - from);
-                    from = end;
-                }
-                Part::Steps(r, _) => {
-                    let n = room.div_ceil(weight).min(end - from);
-                    s.push(Part::Steps(*r, from..from + n));
-                    room = room.saturating_sub(n * weight);
-                    from += n;
-                }
-            }
+
+    /// Puts what is whole in order and makes its commands; `last`: all of it.
+    fn make(&mut self, core: &Core, last: bool) {
+        let closed = self.runs.len() - (self.open && !last) as usize;
+        if closed > self.ordered {
+            let t = std::time::Instant::now();
+            let c = order::order(core, &core.crew, &self.lists, &mut self.runs[self.ordered..closed], self.counts[0]);
+            (0..4).for_each(|i| self.counts[i] += c[i]);
+            self.ordered = closed;
+            BUILT[0].fetch_add(t.elapsed().as_micros() as u32, std::sync::atomic::Ordering::Relaxed);
         }
-    }
-    let made: Vec<parking_lot::Mutex<Option<(Submission, Times)>>> = shares.iter().map(|_| Default::default()).collect();
-    core.crew.run(shares.len(), &|i| match core.g.commands() {
-        Ok(mut c) => {
-            let mut times = trail::times();
-            if i == 0 {
-                times.edge(&mut c, || "what came before".to_string());
-            }
-            for p in &shares[i] {
+        let end = self.parts.len() - (self.open && !last) as usize;
+        if end <= self.made_parts {
+            return;
+        }
+        let t = std::time::Instant::now();
+        let (lists, runs) = (&self.lists, &self.runs);
+        // Shares of about the same size.
+        let mut shares: Vec<Vec<Part>> = vec![];
+        let mut room = 0usize;
+        for p in &self.parts[self.made_parts..end] {
+            // (A step counts as three entries.)
+            let (mut from, end, weight) = match p {
+                Part::Entries(_, r, _) => (r.start, r.end, 1),
+                Part::Steps(r, _) => (0, runs[*r].placed.len(), 3),
+            };
+            while from < end {
+                if room == 0 {
+                    shares.push(vec![]);
+                    room = share_size();
+                }
+                let s = shares.last_mut().unwrap();
                 match p {
-                    Part::Entries(t, r, state) => lists[*t].play(r.clone(), *state, &mut c, &mut times),
-                    Part::Steps(r, steps) => play_run(lists, &runs[*r], steps.clone(), &mut c, &mut times),
+                    Part::Entries(t, r, state) => {
+                        // (Parts of one list that follow each other stay one part.)
+                        match s.last_mut() {
+                            Some(Part::Entries(t0, r0, _)) if t0 == t && r0.end == r.start => r0.end = r.end,
+                            _ => s.push(Part::Entries(*t, r.clone(), *state)),
+                        }
+                        room = room.saturating_sub(end - from);
+                        from = end;
+                    }
+                    Part::Steps(r, _) => {
+                        let n = room.div_ceil(weight).min(end - from);
+                        s.push(Part::Steps(*r, from..from + n));
+                        room = room.saturating_sub(n * weight);
+                        from += n;
+                    }
                 }
             }
-            if i + 1 == shares.len() {
-                times.edge(&mut c, || "the frame".to_string());
-            }
-            *made[i].lock() = Some((c.finish(), times));
         }
-        Err(e) => gpu::say(2, &format!("a list can't be recorded: {e}")),
-    });
-    let (l, times): (Vec<_>, Vec<_>) = made.into_iter().filter_map(|m| m.into_inner()).unzip();
-    BUILT[1].fetch_add(t.elapsed().as_micros() as u32, std::sync::atomic::Ordering::Relaxed);
-    trail::keep(times);
-    l
+        self.made_parts = end;
+        let first = self.made.is_empty();
+        let made: Vec<parking_lot::Mutex<Option<(Submission, Times)>>> = shares.iter().map(|_| Default::default()).collect();
+        core.crew.run(shares.len(), &|i| match core.g.commands() {
+            Ok(mut c) => {
+                let mut times = trail::times();
+                if i == 0 && first {
+                    times.edge(&mut c, || "what came before".to_string());
+                }
+                for p in &shares[i] {
+                    match p {
+                        Part::Entries(t, r, state) => lists[*t].play(r.clone(), *state, &mut c, &mut times),
+                        Part::Steps(r, steps) => play_run(lists, &runs[*r], steps.clone(), &mut c, &mut times),
+                    }
+                }
+                *made[i].lock() = Some((c.finish(), times));
+            }
+            Err(e) => gpu::say(2, &format!("a list can't be recorded: {e}")),
+        });
+        self.made.extend(made.into_iter().filter_map(|m| m.into_inner()));
+        BUILT[1].fetch_add(t.elapsed().as_micros() as u32, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// The frame's last list has come: its commands, in order, and the lists (for their memory).
+    pub fn finish(mut self, core: &Core, last: Option<Tape>) -> (Vec<Submission>, Vec<Tape>) {
+        let t = std::time::Instant::now();
+        if let Some(l) = last {
+            self.scan(l);
+        }
+        self.make(core, true);
+        order::frame_over(core, self.counts);
+        // (Where the frame's work ends on the card, for `trail`'s times.)
+        let mut times = trail::times();
+        if times.wanted() {
+            if let Ok(mut c) = core.g.commands() {
+                times.edge(&mut c, || "the frame".to_string());
+                self.made.push((c.finish(), times));
+            }
+        }
+        let (l, times): (Vec<_>, Vec<_>) = self.made.into_iter().unzip();
+        trail::keep(times);
+        BUILT[2].fetch_add(t.elapsed().as_micros() as u32, std::sync::atomic::Ordering::Relaxed);
+        (l, self.lists)
+    }
 }
 
 impl Tape {

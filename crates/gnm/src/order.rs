@@ -183,8 +183,9 @@ impl<'a> Reader<'a> {
     }
 }
 
-/// Puts the steps of each run in order.
-pub fn order(core: &Core, crew: &Crew, lists: &[Tape], runs: &mut [Run]) {
+/// Puts the steps of each run in order. `before`: steps of the frame put in order before these. Returns how many steps there
+/// were, their levels, and how many may write more than is known.
+pub fn order(core: &Core, crew: &Crew, lists: &[Tape], runs: &mut [Run], before: u32) -> [u32; 4] {
     let t = std::time::Instant::now();
     let spent = |i: usize, t: &mut std::time::Instant| {
         SPENT[i].fetch_add(t.elapsed().as_micros() as u32, Relaxed);
@@ -203,7 +204,7 @@ pub fn order(core: &Core, crew: &Crew, lists: &[Tape], runs: &mut [Run]) {
         let (tape, mut l) = (&lists[t as usize], vec![]);
         let s = &tape.steps[s as usize];
         if copies.is_one(s) {
-            Reader { core, kept: &kept, copies: &copies, last: Cell::new((0, &[])) }.look(tape, s, i as u32, &mut l);
+            Reader { core, kept: &kept, copies: &copies, last: Cell::new((0, &[])) }.look(tape, s, before + i as u32, &mut l);
             // (A table with the places, the source, the target.)
             let to = l.iter().find_map(|t| if let Touch::Memory { from, to, how: How::Written } = *t { Some((from, to - from)) } else { None });
             if let Some((to, n)) = to.filter(|x| x.1 <= COPY) {
@@ -212,7 +213,7 @@ pub fn order(core: &Core, crew: &Crew, lists: &[Tape], runs: &mut [Run]) {
                 match from {
                     Some(from) if x.0 == n || x.0 == 0 => {
                         x.0 = n;
-                        x.1.push((i as u32, from));
+                        x.1.push((before + i as u32, from));
                     }
                     // (From where nobody can look: no longer known.)
                     _ => {
@@ -238,7 +239,7 @@ pub fn order(core: &Core, crew: &Crew, lists: &[Tape], runs: &mut [Run]) {
         let reader = Reader { core, kept: &kept, copies: &copies, last: Cell::new((0, &[])) };
         for k in i * PIECE..((i + 1) * PIECE).min(all.len()) {
             let tape = &lists[all[k].0 as usize];
-            let kind = reader.look(tape, &tape.steps[all[k].1 as usize], k as u32, &mut l.touches);
+            let kind = reader.look(tape, &tape.steps[all[k].1 as usize], before + k as u32, &mut l.touches);
             l.ends.push((l.touches.len() as u32, kind));
         }
     });
@@ -249,7 +250,6 @@ pub fn order(core: &Core, crew: &Crew, lists: &[Tape], runs: &mut [Run]) {
         let from = if k == 0 { 0 } else { l.ends[k - 1].0 };
         (&l.touches[from as usize..l.ends[k].0 as usize], l.ends[k].1)
     };
-    copies.over(&core.space);
     drop((copies, kept));
     spent(1, &mut t);
     // Where each run begins among them.
@@ -282,10 +282,16 @@ pub fn order(core: &Core, crew: &Crew, lists: &[Tape], runs: &mut [Run]) {
         }
     });
     spent(2, &mut t);
+    [all.len() as u32, all.len() as u32, counts[0].load(Relaxed), counts[1].load(Relaxed)]
+}
+
+/// A frame's compute work is all in order: what its copies left stays known; its figures.
+pub fn frame_over(core: &Core, counts: [u32; 4]) {
+    core.copies.lock().over(&core.space);
     SPENT[3].fetch_add(1, Relaxed);
-    COUNTS[0].store(all.len() as u32, Relaxed);
-    COUNTS[1].store(counts[0].load(Relaxed), Relaxed);
-    COUNTS[2].store(counts[1].load(Relaxed), Relaxed);
+    COUNTS[0].store(counts[1], Relaxed);
+    COUNTS[1].store(counts[2], Relaxed);
+    COUNTS[2].store(counts[3], Relaxed);
 }
 
 /// Where the reasons go for what waits for what, while they are asked for.

@@ -93,6 +93,9 @@ pub(crate) fn times() -> Times {
     Times((WHOLE.load(Relaxed) > 0).then(Vec::new), COARSE.load(Relaxed))
 }
 impl Times {
+    pub(crate) fn wanted(&self) -> bool {
+        self.0.is_some()
+    }
     /// Where the frame begins or ends.
     pub(crate) fn edge(&mut self, c: &mut Commands, what: impl FnOnce() -> String) {
         let coarse = std::mem::replace(&mut self.1, false);

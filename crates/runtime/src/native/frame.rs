@@ -6,7 +6,7 @@ use gnm::Uploads;
 use gnm::tape::Tape;
 use gnm::gpu::{Access, Buffer, Image, Present, Region, Submission, Surface, Swapchain};
 use parking_lot::{Condvar, Mutex};
-use std::sync::mpsc::SyncSender;
+use std::sync::mpsc::Sender;
 use std::sync::{Arc, OnceLock};
 use std::sync::atomic::{AtomicU64, Ordering::*};
 use std::time::{Duration, Instant};
@@ -43,57 +43,70 @@ fn whole(ctx: u64) -> Option<Tape> {
     Some(l)
 }
 
-/// The frame's lists so far, in the order the game hands them over.
-static LISTS: Mutex<Vec<Tape>> = Mutex::new(Vec::new());
-
-/// One of the game's lists is whole. (Nothing on the processor waits for what it does before the frame is over, so the frame
-/// goes to the card in one piece.)
+/// One of the game's lists is whole: its commands are made at once, on the frame builder's thread. (Nothing on the processor waits
+/// for what it does before the frame is over, so the frame goes to the card in one piece.)
 pub fn submit(ctx: u64) {
-    LISTS.lock().extend(whole(ctx));
+    if let Some(l) = whole(ctx) {
+        send(Message::List(l));
+    }
 }
 
-/// A frame as the game's threads leave it.
+/// What the frame builder is told.
+enum Message {
+    List(Tape),
+    Flip(Whole),
+}
+
+/// A frame's end as the game's threads leave it.
 struct Whole {
-    lists: Vec<Tape>,
+    last: Option<Tape>,
     uploads: Uploads,
     picture: Option<Arc<Image>>,
     buffer: i32,
     arg: i64,
 }
 
-/// The frame's last list. What makes commands of the frame and shows it is a thread of its own (`builder`); the game goes on
-/// with the next meanwhile. It is held up only if two frames are on their way already.
-pub fn flip(ctx: u64, buffer: i32, arg: i64) {
-    let mut lists = std::mem::take(&mut *LISTS.lock());
-    lists.extend(whole(ctx));
-    super::memory::sync();
-    let w = Whole { lists, uploads: core().uploads(), picture: textures::display(buffer).map(|t| t.image.clone()), buffer, arg };
-    mark("the last list is ready", 0);
-    pace();
-    static TO: OnceLock<SyncSender<Whole>> = OnceLock::new();
+/// The frame builder: a thread of its own that makes the commands of each list as it comes, and at the flip those of the last
+/// ones, hands the frame over and shows it. The game goes on meanwhile.
+fn send(m: Message) {
+    static TO: OnceLock<Mutex<Sender<Message>>> = OnceLock::new();
     let to = TO.get_or_init(|| {
-        let (to, from) = std::sync::mpsc::sync_channel::<Whole>(1);
+        let (to, from) = std::sync::mpsc::channel::<Message>();
         std::thread::Builder::new()
             .name("frame builder".into())
             .spawn(move || {
                 crate::log::set_thread_name("frame builder");
-                for w in from {
-                    show(w);
+                let mut frame = gnm::tape::Frame::default();
+                for m in from {
+                    match m {
+                        Message::List(l) => frame.add(core(), l),
+                        Message::Flip(w) => show(w, std::mem::take(&mut frame)),
+                    }
                 }
             })
             .ok();
-        to
+        Mutex::new(to)
     });
-    ENDED.fetch_add(1, Relaxed);
-    if to.send(w).is_err() {
+    if to.lock().send(m).is_err() {
         crate::error!("native: nobody builds the frames any more");
     }
 }
 
-fn show(w: Whole) {
+/// The frame's last list.
+pub fn flip(ctx: u64, buffer: i32, arg: i64) {
+    let last = whole(ctx);
+    super::memory::sync();
+    let w = Whole { last, uploads: core().uploads(), picture: textures::display(buffer).map(|t| t.image.clone()), buffer, arg };
+    mark("the last list is ready", 0);
+    pace();
+    ENDED.fetch_add(1, Relaxed);
+    send(Message::Flip(w));
+}
+
+fn show(w: Whole, f: gnm::tape::Frame) {
     let frame = crate::gpu::FRAMES.load(Relaxed) + 1;
-    let Whole { lists, uploads, picture, buffer, arg } = w;
-    let mut l = core().build(uploads, lists);
+    let Whole { last, uploads, picture, buffer, arg } = w;
+    let mut l = core().build(uploads, f, last);
     mark("commands made", l.len() as u64);
     let shots = shots(frame);
     let mut taken = None;
@@ -274,12 +287,13 @@ fn count(shown: Duration) {
     let built = gnm::tape::BUILT.each_ref().map(|c| c.swap(0, Relaxed));
     let per = |us: u32| us as f32 / 1000.0 / f.len().max(1) as f32;
     crate::info!(
-        "native: {} frames in {:.1} s, ms median {:.2}, 95 % {:.2}, worst {:.2}; building {:.2} (order {:.2}: copies {:.2}, looks {:.2}, levels {:.2}), commands {:.2}; presenting {:.2}; last frame {} draws, {} dispatches, {} passes, {} waits (now {} levels of {} steps, {} of which may touch more than is known), {} lost; pipelines {} made ({} waited for, {} ms; {} joined, {} us each, {} without their parts ready), {} to translate; {} textures, {} of {} MiB of the card's, {} of {} in the game's buffers; told {} + {} KiB a frame at most ({} KiB over), {} KiB copied; the game holds {:?} MiB; decals recorded of all {:?}",
+        "native: {} frames in {:.1} s, ms median {:.2}, 95 % {:.2}, worst {:.2}; building after the flip {:.2}, in all {:.2} (order {:.2}: copies {:.2}, looks {:.2}, levels {:.2}; commands {:.2}); presenting {:.2}; last frame {} draws, {} dispatches, {} passes, {} waits (now {} levels of {} steps, {} of which may touch more than is known), {} lost; pipelines {} made ({} waited for, {} ms; {} joined, {} us each, {} without their parts ready), {} to translate; {} textures, {} of {} MiB of the card's, {} of {} in the game's buffers; told {} + {} KiB a frame at most ({} KiB over), {} KiB copied; the game holds {:?} MiB; decals recorded of all {:?}",
         f.len(),
         (now - s.began).as_secs_f32(),
         at(0.5),
         at(0.95),
         at(1.0),
+        per(built[2]),
         per(built[0] + built[1]),
         per(built[0]),
         per(spent[0]),
