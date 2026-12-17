@@ -34,6 +34,7 @@ pub struct Core {
     crew: crew::Crew,
     /// What the game's copy programs put where, for the order of compute work.
     pub copies: parking_lot::Mutex<order::Copies>,
+    scratch: parking_lot::Mutex<order::Scratch>,
     /// Lists that have been played, for their memory.
     tapes: parking_lot::Mutex<Vec<tape::Tape>>,
     pub programs: &'static programs::Programs,
@@ -52,6 +53,7 @@ impl Core {
             // (The game's own threads keep five busy; a few are enough.)
             crew: crew::Crew::new(std::thread::available_parallelism().map_or(4, |n| n.get()).saturating_sub(6).clamp(1, 7)),
             copies: Default::default(),
+            scratch: Default::default(),
             tapes: Default::default(),
             programs: programs::Programs::new(g),
         })))

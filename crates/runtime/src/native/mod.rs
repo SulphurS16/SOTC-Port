@@ -56,6 +56,7 @@ fn log(level: u8, text: &str) {
 /// Opens the card, shows it the game's memory, makes the window (`title`; None: no window).
 pub fn start(title: Option<&str>) -> Result<(), String> {
     gnm::gpu::set_log(log);
+    gnm::crew::STARTED.set(crate::log::set_thread_name).ok();
     let cache = crate::config::paths().pipeline_cache().with_file_name("native-pipelines.bin");
     let g = gnm::gpu::Gpu::new(&std::fs::read(&cache).unwrap_or_default(), std::env::var("SOTC_VALIDATION").is_ok_and(|v| v == "1"), None)?;
     if g.caps.import == 0 {

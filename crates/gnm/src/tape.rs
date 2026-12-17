@@ -414,6 +414,9 @@ fn play_run(lists: &[Tape], r: &Run, part: Range<usize>, c: &mut Commands, times
     }
 }
 
+/// Microseconds spent putting compute work in order and making commands, since this was last asked.
+pub static BUILT: [std::sync::atomic::AtomicU32; 2] = [const { std::sync::atomic::AtomicU32::new(0) }; 2];
+
 /// Whether compute work is put into a new order (`SOTC_NATIVE_ORDER=0`: as the game has it).
 fn ordering() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -449,7 +452,10 @@ pub fn build(core: &Core, lists: &[Tape]) -> Vec<Submission> {
             open = false;
         }
     }
+    let t = std::time::Instant::now();
     order::order(core, &core.crew, lists, &mut runs);
+    BUILT[0].fetch_add(t.elapsed().as_micros() as u32, std::sync::atomic::Ordering::Relaxed);
+    let t = std::time::Instant::now();
     // Shares of about the same size.
     let mut shares: Vec<Vec<Part>> = vec![];
     let mut room = 0usize;
@@ -489,7 +495,7 @@ pub fn build(core: &Core, lists: &[Tape]) -> Vec<Submission> {
         Ok(mut c) => {
             let mut times = trail::times();
             if i == 0 {
-                times.note(&mut c, || "what came before".to_string());
+                times.edge(&mut c, || "what came before".to_string());
             }
             for p in &shares[i] {
                 match p {
@@ -497,11 +503,15 @@ pub fn build(core: &Core, lists: &[Tape]) -> Vec<Submission> {
                     Part::Steps(r, steps) => play_run(lists, &runs[*r], steps.clone(), &mut c, &mut times),
                 }
             }
+            if i + 1 == shares.len() {
+                times.edge(&mut c, || "the frame".to_string());
+            }
             *made[i].lock() = Some((c.finish(), times));
         }
         Err(e) => gpu::say(2, &format!("a list can't be recorded: {e}")),
     });
     let (l, times): (Vec<_>, Vec<_>) = made.into_iter().filter_map(|m| m.into_inner()).unzip();
+    BUILT[1].fetch_add(t.elapsed().as_micros() as u32, std::sync::atomic::Ordering::Relaxed);
     trail::keep(times);
     l
 }

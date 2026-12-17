@@ -32,6 +32,31 @@ pub struct Run {
 
 /// Steps and levels of the last frame, and steps of which not everything they write is known.
 pub static COUNTS: [AtomicU32; 3] = [const { AtomicU32::new(0) }; 3];
+/// Microseconds spent on the frames since this was last asked: following copies, looking at steps, putting them on levels; and
+/// how many frames that was.
+pub static SPENT: [AtomicU32; 4] = [const { AtomicU32::new(0) }; 4];
+
+/// Lists kept from frame to frame: making them anew on several threads at once costs more than filling them.
+#[derive(Default)]
+pub struct Scratch {
+    all: Vec<(u32, u32)>,
+    pieces: Vec<Mutex<Looked>>,
+    firsts: Vec<usize>,
+}
+
+/// The same for each thread that puts steps on levels.
+#[derive(Default)]
+struct Levels {
+    cuts: Vec<u64>,
+    images: Vec<u64>,
+    last: Vec<Last>,
+    found: Vec<(u32, u32, How)>,
+    ends: Vec<usize>,
+    epochs: Vec<u32>,
+}
+thread_local! {
+    static LEVELS: std::cell::RefCell<Levels> = std::cell::RefCell::default();
+}
 
 /// What some steps touch, one after another.
 #[derive(Default)]
@@ -160,7 +185,17 @@ impl<'a> Reader<'a> {
 
 /// Puts the steps of each run in order.
 pub fn order(core: &Core, crew: &Crew, lists: &[Tape], runs: &mut [Run]) {
-    let all: Vec<(u32, u32)> = runs.iter().flat_map(|r| r.steps.iter().map(|s| (s.0, s.1))).collect();
+    let t = std::time::Instant::now();
+    let spent = |i: usize, t: &mut std::time::Instant| {
+        SPENT[i].fetch_add(t.elapsed().as_micros() as u32, Relaxed);
+        *t = std::time::Instant::now();
+    };
+    let mut t = t;
+    let mut scratch = core.scratch.lock();
+    let Scratch { all, pieces, firsts } = &mut *scratch;
+    all.clear();
+    all.extend(runs.iter().flat_map(|r| r.steps.iter().map(|s| (s.0, s.1))));
+    let all = &*all;
     let kept = core.arena.kept();
     let mut copies = core.copies.lock();
     // The copies first: others may find their tables there.
@@ -188,36 +223,54 @@ pub fn order(core: &Core, crew: &Crew, lists: &[Tape], runs: &mut [Run]) {
             }
         }
     }
+    spent(0, &mut t);
     // What each touches, on all threads.
-    let pieces: Vec<Mutex<Looked>> = (0..all.len().div_ceil(PIECE)).map(|_| Default::default()).collect();
-    crew.run(pieces.len(), &|i| {
-        let mut l = Looked::default();
+    let n = all.len().div_ceil(PIECE);
+    if pieces.len() < n {
+        pieces.resize_with(n, Default::default);
+    }
+    let pieces = &pieces[..n];
+    crew.run(n, &|i| {
+        let mut g = pieces[i].lock();
+        let l = &mut *g;
+        l.touches.clear();
+        l.ends.clear();
         let reader = Reader { core, kept: &kept, copies: &copies, last: Cell::new((0, &[])) };
         for k in i * PIECE..((i + 1) * PIECE).min(all.len()) {
             let tape = &lists[all[k].0 as usize];
             let kind = reader.look(tape, &tape.steps[all[k].1 as usize], k as u32, &mut l.touches);
             l.ends.push((l.touches.len() as u32, kind));
         }
-        *pieces[i].lock() = l;
     });
-    let pieces: Vec<Looked> = pieces.into_iter().map(|p| p.into_inner()).collect();
+    // SAFETY: nobody writes them any more while these live.
+    let pieces: Vec<&Looked> = pieces.iter().map(|p| unsafe { &*p.data_ptr() }).collect();
     let touches = |i: usize| {
-        let (l, k) = (&pieces[i / PIECE], i % PIECE);
+        let (l, k) = (pieces[i / PIECE], i % PIECE);
         let from = if k == 0 { 0 } else { l.ends[k - 1].0 };
         (&l.touches[from as usize..l.ends[k].0 as usize], l.ends[k].1)
     };
     copies.over(&core.space);
     drop((copies, kept));
+    spent(1, &mut t);
     // Where each run begins among them.
-    let mut firsts = vec![0];
+    firsts.clear();
+    firsts.push(0);
     for r in runs.iter() {
         firsts.push(firsts[firsts.len() - 1] + r.steps.len());
     }
+    let firsts = &*firsts;
     let runs: Vec<Mutex<&mut Run>> = runs.iter_mut().map(Mutex::new).collect();
     let counts = [const { AtomicU32::new(0) }; 2];
     crew.run(runs.len(), &|i| {
         let mut r = runs[i].lock();
-        let levels = levels(core, &r.steps.iter().map(|s| s.2).collect::<Vec<_>>(), &|k| touches(firsts[i] + k));
+        let levels = LEVELS.with_borrow_mut(|x| {
+            x.epochs.clear();
+            x.epochs.extend(r.steps.iter().map(|s| s.2));
+            let epochs = std::mem::take(&mut x.epochs);
+            let l = levels(core, x, &epochs, &|k| touches(firsts[i] + k));
+            x.epochs = epochs;
+            l
+        });
         let mut l: Vec<(u32, usize, usize)> = r.steps.iter().enumerate().map(|(k, s)| (levels[k], lists[s.0 as usize].steps[s.1 as usize].place(), k)).collect();
         // (Steps of one program together: each change of program costs.)
         l.sort_unstable();
@@ -228,6 +281,8 @@ pub fn order(core: &Core, crew: &Crew, lists: &[Tape], runs: &mut [Run]) {
             why(core, lists, &r, &levels, &|k| touches(firsts[i] + k), &mut w.lock());
         }
     });
+    spent(2, &mut t);
+    SPENT[3].fetch_add(1, Relaxed);
     COUNTS[0].store(all.len() as u32, Relaxed);
     COUNTS[1].store(counts[0].load(Relaxed), Relaxed);
     COUNTS[2].store(counts[1].load(Relaxed), Relaxed);
@@ -288,13 +343,15 @@ const HOWS: [How; 4] = [How::Read, How::Added, How::Appended, How::Written];
 
 /// The level of each step, from 1 on. `epochs`: how many of the game's waits lie before each; `touches`: what each touches, and
 /// what it is.
-fn levels<'a>(core: &Core, epochs: &[u32], touches: &dyn Fn(usize) -> (&'a [Touch], Kind)) -> Vec<u32> {
+fn levels<'a>(core: &Core, x: &mut Levels, epochs: &[u32], touches: &dyn Fn(usize) -> (&'a [Touch], Kind)) -> Vec<u32> {
     let n = epochs.len();
     if n == 1 {
         return vec![1];
     }
     // Only what is written can make a step wait: memory cut at the ends of all that is written, and the images written.
-    let (mut cuts, mut images) = (vec![], vec![]);
+    let Levels { cuts, images, last, found, ends, .. } = x;
+    cuts.clear();
+    images.clear();
     for k in 0..n {
         for t in touches(k).0 {
             match *t {
@@ -321,11 +378,10 @@ fn levels<'a>(core: &Core, epochs: &[u32], touches: &dyn Fn(usize) -> (&'a [Touc
             Err(_) => 0..0,
         },
     };
-    let mut last = vec![Last::default(); parts + images.len()];
+    last.clear();
+    last.resize(parts + images.len(), Last::default());
     let mut out = vec![0u32; n];
     let (mut floor, mut top) = (0, 0);
-    let mut found: Vec<(u32, u32, How)> = vec![];
-    let mut ends = vec![];
     let mut i = 0;
     while i < n {
         // All steps up to the game's next wait see what came before them, not each other.
@@ -352,7 +408,7 @@ fn levels<'a>(core: &Core, epochs: &[u32], touches: &dyn Fn(usize) -> (&'a [Touc
             top = top.max(after + 1);
         }
         let mut from = 0;
-        for (k, &to) in (i..end).zip(&ends) {
+        for (k, &to) in (i..end).zip(ends.iter()) {
             for &(a, b, how) in &found[from..to] {
                 for x in &mut last[a as usize..b as usize] {
                     let x = &mut x.0[how as usize];

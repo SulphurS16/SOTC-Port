@@ -74,7 +74,11 @@ pub fn control(line: &str) {
         // What each part of a frame takes the card, over a few frames, into times.txt.
         Some("times") => TIMES.store(1, Relaxed),
         // What a frame takes the card as it really runs, pass by pass and level by level, for a few frames, into levels.txt.
-        Some("levels") => WHOLE.store(1, Relaxed),
+        Some("levels") => {
+            // (`levels frame`: only where each frame begins and ends, which holds nothing up.)
+            gnm::trail::COARSE.store(w.next() == Some("frame"), Relaxed);
+            WHOLE.store(1, Relaxed);
+        }
         // What the levels of one frame's compute work wait for, into order.txt.
         Some("order") => {
             gnm::trail::WHOLE.fetch_add(2, Relaxed);

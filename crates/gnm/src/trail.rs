@@ -84,16 +84,24 @@ pub fn take_times(g: &Gpu) -> Vec<(f64, u32, String)> {
 /// Frames built while this isn't zero take them, and count it down.
 pub static WHOLE: AtomicU32 = AtomicU32::new(0);
 static FRAMES: Mutex<Vec<Vec<(u32, String)>>> = Mutex::new(Vec::new());
+/// Only the frame's beginning and end are taken (they hold nothing up).
+pub static COARSE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// Those of one list of commands; None: not wanted now.
 #[derive(Default)]
-pub struct Times(Option<Vec<(u32, String)>>);
+pub struct Times(Option<Vec<(u32, String)>>, bool);
 pub(crate) fn times() -> Times {
-    Times((WHOLE.load(Relaxed) > 0).then(Vec::new))
+    Times((WHOLE.load(Relaxed) > 0).then(Vec::new), COARSE.load(Relaxed))
 }
 impl Times {
+    /// Where the frame begins or ends.
+    pub(crate) fn edge(&mut self, c: &mut Commands, what: impl FnOnce() -> String) {
+        let coarse = std::mem::replace(&mut self.1, false);
+        self.note(c, what);
+        self.1 = coarse;
+    }
     #[inline]
     pub(crate) fn note(&mut self, c: &mut Commands, what: impl FnOnce() -> String) {
-        if let Some(l) = &mut self.0 {
+        if let (Some(l), false) = (&mut self.0, self.1) {
             if let Some(q) = c.gpu().query(gpu::Query::Time) {
                 c.note_time(q);
                 l.push((q, what()));

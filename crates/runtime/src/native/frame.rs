@@ -76,6 +76,7 @@ pub fn flip(ctx: u64, buffer: i32, arg: i64) {
         std::thread::Builder::new()
             .name("frame builder".into())
             .spawn(move || {
+                crate::log::set_thread_name("frame builder");
                 for w in from {
                     show(w);
                 }
@@ -269,13 +270,22 @@ fn count(shown: Duration) {
     let (used, held) = core().g.memory_used();
     let told = core().frames().map_or(([0; 2], 0), |f| f.used());
     let steps = gnm::order::COUNTS.each_ref().map(|c| c.load(Relaxed));
+    let spent = gnm::order::SPENT.each_ref().map(|c| c.swap(0, Relaxed));
+    let built = gnm::tape::BUILT.each_ref().map(|c| c.swap(0, Relaxed));
+    let per = |us: u32| us as f32 / 1000.0 / f.len().max(1) as f32;
     crate::info!(
-        "native: {} frames in {:.1} s, ms median {:.2}, 95 % {:.2}, worst {:.2}; presenting {:.2}; last frame {} draws, {} dispatches, {} passes, {} waits (now {} levels of {} steps, {} of which may touch more than is known), {} lost; pipelines {} made ({} waited for, {} ms), {} to translate; {} textures, {} of {} MiB of the card's, {} of {} in the game's buffers; told {} + {} KiB a frame at most ({} KiB over), {} KiB copied; the game holds {:?} MiB; decals recorded of all {:?}",
+        "native: {} frames in {:.1} s, ms median {:.2}, 95 % {:.2}, worst {:.2}; building {:.2} (order {:.2}: copies {:.2}, looks {:.2}, levels {:.2}), commands {:.2}; presenting {:.2}; last frame {} draws, {} dispatches, {} passes, {} waits (now {} levels of {} steps, {} of which may touch more than is known), {} lost; pipelines {} made ({} waited for, {} ms), {} to translate; {} textures, {} of {} MiB of the card's, {} of {} in the game's buffers; told {} + {} KiB a frame at most ({} KiB over), {} KiB copied; the game holds {:?} MiB; decals recorded of all {:?}",
         f.len(),
         (now - s.began).as_secs_f32(),
         at(0.5),
         at(0.95),
         at(1.0),
+        per(built[0] + built[1]),
+        per(built[0]),
+        per(spent[0]),
+        per(spent[1]),
+        per(spent[2]),
+        per(built[1]),
         s.shown.as_secs_f32() * 1e3 / f.len() as f32,
         k.draws,
         k.dispatches,
