@@ -144,7 +144,7 @@ pub struct Programs {
     pub parts_waited: AtomicUsize,
     /// Microseconds spent making pipelines: translating and finding modules, making parts; variants translated, and their
     /// microseconds.
-    pub spent: [AtomicU64; 4],
+    pub spent: [AtomicU64; 7],
 }
 
 const PIXEL_PART: u8 = 0;
@@ -518,6 +518,12 @@ impl Programs {
         let m = self.timed(p, &v, "variant").map(|x| x.1.unwrap()).map_err(|e| gpu::say(2, &format!("{}: {e}", p.name))).ok();
         self.spent[2].fetch_add(1, Relaxed);
         self.spent[3].fetch_add(t.elapsed().as_micros() as u64, Relaxed);
+        // (Why: inputs the vertex program doesn't hand over, targets of the other kind of number, a counted draw's pointer.)
+        for (i, why) in [missing != 0, flip != 0, record != NO_RECORD].into_iter().enumerate() {
+            if why {
+                self.spent[4 + i].fetch_add(1, Relaxed);
+            }
+        }
         self.variants.lock().entry(k).or_insert_with(|| Box::leak(Box::new(m))).as_ref()
     }
 
