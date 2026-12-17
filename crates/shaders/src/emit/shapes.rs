@@ -209,26 +209,26 @@ fn made_for_address(code: &[Inst], next: &[[Option<usize>; 2]], at: usize, reg: 
 }
 
 fn shape(code: &[Inst], at: &[usize], cubes: &[(usize, u16)]) -> Shape {
-    let arrays = at.iter().any(|&k| code[k].mimg_da());
-    if arrays {
-        // A cube's face comes from v_cubeid, straight or (an array of cubes) with the element's number added.
-        for &k in at {
-            let i = &code[k];
-            if i.op < 32 {
-                continue;
+    // A cube's face comes from v_cubeid, straight or (an array of cubes) with the element's number added. (Not every compiler
+    // marks a cube's read as one of an array: RenderSpecularIBL's probes, whose description is picked while running, aren't.)
+    for &k in at {
+        let i = &code[k];
+        if i.op < 32 {
+            continue;
+        }
+        let face = i.mem_vaddr() + 256 + lead(i) + 2;
+        if let Some(w) = writer(code, k, face) {
+            let from_cube = |reg: u16, before: usize| cubes.iter().any(|&(c, r)| r == reg && c < before && writer(code, before, reg) == Some(c));
+            if code[w].enc == Enc::Vop3 && code[w].op == 0x144 {
+                return Shape::Cube;
             }
-            let face = i.mem_vaddr() + 256 + lead(i) + 2;
-            if let Some(w) = writer(code, k, face) {
-                let from_cube = |reg: u16, before: usize| cubes.iter().any(|&(c, r)| r == reg && c < before && writer(code, before, reg) == Some(c));
-                if code[w].enc == Enc::Vop3 && code[w].op == 0x144 {
-                    return Shape::Cube;
-                }
-                let srcs = reads(&code[w]);
-                if srcs.iter().any(|s| from_cube(s.0, w)) {
-                    return if matches!(code[w].enc, Enc::Vop1) { Shape::Cube } else { Shape::CubeArray };
-                }
+            let srcs = reads(&code[w]);
+            if srcs.iter().any(|s| from_cube(s.0, w)) {
+                return if matches!(code[w].enc, Enc::Vop1) { Shape::Cube } else { Shape::CubeArray };
             }
         }
+    }
+    if at.iter().any(|&k| code[k].mimg_da()) {
         return Shape::D2Array;
     }
     // Two or three coordinates: the third is there if the register after the second was made for it, in most of the uses.

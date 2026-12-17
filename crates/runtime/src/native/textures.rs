@@ -71,15 +71,18 @@ pub fn id(texture: u64) -> u32 {
     unsafe { rd(texture + COLOR + 24) }
 }
 
-/// Gives a texture just made by the engine its native half: one of its own, or a look at its parent's.
-fn adopt(texture: u64, parent: Option<u64>, name: &str, use_: Option<Use>, beside: bool) -> u32 {
+/// Gives a texture just made by the engine its native half: one of its own, or a look at its parent's. `mips`: the levels the
+/// engine asked for, where its description names fewer (a target's names the one drawn to).
+fn adopt(texture: u64, parent: Option<u64>, name: &str, use_: Option<Use>, beside: bool, mips: u32) -> u32 {
     if texture == 0 {
         return 0;
     }
     // SAFETY: an engine's texture, whole: its maker has just returned.
     unsafe {
         let w: [u32; 8] = rd(texture + TEXTURE);
-        let t = sharp::Texture::read(&w);
+        let mut t = sharp::Texture::read(&w);
+        // (The levels that compute programs fill later, the water's displacement for one, have views of their own.)
+        t.last_mip = t.last_mip.max(mips.clamp(1, 16) - 1);
         let made = match parent {
             Some(p) => core().textures.view(name, id(p), t),
             None => {
@@ -118,7 +121,7 @@ extern "sysv64" fn create(w: u32, h: u32, depth: u32, layers: u32, mips: u32, fo
     // SAFETY: a C string of the game's, or none.
     let name = if name == 0 { "a texture".into() } else { unsafe { std::ffi::CStr::from_ptr(name as *const _) }.to_string_lossy() };
     // (The one depth target that compute programs write.)
-    adopt(t, None, &name, None, name.contains("MainDepth_HalfRes"));
+    adopt(t, None, &name, None, name.contains("MainDepth_HalfRes"), mips);
     t
 }
 
@@ -126,7 +129,7 @@ extern "sysv64" fn from_file(stream: u64, size: u64, c: u64, heap: u64) -> u64 {
     let Some(f) = own::from_file() else { return 0 };
     let t = f(stream, size, c, heap_for_pixels(heap));
     if t != 0 {
-        let id = adopt(t, None, "a file's texture", Some(Use::File), false);
+        let id = adopt(t, None, "a file's texture", Some(Use::File), false, 1);
         // SAFETY: the file's small levels lie in memory now; they are the ones its T# shows.
         unsafe {
             let w3: u32 = rd(t + TEXTURE + 12);
@@ -150,7 +153,7 @@ unsafe fn upload(id: u32, pixels: u64, first: u32, last: u32) {
 extern "sysv64" fn view(parent: u64, desc: u64) -> u64 {
     let Some(f) = own::view() else { return 0 };
     let t = f(parent, desc);
-    adopt(t, Some(parent), "a view", None, false);
+    adopt(t, Some(parent), "a view", None, false, 1);
     t
 }
 
@@ -159,7 +162,7 @@ extern "sysv64" fn alias(parent: u64, samples: u32, w: u32, h: u32, depth: u32) 
     let t = f(parent, samples, w, h, depth);
     // SAFETY: the engine's textures.
     let same = unsafe { rd::<[u32; 2]>(parent + WIDTH) } == [w, h];
-    adopt(t, same.then_some(parent), "an alias", None, false);
+    adopt(t, same.then_some(parent), "an alias", None, false, 1);
     t
 }
 
