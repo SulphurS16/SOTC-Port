@@ -2,8 +2,8 @@
 //! With `SOTC_NATIVE_CHECK=1` the contents of those that never change are checked again and again, to find who writes where it
 //! shouldn't.
 
-use super::patch::{own, rd};
-use parking_lot::Mutex;
+use super::patch::{base, own, rd, wr};
+use parking_lot::{Mutex, RwLock};
 use std::collections::BTreeMap;
 use std::sync::OnceLock;
 
@@ -15,8 +15,56 @@ const ARGUMENTS: u32 = 0x20;
 const BORROWED: u32 = 0x800;
 
 own! {
-    create(also): 0x8be60, fn(u64, u32, u32, u32, u32, u64, u64), create;
+    create(also): 0x8be60, fn(u64, u32, u32, u32, u32, u64, u64), create_from;
     release(also): 0x8bdb0, fn(u64), release;
+    free_later(also): 0x90300, fn(u64, u64) -> u64, free_later;
+}
+
+/// Whether buffers go to video memory (`SOTC_NATIVE_VRAM=0`: they stay where the game puts them).
+fn moving() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("SOTC_NATIVE_VRAM").is_ok_and(|v| v == "0"))
+}
+
+/// Functions of the game whose buffers its own code goes on writing, though it says nothing of it: the table of a mesh's
+/// streams (0x192970 to 0x192cc0 put another stream in). (Every function that takes a buffer's address was read for this; what
+/// was missed shows in the log: `touched`.)
+const STILL_WRITTEN: [(u32, u32); 1] = [(0x192880, 0x192970)];
+
+/// Those that stay in the processor's memory, by who makes them: how many, how much in all, the largest (`native makers`).
+static OTHERS: Mutex<BTreeMap<(u32, u32, u32), (u64, u64, u64)>> = Mutex::new(BTreeMap::new());
+pub fn makers() {
+    for ((from, flags, stride), (n, all, most)) in OTHERS.lock().iter() {
+        crate::info!("native: maker +{from:#x} flags {flags:#x} stride {stride}: {n} buffers, {} KiB in all, the largest {} KiB", all >> 10, most >> 10);
+    }
+}
+
+/// Who lays buffers over arrays that the card goes on writing: the world's sections (bounds and states of their instances,
+/// arguments of their draws), which keep one memory under several buffers. The card gets a copy of each array; the engine's
+/// own pointers stay what they are.
+const WRITTEN_ARRAYS: [(u32, u32); 2] = [(0x19aad0, 0x19af20), (0x1af960, 0x1afc40)];
+/// Those arrays: where they begin -> bytes, the card's copy.
+static TWINS: RwLock<BTreeMap<u64, (u64, u64)>> = RwLock::new(BTreeMap::new());
+
+/// Where the card finds an address of the game's.
+pub fn twin(a: u64) -> u64 {
+    TWINS.read().range(..=a).next_back().filter(|(b, t)| a - **b < t.0).map_or(a, |(b, t)| t.1 + (a - b))
+}
+
+/// The buffers in video memory: who made them, with which flags, how large.
+static MOVED: Mutex<BTreeMap<u64, (u32, u32, u32)>> = Mutex::new(BTreeMap::new());
+
+/// The processor touched an address that only the card has: said, and given a page of zeros there, so that the game goes on.
+/// (From the exception handler. Nothing of this should ever happen: what it reads is wrong, and what it writes is lost.)
+pub fn touched(address: u64, write: bool, at: String) -> bool {
+    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
+    if !(gnm::arena::START..gnm::arena::END).contains(&address) {
+        return false;
+    }
+    let whose = MOVED.try_lock().and_then(|m| m.range(..=address).next_back().map(|(a, x)| format!("{:#x} in {a:#x}, {} bytes, flags {:#x}, made at +{:#x}", address - a, x.2, x.1, x.0)));
+    crate::error!("native: {at} {} {address:#x}, which only the card has ({})", if write { "writes" } else { "reads" }, whose.unwrap_or_default());
+    // SAFETY: addresses nobody else uses.
+    !unsafe { VirtualAlloc((address & !0xFFFF) as _, 0x10000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) }.is_null()
 }
 
 /// Every buffer made, by its address, for `native peek` (while checking).
@@ -44,9 +92,64 @@ fn sum(a: u64, n: u64) -> u64 {
     w.iter().fold(0x1234_5678u64, |h, v| (h ^ v).wrapping_mul(0x9E37_79B9_7F4A_7C15).rotate_left(27))
 }
 
-extern "sysv64" fn create(buffer: u64, kind: u32, stride: u32, count: u32, flags: u32, data: u64, name: u64) {
-    if let Some(f) = own::create() {
-        f(buffer, kind, stride, count, flags, data, name);
+/// As the engine calls it, with the place of the call added.
+#[unsafe(naked)]
+extern "sysv64" fn create_from(buffer: u64, kind: u32, stride: u32, count: u32, flags: u32, data: u64, name: u64) {
+    core::arch::naked_asm!("mov rax, [rsp]", "mov r10, [rsp + 8]", "sub rsp, 8", "push rax", "push r10", "call {}", "add rsp, 24", "ret", sym create)
+}
+
+/// The engine makes a buffer. What gets its data now and keeps it, or is written by the card only, goes to video memory: the
+/// engine's own function is told the memory is there already, and nothing of it is in the processor's.
+extern "sysv64" fn create(buffer: u64, kind: u32, stride: u32, count: u32, flags: u32, data: u64, name: u64, from: u64) {
+    let Some(f) = own::create() else { return };
+    let from = from.wrapping_sub(base()) as u32;
+    let bytes = stride as u64 * count as u64;
+    if moving() && !STILL_WRITTEN.iter().any(|r| (r.0..r.1).contains(&from)) && flags & (READ_BACK | PER_FRAME | BORROWED) == 0 && (data != 0 || flags & (WRITTEN | ARGUMENTS) != 0) && bytes != 0 {
+        let c = super::core();
+        if let Some(a) = c.arena.take(&c.space, bytes) {
+            if data != 0 {
+                // SAFETY: the caller's data, as many bytes as it says.
+                if let Err(e) = c.arena.put(a, unsafe { std::slice::from_raw_parts(data as *const u8, bytes as usize) }) {
+                    crate::error!("native: a buffer of {bytes} bytes isn't filled: {e}");
+                }
+            } else {
+                c.arena.zero(a, bytes);
+            }
+            f(buffer, kind, stride, count, flags | BORROWED, a, name);
+            // SAFETY: the engine's buffer: its memory, which it gives back through `free_later`, and its flags.
+            unsafe {
+                wr(buffer + 0x10, a);
+                wr(buffer + 0x18, flags);
+            }
+            MOVED.lock().insert(a, (from, flags, bytes as u32));
+            return;
+        }
+    }
+    if moving() && flags & BORROWED != 0 && flags & WRITTEN != 0 && bytes != 0 && WRITTEN_ARRAYS.iter().any(|r| (r.0..r.1).contains(&from)) {
+        let mut a = twin(data);
+        if a == data {
+            let c = super::core();
+            if let Some(t) = c.arena.take(&c.space, bytes) {
+                // SAFETY: the engine's array, as many bytes as it says.
+                match c.arena.put(t, unsafe { std::slice::from_raw_parts(data as *const u8, bytes as usize) }) {
+                    Ok(()) => {
+                        TWINS.write().insert(data, (bytes, t));
+                        MOVED.lock().insert(t, (from, flags, bytes as u32));
+                        a = t;
+                    }
+                    Err(e) => crate::error!("native: an array of {bytes} bytes isn't copied: {e}"),
+                }
+            }
+        }
+        return f(buffer, kind, stride, count, flags, a, name);
+    }
+    f(buffer, kind, stride, count, flags, data, name);
+    {
+        let mut m = OTHERS.lock();
+        let x = m.entry((from, flags, stride)).or_default();
+        x.0 += 1;
+        x.1 += bytes;
+        x.2 = x.2.max(bytes);
     }
     if checking() {
         // SAFETY: as below.
@@ -63,6 +166,23 @@ extern "sysv64" fn create(buffer: u64, kind: u32, stride: u32, count: u32, flags
             KNOWN.lock().insert(a, Known { bytes, kind, sum: sum(a, bytes), name });
         }
     }
+}
+
+/// Memory of the card's to be freed some frames later.
+extern "sysv64" fn free_later(backend: u64, p: u64) -> u64 {
+    if super::core().arena.has(p) {
+        MOVED.lock().remove(&p);
+        super::core().arena.give(p);
+        return 0;
+    }
+    let known = TWINS.read().contains_key(&p);
+    if known {
+        if let Some((_, t)) = TWINS.write().remove(&p) {
+            MOVED.lock().remove(&t);
+            super::core().arena.give(t);
+        }
+    }
+    own::free_later().map_or(0, |f| f(backend, p))
 }
 
 extern "sysv64" fn release(buffer: u64) {

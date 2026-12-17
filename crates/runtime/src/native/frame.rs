@@ -46,7 +46,6 @@ pub fn submit(ctx: u64) {
 
 /// The frame's last list, then the picture.
 pub fn flip(ctx: u64, buffer: i32, arg: i64) {
-    let g = core().g;
     let mut l = whole(ctx);
     let frame = crate::gpu::FRAMES.load(Relaxed) + 1;
     let picture = textures::display(buffer).map(|t| t.image.clone());
@@ -76,9 +75,9 @@ pub fn flip(ctx: u64, buffer: i32, arg: i64) {
     }
     super::look::save(looks, n);
     super::look::trace(n);
+    super::look::times(n);
     super::buffers::check(frame);
-    core().textures.frame();
-    g.collect();
+    core().frame();
     crate::gpu::FRAMES.store(frame, Relaxed);
     crate::hle::libs::videoout::native_flip(buffer, arg);
     count(shown);
@@ -212,8 +211,9 @@ fn count(shown: Duration) {
     let at = |q: f32| f[((f.len() - 1) as f32 * q) as usize];
     let k = s.counts;
     let (used, held) = core().g.memory_used();
+    let told = core().frames().map_or((0, 0), |f| f.used());
     crate::info!(
-        "native: {} frames in {:.1} s, ms median {:.2}, 95 % {:.2}, worst {:.2}; presenting {:.2}; last frame {} draws, {} dispatches, {} passes, {} waits, {} lost; pipelines {} made ({} waited for, {} ms), {} to translate; {} textures, {}/{} MiB of the card's",
+        "native: {} frames in {:.1} s, ms median {:.2}, 95 % {:.2}, worst {:.2}; presenting {:.2}; last frame {} draws, {} dispatches, {} passes, {} waits, {} lost; pipelines {} made ({} waited for, {} ms), {} to translate; {} textures, {} of {} MiB of the card's, {} of {} in the game's buffers; told {} KiB a frame at most ({} KiB over), {} KiB copied; the game holds {:?} MiB",
         f.len(),
         (now - s.began).as_secs_f32(),
         at(0.5),
@@ -231,7 +231,13 @@ fn count(shown: Duration) {
         p.waiting(),
         core().textures.len(),
         used >> 20,
-        held >> 20
+        held >> 20,
+        core().arena.used().0 >> 20,
+        core().arena.used().1 >> 20,
+        told.0 >> 10,
+        told.1 >> 10,
+        super::memory::copied() >> 10,
+        super::memory::held()
     );
     *s = Second { began: now, last: now, frames: vec![], shown: Duration::ZERO, counts: k, waited };
 }

@@ -369,7 +369,7 @@ extern "sysv64" fn draw(ctx: u64, count: u32, _modifier: u32) {
 }
 extern "sysv64" fn arguments(ctx: u64, _compute: u32, address: u64) {
     if let Some(c) = cx(ctx) {
-        c.arguments(address & !7);
+        c.arguments(super::buffers::twin(address & !7));
     }
 }
 extern "sysv64" fn draw_indexed_indirect(ctx: u64, offset: u32) {

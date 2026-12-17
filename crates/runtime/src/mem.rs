@@ -266,6 +266,18 @@ pub fn reserve_guest_range() -> Result<(), String> {
     }
     if p.is_null() {
         p = unsafe { VirtualAlloc(GUEST_BASE as _, size, MEM_RESERVE, PAGE_NOACCESS) };
+        // (For the native renderer in three parts: the middle one, where memory of the card's kind goes, is watched.)
+        if !p.is_null() && crate::native::on() {
+            use crate::native::memory::{CARD, CARD_END};
+            for (a, b, watch) in [(GUEST_BASE, CARD, 0), (CARD, CARD_END, MEM_WRITE_WATCH), (CARD_END, GUEST_END, 0)] {
+                if a == GUEST_BASE {
+                    unsafe { VirtualFree(p, 0, MEM_RELEASE) };
+                }
+                if unsafe { VirtualAlloc(a as _, (b - a) as usize, MEM_RESERVE | watch, PAGE_NOACCESS) }.is_null() {
+                    return Err(format!("reserving {a:#x}-{b:#x} failed (error {})", last_error()));
+                }
+            }
+        }
     }
     if !p.is_null() {
         // The module window, with the same write-watch mode as the main range.

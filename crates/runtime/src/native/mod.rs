@@ -21,6 +21,10 @@ pub fn on() -> bool {
     *ON.get_or_init(|| std::env::args().any(|a| a == "--native"))
 }
 
+fn window(a: u64) -> usize {
+    (a >> 32) as usize % gnm::shaders::WINDOWS as usize
+}
+
 static CORE: OnceLock<&'static gnm::Core> = OnceLock::new();
 fn core() -> &'static gnm::Core {
     CORE.get().expect("the native renderer isn't started")
@@ -53,7 +57,7 @@ pub fn start(title: Option<&str>) -> Result<(), String> {
     if g.caps.import == 0 {
         return Err(format!("{} can't read the game's memory where it lies (VK_EXT_external_memory_host)", g.caps.name));
     }
-    let core = gnm::Core::new(g)?;
+    let core = gnm::Core::new(g, window(memory::START)..=window(memory::CARD_END))?;
     CORE.set(core).map_err(|_| "started twice")?;
     core.programs.remember(cache.with_file_name("native-images.txt"));
     memory::hold(core)?;
@@ -81,6 +85,11 @@ pub fn install(p: &mut crate::patch::Patcher) {
 /// The control command `native ...`.
 pub fn control(line: &str) {
     if CORE.get().is_some() { look::control(line) } else { crate::warn!("native: not on in this run") }
+}
+
+/// The processor touched memory that isn't there: whether that was ours, and can go on.
+pub fn touched(address: u64, write: bool, at: String) -> bool {
+    CORE.get().is_some() && buffers::touched(address, write, at)
 }
 
 /// What a run that stands still may be waiting for.
@@ -130,6 +139,10 @@ mod waits {
         }
         if let Some(f) = own::frame_over() {
             f(backend, p);
+        }
+        // (The engine's own memory of a frame has just moved on.)
+        if let Some(f) = super::core().frames() {
+            f.next();
         }
     }
 }

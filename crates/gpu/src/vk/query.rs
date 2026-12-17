@@ -14,7 +14,8 @@ pub enum Query {
     Time,
 }
 
-const COUNT: u32 = 512;
+/// How many of each.
+const COUNTS: [u32; 2] = [512, 16384];
 
 pub(crate) struct Queries {
     pools: [vk::QueryPool; 2],
@@ -24,13 +25,13 @@ pub(crate) struct Queries {
 
 impl Queries {
     pub fn new(dev: &ash::Device) -> Result<Queries, String> {
-        let make = |ty| err("queries", unsafe { dev.create_query_pool(&vk::QueryPoolCreateInfo::default().query_type(ty).query_count(COUNT), None) });
-        let pools = [make(vk::QueryType::OCCLUSION)?, make(vk::QueryType::TIMESTAMP)?];
-        for p in pools {
+        let make = |ty, n| err("queries", unsafe { dev.create_query_pool(&vk::QueryPoolCreateInfo::default().query_type(ty).query_count(n), None) });
+        let pools = [make(vk::QueryType::OCCLUSION, COUNTS[0])?, make(vk::QueryType::TIMESTAMP, COUNTS[1])?];
+        for (p, n) in pools.iter().zip(COUNTS) {
             // SAFETY: new pools, unused.
-            unsafe { dev.reset_query_pool(p, 0, COUNT) };
+            unsafe { dev.reset_query_pool(*p, 0, n) };
         }
-        Ok(Queries { pools, free: Mutex::new([(0..COUNT).collect(), (0..COUNT).collect()]) })
+        Ok(Queries { pools, free: Mutex::new(COUNTS.map(|n| (0..n).collect())) })
     }
 }
 

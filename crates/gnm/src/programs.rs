@@ -212,8 +212,7 @@ impl Programs {
     /// again. True: it was.
     pub fn settle(&self, p: &'static Program, user: &[u32], space: &crate::space::Space) -> bool {
         let Some(s) = self.shader(p) else { return false };
-        // SAFETY: the game's memory, where the card is shown it.
-        let read = |a: u64| if a & 3 == 0 && space.find(a).is_some() { Some(unsafe { std::ptr::read_volatile(a as *const u32) }) } else { None };
+        let read = |a: u64| space.read(a);
         let (mut wrong, mut empty) = (vec![], false);
         for x in &s.sources {
             match x.look(user, &read) {

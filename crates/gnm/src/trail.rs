@@ -38,15 +38,46 @@ pub fn take_trace(space: &crate::space::Space) -> Vec<String> {
     let l = std::mem::take(&mut *TRACE.lock());
     l.into_iter()
         .map(|s| match s.arguments {
-            Some((a, n)) if space.find(a).is_some() => {
-                // SAFETY: memory of the game that the card is shown.
-                let w: Vec<u32> = (0..n as u64).map(|i| unsafe { std::ptr::read_volatile((a + i * 4) as *const u32) }).collect();
-                format!("{} arguments at {a:#x} {w:?}", s.what)
-            }
-            Some((a, _)) => format!("{} arguments at {a:#x}, not shown to the card", s.what),
+            Some((a, n)) => match (0..n as u64).map(|i| space.read(a + i * 4)).collect::<Option<Vec<_>>>() {
+                Some(w) => format!("{} arguments at {a:#x} {w:?}", s.what),
+                None => format!("{} arguments at {a:#x}, where only the card can look", s.what),
+            },
             None => s.what,
         })
         .collect()
+}
+
+/// Times by the card's own clock, one entry where a part of a list ended: lists begun while `TIMING` take them.
+pub static TIMING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static TIMES: Mutex<Vec<Vec<(u32, String)>>> = Mutex::new(Vec::new());
+#[inline]
+pub fn timing() -> bool {
+    TIMING.load(Relaxed)
+}
+pub fn timed(list: Vec<(u32, String)>) {
+    TIMES.lock().push(list);
+}
+/// What each part took in all and how often it came, longest first (nanoseconds); the card must have done them.
+pub fn take_times(g: &Gpu) -> Vec<(f64, u32, String)> {
+    let mut sums = std::collections::HashMap::<String, (f64, u32)>::new();
+    for l in std::mem::take(&mut *TIMES.lock()) {
+        let mut before = None;
+        for (q, name) in l {
+            let Some(t) = g.answer(gpu::Query::Time, q) else {
+                g.forget(gpu::Query::Time, q);
+                continue;
+            };
+            if let Some(b) = before {
+                let s = sums.entry(name).or_default();
+                s.0 += t.saturating_sub(b) as f64 * g.caps.timestamps_ns as f64;
+                s.1 += 1;
+            }
+            before = Some(t);
+        }
+    }
+    let mut l: Vec<_> = sums.into_iter().map(|(k, v)| (v.0, v.1, k)).collect();
+    l.sort_by(|a, b| b.0.total_cmp(&a.0));
+    l
 }
 
 pub fn start(g: &'static Gpu) {

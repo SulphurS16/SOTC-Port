@@ -79,13 +79,12 @@ pub fn say(core: &Core, what: &str, name: &str, user: &[u32]) {
     // Pointers in the registers, then those in what they lead to.
     let mut next: Vec<(u64, u32)> = user.chunks(2).filter(|c| c.len() == 2).map(|c| (c[0] as u64 | (c[1] as u64) << 32, 0)).collect();
     while let Some((a, depth)) = next.pop() {
-        if a & 3 != 0 || a < 1 << 32 || seen.contains(&a) || core.space.find(a).is_none() || core.space.find(a + *words as u64 * 4).is_none() {
+        if a & 3 != 0 || a < 1 << 32 || seen.contains(&a) || core.space.read(a).is_none() {
             continue;
         }
         seen.push(a);
         let n = if depth == 0 { 32 } else { *words };
-        // SAFETY: memory of the game that the card is shown, so it is there.
-        let w: Vec<u32> = (0..n as u64).map(|i| unsafe { std::ptr::read_unaligned((a + i * 4) as *const u32) }).collect();
+        let w: Vec<u32> = (0..n as u64).map_while(|i| core.space.read(a + i * 4)).collect();
         gpu::say(0, &format!("watch: at {a:#x} ({depth} steps away)"));
         for (i, c) in w.chunks(8).enumerate() {
             if c.iter().any(|v| *v != 0) {

@@ -8,6 +8,18 @@ use std::sync::atomic::{AtomicPtr, Ordering::*};
 pub struct Region {
     pub base: u64,
     pub buffer: Buffer,
+    pub twin: Twin,
+}
+
+/// What the processor has at a region's addresses.
+#[derive(Clone, Copy)]
+pub enum Twin {
+    /// Nothing.
+    No,
+    /// The same bytes (or what they were copied from).
+    Same,
+    /// The same, where this says so; elsewhere no memory.
+    Where(fn(u64) -> bool),
 }
 
 pub struct Space {
@@ -15,11 +27,14 @@ pub struct Space {
     /// Where probes in programs count (`shaders::Variant::probes`).
     pub probes: Buffer,
     windows: [AtomicPtr<Region>; shaders::WINDOWS as usize],
+    /// Windows the game's own addresses will need.
+    kept: std::ops::RangeInclusive<usize>,
     _nothing: Option<Buffer>,
 }
 
 impl Space {
-    pub fn new(g: &'static Gpu) -> Result<Space, String> {
+    /// `kept`: windows that addresses chosen by the system must not lie in.
+    pub fn new(g: &'static Gpu, kept: std::ops::RangeInclusive<usize>) -> Result<Space, String> {
         let globals = g.upload_buffer(gpu::GLOBALS_BYTES)?;
         g.set_globals(&globals);
         let zeros = g.upload_buffer(256)?;
@@ -28,7 +43,7 @@ impl Space {
         // Windows without memory: 4 GiB of nothing, and some more for what begins near their end.
         let nothing = g.nothing((4 << 30) + (64 << 20));
         let probes = g.readback_buffer(64 << 10)?;
-        let s = Space { globals, probes, windows: [const { AtomicPtr::new(std::ptr::null_mut()) }; shaders::WINDOWS as usize], _nothing: nothing };
+        let s = Space { globals, probes, windows: [const { AtomicPtr::new(std::ptr::null_mut()) }; shaders::WINDOWS as usize], kept, _nothing: nothing };
         for w in 0..shaders::WINDOWS {
             match &s._nothing {
                 Some(b) => s.row(w, b.address, b.address + b.size),
@@ -61,16 +76,38 @@ impl Space {
         self.word(shaders::ROW_IMAGES, 1, b.to_bits());
     }
 
+    /// Whether no region has a window that [base, base + size) needs, nor will have one. (The first window stays empty for
+    /// good: what has no address reads from there.)
+    pub fn free(&self, base: u64, size: u64) -> bool {
+        let w = |a: u64| (a >> 32) as usize % shaders::WINDOWS as usize;
+        let kept = w(crate::arena::START)..=w(crate::arena::END - 1);
+        (base >> 32..=(base + size - 1) >> 32).map(|h| w(h << 32)).all(|w| w != 0 && !kept.contains(&w) && !self.kept.contains(&w) && self.windows[w].load(Acquire).is_null())
+    }
+
     /// Lets the card see [base, base + size of the buffer). No other region may share a window of 4 GiB with it.
-    pub fn add(&self, base: u64, buffer: Buffer) {
+    pub fn add(&self, base: u64, buffer: Buffer, twin: Twin) {
         let end = base + buffer.size;
-        let r = Box::leak(Box::new(Region { base, buffer }));
+        let r = Box::leak(Box::new(Region { base, buffer, twin }));
         for w in base >> 32..=(end - 1) >> 32 {
             // (Where the window would begin: programs add the address's lower half.)
             let start = (r.buffer.address + (w << 32)).wrapping_sub(base);
             self.row((w as u32) % shaders::WINDOWS, start, r.buffer.address + r.buffer.size);
             self.windows[w as usize % shaders::WINDOWS as usize].store(r, Release);
         }
+    }
+
+    /// A word as the card will see it, where the processor can read it too.
+    pub fn read(&self, address: u64) -> Option<u32> {
+        let p = self.windows[(address >> 32) as usize % shaders::WINDOWS as usize].load(Acquire);
+        // SAFETY: regions live as long as the program.
+        let r = unsafe { p.as_ref() }?;
+        let there = match r.twin {
+            Twin::No => false,
+            Twin::Same => true,
+            Twin::Where(f) => f(address),
+        };
+        // SAFETY: memory of this process, by what the region says.
+        (there && address & 3 == 0 && address.wrapping_sub(r.base) < r.buffer.size).then(|| unsafe { std::ptr::read_volatile(address as *const u32) })
     }
 
     /// The buffer that holds an address, and where in it.

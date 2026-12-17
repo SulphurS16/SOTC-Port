@@ -5,7 +5,7 @@
 
 use crate::sharp::{self, Kind};
 use crate::tiling;
-use gpu::{Buffer, Commands, Format, FormatClass, Gpu, IDENTITY, Image, ImageDesc, ImageKind, Region, Slots, Submission, View, ViewDesc, ViewKind, usage};
+use gpu::{Buffer, Commands, Format, FormatClass, Gpu, IDENTITY, Image, ImageDesc, ImageKind, Region, Slots, View, ViewDesc, ViewKind, usage};
 use parking_lot::{Mutex, RwLock};
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -247,7 +247,7 @@ impl Textures {
         let (bytes, block) = sharp::texel(t.data);
         let deep = d.kind == ImageKind::D3;
         let slices = if deep { t.depth } else { d.layers };
-        let l = tiling::mip_levels(t.width, t.height, t.pitch, block, bytes * 8, t.tiling, t.padded, d.mips, slices, d.cube);
+        let l = tiling::mip_levels(t.width, t.height, t.pitch, block, bytes * 8, t.tiling, t.padded, d.mips, slices, if deep { tiling::Slices::Deep } else if d.cube { tiling::Slices::Cube } else { tiling::Slices::Layers });
         let (mut regions, mut size) = (Vec::new(), 0u64);
         for mip in levels {
             let Some(m) = l.get(mip as usize) else { continue };
@@ -284,19 +284,16 @@ impl Textures {
         }
     }
 
-    /// New images made ready and pixels copied, to be done before the work that follows. None: nothing waits.
-    pub fn work(&self) -> Option<Submission> {
+    pub(crate) fn is_waiting(&self) -> bool {
+        let w = self.waiting.lock();
+        !(w.new.is_empty() && w.copies.is_empty() && w.layers.is_empty())
+    }
+    /// Records what waits: new images made ready, pixels copied.
+    pub(crate) fn work(&self, c: &mut Commands) {
         let Waiting { new: images, copies, layers } = std::mem::take(&mut *self.waiting.lock());
         if images.is_empty() && copies.is_empty() && layers.is_empty() {
-            return None;
+            return;
         }
-        let mut c = match self.g.commands() {
-            Ok(c) => c,
-            Err(e) => {
-                gpu::say(2, &format!("recording uploads: {e}"));
-                return None;
-            }
-        };
         // (Textures written anew may still be read by the lists before.)
         c.buffers(gpu::Access::All, gpu::Access::CopyTo);
         for i in &images {
@@ -327,10 +324,9 @@ impl Textures {
             c.buffers(gpu::Access::CopyTo, gpu::Access::CopyFrom);
             c.buffers(gpu::Access::CopyTo, gpu::Access::CopyTo);
             c.barriers();
-            crate::context::copy_levels(&mut c, to, *layer, from);
+            crate::context::copy_levels(c, to, *layer, from);
         }
         c.buffers(gpu::Access::CopyTo, gpu::Access::All);
-        Some(c.finish())
     }
 
     /// What programs wrote beside a depth texture becomes its depth (and the other way round with `back`).

@@ -464,20 +464,30 @@ pub struct MipLevel {
 ///   max(1, height >> l) rounded up;
 /// - every level allocates a power-of-two slice count with POW2_PAD (cube
 ///   maps too: 6 faces take 8), without it levels after the first do
-///   except cube maps;
+///   except cube maps; a volume's slices halve with every level;
 /// - a macro-tiled (2D) level smaller than one macro tile in either
 ///   dimension, and every level after it, is tiled 1D (same micro tiling);
 /// - levels follow each other from level 0, each with all of its slices.
 #[allow(clippy::too_many_arguments)]
-pub fn mip_levels(width: u32, height: u32, pitch: u32, block: u32, bpp: u32, tiling_index: u8, pow2_pad: bool, levels: u32, slices: u32, cube: bool) -> Vec<MipLevel> {
+pub fn mip_levels(width: u32, height: u32, pitch: u32, block: u32, bpp: u32, tiling_index: u8, pow2_pad: bool, levels: u32, slices: u32, kind: Slices) -> Vec<MipLevel> {
     let mut out = Vec::with_capacity(levels.max(1) as usize);
-    for_each_mip_level(width, height, pitch, block, bpp, tiling_index, pow2_pad, levels, slices, cube, |l| out.push(l));
+    for_each_mip_level(width, height, pitch, block, bpp, tiling_index, pow2_pad, levels, slices, kind, |l| out.push(l));
     out
+}
+
+/// What a surface's slices are.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Slices {
+    Layers,
+    /// Faces of a cube (or several).
+    Cube,
+    /// The depth of a volume.
+    Deep,
 }
 
 /// `mip_levels` without the vector (per draw: chain sizes for validation).
 #[allow(clippy::too_many_arguments)]
-pub fn for_each_mip_level(width: u32, height: u32, pitch: u32, block: u32, bpp: u32, tiling_index: u8, pow2_pad: bool, levels: u32, slices: u32, cube: bool, mut f: impl FnMut(MipLevel)) {
+pub fn for_each_mip_level(width: u32, height: u32, pitch: u32, block: u32, bpp: u32, tiling_index: u8, pow2_pad: bool, levels: u32, slices: u32, kind: Slices, mut f: impl FnMut(MipLevel)) {
     let (mtw, mth) = macro_tile_dims(bpp);
     let elems = |px: u32| px.div_ceil(block).max(1);
     let base_pitch = pitch.max(width);
@@ -498,7 +508,8 @@ pub fn for_each_mip_level(width: u32, height: u32, pitch: u32, block: u32, bpp: 
                 ArrayMode::Tiled2D => (pw.next_multiple_of(mtw), ph.next_multiple_of(mth)),
                 _ => (pw.next_multiple_of(8), ph.next_multiple_of(8)),
             };
-            (p, h, if cube && !pow2_pad { slices.max(1) } else { slices.max(1).next_power_of_two() })
+            let n = if kind == Slices::Deep { slices >> l } else { slices }.max(1);
+            (p, h, if kind == Slices::Cube && !pow2_pad { n } else { n.next_power_of_two() })
         };
         let sb = slice_bytes(pitch_e, ph_e, bpp);
         f(MipLevel { offset, width: elems((width >> l).max(1)), height: elems((height >> l).max(1)), pitch: pitch_e, pheight: ph_e, mode, slice_bytes: sb, slices: n });
@@ -741,19 +752,19 @@ mod tests {
     fn mip_chain_layouts() {
         // BC6H cube map, 1D thin, POW2_PAD (as the title's reflection probes):
         // 8 slices per level (faces 6 and 7 are zero padding in guest memory).
-        let l = mip_levels(128, 128, 128, 4, 128, 13, true, 8, 6, true);
+        let l = mip_levels(128, 128, 128, 4, 128, 13, true, 8, 6, Slices::Cube);
         let offs: Vec<u64> = l.iter().map(|l| l.offset).collect();
         assert_eq!(&offs[..4], &[0, 8 * 16384, 8 * 16384 + 8 * 4096, 8 * 16384 + 8 * 4096 + 8 * 1024]);
         assert!(l.iter().all(|l| l.slices == 8));
         assert_eq!((l[1].width, l[1].pitch, l[3].width, l[3].pitch, l[3].pheight), (16, 16, 4, 8, 8));
         // BC1 2D thin: macro tiles are 128x32 elements; levels under that
         // switch to 1D tiling.
-        let l = mip_levels(2048, 2048, 2048, 4, 64, 14, true, 12, 1, false);
+        let l = mip_levels(2048, 2048, 2048, 4, 64, 14, true, 12, 1, Slices::Layers);
         let arrays: Vec<ArrayMode> = l.iter().take(5).map(|l| l.mode.array).collect();
         assert_eq!(arrays, [ArrayMode::Tiled2D, ArrayMode::Tiled2D, ArrayMode::Tiled2D, ArrayMode::Tiled1D, ArrayMode::Tiled1D]);
         assert_eq!(&l.iter().take(4).map(|l| l.offset).collect::<Vec<_>>()[..], &[0, 2 << 20, (2 << 20) + (512 << 10), (2 << 20) + (640 << 10)]);
         // A lone base level is the descriptor's surface.
-        let l = mip_levels(100, 60, 128, 1, 32, 13, false, 1, 3, false);
+        let l = mip_levels(100, 60, 128, 1, 32, 13, false, 1, 3, Slices::Layers);
         assert_eq!((l.len(), l[0].pitch, l[0].pheight, l[0].slices), (1, 128, 64, 3));
     }
     #[test]

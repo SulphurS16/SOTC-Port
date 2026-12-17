@@ -82,7 +82,7 @@ pub struct Context {
     c: Option<Commands>,
     done: Vec<Submission>,
     stages: [Bound; 3],
-    /// Memory of the frame for tables of slots: where the next goes, where it ends.
+    /// Memory of the game for tables of slots, where there is none of ours left: where the next goes, where it ends.
     tables: (u64, u64),
     colors: [Option<Target>; 8],
     depth: Option<Target>,
@@ -114,6 +114,9 @@ pub struct Context {
     steps: Vec<(u32, String)>,
     part: Vec<String>,
     trace: Vec<crate::trail::Step>,
+    /// Times taken (`trail::TIMING`), and what has been done since the last.
+    times: Vec<(u32, String)>,
+    since: Vec<(String, u32)>,
 }
 
 /// SAFETY: a context moves between threads only as a whole; the addresses in it are the game's.
@@ -180,6 +183,8 @@ impl Context {
             steps: Vec::new(),
             part: Vec::new(),
             trace: Vec::new(),
+            times: Vec::new(),
+            since: Vec::new(),
         }
     }
 
@@ -214,6 +219,7 @@ impl Context {
             }
             let c = self.c.as_mut().unwrap();
             c.blend_constants([0.0; 4]);
+            self.time();
         }
         self.c.as_mut()
     }
@@ -314,12 +320,18 @@ impl Context {
             if n == 0 || n > SCRATCH {
                 return;
             }
-            let at = self.tables.0.next_multiple_of(16);
-            if at == 0 || at + n as u64 * 4 > self.tables.1 {
-                return;
-            }
+            let at = match self.core.frames().and_then(|f| f.take(n as u64 * 4, 16)) {
+                Some(a) => a,
+                None => {
+                    let at = self.tables.0.next_multiple_of(16);
+                    if at == 0 || at + n as u64 * 4 > self.tables.1 {
+                        return;
+                    }
+                    self.tables.0 = at + n as u64 * 4;
+                    at
+                }
+            };
             std::ptr::copy_nonoverlapping(b.scratch.as_ptr(), at as *mut u32, n);
-            self.tables.0 = at + n as u64 * 4;
             for (register, begin) in [(7u64, None), (8, Some(0x16u64)), (9, Some(0x1A)), (10, Some(0x1C)), (11, Some(0x1E)), (5, Some(0x18))] {
                 let r = rd::<u8>(b.slots + register) as usize;
                 if r < 15 {
@@ -486,6 +498,7 @@ impl Context {
                 c.buffers(Access::Color, Access::Color);
                 c.buffers(Access::Depth, Access::Depth);
             }
+            self.time();
             self.mark(|s| format!("a pass that ended with {} and {}", s.stages[VERTEX].program.map_or("-", |p| &p.name), s.stages[PIXEL].program.map_or("-", |p| &p.name)));
         }
     }
@@ -500,6 +513,28 @@ impl Context {
         }
     }
 
+    /// The card's clock here, after all that has been done since the last time it was asked; where times are taken.
+    fn time(&mut self) {
+        if !crate::trail::timing() {
+            return;
+        }
+        let name = self.since.iter().map(|(n, k)| if *k > 1 { format!("{n} x {k}") } else { n.clone() }).collect::<Vec<_>>().join(", ");
+        if let (Some(c), Some(q)) = (&mut self.c, self.core.g.query(gpu::Query::Time)) {
+            self.since.clear();
+            c.note_time(q);
+            self.times.push((q, name));
+        }
+    }
+    fn did(&mut self, what: impl FnOnce(&Self) -> String) {
+        if crate::trail::timing() {
+            let n = what(self);
+            match self.since.iter_mut().find(|x| x.0 == n) {
+                Some(x) => x.1 += 1,
+                None => self.since.push((n, 1)),
+            }
+        }
+    }
+
     /// A step for the list of what a frame does, where it is asked for.
     #[inline]
     fn step(&mut self, arguments: Option<(u64, u32)>, what: impl FnOnce(&Self) -> String) {
@@ -507,6 +542,9 @@ impl Context {
             let what = format!("{} | {}", self.part.join(" / "), what(self));
             self.trace.push(crate::trail::Step { what, arguments });
         }
+    }
+    fn dispatched(&self) -> String {
+        format!("{} {}", self.part.join(" / "), self.stages[COMPUTE].program.map_or("-".into(), |p| p.name.replace("a program ", "")))
     }
     fn drawn_with(&self) -> String {
         let name = |s: usize| self.stages[s].program.map_or("-".into(), |p| p.name.replace("a program ", ""));
@@ -529,6 +567,9 @@ impl Context {
         if self.wait {
             self.wait = false;
             self.counts.barriers += 1;
+            if !self.since.is_empty() {
+                self.time();
+            }
             let c = self.c()?;
             c.buffers(Access::All, Access::All);
         }
@@ -547,6 +588,9 @@ impl Context {
         }
         if self.c().is_none() {
             return false;
+        }
+        if !self.since.is_empty() {
+            self.time();
         }
         self.targets_changed = false;
         if self.wait {
@@ -596,6 +640,10 @@ impl Context {
         self.counts.passes += 1;
         self.c.as_mut().unwrap().begin(&p);
         self.in_pass = true;
+        self.did(|s| {
+            let t: Vec<&str> = s.colors.iter().flatten().chain(&s.depth).map(|t| t.texture.name.as_str()).collect();
+            format!("pass {} to {}", s.part.join(" / "), t.join(" "))
+        });
         true
     }
 
@@ -768,6 +816,7 @@ impl Context {
     pub fn dispatch(&mut self, x: u32, y: u32, z: u32) {
         if self.compute() {
             self.c.as_mut().unwrap().dispatch(x, y, z);
+            self.did(|s| s.dispatched());
             self.mark(|s| format!("{x} x {y} x {z} of {}", s.stages[COMPUTE].program.map_or("-", |p| &p.name)));
             self.step(None, |s| format!("dispatch {x} x {y} x {z} of {}", s.stages[COMPUTE].program.map_or("-", |p| &p.name)));
         } else {
@@ -783,6 +832,7 @@ impl Context {
         if a.is_some() && self.compute() {
             let (b, at) = a.unwrap();
             self.c.as_mut().unwrap().dispatch_indirect(b, at);
+            self.did(|s| s.dispatched());
             self.mark(|s| format!("as many as {address:#x} says of {}", s.stages[COMPUTE].program.map_or("-", |p| &p.name)));
             self.step(Some((address, 3)), |s| format!("dispatch indirect of {}", s.stages[COMPUTE].program.map_or("-", |p| &p.name)));
         } else {
@@ -867,7 +917,7 @@ impl Context {
 
     /// Names what follows, for frame debuggers.
     pub fn label(&mut self, name: &str) {
-        if crate::trail::on().is_some() || crate::trail::tracing() {
+        if crate::trail::on().is_some() || crate::trail::tracing() || crate::trail::timing() {
             self.part.push(name.to_string());
         }
         if self.core.g.validating() {
@@ -899,8 +949,13 @@ impl Context {
             // (What the next list does waits as well.)
             self.outside();
         }
+        self.time();
         if let Some(c) = self.c.take() {
             self.done.push(c.finish());
+        }
+        self.since.clear();
+        if !self.times.is_empty() {
+            crate::trail::timed(std::mem::take(&mut self.times));
         }
         if let Some(t) = crate::trail::on() {
             t.submitted(std::mem::take(&mut self.steps));

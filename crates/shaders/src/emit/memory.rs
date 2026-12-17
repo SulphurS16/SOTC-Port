@@ -4,8 +4,12 @@
 //! each 4 GiB of the game's address space): where that window begins for the card. The address's lower half is added. Scalar
 //! loads have no bounds, as on the console. Buffers are read by their V#: base, stride, number of elements and format, all as
 //! the program holds them in registers; reads past the end, and those of lanes switched off, go to a spot of zeros; writes
-//! past the end are left out. With `Options::guard` the same holds for every address outside what its window shows: the
-//! console's card reads anywhere unharmed, ours is lost for it.
+//! past the end are left out.
+//!
+//! A wild address costs us the card. The programs read none, but ours run where the console's don't: lanes that are done go on
+//! with their group, and what they take from "the first lane at work" is rubbish when none is. So addresses that come out of
+//! such a computation, and only those (`trusted`), are held against what their window shows (`Options::guard`); outside it the
+//! same holds as past a buffer's end. Plain pointers, followed from the registers, are what they are on the console.
 
 use super::{HashMap, R, T, e, ok};
 use crate::program::Stage;
@@ -33,8 +37,8 @@ pub struct Memory {
     /// Block-local: addresses already turned into the card's, V#s already taken apart.
     block: Option<usize>,
     addresses: HashMap<(Word, Word), Word>,
-    /// Of addresses of the card: where what their window shows ends (`Options::guard`).
-    ends: HashMap<Word, Word>,
+    /// Of addresses of the card: the row of their window, which says where what it shows ends.
+    rows: HashMap<Word, Word>,
     sharps: HashMap<[Word; 4], Sharp>,
     /// The program stores to memory.
     pub writes: bool,
@@ -146,25 +150,40 @@ fn address(tr: &mut T, lo: Word, hi: Word) -> R<Word> {
     let row = global_at(tr, w)?;
     let window = row64(tr, row)?;
     let a = offset(tr, window, lo)?;
-    if tr.options.guard {
-        let v = e(tr.b.vector_shuffle(tr.t.v2u, None, row, row, [2, 3]))?;
-        let end = e(tr.b.bitcast(tr.t.u64, None, v))?;
-        tr.mem.ends.insert(a, end);
-    }
+    tr.mem.rows.insert(a, row);
     tr.mem.addresses.insert((lo, hi), a);
     Ok(a)
 }
 
-/// Whether an address lies in what its window shows (None: not asked for).
-fn shown(tr: &mut T, at: Word) -> R<Option<Word>> {
-    match tr.mem.ends.get(&at) {
-        Some(&end) => Ok(Some(e(tr.b.u_less_than(tr.t.bool_, None, at, end))?)),
-        None => Ok(None),
+/// Whether the address an instruction uses is followed from the registers by known steps: then it is right wherever the console
+/// would run this.
+fn trusted(tr: &T, ins: &Inst) -> bool {
+    if !tr.options.guard {
+        return true;
     }
+    let plan = tr.plan;
+    if plan.inst_load.contains_key(&ins.pc) {
+        return true;
+    }
+    if plan.inst_dyn.contains_key(&ins.pc) {
+        return false;
+    }
+    let known = |p: &Prov| !matches!(p, Prov::Unknown | Prov::DynLo(_) | Prov::DynHi(_));
+    let base = plan.inst_res.get(&ins.pc).and_then(|r| plan.resources.get(r.0)).is_some_and(|r| r.kind == ResKind::Buffer && r.dwords.iter().take(2).all(known));
+    // (A pointer is as good as what is added to it.)
+    base && (ins.enc != Enc::Smrd || ins.op >= 8 || ins.smrd_const_offset().is_some())
+}
+
+/// Whether an address lies in what its window shows.
+fn shown(tr: &mut T, at: Word) -> R<Word> {
+    let row = *tr.mem.rows.get(&at).ok_or("an address without its window")?;
+    let v = e(tr.b.vector_shuffle(tr.t.v2u, None, row, row, [2, 3]))?;
+    let end = e(tr.b.bitcast(tr.t.u64, None, v))?;
+    e(tr.b.u_less_than(tr.t.bool_, None, at, end))
 }
 /// The address, or that of the spot of zeros.
 fn guarded(tr: &mut T, at: Word) -> R<Word> {
-    let Some(c) = shown(tr, at)? else { return Ok(at) };
+    let c = shown(tr, at)?;
     let spot = global(tr, ROW_ZEROS)?;
     let spot = row64(tr, spot)?;
     e(tr.b.select(tr.t.u64, None, c, at, spot))
@@ -198,8 +217,8 @@ fn store(tr: &mut T, p: Word, v: Word) -> R<()> {
 fn offset(tr: &mut T, at: Word, by: Word) -> R<Word> {
     let b = e(tr.b.u_convert(tr.t.u64, None, by))?;
     let a = e(tr.b.i_add(tr.t.u64, None, at, b))?;
-    if let Some(&end) = tr.mem.ends.get(&at) {
-        tr.mem.ends.insert(a, end);
+    if let Some(&row) = tr.mem.rows.get(&at) {
+        tr.mem.rows.insert(a, row);
     }
     Ok(a)
 }
@@ -244,15 +263,16 @@ pub fn scalar(tr: &mut T, ins: &Inst) -> R<()> {
     if ins.op < 8 {
         let (lo, hi) = (tr.sreg(s)?, tr.sreg(s + 1)?);
         let base = address(tr, lo, hi)?;
+        let trusted = trusted(tr, ins);
         let v = match ins.smrd_const_offset() {
-            Some(b) if !tr.options.guard => load(tr, base, b / 4, n, false)?,
+            Some(b) if trusted => load(tr, base, b / 4, n, false)?,
             o => {
                 let o = match o {
                     Some(b) => tr.u(b),
                     None => tr.sreg(ins.smrd_offset())?,
                 };
                 let a = offset(tr, base, o)?;
-                let a = guarded(tr, a)?;
+                let a = if trusted { a } else { guarded(tr, a)? };
                 load(tr, a, 0, n, false)?
             }
         };
@@ -281,13 +301,13 @@ pub fn scalar(tr: &mut T, ins: &Inst) -> R<()> {
         }
     };
     let (bt, u) = (tr.t.bool_, tr.t.u32);
-    let (at, k) = if tr.options.guard && k > 0 {
-        let b = tr.u(k * 4);
-        (offset(tr, at, b)?, 0)
-    } else {
+    let (at, k) = if trusted(tr, ins) {
         (at, k)
+    } else {
+        let b = tr.u(k * 4);
+        let at = offset(tr, at, b)?;
+        (guarded(tr, at)?, 0)
     };
-    let at = guarded(tr, at)?;
     for (j, v) in load(tr, at, k, n, false)?.into_iter().enumerate() {
         let kj = tr.u(j as u32 * 4);
         let o = e(tr.b.i_add(u, None, off, kj))?;
@@ -419,9 +439,11 @@ pub fn buffer(tr: &mut T, ins: &Inst) -> R<()> {
         e(tr.b.logical_and(bt, None, act, inside))?
     };
     let place = offset(tr, sh.base, at)?;
-    let go = match shown(tr, place)? {
-        Some(c) => e(tr.b.logical_and(bt, None, go, c))?,
-        None => go,
+    let go = if trusted(tr, ins) {
+        go
+    } else {
+        let c = shown(tr, place)?;
+        e(tr.b.logical_and(bt, None, go, c))?
     };
     if op <= 3 || matches!(op, 8..=15) {
         // Elsewhere: a spot of zeros.

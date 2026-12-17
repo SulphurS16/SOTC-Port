@@ -1304,6 +1304,9 @@ unsafe extern "system" fn veh(info: *mut EXCEPTION_POINTERS) -> i32 {
         }
         if code == 0xC0000005 && rec.NumberParameters >= 2 {
             let rip = (*(*info).ContextRecord).Rip;
+            if (gnm::arena::START..gnm::arena::END).contains(&(rec.ExceptionInformation[1] as u64)) && crate::native::touched(rec.ExceptionInformation[1] as u64, rec.ExceptionInformation[0] == 1, describe(rip)) {
+                return -1;
+            }
             if handle_guest_av(rec.ExceptionInformation[0] as u64, rec.ExceptionInformation[1] as u64, rip) {
                 return -1;
             }

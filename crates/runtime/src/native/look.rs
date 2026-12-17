@@ -58,21 +58,53 @@ pub fn control(line: &str) {
         Some("peek") => {
             let a = w.next().and_then(|v| u64::from_str_radix(v.trim_start_matches("0x"), 16).ok()).unwrap_or(0);
             let n = w.next().and_then(|v| v.parse().ok()).unwrap_or(32u64);
-            if core().space.find(a).is_none() || core().space.find(a + n * 4).is_none() {
-                return crate::warn!("native: {a:#x} isn't shown to the card");
+            if core().space.read(a).is_none() || core().space.read(a + n * 4).is_none() {
+                return crate::warn!("native: {a:#x} can't be read here");
             }
             if let Some(w) = super::buffers::whose(a) {
                 crate::info!("native: {a:#x} is {w}");
             }
             for r in (0..n).step_by(8) {
-                // SAFETY: committed memory of the game.
-                let l: Vec<u32> = (r..(r + 8).min(n)).map(|i| unsafe { std::ptr::read_volatile((a + i * 4) as *const u32) }).collect();
+                let l: Vec<u32> = (r..(r + 8).min(n)).filter_map(|i| core().space.read(a + i * 4)).collect();
                 crate::info!("native: {:#x}: {l:08x?} {:?}", a + r * 4, l.iter().map(|v| f32::from_bits(*v)).collect::<Vec<_>>());
             }
         }
         // All that a whole frame does, into trace.txt of the run's folder.
         Some("trace") => TRACE.store(1, Relaxed),
-        _ => crate::warn!("native: look NAME [level] [layer] | list [NAME] | watch HASH [runs] [words] | trace"),
+        // What each part of a frame takes the card, over a few frames, into times.txt.
+        Some("times") => TIMES.store(1, Relaxed),
+        // Who makes the buffers that stay in the processor's memory.
+        Some("makers") => super::buffers::makers(),
+        _ => crate::warn!("native: look NAME [level] [layer] | list [NAME] | watch HASH [runs] [words] | trace | times"),
+    }
+}
+
+static TIMES: AtomicU32 = AtomicU32::new(0);
+/// Frames whose times are taken.
+const TIMED: u32 = 8;
+
+/// At a frame's end: times begun and ended with whole frames.
+pub fn times(submission: u64) {
+    match TIMES.load(Relaxed) {
+        0 => {}
+        1 => {
+            gnm::trail::TIMING.store(true, Relaxed);
+            TIMES.store(2, Relaxed);
+        }
+        n if n < 2 + TIMED => TIMES.store(n + 1, Relaxed),
+        _ => {
+            gnm::trail::TIMING.store(false, Relaxed);
+            TIMES.store(0, Relaxed);
+            core().g.wait(submission);
+            let l = gnm::trail::take_times(core().g);
+            let all: f64 = l.iter().map(|x| x.0).sum();
+            let per = 1e-6 / TIMED as f64;
+            let text: String = l.iter().map(|x| format!("{:9.4} ms {:5.1} %  {:6.1} times  {}\n", x.0 * per, x.0 / all * 100.0, x.1 as f32 / TIMED as f32, x.2)).collect();
+            crate::info!("native: {} parts of a frame took the card {:.2} ms", l.len(), all * per);
+            if let Some(d) = crate::run_dir() {
+                std::fs::write(d.join("times.txt"), format!("{:9.4} ms in all\n{text}", all * per)).ok();
+            }
+        }
     }
 }
 
