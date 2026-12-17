@@ -220,6 +220,13 @@ unsafe fn take(section: u64) -> Result<(), String> {
                 let next = kind.buckets.len() as u32;
                 let b = *kind.numbers.entry(state).or_insert(next);
                 if b == next {
+                    // (The variants its counted draws take, made ahead.)
+                    for p in state.programs {
+                        // SAFETY: programs are never freed.
+                        if let Some(p) = (p as *const gnm::programs::Program).as_ref() {
+                            c.programs.ahead(p);
+                        }
+                    }
                     kind.buckets.push(Box::leak(Box::new(Bucket { state, materials: Default::default(), prepared: [const { Mutex::new(None) }; PASSES] })));
                 }
                 let mut l = kind.buckets[b as usize].materials.lock();

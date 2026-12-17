@@ -123,6 +123,9 @@ pub struct Programs {
     /// Pipelines planned for the helpers to make, before any program.
     slots: Mutex<VecDeque<&'static Planned>>,
     store: Mutex<Store>,
+    /// Variants of programs for counted draws to make ahead: the program, the register of the draw's own pointer, whether it is
+    /// a pixel program.
+    ahead: Mutex<VecDeque<(&'static Program, u8, bool)>>,
     /// Programs for a special use: pixel programs joined with a vertex program that lacks some of their inputs, or with targets
     /// of another kind, and those for draws of the card's own making (program, inputs, targets, images, register).
     variants: Mutex<HashMap<(usize, u32, u8, bool, u8), &'static Option<Module>>>,
@@ -173,6 +176,7 @@ impl Programs {
             pipelines: RwLock::default(),
             slots: Mutex::default(),
             store: Mutex::default(),
+            ahead: Mutex::default(),
             variants: Mutex::default(),
             queue: Mutex::default(),
             more: Condvar::new(),
@@ -268,6 +272,17 @@ impl Programs {
                     if let Some(s) = planned {
                         drop(q);
                         s.made.get_or_init(|| self.make(&s.key).map_err(|e| gpu::say(2, &e)).ok());
+                        q = self.queue.lock();
+                        continue;
+                    }
+                    let ahead = self.ahead.lock().pop_front();
+                    if let Some((p, record, pixel)) = ahead {
+                        drop(q);
+                        if let Some(m) = self.variant(p, 0, 0, record) {
+                            if self.g.caps.parts {
+                                self.part(m, if pixel { PIXEL_PART } else { FRONT_PART });
+                            }
+                        }
                         q = self.queue.lock();
                         continue;
                     }
@@ -525,6 +540,18 @@ impl Programs {
             }
         }
         self.variants.lock().entry(k).or_insert_with(|| Box::leak(Box::new(m))).as_ref()
+    }
+
+    /// The variant of a program its counted draws take, for the helpers to make ahead with its part. (A section of the static
+    /// world names its programs before they are drawn; on a first visit frames waited for these variants.) The draw's own pointer
+    /// goes where the program takes the caller's few words, the register the engine's table of slots names too (the same in all
+    /// 5.9 million bindings of run 20261217-083430).
+    pub fn ahead(&self, p: &'static Program) {
+        let Some(u) = p.source.usage.iter().find(|u| u.kind == shaders::program::usage::TABLE_OF_RESOURCES && u.register < 15) else { return };
+        let pixel = p.source.stage == Stage::Pixel;
+        self.ahead.lock().push_back((p, u.register, pixel));
+        let _q = self.queue.lock();
+        self.more.notify_one();
     }
 
     /// The slot of a draw's pipeline; a helper begins making it if it is new.
