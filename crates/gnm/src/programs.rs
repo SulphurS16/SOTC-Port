@@ -68,11 +68,33 @@ pub struct Key {
 }
 pub const NO_RECORD: u8 = 0xFF;
 
+/// A draw's pipeline, made by a helper thread or by whoever needs it first (`Planned::get`). What the game's threads record names
+/// the slot; only the frame builder needs the pipeline itself.
+pub struct Planned {
+    key: Key,
+    made: OnceLock<Option<Pipeline>>,
+}
+
+impl Planned {
+    /// The pipeline, made now if nobody has begun it; None: it can't be made.
+    pub fn get(&self, p: &Programs) -> Option<&Pipeline> {
+        if let Some(x) = self.made.get() {
+            return x.as_ref();
+        }
+        let t = std::time::Instant::now();
+        let r = self.made.get_or_init(|| p.make(&self.key).map_err(|e| gpu::say(2, &e)).ok()).as_ref();
+        p.note(t);
+        r
+    }
+}
+
 pub struct Programs {
     g: &'static Gpu,
     options: Options,
     by_hash: Mutex<HashMap<u64, &'static Program>>,
-    pipelines: RwLock<HashMap<Key, Option<&'static Pipeline>>>,
+    pipelines: RwLock<HashMap<Key, &'static Planned>>,
+    /// Pipelines planned for the helpers to make, before any program.
+    slots: Mutex<VecDeque<&'static Planned>>,
     /// Programs for a special use: pixel programs joined with a vertex program that lacks some of their inputs, or with targets
     /// of another kind, and those for draws of the card's own making (program, inputs, targets, images, register).
     variants: Mutex<HashMap<(usize, u32, u8, bool, u8), &'static Option<Module>>>,
@@ -92,6 +114,9 @@ pub struct Programs {
     /// Pipelines joined from parts, and the microseconds that took; parts made while a draw waited.
     pub joined: (AtomicUsize, AtomicU64),
     pub parts_waited: AtomicUsize,
+    /// Microseconds spent making pipelines: translating and finding modules, making parts; variants translated, and their
+    /// microseconds.
+    pub spent: [AtomicU64; 4],
 }
 
 const PIXEL_PART: u8 = 0;
@@ -118,6 +143,7 @@ impl Programs {
             options,
             by_hash: Mutex::default(),
             pipelines: RwLock::default(),
+            slots: Mutex::default(),
             variants: Mutex::default(),
             queue: Mutex::default(),
             more: Condvar::new(),
@@ -130,10 +156,20 @@ impl Programs {
             no_pixel: OnceLock::new(),
             joined: Default::default(),
             parts_waited: AtomicUsize::new(0),
+            spent: Default::default(),
         }));
         let n = std::thread::available_parallelism().map_or(4, |n| n.get());
         for i in 0..(n * 3 / 4).clamp(1, 16) {
-            std::thread::Builder::new().name(format!("programs {i}")).stack_size(16 << 20).spawn(move || p.helper()).ok();
+            std::thread::Builder::new()
+                .name(format!("programs {i}"))
+                .stack_size(16 << 20)
+                .spawn(move || {
+                    if let Some(f) = crate::crew::STARTED.get() {
+                        f(&format!("programs {i}"));
+                    }
+                    p.helper()
+                })
+                .ok();
         }
         p
     }
@@ -192,6 +228,15 @@ impl Programs {
             let p = {
                 let mut q = self.queue.lock();
                 loop {
+                    // (Pipelines first: a frame waits for them. Taken out before the slots' lock is let go: an `if let` would
+                    // keep it to the end, under the queue's, while the others take the two the other way round.)
+                    let planned = self.slots.lock().pop_front();
+                    if let Some(s) = planned {
+                        drop(q);
+                        s.made.get_or_init(|| self.make(&s.key).map_err(|e| gpu::say(2, &e)).ok());
+                        q = self.queue.lock();
+                        continue;
+                    }
                     match q.pop_front() {
                         Some(p) => break p,
                         None => self.more.wait(&mut q),
@@ -215,8 +260,8 @@ impl Programs {
 
     pub fn shader<'a>(&self, p: &'a Program) -> Option<&'a Shader> {
         p.shader
-            .get_or_init(|| match p.source.translate(&self.options, &Variant::default()) {
-                Ok(s) => Some(s),
+            .get_or_init(|| match self.timed(p, &Variant::default(), "default") {
+                Ok(s) => Some(s.0),
                 Err(e) => {
                     gpu::say(2, &format!("{}: not translated: {e}", p.name));
                     None
@@ -281,8 +326,8 @@ impl Programs {
                 .again
                 .0
                 .get_or_init(|| {
-                    let s = p.source.translate(&self.options, &Variant { images: images.clone(), ..Default::default() });
-                    s.and_then(|s| self.g.module(&s.spirv)).map_err(|e| gpu::say(2, &format!("{}: {e}", p.name))).ok()
+                    let s = self.timed(p, &Variant { images: images.clone(), ..Default::default() }, "with images");
+                    s.map(|x| x.1.unwrap()).map_err(|e| gpu::say(2, &format!("{}: {e}", p.name))).ok()
                 })
                 .as_ref();
         }
@@ -319,9 +364,22 @@ impl Programs {
         self.g.compute(&self.g.module(&s.spirv)?, if s.wave64 { 64 } else { self.options.subgroup_size })
     }
 
-    fn note(&self, t: std::time::Instant) {
+    pub(crate) fn note(&self, t: std::time::Instant) {
         self.waited.0.fetch_add(1, Relaxed);
         self.waited.1.fetch_add(t.elapsed().as_micros() as u64, Relaxed);
+    }
+
+    /// A translation and, but for the default one (whose module isn't used when the program's images are known), its module.
+    /// Slow ones are told. (They took 17 ms on average while every one waited for the process heap's lock; 2 since.)
+    fn timed(&self, p: &Program, v: &Variant, what: &str) -> Result<(Shader, Option<Module>), String> {
+        let t = std::time::Instant::now();
+        let s = p.source.translate(&self.options, v)?;
+        let m = if what == "default" { None } else { Some(self.g.module(&s.spirv)?) };
+        static TOLD: AtomicUsize = AtomicUsize::new(0);
+        if t.elapsed().as_millis() >= 50 && TOLD.fetch_add(1, Relaxed) < 20 {
+            gpu::say(1, &format!("{} ({what}): translated in {} ms, {} words", p.name, t.elapsed().as_millis(), s.spirv.len()));
+        }
+        Ok((s, m))
     }
 
     /// A program for a special use.
@@ -332,19 +390,30 @@ impl Programs {
         }
         let images = p.images.get().cloned().unwrap_or_default();
         let v = Variant { missing_inputs: missing, flip_targets: flip, images, record: (record != NO_RECORD).then_some(record), ..Default::default() };
-        let m = p.source.translate(&self.options, &v).and_then(|s| self.g.module(&s.spirv)).map_err(|e| gpu::say(2, &format!("{}: {e}", p.name))).ok();
+        let t = std::time::Instant::now();
+        let m = self.timed(p, &v, "variant").map(|x| x.1.unwrap()).map_err(|e| gpu::say(2, &format!("{}: {e}", p.name))).ok();
+        self.spent[2].fetch_add(1, Relaxed);
+        self.spent[3].fetch_add(t.elapsed().as_micros() as u64, Relaxed);
         self.variants.lock().entry(k).or_insert_with(|| Box::leak(Box::new(m))).as_ref()
     }
 
-    /// The pipeline of a draw; made now if it is new.
-    pub fn graphics(&self, k: &Key) -> Option<&'static Pipeline> {
+    /// The slot of a draw's pipeline; a helper begins making it if it is new.
+    pub fn graphics(&self, k: &Key) -> &'static Planned {
         if let Some(p) = self.pipelines.read().get(k) {
-            return *p;
+            return p;
         }
-        let t = std::time::Instant::now();
-        let p = self.make(k).map_err(|e| gpu::say(2, &e)).ok().map(|p| &*Box::leak(Box::new(p)));
-        self.note(t);
-        *self.pipelines.write().entry(*k).or_insert(p)
+        let mut l = self.pipelines.write();
+        if let Some(p) = l.get(k) {
+            return p;
+        }
+        let s: &'static Planned = Box::leak(Box::new(Planned { key: *k, made: OnceLock::new() }));
+        l.insert(*k, s);
+        drop(l);
+        self.slots.lock().push_back(s);
+        // (Under the queue's lock, so that no helper misses it on its way to sleep.)
+        let _q = self.queue.lock();
+        self.more.notify_one();
+        s
     }
 
     /// A module's part of pipelines, made now if it isn't yet.
@@ -382,12 +451,14 @@ impl Programs {
         if !d.vertex.is_some_and(|m| ready(m, FRONT_PART)) || !d.pixel.is_none_or(|m| ready(m, PIXEL_PART)) {
             self.parts_waited.fetch_add(1, Relaxed);
         }
+        let t = std::time::Instant::now();
         let front = self.part(d.vertex.ok_or("no vertex program")?, if d.wireframe { LINES_PART } else { FRONT_PART }).ok_or("no part of the vertex program")?;
         let pixel = match d.pixel {
             Some(m) => self.part(m, PIXEL_PART),
             None => self.no_pixel.get_or_init(|| self.g.part_pixel(&PipelineDesc { samples: 1, ..Default::default() }).map(Arc::new).map_err(|e| gpu::say(2, &e)).ok()).clone(),
         }
         .ok_or("no part of the pixel program")?;
+        self.spent[1].fetch_add(t.elapsed().as_micros() as u64, Relaxed);
         let output = {
             let mut formats = [Format::NONE; 9];
             formats[..8].copy_from_slice(&d.colors);
@@ -404,15 +475,16 @@ impl Programs {
             }
         };
         let t = std::time::Instant::now();
-        let r = self.g.join([input, front, pixel, output], false);
+        let r = self.g.join([input, front, pixel, output]);
         self.joined.0.fetch_add(1, Relaxed);
         self.joined.1.fetch_add(t.elapsed().as_micros() as u64, Relaxed);
         r
     }
 
-    fn make(&self, k: &Key) -> Result<Pipeline, String> {
+    pub(crate) fn make(&self, k: &Key) -> Result<Pipeline, String> {
         // SAFETY: programs are never freed; the key was made from references to them.
         let (v, p): (&'static Program, Option<&'static Program>) = unsafe { (&*(k.vertex as *const Program), (k.pixel as *const Program).as_ref()) };
+        let t = std::time::Instant::now();
         let vs = self.shader(v).ok_or_else(|| format!("{}: no vertex program", v.name))?;
         let vm = if k.record[0] == NO_RECORD { self.module(v) } else { self.variant(v, 0, 0, k.record[0]) };
         let vm = vm.ok_or_else(|| format!("{}: no vertex program", v.name))?;
@@ -434,6 +506,7 @@ impl Programs {
                 return Err(format!("{}: no pixel program", p.name));
             }
         }
+        self.spent[0].fetch_add(t.elapsed().as_micros() as u64, Relaxed);
         for i in 0..8 {
             let mask = k.mask >> (4 * i) & 15;
             d.blend[i] = blend(k.blend[i], if written >> i & 1 != 0 { mask as u8 } else { 0 });

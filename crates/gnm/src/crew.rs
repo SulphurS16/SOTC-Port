@@ -50,6 +50,8 @@ impl Crew {
             let s = shared.clone();
             std::thread::Builder::new()
                 .name(format!("crew {i}"))
+                // (Programs are translated here when a frame needs one first: that takes a deep stack.)
+                .stack_size(16 << 20)
                 .spawn(move || {
                     if let Some(f) = STARTED.get() {
                         f(&format!("crew {i}"));

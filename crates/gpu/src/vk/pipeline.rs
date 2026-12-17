@@ -159,15 +159,14 @@ impl Gpu {
     pub fn part_output(&'static self, d: &PipelineDesc) -> Result<Part, String> {
         Ok(Part { gpu: self, raw: self.make(d, Some(Lib::FRAGMENT_OUTPUT_INTERFACE))? })
     }
-    /// One pipeline of the four kinds of part. `best`: as good as one made in one piece, which takes about as long; a joined one
-    /// is there at once otherwise.
-    pub fn join(&'static self, parts: [Arc<Part>; 4], best: bool) -> Result<Pipeline, String> {
+    /// One pipeline of the four kinds of part, there at once. (Not kept in the cache for the next run: joining again costs
+    /// microseconds, and with every pipeline joined the cache grew to gigabytes.)
+    pub fn join(&'static self, parts: [Arc<Part>; 4]) -> Result<Pipeline, String> {
         let raw = parts.each_ref().map(|p| p.raw);
         let mut l = vk::PipelineLibraryCreateInfoKHR::default().libraries(&raw);
-        let flags = if best { vk::PipelineCreateFlags::LINK_TIME_OPTIMIZATION_EXT } else { vk::PipelineCreateFlags::empty() };
-        let info = [vk::GraphicsPipelineCreateInfo::default().flags(flags).layout(self.layout).push_next(&mut l)];
+        let info = [vk::GraphicsPipelineCreateInfo::default().layout(self.layout).push_next(&mut l)];
         // SAFETY: plain object creation.
-        let p = unsafe { self.dev.create_graphics_pipelines(self.cache, &info, None) }.map_err(|e| format!("joined pipeline: {}", e.1))?;
+        let p = unsafe { self.dev.create_graphics_pipelines(vk::PipelineCache::null(), &info, None) }.map_err(|e| format!("joined pipeline: {}", e.1))?;
         Ok(Pipeline { gpu: self, raw: p[0], compute: false, parts: parts.into() })
     }
 
@@ -236,7 +235,8 @@ impl Gpu {
             .layout(self.layout)
             .push_next(&mut ri);
         if part.is_some() {
-            info = info.flags(vk::PipelineCreateFlags::LIBRARY_KHR | vk::PipelineCreateFlags::RETAIN_LINK_TIME_OPTIMIZATION_INFO_EXT).push_next(&mut lib);
+            // (Joined without link-time optimization only: nothing more is kept for it.)
+            info = info.flags(vk::PipelineCreateFlags::LIBRARY_KHR).push_next(&mut lib);
         }
         // SAFETY: plain object creation.
         let p = unsafe { self.dev.create_graphics_pipelines(self.cache, &[info], None) }.map_err(|e| format!("{}: {}", if part.is_some() { "part of a pipeline" } else { "pipeline" }, e.1))?;

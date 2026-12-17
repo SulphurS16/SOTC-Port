@@ -4,7 +4,7 @@
 //! What is recorded goes onto a tape (`tape`), of which the card's commands are made later. The state words are the console's; they are taken apart when they are set, so a draw only puts together what changed.
 
 use crate::Core;
-use crate::programs::{Key, NO_RECORD, Program};
+use crate::programs::{Key, NO_RECORD, Planned, Program};
 use crate::textures::Texture;
 use crate::tape::{Begun, State, Step, Tape, What};
 use gpu::{Access, Commands, Compare, Format, Load, Pipeline, RasterState, Rect, Region, StencilFace, Topology, Viewport};
@@ -94,7 +94,7 @@ pub struct Counted {
 /// What a kind of draw needs, worked out once (`Context::prepare`).
 #[derive(Clone)]
 pub struct Prepared {
-    pipeline: &'static Pipeline,
+    pipeline: &'static Planned,
     raster: RasterState,
     indices: (u64, bool),
     /// The vertex program's first register for a draw's own pointer; how many registers each program takes, and what they hold.
@@ -119,7 +119,7 @@ pub struct Context {
     clear_stencil: Option<u8>,
     key: Key,
     key_changed: bool,
-    pipeline: Option<&'static Pipeline>,
+    pipeline: Option<&'static Planned>,
     mask: u32,
     colors_off: bool,
     raster: RasterState,
@@ -704,7 +704,7 @@ impl Context {
                     self.key.mask &= !(15 << (4 * i));
                 }
             }
-            self.pipeline = self.core.programs.graphics(&self.key);
+            self.pipeline = Some(self.core.programs.graphics(&self.key));
         }
         let Some(pipeline) = self.pipeline else { return false };
         let has_depth = self.key.depth != Format::NONE;
@@ -728,7 +728,7 @@ impl Context {
 
     /// Tells the card a draw's pipeline and state, as far as it doesn't know them.
     #[inline]
-    fn place(&mut self, pipeline: &'static Pipeline, raster: &RasterState) {
+    fn place(&mut self, pipeline: &'static Planned, raster: &RasterState) {
         // The rectangle drawn to is cut to the targets: nothing may go beyond them.
         let v = self.viewport;
         let s = if self.scissor_on { self.scissor } else { [0, 0, 16384, 16384] };
@@ -736,7 +736,7 @@ impl Context {
         let (x1, y1) = (s[2].min((v.x + v.width) as i32).min(self.area.0 as i32), s[3].min((v.y + v.height) as i32).min(self.area.1 as i32));
         let rect = Rect { x: x0, y: y0, width: (x1 - x0).max(0) as u32, height: (y1 - y0).max(0) as u32 };
         let (c, told) = (&mut self.tape, &mut self.told);
-        let a = pipeline as *const Pipeline as usize;
+        let a = pipeline as *const Planned as usize;
         if told.graphics != a {
             told.graphics = a;
             self.counts.pipelines += 1;
@@ -776,8 +776,8 @@ impl Context {
             return;
         }
         let t = &self.told;
-        // SAFETY: pipelines of draws are never freed.
-        let pipeline = unsafe { (t.graphics as *const Pipeline).as_ref() };
+        // SAFETY: slots of draws' pipelines are never freed.
+        let pipeline = unsafe { (t.graphics as *const Planned).as_ref() };
         let index = t.index.and_then(|(a, wide)| self.core.space.find(a).map(|(b, at)| (b, at, wide)));
         let s = State { pass: self.in_pass.then(|| self.tape.pass()), pipeline, raster: t.raster, view: t.view, topology: t.topology, index, words: t.words, known: t.known };
         self.tape.state(s);

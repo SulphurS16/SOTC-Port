@@ -9,13 +9,14 @@
 //! thread's list; lists past `CACHE_MAX` blocks hand half to a shared pool in
 //! one step (a chain of blocks, linked through their first two words).
 //!
-//! Larger blocks, those aligned past 16 bytes and everything once the arena
-//! is full go to the system heap. A block's size class comes from its layout
+//! Larger blocks come from one of `HEAPS` heaps of their own, each thread
+//! keeping to one (`big`); those aligned past 16 bytes and small ones once the
+//! arena is full go to the system heap. A block's size class comes from its layout
 //! at `dealloc`, whether it is ours from its address. Memory stays in the
 //! arena: what threads free is used again, nothing returns to the system.
 
 use std::alloc::{GlobalAlloc, Layout, System};
-use std::cell::UnsafeCell;
+use std::cell::{Cell, UnsafeCell};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 /// Sizes served here: a class per 16 bytes up to `SMALL`.
@@ -157,6 +158,85 @@ unsafe fn spill(cache: &mut Cache, c: usize) {
     unlock();
 }
 
+/// Heaps for blocks past `SMALL` (aligned to at most 16), each thread keeping to one: a block's first 16 bytes name its heap.
+/// (They all went to the process heap, at whose one lock the native renderer's 16 threads translating programs queued for 80 %
+/// of their time; 17 ms a translation in the game against 1 to 3 outside it.)
+const HEAPS: usize = 16;
+static HEAP: [AtomicUsize; HEAPS] = [const { AtomicUsize::new(0) }; HEAPS];
+static NEXT_HEAP: AtomicUsize = AtomicUsize::new(0);
+thread_local! {
+    static MY_HEAP: Cell<usize> = const { Cell::new(usize::MAX) };
+}
+const HEADER: usize = 16;
+
+#[inline]
+fn big(l: &Layout) -> bool {
+    l.size() > SMALL && l.align() <= 16
+}
+
+/// The calling thread's heap.
+fn heap() -> windows_sys::Win32::Foundation::HANDLE {
+    use windows_sys::Win32::System::Memory::{GetProcessHeap, HeapCreate, HeapDestroy};
+    let i = MY_HEAP
+        .try_with(|m| {
+            if m.get() == usize::MAX {
+                m.set(NEXT_HEAP.fetch_add(1, Ordering::Relaxed) % HEAPS);
+            }
+            m.get()
+        })
+        .unwrap_or(0);
+    let h = HEAP[i].load(Ordering::Acquire);
+    if h != 0 {
+        return h as _;
+    }
+    // SAFETY: a new heap, growable and serialized: blocks may be freed on other threads.
+    let new = unsafe { HeapCreate(0, 0, 0) } as usize;
+    if new == 0 {
+        // SAFETY: always there.
+        return unsafe { GetProcessHeap() };
+    }
+    match HEAP[i].compare_exchange(0, new, Ordering::AcqRel, Ordering::Acquire) {
+        Ok(_) => new as _,
+        Err(other) => {
+            // SAFETY: nothing came from it.
+            unsafe { HeapDestroy(new as _) };
+            other as _
+        }
+    }
+}
+
+unsafe fn big_alloc(size: usize) -> *mut u8 {
+    use windows_sys::Win32::System::Memory::HeapAlloc;
+    let h = heap();
+    // SAFETY: HeapAlloc's blocks are aligned to 16.
+    let b = unsafe { HeapAlloc(h, 0, size + HEADER) } as *mut u8;
+    if b.is_null() {
+        return b;
+    }
+    unsafe {
+        *(b as *mut usize) = h as usize;
+        b.add(HEADER)
+    }
+}
+
+unsafe fn big_free(p: *mut u8) {
+    use windows_sys::Win32::System::Memory::HeapFree;
+    unsafe {
+        let b = p.sub(HEADER);
+        HeapFree(*(b as *const usize) as _, 0, b as _);
+    }
+}
+
+unsafe fn big_realloc(p: *mut u8, new_size: usize) -> *mut u8 {
+    use windows_sys::Win32::System::Memory::HeapReAlloc;
+    unsafe {
+        let b = p.sub(HEADER);
+        // (The heap's name moves with the block.)
+        let n = HeapReAlloc(*(b as *const usize) as _, 0, b as _, new_size + HEADER) as *mut u8;
+        if n.is_null() { n } else { n.add(HEADER) }
+    }
+}
+
 pub struct Falloc;
 
 #[inline]
@@ -194,6 +274,9 @@ unsafe impl GlobalAlloc for Falloc {
             LARGE_ALLOCS[0].fetch_add(1, Ordering::Relaxed);
             LARGE_ALLOCS[1].fetch_add(size, Ordering::Relaxed);
         }
+        if big(&l) {
+            return unsafe { big_alloc(size) };
+        }
         unsafe { System.alloc(l) }
     }
 
@@ -215,6 +298,9 @@ unsafe impl GlobalAlloc for Falloc {
             let _ = done;
             return;
         }
+        if big(&l) {
+            return unsafe { big_free(p) };
+        }
         unsafe { System.dealloc(p, l) }
     }
 
@@ -224,7 +310,11 @@ unsafe impl GlobalAlloc for Falloc {
             if new_size != 0 && new_size <= SMALL && (new_size - 1) >> 4 == (l.size() - 1) >> 4 {
                 return p;
             }
-        } else if !ON.load(Ordering::Relaxed) || new_size > SMALL {
+        } else if big(&l) {
+            if new_size > SMALL {
+                return unsafe { big_realloc(p, new_size) };
+            }
+        } else if l.align() > 16 || (!ON.load(Ordering::Relaxed) && new_size <= SMALL) {
             return unsafe { System.realloc(p, l, new_size) };
         }
         let new = unsafe { self.alloc(Layout::from_size_align_unchecked(new_size, l.align())) };

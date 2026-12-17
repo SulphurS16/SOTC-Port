@@ -1,5 +1,5 @@
 //! Translates every different program of a pack and says what went wrong, by kind:
-//!   all <pack> [--write <folder>] [--only <text in the name>] [--slow]
+//!   all <pack> [--write <folder>] [--only <text in the name>] [--slow] [--threads <n>]
 //! `--write` leaves each module as <hash>.spv (then tools/run/spvval.sh validates them) and an index.
 use shaders::{Options, Program, Stage, Variant};
 use std::collections::{BTreeMap, HashMap};
@@ -36,13 +36,18 @@ fn main() {
     let errors: Mutex<BTreeMap<String, (usize, String)>> = Mutex::default();
     let warnings: Mutex<BTreeMap<String, (usize, String)>> = Mutex::default();
     let counts: Mutex<HashMap<&'static str, usize>> = Mutex::default();
+    // (`--slow`: each translation's time, the slowest told.)
+    let times: Mutex<Vec<(f32, u64, usize)>> = Mutex::default();
     let t0 = std::time::Instant::now();
     std::thread::scope(|s| {
-        for _ in 0..std::thread::available_parallelism().map_or(8, |n| n.get()) {
+        let threads = opt("--threads").and_then(|n| n.parse().ok()).unwrap_or(std::thread::available_parallelism().map_or(8, |n| n.get()));
+        for _ in 0..threads {
             s.spawn(|| loop {
                 let i = next.fetch_add(1, Ordering::Relaxed);
                 let Some((name, hash, p)) = programs.get(i) else { return };
+                let t = std::time::Instant::now();
                 let r = std::panic::catch_unwind(|| p.translate(&Options::default(), &Variant::default())).unwrap_or_else(|_| Err("panicked".into()));
+                times.lock().unwrap().push((t.elapsed().as_secs_f32() * 1e3, *hash, r.as_ref().map_or(0, |x| x.spirv.len())));
                 match r {
                     Ok(x) => {
                         good.fetch_add(1, Ordering::Relaxed);
@@ -73,6 +78,16 @@ fn main() {
     });
     println!("{} translated in {:.1} s, {:.1} MiB of SPIR-V", good.load(Ordering::Relaxed), t0.elapsed().as_secs_f32(), words.load(Ordering::Relaxed) as f32 * 4.0 / 1048576.0);
     for (n, c) in counts.lock().unwrap().iter() { println!("  {c:6} {n}"); }
+    if a.iter().any(|x| x == "--slow") {
+        let mut t = times.lock().unwrap().clone();
+        t.sort_by(|a, b| b.0.total_cmp(&a.0));
+        let all: f32 = t.iter().map(|x| x.0).sum();
+        println!("translating took {:.1} ms on average; over 15 ms: {}; the slowest:", all / t.len().max(1) as f32, t.iter().filter(|x| x.0 >= 15.0).count());
+        for (ms, h, w) in t.iter().take(12) { println!("  {h:016x} {ms:.1} ms, {w} words"); }
+        for want in a.iter().filter_map(|x| x.strip_prefix("--hash=")) {
+            if let Some((ms, h, w)) = t.iter().find(|x| format!("{:016x}", x.1) == want) { println!("  asked: {h:016x} {ms:.1} ms, {w} words"); }
+        }
+    }
     for (what, m) in [("not translated", &errors), ("warnings", &warnings)] {
         let m = m.lock().unwrap();
         println!("{what}: {} kinds", m.len());

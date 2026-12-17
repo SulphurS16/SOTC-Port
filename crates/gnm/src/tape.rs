@@ -4,7 +4,7 @@
 
 use crate::Core;
 use crate::order::{self, Run};
-use crate::programs::Program;
+use crate::programs::{Planned, Program, Programs};
 use crate::textures::Texture;
 use crate::trail::{self, Times};
 use gpu::{Access, Buffer, Commands, Load, Pass, Pipeline, RasterState, Rect, Submission, Topology, View, Viewport};
@@ -51,7 +51,7 @@ impl Begun {
 pub struct State {
     /// The number of the pass under way.
     pub pass: Option<u32>,
-    pub pipeline: Option<&'static Pipeline>,
+    pub pipeline: Option<&'static Planned>,
     pub raster: Option<RasterState>,
     pub view: Option<(Viewport, Rect)>,
     pub topology: Option<Topology>,
@@ -119,7 +119,7 @@ impl Step {
 enum Op {
     Begin(u32),
     End,
-    Pipeline(&'static Pipeline),
+    Pipeline(&'static Planned),
     Raster(u32),
     View(u32),
     Topology(Topology),
@@ -198,7 +198,7 @@ impl Tape {
         self.passes.len() as u32 - 1
     }
     #[inline]
-    pub fn pipeline(&mut self, p: &'static Pipeline) {
+    pub fn pipeline(&mut self, p: &'static Planned) {
         self.ops.push(Op::Pipeline(p));
     }
     #[inline]
@@ -280,9 +280,11 @@ impl Tape {
     }
 
     /// Makes commands of a part of the list, from where `state` stands (none: its beginning).
-    fn play(&self, part: Range<usize>, state: Option<u32>, c: &mut Commands, times: &mut Times) {
+    fn play(&self, part: Range<usize>, state: Option<u32>, c: &mut Commands, times: &mut Times, programs: &Programs) {
         let mut raster: Option<RasterState> = None;
         let mut inside = None;
+        // (Whether the pipeline in place could be made: draws without one are left out.)
+        let mut drawable = true;
         if c.gpu().caps.dynamic_clamp {
             c.clamp_depth(true);
         }
@@ -293,7 +295,10 @@ impl Tape {
                 inside = Some(p);
             }
             if let Some(p) = s.pipeline {
-                c.pipeline(p);
+                match p.get(programs) {
+                    Some(p) => c.pipeline(p),
+                    None => drawable = false,
+                }
             }
             if let Some(r) = &s.raster {
                 c.raster(r, None);
@@ -326,7 +331,13 @@ impl Tape {
                     times.note(c, || self.title(inside));
                     inside = None;
                 }
-                Op::Pipeline(p) => c.pipeline(p),
+                Op::Pipeline(p) => match p.get(programs) {
+                    Some(p) => {
+                        c.pipeline(p);
+                        drawable = true;
+                    }
+                    None => drawable = false,
+                },
                 Op::Raster(r) => {
                     let r = &self.rasters[*r as usize];
                     c.raster(r, raster.as_ref());
@@ -339,6 +350,7 @@ impl Tape {
                 Op::Topology(t) => c.topology(*t),
                 Op::Words { at, n, from } => c.words(*at as u32, &self.words[*from as usize..*from as usize + *n as usize]),
                 Op::Index(b, at, wide) => c.index_buffer(b, *at, *wide),
+                Op::Draw { .. } | Op::DrawIndexed { .. } | Op::Indirect { .. } | Op::Counted(_) if !drawable => {}
                 Op::Draw { count, instances, first, first_instance } => c.draw(*count, *instances, *first, *first_instance),
                 Op::DrawIndexed { count, instances, first, first_instance } => c.draw_indexed(*count, *instances, *first, 0, *first_instance),
                 Op::Indirect { b, at, indexed } => c.draw_indirect(b, *at, *indexed, 1, 0),
@@ -551,7 +563,7 @@ impl Frame {
                 }
                 for p in &shares[i] {
                     match p {
-                        Part::Entries(t, r, state) => lists[*t].play(r.clone(), *state, &mut c, &mut times),
+                        Part::Entries(t, r, state) => lists[*t].play(r.clone(), *state, &mut c, &mut times, core.programs),
                         Part::Steps(r, steps) => play_run(lists, &runs[*r], steps.clone(), &mut c, &mut times),
                     }
                 }
