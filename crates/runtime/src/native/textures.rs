@@ -6,7 +6,7 @@
 
 use super::calls::{depth_of, of, target_of};
 use super::core;
-use super::patch::{own, rd, wr};
+use super::patch::{base, own, rd, wr};
 use gnm::sharp;
 use gnm::textures::Use;
 use std::cell::Cell;
@@ -22,6 +22,14 @@ const COLOR_PLAIN: u64 = 0x124;
 const DEPTH: u64 = 0x164;
 const WIDTH: u64 = 0x198;
 const LAYERS: u64 = 0x1A4;
+
+/// Where the game keeps the numbers of its two heaps for memory of the card's kind and of the processor's.
+pub const CARD_HEAP: u64 = 0x2dd9f84;
+pub const PROCESSOR_HEAP: u64 = 0x2dd9f80;
+/// The place of a heap's number for pixels, which only the processor reads now.
+fn heap_for_pixels(a: u64) -> u64 {
+    if a == base() + CARD_HEAP { base() + PROCESSOR_HEAP } else { a }
+}
 
 /// Two numbers in one register, as the engine passes colours.
 #[repr(C)]
@@ -99,7 +107,14 @@ fn adopt(texture: u64, parent: Option<u64>, name: &str, use_: Option<Use>, besid
 #[allow(clippy::too_many_arguments)]
 extern "sysv64" fn create(w: u32, h: u32, depth: u32, layers: u32, mips: u32, format: u32, use_: u32, samples: u32, name: u64, info: u64) -> u64 {
     let Some(f) = own::create() else { return 0 };
-    let t = f(w, h, depth, layers, mips, format, use_, samples, name, info);
+    // SAFETY: the caller's description, 0x40 bytes; its maker reads it and keeps nothing of it.
+    let t = if info == 0 {
+        f(w, h, depth, layers, mips, format, use_, samples, name, 0)
+    } else {
+        let mut i: [u64; 8] = unsafe { rd(info) };
+        i[3] = heap_for_pixels(i[3]);
+        f(w, h, depth, layers, mips, format, use_, samples, name, i.as_ptr() as u64)
+    };
     // SAFETY: a C string of the game's, or none.
     let name = if name == 0 { "a texture".into() } else { unsafe { std::ffi::CStr::from_ptr(name as *const _) }.to_string_lossy() };
     // (The one depth target that compute programs write.)
@@ -109,7 +124,7 @@ extern "sysv64" fn create(w: u32, h: u32, depth: u32, layers: u32, mips: u32, fo
 
 extern "sysv64" fn from_file(stream: u64, size: u64, c: u64, heap: u64) -> u64 {
     let Some(f) = own::from_file() else { return 0 };
-    let t = f(stream, size, c, heap);
+    let t = f(stream, size, c, heap_for_pixels(heap));
     if t != 0 {
         let id = adopt(t, None, "a file's texture", Some(Use::File), false);
         // SAFETY: the file's small levels lie in memory now; they are the ones its T# shows.

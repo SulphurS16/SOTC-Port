@@ -9,6 +9,7 @@ mod look;
 pub mod memory;
 mod patch;
 mod textures;
+mod timeline;
 
 use std::sync::OnceLock;
 
@@ -77,9 +78,12 @@ pub fn start(title: Option<&str>) -> Result<(), String> {
 
 /// Puts our functions in place of the game's, as its code is loaded.
 pub fn install(p: &mut crate::patch::Patcher) {
-    let l = [calls::table(), textures::table(), waits::table(), memory::table(), buffers::table()];
+    let l = [calls::table(), textures::table(), waits::table(), memory::table(), buffers::table(), frame::table()];
     let done: usize = l.iter().map(|t| patch::install(p, t)).sum();
-    crate::info!("native: {done} of {} functions of the game replaced", l.iter().map(|t| t.len()).sum::<usize>());
+    // What the engine takes memory of the card's kind for although the card, with textures and programs of its own, never looks
+    // at it, comes from its other heap: pixels, program code, the backend's lists for a way of culling that stays off.
+    let moved: usize = [(0x97a50, 0x98570), (0xb0ced0, 0xb0d250), (0x8f6f0, 0x90020)].iter().map(|r| patch::redirect(p, r.0, r.1, textures::CARD_HEAP, textures::PROCESSOR_HEAP)).sum();
+    crate::info!("native: {done} of {} functions of the game replaced, {moved} places take other memory", l.iter().map(|t| t.len()).sum::<usize>());
 }
 
 /// The control command `native ...`.
@@ -133,10 +137,12 @@ mod waits {
     /// The end of a frame: the game's own code spins until the card has done the frame before; by then it has.
     extern "sysv64" fn frame_over(backend: u64, p: u64) {
         // SAFETY: the engine's backend: the two frames' labels, the numbers they get, which one is this frame's.
+        super::timeline::mark("the frame is recorded", 0);
         unsafe {
             let next = ((rd::<u32>(backend + 0x7b0) + 1) & 1) as u64;
             frame::wait_frame(rd(backend + 0x770 + next * 8), rd(backend + 0x780 + next * 8));
         }
+        super::timeline::mark("the frame before is done", 0);
         if let Some(f) = own::frame_over() {
             f(backend, p);
         }

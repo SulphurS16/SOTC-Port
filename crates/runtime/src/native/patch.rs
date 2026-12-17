@@ -57,6 +57,24 @@ fn one(p: &mut crate::patch::Patcher, r: &Replace) -> Result<(), String> {
     Ok(())
 }
 
+/// Makes the code in [lo, hi) of the game's module use the word or pointer at `to` wherever it names `from`; how often it did.
+pub fn redirect(p: &mut crate::patch::Patcher, lo: u32, hi: u32, from: u64, to: u64) -> usize {
+    use iced_x86::{Decoder, DecoderOptions};
+    let code = p.image[lo as usize..hi as usize].to_vec();
+    let mut dec = Decoder::with_ip(64, &code, p.base + lo as u64, DecoderOptions::NONE);
+    let mut n = 0;
+    while dec.can_decode() {
+        let i = dec.decode();
+        if !i.is_invalid() && i.is_ip_rel_memory_operand() && i.ip_rel_memory_address() == p.base + from {
+            let at = (i.ip() - p.base) as usize + dec.get_constant_offsets(&i).displacement_offset();
+            let d = i32::from_le_bytes(p.image[at..at + 4].try_into().unwrap()) + (to as i64 - from as i64) as i32;
+            p.image[at..at + 4].copy_from_slice(&d.to_le_bytes());
+            n += 1;
+        }
+    }
+    n
+}
+
 /// The first whole instructions of the function at `ip` (in `code`) that cover a jump (5 bytes), and their length.
 fn prologue(code: &[u8], ip: u64) -> Result<(Vec<iced_x86::Instruction>, usize), String> {
     use iced_x86::{Decoder, DecoderOptions, FlowControl};

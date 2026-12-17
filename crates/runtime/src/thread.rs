@@ -1051,6 +1051,11 @@ pub fn set_raised_priority(raised: bool) {
 /// threads did in its long frames; `gap`: of those, the samples while the
 /// graphics CP waited for the title (`hitch` too): what the title was doing
 /// instead of submitting, with the job workers' guest code over all of them.
+/// The game's threads: name, the system's number, the cell that names which of our functions each is in.
+pub fn guest_threads() -> Vec<(String, u32, &'static std::sync::atomic::AtomicU64)> {
+    THREADS.lock().iter().map(|t| (t.name(), t.host_tid.load(Ordering::Relaxed) as u32, &t.hle_call)).filter(|t| t.1 != 0).collect()
+}
+
 pub fn sample_threads(ms: u64, starved: bool, hitch: bool, gap: bool) {
     let _ = std::thread::Builder::new().name("sampler".into()).spawn(move || {
         use windows_sys::Win32::System::Diagnostics::Debug::{CONTEXT, GetThreadContext};

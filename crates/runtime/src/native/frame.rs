@@ -1,5 +1,7 @@
 //! A frame's end: lists handed to the card in order, the picture shown, the pace kept, screenshots taken.
 
+use super::patch::own;
+use super::timeline::mark;
 use super::{calls, core, textures};
 use gnm::gpu::{Access, Buffer, Image, Present, Region, Submission, Surface, Swapchain};
 use parking_lot::{Condvar, Mutex};
@@ -41,12 +43,32 @@ fn whole(ctx: u64) -> Vec<Submission> {
 /// One of the game's lists is whole: to the card at once (the game waits for some of their results).
 pub fn submit(ctx: u64) {
     let l = whole(ctx);
-    core().submit(l, &[], None);
+    READY.lock().extend(l);
+}
+
+/// Lists in the order the card gets them, until their job has them all.
+static READY: Mutex<Vec<Submission>> = Mutex::new(Vec::new());
+
+own! {
+    submit_job(also): 0xd07c0, fn(u64), submit_job;
+}
+/// One of the engine's jobs that hand lists over (a few each frame, one after another): all of its lists at once.
+extern "sysv64" fn submit_job(params: u64) {
+    if let Some(f) = own::submit_job() {
+        f(params);
+    }
+    let l = std::mem::take(&mut *READY.lock());
+    if !l.is_empty() {
+        mark("lists ready", l.len() as u64);
+        let n = core().submit(l, &[], None);
+        mark("handed over", n);
+    }
 }
 
 /// The frame's last list, then the picture.
 pub fn flip(ctx: u64, buffer: i32, arg: i64) {
-    let mut l = whole(ctx);
+    let mut l = std::mem::take(&mut *READY.lock());
+    l.extend(whole(ctx));
     let frame = crate::gpu::FRAMES.load(Relaxed) + 1;
     let picture = textures::display(buffer).map(|t| t.image.clone());
     let shots = shots(frame);
@@ -58,6 +80,7 @@ pub fn flip(ctx: u64, buffer: i32, arg: i64) {
         });
     }
     let looks = super::look::take(&mut l);
+    mark("the last list is ready", 0);
     pace();
     let t = Instant::now();
     let n = match (&picture, WINDOW.lock().as_mut()) {
@@ -65,6 +88,7 @@ pub fn flip(ctx: u64, buffer: i32, arg: i64) {
         _ => core().submit(l, &[], None),
     };
     let shown = t.elapsed();
+    mark("handed over with the picture", n);
     {
         let mut d = DONE.lock();
         d[(arg as usize) & 7] = (arg as u64, n);
