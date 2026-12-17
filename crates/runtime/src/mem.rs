@@ -255,7 +255,8 @@ const WRITE_WATCH_FLAG_RESET: u32 = 1;
 pub fn reserve_guest_range() -> Result<(), String> {
     let size = (GUEST_END - GUEST_BASE) as usize;
     let mut p = std::ptr::null_mut();
-    if std::env::var("SOTC_WRITE_WATCH").map(|v| v != "0").unwrap_or(true) {
+    // (The native renderer is told of what changes, and watches nothing.)
+    if !crate::native::on() && std::env::var("SOTC_WRITE_WATCH").map(|v| v != "0").unwrap_or(true) {
         p = unsafe { VirtualAlloc(GUEST_BASE as _, size, MEM_RESERVE | MEM_WRITE_WATCH, PAGE_NOACCESS) };
         if p.is_null() {
             crate::warn!("guest range: write watching unavailable (error {}); textures are validated by hashing", last_error());
@@ -644,6 +645,8 @@ fn put_kept(lo: u64, hi: u64) {
 pub static COMMITTED: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
 fn host_commit(addr: u64, size: u64, prot: u32) -> Result<(), MemError> {
+    // (What the native renderer's card sees in place is committed for good.)
+    let Some((addr, size)) = crate::native::memory::outside(addr, size) else { return Ok(()) };
     COMMITTED[0].fetch_add(size, std::sync::atomic::Ordering::Relaxed);
     // (Pages of an earlier unmap still queued for the decommit thread: gone
     // first, so the commit makes them fresh -- `tune decommit_async`.)
@@ -921,6 +924,7 @@ pub fn map_hold_report() -> Option<String> {
 }
 
 fn host_decommit(addr: u64, size: u64) {
+    let Some((addr, size)) = crate::native::memory::outside(addr, size) else { return };
     COMMITTED[1].fetch_add(size, std::sync::atomic::Ordering::Relaxed);
     // (`tune mem_keep`: committed still, closed to the CPU -- imports of the
     // pages stay valid; zeroed when the title maps them again.)
@@ -1093,6 +1097,7 @@ fn settle_decommits(lo: u64, hi: u64) {
 }
 
 pub fn host_protect(addr: u64, size: u64, prot: u32) -> Result<(), MemError> {
+    let Some((addr, size)) = crate::native::memory::outside(addr, size) else { return Ok(()) };
     let mut old = 0u32;
     let ok = unsafe { VirtualProtect(addr as _, size as usize, win_prot(prot), &mut old) };
     if ok == 0 { Err(MemError::HostFailure(last_error())) } else { Ok(()) }
@@ -1180,6 +1185,7 @@ impl MemState {
         for k in keys {
             let v = self.vmas.remove(&k).unwrap();
             self.dphys_remove(&v);
+            crate::native::memory::note(v.start, v.end(), false);
             if v.kind != VmaKind::Reserved {
                 decommit.push((v.start, v.size));
             }
@@ -1217,6 +1223,10 @@ impl MemState {
             let r = host_commit(addr, size, prot);
             map_cpu(1, thread_cycles().wrapping_sub(c0));
             r?;
+            if kind != VmaKind::Direct {
+                // (Memory that stays committed holds what lay there before; only direct memory may, as on the console.)
+                crate::native::memory::zero(addr, size);
+            }
             map_phase(3, tc);
             crate::exception::arm_data_watch(addr, addr + size, prot);
         }
@@ -1236,6 +1246,7 @@ impl MemState {
         if kind == VmaKind::Flexible {
             self.flexible_used += size;
         }
+        crate::native::memory::note(addr, addr + size, true);
         let v = Vma { start: addr, size, kind, prot, phys, mtype, name: name.to_string() };
         self.dphys_add(&v);
         self.vmas.insert(addr, v);

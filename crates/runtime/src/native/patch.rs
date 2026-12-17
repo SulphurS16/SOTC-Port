@@ -1,0 +1,150 @@
+//! Our functions in place of the game's: a jump at the start of each, and a way to the game's own where ours goes on with it.
+//! The game's functions follow the System V calling convention, so ours are `extern "sysv64"`.
+//!
+//! Everything that depends on x86 is here. What is replaced by what stands in tables (`own!`), which a recompiler for other
+//! processors can read as well. (From another port, its `native/patch.rs` and `modcode.rs`.)
+
+use std::sync::atomic::{AtomicU64, Ordering::*};
+
+/// One of the game's functions and ours.
+pub struct Replace {
+    /// Offset in the game's main module.
+    pub at: u32,
+    pub name: &'static str,
+    pub ours: usize,
+    /// Where the game's own can be called from (0 when it does nothing); None: it is replaced for good.
+    pub own: Option<&'static AtomicU64>,
+}
+
+/// Puts the table's functions in; how many it were.
+pub fn install(p: &mut crate::patch::Patcher, table: &[Replace]) -> usize {
+    BASE.store(p.base, Release);
+    let mut n = 0;
+    for r in table {
+        match one(p, r) {
+            Ok(()) => n += 1,
+            Err(e) => crate::error!("native: {} (+{:#x}) not replaced: {e}", r.name, r.at),
+        }
+    }
+    n
+}
+
+fn one(p: &mut crate::patch::Patcher, r: &Replace) -> Result<(), String> {
+    let o = r.at as usize;
+    let ip = p.base + r.at as u64;
+    let code = p.image[o..(o + 64).min(p.image.len())].to_vec();
+    // (A function of a lone `ret`: they start at multiples of 16, the rest is padding.)
+    let len = match r.own {
+        Some(own) if code[0] != 0xC3 => {
+            let (ins, len) = prologue(&code, ip)?;
+            let at = p.next_trampoline();
+            let thunk = thunk_code(&ins, ip + len as u64, at)?;
+            p.emit_trampoline(&thunk).ok_or("no room near the game's code")?;
+            own.store(at, Release);
+            len
+        }
+        _ => 5,
+    };
+    let mut hop = vec![0xFF, 0x25, 0, 0, 0, 0]; // jmp [rip]
+    hop.extend_from_slice(&(r.ours as u64).to_le_bytes());
+    let hop = p.emit_trampoline(&hop).ok_or("no room near the game's code")?;
+    let rel = i32::try_from(hop as i64 - (ip as i64 + 5)).map_err(|_| "out of reach")?;
+    p.image[o] = 0xE9;
+    p.image[o + 1..o + 5].copy_from_slice(&rel.to_le_bytes());
+    for b in &mut p.image[o + 5..o + len] {
+        *b = 0xCC;
+    }
+    Ok(())
+}
+
+/// The first whole instructions of the function at `ip` (in `code`) that cover a jump (5 bytes), and their length.
+fn prologue(code: &[u8], ip: u64) -> Result<(Vec<iced_x86::Instruction>, usize), String> {
+    use iced_x86::{Decoder, DecoderOptions, FlowControl};
+    let mut dec = Decoder::with_ip(64, code, ip, DecoderOptions::NONE);
+    let (mut list, mut n) = (Vec::new(), 0usize);
+    while n < 5 {
+        if !dec.can_decode() {
+            return Err("its first bytes run past the module".into());
+        }
+        let i = dec.decode();
+        if i.is_invalid() {
+            return Err("its first bytes are not valid instructions".into());
+        }
+        n += i.len();
+        let ends = matches!(i.flow_control(), FlowControl::Return | FlowControl::UnconditionalBranch | FlowControl::IndirectBranch | FlowControl::Interrupt | FlowControl::Exception);
+        list.push(i);
+        if ends && n < 5 {
+            return Err("the function is shorter than the jump".into());
+        }
+    }
+    Ok((list, n))
+}
+
+/// The function's first instructions at `thunk_ip`, then a jump back.
+fn thunk_code(prologue: &[iced_x86::Instruction], back: u64, thunk_ip: u64) -> Result<Vec<u8>, String> {
+    use iced_x86::{BlockEncoder, BlockEncoderOptions, Code, Instruction, InstructionBlock};
+    let mut list = prologue.to_vec();
+    list.push(Instruction::with_branch(Code::Jmp_rel32_64, back).map_err(|e| e.to_string())?);
+    let block = InstructionBlock::new(&list, thunk_ip);
+    BlockEncoder::encode(64, block, BlockEncoderOptions::NONE).map(|r| r.code_buffer).map_err(|e| format!("its first instructions cannot be moved: {e}"))
+}
+
+/// # Safety
+/// `a` is readable memory of the game.
+#[inline]
+pub unsafe fn rd<T: Copy>(a: u64) -> T {
+    unsafe { std::ptr::read_unaligned(a as *const T) }
+}
+/// # Safety
+/// `a` is memory of the game that may be written now.
+#[inline]
+pub unsafe fn wr<T: Copy>(a: u64, v: T) {
+    unsafe { std::ptr::write_unaligned(a as *mut T, v) }
+}
+
+static BASE: AtomicU64 = AtomicU64::new(0);
+/// Where the game's main module lies.
+#[inline]
+pub fn base() -> u64 {
+    BASE.load(Relaxed)
+}
+
+/// A table of the game's functions that ours stand in for: name, offset in the main module, signature, ours. Makes `table()`, and
+/// `own::<name>()`, the game's own function, for those marked `also`.
+macro_rules! own {
+    ($($name:ident $(($also:ident))?: $at:literal, fn($($t:ty),*) $(-> $r:ty)?, $ours:path;)*) => {
+        #[allow(non_upper_case_globals, dead_code)]
+        mod own {
+            #[allow(unused_imports)]
+            use super::*;
+            pub mod at {
+                $(pub static $name: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);)*
+            }
+            $($crate::native::patch::own_one!([$($also)?] $name fn($($t),*) $(-> $r)?);)*
+        }
+        pub fn table() -> Vec<$crate::native::patch::Replace> {
+            vec![$($crate::native::patch::Replace {
+                at: $at,
+                name: stringify!($name),
+                ours: $ours as extern "sysv64" fn($($t),*) $(-> $r)? as usize,
+                own: $crate::native::patch::own_place!([$($also)?] $name),
+            }),*]
+        }
+    };
+}
+macro_rules! own_one {
+    ([] $($rest:tt)*) => {};
+    ([also] $name:ident fn($($t:ty),*) $(-> $r:ty)?) => {
+        /// The game's own function; None where it does nothing.
+        pub fn $name() -> Option<extern "sysv64" fn($($t),*) $(-> $r)?> {
+            let a = at::$name.load(std::sync::atomic::Ordering::Acquire);
+            // SAFETY: the thunk `patch` made for this function.
+            (a != 0).then(|| unsafe { std::mem::transmute::<u64, extern "sysv64" fn($($t),*) $(-> $r)?>(a) })
+        }
+    };
+}
+macro_rules! own_place {
+    ([] $name:ident) => { None };
+    ([also] $name:ident) => { Some(&own::at::$name) };
+}
+pub(super) use {own, own_one, own_place};

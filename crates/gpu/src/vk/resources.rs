@@ -100,6 +100,9 @@ impl Image {
     pub fn bytes(&self) -> u64 {
         self.memory.size
     }
+    pub fn gpu(&self) -> &'static Gpu {
+        self.gpu
+    }
     /// For the vendors' libraries.
     pub fn raw(&self) -> (vk::Image, vk::Format) {
         (self.raw, self.format)
@@ -186,6 +189,38 @@ impl Gpu {
             None => return Err(format!("the table of images is full ({} entries)", p.max)),
         };
         Ok(Slots { gpu: self, first, count })
+    }
+
+    /// Entries that name no image: reads of them give zeros (`Caps::robust`).
+    pub fn empty_slots(&self, first: u32, count: u32) {
+        if !self.caps.robust {
+            return;
+        }
+        let none = vk::DescriptorImageInfo { sampler: vk::Sampler::null(), image_view: vk::ImageView::null(), image_layout: vk::ImageLayout::GENERAL };
+        let infos = vec![none; count.min(4096) as usize];
+        let mut at = first;
+        while at < first + count {
+            let n = (first + count - at).min(4096) as usize;
+            let w: Vec<_> = [(IMAGES, vk::DescriptorType::SAMPLED_IMAGE), (STORAGE, vk::DescriptorType::STORAGE_IMAGE), (IMAGES_ARRAYS, vk::DescriptorType::SAMPLED_IMAGE), (STORAGE_ARRAYS, vk::DescriptorType::STORAGE_IMAGE)]
+                .into_iter()
+                .map(|(b, t)| vk::WriteDescriptorSet::default().dst_set(self.table.set).dst_binding(b).dst_array_element(at).descriptor_type(t).image_info(&infos[..n]))
+                .collect();
+            // SAFETY: the entries are the caller's.
+            unsafe { self.dev.update_descriptor_sets(&w, &[]) };
+            at += n as u32;
+        }
+    }
+
+    /// Addresses with nothing behind them, which programs may read (zeros) and write (lost) without harm. None: the device
+    /// can't promise that.
+    pub fn nothing(&'static self, size: u64) -> Option<Buffer> {
+        if !self.sparse {
+            return None;
+        }
+        let info = vk::BufferCreateInfo::default().size(size).usage(vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS | vk::BufferUsageFlags::STORAGE_BUFFER).flags(vk::BufferCreateFlags::SPARSE_BINDING | vk::BufferCreateFlags::SPARSE_RESIDENCY);
+        // SAFETY: plain object creation; the device reads memory that isn't there as zeros (checked when it was opened).
+        let raw = unsafe { self.dev.create_buffer(&info, None) }.ok()?;
+        Some(self.made(raw, Memory::NONE, size, "nothing"))
     }
 
     /// How many entries the table of images has.
@@ -419,6 +454,55 @@ impl Gpu {
             };
             err("bind buffer", self.dev.bind_buffer_memory(raw, m, 0))?;
             Ok(self.made(raw, Memory::own(m, size, ptr), size, "the process's memory"))
+        }
+    }
+
+    /// A buffer of `size` bytes that begins with memory of this process and goes on with nothing: programs may reach for any
+    /// byte of it, where nothing lies they read zeros and what they write is lost. Err: the device can't do that.
+    ///
+    /// # Safety
+    /// As for `import`.
+    pub unsafe fn import_padded(&'static self, ptr: *mut u8, n: u64, size: u64) -> Result<Buffer, String> {
+        use vk::BufferUsageFlags as U;
+        let f = self.host_memory.as_ref().ok_or("the device can't use the process's own memory")?;
+        if !self.sparse {
+            return Err("the device can't leave parts of a buffer empty".into());
+        }
+        let kind = vk::ExternalMemoryHandleTypeFlags::HOST_ALLOCATION_EXT;
+        // SAFETY: the caller's promise; the rest is plain object creation, the binding waited for.
+        unsafe {
+            let mut p = vk::MemoryHostPointerPropertiesEXT::default();
+            err("memory of the process", f.get_memory_host_pointer_properties(kind, ptr as *const _, &mut p))?;
+            let usage = U::TRANSFER_DST | U::TRANSFER_SRC | U::SHADER_DEVICE_ADDRESS | U::STORAGE_BUFFER | U::INDEX_BUFFER | U::UNIFORM_BUFFER | U::INDIRECT_BUFFER;
+            let mut ext = vk::ExternalMemoryBufferCreateInfo::default().handle_types(kind);
+            let info = vk::BufferCreateInfo::default().size(size).usage(usage).flags(vk::BufferCreateFlags::SPARSE_BINDING | vk::BufferCreateFlags::SPARSE_RESIDENCY).push_next(&mut ext);
+            let raw = err("a buffer with empty parts", self.dev.create_buffer(&info, None))?;
+            let req = self.dev.get_buffer_memory_requirements(raw);
+            let give_up = |e: String| {
+                self.dev.destroy_buffer(raw, None);
+                Err(e)
+            };
+            let Some(ty) = self.memory.shared_type(req.memory_type_bits & p.memory_type_bits) else { return give_up(format!("no kind of memory fits a buffer with empty parts (it takes {:#b}, the process's is {:#b})", req.memory_type_bits, p.memory_type_bits)) };
+            if n % req.alignment != 0 {
+                return give_up(format!("parts of such a buffer are {} bytes", req.alignment));
+            }
+            let mut imp = vk::ImportMemoryHostPointerInfoEXT::default().handle_type(kind).host_pointer(ptr as *mut _);
+            let mut flags = vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
+            let m = match self.dev.allocate_memory(&vk::MemoryAllocateInfo::default().allocation_size(n).memory_type_index(ty).push_next(&mut imp).push_next(&mut flags), None) {
+                Ok(m) => m,
+                Err(e) => return give_up(format!("the process's memory ({} MiB) refused: {e}", n >> 20)),
+            };
+            // (In pieces: some drivers take no more than 2 GiB in one.)
+            let binds: Vec<_> = (0..n.div_ceil(1 << 30)).map(|i| vk::SparseMemoryBind::default().resource_offset(i << 30).size((n - (i << 30)).min(1 << 30)).memory(m).memory_offset(i << 30)).collect();
+            let buffers = [vk::SparseBufferMemoryBindInfo::default().buffer(raw).binds(&binds)];
+            let fence = err("fence", self.dev.create_fence(&Default::default(), None))?;
+            let r = self.with_queue(|q| self.dev.queue_bind_sparse(q, &[vk::BindSparseInfo::default().buffer_binds(&buffers)], fence)).and_then(|_| self.dev.wait_for_fences(&[fence], true, 10_000_000_000));
+            self.dev.destroy_fence(fence, None);
+            if let Err(e) = r {
+                self.dev.free_memory(m, None);
+                return give_up(format!("the process's memory can't be put into such a buffer: {e}"));
+            }
+            Ok(self.made(raw, Memory::own(m, n, ptr), size, "the process's memory"))
         }
     }
 

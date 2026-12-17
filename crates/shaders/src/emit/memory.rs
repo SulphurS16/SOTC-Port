@@ -1,9 +1,11 @@
 //! Memory: the program follows its own pointers on the card.
 //!
-//! An address of the game becomes an address of the card by one look in a small table (`Globals::windows`, one entry for each
-//! 4 GiB of the game's address space): each entry holds what to add. Scalar loads have no bounds, as on the console. Buffers
-//! are read by their V#: base, stride, number of elements and format, all as the program holds them in registers; reads past
-//! the end, and those of lanes switched off, go to a spot of zeros; writes past the end are left out.
+//! An address of the game becomes an address of the card by one look in a small table (the first rows of the globals, one for
+//! each 4 GiB of the game's address space): where that window begins for the card. The address's lower half is added. Scalar
+//! loads have no bounds, as on the console. Buffers are read by their V#: base, stride, number of elements and format, all as
+//! the program holds them in registers; reads past the end, and those of lanes switched off, go to a spot of zeros; writes
+//! past the end are left out. With `Options::guard` the same holds for every address outside what its window shows: the
+//! console's card reads anywhere unharmed, ours is lost for it.
 
 use super::{HashMap, R, T, e, ok};
 use crate::program::Stage;
@@ -31,6 +33,8 @@ pub struct Memory {
     /// Block-local: addresses already turned into the card's, V#s already taken apart.
     block: Option<usize>,
     addresses: HashMap<(Word, Word), Word>,
+    /// Of addresses of the card: where what their window shows ends (`Options::guard`).
+    ends: HashMap<Word, Word>,
     sharps: HashMap<[Word; 4], Sharp>,
     /// The program stores to memory.
     pub writes: bool,
@@ -140,12 +144,30 @@ fn address(tr: &mut T, lo: Word, hi: Word) -> R<Word> {
     let m = tr.u(WINDOWS - 1);
     let w = e(tr.b.bitwise_and(tr.t.u32, None, hi, m))?;
     let row = global_at(tr, w)?;
-    let add = row64(tr, row)?;
-    let at = e(tr.b.composite_construct(tr.t.v2u, None, [lo, hi]))?;
-    let at = e(tr.b.bitcast(tr.t.u64, None, at))?;
-    let a = e(tr.b.i_add(tr.t.u64, None, at, add))?;
+    let window = row64(tr, row)?;
+    let a = offset(tr, window, lo)?;
+    if tr.options.guard {
+        let v = e(tr.b.vector_shuffle(tr.t.v2u, None, row, row, [2, 3]))?;
+        let end = e(tr.b.bitcast(tr.t.u64, None, v))?;
+        tr.mem.ends.insert(a, end);
+    }
     tr.mem.addresses.insert((lo, hi), a);
     Ok(a)
+}
+
+/// Whether an address lies in what its window shows (None: not asked for).
+fn shown(tr: &mut T, at: Word) -> R<Option<Word>> {
+    match tr.mem.ends.get(&at) {
+        Some(&end) => Ok(Some(e(tr.b.u_less_than(tr.t.bool_, None, at, end))?)),
+        None => Ok(None),
+    }
+}
+/// The address, or that of the spot of zeros.
+fn guarded(tr: &mut T, at: Word) -> R<Word> {
+    let Some(c) = shown(tr, at)? else { return Ok(at) };
+    let spot = global(tr, ROW_ZEROS)?;
+    let spot = row64(tr, spot)?;
+    e(tr.b.select(tr.t.u64, None, c, at, spot))
 }
 
 /// Loads `n` words at `at` (the card's address) + 4 * `first`; `shared`: memory the program may itself write.
@@ -175,7 +197,11 @@ fn store(tr: &mut T, p: Word, v: Word) -> R<()> {
 
 fn offset(tr: &mut T, at: Word, by: Word) -> R<Word> {
     let b = e(tr.b.u_convert(tr.t.u64, None, by))?;
-    e(tr.b.i_add(tr.t.u64, None, at, b))
+    let a = e(tr.b.i_add(tr.t.u64, None, at, b))?;
+    if let Some(&end) = tr.mem.ends.get(&at) {
+        tr.mem.ends.insert(a, end);
+    }
+    Ok(a)
 }
 
 // ---------------------------------------------------------------------------
@@ -200,10 +226,14 @@ pub fn scalar(tr: &mut T, ins: &Inst) -> R<()> {
         let (lo, hi) = (tr.sreg(s)?, tr.sreg(s + 1)?);
         let base = address(tr, lo, hi)?;
         let v = match ins.smrd_const_offset() {
-            Some(b) => load(tr, base, b / 4, n, false)?,
-            None => {
-                let o = tr.sreg(ins.smrd_offset())?;
+            Some(b) if !tr.options.guard => load(tr, base, b / 4, n, false)?,
+            o => {
+                let o = match o {
+                    Some(b) => tr.u(b),
+                    None => tr.sreg(ins.smrd_offset())?,
+                };
                 let a = offset(tr, base, o)?;
+                let a = guarded(tr, a)?;
                 load(tr, a, 0, n, false)?
             }
         };
@@ -232,6 +262,13 @@ pub fn scalar(tr: &mut T, ins: &Inst) -> R<()> {
         }
     };
     let (bt, u) = (tr.t.bool_, tr.t.u32);
+    let (at, k) = if tr.options.guard && k > 0 {
+        let b = tr.u(k * 4);
+        (offset(tr, at, b)?, 0)
+    } else {
+        (at, k)
+    };
+    let at = guarded(tr, at)?;
     for (j, v) in load(tr, at, k, n, false)?.into_iter().enumerate() {
         let kj = tr.u(j as u32 * 4);
         let o = e(tr.b.i_add(u, None, off, kj))?;
@@ -358,6 +395,10 @@ pub fn buffer(tr: &mut T, ins: &Inst) -> R<()> {
         e(tr.b.logical_and(bt, None, act, inside))?
     };
     let place = offset(tr, sh.base, at)?;
+    let go = match shown(tr, place)? {
+        Some(c) => e(tr.b.logical_and(bt, None, go, c))?,
+        None => go,
+    };
     if op <= 3 || matches!(op, 8..=15) {
         // Elsewhere: a spot of zeros.
         let spot = global(tr, ROW_ZEROS)?;

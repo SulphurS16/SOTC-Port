@@ -12,10 +12,12 @@ mod images;
 mod lanes;
 mod memory;
 mod shapes;
+mod sources;
 mod stage;
 mod uniform;
 
 pub use shapes::{Class, ImageUse, Shape};
+pub use sources::Source;
 
 use crate::program::{Parameter, Program, Stage};
 use crate::{Options, Shader, Variant};
@@ -1530,6 +1532,7 @@ fn translate_as(program: &Program, options: &Options, variant: &Variant, code: &
         subgroups,
         structured,
         images: tr.shapes.list(),
+        sources: sources::of(plan, &tr.shapes.list()),
         warnings: tr.warnings,
     };
     Ok((out, WaveWant { wanted, cross_lane_reads }))

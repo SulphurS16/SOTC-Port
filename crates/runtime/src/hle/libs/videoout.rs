@@ -339,6 +339,38 @@ pub fn gpu_flip(handle: i32, index: i32, _mode: u32, arg: i64, timing: crate::pa
     }
 }
 
+/// The native renderer has shown a frame: what the game can ask about flips, and its event.
+pub fn native_flip(index: i32, arg: i64) {
+    let mut fired = Vec::new();
+    {
+        let mut g = PORT.lock();
+        let Some(p) = g.as_mut() else { return };
+        p.current = index;
+        p.count += 1;
+        p.flip_arg = arg;
+        p.submit_tsc = unsafe { core::arch::x86_64::_rdtsc() };
+        p.process_time = crate::hle::kernel::time::process_time_us();
+        p.tsc = p.submit_tsc;
+        p.last_flip_vblank = p.vblanks;
+        if p.count <= 3 || p.count % 600 == 0 {
+            crate::info!("flip #{} -> buffer {} (arg {:#x})", p.count, index, arg);
+        }
+        fired.extend(p.flip_events.iter().map(|e| e.0));
+        FLIP_CV.notify_all();
+    }
+    for eq in fired {
+        if let Some(q) = unsafe { crate::hle::kernel::equeue::from_handle(eq) } {
+            q.trigger(EVENT_FLIP, crate::hle::kernel::equeue::EVFILT_DISPLAY, Some(EVENT_FLIP | ((arg as u64) << 16)), None);
+        }
+    }
+}
+
+/// The least time between two frames by the limit in force (None: no limit).
+pub fn native_interval() -> Option<Duration> {
+    let rate = PORT.lock().as_ref().map_or(0, |p| p.flip_rate);
+    flip_interval(rate)
+}
+
 /// Blocks (GPU side) until no flip of `index` is pending.
 pub fn wait_flip_done(handle: i32, index: i32) {
     crate::gpu::set_phase(crate::gpu::phase::FLIP_WAIT, index as u64);

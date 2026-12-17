@@ -1,0 +1,291 @@
+//! The engine's textures, samplers and programs given their native halves as they are made, and its helpers that clear, copy
+//! and prepare targets replaced whole: they work on the console's memory layout (docs/native/BACKEND.md).
+//!
+//! A texture's numbers travel inside its descriptions: the last word of the T# says where its entries in the card's table
+//! begin, an unused word of each target description which of our textures it is.
+
+use super::calls::{depth_of, of, target_of};
+use super::core;
+use super::patch::{own, rd, wr};
+use gnm::sharp;
+use gnm::textures::Use;
+use std::cell::Cell;
+
+// Fields of the engine's texture.
+const USE: u64 = 0x62;
+const PARTS: u64 = 0x80;
+const PIXELS: u64 = 0xA0;
+const PART: u64 = 0xC0;
+const TEXTURE: u64 = 0xC4;
+const COLOR: u64 = 0xE4;
+const COLOR_PLAIN: u64 = 0x124;
+const DEPTH: u64 = 0x164;
+const WIDTH: u64 = 0x198;
+const LAYERS: u64 = 0x1A4;
+
+/// Two numbers in one register, as the engine passes colours.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Two(f32, f32);
+/// A sampler's four words in the two registers a function returns in.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Four(u64, u64);
+
+own! {
+    create(also): 0x97a50, fn(u32, u32, u32, u32, u32, u32, u32, u32, u64, u64) -> u64, create;
+    from_file(also): 0x96680, fn(u64, u64, u64, u64) -> u64, from_file;
+    view(also): 0x97520, fn(u64, u64) -> u64, view;
+    alias(also): 0x96f70, fn(u64, u32, u32, u32, u32) -> u64, alias;
+    plain(also): 0x96ce0, fn(u32) -> u64, plain;
+    part(also): 0x98ae0, fn(u64, i32), part;
+    destroy(also): 0x985d0, fn(u64), destroy;
+    copy_layer: 0x98800, fn(u64, u32, u64, u64), copy_layer;
+    sampler(also): 0x8f630, fn(f32, u64, u32, u32, u32, u32, u32, u32, u32, u32) -> Four, sampler;
+    programs(also): 0xb0ced0, fn(u64, u64), programs;
+
+    clear_target: 0x92e80, fn(Two, Two, u64, u64), clear_target;
+    clear_bound: 0x932a0, fn(Two, Two, f32, u64, u32, u32), clear_bound;
+    color_done: 0x93840, fn(u64), done;
+    color_readable: 0x93960, fn(u64), done;
+    depth_readable: 0x93d70, fn(u64), done;
+    depth_expanded: 0x93ef0, fn(u64), done;
+    half_depth(also): 0xbb840, fn(u64, u64, u32), half_depth;
+    depth_written: 0x94600, fn(u64, u64), depth_written;
+}
+
+/// Our number of one of the engine's textures (0: none).
+pub fn id(texture: u64) -> u32 {
+    if texture == 0 {
+        return 0;
+    }
+    // SAFETY: an engine's texture, 0x1C0 bytes, numbered when it was made.
+    unsafe { rd(texture + COLOR + 24) }
+}
+
+/// Gives a texture just made by the engine its native half: one of its own, or a look at its parent's.
+fn adopt(texture: u64, parent: Option<u64>, name: &str, use_: Option<Use>, beside: bool) -> u32 {
+    if texture == 0 {
+        return 0;
+    }
+    // SAFETY: an engine's texture, whole: its maker has just returned.
+    unsafe {
+        let w: [u32; 8] = rd(texture + TEXTURE);
+        let t = sharp::Texture::read(&w);
+        let made = match parent {
+            Some(p) => core().textures.view(name, id(p), t),
+            None => {
+                let layers = if t.kind == sharp::Kind::D3 { 1 } else { t.last_layer + 1 };
+                let use_ = use_.unwrap_or(match rd::<u8>(texture + USE) {
+                    2 => Use::Depth,
+                    1 | 3 => Use::Color,
+                    _ => Use::Written,
+                });
+                core().textures.make(name, t, layers, use_, beside)
+            }
+        };
+        let id = made.unwrap_or_else(|e| {
+            crate::error!("native: texture {name} ({}x{}, format {}/{}): {e}", t.width, t.height, t.data, t.number);
+            0
+        });
+        wr(texture + TEXTURE + 28, if id == 0 { super::NO_TEXTURE } else { core().textures.number_for(id) });
+        wr(texture + COLOR + 24, id);
+        wr(texture + COLOR_PLAIN + 24, id);
+        wr(texture + DEPTH + 36, id);
+        id
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+extern "sysv64" fn create(w: u32, h: u32, depth: u32, layers: u32, mips: u32, format: u32, use_: u32, samples: u32, name: u64, info: u64) -> u64 {
+    let Some(f) = own::create() else { return 0 };
+    let t = f(w, h, depth, layers, mips, format, use_, samples, name, info);
+    // SAFETY: a C string of the game's, or none.
+    let name = if name == 0 { "a texture".into() } else { unsafe { std::ffi::CStr::from_ptr(name as *const _) }.to_string_lossy() };
+    // (The one depth target that compute programs write.)
+    adopt(t, None, &name, None, name.contains("MainDepth_HalfRes"));
+    t
+}
+
+extern "sysv64" fn from_file(stream: u64, size: u64, c: u64, heap: u64) -> u64 {
+    let Some(f) = own::from_file() else { return 0 };
+    let t = f(stream, size, c, heap);
+    if t != 0 {
+        let id = adopt(t, None, "a file's texture", Some(Use::File), false);
+        // SAFETY: the file's small levels lie in memory now; they are the ones its T# shows.
+        unsafe {
+            let w3: u32 = rd(t + TEXTURE + 12);
+            upload(id, rd(t + PIXELS), w3 >> 12 & 15, w3 >> 16 & 15);
+        }
+    }
+    t
+}
+
+/// # Safety
+/// Those levels lie in memory, as if the largest level began at `pixels`.
+unsafe fn upload(id: u32, pixels: u64, first: u32, last: u32) {
+    if id != 0 && pixels != 0 {
+        // SAFETY: the caller's word.
+        if let Err(e) = unsafe { core().textures.upload(id, pixels as *const u8, first..=last) } {
+            crate::error!("native: pixels of texture {id}: {e}");
+        }
+    }
+}
+
+extern "sysv64" fn view(parent: u64, desc: u64) -> u64 {
+    let Some(f) = own::view() else { return 0 };
+    let t = f(parent, desc);
+    adopt(t, Some(parent), "a view", None, false);
+    t
+}
+
+extern "sysv64" fn alias(parent: u64, samples: u32, w: u32, h: u32, depth: u32) -> u64 {
+    let Some(f) = own::alias() else { return 0 };
+    let t = f(parent, samples, w, h, depth);
+    // SAFETY: the engine's textures.
+    let same = unsafe { rd::<[u32; 2]>(parent + WIDTH) } == [w, h];
+    adopt(t, same.then_some(parent), "an alias", None, false);
+    t
+}
+
+extern "sysv64" fn plain(which: u32) -> u64 {
+    let Some(f) = own::plain() else { return 0 };
+    let t = f(which);
+    if t != 0 {
+        // SAFETY: its maker filled its memory.
+        unsafe { upload(id(t), rd(t + PIXELS), 0, 0) };
+    }
+    t
+}
+
+/// A streamed part has arrived in memory, or its memory is taken away.
+extern "sysv64" fn part(texture: u64, part: i32) {
+    // SAFETY: the engine's texture; parts are 0x50 bytes, their first level and how many levels in front.
+    unsafe {
+        let before: i32 = rd(texture + PART);
+        if let Some(f) = own::part() {
+            f(texture, part);
+        }
+        if part > before && rd::<i32>(texture + PART) == part {
+            let p = rd::<u64>(texture + PARTS) + part as u64 * 0x50;
+            let (first, n): (u16, u16) = (rd(p), rd(p + 2));
+            upload(id(texture), rd(texture + PIXELS), first as u32, (first + n.max(1) - 1) as u32);
+        }
+    }
+}
+
+extern "sysv64" fn destroy(texture: u64) {
+    core().textures.drop(id(texture));
+    if let Some(f) = own::destroy() {
+        f(texture);
+    }
+}
+
+/// All levels of a texture into a layer (or a cube's six) of another; with a context in its list's order, else at once.
+extern "sysv64" fn copy_layer(to: u64, layer: u32, from: u64, rc: u64) {
+    // SAFETY: the engine's textures.
+    let layer = layer * if unsafe { rd::<u8>(to + 0x61) } == 1 { 6 } else { 1 };
+    let (a, b) = (id(to), id(from));
+    match (rc != 0).then(|| of(rc)).flatten() {
+        Some(c) => {
+            if let (Some(a), Some(b)) = (core().textures.get(a), core().textures.get(b)) {
+                c.copy_into_layer(&a, layer, &b);
+            }
+        }
+        None => core().textures.copy_into_layer(a, layer, b),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+extern "sysv64" fn sampler(bias: f32, backend: u64, linear: u32, x: u32, y: u32, z: u32, anisotropy: u32, compare: u32, border: u32, threshold: u32) -> Four {
+    let Some(f) = own::sampler() else { return Four(0, 0) };
+    let s = f(bias, backend, linear, x, y, z, anisotropy, compare, border, threshold);
+    let w = [s.0 as u32, (s.0 >> 32) as u32, s.1 as u32, (s.1 >> 32) as u32];
+    match core().g.sampler(&sharp::sampler(&w)) {
+        Ok(n) => Four(s.0, s.1 & !((gnm::shaders::SAMPLER_MASK as u64) << (32 + gnm::shaders::SAMPLER_SHIFT)) | (n as u64) << (32 + gnm::shaders::SAMPLER_SHIFT)),
+        Err(e) => {
+            crate::error!("native: a sampler: {e}");
+            s
+        }
+    }
+}
+
+/// A file of programs: each is translated ahead, and found by its shader object from then on.
+extern "sysv64" fn programs(object: u64, stream: u64) {
+    let Some(f) = own::programs() else { return };
+    f(object, stream);
+    // SAFETY: the loader's object: its programs (0x20 bytes each, Sony's object at +8) and the file's bytes, whose length the
+    // stream says.
+    unsafe {
+        let (file, bytes) = (rd::<u64>(object + 0x80), rd::<u64>(stream + 0x10));
+        if file == 0 || bytes == 0 {
+            return;
+        }
+        let l = core().programs.load("a program", std::slice::from_raw_parts(file as *const u8, bytes as usize));
+        let (begin, end) = (rd::<u64>(object + 0x60), rd::<u64>(object + 0x68));
+        for (i, s) in (begin..end).step_by(0x20).enumerate() {
+            let sony = rd::<u64>(s + 8);
+            if sony != 0 {
+                wr(sony + 8, l.get(i).copied().flatten().map_or(0, |p| p as *const gnm::programs::Program as u64));
+            }
+        }
+    }
+}
+
+// --- Targets ------------------------------------------------------------------------------------------------------------------
+
+extern "sysv64" fn clear_target(a: Two, b: Two, rc: u64, rt: u64) {
+    if let (Some(c), Some((t, mip, first, n, f))) = (of(rc), target_of(rt)) {
+        c.clear_color(&t, mip, first, n, f, [a.0, a.1, b.0, b.1]);
+    }
+}
+
+/// Clears what is bound; `what`: 1 colours, 2 depth, 4 stencil. (Depth is told the other way round than it is stored.)
+extern "sysv64" fn clear_bound(a: Two, b: Two, depth: f32, rc: u64, what: u32, stencil: u32) {
+    if let Some(c) = of(rc) {
+        c.clear_bound((what & 1 != 0).then_some([a.0, a.1, b.0, b.1]), (what & 2 != 0).then_some(1.0 - depth), (what & 4 != 0).then_some(stencil as u8));
+    }
+}
+
+extern "sysv64" fn done(rc: u64) {
+    if let Some(c) = of(rc) {
+        c.barrier();
+    }
+}
+
+thread_local! {
+    /// The half-size depth is being made by drawing, not by a compute program.
+    static DRAWN: Cell<bool> = const { Cell::new(false) };
+}
+extern "sysv64" fn half_depth(a: u64, params: u64, kind: u32) {
+    DRAWN.set(true);
+    if let Some(f) = own::half_depth() {
+        f(a, params, kind);
+    }
+    DRAWN.set(false);
+}
+
+/// Compute programs have written a depth target: they wrote beside it, now it becomes depth.
+extern "sysv64" fn depth_written(rc: u64, texture: u64) {
+    let Some(c) = of(rc) else { return };
+    if DRAWN.get() {
+        c.barrier();
+    } else if let Some((t, ..)) = depth_of(texture + DEPTH) {
+        c.settle_depth(&t);
+    }
+}
+
+/// The colour texture a display buffer is.
+pub fn display(index: i32) -> Option<std::sync::Arc<gnm::textures::Texture>> {
+    // SAFETY: the engine's presenter: the two buffers it hands over in turn.
+    unsafe {
+        let presenter: u64 = rd(super::patch::base() + 0x2ed3670);
+        if presenter == 0 {
+            return None;
+        }
+        core().textures.get(id(rd(presenter + 8 + (index as u64 & 1) * 8)))
+    }
+}
+
+#[allow(dead_code)]
+const _: u64 = LAYERS;

@@ -560,6 +560,35 @@ impl Commands {
         unsafe { self.gpu.dev.cmd_fill_buffer(self.cmd, b.raw, offset, size & !3, word) };
     }
 
+    /// Writes a few words into a buffer, in order with the copies around it.
+    pub fn write_buffer(&mut self, b: &Buffer, offset: u64, words: &[u32]) {
+        // SAFETY: recording; the words are plain data.
+        unsafe { self.gpu.dev.cmd_update_buffer(self.cmd, b.raw, offset, std::slice::from_raw_parts(words.as_ptr() as *const u8, words.len() * 4)) };
+    }
+
+    /// Clears layers of one level of a colour image; `whole`: the numbers are whole ones, by their bits.
+    pub fn clear_image(&mut self, i: &Image, mip: u32, layer: u32, layers: u32, c: [f32; 4], whole: bool) {
+        let r = [vk::ImageSubresourceRange { aspect_mask: vk::ImageAspectFlags::COLOR, base_mip_level: mip, level_count: 1, base_array_layer: layer, layer_count: layers }];
+        let v = if whole { vk::ClearColorValue { uint32: c.map(|x| x as u32) } } else { vk::ClearColorValue { float32: c } };
+        // SAFETY: recording.
+        unsafe { self.gpu.dev.cmd_clear_color_image(self.cmd, i.raw, vk::ImageLayout::GENERAL, &v, &r) };
+    }
+
+    /// The same for depth, stencil or both.
+    pub fn clear_depth(&mut self, i: &Image, mip: u32, layer: u32, layers: u32, depth: Option<f32>, stencil: Option<u8>) {
+        let mut aspect = vk::ImageAspectFlags::empty();
+        if depth.is_some() {
+            aspect |= vk::ImageAspectFlags::DEPTH;
+        }
+        if stencil.is_some() {
+            aspect |= vk::ImageAspectFlags::STENCIL;
+        }
+        let r = [vk::ImageSubresourceRange { aspect_mask: aspect & i.aspect, base_mip_level: mip, level_count: 1, base_array_layer: layer, layer_count: layers }];
+        let v = vk::ClearDepthStencilValue { depth: depth.unwrap_or(0.0), stencil: stencil.unwrap_or(0) as u32 };
+        // SAFETY: recording.
+        unsafe { self.gpu.dev.cmd_clear_depth_stencil_image(self.cmd, i.raw, vk::ImageLayout::GENERAL, &v, &r) };
+    }
+
     /// Names what follows until `label_end`, for frame debuggers.
     pub fn label(&mut self, name: &str) {
         if let Some(d) = &self.gpu.debug_dev {

@@ -35,6 +35,7 @@ mod input;
 mod loader;
 mod mem;
 mod mouse;
+mod native;
 mod fov;
 mod hwprobe;
 mod latency;
@@ -220,6 +221,8 @@ fn parse_args() -> Config {
             "--debug" => debug = true,
             "--headless" => headless = true,
             "--behind" => behind = true,
+            // The native renderer instead of the old one (`native`, which looks for it by itself).
+            "--native" => {}
             // A development checkout's root (its `local\` holds everything).
             "--root" => {
                 let local = PathBuf::from(need(&mut args, "--root needs a path")).join("local");
@@ -264,6 +267,7 @@ fn parse_args() -> Config {
     if !xpr {
         title_defaults.push("+r_EnableXPR=0".to_string());
     }
+    title_defaults.extend(native::title_args());
     Config { paths, game, update, no_update, seconds, trace, lenient, debug, headless, control, safe_mode, launcher, dialogs, title_defaults, title_args }
 }
 
@@ -468,6 +472,10 @@ fn poll_control(path: &Path, offset: &mut u64) {
                 let names = parts.next().unwrap_or("");
                 let hold = parts.next().and_then(|h| h.parse().ok()).unwrap_or(6);
                 input::press_now(names, hold)
+            }
+            "native" => {
+                native::control(line.strip_prefix("native").unwrap_or("").trim());
+                Ok(())
             }
             "release" => {
                 // `release <names>`: end scheduled presses of those buttons now.
@@ -1367,10 +1375,14 @@ pub fn shutdown(code: i32) -> ! {
     hle::libs::savedata::wait_writes(Duration::from_secs(3));
     gpu::vk::window::restore_display();
     if code == 0 {
-        // (Pipelines compiling on workers go into the cache too.)
-        gpu::pcompile::idle(Duration::from_secs(3));
-        gpu::render::save_pipeline_cache(Duration::ZERO);
-        gpu::manifest::flush();
+        if native::on() {
+            native::stop();
+        } else {
+            // (Pipelines compiling on workers go into the cache too.)
+            gpu::pcompile::idle(Duration::from_secs(3));
+            gpu::render::save_pipeline_cache(Duration::ZERO);
+            gpu::manifest::flush();
+        }
         if let Some(p) = config::try_paths() {
             let _ = std::fs::remove_file(p.running_marker());
         }
@@ -1570,14 +1582,20 @@ fn main() {
     };
     // The renderer runs whether or not frames reach a window: headless runs (and a
     // window that could not be shown) render offscreen; screenshots still work.
-    if !cfg.headless {
-        let title = format!("Shadow of the Colossus - sotc {}{}", env!("CARGO_PKG_VERSION"), if cfg.safe_mode { " (safe mode)" } else { "" });
+    let title = format!("Shadow of the Colossus - sotc {}{}", env!("CARGO_PKG_VERSION"), if cfg.safe_mode { " (safe mode)" } else { "" });
+    if native::on() {
+        if let Err(e) = native::start((!cfg.headless).then_some(title.as_str())) {
+            startup_failure("Graphics unavailable", &format!("The renderer could not start:\n{e}\n\nIt needs a graphics card and driver with Vulkan 1.3 (update the graphics driver)."), 1);
+        }
+        hide_own_console();
+    } else if !cfg.headless {
         match gpu::vk::present::init(&title) {
             Ok(()) => hide_own_console(),
             Err(e) => warn!("no presentation window ({e}): rendering offscreen"),
         }
     }
-    if let Err(e) = gpu::vk::init().and_then(|_| {
+    if native::on() {
+    } else if let Err(e) = gpu::vk::init().and_then(|_| {
         // (SOTC_PIPELINE_CACHE=0: none - pipelines compile afresh, e.g. to
         // measure compile times.)
         if std::env::var("SOTC_PIPELINE_CACHE").map_or(true, |v| v != "0") {
@@ -1596,9 +1614,11 @@ fn main() {
             1,
         );
     }
-    latency::set_mode(crate::config::settings().low_latency);
-    gpu::vk::post::set_sharpening(crate::config::settings().sharpening);
-    gpu::upscale::set_method(gpu::upscale::Method::from_setting(crate::config::settings().anti_aliasing));
+    if !native::on() {
+        latency::set_mode(crate::config::settings().low_latency);
+        gpu::vk::post::set_sharpening(crate::config::settings().sharpening);
+        gpu::upscale::set_method(gpu::upscale::Method::from_setting(crate::config::settings().anti_aliasing));
+    }
 
     // Guest file system.
     let rt = paths.runtime();
@@ -1754,6 +1774,7 @@ fn main() {
             hang_reported = true;
             warn!("no flip for 10 s (last flip {flip})");
             thread::dump_threads("no flips");
+            native::report();
         }
         if ticks % 8 == 0 && exception::break_stats_enabled() {
             exception::dump_break_stats();

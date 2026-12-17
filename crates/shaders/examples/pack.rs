@@ -16,10 +16,7 @@ pub fn each(path: &str, mut f: impl FnMut(&str, &[u8])) {
 }
 
 /// FNV-1a over the program's words: its name everywhere.
-#[allow(dead_code)]
-pub fn hash(words: &[u32]) -> u64 {
-    words.iter().fold(0xcbf2_9ce4_8422_2325, |h, w| w.to_le_bytes().iter().fold(h, |h, b| (h ^ *b as u64).wrapping_mul(0x100_0000_01b3)))
-}
+pub use shaders::program::hash;
 
 /// The same over its first 64 words: finds a program recorded in play, whose end isn't known.
 #[allow(dead_code)]

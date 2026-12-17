@@ -193,6 +193,9 @@ fn folders() -> Vec<std::path::PathBuf> {
 /// use (the PC menu lists those): its libraries are present, and for DLSS
 /// an NVIDIA graphics card whose driver has NGX. Err: why not.
 pub fn available(m: Method) -> Result<(), String> {
+    if crate::native::on() && m != Method::Game {
+        return Err("not in the native renderer yet".into());
+    }
     let has = |name: &str| folders().iter().any(|d| d.join(name).is_file());
     match m {
         Method::Game => Ok(()),

@@ -1,0 +1,304 @@
+//! A frame's end: lists handed to the card in order, the picture shown, the pace kept, screenshots taken.
+
+use super::{calls, core, textures};
+use gnm::gpu::{Access, Buffer, Image, Present, Region, Submission, Surface, Swapchain};
+use parking_lot::{Condvar, Mutex};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering::*};
+use std::time::{Duration, Instant};
+
+struct Window {
+    chain: Swapchain,
+    sync: Present,
+}
+static WINDOW: Mutex<Option<Window>> = Mutex::new(None);
+
+/// Shows frames in a window from now on.
+pub fn show_in(surface: Surface, size: (u32, u32), sync: Present) -> Result<(), String> {
+    let chain = core().g.swapchain(surface, size, sync, false)?;
+    *WINDOW.lock() = Some(Window { chain, sync });
+    Ok(())
+}
+
+/// What the lists of the frame under way did.
+static COUNTS: Mutex<gnm::Counts> = Mutex::new(gnm::Counts { draws: 0, dispatches: 0, passes: 0, barriers: 0, lost: 0 });
+/// The last submission of each of the latest frames, by the frame's number, and who waits for one.
+static DONE: Mutex<[(u64, u64); 8]> = Mutex::new([(0, 0); 8]);
+static MORE: Condvar = Condvar::new();
+
+fn whole(ctx: u64) -> Vec<Submission> {
+    let Some(c) = calls::take(ctx) else { return vec![] };
+    let l = c.finish();
+    {
+        let mut n = COUNTS.lock();
+        let k = c.counts;
+        (n.draws, n.dispatches, n.passes, n.barriers, n.lost) = (n.draws + k.draws, n.dispatches + k.dispatches, n.passes + k.passes, n.barriers + k.barriers, n.lost + k.lost);
+    }
+    calls::give_back(c);
+    l
+}
+
+/// One of the game's lists is whole: to the card at once (the game waits for some of their results).
+pub fn submit(ctx: u64) {
+    let l = whole(ctx);
+    core().submit(l, &[], None);
+}
+
+/// The frame's last list, then the picture.
+pub fn flip(ctx: u64, buffer: i32, arg: i64) {
+    let g = core().g;
+    let mut l = whole(ctx);
+    let frame = crate::gpu::FRAMES.load(Relaxed) + 1;
+    let picture = textures::display(buffer).map(|t| t.image.clone());
+    let shots = shots(frame);
+    let mut taken = None;
+    if let (Some(i), false) = (&picture, shots.is_empty()) {
+        taken = capture(i).map_err(|e| crate::error!("native: a screenshot: {e}")).ok().map(|(s, b)| {
+            l.push(s);
+            b
+        });
+    }
+    let looks = super::look::take(&mut l);
+    pace();
+    let t = Instant::now();
+    let n = match (&picture, WINDOW.lock().as_mut()) {
+        (Some(i), Some(w)) => present(w, i, l),
+        _ => core().submit(l, &[], None),
+    };
+    let shown = t.elapsed();
+    {
+        let mut d = DONE.lock();
+        d[(arg as usize) & 7] = (arg as u64, n);
+        MORE.notify_all();
+    }
+    if let (Some(b), Some(i)) = (taken, &picture) {
+        save(b, i.desc.width, i.desc.height, n, shots);
+    }
+    super::look::save(looks, n);
+    core().textures.frame();
+    g.collect();
+    crate::gpu::FRAMES.store(frame, Relaxed);
+    crate::hle::libs::videoout::native_flip(buffer, arg);
+    count(shown);
+}
+
+/// Puts a picture into the window's next image, behind the lists.
+fn present(w: &mut Window, picture: &Arc<Image>, mut l: Vec<Submission>) -> u64 {
+    use crate::gpu::vk::window::{CLIENT_H, CLIENT_W, RESIZED};
+    let size = (CLIENT_W.load(Relaxed), CLIENT_H.load(Relaxed));
+    let changed = RESIZED.swap(false, SeqCst) || size != (w.chain.width, w.chain.height);
+    if changed && size.0 > 0 && size.1 > 0 {
+        if let Err(e) = w.chain.resize(size, w.sync, false) {
+            crate::error!("native: the window's images: {e}");
+        }
+    }
+    let next = match w.chain.acquire() {
+        Ok(Some(n)) if size.0 > 0 && size.1 > 0 => n,
+        Ok(_) => {
+            crate::gpu::vk::window::RESIZED.store(true, SeqCst);
+            return core().submit(l, &[], None);
+        }
+        Err(e) => {
+            crate::error!("native: {e}");
+            return core().submit(l, &[], None);
+        }
+    };
+    let to = &w.chain.images[next.index];
+    match core().g.commands() {
+        Ok(mut c) => {
+            let (pw, ph) = (picture.desc.width, picture.desc.height);
+            // As large as it fits, in the middle; black around it.
+            let k = (w.chain.width as f32 / pw as f32).min(w.chain.height as f32 / ph as f32);
+            let (dw, dh) = (((pw as f32 * k).round() as u32).clamp(1, w.chain.width), ((ph as f32 * k).round() as u32).clamp(1, w.chain.height));
+            let (x, y) = ((w.chain.width - dw) / 2, (w.chain.height - dh) / 2);
+            c.buffers(Access::All, Access::CopyFrom);
+            c.image(to, Access::Nothing, Access::CopyTo);
+            c.barriers();
+            if (dw, dh) != (w.chain.width, w.chain.height) {
+                c.clear_color(to, 0, 1, [0.0, 0.0, 0.0, 1.0]);
+                c.buffers(Access::CopyTo, Access::CopyTo);
+                c.barriers();
+            }
+            let a = Region { mip: 0, layer: 0, layers: 1, offset: [0; 3], size: [pw, ph, 1] };
+            let b = Region { mip: 0, layer: 0, layers: 1, offset: [x as i32, y as i32, 0], size: [dw, dh, 1] };
+            c.blit(picture, &a, to, &b, true);
+            c.image(to, Access::CopyTo, Access::Present);
+            l.push(c.finish());
+        }
+        Err(e) => crate::error!("native: {e}"),
+    }
+    let n = core().submit(l, &[next.wait], Some(next.signal));
+    match w.chain.present(next) {
+        Ok(true) => {}
+        Ok(false) => crate::gpu::vk::window::RESIZED.store(true, SeqCst),
+        Err(e) => crate::error!("native: {e}"),
+    }
+    n
+}
+
+/// Waits, sleeping, until the card has finished the frame that writes `want` into `label` (the game's own wait spins).
+pub fn wait_frame(label: u64, want: u64) {
+    let until = Instant::now() + Duration::from_secs(2);
+    // SAFETY: the game's label, as its own code reads it.
+    while unsafe { std::ptr::read_volatile(label as *const u64) } != want && Instant::now() < until {
+        let n = {
+            let mut d = DONE.lock();
+            match d[(want as usize) & 7] {
+                (f, n) if f == want => n,
+                _ => {
+                    MORE.wait_for(&mut d, Duration::from_millis(5));
+                    continue;
+                }
+            }
+        };
+        if n == 0 || !core().g.wait(n) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+}
+
+// --- Pace -------------------------------------------------------------------------------------------------------------------
+
+/// Holds the frame back to the limit in force.
+fn pace() {
+    static NEXT: Mutex<Option<Instant>> = Mutex::new(None);
+    let Some(every) = crate::hle::libs::videoout::native_interval() else {
+        *NEXT.lock() = None;
+        return;
+    };
+    let mut next = NEXT.lock();
+    let now = Instant::now();
+    match *next {
+        Some(t) if t > now => {
+            std::thread::sleep(t - now);
+            *next = Some(t + every);
+        }
+        Some(t) if now < t + Duration::from_millis(4) => *next = Some(t + every),
+        _ => *next = Some(now + every),
+    }
+}
+
+// --- Figures ----------------------------------------------------------------------------------------------------------------
+
+struct Second {
+    began: Instant,
+    last: Instant,
+    frames: Vec<f32>,
+    shown: Duration,
+    counts: gnm::Counts,
+    waited: (usize, u64),
+}
+
+/// Counts a frame; a line of figures every two seconds.
+fn count(shown: Duration) {
+    static S: Mutex<Option<Second>> = Mutex::new(None);
+    let now = Instant::now();
+    let c = std::mem::take(&mut *COUNTS.lock());
+    let mut s = S.lock();
+    let p = core().programs;
+    let waited = (p.waited.0.load(Relaxed), p.waited.1.load(Relaxed));
+    let s = s.get_or_insert_with(|| Second { began: now, last: now, frames: vec![], shown: Duration::ZERO, counts: c, waited });
+    s.frames.push((now - s.last).as_secs_f32() * 1e3);
+    s.last = now;
+    s.shown += shown;
+    s.counts = c;
+    if now - s.began < Duration::from_secs(2) {
+        return;
+    }
+    let mut f = std::mem::take(&mut s.frames);
+    f.sort_by(f32::total_cmp);
+    let at = |q: f32| f[((f.len() - 1) as f32 * q) as usize];
+    let k = s.counts;
+    let (used, held) = core().g.memory_used();
+    crate::info!(
+        "native: {} frames in {:.1} s, ms median {:.2}, 95 % {:.2}, worst {:.2}; presenting {:.2}; last frame {} draws, {} dispatches, {} passes, {} waits, {} lost; pipelines {} made ({} waited for, {} ms), {} to translate; {} textures, {}/{} MiB of the card's",
+        f.len(),
+        (now - s.began).as_secs_f32(),
+        at(0.5),
+        at(0.95),
+        at(1.0),
+        s.shown.as_secs_f32() * 1e3 / f.len() as f32,
+        k.draws,
+        k.dispatches,
+        k.passes,
+        k.barriers,
+        k.lost,
+        p.made.load(Relaxed),
+        waited.0 - s.waited.0,
+        (waited.1 - s.waited.1) / 1000,
+        p.waiting(),
+        core().textures.len(),
+        used >> 20,
+        held >> 20
+    );
+    *s = Second { began: now, last: now, frames: vec![], shown: Duration::ZERO, counts: k, waited };
+}
+
+// --- Screenshots --------------------------------------------------------------------------------------------------------------
+
+/// The files asked for of this frame.
+fn shots(frame: u64) -> Vec<std::path::PathBuf> {
+    use crate::hle::libs::videoout::{SHOT_BURST, SHOT_REQUEST};
+    let mut l = vec![];
+    let Some(dir) = crate::run_dir() else { return l };
+    if let Some(n) = SHOT_REQUEST.lock().take() {
+        l.push(dir.join(format!("shot_{n}.png")));
+    }
+    let mut g = SHOT_BURST.lock();
+    if let Some((name, left, every, skip, i)) = g.as_mut() {
+        if *skip > 0 {
+            *skip -= 1;
+        } else {
+            l.push(dir.join(format!("shot_{name}_{i:02}.png")));
+            *i += 1;
+            *left -= 1;
+            *skip = every.saturating_sub(1);
+            if *left == 0 {
+                crate::info!("shots {name}: the last at flip {frame}");
+                *g = None;
+            }
+        }
+    }
+    l
+}
+
+/// Records a copy of a picture the processor can read.
+fn capture(i: &Image) -> Result<(Submission, Buffer), String> {
+    let g = core().g;
+    let (w, h) = (i.desc.width, i.desc.height);
+    let b = g.readback_buffer((w * h * 4) as u64)?;
+    let mut c = g.commands()?;
+    c.buffers(Access::All, Access::CopyFrom);
+    c.barriers();
+    c.copy_from_image(i, &Region { mip: 0, layer: 0, layers: 1, offset: [0; 3], size: [w, h, 1] }, &b, 0, false);
+    c.buffers(Access::CopyTo, Access::All);
+    Ok((c.finish(), b))
+}
+
+/// Writes a copied picture (ten bits a channel) to files, on a thread of its own.
+fn save(b: Buffer, w: u32, h: u32, submission: u64, files: Vec<std::path::PathBuf>) {
+    static N: AtomicU64 = AtomicU64::new(0);
+    let name = format!("screenshot {}", N.fetch_add(1, Relaxed));
+    let r = std::thread::Builder::new().name(name).spawn(move || {
+        if submission == 0 || !core().g.wait(submission) {
+            return;
+        }
+        // SAFETY: the card is done with the buffer, which holds four bytes for each pixel.
+        let s = unsafe { std::slice::from_raw_parts(b.ptr() as *const u32, (w * h) as usize) };
+        let mut px = Vec::with_capacity(s.len() * 4);
+        for v in s {
+            px.extend([(v >> 2) as u8, (v >> 12) as u8, (v >> 22) as u8, 255]);
+        }
+        let png = crate::gpu::texdump::png(w, h, &px);
+        for f in files {
+            let tmp = f.with_extension("png.tmp");
+            match std::fs::write(&tmp, &png).and_then(|_| std::fs::rename(&tmp, &f)) {
+                Ok(()) => crate::info!("screenshot written: {}", f.display()),
+                Err(e) => crate::warn!("screenshot {}: {e}", f.display()),
+            }
+        }
+    });
+    if let Err(e) = r {
+        crate::warn!("screenshot: {e}");
+    }
+}

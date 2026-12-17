@@ -29,7 +29,8 @@ pub const TEXTURE_WORD: u32 = 7;
 pub const SAMPLER_SHIFT: u32 = 12;
 pub const SAMPLER_MASK: u32 = 0xFFF;
 /// Entries for 4 GiB of the game's addresses each, found by the low bits of an address's upper half: words 0 and 1 of an
-/// entry's row are what to add to the address (64 bits).
+/// entry's row are the card's address of where those 4 GiB begin (64 bits); the address's lower half is added. Words 2 and 3:
+/// where what is shown of them ends, 64 bytes early.
 pub const WINDOWS: u32 = 64;
 /// Words 0 and 1: the card's address of at least 16 bytes of zeros.
 pub const ROW_ZEROS: u32 = WINDOWS;
@@ -50,11 +51,13 @@ pub struct Options {
     pub denorm_flush32: bool,
     /// Bytes of group memory a compute program may have.
     pub group_memory: u32,
+    /// Addresses outside what the windows show read zeros instead of losing the device.
+    pub guard: bool,
 }
 
 impl Default for Options {
     fn default() -> Self {
-        Options { barycentric: true, subgroup_size: 32, max_reconverge: true, denorm_flush32: true, group_memory: 48 << 10 }
+        Options { barycentric: true, subgroup_size: 32, max_reconverge: true, denorm_flush32: true, group_memory: 48 << 10, guard: true }
     }
 }
 
@@ -69,7 +72,7 @@ pub struct Variant {
     pub images: Vec<(u32, Shape, Class)>,
 }
 
-pub use emit::ImageUse;
+pub use emit::{ImageUse, Source};
 
 /// A translated program.
 #[derive(Clone, Debug)]
@@ -92,6 +95,8 @@ pub struct Shader {
     /// Its control flow is selections and loops (else a loop over a switch).
     pub structured: bool,
     pub images: Vec<ImageUse>,
+    /// Where each image's description comes from, to see whether it is what the program takes it for.
+    pub sources: Vec<Source>,
     pub warnings: Vec<String>,
 }
 

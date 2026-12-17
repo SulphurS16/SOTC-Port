@@ -1,0 +1,134 @@
+//! The native renderer: the game's graphics calls, textures and programs taken over and drawn by our own renderer (`gnm` on
+//! `gpu`), instead of the console's command stream played back. Switched on at the start with `--native`; the old renderer is
+//! then not started at all. What is replaced and why: docs/native/PLAN.md, GNM.md, BACKEND.md, WAITS.md.
+
+mod calls;
+mod frame;
+mod look;
+pub mod memory;
+mod patch;
+mod textures;
+
+use std::sync::OnceLock;
+
+/// What the last word of a T# holds that has no texture: entries that name nothing.
+const NO_TEXTURE: u32 = 0;
+
+/// Whether this run draws natively (known before anything else: the game's memory is reserved by it).
+pub fn on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::args().any(|a| a == "--native"))
+}
+
+static CORE: OnceLock<&'static gnm::Core> = OnceLock::new();
+fn core() -> &'static gnm::Core {
+    CORE.get().expect("the native renderer isn't started")
+}
+
+/// Start arguments of the game this renderer needs: one queue (compute work recorded in its place among the draws).
+pub fn title_args() -> Vec<String> {
+    if on() { vec!["+enableAsyncCompute=0".into()] } else { vec![] }
+}
+
+fn log(level: u8, text: &str) {
+    match level {
+        0 => crate::info!("native: {text}"),
+        1 => crate::warn!("native: {text}"),
+        _ => {
+            // (An error that comes with every draw says so a few times, not for ever.)
+            static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            if N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 500 {
+                crate::error!("native: {text}");
+            }
+        }
+    }
+}
+
+/// Opens the card, shows it the game's memory, makes the window (`title`; None: no window).
+pub fn start(title: Option<&str>) -> Result<(), String> {
+    gnm::gpu::set_log(log);
+    let cache = crate::config::paths().pipeline_cache().with_file_name("native-pipelines.bin");
+    let g = gnm::gpu::Gpu::new(&std::fs::read(&cache).unwrap_or_default(), std::env::var("SOTC_VALIDATION").is_ok_and(|v| v == "1"), None)?;
+    if g.caps.import == 0 {
+        return Err(format!("{} can't read the game's memory where it lies (VK_EXT_external_memory_host)", g.caps.name));
+    }
+    let core = gnm::Core::new(g)?;
+    CORE.set(core).map_err(|_| "started twice")?;
+    core.programs.remember(cache.with_file_name("native-images.txt"));
+    memory::hold(core)?;
+    if let Some(t) = title {
+        use crate::gpu::vk::window::{CLIENT_H, CLIENT_W};
+        use std::sync::atomic::Ordering::Relaxed;
+        let w = crate::gpu::vk::window::create(t)?;
+        let sync = match crate::config::vsync() {
+            crate::config::VSync::On => gnm::gpu::Present::Wait,
+            crate::config::VSync::Fast => gnm::gpu::Present::Newest,
+            crate::config::VSync::Off => gnm::gpu::Present::Immediate,
+        };
+        frame::show_in(g.surface(w.hinstance, w.hwnd)?, (CLIENT_W.load(Relaxed), CLIENT_H.load(Relaxed)), sync)?;
+    }
+    Ok(())
+}
+
+/// Puts our functions in place of the game's, as its code is loaded.
+pub fn install(p: &mut crate::patch::Patcher) {
+    let l = [calls::table(), textures::table(), waits::table(), memory::table()];
+    let done: usize = l.iter().map(|t| patch::install(p, t)).sum();
+    crate::info!("native: {done} of {} functions of the game replaced", l.iter().map(|t| t.len()).sum::<usize>());
+}
+
+/// The control command `native ...`.
+pub fn control(line: &str) {
+    if CORE.get().is_some() { look::control(line) } else { crate::warn!("native: not on in this run") }
+}
+
+/// What a run that stands still may be waiting for.
+pub fn report() {
+    if let Some(c) = CORE.get() {
+        crate::info!("native: the card has finished {} of {} submissions; {} programs to translate", c.g.finished(), c.g.next_submission() - 1, c.programs.waiting());
+        calls::report();
+        for l in gnm::trail::on().map(|t| t.report()).unwrap_or_default() {
+            crate::info!("native: {l}");
+        }
+        let t = std::time::Instant::now();
+        for _ in 0..6 {
+            let n = c.g.finished();
+            if !c.g.wait(n + 1) {
+                crate::warn!("native: the card doesn't go on");
+                break;
+            }
+            crate::info!("native: submission {} done after {:.1} s", n + 1, t.elapsed().as_secs_f32());
+        }
+    }
+}
+
+/// Keeps the card's pipelines for the next start.
+pub fn stop() {
+    if let Some(c) = CORE.get() {
+        let d = c.g.cache_data();
+        let path = crate::config::paths().pipeline_cache().with_file_name("native-pipelines.bin");
+        if let Err(e) = std::fs::write(&path, &d) {
+            crate::warn!("native: the pipeline cache isn't kept: {e}");
+        }
+    }
+}
+
+/// The processor's waits for the card (docs/native/WAITS.md, part 2).
+mod waits {
+    use super::frame;
+    use super::patch::{own, rd};
+    own! {
+        frame_over(also): 0x90ea0, fn(u64, u64), frame_over;
+    }
+    /// The end of a frame: the game's own code spins until the card has done the frame before; by then it has.
+    extern "sysv64" fn frame_over(backend: u64, p: u64) {
+        // SAFETY: the engine's backend: the two frames' labels, the numbers they get, which one is this frame's.
+        unsafe {
+            let next = ((rd::<u32>(backend + 0x7b0) + 1) & 1) as u64;
+            frame::wait_frame(rd(backend + 0x770 + next * 8), rd(backend + 0x780 + next * 8));
+        }
+        if let Some(f) = own::frame_over() {
+            f(backend, p);
+        }
+    }
+}

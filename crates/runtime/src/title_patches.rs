@@ -425,10 +425,15 @@ pub fn apply(p: &mut Patcher, name: &str) {
     patch_frame_mode(p);
     patch_render_size(p);
     crate::fov::install(p);
-    crate::gpu::upscale::install(p);
+    if crate::native::on() {
+        crate::native::install(p);
+    } else {
+        // (What these change serves the old renderer.)
+        crate::gpu::upscale::install(p);
+        crate::particles::install(p);
+        crate::instcopy::install(p);
+    }
     crate::pcmenu::install(p);
-    crate::particles::install(p);
-    crate::instcopy::install(p);
     crate::handlepool::install(p);
     if !crate::mouse::camera_patch_enabled() {
         return;

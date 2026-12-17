@@ -1,0 +1,357 @@
+//! Programs and pipelines: each program translated once, as soon as the game loads it; compute pipelines made then too, those
+//! of draws when a pair of programs is first drawn with a state (later from what the files say).
+
+use gpu::{Blend, Format, Gpu, Module, Pipeline, PipelineDesc, Topology};
+use parking_lot::{Condvar, Mutex, RwLock};
+use shaders::{Class, Options, Shader, Shape, Stage, Variant};
+use std::collections::{HashMap, VecDeque};
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering::*};
+
+const SHAPES: [Shape; 7] = [Shape::D1, Shape::D2, Shape::D3, Shape::Cube, Shape::D1Array, Shape::D2Array, Shape::CubeArray];
+const CLASSES: [Class; 3] = [Class::Float, Class::Int, Class::Uint];
+
+pub struct Program {
+    pub hash: u64,
+    pub name: String,
+    pub source: shaders::Program,
+    shader: OnceLock<Option<Shader>>,
+    module: OnceLock<Option<Module>>,
+    compute: OnceLock<Option<Pipeline>>,
+    /// The user register an indirect draw's first instance goes into (vertex programs).
+    pub instance_register: Option<u8>,
+    /// User registers in use.
+    pub registers: u32,
+    /// The program again with what its images turned out to be, where that isn't what their use suggests.
+    images: OnceLock<Vec<(u32, Shape, Class)>>,
+    again: (OnceLock<Option<Module>>, OnceLock<Option<Pipeline>>),
+    /// How often its images may still be looked at; 0: settled.
+    looks: AtomicU32,
+}
+
+impl Program {
+    #[inline]
+    pub fn settled(&self) -> bool {
+        self.looks.load(Relaxed) == 0
+    }
+    /// Whether it was made again for its images.
+    #[inline]
+    pub fn again(&self) -> bool {
+        self.images.get().is_some()
+    }
+}
+
+/// How many draws a program's images are looked at for, when some of its descriptions are empty at first.
+const LOOKS: u32 = 64;
+
+/// What a draw's pipeline depends on.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Key {
+    /// The programs, by where they lie (they live as long as the port runs); 0: no pixel program.
+    pub vertex: usize,
+    pub pixel: usize,
+    pub blend: [u32; 8],
+    /// Four bits of channels for each target.
+    pub mask: u32,
+    pub colors: [Format; 8],
+    pub depth: Format,
+    pub topology: Topology,
+    pub lines: bool,
+    /// The programs were made again for their images: bit 0 the vertex program, bit 1 the pixel program.
+    pub again: u8,
+}
+
+pub struct Programs {
+    g: &'static Gpu,
+    options: Options,
+    by_hash: Mutex<HashMap<u64, &'static Program>>,
+    pipelines: RwLock<HashMap<Key, Option<&'static Pipeline>>>,
+    /// Pixel programs joined with a vertex program that lacks some of their inputs, or with targets of another kind.
+    variants: Mutex<HashMap<(usize, u32, u8, u8), &'static Option<Module>>>,
+    queue: Mutex<VecDeque<&'static Program>>,
+    more: Condvar,
+    /// Programs whose images had to be put right in earlier runs, by their hash; and the file that remembers.
+    known: RwLock<(HashMap<u64, Vec<(u32, Shape, Class)>>, Option<std::path::PathBuf>)>,
+    /// Pipelines made while something waited for them, and the time that took (us).
+    pub waited: (AtomicUsize, AtomicU64),
+    pub made: AtomicUsize,
+}
+
+fn fnv(h: u64, w: &[u32]) -> u64 {
+    w.iter().fold(h, |h, w| (h ^ *w as u64).wrapping_mul(0x100_0000_01b3).rotate_left(23))
+}
+
+impl Programs {
+    pub fn new(g: &'static Gpu) -> &'static Programs {
+        let c = &g.caps;
+        let options = Options {
+            barycentric: c.barycentric,
+            subgroup_size: if (c.lanes.0..=c.lanes.1).contains(&32) { 32 } else { c.usual_lanes },
+            max_reconverge: c.reconverge,
+            denorm_flush32: c.flush_denormals,
+            group_memory: c.group_memory,
+            guard: !std::env::var("SOTC_NATIVE_GUARD").is_ok_and(|v| v == "0"),
+        };
+        let p: &'static Programs = Box::leak(Box::new(Programs {
+            g,
+            options,
+            by_hash: Mutex::default(),
+            pipelines: RwLock::default(),
+            variants: Mutex::default(),
+            queue: Mutex::default(),
+            more: Condvar::new(),
+            known: RwLock::default(),
+            waited: Default::default(),
+            made: AtomicUsize::new(0),
+        }));
+        let n = std::thread::available_parallelism().map_or(4, |n| n.get());
+        for i in 0..(n * 3 / 4).clamp(1, 16) {
+            std::thread::Builder::new().name(format!("programs {i}")).stack_size(16 << 20).spawn(move || p.helper()).ok();
+        }
+        p
+    }
+
+    /// The programs of a file the game loads, in order.
+    pub fn load(&self, name: &str, file: &[u8]) -> Vec<Option<&'static Program>> {
+        shaders::Program::all(file)
+            .into_iter()
+            .map(|p| {
+                let source = match p {
+                    Ok(p) => p,
+                    Err(e) => {
+                        gpu::say(1, &format!("{name}: {e}"));
+                        return None;
+                    }
+                };
+                // (The same code with other registers or inputs is another program.)
+                let mut h = fnv(0xcbf2_9ce4_8422_2325, &source.code);
+                h = fnv(h, &source.registers[2..]);
+                for p in source.pixel_inputs.iter().chain(&source.exports) {
+                    h = fnv(h, &[p.semantic as u32 | (p.index as u32) << 8 | (p.flat as u32) << 16 | (p.custom as u32) << 17 | (p.linear as u32) << 18 | (p.default as u32) << 20]);
+                }
+                let mut l = self.by_hash.lock();
+                if let Some(p) = l.get(&h) {
+                    return Some(*p);
+                }
+                let p: &'static Program = Box::leak(Box::new(Program {
+                    hash: h,
+                    name: format!("{name} {:016x}", shaders::program::hash(&source.code)),
+                    instance_register: source.instance_register(),
+                    registers: source.user_registers().min(16) as u32,
+                    source,
+                    shader: OnceLock::new(),
+                    module: OnceLock::new(),
+                    compute: OnceLock::new(),
+                    images: OnceLock::new(),
+                    again: Default::default(),
+                    looks: AtomicU32::new(LOOKS),
+                }));
+                if let Some(k) = self.known.read().0.get(&h) {
+                    p.images.set(k.clone()).ok();
+                    p.looks.store(0, Relaxed);
+                }
+                l.insert(h, p);
+                self.queue.lock().push_back(p);
+                self.more.notify_one();
+                Some(p)
+            })
+            .collect()
+    }
+
+    fn helper(&self) {
+        loop {
+            let p = {
+                let mut q = self.queue.lock();
+                loop {
+                    match q.pop_front() {
+                        Some(p) => break p,
+                        None => self.more.wait(&mut q),
+                    }
+                }
+            };
+            let _ = if p.source.stage == Stage::Compute { self.compute(p).is_some() } else { self.module(p).is_some() };
+        }
+    }
+
+    pub fn waiting(&self) -> usize {
+        self.queue.lock().len()
+    }
+    pub fn count(&self) -> usize {
+        self.by_hash.lock().len()
+    }
+
+    pub fn shader<'a>(&self, p: &'a Program) -> Option<&'a Shader> {
+        p.shader
+            .get_or_init(|| match p.source.translate(&self.options, &Variant::default()) {
+                Ok(s) => Some(s),
+                Err(e) => {
+                    gpu::say(2, &format!("{}: not translated: {e}", p.name));
+                    None
+                }
+            })
+            .as_ref()
+    }
+    /// Reads what earlier runs learned about programs' images from a file, and keeps it there.
+    pub fn remember(&self, file: std::path::PathBuf) {
+        let mut k = self.known.write();
+        for l in std::fs::read_to_string(&file).unwrap_or_default().lines() {
+            let w: Vec<&str> = l.split_whitespace().collect();
+            let [hash, rest @ ..] = &w[..] else { continue };
+            let Ok(hash) = u64::from_str_radix(hash, 16) else { continue };
+            let one = |x: &str| {
+                let n: Vec<u32> = x.split(',').filter_map(|v| v.parse().ok()).collect();
+                let [r, s, c] = n[..] else { return None };
+                Some((r, *SHAPES.get(s as usize)?, *CLASSES.get(c as usize)?))
+            };
+            k.0.insert(hash, rest.iter().filter_map(|x| one(x)).collect());
+        }
+        k.1 = Some(file);
+    }
+
+    /// Looks whether a program's images are what it takes them for, with the registers of a draw; if not, the program is made
+    /// again. True: it was.
+    pub fn settle(&self, p: &'static Program, user: &[u32], space: &crate::space::Space) -> bool {
+        let Some(s) = self.shader(p) else { return false };
+        // SAFETY: the game's memory, where the card is shown it.
+        let read = |a: u64| if a & 3 == 0 && space.find(a).is_some() { Some(unsafe { std::ptr::read_volatile(a as *const u32) }) } else { None };
+        let (mut wrong, mut empty) = (vec![], false);
+        for x in &s.sources {
+            match x.look(user, &read) {
+                Ok((shape, class)) if (shape, class) != (x.image.shape, x.image.class) => wrong.push((x.image.resource, shape, class)),
+                Ok(_) | Err(false) => {}
+                Err(true) => empty = true,
+            }
+        }
+        if wrong.is_empty() {
+            if empty { p.looks.fetch_sub(1, Relaxed) } else { p.looks.swap(0, Relaxed) };
+            return false;
+        }
+        p.looks.store(0, Relaxed);
+        if p.images.set(wrong.clone()).is_err() {
+            return false;
+        }
+        gpu::say(0, &format!("{}: images are {wrong:?}", p.name));
+        let k = self.known.read();
+        if let Some(f) = &k.1 {
+            let number = |x: &(u32, Shape, Class)| format!("{},{},{}", x.0, SHAPES.iter().position(|s| *s == x.1).unwrap_or(1), CLASSES.iter().position(|c| *c == x.2).unwrap_or(0));
+            let l = format!("{:016x} {}\n", p.hash, wrong.iter().map(number).collect::<Vec<_>>().join(" "));
+            let mut o = std::fs::OpenOptions::new();
+            if let Err(e) = o.append(true).create(true).open(f).and_then(|mut f| std::io::Write::write_all(&mut f, l.as_bytes())) {
+                gpu::say(1, &format!("what programs' images are can't be kept: {e}"));
+            }
+        }
+        true
+    }
+
+    fn module<'a>(&self, p: &'a Program) -> Option<&'a Module> {
+        if let Some(images) = p.images.get() {
+            return p
+                .again
+                .0
+                .get_or_init(|| {
+                    let s = p.source.translate(&self.options, &Variant { images: images.clone(), ..Default::default() });
+                    s.and_then(|s| self.g.module(&s.spirv)).map_err(|e| gpu::say(2, &format!("{}: {e}", p.name))).ok()
+                })
+                .as_ref();
+        }
+        p.module
+            .get_or_init(|| {
+                let s = self.shader(p)?;
+                self.g.module(&s.spirv).map_err(|e| gpu::say(2, &format!("{}: {e}", p.name))).ok()
+            })
+            .as_ref()
+    }
+
+    /// A compute program's pipeline; waits for it if it isn't done.
+    pub fn compute<'a>(&self, p: &'a Program) -> Option<&'a Pipeline> {
+        let cell = if p.again() { &p.again.1 } else { &p.compute };
+        if let Some(x) = cell.get() {
+            return x.as_ref();
+        }
+        let t = std::time::Instant::now();
+        let r = cell
+            .get_or_init(|| {
+                let m = self.module(p)?;
+                let s = self.shader(p)?;
+                self.made.fetch_add(1, Relaxed);
+                self.g.compute(m, if s.wave64 { 64 } else { self.options.subgroup_size }).map_err(|e| gpu::say(2, &format!("{}: {e}", p.name))).ok()
+            })
+            .as_ref();
+        self.note(t);
+        r
+    }
+
+    fn note(&self, t: std::time::Instant) {
+        self.waited.0.fetch_add(1, Relaxed);
+        self.waited.1.fetch_add(t.elapsed().as_micros() as u64, Relaxed);
+    }
+
+    /// The pipeline of a draw; made now if it is new.
+    pub fn graphics(&self, k: &Key) -> Option<&'static Pipeline> {
+        if let Some(p) = self.pipelines.read().get(k) {
+            return *p;
+        }
+        let t = std::time::Instant::now();
+        let p = self.make(k).map_err(|e| gpu::say(2, &e)).ok().map(|p| &*Box::leak(Box::new(p)));
+        self.note(t);
+        *self.pipelines.write().entry(*k).or_insert(p)
+    }
+
+    fn make(&self, k: &Key) -> Result<Pipeline, String> {
+        // SAFETY: programs are never freed; the key was made from references to them.
+        let (v, p) = unsafe { (&*(k.vertex as *const Program), (k.pixel as *const Program).as_ref()) };
+        let vs = self.shader(v).ok_or_else(|| format!("{}: no vertex program", v.name))?;
+        let vm = self.module(v).ok_or_else(|| format!("{}: no vertex program", v.name))?;
+        // (What lies beyond the near or far plane is drawn with the depth held there.)
+        let mut d = PipelineDesc { vertex: Some(vm), depth: k.depth, colors: k.colors, topology: k.topology, samples: 1, wireframe: k.lines, clamp_depth: true, ..Default::default() };
+        let mut written = 0;
+        if let Some(p) = p {
+            let ps = self.shader(p).ok_or_else(|| format!("{}: no pixel program", p.name))?;
+            written = ps.targets;
+            let missing = ps.inputs & !vs.outputs;
+            let mut flip = 0u8;
+            for i in 0..8 {
+                if ps.targets >> i & 1 != 0 && k.colors[i] != Format::NONE && whole(k.colors[i]) != (ps.whole_targets >> i & 1 != 0) {
+                    flip |= 1 << i;
+                }
+            }
+            d.pixel = if missing == 0 && flip == 0 {
+                self.module(p)
+            } else {
+                let mut l = self.variants.lock();
+                let m: &'static Option<Module> = l.entry((k.pixel, missing, flip, k.again)).or_insert_with(|| {
+                    let images = p.images.get().cloned().unwrap_or_default();
+                    let s = p.source.translate(&self.options, &Variant { missing_inputs: missing, flip_targets: flip, images });
+                    Box::leak(Box::new(s.and_then(|s| self.g.module(&s.spirv)).map_err(|e| gpu::say(2, &format!("{}: {e}", p.name))).ok()))
+                });
+                m.as_ref()
+            };
+            if d.pixel.is_none() {
+                return Err(format!("{}: no pixel program", p.name));
+            }
+        }
+        for i in 0..8 {
+            let mask = k.mask >> (4 * i) & 15;
+            d.blend[i] = blend(k.blend[i], if written >> i & 1 != 0 { mask as u8 } else { 0 });
+            if k.colors[i] == Format::NONE || whole(k.colors[i]) {
+                d.blend[i].enable = false;
+            }
+        }
+        self.made.fetch_add(1, Relaxed);
+        self.g.graphics(&d).map_err(|e| format!("{} with {}: {e}", v.name, p.map_or("no pixel program", |p| &p.name)))
+    }
+}
+
+/// Whether a format's numbers are whole ones.
+pub fn whole(f: Format) -> bool {
+    matches!(f.0, 3 | 4 | 7 | 8 | 12 | 14 | 17 | 18 | 25 | 30 | 32 | 36 | 38 | 42 | 43 | 50 | 52 | 57 | 59 | 62 | 64)
+}
+
+/// CB_BLENDn_CONTROL and a target's channel mask.
+fn blend(w: u32, mask: u8) -> Blend {
+    let op = |v: u32| [1u8, 2, 4, 5, 3][(v & 7).min(4) as usize];
+    let factor = |v: u32| (v & 31) as u8 + 1;
+    let color = [factor(w), factor(w >> 8), op(w >> 5)];
+    let alpha = if w >> 29 & 1 != 0 { [factor(w >> 16), factor(w >> 24), op(w >> 21)] } else { color };
+    Blend { enable: w >> 30 & 1 != 0, color, alpha, mask }
+}

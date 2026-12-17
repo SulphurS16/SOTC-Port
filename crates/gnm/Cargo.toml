@@ -1,0 +1,12 @@
+[package]
+name = "gnm"
+version.workspace = true
+description = "Sony's graphics calls (Gnm) answered natively: descriptions, memory, textures, programs, recording"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+gpu = { path = "../gpu" }
+shaders = { path = "../shaders" }
+parking_lot = "0.12"

@@ -163,8 +163,18 @@ impl Program {
     pub fn user_registers(&self) -> u16 {
         (self.rsrc2() >> 1 & 0x1F) as u16
     }
+    /// Vertex programs: the user register a draw's first instance arrives in.
+    pub fn instance_register(&self) -> Option<u8> {
+        let r = self.registers.get(7).map_or(0, |r| r >> 28);
+        (self.stage == Stage::Vertex && r != 0).then_some(r as u8)
+    }
     /// The lanes of a compute group by dimension.
     pub fn threads(&self) -> [u32; 3] {
         std::array::from_fn(|i| self.registers.get(4 + i).map_or(1, |r| (r & 0xFFFF).max(1)))
     }
+}
+
+/// A program's name for the tools and the logs (`examples/look`): a hash of its code.
+pub fn hash(words: &[u32]) -> u64 {
+    words.iter().fold(0xcbf2_9ce4_8422_2325, |h, w| w.to_le_bytes().iter().fold(h, |h, b| (h ^ *b as u64).wrapping_mul(0x100_0000_01b3)))
 }

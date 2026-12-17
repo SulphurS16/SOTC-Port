@@ -11,14 +11,25 @@ const PS_INPUT_VGPRS: [u32; 16] = [2, 2, 2, 3, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1, 
 pub fn inputs(tr: &mut T) -> R<()> {
     match tr.spec.stage {
         Stage::Vertex => {
-            // v0 the vertex, v1 to v3 the instance (the game never divides it by a step rate).
-            let vid = tr.input(tr.t.i32, Some(BuiltIn::VertexIndex), None);
-            let iid = tr.input(tr.t.i32, Some(BuiltIn::InstanceIndex), None);
-            for (var, regs) in [(vid, 0..1u32), (iid, 1..4)] {
+            // v0 the vertex, v1 to v3 the instance (the game never divides it by a step rate). Both count from zero: where a
+            // draw's arguments say to begin goes into a register if the program names one (the first instance; none names one
+            // for the first vertex), and nowhere else.
+            tr.b.capability(spirv::Capability::DrawParameters);
+            let load = |tr: &mut T, what: BuiltIn| -> R<Word> {
+                let var = tr.input(tr.t.i32, Some(what), None);
                 let v = e(tr.b.load(tr.t.i32, None, var, None, []))?;
-                let v = tr.to_u(v)?;
+                tr.to_u(v)
+            };
+            for (what, first, regs) in [(BuiltIn::VertexIndex, BuiltIn::BaseVertex, 0..1u32), (BuiltIn::InstanceIndex, BuiltIn::BaseInstance, 1..4)] {
+                let (v, f) = (load(tr, what)?, load(tr, first)?);
+                let n = e(tr.b.i_sub(tr.t.u32, None, v, f))?;
                 for r in regs {
-                    tr.set_vreg_raw(r, v)?;
+                    tr.set_vreg_raw(r, n)?;
+                }
+                if first == BuiltIn::BaseInstance {
+                    if let Some(r) = tr.program.instance_register() {
+                        tr.set_sreg(r as u32, f)?;
+                    }
                 }
             }
         }

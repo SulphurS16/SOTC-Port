@@ -57,6 +57,8 @@ pub struct Gpu {
     /// Asks the cleaner to look what the device is done with.
     clean: (Mutex<bool>, Condvar),
     pub(crate) fault: fault::Fault,
+    /// Buffers may have nothing behind them, and reads there give zeros.
+    pub(crate) sparse: bool,
 }
 
 // SAFETY: Vulkan's objects may be used from any thread; those that need one user at a time are behind locks.
@@ -284,6 +286,7 @@ impl Gpu {
             }
             instance.get_physical_device_properties2(pdev, &mut p2);
             let limits = p2.properties.limits;
+            let sparse = f.sparse_binding != 0 && f.sparse_residency_buffer != 0 && p2.properties.sparse_properties.residency_non_resident_strict != 0 && !without("sparse");
             let name = p2.properties.device_name_as_c_str().unwrap_or(c"?").to_string_lossy().into_owned();
             let missing: Vec<&str> = [
                 ("dynamic rendering", f13.dynamic_rendering),
@@ -296,6 +299,8 @@ impl Gpu {
                 ("timeline semaphores", f12.timeline_semaphore),
                 ("queries reset by the processor", f12.host_query_reset),
                 ("independent blending", f.independent_blend),
+                ("indirect draws that begin at any instance", f.draw_indirect_first_instance),
+                ("the base instance in programs", f11.shader_draw_parameters),
                 ("block-compressed textures", f.texture_compression_bc),
                 ("writes to images of any format", f.shader_storage_image_write_without_format),
                 ("reads of written images of any format", f.shader_storage_image_read_without_format),
@@ -340,6 +345,9 @@ impl Gpu {
                 one_layout: f_layout.on != 0,
             };
             let mut want = vk::PhysicalDeviceFeatures {
+                sparse_binding: sparse as u32,
+                sparse_residency_buffer: sparse as u32,
+                draw_indirect_first_instance: f.draw_indirect_first_instance,
                 robust_buffer_access: f.robust_buffer_access,
                 image_cube_array: f.image_cube_array,
                 independent_blend: 1,
@@ -508,6 +516,7 @@ impl Gpu {
                 ready_commands: Mutex::new(Vec::new()),
                 clean: (Mutex::new(false), Condvar::new()),
                 fault,
+                sparse,
             }));
             std::thread::Builder::new().name("cleaner".into()).spawn(move || g.cleaner()).map_err(|e| e.to_string())?;
             Ok(g)

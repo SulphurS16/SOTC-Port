@@ -63,7 +63,15 @@ fn choose_addr(st: &MemState, hint: u64, size: u64, align: u64, flags: i32) -> R
         }
         return Ok(hint);
     }
-    let start = if hint >= mem::GUEST_BASE { hint } else { mem::MMAP_BASE };
+    let start = if hint >= mem::GUEST_BASE {
+        hint
+    } else {
+        // (With the native renderer, where the card can see it.)
+        match crate::native::memory::place(size, align) {
+            Ok(a) => return Ok(a),
+            Err(from) => from.unwrap_or(mem::MMAP_BASE),
+        }
+    };
     st.find_free(start, size, align, mem::GUEST_END).ok_or(ENOMEM)
 }
 
@@ -76,7 +84,8 @@ fn map_common(addr_io: *mut u64, len: u64, prot: i32, flags: i32, kind: VmaKind,
     // (A fixed mapping replaces what is there - unless it may not overwrite,
     // when it fails instead: what is there stays, data and all. What it
     // replaces is unmapped first: its decommits with lookups going on.)
-    if flags & MAP_FIXED != 0 && flags & MAP_NO_OVERWRITE == 0 && hint % PAGE == 0 && mem::is_guest(hint, len) {
+    // (With the native renderer all at once below: nobody else may get the addresses in between.)
+    if !crate::native::on() && flags & MAP_FIXED != 0 && flags & MAP_NO_OVERWRITE == 0 && hint % PAGE == 0 && mem::is_guest(hint, len) {
         let tb = std::time::Instant::now();
         before_map_change(hint, hint + len, true);
         mem::map_phase(1, tb);
