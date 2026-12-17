@@ -1,0 +1,103 @@
+//! PS4 shader programs to SPIR-V, one translation per program: the program follows its own pointers through memory, as on the
+//! console, and textures are numbers in one large table (docs/native/PLAN.md, section 2).
+//!
+//! What a program finds on the card (set 0):
+//! - binding 0 `IMAGES`: every texture that is read, of whatever shape; its number stands in the last word of its T#, less
+//!   the first level the T# names (a texture has an entry for each of its levels: from that level to the last);
+//! - binding 1 `STORAGE`: the same numbers for images that are written (an entry is that one level);
+//! - binding 2 `SAMPLERS`: the number stands in bits 12 to 29 of the S#'s last word, unused on the console;
+//! - binding 3 `GLOBALS`: rows of four words: `WINDOWS` rows that turn addresses of the game into the card's, then
+//!   `ROW_ZEROS` and `ROW_IMAGES`;
+//! - push constants: the 16 user registers of the vertex or compute program, then the pixel program's 16.
+
+mod emit;
+pub mod program;
+pub use emit::{Class, Shape};
+pub use program::{Parameter, Program, Stage};
+
+pub const IMAGES_BINDING: u32 = 0;
+pub const STORAGE_BINDING: u32 = 1;
+pub const SAMPLERS_BINDING: u32 = 2;
+pub const GLOBALS_BINDING: u32 = 3;
+/// The T#'s word that holds the texture's number.
+pub const TEXTURE_WORD: u32 = 7;
+/// Where the sampler's number stands in the S#'s last word.
+pub const SAMPLER_SHIFT: u32 = 12;
+pub const SAMPLER_MASK: u32 = 0xFFF;
+/// Entries for 4 GiB of the game's addresses each, found by the low bits of an address's upper half: words 0 and 1 of an
+/// entry's row are what to add to the address (64 bits).
+pub const WINDOWS: u32 = 64;
+/// Words 0 and 1: the card's address of at least 16 bytes of zeros.
+pub const ROW_ZEROS: u32 = WINDOWS;
+/// Word 0: the last entry of the image tables; word 1: what to add to the level of detail of textures (a float).
+pub const ROW_IMAGES: u32 = WINDOWS + 1;
+pub const GLOBALS_ROWS: u32 = WINDOWS + 2;
+
+/// What a card can do.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Options {
+    /// Pixel programs can read a triangle's corners (VK_KHR_fragment_shader_barycentric).
+    pub barycentric: bool,
+    /// Lanes of a subgroup in compute programs.
+    pub subgroup_size: u32,
+    /// VK_KHR_shader_maximal_reconvergence.
+    pub max_reconverge: bool,
+    /// Tiny floats can be taken as zero, as the console does.
+    pub denorm_flush32: bool,
+    /// Bytes of group memory a compute program may have.
+    pub group_memory: u32,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Options { barycentric: true, subgroup_size: 32, max_reconverge: true, denorm_flush32: true, group_memory: 48 << 10 }
+    }
+}
+
+/// What a program's file doesn't say and its use does; nothing set for nearly all programs.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub struct Variant {
+    /// Pixel programs: semantics the vertex program drawn with doesn't hand over.
+    pub missing_inputs: u32,
+    /// Pixel programs: targets whose kind of number is the other one than the export format suggests.
+    pub flip_targets: u8,
+    /// Images that are something else than their use suggests (resource number, shape, kind of number).
+    pub images: Vec<(u32, Shape, Class)>,
+}
+
+pub use emit::ImageUse;
+
+/// A translated program.
+#[derive(Clone, Debug)]
+pub struct Shader {
+    pub spirv: Vec<u32>,
+    pub stage: Stage,
+    /// Pixel: the targets written, and which of them take whole numbers.
+    pub targets: u8,
+    pub whole_targets: u8,
+    pub writes_depth: bool,
+    /// Writes buffers or images.
+    pub writes_memory: bool,
+    /// Semantics handed on (vertex) or taken (pixel).
+    pub outputs: u32,
+    pub inputs: u32,
+    /// Compute: its lanes look at each other and run as one group of 64; `wave64`: right only where 64 lanes run together.
+    pub wave: bool,
+    pub wave64: bool,
+    pub subgroups: bool,
+    /// Its control flow is selections and loops (else a loop over a switch).
+    pub structured: bool,
+    pub images: Vec<ImageUse>,
+    pub warnings: Vec<String>,
+}
+
+impl Program {
+    pub fn translate(&self, o: &Options, v: &Variant) -> Result<Shader, String> {
+        emit::translate(self, o, v)
+    }
+}
+
+/// What each image instruction of a program (by its place in the code) reads or writes, as worked out from its use.
+pub fn image_uses(code: &[u32], user_registers: u16) -> Result<Vec<(u32, ImageUse)>, String> {
+    emit::image_uses(code, user_registers)
+}
