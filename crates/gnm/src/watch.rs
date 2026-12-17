@@ -14,6 +14,46 @@ pub fn ask(name: &str, runs: u32, words: u32) {
     LEFT.store(runs, Release);
 }
 
+/// A program run with probes for one frame, and where they stand.
+pub struct Probe {
+    pub name: String,
+    pub at: Vec<(u32, Option<u16>)>,
+    pipeline: std::sync::OnceLock<Option<gpu::Pipeline>>,
+}
+static PROBE: Mutex<Option<&'static Probe>> = Mutex::new(None);
+pub static PROBING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Runs compute programs whose name has `name` in it with probes from now on (empty: stops). `at`: places, each with a register
+/// to keep.
+pub fn probe(core: &Core, name: &str, at: Vec<(u32, Option<u16>)>) {
+    // SAFETY: the probes' buffer, mapped.
+    unsafe { std::ptr::write_bytes(core.space.probes.ptr(), 0, core.space.probes.size as usize) };
+    let on = !name.is_empty();
+    *PROBE.lock() = on.then(|| &*Box::leak(Box::new(Probe { name: name.to_string(), at, pipeline: Default::default() })));
+    PROBING.store(on, Release);
+}
+/// The pipeline with probes of a program that is probed now.
+pub fn probed(core: &Core, p: &crate::programs::Program) -> Option<&'static gpu::Pipeline> {
+    let x = (*PROBE.lock())?;
+    if !p.name.contains(&x.name) {
+        return None;
+    }
+    x.pipeline.get_or_init(|| core.programs.with_probes(p, &x.at).map_err(|e| gpu::say(2, &format!("probes: {e}"))).ok()).as_ref()
+}
+/// What the probes counted and kept since.
+pub fn probes(core: &Core) -> Vec<String> {
+    let Some(x) = *PROBE.lock() else { return vec![] };
+    // SAFETY: the probes' buffer, mapped; the card writes whole words.
+    let w = |i: usize| unsafe { (core.space.probes.ptr() as *const u32).add(i).read_volatile() };
+    x.at.iter()
+        .enumerate()
+        .map(|(i, (pc, r))| {
+            let v = w(2 * i + 1);
+            format!("{pc:#06x}: {} lanes{}", w(2 * i), r.map_or(String::new(), |r| format!(", {}{} = {v:#x} = {}", if r >= 256 { "v" } else { "s" }, r % 256, f32::from_bits(v))))
+        })
+        .collect()
+}
+
 #[inline]
 pub fn on() -> bool {
     LEFT.load(Relaxed) > 0
@@ -22,7 +62,7 @@ pub fn on() -> bool {
 fn line(a: u64, at: u32, w: &[u32]) -> String {
     let f = |v: u32| {
         let x = f32::from_bits(v);
-        if v == 0 { "0".into() } else if x.is_finite() && (1e-6..1e9).contains(&x.abs()) { format!("{x}") } else { format!("{v:#x}") }
+        if v == 0 { "0".into() } else if x.is_finite() && (1e-6..1e9).contains(&x.abs()) { format!("{x}({v:x})") } else { format!("{v:#x}") }
     };
     format!("  {a:#x}+{at:#05x}: {}", w.iter().map(|v| f(*v)).collect::<Vec<_>>().join("  "))
 }

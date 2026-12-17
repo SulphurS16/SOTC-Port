@@ -204,6 +204,25 @@ fn offset(tr: &mut T, at: Word, by: Word) -> R<Word> {
     Ok(a)
 }
 
+/// Counts the lanes at work here in word 2 * `i` of the probes' buffer, and keeps a register of one of them in the next.
+pub fn probe(tr: &mut T, i: u32, reg: Option<u16>) -> R<()> {
+    let act = tr.active()?;
+    super::lanes::guarded(tr, act, &mut |tr| {
+        let row = global(tr, crate::ROW_IMAGES)?;
+        let v = e(tr.b.vector_shuffle(tr.t.v2u, None, row, row, [2, 3]))?;
+        let at = e(tr.b.bitcast(tr.t.u64, None, v))?;
+        let (p, one) = (word_ptr(tr, at, 2 * i)?, tr.u(1));
+        let (s, z) = (tr.u(spirv::Scope::Device as u32), tr.u(0));
+        e(tr.b.atomic_i_add(tr.t.u32, None, p, s, z, one))?;
+        if let Some(r) = reg {
+            let v = if r >= 256 { tr.vreg(r as u32 - 256)? } else { tr.sreg(r as u32)? };
+            let p = word_ptr(tr, at, 2 * i + 1)?;
+            store(tr, p, v)?;
+        }
+        Ok(())
+    })
+}
+
 // ---------------------------------------------------------------------------
 // Scalar memory
 
@@ -377,11 +396,16 @@ pub fn buffer(tr: &mut T, ins: &Inst) -> R<()> {
     let sh = sharp(tr, ins.mem_srsrc() as u32)?;
     let mut at = off;
     let inside = match index {
-        // (An index names an element: inside while it is one of them.)
+        // (An index names an element: inside while it is one of them. Without a stride there are no elements, all indices name
+        // the same bytes, and the count is of bytes: so a mesh reads one value for a stream it lacks.)
         Some(i) => {
             let m = e(tr.b.i_mul(u, None, i, sh.stride))?;
+            let by_element = e(tr.b.u_less_than(bt, None, i, sh.records))?;
+            let by_byte = e(tr.b.u_less_than(bt, None, at, sh.records))?;
             at = e(tr.b.i_add(u, None, at, m))?;
-            e(tr.b.u_less_than(bt, None, i, sh.records))?
+            let z = tr.u(0);
+            let plain = e(tr.b.i_equal(bt, None, sh.stride, z))?;
+            e(tr.b.select(bt, None, plain, by_byte, by_element))?
         }
         None => {
             let n = extent(tr, &sh)?;
@@ -783,8 +807,8 @@ fn store_formatted(tr: &mut T, at: Word, vd: u32, n: u32, w3: Word) -> R<()> {
         }
         Ok(())
     })?;
-    // Packed ones of whole words (16:16, 10:11:11 both ways, 10:10:10:2 both ways, 8:8:8:8, 16:16:16:16). (Elements of one
-    // or two bytes: none of this game's programs stores them.)
+    // Packed ones: of whole words (16:16, 10:11:11 both ways, 10:10:10:2 both ways, 8:8:8:8, 16:16:16:16), or of one or two
+    // bytes (8, 16, 8:8), which change only their part of a word.
     let packed = e(tr.b.logical_not(bt, None, wide))?;
     super::lanes::guarded(tr, packed, &mut |tr| {
         let is12 = is(tr, dfmt, 12)?;
@@ -797,7 +821,7 @@ fn store_formatted(tr: &mut T, at: Word, vd: u32, n: u32, w3: Word) -> R<()> {
         for c in 0..4usize {
             // This channel's place, by the format.
             let mut place = zero;
-            for d in [5usize, 6, 7, 8, 9, 10, 12] {
+            for d in [1usize, 2, 3, 5, 6, 7, 8, 9, 10, 12] {
                 let (o, w) = CHANNELS[d][c];
                 let k = tr.u(o | w << 8);
                 let c = is(tr, dfmt, d as u32)?;
@@ -837,11 +861,35 @@ fn store_formatted(tr: &mut T, at: Word, vd: u32, n: u32, w3: Word) -> R<()> {
             words[0] = e(tr.b.bitwise_or(u, None, words[0], first))?;
             words[1] = e(tr.b.bitwise_or(u, None, words[1], second))?;
         }
-        let p = word_ptr(tr, at, 0)?;
-        store(tr, p, words[0])?;
+        let (is1, is2, is3) = (is(tr, dfmt, 1)?, is(tr, dfmt, 2)?, is(tr, dfmt, 3)?);
+        let two_bytes = or(tr, is2, is3)?;
+        let small = or(tr, is1, two_bytes)?;
+        let large = e(tr.b.logical_not(bt, None, small))?;
+        super::lanes::guarded(tr, large, &mut |tr| {
+            let p = word_ptr(tr, at, 0)?;
+            store(tr, p, words[0])
+        })?;
         super::lanes::guarded(tr, is12, &mut |tr| {
             let p = word_ptr(tr, at, 1)?;
             store(tr, p, words[1])
+        })?;
+        super::lanes::guarded(tr, small, &mut |tr| {
+            let mask = k64(tr, !3);
+            let word = e(tr.b.bitwise_and(tr.t.u64, None, at, mask))?;
+            let low = e(tr.b.u_convert(u, None, at))?;
+            let k3 = tr.u(3);
+            let byte = e(tr.b.bitwise_and(u, None, low, k3))?;
+            let shift = e(tr.b.shift_left_logical(u, None, byte, k3))?;
+            let (k16, k8) = (tr.u(0xFFFF), tr.u(0xFF));
+            let part = pick(tr, two_bytes, k16, k8)?;
+            let part = e(tr.b.shift_left_logical(u, None, part, shift))?;
+            let keep = e(tr.b.not(u, None, part))?;
+            let v = e(tr.b.shift_left_logical(u, None, words[0], shift))?;
+            let p = word_ptr(tr, word, 0)?;
+            let (scope, sem) = (tr.u(spirv::Scope::Device as u32), tr.u(0));
+            e(tr.b.atomic_and(u, None, p, scope, sem, keep))?;
+            e(tr.b.atomic_or(u, None, p, scope, sem, v))?;
+            Ok(())
         })
     })
 }

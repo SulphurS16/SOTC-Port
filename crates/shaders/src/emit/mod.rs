@@ -1539,6 +1539,11 @@ fn translate_as(program: &Program, options: &Options, variant: &Variant, code: &
 }
 
 fn translate_inst(tr: &mut T, ins: &Inst) -> R<()> {
+    for (i, &(pc, reg)) in tr.variant.probes.iter().enumerate() {
+        if pc == ins.pc {
+            memory::probe(tr, i as u32, reg)?;
+        }
+    }
     match ins.enc {
         Enc::Sop2 | Enc::Sop1 | Enc::Sopc | Enc::Sopk | Enc::Sopp => alu::scalar(tr, ins),
         Enc::Vop1 | Enc::Vop2 | Enc::Vopc | Enc::Vop3 => alu::vector(tr, ins),

@@ -112,7 +112,8 @@ pub struct Context {
     labels: u32,
     /// Steps marked for `trail`, and the name of the part the game is in.
     steps: Vec<(u32, String)>,
-    part: String,
+    part: Vec<String>,
+    trace: Vec<crate::trail::Step>,
 }
 
 /// SAFETY: a context moves between threads only as a whole; the addresses in it are the game's.
@@ -177,7 +178,8 @@ impl Context {
             counts: Counts::default(),
             labels: 0,
             steps: Vec::new(),
-            part: String::new(),
+            part: Vec::new(),
+            trace: Vec::new(),
         }
     }
 
@@ -470,6 +472,11 @@ impl Context {
     pub fn barrier(&mut self) {
         self.wait = true;
     }
+    /// What the list couldn't do, for the list of a frame's steps.
+    fn lose(&mut self, what: &str) {
+        self.counts.lost += 1;
+        self.step(None, |s| format!("LEFT OUT: {what} with {}", s.drawn_with()));
+    }
 
     fn end_pass(&mut self) {
         if self.in_pass {
@@ -486,11 +493,26 @@ impl Context {
     /// A mark for `trail`, where it is on.
     fn mark(&mut self, name: impl FnOnce(&Self) -> String) {
         if let Some(t) = crate::trail::on() {
-            let n = format!("{}: {}", self.part, name(self));
+            let n = format!("{}: {}", self.part.join(" / "), name(self));
             if let Some(c) = &mut self.c {
                 t.mark(c, n, &mut self.steps);
             }
         }
+    }
+
+    /// A step for the list of what a frame does, where it is asked for.
+    #[inline]
+    fn step(&mut self, arguments: Option<(u64, u32)>, what: impl FnOnce(&Self) -> String) {
+        if crate::trail::tracing() {
+            let what = format!("{} | {}", self.part.join(" / "), what(self));
+            self.trace.push(crate::trail::Step { what, arguments });
+        }
+    }
+    fn drawn_with(&self) -> String {
+        let name = |s: usize| self.stages[s].program.map_or("-".into(), |p| p.name.replace("a program ", ""));
+        let t: Vec<String> = self.colors.iter().flatten().map(|t| format!("{}{}", t.texture.name, if t.layer + t.mip > 0 { format!("[{} {}]", t.mip, t.layer) } else { String::new() })).collect();
+        let d = self.depth.as_ref().map_or(String::new(), |t| format!(" depth {}[{}]", t.texture.name, t.layer));
+        format!("{} {} to {}{d}", name(VERTEX), name(PIXEL), t.join(" "))
     }
 
     /// Clears asked for and not yet part of a pass.
@@ -685,21 +707,23 @@ impl Context {
 
     pub fn draw(&mut self, count: u32) {
         if !self.ready() {
-            self.counts.lost += 1;
+            self.lose("a draw");
             return;
         }
         let first = self.first_instance();
         self.counts.draws += 1;
+        self.step(None, |s| format!("draw {count} x {} with {}", s.instances, s.drawn_with()));
         self.c.as_mut().unwrap().draw(count, self.instances, 0, first);
     }
 
     pub fn draw_indexed(&mut self, first: u32, count: u32) {
         if !self.ready() || !self.indices() {
-            self.counts.lost += 1;
+            self.lose("a draw");
             return;
         }
         let instance = self.first_instance();
         self.counts.draws += 1;
+        self.step(None, |s| format!("draw indexed {count} from {first} x {} with {}", s.instances, s.drawn_with()));
         self.c.as_mut().unwrap().draw_indexed(count, self.instances, first, 0, instance);
     }
 
@@ -707,11 +731,12 @@ impl Context {
     pub fn draw_indirect(&mut self, offset: u32, indexed: bool) {
         let a = self.core.space.find(self.arguments + offset as u64);
         if !self.ready() || indexed && !self.indices() || a.is_none() {
-            self.counts.lost += 1;
+            self.lose("a draw");
             return;
         }
         let (b, at) = a.unwrap();
         self.counts.draws += 1;
+        self.step(Some((self.arguments + offset as u64, if indexed { 5 } else { 4 })), |s| format!("draw {}indirect with {}", if indexed { "indexed " } else { "" }, s.drawn_with()));
         self.c.as_mut().unwrap().draw_indirect(b, at, indexed, 1, 0);
     }
 
@@ -722,6 +747,8 @@ impl Context {
             self.core.programs.settle(p, &self.stages[COMPUTE].user, &self.core.space);
         }
         let Some(pipeline) = self.core.programs.compute(p) else { return false };
+        let probed = if crate::watch::PROBING.load(std::sync::atomic::Ordering::Relaxed) { crate::watch::probed(self.core, p) } else { None };
+        let pipeline = probed.unwrap_or(pipeline);
         if self.outside().is_none() {
             return false;
         }
@@ -742,8 +769,9 @@ impl Context {
         if self.compute() {
             self.c.as_mut().unwrap().dispatch(x, y, z);
             self.mark(|s| format!("{x} x {y} x {z} of {}", s.stages[COMPUTE].program.map_or("-", |p| &p.name)));
+            self.step(None, |s| format!("dispatch {x} x {y} x {z} of {}", s.stages[COMPUTE].program.map_or("-", |p| &p.name)));
         } else {
-            self.counts.lost += 1;
+            self.lose("a dispatch");
         }
     }
     /// Groups as the words say that lie at an offset from where `arguments` says.
@@ -756,8 +784,9 @@ impl Context {
             let (b, at) = a.unwrap();
             self.c.as_mut().unwrap().dispatch_indirect(b, at);
             self.mark(|s| format!("as many as {address:#x} says of {}", s.stages[COMPUTE].program.map_or("-", |p| &p.name)));
+            self.step(Some((address, 3)), |s| format!("dispatch indirect of {}", s.stages[COMPUTE].program.map_or("-", |p| &p.name)));
         } else {
-            self.counts.lost += 1;
+            self.lose("a dispatch");
         }
     }
 
@@ -838,8 +867,8 @@ impl Context {
 
     /// Names what follows, for frame debuggers.
     pub fn label(&mut self, name: &str) {
-        if crate::trail::on().is_some() {
-            self.part = name.to_string();
+        if crate::trail::on().is_some() || crate::trail::tracing() {
+            self.part.push(name.to_string());
         }
         if self.core.g.validating() {
             self.settle_clears();
@@ -850,6 +879,7 @@ impl Context {
         }
     }
     pub fn label_end(&mut self) {
+        self.part.pop();
         if self.labels > 0 {
             self.labels -= 1;
             self.settle_clears();
@@ -874,6 +904,9 @@ impl Context {
         }
         if let Some(t) = crate::trail::on() {
             t.submitted(std::mem::take(&mut self.steps));
+        }
+        if !self.trace.is_empty() {
+            crate::trail::traced(std::mem::take(&mut self.trace));
         }
         std::mem::take(&mut self.done)
     }

@@ -70,6 +70,9 @@ pub struct Variant {
     pub flip_targets: u8,
     /// Images that are something else than their use suggests (resource number, shape, kind of number).
     pub images: Vec<(u32, Shape, Class)>,
+    /// For looking for faults: before the instruction at each of these places (bytes) count the lanes at work, and keep a
+    /// register (from 256 on a vector register) of one of them. Two words each in the buffer `ROW_IMAGES` names in words 2, 3.
+    pub probes: Vec<(u32, Option<u16>)>,
 }
 
 pub use emit::{ImageUse, Source};

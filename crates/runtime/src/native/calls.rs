@@ -486,7 +486,7 @@ extern "sysv64" fn mip_demand(_ctx: u64, to: u64, bytes: u32) {
 
 extern "sysv64" fn push_marker(ctx: u64, text: u64) {
     if let (Some(c), true) = (cx(ctx), text != 0) {
-        if core().g.validating() || gnm::trail::on().is_some() {
+        if core().g.validating() || gnm::trail::on().is_some() || gnm::trail::tracing() {
             // SAFETY: a C string of the game's.
             let s = unsafe { std::ffi::CStr::from_ptr(text as *const _) }.to_string_lossy();
             c.label(&s);

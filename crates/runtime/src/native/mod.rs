@@ -2,6 +2,7 @@
 //! `gpu`), instead of the console's command stream played back. Switched on at the start with `--native`; the old renderer is
 //! then not started at all. What is replaced and why: docs/native/PLAN.md, GNM.md, BACKEND.md, WAITS.md.
 
+mod buffers;
 mod calls;
 mod frame;
 mod look;
@@ -72,7 +73,7 @@ pub fn start(title: Option<&str>) -> Result<(), String> {
 
 /// Puts our functions in place of the game's, as its code is loaded.
 pub fn install(p: &mut crate::patch::Patcher) {
-    let l = [calls::table(), textures::table(), waits::table(), memory::table()];
+    let l = [calls::table(), textures::table(), waits::table(), memory::table(), buffers::table()];
     let done: usize = l.iter().map(|t| patch::install(p, t)).sum();
     crate::info!("native: {done} of {} functions of the game replaced", l.iter().map(|t| t.len()).sum::<usize>());
 }

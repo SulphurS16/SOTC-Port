@@ -109,6 +109,41 @@ pub fn base() -> u64 {
     BASE.load(Relaxed)
 }
 
+/// The game's functions this call came through, innermost first, as offsets in the main module: the words on the stack that lie
+/// behind a call. For finding one's way; some may be left over from earlier calls.
+#[allow(dead_code)]
+pub fn callers(most: usize) -> Vec<u64> {
+    let mut here = 0u64;
+    let at = std::ptr::addr_of_mut!(here) as u64;
+    let (lo, hi) = (base(), base() + 0x159_0000);
+    let mut l = Vec::new();
+    // (As far as the stack's memory goes: a job's is small.)
+    let top = {
+        use windows_sys::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, VirtualQuery};
+        // SAFETY: plain query of this process's memory.
+        unsafe {
+            let mut m: MEMORY_BASIC_INFORMATION = std::mem::zeroed();
+            VirtualQuery(at as _, &mut m, std::mem::size_of_val(&m));
+            m.BaseAddress as u64 + m.RegionSize as u64
+        }
+    };
+    for i in 0..2048u64.min((top - at) / 8) {
+        // SAFETY: this thread's stack, within its memory.
+        let v: u64 = unsafe { rd(at + i * 8) };
+        if v > lo + 8 && v < hi {
+            // SAFETY: the game's code.
+            let b: [u8; 7] = unsafe { rd(v - 7) };
+            if b[2] == 0xE8 || b[5] == 0xFF || b[4] == 0xFF || b[1] == 0xFF || b[0] == 0x41 && b[1] == 0xFF || b[3] == 0x41 && b[4] == 0xFF {
+                l.push(v - lo);
+                if l.len() == most {
+                    break;
+                }
+            }
+        }
+    }
+    l
+}
+
 /// A table of the game's functions that ours stand in for: name, offset in the main module, signature, ours. Makes `table()`, and
 /// `own::<name>()`, the game's own function, for those marked `also`.
 macro_rules! own {

@@ -75,6 +75,8 @@ pub fn flip(ctx: u64, buffer: i32, arg: i64) {
         save(b, i.desc.width, i.desc.height, n, shots);
     }
     super::look::save(looks, n);
+    super::look::trace(n);
+    super::buffers::check(frame);
     core().textures.frame();
     g.collect();
     crate::gpu::FRAMES.store(frame, Relaxed);

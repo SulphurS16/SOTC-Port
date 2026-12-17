@@ -12,6 +12,8 @@ pub struct Region {
 
 pub struct Space {
     globals: Buffer,
+    /// Where probes in programs count (`shaders::Variant::probes`).
+    pub probes: Buffer,
     windows: [AtomicPtr<Region>; shaders::WINDOWS as usize],
     _nothing: Option<Buffer>,
 }
@@ -25,7 +27,8 @@ impl Space {
         unsafe { std::ptr::write_bytes(zeros.ptr(), 0, 256) };
         // Windows without memory: 4 GiB of nothing, and some more for what begins near their end.
         let nothing = g.nothing((4 << 30) + (64 << 20));
-        let s = Space { globals, windows: [const { AtomicPtr::new(std::ptr::null_mut()) }; shaders::WINDOWS as usize], _nothing: nothing };
+        let probes = g.readback_buffer(64 << 10)?;
+        let s = Space { globals, probes, windows: [const { AtomicPtr::new(std::ptr::null_mut()) }; shaders::WINDOWS as usize], _nothing: nothing };
         for w in 0..shaders::WINDOWS {
             match &s._nothing {
                 Some(b) => s.row(w, b.address, b.address + b.size),
@@ -35,6 +38,8 @@ impl Space {
         s.row(shaders::ROW_ZEROS, zeros.address, zeros.address + 256);
         s.word(shaders::ROW_IMAGES, 0, g.table_size() - 1);
         s.word(shaders::ROW_IMAGES, 1, 0f32.to_bits());
+        s.word(shaders::ROW_IMAGES, 2, s.probes.address as u32);
+        s.word(shaders::ROW_IMAGES, 3, (s.probes.address >> 32) as u32);
         std::mem::forget(zeros);
         Ok(s)
     }

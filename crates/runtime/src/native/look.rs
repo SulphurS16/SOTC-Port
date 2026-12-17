@@ -1,15 +1,17 @@
 //! Looking into a frame: any texture or target as a picture file (control command `native look NAME`), and a list of them.
 
 use super::core;
-use gnm::gpu::{Access, Buffer, Format, Region, Submission};
+use gnm::gpu::{Access, Buffer, Format, ImageDesc, ImageKind, Region, Submission, usage};
 use gnm::textures::Texture;
 use parking_lot::Mutex;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 
 /// Names asked for, and the level and layer.
 static ASKED: Mutex<Vec<(String, u32, u32)>> = Mutex::new(Vec::new());
 
-/// `look NAME [level] [layer]`: every texture whose name has NAME in it, as it is at the end of the next frame; `list [NAME]`.
+/// `look NAME [level] [layer]`: every texture whose name has NAME in it (or the one with that number, or `#N` with that word in
+/// its T#), as it is at the end of the next frame; `list [NAME]`.
 pub fn control(line: &str) {
     let mut w = line.split_whitespace();
     match w.next() {
@@ -24,7 +26,7 @@ pub fn control(line: &str) {
             core().textures.each(|i, t| {
                 if t.name.contains(name) && (name.is_empty() || !t.name.starts_with("a file's")) {
                     let d = t.image.desc;
-                    crate::info!("native: texture {i} {}: {}x{}x{} layers {} mips {} {:?} (seen as {:?}, level {}, layers {}..{}) {:?}", t.name, d.width, d.height, d.depth, d.layers, d.mips, d.format, t.format, t.t.first_mip, t.t.first_layer, t.t.last_layer, t.use_);
+                    crate::info!("native: texture {i} (#{:#x}) {}: {}x{}x{} layers {} mips {} {:?} (seen as {:?}, level {}, layers {}..{}) {:?}", t.slots.first, t.name, d.width, d.height, d.depth, d.layers, d.mips, d.format, t.format, t.t.first_mip, t.t.first_layer, t.t.last_layer, t.use_);
                 }
             });
         }
@@ -34,7 +36,74 @@ pub fn control(line: &str) {
             let n = |w: Option<&str>, d| w.and_then(|v| v.parse().ok()).unwrap_or(d);
             gnm::watch::ask(name, n(w.next(), 1), n(w.next(), 256));
         }
-        _ => crate::warn!("native: look NAME [level] [layer] | list [NAME] | watch HASH [runs] [words]"),
+        // probe HASH PLACE[:REGISTER]... : lanes that get to each place (hex bytes) of a compute program, and a register there;
+        // `probe` alone: what they counted, and off again.
+        Some("probe") => match w.next() {
+            None => {
+                for l in gnm::watch::probes(core()) {
+                    crate::info!("native: probe {l}");
+                }
+                gnm::watch::probe(core(), "", vec![]);
+            }
+            Some(name) => {
+                let at = w.filter_map(|x| {
+                    let (p, r) = x.split_once(':').map_or((x, None), |(p, r)| (p, Some(r)));
+                    let r = r.and_then(|r| Some(r[1..].parse::<u16>().ok()? + if r.starts_with('v') { 256 } else { 0 }));
+                    Some((u32::from_str_radix(p.trim_start_matches("0x"), 16).ok()?, r))
+                });
+                gnm::watch::probe(core(), name, at.collect());
+            }
+        },
+        // peek ADDRESS [words]: memory the card shares, as it stands now.
+        Some("peek") => {
+            let a = w.next().and_then(|v| u64::from_str_radix(v.trim_start_matches("0x"), 16).ok()).unwrap_or(0);
+            let n = w.next().and_then(|v| v.parse().ok()).unwrap_or(32u64);
+            if core().space.find(a).is_none() || core().space.find(a + n * 4).is_none() {
+                return crate::warn!("native: {a:#x} isn't shown to the card");
+            }
+            if let Some(w) = super::buffers::whose(a) {
+                crate::info!("native: {a:#x} is {w}");
+            }
+            for r in (0..n).step_by(8) {
+                // SAFETY: committed memory of the game.
+                let l: Vec<u32> = (r..(r + 8).min(n)).map(|i| unsafe { std::ptr::read_volatile((a + i * 4) as *const u32) }).collect();
+                crate::info!("native: {:#x}: {l:08x?} {:?}", a + r * 4, l.iter().map(|v| f32::from_bits(*v)).collect::<Vec<_>>());
+            }
+        }
+        // All that a whole frame does, into trace.txt of the run's folder.
+        Some("trace") => TRACE.store(1, Relaxed),
+        _ => crate::warn!("native: look NAME [level] [layer] | list [NAME] | watch HASH [runs] [words] | trace"),
+    }
+}
+
+/// 1 asked for, 2 to 4 frames on their way.
+static TRACE: AtomicU32 = AtomicU32::new(0);
+
+/// At a frame's end: the list of steps, begun and ended with whole frames.
+pub fn trace(submission: u64) {
+    match TRACE.load(Relaxed) {
+        0 => {}
+        1 => {
+            gnm::trail::TRACING.store(true, Relaxed);
+            TRACE.store(2, Relaxed);
+        }
+        // (The lists of the next frame may have been begun before: two frames are written down.)
+        2 | 3 => {
+            TRACE.fetch_add(1, Relaxed);
+        }
+        _ => {
+            gnm::trail::TRACING.store(false, Relaxed);
+            TRACE.store(0, Relaxed);
+            core().g.wait(submission);
+            let l = gnm::trail::take_trace(&core().space);
+            if let Some(d) = crate::run_dir() {
+                let f = d.join("trace.txt");
+                match std::fs::write(&f, l.join("\n")) {
+                    Ok(()) => crate::info!("native: {} steps in {}", l.len(), f.display()),
+                    Err(e) => crate::warn!("native: {}: {e}", f.display()),
+                }
+            }
+        }
     }
 }
 
@@ -54,7 +123,8 @@ pub fn take(l: &mut Vec<Submission>) -> Vec<Taken> {
     for (name, level, layer) in asked {
         let mut found: Vec<Arc<Texture>> = vec![];
         core().textures.each(|i, t| {
-            if (t.name.contains(&name) || name.parse() == Ok(i)) && !found.iter().any(|f| Arc::ptr_eq(&f.image, &t.image)) && found.len() < 8 {
+            let slot = name.strip_prefix('#').and_then(|n| u32::from_str_radix(n.trim_start_matches("0x"), 16).ok());
+            if (t.name.contains(&name) || name.parse() == Ok(i) || slot == Some(t.slots.first)) && !found.iter().any(|f| Arc::ptr_eq(&f.image, &t.image)) && found.len() < 8 {
                 found.push(t.clone());
             }
         });
@@ -81,8 +151,23 @@ fn copy(t: &Texture, level: u32, layer: u32) -> Result<(Submission, Taken), Stri
     let (level, deep) = (level.min(d.mips - 1), d.depth > 1);
     let (w, h) = ((d.width >> level).max(1), (d.height >> level).max(1));
     let bytes = if t.is_depth() { 4 } else { d.format.bytes() };
-    let size = if d.format.is_block() { (w.div_ceil(4) * h.div_ceil(4) * bytes) as u64 } else { (w * h * bytes) as u64 };
-    let b = g.readback_buffer(size)?;
+    if d.format.is_block() {
+        // (Compressed: the card unpacks it on the way into a plain image.)
+        let (w2, h2) = (w.min(2048), h.min(2048));
+        let i = g.image(&ImageDesc { kind: ImageKind::D2, format: Format::RGBA16F, width: w2, height: h2, depth: 1, layers: 1, mips: 1, samples: 1, usage: usage::SAMPLED, cube: false })?;
+        let b = g.readback_buffer((w2 * h2 * 8) as u64)?;
+        let mut c = g.commands()?;
+        c.buffers(Access::All, Access::CopyFrom);
+        c.image(&i, Access::Nothing, Access::CopyTo);
+        c.barriers();
+        c.blit(&t.image, &Region { mip: level, layer: layer.min(d.layers - 1), layers: 1, offset: [0; 3], size: [w, h, 1] }, &i, &Region { mip: 0, layer: 0, layers: 1, offset: [0; 3], size: [w2, h2, 1] }, true);
+        c.image(&i, Access::CopyTo, Access::CopyFrom);
+        c.barriers();
+        c.copy_from_image(&i, &Region { mip: 0, layer: 0, layers: 1, offset: [0; 3], size: [w2, h2, 1] }, &b, 0, false);
+        c.buffers(Access::CopyTo, Access::All);
+        return Ok((c.finish(), Taken { b, w: w2, h: h2, format: Format::RGBA16F, name: String::new() }));
+    }
+    let b = g.readback_buffer((w * h * bytes) as u64)?;
     let mut c = g.commands()?;
     c.buffers(Access::All, Access::CopyFrom);
     c.barriers();

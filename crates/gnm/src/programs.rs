@@ -281,6 +281,12 @@ impl Programs {
         r
     }
 
+    /// A compute program's pipeline with probes in it, for looking for faults.
+    pub fn with_probes(&self, p: &Program, at: &[(u32, Option<u16>)]) -> Result<Pipeline, String> {
+        let s = p.source.translate(&self.options, &Variant { images: p.images.get().cloned().unwrap_or_default(), probes: at.to_vec(), ..Default::default() })?;
+        self.g.compute(&self.g.module(&s.spirv)?, if s.wave64 { 64 } else { self.options.subgroup_size })
+    }
+
     fn note(&self, t: std::time::Instant) {
         self.waited.0.fetch_add(1, Relaxed);
         self.waited.1.fetch_add(t.elapsed().as_micros() as u64, Relaxed);
@@ -321,7 +327,7 @@ impl Programs {
                 let mut l = self.variants.lock();
                 let m: &'static Option<Module> = l.entry((k.pixel, missing, flip, k.again)).or_insert_with(|| {
                     let images = p.images.get().cloned().unwrap_or_default();
-                    let s = p.source.translate(&self.options, &Variant { missing_inputs: missing, flip_targets: flip, images });
+                    let s = p.source.translate(&self.options, &Variant { missing_inputs: missing, flip_targets: flip, images, ..Default::default() });
                     Box::leak(Box::new(s.and_then(|s| self.g.module(&s.spirv)).map_err(|e| gpu::say(2, &format!("{}: {e}", p.name))).ok()))
                 });
                 m.as_ref()
