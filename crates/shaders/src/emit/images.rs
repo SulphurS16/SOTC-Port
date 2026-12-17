@@ -5,7 +5,7 @@
 use super::shapes::{Class, Shape};
 use super::{HashMap, R, T, e, ok};
 use crate::program::Stage;
-use crate::{IMAGES_BINDING, ROW_IMAGES, SAMPLERS_BINDING, SAMPLER_MASK, SAMPLER_SHIFT, STORAGE_BINDING, TEXTURE_WORD};
+use crate::{IMAGES_ARRAYS_BINDING, IMAGES_BINDING, ROW_IMAGES, SAMPLERS_BINDING, SAMPLER_MASK, SAMPLER_SHIFT, STORAGE_ARRAYS_BINDING, STORAGE_BINDING, TEXTURE_WORD};
 use gcn::Inst;
 use rspirv::dr::Operand;
 use rspirv::spirv::{self, Capability, Decoration, GlslStd450Op as GLOp, ImageOperands, StorageClass, Word};
@@ -49,7 +49,12 @@ fn table(tr: &mut T, shape: Shape, class: Class, storage: bool) -> (Word, Word) 
         tr.b.capability(if storage { Capability::ImageCubeArray } else { Capability::SampledCubeArray });
     }
     let ty = tr.b.type_image(sampled, dim, 0, arrayed, 0, if storage { 2 } else { 1 }, spirv::ImageFormat::Unknown, None);
-    let v = array_of(tr, ty, if storage { STORAGE_BINDING } else { IMAGES_BINDING });
+    let v = array_of(tr, ty, match (storage, arrayed == 1) {
+        (false, false) => IMAGES_BINDING,
+        (false, true) => IMAGES_ARRAYS_BINDING,
+        (true, false) => STORAGE_BINDING,
+        (true, true) => STORAGE_ARRAYS_BINDING,
+    });
     tr.img.tables.insert((shape, class, storage), (v, ty));
     (v, ty)
 }

@@ -121,11 +121,13 @@ impl Buffer {
 }
 
 /// The table's bindings (what `shaders` expects): images that are read, images that are written (the same numbers), samplers,
-/// one uniform buffer.
+/// one uniform buffer, then the images of both kinds seen as arrays.
 const IMAGES: u32 = 0;
 const STORAGE: u32 = 1;
 const SAMPLERS: u32 = 2;
 const GLOBALS: u32 = 3;
+const IMAGES_ARRAYS: u32 = 4;
+const STORAGE_ARRAYS: u32 = 5;
 /// Bytes of the uniform buffer every program sees.
 pub const GLOBALS_BYTES: u64 = 4096;
 const MAX_SAMPLERS: u32 = 2048;
@@ -149,11 +151,11 @@ pub(crate) struct Table {
 impl Table {
     /// `most`: how many images the device takes in one table.
     pub fn new(dev: &ash::Device, most: u32) -> Result<Table, String> {
-        let n = most.min(1 << 18);
-        let kinds = [(vk::DescriptorType::SAMPLED_IMAGE, n), (vk::DescriptorType::STORAGE_IMAGE, n), (vk::DescriptorType::SAMPLER, MAX_SAMPLERS), (vk::DescriptorType::UNIFORM_BUFFER, 1)];
+        let n = (most / 2).min(1 << 17);
+        let kinds = [(vk::DescriptorType::SAMPLED_IMAGE, n), (vk::DescriptorType::STORAGE_IMAGE, n), (vk::DescriptorType::SAMPLER, MAX_SAMPLERS), (vk::DescriptorType::UNIFORM_BUFFER, 1), (vk::DescriptorType::SAMPLED_IMAGE, n), (vk::DescriptorType::STORAGE_IMAGE, n)];
         let binds: Vec<_> = kinds.iter().enumerate().map(|(i, k)| vk::DescriptorSetLayoutBinding::default().binding(i as u32).descriptor_type(k.0).descriptor_count(k.1).stage_flags(vk::ShaderStageFlags::ALL)).collect();
         let f = vk::DescriptorBindingFlags::PARTIALLY_BOUND | vk::DescriptorBindingFlags::UPDATE_AFTER_BIND | vk::DescriptorBindingFlags::UPDATE_UNUSED_WHILE_PENDING;
-        let flags = [f, f, f, vk::DescriptorBindingFlags::empty()];
+        let flags = [f, f, f, vk::DescriptorBindingFlags::empty(), f, f];
         let mut bf = vk::DescriptorSetLayoutBindingFlagsCreateInfo::default().binding_flags(&flags);
         // SAFETY: plain object creation.
         unsafe {
@@ -324,7 +326,17 @@ impl Gpu {
             let w: Vec<_> = l
                 .iter()
                 .zip(&infos)
-                .map(|(x, i)| vk::WriteDescriptorSet::default().dst_set(self.table.set).dst_binding(if x.2 { STORAGE } else { IMAGES }).dst_array_element(x.0).descriptor_type(if x.2 { vk::DescriptorType::STORAGE_IMAGE } else { vk::DescriptorType::SAMPLED_IMAGE }).image_info(i))
+                .map(|(x, i)| {
+                    let array = matches!(x.1.desc.kind, ViewKind::D2Array | ViewKind::CubeArray);
+                    let binding = match (x.2, array) {
+                        (false, false) => IMAGES,
+                        (false, true) => IMAGES_ARRAYS,
+                        (true, false) => STORAGE,
+                        (true, true) => STORAGE_ARRAYS,
+                    };
+                    (x, i, binding)
+                })
+                .map(|(x, i, binding)| vk::WriteDescriptorSet::default().dst_set(self.table.set).dst_binding(binding).dst_array_element(x.0).descriptor_type(if x.2 { vk::DescriptorType::STORAGE_IMAGE } else { vk::DescriptorType::SAMPLED_IMAGE }).image_info(i))
                 .collect();
             // SAFETY: the entries are the caller's; the table takes changes to entries not in use at any time.
             unsafe { self.dev.update_descriptor_sets(&w, &[]) };

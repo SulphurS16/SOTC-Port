@@ -8,6 +8,8 @@
 //! - binding 2 `SAMPLERS`: the number stands in bits 12 to 29 of the S#'s last word, unused on the console;
 //! - binding 3 `GLOBALS`: rows of four words: `WINDOWS` rows that turn addresses of the game into the card's, then
 //!   `ROW_ZEROS` and `ROW_IMAGES`;
+//! - bindings 4 `IMAGES_ARRAYS` and 5 `STORAGE_ARRAYS`: the same numbers once more, seen as arrays (of flat images or cubes):
+//!   the console's programs read one layer of an array without saying that it is one, here the two are different things;
 //! - push constants: the 16 user registers of the vertex or compute program, then the pixel program's 16.
 
 mod emit;
@@ -19,6 +21,8 @@ pub const IMAGES_BINDING: u32 = 0;
 pub const STORAGE_BINDING: u32 = 1;
 pub const SAMPLERS_BINDING: u32 = 2;
 pub const GLOBALS_BINDING: u32 = 3;
+pub const IMAGES_ARRAYS_BINDING: u32 = 4;
+pub const STORAGE_ARRAYS_BINDING: u32 = 5;
 /// The T#'s word that holds the texture's number.
 pub const TEXTURE_WORD: u32 = 7;
 /// Where the sampler's number stands in the S#'s last word.
