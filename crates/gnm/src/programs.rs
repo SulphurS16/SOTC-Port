@@ -5,7 +5,7 @@
 use gpu::{Blend, Format, Gpu, Module, Part, Pipeline, PipelineDesc, Topology};
 use parking_lot::{Condvar, Mutex, RwLock};
 use shaders::{Class, Options, Shader, Shape, Stage, Variant};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, OnceLock};
 use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering::*};
 
@@ -68,6 +68,33 @@ pub struct Key {
 }
 pub const NO_RECORD: u8 = 0xFF;
 
+/// A pipeline an earlier run made, by its programs' hashes: the store from which the next runs make them before any draw needs
+/// them (`Programs::keep_pipelines`).
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct Kept {
+    vertex: u64,
+    pixel: u64,
+    blend: [u32; 8],
+    mask: u32,
+    colors: [u8; 8],
+    depth: u8,
+    topology: u8,
+    lines: bool,
+    record: [u8; 2],
+}
+
+#[derive(Default)]
+struct Store {
+    /// By the hash of each of their programs.
+    by_program: HashMap<u64, Vec<Kept>>,
+    known: HashSet<Kept>,
+    file: Option<std::fs::File>,
+}
+
+fn topology(n: u8) -> Topology {
+    [Topology::Points, Topology::Lines, Topology::LineStrip, Topology::Triangles, Topology::TriangleStrip, Topology::TriangleFan][(n as usize).min(5)]
+}
+
 /// A draw's pipeline, made by a helper thread or by whoever needs it first (`Planned::get`). What the game's threads record names
 /// the slot; only the frame builder needs the pipeline itself.
 pub struct Planned {
@@ -95,6 +122,7 @@ pub struct Programs {
     pipelines: RwLock<HashMap<Key, &'static Planned>>,
     /// Pipelines planned for the helpers to make, before any program.
     slots: Mutex<VecDeque<&'static Planned>>,
+    store: Mutex<Store>,
     /// Programs for a special use: pixel programs joined with a vertex program that lacks some of their inputs, or with targets
     /// of another kind, and those for draws of the card's own making (program, inputs, targets, images, register).
     variants: Mutex<HashMap<(usize, u32, u8, bool, u8), &'static Option<Module>>>,
@@ -144,6 +172,7 @@ impl Programs {
             by_hash: Mutex::default(),
             pipelines: RwLock::default(),
             slots: Mutex::default(),
+            store: Mutex::default(),
             variants: Mutex::default(),
             queue: Mutex::default(),
             more: Condvar::new(),
@@ -216,8 +245,13 @@ impl Programs {
                     p.looks.store(0, Relaxed);
                 }
                 l.insert(h, p);
+                let kept = self.kept_with(h, &l);
+                drop(l);
                 self.queue.lock().push_back(p);
                 self.more.notify_one();
+                for k in kept {
+                    self.graphics(&k);
+                }
                 Some(p)
             })
             .collect()
@@ -284,6 +318,96 @@ impl Programs {
             k.0.insert(hash, rest.iter().filter_map(|x| one(x)).collect());
         }
         k.1 = Some(file);
+    }
+
+    /// Reads the pipelines earlier runs made from a file, to make each again as soon as its programs are there; new ones go there.
+    pub fn keep_pipelines(&self, file: std::path::PathBuf) {
+        let mut s = self.store.lock();
+        for l in std::fs::read_to_string(&file).unwrap_or_default().lines() {
+            let n: Vec<u64> = l.split_whitespace().filter_map(|x| u64::from_str_radix(x, 16).ok()).collect();
+            let [vertex, pixel, rest @ ..] = &n[..] else { continue };
+            let [b0, b1, b2, b3, b4, b5, b6, b7, mask, c0, c1, c2, c3, c4, c5, c6, c7, depth, topology, lines, r0, r1] = rest[..] else { continue };
+            let k = Kept {
+                vertex: *vertex,
+                pixel: *pixel,
+                blend: [b0, b1, b2, b3, b4, b5, b6, b7].map(|b| b as u32),
+                mask: mask as u32,
+                colors: [c0, c1, c2, c3, c4, c5, c6, c7].map(|c| c as u8),
+                depth: depth as u8,
+                topology: topology as u8,
+                lines: lines != 0,
+                record: [r0 as u8, r1 as u8],
+            };
+            if s.known.insert(k) {
+                s.by_program.entry(k.vertex).or_default().push(k);
+                if k.pixel != 0 {
+                    s.by_program.entry(k.pixel).or_default().push(k);
+                }
+            }
+        }
+        s.file = std::fs::OpenOptions::new().append(true).create(true).open(&file).map_err(|e| gpu::say(1, &format!("pipelines made can't be kept: {e}"))).ok();
+    }
+
+    /// The pipelines kept from earlier runs that a program just there completes.
+    fn kept_with(&self, h: u64, programs: &HashMap<u64, &'static Program>) -> Vec<Key> {
+        let s = self.store.lock();
+        let Some(list) = s.by_program.get(&h) else { return Vec::new() };
+        list.iter()
+            .filter_map(|k| {
+                let v = *programs.get(&k.vertex)?;
+                let p = if k.pixel == 0 { None } else { Some(*programs.get(&k.pixel)?) };
+                Some(Key {
+                    vertex: v as *const Program as usize,
+                    pixel: p.map_or(0, |p| p as *const Program as usize),
+                    blend: k.blend,
+                    mask: k.mask,
+                    colors: k.colors.map(Format),
+                    depth: Format(k.depth),
+                    topology: topology(k.topology),
+                    lines: k.lines,
+                    again: v.again() as u8 | (p.is_some_and(|p| p.again()) as u8) << 1,
+                    record: k.record,
+                })
+            })
+            .collect()
+    }
+
+    /// A pipeline made: into the store, if it is new there.
+    fn kept(&self, k: &Key) {
+        // SAFETY: as in `make`.
+        let (v, p): (&Program, Option<&Program>) = unsafe { (&*(k.vertex as *const Program), (k.pixel as *const Program).as_ref()) };
+        let x = Kept {
+            vertex: v.hash,
+            pixel: p.map_or(0, |p| p.hash),
+            blend: k.blend,
+            mask: k.mask,
+            colors: k.colors.map(|c| c.0),
+            depth: k.depth.0,
+            topology: k.topology as u8,
+            lines: k.lines,
+            record: k.record,
+        };
+        let mut s = self.store.lock();
+        if s.file.is_none() || s.known.len() > 500_000 || !s.known.insert(x) {
+            return;
+        }
+        let hex = |n: &[u32]| n.iter().map(|b| format!("{b:x}")).collect::<Vec<_>>().join(" ");
+        let line = format!(
+            "{:016x} {:016x} {} {:x} {} {:x} {:x} {:x} {:x} {:x}\n",
+            x.vertex,
+            x.pixel,
+            hex(&x.blend),
+            x.mask,
+            hex(&x.colors.map(|c| c as u32)),
+            x.depth,
+            x.topology,
+            x.lines as u8,
+            x.record[0],
+            x.record[1]
+        );
+        if let Some(f) = s.file.as_mut() {
+            let _ = std::io::Write::write_all(f, line.as_bytes());
+        }
     }
 
     /// Looks whether a program's images are what it takes them for, with the registers of a draw; if not, the program is made
@@ -516,6 +640,9 @@ impl Programs {
         }
         self.made.fetch_add(1, Relaxed);
         let r = if self.g.caps.parts { self.join(&d) } else { self.g.graphics(&d) };
+        if r.is_ok() {
+            self.kept(k);
+        }
         r.map_err(|e| format!("{} with {}: {e}", v.name, p.map_or("no pixel program", |p| &p.name)))
     }
 }

@@ -65,6 +65,8 @@ pub fn start(title: Option<&str>) -> Result<(), String> {
     let core = gnm::Core::new(g, window(memory::START)..=window(memory::CARD_END))?;
     CORE.set(core).map_err(|_| "started twice")?;
     core.programs.remember(cache.with_file_name("native-images.txt"));
+    // (Made again at the start, before draws need them: places seen before don't wait for pipelines.)
+    core.programs.keep_pipelines(cache.with_file_name("native-pipelines.txt"));
     memory::hold(core)?;
     own::ready();
     // (The engine's program for "update a buffer": into the view's constants above all, where programs find their targets.)
