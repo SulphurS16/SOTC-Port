@@ -1,11 +1,12 @@
-//! Programs and pipelines: each program translated once, as soon as the game loads it; compute pipelines made then too, those
-//! of draws when a pair of programs is first drawn with a state (later from what the files say).
+//! Programs and pipelines: each program translated once, as soon as the game loads it; compute pipelines made then too. A draw's
+//! pipeline is joined from parts where the card can (`Caps::parts`): each vertex and pixel program's part is made with it, ahead,
+//! and joining them at the first draw takes a fraction of a millisecond. Elsewhere the whole pipeline is made then.
 
-use gpu::{Blend, Format, Gpu, Module, Pipeline, PipelineDesc, Topology};
+use gpu::{Blend, Format, Gpu, Module, Part, Pipeline, PipelineDesc, Topology};
 use parking_lot::{Condvar, Mutex, RwLock};
 use shaders::{Class, Options, Shader, Shape, Stage, Variant};
 use std::collections::{HashMap, VecDeque};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering::*};
 
 const SHAPES: [Shape; 7] = [Shape::D1, Shape::D2, Shape::D3, Shape::Cube, Shape::D1Array, Shape::D2Array, Shape::CubeArray];
@@ -82,7 +83,20 @@ pub struct Programs {
     /// Pipelines made while something waited for them, and the time that took (us).
     pub waited: (AtomicUsize, AtomicU64),
     pub made: AtomicUsize,
+    /// Parts of pipelines by module and kind (`PIXEL_PART`, `FRONT_PART`, `LINES_PART`), by topology, by targets and blending.
+    parts: RwLock<HashMap<(usize, u8), Arc<Part>>>,
+    inputs: Mutex<HashMap<Topology, Arc<Part>>>,
+    outputs: Mutex<HashMap<([Format; 9], [Blend; 8]), Arc<Part>>>,
+    /// The part for draws without a pixel program.
+    no_pixel: OnceLock<Option<Arc<Part>>>,
+    /// Pipelines joined from parts, and the microseconds that took; parts made while a draw waited.
+    pub joined: (AtomicUsize, AtomicU64),
+    pub parts_waited: AtomicUsize,
 }
+
+const PIXEL_PART: u8 = 0;
+const FRONT_PART: u8 = 1;
+const LINES_PART: u8 = 2;
 
 fn fnv(h: u64, w: &[u32]) -> u64 {
     w.iter().fold(h, |h, w| (h ^ *w as u64).wrapping_mul(0x100_0000_01b3).rotate_left(23))
@@ -110,6 +124,12 @@ impl Programs {
             known: RwLock::default(),
             waited: Default::default(),
             made: AtomicUsize::new(0),
+            parts: RwLock::default(),
+            inputs: Mutex::default(),
+            outputs: Mutex::default(),
+            no_pixel: OnceLock::new(),
+            joined: Default::default(),
+            parts_waited: AtomicUsize::new(0),
         }));
         let n = std::thread::available_parallelism().map_or(4, |n| n.get());
         for i in 0..(n * 3 / 4).clamp(1, 16) {
@@ -178,7 +198,11 @@ impl Programs {
                     }
                 }
             };
-            let _ = if p.source.stage == Stage::Compute { self.compute(p).is_some() } else { self.module(p).is_some() };
+            let _ = match p.source.stage {
+                Stage::Compute => self.compute(p).is_some(),
+                // (The part of its kind made ahead, where pipelines are joined from parts.)
+                s => self.module(p).is_some_and(|m| !self.g.caps.parts || self.part(m, if s == Stage::Pixel { PIXEL_PART } else { FRONT_PART }).is_some()),
+            };
         }
     }
 
@@ -323,6 +347,69 @@ impl Programs {
         *self.pipelines.write().entry(*k).or_insert(p)
     }
 
+    /// A module's part of pipelines, made now if it isn't yet.
+    fn part(&self, m: &Module, kind: u8) -> Option<Arc<Part>> {
+        let key = (m as *const Module as usize, kind);
+        if let Some(p) = self.parts.read().get(&key) {
+            return Some(p.clone());
+        }
+        let mut d = PipelineDesc { samples: 1, clamp_depth: true, wireframe: kind == LINES_PART, ..Default::default() };
+        let p = if kind == PIXEL_PART {
+            d.pixel = Some(m);
+            self.g.part_pixel(&d)
+        } else {
+            d.vertex = Some(m);
+            self.g.part_front(&d)
+        };
+        let p = Arc::new(p.map_err(|e| gpu::say(2, &e)).ok()?);
+        Some(self.parts.write().entry(key).or_insert(p).clone())
+    }
+
+    /// A draw's pipeline joined from parts; None: one of them can't be had.
+    fn join(&self, d: &PipelineDesc) -> Result<Pipeline, String> {
+        let input = {
+            let mut l = self.inputs.lock();
+            match l.get(&d.topology) {
+                Some(p) => p.clone(),
+                None => {
+                    let p = Arc::new(self.g.part_input(&PipelineDesc { topology: d.topology, ..Default::default() })?);
+                    l.insert(d.topology, p.clone());
+                    p
+                }
+            }
+        };
+        let ready = |m: &Module, k| self.parts.read().contains_key(&(m as *const Module as usize, k));
+        if !d.vertex.is_some_and(|m| ready(m, FRONT_PART)) || !d.pixel.is_none_or(|m| ready(m, PIXEL_PART)) {
+            self.parts_waited.fetch_add(1, Relaxed);
+        }
+        let front = self.part(d.vertex.ok_or("no vertex program")?, if d.wireframe { LINES_PART } else { FRONT_PART }).ok_or("no part of the vertex program")?;
+        let pixel = match d.pixel {
+            Some(m) => self.part(m, PIXEL_PART),
+            None => self.no_pixel.get_or_init(|| self.g.part_pixel(&PipelineDesc { samples: 1, ..Default::default() }).map(Arc::new).map_err(|e| gpu::say(2, &e)).ok()).clone(),
+        }
+        .ok_or("no part of the pixel program")?;
+        let output = {
+            let mut formats = [Format::NONE; 9];
+            formats[..8].copy_from_slice(&d.colors);
+            formats[8] = d.depth;
+            let key = (formats, d.blend);
+            let mut l = self.outputs.lock();
+            match l.get(&key) {
+                Some(p) => p.clone(),
+                None => {
+                    let p = Arc::new(self.g.part_output(&PipelineDesc { colors: d.colors, depth: d.depth, blend: d.blend, samples: 1, ..Default::default() })?);
+                    l.insert(key, p.clone());
+                    p
+                }
+            }
+        };
+        let t = std::time::Instant::now();
+        let r = self.g.join([input, front, pixel, output], false);
+        self.joined.0.fetch_add(1, Relaxed);
+        self.joined.1.fetch_add(t.elapsed().as_micros() as u64, Relaxed);
+        r
+    }
+
     fn make(&self, k: &Key) -> Result<Pipeline, String> {
         // SAFETY: programs are never freed; the key was made from references to them.
         let (v, p): (&'static Program, Option<&'static Program>) = unsafe { (&*(k.vertex as *const Program), (k.pixel as *const Program).as_ref()) };
@@ -355,7 +442,8 @@ impl Programs {
             }
         }
         self.made.fetch_add(1, Relaxed);
-        self.g.graphics(&d).map_err(|e| format!("{} with {}: {e}", v.name, p.map_or("no pixel program", |p| &p.name)))
+        let r = if self.g.caps.parts { self.join(&d) } else { self.g.graphics(&d) };
+        r.map_err(|e| format!("{} with {}: {e}", v.name, p.map_or("no pixel program", |p| &p.name)))
     }
 }
 

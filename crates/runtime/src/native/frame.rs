@@ -274,7 +274,7 @@ fn count(shown: Duration) {
     let built = gnm::tape::BUILT.each_ref().map(|c| c.swap(0, Relaxed));
     let per = |us: u32| us as f32 / 1000.0 / f.len().max(1) as f32;
     crate::info!(
-        "native: {} frames in {:.1} s, ms median {:.2}, 95 % {:.2}, worst {:.2}; building {:.2} (order {:.2}: copies {:.2}, looks {:.2}, levels {:.2}), commands {:.2}; presenting {:.2}; last frame {} draws, {} dispatches, {} passes, {} waits (now {} levels of {} steps, {} of which may touch more than is known), {} lost; pipelines {} made ({} waited for, {} ms), {} to translate; {} textures, {} of {} MiB of the card's, {} of {} in the game's buffers; told {} + {} KiB a frame at most ({} KiB over), {} KiB copied; the game holds {:?} MiB; decals recorded of all {:?}",
+        "native: {} frames in {:.1} s, ms median {:.2}, 95 % {:.2}, worst {:.2}; building {:.2} (order {:.2}: copies {:.2}, looks {:.2}, levels {:.2}), commands {:.2}; presenting {:.2}; last frame {} draws, {} dispatches, {} passes, {} waits (now {} levels of {} steps, {} of which may touch more than is known), {} lost; pipelines {} made ({} waited for, {} ms; {} joined, {} us each, {} without their parts ready), {} to translate; {} textures, {} of {} MiB of the card's, {} of {} in the game's buffers; told {} + {} KiB a frame at most ({} KiB over), {} KiB copied; the game holds {:?} MiB; decals recorded of all {:?}",
         f.len(),
         (now - s.began).as_secs_f32(),
         at(0.5),
@@ -298,6 +298,9 @@ fn count(shown: Duration) {
         p.made.load(Relaxed),
         waited.0 - s.waited.0,
         (waited.1 - s.waited.1) / 1000,
+        p.joined.0.load(Relaxed),
+        p.joined.1.load(Relaxed) / p.joined.0.load(Relaxed).max(1) as u64,
+        p.parts_waited.load(Relaxed),
         p.waiting(),
         core().textures.len(),
         used >> 20,
