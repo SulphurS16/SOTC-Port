@@ -74,7 +74,8 @@ pub fn control(line: &str) {
         // What each part of a frame takes the card, over a few frames, into times.txt.
         Some("times") => TIMES.store(1, Relaxed),
         // What every thread does over a few frames, into timeline.txt.
-        Some("timeline") => super::timeline::take(w.next().and_then(|v| v.parse().ok()).unwrap_or(80)),
+        Some("timeline") => super::timeline::take(w.next().and_then(|v| v.parse().ok()).unwrap_or(80), false),
+        Some("jobs") => super::timeline::take(w.next().and_then(|v| v.parse().ok()).unwrap_or(80), true),
         // What the static world is made of.
         Some("statics") => super::statics::survey(),
         // Who makes the buffers that stay in the processor's memory.

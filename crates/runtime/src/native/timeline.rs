@@ -1,19 +1,61 @@
 //! What every thread of the game does, moment by moment, over a few frames: `native timeline [ms]` writes timeline.txt into the
 //! run's folder, `tools/run/timeline.py` reads it. The threads are stopped for an instant each, round after round; marks from
-//! the renderer (hand-overs, the card done with them) come between.
+//! the renderer (hand-overs, the card done with them) come between. `native jobs [ms]` stops nobody and only writes down when
+//! each job of the engine began, waited and ended (jobs.txt, `tools/run/jobs.py`).
 
+use super::patch::{own, rd};
 use parking_lot::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering::*};
 use std::time::{Duration, Instant};
 
 static ON: AtomicBool = AtomicBool::new(false);
-static MARKS: Mutex<Vec<(Instant, &'static str, u64)>> = Mutex::new(Vec::new());
+static MARKS: Mutex<Vec<(Instant, &'static str, u64, u32)>> = Mutex::new(Vec::new());
+
+own! {
+    job(also): 0x39800, fn(u64, u64), job;
+    suspend(also): 0x37500, fn(u64, u64, u64, u32), suspend;
+}
+/// A worker runs a job (or goes on with one that waited).
+extern "sysv64" fn job(scheduler: u64, job: u64) {
+    if ON.load(Relaxed) {
+        // SAFETY: the engine's job: a method or a function, by what its own code looks at.
+        let f = unsafe {
+            let m: u64 = rd(job + 0x10);
+            let base = super::patch::base();
+            if rd::<u64>(job + 0x118) != 0 {
+                0
+            } else if m != 0 || rd::<u64>(job + 8) != 0 {
+                m - base
+            } else if rd::<u64>(job + 0x30) == base + 0xd1b00 {
+                // (Wraps a function: the render jobs and others.)
+                rd::<u64>(rd::<u64>(job + 0x28) + rd::<u64>(job + 0x38) + 0x18) - base
+            } else {
+                rd::<u64>(job + 0x30) - base
+            }
+        };
+        mark("job", f);
+    }
+    if let Some(f) = own::job() {
+        f(scheduler, job);
+    }
+    mark("end", 0);
+}
+/// A job waits for a counter; it may go on in another thread.
+extern "sysv64" fn suspend(scheduler: u64, counter: u64, value: u64, how: u32) {
+    mark("wait", counter);
+    if let Some(f) = own::suspend() {
+        f(scheduler, counter, value, how);
+    }
+    mark("goes on", counter);
+}
 
 /// Notes that something happened, where a timeline is being taken.
 #[inline]
 pub fn mark(what: &'static str, value: u64) {
     if ON.load(Relaxed) {
-        MARKS.lock().push((Instant::now(), what, value));
+        // SAFETY: plain query.
+        let thread = unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() };
+        MARKS.lock().push((Instant::now(), what, value, thread));
     }
 }
 
@@ -45,12 +87,27 @@ fn watch_card() {
     }
 }
 
-pub fn take(ms: u64) {
+pub fn take(ms: u64, jobs: bool) {
     if ON.swap(true, Relaxed) {
         return;
     }
     std::thread::Builder::new().name("timeline card".into()).spawn(watch_card).ok();
-    std::thread::Builder::new().name("timeline".into()).spawn(move || sample(ms)).ok();
+    std::thread::Builder::new().name("timeline".into()).spawn(move || if jobs { write_jobs(ms) } else { sample(ms) }).ok();
+}
+
+fn write_jobs(ms: u64) {
+    let start = Instant::now();
+    std::thread::sleep(Duration::from_millis(ms));
+    ON.store(false, Relaxed);
+    let mut s: String = crate::thread::guest_threads().iter().map(|t| format!("T {} {}\n", t.1, t.0)).collect();
+    for (at, what, v, thread) in std::mem::take(&mut *MARKS.lock()) {
+        use std::fmt::Write;
+        writeln!(s, "{} {thread} {v:x} {what}", at.saturating_duration_since(start).as_nanos() / 100).ok();
+    }
+    if let Some(d) = crate::run_dir() {
+        std::fs::write(d.join("jobs.txt"), s).ok();
+        crate::info!("native: jobs.txt is written");
+    }
 }
 
 fn sample(ms: u64) {
@@ -122,7 +179,7 @@ fn sample(ms: u64) {
     for (k, t) in threads.iter().enumerate() {
         writeln!(s, "T {k} {}", t.0).ok();
     }
-    for (at, what, v) in std::mem::take(&mut *MARKS.lock()) {
+    for (at, what, v, _) in std::mem::take(&mut *MARKS.lock()) {
         writeln!(s, "M {} {what} {v}", at.saturating_duration_since(start).as_micros()).ok();
     }
     for x in &out {

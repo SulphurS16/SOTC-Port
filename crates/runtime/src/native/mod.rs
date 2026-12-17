@@ -82,7 +82,7 @@ pub fn start(title: Option<&str>) -> Result<(), String> {
 
 /// Puts our functions in place of the game's, as its code is loaded.
 pub fn install(p: &mut crate::patch::Patcher) {
-    let l = [calls::table(), textures::table(), waits::table(), memory::table(), buffers::table(), frame::table(), statics::table(), decals::table()];
+    let l = [calls::table(), textures::table(), waits::table(), memory::table(), buffers::table(), frame::table(), statics::table(), decals::table(), timeline::table()];
     let done: usize = l.iter().map(|t| patch::install(p, t)).sum();
     // What the engine takes memory of the card's kind for although the card, with textures and programs of its own, never looks
     // at it, comes from its other heap: pixels, program code, the backend's lists for a way of culling that stays off.
@@ -139,9 +139,19 @@ pub fn stop() {
 /// The processor's waits for the card (docs/native/WAITS.md, part 2).
 mod waits {
     use super::frame;
-    use super::patch::{own, rd};
+    use super::patch::{own, rd, wr};
     own! {
         frame_over(also): 0x90ea0, fn(u64, u64), frame_over;
+        particle_size: 0x1038b0, fn(u64, u64, u8), particle_size;
+    }
+    /// Whether the translucent particles are drawn at half size. The console decides by how long the card took for those of the
+    /// frame before, and waits for that; here they are drawn at full size unless the settings say half.
+    extern "sysv64" fn particle_size(_particles: u64, params: u64, whole: u8) {
+        // SAFETY: the engine's job parameters and its settings (the choice: 0 whole, 1 half, 2 by time).
+        unsafe {
+            let half = whole == 0 && rd::<u32>(rd::<u64>(params + 0x48) + 0x84) == 1;
+            wr(params + 0xfc, rd::<u8>(params + 0xfc) & 0xfd | (half as u8) << 1);
+        }
     }
     /// The end of a frame: the game's own code spins until the card has done the frame before; by then it has.
     extern "sysv64" fn frame_over(backend: u64, p: u64) {
