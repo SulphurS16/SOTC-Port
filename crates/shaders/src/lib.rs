@@ -24,7 +24,9 @@ pub const GLOBALS_BINDING: u32 = 3;
 pub const IMAGES_ARRAYS_BINDING: u32 = 4;
 pub const STORAGE_ARRAYS_BINDING: u32 = 5;
 /// Where a draw's own pointer goes from the vertex to the pixel program (`Variant::record`); no program of the game uses it.
-pub const RECORD_LOCATION: u32 = 31;
+// (The game's programs hand on parameters 0 to 6 and 15 to 21, `examples/semantics.rs`; 31 would go beyond the 128 components
+// that cards guarantee for a vertex program's outputs, counted with its position.)
+pub const RECORD_LOCATION: u32 = 22;
 /// The T#'s word that holds the texture's number.
 pub const TEXTURE_WORD: u32 = 7;
 /// Where the sampler's number stands in the S#'s last word.
