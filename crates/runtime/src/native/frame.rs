@@ -26,8 +26,9 @@ pub fn show_in(surface: Surface, size: (u32, u32), sync: Present) -> Result<(), 
 
 /// What the lists of the frame under way did.
 static COUNTS: Mutex<gnm::Counts> = Mutex::new(gnm::Counts { draws: 0, dispatches: 0, passes: 0, barriers: 0, pipelines: 0, lost: 0 });
-/// The last submission of each of the latest frames, by the frame's number, and who waits for one.
-static DONE: Mutex<[(u64, u64); 8]> = Mutex::new([(0, 0); 8]);
+/// Frames the game has ended, frames handed to the card, the submissions of the latest of those; and who waits for one.
+static ENDED: AtomicU64 = AtomicU64::new(0);
+static DONE: Mutex<(u64, [u64; 8])> = Mutex::new((0, [0; 8]));
 static MORE: Condvar = Condvar::new();
 
 fn whole(ctx: u64) -> Option<Tape> {
@@ -82,6 +83,7 @@ pub fn flip(ctx: u64, buffer: i32, arg: i64) {
             .ok();
         to
     });
+    ENDED.fetch_add(1, Relaxed);
     if to.send(w).is_err() {
         crate::error!("native: nobody builds the frames any more");
     }
@@ -110,7 +112,9 @@ fn show(w: Whole) {
     mark("handed over", n);
     {
         let mut d = DONE.lock();
-        d[(arg as usize) & 7] = (arg as u64, n);
+        d.0 += 1;
+        let k = d.0 as usize & 7;
+        d.1[k] = n;
         MORE.notify_all();
     }
     if let (Some(b), Some(i)) = (taken, &picture) {
@@ -119,6 +123,8 @@ fn show(w: Whole) {
     super::look::save(looks, n);
     super::look::trace(n);
     super::look::times(n);
+    super::look::whole(n);
+    super::look::order();
     super::buffers::check(frame);
     core().frame();
     crate::gpu::FRAMES.store(frame, Relaxed);
@@ -180,24 +186,31 @@ fn present(w: &mut Window, picture: &Arc<Image>, mut l: Vec<Submission>) -> u64 
     n
 }
 
-/// Waits, sleeping, until the card has finished the frame that writes `want` into `label` (the game's own wait spins).
+/// Waits, sleeping, until the card has finished the frame before the one just ended (the game's own wait spins): what that one
+/// was told lies where the next one is told its things. The game would look for `want` in `label`; its first frame writes what
+/// stands there from the start.
 pub fn wait_frame(label: u64, want: u64) {
-    let until = Instant::now() + Duration::from_secs(2);
-    // SAFETY: the game's label, as its own code reads it.
-    while unsafe { std::ptr::read_volatile(label as *const u64) } != want && Instant::now() < until {
+    let frame = ENDED.load(Relaxed).saturating_sub(1);
+    if frame > 0 {
         let n = {
             let mut d = DONE.lock();
-            match d[(want as usize) & 7] {
-                (f, n) if f == want => n,
-                _ => {
-                    MORE.wait_for(&mut d, Duration::from_millis(5));
-                    continue;
+            while d.0 < frame {
+                if MORE.wait_for(&mut d, Duration::from_secs(5)).timed_out() {
+                    crate::warn!("native: waiting for frame {frame} to be handed to the card");
                 }
             }
+            d.1[frame as usize & 7]
         };
-        if n == 0 || !core().g.wait(n) {
-            std::thread::sleep(Duration::from_millis(1));
+        while n != 0 && !core().g.wait(n) {
+            if core().g.finished() == u64::MAX {
+                break; // (The card is lost; nothing comes any more.)
+            }
         }
+    }
+    // SAFETY: the game's label, as its own code reads it.
+    let until = Instant::now() + Duration::from_secs(2);
+    while unsafe { std::ptr::read_volatile(label as *const u64) } != want && Instant::now() < until {
+        std::thread::sleep(Duration::from_micros(200));
     }
 }
 
@@ -254,9 +267,10 @@ fn count(shown: Duration) {
     let at = |q: f32| f[((f.len() - 1) as f32 * q) as usize];
     let k = s.counts;
     let (used, held) = core().g.memory_used();
-    let told = core().frames().map_or((0, 0), |f| f.used());
+    let told = core().frames().map_or(([0; 2], 0), |f| f.used());
+    let steps = gnm::order::COUNTS.each_ref().map(|c| c.load(Relaxed));
     crate::info!(
-        "native: {} frames in {:.1} s, ms median {:.2}, 95 % {:.2}, worst {:.2}; presenting {:.2}; last frame {} draws, {} dispatches, {} passes, {} waits, {} lost; pipelines {} made ({} waited for, {} ms), {} to translate; {} textures, {} of {} MiB of the card's, {} of {} in the game's buffers; told {} KiB a frame at most ({} KiB over), {} KiB copied; the game holds {:?} MiB; decals recorded of all {:?}",
+        "native: {} frames in {:.1} s, ms median {:.2}, 95 % {:.2}, worst {:.2}; presenting {:.2}; last frame {} draws, {} dispatches, {} passes, {} waits (now {} levels of {} steps, {} of which may touch more than is known), {} lost; pipelines {} made ({} waited for, {} ms), {} to translate; {} textures, {} of {} MiB of the card's, {} of {} in the game's buffers; told {} + {} KiB a frame at most ({} KiB over), {} KiB copied; the game holds {:?} MiB; decals recorded of all {:?}",
         f.len(),
         (now - s.began).as_secs_f32(),
         at(0.5),
@@ -267,6 +281,9 @@ fn count(shown: Duration) {
         k.dispatches,
         k.passes,
         k.barriers,
+        steps[1],
+        steps[0],
+        steps[2],
         k.lost,
         p.made.load(Relaxed),
         waited.0 - s.waited.0,
@@ -277,7 +294,8 @@ fn count(shown: Duration) {
         held >> 20,
         core().arena.used().0 >> 20,
         core().arena.used().1 >> 20,
-        told.0 >> 10,
+        told.0[0] >> 10,
+        told.0[1] >> 10,
         told.1 >> 10,
         super::memory::copied() >> 10,
         super::memory::held(),

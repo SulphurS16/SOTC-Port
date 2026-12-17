@@ -1,0 +1,137 @@
+//! What memory and which images a program touches, worked out on the processor from a dispatch's registers: the analysis knows
+//! from which registers and through which tables each description comes. So steps can be told apart that have nothing to do with
+//! each other.
+
+use super::sources::{Read, pointer, value};
+use gcn::analysis::{Plan, Prov, Ptr, ResKind, WINDOW_BYTES, WINDOW_DWORD3};
+use gcn::{Enc, Inst};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum How {
+    Read,
+    /// Only added to: several such touches need no order among themselves.
+    Added,
+    /// Written at places nobody else writes (`slots`): neither do these.
+    Appended,
+    Written,
+}
+
+#[derive(Clone, Debug)]
+struct Memory {
+    base: [Prov; 2],
+    records: Prov,
+    /// Where the program reads at offsets that stand in its code: the first byte and the one after the last.
+    part: Option<(u32, u32)>,
+    how: How,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Reach {
+    buffers: Vec<Memory>,
+    /// The word of each image's T# that names it, and whether it is written.
+    images: Vec<(Prov, How)>,
+    /// Tables read: from where, the bytes in them.
+    tables: Vec<(Ptr, u32, u32)>,
+    /// Something is written in a way nobody can follow here.
+    unknown: bool,
+}
+
+/// A thing a dispatch touches.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Touch {
+    /// The game's addresses [from, to).
+    Memory { from: u64, to: u64, how: How },
+    /// A number in the table of images; `ANY`: it may be any.
+    Image { number: u32, how: How },
+}
+/// The number of an image that depends on the lane.
+pub const ANY: u32 = u32::MAX;
+
+/// Some memory, nobody knows which.
+const ANYWHERE: Touch = Touch::Memory { from: 0, to: u64::MAX, how: How::Read };
+
+/// The part of a table (a window of a fixed size behind a pointer) that the instructions reading it name; None: any of it.
+fn part(plan: &Plan, code: &[Inst], resource: usize) -> Option<(u32, u32)> {
+    let mut p = None::<(u32, u32)>;
+    for i in code.iter().filter(|i| plan.inst_res.get(&i.pc).is_some_and(|r| r.0 == resource)) {
+        if i.enc != Enc::Smrd || i.op > 4 {
+            return None;
+        }
+        let from = i.smrd_const_offset()?;
+        let to = from + (4 << i.op);
+        p = Some(p.map_or((from, to), |p| (p.0.min(from), p.1.max(to))));
+    }
+    p
+}
+
+/// Whether a buffer is only added to (buffer_atomic_add, buffer_atomic_sub).
+fn added(plan: &Plan, code: &[Inst], resource: usize) -> bool {
+    code.iter().filter(|i| plan.inst_res.get(&i.pc).is_some_and(|r| r.0 == resource)).all(|i| i.enc == Enc::Mubuf && matches!(i.op, 50 | 51))
+}
+
+pub(super) fn of(plan: &Plan, code: &[Inst]) -> Reach {
+    let mut r = Reach { unknown: !plan.errors.is_empty(), ..Default::default() };
+    let appended = super::slots::appended(plan, code);
+    for (i, x) in plan.resources.iter().enumerate() {
+        let how = if x.written { How::Written } else { How::Read };
+        match x.kind {
+            ResKind::Buffer if x.dwords.len() >= 3 => {
+                // (A program's own constants, read through an address made from the program counter, are no memory of anybody's.)
+                let own = |p: &Prov| matches!(p, Prov::Const(_) | Prov::PtrLo(Ptr::Abs(_), _) | Prov::PtrHi(Ptr::Abs(_), _));
+                if !own(&x.dwords[0]) || !own(&x.dwords[1]) {
+                    let table = x.dwords[2] == Prov::Const(WINDOW_BYTES) && x.dwords.get(3) == Some(&Prov::Const(WINDOW_DWORD3));
+                    let part = if table { part(plan, code, i) } else { None };
+                    let how = if x.written && added(plan, code, i) { How::Added } else if appended.contains(&i) { How::Appended } else { how };
+                    r.buffers.push(Memory { base: [x.dwords[0].clone(), x.dwords[1].clone()], records: x.dwords[2].clone(), part, how });
+                }
+            }
+            ResKind::Image if x.dwords.len() == 8 => r.images.push((x.dwords[7].clone(), how)),
+            ResKind::Sampler => {}
+            _ => r.unknown = true,
+        }
+    }
+    for l in plan.loads.iter().filter(|l| !matches!(l.ptr, Ptr::Abs(_))) {
+        let (from, to) = (l.offset, l.offset + l.dwords * 4);
+        match r.tables.iter_mut().find(|t| t.0 == l.ptr) {
+            Some(t) => (t.1, t.2) = (t.1.min(from), t.2.max(to)),
+            None => r.tables.push((l.ptr.clone(), from, to)),
+        }
+    }
+    r
+}
+
+impl Reach {
+    /// What a dispatch with these registers touches, added to `out`; `read` gives a word of the game's memory. False: it writes
+    /// something that can't be told.
+    pub fn look(&self, user: &[u32], read: Read, out: &mut Vec<Touch>) -> bool {
+        let mut all = !self.unknown;
+        for (p, from, to) in &self.tables {
+            out.push(match pointer(p, user, read) {
+                Some(a) => Touch::Memory { from: a + *from as u64, to: a + *to as u64, how: How::Read },
+                None => ANYWHERE,
+            });
+        }
+        for b in &self.buffers {
+            let w = [value(&b.base[0], user, read), value(&b.base[1], user, read), value(&b.records, user, read)];
+            let [Some(lo), Some(hi), Some(records)] = w else {
+                if b.how == How::Read { out.push(ANYWHERE) } else { all = false }
+                continue;
+            };
+            // (44 bits of address; the four above say how it is cached.)
+            let base = lo as u64 | ((hi & 0xFFF) as u64) << 32;
+            let bytes = records as u64 * (hi >> 16 & 0x3FFF).max(1) as u64;
+            if base != 0 && bytes != 0 {
+                let (from, to) = b.part.map_or((0, bytes), |p| (p.0 as u64, p.1 as u64));
+                out.push(Touch::Memory { from: base + from, to: base + to, how: b.how });
+            }
+        }
+        for (n, how) in &self.images {
+            match value(n, user, read) {
+                Some(number) => out.push(Touch::Image { number, how: *how }),
+                None if *how == How::Read => out.push(Touch::Image { number: ANY, how: How::Read }),
+                None => all = false,
+            }
+        }
+        all
+    }
+}

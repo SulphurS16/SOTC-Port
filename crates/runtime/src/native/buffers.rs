@@ -110,7 +110,8 @@ extern "sysv64" fn create(buffer: u64, kind: u32, stride: u32, count: u32, flags
         if let Some(a) = if matches!(kind, 24 | 25) { c.arena.take_indices(&c.space, bytes) } else { c.arena.take(&c.space, bytes) } {
             if data != 0 {
                 // SAFETY: the caller's data, as many bytes as it says.
-                if let Err(e) = c.arena.put(a, unsafe { std::slice::from_raw_parts(data as *const u8, bytes as usize) }) {
+                let d = unsafe { std::slice::from_raw_parts(data as *const u8, bytes as usize) };
+                if let Err(e) = if flags & (WRITTEN | ARGUMENTS) == 0 { c.arena.put_for_good(a, d) } else { c.arena.put(a, d) } {
                     crate::error!("native: a buffer of {bytes} bytes isn't filled: {e}");
                 }
             } else {

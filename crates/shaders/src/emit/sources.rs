@@ -15,9 +15,9 @@ pub(super) fn of(plan: &Plan, images: &[ImageUse]) -> Vec<Source> {
     images.iter().filter_map(|i| plan.resources.get(i.resource as usize).filter(|r| r.dwords.len() == 8).map(|r| Source { image: *i, words: [r.dwords[1].clone(), r.dwords[3].clone()] })).collect()
 }
 
-type Read<'a> = &'a dyn Fn(u64) -> Option<u32>;
+pub(super) type Read<'a> = &'a dyn Fn(u64) -> Option<u32>;
 
-fn pointer(p: &Ptr, user: &[u32], read: Read) -> Option<u64> {
+pub(super) fn pointer(p: &Ptr, user: &[u32], read: Read) -> Option<u64> {
     let two = |a: u32, b: u32| a as u64 | ((b & 0xFFFF) as u64) << 32;
     Some(match p {
         Ptr::User(i) => two(*user.get(*i as usize)?, *user.get(*i as usize + 1)?),
@@ -30,7 +30,7 @@ fn pointer(p: &Ptr, user: &[u32], read: Read) -> Option<u64> {
     })
 }
 
-fn value(p: &Prov, user: &[u32], read: Read) -> Option<u32> {
+pub(super) fn value(p: &Prov, user: &[u32], read: Read) -> Option<u32> {
     Some(match p {
         Prov::Unknown | Prov::DynLo(_) | Prov::DynHi(_) => return None,
         Prov::User(i) => *user.get(*i as usize)?,

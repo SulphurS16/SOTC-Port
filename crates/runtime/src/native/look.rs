@@ -73,6 +73,13 @@ pub fn control(line: &str) {
         Some("trace") => TRACE.store(1, Relaxed),
         // What each part of a frame takes the card, over a few frames, into times.txt.
         Some("times") => TIMES.store(1, Relaxed),
+        // What a frame takes the card as it really runs, pass by pass and level by level, for a few frames, into levels.txt.
+        Some("levels") => WHOLE.store(1, Relaxed),
+        // What the levels of one frame's compute work wait for, into order.txt.
+        Some("order") => {
+            gnm::trail::WHOLE.fetch_add(2, Relaxed);
+            ORDER.store(3, Relaxed);
+        }
         // What every thread does over a few frames, into timeline.txt.
         Some("timeline") => super::timeline::take(w.next().and_then(|v| v.parse().ok()).unwrap_or(80), false),
         Some("jobs") => super::timeline::take(w.next().and_then(|v| v.parse().ok()).unwrap_or(80), true),
@@ -108,6 +115,58 @@ pub fn times(submission: u64) {
             crate::info!("native: {} parts of a frame took the card {:.2} ms", l.len(), all * per);
             if let Some(d) = crate::run_dir() {
                 std::fs::write(d.join("times.txt"), format!("{:9.4} ms in all\n{text}", all * per)).ok();
+            }
+        }
+    }
+}
+
+/// Frames until the reasons for the order are taken.
+static ORDER: AtomicU32 = AtomicU32::new(0);
+/// At a frame's end: the reasons for the next frame's order, or those of this one written down.
+pub fn order() {
+    match ORDER.load(Relaxed) {
+        0 => {}
+        2 => {
+            *gnm::order::WHY.lock() = Some(Default::default());
+            ORDER.store(1, Relaxed);
+        }
+        1 => {
+            ORDER.store(0, Relaxed);
+            let l = gnm::order::WHY.lock().take().map(|l| l.into_inner()).unwrap_or_default();
+            if let Some(d) = crate::run_dir() {
+                std::fs::write(d.join("order.txt"), l.join("\n")).ok();
+            }
+            crate::info!("native: the order of {} runs of compute work in order.txt", l.len());
+        }
+        n => ORDER.store(n - 1, Relaxed),
+    }
+}
+
+static WHOLE: AtomicU32 = AtomicU32::new(0);
+/// At a frame's end: times of frames as they ran, begun with a whole one.
+pub fn whole(submission: u64) {
+    const N: u32 = 4;
+    match WHOLE.load(Relaxed) {
+        0 => {}
+        1 => {
+            gnm::trail::WHOLE.store(N, Relaxed);
+            WHOLE.store(2, Relaxed);
+        }
+        _ if gnm::trail::WHOLE.load(Relaxed) > 0 => {}
+        _ => {
+            WHOLE.store(0, Relaxed);
+            core().g.wait(submission);
+            let mut text = String::new();
+            for (i, f) in gnm::trail::take_whole(core().g).into_iter().enumerate() {
+                let all: f64 = f.iter().map(|x| x.0).sum();
+                crate::info!("native: the card took {:.2} ms for frame {i}, {} parts", all * 1e-6, f.len());
+                text += &format!("frame {i}: {:.3} ms\n", all * 1e-6);
+                for (t, name) in f {
+                    text += &format!("{:8.1} us  {name}\n", t * 1e-3);
+                }
+            }
+            if let Some(d) = crate::run_dir() {
+                std::fs::write(d.join("levels.txt"), text).ok();
             }
         }
     }

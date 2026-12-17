@@ -80,6 +80,58 @@ pub fn take_times(g: &Gpu) -> Vec<(f64, u32, String)> {
     l
 }
 
+/// Times of one frame as it really ran, whatever order its work was put in: entry by entry where a pass or a level ended.
+/// Frames built while this isn't zero take them, and count it down.
+pub static WHOLE: AtomicU32 = AtomicU32::new(0);
+static FRAMES: Mutex<Vec<Vec<(u32, String)>>> = Mutex::new(Vec::new());
+/// Those of one list of commands; None: not wanted now.
+#[derive(Default)]
+pub struct Times(Option<Vec<(u32, String)>>);
+pub(crate) fn times() -> Times {
+    Times((WHOLE.load(Relaxed) > 0).then(Vec::new))
+}
+impl Times {
+    #[inline]
+    pub(crate) fn note(&mut self, c: &mut Commands, what: impl FnOnce() -> String) {
+        if let Some(l) = &mut self.0 {
+            if let Some(q) = c.gpu().query(gpu::Query::Time) {
+                c.note_time(q);
+                l.push((q, what()));
+            }
+        }
+    }
+}
+/// A frame's lists are made.
+pub(crate) fn keep(l: Vec<Times>) {
+    let l: Vec<_> = l.into_iter().filter_map(|t| t.0).flatten().collect();
+    if !l.is_empty() {
+        FRAMES.lock().push(l);
+        WHOLE.fetch_update(Relaxed, Relaxed, |n| n.checked_sub(1)).ok();
+    }
+}
+/// The frames whose times were taken: what each part took (nanoseconds) and what it was. The card must have done them.
+pub fn take_whole(g: &Gpu) -> Vec<Vec<(f64, String)>> {
+    let mut out = vec![];
+    for l in std::mem::take(&mut *FRAMES.lock()) {
+        let (mut before, mut f) = (None, vec![]);
+        for (q, name) in l {
+            let Some(t) = g.answer(gpu::Query::Time, q) else {
+                g.forget(gpu::Query::Time, q);
+                continue;
+            };
+            f.push((before.map_or(0.0, |b| t.saturating_sub(b) as f64 * g.caps.timestamps_ns as f64), name));
+            before = Some(t);
+        }
+        out.push(f);
+    }
+    out
+}
+/// Whether the names of a frame's parts are wanted.
+#[inline]
+pub fn naming() -> bool {
+    tracing() || timing() || WHOLE.load(Relaxed) > 0 || on().is_some()
+}
+
 pub fn start(g: &'static Gpu) {
     let on = std::env::var("SOTC_NATIVE_TRAIL").is_ok_and(|v| v == "1");
     TRAIL.set(on.then(|| g.readback_buffer(MARKS as u64 * 4).ok()).flatten().map(|buffer| Trail { buffer, next: AtomicU32::new(1), steps: Default::default() })).ok();

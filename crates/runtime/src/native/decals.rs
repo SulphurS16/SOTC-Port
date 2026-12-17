@@ -7,6 +7,7 @@ use super::own::{VISIBLE, address};
 use super::patch::{base, own, rd, wr};
 use super::core;
 use gnm::context::Prepared;
+use gnm::shaders::{How, Touch};
 use parking_lot::Mutex;
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -60,7 +61,9 @@ extern "sysv64" fn cull(quality: f32, section: u64, params: u64, view: u64, plan
         let count: u32 = rd(list);
         let place = rd::<u64>(params + 0x38) + 0xa0 + rd::<u32>(section + 0x148) as u64 * 0xa8;
         let indices: u64 = rd(list + INDICES);
-        let Some(draws) = core().frames().and_then(|f| f.take(count.max(1) as u64 * DRAW, 16)) else {
+        let bits: u64 = rd(place);
+        let Some(draws) = core().frames().and_then(|f| f.take_written(count.max(1) as u64 * DRAW, 16)) else {
+            wr(place, 0u64);
             return crate::error!("native: no memory for {count} decals");
         };
         {
@@ -75,7 +78,7 @@ extern "sysv64" fn cull(quality: f32, section: u64, params: u64, view: u64, plan
             v.strength.retain(|x| x.0 != list);
             v.strength.push((list, quality));
         }
-        ANSWERS.lock().push(Answer { bits: rd(place), draws, count, indices: (indices >> 32) as u32, first: indices as u32 });
+        ANSWERS.lock().push(Answer { bits, draws, count, indices: (indices >> 32) as u32, first: indices as u32 });
         // (Where the drawing looks for the bits it now finds the draws.)
         wr(place, draws);
     }
@@ -92,7 +95,11 @@ extern "sysv64" fn cull_all(params: u64) {
     c.barrier();
     for a in &l {
         if let (Some(b), Some(d)) = (address(a.bits), address(a.draws)) {
-            c.run("visible decals", p, &[b[0], b[1], d[0], d[1], a.count, a.indices, a.first], [a.count.div_ceil(64), 1, 1]);
+            let touches = [
+                Touch::Memory { from: a.bits, to: a.bits + a.count.div_ceil(32) as u64 * 4, how: How::Read },
+                Touch::Memory { from: a.draws, to: a.draws + a.count as u64 * DRAW, how: How::Written },
+            ];
+            c.run("visible decals", p, &[b[0], b[1], d[0], d[1], a.count, a.indices, a.first], [a.count.div_ceil(64), 1, 1], &touches);
         }
     }
     c.barrier();
@@ -119,6 +126,9 @@ fn hidden(m: &[[f32; 4]; 5], v: &View) -> bool {
 extern "sysv64" fn draw(list: u64, draws: u64, layer: u32, params: u64) {
     /// The engine's function for one decal: its mark in the stencil, then its colours.
     type One = extern "sysv64" fn(u64, u64, u64, u64);
+    if draws == 0 {
+        return;
+    }
     let view = VIEW.lock().clone();
     if view.strength.iter().any(|x| x.0 == list && x.1 <= 0.0) {
         return;

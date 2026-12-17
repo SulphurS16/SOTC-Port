@@ -128,6 +128,8 @@ pub enum Access {
     Present,
     /// Indices, constants, indirect arguments.
     Input,
+    /// Everything compute programs do: read and write, their groups counted by the card; and small writes among them.
+    Compute,
     /// Everything: a full stop between all that comes before and all that comes after.
     All,
 }

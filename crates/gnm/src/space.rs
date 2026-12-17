@@ -16,7 +16,9 @@ pub struct Region {
 pub enum Twin {
     /// Nothing.
     No,
-    /// The same bytes (or what they were copied from).
+    /// The same memory.
+    Shared,
+    /// What its bytes were copied from.
     Same,
     /// The same, where this says so; elsewhere no memory.
     Where(fn(u64) -> bool),
@@ -103,11 +105,18 @@ impl Space {
         let r = unsafe { p.as_ref() }?;
         let there = match r.twin {
             Twin::No => false,
-            Twin::Same => true,
+            Twin::Same | Twin::Shared => true,
             Twin::Where(f) => f(address),
         };
         // SAFETY: memory of this process, by what the region says.
         (there && address & 3 == 0 && address.wrapping_sub(r.base) < r.buffer.size).then(|| unsafe { std::ptr::read_volatile(address as *const u32) })
+    }
+
+    /// Whether the processor sees what the card writes at an address.
+    pub fn shared(&self, address: u64) -> bool {
+        let p = self.windows[(address >> 32) as usize % shaders::WINDOWS as usize].load(Acquire);
+        // SAFETY: regions live as long as the program.
+        unsafe { p.as_ref() }.is_some_and(|r| matches!(r.twin, Twin::Shared))
     }
 
     /// The buffer that holds an address, and where in it.

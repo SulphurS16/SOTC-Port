@@ -6,8 +6,9 @@
 use crate::Core;
 use crate::programs::{Key, NO_RECORD, Program};
 use crate::textures::Texture;
-use crate::tape::{Begun, State, Tape};
+use crate::tape::{Begun, State, Step, Tape, What};
 use gpu::{Access, Commands, Compare, Format, Load, Pipeline, RasterState, Rect, Region, StencilFace, Topology, Viewport};
+use shaders::{How, Touch};
 use std::sync::Arc;
 
 /// Stages, by Sony's numbers.
@@ -53,11 +54,10 @@ impl Target {
     }
 }
 
-/// What the recording under way has been told.
+/// What the recording under way has been told for its draws, since the last compute work.
 #[derive(Default)]
 struct Told {
     graphics: usize,
-    compute: usize,
     raster: Option<RasterState>,
     view: Option<(Viewport, Rect)>,
     topology: Option<Topology>,
@@ -568,8 +568,8 @@ impl Context {
         self.end_pass();
     }
 
-    /// Outside any pass, with what was waited for done.
-    fn outside(&mut self) -> &mut Tape {
+    /// Outside any pass, with what was waited for asked for.
+    fn ordered(&mut self) {
         self.settle_clears();
         if self.wait {
             self.wait = false;
@@ -579,6 +579,10 @@ impl Context {
             }
             self.tape.buffers(Access::All, Access::All);
         }
+    }
+    /// The same, and done.
+    fn outside(&mut self) -> &mut Tape {
+        self.ordered();
         self.tape.barriers();
         &mut self.tape
     }
@@ -940,7 +944,8 @@ impl Context {
         self.stand();
     }
 
-    fn compute(&mut self) -> bool {
+    /// Compute work with the program and registers set. False: something is missing.
+    fn compute(&mut self, what: What) -> bool {
         let Some(p) = self.stages[COMPUTE].program else { return false };
         self.hand_over(COMPUTE);
         if !p.settled() {
@@ -948,24 +953,25 @@ impl Context {
         }
         let Some(pipeline) = self.core.programs.compute(p) else { return false };
         let probed = if crate::watch::PROBING.load(std::sync::atomic::Ordering::Relaxed) { crate::watch::probed(self.core, p) } else { None };
-        let pipeline = probed.unwrap_or(pipeline);
-        self.outside();
-        let (c, told) = (&mut self.tape, &mut self.told);
-        let a = pipeline as *const Pipeline as usize;
-        if told.compute != a {
-            told.compute = a;
-            c.pipeline(pipeline);
-        }
-        Self::words(c, told, 0, &self.stages[COMPUTE].user[..(p.registers as usize).max(1)]);
         if crate::watch::on() {
             crate::watch::say(self.core, "dispatch", &p.name, &self.stages[COMPUTE].user);
         }
-        self.counts.dispatches += 1;
+        let words = self.stages[COMPUTE].user;
+        self.add(Step { pipeline: Some(probed.unwrap_or(pipeline)), program: Some(p), what, words, count: p.registers.clamp(1, 16) as u8, own: (0, 0), name: None }, &[]);
         true
     }
+    fn add(&mut self, mut s: Step, touches: &[Touch]) {
+        self.ordered();
+        if crate::trail::naming() {
+            s.name = Some(self.part.join(" / ").into());
+        }
+        self.tape.step(s, touches);
+        self.counts.dispatches += 1;
+        // (It may be moved into other lists of commands: draws that follow tell the card everything anew.)
+        self.told = Told::default();
+    }
     pub fn dispatch(&mut self, x: u32, y: u32, z: u32) {
-        if self.compute() {
-            self.tape.dispatch(x, y, z);
+        if self.compute(What::Groups([x, y, z])) {
             self.did(|s| s.dispatched());
             self.mark(|s| format!("{x} x {y} x {z} of {}", s.stages[COMPUTE].program.map_or("-", |p| &p.name)));
             self.step(None, |s| format!("dispatch {x} x {y} x {z} of {}", s.stages[COMPUTE].program.map_or("-", |p| &p.name)));
@@ -979,9 +985,7 @@ impl Context {
     }
     pub fn dispatch_indirect(&mut self, address: u64) {
         let a = self.core.space.find(address);
-        if a.is_some() && self.compute() {
-            let (b, at) = a.unwrap();
-            self.tape.dispatch_indirect(b, at);
+        if a.is_some_and(|(b, at)| self.compute(What::Indirect { b, at, address })) {
             self.did(|s| s.dispatched());
             self.mark(|s| format!("as many as {address:#x} says of {}", s.stages[COMPUTE].program.map_or("-", |p| &p.name)));
             self.step(Some((address, 3)), |s| format!("dispatch indirect of {}", s.stages[COMPUTE].program.map_or("-", |p| &p.name)));
@@ -990,18 +994,11 @@ impl Context {
         }
     }
 
-    /// A program of the port's own, with the words it takes.
-    pub fn run(&mut self, name: &str, p: &'static Pipeline, words: &[u32], groups: [u32; 3]) {
-        self.outside();
-        let (c, a) = (&mut self.tape, p as *const Pipeline as usize);
-        if self.told.compute != a {
-            self.told.compute = a;
-            c.pipeline(p);
-        }
-        self.told.known[0] = 0;
-        c.words(0, words);
-        c.dispatch(groups[0], groups[1], groups[2]);
-        self.counts.dispatches += 1;
+    /// A program of the port's own, with the words it takes and what it touches.
+    pub fn run(&mut self, name: &str, p: &'static Pipeline, words: &[u32], groups: [u32; 3], touches: &[Touch]) {
+        let mut w = [0; 16];
+        w[..words.len()].copy_from_slice(words);
+        self.add(Step { pipeline: Some(p), program: None, what: What::Groups(groups), words: w, count: words.len() as u8, own: (0, 0), name: None }, touches);
         self.did(|s| format!("{} {name}", s.part.join(" / ")));
         self.mark(|_| format!("{groups:?} of {name}"));
         self.step(None, |_| format!("dispatch {groups:?} of {name}"));
@@ -1070,19 +1067,20 @@ impl Context {
     /// Writes words into the game's memory once everything before is done and can be seen. False: the card can't reach it.
     pub fn write(&mut self, address: u64, words: &[u32]) -> bool {
         let Some((b, at)) = self.core.space.find(address) else { return false };
-        let words = words.to_vec();
-        self.outside().other(move |c| {
-            c.buffers(Access::All, Access::CopyTo);
-            c.barriers();
-            c.write_buffer(b, at, &words);
-            c.buffers(Access::CopyTo, Access::All);
-        });
+        let mut w = [0; 16];
+        let n = words.len().min(16);
+        w[..n].copy_from_slice(&words[..n]);
+        self.barrier();
+        let t = Touch::Memory { from: address, to: address + n as u64 * 4, how: How::Written };
+        let shared = self.core.space.shared(address);
+        self.add(Step { pipeline: None, program: None, what: What::Write { b, at, shared }, words: w, count: n as u8, own: (0, 0), name: None }, &[t]);
+        self.barrier();
         true
     }
 
     /// Names what follows, for frame debuggers.
     pub fn label(&mut self, name: &str) {
-        if crate::trail::on().is_some() || crate::trail::tracing() || crate::trail::timing() {
+        if crate::trail::naming() {
             self.part.push(name.to_string());
         }
         if self.core.g.validating() {

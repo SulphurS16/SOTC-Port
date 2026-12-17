@@ -66,6 +66,11 @@ fn of(a: Access) -> (vk::PipelineStageFlags2, vk::AccessFlags2, vk::ImageLayout)
         Access::CopyTo => (S::ALL_TRANSFER, A::TRANSFER_WRITE, L::GENERAL),
         Access::Present => (S::NONE, A::NONE, L::PRESENT_SRC_KHR),
         Access::Input => (S::INDEX_INPUT | S::DRAW_INDIRECT | shaders, A::INDEX_READ | A::UNIFORM_READ | A::INDIRECT_COMMAND_READ | A::SHADER_STORAGE_READ, L::GENERAL),
+        Access::Compute => (
+            S::COMPUTE_SHADER | S::DRAW_INDIRECT | S::ALL_TRANSFER,
+            A::SHADER_SAMPLED_READ | A::SHADER_STORAGE_READ | A::SHADER_STORAGE_WRITE | A::UNIFORM_READ | A::INDIRECT_COMMAND_READ | A::TRANSFER_READ | A::TRANSFER_WRITE,
+            L::GENERAL,
+        ),
         Access::All => (S::ALL_COMMANDS, A::MEMORY_READ | A::MEMORY_WRITE, L::GENERAL),
     }
 }

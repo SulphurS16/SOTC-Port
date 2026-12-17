@@ -7,6 +7,7 @@ pub mod arena;
 pub mod context;
 pub mod crew;
 pub mod frames;
+pub mod order;
 pub mod programs;
 pub mod sharp;
 pub mod space;
@@ -31,6 +32,8 @@ pub struct Core {
     frames: std::sync::OnceLock<frames::Frames>,
     /// Threads that make commands of the lists.
     crew: crew::Crew,
+    /// What the game's copy programs put where, for the order of compute work.
+    pub copies: parking_lot::Mutex<order::Copies>,
     /// Lists that have been played, for their memory.
     tapes: parking_lot::Mutex<Vec<tape::Tape>>,
     pub programs: &'static programs::Programs,
@@ -48,14 +51,16 @@ impl Core {
             frames: Default::default(),
             // (The game's own threads keep five busy; a few are enough.)
             crew: crew::Crew::new(std::thread::available_parallelism().map_or(4, |n| n.get()).saturating_sub(6).clamp(1, 7)),
+            copies: Default::default(),
             tapes: Default::default(),
             programs: programs::Programs::new(g),
         })))
     }
 
-    /// Memory for what each frame tells the card, `size` bytes a frame.
-    pub fn start_frames(&self, size: u64) {
-        self.frames.get_or_init(|| frames::Frames::new(self.g, &self.space, size));
+    /// Memory for what each frame tells the card: bytes a frame for small pieces and for large ones. `avoid` keeps the system
+    /// from choosing addresses of a window of 4 GiB, by its number, until this is done.
+    pub fn start_frames(&self, small: u64, large: u64, avoid: &dyn Fn(u64)) {
+        self.frames.get_or_init(|| frames::Frames::new(self.g, &self.space, small, large, avoid));
     }
     #[inline]
     pub fn frames(&self) -> Option<&frames::Frames> {
@@ -63,15 +68,21 @@ impl Core {
     }
     /// What waits to be on the card before the next lists, taken now: buffers' data, textures made ready, pixels.
     pub fn uploads(&self) -> Uploads {
-        Uploads { buffers: self.arena.take_work(), textures: self.textures.take_work() }
+        Uploads { frame: self.frames().map(|f| f.copies()).unwrap_or_default(), buffers: self.arena.take_work(), textures: self.textures.take_work() }
     }
 
     /// Commands of a whole frame: its uploads, then its lists in their order.
     pub fn build(&self, u: Uploads, lists: Vec<tape::Tape>) -> Vec<Submission> {
         let mut out = vec![];
-        if !u.buffers.is_empty() || !u.textures.is_empty() {
+        if !u.frame.is_empty() || !u.buffers.is_empty() || !u.textures.is_empty() {
             match self.g.commands() {
                 Ok(mut c) => {
+                    if let Some(f) = self.frames() {
+                        c.buffers(gpu::Access::All, gpu::Access::CopyTo);
+                        c.barriers();
+                        f.copy(&mut c, &u.frame);
+                        c.buffers(gpu::Access::CopyTo, gpu::Access::All);
+                    }
                     self.arena.work(&self.space, &mut c, &u.buffers);
                     self.textures.work(&mut c, u.textures);
                     out.push(c.finish());
@@ -79,7 +90,7 @@ impl Core {
                 Err(e) => gpu::say(2, &format!("recording uploads: {e}")),
             }
         }
-        out.extend(tape::build(self.g, &self.crew, &lists));
+        out.extend(tape::build(self, &lists));
         let mut t = self.tapes.lock();
         for mut l in lists {
             l.clear();
@@ -113,6 +124,8 @@ impl Core {
 
 /// Data on its way to the card (`Core::uploads`).
 pub struct Uploads {
+    /// Places in the memory for what changes each frame.
+    frame: Vec<(u64, u64)>,
     buffers: Vec<arena::Work>,
     textures: textures::Waiting,
 }

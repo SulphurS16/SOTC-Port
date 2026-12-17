@@ -13,6 +13,8 @@ const CLASSES: [Class; 3] = [Class::Float, Class::Int, Class::Uint];
 
 pub struct Program {
     pub hash: u64,
+    /// The hash of its code alone, which its name shows.
+    pub code: u64,
     pub name: String,
     pub source: shaders::Program,
     shader: OnceLock<Option<Shader>>,
@@ -138,9 +140,11 @@ impl Programs {
                 if let Some(p) = l.get(&h) {
                     return Some(*p);
                 }
+                let code = shaders::program::hash(&source.code);
                 let p: &'static Program = Box::leak(Box::new(Program {
                     hash: h,
-                    name: format!("{name} {:016x}", shaders::program::hash(&source.code)),
+                    code,
+                    name: format!("{name} {code:016x}"),
                     instance_register: source.instance_register(),
                     registers: source.user_registers().min(16) as u32,
                     source,

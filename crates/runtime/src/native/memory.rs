@@ -5,8 +5,8 @@
 //! - *The processor's* (kind 1), where the card writes some results and labels: one range, committed for good and shown to the
 //!   card as it lies.
 //!
-//! What is told anew each frame goes past both, straight into video memory (`gnm::frames`); what only the card writes into an
-//! arena of the card's (`gnm::arena`, `buffers`).
+//! What is told anew each frame goes past both, into memory of its own (`gnm::frames`); what only the card writes into an arena
+//! of the card's (`gnm::arena`, `buffers`).
 //!
 //! The allocator keeps one heap number for each megabyte of addresses, so on the console a single page of 64 KiB takes a whole
 //! megabyte of them. Here the pages of one heap share megabytes: addresses and memory are the same thing for us.
@@ -14,7 +14,7 @@
 use super::patch::{base, own, rd};
 use parking_lot::Mutex;
 use std::cell::Cell;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::*};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering::*};
 
 pub const START: u64 = 0x10_0000_0000;
 pub const END: u64 = 0x10_C000_0000;
@@ -31,8 +31,8 @@ const ELSEWHERE: u64 = 0x80_0000_0000;
 const WINDOW: u64 = 1 << 32;
 const MIB: u64 = 1 << 20;
 const PAGE: u64 = 64 << 10;
-/// What a frame may tell the card (the rest goes where the engine would put it).
-const FRAME: u64 = 48 << 20;
+/// What a frame may tell the card in small pieces and in large ones (the rest goes where the engine would put it).
+const FRAME: [u64; 2] = [16 << 20, 48 << 20];
 
 static HELD: AtomicBool = AtomicBool::new(false);
 
@@ -50,44 +50,47 @@ pub fn hold(core: &'static gnm::Core) -> Result<(), String> {
         }
         // SAFETY: committed above, and never given back.
         let b = unsafe { core.g.import(a as *mut u8, n) }?;
-        core.space.add(a, b, gnm::space::Twin::Same);
+        core.space.add(a, b, gnm::space::Twin::Shared);
         a += n;
     }
     *PLACES.lock() = [Zone::new(((END - START) / MIB) as usize), Zone::new(((CARD_END - CARD) / WINDOW * (STRETCH / MIB)) as usize)];
     HELD.store(true, Release);
     {
         // (Programs read from the first 4 GiB for what has no address: nothing of ours may lie there.)
-        let _low = Low::take();
-        core.start_frames(FRAME);
+        let held = std::cell::RefCell::new(vec![Held::window(0)]);
+        // (Another share than usual, in MiB, to try what happens when it is full.)
+        let share: Vec<u64> = std::env::var("SOTC_NATIVE_TOLD").map(|v| v.split(',').filter_map(|n| n.parse::<u64>().ok()).map(|n| n << 20).collect()).unwrap_or_default();
+        let share = if let [a, b] = share[..] { [a, b] } else { FRAME };
+        core.start_frames(share[0], share[1], &|w| held.borrow_mut().push(Held::window(w)));
     }
     crate::info!("native: {} MiB of the game's memory shown to the card in {} ms", (END - START) >> 20, t.elapsed().as_millis());
     Ok(())
 }
 
-/// All free addresses below 4 GiB, taken for as long as the system shouldn't choose any of them.
-struct Low(Vec<u64>);
-impl Low {
-    fn take() -> Low {
+/// All free addresses of a window of 4 GiB, taken for as long as the system shouldn't choose any of them.
+struct Held(Vec<u64>);
+impl Held {
+    fn window(w: u64) -> Held {
         use windows_sys::Win32::System::Memory::{MEM_FREE, MEM_RESERVE, MEMORY_BASIC_INFORMATION, PAGE_NOACCESS, VirtualAlloc, VirtualQuery};
-        let (mut a, mut l) = (0x1_0000u64, vec![]);
-        while a < 1 << 32 {
+        let (mut a, all, mut l) = ((w * WINDOW).max(0x1_0000), (w + 1) * WINDOW, vec![]);
+        while a < all {
             // SAFETY: plain queries and reservations of this process's addresses.
             unsafe {
                 let mut m: MEMORY_BASIC_INFORMATION = std::mem::zeroed();
                 if VirtualQuery(a as _, &mut m, std::mem::size_of_val(&m)) == 0 {
                     break;
                 }
-                let (from, end) = (a.next_multiple_of(0x1_0000), (m.BaseAddress as u64 + m.RegionSize as u64).min(1 << 32));
+                let (from, end) = (a.next_multiple_of(0x1_0000), (m.BaseAddress as u64 + m.RegionSize as u64).min(all));
                 if m.State == MEM_FREE && end > from + 0x1_0000 && !VirtualAlloc(from as _, (end - from) as usize & !0xFFFF, MEM_RESERVE, PAGE_NOACCESS).is_null() {
                     l.push(from);
                 }
                 a = end.max(a + 0x1000);
             }
         }
-        Low(l)
+        Held(l)
     }
 }
-impl Drop for Low {
+impl Drop for Held {
     fn drop(&mut self) {
         for a in &self.0 {
             // SAFETY: reserved above.
@@ -210,6 +213,9 @@ pub fn place(bytes: u64, alignment: u64) -> Result<u64, Option<u64>> {
         let m = &mut l[zone].0[first + (p / 16) as usize];
         m.heap = heap;
         m.used |= 1 << (p % 16);
+        if zone == 1 {
+            TAKEN[first + (p / 16) as usize].store(m.used, Relaxed);
+        }
     }
     Ok(address(zone, first) + page * PAGE)
 }
@@ -234,9 +240,11 @@ fn backed(i: usize) -> bool {
     }
 }
 
+/// The pages taken of the card's kind once more, to be asked without a lock.
+static TAKEN: [AtomicU16; (((CARD_END - CARD) / WINDOW) * (STRETCH / MIB)) as usize] = [const { AtomicU16::new(0) }; _];
 /// Whether the game has memory at an address of its card's kind.
 fn there(a: u64) -> bool {
-    megabyte(a).is_some_and(|(z, i)| PLACES.lock()[z].0[i].used >> ((a % MIB) / PAGE) & 1 != 0)
+    megabyte(a).is_some_and(|(z, i)| z == 1 && TAKEN[i].load(Relaxed) >> ((a % MIB) / PAGE) & 1 != 0)
 }
 
 /// The game has given addresses back, or filled those it had (`taken`).
@@ -251,6 +259,9 @@ pub fn note(a: u64, b: u64, taken: bool) {
             let used = &mut l[z].0[i].used;
             let bit = 1 << ((p % MIB) / PAGE);
             *used = if taken { *used | bit } else { *used & !bit };
+            if z == 1 {
+                TAKEN[i].store(*used, Relaxed);
+            }
         }
         p += PAGE;
     }

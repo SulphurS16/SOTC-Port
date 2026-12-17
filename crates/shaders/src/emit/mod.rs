@@ -11,11 +11,14 @@ mod cfg;
 mod images;
 mod lanes;
 mod memory;
+mod reach;
 mod shapes;
+mod slots;
 mod sources;
 mod stage;
 mod uniform;
 
+pub use reach::{ANY, How, Reach, Touch};
 pub use shapes::{Class, ImageUse, Shape};
 pub use sources::Source;
 
@@ -1536,6 +1539,7 @@ fn translate_as(program: &Program, options: &Options, variant: &Variant, code: &
         structured,
         images: tr.shapes.list(),
         sources: sources::of(plan, &tr.shapes.list()),
+        reach: reach::of(plan, code),
         warnings: tr.warnings,
     };
     Ok((out, WaveWant { wanted, cross_lane_reads }))

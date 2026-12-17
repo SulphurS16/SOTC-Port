@@ -92,13 +92,18 @@ pub fn set_button_prompts(p: sotc_config::settings::ButtonPrompts) {
     );
 }
 
-/// V-sync in force (the PC menu's change, else settings.txt's).
+/// V-sync in force (the PC menu's change, else `SOTC_VSYNC` for test runs, else settings.txt's).
 pub fn vsync() -> VSync {
     match LIVE_VSYNC.load(Ordering::Relaxed) {
         1 => VSync::On,
         2 => VSync::Off,
         3 => VSync::Fast,
-        _ => settings().vsync,
+        _ => match std::env::var("SOTC_VSYNC").as_deref() {
+            Ok("off") => VSync::Off,
+            Ok("fast") => VSync::Fast,
+            Ok("on") => VSync::On,
+            _ => settings().vsync,
+        },
     }
 }
 

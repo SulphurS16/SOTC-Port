@@ -86,6 +86,8 @@ pub struct Textures {
     free: Mutex<VecDeque<(u64, u32)>>,
     frame: AtomicU64,
     waiting: Mutex<Waiting>,
+    /// For each entry of the card's table the image it shows.
+    shown: Box<[AtomicU64]>,
 }
 
 /// Frames a texture given back is kept for.
@@ -96,7 +98,7 @@ impl Textures {
         g.empty_slots(0, g.table_size());
         // (The first sixteen stay empty: a T# nobody gave a texture leads there, with whatever level it names first.)
         std::mem::forget(g.slots(16));
-        Textures { g, all: RwLock::new(vec![None]), free: Mutex::default(), frame: AtomicU64::new(0), waiting: Mutex::default() }
+        Textures { g, all: RwLock::new(vec![None]), free: Mutex::default(), frame: AtomicU64::new(0), waiting: Mutex::default(), shown: (0..g.table_size()).map(|_| AtomicU64::new(0)).collect() }
     }
 
     /// The texture with a number (0: none).
@@ -233,7 +235,28 @@ impl Textures {
         }
         let l: Vec<_> = puts.iter().map(|&(at, v, w)| (at, &views[v], w)).collect();
         self.g.put(&l);
+        for i in slots.first..slots.first + slots.count {
+            self.shown[i as usize].store(Arc::as_ptr(&image) as u64, Relaxed);
+        }
         Ok(self.keep(Texture { name: name.to_string(), image, beside, slots, _views: views, targets: Mutex::default(), use_, t, format }))
+    }
+
+    /// Which image a T# with this number shows: the same for all that look at one image (and for what programs write in place of
+    /// a depth image).
+    #[inline]
+    pub fn whose(&self, number: u32) -> u64 {
+        self.shown.get(number as usize).map_or(0, |x| x.load(Relaxed))
+    }
+
+    /// The name of the texture a T# with this number shows.
+    pub fn called(&self, number: u32) -> String {
+        let mut name = format!("image {number:#x}");
+        self.each(|_, t| {
+            if (t.slots.first..t.slots.first + t.slots.count).contains(&number) {
+                name = t.name.clone();
+            }
+        });
+        name
     }
 
     /// What goes into the last word of a texture's T#: programs add the first level the T# names.

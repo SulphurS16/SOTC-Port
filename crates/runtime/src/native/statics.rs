@@ -12,6 +12,7 @@ use super::calls::{self, of};
 use super::own::{GATHER, address};
 use super::patch::{base, own, rd, wr};
 use super::core;
+use gnm::shaders::{How, Touch};
 use gnm::context::{Counted, Prepared};
 use parking_lot::Mutex;
 use std::collections::{BTreeMap, HashMap};
@@ -364,7 +365,8 @@ fn plan(params: u64, epoch: u64, l: &[(u64, u64, usize, usize)], passes: std::op
         (*r, first)
     };
     let (draws, records) = (room.0, room.0 + room.1 as u64 * 20);
-    let counts = frames.take(counters * 4, 16).ok_or("no memory for a frame's counters")?;
+    let first = next as u64;
+    let counts = frames.take_written(counters * 4, 16).ok_or("no memory for a frame's counters")?;
     // SAFETY: memory of this frame, ours alone.
     unsafe { std::ptr::write_bytes(counts as *mut u8, 0, counters as usize * 4) };
     let mut counter = 0u32;
@@ -389,13 +391,17 @@ fn plan(params: u64, epoch: u64, l: &[(u64, u64, usize, usize)], passes: std::op
     // SAFETY: the engine's job parameters begin with its render context.
     let x = of(unsafe { rd(params) }).ok_or("no list to record into")?;
     let p = GATHER.pipeline().ok_or("no program for it")?;
+    // (Sections add to the same lists, each entry once: they need no order among themselves.)
+    let written = |from: u64, bytes: u64, a: u64, b: u64| Touch::Memory { from: from + a * bytes, to: from + b * bytes, how: How::Written };
+    let touches = [written(counts, 4, 0, counter as u64), written(draws, 20, first, next as u64), written(records, 8, first, next as u64)];
     let (Some(counts), Some(draws), Some(records)) = (address(counts), address(draws), address(records)) else { return Err("no address for its draws".into()) };
     x.barrier();
     for &(section, bits, pass, kind) in l {
         let Some(s) = w.sections.get(&section).filter(|s| !s.shares[kind].is_empty()) else { continue };
+        let read = Touch::Memory { from: bits, to: bits + s.fragments.div_ceil(32) as u64 * 4, how: How::Read };
         let (Some(bits), Some(f), Some(b), Some(t)) = (address(bits), address(s.records), address(s.buckets[kind]), address(places[pass - passes.start])) else { continue };
         let words = [bits[0], bits[1], f[0], f[1], b[0], b[1], t[0], t[1], counts[0], counts[1], draws[0], draws[1], records[0], records[1], s.fragments, kind as u32];
-        x.run("static draws", p, &words, [s.fragments.div_ceil(32 * 64), 1, 1]);
+        x.run("static draws", p, &words, [s.fragments.div_ceil(32 * 64), 1, 1], &[read, touches[0], touches[1], touches[2]]);
     }
     x.barrier();
     Ok(())

@@ -81,7 +81,7 @@ pub struct Variant {
     pub probes: Vec<(u32, Option<u16>)>,
 }
 
-pub use emit::{ImageUse, Source};
+pub use emit::{ANY, How, ImageUse, Reach, Source, Touch};
 
 /// A translated program.
 #[derive(Clone, Debug)]
@@ -106,6 +106,8 @@ pub struct Shader {
     pub images: Vec<ImageUse>,
     /// Where each image's description comes from, to see whether it is what the program takes it for.
     pub sources: Vec<Source>,
+    /// What it touches, to be worked out from a dispatch's registers.
+    pub reach: Reach,
     pub warnings: Vec<String>,
 }
 

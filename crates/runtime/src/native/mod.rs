@@ -66,6 +66,8 @@ pub fn start(title: Option<&str>) -> Result<(), String> {
     core.programs.remember(cache.with_file_name("native-images.txt"));
     memory::hold(core)?;
     own::ready();
+    // (The engine's program for "update a buffer": into the view's constants above all, where programs find their targets.)
+    core.copies.lock().follow(&[0xb09ba8b57722fd75]);
     if let Some(t) = title {
         use crate::gpu::vk::window::{CLIENT_H, CLIENT_W};
         use std::sync::atomic::Ordering::Relaxed;

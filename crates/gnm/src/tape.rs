@@ -1,10 +1,15 @@
 //! A list of work as the game's threads write it down: what will be told the card, in order, but not yet in its own commands.
 //! Writing is cheap; making commands of it isn't, and that happens later, for a whole frame at once and on several threads
-//! (`build`). So a list can be cut where it says how things stand (`State`), and looked through as a whole before.
+//! (`build`). So a list can be cut where it says how things stand (`State`), and compute work put into a better order (`order`).
 
-use crate::crew::Crew;
+use crate::Core;
+use crate::order::{self, Run};
+use crate::programs::Program;
 use crate::textures::Texture;
-use gpu::{Access, Buffer, Commands, Gpu, Load, Pass, Pipeline, RasterState, Rect, Submission, Topology, View, Viewport};
+use crate::trail::{self, Times};
+use gpu::{Access, Buffer, Commands, Load, Pass, Pipeline, RasterState, Rect, Submission, Topology, View, Viewport};
+use shaders::Touch;
+use std::ops::Range;
 use std::sync::Arc;
 
 /// After as many draws a list says how things stand.
@@ -56,6 +61,61 @@ pub struct State {
     pub known: [u32; 2],
 }
 
+/// One piece of compute work, with all it needs.
+pub struct Step {
+    pub pipeline: Option<&'static Pipeline>,
+    /// The game's program; None: one of ours, or no program.
+    pub program: Option<&'static Program>,
+    pub what: What,
+    pub words: [u32; 16],
+    pub count: u8,
+    /// What it touches besides what the program's registers say: places in `Tape::touches`.
+    pub own: (u32, u32),
+    /// The part of the frame it belongs to, where names are kept (`trail::naming`).
+    pub name: Option<Box<str>>,
+}
+
+#[derive(Clone, Copy)]
+pub enum What {
+    Groups([u32; 3]),
+    /// As many groups as three words in memory say: the buffer, the place in it, its address in the game's.
+    Indirect { b: &'static Buffer, at: u64, address: u64 },
+    /// The step's words go into memory, after all that came before. `shared`: the processor may be waiting for that.
+    Write { b: &'static Buffer, at: u64, shared: bool },
+}
+
+impl Step {
+    /// Where its program lies: steps with the same are best done together.
+    pub fn place(&self) -> usize {
+        self.pipeline.map_or(0, |p| p as *const Pipeline as usize)
+    }
+    fn play(&self, c: &mut Commands, last: &mut usize) {
+        c.barriers();
+        let words = &self.words[..self.count as usize];
+        if let What::Write { b, at, .. } = self.what {
+            return c.write_buffer(b, at, words);
+        }
+        if let Some(p) = self.pipeline.filter(|_| self.place() != *last) {
+            *last = self.place();
+            c.pipeline(p);
+        }
+        c.words(0, words);
+        match self.what {
+            What::Groups([x, y, z]) => c.dispatch(x, y, z),
+            What::Indirect { b, at, .. } => c.dispatch_indirect(b, at),
+            What::Write { .. } => {}
+        }
+    }
+    pub fn title(&self) -> String {
+        let name = match (&self.what, self.program) {
+            (What::Write { shared, .. }, _) => if *shared { "a label" } else { "words" }.to_string(),
+            (_, Some(p)) => p.name.replace("a program ", ""),
+            _ => "ours".to_string(),
+        };
+        format!("{} {name}", self.name.as_deref().unwrap_or(""))
+    }
+}
+
 enum Op {
     Begin(u32),
     End,
@@ -69,8 +129,7 @@ enum Op {
     DrawIndexed { count: u32, instances: u32, first: u32, first_instance: u32 },
     Indirect { b: &'static Buffer, at: u64, indexed: bool },
     Counted(u32),
-    Dispatch([u32; 3]),
-    DispatchIndirect(&'static Buffer, u64),
+    Step(u32),
     Order(Access, Access),
     Carry,
     Other(u32),
@@ -100,6 +159,10 @@ pub struct Tape {
     /// Where the states stand among the entries.
     cuts: Vec<u32>,
     since: u32,
+    pub steps: Vec<Step>,
+    /// Where they stand among the entries.
+    at: Vec<u32>,
+    pub touches: Vec<Touch>,
 }
 
 impl Tape {
@@ -118,6 +181,9 @@ impl Tape {
         self.states.clear();
         self.cuts.clear();
         self.since = 0;
+        self.steps.clear();
+        self.at.clear();
+        self.touches.clear();
     }
 
     pub fn begin(&mut self, b: Begun) {
@@ -179,13 +245,13 @@ impl Tape {
         self.ops.push(Op::Counted(self.counted.len() as u32));
         self.counted.push(Counted { b, at, n, n_at, most });
     }
-    #[inline]
-    pub fn dispatch(&mut self, x: u32, y: u32, z: u32) {
-        self.ops.push(Op::Dispatch([x, y, z]));
-    }
-    #[inline]
-    pub fn dispatch_indirect(&mut self, b: &'static Buffer, at: u64) {
-        self.ops.push(Op::DispatchIndirect(b, at));
+    /// Compute work; `own`: what it touches that its program doesn't say.
+    pub fn step(&mut self, mut s: Step, own: &[Touch]) {
+        s.own = (self.touches.len() as u32, (self.touches.len() + own.len()) as u32);
+        self.touches.extend_from_slice(own);
+        self.at.push(self.ops.len() as u32);
+        self.ops.push(Op::Step(self.steps.len() as u32));
+        self.steps.push(s);
     }
     #[inline]
     pub fn buffers(&mut self, from: Access, to: Access) {
@@ -214,9 +280,9 @@ impl Tape {
     }
 
     /// Makes commands of a part of the list, from where `state` stands (none: its beginning).
-    fn play(&self, part: std::ops::Range<usize>, state: Option<u32>, c: &mut Commands) {
+    fn play(&self, part: Range<usize>, state: Option<u32>, c: &mut Commands, times: &mut Times) {
         let mut raster: Option<RasterState> = None;
-        let mut inside = false;
+        let mut inside = None;
         if c.gpu().caps.dynamic_clamp {
             c.clamp_depth(true);
         }
@@ -224,7 +290,7 @@ impl Tape {
         if let Some(s) = state.map(|i| &self.states[i as usize]) {
             if let Some(p) = s.pass {
                 self.passes[p as usize].begin(c, true);
-                inside = true;
+                inside = Some(p);
             }
             if let Some(p) = s.pipeline {
                 c.pipeline(p);
@@ -253,11 +319,12 @@ impl Tape {
             match op {
                 Op::Begin(p) => {
                     self.passes[*p as usize].begin(c, false);
-                    inside = true;
+                    inside = Some(*p);
                 }
                 Op::End => {
                     c.end();
-                    inside = false;
+                    times.note(c, || self.title(inside));
+                    inside = None;
                 }
                 Op::Pipeline(p) => c.pipeline(p),
                 Op::Raster(r) => {
@@ -279,13 +346,15 @@ impl Tape {
                     let d = &self.counted[*i as usize];
                     c.draw_counted(d.b, d.at, d.n, d.n_at, d.most, 20);
                 }
-                Op::Dispatch([x, y, z]) => c.dispatch(*x, *y, *z),
-                Op::DispatchIndirect(b, at) => c.dispatch_indirect(b, *at),
+                Op::Step(i) => {
+                    self.steps[*i as usize].play(c, &mut 0);
+                    times.note(c, || self.steps[*i as usize].title());
+                }
                 Op::Order(a, b) => c.buffers(*a, *b),
                 Op::Carry => c.barriers(),
                 Op::Other(i) => {
                     (self.others[*i as usize])(c);
-                    if !inside {
+                    if inside.is_none() {
                         raster = None;
                     }
                 }
@@ -293,48 +362,167 @@ impl Tape {
             }
         }
         // The pass goes on in the next list of commands.
-        if inside {
+        if inside.is_some() {
             c.end();
+            times.note(c, || format!("{}, its first part", self.title(inside)));
             c.buffers(Access::Color, Access::Color);
             c.buffers(Access::Depth, Access::Depth);
         }
     }
+    fn title(&self, pass: Option<u32>) -> String {
+        let l: Vec<&str> = pass.map(|p| self.passes[p as usize].keep.iter().map(|t| t.name.as_str()).collect()).unwrap_or_default();
+        format!("pass to {}", l.join(" "))
+    }
+}
+
+/// What one thread makes commands of: entries of a list from a state on, or steps of a run in their new order.
+enum Part {
+    Entries(usize, Range<usize>, Option<u32>),
+    Steps(usize, Range<usize>),
+}
+
+/// Compute work in its new order.
+fn play_run(lists: &[Tape], r: &Run, part: Range<usize>, c: &mut Commands, times: &mut Times) {
+    let l = &r.placed;
+    if part.start == 0 {
+        c.buffers(Access::All, Access::Compute);
+    }
+    let (mut level, mut last, mut first) = (l[part.start.saturating_sub(1)].2, 0, part.start);
+    let title = |part: Range<usize>| {
+        let mut n: Vec<(String, u32)> = vec![];
+        for &(t, s, _) in &l[part] {
+            let x = lists[t as usize].steps[s as usize].title();
+            match n.iter_mut().find(|n| n.0 == x) {
+                Some(n) => n.1 += 1,
+                None => n.push((x, 1)),
+            }
+        }
+        n.iter().map(|n| if n.1 > 1 { format!("{} x {}", n.1, n.0) } else { n.0.clone() }).collect::<Vec<_>>().join(", ")
+    };
+    for i in part.clone() {
+        let (t, s, on) = l[i];
+        if on != level {
+            times.note(c, || format!("level {level}: {}", title(first..i)));
+            (level, first) = (on, i);
+            c.buffers(Access::Compute, Access::Compute);
+        }
+        lists[t as usize].steps[s as usize].play(c, &mut last);
+    }
+    times.note(c, || format!("level {level}: {}", title(first..part.end)));
+    if part.end == l.len() {
+        c.buffers(Access::Compute, Access::All);
+    }
+}
+
+/// Whether compute work is put into a new order (`SOTC_NATIVE_ORDER=0`: as the game has it).
+fn ordering() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("SOTC_NATIVE_ORDER").map_or(true, |v| v != "0"))
 }
 
 /// Makes the card's commands of lists, in their order, on several threads.
-pub fn build(g: &'static Gpu, crew: &Crew, lists: &[Tape]) -> Vec<Submission> {
-    // Shares of about the same size: whole lists together, long ones cut where they say how things stand.
-    type Part = (usize, std::ops::Range<usize>, Option<u32>);
-    let mut shares: Vec<Vec<Part>> = vec![];
-    let mut room = 0usize;
+pub fn build(core: &Core, lists: &[Tape]) -> Vec<Submission> {
+    // Compute work apart from the rest: steps with only waits between them, also across lists.
+    let (mut parts, mut runs): (Vec<Part>, Vec<Run>) = (vec![], vec![]);
+    let (mut open, mut epoch) = (false, 0);
+    let wait = |o: &Op| matches!(o, Op::Order(..));
     for (t, l) in lists.iter().enumerate() {
-        let (mut from, mut state) = (0usize, None);
-        for (i, end) in l.cuts.iter().map(|c| *c as usize).chain([l.ops.len()]).enumerate() {
-            if end > from {
-                if room == 0 {
-                    shares.push(vec![]);
-                    room = SHARE;
-                }
-                // (Parts of one list that follow each other stay one part.)
-                let s = shares.last_mut().unwrap();
-                match s.last_mut() {
-                    Some(x) if x.0 == t && x.1.end == from => x.1.end = end,
-                    _ => s.push((t, from..end, state)),
-                }
-                room = room.saturating_sub(end - from);
+        let mut from = 0;
+        for (k, &at) in l.at.iter().enumerate().filter(|_| ordering()) {
+            let between = &l.ops[from..at as usize];
+            if open && between.iter().all(|o| wait(o) || matches!(o, Op::Carry)) {
+                epoch += between.iter().any(wait) as u32;
+            } else {
+                l.entries(t, from..at as usize, &mut parts);
+                parts.push(Part::Steps(runs.len(), 0..0));
+                runs.push(Run::default());
+                (open, epoch) = (true, 0);
             }
-            (from, state) = (end, Some(i as u32));
+            runs.last_mut().unwrap().steps.push((t as u32, k as u32, epoch));
+            from = at as usize + 1;
+        }
+        let rest = &l.ops[from..];
+        if open && rest.iter().all(|o| wait(o) || matches!(o, Op::Carry)) {
+            epoch += rest.iter().any(wait) as u32;
+        } else {
+            l.entries(t, from..l.ops.len(), &mut parts);
+            open = false;
         }
     }
-    let made: Vec<parking_lot::Mutex<Option<Submission>>> = shares.iter().map(|_| Default::default()).collect();
-    crew.run(shares.len(), &|i| match g.commands() {
-        Ok(mut c) => {
-            for (t, part, state) in &shares[i] {
-                lists[*t].play(part.clone(), *state, &mut c);
+    order::order(core, &core.crew, lists, &mut runs);
+    // Shares of about the same size.
+    let mut shares: Vec<Vec<Part>> = vec![];
+    let mut room = 0usize;
+    for p in parts {
+        // (A step counts as three entries.)
+        let (mut from, end, weight) = match &p {
+            Part::Entries(_, r, _) => (r.start, r.end, 1),
+            Part::Steps(r, _) => (0, runs[*r].placed.len(), 3),
+        };
+        while from < end {
+            if room == 0 {
+                shares.push(vec![]);
+                room = SHARE;
             }
-            *made[i].lock() = Some(c.finish());
+            let s = shares.last_mut().unwrap();
+            match &p {
+                Part::Entries(t, r, state) => {
+                    // (Parts of one list that follow each other stay one part.)
+                    match s.last_mut() {
+                        Some(Part::Entries(t0, r0, _)) if t0 == t && r0.end == r.start => r0.end = r.end,
+                        _ => s.push(Part::Entries(*t, r.clone(), *state)),
+                    }
+                    room = room.saturating_sub(end - from);
+                    from = end;
+                }
+                Part::Steps(r, _) => {
+                    let n = room.div_ceil(weight).min(end - from);
+                    s.push(Part::Steps(*r, from..from + n));
+                    room = room.saturating_sub(n * weight);
+                    from += n;
+                }
+            }
+        }
+    }
+    let made: Vec<parking_lot::Mutex<Option<(Submission, Times)>>> = shares.iter().map(|_| Default::default()).collect();
+    core.crew.run(shares.len(), &|i| match core.g.commands() {
+        Ok(mut c) => {
+            let mut times = trail::times();
+            if i == 0 {
+                times.note(&mut c, || "what came before".to_string());
+            }
+            for p in &shares[i] {
+                match p {
+                    Part::Entries(t, r, state) => lists[*t].play(r.clone(), *state, &mut c, &mut times),
+                    Part::Steps(r, steps) => play_run(lists, &runs[*r], steps.clone(), &mut c, &mut times),
+                }
+            }
+            *made[i].lock() = Some((c.finish(), times));
         }
         Err(e) => gpu::say(2, &format!("a list can't be recorded: {e}")),
     });
-    made.into_iter().filter_map(|m| m.into_inner()).collect()
+    let (l, times): (Vec<_>, Vec<_>) = made.into_iter().filter_map(|m| m.into_inner()).unzip();
+    trail::keep(times);
+    l
+}
+
+impl Tape {
+    /// Entries as parts, cut where the list says how things stand. (Nothing the card was told before them counts for them.)
+    fn entries(&self, t: usize, r: Range<usize>, out: &mut Vec<Part>) {
+        let (mut from, mut state) = (r.start, None);
+        let first = self.cuts.partition_point(|c| (*c as usize) < r.start);
+        for (i, c) in self.cuts.iter().enumerate().skip(first) {
+            let c = *c as usize;
+            if c >= r.end {
+                break;
+            }
+            if c > from {
+                out.push(Part::Entries(t, from..c, state));
+            }
+            (from, state) = (c, Some(i as u32));
+        }
+        if r.end > from {
+            out.push(Part::Entries(t, from..r.end, state));
+        }
+    }
 }

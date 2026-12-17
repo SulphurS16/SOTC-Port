@@ -3,7 +3,7 @@
 
 use crate::space::Space;
 use gpu::{Access, Buffer, Commands, Gpu};
-use parking_lot::Mutex;
+use parking_lot::{Mutex, RwLock, RwLockReadGuard};
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
 
@@ -21,6 +21,10 @@ const ALIGN: u64 = 64;
 const KEPT: u64 = 4;
 /// Staging memory is taken in pieces of this size.
 const PIECE: u64 = 16 << 20;
+/// Blocks that never change and aren't larger may be tables, which the processor has to read too.
+const TABLE: usize = 4 << 10;
+/// Such blocks' words, by address.
+pub type Kept = BTreeMap<u64, Box<[u32]>>;
 
 #[derive(Default)]
 struct Blocks {
@@ -77,6 +81,7 @@ pub struct Arena {
     /// The piece of staging memory in use and how far it is.
     staging: Mutex<Option<(Arc<Buffer>, u64)>>,
     waiting: Mutex<Vec<Work>>,
+    kept: RwLock<Kept>,
 }
 
 impl Arena {
@@ -86,6 +91,7 @@ impl Arena {
             blocks: [(FIRST, WINDOWS - INDICES), (FIRST + WINDOWS - INDICES, INDICES)].map(|(first, windows)| Mutex::new(Blocks { first, windows, ..Default::default() })),
             staging: Mutex::new(None),
             waiting: Mutex::default(),
+            kept: RwLock::default(),
         }
     }
 
@@ -150,6 +156,7 @@ impl Arena {
             while b.gone.front().is_some_and(|x| x.0 + KEPT <= b.frame) {
                 let a = b.gone.pop_front().unwrap().1;
                 b.give(a);
+                self.kept.write().remove(&a);
             }
         }
     }
@@ -157,6 +164,27 @@ impl Arena {
     /// Bytes in use, and taken from the card.
     pub fn used(&self) -> (u64, u64) {
         self.blocks.iter().map(|b| b.lock()).fold((0, 0), |s, b| (s.0 + b.used, s.1 + b.stretches * STRETCH))
+    }
+
+    /// Fills a block with data that never changes, before the next lists.
+    pub fn put_for_good(&self, address: u64, data: &[u8]) -> Result<(), String> {
+        if data.len() <= TABLE {
+            let words = data.chunks_exact(4).map(|w| u32::from_le_bytes([w[0], w[1], w[2], w[3]])).collect();
+            self.kept.write().insert(address, words);
+        }
+        self.put(address, data)
+    }
+    /// Small blocks that never change, to be read.
+    pub fn kept(&self) -> RwLockReadGuard<'_, Kept> {
+        self.kept.read()
+    }
+    /// Where the block ends in which an address lies.
+    pub fn end(&self, address: u64) -> Option<u64> {
+        if !self.has(address) {
+            return None;
+        }
+        let b = self.blocks[(address >> 32 >= FIRST + WINDOWS - INDICES) as usize].lock();
+        b.taken.range(..=address).next_back().map(|(a, n)| a + n).filter(|e| *e > address)
     }
 
     /// Fills a block with data, before the next lists.
