@@ -64,7 +64,8 @@ impl Blocks {
     }
 }
 
-enum Work {
+/// Data for a block, on its way.
+pub(crate) enum Work {
     Copy { from: Arc<Buffer>, at: u64, to: u64, n: u64 },
     Zero { to: u64, n: u64 },
 }
@@ -188,18 +189,17 @@ impl Arena {
         self.waiting.lock().push(Work::Zero { to: address, n: n.next_multiple_of(4) });
     }
 
-    pub(crate) fn is_waiting(&self) -> bool {
-        !self.waiting.lock().is_empty()
+    pub(crate) fn take_work(&self) -> Vec<Work> {
+        std::mem::take(&mut *self.waiting.lock())
     }
-    /// Records what waits.
-    pub(crate) fn work(&self, space: &Space, c: &mut Commands) {
-        let l = std::mem::take(&mut *self.waiting.lock());
+    /// Records it.
+    pub(crate) fn work(&self, space: &Space, c: &mut Commands, l: &[Work]) {
         if l.is_empty() {
             return;
         }
         c.buffers(Access::All, Access::CopyTo);
         c.barriers();
-        for w in &l {
+        for w in l {
             match w {
                 Work::Copy { from, at, to, n } => {
                     if let Some((b, o)) = space.find(*to) {

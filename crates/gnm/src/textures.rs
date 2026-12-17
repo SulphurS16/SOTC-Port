@@ -65,13 +65,18 @@ struct Copy {
 
 /// Work that goes in front of the next lists, in this order.
 #[derive(Default)]
-struct Waiting {
+pub(crate) struct Waiting {
     /// Images nobody has touched yet.
     new: Vec<Arc<Image>>,
     /// Pixels on their way.
     copies: Vec<Copy>,
     /// Whole textures copied into layers of others.
     layers: Vec<(Arc<Texture>, u32, Arc<Texture>)>,
+}
+impl Waiting {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.new.is_empty() && self.copies.is_empty() && self.layers.is_empty()
+    }
 }
 
 pub struct Textures {
@@ -284,16 +289,15 @@ impl Textures {
         }
     }
 
-    pub(crate) fn is_waiting(&self) -> bool {
-        let w = self.waiting.lock();
-        !(w.new.is_empty() && w.copies.is_empty() && w.layers.is_empty())
+    pub(crate) fn take_work(&self) -> Waiting {
+        std::mem::take(&mut *self.waiting.lock())
     }
-    /// Records what waits: new images made ready, pixels copied.
-    pub(crate) fn work(&self, c: &mut Commands) {
-        let Waiting { new: images, copies, layers } = std::mem::take(&mut *self.waiting.lock());
-        if images.is_empty() && copies.is_empty() && layers.is_empty() {
+    /// Records it: new images made ready, pixels copied.
+    pub(crate) fn work(&self, c: &mut Commands, w: Waiting) {
+        if w.is_empty() {
             return;
         }
+        let Waiting { new: images, copies, layers } = w;
         // (Textures written anew may still be read by the lists before.)
         c.buffers(gpu::Access::All, gpu::Access::CopyTo);
         for i in &images {

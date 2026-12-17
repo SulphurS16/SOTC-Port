@@ -91,15 +91,19 @@ pub fn on() -> Option<&'static Trail> {
 }
 
 impl Trail {
-    /// A mark after what was just recorded (outside a pass).
-    pub fn mark(&self, c: &mut Commands, name: String, list: &mut Vec<(u32, String)>) {
+    /// The number of a new mark, and its name kept.
+    pub fn number(&self, name: String, list: &mut Vec<(u32, String)>) -> u32 {
         let n = self.next.fetch_add(1, Relaxed);
+        list.push((n, name));
+        n
+    }
+    /// A mark after what was just recorded (outside a pass).
+    pub fn mark(&self, c: &mut Commands, n: u32) {
         c.buffers(Access::All, Access::CopyTo);
         c.barriers();
         c.write_buffer(&self.buffer, (n % MARKS) as u64 * 4, &[n]);
         c.buffers(Access::CopyTo, Access::All);
         c.barriers();
-        list.push((n, name));
     }
     pub fn submitted(&self, list: Vec<(u32, String)>) {
         let mut s = self.steps.lock();

@@ -1,12 +1,13 @@
 //! Recording: what the game tells Sony's library (programs, user registers, state, draws) as commands of the card. One
 //! context is one list of the game's, recorded by one thread at a time and submitted once.
 //!
-//! The state words are the console's; they are taken apart when they are set, so a draw only puts together what changed.
+//! What is recorded goes onto a tape (`tape`), of which the card's commands are made later. The state words are the console's; they are taken apart when they are set, so a draw only puts together what changed.
 
 use crate::Core;
 use crate::programs::{Key, NO_RECORD, Program};
 use crate::textures::Texture;
-use gpu::{Access, Commands, Compare, Format, Load, Pass, Pipeline, RasterState, Rect, Region, StencilFace, Submission, Topology, Viewport};
+use crate::tape::{Begun, State, Tape};
+use gpu::{Access, Commands, Compare, Format, Load, Pipeline, RasterState, Rect, Region, StencilFace, Topology, Viewport};
 use std::sync::Arc;
 
 /// Stages, by Sony's numbers.
@@ -104,8 +105,7 @@ pub struct Prepared {
 
 pub struct Context {
     core: &'static Core,
-    c: Option<Commands>,
-    done: Vec<Submission>,
+    tape: Tape,
     stages: [Bound; 3],
     /// Memory of the game for tables of slots, where there is none of ours left: where the next goes, where it ends.
     tables: (u64, u64),
@@ -164,8 +164,7 @@ impl Context {
         let face = StencilFace { ops: [0; 3], compare: 7 };
         Context {
             core,
-            c: None,
-            done: Vec::new(),
+            tape: Tape::default(),
             stages: std::array::from_fn(|_| Bound { program: None, user: [0; 16], slots: 0, scratch: Box::new([0; SCRATCH]), dirty: false }),
             tables: (0, 0),
             colors: [const { None }; 8],
@@ -223,35 +222,16 @@ impl Context {
         let core = self.core;
         let stages = std::mem::replace(&mut self.stages, std::array::from_fn(|_| Bound { program: None, user: [0; 16], slots: 0, scratch: Box::new([0; SCRATCH]), dirty: false }));
         *self = Context::new(core);
+        self.tape = core.tape();
         for (a, b) in self.stages.iter_mut().zip(stages) {
             a.scratch = b.scratch;
         }
         self.tables = tables;
+        self.time();
     }
 
     pub fn core(&self) -> &'static Core {
         self.core
-    }
-
-    /// The recording, begun if it isn't yet.
-    fn c(&mut self) -> Option<&mut Commands> {
-        if self.c.is_none() {
-            match self.core.g.commands() {
-                Ok(c) => self.c = Some(c),
-                Err(e) => {
-                    gpu::say(2, &format!("a list can't be recorded: {e}"));
-                    return None;
-                }
-            }
-            self.told = Told::default();
-            if self.core.g.caps.dynamic_clamp {
-                self.c.as_mut().unwrap().clamp_depth(true);
-            }
-            let c = self.c.as_mut().unwrap();
-            c.blend_constants([0.0; 4]);
-            self.time();
-        }
-        self.c.as_mut()
     }
 
     // --- Programs and their registers ---------------------------------------------------------------------------------
@@ -523,11 +503,9 @@ impl Context {
     fn end_pass(&mut self) {
         if self.in_pass {
             self.in_pass = false;
-            if let Some(c) = &mut self.c {
-                c.end();
-                c.buffers(Access::Color, Access::Color);
-                c.buffers(Access::Depth, Access::Depth);
-            }
+            self.tape.end();
+            self.tape.buffers(Access::Color, Access::Color);
+            self.tape.buffers(Access::Depth, Access::Depth);
             self.time();
             self.mark(|s| format!("a pass that ended with {} and {}", s.stages[VERTEX].program.map_or("-", |p| &p.name), s.stages[PIXEL].program.map_or("-", |p| &p.name)));
         }
@@ -537,9 +515,8 @@ impl Context {
     fn mark(&mut self, name: impl FnOnce(&Self) -> String) {
         if let Some(t) = crate::trail::on() {
             let n = format!("{}: {}", self.part.join(" / "), name(self));
-            if let Some(c) = &mut self.c {
-                t.mark(c, n, &mut self.steps);
-            }
+            let n = t.number(n, &mut self.steps);
+            self.tape.other(move |c| t.mark(c, n));
         }
     }
 
@@ -549,9 +526,9 @@ impl Context {
             return;
         }
         let name = self.since.iter().map(|(n, k)| if *k > 1 { format!("{n} x {k}") } else { n.clone() }).collect::<Vec<_>>().join(", ");
-        if let (Some(c), Some(q)) = (&mut self.c, self.core.g.query(gpu::Query::Time)) {
+        if let Some(q) = self.core.g.query(gpu::Query::Time) {
             self.since.clear();
-            c.note_time(q);
+            self.tape.other(move |c| c.note_time(q));
             self.times.push((q, name));
         }
     }
@@ -592,7 +569,7 @@ impl Context {
     }
 
     /// Outside any pass, with what was waited for done.
-    fn outside(&mut self) -> Option<&mut Commands> {
+    fn outside(&mut self) -> &mut Tape {
         self.settle_clears();
         if self.wait {
             self.wait = false;
@@ -600,24 +577,23 @@ impl Context {
             if !self.since.is_empty() {
                 self.time();
             }
-            let c = self.c()?;
-            c.buffers(Access::All, Access::All);
+            self.tape.buffers(Access::All, Access::All);
         }
-        let c = self.c()?;
-        c.barriers();
-        Some(c)
+        self.tape.barriers();
+        &mut self.tape
+    }
+    /// Something the tape has no entry for, after which the card knows nothing of what it was told.
+    fn other(&mut self, f: impl Fn(&mut Commands) + Send + Sync + 'static) {
+        self.outside().other(f);
+        self.told = Told::default();
     }
 
     fn begin_pass(&mut self) -> bool {
         if self.in_pass {
-            let c = self.c.as_mut().unwrap();
-            c.end();
-            c.buffers(Access::Color, Access::Color);
-            c.buffers(Access::Depth, Access::Depth);
+            self.tape.end();
+            self.tape.buffers(Access::Color, Access::Color);
+            self.tape.buffers(Access::Depth, Access::Depth);
             self.in_pass = false;
-        }
-        if self.c().is_none() {
-            return false;
         }
         if !self.since.is_empty() {
             self.time();
@@ -626,9 +602,9 @@ impl Context {
         if self.wait {
             self.wait = false;
             self.counts.barriers += 1;
-            self.c.as_mut().unwrap().buffers(Access::All, Access::All);
+            self.tape.buffers(Access::All, Access::All);
         }
-        let mut p = Pass { colors: [None; 8], depth: None, width: u32::MAX, height: u32::MAX, layers: u32::MAX };
+        let mut p = Begun { colors: [None; 8], depth: None, size: (u32::MAX, u32::MAX, u32::MAX), keep: Vec::new() };
         let mut formats = [Format::NONE; 8];
         for (i, t) in self.colors.iter().enumerate() {
             let Some(t) = t else { continue };
@@ -636,9 +612,10 @@ impl Context {
                 Ok(v) => {
                     let load = self.clear_colors[i].take().map_or(Load::Keep, Load::Clear);
                     p.colors[i] = Some((v, load));
+                    p.keep.push(t.texture.clone());
                     formats[i] = t.format;
                     let s = t.size();
-                    (p.width, p.height, p.layers) = (p.width.min(s.0), p.height.min(s.1), p.layers.min(t.layers));
+                    p.size = (p.size.0.min(s.0), p.size.1.min(s.1), p.size.2.min(t.layers));
                 }
                 Err(e) => gpu::say(2, &format!("{}: {e}", t.texture.name)),
             }
@@ -650,9 +627,10 @@ impl Context {
                     let d = self.clear_depth.take().map_or(Load::Keep, |d| Load::Clear([d, 0.0, 0.0, 0.0]));
                     let s = self.clear_stencil.take().map_or(Load::Keep, |s| Load::Clear([0.0, s as f32, 0.0, 0.0]));
                     p.depth = Some((v, d, s, false));
+                    p.keep.push(t.texture.clone());
                     depth = t.format;
                     let s = t.size();
-                    (p.width, p.height, p.layers) = (p.width.min(s.0), p.height.min(s.1), p.layers.min(t.layers));
+                    p.size = (p.size.0.min(s.0), p.size.1.min(s.1), p.size.2.min(t.layers));
                 }
                 Err(e) => gpu::say(2, &format!("{}: {e}", t.texture.name)),
             }
@@ -663,12 +641,12 @@ impl Context {
             (self.key.colors, self.key.depth) = (formats, depth);
             self.key_changed = true;
         }
-        if p.width == u32::MAX {
+        if p.size.0 == u32::MAX {
             return false;
         }
-        self.area = (p.width, p.height, p.layers);
+        self.area = p.size;
         self.counts.passes += 1;
-        self.c.as_mut().unwrap().begin(&p);
+        self.tape.begin(p);
         self.in_pass = true;
         self.did(|s| {
             let t: Vec<&str> = s.colors.iter().flatten().chain(&s.depth).map(|t| t.texture.name.as_str()).collect();
@@ -725,7 +703,7 @@ impl Context {
         raster.depth_test &= has_depth;
         raster.stencil &= has_depth;
         self.place(pipeline, &raster);
-        let (c, told) = (self.c.as_mut().unwrap(), &mut self.told);
+        let (c, told) = (&mut self.tape, &mut self.told);
         Self::words(c, told, 0, &self.stages[VERTEX].user[..(vertex.registers as usize).max(1)]);
         if let Some(p) = self.stages[PIXEL].program {
             Self::words(c, told, 1, &self.stages[PIXEL].user[..(p.registers as usize).max(1)]);
@@ -748,7 +726,7 @@ impl Context {
         let (x0, y0) = (s[0].max(v.x as i32).max(0), s[1].max(v.y as i32).max(0));
         let (x1, y1) = (s[2].min((v.x + v.width) as i32).min(self.area.0 as i32), s[3].min((v.y + v.height) as i32).min(self.area.1 as i32));
         let rect = Rect { x: x0, y: y0, width: (x1 - x0).max(0) as u32, height: (y1 - y0).max(0) as u32 };
-        let (c, told) = (self.c.as_mut().unwrap(), &mut self.told);
+        let (c, told) = (&mut self.tape, &mut self.told);
         let a = pipeline as *const Pipeline as usize;
         if told.graphics != a {
             told.graphics = a;
@@ -756,12 +734,12 @@ impl Context {
             c.pipeline(pipeline);
         }
         if told.raster != Some(*raster) {
-            c.raster(raster, told.raster.as_ref());
+            c.raster(raster);
             told.raster = Some(*raster);
         }
         if told.view != Some((v, rect)) {
             told.view = Some((v, rect));
-            c.viewports(&[v], &[rect]);
+            c.view(v, rect);
         }
         if told.topology != Some(self.topology) {
             told.topology = Some(self.topology);
@@ -771,7 +749,7 @@ impl Context {
 
     /// Tells the card the user registers of a half that it doesn't know yet.
     #[inline]
-    fn words(c: &mut Commands, told: &mut Told, half: usize, w: &[u32]) {
+    fn words(c: &mut Tape, told: &mut Told, half: usize, w: &[u32]) {
         let at = half * 16;
         let known = told.known[half] as usize;
         if w.len() <= known && told.words[at..at + w.len()] == *w {
@@ -780,6 +758,20 @@ impl Context {
         told.words[at..at + w.len()].copy_from_slice(w);
         told.known[half] = known.max(w.len()) as u32;
         c.words(at as u32, w);
+    }
+
+    /// Says on the tape how things stand, when it is time: it can be cut there.
+    #[inline]
+    fn stand(&mut self) {
+        if !self.tape.due() {
+            return;
+        }
+        let t = &self.told;
+        // SAFETY: pipelines of draws are never freed.
+        let pipeline = unsafe { (t.graphics as *const Pipeline).as_ref() };
+        let index = t.index.and_then(|(a, wide)| self.core.space.find(a).map(|(b, at)| (b, at, wide)));
+        let s = State { pass: self.in_pass.then(|| self.tape.pass()), pipeline, raster: t.raster, view: t.view, topology: t.topology, index, words: t.words, known: t.known };
+        self.tape.state(s);
     }
 
     /// Where a draw's first instance stands in the registers (zero, unless the game sets it).
@@ -794,7 +786,7 @@ impl Context {
         }
         let Some((b, at)) = self.core.space.find(self.index) else { return false };
         self.told.index = Some((self.index, self.wide));
-        self.c.as_mut().unwrap().index_buffer(b, at, self.wide);
+        self.tape.index_buffer(b, at, self.wide);
         true
     }
 
@@ -806,7 +798,8 @@ impl Context {
         let first = self.first_instance();
         self.counts.draws += 1;
         self.step(None, |s| format!("draw {count} x {} with {}", s.instances, s.drawn_with()));
-        self.c.as_mut().unwrap().draw(count, self.instances, 0, first);
+        self.tape.draw(count, self.instances, 0, first);
+        self.stand();
     }
 
     /// The indexed draws to come take their arguments from there, whatever the game says: the card has had its word on them.
@@ -832,11 +825,12 @@ impl Context {
         if !self.indices() {
             return self.lose("a draw");
         }
-        let (c, told) = (self.c.as_mut().unwrap(), &mut self.told);
+        let (c, told) = (&mut self.tape, &mut self.told);
         Self::words(c, told, 0, &p.user[0][..p.registers[0]]);
         Self::words(c, told, 1, &p.user[1][..p.registers[1]]);
         self.counts.draws += 1;
-        c.draw_indirect(b, at, true, 1, 0);
+        c.draw_indirect(b, at, true);
+        self.stand();
         self.step(Some((arguments, 5)), |s| format!("a draw again with {}", s.drawn_with()));
     }
 
@@ -857,7 +851,8 @@ impl Context {
         let instance = self.first_instance();
         self.counts.draws += 1;
         self.step(None, |s| format!("draw indexed {count} from {first} x {} with {}", s.instances, s.drawn_with()));
-        self.c.as_mut().unwrap().draw_indexed(count, self.instances, first, 0, instance);
+        self.tape.draw_indexed(count, self.instances, first, instance);
+        self.stand();
     }
 
     /// What of the state at this moment, apart from what a material sets, decides about a draw: if it is the same, so is what
@@ -917,7 +912,7 @@ impl Context {
         if !self.indices() {
             return self.lose("counted draws");
         }
-        let (c, told) = (self.c.as_mut().unwrap(), &mut self.told);
+        let (c, told) = (&mut self.tape, &mut self.told);
         let mut u = p.user[0];
         if p.record != NO_RECORD {
             let a = r.address + r_at;
@@ -926,7 +921,8 @@ impl Context {
         Self::words(c, told, 0, &u[..p.registers[0]]);
         Self::words(c, told, 1, &p.user[1][..p.registers[1]]);
         self.counts.draws += 1;
-        c.draw_counted(b, at, n, n_at, d.most, 20);
+        c.draw_counted(b, at, n, n_at, d.most);
+        self.stand();
         self.step(Some((d.count, 1)), |s| format!("up to {} draws with {}", d.most, s.drawn_with()));
     }
 
@@ -940,7 +936,8 @@ impl Context {
         let (b, at) = a.unwrap();
         self.counts.draws += 1;
         self.step(Some((self.arguments + offset as u64, if indexed { 5 } else { 4 })), |s| format!("draw {}indirect with {}", if indexed { "indexed " } else { "" }, s.drawn_with()));
-        self.c.as_mut().unwrap().draw_indirect(b, at, indexed, 1, 0);
+        self.tape.draw_indirect(b, at, indexed);
+        self.stand();
     }
 
     fn compute(&mut self) -> bool {
@@ -952,10 +949,8 @@ impl Context {
         let Some(pipeline) = self.core.programs.compute(p) else { return false };
         let probed = if crate::watch::PROBING.load(std::sync::atomic::Ordering::Relaxed) { crate::watch::probed(self.core, p) } else { None };
         let pipeline = probed.unwrap_or(pipeline);
-        if self.outside().is_none() {
-            return false;
-        }
-        let (c, told) = (self.c.as_mut().unwrap(), &mut self.told);
+        self.outside();
+        let (c, told) = (&mut self.tape, &mut self.told);
         let a = pipeline as *const Pipeline as usize;
         if told.compute != a {
             told.compute = a;
@@ -970,7 +965,7 @@ impl Context {
     }
     pub fn dispatch(&mut self, x: u32, y: u32, z: u32) {
         if self.compute() {
-            self.c.as_mut().unwrap().dispatch(x, y, z);
+            self.tape.dispatch(x, y, z);
             self.did(|s| s.dispatched());
             self.mark(|s| format!("{x} x {y} x {z} of {}", s.stages[COMPUTE].program.map_or("-", |p| &p.name)));
             self.step(None, |s| format!("dispatch {x} x {y} x {z} of {}", s.stages[COMPUTE].program.map_or("-", |p| &p.name)));
@@ -986,7 +981,7 @@ impl Context {
         let a = self.core.space.find(address);
         if a.is_some() && self.compute() {
             let (b, at) = a.unwrap();
-            self.c.as_mut().unwrap().dispatch_indirect(b, at);
+            self.tape.dispatch_indirect(b, at);
             self.did(|s| s.dispatched());
             self.mark(|s| format!("as many as {address:#x} says of {}", s.stages[COMPUTE].program.map_or("-", |p| &p.name)));
             self.step(Some((address, 3)), |s| format!("dispatch indirect of {}", s.stages[COMPUTE].program.map_or("-", |p| &p.name)));
@@ -996,11 +991,9 @@ impl Context {
     }
 
     /// A program of the port's own, with the words it takes.
-    pub fn run(&mut self, name: &str, p: &Pipeline, words: &[u32], groups: [u32; 3]) {
-        if self.outside().is_none() {
-            return;
-        }
-        let (c, a) = (self.c.as_mut().unwrap(), p as *const Pipeline as usize);
+    pub fn run(&mut self, name: &str, p: &'static Pipeline, words: &[u32], groups: [u32; 3]) {
+        self.outside();
+        let (c, a) = (&mut self.tape, p as *const Pipeline as usize);
         if self.told.compute != a {
             self.told.compute = a;
             c.pipeline(p);
@@ -1023,8 +1016,8 @@ impl Context {
         if self.in_pass && !self.targets_changed && !self.wait {
             let l: Vec<_> = (0..8).filter_map(|i| Some((i as u32, clear_value(color?, self.colors[i].as_ref()?.format)?))).collect();
             if !l.is_empty() || depth.is_some() || stencil.is_some() {
-                let area = Rect { x: 0, y: 0, width: self.area.0, height: self.area.1 };
-                self.c.as_mut().unwrap().clear_targets(&l, depth, stencil, area, self.area.2);
+                let (area, layers) = (Rect { x: 0, y: 0, width: self.area.0, height: self.area.1 }, self.area.2);
+                self.tape.other(move |c| c.clear_targets(&l, depth, stencil, area, layers));
             }
             return;
         }
@@ -1041,52 +1034,50 @@ impl Context {
     }
 
     /// Clears layers of one level of a texture.
-    pub fn clear_color(&mut self, t: &Texture, mip: u32, layer: u32, layers: u32, format: Format, color: [f32; 4]) {
+    pub fn clear_color(&mut self, t: &Arc<Texture>, mip: u32, layer: u32, layers: u32, format: Format, color: [f32; 4]) {
         let Some(v) = clear_value(color, format) else { return };
-        let Some(c) = self.outside() else { return };
-        c.buffers(Access::All, Access::CopyTo);
-        c.barriers();
-        c.clear_image(&t.image, mip, layer, layers, v, crate::programs::whole(format));
-        c.buffers(Access::CopyTo, Access::All);
+        let t = t.clone();
+        self.other(move |c| {
+            c.buffers(Access::All, Access::CopyTo);
+            c.barriers();
+            c.clear_image(&t.image, mip, layer, layers, v, crate::programs::whole(format));
+            c.buffers(Access::CopyTo, Access::All);
+        });
     }
 
     /// Copies all of one texture's levels into layers of another.
-    pub fn copy_into_layer(&mut self, to: &Texture, layer: u32, from: &Texture) {
-        let Some(c) = self.outside() else { return };
-        c.buffers(Access::All, Access::CopyFrom);
-        c.buffers(Access::All, Access::CopyTo);
-        c.barriers();
-        copy_levels(c, to, layer, from);
-        c.buffers(Access::CopyTo, Access::All);
+    pub fn copy_into_layer(&mut self, to: &Arc<Texture>, layer: u32, from: &Arc<Texture>) {
+        let (to, from) = (to.clone(), from.clone());
+        self.other(move |c| {
+            c.buffers(Access::All, Access::CopyFrom);
+            c.buffers(Access::All, Access::CopyTo);
+            c.barriers();
+            copy_levels(c, &to, layer, &from);
+            c.buffers(Access::CopyTo, Access::All);
+        });
     }
 
     /// What programs wrote beside a depth texture becomes its depth.
-    pub fn settle_depth(&mut self, t: &Texture) {
-        let core = self.core;
-        let Some(c) = self.outside() else { return };
-        if let Err(e) = core.textures.settle_depth(c, t, false) {
-            gpu::say(2, &format!("{}: {e}", t.name));
-        }
+    pub fn settle_depth(&mut self, t: &Arc<Texture>) {
+        let (core, t) = (self.core, t.clone());
+        self.other(move |c| {
+            if let Err(e) = core.textures.settle_depth(c, &t, false) {
+                gpu::say(2, &format!("{}: {e}", t.name));
+            }
+        });
     }
 
     /// Writes words into the game's memory once everything before is done and can be seen. False: the card can't reach it.
     pub fn write(&mut self, address: u64, words: &[u32]) -> bool {
         let Some((b, at)) = self.core.space.find(address) else { return false };
-        let Some(c) = self.outside() else { return false };
-        c.buffers(Access::All, Access::CopyTo);
-        c.barriers();
-        c.write_buffer(b, at, words);
-        c.buffers(Access::CopyTo, Access::All);
+        let words = words.to_vec();
+        self.outside().other(move |c| {
+            c.buffers(Access::All, Access::CopyTo);
+            c.barriers();
+            c.write_buffer(b, at, &words);
+            c.buffers(Access::CopyTo, Access::All);
+        });
         true
-    }
-
-    /// Copies of the port's own, outside any pass, with all that came before done.
-    pub fn own(&mut self, f: impl FnOnce(&mut Commands)) {
-        self.wait = true;
-        let Some(c) = self.outside() else { return };
-        f(c);
-        c.buffers(Access::All, Access::All);
-        self.told = Told::default();
     }
 
     /// Names what follows, for frame debuggers.
@@ -1096,10 +1087,9 @@ impl Context {
         }
         if self.core.g.validating() {
             self.settle_clears();
-            if let Some(c) = self.c() {
-                c.label(name);
-                self.labels += 1;
-            }
+            let name = name.to_string();
+            self.tape.other(move |c| c.label(&name));
+            self.labels += 1;
         }
     }
     pub fn label_end(&mut self) {
@@ -1107,14 +1097,12 @@ impl Context {
         if self.labels > 0 {
             self.labels -= 1;
             self.settle_clears();
-            if let Some(c) = self.c() {
-                c.label_end();
-            }
+            self.tape.other(|c| c.label_end());
         }
     }
 
-    /// The list is whole: what there is to submit.
-    pub fn finish(&mut self) -> Vec<Submission> {
+    /// The list is whole.
+    pub fn finish(&mut self) -> Tape {
         while self.labels > 0 {
             self.label_end();
         }
@@ -1124,9 +1112,6 @@ impl Context {
             self.outside();
         }
         self.time();
-        if let Some(c) = self.c.take() {
-            self.done.push(c.finish());
-        }
         self.since.clear();
         if !self.times.is_empty() {
             crate::trail::timed(std::mem::take(&mut self.times));
@@ -1137,7 +1122,7 @@ impl Context {
         if !self.trace.is_empty() {
             crate::trail::traced(std::mem::take(&mut self.trace));
         }
-        std::mem::take(&mut self.done)
+        std::mem::take(&mut self.tape)
     }
 }
 

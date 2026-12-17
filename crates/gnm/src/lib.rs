@@ -5,10 +5,12 @@
 
 pub mod arena;
 pub mod context;
+pub mod crew;
 pub mod frames;
 pub mod programs;
 pub mod sharp;
 pub mod space;
+pub mod tape;
 pub mod textures;
 pub mod tiling;
 pub mod trail;
@@ -27,7 +29,10 @@ pub struct Core {
     pub textures: textures::Textures,
     pub arena: arena::Arena,
     frames: std::sync::OnceLock<frames::Frames>,
-    before: std::sync::OnceLock<fn()>,
+    /// Threads that make commands of the lists.
+    crew: crew::Crew,
+    /// Lists that have been played, for their memory.
+    tapes: parking_lot::Mutex<Vec<tape::Tape>>,
     pub programs: &'static programs::Programs,
 }
 
@@ -41,7 +46,9 @@ impl Core {
             textures: textures::Textures::new(g),
             arena: arena::Arena::new(g),
             frames: Default::default(),
-            before: Default::default(),
+            // (The game's own threads keep five busy; a few are enough.)
+            crew: crew::Crew::new(std::thread::available_parallelism().map_or(4, |n| n.get()).saturating_sub(6).clamp(1, 7)),
+            tapes: Default::default(),
             programs: programs::Programs::new(g),
         })))
     }
@@ -54,29 +61,35 @@ impl Core {
     pub fn frames(&self) -> Option<&frames::Frames> {
         self.frames.get()
     }
-    /// What to do before lists are handed over: the game's side brings the card's copies of its memory up to date.
-    pub fn before(&self, f: fn()) {
-        self.before.set(f).ok();
+    /// What waits to be on the card before the next lists, taken now: buffers' data, textures made ready, pixels.
+    pub fn uploads(&self) -> Uploads {
+        Uploads { buffers: self.arena.take_work(), textures: self.textures.take_work() }
     }
 
-    /// What has to be on the card before the next lists: buffers' data, textures made ready, pixels.
-    fn work(&self) -> Option<Submission> {
-        if let Some(f) = self.before.get() {
-            f();
-        }
-        if !self.arena.is_waiting() && !self.textures.is_waiting() {
-            return None;
-        }
-        let mut c = match self.g.commands() {
-            Ok(c) => c,
-            Err(e) => {
-                gpu::say(2, &format!("recording uploads: {e}"));
-                return None;
+    /// Commands of a whole frame: its uploads, then its lists in their order.
+    pub fn build(&self, u: Uploads, lists: Vec<tape::Tape>) -> Vec<Submission> {
+        let mut out = vec![];
+        if !u.buffers.is_empty() || !u.textures.is_empty() {
+            match self.g.commands() {
+                Ok(mut c) => {
+                    self.arena.work(&self.space, &mut c, &u.buffers);
+                    self.textures.work(&mut c, u.textures);
+                    out.push(c.finish());
+                }
+                Err(e) => gpu::say(2, &format!("recording uploads: {e}")),
             }
-        };
-        self.arena.work(&self.space, &mut c);
-        self.textures.work(&mut c);
-        Some(c.finish())
+        }
+        out.extend(tape::build(self.g, &self.crew, &lists));
+        let mut t = self.tapes.lock();
+        for mut l in lists {
+            l.clear();
+            t.push(l);
+        }
+        out
+    }
+    /// An empty list.
+    pub(crate) fn tape(&self) -> tape::Tape {
+        self.tapes.lock().pop().unwrap_or_default()
     }
 
     /// A frame has ended: what was given back long enough ago goes.
@@ -86,11 +99,8 @@ impl Core {
         self.g.collect();
     }
 
-    /// Submits lists, in front of them the work that waits. Returns the submission's number (0: it failed).
-    pub fn submit(&self, mut l: Vec<Submission>, wait: &[Semaphore], signal: Option<Semaphore>) -> u64 {
-        if let Some(w) = self.work() {
-            l.insert(0, w);
-        }
+    /// Submits commands. Returns the submission's number (0: it failed).
+    pub fn submit(&self, l: Vec<Submission>, wait: &[Semaphore], signal: Option<Semaphore>) -> u64 {
         if l.is_empty() && wait.is_empty() && signal.is_none() {
             return 0;
         }
@@ -99,4 +109,10 @@ impl Core {
             0
         })
     }
+}
+
+/// Data on its way to the card (`Core::uploads`).
+pub struct Uploads {
+    buffers: Vec<arena::Work>,
+    textures: textures::Waiting,
 }

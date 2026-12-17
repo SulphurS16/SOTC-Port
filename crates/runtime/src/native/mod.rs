@@ -82,16 +82,14 @@ pub fn start(title: Option<&str>) -> Result<(), String> {
 
 /// Puts our functions in place of the game's, as its code is loaded.
 pub fn install(p: &mut crate::patch::Patcher) {
-    let l = [calls::table(), textures::table(), waits::table(), memory::table(), buffers::table(), frame::table(), statics::table(), decals::table(), timeline::table()];
+    let l = [calls::table(), textures::table(), waits::table(), memory::table(), buffers::table(), statics::table(), decals::table(), timeline::table()];
     let done: usize = l.iter().map(|t| patch::install(p, t)).sum();
     // What the engine takes memory of the card's kind for although the card, with textures and programs of its own, never looks
     // at it, comes from its other heap: pixels, program code, the backend's lists for a way of culling that stays off.
     let moved: usize = [(0x97a50, 0x98570), (0xb0ced0, 0xb0d250), (0x8f6f0, 0x90020)].iter().map(|r| patch::redirect(p, r.0, r.1, textures::CARD_HEAP, textures::PROCESSOR_HEAP)).sum();
-    // What the decals' culling answers is the card's alone now, and lies where the frame's other memory does.
-    let mut moved = moved + patch::redirect(p, 0x19c7e0, 0x19ce60, 0x2ed1f58, 0x2ed1f54);
-    if statics::by_card() {
-        moved += patch::redirect(p, 0x19b760, 0x19c740, 0x2ed1f58, 0x2ed1f54);
-    }
+    // What the culling of the static world and its decals answers is the card's alone now, and lies where the frame's other
+    // memory does.
+    let moved = moved + patch::redirect(p, 0x19c7e0, 0x19ce60, 0x2ed1f58, 0x2ed1f54) + patch::redirect(p, 0x19b760, 0x19c740, 0x2ed1f58, 0x2ed1f54);
     crate::info!("native: {done} of {} functions of the game replaced, {moved} places take other memory", l.iter().map(|t| t.len()).sum::<usize>());
 }
 

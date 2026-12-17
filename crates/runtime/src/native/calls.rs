@@ -434,12 +434,11 @@ pub fn report() {
 }
 
 /// Whether the game's processor code looks at a label, so that the card must write it: any that doesn't lie among a list's own
-/// commands, and where the engine draws the static world two of the frame's (the culling's results lie ready; those of the
-/// decals, 0x78, go to the card alone).
+/// commands. (Three of the frame's say that the culling's results lie ready; those go to the card alone now.)
 fn watched(ctx: u64, address: u64) -> bool {
     let frame = LABELS.load(Acquire);
     if (frame..frame + 39 * 8).contains(&address) {
-        return matches!(address - frame, 0x40 | 0x68);
+        return false;
     }
     // SAFETY: the context's command buffer: where its memory begins and ends.
     let (begin, end) = unsafe { (rd::<u64>(ctx), rd::<u64>(ctx + 0x138)) };
@@ -451,7 +450,7 @@ extern "sysv64" fn write_at_end(ctx: u64, _event: u32, _to: u32, address: u64, s
         return;
     }
     let Some(c) = cx(ctx) else { return };
-    if super::statics::by_card() && matches!(address.wrapping_sub(LABELS.load(Acquire)), 0x40 | 0x68) {
+    if matches!(address.wrapping_sub(LABELS.load(Acquire)), 0x40 | 0x68) {
         return; // (Theirs to write, once its draws are planned.)
     }
     // SAFETY: the label the game names. What nobody waits for on the processor counts as written at once: with one queue

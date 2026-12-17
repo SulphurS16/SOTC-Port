@@ -1,11 +1,13 @@
 //! A frame's end: lists handed to the card in order, the picture shown, the pace kept, screenshots taken.
 
-use super::patch::own;
 use super::timeline::mark;
 use super::{calls, core, textures};
+use gnm::Uploads;
+use gnm::tape::Tape;
 use gnm::gpu::{Access, Buffer, Image, Present, Region, Submission, Surface, Swapchain};
 use parking_lot::{Condvar, Mutex};
-use std::sync::Arc;
+use std::sync::mpsc::SyncSender;
+use std::sync::{Arc, OnceLock};
 use std::sync::atomic::{AtomicU64, Ordering::*};
 use std::time::{Duration, Instant};
 
@@ -28,8 +30,8 @@ static COUNTS: Mutex<gnm::Counts> = Mutex::new(gnm::Counts { draws: 0, dispatche
 static DONE: Mutex<[(u64, u64); 8]> = Mutex::new([(0, 0); 8]);
 static MORE: Condvar = Condvar::new();
 
-fn whole(ctx: u64) -> Vec<Submission> {
-    let Some(c) = calls::take(ctx) else { return vec![] };
+fn whole(ctx: u64) -> Option<Tape> {
+    let c = calls::take(ctx)?;
     let l = c.finish();
     {
         let mut n = COUNTS.lock();
@@ -37,40 +39,59 @@ fn whole(ctx: u64) -> Vec<Submission> {
         (n.draws, n.dispatches, n.passes, n.barriers, n.lost) = (n.draws + k.draws, n.dispatches + k.dispatches, n.passes + k.passes, n.barriers + k.barriers, n.lost + k.lost);
     }
     calls::give_back(c);
-    l
+    Some(l)
 }
 
-/// One of the game's lists is whole: to the card at once (the game waits for some of their results).
+/// The frame's lists so far, in the order the game hands them over.
+static LISTS: Mutex<Vec<Tape>> = Mutex::new(Vec::new());
+
+/// One of the game's lists is whole. (Nothing on the processor waits for what it does before the frame is over, so the frame
+/// goes to the card in one piece.)
 pub fn submit(ctx: u64) {
-    let l = whole(ctx);
-    READY.lock().extend(l);
+    LISTS.lock().extend(whole(ctx));
 }
 
-/// Lists in the order the card gets them, until their job has them all.
-static READY: Mutex<Vec<Submission>> = Mutex::new(Vec::new());
-
-own! {
-    submit_job(also): 0xd07c0, fn(u64), submit_job;
-}
-/// One of the engine's jobs that hand lists over (a few each frame, one after another): all of its lists at once.
-extern "sysv64" fn submit_job(params: u64) {
-    if let Some(f) = own::submit_job() {
-        f(params);
-    }
-    let l = std::mem::take(&mut *READY.lock());
-    if !l.is_empty() {
-        mark("lists ready", l.len() as u64);
-        let n = core().submit(l, &[], None);
-        mark("handed over", n);
-    }
+/// A frame as the game's threads leave it.
+struct Whole {
+    lists: Vec<Tape>,
+    uploads: Uploads,
+    picture: Option<Arc<Image>>,
+    buffer: i32,
+    arg: i64,
 }
 
-/// The frame's last list, then the picture.
+/// The frame's last list. What makes commands of the frame and shows it is a thread of its own (`builder`); the game goes on
+/// with the next meanwhile. It is held up only if two frames are on their way already.
 pub fn flip(ctx: u64, buffer: i32, arg: i64) {
-    let mut l = std::mem::take(&mut *READY.lock());
-    l.extend(whole(ctx));
+    let mut lists = std::mem::take(&mut *LISTS.lock());
+    lists.extend(whole(ctx));
+    super::memory::sync();
+    let w = Whole { lists, uploads: core().uploads(), picture: textures::display(buffer).map(|t| t.image.clone()), buffer, arg };
+    mark("the last list is ready", 0);
+    pace();
+    static TO: OnceLock<SyncSender<Whole>> = OnceLock::new();
+    let to = TO.get_or_init(|| {
+        let (to, from) = std::sync::mpsc::sync_channel::<Whole>(1);
+        std::thread::Builder::new()
+            .name("frame builder".into())
+            .spawn(move || {
+                for w in from {
+                    show(w);
+                }
+            })
+            .ok();
+        to
+    });
+    if to.send(w).is_err() {
+        crate::error!("native: nobody builds the frames any more");
+    }
+}
+
+fn show(w: Whole) {
     let frame = crate::gpu::FRAMES.load(Relaxed) + 1;
-    let picture = textures::display(buffer).map(|t| t.image.clone());
+    let Whole { lists, uploads, picture, buffer, arg } = w;
+    let mut l = core().build(uploads, lists);
+    mark("commands made", l.len() as u64);
     let shots = shots(frame);
     let mut taken = None;
     if let (Some(i), false) = (&picture, shots.is_empty()) {
@@ -80,15 +101,13 @@ pub fn flip(ctx: u64, buffer: i32, arg: i64) {
         });
     }
     let looks = super::look::take(&mut l);
-    mark("the last list is ready", 0);
-    pace();
     let t = Instant::now();
     let n = match (&picture, WINDOW.lock().as_mut()) {
         (Some(i), Some(w)) => present(w, i, l),
         _ => core().submit(l, &[], None),
     };
     let shown = t.elapsed();
-    mark("handed over with the picture", n);
+    mark("handed over", n);
     {
         let mut d = DONE.lock();
         d[(arg as usize) & 7] = (arg as u64, n);

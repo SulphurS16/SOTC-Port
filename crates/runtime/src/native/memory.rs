@@ -60,7 +60,6 @@ pub fn hold(core: &'static gnm::Core) -> Result<(), String> {
         let _low = Low::take();
         core.start_frames(FRAME);
     }
-    core.before(sync);
     crate::info!("native: {} MiB of the game's memory shown to the card in {} ms", (END - START) >> 20, t.elapsed().as_millis());
     Ok(())
 }
@@ -270,8 +269,8 @@ pub fn held() -> [u64; 2] {
     [0, 1].map(|z| l[z].0.iter().map(|m| m.used.count_ones() as u64).sum::<u64>() * PAGE >> 20)
 }
 
-/// Has everything the processor wrote into memory of the card's kind since the last time copied, in front of the next lists.
-fn sync() {
+/// Has everything the processor wrote into memory of the card's kind since the last time copied, in front of the frame's lists.
+pub fn sync() {
     use windows_sys::Win32::System::Memory::GetWriteWatch;
     static PAGES: Mutex<Vec<usize>> = Mutex::new(Vec::new());
     let mut pages = PAGES.lock();

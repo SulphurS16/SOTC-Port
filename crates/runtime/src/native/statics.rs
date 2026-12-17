@@ -15,7 +15,6 @@ use super::core;
 use gnm::context::{Counted, Prepared};
 use parking_lot::Mutex;
 use std::collections::{BTreeMap, HashMap};
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering::*};
 
 own! {
@@ -25,13 +24,7 @@ own! {
     cull_shadow(also): 0x19c1a0, fn(f32, u64, u64, u32, u64, u64, u32), cull_shadow;
     main_views(also): 0xc6f70, fn(u64), main_views;
     shadow_views(also): 0xc6bd0, fn(u64), shadow_views;
-    draw_pass(also): 0x11d7a0, fn(u64, u64, u64, u64), draw_pass;
-}
-
-/// Whether the card makes the static world's draws (`SOTC_NATIVE_STATICS=0`: the engine, as on the console).
-pub fn by_card() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| !std::env::var("SOTC_NATIVE_STATICS").is_ok_and(|v| v == "0"))
+    draw_pass: 0x11d7a0, fn(u64, u64, u64, u64), draw_pass;
 }
 
 // Of a section: its data, its number among those there can be.
@@ -135,12 +128,9 @@ extern "sysv64" fn section_made(section: u64, models: u64, c: u64, d: u64) {
     }
     // SAFETY: as below.
     super::decals::forget(unsafe { rd(section + 0x20) });
-    if by_card() {
-        // SAFETY: the engine's section, just built.
-        match unsafe { take(section) } {
-            Ok(()) => {}
-            Err(e) => crate::error!("native: a section of the static world can't be drawn: {e}"),
-        }
+    // SAFETY: the engine's section, just built.
+    if let Err(e) = unsafe { take(section) } {
+        crate::error!("native: a section of the static world can't be drawn: {e}");
     }
 }
 extern "sysv64" fn section_gone(section: u64) {
@@ -275,7 +265,7 @@ extern "sysv64" fn cull_main(section: u64, params: u64, view: u64, planes: u64) 
     }
     // SAFETY: the engine's section and job parameters; its function has just put the answers' addresses there.
     unsafe {
-        if by_card() && rd::<u64>(section + DATA) != 0 {
+        if rd::<u64>(section + DATA) != 0 {
             let a = answers(params, section);
             let mut l = ANSWERS.lock();
             for (at, pass, kind) in [(8u64, 0x10, 1), (0x10, 0x11, 4), (0x18, 0x12, 5), (0, 0x13, 2), (0, 0x14, 3)] {
@@ -290,7 +280,7 @@ extern "sysv64" fn cull_shadow(scale: f32, section: u64, params: u64, view: u32,
     }
     // SAFETY: as above.
     unsafe {
-        if by_card() && rd::<u64>(section + DATA) != 0 && view < 8 {
+        if rd::<u64>(section + DATA) != 0 && view < 8 {
             let at = answers(params, section) + view as u64 * 8;
             let pass = if view < 4 { view as usize } else { 4 + view as usize };
             let mut l = ANSWERS.lock();
@@ -315,9 +305,6 @@ extern "sysv64" fn shadow_views(params: u64) {
 
 /// Has the card turn the answers of the culling just recorded into draws; then lets the jobs go on that wait for it.
 fn gather(params: u64, label: u64, passes: std::ops::Range<usize>) {
-    if !by_card() {
-        return;
-    }
     let l = std::mem::take(&mut *ANSWERS.lock());
     let epoch = EPOCH.load(Relaxed);
     if let Err(e) = plan(params, epoch, &l, passes) {
@@ -420,7 +407,7 @@ fn plan(params: u64, epoch: u64, l: &[(u64, u64, usize, usize)], passes: std::op
 static TELL: AtomicU64 = AtomicU64::new(0);
 
 /// Draws the sections of a list in one pass.
-extern "sysv64" fn draw_pass(world: u64, list: u64, params: u64, pass: u64) {
+extern "sysv64" fn draw_pass(_world: u64, list: u64, params: u64, pass: u64) {
     let pass = pass & 0xFFFF_FFFF;
     // SAFETY: the engine's list, job parameters and frame, as its own function reads them.
     unsafe {
@@ -430,10 +417,9 @@ extern "sysv64" fn draw_pass(world: u64, list: u64, params: u64, pass: u64) {
         let entry = rd::<u64>(params + VISIBLE) + 0xA800 + pass * 0x28;
         let kind = rd::<u32>(entry + 0x20) as usize;
         let technique: u32 = rd(params + TECHNIQUE);
-        if !by_card() || pass as usize >= PASSES || kind >= KINDS || TECHNIQUES[kind] != Some(technique) {
-            if let Some(f) = own::draw_pass() {
-                f(world, list, params, pass);
-            }
+        if pass as usize >= PASSES || kind >= KINDS || TECHNIQUES[kind] != Some(technique) {
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| crate::warn!("native: the static world isn't drawn in pass {pass:#x} (kind {kind}, technique {technique})"));
             return;
         }
         // (The job that records the culling comes first: on the console this waits for the card as well.)
