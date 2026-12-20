@@ -5,6 +5,7 @@
 mod buffers;
 mod calls;
 mod decals;
+mod film;
 mod frame;
 mod look;
 pub mod memory;
@@ -53,11 +54,27 @@ fn log(level: u8, text: &str) {
     }
 }
 
+/// A thread of the renderer's begins: its name; the helpers that translate and compile programs ahead go below the game's threads
+/// (with the driver's own cache empty they compiled for a minute and more, and the game's frames took 10 to 30 ms meanwhile).
+fn started(name: &str) {
+    crate::log::set_thread_name(name);
+    if name.starts_with("programs") {
+        #[cfg(windows)]
+        // SAFETY: this thread's own priority.
+        unsafe {
+            use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL};
+            SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+        }
+    }
+}
+
 /// Opens the card, shows it the game's memory, makes the window (`title`; None: no window).
 pub fn start(title: Option<&str>) -> Result<(), String> {
     gnm::gpu::set_log(log);
-    gnm::crew::STARTED.set(crate::log::set_thread_name).ok();
+    gnm::crew::STARTED.set(started).ok();
     let cache = crate::config::paths().pipeline_cache().with_file_name("native-pipelines.bin");
+    // (What the driver compiled, kept by us: its own cache is shared with every other program and gets full.)
+    *gnm::gpu::BINARIES.lock() = Some(cache.with_file_name("native-binaries.bin"));
     let g = gnm::gpu::Gpu::new(&std::fs::read(&cache).unwrap_or_default(), std::env::var("SOTC_VALIDATION").is_ok_and(|v| v == "1"), None)?;
     if g.caps.import == 0 {
         return Err(format!("{} can't read the game's memory where it lies (VK_EXT_external_memory_host)", g.caps.name));
@@ -131,6 +148,9 @@ pub fn report() {
 /// Keeps the card's pipelines for the next start.
 pub fn stop() {
     if let Some(c) = CORE.get() {
+        if let Some([kept, new, not]) = c.g.binaries() {
+            crate::info!("native: pipelines made from kept binaries {kept}, compiled and kept {new}, compiled without {not}");
+        }
         let d = c.g.cache_data();
         let path = crate::config::paths().pipeline_cache().with_file_name("native-pipelines.bin");
         if let Err(e) = std::fs::write(&path, &d) {

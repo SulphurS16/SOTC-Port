@@ -132,10 +132,28 @@ impl Gpu {
         if lanes != 0 && self.caps.lanes.0 != self.caps.lanes.1 && (self.caps.lanes.0..=self.caps.lanes.1).contains(&lanes) {
             stage = stage.push_next(&mut size);
         }
-        let info = [vk::ComputePipelineCreateInfo::default().stage(stage).layout(self.layout)];
-        // SAFETY: plain object creation.
-        let p = unsafe { self.dev.create_compute_pipelines(self.cache, &info, None) }.map_err(|e| format!("compute pipeline: {}", e.1))?;
-        Ok(Pipeline { gpu: self, raw: p[0], compute: true, parts: vec![] })
+        let mut info = vk::ComputePipelineCreateInfo::default().stage(stage).layout(self.layout);
+        let at: *mut vk::ComputePipelineCreateInfo = &mut info;
+        let cache = if self.binaries.is_some() { vk::PipelineCache::null() } else { self.cache };
+        // SAFETY: the create info above.
+        let next = unsafe { &raw mut (*at).p_next };
+        let mut run = move |extra: u64| {
+            // SAFETY: the create info above, alive through the call.
+            let mut i = unsafe { *at };
+            let mut f2 = vk::PipelineCreateFlags2CreateInfoKHR::default().flags(vk::PipelineCreateFlags2KHR::from_raw(i.flags.as_raw() as u64 | extra));
+            if extra != 0 {
+                f2.p_next = i.p_next;
+                i.p_next = &f2 as *const _ as *const std::ffi::c_void;
+            }
+            // SAFETY: plain object creation.
+            unsafe { self.dev.create_compute_pipelines(cache, &[i], None) }.map(|p| p[0]).map_err(|e| e.1)
+        };
+        let p = match &self.binaries {
+            // SAFETY: as above.
+            Some(b) => unsafe { b.made(at as *const std::ffi::c_void, next, &mut run) },
+            None => run(0),
+        };
+        Ok(Pipeline { gpu: self, raw: p.map_err(|e| format!("compute pipeline: {e}"))?, compute: true, parts: vec![] })
     }
 
     /// A whole pipeline, made in one piece.
@@ -238,9 +256,27 @@ impl Gpu {
             // (Joined without link-time optimization only: nothing more is kept for it.)
             info = info.flags(vk::PipelineCreateFlags::LIBRARY_KHR).push_next(&mut lib);
         }
-        // SAFETY: plain object creation.
-        let p = unsafe { self.dev.create_graphics_pipelines(self.cache, &[info], None) }.map_err(|e| format!("{}: {}", if part.is_some() { "part of a pipeline" } else { "pipeline" }, e.1))?;
-        Ok(p[0])
+        let at: *mut vk::GraphicsPipelineCreateInfo = &mut info;
+        let cache = if self.binaries.is_some() { vk::PipelineCache::null() } else { self.cache };
+        // SAFETY: the create info above.
+        let next = unsafe { &raw mut (*at).p_next };
+        let mut run = move |extra: u64| {
+            // SAFETY: the create info above, alive through the call.
+            let mut i = unsafe { *at };
+            let mut f2 = vk::PipelineCreateFlags2CreateInfoKHR::default().flags(vk::PipelineCreateFlags2KHR::from_raw(i.flags.as_raw() as u64 | extra));
+            if extra != 0 {
+                f2.p_next = i.p_next;
+                i.p_next = &f2 as *const _ as *const std::ffi::c_void;
+            }
+            // SAFETY: plain object creation.
+            unsafe { self.dev.create_graphics_pipelines(cache, &[i], None) }.map(|p| p[0]).map_err(|e| e.1)
+        };
+        let p = match &self.binaries {
+            // SAFETY: as above.
+            Some(b) => unsafe { b.made(at as *const std::ffi::c_void, next, &mut run) },
+            None => run(0),
+        };
+        p.map_err(|e| format!("{}: {e}", if part.is_some() { "part of a pipeline" } else { "pipeline" }))
     }
 }
 

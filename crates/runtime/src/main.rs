@@ -37,6 +37,7 @@ mod mem;
 mod mouse;
 mod native;
 mod fov;
+mod bytime;
 mod hwprobe;
 mod latency;
 mod handlepool;
@@ -472,6 +473,11 @@ fn poll_control(path: &Path, offset: &mut u64) {
                 let names = parts.next().unwrap_or("");
                 let hold = parts.next().and_then(|h| h.parse().ok()).unwrap_or(6);
                 input::press_now(names, hold)
+            }
+            "pretend" => {
+                // `pretend <n>`: the game's frames last exactly 1/n s from now on (0: as they take); `bytime`.
+                bytime::pretend(parts.next().and_then(|v| v.parse().ok()).unwrap_or(0));
+                Ok(())
             }
             "native" => {
                 native::control(line.strip_prefix("native").unwrap_or("").trim());

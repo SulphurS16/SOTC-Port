@@ -100,6 +100,8 @@ fn topology(n: u8) -> Topology {
 pub struct Planned {
     key: Key,
     made: OnceLock<Option<Pipeline>>,
+    /// A draw has named it (not only the store of earlier runs).
+    drawn: std::sync::atomic::AtomicBool,
 }
 
 impl Planned {
@@ -120,8 +122,11 @@ pub struct Programs {
     options: Options,
     by_hash: Mutex<HashMap<u64, &'static Program>>,
     pipelines: RwLock<HashMap<Key, &'static Planned>>,
-    /// Pipelines planned for the helpers to make, before any program.
+    /// Pipelines draws named, for the helpers to make before anything else.
     slots: Mutex<VecDeque<&'static Planned>>,
+    /// Pipelines of earlier runs (the store), made when nothing else is to be done: with the driver's own cache empty they are
+    /// thousands of compilings, and a frame's own waited behind them (20 s when the world first showed, 2026-12-20).
+    later: Mutex<VecDeque<&'static Planned>>,
     store: Mutex<Store>,
     /// Variants of programs for counted draws to make ahead: the program, the register of the draw's own pointer, whether it is
     /// a pixel program.
@@ -175,6 +180,7 @@ impl Programs {
             by_hash: Mutex::default(),
             pipelines: RwLock::default(),
             slots: Mutex::default(),
+            later: Mutex::default(),
             store: Mutex::default(),
             ahead: Mutex::default(),
             variants: Mutex::default(),
@@ -254,7 +260,7 @@ impl Programs {
                 self.queue.lock().push_back(p);
                 self.more.notify_one();
                 for k in kept {
-                    self.graphics(&k);
+                    self.plan(&k, false);
                 }
                 Some(p)
             })
@@ -286,8 +292,16 @@ impl Programs {
                         q = self.queue.lock();
                         continue;
                     }
-                    match q.pop_front() {
-                        Some(p) => break p,
+                    if let Some(p) = q.pop_front() {
+                        break p;
+                    }
+                    let later = self.later.lock().pop_front();
+                    match later {
+                        Some(s) => {
+                            drop(q);
+                            s.made.get_or_init(|| self.make(&s.key).map_err(|e| gpu::say(2, &e)).ok());
+                            q = self.queue.lock();
+                        }
                         None => self.more.wait(&mut q),
                     }
                 }
@@ -556,17 +570,35 @@ impl Programs {
 
     /// The slot of a draw's pipeline; a helper begins making it if it is new.
     pub fn graphics(&self, k: &Key) -> &'static Planned {
-        if let Some(p) = self.pipelines.read().get(k) {
+        self.plan(k, true)
+    }
+
+    /// The slot of a pipeline, planned for a draw (first in the helpers' line) or from the store (last).
+    fn plan(&self, k: &Key, drawn: bool) -> &'static Planned {
+        let fresh = |p: &'static Planned| drawn && !p.drawn.load(Relaxed) && p.made.get().is_none() && !p.drawn.swap(true, Relaxed);
+        if let Some(&p) = self.pipelines.read().get(k) {
+            if !fresh(p) {
+                return p;
+            }
+            self.slots.lock().push_back(p);
+            let _q = self.queue.lock();
+            self.more.notify_one();
             return p;
         }
         let mut l = self.pipelines.write();
-        if let Some(p) = l.get(k) {
+        if let Some(&p) = l.get(k) {
+            drop(l);
+            if fresh(p) {
+                self.slots.lock().push_back(p);
+                let _q = self.queue.lock();
+                self.more.notify_one();
+            }
             return p;
         }
-        let s: &'static Planned = Box::leak(Box::new(Planned { key: *k, made: OnceLock::new() }));
+        let s: &'static Planned = Box::leak(Box::new(Planned { key: *k, made: OnceLock::new(), drawn: std::sync::atomic::AtomicBool::new(drawn) }));
         l.insert(*k, s);
         drop(l);
-        self.slots.lock().push_back(s);
+        if drawn { self.slots.lock() } else { self.later.lock() }.push_back(s);
         // (Under the queue's lock, so that no helper misses it on its way to sleep.)
         let _q = self.queue.lock();
         self.more.notify_one();

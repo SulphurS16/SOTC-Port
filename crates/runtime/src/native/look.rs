@@ -87,6 +87,13 @@ pub fn control(line: &str) {
         // What every thread does over a few frames, into timeline.txt.
         Some("timeline") => super::timeline::take(w.next().and_then(|v| v.parse().ok()).unwrap_or(80), false),
         Some("jobs") => super::timeline::take(w.next().and_then(|v| v.parse().ok()).unwrap_or(80), true),
+        // film NAME EVERY COUNT [PART]: pictures of every EVERY-th frame, PART times smaller, into film_NAME.raw (`film`).
+        Some("film") => {
+            let name = w.next().unwrap_or("f").to_string();
+            let mut n = |d: u32| w.next().and_then(|v| v.parse().ok()).unwrap_or(d);
+            let (every, count, part) = (n(1), n(60), n(3));
+            super::film::start(&name, every, count, part);
+        }
         // What the static world is made of.
         Some("statics") => super::statics::survey(),
         // Who makes the buffers that stay in the processor's memory.

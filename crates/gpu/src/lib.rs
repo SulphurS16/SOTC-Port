@@ -10,7 +10,7 @@ mod vk;
 
 pub use format::{Format, FormatClass};
 pub use vk::{
-    Buffer, Commands, Extras, GLOBALS_BYTES, Gpu, Image, MappedRange, Memory, Module, Part, Pass, Pipeline, Present, Presented, Query, Raw, Semaphore, Slots, Submission, Surface, Swapchain, View,
+    BINARIES, Buffer, Commands, Extras, GLOBALS_BYTES, Gpu, Image, MappedRange, Memory, Module, Part, Pass, Pipeline, Present, Presented, Query, Raw, Semaphore, Slots, Submission, Surface, Swapchain, View,
 };
 
 /// What a device can do beyond the base path.

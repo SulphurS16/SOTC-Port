@@ -1,5 +1,6 @@
 //! The layer on Vulkan 1.3.
 
+mod binary;
 mod commands;
 mod fault;
 mod memory;
@@ -59,7 +60,12 @@ pub struct Gpu {
     pub(crate) fault: fault::Fault,
     /// Buffers may have nothing behind them, and reads there give zeros.
     pub(crate) sparse: bool,
+    /// Compiled pipelines kept by the port (`binary`), where the device can.
+    pub(crate) binaries: Option<binary::Binaries>,
 }
+
+/// Where the compiled pipelines are kept (`binary`); set before `Gpu::new`. None: not kept.
+pub static BINARIES: Mutex<Option<std::path::PathBuf>> = Mutex::new(None);
 
 // SAFETY: Vulkan's objects may be used from any thread; those that need one user at a time are behind locks.
 unsafe impl Send for Gpu {}
@@ -256,6 +262,9 @@ impl Gpu {
             const MEET: &CStr = c"VK_KHR_shader_maximal_reconvergence";
             const LAYOUT: &CStr = c"VK_KHR_unified_image_layouts";
             let (meet, layout) = (dhas(MEET) && !without("reconverge"), dhas(LAYOUT) && !without("layout"));
+            // (`GPU_COLD=1` tries a first start: nothing kept is used.)
+            let keep = dhas(binary::NAME) && dhas(khr::maintenance5::NAME) && std::env::var("GPU_BINARIES").is_ok_and(|v| v == "1") && !std::env::var("GPU_COLD").is_ok_and(|v| v == "1");
+            let (mut f_binary, mut f_m5) = (Switch::new(binary::FEATURES), Switch::new(1000470000));
             // (Structures this version of the bindings doesn't know: put in front of the chain by hand.)
             let mut chain = f2.p_next;
             if meet {
@@ -265,6 +274,11 @@ impl Gpu {
             if layout {
                 f_layout.next = chain;
                 chain = &raw mut f_layout as *mut _;
+            }
+            if keep {
+                f_binary.next = chain;
+                f_m5.next = &raw mut f_binary as *mut _;
+                chain = &raw mut f_m5 as *mut _;
             }
             f2.p_next = chain;
             instance.get_physical_device_features2(pdev, &mut f2);
@@ -444,7 +458,9 @@ impl Gpu {
                 names.push(ash::ext::external_memory_host::NAME.as_ptr());
             }
             let (mut w_meet, mut w_layout) = (Switch::new(1000434000), Switch::new(1000527000));
-            for (on, name, w) in [(caps.reconverge, MEET, &mut w_meet), (caps.one_layout, LAYOUT, &mut w_layout)] {
+            let (mut w_binary, mut w_m5) = (Switch::new(binary::FEATURES), Switch::new(1000470000));
+            let keep = keep && f_binary.on != 0 && f_m5.on != 0;
+            for (on, name, w) in [(caps.reconverge, MEET, &mut w_meet), (caps.one_layout, LAYOUT, &mut w_layout), (keep, khr::maintenance5::NAME, &mut w_m5), (keep, binary::NAME, &mut w_binary)] {
                 if on {
                     names.push(name.as_ptr());
                     w.on = 1;
@@ -476,6 +492,11 @@ impl Gpu {
             let info = info.enabled_extension_names(&names);
             let dev = instance.create_device(pdev, &info, None).map_err(|e| format!("device: {e}"))?;
             let queue = dev.get_device_queue(family, 0);
+            let binaries = if keep { binary::Binaries::new(&instance, &dev, BINARIES.lock().clone()) } else { None };
+            if let Some(b) = &binaries {
+                let (n, bytes) = b.held();
+                gpu_log!(0, "compiled pipelines kept by the port: {n} ({} MiB)", bytes >> 20);
+            }
             let fault = fault::Fault::new(&instance, &dev, faults);
             let mut ty = vk::SemaphoreTypeCreateInfo::default().semaphore_type(vk::SemaphoreType::TIMELINE);
             let timeline = err("timeline", dev.create_semaphore(&vk::SemaphoreCreateInfo::default().push_next(&mut ty), None))?;
@@ -517,10 +538,16 @@ impl Gpu {
                 clean: (Mutex::new(false), Condvar::new()),
                 fault,
                 sparse,
+                binaries,
             }));
             std::thread::Builder::new().name("cleaner".into()).spawn(move || g.cleaner()).map_err(|e| e.to_string())?;
             Ok(g)
         }
+    }
+
+    /// Pipelines made from binaries the port kept, compiled and kept, compiled and not kept (`binary`); None without them.
+    pub fn binaries(&self) -> Option<[u64; 3]> {
+        self.binaries.as_ref().map(|b| b.counts.each_ref().map(|c| c.load(std::sync::atomic::Ordering::Relaxed)))
     }
 
     /// The device as the vendors' libraries want it; for nothing else.

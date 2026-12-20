@@ -117,6 +117,7 @@ fn show(w: Whole, f: gnm::tape::Frame) {
             b
         });
     }
+    let film = picture.as_ref().and_then(|i| super::film::take(i, &mut l));
     let looks = super::look::take(&mut l);
     let t = Instant::now();
     let n = match (&picture, WINDOW.lock().as_mut()) {
@@ -134,6 +135,9 @@ fn show(w: Whole, f: gnm::tape::Frame) {
     }
     if let (Some(b), Some(i)) = (taken, &picture) {
         save(b, i.desc.width, i.desc.height, n, shots);
+    }
+    if let Some(f) = film {
+        f(n);
     }
     super::look::save(looks, n);
     super::look::trace(n);
@@ -234,7 +238,9 @@ pub fn wait_frame(label: u64, want: u64) {
 /// Holds the frame back to the limit in force.
 fn pace() {
     static NEXT: Mutex<Option<Instant>> = Mutex::new(None);
-    let Some(every) = crate::hle::libs::videoout::native_interval() else {
+    let fps = crate::tune::get(crate::tune::FPS);
+    let limit = if fps > 0 { Some(Duration::from_nanos(1_000_000_000 / fps as u64)) } else { crate::hle::libs::videoout::native_interval() };
+    let Some(every) = limit else {
         *NEXT.lock() = None;
         return;
     };
@@ -368,7 +374,7 @@ fn shots(frame: u64) -> Vec<std::path::PathBuf> {
 }
 
 /// Records a copy of a picture the processor can read.
-fn capture(i: &Image) -> Result<(Submission, Buffer), String> {
+pub(super) fn capture(i: &Image) -> Result<(Submission, Buffer), String> {
     let g = core().g;
     let (w, h) = (i.desc.width, i.desc.height);
     let b = g.readback_buffer((w * h * 4) as u64)?;
