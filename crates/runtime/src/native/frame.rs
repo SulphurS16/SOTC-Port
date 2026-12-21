@@ -468,8 +468,12 @@ fn count(shown: Duration) {
 
 /// The files asked for of this frame.
 fn shots(frame: u64) -> Vec<std::path::PathBuf> {
-    use crate::hle::libs::videoout::{SHOT_BURST, SHOT_REQUEST};
+    use crate::hle::libs::videoout::{PLAYER_SHOT, SHOT_BURST, SHOT_REQUEST};
     let mut l = vec![];
+    // (The player's screenshot key, `photo::screenshot`.)
+    if PLAYER_SHOT.swap(false, Relaxed) {
+        l.extend(crate::hle::libs::videoout::player_shot_path());
+    }
     let Some(dir) = crate::run_dir() else { return l };
     if let Some(n) = SHOT_REQUEST.lock().take() {
         l.push(dir.join(format!("shot_{n}.png")));

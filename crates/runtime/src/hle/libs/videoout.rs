@@ -689,7 +689,19 @@ fn player_screenshot(b: &DisplayBuffer, flip: u64) {
         crate::warn!("screenshot of flip {flip}: no rendered image");
         return;
     };
-    let Some(p) = crate::config::try_paths() else { return };
+    let Some(path) = player_shot_path() else { return };
+    let _ = std::thread::Builder::new().name("screenshot".into()).spawn(move || {
+        let tmp = path.with_extension("png.tmp");
+        match std::fs::write(&tmp, crate::gpu::texdump::png(w, h, &px)).and_then(|_| std::fs::rename(&tmp, &path)) {
+            Ok(()) => crate::info!("screenshot: {} ({w}x{h})", path.display()),
+            Err(e) => crate::warn!("screenshot: {}: {e}", path.display()),
+        }
+    });
+}
+
+/// Where the player's next screenshot goes: `<user folder>/screenshots/SOTC_<local date and time>.png` (the folder made).
+pub fn player_shot_path() -> Option<std::path::PathBuf> {
+    let p = crate::config::try_paths()?;
     let dir = p.user.join("screenshots");
     let t = unsafe {
         let mut t: windows_sys::Win32::Foundation::SYSTEMTIME = std::mem::zeroed();
@@ -697,15 +709,15 @@ fn player_screenshot(b: &DisplayBuffer, flip: u64) {
         t
     };
     let name = format!("SOTC_{:04}-{:02}-{:02}_{:02}-{:02}-{:02}.png", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond);
-    let path = dir.join(name);
-    let _ = std::thread::Builder::new().name("screenshot".into()).spawn(move || {
-        let _ = std::fs::create_dir_all(&dir);
-        let tmp = path.with_extension("png.tmp");
-        match std::fs::write(&tmp, crate::gpu::texdump::png(w, h, &px)).and_then(|_| std::fs::rename(&tmp, &path)) {
-            Ok(()) => crate::info!("screenshot: {} ({w}x{h})", path.display()),
-            Err(e) => crate::warn!("screenshot: {}: {e}", path.display()),
-        }
-    });
+    std::fs::create_dir_all(&dir).ok()?;
+    let mut path = dir.join(&name);
+    // (Two in one second: the second gets a number.)
+    let mut k = 2;
+    while path.exists() {
+        path = dir.join(name.replace(".png", &format!("_{k}.png")));
+        k += 1;
+    }
+    Some(path)
 }
 
 fn maybe_screenshot(b: &DisplayBuffer, flip: u64, frame: u64) {

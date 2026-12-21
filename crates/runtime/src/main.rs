@@ -518,6 +518,11 @@ fn poll_control(path: &Path, offset: &mut u64) {
                 *hle::libs::videoout::SHOT_REQUEST.lock() = Some(name);
                 Ok(())
             }
+            "playershot" => {
+                // The player's screenshot key (`photo::screenshot`): into the screenshots folder beside the saves.
+                photo::screenshot();
+                Ok(())
+            }
             "shots" => {
                 // A burst: `shots <name> <count> [every]` (count <= 120).
                 let name: String = parts.next().unwrap_or("b").chars().filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-').collect();
