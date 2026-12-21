@@ -348,6 +348,9 @@ fn exposure_frame() {
 
 /// At the end of each frame.
 pub fn frame() {
+    // (The physics' longest step follows `tune physics_step` while the game runs.)
+    let ms = crate::tune::get(crate::tune::PHYSICS_STEP);
+    LONGEST.store(if ms > 0 { (ms as f32 / 1000.0).to_bits() } else { 0 }, Relaxed);
     anims_frame();
     exposure_frame();
     aa_frame();

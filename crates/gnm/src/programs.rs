@@ -154,6 +154,8 @@ pub struct Programs {
     /// Microseconds spent making pipelines: translating and finding modules, making parts; variants translated, and their
     /// microseconds.
     pub spent: [AtomicU64; 7],
+    /// Translations kept between runs.
+    pub translations: OnceLock<crate::translations::Translations>,
 }
 
 const PIXEL_PART: u8 = 0;
@@ -197,6 +199,7 @@ impl Programs {
             joined: Default::default(),
             parts_waited: AtomicUsize::new(0),
             spent: Default::default(),
+            translations: OnceLock::new(),
         }));
         let n = std::thread::available_parallelism().map_or(4, |n| n.get());
         for i in 0..(n * 3 / 4).clamp(1, 16) {
@@ -343,6 +346,11 @@ impl Programs {
             .as_ref()
     }
     /// Reads what earlier runs learned about programs' images from a file, and keeps it there.
+    /// Keeps translations in that file between runs.
+    pub fn keep_translations(&self, file: std::path::PathBuf) {
+        self.translations.set(crate::translations::Translations::open(file, &self.options)).ok();
+    }
+
     pub fn remember(&self, file: std::path::PathBuf) {
         let mut k = self.known.write();
         for l in std::fs::read_to_string(&file).unwrap_or_default().lines() {
@@ -536,7 +544,17 @@ impl Programs {
     /// Slow ones are told. (They took 17 ms on average while every one waited for the process heap's lock; 2 since.)
     fn timed(&self, p: &Program, v: &Variant, what: &str) -> Result<(Shader, Option<Module>), String> {
         let t = std::time::Instant::now();
-        let s = p.source.translate(&self.options, v)?;
+        let kept = self.translations.get().and_then(|k| Some((k, k.key(&p.source, v)?)));
+        let s = match kept.and_then(|(k, key)| k.get(key)) {
+            Some(s) => s,
+            None => {
+                let s = p.source.translate(&self.options, v)?;
+                if let Some((k, key)) = kept {
+                    k.put(key, &s);
+                }
+                s
+            }
+        };
         // (`GNM_SPIRV_HASHES=<file>`: each translation's program, variant and words' hash appended there, to see whether two runs
         // make the same words: the driver's caches know a part only by them.)
         static HASHES: OnceLock<Option<Mutex<std::fs::File>>> = OnceLock::new();

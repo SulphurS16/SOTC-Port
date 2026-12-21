@@ -15,6 +15,7 @@ pub mod tape;
 pub mod textures;
 pub mod tiling;
 pub mod trail;
+pub mod translations;
 pub mod watch;
 
 pub use context::{Context, Counts, Slot};

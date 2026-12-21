@@ -74,3 +74,16 @@ impl Source {
         Ok((shape, class))
     }
 }
+
+impl Source {
+    pub(crate) fn put(&self, w: &mut crate::keep::W) {
+        crate::keep::put_image(w, &self.image);
+        for p in &self.words {
+            crate::keep::put_prov(w, p);
+        }
+    }
+    pub(crate) fn get(r: &mut crate::keep::R) -> Option<Source> {
+        use crate::keep::*;
+        Some(Source { image: get_image(r)?, words: [get_prov(r, 0)?, get_prov(r, 0)?] })
+    }
+}

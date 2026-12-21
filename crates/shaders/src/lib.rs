@@ -14,6 +14,7 @@
 
 mod emit;
 pub mod program;
+pub mod keep;
 pub use emit::{Class, Shape};
 pub use program::{Parameter, Program, Stage};
 

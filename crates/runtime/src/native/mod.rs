@@ -82,6 +82,13 @@ pub fn start(title: Option<&str>) -> Result<(), String> {
     let core = gnm::Core::new(g, window(memory::START)..=window(memory::CARD_END))?;
     CORE.set(core).map_err(|_| "started twice")?;
     core.programs.remember(cache.with_file_name("native-images.txt"));
+    if std::env::var("SOTC_KEEP_TRANSLATIONS").map_or(true, |v| v != "0") {
+        let t = std::time::Instant::now();
+        core.programs.keep_translations(cache.with_file_name("native-translations.bin"));
+        if let Some(k) = core.programs.translations.get() {
+            crate::info!("native: {} translations kept from earlier runs ({} ms)", k.len(), t.elapsed().as_millis());
+        }
+    }
     // (Made again at the start, before draws need them: places seen before don't wait for pipelines.)
     core.programs.keep_pipelines(cache.with_file_name("native-pipelines.txt"));
     memory::hold(core)?;
@@ -154,6 +161,13 @@ pub fn stop() {
         crate::info!("native: by kind, found/compiled: whole {}/{}, vertex input {}/{}, before the rasterizer {}/{}, pixel programs {}/{}, targets and blending {}/{}", k[0], k[1], k[2], k[3], k[4], k[5], k[6], k[7], k[8], k[9]);
         if let Some([kept, new, not]) = c.g.binaries() {
             crate::info!("native: pipelines made from kept binaries {kept}, compiled and kept {new}, compiled without {not}");
+        }
+        if let Some(k) = c.programs.translations.get() {
+            let [found, new, us] = [0, 1, 2].map(|i| k.counts[i].load(std::sync::atomic::Ordering::Relaxed));
+            match k.save() {
+                Ok((n, size)) => crate::info!("native: translations: {found} kept ones read ({} ms), {new} translated; {n} added, {} MiB", us / 1000, size >> 20),
+                Err(e) => crate::warn!("native: translations aren't kept: {e}"),
+            }
         }
         let d = c.g.cache_data();
         let path = crate::config::paths().pipeline_cache().with_file_name("native-pipelines.bin");

@@ -135,3 +135,50 @@ impl Reach {
         all
     }
 }
+
+impl Reach {
+    pub(crate) fn put(&self, w: &mut crate::keep::W) {
+        use crate::keep::*;
+        w.len(self.buffers.len());
+        for m in &self.buffers {
+            put_prov(w, &m.base[0]);
+            put_prov(w, &m.base[1]);
+            put_prov(w, &m.records);
+            match m.part {
+                Some((a, b)) => {
+                    w.u8(1);
+                    w.u32(a);
+                    w.u32(b);
+                }
+                None => w.u8(0),
+            }
+            put_how(w, m.how);
+        }
+        w.len(self.images.len());
+        for (p, h) in &self.images {
+            put_prov(w, p);
+            put_how(w, *h);
+        }
+        w.len(self.tables.len());
+        for (p, a, b) in &self.tables {
+            put_ptr(w, p);
+            w.u32(*a);
+            w.u32(*b);
+        }
+        w.u8(self.unknown as u8);
+    }
+    pub(crate) fn get(r: &mut crate::keep::R) -> Option<Reach> {
+        use crate::keep::*;
+        let buffers = (0..r.len()?)
+            .map(|_| {
+                let base = [get_prov(r, 0)?, get_prov(r, 0)?];
+                let records = get_prov(r, 0)?;
+                let part = if r.bool()? { Some((r.u32()?, r.u32()?)) } else { None };
+                Some(Memory { base, records, part, how: get_how(r)? })
+            })
+            .collect::<Option<Vec<_>>>()?;
+        let images = (0..r.len()?).map(|_| Some((get_prov(r, 0)?, get_how(r)?))).collect::<Option<Vec<_>>>()?;
+        let tables = (0..r.len()?).map(|_| Some((get_ptr(r, 0)?, r.u32()?, r.u32()?))).collect::<Option<Vec<_>>>()?;
+        Some(Reach { buffers, images, tables, unknown: r.bool()? })
+    }
+}
