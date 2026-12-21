@@ -2513,8 +2513,10 @@ pub const INPUT_HZ: usize = 389;
 pub const FRAME_WAITS: usize = 390;
 /// (Trial, off) the temporal anti-aliasing's shares set as if its history lasted as long as at so many frames a second (`SOTC_AA_HZ`, 0: as the game does; `bytime`).
 pub const AA_HZ: usize = 391;
+/// The exposure's ring of brightness takes one value per 1/n s of the game's time (`SOTC_EXPOSURE_HZ`, 60; 0: one a frame; `bytime`).
+pub const EXPOSURE_HZ: usize = 392;
 
-const TABLE: [(&str, &str, i64); 392] = [
+const TABLE: [(&str, &str, i64); 393] = [
     ("inbatch", "SOTC_INBATCH_WAITS", 1),
     ("batch_max", "SOTC_BATCH_MAX", 128),
     ("batch_idle", "SOTC_BATCH_IDLE", 64),
@@ -2907,6 +2909,7 @@ const TABLE: [(&str, &str, i64); 392] = [
     ("input_hz", "SOTC_INPUT_HZ", 60),
     ("frame_waits", "SOTC_FRAME_WAITS", 60),
     ("aa_hz", "SOTC_AA_HZ", 0),
+    ("exposure_hz", "SOTC_EXPOSURE_HZ", 60),
 ];
 const UNSET: i64 = i64::MIN;
 static VALUES: [AtomicI64; TABLE.len()] = [const { AtomicI64::new(UNSET) }; TABLE.len()];

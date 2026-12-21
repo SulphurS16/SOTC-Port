@@ -107,6 +107,10 @@ pub fn install(p: &mut crate::patch::Patcher) {
     let ms = crate::tune::get(crate::tune::PHYSICS_STEP);
     LONGEST.store(if ms > 0 { (ms as f32 / 1000.0).to_bits() } else { 0 }, Release);
     NOMINAL_AT.store(p.base + NOMINAL, Release);
+    match p.detour(EXPOSURE_ADVANCE.0, EXPOSURE_ADVANCE.1, exposure_code) {
+        Ok(_) => {}
+        Err(e) => crate::warn!("by time: the exposure's ring not detoured: {e}"),
+    }
     match p.detour(STEP.0, STEP.1, step_code) {
         Ok(t) => crate::info!("by time: the frame step +{:#x} detoured to {t:#x} (pretend)", STEP.0),
         Err(e) => crate::warn!("by time: the frame step not detoured: {e}"),
@@ -284,8 +288,66 @@ fn aa_frame() {
     }
 }
 
+// --- The eye's getting used to light -----------------------------------------------------------------------------------------------
+
+/// `ComputeExposure` (0xb3590) has a program (exposurecontrol) write each frame's brightness into a ring at the frame's number mod N and
+/// expose for the mean of the ring: N = main+0x160445c, 64 (at most 128), the number at main object +0x300, advanced once a frame at
+/// 0xb3fb8. 64 frames are 2.1 s at 30 frames a second, 1.07 s at 60, 0.3 s at 210: the eye got used to light seven times as fast at 210 as
+/// at 30. Here the number advances once per 1/60 s of the game's time (`SOTC_EXPOSURE_HZ`, 60; 0: once a frame, as the game does), so the
+/// ring holds a brightness per 1/60 s; below 60 frames a second the ring is shortened instead (32 at 30). Either way it spans 64/60 s.
+const EXPOSURE_ADVANCE: (u64, &[u8]) = (0xb3fb8, &[0x41, 0xFF, 0x87, 0x00, 0x03, 0x00, 0x00]);
+const EXPOSURE_RING: u64 = 0x160445c;
+static EXPOSURE_HOLD: AtomicU32 = AtomicU32::new(0);
+/// The exposure's object (r15 at 0xb3fb8), for `pretend pad`.
+static EXPOSURE_OBJECT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn exposure_code(at: u64) -> Result<Vec<u8>, String> {
+    use iced_x86::code_asm::*;
+    let ef = |e: IcedError| e.to_string();
+    let mut a = CodeAssembler::new(64).map_err(ef)?;
+    let mut go = a.create_label();
+    a.push(rax).map_err(ef)?;
+    a.mov(rax, &EXPOSURE_OBJECT as *const std::sync::atomic::AtomicU64 as u64).map_err(ef)?;
+    a.mov(qword_ptr(rax), r15).map_err(ef)?;
+    a.mov(rax, &EXPOSURE_HOLD as *const AtomicU32 as u64).map_err(ef)?;
+    a.cmp(dword_ptr(rax), 0).map_err(ef)?;
+    a.je(go).map_err(ef)?;
+    // (Held: taken back before the game's own `inc`.)
+    a.dec(dword_ptr(r15 + 0x300)).map_err(ef)?;
+    a.set_label(&mut go).map_err(ef)?;
+    a.pop(rax).map_err(ef)?;
+    a.assemble(at).map_err(ef)
+}
+
+fn exposure_frame() {
+    static OWED: AtomicU32 = AtomicU32::new(0);
+    static RING: AtomicU32 = AtomicU32::new(0);
+    let hz = crate::tune::get(crate::tune::EXPOSURE_HZ);
+    let step = f32::from_bits(TAKEN.load(Relaxed));
+    let at = NOMINAL_AT.load(Acquire);
+    if hz <= 0 || !(step > 0.0) || at == 0 {
+        EXPOSURE_HOLD.store(0, Relaxed);
+        return;
+    }
+    let ring = (at - NOMINAL + EXPOSURE_RING) as *mut u32;
+    // SAFETY: the game's global, an int.
+    unsafe {
+        if RING.load(Relaxed) == 0 {
+            RING.store((*ring).clamp(1, 128), Relaxed);
+        }
+        let n = RING.load(Relaxed) as f32;
+        let ticks = step * hz as f32;
+        *ring = if ticks > 1.0 { (n / ticks).round().clamp(1.0, n) as u32 } else { n as u32 };
+    }
+    let owed = f32::from_bits(OWED.load(Relaxed)) + step * hz as f32;
+    let advance = owed >= 1.0;
+    OWED.store((if advance { owed - 1.0 } else { owed }).min(1.0).to_bits(), Relaxed);
+    EXPOSURE_HOLD.store(!advance as u32, Relaxed);
+}
+
 /// At the end of each frame.
 pub fn frame() {
+    exposure_frame();
     aa_frame();
     often_frame();
     track_frame();
@@ -513,6 +575,11 @@ pub fn pad() {
     // SAFETY: the game's globals.
     let (a, b) = unsafe { (*((base + 0x3014078) as *const [u32; 8]), *((base + 0x30140f8) as *const [u32; 8])) };
     crate::info!("by time: pad holds {a:?} {b:?}");
+    let o = EXPOSURE_OBJECT.load(Relaxed);
+    if o != 0 && crate::mem::readable(o + 0x300, 4) {
+        // SAFETY: checked readable; the exposure's frame number and the ring's length.
+        crate::info!("by time: exposure number {} ring {}", unsafe { *((o + 0x300) as *const u32) }, unsafe { *((base + EXPOSURE_RING) as *const u32) });
+    }
     // SAFETY: a global of the game's: the gameplay's step (grip, health, the cloth's damping use it).
     crate::info!("by time: the gameplay's step (main+0x325de90) {}", unsafe { *((base + 0x325de90) as *const f32) });
     // The renderer's frame records (a ring of 8 of 0x11b0 bytes at [[main+0x2edf140]+0x10], the frame's number at +8): the last one's
