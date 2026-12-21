@@ -2508,8 +2508,11 @@ pub const PRETEND: usize = 387;
 pub const PHYSICS_STEP: usize = 388;
 /// The pads sampled so many times a second of the game's time (`SOTC_INPUT_HZ`, 60; 0: once a frame, as the game does; `bytime`).
 pub const INPUT_HZ: usize = 389;
+/// Waits of the game's tasks for n > 1 frames last n frames at so many a second of the game's time (`SOTC_FRAME_WAITS`, 60; 0: n frames;
+/// `bytime`).
+pub const FRAME_WAITS: usize = 390;
 
-const TABLE: [(&str, &str, i64); 390] = [
+const TABLE: [(&str, &str, i64); 391] = [
     ("inbatch", "SOTC_INBATCH_WAITS", 1),
     ("batch_max", "SOTC_BATCH_MAX", 128),
     ("batch_idle", "SOTC_BATCH_IDLE", 64),
@@ -2900,6 +2903,7 @@ const TABLE: [(&str, &str, i64); 390] = [
     ("pretend", "SOTC_PRETEND", 0),
     ("physics_step", "SOTC_PHYSICS_STEP", 34),
     ("input_hz", "SOTC_INPUT_HZ", 60),
+    ("frame_waits", "SOTC_FRAME_WAITS", 60),
 ];
 const UNSET: i64 = i64::MIN;
 static VALUES: [AtomicI64; TABLE.len()] = [const { AtomicI64::new(UNSET) }; TABLE.len()];

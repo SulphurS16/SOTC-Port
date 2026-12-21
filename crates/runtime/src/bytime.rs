@@ -10,6 +10,28 @@ use std::sync::atomic::{AtomicU32, Ordering::*};
 
 crate::native::patch::own! {
     input_sample(also): 0x57bd20, fn(u32), input_sample;
+    wait_frames(also): 0x7472f0, fn(i32), wait_frames;
+}
+
+/// A task of the game's that waits n frames (0x7472f0: yields to the scheduler n times) waits as long as n frames last at 60 a second
+/// (`SOTC_FRAME_WAITS`, 60; 0: n frames, as the game does). 58 of its 64 callers wait one frame (loops that run once a frame: left as they
+/// are); the others are steps of scripted sequences: the event demos' manager starts a fade of 0.4 s and goes on after 20 frames (0x836560),
+/// others wait 30 and 50 frames (0x7e9ca0, 0x7df1c0, 0x7df2e0), two a number they work out (0x6e9ed0, 0x7524c0). At 210 frames a second 20
+/// frames are a tenth of a second. The task yields a frame at a time until the game's time has gone on by n/60 s.
+extern "sysv64" fn wait_frames(n: i32) {
+    let Some(f) = own::wait_frames() else { return };
+    let hz = crate::tune::get(crate::tune::FRAME_WAITS);
+    if n <= 1 || hz <= 0 {
+        return f(n);
+    }
+    let want = n as f32 / hz as f32 - 1e-4;
+    let (mut t, mut k) = (0.0f32, 0);
+    while t < want && k < n * 40 {
+        f(1);
+        let step = f32::from_bits(TAKEN.load(Relaxed));
+        t += if step > 0.0 { step } else { 1.0 / hz as f32 };
+        k += 1;
+    }
 }
 
 /// The step the game took last, as `f32` bits (written by the frame step's detour).
@@ -450,4 +472,17 @@ pub fn pad() {
     // SAFETY: the game's globals.
     let (a, b) = unsafe { (*((base + 0x3014078) as *const [u32; 8]), *((base + 0x30140f8) as *const [u32; 8])) };
     crate::info!("by time: pad holds {a:?} {b:?}");
+    // The renderer's frame records (a ring of 8 of 0x11b0 bytes at [[main+0x2edf140]+0x10], the frame's number at +8): the last one's
+    // +0xd50, the fur's step (0x18cc4d, kept between 1 and 50 ms), and the wind's strength at +0x1154.
+    // SAFETY: read only where readable.
+    unsafe {
+        let r = *((base + 0x2edf140) as *const u64);
+        if crate::mem::readable(r, 0x18) {
+            let (n, ring) = (*((r + 8) as *const i32), *((r + 0x10) as *const u64));
+            let at = ring + ((n + 7).rem_euclid(8) as u64) * 0x11b0;
+            if crate::mem::readable(at, 0x11b0) {
+                crate::info!("by time: frame record {n}: +0xd50 {}, wind {}", *((at + 0xd50) as *const f32), *((at + 0x1154) as *const f32));
+            }
+        }
+    }
 }
