@@ -160,7 +160,13 @@ extern "sysv64" fn draw(list: u64, draws: u64, layer: u32, params: u64) {
             match &known[i] {
                 Some((then, l)) if *then == now => {
                     if let Some(c) = of(rc) {
-                        l.iter().for_each(|p| c.draw_again(p, arguments));
+                        if DIRECT.load(std::sync::atomic::Ordering::Relaxed) {
+                            // (A trial: drawn whatever the card says, without its arguments.)
+                            let ix: u64 = rd(list + INDICES);
+                            l.iter().for_each(|p| c.draw_given(p, (ix >> 32) as u32, ix as u32, 1));
+                        } else {
+                            l.iter().for_each(|p| c.draw_again(p, arguments));
+                        }
                     }
                 }
                 _ => {
@@ -180,6 +186,8 @@ extern "sysv64" fn draw(list: u64, draws: u64, layer: u32, params: u64) {
 }
 /// The decals left out, to measure what they cost (`native without decals`; tests only).
 pub static OFF: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Drawn with arguments of the processor's, not the card's (`native without indirect`; a trial of what reading them costs).
+pub static DIRECT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 fn without() -> bool {
     OFF.load(std::sync::atomic::Ordering::Relaxed)
 }

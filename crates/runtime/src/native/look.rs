@@ -96,7 +96,9 @@ pub fn control(line: &str) {
         Some("without") => match w.next() {
             Some("decals") => super::decals::OFF.store(true, Relaxed),
             Some("empty") => super::statics::TRIAL.store(true, Relaxed),
+            Some("indirect") => super::decals::DIRECT.store(true, Relaxed),
             _ => {
+                super::decals::DIRECT.store(false, Relaxed);
                 super::decals::OFF.store(false, Relaxed);
                 super::statics::TRIAL.store(false, Relaxed);
             }

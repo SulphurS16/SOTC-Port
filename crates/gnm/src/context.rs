@@ -871,6 +871,24 @@ impl Context {
         self.step(Some((arguments, 5)), |s| format!("a draw again with {}", s.drawn_with()));
     }
 
+    /// A draw as it was before, with its arguments given here (`draw_again` without the card's word on them; trials).
+    pub fn draw_given(&mut self, p: &Prepared, count: u32, first: u32, instances: u32) {
+        if (self.wait || self.targets_changed || !self.in_pass) && !self.begin_pass() {
+            return self.lose("a draw");
+        }
+        self.place(p.pipeline, &p.raster);
+        (self.index, self.wide) = p.indices;
+        if !self.indices() {
+            return self.lose("a draw");
+        }
+        let (c, told) = (&mut self.tape, &mut self.told);
+        Self::words(c, told, 0, &p.user[0][..p.registers[0]]);
+        Self::words(c, told, 1, &p.user[1][..p.registers[1]]);
+        self.counts.draws += 1;
+        c.draw_indexed(count, instances, first, 0);
+        self.stand();
+    }
+
     pub fn draw_indexed(&mut self, first: u32, count: u32) {
         if let Some(a) = self.by {
             let before = std::mem::replace(&mut self.arguments, a);
