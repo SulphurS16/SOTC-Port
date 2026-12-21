@@ -651,7 +651,14 @@ impl Context {
             self.key_changed = true;
         }
         if p.size.0 == u32::MAX {
-            return false;
+            // No targets at all: draws whose pixel programs write memory themselves (the wetness of things, `UpdateWetItems`:
+            // five a frame at the plain, left out until 2026-12-21). The pass is as large as the viewport.
+            let v = self.viewport;
+            let (w, h) = ((v.x + v.width).ceil(), (v.y + v.height).ceil());
+            if !(w >= 1.0 && h >= 1.0) {
+                return false;
+            }
+            p.size = ((w as u32).min(16384), (h as u32).min(16384), 1);
         }
         self.area = p.size;
         self.counts.passes += 1;

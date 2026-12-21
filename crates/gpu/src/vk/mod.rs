@@ -65,13 +65,16 @@ pub struct Gpu {
     pub(crate) binaries: Option<binary::Binaries>,
 }
 
-/// Pipeline caches, kept in one file: NVIDIA's driver holds about 655 MiB in one cache and lets the oldest go for anything new
+/// Pipeline caches, kept in one file: NVIDIA's driver holds a limited amount in one cache and lets the oldest go for anything new
 /// (2026-12-21, `gnm/examples/partcache.rs`: with the game's 654 MiB cache 20,000 parts were compiled again, 23 ms each, and the file
-/// grew by 1 MiB; every start compiled some 15,000 parts). Spread over several, each stays below that.
-pub const CACHES: usize = 8;
+/// grew by 1 MiB; every start compiled some 15,000 parts). Spread over several, each stays below that. With eight, each held 61 to 65.5
+/// MiB, 509.5 MiB in all, after a day of runs: the pipelines a start makes from the store came to more, the oldest were let go at every
+/// start, and from one run to the next starts compiled 6,000 to 16,000 parts again (runs 20261221-051943 to -052819). Thirty-two hold
+/// up to about 2 GiB.
+pub const CACHES: usize = 32;
 /// Bytes of pipeline caches read at the start (0: a first start, or the driver changed).
 pub static CACHE_READ: AtomicU64 = AtomicU64::new(0);
-const CACHES_MAGIC: &[u8; 8] = b"SOTCPC08";
+const CACHES_MAGIC: &[u8; 8] = b"SOTCPC32";
 
 /// Several caches' data in one file: the magic, then each one's length (u64) and data. Anything else is no cache (one of an older
 /// build, kept in one piece, is let go: it was full).
