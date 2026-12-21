@@ -27,6 +27,7 @@ mod sampler;
 mod tune;
 mod ehframe;
 mod envmon;
+mod overlay;
 mod exception;
 mod faulthost;
 mod gpu;

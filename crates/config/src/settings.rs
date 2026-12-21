@@ -484,6 +484,8 @@ pub struct Settings {
     pub filter: Filter,
     pub frame_cap: FrameCap,
     pub frame_limit: FrameLimit,
+    /// The performance overlay in a corner of the picture (native renderer): frame rate, 1 % low, frame time, load.
+    pub perf_overlay: bool,
     pub new_shaders: NewShaders,
     pub low_latency: LowLatency,
     pub button_prompts: ButtonPrompts,
@@ -545,6 +547,7 @@ impl Default for Settings {
             filter: Filter::Smooth,
             frame_cap: FrameCap::Game,
             frame_limit: FrameLimit::Display,
+            perf_overlay: false,
             // (Skip: on a first play, waiting for each new effect's compile
             // made a walk at Valus present 42 frames in 75 s against 139 --
             // run 20261102-023511.)
@@ -622,6 +625,10 @@ frame_cap = game
 # speed at any rate): display = the display's refresh rate; none = no limit;
 # or a number of frames a second, 20 to 1000.
 frame_limit = display
+# The performance overlay (native renderer): on = frames a second, the 1 % low,
+# the frame time and the processor's and the graphics card's load in the top
+# left corner; off = none.
+perf_overlay = off
 # The first time the game shows an effect, its shader is compiled: skip =
 # the frame is drawn without that effect meanwhile (no pause, the effect may
 # be missing for a moment; effects whose results the game reads are always
@@ -816,6 +823,11 @@ impl Settings {
                     Some(n) => s.sharpening = n,
                     None => errs.push(bad("0-100")),
                 },
+                "perf_overlay" => match lv.as_str() {
+                    "on" | "yes" | "1" => s.perf_overlay = true,
+                    "off" | "no" | "0" => s.perf_overlay = false,
+                    _ => errs.push(bad("on or off")),
+                },
                 "hdr" => match lv.as_str() {
                     "auto" | "on" => s.hdr = true,
                     "off" => s.hdr = false,
@@ -971,6 +983,7 @@ impl Settings {
             FrameLimit::Fps(n) => n.to_string(),
         };
         f.set("frame_limit", &limit);
+        f.set("perf_overlay", if self.perf_overlay { "on" } else { "off" });
         f.set("new_shaders", match self.new_shaders {
             NewShaders::Wait => "wait",
             NewShaders::Skip => "skip",

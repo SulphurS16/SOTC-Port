@@ -114,7 +114,14 @@ fn power() -> String {
 
 /// Logs one environment line (the first call only primes the counters).
 pub fn report() {
+    measure(true);
+}
+
+fn measure(log: bool) {
     let mut g = STATE.lock();
+    if !log && g.as_ref().is_some_and(|x| x.2.elapsed() < std::time::Duration::from_secs(1)) {
+        return;
+    }
     if g.is_none() {
         let mut q: PDH_HQUERY = unsafe { std::mem::zeroed() };
         if unsafe { PdhOpenQueryW(std::ptr::null(), 0, &mut q) } != 0 {
@@ -154,5 +161,19 @@ pub fn report() {
     *last_cpu = cpu;
     *last_t = std::time::Instant::now();
     let power = power();
+    *LOAD.lock() = Some((ours, gpu_3d(pdh.gpu).map_or(f64::NAN, |(o, _)| o)));
+    if !log {
+        return;
+    }
     crate::info!("env: machine CPU load {load:.0}%, CPU performance {perf:.0}% of nominal, this process {ours:.0}% of {cores} logical CPUs{gpu}{thermal}{power}");
+}
+
+/// The last report's load for the performance overlay: this process's share of the processor (of all its threads) and of the
+/// graphics card's 3D engine, percent.
+static LOAD: parking_lot::Mutex<Option<(f64, f64)>> = parking_lot::Mutex::new(None);
+
+/// The load the overlay shows (`overlay`): measured now if a second has passed since the last measure.
+pub fn load() -> Option<(f64, f64)> {
+    measure(false);
+    *LOAD.lock()
 }

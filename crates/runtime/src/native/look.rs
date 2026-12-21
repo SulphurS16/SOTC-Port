@@ -87,6 +87,12 @@ pub fn control(line: &str) {
         // What every thread does over a few frames, into timeline.txt.
         Some("timeline") => super::timeline::take(w.next().and_then(|v| v.parse().ok()).unwrap_or(80), false),
         Some("jobs") => super::timeline::take(w.next().and_then(|v| v.parse().ok()).unwrap_or(80), true),
+        // window NAME: the window's own image as shown (the overlay on it), into window_NAME.png.
+        Some("window") => {
+            if let Some(d) = crate::run_dir() {
+                *super::frame::WINDOW_SHOT.lock() = Some(d.join(format!("window_{}.png", w.next().unwrap_or("shot"))));
+            }
+        }
         // film NAME EVERY COUNT [PART]: pictures of every EVERY-th frame, PART times smaller, into film_NAME.raw (`film`).
         Some("film") => {
             let name = w.next().unwrap_or("f").to_string();

@@ -16,6 +16,9 @@ struct Window {
     sync: Present,
 }
 static WINDOW: Mutex<Option<Window>> = Mutex::new(None);
+/// A picture of the window's image asked for (`native window`), and one taken in the frame being handed over.
+pub(super) static WINDOW_SHOT: Mutex<Option<std::path::PathBuf>> = Mutex::new(None);
+static SHOT_TAKEN: Mutex<Option<(Buffer, u32, u32, bool, std::path::PathBuf)>> = Mutex::new(None);
 
 /// Shows frames in a window from now on.
 pub fn show_in(surface: Surface, size: (u32, u32), sync: Present) -> Result<(), String> {
@@ -192,18 +195,97 @@ fn present(w: &mut Window, picture: &Arc<Image>, mut l: Vec<Submission>) -> u64 
             let a = Region { mip: 0, layer: 0, layers: 1, offset: [0; 3], size: [pw, ph, 1] };
             let b = Region { mip: 0, layer: 0, layers: 1, offset: [x as i32, y as i32, 0], size: [dw, dh, 1] };
             c.blit(picture, &a, to, &b, true);
-            c.image(to, Access::CopyTo, Access::Present);
+            if crate::overlay::on() {
+                overlay(&mut c, to, w.chain.height);
+            }
+            // (`native window NAME`: the window's image as shown, for tests.)
+            let mut from = Access::CopyTo;
+            if let Some(f) = WINDOW_SHOT.lock().take() {
+                let (ww, wh) = (w.chain.width, w.chain.height);
+                if let Ok(b) = core().g.readback_buffer((ww * wh * 4) as u64) {
+                    c.image(to, Access::CopyTo, Access::CopyFrom);
+                    c.barriers();
+                    c.copy_from_image(to, &Region { mip: 0, layer: 0, layers: 1, offset: [0; 3], size: [ww, wh, 1] }, &b, 0, false);
+                    c.buffers(Access::CopyTo, Access::All);
+                    from = Access::CopyFrom;
+                    *SHOT_TAKEN.lock() = Some((b, ww, wh, to.desc.format == gnm::gpu::Format::BGRA8, f));
+                }
+            }
+            c.image(to, from, Access::Present);
             l.push(c.finish());
         }
         Err(e) => crate::error!("native: {e}"),
     }
     let n = core().submit(l, &[next.wait], Some(next.signal));
+    if let Some((b, ww, wh, bgra, f)) = SHOT_TAKEN.lock().take() {
+        std::thread::spawn(move || {
+            if n == 0 || !core().g.wait(n) {
+                return;
+            }
+            // SAFETY: the card is done with the buffer: four bytes a pixel.
+            let s = unsafe { std::slice::from_raw_parts(b.ptr(), (ww * wh * 4) as usize) };
+            let px: Vec<u8> = s.chunks(4).flat_map(|p| if bgra { [p[2], p[1], p[0], 255] } else { [p[0], p[1], p[2], 255] }).collect();
+            match std::fs::write(&f, crate::gpu::texdump::png(ww, wh, &px)) {
+                Ok(()) => crate::info!("window picture written: {}", f.display()),
+                Err(e) => crate::warn!("window picture {}: {e}", f.display()),
+            }
+        });
+    }
     match w.chain.present(next) {
         Ok(true) => {}
         Ok(false) => crate::gpu::vk::window::RESIZED.store(true, SeqCst),
         Err(e) => crate::error!("native: {e}"),
     }
     n
+}
+
+/// The performance overlay's pixels (`crate::overlay`), new twice a second into the next of a few buffers (frames still being drawn
+/// read the others), copied into the top left corner of the window's image.
+fn overlay(c: &mut gnm::gpu::Commands, to: &Image, height: u32) {
+    struct Ring {
+        bufs: Vec<Buffer>,
+        k: usize,
+        size: (u32, u32),
+    }
+    static RING: Mutex<Option<Ring>> = Mutex::new(None);
+    const MOST: u64 = 1 << 20;
+    let order = match to.desc.format {
+        gnm::gpu::Format::BGRA8 => [2, 1, 0, 3],
+        gnm::gpu::Format::RGBA8 => [0, 1, 2, 3],
+        _ => return,
+    };
+    let mut g = RING.lock();
+    let (lines, new) = crate::overlay::lines();
+    if lines.is_empty() {
+        return;
+    }
+    if g.is_none() {
+        let bufs: Result<Vec<Buffer>, String> = (0..4).map(|_| core().g.upload_buffer(MOST)).collect();
+        match bufs {
+            Ok(bufs) => *g = Some(Ring { bufs, k: 0, size: (0, 0) }),
+            Err(e) => {
+                crate::warn!("native: the overlay: {e}");
+                crate::overlay::set(false);
+                return;
+            }
+        }
+    }
+    let r = g.as_mut().unwrap();
+    if new || r.size.0 == 0 {
+        let (w, h, px) = crate::overlay::draw(&lines, (height / 450).max(1), order);
+        if px.len() as u64 > MOST || w > to.desc.width || h > to.desc.height {
+            return;
+        }
+        r.k = (r.k + 1) % r.bufs.len();
+        // SAFETY: the buffer is mapped and MOST bytes long; frames that read it were handed over three renewals ago.
+        unsafe { std::ptr::copy_nonoverlapping(px.as_ptr(), r.bufs[r.k].ptr(), px.len()) };
+        r.size = (w, h);
+    }
+    let m = (height / 90).max(4) as i32;
+    c.image(to, Access::CopyTo, Access::CopyTo);
+    c.barriers();
+    let region = Region { mip: 0, layer: 0, layers: 1, offset: [m, m, 0], size: [r.size.0, r.size.1, 1] };
+    c.copy_to_image(&r.bufs[r.k], 0, r.size.0, r.size.1, to, &region, false);
 }
 
 /// Waits, sleeping, until the card has finished the frame before the one just ended (the game's own wait spins): what that one
@@ -308,6 +390,7 @@ fn count(shown: Duration) {
     let waited = (p.waited.0.load(Relaxed), p.waited.1.load(Relaxed));
     let s = s.get_or_insert_with(|| Second { began: now, last: now, frames: vec![], shown: Duration::ZERO, counts: c, waited });
     s.frames.push((now - s.last).as_secs_f32() * 1e3);
+    crate::overlay::frame((now - s.last).as_secs_f32() * 1e3);
     s.last = now;
     s.shown += shown;
     s.counts = c;
