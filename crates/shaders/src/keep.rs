@@ -343,3 +343,46 @@ impl Fnv {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn provenances_come_back() {
+        let p = Ptr::Mem(Arc::new(Ptr::User(2)), 0x30);
+        let list = [
+            Prov::Unknown,
+            Prov::User(7),
+            Prov::Const(0xdead_beef),
+            Prov::Mem(p.clone(), 0x10),
+            Prov::PtrLo(Ptr::Abs(0x1234_5678_9abc), 4),
+            Prov::PtrHi(Ptr::Pair(Arc::new((Prov::User(4), Prov::Const(5)))), 8),
+            Prov::Op(SOp::BfeU, Arc::new((Prov::Mem(p.clone(), 0), Prov::Const(0x40010)))),
+            Prov::DynLo(Arc::new(Prov::User(1))),
+            Prov::DynHi(Arc::new((Prov::User(1), Prov::Mem(p, 4)))),
+        ];
+        let mut w = W::default();
+        for x in &list {
+            put_prov(&mut w, x);
+        }
+        let mut r = R::new(&w.0);
+        for x in &list {
+            assert_eq!(get_prov(&mut r, 0).as_ref(), Some(x));
+        }
+        assert!(r.done());
+    }
+
+    #[test]
+    fn nonsense_is_refused() {
+        // (A count larger than the bytes left, a kind that doesn't exist, bytes cut short.)
+        assert!(Shader::from_bytes(&[0xff; 7]).is_none());
+        assert!(get_prov(&mut R::new(&[9]), 0).is_none());
+        assert!(get_prov(&mut R::new(&[3, 1]), 0).is_none());
+        let mut deep = vec![];
+        for _ in 0..200 {
+            deep.extend_from_slice(&[7]);
+        }
+        assert!(get_prov(&mut R::new(&deep), 0).is_none());
+    }
+}
