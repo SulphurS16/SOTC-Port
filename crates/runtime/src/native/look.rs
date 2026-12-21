@@ -26,7 +26,7 @@ pub fn control(line: &str) {
             core().textures.each(|i, t| {
                 if t.name.contains(name) && (name.is_empty() || !t.name.starts_with("a file's")) {
                     let d = t.image.desc;
-                    crate::info!("native: texture {i} (#{:#x}) {}: {}x{}x{} layers {} mips {} {:?} (seen as {:?}, level {}, layers {}..{}) {:?}", t.slots.first, t.name, d.width, d.height, d.depth, d.layers, d.mips, d.format, t.format, t.t.first_mip, t.t.first_layer, t.t.last_layer, t.use_);
+                    crate::info!("native: texture {i} (#{:#x}) {} at {:#x}: {}x{}x{} layers {} mips {} {:?} (seen as {:?}, level {}, layers {}..{}) {:?}", t.slots.first, t.name, t.t.address, d.width, d.height, d.depth, d.layers, d.mips, d.format, t.format, t.t.first_mip, t.t.first_layer, t.t.last_layer, t.use_);
                 }
             });
         }
