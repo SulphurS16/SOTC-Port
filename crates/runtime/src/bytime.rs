@@ -106,10 +106,13 @@ const STEP: (u64, &[u8]) = (0x25ce37, &[0xC5, 0xFA, 0x11, 0x53, 0x2C]);
 /// both ways of starting, 0x2551ee and 0x255631). Its table has room for six (0x40 + 0x90 a worker up to the count at +0x3a0; the
 /// idle code clears six slots at +0xd88); the mask only names threads here, which run where the system puts them.
 pub fn workers(p: &mut crate::patch::Patcher) {
-    let mut n = crate::tune::get(crate::tune::JOB_WORKERS);
-    if n <= 0 {
-        n = std::thread::available_parallelism().map_or(8, |x| x.get()) as i64 / 2;
-    }
+    // (Four, the game's own, unless asked: with six, two long tours of the colossi stuck on the loading screen of the fifteenth,
+    // the loading thread waiting on the job system again and again with the workers idle (runs 20261221-041359, -055118); the
+    // one with four went through. Not measured to be faster either.)
+    let n = match crate::tune::get(crate::tune::JOB_WORKERS) {
+        n if n > 0 => n,
+        _ => 4,
+    };
     let n = n.clamp(1, 6) as u32;
     let mask = ((1u32 << n) - 1) << 1;
     for at in [0x2551ee + 2, 0x255631 + 2] {

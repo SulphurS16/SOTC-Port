@@ -562,7 +562,10 @@ impl Context {
         let name = |s: usize| self.stages[s].program.map_or("-".into(), |p| p.name.replace("a program ", ""));
         let t: Vec<String> = self.colors.iter().flatten().map(|t| format!("{}{}", t.texture.name, if t.layer + t.mip > 0 { format!("[{} {}]", t.mip, t.layer) } else { String::new() })).collect();
         let d = self.depth.as_ref().map_or(String::new(), |t| format!(" depth {}[{}]", t.texture.name, t.layer));
-        format!("{} {} to {}{d}", name(VERTEX), name(PIXEL), t.join(" "))
+        // (The blending of the targets that blend: CB_BLENDn_CONTROL, and the channel mask.)
+        let b: Vec<String> = (0..8).filter(|&i| self.colors[i].is_some() && self.key.blend[i] >> 30 & 1 != 0).map(|i| format!("{i}:{:08x}", self.key.blend[i])).collect();
+        let b = if b.is_empty() { String::new() } else { format!(" blend {} mask {:08x}", b.join(" "), self.key.mask) };
+        format!("{} {} to {}{d}{b}", name(VERTEX), name(PIXEL), t.join(" "))
     }
 
     /// Clears asked for and not yet part of a pass.

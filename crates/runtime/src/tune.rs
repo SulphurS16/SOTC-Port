@@ -2515,8 +2515,8 @@ pub const FRAME_WAITS: usize = 390;
 pub const AA_HZ: usize = 391;
 /// The exposure's ring of brightness takes one value per 1/n s of the game's time (`SOTC_EXPOSURE_HZ`, 60; 0: one a frame; `bytime`).
 pub const EXPOSURE_HZ: usize = 392;
-/// The game's job workers (`SOTC_JOB_WORKERS`, read at the start; 0: by the processor's threads, half of them, 4 to 6; the game makes 4
-/// and has room for 6; `bytime::workers`).
+/// The game's job workers (`SOTC_JOB_WORKERS`, read at the start; 0: the game's 4; it has room for 6, but with 6 long runs stuck
+/// loading; `bytime::workers`).
 pub const JOB_WORKERS: usize = 393;
 
 const TABLE: [(&str, &str, i64); 394] = [
