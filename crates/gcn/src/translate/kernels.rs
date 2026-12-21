@@ -1181,7 +1181,13 @@ pub fn upscale_fixup_cs() -> Vec<u32> {
 /// 2 the overlay (sampled). Push constants: width, height (u32), sharpness
 /// (f32, 0 = off), overlay x, y (i32), width, height (u32), opacity (f32).
 pub fn present_post_cs() -> Vec<u32> {
-    present_post(false)
+    present_post(false, false)
+}
+
+/// `present_post_cs` for the native renderer's table of images: its three images are entries of the arrays at binding 0 (read)
+/// and 1 (written), at the indices in push constants 9, 10 and 11 (the picture, the result, the overlay).
+pub fn present_post_table_cs() -> Vec<u32> {
+    present_post(false, true)
 }
 
 /// `present_post_cs` for an HDR10 swapchain: the result (the game's
@@ -1189,13 +1195,18 @@ pub fn present_post_cs() -> Vec<u32> {
 /// BT.709, taken to BT.2020, scaled to the paper white (push constant 8,
 /// nits) and PQ-encoded (SMPTE ST 2084) into an A2B10G10R10 image.
 pub fn present_post_hdr_cs() -> Vec<u32> {
-    present_post(true)
+    present_post(true, false)
 }
 
-fn present_post(hdr: bool) -> Vec<u32> {
+fn present_post(hdr: bool, table: bool) -> Vec<u32> {
     let mut b = Builder::new();
     b.set_version(1, 3);
     b.capability(spirv::Capability::Shader);
+    if table {
+        b.capability(spirv::Capability::RuntimeDescriptorArray);
+        b.capability(spirv::Capability::StorageImageWriteWithoutFormat);
+        b.extension("SPV_EXT_descriptor_indexing");
+    }
     b.memory_model(spirv::AddressingModel::Logical, spirv::MemoryModel::GLSL450);
     let glsl = b.ext_inst_import("GLSL.std.450");
     let void = b.type_void();
@@ -1213,20 +1224,35 @@ fn present_post(hdr: bool) -> Vec<u32> {
     if hdr {
         b.capability(spirv::Capability::StorageImageWriteWithoutFormat);
     }
-    let st_t = b.type_image(f32t, spirv::Dim::Dim2D, 0, 0, 0, 2, if hdr { spirv::ImageFormat::Unknown } else { spirv::ImageFormat::Rgba8 }, None);
+    let st_t = b.type_image(f32t, spirv::Dim::Dim2D, 0, 0, 0, 2, if hdr || table { spirv::ImageFormat::Unknown } else { spirv::ImageFormat::Rgba8 }, None);
     let p_img = b.type_pointer(None, StorageClass::UniformConstant, img_t);
     let p_st = b.type_pointer(None, StorageClass::UniformConstant, st_t);
-    let src = global(&mut b, p_img, StorageClass::UniformConstant);
-    let dst = global(&mut b, p_st, StorageClass::UniformConstant);
-    let ovl = global(&mut b, p_img, StorageClass::UniformConstant);
-    for (v, binding) in [(src, 0), (dst, 1), (ovl, 2)] {
-        b.decorate(v, Decoration::DescriptorSet, [Operand::LiteralBit32(0)]);
-        b.decorate(v, Decoration::Binding, [Operand::LiteralBit32(binding)]);
+    let (src, dst, ovl);
+    if table {
+        let a_img = b.type_runtime_array(img_t);
+        let a_st = b.type_runtime_array(st_t);
+        let pa_img = b.type_pointer(None, StorageClass::UniformConstant, a_img);
+        let pa_st = b.type_pointer(None, StorageClass::UniformConstant, a_st);
+        src = global(&mut b, pa_img, StorageClass::UniformConstant);
+        dst = global(&mut b, pa_st, StorageClass::UniformConstant);
+        ovl = src;
+        for (v, binding) in [(src, 0), (dst, 1)] {
+            b.decorate(v, Decoration::DescriptorSet, [Operand::LiteralBit32(0)]);
+            b.decorate(v, Decoration::Binding, [Operand::LiteralBit32(binding)]);
+        }
+    } else {
+        src = global(&mut b, p_img, StorageClass::UniformConstant);
+        dst = global(&mut b, p_st, StorageClass::UniformConstant);
+        ovl = global(&mut b, p_img, StorageClass::UniformConstant);
+        for (v, binding) in [(src, 0), (dst, 1), (ovl, 2)] {
+            b.decorate(v, Decoration::DescriptorSet, [Operand::LiteralBit32(0)]);
+            b.decorate(v, Decoration::Binding, [Operand::LiteralBit32(binding)]);
+        }
     }
     b.decorate(dst, Decoration::NonReadable, []);
-    let pcs = b.type_struct([u32t, u32t, f32t, i32t, i32t, u32t, u32t, f32t, f32t]);
+    let pcs = b.type_struct([u32t, u32t, f32t, i32t, i32t, u32t, u32t, f32t, f32t, u32t, u32t, u32t]);
     b.decorate(pcs, Decoration::Block, []);
-    for m in 0..9 {
+    for m in 0..12 {
         b.member_decorate(pcs, m, Decoration::Offset, [Operand::LiteralBit32(m * 4)]);
     }
     let p_pcs = b.type_pointer(None, StorageClass::PushConstant, pcs);
@@ -1259,6 +1285,8 @@ fn present_post(hdr: bool) -> Vec<u32> {
     let oh = member(&mut b, u32t, p_pc_u, 6);
     let opacity = member(&mut b, f32t, p_pc_f, 7);
     let white = member(&mut b, f32t, p_pc_f, 8);
+    // (The table's entries, where the images come from it.)
+    let entry: [u32; 3] = if table { [9, 10, 11].map(|m| member(&mut b, u32t, p_pc_u, m)) } else { [0; 3] };
     let g = b.load(v3u, None, gid, None, []).unwrap();
     let x = b.composite_extract(u32t, None, g, [0]).unwrap();
     let y = b.composite_extract(u32t, None, g, [1]).unwrap();
@@ -1281,6 +1309,7 @@ fn present_post(hdr: bool) -> Vec<u32> {
     // The frame at (x + dx, y + dy), clamped to the image: its rgb.
     let fetch = |b: &mut Builder, img: u32, px: u32, py: u32| -> u32 {
         let at = b.composite_construct(v2i, None, [px, py]).unwrap();
+        let img = if table { b.access_chain(p_img, None, img, [if img == ovl && img != src { entry[2] } else { entry[0] }]).unwrap() } else { img };
         let im = b.load(img_t, None, img, None, []).unwrap();
         b.image_fetch(v4f, None, im, at, Some(spirv::ImageOperands::LOD), [Operand::IdRef(lod0)]).unwrap()
     };
@@ -1371,7 +1400,14 @@ fn present_post(hdr: bool) -> Vec<u32> {
     let ohm1 = b.ext_inst(i32t, None, glsl, 42, [Operand::IdRef(ohm1), Operand::IdRef(zero_i)]).unwrap();
     let lxc = clamp_i(&mut b, lx, owm1);
     let lyc = clamp_i(&mut b, ly, ohm1);
-    let o = fetch(&mut b, ovl, lxc, lyc);
+    let o = if table {
+        let at = b.composite_construct(v2i, None, [lxc, lyc]).unwrap();
+        let p = b.access_chain(p_img, None, ovl, [entry[2]]).unwrap();
+        let im = b.load(img_t, None, p, None, []).unwrap();
+        b.image_fetch(v4f, None, im, at, Some(spirv::ImageOperands::LOD), [Operand::IdRef(lod0)]).unwrap()
+    } else {
+        fetch(&mut b, ovl, lxc, lyc)
+    };
     let orgb = rgb(&mut b, o);
     let oa = b.composite_extract(f32t, None, o, [3]).unwrap();
     let oa = b.f_mul(f32t, None, oa, opacity).unwrap();
@@ -1440,6 +1476,7 @@ fn present_post(hdr: bool) -> Vec<u32> {
     let bb = b.composite_extract(f32t, None, out, [2]).unwrap();
     let px = b.composite_construct(v4f, None, [r, gg, bb, one_f]).unwrap();
     let at = b.composite_construct(v2i, None, [xi, yi]).unwrap();
+    let dst = if table { b.access_chain(p_st, None, dst, [entry[1]]).unwrap() } else { dst };
     let di = b.load(st_t, None, dst, None, []).unwrap();
     b.image_write(di, at, px, None, []).unwrap();
     let _ = cu;
@@ -1520,7 +1557,7 @@ mod tests {
 
     #[test]
     fn present_post_kernel_assembles() {
-        for (w, name) in [(super::present_post_cs(), "present_post"), (super::present_post_hdr_cs(), "present_post_hdr")] {
+        for (w, name) in [(super::present_post_cs(), "present_post"), (super::present_post_hdr_cs(), "present_post_hdr"), (super::present_post_table_cs(), "present_post_table")] {
             assert_eq!(w[0], 0x0723_0203);
             check_module(&w, name);
             if let Ok(dir) = std::env::var("SOTC_DUMP_KERNELS") {

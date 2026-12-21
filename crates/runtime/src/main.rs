@@ -1644,9 +1644,9 @@ fn main() {
             1,
         );
     }
+    gpu::vk::post::set_sharpening(crate::config::settings().sharpening);
     if !native::on() {
         latency::set_mode(crate::config::settings().low_latency);
-        gpu::vk::post::set_sharpening(crate::config::settings().sharpening);
         gpu::upscale::set_method(gpu::upscale::Method::from_setting(crate::config::settings().anti_aliasing));
     }
 

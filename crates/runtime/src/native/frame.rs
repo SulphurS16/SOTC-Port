@@ -65,6 +65,8 @@ struct Whole {
     last: Option<Tape>,
     uploads: Uploads,
     picture: Option<Arc<Image>>,
+    /// The picture's entry in the table of images (u32::MAX: none).
+    entry: u32,
     buffer: i32,
     arg: i64,
 }
@@ -100,7 +102,8 @@ fn send(m: Message) {
 pub fn flip(ctx: u64, buffer: i32, arg: i64) {
     let last = whole(ctx);
     super::memory::sync();
-    let w = Whole { last, uploads: core().uploads(), picture: textures::display(buffer).map(|t| t.image.clone()), buffer, arg };
+    let shown = textures::display(buffer);
+    let w = Whole { last, uploads: core().uploads(), picture: shown.as_ref().map(|t| t.image.clone()), entry: shown.as_ref().map_or(u32::MAX, |t| t.slots.first + t.t.first_mip), buffer, arg };
     mark("the last list is ready", 0);
     crate::bytime::frame();
     pace();
@@ -110,7 +113,7 @@ pub fn flip(ctx: u64, buffer: i32, arg: i64) {
 
 fn show(w: Whole, f: gnm::tape::Frame) {
     let frame = crate::gpu::FRAMES.load(Relaxed) + 1;
-    let Whole { last, uploads, picture, buffer, arg } = w;
+    let Whole { last, uploads, picture, entry, buffer, arg } = w;
     let mut l = core().build(uploads, f, last);
     mark("commands made", l.len() as u64);
     let shots = shots(frame);
@@ -125,7 +128,7 @@ fn show(w: Whole, f: gnm::tape::Frame) {
     let looks = super::look::take(&mut l);
     let t = Instant::now();
     let n = match (&picture, WINDOW.lock().as_mut()) {
-        (Some(i), Some(w)) => present(w, i, l),
+        (Some(i), Some(w)) => present(w, i, entry, l),
         _ => core().submit(l, &[], None),
     };
     let shown = t.elapsed();
@@ -156,7 +159,7 @@ fn show(w: Whole, f: gnm::tape::Frame) {
 }
 
 /// Puts a picture into the window's next image, behind the lists.
-fn present(w: &mut Window, picture: &Arc<Image>, mut l: Vec<Submission>) -> u64 {
+fn present(w: &mut Window, picture: &Arc<Image>, entry: u32, mut l: Vec<Submission>) -> u64 {
     use crate::gpu::vk::window::{CLIENT_H, CLIENT_W, RESIZED};
     let size = (CLIENT_W.load(Relaxed), CLIENT_H.load(Relaxed));
     let changed = RESIZED.swap(false, SeqCst) || size != (w.chain.width, w.chain.height);
@@ -194,7 +197,9 @@ fn present(w: &mut Window, picture: &Arc<Image>, mut l: Vec<Submission>) -> u64 
             }
             let a = Region { mip: 0, layer: 0, layers: 1, offset: [0; 3], size: [pw, ph, 1] };
             let b = Region { mip: 0, layer: 0, layers: 1, offset: [x as i32, y as i32, 0], size: [dw, dh, 1] };
-            c.blit(picture, &a, to, &b, true);
+            // (Sharpening: the picture through the presenter's pass into an image of ours, which is shown instead.)
+            let sharpened = sharpen(&mut c, picture, entry);
+            c.blit(sharpened.as_ref().unwrap_or(picture), &a, to, &b, true);
             if crate::overlay::on() {
                 overlay(&mut c, to, w.chain.height);
             }
@@ -237,6 +242,110 @@ fn present(w: &mut Window, picture: &Arc<Image>, mut l: Vec<Submission>) -> u64 
         Err(e) => crate::error!("native: {e}"),
     }
     n
+}
+
+/// The picture sharpened (`gpu::vk::post::sharpness`, settings.txt `sharpening`, the PC page's row) by the old presenter's kernel
+/// in its table mode (`gcn::translate::kernels::present_post_table_cs`: AMD's contrast-adaptive sharpening), into an image of
+/// ours with an entry of the table; None when off or not possible.
+fn sharpen(c: &mut gnm::gpu::Commands, picture: &Arc<Image>, entry: u32) -> Option<Arc<Image>> {
+    struct Pass {
+        pipeline: gnm::gpu::Pipeline,
+        out: Option<(Arc<Image>, gnm::gpu::View, u32)>,
+        /// Plain views of the pictures (the game's entries show them through its swizzle; the blit takes them as they lie),
+        /// with their entries: (the image, its view, the entry).
+        seen: Vec<(Arc<Image>, gnm::gpu::View, u32)>,
+    }
+    static PASS: Mutex<Option<Option<Pass>>> = Mutex::new(None);
+    let k = crate::gpu::vk::post::sharpness();
+    if !(k > 0.0) || entry == u32::MAX {
+        return None;
+    }
+    let g = core().g;
+    let mut p = PASS.lock();
+    let p = p
+        .get_or_insert_with(|| {
+            let made = g.module(&gcn::translate::kernels::present_post_table_cs()).and_then(|m| g.compute(&m, 0));
+            match made {
+                Ok(pipeline) => Some(Pass { pipeline, out: None, seen: Vec::new() }),
+                Err(e) => {
+                    crate::warn!("native: no sharpening: {e}");
+                    None
+                }
+            }
+        })
+        .as_mut()?;
+    let (pw, ph) = (picture.desc.width, picture.desc.height);
+    if p.out.as_ref().is_none_or(|o| (o.0.desc.width, o.0.desc.height) != (pw, ph)) {
+        use gnm::gpu::{ImageDesc, ImageKind, ViewDesc, ViewKind, usage};
+        let d = ImageDesc { kind: ImageKind::D2, format: gnm::gpu::Format::RGBA8, width: pw, height: ph, depth: 1, layers: 1, mips: 1, samples: 1, usage: usage::STORAGE | usage::SAMPLED, cube: false };
+        let made = (|| -> Result<_, String> {
+            let i = Arc::new(g.image(&d)?);
+            let v = g.view(&i, &ViewDesc { kind: ViewKind::D2, format: gnm::gpu::Format::RGBA8, mip: 0, mips: 1, layer: 0, layers: 1, stencil: false, swizzle: gnm::gpu::IDENTITY, usage: usage::STORAGE })?;
+            let at = match &p.out {
+                Some(o) => o.2,
+                None => g.slots(1)?.first,
+            };
+            g.put(&[(at, &v, true)]);
+            Ok((i, v, at))
+        })();
+        match made {
+            // (The old image may still be read by frames in flight: kept a little.)
+            Ok(o) => {
+                if let Some(old) = p.out.replace(o) {
+                    std::thread::spawn(move || {
+                        std::thread::sleep(Duration::from_secs(1));
+                        drop(old);
+                    });
+                }
+            }
+            Err(e) => {
+                crate::warn!("native: no sharpening: {e}");
+                return None;
+            }
+        }
+    }
+    // The picture's own entry, without the swizzle (the two pictures the engine hands over in turn, and one more).
+    let entry = match p.seen.iter().find(|x| Arc::ptr_eq(&x.0, picture)) {
+        Some(x) => x.2,
+        None => {
+            use gnm::gpu::{ViewDesc, ViewKind, usage};
+            let v = g.view(picture, &ViewDesc { kind: ViewKind::D2, format: picture.desc.format, mip: 0, mips: 1, layer: 0, layers: 1, stencil: false, swizzle: gnm::gpu::IDENTITY, usage: usage::SAMPLED });
+            let v = match v {
+                Ok(v) => v,
+                Err(e) => {
+                    crate::warn!("native: no sharpening: {e}");
+                    return None;
+                }
+            };
+            let at = if p.seen.len() < 3 {
+                match g.slots(1) {
+                    Ok(s) => s.first,
+                    Err(_) => return None,
+                }
+            } else {
+                // (A fourth picture: the oldest one's entry, a second after it was last asked for at the earliest.)
+                let old = p.seen.remove(0);
+                let at = old.2;
+                std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_secs(1));
+                    drop(old);
+                });
+                at
+            };
+            g.put(&[(at, &v, false)]);
+            p.seen.push((picture.clone(), v, at));
+            at
+        }
+    };
+    let _ = entry;
+    let (out, _, at) = p.out.as_ref()?;
+    c.buffers(Access::All, Access::Storage);
+    c.barriers();
+    let words = [pw, ph, k.to_bits(), 0, 0, 0, 0, 0f32.to_bits(), 0f32.to_bits(), entry, *at, entry];
+    c.compute(&p.pipeline, &words, pw.div_ceil(8), ph.div_ceil(8), 1);
+    c.buffers(Access::Storage, Access::CopyFrom);
+    c.barriers();
+    Some(out.clone())
 }
 
 /// The performance overlay's pixels (`crate::overlay`), new twice a second into the next of a few buffers (frames still being drawn

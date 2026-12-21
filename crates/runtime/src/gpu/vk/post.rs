@@ -104,6 +104,11 @@ pub fn set_sharpening(percent: u32) {
     SHARP.store((percent.min(100) as f32 / 100.0).to_bits(), Ordering::Relaxed);
 }
 
+/// The sharpness asked for, 0 to 1 (0: off); the native renderer's presenter reads it too.
+pub fn sharpness() -> f32 {
+    f32::from_bits(SHARP.load(Ordering::Relaxed))
+}
+
 /// Shows a pop-up from now on (replacing one showing).
 pub fn show(o: Overlay) {
     let mut s = STATE.lock();
