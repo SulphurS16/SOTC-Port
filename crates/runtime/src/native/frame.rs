@@ -244,6 +244,9 @@ fn pace() {
     let fps = crate::tune::get(crate::tune::FPS);
     let rate = if fps > 0 {
         Some(fps as f64)
+    } else if crate::tune::get(crate::tune::FRAME_CAP) == 0 {
+        // (`SOTC_FRAME_CAP=0`: test runs measuring without any limit.)
+        None
     } else {
         match crate::config::frame_limit() {
             crate::config::FrameLimit::None => None,
