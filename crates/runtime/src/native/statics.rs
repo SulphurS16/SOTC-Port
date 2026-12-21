@@ -374,9 +374,11 @@ fn plan(params: u64, epoch: u64, l: &[(u64, u64, usize, usize)], passes: std::op
     let (draws, records) = (room.0, room.0 + room.1 as u64 * 20);
     let first = next as u64;
     let counts = frames.take_written(counters * 4, 16).ok_or("no memory for a frame's counters")?;
+    let counts_at = counts;
     // SAFETY: memory of this frame, ours alone.
     unsafe { std::ptr::write_bytes(counts as *mut u8, 0, counters as usize * 4) };
     let mut counter = 0u32;
+    let mut order: Vec<(usize, usize)> = vec![];
     let mut places = vec![0u64; plans.len()];
     let mut kinds = vec![0; plans.len()];
     l.iter().for_each(|x| kinds[x.2 - passes.start] = x.3);
@@ -390,6 +392,7 @@ fn plan(params: u64, epoch: u64, l: &[(u64, u64, usize, usize)], passes: std::op
             // SAFETY: as above.
             unsafe { wr(t + b as u64 * 8, [next, counter]) };
             plans[k].buckets.push((w.kinds[kinds[k]].buckets[b], next, n, counts + counter as u64 * 4));
+            order.push((passes.start + k, w.kinds[kinds[k]].buckets[b] as *const Bucket as usize));
             next += n;
             counter += 1;
         }
@@ -411,7 +414,49 @@ fn plan(params: u64, epoch: u64, l: &[(u64, u64, usize, usize)], passes: std::op
         x.run("static draws", p, &words, [s.fragments.div_ceil(32 * 64), 1, 1], &[read, touches[0], touches[1], touches[2]]);
     }
     x.barrier();
+    if trial::on() {
+        trial::copy(x, counts_at, counter, order, epoch);
+    }
     Ok(())
+}
+
+/// A trial, to measure what leaving out buckets that draw nothing would bring (`native without empty`): buckets that drew
+/// nothing a few frames before are left out (what comes into view then shows a few frames late).
+pub use trial::ON as TRIAL;
+mod trial {
+    use super::*;
+    pub static ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    static SEEN: Mutex<Option<HashMap<(usize, usize), u32>>> = Mutex::new(None);
+    static PENDING: Mutex<Vec<(u64, std::sync::Arc<gnm::gpu::Buffer>, Vec<(usize, usize)>)>> = Mutex::new(Vec::new());
+    pub fn on() -> bool {
+        ON.load(Relaxed)
+    }
+    pub fn copy(x: &mut gnm::context::Context, counts: u64, n: u32, order: Vec<(usize, usize)>, epoch: u64) {
+        let (Some((b, at)), Ok(back)) = (core().space.find(counts), core().g.readback_buffer(n.max(1) as u64 * 4)) else { return };
+        let back = std::sync::Arc::new(back);
+        let to = back.clone();
+        x.own_commands(move |c| c.copy_buffer(b, at, &to, 0, n as u64 * 4));
+        PENDING.lock().push((epoch, back, order));
+    }
+    /// Whether a bucket drew nothing in a pass a few frames ago.
+    pub fn empty(pass: usize, b: &'static Bucket) -> bool {
+        let now = EPOCH.load(Relaxed);
+        let mut seen = SEEN.lock();
+        let seen = seen.get_or_insert_with(HashMap::new);
+        let mut p = PENDING.lock();
+        p.retain(|(e, back, order)| {
+            if *e + 4 > now {
+                return true;
+            }
+            // SAFETY: the card has written it frames ago.
+            let w = unsafe { std::slice::from_raw_parts(back.ptr() as *const u32, order.len()) };
+            for (k, &v) in order.iter().zip(w) {
+                seen.insert(*k, v);
+            }
+            false
+        });
+        seen.get(&(pass, b as *const Bucket as usize)) == Some(&0)
+    }
 }
 
 // --- Drawing --------------------------------------------------------------------------------------------------------------------
@@ -453,7 +498,11 @@ extern "sysv64" fn draw_pass(_world: u64, list: u64, params: u64, pass: u64) {
         let set: [u32; 9] = rd(rc + 0x210);
         let Some(now) = of(rc).map(|c| c.circumstances(&[technique, masks[0], masks[1], set[0], set[1], set[2], set[3], set[4], set[5], set[6], set[7], set[8]])) else { return };
         let mut made = 0;
+        let trying = trial::on();
         for &(b, first, most, count) in &plan.buckets {
+            if trying && trial::empty(pass as usize, b) {
+                continue;
+            }
             let mut p = b.prepared[pass as usize].lock();
             let holds = p.as_ref().is_some_and(|p| p.0 == now);
             if !holds {
@@ -492,6 +541,33 @@ extern "sysv64" fn draw_pass(_world: u64, list: u64, params: u64, pass: u64) {
         wr(rc + 0x1C8, u32::MAX);
         if TELL.load(Relaxed) > 0 && TELL.fetch_sub(1, Relaxed) > 0 {
             crate::info!("native: static pass {pass:#x} kind {kind} view {}: {} buckets of up to {} draws, {made} worked out anew", rd::<u32>(entry + 0x24), plan.buckets.len(), plan.buckets.iter().map(|x| x.2 as u64).sum::<u64>());
+            // (How many pipelines they change between: nearly one for each bucket, 2026-12-21.)
+            {
+                let l: Vec<(usize, String)> = plan.buckets.iter().filter_map(|x| x.0.prepared[pass as usize].lock().as_ref().map(|p| p.1.sameness())).collect();
+                let pipelines = l.iter().map(|x| x.0).collect::<std::collections::HashSet<_>>().len();
+                let with_raster = l.iter().collect::<std::collections::HashSet<_>>().len();
+                let changes = l.windows(2).filter(|w| w[0].0 != w[1].0).count();
+                crate::info!("native: static pass {pass:#x}: {} prepared, {pipelines} pipelines ({with_raster} with their raster states), {changes} changes of pipeline", l.len());
+            }
+            // (How many of them the card found something for: its counters copied where the processor can read them.)
+            let counters: Vec<(&'static gnm::gpu::Buffer, u64)> = plan.buckets.iter().filter_map(|x| core().space.find(x.3)).collect();
+            if let (Ok(back), Some(c)) = (core().g.readback_buffer(counters.len().max(1) as u64 * 4), of(rc)) {
+                let back = std::sync::Arc::new(back);
+                let (to, n) = (back.clone(), counters.len());
+                c.own_commands(move |cmd| {
+                    for (i, (b, at)) in counters.iter().enumerate() {
+                        cmd.copy_buffer(b, *at, &to, i as u64 * 4, 4);
+                    }
+                });
+                std::thread::spawn(move || {
+                    std::thread::sleep(std::time::Duration::from_millis(200));
+                    // SAFETY: a readback buffer of n words the card has written by now.
+                    let w = unsafe { std::slice::from_raw_parts(back.ptr() as *const u32, n) };
+                    let zero = w.iter().filter(|x| **x == 0).count();
+                    let ones = w.iter().filter(|x| **x == 1).count();
+                    crate::info!("native: static pass {pass:#x}: of {n} buckets {zero} drew nothing, {ones} one fragment; {} draws", w.iter().map(|&x| x as u64).sum::<u64>());
+                });
+            }
         }
     }
 }

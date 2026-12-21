@@ -285,16 +285,25 @@ impl Tape {
         let mut inside = None;
         // (Whether the pipeline in place could be made: draws without one are left out.)
         let mut drawable = true;
+        // (Named for Nsight and frame debuggers: `GPU_LABELS=1`.)
+        // (`GPU_LABELS=2`: every draw named instead of the passes: Nsight's tables have only the outermost names.)
+        let each = c.gpu().labels() && labelling() == 2;
+        let labels = c.gpu().labels() && labelling() == 1;
+        let mut named: Option<&'static Planned> = None;
         if c.gpu().caps.dynamic_clamp {
             c.clamp_depth(true);
         }
         c.blend_constants([0.0; 4]);
         if let Some(s) = state.map(|i| &self.states[i as usize]) {
             if let Some(p) = s.pass {
+                if labels {
+                    c.label(&format!("{}, a later part", self.title(Some(p))));
+                }
                 self.passes[p as usize].begin(c, true);
                 inside = Some(p);
             }
             if let Some(p) = s.pipeline {
+                named = Some(p);
                 match p.get(programs) {
                     Some(p) => c.pipeline(p),
                     None => drawable = false,
@@ -323,21 +332,36 @@ impl Tape {
         for op in &self.ops[part] {
             match op {
                 Op::Begin(p) => {
+                    if labels {
+                        c.label(&self.title(Some(*p)));
+                    }
                     self.passes[*p as usize].begin(c, false);
                     inside = Some(*p);
                 }
                 Op::End => {
                     c.end();
                     times.note(c, || self.title(inside));
+                    if labels {
+                        c.label_end();
+                    }
                     inside = None;
                 }
-                Op::Pipeline(p) => match p.get(programs) {
-                    Some(p) => {
-                        c.pipeline(p);
-                        drawable = true;
+                Op::Pipeline(p) => {
+                    named = Some(*p);
+                    match p.get(programs) {
+                        Some(p) => {
+                            c.pipeline(p);
+                            drawable = true;
+                        }
+                        None => drawable = false,
                     }
-                    None => drawable = false,
-                },
+                }
+                Op::Draw { .. } | Op::DrawIndexed { .. } | Op::Indirect { .. } | Op::Counted(_) if each && drawable => {
+                    let to = inside.and_then(|p| self.passes[p as usize].keep.first()).map_or("", |t| t.name.as_str());
+                    c.label(&format!("{} > {to}", named.map_or("draw".to_string(), |p| p.title())));
+                    self.play_draw(op, c);
+                    c.label_end();
+                }
                 Op::Raster(r) => {
                     let r = &self.rasters[*r as usize];
                     c.raster(r, raster.as_ref());
@@ -351,15 +375,15 @@ impl Tape {
                 Op::Words { at, n, from } => c.words(*at as u32, &self.words[*from as usize..*from as usize + *n as usize]),
                 Op::Index(b, at, wide) => c.index_buffer(b, *at, *wide),
                 Op::Draw { .. } | Op::DrawIndexed { .. } | Op::Indirect { .. } | Op::Counted(_) if !drawable => {}
-                Op::Draw { count, instances, first, first_instance } => c.draw(*count, *instances, *first, *first_instance),
-                Op::DrawIndexed { count, instances, first, first_instance } => c.draw_indexed(*count, *instances, *first, 0, *first_instance),
-                Op::Indirect { b, at, indexed } => c.draw_indirect(b, *at, *indexed, 1, 0),
-                Op::Counted(i) => {
-                    let d = &self.counted[*i as usize];
-                    c.draw_counted(d.b, d.at, d.n, d.n_at, d.most, 20);
-                }
+                Op::Draw { .. } | Op::DrawIndexed { .. } | Op::Indirect { .. } | Op::Counted(_) => self.play_draw(op, c),
                 Op::Step(i) => {
+                    if labels || each {
+                        c.label(&self.steps[*i as usize].title());
+                    }
                     self.steps[*i as usize].play(c, &mut 0);
+                    if labels || each {
+                        c.label_end();
+                    }
                     times.note(c, || self.steps[*i as usize].title());
                 }
                 Op::Order(a, b) => c.buffers(*a, *b),
@@ -377,8 +401,23 @@ impl Tape {
         if inside.is_some() {
             c.end();
             times.note(c, || format!("{}, its first part", self.title(inside)));
+            if labels {
+                c.label_end();
+            }
             c.buffers(Access::Color, Access::Color);
             c.buffers(Access::Depth, Access::Depth);
+        }
+    }
+    fn play_draw(&self, op: &Op, c: &mut Commands) {
+        match op {
+            Op::Draw { count, instances, first, first_instance } => c.draw(*count, *instances, *first, *first_instance),
+            Op::DrawIndexed { count, instances, first, first_instance } => c.draw_indexed(*count, *instances, *first, 0, *first_instance),
+            Op::Indirect { b, at, indexed } => c.draw_indirect(b, *at, *indexed, 1, 0),
+            Op::Counted(i) => {
+                let d = &self.counted[*i as usize];
+                c.draw_counted(d.b, d.at, d.n, d.n_at, d.most, 20);
+            }
+            _ => {}
         }
     }
     fn title(&self, pass: Option<u32>) -> String {
@@ -411,16 +450,35 @@ fn play_run(lists: &[Tape], r: &Run, part: Range<usize>, c: &mut Commands, times
         }
         n.iter().map(|n| if n.1 > 1 { format!("{} x {}", n.1, n.0) } else { n.0.clone() }).collect::<Vec<_>>().join(", ")
     };
+    // (Named for Nsight and frame debuggers, `GPU_LABELS=1`: each level's steps, as far as this part goes.)
+    let labels = c.gpu().labels() && labelling() > 0;
+    let named = |c: &mut Commands, from: usize| {
+        let on = l[from].2;
+        let to = (from..part.end).find(|&j| l[j].2 != on).unwrap_or(part.end);
+        c.label(&format!("level {on}: {}", title(from..to)));
+    };
+    if labels && !part.is_empty() {
+        named(c, part.start);
+    }
     for i in part.clone() {
         let (t, s, on) = l[i];
         if on != level {
             times.note(c, || format!("level {level}: {}", title(first..i)));
             (level, first) = (on, i);
+            if labels {
+                c.label_end();
+            }
             c.buffers(Access::Compute, Access::Compute);
+            if labels {
+                named(c, i);
+            }
         }
         lists[t as usize].steps[s as usize].play(c, &mut last);
     }
     times.note(c, || format!("level {level}: {}", title(first..part.end)));
+    if labels && !part.is_empty() {
+        c.label_end();
+    }
     if part.end == l.len() {
         c.buffers(Access::Compute, Access::All);
     }
@@ -428,6 +486,13 @@ fn play_run(lists: &[Tape], r: &Run, part: Range<usize>, c: &mut Commands, times
 
 /// Microseconds spent putting compute work in order and making commands, and after a frame's last list, since this was last asked.
 pub static BUILT: [std::sync::atomic::AtomicU32; 3] = [const { std::sync::atomic::AtomicU32::new(0) }; 3];
+
+/// Names for Nsight's GPU Trace and frame debuggers (`GPU_LABELS`): 1 passes and levels of compute work, 2 every draw instead of
+/// the passes (Nsight's tables have only the outermost names); 0 none (the validation layer's runs name what the game names).
+fn labelling() -> u8 {
+    static ON: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("GPU_LABELS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0))
+}
 
 /// Entries per thread's share (`SOTC_SHARE` for trying others).
 fn share_size() -> usize {

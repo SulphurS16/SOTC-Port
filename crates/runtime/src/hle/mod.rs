@@ -55,6 +55,9 @@ macro_rules! sysv {
             }
             $(#[$m])*
             #[unsafe(naked)]
+            // (In the one code section: on Windows each naked function gets a section of its own otherwise, some 740 of them, which
+            // tools that inject into the process, Nsight Graphics among them, refuse.)
+            #[unsafe(link_section = ".text")]
             #[allow(non_snake_case, unused_variables, clippy::missing_safety_doc)]
             pub unsafe extern "sysv64" fn $name( $( $arg : $ty ),* ) $( -> $ret )? {
                 core::arch::naked_asm!(

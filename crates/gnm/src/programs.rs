@@ -105,6 +105,12 @@ pub struct Planned {
 }
 
 impl Planned {
+    /// Its programs' names, for labels.
+    pub fn title(&self) -> String {
+        // SAFETY: programs live as long as the port runs (`Key`).
+        let name = |a: usize| if a == 0 { "none".to_string() } else { unsafe { &*(a as *const Program) }.name.replace("a program ", "") };
+        format!("draw {} / {}", name(self.key.vertex), name(self.key.pixel))
+    }
     /// The pipeline, made now if nobody has begun it; None: it can't be made.
     pub fn get(&self, p: &Programs) -> Option<&Pipeline> {
         if let Some(x) = self.made.get() {

@@ -94,6 +94,7 @@ fn sum(a: u64, n: u64) -> u64 {
 
 /// As the engine calls it, with the place of the call added.
 #[unsafe(naked)]
+#[unsafe(link_section = ".text")]
 extern "sysv64" fn create_from(buffer: u64, kind: u32, stride: u32, count: u32, flags: u32, data: u64, name: u64) {
     core::arch::naked_asm!("mov rax, [rsp]", "mov r10, [rsp + 8]", "sub rsp, 8", "push rax", "push r10", "call {}", "add rsp, 24", "ret", sym create)
 }

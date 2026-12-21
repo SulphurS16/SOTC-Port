@@ -92,6 +92,15 @@ pub fn control(line: &str) {
             let (p, n) = (w.next().unwrap_or("").to_string(), w.next().unwrap_or("").to_string());
             before(&p, &n);
         }
+        // without decals|on: parts of the frame left out to measure what they cost (tests only); `on`: all back.
+        Some("without") => match w.next() {
+            Some("decals") => super::decals::OFF.store(true, Relaxed),
+            Some("empty") => super::statics::TRIAL.store(true, Relaxed),
+            _ => {
+                super::decals::OFF.store(false, Relaxed);
+                super::statics::TRIAL.store(false, Relaxed);
+            }
+        },
         // window NAME: the window's own image as shown (the overlay on it), into window_NAME.png.
         Some("window") => {
             if let Some(d) = crate::run_dir() {

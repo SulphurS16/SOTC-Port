@@ -196,8 +196,10 @@ impl Gpu {
                     exts.push(n.as_ptr());
                 }
             }
+            // (`GPU_LABELS=1`: the frame's passes and levels named for frame debuggers and Nsight's GPU Trace, without validation.)
+            let labels = has(ash::ext::debug_utils::NAME) && (validate || std::env::var("GPU_LABELS").is_ok_and(|v| v != "0"));
             let debug = has(ash::ext::debug_utils::NAME) && validate;
-            if debug {
+            if labels {
                 exts.push(ash::ext::debug_utils::NAME.as_ptr());
             }
             let more: Vec<CString> = extras.map(|e| e.instance()).unwrap_or_default();
@@ -556,7 +558,7 @@ impl Gpu {
                 host_memory: if host { instance.get_device_proc_addr(dev.handle(), c"vkGetMemoryHostPointerPropertiesEXT".as_ptr()).map(|f| HostMemory { device: dev.handle(), get: std::mem::transmute::<unsafe extern "system" fn(), vk::PFN_vkGetMemoryHostPointerPropertiesEXT>(f) }) } else { None },
                 dynamic: ash::ext::extended_dynamic_state3::Device::new(&instance, &dev),
                 surface: khr::surface::Instance::new(&entry, &instance),
-                debug_dev: debug.as_ref().map(|_| ash::ext::debug_utils::Device::new(&instance, &dev)),
+                debug_dev: labels.then(|| ash::ext::debug_utils::Device::new(&instance, &dev)),
                 debug,
                 memory: memory::Allocator::new(mem_props, true, caps.direct_memory),
                 _entry: entry,
@@ -720,5 +722,9 @@ impl Gpu {
 
     pub fn validating(&self) -> bool {
         self.debug.is_some()
+    }
+    /// Whether commands can be named (`Commands::label`).
+    pub fn labels(&self) -> bool {
+        self.debug_dev.is_some()
     }
 }

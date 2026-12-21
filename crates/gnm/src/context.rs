@@ -103,6 +103,13 @@ pub struct Prepared {
     user: [[u32; 16]; 2],
 }
 
+impl Prepared {
+    /// What tells draws apart for the card's work of changing between them: the pipeline and its raster state (diagnostics).
+    pub fn sameness(&self) -> (usize, String) {
+        (self.pipeline as *const Planned as usize, format!("{:?}", self.raster))
+    }
+}
+
 pub struct Context {
     core: &'static Core,
     tape: Tape,
@@ -595,6 +602,12 @@ impl Context {
         self.ordered();
         self.tape.barriers();
         &mut self.tape
+    }
+    /// Commands of the port's own after everything before them (tests and diagnostics: the pass under way ends).
+    pub fn own_commands(&mut self, f: impl Fn(&mut Commands) + Send + Sync + 'static) {
+        self.barrier();
+        self.other(f);
+        self.barrier();
     }
     /// Something the tape has no entry for, after which the card knows nothing of what it was told.
     fn other(&mut self, f: impl Fn(&mut Commands) + Send + Sync + 'static) {

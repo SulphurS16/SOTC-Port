@@ -126,7 +126,7 @@ fn hidden(m: &[[f32; 4]; 5], v: &View) -> bool {
 extern "sysv64" fn draw(list: u64, draws: u64, layer: u32, params: u64) {
     /// The engine's function for one decal: its mark in the stencil, then its colours.
     type One = extern "sysv64" fn(u64, u64, u64, u64);
-    if draws == 0 {
+    if draws == 0 || without() {
         return;
     }
     let view = VIEW.lock().clone();
@@ -177,6 +177,11 @@ extern "sysv64" fn draw(list: u64, draws: u64, layer: u32, params: u64) {
         COUNT.fetch_add(n, std::sync::atomic::Ordering::Relaxed);
         OF.fetch_add((to - from) as usize, std::sync::atomic::Ordering::Relaxed);
     }
+}
+/// The decals left out, to measure what they cost (`native without decals`; tests only).
+pub static OFF: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+fn without() -> bool {
+    OFF.load(std::sync::atomic::Ordering::Relaxed)
 }
 /// What the draws of each decal of a list need, and under which circumstances that holds.
 type Decals = Arc<Mutex<Vec<Option<(u64, Vec<Prepared>)>>>>;
