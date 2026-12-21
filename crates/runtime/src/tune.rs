@@ -2518,8 +2518,11 @@ pub const EXPOSURE_HZ: usize = 392;
 /// The game's job workers (`SOTC_JOB_WORKERS`, read at the start; 0: the game's 4; it has room for 6, but with 6 long runs stuck
 /// loading; `bytime::workers`).
 pub const JOB_WORKERS: usize = 393;
+/// The game's frame step quantized to whole multiples of 1/120 s, the rest carried to later frames, as on the console
+/// (`SOTC_STEP_QUANTUM=1`, read at the start; 0, the default: each frame's real step; `bytime::QUANTIZE`).
+pub const STEP_QUANTUM: usize = 394;
 
-const TABLE: [(&str, &str, i64); 394] = [
+const TABLE: [(&str, &str, i64); 395] = [
     ("inbatch", "SOTC_INBATCH_WAITS", 1),
     ("batch_max", "SOTC_BATCH_MAX", 128),
     ("batch_idle", "SOTC_BATCH_IDLE", 64),
@@ -2914,6 +2917,7 @@ const TABLE: [(&str, &str, i64); 394] = [
     ("aa_hz", "SOTC_AA_HZ", 0),
     ("exposure_hz", "SOTC_EXPOSURE_HZ", 60),
     ("job_workers", "SOTC_JOB_WORKERS", 0),
+    ("step_quantum", "SOTC_STEP_QUANTUM", 0),
 ];
 const UNSET: i64 = i64::MIN;
 static VALUES: [AtomicI64; TABLE.len()] = [const { AtomicI64::new(UNSET) }; TABLE.len()];

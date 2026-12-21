@@ -126,7 +126,28 @@ pub fn workers(p: &mut crate::patch::Patcher) {
     crate::info!("job workers: {n} (mask {mask:#x})");
 }
 
+/// The frame step's quantization (2026-12-21; 0x25ccc0, `je` at 0x25cd7a). Behind a console variable of the game loop's (a flag at
+/// +0x28c8 of its settings, on), the step is made a whole multiple of a granule, the nominal step (`NOMINAL`, 1/60 s) times a
+/// factor: 1/120 s; what is left over is carried to later frames. On the console, at a steady 30 or 60 frames a second, that only
+/// evens out the pacing. Above 120 frames a second it makes the step 0 on some frames and 1/120 s on others: at 200 frames a
+/// second every other frame has no step at all. Everything the game moves by its step then moves at most 120 times a second (on a
+/// faster display it judders), and the characters' updates, which run only on frames with a step (0x61ab00 sets the flag
+/// +0xf9c of the character's part when they did), stand still on the others while the AI that runs every frame reads them as
+/// stuck: Agro started to walk, stopped at once, and tried again about once a second at 144 frames a second and above, never at
+/// 120 or below (runs 20261221-182910 to -200500; her position moved on 120 frames a second at 150 and 200, on each at 90). The
+/// jump is made unconditional: each frame gets its real step. `SOTC_STEP_QUANTUM=1` keeps the game's own.
+const QUANTIZE: (usize, [u8; 2]) = (0x25cd7a, [0x74, 0x7C]);
+
 pub fn install(p: &mut crate::patch::Patcher) {
+    if crate::tune::get(crate::tune::STEP_QUANTUM) == 0 {
+        let at = QUANTIZE.0;
+        if p.image.get(at..at + 2) == Some(&QUANTIZE.1[..]) {
+            p.image[at] = 0xEB;
+            crate::info!("by time: the frame step isn't quantized to 1/120 s (+{at:#x})");
+        } else {
+            crate::warn!("by time: +{at:#x} isn't the frame step's quantization; left as it is");
+        }
+    }
     let n = crate::tune::get(crate::tune::PRETEND);
     if n < 0 {
         return crate::info!("by time: the frame step left as it is (SOTC_PRETEND={n})");
@@ -598,15 +619,41 @@ fn track_frame() {
         }
         let e = ENTITY[k].load(Relaxed);
         // (Its place, x negated as in memory: +0x130, as the copies at +0x140 and +0x158; the transform component the old tools
-        // named isn't at +0x120 in these entities.)
-        if e != 0 && crate::mem::readable(e + 0x130, 12) {
+        // named isn't at +0x120 in these entities. Checked once per entity: `readable` asks Windows about the whole region, which
+        // for the game's large heaps took some 6 ms a call and held the game at 40 frames a second while tracking.)
+        static SEEN: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+        if e != 0 && SEEN[k].load(Relaxed) != e && crate::mem::readable(e + 0x130, 12) {
+            SEEN[k].store(e, Relaxed);
+        }
+        if e != 0 && SEEN[k].load(Relaxed) == e {
             // SAFETY: checked readable.
             row[k * 3..k * 3 + 3].copy_from_slice(unsafe { &*((e + 0x130) as *const [f32; 3]) });
         }
     }
     l.push(row);
+    // (`SOTC_TRACK_DUMP=<hex size>`: Agro's entity, that many bytes from its start, every frame into `track_<name>.bin`, to find
+    // what in it follows her movement.)
+    static DUMP: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    static BYTES: parking_lot::Mutex<Vec<u8>> = parking_lot::Mutex::new(Vec::new());
+    let size = *DUMP.get_or_init(|| std::env::var("SOTC_TRACK_DUMP").ok().and_then(|v| u64::from_str_radix(v.trim_start_matches("0x"), 16).ok()).unwrap_or(0));
+    let horse = ENTITY[1].load(Relaxed);
+    if size > 0 && horse != 0 {
+        static OK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        if OK.load(Relaxed) != horse && crate::mem::readable(horse, size) {
+            OK.store(horse, Relaxed);
+            crate::info!("by time: track: Agro's entity at {horse:#x}");
+        }
+        if OK.load(Relaxed) == horse {
+            // SAFETY: checked readable once for this entity.
+            BYTES.lock().extend_from_slice(unsafe { std::slice::from_raw_parts(horse as *const u8, size as usize) });
+        }
+    }
     if l.len() as u32 >= *n {
         if let Some(d) = crate::run_dir() {
+            let b = std::mem::take(&mut *BYTES.lock());
+            if !b.is_empty() {
+                let _ = std::fs::write(d.join(format!("track_{name}.bin")), b);
+            }
             let text: String = l.iter().enumerate().map(|(i, p)| format!("{i} {}\n", p.map(|v| format!("{v:.4}")).join(" "))).collect();
             let _ = std::fs::write(d.join(format!("track_{name}.txt")), text);
         }
