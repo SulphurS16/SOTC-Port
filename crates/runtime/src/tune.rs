@@ -2511,8 +2511,10 @@ pub const INPUT_HZ: usize = 389;
 /// Waits of the game's tasks for n > 1 frames last n frames at so many a second of the game's time (`SOTC_FRAME_WAITS`, 60; 0: n frames;
 /// `bytime`).
 pub const FRAME_WAITS: usize = 390;
+/// (Trial, off) the temporal anti-aliasing's shares set as if its history lasted as long as at so many frames a second (`SOTC_AA_HZ`, 0: as the game does; `bytime`).
+pub const AA_HZ: usize = 391;
 
-const TABLE: [(&str, &str, i64); 391] = [
+const TABLE: [(&str, &str, i64); 392] = [
     ("inbatch", "SOTC_INBATCH_WAITS", 1),
     ("batch_max", "SOTC_BATCH_MAX", 128),
     ("batch_idle", "SOTC_BATCH_IDLE", 64),
@@ -2904,6 +2906,7 @@ const TABLE: [(&str, &str, i64); 391] = [
     ("physics_step", "SOTC_PHYSICS_STEP", 34),
     ("input_hz", "SOTC_INPUT_HZ", 60),
     ("frame_waits", "SOTC_FRAME_WAITS", 60),
+    ("aa_hz", "SOTC_AA_HZ", 0),
 ];
 const UNSET: i64 = i64::MIN;
 static VALUES: [AtomicI64; TABLE.len()] = [const { AtomicI64::new(UNSET) }; TABLE.len()];

@@ -245,8 +245,48 @@ fn steady(v: &[f32; 3]) -> Option<f32> {
     (v.iter().all(|x| x.is_finite() && x.abs() < 1e7) && a.abs() > 1e-4 && (a - b).abs() <= 0.15 * a.abs()).then_some((a + b) / 2.0)
 }
 
+// --- The anti-aliasing's history -------------------------------------------------------------------------------------------------
+
+/// The temporal anti-aliasing mixes a share of the new picture into its history each frame (`r_aaCurrFrameAmount` 0.2, and
+/// `r_aaCurrFrameMotionAmount` 0.4 where things move: ConVars at main+0x2ebae18 and +0x2ebaee8): at high rates moving leaves and cloth
+/// were smeared for a shorter time and looked sharper than at 60 (they moved alike with it off: runs 20261220-231016, -224722). Here the
+/// shares can follow the step as if the history lasted as long as at 60 frames a second (`SOTC_AA_HZ=60`; off by default): 1 - (1 -
+/// share)^(60 x step). A value the game or its console sets is taken as the new share at 60. Tried (run 20261221-011426): 30 frames a
+/// second then looked smoother than 90 and 210 (a tree 0.79 against 1.21 and 1.23), worse than without it: the blend also clamps the
+/// history to the neighbours' colours and treats moving pixels apart, so the shares alone don't set how long things smear.
+const AA_SHARES: [u64; 2] = [0x2ebae18, 0x2ebaee8];
+static AA_BASE: [AtomicU32; 2] = [const { AtomicU32::new(0) }; 2];
+static AA_WROTE: [AtomicU32; 2] = [const { AtomicU32::new(0) }; 2];
+
+fn aa_frame() {
+    let hz = crate::tune::get(crate::tune::AA_HZ);
+    let step = f32::from_bits(TAKEN.load(Relaxed));
+    let base = NOMINAL_AT.load(Acquire).wrapping_sub(NOMINAL);
+    if hz <= 0 || !(step > 0.0) || NOMINAL_AT.load(Acquire) == 0 {
+        return;
+    }
+    for (k, &o) in AA_SHARES.iter().enumerate() {
+        // SAFETY: the ConVar's value as the game reads it, through the pointer at +0x60; checked readable once it is there.
+        unsafe {
+            let p = *((base + o + 0x60) as *const u64);
+            if p == 0 || !crate::mem::is_guest(p, 4) {
+                continue;
+            }
+            let now = *(p as *const f32);
+            if now.to_bits() != AA_WROTE[k].load(Relaxed) {
+                AA_BASE[k].store(now.to_bits(), Relaxed);
+            }
+            let share = f32::from_bits(AA_BASE[k].load(Relaxed)).clamp(0.0, 1.0);
+            let v = 1.0 - (1.0 - share).powf(hz as f32 * step.min(0.1));
+            *(p as *mut f32) = v;
+            AA_WROTE[k].store(v.to_bits(), Relaxed);
+        }
+    }
+}
+
 /// At the end of each frame.
 pub fn frame() {
+    aa_frame();
     often_frame();
     track_frame();
     let mut g = SEARCH.lock();
@@ -422,22 +462,23 @@ fn often_frame() {
 /// Control command `pretend track <frames> [name]`: Wander's place every frame into `track_<name>.txt` (frame, x, y, z), for comparing
 /// how far he goes in the same time of the game's at several rates. The game's getter of the player (0x7ca090; it also takes a
 /// reference, so it is called once) and the entity's transform (+0x120, its place's pointer at +0x150; `tools/actors.py`).
-static TRACK: parking_lot::Mutex<Option<(u32, String, Vec<[f32; 6]>)>> = parking_lot::Mutex::new(None);
+static TRACK: parking_lot::Mutex<Option<(u32, String, Vec<[f32; 9]>)>> = parking_lot::Mutex::new(None);
 /// The game's getters of Wander and Agro.
 const PLAYER: u64 = 0x7ca090;
 const HORSE: u64 = 0x7ca5a0;
+const COLOSSUS: u64 = 0x7ca640;
 
 pub fn track(frames: u32, name: &str) {
     *TRACK.lock() = Some((frames, name.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '_').collect(), Vec::new()));
 }
 
 fn track_frame() {
-    static ENTITY: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+    static ENTITY: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
     let mut g = TRACK.lock();
     let Some((n, name, l)) = g.as_mut() else { return };
     let base = NOMINAL_AT.load(Acquire).wrapping_sub(NOMINAL);
-    let mut row = [f32::NAN; 6];
-    for (k, getter) in [PLAYER, HORSE].into_iter().enumerate() {
+    let mut row = [f32::NAN; 9];
+    for (k, getter) in [PLAYER, HORSE, COLOSSUS].into_iter().enumerate() {
         if ENTITY[k].load(Relaxed) == 0 {
             // SAFETY: the game's getter, no arguments, the entity or 0.
             let f: extern "sysv64" fn() -> u64 = unsafe { std::mem::transmute(base + getter) };
@@ -457,7 +498,7 @@ fn track_frame() {
             let text: String = l.iter().enumerate().map(|(i, p)| format!("{i} {}\n", p.map(|v| format!("{v:.4}")).join(" "))).collect();
             let _ = std::fs::write(d.join(format!("track_{name}.txt")), text);
         }
-        crate::info!("by time: track {name}: {} frames, Wander at {:?}, Agro at {:?}", l.len(), &row[..3], &row[3..]);
+        crate::info!("by time: track {name}: {} frames, Wander at {:?}, Agro at {:?}, the colossus at {:?}", l.len(), &row[..3], &row[3..6], &row[6..]);
         *g = None;
     }
 }
@@ -472,6 +513,8 @@ pub fn pad() {
     // SAFETY: the game's globals.
     let (a, b) = unsafe { (*((base + 0x3014078) as *const [u32; 8]), *((base + 0x30140f8) as *const [u32; 8])) };
     crate::info!("by time: pad holds {a:?} {b:?}");
+    // SAFETY: a global of the game's: the gameplay's step (grip, health, the cloth's damping use it).
+    crate::info!("by time: the gameplay's step (main+0x325de90) {}", unsafe { *((base + 0x325de90) as *const f32) });
     // The renderer's frame records (a ring of 8 of 0x11b0 bytes at [[main+0x2edf140]+0x10], the frame's number at +8): the last one's
     // +0xd50, the fur's step (0x18cc4d, kept between 1 and 50 ms), and the wind's strength at +0x1154.
     // SAFETY: read only where readable.
@@ -484,5 +527,19 @@ pub fn pad() {
                 crate::info!("by time: frame record {n}: +0xd50 {}, wind {}", *((at + 0xd50) as *const f32), *((at + 0x1154) as *const f32));
             }
         }
+    }
+}
+
+/// The values of ConVars of the game (their objects' offsets in the module; the value through the pointer at +0x60), into the log
+/// (control command `pretend convar <hex>...`).
+pub fn convars(l: &[u64]) {
+    let base = NOMINAL_AT.load(Acquire).wrapping_sub(NOMINAL);
+    for &o in l {
+        // SAFETY: read only where readable.
+        let v = unsafe {
+            let p = *((base + o + 0x60) as *const u64);
+            crate::mem::readable(p, 4).then(|| *(p as *const f32))
+        };
+        crate::info!("by time: convar {o:#x}: {v:?}");
     }
 }

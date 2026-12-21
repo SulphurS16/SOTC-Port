@@ -484,6 +484,7 @@ fn poll_control(path: &Path, offset: &mut u64) {
                         bytime::track(n, parts.next().unwrap_or("t"))
                     }
                     Some("pad") => bytime::pad(),
+                    Some("convar") => bytime::convars(&parts.by_ref().filter_map(|x| u64::from_str_radix(x.trim_start_matches("0x"), 16).ok()).collect::<Vec<_>>()),
                     Some("often") => bytime::often(parts.next().and_then(|v| v.parse().ok()).unwrap_or(120)),
                     // `pretend steps [low] [high]`: what in memory goes by the frame (steps.txt).
                     Some("steps") => {
