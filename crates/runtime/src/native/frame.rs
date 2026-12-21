@@ -82,6 +82,9 @@ fn send(m: Message) {
             .stack_size(16 << 20)
             .spawn(move || {
                 crate::log::set_thread_name("frame builder");
+                // (The frame's critical path: above other programs, as the old renderer's command processors.)
+                #[cfg(windows)]
+                crate::thread::raise_priority();
                 let mut frame = gnm::tape::Frame::default();
                 for m in from {
                     match m {

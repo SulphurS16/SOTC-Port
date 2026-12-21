@@ -55,9 +55,16 @@ fn log(level: u8, text: &str) {
 }
 
 /// A thread of the renderer's begins: its name; the helpers that translate and compile programs ahead go below the game's threads
-/// (with the driver's own cache empty they compiled for a minute and more, and the game's frames took 10 to 30 ms meanwhile).
+/// (with the driver's own cache empty they compiled for a minute and more, and the game's frames took 10 to 30 ms meanwhile). The
+/// crew does the frame's own work, which the frame builder waits for: above other programs' threads, as the frame builder (a
+/// flight on 2026-12-21: another program took 80 % of the processor for ten seconds, the crew's pieces waited behind it, and
+/// frames took 20 to 130 ms).
 fn started(name: &str) {
     crate::log::set_thread_name(name);
+    if name.starts_with("crew") {
+        #[cfg(windows)]
+        crate::thread::raise_priority();
+    }
     if name.starts_with("programs") {
         #[cfg(windows)]
         // SAFETY: this thread's own priority.
