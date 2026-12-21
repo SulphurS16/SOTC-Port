@@ -44,7 +44,8 @@ pub struct Gpu {
     pub(crate) memory: memory::Allocator,
     pub(crate) table: resources::Table,
     pub(crate) layout: vk::PipelineLayout,
-    pub(crate) cache: vk::PipelineCache,
+    /// The pipeline caches (`CACHES`; what is made of a program goes to the one its words' hash names).
+    pub(crate) caches: Vec<vk::PipelineCache>,
     pub(crate) queries: query::Queries,
     /// Counts submissions: its value is the last one the device finished.
     timeline: vk::Semaphore,
@@ -62,6 +63,29 @@ pub struct Gpu {
     pub(crate) sparse: bool,
     /// Compiled pipelines kept by the port (`binary`), where the device can.
     pub(crate) binaries: Option<binary::Binaries>,
+}
+
+/// Pipeline caches, kept in one file: NVIDIA's driver holds about 655 MiB in one cache and lets the oldest go for anything new
+/// (2026-12-21, `gnm/examples/partcache.rs`: with the game's 654 MiB cache 20,000 parts were compiled again, 23 ms each, and the file
+/// grew by 1 MiB; every start compiled some 15,000 parts). Spread over several, each stays below that.
+pub const CACHES: usize = 8;
+const CACHES_MAGIC: &[u8; 8] = b"SOTCPC08";
+
+/// Several caches' data in one file: the magic, then each one's length (u64) and data. Anything else is no cache (one of an older
+/// build, kept in one piece, is let go: it was full).
+fn caches_split(b: &[u8]) -> Vec<&[u8]> {
+    let mut out = vec![&b[0..0]; CACHES];
+    if !b.starts_with(CACHES_MAGIC) {
+        return out;
+    }
+    let mut at = 8;
+    for o in out.iter_mut() {
+        let Some(n) = b.get(at..at + 8).map(|x| u64::from_le_bytes(x.try_into().unwrap()) as usize) else { break };
+        let Some(d) = b.get(at + 8..at + 8 + n) else { break };
+        *o = d;
+        at += 8 + n;
+    }
+    out
 }
 
 /// Where the compiled pipelines are kept (`binary`); set before `Gpu::new`. None: not kept.
@@ -505,17 +529,21 @@ impl Gpu {
             let sets = [table.layout];
             let pc = [vk::PushConstantRange::default().stage_flags(vk::ShaderStageFlags::ALL).size(128)];
             let layout = err("pipeline layout", dev.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().set_layouts(&sets).push_constant_ranges(&pc), None))?;
-            let read = cache.len();
-            let cache = match dev.create_pipeline_cache(&vk::PipelineCacheCreateInfo::default().initial_data(cache), None) {
-                Ok(c) => {
-                    gpu_log!(0, "pipeline cache: {} MiB read", read >> 20);
-                    c
-                }
-                Err(e) => {
-                    gpu_log!(1, "pipeline cache: {} MiB refused ({e}), starting empty", read >> 20);
-                    err("pipeline cache", dev.create_pipeline_cache(&vk::PipelineCacheCreateInfo::default(), None))?
-                }
-            };
+            let mut caches = Vec::new();
+            let mut read = 0;
+            for d in caches_split(cache) {
+                caches.push(match dev.create_pipeline_cache(&vk::PipelineCacheCreateInfo::default().initial_data(d), None) {
+                    Ok(c) => {
+                        read += d.len();
+                        c
+                    }
+                    Err(e) => {
+                        gpu_log!(1, "pipeline cache: {} MiB refused ({e}), starting empty", d.len() >> 20);
+                        err("pipeline cache", dev.create_pipeline_cache(&vk::PipelineCacheCreateInfo::default(), None))?
+                    }
+                });
+            }
+            gpu_log!(0, "pipeline caches: {} MiB read in {CACHES}", read >> 20);
             gpu_log!(0, "{} ({}), {} MiB, {} MiB written directly", caps.name, caps.driver, caps.video_memory >> 20, caps.direct_memory >> 20);
             let g: &'static Gpu = Box::leak(Box::new(Gpu {
                 swap: khr::swapchain::Device::new(&instance, &dev),
@@ -534,7 +562,7 @@ impl Gpu {
                 caps,
                 table,
                 layout,
-                cache,
+                caches,
                 queries,
                 timeline,
                 submitted: AtomicU64::new(0),
@@ -573,8 +601,14 @@ impl Gpu {
 
     /// The pipeline cache, to keep for the next run.
     pub fn cache_data(&self) -> Vec<u8> {
-        // SAFETY: the device's own cache.
-        unsafe { self.dev.get_pipeline_cache_data(self.cache) }.unwrap_or_default()
+        let mut out = CACHES_MAGIC.to_vec();
+        for &c in &self.caches {
+            // SAFETY: the device's own cache.
+            let d = unsafe { self.dev.get_pipeline_cache_data(c) }.unwrap_or_default();
+            out.extend_from_slice(&(d.len() as u64).to_le_bytes());
+            out.extend_from_slice(&d);
+        }
+        out
     }
 
     /// The number the next submission gets.

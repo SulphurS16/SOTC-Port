@@ -9,6 +9,8 @@ use std::sync::Arc;
 pub struct Module {
     gpu: &'static Gpu,
     pub(crate) raw: vk::ShaderModule,
+    /// Which of the pipeline caches keeps what is made of it (a hash of its words: the same in every run).
+    pub(crate) shard: usize,
 }
 
 impl Drop for Module {
@@ -127,7 +129,8 @@ impl Gpu {
         };
         // SAFETY: the words come from this port's own translators, checked by the validator in development.
         let raw = err("program", unsafe { self.dev.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(spirv), None) })?;
-        Ok(Module { gpu: self, raw })
+        let shard = spirv.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, w| (h ^ *w as u64).wrapping_mul(0x100_0000_01b3)) as usize % super::CACHES;
+        Ok(Module { gpu: self, raw, shard })
     }
 
     /// `lanes`: how many have to run together (0: whatever the device likes).
@@ -139,7 +142,7 @@ impl Gpu {
         }
         let mut info = vk::ComputePipelineCreateInfo::default().stage(stage).layout(self.layout);
         let at: *mut vk::ComputePipelineCreateInfo = &mut info;
-        let cache = if self.binaries.is_some() { vk::PipelineCache::null() } else { self.cache };
+        let cache = if self.binaries.is_some() { vk::PipelineCache::null() } else { self.caches[m.shard] };
         // SAFETY: the create info above.
         let next = unsafe { &raw mut (*at).p_next };
         let mut run = move |extra: u64| {
@@ -262,7 +265,8 @@ impl Gpu {
             info = info.flags(vk::PipelineCreateFlags::LIBRARY_KHR).push_next(&mut lib);
         }
         let at: *mut vk::GraphicsPipelineCreateInfo = &mut info;
-        let cache = if self.binaries.is_some() { vk::PipelineCache::null() } else { self.cache };
+        let shard = d.vertex.or(d.pixel).map_or(0, |m| m.shard);
+        let cache = if self.binaries.is_some() { vk::PipelineCache::null() } else { self.caches[shard] };
         // SAFETY: the create info above.
         let next = unsafe { &raw mut (*at).p_next };
         let mut run = move |extra: u64| {
