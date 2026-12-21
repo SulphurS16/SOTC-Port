@@ -485,6 +485,27 @@ unsafe fn find_monitor(name: &str) -> Option<Monitor> {
     unsafe { monitor_info(primary) }
 }
 
+/// The refresh rate of the monitor the window is on (Hz; 0: unknown), looked up again at most every two seconds.
+pub fn refresh_hz() -> u32 {
+    static AT: Mutex<Option<(std::time::Instant, u32)>> = Mutex::new(None);
+    let mut g = AT.lock();
+    if let Some((t, hz)) = *g {
+        if t.elapsed() < std::time::Duration::from_secs(2) {
+            return hz;
+        }
+    }
+    let hz = WINDOW
+        .get()
+        .and_then(|w| unsafe { window_monitor(w.hwnd as HWND) })
+        .map_or(0, |m| {
+            let mut dm: DEVMODEW = unsafe { std::mem::zeroed() };
+            dm.dmSize = std::mem::size_of::<DEVMODEW>() as u16;
+            if unsafe { EnumDisplaySettingsW(m.device.as_ptr(), ENUM_CURRENT_SETTINGS, &mut dm) } != 0 { dm.dmDisplayFrequency } else { 0 }
+        });
+    *g = Some((std::time::Instant::now(), hz));
+    hz
+}
+
 unsafe fn window_monitor(hwnd: HWND) -> Option<Monitor> {
     unsafe { monitor_info(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST)) }
 }

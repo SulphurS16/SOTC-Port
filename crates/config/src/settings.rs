@@ -49,6 +49,17 @@ pub enum FrameCap {
     Off,
 }
 
+/// The frame-rate limit of the native renderer (`frame_limit`); the game runs in its unlocked mode under it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FrameLimit {
+    /// No limit (V-Sync, where it is on, still waits for the display).
+    None,
+    /// The display's own refresh rate.
+    Display,
+    /// So many frames a second (20 to 1000).
+    Fps(u32),
+}
+
 /// The system language the game is told (`system_code`, the first variant's
 /// code). This game keeps every language's menu and subtitle text in its pak
 /// archives (`text/**/<name>.<lang>.ctxt`; also cs, el, th, which system
@@ -472,6 +483,7 @@ pub struct Settings {
     pub scaling: Scaling,
     pub filter: Filter,
     pub frame_cap: FrameCap,
+    pub frame_limit: FrameLimit,
     pub new_shaders: NewShaders,
     pub low_latency: LowLatency,
     pub button_prompts: ButtonPrompts,
@@ -532,6 +544,7 @@ impl Default for Settings {
             scaling: Scaling::Fit,
             filter: Filter::Smooth,
             frame_cap: FrameCap::Game,
+            frame_limit: FrameLimit::Display,
             // (Skip: on a first play, waiting for each new effect's compile
             // made a walk at Valus present 42 frames in 75 s against 139 --
             // run 20261102-023511.)
@@ -605,6 +618,10 @@ filter = smooth
 # a second; off = the game's unlocked mode, no limit. The game keeps
 # real-time speed while it draws at least 10 frames a second.
 frame_cap = game
+# The native renderer's limit (the game runs in its unlocked mode and keeps its
+# speed at any rate): display = the display's refresh rate; none = no limit;
+# or a number of frames a second, 20 to 1000.
+frame_limit = display
 # The first time the game shows an effect, its shader is compiled: skip =
 # the frame is drawn without that effect meanwhile (no pause, the effect may
 # be missing for a moment; effects whose results the game reads are always
@@ -782,6 +799,14 @@ impl Settings {
                     "off" | "uncapped" | "0" => s.frame_cap = FrameCap::Off,
                     _ => errs.push(bad("game, 60 or off")),
                 },
+                "frame_limit" => match lv.as_str() {
+                    "none" | "off" | "0" | "unlimited" => s.frame_limit = FrameLimit::None,
+                    "display" | "screen" | "refresh" => s.frame_limit = FrameLimit::Display,
+                    v => match num(v.trim_end_matches("fps").trim()).filter(|n| (20..=1000).contains(n)) {
+                        Some(n) => s.frame_limit = FrameLimit::Fps(n),
+                        None => errs.push(bad("display, none or 20 to 1000")),
+                    },
+                },
                 "new_shaders" => match lv.as_str() {
                     "wait" => s.new_shaders = NewShaders::Wait,
                     "skip" => s.new_shaders = NewShaders::Skip,
@@ -940,6 +965,12 @@ impl Settings {
             FrameCap::Fps60 => "60",
             FrameCap::Off => "off",
         });
+        let limit = match self.frame_limit {
+            FrameLimit::None => "none".to_string(),
+            FrameLimit::Display => "display".to_string(),
+            FrameLimit::Fps(n) => n.to_string(),
+        };
+        f.set("frame_limit", &limit);
         f.set("new_shaders", match self.new_shaders {
             NewShaders::Wait => "wait",
             NewShaders::Skip => "skip",

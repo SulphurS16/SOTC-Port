@@ -124,6 +124,10 @@ fn immediate_flips() -> bool {
 /// 1 the game's, 60), else settings.txt `frame_cap`.
 pub fn frame_cap() -> crate::config::FrameCap {
     use crate::config::FrameCap;
+    // (The native renderer keeps the game in its unlocked mode and holds the frame rate itself: `frame_limit`.)
+    if crate::native::on() && crate::tune::get(crate::tune::FRAME_CAP) == -1 {
+        return FrameCap::Off;
+    }
     match crate::tune::get(crate::tune::FRAME_CAP) {
         -1 => crate::config::settings().frame_cap,
         0 => FrameCap::Off,

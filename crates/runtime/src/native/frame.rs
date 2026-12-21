@@ -236,24 +236,51 @@ pub fn wait_frame(label: u64, want: u64) {
 
 // --- Pace -------------------------------------------------------------------------------------------------------------------
 
-/// Holds the frame back to the limit in force.
+/// Holds the frame back to the limit in force: `SOTC_FPS` for tests, else the player's (`frame_limit`: none, the display's refresh rate,
+/// or a number). The game runs in its unlocked mode under it and keeps its pace at any rate (`bytime`). A frame that comes late
+/// starts the schedule anew rather than letting the next ones crowd in.
 fn pace() {
     static NEXT: Mutex<Option<Instant>> = Mutex::new(None);
     let fps = crate::tune::get(crate::tune::FPS);
-    let limit = if fps > 0 { Some(Duration::from_nanos(1_000_000_000 / fps as u64)) } else { crate::hle::libs::videoout::native_interval() };
-    let Some(every) = limit else {
+    let rate = if fps > 0 {
+        Some(fps as f64)
+    } else {
+        match crate::config::frame_limit() {
+            crate::config::FrameLimit::None => None,
+            crate::config::FrameLimit::Fps(n) => Some(n as f64),
+            crate::config::FrameLimit::Display => match crate::gpu::vk::window::refresh_hz() {
+                0 => None,
+                // (59 Hz and the like are 59.94.)
+                hz => Some(if matches!(hz, 59 | 119 | 143 | 239) { (hz + 1) as f64 * 1000.0 / 1001.0 } else { hz as f64 }),
+            },
+        }
+    };
+    let Some(rate) = rate else {
         *NEXT.lock() = None;
         return;
     };
+    let every = Duration::from_secs_f64(1.0 / rate);
     let mut next = NEXT.lock();
     let now = Instant::now();
     match *next {
         Some(t) if t > now => {
-            std::thread::sleep(t - now);
+            wait_until(t);
             *next = Some(t + every);
         }
-        Some(t) if now < t + Duration::from_millis(4) => *next = Some(t + every),
+        Some(t) if now < t + every / 2 => *next = Some(t + every),
         _ => *next = Some(now + every),
+    }
+}
+
+/// Sleeps until shortly before `t` (the system's timer is coarse), then waits the rest out on the processor.
+fn wait_until(t: Instant) {
+    let spin = Duration::from_micros(1500);
+    let now = Instant::now();
+    if t > now + spin {
+        std::thread::sleep(t - now - spin);
+    }
+    while Instant::now() < t {
+        std::hint::spin_loop();
     }
 }
 

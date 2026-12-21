@@ -299,13 +299,36 @@ fn build() -> Menu {
         &aspects,
         Effect::Restart,
     ));
-    pc.push(b.choice(
-        "frame_cap",
-        "Frame Rate",
-        Some("The game's own frame-rate modes: 30, 60 (as on a PS4 Pro) or unlocked. The game keeps real-time speed in each."),
-        &vals(&[("game", "30"), ("60", "60"), ("off", "Unlocked")]),
-        Effect::Now,
-    ));
+    if crate::native::on() {
+        // (The native renderer: the game runs unlocked and keeps its speed at any rate; the port holds the limit.)
+        let lim = vals(&[
+            ("display", "Display"),
+            ("none", "None"),
+            ("30", "30"),
+            ("60", "60"),
+            ("90", "90"),
+            ("120", "120"),
+            ("144", "144"),
+            ("165", "165"),
+            ("240", "240"),
+        ]);
+        let lim = with_current(lim, cur(&b, "frame_limit").as_deref());
+        pc.push(b.choice(
+            "frame_limit",
+            "Frame Rate Limit",
+            Some("The most frames a second the game draws: the display's refresh rate, none, or a number (settings.txt takes any from 20 to 1000). The game keeps its speed at every rate."),
+            &lim,
+            Effect::Now,
+        ));
+    } else {
+        pc.push(b.choice(
+            "frame_cap",
+            "Frame Rate",
+            Some("The game's own frame-rate modes: 30, 60 (as on a PS4 Pro) or unlocked. The game keeps real-time speed in each."),
+            &vals(&[("game", "30"), ("60", "60"), ("off", "Unlocked")]),
+            Effect::Now,
+        ));
+    }
     pc.push(b.choice(
         "vsync",
         "V-Sync",
@@ -812,6 +835,11 @@ fn setting_of(m: &Menu, id: &str) -> Option<String> {
 fn live(m: &Menu, id: &str, setting: &str) {
     use crate::config::{Filter, FrameCap, Scaling, VSync};
     match id {
+        "frame_limit" => crate::config::set_frame_limit(match setting {
+            "none" => crate::config::FrameLimit::None,
+            "display" => crate::config::FrameLimit::Display,
+            v => v.parse().ok().filter(|n| (20..=1000).contains(n)).map_or(crate::config::FrameLimit::Display, crate::config::FrameLimit::Fps),
+        }),
         "frame_cap" => crate::title_patches::set_frame_mode(
             match setting {
                 "60" => FrameCap::Fps60,
