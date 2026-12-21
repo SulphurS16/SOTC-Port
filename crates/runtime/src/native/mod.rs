@@ -10,7 +10,7 @@ mod frame;
 mod look;
 pub mod memory;
 mod own;
-mod patch;
+pub(crate) mod patch;
 mod statics;
 mod textures;
 mod timeline;

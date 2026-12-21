@@ -476,7 +476,23 @@ fn poll_control(path: &Path, offset: &mut u64) {
             }
             "pretend" => {
                 // `pretend <n>`: the game's frames last exactly 1/n s from now on (0: as they take); `bytime`.
-                bytime::pretend(parts.next().and_then(|v| v.parse().ok()).unwrap_or(0));
+                match parts.next() {
+                    // `pretend often [frames]`: calls per frame of the functions SOTC_OFTEN names (often.txt).
+                    // `pretend track <frames> [name]`: Wander's place every frame (track_<name>.txt).
+                    Some("track") => {
+                        let n = parts.next().and_then(|v| v.parse().ok()).unwrap_or(120);
+                        bytime::track(n, parts.next().unwrap_or("t"))
+                    }
+                    Some("pad") => bytime::pad(),
+                    Some("often") => bytime::often(parts.next().and_then(|v| v.parse().ok()).unwrap_or(120)),
+                    // `pretend steps [low] [high]`: what in memory goes by the frame (steps.txt).
+                    Some("steps") => {
+                        let mut n = |d: u32| parts.next().and_then(|v| v.parse().ok()).unwrap_or(d);
+                        let (low, high) = (n(30), n(210));
+                        bytime::search(low, high)
+                    }
+                    v => bytime::pretend(v.and_then(|v| v.parse().ok()).unwrap_or(0)),
+                }
                 Ok(())
             }
             "native" => {

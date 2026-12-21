@@ -271,7 +271,7 @@ impl Binaries {
                 }
             }
             let rel = Release { ty: RELEASE, next: std::ptr::null(), pipeline: p };
-            (self.release)(self.device, &rel, std::ptr::null());
+            let _ = (self.release)(self.device, &rel, std::ptr::null());
         }
         out
     }

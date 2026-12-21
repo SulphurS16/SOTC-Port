@@ -8,6 +8,56 @@
 
 use std::sync::atomic::{AtomicU32, Ordering::*};
 
+crate::native::patch::own! {
+    input_sample(also): 0x57bd20, fn(u32), input_sample;
+}
+
+/// The step the game took last, as `f32` bits (written by the frame step's detour).
+static TAKEN: AtomicU32 = AtomicU32::new(0);
+
+/// The pads as the game sees them, sampled 60 times a second of the game's (`SOTC_INPUT_HZ`, 60; 0: once a frame, as the game does).
+///
+/// The main thread's sampler (0x57bd20) puts one sample a frame into a ring of 30; the game update rebuilds its pad table from the
+/// samples waiting (0x688e40: held, pressed, released, and per button how many samples it has been held), and the player's input
+/// turns those counts into seconds at 1/60 s a sample (0x6303ec and eight more in 0x62f0f0). At 30 frames a second a tap counted half
+/// its length, at 210 three and a half times: the same short taps of cross on Agro threw Wander off at 30, spurred her to a gallop at 60
+/// and did next to nothing at 210 (runs 20261220-233755, -234247). Here the game's sampler runs as often as 1/60 s of the game's time has
+/// passed: twice a frame at 30, in two frames of seven at 210. A frame without a new sample leaves what is held as it is and
+/// shows no new presses or releases (0x688e40 does nothing without samples).
+extern "sysv64" fn input_sample(pad: u32) {
+    static OWED: AtomicU32 = AtomicU32::new(0);
+    let Some(f) = own::input_sample() else { return };
+    let hz = crate::tune::get(crate::tune::INPUT_HZ);
+    let step = f32::from_bits(TAKEN.load(Relaxed));
+    if hz <= 0 || !(step > 0.0) {
+        return f(pad);
+    }
+    let owed = f32::from_bits(OWED.load(Relaxed)) + step * hz as f32;
+    let n = (owed.floor() as u32).min(8);
+    OWED.store((owed - n as f32).clamp(0.0, 1.0).to_bits(), Relaxed);
+    for _ in 0..n {
+        f(pad);
+    }
+}
+
+/// What the game takes for the length of a frame (`DAT_02eee7b0`): the display's interval at its flip rate, 1/60 s in its
+/// 60 fps and unlocked modes. `GameCoreLoop::GameLoop` sets it before each frame step; after the step the physics manager
+/// is started with it (0x25bb30 -> `PhysicsManager::StartSimulation` 0xa3f140: rigid bodies, ragdolls, APEX cloth), the game's
+/// list of countdowns is counted down by it (0x277c30, from 0x25d8b0) and the developers' automation (0x3c0df0). On the
+/// console the frame rate was held to that interval; at other rates all of these went faster or slower than the game: Wander's
+/// cloak fluttered 2.3 to 2.8 times as much at 210 frames a second as at 30, also with the wind held steady (runs
+/// 20261220-220357 to -222410), APEX handed 1/60 s each frame whatever the frame took (run -222551).
+const NOMINAL: u64 = 0x2eee7b0;
+/// The most it is given (`PHYSICS_STEP`): the console's longest, its 30 fps mode's.
+static LONGEST: AtomicU32 = AtomicU32::new(0);
+/// A camera blend (its value at main+0x2dca478, its end at +0x2dca47c) that the gameplay step raises once a frame by 1/30 (0x5c7500,
+/// from 0x7b9610 <- 0x5c7400 <- 0x79ec10; the add at 0x5c751b reads the constant at 0x1266338, used nowhere else): seven times as fast
+/// at 210 frames a second. The add reads a slot of ours instead, which the frame step fills with its step: 1/30 at 30 frames a second.
+const RAMP: (u32, u32, u64) = (0x5c751b, 0x5c7523, 0x1266338);
+static RAMP_AT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// The game's address of `NOMINAL`, once known.
+static NOMINAL_AT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// The step the game is told, as the bits of an `f32` in seconds (0: the measured one).
 pub static PRETEND: AtomicU32 = AtomicU32::new(0);
 
@@ -23,6 +73,18 @@ pub fn install(p: &mut crate::patch::Patcher) {
     if n > 0 {
         pretend(n as u32);
     }
+    crate::native::patch::install(p, &table());
+    install_counters(p);
+    if crate::tune::get(crate::tune::PHYSICS_STEP) > 0 {
+        if let Some(slot) = p.alloc_data(&(1.0f32 / 30.0).to_le_bytes()) {
+            if crate::native::patch::redirect(p, RAMP.0, RAMP.1, RAMP.2, slot - p.base) == 1 {
+                RAMP_AT.store(slot, Release);
+            }
+        }
+    }
+    let ms = crate::tune::get(crate::tune::PHYSICS_STEP);
+    LONGEST.store(if ms > 0 { (ms as f32 / 1000.0).to_bits() } else { 0 }, Release);
+    NOMINAL_AT.store(p.base + NOMINAL, Release);
     match p.detour(STEP.0, STEP.1, step_code) {
         Ok(t) => crate::info!("by time: the frame step +{:#x} detoured to {t:#x} (pretend)", STEP.0),
         Err(e) => crate::warn!("by time: the frame step not detoured: {e}"),
@@ -35,7 +97,8 @@ pub fn pretend(n: u32) {
     crate::info!("by time: the game's frames last {}", if n == 0 { "as long as they take".into() } else { format!("1/{n} s") });
 }
 
-/// Run before the step is stored (rbx = the loop's timer): with a pretended step, xmm2 and [rbx+0x28] become it. Keeps rax.
+/// Run before the step is stored (rbx = the loop's timer): with a pretended step, xmm2 and [rbx+0x28] become it; then the
+/// game's length of a frame (`NOMINAL`) becomes the step, at most `LONGEST` (0: left alone). Keeps rax; xmm4 is free here.
 fn step_code(at: u64) -> Result<Vec<u8>, String> {
     use iced_x86::code_asm::*;
     let ef = |e: IcedError| e.to_string();
@@ -49,6 +112,342 @@ fn step_code(at: u64) -> Result<Vec<u8>, String> {
     a.vmovd(xmm2, eax).map_err(ef)?;
     a.vmovss(dword_ptr(rbx + 0x28), xmm2).map_err(ef)?;
     a.set_label(&mut skip).map_err(ef)?;
+    a.mov(rax, &TAKEN as *const AtomicU32 as u64).map_err(ef)?;
+    a.vmovss(dword_ptr(rax), xmm2).map_err(ef)?;
+    let ramp = RAMP_AT.load(Acquire);
+    if ramp != 0 {
+        a.mov(rax, ramp).map_err(ef)?;
+        a.vmovss(dword_ptr(rax), xmm2).map_err(ef)?;
+    }
+    let mut done = a.create_label();
+    a.mov(rax, &LONGEST as *const AtomicU32 as u64).map_err(ef)?;
+    a.vmovss(xmm4, dword_ptr(rax)).map_err(ef)?;
+    a.cmp(dword_ptr(rax), 0).map_err(ef)?;
+    a.je(done).map_err(ef)?;
+    a.vminss(xmm4, xmm2, xmm4).map_err(ef)?;
+    a.mov(rax, NOMINAL_AT.load(Acquire)).map_err(ef)?;
+    a.vmovss(dword_ptr(rax), xmm4).map_err(ef)?;
+    a.set_label(&mut done).map_err(ef)?;
     a.pop(rax).map_err(ef)?;
     a.assemble(at).map_err(ef)
+}
+
+// --- Finding what goes by the frame ----------------------------------------------------------------------------------------------
+
+/// The search (control command `pretend steps [low] [high]`): every number (32-bit float) in the game's writable memory that grows
+/// steadily over a second of the game's time at the low rate is followed over a second at the high one, the game told each time that
+/// its frames last exactly so long. What goes by time moves as far at both; what goes by the frame moves high/low times as far.
+/// `steps.txt` in the run's folder: address, where it lies, value, change in a second at each rate, their ratio. (After the owner's
+/// another port, its `steps.rs`.)
+struct Search {
+    low: u32,
+    high: u32,
+    frame: u32,
+    stage: u8,
+    /// Ranges read and their words, at the first look.
+    first: Vec<(u64, Vec<u32>)>,
+    /// Candidates: address, value at the low rate's looks, its change.
+    found: Vec<(u64, [f32; 3], f32)>,
+    high_looks: Vec<[f32; 3]>,
+}
+static SEARCH: parking_lot::Mutex<Option<Search>> = parking_lot::Mutex::new(None);
+/// Frames to settle after the rate changes.
+const SETTLE: u32 = 20;
+
+pub fn search(low: u32, high: u32) {
+    let mut kinds: std::collections::BTreeMap<String, (u64, u32)> = Default::default();
+    for v in crate::mem::MEM.read().vmas.values() {
+        let e = kinds.entry(format!("{:?} prot {:#x} type {}", v.kind, v.prot, v.mtype)).or_default();
+        e.0 += v.size;
+        e.1 += 1;
+    }
+    for (k, (b, n)) in kinds {
+        crate::info!("by time: memory {k}: {} MiB in {n}", b >> 20);
+    }
+    crate::info!("by time: searching memory for what goes by the frame, at {low} and {high} frames a second");
+    *SEARCH.lock() = Some(Search { low, high, frame: 0, stage: 0, first: Vec::new(), found: Vec::new(), high_looks: Vec::new() });
+}
+
+/// The ranges of the game's memory its processor code may write, as committed readable pages.
+fn ranges() -> Vec<(u64, u64)> {
+    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_GUARD, PAGE_NOACCESS, VirtualQuery};
+    // (Direct memory, 5 GB in thousands of pieces, holds what the card reads too; looking at all of it took 88 s. `SOTC_STEPS_DIRECT=1`.)
+    let direct = std::env::var("SOTC_STEPS_DIRECT").is_ok_and(|v| v == "1");
+    let vmas: Vec<(u64, u64)> = crate::mem::MEM
+        .read()
+        .vmas
+        .values()
+        .filter(|v| v.prot & crate::mem::PROT_CPU_WRITE != 0 && (direct || !matches!(v.kind, crate::mem::VmaKind::Direct)))
+        .map(|v| (v.start, v.end()))
+        .collect();
+    let mut out = Vec::new();
+    for (lo, hi) in vmas {
+        let mut a = lo;
+        while a < hi {
+            // SAFETY: a query, nothing read.
+            let mut m: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+            if unsafe { VirtualQuery(a as *const _, &mut m, std::mem::size_of::<MEMORY_BASIC_INFORMATION>()) } == 0 {
+                break;
+            }
+            let end = (m.BaseAddress as u64 + m.RegionSize as u64).min(hi);
+            if m.State == MEM_COMMIT && m.Protect != 0 && m.Protect & (PAGE_NOACCESS | PAGE_GUARD) == 0 {
+                out.push((a, end));
+            }
+            a = end;
+        }
+    }
+    out
+}
+
+fn read(a: u64) -> f32 {
+    // SAFETY: an address of a range found readable just now; the game may change it meanwhile, which is what is measured.
+    unsafe { std::ptr::read_volatile(a as *const f32) }
+}
+
+/// Whether an address lies in one of the ranges (sorted, apart).
+fn inside(l: &[(u64, u64)], a: u64) -> bool {
+    let i = l.partition_point(|r| r.1 <= a);
+    i < l.len() && l[i].0 <= a
+}
+
+/// The values at addresses that are still there (NaN where not).
+fn look(addresses: impl Iterator<Item = u64>) -> Vec<f32> {
+    let mut now = ranges();
+    now.sort();
+    addresses.map(|a| if inside(&now, a) { read(a) } else { f32::NAN }).collect()
+}
+
+/// Whether a value changed steadily: two changes alike, not too small.
+fn steady(v: &[f32; 3]) -> Option<f32> {
+    let (a, b) = (v[1] - v[0], v[2] - v[1]);
+    (v.iter().all(|x| x.is_finite() && x.abs() < 1e7) && a.abs() > 1e-4 && (a - b).abs() <= 0.15 * a.abs()).then_some((a + b) / 2.0)
+}
+
+/// At the end of each frame.
+pub fn frame() {
+    often_frame();
+    track_frame();
+    let mut g = SEARCH.lock();
+    let Some(s) = g.as_mut() else { return };
+    s.frame += 1;
+    let set = |rate: u32| {
+        let _ = crate::tune::set("fps", &rate.to_string());
+        pretend(rate);
+    };
+    match s.stage {
+        0 => {
+            set(s.low);
+            (s.stage, s.frame) = (1, 0);
+        }
+        1 if s.frame == SETTLE => {
+            let t = std::time::Instant::now();
+            s.first = ranges().into_iter().map(|(lo, hi)| (lo, (lo..hi).step_by(4).map(|a| read(a).to_bits()).collect())).collect();
+            let n: usize = s.first.iter().map(|r| r.1.len()).sum();
+            crate::info!("by time: {} MiB of the game's memory looked at in {:.0} ms", n >> 18, t.elapsed().as_secs_f32() * 1000.0);
+            (s.stage, s.frame) = (2, 0);
+        }
+        2 if s.frame == s.low => {
+            let mut now = ranges();
+            now.sort();
+            for (lo, words) in std::mem::take(&mut s.first) {
+                let hi = lo + words.len() as u64 * 4;
+                if !inside(&now, lo) || !inside(&now, hi - 4) || now[now.partition_point(|r| r.1 <= lo)].1 < hi {
+                    continue;
+                }
+                for (i, w) in words.into_iter().enumerate() {
+                    let a = lo + i as u64 * 4;
+                    let (v0, v1) = (f32::from_bits(w), read(a));
+                    if v0 != v1 && v0.is_finite() && v1.is_finite() && (v1 - v0).abs() > 1e-4 && v0.abs() < 1e7 {
+                        s.found.push((a, [v0, v1, 0.0], 0.0));
+                    }
+                }
+            }
+            crate::info!("by time: {} numbers changed in a second", s.found.len());
+            (s.stage, s.frame) = (3, 0);
+        }
+        3 if s.frame == s.low => {
+            let v = look(s.found.iter().map(|f| f.0));
+            for (f, v) in s.found.iter_mut().zip(v) {
+                f.1[2] = v;
+            }
+            s.found.retain_mut(|f| steady(&f.1).map(|d| f.2 = d).is_some());
+            crate::info!("by time: {} of them changed steadily", s.found.len());
+            set(s.high);
+            (s.stage, s.frame) = (4, 0);
+        }
+        4 if s.frame == SETTLE => {
+            s.high_looks = look(s.found.iter().map(|f| f.0)).into_iter().map(|v| [v, 0.0, 0.0]).collect();
+            (s.stage, s.frame) = (5, 0);
+        }
+        5 | 6 if s.frame == s.high => {
+            let k = (s.stage - 4) as usize;
+            let v = look(s.found.iter().map(|f| f.0));
+            for (h, v) in s.high_looks.iter_mut().zip(v) {
+                h[k] = v;
+            }
+            s.frame = 0;
+            s.stage += 1;
+            if s.stage == 7 {
+                write(s);
+                pretend(0);
+                let _ = crate::tune::set("fps", "0");
+                *g = None;
+            }
+        }
+        _ => {}
+    }
+}
+
+fn write(s: &Search) {
+    let vmas = crate::mem::MEM.read().vmas.clone();
+    let place = |a: u64| {
+        vmas.range(..=a).next_back().filter(|(_, v)| a < v.end()).map_or("?".to_string(), |(_, v)| format!("{:?} {} +{:#x}", v.kind, v.name, a - v.start))
+    };
+    let k = s.high as f32 / s.low as f32;
+    let mut l: Vec<(f32, String)> = Vec::new();
+    for (f, h) in s.found.iter().zip(&s.high_looks) {
+        let Some(d) = steady(h) else { continue };
+        let r = d / f.2;
+        let what = if (r - k).abs() < 0.2 * k { "BY FRAME" } else if (r - 1.0).abs() < 0.15 { "by time" } else { "other" };
+        l.push((-(r.abs().max(1e-6).ln().abs()), format!("{:#x} {what} ratio {r:.3} value {:.4} per second {:.6} / {d:.6}  {}\n", f.0, f.1[2], f.2, place(f.0))));
+    }
+    l.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let by_frame = l.iter().filter(|x| x.1.contains("BY FRAME")).count();
+    crate::info!("by time: of {} numbers that changed steadily at both rates, {by_frame} go by the frame (steps.txt)", l.len());
+    if let Some(d) = crate::run_dir() {
+        let _ = std::fs::write(d.join("steps.txt"), l.into_iter().map(|x| x.1).collect::<String>());
+    }
+}
+
+// --- How often code runs ---------------------------------------------------------------------------------------------------------
+
+/// Functions of the game counted at their entry (`SOTC_OFTEN=<file>`: lines that begin with a function's offset in hex, as
+/// `tools/re/perframe.py` prints them in its second column), for finding which of the places that step, keep or share by a constant
+/// run once a frame. Control command `pretend often [frames]`: calls per frame of each into `often.txt`.
+static COUNTED: parking_lot::Mutex<Vec<u64>> = parking_lot::Mutex::new(Vec::new());
+const MOST: usize = 2048;
+static COUNTS: [std::sync::atomic::AtomicU64; MOST] = [const { std::sync::atomic::AtomicU64::new(0) }; MOST];
+/// Frames left to count, and the counts at the start.
+static OFTEN: parking_lot::Mutex<Option<(u32, u32, Vec<u64>)>> = parking_lot::Mutex::new(None);
+
+pub fn install_counters(p: &mut crate::patch::Patcher) {
+    let Ok(file) = std::env::var("SOTC_OFTEN") else { return };
+    let mut wanted: Vec<u64> = std::fs::read_to_string(&file)
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|l| l.split_whitespace().nth(1).or(l.split_whitespace().next()).and_then(|x| u64::from_str_radix(x, 16).ok()))
+        .collect();
+    wanted.sort();
+    wanted.dedup();
+    let mut done = Vec::new();
+    for f in wanted.into_iter().take(MOST) {
+        let off = f as usize;
+        let Some(code) = p.image.get(off..off + 32).map(|c| c.to_vec()) else { continue };
+        let mut d = iced_x86::Decoder::with_ip(64, &code, f, iced_x86::DecoderOptions::NONE);
+        let mut len = 0;
+        while len < 5 {
+            len += d.decode().len();
+        }
+        let i = done.len();
+        let counter = &COUNTS[i] as *const std::sync::atomic::AtomicU64 as u64;
+        let r = p.detour(f, &code[..len], |at| {
+            use iced_x86::code_asm::*;
+            let ef = |e: IcedError| e.to_string();
+            let mut a = CodeAssembler::new(64).map_err(ef)?;
+            a.push(rax).map_err(ef)?;
+            a.mov(rax, counter).map_err(ef)?;
+            a.lock().inc(qword_ptr(rax)).map_err(ef)?;
+            a.pop(rax).map_err(ef)?;
+            a.assemble(at).map_err(ef)
+        });
+        if r.is_ok() {
+            done.push(f);
+        }
+    }
+    crate::info!("by time: {} functions counted at their entry", done.len());
+    *COUNTED.lock() = done;
+}
+
+pub fn often(frames: u32) {
+    let start = COUNTS.iter().map(|c| c.load(Relaxed)).collect();
+    *OFTEN.lock() = Some((frames.max(1), 0, start));
+}
+
+fn often_frame() {
+    let mut g = OFTEN.lock();
+    let Some((n, seen, start)) = g.as_mut() else { return };
+    *seen += 1;
+    if *seen < *n {
+        return;
+    }
+    let l = COUNTED.lock();
+    let mut out = String::new();
+    for (i, f) in l.iter().enumerate() {
+        let c = COUNTS[i].load(Relaxed) - start[i];
+        if c > 0 {
+            out.push_str(&format!("{f:x} {:.3}\n", c as f64 / *n as f64));
+        }
+    }
+    crate::info!("by time: {} of {} counted functions ran in {n} frames (often.txt)", out.lines().count(), l.len());
+    if let Some(d) = crate::run_dir() {
+        let _ = std::fs::write(d.join("often.txt"), out);
+    }
+    *g = None;
+}
+
+// --- Where Wander goes -----------------------------------------------------------------------------------------------------------
+
+/// Control command `pretend track <frames> [name]`: Wander's place every frame into `track_<name>.txt` (frame, x, y, z), for comparing
+/// how far he goes in the same time of the game's at several rates. The game's getter of the player (0x7ca090; it also takes a
+/// reference, so it is called once) and the entity's transform (+0x120, its place's pointer at +0x150; `tools/actors.py`).
+static TRACK: parking_lot::Mutex<Option<(u32, String, Vec<[f32; 6]>)>> = parking_lot::Mutex::new(None);
+/// The game's getters of Wander and Agro.
+const PLAYER: u64 = 0x7ca090;
+const HORSE: u64 = 0x7ca5a0;
+
+pub fn track(frames: u32, name: &str) {
+    *TRACK.lock() = Some((frames, name.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '_').collect(), Vec::new()));
+}
+
+fn track_frame() {
+    static ENTITY: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+    let mut g = TRACK.lock();
+    let Some((n, name, l)) = g.as_mut() else { return };
+    let base = NOMINAL_AT.load(Acquire).wrapping_sub(NOMINAL);
+    let mut row = [f32::NAN; 6];
+    for (k, getter) in [PLAYER, HORSE].into_iter().enumerate() {
+        if ENTITY[k].load(Relaxed) == 0 {
+            // SAFETY: the game's getter, no arguments, the entity or 0.
+            let f: extern "sysv64" fn() -> u64 = unsafe { std::mem::transmute(base + getter) };
+            ENTITY[k].store(f(), Relaxed);
+        }
+        let e = ENTITY[k].load(Relaxed);
+        // (Its place, x negated as in memory: +0x130, as the copies at +0x140 and +0x158; the transform component the old tools
+        // named isn't at +0x120 in these entities.)
+        if e != 0 && crate::mem::readable(e + 0x130, 12) {
+            // SAFETY: checked readable.
+            row[k * 3..k * 3 + 3].copy_from_slice(unsafe { &*((e + 0x130) as *const [f32; 3]) });
+        }
+    }
+    l.push(row);
+    if l.len() as u32 >= *n {
+        if let Some(d) = crate::run_dir() {
+            let text: String = l.iter().enumerate().map(|(i, p)| format!("{i} {}\n", p.map(|v| format!("{v:.4}")).join(" "))).collect();
+            let _ = std::fs::write(d.join(format!("track_{name}.txt")), text);
+        }
+        crate::info!("by time: track {name}: {} frames, Wander at {:?}, Agro at {:?}", l.len(), &row[..3], &row[3..]);
+        *g = None;
+    }
+}
+
+/// The game's pad table's hold counters (main+0x3014078, eight in samples; and the eight at +0x30140f8), into the log (control command
+/// `pretend pad`).
+pub fn pad() {
+    let base = NOMINAL_AT.load(Acquire).wrapping_sub(NOMINAL);
+    if base == 0 {
+        return;
+    }
+    // SAFETY: the game's globals.
+    let (a, b) = unsafe { (*((base + 0x3014078) as *const [u32; 8]), *((base + 0x30140f8) as *const [u32; 8])) };
+    crate::info!("by time: pad holds {a:?} {b:?}");
 }

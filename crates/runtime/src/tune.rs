@@ -2503,8 +2503,13 @@ pub const FPS: usize = 386;
 /// The game is told that each frame lasts exactly 1/n s, whatever it takes (`SOTC_PRETEND`; 0: as measured): the same
 /// scene by the game's own clock at any rate (`bytime::PRETEND`, read at the start).
 pub const PRETEND: usize = 387;
+/// The physics, the game's countdowns and its automation step by the frame's real length, at most so many milliseconds
+/// (`SOTC_PHYSICS_STEP`, 34: about the console's 30 fps mode; 0: by the display's interval, as the game does; `bytime`).
+pub const PHYSICS_STEP: usize = 388;
+/// The pads sampled so many times a second of the game's time (`SOTC_INPUT_HZ`, 60; 0: once a frame, as the game does; `bytime`).
+pub const INPUT_HZ: usize = 389;
 
-const TABLE: [(&str, &str, i64); 388] = [
+const TABLE: [(&str, &str, i64); 390] = [
     ("inbatch", "SOTC_INBATCH_WAITS", 1),
     ("batch_max", "SOTC_BATCH_MAX", 128),
     ("batch_idle", "SOTC_BATCH_IDLE", 64),
@@ -2893,6 +2898,8 @@ const TABLE: [(&str, &str, i64); 388] = [
     ("guard_unlocked", "SOTC_GUARD_UNLOCKED", 0),
     ("fps", "SOTC_FPS", 0),
     ("pretend", "SOTC_PRETEND", 0),
+    ("physics_step", "SOTC_PHYSICS_STEP", 34),
+    ("input_hz", "SOTC_INPUT_HZ", 60),
 ];
 const UNSET: i64 = i64::MIN;
 static VALUES: [AtomicI64; TABLE.len()] = [const { AtomicI64::new(UNSET) }; TABLE.len()];

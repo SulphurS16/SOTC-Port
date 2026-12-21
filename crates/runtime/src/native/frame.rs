@@ -99,6 +99,7 @@ pub fn flip(ctx: u64, buffer: i32, arg: i64) {
     super::memory::sync();
     let w = Whole { last, uploads: core().uploads(), picture: textures::display(buffer).map(|t| t.image.clone()), buffer, arg };
     mark("the last list is ready", 0);
+    crate::bytime::frame();
     pace();
     ENDED.fetch_add(1, Relaxed);
     send(Message::Flip(w));
