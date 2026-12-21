@@ -188,7 +188,8 @@ pub struct SamplerDesc {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
 pub struct Blend {
     pub enable: bool,
-    /// Direct3D 11's numbers of the factors and operations: source, destination, operation; then for alpha.
+    /// Direct3D 11's numbers of the factors and operations: source, destination, operation; then for alpha. (Factors 20 and 21:
+    /// the constant's alpha and one minus it, which Direct3D 11 lacks.)
     pub color: [u8; 3],
     pub alpha: [u8; 3],
     pub mask: u8,

@@ -69,6 +69,9 @@ fn factor(f: u8) -> vk::BlendFactor {
         17 => F::ONE_MINUS_SRC1_COLOR,
         18 => F::SRC1_ALPHA,
         19 => F::ONE_MINUS_SRC1_ALPHA,
+        // (Beyond Direct3D 11's: the console's constant alpha and its complement, its 19 and 20.)
+        20 => F::CONSTANT_ALPHA,
+        21 => F::ONE_MINUS_CONSTANT_ALPHA,
         _ => F::ONE,
     }
 }
