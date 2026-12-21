@@ -425,6 +425,7 @@ pub fn apply(p: &mut Patcher, name: &str) {
     patch_frame_mode(p);
     patch_render_size(p);
     crate::fov::install(p);
+    crate::bytime::workers(p);
     crate::bytime::install(p);
     if crate::native::on() {
         crate::native::install(p);

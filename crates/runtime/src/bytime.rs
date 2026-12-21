@@ -88,6 +88,27 @@ pub static PRETEND: AtomicU32 = AtomicU32::new(0);
 /// xmm2 and both places get the pretended step instead.
 const STEP: (u64, &[u8]) = (0x25ce37, &[0xC5, 0xFA, 0x11, 0x53, 0x2C]);
 
+/// The game's job workers: one for each bit of a processor mask its start hands the job system (0x1e: four, on processors 1 to 4;
+/// both ways of starting, 0x2551ee and 0x255631). Its table has room for six (0x40 + 0x90 a worker up to the count at +0x3a0; the
+/// idle code clears six slots at +0xd88); the mask only names threads here, which run where the system puts them.
+pub fn workers(p: &mut crate::patch::Patcher) {
+    let mut n = crate::tune::get(crate::tune::JOB_WORKERS);
+    if n <= 0 {
+        n = std::thread::available_parallelism().map_or(8, |x| x.get()) as i64 / 2;
+    }
+    let n = n.clamp(1, 6) as u32;
+    let mask = ((1u32 << n) - 1) << 1;
+    for at in [0x2551ee + 2, 0x255631 + 2] {
+        let w = &mut p.image[at..at + 8];
+        if w != [0x1E, 0, 0, 0, 0xFE, 0xFF, 0xFF, 0xFF] {
+            crate::warn!("job workers: +{at:#x} isn't the game's mask; left as it is");
+            return;
+        }
+        w[0] = mask as u8;
+    }
+    crate::info!("job workers: {n} (mask {mask:#x})");
+}
+
 pub fn install(p: &mut crate::patch::Patcher) {
     let n = crate::tune::get(crate::tune::PRETEND);
     if n < 0 {
