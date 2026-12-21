@@ -88,6 +88,9 @@ pub struct Textures {
     waiting: Mutex<Waiting>,
     /// For each entry of the card's table the image it shows.
     shown: Box<[AtomicU64]>,
+    /// Numbers of textures let go, with the frame it happened in (the last few thousand): to tell, when pixels come for a
+    /// number that isn't there, whether its texture was let go before or never made.
+    gone: Mutex<std::collections::HashMap<u32, u64>>,
 }
 
 /// Frames a texture given back is kept for.
@@ -98,7 +101,7 @@ impl Textures {
         g.empty_slots(0, g.table_size());
         // (The first sixteen stay empty: a T# nobody gave a texture leads there, with whatever level it names first.)
         std::mem::forget(g.slots(16));
-        Textures { g, all: RwLock::new(vec![None]), free: Mutex::default(), frame: AtomicU64::new(0), waiting: Mutex::default(), shown: (0..g.table_size()).map(|_| AtomicU64::new(0)).collect() }
+        Textures { g, all: RwLock::new(vec![None]), free: Mutex::default(), frame: AtomicU64::new(0), waiting: Mutex::default(), shown: (0..g.table_size()).map(|_| AtomicU64::new(0)).collect(), gone: Mutex::default() }
     }
 
     /// The texture with a number (0: none).
@@ -147,6 +150,11 @@ impl Textures {
         for i in due {
             let t = self.all.write()[i as usize].take();
             drop(t);
+            let mut g = self.gone.lock();
+            if g.len() > 4096 {
+                g.retain(|_, f| *f + 600 > now);
+            }
+            g.insert(i, now);
         }
     }
 
@@ -270,7 +278,11 @@ impl Textures {
     /// # Safety
     /// The memory of those levels is readable.
     pub unsafe fn upload(&self, id: u32, surface: *const u8, levels: std::ops::RangeInclusive<u32>) -> Result<u64, String> {
-        let x = self.get(id).ok_or("pixels for a texture that isn't there")?;
+        // (Levels streamed in for a texture the engine has just let go come a few frames late: nothing draws with them. Seen 13
+        // times in six colossi's fights, all 5 frames after; they were reported as faults until 2026-12-21.)
+        let Some(x) = self.get(id) else {
+            return if self.gone.lock().contains_key(&id) { Ok(0) } else { Err("pixels for a texture that was never made".into()) };
+        };
         let (t, d) = (&x.t, x.image.desc);
         let (bytes, block) = sharp::texel(t.data);
         let deep = d.kind == ImageKind::D3;
