@@ -96,3 +96,27 @@ pub fn say(core: &Core, what: &str, name: &str, user: &[u32]) {
         }
     }
 }
+
+/// Commands to run just before the next pass whose draw has a chosen pixel program (`native before HASH NAME`: a picture of a
+/// target as that draw finds it). Outside any pass, in the order of the passes.
+pub type Before = Box<dyn Fn(&mut gpu::Commands) + Send + Sync>;
+static BEFORE: Mutex<Option<(String, Before)>> = Mutex::new(None);
+static ARMED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn before(name: &str, f: Before) {
+    *BEFORE.lock() = Some((name.to_string(), f));
+    ARMED.store(true, Release);
+}
+
+/// The commands asked for before a pass drawn with that program, once.
+pub fn take_before(name: &str) -> Option<Before> {
+    if !ARMED.load(Acquire) {
+        return None;
+    }
+    let mut g = BEFORE.lock();
+    if g.as_ref().is_some_and(|x| name.contains(&x.0)) {
+        ARMED.store(false, Release);
+        return g.take().map(|x| x.1);
+    }
+    None
+}

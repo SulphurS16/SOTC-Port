@@ -667,6 +667,9 @@ impl Context {
         }
         self.area = p.size;
         self.counts.passes += 1;
+        if let Some(f) = self.stages[PIXEL].program.and_then(|x| crate::watch::take_before(&x.name)) {
+            self.tape.other(f);
+        }
         self.tape.begin(p);
         self.in_pass = true;
         self.did(|s| {

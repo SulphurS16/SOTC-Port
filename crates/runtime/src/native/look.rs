@@ -87,6 +87,11 @@ pub fn control(line: &str) {
         // What every thread does over a few frames, into timeline.txt.
         Some("timeline") => super::timeline::take(w.next().and_then(|v| v.parse().ok()).unwrap_or(80), false),
         Some("jobs") => super::timeline::take(w.next().and_then(|v| v.parse().ok()).unwrap_or(80), true),
+        // before HASH NAME: the target NAME as the next draw with pixel program HASH finds it, into look_before_NAME.png.
+        Some("before") => {
+            let (p, n) = (w.next().unwrap_or("").to_string(), w.next().unwrap_or("").to_string());
+            before(&p, &n);
+        }
         // window NAME: the window's own image as shown (the overlay on it), into window_NAME.png.
         Some("window") => {
             if let Some(d) = crate::run_dir() {
@@ -222,7 +227,7 @@ pub fn trace(submission: u64) {
 
 /// A picture on its way: the copy, what it is of.
 pub struct Taken {
-    b: Buffer,
+    b: Arc<Buffer>,
     w: u32,
     h: u32,
     format: Format,
@@ -278,7 +283,7 @@ fn copy(t: &Texture, level: u32, layer: u32) -> Result<(Submission, Taken), Stri
         c.barriers();
         c.copy_from_image(&i, &Region { mip: 0, layer: 0, layers: 1, offset: [0; 3], size: [w2, h2, 1] }, &b, 0, false);
         c.buffers(Access::CopyTo, Access::All);
-        return Ok((c.finish(), Taken { b, w: w2, h: h2, format: Format::RGBA16F, name: String::new() }));
+        return Ok((c.finish(), Taken { b: Arc::new(b), w: w2, h: h2, format: Format::RGBA16F, name: String::new() }));
     }
     let b = g.readback_buffer((w * h * bytes) as u64)?;
     let mut c = g.commands()?;
@@ -287,7 +292,7 @@ fn copy(t: &Texture, level: u32, layer: u32) -> Result<(Submission, Taken), Stri
     let r = Region { mip: level, layer: if deep { 0 } else { layer.min(d.layers - 1) }, layers: 1, offset: [0, 0, if deep { layer.min(d.depth - 1) as i32 } else { 0 }], size: [w, h, 1] };
     c.copy_from_image(&t.image, &r, &b, 0, false);
     c.buffers(Access::CopyTo, Access::All);
-    Ok((c.finish(), Taken { b, w, h, format: if t.is_depth() { Format(41) } else { t.format }, name: String::new() }))
+    Ok((c.finish(), Taken { b: Arc::new(b), w, h, format: if t.is_depth() { Format(41) } else { t.format }, name: String::new() }))
 }
 
 fn half(v: u16) -> f32 {
@@ -310,11 +315,51 @@ pub fn save(l: Vec<Taken>, submission: u64) {
     if l.is_empty() {
         return;
     }
-    let Some(dir) = crate::run_dir() else { return };
     std::thread::spawn(move || {
         if submission == 0 || !core().g.wait(submission) {
             return;
         }
+        write(l);
+    });
+}
+
+/// `before HASH NAME`: a target as the next draw with that pixel program finds it, as `before_NAME.png` (a few seconds later).
+fn before(program: &str, name: &str) {
+    let mut found = None;
+    core().textures.each(|_, t| {
+        if found.is_none() && t.name.contains(name) && !t.image.desc.format.is_block() && t.image.desc.depth == 1 {
+            found = Some(t.clone());
+        }
+    });
+    let Some(t) = found else { return crate::warn!("native: no texture is called {name}") };
+    let d = t.image.desc;
+    let bytes = if t.is_depth() { 4 } else { d.format.bytes() };
+    let b = match core().g.readback_buffer((d.width * d.height * bytes) as u64) {
+        Ok(b) => Arc::new(b),
+        Err(e) => return crate::warn!("native: {e}"),
+    };
+    let taken = Taken { b: b.clone(), w: d.width, h: d.height, format: if t.is_depth() { Format(41) } else { t.format }, name: format!("before_{}", t.name.replace([' ', '\'', '/'], "_")) };
+    let image = t.clone();
+    gnm::watch::before(
+        program,
+        Box::new(move |c: &mut gnm::gpu::Commands| {
+            c.buffers(Access::All, Access::CopyFrom);
+            c.barriers();
+            let r = Region { mip: 0, layer: 0, layers: 1, offset: [0; 3], size: [d.width, d.height, 1] };
+            c.copy_from_image(&image.image, &r, &b, 0, false);
+            c.buffers(Access::CopyTo, Access::All);
+            c.barriers();
+        }),
+    );
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_secs(3));
+        write(vec![taken]);
+    });
+}
+
+fn write(l: Vec<Taken>) {
+    let Some(dir) = crate::run_dir() else { return };
+    {
         for t in l {
             let n = (t.w * t.h) as usize;
             let per = t.format.bytes() as usize;
@@ -379,5 +424,5 @@ pub fn save(l: Vec<Taken>, submission: u64) {
                 Err(e) => crate::warn!("native: {}: {e}", f.display()),
             }
         }
-    });
+    }
 }
