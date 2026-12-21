@@ -293,8 +293,14 @@ impl Programs {
                         q = self.queue.lock();
                         continue;
                     }
-                    if let Some(p) = q.pop_front() {
-                        break p;
+                    // (With the pipeline caches read at the start, the store's pipelines are found there quickly and come before
+                    // the programs' parts: the first frames of a place then find theirs ready. Without, making them is compiling,
+                    // and they come last: before the parts, the game stood still for 20 s, run 20261221-024623.)
+                    let warm = gpu::CACHE_READ.load(Relaxed) > 0;
+                    if !warm {
+                        if let Some(p) = q.pop_front() {
+                            break p;
+                        }
                     }
                     let later = self.later.lock().pop_front();
                     match later {
@@ -303,7 +309,10 @@ impl Programs {
                             s.made.get_or_init(|| self.make(&s.key).map_err(|e| gpu::say(2, &e)).ok());
                             q = self.queue.lock();
                         }
-                        None => self.more.wait(&mut q),
+                        None => match q.pop_front() {
+                            Some(p) => break p,
+                            None => self.more.wait(&mut q),
+                        },
                     }
                 }
             };

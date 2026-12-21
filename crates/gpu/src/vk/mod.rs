@@ -69,6 +69,8 @@ pub struct Gpu {
 /// (2026-12-21, `gnm/examples/partcache.rs`: with the game's 654 MiB cache 20,000 parts were compiled again, 23 ms each, and the file
 /// grew by 1 MiB; every start compiled some 15,000 parts). Spread over several, each stays below that.
 pub const CACHES: usize = 8;
+/// Bytes of pipeline caches read at the start (0: a first start, or the driver changed).
+pub static CACHE_READ: AtomicU64 = AtomicU64::new(0);
 const CACHES_MAGIC: &[u8; 8] = b"SOTCPC08";
 
 /// Several caches' data in one file: the magic, then each one's length (u64) and data. Anything else is no cache (one of an older
@@ -544,6 +546,7 @@ impl Gpu {
                 });
             }
             gpu_log!(0, "pipeline caches: {} MiB read in {CACHES}", read >> 20);
+            CACHE_READ.store(read as u64, Relaxed);
             gpu_log!(0, "{} ({}), {} MiB, {} MiB written directly", caps.name, caps.driver, caps.video_memory >> 20, caps.direct_memory >> 20);
             let g: &'static Gpu = Box::leak(Box::new(Gpu {
                 swap: khr::swapchain::Device::new(&instance, &dev),
