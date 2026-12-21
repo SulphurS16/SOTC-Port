@@ -565,7 +565,9 @@ impl Context {
         // (The blending of the targets that blend: CB_BLENDn_CONTROL, and the channel mask.)
         let b: Vec<String> = (0..8).filter(|&i| self.colors[i].is_some() && self.key.blend[i] >> 30 & 1 != 0).map(|i| format!("{i}:{:08x}", self.key.blend[i])).collect();
         let b = if b.is_empty() { String::new() } else { format!(" blend {} mask {:08x}", b.join(" "), self.key.mask) };
-        format!("{} {} to {}{d}{b}", name(VERTEX), name(PIXEL), t.join(" "))
+        let r = &self.raster;
+        let z = if self.depth.is_some() { format!(" depth test {} {:?} write {} stencil {} {:?}", r.depth_test, r.depth_compare, r.depth_write, r.stencil, r.front) } else { String::new() };
+        format!("{} {} to {}{d}{b}{z}", name(VERTEX), name(PIXEL), t.join(" "))
     }
 
     /// Clears asked for and not yet part of a pass.
