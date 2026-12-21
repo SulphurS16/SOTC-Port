@@ -1,8 +1,10 @@
 //! Compiled pipelines kept by the port itself (VK_KHR_pipeline_binary), so that a start doesn't depend on the driver's own cache.
 //!
 //! NVIDIA's driver keeps what it compiles in a cache of its own, about a gigabyte for every Vulkan program on the PC together; once other
-//! programs have filled it, every pipeline is compiled again at the next start (seen 2026-12-20: 25 to 217 s of compiling at the start,
-//! the game standing still for 20 s when the world showed). The pipeline cache handed to the driver didn't hold the parts of pipelines.
+//! programs have filled it, more is compiled again at the next start (2026-12-20: the game stood still for 20 s when the world first showed,
+//! mended by the order in which the helpers work). Correction of 2026-12-21: the pipeline cache handed to the driver does hold the parts
+//! (`gnm/examples/partcache.rs`: 600 parts 45 ms each cold, 0.11 ms each with our cache file, 1.97 ms with only NVIDIA's own disk cache);
+//! the "parts" milliseconds in the 2 s lines are summed over 16 threads that wait for each other in the driver.
 //! Here each pipeline made is asked for its binaries, which go into a file of ours (`native-binaries.bin` beside the pipeline cache); the next
 //! time the same pipeline is wanted it is made from them, without compiling.
 //!
