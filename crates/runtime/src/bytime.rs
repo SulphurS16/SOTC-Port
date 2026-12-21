@@ -11,6 +11,7 @@ use std::sync::atomic::{AtomicU32, Ordering::*};
 crate::native::patch::own! {
     input_sample(also): 0x57bd20, fn(u32), input_sample;
     wait_frames(also): 0x7472f0, fn(i32), wait_frames;
+    anim_entity(also): 0x6978a0, fn(u64), anim_entity;
 }
 
 /// A task of the game's that waits n frames (0x7472f0: yields to the scheduler n times) waits as long as n frames last at 60 a second
@@ -347,6 +348,7 @@ fn exposure_frame() {
 
 /// At the end of each frame.
 pub fn frame() {
+    anims_frame();
     exposure_frame();
     aa_frame();
     often_frame();
@@ -608,5 +610,75 @@ pub fn convars(l: &[u64]) {
             crate::mem::readable(p, 4).then(|| *(p as *const f32))
         };
         crate::info!("by time: convar {o:#x}: {v:?}");
+    }
+}
+
+/// The game's animated scene objects, as `0x6978a0` (called once a frame for each entity of the pool at main+0x3016640) steps them:
+/// the entity's own part at +0x40 when its kind byte at +0xc is 0x24, its list at +0x108, the next node at +0x1b8; a node's object's
+/// animation at +200: its name at [[+0xe0]+0x70], its kinds at +200 and +0xc0. Kinds 2 and 2 take a fixed step of 1/30 a frame (the time
+/// context at main+0x3016710); PAUSE_START and PAUSE_END the one at +0x3016720; the rest the real step (+0x3016700). Control command
+/// `pretend anims`: the next frame's objects into the log.
+static ANIMS: AtomicU32 = AtomicU32::new(0);
+static ANIM_NAMES: parking_lot::Mutex<Option<std::collections::BTreeMap<String, (u32, u32, u32)>>> = parking_lot::Mutex::new(None);
+
+pub fn anims() {
+    *ANIM_NAMES.lock() = Some(Default::default());
+    ANIMS.store(2, Relaxed);
+}
+
+static ANIM_CALLS: AtomicU32 = AtomicU32::new(0);
+extern "sysv64" fn anim_entity(e: u64) {
+    if ANIMS.load(Relaxed) == 1 {
+        ANIM_CALLS.fetch_add(1, Relaxed);
+        let ok = |a: u64, n: u64| crate::mem::readable(a, n);
+        // SAFETY: every pointer followed only where readable, on the game's own thread as it steps them.
+        unsafe {
+            if ok(e, 0x50) && *((e + 0xc) as *const u8) == 0x24 {
+                let mut node = *((e + 0x40 + 0x108) as *const u64);
+                let mut g = ANIM_NAMES.lock();
+                let names = g.get_or_insert_with(Default::default);
+                let mut n = 0;
+                while node != 0 && ok(node, 0x1c0) && n < 5000 {
+                    let o = *(node as *const u64);
+                    if ok(o, 0xd0) {
+                        let a = *((o + 200) as *const u64);
+                        if ok(a, 0xe8) {
+                            let (k1, k2) = (*((a + 200) as *const i32), *((a + 0xc0) as *const i32));
+                            let t = *((a + 0xe0) as *const u64);
+                            let c = if ok(t, 0x78) { *((t + 0x70) as *const u64) } else { 0 };
+                            let name: String = if c != 0 && ok(c, 1) { std::ffi::CStr::from_ptr(c as *const _).to_string_lossy().chars().take(48).collect() } else { "?".into() };
+                            let v = names.entry(name).or_default();
+                            v.0 += 1;
+                            v.1 += (k1 == 2 && k2 == 2) as u32;
+                            v.2 = (k1 as u32) << 8 | k2 as u32;
+                        }
+                    }
+                    n += 1;
+                    node = *((node + 0x1b8) as *const u64);
+                }
+            }
+        }
+    }
+    if let Some(f) = own::anim_entity() {
+        f(e)
+    }
+}
+
+fn anims_frame() {
+    match ANIMS.load(Relaxed) {
+        2 => ANIMS.store(1, Relaxed),
+        1 => {
+            ANIMS.store(0, Relaxed);
+            let names = ANIM_NAMES.lock().take().unwrap_or_default();
+            let (all, fixed): (u32, u32) = names.values().fold((0, 0), |a, v| (a.0 + v.0, a.1 + v.1));
+            crate::info!("by time: {all} animated scene objects stepped in a frame ({} entities), {fixed} on the fixed step of 1/30", ANIM_CALLS.swap(0, Relaxed));
+            for (k, v) in names.iter().filter(|x| x.1.1 > 0).take(60) {
+                crate::info!("by time:   fixed: {k}: {} of {}, kinds {:#x}", v.1, v.0, v.2);
+            }
+            for (k, v) in names.iter().filter(|x| x.1.1 == 0).take(30) {
+                crate::info!("by time:   by time: {k}: {}, kinds {:#x}", v.0, v.2);
+            }
+        }
+        _ => {}
     }
 }
