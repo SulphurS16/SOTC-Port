@@ -526,7 +526,7 @@ fn often_frame() {
 /// Control command `pretend track <frames> [name]`: Wander's place every frame into `track_<name>.txt` (frame, x, y, z), for comparing
 /// how far he goes in the same time of the game's at several rates. The game's getter of the player (0x7ca090; it also takes a
 /// reference, so it is called once) and the entity's transform (+0x120, its place's pointer at +0x150; `tools/actors.py`).
-static TRACK: parking_lot::Mutex<Option<(u32, String, Vec<[f32; 9]>)>> = parking_lot::Mutex::new(None);
+static TRACK: parking_lot::Mutex<Option<(u32, String, Vec<[f32; 10]>)>> = parking_lot::Mutex::new(None);
 /// The game's getters of Wander and Agro.
 const PLAYER: u64 = 0x7ca090;
 const HORSE: u64 = 0x7ca5a0;
@@ -541,7 +541,14 @@ fn track_frame() {
     let mut g = TRACK.lock();
     let Some((n, name, l)) = g.as_mut() else { return };
     let base = NOMINAL_AT.load(Acquire).wrapping_sub(NOMINAL);
-    let mut row = [f32::NAN; 9];
+    let mut row = [f32::NAN; 10];
+    // (`SOTC_TRACK_GLOBAL=<hex>`: a float global of the game's in the last column, such as the sword's charge at 0x3265f98.)
+    static GLOBAL: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    let gl = *GLOBAL.get_or_init(|| std::env::var("SOTC_TRACK_GLOBAL").ok().and_then(|v| u64::from_str_radix(v.trim_start_matches("0x"), 16).ok()).unwrap_or(0));
+    if gl != 0 && crate::mem::readable(base + gl, 4) {
+        // SAFETY: checked readable.
+        row[9] = unsafe { *((base + gl) as *const f32) };
+    }
     for (k, getter) in [PLAYER, HORSE, COLOSSUS].into_iter().enumerate() {
         if ENTITY[k].load(Relaxed) == 0 {
             // SAFETY: the game's getter, no arguments, the entity or 0.
@@ -562,7 +569,7 @@ fn track_frame() {
             let text: String = l.iter().enumerate().map(|(i, p)| format!("{i} {}\n", p.map(|v| format!("{v:.4}")).join(" "))).collect();
             let _ = std::fs::write(d.join(format!("track_{name}.txt")), text);
         }
-        crate::info!("by time: track {name}: {} frames, Wander at {:?}, Agro at {:?}, the colossus at {:?}", l.len(), &row[..3], &row[3..6], &row[6..]);
+        crate::info!("by time: track {name}: {} frames, Wander at {:?}, Agro at {:?}, the colossus at {:?}", l.len(), &row[..3], &row[3..6], &row[6..9]);
         *g = None;
     }
 }
