@@ -315,6 +315,11 @@ fn count(shown: Duration) {
         return;
     }
     let mut f = std::mem::take(&mut s.frames);
+    // (Hitches by name: frames of more than 25 ms, in order.)
+    let long: Vec<String> = f.iter().filter(|x| **x > 25.0).map(|x| format!("{x:.0}")).collect();
+    if !long.is_empty() {
+        crate::info!("native: {} frames over 25 ms: {}", long.len(), long[..long.len().min(24)].join(" "));
+    }
     f.sort_by(f32::total_cmp);
     let at = |q: f32| f[((f.len() - 1) as f32 * q) as usize];
     let k = s.counts;
