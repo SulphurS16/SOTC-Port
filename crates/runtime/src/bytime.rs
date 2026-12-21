@@ -53,13 +53,27 @@ extern "sysv64" fn input_sample(pad: u32) {
     let hz = crate::tune::get(crate::tune::INPUT_HZ);
     let step = f32::from_bits(TAKEN.load(Relaxed));
     if hz <= 0 || !(step > 0.0) {
+        SAMPLES.fetch_add(1, Relaxed);
         return f(pad);
     }
     let owed = f32::from_bits(OWED.load(Relaxed)) + step * hz as f32;
     let n = (owed.floor() as u32).min(8);
     OWED.store((owed - n as f32).clamp(0.0, 1.0).to_bits(), Relaxed);
     for _ in 0..n {
+        SAMPLES.fetch_add(1, Relaxed);
         f(pad);
+    }
+}
+
+/// The game's samples of the pads so far (`input_sample`).
+static SAMPLES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// A clock for presses made up by the port (the menu pointer's): the game's samples of the pads, or the frames where they aren't
+/// counted. A press held two frames could fall between two samples at high rates and be lost.
+pub fn samples() -> u64 {
+    match SAMPLES.load(Relaxed) {
+        0 => crate::gpu::FRAMES.load(Relaxed),
+        n => n,
     }
 }
 

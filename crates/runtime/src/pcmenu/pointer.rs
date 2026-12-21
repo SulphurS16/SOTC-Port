@@ -153,8 +153,9 @@ const HOLD_FRAMES: u64 = 2;
 /// `click`: a left click since the last read.
 pub fn buttons(point: Option<(f32, f32)>, click: bool) -> u32 {
     use sotc_config::bindings::{BTN_CROSS, BTN_DOWN, BTN_LEFT, BTN_RIGHT, BTN_UP};
-    use std::sync::atomic::Ordering;
-    let frame = crate::gpu::FRAMES.load(Ordering::Relaxed);
+    // (Counted in the game's samples of the pads: with the native renderer it samples them 60 times a second of its time,
+    // not once a frame, and a press held for two frames at 170 a second fell between two samples: clicks were lost.)
+    let frame = crate::bytime::samples();
     let mut t = TARGET.lock();
     let moved = {
         let mut last = LAST_POINT.lock();
