@@ -105,6 +105,11 @@ fn blend(b: &Blend) -> vk::PipelineColorBlendAttachmentState {
     }
 }
 
+/// Graphics pipelines and parts made quickly (found in a cache) and slowly (compiled), and their microseconds.
+pub static MADE: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+/// The same by kind (whole, vertex input, before the rasterizer, pixel program, targets and blending), found and compiled each.
+pub static KINDS: [std::sync::atomic::AtomicU64; 10] = [const { std::sync::atomic::AtomicU64::new(0) }; 10];
+
 impl Gpu {
     pub fn module(&'static self, spirv: &[u32]) -> Result<Module, String> {
         // `GPU_COLD=1`: as on a first start. No cache, the driver's own included, knows these words (the third one says which
@@ -271,11 +276,25 @@ impl Gpu {
             // SAFETY: plain object creation.
             unsafe { self.dev.create_graphics_pipelines(cache, &[i], None) }.map(|p| p[0]).map_err(|e| e.1)
         };
+        let t = std::time::Instant::now();
         let p = match &self.binaries {
             // SAFETY: as above.
             Some(b) => unsafe { b.made(at as *const std::ffi::c_void, next, &mut run) },
             None => run(0),
         };
+        // (Under 5 ms the driver found it in a cache; over, it compiled.)
+        let us = t.elapsed().as_micros() as u64;
+        let k = if us < 5000 { 0 } else { 1 };
+        MADE[k].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        MADE[2 + k].fetch_add(us, std::sync::atomic::Ordering::Relaxed);
+        let kind = match part {
+            None => 0,
+            Some(l) if l == Lib::VERTEX_INPUT_INTERFACE => 1,
+            Some(l) if l == Lib::PRE_RASTERIZATION_SHADERS => 2,
+            Some(l) if l == Lib::FRAGMENT_SHADER => 3,
+            Some(_) => 4,
+        };
+        KINDS[kind * 2 + k].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         p.map_err(|e| format!("{}: {e}", if part.is_some() { "part of a pipeline" } else { "pipeline" }))
     }
 }

@@ -124,8 +124,9 @@ pub struct Programs {
     pipelines: RwLock<HashMap<Key, &'static Planned>>,
     /// Pipelines draws named, for the helpers to make before anything else.
     slots: Mutex<VecDeque<&'static Planned>>,
-    /// Pipelines of earlier runs (the store), made when nothing else is to be done: with the driver's own cache empty they are
-    /// thousands of compilings, and a frame's own waited behind them (20 s when the world first showed, 2026-12-20).
+    /// Pipelines of earlier runs (the store), made when nothing else is to be done: in one line with the draws' own, a frame waited
+    /// behind thousands of them (20 s when the world first showed, 2026-12-20). Made before the programs' parts instead, the game
+    /// stood still for 20 s again (run 20261221-024623); last, the opening's frames wait for a few hundred pipelines.
     later: Mutex<VecDeque<&'static Planned>>,
     store: Mutex<Store>,
     /// Variants of programs for counted draws to make ahead: the program, the register of the draw's own pointer, whether it is
@@ -527,6 +528,13 @@ impl Programs {
     fn timed(&self, p: &Program, v: &Variant, what: &str) -> Result<(Shader, Option<Module>), String> {
         let t = std::time::Instant::now();
         let s = p.source.translate(&self.options, v)?;
+        // (`GNM_SPIRV_HASHES=<file>`: each translation's program, variant and words' hash appended there, to see whether two runs
+        // make the same words: the driver's caches know a part only by them.)
+        static HASHES: OnceLock<Option<Mutex<std::fs::File>>> = OnceLock::new();
+        if let Some(f) = HASHES.get_or_init(|| std::env::var("GNM_SPIRV_HASHES").ok().and_then(|f| std::fs::OpenOptions::new().create(true).append(true).open(f).ok()).map(Mutex::new)) {
+            use std::io::Write;
+            let _ = writeln!(f.lock(), "{:016x} {what} {:?} {:016x} {}", p.hash, v.record, fnv(0xcbf2_9ce4_8422_2325, &s.spirv), s.spirv.len());
+        }
         let m = if what == "default" { None } else { Some(self.g.module(&s.spirv)?) };
         static TOLD: AtomicUsize = AtomicUsize::new(0);
         if t.elapsed().as_millis() >= 50 && TOLD.fetch_add(1, Relaxed) < 20 {

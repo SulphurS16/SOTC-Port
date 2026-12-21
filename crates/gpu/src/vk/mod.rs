@@ -505,9 +505,16 @@ impl Gpu {
             let sets = [table.layout];
             let pc = [vk::PushConstantRange::default().stage_flags(vk::ShaderStageFlags::ALL).size(128)];
             let layout = err("pipeline layout", dev.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().set_layouts(&sets).push_constant_ranges(&pc), None))?;
+            let read = cache.len();
             let cache = match dev.create_pipeline_cache(&vk::PipelineCacheCreateInfo::default().initial_data(cache), None) {
-                Ok(c) => c,
-                Err(_) => err("pipeline cache", dev.create_pipeline_cache(&vk::PipelineCacheCreateInfo::default(), None))?,
+                Ok(c) => {
+                    gpu_log!(0, "pipeline cache: {} MiB read", read >> 20);
+                    c
+                }
+                Err(e) => {
+                    gpu_log!(1, "pipeline cache: {} MiB refused ({e}), starting empty", read >> 20);
+                    err("pipeline cache", dev.create_pipeline_cache(&vk::PipelineCacheCreateInfo::default(), None))?
+                }
             };
             gpu_log!(0, "{} ({}), {} MiB, {} MiB written directly", caps.name, caps.driver, caps.video_memory >> 20, caps.direct_memory >> 20);
             let g: &'static Gpu = Box::leak(Box::new(Gpu {
@@ -543,6 +550,15 @@ impl Gpu {
             std::thread::Builder::new().name("cleaner".into()).spawn(move || g.cleaner()).map_err(|e| e.to_string())?;
             Ok(g)
         }
+    }
+
+    /// Graphics pipelines and parts made under 5 ms (found in a cache) and over (compiled), and their microseconds.
+    pub fn pipelines_made(&self) -> [u64; 4] {
+        pipeline::MADE.each_ref().map(|c| c.load(std::sync::atomic::Ordering::Relaxed))
+    }
+    /// By kind: whole, vertex input, before the rasterizer, pixel program, targets and blending; found and compiled each.
+    pub fn pipelines_by_kind(&self) -> [u64; 10] {
+        pipeline::KINDS.each_ref().map(|c| c.load(std::sync::atomic::Ordering::Relaxed))
     }
 
     /// Pipelines made from binaries the port kept, compiled and kept, compiled and not kept (`binary`); None without them.
