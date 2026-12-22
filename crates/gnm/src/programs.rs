@@ -272,7 +272,7 @@ impl Programs {
                 l.insert(h, p);
                 let kept = self.kept_with(h, &l);
                 drop(l);
-                if p.source.stage == Stage::Compute {
+                if p.source.stage == Stage::Compute && compute_first() {
                     self.computes.lock().push(p);
                     // (Under the queue's lock, so that no helper misses it on its way to sleep.)
                     let _q = self.queue.lock();
@@ -816,4 +816,11 @@ fn blend(w: u32, mask: u8) -> Blend {
     let color = [factor(w), factor(w >> 8), op(w >> 5)];
     let alpha = if w >> 29 & 1 != 0 { [factor(w >> 16), factor(w >> 24), op(w >> 21)] } else { color };
     Blend { enable: w >> 30 & 1 != 0, color, alpha, mask }
+}
+
+/// Compute programs made before the store's pipelines and the other programs' parts (`Programs::computes`); `SOTC_COMPUTE_FIRST=0`: in
+/// the programs' line, as before 2026-12-22 (to compare starts).
+fn compute_first() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("SOTC_COMPUTE_FIRST").is_ok_and(|v| v == "0"))
 }
