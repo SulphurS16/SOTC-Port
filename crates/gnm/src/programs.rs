@@ -30,6 +30,8 @@ pub struct Program {
     again: (OnceLock<Option<Module>>, OnceLock<Option<Pipeline>>),
     /// How often its images may still be looked at; 0: settled.
     looks: AtomicU32,
+    /// Its compute pipeline was wanted for a dispatch (`Programs::want`): bit 0 the default one, bit 1 the one made again.
+    wanted: std::sync::atomic::AtomicU8,
 }
 
 impl Program {
@@ -146,6 +148,9 @@ pub struct Programs {
     /// dispatch whose pipeline isn't made waits for it while the frame stands still (one took NVIDIA 23 s, 2026-12-22), and behind
     /// the store's thousands of pipelines at a start whose caches the driver had let go they came too late.
     computes: Mutex<Vec<&'static Program>>,
+    /// Compute programs whose pipelines dispatches wait for (`want`): made before anything else, the largest first. (A first start's
+    /// world stood still 30 s while one of the game's workers made those of its dispatches one after another, 2026-12-22.)
+    wanted: Mutex<Vec<&'static Program>>,
     more: Condvar,
     /// Programs whose images had to be put right in earlier runs, by their hash; and the file that remembers.
     known: RwLock<(HashMap<u64, Vec<(u32, Shape, Class)>>, Option<std::path::PathBuf>)>,
@@ -172,6 +177,12 @@ const PIXEL_PART: u8 = 0;
 const FRONT_PART: u8 = 1;
 const LINES_PART: u8 = 2;
 
+/// When the first program was loaded; how many helpers are at work; how many programs there were when all being ready was last
+/// told (`Programs::ready`).
+static FIRST: OnceLock<std::time::Instant> = OnceLock::new();
+static BUSY: AtomicUsize = AtomicUsize::new(0);
+static TOLD_AT: AtomicUsize = AtomicUsize::new(0);
+
 fn fnv(h: u64, w: &[u32]) -> u64 {
     w.iter().fold(h, |h, w| (h ^ *w as u64).wrapping_mul(0x100_0000_01b3).rotate_left(23))
 }
@@ -186,6 +197,7 @@ impl Programs {
             denorm_flush32: c.flush_denormals,
             group_memory: c.group_memory,
             guard: !std::env::var("SOTC_NATIVE_GUARD").is_ok_and(|v| v == "0"),
+            formats_inline: std::env::var("SOTC_FORMATS_INLINE").is_ok_and(|v| v == "1"),
         };
         let p: &'static Programs = Box::leak(Box::new(Programs {
             g,
@@ -199,6 +211,7 @@ impl Programs {
             variants: Mutex::default(),
             queue: Mutex::default(),
             computes: Mutex::default(),
+            wanted: Mutex::default(),
             more: Condvar::new(),
             known: RwLock::default(),
             waited: Default::default(),
@@ -213,7 +226,9 @@ impl Programs {
             translations: OnceLock::new(),
         }));
         let n = std::thread::available_parallelism().map_or(4, |n| n.get());
-        for i in 0..(n * 3 / 4).clamp(1, 16) {
+        let helpers = (n * 3 / 4).clamp(1, 16);
+        BUSY.store(helpers, Relaxed);
+        for i in 0..helpers {
             std::thread::Builder::new()
                 .name(format!("programs {i}"))
                 .stack_size(16 << 20)
@@ -230,6 +245,7 @@ impl Programs {
 
     /// The programs of a file the game loads, in order.
     pub fn load(&self, name: &str, file: &[u8]) -> Vec<Option<&'static Program>> {
+        FIRST.get_or_init(std::time::Instant::now);
         shaders::Program::all(file)
             .into_iter()
             .map(|p| {
@@ -264,6 +280,7 @@ impl Programs {
                     images: OnceLock::new(),
                     again: Default::default(),
                     looks: AtomicU32::new(LOOKS),
+                    wanted: Default::default(),
                 }));
                 if let Some(k) = self.known.read().0.get(&h) {
                     p.images.set(k.clone()).ok();
@@ -294,8 +311,16 @@ impl Programs {
             let p = {
                 let mut q = self.queue.lock();
                 loop {
-                    // (Pipelines first: a frame waits for them. Taken out before the slots' lock is let go: an `if let` would
-                    // keep it to the end, under the queue's, while the others take the two the other way round.)
+                    // (Pipelines first: a frame waits for them, compute ones longest. Taken out before the slots' lock is let go:
+                    // an `if let` would keep it to the end, under the queue's, while the others take the two the other way round.)
+                    let wanted = {
+                        let mut l = self.wanted.lock();
+                        let i = (0..l.len()).max_by_key(|&i| l[i].source.code.len());
+                        i.map(|i| l.swap_remove(i))
+                    };
+                    if let Some(p) = wanted {
+                        break p;
+                    }
                     let planned = self.slots.lock().pop_front();
                     if let Some(s) = planned {
                         drop(q);
@@ -344,7 +369,15 @@ impl Programs {
                         }
                         None => match q.pop_front() {
                             Some(p) => break p,
-                            None => self.more.wait(&mut q),
+                            None => {
+                                // (Every line was found empty under the queue's lock: when the last helper at work comes here,
+                                // all is ready.)
+                                if BUSY.fetch_sub(1, Relaxed) == 1 {
+                                    self.ready();
+                                }
+                                self.more.wait(&mut q);
+                                BUSY.fetch_add(1, Relaxed);
+                            }
                         },
                     }
                 }
@@ -357,8 +390,21 @@ impl Programs {
         }
     }
 
+    /// All helpers found nothing to do: the first time, how long making everything ready took is told (what a start with nothing in
+    /// any cache would wait for, all told).
+    fn ready(&self) {
+        // (Again whenever a hundred programs or more came since: the game loads its files one after another.)
+        let Some(t) = FIRST.get() else { return };
+        let n = self.count();
+        if n >= TOLD_AT.load(Relaxed) + 100 {
+            TOLD_AT.store(n, Relaxed);
+            // (Not the pipelines' map: `plan` takes the queue's lock under it.)
+            gpu::say(1, &format!("{n} programs and {} pipelines made ready {:.1} s after the first program was loaded", self.made.load(Relaxed), t.elapsed().as_secs_f32()));
+        }
+    }
+
     pub fn waiting(&self) -> usize {
-        self.queue.lock().len() + self.computes.lock().len()
+        self.queue.lock().len() + self.computes.lock().len() + self.wanted.lock().len()
     }
     pub fn count(&self) -> usize {
         self.by_hash.lock().len()
@@ -563,6 +609,24 @@ impl Programs {
             .as_ref();
         self.note(t);
         r
+    }
+
+    /// A dispatch wants a compute program's pipeline: a helper makes it before anything else, and what waits for it is the frame's
+    /// commands (`tape::Made::Later`), not the game's thread. False: it couldn't be made.
+    pub fn want(&self, p: &'static Program) -> bool {
+        let again = p.again();
+        let cell = if again { &p.again.1 } else { &p.compute };
+        if let Some(x) = cell.get() {
+            return x.is_some();
+        }
+        let bit = 1u8 << again as u8;
+        if p.wanted.fetch_or(bit, Relaxed) & bit == 0 {
+            self.wanted.lock().push(p);
+            // (Under the queue's lock, so that no helper misses it on its way to sleep.)
+            let _q = self.queue.lock();
+            self.more.notify_one();
+        }
+        true
     }
 
     /// A compute program's pipeline with probes in it, for looking for faults.
@@ -827,6 +891,15 @@ fn blend(w: u32, mask: u8) -> Blend {
 fn compute_first() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| !std::env::var("SOTC_COMPUTE_FIRST").is_ok_and(|v| v == "0"))
+}
+
+/// (Trial, `SOTC_COMPUTE_LATER=1`) a dispatch leaves its pipeline to the helpers and the frame's commands wait for it
+/// (`Programs::want`): the frame's missing pipelines made side by side, not one after another on the game's thread. First starts
+/// stood still 14 and 20 s instead of 27 and 30, but two of four such starts hung while loading (every thread of the game waiting
+/// for a job that never came, the frame builder and the card idle: runs 20261222-070958, -074423): off until that is understood.
+pub fn compute_later() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("SOTC_COMPUTE_LATER").is_ok_and(|v| v == "1"))
 }
 
 /// (Trial, `SOTC_COMPUTE_ORDER=loaded`) compute programs made in the order the game loads them instead of the largest first.

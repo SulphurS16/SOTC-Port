@@ -58,11 +58,15 @@ pub struct Options {
     pub group_memory: u32,
     /// Addresses outside what the windows show read zeros instead of losing the device.
     pub guard: bool,
+    /// Formatted loads whose format the V# names decoded at each load in compute programs too, as before 2026-12-22
+    /// (`SOTC_FORMATS_INLINE=1`, to compare what the card takes): by default one function does it there, which the driver is asked
+    /// not to copy into each (`emit::memory::fetch`); vertex and pixel programs decode at each load either way.
+    pub formats_inline: bool,
 }
 
 impl Default for Options {
     fn default() -> Self {
-        Options { barycentric: true, subgroup_size: 32, max_reconverge: true, denorm_flush32: true, group_memory: 48 << 10, guard: true }
+        Options { barycentric: true, subgroup_size: 32, max_reconverge: true, denorm_flush32: true, group_memory: 48 << 10, guard: true, formats_inline: false }
     }
 }
 

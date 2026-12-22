@@ -28,6 +28,13 @@ pub struct Translations {
     pub counts: [AtomicU64; 3],
 }
 
+/// Whether the file holds this translator's translations (whatever the options): with another's, every program's words are other
+/// ones, and what the pipeline caches hold of the old ones is no use.
+pub fn current(path: &std::path::Path) -> bool {
+    let mut h = [0u8; 16];
+    std::fs::File::open(path).and_then(|mut f| f.read_exact(&mut h)).is_ok() && &h[..8] == MAGIC && h[8..16] == VERSION.to_le_bytes()
+}
+
 impl Translations {
     pub fn open(path: PathBuf, o: &Options) -> Translations {
         let mut head = [0u8; HEAD as usize];

@@ -17,7 +17,7 @@ fn main() {
     let threads = opt("--threads").and_then(|n| n.parse().ok()).unwrap_or_else(|| std::thread::available_parallelism().map_or(8, |n| n.get()));
     let g = gpu::Gpu::new(&[], a.iter().any(|x| x == "--validate"), None).expect("a card");
     println!("{:?}", g.caps);
-    let o = Options { barycentric: g.caps.barycentric, subgroup_size: if g.caps.lanes.0 <= 32 && g.caps.lanes.1 >= 32 { 32 } else { g.caps.usual_lanes }, max_reconverge: g.caps.reconverge, denorm_flush32: g.caps.flush_denormals, group_memory: g.caps.group_memory, guard: true };
+    let o = Options { barycentric: g.caps.barycentric, subgroup_size: if g.caps.lanes.0 <= 32 && g.caps.lanes.1 >= 32 { 32 } else { g.caps.usual_lanes }, max_reconverge: g.caps.reconverge, denorm_flush32: g.caps.flush_denormals, group_memory: g.caps.group_memory, guard: true, formats_inline: false };
     let (next, bad) = (AtomicUsize::new(0), AtomicUsize::new(0));
     let times: Mutex<Vec<(f64, f64, usize, Stage, String)>> = Mutex::default();
     let t0 = std::time::Instant::now();

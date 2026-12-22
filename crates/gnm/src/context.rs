@@ -6,7 +6,7 @@
 use crate::Core;
 use crate::programs::{Key, NO_RECORD, Planned, Program};
 use crate::textures::Texture;
-use crate::tape::{Begun, State, Step, Tape, What};
+use crate::tape::{Begun, Made, State, Step, Tape, What};
 use gpu::{Access, Commands, Compare, Format, Load, Pipeline, RasterState, Rect, Region, StencilFace, Topology, Viewport};
 use shaders::{How, Touch};
 use std::sync::Arc;
@@ -1195,13 +1195,25 @@ impl Context {
         if !p.settled() {
             self.core.programs.settle(p, &self.stages[COMPUTE].user, &self.core.space);
         }
-        let Some(pipeline) = self.core.programs.compute(p) else { return false };
         let probed = if crate::watch::PROBING.load(std::sync::atomic::Ordering::Relaxed) { crate::watch::probed(self.core, p) } else { None };
+        let pipeline = match probed {
+            Some(x) => Made::Now(x),
+            None if crate::programs::compute_later() => {
+                if !self.core.programs.want(p) {
+                    return false;
+                }
+                Made::Later(p)
+            }
+            None => match self.core.programs.compute(p) {
+                Some(x) => Made::Now(x),
+                None => return false,
+            },
+        };
         if crate::watch::on() {
             crate::watch::say(self.core, "dispatch", &p.name, &self.stages[COMPUTE].user);
         }
         let words = self.stages[COMPUTE].user;
-        self.add(Step { pipeline: Some(probed.unwrap_or(pipeline)), program: Some(p), what, words, count: p.registers.clamp(1, 16) as u8, own: (0, 0), name: None }, &[]);
+        self.add(Step { pipeline: Some(pipeline), program: Some(p), what, words, count: p.registers.clamp(1, 16) as u8, own: (0, 0), name: None }, &[]);
         true
     }
     fn add(&mut self, mut s: Step, touches: &[Touch]) {
@@ -1259,7 +1271,7 @@ impl Context {
     pub fn run(&mut self, name: &str, p: &'static Pipeline, words: &[u32], groups: [u32; 3], touches: &[Touch]) {
         let mut w = [0; 16];
         w[..words.len()].copy_from_slice(words);
-        self.add(Step { pipeline: Some(p), program: None, what: What::Groups(groups), words: w, count: words.len() as u8, own: (0, 0), name: None }, touches);
+        self.add(Step { pipeline: Some(Made::Now(p)), program: None, what: What::Groups(groups), words: w, count: words.len() as u8, own: (0, 0), name: None }, touches);
         self.did(|s| format!("{} {name}", s.part.join(" / ")));
         self.mark(|_| format!("{groups:?} of {name}"));
         self.step(None, |_| format!("dispatch {groups:?} of {name}"));

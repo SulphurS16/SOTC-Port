@@ -61,9 +61,17 @@ pub struct State {
     pub known: [u32; 2],
 }
 
+/// A step's pipeline: one made already (the port's own programs, probes), or a game program's, which the helpers may still be
+/// making: the frame's commands wait for it, not the game's thread (`Programs::want`).
+#[derive(Clone, Copy)]
+pub enum Made {
+    Now(&'static Pipeline),
+    Later(&'static Program),
+}
+
 /// One piece of compute work, with all it needs.
 pub struct Step {
-    pub pipeline: Option<&'static Pipeline>,
+    pub pipeline: Option<Made>,
     /// The game's program; None: one of ours, or no program.
     pub program: Option<&'static Program>,
     pub what: What,
@@ -87,15 +95,28 @@ pub enum What {
 impl Step {
     /// Where its program lies: steps with the same are best done together.
     pub fn place(&self) -> usize {
-        self.pipeline.map_or(0, |p| p as *const Pipeline as usize)
+        match self.pipeline {
+            Some(Made::Now(p)) => p as *const Pipeline as usize,
+            Some(Made::Later(p)) => p as *const Program as usize,
+            None => 0,
+        }
     }
-    fn play(&self, c: &mut Commands, last: &mut usize) {
+    fn play(&self, c: &mut Commands, last: &mut usize, programs: &Programs) {
         c.barriers();
         let words = &self.words[..self.count as usize];
         if let What::Write { b, at, .. } = self.what {
             return c.write_buffer(b, at, words);
         }
-        if let Some(p) = self.pipeline.filter(|_| self.place() != *last) {
+        let p = match self.pipeline {
+            Some(Made::Now(p)) => Some(p),
+            // (One that can't be made: the step is left out.)
+            Some(Made::Later(p)) => match programs.compute(p) {
+                Some(x) => Some(x),
+                None => return,
+            },
+            None => None,
+        };
+        if let Some(p) = p.filter(|_| self.place() != *last) {
             *last = self.place();
             c.pipeline(p);
         }
@@ -384,7 +405,7 @@ impl Tape {
                     if labels || each {
                         c.label(&self.steps[*i as usize].title());
                     }
-                    self.steps[*i as usize].play(c, &mut 0);
+                    self.steps[*i as usize].play(c, &mut 0, programs);
                     if labels || each {
                         c.label_end();
                     }
@@ -437,7 +458,7 @@ enum Part {
 }
 
 /// Compute work in its new order.
-fn play_run(lists: &[Tape], r: &Run, part: Range<usize>, c: &mut Commands, times: &mut Times) {
+fn play_run(lists: &[Tape], r: &Run, part: Range<usize>, c: &mut Commands, times: &mut Times, programs: &Programs) {
     let l = &r.placed;
     if part.start == 0 {
         c.buffers(Access::All, Access::Compute);
@@ -477,7 +498,7 @@ fn play_run(lists: &[Tape], r: &Run, part: Range<usize>, c: &mut Commands, times
                 named(c, i);
             }
         }
-        lists[t as usize].steps[s as usize].play(c, &mut last);
+        lists[t as usize].steps[s as usize].play(c, &mut last, programs);
     }
     times.note(c, || format!("level {level}: {}", title(first..part.end)));
     if labels && !part.is_empty() {
@@ -640,7 +661,7 @@ impl Frame {
                 for p in &shares[i] {
                     match p {
                         Part::Entries(t, r, state) => lists[*t].play(r.clone(), *state, &mut c, &mut times, core.programs),
-                        Part::Steps(r, steps) => play_run(lists, &runs[*r], steps.clone(), &mut c, &mut times),
+                        Part::Steps(r, steps) => play_run(lists, &runs[*r], steps.clone(), &mut c, &mut times, core.programs),
                     }
                 }
                 *made[i].lock() = Some((c.finish(), times));

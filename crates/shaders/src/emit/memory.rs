@@ -30,8 +30,11 @@ pub struct Memory {
     read_ptr: Word,
     write_ptr: Word,
     word: Word,
-    /// Reads a formatted element: (address, the V#'s last word) -> four register values.
-    fetch: Option<Word>,
+    /// Decode a formatted element's words: (its first four words, its first byte's place in the first, the V#'s last word) -> four
+    /// register values. One for formats the V# names while running, which the driver is asked not to copy into each load; one for
+    /// formats the instruction names, which it copies and folds.
+    decode: Option<Word>,
+    decode_fixed: Option<Word>,
     /// Writes one: (address, four register values, how many the instruction has, the V#'s last word).
     store: Option<Word>,
     /// The program's own bytes (code and constants), where it reads them by address.
@@ -473,9 +476,8 @@ pub fn buffer(tr: &mut T, ins: &Inst) -> R<()> {
         let spot = row64(tr, spot)?;
         let from = e(tr.b.select(tr.t.u64, None, go, place, spot))?;
         if op <= 3 {
-            let format = if typed { tr.u((ins.mtbuf_dfmt() << 15) | (ins.mtbuf_nfmt() << 12) | 0xFAC) } else { sh.format };
-            let f = tr.mem.fetch.ok_or("the format reader is missing")?;
-            let v = e(tr.b.function_call(tr.t.v4u, None, f, [from, format]))?;
+            let (format, f) = if typed { (tr.u((ins.mtbuf_dfmt() << 15) | (ins.mtbuf_nfmt() << 12) | 0xFAC), tr.mem.decode_fixed) } else { (sh.format, tr.mem.decode) };
+            let v = fetch(tr, from, format, f.ok_or("the format reader is missing")?)?;
             for k in 0..=op as u32 {
                 let x = e(tr.b.composite_extract(u, None, v, [k]))?;
                 tr.set_vreg(vd + k, x)?;
@@ -659,8 +661,15 @@ pub fn functions(tr: &mut T, code: &[Inst]) -> R<()> {
         let words: Vec<Word> = tr.program.image.iter().map(|&w| tr.u(w)).collect();
         tr.mem.image = Some(table(tr, tr.t.u32, words));
     }
-    if code.iter().any(|i| matches!(i.enc, Enc::Mubuf | Enc::Mtbuf) && i.op <= 3) {
-        tr.mem.fetch = Some(fetch(tr)?);
+    // (Formatted loads: see `fetch`. Called in compute programs only: a vertex program decodes for every vertex, and what the
+    // calls cost the card couldn't be measured with the card shared, 2026-12-22.)
+    if code.iter().any(|i| i.enc == Enc::Mubuf && i.op <= 3) {
+        let called = tr.spec.stage == Stage::Compute && !tr.options.formats_inline;
+        let control = if called { spirv::FunctionControl::DONT_INLINE } else { spirv::FunctionControl::INLINE };
+        tr.mem.decode = Some(decoder(tr, control)?);
+    }
+    if code.iter().any(|i| i.enc == Enc::Mtbuf && i.op <= 3) {
+        tr.mem.decode_fixed = Some(decoder(tr, spirv::FunctionControl::INLINE)?);
     }
     // (One writer for all of a program's formatted stores: see `storer`.)
     if code.iter().any(|i| matches!(i.enc, Enc::Mubuf | Enc::Mtbuf) && (4..=7).contains(&i.op)) {
@@ -713,10 +722,41 @@ fn largest(tr: &mut T, w: Word) -> R<(Word, Word)> {
     Ok((full, e(tr.b.shift_right_logical(u, None, full, o))?))
 }
 
-/// uvec4 fetch(uint64 at, uint format): the element at `at` as four register values, by the V#'s data format, number format
-/// and channel order.
-fn fetch(tr: &mut T) -> R<Word> {
-    let (u, f, i, bt, u64t, v4u) = (tr.t.u32, tr.t.f32, tr.t.i32, tr.t.bool_, tr.t.u64, tr.t.v4u);
+/// The element at `at` as four register values, by the format `w3` names (the V#'s last word: data format, number format and
+/// channel order): its words read here, where the driver can begin the reads together, decoded by `f` (`decoder`). Written out at
+/// each load, the decoding made a fur program of 31 such loads (1,101 words, a88a90d78dbc369c) take NVIDIA 2.4 to 7 s to make, the
+/// PC busy; called (in compute programs), 0.33 to 0.40 s.
+fn fetch(tr: &mut T, at: Word, w3: Word, f: Word) -> R<Word> {
+    let (u, u64t, v4u) = (tr.t.u32, tr.t.u64, tr.t.v4u);
+    let dfmt = bits(tr, w3, 15, 4)?;
+    let (is4, is11, is12, is13, is14) = (is(tr, dfmt, 4)?, is(tr, dfmt, 11)?, is(tr, dfmt, 12)?, is(tr, dfmt, 13)?, is(tr, dfmt, 14)?);
+    let three = or(tr, is13, is14)?;
+    let two = or(tr, is11, three)?;
+    let wide = or(tr, is4, two)?;
+    // Channels of 32 bits are read from `at` as they are; packed ones from the word that holds it (and for 16:16:16:16 the next).
+    // A word the element doesn't have is read from the first again (and dropped), so nothing beyond the element is read.
+    let mask = k64(tr, !3);
+    let word = e(tr.b.bitwise_and(u64t, None, at, mask))?;
+    let base = e(tr.b.select(u64t, None, wide, at, word))?;
+    let second = or(tr, two, is12)?;
+    let mut w = vec![load(tr, base, 0, 1, true)?[0]];
+    for (k, has) in [(1u64, second), (2, three), (3, is14)] {
+        let (by, z) = (k64(tr, 4 * k), k64(tr, 0));
+        let by = e(tr.b.select(u64t, None, has, by, z))?;
+        let p = e(tr.b.i_add(u64t, None, base, by))?;
+        w.push(load(tr, p, 0, 1, true)?[0]);
+    }
+    let words = e(tr.b.composite_construct(v4u, None, w))?;
+    let low = e(tr.b.u_convert(u, None, at))?;
+    let k3 = tr.u(3);
+    let byte = e(tr.b.bitwise_and(u, None, low, k3))?;
+    e(tr.b.function_call(v4u, None, f, [words, byte, w3]))
+}
+
+/// uvec4 decode(uvec4 words, uint byte, uint format): an element's first four words (`fetch`) as four register values, by the V#'s
+/// data format, number format and channel order; `byte`: where in the first word a packed element begins.
+fn decoder(tr: &mut T, control: spirv::FunctionControl) -> R<Word> {
+    let (u, f, i, bt, v4u) = (tr.t.u32, tr.t.f32, tr.t.i32, tr.t.bool_, tr.t.v4u);
     let rows: Vec<Word> = CHANNELS
         .iter()
         .map(|r| {
@@ -725,11 +765,13 @@ fn fetch(tr: &mut T) -> R<Word> {
         })
         .collect();
     let places = table(tr, v4u, rows);
-    let ft = tr.b.type_function(v4u, [u64t, u]);
-    let id = e(tr.b.begin_function(v4u, None, spirv::FunctionControl::NONE, ft))?;
-    let at = e(tr.b.function_parameter(u64t))?;
+    let ft = tr.b.type_function(v4u, [v4u, u, u]);
+    let id = e(tr.b.begin_function(v4u, None, control, ft))?;
+    let words = e(tr.b.function_parameter(v4u))?;
+    let byte = e(tr.b.function_parameter(u))?;
     let w3 = e(tr.b.function_parameter(u))?;
     e(tr.b.begin_block(None))?;
+    let w: Vec<Word> = (0..4).map(|k| e(tr.b.composite_extract(u, None, words, [k]))).collect::<R<_>>()?;
     let dfmt = bits(tr, w3, 15, 4)?;
     let nfmt = bits(tr, w3, 12, 3)?;
     let (one_f, one_i, zero) = (tr.u(1.0f32.to_bits()), tr.u(1), tr.u(0));
@@ -743,32 +785,20 @@ fn fetch(tr: &mut T) -> R<Word> {
     let (b_wide, b_packed, b_end) = (tr.b.id(), tr.b.id(), tr.b.id());
     ok(tr.b.selection_merge(b_end, spirv::SelectionControl::NONE))?;
     ok(tr.b.branch_conditional(wide, b_wide, b_packed, []))?;
-    // Channels of 32 bits, as they are. (Those the element doesn't have are read from its first word, and dropped.)
+    // Channels of 32 bits, as they are.
     e(tr.b.begin_block(Some(b_wide)))?;
-    let mut v = vec![load(tr, at, 0, 1, true)?[0]];
-    for (k, has) in [(1u64, two), (2, three), (3, is14)] {
-        let (w, z) = (k64(tr, 4 * k), k64(tr, 0));
-        let by = e(tr.b.select(u64t, None, has, w, z))?;
-        let p = e(tr.b.i_add(u64t, None, at, by))?;
-        let x = load(tr, p, 0, 1, true)?[0];
-        v.push(pick(tr, has, x, if k == 3 { one } else { zero })?);
+    let mut v = vec![w[0]];
+    for (k, has) in [(1usize, two), (2, three), (3, is14)] {
+        v.push(pick(tr, has, w[k], if k == 3 { one } else { zero })?);
     }
     let wide_v = e(tr.b.composite_construct(v4u, None, v))?;
     ok(tr.b.branch(b_end))?;
     // Packed channels.
     e(tr.b.begin_block(Some(b_packed)))?;
-    let mask = k64(tr, !3);
-    let word = e(tr.b.bitwise_and(u64t, None, at, mask))?;
-    let low = e(tr.b.u_convert(u, None, at))?;
     let k3 = tr.u(3);
-    let byte = e(tr.b.bitwise_and(u, None, low, k3))?;
     let shift = e(tr.b.shift_left_logical(u, None, byte, k3))?;
-    let first = load(tr, word, 0, 1, true)?[0];
-    let first = e(tr.b.shift_right_logical(u, None, first, shift))?;
-    let (w4, w0) = (k64(tr, 4), k64(tr, 0));
-    let by = e(tr.b.select(u64t, None, is12, w4, w0))?;
-    let p2 = e(tr.b.i_add(u64t, None, word, by))?;
-    let second = load(tr, p2, 0, 1, true)?[0];
+    let first = e(tr.b.shift_right_logical(u, None, w[0], shift))?;
+    let second = w[1];
     let pt = tr.b.type_pointer(None, StorageClass::Private, v4u);
     let p = e(tr.b.access_chain(pt, None, places, [dfmt]))?;
     let row = e(tr.b.load(v4u, None, p, None, []))?;

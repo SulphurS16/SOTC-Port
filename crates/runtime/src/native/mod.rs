@@ -75,6 +75,11 @@ fn started(name: &str) {
     }
 }
 
+/// A test of a first start as a player's (`GPU_COLD=1`, see `gpu`'s `module`).
+fn cold() -> bool {
+    std::env::var("GPU_COLD").is_ok_and(|v| v == "1")
+}
+
 /// Opens the card, shows it the game's memory, makes the window (`title`; None: no window).
 pub fn start(title: Option<&str>) -> Result<(), String> {
     gnm::gpu::set_log(log);
@@ -82,7 +87,16 @@ pub fn start(title: Option<&str>) -> Result<(), String> {
     let cache = crate::config::paths().pipeline_cache().with_file_name("native-pipelines.bin");
     // (What the driver compiled, kept by us: its own cache is shared with every other program and gets full.)
     *gnm::gpu::BINARIES.lock() = Some(cache.with_file_name("native-binaries.bin"));
-    let g = gnm::gpu::Gpu::new(&std::fs::read(&cache).unwrap_or_default(), std::env::var("SOTC_VALIDATION").is_ok_and(|v| v == "1"), None)?;
+    // (`GPU_COLD=1`, a first start as a player's: the pipeline caches are neither read nor kept. Kept, they filled with what such runs
+    // compiled, which no later run can use: 2.1 GB read at every start, 2026-12-22. And with a translator of another version, whose
+    // words for every program are other ones, they are begun again with the kept translations: what they held of the old words
+    // only filled them, and the driver adds nothing to a full cache, so for days later starts compiled thousands of parts again.)
+    let current = gnm::translations::current(&cache.with_file_name("native-translations.bin"));
+    if !current && !cold() && cache.exists() {
+        crate::info!("native: the translator has changed: the pipeline caches are begun again");
+    }
+    let kept = if cold() || !current { Vec::new() } else { std::fs::read(&cache).unwrap_or_default() };
+    let g = gnm::gpu::Gpu::new(&kept, std::env::var("SOTC_VALIDATION").is_ok_and(|v| v == "1"), None)?;
     if g.caps.import == 0 {
         return Err(format!("{} can't read the game's memory where it lies (VK_EXT_external_memory_host)", g.caps.name));
     }
@@ -176,9 +190,10 @@ pub fn stop() {
                 Err(e) => crate::warn!("native: translations aren't kept: {e}"),
             }
         }
-        let d = c.g.cache_data();
         let path = crate::config::paths().pipeline_cache().with_file_name("native-pipelines.bin");
-        if let Err(e) = std::fs::write(&path, &d) {
+        if cold() {
+            crate::info!("native: the pipeline caches aren't kept (GPU_COLD)");
+        } else if let Err(e) = std::fs::write(&path, c.g.cache_data()) {
             crate::warn!("native: the pipeline cache isn't kept: {e}");
         }
     }
