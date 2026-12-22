@@ -316,8 +316,12 @@ impl Programs {
                     }
                     let compute = {
                         let mut l = self.computes.lock();
-                        let i = (0..l.len()).max_by_key(|&i| l[i].source.code.len());
-                        i.map(|i| l.swap_remove(i))
+                        if loaded_order() {
+                            (!l.is_empty()).then(|| l.remove(0))
+                        } else {
+                            let i = (0..l.len()).max_by_key(|&i| l[i].source.code.len());
+                            i.map(|i| l.swap_remove(i))
+                        }
                     };
                     if let Some(p) = compute {
                         break p;
@@ -823,4 +827,10 @@ fn blend(w: u32, mask: u8) -> Blend {
 fn compute_first() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| !std::env::var("SOTC_COMPUTE_FIRST").is_ok_and(|v| v == "0"))
+}
+
+/// (Trial, `SOTC_COMPUTE_ORDER=loaded`) compute programs made in the order the game loads them instead of the largest first.
+fn loaded_order() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("SOTC_COMPUTE_ORDER").is_ok_and(|v| v == "loaded"))
 }
