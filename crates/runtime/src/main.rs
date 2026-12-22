@@ -1467,6 +1467,28 @@ fn read_proc_param(m: &loader::LoadedModule) -> (u64, String, i32) {
 #[global_allocator]
 static ALLOCATOR: falloc::Falloc = falloc::Falloc;
 
+/// NVIDIA's driver keeps what it compiled in a disk cache that every program shares (a gigabyte or a few), which other games fill;
+/// the port's shaders then had to be compiled again at the next start, and the world waited (2026-12-22: with an empty driver cache
+/// a start held its loading screen 21.6 s, although the port's own pipeline cache, 592 MiB, was read: the driver doesn't put into it
+/// what its disk cache served). So the driver keeps the port's in a folder of its own, in the port's cache folder (removed with it),
+/// unless one is given (`__GL_SHADER_DISK_CACHE_PATH`, which the driver reads when it is loaded; other makers' drivers ignore it).
+/// What was done, for the log (made later).
+fn driver_cache(paths: &config::Paths) -> String {
+    const VAR: &str = "__GL_SHADER_DISK_CACHE_PATH";
+    if std::env::var_os(VAR).is_some() {
+        return format!("the graphics driver's shader cache: as given ({VAR})");
+    }
+    let dir = paths.cache.join("nvcache");
+    match std::fs::create_dir_all(&dir) {
+        // SAFETY: before the graphics driver is loaded and before the game's threads begin; nothing reads the environment meanwhile.
+        Ok(()) => {
+            unsafe { std::env::set_var(VAR, &dir) };
+            format!("the graphics driver's shader cache: {}", dir.display())
+        }
+        Err(e) => format!("the graphics driver's shader cache stays the shared one: {} can't be made ({e})", dir.display()),
+    }
+}
+
 fn main() {
     // (The fault host -- this executable started by itself to answer title-code
     // faults off the red zone, faulthost.rs -- does nothing else.)
@@ -1497,6 +1519,8 @@ fn main() {
             cfg.safe_mode = offer_safe_mode(&log);
         }
     }
+    // (Before anything loads the graphics driver: a first start's settings ask the card what it is.)
+    let driver_cache = driver_cache(&cfg.paths);
     let setting_errors = config::init(cfg.paths.clone(), cfg.safe_mode, cfg.dialogs);
     if !single_instance() {
         config::user_error("Shadow of the Colossus (sotc)", "The game is already running.");
@@ -1540,6 +1564,7 @@ fn main() {
     for e in &setting_errors {
         warn!("{e} (default used)");
     }
+    info!("{driver_cache}");
     // (Before anything counts the logical processors: the settings line below
     // reports the automatic worker count, kept for the session.)
     // SOTC_CPU_AFFINITY=<hex mask>: run on those logical CPUs only (e.g. 0xfff:
