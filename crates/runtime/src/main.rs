@@ -33,6 +33,7 @@ mod faulthost;
 mod gpu;
 mod hle;
 mod input;
+mod jobdump;
 mod loader;
 mod mem;
 mod mouse;
@@ -1009,6 +1010,11 @@ fn poll_control(path: &Path, offset: &mut u64) {
                 info!("{}", hle::libs::fiber::report());
                 Ok(())
             }
+            "jobs" => {
+                // The game's job queues and arrays (as in the stall report).
+                info!("{}", jobdump::report());
+                Ok(())
+            }
             "cpu" => {
                 thread::cpu_report();
                 Ok(())
@@ -1806,6 +1812,8 @@ fn main() {
             thread::dump_threads("no flips");
             // (And where each fiber put aside waits: the game's jobs run on fibers, and a job that waits for another is one.)
             info!("{}", hle::libs::fiber::report());
+            // (And the game's job queues: where each job array is, which counters jobs wait for.)
+            info!("{}", jobdump::report());
             native::report();
             // (Where the port's own threads stand, the frame builder's above all: innermost first, as offsets in the modules;
             // `tools/profile.py` or llvm-symbolizer names them from the executable.)

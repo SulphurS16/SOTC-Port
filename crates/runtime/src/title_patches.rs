@@ -84,6 +84,11 @@ static EBOOT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0
 /// The return address of that call (`job_idle_unlock`).
 const JOB_IDLE_UNLOCK_RET: u64 = 0x38AF8;
 
+/// Where the game's main module lies (0 before `apply`).
+pub fn eboot() -> u64 {
+    EBOOT.load(Ordering::Relaxed)
+}
+
 /// Whether the current HLE call is the job scheduler's unlock after it
 /// found no runnable job (`tune job_idle`).
 pub fn job_idle_unlock() -> bool {

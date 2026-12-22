@@ -472,6 +472,21 @@ unsafe fn mutex_from(slot: *mut u64) -> Result<&'static GMutex, i32> {
     Ok(m)
 }
 
+/// Runs `f` holding the game's mutex in `slot` (a handle as the title keeps it), from any thread: for reading the title's
+/// structures that mutex guards as they stand (`jobdump`). None when the mutex wasn't free within `wait` (or isn't one): `f` then
+/// runs without it.
+pub unsafe fn with_guest_mutex<R>(slot: u64, wait: Duration, f: impl FnOnce() -> R) -> (R, bool, String) {
+    let m = if slot != 0 && crate::mem::readable(slot, 8) { unsafe { mutex_from(slot as *mut u64).ok() } } else { None };
+    let Some(m) = m else { return (f(), false, "no mutex".into()) };
+    let before = (m.owner.load(Ordering::SeqCst), m.count.load(Ordering::SeqCst));
+    let locked = m.lock(Some(Instant::now() + wait), false);
+    let taken = (m.owner.load(Ordering::SeqCst), m.count.load(Ordering::SeqCst));
+    let r = f();
+    let unlocked = if locked == 0 { m.unlock() } else { -1 };
+    let after = (m.owner.load(Ordering::SeqCst), m.count.load(Ordering::SeqCst));
+    (r, locked == 0, format!("me {:#x}, owner and count before {before:x?}, lock {locked}, then {taken:x?}, unlock {unlocked}, then {after:x?}", tid()))
+}
+
 unsafe fn mutex_init(slot: *mut u64, attr: *mut u64, name: &str) -> i32 {
     if slot.is_null() {
         return EINVAL;
