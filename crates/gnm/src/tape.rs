@@ -163,6 +163,9 @@ pub struct Tape {
     /// Where they stand among the entries.
     at: Vec<u32>,
     pub touches: Vec<Touch>,
+    /// (`SOTC_GRASS_ORDER=1`) bit 0: the grass's table copied in this list (`VirtualGeometrySceneContext::Create`, 0x610 bytes by the
+    /// engine's copy program); bit 1: the grass culled (`CullBatches`).
+    pub marks: u8,
 }
 
 impl Tape {
@@ -184,6 +187,7 @@ impl Tape {
         self.steps.clear();
         self.at.clear();
         self.touches.clear();
+        self.marks = 0;
     }
 
     pub fn begin(&mut self, b: Begun) {
@@ -524,6 +528,8 @@ pub struct Frame {
     made: Vec<(Submission, Times)>,
     /// Entries handed over since commands were last made.
     waiting: usize,
+    /// (`SOTC_GRASS_ORDER=1`) the first lists in which the grass's table was copied and the grass culled (`Tape::marks`).
+    grass: [Option<usize>; 2],
 }
 
 /// Entries that are worth making commands of before the frame's end: enough for every thread of the crew.
@@ -532,6 +538,11 @@ const BATCH: usize = 8 * SHARE;
 impl Frame {
     /// A list handed over.
     pub fn add(&mut self, core: &Core, l: Tape) {
+        for k in 0..2 {
+            if l.marks & (1 << k) != 0 && self.grass[k].is_none() {
+                self.grass[k] = Some(self.lists.len());
+            }
+        }
         self.waiting += l.ops.len();
         self.scan(l);
         if self.waiting >= BATCH {
@@ -642,6 +653,16 @@ impl Frame {
 
     /// The frame's last list has come: its commands, in order, and the lists (for their memory).
     pub fn finish(mut self, core: &Core, last: Option<Tape>) -> (Vec<Submission>, Vec<Tape>) {
+        if let Some(l) = &last {
+            for k in 0..2 {
+                if l.marks & (1 << k) != 0 && self.grass[k].is_none() {
+                    self.grass[k] = Some(self.lists.len());
+                }
+            }
+        }
+        if let [Some(copy), cull] = self.grass {
+            gpu::say(1, &format!("grass: its table copied in list {copy} of the frame, the grass culled in {}", cull.map_or("none".to_string(), |c| format!("list {c}{}", if c < copy { " (before the copy)" } else if c == copy { " (the same list)" } else { "" }))));
+        }
         let t = std::time::Instant::now();
         if let Some(l) = last {
             self.scan(l);

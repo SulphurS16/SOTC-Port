@@ -1215,6 +1215,9 @@ impl Context {
         self.told = Told::default();
     }
     pub fn dispatch(&mut self, x: u32, y: u32, z: u32) {
+        if grass_order() && self.stages[COMPUTE].program.is_some_and(|p| p.code == 0xb09b_a8b5_7722_fd75) && self.stages[COMPUTE].user[2] == 0x610 / 4 {
+            self.tape.marks |= 1;
+        }
         if self.compute(What::Groups([x, y, z])) {
             self.did(|s| s.dispatched());
             self.mark(|s| format!("{x} x {y} x {z} of {}", s.stages[COMPUTE].program.map_or("-", |p| &p.name)));
@@ -1239,6 +1242,9 @@ impl Context {
         self.dispatch_indirect(self.arguments + offset as u64);
     }
     pub fn dispatch_indirect(&mut self, address: u64) {
+        if grass_order() && self.stages[COMPUTE].program.is_some_and(|p| p.code == 0xc0c5_e8c1_a2d2_5ecf) {
+            self.tape.marks |= 2;
+        }
         let a = self.core.space.find(address);
         if a.is_some_and(|(b, at)| self.compute(What::Indirect { b, at, address })) {
             self.did(|s| s.dispatched());
@@ -1405,4 +1411,10 @@ fn clear_value(c: [f32; 4], f: Format) -> Option<[f32; 4]> {
         return Some([linear(c[0]), linear(c[1]), linear(c[2]), c[3]]);
     }
     Some(c)
+}
+
+/// (Test switch `SOTC_GRASS_ORDER=1`) whether each frame says in which of its lists the grass's table was copied and the grass culled.
+fn grass_order() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("SOTC_GRASS_ORDER").is_ok_and(|v| v == "1"))
 }

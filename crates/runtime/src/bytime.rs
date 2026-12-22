@@ -143,6 +143,13 @@ pub fn workers(p: &mut crate::patch::Patcher) {
 const QUANTIZE: (usize, [u8; 2]) = (0x25cd7a, [0x74, 0x7C]);
 
 pub fn install(p: &mut crate::patch::Patcher) {
+    // (A crash's mend: before anything a test switch may skip.)
+    if crate::tune::get(crate::tune::FREE_HZ) > 0 {
+        match p.detour(FLUSH.0, FLUSH.1, flush_code) {
+            Ok(_) => crate::info!("by time: memory let go waits as at {} frames a second (+{:#x})", crate::tune::get(crate::tune::FREE_HZ), FLUSH.0),
+            Err(e) => crate::warn!("by time: the deferred deleter not detoured: {e}"),
+        }
+    }
     if crate::tune::get(crate::tune::STEP_QUANTUM) == 0 {
         let at = QUANTIZE.0;
         if p.image.get(at..at + 2) == Some(&QUANTIZE.1[..]) {
@@ -174,12 +181,6 @@ pub fn install(p: &mut crate::patch::Patcher) {
     match p.detour(EXPOSURE_ADVANCE.0, EXPOSURE_ADVANCE.1, exposure_code) {
         Ok(_) => {}
         Err(e) => crate::warn!("by time: the exposure's ring not detoured: {e}"),
-    }
-    if crate::tune::get(crate::tune::FREE_HZ) > 0 {
-        match p.detour(FLUSH.0, FLUSH.1, flush_code) {
-            Ok(_) => crate::info!("by time: memory let go waits as at {} frames a second (+{:#x})", crate::tune::get(crate::tune::FREE_HZ), FLUSH.0),
-            Err(e) => crate::warn!("by time: the deferred deleter not detoured: {e}"),
-        }
     }
     match p.detour(STEP.0, STEP.1, step_code) {
         Ok(t) => crate::info!("by time: the frame step +{:#x} detoured to {t:#x} (pretend)", STEP.0),
