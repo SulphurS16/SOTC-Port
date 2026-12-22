@@ -521,6 +521,9 @@ fn count(shown: Duration) {
     let k = s.counts;
     let (used, held) = core().g.memory_used();
     let told = core().frames().map_or(([0; 2], 0), |f| f.used());
+    if let Some(p) = core().frames().map(|f| f.pieces()) {
+        crate::info!("native: large pieces told in a frame at most: {} the processor writes ({} KiB), {} the card writes ({} KiB)", p[0], p[1] >> 10, p[2], p[3] >> 10);
+    }
     let steps = gnm::order::COUNTS.each_ref().map(|c| c.load(Relaxed));
     let spent = gnm::order::SPENT.each_ref().map(|c| c.swap(0, Relaxed));
     let built = gnm::tape::BUILT.each_ref().map(|c| c.swap(0, Relaxed));

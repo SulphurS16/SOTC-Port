@@ -54,6 +54,9 @@ pub struct Frames {
     copied: Mutex<(u64, u64, u64)>,
     /// Bytes that didn't fit (the caller took them elsewhere).
     over: AtomicU64,
+    /// This frame's large pieces the processor writes, and those the card writes (`take_written`): count and bytes, the most of each
+    /// since `used` was last asked (what a copy of the large memory into video memory would have to move).
+    pieces: Mutex<([u64; 4], [u64; 4])>,
 }
 
 thread_local! {
@@ -91,7 +94,7 @@ impl Frames {
     /// `small`, `large`: bytes of each kind for one frame.
     pub fn new(g: &'static Gpu, space: &Space, small: u64, large: u64, avoid: &dyn Fn(u64)) -> Frames {
         let part = |base, size| Part { base, size, at: AtomicU64::new(0), most: AtomicU64::new(0) };
-        let mut f = Frames { epoch: AtomicU64::new(0), turn: AtomicU64::new(0), small: part(0, small), large: part(0, large), from: None, to: None, copied: Mutex::default(), over: AtomicU64::new(0) };
+        let mut f = Frames { epoch: AtomicU64::new(0), turn: AtomicU64::new(0), small: part(0, small), large: part(0, large), from: None, to: None, copied: Mutex::default(), over: AtomicU64::new(0), pieces: Mutex::default() };
         // (Video memory the processor writes directly is small without resizable BAR (214 MiB here), and the driver and other programs
         // take some of it: 96 MiB was refused at the start on 2026-12-22, and the large pieces went where the card fetches them over the
         // bus, about 5 GB/s: the 4 MB of the static world's instance data took the card 0.77 ms of each frame at the plain. So the most
@@ -135,6 +138,11 @@ impl Frames {
     /// Memory of this frame the card will write: never among the small pieces, where a program may be taken to read it.
     pub fn take_written(&self, bytes: u64, alignment: u64) -> Option<u64> {
         let alignment = alignment.max(16);
+        {
+            let mut p = self.pieces.lock();
+            p.0[2] += 1;
+            p.0[3] += bytes;
+        }
         self.large.take(self.epoch.load(Relaxed), bytes + alignment).map(|a| a.next_multiple_of(alignment)).or_else(|| self.take(bytes, alignment))
     }
     #[cold]
@@ -142,6 +150,11 @@ impl Frames {
         let epoch = self.epoch.load(Relaxed);
         let one = bytes + alignment;
         let a = if bytes > LARGE {
+            {
+                let mut p = self.pieces.lock();
+                p.0[0] += 1;
+                p.0[1] += bytes;
+            }
             self.large.take(epoch, one)
         } else if one > CHUNK / 2 {
             self.small.take(epoch, one)
@@ -191,11 +204,22 @@ impl Frames {
         for p in [&self.small, &self.large] {
             p.most.fetch_max(p.at.swap(0, Relaxed), Relaxed);
         }
+        {
+            let mut p = self.pieces.lock();
+            let now = std::mem::take(&mut p.0);
+            for i in 0..4 {
+                p.1[i] = p.1[i].max(now[i]);
+            }
+        }
         self.epoch.fetch_add(1, Release);
         self.turn.fetch_add(1, AcqRel);
     }
     /// The most a frame took of both kinds since this was last asked, and what didn't fit.
     pub fn used(&self) -> ([u64; 2], u64) {
         ([self.small.most.swap(0, Relaxed), self.large.most.swap(0, Relaxed)], self.over.swap(0, Relaxed))
+    }
+    /// The most large pieces a frame took since this was last asked: those the processor writes (count, bytes), those the card writes.
+    pub fn pieces(&self) -> [u64; 4] {
+        std::mem::take(&mut self.pieces.lock().1)
     }
 }
