@@ -63,7 +63,7 @@ thread_local! {
 
 /// A buffer the processor can write, at an address whose windows nobody else needs. `avoid` keeps the system from choosing
 /// addresses of a window (by its number) any longer.
-fn mapped(space: &Space, avoid: &dyn Fn(u64), make: impl Fn() -> Result<Buffer, String>) -> Option<Buffer> {
+fn mapped(space: &Space, avoid: &dyn Fn(u64), quiet: bool, make: impl Fn() -> Result<Buffer, String>) -> Option<Buffer> {
     let mut tries = vec![];
     for _ in 0..16 {
         match make() {
@@ -77,7 +77,9 @@ fn mapped(space: &Space, avoid: &dyn Fn(u64), make: impl Fn() -> Result<Buffer, 
                 tries.push(b);
             }
             Err(e) => {
-                gpu::say(1, &format!("no memory for what changes each frame: {e}"));
+                if !quiet {
+                    gpu::say(1, &format!("no memory for what changes each frame: {e}"));
+                }
                 break;
             }
         }
@@ -90,17 +92,30 @@ impl Frames {
     pub fn new(g: &'static Gpu, space: &Space, small: u64, large: u64, avoid: &dyn Fn(u64)) -> Frames {
         let part = |base, size| Part { base, size, at: AtomicU64::new(0), most: AtomicU64::new(0) };
         let mut f = Frames { epoch: AtomicU64::new(0), turn: AtomicU64::new(0), small: part(0, small), large: part(0, large), from: None, to: None, copied: Mutex::default(), over: AtomicU64::new(0) };
-        if let Some(b) = mapped(space, avoid, || g.upload_buffer(large * FRAMES)) {
+        // (Video memory the processor writes directly is small without resizable BAR (214 MiB here), and the driver and other programs
+        // take some of it: 96 MiB was refused at the start on 2026-12-22, and the large pieces went where the card fetches them over the
+        // bus, about 5 GB/s: the 4 MB of the static world's instance data took the card 0.77 ms of each frame at the plain. So the most
+        // of it there is, in steps, before memory over the bus.)
+        let mut direct = true;
+        let mut steps: Vec<u64> = [large, 32 << 20, 24 << 20, 16 << 20].into_iter().filter(|&n| n <= large).collect();
+        steps.dedup();
+        let mut made = steps.iter().find_map(|&n| mapped(space, avoid, true, || g.direct_buffer(n * FRAMES)).map(|b| (b, n)));
+        if made.is_none() {
+            direct = false;
+            made = mapped(space, avoid, false, || g.upload_buffer(large * FRAMES)).map(|b| (b, large));
+        }
+        if let Some((b, n)) = made {
             f.large.base = b.ptr() as u64;
+            f.large.size = n;
             space.add(f.large.base, b, Twin::No);
         }
-        if let (Some(b), Ok(twin)) = (mapped(space, avoid, || g.readback_buffer(small * FRAMES)), g.buffer(small * FRAMES)) {
+        if let (Some(b), Ok(twin)) = (mapped(space, avoid, false, || g.readback_buffer(small * FRAMES)), g.buffer(small * FRAMES)) {
             f.small.base = b.ptr() as u64;
             space.add(f.small.base, twin, Twin::Same);
             f.to = space.find(f.small.base).map(|x| x.0);
             f.from = Some(b);
         }
-        gpu::say(0, &format!("{FRAMES} x {} + {} MiB for what changes each frame, at {:#x} and {:#x}", small >> 20, large >> 20, f.small.base, f.large.base));
+        gpu::say(0, &format!("{FRAMES} x {} + {} MiB for what changes each frame, at {:#x} and {:#x} (the large pieces {})", small >> 20, f.large.size >> 20, f.small.base, f.large.base, if direct { "in video memory written directly" } else { "where the card fetches them over the bus" }));
         f
     }
 

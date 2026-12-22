@@ -17,6 +17,8 @@ pub(crate) enum Kind {
     Staging,
     /// Written by the device, read by the processor.
     Readback,
+    /// As `Upload`, but only in video memory the processor writes directly (none otherwise: the caller chooses what then).
+    Direct,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -99,6 +101,7 @@ impl Allocator {
                     Kind::Upload if has(F::HOST_VISIBLE | F::HOST_COHERENT) => (has(F::DEVICE_LOCAL) && direct_left) as i32 * 4 - has(F::HOST_CACHED) as i32 - (has(F::DEVICE_LOCAL) && !direct_left) as i32 * 2,
                     Kind::Staging if has(F::HOST_VISIBLE | F::HOST_COHERENT) => 4 - has(F::DEVICE_LOCAL) as i32 * 4 - has(F::HOST_CACHED) as i32,
                     Kind::Readback if has(F::HOST_VISIBLE | F::HOST_COHERENT) => has(F::HOST_CACHED) as i32 * 4 - has(F::DEVICE_LOCAL) as i32,
+                    Kind::Direct if has(F::DEVICE_LOCAL | F::HOST_VISIBLE | F::HOST_COHERENT) => 4 - has(F::HOST_CACHED) as i32,
                     _ => return None,
                 };
                 // (Memory for special uses comes after everything else.)

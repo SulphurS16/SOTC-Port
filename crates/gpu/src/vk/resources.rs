@@ -397,7 +397,7 @@ impl Gpu {
                 }
             };
             err("bind buffer", self.dev.bind_buffer_memory(raw, memory.raw, memory.offset))?;
-            Ok(self.made(raw, memory, size, ["device", "upload", "staging", "readback"][kind as usize]))
+            Ok(self.made(raw, memory, size, ["device", "upload", "staging", "readback", "direct"][kind as usize]))
         }
     }
 
@@ -415,6 +415,10 @@ impl Gpu {
     /// Memory the processor fills in order and the device reads.
     pub fn upload_buffer(&'static self, size: u64) -> Result<Buffer, String> {
         self.buffer_in(size, Kind::Upload)
+    }
+    /// As `upload_buffer`, but only in video memory the processor writes directly; an error where the device has none left.
+    pub fn direct_buffer(&'static self, size: u64) -> Result<Buffer, String> {
+        self.buffer_in(size, Kind::Direct)
     }
     /// The same for what is only copied from.
     pub fn staging_buffer(&'static self, size: u64) -> Result<Buffer, String> {
