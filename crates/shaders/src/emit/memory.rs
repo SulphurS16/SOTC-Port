@@ -32,6 +32,8 @@ pub struct Memory {
     word: Word,
     /// Reads a formatted element: (address, the V#'s last word) -> four register values.
     fetch: Option<Word>,
+    /// Writes one: (address, four register values, how many the instruction has, the V#'s last word).
+    store: Option<Word>,
     /// The program's own bytes (code and constants), where it reads them by address.
     image: Option<Word>,
     /// Block-local: addresses already turned into the card's, V#s already taken apart.
@@ -660,6 +662,10 @@ pub fn functions(tr: &mut T, code: &[Inst]) -> R<()> {
     if code.iter().any(|i| matches!(i.enc, Enc::Mubuf | Enc::Mtbuf) && i.op <= 3) {
         tr.mem.fetch = Some(fetch(tr)?);
     }
+    // (One writer for all of a program's formatted stores: see `storer`.)
+    if code.iter().any(|i| matches!(i.enc, Enc::Mubuf | Enc::Mtbuf) && (4..=7).contains(&i.op)) {
+        tr.mem.store = Some(storer(tr)?);
+    }
     Ok(())
 }
 
@@ -825,12 +831,34 @@ fn fetch(tr: &mut T) -> R<Word> {
     Ok(id)
 }
 
-/// Stores `n` registers from `vd` on as an element in the format the V# names while running.
+/// Stores `n` registers from `vd` on as an element in the format the V# names while running (by the program's writer).
 fn store_formatted(tr: &mut T, at: Word, vd: u32, n: u32, w3: Word) -> R<()> {
-    let (u, f, bt) = (tr.t.u32, tr.t.f32, tr.t.bool_);
+    let v: Vec<Word> = (0..4).map(|k| if k < n { tr.vreg(vd + k) } else { Ok(tr.u(0)) }).collect::<R<_>>()?;
+    let v = e(tr.b.composite_construct(tr.t.v4u, None, v))?;
+    let f = tr.mem.store.ok_or("the format writer is missing")?;
+    let (void, n) = (tr.b.type_void(), tr.u(n));
+    e(tr.b.function_call(void, None, f, [at, v, n, w3]))?;
+    Ok(())
+}
+
+/// void store(uint64 at, uvec4 v, uint n, uint format): the first `n` of `v` as an element at `at`, in the V#'s data format and
+/// number format (the values `n` leaves out are zeros). A function of its own that the driver is asked not to copy into each store:
+/// written out at each, a program of 324 formatted stores (3,535 words, 0xb630baf0ebe3fc68, every frame) took NVIDIA 7 to 23 s to
+/// make; copied in by the driver, 11 s; with the channels of 32 bits written out at each store and the rest called, 3.2 s; called,
+/// 0.6 s. (A call costs some cycles; that program makes a few hundred a lane at most, 1,454 groups a frame at the plain.)
+fn storer(tr: &mut T) -> R<Word> {
+    let (u, f, bt, u64t, v4u) = (tr.t.u32, tr.t.f32, tr.t.bool_, tr.t.u64, tr.t.v4u);
+    let void = tr.b.type_void();
+    let ft = tr.b.type_function(void, [u64t, v4u, u, u]);
+    let id = e(tr.b.begin_function(void, None, spirv::FunctionControl::DONT_INLINE, ft))?;
+    let at = e(tr.b.function_parameter(u64t))?;
+    let vv = e(tr.b.function_parameter(v4u))?;
+    let n = e(tr.b.function_parameter(u))?;
+    let w3 = e(tr.b.function_parameter(u))?;
+    e(tr.b.begin_block(None))?;
+    let v: Vec<Word> = (0..4).map(|k| e(tr.b.composite_extract(u, None, vv, [k]))).collect::<R<_>>()?;
     let dfmt = bits(tr, w3, 15, 4)?;
     let nfmt = bits(tr, w3, 12, 3)?;
-    let v: Vec<Word> = (0..4).map(|k| if k < n { tr.vreg(vd + k) } else { Ok(tr.u(0)) }).collect::<R<_>>()?;
     // Channels of 32 bits: as many as both the element and the instruction have.
     let (is4, is11, is13, is14) = (is(tr, dfmt, 4)?, is(tr, dfmt, 11)?, is(tr, dfmt, 13)?, is(tr, dfmt, 14)?);
     let three = or(tr, is13, is14)?;
@@ -840,12 +868,13 @@ fn store_formatted(tr: &mut T, at: Word, vd: u32, n: u32, w3: Word) -> R<()> {
         let p = word_ptr(tr, at, 0)?;
         store(tr, p, v[0])?;
         for (k, has) in [(1, two), (2, three), (3, is14)] {
-            if k < n {
-                super::lanes::guarded(tr, has, &mut |tr| {
-                    let p = word_ptr(tr, at, k)?;
-                    store(tr, p, v[k as usize])
-                })?;
-            }
+            let kk = tr.u(k);
+            let given = e(tr.b.u_less_than(bt, None, kk, n))?;
+            let go = e(tr.b.logical_and(bt, None, has, given))?;
+            super::lanes::guarded(tr, go, &mut |tr| {
+                let p = word_ptr(tr, at, k)?;
+                store(tr, p, v[k as usize])
+            })?;
         }
         Ok(())
     })?;
@@ -933,5 +962,8 @@ fn store_formatted(tr: &mut T, at: Word, vd: u32, n: u32, w3: Word) -> R<()> {
             e(tr.b.atomic_or(u, None, p, scope, sem, v))?;
             Ok(())
         })
-    })
+    })?;
+    ok(tr.b.ret())?;
+    ok(tr.b.end_function())?;
+    Ok(id)
 }

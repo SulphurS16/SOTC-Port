@@ -1,5 +1,5 @@
 //! Translates every different program of a pack and says what went wrong, by kind:
-//!   all <pack> [--write <folder>] [--only <text in the name>] [--slow] [--threads <n>]
+//!   all <pack> [--write <folder>] [--only <text in the name>] [--slow] [--big] [--threads <n>]
 //! `--write` leaves each module as <hash>.spv (then tools/run/spvval.sh validates them) and an index.
 use shaders::{Options, Program, Stage, Variant};
 use std::collections::{BTreeMap, HashMap};
@@ -87,6 +87,14 @@ fn main() {
         for want in a.iter().filter_map(|x| x.strip_prefix("--hash=")) {
             if let Some((ms, h, w)) = t.iter().find(|x| format!("{:016x}", x.1) == want) { println!("  asked: {h:016x} {ms:.1} ms, {w} words"); }
         }
+    }
+    if a.iter().any(|x| x == "--big") {
+        // The largest translations (the driver's time to make a pipeline grows with them), and how many pass sizes.
+        let mut t = times.lock().unwrap().clone();
+        t.sort_by_key(|x| std::cmp::Reverse(x.2));
+        let over = |n: usize| t.iter().filter(|x| x.2 >= n).count();
+        println!("translations over 50,000 words: {}, over 100,000: {}, over 200,000: {}; the largest:", over(50_000), over(100_000), over(200_000));
+        for (ms, h, w) in t.iter().take(12) { println!("  {h:016x} {w} words ({ms:.1} ms)"); }
     }
     for (what, m) in [("not translated", &errors), ("warnings", &warnings)] {
         let m = m.lock().unwrap();

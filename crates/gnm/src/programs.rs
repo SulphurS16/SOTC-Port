@@ -142,6 +142,10 @@ pub struct Programs {
     /// of another kind, and those for draws of the card's own making (program, inputs, targets, images, register).
     variants: Mutex<HashMap<(usize, u32, u8, bool, u8), &'static Option<Module>>>,
     queue: Mutex<VecDeque<&'static Program>>,
+    /// Compute programs the game has loaded, made before the store's pipelines and the other programs' parts, the largest first: a
+    /// dispatch whose pipeline isn't made waits for it while the frame stands still (one took NVIDIA 23 s, 2026-12-22), and behind
+    /// the store's thousands of pipelines at a start whose caches the driver had let go they came too late.
+    computes: Mutex<Vec<&'static Program>>,
     more: Condvar,
     /// Programs whose images had to be put right in earlier runs, by their hash; and the file that remembers.
     known: RwLock<(HashMap<u64, Vec<(u32, Shape, Class)>>, Option<std::path::PathBuf>)>,
@@ -194,6 +198,7 @@ impl Programs {
             ahead: Mutex::default(),
             variants: Mutex::default(),
             queue: Mutex::default(),
+            computes: Mutex::default(),
             more: Condvar::new(),
             known: RwLock::default(),
             waited: Default::default(),
@@ -267,8 +272,15 @@ impl Programs {
                 l.insert(h, p);
                 let kept = self.kept_with(h, &l);
                 drop(l);
-                self.queue.lock().push_back(p);
-                self.more.notify_one();
+                if p.source.stage == Stage::Compute {
+                    self.computes.lock().push(p);
+                    // (Under the queue's lock, so that no helper misses it on its way to sleep.)
+                    let _q = self.queue.lock();
+                    self.more.notify_one();
+                } else {
+                    self.queue.lock().push_back(p);
+                    self.more.notify_one();
+                }
                 for k in kept {
                     self.plan(&k, false);
                 }
@@ -302,6 +314,14 @@ impl Programs {
                         q = self.queue.lock();
                         continue;
                     }
+                    let compute = {
+                        let mut l = self.computes.lock();
+                        let i = (0..l.len()).max_by_key(|&i| l[i].source.code.len());
+                        i.map(|i| l.swap_remove(i))
+                    };
+                    if let Some(p) = compute {
+                        break p;
+                    }
                     // (With the pipeline caches read at the start, the store's pipelines are found there quickly and come before
                     // the programs' parts: the first frames of a place then find theirs ready. Without, making them is compiling,
                     // and they come last: before the parts, the game stood still for 20 s, run 20261221-024623.)
@@ -334,7 +354,7 @@ impl Programs {
     }
 
     pub fn waiting(&self) -> usize {
-        self.queue.lock().len()
+        self.queue.lock().len() + self.computes.lock().len()
     }
     pub fn count(&self) -> usize {
         self.by_hash.lock().len()
