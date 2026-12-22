@@ -22,6 +22,9 @@ struct Shared {
 
 /// What each thread of a crew does first, with its name (the port's side: logs, profilers).
 pub static STARTED: std::sync::OnceLock<fn(&str)> = std::sync::OnceLock::new();
+/// Puts the calling thread at an ordinary priority (true) or below it (false): the pipelines' helpers while a frame waits for one
+/// (`programs`). The port's side.
+pub static PRIORITY: std::sync::OnceLock<fn(bool)> = std::sync::OnceLock::new();
 
 pub struct Crew {
     shared: Arc<Shared>,

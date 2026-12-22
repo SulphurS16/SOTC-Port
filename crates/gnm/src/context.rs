@@ -1195,6 +1195,9 @@ impl Context {
         if !p.settled() {
             self.core.programs.settle(p, &self.stages[COMPUTE].user, &self.core.space);
         }
+        if !p.seen.load(std::sync::atomic::Ordering::Relaxed) {
+            self.core.programs.dispatched(p);
+        }
         let probed = if crate::watch::PROBING.load(std::sync::atomic::Ordering::Relaxed) { crate::watch::probed(self.core, p) } else { None };
         let pipeline = match probed {
             Some(x) => Made::Now(x),

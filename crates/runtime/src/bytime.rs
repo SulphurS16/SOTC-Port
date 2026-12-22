@@ -146,7 +146,10 @@ pub fn install(p: &mut crate::patch::Patcher) {
     // (A crash's mend: before anything a test switch may skip.)
     if crate::tune::get(crate::tune::FREE_HZ) > 0 {
         match p.detour(FLUSH.0, FLUSH.1, flush_code) {
-            Ok(_) => crate::info!("by time: memory let go waits as at {} frames a second (+{:#x})", crate::tune::get(crate::tune::FREE_HZ), FLUSH.0),
+            Ok(_) => {
+                flush_watch();
+                crate::info!("by time: memory let go waits as at {} frames a second (+{:#x})", crate::tune::get(crate::tune::FREE_HZ), FLUSH.0)
+            }
             Err(e) => crate::warn!("by time: the deferred deleter not detoured: {e}"),
         }
     }
@@ -391,22 +394,43 @@ fn flush_code(at: u64) -> Result<Vec<u8>, String> {
     a.assemble(at).map_err(ef)
 }
 
+/// When ordinary flushes were last let run.
+static FLUSH_LAST: parking_lot::Mutex<Option<std::time::Instant>> = parking_lot::Mutex::new(None);
+
 /// At each flip, either renderer's: whether ordinary flushes wait until the next (less than 1/`SOTC_FREE_HZ` s since the last flip
 /// that let them run).
 pub fn flush_frame() {
-    static LAST: parking_lot::Mutex<Option<std::time::Instant>> = parking_lot::Mutex::new(None);
     let hz = crate::tune::get(crate::tune::FREE_HZ);
     if hz <= 0 {
         FLUSH_HOLD.store(0, Relaxed);
         return;
     }
     let now = std::time::Instant::now();
-    let mut last = LAST.lock();
+    let mut last = FLUSH_LAST.lock();
     let due = last.is_none_or(|t| now.duration_since(t).as_secs_f64() >= 1.0 / hz as f64);
     if due {
         *last = Some(now);
     }
     FLUSH_HOLD.store(!due as u32, Relaxed);
+}
+
+/// Without flips (a load, a stand-still) nothing else would let a hold go: a thread of its own lets ordinary flushes run again once
+/// 1/`SOTC_FREE_HZ` s have passed since they last could, as the next flip would. (Three starts that day hung while loading, every
+/// thread of the game waiting and no flip; whether a hold left standing was the cause isn't known, but nothing may wait on flips.)
+fn flush_watch() {
+    let r = std::thread::Builder::new().name("free watch".into()).spawn(|| loop {
+        let hz = crate::tune::get(crate::tune::FREE_HZ).max(1) as f64;
+        std::thread::sleep(std::time::Duration::from_secs_f64(1.0 / hz));
+        // (Counted as a flip that let them run: a flip just after doesn't let them run again so soon.)
+        let mut last = FLUSH_LAST.lock();
+        if FLUSH_HOLD.load(Relaxed) != 0 && last.is_none_or(|t| t.elapsed().as_secs_f64() >= 1.0 / hz) {
+            *last = Some(std::time::Instant::now());
+            FLUSH_HOLD.store(0, Relaxed);
+        }
+    });
+    if let Err(e) = r {
+        crate::warn!("by time: no thread to let held flushes go: {e}");
+    }
 }
 
 // --- The eye's getting used to light -----------------------------------------------------------------------------------------------

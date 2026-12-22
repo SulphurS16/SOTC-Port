@@ -75,6 +75,18 @@ fn started(name: &str) {
     }
 }
 
+/// The pipelines' helpers at an ordinary priority while a frame waits for one, below it otherwise (`gnm::crew::PRIORITY`).
+fn priority(ordinary: bool) {
+    #[cfg(windows)]
+    // SAFETY: this thread's own priority.
+    unsafe {
+        use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL, THREAD_PRIORITY_NORMAL};
+        SetThreadPriority(GetCurrentThread(), if ordinary { THREAD_PRIORITY_NORMAL } else { THREAD_PRIORITY_BELOW_NORMAL });
+    }
+    #[cfg(not(windows))]
+    let _ = ordinary;
+}
+
 /// A test of a first start as a player's (`GPU_COLD=1`, see `gpu`'s `module`).
 fn cold() -> bool {
     std::env::var("GPU_COLD").is_ok_and(|v| v == "1")
@@ -84,6 +96,7 @@ fn cold() -> bool {
 pub fn start(title: Option<&str>) -> Result<(), String> {
     gnm::gpu::set_log(log);
     gnm::crew::STARTED.set(started).ok();
+    gnm::crew::PRIORITY.set(priority).ok();
     let cache = crate::config::paths().pipeline_cache().with_file_name("native-pipelines.bin");
     // (What the driver compiled, kept by us: its own cache is shared with every other program and gets full.)
     *gnm::gpu::BINARIES.lock() = Some(cache.with_file_name("native-binaries.bin"));
@@ -112,6 +125,8 @@ pub fn start(title: Option<&str>) -> Result<(), String> {
     }
     // (Made again at the start, before draws need them: places seen before don't wait for pipelines.)
     core.programs.keep_pipelines(cache.with_file_name("native-pipelines.txt"));
+    // (And the compute programs dispatched: at a start whose driver cache is empty, those are made right after what draws name.)
+    core.programs.keep_computes(cache.with_file_name("native-computes.txt"));
     memory::hold(core)?;
     own::ready();
     // (The engine's program for "update a buffer": into the view's constants above all, where programs find their targets.)
