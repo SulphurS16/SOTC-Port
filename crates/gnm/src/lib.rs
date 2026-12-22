@@ -128,8 +128,8 @@ impl Core {
 
 /// Data on its way to the card (`Core::uploads`).
 pub struct Uploads {
-    /// Places in the memory for what changes each frame.
-    frame: Vec<(u64, u64)>,
+    /// Places in the memory for what changes each frame (in its large part?, place, bytes).
+    frame: Vec<(bool, u64, u64)>,
     buffers: Vec<arena::Work>,
     textures: textures::Waiting,
 }

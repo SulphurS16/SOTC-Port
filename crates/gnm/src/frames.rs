@@ -57,6 +57,13 @@ pub struct Frames {
     /// This frame's large pieces the processor writes, and those the card writes (`take_written`): count and bytes, the most of each
     /// since `used` was last asked (what a copy of the large memory into video memory would have to move).
     pieces: Mutex<([u64; 4], [u64; 4])>,
+    /// The large memory in the processor's memory with a twin in video memory (`SOTC_FRAME_TWIN=1`, where none is written directly):
+    /// what the processor wrote is copied at the flip, in front of the frame's lists, as for the small pieces; `large_copied` as
+    /// `copied`. Pieces the card writes (`take_written`) are copied too: the processor sets them up first while the frame is told
+    /// (the static world's counters are zeroed then, on the game's workers), and each place is copied once, before the card writes
+    /// there. (Kept out of the copy, the counters were never zeroed for the card and it hung.)
+    large_twin: Option<(Buffer, &'static Buffer)>,
+    large_copied: Mutex<(u64, u64, u64)>,
 }
 
 thread_local! {
@@ -94,7 +101,19 @@ impl Frames {
     /// `small`, `large`: bytes of each kind for one frame.
     pub fn new(g: &'static Gpu, space: &Space, small: u64, large: u64, avoid: &dyn Fn(u64)) -> Frames {
         let part = |base, size| Part { base, size, at: AtomicU64::new(0), most: AtomicU64::new(0) };
-        let mut f = Frames { epoch: AtomicU64::new(0), turn: AtomicU64::new(0), small: part(0, small), large: part(0, large), from: None, to: None, copied: Mutex::default(), over: AtomicU64::new(0), pieces: Mutex::default() };
+        let mut f = Frames {
+            epoch: AtomicU64::new(0),
+            turn: AtomicU64::new(0),
+            small: part(0, small),
+            large: part(0, large),
+            from: None,
+            to: None,
+            copied: Mutex::default(),
+            over: AtomicU64::new(0),
+            pieces: Mutex::default(),
+            large_twin: None,
+            large_copied: Mutex::default(),
+        };
         // (Video memory the processor writes directly is small without resizable BAR (214 MiB here), and the driver and other programs
         // take some of it: 96 MiB was refused at the start on 2026-12-22, and the large pieces went where the card fetches them over the
         // bus, about 5 GB/s: the 4 MB of the static world's instance data took the card 0.77 ms of each frame at the plain. So the most
@@ -102,10 +121,21 @@ impl Frames {
         let mut direct = true;
         let mut steps: Vec<u64> = [large, 32 << 20, 24 << 20, 16 << 20].into_iter().filter(|&n| n <= large).collect();
         steps.dedup();
-        let mut made = steps.iter().find_map(|&n| mapped(space, avoid, true, || g.direct_buffer(n * FRAMES)).map(|b| (b, n)));
+        // (`GPU_WITHOUT=direct`: none, as on a device without it.)
+        let mut made = if g.caps.direct_memory == 0 { None } else { steps.iter().find_map(|&n| mapped(space, avoid, true, || g.direct_buffer(n * FRAMES)).map(|b| (b, n))) };
+        let twin = std::env::var("SOTC_FRAME_TWIN").is_ok_and(|v| v == "1");
         if made.is_none() {
             direct = false;
-            made = mapped(space, avoid, false, || g.upload_buffer(large * FRAMES)).map(|b| (b, large));
+            if twin {
+                if let (Some(b), Ok(t)) = (mapped(space, avoid, false, || g.staging_buffer(large * FRAMES)), g.buffer(large * FRAMES)) {
+                    f.large.base = b.ptr() as u64;
+                    space.add(f.large.base, t, Twin::Same);
+                    let to = space.find(f.large.base).map(|x| x.0);
+                    f.large_twin = to.map(|to| (b, to));
+                }
+            } else {
+                made = mapped(space, avoid, false, || g.upload_buffer(large * FRAMES)).map(|b| (b, large));
+            }
         }
         if let Some((b, n)) = made {
             f.large.base = b.ptr() as u64;
@@ -118,7 +148,8 @@ impl Frames {
             f.to = space.find(f.small.base).map(|x| x.0);
             f.from = Some(b);
         }
-        gpu::say(0, &format!("{FRAMES} x {} + {} MiB for what changes each frame, at {:#x} and {:#x} (the large pieces {})", small >> 20, f.large.size >> 20, f.small.base, f.large.base, if direct { "in video memory written directly" } else { "where the card fetches them over the bus" }));
+        let where_ = if direct { "in video memory written directly" } else if f.large_twin.is_some() { "copied into video memory in front of each frame's lists" } else { "where the card fetches them over the bus" };
+        gpu::say(0, &format!("{FRAMES} x {} + {} MiB for what changes each frame, at {:#x} and {:#x} (the large pieces {where_})", small >> 20, f.large.size >> 20, f.small.base, f.large.base));
         f
     }
 
@@ -155,18 +186,22 @@ impl Frames {
                 p.0[0] += 1;
                 p.0[1] += bytes;
             }
-            self.large.take(epoch, one)
+            self.take_large(epoch, one)
         } else if one > CHUNK / 2 {
             self.small.take(epoch, one)
         } else {
             self.small.take(epoch, CHUNK).inspect(|first| PIECE.set((turn, first.next_multiple_of(alignment) + bytes, first + CHUNK)))
         };
         // (A full kind borrows from the other.)
-        let a = a.or_else(|| if bytes > LARGE { self.small.take(epoch, one) } else { self.large.take(epoch, one) });
+        let a = a.or_else(|| if bytes > LARGE { self.small.take(epoch, one) } else { self.take_large(epoch, one) });
         if a.is_none() {
             self.over.fetch_add(bytes, Relaxed);
         }
         a.map(|a| a.next_multiple_of(alignment))
+    }
+
+    fn take_large(&self, epoch: u64, n: u64) -> Option<u64> {
+        self.large.take(epoch, n)
     }
 
     /// Where a piece taken from here ends at the latest, by an address in it.
@@ -182,18 +217,32 @@ impl Frames {
     /// What has to be copied so that the card sees all that was written up to now: places in the small memory that haven't been
     /// asked for yet. (Of the frame before that is what its threads took after its lists were whole. Never anything twice: the
     /// card writes there too, and the next frame may read that.)
-    pub fn copies(&self) -> Vec<(u64, u64)> {
+    pub fn copies(&self) -> Vec<(bool, u64, u64)> {
         let mut c = self.copied.lock();
         self.turn.fetch_add(1, AcqRel);
         let epoch = self.epoch.load(Relaxed);
         let at = self.small.at.load(Relaxed).min(self.small.size);
         let l = [(epoch, c.0, at), (epoch + FRAMES - 1, c.1, c.2)];
         (c.0, c.1) = (at, c.2);
-        l.into_iter().filter(|x| x.2 > x.1).map(|(e, from, to)| (e % FRAMES * self.small.size + from, to - from)).collect()
+        let mut out: Vec<(bool, u64, u64)> = l.into_iter().filter(|x| x.2 > x.1).map(|(e, from, to)| (false, e % FRAMES * self.small.size + from, to - from)).collect();
+        if self.large_twin.is_some() {
+            let mut c = self.large_copied.lock();
+            let at = self.large.at.load(Relaxed).min(self.large.size);
+            let l = [(epoch, c.0, at), (epoch + FRAMES - 1, c.1, c.2)];
+            (c.0, c.1) = (at, c.2);
+            out.extend(l.into_iter().filter(|x| x.2 > x.1).map(|(e, from, to)| (true, e % FRAMES * self.large.size + from, to - from)));
+        }
+        out
     }
-    pub(crate) fn copy(&self, c: &mut Commands, l: &[(u64, u64)]) {
-        if let (Some(from), Some(to)) = (&self.from, self.to) {
-            l.iter().for_each(|&(at, n)| c.copy_buffer(from, at, to, at, n));
+    pub(crate) fn copy(&self, c: &mut Commands, l: &[(bool, u64, u64)]) {
+        for &(large, at, n) in l {
+            if large {
+                if let Some((from, to)) = &self.large_twin {
+                    c.copy_buffer(from, at, to, at, n);
+                }
+            } else if let (Some(from), Some(to)) = (&self.from, self.to) {
+                c.copy_buffer(from, at, to, at, n);
+            }
         }
     }
 
@@ -201,6 +250,11 @@ impl Frames {
     pub fn next(&self) {
         let mut c = self.copied.lock();
         *c = (0, c.0, self.small.at.load(Relaxed).min(self.small.size));
+        if self.large_twin.is_some() {
+            let mut l = self.large_copied.lock();
+            *l = (0, l.0, self.large.at.load(Relaxed).min(self.large.size));
+        }
+
         for p in [&self.small, &self.large] {
             p.most.fetch_max(p.at.swap(0, Relaxed), Relaxed);
         }
