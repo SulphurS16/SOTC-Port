@@ -43,6 +43,18 @@ pub const ROW_ZEROS: u32 = WINDOWS;
 pub const ROW_IMAGES: u32 = WINDOWS + 1;
 pub const GLOBALS_ROWS: u32 = WINDOWS + 2;
 
+/// Formatted loads a compute program needs for their decoding to be called (`Options::formats_called_from`): four. 2026-12-22, a
+/// free card: the fur's placement has 34 to 40 and its pipelines are made in 0.19 to 0.21 s called against 0.47 to 0.49 s copied
+/// (no cache knowing them); 2,611 of the 2,994 compute programs with any have one, mostly particles', whose pipelines are made 15 to
+/// 20 % faster copied and whose calls only cost the card: called in every compute program the plain's frames took 5.01 ms (median,
+/// seven runs), never called 4.91 ms (seven), called from four loads 4.92 ms (three; alternating, the card 94 to 95 % busy).
+pub const FORMATS_CALLED_FROM: u32 = 4;
+
+/// `FORMATS_CALLED_FROM`, or `SOTC_FORMATS_CALLED_FROM` when set (0: never called), for comparing what the card takes.
+pub fn formats_called_from() -> u32 {
+    std::env::var("SOTC_FORMATS_CALLED_FROM").ok().and_then(|v| v.parse().ok()).unwrap_or(FORMATS_CALLED_FROM)
+}
+
 /// What a card can do.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Options {
@@ -58,15 +70,15 @@ pub struct Options {
     pub group_memory: u32,
     /// Addresses outside what the windows show read zeros instead of losing the device.
     pub guard: bool,
-    /// Formatted loads whose format the V# names decoded at each load in compute programs too, as before 2026-12-22
-    /// (`SOTC_FORMATS_INLINE=1`, to compare what the card takes): by default one function does it there, which the driver is asked
-    /// not to copy into each (`emit::memory::fetch`); vertex and pixel programs decode at each load either way.
-    pub formats_inline: bool,
+    /// Formatted loads whose format the V# names: how many a compute program needs for their decoding to be one function it calls,
+    /// which the driver is asked not to copy into each (`emit::memory::functions`, `fetch`); 0: decoded at each load in every
+    /// program, as before 2026-12-22. Other programs decode at each load either way. `formats_called_from()`.
+    pub formats_called_from: u32,
 }
 
 impl Default for Options {
     fn default() -> Self {
-        Options { barycentric: true, subgroup_size: 32, max_reconverge: true, denorm_flush32: true, group_memory: 48 << 10, guard: true, formats_inline: false }
+        Options { barycentric: true, subgroup_size: 32, max_reconverge: true, denorm_flush32: true, group_memory: 48 << 10, guard: true, formats_called_from: FORMATS_CALLED_FROM }
     }
 }
 

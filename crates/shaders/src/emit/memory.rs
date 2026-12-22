@@ -661,10 +661,14 @@ pub fn functions(tr: &mut T, code: &[Inst]) -> R<()> {
         let words: Vec<Word> = tr.program.image.iter().map(|&w| tr.u(w)).collect();
         tr.mem.image = Some(table(tr, tr.t.u32, words));
     }
-    // (Formatted loads: see `fetch`. Called in compute programs only: a vertex program decodes for every vertex, and what the
-    // calls cost the card couldn't be measured with the card shared, 2026-12-22.)
-    if code.iter().any(|i| i.enc == Enc::Mubuf && i.op <= 3) {
-        let called = tr.spec.stage == Stage::Compute && !tr.options.formats_inline;
+    // (Formatted loads: see `fetch`. Called only in compute programs with `Options::formats_called_from` such loads or more: there
+    // the driver made each copy of the decoding (the fur's placement: 34 to 40 loads, 0.8 to 1.4 s to make a pipeline instead of 0.27
+    // to 0.47 s). A call costs the card a little at every load: at the plain some 1,600 dispatches a frame are mostly particles'
+    // programs with one such load. A vertex program decodes for every vertex: copied too.)
+    let loads = code.iter().filter(|i| i.enc == Enc::Mubuf && i.op <= 3).count() as u32;
+    if loads > 0 {
+        let from = tr.options.formats_called_from;
+        let called = tr.spec.stage == Stage::Compute && from > 0 && loads >= from;
         let control = if called { spirv::FunctionControl::DONT_INLINE } else { spirv::FunctionControl::INLINE };
         tr.mem.decode = Some(decoder(tr, control)?);
     }

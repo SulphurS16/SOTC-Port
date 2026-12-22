@@ -21,7 +21,7 @@ fn main() {
         denorm_flush32: c.flush_denormals,
         group_memory: c.group_memory,
         guard: true,
-        formats_inline: std::env::var("SOTC_FORMATS_INLINE").is_ok_and(|v| v == "1"),
+        formats_called_from: shaders::formats_called_from(),
     };
     let b = std::fs::read(pack).expect("the pack");
     let u32at = |o: usize| u32::from_le_bytes(b[o..o + 4].try_into().unwrap()) as usize;

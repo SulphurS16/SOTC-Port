@@ -212,7 +212,7 @@ impl Programs {
             denorm_flush32: c.flush_denormals,
             group_memory: c.group_memory,
             guard: !std::env::var("SOTC_NATIVE_GUARD").is_ok_and(|v| v == "0"),
-            formats_inline: std::env::var("SOTC_FORMATS_INLINE").is_ok_and(|v| v == "1"),
+            formats_called_from: shaders::formats_called_from(),
         };
         let p: &'static Programs = Box::leak(Box::new(Programs {
             g,
