@@ -2521,8 +2521,11 @@ pub const JOB_WORKERS: usize = 393;
 /// The game's frame step quantized to whole multiples of 1/120 s, the rest carried to later frames, as on the console
 /// (`SOTC_STEP_QUANTUM=1`, read at the start; 0, the default: each frame's real step; `bytime::QUANTIZE`).
 pub const STEP_QUANTUM: usize = 394;
+/// Memory the renderer lets go is deleted at most so many times a second of real time, as at 30 frames a second (`SOTC_FREE_HZ`, 30;
+/// 0: at every frame's end, as the game does; `bytime::FLUSH`).
+pub const FREE_HZ: usize = 395;
 
-const TABLE: [(&str, &str, i64); 395] = [
+const TABLE: [(&str, &str, i64); 396] = [
     ("inbatch", "SOTC_INBATCH_WAITS", 1),
     ("batch_max", "SOTC_BATCH_MAX", 128),
     ("batch_idle", "SOTC_BATCH_IDLE", 64),
@@ -2918,6 +2921,7 @@ const TABLE: [(&str, &str, i64); 395] = [
     ("exposure_hz", "SOTC_EXPOSURE_HZ", 60),
     ("job_workers", "SOTC_JOB_WORKERS", 0),
     ("step_quantum", "SOTC_STEP_QUANTUM", 0),
+    ("free_hz", "SOTC_FREE_HZ", 30),
 ];
 const UNSET: i64 = i64::MIN;
 static VALUES: [AtomicI64; TABLE.len()] = [const { AtomicI64::new(UNSET) }; TABLE.len()];

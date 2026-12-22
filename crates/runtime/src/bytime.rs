@@ -175,6 +175,12 @@ pub fn install(p: &mut crate::patch::Patcher) {
         Ok(_) => {}
         Err(e) => crate::warn!("by time: the exposure's ring not detoured: {e}"),
     }
+    if crate::tune::get(crate::tune::FREE_HZ) > 0 {
+        match p.detour(FLUSH.0, FLUSH.1, flush_code) {
+            Ok(_) => crate::info!("by time: memory let go waits as at {} frames a second (+{:#x})", crate::tune::get(crate::tune::FREE_HZ), FLUSH.0),
+            Err(e) => crate::warn!("by time: the deferred deleter not detoured: {e}"),
+        }
+    }
     match p.detour(STEP.0, STEP.1, step_code) {
         Ok(t) => crate::info!("by time: the frame step +{:#x} detoured to {t:#x} (pretend)", STEP.0),
         Err(e) => crate::warn!("by time: the frame step not detoured: {e}"),
@@ -352,6 +358,56 @@ fn aa_frame() {
     }
 }
 
+// --- Memory let go ------------------------------------------------------------------------------------------------------------------
+
+/// `RenderDeferredMemoryDeleter::FlushPendingFree` (0x8ef20), at the end of each frame (0x90ea0, its second argument 0: not forced). Memory
+/// the renderer lets go is put on a list; each flush moves the lists on by one and has a job (`DeletePendingItems`) delete the oldest,
+/// so memory goes two or three frames after it was let go: 67 to 100 ms at 30 frames a second, 10 to 15 ms at 200. That covered the
+/// card's use and, at the console's rates, the texture streaming's copies on other workers (`TextureStreamingChunk::
+/// ProcessTextureDataInternal`, 0x112d30 -> 0x98ae0); riding uncapped with other programs busy on the processor, a texture's memory was
+/// unmapped by the deleting job while the streaming copy still read it, 2 ms later a crash in `memcpy` (runs 20261222-043153, -043712).
+/// Here an ordinary flush runs at most `SOTC_FREE_HZ` times a second of real time (30), so memory waits as long as at 30 frames a
+/// second; a forced one always runs. A skipped flush is what the game itself does while the last deleting job is still at work.
+const FLUSH: (u64, &[u8]) = (0x8ef20, &[0x55, 0x48, 0x89, 0xE5, 0x41, 0x57]);
+static FLUSH_HOLD: AtomicU32 = AtomicU32::new(0);
+
+fn flush_code(at: u64) -> Result<Vec<u8>, String> {
+    use iced_x86::code_asm::*;
+    let ef = |e: IcedError| e.to_string();
+    let mut a = CodeAssembler::new(64).map_err(ef)?;
+    let mut go = a.create_label();
+    a.push(rax).map_err(ef)?;
+    a.mov(rax, &FLUSH_HOLD as *const AtomicU32 as u64).map_err(ef)?;
+    a.cmp(dword_ptr(rax), 0).map_err(ef)?;
+    a.pop(rax).map_err(ef)?;
+    a.je(go).map_err(ef)?;
+    // (Forced: the second argument isn't 0.)
+    a.test(sil, sil).map_err(ef)?;
+    a.jne(go).map_err(ef)?;
+    a.ret().map_err(ef)?;
+    a.set_label(&mut go).map_err(ef)?;
+    a.nop().map_err(ef)?;
+    a.assemble(at).map_err(ef)
+}
+
+/// At each flip, either renderer's: whether ordinary flushes wait until the next (less than 1/`SOTC_FREE_HZ` s since the last flip
+/// that let them run).
+pub fn flush_frame() {
+    static LAST: parking_lot::Mutex<Option<std::time::Instant>> = parking_lot::Mutex::new(None);
+    let hz = crate::tune::get(crate::tune::FREE_HZ);
+    if hz <= 0 {
+        FLUSH_HOLD.store(0, Relaxed);
+        return;
+    }
+    let now = std::time::Instant::now();
+    let mut last = LAST.lock();
+    let due = last.is_none_or(|t| now.duration_since(t).as_secs_f64() >= 1.0 / hz as f64);
+    if due {
+        *last = Some(now);
+    }
+    FLUSH_HOLD.store(!due as u32, Relaxed);
+}
+
 // --- The eye's getting used to light -----------------------------------------------------------------------------------------------
 
 /// `ComputeExposure` (0xb3590) has a program (exposurecontrol) write each frame's brightness into a ring at the frame's number mod N and
@@ -409,6 +465,13 @@ fn exposure_frame() {
     EXPOSURE_HOLD.store(!advance as u32, Relaxed);
 }
 
+/// At the old renderer's flips: the tracker (`pretend track`) and the hold on deleting memory let go (a crash at high rates). `frame`
+/// belongs to the native renderer's, where its other parts mend timing; the old renderer's timing stays as it was.
+pub fn old_frame() {
+    track_frame();
+    flush_frame();
+}
+
 /// At the end of each frame.
 pub fn frame() {
     // (The physics' longest step follows `tune physics_step` while the game runs.)
@@ -419,6 +482,7 @@ pub fn frame() {
     aa_frame();
     often_frame();
     track_frame();
+    flush_frame();
     let mut g = SEARCH.lock();
     let Some(s) = g.as_mut() else { return };
     s.frame += 1;

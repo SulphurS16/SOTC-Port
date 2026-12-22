@@ -281,6 +281,9 @@ fn vblank_thread() {
         if let Some((b, frame, timing, flip_wait)) = show {
             let n = PORT.lock().as_ref().map(|p| p.count).unwrap_or(0);
             crate::title_patches::camlog_tick(n);
+            if !crate::native::on() {
+                crate::bytime::old_frame();
+            }
             maybe_screenshot(&b, n, frame);
             if let Some((lock_wait, present, prof)) = present_buffer(&b) {
                 crate::pacing::presented(n, lock_wait, present, prof, crate::title_patches::guest_frame_ms(), timing, flip_wait);
@@ -720,7 +723,58 @@ pub fn player_shot_path() -> Option<std::path::PathBuf> {
     Some(path)
 }
 
+/// A burst kept as a film (`SOTC_SHOTS_RAW=1`): its name, the pictures' size, the pictures (eight-bit RGB, half the size each way)
+/// and for each the time it was taken (ms since the start).
+static BURST_FILM: Mutex<Option<(String, u32, u32, Vec<u8>, Vec<f64>)>> = Mutex::new(None);
+
+/// Whether bursts are kept as films: no picture encoded while the burst lasts, which in the old renderer held each frame up so long
+/// that consecutive pictures lay far apart in time.
+fn bursts_raw() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("SOTC_SHOTS_RAW").is_ok_and(|v| v == "1"))
+}
+
+/// A burst's picture into its film; the film written (`film_NAME.raw` and `.txt`, as the native renderer's) after the last.
+fn burst_film(name: &str, last: bool, w: u32, h: u32, px: &[u8]) {
+    let (sw, sh) = (w / 2, h / 2);
+    let mut g = BURST_FILM.lock();
+    if g.as_ref().is_none_or(|f| f.0 != name) {
+        *g = Some((name.to_string(), sw, sh, Vec::with_capacity((sw * sh * 3) as usize * 120), vec![]));
+    }
+    let f = g.as_mut().unwrap();
+    for y in 0..sh as usize {
+        for x in 0..sw as usize {
+            for c in 0..3 {
+                let at = |dx: usize, dy: usize| px[((2 * y + dy) * w as usize + 2 * x + dx) * 4 + c] as u32;
+                f.3.push(((at(0, 0) + at(1, 0) + at(0, 1) + at(1, 1) + 2) / 4) as u8);
+            }
+        }
+    }
+    f.4.push(crate::log::elapsed_ms() as f64);
+    if !last {
+        return;
+    }
+    let (name, sw, sh, data, times) = g.take().unwrap();
+    let Some(dir) = crate::run_dir().map(|d| d.to_path_buf()) else { return };
+    std::thread::Builder::new()
+        .name("film".into())
+        .spawn(move || {
+            let mut out = Vec::with_capacity(16 + data.len());
+            out.extend_from_slice(b"SOTCFILM");
+            out.extend_from_slice(&sw.to_le_bytes());
+            out.extend_from_slice(&sh.to_le_bytes());
+            out.extend_from_slice(&data);
+            let txt: String = times.iter().enumerate().map(|(i, t)| format!("{i} {t:.3} {:.3}\n", if i > 0 { t - times[i - 1] } else { 0.0 })).collect();
+            let ok = std::fs::write(dir.join(format!("film_{name}.raw")), &out).and_then(|_| std::fs::write(dir.join(format!("film_{name}.txt")), txt));
+            if ok.is_ok() {
+                crate::info!("shots {name}: film of {} pictures written", times.len());
+            }
+        })
+        .ok();
+}
+
 fn maybe_screenshot(b: &DisplayBuffer, flip: u64, frame: u64) {
+    let mut burst: Option<(String, bool)> = None;
     let requested = {
         let mut g = SHOT_FRAME.lock();
         match g.as_ref() {
@@ -746,6 +800,7 @@ fn maybe_screenshot(b: &DisplayBuffer, flip: u64, frame: u64) {
         *idx += 1;
         *left -= 1;
         *skip = every.saturating_sub(1);
+        burst = Some((name.clone(), *left == 0));
         if *left == 0 {
             crate::info!("shots {name}: the last at flip {flip}");
             *g = None;
@@ -766,6 +821,10 @@ fn maybe_screenshot(b: &DisplayBuffer, flip: u64, frame: u64) {
         crate::warn!("screenshot of flip {flip}: no rendered image for buffer {:#x}", b.addr);
         return;
     };
+    if let Some((name, last)) = burst.as_ref().filter(|_| bursts_raw()) {
+        burst_film(name, *last, w, h, &px);
+        return;
+    }
     if let Some(dir) = crate::gpu::shader_dump::DIR.get().and_then(|d| d.parent()) {
         let path = match &requested {
             Some(name) => dir.join(format!("shot_{name}.png")),
