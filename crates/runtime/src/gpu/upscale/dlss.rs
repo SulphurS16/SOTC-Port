@@ -18,7 +18,7 @@ use std::ffi::{c_char, c_void, CString};
 use std::sync::OnceLock;
 
 use super::{Backend, Frame, Img, Key};
-use crate::gpu::vk::ctx;
+use super::ctx;
 
 const SDK_VERSION: u32 = 0x15;
 const FEATURE_SUPER_SAMPLING: u32 = 1;
@@ -170,6 +170,40 @@ pub fn extensions() -> (Vec<CString>, Vec<CString>) {
         (i, d)
     })
     .clone()
+}
+
+/// NGX made ready on a thread of its own (it takes 3 to 4 s, which the first frame with DLSS stood still for: the native renderer
+/// keeps the game's own anti-aliasing until it is done, as another port does with its upscalers).
+pub fn warm() {
+    let t = std::time::Instant::now();
+    match init() {
+        Ok(_) => {
+            READY.store(true, std::sync::atomic::Ordering::Release);
+            crate::info!("upscaler: NGX made ready on a thread of its own in {} ms", t.elapsed().as_millis());
+        }
+        Err(e) => {
+            crate::warn!("upscaler: NGX not ready: {e}");
+            super::mark_failed(super::Method::Dlss);
+        }
+    }
+}
+
+static READY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static WARMING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether NGX is ready; if not, its start is begun on a thread of its own (once).
+pub fn ready_or_start() -> bool {
+    use std::sync::atomic::Ordering::*;
+    if READY.load(Acquire) {
+        return true;
+    }
+    if !WARMING.swap(true, AcqRel) {
+        if let Err(e) = std::thread::Builder::new().name("ngx".into()).spawn(warm) {
+            crate::warn!("upscaler: no thread for NGX's start ({e})");
+            super::mark_failed(super::Method::Dlss);
+        }
+    }
+    false
 }
 
 /// NGX initialized for the port's device (once).

@@ -9,6 +9,7 @@ mod film;
 mod frame;
 mod hold;
 mod look;
+mod taa;
 pub mod memory;
 mod own;
 pub(crate) mod patch;
@@ -116,12 +117,25 @@ pub fn start(title: Option<&str>) -> Result<(), String> {
         crate::info!("native: the translator has changed: the pipeline caches are begun again");
     }
     let kept = if cold() || !current { Vec::new() } else { std::fs::read(&cache).unwrap_or_default() };
-    let g = gnm::gpu::Gpu::new(&kept, std::env::var("SOTC_VALIDATION").is_ok_and(|v| v == "1"), None)?;
+    // (With a vendor's upscaler chosen, the extensions and features it needs.)
+    let ups = crate::gpu::upscale::chosen();
+    let extras: Option<&dyn gnm::gpu::Extras> = if ups { Some(&crate::gpu::upscale::Extras) } else { None };
+    let g = gnm::gpu::Gpu::new(&kept, std::env::var("SOTC_VALIDATION").is_ok_and(|v| v == "1"), extras)?;
+    if ups {
+        let r = g.raw();
+        crate::gpu::upscale::use_device(crate::gpu::upscale::Vkx::new(r.instance, r.physical, r.device));
+        // (NGX's own start, seconds long, behind the start's other work rather than in the first frame with DLSS.)
+        if crate::gpu::upscale::method() == crate::gpu::upscale::Method::Dlss || std::env::var("SOTC_UPSCALER").is_ok_and(|v| v == "dlss") {
+            crate::gpu::upscale::dlss::ready_or_start();
+        }
+    }
     if g.caps.import == 0 {
         return Err(format!("{} can't read the game's memory where it lies (VK_EXT_external_memory_host)", g.caps.name));
     }
     let core = gnm::Core::new(g, window(memory::START)..=window(memory::CARD_END))?;
     CORE.set(core).map_err(|_| "started twice")?;
+    // (The game's temporal anti-aliasing by an upscaler, when one is chosen.)
+    gnm::context::INSTEAD.set(taa::instead).ok();
     if first() {
         crate::info!("native: a very first start (GPU_COLD=2): nothing earlier runs kept is read or added to");
     } else {

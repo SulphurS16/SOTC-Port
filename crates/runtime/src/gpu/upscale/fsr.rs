@@ -9,7 +9,7 @@ use std::ffi::c_void;
 use std::sync::OnceLock;
 
 use super::{Backend, Frame, Img, Key};
-use crate::gpu::vk::ctx;
+use super::ctx;
 
 type Context = *mut c_void;
 type CreateFn = unsafe extern "C" fn(*mut Context, *mut Header, *const c_void) -> u32;

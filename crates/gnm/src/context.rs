@@ -11,6 +11,11 @@ use gpu::{Access, Commands, Compare, Format, Load, Pipeline, RasterState, Rect, 
 use shaders::{How, Touch};
 use std::sync::Arc;
 
+/// Work of the port's own in place of a compute program's dispatch: given the program, its user registers and its groups, it
+/// records what it wants with `Context::instead` and answers true; false: the dispatch runs as the game's.
+pub type Instead = fn(&mut Context, &'static Program, &[u32; 16], &What) -> bool;
+pub static INSTEAD: std::sync::OnceLock<Instead> = std::sync::OnceLock::new();
+
 /// Stages, by Sony's numbers.
 pub const COMPUTE: usize = 0;
 pub const PIXEL: usize = 1;
@@ -1192,6 +1197,13 @@ impl Context {
     fn compute(&mut self, what: What) -> bool {
         let Some(p) = self.stages[COMPUTE].program else { return false };
         self.hand_over(COMPUTE);
+        // (Work of the port's own in its place, where it wants: an upscaler in the game's temporal anti-aliasing's.)
+        if let Some(f) = INSTEAD.get() {
+            let user = self.stages[COMPUTE].user;
+            if f(self, p, &user, &what) {
+                return true;
+            }
+        }
         if !p.settled() {
             self.core.programs.settle(p, &self.stages[COMPUTE].user, &self.core.space);
         }
@@ -1268,6 +1280,15 @@ impl Context {
         } else {
             self.lose("a dispatch");
         }
+    }
+
+    /// Commands of the port's own in a dispatch's place (`INSTEAD`), recorded where the dispatch would have been: the compute
+    /// work before and after stays apart from it (it ends a run), and nothing bound before holds after it but the table.
+    pub fn instead(&mut self, f: impl Fn(&mut Commands) + Send + Sync + 'static) {
+        self.ordered();
+        self.tape.other(f);
+        self.counts.dispatches += 1;
+        self.told = Told::default();
     }
 
     /// A program of the port's own, with the words it takes and what it touches.

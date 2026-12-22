@@ -121,6 +121,10 @@ impl Buffer {
     pub fn ptr(&self) -> *mut u8 {
         self.memory.ptr
     }
+    /// For the vendors' libraries and programs recorded beside ours.
+    pub fn raw(&self) -> vk::Buffer {
+        self.raw
+    }
 }
 
 /// The table's bindings (what `shaders` expects): images that are read, images that are written (the same numbers), samplers,

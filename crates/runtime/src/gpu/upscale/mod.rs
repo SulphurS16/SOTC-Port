@@ -49,7 +49,84 @@ use parking_lot::Mutex;
 use std::sync::atomic::{AtomicU32, AtomicU64, AtomicU8, Ordering};
 
 use super::rec::REC;
-use super::vk::ctx;
+
+/// The device the upscalers work on: the old renderer's (`gpu::vk::ctx`), or the native renderer's, given by `use_device` before
+/// anything here is used.
+pub struct Vkx {
+    pub instance: ash::Instance,
+    pub pdev: vk::PhysicalDevice,
+    pub device: ash::Device,
+    pub push_desc: ash::khr::push_descriptor::Device,
+    memory: vk::PhysicalDeviceMemoryProperties,
+}
+
+impl Vkx {
+    pub fn new(instance: &ash::Instance, pdev: vk::PhysicalDevice, device: &ash::Device) -> Vkx {
+        // SAFETY: a physical device of that instance.
+        let memory = unsafe { instance.get_physical_device_memory_properties(pdev) };
+        Vkx { instance: instance.clone(), pdev, device: device.clone(), push_desc: ash::khr::push_descriptor::Device::new(instance, device), memory }
+    }
+
+    /// Memory of a kind `want` names for an image of ours (a few per session: each its own).
+    pub fn alloc(&self, req: vk::MemoryRequirements, want: vk::MemoryPropertyFlags) -> Result<vk::DeviceMemory, String> {
+        let ty = (0..self.memory.memory_type_count)
+            .find(|&i| req.memory_type_bits & (1 << i) != 0 && self.memory.memory_types[i as usize].property_flags.contains(want))
+            .ok_or("no suitable memory type")?;
+        let ai = vk::MemoryAllocateInfo::default().allocation_size(req.size).memory_type_index(ty);
+        // SAFETY: plain allocation.
+        unsafe { self.device.allocate_memory(&ai, None) }.map_err(|e| e.to_string())
+    }
+
+    pub fn free(&self, m: vk::DeviceMemory) {
+        // SAFETY: memory `alloc` gave, no longer used (the callers wait for the device first).
+        unsafe { self.device.free_memory(m, None) };
+    }
+}
+
+static VKX: std::sync::OnceLock<Vkx> = std::sync::OnceLock::new();
+
+/// What the native renderer's device needs for the upscalers: the instance and device extensions NGX and XeSS ask for (those the
+/// device has), push descriptors for the port's own kernels here, the features XeSS asks for.
+pub struct Extras;
+
+impl gnm::gpu::Extras for Extras {
+    fn instance(&self) -> Vec<std::ffi::CString> {
+        dlss::extensions().0.into_iter().chain(xess::instance_extensions()).collect()
+    }
+    fn device(&self, i: vk::Instance, p: vk::PhysicalDevice) -> Vec<std::ffi::CString> {
+        let mut l: Vec<std::ffi::CString> = dlss::extensions().1.into_iter().chain(xess::device_extensions(i, p)).collect();
+        l.push(ash::khr::push_descriptor::NAME.to_owned());
+        crate::info!("upscaler: the native device asked for {:?}", l);
+        l
+    }
+    fn features(&self, i: vk::Instance, p: vk::PhysicalDevice) -> Vec<(vk::StructureType, *const std::ffi::c_void)> {
+        xess::device_features(i, p)
+    }
+}
+
+/// Whether a vendor's upscaler is chosen in the settings (the native renderer's device is then made for them).
+pub fn chosen() -> bool {
+    Method::from_setting(crate::config::settings().anti_aliasing) != Method::Game || std::env::var("SOTC_UPSCALER").is_ok()
+}
+
+/// The native renderer's device for the upscalers (once, before their first use).
+pub fn use_device(v: Vkx) {
+    if VKX.set(v).is_err() {
+        crate::warn!("upscaler: a device was given twice");
+    }
+}
+
+/// Whether a device is there for them.
+fn has_device() -> bool {
+    VKX.get().is_some() || !crate::native::on()
+}
+
+pub(crate) fn ctx() -> &'static Vkx {
+    VKX.get_or_init(|| {
+        let c = super::vk::ctx();
+        Vkx::new(&c.instance, c.pdev, &c.device)
+    })
+}
 
 pub mod dlss;
 pub mod fsr;
@@ -193,8 +270,8 @@ fn folders() -> Vec<std::path::PathBuf> {
 /// use (the PC menu lists those): its libraries are present, and for DLSS
 /// an NVIDIA graphics card whose driver has NGX. Err: why not.
 pub fn available(m: Method) -> Result<(), String> {
-    if crate::native::on() && m != Method::Game {
-        return Err("not in the native renderer yet".into());
+    if m != Method::Game && !has_device() {
+        return Err("the native renderer started without the upscalers (chosen after the start: from the next start)".into());
     }
     let has = |name: &str| folders().iter().any(|d| d.join(name).is_file());
     match m {
@@ -382,7 +459,11 @@ pub fn set_frame(j: u64) {
 /// The frame's jitter in pixels at `size`, as the vendors take it: the
 /// sub-pixel offset of the frame's samples (`tune ups_jitter` flips signs).
 fn jitter_px(size: (u32, u32)) -> (f32, f32) {
-    let j = FRAME_JITTER.load(Ordering::Relaxed);
+    jitter_px_of(FRAME_JITTER.load(Ordering::Relaxed), size)
+}
+
+/// The same for a jitter captured (`capture`) when the frame was recorded.
+fn jitter_px_of(j: u64, size: (u32, u32)) -> (f32, f32) {
     let (nx, ny) = (f32::from_bits(j as u32), f32::from_bits((j >> 32) as u32));
     let t = crate::tune::get(crate::tune::UPSCALE_JITTER);
     if t & 4 != 0 {
@@ -601,6 +682,10 @@ pub fn record(cmd: vk::CommandBuffer, i: Inputs) -> bool {
         unsafe { REC.cmd_external(cmd, move |cb| run_prepare(cb, &i, jitter)) };
         return true;
     }
+    // (The title's TAA until the backend is made on a thread of its own: `ready_for`.)
+    if !ready_for(i.size) {
+        return false;
+    }
     unsafe { REC.cmd_external(cmd, move |cb| run(cb, m, &i, jitter)) };
     true
 }
@@ -667,6 +752,89 @@ pub fn record_hud(cmd: vk::CommandBuffer, frame: Img, render: (u32, u32), output
     Some(view)
 }
 
+/// A backend being made on a thread of its own, and one made, not yet taken into use: a vendor's library starting and its context
+/// being made take seconds (DLSS 3 to 5, FSR 1.9, XeSS 1.6 on this PC), which the first frame with the method stood still for. As
+/// another port does with its upscalers, the native renderer has the game's own anti-aliasing until it is made.
+type Making = std::sync::mpsc::Receiver<Result<Box<dyn Backend>, String>>;
+type Made = Option<(Method, Key, Box<dyn Backend>)>;
+static MAKING: Mutex<(Option<(Method, Key, Making)>, Made)> = Mutex::new((None, None));
+/// The method and sizes the backend in use was made for (`code`; 0: none), read at each TAA without `STATE`'s lock.
+static IN_USE: AtomicU64 = AtomicU64::new(0);
+
+fn code(m: Method, k: Key) -> u64 {
+    let d = |v: u32, at: u32| (v as u64 & 0x3FFF) << at;
+    (m as u64 + 1) | (k.ldr as u64) << 4 | d(k.render.0, 8) | d(k.render.1, 22) | d(k.output.0, 36) | d(k.output.1, 50)
+}
+
+/// The backend made for `m` and `k`, if one is waiting.
+fn take_made(m: Method, k: Key) -> Option<Box<dyn Backend>> {
+    let mut g = MAKING.lock();
+    if g.1.as_ref().is_some_and(|x| x.0 == m && x.1 == k) { g.1.take().map(|x| x.2) } else { None }
+}
+
+/// Whether the chosen method's backend for the native anti-aliasing at `size` is made (the native renderer, at the game's TAA):
+/// if not, it is begun on a thread of its own, once, and the game's own anti-aliasing runs meanwhile.
+pub fn ready_for(size: (u32, u32)) -> bool {
+    let m = method();
+    let k = Key { render: size, output: size, ldr: false };
+    if IN_USE.load(Ordering::Relaxed) == code(m, k) {
+        return true;
+    }
+    let mut g = MAKING.lock();
+    let answer = g.0.as_ref().map(|(mm, kk, rx)| (*mm, *kk, rx.try_recv()));
+    match answer {
+        Some((mm, kk, Ok(Ok(b)))) => {
+            crate::info!("upscaler: {} made on a thread of its own, in use from the next frame", mm.name_for(kk));
+            g.1 = Some((mm, kk, b));
+            g.0 = None;
+        }
+        Some((mm, _, Ok(Err(e)))) => {
+            crate::warn!("upscaler: {} could not be made ({e}): the game's anti-aliasing for this session", mm.vendor_name());
+            mark_failed(mm);
+            g.0 = None;
+        }
+        Some((mm, _, Err(std::sync::mpsc::TryRecvError::Disconnected))) => {
+            mark_failed(mm);
+            g.0 = None;
+        }
+        _ => {}
+    }
+    if g.1.as_ref().is_some_and(|x| x.0 == m && x.1 == k) {
+        return true;
+    }
+    if g.0.as_ref().is_none_or(|x| x.0 != m || x.1 != k) {
+        let (send, receive) = std::sync::mpsc::channel();
+        let started = std::thread::Builder::new().name("upscaler".into()).spawn(move || {
+            let t = std::time::Instant::now();
+            let r = make(m, k);
+            crate::info!("upscaler: {} made in {} ms on a thread of its own{}", m.name_for(k), t.elapsed().as_millis(), if r.is_err() { " (failed)" } else { "" });
+            let _ = send.send(r);
+        });
+        match started {
+            Ok(_) => g.0 = Some((m, k, receive)),
+            Err(e) => {
+                crate::warn!("upscaler: no thread to make {} on ({e})", m.vendor_name());
+                mark_failed(m);
+            }
+        }
+    }
+    false
+}
+
+/// The native renderer, where the game's TAA would have run: the chosen upscaler's frame into `cb` (`native::taa`), with the
+/// jitter the game had stored when it recorded the dispatch (`capture`). If the method was given up since, the scene as it is.
+pub fn run_native(cb: vk::CommandBuffer, i: &Inputs, ndc: u64) {
+    if wanted() {
+        run(cb, method(), i, jitter_px_of(ndc, i.size));
+    } else {
+        let mut g = STATE.lock();
+        let st = g.get_or_insert_with(State::default);
+        if let Err(e) = st.plain(cb, i) {
+            crate::warn!("upscaler: the plain copy failed ({e})");
+        }
+    }
+}
+
 fn run(cb: vk::CommandBuffer, m: Method, i: &Inputs, jitter: (f32, f32)) {
     let mut g = STATE.lock();
     let st = g.get_or_insert_with(State::default);
@@ -674,6 +842,7 @@ fn run(cb: vk::CommandBuffer, m: Method, i: &Inputs, jitter: (f32, f32)) {
         crate::warn!("upscaler: {} failed ({e}): the game's anti-aliasing for this session", m.vendor_name());
         mark_failed(m);
         st.backend = None;
+        IN_USE.store(0, Ordering::Relaxed);
         // (This frame: the scene as it is, exposed, so the frame is whole.)
         if let Err(e) = st.plain(cb, i) {
             crate::warn!("upscaler: the plain copy failed too ({e})");
@@ -719,6 +888,7 @@ fn run_hud(cb: vk::CommandBuffer, m: Method, frame: Img, render: (u32, u32), out
         crate::warn!("upscaler: {} failed ({e}): the game's anti-aliasing for this session", m.vendor_name());
         mark_failed(m);
         st.backend = None;
+        IN_USE.store(0, Ordering::Relaxed);
         blit(cb, &frame, render, &out);
     }
 }
@@ -825,7 +995,12 @@ impl State {
             }
         }
         let t0 = std::time::Instant::now();
-        let b = make(m, k)?;
+        // (Made on a thread of its own already, for the native renderer: `ready_for`.)
+        let b = match take_made(m, k) {
+            Some(b) => b,
+            None => make(m, k)?,
+        };
+        IN_USE.store(code(m, k), Ordering::Relaxed);
         crate::info!(
             "upscaler: {} from {}x{} to {}x{}{} ({:.0} ms to set up)",
             m.name_for(k),

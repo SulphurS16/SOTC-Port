@@ -432,11 +432,12 @@ pub fn apply(p: &mut Patcher, name: &str) {
     crate::fov::install(p);
     crate::bytime::workers(p);
     crate::bytime::install(p);
+    // (The game's jitter, captured and widened for an upscaler: both renderers.)
+    crate::gpu::upscale::install(p);
     if crate::native::on() {
         crate::native::install(p);
     } else {
         // (What these change serves the old renderer.)
-        crate::gpu::upscale::install(p);
         crate::particles::install(p);
         crate::instcopy::install(p);
     }

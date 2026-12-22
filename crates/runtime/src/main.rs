@@ -1678,8 +1678,10 @@ fn main() {
     gpu::vk::post::set_sharpening(crate::config::settings().sharpening);
     if !native::on() {
         latency::set_mode(crate::config::settings().low_latency);
-        gpu::upscale::set_method(gpu::upscale::Method::from_setting(crate::config::settings().anti_aliasing));
     }
+    // (`SOTC_UPSCALER=dlss|fsr|xess` for test runs, which keep the settings as they are.)
+    let aa = std::env::var("SOTC_UPSCALER").ok().and_then(|v| sotc_config::settings::AntiAliasing::ALL.iter().find(|a| a.key() == v).copied());
+    gpu::upscale::set_method(gpu::upscale::Method::from_setting(aa.unwrap_or(crate::config::settings().anti_aliasing)));
 
     // Guest file system.
     let rt = paths.runtime();

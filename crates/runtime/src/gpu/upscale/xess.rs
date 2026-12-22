@@ -12,7 +12,7 @@ use std::ffi::{c_char, c_void, CString};
 use std::sync::OnceLock;
 
 use super::{Backend, Frame, Img, Key};
-use crate::gpu::vk::ctx;
+use super::ctx;
 
 const QUALITY_AA: u32 = 106;
 /// The presets from 3x (ultra performance, 100) to 1.3x (ultra quality
