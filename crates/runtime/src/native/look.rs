@@ -48,7 +48,8 @@ pub fn control(line: &str) {
             Some(name) => {
                 let at = w.filter_map(|x| {
                     let (p, r) = x.split_once(':').map_or((x, None), |(p, r)| (p, Some(r)));
-                    let r = r.and_then(|r| Some(r[1..].parse::<u16>().ok()? + if r.starts_with('v') { 256 } else { 0 }));
+                    // (`v`N: a vector register of one lane; `s`N: a scalar one; `a`N: the largest magnitude of vN over all lanes.)
+                    let r = r.and_then(|r| Some(r[1..].parse::<u16>().ok()? + if r.starts_with('a') { 512 } else if r.starts_with('v') { 256 } else { 0 }));
                     Some((u32::from_str_radix(p.trim_start_matches("0x"), 16).ok()?, r))
                 });
                 gnm::watch::probe(core(), name, at.collect());
@@ -115,6 +116,13 @@ pub fn control(line: &str) {
             let mut n = |d: u32| w.next().and_then(|v| v.parse().ok()).unwrap_or(d);
             let (every, count, part) = (n(1), n(60), n(3));
             super::film::start(&name, every, count, part);
+        }
+        // fetch ADDRESS [words]: the card's own memory there (arguments of indirect work, counters) as the next frame leaves it,
+        // into the log; for what `peek` can't read.
+        Some("fetch") => {
+            let a = w.next().and_then(|v| u64::from_str_radix(v.trim_start_matches("0x"), 16).ok()).unwrap_or(0);
+            let n = w.next().and_then(|v| v.parse().ok()).unwrap_or(16u32).clamp(1, 4096);
+            FETCH.lock().push((a, n));
         }
         // What the static world is made of.
         Some("statics") => super::statics::survey(),
@@ -246,7 +254,33 @@ pub struct Taken {
 }
 
 /// Copies of what was asked for, to go behind the frame's lists.
+/// Ranges of the card's memory asked for (`fetch`), and those copied this frame for the log.
+static FETCH: Mutex<Vec<(u64, u32)>> = Mutex::new(Vec::new());
+static FETCHED: Mutex<Vec<(u64, u32, Arc<Buffer>)>> = Mutex::new(Vec::new());
+
 pub fn take(l: &mut Vec<Submission>) -> Vec<Taken> {
+    for (a, n) in std::mem::take(&mut *FETCH.lock()) {
+        let Some((b, at)) = core().space.find(a) else {
+            crate::warn!("native: fetch {a:#x}: no memory of the card's there");
+            continue;
+        };
+        let bytes = (n as u64 * 4).min(b.size - at);
+        let r = core().g.readback_buffer(bytes).and_then(|back| {
+            let mut c = core().g.commands()?;
+            c.buffers(Access::All, Access::CopyFrom);
+            c.barriers();
+            c.copy_buffer(b, at, &back, 0, bytes);
+            c.buffers(Access::CopyTo, Access::All);
+            Ok((c.finish(), back))
+        });
+        match r {
+            Ok((s, back)) => {
+                l.push(s);
+                FETCHED.lock().push((a, (bytes / 4) as u32, Arc::new(back)));
+            }
+            Err(e) => crate::warn!("native: fetch {a:#x}: {e}"),
+        }
+    }
     let asked = std::mem::take(&mut *ASKED.lock());
     let mut out = vec![];
     for (name, level, layer) in asked {
@@ -323,6 +357,21 @@ fn small(v: u32, m: u32) -> f32 {
 
 /// Writes the pictures once the card has done the submission: `<name>.png`, and a line with the least and largest number.
 pub fn save(l: Vec<Taken>, submission: u64) {
+    let fetched = std::mem::take(&mut *FETCHED.lock());
+    if !fetched.is_empty() {
+        std::thread::spawn(move || {
+            if submission == 0 || !core().g.wait(submission) {
+                return;
+            }
+            for (a, n, b) in fetched {
+                // SAFETY: the card is done with the buffer: n words.
+                let w = unsafe { std::slice::from_raw_parts(b.ptr() as *const u32, n as usize) };
+                for (i, c) in w.chunks(8).enumerate() {
+                    crate::info!("native: fetch {:#x}: {c:08x?}", a + i as u64 * 32);
+                }
+            }
+        });
+    }
     if l.is_empty() {
         return;
     }

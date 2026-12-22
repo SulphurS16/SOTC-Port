@@ -19,6 +19,8 @@ pub struct Probe {
     pub name: String,
     pub at: Vec<(u32, Option<u16>)>,
     pipeline: std::sync::OnceLock<Option<gpu::Pipeline>>,
+    /// A vertex program's translation with the probes, for the draws' pipelines (`vertex_probed`).
+    vertex: std::sync::OnceLock<Option<gpu::Module>>,
 }
 static PROBE: Mutex<Option<&'static Probe>> = Mutex::new(None);
 pub static PROBING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -29,7 +31,7 @@ pub fn probe(core: &Core, name: &str, at: Vec<(u32, Option<u16>)>) {
     // SAFETY: the probes' buffer, mapped.
     unsafe { std::ptr::write_bytes(core.space.probes.ptr(), 0, core.space.probes.size as usize) };
     let on = !name.is_empty();
-    *PROBE.lock() = on.then(|| &*Box::leak(Box::new(Probe { name: name.to_string(), at, pipeline: Default::default() })));
+    *PROBE.lock() = on.then(|| &*Box::leak(Box::new(Probe { name: name.to_string(), at, pipeline: Default::default(), vertex: Default::default() })));
     PROBING.store(on, Release);
 }
 /// The pipeline with probes of a program that is probed now.
@@ -40,6 +42,19 @@ pub fn probed(core: &Core, p: &crate::programs::Program) -> Option<&'static gpu:
     }
     x.pipeline.get_or_init(|| core.programs.with_probes(p, &x.at).map_err(|e| gpu::say(2, &format!("probes: {e}"))).ok()).as_ref()
 }
+/// Whether a vertex program is probed now (its draws then get pipelines of their own: `Key::again` bit 2).
+pub fn vertex_probing(p: &crate::programs::Program) -> bool {
+    PROBING.load(std::sync::atomic::Ordering::Relaxed) && (*PROBE.lock()).is_some_and(|x| p.name.contains(&x.name))
+}
+/// The module with probes of a vertex program that is probed now.
+pub fn vertex_probed(programs: &crate::programs::Programs, p: &crate::programs::Program) -> Option<&'static gpu::Module> {
+    let x = (*PROBE.lock())?;
+    if !p.name.contains(&x.name) {
+        return None;
+    }
+    x.vertex.get_or_init(|| programs.vertex_with_probes(p, &x.at).map_err(|e| gpu::say(2, &format!("probes: {e}"))).ok()).as_ref()
+}
+
 /// What the probes counted and kept since.
 pub fn probes(core: &Core) -> Vec<String> {
     let Some(x) = *PROBE.lock() else { return vec![] };
@@ -49,7 +64,7 @@ pub fn probes(core: &Core) -> Vec<String> {
         .enumerate()
         .map(|(i, (pc, r))| {
             let v = w(2 * i + 1);
-            format!("{pc:#06x}: {} lanes{}", w(2 * i), r.map_or(String::new(), |r| format!(", {}{} = {v:#x} = {}", if r >= 256 { "v" } else { "s" }, r % 256, f32::from_bits(v))))
+            format!("{pc:#06x}: {} lanes{}", w(2 * i), r.map_or(String::new(), |r| format!(", {}{} = {v:#x} = {}", if r >= 512 { "largest |v" } else if r >= 256 { "v" } else { "s" }, r % 256, f32::from_bits(v))))
         })
         .collect()
 }
@@ -67,6 +82,24 @@ fn line(a: u64, at: u32, w: &[u32]) -> String {
     format!("  {a:#x}+{at:#05x}: {}", w.iter().map(|v| f(*v)).collect::<Vec<_>>().join("  "))
 }
 
+/// The tables watched draws were given, to be read again when the frame is whole (`again`).
+static SEEN: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+
+/// The watched draws' tables as they stand now, when the game hands the frame over: whether the game wrote more into them after
+/// the draw (what the card is given is copied then).
+pub fn again(core: &Core) {
+    let seen = std::mem::take(&mut *SEEN.lock());
+    for a in seen {
+        let w: Vec<u32> = (0..16u64).map_while(|i| core.space.read(a + i * 4)).collect();
+        gpu::say(0, &format!("watch: at the flip {}", line(a, 0, &w)));
+    }
+}
+
+/// Whether a program is watched now.
+pub fn wanted(name: &str) -> bool {
+    on() && name.contains(WANTED.lock().0.as_str())
+}
+
 /// Says what a program is given, if it is watched.
 pub fn say(core: &Core, what: &str, name: &str, user: &[u32]) {
     let (wanted, words, _) = &*WANTED.lock();
@@ -75,6 +108,9 @@ pub fn say(core: &Core, what: &str, name: &str, user: &[u32]) {
     }
     LEFT.fetch_sub(1, AcqRel);
     gpu::say(0, &format!("watch: {what} {name}: registers {user:x?}"));
+    if user.len() >= 2 {
+        SEEN.lock().push(user[0] as u64 | (user[1] as u64) << 32);
+    }
     let mut seen = vec![];
     // Pointers in the registers, then those in what they lead to.
     let mut next: Vec<(u64, u32)> = user.chunks(2).filter(|c| c.len() == 2).map(|c| (c[0] as u64 | (c[1] as u64) << 32, 0)).collect();

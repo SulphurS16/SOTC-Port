@@ -37,6 +37,10 @@ extern "sysv64" fn wait_frames(n: i32) {
 
 /// The step the game took last, as `f32` bits (written by the frame step's detour).
 static TAKEN: AtomicU32 = AtomicU32::new(0);
+/// The step the game took last, in seconds (0 before its first frame).
+pub fn last_step() -> f32 {
+    f32::from_bits(TAKEN.load(Relaxed))
+}
 
 /// The pads as the game sees them, sampled 60 times a second of the game's (`SOTC_INPUT_HZ`, 60; 0: once a frame, as the game does).
 ///
@@ -585,25 +589,78 @@ fn often_frame() {
 
 // --- Where Wander goes -----------------------------------------------------------------------------------------------------------
 
-/// Control command `pretend track <frames> [name]`: Wander's place every frame into `track_<name>.txt` (frame, x, y, z), for comparing
-/// how far he goes in the same time of the game's at several rates. The game's getter of the player (0x7ca090; it also takes a
-/// reference, so it is called once) and the entity's transform (+0x120, its place's pointer at +0x150; `tools/actors.py`).
-static TRACK: parking_lot::Mutex<Option<(u32, String, Vec<[f32; 10]>)>> = parking_lot::Mutex::new(None);
-/// The game's getters of Wander and Agro.
-const PLAYER: u64 = 0x7ca090;
-const HORSE: u64 = 0x7ca5a0;
-const COLOSSUS: u64 = 0x7ca640;
+/// Control command `pretend track <frames> [name]`: Wander's, Agro's and the colossus's places every frame into `track_<name>.txt`,
+/// for comparing how far they go in the same time of the game's at several rates (`write_track`).
+static TRACK: parking_lot::Mutex<Option<(u32, String, Vec<[f32; 11]>)>> = parking_lot::Mutex::new(None);
+/// Where the game's getters of Wander (0x7ca090), Agro (0x7ca5a0) and the colossus (0x7ca640) find their handles: in the table at
+/// [main+0x15fe570].
+const PLAYER: u64 = 0x228;
+const HORSE: u64 = 0x230;
+const COLOSSUS: u64 = 0x238;
+
+/// The entity a getter of the game's returns, read without calling it. The getters take the game's entity lock (0x578810), a plain
+/// counter of the scheduler that runs the game's fibers on its main thread: taken from another thread it isn't a lock at all, and
+/// once (run 20261221-212657, the tracker on a job worker calling the getters every frame) the main thread found it taken, waited
+/// the scheduler's way by switching fibers outside any fiber, and the game trapped on the failed switch. Here only reads: the
+/// handle (a u32; its top bit: an offset from [main+0x2f3b8c0]) names a chain of slots (the next at +0x20), and the first live one
+/// (its byte at +0x18 zero, the entity's byte at +0xe with bit 0 clear) holds the entity.
+fn entity(base: u64, handle: u64) -> u64 {
+    // SAFETY: the game's globals; the chain followed only inside the guest's memory.
+    unsafe {
+        let table = *((base + 0x15fe570) as *const u64);
+        if !crate::mem::is_guest(table + handle, 4) {
+            return 0;
+        }
+        let h = *((table + handle) as *const u32);
+        let from = if (h as i32) < 0 { *((base + 0x2f3b8c0) as *const u64) } else { 0 };
+        let mut slot = from + (h & 0x7fff_ffff) as u64;
+        for _ in 0..64 {
+            if slot == 0 || !crate::mem::is_guest(slot, 0x28) {
+                return 0;
+            }
+            let e = *(slot as *const u64);
+            if *((slot + 0x18) as *const u8) == 0 && e != 0 && crate::mem::is_guest(e, 0x140) && *((e + 0xe) as *const u8) & 1 == 0 {
+                return e;
+            }
+            slot = *((slot + 0x20) as *const u64);
+        }
+        0
+    }
+}
 
 pub fn track(frames: u32, name: &str) {
-    *TRACK.lock() = Some((frames, name.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '_').collect(), Vec::new()));
+    let mut g = TRACK.lock();
+    // (A track still going is written out as far as it got, so that a quick look at the places doesn't lose a long one.)
+    if let Some((_, old, l)) = g.take() {
+        if !l.is_empty() {
+            write_track(&old, &l);
+            crate::info!("by time: track {old}: ended by a new one after {} frames", l.len());
+        }
+    }
+    *g = Some((frames, name.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '_').collect(), Vec::new()));
 }
+
+/// `track_<name>.txt`: per frame its number, Wander's, Agro's and the colossus's places, the chosen global and the time in ms
+/// since the run began (`track_<name>.bin`: Agro's entity, with `SOTC_TRACK_DUMP`).
+fn write_track(name: &str, l: &[[f32; 11]]) {
+    let Some(d) = crate::run_dir() else { return };
+    let b = std::mem::take(&mut *TRACK_BYTES.lock());
+    if !b.is_empty() {
+        let _ = std::fs::write(d.join(format!("track_{name}.bin")), b);
+    }
+    let text: String = l.iter().enumerate().map(|(i, p)| format!("{i} {}\n", p.map(|v| format!("{v:.4}")).join(" "))).collect();
+    let _ = std::fs::write(d.join(format!("track_{name}.txt")), text);
+}
+
+static TRACK_BYTES: parking_lot::Mutex<Vec<u8>> = parking_lot::Mutex::new(Vec::new());
 
 fn track_frame() {
     static ENTITY: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
     let mut g = TRACK.lock();
     let Some((n, name, l)) = g.as_mut() else { return };
     let base = NOMINAL_AT.load(Acquire).wrapping_sub(NOMINAL);
-    let mut row = [f32::NAN; 10];
+    let mut row = [f32::NAN; 11];
+    row[10] = crate::log::elapsed_ms() as f32;
     // (`SOTC_TRACK_GLOBAL=<hex>`: a float global of the game's in the last column, such as the sword's charge at 0x3265f98.)
     static GLOBAL: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     let gl = *GLOBAL.get_or_init(|| std::env::var("SOTC_TRACK_GLOBAL").ok().and_then(|v| u64::from_str_radix(v.trim_start_matches("0x"), 16).ok()).unwrap_or(0));
@@ -611,13 +668,9 @@ fn track_frame() {
         // SAFETY: checked readable.
         row[9] = unsafe { *((base + gl) as *const f32) };
     }
-    for (k, getter) in [PLAYER, HORSE, COLOSSUS].into_iter().enumerate() {
-        if ENTITY[k].load(Relaxed) == 0 {
-            // SAFETY: the game's getter, no arguments, the entity or 0.
-            let f: extern "sysv64" fn() -> u64 = unsafe { std::mem::transmute(base + getter) };
-            ENTITY[k].store(f(), Relaxed);
-        }
-        let e = ENTITY[k].load(Relaxed);
+    for (k, handle) in [PLAYER, HORSE, COLOSSUS].into_iter().enumerate() {
+        let e = entity(base, handle);
+        ENTITY[k].store(e, Relaxed);
         // (Its place, x negated as in memory: +0x130, as the copies at +0x140 and +0x158; the transform component the old tools
         // named isn't at +0x120 in these entities. Checked once per entity: `readable` asks Windows about the whole region, which
         // for the game's large heaps took some 6 ms a call and held the game at 40 frames a second while tracking.)
@@ -634,7 +687,6 @@ fn track_frame() {
     // (`SOTC_TRACK_DUMP=<hex size>`: Agro's entity, that many bytes from its start, every frame into `track_<name>.bin`, to find
     // what in it follows her movement.)
     static DUMP: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    static BYTES: parking_lot::Mutex<Vec<u8>> = parking_lot::Mutex::new(Vec::new());
     let size = *DUMP.get_or_init(|| std::env::var("SOTC_TRACK_DUMP").ok().and_then(|v| u64::from_str_radix(v.trim_start_matches("0x"), 16).ok()).unwrap_or(0));
     let horse = ENTITY[1].load(Relaxed);
     if size > 0 && horse != 0 {
@@ -645,18 +697,11 @@ fn track_frame() {
         }
         if OK.load(Relaxed) == horse {
             // SAFETY: checked readable once for this entity.
-            BYTES.lock().extend_from_slice(unsafe { std::slice::from_raw_parts(horse as *const u8, size as usize) });
+            TRACK_BYTES.lock().extend_from_slice(unsafe { std::slice::from_raw_parts(horse as *const u8, size as usize) });
         }
     }
     if l.len() as u32 >= *n {
-        if let Some(d) = crate::run_dir() {
-            let b = std::mem::take(&mut *BYTES.lock());
-            if !b.is_empty() {
-                let _ = std::fs::write(d.join(format!("track_{name}.bin")), b);
-            }
-            let text: String = l.iter().enumerate().map(|(i, p)| format!("{i} {}\n", p.map(|v| format!("{v:.4}")).join(" "))).collect();
-            let _ = std::fs::write(d.join(format!("track_{name}.txt")), text);
-        }
+        write_track(name, l);
         crate::info!("by time: track {name}: {} frames, Wander at {:?}, Agro at {:?}, the colossus at {:?}", l.len(), &row[..3], &row[3..6], &row[6..9]);
         *g = None;
     }

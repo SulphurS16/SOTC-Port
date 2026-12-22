@@ -1805,6 +1805,9 @@ fn main() {
             warn!("no flip for 10 s (last flip {flip})");
             thread::dump_threads("no flips");
             native::report();
+            // (Where the port's own threads stand, the frame builder's above all: innermost first, as offsets in the modules;
+            // `tools/profile.py` or llvm-symbolizer names them from the executable.)
+            sampler::log_stacks("no flips", "");
         }
         if ticks % 8 == 0 && exception::break_stats_enabled() {
             exception::dump_break_stats();

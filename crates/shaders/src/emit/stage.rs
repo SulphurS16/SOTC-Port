@@ -264,7 +264,11 @@ pub fn export(tr: &mut T, ins: &Inst) -> R<()> {
     let vals: Vec<Word> = (0..4).map(|k| tr.vreg(ins.exp_vsrc(k) as u32)).collect::<R<_>>()?;
     // Fragments switched off end at the export that carries the valid mask. (A program that never writes EXEC has none: a
     // discard would cost depth-only draws their early tests.)
-    if tr.spec.stage == Stage::Pixel && ins.exp_vm() && tr.exec_written {
+    // (Tests: `SOTC_NO_KILL=1`, no fragment is discarded, to see what alpha-tested things cover; the native renderer then keeps no
+    // translations.)
+    static NO_KILL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let no_kill = *NO_KILL.get_or_init(|| std::env::var("SOTC_NO_KILL").is_ok_and(|v| v == "1"));
+    if tr.spec.stage == Stage::Pixel && ins.exp_vm() && tr.exec_written && !no_kill {
         let act = tr.active()?;
         let (merge, kill) = (tr.b.id(), tr.b.id());
         ok(tr.b.selection_merge(merge, spirv::SelectionControl::NONE))?;

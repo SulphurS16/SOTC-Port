@@ -130,6 +130,9 @@ pub struct Context {
     mask: u32,
     colors_off: bool,
     raster: RasterState,
+    /// The game's stencil registers as last set: DB_STENCIL_CONTROL, DB_STENCILREFMASK, and whether back faces have their own
+    /// (DB_DEPTH_CONTROL's BACKFACE_ENABLE); `raster` holds what the card makes of them.
+    stencil_words: (u32, u32, bool),
     viewport: Viewport,
     scissor: [i32; 4],
     scissor_on: bool,
@@ -202,6 +205,7 @@ impl Context {
                 back: face,
                 stencil_ref: 0,
             },
+            stencil_words: (0, 0xFFFF00, false),
             viewport: Viewport { x: 0.0, y: 0.0, width: 1.0, height: 1.0, min: 0.0, max: 1.0 },
             scissor: [0, 0, 16384, 16384],
             scissor_on: true,
@@ -433,19 +437,86 @@ impl Context {
         r.depth_compare = Compare::from_index(w >> 4);
         r.front.compare = (w >> 8 & 7) as u8;
         r.back.compare = if w & 0x80 != 0 { (w >> 20 & 7) as u8 } else { r.front.compare };
+        if self.stencil_words.2 != (w & 0x80 != 0) {
+            self.stencil_words.2 = w & 0x80 != 0;
+            self.settle_stencil();
+        }
     }
     /// DB_STENCIL_CONTROL.
     pub fn stencil_ops(&mut self, w: u32) {
-        // Keep, zero, all ones, the reference, the operation's value, up and down to the end, invert, up and down around.
-        let op = |v: u32| [0u8, 1, 2, 2, 2, 3, 4, 5, 6, 7][(v & 15).min(9) as usize];
-        let face = |w: u32| [op(w), op(w >> 8), op(w >> 4)];
-        self.raster.front.ops = face(w);
-        self.raster.back.ops = face(w >> 12);
+        self.stencil_words.0 = w;
+        self.settle_stencil();
     }
     /// DB_STENCILREFMASK and its twin for back faces (the engine sets both alike).
     pub fn stencil_ref(&mut self, front: u32, _back: u32) {
+        self.stencil_words.1 = front;
+        self.settle_stencil();
+    }
+    /// The card's stencil operations and values from the game's registers. The game's card writes all ones, the test's value
+    /// or a value of the operation's own (STENCILOPVAL, the top byte of DB_STENCILREFMASK, also what it counts up and down
+    /// by); Vulkan writes only the one value its test compares with, so that value is what is written when the test doesn't
+    /// need it (always, never) or the two agree where the masks look. Back faces take the front's operations unless the game
+    /// gave them their own (BACKFACE_ENABLE). (Before, all three writes wrote the test's value and back faces kept their own
+    /// unset operations: the grass, seen from both sides, didn't mark its pixels, and the ground's decals painted over it.)
+    fn settle_stencil(&mut self) {
+        let (control, masks, own_back) = self.stencil_words;
+        let (test, read, write, by) = (masks as u8, (masks >> 8) as u8, (masks >> 16) as u8, (masks >> 24) as u8);
+        let mut written: Option<u8> = None;
+        let mut odd = false;
+        // Keep, zero, all ones, the test's value, the operation's value, up and down to the end, invert, up and down around;
+        // the logical operations with the operation's value aren't in Vulkan (kept, and told).
+        let mut face = |w: u32| -> [u8; 3] {
+            [w, w >> 8, w >> 4].map(|v| {
+                let (op, value) = match v & 15 {
+                    0 => (0, None),
+                    1 => (1, None),
+                    2 => (2, Some(0xFF)),
+                    3 => (2, Some(test)),
+                    4 => (2, Some(by)),
+                    5 => (3, None),
+                    6 => (4, None),
+                    7 => (5, None),
+                    8 => (6, None),
+                    9 => (7, None),
+                    _ => {
+                        odd = true;
+                        (0, None)
+                    }
+                };
+                if matches!(v & 15, 5 | 6 | 8 | 9) && by != 1 {
+                    odd = true;
+                }
+                if let Some(value) = value {
+                    if written.is_some_and(|w| (w ^ value) & write != 0) {
+                        odd = true;
+                    }
+                    written = Some(value);
+                }
+                op
+            })
+        };
+        let front = face(control);
+        let back = if own_back { face(control >> 12) } else { front };
         let r = &mut self.raster;
-        (r.stencil_ref, r.stencil_read, r.stencil_write) = (front as u8, (front >> 8) as u8, (front >> 16) as u8);
+        (r.front.ops, r.back.ops, r.stencil_read, r.stencil_write) = (front, back, read, write);
+        let tests = |c: u8| c != 0 && c != 7;
+        r.stencil_ref = match written {
+            Some(value) if (value ^ test) & write != 0 => {
+                if r.stencil && (tests(r.front.compare) || tests(r.back.compare)) && (value ^ test) & read != 0 {
+                    odd = true;
+                    test
+                } else {
+                    value
+                }
+            }
+            _ => test,
+        };
+        if odd && r.stencil {
+            static TOLD: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            if TOLD.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 8 {
+                gpu::say(1, &format!("a stencil state the card can't do exactly: control {control:06x} masks {masks:08x} compares {} {}", r.front.compare, r.back.compare));
+            }
+        }
     }
     /// PA_SU_SC_MODE_CNTL.
     pub fn raster(&mut self, w: u32) {
@@ -567,13 +638,19 @@ impl Context {
     }
     fn drawn_with(&self) -> String {
         let name = |s: usize| self.stages[s].program.map_or("-".into(), |p| p.name.replace("a program ", ""));
-        let t: Vec<String> = self.colors.iter().flatten().map(|t| format!("{}{}", t.texture.name, if t.layer + t.mip > 0 { format!("[{} {}]", t.mip, t.layer) } else { String::new() })).collect();
+        let t: Vec<String> = self.colors.iter().flatten().map(|t| format!("{}{}({:?}, image {:?})", t.texture.name, if t.layer + t.mip > 0 { format!("[{} {}]", t.mip, t.layer) } else { String::new() }, t.format, std::sync::Arc::as_ptr(&t.texture.image))).collect();
         let d = self.depth.as_ref().map_or(String::new(), |t| format!(" depth {}[{}]", t.texture.name, t.layer));
         // (The blending of the targets that blend: CB_BLENDn_CONTROL, and the channel mask.)
         let b: Vec<String> = (0..8).filter(|&i| self.colors[i].is_some() && self.key.blend[i] >> 30 & 1 != 0).map(|i| format!("{i}:{:08x}", self.key.blend[i])).collect();
-        let b = if b.is_empty() { String::new() } else { format!(" blend {} mask {:08x}", b.join(" "), self.key.mask) };
+        let b = if b.is_empty() { format!(" mask {:08x} (game {:08x}{})", self.key.mask, self.mask, if self.colors_off { ", colours off" } else { "" }) } else { format!(" blend {} mask {:08x}", b.join(" "), self.key.mask) };
         let r = &self.raster;
-        let z = if self.depth.is_some() { format!(" depth test {} {:?} write {} stencil {} {:?}", r.depth_test, r.depth_compare, r.depth_write, r.stencil, r.front) } else { String::new() };
+        let z = if self.depth.is_some() {
+            let (control, masks, own_back) = self.stencil_words;
+            let back = if r.back != r.front { format!(" back {:?}", r.back) } else { String::new() };
+            format!(" depth test {} {:?} write {} stencil {} {:?}{back} value {:02x} (game: control {control:06x}{} masks {masks:08x}) cull{}{} {}", r.depth_test, r.depth_compare, r.depth_write, r.stencil, r.front, r.stencil_ref, if own_back { " with back faces" } else { "" }, if r.cull_front { " front" } else { "" }, if r.cull_back { " back" } else { "" }, if r.front_ccw { "ccw" } else { "cw" })
+        } else {
+            String::new()
+        };
         format!("{} {} to {}{d}{b}{z}", name(VERTEX), name(PIXEL), t.join(" "))
     }
 
@@ -719,6 +796,61 @@ impl Context {
                 self.key_changed = true;
             }
         }
+        // (Tests: `GNM_NO_PIXEL=<hash>,...` draws whose vertex program is one of these without a pixel program: depth alone.)
+        static NO_PIXEL: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+        let np = NO_PIXEL.get_or_init(|| std::env::var("GNM_NO_PIXEL").map(|v| v.split(',').filter(|s| !s.is_empty()).map(str::to_string).collect()).unwrap_or_default());
+        if !np.is_empty() {
+            let real = self.stages[PIXEL].program.map_or(0, |p| p as *const Program as usize);
+            let want = if np.iter().any(|h| vertex.name.contains(h.as_str())) { 0 } else { real };
+            if self.key.pixel != want {
+                self.key.pixel = want;
+                self.key_changed = true;
+            }
+        }
+        // (Tests: `GNM_PIXEL_AS=<hash>:<hash>`: draws with the first pixel program use the second instead.)
+        static PIXEL_AS: std::sync::OnceLock<Option<(u64, u64)>> = std::sync::OnceLock::new();
+        if let Some((from, to)) = *PIXEL_AS.get_or_init(|| {
+            let v = std::env::var("GNM_PIXEL_AS").ok()?;
+            let (a, b) = v.split_once(':')?;
+            Some((u64::from_str_radix(a, 16).ok()?, u64::from_str_radix(b, 16).ok()?))
+        }) {
+            if self.stages[PIXEL].program.is_some_and(|p| p.code == from) {
+                if let Some(q) = self.core.programs.by_code(to) {
+                    let want = q as *const Program as usize;
+                    if self.key.pixel != want {
+                        self.key.pixel = want;
+                        self.key_changed = true;
+                    }
+                }
+            }
+        }
+        // (`GNM_VERTEX_AS=<hash>:<hash>`: the same for the vertex program.)
+        static VERTEX_AS: std::sync::OnceLock<Option<(u64, u64)>> = std::sync::OnceLock::new();
+        if let Some((from, to)) = *VERTEX_AS.get_or_init(|| {
+            let v = std::env::var("GNM_VERTEX_AS").ok()?;
+            let (a, b) = v.split_once(':')?;
+            Some((u64::from_str_radix(a, 16).ok()?, u64::from_str_radix(b, 16).ok()?))
+        }) {
+            if vertex.code == from {
+                if let Some(q) = self.core.programs.by_code(to) {
+                    let want = q as *const Program as usize;
+                    if self.key.vertex != want {
+                        self.key.vertex = want;
+                        self.key_changed = true;
+                    }
+                }
+            }
+        }
+        let probed = crate::watch::vertex_probing(vertex);
+        if probed != (self.key.again & 4 != 0) {
+            self.key.again ^= 4;
+            self.key_changed = true;
+        }
+        let probed = self.stages[PIXEL].program.is_some_and(crate::watch::vertex_probing);
+        if probed != (self.key.again & 8 != 0) {
+            self.key.again ^= 8;
+            self.key_changed = true;
+        }
         if (self.wait || self.targets_changed || !self.in_pass) && !self.begin_pass() {
             return false;
         }
@@ -739,6 +871,26 @@ impl Context {
         let mut raster = self.raster;
         raster.depth_test &= has_depth;
         raster.stencil &= has_depth;
+        // (Tests: `GNM_DEPTH_OFF=<hash>,...` draws whose vertex program is one of these with a depth test that always passes (it
+        // still writes where the draw writes depth: Vulkan writes depth only with the test on), no stencil test and no culling, to
+        // see where their triangles land.)
+        static DEPTH_OFF: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+        let off = DEPTH_OFF.get_or_init(|| std::env::var("GNM_DEPTH_OFF").map(|v| v.split(',').filter(|s| !s.is_empty()).map(str::to_string).collect()).unwrap_or_default());
+        if !off.is_empty() && off.iter().any(|h| vertex.name.contains(h.as_str())) {
+            (raster.depth_compare, raster.stencil, raster.cull_back, raster.cull_front) = (gpu::Compare::Always, false, false, false);
+        }
+        // (`GNM_NO_CULL=<hash>,...`: no culling of faces, all else as the game sets it.)
+        static NO_CULL: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+        let nc = NO_CULL.get_or_init(|| std::env::var("GNM_NO_CULL").map(|v| v.split(',').filter(|s| !s.is_empty()).map(str::to_string).collect()).unwrap_or_default());
+        if !nc.is_empty() && nc.iter().any(|h| vertex.name.contains(h.as_str())) {
+            (raster.cull_back, raster.cull_front) = (false, false);
+        }
+        // (`GNM_DEPTH_ALWAYS=<hash>,...`: only the depth compare, made "always"; stencil and culling as the game sets them.)
+        static ALWAYS: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+        let al = ALWAYS.get_or_init(|| std::env::var("GNM_DEPTH_ALWAYS").map(|v| v.split(',').filter(|s| !s.is_empty()).map(str::to_string).collect()).unwrap_or_default());
+        if !al.is_empty() && al.iter().any(|h| vertex.name.contains(h.as_str())) {
+            raster.depth_compare = gpu::Compare::Always;
+        }
         self.place(pipeline, &raster);
         let (c, told) = (&mut self.tape, &mut self.told);
         Self::words(c, told, 0, &self.stages[VERTEX].user[..(vertex.registers as usize).max(1)]);
@@ -750,6 +902,15 @@ impl Context {
         }
         if crate::watch::on() {
             crate::watch::say(self.core, "vertices", &vertex.name, &self.stages[VERTEX].user);
+            // (And where its slots go: Sony's table of slots, as 16-bit entries; and its scratch table as handed over.)
+            let s = self.stages[VERTEX].slots;
+            if s != 0 && crate::watch::wanted(&vertex.name) {
+                // SAFETY: Sony's table of slots is 0xD8 bytes.
+                let t: Vec<String> = (0..0x6Cu64).map(|i| format!("{:04x}", unsafe { rd::<u16>(s + 2 * i) })).collect();
+                gpu::say(0, &format!("watch: slots of {} at {s:#x}: {}", vertex.name, t.join(" ")));
+                let n = unsafe { rd::<u16>(s) } as usize;
+                gpu::say(0, &format!("watch: scratch ({n} words): {:x?}", &self.stages[VERTEX].scratch[..n.min(SCRATCH)]));
+            }
         }
         true
     }
@@ -809,6 +970,13 @@ impl Context {
         let index = t.index.and_then(|(a, wide)| self.core.space.find(a).map(|(b, at)| (b, at, wide)));
         let s = State { pass: self.in_pass.then(|| self.tape.pass()), pipeline, raster: t.raster, view: t.view, topology: t.topology, index, words: t.words, known: t.known };
         self.tape.state(s);
+    }
+
+    /// (Tests: `GNM_NO_DRAW=<hash>,...` draws whose vertex program is one of these are left out, counted ones too.)
+    fn left_out(&self) -> bool {
+        static NO_DRAW: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+        let l = NO_DRAW.get_or_init(|| std::env::var("GNM_NO_DRAW").map(|v| v.split(',').filter(|s| !s.is_empty()).map(str::to_string).collect()).unwrap_or_default());
+        !l.is_empty() && self.stages[VERTEX].program.is_some_and(|v| l.iter().any(|h| v.name.contains(h.as_str())))
     }
 
     /// Where a draw's first instance stands in the registers (zero, unless the game sets it).
@@ -957,6 +1125,9 @@ impl Context {
 
     /// As many indexed draws as the card has counted, with arguments it wrote.
     pub fn draw_counted(&mut self, p: &Prepared, d: &Counted) {
+        if self.left_out() {
+            return;
+        }
         let find = |a: u64| self.core.space.find(a);
         let (Some((b, at)), Some((n, n_at)), Some((r, r_at))) = (find(d.draws), find(d.count), find(d.records)) else { return self.lose("counted draws") };
         if (self.wait || self.targets_changed || !self.in_pass) && !self.begin_pass() {
@@ -983,6 +1154,9 @@ impl Context {
 
     /// A draw whose arguments lie in memory, at an offset from where `arguments` says.
     pub fn draw_indirect(&mut self, offset: u32, indexed: bool) {
+        if self.left_out() {
+            return;
+        }
         let a = self.core.space.find(self.arguments + offset as u64);
         if !self.ready() || indexed && !self.indices() || a.is_none() {
             self.lose("a draw");
@@ -990,7 +1164,26 @@ impl Context {
         }
         let (b, at) = a.unwrap();
         self.counts.draws += 1;
-        self.step(Some((self.arguments + offset as u64, if indexed { 5 } else { 4 })), |s| format!("draw {}indirect with {}", if indexed { "indexed " } else { "" }, s.drawn_with()));
+        self.step(Some((self.arguments + offset as u64, if indexed { 5 } else { 4 })), |s| {
+            let v = &s.viewport;
+            let i = if indexed { format!(" indices at {:#x} ({} bits, {:?})", s.index, if s.wide { 32 } else { 16 }, s.topology) } else { String::new() };
+            let i = format!("{i} view {}x{} at {},{} depth {}..{} scissor {:?} {}", v.width, v.height, v.x, v.y, v.min, v.max, s.scissor, if s.scissor_on { "on" } else { "off" });
+            format!("draw {}indirect{i} with {}", if indexed { "indexed " } else { "" }, s.drawn_with())
+        });
+        // (Test: `GNM_DIRECT=<hash>:<indices>:<instances>` indexed indirect draws whose vertex program is that one drawn with
+        // these counts from the first index and instance instead of the card's arguments.)
+        static DIRECT: std::sync::OnceLock<Option<(String, u32, u32)>> = std::sync::OnceLock::new();
+        if let (true, Some((h, count, instances))) = (indexed, DIRECT.get_or_init(|| {
+            let v = std::env::var("GNM_DIRECT").ok()?;
+            let mut p = v.split(':');
+            Some((p.next()?.to_string(), p.next()?.parse().ok()?, p.next()?.parse().ok()?))
+        })) {
+            if self.stages[VERTEX].program.is_some_and(|v| v.name.contains(h.as_str())) {
+                self.tape.draw_indexed(*count, *instances, 0, 0);
+                self.stand();
+                return;
+            }
+        }
         self.tape.draw_indirect(b, at, indexed);
         self.stand();
     }
@@ -1025,7 +1218,18 @@ impl Context {
         if self.compute(What::Groups([x, y, z])) {
             self.did(|s| s.dispatched());
             self.mark(|s| format!("{x} x {y} x {z} of {}", s.stages[COMPUTE].program.map_or("-", |p| &p.name)));
-            self.step(None, |s| format!("dispatch {x} x {y} x {z} of {}", s.stages[COMPUTE].program.map_or("-", |p| &p.name)));
+            self.step(None, |s| {
+                let u = &s.stages[COMPUTE].user;
+                // (A copy of a view's 0xB00 bytes, SetViewParams: the camera's place it carries, +0x230.)
+                let from = u[0] as u64 | ((u[1] & 0xFFF) as u64) << 32;
+                let camera = if x == 11 && u[2] == 0x2c0 {
+                    let f: Vec<String> = (0..3u64).map(|i| s.core.space.read(from + 0x230 + 4 * i).map_or("?".into(), |w| format!("{:.2}", f32::from_bits(w)))).collect();
+                    format!(" camera at {}", f.join(" "))
+                } else {
+                    String::new()
+                };
+                format!("dispatch {x} x {y} x {z} of {} registers {:x?}{camera}", s.stages[COMPUTE].program.map_or("-", |p| &p.name), &u[..8])
+            });
         } else {
             self.lose("a dispatch");
         }

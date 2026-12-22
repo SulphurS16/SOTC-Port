@@ -106,6 +106,7 @@ pub fn flip(ctx: u64, buffer: i32, arg: i64) {
     let last = whole(ctx);
     super::memory::sync();
     let shown = textures::display(buffer);
+    gnm::watch::again(core());
     let w = Whole { last, uploads: core().uploads(), picture: shown.as_ref().map(|t| t.image.clone()), entry: shown.as_ref().map_or(u32::MAX, |t| t.slots.first + t.t.first_mip), buffer, arg };
     mark("the last list is ready", 0);
     crate::bytime::frame();

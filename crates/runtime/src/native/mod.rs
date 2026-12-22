@@ -89,7 +89,7 @@ pub fn start(title: Option<&str>) -> Result<(), String> {
     let core = gnm::Core::new(g, window(memory::START)..=window(memory::CARD_END))?;
     CORE.set(core).map_err(|_| "started twice")?;
     core.programs.remember(cache.with_file_name("native-images.txt"));
-    if std::env::var("SOTC_KEEP_TRANSLATIONS").map_or(true, |v| v != "0") {
+    if std::env::var("SOTC_KEEP_TRANSLATIONS").map_or(true, |v| v != "0") && !std::env::var("SOTC_NO_KILL").is_ok_and(|v| v == "1") {
         let t = std::time::Instant::now();
         core.programs.keep_translations(cache.with_file_name("native-translations.bin"));
         if let Some(k) = core.programs.translations.get() {

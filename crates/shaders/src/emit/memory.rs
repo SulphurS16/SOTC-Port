@@ -246,9 +246,17 @@ pub fn probe(tr: &mut T, i: u32, reg: Option<u16>) -> R<()> {
         let (s, z) = (tr.u(spirv::Scope::Device as u32), tr.u(0));
         e(tr.b.atomic_i_add(tr.t.u32, None, p, s, z, one))?;
         if let Some(r) = reg {
-            let v = if r >= 256 { tr.vreg(r as u32 - 256)? } else { tr.sreg(r as u32)? };
             let p = word_ptr(tr, at, 2 * i + 1)?;
-            store(tr, p, v)?;
+            if r >= 512 {
+                // (The largest magnitude over all lanes, of a vector register: infinities and NaNs above every number.)
+                let v = tr.vreg(r as u32 - 512)?;
+                let m = tr.u(0x7fff_ffff);
+                let a = e(tr.b.bitwise_and(tr.t.u32, None, v, m))?;
+                e(tr.b.atomic_u_max(tr.t.u32, None, p, s, z, a))?;
+            } else {
+                let v = if r >= 256 { tr.vreg(r as u32 - 256)? } else { tr.sreg(r as u32)? };
+                store(tr, p, v)?;
+            }
         }
         Ok(())
     })

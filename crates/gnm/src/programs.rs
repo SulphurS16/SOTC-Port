@@ -528,7 +528,13 @@ impl Programs {
                 let m = self.module(p)?;
                 let s = self.shader(p)?;
                 self.made.fetch_add(1, Relaxed);
-                self.g.compute(m, if s.wave64 { 64 } else { self.options.subgroup_size }).map_err(|e| gpu::say(2, &format!("{}: {e}", p.name))).ok()
+                let t = std::time::Instant::now();
+                let r = self.g.compute(m, if s.wave64 { 64 } else { self.options.subgroup_size }).map_err(|e| gpu::say(2, &format!("{}: {e}", p.name))).ok();
+                // (A compute pipeline the driver takes long over holds up the frame that dispatches it first: named, to find them.)
+                if t.elapsed().as_millis() >= 500 {
+                    gpu::say(1, &format!("{}: its compute pipeline took {} ms to make ({} words{})", p.name, t.elapsed().as_millis(), s.spirv.len(), if s.wave64 { ", 64 lanes" } else { "" }));
+                }
+                r
             })
             .as_ref();
         self.note(t);
@@ -539,6 +545,17 @@ impl Programs {
     pub fn with_probes(&self, p: &Program, at: &[(u32, Option<u16>)]) -> Result<Pipeline, String> {
         let s = p.source.translate(&self.options, &Variant { images: p.images.get().cloned().unwrap_or_default(), probes: at.to_vec(), ..Default::default() })?;
         self.g.compute(&self.g.module(&s.spirv)?, if s.wave64 { 64 } else { self.options.subgroup_size })
+    }
+
+    /// A program met so far, by the hash of its code (the one names show; tests).
+    pub fn by_code(&self, code: u64) -> Option<&'static Program> {
+        self.by_hash.lock().values().find(|p| p.code == code).copied()
+    }
+
+    /// A vertex program's module with probes (`watch::probe`).
+    pub fn vertex_with_probes(&self, p: &Program, at: &[(u32, Option<u16>)]) -> Result<Module, String> {
+        let s = p.source.translate(&self.options, &Variant { images: p.images.get().cloned().unwrap_or_default(), probes: at.to_vec(), ..Default::default() })?;
+        self.g.module(&s.spirv)
     }
 
     pub(crate) fn note(&self, t: std::time::Instant) {
@@ -716,7 +733,14 @@ impl Programs {
         let (v, p): (&'static Program, Option<&'static Program>) = unsafe { (&*(k.vertex as *const Program), (k.pixel as *const Program).as_ref()) };
         let t = std::time::Instant::now();
         let vs = self.shader(v).ok_or_else(|| format!("{}: no vertex program", v.name))?;
-        let vm = if k.record[0] == NO_RECORD { self.module(v) } else { self.variant(v, 0, 0, k.record[0]) };
+        let vm = if k.again & 4 != 0 {
+            // (A vertex program probed now: `watch::vertex_probing`.)
+            crate::watch::vertex_probed(self, v)
+        } else if k.record[0] == NO_RECORD {
+            self.module(v)
+        } else {
+            self.variant(v, 0, 0, k.record[0])
+        };
         let vm = vm.ok_or_else(|| format!("{}: no vertex program", v.name))?;
         // (What lies beyond the near or far plane is drawn with the depth held there.)
         let mut d = PipelineDesc { vertex: Some(vm), depth: k.depth, colors: k.colors, topology: k.topology, samples: 1, wireframe: k.lines, clamp_depth: true, ..Default::default() };
@@ -731,7 +755,14 @@ impl Programs {
                     flip |= 1 << i;
                 }
             }
-            d.pixel = if missing == 0 && flip == 0 && k.record[1] == NO_RECORD { self.module(p) } else { self.variant(p, missing, flip, k.record[1]) };
+            d.pixel = if k.again & 8 != 0 {
+                // (A pixel program probed now: `watch::vertex_probing` names any program.)
+                crate::watch::vertex_probed(self, p)
+            } else if missing == 0 && flip == 0 && k.record[1] == NO_RECORD {
+                self.module(p)
+            } else {
+                self.variant(p, missing, flip, k.record[1])
+            };
             if d.pixel.is_none() {
                 return Err(format!("{}: no pixel program", p.name));
             }
