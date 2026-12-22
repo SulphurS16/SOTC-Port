@@ -493,6 +493,28 @@ struct Second {
     waited: (usize, u64),
 }
 
+/// Every frame's length into `frames.txt` in the run's folder (`SOTC_FRAME_TIMES=1`): when it ended on the log's clock and how long
+/// it took, both in ms, to find what single slow frames had in them (the log's lines at that time).
+fn times(ms: f32) {
+    use std::io::Write;
+    static FILE: std::sync::OnceLock<Option<Mutex<std::io::BufWriter<std::fs::File>>>> = std::sync::OnceLock::new();
+    let f = FILE.get_or_init(|| {
+        (std::env::var("SOTC_FRAME_TIMES").is_ok_and(|v| v == "1"))
+            .then(|| crate::run_dir().and_then(|d| std::fs::File::create(d.join("frames.txt")).ok()))
+            .flatten()
+            .map(|f| Mutex::new(std::io::BufWriter::new(f)))
+    });
+    if let Some(f) = f {
+        let mut w = f.lock();
+        let _ = writeln!(w, "{:.3} {ms:.3}", crate::log::elapsed_ms());
+        // (Written out now and then: a run stopped from outside keeps most of it.)
+        static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        if N.fetch_add(1, Relaxed) % 1024 == 0 {
+            let _ = w.flush();
+        }
+    }
+}
+
 /// Counts a frame; a line of figures every two seconds.
 fn count(shown: Duration) {
     static S: Mutex<Option<Second>> = Mutex::new(None);
@@ -503,6 +525,7 @@ fn count(shown: Duration) {
     let waited = (p.waited.0.load(Relaxed), p.waited.1.load(Relaxed));
     let s = s.get_or_insert_with(|| Second { began: now, last: now, frames: vec![], shown: Duration::ZERO, counts: c, waited });
     s.frames.push((now - s.last).as_secs_f32() * 1e3);
+    times((now - s.last).as_secs_f32() * 1e3);
     crate::overlay::frame((now - s.last).as_secs_f32() * 1e3);
     s.last = now;
     s.shown += shown;

@@ -1809,12 +1809,18 @@ fn main() {
         } else if flip > 0 && !hang_reported && last_flip_at.elapsed() > Duration::from_secs(10) {
             hang_reported = true;
             warn!("no flip for 10 s (last flip {flip})");
+            // (Each part written out before the next: a part that blocks on a lock a stuck thread holds kept the earlier parts in the
+            // log's buffer too, run 20261222-160014.)
             thread::dump_threads("no flips");
+            crate::log::try_flush();
             // (And where each fiber put aside waits: the game's jobs run on fibers, and a job that waits for another is one.)
             info!("{}", hle::libs::fiber::report());
+            crate::log::try_flush();
             // (And the game's job queues: where each job array is, which counters jobs wait for.)
             info!("{}", jobdump::report());
+            crate::log::try_flush();
             native::report();
+            crate::log::try_flush();
             // (Where the port's own threads stand, the frame builder's above all: innermost first, as offsets in the modules;
             // `tools/profile.py` or llvm-symbolizer names them from the executable.)
             sampler::log_stacks("no flips", "");

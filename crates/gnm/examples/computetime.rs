@@ -1,13 +1,16 @@
 //! How long the driver takes to make the pipelines of compute programs: `computetime <pack> <hash>...` translates each program
 //! named (tools/unpack: `pack`) as the native renderer does and makes its pipeline, timed. Run with `GPU_COLD=1`: then no cache,
-//! the driver's own included, knows the words, as on a first start.
+//! the driver's own included, knows the words, as on a first start. `computetime <pack> every N`: every Nth compute program of the
+//! pack, and the sums.
 use gpu::Gpu;
 use shaders::{Options, Program, Stage, Variant};
 use std::time::Instant;
 
 fn main() {
     let a: Vec<String> = std::env::args().skip(1).collect();
-    let want: Vec<u64> = a[1..].iter().filter_map(|h| u64::from_str_radix(h, 16).ok()).collect();
+    let every = if a.get(1).is_some_and(|x| x == "every") { a.get(2).and_then(|n| n.parse::<usize>().ok()).unwrap_or(10).max(1) } else { 0 };
+    let want: Vec<u64> = if every > 0 { vec![] } else { a[1..].iter().filter_map(|h| u64::from_str_radix(h, 16).ok()).collect() };
+    let (mut seen, mut sums) = (0usize, (0usize, 0f32, 0f32));
     let g: &'static Gpu = Gpu::new(&[], false, None).expect("a device");
     let c = &g.caps;
     println!("{} ({})", c.name, c.driver);
@@ -34,7 +37,15 @@ fn main() {
         }
         for p in Program::all(d).into_iter().flatten() {
             let (h, head) = (shaders::program::hash(&p.code), shaders::program::hash(&p.code[..p.code.len().min(64)]));
-            if p.stage != Stage::Compute || !(want.contains(&h) || want.contains(&head)) {
+            if p.stage != Stage::Compute {
+                continue;
+            }
+            if every > 0 {
+                seen += 1;
+                if seen % every != 0 {
+                    continue;
+                }
+            } else if !(want.contains(&h) || want.contains(&head)) {
                 continue;
             }
             let t = Instant::now();
@@ -49,6 +60,10 @@ fn main() {
             let t = Instant::now();
             let m = g.module(&s.spirv).expect("a module");
             let r = g.compute(&m, if s.wave64 { 64 } else { options.subgroup_size });
+            sums = (sums.0 + 1, sums.1 + tt, sums.2 + t.elapsed().as_secs_f32() * 1000.0);
+            if every > 0 {
+                continue;
+            }
             println!(
                 "{h:016x} {} words of GCN, {} of SPIR-V: translated in {tt:.0} ms, pipeline {} in {:.0} ms",
                 p.code.len(),
@@ -58,4 +73,5 @@ fn main() {
             );
         }
     }
+    println!("{} programs: translated in {:.0} ms, pipelines made in {:.0} ms ({:.1} ms each)", sums.0, sums.1, sums.2, sums.2 / sums.0.max(1) as f32);
 }

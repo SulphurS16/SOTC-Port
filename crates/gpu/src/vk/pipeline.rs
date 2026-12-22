@@ -117,10 +117,10 @@ pub static KINDS: [std::sync::atomic::AtomicU64; 10] = [const { std::sync::atomi
 
 impl Gpu {
     pub fn module(&'static self, spirv: &[u32]) -> Result<Module, String> {
-        // `GPU_COLD=1`: as on a first start. No cache, the driver's own included, knows these words (the third one says which
-        // tool made them, nothing else).
+        // `GPU_COLD=1` (or 2): as on a first start. No cache, the driver's own included, knows these words (the third one says
+        // which tool made them, nothing else).
         static COLD: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
-        let cold = COLD.get_or_init(|| std::env::var("GPU_COLD").is_ok_and(|v| v == "1").then(|| std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| d.as_secs() as u32)));
+        let cold = COLD.get_or_init(|| std::env::var("GPU_COLD").is_ok_and(|v| v == "1" || v == "2").then(|| std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| d.as_secs() as u32)));
         let mut marked = Vec::new();
         let spirv = match cold {
             Some(n) if spirv.len() > 5 => {
@@ -143,6 +143,8 @@ impl Gpu {
         if lanes != 0 && self.caps.lanes.0 != self.caps.lanes.1 && (self.caps.lanes.0..=self.caps.lanes.1).contains(&lanes) {
             stage = stage.push_next(&mut size);
         }
+        // (NVIDIA makes them no faster when asked not to optimize, `DISABLE_OPTIMIZATION`: 72.9 against 73.5 ms each for every 25th
+        // compute program of the game with no cache knowing them, 2026-12-22.)
         let mut info = vk::ComputePipelineCreateInfo::default().stage(stage).layout(self.layout);
         let at: *mut vk::ComputePipelineCreateInfo = &mut info;
         let cache = if self.binaries.is_some() { vk::PipelineCache::null() } else { self.caches[m.shard] };

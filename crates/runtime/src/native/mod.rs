@@ -7,6 +7,7 @@ mod calls;
 mod decals;
 mod film;
 mod frame;
+mod hold;
 mod look;
 pub mod memory;
 mod own;
@@ -87,9 +88,15 @@ fn priority(ordinary: bool) {
     let _ = ordinary;
 }
 
-/// A test of a first start as a player's (`GPU_COLD=1`, see `gpu`'s `module`).
+/// A test of a first start as a player's (`GPU_COLD=1`, see `gpu`'s `module`): no cache knows the programs' words.
 fn cold() -> bool {
-    std::env::var("GPU_COLD").is_ok_and(|v| v == "1")
+    std::env::var("GPU_COLD").is_ok_and(|v| v == "1" || v == "2")
+}
+
+/// A test of a player's very first start (`GPU_COLD=2`): nothing earlier runs kept is read or added to either (the translations, the
+/// pipelines made, the compute programs dispatched, the programs' images put right).
+fn first() -> bool {
+    std::env::var("GPU_COLD").is_ok_and(|v| v == "2")
 }
 
 /// Opens the card, shows it the game's memory, makes the window (`title`; None: no window).
@@ -115,8 +122,12 @@ pub fn start(title: Option<&str>) -> Result<(), String> {
     }
     let core = gnm::Core::new(g, window(memory::START)..=window(memory::CARD_END))?;
     CORE.set(core).map_err(|_| "started twice")?;
-    core.programs.remember(cache.with_file_name("native-images.txt"));
-    if std::env::var("SOTC_KEEP_TRANSLATIONS").map_or(true, |v| v != "0") && !std::env::var("SOTC_NO_KILL").is_ok_and(|v| v == "1") {
+    if first() {
+        crate::info!("native: a very first start (GPU_COLD=2): nothing earlier runs kept is read or added to");
+    } else {
+        core.programs.remember(cache.with_file_name("native-images.txt"));
+    }
+    if std::env::var("SOTC_KEEP_TRANSLATIONS").map_or(true, |v| v != "0") && !std::env::var("SOTC_NO_KILL").is_ok_and(|v| v == "1") && !first() {
         let t = std::time::Instant::now();
         core.programs.keep_translations(cache.with_file_name("native-translations.bin"));
         if let Some(k) = core.programs.translations.get() {
@@ -124,9 +135,11 @@ pub fn start(title: Option<&str>) -> Result<(), String> {
         }
     }
     // (Made again at the start, before draws need them: places seen before don't wait for pipelines.)
-    core.programs.keep_pipelines(cache.with_file_name("native-pipelines.txt"));
-    // (And the compute programs dispatched: at a start whose driver cache is empty, those are made right after what draws name.)
-    core.programs.keep_computes(cache.with_file_name("native-computes.txt"));
+    if !first() {
+        core.programs.keep_pipelines(cache.with_file_name("native-pipelines.txt"));
+        // (And the compute programs dispatched: at a start whose driver cache is empty, those are made right after what draws name.)
+        core.programs.keep_computes(cache.with_file_name("native-computes.txt"));
+    }
     memory::hold(core)?;
     own::ready();
     // (The engine's program for "update a buffer": into the view's constants above all, where programs find their targets.)
@@ -147,7 +160,7 @@ pub fn start(title: Option<&str>) -> Result<(), String> {
 
 /// Puts our functions in place of the game's, as its code is loaded.
 pub fn install(p: &mut crate::patch::Patcher) {
-    let l = [calls::table(), textures::table(), waits::table(), memory::table(), buffers::table(), statics::table(), decals::table(), timeline::table()];
+    let l = [calls::table(), textures::table(), waits::table(), memory::table(), buffers::table(), statics::table(), decals::table(), timeline::table(), hold::table()];
     let done: usize = l.iter().map(|t| patch::install(p, t)).sum();
     // What the engine takes memory of the card's kind for although the card, with textures and programs of its own, never looks
     // at it, comes from its other heap: pixels, program code, the backend's lists for a way of culling that stays off.

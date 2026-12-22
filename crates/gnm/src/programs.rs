@@ -158,6 +158,8 @@ pub struct Programs {
     /// another (2026-12-22). With their place in the file; by their hash, that place; the file that keeps them.
     kept_computes: Mutex<Vec<(usize, &'static Program)>>,
     dispatched: Mutex<(HashMap<u64, usize>, Option<std::fs::File>)>,
+    /// How many compute programs that file named at the start.
+    listed: AtomicUsize,
     /// Compute programs whose pipelines dispatches wait for (`want`): made before anything else, the largest first. (A first start's
     /// world stood still 30 s while one of the game's workers made those of its dispatches one after another, 2026-12-22.)
     wanted: Mutex<Vec<&'static Program>>,
@@ -191,6 +193,23 @@ const LINES_PART: u8 = 2;
 /// that they don't hold the game up). On a processor other programs kept busy the helpers got next to no time while a first start's
 /// world stood still, waiting for what they were to make (2026-12-22).
 static URGENT: AtomicUsize = AtomicUsize::new(0);
+
+/// What the helpers have still to make (`Programs::computes_left`).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Left {
+    /// Compute programs the list of earlier runs named at the start (0: none, as at a very first start).
+    pub listed: usize,
+    /// Compute programs loaded that earlier runs dispatched, or that a dispatch waits for.
+    pub kept: usize,
+    /// The other compute programs loaded.
+    pub computes: usize,
+    /// The other programs in line: translations and parts.
+    pub others: usize,
+}
+
+/// Compute programs a helper has taken from its lines and is making (`Programs::computes_left`): those earlier runs dispatched or a
+/// dispatch waits for, and the others.
+static COMPUTING: [AtomicUsize; 2] = [AtomicUsize::new(0), AtomicUsize::new(0)];
 
 /// When the first program was loaded; how many helpers are at work; how many programs there were when all being ready was last
 /// told (`Programs::ready`).
@@ -228,6 +247,7 @@ impl Programs {
             computes: Mutex::default(),
             kept_computes: Mutex::default(),
             dispatched: Mutex::default(),
+            listed: AtomicUsize::new(0),
             wanted: Mutex::default(),
             more: Condvar::new(),
             known: RwLock::default(),
@@ -340,6 +360,8 @@ impl Programs {
                 }
                 raised = urgent;
             }
+            // (A compute program taken from the lines below is counted until it is made: `computes_left`.)
+            let mut counted = None;
             let p = {
                 let mut q = self.queue.lock();
                 loop {
@@ -351,6 +373,8 @@ impl Programs {
                         i.map(|i| l.swap_remove(i))
                     };
                     if let Some(p) = wanted {
+                        COMPUTING[0].fetch_add(1, Relaxed);
+                        counted = Some(0);
                         break p;
                     }
                     let planned = self.slots.lock().pop_front();
@@ -377,6 +401,8 @@ impl Programs {
                         i.map(|i| l.swap_remove(i).1)
                     };
                     if let Some(p) = kept {
+                        COMPUTING[0].fetch_add(1, Relaxed);
+                        counted = Some(0);
                         break p;
                     }
                     let compute = {
@@ -389,6 +415,8 @@ impl Programs {
                         }
                     };
                     if let Some(p) = compute {
+                        COMPUTING[1].fetch_add(1, Relaxed);
+                        counted = Some(1);
                         break p;
                     }
                     // (With the pipeline caches read at the start, the store's pipelines are found there quickly and come before
@@ -427,6 +455,9 @@ impl Programs {
                 // (The part of its kind made ahead, where pipelines are joined from parts.)
                 s => self.module(p).is_some_and(|m| !self.g.caps.parts || self.part(m, if s == Stage::Pixel { PIXEL_PART } else { FRONT_PART }).is_some()),
             };
+            if let Some(i) = counted {
+                COMPUTING[i].fetch_sub(1, Relaxed);
+            }
         }
     }
 
@@ -444,7 +475,42 @@ impl Programs {
     }
 
     pub fn waiting(&self) -> usize {
-        self.queue.lock().len() + self.computes.lock().len() + self.kept_computes.lock().len() + self.wanted.lock().len()
+        // (One lock at a time: a guard taken in an expression is held to the end of the statement, and the helpers take the queue's
+        // lock before the lines'. Taken the other way round, four at once, they deadlocked with the game's thread, 2026-12-22.)
+        let queue = self.queue.lock().len();
+        let computes = self.computes.lock().len();
+        let kept = self.kept_computes.lock().len();
+        let wanted = self.wanted.lock().len();
+        queue + computes + kept + wanted
+    }
+
+    /// What the helpers have still to make of the programs loaded: compute programs earlier runs dispatched (or a dispatch waits
+    /// for), the other compute programs, the other programs in line (translations, parts); and how many compute programs the list
+    /// of earlier runs named at the start. A place's frames wait for the compute pipelines its dispatches need: the game's loading
+    /// screen is held while they aren't made (the runtime's `native::hold`).
+    pub fn computes_left(&self) -> Left {
+        // (One lock at a time, as in `waiting`: held together and in this order they deadlocked the game's update thread with a
+        // helper holding the queue's lock, run 20261222-160014.)
+        let kept = self.kept_computes.lock().len();
+        let wanted = self.wanted.lock().len();
+        let computes = self.computes.lock().len();
+        let others = self.queue.lock().len();
+        Left {
+            listed: self.listed.load(Relaxed),
+            kept: kept + wanted + COMPUTING[0].load(Relaxed),
+            computes: computes + COMPUTING[1].load(Relaxed),
+            others,
+        }
+    }
+
+    /// Something waits for the helpers as a whole (the loading screen held for them): they run at an ordinary priority meanwhile.
+    pub fn hurry(&self, on: bool) {
+        if on {
+            URGENT.fetch_add(1, Relaxed);
+        } else {
+            URGENT.fetch_sub(1, Relaxed);
+        }
+        // (Each helper looks at it when it takes its next piece of work: a sleeping one needs nothing.)
     }
 
     /// Reads which compute programs earlier runs dispatched, to make them first (`kept_computes`); new ones go there.
@@ -455,6 +521,7 @@ impl Programs {
             let n = d.0.len();
             d.0.entry(h).or_insert(n);
         }
+        self.listed.store(d.0.len(), Relaxed);
         d.1 = std::fs::OpenOptions::new().append(true).create(true).open(&file).map_err(|e| gpu::say(1, &format!("compute programs dispatched can't be kept: {e}"))).ok();
     }
 

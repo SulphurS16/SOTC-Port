@@ -293,8 +293,8 @@ impl Gpu {
             const MEET: &CStr = c"VK_KHR_shader_maximal_reconvergence";
             const LAYOUT: &CStr = c"VK_KHR_unified_image_layouts";
             let (meet, layout) = (dhas(MEET) && !without("reconverge"), dhas(LAYOUT) && !without("layout"));
-            // (`GPU_COLD=1` tries a first start: nothing kept is used.)
-            let keep = dhas(binary::NAME) && dhas(khr::maintenance5::NAME) && std::env::var("GPU_BINARIES").is_ok_and(|v| v == "1") && !std::env::var("GPU_COLD").is_ok_and(|v| v == "1");
+            // (`GPU_COLD=1` or 2 tries a first start: nothing kept is used.)
+            let keep = dhas(binary::NAME) && dhas(khr::maintenance5::NAME) && std::env::var("GPU_BINARIES").is_ok_and(|v| v == "1") && !std::env::var("GPU_COLD").is_ok_and(|v| v == "1" || v == "2");
             let (mut f_binary, mut f_m5) = (Switch::new(binary::FEATURES), Switch::new(1000470000));
             // (Structures this version of the bindings doesn't know: put in front of the chain by hand.)
             let mut chain = f2.p_next;
