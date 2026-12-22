@@ -152,11 +152,12 @@ pub struct Programs {
     /// dispatch whose pipeline isn't made waits for it while the frame stands still (one took NVIDIA 23 s, 2026-12-22), and behind
     /// the store's thousands of pipelines at a start whose caches the driver had let go they came too late.
     computes: Mutex<Vec<&'static Program>>,
-    /// Compute programs earlier runs dispatched (`keep_computes`), made right after the pipelines draws name, the largest first: at a
-    /// start whose driver cache is empty the frame waits for each one its dispatches need, and the world stood still 30 s and more
-    /// while one of the game's workers made them one after another (2026-12-22). By their hash; the file that keeps them.
-    kept_computes: Mutex<Vec<&'static Program>>,
-    dispatched: Mutex<(HashSet<u64>, Option<std::fs::File>)>,
+    /// Compute programs earlier runs dispatched (`keep_computes`), made right after the pipelines draws name, in the order they were
+    /// first dispatched (the order a frame's dispatches will want them in): at a start whose driver cache is empty the frame waits
+    /// for each one its dispatches need, and the world stood still 30 s and more while one of the game's workers made them one after
+    /// another (2026-12-22). With their place in the file; by their hash, that place; the file that keeps them.
+    kept_computes: Mutex<Vec<(usize, &'static Program)>>,
+    dispatched: Mutex<(HashMap<u64, usize>, Option<std::fs::File>)>,
     /// Compute programs whose pipelines dispatches wait for (`want`): made before anything else, the largest first. (A first start's
     /// world stood still 30 s while one of the game's workers made those of its dispatches one after another, 2026-12-22.)
     wanted: Mutex<Vec<&'static Program>>,
@@ -308,8 +309,11 @@ impl Programs {
                 drop(l);
                 if p.source.stage == Stage::Compute && compute_first() {
                     // (Those earlier runs dispatched before the others.)
-                    let kept = self.dispatched.lock().0.contains(&h);
-                    if kept { self.kept_computes.lock() } else { self.computes.lock() }.push(p);
+                    let kept = self.dispatched.lock().0.get(&h).copied();
+                    match kept {
+                        Some(i) => self.kept_computes.lock().push((i, p)),
+                        None => self.computes.lock().push(p),
+                    }
                     // (Under the queue's lock, so that no helper misses it on its way to sleep.)
                     let _q = self.queue.lock();
                     self.more.notify_one();
@@ -369,8 +373,8 @@ impl Programs {
                     }
                     let kept = {
                         let mut l = self.kept_computes.lock();
-                        let i = (0..l.len()).max_by_key(|&i| l[i].source.code.len());
-                        i.map(|i| l.swap_remove(i))
+                        let i = (0..l.len()).min_by_key(|&i| l[i].0);
+                        i.map(|i| l.swap_remove(i).1)
                     };
                     if let Some(p) = kept {
                         break p;
@@ -446,7 +450,11 @@ impl Programs {
     /// Reads which compute programs earlier runs dispatched, to make them first (`kept_computes`); new ones go there.
     pub fn keep_computes(&self, file: std::path::PathBuf) {
         let mut d = self.dispatched.lock();
-        d.0 = std::fs::read_to_string(&file).unwrap_or_default().lines().filter_map(|l| u64::from_str_radix(l.trim(), 16).ok()).collect();
+        let read = std::fs::read_to_string(&file).unwrap_or_default();
+        for h in read.lines().filter_map(|l| u64::from_str_radix(l.trim(), 16).ok()) {
+            let n = d.0.len();
+            d.0.entry(h).or_insert(n);
+        }
         d.1 = std::fs::OpenOptions::new().append(true).create(true).open(&file).map_err(|e| gpu::say(1, &format!("compute programs dispatched can't be kept: {e}"))).ok();
     }
 
@@ -456,7 +464,9 @@ impl Programs {
             return;
         }
         let mut d = self.dispatched.lock();
-        if d.0.len() < 100_000 && d.0.insert(p.hash) {
+        let n = d.0.len();
+        if n < 100_000 && !d.0.contains_key(&p.hash) {
+            d.0.insert(p.hash, n);
             if let Some(f) = d.1.as_mut() {
                 let _ = std::io::Write::write_all(f, format!("{:016x}\n", p.hash).as_bytes());
             }

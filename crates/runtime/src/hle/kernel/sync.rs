@@ -882,6 +882,22 @@ impl GEventFlag {
     }
 }
 
+/// (Diagnosing hangs, `SOTC_WAKE_ON_STALL=1`) sets for each waiting thread whose name begins with `prefix` the bits it waits for, as
+/// if what it waits for had come: the game's job workers sleep on such flags until there is work. Returns how many were woken.
+pub fn wake_waiters(prefix: &str) -> usize {
+    let mut n = 0;
+    for f in FLAGS.lock().iter() {
+        let mut s = f.st.lock();
+        let want: Vec<u64> = s.waiters.iter().filter(|w| w.outcome.is_none() && crate::thread::guest_name(w.thread).is_some_and(|x| x.starts_with(prefix))).map(|w| w.pat).collect();
+        for p in want {
+            s.bits |= p;
+            n += 1;
+        }
+        f.release(&mut s);
+    }
+    n
+}
+
 /// Logs each event flag that has waiters: bits and what each waiter needs.
 pub fn dump_event_flags() {
     let mut out = String::from("event flags with waiters:");

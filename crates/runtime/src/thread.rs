@@ -124,6 +124,11 @@ fn hle_span(t: &GuestThread) {
     }
 }
 
+/// A guest thread's name by its id (diagnosing hangs).
+pub fn guest_name(id: u64) -> Option<String> {
+    THREADS.lock().iter().find(|t| t.id as u64 == id).map(|t| t.name().to_string())
+}
+
 /// Logs every guest thread with the HLE call it is in (diagnosing hangs).
 pub fn dump_threads(why: &str) {
     let now = unsafe { core::arch::x86_64::_rdtsc() };

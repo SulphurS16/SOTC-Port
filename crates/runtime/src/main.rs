@@ -1804,10 +1804,18 @@ fn main() {
             hang_reported = true;
             warn!("no flip for 10 s (last flip {flip})");
             thread::dump_threads("no flips");
+            // (And where each fiber put aside waits: the game's jobs run on fibers, and a job that waits for another is one.)
+            info!("{}", hle::libs::fiber::report());
             native::report();
             // (Where the port's own threads stand, the frame builder's above all: innermost first, as offsets in the modules;
             // `tools/profile.py` or llvm-symbolizer names them from the executable.)
             sampler::log_stacks("no flips", "");
+            // (Diagnosing the starts that hung while loading: whether waking the game's sleeping job workers lets the game go on,
+            // which would mean a wake-up was lost, not a start condition never met.)
+            if std::env::var("SOTC_WAKE_ON_STALL").is_ok_and(|v| v == "1") {
+                let n = hle::kernel::sync::wake_waiters("BPE JobWorkerThread");
+                warn!("no flips: {n} sleeping job workers woken (SOTC_WAKE_ON_STALL)");
+            }
         }
         if ticks % 8 == 0 && exception::break_stats_enabled() {
             exception::dump_break_stats();
