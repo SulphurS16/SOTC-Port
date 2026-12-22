@@ -302,7 +302,7 @@ impl Program {
 impl Variant {
     /// A hash of what makes the variant (None: one with probes, which isn't kept).
     pub fn fingerprint(&self) -> Option<u64> {
-        if !self.probes.is_empty() {
+        if !self.probes.is_empty() || !self.probe_sets.is_empty() {
             return None;
         }
         let mut h = Fnv::default();

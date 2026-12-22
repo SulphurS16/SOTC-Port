@@ -18,7 +18,7 @@ fn main() {
             shown += 1;
             if list { println!("{h:016x} {name} [{i}] {:?} {} words, {} user registers, inputs {:?} exports {:?}", p.stage, p.code.len(), p.user_registers(), p.pixel_inputs.len(), p.exports.len()); continue; }
             if which.is_some_and(|w| w != i) { continue; }
-            println!("==== {name} [{i}] {h:016x} {:?}: {} words, embedded {} words", p.stage, p.code.len(), p.embedded.len());
+            println!("==== {name} [{i}] {h:016x} (head {:016x}) {:?}: {} words, embedded {} words", shaders::program::hash(&p.code[..p.code.len().min(64)]), p.stage, p.code.len(), p.embedded.len());
             println!("registers {:x?}", p.registers);
             println!("usage {:?}", p.usage);
             if p.stage == Stage::Pixel { for x in &p.pixel_inputs { println!("  input {x:?}"); } }

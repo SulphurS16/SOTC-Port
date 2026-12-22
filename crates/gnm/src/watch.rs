@@ -18,6 +18,10 @@ pub fn ask(name: &str, runs: u32, words: u32) {
 pub struct Probe {
     pub name: String,
     pub at: Vec<(u32, Option<u16>)>,
+    /// Only lanes whose vector registers hold these values (`Variant::probe_lanes`).
+    pub lanes: Vec<(u16, u32)>,
+    /// Registers given values before places (`Variant::probe_sets`).
+    pub sets: Vec<(u32, u16, u32)>,
     pipeline: std::sync::OnceLock<Option<gpu::Pipeline>>,
     /// A vertex program's translation with the probes, for the draws' pipelines (`vertex_probed`).
     vertex: std::sync::OnceLock<Option<gpu::Module>>,
@@ -26,12 +30,12 @@ static PROBE: Mutex<Option<&'static Probe>> = Mutex::new(None);
 pub static PROBING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Runs compute programs whose name has `name` in it with probes from now on (empty: stops). `at`: places, each with a register
-/// to keep.
-pub fn probe(core: &Core, name: &str, at: Vec<(u32, Option<u16>)>) {
+/// to keep; `lanes`: only lanes whose vector registers hold these values.
+pub fn probe(core: &Core, name: &str, at: Vec<(u32, Option<u16>)>, lanes: Vec<(u16, u32)>, sets: Vec<(u32, u16, u32)>) {
     // SAFETY: the probes' buffer, mapped.
     unsafe { std::ptr::write_bytes(core.space.probes.ptr(), 0, core.space.probes.size as usize) };
     let on = !name.is_empty();
-    *PROBE.lock() = on.then(|| &*Box::leak(Box::new(Probe { name: name.to_string(), at, pipeline: Default::default(), vertex: Default::default() })));
+    *PROBE.lock() = on.then(|| &*Box::leak(Box::new(Probe { name: name.to_string(), at, lanes, sets, pipeline: Default::default(), vertex: Default::default() })));
     PROBING.store(on, Release);
 }
 /// The pipeline with probes of a program that is probed now.
@@ -40,7 +44,7 @@ pub fn probed(core: &Core, p: &crate::programs::Program) -> Option<&'static gpu:
     if !p.name.contains(&x.name) {
         return None;
     }
-    x.pipeline.get_or_init(|| core.programs.with_probes(p, &x.at).map_err(|e| gpu::say(2, &format!("probes: {e}"))).ok()).as_ref()
+    x.pipeline.get_or_init(|| core.programs.with_probes(p, &x.at, &x.lanes, &x.sets).map_err(|e| gpu::say(2, &format!("probes: {e}"))).ok()).as_ref()
 }
 /// Whether a vertex program is probed now (its draws then get pipelines of their own: `Key::again` bit 2).
 pub fn vertex_probing(p: &crate::programs::Program) -> bool {
@@ -52,7 +56,7 @@ pub fn vertex_probed(programs: &crate::programs::Programs, p: &crate::programs::
     if !p.name.contains(&x.name) {
         return None;
     }
-    x.vertex.get_or_init(|| programs.vertex_with_probes(p, &x.at).map_err(|e| gpu::say(2, &format!("probes: {e}"))).ok()).as_ref()
+    x.vertex.get_or_init(|| programs.vertex_with_probes(p, &x.at, &x.lanes, &x.sets).map_err(|e| gpu::say(2, &format!("probes: {e}"))).ok()).as_ref()
 }
 
 /// What the probes counted and kept since.

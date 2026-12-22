@@ -43,16 +43,39 @@ pub fn control(line: &str) {
                 for l in gnm::watch::probes(core()) {
                     crate::info!("native: probe {l}");
                 }
-                gnm::watch::probe(core(), "", vec![]);
+                gnm::watch::probe(core(), "", vec![], vec![], vec![]);
             }
             Some(name) => {
-                let at = w.filter_map(|x| {
+                // (`@vN=VALUE`: only lanes whose register vN holds VALUE, decimal or 0x hex: one pixel, say.)
+                let items: Vec<&str> = w.collect();
+                let lanes: Vec<(u16, u32)> = items
+                    .iter()
+                    .filter_map(|x| {
+                        let (r, v) = x.strip_prefix("@v")?.split_once('=')?;
+                        let v = if let Some(h) = v.strip_prefix("0x") { u32::from_str_radix(h, 16).ok()? } else { v.parse().ok()? };
+                        Some((r.parse().ok()?, v))
+                    })
+                    .collect();
+                // (`!PC:vN=VALUE` or `!PC:sN=VALUE`: that register is given VALUE before the instruction at PC, a float when it
+                // has a point, else decimal or 0x hex.)
+                let sets: Vec<(u32, u16, u32)> = items
+                    .iter()
+                    .filter_map(|x| {
+                        let (pc, rest) = x.strip_prefix('!')?.split_once(':')?;
+                        let (r, v) = rest.split_once('=')?;
+                        let n: u16 = r[1..].parse().ok()?;
+                        let reg = if r.starts_with('v') { 256 + n } else { n };
+                        let bits = if v.contains('.') { v.parse::<f32>().ok()?.to_bits() } else if let Some(h) = v.strip_prefix("0x") { u32::from_str_radix(h, 16).ok()? } else { v.parse().ok()? };
+                        Some((u32::from_str_radix(pc.trim_start_matches("0x"), 16).ok()?, reg, bits))
+                    })
+                    .collect();
+                let at = items.iter().copied().filter(|x| !x.starts_with('@') && !x.starts_with('!')).filter_map(|x| {
                     let (p, r) = x.split_once(':').map_or((x, None), |(p, r)| (p, Some(r)));
                     // (`v`N: a vector register of one lane; `s`N: a scalar one; `a`N: the largest magnitude of vN over all lanes.)
                     let r = r.and_then(|r| Some(r[1..].parse::<u16>().ok()? + if r.starts_with('a') { 512 } else if r.starts_with('v') { 256 } else { 0 }));
                     Some((u32::from_str_radix(p.trim_start_matches("0x"), 16).ok()?, r))
                 });
-                gnm::watch::probe(core(), name, at.collect());
+                gnm::watch::probe(core(), name, at.collect(), lanes, sets);
             }
         },
         // peek ADDRESS [words]: memory the card shares, as it stands now.
@@ -478,6 +501,9 @@ fn write(l: Vec<Taken>) {
                 }
                 out.push(255);
             }
+            // (And the texels as they are, rows packed: integer targets, which the picture can't show, compared with the old
+            // renderer's `dumpraw`.)
+            let _ = std::fs::write(dir.join(format!("look_{}.bin", t.name)), s);
             let f = dir.join(format!("look_{}.png", t.name));
             match std::fs::write(&f, crate::gpu::texdump::png(t.w, t.h, &out)) {
                 Ok(()) => crate::info!("native: written {}", f.display()),

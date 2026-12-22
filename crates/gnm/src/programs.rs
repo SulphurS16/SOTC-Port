@@ -704,8 +704,8 @@ impl Programs {
     }
 
     /// A compute program's pipeline with probes in it, for looking for faults.
-    pub fn with_probes(&self, p: &Program, at: &[(u32, Option<u16>)]) -> Result<Pipeline, String> {
-        let s = p.source.translate(&self.options, &Variant { images: p.images.get().cloned().unwrap_or_default(), probes: at.to_vec(), ..Default::default() })?;
+    pub fn with_probes(&self, p: &Program, at: &[(u32, Option<u16>)], lanes: &[(u16, u32)], sets: &[(u32, u16, u32)]) -> Result<Pipeline, String> {
+        let s = p.source.translate(&self.options, &Variant { images: p.images.get().cloned().unwrap_or_default(), probes: at.to_vec(), probe_lanes: lanes.to_vec(), probe_sets: sets.to_vec(), ..Default::default() })?;
         self.g.compute(&self.g.module(&s.spirv)?, if s.wave64 { 64 } else { self.options.subgroup_size })
     }
 
@@ -715,8 +715,8 @@ impl Programs {
     }
 
     /// A vertex program's module with probes (`watch::probe`).
-    pub fn vertex_with_probes(&self, p: &Program, at: &[(u32, Option<u16>)]) -> Result<Module, String> {
-        let s = p.source.translate(&self.options, &Variant { images: p.images.get().cloned().unwrap_or_default(), probes: at.to_vec(), ..Default::default() })?;
+    pub fn vertex_with_probes(&self, p: &Program, at: &[(u32, Option<u16>)], lanes: &[(u16, u32)], sets: &[(u32, u16, u32)]) -> Result<Module, String> {
+        let s = p.source.translate(&self.options, &Variant { images: p.images.get().cloned().unwrap_or_default(), probes: at.to_vec(), probe_lanes: lanes.to_vec(), probe_sets: sets.to_vec(), ..Default::default() })?;
         self.g.module(&s.spirv)
     }
 

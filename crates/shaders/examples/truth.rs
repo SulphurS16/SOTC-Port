@@ -1,5 +1,5 @@
 //! Compares what the translator takes images for with what the old renderer met in play (its pipeline manifest):
-//!   truth <pipeline-manifest.bin> [--list]
+//!   truth <pipeline-manifest.bin> [--list] [--show <head>]
 use gcn::translate::spec_io::Reader;
 use gcn::translate::{ImageDim, NumClass, ResSpec, Spec};
 use shaders::{Class, Shape};
@@ -10,6 +10,8 @@ mod pack;
 fn main() {
     let a: Vec<String> = std::env::args().skip(1).collect();
     let list = a.iter().any(|x| x == "--list");
+    // (`--show <head>`: every image instruction of that program, the head as `look` prints it.)
+    let show = a.iter().position(|x| x == "--show").and_then(|i| a.get(i + 1)).and_then(|h| u64::from_str_radix(h, 16).ok());
     let data = std::fs::read(&a[0]).unwrap();
     let mut r = Reader(&data);
     r.bytes(8).unwrap();
@@ -54,7 +56,7 @@ fn main() {
     for ((h, pc), (s, c, ms, mc, n, st)) in &seen {
         let e = t.entry((format!("{s:?} {c:?}{}", if *st { " written" } else { "" }), format!("{ms:?} {mc:?}"))).or_insert((0, format!("{h:016x} {pc:#x} {n}")));
         e.0 += 1;
-        if list && (s, c) != (ms, mc) { println!("{h:016x} {pc:#x} {n}: is {s:?} {c:?}, taken for {ms:?} {mc:?}"); }
+        if (list && (s, c) != (ms, mc)) || show == Some(*h) { println!("{h:016x} {pc:#x} {n}: is {s:?} {c:?}, taken for {ms:?} {mc:?}"); }
     }
     for ((is, taken), (n, e)) in &t { println!("{:7} is {is:24} taken for {taken:16} {} e.g. {e}", n, if is.trim_end_matches(" written") == taken { "  " } else { "X " }); }
     println!("formats read through buffer_load_format:");

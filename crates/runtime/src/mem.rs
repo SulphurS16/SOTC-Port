@@ -34,7 +34,9 @@ pub fn is_guest(addr: u64, len: u64) -> bool {
 }
 /// Whether [addr, addr+len) is committed, readable host memory (guest memory
 /// or not: guest thread stacks are host allocations). For pointers inside
-/// structures the title passes, before following them.
+/// structures the title passes, before following them. Slow on guest memory:
+/// about 2 to 3 ms a call in a running game (`jobdump`, 2026-12-22: one call
+/// per field made a dump take 13 s), so check a structure once, not each read.
 pub fn readable(addr: u64, len: u64) -> bool {
     let Some(end) = addr.checked_add(len) else { return false };
     if addr < 0x10000 {

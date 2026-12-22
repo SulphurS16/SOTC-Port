@@ -1551,6 +1551,12 @@ fn translate_inst(tr: &mut T, ins: &Inst) -> R<()> {
             memory::probe(tr, i as u32, reg)?;
         }
     }
+    for (pc, reg, v) in tr.variant.probe_sets.clone() {
+        if pc == ins.pc {
+            let k = tr.u(v);
+            if reg >= 256 { tr.set_vreg(reg as u32 - 256, k)? } else { tr.set_sreg(reg as u32, k)? }
+        }
+    }
     match ins.enc {
         Enc::Sop2 | Enc::Sop1 | Enc::Sopc | Enc::Sopk | Enc::Sopp => alu::scalar(tr, ins),
         Enc::Vop1 | Enc::Vop2 | Enc::Vopc | Enc::Vop3 => alu::vector(tr, ins),

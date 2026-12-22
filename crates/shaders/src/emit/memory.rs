@@ -242,7 +242,12 @@ pub fn record(tr: &mut T, r: u32, n: Word) -> R<Word> {
 
 /// Counts the lanes at work here in word 2 * `i` of the probes' buffer, and keeps a register of one of them in the next.
 pub fn probe(tr: &mut T, i: u32, reg: Option<u16>) -> R<()> {
-    let act = tr.active()?;
+    let mut act = tr.active()?;
+    for (r, v) in tr.variant.probe_lanes.clone() {
+        let (x, k) = (tr.vreg(r as u32)?, tr.u(v));
+        let same = e(tr.b.i_equal(tr.t.bool_, None, x, k))?;
+        act = e(tr.b.logical_and(tr.t.bool_, None, act, same))?;
+    }
     super::lanes::guarded(tr, act, &mut |tr| {
         let row = global(tr, crate::ROW_IMAGES)?;
         let v = e(tr.b.vector_shuffle(tr.t.v2u, None, row, row, [2, 3]))?;

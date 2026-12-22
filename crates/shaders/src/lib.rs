@@ -98,6 +98,12 @@ pub struct Variant {
     /// For looking for faults: before the instruction at each of these places (bytes) count the lanes at work, and keep a
     /// register (from 256 on a vector register) of one of them. Two words each in the buffer `ROW_IMAGES` names in words 2, 3.
     pub probes: Vec<(u32, Option<u16>)>,
+    /// The probes count and keep only lanes whose vector registers hold these values (register, value), all of them: one pixel
+    /// of a compute program that keeps its coordinates in registers, say.
+    pub probe_lanes: Vec<(u16, u32)>,
+    /// For looking for faults: before the instruction at each place (bytes) a register (from 256 on a vector register, of every
+    /// active lane) is given a value, to see what a value changes downstream.
+    pub probe_sets: Vec<(u32, u16, u32)>,
 }
 
 pub use emit::{ANY, How, ImageUse, Reach, Source, Touch};
