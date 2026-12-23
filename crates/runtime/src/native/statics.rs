@@ -9,7 +9,7 @@
 //! (`shaders::Variant::record`).
 
 use super::calls::{self, of};
-use super::own::{COMPACT, GATHER, address};
+use super::own::{COMPACT, GATHER, GATHERS, address};
 use super::patch::{base, own, rd, wr};
 use super::core;
 use gnm::shaders::{How, Touch};
@@ -413,12 +413,32 @@ fn plan(params: u64, epoch: u64, l: &[(u64, u64, usize, usize)], passes: std::op
     let touches = [written(counts, 4, 0, counter as u64), written(draws, 20, first, next as u64), written(records, 8, first, next as u64)];
     let (Some(counts), Some(draws), Some(records)) = (address(counts), address(draws), address(records)) else { return Err("no address for its draws".into()) };
     x.barrier();
+    // (All sections in one dispatch, from a table: one each, the card spent more starting them than on their work, some 0.3 ms
+    // a frame at the plain, 2026-12-23. `native gather each`: one each again, to compare.)
+    let one = GATHERS.pipeline().filter(|_| !EACH.load(Relaxed));
+    let mut table: Vec<[u32; 12]> = vec![];
+    let mut reads = vec![];
+    let mut most = 0;
     for &(section, bits, pass, kind) in l {
         let Some(s) = w.sections.get(&section).filter(|s| !s.shares[kind].is_empty()) else { continue };
         let read = Touch::Memory { from: bits, to: bits + s.fragments.div_ceil(32) as u64 * 4, how: How::Read };
         let (Some(bits), Some(f), Some(b), Some(t)) = (address(bits), address(s.records), address(s.buckets[kind]), address(places[pass - passes.start])) else { continue };
+        if one.is_some() {
+            table.push([bits[0], bits[1], f[0], f[1], b[0], b[1], t[0], t[1], s.fragments, kind as u32, 0, 0]);
+            reads.push(read);
+            most = most.max(s.fragments.div_ceil(32 * 64));
+            continue;
+        }
         let words = [bits[0], bits[1], f[0], f[1], b[0], b[1], t[0], t[1], counts[0], counts[1], draws[0], draws[1], records[0], records[1], s.fragments, kind as u32];
         x.run("static draws", p, &words, [s.fragments.div_ceil(32 * 64), 1, 1], &[read, touches[0], touches[1], touches[2]]);
+    }
+    if let (Some(one), false) = (one, table.is_empty()) {
+        let at = frames.take(table.len() as u64 * 48, 16).ok_or("no memory for a frame's table of sections")?;
+        // SAFETY: memory of this frame, ours alone, room for the table.
+        unsafe { std::ptr::copy_nonoverlapping(table.as_ptr() as *const u32, at as *mut u32, table.len() * 12) };
+        let a = address(at).ok_or("no address for the table of sections")?;
+        reads.extend_from_slice(&touches);
+        x.run("static draws", one, &[a[0], a[1], counts[0], counts[1], draws[0], draws[1], records[0], records[1]], [most, table.len() as u32, 1], &reads);
     }
     // Where the card makes the commands of the buckets itself (`gnm::generated`): each pass's lists, from templates written
     // now, once the counts are in. (Here, in the list of the culling, and not when the pass is recorded: this list may go to the
@@ -518,6 +538,10 @@ mod trial {
 }
 
 // --- Drawing --------------------------------------------------------------------------------------------------------------------
+
+/// A dispatch for each section of the static world culled, as before 2026-12-23 (`native gather each`; `native gather one`
+/// back), to compare.
+pub static EACH: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Whether the next passes tell what they draw.
 static TELL: AtomicU64 = AtomicU64::new(0);
@@ -619,6 +643,15 @@ extern "sysv64" fn draw_pass(_world: u64, list: u64, params: u64, pass: u64) {
                 let with_raster = l.iter().collect::<std::collections::HashSet<_>>().len();
                 let changes = l.windows(2).filter(|w| w[0].0 != w[1].0).count();
                 let groups = plan.buckets.iter().filter_map(|x| x.0.prepared[pass as usize].lock().as_ref().map(|p| p.1.group())).collect::<std::collections::HashSet<_>>().len();
+                // (Which of them need their pixel programs where nothing but depth is drawn: those that kill fragments or export
+                // depth.)
+                let progs: Vec<(u64, Option<(u64, u32)>)> = plan.buckets.iter().filter_map(|x| x.0.prepared[pass as usize].lock().as_ref().map(|p| p.1.programs())).collect();
+                let vertex = progs.iter().map(|x| x.0).collect::<std::collections::HashSet<_>>().len();
+                let pixel = progs.iter().filter_map(|x| x.1.map(|p| p.0)).collect::<std::collections::HashSet<_>>().len();
+                let kill = progs.iter().filter(|x| x.1.is_some_and(|p| p.1 & 0x40 != 0)).count();
+                let depth = progs.iter().filter(|x| x.1.is_some_and(|p| p.1 & 1 != 0)).count();
+                let plain_vertex = progs.iter().filter(|x| x.1.is_none_or(|p| p.1 & 0x41 == 0)).map(|x| x.0).collect::<std::collections::HashSet<_>>().len();
+                crate::info!("native: static pass {pass:#x}: {} buckets, {vertex} vertex programs, {pixel} pixel programs; {kill} may kill fragments, {depth} export depth; the others ({}) have {plain_vertex} vertex programs", progs.len(), progs.iter().filter(|x| x.1.is_none_or(|p| p.1 & 0x41 == 0)).count());
                 crate::info!("native: static pass {pass:#x}: {} prepared, {pipelines} pipelines ({with_raster} with their raster states), {changes} changes of pipeline, {groups} groups alike but for their programs", l.len());
             }
             // (How many of them the card found something for: its counters copied where the processor can read them.)

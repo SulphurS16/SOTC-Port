@@ -225,6 +225,10 @@ impl Prepared {
     pub fn sameness(&self) -> (usize, String) {
         (self.pipeline as *const Planned as usize, format!("{:?}", self.raster))
     }
+    /// Its pipeline's programs (diagnostics, `Planned::programs`).
+    pub fn programs(&self) -> (u64, Option<(u64, u32)>) {
+        self.pipeline.programs()
+    }
     /// Everything but the programs, as a number: draws alike in it can be drawn by commands the card makes itself (one set of
     /// pipelines, the state set once).
     pub fn group(&self) -> u64 {

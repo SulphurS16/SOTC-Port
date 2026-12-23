@@ -155,6 +155,13 @@ impl Planned {
     pub fn has_pixel(&self) -> bool {
         self.key.pixel != 0
     }
+    /// Its programs (diagnostics): the vertex program's code hash, and the pixel program's with its `DB_SHADER_CONTROL`
+    /// (bit 0 depth exported, bit 6 fragments may be killed).
+    pub fn programs(&self) -> (u64, Option<(u64, u32)>) {
+        // SAFETY: programs live as long as the port runs (`Key`).
+        let (v, p) = unsafe { ((self.key.vertex as *const Program).as_ref(), (self.key.pixel as *const Program).as_ref()) };
+        (v.map_or(0, |v| v.code), p.map(|p| (p.code, p.source.registers.get(10).copied().unwrap_or(0))))
+    }
     /// Its programs' names, for labels.
     pub fn title(&self) -> String {
         // SAFETY: programs live as long as the port runs (`Key`).

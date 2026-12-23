@@ -32,12 +32,16 @@ pub static VISIBLE: Own = Own::new("visible", include_bytes!("programs/visible.s
 /// One section of the static world in one pass: what can be seen of it -> draws at the end of their buckets' lists.
 pub static GATHER: Own = Own::new("gather", include_bytes!("programs/gather.spv"));
 
+/// All the sections of the static world one job culled, in their views, from a table -> draws at the end of their buckets'
+/// lists: `GATHER` for all of them in one dispatch.
+pub static GATHERS: Own = Own::new("gathers", include_bytes!("programs/gathers.spv"));
+
 /// One pass's templates of the static world's buckets -> the lists the card makes its commands from (`gnm::generated`): one
 /// group of buckets alike but for their programs a work group.
 pub static COMPACT: Own = Own::new("compact", include_bytes!("programs/compact.spv"));
 
 pub fn ready() {
-    for p in [&VISIBLE, &GATHER, &COMPACT] {
+    for p in [&VISIBLE, &GATHER, &GATHERS, &COMPACT] {
         p.pipeline();
     }
 }
