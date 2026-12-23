@@ -192,10 +192,11 @@ impl Arena {
 
     /// Fills a block with data, before the next lists.
     pub fn put(&self, address: u64, data: &[u8]) -> Result<(), String> {
+        if data.is_empty() { Ok(()) } else { self.lay(address, data).map(|_| ()) }
+    }
+    /// The same; returns where the data lies until the card fetches it, so that it can be mended there (`memory::sync`).
+    pub fn lay(&self, address: u64, data: &[u8]) -> Result<(Arc<Buffer>, u64), String> {
         let n = data.len() as u64;
-        if n == 0 {
-            return Ok(());
-        }
         let (b, at) = {
             let mut s = self.staging.lock();
             match &mut *s {
@@ -213,8 +214,8 @@ impl Arena {
         };
         // SAFETY: this part of the mapped buffer is ours alone; it is copied from only once this is done.
         unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), b.ptr().add(at as usize), n as usize) };
-        self.waiting.lock().push(Work::Copy { from: b, at, to: address, n });
-        Ok(())
+        self.waiting.lock().push(Work::Copy { from: b.clone(), at, to: address, n });
+        Ok((b, at))
     }
     pub fn zero(&self, address: u64, n: u64) {
         self.waiting.lock().push(Work::Zero { to: address, n: n.next_multiple_of(4) });

@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicU64, Ordering::*};
 use std::time::{Duration, Instant};
 
 /// What the lists of the frame under way did.
-static COUNTS: Mutex<gnm::Counts> = Mutex::new(gnm::Counts { draws: 0, dispatches: 0, passes: 0, barriers: 0, pipelines: 0, lost: 0 });
+static COUNTS: Mutex<gnm::Counts> = Mutex::new(gnm::Counts { draws: 0, dispatches: 0, passes: 0, barriers: 0, pipelines: 0, lost: 0, watched: 0 });
 /// Frames the game has ended, frames handed to the card, the submissions of the latest of those; and who waits for one.
 static ENDED: AtomicU64 = AtomicU64::new(0);
 static DONE: Mutex<(u64, [u64; 8])> = Mutex::new((0, [0; 8]));
@@ -26,6 +26,8 @@ fn whole(ctx: u64) -> Option<Tape> {
         let mut n = COUNTS.lock();
         let k = c.counts;
         (n.draws, n.dispatches, n.passes, n.barriers, n.lost) = (n.draws + k.draws, n.dispatches + k.dispatches, n.passes + k.passes, n.barriers + k.barriers, n.lost + k.lost);
+        n.watched += k.watched;
+        super::water::add(&k);
     }
     calls::give_back(c);
     Some(l)
@@ -97,6 +99,7 @@ fn send(m: Message) {
 /// The frame's last list.
 pub fn flip(ctx: u64, buffer: i32, arg: i64) {
     let last = whole(ctx);
+    super::water::frame();
     super::memory::sync();
     let shown = textures::display(buffer);
     gnm::watch::again(core());
@@ -341,6 +344,10 @@ fn count(shown: Duration) {
     }
     if let Some(l) = super::between::status() {
         crate::info!("native: {l}");
+    }
+    let a = super::memory::again();
+    if a[1] > 0 {
+        crate::info!("native: {} pages the game wrote while they were copied, {} of them caught in the middle and mended", a[0], a[1]);
     }
     let mut f = std::mem::take(&mut s.frames);
     // (Hitches by name: frames of more than 25 ms, in order.)

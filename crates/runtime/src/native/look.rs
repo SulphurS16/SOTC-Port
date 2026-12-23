@@ -24,6 +24,12 @@ pub fn kinds() {
 pub fn control(line: &str) {
     let mut w = line.split_whitespace();
     match w.next() {
+        // at TIME COMMAND...: any of these when the scene's time gets there (while the run's pictures are watched).
+        Some("at") => {
+            if let Some(t) = w.next().and_then(|v| v.parse().ok()) {
+                AT.lock().push((t, w.collect::<Vec<_>>().join(" ")));
+            }
+        }
         Some("look") => {
             let name = w.next().unwrap_or("").to_string();
             let n = |w: Option<&str>| w.and_then(|v| v.parse().ok()).unwrap_or(0);
@@ -151,7 +157,19 @@ pub fn control(line: &str) {
             });
         }
         // All that a whole frame does, into trace.txt of the run's folder.
-        Some("trace") => TRACE.store(1, Relaxed),
+        // (`trace N AT`: N frames, 2 if not said, from the scene's time AT on, now if not said; `=== ` lines say each frame's time.)
+        // (`trace keep BY`: the steps of the last frames are kept all the time, and written down, `trace_PICTURE.txt`, when the check of the run's pictures
+        // finds a flash of at least BY; three times at most.)
+        Some("trace") if w.clone().next() == Some("keep") => {
+            KEEP.store(w.nth(1).and_then(|v| v.parse().ok()).unwrap_or(1000u32), Relaxed);
+            KEPT.store(3, Relaxed);
+            gnm::trail::TRACING.store(true, Relaxed);
+        }
+        Some("trace") => {
+            FRAMES.store(w.next().and_then(|v| v.parse().ok()).unwrap_or(2u32).clamp(2, 200), Relaxed);
+            FROM.store(w.next().and_then(|v| v.parse::<f32>().ok()).unwrap_or(-1.0).to_bits(), Relaxed);
+            TRACE.store(1, Relaxed)
+        }
         // What each part of a frame takes the card, over a few frames, into times.txt.
         Some("times") => TIMES.store(1, Relaxed),
         // What a frame takes the card as it really runs, pass by pass and level by level, for a few frames, into levels.txt.
@@ -244,6 +262,10 @@ pub fn control(line: &str) {
         Some("astray") => gnm::watch::strays().iter().for_each(|(a, l)| crate::info!("native: astray {l}; {}", super::buffers::whose(*a).unwrap_or_default())),
         // smear 0|1: a picture's blur as long as this one frame makes it, or as the last 1/30 s does (`camera`).
         Some("smear") => super::camera::EVEN.store(w.next() != Some("0"), std::sync::atomic::Ordering::Relaxed),
+        // sync once|twice: what the processor writes while its pages are copied left for the next frame, or copied again (`memory::sync`).
+        Some("sync") => super::memory::TWICE.store(w.next() != Some("once"), Relaxed),
+        // water 1|0: the water's height at the camera, frame by frame (`water`).
+        Some("water") => super::water::TELL.store(w.next() != Some("0"), Relaxed),
         // patches 1|0: which patches of grass each frame uses, when that changes (`patches`).
         Some("patches") => match w.next() {
             Some("again") => super::patches::AGAIN.store(true, Relaxed),
@@ -372,19 +394,55 @@ pub fn whole(submission: u64) {
     }
 }
 
-/// 1 asked for, 2 to 4 frames on their way.
+/// 1 asked for, 2 and more: frames on their way; how many are wanted, and from which moment of the scene's time on.
 static TRACE: AtomicU32 = AtomicU32::new(0);
+static FRAMES: AtomicU32 = AtomicU32::new(2);
+/// (`trace keep`) from which size of a find on, and how many are still wanted.
+static KEEP: AtomicU32 = AtomicU32::new(0);
+static KEPT: AtomicU32 = AtomicU32::new(0);
+/// The check found something so large in a picture.
+pub fn found(picture: u64, by: f32) {
+    if KEPT.load(Relaxed) == 0 || by < KEEP.load(Relaxed) as f32 {
+        return;
+    }
+    KEPT.fetch_sub(1, Relaxed);
+    let l = gnm::trail::take_trace(&core().space);
+    if let Some(d) = crate::run_dir() {
+        let f = d.join(format!("trace_{picture}.txt"));
+        crate::info!("native: {} steps in {}: {:?}", l.len(), f.display(), std::fs::write(&f, l.join("\n")));
+    }
+}
+/// Commands for a moment of the scene's time (`at`).
+static AT: Mutex<Vec<(f64, String)>> = Mutex::new(Vec::new());
+static FROM: AtomicU32 = AtomicU32::new(0);
 
 /// At a frame's end: the list of steps, begun and ended with whole frames.
 pub fn trace(submission: u64) {
+    let time = super::watching::time();
+    let due: Vec<String> = {
+        let mut l = AT.lock();
+        let (now, later) = std::mem::take(&mut *l).into_iter().partition(|x: &(f64, String)| x.0 <= time && time > 0.0);
+        *l = later;
+        now.into_iter().map(|x| x.1).collect()
+    };
+    due.iter().for_each(|c| {
+        crate::info!("native: at {time:.4}: {c}");
+        control(c)
+    });
+    if KEPT.load(Relaxed) > 0 && TRACE.load(Relaxed) == 0 {
+        gnm::trail::traced(vec![gnm::trail::Step { what: format!("=== pictures up to {}: the frame of the scene's time {time:.4} is over", super::watching::number()), arguments: None }]);
+        gnm::trail::keep_last(14);
+    }
     match TRACE.load(Relaxed) {
         0 => {}
+        1 if time < f32::from_bits(FROM.load(Relaxed)) as f64 => {}
         1 => {
             gnm::trail::TRACING.store(true, Relaxed);
             TRACE.store(2, Relaxed);
         }
         // (The lists of the next frame may have been begun before: two frames are written down.)
-        2 | 3 => {
+        n if n < 2 + FRAMES.load(Relaxed) => {
+            gnm::trail::traced(vec![gnm::trail::Step { what: format!("=== the frame of the scene's time {time:.4} is over"), arguments: None }]);
             TRACE.fetch_add(1, Relaxed);
         }
         _ => {
@@ -419,6 +477,7 @@ static FETCHED: Mutex<Vec<(u64, u32, Arc<Buffer>)>> = Mutex::new(Vec::new());
 
 pub fn take(l: &mut Vec<Submission>) -> Vec<Taken> {
     super::patches::take(l);
+    super::water::take(l);
     for (a, n) in std::mem::take(&mut *FETCH.lock()) {
         let Some((b, at)) = core().space.find(a) else {
             crate::warn!("native: fetch {a:#x}: no memory of the card's there");
@@ -518,6 +577,7 @@ fn small(v: u32, m: u32) -> f32 {
 /// Writes the pictures once the card has done the submission: `<name>.png`, and a line with the least and largest number.
 pub fn save(l: Vec<Taken>, submission: u64) {
     super::patches::handed(submission);
+    super::water::handed(submission);
     let fetched = std::mem::take(&mut *FETCHED.lock());
     if !fetched.is_empty() {
         std::thread::spawn(move || {

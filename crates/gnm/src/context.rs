@@ -83,7 +83,14 @@ pub struct Counts {
     pub pipelines: u32,
     /// Draws and dispatches left out because something was missing.
     pub lost: u32,
+    /// Draws with the vertex program asked for (`WATCHED`).
+    pub watched: u32,
 }
+
+/// (`native count HASH`) the vertex program whose draws are counted frame by frame; 0: none.
+pub static WATCHED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Where the arguments of the last indirect one lie.
+pub static WATCHED_AT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Draws the card has counted (`Context::draw_counted`): addresses of the game's for the first one's arguments (20 bytes
 /// each), the word that says how many there are, the first one's pointer (8 bytes each); the indices' buffer.
@@ -745,6 +752,10 @@ impl Context {
         self.outside();
         self.tape.beside();
     }
+    fn watched(&self) -> u32 {
+        let w = WATCHED.load(std::sync::atomic::Ordering::Relaxed);
+        (w != 0 && self.stages[VERTEX].program.is_some_and(|p| p.code == w)) as u32
+    }
     /// What the list couldn't do, for the list of a frame's steps.
     fn lose(&mut self, what: &str) {
         self.counts.lost += 1;
@@ -1241,6 +1252,7 @@ impl Context {
         }
         let first = self.first_instance();
         self.counts.draws += 1;
+        self.counts.watched += self.watched();
         self.step(None, |s| format!("draw {count} x {} with {}", s.instances, s.drawn_with()));
         self.tape.draw(count, self.instances, 0, first);
         self.stand();
@@ -1319,6 +1331,7 @@ impl Context {
         }
         let instance = self.first_instance();
         self.counts.draws += 1;
+        self.counts.watched += self.watched();
         self.step(None, |s| format!("draw indexed {count} from {first} x {} with {}", s.instances, s.drawn_with()));
         self.tape.draw_indexed(count, self.instances, first, instance);
         self.stand();
@@ -1494,6 +1507,10 @@ impl Context {
         }
         let (b, at) = a.unwrap();
         self.counts.draws += 1;
+        self.counts.watched += self.watched();
+        if self.watched() != 0 {
+            WATCHED_AT.store(self.arguments + offset as u64, std::sync::atomic::Ordering::Relaxed);
+        }
         self.step(Some((self.arguments + offset as u64, if indexed { 5 } else { 4 })), |s| {
             let v = &s.viewport;
             let i = if indexed { format!(" indices at {:#x} ({} bits, {:?})", s.index, if s.wide { 32 } else { 16 }, s.topology) } else { String::new() };

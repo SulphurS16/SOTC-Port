@@ -1,7 +1,8 @@
 //! The game's memory as the card sees it. The page allocator's blocks are placed by us, by the console's two kinds of memory:
 //!
 //! - *The card's* (kind 2): the processor writes it and never reads it. Windows of its own, each backed by video memory; what
-//!   the processor wrote since the last time is found page by page and copied before each hand-over (`sync`).
+//!   the processor wrote since the last time is found page by page and copied before each hand-over (`sync`). So what the card itself
+//!   writes there doesn't last; the log says so where it happens (`gnm::watch::astray`).
 //! - *The processor's* (kind 1), where the card writes some results and labels: one range, committed for good and shown to the
 //!   card as it lies (what is shown stays in the PC's memory whole, used or not), and a second one once the first is full.
 //!
@@ -15,6 +16,7 @@ use super::patch::{base, own, rd};
 use parking_lot::Mutex;
 use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering::*};
+use std::sync::Arc;
 
 pub const START: u64 = 0x10_0000_0000;
 /// (The game never held more than 1,777 MiB in the runs of three days, all sixteen fights among them, 2026-12-23.)
@@ -366,54 +368,91 @@ pub fn held() -> [u64; 2] {
     [0, 1].map(|z| l[z].0.iter().map(|m| m.used.count_ones() as u64).sum::<u64>() * PAGE >> 20)
 }
 
+/// Pages copied once more because the processor wrote into them while they were copied; those of them that had been caught in the middle.
+static AGAIN: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+pub fn again() -> [u64; 2] {
+    AGAIN.each_ref().map(|a| a.swap(0, Relaxed))
+}
+/// (`native sync once|twice`, to compare.)
+pub static TWICE: AtomicBool = AtomicBool::new(true);
+
 /// Has everything the processor wrote into memory of the card's kind since the last time copied, in front of the frame's lists.
+///
+/// The game goes on meanwhile. Things that move but whose tables it takes for lasting (a lake's sheet, which follows the camera in small steps) it
+/// writes over where they stand, at any time; a table copied in the middle of that was the card's for one whole frame, and the lake's surface was
+/// gone in that picture (found by the check of the pictures at the seventh colossus, 2026-12-23: once in some 5,000 frames). So once all is copied the
+/// system is asked again, and what was written meanwhile is copied over the first copy, up to three times.
 pub fn sync() {
     use windows_sys::Win32::System::Memory::GetWriteWatch;
-    static PAGES: Mutex<Vec<usize>> = Mutex::new(Vec::new());
-    let mut pages = PAGES.lock();
+    /// The pages the system named; the pieces copied: where they lie in the game's memory, how long they are, where their copy waits for the card.
+    type Kept = (Vec<usize>, Vec<(u64, u64, Arc<gnm::gpu::Buffer>, u64)>);
+    static KEPT: Mutex<Kept> = Mutex::new((Vec::new(), Vec::new()));
+    let mut kept = KEPT.lock();
+    let (pages, pieces) = &mut *kept;
     pages.resize((STRETCH / 4096) as usize, 0);
+    pieces.clear();
     let core = super::core();
     // (Held: nothing is given back while it is copied.)
     let l = PLACES.lock();
-    for (s, part) in l[1].0.chunks(PER_STRETCH).enumerate() {
-        let (Some(lo), Some(hi)) = (part.iter().position(|m| m.used != 0), part.iter().rposition(|m| m.used != 0)) else { continue };
-        let (from, n) = (address(1, s * PER_STRETCH + lo), (hi + 1 - lo) as u64 * MIB);
-        let (mut count, mut size) = (pages.len(), 0u32);
-        // SAFETY: a part of the range reserved with write watching; the list is as long as it says.
-        let r = unsafe { GetWriteWatch(1, from as _, n as usize, pages.as_mut_ptr() as *mut _, &mut count, &mut size) };
-        if r != 0 {
-            static SAID: AtomicBool = AtomicBool::new(false);
-            if !SAID.swap(true, Relaxed) {
-                crate::error!("native: the system doesn't say which pages were written ({})", std::io::Error::last_os_error());
-            }
-            return;
-        }
-        let mut i = 0;
-        while i < count {
-            let a = pages[i] as u64;
-            let mut b = a + 4096;
-            i += 1;
-            while i < count && pages[i] as u64 == b {
-                b += 4096;
-                i += 1;
-            }
-            // (Pages the game gave back since: theirs is nobody's.)
-            let mut p = a;
-            while p < b {
-                let end = (p / PAGE + 1) * PAGE;
-                let end = end.min(b);
-                if part[((p % WINDOW) / MIB) as usize].used >> ((p % MIB) / PAGE) & 1 != 0 {
-                    // SAFETY: memory of the game, kept as long as the lock is held.
-                    let data = unsafe { std::slice::from_raw_parts(p as *const u8, (end - p) as usize) };
-                    if let Err(e) = core.arena.put(p, data) {
-                        crate::error!("native: {} bytes at {p:#x} aren't copied to the card: {e}", data.len());
-                    }
-                    COPIED.fetch_add(end - p, Relaxed);
+    for turn in 0..if TWICE.load(Relaxed) { 4 } else { 1 } {
+        let mut any = false;
+        for (s, part) in l[1].0.chunks(PER_STRETCH).enumerate() {
+            let (Some(lo), Some(hi)) = (part.iter().position(|m| m.used != 0), part.iter().rposition(|m| m.used != 0)) else { continue };
+            let (from, n) = (address(1, s * PER_STRETCH + lo), (hi + 1 - lo) as u64 * MIB);
+            let (mut count, mut size) = (pages.len(), 0u32);
+            // SAFETY: a part of the range reserved with write watching; the list is as long as it says.
+            let r = unsafe { GetWriteWatch(1, from as _, n as usize, pages.as_mut_ptr() as *mut _, &mut count, &mut size) };
+            if r != 0 {
+                static SAID: AtomicBool = AtomicBool::new(false);
+                if !SAID.swap(true, Relaxed) {
+                    crate::error!("native: the system doesn't say which pages were written ({})", std::io::Error::last_os_error());
                 }
-                p = end;
+                return;
             }
+            let mut i = 0;
+            while i < count {
+                let a = pages[i] as u64;
+                let mut b = a + 4096;
+                i += 1;
+                while i < count && pages[i] as u64 == b && turn == 0 {
+                    b += 4096;
+                    i += 1;
+                }
+                // (Pages the game gave back since: theirs is nobody's.)
+                let mut p = a;
+                while p < b {
+                    let end = (p / PAGE + 1) * PAGE;
+                    let end = end.min(b);
+                    if part[((p % WINDOW) / MIB) as usize].used >> ((p % MIB) / PAGE) & 1 != 0 {
+                        // SAFETY: memory of the game, kept as long as the lock is held.
+                        let data = unsafe { std::slice::from_raw_parts(p as *const u8, (end - p) as usize) };
+                        any = true;
+                        let first = (turn > 0).then(|| pieces.iter().find(|x| x.0 <= p && end <= x.0 + x.1)).flatten();
+                        if let Some((at, _, b, o)) = first {
+                            // SAFETY: the piece's own part of the staging memory; the card fetches it only after the lists of this frame are handed over.
+                            let copy = unsafe { std::slice::from_raw_parts_mut(b.ptr().add((o + (p - at)) as usize), data.len()) };
+                            AGAIN[0].fetch_add(1, Relaxed);
+                            if copy != data {
+                                AGAIN[1].fetch_add(1, Relaxed);
+                                copy.copy_from_slice(data);
+                            }
+                        } else {
+                            match core.arena.lay(p, data) {
+                                Ok((b, o)) => pieces.push((p, end - p, b, o)),
+                                Err(e) => crate::error!("native: {} bytes at {p:#x} aren't copied to the card: {e}", data.len()),
+                            }
+                            COPIED.fetch_add(end - p, Relaxed);
+                        }
+                    }
+                    p = end;
+                }
+            }
+        }
+        if !any {
+            break;
         }
     }
+    pieces.clear();
 }
 
 // --- The engine's functions -----------------------------------------------------------------------------------------------------

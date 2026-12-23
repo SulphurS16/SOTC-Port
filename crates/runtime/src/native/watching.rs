@@ -82,6 +82,15 @@ static NEWEST: Mutex<Newest> = Mutex::new(Newest { camera: [[0.0; 4]; 3], time: 
 pub fn newest(s: Newest) {
     *NEWEST.lock() = s;
 }
+/// The number of the newest picture watched.
+pub fn number() -> u64 {
+    LAST.load(std::sync::atomic::Ordering::Relaxed)
+}
+static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// The scene's time of the newest frame begun (0 while no pictures are watched).
+pub fn time() -> f64 {
+    NEWEST.lock().time
+}
 /// How much detail each picture has (255ths a point): its upper two thirds, its lowest one.
 static DETAIL: Mutex<Vec<(u64, f32, f32)>> = Mutex::new(Vec::new());
 
@@ -147,6 +156,7 @@ pub fn take(c: &mut Commands, image: &Image, between: bool) {
             e.copies.push((w, l));
         }
     }
+    LAST.store(number, std::sync::atomic::Ordering::Relaxed);
     e.made.push_back(Made { number, between, ms: crate::log::elapsed_ms(), step: crate::bytime::last_step() * 1e3, seen: *NEWEST.lock(), blur: super::camera::share() });
     if e.made.len() > 1 << 16 {
         e.made.pop_front();
@@ -401,6 +411,9 @@ fn judging(from: mpsc::Receiver<Job>) {
                         told.insert(e.id, format!("{}; {}", made(f.number), set));
                         if COUNTS[3].load(Relaxed) <= 200 {
                             crate::info!("native: watch: #{} {} of {:.0} in picture {} at {:?}", before + e.id, f.kind.name(), f.by, f.number, f.at);
+                            if f.kind.name() == "flash" {
+                                super::look::found(f.number, f.by);
+                            }
                         }
                     }
                     if !keep {

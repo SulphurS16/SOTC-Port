@@ -35,6 +35,14 @@ pub static PARTS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool:
 pub fn traced(l: Vec<Step>) {
     TRACE.lock().extend(l);
 }
+/// Only the steps of the last `n` frames stay (each frame's end is a step that begins with `===`).
+pub fn keep_last(n: usize) {
+    let mut t = TRACE.lock();
+    let ends: Vec<usize> = t.iter().enumerate().filter(|(_, s)| s.what.starts_with("===")).map(|x| x.0).collect();
+    if ends.len() > n {
+        t.drain(..=ends[ends.len() - n - 1]);
+    }
+}
 /// The steps so far, with the arguments as they stand in the game's memory now.
 pub fn take_trace(space: &crate::space::Space) -> Vec<String> {
     let l = std::mem::take(&mut *TRACE.lock());
