@@ -398,6 +398,67 @@ pub fn camlog_tick(_flip: u64) {}
 /// little-endian 64-bit words (zero-padded).
 const KNOWN_EBOOT: (u64, u64) = (65_314_052, 0x38c4_4ec7_6dd4_d56f);
 
+/// The render thread's wait for its render job's "ended" event (2026-12-23). `RenderThread::ThreadFunction` (0xbd6d0) waits
+/// for "start" (an auto-reset event at +0 of the render object 0x2edf140), hands the frame's render job (0xcefa0) to the job
+/// system (`BeginJobArray`, 0xbd8fe), waits for the event at +0x20 (0xbd908), then for the job's counter (0xbd922), and
+/// loops. The job's last act sets +0x10 ("done", what the main thread waits for at the start of its next frame, 0xbd0a0)
+/// and +0x20 together; both are manual-reset, and the main thread clears both when it starts the next frame (0xbcde0),
+/// before it sets "start". So if the render thread is held off the processor between handing the job over and that wait,
+/// for longer than the job and the main thread's next update take, the job ends, the main thread clears +0x20 and starts
+/// the next frame, and the render thread then waits on +0x20 for ever, with the main thread behind it waiting for a "done"
+/// no job will set. On the console the render thread has its own core; on a loaded PC this froze the game once, right
+/// after a cutscene was skipped into a fight (run 20261223-031903: the render thread at 0xbd90d, the main thread at
+/// 0xbd0d3, both events clear, no job queued or waiting, every worker idle, the card idle). The wait is redundant: the
+/// job's counter, waited for next, reaches zero only after the job function has returned, so after it set +0x20. The
+/// call is made a no-op; nothing else changes.
+const HANDOFF_WAIT: (usize, [u8; 13]) = (0xbd903, [0x48, 0x8b, 0x7c, 0x24, 0x20, 0xe8, 0x93, 0xdb, 0xf7, 0xff, 0x49, 0x8b, 0x3f]);
+
+fn patch_render_handoff(p: &mut Patcher) {
+    let (at, bytes) = HANDOFF_WAIT;
+    if p.image.get(at..at + bytes.len()) != Some(&bytes[..]) {
+        return crate::warn!("render thread: +{:#x} isn't the wait for the render job's end event; left as it is", at + 5);
+    }
+    // (Test switches: `SOTC_HANDOFF_DELAY=ms` holds the render thread that long after it handed the job over, as a loaded PC
+    // may; `SOTC_HANDOFF_WAIT=1` keeps the game's wait. Both together froze the game at once, the fix alone with the delay not.)
+    let delay = std::env::var("SOTC_HANDOFF_DELAY").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
+    if delay > 0 {
+        HANDOFF_DELAY_MS.store(delay, Ordering::Relaxed);
+        match p.detour(at as u64, &bytes[..5], handoff_delay_code) {
+            Ok(_) => crate::warn!("render thread: held {delay} ms after handing each render job over (SOTC_HANDOFF_DELAY, a test)"),
+            Err(e) => crate::warn!("render thread: the test delay not placed: {e}"),
+        }
+    }
+    if std::env::var("SOTC_HANDOFF_WAIT").is_ok_and(|v| v == "1") {
+        return crate::warn!("render thread: the game's wait for the render job's end event kept (SOTC_HANDOFF_WAIT=1, a test)");
+    }
+    // (The call: five bytes after the argument's load; a five-byte no-op in its place.)
+    p.image[at + 5..at + 10].copy_from_slice(&[0x0f, 0x1f, 0x44, 0x00, 0x00]);
+    crate::info!("render thread: its redundant wait for the render job's end event left out (+{:#x})", at + 5);
+}
+
+static HANDOFF_DELAY_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+extern "sysv64" fn handoff_delay() {
+    std::thread::sleep(std::time::Duration::from_millis(HANDOFF_DELAY_MS.load(Ordering::Relaxed)));
+}
+
+/// (`SOTC_HANDOFF_DELAY`) Run before the argument of the wait is loaded: calls `handoff_delay` on an aligned stack and
+/// comes back with every register the code after it reads as it was (the call that follows clobbers the rest anyway).
+fn handoff_delay_code(_at: u64) -> Result<Vec<u8>, String> {
+    use iced_x86::code_asm::*;
+    let ef = |e: IcedError| e.to_string();
+    let mut a = CodeAssembler::new(64).map_err(ef)?;
+    a.mov(rax, rsp).map_err(ef)?;
+    a.and(rsp, -16i32).map_err(ef)?;
+    a.push(rax).map_err(ef)?;
+    a.sub(rsp, 8i32).map_err(ef)?;
+    a.mov(rax, handoff_delay as usize as u64).map_err(ef)?;
+    a.call(rax).map_err(ef)?;
+    a.add(rsp, 8i32).map_err(ef)?;
+    a.pop(rsp).map_err(ef)?;
+    a.assemble(_at).map_err(ef)
+}
+
 /// Another version of the game (another region or update): the patches
 /// check their bytes and leave out what does not match, so the PC options
 /// they carry would just not work -- another port's issue #15. Logged and
@@ -427,6 +488,7 @@ pub fn apply(p: &mut Patcher, name: &str) {
     }
     check_version();
     EBOOT.store(p.base, Ordering::Relaxed);
+    patch_render_handoff(p);
     patch_frame_mode(p);
     patch_render_size(p);
     crate::fov::install(p);
