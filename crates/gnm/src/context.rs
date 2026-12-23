@@ -379,6 +379,7 @@ impl Context {
         let stages = std::mem::replace(&mut self.stages, std::array::from_fn(|_| Bound { program: None, user: [0; 16], slots: 0, scratch: Box::new([0; SCRATCH]), dirty: false }));
         *self = Context::new(core);
         self.tape = core.tape();
+        self.tape.kept = crate::tape::KEEP.load(std::sync::atomic::Ordering::Relaxed);
         for (a, b) in self.stages.iter_mut().zip(stages) {
             a.scratch = b.scratch;
         }
@@ -859,6 +860,8 @@ impl Context {
     }
     /// Something the tape has no entry for, after which the card knows nothing of what it was told.
     fn other(&mut self, about: About, f: impl Fn(&mut Commands) + Send + Sync + 'static) {
+        self.settle_clears();
+        self.apart();
         self.outside().other(about, f);
         self.told = Told::default();
     }
@@ -873,6 +876,7 @@ impl Context {
         if !self.since.is_empty() {
             self.time();
         }
+        self.apart();
         self.targets_changed = false;
         if self.wait {
             self.wait = false;
@@ -1181,14 +1185,23 @@ impl Context {
     /// Says on the tape how things stand, when it is time: it can be cut there.
     #[inline]
     fn stand(&mut self) {
-        if !self.tape.due() {
-            return;
+        if self.tape.due() {
+            let pass = self.in_pass.then(|| self.tape.pass());
+            self.stands(pass);
         }
+    }
+    /// (For a frame that is kept) in front of what may come again, or may not: a pass, commands of the port's own.
+    fn apart(&mut self) {
+        if self.tape.kept {
+            self.stands(None);
+        }
+    }
+    fn stands(&mut self, pass: Option<u32>) {
         let t = &self.told;
         // SAFETY: slots of draws' pipelines are never freed.
         let pipeline = unsafe { (t.graphics as *const Planned).as_ref() };
         let index = t.index.and_then(|(a, wide)| self.core.space.find(a).map(|(b, at)| (b, at, wide)));
-        let s = State { pass: self.in_pass.then(|| self.tape.pass()), pipeline, raster: t.raster, view: t.view, topology: t.topology, index, words: t.words, known: t.known };
+        let s = State { pass, pipeline, raster: t.raster, view: t.view, topology: t.topology, index, words: t.words, known: t.known };
         self.tape.state(s);
     }
 
@@ -1600,6 +1613,8 @@ impl Context {
     /// Commands of the port's own in a dispatch's place (`INSTEAD`), recorded where the dispatch would have been: the compute
     /// work before and after stays apart from it (it ends a run), and nothing bound before holds after it but the table.
     pub fn instead(&mut self, f: impl Fn(&mut Commands) + Send + Sync + 'static) {
+        self.settle_clears();
+        self.apart();
         self.ordered();
         self.tape.other(About::Program(self.stages[COMPUTE].program.map_or(0, |p| p.code)), f);
         self.counts.dispatches += 1;

@@ -62,7 +62,7 @@ pub struct Gpu {
     finished: AtomicU64,
     /// What to free once the device has passed a submission.
     garbage: Mutex<VecDeque<(u64, Garbage)>>,
-    free_commands: Mutex<Vec<(u64, commands::Recorder)>>,
+    free_commands: Mutex<Vec<(u64, std::sync::Arc<commands::Recorder>)>>,
     /// Recordings begun ahead by the cleaner.
     ready_commands: Mutex<Vec<commands::Recorder>>,
     /// Asks the cleaner to look what the device is done with.

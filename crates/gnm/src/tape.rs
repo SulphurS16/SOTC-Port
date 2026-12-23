@@ -171,8 +171,9 @@ struct Counted {
     most: u32,
 }
 
-/// Commands of the port's own, and what they are about: whether they come again for a picture between two frames (`Tape::again`).
-type Other = (Arc<dyn Fn(&mut Commands) + Send + Sync>, About);
+/// Commands of the port's own, and what they are about: whether they come again for a picture between two frames (`Again`).
+pub type Own = Arc<dyn Fn(&mut Commands) + Send + Sync>;
+type Other = (Own, About);
 #[derive(Clone)]
 pub enum About {
     /// Work of the frame's own: never again.
@@ -185,15 +186,37 @@ pub enum About {
     Program(u64),
 }
 
-/// What of a frame comes again for a picture between it and the next: what depends on where the camera stands (`Tape::again`).
-pub trait Again {
+/// What of a frame comes again for a picture between it and the next: what depends on where the camera stands. A frame that is to be
+/// kept (`Frame::keeping`) has its commands cut where work that comes again meets work that doesn't, and those that come again are
+/// recorded so that they can be handed to the card as they are, as often as there are pictures.
+pub trait Again: Sync {
     fn pass(&self, targets: &Begun) -> bool;
     fn texture(&self, t: &Texture) -> bool;
     fn program(&self, code: u64) -> bool;
-    /// A compute step that comes again may be told something else; false: it doesn't come after all.
-    fn step(&self, _s: &mut Step) -> bool {
+    /// Whether this use of a program that comes again does.
+    fn step(&self, _s: &Step) -> bool {
         true
     }
+    /// Commands of ours in this program's place can't be submitted twice: they are made anew for every picture.
+    fn anew(&self, _code: u64) -> bool {
+        false
+    }
+}
+/// Whether lists begun from now on say how things stand wherever they may have to be cut for that.
+pub static KEEP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Comes {
+    Once,
+    Again,
+    Anew,
+}
+/// A piece of a frame's work that comes again, in its order.
+pub enum Kept {
+    /// Commands to be submitted once more (`Submission::again`).
+    Commands(Submission),
+    /// To be recorded anew.
+    Anew(Own),
 }
 
 /// A label of the game's: a place in its memory one list writes once its work so far is done, and others wait for.
@@ -244,6 +267,8 @@ pub struct Tape {
     pub steps: Vec<Step>,
     /// Where they stand among the entries.
     at: Vec<u32>,
+    /// The list says how things stand in front of every pass and all commands of the port's own (`KEEP`).
+    pub kept: bool,
     pub touches: Vec<Touch>,
     /// (`SOTC_GRASS_ORDER=1`) bit 0: the grass's table copied in this list (`VirtualGeometrySceneContext::Create`, 0x610 bytes by the
     /// engine's copy program); bit 1: the grass culled (`CullBatches`).
@@ -255,82 +280,6 @@ pub struct Tape {
     /// From this entry on, and this label, the list is a job's that the console runs on a compute queue of its own, beside what it
     /// draws.
     beside: Option<(u32, u32)>,
-}
-
-/// How things stand in a list whose passes are partly left out: what is told only once a draw needs it (`Tape::again`).
-#[derive(Default)]
-struct Untold {
-    pipeline: Option<&'static Planned>,
-    raster: Option<u32>,
-    view: Option<u32>,
-    topology: Option<Topology>,
-    index: Option<(&'static Buffer, u64, bool)>,
-    words: [u32; 32],
-    /// A bit for each word that was told at all.
-    known: u32,
-    /// What the new list has been told: the same things.
-    said: (usize, u32, u32, Option<Topology>, Option<(usize, u64, bool)>, u32, [u32; 32]),
-}
-
-impl Untold {
-    /// The card knows nothing any more of what it was told.
-    fn forget(&mut self) {
-        self.said = (0, u32::MAX, u32::MAX, None, None, 0, [0; 32]);
-    }
-    fn tell(&mut self, from: &Tape, t: &mut Tape) {
-        if let Some(p) = self.pipeline.filter(|p| *p as *const Planned as usize != self.said.0) {
-            self.said.0 = p as *const Planned as usize;
-            t.pipeline(p);
-        }
-        // (Kept as one more than the number: 0 is nothing yet.)
-        if let Some(i) = self.raster.filter(|i| i + 1 != self.said.1) {
-            self.said.1 = i + 1;
-            t.raster(&from.rasters[i as usize]);
-        }
-        if let Some(i) = self.view.filter(|i| i + 1 != self.said.2) {
-            self.said.2 = i + 1;
-            let (v, r) = from.views[i as usize];
-            t.view(v, r);
-        }
-        if self.topology.is_some() && self.topology != self.said.3 {
-            self.said.3 = self.topology;
-            t.topology(self.topology.unwrap());
-        }
-        let index = self.index.map(|(b, at, wide)| (b as *const Buffer as usize, at, wide));
-        if index.is_some() && index != self.said.4 {
-            self.said.4 = index;
-            let (b, at, wide) = self.index.unwrap();
-            t.index_buffer(b, at, wide);
-        }
-        let mut k = 0;
-        while k < 32 {
-            let new = |k: usize| self.known >> k & 1 != 0 && (self.said.5 >> k & 1 == 0 || self.said.6[k] != self.words[k]);
-            if !new(k) {
-                k += 1;
-                continue;
-            }
-            let first = k;
-            while k < 32 && new(k) {
-                k += 1;
-            }
-            t.words(first as u32, &self.words[first..k]);
-        }
-        self.said.5 |= self.known;
-        self.said.6 = self.words;
-    }
-    fn stands(&self, from: &Tape, pass: Option<u32>) -> State {
-        let half = |k: u32| (0..16).rev().find(|i| self.known >> (k * 16 + i) & 1 != 0).map_or(0, |i| i + 1);
-        State {
-            pass,
-            pipeline: self.pipeline,
-            raster: self.raster.map(|i| from.rasters[i as usize]),
-            view: self.view.map(|i| from.views[i as usize]),
-            topology: self.topology,
-            index: self.index,
-            words: self.words,
-            known: [half(0), half(1)],
-        }
-    }
 }
 
 impl Tape {
@@ -357,6 +306,7 @@ impl Tape {
         self.early = false;
         self.labels.clear();
         self.beside = None;
+        self.kept = false;
     }
     /// A label of the game's, behind all entries so far.
     pub fn label(&mut self, address: u64, what: Named) {
@@ -477,104 +427,6 @@ impl Tape {
     pub fn other(&mut self, about: About, f: impl Fn(&mut Commands) + Send + Sync + 'static) {
         self.ops.push(Op::Other(self.others.len() as u32));
         self.others.push((Arc::new(f), about));
-    }
-
-    /// The part of this list that comes again, as a list of its own. What tells the card how things stand is told once more in front of
-    /// the draws that come: a pass left out may have been told what the next one counts on.
-    pub fn again(&self, core: &Core, w: &dyn Again) -> Tape {
-        let mut t = core.tape();
-        let mut told = Untold::default();
-        // The pass under way, by its number in the new list; None: outside, or in one left out.
-        let (mut inside, mut left_out) = (None::<u32>, false);
-        for o in &self.ops {
-            match *o {
-                Op::Begin(i) => {
-                    let b = &self.passes[i as usize];
-                    left_out = !w.pass(b);
-                    if !left_out {
-                        t.begin(b.clone());
-                        inside = Some(t.pass());
-                    }
-                }
-                Op::End => {
-                    if inside.take().is_some() {
-                        t.end();
-                    }
-                    left_out = false;
-                }
-                Op::Pipeline(p) => told.pipeline = Some(p),
-                Op::Raster(i) => told.raster = Some(i),
-                Op::View(i) => told.view = Some(i),
-                Op::Topology(x) => told.topology = Some(x),
-                Op::Index(b, at, wide) => told.index = Some((b, at, wide)),
-                Op::Words { at, n, from } => {
-                    for k in 0..n as usize {
-                        told.words[at as usize + k] = self.words[from as usize + k];
-                        told.known |= 1 << (at as usize + k);
-                    }
-                }
-                Op::Draw { count, instances, first, first_instance } if inside.is_some() => {
-                    told.tell(self, &mut t);
-                    t.draw(count, instances, first, first_instance);
-                }
-                Op::DrawIndexed { count, instances, first, first_instance } if inside.is_some() => {
-                    told.tell(self, &mut t);
-                    t.draw_indexed(count, instances, first, first_instance);
-                }
-                Op::Indirect { b, at, indexed } if inside.is_some() => {
-                    told.tell(self, &mut t);
-                    t.since += 1;
-                    t.ops.push(Op::Indirect { b, at, indexed });
-                }
-                Op::Counted(i) if inside.is_some() => {
-                    told.tell(self, &mut t);
-                    let x = &self.counted[i as usize];
-                    t.since += 1;
-                    t.ops.push(Op::Counted(t.counted.len() as u32));
-                    t.counted.push(Counted { b: x.b, at: x.at, n: x.n, n_at: x.n_at, most: x.most });
-                }
-                Op::Draw { .. } | Op::DrawIndexed { .. } | Op::Indirect { .. } | Op::Counted(_) => {}
-                Op::Step(i) => {
-                    let s = &self.steps[i as usize];
-                    if s.program.is_some_and(|p| w.program(p.code)) {
-                        let mut x = Step { pipeline: s.pipeline, program: s.program, what: s.what, words: s.words, count: s.count, own: s.own, name: s.name.clone(), read_after: s.read_after };
-                        if w.step(&mut x) {
-                            t.step(x, &self.touches[s.own.0 as usize..s.own.1 as usize]);
-                            // (The next draws' words lie where a dispatch puts its own.)
-                            told.forget();
-                        }
-                    }
-                }
-                Op::Order(a, b) if !left_out => t.ops.push(Op::Order(a, b)),
-                Op::Wait(named) if !left_out => t.ops.push(Op::Wait(named)),
-                Op::Carry if !left_out => t.ops.push(Op::Carry),
-                Op::Order(..) | Op::Wait(_) | Op::Carry => {}
-                Op::Other(i) => {
-                    let (f, about) = &self.others[i as usize];
-                    let comes = match about {
-                        About::Frame => false,
-                        About::Pass => inside.is_some(),
-                        About::Texture(x) => !left_out && w.texture(x),
-                        About::Program(code) => w.program(*code),
-                    };
-                    if comes {
-                        t.ops.push(Op::Other(t.others.len() as u32));
-                        t.others.push((f.clone(), about.clone()));
-                        if inside.is_none() {
-                            told.forget();
-                        }
-                    }
-                }
-                Op::State => {}
-            }
-            // (It can be cut there, for several threads.)
-            if t.due() && inside.is_some() {
-                let s = told.stands(self, inside);
-                t.state(s);
-            }
-        }
-        t.early = true;
-        t
     }
 
     /// Whether it is time to say how things stand.
@@ -763,8 +615,11 @@ fn always() -> bool {
 
 /// What one thread makes commands of: entries of a list from a state on, or steps of a run in their new order.
 enum Part {
-    Entries(usize, Range<usize>, Option<u32>),
+    /// (What it is for a kept frame; None: nothing by itself, it goes with what is before it.)
+    Entries(usize, Range<usize>, Option<u32>, Option<Comes>),
     Steps(usize, Range<usize>),
+    /// The steps of a run that come again, once more by themselves: the frame's own order has others among them.
+    Among(usize),
     /// A wait in front of a list whose first draws read arguments.
     Wait,
     /// The first queue's work may be parted here (`Batch`).
@@ -816,6 +671,12 @@ pub static TELL: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::ne
 /// 3.56 -> 3.74): where one queue waits for the other, another program gets its turn. What runs beside the G-buffer slows both, and each
 /// parting of the first queue's work costs 8 to 17 us.
 pub static BESIDE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether a step comes again.
+fn comes(w: &dyn Again, lists: &[Tape], x: &(u32, u32, u32)) -> bool {
+    let s = &lists[x.0 as usize].steps[x.1 as usize];
+    s.program.is_some_and(|p| w.program(p.code)) && w.step(s)
+}
 
 /// Compute work in its new order.
 fn play_run(lists: &[Tape], r: &Run, part: Range<usize>, c: &mut Commands, times: &mut Times, programs: &Programs) {
@@ -909,6 +770,11 @@ pub struct Frame {
     /// Steps of the frame put in order so far, steps, levels, and steps that may write more than is known.
     counts: [u32; 4],
     made: Vec<(Submission, Times, Place)>,
+    /// What comes again, where the frame is kept: which of the commands made, or what is made anew; and whether that isn't so (a list
+    /// came that doesn't say how things stand).
+    again: Option<&'static dyn Again>,
+    kept: Vec<Kept>,
+    unkept: bool,
     /// Entries handed over since commands were last made.
     waiting: usize,
     /// Compute steps so far.
@@ -938,6 +804,11 @@ enum Place {
 const BATCH: usize = 8 * SHARE;
 
 impl Frame {
+    /// A frame of which `w` says what comes again.
+    pub fn keeping(w: &'static dyn Again) -> Frame {
+        Frame { again: Some(w), ..Default::default() }
+    }
+
     /// A list handed over.
     pub fn add(&mut self, core: &Core, l: Tape) {
         for k in 0..2 {
@@ -963,8 +834,10 @@ impl Frame {
             }
         }
         let whole = l.ops.len();
-        // (One queue: the labels say nothing the list doesn't. It is never cut at one then: `Context::parted`.)
-        if !(core.g.caps.beside && ordering() && BESIDE.load(std::sync::atomic::Ordering::Relaxed)) {
+        self.unkept |= self.again.is_some() && !l.kept && !l.is_empty();
+        // (One queue: the labels say nothing the list doesn't. It is never cut at one then: `Context::parted`. A kept frame goes to one:
+        // its pictures do.)
+        if !(core.g.caps.beside && ordering() && BESIDE.load(std::sync::atomic::Ordering::Relaxed)) || self.again.is_some() {
             self.names(&mut l, whole);
             self.entries(&l, t, 0..whole);
             self.lists.push(l);
@@ -1100,7 +973,7 @@ impl Frame {
             if self.open && between.iter().all(|o| wait(o) || matches!(o, Op::Carry)) {
                 self.epoch += between.iter().any(wait) as u32;
             } else {
-                l.entries(t, from..at as usize, &mut self.parts);
+                l.entries(t, from..at as usize, &mut self.parts, self.again);
                 self.parts.push(Part::Steps(self.runs.len(), 0..0));
                 self.runs.push(Run::default());
                 (self.open, self.epoch) = (true, 0);
@@ -1113,7 +986,7 @@ impl Frame {
         if self.open && rest.iter().all(|o| wait(o) || matches!(o, Op::Carry)) {
             self.epoch += rest.iter().any(wait) as u32;
         } else {
-            l.entries(t, from..r.end, &mut self.parts);
+            l.entries(t, from..r.end, &mut self.parts, self.again);
             self.open = false;
         }
     }
@@ -1139,6 +1012,10 @@ impl Frame {
         let mut shares: Vec<Vec<Part>> = vec![];
         let mut places: Vec<Place> = vec![];
         let mut room = 0usize;
+        // What each share is for a kept frame; whether the frame itself has it.
+        let mut sorts: Vec<(Comes, bool)> = vec![];
+        // (The one that is filled now.)
+        let mut sort = Comes::Once;
         // (The batches' first: they are fewer, and one of many steps takes as long as any share.)
         for b in self.made_batches..batches {
             let r = self.batches[b].at;
@@ -1146,15 +1023,39 @@ impl Frame {
             for from in (0..n).step_by(share_size() / 3) {
                 shares.push(vec![Part::Steps(r, from..(from + share_size() / 3).min(n))]);
                 places.push(Place::Batch(b));
+                sorts.push((Comes::Once, true));
             }
         }
         self.made_batches = batches;
         let mut cut = self.made_cuts;
         for p in &self.parts[self.made_parts.min(end)..end] {
             // (A step counts as three entries.)
+            // (Where the frame is kept, a share holds one sort.)
+            if let Some(w) = self.again {
+                let now = match p {
+                    Part::Entries(_, _, _, k) => *k,
+                    Part::Steps(r, _) => {
+                        let l = &runs[*r].placed;
+                        let n = l.iter().filter(|x| comes(w, lists, x)).count();
+                        if n > 0 && n < l.len() {
+                            // (Those of them that come again, by themselves; behind the frame's own.)
+                            shares.push(vec![Part::Among(*r)]);
+                            places.push(Place::First(cut));
+                            sorts.push((Comes::Again, false));
+                            room = 0;
+                        }
+                        Some(if n > 0 && n == l.len() { Comes::Again } else { Comes::Once })
+                    }
+                    _ => None,
+                };
+                if let Some(k) = now.filter(|k| *k != sort || *k == Comes::Anew) {
+                    (sort, room) = (k, 0);
+                }
+            }
             let (mut from, end, weight) = match p {
-                Part::Entries(_, r, _) => (r.start, r.end, 1),
+                Part::Entries(_, r, _, _) => (r.start, r.end, 1),
                 Part::Steps(r, _) => (0, runs[*r].placed.len(), 3),
+                Part::Among(_) => continue,
                 Part::Wait => (0, 1, 1),
                 Part::Cut => {
                     cut += 1;
@@ -1166,15 +1067,16 @@ impl Frame {
                 if room == 0 {
                     shares.push(vec![]);
                     places.push(Place::First(cut));
+                    sorts.push((sort, true));
                     room = share_size();
                 }
                 let s = shares.last_mut().unwrap();
                 match p {
-                    Part::Entries(t, r, state) => {
+                    Part::Entries(t, r, state, k) => {
                         // (Parts of one list that follow each other stay one part.)
                         match s.last_mut() {
-                            Some(Part::Entries(t0, r0, _)) if t0 == t && r0.end == r.start => r0.end = r.end,
-                            _ => s.push(Part::Entries(*t, r.clone(), *state)),
+                            Some(Part::Entries(t0, r0, _, _)) if t0 == t && r0.end == r.start => r0.end = r.end,
+                            _ => s.push(Part::Entries(*t, r.clone(), *state, *k)),
                         }
                         room = room.saturating_sub(end - from);
                         from = end;
@@ -1189,7 +1091,7 @@ impl Frame {
                         s.push(Part::Wait);
                         from = end;
                     }
-                    Part::Cut => {}
+                    Part::Cut | Part::Among(_) => from = end,
                 }
             }
         }
@@ -1200,7 +1102,7 @@ impl Frame {
         let begins: Vec<bool> = places.iter().enumerate().map(|(i, p)| new(*p) && !places[..i].iter().any(|q| q == p || matches!((q, p), (Place::First(_), Place::First(_))))).collect();
         let made: Vec<parking_lot::Mutex<Option<(Submission, Times)>>> = shares.iter().map(|_| Default::default()).collect();
         let queue = |i: usize| if let Place::Batch(_) = places[i] { Queue::Beside } else { Queue::Main };
-        core.crew.run(shares.len(), &|i| match core.g.commands_on(queue(i)) {
+        core.crew.run(shares.len(), &|i| match if sorts[i].0 == Comes::Again { core.g.commands_again() } else { core.g.commands_on(queue(i)) } {
             Ok(mut c) => {
                 let mut times = trail::times(queue(i) == Queue::Beside);
                 if begins[i] {
@@ -1208,8 +1110,14 @@ impl Frame {
                 }
                 for p in &shares[i] {
                     match p {
-                        Part::Entries(t, r, state) => lists[*t].play(r.clone(), *state, &mut c, &mut times, core.programs),
+                        Part::Entries(t, r, state, _) => lists[*t].play(r.clone(), *state, &mut c, &mut times, core.programs),
                         Part::Steps(r, steps) => play_run(lists, &runs[*r], steps.clone(), &mut c, &mut times, core.programs),
+                        Part::Among(r) => {
+                            let w = self.again.unwrap();
+                            let placed: Vec<_> = runs[*r].placed.iter().filter(|x| comes(w, lists, x)).copied().collect();
+                            let n = placed.len();
+                            play_run(lists, &Run { steps: vec![], placed, read_after: true }, 0..n, &mut c, &mut Times::default(), core.programs)
+                        }
                         Part::Wait => wait(&mut c, true),
                         Part::Cut => {}
                     }
@@ -1218,13 +1126,35 @@ impl Frame {
             }
             Err(e) => gpu::say(2, &format!("a list can't be recorded: {e}")),
         });
-        self.made.extend(made.into_iter().zip(places).filter_map(|(m, p)| m.into_inner().map(|(s, t)| (s, t, p))));
+        for (i, (m, p)) in made.into_iter().zip(places).enumerate() {
+            let Some((s, t)) = m.into_inner() else { continue };
+            let (sort, frames) = sorts[i];
+            if self.again.is_some() {
+                match sort {
+                    Comes::Once => {}
+                    Comes::Again => self.kept.extend(if frames { s.again().map(Kept::Commands) } else { None }),
+                    // (Its share holds nothing else.)
+                    Comes::Anew => self.kept.extend(shares[i].iter().filter_map(|p| match p {
+                        Part::Entries(t, r, ..) => lists[*t].ops[r.clone()].iter().find_map(|o| match o {
+                            Op::Other(k) => Some(Kept::Anew(lists[*t].others[*k as usize].0.clone())),
+                            _ => None,
+                        }),
+                        _ => None,
+                    })),
+                }
+                if !frames {
+                    self.kept.push(Kept::Commands(s));
+                    continue;
+                }
+            }
+            self.made.push((s, t, p));
+        }
         BUILT[1].fetch_add(t.elapsed().as_micros() as u32, std::sync::atomic::Ordering::Relaxed);
     }
 
-    /// The frame's last list has come: its commands, in pieces for the card's queues, the last of them the first queue's; and the
-    /// lists (for their memory).
-    pub fn finish(mut self, core: &Core, last: Option<Tape>) -> (Vec<Piece>, Vec<Tape>) {
+    /// The frame's last list has come: its commands, in pieces for the card's queues, the last of them the first queue's; the
+    /// lists (for their memory); and of a kept frame what comes again, in its order (each piece after all before it).
+    pub fn finish(mut self, core: &Core, last: Option<Tape>) -> (Vec<Piece>, Vec<Tape>, Option<Vec<Kept>>) {
         if let Some(l) = &last {
             for k in 0..2 {
                 if l.marks & (1 << k) != 0 && self.grass[k].is_none() {
@@ -1303,13 +1233,36 @@ impl Frame {
             }
         }
         BUILT[2].fetch_add(t.elapsed().as_micros() as u32, std::sync::atomic::Ordering::Relaxed);
-        (out, self.lists)
+        let kept = (self.again.is_some() && !self.unkept).then_some(self.kept);
+        (out, self.lists, kept)
     }
 }
 
 impl Tape {
+    /// What a kept frame does with the entries from where a state stands: the pass that goes on or begins there, or commands of ours.
+    fn sort(&self, state: u32, w: &dyn Again) -> Option<Comes> {
+        let of = |again: bool| Some(if again { Comes::Again } else { Comes::Once });
+        if let Some(p) = self.states[state as usize].pass {
+            return of(w.pass(&self.passes[p as usize]));
+        }
+        self.ops[self.cuts[state as usize] as usize + 1..].iter().take(8).find_map(|o| match o {
+            Op::Begin(p) => Some(of(w.pass(&self.passes[*p as usize]))),
+            Op::Other(k) => Some(match &self.others[*k as usize].1 {
+                About::Frame => of(false),
+                // (It stands in a pass.)
+                About::Pass => None,
+                About::Texture(t) => of(w.texture(t)),
+                About::Program(p) if w.anew(*p) => Some(Comes::Anew),
+                About::Program(p) => of(w.program(*p)),
+            }),
+            Op::State | Op::Step(_) | Op::End => Some(None),
+            _ => None,
+        })?
+    }
+
     /// Entries as parts, cut where the list says how things stand. (Nothing the card was told before them counts for them.)
-    fn entries(&self, t: usize, r: Range<usize>, out: &mut Vec<Part>) {
+    fn entries(&self, t: usize, r: Range<usize>, out: &mut Vec<Part>, w: Option<&dyn Again>) {
+        let sort = |s: Option<u32>| s.zip(w).and_then(|(s, w)| self.sort(s, w));
         let (mut from, mut state) = (r.start, None);
         let first = self.cuts.partition_point(|c| (*c as usize) < r.start);
         for (i, c) in self.cuts.iter().enumerate().skip(first) {
@@ -1318,12 +1271,12 @@ impl Tape {
                 break;
             }
             if c > from {
-                out.push(Part::Entries(t, from..c, state));
+                out.push(Part::Entries(t, from..c, state, sort(state)));
             }
             (from, state) = (c, Some(i as u32));
         }
         if r.end > from {
-            out.push(Part::Entries(t, from..r.end, state));
+            out.push(Part::Entries(t, from..r.end, state, sort(state)));
         }
     }
 }

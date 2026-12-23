@@ -6,10 +6,11 @@
 //!
 //! (After another port, `render::between`, the same studio's engine; and another port's before it: docs/PROVENANCE.md.)
 
-use super::view::{self, Rows};
 use super::core;
+use super::patch::{own, rd};
+use super::view::{self, Rows};
 use gnm::gpu::{Access, Image, Submission};
-use gnm::tape::{Again, Begun, Step, Tape, What};
+use gnm::tape::{Again, Begun, Frame, KEEP, Kept, Step, Tape, What};
 use gnm::textures::Texture;
 use parking_lot::Mutex;
 use std::sync::atomic::{AtomicU32, Ordering::*};
@@ -189,7 +190,11 @@ impl Picture {
     }
 }
 
-impl Again for Picture {
+/// Which of a frame's work depends on where the camera stands.
+struct Which;
+static WHICH: Which = Which;
+
+impl Again for Which {
     fn pass(&self, b: &Begun) -> bool {
         b.keep.iter().any(|t| of_the_picture(&t.name))
     }
@@ -199,7 +204,7 @@ impl Again for Picture {
     fn program(&self, code: u64) -> bool {
         PROGRAMS.contains(&code)
     }
-    fn step(&self, s: &mut Step) -> bool {
+    fn step(&self, s: &Step) -> bool {
         match (s.program.map(|p| p.code), s.what) {
             (Some(UPDATE), What::Groups(g)) => g[0] == 11 && s.words[2] == view::WORDS as u32,
             (Some(UPDATE), _) => false,
@@ -207,12 +212,70 @@ impl Again for Picture {
             _ => true,
         }
     }
+    // (An upscaler in the smoothing's place.)
+    fn anew(&self, code: u64) -> bool {
+        code == super::taa::PROGRAM
+    }
+}
+
+/// An empty frame, for the frame builder: one whose lists are kept if pictures are to come behind it.
+pub fn begin() -> Frame {
+    if wanted() { Frame::keeping(&WHICH) } else { Frame::default() }
 }
 
 /// The camera of a frame, from its lists: the first view's block copied that is a camera's.
 fn camera(lists: &[Tape], size: (u32, u32)) -> Option<Rows> {
     let mut blocks = lists.iter().flat_map(|l| &l.steps).filter(|s| s.program.is_some_and(|p| p.code == UPDATE) && s.words[2] == view::WORDS as u32);
     blocks.find_map(|s| view::camera(&floats(&words(address(&s.words), view::WORDS)), size))
+}
+
+own! {
+    look(also): 0xbbb00, fn(u64, u64, u64), look;
+}
+/// The render job has made the frame's view (its projection, where it was before, and now the anti-aliasing's shift): the first thing that
+/// is known of a frame, before any of its lists. The view: +0x0C the projection, +0x94 to the right, up, back and where it stands (three
+/// numbers each, in the world).
+extern "sysv64" fn look(a: u64, context: u64, projection: u64) {
+    if let Some(f) = own::look() {
+        f(a, context, projection);
+    }
+    // SAFETY: the engine's view, as its own code has just filled it.
+    let v: [f32; 12] = unsafe { rd(projection - 0x0C + 0x94) };
+    let c: Rows = std::array::from_fn(|r| [v[r], v[3 + r], -v[6 + r], v[9 + r]]);
+    if WHEN.load(Relaxed) > 0 {
+        let t = FLIPPED.lock().map_or(0.0, |t| t.elapsed().as_secs_f64() * 1e3);
+        crate::info!("native: again: {t:.2} ms after the flip the view at {:.3} {:.3} {:.3} ahead {:.4} {:.4} {:.4} right {:.4} {:.4} {:.4}", c[0][3], c[1][3], c[2][3], c[0][2], c[1][2], c[2][2], c[0][0], c[1][0], c[2][0]);
+    }
+}
+
+/// (`native again when`) When the lists of the next frames come, after the flip before them, and what they bring: the camera, skinned
+/// meshes, things that moved.
+static WHEN: AtomicU32 = AtomicU32::new(0);
+static FLIPPED: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+pub fn ended() {
+    if WHEN.load(Relaxed) > 0 {
+        let now = std::time::Instant::now();
+        let last = FLIPPED.lock().replace(now);
+        WHEN.fetch_sub(1, Relaxed);
+        crate::info!("native: again: a flip, {:.2} ms after the last", last.map_or(0.0, |l| (now - l).as_secs_f64() * 1e3));
+    }
+}
+pub fn came(l: &Tape) {
+    if WHEN.load(Relaxed) == 0 {
+        return;
+    }
+    let size = crate::gpu::vk::window::render_size();
+    let t = FLIPPED.lock().map_or(0.0, |t| t.elapsed().as_secs_f64() * 1e3);
+    let n = |f: &dyn Fn(&Step) -> bool| l.steps.iter().filter(|s| f(s)).count();
+    let code = |s: &Step| s.program.map_or(0, |p| p.code);
+    let c = camera(std::slice::from_ref(l), size);
+    crate::info!(
+        "native: again: {t:.2} ms after the flip a list of {} steps: {} skin, {} bring 32 words, a camera {}",
+        l.steps.len(),
+        n(&|s| code(s) == 0x4333aa8ac0be2cbd),
+        n(&|s| code(s) == UPDATE && s.words[2] == 32),
+        c.map_or("no".into(), |c| format!("at {:.3} {:.3} {:.3} ahead {:.4} {:.4} {:.4}", c[0][3], c[1][3], c[2][3], c[0][2], c[1][2], c[2][2]))
+    );
 }
 
 /// So many frames more are drawn a second time and compared (`native again`), and how the camera is moved for it: degrees to the right and
@@ -227,29 +290,68 @@ pub fn control(line: &str) {
     let mut w = line.split_whitespace();
     let what = w.next();
     let n: Vec<f32> = w.filter_map(|x| x.parse().ok()).collect();
+    if what == Some("when") {
+        return WHEN.store(4, Release);
+    }
     if !matches!(what, Some("check" | "turn")) {
         return crate::warn!("native: again check | again turn RIGHT UP [X Y Z]");
     }
     *MOVED.lock() = std::array::from_fn(|i| n.get(i).copied().unwrap_or(0.0));
     CHECK.store(1, Release);
+    KEEP.store(true, Release);
 }
 
-/// Whether the lists of the frame being built are wanted once it is handed over.
+/// Whether what comes again of the frames being told is to be kept.
 pub fn wanted() -> bool {
-    CHECK.load(Relaxed) > 0
+    KEEP.load(Relaxed)
 }
 
-/// A frame has been handed over: its lists, and its picture.
-pub fn frame(lists: Vec<Tape>, picture: Option<&Arc<Image>>) {
-    if let (Some(i), true) = (picture, CHECK.fetch_update(AcqRel, Acquire, |n| n.checked_sub(1)).is_ok()) {
-        if let Err(e) = check(&lists, i) {
+/// A frame has been handed over: its lists, what of it comes again, and its picture.
+pub fn frame(lists: Vec<Tape>, kept: Option<Vec<Kept>>, picture: Option<&Arc<Image>>) {
+    if let (Some(k), Some(i), true) = (kept, picture, CHECK.load(Relaxed) > 0) {
+        CHECK.fetch_sub(1, AcqRel);
+        if let Err(e) = check(&lists, &k, i) {
             crate::error!("native: again: {e}");
+        }
+        if CHECK.load(Relaxed) == 0 {
+            KEEP.store(false, Release);
         }
     }
     core().give_back(lists);
 }
 
-fn check(lists: &[Tape], picture: &Arc<Image>) -> Result<(), String> {
+/// All that came before is seen by all that comes after: between the pieces of a picture (in the frame itself others lay between them).
+fn wall() -> Result<Submission, String> {
+    static WALL: Mutex<Option<Submission>> = Mutex::new(None);
+    let mut w = WALL.lock();
+    if w.is_none() {
+        let mut c = core().g.commands_again()?;
+        c.buffers(Access::All, Access::All);
+        c.barriers();
+        *w = Some(c.finish());
+    }
+    w.as_ref().and_then(|w| w.again()).ok_or_else(|| "a recording can't be submitted again".into())
+}
+
+/// The commands of a picture: what it is told, and all that comes again.
+fn commands(p: &Picture, kept: &[Kept]) -> Result<Vec<Submission>, String> {
+    let mut l = vec![p.bring()?];
+    for k in kept {
+        l.push(wall()?);
+        l.push(match k {
+            Kept::Commands(s) => s.again().ok_or("a recording can't be submitted again")?,
+            Kept::Anew(f) => {
+                let mut c = core().g.commands()?;
+                f(&mut c);
+                c.finish()
+            }
+        });
+    }
+    l.push(wall()?);
+    Ok(l)
+}
+
+fn check(lists: &[Tape], kept: &[Kept], picture: &Arc<Image>) -> Result<(), String> {
     let g = core().g;
     let taken = |name: &str| -> Result<(), String> {
         let (s, b) = super::frame::capture(picture)?;
@@ -267,11 +369,10 @@ fn check(lists: &[Tape], picture: &Arc<Image>) -> Result<(), String> {
     if m != [0.0; 5] {
         p.gather(lists);
     }
-    let mut l = core().build_again(lists, &p);
-    l[0].commands.insert(0, p.bring()?);
-    let made = t.elapsed();
-    let n = core().submit(l, &[], None);
+    let l = commands(&p, kept)?;
+    let (made, pieces) = (t.elapsed(), l.len());
+    let n = g.submit(l, &[], None)?;
     taken("b")?;
-    crate::info!("native: again: a frame's camera-dependent part once more, from {from:?} to {:?}, made in {:.2} ms, {} pieces told anew (submission {n})", p.to, made.as_secs_f64() * 1e3, p.told.len());
+    crate::info!("native: again: a frame's camera-dependent part once more, from {from:?} to {:?}, made in {:.2} ms and handed over in {:.2}, {} pieces of data told anew, {pieces} recordings (submission {n})", p.to, made.as_secs_f64() * 1e3, (t.elapsed() - made).as_secs_f64() * 1e3, p.told.len());
     Ok(())
 }

@@ -86,11 +86,14 @@ fn send(m: Message) {
                 // (The frame's critical path: above other programs, as the old renderer's command processors.)
                 #[cfg(windows)]
                 crate::thread::raise_priority();
-                let mut frame = gnm::tape::Frame::default();
+                let mut frame = super::between::begin();
                 for m in from {
                     match m {
-                        Message::List(l) => frame.add(core(), l),
-                        Message::Flip(w) => show(w, std::mem::take(&mut frame)),
+                        Message::List(l) => {
+                            super::between::came(&l);
+                            frame.add(core(), l)
+                        }
+                        Message::Flip(w) => show(w, std::mem::replace(&mut frame, super::between::begin())),
                     }
                 }
             })
@@ -113,13 +116,14 @@ pub fn flip(ctx: u64, buffer: i32, arg: i64) {
     crate::bytime::frame();
     pace();
     ENDED.fetch_add(1, Relaxed);
+    super::between::ended();
     send(Message::Flip(w));
 }
 
 fn show(w: Whole, f: gnm::tape::Frame) {
     let frame = crate::gpu::FRAMES.load(Relaxed) + 1;
     let Whole { last, uploads, picture, entry, buffer, arg } = w;
-    let (mut l, lists) = core().build_keeping(uploads, f, last);
+    let (mut l, lists, kept) = core().build_keeping(uploads, f, last);
     mark("commands made", l.len() as u64);
     // (What is added goes behind the frame's work: its last piece is the first queue's.)
     let end = &mut l.last_mut().unwrap().commands;
@@ -139,11 +143,7 @@ fn show(w: Whole, f: gnm::tape::Frame) {
         _ => core().submit(l, &[], None),
     };
     // (What of the frame comes again for pictures between it and the next.)
-    if super::between::wanted() {
-        super::between::frame(lists, picture.as_ref());
-    } else {
-        core().give_back(lists);
-    }
+    super::between::frame(lists, kept, picture.as_ref());
     // (The card's work memory for the commands it made itself this frame is free again once it has finished this submission.)
     gnm::generated::submitted(n);
     let shown = t.elapsed();

@@ -5,6 +5,7 @@ use super::resources::{Buffer, Image, View, compare};
 use super::{Gpu, Pipeline, err};
 use crate::{Access, Load, Queue, RasterState, Rect, Region, Topology, Viewport};
 use ash::vk;
+use std::sync::Arc;
 use std::sync::atomic::Ordering::*;
 
 pub(crate) struct Recorder {
@@ -12,6 +13,8 @@ pub(crate) struct Recorder {
     pub raw: vk::CommandBuffer,
     /// The queue its pool is for.
     pub queue: Queue,
+    /// Begun so that it may be submitted more than once (`Gpu::commands_again`).
+    pub again: bool,
 }
 
 pub struct Commands {
@@ -27,12 +30,19 @@ pub struct Commands {
 // SAFETY: a recording moves between threads only as a whole.
 unsafe impl Send for Commands {}
 
-/// A finished recording, to submit once.
+/// A finished recording, to submit once; one begun by `Gpu::commands_again` as often as it is asked for `again`.
 pub struct Submission {
-    r: Option<Recorder>,
+    r: Option<Arc<Recorder>>,
     gpu: &'static Gpu,
 }
 unsafe impl Send for Submission {}
+
+impl Submission {
+    /// The same commands, to be submitted once more, also while the device is at them already. None: not begun for that.
+    pub fn again(&self) -> Option<Submission> {
+        self.r.as_ref().filter(|r| r.again).map(|r| Submission { r: Some(r.clone()), gpu: self.gpu })
+    }
+}
 
 impl Drop for Submission {
     fn drop(&mut self) {
@@ -133,10 +143,20 @@ impl Gpu {
 
     /// A new recording for `queue` (`Queue::Main` where the device has no such one).
     pub fn commands_on(&'static self, queue: Queue) -> Result<Commands, String> {
+        self.recording(queue, false)
+    }
+    /// A new recording for the first queue that may be submitted several times (`Submission::again`).
+    pub fn commands_again(&'static self) -> Result<Commands, String> {
+        self.recording(Queue::Main, true)
+    }
+
+    fn recording(&'static self, queue: Queue, again: bool) -> Result<Commands, String> {
         let queue = self.there(queue);
         let ready = {
             let mut g = self.ready_commands.lock();
-            g.iter().rposition(|r| r.queue == queue).map(|i| g.swap_remove(i))
+            // (One that may be submitted several times will do for once, where there is no other.)
+            let i = g.iter().rposition(|r| r.queue == queue && r.again == again).or_else(|| if again { None } else { g.iter().rposition(|r| r.queue == queue) });
+            i.map(|i| g.swap_remove(i))
         };
         let r = match ready {
             Some(r) => r,
@@ -144,9 +164,15 @@ impl Gpu {
                 let done = self.finished();
                 let free = {
                     let mut g = self.free_commands.lock();
-                    g.iter().position(|x| x.0 <= done && x.1.queue == queue).map(|i| g.swap_remove(i).1)
+                    let mut found = None;
+                    // (One submitted several times is there several times: free with the last.)
+                    while found.is_none() {
+                        let Some(i) = g.iter().position(|x| x.0 <= done && x.1.queue == queue) else { break };
+                        found = Arc::try_unwrap(g.swap_remove(i).1).ok();
+                    }
+                    found
                 };
-                self.begin(free, queue)?
+                self.begin(free, queue, again)?
             }
         };
         Ok(Commands { gpu: self, queue, cmd: r.raw, r: Some(r), images: Vec::new(), memory: Default::default() })
@@ -156,22 +182,27 @@ impl Gpu {
     pub(crate) fn make_ready(&self) {
         let done = self.finished();
         let mut free = Vec::new();
-        self.free_commands.lock().retain_mut(|x| {
-            let over = x.0 <= done;
-            if over {
-                free.push(Recorder { pool: x.1.pool, raw: x.1.raw, queue: x.1.queue });
+        {
+            let mut g = self.free_commands.lock();
+            let mut i = 0;
+            while i < g.len() {
+                if g[i].0 <= done {
+                    // (One submitted several times is there several times: free with the last.)
+                    free.extend(Arc::try_unwrap(g.swap_remove(i).1).ok());
+                } else {
+                    i += 1;
+                }
             }
-            !over
-        });
-        let l: Vec<_> = free.into_iter().filter_map(|r| { let q = r.queue; self.begin(Some(r), q) }.map_err(|e| crate::say(2, &e)).ok()).collect();
+        }
+        let l: Vec<_> = free.into_iter().filter_map(|r| { let (q, again) = (r.queue, r.again); self.begin(Some(r), q, again) }.map_err(|e| crate::say(2, &e)).ok()).collect();
         self.ready_commands.lock().extend(l);
     }
 
     /// A recording begun: one the device is done with, or a new one.
-    fn begin(&self, free: Option<Recorder>, queue: Queue) -> Result<Recorder, String> {
+    fn begin(&self, free: Option<Recorder>, queue: Queue, again: bool) -> Result<Recorder, String> {
         // SAFETY: a pool is reset and used only once the device has finished its commands.
         unsafe {
-            let r = match free {
+            let mut r = match free {
                 Some(r) => {
                     err("reset commands", self.dev.reset_command_pool(r.pool, vk::CommandPoolResetFlags::empty()))?;
                     r
@@ -179,10 +210,12 @@ impl Gpu {
                 None => {
                     let pool = err("command pool", self.dev.create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(self.families[queue as usize]).flags(vk::CommandPoolCreateFlags::TRANSIENT), None))?;
                     let raw = err("commands", self.dev.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(pool).command_buffer_count(1)))?[0];
-                    Recorder { pool, raw, queue }
+                    Recorder { pool, raw, queue, again }
                 }
             };
-            err("begin commands", self.dev.begin_command_buffer(r.raw, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)))?;
+            r.again = again;
+            let how = if again { vk::CommandBufferUsageFlags::SIMULTANEOUS_USE } else { vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT };
+            err("begin commands", self.dev.begin_command_buffer(r.raw, &vk::CommandBufferBeginInfo::default().flags(how)))?;
             let cmd = r.raw;
             for &p in points(queue) {
                 self.dev.cmd_bind_descriptor_sets(cmd, p, self.layout, 0, &[self.table.set], &[]);
@@ -309,7 +342,7 @@ impl Commands {
         self.barriers();
         // SAFETY: the recording was begun by `commands`.
         let _ = unsafe { self.gpu.dev.end_command_buffer(self.cmd) };
-        Submission { r: self.r.take(), gpu: self.gpu }
+        Submission { r: self.r.take().map(Arc::new), gpu: self.gpu }
     }
 
     pub fn gpu(&self) -> &'static Gpu {
