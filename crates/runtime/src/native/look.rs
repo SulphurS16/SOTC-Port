@@ -235,6 +235,8 @@ pub fn control(line: &str) {
         }
         // seams 0|1: the camera's shakes as the game has them, or each step of theirs over 1/30 s (`shakes`).
         Some("seams") => super::shakes::MENDED.store(w.next() != Some("0"), std::sync::atomic::Ordering::Relaxed),
+        // angles 0|1: small turns as the game cuts them, or whole (`angles`).
+        Some("angles") => super::angles::MENDED.store(w.next() != Some("0"), std::sync::atomic::Ordering::Relaxed),
         // pictures 1|0|cameras: the run's check of its own pictures (`watching`); every picture's camera into a file.
         Some("pictures") => match w.next() {
             Some("cameras") => super::watching::cameras(),

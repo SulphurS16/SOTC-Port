@@ -44,12 +44,34 @@ pub fn init_slot() -> Result<u32, String> {
         return Err(format!("TlsAlloc returned {r}; need a direct TEB slot (<64)"));
     }
     HLE_RET_SLOT.store(r, Ordering::SeqCst);
+    for a in &ANGLE {
+        let r = unsafe { TlsAlloc() };
+        if r == u32::MAX || r >= 64 {
+            return Err(format!("TlsAlloc returned {r}; need a direct TEB slot (<64)"));
+        }
+        a.store(r, Ordering::SeqCst);
+    }
     Ok(s)
 }
 
 /// TEB TLS slot receiving the guest return address of the HLE call in
 /// progress on each thread (stored by the `sysv!` entry stubs; diagnostics).
 pub static HLE_RET_SLOT: AtomicU32 = AtomicU32::new(0);
+
+/// TEB TLS slots of the angle each thread last cut to whole units, and of what becomes of those (`native::angles`; written by its
+/// patches in the game's code).
+pub static ANGLE: [AtomicU32; 2] = [const { AtomicU32::new(0) }; 2];
+/// What stands in one of them.
+pub fn angle(which: usize) -> u32 {
+    unsafe { TlsGetValue(ANGLE[which].load(Ordering::Relaxed)) as usize as u32 }
+}
+#[cfg(test)]
+pub fn leave_angle(x: u32, then: u32) {
+    unsafe {
+        TlsSetValue(ANGLE[0].load(Ordering::Relaxed), x as usize as *const _);
+        TlsSetValue(ANGLE[1].load(Ordering::Relaxed), then as usize as *const _);
+    }
+}
 
 /// Guest return address of the innermost HLE call on this thread.
 pub fn hle_return_addr() -> u64 {
