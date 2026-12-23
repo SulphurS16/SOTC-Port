@@ -986,9 +986,12 @@ pub fn vector(tr: &mut T, ins: &Inst) -> R<()> {
             let a = match slot {
                 Some(var) => e(tr.b.load(u, None, var, None, []))?,
                 None if tr.wave => {
-                    // Wave mode: that lane's value, through the wave scratch.
+                    // Wave mode: that lane's value, through the wave scratch (with others of a run, `run_member`).
                     let x = usrc(tr, ins, &v, 0)?;
                     let lane = usrc(tr, ins, &v, 1)?;
+                    if let Some(&(n, k)) = tr.lane_runs.get(&ins.pc) {
+                        return tr.run_member(ins.pc, k, n, x, Some(lane), v.dst as u32);
+                    }
                     tr.wave_read_lane(x, lane)?
                 }
                 None => {
@@ -1549,6 +1552,10 @@ pub fn vector(tr: &mut T, ins: &Inst) -> R<()> {
             // mode (unless every lane holds the same: `uniform.rs`), else this
             // lane's (values are uniform where used)
             let a = usrc(tr, ins, &v, 0)?;
+            if let (true, Some(&(n, k))) = (tr.wave && !tr.uniform_rfl.contains(&ins.pc), tr.lane_runs.get(&ins.pc)) {
+                // (One of a run of reads sharing an exchange: its result comes at the run's end.)
+                return tr.run_member(ins.pc, k, n, a, None, v.dst as u32);
+            }
             let a = if tr.wave && !tr.uniform_rfl.contains(&ins.pc) { tr.wave_read_first(a)? } else { a };
             tr.set_sreg(v.dst as u32, a)?;
         }

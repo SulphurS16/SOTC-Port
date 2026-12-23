@@ -569,6 +569,8 @@ pub(crate) fn emit(tr: &mut T, code: &[Inst], ranges: &[std::ops::Range<usize>],
                 for k in ranges[*b].clone() {
                     let ins = &code[k];
                     if ins.is_endpgm() || ins.branch_target().is_some() {
+                        // (The branch whose condition an `If` after this block evaluates.)
+                        tr.branch_pc = ins.pc;
                         break;
                     }
                     translate_inst(tr, ins)?;

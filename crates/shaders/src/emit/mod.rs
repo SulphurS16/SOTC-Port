@@ -32,6 +32,14 @@ use rspirv::spirv::{self, BuiltIn, Capability, Decoration, ExecutionMode, Execut
 use gcn::DetMap as HashMap;
 use std::collections::BTreeSet;
 
+/// A run of lane reads under way (`T::run_member`): its first-lane slot, which of the two sets of buffers it takes, and
+/// for each read so far the register it writes and, for `v_readlane_b32`, the variable holding the lane.
+struct Run {
+    first: Word,
+    set: Word,
+    reads: Vec<(u32, Option<Word>)>,
+}
+
 /// Fragment output conversion for one target.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub(crate) struct MrtSpec {
@@ -166,6 +174,18 @@ pub(crate) struct T<'a> {
     pub wave_pad: bool,
     /// Wave mode: the `v_readfirstlane_b32` whose source every lane holds: each invocation takes its own.
     pub uniform_rfl: BTreeSet<u32>,
+    /// Wave mode: the `s_cbranch_scc*` whose SCC is the same in every invocation (`uniform::uniform_scc_branches`): taken
+    /// without a vote; and the branch whose condition comes next (its pc).
+    pub uniform_scc: BTreeSet<u32>,
+    pub branch_pc: u32,
+    /// Wave mode: runs of lane reads sharing one exchange (`uniform::lane_read_runs`, by pc: length, place), the longest,
+    /// the counter that picks their buffers and the run under way.
+    pub lane_runs: HashMap<u32, (u16, u16)>,
+    pub run_most: u32,
+    pub run_seq: Option<Word>,
+    run: Option<Run>,
+    /// The variables holding the lanes of the `v_readlane_b32` in runs, by pc (made with the function's other variables).
+    pub run_lanes: HashMap<u32, Word>,
     pub wave_scratch: Option<Word>,
     pub wave_seq: Option<Word>,
     pub wave_lane_seq: Option<Word>,
@@ -522,7 +542,7 @@ impl<'a> T<'a> {
     /// Wave mode, at entry: the counters and the first slots, then a barrier.
     pub fn wave_init(&mut self) -> R<()> {
         let zero = self.u(0);
-        for v in [self.wave_seq, self.wave_lane_seq].into_iter().flatten() {
+        for v in [self.wave_seq, self.wave_lane_seq, self.run_seq].into_iter().flatten() {
             self.b.store(v, zero, None, []).map_err(|x| format!("{x:?}"))?;
         }
         let k64 = self.u(64);
@@ -607,6 +627,88 @@ impl<'a> T<'a> {
         let f = e(self.b.i_add(u, None, base, f))?;
         let p = self.scratch_ptr(f)?;
         e(self.b.load(u, None, p, None, []))
+    }
+    /// Wave mode: read `k` of a run of `n` lane reads (`lane_runs`) that share one exchange: each publishes its value at its
+    /// own place, and the last one waits once and hands every read its result -- the first active lane's (lane 0's if none
+    /// is), or for `v_readlane_b32` that of the lane `lane` holds. Nothing between them reads or writes the registers they
+    /// write or changes EXEC (`uniform::lane_read_runs`). A run found broken off is finished first.
+    pub fn run_member(&mut self, pc: u32, k: u16, n: u16, v: Word, lane: Option<Word>, dst: u32) -> R<()> {
+        let u = self.t.u32;
+        let idx = self.local_index.ok_or("local index missing")?;
+        if self.run.as_ref().is_some_and(|r| r.reads.len() != k as usize) || (k > 0 && self.run.is_none()) {
+            self.run_finish()?;
+            // (Out of step: this read alone.)
+            let r = match lane {
+                Some(l) => self.wave_read_lane(v, l)?,
+                None => self.wave_read_first(v)?,
+            };
+            return self.set_sreg(dst, r);
+        }
+        if k == 0 {
+            let [_, first, ..] = self.wave_slots()?;
+            let seq = self.run_seq.ok_or("wave counter missing")?;
+            let set = self.wave_counter(seq, 2)?;
+            let act = self.active()?;
+            let k64 = self.u(64);
+            let cand = e(self.b.select(u, None, act, idx, k64))?;
+            let scope = self.u(spirv::Scope::Workgroup as u32);
+            let relaxed = self.u(0);
+            e(self.b.atomic_u_min(u, None, first, scope, relaxed, cand))?;
+            self.run = Some(Run { first, set, reads: Vec::new() });
+        }
+        let set = self.run.as_ref().map(|r| r.set).ok_or("no run")?;
+        let base = self.run_base(set, k as u32)?;
+        let i = e(self.b.i_add(u, None, base, idx))?;
+        let mine = self.scratch_ptr(i)?;
+        self.b.store(mine, v, None, []).map_err(|x| format!("{x:?}"))?;
+        let lane_var = match lane {
+            Some(l) => {
+                let var = *self.run_lanes.get(&pc).ok_or("no variable for a run's lane")?;
+                self.b.store(var, l, None, []).map_err(|x| format!("{x:?}"))?;
+                Some(var)
+            }
+            None => None,
+        };
+        self.run.as_mut().ok_or("no run")?.reads.push((dst, lane_var));
+        if k + 1 == n {
+            self.run_finish()?;
+        }
+        Ok(())
+    }
+    /// The first word of buffer `k` of the run buffers' set `set` (a value) in the scratch.
+    fn run_base(&mut self, set: Word, k: u32) -> R<Word> {
+        let u = self.t.u32;
+        let per_set = self.u(self.run_most * 64);
+        let s = e(self.b.i_mul(u, None, set, per_set))?;
+        let fixed = self.u(Self::SCRATCH_DWORDS + k * 64);
+        e(self.b.i_add(u, None, s, fixed))
+    }
+    /// The run under way, if any: one barrier, then every read's result.
+    fn run_finish(&mut self) -> R<()> {
+        let Some(run) = self.run.take() else { return Ok(()) };
+        let u = self.t.u32;
+        self.workgroup_barrier()?;
+        let k64 = self.u(64);
+        let f = e(self.b.load(u, None, run.first, None, []))?;
+        let none = e(self.b.i_equal(self.t.bool_, None, f, k64))?;
+        let zero = self.u(0);
+        let f = e(self.b.select(u, None, none, zero, f))?;
+        let k63 = self.u(63);
+        for (j, (dst, lane)) in run.reads.iter().enumerate() {
+            let l = match lane {
+                Some(var) => {
+                    let l = e(self.b.load(u, None, *var, None, []))?;
+                    e(self.b.bitwise_and(u, None, l, k63))?
+                }
+                None => f,
+            };
+            let base = self.run_base(run.set, j as u32)?;
+            let at = e(self.b.i_add(u, None, base, l))?;
+            let p = self.scratch_ptr(at)?;
+            let val = e(self.b.load(u, None, p, None, []))?;
+            self.set_sreg(*dst, val)?;
+        }
+        Ok(())
     }
     /// Wave mode: a workgroup barrier before an LDS access (`kind` 0 read,
     /// 1 write, 2 atomic) that conflicts with one since the last barrier.
@@ -1062,6 +1164,7 @@ fn emit_dispatch_loop(tr: &mut T, code: &[Inst], starts: &BTreeSet<u32>) -> R<()
             }
             if let Some(target) = ins.branch_target() {
                 let fall = next_pc;
+                tr.branch_pc = ins.pc;
                 let cond = branch_condition(tr, ins.op)?;
                 let tv = tr.u(target);
                 let val = match cond {
@@ -1147,6 +1250,8 @@ fn branch_condition(tr: &mut T, op: u16) -> R<Option<Word>> {
             let a = tr.wave_any(mine)?;
             Some(if op == 6 || op == 8 { e(tr.b.logical_not(tr.t.bool_, None, a))? } else { a })
         }
+        // (An SCC the same in every invocation: as it is.)
+        Some(c) if tr.wave && matches!(op, 4 | 5) && tr.uniform_scc.contains(&tr.branch_pc) => Some(c),
         Some(c) if tr.wave => {
             if matches!(op, 4 | 6 | 8) {
                 let nc = e(tr.b.logical_not(tr.t.bool_, None, c))?;
@@ -1293,6 +1398,8 @@ fn translate_as(program: &Program, options: &Options, variant: &Variant, code: &
     };
     let sampler_ty = b.type_sampler();
     let n_local: u32 = spec.cs_local_size.iter().product();
+    let uniform_rfl = if wave && n_local == 64 { uniform::uniform_readfirstlanes(code) } else { BTreeSet::new() };
+    let lane_runs = if wave && n_local == 64 && !options.wave_votes { uniform::lane_read_runs(code, &uniform_rfl, &mask_data_regs(code)).into_iter().collect() } else { HashMap::default() };
     let mut tr = T {
         b,
         t,
@@ -1320,7 +1427,14 @@ fn translate_as(program: &Program, options: &Options, variant: &Variant, code: &
         local_index: None,
         wave,
         wave_pad: wave && n_local < 64,
-        uniform_rfl: if wave && n_local == 64 { uniform::uniform_readfirstlanes(code) } else { Default::default() },
+        uniform_rfl: uniform_rfl.clone(),
+        uniform_scc: if wave && !options.wave_votes { uniform::uniform_scc_branches(code) } else { Default::default() },
+        branch_pc: u32::MAX,
+        lane_runs: lane_runs.clone(),
+        run_most: lane_runs.values().map(|x| x.0 as u32).max().unwrap_or(0),
+        run_seq: None,
+        run: None,
+        run_lanes: HashMap::default(),
         wave_scratch: None,
         wave_seq: None,
         wave_lane_seq: None,
@@ -1398,6 +1512,12 @@ fn translate_as(program: &Program, options: &Options, variant: &Variant, code: &
     if tr.wave {
         tr.wave_seq = Some(var(&mut tr, fu));
         tr.wave_lane_seq = Some(var(&mut tr, fu));
+        tr.run_seq = Some(var(&mut tr, fu));
+        let pcs: Vec<u32> = code.iter().filter(|i| i.vop3_equiv() == Some(0x101) && tr.lane_runs.contains_key(&i.pc)).map(|i| i.pc).collect();
+        for pc in pcs {
+            let v = var(&mut tr, fu);
+            tr.run_lanes.insert(pc, v);
+        }
     }
     let zero = tr.u(0);
     tr.loop_ctr = Some(tr.b.variable(tr.t.fn_u32, None, StorageClass::Function, Some(zero)));
@@ -1439,7 +1559,8 @@ fn translate_as(program: &Program, options: &Options, variant: &Variant, code: &
         stage::record(&mut tr, r as u32)?;
     }
     if tr.wave {
-        let n = tr.u(T::SCRATCH_DWORDS);
+        // (Behind the exchange buffers of single reads, two sets of buffers for the longest run of reads.)
+        let n = tr.u(T::SCRATCH_DWORDS + 2 * tr.run_most * 64);
         let arr = tr.b.type_array(tr.t.u32, n);
         let pt = tr.b.type_pointer(None, StorageClass::Workgroup, arr);
         tr.wave_scratch = Some(tr.global_var(pt, StorageClass::Workgroup));

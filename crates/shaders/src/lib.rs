@@ -74,11 +74,14 @@ pub struct Options {
     /// which the driver is asked not to copy into each (`emit::memory::functions`, `fetch`); 0: decoded at each load in every
     /// program, as before 2026-12-22. Other programs decode at each load either way. `formats_called_from()`.
     pub formats_called_from: u32,
+    /// Wave mode as before 2026-12-23: every scalar branch voted on and every lane read exchanged alone (to compare;
+    /// `emit::uniform::uniform_scc_branches`, `lane_read_runs`).
+    pub wave_votes: bool,
 }
 
 impl Default for Options {
     fn default() -> Self {
-        Options { barycentric: true, subgroup_size: 32, max_reconverge: true, denorm_flush32: true, group_memory: 48 << 10, guard: true, formats_called_from: FORMATS_CALLED_FROM }
+        Options { barycentric: true, subgroup_size: 32, max_reconverge: true, denorm_flush32: true, group_memory: 48 << 10, guard: true, formats_called_from: FORMATS_CALLED_FROM, wave_votes: false }
     }
 }
 
