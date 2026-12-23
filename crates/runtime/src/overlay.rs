@@ -113,6 +113,8 @@ struct Stats {
     told: Instant,
     load: Instant,
     cpu_gpu: Option<(f64, f64)>,
+    /// Pictures shown that lie between two frames, in the last second.
+    between: std::collections::VecDeque<Instant>,
 }
 
 static STATS: Mutex<Option<Stats>> = Mutex::new(None);
@@ -121,10 +123,21 @@ static STATS: Mutex<Option<Stats>> = Mutex::new(None);
 pub fn frame(ms: f32) {
     let now = Instant::now();
     let mut g = STATS.lock();
-    let s = g.get_or_insert_with(|| Stats { frames: Default::default(), lines: vec![], told: now - Duration::from_secs(1), load: now - Duration::from_secs(2), cpu_gpu: None });
+    let s = g.get_or_insert_with(|| Stats { frames: Default::default(), lines: vec![], told: now - Duration::from_secs(1), load: now - Duration::from_secs(2), cpu_gpu: None, between: Default::default() });
     s.frames.push_back((now, ms));
     while s.frames.front().is_some_and(|f| now - f.0 > Duration::from_secs(2)) {
         s.frames.pop_front();
+    }
+}
+
+/// A picture between two frames was shown.
+pub fn between() {
+    if let Some(s) = STATS.lock().as_mut() {
+        let now = Instant::now();
+        s.between.push_back(now);
+        while s.between.front().is_some_and(|t| now - *t > Duration::from_secs(1)) {
+            s.between.pop_front();
+        }
     }
 }
 
@@ -151,6 +164,11 @@ pub fn lines() -> (Vec<String>, bool) {
     let mut l = vec![format!("{:>4} FPS  1% LOW {:>4}", half * 2, if low > 0.0 { (1000.0 / low).round() as u32 } else { 0 }), format!("{:>5.2} MS", q(0.5))];
     if let Some((cpu, gpu)) = s.cpu_gpu {
         l[1] += &format!("  CPU {:>3.0}%  GPU {:>3.0}%", cpu, gpu);
+    }
+    // (With pictures between them: how many are shown in all.)
+    let more = s.between.iter().filter(|t| now - **t <= Duration::from_millis(500)).count();
+    if more > 0 {
+        l.push(format!("{:>4} SHOWN WITH IN-BETWEEN", (half + more) * 2));
     }
     s.lines = l;
     (s.lines.clone(), true)

@@ -4,7 +4,8 @@
 //! COUNT of them, into `film_NAME.raw` of the run's folder: "SOTCFILM", width and height (u32 each), then the pictures, eight-bit RGB.
 //! "native: film NAME: N pictures" in the log when it is written. Read by `tools/run/film.py`. Beside it `film_NAME.txt`: for each
 //! picture the time its frame ended (ms since the start) and the step the game took for it (ms), to tell a jump after a long frame from
-//! something that appears or vanishes (`tools/run/pops.py`).
+//! something that appears or vanishes (`tools/run/pops.py`); and which part of the way to the next of the engine's frames it lies at (0:
+//! it is one; the pictures between them, `between`, are filmed too).
 
 use super::core;
 use gnm::gpu::{Buffer, Image, Submission};
@@ -30,13 +31,13 @@ pub fn start(name: &str, every: u32, count: u32, part: u32) {
 }
 
 enum Piece {
-    Picture { b: Buffer, w: u32, h: u32, submission: u64, ms: f64, step: f32 },
+    Picture { b: Buffer, w: u32, h: u32, submission: u64, ms: f64, step: f32, part: f32 },
     End,
 }
 
-/// At a frame's end with its picture: a copy for the film if this frame is one of its, recorded into `l`; what is returned hands it to
-/// the writer once the frame's submission is known.
-pub fn take(i: &Arc<Image>, l: &mut Vec<Submission>) -> Option<impl FnOnce(u64) + use<>> {
+/// At a frame's end with its picture (or behind one between two frames, that `way` along): a copy for the film if this one is one of its,
+/// recorded into `l`; what is returned hands it to the writer once its submission is known.
+pub fn take(i: &Arc<Image>, l: &mut Vec<Submission>, way: f32) -> Option<impl FnOnce(u64) + use<>> {
     static NOW: Mutex<Option<(String, Sender<Piece>)>> = Mutex::new(None);
     let mut g = FILM.lock();
     let f = g.as_mut()?;
@@ -62,7 +63,7 @@ pub fn take(i: &Arc<Image>, l: &mut Vec<Submission>) -> Option<impl FnOnce(u64) 
     let (w, h) = (i.desc.width, i.desc.height);
     let (ms, step) = (crate::log::elapsed_ms(), crate::bytime::last_step());
     Some(move |submission: u64| {
-        let _ = to.send(Piece::Picture { b, w, h, submission, ms, step });
+        let _ = to.send(Piece::Picture { b, w, h, submission, ms, step, part: way });
         if last {
             let _ = to.send(Piece::End);
         }
@@ -79,11 +80,11 @@ fn writer(path: std::path::PathBuf, name: String, part: u32) -> Sender<Piece> {
         for p in from {
             match p {
                 Piece::End => break,
-                Piece::Picture { b, w, h, submission, ms, step } => {
+                Piece::Picture { b, w, h, submission, ms, step, part: way } => {
                     if submission == 0 || !core().g.wait(submission) {
                         continue;
                     }
-                    times.push_str(&format!("{n} {ms:.3} {:.3}\n", step * 1000.0));
+                    times.push_str(&format!("{n} {ms:.3} {:.3} {way:.3}\n", step * 1000.0));
                     let (sw, sh) = (w / part, h / part);
                     if out.is_none() {
                         let Ok(f) = std::fs::File::create(&path) else { return crate::warn!("native: film {}: can't be written", path.display()) };

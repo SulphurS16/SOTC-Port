@@ -964,6 +964,12 @@ impl Context {
         }
         self.hand_over(VERTEX);
         self.hand_over(PIXEL);
+        if self.tape.kept && crate::tape::WATCHED.get().is_some_and(|l| l.contains(&vertex.code)) {
+            let now = (vertex.code, self.stages[VERTEX].user);
+            if self.tape.watched.last() != Some(&now) {
+                self.tape.watched.push(now);
+            }
+        }
         let turn = self.counts.draws.wrapping_add(self.core.turn.load(std::sync::atomic::Ordering::Relaxed));
         for (i, stage) in [VERTEX, PIXEL].into_iter().enumerate() {
             let e = match self.stages[stage].program {

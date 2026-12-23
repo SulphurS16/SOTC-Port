@@ -205,6 +205,9 @@ pub trait Again: Sync {
 /// Whether lists begun from now on say how things stand wherever they may have to be cut for that.
 pub static KEEP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// Vertex programs, by the hash of their code, whose registers are wanted of every draw in lists that are kept (`Tape::watched`).
+pub static WATCHED: std::sync::OnceLock<&'static [u64]> = std::sync::OnceLock::new();
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Comes {
     Once,
@@ -271,6 +274,8 @@ pub struct Tape {
     at: Vec<u32>,
     /// The list says how things stand in front of every pass and all commands of the port's own (`KEEP`).
     pub kept: bool,
+    /// What draws with vertex programs somebody watches (`WATCHED`) had in their registers, in a list that is kept: the program's code.
+    pub watched: Vec<(u64, [u32; 16])>,
     pub touches: Vec<Touch>,
     /// (`SOTC_GRASS_ORDER=1`) bit 0: the grass's table copied in this list (`VirtualGeometrySceneContext::Create`, 0x610 bytes by the
     /// engine's copy program); bit 1: the grass culled (`CullBatches`).
@@ -309,6 +314,7 @@ impl Tape {
         self.labels.clear();
         self.beside = None;
         self.kept = false;
+        self.watched.clear();
     }
     /// A label of the game's, behind all entries so far.
     pub fn label(&mut self, address: u64, what: Named) {

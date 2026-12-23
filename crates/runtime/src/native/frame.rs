@@ -141,7 +141,7 @@ fn show(w: Whole, f: gnm::tape::Frame, between: &mut super::between::Between) {
             b
         });
     }
-    let film = picture.as_ref().and_then(|i| super::film::take(i, end));
+    let film = picture.as_ref().and_then(|i| super::film::take(i, end, 0.0));
     let looks = super::look::take(end);
     let t = Instant::now();
     let n = match &picture {
@@ -220,8 +220,49 @@ pub fn wait_frame(label: u64, want: u64) {
 /// starts the schedule anew rather than letting the next ones crowd in.
 fn pace() {
     static NEXT: Mutex<Option<Instant>> = Mutex::new(None);
+    // (With pictures between the engine's frames the limit is theirs together, and each has its time on the display.)
+    let share = super::between::share();
+    let least = super::room::least_apart(share as usize - 1, display()).as_secs_f64();
+    let every = limit().map_or(0.0, |rate| share as f64 / rate).max(least);
+    if every <= 0.0 {
+        *NEXT.lock() = None;
+        return;
+    }
+    let every = Duration::from_secs_f64(every);
+    let mut next = NEXT.lock();
+    let now = Instant::now();
+    HELD.store(0, Relaxed);
+    match *next {
+        Some(t) if t > now => {
+            wait_until(t);
+            HELD.store((t - now).as_micros() as u64, Relaxed);
+            *next = Some(t + every);
+        }
+        Some(t) if now < t + every / 2 => *next = Some(t + every),
+        _ => *next = Some(now + every),
+    }
+}
+
+/// How long the last frame was held back for its pace, in microseconds.
+static HELD: AtomicU64 = AtomicU64::new(0);
+/// The same in milliseconds.
+pub fn held() -> f64 {
+    HELD.load(Relaxed) as f64 / 1e3
+}
+
+/// The display's own rate.
+pub fn display() -> Option<f64> {
+    match crate::gpu::vk::window::refresh_hz() {
+        0 => None,
+        // (59 Hz and the like are 59.94.)
+        hz => Some(if matches!(hz, 59 | 119 | 143 | 239) { (hz + 1) as f64 * 1000.0 / 1001.0 } else { hz as f64 }),
+    }
+}
+
+/// Pictures a second at most, by the limit in force; None: there is none.
+pub fn limit() -> Option<f64> {
     let fps = crate::tune::get(crate::tune::FPS);
-    let rate = if fps > 0 {
+    if fps > 0 {
         Some(fps as f64)
     } else if crate::tune::get(crate::tune::FRAME_CAP) == 0 {
         // (`SOTC_FRAME_CAP=0`: test runs measuring without any limit.)
@@ -230,27 +271,8 @@ fn pace() {
         match crate::config::frame_limit() {
             crate::config::FrameLimit::None => None,
             crate::config::FrameLimit::Fps(n) => Some(n as f64),
-            crate::config::FrameLimit::Display => match crate::gpu::vk::window::refresh_hz() {
-                0 => None,
-                // (59 Hz and the like are 59.94.)
-                hz => Some(if matches!(hz, 59 | 119 | 143 | 239) { (hz + 1) as f64 * 1000.0 / 1001.0 } else { hz as f64 }),
-            },
+            crate::config::FrameLimit::Display => display(),
         }
-    };
-    let Some(rate) = rate else {
-        *NEXT.lock() = None;
-        return;
-    };
-    let every = Duration::from_secs_f64(1.0 / rate);
-    let mut next = NEXT.lock();
-    let now = Instant::now();
-    match *next {
-        Some(t) if t > now => {
-            wait_until(t);
-            *next = Some(t + every);
-        }
-        Some(t) if now < t + every / 2 => *next = Some(t + every),
-        _ => *next = Some(now + every),
     }
 }
 

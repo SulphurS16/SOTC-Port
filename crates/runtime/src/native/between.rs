@@ -40,6 +40,7 @@ const FAR: (f32, f32) = (1.5, 20.0);
 pub fn set(n: u32) {
     let n = if n == AUTO { n } else { n.min(MOST) };
     if MODE.swap(n, Relaxed) != n {
+        gnm::tape::WATCHED.get_or_init(|| &PARTICLES);
         KEEP.store(n > 0, Release);
         crate::info!("native: between: {} pictures between two frames from now on", if n == AUTO { "as many as there is room for".into() } else { n.to_string() });
         // (The window needs more images, or fewer.)
@@ -57,17 +58,29 @@ pub fn images() -> u32 {
     }
 }
 
+/// Pictures shown from one of the engine's frames to the next, that one among them: the pace of the engine's frames is theirs, so that the
+/// pictures between have moments of their own (`frame::pace`). 1: none.
+static SHARE: AtomicU32 = AtomicU32::new(1);
+pub fn share() -> u32 {
+    if on() { SHARE.load(Relaxed) } else { 1 }
+}
+
 /// Frames looked at; pictures made; frames without any, by why (nothing known of them, the camera put elsewhere, no image of the window's to
 /// spare, trouble); microseconds to make a frame's; things and bodies moved on, bodies that stay.
 static COUNTS: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
+/// (`native between tell`) Cloth and things of so many frames more into the log.
+static TELL: AtomicU32 = AtomicU32::new(0);
+pub fn tell() {
+    TELL.store(5, Relaxed);
+}
 /// In words, for the log's line of figures; counted anew after.
 pub fn status() -> Option<String> {
     let c = COUNTS.each_ref().map(|c| c.swap(0, Relaxed));
     (c[0] > 0).then(|| {
         let made = (c[0] - c[2] - c[3] - c[4] - c[5]).max(1);
         format!(
-            "between: {} pictures behind {} frames ({} without: not known {}, a cut {}, no image of the window's {}, trouble {}), {} us to make a frame's; {} things and {} bodies moved on in each, {} bodies stay; {}",
-            c[1], c[0], c[2] + c[3] + c[4] + c[5], c[2], c[3], c[4], c[5], c[6] / made, c[7] / made, c[8] / made, c[9] / made, showing::status()
+            "between: {} pictures behind {} frames ({} without: not known {}, a cut {}, no image of the window's {}, trouble {}), {} us to make a frame's; {} things and {} bodies moved on in each, {} bodies stay; the card takes {:.1} ms for a frame, {:.1} for a picture between; {}",
+            c[1], c[0], c[2] + c[3] + c[4] + c[5], c[2], c[3], c[4], c[5], c[6] / made, c[7] / made, c[8] / made, c[9] / made, showing::work().0, showing::work().1, showing::status()
         )
     })
 }
@@ -189,6 +202,7 @@ pub struct Known {
 
 own! {
     look(also): 0xbbb00, fn(u64, u64, u64), look;
+    planes(also): 0x152950, fn(u64, u64, u64), planes;
     skinned(also): 0x192f20, fn(u64), skinned;
     cloth(also): 0x368a70, fn(u64, u64, u64), cloth;
 }
@@ -204,7 +218,7 @@ extern "sysv64" fn look(a: u64, context: u64, projection: u64) {
     }
     // SAFETY: the engine's view and scene, as its own code has just filled them.
     let k = unsafe {
-        let v: [f32; 12] = rd(projection - 0x0C + 0x94);
+        let v: [f32; 12] = rd(projection - VIEW_PROJECTION + 0x94);
         let scene: u64 = rd(context + 0x10);
         Known {
             camera: std::array::from_fn(|r| [v[r], v[3 + r], -v[6 + r], v[9 + r]]),
@@ -214,7 +228,52 @@ extern "sysv64" fn look(a: u64, context: u64, projection: u64) {
             cloths: std::mem::take(&mut *CLOTHS.lock()),
         }
     };
+    static LAST: Mutex<Option<Rows>> = Mutex::new(None);
+    let (far, turned) = LAST.lock().replace(k.camera).map_or((0.0, 0.0), |l| view::apart(&l, &k.camera));
+    VIEW.store(projection - VIEW_PROJECTION, Relaxed);
+    WIDER.store(wider(far, turned).to_bits(), Relaxed);
     super::frame::known(Box::new(k));
+}
+
+/// The main view of the frame the engine is making (`look`), and how much wider it is to be culled for the pictures between that frame and the
+/// next: radians to every side.
+static VIEW: AtomicU64 = AtomicU64::new(0);
+static WIDER: AtomicU32 = AtomicU32::new(0);
+/// Where in a view its projection lies, and the way from the world to it (four times three numbers).
+const VIEW_PROJECTION: u64 = 0x0C;
+const VIEW_WAY: u64 = 0xC4;
+
+/// The engine leaves out what a frame's own camera doesn't see, before the next one is known. So the camera is taken to go on as it went,
+/// somewhat faster; with that much more to every side nothing is missing along the edge it turns to. (Something two metres away goes by
+/// at the side as fast as the way says.)
+fn wider(far: f32, turned: f32) -> f32 {
+    if far > FAR.0 || turned > FAR.1 { 0.0 } else { (0.3 + 1.25 * turned).to_radians() + (far / 2.0).atan() }
+}
+/// A projection that sees `more` radians further to every side.
+fn opened(p: &mut [f32; 16], more: f32) {
+    for r in 0..2 {
+        let half = (1.0 / p[5 * r].max(1e-3)).atan();
+        let k = 1.0 / ((half + more).min(1.5).tan() * p[5 * r]);
+        (0..4).for_each(|c| p[4 * c + r] *= k);
+    }
+}
+/// The planes a view is culled with, from its way and its projection: the main view's from a wider one.
+extern "sysv64" fn planes(list: u64, way: u64, projection: u64) {
+    let Some(f) = own::planes() else { return };
+    let v = VIEW.load(Relaxed);
+    if v == 0 || !on() {
+        return f(list, way, projection);
+    }
+    // SAFETY: the engine's own objects at the entry of its function. (They may be copies of the view's.)
+    unsafe {
+        let same = |a: u64, b: u64, n: u64| a == b || (0..n).all(|k| rd::<u32>(a + 4 * k) == rd::<u32>(b + 4 * k));
+        if !same(way, v + VIEW_WAY, 12) || !same(projection, v + VIEW_PROJECTION, 16) {
+            return f(list, way, projection);
+        }
+        let mut p: [f32; 16] = rd(projection);
+        opened(&mut p, f32::from_bits(WIDER.load(Relaxed)));
+        f(list, way, p.as_ptr() as u64);
+    }
 }
 /// A skinned model's streams are made: two of corners (+0xE8, +0x110, each beginning with its description).
 extern "sysv64" fn skinned(model: u64) {
@@ -272,6 +331,9 @@ struct Told {
 const FOG_ROWS: [u64; 5] = [0x21f33adbe3c4833d, 0xe087507ff4d8fba0, 0xff6c4ac25204e28e, 0x1db4c850a6f5cc97, 0xd95ce03d0ea26913];
 /// Makes tiles of what moved: how long its blur is stands first in its table (`motionblursetup`).
 const BLUR: u64 = 0x434c68bbce55b0ae;
+/// Vertex programs that draw particles (`particle-translucent`): the first pointer of the table their registers name leads to one of the pass's
+/// own, which begins with the way from the world to the picture, by columns.
+const PARTICLES: [u64; 3] = [0xba5f8c62a1ca29ec, 0x954ec4727c0015b6, 0xadf6618cafd77653];
 const FOG_VOLUMES: u64 = 0xda46e7307291604c;
 const REFLECTIONS: [u64; 2] = [0xa7a60c56f3db147b, 0xf92e80265c1b75d6];
 const AMBIENT_SHADOWS: [u64; 2] = [0x6e6eb1dcbf5d6b28, 0xd546271386319919];
@@ -299,6 +361,12 @@ impl Told {
 
     /// Works out what the frame's steps are to find instead.
     fn gather(&mut self, lists: &[Tape]) {
+        for (_, user) in lists.iter().flat_map(|l| &l.watched) {
+            let t = words(address(user), 2);
+            if t.len() == 2 {
+                self.particles(address(&t));
+            }
+        }
         for s in lists.iter().flat_map(|l| &l.steps) {
             let Some(p) = s.program.map(|p| p.code) else { continue };
             if p == UPDATE {
@@ -347,6 +415,24 @@ impl Told {
                 let n = words(own, 1).first().copied().unwrap_or(0) as usize;
                 self.each(own + 0x50, 0, 112, n.min(128), |b, p| view::from_view(&mut b[..24], &p.from, &p.to));
             }
+        }
+    }
+    /// A particles' pass's way from the world to the picture, if that is the camera's: a point's place across, up and down and its distance are
+    /// told by planes through where the camera stands.
+    fn particles(&mut self, a: u64) {
+        let m = floats(&words(a, 16));
+        if m.len() < 16 {
+            return;
+        }
+        let mut r: [f32; 16] = std::array::from_fn(|i| m[i % 4 * 4 + i / 4]);
+        let stands = |r: &[f32]| {
+            let at: f32 = (0..3).map(|c| r[c] * self.from[c][3]).sum::<f32>() + r[3];
+            at.abs() < 1e-3 * (1.0 + (0..3).map(|c| (r[c] * self.from[c][3]).abs()).sum::<f32>())
+        };
+        if [0, 1, 3].iter().all(|k| stands(&r[4 * k..4 * k + 4])) {
+            view::anew(&mut r, &self.from, &self.to);
+            let m: [f32; 16] = std::array::from_fn(|i| r[i % 4 * 4 + i / 4]);
+            self.tell(a, &m);
         }
     }
     /// Records of so many bytes: what begins `at` bytes into each, up to its end, made anew.
@@ -423,10 +509,10 @@ struct Thing {
 }
 impl Thing {
     /// The record for a picture a part `f` of its last way further: there, and where this frame has it.
-    fn on(&self, f: f32) -> Vec<u32> {
+    fn on(&self, f: f32, near: [f32; 3]) -> Vec<u32> {
         let place = |v: &[f32]| -> Rows { std::array::from_fn(|r| std::array::from_fn(|c| v[4 * r + c])) };
         let now = &self.old[..12];
-        let there = self.goes_on.then(|| view::onward(&place(now), &place(&self.old[12..]), f)).flatten();
+        let there = self.goes_on.then(|| view::onward(&place(now), &place(&self.old[12..]), f, near)).flatten();
         let mut v = there.map_or_else(|| now.to_vec(), |m| m.as_flattened().to_vec());
         v.extend_from_slice(now);
         v.iter().map(|x| x.to_bits()).collect()
@@ -483,6 +569,7 @@ pub struct Between {
     aside: HashMap<String, Image>,
     kept_corners: Option<Buffer>,
     onward: Option<Pipeline>,
+    room: super::room::Room,
 }
 
 /// Steps that leave something the next frame reads: which of their images they write it into, and which has the frame before's.
@@ -553,9 +640,19 @@ impl Between {
             }
             if let (Some(kept), Some((picture, entry)), Some(known), true) = (kept, picture, known, well) {
                 let moved = self.moved(&lists, &known.cloths);
-                let n = MODE.load(Relaxed).min(MOST) as usize;
-                self.plan = Some(Plan { lists, kept, picture: picture.clone(), entry, known, moved, n, of });
-                return true;
+                let limit = super::frame::limit().unwrap_or(f64::MAX).min(super::frame::display().unwrap_or(f64::MAX));
+                let room = self.room.frame(showing::work(), super::frame::held(), limit, MOST as usize);
+                let n = match MODE.load(Relaxed) {
+                    AUTO => room,
+                    n => n as usize,
+                };
+                SHARE.store(n as u32 + 1, Relaxed);
+                if n > 0 {
+                    self.plan = Some(Plan { lists, kept, picture: picture.clone(), entry, known, moved, n, of });
+                    return true;
+                }
+                core().give_back(lists);
+                return false;
             }
             COUNTS[2].fetch_add(1, Relaxed);
         }
@@ -616,6 +713,15 @@ impl Between {
         for &(now, before, n) in cloths {
             body(now, before, n, &self.corners);
         }
+        if TELL.fetch_update(Relaxed, Relaxed, |n| n.checked_sub(1)).is_ok() {
+            for &(now, before, n) in cloths {
+                let at = |a: u64, k: u32| floats(&words(a + 12 * k as u64, 3));
+                crate::info!("native: between: cloth {now:#x} before {before:#x} (was there: {}) {n} corners: {:?} from {:?}, the middle one {:?} from {:?}", self.corners.contains(&before), at(now, 0), at(before, 0), at(now, n / 2), at(before, n / 2));
+            }
+            for t in m.things.iter().take(40) {
+                crate::info!("native: between: thing {:#x} goes on {}: {:?}", t.record, t.goes_on, [3, 7, 11, 15, 19, 23].map(|i| t.old[i]));
+            }
+        }
         (self.things, self.corners) = (things, corners);
         m
     }
@@ -627,7 +733,9 @@ impl Between {
         let from = camera(&p.lists, size).ok_or("no camera in the frame's lists")?;
         let (far, turned) = view::apart(&p.known.camera, &next.camera);
         let wider = (0..2).map(|k| next.sees[k] / p.known.sees[k]).fold((1.0f32, 1.0f32), |a, x| (a.0.min(x), a.1.max(x)));
-        if far > FAR.0 || turned > FAR.1 || wider.0 < 0.8 || wider.1 > 1.25 {
+        // (The free camera and photo mode draw from another place than the engine's own view: where that goes isn't known in time.)
+        let own = view::apart(&from, &p.known.camera);
+        if far > FAR.0 || turned > FAR.1 || wider.0 < 0.8 || wider.1 > 1.25 || own.0 > 0.05 || own.1 > 0.2 {
             COUNTS[3].fetch_add(1, Relaxed);
             return Ok(0);
         }
@@ -653,7 +761,7 @@ impl Between {
             t.write(&mut c);
             for t in &p.moved.things {
                 if let Some((b, at)) = core().space.find(t.record) {
-                    c.write_buffer(b, at, &t.on(on));
+                    c.write_buffer(b, at, &t.on(on, std::array::from_fn(|r| from[r][3])));
                 }
             }
             wall(&mut c);
@@ -662,11 +770,15 @@ impl Between {
             if let Some(m) = MARKS.lock().as_mut() {
                 m.names = p.kept.iter().map(|k| if let Kept::Commands(_, n) = k { n.clone() } else { "made anew".into() }).collect();
             }
-            again(&p.kept, &mut l)?;
+            again(&p.kept, k as u32 + 1, &mut l)?;
+            let film = super::film::take(&p.picture, &mut l, f);
             if k + 1 == n {
                 l.push(self.after(p, &carried)?);
             }
             last = showing::more(image, &p.picture, p.entry, l, f)?;
+            if let Some(f) = film {
+                f(last);
+            }
             COUNTS[1].fetch_add(1, Relaxed);
         }
         gnm::generated::again(last);
@@ -780,7 +892,7 @@ impl Between {
 }
 
 /// All that comes again, behind what a picture is told: each piece after all before it (in the frame itself others lay between them).
-fn again(kept: &[Kept], l: &mut Vec<Submission>) -> Result<(), String> {
+fn again(kept: &[Kept], picture: u32, l: &mut Vec<Submission>) -> Result<(), String> {
     static WALL: Mutex<Option<Submission>> = Mutex::new(None);
     const NOT: &str = "a recording can't be submitted again";
     let mut w = WALL.lock();
@@ -801,7 +913,7 @@ fn again(kept: &[Kept], l: &mut Vec<Submission>) -> Result<(), String> {
             Kept::Commands(s, _) => s.again().ok_or(NOT)?,
             Kept::Anew(f) => {
                 let mut c = core().g.commands()?;
-                f(&mut c);
+                crate::gpu::upscale::for_picture(picture, || f(&mut c));
                 c.finish()
             }
         });
@@ -873,6 +985,7 @@ pub fn control(line: &str) {
         return crate::warn!("native: again check | again turn RIGHT UP [X Y Z]");
     }
     *MOVED.lock() = std::array::from_fn(|i| n.get(i).copied().unwrap_or(0.0));
+    gnm::tape::WATCHED.get_or_init(|| &PARTICLES);
     CHECK.store(1, Release);
     KEEP.store(true, Release);
 }
@@ -899,10 +1012,27 @@ fn check(lists: &[Tape], kept: &[Kept], picture: &Arc<Image>) -> Result<(), Stri
     wall(&mut c);
     p.write(&mut c);
     let mut l = vec![c.finish()];
-    again(kept, &mut l)?;
+    again(kept, 1, &mut l)?;
     let (made, pieces) = (t.elapsed(), l.len());
     let n = g.submit(l, &[], None)?;
     taken("b")?;
     crate::info!("native: again: a frame's camera-dependent part once more, from {from:?} to {:?}, made in {:.2} ms and handed over in {:.2}, {} pieces of data told anew, {pieces} recordings (submission {n})", p.to, made.as_secs_f64() * 1e3, (t.elapsed() - made).as_secs_f64() * 1e3, p.told.len());
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{opened, wider};
+
+    #[test]
+    fn a_view_with_wider_edges() {
+        // 70 degrees across, 43 up and down; two more to every side.
+        let (x, y) = (35f32.to_radians(), 21.5f32.to_radians());
+        let mut p = [1.0 / x.tan(), 0.0, 0.0, 0.0, 0.0, 1.0 / y.tan(), 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.1, 0.0];
+        opened(&mut p, 2f32.to_radians());
+        assert!(((1.0 / p[0]).atan().to_degrees() - 37.0).abs() < 1e-3 && ((1.0 / p[5]).atan().to_degrees() - 23.5).abs() < 1e-3);
+        assert_eq!((p[11], p[14]), (1.0, 0.1));
+        // A camera that stands: a third of a degree; one put somewhere else: nothing lies between.
+        assert!((wider(0.0, 0.0).to_degrees() - 0.3).abs() < 1e-4 && wider(5.0, 0.0) == 0.0 && wider(0.05, 3.0).to_degrees() > 4.0);
+    }
 }

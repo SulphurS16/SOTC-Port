@@ -104,44 +104,67 @@ pub fn time(b: &[f32]) -> f32 {
     b[TIME / 4]
 }
 
-/// A thing that moved from `before` to `now`, a part `f` of that further: turned about the same axis, moved the same way. None: it stood
-/// still, or was put somewhere else. (From another port, crates/between.)
-pub fn onward(now: &Rows, before: &Rows, f: f32) -> Option<Rows> {
+/// A thing that moved from `before` to `now`, a part `f` of that further: the same motion of the whole goes on, turning about the same line in
+/// the world, wherever that lies. None: it stood still, or was put somewhere else: neither where the thing's own middle is nor at `near`
+/// (where the camera stands) did that motion bring anything less than a metre and a half away. (A thing's middle can be far from all that is
+/// seen of it: cloth is drawn from corners in the world, moved by what the body went since they were made, a turn about the world's own
+/// middle. After another port, crates/between, which moves the middle and turns the thing.)
+pub fn onward(now: &Rows, before: &Rows, f: f32, near: [f32; 3]) -> Option<Rows> {
     if now == before || !now.iter().chain(before).flatten().all(|x| x.is_finite() && x.abs() < 1e6) {
         return None;
     }
-    let way: [f64; 3] = std::array::from_fn(|r| now[r][3] as f64 - before[r][3] as f64);
-    if way.iter().map(|x| x * x).sum::<f64>() > 1.5 * 1.5 {
+    type M = [[f64; 3]; 3];
+    let of = |a: &Rows| -> M { std::array::from_fn(|r| std::array::from_fn(|c| a[r][c] as f64)) };
+    let on = |m: &M, v: [f64; 3]| -> [f64; 3] { std::array::from_fn(|r| (0..3).map(|k| m[r][k] * v[k]).sum()) };
+    let place = |a: &Rows| -> [f64; 3] { std::array::from_fn(|r| a[r][3] as f64) };
+    // Back from a matrix, by its cofactors.
+    let back = |b: &M| -> Option<M> {
+        let co: M = std::array::from_fn(|r| std::array::from_fn(|c| b[(r + 1) % 3][(c + 1) % 3] * b[(r + 2) % 3][(c + 2) % 3] - b[(r + 1) % 3][(c + 2) % 3] * b[(r + 2) % 3][(c + 1) % 3]));
+        let size: f64 = (0..3).map(|c| b[0][c] * co[0][c]).sum();
+        (size.abs() > 1e-12).then(|| std::array::from_fn(|r| std::array::from_fn(|c| co[c][r] / size)))
+    };
+    let (n, b) = (of(now), of(before));
+    let (at, was) = (place(now), place(before));
+    // What was at x is at `turn` x + `way` now.
+    let b1 = back(&b)?;
+    let turn: M = std::array::from_fn(|r| std::array::from_fn(|c| (0..3).map(|k| n[r][k] * b1[k][c]).sum()));
+    let t = on(&turn, was);
+    let way: [f64; 3] = std::array::from_fn(|r| at[r] - t[r]);
+    let far = |x: [f64; 3]| -> f64 {
+        let y = on(&turn, x);
+        (0..3).map(|r| (y[r] + way[r] - x[r]).powi(2)).sum::<f64>().sqrt()
+    };
+    if far(was).min(far(near.map(|x| x as f64))) > 1.5 {
         return None;
     }
-    let m = |a: &Rows| -> [[f64; 3]; 3] { std::array::from_fn(|r| std::array::from_fn(|c| a[r][c] as f64)) };
-    let (n, b) = (m(now), m(before));
-    // The turn from one to the other: `n` times back from `b` (by its cofactors).
-    let co: [[f64; 3]; 3] = std::array::from_fn(|r| std::array::from_fn(|c| b[(r + 1) % 3][(c + 1) % 3] * b[(r + 2) % 3][(c + 2) % 3] - b[(r + 1) % 3][(c + 2) % 3] * b[(r + 2) % 3][(c + 1) % 3]));
-    let size: f64 = (0..3).map(|c| b[0][c] * co[0][c]).sum();
-    if size.abs() < 1e-12 {
-        return None;
-    }
-    let turn: [[f64; 3]; 3] = std::array::from_fn(|r| std::array::from_fn(|c| (0..3).map(|k| n[r][k] * co[c][k]).sum::<f64>() / size));
     let cos = ((turn[0][0] + turn[1][1] + turn[2][2] - 1.0) / 2.0).clamp(-1.0, 1.0);
     let even = (0..3).all(|r| (0..3).all(|c| ((0..3).map(|k| turn[r][k] * turn[c][k]).sum::<f64>() - (r == c) as u32 as f64).abs() < 0.02));
     let angle = cos.acos();
     if !even || angle > 0.8 {
         // (It grew, or turns too fast to say about what: its way alone.)
-        return Some(std::array::from_fn(|r| std::array::from_fn(|c| if c == 3 { now[r][3] + f * way[r] as f32 } else { now[r][c] })));
+        return Some(std::array::from_fn(|r| std::array::from_fn(|c| if c == 3 { now[r][3] + f * (at[r] - was[r]) as f32 } else { now[r][c] })));
     }
-    // (About its axis by that part of the angle.)
-    let axis = [turn[2][1] - turn[1][2], turn[0][2] - turn[2][0], turn[1][0] - turn[0][1]];
-    let l = axis.iter().map(|x| x * x).sum::<f64>().sqrt();
-    let part = if l < 1e-9 {
-        std::array::from_fn(|r| std::array::from_fn(|c| (r == c) as u32 as f64))
-    } else {
-        let a = axis.map(|x| x / l);
-        let (s, c) = (angle * f as f64).sin_cos();
-        let cross = [[0.0, -a[2], a[1]], [a[2], 0.0, -a[0]], [-a[1], a[0], 0.0]];
-        std::array::from_fn(|r| std::array::from_fn(|k| (r == k) as u32 as f64 * c + (1.0 - c) * a[r] * a[k] + s * cross[r][k])) as [[f64; 3]; 3]
+    // The turn as an axis as long as its angle (the unevenness of nearly nothing divided out by a series); the motion's own speed, from which
+    // its way comes; and both for that part of it.
+    let long = if angle < 1e-3 { 0.5 + angle * angle / 12.0 } else { angle / (2.0 * angle.sin()) };
+    let axis = [turn[2][1] - turn[1][2], turn[0][2] - turn[2][0], turn[1][0] - turn[0][1]].map(|x| x * long);
+    let powers = |w: [f64; 3]| -> (M, M) {
+        let cross: M = [[0.0, -w[2], w[1]], [w[2], 0.0, -w[0]], [-w[1], w[0], 0.0]];
+        let twice: M = std::array::from_fn(|r| std::array::from_fn(|c| (0..3).map(|k| cross[r][k] * cross[k][c]).sum()));
+        let q = w.iter().map(|x| x * x).sum::<f64>();
+        let o = q.sqrt();
+        let (a, b, c) = if o < 1e-3 { (1.0 - q / 6.0, 0.5 - q / 24.0, 1.0 / 6.0 - q / 120.0) } else { (o.sin() / o, (1.0 - o.cos()) / q, (o - o.sin()) / (q * o)) };
+        let one = |r: usize, c: usize| (r == c) as u32 as f64;
+        (
+            std::array::from_fn(|r| std::array::from_fn(|k| one(r, k) + a * cross[r][k] + b * twice[r][k])),
+            std::array::from_fn(|r| std::array::from_fn(|k| one(r, k) + b * cross[r][k] + c * twice[r][k])),
+        )
     };
-    Some(std::array::from_fn(|r| std::array::from_fn(|c| if c == 3 { (now[r][3] as f64 + f as f64 * way[r]) as f32 } else { (0..3).map(|k| part[r][k] * n[k][c]).sum::<f64>() as f32 })))
+    let speed = on(&back(&powers(axis).1)?, way);
+    let f = f as f64;
+    let (part, drift) = powers(axis.map(|x| x * f));
+    let (went, turned) = (on(&drift, speed.map(|x| x * f)), on(&part, at));
+    Some(std::array::from_fn(|r| std::array::from_fn(|c| if c == 3 { (turned[r] + went[r]) as f32 } else { (0..3).map(|k| part[r][k] * n[k][c]).sum::<f64>() as f32 })))
 }
 
 /// Rows from the world to the view, or to anything through it (a plane through the camera's place each), for a camera that moved.
@@ -310,16 +333,42 @@ mod tests {
 
     #[test]
     fn what_turns_goes_on_turning() {
-        // Two metres high, turned by four degrees about its upright and moved by 20 cm: half of that further.
+        // Two metres high, turned by four degrees about its upright: half of that further.
         let thing = |deg: f32, x: f32| -> Rows {
             let (s, c) = deg.to_radians().sin_cos();
             [[2.0 * c, 0.0, 2.0 * s, x], [0.0, 2.0, 0.0, 1.0], [-2.0 * s, 0.0, 2.0 * c, 5.0]]
         };
-        let on = onward(&thing(4.0, 0.2), &thing(0.0, 0.0), 0.5).unwrap();
-        for (a, b) in on.iter().flatten().zip(thing(6.0, 0.3).iter().flatten()) {
-            assert!((a - b).abs() < 1e-5, "{on:?}");
-        }
-        assert!(onward(&thing(4.0, 0.2), &thing(4.0, 0.2), 0.5).is_none() && onward(&thing(0.0, 5.0), &thing(0.0, 0.0), 0.5).is_none());
+        let near = |a: &Rows, b: &Rows, by: f32| a.iter().flatten().zip(b.iter().flatten()).all(|(a, b)| (a - b).abs() < by);
+        let on = onward(&thing(4.0, 0.0), &thing(0.0, 0.0), 0.5, [0.0; 3]).unwrap();
+        assert!(near(&on, &thing(6.0, 0.0), 1e-5), "{on:?}");
+        // Without a turn straight on; not at all where it stood, or was put five metres off.
+        let on = onward(&thing(4.0, 0.2), &thing(4.0, 0.0), 0.5, [0.0; 3]).unwrap();
+        assert!(near(&on, &thing(4.0, 0.3), 1e-5), "{on:?}");
+        assert!(onward(&thing(4.0, 0.2), &thing(4.0, 0.2), 0.5, [0.0; 3]).is_none() && onward(&thing(0.0, 5.0), &thing(0.0, 0.0), 0.5, [0.0; 3]).is_none());
+        // Moved and turned: twice half a motion is the whole of it.
+        let (a, b) = (thing(0.0, 0.0), thing(4.0, 0.2));
+        let half = onward(&b, &a, 0.5, [0.0; 3]).unwrap();
+        let again = onward(&half, &b, 1.0, [0.0; 3]).unwrap();
+        assert!(near(&again, &onward(&b, &a, 1.0, [0.0; 3]).unwrap(), 1e-4), "{again:?}");
+    }
+
+    #[test]
+    fn a_turn_about_a_place_far_off() {
+        // Something in the world 300 metres from its middle, turned about an upright line right beside it by 0.4 degrees, and 5 cm on: its middle
+        // goes two metres by that, what is seen of it only those five centimetres.
+        let (at, side) = ([274.0f64, -0.5, -128.0], [273.0f64, 0.0, -128.5]);
+        let motion = |deg: f64, on: f64| -> Rows {
+            let (s, c) = deg.to_radians().sin_cos();
+            let m = [[c, 0.0, s], [0.0, 1.0, 0.0], [-s, 0.0, c]];
+            let way = [on, 0.0, 0.0];
+            std::array::from_fn(|r| std::array::from_fn(|k| if k < 3 { m[r][k] as f32 } else { (side[r] + way[r] - (0..3).map(|j| m[r][j] * side[j]).sum::<f64>()) as f32 }))
+        };
+        let seen = |m: &Rows| -> [f64; 3] { std::array::from_fn(|r| (0..3).map(|k| m[r][k] as f64 * at[k]).sum::<f64>() + m[r][3] as f64) };
+        let (b, n) = (motion(0.0, 0.0), motion(0.4, 0.05));
+        assert!((0..3).map(|r| (n[r][3] - b[r][3]).powi(2)).sum::<f32>().sqrt() > 1.5);
+        let on = seen(&onward(&n, &b, 0.5, [270.0, 1.0, -130.0]).expect("it goes on"));
+        let should = seen(&motion(0.6, 0.075));
+        assert!((0..3).all(|r| (on[r] - should[r]).abs() < 1e-3), "{on:?} {should:?}");
     }
 
     #[test]

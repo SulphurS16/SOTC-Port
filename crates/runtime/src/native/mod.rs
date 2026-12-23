@@ -16,6 +16,7 @@ mod taa;
 pub mod memory;
 mod own;
 pub(crate) mod patch;
+mod room;
 mod statics;
 mod textures;
 mod showing;
@@ -207,12 +208,13 @@ pub fn start(title: Option<&str>) -> Result<(), String> {
         use crate::gpu::vk::window::{CLIENT_H, CLIENT_W};
         use std::sync::atomic::Ordering::Relaxed;
         let w = crate::gpu::vk::window::create(t)?;
-        let sync = match crate::config::vsync() {
-            crate::config::VSync::On => gnm::gpu::Present::Wait,
-            crate::config::VSync::Fast => gnm::gpu::Present::Newest,
-            crate::config::VSync::Off => gnm::gpu::Present::Immediate,
-        };
-        showing::show_in(g.surface(w.hinstance, w.hwnd)?, (CLIENT_W.load(Relaxed), CLIENT_H.load(Relaxed)), sync)?;
+        // (`SOTC_BETWEEN=0|1|2|3|auto` for test runs.)
+        match std::env::var("SOTC_BETWEEN").ok().as_deref() {
+            Some("auto") => between::set(between::AUTO),
+            Some(n) => between::set(n.parse().unwrap_or(0)),
+            None => in_between(crate::config::settings().in_between_frames),
+        }
+        showing::show_in(g.surface(w.hinstance, w.hwnd)?, (CLIENT_W.load(Relaxed), CLIENT_H.load(Relaxed)))?;
     }
     Ok(())
 }
@@ -245,6 +247,13 @@ fn heap_number(p: &mut crate::patch::Patcher, at: usize, from: u32, to: u32) -> 
         p.image[at + 1..at + 5].copy_from_slice(&to.to_le_bytes());
     }
     there
+}
+
+/// Pictures between the game's own frames, as many as there is room for (the PC page's row, settings.txt).
+pub fn in_between(yes: bool) {
+    if CORE.get().is_some() {
+        between::set(if yes { between::AUTO } else { 0 });
+    }
 }
 
 /// The control command `native ...`.

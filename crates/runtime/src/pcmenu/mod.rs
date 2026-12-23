@@ -321,6 +321,13 @@ fn build() -> Menu {
             Effect::Now,
         ));
         pc.push(b.choice(
+            "in_between_frames",
+            "In-Between Frames",
+            Some("Between two frames of the game's the scene is drawn again for moments on the way from one to the next, as many as the display and the graphics card have room for. Smoother motion where the processor holds the frame rate back; the controls feel as before."),
+            &vals(&[("off", "Off"), ("on", "On")]),
+            Effect::Now,
+        ));
+        pc.push(b.choice(
             "perf_overlay",
             "Performance Overlay",
             Some("Frames a second, the 1 % low (the rate of the slowest frames), the frame time and the load of the processor and the graphics card, in the top left corner."),
@@ -848,6 +855,7 @@ fn live(m: &Menu, id: &str, setting: &str) {
             v => v.parse().ok().filter(|n| (20..=1000).contains(n)).map_or(crate::config::FrameLimit::Display, crate::config::FrameLimit::Fps),
         }),
         "perf_overlay" => crate::overlay::set(setting == "on"),
+        "in_between_frames" => crate::native::in_between(setting == "on"),
         "frame_cap" => crate::title_patches::set_frame_mode(
             match setting {
                 "60" => FrameCap::Fps60,

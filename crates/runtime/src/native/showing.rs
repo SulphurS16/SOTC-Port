@@ -11,7 +11,6 @@ use std::time::{Duration, Instant};
 
 struct Window {
     chain: Swapchain,
-    sync: Present,
     /// Goes up whenever its images are made anew: an image taken before is gone then.
     made: u32,
 }
@@ -20,10 +19,18 @@ static WINDOW: Mutex<Option<Window>> = Mutex::new(None);
 pub(super) static WINDOW_SHOT: Mutex<Option<std::path::PathBuf>> = Mutex::new(None);
 
 /// Shows frames in a window from now on.
-pub fn show_in(surface: Surface, size: (u32, u32), sync: Present) -> Result<(), String> {
-    let chain = core().g.swapchain(surface, size, sync, false, super::between::images())?;
-    *WINDOW.lock() = Some(Window { chain, sync, made: 0 });
+pub fn show_in(surface: Surface, size: (u32, u32)) -> Result<(), String> {
+    let chain = core().g.swapchain(surface, size, sync(), false, super::between::images())?;
+    *WINDOW.lock() = Some(Window { chain, made: 0 });
     Ok(())
+}
+/// How pictures wait for the display, by the player's choice as it stands (`RESIZED` after a change).
+fn sync() -> Present {
+    match crate::config::vsync() {
+        crate::config::VSync::On => Present::Wait,
+        crate::config::VSync::Fast => Present::Newest,
+        crate::config::VSync::Off => Present::Immediate,
+    }
 }
 
 /// One of the window's images to draw on.
@@ -39,7 +46,7 @@ fn fits(w: &mut Window) -> bool {
     let changed = RESIZED.swap(false, SeqCst) || size != (w.chain.width, w.chain.height);
     if changed && size.0 > 0 && size.1 > 0 {
         w.made += 1;
-        if let Err(e) = w.chain.resize(size, w.sync, false, super::between::images()) {
+        if let Err(e) = w.chain.resize(size, sync(), false, super::between::images()) {
             crate::error!("native: the window's images: {e}");
         }
     }
@@ -98,7 +105,7 @@ pub fn put(picture: &Arc<Image>, entry: u32, mut l: Vec<Piece>) -> u64 {
     }
     if super::between::on() || TIMES.waiting() {
         drop(g);
-        TIMES.coming(Coming { free: f, submission: n, part: None });
+        TIMES.coming(Coming { free: f, submission: n, part: None, handed: Instant::now() });
     } else {
         show(w, f);
     }
@@ -118,7 +125,7 @@ pub fn more(f: Free, picture: &Arc<Image>, entry: u32, l: Vec<Submission>, part:
         s.save(n);
     }
     drop(g);
-    TIMES.coming(Coming { free: f, submission: n, part: Some(part) });
+    TIMES.coming(Coming { free: f, submission: n, part: Some(part), handed: Instant::now() });
     Ok(n)
 }
 
@@ -212,6 +219,8 @@ struct Coming {
     free: Free,
     submission: u64,
     part: Option<f32>,
+    /// When it was handed to the card.
+    handed: Instant,
 }
 
 #[derive(Default)]
@@ -222,6 +231,9 @@ struct Queue {
     /// When the engine's last frame was done, and the time from one to the next.
     done: Option<Instant>,
     each: Duration,
+    /// When the card was done with the last of them, and the milliseconds it takes for one of the engine's frames and for one between.
+    over: Option<Instant>,
+    work: [f32; 2],
     /// When the last picture was shown, and the times from each to the next.
     last: Option<Instant>,
     gaps: Vec<f32>,
@@ -230,7 +242,7 @@ struct Queue {
 }
 struct Times(Mutex<Queue>, Condvar);
 static TIMES: Times = Times(
-    Mutex::new(Queue { coming: VecDeque::new(), busy: false, done: None, each: Duration::ZERO, last: None, gaps: Vec::new(), shown: [0; 2] }),
+    Mutex::new(Queue { coming: VecDeque::new(), busy: false, done: None, each: Duration::ZERO, over: None, work: [0.0; 2], last: None, gaps: Vec::new(), shown: [0; 2] }),
     Condvar::new(),
 );
 
@@ -254,6 +266,14 @@ impl Times {
         self.0.lock().coming.push_back(c);
         self.1.notify_all();
     }
+    /// The card is done with one (0 the engine's, 1 one between) handed over then: it began when it had it, and was done with the one before.
+    fn over(&self, which: usize, handed: Instant) {
+        let now = Instant::now();
+        let mut q = self.0.lock();
+        let began = q.over.replace(now).map_or(handed, |o| o.max(handed));
+        let ms = (now.saturating_duration_since(began).as_secs_f32() * 1e3).min(100.0);
+        q.work[which] = if q.work[which] == 0.0 { ms } else { q.work[which] * 0.95 + ms * 0.05 };
+    }
     /// Shows the next one: the engine's as soon as it comes, one between at its moment, or when the engine's next is done.
     fn next(&self) {
         let (c, moment) = {
@@ -269,7 +289,7 @@ impl Times {
             let moment = c.part.and_then(|p| Some(q.done? + q.each.mul_f32(p)));
             (c, moment)
         };
-        let (n, engines) = (c.submission, c.part.is_none());
+        let (n, engines, handed) = (c.submission, c.part.is_none(), c.handed);
         let mut late = false;
         if let Some(t) = moment {
             if !core().g.wait(n) {
@@ -277,6 +297,7 @@ impl Times {
                 ONCE.call_once(super::between::stopped);
             }
             late = Instant::now() > t + Duration::from_micros(500);
+            self.over(1, handed);
             loop {
                 let now = Instant::now();
                 let next = self.0.lock().coming.iter().find(|c| c.part.is_none()).map(|c| c.submission);
@@ -297,6 +318,7 @@ impl Times {
         if engines {
             // (It is seen once the card is done with it: the moments of those behind it count from there.)
             core().g.wait(n);
+            self.over(0, handed);
         }
         let now = Instant::now();
         let mut q = self.0.lock();
@@ -308,6 +330,7 @@ impl Times {
             }
         } else {
             q.shown[late as usize] += 1;
+            crate::overlay::between();
         }
         if let Some(l) = q.last.replace(now) {
             if q.gaps.len() < 4096 {
@@ -315,6 +338,12 @@ impl Times {
             }
         }
     }
+}
+
+/// The milliseconds the card takes for one of the engine's frames and for a picture between two (0: none yet).
+pub fn work() -> (f64, f64) {
+    let w = TIMES.0.lock().work;
+    (w[0] as f64, w[1] as f64)
 }
 
 /// In words: how far apart the pictures came (counted anew after).

@@ -669,6 +669,8 @@ struct State {
     /// ran there (a frame without starts its history again).
     hud_frames: u64,
     reset_next: bool,
+    /// Milliseconds from the engine's frame before to its last.
+    dt: f32,
 }
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
@@ -830,6 +832,32 @@ pub fn ready_for(size: (u32, u32), output: (u32, u32)) -> bool {
         }
     }
     false
+}
+
+thread_local! {
+    /// Which picture between two of the engine's frames is recorded on this thread (1 the first); 0: none, a frame of the engine's.
+    static PICTURE: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+/// How many of them the upscaler has made since the engine's last frame.
+static SINCE: AtomicU32 = AtomicU32::new(0);
+
+/// Records commands of picture `k` behind the engine's last frame (`native::between`).
+pub fn for_picture(k: u32, f: impl FnOnce()) {
+    PICTURE.set(k);
+    f();
+    PICTURE.set(0);
+}
+
+/// Which part of the motion it is told an upscaler's own last picture hasn't seen yet. A picture between is told how far all has gone since the
+/// engine's frame before it, but the one before it was already on that way; and so for the engine's next frame.
+fn went() -> f32 {
+    match PICTURE.get() {
+        0 => 1.0 / (SINCE.swap(0, Ordering::Relaxed) + 1) as f32,
+        k => {
+            SINCE.store(k, Ordering::Relaxed);
+            1.0 / k as f32
+        }
+    }
 }
 
 /// The native renderer, where the game's TAA would have run: the chosen upscaler's frame into `cb` (`native::taa`), with the
@@ -1081,11 +1109,17 @@ impl State {
         self.kernels()?;
         self.images(cb, i.size, to)?;
         let mut reset = self.backend(m, key)?;
-        let (dt_ms, stale) = self.timing();
+        let between = PICTURE.get() > 0;
+        let went = went();
+        // (A picture between follows the frame it was drawn from: its time is a part of that one's.)
+        let (dt_ms, stale) = if between { (self.dt, false) } else { self.timing() };
+        self.dt = dt_ms;
+        let dt_ms = (dt_ms * went).max(1.0);
         reset |= stale;
         self.depth_copy(cb, i)?;
         let im = self.images.as_ref().unwrap();
-        let f = Frame { color: &i.color, mv: &i.mv, depth: &im.depth.img, output: &im.output.img, size: i.size, out_size: to, jitter, mv_scale: Self::mv_scale(i.size), reset, dt_ms };
+        let s = Self::mv_scale(i.size);
+        let f = Frame { color: &i.color, mv: &i.mv, depth: &im.depth.img, output: &im.output.img, size: i.size, out_size: to, jitter, mv_scale: (s.0 * went, s.1 * went), reset, dt_ms };
         let out = im.output.img.view;
         let (_, _, b) = self.backend.as_mut().unwrap();
         b.evaluate(cb, &f)?;

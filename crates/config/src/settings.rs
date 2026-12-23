@@ -486,6 +486,8 @@ pub struct Settings {
     pub frame_limit: FrameLimit,
     /// The performance overlay in a corner of the picture (native renderer): frame rate, 1 % low, frame time, load.
     pub perf_overlay: bool,
+    /// Pictures between the game's own frames where there is room for them (native renderer).
+    pub in_between_frames: bool,
     pub new_shaders: NewShaders,
     pub low_latency: LowLatency,
     pub button_prompts: ButtonPrompts,
@@ -548,6 +550,7 @@ impl Default for Settings {
             frame_cap: FrameCap::Game,
             frame_limit: FrameLimit::Display,
             perf_overlay: false,
+            in_between_frames: false,
             // (Skip: on a first play, waiting for each new effect's compile
             // made a walk at Valus present 42 frames in 75 s against 139 --
             // run 20261102-023511.)
@@ -629,6 +632,12 @@ frame_limit = display
 # the frame time and the processor's and the graphics card's load in the top
 # left corner; off = none.
 perf_overlay = off
+# In-between frames (native renderer): on = between two frames of the game's the
+# port draws the scene again for moments on the way from one to the next, as
+# many as the display and the graphics card have room for: smoother motion where
+# the processor is what limits the frame rate; the game itself goes on at its
+# own rate. off = none.
+in_between_frames = off
 # The first time the game shows an effect, its shader is compiled: skip =
 # the frame is drawn without that effect meanwhile (no pause, the effect may
 # be missing for a moment; effects whose results the game reads are always
@@ -823,6 +832,11 @@ impl Settings {
                     Some(n) => s.sharpening = n,
                     None => errs.push(bad("0-100")),
                 },
+                "in_between_frames" => match lv.as_str() {
+                    "on" | "yes" | "1" => s.in_between_frames = true,
+                    "off" | "no" | "0" => s.in_between_frames = false,
+                    _ => errs.push(bad("on or off")),
+                },
                 "perf_overlay" => match lv.as_str() {
                     "on" | "yes" | "1" => s.perf_overlay = true,
                     "off" | "no" | "0" => s.perf_overlay = false,
@@ -984,6 +998,7 @@ impl Settings {
         };
         f.set("frame_limit", &limit);
         f.set("perf_overlay", if self.perf_overlay { "on" } else { "off" });
+        f.set("in_between_frames", if self.in_between_frames { "on" } else { "off" });
         f.set("new_shaders", match self.new_shaders {
             NewShaders::Wait => "wait",
             NewShaders::Skip => "skip",
