@@ -10,7 +10,7 @@ mod vk;
 
 pub use format::{Format, FormatClass};
 pub use vk::{
-    BINARIES, Buffer, CACHE_READ, Commands, Extras, GENERATED_ENTRY, GLOBALS_BYTES, GeneratedSet, Gpu, Image, MappedRange, Memory, Module, Part, Pass, Pipeline, Next, Present, Presented, QUEUES, Query, Raw, Semaphore, Slots, Submission, Surface, Swapchain,
+    BINARIES, Buffer, CACHE_READ, Commands, Extras, GENERATED_ENTRY, GLOBALS_BYTES, GeneratedSet, Gpu, Image, MappedRange, Memory, Module, Numbers, Part, Pass, Pipeline, Next, Present, Presented, QUEUES, Query, Raw, Semaphore, Slots, Submission, Surface, Swapchain,
     View,
 };
 
@@ -37,6 +37,8 @@ pub struct Caps {
     pub timestamps_ns: f64,
     /// Counts of samples are exact, not just whether there were any.
     pub exact_samples: bool,
+    /// What the device did with draws can be asked (`Gpu::numbers`; for looking for faults, `GPU_NUMBERS=1`).
+    pub numbers: bool,
     /// Pipelines can be joined from parts made ahead, at once (`Gpu::join`).
     pub parts: bool,
     /// Whether depth is clamped instead of clipped is set while recording (`Commands::clamp_depth`), not in the pipeline.

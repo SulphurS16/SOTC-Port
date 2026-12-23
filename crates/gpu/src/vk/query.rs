@@ -17,8 +17,13 @@ pub enum Query {
 /// How many of each.
 const COUNTS: [u32; 2] = [512, 16384];
 
+/// How many draws' numbers can be asked for at a time (`Gpu::numbers`).
+const NUMBERS: u32 = 256;
+
 pub(crate) struct Queries {
     pools: [vk::QueryPool; 2],
+    /// For `Gpu::numbers`: made when first asked, with the next one to use.
+    numbers: Mutex<Option<(vk::QueryPool, u32)>>,
     /// Those longest out of use are taken first.
     free: Mutex<[VecDeque<u32>; 2]>,
 }
@@ -31,7 +36,7 @@ impl Queries {
             // SAFETY: new pools, unused.
             unsafe { dev.reset_query_pool(*p, 0, n) };
         }
-        Ok(Queries { pools, free: Mutex::new(COUNTS.map(|n| (0..n).collect())) })
+        Ok(Queries { pools, numbers: Mutex::new(None), free: Mutex::new(COUNTS.map(|n| (0..n).collect())) })
     }
 }
 
@@ -61,8 +66,69 @@ impl Gpu {
     }
 }
 
+/// For looking for faults (`GPU_NUMBERS=1`, where the device can): what it did with some draws.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Numbers {
+    /// Vertices and primitives the draws' arguments and indices named.
+    pub vertices: u64,
+    pub primitives: u64,
+    /// Times their vertex program ran.
+    pub run: u64,
+    /// Primitives that came to clipping, and that were left of them.
+    pub clipped: u64,
+    pub left: u64,
+    /// Times their pixel program ran.
+    pub pixels: u64,
+}
+
+impl Gpu {
+    /// A place for the numbers of a group of draws; the last `NUMBERS` of them can be read.
+    pub fn numbers(&self) -> Option<u32> {
+        if !self.caps.numbers {
+            return None;
+        }
+        let mut n = self.queries.numbers.lock();
+        if n.is_none() {
+            use vk::QueryPipelineStatisticFlags as F;
+            let what = F::INPUT_ASSEMBLY_VERTICES | F::INPUT_ASSEMBLY_PRIMITIVES | F::VERTEX_SHADER_INVOCATIONS | F::CLIPPING_INVOCATIONS | F::CLIPPING_PRIMITIVES | F::FRAGMENT_SHADER_INVOCATIONS;
+            // SAFETY: a new pool.
+            let p = unsafe { self.dev.create_query_pool(&vk::QueryPoolCreateInfo::default().query_type(vk::QueryType::PIPELINE_STATISTICS).query_count(NUMBERS).pipeline_statistics(what), None) }.ok()?;
+            *n = Some((p, 0));
+        }
+        let (pool, next) = n.as_mut()?;
+        let at = *next;
+        *next = (*next + 1) % NUMBERS;
+        // SAFETY: the one used longest ago, long done.
+        unsafe { self.dev.reset_query_pool(*pool, at, 1) };
+        Some(at)
+    }
+    /// Those numbers, once the device has got there.
+    pub fn numbered(&self, at: u32) -> Option<Numbers> {
+        let pool = self.queries.numbers.lock().as_ref()?.0;
+        let mut v = [[0u64; 6]; 1];
+        // SAFETY: plain query; `at` came from `numbers`.
+        unsafe { self.dev.get_query_pool_results(pool, at, &mut v, vk::QueryResultFlags::TYPE_64) }.ok()?;
+        let [vertices, primitives, run, clipped, left, pixels] = v[0];
+        Some(Numbers { vertices, primitives, run, clipped, left, pixels })
+    }
+}
+
 impl Commands {
-    /// Starts or ends counting samples. Not within a pass.
+    /// Starts or ends taking a group of draws' numbers: both inside one pass, or both outside.
+    pub fn number(&mut self, at: u32, start: bool) {
+        let Some(pool) = self.gpu().queries.numbers.lock().as_ref().map(|n| n.0) else { return };
+        let d = &self.gpu().dev;
+        // SAFETY: recording.
+        unsafe {
+            if start {
+                d.cmd_begin_query(self.raw(), pool, at, vk::QueryControlFlags::empty());
+            } else {
+                d.cmd_end_query(self.raw(), pool, at);
+            }
+        }
+    }
+
+    /// Starts or ends counting samples. Both inside one pass, or both outside.
     pub fn count_samples(&mut self, at: u32, start: bool) {
         let (d, pool) = (&self.gpu().dev, self.gpu().queries.pools[0]);
         let exact = if self.gpu().caps.exact_samples { vk::QueryControlFlags::PRECISE } else { vk::QueryControlFlags::empty() };

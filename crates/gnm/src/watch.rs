@@ -27,6 +27,10 @@ pub struct Probe {
     vertex: std::sync::OnceLock<Option<gpu::Module>>,
 }
 static PROBE: Mutex<Option<&'static Probe>> = Mutex::new(None);
+
+/// The watched draws (`context::WATCHED`, those with arguments in memory) whose numbers were asked for (`gpu::Gpu::numbers`), with the question that counts
+/// the samples they left, since these were last taken.
+pub static NUMBERED: Mutex<Vec<(u32, u32)>> = Mutex::new(Vec::new());
 pub static PROBING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Runs compute programs whose name has `name` in it with probes from now on (empty: stops). `at`: places, each with a register

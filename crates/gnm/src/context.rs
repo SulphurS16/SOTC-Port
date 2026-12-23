@@ -1531,7 +1531,23 @@ impl Context {
                 return;
             }
         }
+        // (`GPU_NUMBERS=1`: what the card does with a watched one.)
+        let g = self.core.g;
+        let asked = if self.watched() != 0 && g.caps.numbers { g.numbers().zip(g.query(gpu::Query::Samples)) } else { None };
+        if let Some((n, s)) = asked {
+            self.tape.other(crate::tape::About::Pass, move |c| {
+                c.number(n, true);
+                c.count_samples(s, true);
+            });
+        }
         self.tape.draw_indirect(b, at, indexed);
+        if let Some((n, s)) = asked {
+            self.tape.other(crate::tape::About::Pass, move |c| {
+                c.count_samples(s, false);
+                c.number(n, false);
+            });
+            crate::watch::NUMBERED.lock().push((n, s));
+        }
         self.stand();
     }
 

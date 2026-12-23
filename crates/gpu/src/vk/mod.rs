@@ -14,7 +14,7 @@ pub use commands::{Commands, Pass, Submission};
 pub use generated::{ENTRY as GENERATED_ENTRY, Set as GeneratedSet};
 pub use memory::{MappedRange, Memory};
 pub use pipeline::{Module, Part, Pipeline};
-pub use query::Query;
+pub use query::{Numbers, Query};
 /// What one piece of work on the device signals and another waits for.
 pub type Semaphore = vk::Semaphore;
 pub use resources::{Buffer, GLOBALS_BYTES, Image, Slots, View};
@@ -421,6 +421,7 @@ impl Gpu {
                 discrete: instance.get_physical_device_properties(pdev).device_type == vk::PhysicalDeviceType::DISCRETE_GPU,
                 timestamps_ns: limits.timestamp_period as f64,
                 exact_samples: f.occlusion_query_precise != 0,
+                numbers: f.pipeline_statistics_query != 0 && std::env::var_os("GPU_NUMBERS").is_some(),
                 parts: parts && f_parts.graphics_pipeline_library != 0 && p_parts.graphics_pipeline_library_fast_linking != 0 && p_parts.graphics_pipeline_library_independent_interpolation_decoration != 0,
                 dynamic_clamp: dynamic && f_dynamic.extended_dynamic_state3_depth_clamp_enable != 0 && f.depth_clamp != 0,
                 barycentric: f_corners.fragment_shader_barycentric != 0,
@@ -449,6 +450,7 @@ impl Gpu {
                 sampler_anisotropy: f.sampler_anisotropy,
                 texture_compression_bc: 1,
                 occlusion_query_precise: f.occlusion_query_precise,
+                pipeline_statistics_query: caps.numbers as u32,
                 vertex_pipeline_stores_and_atomics: f.vertex_pipeline_stores_and_atomics,
                 fragment_stores_and_atomics: f.fragment_stores_and_atomics,
                 shader_image_gather_extended: f.shader_image_gather_extended,
