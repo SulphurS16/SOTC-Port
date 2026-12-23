@@ -1087,10 +1087,7 @@ impl Context {
     fn place(&mut self, pipeline: &'static Planned, raster: &RasterState) {
         // The rectangle drawn to is cut to the targets: nothing may go beyond them.
         let v = self.viewport;
-        let s = if self.scissor_on { self.scissor } else { [0, 0, 16384, 16384] };
-        let (x0, y0) = (s[0].max(v.x as i32).max(0), s[1].max(v.y as i32).max(0));
-        let (x1, y1) = (s[2].min((v.x + v.width) as i32).min(self.area.0 as i32), s[3].min((v.y + v.height) as i32).min(self.area.1 as i32));
-        let rect = Rect { x: x0, y: y0, width: (x1 - x0).max(0) as u32, height: (y1 - y0).max(0) as u32 };
+        let (v, rect) = self.rectangle(v);
         let (c, told) = (&mut self.tape, &mut self.told);
         let a = pipeline as *const Planned as usize;
         if told.graphics != a {
@@ -1110,6 +1107,43 @@ impl Context {
             told.topology = Some(self.topology);
             c.topology(self.topology);
         }
+    }
+
+    /// The viewport, and the rectangle drawn to, cut to the targets. In a target with a part of its own for what the game draws at its
+    /// beginning (`Texture::part`), both begin there. (The viewport stays as large as the game has it, the whole target: its places are
+    /// points of that.)
+    #[inline]
+    fn rectangle(&self, mut v: Viewport) -> (Viewport, Rect) {
+        let mut s = if self.scissor_on { self.scissor } else { [0, 0, 16384, 16384] };
+        if let Some(&[x, y, ..]) = self.colors[0].as_ref().and_then(|t| t.texture.part.get()) {
+            (v.x, v.y) = (v.x + x as f32, v.y + y as f32);
+            s = [s[0] + x as i32, s[1] + y as i32, s[2] + x as i32, s[3] + y as i32];
+        }
+        let (x0, y0) = (s[0].max(v.x as i32).max(0), s[1].max(v.y as i32).max(0));
+        let (x1, y1) = (s[2].min((v.x + v.width) as i32).min(self.area.0 as i32), s[3].min((v.y + v.height) as i32).min(self.area.1 as i32));
+        (v, Rect { x: x0, y: y0, width: (x1 - x0).max(0) as u32, height: (y1 - y0).max(0) as u32 })
+    }
+
+    /// The edges of a target's part (`Texture::part`) carried on to the target's: what covers the whole canvas, a fade or a menu's sheet,
+    /// covers the whole picture.
+    pub fn spread(&mut self, t: &Arc<Texture>) {
+        let t = t.clone();
+        self.other(move |c| {
+            let Some(&[x, y, w, h]) = t.part.get() else { return };
+            let (tw, th) = (t.image.desc.width, t.image.desc.height);
+            c.buffers(Access::All, Access::CopyFrom);
+            c.buffers(Access::All, Access::CopyTo);
+            c.barriers();
+            let r = |x: u32, y: u32, w: u32, h: u32| Region { mip: 0, layer: 0, layers: 1, offset: [x as i32, y as i32, 0], size: [w, h, 1] };
+            // (At its sides row by row, for the black bars of a cutscene end there. Above and below it the corner's colour: such bars, fades
+            // and sheets reach the corners, while the map's parchment, which lies on the edge between them, would be smeared.)
+            for (from, to) in [(r(x, 0, 1, th), r(0, 0, x, th)), (r(x + w - 1, 0, 1, th), r(x + w, 0, tw - (x + w).min(tw), th)), (r(0, y, 1, 1), r(0, 0, tw, y)), (r(0, y + h - 1, 1, 1), r(0, y + h, tw, th - (y + h).min(th)))] {
+                if to.size[0] > 0 && to.size[1] > 0 {
+                    c.blit(&t.image, &from, &t.image, &to, false);
+                }
+            }
+            c.buffers(Access::CopyTo, Access::Work);
+        });
     }
 
     /// Tells the card the user registers of a half that it doesn't know yet.
@@ -1337,11 +1371,7 @@ impl Context {
             return true;
         }
         // The rectangle drawn to is cut to the targets, as `place` does.
-        let v = self.viewport;
-        let s = if self.scissor_on { self.scissor } else { [0, 0, 16384, 16384] };
-        let (x0, y0) = (s[0].max(v.x as i32).max(0), s[1].max(v.y as i32).max(0));
-        let (x1, y1) = (s[2].min((v.x + v.width) as i32).min(self.area.0 as i32), s[3].min((v.y + v.height) as i32).min(self.area.1 as i32));
-        let rect = Rect { x: x0, y: y0, width: (x1 - x0).max(0) as u32, height: (y1 - y0).max(0) as u32 };
+        let (v, rect) = self.rectangle(self.viewport);
         let (topology, gpu, programs, n, buckets) = (self.topology, self.core.g, self.core.programs, g.groups.len(), g.buckets);
         let show = crate::generated::SHOW.swap(0, std::sync::atomic::Ordering::Relaxed) != 0;
         let lists = g.lists;

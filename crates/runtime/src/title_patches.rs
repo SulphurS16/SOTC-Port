@@ -310,17 +310,35 @@ fn patch_render_size_neo(p: &mut Patcher, w: u32, h: u32, ow: u32, oh: u32) {
     crate::info!("render size: PS4 Pro path at {w}x{h}, fixed (its dynamic resolution's lower bound raised to it), displayed at {ow}x{oh}");
 }
 
-/// The size of the target the title draws its menus, texts and signs into (kRTT_UI_Onscreen) above 1920x1080 with the native
-/// renderer: the largest 16:9 the output holds. The title itself has 1920x1080 there but in its 4K output mode, and scales that
-/// up: soft texts at 1440p and 4K. None: as the title has it (`SOTC_UI_SIZE=game`, the old renderer, sizes up to 1920x1080).
-pub fn ui_size() -> Option<(u32, u32)> {
-    static SIZE: std::sync::OnceLock<Option<(u32, u32)>> = std::sync::OnceLock::new();
-    *SIZE.get_or_init(|| {
+/// Whether a picture of this size has another shape than the title's 16:9.
+fn shaped(w: u32, h: u32) -> bool {
+    (w as f32 / h as f32 / (16.0 / 9.0) - 1.0).abs() > 0.002
+}
+
+/// How what lies over the picture (menus, texts, signs, the HUD) is drawn with the native renderer.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Over {
+    /// The size of its target (kRTT_UI_Onscreen): the output's.
+    pub target: (u32, u32),
+    /// The size of the title's canvas in it, the largest 16:9 the target holds, and where it begins.
+    pub canvas: (u32, u32),
+    pub at: (u32, u32),
+}
+
+/// The title lays menus and the HUD out for 1920x1080 but in its 4K output mode, draws them at that size and scales that over the whole
+/// picture: soft texts at 1440p and 4K, and pulled out of shape on screens that aren't 16:9. With the native renderer they are drawn at
+/// the output's size, on other shapes in its middle (`native::textures::over`). None: as the title has it (`SOTC_UI_SIZE=game`, the old
+/// renderer, 16:9 up to 1920x1080).
+pub fn over() -> Option<Over> {
+    static OVER: std::sync::OnceLock<Option<Over>> = std::sync::OnceLock::new();
+    *OVER.get_or_init(|| {
         let (w, h) = crate::gpu::vk::window::output_size();
         let k = (w as f32 / 1920.0).min(h as f32 / 1080.0);
         let wanted = std::env::var("SOTC_UI_SIZE").map_or(true, |v| v != "game");
         // (Even, and a quarter of the height a whole number: the side pictures are half as wide and a quarter as high.)
-        (wanted && k > 1.0 && crate::native::on() && crate::hle::kernel::misc::neo_mode()).then(|| ((1920.0 * k).round() as u32 & !1, (1080.0 * k).round() as u32 & !3))
+        let canvas = (((1920.0 * k).round() as u32 & !1).min(w), ((1080.0 * k).round() as u32 & !3).min(h));
+        let larger = k > 1.0 && crate::hle::kernel::misc::neo_mode();
+        (wanted && crate::native::on() && (larger || shaped(w, h))).then(|| Over { target: (w, h), canvas, at: ((w - canvas.0) / 2, (h - canvas.1) / 2) })
     })
 }
 
@@ -353,9 +371,9 @@ const UI_TABLES: [(u64, f32); 21] = [
 /// The same as whole numbers: `mov eax, 780h` or `438h` (the last picks the font made for the nearest height).
 const UI_IMMS: [(u64, u32); 3] = [(0x16f2f3, 0x780), (0x16f313, 0x438), (0x175c64, 0x438)];
 
-/// The menus', texts' and signs' drawing told the size of its target (`ui_size`; the target itself: `native::textures::alias`).
+/// The menus', texts' and signs' drawing told the size of its canvas (`over`; the target itself: `native::textures`).
 fn patch_ui_size(p: &mut Patcher) {
-    let Some((w, h)) = ui_size() else { return };
+    let Some(Over { canvas: (w, h), target, at }) = over() else { return };
     let f = |i: usize| p.image.get(i..i + 4).map(|b| f32::from_le_bytes(b.try_into().unwrap()));
     let ok = UI_TABLES.iter().all(|&(a, v)| f(a as usize) == Some(v) && f(a as usize + 4) == Some(2.0 * v))
         && UI_IMMS.iter().all(|&(a, v)| p.image.get(a as usize) == Some(&0xb8) && p.image.get(a as usize + 1..a as usize + 5).is_some_and(|b| b == v.to_le_bytes()));
@@ -372,7 +390,30 @@ fn patch_ui_size(p: &mut Patcher) {
     for &(a, v) in &UI_IMMS {
         p.image[a as usize + 1..a as usize + 5].copy_from_slice(&(if v == 0x780 { w } else { h }).to_le_bytes());
     }
-    crate::info!("menus: menus, texts and signs drawn at {w}x{h} instead of 1920x1080");
+    crate::info!("menus: menus, texts and signs drawn at {w}x{h} instead of 1920x1080, from {at:?} on in a picture of {target:?}");
+}
+
+/// The picture's shape: a constant 16:9 in the title's display object (`mov dword ptr [rbx+4], 3FE38E39h`), which the camera's projection
+/// (0x20e6c0) and the shadow cascades' volumes (0xb0b60) are made with, both by the height: on a screen of another shape the view was
+/// pulled wide (until 2026-12-23, in the old renderer too). Told the real shape, a wider screen shows more at its sides.
+fn patch_shape(p: &mut Patcher) {
+    let (w, h) = crate::gpu::vk::window::output_size();
+    if !shaped(w, h) {
+        return;
+    }
+    const AT: usize = 0x95b3e;
+    if p.image.get(AT..AT + 7) != Some(&[0xc7, 0x43, 0x04, 0x39, 0x8e, 0xe3, 0x3f]) {
+        crate::warn!("the picture's shape: the title's display object is not as expected: the view is stretched to {w}x{h}");
+        return;
+    }
+    let shape = w as f32 / h as f32;
+    p.image[AT + 3..AT + 7].copy_from_slice(&shape.to_le_bytes());
+    // (Three helpers of the menus take a screen's width by its height by this shape: 1, as the canvas stays 16:9.)
+    for a in [0x1267f14usize, 0x1267f24, 0x1267f34] {
+        let high = f32::from_le_bytes(p.image[a + 8..a + 12].try_into().unwrap());
+        p.image[a..a + 4].copy_from_slice(&(high * shape).to_le_bytes());
+    }
+    crate::info!("the picture's shape: {shape:.4} instead of 1.7778 for the camera and the shadows");
 }
 
 /// The Pro path's render-target heap ("RTAllocator"): `mov eax,23D10000h`
@@ -609,6 +650,7 @@ pub fn apply(p: &mut Patcher, name: &str) {
     patch_frame_mode(p);
     patch_render_size(p);
     patch_ui_size(p);
+    patch_shape(p);
     crate::fov::install(p);
     crate::bytime::workers(p);
     crate::bytime::install(p);

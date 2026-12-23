@@ -58,7 +58,7 @@ own! {
     clear_target: 0x92e80, fn(Two, Two, u64, u64), clear_target;
     clear_bound: 0x932a0, fn(Two, Two, f32, u64, u32, u32), clear_bound;
     color_done: 0x93840, fn(u64), done;
-    color_readable: 0x93960, fn(u64), done;
+    color_readable: 0x93960, fn(u64, u64), readable;
     depth_readable: 0x93d70, fn(u64), done;
     depth_expanded: 0x93ef0, fn(u64), done;
     half_depth(also): 0xbb840, fn(u64, u64, u32), half_depth;
@@ -113,6 +113,9 @@ fn adopt(texture: u64, parent: Option<u32>, name: &str, use_: Option<Use>, besid
 #[allow(clippy::too_many_arguments)]
 extern "sysv64" fn create(w: u32, h: u32, depth: u32, layers: u32, mips: u32, format: u32, use_: u32, samples: u32, name: u64, info: u64) -> u64 {
     let Some(f) = own::create() else { return 0 };
+    // SAFETY: a C string of the game's, or none.
+    let called = if name == 0 { "a texture".into() } else { unsafe { std::ffi::CStr::from_ptr(name as *const _) }.to_string_lossy() };
+    let (w, h, part) = over(&called).map_or((w, h, None), |(s, part)| (s[0], s[1], part));
     // SAFETY: the caller's description, 0x40 bytes; its maker reads it and keeps nothing of it.
     let t = if info == 0 {
         f(w, h, depth, layers, mips, format, use_, samples, name, 0)
@@ -121,11 +124,39 @@ extern "sysv64" fn create(w: u32, h: u32, depth: u32, layers: u32, mips: u32, fo
         i[3] = heap_for_pixels(i[3]);
         f(w, h, depth, layers, mips, format, use_, samples, name, i.as_ptr() as u64)
     };
-    // SAFETY: a C string of the game's, or none.
-    let name = if name == 0 { "a texture".into() } else { unsafe { std::ffi::CStr::from_ptr(name as *const _) }.to_string_lossy() };
     // (The one depth target that compute programs write.)
-    adopt(t, None, &name, None, name.contains("MainDepth_HalfRes"), mips);
+    let n = adopt(t, None, &called, None, called.contains("MainDepth_HalfRes"), mips);
+    set_part(n, part);
     t
+}
+
+/// The targets of what lies over the picture (menus, texts, signs, the HUD), at the size it is drawn for now (`title_patches::over`): their
+/// size, and the part of it the game draws in where the picture has another shape than its canvas.
+fn over(name: &str) -> Option<([u32; 2], Option<[u32; 4]>)> {
+    if !name.starts_with("kRTT_UI_") {
+        return None;
+    }
+    let o = crate::title_patches::over()?;
+    if name.starts_with("kRTT_UI_Onscreen") {
+        let part = (o.canvas != o.target).then_some([o.at.0, o.at.1, o.canvas.0, o.canvas.1]);
+        return Some(([o.target.0, o.target.1], part));
+    }
+    // (Side pictures, half as wide as the canvas and a quarter as high.)
+    Some(([o.canvas.0 / 2, o.canvas.1 / 4], None))
+}
+fn set_part(n: u32, part: Option<[u32; 4]>) {
+    if let (Some(p), Some(t)) = (part, core().textures.get(n)) {
+        t.part.set(p).ok();
+    }
+}
+/// A target is drawn and will be read. What lies over the picture covers all of it where it covers the canvas.
+extern "sysv64" fn readable(rc: u64, texture: u64) {
+    if let Some(c) = of(rc) {
+        c.barrier();
+        if let Some(t) = core().textures.get(id(texture)).filter(|t| t.part.get().is_some()) {
+            c.spread(&t);
+        }
+    }
 }
 
 extern "sysv64" fn from_file(stream: u64, size: u64, c: u64, heap: u64) -> u64 {
@@ -173,17 +204,12 @@ extern "sysv64" fn alias(parent: u64, samples: u32, w: u32, h: u32, depth: u32) 
     let of = core().textures.get(id(parent));
     // SAFETY: the engine's textures.
     let whole = unsafe { rd::<[u32; 2]>(parent + WIDTH) };
-    // (The targets of menus, texts and signs: 1920x1080 in the set drawn with, whatever the screen's size, and side pictures half as
-    // wide and a quarter as high. At the size they are drawn for now: `title_patches::ui_size`.)
-    let over = of.as_ref().is_some_and(|p| p.name.starts_with("kRTT_UI_"));
-    let [w, h] = match (of.as_ref().map(|p| p.name.as_str()), crate::title_patches::ui_size()) {
-        (Some("kRTT_UI_Onscreen"), Some((w, h))) => [w, h],
-        (Some(_), Some((w, h))) if over => [w / 2, h / 4],
-        _ => [w, h],
-    };
+    // (The targets of menus, texts and signs are 1920x1080 in the set drawn with, whatever the screen's size.)
+    let lies_over = of.as_ref().is_some_and(|p| p.name.starts_with("kRTT_UI_"));
+    let ([w, h], part) = of.as_ref().and_then(|p| over(&p.name)).unwrap_or(([w, h], None));
     // (The set for a display mode the port never takes, 1920x1080 where the picture is larger: 72 targets nobody draws into, 623 MiB
     // at 1440p. Where a set has none, the engine takes the first set's, 0x9fba0.)
-    if whole != [w, h] && !over && of.as_ref().is_some_and(|p| p.name.starts_with("kRTT_") || p.name.starts_with("Bloom")) {
+    if whole != [w, h] && !lies_over && of.as_ref().is_some_and(|p| p.name.starts_with("kRTT_") || p.name.starts_with("Bloom")) {
         return 0;
     }
     let t = f(parent, samples, w, h, depth);
@@ -200,6 +226,7 @@ extern "sysv64" fn alias(parent: u64, samples: u32, w: u32, h: u32, depth: u32) 
     if let (None, Some(x)) = (shared, core().textures.get(n)) {
         l.push((key, n, Arc::downgrade(&x.image)));
     }
+    set_part(n, part);
     t
 }
 
