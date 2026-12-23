@@ -5,7 +5,8 @@
 //! camera goes on to is known by then: the render job works that out first thing (`look`), so a picture's camera lies exactly between two
 //! real ones, nothing about it is guessed, and no frame of the engine's comes later for it.
 //!
-//! What goes on with the game's time isn't drawn again: the sun's shadow maps, culling, particles, water, probes, exposure.
+//! What goes on with the game's time isn't done again: culling, the particles' own movement, water, probes, exposure. (The sun's and the lamps' shadow
+//! maps are drawn again, with what moves in them.)
 //!
 //! What moves by itself goes on as it went from the frame before to this one: things by the record each frame brings to the card with both
 //! of their places (`view::onward`), bodies skinned on the card and cloth by both sets of corners the engine keeps (`programs/onward.comp`);

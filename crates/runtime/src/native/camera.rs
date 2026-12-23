@@ -7,7 +7,7 @@
 //! that isn't nothing, or a last one that isn't the first once more, comes over one picture like any other step. The gallop's sway (44 keys, its
 //! last nothing at all, its first 0.16 degrees off) hopped once every 1.47 s, five points at 2560x1440, and since the blur of what moves is as
 //! long as the camera is fast, that one picture was smeared as a whole. Here such a step takes 1/30 s at any rate: what is left of it goes evenly
-//! over the first key's time.
+//! over the first key's time; and when a shake ends, what it was at goes to nothing over as long.
 //!
 //! **Dragging** (0x7acfd0). The view turns after who it follows as a trailer does, by how far the place it looks at went in this frame; and that way
 //! is smoothed over some frames first. So the turn was as large in a frame of 5 ms as in one of 12: in every turn on horseback one picture was
@@ -19,10 +19,11 @@
 
 use super::patch::{own, rd, redirect, wr};
 use parking_lot::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
 
 own! {
     frame(also): 0x79ec10, fn(f32), frame;
+    shakes(also): 0x58fa00, fn(u64, u64, u64, u64) -> u64, shakes;
     shake(also): 0x58e2f0, fn(u64, u64, u64, u64, u64, u64, u64) -> u64, shake;
     drag(also): 0x7acfd0, fn(f32, u64, u64, u64) -> u64, drag;
 }
@@ -40,6 +41,59 @@ const MOTION: u64 = 0xB8;
 /// What a shake is, in words: 43. Those that are added: its turn (twice), its way (twice), the same of the place looked at.
 const WORDS: usize = 43;
 const ADDED: [usize; 6] = [5, 13, 17, 21, 29, 33];
+type Adds = [[f32; 3]; ADDED.len()];
+
+/// The engine's ten places for shakes, and how large each is.
+const PLACES: u64 = 0x2fd8c70;
+const PLACE: u64 = 0x138;
+/// What the camera takes from its shakes frame by frame: which stood in each place, and what it came to; those that ended, with what is left of the
+/// time they go in (of 1).
+#[derive(Default)]
+struct Shakes {
+    adding: bool,
+    places: [Option<(u64, u64, Adds)>; 10],
+    seen: [bool; 10],
+    gone: Vec<(Adds, f32)>,
+}
+static SHAKES: Mutex<Option<Shakes>> = Mutex::new(None);
+/// The step of the frame the camera is at (`frame`).
+static STEP: AtomicU32 = AtomicU32::new(0);
+
+/// Adds up the frame's shakes into `out`; whether there are any.
+extern "sysv64" fn shakes(out: u64, eye: u64, target: u64, looked: u64) -> u64 {
+    let Some(game) = own::shakes() else { return 0 };
+    {
+        let mut s = SHAKES.lock();
+        let s = s.get_or_insert_default();
+        (s.adding, s.seen) = (true, [false; 10]);
+    }
+    let any = game(out, eye, target, looked);
+    let mut s = SHAKES.lock();
+    let s = s.get_or_insert_default();
+    s.adding = false;
+    for (k, seen) in s.seen.into_iter().enumerate() {
+        if let (false, Some(p)) = (seen, s.places[k]) {
+            s.gone.push((p.2, 1.0));
+            s.places[k] = None;
+        }
+    }
+    if !MENDED.load(Relaxed) {
+        s.gone.clear();
+    }
+    let part = f32::from_bits(STEP.load(Relaxed)) * 30.0;
+    s.gone.iter_mut().for_each(|g| g.1 -= part);
+    s.gone.retain(|g| g.1 > 0.0);
+    for (adds, left) in &s.gone {
+        for (k, a) in ADDED.iter().zip(adds) {
+            // SAFETY: what the engine's function has just filled.
+            unsafe {
+                let v: [f32; 3] = rd(out + 4 * *k as u64);
+                wr(out + 4 * *k as u64, [0, 1, 2].map(|i| v[i] + a[i] * left));
+            }
+        }
+    }
+    any | !s.gone.is_empty() as u64
+}
 
 /// Works out a shake for this frame into `out`.
 extern "sysv64" fn shake(out: u64, at: u64, eye: u64, target: u64, a: u64, looked: u64, b: u64) -> u64 {
@@ -76,6 +130,18 @@ extern "sysv64" fn shake(out: u64, at: u64, eye: u64, target: u64, a: u64, looke
                 if g.iter().all(|x| x.is_finite()) {
                     wr(p, [0, 1, 2].map(|i| v[i] + g[i] * (1.0 - now)));
                 }
+            }
+        }
+        // (What it came to, for the frame it is no more; another in its place: the one before has ended.)
+        let k = at.wrapping_sub(super::patch::base() + PLACES) / PLACE;
+        if let (Some(s), true, true) = (SHAKES.lock().as_mut(), r & 0xFF != 0, k < 10) {
+            if s.adding {
+                let (k, motion) = (k as usize, rd::<u64>(at + MOTION));
+                if let Some(p) = s.places[k].filter(|p| (p.0, p.1) != (what, motion)) {
+                    s.gone.push((p.2, 1.0));
+                }
+                s.places[k] = Some((what, motion, ADDED.map(|k| rd(out + 4 * k as u64))));
+                s.seen[k] = true;
             }
         }
         r
@@ -132,6 +198,7 @@ fn part(step: f32) -> f32 {
 
 /// The cameras' turn in a frame, the step it takes: the limits are for it.
 extern "sysv64" fn frame(step: f32) {
+    STEP.store(if step.is_finite() { step.max(0.0) } else { 0.0 }.to_bits(), Relaxed);
     for (l, v) in LIMITS.iter().zip([ANGLE, WAY]) {
         let at = l.load(Relaxed);
         if at != 0 {
