@@ -294,6 +294,10 @@ impl Tape {
     pub fn is_empty(&self) -> bool {
         self.ops.is_empty()
     }
+    /// Whether one of its passes draws to that image.
+    pub fn draws_to(&self, image: &Arc<gpu::Image>) -> bool {
+        self.passes.iter().any(|p| p.keep.iter().any(|t| Arc::ptr_eq(&t.image, image)))
+    }
     /// Empty again, but with its memory.
     pub fn clear(&mut self) {
         self.ops.clear();

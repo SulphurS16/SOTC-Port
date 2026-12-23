@@ -37,6 +37,10 @@ static WINDOW: OnceLock<Window> = OnceLock::new();
 pub static CLOSED: AtomicBool = AtomicBool::new(false);
 /// The game is the active app (WM_ACTIVATEAPP).
 static ACTIVE: AtomicBool = AtomicBool::new(false);
+/// The game's window is the one in front.
+pub fn in_front() -> bool {
+    ACTIVE.load(Ordering::Relaxed)
+}
 pub static RESIZED: AtomicBool = AtomicBool::new(false);
 pub static CLIENT_W: AtomicU32 = AtomicU32::new(1280);
 pub static CLIENT_H: AtomicU32 = AtomicU32::new(720);

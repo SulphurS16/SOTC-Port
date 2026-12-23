@@ -266,7 +266,11 @@ impl Gpu {
         if let Some(s) = signal {
             signals.push(vk::SemaphoreSubmitInfo::default().semaphore(s).stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS));
         }
-        let info = [vk::SubmitInfo2::default().command_buffer_infos(&infos).wait_semaphore_infos(&waits).signal_semaphore_infos(&signals)];
+        // (Which frame's work it is, for Reflex.)
+        let frame = self.frame.load(Relaxed);
+        let mut belongs = vk::LatencySubmissionPresentIdNV::default().present_id(frame);
+        let info = vk::SubmitInfo2::default().command_buffer_infos(&infos).wait_semaphore_infos(&waits).signal_semaphore_infos(&signals);
+        let info = [if self.caps.reflex && frame != 0 { info.push_next(&mut belongs) } else { info }];
         // SAFETY: the queue is held; the recordings are finished and submitted once.
         let r = unsafe { self.dev.queue_submit2(q[queue as usize], &info, vk::Fence::null()) };
         if r == Err(vk::Result::ERROR_DEVICE_LOST) {
@@ -320,7 +324,16 @@ impl Gpu {
             signals.push(s);
         }
         for k in 0..3 {
-            let info: Vec<_> = (0..l.len()).filter(|&i| l[i].0 == k).map(|i| vk::SubmitInfo2::default().command_buffer_infos(&raw[i]).wait_semaphore_infos(&waits[i]).signal_semaphore_infos(&signals[i])).collect();
+            let frame = self.frame.load(Relaxed);
+            let mut belongs: Vec<_> = (0..l.len()).filter(|&i| l[i].0 == k).map(|_| vk::LatencySubmissionPresentIdNV::default().present_id(frame)).collect();
+            let info: Vec<_> = (0..l.len())
+                .filter(|&i| l[i].0 == k)
+                .zip(&mut belongs)
+                .map(|(i, b)| {
+                    let s = vk::SubmitInfo2::default().command_buffer_infos(&raw[i]).wait_semaphore_infos(&waits[i]).signal_semaphore_infos(&signals[i]);
+                    if self.caps.reflex && frame != 0 { s.push_next(b) } else { s }
+                })
+                .collect();
             if info.is_empty() {
                 continue;
             }

@@ -21,6 +21,7 @@ pub(super) static WINDOW_SHOT: Mutex<Option<std::path::PathBuf>> = Mutex::new(No
 /// Shows frames in a window from now on.
 pub fn show_in(surface: Surface, size: (u32, u32)) -> Result<(), String> {
     let chain = core().g.swapchain(surface, size, sync(), false, super::between::images())?;
+    super::latency::window(chain.latency());
     *WINDOW.lock() = Some(Window { chain, made: 0 });
     Ok(())
 }
@@ -67,8 +68,9 @@ pub fn take(n: usize) -> Vec<Free> {
     l
 }
 
-/// The engine's frame: its work goes to the card, and its picture into the window. Returns the submission's number.
-pub fn put(picture: &Arc<Image>, entry: u32, mut l: Vec<Piece>) -> u64 {
+/// The engine's frame, its `number`-th: its work goes to the card, and its picture into the window. Returns the submission's number. `timed`: what notes
+/// the card's times of it (`latency`).
+pub fn put(picture: &Arc<Image>, entry: u32, mut l: Vec<Piece>, number: u64, timed: Option<[u32; 2]>) -> u64 {
     let mut g = WINDOW.lock();
     let next = loop {
         let Some(w) = g.as_mut() else { break None };
@@ -89,17 +91,32 @@ pub fn put(picture: &Arc<Image>, entry: u32, mut l: Vec<Piece>) -> u64 {
             }
         }
     };
-    let (Some(f), Some(w)) = (next, g.as_mut()) else {
+    let (Some(mut f), Some(w)) = (next, g.as_mut()) else {
         drop(g);
-        return core().submit(l, &[], None);
+        let n = core().submit(l, &[], None);
+        super::latency::handed(number, timed, false);
+        return n;
     };
     let mut shot = None;
+    let mut window = None;
     match into(&w.chain, f.next.index, picture, entry, false, &mut shot) {
-        // (A piece of its own: only this waits until the window has let go of the image.)
-        Ok(s) => l.push(Piece { queue: gnm::gpu::Queue::Main, commands: vec![s], after: None }),
+        // (A piece of its own: only this waits until the window has let go of the image. Timed by itself, so that such a wait counts as one.)
+        Ok(s) => {
+            let commands = match super::latency::timed() {
+                Some(t) => {
+                    window = Some(t.questions);
+                    vec![t.before, s, t.after]
+                }
+                None => vec![s],
+            };
+            l.push(Piece { queue: gnm::gpu::Queue::Main, commands, after: None });
+        }
         Err(e) => crate::error!("native: {e}"),
     }
     let n = core().submit(l, &[f.next.wait], Some(f.next.signal));
+    super::latency::handed(number, timed, false);
+    super::latency::handed(number, window, false);
+    f.next.id = super::latency::presenting(number, n);
     super::watching::handed(n);
     if let Some(s) = shot {
         s.save(n);
@@ -108,20 +125,29 @@ pub fn put(picture: &Arc<Image>, entry: u32, mut l: Vec<Piece>) -> u64 {
         drop(g);
         TIMES.coming(Coming { free: f, submission: n, part: None, handed: Instant::now() });
     } else {
-        show(w, f);
+        MutexGuard::unlocked(&mut g, || super::frame::turn(super::latency::begun(number)));
+        if let Some(w) = g.as_mut() {
+            show(w, f);
+        }
     }
     n
 }
 
 /// A picture a part `part` of the way from the engine's last frame to its next one: its work, its picture for that moment. Returns the
 /// submission's number.
-pub fn more(f: Free, picture: &Arc<Image>, entry: u32, l: Vec<Submission>, part: f32) -> Result<u64, String> {
+pub fn more(f: Free, picture: &Arc<Image>, entry: u32, mut l: Vec<Submission>, part: f32) -> Result<u64, String> {
     let g = WINDOW.lock();
     let Some(w) = g.as_ref().filter(|w| w.made == f.made) else { return core().g.submit(l, &[], None) };
     let mut shot = None;
     let s = into(&w.chain, f.next.index, picture, entry, true, &mut shot)?;
     let main = gnm::gpu::Queue::Main;
+    let timed = super::latency::timed().map(|t| {
+        l.insert(0, t.before);
+        l.push(t.after);
+        t.questions
+    });
     let n = core().g.submit_pieces(vec![(main, l, None), (main, vec![s], None)], &[f.next.wait], Some(f.next.signal));
+    super::latency::handed(0, timed, true);
     super::watching::handed(*n.as_ref().unwrap_or(&0));
     let n = n?;
     if let Some(s) = shot {
@@ -137,11 +163,14 @@ fn show(w: &mut Window, f: Free) {
     if w.made != f.made {
         return;
     }
+    let id = f.next.id;
+    super::latency::around_present(id, true);
     match w.chain.present(f.next) {
         Ok(true) => {}
         Ok(false) => crate::gpu::vk::window::RESIZED.store(true, SeqCst),
         Err(e) => crate::error!("native: {e}"),
     }
+    super::latency::around_present(id, false);
 }
 
 /// A copy of the window's image on its way to a file.

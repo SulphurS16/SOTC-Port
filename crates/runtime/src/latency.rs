@@ -19,7 +19,7 @@ use sotc_config::settings::LowLatency;
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-/// The mode (0 off, 1 on, 2 boost).
+/// The mode (0 off, 1 on, 2 Reflex with boost, 3 Reflex).
 static MODE: AtomicU8 = AtomicU8::new(0);
 /// Frames the title submitted (submit-and-flips) and frames presented.
 static SUBMITTED: AtomicU64 = AtomicU64::new(0);
@@ -45,6 +45,7 @@ pub fn mode() -> LowLatency {
     match MODE.load(Ordering::Relaxed) {
         1 => LowLatency::On,
         2 => LowLatency::Boost,
+        3 => LowLatency::Reflex,
         _ => LowLatency::Off,
     }
 }
@@ -55,7 +56,14 @@ pub fn set_mode(m: LowLatency) {
         LowLatency::Off => 0,
         LowLatency::On => 1,
         LowLatency::Boost => 2,
+        LowLatency::Reflex => 3,
     };
+    // (The native renderer's own: 2 Reflex, 3 with boost.)
+    crate::native::latency::MODE.store([0, 1, 3, 2][v as usize], Ordering::Relaxed);
+    if crate::native::on() {
+        MODE.store(v, Ordering::Relaxed);
+        return;
+    }
     if MODE.swap(v, Ordering::Relaxed) != v || v != 0 {
         crate::info!("low latency: {} ({})", m.key(), crate::gpu::vk::latency::backend_name());
     }

@@ -152,8 +152,16 @@ fn dump(host: &Path, toc: &bpdata::psarc::Toc, read: &mut dyn FnMut(u64, usize) 
 }
 
 /// The pad's prompt textures as the title decodes them (`prompts::capture`:
-/// keyboard and mouse prompts are matched to them by contents).
+/// keyboard and mouse prompts are matched to them by contents), and its menu
+/// font (`letters`).
 fn capture_prompts(toc: &bpdata::psarc::Toc, read: &mut dyn FnMut(u64, usize) -> std::io::Result<Vec<u8>>) {
+    for name in [crate::letters::TABLE, crate::letters::PICTURE] {
+        let Some(i) = toc.find(&bpdata::md5::md5(name.as_bytes())) else { continue };
+        let Ok(raw) = toc.read_entry(i, read) else { continue };
+        if let Ok((d, _)) = bpdata::resource::contents(&raw, &|p, k, st| crate::pcmenu::oodle::decompress(p, k, st)) {
+            crate::letters::capture(name, d);
+        }
+    }
     let Ok(manifest) = toc.read_entry(0, read) else { return };
     let names: Vec<String> = String::from_utf8_lossy(&manifest).split(['\n', '\0']).filter(|x| x.starts_with(crate::prompts::PREFIX)).map(str::to_string).collect();
     for name in &names {

@@ -13,6 +13,7 @@ mod fog;
 mod film;
 mod frame;
 mod hold;
+pub mod latency;
 mod look;
 mod taa;
 pub mod memory;
@@ -28,6 +29,7 @@ mod showing;
 mod timeline;
 mod watching;
 mod water;
+mod waves;
 
 use std::sync::OnceLock;
 

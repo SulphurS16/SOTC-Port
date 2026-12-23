@@ -1,9 +1,13 @@
 //! Presenting in a window.
 
+use super::latency::{Latency, Shared};
 use super::resources::{Image, View};
 use super::{Garbage, Gpu, err};
 use crate::{Format, IDENTITY, ImageDesc, ImageKind, ViewDesc, ViewKind, gpu_log, usage};
 use ash::vk;
+use std::sync::Arc;
+use std::sync::atomic::Ordering::*;
+use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Present {
@@ -35,13 +39,16 @@ pub struct Swapchain {
     pub width: u32,
     pub height: u32,
     pub mode: Present,
+    shared: Arc<Shared>,
 }
 
-/// An image to draw on and present: its number, what to wait for, what to signal.
+/// An image to draw on and present: its number, what to wait for, what to signal; the number to present it with (`Caps::ids`; 0 for
+/// none), greater than any before.
 pub struct Presented {
     pub index: usize,
     pub wait: vk::Semaphore,
     pub signal: vk::Semaphore,
+    pub id: u64,
 }
 
 /// What `Swapchain::acquire` found.
@@ -69,7 +76,7 @@ impl Gpu {
 
     /// `more`: images beyond the usual three or so.
     pub fn swapchain(&'static self, surface: Surface, size: (u32, u32), mode: Present, hdr: bool, more: u32) -> Result<Swapchain, String> {
-        let mut s = Swapchain { gpu: self, surface, raw: vk::SwapchainKHR::null(), images: vec![], views: vec![], hdr: None, ready: vec![], acquired: vec![], turn: 0, width: 0, height: 0, mode };
+        let mut s = Swapchain { gpu: self, surface, raw: vk::SwapchainKHR::null(), images: vec![], views: vec![], hdr: None, ready: vec![], acquired: vec![], turn: 0, width: 0, height: 0, mode, shared: Shared::new() };
         s.resize(size, mode, hdr, more)?;
         Ok(s)
     }
@@ -113,7 +120,16 @@ impl Swapchain {
                 .present_mode(pm)
                 .clipped(false)
                 .old_swapchain(self.raw);
-            let raw = err("swapchain", g.swap.create_swapchain(&info, None))?;
+            // (Reflex is allowed on every swapchain where the driver has it; whether it is on is set by `Latency::set_sleep`.)
+            let mut latency = vk::SwapchainLatencyCreateInfoNV::default().latency_mode_enable(true);
+            let info = if g.caps.reflex { info.push_next(&mut latency) } else { info };
+            let raw = {
+                use vk::Handle;
+                let _l = g.swap_calls.lock();
+                let raw = err("swapchain", g.swap.create_swapchain(&info, None))?;
+                self.shared.raw.store(raw.as_raw(), Release);
+                raw
+            };
             self.views.clear();
             for i in self.images.drain(..) {
                 std::mem::forget(i); // (the swapchain's own)
@@ -135,6 +151,9 @@ impl Swapchain {
             }
             (self.width, self.height, self.mode, self.hdr) = (e.width, e.height, mode, wide.map(|w| w.1));
             gpu_log!(0, "swapchain {}x{} {:?} {:?}, {} images, {pm:?}", e.width, e.height, f.format, f.color_space, self.images.len());
+            if g.caps.reflex {
+                self.latency().apply();
+            }
             Ok(true)
         }
     }
@@ -143,23 +162,44 @@ impl Swapchain {
     pub fn acquire(&mut self, ns: u64) -> Result<Next, String> {
         let turn = (self.turn + 1) % self.acquired.len();
         let wait = self.acquired[turn];
-        // SAFETY: one more semaphore than images, used in turn: this one's last wait is over.
-        match unsafe { self.gpu.swap.acquire_next_image(self.raw, ns, wait, vk::Fence::null()) } {
-            Ok((i, _)) => {
-                self.turn = turn;
-                Ok(Next::Image(Presented { index: i as usize, wait, signal: self.ready[i as usize] }))
-            }
-            Err(vk::Result::TIMEOUT | vk::Result::NOT_READY) => Ok(Next::NoneFree),
-            Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => Ok(Next::Changed),
-            Err(e) => Err(format!("next image: {e}")),
+        // (Asked again and again rather than waited for inside the driver: the lock of the swapchain's calls is held only for each question, so that other
+        // threads' calls on it don't wait for a refresh of the display.)
+        let until = Instant::now() + Duration::from_nanos(ns);
+        loop {
+            let got = {
+                let _l = self.gpu.swap_calls.lock();
+                // SAFETY: one more semaphore than images, used in turn: this one's last wait is over. The swapchain is held by the lock.
+                unsafe { self.gpu.swap.acquire_next_image(self.raw, 0, wait, vk::Fence::null()) }
+            };
+            return match got {
+                Ok((i, _)) => {
+                    self.turn = turn;
+                    Ok(Next::Image(Presented { index: i as usize, wait, signal: self.ready[i as usize], id: 0 }))
+                }
+                Err(vk::Result::TIMEOUT | vk::Result::NOT_READY) if Instant::now() < until => {
+                    std::thread::sleep(Duration::from_micros(100));
+                    continue;
+                }
+                Err(vk::Result::TIMEOUT | vk::Result::NOT_READY) => Ok(Next::NoneFree),
+                Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => Ok(Next::Changed),
+                Err(e) => Err(format!("next image: {e}")),
+            };
         }
+    }
+
+    /// The swapchain for other threads: waiting until a present is shown, Reflex.
+    pub fn latency(&self) -> Latency {
+        Latency::new(self.gpu, self.shared.clone())
     }
 
     /// Presents an image. False: the window changed.
     pub fn present(&mut self, p: Presented) -> Result<bool, String> {
-        let (w, s, i) = ([p.signal], [self.raw], [p.index as u32]);
+        let (w, s, i, ids) = ([p.signal], [self.raw], [p.index as u32], [p.id]);
         let info = vk::PresentInfoKHR::default().wait_semaphores(&w).swapchains(&s).image_indices(&i);
-        // SAFETY: the queue is held.
+        let mut numbered = vk::PresentIdKHR::default().present_ids(&ids);
+        let info = if self.gpu.caps.ids && p.id != 0 { info.push_next(&mut numbered) } else { info };
+        let _l = self.gpu.swap_calls.lock();
+        // SAFETY: the queue is held, and the swapchain by the lock.
         match self.gpu.with_queue(|q| unsafe { self.gpu.swap.queue_present(q, &info) }) {
             Ok(suboptimal) => Ok(!suboptimal),
             Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => Ok(false),

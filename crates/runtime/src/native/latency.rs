@@ -1,0 +1,814 @@
+//! Frames begun just in time (Low Latency): what the player does reaches the screen sooner where the graphics card is what holds the game up.
+//! (From another port, its `crates/runtime/src/native/latency.rs`, 5995939; fitted to this engine: a frame begins behind its wait at the end of
+//! the one before, 0x90ea0, `frame::wait_frame`, which has the card done with the frame two before in any case.)
+//!
+//! Where the card is slower than the game, the game makes frames faster than the card draws them and they wait in line: the controls of
+//! each are read two or three of the card's frames before it is drawn. With the setting on, a frame begins as late as still keeps the card
+//! busy:
+//! - **The port's own** (On, for every card): where the card holds the game up (works on the game's own frames 85 % of the time or more),
+//!   a frame begins once the card has finished the one two before it, and later still by as much as the last frames' work waited for the card when it got there, read by the card's own clock
+//!   (`gpu::Gpu::when`, `Run`); each such measure is set against the wait its own frame had. Where the card's clock can't be read,
+//!   frames begin at once.
+//! - **NVIDIA's Reflex**, a choice where the driver has it (`VK_NV_low_latency2`): the driver says when to begin a frame, and is told each
+//!   frame's steps (also when it doesn't choose, for NVIDIA's tools). On this PC it waited as long as the port's own but lost a tenth of the
+//!   frames and showed one in ten twice as long (2026-12-21, in that port, with its card made slower).
+//! - With V-Sync, the port's own also waits until the frame two before is on the screen: a frame's work and the display's step then have two of the display's
+//!   refreshes. Where they need longer (a slower PC, a window the desktop composes, which is a refresh later), that would cost frames: then it is the frame three
+//!   before, so that everything works ahead as far as it can (`Shown`). Only one thread asks the driver when a present is shown, and tells the others: the driver
+//!   answers "not yet" to a second one until the next present is shown, which had every frame begin a refresh late, 30 a second instead of 60 (2026-12-23).
+//!
+//! Measured either way, frame by frame: from its beginning, when the game reads the controls, to the card being done with it: control command `latency`.
+
+use super::core;
+use gnm::gpu::{self, Commands, Gpu, Latency, Mark, Query, Sleep, Submission};
+use parking_lot::Mutex;
+use std::collections::VecDeque;
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering::*};
+use std::time::{Duration, Instant};
+
+/// The setting: 0 off, 1 on (the port's own), 2 NVIDIA's Reflex, 3 Reflex with the card's clock kept up (both as on where the card has no Reflex).
+pub static MODE: AtomicU8 = AtomicU8::new(1);
+/// For comparisons: 0 as the setting says, 1 the port's own (even where there is Reflex), 2 Reflex, 3 off (`latency` command,
+/// `SOTC_LATENCY=own|reflex|off`).
+static FORCE: AtomicU8 = AtomicU8::new(0);
+
+/// How frames begin.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Way {
+    Off,
+    Own,
+    Reflex,
+}
+
+impl Way {
+    pub fn name(self) -> &'static str {
+        match self {
+            Way::Off => "off",
+            Way::Own => "the port's own",
+            Way::Reflex => "Reflex",
+        }
+    }
+}
+
+/// Frames are measured without the setting too (somebody asked: `latency`).
+static MEASURE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+fn measuring() -> bool {
+    MEASURE.load(Relaxed) || crate::overlay::on()
+}
+
+/// The window's swapchain for these calls, once there is one.
+static WINDOW: Mutex<Option<Latency>> = Mutex::new(None);
+
+pub(super) fn window(l: Latency) {
+    *WINDOW.lock() = Some(l);
+}
+fn with_window(f: impl FnOnce(&Latency)) {
+    if let Some(l) = WINDOW.lock().as_ref() {
+        f(l);
+    }
+}
+
+fn forced() -> u8 {
+    static ENV: OnceLock<()> = OnceLock::new();
+    ENV.get_or_init(|| {
+        let f = match std::env::var("SOTC_LATENCY").as_deref() {
+            Ok("own") => 1,
+            Ok("reflex") => 2,
+            Ok("off") => 3,
+            _ => 0,
+        };
+        FORCE.store(f, Relaxed);
+    });
+    FORCE.load(Relaxed)
+}
+
+/// The device has Reflex.
+pub fn has_reflex() -> bool {
+    super::card().is_some_and(|g| g.caps.reflex)
+}
+
+/// How frames begin now.
+pub fn way() -> Way {
+    let reflex = has_reflex() && WINDOW.lock().is_some();
+    match (forced(), MODE.load(Relaxed)) {
+        (1, _) => Way::Own,
+        (2, _) if reflex => Way::Reflex,
+        (2, _) => Way::Own,
+        (3, _) => Way::Off,
+        (_, 0) => Way::Off,
+        (_, 2 | 3) if reflex => Way::Reflex,
+        _ => Way::Own,
+    }
+}
+
+/// A frame's present number: the game's own number of it. (Pictures between two frames carry none, nor does a frame presented a second
+/// time: Reflex counts the work and the steps of each frame by it, and a number out of turn would lump frames together.)
+fn id_of(frame: u64) -> u64 {
+    frame
+}
+
+/// The last frames shown, by number % 16: the frame, its present number, the submission that ends it.
+static SHOWN: Mutex<[(u64, u64, u64); 16]> = Mutex::new([(0, 0, 0); 16]);
+/// The last present number given.
+static LAST_ID: AtomicU64 = AtomicU64::new(0);
+
+/// `latency frames`: what happens to the next frames, step by step, for the log.
+static STEPS: Mutex<Vec<(u64, &'static str, Instant)>> = Mutex::new(Vec::new());
+static STEPS_LEFT: AtomicU64 = AtomicU64::new(0);
+fn step(frame: u64, what: &'static str) {
+    if STEPS_LEFT.load(Relaxed) == 0 {
+        return;
+    }
+    STEPS.lock().push((frame, what, Instant::now()));
+    if STEPS_LEFT.fetch_sub(1, Relaxed) == 1 {
+        let mut l = std::mem::take(&mut *STEPS.lock());
+        l.sort_by_key(|s| s.2);
+        let first = l[0].2;
+        let lines: Vec<String> = l.iter().map(|s| format!("{:.2} {} {}", (s.2 - first).as_secs_f64() * 1e3, s.0, s.1)).collect();
+        crate::info!("latency frames (ms, frame, step): {}", lines.join("; "));
+    }
+}
+
+// --- The render thread's side ------------------------------------------------------------------------------------------
+
+/// Reflex is told of each frame's steps only while it is chosen: else telling would only cost time on the game's threads.
+fn telling() -> bool {
+    way() == Way::Reflex
+}
+
+/// A run of recordings on the card: what frame it was for, when it was handed over, when the card began and ended it by its own clock (`gpu::Gpu::when`); whether
+/// it was a picture between two frames.
+#[derive(Clone, Copy, Debug)]
+struct Run {
+    tag: u64,
+    handed: Instant,
+    begun: u64,
+    ended: u64,
+    again: bool,
+}
+/// Runs the card hasn't said the times of yet: the frame, when it was handed over, the two questions, whether it is a picture between.
+static OPEN: Mutex<VecDeque<(u64, Instant, u32, u32, bool)>> = Mutex::new(VecDeque::new());
+
+/// Recordings to go in front of a run and behind it, which note the card's clock; nothing where nobody would look at it.
+pub(super) struct Timed {
+    pub questions: [u32; 2],
+    pub before: Submission,
+    pub after: Submission,
+}
+pub(super) fn timed() -> Option<Timed> {
+    let g = core().g;
+    if !g.caps.clocks || (way() == Way::Off && !measuring()) {
+        return None;
+    }
+    let (Some(x), Some(y)) = (g.query(Query::Time), g.query(Query::Time)) else { return None };
+    let note = |at: u32| -> Option<Submission> {
+        let mut c: Commands = g.commands().ok()?;
+        c.note_time(at);
+        Some(c.finish())
+    };
+    Some(Timed { questions: [x, y], before: note(x)?, after: note(y)? })
+}
+/// That run was handed over just now, for frame `frame` (`again`: a picture between two).
+pub(super) fn handed(frame: u64, q: Option<[u32; 2]>, again: bool) {
+    let Some(q) = q else { return };
+    let mut l = OPEN.lock();
+    l.push_back((frame, Instant::now(), q[0], q[1], again));
+    if l.len() > 256 {
+        l.pop_front();
+    }
+}
+fn run_times(g: &'static Gpu) -> Vec<Run> {
+    let (mut out, mut l) = (Vec::new(), OPEN.lock());
+    while let Some(&(tag, handed, x, y, again)) = l.front() {
+        let Some(ended) = g.answer(Query::Time, y) else { break };
+        l.pop_front();
+        let begun = g.answer(Query::Time, x).unwrap_or(ended);
+        out.push(Run { tag, handed, begun, ended, again });
+    }
+    out
+}
+
+/// The frame builder begins to hand over the recordings of `frame`.
+pub(super) fn submitting(frame: u64) {
+    let g = core().g;
+    if g.caps.reflex {
+        let tell = telling();
+        g.set_frame(if tell { id_of(frame) } else { 0 });
+        if tell {
+            with_window(|w| w.mark(id_of(frame), Mark::SubmitBegin));
+        }
+    }
+}
+
+/// `frame` is about to be presented, its last submission `n`: its present number, 0 for none (presented before).
+pub(super) fn presenting(frame: u64, n: u64) -> u64 {
+    step(frame, "present");
+    let want = id_of(frame);
+    let id = if LAST_ID.fetch_max(want, AcqRel) < want { want } else { 0 };
+    SHOWN.lock()[frame as usize % 16] = (frame, id, n);
+    if id != 0 {
+        if telling() {
+            with_window(|w| w.mark(id, Mark::SubmitEnd));
+        }
+        watch_shown(frame, id);
+    }
+    id
+}
+
+/// The frame builder has handed over a frame: what the card has said since is taken in here, off the game's main thread, which holds the
+/// game up most of the time.
+pub(super) fn settle() {
+    let start = Instant::now();
+    let own = way() == Way::Own;
+    let mut o = OWN.lock();
+    o.settle(own);
+    let busy = o.busy();
+    drop(o);
+    note_settled(start.elapsed(), busy);
+}
+
+/// What is known of the frames on the screen, from the one thread that asks the driver.
+struct Shown {
+    /// The newest present number seen as shown (or given up), and when.
+    id: u64,
+    at: Option<Instant>,
+    /// Of the last frames, so many, and those that came more than one and a half refreshes after the one before.
+    frames: u32,
+    late: u32,
+    /// Waiting for the frame three before instead of two until then; for how long the next time.
+    loose: Option<Instant>,
+    hold: u32,
+}
+static SEEN: (Mutex<Shown>, parking_lot::Condvar) = (Mutex::new(Shown { id: 0, at: None, frames: 0, late: 0, loose: None, hold: 5 }), parking_lot::Condvar::new());
+
+impl Shown {
+    /// A frame came onto the screen; `refresh`: the display's step.
+    fn frame(&mut self, now: Instant, refresh: Duration) {
+        let last = self.at.replace(now);
+        let Some(apart) = last.map(|t| now.duration_since(t)) else { return };
+        // (Something was loaded.)
+        if apart > refresh * 8 {
+            (self.frames, self.late) = (0, 0);
+            return;
+        }
+        self.frames += 1;
+        self.late += (apart > refresh.mul_f32(1.5)) as u32;
+        if self.frames < 60 {
+            return;
+        }
+        // One in ten late: with less waiting there may be more frames. Tried again without after a while, a longer one each time it doesn't do.
+        if self.late >= 6 {
+            if self.loose.is_none() {
+                self.loose = Some(now + Duration::from_secs(self.hold as u64));
+                self.hold = (self.hold * 2).min(120);
+            }
+        } else if self.loose.is_none() && self.late <= 1 {
+            self.hold = (self.hold / 2).max(5);
+        }
+        (self.frames, self.late) = (0, 0);
+    }
+    /// How many frames before the one that begins the one is that is to be on the screen.
+    fn back(&mut self, now: Instant) -> u64 {
+        match self.loose {
+            Some(t) if now < t => 3,
+            Some(_) => {
+                (self.loose, self.frames, self.late) = (None, 0, 0);
+                2
+            }
+            None => 2,
+        }
+    }
+}
+
+/// Waits until the present with this number is on the screen, or so long.
+fn wait_seen(id: u64, within: Duration) -> bool {
+    let until = Instant::now() + within;
+    let mut g = SEEN.0.lock();
+    while g.id < id {
+        if SEEN.1.wait_until(&mut g, until).timed_out() {
+            return g.id >= id;
+        }
+    }
+    true
+}
+
+/// Whether the display's own step paces the frames: under V-Sync, with a limit no lower than its rate (`pace`). Then the limit has nothing to wait for: two clocks
+/// that nearly agree would show a frame twice, or drop one, whenever one gets past the other.
+pub(super) fn paced() -> bool {
+    waits_for_display() && way() == Way::Own && core().g.caps.present_wait && super::frame::limit().is_none_or(|f| super::frame::display().is_none_or(|hz| f + 0.5 >= hz))
+}
+/// Pictures wait for the display's refresh.
+fn waits_for_display() -> bool {
+    matches!(crate::config::vsync(), crate::config::VSync::On)
+}
+
+/// With V-Sync: when each frame reaches the screen, by waiting for its present on a thread of its own (from its beginning to then:
+/// `note_screen`).
+fn watch_shown(frame: u64, id: u64) {
+    if !waits_for_display() || !core().g.caps.present_wait {
+        return;
+    }
+    static TO: OnceLock<std::sync::mpsc::Sender<(u64, u64)>> = OnceLock::new();
+    let to = TO.get_or_init(|| {
+        let (to, from) = std::sync::mpsc::channel::<(u64, u64)>();
+        let _ = std::thread::Builder::new().name("shown".into()).spawn(move || {
+            crate::log::set_thread_name("shown");
+            crate::cores::away();
+            while let Ok((frame, id)) = from.recv() {
+                let w = WINDOW.lock().clone();
+                let Some(w) = w else { continue };
+                let there = w.wait_shown(id, Duration::from_millis(200));
+                step(frame, if there { "shown" } else { "never shown" });
+                {
+                    // (One that is never shown isn't waited for any more either: the window changed.)
+                    let mut g = SEEN.0.lock();
+                    g.id = g.id.max(id);
+                    if there {
+                        g.frame(Instant::now(), Duration::from_secs_f64(1.0 / super::frame::display().unwrap_or(60.0).max(30.0)));
+                    }
+                    SEEN.1.notify_all();
+                }
+                if there {
+                    let begun = BEGUN.lock()[frame as usize % 64];
+                    if let (Some(b), true) = (begun.1, begun.0 == frame) {
+                        note_screen(b.elapsed());
+                    }
+                }
+            }
+        });
+        to
+    });
+    let _ = to.send((frame, id));
+}
+
+/// Around presenting a picture with number `id`: Reflex is told of a frame's own.
+pub(super) fn around_present(id: u64, before: bool) {
+    if id != 0 && telling() {
+        with_window(|w| w.mark(id, if before { Mark::PresentBegin } else { Mark::PresentEnd }));
+    }
+}
+
+// --- The main thread's side --------------------------------------------------------------------------------------------
+
+/// The main thread has come to the end of `frame` and hands it over.
+pub(super) fn ended(frame: u64) {
+    if telling() {
+        with_window(|w| w.mark(id_of(frame), Mark::Ended));
+    }
+}
+
+/// How long a run of recordings may wait for the card when it gets there: what the card's next work is ready ahead by (µs).
+const AHEAD_US: f64 = 500.0;
+/// The card is taken as idle before a run when it had nothing for so long (µs): less is work that isn't timed.
+const IDLE_US: f64 = 200.0;
+/// The card holds the game up while it works on the game's own frames this much of the time at least: then their work waits in line for
+/// it. (Waits in line with gaps between are for something else: the window's next image, which the desktop gives back once a refresh.)
+const BUSY: f64 = 0.85;
+const MOST_SLEEP_US: f64 = 100_000.0;
+
+/// The port's own way: what it has learned of the card.
+struct Own {
+    /// How long a frame waits before it begins, beyond the card being done with the frame two before (µs). 0 while the card isn't
+    /// what holds the game up: then a frame doesn't wait for the one two before either.
+    sleep: f64,
+    /// How long a run waits after it is handed over when the card has nothing else (µs): the driver's own part.
+    floor: f64,
+    /// The runs answered lately, ordered by when the card began them.
+    runs: VecDeque<Run>,
+    /// The newest frame whose first run has been looked at.
+    first: u64,
+    /// For the frames not yet measured: the end of their last run so far, and how long the card worked on them (its clock).
+    ends: VecDeque<(u64, u64, u64)>,
+    /// When the last frame began.
+    last_begin: Option<Instant>,
+}
+static OWN: Mutex<Own> = Mutex::new(Own { sleep: 0.0, floor: 50.0, runs: VecDeque::new(), first: 0, ends: VecDeque::new(), last_begin: None });
+
+/// The last frames by number % 64: the frame, when it began, how long it waited for that (µs), how it began, the port's own sleep in that
+/// (µs).
+static BEGUN: Mutex<[(u64, Option<Instant>, f32, Way, f32); 64]> = Mutex::new([(0, None, 0.0, Way::Off, 0.0); 64]);
+
+/// When that frame began, if it is one of the last.
+pub(super) fn begun(frame: u64) -> Option<Instant> {
+    let b = BEGUN.lock()[frame as usize % 64];
+    b.1.filter(|_| b.0 == frame)
+}
+
+/// What was told to Reflex last.
+static TOLD: Mutex<Option<Sleep>> = Mutex::new(None);
+
+/// The main thread is about to begin `frame` (behind the limit's wait and the engine's own for the card): waits as long as the setting has it.
+pub(super) fn begin(frame: u64) {
+    let way = way();
+    if has_reflex() {
+        let want = Sleep { on: way == Way::Reflex, boost: way == Way::Reflex && MODE.load(Relaxed) == 3, interval_us: 0 };
+        let mut t = TOLD.lock();
+        if *t != Some(want) {
+            with_window(|w| w.set_sleep(want));
+            *t = Some(want);
+            crate::info!("native: low latency: {}{}", way.name(), if want.boost { ", the card's clock kept up" } else { "" });
+        }
+    }
+    // (While programs are made before the game goes on nobody plays.)
+    let loading = super::hold::progress().is_some();
+    let mut used = 0.0;
+    let start = Instant::now();
+    step(frame, "the limit's wait is over");
+    let mut o = OWN.lock();
+    let long_ago = o.last_begin.is_none_or(|t| t.elapsed() > Duration::from_millis(250));
+    if loading || long_ago || way != Way::Own {
+        o.sleep = 0.0;
+    }
+    match way {
+        _ if loading => {}
+        Way::Reflex => {
+            drop(o);
+            // (Should the driver not answer, as when nothing is presented, the next frames don't wait for it.)
+            static MISSED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            let w = WINDOW.lock().clone();
+            if let Some(w) = w {
+                if MISSED.load(Relaxed) > 0 {
+                    MISSED.fetch_sub(1, Relaxed);
+                } else if !w.sleep(Duration::from_millis(100)) {
+                    MISSED.store(30, Relaxed);
+                    static SAID: std::sync::Once = std::sync::Once::new();
+                    SAID.call_once(|| crate::warn!("native: low latency: Reflex didn't say when to begin a frame within 100 ms"));
+                }
+            }
+            o = OWN.lock();
+        }
+        Way::Own => {
+            let sleep = o.sleep;
+            used = sleep;
+            drop(o);
+            let before = SHOWN.lock()[(frame.wrapping_sub(2)) as usize % 16];
+            if before.0 == frame.wrapping_sub(2) && before.2 != 0 && before.1 != 0 {
+                // Where the card holds the game up: once it has finished the frame two before. (Else this would only cost frames: the
+                // game's main thread, its render thread and the card each have a frame of their own.)
+                if sleep > 0.0 {
+                    core().g.wait(before.2);
+                }
+                // With V-Sync: once that, or the one before it, is on the screen.
+                if waits_for_display() && core().g.caps.present_wait {
+                    let back = SEEN.0.lock().back(Instant::now());
+                    let one = SHOWN.lock()[(frame.wrapping_sub(back)) as usize % 16];
+                    if one.0 == frame.wrapping_sub(back) && one.1 != 0 {
+                        let there = wait_seen(one.1, Duration::from_millis(50));
+                        step(one.0, if there { "seen by a later one" } else { "not seen by a later one" });
+                    }
+                }
+            }
+            if sleep >= 50.0 {
+                super::frame::wait_until(Instant::now() + Duration::from_secs_f64(sleep / 1e6));
+            }
+            o = OWN.lock();
+        }
+        Way::Off => {}
+    }
+    let now = Instant::now();
+    step(frame, "begins");
+    o.last_begin = Some(now);
+    drop(o);
+    BEGUN.lock()[frame as usize % 64] = (frame, Some(now), (now - start).as_secs_f32() * 1e6, way, used as f32);
+    if way == Way::Reflex {
+        with_window(|w| {
+            w.mark(id_of(frame), Mark::Begin);
+            w.mark(id_of(frame), Mark::Input);
+        });
+    }
+}
+
+impl Own {
+    /// How much of the time of the last runs the card worked on the game's own frames: pictures between two frames and gaps count as idle.
+    fn busy(&self) -> Option<f64> {
+        let (first, last) = (self.runs.front()?, self.runs.back()?);
+        let span = last.ended.saturating_sub(first.begun);
+        let work: u64 = self.runs.iter().filter(|r| !r.again).map(|r| r.ended.saturating_sub(r.begun)).sum();
+        (span > 0 && self.runs.len() >= 16).then(|| work as f64 / span as f64)
+    }
+
+    /// Takes in what the card has said since the last frame: how long the frames' work waited for it (learned from only when `learn`),
+    /// and when each frame was done.
+    fn settle(&mut self, learn: bool) {
+        let g = core().g;
+        let mut new = run_times(g);
+        if new.is_empty() {
+            return;
+        }
+        new.sort_by_key(|r| r.begun);
+        let ns = g.caps.timestamps_ns;
+        for r in new {
+            // What the card did last before this run began.
+            let before = self.runs.iter().filter(|x| x.ended <= r.begun.saturating_add(1)).max_by_key(|x| x.ended).copied();
+            if !r.again && r.tag > self.first {
+                // The first run of a frame: what the card was doing when its work got there.
+                self.first = r.tag;
+                let gap = before.map(|b| r.begun.saturating_sub(b.ended) as f64 * ns / 1e3);
+                let waited = g.when(r.begun).map(|b| b.saturating_duration_since(r.handed).as_secs_f64() * 1e6);
+                // (Each measure is set against the sleep its own frame had: they come two or three frames late, and adding them up
+                // would overshoot.)
+                let had = BEGUN.lock()[r.tag as usize % 64];
+                let had = if had.0 == r.tag { had.4 as f64 } else { self.sleep };
+                // (Only while the card holds the game up does a frame wait for it at all.)
+                let held = self.busy().is_some_and(|b| b >= BUSY);
+                if learn && !held {
+                    self.sleep = 0.0;
+                }
+                let learn = learn && held;
+                let line = match (gap, waited) {
+                    (Some(g), w) if g > IDLE_US => {
+                        // It had nothing to do: the frame could have begun so much earlier.
+                        if let Some(w) = w {
+                            self.floor = self.floor * 0.9 + w.min(2000.0) * 0.1;
+                        }
+                        if learn {
+                            self.sleep = self.sleep.min((had - (g - AHEAD_US)).max(0.0));
+                        }
+                        Some(0.0)
+                    }
+                    // Busy with pictures between two frames: those fill only what the card has left over, so it isn't what holds the game up.
+                    _ if before.is_some_and(|b| b.again) => {
+                        if learn {
+                            self.sleep = self.sleep.min((had * 0.5 - AHEAD_US).max(0.0));
+                        }
+                        Some(0.0)
+                    }
+                    (_, Some(w)) => {
+                        // Busy with frames of the game's own until then: the work waited in line so long.
+                        let line = (w - self.floor).max(0.0);
+                        if learn {
+                            self.sleep = (had + 0.7 * (line - AHEAD_US)).clamp(0.0, MOST_SLEEP_US);
+                        }
+                        Some(line)
+                    }
+                    _ => None,
+                };
+                if let Some(l) = line {
+                    note_wait(l);
+                }
+            }
+            if !r.again {
+                let busy = r.ended.saturating_sub(r.begun);
+                match self.ends.iter_mut().find(|e| e.0 == r.tag) {
+                    Some(e) => (e.1, e.2) = (e.1.max(r.ended), e.2 + busy),
+                    None => self.ends.push_back((r.tag, r.ended, busy)),
+                }
+            }
+            self.runs.push_back(r);
+            while self.runs.len() > 64 {
+                self.runs.pop_front();
+            }
+        }
+        // The frames before the newest one begun on the card are complete: from their beginning to the card being done with them.
+        while self.ends.front().is_some_and(|e| e.0 < self.first) {
+            let (frame, end, busy) = self.ends.pop_front().unwrap();
+            let begun = BEGUN.lock()[frame as usize % 64];
+            if let (Some(b), Some(e), true) = (begun.1, g.when(end), begun.0 == frame) {
+                note_latency(e.saturating_duration_since(b), begun.2 as f64, begun.3, (busy as f64 * ns / 1e6) as f32);
+            }
+        }
+        while self.ends.len() > 32 {
+            self.ends.pop_front();
+        }
+    }
+}
+
+// --- Measured --------------------------------------------------------------------------------------------------------
+
+struct Measured {
+    /// Each frame measured lately: when, from its beginning to the card done (ms), how long its work waited for the card (ms), how long
+    /// it waited to begin (ms), how long the card worked on it (ms).
+    recent: VecDeque<(Instant, f32, f32, f32, f32)>,
+    wait: f32,
+    /// The longest time taking in the card's answers took (ms).
+    settled: f32,
+    /// How much of the time lately the card worked on the game's own frames.
+    busy: f32,
+    phase: Phase,
+}
+#[derive(Default)]
+struct Phase {
+    name: String,
+    latency: Vec<f32>,
+    waits: Vec<f32>,
+    slept: f64,
+    /// Frames begun each way: off, the port's own, Reflex.
+    ways: [u32; 3],
+    /// With V-Sync: from a frame's beginning to its being on the screen (ms).
+    screen: Vec<f32>,
+}
+static MEASURED: Mutex<Option<Measured>> = Mutex::new(None);
+
+fn measured<T>(f: impl FnOnce(&mut Measured) -> T) -> T {
+    let mut g = MEASURED.lock();
+    f(g.get_or_insert_with(|| Measured { recent: VecDeque::new(), wait: 0.0, settled: 0.0, busy: 0.0, phase: Phase { name: "start".into(), ..Default::default() } }))
+}
+
+fn note_wait(us: f64) {
+    measured(|m| {
+        m.wait = (us / 1e3) as f32;
+        m.phase.waits.push(m.wait);
+    });
+}
+
+fn note_settled(d: Duration, busy: Option<f64>) {
+    measured(|m| {
+        m.settled = m.settled.max(d.as_secs_f32() * 1e3);
+        if let Some(b) = busy {
+            m.busy = b as f32;
+        }
+    });
+}
+
+fn note_screen(d: Duration) {
+    let ms = d.as_secs_f32() * 1e3;
+    if ms < 1000.0 {
+        measured(|m| {
+            m.phase.screen.push(ms);
+        });
+    }
+}
+
+fn note_latency(d: Duration, slept_us: f64, way: Way, card_ms: f32) {
+    let ms = d.as_secs_f32() * 1e3;
+    // (Something was loaded in between.)
+    if ms > 1000.0 {
+        return;
+    }
+    let now = Instant::now();
+    measured(|m| {
+        m.recent.push_back((now, ms, m.wait, (slept_us / 1e3) as f32, card_ms));
+        while m.recent.front().is_some_and(|r| now.duration_since(r.0) > Duration::from_secs(10)) {
+            m.recent.pop_front();
+        }
+        // (Whoever asks begins a stretch; without anybody asking it doesn't grow for ever.)
+        if m.phase.latency.len() > 1 << 18 {
+            m.phase = Phase { name: "later".into(), ..Default::default() };
+        }
+        m.phase.latency.push(ms);
+        m.phase.slept += slept_us / 1e3;
+        m.phase.ways[way as usize] += 1;
+    });
+}
+
+/// From a frame's beginning to the card being done with it, over the last second (ms); None while nothing is measured.
+pub fn recent() -> Option<f32> {
+    let now = Instant::now();
+    measured(|m| {
+        let (n, s) = m.recent.iter().filter(|r| now.duration_since(r.0) <= Duration::from_secs(1)).fold((0, 0.0), |(n, s), r| (n + 1, s + r.1));
+        (n > 0).then(|| s / n as f32)
+    })
+}
+
+fn summary(p: &Phase) -> String {
+    if p.latency.is_empty() {
+        return format!("latency [{}]: no frames measured", p.name);
+    }
+    let mut l = p.latency.clone();
+    l.sort_by(f32::total_cmp);
+    let q = |f: f64| l[((l.len() as f64 - 1.0) * f).round() as usize];
+    let mean = l.iter().sum::<f32>() / l.len() as f32;
+    let waits = if p.waits.is_empty() { 0.0 } else { p.waits.iter().sum::<f32>() / p.waits.len() as f32 };
+    let reflex = if has_reflex() {
+        let t = WINDOW.lock().as_ref().map(|w| w.timings()).unwrap_or_default();
+        let mut r: Vec<f32> = t.iter().filter(|t| t.simulation.0 != 0 && t.device.1 > t.simulation.0).map(|t| (t.device.1 - t.simulation.0) as f32 / 1e3).collect();
+        r.sort_by(f32::total_cmp);
+        if r.is_empty() { String::new() } else { format!("; the driver's own count of the last {}: mean {:.1} p50 {:.1}", r.len(), r.iter().sum::<f32>() / r.len() as f32, r[r.len() / 2]) }
+    } else {
+        String::new()
+    };
+    let ways: Vec<String> = [Way::Off, Way::Own, Way::Reflex].iter().filter(|w| p.ways[**w as usize] > 0).map(|w| format!("{} {}", w.name(), p.ways[*w as usize])).collect();
+    let screen = if p.screen.is_empty() {
+        String::new()
+    } else {
+        let mut s = p.screen.clone();
+        s.sort_by(f32::total_cmp);
+        format!("; to the screen ms mean {:.2} p50 {:.2} p95 {:.2}", s.iter().sum::<f32>() / s.len() as f32, s[s.len() / 2], s[(s.len() * 95 / 100).min(s.len() - 1)])
+    };
+    format!(
+        "latency [{}]: {} frames ({}), from the beginning to the card done ms mean {mean:.2} p50 {:.2} p95 {:.2} p99 {:.2} max {:.1}; waited for the card {waits:.2} ms, waited to begin {:.2} ms a frame{screen}{reflex}",
+        p.name,
+        l.len(),
+        ways.join(", "),
+        q(0.5),
+        q(0.95),
+        q(0.99),
+        l[l.len() - 1],
+        p.slept / l.len() as f64
+    )
+}
+
+/// Ends the current stretch (its summary in the log) and begins `name`.
+pub fn mark(name: &str) {
+    measured(|m| {
+        if !m.phase.latency.is_empty() {
+            crate::info!("{}", summary(&m.phase));
+        }
+        m.phase = Phase { name: name.into(), ..Default::default() };
+    });
+}
+
+/// Control command `latency [own|reflex|off|auto]`: how frames begin whatever the setting, for comparisons in one run (auto: as the setting
+/// says); `latency frames`: the next frames step by step in the log; `latency mark NAME`: the summary since the last mark, and a new one begun; without a word,
+/// what it is.
+pub fn command(args: &[&str]) -> String {
+    match args.first().copied() {
+        Some("own") => FORCE.store(1, Relaxed),
+        Some("reflex") => FORCE.store(2, Relaxed),
+        Some("off") => FORCE.store(3, Relaxed),
+        Some("auto") => FORCE.store(0, Relaxed),
+        Some("frames") => STEPS_LEFT.store(160, Relaxed),
+        Some("mark") => mark(args.get(1).unwrap_or(&"next")),
+        Some(w) => return format!("latency: unknown {w}"),
+        None => {}
+    }
+    MEASURE.store(true, Relaxed);
+    forced();
+    format!("latency: {}; {}", way().name(), recent().map_or("nothing measured yet".into(), |ms| format!("{ms:.1} ms from a frame's beginning to the card done")))
+}
+
+// --- For tests ---------------------------------------------------------------------------------------------------------
+
+/// To try the setting on a card slower than this one: `SOTC_SLOW_CARD=<ms>` has the card work about so much longer on each frame, by
+/// filling a buffer again and again (how often follows what the card took the last times). A recording to go behind the frame's own.
+pub(super) fn slow_card() -> Option<Submission> {
+    static MS: OnceLock<f64> = OnceLock::new();
+    let ms = *MS.get_or_init(|| std::env::var("SOTC_SLOW_CARD").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0.0));
+    if ms <= 0.0 {
+        return None;
+    }
+    struct Burn {
+        buffer: gpu::Buffer,
+        fills: u32,
+        open: VecDeque<(u32, u32, u32)>,
+    }
+    static BURN: Mutex<Option<Burn>> = Mutex::new(None);
+    const SIZE: u64 = 64 << 20;
+    let card = core().g;
+    let mut g = BURN.lock();
+    if g.is_none() {
+        match card.buffer(SIZE) {
+            Ok(buffer) => *g = Some(Burn { buffer, fills: 8, open: VecDeque::new() }),
+            Err(e) => {
+                crate::warn!("SOTC_SLOW_CARD: {e}");
+                return None;
+            }
+        }
+        crate::info!("native: the card is made slower by about {ms} ms a frame (SOTC_SLOW_CARD)");
+    }
+    let b = g.as_mut().unwrap();
+    while let Some(&(x, y, k)) = b.open.front() {
+        let Some(t1) = card.answer(Query::Time, y) else { break };
+        let t0 = card.answer(Query::Time, x).unwrap_or(t1);
+        b.open.pop_front();
+        let took = (t1.saturating_sub(t0) as f64 * card.caps.timestamps_ns / 1e6).max(0.01);
+        b.fills = ((k as f64 * ms / took).round() as u32).clamp(1, 20_000);
+    }
+    let (Some(x), Some(y)) = (card.query(Query::Time), card.query(Query::Time)) else { return None };
+    let mut c = card.commands().ok()?;
+    c.note_time(x);
+    for i in 0..b.fills {
+        c.fill_buffer(&b.buffer, 0, SIZE, i);
+    }
+    c.note_time(y);
+    b.open.push_back((x, y, b.fills));
+    Some(c.finish())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn less_waiting_where_frames_come_late() {
+        let (refresh, start) = (Duration::from_micros(16_667), Instant::now());
+        let mut s = Shown { id: 0, at: None, frames: 0, late: 0, loose: None, hold: 5 };
+        let mut now = start;
+        let mut run = |s: &mut Shown, n: u32, each: &dyn Fn(u32) -> u32| {
+            for i in 0..n {
+                now += refresh * each(i);
+                s.frame(now, refresh);
+            }
+            now
+        };
+        // One to each refresh: the frame two before.
+        let t = run(&mut s, 200, &|_| 1);
+        assert_eq!(s.back(t), 2);
+        // Every second refresh: the one three before, for five seconds.
+        let t = run(&mut s, 130, &|_| 2);
+        assert_eq!((s.back(t), s.hold), (3, 10));
+        let t = run(&mut s, 310, &|_| 1);
+        assert_eq!(s.back(t), 2);
+        // It doesn't do again: longer this time. Then it does for a while, and what was learned fades.
+        let t = run(&mut s, 70, &|_| 2);
+        assert_eq!((s.back(t), s.hold), (3, 20));
+        let t = run(&mut s, 700, &|_| 1);
+        assert_eq!(s.back(t), 2);
+        let t = run(&mut s, 200, &|_| 1);
+        assert_eq!((s.back(t), s.hold), (2, 5));
+        // A loading screen between two frames is no late one.
+        run(&mut s, 58, &|i| if i % 5 == 0 { 400 } else { 1 });
+        assert_eq!((s.late, s.loose), (0, None));
+    }
+}

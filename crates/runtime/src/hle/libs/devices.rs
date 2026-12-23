@@ -8,7 +8,6 @@ use crate::hle::Registry;
 use crate::{fixed, reg, sysv};
 use parking_lot::Mutex;
 use std::time::{Duration, Instant};
-use windows_sys::Win32::UI::Input::XboxController::{XInputSetState, XINPUT_VIBRATION};
 
 // ---------------------------------------------------------------------------
 // AudioOut
@@ -72,7 +71,26 @@ fn read_pad() -> PadData {
     d.l2 = st.l2;
     d.r2 = st.r2;
     d.orientation = [0.0, 0.0, 0.0, 1.0];
-    d.acceleration = [0.0, 9.8, 0.0];
+    (d.acceleration, d.angular_velocity) = st.motion;
+    // How many fingers; from +8 on 8 bytes each: where (two half words), and
+    // its number, which stays the same while the finger does.
+    static FINGERS: Mutex<[(bool, u8); 2]> = Mutex::new([(false, 0), (false, 1)]);
+    static NEXT: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(2);
+    let mut n = 0;
+    for (f, t) in FINGERS.lock().iter_mut().zip(st.touch) {
+        if let Some((x, y)) = t {
+            if !f.0 {
+                f.1 = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) & 0x7F;
+            }
+            let at = 8 + 8 * n;
+            d.touch[at..at + 2].copy_from_slice(&x.to_le_bytes());
+            d.touch[at + 2..at + 4].copy_from_slice(&y.to_le_bytes());
+            d.touch[at + 4] = f.1;
+            n += 1;
+        }
+        f.0 = t.is_some();
+    }
+    d.touch[0] = n as u8;
     d.connected = 1;
     d.connected_count = 1;
     d.timestamp = crate::hle::kernel::time::process_time_us();
@@ -159,7 +177,8 @@ sysv! {
     // ---- Pad
     fn scePadOpen(user: i32, kind: i32, index: i32, param: *const u8) -> i32 {
         if user != crate::hle::libs::app::USER_ID { return 0x80920005u32 as i32; }
-        crate::info!("scePadOpen user {user} type {kind} index {index} -> 1 (XInput {}; keyboard via window)", if crate::input::xinput_state().is_some() { "connected" } else { "not detected" });
+        crate::controllers::start();
+        crate::info!("scePadOpen user {user} type {kind} index {index} -> 1");
         1
     }
     fn scePadReadState(h: i32, data: *mut PadData) -> i32 {
@@ -179,14 +198,16 @@ sysv! {
         std::ptr::write_unaligned(data, read_pad());
         1
     }
-    /// The light bar colour (r, g, b) is recorded only: a PC controller has no light bar.
+    /// The colour of the light bar (r, g, b).
     fn scePadSetLightBar(h: i32, rgb: *const u8) -> i32 {
         if h != 1 { return 0x80920003u32 as i32; }
         if rgb.is_null() { return 0x80920001u32 as i32; }
+        crate::controllers::light(*rgb, *rgb.add(1), *rgb.add(2));
         0
     }
     fn scePadSetMotionSensorState(h: i32, enable: i32) -> i32 {
         if h != 1 { return 0x80920003u32 as i32; }
+        if enable != 0 { crate::controllers::want_motion(); }
         0
     }
     fn scePadGetControllerInformation(h: i32, info: *mut u8) -> i32 {
@@ -203,9 +224,10 @@ sysv! {
         0
     }
     fn scePadSetVibration(h: i32, param: *const u8) -> i32 {
-        if !param.is_null() && !crate::testrun::no_devices() {
-            let mut v = XINPUT_VIBRATION { wLeftMotorSpeed: (*param as u16) * 257, wRightMotorSpeed: (*param.add(1) as u16) * 257 };
-            XInputSetState(0, &mut v);
+        if !param.is_null() {
+            let share = crate::input::bindings().vibration as u32;
+            let of = |v: u8| (v as u32 * share / 100) as u8;
+            crate::controllers::vibrate(of(*param), of(*param.add(1)));
         }
         0
     }

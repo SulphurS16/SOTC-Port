@@ -97,6 +97,7 @@ pub fn button_prompts() -> sotc_config::settings::ButtonPrompts {
         1 => ButtonPrompts::Auto,
         2 => ButtonPrompts::Controller,
         3 => ButtonPrompts::Keyboard,
+        4 => ButtonPrompts::Xbox,
         _ => settings().button_prompts,
     }
 }
@@ -108,6 +109,7 @@ pub fn set_button_prompts(p: sotc_config::settings::ButtonPrompts) {
             ButtonPrompts::Auto => 1,
             ButtonPrompts::Controller => 2,
             ButtonPrompts::Keyboard => 3,
+            ButtonPrompts::Xbox => 4,
         },
         Ordering::Relaxed,
     );

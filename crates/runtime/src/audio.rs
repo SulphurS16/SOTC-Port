@@ -1,31 +1,45 @@
 //! Host audio output for the title's AudioOut ports.
 //!
-//! Each port queues its blocks (downmixed to stereo, port volume applied); a
-//! device thread mixes the ports and plays them through WASAPI (shared mode,
-//! 48 kHz float stereo; the system converts to the device format). An output
-//! call blocks while its port has `MAX_QUEUED` frames queued, so the title's
-//! mixer is paced by the audio device, as it is by the hardware.
+//! Each port queues its blocks as 7.1 frames (FL FR FC LFE BL BR SL SR, port
+//! volume applied); the sound device's callback (SDL's, on every system) mixes
+//! the ports into the device's layout: 7.1, 5.1 or stereo, 48 kHz float. An
+//! output call blocks while its port has `CAP` frames queued, so the title's
+//! mixer is paced by the audio device, as it is by the hardware. (The way to
+//! the device: from another port, its `audio.rs`, 5995939; the
+//! fades, the limiter and the levels are this port's.)
 //!
-//! Without a device (none present, initialization failed, or SOTC_AUDIO=0) the
-//! caller paces output in real time and the audio is discarded. When the
-//! device goes away (unplugged, default device changed) the device thread
-//! opens the default device again (every 2 s until one works). The mix is
-//! scaled by the master volume of settings.txt (`volume`, 0-100: gain
-//! (v/100)^2).
-//! SOTC_AUDIO_DUMP=<dir>: each port's stereo stream is also written to
+//! Settings, at once: `audio_device` (the system's own choice, followed when
+//! it changes, or a device by name), `audio_channels`, `volume` (0-100: gain
+//! (v/100)^2), `mute_unfocused`; with `pause_unfocused` the title's output
+//! calls wait while another window is in front (`crate::focus`).
+//!
+//! Without a device (none present, or SOTC_AUDIO=0) the caller paces output in
+//! real time and the audio is discarded; the device's thread looks again every
+//! two seconds. SOTC_AUDIO=silent: everything as usual, but what reaches the
+//! device is silence (test runs on a PC somebody uses).
+//! SOTC_AUDIO_DUMP=<dir>: each port's stream is also written in stereo to
 //! `<dir>/port<N>.f32` (interleaved little-endian float32, 48 kHz).
 
 use parking_lot::{Condvar, Mutex};
+use sotc_config::settings::AudioChannels;
 use std::collections::VecDeque;
 use std::io::Write;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 
 pub const RATE: u32 = 48000;
-/// Frames a port may queue before its output call blocks (~43 ms).
-const MAX_QUEUED: usize = 2048;
+/// Frames a port may queue before its output call blocks: two pieces of the
+/// device's (20 ms), so that a sound is heard soon; more, up to 43 ms, on a PC
+/// that was late with them once.
+const QUEUED: usize = 960;
+const MOST_QUEUED: usize = 2048;
+static CAP: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(QUEUED);
+/// Samples the device takes at a time: 10 ms.
+const TOGETHER: u32 = 480;
 
 struct Port {
-    /// Frames in the output's layout (`Mixer::out_ch` channels used).
+    /// Frames in 7.1; its own sound has more than two channels.
     fifo: VecDeque<[f32; 8]>,
+    wide: bool,
     /// Has had audio (underruns count only after that).
     started: bool,
     /// Ran dry in the last mix: its next frames fade in (`FADE`).
@@ -44,42 +58,41 @@ struct Mixer {
     started: bool,
     /// The output limiter's peak envelope (`mix`).
     limit_env: f32,
-    /// The output's channels: 2 (stereo, the ports downmixed) or 8 (7.1,
-    /// Windows' order FL FR FC LFE BL BR SL SR).
-    out_ch: usize,
-    /// 7.1: each channel's sum of squares and the frames since the last
-    /// levels line (`note_levels`).
+    /// With 5.1 or 7.1: each channel's sum of squares and the frames since the
+    /// last levels line.
     levels: [f64; 8],
     level_frames: u64,
 }
 
-static MIXER: Mutex<Mixer> = Mutex::new(Mixer { ports: Vec::new(), playing: false, started: false, limit_env: 0.0, out_ch: 2, levels: [0.0; 8], level_frames: 0 });
-/// The device is opened again with the channels of the setting in force
-/// (the PC menu's Audio Channels).
-static REOPEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-/// The setting in force (0: settings.txt's; 1 auto, 2 stereo, 3 7.1).
-static LIVE_CHANNELS: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+static MIXER: Mutex<Mixer> = Mutex::new(Mixer { ports: Vec::new(), playing: false, started: false, limit_env: 0.0, levels: [0.0; 8], level_frames: 0 });
+/// What the PC menu set, over settings.txt's: the device (None: settings.txt's),
+/// the channels, the volume; and counts the changes.
+static LIVE: Mutex<(Option<String>, Option<AudioChannels>)> = Mutex::new((None, None));
+static CHANGES: AtomicU32 = AtomicU32::new(0);
+/// The master volume in percent (u32::MAX: settings.txt's), and silence while
+/// another window is in front.
+static VOLUME: AtomicU32 = AtomicU32::new(u32::MAX);
+static MUTE: AtomicBool = AtomicBool::new(false);
 
-/// Audio channels from now on (the PC menu): the device is opened again.
-pub fn set_channels(c: sotc_config::settings::AudioChannels) {
-    use sotc_config::settings::AudioChannels;
-    let v = match c {
-        AudioChannels::Auto => 1,
-        AudioChannels::Stereo => 2,
-        AudioChannels::Surround => 3,
-    };
-    LIVE_CHANNELS.store(v, std::sync::atomic::Ordering::Relaxed);
-    REOPEN.store(true, std::sync::atomic::Ordering::Relaxed);
+/// Audio channels, the device from now on (the PC menu): it is opened again.
+pub fn set_channels(c: AudioChannels) {
+    LIVE.lock().1 = Some(c);
+    CHANGES.fetch_add(1, Relaxed);
+}
+pub fn set_device(name: &str) {
+    LIVE.lock().0 = Some(name.to_string());
+    CHANGES.fetch_add(1, Relaxed);
+}
+pub fn set_master(percent: u32) {
+    VOLUME.store(percent.min(100), Relaxed);
+}
+pub fn set_mute_unfocused(on: bool) {
+    MUTE.store(on, Relaxed);
 }
 
-fn channels_setting() -> sotc_config::settings::AudioChannels {
-    use sotc_config::settings::AudioChannels;
-    match LIVE_CHANNELS.load(std::sync::atomic::Ordering::Relaxed) {
-        1 => AudioChannels::Auto,
-        2 => AudioChannels::Stereo,
-        3 => AudioChannels::Surround,
-        _ => crate::config::settings().audio_channels,
-    }
+fn wanted() -> (String, AudioChannels) {
+    let l = LIVE.lock();
+    (l.0.clone().unwrap_or_else(|| crate::config::settings().audio_device.clone()), l.1.unwrap_or(crate::config::settings().audio_channels))
 }
 static CV: Condvar = Condvar::new();
 /// Frames written to each port's SOTC_AUDIO_DUMP file (for placing logged
@@ -88,7 +101,7 @@ static DUMPED: [std::sync::atomic::AtomicU64; 8] = [const { std::sync::atomic::A
 
 /// Frames written so far to port `idx`'s dump file.
 pub fn dumped_frames(idx: usize) -> u64 {
-    DUMPED.get(idx).map_or(0, |d| d.load(std::sync::atomic::Ordering::Relaxed))
+    DUMPED.get(idx).map_or(0, |d| d.load(Relaxed))
 }
 
 fn enabled() -> bool {
@@ -106,7 +119,7 @@ pub fn open_port(idx: usize) {
     if m.ports.len() <= idx {
         m.ports.resize_with(idx + 1, || None);
     }
-    m.ports[idx] = Some(Port { fifo: VecDeque::new(), started: false, dry: false, volume: [1.0; 8], dump, dump_left: usize::MAX });
+    m.ports[idx] = Some(Port { fifo: VecDeque::new(), wide: false, started: false, dry: false, volume: [1.0; 8], dump, dump_left: usize::MAX });
     if !m.started && enabled() {
         m.started = true;
         std::thread::Builder::new().name("audio-out".into()).spawn(device_thread).ok();
@@ -142,22 +155,6 @@ pub fn set_volume(idx: usize, channel: usize, vol: i32) {
     }
 }
 
-/// Downmixes one frame of `ch` channels (PS4 order: FL FR FC LFE, then the
-/// surround pairs) to stereo.
-fn downmix(s: &[f32], vol: &[f32; 8]) -> [f32; 2] {
-    let g = |i: usize| s[i] * vol[i];
-    match s.len() {
-        1 => [g(0), g(0)],
-        2 => [g(0), g(1)],
-        _ => {
-            const C: f32 = 0.7071;
-            let (l, r, c) = (g(0), g(1), g(2));
-            let (sl, sr) = (g(4) + g(6), g(5) + g(7));
-            [0.8 * (l + C * c + C * sl), 0.8 * (r + C * c + C * sr)]
-        }
-    }
-}
-
 /// One frame of `ch` channels in 7.1's layout (Windows' order: FL FR FC LFE
 /// BL BR SL SR). The PS4's 8-channel formats order their surround pairs
 /// side then back (L R C LFE Ls Rs Lb Rb); its `_STD` formats (6, 7) are in
@@ -172,11 +169,23 @@ fn surround(s: &[f32], vol: &[f32; 8], std_order: bool) -> [f32; 8] {
     }
 }
 
-/// A 7.1 frame (Windows' order) to stereo, for dumps.
-fn surround_to_stereo(f: &[f32; 8]) -> [f32; 2] {
-    const C: f32 = 0.7071;
+const C3DB: f32 = 0.7071;
+/// A 7.1 frame to stereo; `wide`: its sound has more than the front pair.
+fn stereo(f: &[f32; 8], wide: bool) -> [f32; 2] {
+    if !wide {
+        return [f[0], f[1]];
+    }
     let (sl, sr) = (f[4] + f[6], f[5] + f[7]);
-    [0.8 * (f[0] + C * f[2] + C * sl), 0.8 * (f[1] + C * f[2] + C * sr)]
+    [0.8 * (f[0] + C3DB * f[2] + C3DB * sl), 0.8 * (f[1] + C3DB * f[2] + C3DB * sr)]
+}
+/// A 7.1 frame added to one of the device's (2; 6: 5.1, the surrounds at the
+/// sides; 8), `g` times as loud.
+fn add(f: &[f32; 8], wide: bool, g: f32, out: &mut [f32]) {
+    match out.len() {
+        8 => out.iter_mut().zip(f).for_each(|(o, v)| *o += v * g),
+        6 => out.iter_mut().zip([f[0], f[1], f[2], f[3], f[6] + C3DB * f[4], f[7] + C3DB * f[5]]).for_each(|(o, v)| *o += v * g),
+        _ => out.iter_mut().zip(stereo(f, wide)).for_each(|(o, v)| *o += v * g),
+    }
 }
 
 /// Queues one block of `frames` frames with `channels` channels (16-bit or
@@ -187,11 +196,13 @@ fn surround_to_stereo(f: &[f32; 8]) -> [f32; 2] {
 /// # Safety
 /// `data` must point to `frames * channels` samples.
 pub unsafe fn output(idx: usize, data: *const u8, frames: usize, channels: usize, float: bool, std_order: bool) -> bool {
+    crate::focus::wait_while_paused();
     let ch = channels.clamp(1, 8);
     let mut m = MIXER.lock();
-    let Some(Some(port)) = m.ports.get(idx) else { return false };
+    let Some(Some(port)) = m.ports.get_mut(idx) else { return false };
     let vol = port.volume;
-    let wide = m.out_ch == 8;
+    let wide = ch > 2;
+    port.wide = wide;
     let mut block = Vec::with_capacity(frames);
     if !data.is_null() {
         let mut frame = [0f32; 8];
@@ -200,12 +211,7 @@ pub unsafe fn output(idx: usize, data: *const u8, frames: usize, channels: usize
                 let i = f * ch + c;
                 *v = if float { std::ptr::read_unaligned((data as *const f32).add(i)) } else { std::ptr::read_unaligned((data as *const i16).add(i)) as f32 / 32768.0 };
             }
-            block.push(if wide {
-                surround(&frame[..ch], &vol, std_order)
-            } else {
-                let [l, r] = downmix(&frame[..ch], &vol);
-                [l, r, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
-            });
+            block.push(surround(&frame[..ch], &vol, std_order));
         }
     }
     if let Some(Some(port)) = m.ports.get_mut(idx) {
@@ -213,11 +219,11 @@ pub unsafe fn output(idx: usize, data: *const u8, frames: usize, channels: usize
             // (Dumps stay stereo: `audiodump` and its tools.)
             let n = block.len().min(port.dump_left);
             let bytes: Vec<u8> =
-                block[..n].iter().flat_map(|s| if wide { surround_to_stereo(s) } else { [s[0], s[1]] }).flat_map(|v| v.to_le_bytes()).collect();
+                block[..n].iter().flat_map(|s| stereo(s, wide)).flat_map(|v| v.to_le_bytes()).collect();
             let _ = f.write_all(&bytes);
             port.dump_left -= n;
             if let Some(d) = DUMPED.get(idx) {
-                d.fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
+                d.fetch_add(n as u64, Relaxed);
             }
             if port.dump_left == 0 {
                 port.dump = None;
@@ -233,7 +239,7 @@ pub unsafe fn output(idx: usize, data: *const u8, frames: usize, channels: usize
             Some(Some(p)) => p.fifo.len(),
             _ => return true,
         };
-        if queued < MAX_QUEUED || !m.playing {
+        if queued < CAP.load(Relaxed) || !m.playing {
             break;
         }
         CV.wait_for(&mut m, std::time::Duration::from_millis(100));
@@ -244,12 +250,10 @@ pub unsafe fn output(idx: usize, data: *const u8, frames: usize, channels: usize
     m.playing
 }
 
-/// Mixes the ports into `out` (interleaved frames of `Mixer::out_ch`
-/// channels).
-fn mix(out: &mut [f32]) {
+/// Mixes the ports into `out` (interleaved frames of `ch` channels).
+fn mix(out: &mut [f32], ch: usize) {
     out.fill(0.0);
     let mut m = MIXER.lock();
-    let ch = m.out_ch;
     let mut short = 0usize;
     for p in m.ports.iter_mut().flatten() {
         let want = out.len() / ch;
@@ -273,14 +277,20 @@ fn mix(out: &mut [f32]) {
             if gap && n - k <= FADE {
                 g *= (n - k) as f32 / (FADE + 1) as f32;
             }
-            for (o, v) in frame.iter_mut().zip(s.iter()) {
-                *o += v * g;
-            }
+            add(&s, p.wide, g, frame);
         }
         p.dry = gap;
     }
     note_underrun(short);
-    let gain = master_gain();
+    // (Late once: more is kept ready from then on. Not while the game is held in the background.)
+    if short > 0 && !crate::focus::paused() {
+        let cap = CAP.load(Relaxed);
+        if cap < MOST_QUEUED {
+            CAP.store((cap + 256).min(MOST_QUEUED), Relaxed);
+        }
+    }
+    let muted = silent() || (MUTE.load(Relaxed) && !crate::focus::focused());
+    let gain = if muted { 0.0 } else { master_gain() };
     // (The downmix of 8 channels each limited at full scale can exceed it:
     // gain reduction - a peak envelope that jumps to each new peak and
     // decays in 100 ms - instead of clipping; the clamp only as a safety.
@@ -297,15 +307,15 @@ fn mix(out: &mut [f32]) {
         }
     }
     m.limit_env = if env < 1e-20 { 0.0 } else { env };
-    if ch == 8 {
+    if ch >= 6 {
         for (a, l) in m.levels.iter_mut().zip(levels) {
             *a += l;
         }
         m.level_frames += (out.len() / ch) as u64;
         if m.level_frames >= RATE as u64 * 10 {
             let n = m.level_frames as f64;
-            let db: Vec<String> = m.levels.iter().map(|s| format!("{:.0}", 10.0 * (s / n).max(1e-12).log10())).collect();
-            crate::info!("audio: 7.1 levels over 10 s, dBFS FL FR FC LFE BL BR SL SR: {}", db.join(" "));
+            let db: Vec<String> = m.levels[..ch].iter().map(|s| format!("{:.0}", 10.0 * (s / n).max(1e-12).log10())).collect();
+            crate::info!("audio: levels over 10 s, dBFS {}: {}", if ch == 8 { "FL FR FC LFE BL BR SL SR" } else { "FL FR FC LFE SL SR" }, db.join(" "));
             m.levels = [0.0; 8];
             m.level_frames = 0;
         }
@@ -344,145 +354,123 @@ fn note_underrun(frames: usize) {
 }
 
 fn master_gain() -> f32 {
-    static G: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
-    *G.get_or_init(|| {
-        let v = crate::config::settings().volume.min(100) as f32 / 100.0;
-        v * v
-    })
+    let v = match VOLUME.load(Relaxed) {
+        u32::MAX => crate::config::settings().volume,
+        v => v,
+    };
+    let v = v.min(100) as f32 / 100.0;
+    v * v
 }
 
+fn silent() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("SOTC_AUDIO").is_ok_and(|v| v == "silent"))
+}
+
+/// Looks after the device: opens it, again when the settings ask for another
+/// one or it is gone, and until one works.
 fn device_thread() {
     crate::log::set_thread_name("audio-out");
-    // (It waits on the device's event and mixes a buffer's worth per wake:
-    // time-critical, so a busy CPU does not leave the device without data.)
-    {
-        use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_TIME_CRITICAL};
-        unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL) };
-    }
+    crate::cores::away();
     let mut failures = 0u32;
     loop {
-        let r = unsafe { run_device() };
+        let r = play();
         MIXER.lock().playing = false;
         CV.notify_all();
-        if let Err(e) = r {
-            if failures == 0 {
-                crate::warn!("audio: host output unavailable or lost ({e}); audio is paced in real time without sound until a device works");
+        match r {
+            Ok(()) => failures = 0,
+            Err(e) => {
+                if failures == 0 {
+                    crate::warn!("audio: host output unavailable or lost ({e}); audio is paced in real time without sound until a device works");
+                }
+                failures += 1;
+                std::thread::sleep(std::time::Duration::from_secs(2));
             }
-            failures += 1;
-        }
-        // (A change of channels opens the device again at once.)
-        if !REOPEN.swap(false, std::sync::atomic::Ordering::Relaxed) {
-            std::thread::sleep(std::time::Duration::from_secs(2));
         }
     }
 }
 
-/// 7.1 in Windows' layout: WAVEFORMATEXTENSIBLE, float, channel mask
-/// FL FR FC LFE BL BR SL SR.
-#[repr(C, packed(1))]
-struct WaveFormatExtensible {
-    format: windows::Win32::Media::Audio::WAVEFORMATEX,
-    valid_bits: u16,
-    channel_mask: u32,
-    sub_format: windows::core::GUID,
+/// Names of the devices that can play (for the PC menu's choice).
+pub fn device_names() -> Vec<String> {
+    crate::sdl().map(|s| s.sound_devices().into_iter().map(|d| d.name).collect()).unwrap_or_default()
 }
 
-/// KSDATAFORMAT_SUBTYPE_IEEE_FLOAT.
-const SUBTYPE_FLOAT: windows::core::GUID = windows::core::GUID::from_u128(0x00000003_0000_0010_8000_00aa00389b71);
-
-unsafe fn run_device() -> windows::core::Result<()> {
-    use windows::Win32::Foundation::HANDLE;
-    use windows::Win32::Media::Audio::*;
-    use windows::Win32::System::Com::*;
-    use windows_sys::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
-
-    let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-    let enumerator: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
-    let device = enumerator.GetDefaultAudioEndpoint(eRender, eConsole)?;
-    let client: IAudioClient = device.Activate(CLSCTX_ALL, None)?;
-    // The layout: 7.1 when the setting asks, or (auto) when the device mixes
-    // six channels or more; Windows fits 7.1 to the device's own channels.
-    let device_ch = {
-        let p = client.GetMixFormat()?;
-        let n = (*p).nChannels;
-        CoTaskMemFree(Some(p as *const _));
-        n
+/// Plays on the wanted device until another one is wanted, or the devices
+/// change (Ok), or it fails (Err).
+fn play() -> Result<(), String> {
+    let sdl = crate::sdl()?;
+    let changes = CHANGES.load(Relaxed);
+    let (name, channels) = wanted();
+    let devices = sdl.sound_devices();
+    static LISTED: AtomicBool = AtomicBool::new(false);
+    if !LISTED.swap(true, Relaxed) {
+        crate::info!("audio: devices {}", devices.iter().map(|d| format!("'{}'", d.name)).collect::<Vec<_>>().join(", "));
+    }
+    let want = name.to_ascii_lowercase();
+    let own = want.is_empty() || want == "auto";
+    let chosen = devices.iter().find(|d| d.name.to_ascii_lowercase() == want).or_else(|| devices.iter().find(|d| d.name.to_ascii_lowercase().contains(&want))).filter(|_| !own);
+    if chosen.is_none() && !own {
+        crate::warn!("audio: device '{name}' not found; the system's own choice until it is there");
+    }
+    let n = match channels {
+        AudioChannels::Auto => None,
+        AudioChannels::Stereo => Some(2),
+        AudioChannels::Six => Some(6),
+        AudioChannels::Surround => Some(8),
     };
-    use sotc_config::settings::AudioChannels;
-    let ch: u16 = match channels_setting() {
-        AudioChannels::Stereo => 2,
-        AudioChannels::Surround => 8,
-        AudioChannels::Auto => {
-            if device_ch >= 6 {
-                8
-            } else {
-                2
-            }
-        }
-    };
-    let wf = WaveFormatExtensible {
-        format: WAVEFORMATEX {
-            wFormatTag: if ch == 2 { 3 } else { 0xFFFE }, // WAVE_FORMAT_IEEE_FLOAT / EXTENSIBLE
-            nChannels: ch,
-            nSamplesPerSec: RATE,
-            nAvgBytesPerSec: RATE * 4 * ch as u32,
-            nBlockAlign: 4 * ch,
-            wBitsPerSample: 32,
-            cbSize: if ch == 2 { 0 } else { 22 },
-        },
-        valid_bits: 32,
-        channel_mask: 0x63F,
-        sub_format: SUBTYPE_FLOAT,
-    };
-    // 30 ms shared-mode buffer; rate/format conversion by the audio engine.
-    client.Initialize(
-        AUDCLNT_SHAREMODE_SHARED,
-        AUDCLNT_STREAMFLAGS_EVENTCALLBACK | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
-        300_000,
-        0,
-        &wf as *const WaveFormatExtensible as *const WAVEFORMATEX,
-        None,
-    )?;
-    let event = CreateEventW(std::ptr::null(), 0, 0, std::ptr::null());
-    client.SetEventHandle(HANDLE(event as _))?;
-    let render: IAudioRenderClient = client.GetService()?;
-    let total = client.GetBufferSize()?;
-    client.Start()?;
+    let out = sdl.play(chosen.map(|d| d.id), n, RATE, TOGETHER, Box::new(mix))?;
     crate::info!(
-        "audio: WASAPI shared-mode output, 48 kHz float {} (the device mixes {device_ch} channels; audio_channels {}), buffer {total} frames, volume {}%",
-        if ch == 8 { "7.1" } else { "stereo" },
-        channels_setting().key(),
-        crate::config::settings().volume
+        "audio: '{}', {} (the device has {} channels; audio_channels {}), {} Hz, {} samples at a time{}",
+        out.name,
+        match out.channels {
+            8 => "7.1",
+            6 => "5.1",
+            _ => "stereo",
+        },
+        out.device.0,
+        channels.key(),
+        out.device.1,
+        out.device.2,
+        if silent() { "; silent" } else { "" }
     );
-    {
-        // (Queued frames are in the old layout: dropped.)
-        let mut m = MIXER.lock();
-        if m.out_ch != ch as usize {
-            for p in m.ports.iter_mut().flatten() {
-                p.fifo.clear();
-            }
-            m.out_ch = ch as usize;
-        }
-        m.playing = true;
-    }
+    MIXER.lock().playing = true;
     CV.notify_all();
-    let ch = ch as usize;
-    let mut buf = vec![0f32; total as usize * ch];
     loop {
-        WaitForSingleObject(event, 100);
-        if REOPEN.load(std::sync::atomic::Ordering::Relaxed) {
-            let _ = client.Stop();
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        if CHANGES.load(Relaxed) != changes {
+            crate::info!("audio: other settings, opening the device again");
             return Ok(());
         }
-        let padding = client.GetCurrentPadding()?;
-        let n = total.saturating_sub(padding);
-        if n == 0 {
-            continue;
+        // (The system's own choice is followed by SDL; a device that was picked and is gone, or back again, is ours to see.)
+        if !own && sdl.sound_devices() != devices {
+            crate::info!("audio: the devices changed, opening again");
+            return Ok(());
         }
-        let out = &mut buf[..n as usize * ch];
-        mix(out);
-        let p = render.GetBuffer(n)? as *mut f32;
-        std::ptr::copy_nonoverlapping(out.as_ptr(), p, out.len());
-        render.ReleaseBuffer(n, 0)?;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn channels_go_where_the_device_has_them() {
+        let v = [1.0; 8];
+        // The console's eight: L R C LFE, the sides, the back.
+        let f = surround(&[1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0], &v, false);
+        assert_eq!(f, [1.0, 2.0, 3.0, 4.0, 7.0, 8.0, 5.0, 6.0]);
+        let (mut two, mut six, mut eight) = ([0.0; 2], [0.0; 6], [0.0; 8]);
+        add(&f, true, 1.0, &mut two);
+        add(&f, true, 1.0, &mut six);
+        add(&f, true, 0.5, &mut eight);
+        assert_eq!(two, stereo(&f, true));
+        assert!((two[0] - 0.8 * (1.0 + C3DB * 3.0 + C3DB * 12.0)).abs() < 1e-5);
+        assert_eq!(six[..4], [1.0, 2.0, 3.0, 4.0]);
+        assert!((six[4] - (5.0 + C3DB * 7.0)).abs() < 1e-5);
+        assert_eq!(eight, f.map(|x| x * 0.5));
+        // A stereo sound stays as loud as it is.
+        let mut two = [0.0; 2];
+        add(&surround(&[0.5, -0.5], &v, false), false, 1.0, &mut two);
+        assert_eq!(two, [0.5, -0.5]);
     }
 }

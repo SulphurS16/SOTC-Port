@@ -356,12 +356,13 @@ pub enum NewShaders {
     Skip,
 }
 
-/// The audio's channels: 7.1 when the output device has surround channels
-/// (auto), always stereo, or always 7.1 (Windows then fits it to the device).
+/// The audio's channels: as many as the sound device has (auto), or always
+/// stereo, 5.1 or 7.1 (then fitted to the device's).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AudioChannels {
     Auto,
     Stereo,
+    Six,
     Surround,
 }
 
@@ -370,17 +371,20 @@ impl AudioChannels {
         match self {
             AudioChannels::Auto => "auto",
             AudioChannels::Stereo => "stereo",
+            AudioChannels::Six => "5.1",
             AudioChannels::Surround => "7.1",
         }
     }
 }
 
-/// The on-screen button prompts: the pad's while it is in use and keys while
-/// keyboard and mouse are (auto), or always one of them.
+/// The on-screen button prompts: those of the device in use (auto), or
+/// always one kind.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ButtonPrompts {
     Auto,
+    /// A PlayStation controller's, as the game has them.
     Controller,
+    Xbox,
     Keyboard,
 }
 
@@ -388,19 +392,23 @@ impl ButtonPrompts {
     pub fn key(self) -> &'static str {
         match self {
             ButtonPrompts::Auto => "auto",
-            ButtonPrompts::Controller => "controller",
+            ButtonPrompts::Controller => "playstation",
+            ButtonPrompts::Xbox => "xbox",
             ButtonPrompts::Keyboard => "keyboard",
         }
     }
 }
 
 /// Lower input lag: the game's next frame starts only as the GPU is ready
-/// for it (NVIDIA Reflex, AMD Anti-Lag 2, else the port's own frame limit).
+/// for it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LowLatency {
     Off,
+    /// The port's own way, on every card.
     On,
-    /// On, and the GPU's clocks kept up (Reflex's boost; elsewhere as On).
+    /// NVIDIA's Reflex (elsewhere as On).
+    Reflex,
+    /// Reflex, and the GPU's clocks kept up (elsewhere as On).
     Boost,
 }
 
@@ -409,6 +417,7 @@ impl LowLatency {
         match self {
             LowLatency::Off => "off",
             LowLatency::On => "on",
+            LowLatency::Reflex => "reflex",
             LowLatency::Boost => "boost",
         }
     }
@@ -492,6 +501,11 @@ pub struct Settings {
     pub low_latency: LowLatency,
     pub button_prompts: ButtonPrompts,
     pub audio_channels: AudioChannels,
+    /// The sound device by its name, or "auto": the system's own choice, followed when that changes.
+    pub audio_device: String,
+    /// Silent while another window is in front; the whole game waiting then.
+    pub mute_unfocused: bool,
+    pub pause_unfocused: bool,
     /// Sharpening of the finished frame, 0-100 (0: off).
     pub sharpening: u32,
     /// HDR10 output where the display is in HDR mode (Windows' HDR on).
@@ -558,6 +572,9 @@ impl Default for Settings {
             low_latency: LowLatency::Off,
             button_prompts: ButtonPrompts::Auto,
             audio_channels: AudioChannels::Auto,
+            audio_device: "auto".into(),
+            mute_unfocused: false,
+            pause_unfocused: false,
             sharpening: 0,
             hdr: true,
             hdr_white: 200,
@@ -646,18 +663,23 @@ in_between_frames = off
 # pauses; once compiled they come from the graphics driver's cache in about a
 # millisecond and the two settings play alike.
 new_shaders = skip
-# Lower input lag: the game starts each frame only as the graphics card is
-# ready for it (NVIDIA Reflex, AMD Anti-Lag 2, or else the port's own frame
-# limit): off, on, or boost (on, with Reflex's higher clocks too).
+# Lower input lag: the game begins each frame only as the graphics card is
+# ready for it: off, on (the port's own way, on every card), reflex (NVIDIA's)
+# or boost (reflex, with the card's clock kept up).
 low_latency = off
-# The on-screen button prompts: auto (keys and mouse buttons while keyboard
-# and mouse are in use, the pad's buttons while a pad is), controller or
-# keyboard.
+# The on-screen button prompts: auto (those of the device in use: keys and
+# mouse buttons, an Xbox controller's or a PlayStation one's buttons), or
+# always one kind: playstation, xbox or keyboard.
 button_prompts = auto
-# The audio's channels: auto (7.1 surround when the output device has
-# surround channels, else stereo), stereo, or 7.1 (Windows fits it to the
-# device).
+# The audio's channels: auto (as many as the sound device has: 7.1, 5.1 or
+# stereo), stereo, 5.1 or 7.1 (fitted to the device's).
 audio_channels = auto
+# The sound device: auto (the system's own choice, followed when it changes)
+# or a device by its name or a part of it.
+audio_device = auto
+# While another window is in front: no sound; the whole game waits.
+mute_unfocused = off
+pause_unfocused = off
 # Sharpening of the finished picture (contrast-adaptive, as AMD's CAS), 0-100;
 # 0 = off.
 sharpening = 0
@@ -740,7 +762,7 @@ impl Settings {
         let mut errs = Vec::new();
         for (_, k, raw) in f.entries() {
             // (Paths are taken as written: they may contain '#'.)
-            let v = if k.ends_with("_dir") || k == "monitor" { raw } else { strip_comment(raw) };
+            let v = if k.ends_with("_dir") || k == "monitor" || k == "audio_device" { raw } else { strip_comment(raw) };
             let lv = v.to_ascii_lowercase();
             let bad = |what: &str| format!("settings.txt: '{k} = {v}': want {what}");
             let num = |v: &str| v.parse::<u32>().ok();
@@ -854,20 +876,29 @@ impl Settings {
                 "audio_channels" => match lv.as_str() {
                     "auto" => s.audio_channels = AudioChannels::Auto,
                     "stereo" | "2.0" => s.audio_channels = AudioChannels::Stereo,
+                    "5.1" => s.audio_channels = AudioChannels::Six,
                     "7.1" | "surround" => s.audio_channels = AudioChannels::Surround,
-                    _ => errs.push(bad("auto, stereo or 7.1")),
+                    _ => errs.push(bad("auto, stereo, 5.1 or 7.1")),
+                },
+                "audio_device" => s.audio_device = if v.is_empty() || lv == "default" { "auto".into() } else { v.to_string() },
+                "mute_unfocused" | "pause_unfocused" => match lv.as_str() {
+                    "on" | "off" if k == "mute_unfocused" => s.mute_unfocused = lv == "on",
+                    "on" | "off" => s.pause_unfocused = lv == "on",
+                    _ => errs.push(bad("on or off")),
                 },
                 "button_prompts" => match lv.as_str() {
                     "auto" => s.button_prompts = ButtonPrompts::Auto,
-                    "controller" | "pad" => s.button_prompts = ButtonPrompts::Controller,
+                    "playstation" | "controller" | "pad" => s.button_prompts = ButtonPrompts::Controller,
+                    "xbox" => s.button_prompts = ButtonPrompts::Xbox,
                     "keyboard" | "kbm" => s.button_prompts = ButtonPrompts::Keyboard,
-                    _ => errs.push(bad("auto, controller or keyboard")),
+                    _ => errs.push(bad("auto, playstation, xbox or keyboard")),
                 },
                 "low_latency" => match lv.as_str() {
                     "off" => s.low_latency = LowLatency::Off,
                     "on" => s.low_latency = LowLatency::On,
+                    "reflex" => s.low_latency = LowLatency::Reflex,
                     "boost" => s.low_latency = LowLatency::Boost,
-                    _ => errs.push(bad("off, on or boost")),
+                    _ => errs.push(bad("off, on, reflex or boost")),
                 },
                 "recording_threads" => match num(v).filter(|&n| n <= 4) {
                     _ if lv == "auto" || lv.is_empty() => s.recording_threads = None,
@@ -1006,6 +1037,9 @@ impl Settings {
         f.set("low_latency", self.low_latency.key());
         f.set("button_prompts", self.button_prompts.key());
         f.set("audio_channels", self.audio_channels.key());
+        f.set("audio_device", &self.audio_device);
+        f.set("mute_unfocused", if self.mute_unfocused { "on" } else { "off" });
+        f.set("pause_unfocused", if self.pause_unfocused { "on" } else { "off" });
         f.set("sharpening", &self.sharpening.to_string());
         f.set("hdr", if self.hdr { "auto" } else { "off" });
         f.set("hdr_white", &self.hdr_white.to_string());
@@ -1167,6 +1201,9 @@ mod tests {
             low_latency: LowLatency::Boost,
             button_prompts: ButtonPrompts::Keyboard,
             audio_channels: AudioChannels::Surround,
+            audio_device: "Speakers (USB # 2)".into(),
+            mute_unfocused: true,
+            pause_unfocused: true,
             sharpening: 40,
             hdr: false,
             hdr_white: 320,

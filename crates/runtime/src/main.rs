@@ -21,6 +21,7 @@ mod selftest;
 mod importtest;
 mod faultbench;
 mod config;
+mod controllers;
 mod cores;
 mod debug_mem;
 mod devcon;
@@ -39,15 +40,16 @@ mod loader;
 mod mem;
 mod mouse;
 mod native;
+mod focus;
 mod fov;
 mod bytime;
 mod hwprobe;
 mod latency;
+mod letters;
 mod handlepool;
 mod instcopy;
 mod pacing;
 mod particles;
-mod padhid;
 mod patch;
 mod pcmenu;
 mod photo;
@@ -450,6 +452,23 @@ fn arm_queued_con() {
     }
 }
 
+/// SDL, loaded at the first call: beside the program, or (a build in its own folder) where `tools/sdl/build.sh` leaves it.
+pub fn sdl() -> Result<&'static ::sdl::Sdl, String> {
+    static LOADED: std::sync::OnceLock<Result<&'static ::sdl::Sdl, String>> = std::sync::OnceLock::new();
+    LOADED
+        .get_or_init(|| {
+            let mut folders = Vec::new();
+            if let Some(d) = std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.to_path_buf())) {
+                folders.push(d.clone());
+                folders.extend(d.ancestors().skip(1).take(4).map(|d| d.join("local").join("sdl3").join("out")));
+            }
+            let s = ::sdl::load(&folders)?;
+            info!("SDL {}.{}.{} from {}", s.version.0, s.version.1, s.version.2, s.file.display());
+            Ok(s)
+        })
+        .clone()
+}
+
 fn poll_control(path: &Path, offset: &mut u64) {
     use std::io::{Read, Seek, SeekFrom};
     arm_queued_con();
@@ -500,6 +519,11 @@ fn poll_control(path: &Path, offset: &mut u64) {
                 }
                 Ok(())
             }
+            // `pad plug|press|move|unplug ...`: a controller that isn't there (`controllers`).
+            "pad" => controllers::command(&parts.by_ref().collect::<Vec<_>>()),
+            "prompts" => prompts::command(parts.next().unwrap_or("")),
+            // `focus on|off|auto`: as if the window were in front, or another one (`focus`).
+            "focus" => focus::pretend(parts.next().unwrap_or("")),
             "native" => {
                 native::control(line.strip_prefix("native").unwrap_or("").trim());
                 Ok(())
@@ -833,8 +857,14 @@ fn poll_control(path: &Path, offset: &mut u64) {
                 }
             }
             "latency" => {
-                // `latency off|on|boost`: low latency's mode (as the PC menu's row).
-                match parts.next().unwrap_or("") {
+                // `latency off|on|boost`: low latency's mode (as the PC menu's row); with the native renderer more (`native::latency::command`).
+                let word = parts.next().unwrap_or("");
+                match word {
+                    _ if native::on() => {
+                        let words: Vec<&str> = std::iter::once(word).filter(|w| !w.is_empty()).chain(parts.by_ref()).collect();
+                        info!("{}", native::latency::command(&words));
+                        Ok(())
+                    }
                     "off" => Ok(latency::set_mode(sotc_config::settings::LowLatency::Off)),
                     "on" => Ok(latency::set_mode(sotc_config::settings::LowLatency::On)),
                     "boost" => Ok(latency::set_mode(sotc_config::settings::LowLatency::Boost)),
@@ -1682,6 +1712,8 @@ fn main() {
     gpu::vk::post::set_sharpening(crate::config::settings().sharpening);
     if !native::on() {
         latency::set_mode(crate::config::settings().low_latency);
+        focus::set_pause(crate::config::settings().pause_unfocused);
+        audio::set_mute_unfocused(crate::config::settings().mute_unfocused);
     }
     // (`SOTC_UPSCALER=dlss|fsr|xess` for test runs, which keep the settings as they are.)
     let aa = std::env::var("SOTC_UPSCALER").ok().and_then(|v| sotc_config::settings::AntiAliasing::ALL.iter().find(|a| a.key() == v).copied());

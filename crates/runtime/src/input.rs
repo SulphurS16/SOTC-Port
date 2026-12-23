@@ -1,8 +1,7 @@
-//! Host input aggregation for the DualShock 4 pad: XInput controller, a
-//! DualShock 4 / DualSense over HID, the output window's keyboard and mouse
-//! (bindings in the user folder's `input.txt`, sotc_config::bindings, written
-//! with the defaults on first use), and a scripted timeline for
-//! reproducible runs.
+//! Host input aggregation for the DualShock 4 pad: controllers of every make
+//! (`crate::controllers`), the output window's keyboard and mouse (bindings of
+//! both in the user folder's `input.txt`, sotc_config::bindings, written with
+//! the defaults on first use), and a scripted timeline for reproducible runs.
 //!
 //! Default keyboard layout (window focused; sotc_config::bindings::DEFAULTS;
 //! the game's Modern controls): W/A/S/D move (Left Ctrl: walk) · Space or
@@ -38,11 +37,10 @@ use std::sync::OnceLock;
 pub use sotc_config::bindings::{
     BTN_CIRCLE, BTN_CROSS, BTN_DOWN, BTN_L1, BTN_L2, BTN_L3, BTN_LEFT, BTN_OPTIONS, BTN_R1, BTN_R2, BTN_R3, BTN_RIGHT, BTN_SQUARE, BTN_TOUCHPAD, BTN_TRIANGLE, BTN_UP,
 };
-use sotc_config::bindings::{Bindings, Control, Input, Stick};
-use windows_sys::Win32::UI::Input::XboxController::{XINPUT_STATE, XInputGetState};
+use sotc_config::bindings::{Bindings, Control, Input, PadInput, Stick};
 
 /// Pad state in DS4 terms (sticks 0..255, centre 0x80; y grows downwards).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PadState {
     pub buttons: u32,
     pub lx: u8,
@@ -51,11 +49,18 @@ pub struct PadState {
     pub ry: u8,
     pub l2: u8,
     pub r2: u8,
+    /// Up to two fingers on the touchpad (`TOUCH`).
+    pub touch: [Option<(u16, u16)>; 2],
+    /// Acceleration in g with gravity, about the axes to the right, up and
+    /// towards the player; turning in rad/s.
+    pub motion: ([f32; 3], [f32; 3]),
 }
+/// The DualShock 4's touchpad, in its own points.
+pub const TOUCH: (u16, u16) = (1920, 943);
 
 impl Default for PadState {
     fn default() -> Self {
-        PadState { buttons: 0, lx: 0x80, ly: 0x80, rx: 0x80, ry: 0x80, l2: 0, r2: 0 }
+        PadState { buttons: 0, lx: 0x80, ly: 0x80, rx: 0x80, ry: 0x80, l2: 0, r2: 0, touch: [None; 2], motion: ([0.0, 1.0, 0.0], [0.0; 3]) }
     }
 }
 
@@ -262,55 +267,93 @@ fn scripted(st: &mut PadState, flip: u64) {
     }
 }
 
-pub fn xinput_state() -> Option<XINPUT_STATE> {
-    if crate::testrun::no_devices() {
-        return None;
-    }
-    for i in 0..4 {
-        let mut s: XINPUT_STATE = unsafe { std::mem::zeroed() };
-        if unsafe { XInputGetState(i, &mut s) } == 0 {
-            return Some(s);
-        }
-    }
-    None
+/// A stick's two axes (-32768 to 32767 each) as the DS4 has them; `dead`: the
+/// share of its way around the middle that counts as let go.
+fn stick(x: i16, y: i16, dead: f32) -> (u8, u8) {
+    let (x, y) = ((x as f32 / 32767.0).max(-1.0), (y as f32 / 32767.0).max(-1.0));
+    let far = (x * x + y * y).sqrt();
+    let k = if dead <= 0.0 { 1.0 } else if far <= dead { 0.0 } else { (far - dead) / (1.0 - dead) / far };
+    let to = |v: f32| (127.5 + v * k * 127.5).round().clamp(0.0, 255.0) as u8;
+    // (The middle is 0x80 on the console.)
+    let to = |v: f32| if v * k == 0.0 { 0x80 } else { to(v) };
+    (to(x), to(y))
+}
+/// A trigger as the DS4 has it.
+fn trigger(v: i16) -> u8 {
+    (v.max(0) as u32 * 255 / 32767) as u8
 }
 
-fn axis(v: i16, invert: bool) -> u8 {
-    let f = (v as f32 + 32768.0) / 65535.0;
-    let f = if invert { 1.0 - f } else { f };
-    (f * 255.0).round().clamp(0.0, 255.0) as u8
+/// Buttons of a controller the game doesn't hear of until they are let go
+/// (one just given to a control in the menu), as SDL's bits; the triggers'
+/// two above them.
+static QUIET: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// What is held on a controller as bits: SDL's, and the triggers' two.
+fn held(g: &crate::controllers::State) -> u32 {
+    g.buttons | ((trigger(g.triggers[0]) > 30) as u32) << 30 | ((trigger(g.triggers[1]) > 30) as u32) << 31
+}
+fn bit(i: PadInput) -> u32 {
+    match i {
+        PadInput::LT => 1 << 30,
+        PadInput::RT => 1 << 31,
+        i => crate::controllers::bit(i),
+    }
 }
 
-fn xinput(st: &mut PadState) {
-    let Some(s) = xinput_state() else { return };
-    let g = s.Gamepad;
-    let map = [
-        (0x0001, BTN_UP),
-        (0x0002, BTN_DOWN),
-        (0x0004, BTN_LEFT),
-        (0x0008, BTN_RIGHT),
-        (0x0010, BTN_OPTIONS),  // Start
-        (0x0020, BTN_TOUCHPAD), // Back
-        (0x0040, BTN_L3),
-        (0x0080, BTN_R3),
-        (0x0100, BTN_L1),
-        (0x0200, BTN_R1),
-        (0x1000, BTN_CROSS),
-        (0x2000, BTN_CIRCLE),
-        (0x4000, BTN_SQUARE),
-        (0x8000, BTN_TRIANGLE),
-    ];
-    for (x, p) in map {
-        if g.wButtons & x != 0 {
-            st.buttons |= p;
+/// The controllers through their bindings; true: they were used since the last
+/// read.
+fn gamepad(st: &mut PadState, photo: &mut u32) -> bool {
+    use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+    let Some(g) = crate::controllers::state() else { return false };
+    static BEFORE: AtomicU32 = AtomicU32::new(0);
+    let mut now = held(&g);
+    let fresh = now & !BEFORE.swap(now, Relaxed);
+    // (The menu waits for a button for one of the controls.)
+    if fresh != 0 {
+        if let Some(&(i, ..)) = sotc_config::bindings::PAD_INPUTS.iter().find(|p| fresh & bit(p.0) != 0) {
+            if crate::pcmenu::capture_pad(i) {
+                QUIET.store(now, Relaxed);
+            }
         }
     }
-    st.l2 = st.l2.max(g.bLeftTrigger);
-    st.r2 = st.r2.max(g.bRightTrigger);
-    st.lx = axis(g.sThumbLX, false);
-    st.ly = axis(g.sThumbLY, true);
-    st.rx = axis(g.sThumbRX, false);
-    st.ry = axis(g.sThumbRY, true);
+    let quiet = QUIET.load(Relaxed) & now;
+    QUIET.store(quiet, Relaxed);
+    now &= !quiet;
+    let s = settings();
+    for (control, inputs) in &s.pad {
+        let value = inputs
+            .iter()
+            .map(|&i| match i {
+                _ if now & bit(i) == 0 => 0,
+                PadInput::LT => trigger(g.triggers[0]),
+                PadInput::RT => trigger(g.triggers[1]),
+                _ => 255,
+            })
+            .max()
+            .unwrap_or(0);
+        if value == 0 {
+            continue;
+        }
+        match *control {
+            Control::Button(BTN_L2) => st.l2 = st.l2.max(value),
+            Control::Button(BTN_R2) => st.r2 = st.r2.max(value),
+            Control::Button(b) => st.buttons |= b,
+            Control::PhotoMode => *photo |= 1,
+            Control::FreeCamera => *photo |= 2,
+            Control::Screenshot => *photo |= 4,
+            _ => {}
+        }
+    }
+    let dead = s.dead_zone as f32 / 100.0;
+    (st.lx, st.ly) = stick(g.sticks[0], g.sticks[1], dead);
+    (st.rx, st.ry) = stick(g.sticks[2], g.sticks[3], dead);
+    st.touch = g.touch.map(|t| t.map(|(x, y)| ((x * (TOUCH.0 - 1) as f32) as u16, (y * (TOUCH.1 - 1) as f32) as u16)));
+    if let Some((a, t)) = g.motion {
+        st.motion = (a.map(|v| v / 9.80665), t);
+    }
+    static USED: AtomicU32 = AtomicU32::new(0);
+    let used = crate::controllers::used();
+    USED.swap(used, Relaxed) != used
 }
 
 /// The bindings the PC menu set (`set_bindings`), replacing the loaded ones.
@@ -333,6 +376,7 @@ pub fn set_bindings(b: Bindings) {
         }
     }
     *CHANGED.write() = Some(std::sync::Arc::new(b));
+    crate::prompts::update();
 }
 
 /// The bindings in effect, as a reference for one call's use.
@@ -522,7 +566,9 @@ fn note_dropped_motion(counts: u64) {
     }
 }
 
-fn keyboard_mouse(st: &mut PadState) {
+/// `photo`: the photo tools' keys: bit 0 photo mode, 1 free camera, 2
+/// screenshot.
+fn keyboard_mouse(st: &mut PadState, mut photo: u32) {
     use crate::gpu::vk::window;
     let s = settings();
     // Menus: the title's UI manager has menus open (the main menu, the
@@ -584,8 +630,6 @@ fn keyboard_mouse(st: &mut PadState) {
     let mut dirs: Vec<Stick> = Vec::new();
     let mut walk = false;
     let mut pause = false;
-    // (The photo tools' keys: bit 0 photo mode, 1 free camera, 2 screenshot.)
-    let mut photo = 0u32;
     for (control, inputs) in &s.map {
         if !inputs.iter().any(active) {
             continue;
@@ -650,27 +694,14 @@ fn keyboard_mouse(st: &mut PadState) {
     }
 }
 
-/// A DualShock 4 / DualSense read over HID (`padhid`): its sticks and
-/// triggers replace the XInput ones (the same physical pad when a wrapper
-/// also presents it as XInput), buttons add up.
-fn hid(st: &mut PadState) {
-    let Some(h) = crate::padhid::state() else { return };
-    st.buttons |= h.buttons;
-    (st.lx, st.ly, st.rx, st.ry) = (h.lx, h.ly, h.rx, h.ry);
-    st.l2 = st.l2.max(h.l2);
-    st.r2 = st.r2.max(h.r2);
-}
-
 /// Current combined pad state.
 pub fn pad_state() -> PadState {
     let mut st = PadState::default();
-    xinput(&mut st);
-    hid(&mut st);
-    // (The device in use, for the button prompts: the pad's buttons or a
-    // stick off centre, or keyboard and mouse input since the last read.)
-    let pad = st.buttons != 0 || st.l2 > 30 || st.r2 > 30 || [st.lx, st.ly, st.rx, st.ry].iter().any(|&v| (v as i32 - 128).abs() > 48);
+    let mut photo = 0;
+    let pad = gamepad(&mut st, &mut photo);
+    // (The device in use, for the button prompts.)
     crate::prompts::set_device(crate::gpu::vk::window::take_kbm_activity(), pad);
-    keyboard_mouse(&mut st);
+    keyboard_mouse(&mut st, photo);
     scripted(&mut st, crate::gpu::FRAMES.load(std::sync::atomic::Ordering::Relaxed));
     if st.l2 > 30 {
         st.buttons |= BTN_L2;
@@ -704,6 +735,17 @@ mod tests {
         assert_eq!(s[1].hold, 3);
         assert!(parse_script("700:jump").is_err());
         assert!(parse_script("x:cross").is_err());
+    }
+
+    #[test]
+    fn sticks_go_all_the_way_and_rest_in_the_middle() {
+        assert_eq!(stick(0, 0, 0.0), (0x80, 0x80));
+        assert_eq!(stick(-32768, 32767, 0.0), (0, 255));
+        assert_eq!(stick(32767, -32768, 0.2), (255, 0));
+        // A tenth of the way: let go with a fifth as dead zone; the rest goes evenly from there.
+        assert_eq!(stick(3277, 0, 0.2), (0x80, 0x80));
+        assert_eq!(stick(19660, 0, 0.2), (191, 0x80));
+        assert_eq!((trigger(32767), trigger(0), trigger(-5)), (255, 0, 0));
     }
 
     #[test]

@@ -5,12 +5,13 @@
 //! camera goes on to is known by then: the render job works that out first thing (`look`), so a picture's camera lies exactly between two
 //! real ones, nothing about it is guessed, and no frame of the engine's comes later for it.
 //!
-//! What goes on with the game's time isn't done again: culling, the particles' simulation, water, probes, exposure. (The sun's and the lamps' shadow
+//! What goes on with the game's time isn't done again: culling, the particles' simulation, probes, exposure. (The sun's and the lamps' shadow
 //! maps are drawn again, with what moves in them.)
 //!
 //! What moves by itself goes on as it went from the frame before to this one: things by the record each frame brings to the card with both
 //! of their places (`view::onward`), bodies skinned on the card and cloth by both sets of corners the engine keeps (`programs/onward.comp`);
-//! fur is grown again from the moved skin, plants sway by the moved time; particles by the way each just went (`particles`).
+//! fur is grown again from the moved skin, plants sway by the moved time; particles by the way each just went (`particles`); the water's waves lie between
+//! this frame's and the next one's, which are known by then (`waves`).
 //!
 //! **A picture follows the frame before it**: what that frame says of where the camera, things and corners were before is, for a picture
 //! behind it, where they are in it, and the images that carry the past from frame to frame (the smoothed picture, the occlusion, the fog's
@@ -72,6 +73,8 @@ pub fn share() -> u32 {
     if on() { SHARE.load(Relaxed) } else { 1 }
 }
 
+/// Maps of the water's waves the pictures between go by.
+static MAPS: AtomicU32 = AtomicU32::new(0);
 /// Frames looked at; pictures made; frames without any, by why (nothing known of them, the camera put elsewhere, no image of the window's to
 /// spare, trouble); microseconds to make a frame's; things and bodies moved on, bodies that stay.
 static COUNTS: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
@@ -87,7 +90,7 @@ pub fn status() -> Option<String> {
         let made = (c[0] - c[2] - c[3] - c[4] - c[5]).max(1);
         format!(
             "between: {} pictures behind {} frames ({} without: not known {}, a cut {}, no image of the window's {}, trouble {}), {} us to make a frame's; {} things and {} bodies moved on in each, {} bodies stay{}; the card takes {:.1} ms for a frame, {:.1} for a picture between; {}",
-            c[1], c[0], c[2] + c[3] + c[4] + c[5], c[2], c[3], c[4], c[5], c[6] / made, c[7] / made, c[8] / made, c[9] / made, particles::status(), showing::work().0, showing::work().1, showing::status()
+            c[1], c[0], c[2] + c[3] + c[4] + c[5], c[2], c[3], c[4], c[5], c[6] / made, c[7] / made, c[8] / made, c[9] / made, format!("{}{}", particles::status(), match MAPS.load(Relaxed) { 0 => String::new(), n => format!("; {n} maps of waves") }), showing::work().0, showing::work().1, showing::status()
         )
     })
 }
@@ -142,6 +145,10 @@ const TARGETS: &[&str] = &[
     // The sun's shadow maps and the lamps': what moves goes on in them too (at a gallop the horse's shadow would lag by up to 7 cm, 26 points
     // of 1440, in every second picture).
     "kRTT_CascadedShadow", "a view of kRTT_CascadedShadow", "kRTT_SpotShadow", "a view of kRTT_SpotShadow",
+    // The mist's own particles, in the fog in front of the camera.
+    "kRTT_FogMediaParticle", "a view of kRTT_FogMediaParticle",
+    // Where the picture is bent at the end (under water), the final effects go into the smoothing's past first (`Carried::taken`).
+    "kRTT_TemporalAA_Color_Out",
 ];
 
 fn of_the_picture(name: &str) -> bool {
@@ -207,6 +214,8 @@ pub struct Known {
     /// The game's time, and since the frame before.
     time: f32,
     step: f32,
+    /// How long the frame's blur is for how far things went in it: its share (`camera::seen`) over its time.
+    blur: f32,
     cloths: Vec<Cloth>,
 }
 
@@ -245,6 +254,7 @@ extern "sysv64" fn look(a: u64, context: u64, projection: u64) {
             sees: [rd(projection), rd(projection + 20)],
             time: rd::<f64>(scene + 0xD68) as f32,
             step: rd(scene + 0xD50),
+            blur: super::camera::share() / rd::<f32>(scene + 0xD48),
             cloths: std::mem::take(&mut *CLOTHS.lock()),
         }
     };
@@ -338,9 +348,9 @@ struct Told {
     /// The frame's camera, and the picture's.
     from: Rows,
     to: Rows,
-    /// The picture's time (None: the frame's), and which part of the way to the next frame it lies at.
+    /// The picture's time (None: the frame's), and how much longer the blur of what moved is told than the frame's.
     time: Option<f32>,
-    part: f32,
+    blur: f32,
     /// What goes where, in the card's copy of the frame's memory: nobody else needs that once the frame is drawn, and all who read it find
     /// it. (The processor's stays as the game left it, for the next picture.)
     told: Vec<(u64, Vec<u32>)>,
@@ -371,7 +381,7 @@ fn address(w: &[u32]) -> u64 {
 
 impl Told {
     fn new(size: (u32, u32), from: Rows, to: Rows) -> Told {
-        Told { size, from, to, time: None, part: 1.0, told: vec![] }
+        Told { size, from, to, time: None, blur: 1.0, told: vec![] }
     }
     fn tell(&mut self, a: u64, w: &[f32]) {
         if !self.told.iter().any(|t| t.0 == a) {
@@ -412,9 +422,8 @@ impl Told {
                     self.tell(own, &r);
                 }
             } else if p == BLUR {
-                // How long the blur of what moved is, for how far it went since the picture before (across, down): as long as in the
-                // engine's own frames.
-                let l: Vec<f32> = floats(&words(own, 2)).iter().map(|x| x / self.part).collect();
+                // How long the blur of what moved is, for how far it went since the picture before (across, down).
+                let l: Vec<f32> = floats(&words(own, 2)).iter().map(|x| x * self.blur).collect();
                 if l.len() == 2 {
                     self.tell(own, &l);
                 }
@@ -517,6 +526,9 @@ fn camera(lists: &[Tape], size: (u32, u32)) -> Option<Rows> {
 
 // --- What moves by itself --------------------------------------------------------------------------------------------------------
 
+/// The water's other programs than the one that moves its waves on (`cs_update` 23426e5b): one of them moves an area along with Wander.
+const RELOCATES: [u64; 3] = [0xca1e183b85c24dd2, 0xdd898cd0a9647cce, 0xac32e252cf2df07d];
+
 /// The engine's step that skins a body (`cs_skinning`): the table its last registers point at names what it writes at +0x20.
 const SKINS: u64 = 0x4333aa8ac0be2cbd;
 
@@ -559,6 +571,8 @@ struct Moved {
     models: Vec<(u64, u32)>,
     /// Corners skinned into a set nobody knows the other of, and how many.
     alone: Vec<(u64, u32)>,
+    /// An area of water with waves of its own was moved on at the frame's end (`WaterRelocate`): its maps lie elsewhere than the frame's.
+    relocated: bool,
 }
 
 // --- The frame builder's side ----------------------------------------------------------------------------------------------------
@@ -580,6 +594,8 @@ struct Plan {
 struct Carried {
     image: Arc<Image>,
     past: Result<Arc<Image>, String>,
+    /// The one that takes turns with it is drawn over later in the frame, and so in every picture: each needs the past in it again.
+    taken: Option<Arc<Image>>,
 }
 
 #[derive(Default)]
@@ -595,6 +611,7 @@ pub struct Between {
     aside: HashMap<String, Image>,
     kept_corners: Option<Buffer>,
     onward: Option<Pipeline>,
+    waves: super::waves::Waves,
     room: super::room::Room,
 }
 
@@ -636,6 +653,15 @@ impl Between {
         });
         self.now = Some(k);
         r
+    }
+    /// Work in front of a frame's own, for the pictures behind it.
+    pub fn before(&mut self) -> Option<Submission> {
+        if !on() || !KEEP.load(Relaxed) {
+            return None;
+        }
+        let s = self.waves.keep();
+        MAPS.store(self.waves.count() as u32, Relaxed);
+        s
     }
     /// The next frame is there, and nobody said where its camera is: no pictures.
     pub fn too_late(&mut self) -> Option<u64> {
@@ -712,6 +738,7 @@ impl Between {
                 if let Some(x) = particles::models(s).filter(|x| !m.models.contains(x)) {
                     m.models.push(x);
                 }
+                m.relocated |= RELOCATES.contains(&code(s));
                 match code(s) {
                     UPDATE if s.words[2] == 32 && s.words[6] == 32 => {
                         let (from, to) = (address(&s.words), address(&s.words[4..]));
@@ -794,7 +821,12 @@ impl Between {
         for (k, image) in images.into_iter().enumerate() {
             let f = (k + 1) as f32 / (n + 1) as f32;
             let mut t = Told::new(size, from, view::between(&from, &next.camera, f));
-            (t.time, t.part) = (Some(p.known.time + f * (next.time - p.known.time)), f);
+            t.time = Some(p.known.time + f * (next.time - p.known.time));
+            // (The engine's blur is as long as what moves is fast: its way in the frame over the frame's time. A picture's way is a part of that to the next
+            // frame, in that part of that one's time: told by the time of the frame before, pictures came out several times too blurred, or sharp, wherever two
+            // frames differed in length.)
+            let other = next.blur / p.known.blur;
+            t.blur = if other.is_finite() { other.clamp(0.05, 20.0) } else { 1.0 } / f;
             t.gather(&p.lists);
             // (How much further what moves goes: as far as it went in the frame's own time.)
             let on = (f * next.step / p.known.step.max(1e-4)).clamp(0.0, 1.0);
@@ -813,6 +845,8 @@ impl Between {
                 gone = if particles::STAND.load(Relaxed) { gone } else { on };
                 wall(&mut c);
             }
+            self.waves.mix(&mut c, if p.moved.relocated { 0.0 } else { f }, k == 0)?;
+            wall(&mut c);
             self.bodies(&mut c, &p.moved.bodies, on, if k == 0 { 1 } else { 0 }, p.known.step);
             let mut l = vec![c.finish()];
             if let Some(m) = MARKS.lock().as_mut() {
@@ -842,6 +876,7 @@ impl Between {
         let mut c = core().g.commands()?;
         wall(&mut c);
         self.hand_on(&mut c, carried, 2);
+        self.waves.back(&mut c);
         if gone > 0.0 {
             particles::shift(&mut c, &p.moved.particles, &p.moved.models, gone, 0.0, p.known.step);
         }
@@ -903,7 +938,9 @@ impl Between {
             if out.iter().any(|o| Arc::ptr_eq(&o.image, &a.image)) {
                 continue;
             }
-            let past = if Arc::ptr_eq(&a.image, &b.image) || a.image.desc != b.image.desc {
+            let one = Arc::ptr_eq(&a.image, &b.image) || a.image.desc != b.image.desc;
+            let taken = !one && p.lists.iter().any(|l| l.draws_to(&b.image));
+            let past = if one || taken {
                 if self.aside.get(&a.name).is_none_or(|i| i.desc != a.image.desc) {
                     self.aside.insert(a.name.clone(), core().g.image(&a.image.desc)?);
                 }
@@ -911,7 +948,7 @@ impl Between {
             } else {
                 Ok(b.image.clone())
             };
-            out.push(Carried { image: a.image.clone(), past });
+            out.push(Carried { image: a.image.clone(), past, taken: taken.then(|| b.image.clone()) });
         }
         Ok(out)
     }
@@ -923,7 +960,8 @@ impl Between {
         self.seen.insert(number, t.clone());
         Some(t)
     }
-    /// They go there (`what` 0), are fetched for another picture where there is only one of them (1), or go back (2). Between walls.
+    /// They go there (`what` 0), are fetched for another picture where there is only one of them, or the other was drawn over (1), or go back (2). Between
+    /// walls.
     fn hand_on(&self, c: &mut Commands, l: &[Carried], what: u32) {
         for x in l {
             let (other, ours) = match &x.past {
@@ -939,7 +977,15 @@ impl Between {
             }
             let d = &other.desc;
             let r = Region { mip: 0, layer: 0, layers: d.layers, offset: [0; 3], size: [d.width, d.height, d.depth] };
-            if what == 0 { c.copy_image(&x.image, &r, other, &r) } else { c.copy_image(other, &r, &x.image, &r) }
+            match (what, &x.taken) {
+                (0, Some(t)) => {
+                    c.copy_image(&x.image, &r, other, &r);
+                    c.copy_image(&x.image, &r, t, &r);
+                }
+                (1, Some(t)) => c.copy_image(other, &r, t, &r),
+                (0, None) => c.copy_image(&x.image, &r, other, &r),
+                _ => c.copy_image(other, &r, &x.image, &r),
+            }
         }
     }
 }

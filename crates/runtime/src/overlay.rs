@@ -170,6 +170,10 @@ pub fn lines() -> (Vec<String>, bool) {
     if more > 0 {
         l.push(format!("{:>4} SHOWN WITH IN-BETWEEN", (half + more) * 2));
     }
+    // (From when the game reads the controls to the card being done with the frame.)
+    if let Some(ms) = crate::native::latency::recent() {
+        l.push(format!("{ms:>5.1} MS LATENCY"));
+    }
     s.lines = l;
     (s.lines.clone(), true)
 }

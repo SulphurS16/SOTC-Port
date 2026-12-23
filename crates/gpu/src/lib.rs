@@ -10,7 +10,7 @@ mod vk;
 
 pub use format::{Format, FormatClass};
 pub use vk::{
-    BINARIES, Buffer, CACHE_READ, Commands, Extras, GENERATED_ENTRY, GLOBALS_BYTES, GeneratedSet, Gpu, Image, MappedRange, Memory, Module, Numbers, Part, Pass, Pipeline, Next, Point, Present, Presented, QUEUES, Query, Raw, Semaphore, Slots, Submission, Surface, Swapchain,
+    BINARIES, Buffer, CACHE_READ, Commands, Extras, GENERATED_ENTRY, GLOBALS_BYTES, GeneratedSet, Gpu, Image, Latency, MappedRange, Mark, Memory, Module, Numbers, Part, Pass, Pipeline, Next, Point, Present, Presented, QUEUES, Query, Raw, Semaphore, Sleep, Slots, Submission, Surface, Swapchain, Timing,
     View,
 };
 
@@ -58,6 +58,13 @@ pub struct Caps {
     pub one_layout: bool,
     /// There is a queue for compute work beside the one for everything (`Queue::Beside`).
     pub beside: bool,
+    /// Presents can carry numbers; a program can wait until one is shown.
+    pub ids: bool,
+    pub present_wait: bool,
+    /// NVIDIA's Reflex: the driver says when to begin a frame.
+    pub reflex: bool,
+    /// The device's clock can be read together with the processor's (`Gpu::when`).
+    pub clocks: bool,
     /// The device makes commands itself from lists in its memory, changing pipelines between them
     /// (`VK_EXT_device_generated_commands`; `Gpu::generated_set`, `Commands::execute_generated`).
     pub generated: bool,

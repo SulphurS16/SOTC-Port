@@ -58,6 +58,8 @@ pub enum Store {
     /// A control's binding (index into `bindings::CONTROLS`): value 0 shows its
     /// key, value 1 waits for a new one (`capture_input`).
     Binding(usize),
+    /// The same of a controller's buttons (`capture_pad`).
+    PadBinding(usize),
     /// A trophy's state (read-only: 0 locked, 1 unlocked; `achievements`).
     Trophy(u32),
 }
@@ -193,6 +195,15 @@ impl Builder {
         let label = self.text(format!("PC_O_{}", id.to_ascii_uppercase()), label);
         let tooltip = Some(self.text(format!("PC_T_{}", id.to_ascii_uppercase()), tooltip));
         self.rows.push(Row { id: id.into(), label, tooltip, kind: Kind::Action, effect: Effect::Now, store: Store::Settings });
+        self.rows.len() - 1
+    }
+
+    /// A control's row for a controller's button.
+    fn pad_binding(&mut self, ci: usize) -> usize {
+        let c = &sotc_config::bindings::CONTROLS[ci];
+        let label = self.text(format!("PC_O_BIND_{}", c.name.to_ascii_uppercase()), c.label);
+        let vals = vec![(String::new(), String::new()), ("capture".to_string(), "PC_V_PADCAPTURE".to_string())];
+        self.rows.push(Row { id: format!("pad.{}", c.name), label, tooltip: Some("PC_T_PADBIND".to_string()), kind: Kind::Choice(vals), effect: Effect::Now, store: Store::PadBinding(ci) });
         self.rows.len() - 1
     }
 
@@ -353,19 +364,29 @@ fn build() -> Menu {
     pc.push(b.choice(
         "low_latency",
         "Low Latency",
-        Some(
-            "Less input lag: each frame starts only as the graphics card is ready for it. NVIDIA Reflex, AMD Anti-Lag 2, or else the port's own frame limit (Intel's XeLL has no Vulkan version). Boost: with Reflex, higher clocks too.",
-        ),
-        &vals(&[("off", "Off"), ("on", "On"), ("boost", "On + Boost")]),
+        Some("Each frame begins as late as the graphics card allows, so what you do is seen sooner. On works on every card. Reflex is NVIDIA's own way; Boost keeps the card's clock up for it."),
+        // (Reflex only where the card has it.)
+        &vals(if crate::native::latency::has_reflex() { &[("off", "Off"), ("on", "On"), ("reflex", "NVIDIA Reflex"), ("boost", "Reflex + Boost")] } else { &[("off", "Off"), ("on", "On")] }),
         Effect::Now,
     ));
     pc.push(b.choice(
         "audio_channels",
         "Audio Channels",
-        Some("7.1 surround from the game's own 7.1 mix, or stereo. Auto: 7.1 when the sound device has surround channels."),
-        &vals(&[("auto", "Auto"), ("stereo", "Stereo"), ("7.1", "7.1 Surround")]),
+        Some("The game mixes 7.1 surround. Auto: as many channels as the sound device has."),
+        &vals(&[("auto", "Auto"), ("stereo", "Stereo"), ("5.1", "5.1 Surround"), ("7.1", "7.1 Surround")]),
         Effect::Now,
     ));
+    let mut devices = vec![("auto".to_string(), "The System's Choice".to_string())];
+    if !crate::testrun::no_devices() {
+        devices.extend(crate::audio::device_names().into_iter().map(|n| (n.clone(), n)));
+    }
+    let devices = with_current(devices, cur(&b, "audio_device").as_deref());
+    pc.push(b.choice("audio_device", "Sound Device", Some("Where the game is heard. The system's choice is followed when it changes."), &devices, Effect::Now));
+    let volumes: Vec<(String, String)> = (0..=20).map(|v| ((v * 5).to_string(), format!("{}%", v * 5))).collect();
+    let volumes = with_current(volumes, cur(&b, "volume").as_deref());
+    pc.push(b.choice("volume", "Master Volume", Some("On top of the game's own volumes."), &volumes, Effect::Now));
+    pc.push(b.choice("mute_unfocused", "Mute in Background", Some("No sound while another window is in front."), &vals(ON_OFF), Effect::Now));
+    pc.push(b.choice("pause_unfocused", "Pause in Background", Some("The whole game waits while another window is in front."), &vals(ON_OFF), Effect::Now));
     // (Only the upscalers this PC can run, as far as can be told before
     // their first use: `upscale::available`.)
     let mut missing = Vec::new();
@@ -504,6 +525,7 @@ fn build() -> Menu {
         Effect::Now,
     ));
     pc.push(b.page_row(1, "kbm", "Keyboard and Mouse", "The mouse's settings and the keys and buttons of each control."));
+    pc.push(b.page_row(4, "controller", "Controller", "Vibration, the sticks, and which button does what, for controllers of every make."));
     pc.push(b.page_row(2, "saves", "Saves", "The save folder, automatic backups, and saves imported from a PS4."));
     pc.push(b.page_row(3, "achievements", "Achievements", "The game's trophies: those unlocked and those still to come."));
 
@@ -553,8 +575,8 @@ fn build() -> Menu {
     kbm.push(b.choice(
         "button_prompts",
         "Button Prompts",
-        Some("The buttons the game shows: keys and mouse buttons while you play with them and the pad's while you use a pad (Auto), or always one of them."),
-        &vals(&[("auto", "Auto"), ("controller", "Controller"), ("keyboard", "Keyboard and Mouse")]),
+        Some("The buttons the game shows: those of the device you use (Auto), or always one kind."),
+        &vals(&[("auto", "Auto"), ("keyboard", "Keyboard and Mouse"), ("xbox", "Xbox"), ("playstation", "PlayStation")]),
         Effect::Now,
     ));
     let settings_kv = std::mem::replace(&mut b.current, input_kv);
@@ -563,6 +585,20 @@ fn build() -> Menu {
     b.text("PC_V_CAPTURE".into(), "Press a key...");
     for ci in 0..sotc_config::bindings::CONTROLS.len() {
         kbm.push(b.binding(ci));
+    }
+    // The controller's page.
+    let mut pad = Vec::new();
+    let percent = |l: &[u32]| -> Vec<(String, String)> { l.iter().map(|v| (v.to_string(), if *v == 0 { "Off".into() } else { format!("{v}%") })).collect() };
+    let v = with_current(percent(&[0, 10, 20, 30, 40, 50, 60, 70, 80, 90, 100]), cur(&b, "vibration").as_deref());
+    pad.push(b.choice("vibration", "Vibration Strength", Some("How strongly the controller vibrates."), &v, Effect::Now));
+    let v = with_current(percent(&[0, 5, 10, 15, 20, 25, 30, 40, 50]), cur(&b, "stick_dead_zone").as_deref());
+    pad.push(b.choice("stick_dead_zone", "Stick Dead Zone", Some("How far a stick may be from its middle and still count as let go, for worn sticks. Off: only the game's own."), &v, Effect::Now));
+    b.text("PC_T_PADBIND".into(), "Left or right, then press the controller's new button for it. Without a press it stays as it is.");
+    b.text("PC_V_PADCAPTURE".into(), "Press a button...");
+    for ci in 0..sotc_config::bindings::CONTROLS.len() {
+        if sotc_config::bindings::pad_control(sotc_config::bindings::CONTROLS[ci].control) {
+            pad.push(b.pad_binding(ci));
+        }
     }
     let mouse_kv = std::mem::replace(&mut b.current, settings_kv);
     // Every input's name as a string (the binding rows show them).
@@ -576,6 +612,13 @@ fn build() -> Menu {
         input_keys.insert(name, key);
     }
     input_keys.insert(String::new(), b.text("PC_KEY_NONE".into(), "None"));
+    // (A controller's buttons by what they are called on it: Xbox's, PlayStation's.)
+    for &(_, name, xbox, playstation) in sotc_config::bindings::PAD_INPUTS {
+        for (kind, label) in [("X", xbox), ("P", playstation)] {
+            let key = b.text(format!("PC_PAD_{kind}_{}", name.to_ascii_uppercase()), label);
+            input_keys.insert(format!("{kind}:{name}"), key);
+        }
+    }
 
     // The achievements page: whether hidden trophies show, then a row per
     // trophy, its state read live; a hidden one's name and details come
@@ -625,6 +668,7 @@ fn build() -> Menu {
     b.store = Store::Settings;
     let title = b.text("PC_TITLE".into(), "PC");
     let kbm_title = b.text("PC_TITLE_KBM".into(), "Keyboard and Mouse");
+    let pad_title = b.text("PC_TITLE_CONTROLLER".into(), "Controller");
     let saves_title = b.text("PC_TITLE_SAVES".into(), "Saves");
     let achievements_title = b.text("PC_TITLE_ACHIEVEMENTS".into(), "Achievements");
     let pages = vec![
@@ -632,6 +676,7 @@ fn build() -> Menu {
         Page { name: "PCKeyboardMouse".into(), title: kbm_title, rows: kbm },
         Page { name: "PCSaves".into(), title: saves_title, rows: saves },
         Page { name: "PCAchievements".into(), title: achievements_title, rows: trophies },
+        Page { name: "PCController".into(), title: pad_title, rows: pad },
     ];
     let values = b
         .rows
@@ -710,6 +755,12 @@ pub fn value_key(i: u32, v: u32) -> Option<&'static str> {
         let name = b.inputs(c).first().map(|i| sotc_config::bindings::input_name(*i)).unwrap_or_default();
         return m.input_keys.get(&name).map(String::as_str);
     }
+    if let (Store::PadBinding(ci), 0) = (r.store, v) {
+        let b = crate::input::bindings();
+        let kind = if crate::controllers::connected() == Some(crate::controllers::Kind::PlayStation) { "P" } else { "X" };
+        let name = b.pad_inputs(sotc_config::bindings::CONTROLS[ci].control).first().map(|i| format!("{kind}:{}", sotc_config::bindings::pad_input_name(*i))).unwrap_or_default();
+        return m.input_keys.get(&name).map(String::as_str);
+    }
     match &r.kind {
         Kind::Choice(vals) => vals.get(v as usize).map(|(_, k)| k.as_str()),
         Kind::Page(_) | Kind::Action => None,
@@ -729,7 +780,15 @@ pub fn capture_input(input: sotc_config::bindings::Input) -> bool {
     }
     let Some(m) = menu() else { return false };
     let i = row - 1;
-    let Store::Binding(ci) = m.rows[i].store else { return false };
+    let ci = match m.rows[i].store {
+        Store::Binding(ci) => ci,
+        // (A key while a controller's button is waited for: only Escape means anything.)
+        _ if input != sotc_config::bindings::Input::Key(0x1B) => {
+            CAPTURE.store(row, Ordering::Relaxed);
+            return false;
+        }
+        _ => 0,
+    };
     m.values.lock()[i] = 0;
     if input == sotc_config::bindings::Input::Key(0x1B) {
         crate::info!("PC menu: binding of {} kept", m.rows[i].id);
@@ -743,6 +802,38 @@ pub fn capture_input(input: sotc_config::bindings::Input) -> bool {
     crate::input::set_bindings(b);
     true
 }
+
+/// A button newly pressed on a controller: the waiting row's new one. True: it is used up.
+pub fn capture_pad(input: sotc_config::bindings::PadInput) -> bool {
+    use std::sync::atomic::Ordering;
+    let row = CAPTURE.load(Ordering::Relaxed);
+    let Some(m) = menu().filter(|_| row != 0) else { return false };
+    let Store::PadBinding(ci) = m.rows[row - 1].store else { return false };
+    if CAPTURE.compare_exchange(row, 0, Ordering::AcqRel, Ordering::Relaxed).is_err() {
+        return false;
+    }
+    m.values.lock()[row - 1] = 0;
+    let mut b = (*crate::input::bindings()).clone();
+    b.set_pad(sotc_config::bindings::CONTROLS[ci].control, Some(input));
+    crate::info!("PC menu: {} on the controller: {}", m.rows[row - 1].id, sotc_config::bindings::pad_input_name(input));
+    crate::input::set_bindings(b);
+    true
+}
+
+/// A controller's button waited for in vain (`apply`): the row is as it was.
+fn capture_ends(row: usize, turn: u32) {
+    use std::sync::atomic::Ordering;
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_secs(10));
+        let Some(m) = menu() else { return };
+        if TURN.load(Ordering::Relaxed) == turn && CAPTURE.compare_exchange(row, 0, Ordering::AcqRel, Ordering::Relaxed).is_ok() {
+            m.values.lock()[row - 1] = 0;
+            crate::info!("PC menu: {} kept", m.rows[row - 1].id);
+        }
+    });
+}
+/// Counts the times a new input was waited for.
+static TURN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
 /// An event: a page's NUL-terminated name, or 0 (an action row's, done here).
 pub fn event(ev: u32) -> u64 {
@@ -778,11 +869,15 @@ pub fn apply(i: u32, v: u32) {
         return;
     }
     match r.store {
-        Store::Binding(_) => {
+        Store::Binding(_) | Store::PadBinding(_) => {
             use std::sync::atomic::Ordering;
             if v == 1 {
+                let turn = TURN.fetch_add(1, Ordering::Relaxed) + 1;
                 CAPTURE.store(i as usize + 1, Ordering::Relaxed);
-                crate::info!("PC menu: {}: waiting for a key", r.id);
+                crate::info!("PC menu: {}: waiting for a {}", r.id, if matches!(r.store, Store::Binding(_)) { "key" } else { "controller's button" });
+                if matches!(r.store, Store::PadBinding(_)) {
+                    capture_ends(i as usize + 1, turn);
+                }
             } else {
                 let _ = CAPTURE.compare_exchange(i as usize + 1, 0, Ordering::AcqRel, Ordering::Relaxed);
             }
@@ -885,13 +980,19 @@ fn live(m: &Menu, id: &str, setting: &str) {
         }
         "audio_channels" => crate::audio::set_channels(match setting {
             "stereo" => sotc_config::settings::AudioChannels::Stereo,
+            "5.1" => sotc_config::settings::AudioChannels::Six,
             "7.1" => sotc_config::settings::AudioChannels::Surround,
             _ => sotc_config::settings::AudioChannels::Auto,
         }),
+        "audio_device" => crate::audio::set_device(setting),
+        "volume" => crate::audio::set_master(setting.parse().unwrap_or(100)),
+        "mute_unfocused" => crate::audio::set_mute_unfocused(setting == "on"),
+        "pause_unfocused" => crate::focus::set_pause(setting == "on"),
         "button_prompts" => {
             use sotc_config::settings::ButtonPrompts;
             crate::config::set_button_prompts(match setting {
-                "controller" => ButtonPrompts::Controller,
+                "playstation" => ButtonPrompts::Controller,
+                "xbox" => ButtonPrompts::Xbox,
                 "keyboard" => ButtonPrompts::Keyboard,
                 _ => ButtonPrompts::Auto,
             });
@@ -899,6 +1000,7 @@ fn live(m: &Menu, id: &str, setting: &str) {
         }
         "low_latency" => crate::latency::set_mode(match setting {
             "on" => sotc_config::settings::LowLatency::On,
+            "reflex" => sotc_config::settings::LowLatency::Reflex,
             "boost" => sotc_config::settings::LowLatency::Boost,
             _ => sotc_config::settings::LowLatency::Off,
         }),

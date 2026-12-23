@@ -4,6 +4,7 @@ mod binary;
 mod commands;
 mod fault;
 mod generated;
+mod latency;
 mod memory;
 mod pipeline;
 mod query;
@@ -13,6 +14,7 @@ mod swapchain;
 
 pub use commands::{Commands, Pass, Submission};
 pub use generated::{ENTRY as GENERATED_ENTRY, Set as GeneratedSet};
+pub use latency::{Latency, Mark, Sleep, Timing};
 pub use memory::{MappedRange, Memory};
 pub use pipeline::{Module, Part, Pipeline};
 pub use query::{Numbers, Query};
@@ -35,6 +37,15 @@ pub struct Gpu {
     pub(crate) pdev: vk::PhysicalDevice,
     pub(crate) dev: ash::Device,
     pub(crate) swap: khr::swapchain::Device,
+    /// Only with `Caps::present_wait`, `Caps::reflex`, `Caps::clocks`.
+    pub(crate) waits: Option<khr::present_wait::Device>,
+    pub(crate) latency: Option<ash::nv::low_latency2::Device>,
+    clocks: Option<latency::Clocks>,
+    calibration: Mutex<Option<latency::Calibration>>,
+    /// Held for every call on a swapchain (`latency`).
+    pub(crate) swap_calls: Mutex<()>,
+    /// The present number of the frame that submissions belong to (Reflex; 0: none).
+    pub(crate) frame: AtomicU64,
     /// To see memory of the process (`Caps::import`).
     pub(crate) host_memory: Option<HostMemory>,
     pub(crate) dynamic: ash::ext::extended_dynamic_state3::Device,
@@ -315,6 +326,17 @@ impl Gpu {
             }
             // (Taken by the upscalers' programs where it is there; the same structure under its first name.)
             const SLOPES: &CStr = c"VK_KHR_compute_shader_derivatives";
+            // (Presents with numbers, waiting for one until it is shown, Reflex: `latency`.)
+            let mut f_ids = vk::PhysicalDevicePresentIdFeaturesKHR::default();
+            let mut f_waits = vk::PhysicalDevicePresentWaitFeaturesKHR::default();
+            let ids = dhas(khr::present_id::NAME) && !without("present_id");
+            if ids {
+                f2 = f2.push_next(&mut f_ids);
+            }
+            let waits = ids && dhas(khr::present_wait::NAME) && !without("present_wait");
+            if waits {
+                f2 = f2.push_next(&mut f_waits);
+            }
             let slopes = dhas(SLOPES);
             if slopes {
                 f2 = f2.push_next(&mut f_slopes);
@@ -410,6 +432,19 @@ impl Gpu {
             }
             let mem_props = instance.get_physical_device_memory_properties(pdev);
             let direct = mem_props.memory_types_as_slice().iter().filter(|t| t.property_flags.contains(vk::MemoryPropertyFlags::DEVICE_LOCAL | vk::MemoryPropertyFlags::HOST_VISIBLE)).map(|t| mem_props.memory_heaps[t.heap_index as usize].size).max().unwrap_or(0);
+            // (The device's clock read with the processor's, under its new name or its old one.)
+            let clock_name = [khr::calibrated_timestamps::NAME, ash::ext::calibrated_timestamps::NAME].into_iter().find(|n| dhas(n)).filter(|_| !without("clocks"));
+            let clock_name = clock_name.filter(|n| {
+                let domains = if *n == khr::calibrated_timestamps::NAME {
+                    khr::calibrated_timestamps::Instance::new(&entry, &instance).get_physical_device_calibrateable_time_domains(pdev)
+                } else {
+                    ash::ext::calibrated_timestamps::Instance::new(&entry, &instance).get_physical_device_calibrateable_time_domains(pdev)
+                };
+                domains.unwrap_or_default().contains(&vk::TimeDomainKHR::DEVICE)
+            });
+            let ids = ids && f_ids.present_id != 0;
+            let waits = ids && waits && f_waits.present_wait != 0;
+            let reflex = ids && dhas(ash::nv::low_latency2::NAME) && !without("reflex");
             let robust = f_robust.robust_buffer_access2 != 0 && f_robust.null_descriptor != 0 && !without("robust");
             let caps = Caps {
                 driver: format!("{} {}", p_driver.driver_name_as_c_str().unwrap_or(c"?").to_string_lossy(), p_driver.driver_info_as_c_str().unwrap_or(c"?").to_string_lossy()),
@@ -439,6 +474,10 @@ impl Gpu {
                 import: if host { p_host.min_imported_host_pointer_alignment } else { 0 },
                 one_layout: f_layout.on != 0,
                 beside: false,
+                ids,
+                present_wait: waits,
+                reflex,
+                clocks: clock_name.is_some(),
                 generated: generating && f_gen.generated != 0 && f_m5.on != 0 && p_gen.enough(),
             };
             let mut want = vk::PhysicalDeviceFeatures {
@@ -570,6 +609,22 @@ impl Gpu {
                 info = info.push_next(&mut w_border);
             }
             // (Why it was lost, should it be.)
+            let mut w_ids = vk::PhysicalDevicePresentIdFeaturesKHR::default().present_id(true);
+            let mut w_waits = vk::PhysicalDevicePresentWaitFeaturesKHR::default().present_wait(true);
+            if caps.ids {
+                names.push(khr::present_id::NAME.as_ptr());
+                info = info.push_next(&mut w_ids);
+            }
+            if caps.present_wait {
+                names.push(khr::present_wait::NAME.as_ptr());
+                info = info.push_next(&mut w_waits);
+            }
+            if caps.reflex {
+                names.push(ash::nv::low_latency2::NAME.as_ptr());
+            }
+            if let Some(n) = clock_name {
+                names.push(n.as_ptr());
+            }
             let faults = dhas(ash::ext::device_fault::NAME);
             let mut w_fault = vk::PhysicalDeviceFaultFeaturesEXT::default().device_fault(true);
             if faults {
@@ -646,7 +701,16 @@ impl Gpu {
             }
             CACHE_READ.store(read as u64, Relaxed);
             gpu_log!(0, "{} ({}), {} MiB, {} MiB written directly", caps.name, caps.driver, caps.video_memory >> 20, caps.direct_memory >> 20);
+            let yes = |b: bool| if b { "yes" } else { "no" };
+            gpu_log!(0, "numbered presents {}, waiting until shown {}, Reflex {}, the device's clock {}", yes(caps.ids), yes(caps.present_wait), yes(caps.reflex), yes(caps.clocks));
+            let clocks = clock_name.map(|n| if n == khr::calibrated_timestamps::NAME { latency::Clocks::Khr(khr::calibrated_timestamps::Device::new(&instance, &dev)) } else { latency::Clocks::Ext(ash::ext::calibrated_timestamps::Device::new(&instance, &dev)) });
             let g: &'static Gpu = Box::leak(Box::new(Gpu {
+                waits: caps.present_wait.then(|| khr::present_wait::Device::new(&instance, &dev)),
+                latency: caps.reflex.then(|| ash::nv::low_latency2::Device::new(&instance, &dev)),
+                clocks,
+                calibration: Mutex::new(None),
+                swap_calls: Mutex::new(()),
+                frame: AtomicU64::new(0),
                 swap: khr::swapchain::Device::new(&instance, &dev),
                 host_memory: if host { instance.get_device_proc_addr(dev.handle(), c"vkGetMemoryHostPointerPropertiesEXT".as_ptr()).map(|f| HostMemory { device: dev.handle(), get: std::mem::transmute::<unsafe extern "system" fn(), vk::PFN_vkGetMemoryHostPointerPropertiesEXT>(f) }) } else { None },
                 dynamic: ash::ext::extended_dynamic_state3::Device::new(&instance, &dev),
@@ -781,6 +845,11 @@ impl Gpu {
 
     pub(crate) fn retire(&self, g: Garbage) {
         self.garbage.put(g, self.submitted.load(Acquire) + REST);
+    }
+
+    /// Submissions from now on belong to the frame presented with this number (Reflex; 0 for none).
+    pub fn set_frame(&self, id: u64) {
+        self.frame.store(id, Relaxed);
     }
 
     /// A point behind everything recorded so far, sent or not (`passed`): for what isn't this layer's and is named in recordings, another maker's.

@@ -812,6 +812,14 @@ fn fcmp(tr: &mut T, a: Word, b: Word, c: u16) -> R<Word> {
 }
 
 /// v_cmp_class_f32: tests floating-point class bits.
+/// Whether it is none: by its bits, as below.
+fn not_a_number(tr: &mut T, x: Word) -> R<Word> {
+    let (bt, u) = (tr.t.bool_, tr.t.u32);
+    let bits = tr.to_u(x)?;
+    let (low, inf) = (tr.u(0x7FFF_FFFF), tr.u(0x7F80_0000));
+    let size = e(tr.b.bitwise_and(u, None, bits, low))?;
+    e(tr.b.u_greater_than(bt, None, size, inf))
+}
 /// Which kinds of number (`mask`: signalling and quiet NaN, below zero infinite, normal, tiny, zero, above it zero, tiny, normal, infinite) `x` is one of. By the bits:
 /// a driver may take it that no comparison of floats ever meets a NaN, and the game asks for just that (the fog's memory is thrown away by filling it with
 /// NaN; until 2026-12-24 this went through `OpIsNan` and ordered comparisons).
@@ -1354,7 +1362,7 @@ pub fn vector(tr: &mut T, ins: &Inst) -> R<()> {
                         let mx = tr.glsl2(f, GLOp::NMax, a, b)?;
                         let m2 = tr.glsl2(f, GLOp::NMin, mx, c)?;
                         let med = tr.glsl2(f, GLOp::NMax, mn, m2)?;
-                        let (na, nb, nc) = (e(tr.b.is_nan(bt, None, a))?, e(tr.b.is_nan(bt, None, b))?, e(tr.b.is_nan(bt, None, c))?);
+                        let (na, nb, nc) = (not_a_number(tr, a)?, not_a_number(tr, b)?, not_a_number(tr, c)?);
                         let nab = e(tr.b.logical_or(bt, None, na, nb))?;
                         let any = e(tr.b.logical_or(bt, None, nab, nc))?;
                         let lo = min3(tr)?;
@@ -1565,7 +1573,7 @@ pub fn vector(tr: &mut T, ins: &Inst) -> R<()> {
                     let hi = tr.f(2147483520.0);
                     let c = tr.glsl3(f, GLOp::NClamp, a, lo, hi)?;
                     let x = e(tr.b.convert_f_to_s(i, None, c))?;
-                    let nan = e(tr.b.is_nan(bt, None, a))?;
+                    let nan = not_a_number(tr, a)?;
                     let z = tr.u(0);
                     let x = tr.to_u(x)?;
                     e(tr.b.select(u, None, nan, z, x))?
@@ -1585,7 +1593,7 @@ pub fn vector(tr: &mut T, ins: &Inst) -> R<()> {
                     let hi = tr.f(2147483520.0);
                     let c = tr.glsl3(f, GLOp::NClamp, fl, lo, hi)?;
                     let x = e(tr.b.convert_f_to_s(i, None, c))?;
-                    let nan = e(tr.b.is_nan(bt, None, a))?;
+                    let nan = not_a_number(tr, a)?;
                     let z = tr.u(0);
                     let x = tr.to_u(x)?;
                     e(tr.b.select(u, None, nan, z, x))?

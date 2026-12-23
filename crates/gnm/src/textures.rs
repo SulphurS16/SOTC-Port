@@ -390,6 +390,25 @@ impl Textures {
         Ok(lies)
     }
 
+    /// Other pixels for a flat texture, before the next lists: its levels from the largest its image has on, row by row, as its format has them.
+    pub fn put(&self, id: u32, levels: &[Vec<u8>]) -> Result<(), String> {
+        let x = self.get(id).ok_or("no such texture")?;
+        let d = x.image.desc;
+        let mut copies = Vec::new();
+        for (mip, px) in levels.iter().enumerate().take(d.mips as usize) {
+            let size = [(d.width >> mip).max(1), (d.height >> mip).max(1), 1];
+            if px.len() != (size[0] * size[1] * 4) as usize {
+                return Err(format!("{} bytes for level {mip} of {}x{}", px.len(), d.width, d.height));
+            }
+            let b = Arc::new(self.g.staging_buffer(px.len() as u64)?);
+            // SAFETY: the buffer is new, mapped, and as large as the pixels.
+            unsafe { std::ptr::copy_nonoverlapping(px.as_ptr(), b.ptr(), px.len()) };
+            copies.push(Copy { image: x.image.clone(), region: Region { mip: mip as u32, layer: 0, layers: 1, offset: [0; 3], size }, from: b, at: 0 });
+        }
+        self.waiting.lock().copies.extend(copies);
+        Ok(())
+    }
+
     /// Copies all of a texture into a layer (or cube) of another, before the next lists.
     pub fn copy_into_layer(&self, to: u32, layer: u32, from: u32) {
         if let (Some(a), Some(b)) = (self.get(to), self.get(from)) {

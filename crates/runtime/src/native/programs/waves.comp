@@ -1,0 +1,18 @@
+#version 460
+// One level of a map of the water's waves for a picture between two frames: a part of the way from the map the frame was drawn with to the one the next will be.
+#extension GL_EXT_samplerless_texture_functions : require
+#extension GL_EXT_nonuniform_qualifier : require
+#extension GL_EXT_shader_image_load_formatted : require
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 0) uniform texture2D images[];
+layout(set = 0, binding = 1) uniform writeonly image2D stores[];
+layout(push_constant) uniform Constants {
+    uint before, after, to;
+    float part;
+    uvec2 size;
+};
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(p, ivec2(size)))) return;
+    imageStore(stores[to], p, mix(texelFetch(images[before], p, 0), texelFetch(images[after], p, 0), part));
+}

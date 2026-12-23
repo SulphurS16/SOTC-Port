@@ -271,6 +271,8 @@ pub fn control(line: &str) {
         Some("smear") => super::camera::EVEN.store(w.next() != Some("0"), std::sync::atomic::Ordering::Relaxed),
         // sync once|twice: what the processor writes while its pages are copied left for the next frame, or copied again (`memory::sync`).
         Some("sync") => super::memory::TWICE.store(w.next() != Some("once"), Relaxed),
+        // waves off|on: the water's waves in pictures between as the next frame has them, or on their way there (`waves`).
+        Some("waves") => super::waves::OFF.store(w.next() == Some("off"), Relaxed),
         // fog 1|0: what the fog goes by, frame by frame (`fog`).
         Some("fog") => super::fog::TELL.store(w.next() != Some("0"), Relaxed),
         // water 1|0: the water's height at the camera, frame by frame (`water`).

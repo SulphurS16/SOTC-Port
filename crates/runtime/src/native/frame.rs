@@ -51,6 +51,8 @@ enum Message {
 
 /// A frame's end as the game's threads leave it.
 struct Whole {
+    /// Which of the frames the game has ended it is (`ENDED`).
+    number: u64,
     last: Option<Tape>,
     uploads: Uploads,
     picture: Option<Arc<Image>>,
@@ -100,14 +102,20 @@ fn send(m: Message) {
 pub fn flip(ctx: u64, buffer: i32, arg: i64) {
     let last = whole(ctx);
     super::water::frame();
+    crate::prompts::tend(&core().textures);
     super::memory::sync();
     let shown = textures::display(buffer);
     gnm::watch::again(core());
-    let w = Whole { last, uploads: core().uploads(), picture: shown.as_ref().map(|t| t.image.clone()), entry: shown.as_ref().map_or(u32::MAX, |t| t.slots.first + t.t.first_mip), buffer, arg };
     mark("the last list is ready", 0);
     crate::bytime::frame();
-    pace();
-    ENDED.fetch_add(1, Relaxed);
+    // (With pictures between the frames each has its time on the display: held back before it is handed over, so that the next one's camera is known by
+    // the time they are due. Without, a frame goes to the card as soon as it is whole, and the wait is the next one's: `wait_frame`.)
+    if super::between::on() {
+        pace();
+    }
+    let number = ENDED.fetch_add(1, Relaxed) + 1;
+    super::latency::ended(number);
+    let w = Whole { number, last, uploads: core().uploads(), picture: shown.as_ref().map(|t| t.image.clone()), entry: shown.as_ref().map_or(u32::MAX, |t| t.slots.first + t.t.first_mip), buffer, arg };
     send(Message::Flip(w));
 }
 
@@ -131,8 +139,15 @@ fn show(w: Whole, f: gnm::tape::Frame, between: &mut super::between::Between) {
         done(n);
     }
     let frame = crate::gpu::FRAMES.load(Relaxed) + 1;
-    let Whole { last, uploads, picture, entry, buffer, arg } = w;
+    let Whole { number, last, uploads, picture, entry, buffer, arg } = w;
     let (mut l, lists, kept) = core().build_keeping(uploads, f, last);
+    if let Some(s) = between.before() {
+        l[0].commands.insert(0, s);
+    }
+    let timed = super::latency::timed().map(|t| {
+        l[0].commands.insert(0, t.before);
+        (t.questions, t.after)
+    });
     mark("commands made", l.len() as u64);
     // (What is added goes behind the frame's work: its last piece is the first queue's.)
     let end = &mut l.last_mut().unwrap().commands;
@@ -146,10 +161,20 @@ fn show(w: Whole, f: gnm::tape::Frame, between: &mut super::between::Between) {
     }
     let film = picture.as_ref().and_then(|i| super::film::take(i, end, 0.0));
     let looks = super::look::take(end);
+    end.extend(super::latency::slow_card());
+    let questions = timed.map(|(q, after)| {
+        end.push(after);
+        q
+    });
+    super::latency::submitting(number);
     let t = Instant::now();
     let n = match &picture {
-        Some(i) => super::showing::put(i, entry, l),
-        _ => core().submit(l, &[], None),
+        Some(i) => super::showing::put(i, entry, l, number, questions),
+        _ => {
+            let n = core().submit(l, &[], None);
+            super::latency::handed(number, questions, false);
+            n
+        }
     };
     // (The card's work memory for the commands it made itself this frame is free again once it has finished this submission.)
     gnm::generated::submitted(n);
@@ -185,14 +210,16 @@ fn show(w: Whole, f: gnm::tape::Frame, between: &mut super::between::Between) {
     }
     crate::gpu::FRAMES.store(frame, Relaxed);
     crate::hle::libs::videoout::native_flip(buffer, arg);
+    super::latency::settle();
     count(shown);
 }
 
 /// Waits, sleeping, until the card has finished the frame before the one just ended (the game's own wait spins): what that one
 /// was told lies where the next one is told its things. The game would look for `want` in `label`; its first frame writes what
-/// stands there from the start.
+/// stands there from the start. Then the next frame begins: at its time under a limit, and as late as the card allows (`latency`).
 pub fn wait_frame(label: u64, want: u64) {
-    let frame = ENDED.load(Relaxed).saturating_sub(1);
+    let ended = ENDED.load(Relaxed);
+    let frame = ended.saturating_sub(1);
     if frame > 0 {
         let n = {
             let mut d = DONE.lock();
@@ -214,6 +241,12 @@ pub fn wait_frame(label: u64, want: u64) {
     while unsafe { std::ptr::read_volatile(label as *const u64) } != want && Instant::now() < until {
         std::thread::sleep(Duration::from_micros(200));
     }
+    // (Another window in front, and the player wants the game to wait then.)
+    crate::focus::wait_while_paused();
+    if !super::between::on() {
+        pace();
+    }
+    super::latency::begin(ended + 1);
 }
 
 // --- Pace -------------------------------------------------------------------------------------------------------------------
@@ -227,7 +260,8 @@ fn pace() {
     // (With pictures between the engine's frames the limit is theirs together, and each has its time on the display.)
     let share = super::between::share();
     let least = super::room::least_apart(share as usize - 1, display()).as_secs_f64();
-    let every = limit().map_or(0.0, |rate| share as f64 / rate).max(least);
+    // (Under V-Sync the display's step paces the frames: `latency::paced`.)
+    let every = limit().filter(|_| share > 1 || !super::latency::paced()).map_or(0.0, |rate| share as f64 / rate).max(least);
     if every <= 0.0 {
         *NEXT.lock() = None;
         return;
@@ -244,6 +278,51 @@ fn pace() {
         Some(t) if now < t + every / 2 => *next = Some(t + every),
         _ => *next = Some(now + every),
     }
+}
+
+/// When frames are shown under a limit. What a frame shows is the moment the game began it, and it begins them on time; they are ready at uneven times after
+/// that. So each is shown the same time after its beginning: as long as nearly all of the last ones needed. One that needs longer is late by itself and leaves
+/// the others where they are. (From another port, its `native/pace.rs`.)
+struct Even {
+    /// What the last frames needed, in microseconds.
+    needed: [u32; LAST],
+    n: usize,
+    after: f64,
+}
+const LAST: usize = 64;
+/// So many of them may have needed longer.
+const LATE: usize = 2;
+static EVEN: Mutex<Even> = Mutex::new(Even { needed: [0; LAST], n: 0, after: 0.0 });
+
+impl Even {
+    /// How long after its beginning to show a frame that was ready after `needed`.
+    fn turn(&mut self, needed: Duration, step: Duration) -> Duration {
+        let (us, step) = (needed.as_secs_f64() * 1e6, step.as_secs_f64() * 1e6);
+        // (Something was loaded: no measure for the next ones.)
+        if us > step * 4.0 {
+            return needed;
+        }
+        self.needed[self.n % LAST] = us as u32;
+        self.n += 1;
+        let n = self.n.min(LAST);
+        let mut l = self.needed;
+        l[..n].sort_unstable();
+        let most = l[(n - 1).saturating_sub(LATE)] as f64;
+        // (It moves slowly, or would be uneven itself.)
+        self.after = if self.n <= LATE { most } else { self.after + (most - self.after).clamp(step * -0.002, step * 0.02) };
+        // (No frame waits longer than half of one.)
+        if self.after <= us || self.after > us + step / 2.0 { needed } else { Duration::from_secs_f64(self.after / 1e6) }
+    }
+}
+
+/// Waits until it is time to show a frame begun then, which is ready now. (Where the display itself shows frames in step there is nothing to wait for.)
+pub(super) fn turn(began: Option<Instant>) {
+    let (Some(began), Some(rate)) = (began, limit()) else { return };
+    if super::latency::paced() || super::hold::progress().is_some() {
+        return;
+    }
+    let after = EVEN.lock().turn(began.elapsed(), Duration::from_secs_f64(1.0 / rate));
+    wait_until(began + after);
 }
 
 /// How long the last frame was held back for its pace, in microseconds.
@@ -280,7 +359,7 @@ pub fn limit() -> Option<f64> {
 }
 
 /// Sleeps until shortly before `t` (the system's timer is coarse), then waits the rest out on the processor.
-fn wait_until(t: Instant) {
+pub(super) fn wait_until(t: Instant) {
     let spin = Duration::from_micros(1500);
     let now = Instant::now();
     if t > now + spin {
@@ -493,5 +572,28 @@ pub(super) fn save(b: Buffer, w: u32, h: u32, submission: u64, files: Vec<std::p
     });
     if let Err(e) = r {
         crate::warn!("screenshot: {e}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Frames begun every 16.7 ms that need 6 to 9 ms are shown as evenly as they begin; one that needs longer is late alone.
+    #[test]
+    fn frames_are_shown_evenly_under_a_limit() {
+        let step = Duration::from_micros(16_667);
+        let mut e = Even { needed: [0; LAST], n: 0, after: 0.0 };
+        let need = |i: u64| Duration::from_micros(6_000 + i * 1_237 % 3_000);
+        let after: Vec<f64> = (0..400).map(|i| e.turn(need(i), step).as_secs_f64() * 1e3).collect();
+        let last = &after[200..];
+        let (lo, hi) = last.iter().fold((f64::MAX, 0f64), |(a, b), x| (a.min(*x), b.max(*x)));
+        assert!(hi - lo < 0.3 && lo > 8.5 && hi < 9.2, "{lo} to {hi}");
+        let long = Duration::from_millis(20);
+        assert_eq!(e.turn(long, step), long);
+        let next = e.turn(need(1), step).as_secs_f64() * 1e3;
+        assert!(next < hi + 0.4, "{next}");
+        // What was loaded is no measure.
+        assert_eq!(e.turn(Duration::from_millis(900), step), Duration::from_millis(900));
     }
 }

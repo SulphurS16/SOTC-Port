@@ -1,8 +1,8 @@
-//! Keyboard and mouse bindings (`input.txt` in the user folder): every
-//! DualShock 4 button and stick direction can be driven by keys and mouse
-//! inputs (the launcher edits two per control; the file takes any number),
-//! plus the mouse-look settings. Unknown names and bad values are reported
-//! and leave that line's control at its default.
+//! Bindings (`input.txt` in the user folder): every DualShock 4 button and
+//! stick direction can be driven by keys and mouse inputs (the launcher edits
+//! two per control; the file takes any number), every button by a controller's
+//! buttons too (`pad.<control>`), plus the mouse-look settings. Unknown names
+//! and bad values are reported and leave that line's control at its default.
 
 use crate::kv::{KvFile, split_line, strip_comment};
 use std::path::Path;
@@ -45,6 +45,78 @@ pub enum Input {
     Mouse(u8),
     WheelUp,
     WheelDown,
+}
+
+/// A controller's buttons and triggers, by where they sit on an Xbox
+/// controller and what they are called there (A is a DualSense's Cross).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum PadInput {
+    A,
+    B,
+    X,
+    Y,
+    LB,
+    RB,
+    LT,
+    RT,
+    LS,
+    RS,
+    /// Menu; a PlayStation controller's Options.
+    Start,
+    /// View; Share or Create.
+    Back,
+    Up,
+    Down,
+    Left,
+    Right,
+    /// The touch surface pressed down.
+    Touchpad,
+    /// One more: the Xbox Series' Share, a DualSense's microphone button.
+    Share,
+    /// On the back: the right and left upper ones, the right and left lower ones.
+    Paddle1,
+    Paddle2,
+    Paddle3,
+    Paddle4,
+}
+
+/// Their names in input.txt, on an Xbox controller and on a PlayStation one.
+pub const PAD_INPUTS: &[(PadInput, &str, &str, &str)] = &[
+    (PadInput::A, "A", "A", "Cross"),
+    (PadInput::B, "B", "B", "Circle"),
+    (PadInput::X, "X", "X", "Square"),
+    (PadInput::Y, "Y", "Y", "Triangle"),
+    (PadInput::LB, "LB", "LB", "L1"),
+    (PadInput::RB, "RB", "RB", "R1"),
+    (PadInput::LT, "LT", "LT", "L2"),
+    (PadInput::RT, "RT", "RT", "R2"),
+    (PadInput::LS, "LS", "Left Stick Click", "L3"),
+    (PadInput::RS, "RS", "Right Stick Click", "R3"),
+    (PadInput::Start, "Start", "Menu", "Options"),
+    (PadInput::Back, "Back", "View", "Create"),
+    (PadInput::Up, "DpadUp", "D-pad Up", "D-pad Up"),
+    (PadInput::Down, "DpadDown", "D-pad Down", "D-pad Down"),
+    (PadInput::Left, "DpadLeft", "D-pad Left", "D-pad Left"),
+    (PadInput::Right, "DpadRight", "D-pad Right", "D-pad Right"),
+    (PadInput::Touchpad, "Touchpad", "Touchpad", "Touchpad"),
+    (PadInput::Share, "Share", "Share", "Microphone"),
+    (PadInput::Paddle1, "Paddle1", "Paddle 1", "Paddle 1"),
+    (PadInput::Paddle2, "Paddle2", "Paddle 2", "Paddle 2"),
+    (PadInput::Paddle3, "Paddle3", "Paddle 3", "Paddle 3"),
+    (PadInput::Paddle4, "Paddle4", "Paddle 4", "Paddle 4"),
+];
+
+pub fn pad_input_name(i: PadInput) -> &'static str {
+    PAD_INPUTS.iter().find(|p| p.0 == i).map_or("A", |p| p.1)
+}
+pub fn parse_pad_input(name: &str) -> Option<PadInput> {
+    PAD_INPUTS.iter().find(|p| p.1.eq_ignore_ascii_case(name.trim())).map(|p| p.0)
+}
+
+/// The controls a controller's buttons can be given to: all but the stick
+/// directions, which are the sticks', and what only keys need.
+pub fn pad_control(c: Control) -> bool {
+    !matches!(c, Control::Stick(_) | Control::PauseBack | Control::Walk)
 }
 
 /// What a binding drives.
@@ -132,6 +204,7 @@ pub const DEFAULTS: &str = "\
 # MouseRight, MouseMiddle, Mouse4, Mouse5, WheelUp, WheelDown (mouse inputs
 # count while the mouse is captured).
 # The defaults follow the game's Modern controls (Settings > Controls).
+# Controllers have lines of their own further down: pad.<control>.
 
 ls_up = W
 ls_down = S
@@ -192,6 +265,36 @@ release_mouse = F1
 # the selection (d-pad up/down), whatever the bindings above; Escape goes
 # back there and pauses while playing.
 menu_mouse = on
+
+# Controllers of every make: pad.<control> = <button>[, <button>...], or none.
+# Buttons, by where they sit on an Xbox controller (A is Cross): A B X Y LB RB
+# LT RT LS RS (the sticks pressed) Start Back DpadUp DpadDown DpadLeft
+# DpadRight Touchpad Share Paddle1 to Paddle4.
+pad.cross = A
+pad.square = X
+pad.r2 = RT
+pad.r1 = RB
+pad.triangle = Y
+pad.circle = B
+pad.l1 = LB
+pad.l2 = LT
+pad.r3 = RS
+pad.l3 = LS
+pad.up = DpadUp
+pad.down = DpadDown
+pad.left = DpadLeft
+pad.right = DpadRight
+pad.options = Start
+# World map (a controller without a touchpad: the button left of its middle)
+pad.touchpad = Touchpad, Back
+pad.photo_mode = none
+pad.free_camera = none
+pad.screenshot = none
+# How strongly controllers vibrate, in percent (the game's own switch stays
+# the game's); the part of a stick's way around its middle that counts as let
+# go, in percent, on top of the game's own.
+vibration = 100
+stick_dead_zone = 0
 ";
 
 /// Named keys: (name, virtual-key code). The first name of a code is the
@@ -346,6 +449,11 @@ pub fn control_info(c: Control) -> Option<&'static ControlInfo> {
 pub struct Bindings {
     /// Every control of CONTROLS, in that order, with its inputs.
     pub map: Vec<(Control, Vec<Input>)>,
+    /// Those of them a controller's buttons can be given to, with theirs.
+    pub pad: Vec<(Control, Vec<PadInput>)>,
+    /// Of a controller's vibration, and of a stick's way (%).
+    pub vibration: u8,
+    pub dead_zone: u8,
     pub mouse_look: bool,
     pub sensitivity_x: f32,
     pub sensitivity_y: f32,
@@ -382,6 +490,9 @@ impl Bindings {
             Some(b) => b.clone(),
             None => Bindings {
                 map: CONTROLS.iter().map(|c| (c.control, Vec::new())).collect(),
+                pad: CONTROLS.iter().filter(|c| pad_control(c.control)).map(|c| (c.control, Vec::new())).collect(),
+                vibration: 100,
+                dead_zone: 0,
                 mouse_look: true,
                 sensitivity_x: 1.0,
                 sensitivity_y: 1.0,
@@ -419,6 +530,26 @@ impl Bindings {
                     }
                     None => errs.push(format!("input.txt: '{line}': want a number above 0 (up to 100)")),
                 },
+                "vibration" | "stick_dead_zone" => match v.trim_end_matches('%').trim().parse::<u8>().ok().filter(|x| *x <= if k == "vibration" { 100 } else { 50 }) {
+                    Some(x) if k == "vibration" => b.vibration = x,
+                    Some(x) => b.dead_zone = x,
+                    None => errs.push(format!("input.txt: '{line}': want a percentage (vibration 0 to 100, stick_dead_zone 0 to 50)")),
+                },
+                _ if k.starts_with("pad.") => {
+                    let Some(e) = CONTROLS.iter().find(|c| c.name == &k[4..]).and_then(|c| b.pad.iter_mut().find(|p| p.0 == c.control)) else {
+                        errs.push(format!("input.txt: '{line}': unknown control '{k}'"));
+                        continue;
+                    };
+                    let mut l = Vec::new();
+                    let names = v.split(',').map(str::trim).filter(|n| !n.is_empty() && !n.eq_ignore_ascii_case("none"));
+                    match names.map(|n| parse_pad_input(n).ok_or(n)).collect::<Result<Vec<_>, _>>() {
+                        Ok(all) => {
+                            all.into_iter().for_each(|i| if !l.contains(&i) { l.push(i) });
+                            e.1 = l;
+                        }
+                        Err(n) => errs.push(format!("input.txt: '{line}': unknown controller button '{n}'")),
+                    }
+                }
                 "release_mouse" => match key_code(v) {
                     Some(c) => b.release_key = c,
                     None => errs.push(format!("input.txt: '{line}': unknown key '{v}'")),
@@ -487,6 +618,22 @@ impl Bindings {
         }
     }
 
+    pub fn pad_inputs(&self, c: Control) -> &[PadInput] {
+        self.pad.iter().find(|(x, _)| *x == c).map(|(_, v)| v.as_slice()).unwrap_or(&[])
+    }
+
+    /// A controller's button is the control's from now on, alone; no other
+    /// control keeps it. (None: the control has none.)
+    pub fn set_pad(&mut self, c: Control, input: Option<PadInput>) {
+        for (x, v) in self.pad.iter_mut() {
+            if *x == c {
+                *v = input.into_iter().collect();
+            } else if let Some(i) = input {
+                v.retain(|y| *y != i);
+            }
+        }
+    }
+
     /// Removes an input from every control except `keep`.
     pub fn unbind_elsewhere(&mut self, i: Input, keep: Control) {
         for (c, v) in self.map.iter_mut() {
@@ -525,6 +672,13 @@ impl Bindings {
             let text = if v.is_empty() { "none".to_string() } else { v.iter().map(|&i| input_name(i)).collect::<Vec<_>>().join(", ") };
             f.set(info.name, &text);
         }
+        for info in CONTROLS.iter().filter(|c| pad_control(c.control)) {
+            let v = self.pad_inputs(info.control);
+            let text = if v.is_empty() { "none".to_string() } else { v.iter().map(|&i| pad_input_name(i)).collect::<Vec<_>>().join(", ") };
+            f.set(&format!("pad.{}", info.name), &text);
+        }
+        f.set("vibration", &self.vibration.to_string());
+        f.set("stick_dead_zone", &self.dead_zone.to_string());
         f.set("mouse_look", on_off(self.mouse_look));
         f.remove("mouse_sensitivity");
         f.set("mouse_sensitivity_x", &format!("{}", self.sensitivity_x));
@@ -610,6 +764,31 @@ mod tests {
         let (back, errs) = Bindings::parse(&f.text(), None);
         assert!(errs.is_empty(), "{errs:?}");
         assert_eq!(back, b);
+    }
+
+    #[test]
+    fn controllers_have_buttons_of_their_own() {
+        let mut b = Bindings::default();
+        assert_eq!(b.pad_inputs(Control::Button(BTN_CROSS)), &[PadInput::A]);
+        assert_eq!(b.pad_inputs(Control::Button(BTN_TOUCHPAD)), &[PadInput::Touchpad, PadInput::Back]);
+        assert!(b.pad_inputs(Control::Stick(Stick::LUp)).is_empty());
+        assert_eq!((b.vibration, b.dead_zone), (100, 0));
+        // Every button and trigger but the extra ones does something, and none of them two things.
+        for &(i, ..) in &PAD_INPUTS[..17] {
+            assert_eq!(b.pad.iter().filter(|p| p.1.contains(&i)).count(), 1, "{i:?}");
+        }
+        b.set_pad(Control::Button(BTN_R2), Some(PadInput::LB));
+        assert_eq!(b.pad_inputs(Control::Button(BTN_R2)), &[PadInput::LB]);
+        assert!(b.pad_inputs(Control::Button(BTN_L1)).is_empty());
+        let mut f = KvFile::parse(DEFAULTS);
+        b.store(&mut f);
+        let (back, errs) = Bindings::parse(&f.text(), None);
+        assert!(errs.is_empty(), "{errs:?}");
+        assert_eq!(back, b);
+        // An older file has no such lines: the defaults hold. A wrong one leaves its control alone.
+        let (c, errs) = Bindings::parse("cross = E\npad.cross = Q\npad.ls_up = A\nvibration = 40\nstick_dead_zone = 60\n", Some(&Bindings::default()));
+        assert_eq!(errs.len(), 3, "{errs:?}");
+        assert_eq!((c.pad_inputs(Control::Button(BTN_CROSS)), c.vibration, c.dead_zone), (&[PadInput::A][..], 40, 0));
     }
 
     #[test]

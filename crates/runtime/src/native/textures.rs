@@ -183,6 +183,14 @@ extern "sysv64" fn from_file(stream: u64, size: u64, c: u64, heap: u64) -> u64 {
         unsafe {
             let w3: u32 = rd(t + TEXTURE + 12);
             upload(id, rd(t + PIXELS), w3 >> 12 & 15, w3 >> 16 & 15);
+            // (One of the pad's button pictures? `prompts`)
+            let s = sharp::Texture::read(&rd(t + TEXTURE));
+            let pixels: u64 = rd(t + PIXELS);
+            if (s.width, s.height, s.data) == (128, 128, 10) && w3 >> 12 & 15 == 0 && pixels != 0 {
+                if let Some(x) = core().textures.get(id) {
+                    crate::prompts::made(id, &x.image, pixels as *const u8);
+                }
+            }
         }
     }
     t
