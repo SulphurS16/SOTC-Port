@@ -1,6 +1,7 @@
 //! A frame's end: lists handed to the card in order, the picture shown, the pace kept, screenshots taken.
 
 use super::timeline::mark;
+use super::patch::{base, rd};
 use super::{calls, core, textures};
 use gnm::Uploads;
 use gnm::tape::Tape;
@@ -161,6 +162,16 @@ fn show(w: Whole, f: gnm::tape::Frame) {
     super::look::order();
     super::buffers::check(frame);
     core().frame();
+    // (The parameters of all materials, their pictures' descriptions among them: 4 MiB the game fills in its own memory and has the
+    // card copy to its block each frame, 0x117160. Whoever looks at a table there reads the game's: `MaterialParamHeap`.)
+    static MATERIALS: std::sync::Once = std::sync::Once::new();
+    if !MATERIALS.is_completed() {
+        // SAFETY: two pointers the game sets once.
+        let (own, card) = unsafe { (rd::<u64>(base() + 0x2ed2108), rd::<u64>(base() + 0x2ed2110)) };
+        if own != 0 && card != 0 {
+            MATERIALS.call_once(|| core().space.mirror(card, own, 4 << 20));
+        }
+    }
     crate::gpu::FRAMES.store(frame, Relaxed);
     crate::hle::libs::videoout::native_flip(buffer, arg);
     count(shown);

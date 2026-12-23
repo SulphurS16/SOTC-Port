@@ -274,6 +274,9 @@ pub fn stop() {
     if let Some(c) = CORE.get() {
         let [found, compiled, us_found, us_compiled] = c.g.pipelines_made();
         crate::info!("native: graphics pipelines and parts made: {found} found in a cache ({} ms), {compiled} compiled ({} ms)", us_found / 1000, us_compiled / 1000);
+        if gnm::kinds::on() {
+            look::kinds();
+        }
         let k = c.g.pipelines_by_kind();
         crate::info!("native: by kind, found/compiled: whole {}/{}, vertex input {}/{}, before the rasterizer {}/{}, pixel programs {}/{}, targets and blending {}/{}", k[0], k[1], k[2], k[3], k[4], k[5], k[6], k[7], k[8], k[9]);
         if let Some([kept, new, not]) = c.g.binaries() {

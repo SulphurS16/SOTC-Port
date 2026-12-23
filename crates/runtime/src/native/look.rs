@@ -10,6 +10,15 @@ use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 /// Names asked for, and the level and layer.
 static ASKED: Mutex<Vec<(String, u32, u32)>> = Mutex::new(Vec::new());
 
+/// What of the programs' images isn't of the kind they were made for, into kinds.txt of the run's folder (`gnm::kinds`).
+pub fn kinds() {
+    let l = gnm::kinds::tell();
+    crate::info!("native: {}: {} lines into kinds.txt{}", l[0], l.len() - 1, if gnm::kinds::on() { "" } else { " (GNM_KINDS=1 isn't set)" });
+    if let Some(d) = crate::run_dir() {
+        std::fs::write(d.join("kinds.txt"), l.join("\n") + "\n").ok();
+    }
+}
+
 /// `look NAME [level] [layer]`: every texture whose name has NAME in it (or the one with that number, or `#N` with that word in
 /// its T#), as it is at the end of the next frame; `list [NAME]`.
 pub fn control(line: &str) {
@@ -93,6 +102,8 @@ pub fn control(line: &str) {
                 crate::info!("native: {:#x}: {l:08x?} {:?}", a + r * 4, l.iter().map(|v| f32::from_bits(*v)).collect::<Vec<_>>());
             }
         }
+        // What of the programs' images isn't of the kind they were made for, into kinds.txt (with `GNM_KINDS=1`).
+        Some("kinds") => kinds(),
         // All that a whole frame does, into trace.txt of the run's folder.
         Some("trace") => TRACE.store(1, Relaxed),
         // What each part of a frame takes the card, over a few frames, into times.txt.

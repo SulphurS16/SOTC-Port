@@ -4,13 +4,31 @@
 
 use gpu::{Blend, Format, Gpu, Module, Part, Pipeline, PipelineDesc, Topology};
 use parking_lot::{Condvar, Mutex, RwLock};
-use shaders::{Class, Options, Shader, Shape, Stage, Variant};
+use shaders::{Class, Look, Options, Shader, Shape, Stage, Variant};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, OnceLock};
-use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering::*};
+use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering::*};
 
 const SHAPES: [Shape; 7] = [Shape::D1, Shape::D2, Shape::D3, Shape::Cube, Shape::D1Array, Shape::D2Array, Shape::CubeArray];
 const CLASSES: [Class; 3] = [Class::Float, Class::Int, Class::Uint];
+
+/// An image of a program's that isn't what the instructions that read it suggest: its number, its shape, its kind of numbers.
+pub type Kind = (u32, Shape, Class);
+
+/// A program made for the kinds its images have. What an image is stands in its description alone, in tables the game fills while
+/// it runs; the instructions only suggest it.
+#[derive(Default)]
+struct Edition {
+    images: Vec<Kind>,
+    module: OnceLock<Option<Module>>,
+    compute: OnceLock<Option<Pipeline>>,
+}
+/// How many editions of one program there may be.
+const EDITIONS: usize = 8;
+/// When draws have changed a program's edition so often, each draw takes the one its own images want.
+const VARIED: u32 = 3;
+/// All of a program's images were met (`Program::met`).
+const ALL_MET: u64 = 1 << 63;
 
 pub struct Program {
     pub hash: u64,
@@ -22,19 +40,24 @@ pub struct Program {
     /// Its translation's words until its module is made (`shader` has none), and how many there were.
     words: Mutex<Vec<u32>>,
     size: AtomicUsize,
-    module: OnceLock<Option<Module>>,
-    compute: OnceLock<Option<Pipeline>>,
     /// The user register an indirect draw's first instance goes into (vertex programs).
     pub instance_register: Option<u8>,
     /// User registers in use.
     pub registers: u32,
-    /// The program again with what its images turned out to be, where that isn't what their use suggests.
-    images: OnceLock<Vec<(u32, Shape, Class)>>,
-    again: (OnceLock<Option<Module>>, OnceLock<Option<Pipeline>>),
-    /// How often its images may still be looked at; 0: settled.
+    /// The program as its instructions suggest its images, and every other way they were met.
+    first: Edition,
+    others: RwLock<Vec<&'static Edition>>,
+    /// The edition draws take (0: the first), and how often that changed.
+    edition: AtomicU8,
+    changes: AtomicU32,
+    /// At how many draws more its images are looked at; 0: settled, from then on they are looked at now and then.
     looks: AtomicU32,
-    /// Its compute pipeline was wanted for a dispatch (`Programs::want`): bit 0 the default one, bit 1 the one made again.
-    wanted: std::sync::atomic::AtomicU8,
+    /// Its images met so far, a bit for each of `Shader::sources`, and `ALL_MET`.
+    met: AtomicU64,
+    /// Another kind of numbers met in one frame, as a sum, and which frame that was (`Programs::settle`).
+    doubt: AtomicU64,
+    /// Its compute pipelines dispatches wanted (`Programs::want`): a bit for each edition.
+    wanted: AtomicU8,
     /// It has been dispatched in this run (`Programs::dispatched`).
     pub seen: std::sync::atomic::AtomicBool,
     /// A pixel program's outputs (`outputs`).
@@ -65,18 +88,32 @@ impl Program {
             o
         })
     }
+    /// All its images were met, or looked for often enough: what a draw was worked out with holds until `Programs::changed`.
     #[inline]
     pub fn settled(&self) -> bool {
         self.looks.load(Relaxed) == 0
     }
-    /// Whether it was made again for its images.
+    /// The edition for draws that don't look for themselves.
     #[inline]
-    pub fn again(&self) -> bool {
-        self.images.get().is_some()
+    pub fn edition(&self) -> u8 {
+        self.edition.load(Relaxed)
+    }
+    /// Whether a draw's images are to be looked at: until they were all met, at every draw where they vary, and now and then ever
+    /// after, more often where some were never met. `turn`: a number that goes up with draws and frames.
+    #[inline]
+    pub fn asks(&self, turn: u32) -> bool {
+        self.looks.load(Relaxed) > 0 || self.changes.load(Relaxed) >= VARIED || turn & (if self.met.load(Relaxed) & ALL_MET != 0 { 255 } else { 15 }) == 0
+    }
+    fn of(&self, edition: u8) -> &Edition {
+        if edition == 0 { &self.first } else { self.others.read()[edition as usize - 1] }
+    }
+    /// What isn't as the instructions suggest in an edition's images.
+    pub fn images(&self, edition: u8) -> &[Kind] {
+        &self.of(edition).images
     }
 }
 
-/// How many draws a program's images are looked at for, when some of its descriptions are empty at first.
+/// How many draws a program's images are looked at for in a row, when some of its descriptions are empty at first.
 const LOOKS: u32 = 64;
 
 /// What a draw's pipeline depends on.
@@ -92,8 +129,10 @@ pub struct Key {
     pub depth: Format,
     pub topology: Topology,
     pub lines: bool,
-    /// The programs were made again for their images: bit 0 the vertex program, bit 1 the pixel program.
-    pub again: u8,
+    /// Which editions of the programs (`Program::edition`): the vertex program's, the pixel program's.
+    pub editions: [u8; 2],
+    /// Programs with probes in them take the place of the vertex program (bit 0), the pixel program (bit 1): `watch`.
+    pub probed: u8,
     /// Draws whose arguments and own pointers the card wrote: the register each program has that pointer in (`NO_RECORD`: it
     /// takes none).
     pub record: [u8; 2],
@@ -202,7 +241,7 @@ pub struct Programs {
     ahead: Mutex<VecDeque<(&'static Program, u8, bool)>>,
     /// Programs for a special use: pixel programs joined with a vertex program that lacks some of their inputs, or with targets
     /// of another kind, and those for draws of the card's own making (program, inputs, targets, images, register).
-    variants: Mutex<HashMap<(usize, u32, u8, bool, u8), &'static Option<Module>>>,
+    variants: Mutex<HashMap<(usize, u32, u8, u8, u8), &'static Option<Module>>>,
     queue: Mutex<VecDeque<&'static Program>>,
     /// Compute programs the game has loaded, made before the store's pipelines and the other programs' parts, the largest first: a
     /// dispatch whose pipeline isn't made waits for it while the frame stands still (one took NVIDIA 23 s, 2026-12-22), and behind
@@ -222,10 +261,13 @@ pub struct Programs {
     storing: AtomicUsize,
     /// Compute programs whose pipelines dispatches wait for (`want`): made before anything else, the largest first. (A first start's
     /// world stood still 30 s while one of the game's workers made those of its dispatches one after another, 2026-12-22.)
-    wanted: Mutex<Vec<&'static Program>>,
+    wanted: Mutex<Vec<(&'static Program, u8)>>,
     more: Condvar,
-    /// Programs whose images had to be put right in earlier runs, by their hash; and the file that remembers.
-    known: RwLock<(HashMap<u64, Vec<(u32, Shape, Class)>>, Option<std::path::PathBuf>)>,
+    /// What earlier runs learned of programs' images, by their hash (`Program::images`); and the file that remembers. A start begins
+    /// with it, and looks again all the same.
+    known: RwLock<(HashMap<u64, Vec<Kind>>, Option<std::path::PathBuf>)>,
+    /// Goes up when a settled program's edition changes: what was worked out with it is worked out anew.
+    pub changed: AtomicU32,
     /// Pipelines made while something waited for them, and the time that took (us).
     pub waited: (AtomicUsize, AtomicU64),
     pub made: AtomicUsize,
@@ -320,6 +362,7 @@ impl Programs {
             wanted: Mutex::default(),
             more: Condvar::new(),
             known: RwLock::default(),
+            changed: AtomicU32::new(0),
             waited: Default::default(),
             made: AtomicUsize::new(0),
             parts: RwLock::default(),
@@ -384,18 +427,20 @@ impl Programs {
                     shader: OnceLock::new(),
                     words: Mutex::default(),
                     size: AtomicUsize::new(0),
-                    module: OnceLock::new(),
-                    compute: OnceLock::new(),
-                    images: OnceLock::new(),
-                    again: Default::default(),
+                    first: Default::default(),
+                    others: Default::default(),
+                    edition: AtomicU8::new(0),
+                    changes: AtomicU32::new(0),
                     looks: AtomicU32::new(LOOKS),
+                    met: AtomicU64::new(0),
+                    doubt: AtomicU64::new(0),
                     wanted: Default::default(),
                     seen: Default::default(),
                     outputs: OnceLock::new(),
                 }));
-                if let Some(k) = self.known.read().0.get(&h) {
-                    p.images.set(k.clone()).ok();
-                    p.looks.store(0, Relaxed);
+                if let Some(k) = self.known.read().0.get(&h).filter(|k| !k.is_empty()) {
+                    p.others.write().push(Box::leak(Box::new(Edition { images: k.clone(), ..Default::default() })));
+                    p.edition.store(1, Relaxed);
                 }
                 l.insert(h, p);
                 let kept = self.kept_with(h, &l);
@@ -435,20 +480,20 @@ impl Programs {
             }
             // (A compute program taken from the lines below is counted until it is made: `computes_left`.)
             let mut counted = None;
-            let p = {
+            let (p, edition) = {
                 let mut q = self.queue.lock();
                 loop {
                     // (Pipelines first: a frame waits for them, compute ones longest. Taken out before the slots' lock is let go:
                     // an `if let` would keep it to the end, under the queue's, while the others take the two the other way round.)
                     let wanted = {
                         let mut l = self.wanted.lock();
-                        let i = (0..l.len()).max_by_key(|&i| l[i].source.code.len());
+                        let i = (0..l.len()).max_by_key(|&i| l[i].0.source.code.len());
                         i.map(|i| l.swap_remove(i))
                     };
-                    if let Some(p) = wanted {
+                    if let Some((p, e)) = wanted {
                         COMPUTING[0].fetch_add(1, Relaxed);
                         counted = Some(0);
-                        break p;
+                        break (p, e);
                     }
                     let planned = self.slots.lock().pop_front();
                     if let Some(s) = planned {
@@ -460,7 +505,7 @@ impl Programs {
                     let ahead = self.ahead.lock().pop_front();
                     if let Some((p, record, pixel)) = ahead {
                         drop(q);
-                        if let Some(m) = self.variant(p, 0, 0, record) {
+                        if let Some(m) = self.variant(p, p.edition(), 0, 0, record) {
                             if self.g.caps.parts {
                                 self.part(m, if pixel { PIXEL_PART } else { FRONT_PART });
                             }
@@ -476,7 +521,7 @@ impl Programs {
                     if let Some(p) = kept {
                         COMPUTING[0].fetch_add(1, Relaxed);
                         counted = Some(0);
-                        break p;
+                        break (p, p.edition());
                     }
                     // (Compute programs nothing is known to dispatch: with the list the port carries, after all that is known to be
                     // wanted; without one, any of them may be.)
@@ -494,7 +539,7 @@ impl Programs {
                     };
                     if let Some(p) = Some(()).filter(|_| !listed).and_then(|_| compute()) {
                         counted = Some(1);
-                        break p;
+                        break (p, p.edition());
                     }
                     // (With the pipeline caches read at the start, the store's pipelines are found there quickly and come before
                     // the programs' parts: the first frames of a place then find theirs ready. Without, making them is compiling,
@@ -503,7 +548,7 @@ impl Programs {
                     let warm = gpu::CACHE_READ.load(Relaxed) > 0 || listed;
                     if !warm {
                         if let Some(p) = q.pop_front() {
-                            break p;
+                            break (p, p.edition());
                         }
                     }
                     self.storing.fetch_add(1, Relaxed);
@@ -519,11 +564,11 @@ impl Programs {
                             q = self.queue.lock();
                         }
                         None => match q.pop_front() {
-                            Some(p) => break p,
+                            Some(p) => break (p, p.edition()),
                             None => {
                                 if let Some(p) = Some(()).filter(|_| listed).and_then(|_| compute()) {
                                     counted = Some(1);
-                                    break p;
+                                    break (p, p.edition());
                                 }
                                 // (Every line was found empty under the queue's lock: when the last helper at work comes here,
                                 // all is ready.)
@@ -538,9 +583,9 @@ impl Programs {
                 }
             };
             let _ = match p.source.stage {
-                Stage::Compute => self.compute_as(p, false).is_some(),
+                Stage::Compute => self.compute_as(p, edition, false).is_some(),
                 // (The part of its kind made ahead, where pipelines are joined from parts.)
-                s => self.module(p).is_some_and(|m| !self.g.caps.parts || self.part(m, if s == Stage::Pixel { PIXEL_PART } else { FRONT_PART }).is_some()),
+                s => self.module(p, edition).is_some_and(|m| !self.g.caps.parts || self.part(m, if s == Stage::Pixel { PIXEL_PART } else { FRONT_PART }).is_some()),
             };
             if let Some(i) = counted {
                 COMPUTING[i].fetch_sub(1, Relaxed);
@@ -661,9 +706,10 @@ impl Programs {
         self.images_from(&std::fs::read_to_string(&file).unwrap_or_default());
         self.known.write().1 = Some(file);
     }
+    /// (The last line about a program counts; what this PC knows already counts more than the list the port carries.)
     fn images_from(&self, text: &str) {
         let mut k = self.known.write();
-        for l in text.lines() {
+        for l in text.lines().rev() {
             let w: Vec<&str> = l.split_whitespace().collect();
             let [hash, rest @ ..] = &w[..] else { continue };
             let Ok(hash) = u64::from_str_radix(hash, 16) else { continue };
@@ -673,6 +719,20 @@ impl Programs {
                 Some((r, *SHAPES.get(s as usize)?, *CLASSES.get(c as usize)?))
             };
             k.0.entry(hash).or_insert_with(|| rest.iter().filter_map(|x| one(x)).collect());
+        }
+    }
+    /// What a program's images are, for the starts to come.
+    fn keep_images(&self, p: &Program, images: &[Kind]) {
+        let mut k = self.known.write();
+        if k.0.get(&p.hash).map_or(images.is_empty(), |l| l == images) {
+            return;
+        }
+        k.0.insert(p.hash, images.to_vec());
+        let Some(f) = &k.1 else { return };
+        let number = |x: &Kind| format!(" {},{},{}", x.0, SHAPES.iter().position(|s| *s == x.1).unwrap_or(1), CLASSES.iter().position(|c| *c == x.2).unwrap_or(0));
+        let l = format!("{:016x}{}\n", p.hash, images.iter().map(number).collect::<String>());
+        if let Err(e) = std::fs::OpenOptions::new().append(true).create(true).open(f).and_then(|mut f| std::io::Write::write_all(&mut f, l.as_bytes())) {
+            gpu::say(1, &format!("what programs' images are can't be kept: {e}"));
         }
     }
 
@@ -745,7 +805,8 @@ impl Programs {
                     depth: Format(k.depth),
                     topology: topology(k.topology),
                     lines: k.lines,
-                    again: v.again() as u8 | (p.is_some_and(|p| p.again()) as u8) << 1,
+                    editions: [v.edition(), p.map_or(0, |p| p.edition())],
+                    probed: 0,
                     record: k.record,
                 })
             })
@@ -790,53 +851,109 @@ impl Programs {
         }
     }
 
-    /// Looks whether a program's images are what it takes them for, with the registers of a draw; if not, the program is made
-    /// again. True: it was.
-    pub fn settle(&self, p: &'static Program, user: &[u32], space: &crate::space::Space) -> bool {
-        let Some(s) = self.shader(p) else { return false };
-        let read = |a: u64| space.read(a);
-        let (mut wrong, mut empty) = (vec![], false);
-        for x in &s.sources {
-            match x.look(user, &read) {
-                Ok((shape, class)) if (shape, class) != (x.image.shape, x.image.class) => wrong.push((x.image.resource, shape, class)),
-                Ok(_) | Err(false) => {}
-                Err(true) => empty = true,
-            }
+    /// (A test: `kinds`.)
+    pub fn look_at_kinds(&self, p: &'static Program, edition: u8, user: &[u32], core: &crate::Core) {
+        if let Some(s) = self.shader(p) {
+            crate::kinds::look(p, &s.sources, p.images(edition), user, core);
         }
-        if wrong.is_empty() {
-            if empty { p.looks.fetch_sub(1, Relaxed) } else { p.looks.swap(0, Relaxed) };
-            return false;
-        }
-        p.looks.store(0, Relaxed);
-        if p.images.set(wrong.clone()).is_err() {
-            return false;
-        }
-        gpu::say(0, &format!("{}: images are {wrong:?}", p.name));
-        let k = self.known.read();
-        if let Some(f) = &k.1 {
-            let number = |x: &(u32, Shape, Class)| format!("{},{},{}", x.0, SHAPES.iter().position(|s| *s == x.1).unwrap_or(1), CLASSES.iter().position(|c| *c == x.2).unwrap_or(0));
-            let l = format!("{:016x} {}\n", p.hash, wrong.iter().map(number).collect::<Vec<_>>().join(" "));
-            let mut o = std::fs::OpenOptions::new();
-            if let Err(e) = o.append(true).create(true).open(f).and_then(|mut f| std::io::Write::write_all(&mut f, l.as_bytes())) {
-                gpu::say(1, &format!("what programs' images are can't be kept: {e}"));
-            }
-        }
-        true
     }
 
-    fn module<'a>(&self, p: &'a Program) -> Option<&'a Module> {
-        if let Some(images) = p.images.get() {
-            return p
-                .again
-                .0
-                .get_or_init(|| {
-                    let s = self.timed(p, &Variant { images: images.clone(), ..Default::default() }, "with images");
-                    s.map(|x| x.1.unwrap()).map_err(|e| gpu::say(2, &format!("{}: {e}", p.name))).ok()
-                })
-                .as_ref();
+    /// Looks at what a draw's images are, with its registers, and says which edition of the program it takes: one is added where
+    /// they were never met like this. What can't be read at this moment a later draw looks at.
+    pub fn settle(&self, p: &'static Program, user: &[u32], core: &crate::Core) -> u8 {
+        let now = p.edition();
+        let Some(s) = self.shader(p) else { return now };
+        let tables = core.tables();
+        let read = |a: u64| tables.word(a);
+        let made = p.images(now);
+        let (mut met, mut differs, mut shapes) = (0u64, false, false);
+        let mut want: Vec<Kind> = vec![];
+        for (i, x) in s.sources.iter().enumerate() {
+            let first = (x.image.shape, x.image.class);
+            let taken = made.iter().find(|m| m.0 == x.image.resource).map_or(first, |m| (m.1, m.2));
+            let is = match x.look(user, &read) {
+                Look::Is(shape, class) => {
+                    met |= 1 << i.min(62);
+                    (shape, class)
+                }
+                Look::Never => {
+                    met |= 1 << i.min(62);
+                    taken
+                }
+                Look::Empty | Look::Unread => taken,
+            };
+            differs |= is != taken;
+            shapes |= is.0 != taken.0;
+            if is != first {
+                want.push((x.image.resource, is.0, is.1));
+            }
         }
-        p.module
+        if tables.busy() {
+            return now;
+        }
+        let held = p.settled();
+        // Only the kind of numbers differs: in their first frame programs may have a stand-in there (a black picture; the particles'),
+        // and another edition can take half a second to make. It counts once a later frame finds the same.
+        if differs && !shapes {
+            let sum = want.iter().fold(0x9E37_79B9_7F4A_7C15u64, |h, k| (h ^ (k.0 as u64) << 8 ^ (k.1 as u64) << 4 ^ k.2 as u64).wrapping_mul(0x100_0000_01B3)) << 32 | 1 << 31;
+            let turn = core.turn.load(Relaxed) as u64 & 0x7FFF_FFFF;
+            let last = p.doubt.load(Relaxed);
+            if last >> 31 != sum >> 31 {
+                p.doubt.store(sum | turn, Relaxed);
+            }
+            if last >> 31 != sum >> 31 || last & 0x7FFF_FFFF == turn {
+                return now;
+            }
+        } else if p.doubt.load(Relaxed) != 0 {
+            p.doubt.store(0, Relaxed);
+        }
+        let all = (1u64 << s.sources.len().min(63)) - 1;
+        let known = p.met.fetch_or(met, Relaxed) | met;
+        if known & all == all {
+            if known & ALL_MET == 0 {
+                p.met.fetch_or(ALL_MET, Relaxed);
+                p.looks.store(0, Relaxed);
+            }
+        } else {
+            p.looks.fetch_update(Relaxed, Relaxed, |n| n.checked_sub(1)).ok();
+        }
+        if differs { self.other(p, want, held) } else { now }
+    }
+
+    /// The edition of a program for images of these kinds. Draws that don't look for themselves take it from now on.
+    fn other(&self, p: &'static Program, images: Vec<Kind>, held: bool) -> u8 {
+        let at = |l: &[&'static Edition]| if images.is_empty() { Some(0) } else { l.iter().position(|e| e.images == images).map(|i| i as u8 + 1) };
+        let known = at(&p.others.read());
+        let e = known.or_else(|| {
+            let mut l = p.others.write();
+            at(&l).or_else(|| {
+                (l.len() + 1 < EDITIONS).then(|| {
+                    l.push(Box::leak(Box::new(Edition { images: images.clone(), ..Default::default() })));
+                    l.len() as u8
+                })
+            })
+        });
+        // (Of more kinds than there is room for: none was met with more than two.)
+        let Some(e) = e else { return p.edition() };
+        if p.edition.swap(e, Relaxed) != e && p.changes.load(Relaxed) < VARIED {
+            let n = p.changes.fetch_add(1, Relaxed) + 1;
+            gpu::say(0, &format!("{}: images are {images:?}{}", p.name, if n == VARIED { ", now and then: each draw takes what its own want" } else { "" }));
+            if held {
+                self.changed.fetch_add(1, Relaxed);
+            }
+            self.keep_images(p, &images);
+        }
+        e
+    }
+
+    fn module<'a>(&self, p: &'a Program, edition: u8) -> Option<&'a Module> {
+        let x = p.of(edition);
+        x.module
             .get_or_init(|| {
+                if edition != 0 {
+                    let s = self.timed(p, &Variant { images: x.images.clone(), ..Default::default() }, "with images");
+                    return s.map(|x| x.1.unwrap()).map_err(|e| gpu::say(2, &format!("{}: {e}", p.name))).ok();
+                }
                 self.shader(p)?;
                 let mut w = std::mem::take(&mut *p.words.lock());
                 if w.is_empty() {
@@ -858,13 +975,13 @@ impl Programs {
         }
     }
 
-    /// A compute program's pipeline; waits for it if it isn't done.
-    pub fn compute<'a>(&self, p: &'a Program) -> Option<&'a Pipeline> {
-        self.compute_as(p, true)
+    /// The pipeline of a compute program's edition; waits for it if it isn't done.
+    pub fn compute<'a>(&self, p: &'a Program, edition: u8) -> Option<&'a Pipeline> {
+        self.compute_as(p, edition, true)
     }
     /// `waits`: the caller is a thread the frame waits for (not a helper making it ahead): the helpers are raised meanwhile.
-    fn compute_as<'a>(&self, p: &'a Program, waits: bool) -> Option<&'a Pipeline> {
-        let cell = if p.again() { &p.again.1 } else { &p.compute };
+    fn compute_as<'a>(&self, p: &'a Program, edition: u8, waits: bool) -> Option<&'a Pipeline> {
+        let cell = &p.of(edition).compute;
         if let Some(x) = cell.get() {
             return x.as_ref();
         }
@@ -872,7 +989,7 @@ impl Programs {
         URGENT.fetch_add(waits as usize, Relaxed);
         let r = cell
             .get_or_init(|| {
-                let m = self.module(p)?;
+                let m = self.module(p, edition)?;
                 let s = self.shader(p)?;
                 let n = p.size.load(Relaxed);
                 self.made.fetch_add(1, Relaxed);
@@ -893,17 +1010,15 @@ impl Programs {
         r
     }
 
-    /// A dispatch wants a compute program's pipeline: a helper makes it before anything else, and what waits for it is the frame's
+    /// A dispatch wants the pipeline of a compute program's edition: a helper makes it before anything else, and what waits for it is the frame's
     /// commands (`tape::Made::Later`), not the game's thread. False: it couldn't be made.
-    pub fn want(&self, p: &'static Program) -> bool {
-        let again = p.again();
-        let cell = if again { &p.again.1 } else { &p.compute };
-        if let Some(x) = cell.get() {
+    pub fn want(&self, p: &'static Program, edition: u8) -> bool {
+        if let Some(x) = p.of(edition).compute.get() {
             return x.is_some();
         }
-        let bit = 1u8 << again as u8;
+        let bit = 1u8 << edition;
         if p.wanted.fetch_or(bit, Relaxed) & bit == 0 {
-            self.wanted.lock().push(p);
+            self.wanted.lock().push((p, edition));
             // (Under the queue's lock, so that no helper misses it on its way to sleep.)
             let _q = self.queue.lock();
             self.more.notify_one();
@@ -913,7 +1028,7 @@ impl Programs {
 
     /// A compute program's pipeline with probes in it, for looking for faults.
     pub fn with_probes(&self, p: &Program, at: &[(u32, Option<u16>)], lanes: &[(u16, u32)], sets: &[(u32, u16, u32)]) -> Result<Pipeline, String> {
-        let s = p.source.translate(&self.options, &Variant { images: p.images.get().cloned().unwrap_or_default(), probes: at.to_vec(), probe_lanes: lanes.to_vec(), probe_sets: sets.to_vec(), ..Default::default() })?;
+        let s = p.source.translate(&self.options, &Variant { images: p.images(p.edition()).to_vec(), probes: at.to_vec(), probe_lanes: lanes.to_vec(), probe_sets: sets.to_vec(), ..Default::default() })?;
         self.g.compute(&self.g.module(&s.spirv)?, if s.wave64 { 64 } else { self.options.subgroup_size })
     }
 
@@ -924,7 +1039,7 @@ impl Programs {
 
     /// A vertex program's module with probes (`watch::probe`).
     pub fn vertex_with_probes(&self, p: &Program, at: &[(u32, Option<u16>)], lanes: &[(u16, u32)], sets: &[(u32, u16, u32)]) -> Result<Module, String> {
-        let s = p.source.translate(&self.options, &Variant { images: p.images.get().cloned().unwrap_or_default(), probes: at.to_vec(), probe_lanes: lanes.to_vec(), probe_sets: sets.to_vec(), ..Default::default() })?;
+        let s = p.source.translate(&self.options, &Variant { images: p.images(p.edition()).to_vec(), probes: at.to_vec(), probe_lanes: lanes.to_vec(), probe_sets: sets.to_vec(), ..Default::default() })?;
         self.g.module(&s.spirv)
     }
 
@@ -964,12 +1079,12 @@ impl Programs {
     }
 
     /// A program for a special use.
-    fn variant(&self, p: &'static Program, missing: u32, flip: u8, record: u8) -> Option<&'static Module> {
-        let k = (p as *const Program as usize, missing, flip, p.again(), record);
+    fn variant(&self, p: &'static Program, edition: u8, missing: u32, flip: u8, record: u8) -> Option<&'static Module> {
+        let k = (p as *const Program as usize, missing, flip, edition, record);
         if let Some(m) = self.variants.lock().get(&k) {
             return m.as_ref();
         }
-        let images = p.images.get().cloned().unwrap_or_default();
+        let images = p.images(edition).to_vec();
         let v = Variant { missing_inputs: missing, flip_targets: flip, images, record: (record != NO_RECORD).then_some(record), ..Default::default() };
         let t = std::time::Instant::now();
         let m = self.timed(p, &v, "variant").map(|x| x.1.unwrap()).map_err(|e| gpu::say(2, &format!("{}: {e}", p.name))).ok();
@@ -1105,13 +1220,13 @@ impl Programs {
         let (v, p): (&'static Program, Option<&'static Program>) = unsafe { (&*(k.vertex as *const Program), (k.pixel as *const Program).as_ref()) };
         let t = std::time::Instant::now();
         let vs = self.shader(v).ok_or_else(|| format!("{}: no vertex program", v.name))?;
-        let vm = if k.again & 4 != 0 {
+        let vm = if k.probed & 1 != 0 {
             // (A vertex program probed now: `watch::vertex_probing`.)
             crate::watch::vertex_probed(self, v)
         } else if k.record[0] == NO_RECORD {
-            self.module(v)
+            self.module(v, k.editions[0])
         } else {
-            self.variant(v, 0, 0, k.record[0])
+            self.variant(v, k.editions[0], 0, 0, k.record[0])
         };
         let vm = vm.ok_or_else(|| format!("{}: no vertex program", v.name))?;
         // (What lies beyond the near or far plane is drawn with the depth held there.)
@@ -1130,13 +1245,13 @@ impl Programs {
                     flip |= 1 << i;
                 }
             }
-            d.pixel = if k.again & 8 != 0 {
+            d.pixel = if k.probed & 2 != 0 {
                 // (A pixel program probed now: `watch::vertex_probing` names any program.)
                 crate::watch::vertex_probed(self, p)
             } else if missing == 0 && flip == 0 && k.record[1] == NO_RECORD {
-                self.module(p)
+                self.module(p, k.editions[1])
             } else {
-                self.variant(p, missing, flip, k.record[1])
+                self.variant(p, k.editions[1], missing, flip, k.record[1])
             };
             if d.pixel.is_none() {
                 return Err(format!("{}: no pixel program", p.name));

@@ -305,7 +305,7 @@ pub struct Context {
 /// SAFETY: a context moves between threads only as a whole; the addresses in it are the game's.
 unsafe impl Send for Context {}
 
-const NO_KEY: Key = Key { vertex: 0, pixel: 0, blend: [0; 8], mask: 0, colors: [Format::NONE; 8], depth: Format::NONE, topology: Topology::Triangles, lines: false, again: 0, record: [NO_RECORD; 2] };
+const NO_KEY: Key = Key { vertex: 0, pixel: 0, blend: [0; 8], mask: 0, colors: [Format::NONE; 8], depth: Format::NONE, topology: Topology::Triangles, lines: false, editions: [0; 2], probed: 0, record: [NO_RECORD; 2] };
 
 /// # Safety
 /// `a` is readable memory of the game.
@@ -950,16 +950,18 @@ impl Context {
         }
         self.hand_over(VERTEX);
         self.hand_over(PIXEL);
-        for (stage, bit) in [(VERTEX, 1u8), (PIXEL, 2)] {
-            let Some(p) = self.stages[stage].program else {
-                self.key.again &= !bit;
-                continue;
+        let turn = self.counts.draws.wrapping_add(self.core.turn.load(std::sync::atomic::Ordering::Relaxed));
+        for (i, stage) in [VERTEX, PIXEL].into_iter().enumerate() {
+            let e = match self.stages[stage].program {
+                Some(p) if p.asks(turn) => self.core.programs.settle(p, &self.stages[stage].user, self.core),
+                Some(p) => p.edition(),
+                None => 0,
             };
-            if !p.settled() {
-                self.core.programs.settle(p, &self.stages[stage].user, &self.core.space);
+            if let Some(p) = self.stages[stage].program.filter(|_| crate::kinds::on()) {
+                self.core.programs.look_at_kinds(p, e, &self.stages[stage].user, self.core);
             }
-            if p.again() != (self.key.again & bit != 0) {
-                self.key.again ^= bit;
+            if self.key.editions[i] != e {
+                self.key.editions[i] = e;
                 self.key_changed = true;
             }
         }
@@ -1008,14 +1010,9 @@ impl Context {
                 }
             }
         }
-        let probed = crate::watch::vertex_probing(vertex);
-        if probed != (self.key.again & 4 != 0) {
-            self.key.again ^= 4;
-            self.key_changed = true;
-        }
-        let probed = self.stages[PIXEL].program.is_some_and(crate::watch::vertex_probing);
-        if probed != (self.key.again & 8 != 0) {
-            self.key.again ^= 8;
+        let probed = crate::watch::vertex_probing(vertex) as u8 | (self.stages[PIXEL].program.is_some_and(crate::watch::vertex_probing) as u8) << 1;
+        if probed != self.key.probed {
+            self.key.probed = probed;
             self.key_changed = true;
         }
         if (self.wait || self.targets_changed || !self.in_pass) && !self.begin_pass() {
@@ -1301,6 +1298,8 @@ impl Context {
         for f in [&r.front, &r.back] {
             add(u32::from_le_bytes([f.ops[0], f.ops[1], f.ops[2], f.compare]));
         }
+        // (A program made for images of another kind than these draws were worked out with.)
+        add(self.core.programs.changed.load(std::sync::atomic::Ordering::Relaxed));
         more.iter().for_each(|v| add(*v));
         h
     }
@@ -1489,8 +1488,10 @@ impl Context {
                 return true;
             }
         }
-        if !p.settled() {
-            self.core.programs.settle(p, &self.stages[COMPUTE].user, &self.core.space);
+        let turn = self.counts.dispatches.wrapping_add(self.core.turn.load(std::sync::atomic::Ordering::Relaxed));
+        let edition = if p.asks(turn) { self.core.programs.settle(p, &self.stages[COMPUTE].user, self.core) } else { p.edition() };
+        if crate::kinds::on() {
+            self.core.programs.look_at_kinds(p, edition, &self.stages[COMPUTE].user, self.core);
         }
         if !p.seen.load(std::sync::atomic::Ordering::Relaxed) {
             self.core.programs.dispatched(p);
@@ -1499,12 +1500,12 @@ impl Context {
         let pipeline = match probed {
             Some(x) => Made::Now(x),
             None if crate::programs::compute_later() => {
-                if !self.core.programs.want(p) {
+                if !self.core.programs.want(p, edition) {
                     return false;
                 }
-                Made::Later(p)
+                Made::Later(p, edition)
             }
-            None => match self.core.programs.compute(p) {
+            None => match self.core.programs.compute(p, edition) {
                 Some(x) => Made::Now(x),
                 None => return false,
             },

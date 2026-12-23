@@ -178,6 +178,9 @@ impl Arena {
     pub fn kept(&self) -> RwLockReadGuard<'_, Kept> {
         self.kept.read()
     }
+    pub fn try_kept(&self) -> Option<RwLockReadGuard<'_, Kept>> {
+        self.kept.try_read()
+    }
     /// Where the block ends in which an address lies.
     pub fn end(&self, address: u64) -> Option<u64> {
         if !self.has(address) {

@@ -67,7 +67,8 @@ pub struct State {
 #[derive(Clone, Copy)]
 pub enum Made {
     Now(&'static Pipeline),
-    Later(&'static Program),
+    /// The program, and which edition of it.
+    Later(&'static Program, u8),
 }
 
 /// One piece of compute work, with all it needs.
@@ -100,7 +101,7 @@ impl Step {
     pub fn place(&self) -> usize {
         match self.pipeline {
             Some(Made::Now(p)) => p as *const Pipeline as usize,
-            Some(Made::Later(p)) => p as *const Program as usize,
+            Some(Made::Later(p, e)) => p as *const Program as usize + e as usize,
             None => 0,
         }
     }
@@ -113,7 +114,7 @@ impl Step {
         let p = match self.pipeline {
             Some(Made::Now(p)) => Some(p),
             // (One that can't be made: the step is left out.)
-            Some(Made::Later(p)) => match programs.compute(p) {
+            Some(Made::Later(p, e)) => match programs.compute(p, e) {
                 Some(x) => Some(x),
                 None => return,
             },
@@ -612,10 +613,11 @@ pub struct Piece {
 /// So many frames more say how they are parted between the queues (`native beside tell`).
 pub static TELL: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
-/// Jobs the console runs beside its drawing go to the card's queue beside the first (`SOTC_BESIDE=1`, then `native beside on|off`). Off: on an RTX 4090 it
-/// saved 0.05 to 0.1 ms of the plain's 4.2 at best and cost colossus 4 0.4 of 4.2 (2026-12-23). What runs beside the G-buffer
-/// slows both, the near shadow cascades wait for the particles' whole chain, and each parting of the first queue's work costs 8
-/// to 17 us. A card with work of its own to do at the same time may gain more.
+/// Jobs the console runs beside its drawing go to the card's queue beside the first (`SOTC_BESIDE=1`, then `native beside on|off`). Off until it is measured
+/// on a card of its own: with other games on it (RTX 4090, 1440p, 2026-12-23, the same pictures) the best of 120 frames got
+/// faster (the plain 4.02 -> 3.85 ms, colossus 4 3.10 -> 3.02, 12 3.53 -> 3.43), the middle one slower (4.06 -> 4.41, 3.15 -> 3.50,
+/// 3.56 -> 3.74): where one queue waits for the other, another program gets its turn. What runs beside the G-buffer slows both, and each
+/// parting of the first queue's work costs 8 to 17 us.
 pub static BESIDE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Compute work in its new order.

@@ -109,7 +109,7 @@ pub struct Variant {
     pub probe_sets: Vec<(u32, u16, u32)>,
 }
 
-pub use emit::{ANY, How, ImageUse, Reach, Source, Touch};
+pub use emit::{ANY, How, ImageUse, Look, Reach, Source, Touch};
 
 /// A translated program.
 #[derive(Clone, Debug)]

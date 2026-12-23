@@ -114,6 +114,10 @@ impl Copies {
                 }
             }
         }
+        self.word(address)
+    }
+    /// A word where copies of earlier frames went.
+    pub(crate) fn word(&self, address: u64) -> Option<u32> {
         let (to, l) = self.before.range(..=address).next_back()?;
         l.get((address - to) as usize / 4).copied()
     }
@@ -140,9 +144,14 @@ struct Reader<'a> {
 
 impl<'a> Reader<'a> {
     fn read(&self, address: u64, step: u32) -> Option<u32> {
-        if let Some(w) = self.core.space.read(address) {
-            return Some(w);
+        let own = self.core.space.read(address);
+        // (Zeros in the card's kind of memory: what the card copied there the processor doesn't see.)
+        if own.is_some_and(|w| w != 0 || self.core.space.sure(address)) {
+            return own;
         }
+        self.elsewhere(address, step).or(own)
+    }
+    fn elsewhere(&self, address: u64, step: u32) -> Option<u32> {
         let (at, l) = self.last.get();
         if address >= at && address - at < l.len() as u64 * 4 {
             return l.get((address - at) as usize / 4).copied();

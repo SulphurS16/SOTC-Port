@@ -42,13 +42,45 @@ pub(super) fn value(p: &Prov, user: &[u32], read: Read) -> Option<u32> {
     })
 }
 
+/// What a look at an image's T# finds.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Look {
+    /// What the image is.
+    Is(Shape, Class),
+    /// Nothing stands there yet.
+    Empty,
+    /// Its table can't be read at this moment.
+    Unread,
+    /// It depends on what the lanes work out: nothing the processor could follow.
+    Never,
+}
+
+/// Whether the processor can follow a word to where it comes from.
+fn followed(p: &Prov) -> bool {
+    match p {
+        Prov::Unknown | Prov::DynLo(_) | Prov::DynHi(_) => false,
+        Prov::User(_) | Prov::Const(_) => true,
+        Prov::Mem(p, _) | Prov::PtrLo(p, _) | Prov::PtrHi(p, _) => followed_to(p),
+        Prov::Op(_, ab) => followed(&ab.0) && followed(&ab.1),
+    }
+}
+fn followed_to(p: &Ptr) -> bool {
+    match p {
+        Ptr::User(_) => true,
+        Ptr::Mem(p, _) => followed_to(p),
+        Ptr::Abs(_) => false,
+        Ptr::Pair(ab) => followed(&ab.0) && followed(&ab.1),
+    }
+}
+
 impl Source {
-    /// What the image is with a draw's registers: Ok as the program takes it or as it should; Err: its T# can't be read (it
-    /// depends on the lane) or is empty.
-    pub fn look(&self, user: &[u32], read: Read) -> Result<(Shape, Class), bool> {
-        let (Some(w1), Some(w3)) = (value(&self.words[0], user, read), value(&self.words[1], user, read)) else { return Err(false) };
+    /// What the image is with a draw's registers.
+    pub fn look(&self, user: &[u32], read: Read) -> Look {
+        let (Some(w1), Some(w3)) = (value(&self.words[0], user, read), value(&self.words[1], user, read)) else {
+            return if self.words.iter().all(followed) { Look::Unread } else { Look::Never };
+        };
         if w1 >> 20 & 0x3F == 0 || w3 >> 28 < 8 {
-            return Err(true);
+            return Look::Empty;
         }
         let class = match w1 >> 26 & 15 {
             4 => Class::Uint,
@@ -71,11 +103,19 @@ impl Source {
             _ if layered => Shape::D2Array,
             _ => Shape::D2,
         };
-        Ok((shape, class))
+        Look::Is(shape, class)
     }
 }
 
 impl Source {
+    /// Where the second of the T#'s eight words lies with a draw's registers, that word and the fourth (tests).
+    pub fn at(&self, user: &[u32], read: Read) -> (Option<u64>, Option<u32>, Option<u32>) {
+        let at = match &self.words[0] {
+            Prov::Mem(p, at) => pointer(p, user, read).map(|a| a + *at as u64),
+            _ => None,
+        };
+        (at, value(&self.words[0], user, read), value(&self.words[1], user, read))
+    }
     pub(crate) fn put(&self, w: &mut crate::keep::W) {
         crate::keep::put_image(w, &self.image);
         for p in &self.words {

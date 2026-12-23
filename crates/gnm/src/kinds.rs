@@ -1,0 +1,88 @@
+//! Whether programs' images are of the kinds the programs were made for: with `GNM_KINDS=1` every draw's and every dispatch's
+//! images are looked at, settled or not, and `tell` says what was found (`native kinds`). A test, and a slow one.
+
+use crate::Core;
+use crate::programs::{Kind, Program};
+use parking_lot::Mutex;
+use shaders::{Class, Look, Shape};
+use std::collections::BTreeMap;
+use std::sync::OnceLock;
+
+#[derive(Default)]
+struct Seen {
+    fits: u64,
+    /// Seen as something else than the program was made for, how often.
+    others: Vec<((Shape, Class), u64)>,
+    empty: u64,
+    /// Its description can't be read (it depends on the lane, or its table isn't there).
+    unread: u64,
+    /// The program counted as settled when a draw found this image empty or not what it was taken for.
+    late: u64,
+    /// Where one lay that was empty or couldn't be read, and what stood there: the first and the last.
+    example: [String; 2],
+}
+
+static SEEN: Mutex<BTreeMap<(String, u32), Seen>> = Mutex::new(BTreeMap::new());
+
+pub fn on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("GNM_KINDS").is_ok_and(|v| v == "1"))
+}
+
+/// One draw's or dispatch's images, and what the edition of the program it takes was made for.
+pub fn look(p: &Program, sources: &[shaders::Source], made: &[Kind], user: &[u32], core: &Core) {
+    let tables = core.tables();
+    let read = |a: u64| tables.word(a);
+    if sources.iter().any(|x| x.look(user, &read) == Look::Unread) && tables.busy() {
+        return;
+    }
+    let mut l = SEEN.lock();
+    for x in sources {
+        let r = x.image.resource;
+        let is = made.iter().find(|i| i.0 == r).map_or((x.image.shape, x.image.class), |i| (i.1, i.2));
+        let s = l.entry((p.name.clone(), r)).or_default();
+        let bad = match x.look(user, &read) {
+            Look::Is(shape, class) if (shape, class) == is => {
+                s.fits += 1;
+                false
+            }
+            Look::Is(shape, class) => {
+                let k = (shape, class);
+                match s.others.iter_mut().find(|o| o.0 == k) {
+                    Some(o) => o.1 += 1,
+                    None => s.others.push((k, 1)),
+                }
+                true
+            }
+            Look::Empty => {
+                s.empty += 1;
+                true
+            }
+            Look::Unread => {
+                s.unread += 1;
+                false
+            }
+            Look::Never => false,
+        };
+        s.late += (bad && p.settled()) as u64;
+        if s.empty + s.unread > 0 && s.fits == 0 {
+            let (at, w1, w3) = x.at(user, &read);
+            let e = format!("{} {} {} registers {:x?}", at.map_or("?".into(), |a| format!("{a:#x}")), w1.map_or("?".into(), |v| format!("{v:08x}")), w3.map_or("?".into(), |v| format!("{v:08x}")), user);
+            if s.example[0].is_empty() {
+                s.example[0] = e.clone();
+            }
+            s.example[1] = e;
+        }
+    }
+}
+
+/// What was found: a line for each image that wasn't always there as its program takes it.
+pub fn tell() -> Vec<String> {
+    let l = SEEN.lock();
+    let mut v = vec![format!("{} images of programs looked at", l.len())];
+    for ((name, r), s) in l.iter().filter(|x| !x.1.others.is_empty() || x.1.empty > 0 || x.1.unread > 0) {
+        let what = if !s.others.is_empty() { "OTHER" } else if s.empty > 0 && s.fits == 0 { "never seen" } else if s.empty > 0 { "at times empty" } else { "not readable" };
+        v.push(format!("{what}: {name} image {r}: fits {}, as {:?}, empty {}, not readable {}, after it was settled {}; {}", s.fits, s.others, s.empty, s.unread, s.late, if s.fits == 0 { s.example.join(" ... ") } else { String::new() }));
+    }
+    v
+}

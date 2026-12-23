@@ -8,6 +8,7 @@ pub mod context;
 pub mod crew;
 pub mod frames;
 pub mod generated;
+pub mod kinds;
 pub mod order;
 pub mod programs;
 pub mod sharp;
@@ -40,6 +41,47 @@ pub struct Core {
     /// Lists that have been played, for their memory.
     tapes: parking_lot::Mutex<Vec<tape::Tape>>,
     pub programs: &'static programs::Programs,
+    /// Goes up with each frame: which draws' images are looked at now and then (`programs::Program::asks`).
+    pub turn: std::sync::atomic::AtomicU32,
+}
+
+/// What stands in the game's tables, for one draw's look at them.
+pub struct Tables<'a> {
+    core: &'a Core,
+    copies: std::cell::OnceCell<Option<parking_lot::MutexGuard<'a, order::Copies>>>,
+    busy: std::cell::Cell<bool>,
+}
+impl Tables<'_> {
+    /// A word as programs find it, as far as the processor can know. The game fills materials' tables and the frame's by a small
+    /// program of the card's: the processor's own memory has zeros there or nothing, but what was copied is known (`order::Copies`),
+    /// and so are blocks that never change (`arena::Kept`). (Looked at without these, a fog volume passed for a flat picture for good
+    /// where no earlier run knew better: a black world at a player's first start, 2026-12-23.)
+    pub fn word(&self, a: u64) -> Option<u32> {
+        let own = self.core.space.read(a);
+        if own.is_some_and(|w| w != 0 || self.core.space.sure(a)) {
+            return own;
+        }
+        // (Nobody waits here: while the frame before is put in order, its tables are looked at at a later draw.)
+        let Some(copies) = self.copies.get_or_init(|| self.core.copies.try_lock()) else {
+            self.busy.set(true);
+            return own;
+        };
+        copies
+            .word(a)
+            .or_else(|| {
+                let Some(kept) = self.core.arena.try_kept() else {
+                    self.busy.set(true);
+                    return None;
+                };
+                let (at, l) = kept.range(..=a).next_back()?;
+                l.get((a - at) as usize / 4).copied()
+            })
+            .or(own)
+    }
+    /// Whether something couldn't be asked just now.
+    pub fn busy(&self) -> bool {
+        self.busy.get()
+    }
 }
 
 impl Core {
@@ -58,6 +100,7 @@ impl Core {
             scratch: Default::default(),
             tapes: Default::default(),
             programs: programs::Programs::new(g),
+            turn: Default::default(),
         })))
     }
 
@@ -69,6 +112,9 @@ impl Core {
             let card = self.arena.take(&self.space, frames::CARD * 2).filter(|_| std::env::var("SOTC_CARD_RING").map_or(true, |v| v != "0"));
             frames::Frames::new(self.g, &self.space, small, large, avoid, card)
         });
+    }
+    pub fn tables(&self) -> Tables<'_> {
+        Tables { core: self, copies: Default::default(), busy: Default::default() }
     }
     #[inline]
     pub fn frames(&self) -> Option<&frames::Frames> {
@@ -119,6 +165,7 @@ impl Core {
 
     /// A frame has ended: what was given back long enough ago goes.
     pub fn frame(&self) {
+        self.turn.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.textures.frame();
         self.arena.frame();
         self.g.collect();

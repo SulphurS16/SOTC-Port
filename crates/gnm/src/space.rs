@@ -2,7 +2,7 @@
 //! the globals (see `shaders`), the recording asks here.
 
 use gpu::{Buffer, Gpu};
-use std::sync::atomic::{AtomicPtr, Ordering::*};
+use std::sync::atomic::{AtomicPtr, AtomicU64, Ordering::*};
 
 /// A stretch of the game's addresses and the buffer that holds it.
 pub struct Region {
@@ -31,6 +31,9 @@ pub struct Space {
     windows: [AtomicPtr<Region>; shaders::WINDOWS as usize],
     /// Windows the game's own addresses will need.
     kept: std::ops::RangeInclusive<usize>,
+    /// Memory of the card's that the game keeps a copy of in the processor's: where it begins, where the copy does, how many bytes
+    /// (`mirror`).
+    mirror: [AtomicU64; 3],
     _nothing: Option<Buffer>,
 }
 
@@ -45,7 +48,7 @@ impl Space {
         // Windows without memory: 4 GiB of nothing, and some more for what begins near their end.
         let nothing = g.nothing((4 << 30) + (64 << 20));
         let probes = g.readback_buffer(64 << 10)?;
-        let s = Space { globals, probes, windows: [const { AtomicPtr::new(std::ptr::null_mut()) }; shaders::WINDOWS as usize], kept, _nothing: nothing };
+        let s = Space { globals, probes, windows: [const { AtomicPtr::new(std::ptr::null_mut()) }; shaders::WINDOWS as usize], kept, mirror: Default::default(), _nothing: nothing };
         for w in 0..shaders::WINDOWS {
             match &s._nothing {
                 Some(b) => s.row(w, b.address, b.address + b.size),
@@ -98,6 +101,19 @@ impl Space {
         }
     }
 
+    /// The game keeps what stands from `card` on (in its card's kind of memory, filled by a program of the card's) at `own` as well:
+    /// words there are read from its copy.
+    pub fn mirror(&self, card: u64, own: u64, bytes: u64) {
+        self.mirror[0].store(card, Relaxed);
+        self.mirror[1].store(own, Relaxed);
+        self.mirror[2].store(bytes, Release);
+    }
+    fn mirrored(&self, address: u64) -> Option<u64> {
+        let n = self.mirror[2].load(Acquire);
+        let at = address.wrapping_sub(self.mirror[0].load(Relaxed));
+        (at < n).then(|| self.mirror[1].load(Relaxed) + at)
+    }
+
     /// A word as the card will see it, where the processor can read it too.
     pub fn read(&self, address: u64) -> Option<u32> {
         let p = self.windows[(address >> 32) as usize % shaders::WINDOWS as usize].load(Acquire);
@@ -106,7 +122,10 @@ impl Space {
         let there = match r.twin {
             Twin::No => false,
             Twin::Same | Twin::Shared => true,
-            Twin::Where(f) => f(address),
+            Twin::Where(f) => match self.mirrored(address) {
+                Some(a) => return self.read(a),
+                None => f(address),
+            },
         };
         // SAFETY: memory of this process, by what the region says.
         (there && address & 3 == 0 && address.wrapping_sub(r.base) < r.buffer.size).then(|| unsafe { std::ptr::read_volatile(address as *const u32) })
@@ -117,6 +136,14 @@ impl Space {
         let p = self.windows[(address >> 32) as usize % shaders::WINDOWS as usize].load(Acquire);
         // SAFETY: regions live as long as the program.
         unsafe { p.as_ref() }.is_some_and(|r| matches!(r.twin, Twin::Shared))
+    }
+
+    /// Whether what the processor reads at an address is what the card finds there. Not so in the card's kind of the game's memory:
+    /// where the card wrote, the processor's has something else, mostly zeros.
+    pub fn sure(&self, address: u64) -> bool {
+        let p = self.windows[(address >> 32) as usize % shaders::WINDOWS as usize].load(Acquire);
+        // SAFETY: regions live as long as the program.
+        unsafe { p.as_ref() }.is_some_and(|r| matches!(r.twin, Twin::Shared | Twin::Same) || self.mirrored(address).is_some())
     }
 
     /// The buffer that holds an address, and where in it.
