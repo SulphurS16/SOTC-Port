@@ -415,9 +415,8 @@ impl Tape {
                 Op::Carry => c.barriers(),
                 Op::Other(i) => {
                     (self.others[*i as usize])(c);
-                    if inside.is_none() {
-                        raster = None;
-                    }
+                    // (Inside a pass too: draws the card makes commands for set their own state, `draw_generated`.)
+                    raster = None;
                 }
                 Op::State => {}
             }

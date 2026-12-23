@@ -7,6 +7,7 @@ pub mod arena;
 pub mod context;
 pub mod crew;
 pub mod frames;
+pub mod generated;
 pub mod order;
 pub mod programs;
 pub mod sharp;

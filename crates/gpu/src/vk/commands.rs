@@ -13,9 +13,9 @@ pub(crate) struct Recorder {
 }
 
 pub struct Commands {
-    gpu: &'static Gpu,
+    pub(crate) gpu: &'static Gpu,
     r: Option<Recorder>,
-    cmd: vk::CommandBuffer,
+    pub(crate) cmd: vk::CommandBuffer,
     images: Vec<vk::ImageMemoryBarrier2<'static>>,
     /// Stages and accesses of memory barriers asked for since the last `barriers`.
     memory: vk::MemoryBarrier2<'static>,
@@ -239,7 +239,13 @@ impl Commands {
 
     /// Asks for the results of one kind of access to buffers to be seen by another.
     pub fn buffers(&mut self, from: Access, to: Access) {
-        let ((s0, a0, _), (s1, a1, _)) = (of(from), of(to));
+        let ((s0, a0, _), (mut s1, mut a1, _)) = (of(from), of(to));
+        // (Where the device makes commands itself from lists, it reads them as indirect arguments are read, in a stage of its
+        // own.)
+        if self.gpu.caps.generated && s1.contains(vk::PipelineStageFlags2::DRAW_INDIRECT) {
+            s1 |= vk::PipelineStageFlags2::from_raw(super::generated::PREPROCESS_STAGE);
+            a1 |= vk::AccessFlags2::from_raw(super::generated::PREPROCESS_READ);
+        }
         self.memory.src_stage_mask |= s0;
         self.memory.src_access_mask |= a0 & WRITES;
         self.memory.dst_stage_mask |= s1;

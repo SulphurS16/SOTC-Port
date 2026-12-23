@@ -1,0 +1,55 @@
+// Turns one pass's templates, which the processor wrote as the pass was recorded, into the lists the card makes its commands
+// from (gnm::generated): for each group of buckets alike but for their programs an entry for each bucket that has something to
+// draw, in the buckets' order, with how many draws it has; and how many entries each group's list holds. One group a work group.
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference_uvec2 : require
+layout(local_size_x = 64) in;
+// A template: the entry (ENTRY words, the last one the most draws it may have), then the address of its bucket's counter.
+const uint ENTRY = 44u;
+const uint TEMPLATE = 46u;
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer Words { uint w[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer Counter { uint n; };
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer Out { uint w[]; };
+// groups: how many there are, then for each its first template and how many it has (the templates lie group after group).
+layout(push_constant) uniform Told { uvec2 templates, groups, entries, counts; } t;
+shared uint sums[64];
+
+void main() {
+    Words groups = Words(t.groups);
+    uint g = gl_WorkGroupID.x;
+    if (g >= groups.w[0]) return;
+    uint first = groups.w[1u + 2u * g], members = groups.w[2u + 2u * g];
+    uint lane = gl_LocalInvocationID.x;
+    Words tp = Words(t.templates);
+    Out dst = Out(t.entries);
+    uint done = 0u;
+    for (uint at = 0u; at < members; at += 64u) {
+        uint i = first + at + lane;
+        uint n = 0u;
+        if (at + lane < members) {
+            uvec2 c = uvec2(tp.w[i * TEMPLATE + ENTRY], tp.w[i * TEMPLATE + ENTRY + 1u]);
+            n = min(Counter(c).n, tp.w[i * TEMPLATE + ENTRY - 1u]);
+        }
+        // Its place: after the entries of the group's buckets before it that draw something.
+        uint mine = n > 0u ? 1u : 0u;
+        sums[lane] = mine;
+        barrier();
+        for (uint s = 1u; s < 64u; s <<= 1u) {
+            uint v = lane >= s ? sums[lane - s] : 0u;
+            barrier();
+            sums[lane] += v;
+            barrier();
+        }
+        uint before = sums[lane] - mine;
+        uint all = sums[63];
+        barrier();
+        if (n > 0u) {
+            uint to = (first + done + before) * ENTRY;
+            for (uint k = 0u; k < ENTRY - 1u; k++) dst.w[to + k] = tp.w[i * TEMPLATE + k];
+            dst.w[to + ENTRY - 1u] = n;
+        }
+        done += all;
+    }
+    if (lane == 0u) Out(t.counts).w[g] = done;
+}

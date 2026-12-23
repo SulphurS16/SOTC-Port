@@ -9,11 +9,11 @@
 //! (`shaders::Variant::record`).
 
 use super::calls::{self, of};
-use super::own::{GATHER, address};
+use super::own::{COMPACT, GATHER, address};
 use super::patch::{base, own, rd, wr};
 use super::core;
 use gnm::shaders::{How, Touch};
-use gnm::context::{Counted, Prepared};
+use gnm::context::{Counted, GeneratedPass, Lists, Prepared};
 use parking_lot::Mutex;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering::*};
@@ -72,6 +72,9 @@ struct Bucket {
     materials: Mutex<Vec<(u64, u64, u64)>>,
     /// For each pass what its draws need, and under which circumstances that holds.
     prepared: [Mutex<Option<(u64, Prepared)>>; PASSES],
+    /// For each pass how often that was worked out (the templates of commands the card makes itself are written from it
+    /// when the frame's buckets are planned, `plan`, and hold if it wasn't worked out anew since).
+    generation: [AtomicU64; PASSES],
 }
 
 #[derive(Default)]
@@ -104,8 +107,11 @@ struct Pass {
     buckets: Vec<(&'static Bucket, u32, u32, u64)>,
     draws: u64,
     records: u64,
+    /// Where the card makes the commands of its buckets itself (`gnm::generated`): its templates, written from what each
+    /// bucket was last drawn with, and each bucket's `generation` then.
+    generated: Option<(GeneratedPass, Vec<u64>)>,
 }
-static PLAN: [Mutex<Pass>; PASSES] = [const { Mutex::new(Pass { epoch: 0, buckets: Vec::new(), draws: 0, records: 0 }) }; PASSES];
+static PLAN: [Mutex<Pass>; PASSES] = [const { Mutex::new(Pass { epoch: 0, buckets: Vec::new(), draws: 0, records: 0, generated: None }) }; PASSES];
 
 /// Culling recorded by the job under way: the section, where the answer lies, for which pass and of which kind.
 static ANSWERS: Mutex<Vec<(u64, u64, usize, usize)>> = Mutex::new(Vec::new());
@@ -227,7 +233,7 @@ unsafe fn take(section: u64) -> Result<(), String> {
                             c.programs.ahead(p);
                         }
                     }
-                    kind.buckets.push(Box::leak(Box::new(Bucket { state, materials: Default::default(), prepared: [const { Mutex::new(None) }; PASSES] })));
+                    kind.buckets.push(Box::leak(Box::new(Bucket { state, materials: Default::default(), prepared: [const { Mutex::new(None) }; PASSES], generation: [const { AtomicU64::new(0) }; PASSES] })));
                 }
                 let mut l = kind.buckets[b as usize].materials.lock();
                 if !l.iter().any(|x| x.0 == section) {
@@ -329,6 +335,7 @@ fn plan(params: u64, epoch: u64, l: &[(u64, u64, usize, usize)], passes: std::op
     for p in &mut plans {
         p.epoch = epoch;
         p.buckets.clear();
+        p.generated = None;
     }
     let Some(w) = w.as_ref() else { return Ok(()) };
     if l.is_empty() {
@@ -413,6 +420,57 @@ fn plan(params: u64, epoch: u64, l: &[(u64, u64, usize, usize)], passes: std::op
         let words = [bits[0], bits[1], f[0], f[1], b[0], b[1], t[0], t[1], counts[0], counts[1], draws[0], draws[1], records[0], records[1], s.fragments, kind as u32];
         x.run("static draws", p, &words, [s.fragments.div_ceil(32 * 64), 1, 1], &[read, touches[0], touches[1], touches[2]]);
     }
+    // Where the card makes the commands of the buckets itself (`gnm::generated`): each pass's lists, from templates written
+    // now, once the counts are in. (Here, in the list of the culling, and not when the pass is recorded: this list may go to the
+    // card before that, with the frame before, 2026-12-23. The templates come from what each bucket was drawn with last;
+    // `draw_pass` checks that it still holds.)
+    if gnm::generated::on(c.g) && !trial::on() {
+        if let Some(cp) = COMPACT.pipeline() {
+            // (After all of them: steps the game doesn't part by a wait run side by side, `gnm::order`.)
+            x.barrier();
+            // (Trial: `SOTC_GENERATED_PASSES=MASK`, hexadecimal: only the passes whose bits are set.)
+            static MASK: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+            let mask = *MASK.get_or_init(|| std::env::var("SOTC_GENERATED_PASSES").ok().and_then(|v| u64::from_str_radix(v.trim_start_matches("0x"), 16).ok()).unwrap_or(u64::MAX));
+            for (k, plan) in plans.iter_mut().enumerate().filter(|(k, p)| !p.buckets.is_empty() && mask >> (passes.start + k) & 1 != 0) {
+                let pass = passes.start + k;
+                let n = plan.buckets.len() as u64;
+                let (Some(templates), Some(groups), Some(entries), Some(counts)) = (
+                    frames.take(n * gnm::generated::TEMPLATE_WORDS as u64 * 4, 16),
+                    frames.take((1 + 2 * n) * 4, 16),
+                    frames.take_written(n * gnm::gpu::GENERATED_ENTRY as u64, 16),
+                    frames.take_written(n * 4, 16),
+                ) else {
+                    break;
+                };
+                // (How many entries each list has: none until the card's program has run, as the buckets' counters, should the
+                // pass be drawn before its culling.)
+                // SAFETY: memory of this frame, ours alone.
+                unsafe { std::ptr::write_bytes(counts as *mut u8, 0, n as usize * 4) };
+                let lists = Lists { templates, groups, entries, counts, n: n as u32 };
+                let mut list = Vec::with_capacity(n as usize);
+                let mut generations = Vec::with_capacity(n as usize);
+                for &(b, first, most, count) in &plan.buckets {
+                    let p = b.prepared[pass].lock();
+                    let Some((_, x)) = p.as_ref() else { break };
+                    generations.push(b.generation[pass].load(Relaxed));
+                    list.push((x.clone(), Counted { draws: plan.draws + first as u64 * 20, count, records: plan.records + first as u64 * 8, most, indices: (b.state.indices as u64) << 32, wide: b.state.wide }));
+                }
+                if list.len() != plan.buckets.len() {
+                    // (A bucket never drawn yet: one by one this frame.)
+                    continue;
+                }
+                let refs: Vec<(&Prepared, &Counted)> = list.iter().map(|(p, d)| (p, d)).collect();
+                // (Sets of pipelines of its own for each pass: shared, the main view's passes lost the device, 2026-12-23.)
+                let Some(made) = gnm::context::generated_pass(c, &lists, &refs, pass as u64 + 1) else { continue };
+                let (Some(t), Some(g), Some(e), Some(k)) = (address(templates), address(groups), address(entries), address(counts)) else { continue };
+                let read = Touch::Memory { from: counts_at, to: counts_at + counter as u64 * 4, how: How::Read };
+                let written = Touch::Memory { from: entries, to: entries + n * gnm::gpu::GENERATED_ENTRY as u64, how: How::Written };
+                let sizes = Touch::Memory { from: counts, to: counts + n * 4, how: How::Written };
+                x.run("static commands", cp, &[t[0], t[1], g[0], g[1], e[0], e[1], k[0], k[1]], [n as u32, 1, 1], &[read, written, sizes]);
+                plan.generated = Some((made, generations));
+            }
+        }
+    }
     x.barrier();
     if trial::on() {
         trial::copy(x, counts_at, counter, order, epoch);
@@ -483,7 +541,7 @@ extern "sysv64" fn draw_pass(_world: u64, list: u64, params: u64, pass: u64) {
         // (The job that records the culling comes first: on the console this waits for the card as well.)
         let wait: extern "sysv64" fn(u64, u64, u64, u32, u8) = std::mem::transmute(base() + 0x35590);
         wait(rd(base() + 0x2ea4718), rd(entry), 1, 0, 1);
-        let plan = PLAN[pass as usize].lock();
+        let mut plan = PLAN[pass as usize].lock();
         if plan.epoch != EPOCH.load(Relaxed) {
             return;
         }
@@ -499,6 +557,12 @@ extern "sysv64" fn draw_pass(_world: u64, list: u64, params: u64, pass: u64) {
         let Some(now) = of(rc).map(|c| c.circumstances(&[technique, masks[0], masks[1], set[0], set[1], set[2], set[3], set[4], set[5], set[6], set[7], set[8]])) else { return };
         let mut made = 0;
         let trying = trial::on();
+        // (Where the card makes the commands itself: the buckets' needs gathered first, drawn after in one go, if none was
+        // worked out anew since their templates were written.)
+        let generated = if trying || !gnm::generated::on(core().g) { None } else { plan.generated.take() };
+        let generating = generated.is_some();
+        let mut held = true;
+        let mut gathered: Vec<(Prepared, Counted)> = Vec::new();
         for &(b, first, most, count) in &plan.buckets {
             if trying && trial::empty(pass as usize, b) {
                 continue;
@@ -519,22 +583,29 @@ extern "sysv64" fn draw_pass(_world: u64, list: u64, params: u64, pass: u64) {
                     c.stencil_ref(v[0], v[1]);
                 }
                 made += 1;
+                held = false;
                 let Some((x, settled)) = c.prepare() else { continue };
                 // (A program whose images may still turn out to be others is asked again.)
                 *p = Some((if settled { now } else { !now }, x));
+                b.generation[pass as usize].fetch_add(1, Relaxed);
+            }
+            let d = Counted { draws: plan.draws + first as u64 * 20, count, records: plan.records + first as u64 * 8, most, indices: (b.state.indices as u64) << 32, wide: b.state.wide };
+            if generating {
+                if let Some((_, x)) = p.as_ref() {
+                    gathered.push((x.clone(), d));
+                }
+                continue;
             }
             let (Some((_, x)), Some(c)) = (p.as_ref(), of(rc)) else { continue };
-            c.draw_counted(
-                x,
-                &Counted {
-                    draws: plan.draws + first as u64 * 20,
-                    count,
-                    records: plan.records + first as u64 * 8,
-                    most,
-                    indices: (b.state.indices as u64) << 32,
-                    wide: b.state.wide,
-                },
-            );
+            c.draw_counted(x, &d);
+        }
+        if let (Some((made, generations)), Some(c)) = (generated, of(rc)) {
+            let unchanged = held && generations.len() == plan.buckets.len() && plan.buckets.iter().zip(&generations).all(|(x, g)| x.0.generation[pass as usize].load(Relaxed) == *g);
+            if !(unchanged && c.draw_generated(made)) {
+                for (p, d) in &gathered {
+                    c.draw_counted(p, d);
+                }
+            }
         }
         // (The engine's own memory of the index buffer holds no longer.)
         wr(rc + 0x1C0, 0u64);
@@ -547,7 +618,8 @@ extern "sysv64" fn draw_pass(_world: u64, list: u64, params: u64, pass: u64) {
                 let pipelines = l.iter().map(|x| x.0).collect::<std::collections::HashSet<_>>().len();
                 let with_raster = l.iter().collect::<std::collections::HashSet<_>>().len();
                 let changes = l.windows(2).filter(|w| w[0].0 != w[1].0).count();
-                crate::info!("native: static pass {pass:#x}: {} prepared, {pipelines} pipelines ({with_raster} with their raster states), {changes} changes of pipeline", l.len());
+                let groups = plan.buckets.iter().filter_map(|x| x.0.prepared[pass as usize].lock().as_ref().map(|p| p.1.group())).collect::<std::collections::HashSet<_>>().len();
+                crate::info!("native: static pass {pass:#x}: {} prepared, {pipelines} pipelines ({with_raster} with their raster states), {changes} changes of pipeline, {groups} groups alike but for their programs", l.len());
             }
             // (How many of them the card found something for: its counters copied where the processor can read them.)
             let counters: Vec<(&'static gnm::gpu::Buffer, u64)> = plan.buckets.iter().filter_map(|x| core().space.find(x.3)).collect();

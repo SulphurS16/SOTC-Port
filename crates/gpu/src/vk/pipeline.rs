@@ -191,11 +191,16 @@ impl Gpu {
         Ok(Part { gpu: self, raw: self.make(d, Some(Lib::FRAGMENT_OUTPUT_INTERFACE))? })
     }
     /// One pipeline of the four kinds of part, there at once. (Not kept in the cache for the next run: joining again costs
-    /// microseconds, and with every pipeline joined the cache grew to gigabytes.)
-    pub fn join(&'static self, parts: [Arc<Part>; 4]) -> Result<Pipeline, String> {
+    /// microseconds, and with every pipeline joined the cache grew to gigabytes.) `bindable`: it may be in a set of pipelines
+    /// the device changes between itself (`Caps::generated`).
+    pub fn join(&'static self, parts: [Arc<Part>; 4], bindable: bool) -> Result<Pipeline, String> {
         let raw = parts.each_ref().map(|p| p.raw);
         let mut l = vk::PipelineLibraryCreateInfoKHR::default().libraries(&raw);
-        let info = [vk::GraphicsPipelineCreateInfo::default().layout(self.layout).push_next(&mut l)];
+        let mut f2 = vk::PipelineCreateFlags2CreateInfoKHR::default().flags(vk::PipelineCreateFlags2KHR::from_raw(super::generated::BINDABLE));
+        let mut info = [vk::GraphicsPipelineCreateInfo::default().layout(self.layout).push_next(&mut l)];
+        if bindable && self.caps.generated {
+            info[0] = info[0].push_next(&mut f2);
+        }
         // SAFETY: plain object creation.
         let p = unsafe { self.dev.create_graphics_pipelines(vk::PipelineCache::null(), &info, None) }.map_err(|e| format!("joined pipeline: {}", e.1))?;
         Ok(Pipeline { gpu: self, raw: p[0], compute: false, parts: parts.into() })
@@ -274,7 +279,7 @@ impl Gpu {
         let cache = if self.binaries.is_some() { vk::PipelineCache::null() } else { self.caches[shard] };
         // SAFETY: the create info above.
         let next = unsafe { &raw mut (*at).p_next };
-        let mut run = move |extra: u64| {
+        let run = move |extra: u64| {
             // SAFETY: the create info above, alive through the call.
             let mut i = unsafe { *at };
             let mut f2 = vk::PipelineCreateFlags2CreateInfoKHR::default().flags(vk::PipelineCreateFlags2KHR::from_raw(i.flags.as_raw() as u64 | extra));
@@ -286,6 +291,9 @@ impl Gpu {
             unsafe { self.dev.create_graphics_pipelines(cache, &[i], None) }.map(|p| p[0]).map_err(|e| e.1)
         };
         let t = std::time::Instant::now();
+        // (A pipeline that may be in a set the device changes between itself: a flag of the second kind.)
+        let bindable = if d.bindable && part.is_none() && self.caps.generated { super::generated::BINDABLE } else { 0 };
+        let mut run = move |extra: u64| run(extra | bindable);
         let p = match &self.binaries {
             // SAFETY: as above.
             Some(b) => unsafe { b.made(at as *const std::ffi::c_void, next, &mut run) },

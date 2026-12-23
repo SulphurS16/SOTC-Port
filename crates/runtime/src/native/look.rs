@@ -99,8 +99,11 @@ pub fn control(line: &str) {
         Some("times") => TIMES.store(1, Relaxed),
         // What a frame takes the card as it really runs, pass by pass and level by level, for a few frames, into levels.txt.
         Some("levels") => {
-            // (`levels frame`: only where each frame begins and ends, which holds nothing up.)
-            gnm::trail::COARSE.store(w.next() == Some("frame"), Relaxed);
+            // (`levels frame`: only where each frame begins and ends, which holds nothing up; `levels N`: N frames, 4 if not
+            // said, at most 64.)
+            let next = w.next();
+            gnm::trail::COARSE.store(next == Some("frame"), Relaxed);
+            LEVELS.store(next.and_then(|n| n.parse().ok()).unwrap_or(4u32).clamp(1, 64), Relaxed);
             WHOLE.store(1, Relaxed);
         }
         // What the levels of one frame's compute work wait for, into order.txt.
@@ -117,6 +120,17 @@ pub fn control(line: &str) {
             before(&p, &n);
         }
         // without decals|on: parts of the frame left out to measure what they cost (tests only); `on`: all back.
+        // generated on|off: the static world's buckets drawn by commands the card makes itself, where it can (`gnm::generated`),
+        // or one by one as before.
+        Some("generated") => {
+            let next = w.next();
+            if next == Some("show") {
+                return gnm::generated::SHOW.store(1, Relaxed);
+            }
+            let on = next != Some("off");
+            gnm::generated::ON.store(on, Relaxed);
+            crate::info!("native: the static world's buckets {}", if on && core().g.caps.generated { "by commands the card makes itself" } else { "one by one" });
+        }
         Some("without") => match w.next() {
             Some("decals") => super::decals::OFF.store(true, Relaxed),
             Some("empty") => super::statics::TRIAL.store(true, Relaxed),
@@ -207,13 +221,14 @@ pub fn order() {
 }
 
 static WHOLE: AtomicU32 = AtomicU32::new(0);
+/// How many frames `levels` takes.
+static LEVELS: AtomicU32 = AtomicU32::new(4);
 /// At a frame's end: times of frames as they ran, begun with a whole one.
 pub fn whole(submission: u64) {
-    const N: u32 = 4;
     match WHOLE.load(Relaxed) {
         0 => {}
         1 => {
-            gnm::trail::WHOLE.store(N, Relaxed);
+            gnm::trail::WHOLE.store(LEVELS.load(Relaxed), Relaxed);
             WHOLE.store(2, Relaxed);
         }
         _ if gnm::trail::WHOLE.load(Relaxed) > 0 => {}

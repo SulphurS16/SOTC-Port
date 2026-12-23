@@ -7,7 +7,7 @@ use crate::Core;
 use crate::programs::{Key, NO_RECORD, Planned, Program};
 use crate::textures::Texture;
 use crate::tape::{Begun, Made, State, Step, Tape, What};
-use gpu::{Access, Commands, Compare, Format, Load, Pipeline, RasterState, Rect, Region, StencilFace, Topology, Viewport};
+use gpu::{Access, Buffer, Commands, Compare, Format, Load, Pipeline, RasterState, Rect, Region, StencilFace, Topology, Viewport};
 use shaders::{How, Touch};
 use std::sync::Arc;
 
@@ -96,6 +96,118 @@ pub struct Counted {
     pub wide: bool,
 }
 
+/// One pass's lists of commands the card makes itself (`generated`), taken when its buckets were planned: the templates and
+/// the table of groups the processor writes (`Context::draw_generated`), the entries and their counts the caller's program
+/// writes from them on the card once it has culled. The game's addresses; room for `n` buckets.
+#[derive(Clone, Copy, Debug)]
+pub struct Lists {
+    pub templates: u64,
+    pub groups: u64,
+    pub entries: u64,
+    pub counts: u64,
+    pub n: u32,
+}
+
+/// A bucket drawn on its own where its group's set can't be had (`Context::draw_generated`).
+struct One {
+    pipeline: &'static Planned,
+    words: [u32; 32],
+    index: (&'static Buffer, u64, bool),
+    draws: (&'static Buffer, u64),
+    count: (&'static Buffer, u64),
+    most: u32,
+}
+
+/// Buckets alike but for their programs: one list of entries, one set of pipelines.
+struct Generated {
+    set: &'static crate::generated::Set,
+    /// Places of the set the entries may name: below this.
+    upto: u32,
+    raster: RasterState,
+    /// The device's addresses of the list and of the word that says how many entries it has.
+    entries: u64,
+    count: u64,
+    members: u32,
+    most: u32,
+    ones: Vec<One>,
+}
+
+/// A pass's buckets made ready to be drawn by commands the card makes itself (`generated_pass`, `Context::draw_generated`).
+pub struct GeneratedPass {
+    groups: Vec<Generated>,
+    lists: Lists,
+    buckets: usize,
+}
+
+/// Writes the templates of a pass's buckets and the table of their groups into `lists`, where its program (`compact.comp`,
+/// recorded by the caller right after the culling, in the same list of commands) turns them into the card's lists: each
+/// bucket's `Prepared` and draws, in their order. Groups of buckets alike in everything but their programs, in the order they
+/// first come. None: not to be had (the device can't, it is switched off, or something is missing).
+/// `own`: what tells the caller's passes apart; each has sets of its own.
+pub fn generated_pass(core: &Core, lists: &Lists, buckets: &[(&Prepared, &Counted)], own: u64) -> Option<GeneratedPass> {
+    use crate::generated::TEMPLATE_WORDS;
+    if !crate::generated::on(core.g) || buckets.is_empty() || buckets.len() > lists.n as usize {
+        return None;
+    }
+    let find = |a: u64| core.space.find(a);
+    let ((eb, eat), (cb, cat)) = (find(lists.entries)?, find(lists.counts)?);
+    let (entries, counts) = (eb.address + eat, cb.address + cat);
+    let mut order: Vec<(u64, Vec<usize>)> = vec![];
+    for (i, (p, _)) in buckets.iter().enumerate() {
+        let g = p.group() ^ own.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        match order.iter_mut().find(|x| x.0 == g) {
+            Some(x) => x.1.push(i),
+            None => order.push((g, vec![i])),
+        }
+    }
+    let mut groups = Vec::with_capacity(order.len());
+    let mut t = 0usize;
+    let table = lists.groups as *mut u32;
+    for (k, (g, members)) in order.iter().enumerate() {
+        let head = buckets[members[0]].0;
+        let set = crate::generated::set(*g, head.pipeline.has_pixel());
+        let (mut upto, mut most, first) = (0u32, 0u32, t);
+        let mut ones = Vec::with_capacity(members.len());
+        for &i in members {
+            let (p, d) = buckets[i];
+            let ((b, at), (n, n_at), (r, r_at), (ib, iat)) = (find(d.draws)?, find(d.count)?, find(d.records)?, find(d.indices)?);
+            let place = set.place(p.pipeline)?;
+            upto = upto.max(place + 1);
+            most = most.max(d.most);
+            let mut words = [0u32; 32];
+            let mut u = p.user[0];
+            if p.record != NO_RECORD {
+                let a = r.address + r_at;
+                (u[p.record as usize], u[p.record as usize + 1]) = (a as u32, (a >> 32) as u32);
+            }
+            words[..p.registers[0]].copy_from_slice(&u[..p.registers[0]]);
+            words[16..16 + p.registers[1]].copy_from_slice(&p.user[1][..p.registers[1]]);
+            let (ia, da, ca) = (ib.address + iat, b.address + at, n.address + n_at);
+            // The entry as the card reads it (`gpu::GENERATED_ENTRY`), the most draws in its last word, the counter after it.
+            let mut w = [0u32; TEMPLATE_WORDS];
+            w[0] = place;
+            w[4..36].copy_from_slice(&words);
+            (w[36], w[37], w[38], w[39]) = (ia as u32, (ia >> 32) as u32, ib.size.saturating_sub(iat).min(u32::MAX as u64) as u32, d.wide as u32);
+            (w[40], w[41], w[42], w[43]) = (da as u32, (da >> 32) as u32, 20, d.most);
+            (w[44], w[45]) = (ca as u32, (ca >> 32) as u32);
+            // SAFETY: the frame's memory for these lists, room for `n` templates, ours alone.
+            unsafe { std::ptr::copy_nonoverlapping(w.as_ptr(), (lists.templates as *mut u32).add(t * TEMPLATE_WORDS), TEMPLATE_WORDS) };
+            ones.push(One { pipeline: p.pipeline, words, index: (ib, iat, d.wide), draws: (b, at), count: (n, n_at), most: d.most });
+            t += 1;
+        }
+        // SAFETY: as above; room for `n` groups.
+        unsafe {
+            table.add(1 + 2 * k).write(first as u32);
+            table.add(2 + 2 * k).write(members.len() as u32);
+        }
+        let entries = entries + first as u64 * gpu::GENERATED_ENTRY as u64;
+        groups.push(Generated { set, upto, raster: head.raster, entries, count: counts + k as u64 * 4, members: members.len() as u32, most, ones });
+    }
+    // SAFETY: as above.
+    unsafe { table.write(order.len() as u32) };
+    Some(GeneratedPass { groups, lists: *lists, buckets: buckets.len() })
+}
+
 /// What a kind of draw needs, worked out once (`Context::prepare`).
 #[derive(Clone)]
 pub struct Prepared {
@@ -112,6 +224,22 @@ impl Prepared {
     /// What tells draws apart for the card's work of changing between them: the pipeline and its raster state (diagnostics).
     pub fn sameness(&self) -> (usize, String) {
         (self.pipeline as *const Planned as usize, format!("{:?}", self.raster))
+    }
+    /// Everything but the programs, as a number: draws alike in it can be drawn by commands the card makes itself (one set of
+    /// pipelines, the state set once).
+    pub fn group(&self) -> u64 {
+        let r = &self.raster;
+        let mut h = self.pipeline.state();
+        let mut add = |v: u64| h = (h ^ v).wrapping_mul(0x100_0000_01B3).rotate_left(23);
+        add(r.cull_front as u64 | (r.cull_back as u64) << 1 | (r.front_ccw as u64) << 2 | (r.depth_test as u64) << 3 | (r.depth_write as u64) << 4 | (r.stencil as u64) << 5);
+        r.bias.iter().for_each(|b| add(b.to_bits() as u64));
+        add(r.depth_compare as u64);
+        add(r.stencil_read as u64 | (r.stencil_write as u64) << 8 | (r.stencil_ref as u64) << 16);
+        for f in [&r.front, &r.back] {
+            add(u32::from_le_bytes([f.ops[0], f.ops[1], f.ops[2], f.compare]) as u64);
+        }
+        add(self.indices.1 as u64);
+        h
     }
 }
 
@@ -1155,6 +1283,91 @@ impl Context {
         c.draw_counted(b, at, n, n_at, d.most);
         self.stand();
         self.step(Some((d.count, 1)), |s| format!("up to {} draws with {}", d.most, s.drawn_with()));
+    }
+
+    /// Draws a pass's buckets by commands the card makes itself (`generated_pass`, whose lists the caller's program has made
+    /// on the card since). False: not so (the caller draws them one by one).
+    pub fn draw_generated(&mut self, g: GeneratedPass) -> bool {
+        if !crate::generated::on(self.core.g) || g.groups.is_empty() || self.left_out() {
+            return false;
+        }
+        if (self.wait || self.targets_changed || !self.in_pass) && !self.begin_pass() {
+            self.lose("buckets drawn by commands the card makes");
+            return true;
+        }
+        // The rectangle drawn to is cut to the targets, as `place` does.
+        let v = self.viewport;
+        let s = if self.scissor_on { self.scissor } else { [0, 0, 16384, 16384] };
+        let (x0, y0) = (s[0].max(v.x as i32).max(0), s[1].max(v.y as i32).max(0));
+        let (x1, y1) = (s[2].min((v.x + v.width) as i32).min(self.area.0 as i32), s[3].min((v.y + v.height) as i32).min(self.area.1 as i32));
+        let rect = Rect { x: x0, y: y0, width: (x1 - x0).max(0) as u32, height: (y1 - y0).max(0) as u32 };
+        let (topology, gpu, programs, n, buckets) = (self.topology, self.core.g, self.core.programs, g.groups.len(), g.buckets);
+        let show = crate::generated::SHOW.swap(0, std::sync::atomic::Ordering::Relaxed) != 0;
+        let lists = g.lists;
+        let groups = g.groups;
+        self.tape.other(move |c| {
+            c.viewports(&[v], &[rect]);
+            c.topology(topology);
+            for x in &groups {
+                c.raster(&x.raster, None);
+                if let Some((set, first)) = x.set.ready(gpu, programs, x.upto).filter(|_| crate::generated::drawn()) {
+                    let (bytes, align, types) = set.requirements(x.members, x.most);
+                    if let Some(work) = crate::generated::work(gpu, bytes, align, types) {
+                        // (The set's first pipeline bound, as the interface asks; the entries change to theirs.)
+                        c.pipeline(first);
+                        c.execute_generated(set, x.entries, x.members, x.count, x.most, work);
+                        continue;
+                    }
+                }
+                // (Without the set: one by one, as `draw_counted` does.)
+                for o in &x.ones {
+                    let Some(p) = o.pipeline.get(programs) else { continue };
+                    c.pipeline(p);
+                    c.index_buffer(o.index.0, o.index.1, o.index.2);
+                    c.words(0, &o.words);
+                    c.draw_counted(o.draws.0, o.draws.1, o.count.0, o.count.1, o.most, 20);
+                }
+            }
+        });
+        // (Afterwards the card knows no pipeline, push constants or index buffer.)
+        self.told = Told::default();
+        if show {
+            self.show_lists(&lists);
+        }
+        self.counts.draws += buckets as u32;
+        self.step(None, |_| format!("{buckets} buckets in {n} groups drawn by commands the card makes"));
+        true
+    }
+
+    /// The card's lists of a pass copied where the processor can read them, and the first entries written to the log
+    /// (`native generated show`).
+    fn show_lists(&mut self, lists: &Lists) {
+        let find = |a: u64| self.core.space.find(a);
+        let n = lists.n as u64;
+        let (Ok(back), Some((eb, eat)), Some((cb, cat))) = (self.core.g.readback_buffer(n * gpu::GENERATED_ENTRY as u64 + n * 4 + 16), find(lists.entries), find(lists.counts)) else { return };
+        let back = std::sync::Arc::new(back);
+        let to = back.clone();
+        // SAFETY: the table the processor wrote this frame, `1 + 2 n` words.
+        let groups: Vec<u32> = (0..1 + 2 * n as usize).map(|i| unsafe { (lists.groups as *const u32).add(i).read() }).collect();
+        self.other(move |c| {
+            c.copy_buffer(eb, eat, &to, 0, n * gpu::GENERATED_ENTRY as u64);
+            c.copy_buffer(cb, cat, &to, n * gpu::GENERATED_ENTRY as u64, n * 4);
+        });
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            // SAFETY: a readback buffer the card has written by now.
+            let w = unsafe { std::slice::from_raw_parts(back.ptr() as *const u32, (n * gpu::GENERATED_ENTRY as u64 / 4 + n) as usize) };
+            let (entries, counts) = w.split_at((n * gpu::GENERATED_ENTRY as u64 / 4) as usize);
+            let g = (groups[0] as usize).min(n as usize);
+            gpu::say(0, &format!("generated lists: {g} groups, table {:?}, counts {:?}", &groups[..1 + 2 * g], &counts[..g]));
+            for k in 0..g.min(4) {
+                let first = groups[1 + 2 * k] as usize;
+                for e in 0..(counts[k] as usize).min(3) {
+                    let x = &entries[(first + e) * crate::generated::ENTRY_WORDS..(first + e + 1) * crate::generated::ENTRY_WORDS];
+                    gpu::say(0, &format!("  group {k} entry {e}: place {}, words {:08x?}, indices {:#x} ({} bytes, type {}), draws {:#x} stride {} count {}", x[0], &x[4..12], x[36] as u64 | (x[37] as u64) << 32, x[38], x[39], x[40] as u64 | (x[41] as u64) << 32, x[42], x[43]));
+                }
+            }
+        });
     }
 
     /// A draw whose arguments lie in memory, at an offset from where `arguments` says.

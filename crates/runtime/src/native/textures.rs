@@ -162,7 +162,10 @@ extern "sysv64" fn alias(parent: u64, samples: u32, w: u32, h: u32, depth: u32) 
     let t = f(parent, samples, w, h, depth);
     // SAFETY: the engine's textures.
     let same = unsafe { rd::<[u32; 2]>(parent + WIDTH) } == [w, h];
-    adopt(t, same.then_some(parent), "an alias", None, false, 1);
+    // (Named after what it aliases: the Pro path's targets are nearly all aliases. Looked up by their own names only where the
+    // name is the whole name, `taa`.)
+    let name = core().textures.get(id(parent)).map_or_else(|| "an alias".to_string(), |p| format!("{} (an alias)", p.name));
+    adopt(t, same.then_some(parent), &name, None, false, 1);
     t
 }
 

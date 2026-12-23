@@ -135,6 +135,8 @@ fn show(w: Whole, f: gnm::tape::Frame) {
         (Some(i), Some(w)) => present(w, i, entry, l),
         _ => core().submit(l, &[], None),
     };
+    // (The card's work memory for the commands it made itself this frame is free again once it has finished this submission.)
+    gnm::generated::submitted(n);
     let shown = t.elapsed();
     mark("handed over", n);
     {

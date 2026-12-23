@@ -9,5 +9,6 @@ rust-version.workspace = true
 [dependencies]
 gpu = { path = "../gpu" }
 shaders = { path = "../shaders" }
+gcn = { path = "../gcn" }
 parking_lot = "0.12"
 miniz_oxide = "0.8"

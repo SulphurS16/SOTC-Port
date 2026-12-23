@@ -34,9 +34,34 @@ pub struct Program {
     wanted: std::sync::atomic::AtomicU8,
     /// It has been dispatched in this run (`Programs::dispatched`).
     pub seen: std::sync::atomic::AtomicBool,
+    /// A pixel program's outputs (`outputs`).
+    outputs: OnceLock<u32>,
 }
 
 impl Program {
+    /// A pixel program's outputs as its translation declares them: a bit for each colour target it exports to and whose format
+    /// isn't none (`SPI_SHADER_COL_FORMAT`), and from bit 8 what its export of depth carries (depth, stencil, mask...). Pipelines
+    /// in one set of those the card changes between must have the same (`generated`).
+    pub fn outputs(&self) -> u32 {
+        *self.outputs.get_or_init(|| {
+            if self.source.stage != shaders::Stage::Pixel {
+                return 0;
+            }
+            let col = self.source.registers.get(5).copied().unwrap_or(0);
+            let Ok(l) = gcn::decode_program(&self.source.code) else { return u32::MAX };
+            let mut o = 0u32;
+            for i in l.iter().filter(|i| i.enc == gcn::Enc::Exp) {
+                let t = i.exp_target() as u32;
+                if t < 8 && (col >> (4 * t)) & 15 != 0 {
+                    o |= 1 << t;
+                }
+                if t == 8 {
+                    o |= (i.exp_en() as u32 & 15) << 8;
+                }
+            }
+            o
+        })
+    }
     #[inline]
     pub fn settled(&self) -> bool {
         self.looks.load(Relaxed) == 0
@@ -109,6 +134,27 @@ pub struct Planned {
 }
 
 impl Planned {
+    /// What it holds apart from its programs (which pipelines may change places on the card, `VK_EXT_device_generated_commands`
+    /// asks the rest to be the same), as a number.
+    pub fn state(&self) -> u64 {
+        let k = &self.key;
+        let mut h = 0xCBF2_9CE4_8422_2325u64;
+        let mut add = |v: u64| h = (h ^ v).wrapping_mul(0x100_0000_01B3).rotate_left(23);
+        k.blend.iter().for_each(|b| add(*b as u64));
+        add(k.mask as u64);
+        k.colors.iter().for_each(|f| add(f.0 as u64));
+        add(k.depth.0 as u64);
+        add(k.topology as u64);
+        add(k.lines as u64);
+        add((k.pixel != 0) as u64);
+        // SAFETY: programs live as long as the port runs.
+        add(unsafe { (k.pixel as *const Program).as_ref() }.map_or(0, |p| p.outputs()) as u64);
+        h
+    }
+    /// Whether it has a pixel program.
+    pub fn has_pixel(&self) -> bool {
+        self.key.pixel != 0
+    }
     /// Its programs' names, for labels.
     pub fn title(&self) -> String {
         // SAFETY: programs live as long as the port runs (`Key`).
@@ -319,6 +365,7 @@ impl Programs {
                     looks: AtomicU32::new(LOOKS),
                     wanted: Default::default(),
                     seen: Default::default(),
+                    outputs: OnceLock::new(),
                 }));
                 if let Some(k) = self.known.read().0.get(&h) {
                     p.images.set(k.clone()).ok();
@@ -951,7 +998,7 @@ impl Programs {
             }
         };
         let t = std::time::Instant::now();
-        let r = self.g.join([input, front, pixel, output]);
+        let r = self.g.join([input, front, pixel, output], d.bindable);
         self.joined.0.fetch_add(1, Relaxed);
         self.joined.1.fetch_add(t.elapsed().as_micros() as u64, Relaxed);
         r
@@ -972,7 +1019,10 @@ impl Programs {
         };
         let vm = vm.ok_or_else(|| format!("{}: no vertex program", v.name))?;
         // (What lies beyond the near or far plane is drawn with the depth held there.)
-        let mut d = PipelineDesc { vertex: Some(vm), depth: k.depth, colors: k.colors, topology: k.topology, samples: 1, wireframe: k.lines, clamp_depth: true, ..Default::default() };
+        // (The static world's buckets, the counted draws with a pointer of their own, may be drawn by commands the card makes
+        // itself: their pipelines may be in its sets, `generated`.)
+        let bindable = k.record[0] != NO_RECORD;
+        let mut d = PipelineDesc { vertex: Some(vm), depth: k.depth, colors: k.colors, topology: k.topology, samples: 1, wireframe: k.lines, clamp_depth: true, bindable, ..Default::default() };
         let mut written = 0;
         if let Some(p) = p {
             let ps = self.shader(p).ok_or_else(|| format!("{}: no pixel program", p.name))?;

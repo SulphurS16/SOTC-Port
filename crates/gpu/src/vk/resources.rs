@@ -405,7 +405,7 @@ impl Gpu {
         }
     }
 
-    fn made(&'static self, raw: vk::Buffer, memory: Memory, size: u64, what: &'static str) -> Buffer {
+    pub(crate) fn made(&'static self, raw: vk::Buffer, memory: Memory, size: u64, what: &'static str) -> Buffer {
         // SAFETY: the buffer was made for it.
         let address = unsafe { self.dev.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(raw)) };
         self.fault.made(address, size, what);

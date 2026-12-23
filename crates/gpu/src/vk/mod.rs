@@ -3,6 +3,7 @@
 mod binary;
 mod commands;
 mod fault;
+mod generated;
 mod memory;
 mod pipeline;
 mod query;
@@ -10,6 +11,7 @@ mod resources;
 mod swapchain;
 
 pub use commands::{Commands, Pass, Submission};
+pub use generated::{ENTRY as GENERATED_ENTRY, Set as GeneratedSet};
 pub use memory::{MappedRange, Memory};
 pub use pipeline::{Module, Part, Pipeline};
 pub use query::Query;
@@ -63,6 +65,8 @@ pub struct Gpu {
     pub(crate) sparse: bool,
     /// Compiled pipelines kept by the port (`binary`), where the device can.
     pub(crate) binaries: Option<binary::Binaries>,
+    /// Commands the device makes itself (`Caps::generated`).
+    pub(crate) generated: Option<generated::Generated>,
 }
 
 /// Pipeline caches, kept in one file: NVIDIA's driver holds a limited amount in one cache and lets the oldest go for anything new
@@ -296,6 +300,10 @@ impl Gpu {
             // (`GPU_COLD=1` or 2 tries a first start: nothing kept is used.)
             let keep = dhas(binary::NAME) && dhas(khr::maintenance5::NAME) && std::env::var("GPU_BINARIES").is_ok_and(|v| v == "1") && !std::env::var("GPU_COLD").is_ok_and(|v| v == "1" || v == "2");
             let (mut f_binary, mut f_m5) = (Switch::new(binary::FEATURES), Switch::new(1000470000));
+            // (Commands the device makes itself: only with `GPU_GENERATED=1`, a trial. On NVIDIA they cost the plain about a
+            // millisecond more than they save, made inside each pass, and two lists in one pass lost the device, 2026-12-23.)
+            let generating = dhas(generated::NAME) && dhas(khr::maintenance5::NAME) && std::env::var("GPU_GENERATED").is_ok_and(|v| v == "1");
+            let mut f_gen = generated::Features::new(false);
             // (Structures this version of the bindings doesn't know: put in front of the chain by hand.)
             let mut chain = f2.p_next;
             if meet {
@@ -308,7 +316,14 @@ impl Gpu {
             }
             if keep {
                 f_binary.next = chain;
-                f_m5.next = &raw mut f_binary as *mut _;
+                chain = &raw mut f_binary as *mut _;
+            }
+            if generating {
+                f_gen.next = chain;
+                chain = &raw mut f_gen as *mut _;
+            }
+            if keep || generating {
+                f_m5.next = chain;
                 chain = &raw mut f_m5 as *mut _;
             }
             f2.p_next = chain;
@@ -328,6 +343,11 @@ impl Gpu {
             }
             if parts {
                 p2 = p2.push_next(&mut p_parts);
+            }
+            let mut p_gen = generated::Properties::new();
+            if generating {
+                p_gen.next = p2.p_next;
+                p2.p_next = &raw mut p_gen as *mut _;
             }
             instance.get_physical_device_properties2(pdev, &mut p2);
             let limits = p2.properties.limits;
@@ -388,6 +408,7 @@ impl Gpu {
                 group_memory: limits.max_compute_shared_memory_size,
                 import: if host { p_host.min_imported_host_pointer_alignment } else { 0 },
                 one_layout: f_layout.on != 0,
+                generated: generating && f_gen.generated != 0 && f_m5.on != 0 && p_gen.enough(),
             };
             let mut want = vk::PhysicalDeviceFeatures {
                 sparse_binding: sparse as u32,
@@ -491,13 +512,19 @@ impl Gpu {
             let (mut w_meet, mut w_layout) = (Switch::new(1000434000), Switch::new(1000527000));
             let (mut w_binary, mut w_m5) = (Switch::new(binary::FEATURES), Switch::new(1000470000));
             let keep = keep && f_binary.on != 0 && f_m5.on != 0;
-            for (on, name, w) in [(caps.reconverge, MEET, &mut w_meet), (caps.one_layout, LAYOUT, &mut w_layout), (keep, khr::maintenance5::NAME, &mut w_m5), (keep, binary::NAME, &mut w_binary)] {
+            for (on, name, w) in [(caps.reconverge, MEET, &mut w_meet), (caps.one_layout, LAYOUT, &mut w_layout), (keep || caps.generated, khr::maintenance5::NAME, &mut w_m5), (keep, binary::NAME, &mut w_binary)] {
                 if on {
                     names.push(name.as_ptr());
                     w.on = 1;
                     w.next = info.p_next as *mut _;
                     info.p_next = w as *const Switch as *const _;
                 }
+            }
+            let mut w_gen = generated::Features::new(true);
+            if caps.generated {
+                names.push(generated::NAME.as_ptr());
+                w_gen.next = info.p_next as *mut _;
+                info.p_next = &raw const w_gen as *const _;
             }
             if caps.custom_border {
                 names.push(ash::ext::custom_border_color::NAME.as_ptr());
@@ -536,6 +563,19 @@ impl Gpu {
             let sets = [table.layout];
             let pc = [vk::PushConstantRange::default().stage_flags(vk::ShaderStageFlags::ALL).size(128)];
             let layout = err("pipeline layout", dev.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().set_layouts(&sets).push_constant_ranges(&pc), None))?;
+            let mut caps = caps;
+            let made_gen = if caps.generated {
+                match generated::Generated::new(&instance, &dev, layout, p_gen.max_pipelines) {
+                    Ok(g) => Some(g),
+                    Err(e) => {
+                        gpu_log!(1, "commands made by the device itself: {e}; drawn without");
+                        caps.generated = false;
+                        None
+                    }
+                }
+            } else {
+                None
+            };
             let mut caches = Vec::new();
             let mut read = 0;
             for d in caches_split(cache) {
@@ -582,6 +622,7 @@ impl Gpu {
                 fault,
                 sparse,
                 binaries,
+                generated: made_gen,
             }));
             std::thread::Builder::new().name("cleaner".into()).spawn(move || g.cleaner()).map_err(|e| e.to_string())?;
             Ok(g)

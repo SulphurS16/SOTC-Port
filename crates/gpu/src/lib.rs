@@ -10,7 +10,8 @@ mod vk;
 
 pub use format::{Format, FormatClass};
 pub use vk::{
-    BINARIES, Buffer, CACHE_READ, Commands, Extras, GLOBALS_BYTES, Gpu, Image, MappedRange, Memory, Module, Part, Pass, Pipeline, Present, Presented, Query, Raw, Semaphore, Slots, Submission, Surface, Swapchain, View,
+    BINARIES, Buffer, CACHE_READ, Commands, Extras, GENERATED_ENTRY, GLOBALS_BYTES, GeneratedSet, Gpu, Image, MappedRange, Memory, Module, Part, Pass, Pipeline, Present, Presented, Query, Raw, Semaphore, Slots, Submission, Surface, Swapchain,
+    View,
 };
 
 /// What a device can do beyond the base path.
@@ -53,6 +54,9 @@ pub struct Caps {
     pub import: u64,
     /// Images may stay in one layout for every use at no cost.
     pub one_layout: bool,
+    /// The device makes commands itself from lists in its memory, changing pipelines between them
+    /// (`VK_EXT_device_generated_commands`; `Gpu::generated_set`, `Commands::execute_generated`).
+    pub generated: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -222,6 +226,8 @@ pub struct PipelineDesc<'a> {
     pub alpha_to_coverage: bool,
     /// Nothing goes on to the rasterizer: for programs that only write buffers.
     pub undrawn: bool,
+    /// It may be in a set of pipelines the device changes between itself (`Caps::generated`; ignored without).
+    pub bindable: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Default)]
