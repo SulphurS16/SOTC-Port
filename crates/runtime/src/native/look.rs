@@ -233,8 +233,8 @@ pub fn control(line: &str) {
                 *super::showing::WINDOW_SHOT.lock() = Some(d.join(format!("window_{}.png", w.next().unwrap_or("shot"))));
             }
         }
-        // seams 0|1: the camera's shakes as the game has them, or each step of theirs over 1/30 s (`shakes`).
-        Some("seams") => super::shakes::MENDED.store(w.next() != Some("0"), std::sync::atomic::Ordering::Relaxed),
+        // camera 0|1: its shakes, its dragging and its limits as the game has them, or by time (`camera`).
+        Some("camera") => super::camera::MENDED.store(w.next() != Some("0"), std::sync::atomic::Ordering::Relaxed),
         // angles 0|1: small turns as the game cuts them, or whole (`angles`).
         Some("angles") => super::angles::MENDED.store(w.next() != Some("0"), std::sync::atomic::Ordering::Relaxed),
         // pictures 1|0|cameras: the run's check of its own pictures (`watching`); every picture's camera into a file.

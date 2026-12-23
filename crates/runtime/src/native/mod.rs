@@ -20,7 +20,7 @@ pub(crate) mod patch;
 mod room;
 mod statics;
 mod textures;
-mod shakes;
+mod camera;
 mod showing;
 mod timeline;
 mod watching;
@@ -224,12 +224,12 @@ pub fn start(title: Option<&str>) -> Result<(), String> {
 
 /// Puts our functions in place of the game's, as its code is loaded.
 pub fn install(p: &mut crate::patch::Patcher) {
-    let mut l = vec![calls::table(), textures::table(), waits::table(), memory::table(), buffers::table(), statics::table(), decals::table(), timeline::table(), hold::table(), between::table(), shakes::table(), angles::table()];
+    let mut l = vec![calls::table(), textures::table(), waits::table(), memory::table(), buffers::table(), statics::table(), decals::table(), timeline::table(), hold::table(), between::table(), camera::table(), angles::table()];
     if far::wanted() {
         l.push(far::table());
     }
     let done: usize = l.iter().map(|t| patch::install(p, t)).sum();
-    let cuts = angles::install(p);
+    let (cuts, limits) = (angles::install(p), camera::install(p));
     // What the engine takes memory of the card's kind for although the card, with textures and programs of its own, never looks
     // at it, comes from its other heap: pixels, program code, the backend's lists for a way of culling that stays off.
     let moved: usize = [(0x97a50, 0x98570), (0xb0ced0, 0xb0d250), (0x8f6f0, 0x90020)].iter().map(|r| patch::redirect(p, r.0, r.1, textures::CARD_HEAP, textures::PROCESSOR_HEAP)).sum();
@@ -241,7 +241,7 @@ pub fn install(p: &mut crate::patch::Patcher) {
     // block): every shader unit fetched them over the bus anew for each decal, 5.6 MB a frame at the plain, its pixels waiting
     // (Nsight GPU Trace, 2026-12-23). `SOTC_DECALS_FAR=1`: as the game has it.
     let near = std::env::var("SOTC_DECALS_FAR").map_or(true, |v| v != "1") && heap_number(p, 0x1b3943, 1, 5);
-    crate::info!("native: {done} of {} functions of the game replaced, {moved} places take other memory, {cuts} keep their angles whole; the decals' tables near the card: {near}", l.iter().map(|t| t.len()).sum::<usize>());
+    crate::info!("native: {done} of {} functions of the game replaced, {moved} places take other memory, {cuts} keep their angles whole, {limits} of the camera's limits go by time; the decals' tables near the card: {near}", l.iter().map(|t| t.len()).sum::<usize>());
 }
 
 /// The heap's number in a call of the game's allocator (`mov esi, n`) changed. False: another one stands there.

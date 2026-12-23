@@ -359,7 +359,12 @@ fn judging(from: mpsc::Receiver<Job>) {
                     }
                     before += j.ids();
                 }
-                judge = Some(Judge::new(size, grid));
+                let mut j = Judge::new(size, grid);
+                // (`SOTC_PICTURE_POP=15`: a closer look for what appears or vanishes; 45 by itself.)
+                if let Some(x) = std::env::var("SOTC_PICTURE_POP").ok().and_then(|v| v.trim().parse().ok()) {
+                    j.pop = x;
+                }
+                judge = Some(j);
                 set = settings();
             }
             Job::Look(l, between, n) => {

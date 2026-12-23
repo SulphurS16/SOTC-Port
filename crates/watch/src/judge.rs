@@ -235,11 +235,13 @@ pub struct Judge {
     ids: u32,
     uneven: VecDeque<u64>,
     pub seen: Seen,
+    /// How strong something there or gone has to be (`POP`; less for a closer look).
+    pub pop: f32,
 }
 
 impl Judge {
     pub fn new(size: (u32, u32), grid: (u32, u32)) -> Judge {
-        Judge { size, grid, past: VecDeque::new(), open: Vec::new(), ids: 0, uneven: VecDeque::new(), seen: Seen::default() }
+        Judge { size, grid, past: VecDeque::new(), open: Vec::new(), ids: 0, uneven: VecDeque::new(), seen: Seen::default(), pop: POP }
     }
 
     /// Events counted so far.
@@ -361,7 +363,7 @@ impl Judge {
                         there.new[i] - 4.0 - 4.0 * most
                     })
                     .collect();
-                if let Some(p) = patches(&v, grid).first().filter(|p| p.by * scale >= POP) {
+                if let Some(p) = patches(&v, grid).first().filter(|p| p.by * scale >= self.pop) {
                     // (The grid's pictures: what was new is in the one after.)
                     let f = Found { kind: Kind::Pop, number: there.number + 1, span, by: p.by * scale, cells: p.cells, at: self.area(p) };
                     out.push(f);
