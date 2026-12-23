@@ -132,6 +132,9 @@ const UPDATE: u64 = 0xb09ba8b57722fd75;
 const TARGETS: &[&str] = &[
     "kRTT_MainDepth", "kRTT_Albedo_AmbientOcclusion", "kRTT_LightingDiffuse", "kRTT_MainColor", "kRTT_ParticleColor_HalfRes", "kRTT_FogParticle", "kRTT_DOF", "kRTT_PostColorHalfRes_", "kRTT_PostProcessFinal", "DisplayBuffer",
     "a view of kRTT_FogParticle",
+    // The sun's shadow maps and the lamps': what moves goes on in them too (at a gallop the horse's shadow would lag by up to 7 cm, 26 points
+    // of 1440, in every second picture).
+    "kRTT_CascadedShadow", "a view of kRTT_CascadedShadow", "kRTT_SpotShadow", "a view of kRTT_SpotShadow",
 ];
 
 fn of_the_picture(name: &str) -> bool {
@@ -261,7 +264,7 @@ fn opened(p: &mut [f32; 16], more: f32) {
 extern "sysv64" fn planes(list: u64, way: u64, projection: u64) {
     let Some(f) = own::planes() else { return };
     let v = VIEW.load(Relaxed);
-    if v == 0 || !on() {
+    if v == 0 || share() == 1 {
         return f(list, way, projection);
     }
     // SAFETY: the engine's own objects at the entry of its function. (They may be copies of the view's.)
@@ -633,26 +636,28 @@ impl Between {
         let known = self.now.take();
         if on() {
             COUNTS[0].fetch_add(1, Relaxed);
-            let well = counts_well(&lists);
+            let well = kept.is_none() || counts_well(&lists);
             if !well {
                 static SAID: std::sync::Once = std::sync::Once::new();
                 SAID.call_once(|| crate::warn!("native: between: a step counts in a buffer nobody sets back in its list: no pictures"));
             }
-            if let (Some(kept), Some((picture, entry)), Some(known), true) = (kept, picture, known, well) {
-                let moved = self.moved(&lists, &known.cloths);
-                let limit = super::frame::limit().unwrap_or(f64::MAX).min(super::frame::display().unwrap_or(f64::MAX));
-                let room = self.room.frame(showing::work(), super::frame::held(), limit, MOST as usize);
-                let n = match MODE.load(Relaxed) {
-                    AUTO => room,
-                    n => n as usize,
-                };
-                SHARE.store(n as u32 + 1, Relaxed);
-                if n > 0 {
-                    self.plan = Some(Plan { lists, kept, picture: picture.clone(), entry, known, moved, n, of });
-                    return true;
-                }
+            let limit = super::frame::limit().unwrap_or(f64::MAX).min(super::frame::display().unwrap_or(f64::MAX));
+            let room = self.room.frame(showing::work(), super::frame::held(), limit, MOST as usize);
+            let n = match MODE.load(Relaxed) {
+                AUTO => room,
+                n => n as usize,
+            };
+            SHARE.store(n as u32 + 1, Relaxed);
+            // (Without any there is nothing to keep of the next frames either.)
+            KEEP.store(n > 0, Release);
+            if n == 0 {
                 core().give_back(lists);
                 return false;
+            }
+            if let (Some(kept), Some((picture, entry)), Some(known), true) = (kept, picture, known, well) {
+                let moved = self.moved(&lists, &known.cloths);
+                self.plan = Some(Plan { lists, kept, picture: picture.clone(), entry, known, moved, n, of });
+                return true;
             }
             COUNTS[2].fetch_add(1, Relaxed);
         }
