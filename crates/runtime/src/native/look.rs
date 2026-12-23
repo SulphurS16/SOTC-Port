@@ -104,6 +104,8 @@ pub fn control(line: &str) {
         }
         // What of the programs' images isn't of the kind they were made for, into kinds.txt (with `GNM_KINDS=1`).
         Some("kinds") => kinds(),
+        // again check: a frame's camera-dependent part drawn twice, both pictures (`native::between`).
+        Some("again") => super::between::control(&w.collect::<Vec<_>>().join(" ")),
         // tables [N]: every table the programs of the next frames read, N uses of each program (2), into tables.txt; with the views' blocks.
         Some("tables") => {
             let n: u32 = w.next().and_then(|n| n.parse().ok()).unwrap_or(2);

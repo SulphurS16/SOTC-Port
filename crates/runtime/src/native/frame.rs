@@ -119,7 +119,7 @@ pub fn flip(ctx: u64, buffer: i32, arg: i64) {
 fn show(w: Whole, f: gnm::tape::Frame) {
     let frame = crate::gpu::FRAMES.load(Relaxed) + 1;
     let Whole { last, uploads, picture, entry, buffer, arg } = w;
-    let mut l = core().build(uploads, f, last);
+    let (mut l, lists) = core().build_keeping(uploads, f, last);
     mark("commands made", l.len() as u64);
     // (What is added goes behind the frame's work: its last piece is the first queue's.)
     let end = &mut l.last_mut().unwrap().commands;
@@ -138,6 +138,12 @@ fn show(w: Whole, f: gnm::tape::Frame) {
         (Some(i), Some(w)) => present(w, i, entry, l),
         _ => core().submit(l, &[], None),
     };
+    // (What of the frame comes again for pictures between it and the next.)
+    if super::between::wanted() {
+        super::between::frame(lists, picture.as_ref());
+    } else {
+        core().give_back(lists);
+    }
     // (The card's work memory for the commands it made itself this frame is free again once it has finished this submission.)
     gnm::generated::submitted(n);
     let shown = t.elapsed();
@@ -688,7 +694,7 @@ pub(super) fn capture(i: &Image) -> Result<(Submission, Buffer), String> {
 }
 
 /// Writes a copied picture (ten bits a channel) to files, on a thread of its own.
-fn save(b: Buffer, w: u32, h: u32, submission: u64, files: Vec<std::path::PathBuf>) {
+pub(super) fn save(b: Buffer, w: u32, h: u32, submission: u64, files: Vec<std::path::PathBuf>) {
     static N: AtomicU64 = AtomicU64::new(0);
     let name = format!("screenshot {}", N.fetch_add(1, Relaxed));
     let r = std::thread::Builder::new().name(name).spawn(move || {

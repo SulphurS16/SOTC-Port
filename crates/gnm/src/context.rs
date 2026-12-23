@@ -6,7 +6,7 @@
 use crate::Core;
 use crate::programs::{Key, NO_RECORD, Planned, Program};
 use crate::textures::Texture;
-use crate::tape::{Begun, Made, State, Step, Tape, What};
+use crate::tape::{About, Begun, Made, State, Step, Tape, What};
 use gpu::{Access, Buffer, Commands, Compare, Format, Load, Pipeline, RasterState, Rect, Region, StencilFace, Topology, Viewport};
 use shaders::{How, Touch};
 use std::sync::Arc;
@@ -766,7 +766,7 @@ impl Context {
         if let Some(t) = crate::trail::on() {
             let n = format!("{}: {}", self.part.join(" / "), name(self));
             let n = t.number(n, &mut self.steps);
-            self.tape.other(move |c| t.mark(c, n));
+            self.tape.other(About::Frame, move |c| t.mark(c, n));
         }
     }
 
@@ -778,7 +778,7 @@ impl Context {
         let name = self.since.iter().map(|(n, k)| if *k > 1 { format!("{n} x {k}") } else { n.clone() }).collect::<Vec<_>>().join(", ");
         if let Some(q) = self.core.g.query(gpu::Query::Time) {
             self.since.clear();
-            self.tape.other(move |c| c.note_time(q));
+            self.tape.other(About::Frame, move |c| c.note_time(q));
             self.times.push((q, name));
         }
     }
@@ -854,12 +854,12 @@ impl Context {
     /// Commands of the port's own after everything before them (tests and diagnostics: the pass under way ends).
     pub fn own_commands(&mut self, f: impl Fn(&mut Commands) + Send + Sync + 'static) {
         self.barrier();
-        self.other(f);
+        self.other(About::Frame, f);
         self.barrier();
     }
     /// Something the tape has no entry for, after which the card knows nothing of what it was told.
-    fn other(&mut self, f: impl Fn(&mut Commands) + Send + Sync + 'static) {
-        self.outside().other(f);
+    fn other(&mut self, about: About, f: impl Fn(&mut Commands) + Send + Sync + 'static) {
+        self.outside().other(about, f);
         self.told = Told::default();
     }
 
@@ -929,7 +929,7 @@ impl Context {
         self.area = p.size;
         self.counts.passes += 1;
         if let Some(f) = self.stages[PIXEL].program.and_then(|x| crate::watch::take_before(&x.name)) {
-            self.tape.other(f);
+            self.tape.other(About::Frame, f);
         }
         self.tape.begin(p);
         self.in_pass = true;
@@ -1147,7 +1147,7 @@ impl Context {
     /// covers the whole picture.
     pub fn spread(&mut self, t: &Arc<Texture>) {
         let t = t.clone();
-        self.other(move |c| {
+        self.other(About::Texture(t.clone()), move |c| {
             let Some(&[x, y, w, h]) = t.part.get() else { return };
             let (tw, th) = (t.image.desc.width, t.image.desc.height);
             c.buffers(Access::All, Access::CopyFrom);
@@ -1398,7 +1398,7 @@ impl Context {
         let lists = g.lists;
         let groups = g.groups;
         self.tape.arguments();
-        self.tape.other(move |c| {
+        self.tape.other(About::Pass, move |c| {
             c.viewports(&[v], &[rect]);
             c.topology(topology);
             for x in &groups {
@@ -1442,7 +1442,7 @@ impl Context {
         let to = back.clone();
         // SAFETY: the table the processor wrote this frame, `1 + 2 n` words.
         let groups: Vec<u32> = (0..1 + 2 * n as usize).map(|i| unsafe { (lists.groups as *const u32).add(i).read() }).collect();
-        self.other(move |c| {
+        self.other(About::Frame, move |c| {
             c.copy_buffer(eb, eat, &to, 0, n * gpu::GENERATED_ENTRY as u64);
             c.copy_buffer(cb, cat, &to, n * gpu::GENERATED_ENTRY as u64, n * 4);
         });
@@ -1601,7 +1601,7 @@ impl Context {
     /// work before and after stays apart from it (it ends a run), and nothing bound before holds after it but the table.
     pub fn instead(&mut self, f: impl Fn(&mut Commands) + Send + Sync + 'static) {
         self.ordered();
-        self.tape.other(f);
+        self.tape.other(About::Program(self.stages[COMPUTE].program.map_or(0, |p| p.code)), f);
         self.counts.dispatches += 1;
         self.told = Told::default();
     }
@@ -1626,7 +1626,7 @@ impl Context {
             let l: Vec<_> = (0..8).filter_map(|i| Some((i as u32, clear_value(color?, self.colors[i].as_ref()?.format)?))).collect();
             if !l.is_empty() || depth.is_some() || stencil.is_some() {
                 let (area, layers) = (Rect { x: 0, y: 0, width: self.area.0, height: self.area.1 }, self.area.2);
-                self.tape.other(move |c| c.clear_targets(&l, depth, stencil, area, layers));
+                self.tape.other(About::Pass, move |c| c.clear_targets(&l, depth, stencil, area, layers));
             }
             return;
         }
@@ -1646,7 +1646,7 @@ impl Context {
     pub fn clear_color(&mut self, t: &Arc<Texture>, mip: u32, layer: u32, layers: u32, format: Format, color: [f32; 4]) {
         let Some(v) = clear_value(color, format) else { return };
         let t = t.clone();
-        self.other(move |c| {
+        self.other(About::Texture(t.clone()), move |c| {
             c.buffers(Access::Work, Access::CopyTo);
             c.barriers();
             c.clear_image(&t.image, mip, layer, layers, v, crate::programs::whole(format));
@@ -1657,7 +1657,7 @@ impl Context {
     /// Copies all of one texture's levels into layers of another.
     pub fn copy_into_layer(&mut self, to: &Arc<Texture>, layer: u32, from: &Arc<Texture>) {
         let (to, from) = (to.clone(), from.clone());
-        self.other(move |c| {
+        self.other(About::Texture(to.clone()), move |c| {
             c.buffers(Access::Work, Access::CopyFrom);
             c.buffers(Access::Work, Access::CopyTo);
             c.barriers();
@@ -1669,7 +1669,7 @@ impl Context {
     /// What programs wrote beside a depth texture becomes its depth.
     pub fn settle_depth(&mut self, t: &Arc<Texture>) {
         let (core, t) = (self.core, t.clone());
-        self.other(move |c| {
+        self.other(About::Texture(t.clone()), move |c| {
             if let Err(e) = core.textures.settle_depth(c, &t, false) {
                 gpu::say(2, &format!("{}: {e}", t.name));
             }
@@ -1699,7 +1699,7 @@ impl Context {
         if self.core.g.validating() {
             self.settle_clears();
             let name = name.to_string();
-            self.tape.other(move |c| c.label(&name));
+            self.tape.other(About::Frame, move |c| c.label(&name));
             self.labels += 1;
         }
     }
@@ -1708,7 +1708,7 @@ impl Context {
         if self.labels > 0 {
             self.labels -= 1;
             self.settle_clears();
-            self.tape.other(|c| c.label_end());
+            self.tape.other(About::Frame, |c| c.label_end());
         }
     }
 

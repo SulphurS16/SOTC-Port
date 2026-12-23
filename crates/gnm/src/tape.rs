@@ -171,7 +171,30 @@ struct Counted {
     most: u32,
 }
 
-type Other = Box<dyn Fn(&mut Commands) + Send + Sync>;
+/// Commands of the port's own, and what they are about: whether they come again for a picture between two frames (`Tape::again`).
+type Other = (Arc<dyn Fn(&mut Commands) + Send + Sync>, About);
+#[derive(Clone)]
+pub enum About {
+    /// Work of the frame's own: never again.
+    Frame,
+    /// Goes with the pass it stands in.
+    Pass,
+    /// Goes with what is done to a texture.
+    Texture(Arc<Texture>),
+    /// Stands in for one of the game's programs (`Context::instead`), by the hash of its code.
+    Program(u64),
+}
+
+/// What of a frame comes again for a picture between it and the next: what depends on where the camera stands (`Tape::again`).
+pub trait Again {
+    fn pass(&self, targets: &Begun) -> bool;
+    fn texture(&self, t: &Texture) -> bool;
+    fn program(&self, code: u64) -> bool;
+    /// A compute step that comes again may be told something else; false: it doesn't come after all.
+    fn step(&self, _s: &mut Step) -> bool {
+        true
+    }
+}
 
 /// A label of the game's: a place in its memory one list writes once its work so far is done, and others wait for.
 #[derive(Clone, Copy)]
@@ -232,6 +255,82 @@ pub struct Tape {
     /// From this entry on, and this label, the list is a job's that the console runs on a compute queue of its own, beside what it
     /// draws.
     beside: Option<(u32, u32)>,
+}
+
+/// How things stand in a list whose passes are partly left out: what is told only once a draw needs it (`Tape::again`).
+#[derive(Default)]
+struct Untold {
+    pipeline: Option<&'static Planned>,
+    raster: Option<u32>,
+    view: Option<u32>,
+    topology: Option<Topology>,
+    index: Option<(&'static Buffer, u64, bool)>,
+    words: [u32; 32],
+    /// A bit for each word that was told at all.
+    known: u32,
+    /// What the new list has been told: the same things.
+    said: (usize, u32, u32, Option<Topology>, Option<(usize, u64, bool)>, u32, [u32; 32]),
+}
+
+impl Untold {
+    /// The card knows nothing any more of what it was told.
+    fn forget(&mut self) {
+        self.said = (0, u32::MAX, u32::MAX, None, None, 0, [0; 32]);
+    }
+    fn tell(&mut self, from: &Tape, t: &mut Tape) {
+        if let Some(p) = self.pipeline.filter(|p| *p as *const Planned as usize != self.said.0) {
+            self.said.0 = p as *const Planned as usize;
+            t.pipeline(p);
+        }
+        // (Kept as one more than the number: 0 is nothing yet.)
+        if let Some(i) = self.raster.filter(|i| i + 1 != self.said.1) {
+            self.said.1 = i + 1;
+            t.raster(&from.rasters[i as usize]);
+        }
+        if let Some(i) = self.view.filter(|i| i + 1 != self.said.2) {
+            self.said.2 = i + 1;
+            let (v, r) = from.views[i as usize];
+            t.view(v, r);
+        }
+        if self.topology.is_some() && self.topology != self.said.3 {
+            self.said.3 = self.topology;
+            t.topology(self.topology.unwrap());
+        }
+        let index = self.index.map(|(b, at, wide)| (b as *const Buffer as usize, at, wide));
+        if index.is_some() && index != self.said.4 {
+            self.said.4 = index;
+            let (b, at, wide) = self.index.unwrap();
+            t.index_buffer(b, at, wide);
+        }
+        let mut k = 0;
+        while k < 32 {
+            let new = |k: usize| self.known >> k & 1 != 0 && (self.said.5 >> k & 1 == 0 || self.said.6[k] != self.words[k]);
+            if !new(k) {
+                k += 1;
+                continue;
+            }
+            let first = k;
+            while k < 32 && new(k) {
+                k += 1;
+            }
+            t.words(first as u32, &self.words[first..k]);
+        }
+        self.said.5 |= self.known;
+        self.said.6 = self.words;
+    }
+    fn stands(&self, from: &Tape, pass: Option<u32>) -> State {
+        let half = |k: u32| (0..16).rev().find(|i| self.known >> (k * 16 + i) & 1 != 0).map_or(0, |i| i + 1);
+        State {
+            pass,
+            pipeline: self.pipeline,
+            raster: self.raster.map(|i| from.rasters[i as usize]),
+            view: self.view.map(|i| from.views[i as usize]),
+            topology: self.topology,
+            index: self.index,
+            words: self.words,
+            known: [half(0), half(1)],
+        }
+    }
 }
 
 impl Tape {
@@ -374,10 +473,108 @@ impl Tape {
             Before::Named => {}
         }
     }
-    /// Anything else.
-    pub fn other(&mut self, f: impl Fn(&mut Commands) + Send + Sync + 'static) {
+    /// Anything else, and what it is about.
+    pub fn other(&mut self, about: About, f: impl Fn(&mut Commands) + Send + Sync + 'static) {
         self.ops.push(Op::Other(self.others.len() as u32));
-        self.others.push(Box::new(f));
+        self.others.push((Arc::new(f), about));
+    }
+
+    /// The part of this list that comes again, as a list of its own. What tells the card how things stand is told once more in front of
+    /// the draws that come: a pass left out may have been told what the next one counts on.
+    pub fn again(&self, core: &Core, w: &dyn Again) -> Tape {
+        let mut t = core.tape();
+        let mut told = Untold::default();
+        // The pass under way, by its number in the new list; None: outside, or in one left out.
+        let (mut inside, mut left_out) = (None::<u32>, false);
+        for o in &self.ops {
+            match *o {
+                Op::Begin(i) => {
+                    let b = &self.passes[i as usize];
+                    left_out = !w.pass(b);
+                    if !left_out {
+                        t.begin(b.clone());
+                        inside = Some(t.pass());
+                    }
+                }
+                Op::End => {
+                    if inside.take().is_some() {
+                        t.end();
+                    }
+                    left_out = false;
+                }
+                Op::Pipeline(p) => told.pipeline = Some(p),
+                Op::Raster(i) => told.raster = Some(i),
+                Op::View(i) => told.view = Some(i),
+                Op::Topology(x) => told.topology = Some(x),
+                Op::Index(b, at, wide) => told.index = Some((b, at, wide)),
+                Op::Words { at, n, from } => {
+                    for k in 0..n as usize {
+                        told.words[at as usize + k] = self.words[from as usize + k];
+                        told.known |= 1 << (at as usize + k);
+                    }
+                }
+                Op::Draw { count, instances, first, first_instance } if inside.is_some() => {
+                    told.tell(self, &mut t);
+                    t.draw(count, instances, first, first_instance);
+                }
+                Op::DrawIndexed { count, instances, first, first_instance } if inside.is_some() => {
+                    told.tell(self, &mut t);
+                    t.draw_indexed(count, instances, first, first_instance);
+                }
+                Op::Indirect { b, at, indexed } if inside.is_some() => {
+                    told.tell(self, &mut t);
+                    t.since += 1;
+                    t.ops.push(Op::Indirect { b, at, indexed });
+                }
+                Op::Counted(i) if inside.is_some() => {
+                    told.tell(self, &mut t);
+                    let x = &self.counted[i as usize];
+                    t.since += 1;
+                    t.ops.push(Op::Counted(t.counted.len() as u32));
+                    t.counted.push(Counted { b: x.b, at: x.at, n: x.n, n_at: x.n_at, most: x.most });
+                }
+                Op::Draw { .. } | Op::DrawIndexed { .. } | Op::Indirect { .. } | Op::Counted(_) => {}
+                Op::Step(i) => {
+                    let s = &self.steps[i as usize];
+                    if s.program.is_some_and(|p| w.program(p.code)) {
+                        let mut x = Step { pipeline: s.pipeline, program: s.program, what: s.what, words: s.words, count: s.count, own: s.own, name: s.name.clone(), read_after: s.read_after };
+                        if w.step(&mut x) {
+                            t.step(x, &self.touches[s.own.0 as usize..s.own.1 as usize]);
+                            // (The next draws' words lie where a dispatch puts its own.)
+                            told.forget();
+                        }
+                    }
+                }
+                Op::Order(a, b) if !left_out => t.ops.push(Op::Order(a, b)),
+                Op::Wait(named) if !left_out => t.ops.push(Op::Wait(named)),
+                Op::Carry if !left_out => t.ops.push(Op::Carry),
+                Op::Order(..) | Op::Wait(_) | Op::Carry => {}
+                Op::Other(i) => {
+                    let (f, about) = &self.others[i as usize];
+                    let comes = match about {
+                        About::Frame => false,
+                        About::Pass => inside.is_some(),
+                        About::Texture(x) => !left_out && w.texture(x),
+                        About::Program(code) => w.program(*code),
+                    };
+                    if comes {
+                        t.ops.push(Op::Other(t.others.len() as u32));
+                        t.others.push((f.clone(), about.clone()));
+                        if inside.is_none() {
+                            told.forget();
+                        }
+                    }
+                }
+                Op::State => {}
+            }
+            // (It can be cut there, for several threads.)
+            if t.due() && inside.is_some() {
+                let s = told.stands(self, inside);
+                t.state(s);
+            }
+        }
+        t.early = true;
+        t
     }
 
     /// Whether it is time to say how things stand.
@@ -503,7 +700,7 @@ impl Tape {
                 Op::Wait(arguments) => wait(c, *arguments),
                 Op::Carry => c.barriers(),
                 Op::Other(i) => {
-                    (self.others[*i as usize])(c);
+                    (self.others[*i as usize].0)(c);
                     // (Inside a pass too: draws the card makes commands for set their own state, `draw_generated`.)
                     raster = None;
                     if inside.is_none() {

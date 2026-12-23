@@ -133,6 +133,12 @@ impl Core {
     /// Commands of a whole frame: its uploads, then its lists in their order (`last`: the one that came with the flip); in pieces for
     /// the card's queues, the last of them the first queue's.
     pub fn build(&self, u: Uploads, f: tape::Frame, last: Option<tape::Tape>) -> Vec<tape::Piece> {
+        let (l, lists) = self.build_keeping(u, f, last);
+        self.give_back(lists);
+        l
+    }
+    /// The same, and the lists it was made of, to draw parts of the frame again (`build_again`); `give_back` when that is done.
+    pub fn build_keeping(&self, u: Uploads, f: tape::Frame, last: Option<tape::Tape>) -> (Vec<tape::Piece>, Vec<tape::Tape>) {
         let mut out = vec![];
         if !u.frame.is_empty() || !u.buffers.is_empty() || !u.textures.is_empty() {
             match self.g.commands() {
@@ -156,11 +162,23 @@ impl Core {
         let (mut l, lists) = f.finish(self, last);
         // (The first piece is always the first queue's: jobs beside it begin after the frame's first cut at the earliest.)
         l[0].commands.splice(0..0, out);
+        (l, lists)
+    }
+    pub fn give_back(&self, lists: Vec<tape::Tape>) {
         let mut t = self.tapes.lock();
         for mut x in lists {
             x.clear();
             t.push(x);
         }
+    }
+    /// Commands of the part of a frame that comes again, `w` says which, from the frame's lists.
+    pub fn build_again(&self, lists: &[tape::Tape], w: &dyn tape::Again) -> Vec<tape::Piece> {
+        let mut f = tape::Frame::default();
+        for l in lists {
+            f.add(self, l.again(self, w));
+        }
+        let (l, lists) = f.finish(self, None);
+        self.give_back(lists);
         l
     }
     /// An empty list.

@@ -204,7 +204,8 @@ unsafe fn upload(id: u32, pixels: u64, first: u32, last: u32) -> (u64, u64) {
 extern "sysv64" fn view(parent: u64, desc: u64) -> u64 {
     let Some(f) = own::view() else { return 0 };
     let t = f(parent, desc);
-    adopt(t, Some(id(parent)), "a view", None, false, 1, None);
+    let name = core().textures.get(id(parent)).map_or_else(|| "a view".into(), |p| format!("a view of {}", p.name));
+    adopt(t, Some(id(parent)), &name, None, false, 1, None);
     t
 }
 
