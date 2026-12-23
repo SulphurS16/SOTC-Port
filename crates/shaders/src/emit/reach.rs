@@ -36,6 +36,41 @@ pub struct Reach {
     unknown: bool,
 }
 
+/// A pointer's way from the registers: `s0`, `[s0+8]` a pointer that stands 8 bytes behind that one, and so on.
+fn way(p: &Ptr) -> String {
+    match p {
+        Ptr::User(i) => format!("s{i}"),
+        Ptr::Mem(p, at) => format!("[{}+{at:x}]", way(p)),
+        Ptr::Abs(a) => format!("{a:x}"),
+        Ptr::Pair(_) => "?".into(),
+    }
+}
+
+impl Reach {
+    /// The tables a program reads and the buffers it may read, with a draw's registers (tests): the way there, the address, the first byte
+    /// read and the one after the last.
+    pub fn list(&self, user: &[u32], read: &dyn Fn(u64) -> Option<u32>) -> Vec<(String, u64, u64, u64)> {
+        let mut l = vec![];
+        for (p, from, to) in &self.tables {
+            if let Some(a) = pointer(p, user, read) {
+                l.push((way(p), a, *from as u64, *to as u64));
+            }
+        }
+        for b in &self.buffers {
+            let (Some(lo), Some(hi), Some(n)) = (value(&b.base[0], user, read), value(&b.base[1], user, read), value(&b.records, user, read)) else { continue };
+            let from = match &b.base[0] {
+                Prov::Mem(p, at) => format!("V{}+{at:x}", way(p)),
+                Prov::User(i) => format!("Vs{i}"),
+                _ => "V?".into(),
+            };
+            let (a, stride) = (lo as u64 | ((hi & 0xFFF) as u64) << 32, (hi >> 16 & 0x3FFF).max(1) as u64);
+            let (first, last) = b.part.map_or((0, stride * n as u64), |p| (p.0 as u64, p.1 as u64));
+            l.push((from, a, first, last));
+        }
+        l
+    }
+}
+
 /// A thing a dispatch touches.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Touch {

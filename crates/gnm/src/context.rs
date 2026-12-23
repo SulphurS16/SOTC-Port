@@ -975,6 +975,13 @@ impl Context {
                 self.key_changed = true;
             }
         }
+        if crate::follow::on() {
+            for stage in [VERTEX, PIXEL] {
+                if let Some(p) = self.stages[stage].program {
+                    crate::follow::write(self.core, p, &self.stages[stage].user, &self.part.join(" / "));
+                }
+            }
+        }
         // (Tests: `GNM_NO_PIXEL=<hash>,...` draws whose vertex program is one of these without a pixel program: depth alone.)
         static NO_PIXEL: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
         let np = NO_PIXEL.get_or_init(|| std::env::var("GNM_NO_PIXEL").map(|v| v.split(',').filter(|s| !s.is_empty()).map(str::to_string).collect()).unwrap_or_default());
@@ -1508,6 +1515,9 @@ impl Context {
         if crate::kinds::on() {
             self.core.programs.look_at_kinds(p, edition, &self.stages[COMPUTE].user, self.core);
         }
+        if crate::follow::on() {
+            crate::follow::write(self.core, p, &self.stages[COMPUTE].user, &self.part.join(" / "));
+        }
         if !p.seen.load(std::sync::atomic::Ordering::Relaxed) {
             self.core.programs.dispatched(p);
         }
@@ -1545,6 +1555,10 @@ impl Context {
     pub fn dispatch(&mut self, x: u32, y: u32, z: u32) {
         if grass_order() && self.stages[COMPUTE].program.is_some_and(|p| p.code == 0xb09b_a8b5_7722_fd75) && self.stages[COMPUTE].user[2] == 0x610 / 4 {
             self.tape.marks |= 1;
+        }
+        if x == 11 && crate::watch::VIEWS_LEFT.load(std::sync::atomic::Ordering::Relaxed) > 0 && self.stages[COMPUTE].user[2] == 0x2C0 {
+            let u = &self.stages[COMPUTE].user;
+            crate::watch::view(self.core, self.part.join(" / "), u[0] as u64 | ((u[1] & 0xFFF) as u64) << 32);
         }
         if self.compute(What::Groups([x, y, z])) {
             self.did(|s| s.dispatched());

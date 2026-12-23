@@ -99,6 +99,17 @@ pub fn again(core: &Core) {
     }
 }
 
+/// How many more views' blocks are to be kept (`native views N`), and those kept: the part of the frame, the block's address, its words.
+pub static VIEWS_LEFT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+pub static VIEWS: Mutex<Vec<(String, u64, Vec<u32>)>> = Mutex::new(Vec::new());
+/// A view's block copied to where the card's programs find it (the game's SetViewParams): 0x2C0 words from there.
+pub fn view(core: &Core, part: String, from: u64) {
+    if VIEWS_LEFT.fetch_update(AcqRel, Acquire, |n| n.checked_sub(1)).is_ok() {
+        let w = (0..0x2C0u64).map(|i| core.space.read(from + 4 * i).unwrap_or(0)).collect();
+        VIEWS.lock().push((part, from, w));
+    }
+}
+
 /// Whether a program is watched now.
 pub fn wanted(name: &str) -> bool {
     on() && name.contains(WANTED.lock().0.as_str())

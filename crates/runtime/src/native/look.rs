@@ -104,6 +104,42 @@ pub fn control(line: &str) {
         }
         // What of the programs' images isn't of the kind they were made for, into kinds.txt (with `GNM_KINDS=1`).
         Some("kinds") => kinds(),
+        // tables [N]: every table the programs of the next frames read, N uses of each program (2), into tables.txt; with the views' blocks.
+        Some("tables") => {
+            let n: u32 = w.next().and_then(|n| n.parse().ok()).unwrap_or(2);
+            let Some(d) = crate::run_dir() else { return };
+            if let Err(e) = gnm::follow::begin(&d.join("tables.txt"), n) {
+                return crate::warn!("native: tables.txt: {e}");
+            }
+            gnm::trail::PARTS.store(true, std::sync::atomic::Ordering::Relaxed);
+            std::thread::spawn(|| {
+                std::thread::sleep(std::time::Duration::from_millis(4000));
+                let n = gnm::follow::end();
+                gnm::trail::PARTS.store(false, std::sync::atomic::Ordering::Relaxed);
+                crate::info!("native: the tables of {n} programs in tables.txt");
+            });
+            control("views 60");
+        }
+        // views [N]: the next N views' blocks (the camera and what is worked out from it, 0xB00 bytes each; 60) into views.txt, a line each.
+        Some("views") => {
+            let n: u32 = w.next().and_then(|n| n.parse().ok()).unwrap_or(60);
+            gnm::watch::VIEWS.lock().clear();
+            gnm::watch::VIEWS_LEFT.store(n, std::sync::atomic::Ordering::Release);
+            std::thread::spawn(move || {
+                for _ in 0..100 {
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                    if gnm::watch::VIEWS_LEFT.load(std::sync::atomic::Ordering::Acquire) == 0 {
+                        break;
+                    }
+                }
+                let l = std::mem::take(&mut *gnm::watch::VIEWS.lock());
+                let text: String = l.iter().map(|(p, a, w)| format!("{p}\t{a:#x}\t{}\n", w.iter().map(|x| format!("{x:08x}")).collect::<Vec<_>>().join(" "))).collect();
+                if let Some(d) = crate::run_dir() {
+                    std::fs::write(d.join("views.txt"), text).ok();
+                }
+                crate::info!("native: {} views' blocks in views.txt", l.len());
+            });
+        }
         // All that a whole frame does, into trace.txt of the run's folder.
         Some("trace") => TRACE.store(1, Relaxed),
         // What each part of a frame takes the card, over a few frames, into times.txt.

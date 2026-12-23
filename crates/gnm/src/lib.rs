@@ -6,6 +6,7 @@
 pub mod arena;
 pub mod context;
 pub mod crew;
+pub mod follow;
 pub mod frames;
 pub mod generated;
 pub mod kinds;

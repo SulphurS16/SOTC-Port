@@ -30,6 +30,8 @@ pub struct Step {
 pub fn tracing() -> bool {
     TRACING.load(Relaxed)
 }
+/// The parts of a frame are told by name for something else (`follow`).
+pub static PARTS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 pub fn traced(l: Vec<Step>) {
     TRACE.lock().extend(l);
 }
@@ -152,7 +154,7 @@ pub(crate) const BEGINS: &str = "what came before";
 /// Whether the names of a frame's parts are wanted.
 #[inline]
 pub fn naming() -> bool {
-    tracing() || timing() || WHOLE.load(Relaxed) > 0 || on().is_some()
+    PARTS.load(Relaxed) || tracing() || timing() || WHOLE.load(Relaxed) > 0 || on().is_some()
 }
 
 pub fn start(g: &'static Gpu) {
