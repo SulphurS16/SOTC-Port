@@ -220,6 +220,7 @@ pub fn wait_frame(label: u64, want: u64) {
 /// starts the schedule anew rather than letting the next ones crowd in.
 fn pace() {
     static NEXT: Mutex<Option<Instant>> = Mutex::new(None);
+    HELD.store(0, Relaxed);
     // (With pictures between the engine's frames the limit is theirs together, and each has its time on the display.)
     let share = super::between::share();
     let least = super::room::least_apart(share as usize - 1, display()).as_secs_f64();
@@ -231,7 +232,6 @@ fn pace() {
     let every = Duration::from_secs_f64(every);
     let mut next = NEXT.lock();
     let now = Instant::now();
-    HELD.store(0, Relaxed);
     match *next {
         Some(t) if t > now => {
             wait_until(t);
