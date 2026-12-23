@@ -16,6 +16,7 @@ mod look;
 mod taa;
 pub mod memory;
 mod own;
+mod patches;
 pub(crate) mod patch;
 mod room;
 mod statics;
@@ -224,10 +225,11 @@ pub fn start(title: Option<&str>) -> Result<(), String> {
 
 /// Puts our functions in place of the game's, as its code is loaded.
 pub fn install(p: &mut crate::patch::Patcher) {
-    let mut l = vec![calls::table(), textures::table(), waits::table(), memory::table(), buffers::table(), statics::table(), decals::table(), timeline::table(), hold::table(), between::table(), camera::table(), angles::table()];
+    let mut l = vec![calls::table(), textures::table(), waits::table(), memory::table(), buffers::table(), statics::table(), decals::table(), timeline::table(), hold::table(), between::table(), camera::table(), angles::table(), patches::table()];
     if far::wanted() {
         l.push(far::table());
     }
+    patches::TELL.store(std::env::var("SOTC_PATCHES").is_ok_and(|v| v.trim() == "1"), std::sync::atomic::Ordering::Relaxed);
     let done: usize = l.iter().map(|t| patch::install(p, t)).sum();
     let (cuts, limits) = (angles::install(p), camera::install(p));
     // What the engine takes memory of the card's kind for although the card, with textures and programs of its own, never looks

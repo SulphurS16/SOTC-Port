@@ -235,6 +235,10 @@ pub fn control(line: &str) {
         }
         // camera 0|1: its shakes, its dragging and its limits as the game has them, or by time (`camera`).
         Some("camera") => super::camera::MENDED.store(w.next() != Some("0"), std::sync::atomic::Ordering::Relaxed),
+        // smear 0|1: a picture's blur as long as this one frame makes it, or as the last 1/30 s does (`camera`).
+        Some("smear") => super::camera::EVEN.store(w.next() != Some("0"), std::sync::atomic::Ordering::Relaxed),
+        // patches 1|0: which patches of grass each frame uses, when that changes (`patches`).
+        Some("patches") => super::patches::TELL.store(w.next() != Some("0"), std::sync::atomic::Ordering::Relaxed),
         // angles 0|1: small turns as the game cuts them, or whole (`angles`).
         Some("angles") => super::angles::MENDED.store(w.next() != Some("0"), std::sync::atomic::Ordering::Relaxed),
         // pictures 1|0|cameras: the run's check of its own pictures (`watching`); every picture's camera into a file.

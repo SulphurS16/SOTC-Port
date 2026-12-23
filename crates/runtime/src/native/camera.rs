@@ -16,9 +16,16 @@
 //!
 //! **What is too small to count** (57 places in the camera's arithmetic): an angle that changes by less than 0.0001 in a frame stays as it is. That is
 //! 0.17 degrees a second at 30 pictures and 1.4 at 240, where every movement that eases out would end with a jerk. Here it shrinks with the frame.
+//!
+//! **The blur of what moves** (0xb5b10, 0xb50c0) is as long as the camera is fast from the picture before to this one. There are movements the game
+//! makes at a stroke: a rock pushes the camera, its eye is 30 cm further in the next picture. On the console that takes a frame of 33 ms; in one of 6
+//! the camera is five times as fast, and that single picture was smeared as a whole, five times as far. So a picture's blur is no longer than the
+//! camera's way over the last 1/30 s makes it (`seen`).
 
 use super::patch::{own, rd, redirect, wr};
+use super::view::Rows;
 use parking_lot::Mutex;
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
 
 own! {
@@ -26,6 +33,8 @@ own! {
     shakes(also): 0x58fa00, fn(u64, u64, u64, u64) -> u64, shakes;
     shake(also): 0x58e2f0, fn(u64, u64, u64, u64, u64, u64, u64) -> u64, shake;
     drag(also): 0x7acfd0, fn(f32, u64, u64, u64) -> u64, drag;
+    blur(also): 0xb5b10, fn(u64, u64, u64), blur;
+    blur_too(also): 0xb50c0, fn(u64, u64, u64), blur_too;
 }
 
 /// `native camera 0|1`: as the game has it, or mended.
@@ -145,6 +154,87 @@ extern "sysv64" fn shake(out: u64, at: u64, eye: u64, target: u64, a: u64, looke
             }
         }
         r
+    }
+}
+
+// --- The blur of what moves -------------------------------------------------------------------------------------------------------
+
+/// `native smear 0|1`: a picture's blur as long as this one frame makes it, or as the last 1/30 s does.
+pub static EVEN: AtomicBool = AtomicBool::new(true);
+/// The longest the console's frames are.
+const CONSOLE: f32 = 1.0 / 30.0;
+/// How far off what the camera looks at is, about: a metre it goes sideways there is worth this part of a radian.
+const OFF: f32 = 0.2;
+/// The camera of the frame before; how it went from frame to frame, and how long each took, the last first.
+struct Path {
+    last: Option<Rows>,
+    ways: VecDeque<([f32; 6], f32)>,
+}
+static PATH: Mutex<Path> = Mutex::new(Path { last: None, ways: VecDeque::new() });
+/// The share of the blur this frame's pictures get (`seen`).
+static SHARE: AtomicU32 = AtomicU32::new(0x3F80_0000);
+
+impl Path {
+    /// The camera of a new frame, so long after the one before: how fast it was over the last 1/30 s against how fast in this frame, 1 at most.
+    fn on(&mut self, now: &Rows, step: f32) -> f32 {
+        let Some(was) = self.last.replace(*now) else { return 1.0 };
+        if !(step > 1e-4) {
+            return 1.0;
+        }
+        // (How it turned about its own three ways, and where it went.)
+        let turned = |a: usize, b: usize| (0..3).map(|r| was[r][a] * now[r][b] - was[r][b] * now[r][a]).sum::<f32>() * 0.5;
+        let way = [turned(1, 2), turned(2, 0), turned(0, 1), (now[0][3] - was[0][3]) * OFF, (now[1][3] - was[1][3]) * OFF, (now[2][3] - was[2][3]) * OFF];
+        self.ways.push_front((way, step));
+        let (mut sum, mut time, mut n) = ([0f32; 6], 0f32, 0);
+        for (w, s) in &self.ways {
+            let part = ((CONSOLE - time) / s).min(1.0);
+            sum.iter_mut().zip(w).for_each(|(a, b)| *a += b * part);
+            (time, n) = (time + s * part, n + 1);
+            if time >= CONSOLE * 0.9999 {
+                break;
+            }
+        }
+        self.ways.truncate(n);
+        let long = |v: &[f32; 6]| v.iter().map(|x| x * x).sum::<f32>().sqrt();
+        let fast = long(&way) / step;
+        if fast > 1e-5 { (long(&sum) / time / fast).clamp(0.0, 1.0) } else { 1.0 }
+    }
+}
+
+/// The frame's camera is known, and the scene's step it came after.
+pub fn seen(now: &Rows, step: f32) {
+    let share = PATH.lock().on(now, step);
+    SHARE.store(if EVEN.load(Relaxed) && share.is_finite() { share } else { 1.0 }.to_bits(), Relaxed);
+}
+
+/// The share of its blur the newest frame gets.
+pub fn share() -> f32 {
+    f32::from_bits(SHARE.load(Relaxed))
+}
+
+/// `PrepareMotionBlur`: how long the blur is, is the settings' share (their +0x398 and +0x39C: the shortest, the longest) over the scene's step.
+fn with_share(context: u64, make: impl FnOnce()) {
+    let share = f32::from_bits(SHARE.load(Relaxed));
+    if share >= 0.999 {
+        return make();
+    }
+    // SAFETY: the engine's settings of the frame, of which only this function reads these two.
+    unsafe {
+        let set: u64 = rd(context + 0x48);
+        let kept: [f32; 2] = rd(set + 0x398);
+        wr(set + 0x398, kept.map(|x| x * share));
+        make();
+        wr(set + 0x398, kept);
+    }
+}
+extern "sysv64" fn blur(a: u64, context: u64, lists: u64) {
+    if let Some(game) = own::blur() {
+        with_share(context, || game(a, context, lists));
+    }
+}
+extern "sysv64" fn blur_too(a: u64, context: u64, lists: u64) {
+    if let Some(game) = own::blur_too() {
+        with_share(context, || game(a, context, lists));
     }
 }
 
