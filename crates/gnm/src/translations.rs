@@ -22,10 +22,15 @@ pub struct Translations {
     at: HashMap<u64, (u64, u32)>,
     /// The file holds another version's: it is begun again when new ones are written.
     stale: bool,
-    new: Mutex<Vec<(u64, Vec<u8>)>>,
+    new: Mutex<HashMap<u64, Vec<u8>>>,
     options: u64,
     /// Found, translated, and the microseconds spent reading.
     pub counts: [AtomicU64; 3],
+}
+
+/// The translator's version: with another one the driver compiles every program again.
+pub fn version() -> u64 {
+    VERSION as u64
 }
 
 /// Whether the file holds this translator's translations (whatever the options): with another's, every program's words are other
@@ -79,12 +84,17 @@ impl Translations {
         Some(h.0)
     }
 
-    /// A kept translation.
+    /// A kept translation, this run's own among them (a program's words are asked for again when a part of a pipeline is made late).
     pub fn get(&self, key: u64) -> Option<Shader> {
-        let &(at, n) = self.at.get(&key)?;
         let t = std::time::Instant::now();
-        let mut d = vec![0u8; n as usize];
-        read_at(self.file.as_ref()?, &mut d, at).ok()?;
+        let d = match self.at.get(&key) {
+            Some(&(at, n)) => {
+                let mut d = vec![0u8; n as usize];
+                read_at(self.file.as_ref()?, &mut d, at).ok()?;
+                d
+            }
+            None => self.new.lock().get(&key)?.clone(),
+        };
         let s = miniz_oxide::inflate::decompress_to_vec_zlib(&d).ok().and_then(|b| Shader::from_bytes(&b));
         if s.is_some() {
             self.counts[0].fetch_add(1, Relaxed);
@@ -97,7 +107,7 @@ impl Translations {
     pub fn put(&self, key: u64, s: &Shader) {
         self.counts[1].fetch_add(1, Relaxed);
         let d = miniz_oxide::deflate::compress_to_vec_zlib(&s.to_bytes(), 1);
-        self.new.lock().push((key, d));
+        self.new.lock().insert(key, d);
     }
 
     /// Adds the new translations to the file; returns how many and its size.

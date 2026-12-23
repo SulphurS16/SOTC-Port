@@ -711,8 +711,30 @@ impl Context {
     }
     /// What comes after waits for a label (`function` 5: at least `value`, 3: equal).
     pub fn wait_for(&mut self, address: u64, function: u32, value: u32) {
+        self.end_pass();
         self.wait = true;
+        self.tape.label(address, crate::tape::Named::Waits);
+        self.parted();
         self.step(None, |_| format!("wait for label {address:#x} {} {value}", if function == 3 { "==" } else { ">=" }));
+    }
+    /// The list sets a label here, once its work so far is done.
+    pub fn sets(&mut self, address: u64, how: crate::tape::Named) {
+        self.settle_clears();
+        self.tape.label(address, how);
+        self.parted();
+    }
+    /// The list may be cut at a label, where jobs go to the queue beside the first (`tape::Frame::scan`): what follows may be in
+    /// another list of commands and tells the card everything anew. (Without this, draws behind a cut had no program and no
+    /// registers: colossi 2 and 9 lost the card at their first frames, a write to address 0, 2026-12-23.)
+    fn parted(&mut self) {
+        if self.core.g.caps.beside {
+            self.told = Told::default();
+        }
+    }
+    /// What follows in this list is a job the console runs on one of its compute queues, beside what it draws.
+    pub fn beside(&mut self) {
+        self.outside();
+        self.tape.beside();
     }
     /// What the list couldn't do, for the list of a frame's steps.
     fn lose(&mut self, what: &str) {
@@ -1156,6 +1178,13 @@ impl Context {
         let settled = l.iter().all(|x| x.1);
         (l.into_iter().map(|x| x.0).collect(), settled)
     }
+    /// The rectangle drawn to made empty, or as it was (a trial: draws that touch no pixel). Returns what it was.
+    pub fn nowhere(&mut self, was: Option<([i32; 4], bool)>) -> ([i32; 4], bool) {
+        let now = (self.scissor, self.scissor_on);
+        (self.scissor, self.scissor_on) = was.unwrap_or(([0; 4], true));
+        now
+    }
+
     /// A draw as it was before, with arguments from memory.
     pub fn draw_again(&mut self, p: &Prepared, arguments: u64) {
         let Some((b, at)) = self.core.space.find(arguments) else { return self.lose("a draw") };
@@ -1643,14 +1672,16 @@ impl Context {
 /// Copies all levels of `from` into `to`, from layer `layer` on.
 pub(crate) fn copy_levels(c: &mut Commands, to: &Texture, layer: u32, from: &Texture) {
     let (a, b) = (&from.image.desc, &to.image.desc);
-    for mip in 0..a.mips.min(b.mips) {
-        let size = [(a.width >> mip).max(1), (a.height >> mip).max(1), 1];
+    // (Levels as the game counts them; either may be without its largest, `textures::DROP`.)
+    let (x, y) = (from.dropped, to.dropped);
+    for mip in x.max(y)..(a.mips + x).min(b.mips + y) {
+        let size = [(a.width >> (mip - x)).max(1), (a.height >> (mip - x)).max(1), 1];
         let layers = a.layers.min(b.layers.saturating_sub(layer));
         if layers == 0 {
             return;
         }
-        let r = |layer| Region { mip, layer, layers, offset: [0; 3], size };
-        c.copy_image(&from.image, &r(0), &to.image, &r(layer));
+        let r = |mip, layer| Region { mip, layer, layers, offset: [0; 3], size };
+        c.copy_image(&from.image, &r(mip - x, 0), &to.image, &r(mip - y, layer));
     }
 }
 

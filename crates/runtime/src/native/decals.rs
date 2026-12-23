@@ -122,6 +122,34 @@ extern "sysv64" fn cull_all(params: u64) {
         }
     }
     c.barrier();
+    if SEEN.swap(false, std::sync::atomic::Ordering::Relaxed) {
+        seen(c, l.iter().map(|a| (a.draws, a.count)).collect());
+    }
+}
+
+/// (`native decals seen`) of the next frame's decals, how many the card draws after its look at the depths.
+pub static SEEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+fn seen(c: &mut gnm::context::Context, l: Vec<(u64, u32)>) {
+    let n: u64 = l.iter().map(|x| x.1 as u64 * DRAW).sum();
+    let Ok(back) = core().g.readback_buffer(n.max(4)) else { return };
+    let back = Arc::new(back);
+    let (to, from) = (back.clone(), l.clone());
+    c.own_commands(move |c| {
+        let mut at = 0;
+        for &(draws, count) in &from {
+            if let Some((b, o)) = core().space.find(draws) {
+                c.copy_buffer(b, o, &to, at, count as u64 * DRAW);
+            }
+            at += count as u64 * DRAW;
+        }
+    });
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(400));
+        // SAFETY: a readback buffer the card has written by now.
+        let w = unsafe { std::slice::from_raw_parts(back.ptr() as *const u32, (n / 4) as usize) };
+        let drawn = w.chunks(5).filter(|d| d[1] != 0).count();
+        crate::info!("native: of {} decals in {} sections the card draws {drawn}", n / DRAW, l.len());
+    });
 }
 
 /// Whether a decal can't be seen for where it is, as the culling program works it out before it looks at depths. Its bounds: a
@@ -174,6 +202,8 @@ extern "sysv64" fn draw(list: u64, draws: u64, layer: u32, params: u64) {
         let telling = TELL_LAYERS.load(std::sync::atomic::Ordering::Relaxed) > 0 && TELL_LAYERS.fetch_sub(1, std::sync::atomic::Ordering::Relaxed) > 0;
         let mut seq: Vec<(usize, u64, u64)> = vec![];
         let mut states: Vec<String> = vec![];
+        // (`native decals nowhere`, a trial: what starting them costs, without their pixels.)
+        let was = NOWHERE.load(std::sync::atomic::Ordering::Relaxed).then(|| of(rc).map(|c| c.nowhere(None))).flatten();
         for i in from as usize..to as usize {
             if hidden(&rd(bounds + i as u64 * 0x50), &view) {
                 continue;
@@ -206,6 +236,9 @@ extern "sysv64" fn draw(list: u64, draws: u64, layer: u32, params: u64) {
                 }
             }
         }
+        if let (Some(w), Some(c)) = (was, of(rc)) {
+            c.nowhere(Some(w));
+        }
         if telling && !seq.is_empty() {
             let changes = seq.windows(2).filter(|w| w[0].0 != w[1].0).count();
             let pipelines = seq.iter().map(|x| x.0).collect::<std::collections::HashSet<_>>().len();
@@ -220,6 +253,8 @@ extern "sysv64" fn draw(list: u64, draws: u64, layer: u32, params: u64) {
         OF.fetch_add((to - from) as usize, std::sync::atomic::Ordering::Relaxed);
     }
 }
+/// Decals drawn to no pixel, to measure what starting them costs (`native decals nowhere|somewhere`; a trial).
+pub static NOWHERE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// Layers left to describe (`native decals tell`).
 pub static TELL_LAYERS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 /// The decals left out, to measure what they cost (`native without decals`; tests only).

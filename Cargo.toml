@@ -28,6 +28,10 @@ codegen-units = 64
 inherits = "release"
 lto = "off"
 codegen-units = 128
+debug = false
+
+[profile.quick.package.sotc]
+opt-level = 1
 
 # Player packages: no debug information, symbols stripped; the whole program optimized
 # at once (fat LTO, one codegen unit: inlining across the runtime's modules and crates).

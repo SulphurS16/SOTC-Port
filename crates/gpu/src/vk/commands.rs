@@ -232,6 +232,72 @@ impl Gpu {
         Ok(n)
     }
 
+    /// Submits several lists of recordings, each to its queue in their order there; one that names an earlier one of another queue
+    /// begins once that is done, and the first of `Queue::Main`'s after all that was submitted to the queue beside it before. The
+    /// last of `Queue::Main`'s waits for `wait` besides (an image to draw on) and signals `signal`. Returns the last one's number.
+    ///
+    /// One call for each queue: what one waits for may come to the device after it.
+    pub fn submit_pieces(&self, l: Vec<(Queue, Vec<Submission>, Option<usize>)>, wait: &[vk::Semaphore], signal: Option<vk::Semaphore>) -> Result<u64, String> {
+        const ALL: vk::PipelineStageFlags2 = vk::PipelineStageFlags2::ALL_COMMANDS;
+        let l: Vec<_> = l.into_iter().map(|(q, c, a)| (self.there(q) as usize, c, a)).collect();
+        let last_main = l.iter().rposition(|p| p.0 == Queue::Main as usize);
+        let raw: Vec<Vec<_>> = l.iter().map(|p| p.1.iter().map(|s| vk::CommandBufferSubmitInfo::default().command_buffer(s.r.as_ref().unwrap().raw)).collect()).collect();
+        let q = self.queue.lock();
+        let first = self.submitted.load(Acquire) + 1;
+        let done = self.finished.load(Acquire);
+        let before = self.open.lock().each_ref().map(|l| l.back().copied().unwrap_or(0));
+        let mut begun = [false; 3];
+        let (mut waits, mut signals) = (vec![], vec![]);
+        for (i, (k, _, after)) in l.iter().enumerate() {
+            let on = |k: usize, v: u64| vk::SemaphoreSubmitInfo::default().semaphore(self.timelines[k]).value(v).stage_mask(ALL);
+            let mut w = vec![];
+            if let Some((a, other)) = after.map(|a| (a, l[a].0)).filter(|x| x.1 != *k) {
+                w.push(on(other, first + a as u64));
+            }
+            // (A queue's first of them: after what the others were given before, but for what it waits for already.)
+            if !std::mem::replace(&mut begun[*k], true) {
+                for o in (0..3).filter(|o| o != k && before[*o] > done && after.is_none()) {
+                    w.push(on(o, before[o]));
+                }
+            }
+            let mut s = vec![on(*k, first + i as u64)];
+            if Some(i) == last_main {
+                w.extend(wait.iter().map(|&s| vk::SemaphoreSubmitInfo::default().semaphore(s).stage_mask(ALL)));
+                s.extend(signal.map(|s| vk::SemaphoreSubmitInfo::default().semaphore(s).stage_mask(ALL)));
+            }
+            waits.push(w);
+            signals.push(s);
+        }
+        for k in 0..3 {
+            let info: Vec<_> = (0..l.len()).filter(|&i| l[i].0 == k).map(|i| vk::SubmitInfo2::default().command_buffer_infos(&raw[i]).wait_semaphore_infos(&waits[i]).signal_semaphore_infos(&signals[i])).collect();
+            if info.is_empty() {
+                continue;
+            }
+            // SAFETY: the queues are held; the recordings are finished and submitted once.
+            let r = unsafe { self.dev.queue_submit2(q[k], &info, vk::Fence::null()) };
+            if r == Err(vk::Result::ERROR_DEVICE_LOST) {
+                self.lost();
+            }
+            err("submit", r)?;
+        }
+        {
+            let mut o = self.open.lock();
+            for (i, p) in l.iter().enumerate() {
+                o[p.0].push_back(first + i as u64);
+            }
+        }
+        let n = first + l.len() as u64 - 1;
+        self.submitted.store(n, Release);
+        drop(q);
+        let mut g = self.free_commands.lock();
+        for (i, p) in l.into_iter().enumerate() {
+            for mut s in p.1 {
+                g.push((first + i as u64, s.r.take().unwrap()));
+            }
+        }
+        Ok(n)
+    }
+
     pub(crate) fn with_queue<T>(&self, f: impl FnOnce(vk::Queue) -> T) -> T {
         let q = self.queue.lock();
         f(q[0])

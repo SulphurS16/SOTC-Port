@@ -21,11 +21,11 @@ use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 
-/// Compute work with nothing else in between: each step by its list, its number there, and how many waits of the game's lie
-/// before it.
+/// Compute work with nothing else in between: each step by its list, its number there, how many waits of the game's lie before
+/// it, and its number in the frame (as the game recorded them, whichever of the card's queues each goes to).
 #[derive(Default)]
 pub struct Run {
-    pub steps: Vec<(u32, u32, u32)>,
+    pub steps: Vec<(u32, u32, u32, u32)>,
     /// The same in their new order, with the level of each.
     pub placed: Vec<(u32, u32, u32)>,
     /// The next list begins with draws that read arguments.
@@ -41,7 +41,7 @@ pub static SPENT: [AtomicU32; 4] = [const { AtomicU32::new(0) }; 4];
 /// Lists kept from frame to frame: making them anew on several threads at once costs more than filling them.
 #[derive(Default)]
 pub struct Scratch {
-    all: Vec<(u32, u32)>,
+    all: Vec<(u32, u32, u32)>,
     pieces: Vec<Mutex<Looked>>,
     firsts: Vec<usize>,
 }
@@ -109,7 +109,7 @@ impl Copies {
     fn read(&self, address: u64, step: u32, space: &Space) -> Option<u32> {
         if let Some((to, (n, l))) = self.now.range(..=address).next_back() {
             if address - to < *n {
-                if let Some(c) = l.iter().rev().find(|c| c.0 < step) {
+                if let Some(c) = l.iter().filter(|c| c.0 < step).max_by_key(|c| c.0) {
                     return space.read(c.1 + (address - to));
                 }
             }
@@ -120,7 +120,7 @@ impl Copies {
     /// The frame is ordered: what its copies left stays known.
     fn over(&mut self, space: &Space) {
         for (to, (n, l)) in std::mem::take(&mut self.now) {
-            let from = l.last().map_or(0, |c| c.1);
+            let from = l.iter().max_by_key(|c| c.0).map_or(0, |c| c.1);
             let words = self.before.entry(to).or_default();
             words.clear();
             words.extend((0..n / 4).map(|i| space.read(from + i * 4).unwrap_or(0)));
@@ -185,9 +185,8 @@ impl<'a> Reader<'a> {
     }
 }
 
-/// Puts the steps of each run in order. `before`: steps of the frame put in order before these. Returns how many steps there
-/// were, their levels, and how many may write more than is known.
-pub fn order(core: &Core, crew: &Crew, lists: &[Tape], runs: &mut [Run], before: u32) -> [u32; 4] {
+/// Puts the steps of each run in order. Returns how many steps there were, their levels, and how many may write more than is known.
+pub fn order(core: &Core, crew: &Crew, lists: &[Tape], runs: &mut [Run]) -> [u32; 4] {
     let t = std::time::Instant::now();
     let spent = |i: usize, t: &mut std::time::Instant| {
         SPENT[i].fetch_add(t.elapsed().as_micros() as u32, Relaxed);
@@ -197,16 +196,16 @@ pub fn order(core: &Core, crew: &Crew, lists: &[Tape], runs: &mut [Run], before:
     let mut scratch = core.scratch.lock();
     let Scratch { all, pieces, firsts } = &mut *scratch;
     all.clear();
-    all.extend(runs.iter().flat_map(|r| r.steps.iter().map(|s| (s.0, s.1))));
+    all.extend(runs.iter().flat_map(|r| r.steps.iter().map(|s| (s.0, s.1, s.3))));
     let all = &*all;
     let kept = core.arena.kept();
     let mut copies = core.copies.lock();
     // The copies first: others may find their tables there.
-    for (i, &(t, s)) in all.iter().enumerate() {
+    for &(t, s, number) in all.iter() {
         let (tape, mut l) = (&lists[t as usize], vec![]);
         let s = &tape.steps[s as usize];
         if copies.is_one(s) {
-            Reader { core, kept: &kept, copies: &copies, last: Cell::new((0, &[])) }.look(tape, s, before + i as u32, &mut l);
+            Reader { core, kept: &kept, copies: &copies, last: Cell::new((0, &[])) }.look(tape, s, number, &mut l);
             // (A table with the places, the source, the target.)
             let to = l.iter().find_map(|t| if let Touch::Memory { from, to, how: How::Written } = *t { Some((from, to - from)) } else { None });
             if let Some((to, n)) = to.filter(|x| x.1 <= COPY) {
@@ -215,7 +214,7 @@ pub fn order(core: &Core, crew: &Crew, lists: &[Tape], runs: &mut [Run], before:
                 match from {
                     Some(from) if x.0 == n || x.0 == 0 => {
                         x.0 = n;
-                        x.1.push((before + i as u32, from));
+                        x.1.push((number, from));
                     }
                     // (From where nobody can look: no longer known.)
                     _ => {
@@ -241,7 +240,7 @@ pub fn order(core: &Core, crew: &Crew, lists: &[Tape], runs: &mut [Run], before:
         let reader = Reader { core, kept: &kept, copies: &copies, last: Cell::new((0, &[])) };
         for k in i * PIECE..((i + 1) * PIECE).min(all.len()) {
             let tape = &lists[all[k].0 as usize];
-            let kind = reader.look(tape, &tape.steps[all[k].1 as usize], before + k as u32, &mut l.touches);
+            let kind = reader.look(tape, &tape.steps[all[k].1 as usize], all[k].2, &mut l.touches);
             l.ends.push((l.touches.len() as u32, kind));
         }
     });

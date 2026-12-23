@@ -96,8 +96,9 @@ struct Section {
 }
 
 /// Buckets whose box lies outside a pass's planes in every section culled for it left out (`native buckets cpu|card`): they
-/// can draw nothing there. Off until it has drawn the same in many places.
-pub static CPU_BUCKETS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// can draw nothing there. (The same draws in every pass at the plain and four fights, the game standing still, `tools/run/buckets.py`,
+/// 2026-12-23: 982 buckets to 459, 2,019 to 687; 0.1 ms a frame.)
+pub static CPU_BUCKETS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 /// The planes each pass was culled with in this frame (the game's lists; outside is where a plane's distance is positive).
 static PLANES: Mutex<Vec<Vec<[f32; 4]>>> = Mutex::new(Vec::new());
 

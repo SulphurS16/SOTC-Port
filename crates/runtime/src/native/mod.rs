@@ -33,6 +33,16 @@ fn window(a: u64) -> usize {
 }
 
 static CORE: OnceLock<&'static gnm::Core> = OnceLock::new();
+/// The file that says for which card, driver and translator all known programs were prepared, and what goes into it.
+static PREPARED: OnceLock<(std::path::PathBuf, String)> = OnceLock::new();
+/// All known programs are made (`hold`): later starts don't wait for them.
+fn prepared() {
+    if let Some((file, stamp)) = PREPARED.get() {
+        if let Err(e) = std::fs::write(file, stamp) {
+            crate::warn!("native: {}: {e}", file.display());
+        }
+    }
+}
 fn core() -> &'static gnm::Core {
     CORE.get().expect("the native renderer isn't started")
 }
@@ -116,11 +126,15 @@ pub fn start(title: Option<&str>) -> Result<(), String> {
     if !current && !cold() && cache.exists() {
         crate::info!("native: the translator has changed: the pipeline caches are begun again");
     }
-    let kept = if cold() || !current { Vec::new() } else { std::fs::read(&cache).unwrap_or_default() };
+    let kept = || if cold() || !current { Vec::new() } else { std::fs::read(&cache).unwrap_or_default() };
     // (With a vendor's upscaler chosen, the extensions and features it needs.)
     let ups = crate::gpu::upscale::chosen();
     let extras: Option<&dyn gnm::gpu::Extras> = if ups { Some(&crate::gpu::upscale::Extras) } else { None };
-    let g = gnm::gpu::Gpu::new(&kept, std::env::var("SOTC_VALIDATION").is_ok_and(|v| v == "1"), extras)?;
+    // (`SOTC_BESIDE=1`: jobs the console runs beside its drawing in the card's own queue for that, `gnm::tape::BESIDE`.)
+    let beside = std::env::var("SOTC_BESIDE").is_ok_and(|v| v == "1");
+    gnm::gpu::QUEUES.store(beside, std::sync::atomic::Ordering::Relaxed);
+    gnm::tape::BESIDE.store(beside, std::sync::atomic::Ordering::Relaxed);
+    let g = gnm::gpu::Gpu::open(&kept, current && !cold(), std::env::var("SOTC_VALIDATION").is_ok_and(|v| v == "1"), extras)?;
     if ups {
         let r = g.raw();
         crate::gpu::upscale::use_device(crate::gpu::upscale::Vkx::new(r.instance, r.physical, r.device));
@@ -131,6 +145,11 @@ pub fn start(title: Option<&str>) -> Result<(), String> {
     }
     if g.caps.import == 0 {
         return Err(format!("{} can't read the game's memory where it lies (VK_EXT_external_memory_host)", g.caps.name));
+    }
+    // (`SOTC_TEXTURE_DROP=N`: files' textures without their N largest levels, for test runs beside other programs.)
+    if let Some(n) = std::env::var("SOTC_TEXTURE_DROP").ok().and_then(|v| v.trim().parse().ok()) {
+        gnm::textures::DROP.store(n, std::sync::atomic::Ordering::Relaxed);
+        crate::info!("native: files' textures without their {n} largest levels");
     }
     let core = gnm::Core::new(g, window(memory::START)..=window(memory::CARD_END))?;
     CORE.set(core).map_err(|_| "started twice")?;
@@ -154,8 +173,25 @@ pub fn start(title: Option<&str>) -> Result<(), String> {
         // (And the compute programs dispatched: at a start whose driver cache is empty, those are made right after what draws name.)
         core.programs.keep_computes(cache.with_file_name("native-computes.txt"));
     }
+    // (What our test runs met everywhere: known on a player's first start already. `SOTC_PROGRAM_LIST=0`: without, to compare.)
+    if !std::env::var("SOTC_PROGRAM_LIST").is_ok_and(|v| v == "0") {
+        core.programs.know(include_bytes!("programs.list"));
+    }
+    // (Whether this driver compiled for this translator before: else the first loading screen waits for all the list names.)
+    let stamp = format!("{} {} {:x}\n", g.caps.name, g.caps.driver, gnm::translations::version());
+    let file = cache.with_file_name("native-prepared.txt");
+    let warm = !cold() && std::fs::read_to_string(&file).is_ok_and(|t| t == stamp);
+    gnm::gpu::CACHE_READ.store(warm as u64, std::sync::atomic::Ordering::Relaxed);
+    if !cold() {
+        PREPARED.set((file, stamp)).ok();
+    }
     memory::hold(core)?;
     own::ready();
+    // (`SOTC_NATIVE_DO="stall wait; arguments always"`: the renderer's test commands from the first frame on.)
+    for l in std::env::var("SOTC_NATIVE_DO").unwrap_or_default().split(';').map(str::trim).filter(|l| !l.is_empty()) {
+        crate::info!("native: at the start: {l}");
+        look::control(l);
+    }
     // (The engine's program for "update a buffer": into the view's constants above all, where programs find their targets.)
     core.copies.lock().follow(&[0xb09ba8b57722fd75]);
     if let Some(t) = title {
@@ -235,8 +271,14 @@ pub fn stop() {
         let path = crate::config::paths().pipeline_cache().with_file_name("native-pipelines.bin");
         if cold() {
             crate::info!("native: the pipeline caches aren't kept (GPU_COLD)");
-        } else if let Err(e) = std::fs::write(&path, c.g.cache_data()) {
-            crate::warn!("native: the pipeline cache isn't kept: {e}");
+        } else {
+            let d = c.g.cache_data();
+            if d.is_empty() {
+                // (The driver keeps its own: a file of ours, from before 2026-12-23, is of no use any more.)
+                std::fs::remove_file(&path).ok();
+            } else if let Err(e) = std::fs::write(&path, d) {
+                crate::warn!("native: the pipeline cache isn't kept: {e}");
+            }
         }
     }
 }

@@ -141,13 +141,15 @@ extern "sysv64" fn from_file(stream: u64, size: u64, c: u64, heap: u64) -> u64 {
 
 /// # Safety
 /// Those levels lie in memory, as if the largest level began at `pixels`.
-unsafe fn upload(id: u32, pixels: u64, first: u32, last: u32) {
+unsafe fn upload(id: u32, pixels: u64, first: u32, last: u32) -> (u64, u64) {
     if id != 0 && pixels != 0 {
         // SAFETY: the caller's word.
-        if let Err(e) = unsafe { core().textures.upload(id, pixels as *const u8, first..=last) } {
-            crate::error!("native: pixels of texture {id}: {e}");
+        match unsafe { core().textures.upload(id, pixels as *const u8, first..=last) } {
+            Ok(lies) => return lies,
+            Err(e) => crate::error!("native: pixels of texture {id}: {e}"),
         }
     }
+    (0, 0)
 }
 
 extern "sysv64" fn view(parent: u64, desc: u64) -> u64 {
@@ -190,7 +192,9 @@ extern "sysv64" fn part(texture: u64, part: i32) {
         if part > before && rd::<i32>(texture + PART) == part {
             let p = rd::<u64>(texture + PARTS) + part as u64 * 0x50;
             let (first, n): (u16, u16) = (rd(p), rd(p + 2));
-            upload(id(texture), rd(texture + PIXELS), first as u32, (first + n.max(1) - 1) as u32);
+            // (A part's pages are its own.)
+            let (a, b) = upload(id(texture), rd(texture + PIXELS), first as u32, (first + n.max(1) - 1) as u32);
+            super::memory::done_with(a, b);
         }
     }
 }

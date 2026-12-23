@@ -106,6 +106,10 @@ fn caches_split(b: &[u8]) -> Vec<&[u8]> {
     out
 }
 
+/// Whether the device is opened with a queue for compute work beside the first, and one for copies (`Caps::beside`); set before
+/// `Gpu::open`.
+pub static QUEUES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// Where the compiled pipelines are kept (`binary`); set before `Gpu::new`. None: not kept.
 pub static BINARIES: Mutex<Option<std::path::PathBuf>> = Mutex::new(None);
 
@@ -197,6 +201,15 @@ fn without(what: &str) -> bool {
 impl Gpu {
     /// Opens the best device. `cache`: the pipeline cache kept from earlier runs.
     pub fn new(cache: &[u8], validate: bool, extras: Option<&dyn Extras>) -> Result<&'static Gpu, String> {
+        Gpu::open(&|| cache.to_vec(), !cache.is_empty(), validate, extras)
+    }
+
+    /// The same; `cache` is asked for only where it helps. `warm`: earlier runs compiled much of what this one will want.
+    ///
+    /// NVIDIA's driver keeps on the disk what it compiles, for this port in a folder of its own (`__GL_SHADER_DISK_CACHE_PATH`), and
+    /// leaves what came from there out of the caches given to it: they were no help to a start (2026-12-22), and cost 0.6 GB of
+    /// memory and a file as large written at each end. There the port keeps none (`GPU_CACHES=1`: it does).
+    pub fn open(cache: &dyn Fn() -> Vec<u8>, warm: bool, validate: bool, extras: Option<&dyn Extras>) -> Result<&'static Gpu, String> {
         // SAFETY: Vulkan's own rules, followed throughout this function.
         unsafe {
             let entry = ash::Entry::load().map_err(|e| format!("no Vulkan: {e}"))?;
@@ -359,7 +372,7 @@ impl Gpu {
                 p2.p_next = &raw mut p_gen as *mut _;
             }
             instance.get_physical_device_properties2(pdev, &mut p2);
-            let limits = p2.properties.limits;
+            let (limits, vendor) = (p2.properties.limits, p2.properties.vendor_id);
             let sparse = f.sparse_binding != 0 && f.sparse_residency_buffer != 0 && p2.properties.sparse_properties.residency_non_resident_strict != 0 && !without("sparse");
             let name = p2.properties.device_name_as_c_str().unwrap_or(c"?").to_string_lossy().into_owned();
             let missing: Vec<&str> = [
@@ -492,11 +505,11 @@ impl Gpu {
                 }
             }
             let prio = [1.0f32];
-            // (Another family that computes: work there goes on beside the drawing. And one that only copies. `GPU_WITHOUT=beside`:
-            // everything in the first queue.)
+            // (Another family that computes: work there goes on beside the drawing. And one that only copies. Only where asked for,
+            // `QUEUES`: every family in use has to share every image, which other makers' cards may pay for.)
             let all = instance.get_physical_device_queue_family_properties(pdev);
             let of = |yes: vk::QueueFlags, no: vk::QueueFlags| all.iter().position(|q| q.queue_flags.contains(yes) && !q.queue_flags.intersects(no) && q.timestamp_valid_bits > 0).map(|f| f as u32);
-            let beside = of(vk::QueueFlags::COMPUTE, vk::QueueFlags::GRAPHICS).filter(|_| !without("beside"));
+            let beside = of(vk::QueueFlags::COMPUTE, vk::QueueFlags::GRAPHICS).filter(|_| QUEUES.load(Relaxed) && !without("beside"));
             let copies = beside.and_then(|_| of(vk::QueueFlags::TRANSFER, vk::QueueFlags::GRAPHICS | vk::QueueFlags::COMPUTE)).filter(|_| !without("copies"));
             let sharing: Vec<u32> = [Some(family), beside, copies].into_iter().flatten().collect();
             let queues: Vec<_> = sharing.iter().map(|&f| vk::DeviceQueueCreateInfo::default().queue_family_index(f).queue_priorities(&prio)).collect();
@@ -600,7 +613,12 @@ impl Gpu {
             };
             let mut caches = Vec::new();
             let mut read = 0;
-            for d in caches_split(cache) {
+            let own = vendor == 0x10DE && std::env::var_os("__GL_SHADER_DISK_CACHE_PATH").is_some() && !std::env::var("GPU_CACHES").is_ok_and(|v| v == "1");
+            let cache = if own { Vec::new() } else { cache() };
+            if own {
+                read = warm as usize;
+            }
+            for d in caches_split(&cache).into_iter().filter(|_| !own) {
                 caches.push(match dev.create_pipeline_cache(&vk::PipelineCacheCreateInfo::default().initial_data(d), None) {
                     Ok(c) => {
                         read += d.len();
@@ -612,7 +630,11 @@ impl Gpu {
                     }
                 });
             }
-            gpu_log!(0, "pipeline caches: {} MiB read in {CACHES}", read >> 20);
+            if own {
+                gpu_log!(0, "pipeline caches: the driver's own, in {:?}", std::env::var_os("__GL_SHADER_DISK_CACHE_PATH").unwrap_or_default());
+            } else {
+                gpu_log!(0, "pipeline caches: {} MiB read in {CACHES}", read >> 20);
+            }
             CACHE_READ.store(read as u64, Relaxed);
             gpu_log!(0, "{} ({}), {} MiB, {} MiB written directly", caps.name, caps.driver, caps.video_memory >> 20, caps.direct_memory >> 20);
             let g: &'static Gpu = Box::leak(Box::new(Gpu {
@@ -673,8 +695,16 @@ impl Gpu {
         Raw { instance: &self.instance, physical: self.pdev, device: &self.dev }
     }
 
-    /// The pipeline cache, to keep for the next run.
+    /// The pipeline cache of a shard (none where the port keeps none, `caches`).
+    pub(crate) fn cache(&self, shard: usize) -> vk::PipelineCache {
+        self.caches.get(shard).copied().unwrap_or_default()
+    }
+
+    /// The pipeline cache, to keep for the next run (nothing where the port keeps none).
     pub fn cache_data(&self) -> Vec<u8> {
+        if self.caches.is_empty() {
+            return Vec::new();
+        }
         let mut out = CACHES_MAGIC.to_vec();
         for &c in &self.caches {
             // SAFETY: the device's own cache.

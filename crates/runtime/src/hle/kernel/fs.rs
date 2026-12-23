@@ -263,6 +263,14 @@ pub(super) fn guest_read(file: &File, buf: &mut [u8], off: u64) -> std::io::Resu
         match file.seek_read(buf, off) {
             Err(e) if e.raw_os_error() == Some(ERROR_NOACCESS) && tries < 16 => {
                 tries += 1;
+                // (Pages of the native renderer's that went back to the system once their pixels were on the card.)
+                let mut came = false;
+                while closed_page(buf).is_some_and(|p| crate::native::memory::touched(p.0)) {
+                    came = true;
+                }
+                if came {
+                    continue;
+                }
                 if LOGGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 64 {
                     crate::warn!("file read into guest memory {:#x}+{:#x} refused (try {tries}): first closed page {:x?}", buf.as_ptr() as u64, buf.len(), closed_page(buf));
                 }

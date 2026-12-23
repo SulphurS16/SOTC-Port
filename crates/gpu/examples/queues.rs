@@ -16,6 +16,7 @@ fn main() {
             println!("{text}");
         }
     });
+    gpu::QUEUES.store(true, std::sync::atomic::Ordering::Relaxed);
     let g = Gpu::new(&[], std::env::var("VALIDATE").is_ok(), None).expect("a device");
     println!("{} ({}); a queue beside: {}", g.caps.name, g.caps.driver, g.caps.beside);
     let p = g.compute(&g.module(&touch::TOUCH).unwrap(), 0).unwrap();

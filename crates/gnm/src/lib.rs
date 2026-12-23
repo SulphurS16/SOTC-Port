@@ -23,7 +23,7 @@ pub use context::{Context, Counts, Slot};
 pub use gpu;
 pub use shaders;
 
-use gpu::{Gpu, Semaphore, Submission};
+use gpu::{Gpu, Semaphore};
 
 /// What every list shares.
 pub struct Core {
@@ -79,8 +79,9 @@ impl Core {
         Uploads { frame: self.frames().map(|f| f.copies()).unwrap_or_default(), buffers: self.arena.take_work(), textures: self.textures.take_work() }
     }
 
-    /// Commands of a whole frame: its uploads, then its lists in their order (`last`: the one that came with the flip).
-    pub fn build(&self, u: Uploads, f: tape::Frame, last: Option<tape::Tape>) -> Vec<Submission> {
+    /// Commands of a whole frame: its uploads, then its lists in their order (`last`: the one that came with the flip); in pieces for
+    /// the card's queues, the last of them the first queue's.
+    pub fn build(&self, u: Uploads, f: tape::Frame, last: Option<tape::Tape>) -> Vec<tape::Piece> {
         let mut out = vec![];
         if !u.frame.is_empty() || !u.buffers.is_empty() || !u.textures.is_empty() {
             match self.g.commands() {
@@ -101,14 +102,15 @@ impl Core {
                 Err(e) => gpu::say(2, &format!("recording uploads: {e}")),
             }
         }
-        let (l, lists) = f.finish(self, last);
-        out.extend(l);
+        let (mut l, lists) = f.finish(self, last);
+        // (The first piece is always the first queue's: jobs beside it begin after the frame's first cut at the earliest.)
+        l[0].commands.splice(0..0, out);
         let mut t = self.tapes.lock();
-        for mut l in lists {
-            l.clear();
-            t.push(l);
+        for mut x in lists {
+            x.clear();
+            t.push(x);
         }
-        out
+        l
     }
     /// An empty list.
     pub(crate) fn tape(&self) -> tape::Tape {
@@ -123,11 +125,11 @@ impl Core {
     }
 
     /// Submits commands. Returns the submission's number (0: it failed).
-    pub fn submit(&self, l: Vec<Submission>, wait: &[Semaphore], signal: Option<Semaphore>) -> u64 {
-        if l.is_empty() && wait.is_empty() && signal.is_none() {
+    pub fn submit(&self, l: Vec<tape::Piece>, wait: &[Semaphore], signal: Option<Semaphore>) -> u64 {
+        if l.iter().all(|p| p.commands.is_empty()) && wait.is_empty() && signal.is_none() {
             return 0;
         }
-        self.g.submit(l, wait, signal).unwrap_or_else(|e| {
+        self.g.submit_pieces(l.into_iter().map(|p| (p.queue, p.commands, p.after)).collect(), wait, signal).unwrap_or_else(|e| {
             gpu::say(2, &e);
             0
         })

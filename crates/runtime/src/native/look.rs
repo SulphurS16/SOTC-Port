@@ -132,13 +132,29 @@ pub fn control(line: &str) {
             crate::info!("native: the static world's buckets {}", if on && core().g.caps.generated { "by commands the card makes itself" } else { "one by one" });
         }
         // decals tell: how the next layers' draws change pipelines (diagnostics).
-        Some("decals") => super::decals::TELL_LAYERS.store(if w.next() == Some("tell") { 60 } else { 0 }, Relaxed),
+        // (`decals seen`: how many of the next frame's decals the card draws.)
+        Some("decals") => match w.next() {
+            Some("seen") => super::decals::SEEN.store(true, Relaxed),
+            Some(w @ ("nowhere" | "somewhere")) => super::decals::NOWHERE.store(w == "nowhere", Relaxed),
+            what => super::decals::TELL_LAYERS.store(if what == Some("tell") { 60 } else { 0 }, Relaxed),
+        },
         // buckets cpu|card: the static world's buckets outside a pass's planes in every culled section left out (`statics::CPU_BUCKETS`).
         Some("buckets") => super::statics::CPU_BUCKETS.store(w.next() == Some("cpu"), Relaxed),
         // apart on|off: programs with large groups that use group memory on levels of their own (`gnm::order::APART`).
         Some("apart") => gnm::order::APART.store(match w.next() { Some("off") => 0, Some("all") => 2, _ => 1 }, Relaxed),
+        // beside on|off, opens MASK, stays MASK: jobs the console runs on compute queues in the card's queue beside the first; which
+        // of the frame's labels part the first queue's work, and whose jobs stay with the drawing (bit n: the label at +8 n).
+        Some("beside") => match (w.next(), w.next().and_then(|v| u64::from_str_radix(v.trim_start_matches("0x"), 16).ok())) {
+            (Some("opens"), Some(m)) => super::calls::OPENS.store(m, Relaxed),
+            (Some("stays"), Some(m)) => super::calls::STAYS.store(m, Relaxed),
+            (Some("tell"), _) => gnm::tape::TELL.store(2, Relaxed),
+            (how, _) => gnm::tape::BESIDE.store(how != Some("off"), Relaxed),
+        },
+        // stall wait|none: the console's command parser catching up counts as a full wait, as before 2026-12-23, or as nothing.
+        Some("stall") => super::calls::STALLS.store(w.next() == Some("wait"), Relaxed),
         // arguments always|read: every wait on the card names draws' arguments, or only those with some read after them (default).
         Some("arguments") => gnm::tape::ALWAYS.store(w.next() == Some("always"), Relaxed),
+        Some("settle") => gnm::textures::SETTLE_DRAWN.store(w.next() != Some("copy"), Relaxed),
         // gather each|one: the static world's culled sections turned into draws by a dispatch each, or all in one.
         Some("gather") => super::statics::EACH.store(w.next() == Some("each"), Relaxed),
         Some("without") => match w.next() {
@@ -245,16 +261,25 @@ pub fn whole(submission: u64) {
         _ => {
             WHOLE.store(0, Relaxed);
             core().g.wait(submission);
-            let mut text = String::new();
+            // (`levels.txt`: what each part took. `levels_at.txt`: when each was over, both queues' in one order.)
+            let (mut text, mut when) = (String::new(), String::new());
             for (i, f) in gnm::trail::take_whole(core().g).into_iter().enumerate() {
-                let all: f64 = f.iter().map(|x| x.0).sum();
-                crate::info!("native: the card took {:.2} ms for frame {i}, {} parts", all * 1e-6, f.len());
-                text += &format!("frame {i}: {:.3} ms\n", all * 1e-6);
-                for (t, name) in f {
-                    text += &format!("{:8.1} us  {name}\n", t * 1e-3);
+                let sum = |beside: bool| f.iter().filter(|x| x.2 == beside).map(|x| x.0).sum::<f64>() * 1e-6;
+                let all = sum(false);
+                crate::info!("native: the card took {all:.2} ms for frame {i}, {} parts; {:.2} ms in the queue beside", f.len(), sum(true));
+                text += &format!("frame {i}: {all:.3} ms\n");
+                when += &format!("frame {i}: {all:.3} ms\n");
+                for (t, name, beside, _) in &f {
+                    text += &format!("{:8.1} us  {}{name}\n", t * 1e-3, if *beside { "beside " } else { "" });
+                }
+                let mut f = f;
+                f.sort_by(|a, b| a.3.total_cmp(&b.3));
+                for (t, name, beside, at) in f {
+                    when += &format!("{:8.1} {:8.1} us  {}{}\n", at * 1e-3, t * 1e-3, if beside { "                                        | " } else { "" }, name.chars().take(150).collect::<String>());
                 }
             }
             if let Some(d) = crate::run_dir() {
+                std::fs::write(d.join("levels_at.txt"), when).ok();
                 std::fs::write(d.join("levels.txt"), text).ok();
             }
         }

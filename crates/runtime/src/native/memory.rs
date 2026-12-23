@@ -3,7 +3,7 @@
 //! - *The card's* (kind 2): the processor writes it and never reads it. Windows of its own, each backed by video memory; what
 //!   the processor wrote since the last time is found page by page and copied before each hand-over (`sync`).
 //! - *The processor's* (kind 1), where the card writes some results and labels: one range, committed for good and shown to the
-//!   card as it lies.
+//!   card as it lies (what is shown stays in the PC's memory whole, used or not), and a second one once the first is full.
 //!
 //! What is told anew each frame goes past both, into memory of its own (`gnm::frames`); what only the card writes into an arena
 //! of the card's (`gnm::arena`, `buffers`).
@@ -17,7 +17,11 @@ use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering::*};
 
 pub const START: u64 = 0x10_0000_0000;
-pub const END: u64 = 0x10_C000_0000;
+/// (The game never held more than 1,777 MiB in the runs of three days, all sixteen fights among them, 2026-12-23.)
+pub const END: u64 = 0x10_8000_0000;
+/// The second range.
+const MORE: u64 = 0x11_0000_0000;
+const MORE_END: u64 = 0x11_4000_0000;
 /// The card's kind: a stretch at the beginning of each window from here on.
 pub const CARD: u64 = 0x12_0000_0000;
 pub const CARD_END: u64 = 0x20_0000_0000;
@@ -35,25 +39,55 @@ const PAGE: u64 = 64 << 10;
 const FRAME: [u64; 2] = [16 << 20, 48 << 20];
 
 static HELD: AtomicBool = AtomicBool::new(false);
+static HELD_MORE: AtomicBool = AtomicBool::new(false);
+
+/// The range committed for good an address lies in.
+fn range(a: u64) -> Option<(u64, u64)> {
+    if !HELD.load(Relaxed) {
+        None
+    } else if (START..END).contains(&a) {
+        Some((START, END))
+    } else {
+        ((MORE..MORE_END).contains(&a) && HELD_MORE.load(Relaxed)).then_some((MORE, MORE_END))
+    }
+}
+/// Whether the card is shown an address of the processor's kind.
+pub fn shown(a: u64) -> bool {
+    (START..END).contains(&a) || (MORE..MORE_END).contains(&a)
+}
+/// Commits a range and shows it to the card. Nothing may write it meanwhile.
+fn show(core: &'static gnm::Core, a: u64, end: u64) -> Result<(), String> {
+    use windows_sys::Win32::System::Memory::{MEM_COMMIT, PAGE_READWRITE, VirtualAlloc};
+    // SAFETY: the range is reserved by `mem::reserve_guest_range`, nothing lies in it yet.
+    let p = unsafe { VirtualAlloc(a as _, (end - a) as usize, MEM_COMMIT, PAGE_READWRITE) };
+    if p.is_null() {
+        return Err(format!("{} MiB of memory for the game can't be had ({})", (end - a) >> 20, std::io::Error::last_os_error()));
+    }
+    // SAFETY: committed above, and never given back.
+    let b = unsafe { core.g.import(a as *mut u8, end - a) }?;
+    core.space.add(a, b, gnm::space::Twin::Shared);
+    Ok(())
+}
+/// The second range, when the first is full.
+fn more() -> bool {
+    static DONE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *DONE.get_or_init(|| {
+        let t = std::time::Instant::now();
+        let r = show(super::core(), MORE, MORE_END);
+        match &r {
+            Ok(()) => crate::warn!("native: {} MiB more of the game's memory shown to the card in {} ms: the first {} are full", (MORE_END - MORE) >> 20, t.elapsed().as_millis(), (END - START) >> 20),
+            Err(e) => crate::error!("native: no more memory for the game: {e}"),
+        }
+        HELD_MORE.store(r.is_ok(), Release);
+        r.is_ok()
+    })
+}
 
 /// Commits the processor's range and shows it to the card. Before anything of the game runs: it must not be written meanwhile.
 pub fn hold(core: &'static gnm::Core) -> Result<(), String> {
-    use windows_sys::Win32::System::Memory::{MEM_COMMIT, PAGE_READWRITE, VirtualAlloc};
     let t = std::time::Instant::now();
-    let mut a = START;
-    while a < END {
-        let n = WINDOW.min(END - a);
-        // SAFETY: the range is reserved by `mem::reserve_guest_range`, nothing lies in it yet.
-        let p = unsafe { VirtualAlloc(a as _, n as usize, MEM_COMMIT, PAGE_READWRITE) };
-        if p.is_null() {
-            return Err(format!("{} GiB of memory for the game can't be had ({})", (END - START) >> 30, std::io::Error::last_os_error()));
-        }
-        // SAFETY: committed above, and never given back.
-        let b = unsafe { core.g.import(a as *mut u8, n) }?;
-        core.space.add(a, b, gnm::space::Twin::Shared);
-        a += n;
-    }
-    *PLACES.lock() = [Zone::new(((END - START) / MIB) as usize), Zone::new(((CARD_END - CARD) / WINDOW * (STRETCH / MIB)) as usize)];
+    show(core, START, END)?;
+    *PLACES.lock() = [Zone::new(((END - START + MORE_END - MORE) / MIB) as usize), Zone::new(((CARD_END - CARD) / WINDOW * (STRETCH / MIB)) as usize)];
     HELD.store(true, Release);
     {
         // (Programs read from the first 4 GiB for what has no address: nothing of ours may lie there.)
@@ -101,18 +135,18 @@ impl Drop for Held {
 
 /// The parts of [a, a + n) that are the process's to commit, protect and give back as ever: those outside the held range.
 pub fn outside(a: u64, n: u64) -> Option<(u64, u64)> {
-    if !HELD.load(Relaxed) || a + n <= START || a >= END {
-        return Some((a, n));
+    // (Nothing of the game's lies across the start of a range.)
+    match range(a) {
+        None => Some((a, n)),
+        Some((_, end)) => (a + n > end).then(|| (end, a + n - end)),
     }
-    // (Nothing of the game's lies across the start.)
-    (a + n > END).then(|| (END, a + n - END))
 }
 
 /// Clears what of [a, a + n) lies in the held range.
 pub fn zero(a: u64, n: u64) {
-    if HELD.load(Relaxed) && a >= START && a < END {
+    if let Some((_, end)) = range(a) {
         // SAFETY: committed for good, and the game has just been given it anew.
-        unsafe { std::ptr::write_bytes(a as *mut u8, 0, n.min(END - a) as usize) };
+        unsafe { std::ptr::write_bytes(a as *mut u8, 0, n.min(end - a) as usize) };
     }
 }
 
@@ -161,13 +195,18 @@ impl Zone {
 }
 
 const PER_STRETCH: usize = (STRETCH / MIB) as usize;
+/// Megabytes of the processor's first range.
+const FIRST: usize = ((END - START) / MIB) as usize;
 /// A megabyte's address, and the zone and megabyte of an address.
 fn address(zone: usize, i: usize) -> u64 {
-    if zone == 0 { START + i as u64 * MIB } else { CARD + (i / PER_STRETCH) as u64 * WINDOW + (i % PER_STRETCH) as u64 * MIB }
+    if zone == 0 && i >= FIRST { MORE + (i - FIRST) as u64 * MIB } else if zone == 0 { START + i as u64 * MIB } else { CARD + (i / PER_STRETCH) as u64 * WINDOW + (i % PER_STRETCH) as u64 * MIB }
 }
 fn megabyte(a: u64) -> Option<(usize, usize)> {
     if (START..END).contains(&a) {
         return Some((0, ((a - START) / MIB) as usize));
+    }
+    if (MORE..MORE_END).contains(&a) {
+        return Some((0, FIRST + ((a - MORE) / MIB) as usize));
     }
     let (w, at) = ((a.wrapping_sub(CARD)) / WINDOW, a % WINDOW);
     ((CARD..CARD_END).contains(&a) && at < STRETCH).then(|| (1, w as usize * PER_STRETCH + (at / MIB) as usize))
@@ -195,10 +234,12 @@ pub fn place(bytes: u64, alignment: u64) -> Result<u64, Option<u64>> {
     let pages = bytes.div_ceil(PAGE);
     let heap = heap.max(1);
     let zone = (kind == 2) as usize;
-    let found = l[zone].find(heap, pages, alignment, if zone == 0 { usize::MAX } else { PER_STRETCH });
+    // (No block lies across the end of the first range.)
+    let found = l[zone].find(heap, pages, alignment, if zone == 0 { FIRST } else { PER_STRETCH });
+    let there = |i: usize| i < FIRST || more();
     let (zone, first, page) = match found {
-        Some((i, p)) if zone == 0 || backed(i / PER_STRETCH) => (zone, i, p),
-        _ => match l[0].find(heap, pages, alignment, usize::MAX) {
+        Some((i, p)) if zone == 0 && there(i) || zone == 1 && backed(i / PER_STRETCH) => (zone, i, p),
+        _ => match l[0].find(heap, pages, alignment, FIRST).filter(|f| there(f.0)) {
             Some((i, p)) => (0, i, p),
             None => {
                 static SAID: AtomicBool = AtomicBool::new(false);
@@ -265,6 +306,51 @@ pub fn note(a: u64, b: u64, taken: bool) {
         }
         p += PAGE;
     }
+}
+
+// --- Pixels no longer needed -----------------------------------------------------------------------------------------------------
+
+/// Bytes of streamed textures' pixels given back to the system, and pages the game touched again since.
+static GIVEN: AtomicU64 = AtomicU64::new(0);
+static TOUCHED: AtomicU64 = AtomicU64::new(0);
+
+/// The pixels in [a, b) are on the card, and the processor looks at them no more: the whole pages among them go back to the system,
+/// the game's mapping stays. (Its textures' pixels took 3.7 GB of what the system can promise, 2026-12-23. The idea from the owner's
+/// another port, `render::pixels`.) Should the game touch one again after all, it finds zeros (`touched`). `SOTC_KEEP_PIXELS=1`:
+/// they stay.
+pub fn done_with(a: u64, b: u64) {
+    use windows_sys::Win32::System::Memory::{MEM_DECOMMIT, VirtualFree};
+    static KEEP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !HELD.load(Relaxed) || a < STREAMED || b > ELSEWHERE || *KEEP.get_or_init(|| std::env::var("SOTC_KEEP_PIXELS").is_ok_and(|v| v == "1")) {
+        return;
+    }
+    let (a, b) = (a.next_multiple_of(PAGE), b / PAGE * PAGE);
+    if a < b {
+        // SAFETY: pages of the game's texture memory, just read; a later touch brings them back (`touched`).
+        unsafe { VirtualFree(a as _, (b - a) as usize, MEM_DECOMMIT) };
+        GIVEN.fetch_add(b - a, Relaxed);
+    }
+}
+
+/// A fault at an address: a page given back by `done_with` comes back, empty. False: it isn't one.
+pub fn touched(a: u64) -> bool {
+    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, MEMORY_BASIC_INFORMATION, PAGE_READWRITE, VirtualAlloc, VirtualQuery};
+    if !HELD.load(Relaxed) || !(STREAMED..ELSEWHERE).contains(&a) || GIVEN.load(Relaxed) == 0 {
+        return false;
+    }
+    // SAFETY: plain queries and commits of this process's own reserved addresses.
+    unsafe {
+        let mut m: MEMORY_BASIC_INFORMATION = std::mem::zeroed();
+        if VirtualQuery(a as _, &mut m, std::mem::size_of_val(&m)) == 0 || m.State != MEM_RESERVE || VirtualAlloc((a / PAGE * PAGE) as _, PAGE as usize, MEM_COMMIT, PAGE_READWRITE).is_null() {
+            return false;
+        }
+    }
+    TOUCHED.fetch_add(1, Relaxed);
+    true
+}
+/// MiB given back so far, and pages that came back.
+pub fn given() -> (u64, u64) {
+    (GIVEN.load(Relaxed) >> 20, TOUCHED.load(Relaxed))
 }
 
 // --- What the processor wrote --------------------------------------------------------------------------------------------------

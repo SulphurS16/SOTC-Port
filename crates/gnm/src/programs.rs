@@ -19,6 +19,9 @@ pub struct Program {
     pub name: String,
     pub source: shaders::Program,
     shader: OnceLock<Option<Shader>>,
+    /// Its translation's words until its module is made (`shader` has none), and how many there were.
+    words: Mutex<Vec<u32>>,
+    size: AtomicUsize,
     module: OnceLock<Option<Module>>,
     compute: OnceLock<Option<Pipeline>>,
     /// The user register an indirect draw's first instance goes into (vertex programs).
@@ -211,8 +214,12 @@ pub struct Programs {
     /// another (2026-12-22). With their place in the file; by their hash, that place; the file that keeps them.
     kept_computes: Mutex<Vec<(usize, &'static Program)>>,
     dispatched: Mutex<(HashMap<u64, usize>, Option<std::fs::File>)>,
-    /// How many compute programs that file named at the start.
+    /// How many compute programs that file named at the start (and the list the port carries).
     listed: AtomicUsize,
+    /// How many pipelines were known when the list the port carries had been read (`know`; 0: it wasn't).
+    carried: AtomicUsize,
+    /// Pipelines from the store a helper is making (`Left::pipelines`).
+    storing: AtomicUsize,
     /// Compute programs whose pipelines dispatches wait for (`want`): made before anything else, the largest first. (A first start's
     /// world stood still 30 s while one of the game's workers made those of its dispatches one after another, 2026-12-22.)
     wanted: Mutex<Vec<&'static Program>>,
@@ -256,6 +263,8 @@ pub struct Left {
     pub kept: usize,
     /// The other compute programs loaded.
     pub computes: usize,
+    /// Pipelines known from earlier runs or the port's own list whose programs are loaded.
+    pub pipelines: usize,
     /// The other programs in line: translations and parts.
     pub others: usize,
 }
@@ -263,6 +272,9 @@ pub struct Left {
 /// Compute programs a helper has taken from its lines and is making (`Programs::computes_left`): those earlier runs dispatched or a
 /// dispatch waits for, and the others.
 static COMPUTING: [AtomicUsize; 2] = [AtomicUsize::new(0), AtomicUsize::new(0)];
+
+/// The one of them all.
+static ALL: OnceLock<&'static Programs> = OnceLock::new();
 
 /// When the first program was loaded; how many helpers are at work; how many programs there were when all being ready was last
 /// told (`Programs::ready`).
@@ -303,6 +315,8 @@ impl Programs {
             kept_computes: Mutex::default(),
             dispatched: Mutex::default(),
             listed: AtomicUsize::new(0),
+            carried: AtomicUsize::new(0),
+            storing: AtomicUsize::new(0),
             wanted: Mutex::default(),
             more: Condvar::new(),
             known: RwLock::default(),
@@ -317,6 +331,7 @@ impl Programs {
             spent: Default::default(),
             translations: OnceLock::new(),
         }));
+        ALL.set(p).ok();
         let n = std::thread::available_parallelism().map_or(4, |n| n.get());
         let helpers = (n * 3 / 4).clamp(1, 16);
         BUSY.store(helpers, Relaxed);
@@ -367,6 +382,8 @@ impl Programs {
                     registers: source.user_registers().min(16) as u32,
                     source,
                     shader: OnceLock::new(),
+                    words: Mutex::default(),
+                    size: AtomicUsize::new(0),
                     module: OnceLock::new(),
                     compute: OnceLock::new(),
                     images: OnceLock::new(),
@@ -461,39 +478,53 @@ impl Programs {
                         counted = Some(0);
                         break p;
                     }
-                    let compute = {
+                    // (Compute programs nothing is known to dispatch: with the list the port carries, after all that is known to be
+                    // wanted; without one, any of them may be.)
+                    let listed = self.carried.load(Relaxed) > 0;
+                    let compute = || {
                         let mut l = self.computes.lock();
-                        if loaded_order() {
+                        let p = if loaded_order() {
                             (!l.is_empty()).then(|| l.remove(0))
                         } else {
                             let i = (0..l.len()).max_by_key(|&i| l[i].source.code.len());
                             i.map(|i| l.swap_remove(i))
-                        }
+                        };
+                        COMPUTING[1].fetch_add(p.is_some() as usize, Relaxed);
+                        p
                     };
-                    if let Some(p) = compute {
-                        COMPUTING[1].fetch_add(1, Relaxed);
+                    if let Some(p) = Some(()).filter(|_| !listed).and_then(|_| compute()) {
                         counted = Some(1);
                         break p;
                     }
                     // (With the pipeline caches read at the start, the store's pipelines are found there quickly and come before
                     // the programs' parts: the first frames of a place then find theirs ready. Without, making them is compiling,
-                    // and they come last: before the parts, the game stood still for 20 s, run 20261221-024623.)
-                    let warm = gpu::CACHE_READ.load(Relaxed) > 0;
+                    // and they come last: before the parts, the game stood still for 20 s, run 20261221-024623. With the port's own
+                    // list they are what play needs, and the loading screen is held for them, `native::hold`: before the rest.)
+                    let warm = gpu::CACHE_READ.load(Relaxed) > 0 || listed;
                     if !warm {
                         if let Some(p) = q.pop_front() {
                             break p;
                         }
                     }
+                    self.storing.fetch_add(1, Relaxed);
                     let later = self.later.lock().pop_front();
+                    if later.is_none() {
+                        self.storing.fetch_sub(1, Relaxed);
+                    }
                     match later {
                         Some(s) => {
                             drop(q);
                             s.made.get_or_init(|| self.make(&s.key).map_err(|e| gpu::say(2, &e)).ok());
+                            self.storing.fetch_sub(1, Relaxed);
                             q = self.queue.lock();
                         }
                         None => match q.pop_front() {
                             Some(p) => break p,
                             None => {
+                                if let Some(p) = Some(()).filter(|_| listed).and_then(|_| compute()) {
+                                    counted = Some(1);
+                                    break p;
+                                }
                                 // (Every line was found empty under the queue's lock: when the last helper at work comes here,
                                 // all is ready.)
                                 if BUSY.fetch_sub(1, Relaxed) == 1 {
@@ -551,7 +582,9 @@ impl Programs {
         let wanted = self.wanted.lock().len();
         let computes = self.computes.lock().len();
         let others = self.queue.lock().len();
+        let pipelines = self.later.lock().len() + self.storing.load(Relaxed);
         Left {
+            pipelines,
             listed: self.listed.load(Relaxed),
             kept: kept + wanted + COMPUTING[0].load(Relaxed),
             computes: computes + COMPUTING[1].load(Relaxed),
@@ -571,14 +604,17 @@ impl Programs {
 
     /// Reads which compute programs earlier runs dispatched, to make them first (`kept_computes`); new ones go there.
     pub fn keep_computes(&self, file: std::path::PathBuf) {
+        self.computes_from(&std::fs::read_to_string(&file).unwrap_or_default());
+        self.dispatched.lock().1 = std::fs::OpenOptions::new().append(true).create(true).open(&file).map_err(|e| gpu::say(1, &format!("compute programs dispatched can't be kept: {e}"))).ok();
+    }
+
+    fn computes_from(&self, text: &str) {
         let mut d = self.dispatched.lock();
-        let read = std::fs::read_to_string(&file).unwrap_or_default();
-        for h in read.lines().filter_map(|l| u64::from_str_radix(l.trim(), 16).ok()) {
+        for h in text.lines().filter_map(|l| u64::from_str_radix(l.trim(), 16).ok()) {
             let n = d.0.len();
             d.0.entry(h).or_insert(n);
         }
         self.listed.store(d.0.len(), Relaxed);
-        d.1 = std::fs::OpenOptions::new().append(true).create(true).open(&file).map_err(|e| gpu::say(1, &format!("compute programs dispatched can't be kept: {e}"))).ok();
     }
 
     /// A compute program dispatched for the first time in this run: into the file, if it is new there.
@@ -602,7 +638,12 @@ impl Programs {
     pub fn shader<'a>(&self, p: &'a Program) -> Option<&'a Shader> {
         p.shader
             .get_or_init(|| match self.timed(p, &Variant::default(), "default") {
-                Ok(s) => Some(s.0),
+                Ok((mut s, _)) => {
+                    // (The words are kept only until its module is made: those of 16,000 programs came to 1.2 GB, 2026-12-23.)
+                    p.size.store(s.spirv.len(), Relaxed);
+                    *p.words.lock() = std::mem::take(&mut s.spirv);
+                    Some(s)
+                }
                 Err(e) => {
                     gpu::say(2, &format!("{}: not translated: {e}", p.name));
                     None
@@ -617,8 +658,12 @@ impl Programs {
     }
 
     pub fn remember(&self, file: std::path::PathBuf) {
+        self.images_from(&std::fs::read_to_string(&file).unwrap_or_default());
+        self.known.write().1 = Some(file);
+    }
+    fn images_from(&self, text: &str) {
         let mut k = self.known.write();
-        for l in std::fs::read_to_string(&file).unwrap_or_default().lines() {
+        for l in text.lines() {
             let w: Vec<&str> = l.split_whitespace().collect();
             let [hash, rest @ ..] = &w[..] else { continue };
             let Ok(hash) = u64::from_str_radix(hash, 16) else { continue };
@@ -627,15 +672,39 @@ impl Programs {
                 let [r, s, c] = n[..] else { return None };
                 Some((r, *SHAPES.get(s as usize)?, *CLASSES.get(c as usize)?))
             };
-            k.0.insert(hash, rest.iter().filter_map(|x| one(x)).collect());
+            k.0.entry(hash).or_insert_with(|| rest.iter().filter_map(|x| one(x)).collect());
         }
-        k.1 = Some(file);
+    }
+
+    /// What the port's own test runs met, the list it carries (`tools/run/proglist.py`: pipelines, compute programs, programs' images,
+    /// a blank line between, deflated): known besides what this PC's earlier runs left, so that a first start prepares what play
+    /// needs first. After those files are read.
+    pub fn know(&self, packed: &[u8]) {
+        let Some(t) = miniz_oxide::inflate::decompress_to_vec_zlib(packed).ok().and_then(|b| String::from_utf8(b).ok()) else {
+            return gpu::say(2, "the list of programs the port carries can't be read");
+        };
+        let mut l = t.split("\n\n");
+        if l.next() != Some("SOTC programs 1") {
+            return gpu::say(2, "the list of programs the port carries is of another kind");
+        }
+        let (pipelines, computes, images) = (l.next().unwrap_or(""), l.next().unwrap_or(""), l.next().unwrap_or(""));
+        let before = self.store.lock().known.len();
+        self.pipelines_from(pipelines);
+        let all = self.store.lock().known.len();
+        self.computes_from(computes);
+        self.images_from(images);
+        self.carried.store(all, Relaxed);
+        gpu::say(0, &format!("the list of programs the port carries: {all} pipelines ({} not met on this PC yet), {} compute programs", all - before, self.listed.load(Relaxed)));
     }
 
     /// Reads the pipelines earlier runs made from a file, to make each again as soon as its programs are there; new ones go there.
     pub fn keep_pipelines(&self, file: std::path::PathBuf) {
+        self.pipelines_from(&std::fs::read_to_string(&file).unwrap_or_default());
+        self.store.lock().file = std::fs::OpenOptions::new().append(true).create(true).open(&file).map_err(|e| gpu::say(1, &format!("pipelines made can't be kept: {e}"))).ok();
+    }
+    fn pipelines_from(&self, text: &str) {
         let mut s = self.store.lock();
-        for l in std::fs::read_to_string(&file).unwrap_or_default().lines() {
+        for l in text.lines() {
             let n: Vec<u64> = l.split_whitespace().filter_map(|x| u64::from_str_radix(x, 16).ok()).collect();
             let [vertex, pixel, rest @ ..] = &n[..] else { continue };
             let [b0, b1, b2, b3, b4, b5, b6, b7, mask, c0, c1, c2, c3, c4, c5, c6, c7, depth, topology, lines, r0, r1] = rest[..] else { continue };
@@ -657,7 +726,6 @@ impl Programs {
                 }
             }
         }
-        s.file = std::fs::OpenOptions::new().append(true).create(true).open(&file).map_err(|e| gpu::say(1, &format!("pipelines made can't be kept: {e}"))).ok();
     }
 
     /// The pipelines kept from earlier runs that a program just there completes.
@@ -769,10 +837,25 @@ impl Programs {
         }
         p.module
             .get_or_init(|| {
-                let s = self.shader(p)?;
-                self.g.module(&s.spirv).map_err(|e| gpu::say(2, &format!("{}: {e}", p.name))).ok()
+                self.shader(p)?;
+                let mut w = std::mem::take(&mut *p.words.lock());
+                if w.is_empty() {
+                    w = self.timed(p, &Variant::default(), "default").ok()?.0.spirv;
+                }
+                self.g.module(&w).map(|m| m.with_words(self.again(p, Variant::default()))).map_err(|e| gpu::say(2, &format!("{}: {e}", p.name))).ok()
             })
             .as_ref()
+    }
+
+    /// A program's words once more, for a module that was let go (`gpu::Module::let_go`): from the kept translations, or translated
+    /// again.
+    fn again(&self, p: &Program, v: Variant) -> impl Fn() -> Option<Vec<u32>> + Send + Sync + 'static {
+        let hash = p.hash;
+        move || {
+            let s = *ALL.get()?;
+            let p = s.by_hash.lock().get(&hash).copied()?;
+            s.timed(p, &v, "default").ok().map(|x| x.0.spirv)
+        }
     }
 
     /// A compute program's pipeline; waits for it if it isn't done.
@@ -791,13 +874,15 @@ impl Programs {
             .get_or_init(|| {
                 let m = self.module(p)?;
                 let s = self.shader(p)?;
+                let n = p.size.load(Relaxed);
                 self.made.fetch_add(1, Relaxed);
                 let t = std::time::Instant::now();
                 let r = self.g.compute(m, if s.wave64 { 64 } else { self.options.subgroup_size }).map_err(|e| gpu::say(2, &format!("{}: {e}", p.name))).ok();
                 // (A compute pipeline the driver takes long over holds up the frame that dispatches it first: named, to find them.)
                 if t.elapsed().as_millis() >= 500 {
-                    gpu::say(1, &format!("{}: its compute pipeline took {} ms to make ({} words{})", p.name, t.elapsed().as_millis(), s.spirv.len(), if s.wave64 { ", 64 lanes" } else { "" }));
+                    gpu::say(1, &format!("{}: its compute pipeline took {} ms to make ({} words{})", p.name, t.elapsed().as_millis(), n, if s.wave64 { ", 64 lanes" } else { "" }));
                 }
+                m.let_go();
                 r
             })
             .as_ref();
@@ -870,7 +955,7 @@ impl Programs {
             use std::io::Write;
             let _ = writeln!(f.lock(), "{:016x} {what} {:?} {:016x} {}", p.hash, v.record, fnv(0xcbf2_9ce4_8422_2325, &s.spirv), s.spirv.len());
         }
-        let m = if what == "default" { None } else { Some(self.g.module(&s.spirv)?) };
+        let m = if what == "default" { None } else { Some(self.g.module(&s.spirv)?.with_words(self.again(p, v.clone()))) };
         static TOLD: AtomicUsize = AtomicUsize::new(0);
         if t.elapsed().as_millis() >= 50 && TOLD.fetch_add(1, Relaxed) < 20 {
             gpu::say(1, &format!("{} ({what}): translated in {} ms, {} words", p.name, t.elapsed().as_millis(), s.spirv.len()));
@@ -963,6 +1048,8 @@ impl Programs {
             self.g.part_front(&d)
         };
         let p = Arc::new(p.map_err(|e| gpu::say(2, &e)).ok()?);
+        // (Another part of it is rarely wanted: wireframe.)
+        m.let_go();
         Some(self.parts.write().entry(key).or_insert(p).clone())
     }
 

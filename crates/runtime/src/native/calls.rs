@@ -121,7 +121,7 @@ own! {
     write_after_shader: 0x86f5e0, fn(u64, u32, u64, u32), write_after_shader;
     wait_label: 0x86edc0, fn(u64, u64, u32, u32, u32), wait_label;
     wait_label_stall: 0x86eec0, fn(u64, u64, u32, u32), wait_label_stall;
-    stall: 0x86ee70, fn(u64), wait;
+    stall: 0x86ee70, fn(u64), stall;
     flush: 0x86f1d0, fn(u64), wait;
     wait_writes: 0x86cf40, fn(u64), wait;
     event: 0x86ced0, fn(u64), nothing;
@@ -137,6 +137,7 @@ own! {
     after_all: 0x92720, fn(u64), wait_rc;
     after_compute: 0x927d0, fn(u64), wait_rc;
     labels(also): 0x92500, fn(u64, u32, u64) -> u64, labels;
+    compute_list: 0x90670, fn(u64, u64) -> u64, compute_list;
 }
 
 extern "sysv64" fn nothing(_: u64) {}
@@ -158,6 +159,17 @@ extern "sysv64" fn init(ctx: u64, commands: u64, bytes: u32, tables: u64, table_
     c.reset((tables, tables + table_bytes as u64));
     // SAFETY: as in `cx`.
     unsafe { wr(ctx + PLACE, c as *mut Context as u64) };
+}
+
+/// A job the console runs on one of its compute queues asks for a list of such a queue (`RunFunctionAsRenderJob` 0xc12a0, with what
+/// the job is told). It gets none, as with `enableAsyncCompute` 0, and goes on in its caller's list, whose rest is the job's alone:
+/// the caller is given a new one. The frame builder may still take it to the card's own queue beside the first (`gnm::tape`).
+extern "sysv64" fn compute_list(_backend: u64, params: u64) -> u64 {
+    // SAFETY: what a render job is told begins with the engine's context.
+    if let Some(c) = of(unsafe { rd(params) }) {
+        c.beside();
+    }
+    0
 }
 
 extern "sysv64" fn submit(ctx: u64, _frame: u64) -> i32 {
@@ -218,7 +230,7 @@ extern "sysv64" fn resources(lcue: u64, stage: u32, words: u64) {
     if gnm::trail::on().is_some() {
         // SAFETY: the words the program's table names: a pointer.
         let p: u64 = unsafe { rd(words) };
-        if !(super::memory::START..super::memory::END).contains(&p) {
+        if !super::memory::shown(p) {
             crate::warn!("native: a table of resources at {p:#x}, which the card can't see");
         }
     }
@@ -411,6 +423,16 @@ extern "sysv64" fn wait_label_stall(ctx: u64, address: u64, _mask: u32, value: u
         c.wait_for(address, 5, value);
     }
 }
+/// `stallCommandBufferParser` (PFP_SYNC_ME): the part of the console's command processor that reads arguments ahead catches up with
+/// the part that draws and dispatches, which may be waiting for a label. No running program is waited for: that label's wait does it,
+/// ours too. Taken for a full wait until 2026-12-23, it put the fur's 16 indirect dispatches of each step, which the game has the
+/// card do at once, one behind the other on levels of their own (some 30 a frame), and began passes again. (`native stall wait`: so.)
+extern "sysv64" fn stall(ctx: u64) {
+    if STALLS.load(Relaxed) {
+        wait(ctx);
+    }
+}
+pub static STALLS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 extern "sysv64" fn wait_rc(rc: u64) {
     if let Some(c) = of(rc) {
         c.barrier();
@@ -419,6 +441,27 @@ extern "sysv64" fn wait_rc(rc: u64) {
 
 /// The frame's 39 labels (docs/native/WAITS.md, 4.2).
 static LABELS: AtomicU64 = AtomicU64::new(0);
+
+/// What one of the frame's labels means for the card's queue beside the first, by its place among them. `Opens`: what jobs of the
+/// console's compute queues wait for: the frame's data copied, all shadows, the depths done, their mips and what the fog reads,
+/// its particles. `Stays`: set by jobs whose results the drawing needs at once (skinning, what the materials say, the foliage's
+/// displacers), by one that ran five times slower beside the G-buffer (the sun's shadows, 2026-12-23), and by small ones not worth
+/// parting the frame for (the particles' light, the post effects' preparation, the water's step). So beside the drawing go the
+/// fur, the particles, the foliage's culling, the probes, the lights' clusters, the fur's occlusion and the fog. (Bit 63: also
+/// jobs that set labels of their own stay.)
+pub static OPENS: AtomicU64 = AtomicU64::new(1 | 1 << (0x80 / 8) | 1 << (0xd0 / 8) | 1 << (0xa0 / 8) | 1 << (0x98 / 8) | 1 << (0x88 / 8));
+pub static STAYS: AtomicU64 = AtomicU64::new(0x34_AA00_0086);
+fn named(address: u64) -> gnm::tape::Named {
+    let k = address.wrapping_sub(LABELS.load(Acquire));
+    let is = |m: &AtomicU64| k < 39 * 8 && m.load(Relaxed) >> (k / 8) & 1 != 0;
+    if is(&STAYS) || k >= 39 * 8 && STAYS.load(Relaxed) >> 63 != 0 {
+        gnm::tape::Named::Stays
+    } else if is(&OPENS) {
+        gnm::tape::Named::Opens
+    } else {
+        gnm::tape::Named::Sets
+    }
+}
 
 extern "sysv64" fn labels(rc: u64, n: u32, first: u64) -> u64 {
     let a = own::labels().map_or(0, |f| f(rc, n, first));
@@ -461,6 +504,7 @@ extern "sysv64" fn write_at_end(ctx: u64, _event: u32, _to: u32, address: u64, s
         return;
     }
     let Some(c) = cx(ctx) else { return };
+    c.sets(address, named(address));
     if matches!(address.wrapping_sub(LABELS.load(Acquire)), 0x40 | 0x68) {
         return; // (Theirs to write, once its draws are planned.)
     }

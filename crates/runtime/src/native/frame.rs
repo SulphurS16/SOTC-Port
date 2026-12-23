@@ -120,16 +120,18 @@ fn show(w: Whole, f: gnm::tape::Frame) {
     let Whole { last, uploads, picture, entry, buffer, arg } = w;
     let mut l = core().build(uploads, f, last);
     mark("commands made", l.len() as u64);
+    // (What is added goes behind the frame's work: its last piece is the first queue's.)
+    let end = &mut l.last_mut().unwrap().commands;
     let shots = shots(frame);
     let mut taken = None;
     if let (Some(i), false) = (&picture, shots.is_empty()) {
         taken = capture(i).map_err(|e| crate::error!("native: a screenshot: {e}")).ok().map(|(s, b)| {
-            l.push(s);
+            end.push(s);
             b
         });
     }
-    let film = picture.as_ref().and_then(|i| super::film::take(i, &mut l));
-    let looks = super::look::take(&mut l);
+    let film = picture.as_ref().and_then(|i| super::film::take(i, end));
+    let looks = super::look::take(end);
     let t = Instant::now();
     let n = match (&picture, WINDOW.lock().as_mut()) {
         (Some(i), Some(w)) => present(w, i, entry, l),
@@ -165,7 +167,7 @@ fn show(w: Whole, f: gnm::tape::Frame) {
 }
 
 /// Puts a picture into the window's next image, behind the lists.
-fn present(w: &mut Window, picture: &Arc<Image>, entry: u32, mut l: Vec<Submission>) -> u64 {
+fn present(w: &mut Window, picture: &Arc<Image>, entry: u32, mut l: Vec<gnm::tape::Piece>) -> u64 {
     use crate::gpu::vk::window::{CLIENT_H, CLIENT_W, RESIZED};
     let size = (CLIENT_W.load(Relaxed), CLIENT_H.load(Relaxed));
     let changed = RESIZED.swap(false, SeqCst) || size != (w.chain.width, w.chain.height);
@@ -209,6 +211,9 @@ fn present(w: &mut Window, picture: &Arc<Image>, entry: u32, mut l: Vec<Submissi
             if crate::overlay::on() {
                 overlay(&mut c, to, w.chain.height);
             }
+            if let Some(p) = super::hold::progress() {
+                preparing(&mut c, to, w.chain.height, p);
+            }
             // (`native window NAME`: the window's image as shown, for tests.)
             let mut from = Access::CopyTo;
             if let Some(f) = WINDOW_SHOT.lock().take() {
@@ -223,7 +228,7 @@ fn present(w: &mut Window, picture: &Arc<Image>, entry: u32, mut l: Vec<Submissi
                 }
             }
             c.image(to, from, Access::Present);
-            l.push(c.finish());
+            l.last_mut().unwrap().commands.push(c.finish());
         }
         Err(e) => crate::error!("native: {e}"),
     }
@@ -354,42 +359,57 @@ fn sharpen(c: &mut gnm::gpu::Commands, picture: &Arc<Image>, entry: u32) -> Opti
     Some(out.clone())
 }
 
-/// The performance overlay's pixels (`crate::overlay`), new twice a second into the next of a few buffers (frames still being drawn
-/// read the others), copied into the top left corner of the window's image.
+/// The performance overlay (`crate::overlay`), new twice a second, in the top left corner of the window's image.
 fn overlay(c: &mut gnm::gpu::Commands, to: &Image, height: u32) {
-    struct Ring {
-        bufs: Vec<Buffer>,
-        k: usize,
-        size: (u32, u32),
-    }
     static RING: Mutex<Option<Ring>> = Mutex::new(None);
+    let (lines, new) = crate::overlay::lines();
+    if !write(&RING, c, to, height, &lines, new, false) {
+        crate::overlay::set(false);
+    }
+}
+
+/// How far a first start's preparation is (`hold::progress`), at the bottom of the loading screen.
+fn preparing(c: &mut gnm::gpu::Commands, to: &Image, height: u32, percent: u32) {
+    static RING: Mutex<Option<Ring>> = Mutex::new(None);
+    static LAST: AtomicU64 = AtomicU64::new(u64::MAX);
+    let new = LAST.swap(percent as u64, Relaxed) != percent as u64;
+    write(&RING, c, to, height, &[format!("PREPARING FOR THE FIRST START  {percent:>3}%")], new, true);
+}
+
+/// Buffers a few lines of text are drawn into in turn (frames still being drawn read the others).
+struct Ring {
+    bufs: Vec<Buffer>,
+    k: usize,
+    size: (u32, u32),
+}
+
+/// Lines of text over the window's image: in its top left corner, or `low`, in the middle near its bottom. False: no memory for it.
+fn write(ring: &Mutex<Option<Ring>>, c: &mut gnm::gpu::Commands, to: &Image, height: u32, lines: &[String], new: bool, low: bool) -> bool {
     const MOST: u64 = 1 << 20;
     let order = match to.desc.format {
         gnm::gpu::Format::BGRA8 => [2, 1, 0, 3],
         gnm::gpu::Format::RGBA8 => [0, 1, 2, 3],
-        _ => return,
+        _ => return true,
     };
-    let mut g = RING.lock();
-    let (lines, new) = crate::overlay::lines();
+    let mut g = ring.lock();
     if lines.is_empty() {
-        return;
+        return true;
     }
     if g.is_none() {
         let bufs: Result<Vec<Buffer>, String> = (0..4).map(|_| core().g.upload_buffer(MOST)).collect();
         match bufs {
             Ok(bufs) => *g = Some(Ring { bufs, k: 0, size: (0, 0) }),
             Err(e) => {
-                crate::warn!("native: the overlay: {e}");
-                crate::overlay::set(false);
-                return;
+                crate::warn!("native: text over the picture: {e}");
+                return false;
             }
         }
     }
     let r = g.as_mut().unwrap();
     if new || r.size.0 == 0 {
-        let (w, h, px) = crate::overlay::draw(&lines, (height / 450).max(1), order);
+        let (w, h, px) = crate::overlay::draw(lines, (height / 450).max(1), order);
         if px.len() as u64 > MOST || w > to.desc.width || h > to.desc.height {
-            return;
+            return true;
         }
         r.k = (r.k + 1) % r.bufs.len();
         // SAFETY: the buffer is mapped and MOST bytes long; frames that read it were handed over three renewals ago.
@@ -397,10 +417,12 @@ fn overlay(c: &mut gnm::gpu::Commands, to: &Image, height: u32) {
         r.size = (w, h);
     }
     let m = (height / 90).max(4) as i32;
+    let at = if low { [((to.desc.width - r.size.0) / 2) as i32, (to.desc.height - r.size.1) as i32 - 4 * m, 0] } else { [m, m, 0] };
     c.image(to, Access::CopyTo, Access::CopyTo);
     c.barriers();
-    let region = Region { mip: 0, layer: 0, layers: 1, offset: [m, m, 0], size: [r.size.0, r.size.1, 1] };
+    let region = Region { mip: 0, layer: 0, layers: 1, offset: at, size: [r.size.0, r.size.1, 1] };
     c.copy_to_image(&r.bufs[r.k], 0, r.size.0, r.size.1, to, &region, false);
+    true
 }
 
 /// Waits, sleeping, until the card has finished the frame before the one just ended (the game's own wait spins): what that one
@@ -555,7 +577,7 @@ fn count(shown: Duration) {
     let per = |us: u32| us as f32 / 1000.0 / f.len().max(1) as f32;
     let waits = gnm::tape::WAITS.each_ref().map(|c| c.swap(0, Relaxed) / f.len().max(1) as u32);
     crate::info!(
-        "native: {} frames in {:.1} s, ms median {:.2}, 95 % {:.2}, worst {:.2}; building after the flip {:.2}, in all {:.2} (order {:.2}: copies {:.2}, looks {:.2}, levels {:.2}; commands {:.2}); presenting {:.2}; last frame {} draws, {} dispatches, {} passes, {} waits (now {} levels of {} steps, {} of which may touch more than is known; the card's own {} a frame, {} of them for draws' arguments), {} lost; pipelines {} made ({} waited for, {} ms; {} joined, {} us each, {} without their parts ready; making them: modules {} ms, parts {} ms, {} variants translated in {} ms: {} for inputs, {} for targets, {} for counted draws), {} to translate; {} textures, {} of {} MiB of the card's, {} of {} in the game's buffers; told {} + {} KiB a frame at most ({} KiB over), {} KiB copied; the game holds {:?} MiB; decals recorded of all {:?}",
+        "native: {} frames in {:.1} s, ms median {:.2}, 95 % {:.2}, worst {:.2}; building after the flip {:.2}, in all {:.2} (order {:.2}: copies {:.2}, looks {:.2}, levels {:.2}; commands {:.2}); presenting {:.2}; last frame {} draws, {} dispatches, {} passes, {} waits (now {} levels of {} steps, {} of which may touch more than is known; the card's own {} a frame, {} of them for draws' arguments), {} lost; pipelines {} made ({} waited for, {} ms; {} joined, {} us each, {} without their parts ready; making them: modules {} ms, parts {} ms, {} variants translated in {} ms: {} for inputs, {} for targets, {} for counted draws), {} to translate; {} textures, {} of {} MiB of the card's, {} of {} in the game's buffers; told {} + {} KiB a frame at most ({} KiB over), {} KiB copied; the game holds {:?} MiB, texture pixels given back {:?} (MiB, pages touched again); decals recorded of all {:?}",
         f.len(),
         (now - s.began).as_secs_f32(),
         at(0.5),
@@ -603,6 +625,7 @@ fn count(shown: Duration) {
         told.1 >> 10,
         super::memory::copied() >> 10,
         super::memory::held(),
+        super::memory::given(),
         super::decals::counts()
     );
     *s = Second { began: now, last: now, frames: vec![], shown: Duration::ZERO, counts: k, waited };

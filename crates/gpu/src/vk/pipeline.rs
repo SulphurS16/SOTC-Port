@@ -8,15 +8,45 @@ use std::sync::Arc;
 
 pub struct Module {
     gpu: &'static Gpu,
-    pub(crate) raw: vk::ShaderModule,
+    /// The device's object for it; null when it was let go (`let_go`).
+    raw: parking_lot::Mutex<vk::ShaderModule>,
     /// Which of the pipeline caches keeps what is made of it (a hash of its words: the same in every run).
     pub(crate) shard: usize,
+    /// Where its words can be had again.
+    again: Option<Words>,
+}
+type Words = Box<dyn Fn() -> Option<Vec<u32>> + Send + Sync>;
+
+impl Module {
+    /// Its words can be had again: it may be let go between its uses.
+    pub fn with_words(mut self, f: impl Fn() -> Option<Vec<u32>> + Send + Sync + 'static) -> Module {
+        self.again = Some(Box::new(f));
+        self
+    }
+    /// Nothing is made of it for now. Pipelines don't need it once they are made, and the driver keeps a copy of its words as long
+    /// as it lives: some 16,000 programs of a game came to 1.6 GB (2026-12-23). It is made again when it is needed.
+    pub fn let_go(&self) {
+        if self.again.is_some() {
+            let raw = std::mem::take(&mut *self.raw.lock());
+            // SAFETY: whoever makes something of it holds the lock (`held`).
+            unsafe { self.gpu.dev.destroy_shader_module(raw, None) };
+        }
+    }
+    /// The device's object, there as long as this is held.
+    fn held(&self) -> Result<parking_lot::MutexGuard<'_, vk::ShaderModule>, String> {
+        let mut g = self.raw.lock();
+        if *g == vk::ShaderModule::null() {
+            let w = self.again.as_ref().and_then(|f| f()).ok_or("a program's words can't be had again")?;
+            *g = self.gpu.raw_module(&w)?;
+        }
+        Ok(g)
+    }
 }
 
 impl Drop for Module {
     fn drop(&mut self) {
         // SAFETY: pipelines don't need their modules once made.
-        unsafe { self.gpu.dev.destroy_shader_module(self.raw, None) };
+        unsafe { self.gpu.dev.destroy_shader_module(*self.raw.get_mut(), None) };
     }
 }
 
@@ -117,6 +147,11 @@ pub static KINDS: [std::sync::atomic::AtomicU64; 10] = [const { std::sync::atomi
 
 impl Gpu {
     pub fn module(&'static self, spirv: &[u32]) -> Result<Module, String> {
+        let raw = self.raw_module(spirv)?;
+        let shard = spirv.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, w| (h ^ *w as u64).wrapping_mul(0x100_0000_01b3)) as usize % super::CACHES;
+        Ok(Module { gpu: self, raw: parking_lot::Mutex::new(raw), shard, again: None })
+    }
+    fn raw_module(&self, spirv: &[u32]) -> Result<vk::ShaderModule, String> {
         // `GPU_COLD=1` (or 2): as on a first start. No cache, the driver's own included, knows these words (the third one says
         // which tool made them, nothing else).
         static COLD: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
@@ -131,15 +166,14 @@ impl Gpu {
             _ => spirv,
         };
         // SAFETY: the words come from this port's own translators, checked by the validator in development.
-        let raw = err("program", unsafe { self.dev.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(spirv), None) })?;
-        let shard = spirv.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, w| (h ^ *w as u64).wrapping_mul(0x100_0000_01b3)) as usize % super::CACHES;
-        Ok(Module { gpu: self, raw, shard })
+        err("program", unsafe { self.dev.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(spirv), None) })
     }
 
     /// `lanes`: how many have to run together (0: whatever the device likes).
     pub fn compute(&'static self, m: &Module, lanes: u32) -> Result<Pipeline, String> {
         let mut size = vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo::default().required_subgroup_size(lanes);
-        let mut stage = vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::COMPUTE).module(m.raw).name(c"main");
+        let raw = m.held()?;
+        let mut stage = vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::COMPUTE).module(*raw).name(c"main");
         if lanes != 0 && self.caps.lanes.0 != self.caps.lanes.1 && (self.caps.lanes.0..=self.caps.lanes.1).contains(&lanes) {
             stage = stage.push_next(&mut size);
         }
@@ -147,7 +181,7 @@ impl Gpu {
         // compute program of the game with no cache knowing them, 2026-12-22.)
         let mut info = vk::ComputePipelineCreateInfo::default().stage(stage).layout(self.layout);
         let at: *mut vk::ComputePipelineCreateInfo = &mut info;
-        let cache = if self.binaries.is_some() { vk::PipelineCache::null() } else { self.caches[m.shard] };
+        let cache = if self.binaries.is_some() { vk::PipelineCache::null() } else { self.cache(m.shard) };
         // SAFETY: the create info above.
         let next = unsafe { &raw mut (*at).p_next };
         let mut run = move |extra: u64| {
@@ -209,13 +243,15 @@ impl Gpu {
     /// `part`: which part alone, None for a whole pipeline. What doesn't belong to a part is ignored by the interface's rules.
     fn make(&self, d: &PipelineDesc, part: Option<Lib>) -> Result<vk::Pipeline, String> {
         let has = |l: Lib| part.is_none_or(|p| p == l);
-        let mut stages = Vec::new();
+        let (mut stages, mut held) = (Vec::new(), Vec::new());
         for (m, s, of) in [
             (d.vertex, vk::ShaderStageFlags::VERTEX, Lib::PRE_RASTERIZATION_SHADERS),
             (d.pixel, vk::ShaderStageFlags::FRAGMENT, Lib::FRAGMENT_SHADER),
         ] {
             if let (Some(m), true) = (m, has(of)) {
-                stages.push(vk::PipelineShaderStageCreateInfo::default().stage(s).module(m.raw).name(c"main"));
+                let raw = m.held()?;
+                stages.push(vk::PipelineShaderStageCreateInfo::default().stage(s).module(*raw).name(c"main"));
+                held.push(raw);
             }
         }
         let vi = vk::PipelineVertexInputStateCreateInfo::default();
@@ -276,7 +312,7 @@ impl Gpu {
         }
         let at: *mut vk::GraphicsPipelineCreateInfo = &mut info;
         let shard = d.vertex.or(d.pixel).map_or(0, |m| m.shard);
-        let cache = if self.binaries.is_some() { vk::PipelineCache::null() } else { self.caches[shard] };
+        let cache = if self.binaries.is_some() { vk::PipelineCache::null() } else { self.cache(shard) };
         // SAFETY: the create info above.
         let next = unsafe { &raw mut (*at).p_next };
         let run = move |extra: u64| {

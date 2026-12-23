@@ -83,14 +83,15 @@ pub fn take_times(g: &Gpu) -> Vec<(f64, u32, String)> {
 /// Times of one frame as it really ran, whatever order its work was put in: entry by entry where a pass or a level ended.
 /// Frames built while this isn't zero take them, and count it down.
 pub static WHOLE: AtomicU32 = AtomicU32::new(0);
-static FRAMES: Mutex<Vec<Vec<(u32, String)>>> = Mutex::new(Vec::new());
+static FRAMES: Mutex<Vec<Vec<(u32, String, bool)>>> = Mutex::new(Vec::new());
 /// Only the frame's beginning and end are taken (they hold nothing up).
 pub static COARSE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// Those of one list of commands; None: not wanted now.
 #[derive(Default)]
-pub struct Times(Option<Vec<(u32, String)>>, bool);
-pub(crate) fn times() -> Times {
-    Times((WHOLE.load(Relaxed) > 0).then(Vec::new), COARSE.load(Relaxed))
+pub struct Times(Option<Vec<(u32, String)>>, bool, bool);
+/// `beside`: they are of the queue beside the first.
+pub(crate) fn times(beside: bool) -> Times {
+    Times((WHOLE.load(Relaxed) > 0).then(Vec::new), COARSE.load(Relaxed), beside)
 }
 impl Times {
     pub(crate) fn wanted(&self) -> bool {
@@ -114,29 +115,40 @@ impl Times {
 }
 /// A frame's lists are made.
 pub(crate) fn keep(l: Vec<Times>) {
-    let l: Vec<_> = l.into_iter().filter_map(|t| t.0).flatten().collect();
+    let l: Vec<_> = l.into_iter().filter_map(|t| Some((t.0?, t.2))).flat_map(|(l, b)| l.into_iter().map(move |(q, n)| (q, n, b))).collect();
     if !l.is_empty() {
         FRAMES.lock().push(l);
         WHOLE.fetch_update(Relaxed, Relaxed, |n| n.checked_sub(1)).ok();
     }
 }
-/// The frames whose times were taken: what each part took (nanoseconds) and what it was. The card must have done them.
-pub fn take_whole(g: &Gpu) -> Vec<Vec<(f64, String)>> {
+/// The frames whose times were taken: what each part took (nanoseconds), what it was, whether the queue beside the first did it,
+/// and when it was over (nanoseconds from the frame's beginning). The card must have done them.
+pub fn take_whole(g: &Gpu) -> Vec<Vec<(f64, String, bool, f64)>> {
     let mut out = vec![];
     for l in std::mem::take(&mut *FRAMES.lock()) {
-        let (mut before, mut f) = (None, vec![]);
-        for (q, name) in l {
+        // (Each queue's parts follow each other.)
+        let (mut before, mut f, mut begin) = ([None; 2], vec![], None);
+        for (q, name, beside) in l {
             let Some(t) = g.answer(gpu::Query::Time, q) else {
                 g.forget(gpu::Query::Time, q);
                 continue;
             };
-            f.push((before.map_or(0.0, |b| t.saturating_sub(b) as f64 * g.caps.timestamps_ns as f64), name));
-            before = Some(t);
+            let ns = |a: u64, b: u64| (b as f64 - a as f64) * g.caps.timestamps_ns as f64;
+            // (A batch begins where its first mark is, not where the one before it ended.)
+            let took = if name == BEGINS { 0.0 } else { before[beside as usize].map_or(0.0, |b| ns(b, t).max(0.0)) };
+            if !beside && begin.is_none() {
+                begin = Some(t);
+            }
+            f.push((took, name, beside, t));
+            before[beside as usize] = Some(t);
         }
-        out.push(f);
+        let begin = begin.unwrap_or(0);
+        out.push(f.into_iter().map(|(a, n, b, t)| (a, n, b, (t as f64 - begin as f64) * g.caps.timestamps_ns as f64)).collect());
     }
     out
 }
+/// Where the first queue's work of a frame begins, and each batch of the queue beside it.
+pub(crate) const BEGINS: &str = "what came before";
 /// Whether the names of a frame's parts are wanted.
 #[inline]
 pub fn naming() -> bool {

@@ -11,6 +11,11 @@
 //! `SOTC_HOLD_CAP` seconds: the game's own loading screen and its indicator go on instead of a frozen world. Which those are: the
 //! ones earlier runs dispatched (`native-computes.txt`, after a driver or port update), or at a very first start, with no such list,
 //! every compute program loaded (4,080 at the start, 52 s on this PC, 2026-12-22). With the programs in the caches that is a moment.
+//!
+//! Since 2026-12-23 the port carries a list of what its test runs met everywhere (`programs.list`), so that a very first start knows
+//! them too. Where this driver hasn't compiled for this translator yet (`native-prepared.txt`), the first loading screen waits for
+//! the compute programs and the draws' pipelines of that list, all of them: after it nothing known is compiled in play. How far it
+//! is stands in the picture (`progress`).
 
 use super::patch::{own, rd};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
@@ -51,10 +56,21 @@ extern "sysv64" fn area_loaded(loader: u64) -> u8 {
 /// is no such list; 2, every compute program; 3, every program, the parts of draws' pipelines too.
 fn left(mode: i64, l: &gnm::programs::Left) -> usize {
     match mode {
-        1 if l.listed > 0 => l.kept,
+        1 if l.listed > 0 => l.kept + if gnm::gpu::CACHE_READ.load(Relaxed) == 0 { l.pipelines } else { 0 },
         1 | 2 => l.kept + l.computes,
         _ => l.kept + l.computes + l.others,
     }
+}
+
+/// How much of what the loading screen waits for is made, in percent, once it has waited two seconds.
+pub fn progress() -> Option<u32> {
+    let h = HELD.lock();
+    let held = h.as_ref().filter(|h| h.since.elapsed().as_secs() >= 2)?;
+    let mode = crate::tune::get(crate::tune::HOLD_LOADING);
+    let now = left(mode, &super::CORE.get()?.programs.computes_left());
+    // (More may have been loaded since: never backwards.)
+    let all = left(mode, &held.first).max(now).max(1);
+    Some(((all - now) * 100 / all) as u32)
 }
 
 /// Whether the loading screen stays a frame longer; told when a hold begins and ends.
@@ -75,9 +91,10 @@ fn holds() -> bool {
             // (The helpers at an ordinary priority meanwhile: below the game's threads they got little time on a busy processor.)
             c.programs.hurry(true);
             crate::info!(
-                "native: the loading screen held for {n} programs: {} compute programs earlier runs dispatched (of {} listed), {} other compute programs, {} other programs in line",
+                "native: the loading screen held for {n} programs: {} compute programs earlier runs dispatched (of {} listed), {} known pipelines, {} other compute programs, {} other programs in line",
                 l.kept,
                 l.listed,
+                l.pipelines,
                 l.computes,
                 l.others
             );
@@ -91,6 +108,9 @@ fn holds() -> bool {
                 return true;
             }
             c.programs.hurry(false);
+            if n == 0 && gnm::gpu::CACHE_READ.swap(1, Relaxed) == 0 {
+                super::prepared();
+            }
             let why = if n > 0 { format!("after {cap:.0} s, the longest ({n} still to make)") } else { "all made".into() };
             crate::info!(
                 "native: the loading screen let go after {s:.1} s, {why}; left: {} compute programs earlier runs dispatched, {} other compute programs ({} made meanwhile), {} other programs in line",

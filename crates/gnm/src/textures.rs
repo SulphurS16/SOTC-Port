@@ -36,6 +36,17 @@ pub struct Texture {
     /// The T# as it was when the texture was made.
     pub t: sharp::Texture,
     pub format: Format,
+    /// So many of its largest levels aren't on the card (`DROP`): its image begins with the next.
+    pub dropped: u32,
+}
+
+/// Textures of files are made without this many of their largest levels, those of 1024 texels and more a side, down to 512: for
+/// cards and PCs with less memory, and for test runs beside other programs (`SOTC_TEXTURE_DROP`; the idea from the owner's
+/// another port). For textures made from then on.
+pub static DROP: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+fn dropped(t: &sharp::Texture) -> u32 {
+    let (most, side) = (DROP.load(Relaxed), t.width.max(t.height));
+    (0..most.min(t.last_mip)).take_while(|n| side >> n >= 1024).count() as u32
 }
 
 impl Texture {
@@ -91,7 +102,12 @@ pub struct Textures {
     /// Numbers of textures let go, with the frame it happened in (the last few thousand): to tell, when pixels come for a
     /// number that isn't there, whether its texture was let go before or never made.
     gone: Mutex<std::collections::HashMap<u32, u64>>,
+    /// What makes a depth image of what programs wrote beside it, for images of that format (`settle_depth`).
+    settler: std::sync::OnceLock<Option<(Format, gpu::Pipeline)>>,
 }
+
+/// What compute programs wrote beside a depth image is drawn into it, or copied through a buffer (`native settle draw|copy`).
+pub static SETTLE_DRAWN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 
 /// Frames a texture given back is kept for.
 const KEPT: u64 = 4;
@@ -101,7 +117,7 @@ impl Textures {
         g.empty_slots(0, g.table_size());
         // (The first sixteen stay empty: a T# nobody gave a texture leads there, with whatever level it names first.)
         std::mem::forget(g.slots(16));
-        Textures { g, all: RwLock::new(vec![None]), free: Mutex::default(), frame: AtomicU64::new(0), waiting: Mutex::default(), shown: (0..g.table_size()).map(|_| AtomicU64::new(0)).collect(), gone: Mutex::default() }
+        Textures { g, all: RwLock::new(vec![None]), free: Mutex::default(), frame: AtomicU64::new(0), waiting: Mutex::default(), shown: (0..g.table_size()).map(|_| AtomicU64::new(0)).collect(), gone: Mutex::default(), settler: Default::default() }
     }
 
     /// The texture with a number (0: none).
@@ -175,14 +191,15 @@ impl Textures {
             u |= usage::STORAGE;
         }
         let deep = t.kind == Kind::D3;
+        let gone = if use_ == Use::File && !deep { dropped(&t) } else { 0 };
         let d = ImageDesc {
             kind: if deep { ImageKind::D3 } else { ImageKind::D2 },
             format: made,
-            width: t.width,
-            height: t.height,
+            width: (t.width >> gone).max(1),
+            height: (t.height >> gone).max(1),
             depth: if deep { t.depth } else { 1 },
             layers: if deep { 1 } else { layers.max(1) },
-            mips: t.last_mip + 1,
+            mips: t.last_mip + 1 - gone,
             samples: 1,
             usage: u,
             cube: t.kind == Kind::Cube,
@@ -194,7 +211,7 @@ impl Textures {
             w.new.push(image.clone());
             w.new.extend(beside.clone());
         }
-        self.add(name, t, image, beside, use_, format, false)
+        self.add(name, t, image, beside, use_, format, false, gone)
     }
 
     /// Another look at a texture: its levels, layers, format, or a depth texture's stencil.
@@ -202,13 +219,13 @@ impl Textures {
         let p = self.get(of).ok_or_else(|| format!("{name}: a view of a texture that isn't there"))?;
         let stencil = p.is_depth() && t.data == 1;
         let format = if p.is_depth() { p.format } else { t.format().ok_or_else(|| format!("{name}: no format for {}/{}", t.data, t.number))? };
-        self.add(name, t, p.image.clone(), p.beside.clone(), p.use_, format, stencil)
+        self.add(name, t, p.image.clone(), p.beside.clone(), p.use_, format, stencil, p.dropped)
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn add(&self, name: &str, t: sharp::Texture, image: Arc<Image>, beside: Option<Arc<Image>>, use_: Use, format: Format, stencil: bool) -> Result<u32, String> {
+    fn add(&self, name: &str, t: sharp::Texture, image: Arc<Image>, beside: Option<Arc<Image>>, use_: Use, format: Format, stencil: bool, dropped: u32) -> Result<u32, String> {
         let d = image.desc;
-        let slots = self.g.slots(d.mips)?;
+        let slots = self.g.slots(d.mips + dropped)?;
         self.g.empty_slots(slots.first, slots.count);
         let (first, last) = (t.first_layer.min(d.layers - 1), t.last_layer.min(d.layers - 1));
         let layers = if t.kind == Kind::Cube { (last + 1 - first).max(6).min(d.layers) / 6 * 6 } else { last.max(first) + 1 - first };
@@ -221,10 +238,13 @@ impl Textures {
         let (mut views, mut puts) = (Vec::new(), Vec::new());
         // (Levels above the first one shown may still come, as they are loaded: every level has its entry from the start.)
         let from = if use_ == Use::File { 0 } else { t.first_mip };
-        let last_mip = t.last_mip.min(d.mips - 1);
+        let last_mip = t.last_mip.min(d.mips + dropped - 1);
+        // (A level that isn't there: from the largest that is.)
+        let at = |mip: u32| mip.saturating_sub(dropped);
         for mip in from..=last_mip {
+            let own = at(mip);
             for &(kind, n) in &read {
-                let v = ViewDesc { kind, format, mip, mips: last_mip + 1 - mip, layer: first, layers: n, stencil, swizzle: t.swizzle(), usage: usage::SAMPLED };
+                let v = ViewDesc { kind, format, mip: own, mips: at(last_mip) + 1 - own, layer: first, layers: n, stencil, swizzle: t.swizzle(), usage: usage::SAMPLED };
                 puts.push((slots.first + mip, views.len(), false));
                 views.push(self.g.view(&image, &v)?);
             }
@@ -246,7 +266,7 @@ impl Textures {
         for i in slots.first..slots.first + slots.count {
             self.shown[i as usize].store(Arc::as_ptr(&image) as u64, Relaxed);
         }
-        Ok(self.keep(Texture { name: name.to_string(), image, beside, slots, _views: views, targets: Mutex::default(), use_, t, format }))
+        Ok(self.keep(Texture { name: name.to_string(), image, beside, slots, _views: views, targets: Mutex::default(), use_, t, format, dropped }))
     }
 
     /// Which image a T# with this number shows: the same for all that look at one image (and for what programs write in place of
@@ -273,31 +293,35 @@ impl Textures {
     }
 
     /// Sends levels of a texture to the card. `surface`: where the texture's largest level would begin in the console's
-    /// layout (the levels asked for must be there).
+    /// layout (the levels asked for must be there). Returns the stretch of memory they lie in (0, 0: nothing was to be sent).
     ///
     /// # Safety
     /// The memory of those levels is readable.
-    pub unsafe fn upload(&self, id: u32, surface: *const u8, levels: std::ops::RangeInclusive<u32>) -> Result<u64, String> {
+    pub unsafe fn upload(&self, id: u32, surface: *const u8, levels: std::ops::RangeInclusive<u32>) -> Result<(u64, u64), String> {
         // (Levels streamed in for a texture the engine has just let go come a few frames late: nothing draws with them. Seen 13
         // times in six colossi's fights, all 5 frames after; they were reported as faults until 2026-12-21.)
         let Some(x) = self.get(id) else {
-            return if self.gone.lock().contains_key(&id) { Ok(0) } else { Err("pixels for a texture that was never made".into()) };
+            return if self.gone.lock().contains_key(&id) { Ok((0, 0)) } else { Err("pixels for a texture that was never made".into()) };
         };
         let (t, d) = (&x.t, x.image.desc);
         let (bytes, block) = sharp::texel(t.data);
         let deep = d.kind == ImageKind::D3;
         let slices = if deep { t.depth } else { d.layers };
-        let l = tiling::mip_levels(t.width, t.height, t.pitch, block, bytes * 8, t.tiling, t.padded, d.mips, slices, if deep { tiling::Slices::Deep } else if d.cube { tiling::Slices::Cube } else { tiling::Slices::Layers });
-        let (mut regions, mut size) = (Vec::new(), 0u64);
+        let l = tiling::mip_levels(t.width, t.height, t.pitch, block, bytes * 8, t.tiling, t.padded, d.mips + x.dropped, slices, if deep { tiling::Slices::Deep } else if d.cube { tiling::Slices::Cube } else { tiling::Slices::Layers });
+        let (mut regions, mut size, mut lies) = (Vec::new(), 0u64, (u64::MAX, 0));
         for mip in levels {
             let Some(m) = l.get(mip as usize) else { continue };
             let n = if deep { (t.depth >> mip).max(1) } else { slices };
+            lies = (lies.0.min(surface as u64 + m.offset), lies.1.max(surface as u64 + m.offset + m.slice_bytes * n as u64));
+            if mip < x.dropped {
+                continue;
+            }
             regions.push((mip, *m, n, size));
             size += (m.width * m.height * bytes) as u64 * n as u64;
             size = size.next_multiple_of(16);
         }
         if size == 0 {
-            return Ok(0);
+            return Ok(if lies.1 > 0 { lies } else { (0, 0) });
         }
         let b = Arc::new(self.g.staging_buffer(size)?);
         // SAFETY: the buffer is new and mapped; the source by the caller's word.
@@ -311,10 +335,10 @@ impl Textures {
                 tiling::detile_slice(src, dst, m.width, m.height, m.pitch, m.pheight, bytes * 8, m.mode);
             }
             let px = [(t.width >> mip).max(1), (t.height >> mip).max(1), if deep { n } else { 1 }];
-            copies.push(Copy { image: x.image.clone(), region: Region { mip, layer: 0, layers: if deep { 1 } else { n }, offset: [0; 3], size: px }, from: b.clone(), at });
+            copies.push(Copy { image: x.image.clone(), region: Region { mip: mip - x.dropped, layer: 0, layers: if deep { 1 } else { n }, offset: [0; 3], size: px }, from: b.clone(), at });
         }
         self.waiting.lock().copies.extend(copies);
-        Ok(size)
+        Ok(lies)
     }
 
     /// Copies all of a texture into a layer (or cube) of another, before the next lists.
@@ -368,10 +392,74 @@ impl Textures {
         c.buffers(gpu::Access::CopyTo, gpu::Access::Work);
     }
 
+    fn settler(&self, f: Format) -> Option<&gpu::Pipeline> {
+        let made = self.settler.get_or_init(|| {
+            let module = |b: &[u8]| self.g.module(&b.chunks_exact(4).map(|w| u32::from_le_bytes(w.try_into().unwrap())).collect::<Vec<_>>());
+            let make = || -> Result<_, String> {
+                let (v, p) = (module(include_bytes!("own/whole.spv"))?, module(include_bytes!("own/depth.spv"))?);
+                self.g.graphics(&gpu::PipelineDesc {
+                    vertex: Some(&v),
+                    pixel: Some(&p),
+                    topology: gpu::Topology::Triangles,
+                    blend: Default::default(),
+                    colors: [Format::NONE; 8],
+                    depth: f,
+                    samples: 1,
+                    wireframe: false,
+                    clamp_depth: false,
+                    alpha_to_coverage: false,
+                    undrawn: false,
+                    bindable: false,
+                })
+            };
+            make().map_err(|e| gpu::say(2, &format!("drawing depths: {e}; they are copied"))).ok().map(|p| (f, p))
+        });
+        made.as_ref().filter(|m| m.0 == f).map(|m| &m.1)
+    }
+    /// A triangle over all of a depth texture, whose pixels are what programs wrote beside it.
+    fn draw_depth(&self, c: &mut Commands, x: &Texture, p: &gpu::Pipeline) -> Result<(), String> {
+        let d = x.image.desc;
+        let v = x.target(0, 0, 1, d.format)?;
+        c.buffers(gpu::Access::All, gpu::Access::Work);
+        c.begin(&gpu::Pass { colors: Default::default(), depth: Some((v, gpu::Load::Discard, gpu::Load::Keep, false)), width: d.width, height: d.height, layers: 1 });
+        c.pipeline(p);
+        c.topology(gpu::Topology::Triangles);
+        c.viewports(&[gpu::Viewport { x: 0.0, y: 0.0, width: d.width as f32, height: d.height as f32, min: 0.0, max: 1.0 }], &[gpu::Rect { x: 0, y: 0, width: d.width, height: d.height }]);
+        c.raster(
+            &gpu::RasterState {
+                cull_front: false,
+                cull_back: false,
+                front_ccw: true,
+                bias: [0.0; 3],
+                depth_test: true,
+                depth_write: true,
+                depth_compare: gpu::Compare::Always,
+                stencil: false,
+                stencil_read: 0,
+                stencil_write: 0,
+                front: Default::default(),
+                back: Default::default(),
+                stencil_ref: 0,
+            },
+            None,
+        );
+        // (Its first level's entry in the table of images programs write.)
+        c.words(0, &[x.slots.first]);
+        c.draw(3, 1, 0, 0);
+        c.end();
+        c.buffers(gpu::Access::Depth, gpu::Access::Work);
+        Ok(())
+    }
+
     /// What programs wrote beside a depth texture becomes its depth (and the other way round with `back`).
     pub fn settle_depth(&self, c: &mut Commands, x: &Texture, back: bool) -> Result<(), String> {
         let Some(b) = &x.beside else { return Ok(()) };
         let d = x.image.desc;
+        if !back && d.layers == 1 && d.mips == 1 && SETTLE_DRAWN.load(Relaxed) {
+            if let Some(p) = self.settler(d.format) {
+                return self.draw_depth(c, x, p);
+            }
+        }
         let size = (d.width * d.height * 4) as u64 * d.layers as u64;
         let between = self.g.buffer(size)?;
         let r = Region { mip: 0, layer: 0, layers: d.layers, offset: [0; 3], size: [d.width, d.height, 1] };

@@ -7,8 +7,9 @@ use crate::order::{self, Run};
 use crate::programs::{Planned, Program, Programs};
 use crate::textures::Texture;
 use crate::trail::{self, Times};
-use gpu::{Access, Buffer, Commands, Load, Pass, Pipeline, RasterState, Rect, Submission, Topology, View, Viewport};
+use gpu::{Access, Buffer, Commands, Load, Pass, Pipeline, Queue, RasterState, Rect, Submission, Topology, View, Viewport};
 use shaders::Touch;
+use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -171,6 +172,24 @@ struct Counted {
 
 type Other = Box<dyn Fn(&mut Commands) + Send + Sync>;
 
+/// A label of the game's: a place in its memory one list writes once its work so far is done, and others wait for.
+#[derive(Clone, Copy)]
+struct Label {
+    /// Behind which entry (outside any pass).
+    at: u32,
+    address: u64,
+    what: Named,
+}
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Named {
+    Waits,
+    Sets,
+    /// Jobs of the queue beside may begin here.
+    Opens,
+    /// The job that sets it stays with the drawing.
+    Stays,
+}
+
 /// What stands before the next draw whose arguments the card reads (`Tape::arguments`).
 #[derive(Clone, Copy, Default)]
 enum Before {
@@ -208,6 +227,10 @@ pub struct Tape {
     before: Before,
     /// Arguments are read before the list's first wait.
     early: bool,
+    labels: Vec<Label>,
+    /// From this entry on, and this label, the list is a job's that the console runs on a compute queue of its own, beside what it
+    /// draws.
+    beside: Option<(u32, u32)>,
 }
 
 impl Tape {
@@ -232,6 +255,16 @@ impl Tape {
         self.marks = 0;
         self.before = Before::Start;
         self.early = false;
+        self.labels.clear();
+        self.beside = None;
+    }
+    /// A label of the game's, behind all entries so far.
+    pub fn label(&mut self, address: u64, what: Named) {
+        self.labels.push(Label { at: self.ops.len() as u32, address, what });
+    }
+    /// What follows is a job the console runs on a compute queue, beside what it draws.
+    pub fn beside(&mut self) {
+        self.beside.get_or_insert((self.ops.len() as u32, self.labels.len() as u32));
     }
 
     pub fn begin(&mut self, b: Begun) {
@@ -466,6 +499,9 @@ impl Tape {
                     (self.others[*i as usize])(c);
                     // (Inside a pass too: draws the card makes commands for set their own state, `draw_generated`.)
                     raster = None;
+                    if inside.is_none() {
+                        times.note(c, || "the port's own commands".to_string());
+                    }
                 }
                 Op::State => {}
             }
@@ -527,7 +563,50 @@ enum Part {
     Steps(usize, Range<usize>),
     /// A wait in front of a list whose first draws read arguments.
     Wait,
+    /// The first queue's work may be parted here (`Batch`).
+    Cut,
 }
+
+/// Jobs the console runs on its compute queues, for the card's queue beside the first (`Queue::Beside`), put on levels together.
+/// They begin once the first queue has come to a cut of its work, and the first queue goes on past a later one once they are
+/// done; in between the card works on both. Where is what the game's own labels say: what the jobs wait for, and who waits for
+/// what they set. The first cut is number 1; 0 is the frame's beginning.
+#[derive(Default)]
+struct Batch {
+    run: Run,
+    epoch: u32,
+    after: u32,
+    /// (0: nothing in this frame waits for them.)
+    before: u32,
+    /// Its place among the runs, once whole.
+    at: usize,
+}
+
+/// Who sets a label.
+#[derive(Clone, Copy)]
+enum Setter {
+    /// The first queue, before this cut.
+    First(u32),
+    /// A batch, by its number.
+    Batch(u32),
+}
+
+/// Work for one of the card's queues, to be handed over as one.
+pub struct Piece {
+    pub queue: Queue,
+    pub commands: Vec<Submission>,
+    /// It begins once this piece, an earlier one of the list and another queue's, is done.
+    pub after: Option<usize>,
+}
+
+/// So many frames more say how they are parted between the queues (`native beside tell`).
+pub static TELL: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// Jobs the console runs beside its drawing go to the card's queue beside the first (`SOTC_BESIDE=1`, then `native beside on|off`). Off: on an RTX 4090 it
+/// saved 0.05 to 0.1 ms of the plain's 4.2 at best and cost colossus 4 0.4 of 4.2 (2026-12-23). What runs beside the G-buffer
+/// slows both, the near shadow cascades wait for the particles' whole chain, and each parting of the first queue's work costs 8
+/// to 17 us. A card with work of its own to do at the same time may gain more.
+pub static BESIDE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Compute work in its new order.
 fn play_run(lists: &[Tape], r: &Run, part: Range<usize>, c: &mut Commands, times: &mut Times, programs: &Programs) {
@@ -620,11 +699,30 @@ pub struct Frame {
     epoch: u32,
     /// Steps of the frame put in order so far, steps, levels, and steps that may write more than is known.
     counts: [u32; 4],
-    made: Vec<(Submission, Times)>,
+    made: Vec<(Submission, Times, Place)>,
     /// Entries handed over since commands were last made.
     waiting: usize,
+    /// Compute steps so far.
+    steps: u32,
+    /// Whether work that may write draws' arguments came since a wait last named them (`names`).
+    written: bool,
+    /// Cuts of the first queue's work so far, and those whose parts were made into commands.
+    cuts: u32,
+    made_cuts: u32,
+    labels: HashMap<u64, Setter>,
+    batches: Vec<Batch>,
+    /// Whether the last batch may take more jobs; batches whose commands were made.
+    taking: bool,
+    made_batches: usize,
     /// (`SOTC_GRASS_ORDER=1`) the first lists in which the grass's table was copied and the grass culled (`Tape::marks`).
     grass: [Option<usize>; 2],
+}
+
+/// Where commands belong: between two cuts of the first queue's work, or to a batch for the one beside.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Place {
+    First(u32),
+    Batch(usize),
 }
 
 /// Entries that are worth making commands of before the frame's end: enough for every thread of the crew.
@@ -639,24 +737,156 @@ impl Frame {
             }
         }
         self.waiting += l.ops.len();
-        self.scan(l);
+        self.scan(core, l);
         if self.waiting >= BATCH {
             self.waiting = 0;
             self.make(core, false);
         }
     }
 
-    fn scan(&mut self, l: Tape) {
+    fn scan(&mut self, core: &Core, mut l: Tape) {
         let t = self.lists.len();
-        let wait = |o: &Op| matches!(o, Op::Order(..) | Op::Wait(_));
-        if l.early {
+        if l.early && (self.written || self.steps == 0) {
+            self.written = false;
             match self.runs.last_mut() {
                 Some(r) if self.open => r.read_after = true,
                 _ => self.parts.push(Part::Wait),
             }
         }
+        let whole = l.ops.len();
+        // (One queue: the labels say nothing the list doesn't. It is never cut at one then: `Context::parted`.)
+        if !(core.g.caps.beside && ordering() && BESIDE.load(std::sync::atomic::Ordering::Relaxed)) {
+            self.names(&mut l, whole);
+            self.entries(&l, t, 0..whole);
+            self.lists.push(l);
+            return;
+        }
+        // Up to where a job begins that the console runs on a compute queue; the job itself.
+        let (job, named) = l.beside.map_or((whole, l.labels.len()), |b| (b.0 as usize, b.1 as usize));
+        let away = job < whole
+            && l.ops[job..].iter().all(|o| matches!(o, Op::Step(_) | Op::Order(..) | Op::Wait(_) | Op::Carry | Op::State))
+            && !l.labels[named..].iter().any(|x| x.what == Named::Stays);
+        let (end, named) = if away { (job, named) } else { (whole, l.labels.len()) };
+        self.names(&mut l, end);
+        let l = l;
         let mut from = 0;
-        for (k, &at) in l.at.iter().enumerate().filter(|_| ordering()) {
+        for x in &l.labels[..named] {
+            let at = x.at as usize;
+            self.entries(&l, t, from..at);
+            from = at;
+            match x.what {
+                Named::Waits => {
+                    if let Some(Setter::Batch(b)) = self.labels.get(&x.address).copied() {
+                        self.meet(b as usize);
+                    }
+                }
+                _ => {
+                    self.labels.insert(x.address, Setter::First(self.cuts + 1));
+                    if x.what == Named::Opens {
+                        self.cut();
+                    }
+                }
+            }
+        }
+        self.entries(&l, t, from..end);
+        if away {
+            self.job(&l, t, job..whole, &l.labels[named..]);
+        }
+        self.lists.push(l);
+    }
+
+    /// Of the waits before draws that read arguments, only those stay that come after something that may have written some: compute
+    /// work, or commands of the port's own. (What jobs of the queue beside wrote is seen by all that waits for them.)
+    fn names(&mut self, l: &mut Tape, end: usize) {
+        for o in &mut l.ops[..end] {
+            match o {
+                Op::Step(i) => self.written = !l.steps[*i as usize].read_after,
+                Op::Other(_) => self.written = true,
+                Op::Wait(named) if *named => *named = std::mem::take(&mut self.written) || self.steps == 0,
+                _ => {}
+            }
+        }
+    }
+
+    /// The first queue's work is parted here, if anything came since the last cut.
+    fn cut(&mut self) {
+        self.open = false;
+        self.parts.push(Part::Cut);
+        self.cuts += 1;
+    }
+
+    /// The first queue's next work needs a batch's.
+    fn meet(&mut self, b: usize) {
+        if self.taking && b + 1 == self.batches.len() {
+            self.close();
+        }
+        if self.batches[b].before == 0 {
+            self.cut();
+            // (A later batch waits for the earlier ones anyway: one queue does them in their order.)
+            for x in &mut self.batches[..=b] {
+                if x.before == 0 {
+                    x.before = self.cuts;
+                }
+            }
+        }
+    }
+
+    /// The batch that takes jobs is whole.
+    fn close(&mut self) {
+        if std::mem::take(&mut self.taking) {
+            // (Runs are put in order as they become whole; one of the first queue's that is still open comes after.)
+            let r = std::mem::take(&mut self.batches.last_mut().unwrap().run);
+            let at = self.runs.len() - self.open as usize;
+            self.batches.last_mut().unwrap().at = at;
+            self.runs.insert(at, r);
+            if self.open {
+                if let Some(Part::Steps(k, _)) = self.parts.last_mut() {
+                    *k = at + 1;
+                }
+            }
+        }
+    }
+
+    /// A job for the queue beside, after what its labels name.
+    fn job(&mut self, l: &Tape, t: usize, r: Range<usize>, labels: &[Label]) {
+        // (What it needs of the first queue's work; at the least that of the frame's beginning, which brings the frame's data over.
+        // And a later batch never begins before an earlier one.)
+        let after = labels.iter().filter(|x| x.what == Named::Waits).filter_map(|x| if let Some(Setter::First(c)) = self.labels.get(&x.address) { Some(*c) } else { None });
+        let after = after.chain(self.batches.last().map(|b| b.after)).max().unwrap_or(0).max(1);
+        if after > self.cuts {
+            self.cut();
+        }
+        // (A job that has to wait for more than the batch so far doesn't hold it up.)
+        if self.taking && self.batches.last().is_some_and(|b| b.after < after) {
+            self.close();
+        }
+        if !self.taking {
+            self.taking = true;
+            self.batches.push(Batch { after, ..Default::default() });
+        }
+        let n = self.batches.len() as u32 - 1;
+        let b = self.batches.last_mut().unwrap();
+        // (What it needs of the jobs before it, it waits for.)
+        b.epoch += 1;
+        let first = l.at.partition_point(|a| (*a as usize) < r.start);
+        let mut from = r.start;
+        for (k, &at) in l.at.iter().enumerate().skip(first) {
+            b.epoch += l.ops[from..at as usize].iter().any(|o| matches!(o, Op::Order(..) | Op::Wait(_))) as u32;
+            b.run.steps.push((t as u32, k as u32, b.epoch, self.steps));
+            self.steps += 1;
+            from = at as usize + 1;
+        }
+        for x in labels.iter().filter(|x| x.what != Named::Waits) {
+            self.labels.insert(x.address, Setter::Batch(n));
+        }
+    }
+
+    /// Entries of a list for the first queue.
+    fn entries(&mut self, l: &Tape, t: usize, r: Range<usize>) {
+        let wait = |o: &Op| matches!(o, Op::Order(..) | Op::Wait(_));
+        let mut from = r.start;
+        let first = l.at.partition_point(|a| (*a as usize) < r.start);
+        for (k, &at) in l.at.iter().enumerate().skip(first).take_while(|x| (*x.1 as usize) < r.end).filter(|_| ordering()) {
             let between = &l.ops[from..at as usize];
             if self.open && between.iter().all(|o| wait(o) || matches!(o, Op::Carry)) {
                 self.epoch += between.iter().any(wait) as u32;
@@ -666,17 +896,17 @@ impl Frame {
                 self.runs.push(Run::default());
                 (self.open, self.epoch) = (true, 0);
             }
-            self.runs.last_mut().unwrap().steps.push((t as u32, k as u32, self.epoch));
+            self.runs.last_mut().unwrap().steps.push((t as u32, k as u32, self.epoch, self.steps));
+            self.steps += 1;
             from = at as usize + 1;
         }
-        let rest = &l.ops[from..];
+        let rest = &l.ops[from..r.end];
         if self.open && rest.iter().all(|o| wait(o) || matches!(o, Op::Carry)) {
             self.epoch += rest.iter().any(wait) as u32;
         } else {
-            l.entries(t, from..l.ops.len(), &mut self.parts);
+            l.entries(t, from..r.end, &mut self.parts);
             self.open = false;
         }
-        self.lists.push(l);
     }
 
     /// Puts what is whole in order and makes its commands; `last`: all of it.
@@ -684,30 +914,49 @@ impl Frame {
         let closed = self.runs.len() - (self.open && !last) as usize;
         if closed > self.ordered {
             let t = std::time::Instant::now();
-            let c = order::order(core, &core.crew, &self.lists, &mut self.runs[self.ordered..closed], self.counts[0]);
+            let c = order::order(core, &core.crew, &self.lists, &mut self.runs[self.ordered..closed]);
             (0..4).for_each(|i| self.counts[i] += c[i]);
             self.ordered = closed;
             BUILT[0].fetch_add(t.elapsed().as_micros() as u32, std::sync::atomic::Ordering::Relaxed);
         }
         let end = self.parts.len() - (self.open && !last) as usize;
-        if end <= self.made_parts {
+        let batches = self.batches.len() - self.taking as usize;
+        if end <= self.made_parts && batches <= self.made_batches {
             return;
         }
         let t = std::time::Instant::now();
         let (lists, runs) = (&self.lists, &self.runs);
         // Shares of about the same size.
         let mut shares: Vec<Vec<Part>> = vec![];
+        let mut places: Vec<Place> = vec![];
         let mut room = 0usize;
-        for p in &self.parts[self.made_parts..end] {
+        // (The batches' first: they are fewer, and one of many steps takes as long as any share.)
+        for b in self.made_batches..batches {
+            let r = self.batches[b].at;
+            let n = runs[r].placed.len();
+            for from in (0..n).step_by(share_size() / 3) {
+                shares.push(vec![Part::Steps(r, from..(from + share_size() / 3).min(n))]);
+                places.push(Place::Batch(b));
+            }
+        }
+        self.made_batches = batches;
+        let mut cut = self.made_cuts;
+        for p in &self.parts[self.made_parts.min(end)..end] {
             // (A step counts as three entries.)
             let (mut from, end, weight) = match p {
                 Part::Entries(_, r, _) => (r.start, r.end, 1),
                 Part::Steps(r, _) => (0, runs[*r].placed.len(), 3),
                 Part::Wait => (0, 1, 1),
+                Part::Cut => {
+                    cut += 1;
+                    room = 0;
+                    continue;
+                }
             };
             while from < end {
                 if room == 0 {
                     shares.push(vec![]);
+                    places.push(Place::First(cut));
                     room = share_size();
                 }
                 let s = shares.last_mut().unwrap();
@@ -731,35 +980,42 @@ impl Frame {
                         s.push(Part::Wait);
                         from = end;
                     }
+                    Part::Cut => {}
                 }
             }
         }
-        self.made_parts = end;
-        let first = self.made.is_empty();
+        self.made_cuts = cut;
+        self.made_parts = end.max(self.made_parts);
+        let new = |p: Place| !self.made.iter().any(|m| m.2 == p || matches!((m.2, p), (Place::First(_), Place::First(_))));
+        // Where the first queue's work begins, and each batch: marked for `trail`'s times.
+        let begins: Vec<bool> = places.iter().enumerate().map(|(i, p)| new(*p) && !places[..i].iter().any(|q| q == p || matches!((q, p), (Place::First(_), Place::First(_))))).collect();
         let made: Vec<parking_lot::Mutex<Option<(Submission, Times)>>> = shares.iter().map(|_| Default::default()).collect();
-        core.crew.run(shares.len(), &|i| match core.g.commands() {
+        let queue = |i: usize| if let Place::Batch(_) = places[i] { Queue::Beside } else { Queue::Main };
+        core.crew.run(shares.len(), &|i| match core.g.commands_on(queue(i)) {
             Ok(mut c) => {
-                let mut times = trail::times();
-                if i == 0 && first {
-                    times.edge(&mut c, || "what came before".to_string());
+                let mut times = trail::times(queue(i) == Queue::Beside);
+                if begins[i] {
+                    times.edge(&mut c, || trail::BEGINS.to_string());
                 }
                 for p in &shares[i] {
                     match p {
                         Part::Entries(t, r, state) => lists[*t].play(r.clone(), *state, &mut c, &mut times, core.programs),
                         Part::Steps(r, steps) => play_run(lists, &runs[*r], steps.clone(), &mut c, &mut times, core.programs),
                         Part::Wait => wait(&mut c, true),
+                        Part::Cut => {}
                     }
                 }
                 *made[i].lock() = Some((c.finish(), times));
             }
             Err(e) => gpu::say(2, &format!("a list can't be recorded: {e}")),
         });
-        self.made.extend(made.into_iter().filter_map(|m| m.into_inner()));
+        self.made.extend(made.into_iter().zip(places).filter_map(|(m, p)| m.into_inner().map(|(s, t)| (s, t, p))));
         BUILT[1].fetch_add(t.elapsed().as_micros() as u32, std::sync::atomic::Ordering::Relaxed);
     }
 
-    /// The frame's last list has come: its commands, in order, and the lists (for their memory).
-    pub fn finish(mut self, core: &Core, last: Option<Tape>) -> (Vec<Submission>, Vec<Tape>) {
+    /// The frame's last list has come: its commands, in pieces for the card's queues, the last of them the first queue's; and the
+    /// lists (for their memory).
+    pub fn finish(mut self, core: &Core, last: Option<Tape>) -> (Vec<Piece>, Vec<Tape>) {
         if let Some(l) = &last {
             for k in 0..2 {
                 if l.marks & (1 << k) != 0 && self.grass[k].is_none() {
@@ -772,22 +1028,73 @@ impl Frame {
         }
         let t = std::time::Instant::now();
         if let Some(l) = last {
-            self.scan(l);
+            self.scan(core, l);
         }
+        self.close();
         self.make(core, true);
         order::frame_over(core, self.counts);
         // (Where the frame's work ends on the card, for `trail`'s times.)
-        let mut times = trail::times();
+        let mut times = trail::times(false);
         if times.wanted() {
             if let Ok(mut c) = core.g.commands() {
                 times.edge(&mut c, || "the frame".to_string());
-                self.made.push((c.finish(), times));
+                self.made.push((c.finish(), times, Place::First(self.cuts)));
             }
         }
-        let (l, times): (Vec<_>, Vec<_>) = self.made.into_iter().unzip();
+        // By where they belong, each in its order.
+        let mut first: Vec<Vec<Submission>> = (0..=self.cuts).map(|_| vec![]).collect();
+        let mut beside: Vec<Vec<Submission>> = self.batches.iter().map(|_| vec![]).collect();
+        let mut times = vec![];
+        for (s, t, p) in self.made {
+            match p {
+                Place::First(c) => first[c as usize].push(s),
+                Place::Batch(b) => beside[b].push(s),
+            }
+            times.push(t);
+        }
         trail::keep(times);
+        // The first queue's work in as few pieces as the batches allow: one ends where some begin, one begins where it needs some.
+        let mut out: Vec<Piece> = vec![];
+        let begun = || Piece { queue: Queue::Main, commands: vec![], after: None };
+        let (mut piece, mut last) = (begun(), None);
+        let mut at = vec![0; self.batches.len()];
+        let some = |b: usize| !self.runs[self.batches[b].at].steps.is_empty();
+        for (c, l) in first.into_iter().enumerate() {
+            let begins = |b: usize| self.batches[b].after as usize == c && some(b);
+            let needs = (0..self.batches.len()).filter(|&b| c > 0 && self.batches[b].before as usize == c && some(b)).max();
+            if needs.is_some() || (0..self.batches.len()).any(begins) {
+                // (What did nothing and waited for nothing is no piece.)
+                if !piece.commands.is_empty() || piece.after.is_some() || last.is_none() {
+                    last = Some(out.len());
+                    out.push(std::mem::replace(&mut piece, begun()));
+                }
+            }
+            for b in (0..self.batches.len()).filter(|b| begins(*b)) {
+                at[b] = out.len();
+                out.push(Piece { queue: Queue::Beside, commands: std::mem::take(&mut beside[b]), after: last });
+            }
+            if let Some(b) = needs {
+                piece.after = Some(at[b]);
+            }
+            piece.commands.extend(l);
+        }
+        out.push(piece);
+        if TELL.load(std::sync::atomic::Ordering::Relaxed) > 0 {
+            TELL.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+            for (i, p) in out.iter().enumerate() {
+                let what = (0..self.batches.len()).filter(|&b| p.queue == Queue::Beside && at[b] == i && some(b)).map(|b| {
+                    let r = &self.runs[self.batches[b].at];
+                    let levels = r.placed.last().map_or(0, |x| x.2);
+                    let mut lists: Vec<u32> = r.steps.iter().map(|s| s.0).collect();
+                    lists.dedup();
+                    let of = |t: u32| r.steps.iter().filter(|s| s.0 == t).map(|s| self.lists[t as usize].steps[s.1 as usize].program.map_or("ours".to_string(), |p| p.name.replace("a program ", ""))).next().unwrap_or_default();
+                    format!("batch {b}: {} steps on {levels} levels, after cut {}, needed at cut {}; jobs beginning with {}", r.steps.len(), self.batches[b].after, self.batches[b].before, lists.iter().map(|t| of(*t)).collect::<Vec<_>>().join(", "))
+                });
+                gpu::say(0, &format!("piece {i} for {:?}: {} recordings, after {:?} {}", p.queue, p.commands.len(), p.after, what.collect::<Vec<_>>().join("; ")));
+            }
+        }
         BUILT[2].fetch_add(t.elapsed().as_micros() as u32, std::sync::atomic::Ordering::Relaxed);
-        (l, self.lists)
+        (out, self.lists)
     }
 }
 
