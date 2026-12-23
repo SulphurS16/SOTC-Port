@@ -7,9 +7,12 @@
 use super::calls::{depth_of, of, target_of};
 use super::core;
 use super::patch::{base, own, rd, wr};
+use gnm::gpu::Image;
 use gnm::sharp;
 use gnm::textures::Use;
+use parking_lot::Mutex;
 use std::cell::Cell;
+use std::sync::{Arc, Weak};
 
 // Fields of the engine's texture.
 const USE: u64 = 0x62;
@@ -73,7 +76,7 @@ pub fn id(texture: u64) -> u32 {
 
 /// Gives a texture just made by the engine its native half: one of its own, or a look at its parent's. `mips`: the levels the
 /// engine asked for, where its description names fewer (a target's names the one drawn to).
-fn adopt(texture: u64, parent: Option<u64>, name: &str, use_: Option<Use>, beside: bool, mips: u32) -> u32 {
+fn adopt(texture: u64, parent: Option<u32>, name: &str, use_: Option<Use>, beside: bool, mips: u32) -> u32 {
     if texture == 0 {
         return 0;
     }
@@ -84,7 +87,7 @@ fn adopt(texture: u64, parent: Option<u64>, name: &str, use_: Option<Use>, besid
         // (The levels that compute programs fill later, the water's displacement for one, have views of their own.)
         t.last_mip = t.last_mip.max(mips.clamp(1, 16) - 1);
         let made = match parent {
-            Some(p) => core().textures.view(name, id(p), t),
+            Some(p) => core().textures.view(name, p, t),
             None => {
                 let layers = if t.kind == sharp::Kind::D3 { 1 } else { t.last_layer + 1 };
                 let use_ = use_.unwrap_or(match rd::<u8>(texture + USE) {
@@ -155,19 +158,42 @@ unsafe fn upload(id: u32, pixels: u64, first: u32, last: u32) -> (u64, u64) {
 extern "sysv64" fn view(parent: u64, desc: u64) -> u64 {
     let Some(f) = own::view() else { return 0 };
     let t = f(parent, desc);
-    adopt(t, Some(parent), "a view", None, false, 1);
+    adopt(t, Some(id(parent)), "a view", None, false, 1);
     t
 }
 
+/// Aliases by what they alias and their size: a texture's number, and its image as long as it is there.
+static ALIASES: Mutex<Vec<((u32, u32, u32), u32, Weak<Image>)>> = Mutex::new(Vec::new());
+
+/// Another size over a texture's memory. Above 1920x1080 the engine keeps three sets of its targets that way, and draws into one
+/// set's what it reads by another's where the two are of one size (the side picture its words are drawn into: without words on
+/// screen, 2026-12-23): on the console that is the same memory laid out the same, so here it is one image.
 extern "sysv64" fn alias(parent: u64, samples: u32, w: u32, h: u32, depth: u32) -> u64 {
     let Some(f) = own::alias() else { return 0 };
-    let t = f(parent, samples, w, h, depth);
+    let of = core().textures.get(id(parent));
     // SAFETY: the engine's textures.
-    let same = unsafe { rd::<[u32; 2]>(parent + WIDTH) } == [w, h];
+    let whole = unsafe { rd::<[u32; 2]>(parent + WIDTH) };
+    // (The targets of menus, texts and signs: 1920x1080 in the set drawn with, whatever the screen's size, and side pictures half as
+    // wide and a quarter as high. At the size they are drawn for now: `title_patches::ui_size`.)
+    let [w, h] = match (of.as_ref().map(|p| p.name.as_str()), crate::title_patches::ui_size()) {
+        (Some("kRTT_UI_Onscreen"), Some((w, h))) => [w, h],
+        (Some(n), Some((w, h))) if n.starts_with("kRTT_UI_Offscreen_") => [w / 2, h / 4],
+        _ => [w, h],
+    };
+    let t = f(parent, samples, w, h, depth);
+    let same = whole == [w, h];
     // (Named after what it aliases: the Pro path's targets are nearly all aliases. Looked up by their own names only where the
     // name is the whole name, `taa`.)
-    let name = core().textures.get(id(parent)).map_or_else(|| "an alias".to_string(), |p| format!("{} (an alias)", p.name));
-    adopt(t, same.then_some(parent), &name, None, false, 1);
+    let name = of.as_ref().map_or_else(|| "an alias".to_string(), |p| format!("{} (an alias)", p.name));
+    let key = (id(parent), w, h);
+    let mut l = ALIASES.lock();
+    l.retain(|a| a.2.strong_count() > 0);
+    let known = || l.iter().find(|a| a.0 == key && core().textures.get(a.1).is_some_and(|x| std::ptr::eq(Arc::as_ptr(&x.image), a.2.as_ptr()))).map(|a| a.1);
+    let shared = if same { Some(id(parent)) } else { known() };
+    let n = adopt(t, shared, &name, None, false, 1);
+    if let (None, Some(x)) = (shared, core().textures.get(n)) {
+        l.push((key, n, Arc::downgrade(&x.image)));
+    }
     t
 }
 

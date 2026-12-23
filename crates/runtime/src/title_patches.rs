@@ -310,6 +310,71 @@ fn patch_render_size_neo(p: &mut Patcher, w: u32, h: u32, ow: u32, oh: u32) {
     crate::info!("render size: PS4 Pro path at {w}x{h}, fixed (its dynamic resolution's lower bound raised to it), displayed at {ow}x{oh}");
 }
 
+/// The size of the target the title draws its menus, texts and signs into (kRTT_UI_Onscreen) above 1920x1080 with the native
+/// renderer: the largest 16:9 the output holds. The title itself has 1920x1080 there but in its 4K output mode, and scales that
+/// up: soft texts at 1440p and 4K. None: as the title has it (`SOTC_UI_SIZE=game`, the old renderer, sizes up to 1920x1080).
+pub fn ui_size() -> Option<(u32, u32)> {
+    static SIZE: std::sync::OnceLock<Option<(u32, u32)>> = std::sync::OnceLock::new();
+    *SIZE.get_or_init(|| {
+        let (w, h) = crate::gpu::vk::window::output_size();
+        let k = (w as f32 / 1920.0).min(h as f32 / 1080.0);
+        let wanted = std::env::var("SOTC_UI_SIZE").map_or(true, |v| v != "game");
+        // (Even, and a quarter of the height a whole number: the side pictures are half as wide and a quarter as high.)
+        (wanted && k > 1.0 && crate::native::on() && crate::hle::kernel::misc::neo_mode()).then(|| ((1920.0 * k).round() as u32 & !1, (1080.0 * k).round() as u32 & !3))
+    })
+}
+
+/// Pairs of a screen size or a part of it, by whether the title is in its 4K output mode: every table the drawing of menus, texts
+/// and signs takes its size from (found by the comparisons with that mode, 2026-12-23).
+const UI_TABLES: [(u64, f32); 21] = [
+    (0xfc34a0, 1920.0),
+    (0xfc34a8, 1080.0),
+    (0xfd7518, 1920.0),
+    (0xfd7520, 1080.0),
+    (0x1267f14, 1920.0),
+    (0x1267f1c, 1080.0),
+    (0x1267f24, 1920.0),
+    (0x1267f2c, 1080.0),
+    (0x1267f34, 1920.0),
+    (0x1267f3c, 1080.0),
+    (0x1267f44, 960.0),
+    (0x1267f4c, 960.0),
+    (0x1267f54, 1920.0),
+    (0x1267f5c, 1080.0),
+    (0x1267f74, 960.0),
+    (0x1267f7c, 540.0),
+    (0x1267f84, 1920.0),
+    (0x1267f8c, 1080.0),
+    (0x1267f94, 960.0),
+    (0x1267f9c, 540.0),
+    // (The fonts' scale, 0xb0c760.)
+    (0x12cfac0, 1.0),
+];
+/// The same as whole numbers: `mov eax, 780h` or `438h` (the last picks the font made for the nearest height).
+const UI_IMMS: [(u64, u32); 3] = [(0x16f2f3, 0x780), (0x16f313, 0x438), (0x175c64, 0x438)];
+
+/// The menus', texts' and signs' drawing told the size of its target (`ui_size`; the target itself: `native::textures::alias`).
+fn patch_ui_size(p: &mut Patcher) {
+    let Some((w, h)) = ui_size() else { return };
+    let f = |i: usize| p.image.get(i..i + 4).map(|b| f32::from_le_bytes(b.try_into().unwrap()));
+    let ok = UI_TABLES.iter().all(|&(a, v)| f(a as usize) == Some(v) && f(a as usize + 4) == Some(2.0 * v))
+        && UI_IMMS.iter().all(|&(a, v)| p.image.get(a as usize) == Some(&0xb8) && p.image.get(a as usize + 1..a as usize + 5).is_some_and(|b| b == v.to_le_bytes()));
+    if !ok {
+        crate::warn!("menus: the title's size tables are not as expected: menus and texts stay at 1920x1080");
+        return;
+    }
+    let (kw, kh) = (w as f32 / 1920.0, h as f32 / 1080.0);
+    for &(a, v) in &UI_TABLES {
+        // (Heights are 1080 and 540, the rest widths; the fonts' scale is the height's.)
+        let k = if matches!(v as u32, 1 | 540 | 1080) { kh } else { kw };
+        p.image[a as usize..a as usize + 4].copy_from_slice(&(v * k).to_le_bytes());
+    }
+    for &(a, v) in &UI_IMMS {
+        p.image[a as usize + 1..a as usize + 5].copy_from_slice(&(if v == 0x780 { w } else { h }).to_le_bytes());
+    }
+    crate::info!("menus: menus, texts and signs drawn at {w}x{h} instead of 1920x1080");
+}
+
 /// The Pro path's render-target heap ("RTAllocator"): `mov eax,23D10000h`
 /// at 0x9b760, 573 MiB (the base path's `mov esi,14280000h`, 322 MiB) --
 /// sized for the title's own 2560x1440: at 3616x1016 its targets took 525
@@ -543,6 +608,7 @@ pub fn apply(p: &mut Patcher, name: &str) {
     patch_render_handoff(p);
     patch_frame_mode(p);
     patch_render_size(p);
+    patch_ui_size(p);
     crate::fov::install(p);
     crate::bytime::workers(p);
     crate::bytime::install(p);
