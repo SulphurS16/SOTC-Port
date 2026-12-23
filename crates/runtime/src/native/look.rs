@@ -133,6 +133,8 @@ pub fn control(line: &str) {
         }
         // decals tell: how the next layers' draws change pipelines (diagnostics).
         Some("decals") => super::decals::TELL_LAYERS.store(if w.next() == Some("tell") { 60 } else { 0 }, Relaxed),
+        // buckets cpu|card: the static world's buckets outside a pass's planes in every culled section left out (`statics::CPU_BUCKETS`).
+        Some("buckets") => super::statics::CPU_BUCKETS.store(w.next() == Some("cpu"), Relaxed),
         // apart on|off: programs with large groups that use group memory on levels of their own (`gnm::order::APART`).
         Some("apart") => gnm::order::APART.store(match w.next() { Some("off") => 0, Some("all") => 2, _ => 1 }, Relaxed),
         // gather each|one: the static world's culled sections turned into draws by a dispatch each, or all in one.

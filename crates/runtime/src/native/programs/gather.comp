@@ -25,6 +25,8 @@ void main() {
         Fragment f = Fragments(t.fragments).f[i];
         if ((f.kinds >> t.kind & 1u) == 0u) continue;
         uvec2 p = Places(t.places).p[Words(t.buckets).w[f.group]];
+        // (A bucket left out of the pass: statics::plan found it outside the planes.)
+        if (p.x == 0xFFFFFFFFu) continue;
         uint at = p.x + atomicAdd(Counts(t.counts).w[p.y], 1u);
         Draws d = Draws(t.draws);
         d.w[at * 5u] = f.count;

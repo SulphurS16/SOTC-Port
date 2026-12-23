@@ -90,6 +90,46 @@ struct Section {
     buckets: [u64; KINDS],
     /// For each kind: buckets and how many fragments they have.
     shares: [Vec<(u32, u32)>; KINDS],
+    /// For each kind: buckets and a box around their fragments in the world (least x, y, z, most x, y, z), from the boxes the
+    /// game's culling tests (the section's data +0x30, 64 bytes a fragment: three half axes and the centre as rows of a 3x4).
+    boxes: [Vec<(u32, [f32; 6])>; KINDS],
+}
+
+/// Buckets whose box lies outside a pass's planes in every section culled for it left out (`native buckets cpu|card`): they
+/// can draw nothing there. Off until it has drawn the same in many places.
+pub static CPU_BUCKETS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// The planes each pass was culled with in this frame (the game's lists; outside is where a plane's distance is positive).
+static PLANES: Mutex<Vec<Vec<[f32; 4]>>> = Mutex::new(Vec::new());
+
+/// Whether a box (least, most) lies wholly outside one of the planes, with room to spare.
+fn outside(planes: &[[f32; 4]], b: &[f32; 6]) -> bool {
+    let c = [(b[0] + b[3]) * 0.5, (b[1] + b[4]) * 0.5, (b[2] + b[5]) * 0.5];
+    let e = [(b[3] - b[0]) * 0.5, (b[4] - b[1]) * 0.5, (b[5] - b[2]) * 0.5];
+    planes.iter().any(|p| {
+        let d = p[0] * c[0] + p[1] * c[1] + p[2] * c[2] + p[3];
+        let r = p[0].abs() * e[0] + p[1].abs() * e[1] + p[2].abs() * e[2];
+        d > 1.01 * r + 0.1
+    })
+}
+
+/// Keeps a pass's planes from the game's list (its first and last address).
+unsafe fn keep_planes(pass: usize, list: u64) {
+    // SAFETY: the game's list of planes, as its culling reads it.
+    unsafe {
+        if list == 0 {
+            return;
+        }
+        let (a, b): (u64, u64) = rd(list);
+        if b < a || b - a > 64 * 16 {
+            return;
+        }
+        let v: Vec<[f32; 4]> = (0..(b - a) / 16).map(|i| rd::<[f32; 4]>(a + i * 16)).collect();
+        let mut p = PLANES.lock();
+        if p.len() < PASSES {
+            p.resize(PASSES, vec![]);
+        }
+        p[pass] = v;
+    }
 }
 
 #[derive(Default)]
@@ -177,7 +217,9 @@ unsafe fn take(section: u64) -> Result<(), String> {
         let begin = |p: u64, i: usize, count: usize| if i < count { rd::<u16>(p + i as u64 * 2) as usize } else { n };
         let c = core();
         let mut fragments: Vec<[u32; 8]> = Vec::with_capacity(n);
-        let mut s = Section { fragments: n as u32, records: 0, buckets: [0; KINDS], shares: Default::default() };
+        let mut s = Section { fragments: n as u32, records: 0, buckets: [0; KINDS], shares: Default::default(), boxes: Default::default() };
+        let obbs: u64 = rd(d + 0x30);
+        let mut boxes: [HashMap<u32, [f32; 6]>; KINDS] = Default::default();
         let mut numbers = vec![[0u32; KINDS]; meshes];
         let mut shares: [HashMap<u32, u32>; KINDS] = Default::default();
         let mut w = WORLD.lock();
@@ -198,6 +240,18 @@ unsafe fn take(section: u64) -> Result<(), String> {
             let Some((_, at)) = c.space.find(indices) else { return Err(format!("indices at {indices:#x}, where the card has nothing")) };
             let first = (at / if wide { 4 } else { 2 }) as u32;
             let mut has = 0u32;
+            // (The box around this mesh's fragments: each fragment's box at its centre with its half axes' reach.)
+            let mut mesh_box = [f32::MAX, f32::MAX, f32::MAX, f32::MIN, f32::MIN, f32::MIN];
+            if obbs != 0 {
+                for i in from..to {
+                    let r: [[f32; 4]; 3] = rd(obbs + i as u64 * 64);
+                    for (a, row) in r.iter().enumerate() {
+                        let reach = row[0].abs() + row[1].abs() + row[2].abs();
+                        mesh_box[a] = mesh_box[a].min(row[3] - reach);
+                        mesh_box[a + 3] = mesh_box[a + 3].max(row[3] + reach);
+                    }
+                }
+            }
             for i in from..to {
                 let a: [u32; 5] = rd(arguments + i as u64 * 20);
                 let bits: u32 = rd(kinds + i as u64 * 4);
@@ -240,11 +294,20 @@ unsafe fn take(section: u64) -> Result<(), String> {
                     l.push((section, material, table));
                 }
                 *shares[q].entry(b).or_default() += std::mem::replace(&mut numbers[k][q], b);
+                if obbs != 0 && mesh_box.iter().all(|x| x.is_finite()) && mesh_box[0] <= mesh_box[3] {
+                    let x = boxes[q].entry(b).or_insert([f32::MAX, f32::MAX, f32::MAX, f32::MIN, f32::MIN, f32::MIN]);
+                    for a in 0..3 {
+                        x[a] = x[a].min(mesh_box[a]);
+                        x[a + 3] = x[a + 3].max(mesh_box[a + 3]);
+                    }
+                }
             }
         }
         for q in 0..KINDS {
             s.shares[q] = shares[q].drain().collect();
             s.shares[q].sort_unstable();
+            s.boxes[q] = boxes[q].drain().collect();
+            s.boxes[q].sort_unstable_by_key(|x| x.0);
         }
         let put = |bytes: &[u8]| -> Result<u64, String> {
             let a = c.arena.take(&c.space, bytes.len() as u64).ok_or("no video memory")?;
@@ -280,6 +343,9 @@ extern "sysv64" fn cull_main(section: u64, params: u64, view: u64, planes: u64) 
     // SAFETY: the engine's section and job parameters; its function has just put the answers' addresses there.
     unsafe {
         if rd::<u64>(section + DATA) != 0 {
+            for pass in 0x10..0x15 {
+                keep_planes(pass, planes);
+            }
             let a = answers(params, section);
             let mut l = ANSWERS.lock();
             for (at, pass, kind) in [(8u64, 0x10, 1), (0x10, 0x11, 4), (0x18, 0x12, 5), (0, 0x13, 2), (0, 0x14, 3)] {
@@ -297,6 +363,8 @@ extern "sysv64" fn cull_shadow(scale: f32, section: u64, params: u64, view: u32,
         if rd::<u64>(section + DATA) != 0 && view < 8 {
             let at = answers(params, section) + view as u64 * 8;
             let pass = if view < 4 { view as usize } else { 4 + view as usize };
+            keep_planes(pass, b);
+            keep_planes(pass + 4, b);
             let mut l = ANSWERS.lock();
             l.push((section, rd(at + 0x20), pass, 0));
             l.push((section, rd(at + 0x60), pass + 4, 7));
@@ -343,16 +411,29 @@ fn plan(params: u64, epoch: u64, l: &[(u64, u64, usize, usize)], passes: std::op
     }
     // How many draws each bucket may get in each pass: all of its fragments in the sections that were culled for it.
     let mut most: Vec<Vec<u32>> = plans.iter().map(|_| vec![]).collect();
+    // (With `CPU_BUCKETS`: of those, the fragments in sections where the bucket's box isn't outside the pass's planes. A bucket
+    // with none can draw nothing in the pass: left out, its place marked so that the card's gather skips it should it find one.)
+    let cpu = CPU_BUCKETS.load(Relaxed);
+    let planes = if cpu { PLANES.lock().clone() } else { vec![] };
+    let mut seen: Vec<Vec<u32>> = plans.iter().map(|_| vec![]).collect();
     for &(section, _, pass, kind) in l {
         let Some(s) = w.sections.get(&section) else { continue };
         let m = &mut most[pass - passes.start];
         m.resize(w.kinds[kind].buckets.len(), 0);
+        let v = &mut seen[pass - passes.start];
+        v.resize(w.kinds[kind].buckets.len(), 0);
+        let p = planes.get(pass).map_or(&[][..], |p| &p[..]);
         for &(b, n) in &s.shares[kind] {
             m[b as usize] += n;
+            let out = !p.is_empty() && s.boxes[kind].binary_search_by_key(&b, |x| x.0).is_ok_and(|i| outside(p, &s.boxes[kind][i].1));
+            if !out {
+                v[b as usize] += n;
+            }
         }
     }
-    let all: u32 = most.iter().flatten().sum();
-    let counters = most.iter().flatten().filter(|n| **n > 0).count() as u64;
+    let left = |k: usize, b: usize| cpu && seen[k].get(b).copied().unwrap_or(0) == 0;
+    let all: u32 = most.iter().enumerate().map(|(k, m)| m.iter().enumerate().filter(|(b, _)| !left(k, *b)).map(|x| *x.1).sum::<u32>()).sum();
+    let counters = most.iter().enumerate().map(|(k, m)| m.iter().enumerate().filter(|(b, n)| **n > 0 && !left(k, *b)).count()).sum::<usize>() as u64;
     if all == 0 {
         return Ok(());
     }
@@ -401,6 +482,11 @@ fn plan(params: u64, epoch: u64, l: &[(u64, u64, usize, usize)], passes: std::op
         let t = frames.take(m.len() as u64 * 8, 16).ok_or("no memory for a frame's places")?;
         places[k] = t;
         for (b, &n) in m.iter().enumerate().filter(|x| *x.1 > 0) {
+            if left(k, b) {
+                // SAFETY: as above.
+                unsafe { wr(t + b as u64 * 8, [u32::MAX, 0]) };
+                continue;
+            }
             // SAFETY: as above.
             unsafe { wr(t + b as u64 * 8, [next, counter]) };
             plans[k].buckets.push((w.kinds[kinds[k]].buckets[b], next, n, counts + counter as u64 * 4));
