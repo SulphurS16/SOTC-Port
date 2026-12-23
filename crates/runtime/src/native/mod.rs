@@ -218,7 +218,21 @@ pub fn install(p: &mut crate::patch::Patcher) {
     // What the culling of the static world and its decals answers is the card's alone now, and lies where the frame's other
     // memory does.
     let moved = moved + patch::redirect(p, 0x19c7e0, 0x19ce60, 0x2ed1f58, 0x2ed1f54) + patch::redirect(p, 0x19b760, 0x19c740, 0x2ed1f58, 0x2ed1f54);
-    crate::info!("native: {done} of {} functions of the game replaced, {moved} places take other memory", l.iter().map(|t| t.len()).sum::<usize>());
+    // And the other way round: what the card reads all the time, and the processor only writes while the world loads, comes from the
+    // card's kind, which has its copy in video memory. The decals' tables, buffer descriptions and constants (0x1b32f0's second
+    // block): every shader unit fetched them over the bus anew for each decal, 5.6 MB a frame at the plain, its pixels waiting
+    // (Nsight GPU Trace, 2026-12-23). `SOTC_DECALS_FAR=1`: as the game has it.
+    let near = std::env::var("SOTC_DECALS_FAR").map_or(true, |v| v != "1") && heap_number(p, 0x1b3943, 1, 5);
+    crate::info!("native: {done} of {} functions of the game replaced, {moved} places take other memory; the decals' tables near the card: {near}", l.iter().map(|t| t.len()).sum::<usize>());
+}
+
+/// The heap's number in a call of the game's allocator (`mov esi, n`) changed. False: another one stands there.
+fn heap_number(p: &mut crate::patch::Patcher, at: usize, from: u32, to: u32) -> bool {
+    let there = p.image.get(at) == Some(&0xbe) && p.image.get(at + 1..at + 5).is_some_and(|b| b == from.to_le_bytes());
+    if there {
+        p.image[at + 1..at + 5].copy_from_slice(&to.to_le_bytes());
+    }
+    there
 }
 
 /// The control command `native ...`.

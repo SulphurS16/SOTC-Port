@@ -213,6 +213,9 @@ extern "sysv64" fn draw(list: u64, draws: u64, layer: u32, params: u64) {
             match &known[i] {
                 Some((then, l)) if *then == now => {
                     if telling {
+                        if TABLES.fetch_update(std::sync::atomic::Ordering::Relaxed, std::sync::atomic::Ordering::Relaxed, |n| n.checked_sub(1)).is_ok() {
+                            l.iter().for_each(tables);
+                        }
                         seq.extend(l.iter().map(|p| { let (pl, _) = p.sameness(); let (v, px) = p.programs(); (pl, v, px.map_or(0, |x| x.0)) }));
                         if states.is_empty() {
                             states.extend(l.iter().map(|p| p.sameness().1));
@@ -255,6 +258,52 @@ extern "sysv64" fn draw(list: u64, draws: u64, layer: u32, params: u64) {
 }
 /// Decals drawn to no pixel, to measure what starting them costs (`native decals nowhere|somewhere`; a trial).
 pub static NOWHERE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// So many decals more say where the tables of their programs lie (with `native decals tell`).
+pub static TABLES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+/// Where a kept draw's tables lie, two steps deep: which of the game's memories each address is in.
+fn tables(p: &Prepared) {
+    let place = |a: u64| {
+        if super::memory::shown(a) {
+            "THE PC'S"
+        } else if (super::memory::CARD..super::memory::CARD_END).contains(&a) {
+            "card (copied)"
+        } else if (gnm::arena::START..gnm::arena::END).contains(&a) {
+            "arena"
+        } else if (0x1_0000_0000..0x4_0000_0000).contains(&a) {
+            "this frame's"
+        } else {
+            ""
+        }
+    };
+    let (v, px) = p.programs();
+    let mut s = String::new();
+    for (stage, w) in p.told().iter().enumerate() {
+        s += &format!("\n  {} {:016x} registers {w:x?}", ["vertex", "pixel"][stage], if stage == 0 { v } else { px.map_or(0, |x| x.0) });
+        let mut seen = vec![];
+        let mut next: Vec<(u64, u32)> = w.windows(2).map(|x| (x[0] as u64 | (x[1] as u64) << 32, 0)).filter(|x| !place(x.0).is_empty()).collect();
+        while let Some((a, deep)) = next.pop() {
+            if seen.contains(&a) || seen.len() > 40 {
+                continue;
+            }
+            seen.push(a);
+            s += &format!("\n    {}{a:#x} {}", "  ".repeat(deep as usize), place(a));
+            // (An arena's memory is the card's alone.)
+            if deep < 3 && place(a) != "arena" {
+                for i in (0..0x60).step_by(8) {
+                    let (Some(x), Some(y)) = (core().space.read(a + i), core().space.read(a + i + 4)) else { continue };
+                    let q = x as u64 | (y as u64) << 32;
+                    // (A pointer, or the first half of a V#, whose stride and swizzle stand above the address.)
+                    for q in [q, q & 0xFFF_FFFF_FFFF] {
+                        if !place(q).is_empty() && q & 3 == 0 {
+                            next.push((q, deep + 1));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    crate::info!("native: a decal's tables:{s}");
+}
 /// Layers left to describe (`native decals tell`).
 pub static TELL_LAYERS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 /// The decals left out, to measure what they cost (`native without decals`; tests only).

@@ -225,6 +225,10 @@ impl Prepared {
     pub fn sameness(&self) -> (usize, String) {
         (self.pipeline as *const Planned as usize, format!("{:?}", self.raster))
     }
+    /// What the vertex and the pixel program find in their first registers (diagnostics).
+    pub fn told(&self) -> [&[u32]; 2] {
+        [&self.user[0][..self.registers[0]], &self.user[1][..self.registers[1]]]
+    }
     /// Its pipeline's programs (diagnostics, `Planned::programs`).
     pub fn programs(&self) -> (u64, Option<(u64, u32)>) {
         self.pipeline.programs()

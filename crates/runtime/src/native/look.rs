@@ -136,7 +136,10 @@ pub fn control(line: &str) {
         Some("decals") => match w.next() {
             Some("seen") => super::decals::SEEN.store(true, Relaxed),
             Some(w @ ("nowhere" | "somewhere")) => super::decals::NOWHERE.store(w == "nowhere", Relaxed),
-            what => super::decals::TELL_LAYERS.store(if what == Some("tell") { 60 } else { 0 }, Relaxed),
+            what => {
+                super::decals::TABLES.store(if what == Some("tell") { 12 } else { 0 }, Relaxed);
+                super::decals::TELL_LAYERS.store(if what == Some("tell") { 60 } else { 0 }, Relaxed)
+            }
         },
         // buckets cpu|card: the static world's buckets outside a pass's planes in every culled section left out (`statics::CPU_BUCKETS`).
         Some("buckets") => super::statics::CPU_BUCKETS.store(w.next() == Some("cpu"), Relaxed),
