@@ -62,7 +62,7 @@ extern "sysv64" fn cull(quality: f32, section: u64, params: u64, view: u64, plan
         let place = rd::<u64>(params + 0x38) + 0xa0 + rd::<u32>(section + 0x148) as u64 * 0xa8;
         let indices: u64 = rd(list + INDICES);
         let bits: u64 = rd(place);
-        let Some(draws) = core().frames().and_then(|f| f.take_written(count.max(1) as u64 * DRAW, 16)) else {
+        let Some(draws) = core().frames().and_then(|f| f.take_card(count.max(1) as u64 * DRAW, 16)) else {
             wr(place, 0u64);
             return crate::error!("native: no memory for {count} decals");
         };

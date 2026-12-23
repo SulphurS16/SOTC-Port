@@ -64,7 +64,14 @@ pub struct Frames {
     /// there. (Kept out of the copy, the counters were never zeroed for the card and it hung.)
     large_twin: Option<(Buffer, &'static Buffer)>,
     large_copied: Mutex<(u64, u64, u64)>,
+    /// Pieces only the card writes and reads (`take_card`), in video memory of the arena's whatever becomes of the large part: in
+    /// memory over the bus each of the decals' indirect draws fetched its arguments across it and the static world's counters were
+    /// counted up there (2026-12-23).
+    card: Part,
 }
+
+/// Bytes a frame for pieces only the card writes (at the plain 70 KiB).
+pub const CARD: u64 = 1 << 20;
 
 thread_local! {
     /// The thread's own piece: the turn it was taken in, where it goes on, where it ends.
@@ -99,7 +106,8 @@ fn mapped(space: &Space, avoid: &dyn Fn(u64), quiet: bool, make: impl Fn() -> Re
 
 impl Frames {
     /// `small`, `large`: bytes of each kind for one frame.
-    pub fn new(g: &'static Gpu, space: &Space, small: u64, large: u64, avoid: &dyn Fn(u64)) -> Frames {
+    /// `card`: the arena's video memory for `CARD` bytes a frame of pieces only the card touches.
+    pub fn new(g: &'static Gpu, space: &Space, small: u64, large: u64, avoid: &dyn Fn(u64), card: Option<u64>) -> Frames {
         let part = |base, size| Part { base, size, at: AtomicU64::new(0), most: AtomicU64::new(0) };
         let mut f = Frames {
             epoch: AtomicU64::new(0),
@@ -113,6 +121,7 @@ impl Frames {
             pieces: Mutex::default(),
             large_twin: None,
             large_copied: Mutex::default(),
+            card: part(card.unwrap_or(0), CARD),
         };
         // (Video memory the processor writes directly is small without resizable BAR (214 MiB here), and the driver and other programs
         // take some of it: 96 MiB was refused at the start on 2026-12-22, and the large pieces went where the card fetches them over the
@@ -165,6 +174,16 @@ impl Frames {
             return Some(a);
         }
         self.more(turn, bytes, alignment)
+    }
+    /// Memory of this frame only the card writes and reads, in video memory (the processor must not touch it: what it needs set
+    /// first, the arena sets on the card, `Arena::zero`); else as `take_written`.
+    pub fn take_card(&self, bytes: u64, alignment: u64) -> Option<u64> {
+        let alignment = alignment.max(16);
+        self.card.take(self.epoch.load(Relaxed), bytes + alignment).map(|a| a.next_multiple_of(alignment)).or_else(|| self.take_written(bytes, alignment))
+    }
+    /// Whether `address` is among the pieces only the card touches.
+    pub fn is_card(&self, address: u64) -> bool {
+        self.card.base != 0 && address >= self.card.base && address < self.card.base + FRAMES * self.card.size
     }
     /// Memory of this frame the card will write: never among the small pieces, where a program may be taken to read it.
     pub fn take_written(&self, bytes: u64, alignment: u64) -> Option<u64> {
@@ -255,7 +274,7 @@ impl Frames {
             *l = (0, l.0, self.large.at.load(Relaxed).min(self.large.size));
         }
 
-        for p in [&self.small, &self.large] {
+        for p in [&self.small, &self.large, &self.card] {
             p.most.fetch_max(p.at.swap(0, Relaxed), Relaxed);
         }
         {

@@ -64,7 +64,11 @@ impl Core {
     /// Memory for what each frame tells the card: bytes a frame for small pieces and for large ones. `avoid` keeps the system
     /// from choosing addresses of a window of 4 GiB, by its number, until this is done.
     pub fn start_frames(&self, small: u64, large: u64, avoid: &dyn Fn(u64)) {
-        self.frames.get_or_init(|| frames::Frames::new(self.g, &self.space, small, large, avoid));
+        self.frames.get_or_init(|| {
+            // (`SOTC_CARD_RING=0`: those pieces among the large ones, as before 2026-12-23.)
+            let card = self.arena.take(&self.space, frames::CARD * 2).filter(|_| std::env::var("SOTC_CARD_RING").map_or(true, |v| v != "0"));
+            frames::Frames::new(self.g, &self.space, small, large, avoid, card)
+        });
     }
     #[inline]
     pub fn frames(&self) -> Option<&frames::Frames> {

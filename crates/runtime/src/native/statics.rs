@@ -380,10 +380,15 @@ fn plan(params: u64, epoch: u64, l: &[(u64, u64, usize, usize)], passes: std::op
     };
     let (draws, records) = (room.0, room.0 + room.1 as u64 * 20);
     let first = next as u64;
-    let counts = frames.take_written(counters * 4, 16).ok_or("no memory for a frame's counters")?;
+    let counts = frames.take_card(counters * 4, 16).ok_or("no memory for a frame's counters")?;
     let counts_at = counts;
-    // SAFETY: memory of this frame, ours alone.
-    unsafe { std::ptr::write_bytes(counts as *mut u8, 0, counters as usize * 4) };
+    if frames.is_card(counts) {
+        // (Zeroed on the card, in front of the lists to come: this one is among them.)
+        c.arena.zero(counts, counters as u64 * 4);
+    } else {
+        // SAFETY: memory of this frame, ours alone.
+        unsafe { std::ptr::write_bytes(counts as *mut u8, 0, counters as usize * 4) };
+    }
     let mut counter = 0u32;
     let mut order: Vec<(usize, usize)> = vec![];
     let mut places = vec![0u64; plans.len()];
