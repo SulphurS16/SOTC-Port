@@ -418,15 +418,15 @@ fn plan(params: u64, epoch: u64, l: &[(u64, u64, usize, usize)], passes: std::op
     let one = GATHERS.pipeline().filter(|_| !EACH.load(Relaxed));
     let mut table: Vec<[u32; 12]> = vec![];
     let mut reads = vec![];
-    let mut most = 0;
+    let mut groups = 0;
     for &(section, bits, pass, kind) in l {
         let Some(s) = w.sections.get(&section).filter(|s| !s.shares[kind].is_empty()) else { continue };
         let read = Touch::Memory { from: bits, to: bits + s.fragments.div_ceil(32) as u64 * 4, how: How::Read };
         let (Some(bits), Some(f), Some(b), Some(t)) = (address(bits), address(s.records), address(s.buckets[kind]), address(places[pass - passes.start])) else { continue };
         if one.is_some() {
-            table.push([bits[0], bits[1], f[0], f[1], b[0], b[1], t[0], t[1], s.fragments, kind as u32, 0, 0]);
+            table.push([bits[0], bits[1], f[0], f[1], b[0], b[1], t[0], t[1], s.fragments, kind as u32, groups, 0]);
             reads.push(read);
-            most = most.max(s.fragments.div_ceil(32 * 64));
+            groups += s.fragments.div_ceil(64);
             continue;
         }
         let words = [bits[0], bits[1], f[0], f[1], b[0], b[1], t[0], t[1], counts[0], counts[1], draws[0], draws[1], records[0], records[1], s.fragments, kind as u32];
@@ -438,7 +438,7 @@ fn plan(params: u64, epoch: u64, l: &[(u64, u64, usize, usize)], passes: std::op
         unsafe { std::ptr::copy_nonoverlapping(table.as_ptr() as *const u32, at as *mut u32, table.len() * 12) };
         let a = address(at).ok_or("no address for the table of sections")?;
         reads.extend_from_slice(&touches);
-        x.run("static draws", one, &[a[0], a[1], counts[0], counts[1], draws[0], draws[1], records[0], records[1]], [most, table.len() as u32, 1], &reads);
+        x.run("static draws", one, &[a[0], a[1], counts[0], counts[1], draws[0], draws[1], records[0], records[1], table.len() as u32], [groups, 1, 1], &reads);
     }
     // Where the card makes the commands of the buckets itself (`gnm::generated`): each pass's lists, from templates written
     // now, once the counts are in. (Here, in the list of the culling, and not when the pass is recorded: this list may go to the

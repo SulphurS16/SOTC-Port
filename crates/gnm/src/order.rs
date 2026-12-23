@@ -267,8 +267,30 @@ pub fn order(core: &Core, crew: &Crew, lists: &[Tape], runs: &mut [Run], before:
             x.epochs.clear();
             x.epochs.extend(r.steps.iter().map(|s| s.2));
             let epochs = std::mem::take(&mut x.epochs);
-            let l = levels(core, x, &epochs, &|k| touches(firsts[i] + k));
+            let mut l = levels(core, x, &epochs, &|k| touches(firsts[i] + k));
             x.epochs = epochs;
+            let alone = alone();
+            let every = alone.first() == Some(&u64::MAX) || APART.load(Relaxed) == 2;
+            let big = APART.load(Relaxed) == 1;
+            if !alone.is_empty() || big || every {
+                // Programs whose groups have more than 64 lanes and use group memory each on a level of their own, after the rest
+                // of theirs (`APART`); and as a trial the programs named in `SOTC_ALONE`.
+                let key = |k: usize| {
+                    let s = &r.steps[k];
+                    let p = lists[s.0 as usize].steps[s.1 as usize].program;
+                    let code = p.map(|p| p.code);
+                    let apart = big && p.is_some_and(|p| p.source.threads().iter().product::<u32>() > 64 && p.source.rsrc2() >> 15 & 0x1FF != 0);
+                    let named = if every { code.map_or(0, |c| c as usize) } else { code.and_then(|c| alone.iter().position(|a| *a == c)).map_or(0, |p| p + 1) };
+                    (l[k], if apart { (1 << 32) + code.map_or(0, |c| c as u32 as usize) } else { named })
+                };
+                let keys: Vec<(u32, usize)> = (0..l.len()).map(key).collect();
+                let mut all = keys.clone();
+                all.sort_unstable();
+                all.dedup();
+                for (k, x) in keys.iter().enumerate() {
+                    l[k] = all.binary_search(x).unwrap() as u32 + 1;
+                }
+            }
             l
         });
         let mut l: Vec<(u32, usize, usize)> = r.steps.iter().enumerate().map(|(k, s)| (levels[k], lists[s.0 as usize].steps[s.1 as usize].place(), k)).collect();
@@ -283,6 +305,19 @@ pub fn order(core: &Core, crew: &Crew, lists: &[Tape], runs: &mut [Run], before:
     });
     spent(2, &mut t);
     [all.len() as u32, all.len() as u32, counts[0].load(Relaxed), counts[1].load(Relaxed)]
+}
+
+/// Programs whose groups have more than 64 lanes and use group memory don't share a level with others (2026-12-23): at the plain at
+/// 1440p the exposure's sum over rows (512 lanes, 2 KiB) beside the depth of field's amount (64 lanes, in wave mode) took 0.41 ms
+/// together, 0.016 and 0.095 apart, and the two others of that level ran as fast with either as alone (run 20261223-042612, -042800).
+/// 0: no; 1: those (the default); 2: every program apart (a trial).
+pub static APART: AtomicU32 = AtomicU32::new(1);
+
+/// (`SOTC_ALONE=HASH,...`, a trial for timing) programs whose steps get levels of their own.
+fn alone() -> &'static [u64] {
+    static A: std::sync::OnceLock<Vec<u64>> = std::sync::OnceLock::new();
+    // (`all`: every program on a level of its own.)
+    A.get_or_init(|| std::env::var("SOTC_ALONE").map(|v| if v == "all" { vec![u64::MAX] } else { v.split(',').filter_map(|h| u64::from_str_radix(h.trim(), 16).ok()).collect() }).unwrap_or_default())
 }
 
 /// A frame's compute work is all in order: what its copies left stays known; its figures.

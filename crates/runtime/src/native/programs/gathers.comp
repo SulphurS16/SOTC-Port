@@ -1,6 +1,8 @@
 // The culling's answers for all the sections of the static world one job culled, each in one view, turned into draws at the
-// end of their buckets' lists, as gather.comp does for one section: one dispatch for all of them, a row of work groups for each
-// section (statics::plan). A dispatch for each section cost the card more in starting them than in their work.
+// end of their buckets' lists, as gather.comp does for one section: one dispatch for all of them (statics::plan; a dispatch for
+// each section cost the card more in starting them than in their work). A lane for each fragment: a lane that walked the 32 of a
+// word one after another waited on each one's reads and its counter in turn (45 us at the plain at 1440p, 2026-12-23). The work
+// groups of each section follow each other; a group finds its section in the table by its first group.
 #version 460
 #extension GL_EXT_buffer_reference : require
 #extension GL_EXT_buffer_reference_uvec2 : require
@@ -8,7 +10,7 @@ layout(local_size_x = 64) in;
 struct Fragment { uint count, first, instance, kinds; uvec2 table; uint group, unused; };
 // A section in one view: what can be seen of it (a bit for each fragment), its fragments, the bucket of each of its groups, the
 // beginning and counter of each bucket's list; how many fragments it has, which kind of pass.
-struct Section { uvec2 seen, fragments, buckets, places; uint n, kind, unused0, unused1; };
+struct Section { uvec2 seen, fragments, buckets, places; uint n, kind, first, unused; };
 layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer Sections { Section s[]; };
 layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer Words { uint w[]; };
 layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer Fragments { Fragment f[]; };
@@ -16,27 +18,27 @@ layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer Pla
 layout(buffer_reference, std430, buffer_reference_align = 4) buffer Counts { uint w[]; };
 layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer Draws { uint w[]; };
 layout(buffer_reference, std430, buffer_reference_align = 8) writeonly buffer Records { uvec2 r[]; };
-layout(push_constant) uniform Told { uvec2 sections, counts, draws, records; } t;
+layout(push_constant) uniform Told { uvec2 sections, counts, draws, records; uint n; } t;
 
 void main() {
-    Section s = Sections(t.sections).s[gl_WorkGroupID.y];
-    uint w = gl_WorkGroupID.x * 64u + gl_LocalInvocationID.x;
-    if (w * 32u >= s.n) return;
-    uint m = Words(s.seen).w[w];
-    while (m != 0u) {
-        uint i = w * 32u + uint(findLSB(m));
-        m &= m - 1u;
-        if (i >= s.n) return;
-        Fragment f = Fragments(s.fragments).f[i];
-        if ((f.kinds >> s.kind & 1u) == 0u) continue;
-        uvec2 p = Places(s.places).p[Words(s.buckets).w[f.group]];
-        uint at = p.x + atomicAdd(Counts(t.counts).w[p.y], 1u);
-        Draws d = Draws(t.draws);
-        d.w[at * 5u] = f.count;
-        d.w[at * 5u + 1u] = 1u;
-        d.w[at * 5u + 2u] = f.first;
-        d.w[at * 5u + 3u] = 0u;
-        d.w[at * 5u + 4u] = f.instance;
-        Records(t.records).r[at] = f.table;
+    Sections all = Sections(t.sections);
+    uint g = gl_WorkGroupID.x, lo = 0u, hi = t.n;
+    while (hi - lo > 1u) {
+        uint mid = (lo + hi) / 2u;
+        if (all.s[mid].first <= g) lo = mid; else hi = mid;
     }
+    Section s = all.s[lo];
+    uint i = (g - s.first) * 64u + gl_LocalInvocationID.x;
+    if (i >= s.n || (Words(s.seen).w[i >> 5] >> (i & 31u) & 1u) == 0u) return;
+    Fragment f = Fragments(s.fragments).f[i];
+    if ((f.kinds >> s.kind & 1u) == 0u) return;
+    uvec2 p = Places(s.places).p[Words(s.buckets).w[f.group]];
+    uint at = p.x + atomicAdd(Counts(t.counts).w[p.y], 1u);
+    Draws d = Draws(t.draws);
+    d.w[at * 5u] = f.count;
+    d.w[at * 5u + 1u] = 1u;
+    d.w[at * 5u + 2u] = f.first;
+    d.w[at * 5u + 3u] = 0u;
+    d.w[at * 5u + 4u] = f.instance;
+    Records(t.records).r[at] = f.table;
 }

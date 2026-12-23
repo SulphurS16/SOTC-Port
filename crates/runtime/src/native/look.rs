@@ -131,6 +131,8 @@ pub fn control(line: &str) {
             gnm::generated::ON.store(on, Relaxed);
             crate::info!("native: the static world's buckets {}", if on && core().g.caps.generated { "by commands the card makes itself" } else { "one by one" });
         }
+        // apart on|off: programs with large groups that use group memory on levels of their own (`gnm::order::APART`).
+        Some("apart") => gnm::order::APART.store(match w.next() { Some("off") => 0, Some("all") => 2, _ => 1 }, Relaxed),
         // gather each|one: the static world's culled sections turned into draws by a dispatch each, or all in one.
         Some("gather") => super::statics::EACH.store(w.next() == Some("each"), Relaxed),
         Some("without") => match w.next() {
