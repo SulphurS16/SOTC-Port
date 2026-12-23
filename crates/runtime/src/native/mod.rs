@@ -3,6 +3,7 @@
 //! then not started at all. What is replaced and why: docs/native/PLAN.md, GNM.md, BACKEND.md, WAITS.md.
 
 mod between;
+mod view;
 mod buffers;
 mod calls;
 mod decals;
