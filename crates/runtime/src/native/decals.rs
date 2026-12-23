@@ -170,6 +170,10 @@ extern "sysv64" fn draw(list: u64, draws: u64, layer: u32, params: u64) {
         };
         let mut known = known.lock();
         let mut n = 0;
+        // (`native decals tell`: how the layer's draws change pipelines and programs, once.)
+        let telling = TELL_LAYERS.load(std::sync::atomic::Ordering::Relaxed) > 0 && TELL_LAYERS.fetch_sub(1, std::sync::atomic::Ordering::Relaxed) > 0;
+        let mut seq: Vec<(usize, u64, u64)> = vec![];
+        let mut states: Vec<String> = vec![];
         for i in from as usize..to as usize {
             if hidden(&rd(bounds + i as u64 * 0x50), &view) {
                 continue;
@@ -178,6 +182,12 @@ extern "sysv64" fn draw(list: u64, draws: u64, layer: u32, params: u64) {
             let arguments = draws + i as u64 * DRAW;
             match &known[i] {
                 Some((then, l)) if *then == now => {
+                    if telling {
+                        seq.extend(l.iter().map(|p| { let (pl, _) = p.sameness(); let (v, px) = p.programs(); (pl, v, px.map_or(0, |x| x.0)) }));
+                        if states.is_empty() {
+                            states.extend(l.iter().map(|p| p.sameness().1));
+                        }
+                    }
                     if let Some(c) = of(rc) {
                         if DIRECT.load(std::sync::atomic::Ordering::Relaxed) {
                             // (A trial: drawn whatever the card says, without its arguments.)
@@ -196,6 +206,13 @@ extern "sysv64" fn draw(list: u64, draws: u64, layer: u32, params: u64) {
                 }
             }
         }
+        if telling && !seq.is_empty() {
+            let changes = seq.windows(2).filter(|w| w[0].0 != w[1].0).count();
+            let pipelines = seq.iter().map(|x| x.0).collect::<std::collections::HashSet<_>>().len();
+            let pixels = seq.iter().map(|x| x.2).collect::<std::collections::HashSet<_>>().len();
+            let marks_same = seq.chunks(2).filter(|c| c.len() == 2 && c[0].0 == c[1].0).count();
+            crate::info!("native: decals of layer {layer}: {} draws, {changes} changes of pipeline, {pipelines} pipelines, {pixels} pixel programs; {marks_same} decals draw both with one pipeline; first: {:x?}; states {states:?}", seq.len(), &seq[..seq.len().min(4)]);
+        }
         // (The engine's own memory of the index buffer holds no longer.)
         wr(rc + 0x1C0, 0u64);
         wr(rc + 0x1C8, u32::MAX);
@@ -203,6 +220,8 @@ extern "sysv64" fn draw(list: u64, draws: u64, layer: u32, params: u64) {
         OF.fetch_add((to - from) as usize, std::sync::atomic::Ordering::Relaxed);
     }
 }
+/// Layers left to describe (`native decals tell`).
+pub static TELL_LAYERS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 /// The decals left out, to measure what they cost (`native without decals`; tests only).
 pub static OFF: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// Drawn with arguments of the processor's, not the card's (`native without indirect`; a trial of what reading them costs).
