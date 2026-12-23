@@ -9,6 +9,7 @@ mod buffers;
 mod calls;
 mod decals;
 mod far;
+mod fog;
 mod film;
 mod frame;
 mod hold;
@@ -16,6 +17,7 @@ mod look;
 mod taa;
 pub mod memory;
 mod own;
+mod particles;
 mod patches;
 pub(crate) mod patch;
 mod room;
@@ -56,6 +58,10 @@ fn prepared() {
 fn core() -> &'static gnm::Core {
     CORE.get().expect("the native renderer isn't started")
 }
+/// This renderer's device, where it is the one that draws.
+pub fn card() -> Option<&'static gnm::gpu::Gpu> {
+    CORE.get().map(|c| c.g)
+}
 
 /// Start arguments of the game this renderer needs: one queue (compute work recorded in its place among the draws).
 pub fn title_args() -> Vec<String> {
@@ -88,6 +94,7 @@ fn started(name: &str) {
         crate::thread::raise_priority();
     }
     if name.starts_with("programs") {
+        crate::cores::away();
         #[cfg(windows)]
         // SAFETY: this thread's own priority.
         unsafe {
@@ -147,7 +154,7 @@ pub fn start(title: Option<&str>) -> Result<(), String> {
     let g = gnm::gpu::Gpu::open(&kept, current && !cold(), std::env::var("SOTC_VALIDATION").is_ok_and(|v| v == "1"), extras)?;
     if ups {
         let r = g.raw();
-        crate::gpu::upscale::use_device(crate::gpu::upscale::Vkx::new(r.instance, r.physical, r.device));
+        crate::gpu::upscale::use_device(crate::gpu::upscale::Vkx::new(r.instance, r.physical, r.device, Box::new(move |f| g.alone(f))));
         // (NGX's own start, seconds long, behind the start's other work rather than in the first frame with DLSS.)
         if crate::gpu::upscale::method() == crate::gpu::upscale::Method::Dlss || std::env::var("SOTC_UPSCALER").is_ok_and(|v| v == "dlss") {
             crate::gpu::upscale::dlss::ready_or_start();
@@ -165,6 +172,7 @@ pub fn start(title: Option<&str>) -> Result<(), String> {
     CORE.set(core).map_err(|_| "started twice")?;
     // (The game's temporal anti-aliasing by an upscaler, when one is chosen.)
     gnm::context::INSTEAD.set(taa::instead).ok();
+    particles::begin();
     // (Drawn smaller than the screen: the frame's last steps are told by how much, and textures keep the detail of the screen's size.)
     if crate::gpu::upscale::upscaling() {
         core.space.set_last(taa::share(crate::gpu::vk::window::render_size(), crate::gpu::vk::window::output_size()), 0, [u32::MAX; 2]);
@@ -226,11 +234,12 @@ pub fn start(title: Option<&str>) -> Result<(), String> {
 
 /// Puts our functions in place of the game's, as its code is loaded.
 pub fn install(p: &mut crate::patch::Patcher) {
-    let mut l = vec![calls::table(), textures::table(), waits::table(), memory::table(), buffers::table(), statics::table(), decals::table(), timeline::table(), hold::table(), between::table(), camera::table(), angles::table(), patches::table(), water::table()];
+    let mut l = vec![calls::table(), textures::table(), waits::table(), memory::table(), buffers::table(), statics::table(), decals::table(), timeline::table(), hold::table(), between::table(), camera::table(), angles::table(), patches::table(), water::table(), fog::table()];
     if far::wanted() {
         l.push(far::table());
     }
     water::TELL.store(std::env::var("SOTC_WATER").is_ok_and(|v| v.trim() == "1"), std::sync::atomic::Ordering::Relaxed);
+    fog::TELL.store(std::env::var("SOTC_FOG").is_ok_and(|v| v.trim() == "1"), std::sync::atomic::Ordering::Relaxed);
     patches::TELL.store(std::env::var("SOTC_PATCHES").is_ok_and(|v| v.trim() == "1"), std::sync::atomic::Ordering::Relaxed);
     let done: usize = l.iter().map(|t| patch::install(p, t)).sum();
     let (cuts, limits) = (angles::install(p), camera::install(p));

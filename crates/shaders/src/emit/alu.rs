@@ -812,58 +812,39 @@ fn fcmp(tr: &mut T, a: Word, b: Word, c: u16) -> R<Word> {
 }
 
 /// v_cmp_class_f32: tests floating-point class bits.
+/// Which kinds of number (`mask`: signalling and quiet NaN, below zero infinite, normal, tiny, zero, above it zero, tiny, normal, infinite) `x` is one of. By the bits:
+/// a driver may take it that no comparison of floats ever meets a NaN, and the game asks for just that (the fog's memory is thrown away by filling it with
+/// NaN; until 2026-12-24 this went through `OpIsNan` and ordered comparisons).
 fn fclass(tr: &mut T, x: Word, mask: Word) -> R<Word> {
-    let bt = tr.t.bool_;
-    let u = tr.t.u32;
+    let (bt, u) = (tr.t.bool_, tr.t.u32);
     let bits = tr.to_u(x)?;
-    let abs = tr.glsl1(tr.t.f32, GLOp::FAbs, x)?;
-    let inf = tr.f(f32::INFINITY);
-    let minn = tr.f(f32::MIN_POSITIVE);
-    let zero = tr.f(0.0);
-    let s31 = tr.u(31);
-    let sign_b = e(tr.b.shift_right_logical(u, None, bits, s31))?;
-    let one = tr.u(1);
-    let neg = e(tr.b.i_equal(bt, None, sign_b, one))?;
+    let (low, s31, zero, one, least, inf, quiet) = (tr.u(0x7FFF_FFFF), tr.u(31), tr.u(0), tr.u(1), tr.u(0x0080_0000), tr.u(0x7F80_0000), tr.u(0x7FC0_0000));
+    let size = e(tr.b.bitwise_and(u, None, bits, low))?;
+    let sign = e(tr.b.shift_right_logical(u, None, bits, s31))?;
+    let neg = e(tr.b.i_equal(bt, None, sign, one))?;
     let pos = e(tr.b.logical_not(bt, None, neg))?;
-    let nan = e(tr.b.is_nan(bt, None, x))?;
-    let qbit = tr.u(1 << 22);
-    let qm = e(tr.b.bitwise_and(u, None, bits, qbit))?;
-    let quiet = nonzero(tr, qm)?;
-    let snan = {
-        let nq = e(tr.b.logical_not(bt, None, quiet))?;
-        e(tr.b.logical_and(bt, None, nan, nq))?
-    };
-    let qnan = e(tr.b.logical_and(bt, None, nan, quiet))?;
-    let isinf = e(tr.b.f_ord_equal(bt, None, abs, inf))?;
-    let iszero = e(tr.b.f_ord_equal(bt, None, abs, zero))?;
-    let normal = {
-        let ge = e(tr.b.f_ord_greater_than_equal(bt, None, abs, minn))?;
-        let ni = e(tr.b.logical_not(bt, None, isinf))?;
-        e(tr.b.logical_and(bt, None, ge, ni))?
-    };
-    let denorm = {
-        let lt = e(tr.b.f_ord_less_than(bt, None, abs, minn))?;
-        let nz = e(tr.b.logical_not(bt, None, iszero))?;
-        e(tr.b.logical_and(bt, None, lt, nz))?
-    };
-    let classes = [
-        snan,
-        qnan,
-        e(tr.b.logical_and(bt, None, neg, isinf))?,
-        e(tr.b.logical_and(bt, None, neg, normal))?,
-        e(tr.b.logical_and(bt, None, neg, denorm))?,
-        e(tr.b.logical_and(bt, None, neg, iszero))?,
-        e(tr.b.logical_and(bt, None, pos, iszero))?,
-        e(tr.b.logical_and(bt, None, pos, denorm))?,
-        e(tr.b.logical_and(bt, None, pos, normal))?,
-        e(tr.b.logical_and(bt, None, pos, isinf))?,
-    ];
+    let is_zero = e(tr.b.i_equal(bt, None, size, zero))?;
+    let is_inf = e(tr.b.i_equal(bt, None, size, inf))?;
+    let some = e(tr.b.i_not_equal(bt, None, size, zero))?;
+    let below = e(tr.b.u_less_than(bt, None, size, least))?;
+    let tiny = e(tr.b.logical_and(bt, None, some, below))?;
+    let from = e(tr.b.u_greater_than_equal(bt, None, size, least))?;
+    let to = e(tr.b.u_less_than(bt, None, size, inf))?;
+    let normal = e(tr.b.logical_and(bt, None, from, to))?;
+    let nan = e(tr.b.u_greater_than(bt, None, size, inf))?;
+    let still = e(tr.b.u_less_than(bt, None, size, quiet))?;
+    let snan = e(tr.b.logical_and(bt, None, nan, still))?;
+    let qnan = e(tr.b.u_greater_than_equal(bt, None, size, quiet))?;
+    let mut classes = vec![snan, qnan];
+    for (s, c) in [(neg, is_inf), (neg, normal), (neg, tiny), (neg, is_zero), (pos, is_zero), (pos, tiny), (pos, normal), (pos, is_inf)] {
+        classes.push(e(tr.b.logical_and(bt, None, s, c))?);
+    }
     let mut acc = tr.bool_c(false);
-    for (i, c) in classes.iter().enumerate() {
+    for (i, c) in classes.into_iter().enumerate() {
         let bit = tr.u(1 << i);
         let mb = e(tr.b.bitwise_and(u, None, mask, bit))?;
         let on = nonzero(tr, mb)?;
-        let t = e(tr.b.logical_and(bt, None, on, *c))?;
+        let t = e(tr.b.logical_and(bt, None, on, c))?;
         acc = e(tr.b.logical_or(bt, None, acc, t))?;
     }
     Ok(acc)

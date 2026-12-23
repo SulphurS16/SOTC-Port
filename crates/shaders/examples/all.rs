@@ -1,5 +1,6 @@
 //! Translates every different program of a pack and says what went wrong, by kind:
 //!   all <pack> [--write <folder>] [--only <text in the name>] [--slow] [--big] [--threads <n>]
+//! `--moves`: only the programs that move particles, in the edition that notes how far each went (`shaders::Variant::moves`).
 //! `--write` leaves each module as <hash>.spv (then tools/run/spvval.sh validates them) and an index.
 use shaders::{Options, Program, Stage, Variant};
 use std::collections::{BTreeMap, HashMap};
@@ -29,7 +30,12 @@ fn main() {
     let opt = |n: &str| a.iter().position(|x| x == n).and_then(|i| a.get(i + 1)).cloned();
     let (write, only) = (opt("--write"), opt("--only"));
     let t0 = std::time::Instant::now();
-    let programs = pack::programs(&a[0], only.as_deref());
+    let mut programs = pack::programs(&a[0], only.as_deref());
+    // (The game's own way to build them: runtime, `native/particles.rs`.)
+    let moves = a.iter().any(|x| x == "--moves").then_some(shaders::Moves { tables: [0x10, 0x20], before: 0x50, record: 0xC0, after: 0x100, models: 0xD0 });
+    if let Some(m) = &moves {
+        programs.retain(|(_, _, p)| matches!(p.moves(m), Some(shaders::Movers::Sprites(_))));
+    }
     println!("{} different programs read in {:.1} s", programs.len(), t0.elapsed().as_secs_f32());
     if let Some(d) = &write { std::fs::create_dir_all(d).unwrap(); }
     let (next, words, good) = (AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0));
@@ -46,7 +52,7 @@ fn main() {
                 let i = next.fetch_add(1, Ordering::Relaxed);
                 let Some((name, hash, p)) = programs.get(i) else { return };
                 let t = std::time::Instant::now();
-                let r = std::panic::catch_unwind(|| p.translate(&Options::default(), &Variant::default())).unwrap_or_else(|_| Err("panicked".into()));
+                let r = std::panic::catch_unwind(|| p.translate(&Options::default(), &Variant { moves, ..Default::default() })).unwrap_or_else(|_| Err("panicked".into()));
                 times.lock().unwrap().push((t.elapsed().as_secs_f32() * 1e3, *hash, r.as_ref().map_or(0, |x| x.spirv.len())));
                 match r {
                     Ok(x) => {

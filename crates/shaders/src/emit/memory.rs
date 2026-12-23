@@ -123,7 +123,7 @@ pub fn global(tr: &mut T, row: u32) -> R<Word> {
 }
 
 /// The first two words of a row as a 64-bit number.
-fn row64(tr: &mut T, row: Word) -> R<Word> {
+pub(crate) fn row64(tr: &mut T, row: Word) -> R<Word> {
     let v = e(tr.b.vector_shuffle(tr.t.v2u, None, row, row, [0, 1]))?;
     e(tr.b.bitcast(tr.t.u64, None, v))
 }
@@ -226,6 +226,24 @@ fn offset(tr: &mut T, at: Word, by: Word) -> R<Word> {
         tr.mem.rows.insert(a, row);
     }
     Ok(a)
+}
+
+/// The card's address of note `n` (four words each) of those whose address stands in user registers `r`, `r + 1`.
+pub(crate) fn note(tr: &mut T, r: u32, n: Word) -> R<Word> {
+    let (lo, hi) = (user_register(tr, r)?, user_register(tr, r + 1)?);
+    let v = e(tr.b.composite_construct(tr.t.v2u, None, [lo, hi]))?;
+    let list = e(tr.b.bitcast(tr.t.u64, None, v))?;
+    let k = tr.u(16);
+    let by = e(tr.b.i_mul(tr.t.u32, None, n, k))?;
+    offset(tr, list, by)
+}
+/// Words the program may write itself, at the card's address `at`; word `k` there.
+pub(crate) fn words(tr: &mut T, at: Word, n: u32) -> R<Vec<Word>> {
+    load(tr, at, 0, n, true)
+}
+pub(crate) fn put(tr: &mut T, at: Word, k: u32, v: Word) -> R<()> {
+    let p = word_ptr(tr, at, k)?;
+    store(tr, p, v)
 }
 
 /// Two words: number `n` of the list whose address (the card's) stands in registers `r`, `r + 1`.
@@ -502,7 +520,7 @@ pub fn buffer(tr: &mut T, ins: &Inst) -> R<()> {
         for (k, v) in load(tr, from, 0, plain_words(op), true)?.into_iter().enumerate() {
             tr.set_vreg(vd + k as u32, v)?;
         }
-        return Ok(());
+        return super::moves::read(tr, ins, index, go);
     }
     if !matches!(op, 4..=7 | 24 | 26 | 28..=31 | 48..=51 | 53..=59) {
         return Err(format!("{:#x}: {}", ins.pc, ins.name()));
@@ -536,7 +554,7 @@ pub fn buffer(tr: &mut T, ins: &Inst) -> R<()> {
                     let v = tr.vreg(vd + k)?;
                     store(tr, p, v)?;
                 }
-                Ok(())
+                super::moves::written(tr, ins, vd, index)
             }
             _ => {
                 let p = word_ptr(tr, place, 0)?;

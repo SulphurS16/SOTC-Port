@@ -17,8 +17,18 @@ pub(crate) struct Recorder {
     pub again: bool,
 }
 
+/// A recording's number among those begun (`rest`), until nobody can send it any more: sent as often as it may be, or thrown away.
+struct Begun(&'static Gpu, u64);
+
+impl Drop for Begun {
+    fn drop(&mut self) {
+        self.0.garbage.end(self.1);
+    }
+}
+
 pub struct Commands {
     pub(crate) gpu: &'static Gpu,
+    begun: Begun,
     queue: Queue,
     r: Option<Recorder>,
     pub(crate) cmd: vk::CommandBuffer,
@@ -34,13 +44,21 @@ unsafe impl Send for Commands {}
 pub struct Submission {
     r: Option<Arc<Recorder>>,
     gpu: &'static Gpu,
+    /// (Shared by all that `again` makes of it: what it names stays until the last of them was sent. None: it names nothing, `bare`.)
+    begun: Option<Arc<Begun>>,
 }
 unsafe impl Send for Submission {}
 
 impl Submission {
     /// The same commands, to be submitted once more, also while the device is at them already. None: not begun for that.
     pub fn again(&self) -> Option<Submission> {
-        self.r.as_ref().filter(|r| r.again).map(|r| Submission { r: Some(r.clone()), gpu: self.gpu })
+        self.r.as_ref().filter(|r| r.again).map(|r| Submission { r: Some(r.clone()), gpu: self.gpu, begun: self.begun.clone() })
+    }
+
+    /// The same, said to name nothing that could be let go (a wait alone): one that is kept for good holds nothing back so.
+    pub fn bare(mut self) -> Submission {
+        self.begun = None;
+        self
     }
 }
 
@@ -175,7 +193,7 @@ impl Gpu {
                 self.begin(free, queue, again)?
             }
         };
-        Ok(Commands { gpu: self, queue, cmd: r.raw, r: Some(r), images: Vec::new(), memory: Default::default() })
+        Ok(Commands { gpu: self, begun: Begun(self, self.garbage.begin()), queue, cmd: r.raw, r: Some(r), images: Vec::new(), memory: Default::default() })
     }
 
     /// Begins the recordings the device is done with again, ahead of who needs them.
@@ -335,6 +353,12 @@ impl Gpu {
         let q = self.queue.lock();
         f(q[0])
     }
+
+    /// Runs `f` while nobody else uses any queue of the device: for another maker's library that uses one itself, and for whoever waits for all of them.
+    pub fn alone<T>(&self, f: impl FnOnce() -> T) -> T {
+        let _q = self.queue.lock();
+        f()
+    }
 }
 
 impl Commands {
@@ -342,7 +366,7 @@ impl Commands {
         self.barriers();
         // SAFETY: the recording was begun by `commands`.
         let _ = unsafe { self.gpu.dev.end_command_buffer(self.cmd) };
-        Submission { r: self.r.take().map(Arc::new), gpu: self.gpu }
+        Submission { r: self.r.take().map(Arc::new), gpu: self.gpu, begun: Some(Arc::new(self.begun)) }
     }
 
     pub fn gpu(&self) -> &'static Gpu {

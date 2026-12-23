@@ -44,6 +44,8 @@ fn api() -> Result<&'static Api, String> {
     static API: OnceLock<Result<Api, String>> = OnceLock::new();
     API.get_or_init(|| unsafe {
         let lib = super::load_library("libxess.dll")?;
+        // (Before it takes any function of Vulkan's: it uses the renderer's queue.)
+        super::queues::guard(lib).map_err(|e| format!("Intel XeSS can't run beside the renderer: {e}"))?;
         let s = |n: &str| super::symbol(lib, n);
         Ok(Api {
             instance_extensions: std::mem::transmute(s("xessVKGetRequiredInstanceExtensions")?),

@@ -106,10 +106,10 @@ pub fn time(b: &[f32]) -> f32 {
 
 /// A thing that moved from `before` to `now`, a part `f` of that further: the same motion of the whole goes on, turning about the same line in
 /// the world, wherever that lies. None: it stood still, or was put somewhere else: neither where the thing's own middle is nor at `near`
-/// (where the camera stands) did that motion bring anything less than a metre and a half away. (A thing's middle can be far from all that is
+/// (where the camera stands) did that motion bring anything less than `most` metres away. (A thing's middle can be far from all that is
 /// seen of it: cloth is drawn from corners in the world, moved by what the body went since they were made, a turn about the world's own
 /// middle. After another port, crates/between, which moves the middle and turns the thing.)
-pub fn onward(now: &Rows, before: &Rows, f: f32, near: [f32; 3]) -> Option<Rows> {
+pub fn onward(now: &Rows, before: &Rows, f: f32, near: [f32; 3], most: f32) -> Option<Rows> {
     if now == before || !now.iter().chain(before).flatten().all(|x| x.is_finite() && x.abs() < 1e6) {
         return None;
     }
@@ -134,7 +134,7 @@ pub fn onward(now: &Rows, before: &Rows, f: f32, near: [f32; 3]) -> Option<Rows>
         let y = on(&turn, x);
         (0..3).map(|r| (y[r] + way[r] - x[r]).powi(2)).sum::<f64>().sqrt()
     };
-    if far(was).min(far(near.map(|x| x as f64))) > 1.5 {
+    if far(was).min(far(near.map(|x| x as f64))) > most as f64 {
         return None;
     }
     let cos = ((turn[0][0] + turn[1][1] + turn[2][2] - 1.0) / 2.0).clamp(-1.0, 1.0);
@@ -339,17 +339,17 @@ mod tests {
             [[2.0 * c, 0.0, 2.0 * s, x], [0.0, 2.0, 0.0, 1.0], [-2.0 * s, 0.0, 2.0 * c, 5.0]]
         };
         let near = |a: &Rows, b: &Rows, by: f32| a.iter().flatten().zip(b.iter().flatten()).all(|(a, b)| (a - b).abs() < by);
-        let on = onward(&thing(4.0, 0.0), &thing(0.0, 0.0), 0.5, [0.0; 3]).unwrap();
+        let on = onward(&thing(4.0, 0.0), &thing(0.0, 0.0), 0.5, [0.0; 3], 1.5).unwrap();
         assert!(near(&on, &thing(6.0, 0.0), 1e-5), "{on:?}");
         // Without a turn straight on; not at all where it stood, or was put five metres off.
-        let on = onward(&thing(4.0, 0.2), &thing(4.0, 0.0), 0.5, [0.0; 3]).unwrap();
+        let on = onward(&thing(4.0, 0.2), &thing(4.0, 0.0), 0.5, [0.0; 3], 1.5).unwrap();
         assert!(near(&on, &thing(4.0, 0.3), 1e-5), "{on:?}");
-        assert!(onward(&thing(4.0, 0.2), &thing(4.0, 0.2), 0.5, [0.0; 3]).is_none() && onward(&thing(0.0, 5.0), &thing(0.0, 0.0), 0.5, [0.0; 3]).is_none());
+        assert!(onward(&thing(4.0, 0.2), &thing(4.0, 0.2), 0.5, [0.0; 3], 1.5).is_none() && onward(&thing(0.0, 5.0), &thing(0.0, 0.0), 0.5, [0.0; 3], 1.5).is_none());
         // Moved and turned: twice half a motion is the whole of it.
         let (a, b) = (thing(0.0, 0.0), thing(4.0, 0.2));
-        let half = onward(&b, &a, 0.5, [0.0; 3]).unwrap();
-        let again = onward(&half, &b, 1.0, [0.0; 3]).unwrap();
-        assert!(near(&again, &onward(&b, &a, 1.0, [0.0; 3]).unwrap(), 1e-4), "{again:?}");
+        let half = onward(&b, &a, 0.5, [0.0; 3], 1.5).unwrap();
+        let again = onward(&half, &b, 1.0, [0.0; 3], 1.5).unwrap();
+        assert!(near(&again, &onward(&b, &a, 1.0, [0.0; 3], 1.5).unwrap(), 1e-4), "{again:?}");
     }
 
     #[test]
@@ -366,7 +366,7 @@ mod tests {
         let seen = |m: &Rows| -> [f64; 3] { std::array::from_fn(|r| (0..3).map(|k| m[r][k] as f64 * at[k]).sum::<f64>() + m[r][3] as f64) };
         let (b, n) = (motion(0.0, 0.0), motion(0.4, 0.05));
         assert!((0..3).map(|r| (n[r][3] - b[r][3]).powi(2)).sum::<f32>().sqrt() > 1.5);
-        let on = seen(&onward(&n, &b, 0.5, [270.0, 1.0, -130.0]).expect("it goes on"));
+        let on = seen(&onward(&n, &b, 0.5, [270.0, 1.0, -130.0], 1.5).expect("it goes on"));
         let should = seen(&motion(0.6, 0.075));
         assert!((0..3).all(|r| (on[r] - should[r]).abs() < 1e-3), "{on:?} {should:?}");
     }

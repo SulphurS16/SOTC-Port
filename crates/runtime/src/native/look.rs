@@ -260,10 +260,19 @@ pub fn control(line: &str) {
         // astray: which steps of the card write into memory whose copy is made anew from the processor's (`gnm::watch::astray`).
         // (With `SOTC_NATIVE_CHECK=1` also who made the buffer there.)
         Some("astray") => gnm::watch::strays().iter().for_each(|(a, l)| crate::info!("native: astray {l}; {}", super::buffers::whose(*a).unwrap_or_default())),
+        // particles tell [N]: the buffers of the next N programs that move particles (`particles`); ways: how far they went in the next frame with pictures
+        // behind it; stand|go: they stand still in pictures between, or go on.
+        Some("particles") => match w.next() {
+            Some("ways") => super::particles::ways(),
+            Some(x @ ("stand" | "go")) => super::particles::STAND.store(x == "stand", Relaxed),
+            _ => super::particles::tell(w.next().and_then(|v| v.parse().ok()).unwrap_or(24)),
+        },
         // smear 0|1: a picture's blur as long as this one frame makes it, or as the last 1/30 s does (`camera`).
         Some("smear") => super::camera::EVEN.store(w.next() != Some("0"), std::sync::atomic::Ordering::Relaxed),
         // sync once|twice: what the processor writes while its pages are copied left for the next frame, or copied again (`memory::sync`).
         Some("sync") => super::memory::TWICE.store(w.next() != Some("once"), Relaxed),
+        // fog 1|0: what the fog goes by, frame by frame (`fog`).
+        Some("fog") => super::fog::TELL.store(w.next() != Some("0"), Relaxed),
         // water 1|0: the water's height at the camera, frame by frame (`water`).
         Some("water") => super::water::TELL.store(w.next() != Some("0"), Relaxed),
         // patches 1|0: which patches of grass each frame uses, when that changes (`patches`).

@@ -105,6 +105,8 @@ pub struct Variant {
     /// Pixel programs of a frame's last steps, drawn at the screen's size while all before them is smaller (upscaling): a point's
     /// place is told in the points of the picture as drawn. `true`: where they look at that picture they get the large one.
     pub last: Option<bool>,
+    /// Compute programs that move things: they note how far each went (`emit::moves`).
+    pub moves: Option<Moves>,
     /// For looking for faults: before the instruction at each of these places (bytes) count the lanes at work, and keep a
     /// register (from 256 on a vector register) of one of them. Two words each in the buffer `ROW_IMAGES` names in words 2, 3.
     pub probes: Vec<(u32, Option<u16>)>,
@@ -116,6 +118,27 @@ pub struct Variant {
     pub probe_sets: Vec<(u32, u16, u32)>,
 }
 
+/// How a game's programs that move things are built: the pointers of the registers' table that may lead to the table of their lists, and where in that table the V#s
+/// stand of the things as the frame before left them, of the records for the draws, and of the things as this frame leaves them. Things and records both begin
+/// with a place, three floats.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Moves {
+    pub tables: [u32; 2],
+    pub before: u32,
+    pub record: u32,
+    pub after: u32,
+    /// The records of those that are drawn as models: they hold where a thing was besides, nothing need be noted.
+    pub models: u32,
+}
+
+/// What a program that moves things draws (`Program::moves`), and which pointer of its registers' table leads to the table of their lists.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Movers {
+    Sprites(u32),
+    Models(u32),
+}
+
+pub use emit::moves::WORDS as MOVES_WORDS;
 pub use emit::{ANY, How, ImageUse, Look, Named, Reach, Source, Touch};
 
 /// A translated program.
@@ -147,6 +170,10 @@ pub struct Shader {
 }
 
 impl Program {
+    /// Whether it moves things the way `m` says, and how those are drawn.
+    pub fn moves(&self, m: &Moves) -> Option<Movers> {
+        emit::moves_things(self, m)
+    }
     pub fn translate(&self, o: &Options, v: &Variant) -> Result<Shader, String> {
         emit::translate(self, o, v)
     }

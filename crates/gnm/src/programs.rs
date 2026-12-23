@@ -20,6 +20,8 @@ pub type Kind = (u32, Shape, Class);
 #[derive(Default)]
 struct Edition {
     images: Vec<Kind>,
+    /// It notes how far each thing it moves went (`shaders::Variant::moves`).
+    moves: bool,
     module: OnceLock<Option<Module>>,
     compute: OnceLock<Option<Pipeline>>,
 }
@@ -60,6 +62,8 @@ pub struct Program {
     wanted: AtomicU8,
     /// It has been dispatched in this run (`Programs::dispatched`).
     pub seen: std::sync::atomic::AtomicBool,
+    /// Whether it moves things the way the game's programs do (`Program::moves`).
+    moves: OnceLock<Option<shaders::Movers>>,
     /// A pixel program's outputs (`outputs`).
     outputs: OnceLock<u32>,
 }
@@ -88,6 +92,10 @@ impl Program {
             o
         })
     }
+    /// Whether it moves things the way the game's programs do (`shaders::Program::moves`), looked for once.
+    pub fn moves(&self, m: &shaders::Moves) -> Option<shaders::Movers> {
+        *self.moves.get_or_init(|| self.source.moves(m))
+    }
     /// All its images were met, or looked for often enough: what a draw was worked out with holds until `Programs::changed`.
     #[inline]
     pub fn settled(&self) -> bool {
@@ -110,6 +118,20 @@ impl Program {
     /// What isn't as the instructions suggest in an edition's images.
     pub fn images(&self, edition: u8) -> &[Kind] {
         &self.of(edition).images
+    }
+    /// The number of the edition for such images, a new one if there is none yet. None: there is no room for more.
+    fn edition_with(&self, images: &[Kind], moves: bool) -> Option<u8> {
+        let at = |l: &[&'static Edition]| if images.is_empty() && !moves { Some(0) } else { l.iter().position(|e| e.images == images && e.moves == moves).map(|i| i as u8 + 1) };
+        let known = at(&self.others.read());
+        known.or_else(|| {
+            let mut l = self.others.write();
+            at(&l).or_else(|| {
+                (l.len() + 1 < EDITIONS).then(|| {
+                    l.push(Box::leak(Box::new(Edition { images: images.to_vec(), moves, ..Default::default() })));
+                    l.len() as u8
+                })
+            })
+        })
     }
 }
 
@@ -441,6 +463,7 @@ impl Programs {
                     doubt: AtomicU64::new(0),
                     wanted: Default::default(),
                     seen: Default::default(),
+                    moves: OnceLock::new(),
                     outputs: OnceLock::new(),
                 }));
                 if let Some(k) = self.known.read().0.get(&h).filter(|k| !k.is_empty()) {
@@ -927,19 +950,8 @@ impl Programs {
 
     /// The edition of a program for images of these kinds. Draws that don't look for themselves take it from now on.
     fn other(&self, p: &'static Program, images: Vec<Kind>, held: bool) -> u8 {
-        let at = |l: &[&'static Edition]| if images.is_empty() { Some(0) } else { l.iter().position(|e| e.images == images).map(|i| i as u8 + 1) };
-        let known = at(&p.others.read());
-        let e = known.or_else(|| {
-            let mut l = p.others.write();
-            at(&l).or_else(|| {
-                (l.len() + 1 < EDITIONS).then(|| {
-                    l.push(Box::leak(Box::new(Edition { images: images.clone(), ..Default::default() })));
-                    l.len() as u8
-                })
-            })
-        });
         // (Of more kinds than there is room for: none was met with more than two.)
-        let Some(e) = e else { return p.edition() };
+        let Some(e) = p.edition_with(&images, false) else { return p.edition() };
         if p.edition.swap(e, Relaxed) != e && p.changes.load(Relaxed) < VARIED {
             let n = p.changes.fetch_add(1, Relaxed) + 1;
             gpu::say(0, &format!("{}: images are {images:?}{}", p.name, if n == VARIED { ", now and then: each draw takes what its own want" } else { "" }));
@@ -956,7 +968,8 @@ impl Programs {
         x.module
             .get_or_init(|| {
                 if edition != 0 {
-                    let s = self.timed(p, &Variant { images: x.images.clone(), ..Default::default() }, "with images");
+                    let moves = if x.moves { crate::moves::HOW.get().map(|h| h.0) } else { None };
+                    let s = self.timed(p, &Variant { images: x.images.clone(), moves, ..Default::default() }, if x.moves { "noting how far things go" } else { "with images" });
                     return s.map(|x| x.1.unwrap()).map_err(|e| gpu::say(2, &format!("{}: {e}", p.name))).ok();
                 }
                 self.shader(p)?;
@@ -1029,6 +1042,19 @@ impl Programs {
             self.more.notify_one();
         }
         true
+    }
+
+    /// The edition of a program that moves things which notes how far each went, for images as `edition` has them: None as long as it isn't made (it is asked for,
+    /// and nobody waits for it).
+    pub fn moving(&self, p: &'static Program, edition: u8) -> Option<u8> {
+        let e = p.edition_with(p.images(edition), true)?;
+        match p.of(e).compute.get() {
+            Some(x) => x.is_some().then_some(e),
+            None => {
+                self.want(p, e);
+                None
+            }
+        }
     }
 
     /// A compute program's pipeline with probes in it, for looking for faults.

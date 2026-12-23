@@ -34,7 +34,7 @@ fn main() {
         c.copy_to_image(&from, 0, w, h, &image, &Region { mip: 0, layer: 0, layers: 1, offset: [0; 3], size: [w, h, 1] }, false);
         c.image(&image, Access::CopyTo, Access::CopyFrom);
         c.barriers();
-        let looks = watch.take(&mut c, &image, k as u64 + 1).unwrap();
+        let looks = watch.take(&mut c, &image, k as u64 + 1, None).unwrap();
         let at = g.submit(vec![c.finish()], &[], None).unwrap();
         g.wait(at);
         for l in looks {
@@ -74,7 +74,7 @@ fn main() {
             let mut c = g.commands().unwrap();
             for i in &images {
                 number += 1;
-                for l in watch.take(&mut c, i, number).unwrap() {
+                for l in watch.take(&mut c, i, number, None).unwrap() {
                     // (Written over by the next: only the time counts here.)
                     watch.read(l);
                 }

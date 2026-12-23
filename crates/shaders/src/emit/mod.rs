@@ -11,6 +11,7 @@ mod cfg;
 mod images;
 mod lanes;
 mod memory;
+pub mod moves;
 mod reach;
 mod shapes;
 mod slots;
@@ -23,7 +24,7 @@ pub use shapes::{Class, ImageUse, Shape};
 pub use sources::{Look, Named, Source};
 
 use crate::program::{Parameter, Program, Stage};
-use crate::{Options, Shader, Variant};
+use crate::{Movers, Moves, Options, Shader, Variant};
 use gcn::analysis::Plan;
 use gcn::{Enc, Inst};
 use rspirv::binary::Assemble;
@@ -56,6 +57,8 @@ pub(crate) struct Spec {
     /// PA_CL_VS_OUT_CNTL: which extra position exports carry clip or cull distances.
     pub vs_out_cntl: u32,
     pub ps_input_addr: u32,
+    /// The side of the surface comes in every bit of its register, not in the sign alone.
+    pub side_in_all_bits: bool,
     pub barycentric: bool,
     pub subgroup_size: u32,
     pub max_reconverge: bool,
@@ -229,6 +232,8 @@ pub(crate) struct T<'a> {
     pub mem: memory::Memory,
     pub img: images::Images,
     pub shapes: shapes::Shapes,
+    /// What a program that moves things keeps of each (`Variant::moves`).
+    pub moves: Option<moves::Vars>,
 }
 
 pub type R<T> = Result<T, String>;
@@ -1300,6 +1305,7 @@ fn spec_of(p: &Program, o: &Options, v: &Variant) -> Spec {
         user_sgprs: p.user_registers(),
         vs_out_cntl: 0,
         ps_input_addr: 0,
+        side_in_all_bits: false,
         barycentric: o.barycentric,
         subgroup_size: o.subgroup_size,
         max_reconverge: o.max_reconverge,
@@ -1315,6 +1321,7 @@ fn spec_of(p: &Program, o: &Options, v: &Variant) -> Spec {
         Stage::Vertex => s.vs_out_cntl = r(6) & 0x00E0_FFFF,
         Stage::Pixel => {
             s.ps_input_addr = r(7);
+            s.side_in_all_bits = r(9) >> 24 & 1 != 0;
             let control = r(10);
             let z = (control >> 4) & 3;
             s.early_tests = (z == 1 || z == 3 || control & (1 << 12) != 0) && control & 1 == 0 && control & (1 << 6) == 0;
@@ -1333,6 +1340,16 @@ fn spec_of(p: &Program, o: &Options, v: &Variant) -> Spec {
         }
     }
     s
+}
+
+/// Whether a program moves things the way `m` says.
+pub fn moves_things(p: &Program, m: &Moves) -> Option<Movers> {
+    if p.stage != Stage::Compute {
+        return None;
+    }
+    let code = gcn::decode_program(&p.code).ok()?;
+    let plan = gcn::analysis::analyze_ex(&code, p.user_registers(), memory::CODE_BASE, true);
+    moves::find(&code, &plan, m).map(|f| Movers::Sprites(f.table)).or_else(|| moves::models(&code, &plan, m).map(Movers::Models))
 }
 
 pub fn translate(p: &Program, o: &Options, v: &Variant) -> R<Shader> {
@@ -1473,6 +1490,7 @@ fn translate_as(program: &Program, options: &Options, variant: &Variant, code: &
         mem: memory::Memory::default(),
         img: images::Images::default(),
         shapes: shapes::Shapes::of(code, plan, variant),
+        moves: None,
     };
     if spec.barycentric && spec.stage == Stage::Pixel && (!tr.pervertex.is_empty() || spec.ps_input_addr & 0x77 != 0) {
         tr.b.capability(Capability::FragmentBarycentricKHR);
@@ -1521,6 +1539,10 @@ fn translate_as(program: &Program, options: &Options, variant: &Variant, code: &
     }
     let zero = tr.u(0);
     tr.loop_ctr = Some(tr.b.variable(tr.t.fn_u32, None, StorageClass::Function, Some(zero)));
+    if let Some(m) = &variant.moves {
+        let f = moves::find(code, plan, m).ok_or("it moves nothing")?;
+        moves::declare(&mut tr, f);
+    }
     if ballots {
         // Subgroup ballots within one subgroup of the card, workgroup ballots (wave mode) beyond it.
         tr.ballot_wg = n_local > spec.subgroup_size;

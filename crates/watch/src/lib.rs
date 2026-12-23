@@ -7,7 +7,8 @@
 //!
 //! The shaders' SPIR-V lies beside their source (`tools/build/programs.sh`).
 //!
-//! (From another port, `crates/watch`, c02d557d and its working copy of 2026-12-23, 16:40; docs/PROVENANCE.md.)
+//! (From another port, `crates/watch`, c02d557d and its working copies of 2026-12-23, 16:40 and 23:30: ghosting (`double`) since, and `flicker`, which that
+//! port has from another port; docs/PROVENANCE.md.)
 
 pub mod judge;
 
@@ -16,7 +17,7 @@ use gpu::{Access, Buffer, Commands, Format, Gpu, IDENTITY, Image, ImageDesc, Ima
 /// A cell of the grid, in points of the picture (`look.glsl`).
 pub const CELL: u32 = 32;
 /// Numbers the card says of each cell (`judge.comp`).
-pub const EACH: usize = 24;
+pub const EACH: usize = 33;
 /// How many pictures lie between a picture and the two it is compared with.
 pub const SPANS: [u64; 2] = [1, 4];
 /// Pictures that stay on the card: the widest span's three, and as many as may pass until a fault in them is known.
@@ -59,6 +60,8 @@ struct Kept {
     small: [Own; 2],
     /// Where its parts were so many pictures before (`SPANS`).
     ways: [Buffer; SPANS.len()],
+    /// How much of each cell moves by itself, of 64 (`take`'s `motion`).
+    own: Buffer,
 }
 
 /// The card's word on one picture, there once the work it was recorded with is done.
@@ -90,7 +93,7 @@ pub struct Copy {
 
 pub struct Watch {
     gpu: &'static Gpu,
-    programs: [Pipeline; 3],
+    programs: [Pipeline; 4],
     size: (u32, u32),
     format: Format,
     linear: bool,
@@ -109,13 +112,13 @@ impl Watch {
             return Err(format!("pictures of {}x{} are too small to watch", size.0, size.1));
         }
         let program = |b: &[u8]| gpu.module(&words(b)).and_then(|m| gpu.compute(&m, 0));
-        let programs = [program(include_bytes!("../shaders/smaller.comp.spv"))?, program(include_bytes!("../shaders/moved.comp.spv"))?, program(include_bytes!("../shaders/judge.comp.spv"))?];
+        let programs = [program(include_bytes!("../shaders/smaller.comp.spv"))?, program(include_bytes!("../shaders/moved.comp.spv"))?, program(include_bytes!("../shaders/judge.comp.spv"))?, program(include_bytes!("../shaders/moving.comp.spv"))?];
         let grid = (size.0.div_ceil(CELL), size.1.div_ceil(CELL));
         let (ways, cells) = (8 * grid.0 as u64 * grid.1 as u64, 4 * EACH as u64 * grid.0 as u64 * grid.1 as u64);
         let mut kept = Vec::new();
         for _ in 0..STAY {
             let small = |by: u32| Own::new(gpu, (size.0.div_ceil(by), size.1.div_ceil(by)), Format(54), true);
-            kept.push(Kept { number: 0, whole: Own::new(gpu, size, format, false)?, small: [small(4)?, small(16)?], ways: [gpu.buffer(ways)?, gpu.buffer(ways)?] });
+            kept.push(Kept { number: 0, whole: Own::new(gpu, size, format, false)?, small: [small(4)?, small(16)?], ways: [gpu.buffer(ways)?, gpu.buffer(ways)?], own: gpu.buffer(ways / 2)? });
         }
         Ok(Watch { gpu, programs, size, format, linear, kept, steps: [gpu.buffer(ways)?, gpu.buffer(ways)?], cells: gpu.buffer(cells)?, next: 0, spare: Vec::new() })
     }
@@ -136,7 +139,7 @@ impl Watch {
     /// Bytes of the card's memory it holds.
     pub fn bytes(&self) -> u64 {
         let ways: u64 = self.steps.iter().map(|b| b.size).sum::<u64>() + self.cells.size;
-        self.kept.iter().map(|k| k.whole.image.bytes() + k.small.iter().map(|s| s.image.bytes()).sum::<u64>() + k.ways.iter().map(|b| b.size).sum::<u64>()).sum::<u64>() + ways
+        self.kept.iter().map(|k| k.whole.image.bytes() + k.small.iter().map(|s| s.image.bytes()).sum::<u64>() + k.ways.iter().map(|b| b.size).sum::<u64>() + k.own.size).sum::<u64>() + ways
     }
 
     fn of(&self, number: u64) -> Option<usize> {
@@ -145,7 +148,8 @@ impl Watch {
 
     /// Takes the picture `image` (readable for copies now) as number `number`, one more than the last (from 1 on), and records what there is to say of the
     /// pictures before it that it completes.
-    pub fn take(&mut self, c: &mut Commands, image: &Image, number: u64) -> Result<Vec<Look>, String> {
+    /// `motion`: the engine's own picture of how far each point went since the frame before, as a share of the picture (its place in the card's table; readable now).
+    pub fn take(&mut self, c: &mut Commands, image: &Image, number: u64, motion: Option<u32>) -> Result<Vec<Look>, String> {
         let i = self.next;
         self.next = (i + 1) % STAY;
         c.label("the watch");
@@ -167,6 +171,16 @@ impl Watch {
             from = s.slot.first;
         }
         let two = |b: &Buffer| [b.address as u32, (b.address >> 32) as u32];
+        match motion {
+            Some(m) => {
+                let [a, b] = two(&k.own);
+                c.compute(&self.programs[3], &[a, b, size.0, size.1, grid.0, grid.1, m], grid.0.div_ceil(8), grid.1.div_ceil(8), 1);
+            }
+            None => {
+                c.fill_buffer(&k.own, 0, 4 * grid.0 as u64 * grid.1 as u64, 0);
+                c.buffers(Access::CopyTo, Access::Compute);
+            }
+        }
         let coarse = (grid.0.div_ceil(2), grid.1.div_ceil(2));
         let mut looks = Vec::new();
         for (at, span) in SPANS.into_iter().enumerate() {
@@ -200,6 +214,7 @@ impl Watch {
             let [l, e, o] = [two(&now.ways[at]), two(&then.ways[at]), two(&self.cells)];
             let mut w = vec![l[0], l[1], e[0], e[1], o[0], o[1], size.0, size.1, grid.0, grid.1];
             w.extend([self.kept[f].whole.slot.first, then.whole.slot.first, now.whole.slot.first, self.linear as u32, NEAR.to_bits(), FAR.to_bits()]);
+            w.extend(two(&then.own));
             c.compute(&self.programs[2], &w, size.0.div_ceil(8), size.1.div_ceil(8), 1);
             c.buffers(Access::Compute, Access::CopyFrom);
             c.barriers();

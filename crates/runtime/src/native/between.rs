@@ -5,12 +5,12 @@
 //! camera goes on to is known by then: the render job works that out first thing (`look`), so a picture's camera lies exactly between two
 //! real ones, nothing about it is guessed, and no frame of the engine's comes later for it.
 //!
-//! What goes on with the game's time isn't done again: culling, the particles' own movement, water, probes, exposure. (The sun's and the lamps' shadow
+//! What goes on with the game's time isn't done again: culling, the particles' simulation, water, probes, exposure. (The sun's and the lamps' shadow
 //! maps are drawn again, with what moves in them.)
 //!
 //! What moves by itself goes on as it went from the frame before to this one: things by the record each frame brings to the card with both
 //! of their places (`view::onward`), bodies skinned on the card and cloth by both sets of corners the engine keeps (`programs/onward.comp`);
-//! fur is grown again from the moved skin, plants sway by the moved time.
+//! fur is grown again from the moved skin, plants sway by the moved time; particles by the way each just went (`particles`).
 //!
 //! **A picture follows the frame before it**: what that frame says of where the camera, things and corners were before is, for a picture
 //! behind it, where they are in it, and the images that carry the past from frame to frame (the smoothed picture, the occlusion, the fog's
@@ -19,6 +19,7 @@
 //!
 //! (After another port, `render::between`, the same studio's engine; and another port's before it: docs/PROVENANCE.md.)
 
+use super::particles;
 use super::patch::{own, rd};
 use super::showing;
 use super::view::{self, Rows};
@@ -35,14 +36,19 @@ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::*};
 static MODE: AtomicU32 = AtomicU32::new(0);
 pub const MOST: u32 = 3;
 pub const AUTO: u32 = 9;
-/// Further than this from one frame to the next (metres, degrees), the camera was put somewhere else: nothing lies between.
+/// Further than this from one frame to the next (metres, degrees), the camera was put somewhere else: nothing lies between. (Metres: at least; with long frames as
+/// far as `FAST.0` metres a second lead.)
 const FAR: (f32, f32) = (1.5, 20.0);
+/// Metres a second beyond which the camera, a body's corner, a thing was put somewhere else: the flying colossi's wings go faster than 15, arrows than 60. (Until
+/// 2026-12-24 a body's limit was 75 cm a frame, whatever the rate: at 20 frames a second the thirteenth colossus's wings stood still in every picture between.)
+const FAST: (f32, f32, f32) = (45.0, 90.0, 150.0);
 
 pub fn set(n: u32) {
     let n = if n == AUTO { n } else { n.min(MOST) };
     if MODE.swap(n, Relaxed) != n {
         gnm::tape::WATCHED.get_or_init(|| &PARTICLES);
         KEEP.store(n > 0, Release);
+        particles::set(n > 0);
         crate::info!("native: between: {} pictures between two frames from now on", if n == AUTO { "as many as there is room for".into() } else { n.to_string() });
         // (The window needs more images, or fewer.)
         crate::gpu::vk::window::RESIZED.store(true, SeqCst);
@@ -80,8 +86,8 @@ pub fn status() -> Option<String> {
     (c[0] > 0).then(|| {
         let made = (c[0] - c[2] - c[3] - c[4] - c[5]).max(1);
         format!(
-            "between: {} pictures behind {} frames ({} without: not known {}, a cut {}, no image of the window's {}, trouble {}), {} us to make a frame's; {} things and {} bodies moved on in each, {} bodies stay; the card takes {:.1} ms for a frame, {:.1} for a picture between; {}",
-            c[1], c[0], c[2] + c[3] + c[4] + c[5], c[2], c[3], c[4], c[5], c[6] / made, c[7] / made, c[8] / made, c[9] / made, showing::work().0, showing::work().1, showing::status()
+            "between: {} pictures behind {} frames ({} without: not known {}, a cut {}, no image of the window's {}, trouble {}), {} us to make a frame's; {} things and {} bodies moved on in each, {} bodies stay{}; the card takes {:.1} ms for a frame, {:.1} for a picture between; {}",
+            c[1], c[0], c[2] + c[3] + c[4] + c[5], c[2], c[3], c[4], c[5], c[6] / made, c[7] / made, c[8] / made, c[9] / made, particles::status(), showing::work().0, showing::work().1, showing::status()
         )
     })
 }
@@ -261,7 +267,7 @@ const VIEW_WAY: u64 = 0xC4;
 /// somewhat faster; with that much more to every side nothing is missing along the edge it turns to. (Something two metres away goes by
 /// at the side as fast as the way says.)
 fn wider(far: f32, turned: f32) -> f32 {
-    if far > FAR.0 || turned > FAR.1 { 0.0 } else { (0.3 + 1.25 * turned).to_radians() + (far / 2.0).atan() }
+    if far > 2.0 * FAR.0 || turned > FAR.1 { 0.0 } else { (0.3 + 1.25 * turned).to_radians() + (far.min(FAR.0) / 2.0).atan() }
 }
 /// A projection that sees `more` radians further to every side.
 fn opened(p: &mut [f32; 16], more: f32) {
@@ -523,10 +529,10 @@ struct Thing {
 }
 impl Thing {
     /// The record for a picture a part `f` of its last way further: there, and where this frame has it.
-    fn on(&self, f: f32, near: [f32; 3]) -> Vec<u32> {
+    fn on(&self, f: f32, near: [f32; 3], most: f32) -> Vec<u32> {
         let place = |v: &[f32]| -> Rows { std::array::from_fn(|r| std::array::from_fn(|c| v[4 * r + c])) };
         let now = &self.old[..12];
-        let there = self.goes_on.then(|| view::onward(&place(now), &place(&self.old[12..]), f, near)).flatten();
+        let there = self.goes_on.then(|| view::onward(&place(now), &place(&self.old[12..]), f, near, most)).flatten();
         let mut v = there.map_or_else(|| now.to_vec(), |m| m.as_flattened().to_vec());
         v.extend_from_slice(now);
         v.iter().map(|x| x.to_bits()).collect()
@@ -547,6 +553,12 @@ struct Body {
 struct Moved {
     things: Vec<Thing>,
     bodies: Vec<Body>,
+    /// Sprites whose programs noted how far they went.
+    particles: Option<particles::Moved>,
+    /// Records of small models.
+    models: Vec<(u64, u32)>,
+    /// Corners skinned into a set nobody knows the other of, and how many.
+    alone: Vec<(u64, u32)>,
 }
 
 // --- The frame builder's side ----------------------------------------------------------------------------------------------------
@@ -694,6 +706,12 @@ impl Between {
             // Each moving thing brings two pieces of 32 words, one right after the other: its places, and a table that names where those go.
             let mut before: Option<(u64, u64)> = None;
             for s in &l.steps {
+                if m.particles.is_none() {
+                    m.particles = particles::of(s);
+                }
+                if let Some(x) = particles::models(s).filter(|x| !m.models.contains(x)) {
+                    m.models.push(x);
+                }
                 match code(s) {
                     UPDATE if s.words[2] == 32 && s.words[6] == 32 => {
                         let (from, to) = (address(&s.words), address(&s.words[4..]));
@@ -717,8 +735,9 @@ impl Between {
                         let v = words(address(&s.words[12..]) + 0x20, 4);
                         if v.len() == 4 && v[1] >> 16 & 0x3FFF == 12 && v[2] < 1 << 22 {
                             let now = address(&v);
-                            if let Some(&b) = pairs.as_ref().and_then(|p| p.get(&now)) {
-                                body(now, b, v[2], &self.corners);
+                            match pairs.as_ref().and_then(|p| p.get(&now)) {
+                                Some(&b) => body(now, b, v[2], &self.corners),
+                                None => m.alone.push((now, v[2])),
                             }
                         }
                     }
@@ -733,6 +752,12 @@ impl Between {
             for &(now, before, n) in cloths {
                 let at = |a: u64, k: u32| floats(&words(a + 12 * k as u64, 3));
                 crate::info!("native: between: cloth {now:#x} before {before:#x} (was there: {}) {n} corners: {:?} from {:?}, the middle one {:?} from {:?}", self.corners.contains(&before), at(now, 0), at(before, 0), at(now, n / 2), at(before, n / 2));
+            }
+            for (a, n) in &m.alone {
+                crate::info!("native: between: {n} corners skinned at {a:#x}: no other set known");
+            }
+            for b in &m.bodies {
+                crate::info!("native: between: body {:#x} before {:#x}, {} corners, goes on {}", b.now, b.before, b.count / 3, b.goes_on);
             }
             for t in m.things.iter().take(40) {
                 crate::info!("native: between: thing {:#x} goes on {}: {:?}", t.record, t.goes_on, [3, 7, 11, 15, 19, 23].map(|i| t.old[i]));
@@ -751,7 +776,7 @@ impl Between {
         let wider = (0..2).map(|k| next.sees[k] / p.known.sees[k]).fold((1.0f32, 1.0f32), |a, x| (a.0.min(x), a.1.max(x)));
         // (The free camera and photo mode draw from another place than the engine's own view: where that goes isn't known in time.)
         let own = view::apart(&from, &p.known.camera);
-        if far > FAR.0 || turned > FAR.1 || wider.0 < 0.8 || wider.1 > 1.25 || own.0 > 0.05 || own.1 > 0.2 {
+        if far > FAR.0.max(FAST.0 * next.step) || turned > FAR.1 || wider.0 < 0.8 || wider.1 > 1.25 || own.0 > 0.05 || own.1 > 0.2 {
             COUNTS[3].fetch_add(1, Relaxed);
             return Ok(0);
         }
@@ -764,6 +789,8 @@ impl Between {
             return Ok(0);
         }
         let mut last = 0;
+        // (How far the particles have gone on.)
+        let mut gone = 0.0;
         for (k, image) in images.into_iter().enumerate() {
             let f = (k + 1) as f32 / (n + 1) as f32;
             let mut t = Told::new(size, from, view::between(&from, &next.camera, f));
@@ -777,11 +804,16 @@ impl Between {
             t.write(&mut c);
             for t in &p.moved.things {
                 if let Some((b, at)) = core().space.find(t.record) {
-                    c.write_buffer(b, at, &t.on(on, std::array::from_fn(|r| from[r][3])));
+                    c.write_buffer(b, at, &t.on(on, std::array::from_fn(|r| from[r][3]), (FAST.2 * p.known.step).max(1.5)));
                 }
             }
             wall(&mut c);
-            self.bodies(&mut c, &p.moved.bodies, on, if k == 0 { 1 } else { 0 });
+            if p.moved.particles.is_some() || !p.moved.models.is_empty() {
+                particles::shift(&mut c, &p.moved.particles, &p.moved.models, gone, on, p.known.step);
+                gone = if particles::STAND.load(Relaxed) { gone } else { on };
+                wall(&mut c);
+            }
+            self.bodies(&mut c, &p.moved.bodies, on, if k == 0 { 1 } else { 0 }, p.known.step);
             let mut l = vec![c.finish()];
             if let Some(m) = MARKS.lock().as_mut() {
                 m.names = p.kept.iter().map(|k| if let Kept::Commands(_, n) = k { n.clone() } else { "made anew".into() }).collect();
@@ -789,26 +821,30 @@ impl Between {
             again(&p.kept, k as u32 + 1, &mut l)?;
             let film = super::film::take(&p.picture, &mut l, f);
             if k + 1 == n {
-                l.push(self.after(p, &carried)?);
+                l.push(self.after(p, &carried, gone)?);
             }
             last = showing::more(image, &p.picture, p.entry, l, f)?;
+            particles::handed(last);
             if let Some(f) = film {
                 f(last);
             }
             COUNTS[1].fetch_add(1, Relaxed);
         }
         gnm::generated::again(last);
-        for (i, n) in [(7, p.moved.things.iter().filter(|t| t.goes_on).count()), (8, p.moved.bodies.iter().filter(|b| b.goes_on).count()), (9, p.moved.bodies.iter().filter(|b| !b.goes_on).count())] {
+        for (i, n) in [(7, p.moved.things.iter().filter(|t| t.goes_on).count()), (8, p.moved.bodies.iter().filter(|b| b.goes_on).count()), (9, p.moved.bodies.iter().filter(|b| !b.goes_on).count() + p.moved.alone.len())] {
             COUNTS[i].fetch_add(n as u64, Relaxed);
         }
         Ok(last)
     }
 
     /// After the last picture everything the next frame may look at is as the frame left it.
-    fn after(&self, p: &Plan, carried: &[Carried]) -> Result<Submission, String> {
+    fn after(&self, p: &Plan, carried: &[Carried], gone: f32) -> Result<Submission, String> {
         let mut c = core().g.commands()?;
         wall(&mut c);
         self.hand_on(&mut c, carried, 2);
+        if gone > 0.0 {
+            particles::shift(&mut c, &p.moved.particles, &p.moved.models, gone, 0.0, p.known.step);
+        }
         for t in &p.moved.things {
             if let Some((b, at)) = core().space.find(t.record) {
                 c.write_buffer(b, at, &t.old.iter().map(|x| x.to_bits()).collect::<Vec<_>>());
@@ -823,7 +859,7 @@ impl Between {
             }
         }
         wall(&mut c);
-        self.bodies(&mut c, &p.moved.bodies, 0.0, 2);
+        self.bodies(&mut c, &p.moved.bodies, 0.0, 2, p.known.step);
         Ok(c.finish())
     }
 
@@ -841,13 +877,14 @@ impl Between {
         Ok(())
     }
     /// Bodies' corners a part `f` of their last way further; `what`: 1 for the first picture, 0 for another, 2 back to how they were.
-    fn bodies(&self, c: &mut Commands, l: &[Body], f: f32, what: u32) {
+    fn bodies(&self, c: &mut Commands, l: &[Body], f: f32, what: u32, step: f32) {
         let (Some(p), Some(aside)) = (&self.onward, &self.kept_corners) else { return };
+        let far = (FAST.1 * step).max(0.75);
         for b in l {
             let a = |x: u64| [x as u32, (x >> 32) as u32];
             let ([n, m], [o, q], [r, s]) = (a(b.now), a(b.before), a(aside.address + b.aside));
             let f = if b.goes_on { f } else { 0.0 };
-            c.compute(p, &[n, m, o, q, r, s, b.count, f.to_bits(), what], b.count.div_ceil(256), 1, 1);
+            c.compute(p, &[n, m, o, q, r, s, b.count, f.to_bits(), what, far.to_bits()], b.count.div_ceil(256), 1, 1);
         }
         if !l.is_empty() {
             wall(c);
@@ -915,7 +952,7 @@ fn again(kept: &[Kept], picture: u32, l: &mut Vec<Submission>) -> Result<(), Str
     if w.is_none() {
         let mut c = core().g.commands_again()?;
         wall(&mut c);
-        *w = Some(c.finish());
+        *w = Some(c.finish().bare());
     }
     let w = w.as_ref().unwrap();
     let marks = MARKS.lock();

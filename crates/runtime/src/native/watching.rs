@@ -161,7 +161,22 @@ pub fn take(c: &mut Commands, image: &Image, between: bool) {
     if e.made.len() > 1 << 16 {
         e.made.pop_front();
     }
-    match e.watch.take(c, image, number) {
+    // (What moves by itself, by the engine's own picture of it, where the frame has made one.)
+    static MOTION: Mutex<Option<std::sync::Arc<gnm::textures::Texture>>> = Mutex::new(None);
+    let mut motion = MOTION.lock();
+    if motion.as_ref().is_none_or(|t| core().textures.whose(t.slots.first) != std::sync::Arc::as_ptr(&t.image) as u64) {
+        *motion = None;
+        core().textures.each(|_, t| {
+            if t.name == "kRTT_Motion" && motion.is_none() {
+                *motion = Some(t.clone());
+            }
+        });
+    }
+    if motion.is_some() {
+        c.buffers(gnm::gpu::Access::Work, gnm::gpu::Access::Compute);
+        c.barriers();
+    }
+    match e.watch.take(c, image, number, motion.as_ref().map(|t| t.slots.first)) {
         Ok(l) => {
             COUNTS[0].fetch_add(1, Relaxed);
             e.looks.extend(l);
@@ -298,13 +313,23 @@ fn worth(f: &Found) -> f32 {
         Kind::Uneven => 20.0,
         Kind::Back | Kind::Twice => 2.0,
         Kind::Pop => watch::judge::POP,
+        // (Five cells of 920 that show a fifth of the picture before.)
+        Kind::Double => 10.0,
+        Kind::Flicker => 2.0,
     }
 }
 fn line(e: &Event, told: &str) -> String {
     let f = &e.worst;
+    let how = if f.kind == Kind::Flicker {
+        format!(", restless in {:.0} % of them", 100.0 * f.often)
+    } else if f.span > 1 {
+        ", against those four before and after".into()
+    } else {
+        String::new()
+    };
     format!(
-        "#{} {} of {:.0} ({:.1} times what counts) in {} of the pictures {} to {}, the worst {}, at {} {} to {} {}{}; {told}",
-        e.id, f.kind.name(), f.by, worth(f), e.times, e.first, e.last, f.number, e.at[0], e.at[1], e.at[2], e.at[3], if f.span > 1 { ", against those four before and after" } else { "" }
+        "#{} {} of {:.0} ({:.1} times what counts) in {} of the pictures {} to {}, the worst {}, at {} {} to {} {}{how}; {told}",
+        e.id, f.kind.name(), f.by, worth(f), e.times, e.first, e.last, f.number, e.at[0], e.at[1], e.at[2], e.at[3]
     )
 }
 /// When a picture was made and where, how long the steps to it and to the next were, and which of the three lie between two frames.
@@ -322,12 +347,16 @@ fn made(number: u64) -> String {
 fn stretch(s: &Seen, set: &str) -> String {
     let (still, moving) = (s.still.max(1) as f64, s.moving.max(1) as f64);
     let between = if s.between > 0 { format!("; {} between while moving, on average {:.3} of the way", s.between, s.on_the_way / s.between as f64) } else { String::new() };
-    format!("{} pictures: {} standing (detail {:.2}, {:.3} from one to the next), {} moving (detail {:.2}){between}; {set}", s.pictures, s.still, s.detail[0] / still, s.restless / still, s.moving, s.detail[1] / moving)
+    // (How many of the parts that move show the picture before as well: of the engine's pictures, of those between.)
+    let part = |k: usize| 100.0 * s.double[k] as f64 / s.parts[k].max(1) as f64;
+    let double = if s.parts[0] + s.parts[1] > 0 { format!("; double {:.2} % of the {} parts that move in the engine's pictures, {:.2} % of {} in those between", part(1), s.parts[1], part(0), s.parts[0]) } else { String::new() };
+    format!("{} pictures: {} standing (detail {:.2}, {:.3} from one to the next), {} moving (detail {:.2}){between}{double}; {set}", s.pictures, s.still, s.detail[0] / still, s.restless / still, s.moving, s.detail[1] / moving)
 }
 
 /// The thread that reads the card's words.
 fn judging(from: mpsc::Receiver<Job>) {
     crate::log::set_thread_name("picture watch");
+    crate::cores::away();
     let dir = crate::run_dir().map(|d| d.join("watch"));
     let mut file: Option<std::fs::File> = None;
     let mut say = |text: &str| {

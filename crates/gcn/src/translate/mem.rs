@@ -73,11 +73,13 @@ pub fn stage_inputs(tr: &mut T) -> R<()> {
                             tr.to_u(c)?
                         }
                         12 => {
+                            // All bits for the front, 0 for the back: so every program of
+                            // this game's that asks is told (FRONT_FACE_ALL_BITS), and it
+                            // compares with 0 as a whole number (1.0 and -1.0 until
+                            // 2026-12-23: no program ever saw a back).
                             let f = e(tr.b.load(tr.t.bool_, None, ff, None, []))?;
-                            let one = tr.f(1.0);
-                            let m1 = tr.f(-1.0);
-                            let s = e(tr.b.select(tr.t.f32, None, f, one, m1))?;
-                            tr.to_u(s)?
+                            let (front, back) = (tr.u(u32::MAX), tr.u(0));
+                            e(tr.b.select(tr.t.u32, None, f, front, back))?
                         }
                         _ => tr.u(0),
                     };

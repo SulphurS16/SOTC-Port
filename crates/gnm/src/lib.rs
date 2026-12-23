@@ -10,6 +10,7 @@ pub mod follow;
 pub mod frames;
 pub mod generated;
 pub mod kinds;
+pub mod moves;
 pub mod order;
 pub mod programs;
 pub mod sharp;

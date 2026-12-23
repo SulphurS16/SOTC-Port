@@ -58,13 +58,30 @@ pub struct Vkx {
     pub device: ash::Device,
     pub push_desc: ash::khr::push_descriptor::Device,
     memory: vk::PhysicalDeviceMemoryProperties,
+    /// Runs something while the renderer uses none of its queues.
+    alone: Alone,
 }
 
+pub type Alone = Box<dyn Fn(&mut dyn FnMut()) + Send + Sync>;
+
 impl Vkx {
-    pub fn new(instance: &ash::Instance, pdev: vk::PhysicalDevice, device: &ash::Device) -> Vkx {
+    pub fn new(instance: &ash::Instance, pdev: vk::PhysicalDevice, device: &ash::Device, alone: Alone) -> Vkx {
         // SAFETY: a physical device of that instance.
         let memory = unsafe { instance.get_physical_device_memory_properties(pdev) };
-        Vkx { instance: instance.clone(), pdev, device: device.clone(), push_desc: ash::khr::push_descriptor::Device::new(instance, device), memory }
+        Vkx { instance: instance.clone(), pdev, device: device.clone(), push_desc: ash::khr::push_descriptor::Device::new(instance, device), memory, alone }
+    }
+
+    /// `f` while nobody else uses any of the device's queues (Vulkan wants whoever uses one to see to that).
+    pub fn alone<T>(&self, f: impl FnOnce() -> T) -> T {
+        let (mut f, mut r) = (Some(f), None);
+        (self.alone)(&mut || r = f.take().map(|f| f()));
+        r.expect("run once")
+    }
+
+    /// Waits until the device is done with all it was given.
+    fn idle(&self) {
+        // SAFETY: nobody else is at the queues.
+        let _ = self.alone(|| unsafe { self.device.device_wait_idle() });
     }
 
     /// Memory of a kind `want` names for an image of ours (a few per session: each its own).
@@ -130,12 +147,22 @@ fn has_device() -> bool {
 pub(crate) fn ctx() -> &'static Vkx {
     VKX.get_or_init(|| {
         let c = super::vk::ctx();
-        Vkx::new(&c.instance, c.pdev, &c.device)
+        Vkx::new(
+            &c.instance,
+            c.pdev,
+            &c.device,
+            Box::new(|f| {
+                let c = super::vk::ctx();
+                let _all = (c.queue.lock(), c.present_queue.as_ref().map(|q| q.lock()), c.readback_queue.as_ref().map(|q| q.lock()), c.bind_queue.as_ref().map(|q| q.lock()));
+                f()
+            }),
+        )
     })
 }
 
 pub mod dlss;
 pub mod fsr;
+mod queues;
 pub mod xess;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -547,7 +574,60 @@ trait Backend: Send {
     fn evaluate(&mut self, cb: vk::CommandBuffer, f: &Frame) -> Result<(), String>;
 }
 
+/// Held while a vendor's library makes something or lets it go: they aren't made for two threads at once (Intel's takes over a second to begin; in another port
+///  port whoever went through the choices faster than that had it fault).
+static ONE: Mutex<()> = Mutex::new(());
+
+/// What an upscaler no longer uses: recordings made so far may still name it, sent or not.
+enum Old {
+    Backend(Box<dyn Backend>),
+    Image(Own),
+}
+static OLD: Mutex<Vec<(gnm::gpu::Point, Old)>> = Mutex::new(Vec::new());
+
+impl Old {
+    fn gone(self) {
+        match self {
+            Old::Backend(b) => {
+                let _one = ONE.lock();
+                drop(b);
+            }
+            Old::Image(i) => i.destroy(),
+        }
+    }
+}
+
+/// Lets it go once the device is done with everything recorded so far (`sweep`); with the old renderer, which records nothing ahead, at once.
+fn let_go(x: Old) {
+    match crate::native::card() {
+        Some(g) => OLD.lock().push((g.point(), x)),
+        None => {
+            ctx().idle();
+            x.gone();
+        }
+    }
+}
+
+/// Now and then: what is over of that, on a thread of its own (a library may take its time).
+fn sweep() {
+    let Some(g) = crate::native::card() else { return };
+    let mut l = OLD.lock();
+    if l.is_empty() {
+        return;
+    }
+    let mut over = Vec::new();
+    let mut i = 0;
+    while i < l.len() {
+        if g.passed(&mut l[i].0) { over.push(l.remove(i).1) } else { i += 1 }
+    }
+    drop(l);
+    if !over.is_empty() {
+        let _ = std::thread::Builder::new().name("upscaler gone".into()).spawn(move || over.into_iter().for_each(Old::gone));
+    }
+}
+
 fn make(m: Method, k: Key) -> Result<Box<dyn Backend>, String> {
+    let _one = ONE.lock();
     match m {
         Method::Fsr => Ok(Box::new(fsr::Fsr::new(k)?)),
         Method::Dlss => Ok(Box::new(dlss::Dlss::new(k)?)),
@@ -714,10 +794,7 @@ fn hud_mv(size: (u32, u32)) -> Result<(), String> {
         return Ok(());
     }
     if let Some(old) = h.mv.take() {
-        unsafe {
-            let _ = ctx().device.device_wait_idle();
-        }
-        old.destroy();
+        let_go(Old::Image(old));
     }
     h.mv = Some(Own::new(size.0, size.1, vk::Format::R16G16_SFLOAT)?);
     // (Its layout: GENERAL at the first copy, `run_prepare`.)
@@ -740,10 +817,7 @@ pub fn record_hud(cmd: vk::CommandBuffer, frame: Img, render: (u32, u32), output
         let mut h = HUD.lock();
         if !h.out.as_ref().is_some_and(|(o, _)| (o.img.width, o.img.height) == output) {
             if let Some((old, _)) = h.out.take() {
-                unsafe {
-                    let _ = ctx().device.device_wait_idle();
-                }
-                old.destroy();
+                let_go(Old::Image(old));
             }
             match Own::new(output.0, output.1, vk::Format::R16G16B16A16_SFLOAT) {
                 Ok(o) => h.out = Some((o, true)),
@@ -768,7 +842,8 @@ pub fn record_hud(cmd: vk::CommandBuffer, frame: Img, render: (u32, u32), output
 /// A backend being made on a thread of its own, and one made, not yet taken into use: a vendor's library starting and its context
 /// being made take seconds (DLSS 3 to 5, FSR 1.9, XeSS 1.6 on this PC), which the first frame with the method stood still for. As
 /// another port does with its upscalers, the native renderer has the game's own anti-aliasing until it is made.
-type Making = std::sync::mpsc::Receiver<Result<Box<dyn Backend>, String>>;
+/// (Answered with None: somebody chose another one before its turn came.)
+type Making = std::sync::mpsc::Receiver<Option<Result<Box<dyn Backend>, String>>>;
 type Made = Option<(Method, Key, Box<dyn Backend>)>;
 static MAKING: Mutex<(Option<(Method, Key, Making)>, Made)> = Mutex::new((None, None));
 /// The method and sizes the backend in use was made for (`code`; 0: none), read at each TAA without `STATE`'s lock.
@@ -796,12 +871,16 @@ pub fn ready_for(size: (u32, u32), output: (u32, u32)) -> bool {
     let mut g = MAKING.lock();
     let answer = g.0.as_ref().map(|(mm, kk, rx)| (*mm, *kk, rx.try_recv()));
     match answer {
-        Some((mm, kk, Ok(Ok(b)))) => {
+        Some((mm, kk, Ok(Some(Ok(b))))) => {
             crate::info!("upscaler: {} made on a thread of its own, in use from the next frame", mm.name_for(kk));
-            g.1 = Some((mm, kk, b));
+            // (One made and never taken into use: no recording names it.)
+            if let Some((_, _, unused)) = g.1.replace((mm, kk, b)) {
+                let _ = std::thread::Builder::new().name("upscaler gone".into()).spawn(move || Old::Backend(unused).gone());
+            }
             g.0 = None;
         }
-        Some((mm, _, Ok(Err(e)))) => {
+        Some((_, _, Ok(None))) => g.0 = None,
+        Some((mm, _, Ok(Some(Err(e))))) => {
             crate::warn!("upscaler: {} could not be made ({e}): the game's anti-aliasing for this session", mm.vendor_name());
             mark_failed(mm);
             g.0 = None;
@@ -818,10 +897,20 @@ pub fn ready_for(size: (u32, u32), output: (u32, u32)) -> bool {
     if g.0.as_ref().is_none_or(|x| x.0 != m || x.1 != k) {
         let (send, receive) = std::sync::mpsc::channel();
         let started = std::thread::Builder::new().name("upscaler".into()).spawn(move || {
+            // (One after another; what is no longer wished for when its turn comes isn't made.)
+            static TURN: Mutex<()> = Mutex::new(());
+            let _turn = TURN.lock();
+            if method() != m {
+                let _ = send.send(None);
+                return;
+            }
             let t = std::time::Instant::now();
             let r = make(m, k);
             crate::info!("upscaler: {} made in {} ms on a thread of its own{}", m.name_for(k), t.elapsed().as_millis(), if r.is_err() { " (failed)" } else { "" });
-            let _ = send.send(r);
+            if let Err(std::sync::mpsc::SendError(Some(Ok(b)))) = send.send(Some(r)) {
+                // (Nobody waits for it any more.)
+                Old::Backend(b).gone();
+            }
         });
         match started {
             Ok(_) => g.0 = Some((m, k, receive)),
@@ -876,12 +965,15 @@ pub fn run_native(cb: vk::CommandBuffer, m: Method, i: &Inputs, ndc: u64) {
 }
 
 fn run(cb: vk::CommandBuffer, m: Method, i: &Inputs, jitter: (f32, f32)) {
+    sweep();
     let mut g = STATE.lock();
     let st = g.get_or_insert_with(State::default);
     if let Err(e) = st.run(cb, m, i, jitter) {
         crate::warn!("upscaler: {} failed ({e}): the game's anti-aliasing for this session", m.vendor_name());
         mark_failed(m);
-        st.backend = None;
+        if let Some(old) = st.backend.take() {
+            let_go(Old::Backend(old.2));
+        }
         IN_USE.store(0, Ordering::Relaxed);
         // (This frame: the scene as it is, exposed, so the frame is whole.)
         if let Err(e) = st.plain(cb, i) {
@@ -927,7 +1019,9 @@ fn run_hud(cb: vk::CommandBuffer, m: Method, frame: Img, render: (u32, u32), out
     if let Err(e) = r {
         crate::warn!("upscaler: {} failed ({e}): the game's anti-aliasing for this session", m.vendor_name());
         mark_failed(m);
-        st.backend = None;
+        if let Some(old) = st.backend.take() {
+            let_go(Old::Backend(old.2));
+        }
         IN_USE.store(0, Ordering::Relaxed);
         blit(cb, &frame, render, &out);
     }
@@ -999,11 +1093,8 @@ impl State {
         }
         if let Some(old) = self.images.take() {
             // (A new size: the old ones may still be in flight.)
-            unsafe {
-                let _ = ctx().device.device_wait_idle();
-            }
-            old.depth.destroy();
-            old.output.destroy();
+            let_go(Old::Image(old.depth));
+            let_go(Old::Image(old.output));
         }
         let depth = Own::new(size.0, size.1, vk::Format::R32_SFLOAT)?;
         let output = match Own::new(out.0, out.1, vk::Format::R16G16B16A16_SFLOAT) {
@@ -1031,10 +1122,8 @@ impl State {
         if self.backend.as_ref().is_some_and(|b| b.0 == m && b.1 == k) {
             return Ok(false);
         }
-        if self.backend.take().is_some() {
-            unsafe {
-                let _ = ctx().device.device_wait_idle();
-            }
+        if let Some(old) = self.backend.take() {
+            let_go(Old::Backend(old.2));
         }
         let t0 = std::time::Instant::now();
         // (Made on a thread of its own already, for the native renderer: `ready_for`.)

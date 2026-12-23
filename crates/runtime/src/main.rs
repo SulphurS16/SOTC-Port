@@ -21,6 +21,7 @@ mod selftest;
 mod importtest;
 mod faultbench;
 mod config;
+mod cores;
 mod debug_mem;
 mod devcon;
 mod sampler;
@@ -507,6 +508,8 @@ fn poll_control(path: &Path, offset: &mut u64) {
                 // `release <names>`: end scheduled presses of those buttons now.
                 input::release(parts.next().unwrap_or("")).map(|n| info!("release: {n} scheduled presses ended"))
             }
+            // cores home|half|all: which of the processor's cores the game runs on (`cores`).
+            "cores" => cores::How::parse(parts.next().unwrap_or("")).map(cores::settle).ok_or_else(|| "cores home|half|all".to_string()),
             "mash" => {
                 // mash <buttons,...> <count> [every flips, 4] [hold flips, 2]
                 let names = parts.next().unwrap_or("");
@@ -1577,6 +1580,7 @@ fn main() {
             warn!("SOTC_CPU_AFFINITY {mask:#x}: SetProcessAffinityMask failed");
         }
     }
+    cores::begin();
     {
         let s = config::settings();
         info!(

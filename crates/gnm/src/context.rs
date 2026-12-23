@@ -1574,6 +1574,12 @@ impl Context {
             self.core.programs.dispatched(p);
         }
         let probed = if crate::watch::PROBING.load(std::sync::atomic::Ordering::Relaxed) { crate::watch::probed(self.core, p) } else { None };
+        // (Things that move note how far they went, for the pictures between two frames: another edition of the program, some words more.)
+        let noting = if crate::moves::ON.load(std::sync::atomic::Ordering::Relaxed) && probed.is_none() { crate::moves::noting(self.core, p, edition, &self.stages[COMPUTE].user) } else { None };
+        let (edition, words, count) = match noting {
+            Some((e, w)) => (e, w, 16),
+            None => (edition, self.stages[COMPUTE].user, p.registers.clamp(1, 16) as u8),
+        };
         let pipeline = match probed {
             Some(x) => Made::Now(x),
             None if crate::programs::compute_later() => {
@@ -1590,8 +1596,7 @@ impl Context {
         if crate::watch::on() {
             crate::watch::say(self.core, "dispatch", &p.name, &self.stages[COMPUTE].user);
         }
-        let words = self.stages[COMPUTE].user;
-        self.add(Step { pipeline: Some(pipeline), program: Some(p), what, words, count: p.registers.clamp(1, 16) as u8, own: (0, 0), name: None, read_after: false }, &[]);
+        self.add(Step { pipeline: Some(pipeline), program: Some(p), what, words, count, own: (0, 0), name: None, read_after: false }, &[]);
         true
     }
     fn add(&mut self, mut s: Step, touches: &[Touch]) {

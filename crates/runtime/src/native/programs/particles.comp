@@ -1,0 +1,39 @@
+#version 460
+// Records of particles for a picture between two frames, moved on by a part of the way they went from the frame before to theirs (and back behind the last
+// picture). Sprites (`what` 0): their programs noted that way beside each record (`shaders::Variant::moves`); records others wrote carry no note of this frame
+// and stay. Small models (`what` 1): a record holds where it is and where it was, three rows of four each; what is now becomes what was, as for all that moves.
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_scalar_block_layout : require
+layout(local_size_x = 256) in;
+layout(buffer_reference, scalar, buffer_reference_align = 4) buffer Floats { float v[]; };
+struct Note { vec3 way; uint frame; };
+layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer Notes { Note n[]; };
+layout(push_constant, scalar) uniform Constants {
+    Floats records;
+    Notes notes;
+    // How many records, words of each, the frame they are of.
+    uint count, words, frame;
+    // The part of the way they have gone already, the part they are to go; further than `far` in one frame, a thing was put somewhere else.
+    float done, part, far;
+    uint what;
+};
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= count) return;
+    uint at = i * words;
+    if (what == 0u) {
+        Note n = notes.n[i];
+        if (n.frame != frame || !(dot(n.way, n.way) < far * far)) return;
+        for (uint k = 0u; k < 3u; k++) records.v[at + k] += (part - done) * n.way[k];
+        return;
+    }
+    vec3 step = vec3(records.v[at + 3] - records.v[at + 15], records.v[at + 7] - records.v[at + 19], records.v[at + 11] - records.v[at + 23]);
+    if (done == 0.0 && !(dot(step, step) < far * far)) return;
+    for (uint k = 0u; k < 12u; k++) {
+        float now = records.v[at + k], was = records.v[at + 12 + k];
+        // (Behind the first picture `was` is where the frame has it, and `now` a part `done` of its way further.)
+        float way = done == 0.0 ? now - was : (now - was) / done, here = done == 0.0 ? now : was;
+        records.v[at + k] = here + part * way;
+        records.v[at + 12 + k] = part == 0.0 ? here - way : here;
+    }
+}

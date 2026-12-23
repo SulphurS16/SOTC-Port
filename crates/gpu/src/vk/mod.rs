@@ -8,6 +8,7 @@ mod memory;
 mod pipeline;
 mod query;
 mod resources;
+mod rest;
 mod swapchain;
 
 pub use commands::{Commands, Pass, Submission};
@@ -60,8 +61,8 @@ pub struct Gpu {
     open: Mutex<[VecDeque<u64>; 3]>,
     submitted: AtomicU64,
     finished: AtomicU64,
-    /// What to free once the device has passed a submission.
-    garbage: Mutex<VecDeque<(u64, Garbage)>>,
+    /// What to free once nothing names it.
+    pub(crate) garbage: rest::Rest<Garbage>,
     free_commands: Mutex<Vec<(u64, std::sync::Arc<commands::Recorder>)>>,
     /// Recordings begun ahead by the cleaner.
     ready_commands: Mutex<Vec<commands::Recorder>>,
@@ -83,7 +84,13 @@ pub struct Gpu {
 /// start, and from one run to the next starts compiled 6,000 to 16,000 parts again (runs 20261221-051943 to -052819). Thirty-two hold
 /// up to about 2 GiB.
 pub const CACHES: usize = 32;
-/// What is let go stays for so many submissions more: some two frames' of two queues.
+/// A moment in the work recorded (`Gpu::point`).
+pub struct Point {
+    begun: u64,
+    at: Option<u64>,
+}
+
+/// What is let go stays for so many submissions more at least, some two frames' of two queues (and until the recordings begun before were sent: `rest`).
 pub const REST: u64 = 48;
 /// Bytes of pipeline caches read at the start (0: a first start, or the driver changed).
 pub static CACHE_READ: AtomicU64 = AtomicU64::new(0);
@@ -664,7 +671,7 @@ impl Gpu {
                 open: Mutex::default(),
                 submitted: AtomicU64::new(0),
                 finished: AtomicU64::new(0),
-                garbage: Mutex::new(VecDeque::new()),
+                garbage: rest::Rest::new(),
                 free_commands: Mutex::new(Vec::new()),
                 ready_commands: Mutex::new(Vec::new()),
                 clean: (Mutex::new(false), Condvar::new()),
@@ -773,9 +780,20 @@ impl Gpu {
     }
 
     pub(crate) fn retire(&self, g: Garbage) {
-        // (Recordings not submitted yet may name it: kept for a few submissions more.)
-        let at = self.submitted.load(Acquire) + REST;
-        self.garbage.lock().push_back((at, g));
+        self.garbage.put(g, self.submitted.load(Acquire) + REST);
+    }
+
+    /// A point behind everything recorded so far, sent or not (`passed`): for what isn't this layer's and is named in recordings, another maker's.
+    pub fn point(&self) -> Point {
+        Point { begun: self.garbage.begun(), at: None }
+    }
+
+    /// Whether the device is done with all that was recorded before that point.
+    pub fn passed(&self, p: &mut Point) -> bool {
+        if p.at.is_none() && self.garbage.sent(p.begun) {
+            p.at = Some(self.submitted.load(Acquire));
+        }
+        p.at.is_some_and(|n| self.finished() >= n)
     }
 
     /// Has what the device no longer uses freed. Called once a frame.
@@ -800,16 +818,12 @@ impl Gpu {
     }
 
     fn free_garbage(&self) {
-        let done = self.finished();
-        loop {
-            let g = {
-                let mut q = self.garbage.lock();
-                match q.front() {
-                    Some(x) if x.0 <= done => q.pop_front().unwrap().1,
-                    _ => break,
-                }
-            };
-            // SAFETY: no submission names these any more.
+        let rest::Due { over, lost } = self.garbage.due(&self.submitted, self.finished(), std::time::Instant::now());
+        if let Some(n) = lost {
+            gpu_log!(1, "recording {n} wasn't sent for half a minute: what was let go since doesn't wait for it any longer");
+        }
+        for g in over {
+            // SAFETY: no recording and no submission names these any more.
             unsafe {
                 match g {
                     Garbage::Image(i, m) => {
