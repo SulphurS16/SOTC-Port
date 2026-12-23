@@ -193,8 +193,8 @@ pub trait Again: Sync {
     fn pass(&self, targets: &Begun) -> bool;
     fn texture(&self, t: &Texture) -> bool;
     fn program(&self, code: u64) -> bool;
-    /// Whether this use of a program that comes again does.
-    fn step(&self, _s: &Step) -> bool {
+    /// Whether this use of a program that comes again does: number `k` of its list's steps.
+    fn step(&self, _steps: &[Step], _k: usize) -> bool {
         true
     }
     /// Commands of ours in this program's place can't be submitted twice: they are made anew for every picture.
@@ -213,11 +213,13 @@ enum Comes {
 }
 /// A piece of a frame's work that comes again, in its order.
 pub enum Kept {
-    /// Commands to be submitted once more (`Submission::again`).
-    Commands(Submission),
+    /// Commands to be submitted once more (`Submission::again`), and what they are where that is asked for (`NAMES`).
+    Commands(Submission, String),
     /// To be recorded anew.
     Anew(Own),
 }
+/// Whether kept pieces say what they are (`native between marks`).
+pub static NAMES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// A label of the game's: a place in its memory one list writes once its work so far is done, and others wait for.
 #[derive(Clone, Copy)]
@@ -674,8 +676,8 @@ pub static BESIDE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool
 
 /// Whether a step comes again.
 fn comes(w: &dyn Again, lists: &[Tape], x: &(u32, u32, u32)) -> bool {
-    let s = &lists[x.0 as usize].steps[x.1 as usize];
-    s.program.is_some_and(|p| w.program(p.code)) && w.step(s)
+    let (l, k) = (&lists[x.0 as usize].steps, x.1 as usize);
+    l[k].program.is_some_and(|p| w.program(p.code)) && w.step(l, k)
 }
 
 /// Compute work in its new order.
@@ -1129,10 +1131,11 @@ impl Frame {
         for (i, (m, p)) in made.into_iter().zip(places).enumerate() {
             let Some((s, t)) = m.into_inner() else { continue };
             let (sort, frames) = sorts[i];
+            let name = if NAMES.load(std::sync::atomic::Ordering::Relaxed) { shares[i].iter().map(|p| self.what(p)).collect::<Vec<_>>().join("; ") } else { String::new() };
             if self.again.is_some() {
                 match sort {
                     Comes::Once => {}
-                    Comes::Again => self.kept.extend(if frames { s.again().map(Kept::Commands) } else { None }),
+                    Comes::Again => self.kept.extend(if frames { s.again().map(|s| Kept::Commands(s, name.clone())) } else { None }),
                     // (Its share holds nothing else.)
                     Comes::Anew => self.kept.extend(shares[i].iter().filter_map(|p| match p {
                         Part::Entries(t, r, ..) => lists[*t].ops[r.clone()].iter().find_map(|o| match o {
@@ -1143,13 +1146,30 @@ impl Frame {
                     })),
                 }
                 if !frames {
-                    self.kept.push(Kept::Commands(s));
+                    self.kept.push(Kept::Commands(s, name));
                     continue;
                 }
             }
             self.made.push((s, t, p));
         }
         BUILT[1].fetch_add(t.elapsed().as_micros() as u32, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// What a part of a share does, in words.
+    fn what(&self, p: &Part) -> String {
+        let steps = |r: usize, of: &dyn Fn(&(u32, u32, u32)) -> bool| self.runs[r].placed.iter().filter(|x| of(x)).map(|x| self.lists[x.0 as usize].steps[x.1 as usize].title()).collect::<Vec<_>>().join(", ");
+        match p {
+            Part::Entries(t, r, state, _) => {
+                let l = &self.lists[*t];
+                let first = state.and_then(|s| l.states[s as usize].pass);
+                let passes = first.into_iter().chain(l.ops[r.clone()].iter().filter_map(|o| if let Op::Begin(p) = o { Some(*p) } else { None }));
+                let draws = l.ops[r.clone()].iter().filter(|o| matches!(o, Op::Draw { .. } | Op::DrawIndexed { .. } | Op::Indirect { .. } | Op::Counted(_))).count();
+                format!("list {t} {r:?}, {draws} draws: {}", passes.map(|p| l.title(Some(p))).collect::<Vec<_>>().join(", "))
+            }
+            Part::Steps(r, part) => format!("steps {part:?} of run {r}: {}", steps(*r, &|_| true)),
+            Part::Among(r) => format!("among run {r}: {}", steps(*r, &|x| self.again.is_some_and(|w| comes(w, &self.lists, x)))),
+            Part::Wait | Part::Cut => "a wait".into(),
+        }
     }
 
     /// The frame's last list has come: its commands, in pieces for the card's queues, the last of them the first queue's; the

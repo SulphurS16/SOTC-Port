@@ -10,7 +10,7 @@ mod vk;
 
 pub use format::{Format, FormatClass};
 pub use vk::{
-    BINARIES, Buffer, CACHE_READ, Commands, Extras, GENERATED_ENTRY, GLOBALS_BYTES, GeneratedSet, Gpu, Image, MappedRange, Memory, Module, Part, Pass, Pipeline, Present, Presented, QUEUES, Query, Raw, Semaphore, Slots, Submission, Surface, Swapchain,
+    BINARIES, Buffer, CACHE_READ, Commands, Extras, GENERATED_ENTRY, GLOBALS_BYTES, GeneratedSet, Gpu, Image, MappedRange, Memory, Module, Part, Pass, Pipeline, Next, Present, Presented, QUEUES, Query, Raw, Semaphore, Slots, Submission, Surface, Swapchain,
     View,
 };
 

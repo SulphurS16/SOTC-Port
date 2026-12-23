@@ -1,32 +1,16 @@
-//! A frame's end: lists handed to the card in order, the picture shown, the pace kept, screenshots taken.
+//! A frame's end: lists handed to the card in order, the pace kept, screenshots taken. (Showing the pictures: `showing`.)
 
 use super::timeline::mark;
 use super::patch::{base, rd};
 use super::{calls, core, textures};
 use gnm::Uploads;
 use gnm::tape::Tape;
-use gnm::gpu::{Access, Buffer, Image, Present, Region, Submission, Surface, Swapchain};
+use gnm::gpu::{Access, Buffer, Image, Region, Submission};
 use parking_lot::{Condvar, Mutex};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, OnceLock};
 use std::sync::atomic::{AtomicU64, Ordering::*};
 use std::time::{Duration, Instant};
-
-struct Window {
-    chain: Swapchain,
-    sync: Present,
-}
-static WINDOW: Mutex<Option<Window>> = Mutex::new(None);
-/// A picture of the window's image asked for (`native window`), and one taken in the frame being handed over.
-pub(super) static WINDOW_SHOT: Mutex<Option<std::path::PathBuf>> = Mutex::new(None);
-static SHOT_TAKEN: Mutex<Option<(Buffer, u32, u32, bool, std::path::PathBuf)>> = Mutex::new(None);
-
-/// Shows frames in a window from now on.
-pub fn show_in(surface: Surface, size: (u32, u32), sync: Present) -> Result<(), String> {
-    let chain = core().g.swapchain(surface, size, sync, false)?;
-    *WINDOW.lock() = Some(Window { chain, sync });
-    Ok(())
-}
 
 /// What the lists of the frame under way did.
 static COUNTS: Mutex<gnm::Counts> = Mutex::new(gnm::Counts { draws: 0, dispatches: 0, passes: 0, barriers: 0, pipelines: 0, lost: 0 });
@@ -59,6 +43,8 @@ pub fn submit(ctx: u64) {
 enum Message {
     List(Tape),
     Flip(Whole),
+    /// What is known of the frame whose lists come next (`between::look`).
+    Known(Box<super::between::Known>),
 }
 
 /// A frame's end as the game's threads leave it.
@@ -87,13 +73,16 @@ fn send(m: Message) {
                 #[cfg(windows)]
                 crate::thread::raise_priority();
                 let mut frame = super::between::begin();
+                let mut between = super::between::Between::default();
                 for m in from {
                     match m {
-                        Message::List(l) => {
-                            super::between::came(&l);
-                            frame.add(core(), l)
+                        Message::List(l) => frame.add(core(), l),
+                        Message::Flip(w) => show(w, std::mem::replace(&mut frame, super::between::begin()), &mut between),
+                        Message::Known(k) => {
+                            if let Some(n) = between.known(k) {
+                                done(n);
+                            }
                         }
-                        Message::Flip(w) => show(w, std::mem::replace(&mut frame, super::between::begin())),
                     }
                 }
             })
@@ -116,11 +105,28 @@ pub fn flip(ctx: u64, buffer: i32, arg: i64) {
     crate::bytime::frame();
     pace();
     ENDED.fetch_add(1, Relaxed);
-    super::between::ended();
     send(Message::Flip(w));
 }
 
-fn show(w: Whole, f: gnm::tape::Frame) {
+/// What the game's next frame but one needs to know (`wait_frame`): the last submission that reads this one's memory.
+fn done(n: u64) {
+    let mut d = DONE.lock();
+    d.0 += 1;
+    let k = d.0 as usize & 7;
+    d.1[k] = n;
+    MORE.notify_all();
+}
+
+/// `between::look`.
+pub fn known(k: Box<super::between::Known>) {
+    send(Message::Known(k));
+}
+
+fn show(w: Whole, f: gnm::tape::Frame, between: &mut super::between::Between) {
+    // (The frame before still waited for this one's camera: nothing comes between.)
+    if let Some(n) = between.too_late() {
+        done(n);
+    }
     let frame = crate::gpu::FRAMES.load(Relaxed) + 1;
     let Whole { last, uploads, picture, entry, buffer, arg } = w;
     let (mut l, lists, kept) = core().build_keeping(uploads, f, last);
@@ -138,22 +144,18 @@ fn show(w: Whole, f: gnm::tape::Frame) {
     let film = picture.as_ref().and_then(|i| super::film::take(i, end));
     let looks = super::look::take(end);
     let t = Instant::now();
-    let n = match (&picture, WINDOW.lock().as_mut()) {
-        (Some(i), Some(w)) => present(w, i, entry, l),
+    let n = match &picture {
+        Some(i) => super::showing::put(i, entry, l),
         _ => core().submit(l, &[], None),
     };
-    // (What of the frame comes again for pictures between it and the next.)
-    super::between::frame(lists, kept, picture.as_ref());
     // (The card's work memory for the commands it made itself this frame is free again once it has finished this submission.)
     gnm::generated::submitted(n);
     let shown = t.elapsed();
     mark("handed over", n);
-    {
-        let mut d = DONE.lock();
-        d.0 += 1;
-        let k = d.0 as usize & 7;
-        d.1[k] = n;
-        MORE.notify_all();
+    // (What of the frame comes again for pictures between it and the next: they wait for that one's camera, and are the last to read this
+    // one's memory.)
+    if !between.frame(lists, kept, picture.as_ref().map(|i| (i, entry)), n) {
+        done(n);
     }
     if let (Some(b), Some(i)) = (taken, &picture) {
         save(b, i.desc.width, i.desc.height, n, shots);
@@ -181,265 +183,6 @@ fn show(w: Whole, f: gnm::tape::Frame) {
     crate::gpu::FRAMES.store(frame, Relaxed);
     crate::hle::libs::videoout::native_flip(buffer, arg);
     count(shown);
-}
-
-/// Puts a picture into the window's next image, behind the lists.
-fn present(w: &mut Window, picture: &Arc<Image>, entry: u32, mut l: Vec<gnm::tape::Piece>) -> u64 {
-    use crate::gpu::vk::window::{CLIENT_H, CLIENT_W, RESIZED};
-    let size = (CLIENT_W.load(Relaxed), CLIENT_H.load(Relaxed));
-    let changed = RESIZED.swap(false, SeqCst) || size != (w.chain.width, w.chain.height);
-    if changed && size.0 > 0 && size.1 > 0 {
-        if let Err(e) = w.chain.resize(size, w.sync, false) {
-            crate::error!("native: the window's images: {e}");
-        }
-    }
-    let next = match w.chain.acquire() {
-        Ok(Some(n)) if size.0 > 0 && size.1 > 0 => n,
-        Ok(_) => {
-            crate::gpu::vk::window::RESIZED.store(true, SeqCst);
-            return core().submit(l, &[], None);
-        }
-        Err(e) => {
-            crate::error!("native: {e}");
-            return core().submit(l, &[], None);
-        }
-    };
-    let to = &w.chain.images[next.index];
-    match core().g.commands() {
-        Ok(mut c) => {
-            let (pw, ph) = (picture.desc.width, picture.desc.height);
-            // As large as it fits, in the middle; black around it.
-            let k = (w.chain.width as f32 / pw as f32).min(w.chain.height as f32 / ph as f32);
-            let (dw, dh) = (((pw as f32 * k).round() as u32).clamp(1, w.chain.width), ((ph as f32 * k).round() as u32).clamp(1, w.chain.height));
-            let (x, y) = ((w.chain.width - dw) / 2, (w.chain.height - dh) / 2);
-            c.buffers(Access::All, Access::CopyFrom);
-            c.image(to, Access::Nothing, Access::CopyTo);
-            c.barriers();
-            if (dw, dh) != (w.chain.width, w.chain.height) {
-                c.clear_color(to, 0, 1, [0.0, 0.0, 0.0, 1.0]);
-                c.buffers(Access::CopyTo, Access::CopyTo);
-                c.barriers();
-            }
-            let a = Region { mip: 0, layer: 0, layers: 1, offset: [0; 3], size: [pw, ph, 1] };
-            let b = Region { mip: 0, layer: 0, layers: 1, offset: [x as i32, y as i32, 0], size: [dw, dh, 1] };
-            // (Sharpening: the picture through the presenter's pass into an image of ours, which is shown instead.)
-            let sharpened = sharpen(&mut c, picture, entry);
-            c.blit(sharpened.as_ref().unwrap_or(picture), &a, to, &b, true);
-            if crate::overlay::on() {
-                overlay(&mut c, to, w.chain.height);
-            }
-            if let Some(p) = super::hold::progress() {
-                preparing(&mut c, to, w.chain.height, p);
-            }
-            // (`native window NAME`: the window's image as shown, for tests.)
-            let mut from = Access::CopyTo;
-            if let Some(f) = WINDOW_SHOT.lock().take() {
-                let (ww, wh) = (w.chain.width, w.chain.height);
-                if let Ok(b) = core().g.readback_buffer((ww * wh * 4) as u64) {
-                    c.image(to, Access::CopyTo, Access::CopyFrom);
-                    c.barriers();
-                    c.copy_from_image(to, &Region { mip: 0, layer: 0, layers: 1, offset: [0; 3], size: [ww, wh, 1] }, &b, 0, false);
-                    c.buffers(Access::CopyTo, Access::All);
-                    from = Access::CopyFrom;
-                    *SHOT_TAKEN.lock() = Some((b, ww, wh, to.desc.format == gnm::gpu::Format::BGRA8, f));
-                }
-            }
-            c.image(to, from, Access::Present);
-            l.last_mut().unwrap().commands.push(c.finish());
-        }
-        Err(e) => crate::error!("native: {e}"),
-    }
-    let n = core().submit(l, &[next.wait], Some(next.signal));
-    if let Some((b, ww, wh, bgra, f)) = SHOT_TAKEN.lock().take() {
-        std::thread::spawn(move || {
-            if n == 0 || !core().g.wait(n) {
-                return;
-            }
-            // SAFETY: the card is done with the buffer: four bytes a pixel.
-            let s = unsafe { std::slice::from_raw_parts(b.ptr(), (ww * wh * 4) as usize) };
-            let px: Vec<u8> = s.chunks(4).flat_map(|p| if bgra { [p[2], p[1], p[0], 255] } else { [p[0], p[1], p[2], 255] }).collect();
-            match std::fs::write(&f, crate::gpu::texdump::png(ww, wh, &px)) {
-                Ok(()) => crate::info!("window picture written: {}", f.display()),
-                Err(e) => crate::warn!("window picture {}: {e}", f.display()),
-            }
-        });
-    }
-    match w.chain.present(next) {
-        Ok(true) => {}
-        Ok(false) => crate::gpu::vk::window::RESIZED.store(true, SeqCst),
-        Err(e) => crate::error!("native: {e}"),
-    }
-    n
-}
-
-/// The picture sharpened (`gpu::vk::post::sharpness`, settings.txt `sharpening`, the PC page's row) by the old presenter's kernel
-/// in its table mode (`gcn::translate::kernels::present_post_table_cs`: AMD's contrast-adaptive sharpening), into an image of
-/// ours with an entry of the table; None when off or not possible.
-fn sharpen(c: &mut gnm::gpu::Commands, picture: &Arc<Image>, entry: u32) -> Option<Arc<Image>> {
-    struct Pass {
-        pipeline: gnm::gpu::Pipeline,
-        out: Option<(Arc<Image>, gnm::gpu::View, u32)>,
-        /// Plain views of the pictures (the game's entries show them through its swizzle; the blit takes them as they lie),
-        /// with their entries: (the image, its view, the entry).
-        seen: Vec<(Arc<Image>, gnm::gpu::View, u32)>,
-    }
-    static PASS: Mutex<Option<Option<Pass>>> = Mutex::new(None);
-    let k = crate::gpu::vk::post::sharpness();
-    if !(k > 0.0) || entry == u32::MAX {
-        return None;
-    }
-    let g = core().g;
-    let mut p = PASS.lock();
-    let p = p
-        .get_or_insert_with(|| {
-            let made = g.module(&gcn::translate::kernels::present_post_table_cs()).and_then(|m| g.compute(&m, 0));
-            match made {
-                Ok(pipeline) => Some(Pass { pipeline, out: None, seen: Vec::new() }),
-                Err(e) => {
-                    crate::warn!("native: no sharpening: {e}");
-                    None
-                }
-            }
-        })
-        .as_mut()?;
-    let (pw, ph) = (picture.desc.width, picture.desc.height);
-    if p.out.as_ref().is_none_or(|o| (o.0.desc.width, o.0.desc.height) != (pw, ph)) {
-        use gnm::gpu::{ImageDesc, ImageKind, ViewDesc, ViewKind, usage};
-        let d = ImageDesc { kind: ImageKind::D2, format: gnm::gpu::Format::RGBA8, width: pw, height: ph, depth: 1, layers: 1, mips: 1, samples: 1, usage: usage::STORAGE | usage::SAMPLED, cube: false };
-        let made = (|| -> Result<_, String> {
-            let i = Arc::new(g.image(&d)?);
-            let v = g.view(&i, &ViewDesc { kind: ViewKind::D2, format: gnm::gpu::Format::RGBA8, mip: 0, mips: 1, layer: 0, layers: 1, stencil: false, swizzle: gnm::gpu::IDENTITY, usage: usage::STORAGE })?;
-            let at = match &p.out {
-                Some(o) => o.2,
-                None => g.slots(1)?.first,
-            };
-            g.put(&[(at, &v, true)]);
-            Ok((i, v, at))
-        })();
-        match made {
-            // (The old image may still be read by frames in flight: kept a little.)
-            Ok(o) => {
-                if let Some(old) = p.out.replace(o) {
-                    std::thread::spawn(move || {
-                        std::thread::sleep(Duration::from_secs(1));
-                        drop(old);
-                    });
-                }
-            }
-            Err(e) => {
-                crate::warn!("native: no sharpening: {e}");
-                return None;
-            }
-        }
-    }
-    // The picture's own entry, without the swizzle (the two pictures the engine hands over in turn, and one more).
-    let entry = match p.seen.iter().find(|x| Arc::ptr_eq(&x.0, picture)) {
-        Some(x) => x.2,
-        None => {
-            use gnm::gpu::{ViewDesc, ViewKind, usage};
-            let v = g.view(picture, &ViewDesc { kind: ViewKind::D2, format: picture.desc.format, mip: 0, mips: 1, layer: 0, layers: 1, stencil: false, swizzle: gnm::gpu::IDENTITY, usage: usage::SAMPLED });
-            let v = match v {
-                Ok(v) => v,
-                Err(e) => {
-                    crate::warn!("native: no sharpening: {e}");
-                    return None;
-                }
-            };
-            let at = if p.seen.len() < 3 {
-                match g.slots(1) {
-                    Ok(s) => s.first,
-                    Err(_) => return None,
-                }
-            } else {
-                // (A fourth picture: the oldest one's entry, a second after it was last asked for at the earliest.)
-                let old = p.seen.remove(0);
-                let at = old.2;
-                std::thread::spawn(move || {
-                    std::thread::sleep(Duration::from_secs(1));
-                    drop(old);
-                });
-                at
-            };
-            g.put(&[(at, &v, false)]);
-            p.seen.push((picture.clone(), v, at));
-            at
-        }
-    };
-    let _ = entry;
-    let (out, _, at) = p.out.as_ref()?;
-    c.buffers(Access::All, Access::Storage);
-    c.barriers();
-    let words = [pw, ph, k.to_bits(), 0, 0, 0, 0, 0f32.to_bits(), 0f32.to_bits(), entry, *at, entry];
-    c.compute(&p.pipeline, &words, pw.div_ceil(8), ph.div_ceil(8), 1);
-    c.buffers(Access::Storage, Access::CopyFrom);
-    c.barriers();
-    Some(out.clone())
-}
-
-/// The performance overlay (`crate::overlay`), new twice a second, in the top left corner of the window's image.
-fn overlay(c: &mut gnm::gpu::Commands, to: &Image, height: u32) {
-    static RING: Mutex<Option<Ring>> = Mutex::new(None);
-    let (lines, new) = crate::overlay::lines();
-    if !write(&RING, c, to, height, &lines, new, false) {
-        crate::overlay::set(false);
-    }
-}
-
-/// How far a first start's preparation is (`hold::progress`), at the bottom of the loading screen.
-fn preparing(c: &mut gnm::gpu::Commands, to: &Image, height: u32, percent: u32) {
-    static RING: Mutex<Option<Ring>> = Mutex::new(None);
-    static LAST: AtomicU64 = AtomicU64::new(u64::MAX);
-    let new = LAST.swap(percent as u64, Relaxed) != percent as u64;
-    write(&RING, c, to, height, &[format!("PREPARING FOR THE FIRST START  {percent:>3}%")], new, true);
-}
-
-/// Buffers a few lines of text are drawn into in turn (frames still being drawn read the others).
-struct Ring {
-    bufs: Vec<Buffer>,
-    k: usize,
-    size: (u32, u32),
-}
-
-/// Lines of text over the window's image: in its top left corner, or `low`, in the middle near its bottom. False: no memory for it.
-fn write(ring: &Mutex<Option<Ring>>, c: &mut gnm::gpu::Commands, to: &Image, height: u32, lines: &[String], new: bool, low: bool) -> bool {
-    const MOST: u64 = 1 << 20;
-    let order = match to.desc.format {
-        gnm::gpu::Format::BGRA8 => [2, 1, 0, 3],
-        gnm::gpu::Format::RGBA8 => [0, 1, 2, 3],
-        _ => return true,
-    };
-    let mut g = ring.lock();
-    if lines.is_empty() {
-        return true;
-    }
-    if g.is_none() {
-        let bufs: Result<Vec<Buffer>, String> = (0..4).map(|_| core().g.upload_buffer(MOST)).collect();
-        match bufs {
-            Ok(bufs) => *g = Some(Ring { bufs, k: 0, size: (0, 0) }),
-            Err(e) => {
-                crate::warn!("native: text over the picture: {e}");
-                return false;
-            }
-        }
-    }
-    let r = g.as_mut().unwrap();
-    if new || r.size.0 == 0 {
-        let (w, h, px) = crate::overlay::draw(lines, (height / 450).max(1), order);
-        if px.len() as u64 > MOST || w > to.desc.width || h > to.desc.height {
-            return true;
-        }
-        r.k = (r.k + 1) % r.bufs.len();
-        // SAFETY: the buffer is mapped and MOST bytes long; frames that read it were handed over three renewals ago.
-        unsafe { std::ptr::copy_nonoverlapping(px.as_ptr(), r.bufs[r.k].ptr(), px.len()) };
-        r.size = (w, h);
-    }
-    let m = (height / 90).max(4) as i32;
-    let at = if low { [((to.desc.width - r.size.0) / 2) as i32, (to.desc.height - r.size.1) as i32 - 4 * m, 0] } else { [m, m, 0] };
-    c.image(to, Access::CopyTo, Access::CopyTo);
-    c.barriers();
-    let region = Region { mip: 0, layer: 0, layers: 1, offset: at, size: [r.size.0, r.size.1, 1] };
-    c.copy_to_image(&r.bufs[r.k], 0, r.size.0, r.size.1, to, &region, false);
-    true
 }
 
 /// Waits, sleeping, until the card has finished the frame before the one just ended (the game's own wait spins): what that one
@@ -573,6 +316,9 @@ fn count(shown: Duration) {
     s.counts = c;
     if now - s.began < Duration::from_secs(2) {
         return;
+    }
+    if let Some(l) = super::between::status() {
+        crate::info!("native: {l}");
     }
     let mut f = std::mem::take(&mut s.frames);
     // (Hitches by name: frames of more than 25 ms, in order.)

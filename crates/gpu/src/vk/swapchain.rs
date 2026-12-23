@@ -44,6 +44,15 @@ pub struct Presented {
     pub signal: vk::Semaphore,
 }
 
+/// What `Swapchain::acquire` found.
+pub enum Next {
+    Image(Presented),
+    /// None became free in that time.
+    NoneFree,
+    /// The window changed: `resize` first.
+    Changed,
+}
+
 impl Gpu {
     #[cfg(windows)]
     /// A window's surface, by its handles.
@@ -58,9 +67,10 @@ impl Gpu {
         Ok(Surface { raw })
     }
 
-    pub fn swapchain(&'static self, surface: Surface, size: (u32, u32), mode: Present, hdr: bool) -> Result<Swapchain, String> {
+    /// `more`: images beyond the usual three or so.
+    pub fn swapchain(&'static self, surface: Surface, size: (u32, u32), mode: Present, hdr: bool, more: u32) -> Result<Swapchain, String> {
         let mut s = Swapchain { gpu: self, surface, raw: vk::SwapchainKHR::null(), images: vec![], views: vec![], hdr: None, ready: vec![], acquired: vec![], turn: 0, width: 0, height: 0, mode };
-        s.resize(size, mode, hdr)?;
+        s.resize(size, mode, hdr, more)?;
         Ok(s)
     }
 }
@@ -68,7 +78,7 @@ impl Gpu {
 impl Swapchain {
     /// Made again for a new size or mode; `hdr`: for HDR pictures if the display is set to them. Ok(false): nothing to present on
     /// now (minimized).
-    pub fn resize(&mut self, size: (u32, u32), mode: Present, hdr: bool) -> Result<bool, String> {
+    pub fn resize(&mut self, size: (u32, u32), mode: Present, hdr: bool, more: u32) -> Result<bool, String> {
         let g = self.gpu;
         // SAFETY: the old swapchain is retired by the new one and freed once unused.
         unsafe {
@@ -89,7 +99,7 @@ impl Swapchain {
                 Present::Immediate => vk::PresentModeKHR::IMMEDIATE,
             };
             let pm = if modes.contains(&want) { want } else { vk::PresentModeKHR::FIFO };
-            let n = (caps.min_image_count + 1).max(3).min(if caps.max_image_count == 0 { u32::MAX } else { caps.max_image_count });
+            let n = ((caps.min_image_count + 1).max(3) + more).min(if caps.max_image_count == 0 { u32::MAX } else { caps.max_image_count });
             let info = vk::SwapchainCreateInfoKHR::default()
                 .surface(self.surface.raw)
                 .min_image_count(n)
@@ -129,14 +139,18 @@ impl Swapchain {
         }
     }
 
-    /// The next image to draw on. None: the window changed, `resize` first.
-    pub fn acquire(&mut self) -> Result<Option<Presented>, String> {
-        self.turn = (self.turn + 1) % self.acquired.len();
-        let wait = self.acquired[self.turn];
+    /// The next image to draw on, waited for at most so many nanoseconds.
+    pub fn acquire(&mut self, ns: u64) -> Result<Next, String> {
+        let turn = (self.turn + 1) % self.acquired.len();
+        let wait = self.acquired[turn];
         // SAFETY: one more semaphore than images, used in turn: this one's last wait is over.
-        match unsafe { self.gpu.swap.acquire_next_image(self.raw, 1_000_000_000, wait, vk::Fence::null()) } {
-            Ok((i, _)) => Ok(Some(Presented { index: i as usize, wait, signal: self.ready[i as usize] })),
-            Err(vk::Result::ERROR_OUT_OF_DATE_KHR | vk::Result::TIMEOUT | vk::Result::NOT_READY) => Ok(None),
+        match unsafe { self.gpu.swap.acquire_next_image(self.raw, ns, wait, vk::Fence::null()) } {
+            Ok((i, _)) => {
+                self.turn = turn;
+                Ok(Next::Image(Presented { index: i as usize, wait, signal: self.ready[i as usize] }))
+            }
+            Err(vk::Result::TIMEOUT | vk::Result::NOT_READY) => Ok(Next::NoneFree),
+            Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => Ok(Next::Changed),
             Err(e) => Err(format!("next image: {e}")),
         }
     }

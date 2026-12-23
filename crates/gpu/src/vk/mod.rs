@@ -18,7 +18,7 @@ pub use query::Query;
 /// What one piece of work on the device signals and another waits for.
 pub type Semaphore = vk::Semaphore;
 pub use resources::{Buffer, GLOBALS_BYTES, Image, Slots, View};
-pub use swapchain::{Present, Presented, Surface, Swapchain};
+pub use swapchain::{Next, Present, Presented, Surface, Swapchain};
 
 use crate::{Caps, Queue, gpu_log};
 use ash::{khr, vk};

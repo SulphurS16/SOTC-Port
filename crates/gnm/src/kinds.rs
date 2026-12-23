@@ -87,12 +87,23 @@ pub fn tell() -> Vec<String> {
     v
 }
 
+/// The images a program's registers lead to: which resource it is, whether the program writes it, its number in the table of images.
+pub fn images(core: &Core, p: &'static Program, user: &[u32]) -> Vec<(u32, bool, u32)> {
+    let tables = core.tables();
+    let read = |a: u64| tables.word(a);
+    named(core, p).iter().filter_map(|x| Some((x.image.resource, x.image.storage, x.number(user, &read)?))).collect()
+}
+/// Where a program's images say which they are; found once.
+fn named(core: &Core, p: &'static Program) -> &'static [shaders::Named] {
+    static KNOWN: Mutex<BTreeMap<usize, &'static [shaders::Named]>> = Mutex::new(BTreeMap::new());
+    let Some(s) = core.programs.shader(p) else { return &[] };
+    KNOWN.lock().entry(p as *const Program as usize).or_insert_with(|| Box::leak(shaders::Named::of(&p.source, &s.images).into_boxed_slice()))
+}
+
 /// The textures a draw's or dispatch's program looks at, by name, and those it writes, for the step list (`trail`). Slow.
 pub fn names(core: &Core, p: &'static Program, user: &[u32]) -> String {
-    static KNOWN: Mutex<BTreeMap<usize, &'static [shaders::Named]>> = Mutex::new(BTreeMap::new());
     static CALLED: Mutex<BTreeMap<u32, String>> = Mutex::new(BTreeMap::new());
-    let Some(s) = core.programs.shader(p) else { return String::new() };
-    let l = *KNOWN.lock().entry(p as *const Program as usize).or_insert_with(|| Box::leak(shaders::Named::of(&p.source, &s.images).into_boxed_slice()));
+    let l = named(core, p);
     let tables = core.tables();
     let read = |a: u64| tables.word(a);
     let mut out = [Vec::new(), Vec::new()];

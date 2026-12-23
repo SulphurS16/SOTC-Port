@@ -151,6 +151,14 @@ pub fn work(g: &'static Gpu, bytes: u64, align: u64, types: u32) -> Option<(u64,
     }
 }
 
+/// The frame submitted last had parts of itself submitted again, up to `submission`: with the same work memory.
+pub fn again(submission: u64) {
+    if let Some(w) = WORK.lock().as_mut() {
+        let k = (w.now + PARTS - 1) % PARTS;
+        w.taken[k] = w.taken[k].max(submission);
+    }
+}
+
 /// The frame whose commands were made is submitted as `submission`: the next takes the next part.
 pub fn submitted(submission: u64) {
     if let Some(w) = WORK.lock().as_mut() {

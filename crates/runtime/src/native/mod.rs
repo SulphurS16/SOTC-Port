@@ -18,6 +18,7 @@ mod own;
 pub(crate) mod patch;
 mod statics;
 mod textures;
+mod showing;
 mod timeline;
 
 use std::sync::OnceLock;
@@ -211,7 +212,7 @@ pub fn start(title: Option<&str>) -> Result<(), String> {
             crate::config::VSync::Fast => gnm::gpu::Present::Newest,
             crate::config::VSync::Off => gnm::gpu::Present::Immediate,
         };
-        frame::show_in(g.surface(w.hinstance, w.hwnd)?, (CLIENT_W.load(Relaxed), CLIENT_H.load(Relaxed)), sync)?;
+        showing::show_in(g.surface(w.hinstance, w.hwnd)?, (CLIENT_W.load(Relaxed), CLIENT_H.load(Relaxed)), sync)?;
     }
     Ok(())
 }

@@ -106,6 +106,13 @@ pub fn control(line: &str) {
         Some("kinds") => kinds(),
         // again check: a frame's camera-dependent part drawn twice, both pictures (`native::between`).
         Some("again") => super::between::control(&w.collect::<Vec<_>>().join(" ")),
+        // between N|auto: so many pictures between two of the engine's frames.
+        Some("between") => match w.next() {
+            Some("auto") => super::between::set(super::between::AUTO),
+            Some(n) if n.parse::<u32>().is_ok() => super::between::set(n.parse().unwrap()),
+            Some("marks") => super::between::mark(),
+            _ => crate::warn!("native: between 0|1|2|3|auto|marks"),
+        },
         // tables [N]: every table the programs of the next frames read, N uses of each program (2), into tables.txt; with the views' blocks.
         Some("tables") => {
             let n: u32 = w.next().and_then(|n| n.parse().ok()).unwrap_or(2);
@@ -222,7 +229,7 @@ pub fn control(line: &str) {
         // window NAME: the window's own image as shown (the overlay on it), into window_NAME.png.
         Some("window") => {
             if let Some(d) = crate::run_dir() {
-                *super::frame::WINDOW_SHOT.lock() = Some(d.join(format!("window_{}.png", w.next().unwrap_or("shot"))));
+                *super::showing::WINDOW_SHOT.lock() = Some(d.join(format!("window_{}.png", w.next().unwrap_or("shot"))));
             }
         }
         // film NAME EVERY COUNT [PART]: pictures of every EVERY-th frame, PART times smaller, into film_NAME.raw (`film`).

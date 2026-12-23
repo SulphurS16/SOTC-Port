@@ -19,6 +19,8 @@ const VIEW_TO_PICTURE_BEFORE: usize = 0x160;
 const TO_VIEW: usize = 0x1A0;
 const VIEW_BACK: usize = 0x1D0;
 const SIZE: usize = 0x200;
+/// The time now, before, between them, one over that.
+const TIME: usize = 0x260;
 const NEAR: usize = 0x210;
 /// Where the camera stands, twice.
 const PLACE: [usize; 2] = [0x230, 0x500];
@@ -91,6 +93,55 @@ pub fn turn(b: &mut [f32], back: &Rows, before: &Rows) {
             b[at / 4 + k] = back[k][3];
         }
     }
+}
+
+/// The block's times: now, and before (what sways by the time is worked out for both).
+pub fn at_time(b: &mut [f32], now: f32, before: f32) {
+    let step = (now - before).max(1e-5);
+    b[TIME / 4..TIME / 4 + 4].copy_from_slice(&[now, before, step, 1.0 / step]);
+}
+pub fn time(b: &[f32]) -> f32 {
+    b[TIME / 4]
+}
+
+/// A thing that moved from `before` to `now`, a part `f` of that further: turned about the same axis, moved the same way. None: it stood
+/// still, or was put somewhere else. (From another port, crates/between.)
+pub fn onward(now: &Rows, before: &Rows, f: f32) -> Option<Rows> {
+    if now == before || !now.iter().chain(before).flatten().all(|x| x.is_finite() && x.abs() < 1e6) {
+        return None;
+    }
+    let way: [f64; 3] = std::array::from_fn(|r| now[r][3] as f64 - before[r][3] as f64);
+    if way.iter().map(|x| x * x).sum::<f64>() > 1.5 * 1.5 {
+        return None;
+    }
+    let m = |a: &Rows| -> [[f64; 3]; 3] { std::array::from_fn(|r| std::array::from_fn(|c| a[r][c] as f64)) };
+    let (n, b) = (m(now), m(before));
+    // The turn from one to the other: `n` times back from `b` (by its cofactors).
+    let co: [[f64; 3]; 3] = std::array::from_fn(|r| std::array::from_fn(|c| b[(r + 1) % 3][(c + 1) % 3] * b[(r + 2) % 3][(c + 2) % 3] - b[(r + 1) % 3][(c + 2) % 3] * b[(r + 2) % 3][(c + 1) % 3]));
+    let size: f64 = (0..3).map(|c| b[0][c] * co[0][c]).sum();
+    if size.abs() < 1e-12 {
+        return None;
+    }
+    let turn: [[f64; 3]; 3] = std::array::from_fn(|r| std::array::from_fn(|c| (0..3).map(|k| n[r][k] * co[c][k]).sum::<f64>() / size));
+    let cos = ((turn[0][0] + turn[1][1] + turn[2][2] - 1.0) / 2.0).clamp(-1.0, 1.0);
+    let even = (0..3).all(|r| (0..3).all(|c| ((0..3).map(|k| turn[r][k] * turn[c][k]).sum::<f64>() - (r == c) as u32 as f64).abs() < 0.02));
+    let angle = cos.acos();
+    if !even || angle > 0.8 {
+        // (It grew, or turns too fast to say about what: its way alone.)
+        return Some(std::array::from_fn(|r| std::array::from_fn(|c| if c == 3 { now[r][3] + f * way[r] as f32 } else { now[r][c] })));
+    }
+    // (About its axis by that part of the angle.)
+    let axis = [turn[2][1] - turn[1][2], turn[0][2] - turn[2][0], turn[1][0] - turn[0][1]];
+    let l = axis.iter().map(|x| x * x).sum::<f64>().sqrt();
+    let part = if l < 1e-9 {
+        std::array::from_fn(|r| std::array::from_fn(|c| (r == c) as u32 as f64))
+    } else {
+        let a = axis.map(|x| x / l);
+        let (s, c) = (angle * f as f64).sin_cos();
+        let cross = [[0.0, -a[2], a[1]], [a[2], 0.0, -a[0]], [-a[1], a[0], 0.0]];
+        std::array::from_fn(|r| std::array::from_fn(|k| (r == k) as u32 as f64 * c + (1.0 - c) * a[r] * a[k] + s * cross[r][k])) as [[f64; 3]; 3]
+    };
+    Some(std::array::from_fn(|r| std::array::from_fn(|c| if c == 3 { (now[r][3] as f64 + f as f64 * way[r]) as f32 } else { (0..3).map(|k| part[r][k] * n[k][c]).sum::<f64>() as f32 })))
 }
 
 /// Rows from the world to the view, or to anything through it (a plane through the camera's place each), for a camera that moved.
@@ -255,6 +306,20 @@ mod tests {
         let mut r = flat(&times(&turned_back(&whole(&a)), &back));
         into_view(&mut r, &a, &b);
         assert!(near(&r, &flat(&times(&turned_back(&whole(&b)), &back))));
+    }
+
+    #[test]
+    fn what_turns_goes_on_turning() {
+        // Two metres high, turned by four degrees about its upright and moved by 20 cm: half of that further.
+        let thing = |deg: f32, x: f32| -> Rows {
+            let (s, c) = deg.to_radians().sin_cos();
+            [[2.0 * c, 0.0, 2.0 * s, x], [0.0, 2.0, 0.0, 1.0], [-2.0 * s, 0.0, 2.0 * c, 5.0]]
+        };
+        let on = onward(&thing(4.0, 0.2), &thing(0.0, 0.0), 0.5).unwrap();
+        for (a, b) in on.iter().flatten().zip(thing(6.0, 0.3).iter().flatten()) {
+            assert!((a - b).abs() < 1e-5, "{on:?}");
+        }
+        assert!(onward(&thing(4.0, 0.2), &thing(4.0, 0.2), 0.5).is_none() && onward(&thing(0.0, 5.0), &thing(0.0, 0.0), 0.5).is_none());
     }
 
     #[test]

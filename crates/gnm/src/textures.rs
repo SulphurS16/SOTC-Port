@@ -282,6 +282,17 @@ impl Textures {
         self.shown.get(number as usize).map_or(0, |x| x.load(Relaxed))
     }
 
+    /// The texture a T# with this number shows. (Looks through all of them: to be remembered.)
+    pub fn shown_by(&self, number: u32) -> Option<Arc<Texture>> {
+        let mut found = None;
+        self.each(|_, t| {
+            if found.is_none() && (t.slots.first..t.slots.first + t.slots.count).contains(&number) {
+                found = Some(t.clone());
+            }
+        });
+        found
+    }
+
     /// The name of the texture a T# with this number shows.
     pub fn called(&self, number: u32) -> String {
         let mut name = format!("image {number:#x}");
