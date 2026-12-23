@@ -777,12 +777,20 @@ fn track_frame() {
     // what in it follows her movement.)
     static DUMP: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     let size = *DUMP.get_or_init(|| std::env::var("SOTC_TRACK_DUMP").ok().and_then(|v| u64::from_str_radix(v.trim_start_matches("0x"), 16).ok()).unwrap_or(0));
-    let horse = ENTITY[1].load(Relaxed);
+    // (`SOTC_TRACK_OF=camera`: the game's camera of the moment instead, as 0x79efb0 gives it.)
+    static CAMERA: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let camera = *CAMERA.get_or_init(|| std::env::var("SOTC_TRACK_OF").is_ok_and(|v| v == "camera"));
+    let horse = if camera && size > 0 {
+        // SAFETY: the game's globals.
+        unsafe { *((base + 0x3259d00 + 8 * (*((base + 0x3259cf8) as *const u32) as u64 & 7)) as *const u64) }
+    } else {
+        ENTITY[1].load(Relaxed)
+    };
     if size > 0 && horse != 0 {
         static OK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         if OK.load(Relaxed) != horse && crate::mem::readable(horse, size) {
             OK.store(horse, Relaxed);
-            crate::info!("by time: track: Agro's entity at {horse:#x}");
+            crate::info!("by time: track: {} at {horse:#x}", if camera { "the camera" } else { "Agro's entity" });
         }
         if OK.load(Relaxed) == horse {
             // SAFETY: checked readable once for this entity.

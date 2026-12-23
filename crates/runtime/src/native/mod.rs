@@ -19,8 +19,10 @@ pub(crate) mod patch;
 mod room;
 mod statics;
 mod textures;
+mod shakes;
 mod showing;
 mod timeline;
+mod watching;
 
 use std::sync::OnceLock;
 
@@ -221,7 +223,7 @@ pub fn start(title: Option<&str>) -> Result<(), String> {
 
 /// Puts our functions in place of the game's, as its code is loaded.
 pub fn install(p: &mut crate::patch::Patcher) {
-    let mut l = vec![calls::table(), textures::table(), waits::table(), memory::table(), buffers::table(), statics::table(), decals::table(), timeline::table(), hold::table(), between::table()];
+    let mut l = vec![calls::table(), textures::table(), waits::table(), memory::table(), buffers::table(), statics::table(), decals::table(), timeline::table(), hold::table(), between::table(), shakes::table()];
     if far::wanted() {
         l.push(far::table());
     }
@@ -288,6 +290,7 @@ pub fn report() {
 
 /// Keeps the card's pipelines for the next start.
 pub fn stop() {
+    watching::finish();
     if let Some(c) = CORE.get() {
         let [found, compiled, us_found, us_compiled] = c.g.pipelines_made();
         crate::info!("native: graphics pipelines and parts made: {found} found in a cache ({} ms), {compiled} compiled ({} ms)", us_found / 1000, us_compiled / 1000);

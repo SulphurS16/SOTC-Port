@@ -94,12 +94,13 @@ pub fn put(picture: &Arc<Image>, entry: u32, mut l: Vec<Piece>) -> u64 {
         return core().submit(l, &[], None);
     };
     let mut shot = None;
-    match into(&w.chain, f.next.index, picture, entry, &mut shot) {
+    match into(&w.chain, f.next.index, picture, entry, false, &mut shot) {
         // (A piece of its own: only this waits until the window has let go of the image.)
         Ok(s) => l.push(Piece { queue: gnm::gpu::Queue::Main, commands: vec![s], after: None }),
         Err(e) => crate::error!("native: {e}"),
     }
     let n = core().submit(l, &[f.next.wait], Some(f.next.signal));
+    super::watching::handed(n);
     if let Some(s) = shot {
         s.save(n);
     }
@@ -118,9 +119,11 @@ pub fn more(f: Free, picture: &Arc<Image>, entry: u32, l: Vec<Submission>, part:
     let g = WINDOW.lock();
     let Some(w) = g.as_ref().filter(|w| w.made == f.made) else { return core().g.submit(l, &[], None) };
     let mut shot = None;
-    let s = into(&w.chain, f.next.index, picture, entry, &mut shot)?;
+    let s = into(&w.chain, f.next.index, picture, entry, true, &mut shot)?;
     let main = gnm::gpu::Queue::Main;
-    let n = core().g.submit_pieces(vec![(main, l, None), (main, vec![s], None)], &[f.next.wait], Some(f.next.signal))?;
+    let n = core().g.submit_pieces(vec![(main, l, None), (main, vec![s], None)], &[f.next.wait], Some(f.next.signal));
+    super::watching::handed(*n.as_ref().unwrap_or(&0));
+    let n = n?;
     if let Some(s) = shot {
         s.save(n);
     }
@@ -166,8 +169,8 @@ impl Shot {
     }
 }
 
-/// Commands that put a picture into one of the window's images.
-fn into(chain: &Swapchain, index: usize, picture: &Arc<Image>, entry: u32, shot: &mut Option<Shot>) -> Result<Submission, String> {
+/// Commands that put a picture into one of the window's images; `between`: it isn't one of the engine's.
+fn into(chain: &Swapchain, index: usize, picture: &Arc<Image>, entry: u32, between: bool, shot: &mut Option<Shot>) -> Result<Submission, String> {
     let to = &chain.images[index];
     let mut c = core().g.commands()?;
     let (pw, ph) = (picture.desc.width, picture.desc.height);
@@ -187,7 +190,12 @@ fn into(chain: &Swapchain, index: usize, picture: &Arc<Image>, entry: u32, shot:
     let b = Region { mip: 0, layer: 0, layers: 1, offset: [x as i32, y as i32, 0], size: [dw, dh, 1] };
     // (Sharpening: the picture through the presenter's pass into an image of ours, which is shown instead.)
     let sharpened = sharpen(&mut c, picture, entry);
-    c.blit(sharpened.as_ref().unwrap_or(picture), &a, to, &b, true);
+    let shown = sharpened.as_ref().unwrap_or(picture);
+    c.blit(shown, &a, to, &b, true);
+    // (Test runs watch their own pictures: as they are, whatever the window's size.)
+    if super::watching::on() {
+        super::watching::take(&mut c, shown, between);
+    }
     if crate::overlay::on() {
         overlay(&mut c, to, chain.height);
     }

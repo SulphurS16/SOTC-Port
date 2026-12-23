@@ -208,6 +208,20 @@ own! {
     planes(also): 0x152950, fn(u64, u64, u64), planes;
     skinned(also): 0x192f20, fn(u64), skinned;
     cloth(also): 0x368a70, fn(u64, u64, u64), cloth;
+    blur(also): 0xb50c0, fn(u64, u64, u64), blur;
+}
+/// `PrepareMotionBlur`: how long the blur is, is the settings' share over the scene's step. (Noted for the check of the run's pictures.)
+extern "sysv64" fn blur(a: u64, context: u64, c: u64) {
+    if super::watching::on() {
+        // SAFETY: the engine's scene and settings, as its own function is about to read them.
+        unsafe {
+            let (scene, set): (u64, u64) = (rd(context + 0x10), rd(context + 0x48));
+            super::watching::blurred(rd(scene + 0xD48), [rd(set + 0x394), rd(set + 0x398), rd(set + 0x39C)]);
+        }
+    }
+    if let Some(f) = own::blur() {
+        f(a, context, c);
+    }
 }
 /// The render job has made the frame's view (its projection, where it was before, and now the anti-aliasing's shift): the first thing that
 /// is known of a frame, before any of its lists. The view: +0x0C the projection, +0x94 to the right, up, back and where it stands (three
@@ -215,6 +229,12 @@ own! {
 extern "sysv64" fn look(a: u64, context: u64, projection: u64) {
     if let Some(f) = own::look() {
         f(a, context, projection);
+    }
+    if super::watching::on() {
+        // SAFETY: the engine's view and scene, as its own code has just filled them.
+        let (v, scene): ([f32; 12], u64) = unsafe { (rd(projection - VIEW_PROJECTION + 0x94), rd(context + 0x10)) };
+        let (time, steps) = unsafe { (rd(scene + 0xD68), [rd(scene + 0xD48), rd(scene + 0xD50)]) };
+        super::watching::newest(super::watching::Newest { camera: std::array::from_fn(|r| [v[r], v[3 + r], -v[6 + r], v[9 + r]]), time, steps });
     }
     if !on() {
         return;

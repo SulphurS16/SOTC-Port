@@ -166,6 +166,19 @@ fn img(core: &gnm::Core, t: &Arc<Texture>) -> Option<Img> {
     Some(Img { image, view: view(core, t, Seen::Sampled)?, format, width: t.image.desc.width, height: t.image.desc.height })
 }
 
+/// The upscaler that made the last frame's picture, from which size to which (None: the game's own anti-aliasing did, whatever is chosen).
+static BY: Mutex<Option<(upscale::Method, (u32, u32), (u32, u32))>> = Mutex::new(None);
+/// The same in words.
+pub fn made_by() -> String {
+    match *BY.lock() {
+        Some((m, a, b)) => format!("{} from {}x{} to {}x{}", m.vendor_name(), a.0, a.1, b.0, b.1),
+        None => {
+            let s = crate::gpu::vk::window::render_size();
+            format!("the game's anti-aliasing at {}x{}", s.0, s.1)
+        }
+    }
+}
+
 /// At the TAA's dispatch: the upscaler in its place, when one is chosen.
 pub fn instead(c: &mut gnm::Context, p: &'static gnm::programs::Program, user: &[u32; 16], _what: &gnm::tape::What) -> bool {
     if p.code != PROGRAM && p.code != PASSED_ON {
@@ -173,6 +186,9 @@ pub fn instead(c: &mut gnm::Context, p: &'static gnm::programs::Program, user: &
     }
     // (The frame's last steps take the game's own picture, until one of an upscaler's is there: below.)
     c.core().large.store(false, Relaxed);
+    if p.code == PROGRAM {
+        *BY.lock() = None;
+    }
     if p.code != PROGRAM || !upscale::wanted() {
         return false;
     }
@@ -227,6 +243,7 @@ pub fn instead(c: &mut gnm::Context, p: &'static gnm::programs::Program, user: &
     if N.fetch_add(1, Relaxed) == 0 {
         crate::info!("native: TAA: {} in its place, {}x{} to {}x{} ({}, {}, {}, the main depth)", upscale::method().vendor_name(), size.0, size.1, if up { to.0 } else { size.0 }, if up { to.1 } else { size.1 }, color.name, mv.name, out.name);
     }
+    *BY.lock() = Some((method, size, if up { to } else { size }));
     // (The textures kept until the commands are made: render targets, which live on anyway.)
     let keep = [color, mv, out, depth];
     c.instead(move |cmds| {

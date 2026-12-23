@@ -233,6 +233,13 @@ pub fn control(line: &str) {
                 *super::showing::WINDOW_SHOT.lock() = Some(d.join(format!("window_{}.png", w.next().unwrap_or("shot"))));
             }
         }
+        // seams 0|1: the camera's shakes as the game has them, or each step of theirs over 1/30 s (`shakes`).
+        Some("seams") => super::shakes::MENDED.store(w.next() != Some("0"), std::sync::atomic::Ordering::Relaxed),
+        // pictures 1|0|cameras: the run's check of its own pictures (`watching`); every picture's camera into a file.
+        Some("pictures") => match w.next() {
+            Some("cameras") => super::watching::cameras(),
+            n => super::watching::set(n != Some("0")),
+        },
         // film NAME EVERY COUNT [PART]: pictures of every EVERY-th frame, PART times smaller, into film_NAME.raw (`film`).
         Some("film") => {
             let name = w.next().unwrap_or("f").to_string();
