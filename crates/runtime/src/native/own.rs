@@ -29,6 +29,9 @@ impl Own {
 /// index. 64 things a group.
 pub static VISIBLE: Own = Own::new("visible", include_bytes!("programs/visible.spv"));
 
+/// The same for all the sections of the decals one job culled, from a table, in one dispatch.
+pub static VISIBLES: Own = Own::new("visibles", include_bytes!("programs/visibles.spv"));
+
 /// One section of the static world in one pass: what can be seen of it -> draws at the end of their buckets' lists.
 pub static GATHER: Own = Own::new("gather", include_bytes!("programs/gather.spv"));
 
@@ -41,7 +44,7 @@ pub static GATHERS: Own = Own::new("gathers", include_bytes!("programs/gathers.s
 pub static COMPACT: Own = Own::new("compact", include_bytes!("programs/compact.spv"));
 
 pub fn ready() {
-    for p in [&VISIBLE, &GATHER, &GATHERS, &COMPACT] {
+    for p in [&VISIBLE, &VISIBLES, &GATHER, &GATHERS, &COMPACT] {
         p.pipeline();
     }
 }

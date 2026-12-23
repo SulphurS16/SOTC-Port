@@ -1,0 +1,25 @@
+// The decal culling's answers for all the sections one job culled, a bit for each decal, turned into the arguments of one
+// indexed draw each, as visible.comp does for one section: one dispatch for all of them, a row of work groups for each section
+// (decals::cull_all).
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference_uvec2 : require
+layout(local_size_x = 64) in;
+struct Answer { uvec2 bits, draws; uint count, indices, first, unused; };
+layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer Answers { Answer a[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer Bits { uint w[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer Draws { uint w[]; };
+layout(push_constant) uniform Told { uvec2 answers; } t;
+
+void main() {
+    Answer a = Answers(t.answers).a[gl_WorkGroupID.y];
+    uint i = gl_WorkGroupID.x * 64u + gl_LocalInvocationID.x;
+    if (i >= a.count) return;
+    uint seen = Bits(a.bits).w[i >> 5] >> (i & 31u) & 1u;
+    Draws d = Draws(a.draws);
+    d.w[i * 5u] = a.indices;
+    d.w[i * 5u + 1u] = seen;
+    d.w[i * 5u + 2u] = a.first;
+    d.w[i * 5u + 3u] = 0u;
+    d.w[i * 5u + 4u] = 0u;
+}

@@ -3,7 +3,7 @@
 //! into the number of instances of each draw.
 
 use super::calls::of;
-use super::own::{VISIBLE, address};
+use super::own::{VISIBLE, VISIBLES, address};
 use super::patch::{base, own, rd, wr};
 use super::core;
 use gnm::context::Prepared;
@@ -93,13 +93,32 @@ extern "sysv64" fn cull_all(params: u64) {
     // SAFETY: the engine's job parameters begin with its render context.
     let (Some(c), Some(p), false) = (of(unsafe { rd(params) }), VISIBLE.pipeline(), l.is_empty()) else { return };
     c.barrier();
+    // (All sections in one dispatch, from a table, as the static world's: `native gather each` goes back to one each.)
+    let one = VISIBLES.pipeline().filter(|_| !super::statics::EACH.load(std::sync::atomic::Ordering::Relaxed));
+    let (mut table, mut touches, mut most) = (Vec::<[u32; 8]>::new(), Vec::new(), 0);
     for a in &l {
         if let (Some(b), Some(d)) = (address(a.bits), address(a.draws)) {
-            let touches = [
+            let t = [
                 Touch::Memory { from: a.bits, to: a.bits + a.count.div_ceil(32) as u64 * 4, how: How::Read },
                 Touch::Memory { from: a.draws, to: a.draws + a.count as u64 * DRAW, how: How::Written },
             ];
-            c.run("visible decals", p, &[b[0], b[1], d[0], d[1], a.count, a.indices, a.first], [a.count.div_ceil(64), 1, 1], &touches);
+            if one.is_some() {
+                table.push([b[0], b[1], d[0], d[1], a.count, a.indices, a.first, 0]);
+                touches.extend_from_slice(&t);
+                most = most.max(a.count.div_ceil(64));
+                continue;
+            }
+            c.run("visible decals", p, &[b[0], b[1], d[0], d[1], a.count, a.indices, a.first], [a.count.div_ceil(64), 1, 1], &t);
+        }
+    }
+    if let (Some(one), false) = (one, table.is_empty()) {
+        let at = core().frames().and_then(|f| f.take(table.len() as u64 * 32, 16));
+        if let Some((at, a)) = at.and_then(|at| Some((at, address(at)?))) {
+            // SAFETY: memory of this frame, ours alone, room for the table.
+            unsafe { std::ptr::copy_nonoverlapping(table.as_ptr() as *const u32, at as *mut u32, table.len() * 8) };
+            c.run("visible decals", one, &[a[0], a[1]], [most, table.len() as u32, 1], &touches);
+        } else {
+            crate::error!("native: no memory for a frame's table of decals");
         }
     }
     c.barrier();
