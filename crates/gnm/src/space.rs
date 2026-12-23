@@ -154,6 +154,14 @@ impl Space {
         unsafe { p.as_ref() }.is_some_and(|r| matches!(r.twin, Twin::Shared | Twin::Same) || self.mirrored(address).is_some())
     }
 
+    /// Whether an address lies in memory the card has a copy of, page by page, of what the processor wrote (the card's kind of the game's): what the
+    /// card writes there itself is gone as soon as the processor writes anything in the same page.
+    pub fn patchy(&self, address: u64) -> bool {
+        let p = self.windows[(address >> 32) as usize % shaders::WINDOWS as usize].load(Acquire);
+        // SAFETY: regions live as long as the program.
+        unsafe { p.as_ref() }.is_some_and(|r| matches!(r.twin, Twin::Where(_)) && address.wrapping_sub(r.base) < r.buffer.size && self.mirrored(address).is_none())
+    }
+
     /// The buffer that holds an address, and where in it.
     #[inline]
     pub fn find(&self, address: u64) -> Option<(&'static Buffer, u64)> {

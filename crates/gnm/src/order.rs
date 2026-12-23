@@ -183,6 +183,13 @@ impl<'a> Reader<'a> {
             }
         }
         out.extend_from_slice(&tape.touches[s.own.0 as usize..s.own.1 as usize]);
+        for t in &out[first..] {
+            if let Touch::Memory { from, to, how } = *t {
+                if how != How::Read && to != u64::MAX && self.core.space.patchy(from) {
+                    crate::watch::astray(s.program.map_or(0, |p| p.code), from, to);
+                }
+            }
+        }
         if let What::Indirect { address, .. } = s.what {
             out.push(Touch::Memory { from: address, to: address + 12, how: How::Read });
         }

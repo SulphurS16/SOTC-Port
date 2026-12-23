@@ -174,3 +174,27 @@ pub fn take_before(name: &str) -> Option<Before> {
     }
     None
 }
+
+// --- Where the card's writes don't last -------------------------------------------------------------------------------------------
+
+/// Steps that wrote into memory whose copy on the card is made anew page by page from the processor's (`Space::patchy`): by program and place, up
+/// to where, how often.
+static ASTRAY: Mutex<std::collections::BTreeMap<(u64, u64), (u64, u64)>> = Mutex::new(std::collections::BTreeMap::new());
+
+/// Noted, and said the first time. The grass's table was lost that way until 2026-12-23: right for two frames after it was made, then nothing, and
+/// the plants stayed behind where the camera had been then.
+pub fn astray(program: u64, from: u64, to: u64) {
+    let mut l = ASTRAY.lock();
+    if l.len() > 4096 {
+        return;
+    }
+    let x = l.entry((program, from)).or_insert((to, 0));
+    (x.0, x.1) = (x.0.max(to), x.1 + 1);
+    if x.1 == 1 {
+        gpu::say(1, &format!("the card writes where its memory is made anew from the processor's: a program {program:016x} at {from:#x}, {} bytes", to - from));
+    }
+}
+/// (`native astray`) all of them: where, and what there is to say.
+pub fn strays() -> Vec<(u64, String)> {
+    ASTRAY.lock().iter().map(|((p, a), (to, n))| (*a, format!("{p:016x} at {a:#x}, {} bytes, {n} times", to - a))).collect()
+}

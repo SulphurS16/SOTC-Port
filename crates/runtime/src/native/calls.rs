@@ -10,7 +10,7 @@ use gnm::context::{COMPUTE, PIXEL, VERTEX};
 use gnm::programs::Program;
 use gnm::{Context, Slot};
 use parking_lot::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering::*};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::*};
 
 /// Where our context's pointer lies in the game's.
 const PLACE: u64 = 0x4B78;
@@ -164,13 +164,25 @@ extern "sysv64" fn init(ctx: u64, commands: u64, bytes: u32, tables: u64, table_
 /// A job the console runs on one of its compute queues asks for a list of such a queue (`RunFunctionAsRenderJob` 0xc12a0, with what
 /// the job is told). It gets none, as with `enableAsyncCompute` 0, and goes on in its caller's list, whose rest is the job's alone:
 /// the caller is given a new one. The frame builder may still take it to the card's own queue beside the first (`gnm::tape`).
+///
+/// What such a job knows of the view: on the console it reads the block where the processor wrote it, in the frame's own memory (+0xE0 of what it is
+/// told), not the one place the card copies each view's to before that view is drawn (+0x98): its queue doesn't go with the drawing. It is given that
+/// one here too.
 extern "sysv64" fn compute_list(_backend: u64, params: u64) -> u64 {
     // SAFETY: what a render job is told begins with the engine's context.
-    if let Some(c) = of(unsafe { rd(params) }) {
-        c.beside();
+    unsafe {
+        let own: u64 = rd(params + 0xE0);
+        if own != 0 && OWN_VIEW.load(Relaxed) {
+            wr(params + 0x98, own);
+        }
+        if let Some(c) = of(rd(params)) {
+            c.beside();
+        }
     }
     0
 }
+/// (`native viewblock shared|own`, to compare.)
+pub static OWN_VIEW: AtomicBool = AtomicBool::new(true);
 
 extern "sysv64" fn submit(ctx: u64, _frame: u64) -> i32 {
     frame::submit(ctx);

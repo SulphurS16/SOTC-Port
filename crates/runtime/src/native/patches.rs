@@ -1,16 +1,29 @@
 //! Which patches of grass and small plants the frame uses (`native patches 1`, `SOTC_PATCHES=1`): a line in the log whenever one comes or goes, with
 //! what decides it (0xd9cf0, 0x196130): how far its box is from the camera and how far it is meant to reach, whether the scene has held it for long,
 //! and how many of the 128 groups all of them together may have are taken.
-use super::patch::{own, rd};
+//!
+//! And what the card made of them, frame by frame, into `patches.txt` of the run's folder: the scene's time, how many bundles of 64 plants it set
+//! out (0xb8 of the engine's object; there is room for 32,768), how many plants it placed for all views together (0x130; 98,304), the counts of its
+//! views (0x158), and of each kind of plant (0x130 again, from its second word on); then, group by group, how many bundles were set out (0xB8, from
+//! its second word on), how many the placement was told to work on (0x338, four words each from the 16th on) and where they begin (0xE0); and the first four words of the grass's
+//! table, which say of how many groups (the context's +0x68). `native patches where`: where each of the next frame's plants
+//! stands (0x2C0: 80 bytes each, its place first), into `plants_<time>.txt`, behind the place of the camera and that of the last table's making.
+use super::core;
+use super::patch::{own, rd, wr};
+use gnm::gpu::{Access, Buffer, Submission};
 use parking_lot::Mutex;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::io::Write;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::mpsc;
 
 own! {
     choose(also): 0xd9cf0, fn(u64, u64) -> u64, choose;
 }
 
 pub static TELL: AtomicBool = AtomicBool::new(false);
+/// (`native patches again`) the next frame makes its table anew, as if a patch had come (0xdfcf0).
+pub static AGAIN: AtomicBool = AtomicBool::new(false);
 
 #[derive(Default)]
 struct Seen {
@@ -41,16 +54,119 @@ unsafe fn words(patch: u64, eye: [f32; 3], zoom: f32) -> String {
     format!("{:08x} {far}, reaches {:.0} m, {groups} groups, bits {:x} {:x}", rd::<u32>(patch + 0x1b8), rd::<f32>(patch + 0x40) * zoom, rd::<u32>(patch + 0x28), rd::<u16>(patch + 0x3c))
 }
 
+/// The plants themselves, 80 bytes each; as many as are written out.
+const PLANTS: (u64, u64) = (0x2C0, 80);
+const MOST: u64 = 40_000;
+pub static WHERE: AtomicBool = AtomicBool::new(false);
+/// The camera of the newest frame and of the one that made the table last, and when that was.
+static EYES: Mutex<([f32; 3], [f32; 3], f32)> = Mutex::new(([0.0; 3], [0.0; 3], 0.0));
+
+/// The card's counters: where they are in the engine's object (buffers' descriptions), and how many words each has.
+const COUNTERS: [(u64, u64); 6] = [(0xB8, 129), (0x130, 65), (0x158, 8), (0x338, 16 + 4 * 32), (0xE0, 33), (TABLE, 4)];
+const TABLE: u64 = 0x68;
+static SYSTEM: AtomicU64 = AtomicU64::new(0);
+/// The newest frame's time (its bits, an f64's), and copies recorded and not yet handed over.
+static TIME: AtomicU64 = AtomicU64::new(0);
+type Copy = (f64, Vec<Buffer>);
+static TAKEN: Mutex<Option<Copy>> = Mutex::new(None);
+static TO: Mutex<Option<mpsc::Sender<(u64, Copy)>>> = Mutex::new(None);
+
+/// At a frame's end: copies of its counters, recorded into `l`.
+pub fn take(l: &mut Vec<Submission>) {
+    let system = SYSTEM.load(Relaxed);
+    if !TELL.load(Relaxed) || system == 0 {
+        return;
+    }
+    let mut c = match core().g.commands() {
+        Ok(c) => c,
+        Err(_) => return,
+    };
+    c.buffers(Access::All, Access::CopyFrom);
+    c.barriers();
+    let mut out = vec![];
+    for (at, words) in COUNTERS {
+        // SAFETY: the engine's own object, which stays while the game runs.
+        let v: [u32; 2] = unsafe { rd(if at == TABLE { rd::<u64>(system + 0x10) + at } else { system + at }) };
+        let address = v[0] as u64 | (v[1] as u64 & 0xFFF) << 32;
+        let (Some((b, from)), Ok(back)) = (core().space.find(address), core().g.readback_buffer(words * 4)) else { return };
+        c.copy_buffer(b, from, &back, 0, words * 4);
+        out.push(back);
+    }
+    if WHERE.swap(false, Relaxed) {
+        // SAFETY: as above.
+        let v: [u32; 2] = unsafe { rd(system + PLANTS.0) };
+        let address = v[0] as u64 | (v[1] as u64 & 0xFFF) << 32;
+        if let (Some((b, from)), Ok(back)) = (core().space.find(address), core().g.readback_buffer(MOST * PLANTS.1)) {
+            c.copy_buffer(b, from, &back, 0, (MOST * PLANTS.1).min(b.size - from));
+            out.push(back);
+        }
+    }
+    c.buffers(Access::CopyTo, Access::All);
+    l.push(c.finish());
+    *TAKEN.lock() = Some((f64::from_bits(TIME.load(Relaxed)), out));
+}
+
+/// What `take` recorded went to the card with submission `n` (0: it didn't).
+pub fn handed(n: u64) {
+    let Some(copy) = TAKEN.lock().take().filter(|_| n != 0) else { return };
+    let mut to = TO.lock();
+    let to = to.get_or_insert_with(|| {
+        let (a, b) = mpsc::channel::<(u64, Copy)>();
+        std::thread::spawn(move || {
+            let Some(mut f) = crate::run_dir().and_then(|d| std::fs::File::create(d.join("patches.txt")).ok()).map(std::io::BufWriter::new) else { return };
+            for (n, (time, copies)) in b {
+                if !core().g.wait(n) {
+                    return;
+                }
+                // SAFETY: the card is done with them: as many words as were copied.
+                let w: Vec<&[u32]> = copies.iter().zip(COUNTERS).map(|(b, c)| unsafe { std::slice::from_raw_parts(b.ptr() as *const u32, c.1 as usize) }).collect();
+                let line = |l: &[u32]| l.iter().map(|x| x.to_string()).collect::<Vec<_>>().join(" ");
+                let told: Vec<u32> = (0..24).map(|g| w[3][16 + 4 * g]).collect();
+                let _ = writeln!(f, "{time:.6} {} {} | {} | {} | {} | {} | {} | {}", w[0][0], w[1][0], line(w[2]), line(&w[1][1..33]), line(&w[0][1..25]), line(&told), line(&w[4][..25]), line(w[5]));
+                let _ = f.flush();
+                if let (Some(b), Some(d)) = (copies.get(COUNTERS.len()), crate::run_dir()) {
+                    let (now, made, when) = *EYES.lock();
+                    let mut t = format!("{} {} {}\n{} {} {} {when}\n", now[0], now[1], now[2], made[0], made[1], made[2]);
+                    // SAFETY: the card is done with it: MOST records.
+                    let p = unsafe { std::slice::from_raw_parts(b.ptr() as *const [f32; 20], MOST as usize) };
+                    for r in p.iter().take(w[1][0] as usize) {
+                        t += &format!("{:.2} {:.2} {:.2}\n", r[0], r[1], r[2]);
+                    }
+                    let _ = std::fs::write(d.join(format!("plants_{time:.1}.txt")), t);
+                }
+            }
+        });
+        a
+    });
+    let _ = to.send((n, copy));
+}
+
 extern "sysv64" fn choose(system: u64, frame: u64) -> u64 {
     let Some(game) = own::choose() else { return 0 };
+    let again = AGAIN.swap(false, Relaxed);
+    if again {
+        // SAFETY: the engine's own object; the first word of its table's context is the hash of the patches it was made for.
+        unsafe { wr(rd::<u64>(system + 0x10), 0u32) };
+    }
     let r = game(system, frame);
     if !TELL.load(Relaxed) {
         return r;
     }
+    SYSTEM.store(system, Relaxed);
     // SAFETY: what the engine's function has just gone through: the system's list and constants, the frame's scene.
     unsafe {
         let (scene, constants): (u64, u64) = (rd(frame + 0x10), rd(system + 0x28));
         let (time, eye, zoom): (f32, [f32; 3], f32) = (rd::<f64>(scene + 0xD68) as f32, rd(constants + 0x170), rd(constants + 0xc));
+        TIME.store(rd::<u64>(scene + 0xD68), Relaxed);
+        {
+            static MADE: Mutex<u32> = Mutex::new(0);
+            let hash: u32 = rd(rd::<u64>(system + 0x10));
+            let mut e = EYES.lock();
+            e.0 = eye;
+            if again || std::mem::replace(&mut *MADE.lock(), hash) != hash {
+                (e.1, e.2) = (eye, time);
+            }
+        }
         let (all, used) = (list(scene + 0x100), list(system + 0x48));
         let mut s = SEEN.lock();
         let s = s.get_or_insert_default();

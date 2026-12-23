@@ -168,6 +168,10 @@ pub fn control(line: &str) {
             gnm::trail::WHOLE.fetch_add(2, Relaxed);
             ORDER.store(3, Relaxed);
         }
+        // viewblock own|shared: which block of the view jobs for a compute queue read (`calls::compute_list`).
+        Some("viewblock") => super::calls::OWN_VIEW.store(w.next() != Some("shared"), Relaxed),
+        // ordering 0|1: compute work in the game's own order, or on levels (`gnm::order`).
+        Some("ordering") => gnm::tape::AS_IT_IS.store(w.next() == Some("0"), Relaxed),
         // What every thread does over a few frames, into timeline.txt.
         Some("timeline") => super::timeline::take(w.next().and_then(|v| v.parse().ok()).unwrap_or(80), false),
         Some("jobs") => super::timeline::take(w.next().and_then(|v| v.parse().ok()).unwrap_or(80), true),
@@ -235,10 +239,17 @@ pub fn control(line: &str) {
         }
         // camera 0|1: its shakes, its dragging and its limits as the game has them, or by time (`camera`).
         Some("camera") => super::camera::MENDED.store(w.next() != Some("0"), std::sync::atomic::Ordering::Relaxed),
+        // astray: which steps of the card write into memory whose copy is made anew from the processor's (`gnm::watch::astray`).
+        // (With `SOTC_NATIVE_CHECK=1` also who made the buffer there.)
+        Some("astray") => gnm::watch::strays().iter().for_each(|(a, l)| crate::info!("native: astray {l}; {}", super::buffers::whose(*a).unwrap_or_default())),
         // smear 0|1: a picture's blur as long as this one frame makes it, or as the last 1/30 s does (`camera`).
         Some("smear") => super::camera::EVEN.store(w.next() != Some("0"), std::sync::atomic::Ordering::Relaxed),
         // patches 1|0: which patches of grass each frame uses, when that changes (`patches`).
-        Some("patches") => super::patches::TELL.store(w.next() != Some("0"), std::sync::atomic::Ordering::Relaxed),
+        Some("patches") => match w.next() {
+            Some("again") => super::patches::AGAIN.store(true, Relaxed),
+            Some("where") => super::patches::WHERE.store(true, Relaxed),
+            n => super::patches::TELL.store(n != Some("0"), Relaxed),
+        },
         // angles 0|1: small turns as the game cuts them, or whole (`angles`).
         Some("angles") => super::angles::MENDED.store(w.next() != Some("0"), std::sync::atomic::Ordering::Relaxed),
         // pictures 1|0|cameras: the run's check of its own pictures (`watching`); every picture's camera into a file.
@@ -407,6 +418,7 @@ static FETCH: Mutex<Vec<(u64, u32)>> = Mutex::new(Vec::new());
 static FETCHED: Mutex<Vec<(u64, u32, Arc<Buffer>)>> = Mutex::new(Vec::new());
 
 pub fn take(l: &mut Vec<Submission>) -> Vec<Taken> {
+    super::patches::take(l);
     for (a, n) in std::mem::take(&mut *FETCH.lock()) {
         let Some((b, at)) = core().space.find(a) else {
             crate::warn!("native: fetch {a:#x}: no memory of the card's there");
@@ -505,6 +517,7 @@ fn small(v: u32, m: u32) -> f32 {
 
 /// Writes the pictures once the card has done the submission: `<name>.png`, and a line with the least and largest number.
 pub fn save(l: Vec<Taken>, submission: u64) {
+    super::patches::handed(submission);
     let fetched = std::mem::take(&mut *FETCHED.lock());
     if !fetched.is_empty() {
         std::thread::spawn(move || {

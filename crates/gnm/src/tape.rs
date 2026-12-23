@@ -12,6 +12,7 @@ use shaders::Touch;
 use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
 /// After as many draws a list says how things stand.
 const PIECE: u32 = 200;
@@ -756,11 +757,13 @@ fn share_size() -> usize {
     *N.get_or_init(|| std::env::var("SOTC_SHARE").ok().and_then(|v| v.parse().ok()).unwrap_or(SHARE))
 }
 
-/// Whether compute work is put into a new order (`SOTC_NATIVE_ORDER=0`: as the game has it).
+/// Whether compute work is put into a new order (`SOTC_NATIVE_ORDER=0`, `native ordering 0|1`: as the game has it).
 fn ordering() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("SOTC_NATIVE_ORDER").map_or(true, |v| v != "0"))
+    *ON.get_or_init(|| std::env::var("SOTC_NATIVE_ORDER").map_or(true, |v| v != "0")) && !AS_IT_IS.load(Relaxed)
 }
+/// (`native ordering 0`) compute work in the game's own order, to compare within a run.
+pub static AS_IT_IS: AtomicBool = AtomicBool::new(false);
 
 /// A frame's commands, made as its lists come: what is whole is made at once, on several threads; compute work that may go on in
 /// the next list waits for it. So after the flip only the last lists are left to make.

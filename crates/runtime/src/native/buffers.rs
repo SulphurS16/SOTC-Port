@@ -31,6 +31,14 @@ fn moving() -> bool {
 /// was missed shows in the log: `touched`.)
 const STILL_WRITTEN: [(u32, u32); 1] = [(0x192880, 0x192970)];
 
+/// Functions whose buffers the card fills by copies, though they say nothing of it: the table of the grass (0xdfae0; 0xdfcf0 has it copied anew
+/// whenever a patch of plants comes or goes). Left among what the processor writes, it was gone two frames later: that memory goes to the card
+/// page by page as the processor has it, zeros where only the card had written. Then the two programs that share out the plants' bundles
+/// (0961f32cde7dac69, 4e0c704a07bf0744: as many groups as the table says) did nothing any more, the placing went on with the shares of the frame the
+/// table was made in, and the plants dwindled as the camera left that place, until the next patch came: what the owner had seen on rides on
+/// 2026-12-21. (The other such copies are used up within their frame, or have their pages to themselves: `native astray`, 2026-12-23.)
+const CARD_FILLS: [(u32, u32); 1] = [(0xdfae0, 0xdfca0)];
+
 /// Those that stay in the processor's memory, by who makes them: how many, how much in all, the largest (`native makers`).
 static OTHERS: Mutex<BTreeMap<(u32, u32, u32), (u64, u64, u64)>> = Mutex::new(BTreeMap::new());
 pub fn makers() {
@@ -105,7 +113,7 @@ extern "sysv64" fn create(buffer: u64, kind: u32, stride: u32, count: u32, flags
     let Some(f) = own::create() else { return };
     let from = from.wrapping_sub(base()) as u32;
     let bytes = stride as u64 * count as u64;
-    if moving() && !STILL_WRITTEN.iter().any(|r| (r.0..r.1).contains(&from)) && flags & (READ_BACK | PER_FRAME | BORROWED) == 0 && (data != 0 || flags & (WRITTEN | ARGUMENTS) != 0) && bytes != 0 {
+    if moving() && !STILL_WRITTEN.iter().any(|r| (r.0..r.1).contains(&from)) && flags & (READ_BACK | PER_FRAME | BORROWED) == 0 && (data != 0 || flags & (WRITTEN | ARGUMENTS) != 0 || CARD_FILLS.iter().any(|r| (r.0..r.1).contains(&from))) && bytes != 0 {
         let c = super::core();
         // (Types 24 and 25: indices.)
         if let Some(a) = if matches!(kind, 24 | 25) { c.arena.take_indices(&c.space, bytes) } else { c.arena.take(&c.space, bytes) } {
