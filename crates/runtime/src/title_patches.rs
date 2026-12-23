@@ -408,9 +408,11 @@ const KNOWN_EBOOT: (u64, u64) = (65_314_052, 0x38c4_4ec7_6dd4_d56f);
 /// the next frame, and the render thread then waits on +0x20 for ever, with the main thread behind it waiting for a "done"
 /// no job will set. On the console the render thread has its own core; on a loaded PC this froze the game once, right
 /// after a cutscene was skipped into a fight (run 20261223-031903: the render thread at 0xbd90d, the main thread at
-/// 0xbd0d3, both events clear, no job queued or waiting, every worker idle, the card idle). The wait is redundant: the
-/// job's counter, waited for next, reaches zero only after the job function has returned, so after it set +0x20. The
-/// call is made a no-op; nothing else changes.
+/// 0xbd0d3, both events clear, no job queued or waiting, every worker idle, the card idle). The job's counter, waited for
+/// next, reaches zero only after the job function has returned, so after it set +0x20; but that wait spins when the caller
+/// isn't a fiber (0x35590: `usleep(1)`, a yield here, between looks), so leaving the event's wait out had the render thread
+/// spin through every render job. Now the call goes to `handoff_wait`: the event waited for in slices of 1 ms, done as soon
+/// as it is set or the counter has run out. Nothing else changes.
 const HANDOFF_WAIT: (usize, [u8; 13]) = (0xbd903, [0x48, 0x8b, 0x7c, 0x24, 0x20, 0xe8, 0x93, 0xdb, 0xf7, 0xff, 0x49, 0x8b, 0x3f]);
 
 fn patch_render_handoff(p: &mut Patcher) {
@@ -431,9 +433,59 @@ fn patch_render_handoff(p: &mut Patcher) {
     if std::env::var("SOTC_HANDOFF_WAIT").is_ok_and(|v| v == "1") {
         return crate::warn!("render thread: the game's wait for the render job's end event kept (SOTC_HANDOFF_WAIT=1, a test)");
     }
-    // (The call: five bytes after the argument's load; a five-byte no-op in its place.)
-    p.image[at + 5..at + 10].copy_from_slice(&[0x0f, 0x1f, 0x44, 0x00, 0x00]);
-    crate::info!("render thread: its redundant wait for the render job's end event left out (+{:#x})", at + 5);
+    // (The call, five bytes after the argument's load, goes to a trampoline that passes the job's counter along.)
+    let t = p.next_trampoline();
+    let code = match handoff_code(t) {
+        Ok(c) => c,
+        Err(e) => return crate::warn!("render thread: its wait for the render job's end left as it is: {e}"),
+    };
+    let Some(placed) = p.emit_trampoline(&code) else { return crate::warn!("render thread: no room for its wait's trampoline") };
+    let call = at + 5;
+    let rel = placed as i64 - (p.base as i64 + call as i64 + 5);
+    let Ok(rel) = i32::try_from(rel) else { return crate::warn!("render thread: its wait's trampoline out of reach") };
+    p.image[call] = 0xE8;
+    p.image[call + 1..call + 5].copy_from_slice(&rel.to_le_bytes());
+    crate::info!("render thread: its wait for the render job's end can't be missed any more (+{call:#x} -> {placed:#x})");
+}
+
+/// Run by the render thread in place of the game's wait for the render job's end event (+0x20): `event` is that event, `counter`
+/// where the job's counter lies. The event waited for in slices of 1 ms; done when it is set, or once the counter has run out
+/// (the job has ended though the main thread has cleared the event again for the next frame).
+extern "sysv64" fn handoff_wait(event: u64, counter: u64) {
+    // SAFETY: the game's event (its flag first) and the render thread's own variable holding its counter, as its code reads them.
+    unsafe {
+        let flag = *(event as *const u64);
+        let counter = *(counter as *const u64);
+        loop {
+            if counter == 0 || std::ptr::read_volatile(counter as *const i64) == 0 {
+                return;
+            }
+            let mut timeout: u32 = 1000;
+            // (All of the pattern, no clearing: the main thread clears it, as for the game's own wait.)
+            if crate::hle::kernel::sync::sceKernelWaitEventFlag::body(flag, 1, 1, std::ptr::null_mut(), &mut timeout) == 0 {
+                return;
+            }
+        }
+    }
+}
+
+/// The trampoline the render thread's call goes to (rdi = the event, as the game loaded it; the job's counter variable at
+/// [rsp + 0xb8] of the caller, [rsp + 0xc0] here): calls `handoff_wait` on an aligned stack and returns.
+fn handoff_code(at: u64) -> Result<Vec<u8>, String> {
+    use iced_x86::code_asm::*;
+    let ef = |e: IcedError| e.to_string();
+    let mut a = CodeAssembler::new(64).map_err(ef)?;
+    a.lea(rsi, ptr(rsp + 0xc0)).map_err(ef)?;
+    a.mov(rax, rsp).map_err(ef)?;
+    a.and(rsp, -16i32).map_err(ef)?;
+    a.push(rax).map_err(ef)?;
+    a.sub(rsp, 8i32).map_err(ef)?;
+    a.mov(rax, handoff_wait as usize as u64).map_err(ef)?;
+    a.call(rax).map_err(ef)?;
+    a.add(rsp, 8i32).map_err(ef)?;
+    a.pop(rsp).map_err(ef)?;
+    a.ret().map_err(ef)?;
+    a.assemble(at).map_err(ef)
 }
 
 static HANDOFF_DELAY_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
