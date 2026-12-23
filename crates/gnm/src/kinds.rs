@@ -86,3 +86,23 @@ pub fn tell() -> Vec<String> {
     }
     v
 }
+
+/// The textures a draw's or dispatch's program looks at, by name, and those it writes, for the step list (`trail`). Slow.
+pub fn names(core: &Core, p: &'static Program, user: &[u32]) -> String {
+    static KNOWN: Mutex<BTreeMap<usize, &'static [shaders::Named]>> = Mutex::new(BTreeMap::new());
+    static CALLED: Mutex<BTreeMap<u32, String>> = Mutex::new(BTreeMap::new());
+    let Some(s) = core.programs.shader(p) else { return String::new() };
+    let l = *KNOWN.lock().entry(p as *const Program as usize).or_insert_with(|| Box::leak(shaders::Named::of(&p.source, &s.images).into_boxed_slice()));
+    let tables = core.tables();
+    let read = |a: u64| tables.word(a);
+    let mut out = [Vec::new(), Vec::new()];
+    for x in l {
+        let n = match x.number(user, &read) {
+            Some(n) => CALLED.lock().entry(n).or_insert_with(|| core.textures.called(n)).clone(),
+            None => "?".into(),
+        };
+        out[x.image.storage as usize].push(format!("{}:{n}", x.image.resource));
+    }
+    let list = |what: &str, l: &[String]| if l.is_empty() { String::new() } else { format!(" {what} [{}]", l.join(", ")) };
+    list("reads", &out[0]) + &list("writes", &out[1])
+}

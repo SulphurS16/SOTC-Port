@@ -310,6 +310,10 @@ impl Variant {
         for (n, s, c) in &self.images {
             h.words(&[*n, index(&SHAPES, s) as u32, index(&CLASSES, c) as u32]);
         }
+        // (Only where it is set: what was kept before there were any stays good.)
+        if let Some(l) = self.last {
+            h.words(&[0x4C41_5354, l as u32]);
+        }
         Some(h.0)
     }
 }

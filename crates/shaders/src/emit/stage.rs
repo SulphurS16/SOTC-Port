@@ -35,7 +35,17 @@ pub fn inputs(tr: &mut T) -> R<()> {
         }
         Stage::Pixel => {
             let fc = tr.input(tr.t.v4f, Some(BuiltIn::FragCoord), None);
-            let fcv = e(tr.b.load(tr.t.v4f, None, fc, None, []))?;
+            let mut fcv = e(tr.b.load(tr.t.v4f, None, fc, None, []))?;
+            if tr.variant.last.is_some() {
+                let row = super::memory::global(tr, crate::ROW_LAST)?;
+                for k in 0..2 {
+                    let x = e(tr.b.composite_extract(tr.t.u32, None, row, [k]))?;
+                    let x = e(tr.b.bitcast(tr.t.f32, None, x))?;
+                    let p = e(tr.b.composite_extract(tr.t.f32, None, fcv, [k]))?;
+                    let p = e(tr.b.f_mul(tr.t.f32, None, p, x))?;
+                    fcv = e(tr.b.composite_insert(tr.t.v4f, None, p, fcv, [k]))?;
+                }
+            }
             let addr = if tr.spec.ps_input_addr == 0 { 0x2 } else { tr.spec.ps_input_addr };
             let mut vg = 0u32;
             for bit in 0..16 {

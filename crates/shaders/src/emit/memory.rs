@@ -69,7 +69,7 @@ fn declare_type(tr: &mut T, op: spirv::Op, operands: Vec<Operand>) -> Word {
 /// The globals' block and the user registers (push constants).
 pub fn declare(tr: &mut T) -> R<()> {
     let u = tr.t.u32;
-    let n = tr.u(GLOBALS_ROWS);
+    let n = tr.u(GLOBALS_ROWS + if tr.variant.last.is_some() { 2 } else { 0 });
     let arr = declare_type(tr, spirv::Op::TypeArray, vec![Operand::IdRef(tr.t.v4u), Operand::IdRef(n)]);
     tr.b.decorate(arr, Decoration::ArrayStride, [Operand::LiteralBit32(16)]);
     let st = declare_type(tr, spirv::Op::TypeStruct, vec![Operand::IdRef(arr)]);

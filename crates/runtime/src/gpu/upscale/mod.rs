@@ -109,6 +109,12 @@ pub fn chosen() -> bool {
     Method::from_setting(crate::config::settings().anti_aliasing) != Method::Game || std::env::var("SOTC_UPSCALER").is_ok()
 }
 
+/// Whether any vendor's library lies in the upscalers folders: the native renderer's device is made for them then (a quarter of a
+/// second), so that the player can choose one while playing.
+pub fn any() -> bool {
+    ["nvngx_dlss.dll", "amd_fidelityfx_upscaler_vk.dll", "libxess.dll"].iter().any(|n| folders().iter().any(|d| d.join(n).is_file()))
+}
+
 /// The native renderer's device for the upscalers (once, before their first use).
 pub fn use_device(v: Vkx) {
     if VKX.set(v).is_err() {
@@ -505,6 +511,9 @@ pub struct Inputs {
     pub exposure: vk::DescriptorBufferInfo,
     pub exposure_index: u32,
     pub output_view: vk::ImageView,
+    /// Upscaling with the native renderer: the picture at the screen's size, which the frame's last steps go on with, and its size
+    /// (`native::taa`); the title's output then gets it brought down.
+    pub large: Option<(vk::ImageView, (u32, u32))>,
 }
 
 /// What a vendor upscaler gets each frame.
@@ -625,10 +634,12 @@ unsafe fn kernel(words: &[u32], bindings: &[vk::DescriptorType], push: u32) -> R
 struct Kernels {
     depth: Kernel,
     fixup: Kernel,
+    picture: Kernel,
 }
 
 struct Images {
-    size: (u32, u32),
+    /// The render size and the upscaler's output's.
+    size: ((u32, u32), (u32, u32)),
     depth: Own,
     output: Own,
     /// Not yet in GENERAL layout.
@@ -683,7 +694,7 @@ pub fn record(cmd: vk::CommandBuffer, i: Inputs) -> bool {
         return true;
     }
     // (The title's TAA until the backend is made on a thread of its own: `ready_for`.)
-    if !ready_for(i.size) {
+    if !ready_for(i.size, i.size) {
         return false;
     }
     unsafe { REC.cmd_external(cmd, move |cb| run(cb, m, &i, jitter)) };
@@ -772,11 +783,11 @@ fn take_made(m: Method, k: Key) -> Option<Box<dyn Backend>> {
     if g.1.as_ref().is_some_and(|x| x.0 == m && x.1 == k) { g.1.take().map(|x| x.2) } else { None }
 }
 
-/// Whether the chosen method's backend for the native anti-aliasing at `size` is made (the native renderer, at the game's TAA):
-/// if not, it is begun on a thread of its own, once, and the game's own anti-aliasing runs meanwhile.
-pub fn ready_for(size: (u32, u32)) -> bool {
+/// Whether the chosen method's backend from `size` to `output` is made (the native renderer, at the game's TAA; the same size:
+/// native anti-aliasing): if not, it is begun on a thread of its own, once, and the game's own anti-aliasing runs meanwhile.
+pub fn ready_for(size: (u32, u32), output: (u32, u32)) -> bool {
     let m = method();
-    let k = Key { render: size, output: size, ldr: false };
+    let k = Key { render: size, output, ldr: false };
     if IN_USE.load(Ordering::Relaxed) == code(m, k) {
         return true;
     }
@@ -822,10 +833,11 @@ pub fn ready_for(size: (u32, u32)) -> bool {
 }
 
 /// The native renderer, where the game's TAA would have run: the chosen upscaler's frame into `cb` (`native::taa`), with the
-/// jitter the game had stored when it recorded the dispatch (`capture`). If the method was given up since, the scene as it is.
-pub fn run_native(cb: vk::CommandBuffer, i: &Inputs, ndc: u64) {
-    if wanted() {
-        run(cb, method(), i, jitter_px_of(ndc, i.size));
+/// jitter the game had stored when it recorded the dispatch (`capture`) and the method that was ready then (`m`: the player may have
+/// chosen another since, which isn't made yet). If that one was given up since, the scene as it is.
+pub fn run_native(cb: vk::CommandBuffer, m: Method, i: &Inputs, ndc: u64) {
+    if FAILED.load(Ordering::Relaxed) & (1 << m as u8) == 0 {
+        run(cb, m, i, jitter_px_of(ndc, i.size));
     } else {
         let mut g = STATE.lock();
         let st = g.get_or_insert_with(State::default);
@@ -946,13 +958,15 @@ impl State {
             let s = vk::DescriptorType::SAMPLED_IMAGE;
             let depth = unsafe { kernel(&gcn::translate::kernels::depth_copy_cs(), &[s, vk::DescriptorType::STORAGE_IMAGE], 8)? };
             let fixup = unsafe { kernel(&gcn::translate::kernels::upscale_fixup_cs(), &[s, s, vk::DescriptorType::STORAGE_BUFFER, vk::DescriptorType::STORAGE_IMAGE], 20)? };
-            self.kernels = Some(Kernels { depth, fixup });
+            let words: Vec<u32> = include_bytes!("../../native/programs/picture.spv").chunks_exact(4).map(|b| u32::from_le_bytes(b.try_into().unwrap())).collect();
+            let picture = unsafe { kernel(&words, &[s, s, vk::DescriptorType::STORAGE_BUFFER, vk::DescriptorType::STORAGE_IMAGE], 28)? };
+            self.kernels = Some(Kernels { depth, fixup, picture });
         }
         Ok(self.kernels.as_ref().unwrap())
     }
 
-    fn images(&mut self, cb: vk::CommandBuffer, size: (u32, u32)) -> Result<(), String> {
-        if self.images.as_ref().is_some_and(|i| i.size == size) {
+    fn images(&mut self, cb: vk::CommandBuffer, size: (u32, u32), out: (u32, u32)) -> Result<(), String> {
+        if self.images.as_ref().is_some_and(|i| i.size == (size, out)) {
             return Ok(());
         }
         if let Some(old) = self.images.take() {
@@ -964,14 +978,14 @@ impl State {
             old.output.destroy();
         }
         let depth = Own::new(size.0, size.1, vk::Format::R32_SFLOAT)?;
-        let output = match Own::new(size.0, size.1, vk::Format::R16G16B16A16_SFLOAT) {
+        let output = match Own::new(out.0, out.1, vk::Format::R16G16B16A16_SFLOAT) {
             Ok(o) => o,
             Err(e) => {
                 depth.destroy();
                 return Err(e);
             }
         };
-        self.images = Some(Images { size, depth, output, fresh: true });
+        self.images = Some(Images { size: (size, out), depth, output, fresh: true });
         self.layouts(cb);
         Ok(())
     }
@@ -1062,21 +1076,31 @@ impl State {
 
     fn run(&mut self, cb: vk::CommandBuffer, m: Method, i: &Inputs, jitter: (f32, f32)) -> Result<(), String> {
         let (w, h) = i.size;
+        let to = i.large.map_or(i.size, |l| l.1);
+        let key = Key { render: i.size, output: to, ldr: false };
         self.kernels()?;
-        self.images(cb, i.size)?;
-        let mut reset = self.backend(m, Key { render: i.size, output: i.size, ldr: false })?;
+        self.images(cb, i.size, to)?;
+        let mut reset = self.backend(m, key)?;
         let (dt_ms, stale) = self.timing();
         reset |= stale;
         self.depth_copy(cb, i)?;
         let im = self.images.as_ref().unwrap();
-        let f = Frame { color: &i.color, mv: &i.mv, depth: &im.depth.img, output: &im.output.img, size: i.size, out_size: i.size, jitter, mv_scale: Self::mv_scale(i.size), reset, dt_ms };
+        let f = Frame { color: &i.color, mv: &i.mv, depth: &im.depth.img, output: &im.output.img, size: i.size, out_size: to, jitter, mv_scale: Self::mv_scale(i.size), reset, dt_ms };
         let out = im.output.img.view;
         let (_, _, b) = self.backend.as_mut().unwrap();
         b.evaluate(cb, &f)?;
         barrier(cb);
-        self.fixup(cb, out, i, 3)?;
+        match i.large {
+            Some((large, size)) => {
+                self.picture(cb, (out, to), (large, size), i, false)?;
+                self.picture(cb, (out, to), (i.output_view, i.size), i, true)?;
+                barrier(cb);
+            }
+            None => self.fixup(cb, out, i, 3)?,
+        }
         if self.frames <= 3 || self.frames % 3600 == 0 {
-            crate::info!("upscaler: {} frame {} at {w}x{h}, jitter ({:.3}, {:.3}) px{}", m.name(), self.frames, jitter.0, jitter.1, if reset { ", history reset" } else { "" });
+            let up = if i.large.is_some() { format!(" to {}x{}", to.0, to.1) } else { String::new() };
+            crate::info!("upscaler: {} frame {} at {w}x{h}{up}, jitter ({:.3}, {:.3}) px{}", m.name_for(key), self.frames, jitter.0, jitter.1, if reset { ", history reset" } else { "" });
         }
         Ok(())
     }
@@ -1084,7 +1108,7 @@ impl State {
     /// Upscaling, at the TAA (`run_prepare`).
     fn prepare(&mut self, cb: vk::CommandBuffer, i: &Inputs, jitter: (f32, f32)) -> Result<(), String> {
         self.kernels()?;
-        self.images(cb, i.size)?;
+        self.images(cb, i.size, i.size)?;
         self.depth_copy(cb, i)?;
         // The motion vectors' copy (their region).
         let h = HUD.lock();
@@ -1164,10 +1188,37 @@ impl State {
         Ok(())
     }
 
+    /// A picture times the frame's exposure into another, larger or smaller (`native/programs/picture.comp`); `marked`: with the
+    /// title's per-pixel flags in the alpha. The caller waits for what comes after.
+    fn picture(&mut self, cb: vk::CommandBuffer, from: (vk::ImageView, (u32, u32)), to: (vk::ImageView, (u32, u32)), i: &Inputs, marked: bool) -> Result<(), String> {
+        let c = ctx();
+        let k = &self.kernels()?.picture;
+        let (w, h) = to.1;
+        unsafe {
+            c.device.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, k.pipeline);
+            let (a, s, e, o) = ([image_info(from.0)], [image_info(i.stencil_view)], [i.exposure], [image_info(to.0)]);
+            let wr = [
+                vk::WriteDescriptorSet::default().dst_binding(0).descriptor_type(vk::DescriptorType::SAMPLED_IMAGE).image_info(&a),
+                vk::WriteDescriptorSet::default().dst_binding(1).descriptor_type(vk::DescriptorType::SAMPLED_IMAGE).image_info(&s),
+                vk::WriteDescriptorSet::default().dst_binding(2).descriptor_type(vk::DescriptorType::STORAGE_BUFFER).buffer_info(&e),
+                vk::WriteDescriptorSet::default().dst_binding(3).descriptor_type(vk::DescriptorType::STORAGE_IMAGE).image_info(&o),
+            ];
+            c.push_desc.cmd_push_descriptor_set(cb, vk::PipelineBindPoint::COMPUTE, k.layout, 0, &wr);
+            // (Alpha's upper bits: the title's history counter, full.)
+            let pc: Vec<u8> = [w, h, from.1.0, from.1.1, i.exposure_index, marked as u32, 0xF0].iter().flat_map(|v| v.to_le_bytes()).collect();
+            c.device.cmd_push_constants(cb, k.layout, vk::ShaderStageFlags::COMPUTE, 0, &pc);
+            c.device.cmd_dispatch(cb, w.div_ceil(8), h.div_ceil(8), 1);
+        }
+        Ok(())
+    }
+
     /// The scene into the title's output without anti-aliasing (a failed
     /// upscaler's frame).
     fn plain(&mut self, cb: vk::CommandBuffer, i: &Inputs) -> Result<(), String> {
         barrier(cb);
+        if let Some(large) = i.large {
+            self.picture(cb, (i.color.view, i.size), large, i, false)?;
+        }
         self.fixup(cb, i.color.view, i, 3)
     }
 }

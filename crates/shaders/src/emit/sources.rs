@@ -42,6 +42,25 @@ pub(super) fn value(p: &Prov, user: &[u32], read: Read) -> Option<u32> {
     })
 }
 
+/// Which texture an image is, for lists of what a frame's steps read (tests): the last word of its T#, where the renderer puts its
+/// texture's number, as a draw's registers lead to it.
+pub struct Named {
+    pub image: ImageUse,
+    word: Prov,
+}
+
+impl Named {
+    pub fn number(&self, user: &[u32], read: &dyn Fn(u64) -> Option<u32>) -> Option<u32> {
+        value(&self.word, user, read)
+    }
+    /// A program's images, analysed anew: the kept translations don't say it.
+    pub fn of(p: &crate::Program, images: &[ImageUse]) -> Vec<Named> {
+        let Ok(code) = gcn::decode_program(&p.code) else { return Vec::new() };
+        let plan = gcn::analysis::analyze_ex(&code, p.user_registers(), super::memory::CODE_BASE, true);
+        images.iter().filter_map(|i| plan.resources.get(i.resource as usize).filter(|r| r.dwords.len() == 8).map(|r| Named { image: *i, word: r.dwords[7].clone() })).collect()
+    }
+}
+
 /// What a look at an image's T# finds.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Look {

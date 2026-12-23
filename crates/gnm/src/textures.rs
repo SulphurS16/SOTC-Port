@@ -41,6 +41,9 @@ pub struct Texture {
     /// Where in it the game draws what it draws at the target's beginning: x, y, and that part's size (a canvas of another shape than
     /// the picture, in its middle).
     pub part: std::sync::OnceLock<[u32; 4]>,
+    /// The size the game takes this target for, where it is larger: the finished picture, at the screen's size while everything before
+    /// it is drawn smaller (upscaling). What is drawn into it is spread over all of it (`Context::rectangle`, `programs::LAST`).
+    pub drawn_as: std::sync::OnceLock<[u32; 2]>,
 }
 
 /// Textures of files are made without this many of their largest levels, those of 1024 texels and more a side, down to 512: for
@@ -269,7 +272,7 @@ impl Textures {
         for i in slots.first..slots.first + slots.count {
             self.shown[i as usize].store(Arc::as_ptr(&image) as u64, Relaxed);
         }
-        Ok(self.keep(Texture { name: name.to_string(), image, beside, slots, _views: views, targets: Mutex::default(), use_, t, format, dropped, part: Default::default() }))
+        Ok(self.keep(Texture { name: name.to_string(), image, beside, slots, _views: views, targets: Mutex::default(), use_, t, format, dropped, part: Default::default(), drawn_as: Default::default() }))
     }
 
     /// Which image a T# with this number shows: the same for all that look at one image (and for what programs write in place of

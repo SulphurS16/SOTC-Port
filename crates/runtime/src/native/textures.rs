@@ -76,7 +76,8 @@ pub fn id(texture: u64) -> u32 {
 
 /// Gives a texture just made by the engine its native half: one of its own, or a look at its parent's. `mips`: the levels the
 /// engine asked for, where its description names fewer (a target's names the one drawn to).
-fn adopt(texture: u64, parent: Option<u32>, name: &str, use_: Option<Use>, beside: bool, mips: u32) -> u32 {
+/// `larger`: the size its image is made in instead of the engine's (`larger`).
+fn adopt(texture: u64, parent: Option<u32>, name: &str, use_: Option<Use>, beside: bool, mips: u32, larger: Option<[u32; 2]>) -> u32 {
     if texture == 0 {
         return 0;
     }
@@ -86,6 +87,10 @@ fn adopt(texture: u64, parent: Option<u32>, name: &str, use_: Option<Use>, besid
         let mut t = sharp::Texture::read(&w);
         // (The levels that compute programs fill later, the water's displacement for one, have views of their own.)
         t.last_mip = t.last_mip.max(mips.clamp(1, 16) - 1);
+        let drawn_as = [t.width, t.height];
+        if let Some([w, h]) = larger {
+            (t.width, t.height, t.pitch) = (w, h, w);
+        }
         let made = match parent {
             Some(p) => core().textures.view(name, p, t),
             None => {
@@ -102,6 +107,9 @@ fn adopt(texture: u64, parent: Option<u32>, name: &str, use_: Option<Use>, besid
             crate::error!("native: texture {name} ({}x{}, format {}/{}): {e}", t.width, t.height, t.data, t.number);
             0
         });
+        if let Some(x) = larger.and_then(|_| core().textures.get(id)) {
+            x.drawn_as.set(drawn_as).ok();
+        }
         wr(texture + TEXTURE + 28, if id == 0 { super::NO_TEXTURE } else { core().textures.number_for(id) });
         wr(texture + COLOR + 24, id);
         wr(texture + COLOR_PLAIN + 24, id);
@@ -125,7 +133,7 @@ extern "sysv64" fn create(w: u32, h: u32, depth: u32, layers: u32, mips: u32, fo
         f(w, h, depth, layers, mips, format, use_, samples, name, i.as_ptr() as u64)
     };
     // (The one depth target that compute programs write.)
-    let n = adopt(t, None, &called, None, called.contains("MainDepth_HalfRes"), mips);
+    let n = adopt(t, None, &called, None, called.contains("MainDepth_HalfRes"), mips, larger(&called, w, h));
     set_part(n, part);
     t
 }
@@ -143,6 +151,13 @@ fn over(name: &str) -> Option<([u32; 2], Option<[u32; 4]>)> {
     }
     // (Side pictures, half as wide as the canvas and a quarter as high.)
     Some(([o.canvas.0 / 2, o.canvas.1 / 4], None))
+}
+/// The finished picture, where everything before it is drawn smaller than the screen (upscaling): its image has the screen's size, while
+/// the engine goes on taking it for as large as what it drew (`gnm::textures::Texture::drawn_as`). The engine's own scaling, as its
+/// last step lays the HUD over the picture, finds it as large as the screen then.
+fn larger(name: &str, w: u32, h: u32) -> Option<[u32; 2]> {
+    let (ow, oh) = crate::gpu::vk::window::output_size();
+    (name.starts_with("kRTT_PostProcessFinal") && crate::gpu::upscale::upscaling() && (w, h) == crate::gpu::vk::window::render_size() && ow > w && oh > h).then_some([ow, oh])
 }
 fn set_part(n: u32, part: Option<[u32; 4]>) {
     if let (Some(p), Some(t)) = (part, core().textures.get(n)) {
@@ -163,7 +178,7 @@ extern "sysv64" fn from_file(stream: u64, size: u64, c: u64, heap: u64) -> u64 {
     let Some(f) = own::from_file() else { return 0 };
     let t = f(stream, size, c, heap_for_pixels(heap));
     if t != 0 {
-        let id = adopt(t, None, "a file's texture", Some(Use::File), false, 1);
+        let id = adopt(t, None, "a file's texture", Some(Use::File), false, 1, None);
         // SAFETY: the file's small levels lie in memory now; they are the ones its T# shows.
         unsafe {
             let w3: u32 = rd(t + TEXTURE + 12);
@@ -189,7 +204,7 @@ unsafe fn upload(id: u32, pixels: u64, first: u32, last: u32) -> (u64, u64) {
 extern "sysv64" fn view(parent: u64, desc: u64) -> u64 {
     let Some(f) = own::view() else { return 0 };
     let t = f(parent, desc);
-    adopt(t, Some(id(parent)), "a view", None, false, 1);
+    adopt(t, Some(id(parent)), "a view", None, false, 1, None);
     t
 }
 
@@ -222,7 +237,7 @@ extern "sysv64" fn alias(parent: u64, samples: u32, w: u32, h: u32, depth: u32) 
     l.retain(|a| a.2.strong_count() > 0);
     let known = || l.iter().find(|a| a.0 == key && core().textures.get(a.1).is_some_and(|x| std::ptr::eq(Arc::as_ptr(&x.image), a.2.as_ptr()))).map(|a| a.1);
     let shared = if same { Some(id(parent)) } else { known() };
-    let n = adopt(t, shared, &name, None, false, 1);
+    let n = adopt(t, shared, &name, None, false, 1, larger(&name, w, h));
     if let (None, Some(x)) = (shared, core().textures.get(n)) {
         l.push((key, n, Arc::downgrade(&x.image)));
     }

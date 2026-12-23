@@ -76,6 +76,14 @@ impl Space {
         }
     }
 
+    /// For the programs of a frame's last steps (`shaders::ROW_LAST`): how large the picture is drawn, as a share of the screen's size,
+    /// the number of the large picture, and the two numbers it stands in for.
+    pub fn set_last(&self, share: [f32; 2], large: u32, instead_of: [u32; 2]) {
+        for (i, v) in [share[0].to_bits(), share[1].to_bits(), large, 0, instead_of[0], instead_of[1]].into_iter().enumerate() {
+            self.word(shaders::ROW_LAST + i as u32 / 4, i as u32 % 4, v);
+        }
+    }
+
     /// What to add to the level of detail of textures (below zero: sharper, for pictures that are scaled up).
     pub fn set_lod_bias(&self, b: f32) {
         self.word(shaders::ROW_IMAGES, 1, b.to_bits());

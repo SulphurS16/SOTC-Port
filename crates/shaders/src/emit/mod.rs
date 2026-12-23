@@ -20,7 +20,7 @@ mod uniform;
 
 pub use reach::{ANY, How, Reach, Touch};
 pub use shapes::{Class, ImageUse, Shape};
-pub use sources::{Look, Source};
+pub use sources::{Look, Named, Source};
 
 use crate::program::{Parameter, Program, Stage};
 use crate::{Options, Shader, Variant};

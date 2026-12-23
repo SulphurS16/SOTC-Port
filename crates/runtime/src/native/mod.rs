@@ -128,8 +128,8 @@ pub fn start(title: Option<&str>) -> Result<(), String> {
         crate::info!("native: the translator has changed: the pipeline caches are begun again");
     }
     let kept = || if cold() || !current { Vec::new() } else { std::fs::read(&cache).unwrap_or_default() };
-    // (With a vendor's upscaler chosen, the extensions and features it needs.)
-    let ups = crate::gpu::upscale::chosen();
+    // (The extensions and features the vendors' upscalers need, where their libraries are: one may be chosen while playing.)
+    let ups = crate::gpu::upscale::chosen() || crate::gpu::upscale::any();
     let extras: Option<&dyn gnm::gpu::Extras> = if ups { Some(&crate::gpu::upscale::Extras) } else { None };
     // (`SOTC_BESIDE=1`: jobs the console runs beside its drawing in the card's own queue for that, `gnm::tape::BESIDE`.)
     let beside = std::env::var("SOTC_BESIDE").is_ok_and(|v| v == "1");
@@ -156,6 +156,11 @@ pub fn start(title: Option<&str>) -> Result<(), String> {
     CORE.set(core).map_err(|_| "started twice")?;
     // (The game's temporal anti-aliasing by an upscaler, when one is chosen.)
     gnm::context::INSTEAD.set(taa::instead).ok();
+    // (Drawn smaller than the screen: the frame's last steps are told by how much, and textures keep the detail of the screen's size.)
+    if crate::gpu::upscale::upscaling() {
+        core.space.set_last(taa::share(crate::gpu::vk::window::render_size(), crate::gpu::vk::window::output_size()), 0, [u32::MAX; 2]);
+        core.space.set_lod_bias(f32::from_bits(crate::gpu::upscale::lod_bias_bits()));
+    }
     if first() {
         crate::info!("native: a very first start (GPU_COLD=2): nothing earlier runs kept is read or added to");
     } else {

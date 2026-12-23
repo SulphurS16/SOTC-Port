@@ -22,6 +22,8 @@ use std::sync::{Arc, OnceLock};
 
 /// The game's TAA program (by the hash of its code).
 pub const PROGRAM: u64 = 0x0095_4d5f_512c_a7a4;
+/// The one that takes its place where the game's setting has it off (`r_aaMethod`): the scene passed on, no picture of an upscaler's.
+const PASSED_ON: u64 = 0x38ac_aea5_e354_b67e;
 /// Where the translator puts programs' code for the analysis (`shaders::emit::memory::CODE_BASE`).
 const CODE_BASE: u64 = 0x6C00_0000_0000;
 
@@ -142,6 +144,22 @@ mod vk_view {
     pub type Handle = ash::vk::ImageView;
 }
 
+/// How large the picture is drawn, as a share of the screen's size.
+pub fn share(size: (u32, u32), to: (u32, u32)) -> [f32; 2] {
+    [size.0 as f32 / to.0 as f32, size.1 as f32 / to.1 as f32]
+}
+
+/// The picture at the screen's size, a texture of the port's in the game's place for the frame's last draws; made once, as the game's
+/// own result is, but for its size.
+fn large(core: &gnm::Core, like: &Texture, to: (u32, u32)) -> Option<Arc<Texture>> {
+    static LARGE: OnceLock<Option<u32>> = OnceLock::new();
+    let n = (*LARGE.get_or_init(|| {
+        let t = gnm::sharp::Texture { address: 0, width: to.0, height: to.1, pitch: to.0, first_mip: 0, last_mip: 0, first_layer: 0, last_layer: 0, ..like.t };
+        core.textures.make("the picture at the screen's size", t, 1, gnm::textures::Use::Color, false).map_err(|e| crate::error!("native: {e}")).ok()
+    }))?;
+    core.textures.get(n)
+}
+
 /// The image and its sampled view, as the vendors' libraries take them.
 fn img(core: &gnm::Core, t: &Arc<Texture>) -> Option<Img> {
     let (image, format) = t.image.raw();
@@ -150,6 +168,11 @@ fn img(core: &gnm::Core, t: &Arc<Texture>) -> Option<Img> {
 
 /// At the TAA's dispatch: the upscaler in its place, when one is chosen.
 pub fn instead(c: &mut gnm::Context, p: &'static gnm::programs::Program, user: &[u32; 16], _what: &gnm::tape::What) -> bool {
+    if p.code != PROGRAM && p.code != PASSED_ON {
+        return false;
+    }
+    // (The frame's last steps take the game's own picture, until one of an upscaler's is there: below.)
+    c.core().large.store(false, Relaxed);
     if p.code != PROGRAM || !upscale::wanted() {
         return false;
     }
@@ -160,9 +183,6 @@ pub fn instead(c: &mut gnm::Context, p: &'static gnm::programs::Program, user: &
         }
         false
     };
-    if upscale::upscaling() {
-        return fail("rendering below the output size isn't in the native renderer yet: only the upscalers' native anti-aliasing".into());
-    }
     let core = c.core();
     let Some(plan) = plan(p) else { return false };
     let read = |a: u64| core.space.read(a);
@@ -184,20 +204,34 @@ pub fn instead(c: &mut gnm::Context, p: &'static gnm::programs::Program, user: &
     };
     let size = (color.t.width, color.t.height);
     // (Until the vendor's library has started and its context is made, on a thread of its own, the game's own anti-aliasing.)
-    if !upscale::ready_for(size) {
+    let to = crate::gpu::vk::window::output_size();
+    let up = upscale::upscaling() && to.0 > size.0 && to.1 > size.1;
+    if !upscale::ready_for(size, if up { to } else { size }) {
         return false;
     }
-    let i = Inputs { size, color: ci, mv: mi, depth_view: dv, stencil_view: sv, exposure, exposure_index: ((at & 15) / 4) as u32, output_view: ov };
-    let jitter = upscale::capture();
+    // Upscaling: into a picture at the screen's size, which the frame's last draws find where the game has its own: the last result
+    // or this one, which take turns (6 and 10).
+    let large = if up {
+        let Some(l) = large(core, &out, to) else { return fail("no picture at the screen's size".into()) };
+        let Some(v) = view(core, &l, Seen::Storage) else { return fail("a view couldn't be made".into()) };
+        let numbers = [6, 10].map(|i| word(plan, i, 7, user, &read).unwrap_or(u32::MAX));
+        core.space.set_last(share(size, to), l.slots.first, [numbers[0].min(numbers[1]), numbers[0].max(numbers[1])]);
+        core.large.store(true, Relaxed);
+        Some((v, to))
+    } else {
+        None
+    };
+    let i = Inputs { size, color: ci, mv: mi, depth_view: dv, stencil_view: sv, exposure, exposure_index: ((at & 15) / 4) as u32, output_view: ov, large };
+    let (jitter, method) = (upscale::capture(), upscale::method());
     static N: AtomicU64 = AtomicU64::new(0);
     if N.fetch_add(1, Relaxed) == 0 {
-        crate::info!("native: TAA: {} in its place, {}x{} ({}, {}, {}, the main depth)", upscale::method().name(), size.0, size.1, color.name, mv.name, out.name);
+        crate::info!("native: TAA: {} in its place, {}x{} to {}x{} ({}, {}, {}, the main depth)", upscale::method().vendor_name(), size.0, size.1, if up { to.0 } else { size.0 }, if up { to.1 } else { size.1 }, color.name, mv.name, out.name);
     }
     // (The textures kept until the commands are made: render targets, which live on anyway.)
     let keep = [color, mv, out, depth];
     c.instead(move |cmds| {
         let _ = &keep;
-        cmds.lend(|cb| upscale::run_native(cb, &i, jitter));
+        cmds.lend(|cb| upscale::run_native(cb, method, &i, jitter));
     });
     true
 }

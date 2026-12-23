@@ -19775,7 +19775,7 @@ impl Renderer {
             Some(ResolvedRes::Buffer(v)) => ((v.base & 15) / 4) as u32,
             _ => return fail("no exposure buffer"),
         };
-        Some(super::upscale::Inputs { size: (ct.width, ct.height), color, mv: mvi, depth_view: dv, stencil_view: sv, exposure, exposure_index, output_view: ov })
+        Some(super::upscale::Inputs { size: (ct.width, ct.height), color, mv: mvi, depth_view: dv, stencil_view: sv, exposure, exposure_index, output_view: ov, large: None })
     }
 
     /// After a traced dispatch of a compute shader with `psdebug` captures:

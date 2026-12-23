@@ -1,0 +1,46 @@
+#version 460
+#extension GL_EXT_samplerless_texture_functions : require
+// An upscaler's picture (light before exposure) as the game's last steps want it, times the frame's exposure: at its own size for those
+// that draw at the screen's, or brought down to the size the game drew at, for the steps that go on with that one (bloom, focus and
+// motion blur, all blurred and at half its size): each point the mean of all the large picture's points it covers.
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(set = 0, binding = 0) uniform texture2D picture;
+// The depth image's marks: bits 2 to 5 are what the game's own anti-aliasing leaves in the alpha for its next frame.
+layout(set = 0, binding = 1) uniform utexture2D marks;
+layout(set = 0, binding = 2) readonly buffer Exposure { float v[]; } exposure;
+layout(set = 0, binding = 3, rgba16f) uniform writeonly image2D result;
+
+layout(push_constant) uniform Told {
+    ivec2 size;     // of the result
+    ivec2 from;     // of the picture
+    uint at;        // the exposure's place in its buffer
+    uint marked;    // 1: the marks into the alpha, with `high`
+    uint high;
+} told;
+
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(p, told.size))) return;
+    vec3 c = vec3(0);
+    if (told.from == told.size) {
+        c = texelFetch(picture, p, 0).rgb;
+    } else {
+        vec2 k = vec2(told.from) / vec2(told.size);
+        vec2 a = vec2(p) * k, b = a + k;
+        ivec2 first = ivec2(a), last = min(ivec2(ceil(b)), told.from);
+        float all = 0;
+        for (int y = first.y; y < last.y; y++) {
+            for (int x = first.x; x < last.x; x++) {
+                vec2 o = min(b, vec2(x, y) + 1) - max(a, vec2(x, y));
+                float w = o.x * o.y;
+                c += w * texelFetch(picture, ivec2(x, y), 0).rgb;
+                all += w;
+            }
+        }
+        c /= max(all, 1e-6);
+    }
+    float alpha = 1;
+    if (told.marked != 0) alpha = float((texelFetch(marks, p, 0).r >> 2 & 15) | told.high);
+    imageStore(result, p, vec4(c * exposure.v[told.at], alpha));
+}

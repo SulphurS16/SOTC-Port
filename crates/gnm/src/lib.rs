@@ -43,6 +43,9 @@ pub struct Core {
     pub programs: &'static programs::Programs,
     /// Goes up with each frame: which draws' images are looked at now and then (`programs::Program::asks`).
     pub turn: std::sync::atomic::AtomicU32,
+    /// The picture was brought to the screen's size since the game last smoothed one: the frame's last draws take the large one
+    /// (`Texture::drawn_as`, `Space::set_last`).
+    pub large: std::sync::atomic::AtomicBool,
 }
 
 /// What stands in the game's tables, for one draw's look at them.
@@ -101,6 +104,7 @@ impl Core {
             tapes: Default::default(),
             programs: programs::Programs::new(g),
             turn: Default::default(),
+            large: Default::default(),
         })))
     }
 

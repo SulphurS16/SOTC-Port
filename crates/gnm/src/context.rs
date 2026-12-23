@@ -818,7 +818,11 @@ impl Context {
         } else {
             String::new()
         };
-        format!("{} {} to {}{d}{b}{z}", name(VERTEX), name(PIXEL), t.join(" "))
+        format!("{} {} to {}{d}{b}{z}{}", name(VERTEX), name(PIXEL), t.join(" "), self.looks_at(PIXEL))
+    }
+    /// The textures a stage's program looks at with its registers as they are, for the step list.
+    fn looks_at(&self, stage: usize) -> String {
+        self.stages[stage].program.map_or(String::new(), |p| crate::kinds::names(self.core, p, &self.stages[stage].user))
     }
 
     /// Clears asked for and not yet part of a pass.
@@ -944,6 +948,12 @@ impl Context {
     }
     fn ready_for(&mut self, record: [u8; 2]) -> bool {
         let Some(vertex) = self.stages[VERTEX].program else { return false };
+        // (A target larger than the game takes it for: the picture at the screen's size.)
+        let record = if record[1] == NO_RECORD && self.colors[0].as_ref().is_some_and(|t| t.texture.drawn_as.get().is_some()) {
+            [record[0], if self.core.large.load(std::sync::atomic::Ordering::Relaxed) { crate::programs::LAST } else { crate::programs::LAST_SMALL }]
+        } else {
+            record
+        };
         if self.key.record != record {
             self.key.record = record;
             self.key_changed = true;
@@ -1115,6 +1125,11 @@ impl Context {
         if let Some(&[x, y, ..]) = self.colors[0].as_ref().and_then(|t| t.texture.part.get()) {
             (v.x, v.y) = (v.x + x as f32, v.y + y as f32);
             s = [s[0] + x as i32, s[1] + y as i32, s[2] + x as i32, s[3] + y as i32];
+        }
+        if let Some((d, &[w, h])) = self.colors[0].as_ref().and_then(|t| Some((t.texture.image.desc, t.texture.drawn_as.get()?))) {
+            let (kx, ky) = (d.width as f32 / w as f32, d.height as f32 / h as f32);
+            (v.x, v.width, v.y, v.height) = (v.x * kx, v.width * kx, v.y * ky, v.height * ky);
+            s = [(s[0] as f32 * kx) as i32, (s[1] as f32 * ky) as i32, (s[2] as f32 * kx).ceil() as i32, (s[3] as f32 * ky).ceil() as i32];
         }
         let (x0, y0) = (s[0].max(v.x as i32).max(0), s[1].max(v.y as i32).max(0));
         let (x1, y1) = (s[2].min((v.x + v.width) as i32).min(self.area.0 as i32), s[3].min((v.y + v.height) as i32).min(self.area.1 as i32));
@@ -1544,7 +1559,7 @@ impl Context {
                 } else {
                     String::new()
                 };
-                format!("dispatch {x} x {y} x {z} of {} registers {:x?}{camera}", s.stages[COMPUTE].program.map_or("-", |p| &p.name), &u[..8])
+                format!("dispatch {x} x {y} x {z} of {} registers {:x?}{camera}{}", s.stages[COMPUTE].program.map_or("-", |p| &p.name), &u[..8], s.looks_at(COMPUTE))
             });
         } else {
             self.lose("a dispatch");
@@ -1562,7 +1577,7 @@ impl Context {
         if a.is_some_and(|(b, at)| self.compute(What::Indirect { b, at, address })) {
             self.did(|s| s.dispatched());
             self.mark(|s| format!("as many as {address:#x} says of {}", s.stages[COMPUTE].program.map_or("-", |p| &p.name)));
-            self.step(Some((address, 3)), |s| format!("dispatch indirect of {}", s.stages[COMPUTE].program.map_or("-", |p| &p.name)));
+            self.step(Some((address, 3)), |s| format!("dispatch indirect of {}{}", s.stages[COMPUTE].program.map_or("-", |p| &p.name), s.looks_at(COMPUTE)));
         } else {
             self.lose("a dispatch");
         }

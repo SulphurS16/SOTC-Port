@@ -77,12 +77,26 @@ fn entry(tr: &mut T, var: Word, ty: Word, index: Word, same: bool) -> R<Word> {
     Ok(v)
 }
 
+/// The number of the large picture where `n` is that of the picture as drawn: one of two that take turns (`Variant::last`).
+fn large(tr: &mut T, n: Word) -> R<Word> {
+    let (u, b) = (tr.t.u32, tr.t.bool_);
+    let (to, from) = (super::memory::global(tr, crate::ROW_LAST)?, super::memory::global(tr, crate::ROW_LAST + 1)?);
+    let to = e(tr.b.composite_extract(u, None, to, [2]))?;
+    let (x, y) = (e(tr.b.composite_extract(u, None, from, [0]))?, e(tr.b.composite_extract(u, None, from, [1]))?);
+    let (p, q) = (e(tr.b.i_equal(b, None, n, x))?, e(tr.b.i_equal(b, None, n, y))?);
+    let one = e(tr.b.logical_or(b, None, p, q))?;
+    e(tr.b.select(u, None, one, to, n))
+}
+
 /// The image of the T# in the registers from `s` on: its number, plus the first level the T# names (a texture has an entry
 /// for each of its levels).
 fn image_at(tr: &mut T, s: u32, shape: Shape, class: Class, storage: bool) -> R<(Word, Word)> {
     let u = tr.t.u32;
     let (var, ty) = table(tr, shape, class, storage);
-    let n = tr.sreg(s + TEXTURE_WORD)?;
+    let mut n = tr.sreg(s + TEXTURE_WORD)?;
+    if tr.variant.last == Some(true) && !storage {
+        n = large(tr, n)?;
+    }
     let w3 = tr.sreg(s + 3)?;
     let (k12, k4) = (tr.u(12), tr.u(4));
     let level = e(tr.b.bit_field_u_extract(u, None, w3, k12, k4))?;

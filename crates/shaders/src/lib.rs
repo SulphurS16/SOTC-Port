@@ -42,6 +42,10 @@ pub const ROW_ZEROS: u32 = WINDOWS;
 /// Word 0: the last entry of the image tables; word 1: what to add to the level of detail of textures (a float).
 pub const ROW_IMAGES: u32 = WINDOWS + 1;
 pub const GLOBALS_ROWS: u32 = WINDOWS + 2;
+/// Two rows behind those, which only the programs of a frame's last steps know of (`Variant::last`; in the others' words they don't
+/// appear, so that nothing compiled is made anew for them): how large the picture is drawn, as a share of the screen's size (two
+/// floats), the number of the large picture; and the two numbers it stands in for.
+pub const ROW_LAST: u32 = GLOBALS_ROWS;
 
 /// Formatted loads a compute program needs for their decoding to be called (`Options::formats_called_from`): four. 2026-12-22, a
 /// free card: the fur's placement has 34 to 40 and its pipelines are made in 0.19 to 0.21 s called against 0.47 to 0.49 s copied
@@ -98,6 +102,9 @@ pub struct Variant {
     /// pointer. A vertex program finds there the card's address of a list of such pointers instead, takes the one of its draw's
     /// number, and hands it on at location `RECORD_LOCATION`; a pixel program takes what it is handed.
     pub record: Option<u8>,
+    /// Pixel programs of a frame's last steps, drawn at the screen's size while all before them is smaller (upscaling): a point's
+    /// place is told in the points of the picture as drawn. `true`: where they look at that picture they get the large one.
+    pub last: Option<bool>,
     /// For looking for faults: before the instruction at each of these places (bytes) count the lanes at work, and keep a
     /// register (from 256 on a vector register) of one of them. Two words each in the buffer `ROW_IMAGES` names in words 2, 3.
     pub probes: Vec<(u32, Option<u16>)>,
@@ -109,7 +116,7 @@ pub struct Variant {
     pub probe_sets: Vec<(u32, u16, u32)>,
 }
 
-pub use emit::{ANY, How, ImageUse, Look, Reach, Source, Touch};
+pub use emit::{ANY, How, ImageUse, Look, Named, Reach, Source, Touch};
 
 /// A translated program.
 #[derive(Clone, Debug)]

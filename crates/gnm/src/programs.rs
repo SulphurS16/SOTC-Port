@@ -138,6 +138,11 @@ pub struct Key {
     pub record: [u8; 2],
 }
 pub const NO_RECORD: u8 = 0xFF;
+/// In the place of a pixel program's register for a draw's own pointer (it takes none then): the draw is one of the frame's last, into
+/// a target of the screen's size while the picture is drawn smaller (`shaders::Variant::last`), and gets the large picture where it
+/// looks at the one drawn (`LAST`), or that one as it is.
+pub const LAST: u8 = 0xFE;
+pub const LAST_SMALL: u8 = 0xFD;
 
 /// A pipeline an earlier run made, by its programs' hashes: the store from which the next runs make them before any draw needs
 /// them (`Programs::keep_pipelines`).
@@ -1085,7 +1090,8 @@ impl Programs {
             return m.as_ref();
         }
         let images = p.images(edition).to_vec();
-        let v = Variant { missing_inputs: missing, flip_targets: flip, images, record: (record != NO_RECORD).then_some(record), ..Default::default() };
+        let last = [(LAST, true), (LAST_SMALL, false)].iter().find(|x| x.0 == record).map(|x| x.1);
+        let v = Variant { missing_inputs: missing, flip_targets: flip, images, record: (record < LAST_SMALL).then_some(record), last, ..Default::default() };
         let t = std::time::Instant::now();
         let m = self.timed(p, &v, "variant").map(|x| x.1.unwrap()).map_err(|e| gpu::say(2, &format!("{}: {e}", p.name))).ok();
         self.spent[2].fetch_add(1, Relaxed);
