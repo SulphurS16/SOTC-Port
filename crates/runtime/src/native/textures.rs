@@ -175,11 +175,17 @@ extern "sysv64" fn alias(parent: u64, samples: u32, w: u32, h: u32, depth: u32) 
     let whole = unsafe { rd::<[u32; 2]>(parent + WIDTH) };
     // (The targets of menus, texts and signs: 1920x1080 in the set drawn with, whatever the screen's size, and side pictures half as
     // wide and a quarter as high. At the size they are drawn for now: `title_patches::ui_size`.)
+    let over = of.as_ref().is_some_and(|p| p.name.starts_with("kRTT_UI_"));
     let [w, h] = match (of.as_ref().map(|p| p.name.as_str()), crate::title_patches::ui_size()) {
         (Some("kRTT_UI_Onscreen"), Some((w, h))) => [w, h],
-        (Some(n), Some((w, h))) if n.starts_with("kRTT_UI_Offscreen_") => [w / 2, h / 4],
+        (Some(_), Some((w, h))) if over => [w / 2, h / 4],
         _ => [w, h],
     };
+    // (The set for a display mode the port never takes, 1920x1080 where the picture is larger: 72 targets nobody draws into, 623 MiB
+    // at 1440p. Where a set has none, the engine takes the first set's, 0x9fba0.)
+    if whole != [w, h] && !over && of.as_ref().is_some_and(|p| p.name.starts_with("kRTT_") || p.name.starts_with("Bloom")) {
+        return 0;
+    }
     let t = f(parent, samples, w, h, depth);
     let same = whole == [w, h];
     // (Named after what it aliases: the Pro path's targets are nearly all aliases. Looked up by their own names only where the

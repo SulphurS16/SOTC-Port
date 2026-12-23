@@ -194,6 +194,8 @@ pub fn control(line: &str) {
         Some("statics") => super::statics::survey(),
         // Who makes the buffers that stay in the processor's memory.
         Some("makers") => super::buffers::makers(),
+        // far: what of the processor's memory draws and dispatches lead the card to, by who allocated it (with SOTC_FAR=1).
+        Some("far") => super::far::look(),
         _ => crate::warn!("native: look NAME [level] [layer] | list [NAME] | watch HASH [runs] [words] | trace | times"),
     }
 }

@@ -298,6 +298,9 @@ impl Tape {
     }
     #[inline]
     pub fn words(&mut self, at: u32, w: &[u32]) {
+        if ASK.load(std::sync::atomic::Ordering::Relaxed) {
+            TOLD.lock().push(w.to_vec());
+        }
         self.ops.push(Op::Words { at: at as u8, n: w.len() as u8, from: self.words.len() as u32 });
         self.words.extend_from_slice(w);
     }
@@ -330,6 +333,9 @@ impl Tape {
     }
     /// Compute work; `own`: what it touches that its program doesn't say.
     pub fn step(&mut self, mut s: Step, own: &[Touch]) {
+        if ASK.load(std::sync::atomic::Ordering::Relaxed) {
+            TOLD.lock().push(s.words.to_vec());
+        }
         s.own = (self.touches.len() as u32, (self.touches.len() + own.len()) as u32);
         self.touches.extend_from_slice(own);
         if ordering() {
@@ -590,6 +596,10 @@ enum Setter {
     /// A batch, by its number.
     Batch(u32),
 }
+
+/// While asked for, what every draw and dispatch is told in its registers (diagnostics: `native far`).
+pub static ASK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub static TOLD: parking_lot::Mutex<Vec<Vec<u32>>> = parking_lot::Mutex::new(Vec::new());
 
 /// Work for one of the card's queues, to be handed over as one.
 pub struct Piece {

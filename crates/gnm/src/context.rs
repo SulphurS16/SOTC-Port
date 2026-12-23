@@ -229,6 +229,10 @@ impl Prepared {
     pub fn told(&self) -> [&[u32]; 2] {
         [&self.user[0][..self.registers[0]], &self.user[1][..self.registers[1]]]
     }
+    /// Where its indices lie, and whether they are 32 bits wide (diagnostics).
+    pub fn indexed(&self) -> (u64, bool) {
+        self.indices
+    }
     /// Its pipeline's programs (diagnostics, `Planned::programs`).
     pub fn programs(&self) -> (u64, Option<(u64, u32)>) {
         self.pipeline.programs()

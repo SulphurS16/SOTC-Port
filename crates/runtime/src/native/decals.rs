@@ -276,7 +276,8 @@ fn tables(p: &Prepared) {
         }
     };
     let (v, px) = p.programs();
-    let mut s = String::new();
+    let i = p.indexed();
+    let mut s = format!("\n  indices {:#x} ({} bits) {}", i.0, if i.1 { 32 } else { 16 }, place(i.0));
     for (stage, w) in p.told().iter().enumerate() {
         s += &format!("\n  {} {:016x} registers {w:x?}", ["vertex", "pixel"][stage], if stage == 0 { v } else { px.map_or(0, |x| x.0) });
         let mut seen = vec![];
