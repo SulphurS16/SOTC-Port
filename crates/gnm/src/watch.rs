@@ -105,7 +105,10 @@ pub static VIEWS: Mutex<Vec<(String, u64, Vec<u32>)>> = Mutex::new(Vec::new());
 /// A view's block copied to where the card's programs find it (the game's SetViewParams): 0x2C0 words from there.
 pub fn view(core: &Core, part: String, from: u64) {
     if VIEWS_LEFT.fetch_update(AcqRel, Acquire, |n| n.checked_sub(1)).is_ok() {
-        let w = (0..0x2C0u64).map(|i| core.space.read(from + 4 * i).unwrap_or(0)).collect();
+        let mut w: Vec<u32> = (0..0x2C0u64).map(|i| core.space.read(from + 4 * i).unwrap_or(0)).collect();
+        // (Behind it the first lights of the frame's list, +0xAE0: 48 of 288 bytes.)
+        let lights = w[0x2B8] as u64 | ((w[0x2B9] & 0xFFF) as u64) << 32;
+        w.extend((0..48 * 72u64).map_while(|i| core.space.read(lights + 4 * i)));
         VIEWS.lock().push((part, from, w));
     }
 }

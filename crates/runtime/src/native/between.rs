@@ -12,9 +12,8 @@ use gnm::gpu::{Access, Image, Submission};
 use gnm::tape::{Again, Begun, Step, Tape, What};
 use gnm::textures::Texture;
 use parking_lot::Mutex;
-use std::cell::{Cell, RefCell};
 use std::sync::atomic::{AtomicU32, Ordering::*};
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 /// Compute programs whose work comes again, by the hash of their code; read off a frame's steps (run 20261223-122944), named as the game's
 /// own files name them. Not among them: what is simulated or culled, the exposure, the depth pyramid of the culling (`depthmips` 3fd1caeb).
@@ -53,65 +52,141 @@ fn of_the_picture(name: &str) -> bool {
     TARGETS.iter().any(|t| name.starts_with(t))
 }
 
-/// A picture from the lists of a frame: where its camera stands, and what its steps are told anew.
+/// A picture from the lists of a frame: where its camera stands, and what is written over the frame's own data for it.
 struct Picture {
     size: (u32, u32),
     /// The frame's camera, and the picture's.
     from: Rows,
     to: Rows,
-    /// Memory of ours on the card for what is told anew: where it begins, how much of it is taken, and what goes there.
-    room: u64,
-    taken: Cell<u64>,
-    told: RefCell<Vec<(u64, Vec<u32>)>>,
+    /// What goes where, in the card's copy of the frame's memory: nobody else needs that once the frame is drawn, and all who read it find
+    /// it. (The processor's stays as the game left it, for the next picture.)
+    told: Vec<(u64, Vec<u32>)>,
 }
 
-/// Bytes a picture may tell anew.
-const ROOM: u64 = 256 << 10;
+/// Steps whose second table holds something of the camera (their first registers point at a table of three pointers: the view's block,
+/// theirs, the samplers).
+const FOG_ROWS: [u64; 5] = [0x21f33adbe3c4833d, 0xe087507ff4d8fba0, 0xff6c4ac25204e28e, 0x1db4c850a6f5cc97, 0xd95ce03d0ea26913];
+const FOG_VOLUMES: u64 = 0xda46e7307291604c;
+const REFLECTIONS: [u64; 2] = [0xa7a60c56f3db147b, 0xf92e80265c1b75d6];
+const AMBIENT_SHADOWS: [u64; 2] = [0x6e6eb1dcbf5d6b28, 0xd546271386319919];
+
+fn words(a: u64, n: usize) -> Vec<u32> {
+    (0..n as u64).map_while(|i| core().space.read(a + 4 * i)).collect()
+}
+fn floats(w: &[u32]) -> Vec<f32> {
+    w.iter().map(|x| f32::from_bits(*x)).collect()
+}
+/// The address a buffer's description, or a pointer, holds.
+fn address(w: &[u32]) -> u64 {
+    w[0] as u64 | ((w[1] & 0xFFF) as u64) << 32
+}
 
 impl Picture {
-    /// Words for the card's programs to find, for this picture: their address.
-    fn tell(&self, w: Vec<u32>) -> Option<u64> {
-        let (at, n) = (self.taken.get(), (w.len() as u64 * 4).next_multiple_of(256));
-        if at + n > ROOM {
-            static SAID: std::sync::Once = std::sync::Once::new();
-            SAID.call_once(|| crate::warn!("native: between: more than {} KiB told anew for a picture", ROOM >> 10));
-            return None;
-        }
-        self.taken.set(at + n);
-        self.told.borrow_mut().push((self.room + at, w));
-        Some(self.room + at)
+    fn new(size: (u32, u32), from: Rows, to: Rows) -> Picture {
+        Picture { size, from, to, told: vec![] }
     }
-    /// Commands that bring all of that to the card, in front of the picture's.
-    fn bring(&self) -> Result<Option<Submission>, String> {
-        let told = self.told.borrow();
-        if told.is_empty() {
-            return Ok(None);
+    fn tell(&mut self, a: u64, w: &[f32]) {
+        if !self.told.iter().any(|t| t.0 == a) {
+            self.told.push((a, w.iter().map(|x| x.to_bits()).collect()));
         }
+    }
+
+    /// Works out what the frame's steps are to find instead.
+    fn gather(&mut self, lists: &[Tape]) {
+        for s in lists.iter().flat_map(|l| &l.steps) {
+            let Some(p) = s.program.map(|p| p.code) else { continue };
+            if p == UPDATE {
+                if s.words[2] == view::WORDS as u32 {
+                    self.view(address(&s.words));
+                }
+                continue;
+            }
+            let rows = FOG_ROWS.contains(&p);
+            if !(rows || p == FOG_VOLUMES || REFLECTIONS.contains(&p) || AMBIENT_SHADOWS.contains(&p)) {
+                continue;
+            }
+            let own = words(address(&s.words) + 8, 2);
+            if own.len() < 2 {
+                continue;
+            }
+            let own = own[0] as u64 | (own[1] as u64) << 32;
+            if rows {
+                // Three rows from the world to the view, at its beginning.
+                let mut r = floats(&words(own, 12));
+                if r.len() == 12 {
+                    view::anew(&mut r, &self.from, &self.to);
+                    self.tell(own, &r);
+                }
+            } else if p == FOG_VOLUMES {
+                // 160 bytes each: from its own space to the view first.
+                let v = words(own + 0xF0, 4);
+                if v.len() == 4 {
+                    self.each(address(&v), 0, 160, (v[2] as usize).min(64), |b, p| view::into_view(&mut b[..12], &p.from, &p.to));
+                }
+            } else if REFLECTIONS.contains(&p) {
+                // How many; from +0x20 on 224 bytes each: from the view into its own space at +0x50.
+                let n = words(own, 1).first().copied().unwrap_or(0) as usize;
+                self.each(own + 0x20, 0x50, 224, n.min(64), |b, p| view::from_view(&mut b[..12], &p.from, &p.to));
+            } else {
+                // How many; from +0x50 on 112 bytes each: twice from the view into its own space.
+                let n = words(own, 1).first().copied().unwrap_or(0) as usize;
+                self.each(own + 0x50, 0, 112, n.min(128), |b, p| view::from_view(&mut b[..24], &p.from, &p.to));
+            }
+        }
+    }
+    /// Records of so many bytes: what begins `at` bytes into each, up to its end, made anew.
+    fn each(&mut self, first: u64, at: u64, bytes: u64, n: usize, f: impl Fn(&mut [f32], &Picture)) {
+        for k in 0..n as u64 {
+            let a = first + k * bytes + at;
+            let mut b = floats(&words(a, ((bytes - at) / 4) as usize));
+            if b.len() < 24 || b[..12].iter().any(|x| !x.is_finite() || x.abs() > 1e7) {
+                continue;
+            }
+            let n = if bytes == 112 { 24 } else { 12 };
+            f(&mut b, self);
+            self.tell(a, &b[..n]);
+        }
+    }
+    /// The view's block at an address, if it is the camera's, and the lights it names.
+    fn view(&mut self, a: u64) {
+        let w = words(a, view::WORDS);
+        let mut b = floats(&w);
+        if view::camera(&b, self.size).is_none() {
+            return;
+        }
+        view::turn(&mut b, &self.to, &self.from);
+        // (Whole numbers among them, descriptions: put back by their bits.)
+        self.tell(a, &b);
+        let lights = address(&w[view::LIGHTS / 4..]);
+        for kind in 0..6 {
+            let at = view::LIGHTS_FROM / 4 + 2 * kind;
+            for k in w[at] as u64..(w[at + 1] as u64).min(256) {
+                let l = lights + k * view::LIGHT;
+                let mut b = floats(&words(l, (view::LIGHT / 4) as usize));
+                if b.len() < (view::LIGHT / 4) as usize {
+                    break;
+                }
+                for (first, n) in view::light(&mut b, kind, &self.from, &self.to) {
+                    self.tell(l + 4 * first as u64, &b[first..first + n]);
+                }
+            }
+        }
+    }
+
+    /// Commands that write all of that, in front of the picture's.
+    fn bring(&self) -> Result<Submission, String> {
         let mut c = core().g.commands()?;
         c.buffers(Access::All, Access::CopyTo);
         c.barriers();
-        for (a, w) in told.iter() {
-            let (b, at) = core().space.find(*a).ok_or("no memory for what is told anew")?;
-            c.write_buffer(b, at, w);
+        for (a, w) in &self.told {
+            if let Some((b, at)) = core().space.find(*a) {
+                c.write_buffer(b, at, w);
+            }
         }
         c.buffers(Access::CopyTo, Access::Work);
         c.barriers();
-        Ok(Some(c.finish()))
+        Ok(c.finish())
     }
-    /// The view's block a step copies, for this picture's camera. None: it isn't the camera's.
-    fn view(&self, from: u64) -> Option<Vec<u32>> {
-        let read = |i: u64| core().space.read(from + 4 * i).map(f32::from_bits);
-        let mut b: Vec<f32> = (0..view::WORDS as u64).map_while(read).collect();
-        view::camera(&b, self.size)?;
-        view::turn(&mut b, &self.to, &self.from);
-        Some(b.into_iter().map(f32::to_bits).collect())
-    }
-}
-
-/// A buffer's description, told another address.
-fn elsewhere(w: &mut [u32], a: u64) {
-    w[0] = a as u32;
-    w[1] = w[1] & !0xFFF | (a >> 32) as u32 & 0xFFF;
 }
 
 impl Again for Picture {
@@ -126,16 +201,7 @@ impl Again for Picture {
     }
     fn step(&self, s: &mut Step) -> bool {
         match (s.program.map(|p| p.code), s.what) {
-            (Some(UPDATE), What::Groups(g)) => {
-                if g[0] != 11 || s.words[2] != view::WORDS as u32 {
-                    return false;
-                }
-                let from = s.words[0] as u64 | ((s.words[1] & 0xFFF) as u64) << 32;
-                if let Some(a) = self.view(from).and_then(|w| self.tell(w)) {
-                    elsewhere(&mut s.words, a);
-                }
-                true
-            }
+            (Some(UPDATE), What::Groups(g)) => g[0] == 11 && s.words[2] == view::WORDS as u32,
             (Some(UPDATE), _) => false,
             (Some(BROUGHT_DOWN), What::Groups(g)) => g[0] != g[1],
             _ => true,
@@ -145,11 +211,8 @@ impl Again for Picture {
 
 /// The camera of a frame, from its lists: the first view's block copied that is a camera's.
 fn camera(lists: &[Tape], size: (u32, u32)) -> Option<Rows> {
-    lists.iter().flat_map(|l| &l.steps).filter(|s| s.program.is_some_and(|p| p.code == UPDATE) && s.words[2] == view::WORDS as u32).find_map(|s| {
-        let from = s.words[0] as u64 | ((s.words[1] & 0xFFF) as u64) << 32;
-        let b: Vec<f32> = (0..view::WORDS as u64).map_while(|i| core().space.read(from + 4 * i).map(f32::from_bits)).collect();
-        view::camera(&b, size)
-    })
+    let mut blocks = lists.iter().flat_map(|l| &l.steps).filter(|s| s.program.is_some_and(|p| p.code == UPDATE) && s.words[2] == view::WORDS as u32);
+    blocks.find_map(|s| view::camera(&floats(&words(address(&s.words), view::WORDS)), size))
 }
 
 /// So many frames more are drawn a second time and compared (`native again`), and how the camera is moved for it: degrees to the right and
@@ -186,15 +249,6 @@ pub fn frame(lists: Vec<Tape>, picture: Option<&Arc<Image>>) {
     core().give_back(lists);
 }
 
-/// Memory of ours on the card, `ROOM` for each of some pictures under way.
-fn room() -> Option<u64> {
-    static AT: OnceLock<Option<u64>> = OnceLock::new();
-    static NEXT: AtomicU32 = AtomicU32::new(0);
-    const PICTURES: u64 = 16;
-    let a = (*AT.get_or_init(|| core().arena.take(&core().space, ROOM * PICTURES)))?;
-    Some(a + NEXT.fetch_add(1, Relaxed) as u64 % PICTURES * ROOM)
-}
-
 fn check(lists: &[Tape], picture: &Arc<Image>) -> Result<(), String> {
     let g = core().g;
     let taken = |name: &str| -> Result<(), String> {
@@ -208,14 +262,16 @@ fn check(lists: &[Tape], picture: &Arc<Image>) -> Result<(), String> {
     let size = crate::gpu::vk::window::render_size();
     let from = camera(lists, size).ok_or("no camera in the frame's lists")?;
     let m = *MOVED.lock();
-    let p = Picture { size, from, to: view::moved(&from, [m[2], m[3], m[4]], m[0], m[1]), room: room().ok_or("no video memory")?, taken: Cell::new(0), told: RefCell::default() };
-    let mut l = core().build_again(lists, &p);
-    if let Some(s) = p.bring()? {
-        l[0].commands.insert(0, s);
+    let mut p = Picture::new(size, from, view::moved(&from, [m[2], m[3], m[4]], m[0], m[1]));
+    // (Unchanged: nothing is told anew, not even where the camera was before.)
+    if m != [0.0; 5] {
+        p.gather(lists);
     }
+    let mut l = core().build_again(lists, &p);
+    l[0].commands.insert(0, p.bring()?);
     let made = t.elapsed();
     let n = core().submit(l, &[], None);
     taken("b")?;
-    crate::info!("native: again: a frame's camera-dependent part once more, from {from:?} to {:?}, made in {:.2} ms, {} pieces told anew (submission {n})", p.to, made.as_secs_f64() * 1e3, p.told.borrow().len());
+    crate::info!("native: again: a frame's camera-dependent part once more, from {from:?} to {:?}, made in {:.2} ms, {} pieces told anew (submission {n})", p.to, made.as_secs_f64() * 1e3, p.told.len());
     Ok(())
 }

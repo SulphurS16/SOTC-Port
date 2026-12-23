@@ -25,8 +25,12 @@ const PLACE: [usize; 2] = [0x230, 0x500];
 /// The sun's five shadow maps: from the world, and from the view.
 const SUNS: usize = 0x570;
 const SUNS_FROM_VIEW: usize = 0x6B0;
-/// The description of the buffer of the frame's lights.
+/// The description of the buffer of the frame's lights, and where in the list each kind begins and ends: the sun, one never met, boxes
+/// of light from one direction, points, spots, boxes.
 pub const LIGHTS: usize = 0xAE0;
+pub const LIGHTS_FROM: usize = 0x3E0;
+/// Bytes of a light.
+pub const LIGHT: u64 = 288;
 
 fn rows(b: &[f32], at: usize) -> Rows {
     std::array::from_fn(|r| std::array::from_fn(|c| b[at / 4 + 4 * r + c]))
@@ -99,6 +103,47 @@ pub fn anew(r: &mut [f32], from: &Rows, to: &Rows) {
             r[c] = (0..4).map(|k| x[k] * across[k][c]).sum::<f64>() as f32;
         }
     }
+}
+
+/// Rows from the view into some space of its own, for a camera that moved: what they say of a place in the world stays.
+pub fn from_view(r: &mut [f32], from: &Rows, to: &Rows) {
+    // From the new view to the old: through the world.
+    let across = times(&turned_back(&whole(from)), &whole(to));
+    for r in r.chunks_exact_mut(4) {
+        let x: [f64; 4] = std::array::from_fn(|c| r[c] as f64);
+        for c in 0..4 {
+            r[c] = (0..4).map(|k| x[k] * across[k][c]).sum::<f64>() as f32;
+        }
+    }
+}
+
+/// Three rows from some space of its own to the view, for a camera that moved.
+pub fn into_view(r: &mut [f32], from: &Rows, to: &Rows) {
+    let across = times(&turned_back(&whole(to)), &whole(from));
+    let m: Whole = std::array::from_fn(|i| std::array::from_fn(|c| if i < 3 { r[4 * i + c] as f64 } else { (c == 3) as u32 as f64 }));
+    let n = times(&across, &m);
+    for i in 0..3 {
+        for c in 0..4 {
+            r[4 * i + c] = n[i][c] as f32;
+        }
+    }
+}
+
+/// A light's record for a camera that moved, by its kind (`LIGHTS_FROM`): the stretches of it that changed, in words. (Read among the
+/// torches of the eighth colossus's halls, run 20261223-133349: +0x00 rows from the view into its space, for boxes, and for spots where
+/// they cast shadows, else one for one; for points the same from the world. +0x40 three rows from its space to the view.)
+pub fn light(b: &mut [f32], kind: usize, from: &Rows, to: &Rows) -> Vec<(usize, usize)> {
+    let one_for_one = b[..16] == [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0];
+    let mut l = vec![];
+    if kind == 2 || kind == 5 || kind == 4 && !one_for_one {
+        from_view(&mut b[..16], from, to);
+        l.push((0, 16));
+    }
+    if matches!(kind, 3 | 4 | 5) {
+        into_view(&mut b[16..28], from, to);
+        l.push((16, 12));
+    }
+    l
 }
 
 /// `back` moved by `way` (to the right, up, ahead) in its own directions, then turned to the right and up by so many degrees (tests).
@@ -194,6 +239,22 @@ mod tests {
         let mut r = x[TO_VIEW / 4..TO_VIEW / 4 + 12].to_vec();
         anew(&mut r, &a, &b);
         assert!(r.iter().zip(&y[TO_VIEW / 4..]).all(|(p, q)| (p - q).abs() < 2e-3 * (1.0 + q.abs())));
+    }
+
+    #[test]
+    fn a_space_of_its_own_goes_along() {
+        let (a, b) = (at(20.0, 5.0, [300.0, -6.0, -200.0]), at(26.0, 3.0, [301.0, -6.2, -199.0]));
+        // A space of its own, from the world: twice as large, somewhere; there and back by either camera.
+        let own: Whole = [[2.0, 0.0, 0.0, -610.0], [0.0, 2.0, 0.0, 10.0], [0.0, 0.0, 2.0, 380.0], [0.0, 0.0, 0.0, 1.0]];
+        let back: Whole = [[0.5, 0.0, 0.0, 305.0], [0.0, 0.5, 0.0, -5.0], [0.0, 0.0, 0.5, -190.0], [0.0, 0.0, 0.0, 1.0]];
+        let flat = |m: &Whole| (0..12).map(|i| m[i / 4][i % 4] as f32).collect::<Vec<_>>();
+        let near = |p: &[f32], q: &[f32]| p.iter().zip(q).all(|(p, q)| (p - q).abs() < 2e-3 * (1.0 + q.abs()));
+        let mut r = flat(&times(&own, &whole(&a)));
+        from_view(&mut r, &a, &b);
+        assert!(near(&r, &flat(&times(&own, &whole(&b)))));
+        let mut r = flat(&times(&turned_back(&whole(&a)), &back));
+        into_view(&mut r, &a, &b);
+        assert!(near(&r, &flat(&times(&turned_back(&whole(&b)), &back))));
     }
 
     #[test]
