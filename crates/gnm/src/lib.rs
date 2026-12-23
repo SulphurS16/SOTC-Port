@@ -89,10 +89,13 @@ impl Core {
                         c.buffers(gpu::Access::All, gpu::Access::CopyTo);
                         c.barriers();
                         f.copy(&mut c, &u.frame);
-                        c.buffers(gpu::Access::CopyTo, gpu::Access::All);
+                        c.buffers(gpu::Access::CopyTo, gpu::Access::Work);
                     }
                     self.arena.work(&self.space, &mut c, &u.buffers);
                     self.textures.work(&mut c, u.textures);
+                    // (Draws' arguments may be among what was copied; named once, behind all of it: `Access::Arguments`.)
+                    c.buffers(gpu::Access::CopyTo, gpu::Access::Work);
+                    c.buffers(gpu::Access::CopyTo, gpu::Access::Arguments);
                     out.push(c.finish());
                 }
                 Err(e) => gpu::say(2, &format!("recording uploads: {e}")),

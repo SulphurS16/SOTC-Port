@@ -808,7 +808,7 @@ impl Context {
             if !self.since.is_empty() {
                 self.time();
             }
-            self.tape.buffers(Access::All, Access::All);
+            self.tape.wait();
         }
     }
     /// The same, and done.
@@ -843,7 +843,7 @@ impl Context {
         if self.wait {
             self.wait = false;
             self.counts.barriers += 1;
-            self.tape.buffers(Access::All, Access::All);
+            self.tape.wait();
         }
         let mut p = Begun { colors: [None; 8], depth: None, size: (u32::MAX, u32::MAX, u32::MAX), keep: Vec::new() };
         let mut formats = [Format::NONE; 8];
@@ -1309,6 +1309,7 @@ impl Context {
         let show = crate::generated::SHOW.swap(0, std::sync::atomic::Ordering::Relaxed) != 0;
         let lists = g.lists;
         let groups = g.groups;
+        self.tape.arguments();
         self.tape.other(move |c| {
             c.viewports(&[v], &[rect]);
             c.topology(topology);
@@ -1445,7 +1446,7 @@ impl Context {
             crate::watch::say(self.core, "dispatch", &p.name, &self.stages[COMPUTE].user);
         }
         let words = self.stages[COMPUTE].user;
-        self.add(Step { pipeline: Some(pipeline), program: Some(p), what, words, count: p.registers.clamp(1, 16) as u8, own: (0, 0), name: None }, &[]);
+        self.add(Step { pipeline: Some(pipeline), program: Some(p), what, words, count: p.registers.clamp(1, 16) as u8, own: (0, 0), name: None, read_after: false }, &[]);
         true
     }
     fn add(&mut self, mut s: Step, touches: &[Touch]) {
@@ -1512,7 +1513,7 @@ impl Context {
     pub fn run(&mut self, name: &str, p: &'static Pipeline, words: &[u32], groups: [u32; 3], touches: &[Touch]) {
         let mut w = [0; 16];
         w[..words.len()].copy_from_slice(words);
-        self.add(Step { pipeline: Some(Made::Now(p)), program: None, what: What::Groups(groups), words: w, count: words.len() as u8, own: (0, 0), name: None }, touches);
+        self.add(Step { pipeline: Some(Made::Now(p)), program: None, what: What::Groups(groups), words: w, count: words.len() as u8, own: (0, 0), name: None, read_after: false }, touches);
         self.did(|s| format!("{} {name}", s.part.join(" / ")));
         self.mark(|_| format!("{groups:?} of {name}"));
         self.step(None, |_| format!("dispatch {groups:?} of {name}"));
@@ -1549,10 +1550,10 @@ impl Context {
         let Some(v) = clear_value(color, format) else { return };
         let t = t.clone();
         self.other(move |c| {
-            c.buffers(Access::All, Access::CopyTo);
+            c.buffers(Access::Work, Access::CopyTo);
             c.barriers();
             c.clear_image(&t.image, mip, layer, layers, v, crate::programs::whole(format));
-            c.buffers(Access::CopyTo, Access::All);
+            c.buffers(Access::CopyTo, Access::Work);
         });
     }
 
@@ -1560,11 +1561,11 @@ impl Context {
     pub fn copy_into_layer(&mut self, to: &Arc<Texture>, layer: u32, from: &Arc<Texture>) {
         let (to, from) = (to.clone(), from.clone());
         self.other(move |c| {
-            c.buffers(Access::All, Access::CopyFrom);
-            c.buffers(Access::All, Access::CopyTo);
+            c.buffers(Access::Work, Access::CopyFrom);
+            c.buffers(Access::Work, Access::CopyTo);
             c.barriers();
             copy_levels(c, &to, layer, &from);
-            c.buffers(Access::CopyTo, Access::All);
+            c.buffers(Access::CopyTo, Access::Work);
         });
     }
 
@@ -1588,7 +1589,7 @@ impl Context {
         self.step(None, |_| format!("label {address:#x} = {:x?}", &words[..n]));
         let t = Touch::Memory { from: address, to: address + n as u64 * 4, how: How::Written };
         let shared = self.core.space.shared(address);
-        self.add(Step { pipeline: None, program: None, what: What::Write { b, at, shared }, words: w, count: n as u8, own: (0, 0), name: None }, &[t]);
+        self.add(Step { pipeline: None, program: None, what: What::Write { b, at, shared }, words: w, count: n as u8, own: (0, 0), name: None, read_after: false }, &[t]);
         self.barrier();
         true
     }

@@ -54,9 +54,23 @@ pub struct Caps {
     pub import: u64,
     /// Images may stay in one layout for every use at no cost.
     pub one_layout: bool,
+    /// There is a queue for compute work beside the one for everything (`Queue::Beside`).
+    pub beside: bool,
     /// The device makes commands itself from lists in its memory, changing pipelines between them
     /// (`VK_EXT_device_generated_commands`; `Gpu::generated_set`, `Commands::execute_generated`).
     pub generated: bool,
+}
+
+/// Where work goes. The device goes on with both at once: work in one has an order with work in the other only where a submission
+/// says what it comes after (`Gpu::submit_on`). (From another port, 2026-12-23.)
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Queue {
+    #[default]
+    Main,
+    /// Compute work and copies only.
+    Beside,
+    /// Copies and fills of buffers only (`Queue::Main` where the device has no engine for them).
+    Copies,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -132,8 +146,16 @@ pub enum Access {
     Present,
     /// Indices, constants, indirect arguments.
     Input,
-    /// Everything compute programs do: read and write, their groups counted by the card; and small writes among them.
+    /// Everything compute programs do, and small writes among them; not the counts of groups the card reads (`Arguments`).
     Compute,
+    /// Arguments of draws and dispatches the card reads. (A barrier that names them stops NVIDIA's cards whole: 8 us, 40 to 70
+    /// while other programs use the card, where one between everything else takes 0.9: examples/barriers.rs, 2026-12-22, from the
+    /// another port.)
+    Arguments,
+    /// Indices.
+    Indices,
+    /// Everything work does but reading its arguments.
+    Work,
     /// Everything: a full stop between all that comes before and all that comes after.
     All,
 }

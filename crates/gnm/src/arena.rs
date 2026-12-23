@@ -241,7 +241,7 @@ impl Arena {
                 }
             }
         }
-        c.buffers(Access::CopyTo, Access::All);
+        c.buffers(Access::CopyTo, Access::Work);
         // (The piece begun goes on being filled: what is copied now lies before what comes next.)
     }
 }

@@ -137,6 +137,8 @@ pub fn control(line: &str) {
         Some("buckets") => super::statics::CPU_BUCKETS.store(w.next() == Some("cpu"), Relaxed),
         // apart on|off: programs with large groups that use group memory on levels of their own (`gnm::order::APART`).
         Some("apart") => gnm::order::APART.store(match w.next() { Some("off") => 0, Some("all") => 2, _ => 1 }, Relaxed),
+        // arguments always|read: every wait on the card names draws' arguments, or only those with some read after them (default).
+        Some("arguments") => gnm::tape::ALWAYS.store(w.next() == Some("always"), Relaxed),
         // gather each|one: the static world's culled sections turned into draws by a dispatch each, or all in one.
         Some("gather") => super::statics::EACH.store(w.next() == Some("each"), Relaxed),
         Some("without") => match w.next() {

@@ -81,6 +81,8 @@ pub struct Step {
     pub own: (u32, u32),
     /// The part of the frame it belongs to, where names are kept (`trail::naming`).
     pub name: Option<Box<str>>,
+    /// Draws right after it, with no wait between, read arguments (`Tape::arguments`).
+    pub read_after: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -152,6 +154,8 @@ enum Op {
     Counted(u32),
     Step(u32),
     Order(Access, Access),
+    /// What comes after sees all that came before; the arguments of draws the card reads only if so said (`Tape::arguments`).
+    Wait(bool),
     Carry,
     Other(u32),
     State,
@@ -166,6 +170,20 @@ struct Counted {
 }
 
 type Other = Box<dyn Fn(&mut Commands) + Send + Sync>;
+
+/// What stands before the next draw whose arguments the card reads (`Tape::arguments`).
+#[derive(Clone, Copy, Default)]
+enum Before {
+    /// Nothing in this list.
+    #[default]
+    Start,
+    /// A wait, by its place among the entries.
+    Wait(u32),
+    /// Compute work, by its number.
+    Step(u32),
+    /// Something that names them already.
+    Named,
+}
 
 #[derive(Default)]
 pub struct Tape {
@@ -187,6 +205,9 @@ pub struct Tape {
     /// (`SOTC_GRASS_ORDER=1`) bit 0: the grass's table copied in this list (`VirtualGeometrySceneContext::Create`, 0x610 bytes by the
     /// engine's copy program); bit 1: the grass culled (`CullBatches`).
     pub marks: u8,
+    before: Before,
+    /// Arguments are read before the list's first wait.
+    early: bool,
 }
 
 impl Tape {
@@ -209,6 +230,8 @@ impl Tape {
         self.at.clear();
         self.touches.clear();
         self.marks = 0;
+        self.before = Before::Start;
+        self.early = false;
     }
 
     pub fn begin(&mut self, b: Begun) {
@@ -261,11 +284,13 @@ impl Tape {
     }
     #[inline]
     pub fn draw_indirect(&mut self, b: &'static Buffer, at: u64, indexed: bool) {
+        self.arguments();
         self.since += 1;
         self.ops.push(Op::Indirect { b, at, indexed });
     }
     #[inline]
     pub fn draw_counted(&mut self, b: &'static Buffer, at: u64, n: &'static Buffer, n_at: u64, most: u32) {
+        self.arguments();
         self.since += 1;
         self.ops.push(Op::Counted(self.counted.len() as u32));
         self.counted.push(Counted { b, at, n, n_at, most });
@@ -274,6 +299,12 @@ impl Tape {
     pub fn step(&mut self, mut s: Step, own: &[Touch]) {
         s.own = (self.touches.len() as u32, (self.touches.len() + own.len()) as u32);
         self.touches.extend_from_slice(own);
+        if ordering() {
+            // (What levels need is seen when they are made, `play_run`.)
+            self.before = Before::Step(self.steps.len() as u32);
+        } else if matches!(s.what, What::Indirect { .. }) {
+            self.arguments();
+        }
         self.at.push(self.ops.len() as u32);
         self.ops.push(Op::Step(self.steps.len() as u32));
         self.steps.push(s);
@@ -285,6 +316,23 @@ impl Tape {
     #[inline]
     pub fn barriers(&mut self) {
         self.ops.push(Op::Carry);
+    }
+    /// What comes after sees all that came before.
+    #[inline]
+    pub fn wait(&mut self) {
+        self.before = Before::Wait(self.ops.len() as u32);
+        self.ops.push(Op::Wait(false));
+    }
+    /// Arguments of draws the card may have written are read next: the last wait before them has to say so. Only that one: naming
+    /// them costs a barrier 4 to 9 us where everything else together takes 0.9 (`Access::Arguments`), and there are 150 a frame.
+    #[inline]
+    pub fn arguments(&mut self) {
+        match std::mem::replace(&mut self.before, Before::Named) {
+            Before::Wait(k) => self.ops[k as usize] = Op::Wait(true),
+            Before::Step(k) => self.steps[k as usize].read_after = true,
+            Before::Start => self.early = true,
+            Before::Named => {}
+        }
     }
     /// Anything else.
     pub fn other(&mut self, f: impl Fn(&mut Commands) + Send + Sync + 'static) {
@@ -412,6 +460,7 @@ impl Tape {
                     times.note(c, || self.steps[*i as usize].title());
                 }
                 Op::Order(a, b) => c.buffers(*a, *b),
+                Op::Wait(arguments) => wait(c, *arguments),
                 Op::Carry => c.barriers(),
                 Op::Other(i) => {
                     (self.others[*i as usize])(c);
@@ -450,17 +499,43 @@ impl Tape {
     }
 }
 
+/// All that came before is seen by what comes after, the card's reading of arguments included where it reads some.
+fn wait(c: &mut Commands, arguments: bool) {
+    name(c, Access::Work, Access::Work, arguments);
+}
+fn name(c: &mut Commands, from: Access, to: Access, arguments: bool) {
+    let arguments = arguments || always();
+    c.buffers(from, to);
+    if arguments {
+        c.buffers(from, Access::Arguments);
+    }
+    WAITS[arguments as usize].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Waits recorded since this was last asked: those that don't name arguments, those that do.
+pub static WAITS: [std::sync::atomic::AtomicU32; 2] = [const { std::sync::atomic::AtomicU32::new(0) }; 2];
+
+/// (`native arguments always|read`, to compare) every wait names arguments, as before 2026-12-23.
+pub static ALWAYS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+fn always() -> bool {
+    ALWAYS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// What one thread makes commands of: entries of a list from a state on, or steps of a run in their new order.
 enum Part {
     Entries(usize, Range<usize>, Option<u32>),
     Steps(usize, Range<usize>),
+    /// A wait in front of a list whose first draws read arguments.
+    Wait,
 }
 
 /// Compute work in its new order.
 fn play_run(lists: &[Tape], r: &Run, part: Range<usize>, c: &mut Commands, times: &mut Times, programs: &Programs) {
     let l = &r.placed;
-    if part.start == 0 {
-        c.buffers(Access::All, Access::Compute);
+    // Whether the level that begins with a step counts its groups on the card.
+    let counted = |from: usize| l[from..].iter().take_while(|x| x.2 == l[from].2).any(|x| matches!(lists[x.0 as usize].steps[x.1 as usize].what, What::Indirect { .. }));
+    if part.start == 0 && !l.is_empty() {
+        name(c, Access::Work, Access::Compute, counted(0));
     }
     let (mut level, mut last, mut first) = (l[part.start.saturating_sub(1)].2, 0, part.start);
     let title = |part: Range<usize>| {
@@ -492,7 +567,7 @@ fn play_run(lists: &[Tape], r: &Run, part: Range<usize>, c: &mut Commands, times
             if labels {
                 c.label_end();
             }
-            c.buffers(Access::Compute, Access::Compute);
+            name(c, Access::Compute, Access::Compute, counted(i));
             if labels {
                 named(c, i);
             }
@@ -504,7 +579,7 @@ fn play_run(lists: &[Tape], r: &Run, part: Range<usize>, c: &mut Commands, times
         c.label_end();
     }
     if part.end == l.len() {
-        c.buffers(Access::Compute, Access::All);
+        name(c, Access::Compute, Access::Work, r.read_after || r.steps.last().is_some_and(|s| lists[s.0 as usize].steps[s.1 as usize].read_after));
     }
 }
 
@@ -573,7 +648,13 @@ impl Frame {
 
     fn scan(&mut self, l: Tape) {
         let t = self.lists.len();
-        let wait = |o: &Op| matches!(o, Op::Order(..));
+        let wait = |o: &Op| matches!(o, Op::Order(..) | Op::Wait(_));
+        if l.early {
+            match self.runs.last_mut() {
+                Some(r) if self.open => r.read_after = true,
+                _ => self.parts.push(Part::Wait),
+            }
+        }
         let mut from = 0;
         for (k, &at) in l.at.iter().enumerate().filter(|_| ordering()) {
             let between = &l.ops[from..at as usize];
@@ -622,6 +703,7 @@ impl Frame {
             let (mut from, end, weight) = match p {
                 Part::Entries(_, r, _) => (r.start, r.end, 1),
                 Part::Steps(r, _) => (0, runs[*r].placed.len(), 3),
+                Part::Wait => (0, 1, 1),
             };
             while from < end {
                 if room == 0 {
@@ -645,6 +727,10 @@ impl Frame {
                         room = room.saturating_sub(n * weight);
                         from += n;
                     }
+                    Part::Wait => {
+                        s.push(Part::Wait);
+                        from = end;
+                    }
                 }
             }
         }
@@ -661,6 +747,7 @@ impl Frame {
                     match p {
                         Part::Entries(t, r, state) => lists[*t].play(r.clone(), *state, &mut c, &mut times, core.programs),
                         Part::Steps(r, steps) => play_run(lists, &runs[*r], steps.clone(), &mut c, &mut times, core.programs),
+                        Part::Wait => wait(&mut c, true),
                     }
                 }
                 *made[i].lock() = Some((c.finish(), times));

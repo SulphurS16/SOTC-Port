@@ -28,6 +28,8 @@ pub struct Run {
     pub steps: Vec<(u32, u32, u32)>,
     /// The same in their new order, with the level of each.
     pub placed: Vec<(u32, u32, u32)>,
+    /// The next list begins with draws that read arguments.
+    pub read_after: bool,
 }
 
 /// Steps and levels of the last frame, and steps of which not everything they write is known.

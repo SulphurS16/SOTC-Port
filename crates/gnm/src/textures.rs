@@ -365,7 +365,7 @@ impl Textures {
             c.barriers();
             crate::context::copy_levels(c, to, *layer, from);
         }
-        c.buffers(gpu::Access::CopyTo, gpu::Access::All);
+        c.buffers(gpu::Access::CopyTo, gpu::Access::Work);
     }
 
     /// What programs wrote beside a depth texture becomes its depth (and the other way round with `back`).
@@ -382,7 +382,7 @@ impl Textures {
         c.buffers(gpu::Access::CopyTo, gpu::Access::CopyFrom);
         c.barriers();
         c.copy_to_image(&between, 0, 0, 0, to, &r, false);
-        c.buffers(gpu::Access::CopyTo, gpu::Access::All);
+        c.buffers(gpu::Access::CopyTo, gpu::Access::Work);
         Ok(())
     }
 }

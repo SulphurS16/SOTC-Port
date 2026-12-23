@@ -3,17 +3,20 @@
 use super::pipeline::{compare_index, stencil_op};
 use super::resources::{Buffer, Image, View, compare};
 use super::{Gpu, Pipeline, err};
-use crate::{Access, Load, RasterState, Rect, Region, Topology, Viewport};
+use crate::{Access, Load, Queue, RasterState, Rect, Region, Topology, Viewport};
 use ash::vk;
 use std::sync::atomic::Ordering::*;
 
 pub(crate) struct Recorder {
     pub pool: vk::CommandPool,
     pub raw: vk::CommandBuffer,
+    /// The queue its pool is for.
+    pub queue: Queue,
 }
 
 pub struct Commands {
     pub(crate) gpu: &'static Gpu,
+    queue: Queue,
     r: Option<Recorder>,
     pub(crate) cmd: vk::CommandBuffer,
     images: Vec<vk::ImageMemoryBarrier2<'static>>,
@@ -67,8 +70,16 @@ fn of(a: Access) -> (vk::PipelineStageFlags2, vk::AccessFlags2, vk::ImageLayout)
         Access::Present => (S::NONE, A::NONE, L::PRESENT_SRC_KHR),
         Access::Input => (S::INDEX_INPUT | S::DRAW_INDIRECT | shaders, A::INDEX_READ | A::UNIFORM_READ | A::INDIRECT_COMMAND_READ | A::SHADER_STORAGE_READ, L::GENERAL),
         Access::Compute => (
-            S::COMPUTE_SHADER | S::DRAW_INDIRECT | S::ALL_TRANSFER,
-            A::SHADER_SAMPLED_READ | A::SHADER_STORAGE_READ | A::SHADER_STORAGE_WRITE | A::UNIFORM_READ | A::INDIRECT_COMMAND_READ | A::TRANSFER_READ | A::TRANSFER_WRITE,
+            S::COMPUTE_SHADER | S::ALL_TRANSFER,
+            A::SHADER_SAMPLED_READ | A::SHADER_STORAGE_READ | A::SHADER_STORAGE_WRITE | A::UNIFORM_READ | A::TRANSFER_READ | A::TRANSFER_WRITE,
+            L::GENERAL,
+        ),
+        Access::Arguments => (S::DRAW_INDIRECT, A::INDIRECT_COMMAND_READ, L::GENERAL),
+        Access::Indices => (S::INDEX_INPUT, A::INDEX_READ, L::GENERAL),
+        Access::Work => (
+            shaders | tests | S::COLOR_ATTACHMENT_OUTPUT | S::INDEX_INPUT | S::ALL_TRANSFER,
+            A::SHADER_SAMPLED_READ | A::SHADER_STORAGE_READ | A::SHADER_STORAGE_WRITE | A::UNIFORM_READ | A::INDEX_READ | A::TRANSFER_READ | A::TRANSFER_WRITE
+                | A::COLOR_ATTACHMENT_READ | A::COLOR_ATTACHMENT_WRITE | A::DEPTH_STENCIL_ATTACHMENT_READ | A::DEPTH_STENCIL_ATTACHMENT_WRITE,
             L::GENERAL,
         ),
         Access::All => (S::ALL_COMMANDS, A::MEMORY_READ | A::MEMORY_WRITE, L::GENERAL),
@@ -83,22 +94,62 @@ fn layers(i: &Image, r: &Region, aspect: vk::ImageAspectFlags) -> vk::ImageSubre
     vk::ImageSubresourceLayers { aspect_mask: aspect & i.aspect, mip_level: r.mip, base_array_layer: r.layer, layer_count: r.layers }
 }
 
+/// What a queue that only copies knows of stages and accesses, and one that computes too.
+const COPIES: (vk::PipelineStageFlags2, vk::AccessFlags2) = (
+    vk::PipelineStageFlags2::from_raw(vk::PipelineStageFlags2::ALL_TRANSFER.as_raw() | vk::PipelineStageFlags2::ALL_COMMANDS.as_raw()),
+    vk::AccessFlags2::from_raw(vk::AccessFlags2::TRANSFER_READ.as_raw() | vk::AccessFlags2::TRANSFER_WRITE.as_raw() | vk::AccessFlags2::MEMORY_READ.as_raw() | vk::AccessFlags2::MEMORY_WRITE.as_raw()),
+);
+const BESIDE: (vk::PipelineStageFlags2, vk::AccessFlags2) = (
+    vk::PipelineStageFlags2::from_raw(
+        vk::PipelineStageFlags2::COMPUTE_SHADER.as_raw() | vk::PipelineStageFlags2::DRAW_INDIRECT.as_raw() | vk::PipelineStageFlags2::ALL_TRANSFER.as_raw() | vk::PipelineStageFlags2::ALL_COMMANDS.as_raw(),
+    ),
+    vk::AccessFlags2::from_raw(
+        vk::AccessFlags2::SHADER_SAMPLED_READ.as_raw()
+            | vk::AccessFlags2::SHADER_STORAGE_READ.as_raw()
+            | vk::AccessFlags2::SHADER_STORAGE_WRITE.as_raw()
+            | vk::AccessFlags2::UNIFORM_READ.as_raw()
+            | vk::AccessFlags2::INDIRECT_COMMAND_READ.as_raw()
+            | vk::AccessFlags2::TRANSFER_READ.as_raw()
+            | vk::AccessFlags2::TRANSFER_WRITE.as_raw()
+            | vk::AccessFlags2::MEMORY_READ.as_raw()
+            | vk::AccessFlags2::MEMORY_WRITE.as_raw(),
+    ),
+);
+
+/// What pipelines a queue takes.
+fn points(q: Queue) -> &'static [vk::PipelineBindPoint] {
+    match q {
+        Queue::Main => &[vk::PipelineBindPoint::GRAPHICS, vk::PipelineBindPoint::COMPUTE],
+        Queue::Beside => &[vk::PipelineBindPoint::COMPUTE],
+        Queue::Copies => &[],
+    }
+}
+
 impl Gpu {
     /// A new recording.
     pub fn commands(&'static self) -> Result<Commands, String> {
-        let ready = self.ready_commands.lock().pop();
+        self.commands_on(Queue::Main)
+    }
+
+    /// A new recording for `queue` (`Queue::Main` where the device has no such one).
+    pub fn commands_on(&'static self, queue: Queue) -> Result<Commands, String> {
+        let queue = self.there(queue);
+        let ready = {
+            let mut g = self.ready_commands.lock();
+            g.iter().rposition(|r| r.queue == queue).map(|i| g.swap_remove(i))
+        };
         let r = match ready {
             Some(r) => r,
             None => {
                 let done = self.finished();
                 let free = {
                     let mut g = self.free_commands.lock();
-                    g.iter().position(|x| x.0 <= done).map(|i| g.swap_remove(i).1)
+                    g.iter().position(|x| x.0 <= done && x.1.queue == queue).map(|i| g.swap_remove(i).1)
                 };
-                self.begin(free)?
+                self.begin(free, queue)?
             }
         };
-        Ok(Commands { gpu: self, cmd: r.raw, r: Some(r), images: Vec::new(), memory: Default::default() })
+        Ok(Commands { gpu: self, queue, cmd: r.raw, r: Some(r), images: Vec::new(), memory: Default::default() })
     }
 
     /// Begins the recordings the device is done with again, ahead of who needs them.
@@ -108,16 +159,16 @@ impl Gpu {
         self.free_commands.lock().retain_mut(|x| {
             let over = x.0 <= done;
             if over {
-                free.push(Recorder { pool: x.1.pool, raw: x.1.raw });
+                free.push(Recorder { pool: x.1.pool, raw: x.1.raw, queue: x.1.queue });
             }
             !over
         });
-        let l: Vec<_> = free.into_iter().filter_map(|r| self.begin(Some(r)).map_err(|e| crate::say(2, &e)).ok()).collect();
+        let l: Vec<_> = free.into_iter().filter_map(|r| { let q = r.queue; self.begin(Some(r), q) }.map_err(|e| crate::say(2, &e)).ok()).collect();
         self.ready_commands.lock().extend(l);
     }
 
     /// A recording begun: one the device is done with, or a new one.
-    fn begin(&self, free: Option<Recorder>) -> Result<Recorder, String> {
+    fn begin(&self, free: Option<Recorder>, queue: Queue) -> Result<Recorder, String> {
         // SAFETY: a pool is reset and used only once the device has finished its commands.
         unsafe {
             let r = match free {
@@ -126,14 +177,14 @@ impl Gpu {
                     r
                 }
                 None => {
-                    let pool = err("command pool", self.dev.create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(self.family).flags(vk::CommandPoolCreateFlags::TRANSIENT), None))?;
+                    let pool = err("command pool", self.dev.create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(self.families[queue as usize]).flags(vk::CommandPoolCreateFlags::TRANSIENT), None))?;
                     let raw = err("commands", self.dev.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(pool).command_buffer_count(1)))?[0];
-                    Recorder { pool, raw }
+                    Recorder { pool, raw, queue }
                 }
             };
             err("begin commands", self.dev.begin_command_buffer(r.raw, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)))?;
             let cmd = r.raw;
-            for p in [vk::PipelineBindPoint::GRAPHICS, vk::PipelineBindPoint::COMPUTE] {
+            for &p in points(queue) {
                 self.dev.cmd_bind_descriptor_sets(cmd, p, self.layout, 0, &[self.table.set], &[]);
             }
             Ok(r)
@@ -141,23 +192,37 @@ impl Gpu {
     }
 
     /// Submits recordings in order as one; waits for what `wait` names first (an image to draw on), signals what `signal`
-    /// names after. Returns the submission's number.
+    /// names after. Returns the submission's number. They go to the first queue, after no work of the others'.
     pub fn submit(&self, l: Vec<Submission>, wait: &[vk::Semaphore], signal: Option<vk::Semaphore>) -> Result<u64, String> {
+        self.submit_on(Queue::Main, l, 0, wait, signal)
+    }
+
+    /// Submits recordings of `queue` in order as one, once submission `after` and all before it are done, as far as they went to
+    /// other queues (of its own a queue begins them in their order: what waits for what there is said by barriers).
+    pub fn submit_on(&self, queue: Queue, l: Vec<Submission>, after: u64, wait: &[vk::Semaphore], signal: Option<vk::Semaphore>) -> Result<u64, String> {
+        let queue = self.there(queue);
         let infos: Vec<_> = l.iter().map(|s| vk::CommandBufferSubmitInfo::default().command_buffer(s.r.as_ref().unwrap().raw)).collect();
-        let waits: Vec<_> = wait.iter().map(|&s| vk::SemaphoreSubmitInfo::default().semaphore(s).stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)).collect();
+        let mut waits: Vec<_> = wait.iter().map(|&s| vk::SemaphoreSubmitInfo::default().semaphore(s).stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)).collect();
         let q = self.queue.lock();
         let n = self.submitted.load(Acquire) + 1;
-        let mut signals = vec![vk::SemaphoreSubmitInfo::default().semaphore(self.timeline).value(n).stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)];
+        let done = self.finished.load(Acquire);
+        for (k, l) in self.open.lock().iter().enumerate().filter(|x| x.0 != queue as usize) {
+            if let Some(&v) = l.iter().rev().find(|&&x| x <= after).filter(|&&v| v > done) {
+                waits.push(vk::SemaphoreSubmitInfo::default().semaphore(self.timelines[k]).value(v).stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS));
+            }
+        }
+        let mut signals = vec![vk::SemaphoreSubmitInfo::default().semaphore(self.timelines[queue as usize]).value(n).stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)];
         if let Some(s) = signal {
             signals.push(vk::SemaphoreSubmitInfo::default().semaphore(s).stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS));
         }
         let info = [vk::SubmitInfo2::default().command_buffer_infos(&infos).wait_semaphore_infos(&waits).signal_semaphore_infos(&signals)];
         // SAFETY: the queue is held; the recordings are finished and submitted once.
-        let r = unsafe { self.dev.queue_submit2(*q, &info, vk::Fence::null()) };
+        let r = unsafe { self.dev.queue_submit2(q[queue as usize], &info, vk::Fence::null()) };
         if r == Err(vk::Result::ERROR_DEVICE_LOST) {
             self.lost();
         }
         err("submit", r)?;
+        self.open.lock()[queue as usize].push_back(n);
         self.submitted.store(n, Release);
         drop(q);
         let mut g = self.free_commands.lock();
@@ -169,7 +234,7 @@ impl Gpu {
 
     pub(crate) fn with_queue<T>(&self, f: impl FnOnce(vk::Queue) -> T) -> T {
         let q = self.queue.lock();
-        f(*q)
+        f(q[0])
     }
 }
 
@@ -199,7 +264,7 @@ impl Commands {
     pub fn lend(&mut self, f: impl FnOnce(vk::CommandBuffer)) {
         self.barriers();
         f(self.cmd);
-        for p in [vk::PipelineBindPoint::GRAPHICS, vk::PipelineBindPoint::COMPUTE] {
+        for &p in points(self.queue) {
             // SAFETY: as when the recording was begun.
             unsafe { self.gpu.dev.cmd_bind_descriptor_sets(self.cmd, p, self.gpu.layout, 0, &[self.gpu.table.set], &[]) };
         }
@@ -207,13 +272,28 @@ impl Commands {
 
     // --- Ordering -----------------------------------------------------------------------------------------------------
 
+    /// `of`, as far as this recording's queue knows it.
+    fn of(&self, a: Access) -> (vk::PipelineStageFlags2, vk::AccessFlags2, vk::ImageLayout) {
+        let (s, x, l) = of(a);
+        match self.queue {
+            Queue::Main => (s, x, l),
+            Queue::Beside => (s & BESIDE.0, x & BESIDE.1, l),
+            Queue::Copies => (s & COPIES.0, x & COPIES.1, l),
+        }
+    }
+
+    /// The queue it is for.
+    pub fn queue(&self) -> Queue {
+        self.queue
+    }
+
     /// Asks for an image (all of it) to go from one access to another; `barriers` carries it out.
     pub fn image(&mut self, i: &Image, from: Access, to: Access) {
         // (Two changes of one image have an order only in two barriers. Levels of it, all changed at once, don't meet.)
         if self.images.iter().any(|b| b.image == i.raw && b.subresource_range.level_count == vk::REMAINING_MIP_LEVELS) {
             self.barriers();
         }
-        let ((s0, a0, l0), (s1, a1, l1)) = (of(from), of(to));
+        let ((s0, a0, l0), (s1, a1, l1)) = (self.of(from), self.of(to));
         self.images.push(
             vk::ImageMemoryBarrier2::default()
                 .src_stage_mask(s0)
@@ -239,7 +319,7 @@ impl Commands {
 
     /// Asks for the results of one kind of access to buffers to be seen by another.
     pub fn buffers(&mut self, from: Access, to: Access) {
-        let ((s0, a0, _), (mut s1, mut a1, _)) = (of(from), of(to));
+        let ((s0, a0, _), (mut s1, mut a1, _)) = (self.of(from), self.of(to));
         // (Where the device makes commands itself from lists, it reads them as indirect arguments are read, in a stage of its
         // own.)
         if self.gpu.caps.generated && s1.contains(vk::PipelineStageFlags2::DRAW_INDIRECT) {
