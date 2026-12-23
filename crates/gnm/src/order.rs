@@ -475,3 +475,16 @@ fn levels<'a>(core: &Core, x: &mut Levels, epochs: &[u32], touches: &dyn Fn(usiz
     }
     out
 }
+
+#[cfg(test)]
+mod tests {
+    use super::Copies;
+
+    #[test]
+    fn words_are_found_where_copies_went() {
+        let mut c = Copies::default();
+        c.before.insert(0x30_0000_0040, vec![7, 8, 9]);
+        c.before.insert(0x30_0000_1000, vec![1]);
+        assert_eq!([0x3C, 0x40, 0x48, 0x4C, 0x1000, 0x1004].map(|a| c.word(0x30_0000_0000 + a)), [None, Some(7), Some(9), None, Some(1), None]);
+    }
+}

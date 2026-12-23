@@ -127,3 +127,33 @@ impl Source {
         Some(Source { image: get_image(r)?, words: [get_prov(r, 0)?, get_prov(r, 0)?] })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A T# reached from the registers by one table: its words are read at 0x1000 + 0x40 + 4 and + 12.
+    fn source() -> Source {
+        let table = || Ptr::User(0);
+        let word = |at: u32| Prov::Mem(table(), at);
+        Source { image: ImageUse { resource: 5, shape: Shape::D2, class: Class::Float, storage: false }, words: [word(0x44), word(0x4C)] }
+    }
+
+    #[test]
+    fn a_look_tells_nothing_yet_from_cannot_be_read() {
+        let (s, user) = (source(), [0x1000u32, 0]);
+        // A volume of floats: format 12, numbers 7; type 10.
+        let volume = |a: u64| match a {
+            0x1044 => Some(12 << 20 | 7 << 26),
+            0x104C => Some(10u32 << 28),
+            _ => None,
+        };
+        assert_eq!(s.look(&user, &volume), Look::Is(Shape::D3, Class::Float));
+        // Zeros: the table isn't filled yet. No answer: its memory can't be read now. Neither says what the image is.
+        assert_eq!(s.look(&user, &|_| Some(0)), Look::Empty);
+        assert_eq!(s.look(&user, &|_| None), Look::Unread);
+        // What the lanes work out can't be followed at all.
+        let lanes = Source { words: [Prov::Unknown, Prov::Unknown], ..source() };
+        assert_eq!(lanes.look(&user, &volume), Look::Never);
+    }
+}
