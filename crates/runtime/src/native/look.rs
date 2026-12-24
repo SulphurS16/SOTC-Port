@@ -255,6 +255,35 @@ pub fn control(line: &str) {
                 *super::showing::WINDOW_SHOT.lock() = Some(d.join(format!("window_{}.png", w.next().unwrap_or("shot"))));
             }
         }
+        // files: how many textures of files there are, and what their images take: without and with their streamed parts, and whole.
+        Some("files") => {
+            let (n, [own, parts, whole]) = core().textures.files();
+            let (used, reserved) = core().g.memory_used();
+            crate::info!("native: {n} files' textures: {} MiB of their own, {} MiB of loaded parts, whole they would take {} MiB; all video memory: {} MiB used, {} MiB taken", own >> 20, parts >> 20, whole >> 20, used >> 20, reserved >> 20);
+            let m = core().g.video_memory_of().map(|b| b >> 20);
+            crate::info!("native: of the card's own: {} MiB taken for what stays ({} used), {} for loaded parts ({} used); the system grants {:?} MiB, counts {:?}", m[0], m[1], m[2], m[3], core().g.video_memory().map(|x| x[0] >> 20), core().g.video_memory().map(|x| x[1] >> 20));
+            // (`files all`: the rest by kind and the largest of them. An image looked at several ways counts once.)
+            if w.next() == Some("all") {
+                let mut l: Vec<(u64, String, usize)> = Vec::new();
+                core().textures.each(|_, t| {
+                    let one = |i: &std::sync::Arc<gnm::gpu::Image>| (std::sync::Arc::as_ptr(i) as usize, i.bytes(), i.desc);
+                    for (p, b, d) in [Some(one(&t.image)), t.beside.as_ref().map(one)].into_iter().flatten().filter(|_| t.use_ != gnm::textures::Use::File) {
+                        if !l.iter().any(|x| x.2 == p) {
+                            l.push((b, format!("{} {:?} {}x{}x{} {} levels {:?}", t.name, t.use_, d.width, d.height, d.depth * d.layers, d.mips, d.format), p));
+                        }
+                    }
+                });
+                l.sort_by_key(|x| std::cmp::Reverse(x.0));
+                let sum: u64 = l.iter().map(|x| x.0).sum();
+                crate::info!("native: {} other images: {} MiB; what isn't images: {} MiB", l.len(), sum >> 20, used.saturating_sub(sum + own + parts) >> 20);
+                for x in l.iter().take(40) {
+                    crate::info!("native:   {:7.1} MiB {}", x.0 as f64 / 1048576.0, x.1);
+                }
+            }
+        }
+        // pool MIB (0: by the card), loads N (0: the game's): what the game's textures may take, and how many parts of them load at once (`pool`).
+        Some("pool") => super::pool::CHOSEN.store(w.next().and_then(|v| v.parse().ok()).unwrap_or(0), Relaxed),
+        Some("loads") => super::pool::LOADS.store(w.next().and_then(|v| v.parse().ok()).unwrap_or(0), Relaxed),
         // hud hud_size|menu_size|edge_distance|hud_width VALUE: as the PC menu's rows (`hud`).
         Some("hud") => super::hud::set(w.next().unwrap_or(""), w.next().unwrap_or("")),
         // hdr ten|linear|off: the window's pictures through HDR10 and back, or as linear light, 80 nits a unit (`showing::THROUGH`).

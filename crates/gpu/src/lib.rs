@@ -63,6 +63,8 @@ pub struct Caps {
     pub present_wait: bool,
     /// NVIDIA's Reflex: the driver says when to begin a frame.
     pub reflex: bool,
+    /// The system says how much video memory it grants (`Gpu::video_memory`).
+    pub budget: bool,
     /// The driver can be told whether a window may take the whole screen for itself (`Gpu::screen`; Windows).
     pub exclusive: bool,
     /// The device's clock can be read together with the processor's (`Gpu::when`).
@@ -96,6 +98,8 @@ pub mod usage {
     pub const STORAGE: u32 = 2;
     pub const COLOR: u32 = 4;
     pub const DEPTH: u32 = 8;
+    /// Such images come and go (streamed textures): they share no memory with those that stay, so that it can be given back.
+    pub const PASSING: u32 = 1 << 16;
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

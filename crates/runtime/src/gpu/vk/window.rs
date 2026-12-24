@@ -571,7 +571,9 @@ pub fn output_size() -> (u32, u32) {
         return r;
     }
     let s = crate::config::settings();
-    if let Some(r) = s.render_resolution {
+    // (`SOTC_DISPLAY_SCALE=150` for test runs: `render_scale`, whatever size the settings ask for.)
+    let scale: Option<u32> = std::env::var("SOTC_DISPLAY_SCALE").ok().and_then(|v| v.trim().parse().ok());
+    if let Some(r) = s.render_resolution.filter(|_| scale.is_none()) {
         return r;
     }
     let Some(m) = (unsafe { find_monitor(&s.monitor) }) else { return (1920, 1080) };
@@ -584,9 +586,8 @@ pub fn output_size() -> (u32, u32) {
             (w as u32, h as u32)
         }
     };
-    // (Drawn larger than it is shown, as far as the accepted sizes go. `SOTC_DISPLAY_SCALE=150` for test runs.)
-    let asked = std::env::var("SOTC_DISPLAY_SCALE").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(s.render_scale);
-    let k = asked.min(sotc_config::settings::render_scale_max(h)).max(100);
+    // (Drawn larger than it is shown, as far as the accepted sizes go.)
+    let k = scale.unwrap_or(s.render_scale).min(sotc_config::settings::render_scale_max(h)).max(100);
     let (w, h) = (w * k / 100, h * k / 100);
     // (The aspect ratio setting: the display's own shape, or a fixed one
     // inside it -- the picture then letterboxed or pillarboxed.)

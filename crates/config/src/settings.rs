@@ -456,6 +456,9 @@ pub fn render_size_ok((w, h): (u32, u32)) -> bool {
     (RENDER_MIN.0..=RENDER_MAX.0).contains(&w) && (RENDER_MIN.1..=RENDER_MAX.1).contains(&h)
 }
 
+/// Sizes of the game's budget for textures, MiB; its own is the last.
+pub const TEXTURE_MEMORY: std::ops::RangeInclusive<u32> = 384..=5120;
+
 /// How much larger than the display the picture may be drawn (percent, `render_scale`), as far as RENDER_MAX lets it.
 pub const RENDER_SCALE_MAX: u32 = 200;
 /// The largest of those that still changes something on a display so high.
@@ -571,6 +574,8 @@ pub struct Settings {
     pub upscaling: Upscaling,
     /// Anisotropic filtering forced on the game's textures: 2-16, 0 the game's own.
     pub texture_filtering: u32,
+    /// Video memory the game's textures may take, MiB (0: by the card, TEXTURE_MEMORY).
+    pub texture_memory: u32,
     /// Level of detail: how far finer models and textures reach.
     pub detail: Quality,
     /// Sun shadows: how far they reach and their resolution.
@@ -636,6 +641,7 @@ impl Default for Settings {
             anti_aliasing: AntiAliasing::Game,
             upscaling: Upscaling::Native,
             texture_filtering: 0,
+            texture_memory: 0,
             detail: Quality::Ps4,
             shadows: Quality::Ps4,
             hidden_trophies: false,
@@ -782,6 +788,9 @@ upscaling = native
 # Texture filtering: game (as on the PS4) or 2x, 4x, 8x, 16x anisotropic
 # filtering (sharper textures at an angle; 16x costs a little GPU time).
 texture_filtering = game
+# Video memory the game's textures may take: auto (by the graphics card and what
+# else uses it), or MiB (384-5120, the game's own).
+texture_memory = auto
 # Level of detail and shadows: low (below the PS4), ps4, high or ultra (above it:
 # finer models further away; shadows further and sharper -- more GPU time).
 detail = ps4
@@ -1033,6 +1042,13 @@ impl Settings {
                     Some(&q) => s.shadows = q,
                     None => errs.push(bad("low, ps4, high or ultra")),
                 },
+                "texture_memory" => match lv.as_str() {
+                    "auto" | "0" => s.texture_memory = 0,
+                    v => match num(v).filter(|n| TEXTURE_MEMORY.contains(n)) {
+                        Some(n) => s.texture_memory = n,
+                        None => errs.push(bad(&format!("auto or {}-{}", TEXTURE_MEMORY.start(), TEXTURE_MEMORY.end()))),
+                    },
+                },
                 "texture_filtering" => match lv.trim_end_matches('x') {
                     "game" | "" => s.texture_filtering = 0,
                     n => match num(n).filter(|n| [2, 4, 8, 16].contains(n)) {
@@ -1135,6 +1151,7 @@ impl Settings {
         f.set("anti_aliasing", self.anti_aliasing.key());
         f.set("upscaling", self.upscaling.key());
         f.set("texture_filtering", &if self.texture_filtering == 0 { "game".to_string() } else { format!("{}x", self.texture_filtering) });
+        f.set("texture_memory", &if self.texture_memory == 0 { "auto".to_string() } else { self.texture_memory.to_string() });
         f.set("detail", self.detail.key());
         f.set("shadows", self.shadows.key());
         f.set("hidden_trophies", if self.hidden_trophies { "show" } else { "hide" });
@@ -1278,6 +1295,7 @@ mod tests {
             upscaling: Upscaling::Balanced,
             detail: Quality::Ultra,
             shadows: Quality::Low,
+            texture_memory: 2048,
             game_dir: Some(PathBuf::from(r"E:\Games\CUSA08809")),
             hidden_trophies: true,
             skip_logos: true,

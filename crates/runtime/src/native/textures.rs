@@ -275,9 +275,16 @@ extern "sysv64" fn part(texture: u64, part: i32) {
         if part > before && rd::<i32>(texture + PART) == part {
             let p = rd::<u64>(texture + PARTS) + part as u64 * 0x50;
             let (first, n): (u16, u16) = (rd(p), rd(p + 2));
-            // (A part's pages are its own.)
-            let (a, b) = upload(id(texture), rd(texture + PIXELS), first as u32, (first + n.max(1) - 1) as u32);
-            super::memory::done_with(a, b);
+            let (t, pixels) = (id(texture), rd::<u64>(texture + PIXELS));
+            if t != 0 && pixels != 0 {
+                match core().textures.arrive(t, part, pixels as *const u8, first as u32..=(first + n.max(1) - 1) as u32) {
+                    // (A part's pages are its own.)
+                    Ok((a, b)) => super::memory::done_with(a, b),
+                    Err(e) => crate::error!("native: a part of texture {t}: {e}"),
+                }
+            }
+        } else if part < before {
+            core().textures.leave(id(texture), part);
         }
     }
 }

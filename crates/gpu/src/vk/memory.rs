@@ -48,13 +48,21 @@ pub struct MappedRange {
     pub size: u64,
 }
 
+/// What never shares a block: images laid out for speed and plain data, and images that come and go with those that stay.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Class {
+    Images,
+    Passing,
+    Linear,
+}
+
 struct Block {
     raw: vk::DeviceMemory,
     size: u64,
     ptr: *mut u8,
     ty: u32,
-    /// Images laid out for speed and plain data never share a block.
-    linear: bool,
+    /// What shares a block.
+    class: Class,
     /// (offset, size), by offset.
     holes: Vec<(u64, u64)>,
     whole: bool,
@@ -81,6 +89,22 @@ impl Allocator {
     pub fn used(&self) -> (u64, u64) {
         let reserved = self.blocks.lock().iter().flatten().map(|b| b.size).sum();
         (self.used.load(std::sync::atomic::Ordering::Relaxed), reserved)
+    }
+
+    /// Bytes of the device's own memory (without what the processor writes directly): taken by blocks of what stays and used in them, and the same for what comes and goes.
+    pub fn of_device(&self) -> [u64; 4] {
+        use vk::MemoryPropertyFlags as F;
+        let own = |ty: u32| {
+            let f = self.props.memory_types[ty as usize].property_flags;
+            f.contains(F::DEVICE_LOCAL) && !f.contains(F::HOST_VISIBLE)
+        };
+        let mut n = [0; 4];
+        for b in self.blocks.lock().iter().flatten().filter(|b| own(b.ty)) {
+            let k = if b.class == Class::Passing { 2 } else { 0 };
+            n[k] += b.size;
+            n[k + 1] += b.size - b.holes.iter().map(|h| h.1).sum::<u64>();
+        }
+        n
     }
 
     /// Memory types fit for a kind, best first.
@@ -120,10 +144,10 @@ impl Allocator {
         (0..l.len() as u32).filter(|i| bits >> i & 1 != 0 && l[*i as usize].property_flags.contains(F::HOST_VISIBLE | F::HOST_COHERENT)).max_by_key(|&i| l[i as usize].property_flags.contains(F::HOST_CACHED))
     }
 
-    pub fn alloc(&self, dev: &ash::Device, req: vk::MemoryRequirements, kind: Kind, linear: bool) -> Result<Memory, String> {
+    pub fn alloc(&self, dev: &ash::Device, req: vk::MemoryRequirements, kind: Kind, class: Class) -> Result<Memory, String> {
         let types = self.types(kind, req.memory_type_bits);
         for &ty in &types {
-            if let Some(m) = self.alloc_from(dev, req, ty, linear)? {
+            if let Some(m) = self.alloc_from(dev, req, ty, class)? {
                 self.used.fetch_add(m.size, std::sync::atomic::Ordering::Relaxed);
                 return Ok(m);
             }
@@ -131,7 +155,7 @@ impl Allocator {
         Err(format!("out of memory for {} bytes ({kind:?})", req.size))
     }
 
-    fn alloc_from(&self, dev: &ash::Device, req: vk::MemoryRequirements, ty: u32, linear: bool) -> Result<Option<Memory>, String> {
+    fn alloc_from(&self, dev: &ash::Device, req: vk::MemoryRequirements, ty: u32, class: Class) -> Result<Option<Memory>, String> {
         let align = req.alignment.max(1);
         let size = req.size.next_multiple_of(align.min(4096));
         let mut blocks = self.blocks.lock();
@@ -141,7 +165,7 @@ impl Allocator {
             let mut best: Option<(u64, usize, usize, u64)> = None;
             for (b, x) in blocks.iter().enumerate() {
                 let Some(x) = x else { continue };
-                if x.ty != ty || x.linear != linear || x.whole {
+                if x.ty != ty || x.class != class || x.whole {
                     continue;
                 }
                 for (h, &(o, n)) in x.holes.iter().enumerate() {
@@ -175,7 +199,7 @@ impl Allocator {
         unsafe {
             let mut flags = vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
             let mut info = vk::MemoryAllocateInfo::default().allocation_size(bytes).memory_type_index(ty);
-            if linear && self.addresses {
+            if class == Class::Linear && self.addresses {
                 info = info.push_next(&mut flags);
             }
             let raw = match dev.allocate_memory(&info, None) {
@@ -193,7 +217,7 @@ impl Allocator {
                 self.direct_used.fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
             }
             let holes = if bytes > size { vec![(size, bytes - size)] } else { vec![] };
-            let block = Block { raw, size: bytes, ptr, ty, linear, holes, whole: big };
+            let block = Block { raw, size: bytes, ptr, ty, class, holes, whole: big };
             let i = match blocks.iter().position(|b| b.is_none()) {
                 Some(i) => {
                     blocks[i] = Some(block);
@@ -220,8 +244,8 @@ impl Allocator {
         self.used.fetch_sub(m.size, std::sync::atomic::Ordering::Relaxed);
         let mut blocks = self.blocks.lock();
         let spare = {
-            let ty = blocks[m.block as usize].as_ref().unwrap().ty;
-            blocks.iter().flatten().filter(|b| b.ty == ty && !b.whole && b.holes == [(0, b.size)]).count()
+            let (ty, class) = blocks[m.block as usize].as_ref().map(|b| (b.ty, b.class)).unwrap();
+            blocks.iter().flatten().filter(|b| (b.ty, b.class) == (ty, class) && !b.whole && b.holes == [(0, b.size)]).count()
         };
         let b = blocks[m.block as usize].as_mut().unwrap();
         let i = b.holes.partition_point(|h| h.0 < m.offset);

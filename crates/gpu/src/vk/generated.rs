@@ -251,7 +251,7 @@ impl Gpu {
             if req.memory_type_bits & types != 0 {
                 req.memory_type_bits &= types;
             }
-            let memory = match self.memory.alloc(&self.dev, req, super::memory::Kind::Device, true) {
+            let memory = match self.memory.alloc(&self.dev, req, super::memory::Kind::Device, super::memory::Class::Linear) {
                 Ok(m) => m,
                 Err(e) => {
                     self.dev.destroy_buffer(raw, None);

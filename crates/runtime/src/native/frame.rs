@@ -415,6 +415,7 @@ fn count(shown: Duration) {
     s.frames.push((now - s.last).as_secs_f32() * 1e3);
     times((now - s.last).as_secs_f32() * 1e3);
     crate::overlay::frame((now - s.last).as_secs_f32() * 1e3);
+    super::pool::tend((now - s.last).as_secs_f32() * 1e3);
     s.last = now;
     s.shown += shown;
     s.counts = c;

@@ -1824,16 +1824,17 @@ impl Context {
 /// Copies all levels of `from` into `to`, from layer `layer` on.
 pub(crate) fn copy_levels(c: &mut Commands, to: &Texture, layer: u32, from: &Texture) {
     let (a, b) = (&from.image.desc, &to.image.desc);
-    // (Levels as the game counts them; either may be without its largest, `textures::DROP`.)
+    // (Levels as the game counts them; either may be without its largest, `textures::DROP`, or have them in images of their own.)
     let (x, y) = (from.dropped, to.dropped);
-    for mip in x.max(y)..(a.mips + x).min(b.mips + y) {
-        let size = [(a.width >> (mip - x)).max(1), (a.height >> (mip - x)).max(1), 1];
+    for mip in from.top().max(y)..(a.mips + x).min(b.mips + y) {
+        let Some((image, begins)) = from.holds(mip) else { continue };
+        let size = [(image.desc.width >> (mip - begins)).max(1), (image.desc.height >> (mip - begins)).max(1), 1];
         let layers = a.layers.min(b.layers.saturating_sub(layer));
         if layers == 0 {
             return;
         }
         let r = |mip, layer| Region { mip, layer, layers, offset: [0; 3], size };
-        c.copy_image(&from.image, &r(mip - x, 0), &to.image, &r(mip - y, layer));
+        c.copy_image(&image, &r(mip - begins, 0), &to.image, &r(mip - y, layer));
     }
 }
 

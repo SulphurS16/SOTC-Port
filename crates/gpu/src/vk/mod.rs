@@ -501,6 +501,7 @@ impl Gpu {
                 ids,
                 present_wait: waits,
                 reflex,
+                budget: dhas(ash::ext::memory_budget::NAME) && !without("budget"),
                 exclusive: has(khr::get_surface_capabilities2::NAME) && dhas(ash::ext::full_screen_exclusive::NAME) && !without("exclusive"),
                 clocks: clock_name.is_some(),
                 generated: generating && f_gen.generated != 0 && f_m5.on != 0 && p_gen.enough(),
@@ -649,6 +650,9 @@ impl Gpu {
             }
             if caps.exclusive {
                 names.push(ash::ext::full_screen_exclusive::NAME.as_ptr());
+            }
+            if caps.budget {
+                names.push(ash::ext::memory_budget::NAME.as_ptr());
             }
             if let Some(n) = clock_name {
                 names.push(n.as_ptr());
@@ -815,6 +819,25 @@ impl Gpu {
             out.extend_from_slice(&d);
         }
         out
+    }
+
+    /// Bytes of video memory our own things take: blocks of those that stay, what of them is used, and the same for images that come and go (`usage::PASSING`).
+    pub fn video_memory_of(&self) -> [u64; 4] {
+        self.memory.of_device()
+    }
+
+    /// Bytes of video memory the system grants this program now, and how many it uses, as the system counts them; None where it doesn't say.
+    pub fn video_memory(&self) -> Option<[u64; 2]> {
+        if !self.caps.budget {
+            return None;
+        }
+        let mut b = vk::PhysicalDeviceMemoryBudgetPropertiesEXT::default();
+        let mut p = vk::PhysicalDeviceMemoryProperties2::default().push_next(&mut b);
+        // SAFETY: a question about this device.
+        unsafe { self.instance.get_physical_device_memory_properties2(self.pdev, &mut p) };
+        let heaps = p.memory_properties;
+        let i = (0..heaps.memory_heap_count as usize).filter(|&i| heaps.memory_heaps[i].flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL)).max_by_key(|&i| heaps.memory_heaps[i].size)?;
+        Some([b.heap_budget[i], b.heap_usage[i]])
     }
 
     /// The number the next submission gets.

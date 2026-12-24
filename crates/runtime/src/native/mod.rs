@@ -20,6 +20,7 @@ mod taa;
 pub mod memory;
 mod own;
 mod particles;
+pub mod pool;
 mod patches;
 pub(crate) mod patch;
 mod room;
@@ -200,9 +201,13 @@ pub fn start(title: Option<&str>) -> Result<(), String> {
         gnm::textures::DROP.store(n, std::sync::atomic::Ordering::Relaxed);
         crate::info!("native: files' textures without their {n} largest levels");
     }
+    if std::env::var("SOTC_WHOLE_TEXTURES").is_ok_and(|v| v == "1") {
+        gnm::textures::WHOLE.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
     let core = gnm::Core::new(g, window(memory::START)..=window(memory::CARD_END))?;
     CORE.set(core).map_err(|_| "started twice")?;
     texture_filtering(crate::gpu::resources::forced_aniso());
+    pool::CHOSEN.store(crate::config::settings().texture_memory, std::sync::atomic::Ordering::Relaxed);
     // (The game's temporal anti-aliasing by an upscaler, when one is chosen.)
     gnm::context::INSTEAD.set(taa::instead).ok();
     particles::begin();

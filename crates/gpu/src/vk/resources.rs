@@ -1,6 +1,6 @@
 //! Images, buffers, views, samplers, and the one table of descriptors every program indexes.
 
-use super::memory::{Kind, Memory};
+use super::memory::{Class, Kind, Memory};
 use super::{Garbage, Gpu, err};
 use crate::{Compare, Filter, Format, FormatClass, ImageDesc, ImageKind, SamplerDesc, ViewDesc, ViewKind, Wrap, usage};
 use ash::vk;
@@ -299,7 +299,7 @@ impl Gpu {
         unsafe {
             let raw = self.dev.create_image(&info, None).map_err(|e| format!("image {d:?}: {e}"))?;
             let req = self.dev.get_image_memory_requirements(raw);
-            let memory = match self.memory.alloc(&self.dev, req, Kind::Device, false) {
+            let memory = match self.memory.alloc(&self.dev, req, Kind::Device, if d.usage & usage::PASSING != 0 { Class::Passing } else { Class::Images }) {
                 Ok(m) => m,
                 Err(e) => {
                     self.dev.destroy_image(raw, None);
@@ -406,7 +406,7 @@ impl Gpu {
         unsafe {
             let raw = err("buffer", self.dev.create_buffer(&self.buffer_info().size(size).usage(usage), None))?;
             let req = self.dev.get_buffer_memory_requirements(raw);
-            let memory = match self.memory.alloc(&self.dev, req, kind, true) {
+            let memory = match self.memory.alloc(&self.dev, req, kind, Class::Linear) {
                 Ok(m) => m,
                 Err(e) => {
                     self.dev.destroy_buffer(raw, None);

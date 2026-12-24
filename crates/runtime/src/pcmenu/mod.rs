@@ -514,6 +514,17 @@ fn build() -> Menu {
         &vals(&[("game", "Game"), ("2x", "2x"), ("4x", "4x"), ("8x", "8x"), ("16x", "16x")]),
         Effect::Now,
     ));
+    if crate::native::on() {
+        let v = vals(&[("auto", "Auto"), ("1024", "1 GB"), ("1536", "1.5 GB"), ("2048", "2 GB"), ("3072", "3 GB"), ("4096", "4 GB"), ("5120", "5 GB")]);
+        let v = with_current(v, cur(&b, "texture_memory").as_deref());
+        pc.push(b.choice(
+            "texture_memory",
+            "Texture Memory",
+            Some("How much video memory the game's textures may take. With less, far ones are coarser and near ones come later. Auto: as much as the graphics card has left."),
+            &v,
+            Effect::Now,
+        ));
+    }
     let levels = vals(&[("low", "Low"), ("ps4", "PS4"), ("high", "High"), ("ultra", "Ultra")]);
     pc.push(b.choice(
         "detail",
@@ -1049,6 +1060,7 @@ fn live(m: &Menu, id: &str, setting: &str) {
         }),
         "field_of_view" => crate::fov::set(setting.parse().unwrap_or(100)),
         "hud_size" | "menu_size" | "edge_distance" | "hud_width" => crate::native::hud::set(id, setting),
+        "texture_memory" => crate::native::pool::CHOSEN.store(setting.parse().unwrap_or(0), std::sync::atomic::Ordering::Relaxed),
         "sharpening" => crate::gpu::vk::post::set_sharpening(setting.parse().unwrap_or(0)),
         "hdr" => crate::gpu::vk::set_hdr(Some(setting != "off"), None),
         "hdr_white" => crate::gpu::vk::set_hdr(None, setting.parse().ok()),

@@ -24,6 +24,25 @@ pub enum Use {
 
 type TargetKey = (u32, u32, u32, Format);
 
+/// A streamed part of a file's texture that is on the card: an image with its levels and copies of all smaller ones. The texture's descriptions name its first level while it is
+/// there, and that level's entry shows this image; without it they name a smaller one's, whose image has been there all along. So what isn't loaded takes no video memory, and no
+/// entry changes while a frame may still use it.
+struct Part {
+    /// The engine's number of it, and its largest level.
+    number: i32,
+    first: u32,
+    image: Arc<Image>,
+    _views: Vec<View>,
+    /// The levels whose entries show it.
+    shows: std::ops::Range<u32>,
+    /// The frame in which the engine took it away.
+    left: Option<u64>,
+}
+/// Frames a part that was taken away stays: longer than any frame is in flight.
+const PART_KEPT: u64 = 10;
+/// Files' textures are made whole from the start, whatever is loaded of them, as until 2026-12-24 (`SOTC_WHOLE_TEXTURES=1`, to compare).
+pub static WHOLE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 pub struct Texture {
     pub name: String,
     pub image: Arc<Image>,
@@ -36,8 +55,9 @@ pub struct Texture {
     /// The T# as it was when the texture was made.
     pub t: sharp::Texture,
     pub format: Format,
-    /// So many of its largest levels aren't on the card (`DROP`): its image begins with the next.
+    /// So many of its largest levels aren't in its image, which begins with the next: they come in parts (`Part`), or not at all (`DROP`).
     pub dropped: u32,
+    parts: Mutex<Vec<Part>>,
     /// Where in it the game draws what it draws at the target's beginning: x, y, and that part's size (a canvas of another shape than
     /// the picture, in its middle).
     pub part: std::sync::OnceLock<[u32; 4]>,
@@ -56,6 +76,28 @@ fn dropped(t: &sharp::Texture) -> u32 {
 }
 
 impl Texture {
+    /// Layers its views show.
+    fn layers(&self) -> u32 {
+        let d = self.image.desc;
+        let (a, b) = (self.t.first_layer.min(d.layers - 1), self.t.last_layer.min(d.layers - 1));
+        if self.t.kind == Kind::Cube { (b + 1 - a).max(6).min(d.layers) / 6 * 6 } else { b.max(a) + 1 - a }
+    }
+    /// The largest level on the card now.
+    pub fn top(&self) -> u32 {
+        self.parts.lock().iter().filter(|p| p.left.is_none()).map(|p| p.first).min().unwrap_or(self.dropped)
+    }
+    /// The smallest image that has a level, and the first level it has.
+    pub fn holds(&self, mip: u32) -> Option<(Arc<Image>, u32)> {
+        if mip >= self.dropped {
+            return Some((self.image.clone(), self.dropped));
+        }
+        self.parts.lock().iter().filter(|p| p.first <= mip).max_by_key(|p| p.first).map(|p| (p.image.clone(), p.first))
+    }
+    /// Bytes of its images: its own, those of its parts, and what one with every level would take.
+    pub fn bytes(&self) -> [u64; 3] {
+        let (own, parts) = (self.image.bytes(), self.parts.lock().iter().map(|p| p.image.bytes()).sum());
+        [own, parts, if self.use_ == Use::File { own << (2 * self.dropped) } else { own }]
+    }
     pub fn is_depth(&self) -> bool {
         self.image.desc.usage & usage::DEPTH != 0
     }
@@ -80,6 +122,15 @@ struct Copy {
     at: u64,
 }
 
+/// A level one image has that another needs as well.
+struct Lower {
+    from: Arc<Image>,
+    to: Arc<Image>,
+    mips: [u32; 2],
+    layers: u32,
+    size: [u32; 3],
+}
+
 /// Work that goes in front of the next lists, in this order.
 #[derive(Default)]
 pub(crate) struct Waiting {
@@ -87,12 +138,14 @@ pub(crate) struct Waiting {
     new: Vec<Arc<Image>>,
     /// Pixels on their way.
     copies: Vec<Copy>,
+    /// Smaller levels for parts that came, from the images that have them.
+    lower: Vec<Lower>,
     /// Whole textures copied into layers of others.
     layers: Vec<(Arc<Texture>, u32, Arc<Texture>)>,
 }
 impl Waiting {
     pub(crate) fn is_empty(&self) -> bool {
-        self.new.is_empty() && self.copies.is_empty() && self.layers.is_empty()
+        self.new.is_empty() && self.copies.is_empty() && self.lower.is_empty() && self.layers.is_empty()
     }
 }
 
@@ -103,6 +156,8 @@ pub struct Textures {
     numbers: Mutex<Numbers>,
     frame: AtomicU64,
     waiting: Mutex<Waiting>,
+    /// Textures with parts that were taken away, since when.
+    leaving: Mutex<VecDeque<(u64, u32)>>,
     /// For each entry of the card's table the image it shows.
     shown: Box<[AtomicU64]>,
     /// What makes a depth image of what programs wrote beside it, for images of that format (`settle_depth`).
@@ -148,12 +203,31 @@ impl Numbers {
     }
 }
 
+/// A texture's levels as the console lays them out, and how many slices each has.
+fn laid(x: &Texture) -> (Vec<tiling::MipLevel>, u32) {
+    let (t, d) = (&x.t, x.image.desc);
+    let (bytes, block) = sharp::texel(t.data);
+    let deep = d.kind == ImageKind::D3;
+    let slices = if deep { t.depth } else { d.layers };
+    (tiling::mip_levels(t.width, t.height, t.pitch, block, bytes * 8, t.tiling, t.padded, d.mips + x.dropped, slices, if deep { tiling::Slices::Deep } else if d.cube { tiling::Slices::Cube } else { tiling::Slices::Layers }), slices)
+}
+
+/// The kinds of view programs may read a texture by, each with its layers.
+fn read_as(kind: Kind, use_: Use, cube: bool, layers: u32) -> Vec<(ViewKind, u32)> {
+    match kind {
+        Kind::D3 => vec![(ViewKind::D3, 1)],
+        Kind::Cube if cube && layers >= 6 => vec![(ViewKind::Cube, 6), (ViewKind::CubeArray, layers)],
+        _ if use_ == Use::File && layers == 1 => vec![(ViewKind::D2, 1)],
+        _ => vec![(ViewKind::D2, 1), (ViewKind::D2Array, layers)],
+    }
+}
+
 impl Textures {
     pub fn new(g: &'static Gpu) -> Textures {
         g.empty_slots(0, g.table_size());
         // (The first sixteen stay empty: a T# nobody gave a texture leads there, with whatever level it names first.)
         std::mem::forget(g.slots(16));
-        Textures { g, all: RwLock::new(vec![None]), numbers: Mutex::default(), frame: AtomicU64::new(0), waiting: Mutex::default(), shown: (0..g.table_size()).map(|_| AtomicU64::new(0)).collect(), settler: Default::default() }
+        Textures { g, all: RwLock::new(vec![None]), numbers: Mutex::default(), frame: AtomicU64::new(0), waiting: Mutex::default(), leaving: Mutex::default(), shown: (0..g.table_size()).map(|_| AtomicU64::new(0)).collect(), settler: Default::default() }
     }
 
     /// The texture with a number (0: none).
@@ -199,6 +273,7 @@ impl Textures {
     /// A frame has ended: textures given back long enough ago go.
     pub fn frame(&self) {
         let now = self.frame.fetch_add(1, Relaxed) + 1;
+        self.parts_go(now);
         let due = self.numbers.lock().due(now);
         if due.is_empty() {
             return;
@@ -229,7 +304,8 @@ impl Textures {
             u |= usage::STORAGE;
         }
         let deep = t.kind == Kind::D3;
-        let gone = if use_ == Use::File && !deep { dropped(&t) } else { 0 };
+        // (A file's small levels are there from the start: those its description shows. The larger ones come in parts, `arrive`.)
+        let gone = if use_ == Use::File && !deep { dropped(&t).max(if WHOLE.load(Relaxed) { 0 } else { t.first_mip.min(t.last_mip) }) } else { 0 };
         let d = ImageDesc {
             kind: if deep { ImageKind::D3 } else { ImageKind::D2 },
             format: made,
@@ -255,6 +331,10 @@ impl Textures {
     /// Another look at a texture: its levels, layers, format, or a depth texture's stencil.
     pub fn view(&self, name: &str, of: u32, t: sharp::Texture) -> Result<u32, String> {
         let p = self.get(of).ok_or_else(|| format!("{name}: a view of a texture that isn't there"))?;
+        // (A file's texture looked at another way: its larger levels, should they come, wouldn't be seen there. None was met, 2026-12-24.)
+        if p.use_ == Use::File && p.dropped > 0 {
+            gpu::say(1, &format!("{name}: a view of a file's texture whose {} largest levels may still come", p.dropped));
+        }
         let stencil = p.is_depth() && t.data == 1;
         let format = if p.is_depth() { p.format } else { t.format().ok_or_else(|| format!("{name}: no format for {}/{}", t.data, t.number))? };
         self.add(name, t, p.image.clone(), p.beside.clone(), p.use_, format, stencil, p.dropped)
@@ -267,12 +347,7 @@ impl Textures {
         self.g.empty_slots(slots.first, slots.count);
         let (first, last) = (t.first_layer.min(d.layers - 1), t.last_layer.min(d.layers - 1));
         let layers = if t.kind == Kind::Cube { (last + 1 - first).max(6).min(d.layers) / 6 * 6 } else { last.max(first) + 1 - first };
-        let read: Vec<(ViewKind, u32)> = match t.kind {
-            Kind::D3 => vec![(ViewKind::D3, 1)],
-            Kind::Cube if d.cube && layers >= 6 => vec![(ViewKind::Cube, 6), (ViewKind::CubeArray, layers)],
-            _ if use_ == Use::File && layers == 1 => vec![(ViewKind::D2, 1)],
-            _ => vec![(ViewKind::D2, 1), (ViewKind::D2Array, layers)],
-        };
+        let read = read_as(t.kind, use_, d.cube, layers);
         let (mut views, mut puts) = (Vec::new(), Vec::new());
         // (Levels above the first one shown may still come, as they are loaded: every level has its entry from the start.)
         let from = if use_ == Use::File { 0 } else { t.first_mip };
@@ -304,7 +379,120 @@ impl Textures {
         for i in slots.first..slots.first + slots.count {
             self.shown[i as usize].store(Arc::as_ptr(&image) as u64, Relaxed);
         }
-        Ok(self.keep(Texture { name: name.to_string(), image, beside, slots, _views: views, targets: Mutex::default(), use_, t, format, dropped, part: Default::default(), drawn_as: Default::default() }))
+        Ok(self.keep(Texture { name: name.to_string(), image, beside, slots, _views: views, targets: Mutex::default(), use_, t, format, dropped, parts: Mutex::default(), part: Default::default(), drawn_as: Default::default() }))
+    }
+
+    /// A streamed part of a file's texture has arrived in memory: those levels, laid out as `upload` has them. Returns the stretch they lie in.
+    ///
+    /// # Safety
+    /// As `upload`.
+    pub unsafe fn arrive(&self, id: u32, number: i32, surface: *const u8, levels: std::ops::RangeInclusive<u32>) -> Result<(u64, u64), String> {
+        let Some(x) = self.get(id) else { return Ok((0, 0)) };
+        // SAFETY: the caller's word.
+        let whole = || unsafe { self.upload(id, surface, levels.clone()) };
+        if x.dropped <= *levels.start() || x.use_ != Use::File {
+            return whole();
+        }
+        let mut parts = x.parts.lock();
+        // (Taken away a moment ago and wanted again: it is still there.)
+        if let Some(p) = parts.iter_mut().find(|p| p.number == number) {
+            p.left = None;
+            return Ok(self.stretch(&x, surface, &levels));
+        }
+        let before = parts.iter().map(|p| p.first).min().unwrap_or(x.dropped);
+        // (Larger than the player wants them: the entries above show what there is.)
+        let first = (*levels.start()).max(dropped(&x.t));
+        if first >= before {
+            return Ok(self.stretch(&x, surface, &levels));
+        }
+        let (t, d) = (&x.t, x.image.desc);
+        let last = d.mips + x.dropped - 1;
+        let image = Arc::new(self.g.image(&ImageDesc { width: (t.width >> first).max(1), height: (t.height >> first).max(1), mips: last + 1 - first, usage: d.usage | usage::PASSING, ..d }).map_err(|e| format!("{} (part {number}): {e}", x.name))?);
+        // SAFETY: the caller's word.
+        let (copies, lies) = unsafe { self.copies(&x, surface, first..=(*levels.end()).min(before - 1), &image, first) }?;
+        let mut lower = Vec::new();
+        for mip in (*levels.end() + 1).min(before)..=last {
+            let own = if mip >= x.dropped { Some((x.image.clone(), x.dropped)) } else { parts.iter().filter(|p| p.first <= mip).max_by_key(|p| p.first).map(|p| (p.image.clone(), p.first)) };
+            let Some((from, begins)) = own else { continue };
+            lower.push(Lower { from, to: image.clone(), mips: [mip - begins, mip - first], layers: d.layers, size: [(t.width >> mip).max(1), (t.height >> mip).max(1), 1] });
+        }
+        let views = self.show(&x, &image, first, *levels.start()..before)?;
+        parts.push(Part { number, first, image: image.clone(), _views: views, shows: *levels.start()..before, left: None });
+        let mut w = self.waiting.lock();
+        w.new.push(image);
+        w.copies.extend(copies);
+        w.lower.extend(lower);
+        Ok(lies)
+    }
+
+    /// The engine takes the parts after this one away: their images go when no frame uses them any more.
+    pub fn leave(&self, id: u32, number: i32) {
+        let Some(x) = self.get(id) else { return };
+        let now = self.frame.load(Relaxed);
+        let mut some = false;
+        for p in x.parts.lock().iter_mut().filter(|p| p.number > number && p.left.is_none()) {
+            p.left = Some(now);
+            some = true;
+        }
+        if some {
+            self.leaving.lock().push_back((now, id));
+        }
+    }
+
+    /// Parts taken away long enough ago go; the entries that showed them show the texture's own image again (nobody names those levels until they come back).
+    fn parts_go(&self, now: u64) {
+        let due: Vec<u32> = {
+            let mut l = self.leaving.lock();
+            let n = l.iter().take_while(|x| x.0 + PART_KEPT <= now).count();
+            l.drain(..n).map(|x| x.1).collect()
+        };
+        for id in due {
+            let Some(x) = self.get(id) else { continue };
+            let mut parts = x.parts.lock();
+            let (gone, stay) = std::mem::take(&mut *parts).into_iter().partition::<Vec<_>, _>(|p| p.left.is_some_and(|f| f + PART_KEPT <= now));
+            *parts = stay;
+            // (`add` made a view for every level's entry, in their order.)
+            let n = read_as(x.t.kind, x.use_, x.image.desc.cube, x.layers()).len();
+            for p in gone {
+                let l: Vec<_> = p.shows.clone().flat_map(|mip| (0..n).map(move |k| (mip, k))).filter_map(|(mip, k)| Some((x.slots.first + mip, x._views.get(mip as usize * n + k)?, false))).collect();
+                self.g.put(&l);
+                for mip in p.shows.clone() {
+                    self.shown[(x.slots.first + mip) as usize].store(Arc::as_ptr(&x.image) as u64, Relaxed);
+                }
+            }
+        }
+    }
+
+    /// Entries of a file's texture for those levels show an image that begins with level `first`: from their own level on, or from its largest.
+    fn show(&self, x: &Texture, image: &Arc<Image>, first: u32, levels: std::ops::Range<u32>) -> Result<Vec<View>, String> {
+        let d = image.desc;
+        let (mut views, mut puts) = (Vec::new(), Vec::new());
+        for mip in levels {
+            let own = mip.saturating_sub(first).min(d.mips - 1);
+            for (kind, n) in read_as(x.t.kind, x.use_, d.cube, x.layers()) {
+                let v = ViewDesc { kind, format: x.format, mip: own, mips: d.mips - own, layer: x.t.first_layer.min(d.layers - 1), layers: n, stencil: false, swizzle: x.t.swizzle(), usage: usage::SAMPLED };
+                puts.push((x.slots.first + mip, views.len()));
+                views.push(self.g.view(image, &v)?);
+            }
+        }
+        let l: Vec<_> = puts.iter().map(|&(at, v)| (at, &views[v], false)).collect();
+        self.g.put(&l);
+        for &(at, _) in &puts {
+            self.shown[at as usize].store(Arc::as_ptr(image) as u64, Relaxed);
+        }
+        Ok(views)
+    }
+
+    /// Files' textures: how many, and the bytes their images take, their parts' images, and one with every level each would.
+    pub fn files(&self) -> (usize, [u64; 3]) {
+        let (mut n, mut b) = (0, [0; 3]);
+        self.each(|_, t| {
+            if t.use_ == Use::File {
+                n += 1;
+                b.iter_mut().zip(t.bytes()).for_each(|(b, x)| *b += x);
+            }
+        });
+        (n, b)
     }
 
     /// Which image a T# with this number shows: the same for all that look at one image (and for what programs write in place of
@@ -352,25 +540,46 @@ impl Textures {
         let Some(x) = self.get(id) else {
             return if id != 0 && (id as usize) < self.all.read().len() { Ok((0, 0)) } else { Err("pixels for a texture that was never made".into()) };
         };
+        // SAFETY: the caller's word.
+        let (copies, lies) = unsafe { self.copies(&x, surface, levels, &x.image, x.dropped) }?;
+        self.waiting.lock().copies.extend(copies);
+        Ok(lies)
+    }
+
+    /// Where the console's layout has levels of a texture, whose largest would begin at `surface`.
+    fn stretch(&self, x: &Texture, surface: *const u8, levels: &std::ops::RangeInclusive<u32>) -> (u64, u64) {
+        let (l, slices) = laid(x);
+        let mut lies = (u64::MAX, 0);
+        for m in levels.clone().filter_map(|mip| l.get(mip as usize)) {
+            lies = (lies.0.min(surface as u64 + m.offset), lies.1.max(surface as u64 + m.offset + m.slice_bytes * slices as u64));
+        }
+        if lies.1 > 0 { lies } else { (0, 0) }
+    }
+
+    /// Pixels of a texture's levels on their way into an image that begins with level `begins` (those above it are left out), and the stretch of memory they lie in.
+    ///
+    /// # Safety
+    /// As `upload`.
+    unsafe fn copies(&self, x: &Texture, surface: *const u8, levels: std::ops::RangeInclusive<u32>, to: &Arc<Image>, begins: u32) -> Result<(Vec<Copy>, (u64, u64)), String> {
         let (t, d) = (&x.t, x.image.desc);
-        let (bytes, block) = sharp::texel(t.data);
+        let (bytes, _) = sharp::texel(t.data);
         let deep = d.kind == ImageKind::D3;
-        let slices = if deep { t.depth } else { d.layers };
-        let l = tiling::mip_levels(t.width, t.height, t.pitch, block, bytes * 8, t.tiling, t.padded, d.mips + x.dropped, slices, if deep { tiling::Slices::Deep } else if d.cube { tiling::Slices::Cube } else { tiling::Slices::Layers });
+        let (l, slices) = laid(x);
         let (mut regions, mut size, mut lies) = (Vec::new(), 0u64, (u64::MAX, 0));
         for mip in levels {
             let Some(m) = l.get(mip as usize) else { continue };
             let n = if deep { (t.depth >> mip).max(1) } else { slices };
             lies = (lies.0.min(surface as u64 + m.offset), lies.1.max(surface as u64 + m.offset + m.slice_bytes * n as u64));
-            if mip < x.dropped {
+            if mip < begins {
                 continue;
             }
             regions.push((mip, *m, n, size));
             size += (m.width * m.height * bytes) as u64 * n as u64;
             size = size.next_multiple_of(16);
         }
+        let lies = if lies.1 > 0 { lies } else { (0, 0) };
         if size == 0 {
-            return Ok(if lies.1 > 0 { lies } else { (0, 0) });
+            return Ok((Vec::new(), lies));
         }
         let b = Arc::new(self.g.staging_buffer(size)?);
         // SAFETY: the buffer is new and mapped; the source by the caller's word.
@@ -384,10 +593,9 @@ impl Textures {
                 tiling::detile_slice(src, dst, m.width, m.height, m.pitch, m.pheight, bytes * 8, m.mode);
             }
             let px = [(t.width >> mip).max(1), (t.height >> mip).max(1), if deep { n } else { 1 }];
-            copies.push(Copy { image: x.image.clone(), region: Region { mip: mip - x.dropped, layer: 0, layers: if deep { 1 } else { n }, offset: [0; 3], size: px }, from: b.clone(), at });
+            copies.push(Copy { image: to.clone(), region: Region { mip: mip - begins, layer: 0, layers: if deep { 1 } else { n }, offset: [0; 3], size: px }, from: b.clone(), at });
         }
-        self.waiting.lock().copies.extend(copies);
-        Ok(lies)
+        Ok((copies, lies))
     }
 
     /// Other pixels for a flat texture, before the next lists: its levels from the largest its image has on, row by row, as its format has them.
@@ -424,7 +632,7 @@ impl Textures {
         if w.is_empty() {
             return;
         }
-        let Waiting { new: images, copies, layers } = w;
+        let Waiting { new: images, copies, lower, layers } = w;
         // (Textures written anew may still be read by the lists before.)
         c.buffers(gpu::Access::All, gpu::Access::CopyTo);
         for i in &images {
@@ -450,6 +658,16 @@ impl Textures {
         }
         for x in &copies {
             c.copy_to_image(&x.from, x.at, 0, 0, &x.image, &x.region, false);
+        }
+        if !lower.is_empty() {
+            // (Each level from the image its pixels went to: none of those waits for another copy of this kind.)
+            c.buffers(gpu::Access::CopyTo, gpu::Access::CopyFrom);
+            c.buffers(gpu::Access::CopyTo, gpu::Access::CopyTo);
+            c.barriers();
+            for x in &lower {
+                let r = |mip| Region { mip, layer: 0, layers: x.layers, offset: [0; 3], size: x.size };
+                c.copy_image(&x.from, &r(x.mips[0]), &x.to, &r(x.mips[1]));
+            }
         }
         for (to, layer, from) in &layers {
             c.buffers(gpu::Access::CopyTo, gpu::Access::CopyFrom);
