@@ -21,7 +21,7 @@ pub fn sharpness() -> f32 {
 
 /// settings.txt `hdr` and `hdr_white` as they are now.
 static HDR_ON: AtomicBool = AtomicBool::new(true);
-static HDR_WHITE_NITS: AtomicU32 = AtomicU32::new(200);
+static HDR_WHITE_NITS: AtomicU32 = AtomicU32::new(0);
 
 fn hdr_init() {
     static INIT: Once = Once::new();
@@ -38,10 +38,13 @@ pub fn hdr_wanted() -> bool {
     HDR_ON.load(Relaxed) && crate::window::hdr()
 }
 
-/// How bright an ordinary picture's white is on an HDR display, in nits.
+/// How bright an ordinary picture's white is on an HDR display, in nits: as the player set it, else as bright as the system shows its other windows there.
 pub fn hdr_white() -> f32 {
     hdr_init();
-    HDR_WHITE_NITS.load(Relaxed) as f32
+    match HDR_WHITE_NITS.load(Relaxed) {
+        0 => crate::window::desktop_white(),
+        n => n as f32,
+    }
 }
 
 /// The PC page's HDR rows: the window's images are made again with them.

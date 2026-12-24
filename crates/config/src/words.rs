@@ -1,0 +1,243 @@
+//! The port's own texts in the languages of the game: `words/<language>.txt`, a line for each: the English text, a tab, the other language's. `{}` stands for what changes in
+//! it (a number, a name). What has no line stays English. The languages go by the names of the game's text files (`ui.<language>.ctxt`); in them `zh` is traditional Chinese and
+//! `zh-mo` simplified.
+//!
+//! (After another port, `crates/config/src/words.rs`, whose translations stand here wherever both ports say the same.)
+
+use std::collections::HashMap;
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
+
+/// The languages besides English.
+static FILES: [(&str, &str); 21] = [
+    ("ar", include_str!("words/ar.txt")),
+    ("da", include_str!("words/da.txt")),
+    ("de", include_str!("words/de.txt")),
+    ("es-419", include_str!("words/es-419.txt")),
+    ("es", include_str!("words/es.txt")),
+    ("fi", include_str!("words/fi.txt")),
+    ("fr", include_str!("words/fr.txt")),
+    ("it", include_str!("words/it.txt")),
+    ("ja", include_str!("words/ja.txt")),
+    ("ko", include_str!("words/ko.txt")),
+    ("nl", include_str!("words/nl.txt")),
+    ("no", include_str!("words/no.txt")),
+    ("pl", include_str!("words/pl.txt")),
+    ("pt-br", include_str!("words/pt-br.txt")),
+    ("pt", include_str!("words/pt.txt")),
+    ("ru", include_str!("words/ru.txt")),
+    ("sv", include_str!("words/sv.txt")),
+    ("th", include_str!("words/th.txt")),
+    ("tr", include_str!("words/tr.txt")),
+    ("zh-mo", include_str!("words/zh-mo.txt")),
+    ("zh", include_str!("words/zh.txt")),
+];
+
+#[derive(Default)]
+struct Words {
+    whole: HashMap<&'static str, &'static str>,
+    /// Texts with something in them that changes: what stands around it, and the other language's.
+    parts: Vec<(Vec<&'static str>, &'static str)>,
+}
+
+fn words(language: &str) -> Option<&'static Words> {
+    static ALL: [OnceLock<Words>; FILES.len()] = [const { OnceLock::new() }; FILES.len()];
+    let i = FILES.iter().position(|f| f.0 == language)?;
+    Some(ALL[i].get_or_init(|| {
+        let mut w = Words::default();
+        for (from, to) in FILES[i].1.lines().filter(|l| !l.starts_with('#')).filter_map(|l| l.split_once('\t')).filter(|l| !l.1.is_empty()) {
+            if from.contains("{}") { w.parts.push((from.split("{}").collect(), to)) } else { w.whole.insert(from, to); }
+        }
+        // (The longest first: "Version {} is out." before one that is only a part of it.)
+        w.parts.sort_by_key(|p| std::cmp::Reverse(p.0.iter().map(|x| x.len()).sum::<usize>()));
+        w
+    }))
+}
+
+/// What stands for each `{}` of a text, put into the other language's in the same order.
+fn fill(pieces: &[&str], to: &str, text: &str) -> Option<String> {
+    let mut rest = text.strip_prefix(pieces[0])?;
+    let mut given = Vec::new();
+    for (k, piece) in pieces[1..].iter().enumerate() {
+        // (The last piece ends the text.)
+        let i = if k + 2 == pieces.len() { rest.strip_suffix(piece)?.len() } else { rest.find(piece)? };
+        given.push(&rest[..i]);
+        rest = &rest[i + piece.len()..];
+    }
+    let mut given = given.into_iter();
+    let mut out = String::new();
+    for (k, piece) in to.split("{}").enumerate() {
+        if k > 0 {
+            out += given.next()?;
+        }
+        out += piece;
+    }
+    Some(out)
+}
+
+/// A text in a language, English where it has none.
+pub fn say(language: &str, text: &str) -> String {
+    let Some(w) = words(language) else { return text.to_string() };
+    w.whole.get(text).map(|t| t.to_string()).or_else(|| w.parts.iter().find_map(|(pieces, to)| fill(pieces, to, text))).unwrap_or_else(|| text.to_string())
+}
+
+/// Every letter of a language's texts that isn't on an English keyboard, for whoever has to see that its font has them.
+pub fn letters(language: &str) -> std::collections::BTreeSet<char> {
+    FILES.iter().filter(|f| f.0 == language).flat_map(|f| f.1.lines()).filter_map(|l| l.split_once('\t')).flat_map(|l| l.1.chars()).filter(|c| !c.is_ascii()).collect()
+}
+
+/// Which language the player reads now: 0 English, else its place in `FILES` and one.
+static SPOKEN: AtomicU8 = AtomicU8::new(0);
+/// The language from now on, by the name of the game's text file.
+pub fn speak(language: &str) {
+    SPOKEN.store(FILES.iter().position(|f| f.0 == language).map_or(0, |i| i as u8 + 1), Relaxed);
+}
+pub fn spoken() -> &'static str {
+    match SPOKEN.load(Relaxed) {
+        0 => "en",
+        n => FILES[n as usize - 1].0,
+    }
+}
+/// A text in the language the player reads.
+pub fn t(text: &str) -> String {
+    say(spoken(), text)
+}
+
+/// The language of a system, by its own two or three letters and the country's. (Chinese: traditional where it is written so.)
+pub fn of_system(language: &str, country: &str) -> &'static str {
+    let c = country.to_ascii_uppercase();
+    match language.to_ascii_lowercase().as_str() {
+        "ar" => "ar",
+        "da" => "da",
+        "de" => "de",
+        "es" if matches!(c.as_str(), "" | "ES") => "es",
+        "es" => "es-419",
+        "fi" => "fi",
+        "fr" => "fr",
+        "it" => "it",
+        "ja" => "ja",
+        "ko" => "ko",
+        "nl" => "nl",
+        "no" | "nb" | "nn" => "no",
+        "pl" => "pl",
+        "pt" if c == "BR" => "pt-br",
+        "pt" => "pt",
+        "ru" => "ru",
+        "sv" => "sv",
+        "th" => "th",
+        "tr" => "tr",
+        "zh" if matches!(c.as_str(), "TW" | "HK" | "MO" | "HANT") => "zh",
+        "zh" => "zh-mo",
+        _ => "en",
+    }
+}
+
+/// An Arabic text as it is drawn: its letters in the shapes they take beside each other, the last one first. (For whoever draws letters one by one from the left; the game does
+/// it for its own menus, Windows for its.) Everything else as it is.
+pub fn drawn(text: &str) -> String {
+    /// Where a letter's shapes begin in Unicode's list of them, and whether it joins the one after it.
+    const SHAPES: [(char, u32, bool); 36] = [
+        ('\u{621}', 0xFE80, false), ('\u{622}', 0xFE81, false), ('\u{623}', 0xFE83, false), ('\u{624}', 0xFE85, false), ('\u{625}', 0xFE87, false), ('\u{626}', 0xFE89, true),
+        ('\u{627}', 0xFE8D, false), ('\u{628}', 0xFE8F, true), ('\u{629}', 0xFE93, false), ('\u{62A}', 0xFE95, true), ('\u{62B}', 0xFE99, true), ('\u{62C}', 0xFE9D, true),
+        ('\u{62D}', 0xFEA1, true), ('\u{62E}', 0xFEA5, true), ('\u{62F}', 0xFEA9, false), ('\u{630}', 0xFEAB, false), ('\u{631}', 0xFEAD, false), ('\u{632}', 0xFEAF, false),
+        ('\u{633}', 0xFEB1, true), ('\u{634}', 0xFEB5, true), ('\u{635}', 0xFEB9, true), ('\u{636}', 0xFEBD, true), ('\u{637}', 0xFEC1, true), ('\u{638}', 0xFEC5, true),
+        ('\u{639}', 0xFEC9, true), ('\u{63A}', 0xFECD, true), ('\u{641}', 0xFED1, true), ('\u{642}', 0xFED5, true), ('\u{643}', 0xFED9, true), ('\u{644}', 0xFEDD, true),
+        ('\u{645}', 0xFEE1, true), ('\u{646}', 0xFEE5, true), ('\u{647}', 0xFEE9, true), ('\u{648}', 0xFEED, false), ('\u{649}', 0xFEEF, false), ('\u{64A}', 0xFEF1, true),
+    ];
+    const HAMZA: char = '\u{621}';
+    const LAM: char = '\u{644}';
+    let arabic = |c: char| ('\u{600}'..='\u{6FF}').contains(&c);
+    if !text.chars().any(arabic) {
+        return text.to_string();
+    }
+    let shape = |c: char| SHAPES.iter().find(|s| s.0 == c);
+    // (Marks above and below letters don't come between them.)
+    let l: Vec<char> = text.chars().filter(|c| !('\u{64B}'..='\u{652}').contains(c)).collect();
+    let mut out: Vec<char> = Vec::new();
+    let (mut i, mut joined) = (0, false);
+    while i < l.len() {
+        let Some(&(c, first, joins)) = shape(l[i]) else {
+            out.push(l[i]);
+            (joined, i) = (false, i + 1);
+            continue;
+        };
+        // (Lam and an alef after it are one letter.)
+        let alef = match l.get(i + 1).filter(|_| c == LAM) { Some('\u{622}') => 0xFEF5, Some('\u{623}') => 0xFEF7, Some('\u{625}') => 0xFEF9, Some('\u{627}') => 0xFEFB, _ => 0 };
+        if alef != 0 {
+            out.extend(char::from_u32(alef + joined as u32));
+            (joined, i) = (false, i + 2);
+            continue;
+        }
+        let next = joins && l.get(i + 1).is_some_and(|n| *n != HAMZA && shape(*n).is_some());
+        // (Their order there: alone, last, first, in the middle.)
+        out.extend(char::from_u32(first + if c == HAMZA { 0 } else { joined as u32 + 2 * next as u32 }));
+        (joined, i) = (next, i + 1);
+    }
+    // The last first, but for numbers and other scripts' words, which keep their order; brackets turn round.
+    let left = |c: char| c.is_alphanumeric() && !arabic(c) && !('\u{FE70}'..='\u{FEFF}').contains(&c);
+    let mut line: Vec<char> = Vec::with_capacity(out.len());
+    let mut end = out.len();
+    while end > 0 {
+        let c = out[end - 1];
+        if !left(c) {
+            line.push(match c { '(' => ')', ')' => '(', '[' => ']', ']' => '[', c => c });
+            end -= 1;
+            continue;
+        }
+        let mut from = end - 1;
+        // (A word or number goes on over what stands within it: 1.01, 16/9, a name of two words.)
+        while from > 0 && (left(out[from - 1]) || (from > 1 && matches!(out[from - 1], '.' | '/' | '-' | '+' | ' ' | '&' | '\'') && left(out[from - 2]))) {
+            from -= 1;
+        }
+        line.extend(&out[from..end]);
+        end = from;
+    }
+    line.into_iter().collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn what_changes_in_a_text_stays_in_place() {
+        assert_eq!(fill(&["", " of ", " earned"], "{} von {} erhalten", "3 of 24 earned").as_deref(), Some("3 von 24 erhalten"));
+        assert_eq!(fill(&["Display (", ")"], "Bildschirm ({})", "Display (165)").as_deref(), Some("Bildschirm (165)"));
+        assert_eq!(fill(&["Display (", ")"], "x", "Unlimited"), None);
+        assert_eq!(say("en", "Display (165)"), "Display (165)");
+        speak("nowhere");
+        assert_eq!((spoken(), t("On").as_str()), ("en", "On"));
+    }
+
+    #[test]
+    fn arabic_letters_join() {
+        // Seen, lam with alef, meem: the last one first.
+        assert_eq!(drawn("\u{633}\u{644}\u{627}\u{645}"), "\u{FEE1}\u{FEFC}\u{FEB3}");
+        assert_eq!(drawn("\u{628}\u{628} 16/9 (\u{627})"), "(\u{FE8D}) 16/9 \u{FE90}\u{FE91}");
+        assert_eq!(drawn("16/9 (x)"), "16/9 (x)");
+    }
+
+    /// Every list: known lines only and all of them, as many `{}` on both sides, no colon or semicolon in any script, and no longer than there is room for.
+    #[test]
+    fn every_word_list_is_whole_and_fits() {
+        let known: std::collections::HashSet<&str> = include_str!("words/en.txt").lines().filter(|l| !l.starts_with('#') && !l.is_empty()).collect();
+        let mut bad = Vec::new();
+        for (language, file) in FILES {
+            let mut seen = std::collections::HashSet::new();
+            for l in file.lines().filter(|l| !l.starts_with('#') && !l.is_empty()) {
+                let Some((from, to)) = l.split_once('\t') else { bad.push(format!("{language}: no tab: {l}")); continue };
+                if !known.contains(from) { bad.push(format!("{language}: not a text of the port's: {from}")); }
+                if !seen.insert(from) { bad.push(format!("{language}: twice: {from}")); }
+                if to.trim() != to || to.is_empty() { bad.push(format!("{language}: blanks around it, or nothing: {from}")); }
+                if to.contains([':', ';', '\u{FF1A}', '\u{FF1B}', '\u{61B}']) || from.contains([':', ';']) { bad.push(format!("{language}: a colon or a semicolon: {to}")); }
+                if from.matches("{}").count() != to.matches("{}").count() { bad.push(format!("{language}: other {{}}: {to}")); }
+                // (Letters of Chinese, Japanese and Korean are as wide as two; Thai's marks take no room.)
+                let wide = |s: &str| s.chars().map(|c| match c as u32 { 0xE31 | 0xE34..=0xE3A | 0xE47..=0xE4E => 0, 0xE00..=0xE7F | 0x2010..=0x205F | 0xFE70..=0xFEFF => 1, 0x1100.. => 2, _ => 1 }).sum::<usize>();
+                let most = if from.ends_with(['.', '?']) { 126 } else { 34 };
+                if wide(to) > most { bad.push(format!("{language}: {} wide, {most} fit: {to}", wide(to))); }
+            }
+            bad.extend(known.iter().filter(|k| !seen.contains(**k)).map(|k| format!("{language}: missing: {k}")));
+        }
+        assert!(bad.is_empty(), "{} faults:\n{}", bad.len(), bad.iter().take(80).cloned().collect::<Vec<_>>().join("\n"));
+    }
+}

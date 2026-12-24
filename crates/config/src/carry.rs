@@ -66,20 +66,26 @@ pub fn is_port_folder(dir: &Path) -> bool {
     PROGRAMS.iter().any(|p| dir.join(format!("{p}{}", std::env::consts::EXE_SUFFIX)).is_file())
 }
 
-/// At a start: what an earlier version left, taken over where this one has nothing yet. The paths from then on, and what to tell the player.
-pub fn take_over(paths: &Paths) -> (Paths, Option<Result<String, String>>) {
+/// What was taken over from an earlier version: whether all of it, and the log's line about it.
+#[derive(Clone, Debug)]
+pub struct Taken {
+    pub whole: bool,
+    pub about: String,
+}
+impl Taken {
+    /// What the player is told.
+    pub fn said(&self) -> &'static str {
+        if self.whole { "The settings and saves of the earlier version are here." } else { "Not all of the earlier version could be taken over. It is still there." }
+    }
+}
+
+/// At a start: what an earlier version left, taken over where this one has nothing yet. The paths from then on.
+pub fn take_over(paths: &Paths) -> (Paths, Option<Taken>) {
     let Some(e) = is_empty(paths).then(|| find_earlier(paths)).flatten() else { return (paths.clone(), None) };
     match carry_over(paths, &e) {
         Ok((p, what)) if what.is_empty() => (p, None),
-        Ok((p, what)) => {
-            let l = match &what[..] {
-                [one] => one.to_string(),
-                [most @ .., last] => format!("{} and {last}", most.join(", ")),
-                [] => String::new(),
-            };
-            (p, Some(Ok(format!("Taken over from the version in {}: {l}. Nothing there was changed.", e.dir.display()))))
-        }
-        Err(x) => (Paths::for_exe(&paths.exe_dir.join(PROGRAMS[0])), Some(Err(format!("The settings and saves of the version in {} couldn't all be taken over ({x}). They are still there.", e.dir.display())))),
+        Ok((p, what)) => (p, Some(Taken { whole: true, about: format!("taken over from the version in {}: {}", e.dir.display(), what.join(", ")) })),
+        Err(x) => (Paths::for_exe(&paths.exe_dir.join(PROGRAMS[0])), Some(Taken { whole: false, about: format!("the version in {} couldn't be taken over whole ({x})", e.dir.display()) })),
     }
 }
 

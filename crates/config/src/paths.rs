@@ -156,8 +156,8 @@ impl Paths {
     /// (Each by its name: the folder may hold the settings and the saves too.)
     pub fn made(&self) -> Vec<PathBuf> {
         // (From the pipeline cache on: what earlier versions kept, which nothing reads any more.)
-        const NAMES: [&str; 9] =
-            ["nvcache", "runtime", "trophies", "running.txt", "pipeline-cache.bin", "translation-cache.bin", "analysis-cache.bin", "pipeline-manifest.bin", "pipeline-manifest.built"];
+        const NAMES: [&str; 10] =
+            ["nvcache", "runtime", "trophies", "running.txt", "this-pc.txt", "pipeline-cache.bin", "translation-cache.bin", "analysis-cache.bin", "pipeline-manifest.bin", "pipeline-manifest.built"];
         let mut l: Vec<PathBuf> = std::fs::read_dir(&self.cache)
             .into_iter()
             .flatten()
@@ -191,6 +191,11 @@ impl Paths {
 
     pub fn default_update(&self) -> PathBuf {
         self.game_root.join(UPDATE_DIR)
+    }
+
+    /// What the game found this PC to offer, for the launcher (`table::Here`).
+    pub fn this_pc(&self) -> PathBuf {
+        self.cache.join("this-pc.txt")
     }
 
     /// Marks a running game (crash detection: a marker left behind means the

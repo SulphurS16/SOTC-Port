@@ -590,7 +590,7 @@ fn check_version() {
             return;
         }
         crate::warn!("game version: eboot.bin is not the EU 1.01 the port was made for ({} bytes, hash {h:#x}; expected {} bytes, {:#x}): PC options that change the game's code may be missing (the log names each one left out)", d.len(), KNOWN_EBOOT.0, KNOWN_EBOOT.1);
-        crate::achievements::notice("Not the game version the port was made for", "Some PC options may not work");
+        crate::achievements::notice("This is another version of the game.", "Some PC settings may not work.");
     });
 }
 

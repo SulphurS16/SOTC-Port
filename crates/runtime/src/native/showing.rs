@@ -343,7 +343,11 @@ fn into(chain: &Swapchain, index: usize, picture: &Arc<Image>, entry: u32, betwe
         Some(o) if chain.hdr.is_none() && !games_hdr() => converted(&mut c, seen, false, o, 2).and_then(|i| if o == Out::Hdr10 { converted(&mut c, &i, true, Out::Plain, 3) } else { Some(i) }),
         _ => converted(&mut c, seen, games_hdr(), out, 0),
     };
-    c.blit(made.as_ref().unwrap_or(seen), &a, to, &b, crate::config::filter() == crate::config::Filter::Smooth);
+    let last = made.as_ref().unwrap_or(seen);
+    match scaled(&mut c, last, dw, dh) {
+        Some(i) => c.blit(&i, &Region { size: [dw, dh, 1], ..a }, to, &b, false),
+        None => c.blit(last, &a, to, &b, crate::config::filter() != crate::config::Filter::Sharp),
+    }
     // (Test runs watch their own pictures: as they are, whatever the window's size.)
     if super::watching::on() {
         super::watching::take(&mut c, shown, between);
@@ -538,6 +542,24 @@ fn sharpen(c: &mut Commands, picture: &Arc<Image>, entry: u32) -> Option<Arc<Ima
     c.buffers(Access::All, Access::Storage);
     c.barriers();
     c.compute(&p.pipeline, &[entry, to.1, pw, ph, k.to_bits()], pw.div_ceil(8), ph.div_ceil(8), 1);
+    c.buffers(Access::Storage, Access::CopyFrom);
+    c.barriers();
+    Some(to.0)
+}
+
+/// The picture as large as it is shown (`programs/scale.comp`); None: it is that already, or the player has it otherwise.
+fn scaled(c: &mut Commands, picture: &Arc<Image>, w: u32, h: u32) -> Option<Arc<Image>> {
+    static PASS: Mutex<Option<Option<Pass>>> = Mutex::new(None);
+    let (pw, ph) = (picture.desc.width, picture.desc.height);
+    if (pw, ph) == (w, h) || crate::config::filter() != crate::config::Filter::Bicubic {
+        return None;
+    }
+    let mut p = PASS.lock();
+    let p = p.get_or_insert_with(|| Pass::new("scaling", include_bytes!("programs/scale.spv"))).as_mut()?;
+    let (entry, to) = (p.entry(picture)?, p.room(c, w, h, match picture.desc.format { f if f == TEN || f == FLOATS => f, _ => gnm::gpu::Format::RGBA8 })?);
+    c.buffers(Access::All, Access::Storage);
+    c.barriers();
+    c.compute(&p.pipeline, &[entry, to.1, pw, ph, w, h], w.div_ceil(8), h.div_ceil(8), 1);
     c.buffers(Access::Storage, Access::CopyFrom);
     c.barriers();
     Some(to.0)
@@ -764,15 +786,15 @@ fn preparing(c: &mut Commands, to: &Image, height: u32, percent: u32) {
     // (In the game's letters; in the port's own small ones until the game has its font.)
     let bgra = to.desc.format == gnm::gpu::Format::BGRA8;
     let draw = || {
-        let (what, why) = (format!("Preparing the game for your graphics card  {percent} %"), "Only at the first start, and after an update of the port or of the graphics driver.");
-        match crate::ask::waiting(&what, percent as f32 / 100.0, why, height as f32 / 1080.0) {
+        use sotc_config::words::t;
+        match crate::ask::waiting(&t(&format!("Preparing the game for this PC, {percent} %")), percent as f32 / 100.0, &t("This is needed once after an update."), height as f32 / 1080.0) {
             Some(([w, h], mut px)) => {
                 if bgra {
                     px.chunks_exact_mut(4).for_each(|p| p.swap(0, 2));
                 }
                 (w, h, px)
             }
-            None => crate::overlay::draw(&[format!("PREPARING FOR THE FIRST START  {percent:>3}%")], (height / 450).max(1), order(to.desc.format)),
+            None => crate::overlay::draw(&[format!("PREPARING THE GAME {percent:>3}%")], (height / 450).max(1), order(to.desc.format)),
         }
     };
     laid(&RING, c, to, height, 4 << 20, draw, new, true);

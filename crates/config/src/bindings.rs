@@ -1,8 +1,8 @@
 //! Bindings (`input.txt` in the user folder): every DualShock 4 button and
-//! stick direction can be driven by keys and mouse inputs (the launcher edits
-//! two per control; the file takes any number), every button by a controller's
-//! buttons too (`pad.<control>`), plus the mouse-look settings. Unknown names
-//! and bad values are reported and leave that line's control at its default.
+//! stick direction can be driven by keys and mouse inputs, any number of them,
+//! every button by a controller's buttons too (`pad.<control>`), plus the
+//! mouse-look settings. Unknown names and bad values are reported and leave
+//! that line's control at its default.
 
 use crate::kv::{KvFile, split_line, strip_comment};
 use std::path::Path;
@@ -140,96 +140,76 @@ pub struct ControlInfo {
     /// The name in input.txt.
     pub name: &'static str,
     pub control: Control,
-    /// For the launcher.
+    /// What a player calls it.
     pub label: &'static str,
-    pub group: &'static str,
 }
 
-const fn ci(name: &'static str, control: Control, label: &'static str, group: &'static str) -> ControlInfo {
-    ControlInfo { name, control, label, group }
+const fn ci(name: &'static str, control: Control, label: &'static str) -> ControlInfo {
+    ControlInfo { name, control, label }
 }
 
-/// Every bindable control, in the launcher's order. (Action names from the
-/// game's Controls page; the others by their DualShock 4 names.)
+/// Every bindable control, in the order it is shown in.
 pub const CONTROLS: &[ControlInfo] = &[
-    ci("ls_up", Control::Stick(Stick::LUp), "Move forward", "Movement"),
-    ci("ls_down", Control::Stick(Stick::LDown), "Move back", "Movement"),
-    ci("ls_left", Control::Stick(Stick::LLeft), "Move left", "Movement"),
-    ci("ls_right", Control::Stick(Stick::LRight), "Move right", "Movement"),
-    ci("walk", Control::Walk, "Walk (half speed while held)", "Movement"),
-    ci("cross", Control::Button(BTN_CROSS), "Jump / confirm (Cross)", "Actions"),
-    ci("square", Control::Button(BTN_SQUARE), "Attack: hold to raise the sword, again to stab (Square)", "Actions"),
-    ci("r2", Control::Button(BTN_R2), "Grab, held (R2)", "Actions"),
-    ci("r1", Control::Button(BTN_R1), "Aim: the sword's light, the bow (R1)", "Actions"),
-    ci("triangle", Control::Button(BTN_TRIANGLE), "Horse: call, mount, faster (Triangle)", "Actions"),
-    ci("circle", Control::Button(BTN_CIRCLE), "Roll / back (Circle)", "Actions"),
-    ci("l1", Control::Button(BTN_L1), "Camera focus (L1)", "Actions"),
-    ci("l2", Control::Button(BTN_L2), "View colossus (L2)", "Actions"),
-    ci("r3", Control::Button(BTN_R3), "R3 (right stick click)", "Actions"),
-    ci("l3", Control::Button(BTN_L3), "L3 (left stick click)", "Actions"),
-    ci("up", Control::Button(BTN_UP), "Unequip (d-pad up)", "D-pad"),
-    ci("down", Control::Button(BTN_DOWN), "Photo mode (d-pad down)", "D-pad"),
-    ci("left", Control::Button(BTN_LEFT), "Change ranged weapon (d-pad left)", "D-pad"),
-    ci("right", Control::Button(BTN_RIGHT), "Change sword (d-pad right)", "D-pad"),
-    ci("rs_up", Control::Stick(Stick::RUp), "Camera up", "Camera"),
-    ci("rs_down", Control::Stick(Stick::RDown), "Camera down", "Camera"),
-    ci("rs_left", Control::Stick(Stick::RLeft), "Camera left", "Camera"),
-    ci("rs_right", Control::Stick(Stick::RRight), "Camera right", "Camera"),
-    ci("pause_back", Control::PauseBack, "Pause / back (Options in play, Circle in menus)", "Menus"),
-    ci("options", Control::Button(BTN_OPTIONS), "Options (pause menu)", "Menus"),
-    ci("touchpad", Control::Button(BTN_TOUCHPAD), "World map (touchpad)", "Menus"),
-    ci("photo_mode", Control::PhotoMode, "Photo mode", "Photo"),
-    ci("free_camera", Control::FreeCamera, "Free camera (on/off)", "Photo"),
-    ci("screenshot", Control::Screenshot, "Screenshot", "Photo"),
+    ci("ls_up", Control::Stick(Stick::LUp), "Move Forward"),
+    ci("ls_down", Control::Stick(Stick::LDown), "Move Back"),
+    ci("ls_left", Control::Stick(Stick::LLeft), "Move Left"),
+    ci("ls_right", Control::Stick(Stick::LRight), "Move Right"),
+    ci("walk", Control::Walk, "Walk (Hold)"),
+    ci("cross", Control::Button(BTN_CROSS), "Jump, Confirm"),
+    ci("square", Control::Button(BTN_SQUARE), "Attack"),
+    ci("r2", Control::Button(BTN_R2), "Grab"),
+    ci("r1", Control::Button(BTN_R1), "Aim"),
+    ci("triangle", Control::Button(BTN_TRIANGLE), "Call and Ride Agro"),
+    ci("circle", Control::Button(BTN_CIRCLE), "Roll, Back"),
+    ci("l1", Control::Button(BTN_L1), "Focus Camera"),
+    ci("l2", Control::Button(BTN_L2), "Look at Colossus"),
+    ci("r3", Control::Button(BTN_R3), "R3"),
+    ci("l3", Control::Button(BTN_L3), "L3"),
+    ci("up", Control::Button(BTN_UP), "Put Weapon Away"),
+    ci("down", Control::Button(BTN_DOWN), "D-pad Down"),
+    ci("left", Control::Button(BTN_LEFT), "Bow"),
+    ci("right", Control::Button(BTN_RIGHT), "Sword"),
+    ci("rs_up", Control::Stick(Stick::RUp), "Camera Up"),
+    ci("rs_down", Control::Stick(Stick::RDown), "Camera Down"),
+    ci("rs_left", Control::Stick(Stick::RLeft), "Camera Left"),
+    ci("rs_right", Control::Stick(Stick::RRight), "Camera Right"),
+    ci("pause_back", Control::PauseBack, "Pause, Back"),
+    ci("options", Control::Button(BTN_OPTIONS), "Pause"),
+    ci("touchpad", Control::Button(BTN_TOUCHPAD), "World Map"),
+    ci("photo_mode", Control::PhotoMode, "Photo Mode"),
+    ci("free_camera", Control::FreeCamera, "Free Camera"),
+    ci("screenshot", Control::Screenshot, "Screenshot"),
 ];
 
-/// The commented file written on first use (also the defaults).
+/// The commented file written on first use (also the defaults). (Its notes are short, without colons and semicolons, as the menus' texts.)
 pub const DEFAULTS: &str = "\
-# Shadow of the Colossus (sotc): keyboard and mouse settings. The game's
-# Settings > PC > Keyboard and Mouse page edits this file while it runs;
-# changes made here apply the next time the game starts. Delete the file to
-# get the defaults back.
+# Shadow of the Colossus, the PC port. The game's PC menu and the launcher change all of this too.
+# What is changed here counts from the next start on. Without this file the defaults come back.
 #
-# Bindings: <control> = <input>[, <input>...], or none. Controls are the
-# DualShock 4's: cross circle square triangle up down left right (d-pad) l1
-# r1 l2 r2 l3 r3 options touchpad, stick directions ls_up ls_down ls_left
-# ls_right rs_up rs_down rs_left rs_right, walk (left stick at half
-# deflection while held) and pause_back (Options while playing, Circle - back -
-# in menus).
-# Inputs: A-Z, 0-9, F1-F24, Space, Enter, Escape, Tab, Backspace, Shift,
-# LShift, RShift, Ctrl, LCtrl, RCtrl, Alt, LAlt, RAlt, Up, Down, Left, Right,
-# Insert, Delete, Home, End, PageUp, PageDown, Numpad0-Numpad9, Minus, Equals,
-# LBracket, RBracket, Semicolon, Quote, Comma, Period, Slash, Backslash,
-# Grave, CapsLock, vkXX (any virtual-key code in hex); mouse: MouseLeft,
-# MouseRight, MouseMiddle, Mouse4, Mouse5, WheelUp, WheelDown (mouse inputs
-# count while the mouse is captured).
-# The defaults follow the game's Modern controls (Settings > Controls).
-# Controllers have lines of their own further down: pad.<control>.
+# Each control has one or more keys, with commas between them, or none. The controls are the PS4 controller's.
+# ls is the left stick, rs the right one. walk halves the left stick. pause_back is Options in play and Circle in menus.
+# Keys are A-Z, 0-9, F1-F24, Space, Enter, Escape, Tab, Backspace, LShift, RShift, LCtrl, RCtrl, LAlt, RAlt, Up, Down,
+# Left, Right, Insert, Delete, Home, End, PageUp, PageDown, Numpad0-Numpad9, Minus, Equals, LBracket, RBracket,
+# Semicolon, Quote, Comma, Period, Slash, Backslash, Grave, CapsLock, and vkXX for any other by its code.
+# The mouse has MouseLeft, MouseRight, MouseMiddle, Mouse4, Mouse5, WheelUp and WheelDown.
 
 ls_up = W
 ls_down = S
 ls_left = A
 ls_right = D
 walk = LCtrl
-# Jump / confirm
 cross = Space, Enter
-# Attack: hold to raise the sword, press again to stab
+# Hold to raise the sword, press again to stab
 square = MouseLeft, F
-# Grab (hold)
 r2 = LShift, Mouse4
-# Aim: the sword's light, the bow
 r1 = MouseRight, Q
-# Horse: call, mount, ride faster
+# Agro
 triangle = E
-# Roll; back in menus
 circle = C, Backspace
-# Camera focus
 l1 = R, MouseMiddle
-# View colossus
 l2 = V, Mouse5
 r3 = X
 l3 = B
-# Unequip, photo mode, change ranged weapon, change sword
 up = Up, 1
 down = Down, P
 left = Left, 2
@@ -240,36 +220,25 @@ rs_left = J
 rs_right = L
 pause_back = Escape
 options = Tab
-# World map
+# The world map
 touchpad = M
-# Photo tools: the game's photo mode (in play), the free camera (flies
-# anywhere; the mouse looks around with it), a screenshot (into the
-# screenshots folder beside the saves).
 photo_mode = F10
 free_camera = F9
 screenshot = F12
 
-# Mouse: a click into the window captures the mouse; release_mouse (or
-# switching away from the window) frees it. Mouse look turns the game camera
-# directly by the raw motion (no acceleration, smoothing or dead zone;
-# sensitivity 1.0 is 0.04 degrees per count, separately for x and y); it is
-# never turned into right-stick input.
+# The mouse turns the camera as it moves, without acceleration or smoothing
 mouse_look = on
 mouse_sensitivity_x = 1.0
 mouse_sensitivity_y = 1.0
 mouse_invert_x = off
 mouse_invert_y = off
+# Lets the mouse out of the window
 release_mouse = F1
-# In menus (the main menu, the pause menu and their pages) the left button
-# selects (Cross), the right button goes back (Circle) and the wheel moves
-# the selection (d-pad up/down), whatever the bindings above; Escape goes
-# back there and pauses while playing.
+# In menus the left button selects, the right one goes back
 menu_mouse = on
 
-# Controllers of every make: pad.<control> = <button>[, <button>...], or none.
-# Buttons, by where they sit on an Xbox controller (A is Cross): A B X Y LB RB
-# LT RT LS RS (the sticks pressed) Start Back DpadUp DpadDown DpadLeft
-# DpadRight Touchpad Share Paddle1 to Paddle4.
+# The controller's buttons, by where they are on an Xbox controller, so A is Cross. They are A, B, X, Y, LB, RB, LT, RT,
+# LS, RS, Start, Back, DpadUp, DpadDown, DpadLeft, DpadRight, Touchpad, Share and Paddle1 to Paddle4.
 pad.cross = A
 pad.square = X
 pad.r2 = RT
@@ -285,15 +254,13 @@ pad.down = DpadDown
 pad.left = DpadLeft
 pad.right = DpadRight
 pad.options = Start
-# World map (a controller without a touchpad: the button left of its middle)
 pad.touchpad = Touchpad, Back
 pad.photo_mode = none
 pad.free_camera = none
 pad.screenshot = none
-# How strongly controllers vibrate, in percent (the game's own switch stays
-# the game's); the part of a stick's way around its middle that counts as let
-# go, in percent, on top of the game's own.
+# Percent
 vibration = 100
+# How far a worn stick may rest from its middle, 0 to 50 percent
 stick_dead_zone = 0
 ";
 
@@ -375,6 +342,31 @@ pub fn key_code(name: &str) -> Option<u8> {
     NAMED_KEYS.iter().find(|(k, _)| k.eq_ignore_ascii_case(&n)).map(|&(_, v)| v)
 }
 
+/// The virtual-key code of a key by where it sits (USB's number for it, as SDL gives it). `letter`: what is written on it on the player's own keyboard, for those that move
+/// from one layout to another; signs go by a US keyboard's.
+pub fn code_of(key: u16, letter: Option<char>) -> Option<u8> {
+    const SIGNS: [(u16, u8); 12] = [(45, 0xBD), (46, 0xBB), (47, 0xDB), (48, 0xDD), (49, 0xDC), (51, 0xBA), (52, 0xDE), (53, 0xC0), (54, 0xBC), (55, 0xBE), (56, 0xBF), (100, 0xE2)];
+    const REST: [(u16, u8); 32] = [
+        (40, 0x0D), (41, 0x1B), (42, 0x08), (43, 0x09), (44, 0x20), (57, 0x14), (70, 0x2C), (71, 0x91), (72, 0x13), (73, 0x2D), (74, 0x24), (75, 0x21), (76, 0x2E), (77, 0x23), (78, 0x22), (79, 0x27),
+        (80, 0x25), (81, 0x28), (82, 0x26), (83, 0x90), (84, 0x6F), (85, 0x6A), (86, 0x6D), (87, 0x6B), (88, 0x0D), (98, 0x60), (99, 0x6E), (101, 0x5D), (224, 0xA2), (225, 0xA0), (226, 0xA4), (227, 0x5B),
+    ];
+    Some(match key {
+        4..=29 => letter.filter(char::is_ascii_alphabetic).map_or(b'A' + (key - 4) as u8, |c| c.to_ascii_uppercase() as u8),
+        30..=38 => b'1' + (key - 30) as u8,
+        39 => b'0',
+        58..=69 => 0x70 + (key - 58) as u8,
+        89..=97 => 0x61 + (key - 89) as u8,
+        104..=115 => 0x7C + (key - 104) as u8,
+        228 => 0xA3,
+        229 => 0xA1,
+        230 => 0xA5,
+        231 => 0x5C,
+        // (A letter where a US keyboard has a sign: M on a French one.)
+        _ if SIGNS.iter().any(|s| s.0 == key) && letter.is_some_and(|c| c.is_ascii_alphabetic()) => letter?.to_ascii_uppercase() as u8,
+        _ => SIGNS.iter().chain(&REST).find(|k| k.0 == key)?.1,
+    })
+}
+
 /// The input.txt name of a key.
 pub fn key_name(vk: u8) -> String {
     match vk {
@@ -412,7 +404,7 @@ pub fn input_name(i: Input) -> String {
     }
 }
 
-/// How the launcher shows an input.
+/// How an input is shown.
 pub fn input_label(i: Input) -> String {
     let n = input_name(i);
     let fixed = [
@@ -422,21 +414,21 @@ pub fn input_label(i: Input) -> String {
         ("RCtrl", "Right Ctrl"),
         ("LAlt", "Left Alt"),
         ("RAlt", "Right Alt"),
-        ("MouseLeft", "Left mouse button"),
-        ("MouseRight", "Right mouse button"),
-        ("MouseMiddle", "Middle mouse button"),
-        ("Mouse4", "Mouse button 4"),
-        ("Mouse5", "Mouse button 5"),
-        ("WheelUp", "Wheel up"),
-        ("WheelDown", "Wheel down"),
+        ("MouseLeft", "Left Mouse Button"),
+        ("MouseRight", "Right Mouse Button"),
+        ("MouseMiddle", "Middle Mouse Button"),
+        ("Mouse4", "Mouse Button 4"),
+        ("Mouse5", "Mouse Button 5"),
+        ("WheelUp", "Wheel Up"),
+        ("WheelDown", "Wheel Down"),
         ("PageUp", "Page Up"),
         ("PageDown", "Page Down"),
         ("CapsLock", "Caps Lock"),
-        ("Up", "Up arrow"),
-        ("Down", "Down arrow"),
-        ("Left", "Left arrow"),
-        ("Right", "Right arrow"),
-        ("Grave", "` (grave)"),
+        ("Up", "Up Arrow"),
+        ("Down", "Down Arrow"),
+        ("Left", "Left Arrow"),
+        ("Right", "Right Arrow"),
+        ("Grave", "`"),
     ];
     fixed.iter().find(|(k, _)| *k == n).map(|(_, v)| v.to_string()).unwrap_or(n)
 }
@@ -707,6 +699,8 @@ mod tests {
 
     #[test]
     fn defaults_parse_cleanly() {
+        assert!(DEFAULTS.lines().filter(|l| l.starts_with('#')).all(|l| !l.contains([':', ';'])));
+        assert!(CONTROLS.iter().all(|c| !c.label.contains([':', ';']) && c.label.len() <= 18));
         let (b, errs) = Bindings::parse(DEFAULTS, None);
         assert!(errs.is_empty(), "{errs:?}");
         assert_eq!(b.map.len(), CONTROLS.len());
@@ -807,5 +801,16 @@ mod tests {
             assert_eq!(parse_input(&input_name(i)), Some(i));
         }
         assert_eq!(input_label(Input::Key(0xA0)), "Left Shift");
+    }
+
+    #[test]
+    fn a_key_is_known_by_its_place() {
+        assert_eq!((code_of(26, None), code_of(26, Some('z')), code_of(30, Some('&'))), (Some(b'W'), Some(b'Z'), Some(b'1')));
+        assert_eq!((code_of(225, None), code_of(58, None), code_of(82, None), code_of(51, Some('m')), code_of(51, Some('\u{f6}'))), (Some(0xA0), Some(0x70), Some(0x26), Some(b'M'), Some(0xBA)));
+        // Every key there is a name for is somewhere on the keyboard, but the few no keyboard sends.
+        let all: Vec<u8> = (0..=231).filter_map(|k| code_of(k, None)).collect();
+        for &(name, vk) in NAMED_KEYS {
+            assert!(all.contains(&vk) || matches!(vk, 0x10..=0x12), "{name}");
+        }
     }
 }

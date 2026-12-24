@@ -55,7 +55,6 @@ functions! {
     HideWindow(P) -> bool;
     RaiseWindow(P) -> bool;
     RestoreWindow(P) -> bool;
-    SetWindowMinimumSize(P, c_int, c_int) -> bool;
     SetWindowIcon(P, P) -> bool;
     GetWindowSurface(P) -> P;
     UpdateWindowSurface(P) -> bool;

@@ -16,6 +16,8 @@ pub mod presets;
 pub mod saves;
 pub mod settings;
 pub mod sfo;
+pub mod table;
+pub mod words;
 
 /// The release version (workspace version).
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

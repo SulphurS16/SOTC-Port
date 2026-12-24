@@ -228,7 +228,7 @@ pub fn set_method(m: Method) {
 /// the picture).
 fn mark_failed(m: Method) {
     if FAILED.fetch_or(1 << m as u8, Ordering::Relaxed) & (1 << m as u8) == 0 {
-        crate::achievements::notice(&format!("{} could not start (see the log)", m.vendor_name()), "Using the game's anti-aliasing");
+        crate::achievements::notice(&format!("{} can't be used here.", m.vendor_name()), "The game's own filter takes its place.");
     }
     update_jitter();
 }
@@ -246,6 +246,20 @@ pub fn wanted() -> bool {
 /// The folders the vendors' libraries are looked for in.
 fn folders() -> Vec<std::path::PathBuf> {
     sotc_config::paths::Paths::current().upscalers()
+}
+
+/// Whether a card of this maker and name can do DLSS (the driver has the last word, `available`).
+pub fn is_rtx(vendor: u32, name: &str) -> bool {
+    vendor == 0x10DE && name.contains("RTX")
+}
+/// The same of the renderer's card, once there is one.
+pub fn rtx() -> bool {
+    has_device() && {
+        let c = ctx();
+        // SAFETY: a plain question about the renderer's card.
+        let p = unsafe { c.instance.get_physical_device_properties(c.pdev) };
+        is_rtx(p.vendor_id, &p.device_name_as_c_str().unwrap_or_default().to_string_lossy())
+    }
 }
 
 /// Whether `m` can run on this PC as far as can be told before its first

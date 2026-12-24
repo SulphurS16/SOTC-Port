@@ -1,0 +1,1 @@
+# The public half of the key the releases are signed with, in base64, on a line of its own (tools/release/key.sh). None yet, so nothing is offered.

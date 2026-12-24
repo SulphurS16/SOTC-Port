@@ -182,13 +182,12 @@ pub fn request_mode(m: Option<DisplayMode>) -> Result<(), String> {
     Ok(())
 }
 
-/// The exclusive fullscreen mode changed while the game runs (the PC menu):
-/// (width, height; None the desktop's) and Hz (0 the desktop's), taken at
-/// once when the window is in exclusive fullscreen.
-pub fn set_exclusive(res: Option<(u32, u32)>, hz: u32) -> Result<(), String> {
+/// Another refresh rate for exclusive fullscreen while the game runs (the PC
+/// menu; 0: the desktop's), taken at once when the window is in it.
+pub fn set_exclusive_rate(hz: u32) -> Result<(), String> {
     let full = {
         let mut d = DISPLAY.lock();
-        d.exclusive = (res.map_or(0, |r| r.0), res.map_or(0, |r| r.1), hz);
+        d.exclusive.2 = hz;
         d.mode == DisplayMode::Fullscreen
     };
     if full { request_mode(Some(DisplayMode::Fullscreen)) } else { Ok(()) }
@@ -469,15 +468,16 @@ unsafe extern "system" fn enum_monitor(h: HMONITOR, _dc: HDC, _r: *mut RECT, dat
     1
 }
 
-/// The monitor named in settings (a device name such as \\.\DISPLAY2), or
-/// the primary one.
+/// The monitor named in settings (its own name, as `monitors` has it, or a
+/// device name such as \\.\DISPLAY2), or the primary one.
 unsafe fn find_monitor(name: &str) -> Option<Monitor> {
     let mut hs: Vec<HMONITOR> = Vec::new();
     unsafe { EnumDisplayMonitors(std::ptr::null_mut(), std::ptr::null(), Some(enum_monitor), &mut hs as *mut Vec<HMONITOR> as LPARAM) };
     let all: Vec<Monitor> = hs.into_iter().filter_map(|h| unsafe { monitor_info(h) }).collect();
     let dev = |m: &Monitor| String::from_utf16_lossy(&m.device[..m.device.len() - 1]);
     if !name.eq_ignore_ascii_case("primary") {
-        if let Some(i) = all.iter().position(|m| dev(m).eq_ignore_ascii_case(name)) {
+        let names = named(&all);
+        if let Some(i) = all.iter().position(|m| dev(m).eq_ignore_ascii_case(name)).or_else(|| names.iter().position(|n| n.eq_ignore_ascii_case(name))) {
             return all.into_iter().nth(i);
         }
         crate::warn!("display: monitor '{name}' not found; using the primary monitor");
@@ -587,21 +587,89 @@ pub fn hdr() -> bool {
     on
 }
 
-/// The monitors there are, by device name, with what to call each: its number, its own name, its size.
-pub fn monitors() -> Vec<(String, String)> {
+/// What to call each of these: its own name, the second of one name "name (2)", as SDL has them for the launcher (`sdl::window::names`).
+fn named(l: &[Monitor]) -> Vec<String> {
+    let names = monitor_names();
+    let mut out: Vec<String> = Vec::new();
+    let mut plain: Vec<String> = Vec::new();
+    for m in l {
+        let device = String::from_utf16_lossy(&m.device[..m.device.len() - 1]);
+        let name = names.iter().find(|n| n.0.eq_ignore_ascii_case(&device)).map(|n| n.1.trim().to_string()).filter(|n| !n.is_empty()).unwrap_or_else(|| "Display".into());
+        let n = plain.iter().filter(|p| **p == name).count();
+        out.push(if n == 0 { name.clone() } else { format!("{name} ({})", n + 1) });
+        plain.push(name);
+    }
+    out
+}
+/// The monitors there are, by name.
+pub fn monitors() -> Vec<String> {
     let mut hs: Vec<HMONITOR> = Vec::new();
     // SAFETY: the callback gets this list.
     unsafe { EnumDisplayMonitors(std::ptr::null_mut(), std::ptr::null(), Some(enum_monitor), &mut hs as *mut Vec<HMONITOR> as LPARAM) };
-    let names = monitor_names();
-    hs.into_iter()
-        .filter_map(|h| unsafe { monitor_info(h) })
-        .enumerate()
-        .map(|(k, m)| {
-            let device = String::from_utf16_lossy(&m.device[..m.device.len() - 1]);
-            let name = names.iter().find(|n| n.0.eq_ignore_ascii_case(&device)).map(|n| n.1.trim().to_string()).filter(|n| !n.is_empty()).unwrap_or_else(|| "Monitor".into());
-            (device, format!("{}: {name} ({} x {})", k + 1, m.rect.right - m.rect.left, m.rect.bottom - m.rect.top))
+    let l: Vec<Monitor> = hs.into_iter().filter_map(|h| unsafe { monitor_info(h) }).collect();
+    named(&l)
+}
+
+/// How large the monitor is that the settings name.
+pub fn screen_size() -> Option<(u32, u32)> {
+    // SAFETY: plain questions.
+    let m = unsafe { find_monitor(&crate::config::settings().monitor) }?;
+    Some(((m.rect.right - m.rect.left).max(0) as u32, (m.rect.bottom - m.rect.top).max(0) as u32))
+}
+/// The rates it can show, the highest first.
+pub fn screen_rates() -> Vec<u32> {
+    let mut l = Vec::new();
+    // SAFETY: plain questions, into a record of ours.
+    unsafe {
+        let Some(m) = find_monitor(&crate::config::settings().monitor) else { return l };
+        let mut dm: DEVMODEW = std::mem::zeroed();
+        dm.dmSize = std::mem::size_of::<DEVMODEW>() as u16;
+        for i in 0.. {
+            if EnumDisplaySettingsW(m.device.as_ptr(), i, &mut dm) == 0 {
+                break;
+            }
+            if dm.dmBitsPerPel == 32 && dm.dmDisplayFrequency >= 50 && !l.contains(&dm.dmDisplayFrequency) {
+                l.push(dm.dmDisplayFrequency);
+            }
+        }
+    }
+    l.sort_unstable_by(|a, b| b.cmp(a));
+    l
+}
+/// How often it shows a picture (Hz; None: it doesn't say).
+pub fn screen_hz() -> Option<u32> {
+    // SAFETY: plain questions, into a record of ours.
+    unsafe {
+        let m = find_monitor(&crate::config::settings().monitor)?;
+        let mut dm: DEVMODEW = std::mem::zeroed();
+        dm.dmSize = std::mem::size_of::<DEVMODEW>() as u16;
+        (EnumDisplaySettingsW(m.device.as_ptr(), ENUM_CURRENT_SETTINGS, &mut dm) != 0 && dm.dmDisplayFrequency > 1).then_some(dm.dmDisplayFrequency)
+    }
+}
+
+/// How bright the desktop's ordinary windows are on the game's monitor while it is in HDR (nits; Windows' "SDR content brightness"), as last looked at.
+static DESKTOP_WHITE: AtomicU32 = AtomicU32::new(0);
+pub fn desktop_white() -> f32 {
+    if DESKTOP_WHITE.load(Ordering::Relaxed) == 0 {
+        look_at_white();
+    }
+    DESKTOP_WHITE.load(Ordering::Relaxed) as f32
+}
+/// Looked at when the game starts, comes to the front, or the displays change: whoever moves Windows' slider does it in another window.
+fn look_at_white() {
+    use windows_sys::Win32::Devices::Display::*;
+    // SAFETY: the game's own window; Windows' own call, with a buffer as large as it says.
+    let white = unsafe {
+        let device = WINDOW.get().and_then(|w| window_monitor(w.hwnd as HWND)).map(|m| text(&m.device));
+        display_paths().iter().filter(|p| device.as_ref().is_none_or(|d| p.1.eq_ignore_ascii_case(d))).find_map(|(p, _)| {
+            let mut l: DISPLAYCONFIG_SDR_WHITE_LEVEL = std::mem::zeroed();
+            (l.header.r#type, l.header.size) = (DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL, std::mem::size_of_val(&l) as u32);
+            (l.header.adapterId, l.header.id) = (p.targetInfo.adapterId, p.targetInfo.id);
+            // (A thousand stand for 80 nits.)
+            (DisplayConfigGetDeviceInfo(&mut l.header) == 0).then_some(l.SDRWhiteLevel * 80 / 1000)
         })
-        .collect()
+    };
+    DESKTOP_WHITE.store(white.unwrap_or(200).clamp(80, 1000), Ordering::Relaxed);
 }
 
 /// The game goes to that monitor ("primary" or a device name), in the way it is shown now.
@@ -719,7 +787,7 @@ pub fn output_size() -> (u32, u32) {
     let Some(m) = (unsafe { find_monitor(&s.monitor) }) else { return (1920, 1080) };
     let full = ((m.rect.right - m.rect.left).max(0) as u32, (m.rect.bottom - m.rect.top).max(0) as u32);
     let (w, h) = match s.display_mode {
-        DisplayMode::Fullscreen => s.resolution.unwrap_or(full),
+        DisplayMode::Fullscreen => exclusive_size(s).unwrap_or(full),
         DisplayMode::Borderless => full,
         DisplayMode::Windowed => {
             let (w, h) = windowed_client(&m);
@@ -734,12 +802,33 @@ pub fn output_size() -> (u32, u32) {
     render_size_shaped(w, h, s.aspect.ratio())
 }
 
+/// The screen's mode in exclusive fullscreen (None: the desktop's): the one the file names, else the picture's size where the screen has such a mode.
+fn exclusive_size(s: &crate::config::Settings) -> Option<(u32, u32)> {
+    s.resolution.or_else(|| {
+        let want = s.render_resolution?;
+        // SAFETY: plain questions, into a record of ours.
+        unsafe {
+            let m = find_monitor(&s.monitor)?;
+            let mut dm: DEVMODEW = std::mem::zeroed();
+            dm.dmSize = std::mem::size_of::<DEVMODEW>() as u16;
+            let mut i = 0;
+            while EnumDisplaySettingsW(m.device.as_ptr(), i, &mut dm) != 0 {
+                if (dm.dmPelsWidth, dm.dmPelsHeight) == want {
+                    return Some(want);
+                }
+                i += 1;
+            }
+            None
+        }
+    })
+}
+
 /// Lines of the display the game is on, or of its window: what the picture is brought down to when it is drawn larger.
 pub fn display_height() -> u32 {
     let s = crate::config::settings();
     let Some(m) = (unsafe { find_monitor(&s.monitor) }) else { return 1080 };
     match s.display_mode {
-        DisplayMode::Fullscreen => s.resolution.map_or((m.rect.bottom - m.rect.top).max(0) as u32, |r| r.1),
+        DisplayMode::Fullscreen => exclusive_size(s).map_or((m.rect.bottom - m.rect.top).max(0) as u32, |r| r.1),
         DisplayMode::Borderless => (m.rect.bottom - m.rect.top).max(0) as u32,
         DisplayMode::Windowed => windowed_client(&m).1 as u32,
     }
@@ -958,6 +1047,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             crate::info!("display: the monitor's mode changed to {}x{} ({} bits per pixel) in {:?} mode", lp & 0xFFFF, (lp >> 16) & 0xFFFF, wp, DISPLAY.lock().mode);
             unsafe { refit(hwnd) };
             // (Windows' HDR switched on or off comes this way as well.)
+            look_at_white();
             RESIZED.store(true, Ordering::SeqCst);
             unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
         }
@@ -968,6 +1058,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             // awake: a pad's input does not count as the user's for
             // Windows' idle timers -- another port issue #19's class.)
             ACTIVE.store(active, Ordering::Relaxed);
+            if active {
+                look_at_white();
+            }
             unsafe {
                 use windows_sys::Win32::System::Power::{ES_CONTINUOUS, ES_DISPLAY_REQUIRED, ES_SYSTEM_REQUIRED, SetThreadExecutionState};
                 SetThreadExecutionState(if active { ES_CONTINUOUS | ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED } else { ES_CONTINUOUS });
@@ -1114,7 +1207,9 @@ pub fn create(title: &str) -> Result<&'static Window, String> {
             {
                 let mut d = DISPLAY.lock();
                 d.full = if s.display_mode == DisplayMode::Fullscreen { DisplayMode::Fullscreen } else { DisplayMode::Borderless };
-                d.exclusive = (s.resolution.map_or(0, |r| r.0), s.resolution.map_or(0, |r| r.1), s.refresh_rate);
+                // (The screen takes the picture's own size, where it has it, unless the file names another.)
+                let mode = exclusive_size(s);
+                d.exclusive = (mode.map_or(0, |r| r.0), mode.map_or(0, |r| r.1), s.refresh_rate);
             }
             let hinst = GetModuleHandleW(std::ptr::null());
             let class = wide("sotc_window");

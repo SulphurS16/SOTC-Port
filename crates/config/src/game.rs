@@ -1,4 +1,5 @@
-//! The player's copy of the game: whether it is all there, decrypted, the version the port is for, and undamaged. Said in plain words, a line for each part.
+//! The player's copy of the game: whether it is all there, decrypted, the version the port is for, and undamaged. What is wrong is said in a short line for each part (`words` has
+//! them in other languages).
 
 use crate::sfo;
 use sha2::{Digest, Sha256};
@@ -55,17 +56,19 @@ pub enum State {
     /// It can't be played like this.
     Wrong,
 }
-/// One part of the game: what it is, how it stands, and what that means to the player.
+/// One part of the game: what it is, how it stands, and what a player is told about it where something is wrong.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Part {
     pub name: String,
     pub state: State,
-    /// In a word or two, for a list.
-    pub word: String,
     pub says: String,
 }
-fn part(name: &str, state: State, word: &str, says: impl Into<String>) -> Part {
-    Part { name: name.into(), state, word: word.into(), says: says.into() }
+fn part(name: &str, state: State, says: impl Into<String>) -> Part {
+    Part { name: name.into(), state, says: says.into() }
+}
+/// The first few things that are wrong, or odd, each a line.
+pub fn problems(l: &[Part]) -> Vec<String> {
+    l.iter().filter(|p| p.state != State::Right).map(|p| p.says.clone()).take(6).collect()
 }
 
 /// How the whole stands: the worst of its parts.
@@ -108,39 +111,31 @@ fn title(dir: &Path) -> (String, String, String) {
     (sfo::text(&m, "TITLE_ID"), sfo::text(&m, "TITLE"), sfo::text(&m, "VERSION"))
 }
 
-/// The SHA-256 of what a program loads: its segments' bytes one after the other. `Err`: why it can't be used.
-fn program(path: &Path) -> Result<String, String> {
-    let bytes = std::fs::read(path).map_err(|e| format!("It can't be read ({e})."))?;
-    let magic = bytes.get(..4).unwrap_or_default().to_vec();
-    if magic != [0x4F, 0x15, 0x3D, 0x1D] && magic != *b"\x7FELF" {
-        return Err("This isn't a PS4 program.".into());
-    }
-    let m = sce_elf::Module::parse(bytes).map_err(|e| format!("It isn't whole ({}).", e.0))?;
-    if m.self_entries.iter().any(|e| e.is_encrypted()) {
-        return Err("It is still encrypted. Decrypt your dump with your own tools first.".into());
-    }
-    if m.self_entries.iter().any(|e| e.is_compressed()) {
-        return Err("Its parts are still compressed. Your decryption tool can write it unpacked.".into());
+/// What a program of the game's is to the port.
+enum Seen {
+    /// The SHA-256 of what it loads: its segments' bytes one after the other.
+    Sum(String),
+    Encrypted,
+    Damaged,
+}
+fn program(path: &Path) -> Seen {
+    let Ok(bytes) = std::fs::read(path) else { return Seen::Damaged };
+    let Ok(m) = sce_elf::Module::parse(bytes) else { return Seen::Damaged };
+    if m.self_entries.iter().any(|e| e.is_encrypted() || e.is_compressed()) {
+        return Seen::Encrypted;
     }
     let mut h = Sha256::new();
     for (i, p) in m.phdrs.iter().enumerate() {
         // (What is loaded: code, constants, data.)
         if (p.p_type == 1 || p.p_type == 0x6100_0010) && p.p_filesz > 0 {
-            h.update(m.segment_data(i).ok_or("It isn't whole: a part of it is missing.")?);
+            let Some(d) = m.segment_data(i) else { return Seen::Damaged };
+            h.update(d);
         }
     }
-    Ok(hex(&h.finalize()))
+    Seen::Sum(hex(&h.finalize()))
 }
 fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
-}
-fn size(bytes: u64) -> String {
-    match bytes {
-        0..1024 => format!("{bytes} bytes"),
-        1024..1_048_576 => format!("{} KB", bytes >> 10),
-        1_048_576..1_073_741_824 => format!("{} MB", bytes >> 20),
-        _ => format!("{:.1} GB", bytes as f64 / 1_073_741_824.0),
-    }
 }
 
 /// How far `check` is: bytes read of so many; false ends it.
@@ -150,59 +145,54 @@ pub type Told<'a> = &'a dyn Fn(u64, u64) -> bool;
 pub fn check(dir: &Path, whole: Option<Told>) -> Vec<Part> {
     let (id, name, version) = title(dir);
     if !dir.is_dir() || (!dir.join("eboot.bin").exists() && id.is_empty()) {
-        let says = if dir.as_os_str().is_empty() { "No folder is chosen yet.".to_string() } else { format!("There is no game in {}: it has no eboot.bin.", dir.display()) };
-        return vec![part(GAME, State::Wrong, "not found", says)];
+        return vec![part(GAME, State::Wrong, if dir.as_os_str().is_empty() { "Choose the folder of the game." } else { "There is no game in that folder." })];
     }
     let mut l = Vec::new();
     l.push(match (id.as_str(), version.as_str()) {
-        (TITLE_ID, VERSION) => part(GAME, State::Right, "right", format!("{name}, {id}, version {version}: the one this port is for.")),
-        (TITLE_ID, v) => part(GAME, State::Wrong, "other version", format!("This is version {v}. The port needs {VERSION}: the game with its update.")),
-        ("", _) => part(GAME, State::Odd, "unknown", "The file that says which game this is (sce_sys/param.sfo) is missing. The programs below tell."),
-        (o, _) => part(GAME, State::Wrong, "another game", format!("This is {name} ({o}). The port needs the European version of Shadow of the Colossus, {TITLE_ID}.")),
+        (TITLE_ID, VERSION) => part(GAME, State::Right, ""),
+        (TITLE_ID, v) => part(GAME, State::Wrong, format!("This is version {v}. The port needs {VERSION}.")),
+        ("", _) => part(GAME, State::Odd, "sce_sys/param.sfo is missing."),
+        (o, _) => part(GAME, State::Wrong, format!("This is {} ({o}). The port needs the European version {TITLE_ID}.", name.replace([':', ';'], ""))),
     });
     let all: u64 = WANTS.iter().filter(|w| w.what != What::Program).map(|w| w.bytes).sum();
     let mut read = 0u64;
-    let mut small: Vec<&str> = Vec::new();
     for w in &WANTS {
         let path = dir.join(w.path);
         let long = std::fs::metadata(&path).ok().filter(|m| m.is_file()).map(|m| m.len());
+        let damaged = || part(w.path, State::Wrong, format!("{} is damaged. Copy it again.", w.path));
         let p = match (w.what, long) {
-            (What::Trophies, None) => part(w.path, State::Odd, "missing", "Achievements have no pictures without it. Everything else works."),
-            (What::Small, None) => {
-                small.push(w.path);
-                continue;
-            }
-            (_, None) => part(w.path, State::Wrong, "missing", format!("It should be {} long. Your dump isn't complete.", size(w.bytes))),
+            (What::Trophies, None) => part(w.path, State::Odd, format!("{} is missing. Trophies have no pictures without it.", w.path)),
+            (_, None) => part(w.path, State::Wrong, format!("{} is missing.", w.path)),
             (What::Program, _) => match program(&path) {
-                Err(e) => part(w.path, State::Wrong, "can't be used", e),
-                Ok(s) if s == w.sum => part(w.path, State::Right, "right", "Decrypted, and the version this port is for."),
-                Ok(_) => part(w.path, State::Wrong, "other version", format!("It is decrypted, but not the program of version {VERSION}, or it was changed (a cheat or a patch).")),
+                Seen::Damaged => damaged(),
+                Seen::Encrypted => part(w.path, State::Wrong, format!("{} is still encrypted. The port needs decrypted files.", w.path)),
+                Seen::Sum(s) if s == w.sum => part(w.path, State::Right, ""),
+                Seen::Sum(_) => part(w.path, State::Wrong, format!("{} is from another version, or was changed.", w.path)),
             },
-            (What::Small | What::Trophies, _) => continue,
-            (What::Data, Some(n)) if n < w.bytes => part(w.path, State::Wrong, "cut short", format!("It is {} long and should be {}. Copy it again.", size(n), size(w.bytes))),
-            (What::Data, Some(n)) if n > w.bytes => part(w.path, State::Wrong, "wrong size", format!("It is {n} bytes long and should be {}. Copy it again.", w.bytes)),
+            (What::Small | What::Trophies, _) => part(w.path, State::Right, ""),
+            (What::Data, Some(n)) if n != w.bytes => damaged(),
             (What::Data, _) => {
-                let mut says = part(w.path, State::Right, "there", format!("{}, as long as it should be.", size(w.bytes)));
+                let mut p = part(w.path, State::Right, "");
                 if let Some(told) = whole {
                     match sum(&path, &mut |n| told((read + n).min(all), all)) {
-                        Ok(Some(s)) if s == w.sum => says = part(w.path, State::Right, "undamaged", format!("{}, read whole: every byte is right.", size(w.bytes))),
-                        Ok(Some(_)) => says = part(w.path, State::Wrong, "damaged", "It is as long as it should be, but not the same. Copy it again."),
+                        Ok(Some(s)) if s == w.sum => {}
                         Ok(None) => return l,
-                        Err(e) => says = part(w.path, State::Wrong, "can't be read", format!("The disk couldn't read it: {e}.")),
+                        _ => p = damaged(),
                     }
                 }
                 read += w.bytes;
-                says
+                p
             }
         };
         l.push(p);
     }
-    if !small.is_empty() {
-        l.push(part("Small files", State::Wrong, "missing", format!("Your dump isn't complete. Missing: {}.", small.join(", "))));
-    }
     l
 }
 
+/// The SHA-256 of a file.
+pub fn sum_of(path: &Path) -> std::io::Result<String> {
+    Ok(sum(path, &mut |_| true)?.unwrap_or_default())
+}
 /// The SHA-256 of a file, saying now and then how far it is; None: it was ended.
 fn sum(path: &Path, told: &mut dyn FnMut(u64) -> bool) -> std::io::Result<Option<String>> {
     let mut f = std::fs::File::open(path)?;
@@ -238,9 +228,8 @@ mod tests {
         assert!(g.ends_with("CUSA08809"));
         let l = check(&g, None);
         assert_eq!(code(&l), crate::exit::GAME_UNUSABLE);
-        assert!(l.iter().any(|p| p.name == "eboot.bin" && p.says.contains("isn't a PS4 program")));
-        assert!(l.iter().any(|p| p.name == "pakN.psarc" && p.word == "missing"));
-        assert!(l.iter().any(|p| p.name == "Small files"));
+        assert!(problems(&l).contains(&"eboot.bin is damaged. Copy it again.".to_string()));
+        assert!(l.iter().any(|p| p.says == "pakN.psarc is missing.") && l.iter().all(|p| !p.says.contains([':', ';'])));
         let _ = std::fs::remove_dir_all(&d);
     }
 
@@ -250,10 +239,10 @@ mod tests {
     fn prepared_copy() {
         let d = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../local/game/CUSA08809");
         for w in WANTS.iter().filter(|w| w.what == What::Program) {
-            println!("{} {:?}", w.path, program(&d.join(w.path)));
+            println!("{} {}", w.path, match program(&d.join(w.path)) { Seen::Sum(s) => s, Seen::Encrypted => "encrypted".into(), Seen::Damaged => "damaged".into() });
         }
         for p in check(&d, None) {
-            println!("{:?} {}: {} - {}", p.state, p.name, p.word, p.says);
+            println!("{:?} {} {}", p.state, p.name, p.says);
         }
     }
 }

@@ -1,6 +1,7 @@
-//! Text in the game's own menu font, drawn by the port wherever it says something itself: button prompts, notes, boxes. Read from the player's copy when the game opens its
+//! Text in the game's own menu fonts, drawn by the port wherever it says something itself: button prompts, notes, boxes. Read from the player's copy when the game opens its
 //! archives: `text/shadow/fonts/_ps4/menu-default.cfon` (43 units a line) with its picture `_ps4/menu-default_0.ctxr`, 1024 x 2048 points of which the fourth byte says how far
-//! a point is from a letter's edge: a letter is sharp at every size.
+//! a point is from a letter's edge: a letter is sharp at every size. Those for Arabic, Chinese, Japanese, Korean and Thai come when the game opens them (`for_language`,
+//! `pcmenu::fonts`); `Letters` takes each letter from the font that has it.
 //!
 //! The table: records of 36 bytes, one a letter (left edge, step, top edge, the cell's width and height, its height in points: six half words, then the cell in the
 //! picture: from, to), and further on the letters' code points in the same order, as whole words. A cell is 8 units wider than its letter on every side.
@@ -11,7 +12,9 @@ use std::sync::OnceLock;
 pub const BASE: f32 = 33.0;
 /// How high a capital letter is.
 pub const CAPITAL: f32 = 21.0;
-const MARGIN: f32 = 8.0;
+pub const MARGIN: f32 = 8.0;
+/// Bytes a letter has in a font's table.
+pub const RECORD: usize = 36;
 
 #[derive(Clone, Copy, Debug)]
 struct Glyph {
@@ -28,6 +31,8 @@ pub struct Font {
     /// How far inside a letter each point is, and the picture's size.
     field: Vec<u8>,
     size: [usize; 2],
+    /// Units from a line's top to where its letters stand.
+    base: f32,
 }
 
 pub const TABLE: &str = "text/shadow/fonts/_ps4/menu-default.cfon";
@@ -35,10 +40,57 @@ pub const PICTURE: &str = "text/shadow/fonts/_ps4/_ps4/menu-default_0.ctxr";
 
 static FONT: OnceLock<Font> = OnceLock::new();
 static PARTS: parking_lot::Mutex<[Option<Vec<u8>>; 2]> = parking_lot::Mutex::new([None, None]);
+/// The fonts of other scripts the game has opened, by its names for their languages.
+static OTHERS: parking_lot::Mutex<Vec<(&'static str, &'static Font)>> = parking_lot::Mutex::new(Vec::new());
 
-/// The font, once the game's archives are open.
-pub fn font() -> Option<&'static Font> {
-    FONT.get()
+/// The letters for what is said now: the ordinary font, and before it that of the language the game is played in, where that has one of its own.
+#[derive(Clone, Copy)]
+pub struct Letters {
+    own: Option<&'static Font>,
+    plain: &'static Font,
+}
+/// They, once the game's archives are open.
+pub fn font() -> Option<Letters> {
+    let now = sotc_config::words::spoken();
+    let own = OTHERS.lock().iter().find(|f| f.0 == now).map(|f| f.1);
+    FONT.get().map(|plain| Letters { own, plain })
+}
+/// A language's own font, both files unpacked.
+pub fn for_language(language: &'static str, table: &[u8], picture: &[u8]) {
+    match Font::read(table, picture) {
+        Ok(f) => {
+            crate::info!("letters: the game's menu font for {language}, {} of them", f.glyphs.len());
+            let mut l = OTHERS.lock();
+            // (Kept for good: whoever draws holds it without asking.)
+            l.retain(|o| o.0 != language);
+            l.push((language, Box::leak(Box::new(f))));
+        }
+        Err(e) => crate::warn!("letters: the game's menu font for {language} can't be read: {e}"),
+    }
+}
+
+impl Letters {
+    /// The font that has a letter. (An ASCII letter comes from the ordinary one, so that numbers and names look the same everywhere.)
+    fn of(&self, c: char) -> Option<(&'static Font, &'static Glyph)> {
+        let l = [self.own.filter(|_| !c.is_ascii()), Some(self.plain), self.own];
+        l.into_iter().flatten().find_map(|f| Some((f, f.glyph(c)?)))
+    }
+    pub fn has(&self, c: char) -> bool {
+        sotc_config::words::drawn(&c.to_string()).chars().all(|c| self.of(c).is_some())
+    }
+    /// How wide a text is, in units.
+    pub fn width(&self, text: &str) -> f32 {
+        sotc_config::words::drawn(text).chars().filter_map(|c| self.of(c)).map(|g| g.1.step).sum()
+    }
+    /// As `Font::write`, each letter by the font that has it, all on one line.
+    pub fn write(&self, text: &str, x: f32, y: f32, k: f32, mut put: impl FnMut(i32, i32, f32)) -> f32 {
+        let mut pen = x;
+        for (f, g) in sotc_config::words::drawn(text).chars().filter_map(|c| self.of(c)) {
+            f.letter(g, pen, y + (BASE - f.base) * k, k, &mut put);
+            pen += g.step * k;
+        }
+        pen
+    }
 }
 
 /// One of the two files, unpacked as the game does it.
@@ -86,8 +138,7 @@ pub fn picture(d: &[u8]) -> Option<([usize; 2], Vec<u8>)> {
 }
 
 impl Font {
-    fn read(table: &[u8], pixels: &[u8]) -> Result<Font, String> {
-        const RECORD: usize = 36;
+    pub fn read(table: &[u8], pixels: &[u8]) -> Result<Font, String> {
         let cell = |at: usize| -> Option<[f32; 4]> {
             let r = [float(table, at)?, float(table, at + 4)?, float(table, at + 8)?, float(table, at + 12)?];
             (r[2] > r[0] && r[3] > r[1]).then_some(r)
@@ -96,7 +147,9 @@ impl Font {
         let first = (0x18..table.len()).find(|&i| (0..8).all(|k| cell(i + 12 + k * RECORD).is_some())).ok_or("no records")?;
         let codes = (first..table.len()).find(|&i| (0..4).all(|k| word(table, i + 4 * k) == Some(0x20 + k as u32))).ok_or("no letters")?;
         let mut glyphs = Vec::new();
-        for k in 0.. {
+        // (How many letters there are in all, less the 32 empty ones in front.)
+        let count = (half(table, 0x16) as i16 as u16 as usize).saturating_sub(32);
+        for k in 0..count {
             let at = first + k * RECORD;
             let (Some(r), Some(c)) = (cell(at + 12), word(table, codes + 4 * k).and_then(char::from_u32)) else { break };
             if at >= codes || (k > 0 && c == '\0') {
@@ -106,16 +159,19 @@ impl Font {
         }
         glyphs.sort_by_key(|g| g.0);
         let (size, px) = picture(pixels).ok_or("no picture")?;
-        Ok(Font { glyphs, field: px.chunks_exact(4).map(|p| p[3]).collect(), size })
+        // (Where a capital H stands.)
+        let base = glyphs.iter().find(|g| g.0 == 'H').map_or(BASE, |g| g.1.top + g.1.size[1] - 2.0 * MARGIN);
+        Ok(Font { glyphs, field: px.chunks_exact(4).map(|p| p[3]).collect(), size, base })
     }
 
     fn glyph(&self, c: char) -> Option<&Glyph> {
         self.glyphs.binary_search_by_key(&c, |g| g.0).ok().map(|i| &self.glyphs[i].1)
     }
+    #[cfg(test)]
     pub fn has(&self, c: char) -> bool {
         self.glyph(c).is_some()
     }
-    /// How wide a text is, in units.
+    #[cfg(test)]
     pub fn width(&self, text: &str) -> f32 {
         text.chars().filter_map(|c| self.glyph(c)).map(|g| g.step).sum()
     }
@@ -128,24 +184,19 @@ impl Font {
         let a = (p(x0, y0) * (1.0 - fx) + p(x0 + 1.0, y0) * fx) * (1.0 - fy) + (p(x0, y0 + 1.0) * (1.0 - fx) + p(x0 + 1.0, y0 + 1.0) * fx) * fy;
         (a / 255.0 - 0.5) * 2.0 * MARGIN
     }
-    /// A text whose first letter starts at `x` and stands on `y`, `k` points a unit. `put`: a point, and how far inside a letter it is, in points (outside to about
-    /// 8 units: below 0; a point of two letters comes twice). Returns where the next letter would start.
-    pub fn write(&self, text: &str, x: f32, y: f32, k: f32, mut put: impl FnMut(i32, i32, f32)) -> f32 {
-        let mut pen = x;
-        for g in text.chars().filter_map(|c| self.glyph(c)) {
-            let (x0, y0) = (pen + (g.left - MARGIN) * k, y + (g.top - MARGIN - BASE) * k);
-            let (w, h) = (g.size[0] * k, g.size[1] * k);
-            for py in y0.floor() as i32..=(y0 + h).ceil() as i32 {
-                for px in x0.floor() as i32..=(x0 + w).ceil() as i32 {
-                    let (cx, cy) = ((px as f32 + 0.5 - x0) / k, (py as f32 + 0.5 - y0) / k);
-                    if (0.0..g.size[0]).contains(&cx) && (0.0..g.size[1]).contains(&cy) {
-                        put(px, py, self.inside(g, cx, cy) * k);
-                    }
+    /// A letter whose pen is at `x` and which stands on `y`, `k` points a unit. `put`: a point, and how far inside the letter it is, in points (outside to about 8 units: below 0;
+    /// a point of two letters comes twice).
+    fn letter(&self, g: &Glyph, x: f32, y: f32, k: f32, put: &mut impl FnMut(i32, i32, f32)) {
+        let (x0, y0) = (x + (g.left - MARGIN) * k, y + (g.top - MARGIN - BASE) * k);
+        let (w, h) = (g.size[0] * k, g.size[1] * k);
+        for py in y0.floor() as i32..=(y0 + h).ceil() as i32 {
+            for px in x0.floor() as i32..=(x0 + w).ceil() as i32 {
+                let (cx, cy) = ((px as f32 + 0.5 - x0) / k, (py as f32 + 0.5 - y0) / k);
+                if (0.0..g.size[0]).contains(&cx) && (0.0..g.size[1]).contains(&cy) {
+                    put(px, py, self.inside(g, cx, cy) * k);
                 }
             }
-            pen += g.step * k;
         }
-        pen
     }
 }
 
@@ -163,7 +214,7 @@ mod tests {
         assert!((f.width("I") - 11.0).abs() < 4.0 && f.width("Wander") > 80.0);
         // A capital letter: its strokes are inside, a place beside it isn't; it stands on the line and is as high as said.
         let (mut most, mut low, mut high) = (f32::MIN, i32::MIN, i32::MAX);
-        f.write("H", 0.0, 100.0, 4.0, |_, y, d| {
+        f.letter(f.glyph('H').unwrap(), 0.0, 100.0, 4.0, &mut |_, y, d| {
             most = most.max(d);
             if d > 0.0 {
                 (low, high) = (low.max(y), high.min(y));

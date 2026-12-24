@@ -4,14 +4,12 @@
 //! title's Settings machinery extended to the port's options (`hooks`).
 //! `SOTC_PCMENU=0` leaves the title's files and code as they are.
 //!
-//! The rows are the port's settings (settings.txt): a row's values are the
-//! setting's values, each with its text in the title's string tables (keys of the
-//! menu's own, added to every language's table: English text, no translations
-//! yet; the title's own On/Off where they fit). A change is saved at once and
-//! applied where the port can (the game's effects through its console, the
-//! display mode through the window); the rest at the next start, as the row's
-//! tooltip says.
+//! The rows are the port's settings as `sotc_config::table` has them, for the launcher too: their names, help, values and pages. Each text goes into the
+//! title's string tables under a key of the menu's own, in the table's language (`sotc_config::words`); On and Off are the title's own. A change is saved
+//! at once and applied where the port can (the game's effects through its console, the display mode through the window); the rest at the next start, as
+//! the row's help says.
 
+pub mod fonts;
 pub mod hooks;
 pub mod oodle;
 pub mod pointer;
@@ -20,7 +18,9 @@ pub mod scene;
 
 use crate::hle::kernel::vpak;
 use parking_lot::Mutex;
-use sotc_config::settings::{AntiAliasing, Aspect, CAMERA_DISTANCE, EDGE_MAX, Upscaling, FOV_MAX, FOV_MIN};
+use sotc_config::kv::KvFile;
+use sotc_config::table;
+use sotc_config::words;
 use std::sync::OnceLock;
 
 /// The title's UI string tables (`text/common/_cmn/ui.<lang>.ctxt`, pakN).
@@ -38,15 +38,6 @@ const PRO_ROW: &str = "PS4ProMode";
 /// The main menu's last entry, which ends the program: the words are the pause menu's own ("Quit Game", in every language).
 const QUIT: &str = "quit_game";
 const QUIT_LABEL: &str = "UI_RETURN_TO_TITLE_MENU";
-
-/// When a row's change takes effect.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Effect {
-    /// At once.
-    Now,
-    /// At the next start (the tooltip says so).
-    Restart,
-}
 
 pub enum Kind {
     /// Left/right through values: (the setting's value, its text's key).
@@ -79,7 +70,6 @@ pub struct Row {
     pub label: String,
     pub tooltip: Option<String>,
     pub kind: Kind,
-    pub effect: Effect,
     pub store: Store,
 }
 
@@ -91,9 +81,11 @@ pub struct Page {
 }
 
 pub struct Menu {
+    /// The settings as they are now, by their keys in settings.txt.
+    now: Mutex<KvFile>,
     pub rows: Vec<Row>,
     pub pages: Vec<Page>,
-    /// The menu's strings (key, English text).
+    /// The menu's strings (key, English text; `words` has the other languages).
     pub strings: Vec<(String, String)>,
     values: Mutex<Vec<u32>>,
     /// Each input's text key, by its input.txt name.
@@ -151,8 +143,18 @@ const ENTRY_LABEL: &str = "PC_O_ENTRY";
 struct Builder {
     rows: Vec<Row>,
     strings: Vec<(String, String)>,
-    current: sotc_config::kv::KvFile,
-    store: Store,
+    /// settings.txt's and input.txt's values as they are.
+    files: [KvFile; 2],
+    values: Vec<u32>,
+}
+
+/// The title's own words for these two.
+fn own_text(t: &str) -> Option<&'static str> {
+    match t {
+        "On" => Some("UI_TOGGLE_ON"),
+        "Off" => Some("UI_TOGGLE_OFF"),
+        _ => None,
+    }
 }
 
 impl Builder {
@@ -162,599 +164,204 @@ impl Builder {
         }
         key
     }
-
-    /// A row of `values` (settings value, English text; "ON"/"OFF" take the
-    /// title's own On/Off).
-    fn choice(&mut self, id: &str, label: &str, tooltip: Option<&str>, values: &[(String, String)], effect: Effect) -> usize {
-        let label = self.text(format!("PC_O_{}", id.to_ascii_uppercase()), label);
-        let tip = match (tooltip, effect) {
-            (Some(t), Effect::Restart) => Some(format!("{t} Takes effect the next time the game starts.")),
-            (Some(t), Effect::Now) => Some(t.to_string()),
-            (None, Effect::Restart) => Some("Takes effect the next time the game starts.".to_string()),
-            (None, Effect::Now) => None,
-        };
-        let tooltip = tip.map(|t| self.text(format!("PC_T_{}", id.to_ascii_uppercase()), &t));
-        let vals = values
-            .iter()
-            .enumerate()
-            .map(|(i, (v, t))| {
-                let key = match t.as_str() {
-                    "ON" => "UI_TOGGLE_ON".to_string(),
-                    "OFF" => "UI_TOGGLE_OFF".to_string(),
-                    _ => self.text(format!("PC_V_{}_{i}", id.to_ascii_uppercase()), t),
-                };
-                (v.clone(), key)
-            })
-            .collect();
-        self.rows.push(Row { id: id.into(), label, tooltip, kind: Kind::Choice(vals), effect, store: self.store });
+    fn push(&mut self, id: String, label: String, tooltip: Option<String>, kind: Kind, store: Store, value: u32) -> usize {
+        self.rows.push(Row { id, label, tooltip, kind, store });
+        self.values.push(value);
         self.rows.len() - 1
+    }
+
+    /// A row left and right go through: values (the setting's, the text shown), and which it is at.
+    fn choice(&mut self, id: &str, label: &str, tooltip: Option<&str>, values: &[(String, String)], at: u32, store: Store) -> usize {
+        let up = id.to_ascii_uppercase();
+        let label = self.text(format!("PC_O_{up}"), label);
+        let tooltip = tooltip.map(|t| self.text(format!("PC_T_{up}"), t));
+        let l = values.iter().enumerate().map(|(i, (v, t))| (v.clone(), own_text(t).map_or_else(|| self.text(format!("PC_V_{up}_{i}"), t), str::to_string))).collect();
+        self.push(id.into(), label, tooltip, Kind::Choice(l), store, at)
+    }
+
+    /// The row of a setting of the table's.
+    fn setting(&mut self, key: &str, here: &table::Here) -> usize {
+        let d = table::def(key).expect("a setting of the table");
+        let now = table::now(key, |k| self.files[d.input as usize].get(k).map(str::to_string));
+        let v = table::values(key, here, &now);
+        let at = table::index(&v, &now).unwrap_or(0) as u32;
+        // (The help and what it says of a restart are two texts to the word lists; they are put together in each language, `init`.)
+        let help = table::help(d, |t| t.to_string());
+        self.choice(key, d.label, Some(&help), &v, at, if d.input { Store::Input } else { Store::Settings })
     }
 
     /// A row opening a page.
     fn page_row(&mut self, page: usize, name: &str, label: &str, tooltip: &str) -> usize {
-        let label = self.text(format!("PC_O_{}", name.to_ascii_uppercase()), label);
-        let tooltip = Some(self.text(format!("PC_T_{}", name.to_ascii_uppercase()), tooltip));
-        self.rows.push(Row { id: name.into(), label, tooltip, kind: Kind::Page(page), effect: Effect::Now, store: Store::Settings });
-        self.rows.len() - 1
+        let up = name.to_ascii_uppercase();
+        let (label, tooltip) = (self.text(format!("PC_O_{up}"), label), self.text(format!("PC_T_{up}"), tooltip));
+        self.push(name.into(), label, Some(tooltip), Kind::Page(page), Store::Settings, 0)
     }
 
     /// A button row (`Kind::Action`, its id the action's).
     fn action(&mut self, id: &str, label: &str, tooltip: &str) -> usize {
-        let label = self.text(format!("PC_O_{}", id.to_ascii_uppercase()), label);
-        let tooltip = Some(self.text(format!("PC_T_{}", id.to_ascii_uppercase()), tooltip));
-        self.rows.push(Row { id: id.into(), label, tooltip, kind: Kind::Action, effect: Effect::Now, store: Store::Settings });
-        self.rows.len() - 1
+        let up = id.to_ascii_uppercase();
+        let (label, tooltip) = (self.text(format!("PC_O_{up}"), label), self.text(format!("PC_T_{up}"), tooltip));
+        self.push(id.into(), label, Some(tooltip), Kind::Action, Store::Settings, 0)
     }
 
-    /// A control's row for a controller's button.
-    fn pad_binding(&mut self, ci: usize) -> usize {
+    /// A control's row: a key (`pad`: a controller's button), which is waited for once left or right is pressed.
+    fn binding(&mut self, ci: usize, pad: bool) -> usize {
         let c = &sotc_config::bindings::CONTROLS[ci];
         let label = self.text(format!("PC_O_BIND_{}", c.name.to_ascii_uppercase()), c.label);
-        let vals = vec![(String::new(), String::new()), ("capture".to_string(), "PC_V_PADCAPTURE".to_string())];
-        self.rows.push(Row { id: format!("pad.{}", c.name), label, tooltip: Some("PC_T_PADBIND".to_string()), kind: Kind::Choice(vals), effect: Effect::Now, store: Store::PadBinding(ci) });
-        self.rows.len() - 1
-    }
-
-    /// A control's binding row.
-    fn binding(&mut self, ci: usize) -> usize {
-        let c = &sotc_config::bindings::CONTROLS[ci];
-        let label = self.text(format!("PC_O_BIND_{}", c.name.to_ascii_uppercase()), c.label);
-        let tooltip = Some("PC_T_BIND".to_string());
-        let vals = vec![(String::new(), String::new()), ("capture".to_string(), "PC_V_CAPTURE".to_string())];
-        self.rows.push(Row { id: c.name.into(), label, tooltip, kind: Kind::Choice(vals), effect: Effect::Now, store: Store::Binding(ci) });
-        self.rows.len() - 1
+        let (id, tip, wait) = if pad { (format!("pad.{}", c.name), "PC_T_PADBIND", "PC_V_PADCAPTURE") } else { (c.name.to_string(), "PC_T_BIND", "PC_V_CAPTURE") };
+        let l = vec![(String::new(), String::new()), ("capture".to_string(), wait.to_string())];
+        self.push(id, label, Some(tip.into()), Kind::Choice(l), if pad { Store::PadBinding(ci) } else { Store::Binding(ci) }, 0)
     }
 }
 
-fn vals(list: &[(&str, &str)]) -> Vec<(String, String)> {
-    list.iter().map(|(v, t)| (v.to_string(), t.to_string())).collect()
-}
-
-const ON_OFF: &[(&str, &str)] = &[("off", "OFF"), ("on", "ON")];
-
-/// The row that sets several others (`sotc_config::presets`), and what it says when they are at none of its steps.
-const PRESET: &str = "preset";
-const CUSTOM: &str = "custom";
-
-/// Display modes of the primary monitor (WIDTHxHEIGHT, largest first) and
-/// their refresh rates.
-fn display_modes() -> (Vec<(u32, u32)>, Vec<u32>) {
-    use windows_sys::Win32::Graphics::Gdi::{DEVMODEW, EnumDisplaySettingsW};
-    let mut sizes = Vec::new();
-    let mut rates = Vec::new();
-    unsafe {
-        let mut dm: DEVMODEW = std::mem::zeroed();
-        dm.dmSize = std::mem::size_of::<DEVMODEW>() as u16;
-        let mut i = 0;
-        while EnumDisplaySettingsW(std::ptr::null(), i, &mut dm) != 0 {
-            i += 1;
-            if dm.dmBitsPerPel != 32 || dm.dmPelsWidth < 1024 || dm.dmPelsHeight < 600 {
-                continue;
-            }
-            let s = (dm.dmPelsWidth, dm.dmPelsHeight);
-            if !sizes.contains(&s) {
-                sizes.push(s);
-            }
-            if dm.dmDisplayFrequency >= 50 && !rates.contains(&dm.dmDisplayFrequency) {
-                rates.push(dm.dmDisplayFrequency);
-            }
-        }
+/// What this PC offers, for the rows' values (the launcher gets it from here too).
+pub fn here() -> table::Here {
+    let can = |a| crate::upscale::available(crate::upscale::Method::from_setting(a));
+    use sotc_config::settings::AntiAliasing as A;
+    for why in [A::Dlss, A::Fsr, A::Xess].into_iter().filter_map(|a| can(a).err()) {
+        crate::info!("PC menu: anti-aliasing: {why}: not listed");
     }
-    sizes.sort_by(|a, b| (b.0 * b.1).cmp(&(a.0 * a.1)).then(b.0.cmp(&a.0)));
-    rates.sort_unstable_by(|a, b| b.cmp(a));
-    (sizes, rates)
+    table::Here {
+        monitors: crate::window::monitors(),
+        rates: crate::window::screen_rates(),
+        screen: crate::window::screen_size(),
+        hz: crate::window::screen_hz(),
+        sound: if crate::testrun::no_devices() { Vec::new() } else { crate::audio::device_names() },
+        dlss: can(A::Dlss).is_ok(),
+        fsr: can(A::Fsr).is_ok(),
+        xess: can(A::Xess).is_ok(),
+        reflex: crate::native::latency::has_reflex(),
+        rtx: crate::upscale::rtx(),
+    }
 }
 
-/// The value list with the current setting in it (a value the file holds that
-/// the list lacks is added, as written).
-fn with_current(mut v: Vec<(String, String)>, current: Option<&str>) -> Vec<(String, String)> {
-    if let Some(c) = current {
-        if !v.iter().any(|(x, _)| x.eq_ignore_ascii_case(c)) {
-            v.push((c.to_string(), c.to_string()));
-        }
-    }
-    v
+/// Names of this PC's devices that stand in the menu: their letters aren't the port's to choose.
+pub fn names() -> Vec<String> {
+    let rows = ["PC_V_AUDIO_DEVICE_", "PC_V_MONITOR_"];
+    menu().map(|m| m.strings.iter().filter(|s| rows.iter().any(|r| s.0.starts_with(r))).map(|s| s.1.clone()).collect()).unwrap_or_default()
 }
+
+/// The pages' names in the scene, in the order of `table::PAGES`.
+const NAMES: [&str; table::PAGES.len()] = ["PCDisplay", "PCGraphics", "PCImage", "PCEffects", "PCKeyboardMouse", "PCController", "PCGeneral"];
 
 fn build() -> Menu {
     let s = crate::config::settings();
-    let mut current = sotc_config::kv::KvFile::parse("");
-    s.store(&mut current);
-    let mut b = Builder { rows: Vec::new(), strings: Vec::new(), current, store: Store::Settings };
+    let mut files = [KvFile::parse(""), KvFile::parse("")];
+    s.store(&mut files[0]);
+    crate::input::bindings().store(&mut files[1]);
+    let mut b = Builder { rows: Vec::new(), strings: Vec::new(), files, values: Vec::new() };
     b.text(ENTRY_LABEL.into(), "PC");
-    let (sizes, rates) = display_modes();
-    let cur = |b: &Builder, k: &str| b.current.get(k).map(str::to_string);
-
-    let mut pc = Vec::new();
-    pc.push(b.choice(
-        "display_mode",
-        "Display Mode",
-        Some("Windowed, borderless (the whole screen, no mode change) or exclusive full screen. Alt+Enter switches too."),
-        &vals(&[("windowed", "Windowed"), ("borderless", "Borderless"), ("fullscreen", "Full Screen")]),
-        Effect::Now,
-    ));
-    let there = crate::window::monitors();
-    if there.len() > 1 {
-        let mut v = vals(&[("primary", "Main")]);
-        v.extend(there);
-        let v = with_current(v, cur(&b, "monitor").as_deref());
-        pc.push(b.choice("monitor", "Monitor", Some("The monitor the game is shown on. Main: the one Windows calls that."), &v, Effect::Now));
+    let here = here();
+    if let Some(p) = crate::config::try_paths().filter(|_| !crate::testrun::behind()) {
+        let _ = sotc_config::kv::write_atomic(&p.this_pc(), here.text().as_bytes());
     }
-    let mut res = vals(&[("desktop", "Desktop")]);
-    res.extend(sizes.iter().map(|(w, h)| (format!("{w}x{h}"), format!("{w} x {h}"))));
-    let res = with_current(res, cur(&b, "resolution").as_deref());
-    pc.push(b.choice("resolution", "Full Screen Resolution", Some("The screen's mode in exclusive full screen."), &res, Effect::Now));
-    let mut hz = vals(&[("desktop", "Desktop")]);
-    hz.extend(rates.iter().map(|r| (r.to_string(), format!("{r} Hz"))));
-    let hz = with_current(hz, cur(&b, "refresh_rate").as_deref());
-    pc.push(b.choice("refresh_rate", "Refresh Rate", Some("The screen's refresh rate in exclusive full screen."), &hz, Effect::Now));
-    let mut rr = vals(&[("display", "Display")]);
-    for (w, h) in [(1280, 720), (1600, 900), (1920, 1080), (2560, 1440), (3200, 1800), (3840, 2160)] {
-        rr.push((format!("{w}x{h}"), format!("{w} x {h}")));
-    }
-    let rr = with_current(rr, cur(&b, "render_resolution").as_deref());
-    pc.push(b.choice(
-        "render_resolution",
-        "Render Resolution",
-        Some("The resolution of the game's picture. Display: the screen's or the window's own. With Upscaling the game renders below it and the anti-aliasing choice brings the picture up to it."),
-        &rr,
-        Effect::Restart,
-    ));
-    let most = sotc_config::settings::render_scale_max(crate::window::display_height());
-    if most > 100 {
-        let v: Vec<(String, String)> = (100..=200).step_by(25).filter(|n| *n <= most.next_multiple_of(25)).map(|n| (n.to_string(), format!("{n}%"))).collect();
-        let v = with_current(v, cur(&b, "render_scale").as_deref());
-        pc.push(b.choice(
-            "render_scale",
-            "Render Scale",
-            Some("With Render Resolution on Display: the picture is drawn larger than the screen and brought down to it, for the smoothest edges. For strong graphics cards. (Smaller than the screen: Upscaling.)"),
-            &v,
-            Effect::Restart,
-        ));
-    }
-    let aspects: Vec<(String, String)> =
-        Aspect::ALL.iter().map(|a| (a.key().to_string(), if *a == Aspect::Display { "Display".to_string() } else { a.key().to_string() })).collect();
-    pc.push(b.choice(
-        "aspect_ratio",
-        "Aspect Ratio",
-        Some("The picture's shape: the display's own, or a fixed one (16:10 and the ultrawide 21:9 and 32:9)."),
-        &aspects,
-        Effect::Restart,
-    ));
-    // (The game runs unlocked and keeps its speed at any rate; the port holds the limit.)
-    let lim = vals(&[
-        ("display", "Display"),
-        ("none", "None"),
-        ("30", "30"),
-        ("60", "60"),
-        ("90", "90"),
-        ("120", "120"),
-        ("144", "144"),
-        ("165", "165"),
-        ("240", "240"),
-    ]);
-    let lim = with_current(lim, cur(&b, "frame_limit").as_deref());
-    pc.push(b.choice(
-        "frame_limit",
-        "Frame Rate Limit",
-        Some("The most frames a second the game draws: the display's refresh rate, none, or a number (settings.txt takes any from 20 to 1000). The game keeps its speed at every rate."),
-        &lim,
-        Effect::Now,
-    ));
-    pc.push(b.choice(
-        "in_between_frames",
-        "In-Between Frames",
-        Some("Between two frames of the game's the scene is drawn again for moments on the way from one to the next, as many as the display and the graphics card have room for. Smoother motion where the processor holds the frame rate back; the controls feel as before."),
-        &vals(&[("off", "Off"), ("on", "On")]),
-        Effect::Now,
-    ));
-    pc.push(b.choice(
-        "perf_overlay",
-        "Performance Overlay",
-        Some("Frames a second, the 1 % low (the rate of the slowest frames), the frame time and the load of the processor and the graphics card, in the top left corner."),
-        &vals(&[("off", "Off"), ("on", "On")]),
-        Effect::Now,
-    ));
-    pc.push(b.choice(
-        "vsync",
-        "V-Sync",
-        Some("On: no tearing. Off: lowest latency, may tear. Fast: no tearing, no waiting, where the driver offers it."),
-        &vals(&[("on", "On"), ("off", "Off"), ("fast", "Fast")]),
-        Effect::Now,
-    ));
-    pc.push(b.choice(
-        "low_latency",
-        "Low Latency",
-        Some("Each frame begins as late as the graphics card allows, so what you do is seen sooner. On works on every card. Reflex is NVIDIA's own way; Boost keeps the card's clock up for it."),
-        // (Reflex only where the card has it.)
-        &vals(if crate::native::latency::has_reflex() { &[("off", "Off"), ("on", "On"), ("reflex", "NVIDIA Reflex"), ("boost", "Reflex + Boost")] } else { &[("off", "Off"), ("on", "On")] }),
-        Effect::Now,
-    ));
-    pc.push(b.choice(
-        "audio_channels",
-        "Audio Channels",
-        Some("The game mixes 7.1 surround. Auto: as many channels as the sound device has."),
-        &vals(&[("auto", "Auto"), ("stereo", "Stereo"), ("5.1", "5.1 Surround"), ("7.1", "7.1 Surround")]),
-        Effect::Now,
-    ));
-    let mut devices = vec![("auto".to_string(), "The System's Choice".to_string())];
-    if !crate::testrun::no_devices() {
-        devices.extend(crate::audio::device_names().into_iter().map(|n| (n.clone(), n)));
-    }
-    let devices = with_current(devices, cur(&b, "audio_device").as_deref());
-    pc.push(b.choice("audio_device", "Sound Device", Some("Where the game is heard. The system's choice is followed when it changes."), &devices, Effect::Now));
-    let volumes: Vec<(String, String)> = (0..=20).map(|v| ((v * 5).to_string(), format!("{}%", v * 5))).collect();
-    let volumes = with_current(volumes, cur(&b, "volume").as_deref());
-    pc.push(b.choice("volume", "Master Volume", Some("On top of the game's own volumes."), &volumes, Effect::Now));
-    pc.push(b.choice("mute_unfocused", "Mute in Background", Some("No sound while another window is in front."), &vals(ON_OFF), Effect::Now));
-    pc.push(b.choice("pause_unfocused", "Pause in Background", Some("The whole game waits while another window is in front."), &vals(ON_OFF), Effect::Now));
-    // (Only the upscalers this PC can run, as far as can be told before
-    // their first use: `upscale::available`.)
-    let mut missing = Vec::new();
-    let aa: Vec<(String, String)> = AntiAliasing::ALL
-        .iter()
-        .filter(|a| match crate::upscale::available(crate::upscale::Method::from_setting(**a)) {
-            Ok(()) => true,
-            Err(why) => {
-                missing.push(why);
-                false
-            }
-        })
-        .map(|a| {
-            let t = match a {
-                AntiAliasing::Game => "Game (TAA)",
-                AntiAliasing::Fsr => "AMD FSR",
-                AntiAliasing::Dlss => "NVIDIA DLSS",
-                AntiAliasing::Xess => "Intel XeSS",
-            };
-            (a.key().to_string(), t.to_string())
-        })
-        .collect();
-    for why in &missing {
-        crate::info!("PC menu: anti-aliasing: {why}: not listed");
-    }
-    let aa = with_current(aa, cur(&b, "anti_aliasing").as_deref());
-    pc.push(b.choice(
-        "anti_aliasing",
-        "Anti-Aliasing",
-        Some(
-            "The game's own temporal anti-aliasing, or NVIDIA DLSS, AMD FSR or Intel XeSS in its place (at Native upscaling: DLAA, FSR Native AA, XeSS Native AA). DLSS needs an NVIDIA RTX card and NVIDIA's nvngx_dlss.dll in the upscalers folder (not included; see the readme).",
-        ),
-        &aa,
-        Effect::Now,
-    ));
-    let ups: Vec<(String, String)> = Upscaling::ALL
-        .iter()
-        .map(|u| (u.key().to_string(), if *u == Upscaling::Native { u.label().to_string() } else { format!("{} ({:.0}%)", u.label(), u.scale() * 100.0) }))
-        .collect();
-    pc.push(b.choice(
-        "upscaling",
-        "Upscaling",
-        Some(
-            "Renders below the output resolution (the percentage per side) and lets the anti-aliasing choice bring the picture up: faster, a little softer; menus and the HUD stay sharp. Native: no upscaling. With the game's TAA: its own smooth scaling.",
-        ),
-        &ups,
-        Effect::Restart,
-    ));
-    let fov: Vec<(String, String)> = (FOV_MIN..=FOV_MAX).step_by(5).map(|f| (f.to_string(), format!("{f}%"))).collect();
-    let fov = with_current(fov, cur(&b, "field_of_view").as_deref());
-    pc.push(b.choice(
-        "field_of_view",
-        "Field of View",
-        Some("The camera's field of view, in percent of the game's own (which changes with the camera: riding, climbing, cutscenes)."),
-        &fov,
-        Effect::Now,
-    ));
-    let v: Vec<(String, String)> = CAMERA_DISTANCE.step_by(10).map(|n| (n.to_string(), format!("{n}%"))).collect();
-    let v = with_current(v, cur(&b, "camera_distance").as_deref());
-    pc.push(b.choice("camera_distance", "Camera Distance", Some("How far the camera stands off Wander and Agro, in percent of the game's own. Rocks and walls push it nearer as always."), &v, Effect::Now));
-    let sizes = |b: &Builder, id: &str| {
-        let v: Vec<(String, String)> = (60..=150).step_by(10).map(|n| (n.to_string(), format!("{n}%"))).collect();
-        with_current(v, cur(b, id).as_deref())
-    };
-    let v = sizes(&b, "hud_size");
-    pc.push(b.choice("hud_size", "HUD Size", Some("How large the display of strength, stamina and weapons and the hints are while playing."), &v, Effect::Now));
-    let v = sizes(&b, "menu_size");
-    pc.push(b.choice("menu_size", "Menu Size", Some("How large menus, the map and texts are."), &v, Effect::Now));
-    let v: Vec<(String, String)> = (0..=EDGE_MAX).map(|n| (n.to_string(), format!("{n}%"))).collect();
-    pc.push(b.choice("edge_distance", "Distance from the Edges", Some("How far the HUD and the menus stay from the picture's edges, for televisions that cut them off or to have them nearer to the middle."), &v, Effect::Now));
     let (w, h) = crate::window::output_size();
-    if w * 9 > h * 16 + h / 4 || w * 9 + h / 4 < h * 16 {
-        pc.push(b.choice(
-            "hud_width",
-            "HUD Width",
-            Some("On screens of another shape than 16:9: whether the HUD stands where the menus are, or at the sides of a wider picture."),
-            &vals(&[("16:9", "16:9"), ("21:9", "21:9"), ("full", "Full")]),
-            Effect::Now,
-        ));
+    let wide = w * 9 > h * 16 + h / 4 || w * 9 + h / 4 < h * 16;
+    // The first page leads to the others.
+    let mut first = Vec::new();
+    for (k, p) in table::PAGES.iter().enumerate() {
+        first.push(b.page_row(k + 1, &NAMES[k][2..].to_ascii_lowercase(), p.name, p.help));
     }
-    pc.push(b.choice(
-        "cutscene_bars",
-        "Cutscene Bars",
-        Some("The black bars above and below cutscenes. Auto: as the game has them, but none on screens as wide as what they leave."),
-        &vals(&[("auto", "Auto"), ("on", "ON"), ("off", "OFF")]),
-        Effect::Now,
-    ));
-    let sharp: Vec<(String, String)> = std::iter::once(("0".to_string(), "Off".to_string())).chain((10..=100).step_by(10).map(|v| (v.to_string(), format!("{v}%")))).collect();
-    let sharp = with_current(sharp, cur(&b, "sharpening").as_deref());
-    pc.push(b.choice(
-        "sharpening",
-        "Sharpening",
-        Some("Sharpens the finished picture, most where it is soft (contrast-adaptive, as AMD's CAS)."),
-        &sharp,
-        Effect::Now,
-    ));
-    pc.push(b.choice(
-        "hdr",
-        "HDR",
-        Some("Auto: HDR while Windows' HDR is on for the display. Then the game's own HDR can be chosen on its Display page (from the next start on, if Windows' was off)."),
-        &vals(&[("auto", "Auto"), ("off", "Off")]),
-        Effect::Now,
-    ));
-    let whites: Vec<(String, String)> = (100..=400).step_by(20).map(|n| (n.to_string(), format!("{n} nits"))).collect();
-    let whites = with_current(whites, cur(&b, "hdr_white").as_deref());
-    pc.push(b.choice(
-        "hdr_white",
-        "HDR White Level",
-        Some("With HDR on the display but not in the game: how bright the game's white is. About your monitor's brightness for everyday windows (200 for most)."),
-        &whites,
-        Effect::Now,
-    ));
-    pc.push(b.choice(
-        "texture_filtering",
-        "Texture Filtering",
-        Some("Anisotropic filtering: textures stay sharp at an angle. Game: as on the PS4."),
-        &vals(&[("game", "Game"), ("2x", "2x"), ("4x", "4x"), ("8x", "8x"), ("16x", "16x")]),
-        Effect::Now,
-    ));
-    let v = vals(&[("auto", "Auto"), ("1024", "1 GB"), ("1536", "1.5 GB"), ("2048", "2 GB"), ("3072", "3 GB"), ("4096", "4 GB"), ("5120", "5 GB")]);
-    let v = with_current(v, cur(&b, "texture_memory").as_deref());
-    pc.push(b.choice(
-        "texture_memory",
-        "Texture Memory",
-        Some("How much video memory the game's textures may take. With less, far ones are coarser and near ones come later. Auto: as much as the graphics card has left."),
-        &v,
-        Effect::Now,
-    ));
-    // (No setting of its own: what the rows it stands for come to.)
-    let mut v = vals(&[(CUSTOM, "Custom")]);
-    v.extend(vals(&sotc_config::presets::NAMES));
-    let now = sotc_config::presets::at(|k| b.current.get(k).map(str::to_string)).map_or(CUSTOM, |k| sotc_config::presets::NAMES[k].0);
-    b.current.set(PRESET, now);
-    pc.push(b.choice(PRESET, "Graphics Preset", Some("Sets Level of Detail, Shadow Distance, Shadow Sharpness, Foliage Distance and Texture Filtering together. Custom: each as you chose it."), &v, Effect::Now));
-    let levels = vals(&[("low", "Low"), ("ps4", "PS4"), ("high", "High"), ("ultra", "Ultra")]);
-    pc.push(b.choice(
-        "detail",
-        "Level of Detail",
-        Some("How far the finer models and textures reach. PS4: as on the PS4; High and Ultra reach further (more GPU time), Low less."),
-        &levels,
-        Effect::Now,
-    ));
-    pc.push(b.choice(
-        "shadows",
-        "Shadow Distance",
-        Some("How far the sun's shadows reach. PS4: as on the PS4; High and Ultra reach further (more GPU time), Low less."),
-        &levels,
-        Effect::Now,
-    ));
-    let v = vals(&[("1024", "PS4"), ("2048", "High"), ("4096", "Ultra")]);
-    pc.push(b.choice("shadow_maps", "Shadow Sharpness", Some("How finely the sun's shadows are drawn, near and far. PS4: as on the PS4; High and Ultra are sharper (more GPU time and video memory)."), &v, Effect::Restart));
-    pc.push(b.choice(
-        "foliage",
-        "Foliage Distance",
-        Some("How far off grass and small plants still grow. PS4: as on the PS4; High and Ultra further (more GPU time), Low less."),
-        &levels,
-        Effect::Now,
-    ));
-    pc.push(b.choice("motion_blur", "Motion Blur", Some("Off: no motion blur, whatever the Display page's Motion Blur slider is set to."), &vals(ON_OFF), Effect::Now));
-    pc.push(b.choice("film_grain", "Film Grain", Some("Off: no film grain, even with a display filter's Film Grain on (Display > Filter)."), &vals(ON_OFF), Effect::Now));
-    pc.push(b.choice("depth_of_field", "Depth of Field", Some("The blur of what is out of focus, in cutscenes and some views. Off: everything sharp."), &vals(ON_OFF), Effect::Now));
-    pc.push(b.choice("bloom", "Bloom", Some("The glow around bright light."), &vals(ON_OFF), Effect::Now));
-    pc.push(b.choice(
-        "scaling",
-        "Scaling",
-        Some("Where the window's shape differs from the picture's: fit keeps the shape (black bars), stretch fills the window."),
-        &vals(&[("fit", "Fit"), ("stretch", "Stretch")]),
-        Effect::Now,
-    ));
-    pc.push(b.choice("filter", "Scaling Filter", Some("Smooth (bilinear) or sharp (nearest pixel) scaling."), &vals(&[("smooth", "Smooth"), ("sharp", "Sharp")]), Effect::Now));
-    pc.push(b.choice(
-        "intro_logos",
-        "Intro Logos",
-        Some("The logos at the start (SIE, JAPAN Studio, Bluepoint): shown, or skipped straight to the title."),
-        &vals(&[("show", "Show"), ("skip", "Skip")]),
-        Effect::Restart,
-    ));
-    pc.push(b.page_row(1, "kbm", "Keyboard and Mouse", "The mouse's settings and the keys and buttons of each control."));
-    pc.push(b.page_row(4, "controller", "Controller", "Vibration, the sticks, and which button does what, for controllers of every make."));
-    pc.push(b.page_row(2, "saves", "Saves", "The save folder, automatic backups, and saves imported from a PS4."));
-    pc.push(b.page_row(3, "achievements", "Achievements", "The game's trophies: those unlocked and those still to come."));
+    first.push(b.page_row(NAMES.len() + 1, "saves", "Saves", "The save folder, backups and import."));
+    first.push(b.page_row(NAMES.len() + 2, "achievements", "Achievements", "The trophies you have and those to come."));
+    let title = b.text("PC_TITLE".into(), "PC");
+    let mut pages = vec![Page { name: "PCSettings".into(), title, rows: first }];
 
-    let saves = vec![
-        b.action("save_folder", "Save Folder", "Choose the folder for your saves (they are copied there)."),
-        b.action("open_saves", "Open Save Folder", "Shows your saves in Explorer."),
-        b.choice(
-            "save_backups",
-            "Automatic Backups",
-            Some("A dated copy of each save the game writes, at most every five minutes, the newest 20 kept."),
-            &vals(ON_OFF),
-            Effect::Now,
-        ),
-        b.action("open_backups", "Open Backups Folder", "Shows the backups in Explorer. To go back to one, import it."),
-        b.action(
-            "import_saves",
-            "Import Saves",
-            "A decrypted PS4 save (its folder, as a PS4 save tool exports it), a folder of saves or a backup: put in place the next time the game starts.",
-        ),
-    ];
-
-    // The keyboard and mouse page: input.txt.
-    let mut input = sotc_config::kv::KvFile::parse("");
-    crate::input::bindings().store(&mut input);
-    let settings_kv = std::mem::replace(&mut b.current, input);
-    b.store = Store::Input;
-    let mut kbm = Vec::new();
-    kbm.push(b.choice("mouse_look", "Mouse Look", Some("The mouse turns the camera: raw movement, no acceleration, smoothing or dead zone."), &vals(ON_OFF), Effect::Now));
-    let sens: Vec<(String, String)> =
-        ["0.25", "0.5", "0.75", "1", "1.25", "1.5", "1.75", "2", "2.5", "3", "4", "5"].iter().map(|v| (v.to_string(), v.to_string())).collect();
-    for (id, label) in [("mouse_sensitivity_x", "Horizontal Sensitivity"), ("mouse_sensitivity_y", "Vertical Sensitivity")] {
-        let v = with_current(sens.clone(), cur(&b, id).as_deref());
-        kbm.push(b.choice(id, label, Some("How far the camera turns for the mouse's movement."), &v, Effect::Now));
-    }
-    kbm.push(b.choice("mouse_invert_x", "Invert Horizontal", None, &vals(ON_OFF), Effect::Now));
-    kbm.push(b.choice("mouse_invert_y", "Invert Vertical", None, &vals(ON_OFF), Effect::Now));
-    kbm.push(b.choice(
-        "menu_mouse",
-        "Mouse in Menus",
-        Some("In menus the left button confirms, the right goes back and the wheel moves the selection."),
-        &vals(ON_OFF),
-        Effect::Now,
-    ));
-    // (A settings.txt row on this page: the store switches for it.)
-    let input_kv = std::mem::replace(&mut b.current, settings_kv);
-    b.store = Store::Settings;
-    kbm.push(b.choice(
-        "button_prompts",
-        "Button Prompts",
-        Some("The buttons the game shows: those of the device you use (Auto), or always one kind."),
-        &vals(&[("auto", "Auto"), ("keyboard", "Keyboard and Mouse"), ("xbox", "Xbox"), ("playstation", "PlayStation")]),
-        Effect::Now,
-    ));
-    let settings_kv = std::mem::replace(&mut b.current, input_kv);
-    b.store = Store::Input;
-    b.text("PC_T_BIND".into(), "Left or right, then press the new key or mouse button for it. Escape cancels.");
+    b.text("PC_T_BIND".into(), "Left or right, then the new key. Escape keeps the old one.");
     b.text("PC_V_CAPTURE".into(), "Press a key...");
-    for ci in 0..sotc_config::bindings::CONTROLS.len() {
-        kbm.push(b.binding(ci));
-    }
-    // The controller's page.
-    let mut pad = Vec::new();
-    let percent = |l: &[u32]| -> Vec<(String, String)> { l.iter().map(|v| (v.to_string(), if *v == 0 { "Off".into() } else { format!("{v}%") })).collect() };
-    let v = with_current(percent(&[0, 10, 20, 30, 40, 50, 60, 70, 80, 90, 100]), cur(&b, "vibration").as_deref());
-    pad.push(b.choice("vibration", "Vibration Strength", Some("How strongly the controller vibrates."), &v, Effect::Now));
-    let v = with_current(percent(&[0, 5, 10, 15, 20, 25, 30, 40, 50]), cur(&b, "stick_dead_zone").as_deref());
-    pad.push(b.choice("stick_dead_zone", "Stick Dead Zone", Some("How far a stick may be from its middle and still count as let go, for worn sticks. Off: only the game's own."), &v, Effect::Now));
-    b.text("PC_T_PADBIND".into(), "Left or right, then press the controller's new button for it. Without a press it stays as it is.");
+    b.text("PC_T_PADBIND".into(), "Left or right, then the new button. Waiting keeps the old one.");
     b.text("PC_V_PADCAPTURE".into(), "Press a button...");
-    for ci in 0..sotc_config::bindings::CONTROLS.len() {
-        if sotc_config::bindings::pad_control(sotc_config::bindings::CONTROLS[ci].control) {
-            pad.push(b.pad_binding(ci));
+    let controls = 0..sotc_config::bindings::CONTROLS.len();
+    for (k, p) in table::PAGES.iter().enumerate() {
+        // (A row there is nothing to choose in stays away: one monitor, a picture as wide as the HUD.)
+        let shown = |key: &&&str| match **key {
+            "monitor" => here.monitors.len() > 1,
+            "hud_width" => wide,
+            _ => true,
+        };
+        let mut rows: Vec<usize> = p.keys.iter().filter(shown).map(|key| b.setting(key, &here)).collect();
+        match k {
+            table::KEYBOARD => rows.extend(controls.clone().map(|c| b.binding(c, false))),
+            table::CONTROLLER => rows.extend(controls.clone().filter(|c| sotc_config::bindings::pad_control(sotc_config::bindings::CONTROLS[*c].control)).map(|c| b.binding(c, true))),
+            _ => {}
         }
+        let title = b.text(format!("PC_TITLE_{k}"), p.name);
+        pages.push(Page { name: NAMES[k].into(), title, rows });
     }
-    let mouse_kv = std::mem::replace(&mut b.current, settings_kv);
     // Every input's name as a string (the binding rows show them).
+    use sotc_config::bindings::{Input, PAD_INPUTS, input_label, input_name};
     let mut input_keys = std::collections::HashMap::new();
-    let mut inputs: Vec<sotc_config::bindings::Input> = (1..=254u8).map(sotc_config::bindings::Input::Key).collect();
-    inputs.extend((0..5).map(sotc_config::bindings::Input::Mouse));
-    inputs.extend([sotc_config::bindings::Input::WheelUp, sotc_config::bindings::Input::WheelDown]);
+    let mut inputs: Vec<Input> = (1..=254u8).map(Input::Key).collect();
+    inputs.extend((0..5).map(Input::Mouse));
+    inputs.extend([Input::WheelUp, Input::WheelDown]);
     for i in inputs {
-        let name = sotc_config::bindings::input_name(i);
-        let key = b.text(format!("PC_KEY_{}", name.to_ascii_uppercase()), &sotc_config::bindings::input_label(i));
+        let name = input_name(i);
+        let key = b.text(format!("PC_KEY_{}", name.to_ascii_uppercase()), &input_label(i));
         input_keys.insert(name, key);
     }
     input_keys.insert(String::new(), b.text("PC_KEY_NONE".into(), "None"));
     // (A controller's buttons by what they are called on it: Xbox's, PlayStation's.)
-    for &(_, name, xbox, playstation) in sotc_config::bindings::PAD_INPUTS {
+    for &(_, name, xbox, playstation) in PAD_INPUTS {
         for (kind, label) in [("X", xbox), ("P", playstation)] {
             let key = b.text(format!("PC_PAD_{kind}_{}", name.to_ascii_uppercase()), label);
             input_keys.insert(format!("{kind}:{name}"), key);
         }
     }
 
-    // The achievements page: whether hidden trophies show, then a row per
-    // trophy, its state read live; a hidden one's name and details come
-    // through the text lookup's redirects (`trophies_changed`) once it is
-    // unlocked or shown.
-    // (settings.txt rows: the store the keyboard page left as input.txt's.)
-    b.store = Store::Settings;
-    let mut trophies = vec![b.action(
-        "trophy_names",
-        "Trophy Names",
-        "The names and details are encrypted in the game's files. If your own tools have decrypted them (TROPCONF.SFM, TROP.SFM), choose the folder they are in. Shown from the next start. Without them the trophies unlock all the same.",
-    )];
-    trophies.push(b.choice(
-        "hidden_trophies",
-        "Hidden Trophies",
-        Some("Hide: a hidden trophy's name and details stay secret until it is unlocked, as on the PS4. Show: every trophy's (spoilers)."),
-        &vals(&[("hide", "Hide"), ("show", "Show")]),
-        Effect::Now,
-    ));
+    let saves = vec![
+        b.action("save_folder", "Choose Save Folder", "The folder your saves are kept in."),
+        b.action("open_saves", "Open Save Folder", "Shows your saves."),
+        b.setting("save_backups", &here),
+        b.action("open_backups", "Open Backup Folder", "Shows the backups. Import one to go back to it."),
+        b.action("import_saves", "Import PS4 Save", "A decrypted PS4 save, or a backup, for the next start."),
+    ];
+    let title = b.text("PC_TITLE_SAVES".into(), "Saves");
+    pages.push(Page { name: "PCSaves".into(), title, rows: saves });
+
+    // The achievements page: whether hidden trophies show, then a row per trophy, its state read live; a hidden one's name and details come through the text
+    // lookup's redirects (`trophies_changed`) once it is unlocked or shown.
+    let mut trophies = vec![b.action("trophy_names", "Trophy Names", "Choose the folder with your decrypted trophy files."), b.setting("hidden_trophies", &here)];
+    let state = [("locked".to_string(), "Locked".to_string()), ("unlocked".to_string(), "Unlocked".to_string())];
     let mut hidden = Vec::new();
     for t in &crate::achievements::set().trophies {
         let name = t.name.clone().unwrap_or_else(|| format!("Trophy {}", t.id + 1));
-        let grade = match t.grade {
-            Some('P') => "Platinum. ",
-            Some('G') => "Gold. ",
-            Some('S') => "Silver. ",
-            Some('B') => "Bronze. ",
-            _ => "",
-        };
+        let grade = crate::achievements::grade_name(t.grade);
+        // (The player's own files have the details in the language they play in; only the grade is ours.)
         let tip = match &t.detail {
-            Some(d) => format!("{grade}{d}"),
-            None => format!("{grade}Its name and details need the trophy set prepared (sotc-prep trophies, with the PS4 trophy key)."),
+            Some(d) if grade.is_empty() => d.clone(),
+            Some(d) => format!("{grade}. {d}"),
+            None => "Its name needs your decrypted trophy files.".to_string(),
         };
-        b.store = Store::Trophy(t.id);
         let id = format!("trophy_{}", t.id);
         if t.hidden && t.name.is_some() {
-            let row = b.choice(&id, "Hidden Trophy", Some(&format!("{grade}A hidden trophy: unlock it to see what it is.")), &vals(&[("locked", "Locked"), ("unlocked", "Unlocked")]), Effect::Now);
+            let row = b.choice(&id, "Hidden Trophy", Some("Its name shows once you earn it."), &state, 0, Store::Trophy(t.id));
             let (label, tooltip) = (b.rows[row].label.clone(), b.rows[row].tooltip.clone().unwrap_or_default());
             b.text(format!("{label}_SHOWN"), &name);
             b.text(format!("{tooltip}_SHOWN"), &tip);
             hidden.push((t.id, label, tooltip));
             trophies.push(row);
         } else {
-            trophies.push(b.choice(&id, &name, Some(&tip), &vals(&[("locked", "Locked"), ("unlocked", "Unlocked")]), Effect::Now));
+            trophies.push(b.choice(&id, &name, Some(&tip), &state, 0, Store::Trophy(t.id)));
         }
     }
-    b.store = Store::Settings;
+    let title = b.text("PC_TITLE_ACHIEVEMENTS".into(), "Achievements");
+    pages.push(Page { name: "PCAchievements".into(), title, rows: trophies });
     // (In the main menu, not on a page.)
     b.action(QUIT, "Quit Game", "");
-    let title = b.text("PC_TITLE".into(), "PC");
-    let kbm_title = b.text("PC_TITLE_KBM".into(), "Keyboard and Mouse");
-    let pad_title = b.text("PC_TITLE_CONTROLLER".into(), "Controller");
-    let saves_title = b.text("PC_TITLE_SAVES".into(), "Saves");
-    let achievements_title = b.text("PC_TITLE_ACHIEVEMENTS".into(), "Achievements");
-    let pages = vec![
-        Page { name: "PCSettings".into(), title, rows: pc },
-        Page { name: "PCKeyboardMouse".into(), title: kbm_title, rows: kbm },
-        Page { name: "PCSaves".into(), title: saves_title, rows: saves },
-        Page { name: "PCAchievements".into(), title: achievements_title, rows: trophies },
-        Page { name: "PCController".into(), title: pad_title, rows: pad },
-    ];
-    let values = b
-        .rows
-        .iter()
-        .map(|r| match (&r.kind, r.store) {
-            (Kind::Choice(v), Store::Settings | Store::Input) => {
-                let kv = if r.store == Store::Input { &mouse_kv } else { &b.current };
-                let c = kv.get(&r.id).unwrap_or("");
-                v.iter().position(|(x, _)| x.eq_ignore_ascii_case(c)).unwrap_or(0) as u32
-            }
-            _ => 0,
-        })
-        .collect();
     SHOW_HIDDEN.store(s.hidden_trophies, std::sync::atomic::Ordering::Relaxed);
-    Menu { rows: b.rows, pages, strings: b.strings, values: Mutex::new(values), input_keys, hidden }
+    let [now, _] = b.files;
+    Menu { now: Mutex::new(now), rows: b.rows, pages, strings: b.strings, values: Mutex::new(b.values), input_keys, hidden }
+}
+
+/// A text of the menu's in a language: what stands together in one string is said piece by piece.
+fn said(language: &str, text: &str) -> String {
+    if let Some(help) = text.strip_suffix(table::RESTART) {
+        return format!("{} {}", words::say(language, help.trim_end()), words::say(language, table::RESTART));
+    }
+    if let Some((grade, rest)) = text.split_once(". ").filter(|g| matches!(g.0, "Platinum" | "Gold" | "Silver" | "Bronze")) {
+        return format!("{}. {rest}", words::say(language, grade));
+    }
+    words::say(language, text)
 }
 
 /// The option ids' hashes in rows (and the pages' events'): CRC-32 of a name in
@@ -959,41 +566,43 @@ pub fn apply(i: u32, v: u32) {
         Store::Settings => {}
         Store::Trophy(_) => return,
     }
-    if r.id == PRESET {
-        crate::info!("PC menu: {PRESET} = {setting}");
-        for (id, value) in sotc_config::presets::sets(setting) {
-            let at = m.rows.iter().position(|r| r.id == id).and_then(|i| match &m.rows[i].kind {
-                Kind::Choice(v) => v.iter().position(|x| x.0 == value).map(|k| (i, k)),
-                _ => None,
-            });
-            if let Some((i, k)) = at {
-                apply(i as u32, k as u32);
-            }
-        }
-        return;
-    }
-    if sotc_config::presets::ROWS.iter().any(|x| x.0 == r.id) {
-        // (The preset's row shows what they come to now.)
-        let now = sotc_config::presets::at(|k| setting_of(m, k)).map_or(0, |k| k as u32 + 1);
-        if let Some(i) = m.rows.iter().position(|r| r.id == PRESET) {
-            m.values.lock()[i] = now;
-        }
-    }
     crate::info!("PC menu: {} = {setting}", r.id);
-    crate::config::persist(&r.id, setting);
+    for (key, value) in table::sets(&r.id, setting) {
+        change(m, key, &value);
+    }
+}
+
+/// One setting of settings.txt gets another value: written, put into effect, and shown by every row it belongs to.
+fn change(m: &Menu, key: &str, setting: &str) {
+    m.now.lock().set(key, setting);
+    crate::config::persist(key, setting);
+    let rows: Vec<(usize, u32)> = {
+        let now = m.now.lock();
+        let at = |id: &str| table::now(id, |k| now.get(k).map(str::to_string));
+        let of = |r: &Row| match &r.kind {
+            Kind::Choice(v) if r.store == Store::Settings && table::def(&r.id).is_some_and(|d| !d.input) => table::index(v, &at(&r.id)).map(|k| k as u32),
+            _ => None,
+        };
+        m.rows.iter().enumerate().filter_map(|(i, r)| Some((i, of(r)?))).collect()
+    };
+    {
+        let mut values = m.values.lock();
+        rows.into_iter().for_each(|(i, k)| values[i] = k);
+    }
     let on = setting == "on";
     // (Depth of field: `r_dofEnable` leaves the title's ApplyDOF pass as it is,
     // run 20261101-165346; its override with zero amounts takes the blur
     // out. Motion blur and bloom: their passes go, the same run.)
-    let con: Vec<String> = match r.id.as_str() {
+    let con: Vec<String> = match key {
         "motion_blur" => vec![format!("r_motionBlurEnable {}", on as u32)],
         "film_grain" => vec![format!("filmGrain_enable {}", on as u32)],
         "depth_of_field" if on => vec!["r_dofEnable 1".into(), "r_dofOverrideEnable 0".into()],
         "depth_of_field" => vec!["r_dofEnable 0".into(), "r_dofNearAmount 0".into(), "r_dofFarAmount 0".into(), "r_dofOverrideEnable 1".into()],
         "bloom" => vec![format!("r_bloomEnable {}", on as u32)],
-        // (Both levels' variables: the other from its row.)
-        "detail" => crate::quality::commands(crate::quality::parse(setting), crate::quality::parse(&setting_of(m, "shadows").unwrap_or_default())),
-        "shadows" => crate::quality::commands(crate::quality::parse(&setting_of(m, "detail").unwrap_or_default()), crate::quality::parse(setting)),
+        "vignette" => vec![format!("r_vignetteEnable {}", on as u32)],
+        // (Both levels' variables: the other as it is.)
+        "detail" => crate::quality::commands(crate::quality::parse(setting), crate::quality::parse(&setting_of(m, "shadows"))),
+        "shadows" => crate::quality::commands(crate::quality::parse(&setting_of(m, "detail")), crate::quality::parse(setting)),
         _ => Vec::new(),
     };
     for c in con {
@@ -1002,29 +611,16 @@ pub fn apply(i: u32, v: u32) {
             Err(e) => crate::warn!("PC menu: '{c}': {e}"),
         }
     }
-    live(m, &r.id, setting);
-    if r.id == "display_mode" {
-        let mode = match setting.as_str() {
-            "borderless" => sotc_config::settings::DisplayMode::Borderless,
-            "fullscreen" => sotc_config::settings::DisplayMode::Fullscreen,
-            _ => sotc_config::settings::DisplayMode::Windowed,
-        };
-        if let Err(e) = crate::window::request_mode(Some(mode)) {
-            crate::warn!("PC menu: display mode: {e}");
-        }
-    }
+    live(m, key, setting);
 }
 
-/// The current setting of another row (its value in the menu).
-fn setting_of(m: &Menu, id: &str) -> Option<String> {
-    let i = m.rows.iter().position(|r| r.id == id)?;
-    let Kind::Choice(vals) = &m.rows[i].kind else { return None };
-    let v = *m.values.lock().get(i)?;
-    vals.get(v as usize).map(|(s, _)| s.clone())
+/// Another setting as it is now.
+fn setting_of(m: &Menu, key: &str) -> String {
+    m.now.lock().get(key).unwrap_or_default().to_string()
 }
 
 /// Settings the port applies while the game runs.
-fn live(m: &Menu, id: &str, setting: &str) {
+fn live(_: &Menu, id: &str, setting: &str) {
     use crate::config::{Filter, Scaling, VSync};
     match id {
         "frame_limit" => crate::config::set_frame_limit(match setting {
@@ -1044,7 +640,11 @@ fn live(m: &Menu, id: &str, setting: &str) {
             crate::window::RESIZED.store(true, std::sync::atomic::Ordering::SeqCst);
         }
         "scaling" => crate::config::set_scaling(if setting == "stretch" { Scaling::Stretch } else { Scaling::Fit }),
-        "filter" => crate::config::set_filter(if setting == "sharp" { Filter::Sharp } else { Filter::Smooth }),
+        "filter" => crate::config::set_filter(match setting {
+            "sharp" => Filter::Sharp,
+            "smooth" => Filter::Smooth,
+            _ => Filter::Bicubic,
+        }),
         "save_backups" => crate::hle::libs::savedata::set_auto_backups(setting == "on"),
         "hidden_trophies" => {
             SHOW_HIDDEN.store(setting == "show", std::sync::atomic::Ordering::Relaxed);
@@ -1084,7 +684,7 @@ fn live(m: &Menu, id: &str, setting: &str) {
         "texture_memory" => crate::native::pool::CHOSEN.store(setting.parse().unwrap_or(0), std::sync::atomic::Ordering::Relaxed),
         "sharpening" => crate::picture::set_sharpening(setting.parse().unwrap_or(0)),
         "hdr" => crate::picture::set_hdr(Some(setting != "off"), None),
-        "hdr_white" => crate::picture::set_hdr(None, setting.parse().ok()),
+        "hdr_white" => crate::picture::set_hdr(None, Some(setting.parse().unwrap_or(0))),
         "anti_aliasing" => {
             if let Some(&a) = sotc_config::settings::AntiAliasing::ALL.iter().find(|a| a.key() == setting) {
                 crate::upscale::set_method(crate::upscale::Method::from_setting(a));
@@ -1094,14 +694,19 @@ fn live(m: &Menu, id: &str, setting: &str) {
             let _ = crate::tune::set("aniso", if setting == "game" { "0" } else { setting.trim_end_matches('x') });
             crate::native::texture_filtering(crate::picture::texture_filtering());
         }
-        "resolution" | "refresh_rate" => {
-            let res = setting_of(m, "resolution").and_then(|r| {
-                let (w, h) = r.split_once('x')?;
-                Some((w.parse().ok()?, h.parse().ok()?))
-            });
-            let hz = setting_of(m, "refresh_rate").and_then(|r| r.parse().ok()).unwrap_or(0);
-            if let Err(e) = crate::window::set_exclusive(res, hz) {
+        "refresh_rate" => {
+            if let Err(e) = crate::window::set_exclusive_rate(setting.parse().unwrap_or(0)) {
                 crate::warn!("PC menu: exclusive mode: {e}");
+            }
+        }
+        "display_mode" => {
+            let mode = match setting {
+                "borderless" => sotc_config::settings::DisplayMode::Borderless,
+                "fullscreen" => sotc_config::settings::DisplayMode::Fullscreen,
+                _ => sotc_config::settings::DisplayMode::Windowed,
+            };
+            if let Err(e) = crate::window::request_mode(Some(mode)) {
+                crate::warn!("PC menu: display mode: {e}");
             }
         }
         _ => {}
@@ -1113,7 +718,7 @@ fn live(m: &Menu, id: &str, setting: &str) {
 pub fn title_args() -> Vec<String> {
     let s = crate::config::settings();
     let mut a = Vec::new();
-    for (on, var) in [(s.motion_blur, "r_motionBlurEnable"), (s.film_grain, "filmGrain_enable"), (s.depth_of_field, "r_dofEnable"), (s.bloom, "r_bloomEnable")] {
+    for (on, var) in [(s.motion_blur, "r_motionBlurEnable"), (s.film_grain, "filmGrain_enable"), (s.depth_of_field, "r_dofEnable"), (s.bloom, "r_bloomEnable"), (s.vignette, "r_vignetteEnable")] {
         if !on {
             a.push(format!("+{var}=0"));
         }
@@ -1191,7 +796,7 @@ fn quit() {
     }
     let mut b = crate::ask::empty();
     crate::ask::answers(&mut b, String::new(), true);
-    b.title = hooks::game_text(QUIT_LABEL).unwrap_or_else(|| "Quit Game".into());
+    b.title = hooks::game_text(QUIT_LABEL).unwrap_or_else(|| words::t("Quit Game"));
     b.at = 1;
     b.done = Box::new(|a| if a == Some(0) { crate::window::close() });
     crate::ask::open(b);
@@ -1236,7 +841,8 @@ pub fn init() {
             &format!("text/common/_cmn/ui.{lang}.ctxt"),
             Box::new(move |orig| {
                 let m = menu().ok_or("no menu")?;
-                let items: Vec<(&str, &str)> = m.strings.iter().map(|(k, t)| (k.as_str(), t.as_str())).collect();
+                let l: Vec<(&str, String)> = m.strings.iter().map(|(k, t)| (k.as_str(), said(lang, t))).collect();
+                let items: Vec<(&str, &str)> = l.iter().map(|(k, t)| (*k, t.as_str())).collect();
                 Ok(bpdata::ctxt::set(orig, &items))
             }),
         );

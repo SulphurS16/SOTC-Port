@@ -369,7 +369,7 @@ pub fn bindings() -> std::sync::Arc<Bindings> {
 pub fn set_bindings(b: Bindings) {
     crate::window::RELEASE_KEY.store(b.release_key as u32, std::sync::atomic::Ordering::Relaxed);
     if UNREAD.load(std::sync::atomic::Ordering::Relaxed) {
-        crate::achievements::notice("Your keys can't be saved this time", "input.txt could not be read at the start");
+        crate::achievements::notice("Keys", "The keys can't be saved now.");
     } else if !crate::config::safe_mode() && !crate::testrun::keeps_settings() {
         if let Some(p) = crate::config::try_paths() {
             if let Err(e) = b.save(&p.input_file()) {

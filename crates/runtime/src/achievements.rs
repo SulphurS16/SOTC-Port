@@ -115,20 +115,20 @@ pub fn names_from(chosen: &std::path::Path) {
     // (Err: the notice's short line, the log's reason.)
     let r = (|| -> Result<usize, (&'static str, String)> {
         let below = std::fs::read_dir(chosen).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.is_dir());
-        let from = std::iter::once(chosen.to_path_buf()).chain(below).find(|d| d.join("TROPCONF.SFM").is_file()).ok_or(("No TROPCONF.SFM in that folder", format!("none in {}", chosen.display())))?;
+        let from = std::iter::once(chosen.to_path_buf()).chain(below).find(|d| d.join("TROPCONF.SFM").is_file()).ok_or(("There is no TROPCONF.SFM in that folder.", format!("none in {}", chosen.display())))?;
         let to = sotc_config::paths::Paths::current().cache.join("trophies");
-        std::fs::create_dir_all(&to).map_err(|e| ("They could not be copied", format!("{}: {e}", to.display())))?;
+        std::fs::create_dir_all(&to).map_err(|e| ("The files can't be copied.", format!("{}: {e}", to.display())))?;
         let mut n = 0;
         for e in std::fs::read_dir(&from).into_iter().flatten().flatten() {
             let name = e.file_name().to_string_lossy().to_uppercase();
             if !name.starts_with("TROP") || !name.ends_with(".SFM") {
                 continue;
             }
-            let b = std::fs::read(e.path()).map_err(|x| ("They could not be read", x.to_string()))?;
+            let b = std::fs::read(e.path()).map_err(|x| ("The files can't be read.", x.to_string()))?;
             if !is_text(&b) {
-                return Err(("They are still encrypted", format!("{} is no text", e.path().display())));
+                return Err(("These files are still encrypted.", format!("{} is no text", e.path().display())));
             }
-            std::fs::write(to.join(&name), b).map_err(|x| ("They could not be copied", x.to_string()))?;
+            std::fs::write(to.join(&name), b).map_err(|x| ("The files can't be copied.", x.to_string()))?;
             n += 1;
         }
         Ok(n)
@@ -136,11 +136,11 @@ pub fn names_from(chosen: &std::path::Path) {
     match r {
         Ok(n) => {
             crate::info!("achievements: {n} texts taken from {}", chosen.display());
-            notice("Trophy names ready", "Shown from the next start");
+            notice("Trophy Names", "The trophies have their names from the next start on.");
         }
         Err((short, why)) => {
             crate::warn!("achievements: no names: {why}");
-            notice("No trophy names", short);
+            notice("Trophy Names", short);
         }
     }
 }
@@ -356,7 +356,7 @@ unsafe fn text_mask(w: i32, h: i32, lines: &[(&str, i32, i32, i32, i32)]) -> Vec
     }
 }
 
-fn grade_name(g: Option<char>) -> &'static str {
+pub fn grade_name(g: Option<char>) -> &'static str {
     match g {
         Some('P') => "Platinum",
         Some('G') => "Gold",
@@ -366,14 +366,16 @@ fn grade_name(g: Option<char>) -> &'static str {
     }
 }
 
+use sotc_config::words::t as said;
+
 /// What trophy `id`'s pop-up says: a heading, its name, and what it was for.
 fn words(id: u32) -> (String, String, Option<String>) {
     let t = set().trophies.iter().find(|t| t.id == id).cloned().unwrap_or(Trophy { id, ..Default::default() });
     let head = match grade_name(t.grade) {
-        "" => "Trophy Unlocked".to_string(),
-        g => format!("{g} Trophy Unlocked"),
+        "" => said("Trophy Earned"),
+        g => said(&format!("{g} Trophy Earned")),
     };
-    (head, t.name.unwrap_or_else(|| format!("Trophy {}", t.id + 1)), t.detail)
+    (head, t.name.unwrap_or_else(|| said(&format!("Trophy {}", t.id + 1))), t.detail)
 }
 
 /// A pop-up in the game's font and manner (`ask::card`); with letters that font lacks, or before it is there, as `card` draws it with
@@ -481,10 +483,10 @@ static QUEUE: parking_lot::Mutex<(std::collections::VecDeque<Popup>, bool)> = pa
 
 /// A notice in the pop-up's place (a heading and a line), after the ones
 /// before it: what the player should know at once (an upscaler that could
-/// not run).
+/// not run), in their language.
 pub fn notice(head: &str, text: &str) {
     crate::info!("notice: {head}: {text}");
-    show(Popup::Notice(head.to_string(), text.to_string()));
+    show(Popup::Notice(said(head), said(text)));
 }
 
 /// How long a pop-up stays (its fade included) before the next one.

@@ -34,6 +34,8 @@ pub enum Scaling {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Filter {
+    /// Sharper than bilinear, without its blur.
+    Bicubic,
     Smooth,
     Sharp,
 }
@@ -548,7 +550,7 @@ pub struct Settings {
     pub sharpening: u32,
     /// HDR10 output where the display is in HDR mode (Windows' HDR on).
     pub hdr: bool,
-    /// HDR10 output: the game's white in nits.
+    /// HDR10 output: the game's white in nits (0: as bright as the system shows other windows).
     pub hdr_white: u32,
     /// "auto" or part of a GPU's name (or its index in the device list).
     pub gpu: String,
@@ -570,6 +572,7 @@ pub struct Settings {
     pub film_grain: bool,
     pub depth_of_field: bool,
     pub bloom: bool,
+    pub vignette: bool,
     pub anti_aliasing: AntiAliasing,
     /// Rendering below the output size, brought up by `anti_aliasing`.
     pub upscaling: Upscaling,
@@ -611,7 +614,7 @@ impl Default for Settings {
             render_scale: 100,
             vsync: VSync::On,
             scaling: Scaling::Fit,
-            filter: Filter::Smooth,
+            filter: Filter::Bicubic,
             frame_limit: FrameLimit::Display,
             perf_overlay: false,
             in_between_frames: false,
@@ -625,8 +628,9 @@ impl Default for Settings {
             mute_unfocused: false,
             pause_unfocused: false,
             sharpening: 0,
-            hdr: true,
-            hdr_white: 200,
+            // (Off until the player wants it, as the owner has it in another port, 2026-12-23.)
+            hdr: false,
+            hdr_white: 0,
             // (auto, as a first start chooses: `auto::choose`.)
             gpu: "auto".into(),
             volume: 100,
@@ -642,6 +646,7 @@ impl Default for Settings {
             film_grain: true,
             depth_of_field: true,
             bloom: true,
+            vignette: true,
             anti_aliasing: AntiAliasing::Game,
             upscaling: Upscaling::Native,
             texture_filtering: 0,
@@ -661,152 +666,108 @@ impl Default for Settings {
     }
 }
 
-/// The commented file written on first use.
+/// The commented file written on first use. (Its notes are short, without colons and semicolons, as the menus' texts.)
 pub const TEMPLATE: &str = "\
-# Shadow of the Colossus (sotc): display and game settings. Edit this file
-# with any text editor; changes apply the next time the game starts. Delete
-# the file to get the defaults back.
+# Shadow of the Colossus, the PC port. The game's PC menu and the launcher change all of this too.
+# What is changed here counts from the next start on. Without this file the defaults come back.
 
-# windowed, borderless (the whole monitor, no mode change) or fullscreen
-# (exclusive: the monitor switches to `resolution` and `refresh_rate`).
-# Alt+Enter or F11 switches between windowed and full screen while playing.
+# windowed, borderless or fullscreen
 display_mode = windowed
-# primary, or a monitor's device name such as \\\\.\\DISPLAY2.
+# primary, or the monitor's name
 monitor = primary
-# Window client size in pixels; 0 = automatic (16:9, about 3/4 of the screen).
+# The window's size in pixels, 0 is automatic
 window_width = 0
 window_height = 0
-# Exclusive fullscreen: WIDTHxHEIGHT and Hz, or desktop (the current mode).
+# The screen's own resolution in fullscreen, desktop follows render_resolution
 resolution = desktop
+# The screen's rate in fullscreen, desktop leaves it alone
 refresh_rate = desktop
-# The resolution the game renders at (set when it starts): display = the
-# screen's (the fullscreen resolution, the monitor's for borderless, the
-# window's size for windowed; 16:9 within it), or WIDTHxHEIGHT, e.g.
-# 1280x720 (faster) or 3840x2160 (sharper, slower).
+# The size of the picture, display or a size such as 1920x1080
 render_resolution = display
-# With render_resolution = display: how much larger than the screen the picture
-# is drawn before it is brought down to it, percent (100-200, up to 2160 lines):
-# the smoothest edges, for strong graphics cards. Below the screen's size:
-# upscaling.
+# Draws the picture larger than it is shown, 100 to 200 percent
 render_scale = 100
-# on (no tearing), off (lowest latency, may tear) or fast (no tearing, no
-# waiting; where the driver offers it).
+# on, off or fast
 vsync = on
-# Where the window's size differs from the rendered frame's: fit keeps the
-# frame's 16:9 shape (black bars where the window's shape differs), stretch
-# fills the window.
+# How the picture fits a window of another shape, fit or stretch
 scaling = fit
-# smooth (bilinear) or sharp (nearest pixel) scaling.
-filter = smooth
-# The most frames a second (the game keeps its speed at any rate): display = the
-# display's refresh rate; none = no limit; or a number, 20 to 1000.
+# How the picture is enlarged, bicubic, smooth or sharp
+filter = bicubic
+# The most frames per second, display, none or a number from 20 to 1000
 frame_limit = display
-# The performance overlay: on = frames a second, the 1 % low,
-# the frame time and the processor's and the graphics card's load in the top
-# left corner; off = none.
+# Shows the frame rate in the corner
 perf_overlay = off
-# In-between frames: on = between two frames of the game's the
-# port draws the scene again for moments on the way from one to the next, as
-# many as the display and the graphics card have room for: smoother motion where
-# the processor is what limits the frame rate; the game itself goes on at its
-# own rate. off = none.
+# Draws more frames for smoother motion when the card has time
 in_between_frames = off
-# Lower input lag: the game begins each frame only as the graphics card is
-# ready for it: off, on (the port's own way, on every card), reflex (NVIDIA's)
-# or boost (reflex, with the card's clock kept up).
+# off, on, reflex or boost
 low_latency = on
-# The on-screen button prompts: auto (those of the device in use: keys and
-# mouse buttons, an Xbox controller's or a PlayStation one's buttons), or
-# always one kind: playstation, xbox or keyboard.
+# The buttons the menus show, auto, keyboard, xbox or playstation
 button_prompts = auto
-# The audio's channels: auto (as many as the sound device has: 7.1, 5.1 or
-# stereo), stereo, 5.1 or 7.1 (fitted to the device's).
+# auto, stereo, 5.1 or 7.1
 audio_channels = auto
-# The sound device: auto (the system's own choice, followed when it changes)
-# or a device by its name or a part of it.
+# auto, or the device's name
 audio_device = auto
-# While another window is in front: no sound; the whole game waits.
+# While another window is in front
 mute_unfocused = off
 pause_unfocused = off
-# Sharpening of the finished picture (contrast-adaptive, as AMD's CAS), 0-100;
-# 0 = off.
+# 0 to 100
 sharpening = 0
-# HDR displays: auto (a real HDR10 picture while Windows' HDR is on for the
-# display; else as SDR) or off (SDR, which Windows shows dimmer with HDR on).
-hdr = auto
-# HDR10: how bright the game's white is, in nits (80-1000; 200 suits most
-# HDR monitors' SDR brightness).
-hdr_white = 200
-# auto (a discrete GPU first) or part of the graphics card's name.
+# auto or off, it needs HDR turned on in the system
+hdr = off
+# How bright white is in HDR, desktop or 80 to 1000 nits
+hdr_white = desktop
+# auto, or part of the graphics card's name
 gpu = auto
-# Master volume, 0-100.
+# 0 to 100
 volume = 100
-# The picture's shape: display (the display's own) or 16:9, 16:10, 21:9, 32:9.
+# display, 16:9, 16:10, 21:9 or 32:9
 aspect_ratio = display
-# Field of view, percent of the game's (50-150).
+# Percent of the game's own, 50 to 150
 field_of_view = 100
-# How far the camera stands off Wander and Agro, percent of the game's (70-200).
+# Percent of the game's own, 70 to 200
 camera_distance = 100
-# The size of the HUD and of the menus, percent of the game's (50-150), and how
-# much of the picture stays free of them at each edge, percent of it (0-10).
+# Percent of the game's own, 50 to 150
 hud_size = 100
 menu_size = 100
+# How far the HUD stays from the screen's edges, 0 to 10 percent
 edge_distance = 0
-# How wide the HUD spreads on screens wider than 16:9: 16:9 (where the menus
-# are), 21:9 or full.
+# On wide screens, 16:9, 21:9 or full
 hud_width = 16:9
-# The black bars above and below cutscenes: auto (as the game has them, but none
-# on screens as wide as what they leave), on or off.
+# Black bars in cutscenes, auto, on or off
 cutscene_bars = auto
-# The game's effects, on or off.
+# The game's effects, on or off
 motion_blur = on
 film_grain = on
 depth_of_field = on
 bloom = on
-# Anti-aliasing: game (its own temporal AA), fsr (AMD FSR), dlss (NVIDIA
-# DLSS; needs an RTX card and NVIDIA's nvngx_dlss.dll in the upscalers
-# folder) or xess (Intel XeSS).
+vignette = on
+# game, fsr, dlss or xess
 anti_aliasing = game
-# Upscaling (set when the game starts): native (the game renders at the
-# output size: DLAA, FSR Native AA, XeSS Native AA) or below it, brought up
-# by the anti-aliasing choice -- ultra_quality (77% per side), quality (67%),
-# balanced (58%), performance (50%) or ultra_performance (33%). Faster, a
-# little softer; the menus and HUD stay sharp. With the game's TAA: its own
-# smooth scaling.
+# Draws the picture smaller than it is shown
+# native, ultra_quality, quality, balanced, performance or ultra_performance
 upscaling = native
-# Texture filtering: game (as on the PS4) or 2x, 4x, 8x, 16x anisotropic
-# filtering (sharper textures at an angle; 16x costs a little GPU time).
+# game, 2x, 4x, 8x or 16x
 texture_filtering = game
-# Video memory the game's textures may take: auto (by the graphics card and what
-# else uses it), or MiB (384-5120, the game's own).
+# auto, or megabytes from 384 to 5120
 texture_memory = auto
-# Level of detail and shadows: low (below the PS4), ps4, high or ultra (above it:
-# finer models further away; shadows further and sharper -- more GPU time).
+# low, ps4, high or ultra
 detail = ps4
 shadows = ps4
-# How sharp the sun's shadows are: 1024 (as on the PS4), 2048 or 4096 points a
-# side of each of their maps (from the next start), and how far grass and small
-# plants grow in view: low, ps4, high or ultra.
+# How sharp the sun's shadows are, 1024, 2048 or 4096
 shadow_maps = 1024
+# low, ps4, high or ultra
 foliage = ps4
-# Achievements: the names and details of hidden trophies before they are
-# unlocked -- hide (as on the PS4) or show.
+# The names of hidden trophies, hide or show
 hidden_trophies = hide
-# The logos at the start (SIE, JAPAN Studio, Bluepoint): show or skip.
+# The logos at the start, show or skip
 intro_logos = show
-# Copies of the saves the game writes, with their date and time, in
-# save-backups beside the saves (the newest 20 kept): on or off.
+# Keeps copies of your saves
 save_backups = on
-# The folder holding the saves and save-backups: empty = the user folder.
+# The folder for saves, empty is the port's own
 save_dir =
-# The console language the game is told. The game keeps a language setting
-# of its own (asked at its first start; Settings > Language in its main
-# menu), which decides once it exists. english, spanish, french, portuguese,
-# german, italian, dutch, russian, polish, finnish, swedish, danish,
-# norwegian, turkish, arabic, japanese, korean, chinese-traditional or
-# chinese-simplified.
+# english, spanish, french, portuguese, german, italian, dutch, russian, polish, finnish, swedish, danish, norwegian,
+# turkish, arabic, japanese, korean, chinese-traditional or chinese-simplified, until one is chosen in the game
 language = english
-# The game folders: empty = the copy sotc-prep prepared.
+# The folder of the game
 game_dir =
 update_dir =
 ";
@@ -892,9 +853,10 @@ impl Settings {
                     _ => errs.push(bad("fit or stretch")),
                 },
                 "filter" => match lv.as_str() {
+                    "bicubic" => s.filter = Filter::Bicubic,
                     "smooth" | "linear" => s.filter = Filter::Smooth,
                     "sharp" | "nearest" => s.filter = Filter::Sharp,
-                    _ => errs.push(bad("smooth or sharp")),
+                    _ => errs.push(bad("bicubic, smooth or sharp")),
                 },
                 "frame_limit" => match lv.as_str() {
                     "none" | "off" | "0" | "unlimited" => s.frame_limit = FrameLimit::None,
@@ -924,8 +886,9 @@ impl Settings {
                     _ => errs.push(bad("auto or off")),
                 },
                 "hdr_white" => match num(lv.trim_end_matches("nits").trim()).filter(|n| (80..=1000).contains(n)) {
+                    _ if lv == "desktop" => s.hdr_white = 0,
                     Some(n) => s.hdr_white = n,
-                    None => errs.push(bad("80-1000 (nits)")),
+                    None => errs.push(bad("desktop or 80-1000 (nits)")),
                 },
                 "audio_channels" => match lv.as_str() {
                     "auto" => s.audio_channels = AudioChannels::Auto,
@@ -987,13 +950,14 @@ impl Settings {
                     Some(&w) => s.hud_width = w,
                     None => errs.push(bad("16:9, 21:9 or full")),
                 },
-                "motion_blur" | "film_grain" | "depth_of_field" | "bloom" => match lv.as_str() {
+                "motion_blur" | "film_grain" | "depth_of_field" | "bloom" | "vignette" => match lv.as_str() {
                     "on" | "off" => {
                         let on = lv == "on";
                         match k.as_str() {
                             "motion_blur" => s.motion_blur = on,
                             "film_grain" => s.film_grain = on,
                             "depth_of_field" => s.depth_of_field = on,
+                            "vignette" => s.vignette = on,
                             _ => s.bloom = on,
                         }
                     }
@@ -1095,6 +1059,7 @@ impl Settings {
             Scaling::Stretch => "stretch",
         });
         f.set("filter", match self.filter {
+            Filter::Bicubic => "bicubic",
             Filter::Smooth => "smooth",
             Filter::Sharp => "sharp",
         });
@@ -1114,7 +1079,7 @@ impl Settings {
         f.set("pause_unfocused", if self.pause_unfocused { "on" } else { "off" });
         f.set("sharpening", &self.sharpening.to_string());
         f.set("hdr", if self.hdr { "auto" } else { "off" });
-        f.set("hdr_white", &self.hdr_white.to_string());
+        f.set("hdr_white", &if self.hdr_white == 0 { "desktop".to_string() } else { self.hdr_white.to_string() });
         f.set("gpu", &self.gpu);
         f.set("volume", &self.volume.to_string());
         f.set("aspect_ratio", self.aspect.key());
@@ -1130,6 +1095,7 @@ impl Settings {
         f.set("film_grain", on_off(self.film_grain));
         f.set("depth_of_field", on_off(self.depth_of_field));
         f.set("bloom", on_off(self.bloom));
+        f.set("vignette", on_off(self.vignette));
         f.set("anti_aliasing", self.anti_aliasing.key());
         f.set("upscaling", self.upscaling.key());
         f.set("texture_filtering", &if self.texture_filtering == 0 { "game".to_string() } else { format!("{}x", self.texture_filtering) });
@@ -1165,6 +1131,7 @@ mod tests {
 
     #[test]
     fn template_is_the_defaults() {
+        assert!(TEMPLATE.lines().filter(|l| l.starts_with('#')).all(|l| !l.replace(":9", "").replace(":10", "").contains([':', ';'])));
         let (s, errs) = Settings::parse(TEMPLATE);
         assert!(errs.is_empty(), "{errs:?}");
         assert_eq!(s, Settings::default());
@@ -1273,6 +1240,7 @@ mod tests {
             cutscene_bars: Bars::Off,
             motion_blur: false,
             bloom: false,
+            vignette: false,
             anti_aliasing: AntiAliasing::Fsr,
             upscaling: Upscaling::Balanced,
             detail: Quality::Ultra,
@@ -1291,7 +1259,7 @@ mod tests {
             mute_unfocused: true,
             pause_unfocused: true,
             sharpening: 40,
-            hdr: false,
+            hdr: true,
             hdr_white: 320,
             save_dir: Some(PathBuf::from(r"D:\Saves\SOTC")),
             ..Settings::default()
@@ -1301,6 +1269,6 @@ mod tests {
         let (back, errs) = Settings::from_kv(&f);
         assert!(errs.is_empty(), "{errs:?}");
         assert_eq!(back, s);
-        assert!(f.text().starts_with("# Shadow of the Colossus (sotc)"));
+        assert!(f.text().starts_with("# Shadow of the Colossus"));
     }
 }

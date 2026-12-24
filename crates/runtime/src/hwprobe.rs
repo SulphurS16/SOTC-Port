@@ -26,7 +26,7 @@ pub fn probe() -> Hardware {
             h.display = Some((dm.dmPelsWidth, dm.dmPelsHeight, dm.dmDisplayFrequency));
         }
     }
-    if let Some(c) = gpu() {
+    if let Some(c) = gpu(true) {
         h.gpu_name = c.name;
         h.gpu_vendor = c.vendor;
         h.discrete = c.discrete;
@@ -36,8 +36,24 @@ pub fn probe() -> Hardware {
     h
 }
 
-/// As the renderer chooses (`gpu::Gpu::open`): a discrete card first, then the larger memory; and how fast it is.
-fn gpu() -> Option<Card> {
+/// What this PC offers, before the game ever ran on it (`--this-pc`, for the launcher; the game itself writes it down once its renderer runs, `pcmenu::here`).
+pub fn here() -> sotc_config::table::Here {
+    let folders = sotc_config::paths::Paths::current().upscalers();
+    let there = |l: &[&str]| l.iter().all(|n| folders.iter().any(|d| d.join(n).is_file()));
+    let card = gpu(false);
+    let rtx = card.as_ref().is_some_and(|c| crate::upscale::is_rtx(c.vendor, &c.name));
+    sotc_config::table::Here {
+        dlss: rtx && there(&["nvngx_dlss.dll"]),
+        fsr: there(&["amd_fidelityfx_loader_vk.dll", "amd_fidelityfx_upscaler_vk.dll"]),
+        xess: there(&["libxess.dll"]),
+        reflex: card.is_some_and(|c| c.reflex),
+        rtx,
+        ..Default::default()
+    }
+}
+
+/// As the renderer chooses (`gpu::Gpu::open`): a discrete card first, then the larger memory; and how fast it is, where that is asked.
+fn gpu(speed: bool) -> Option<Card> {
     // SAFETY: plain questions to the driver, and work of our own on a device made for it and given back.
     unsafe {
         let entry = ash::Entry::load().ok()?;
@@ -51,10 +67,11 @@ fn gpu() -> Option<Card> {
             let name = props.device_name_as_c_str().unwrap_or(c"?").to_string_lossy().into_owned();
             let discrete = props.device_type == vk::PhysicalDeviceType::DISCRETE_GPU;
             if best.as_ref().is_none_or(|(b, _)| (discrete, vram) > (b.discrete, b.vram)) {
-                best = Some((Card { name, vendor: props.vendor_id, discrete, vram, step_ms: None }, pd));
+                let reflex = instance.enumerate_device_extension_properties(pd).unwrap_or_default().iter().any(|e| e.extension_name_as_c_str() == Ok(ash::nv::low_latency2::NAME));
+                best = Some((Card { name, vendor: props.vendor_id, discrete, vram, reflex, step_ms: None }, pd));
             }
         }
-        if let Some((c, pd)) = &mut best {
+        if let Some((c, pd)) = best.as_mut().filter(|_| speed) {
             match measure(&instance, *pd) {
                 Ok(ms) => c.step_ms = Some(ms),
                 Err(e) => eprintln!("the card's speed isn't known: {e}"),
@@ -70,6 +87,8 @@ struct Card {
     vendor: u32,
     discrete: bool,
     vram: u64,
+    /// NVIDIA's Reflex.
+    reflex: bool,
     step_ms: Option<f32>,
 }
 

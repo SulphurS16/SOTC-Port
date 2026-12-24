@@ -1,0 +1,424 @@
+# The port's own texts, as the word lists of the other languages have them on their left side (words.rs; a test holds them against this list, `tools/texts.py` looks for texts that aren't in it).
+# Short, and without colons and semicolons, in every language. {} stands for what changes: a number, a name, a folder.
+# Pages
+Display
+Graphics
+Image
+Effects
+Controls
+Keyboard and Mouse
+Controller
+Keys and Buttons
+General
+Saves
+Achievements
+Game
+Frame rate, resolution, screen and window.
+Quality, detail, shadows and the camera.
+Anti-aliasing, upscaling, HDR, HUD and menus.
+Blur, glow and other effects.
+The mouse, and a key for each action.
+Vibration, sticks, and a button for each action.
+Sound, logos and the performance overlay.
+The save folder, backups and import.
+The trophies you have and those to come.
+# Settings and what they are for
+Frame Rate Limit
+The most frames per second.
+V-Sync
+Stops tearing. Off has the least delay.
+Low Latency
+Starts each frame as late as possible for faster response.
+Frames In Between
+Draws more frames for smoother motion when the card has time.
+Resolution
+The size of the picture.
+Aspect Ratio
+The shape of the picture.
+Window Mode
+Alt+Enter switches between a window and the whole screen.
+Monitor
+The screen the game is on.
+Refresh Rate
+The screen's rate in fullscreen.
+Window Size
+The size of the window.
+Image Shape
+How the picture fits a window of another shape.
+Quality Preset
+Sets detail, shadows, foliage and filtering together.
+Detail Distance
+How far away models keep their detail.
+Shadow Distance
+How far away the sun's shadows reach.
+Shadow Quality
+How sharp the sun's shadows are.
+Foliage Distance
+How far away grass and small plants grow.
+Texture Filtering
+Keeps textures sharp at an angle.
+Texture Memory
+How much video memory textures may use.
+Field of View
+How much you see at once.
+Camera Distance
+How far the camera stays behind Wander.
+Anti-Aliasing
+Smooths edges. DLSS, FSR and XeSS also upscale at a lower Render Scale.
+Render Scale
+Lower is faster. Higher is smoother.
+Sharpening
+Makes the picture crisper.
+Window Scaling
+How the picture is enlarged to the window. Bicubic is sharper.
+HDR
+Needs HDR turned on in the system.
+HDR Brightness
+How bright white is in HDR.
+HUD Size
+The size of the HUD.
+HUD Edge Distance
+How far the HUD stays from the screen's edges.
+HUD Width
+Where the HUD sits on wide screens.
+Menu Size
+The size of the menus.
+Cutscene Bars
+Black bars in cutscenes. Automatic leaves them out on wide screens.
+Motion Blur
+Blurs fast movement.
+Depth of Field
+Blurs what is out of focus.
+Bloom
+A glow around bright lights.
+Vignette
+Darker corners of the picture.
+Film Grain
+Fine noise over the picture.
+Mouse Look
+The mouse turns the camera.
+Mouse Sensitivity
+How fast the mouse turns the camera.
+Vertical Sensitivity
+How fast the mouse turns the camera up and down.
+Invert Mouse X
+Moving the mouse right looks left.
+Invert Mouse Y
+Moving the mouse forward looks down.
+Mouse in Menus
+Left click selects. Right click goes back.
+Button Prompts
+The buttons the menus show. Automatic follows the last device used.
+Vibration
+How strongly the controller vibrates.
+Stick Dead Zone
+How far a worn stick may rest from its middle.
+Speaker Setup
+Automatic follows the audio device.
+Audio Device
+The device that plays the sound.
+Volume
+How loud the whole game is.
+Mute in Background
+Mutes the game while another window is in front.
+Pause in Background
+Pauses the game while another window is in front.
+Skip Intro Logos
+Starts at the title screen.
+Performance Overlay
+Shows the frame rate and more in the corner.
+Save Backups
+Keeps copies of your saves.
+Hidden Trophies
+Shows the names of hidden trophies.
+Needs a restart.
+# What they can be set to
+On
+Off
+Fast
+Low
+High
+Ultra
+Custom
+Custom...
+{} (Custom)
+Automatic
+Unlimited
+Display ({})
+Windowed
+Borderless
+Fullscreen
+Black Bars
+Stretch
+Same as Desktop
+Centred
+Full Width
+Bicubic
+Bilinear
+Sharp Pixels
+Game's Filter
+{} % (Supersampling)
+{} % (Native)
+{} % (Ultra Quality)
+{} % (Quality)
+{} % (Balanced)
+{} % (Performance)
+{} % (Ultra Performance)
+Keyboard & Mouse
+Stereo
+{} Surround
+Enter a number from 20 to 1000.
+# Actions, keys and buttons
+Action
+Move Forward
+Move Back
+Move Left
+Move Right
+Walk (Hold)
+Jump, Confirm
+Attack
+Grab
+Aim
+Call and Ride Agro
+Roll, Back
+Focus Camera
+Look at Colossus
+Put Weapon Away
+D-pad Up
+D-pad Down
+D-pad Left
+D-pad Right
+Bow
+Sword
+Camera Up
+Camera Down
+Camera Left
+Camera Right
+Pause, Back
+Pause
+World Map
+Photo Mode
+Free Camera
+Screenshot
+None
+Press a key...
+Press a button...
+Left or right, then the new key. Escape keeps the old one.
+Left or right, then the new button. Waiting keeps the old one.
+Press the new key for {}. Escape keeps the old one.
+Press the new button for {}. Escape keeps the old one.
+All keys and buttons are back to default.
+Left Mouse Button
+Right Mouse Button
+Middle Mouse Button
+Mouse Button 4
+Mouse Button 5
+Wheel Up
+Wheel Down
+Left Shift
+Right Shift
+Left Ctrl
+Right Ctrl
+Left Alt
+Right Alt
+Up Arrow
+Down Arrow
+Left Arrow
+Right Arrow
+Left Stick Click
+Right Stick Click
+Cross
+Circle
+Square
+Triangle
+Touchpad
+Microphone
+Share
+# Saves
+Choose Save Folder
+The folder your saves are kept in.
+Open Save Folder
+Shows your saves.
+Open Backup Folder
+Shows the backups. Import one to go back to it.
+Import PS4 Save
+A decrypted PS4 save, or a backup, for the next start.
+Choose the folder for your saves.
+Choose a decrypted PS4 save or a backup.
+The saves are there already.
+The saves in that folder are used from the next start on.
+The saves in that folder are used from now on.
+The saves were copied there.
+The saves can't be copied there.
+The saves can't be copied there. {}
+The saves can't be copied.
+One save is imported at the next start.
+{} saves are imported at the next start.
+There is no save in that folder.
+There are too many folders in there. Choose one nearer to the saves.
+{} holds a save of another game.
+{} is still encrypted. The port needs decrypted saves.
+There is no saved data.
+Save the game?
+Load this save?
+Overwrite this save?
+There is no room on the disk for the save.
+The save is damaged.
+Saved.
+Loaded.
+The damaged save was deleted.
+The save was damaged. A new one was made.
+The save is damaged. Restore its backup?
+There are too many saves.
+The save can't be used.
+# Achievements
+Trophy Names
+Choose the folder with your decrypted trophy files.
+There is no TROPCONF.SFM in that folder.
+These files are still encrypted.
+The files can't be read.
+The files can't be copied.
+The trophies have their names from the next start on.
+Trophy {}
+Its name needs your decrypted trophy files.
+Hidden Trophy
+Its name shows once you earn it.
+Locked
+Unlocked
+Trophy Earned
+Platinum Trophy Earned
+Gold Trophy Earned
+Silver Trophy Earned
+Bronze Trophy Earned
+Platinum
+Gold
+Silver
+Bronze
+# What the port says over the game
+Quit Game
+Preparing the game for this PC, {} %
+This is needed once after an update.
+{} can't be used here.
+The game's own filter takes its place.
+Keys
+The keys can't be saved now.
+This is another version of the game.
+Some PC settings may not work.
+Something went wrong, error {}.
+# Starting, and how the game ended
+Choose the folder of the game.
+The game didn't end properly last time.
+Start once with default settings?
+The game was ended from outside.
+The game was started in a way it doesn't know.
+The graphics card stopped answering. A current driver may help.
+The game is already running.
+The game's files weren't found.
+The game's files aren't right.
+The port needs the European version 1.01, CUSA08809.
+The game couldn't start. A current graphics driver may help.
+The port can't write to its folder. The disk may be full.
+Another program is in the way of the game. Close overlays and try again.
+This PC's processor is too old for the game.
+The PC ran out of memory. Close other programs and try again.
+The game couldn't start. The logs show why.
+The game stopped because of a fault.
+# The game's files
+The game's files are fine.
+The game's files are complete and undamaged.
+There is no game in that folder.
+This is version {}. The port needs 1.01.
+This is {} ({}). The port needs the European version CUSA08809.
+{} is missing.
+{} is missing. Trophies have no pictures without it.
+{} is damaged. Copy it again.
+{} is still encrypted. The port needs decrypted files.
+{} is from another version, or was changed.
+# The launcher
+Play
+Reset settings
+Open logs
+Uninstall
+Update
+Undo Update
+Join the Discord
+Game Folder
+Choose...
+Open
+Choose the folder with your own copy of the game, decrypted, version 1.01, CUSA08809.
+Check Every File
+Checking the game's files, {} %
+The game is in the folder of an older version.
+Move It Here
+The game can't be moved. {}
+Safe Mode
+Starts once with default settings.
+Check for Updates
+Looks for a new version at every start.
+Desktop Shortcut
+Start Menu Shortcut
+Menu Entry
+There is no place for it here.
+Finding the settings that suit this PC...
+The settings suit this PC.
+The settings can't be read. {}
+The settings can't be read now.
+The settings can't be written. {}
+Put all settings and keys back to default?
+All settings are back to default.
+Reset
+Cancel
+Save Folder
+Default
+Backup
+Place
+There is no backup yet.
+While Playing
+By Hand
+Before an Import
+Before a Restore
+Restore
+Back Up Now
+All saves are backed up.
+There are no saves yet.
+The backup is back. What it replaced was backed up.
+The backup can't be put back. {}
+Import these saves? The ones they replace are backed up first.
+Import
+One save was imported.
+{} saves were imported.
+Not all saves could be imported. {}
+The game is running.
+The launcher can't open its window. {}
+The game didn't end properly last time. Safe Mode may help.
+The game can't be started. {}
+There are no logs yet.
+Close
+OK
+DLSS needs a file from NVIDIA.
+Download DLSS
+Download NVIDIA's DLSS file, 59 MB? With it you accept NVIDIA's license.
+Download
+Read the License
+Downloading DLSS, {} %
+DLSS is ready. Choose it under Anti-Aliasing.
+Remove the port from this PC? The game's files stay.
+Delete saves too
+The port is removed.
+The port is removed. Delete what is left by hand. {}
+The settings and saves of the earlier version are here.
+Not all of the earlier version could be taken over. It is still there.
+Version {} is out.
+Downloading version {}, {} %
+Installing...
+Version {} is installed.
+The update was interrupted. The old version is back.
+The new version didn't start. The old one is back.
+Close the game first.
+The download stopped. {}
+The download isn't right. Nothing was changed.
+The download is damaged. Nothing was changed.
+The download holds another version. Nothing was changed.
+The disk can't take the update. {}
+The folder can't be written to. {}
+{} can't be replaced. {}

@@ -4,15 +4,13 @@
 //! holds its profile from its start on). Automatic backups are a setting
 //! (`savedata::set_auto_backups`).
 //!
-//! The Windows dialogs run on the game window's thread, owned by the window
-//! (`window::run_on_window`): modal there, and the window keeps its display
-//! mode.
+//! The system's folder dialog runs on the game window's thread, owned by the
+//! window (`window::run_on_window`): modal there, and the window keeps its
+//! display mode. What came of it is told in a notice over the picture.
 
 use crate::hle::libs::savedata;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-
-const CAPTION: &str = "Shadow of the Colossus";
 
 /// A dialog is open (one at a time).
 static BUSY: AtomicBool = AtomicBool::new(false);
@@ -29,7 +27,7 @@ pub fn action(id: &str) {
             return;
         }
         "trophy_names" => |hwnd| {
-            if let Some(d) = pick_folder(hwnd, "Choose the folder with the decrypted TROPCONF.SFM and TROP.SFM", None) {
+            if let Some(d) = pick_folder(hwnd, "Choose the folder with your decrypted trophy files.", None) {
                 crate::achievements::names_from(&d);
             }
         },
@@ -61,21 +59,12 @@ fn open(dir: &Path) {
     }
 }
 
-fn wide(s: &str) -> Vec<u16> {
-    s.encode_utf16().chain(std::iter::once(0)).collect()
-}
-
-/// A message box owned by the window (`hwnd` 0: logged only); with `ask`, Yes
-/// and No (true: Yes).
-fn message(hwnd: isize, text: &str, ask: bool) -> bool {
-    use windows_sys::Win32::UI::WindowsAndMessaging::{IDYES, MB_ICONINFORMATION, MB_ICONQUESTION, MB_OK, MB_YESNO, MessageBoxW};
-    crate::info!("PC menu: {}", text.replace('\n', " "));
+/// Tells the player (`hwnd` 0: the log only).
+fn tell(hwnd: isize, text: &str) {
     if hwnd == 0 {
-        return false;
+        return crate::info!("PC menu: {text}");
     }
-    let (t, c) = (wide(text), wide(CAPTION));
-    let flags = if ask { MB_YESNO | MB_ICONQUESTION } else { MB_OK | MB_ICONINFORMATION };
-    unsafe { MessageBoxW(hwnd as _, t.as_ptr(), c.as_ptr(), flags) == IDYES }
+    crate::achievements::notice("Saves", text);
 }
 
 /// The Windows folder picker (None: cancelled).
@@ -89,7 +78,7 @@ pub(crate) fn pick_folder(hwnd: isize, title: &str, start: Option<&Path>) -> Opt
         (|| -> windows::core::Result<Option<PathBuf>> {
             let d: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)?;
             d.SetOptions(d.GetOptions()? | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM)?;
-            d.SetTitle(&HSTRING::from(title))?;
+            d.SetTitle(&HSTRING::from(sotc_config::words::t(title)))?;
             if let Some(s) = start.filter(|s| s.is_dir()) {
                 if let Ok(item) = SHCreateItemFromParsingName::<_, _, IShellItem>(&HSTRING::from(s.as_os_str()), None::<&IBindCtx>) {
                     let _ = d.SetFolder(&item);
@@ -111,18 +100,6 @@ pub(crate) fn pick_folder(hwnd: isize, title: &str, start: Option<&Path>) -> Opt
             None
         }
     }
-}
-
-fn same_path(a: &Path, b: &Path) -> bool {
-    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
-        (Ok(x), Ok(y)) => x == y,
-        _ => a.to_string_lossy().trim_end_matches('\\').eq_ignore_ascii_case(b.to_string_lossy().trim_end_matches('\\')),
-    }
-}
-
-/// Whether a folder holds any file (in it or below).
-fn holds_files(dir: &Path) -> bool {
-    std::fs::read_dir(dir).into_iter().flatten().flatten().any(|e| e.file_type().is_ok_and(|t| t.is_file()) || holds_files(&e.path()))
 }
 
 /// Waits (a while) until no save is mounted.
@@ -147,7 +124,7 @@ pub fn control(what: &str, path: &Path) -> Result<(), String> {
 fn choose_folder(hwnd: isize) {
     let old = savedata::root();
     let base = old.parent().map(Path::to_path_buf).unwrap_or_else(|| crate::config::paths().user.clone());
-    if let Some(picked) = pick_folder(hwnd, "Choose the folder for your saves", Some(&base)) {
+    if let Some(picked) = pick_folder(hwnd, "Choose the folder for your saves.", Some(&base)) {
         set_folder(hwnd, picked);
     }
 }
@@ -161,47 +138,33 @@ fn set_folder(hwnd: isize, mut picked: PathBuf) {
     if picked.file_name().is_some_and(|n| n.eq_ignore_ascii_case("saves")) {
         picked = picked.parent().map(Path::to_path_buf).unwrap_or(picked);
     }
-    let dir = (!same_path(&picked, &paths.user)).then(|| picked.clone());
+    let dir = (std::fs::canonicalize(&picked).ok() != std::fs::canonicalize(&paths.user).ok()).then(|| picked.clone());
     let (saves, backups) = paths.save_dirs(dir.as_deref());
-    if same_path(&saves, &old) {
-        message(hwnd, &format!("Your saves are in {} already.", saves.display()), false);
-        return;
-    }
     let setting = dir.as_ref().map(|d| d.display().to_string()).unwrap_or_default();
-    if holds_files(&saves) {
-        crate::config::persist("save_dir", &setting);
-        message(
-            hwnd,
-            &format!(
-                "{} holds saves already: the game uses them from the next time it starts.\n\nUntil then it goes on saving in {}.",
-                saves.display(),
-                old.display()
-            ),
-            false,
-        );
-        return;
-    }
     wait_unmounted();
-    let mut r = savedata::copy_tree(&old, &saves);
-    if let (Ok(()), Some(old_b)) = (&r, savedata::backups_root()) {
-        if old_b.is_dir() && !holds_files(&backups) {
-            r = savedata::copy_tree(&old_b, &backups);
-        }
-    }
-    match r {
-        Ok(()) => {
-            savedata::set_root(saves.clone(), backups);
+    use sotc_config::saves::Moved;
+    match sotc_config::saves::move_to((&old, &savedata::backups_root().unwrap_or_else(|| old.with_file_name("save-backups"))), (&saves, &backups)) {
+        Ok(Moved::Same) => tell(hwnd, "The saves are there already."),
+        // (The title holds its profile from its start on: another one's saves count from the next.)
+        Ok(Moved::Others) => {
             crate::config::persist("save_dir", &setting);
-            message(hwnd, &format!("Your saves are in {} now.\n\nThey were copied from {}, which keeps its copy.", saves.display(), old.display()), false);
+            tell(hwnd, "The saves in that folder are used from the next start on.");
+        }
+        Ok(Moved::Copied) => {
+            crate::info!("PC menu: the saves were copied from {} to {}", old.display(), saves.display());
+            savedata::set_root(saves, backups);
+            crate::config::persist("save_dir", &setting);
+            tell(hwnd, "The saves were copied there.");
         }
         Err(e) => {
-            message(hwnd, &format!("Copying the saves to {} failed: {e}.\n\nThey stay in {}.", saves.display(), old.display()), false);
+            crate::warn!("PC menu: copying the saves to {}: {e}", saves.display());
+            tell(hwnd, "The saves can't be copied there.");
         }
     }
 }
 
 fn import(hwnd: isize) {
-    if let Some(src) = pick_folder(hwnd, "Import saves: choose a decrypted PS4 save, a folder of saves or a backup", None) {
+    if let Some(src) = pick_folder(hwnd, "Choose a decrypted PS4 save or a backup.", None) {
         import_from(hwnd, &src);
     }
 }
@@ -211,10 +174,9 @@ fn import(hwnd: isize) {
 /// port's, staged for the next start.
 fn import_from(hwnd: isize, src: &Path) {
     let (found, notes) = sotc_config::saves::find(src);
-    let notes = if notes.is_empty() { String::new() } else { format!("\n\n{}", notes.join("\n")) };
     if found.is_empty() {
-        message(hwnd, &format!("No save of this game in {}.{notes}", src.display()), false);
-        return;
+        crate::info!("PC menu: no save to import in {}: {}", src.display(), notes.join(" "));
+        return tell(hwnd, notes.first().map_or("There is no save in that folder.", String::as_str));
     }
     let pending = savedata::pending_import_dir();
     let mut staged = Vec::new();
@@ -228,19 +190,7 @@ fn import_from(hwnd: isize, src: &Path) {
         }
     }
     if staged.is_empty() {
-        message(hwnd, &format!("The saves in {} could not be copied.{notes}", src.display()), false);
-        return;
+        return tell(hwnd, "The saves can't be copied.");
     }
-    let quit = message(
-        hwnd,
-        &format!(
-            "Ready to import: {}.\n\nThe game puts them in place the next time it starts (the saves they replace are backed up first).{notes}\n\nQuit the game now?",
-            staged.join(", ")
-        ),
-        true,
-    );
-    if quit {
-        crate::info!("PC menu: quitting for the save import");
-        crate::window::CLOSED.store(true, Ordering::SeqCst);
-    }
+    tell(hwnd, &if staged.len() == 1 { "One save is imported at the next start.".to_string() } else { format!("{} saves are imported at the next start.", staged.len()) });
 }

@@ -70,7 +70,7 @@ sysv! {
         ERROR_DIALOG.store(DIALOG_FINISHED, Ordering::Relaxed);
         if crate::ask::can() {
             let mut b = crate::ask::empty();
-            crate::ask::answers(&mut b, format!("Something went wrong (error {code:#010x})."), false);
+            crate::ask::answers(&mut b, sotc_config::words::t(&format!("Something went wrong, error {code:#010x}.")), false);
             b.done = Box::new(|_| ERROR_DIALOG.store(DIALOG_FINISHED, Ordering::Relaxed));
             ERROR_DIALOG.store(DIALOG_RUNNING, Ordering::Relaxed);
             if !crate::ask::open(b) { ERROR_DIALOG.store(DIALOG_FINISHED, Ordering::Relaxed); }
@@ -202,17 +202,11 @@ sysv! {
         crate::error!("sceSystemServiceLoadExec('{}'): launching another executable is not supported", cstr(path));
         // (The title asks for it after an error it cannot continue from, e.g.
         // memory it could not map.)
-        let log = crate::RUN_DIR.get().map_or(String::new(), |d| format!("\n\nThe log is in {}.", d.display()));
         let refused = crate::mem::COMMIT_REFUSED.load(Ordering::Relaxed);
-        if refused != 0 {
-            crate::config::user_error(
-                "Not enough memory",
-                &format!("Windows could not give the game the memory it needs ({} MiB were refused: the memory and page file in use reached Windows' limit). Close other programs, or let Windows manage the page file size, then start the game again.{log}", refused >> 20),
-            );
-        } else {
-            crate::config::user_error("The game stopped", &format!("The game met an error it could not continue from and asked to restart itself. Start it again.{log}"));
-        }
-        crate::fatal_exit(3, "sceSystemServiceLoadExec");
+        use sotc_config::exit;
+        let (code, behind) = if refused != 0 { (exit::MEMORY, format!("({} MiB were refused: the memory and page file in use reached Windows' limit)", refused >> 20)) } else { (exit::GAVE_UP, String::new()) };
+        crate::config::user_error(exit::said(code).unwrap_or_default(), &behind);
+        crate::fatal_exit(code, "sceSystemServiceLoadExec");
     }
 
     // ---- Trophies

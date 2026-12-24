@@ -155,12 +155,13 @@ pub fn filter() -> Filter {
     match LIVE_FILTER.load(Ordering::Relaxed) {
         1 => Filter::Smooth,
         2 => Filter::Sharp,
+        3 => Filter::Bicubic,
         _ => settings().filter,
     }
 }
 
 pub fn set_filter(f: Filter) {
-    LIVE_FILTER.store(if f == Filter::Sharp { 2 } else { 1 }, Ordering::Relaxed);
+    LIVE_FILTER.store(match f { Filter::Smooth => 1, Filter::Sharp => 2, Filter::Bicubic => 3 }, Ordering::Relaxed);
 }
 
 pub fn safe_mode() -> bool {
@@ -196,14 +197,16 @@ fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
-/// Logs an error for the player and, with dialogs on, shows it in a
-/// message box (waits until it is closed).
-pub fn user_error(title: &str, text: &str) {
-    crate::error!("{title}: {text}");
+/// What the port's boxes are called.
+pub const TITLE: &str = "Shadow of the Colossus";
+
+/// Tells the player that something is wrong, in a box (with dialogs on; waits
+/// until it is closed), in their language; the log has what lies behind it.
+pub fn user_error(said: &str, behind: &str) {
+    crate::error!("{said} {behind}");
     crate::log::try_flush();
     if dialogs() {
-        let text = crate::log::redact(text).into_owned();
-        let (t, m) = (wide(title), wide(&text));
+        let (t, m) = (wide(TITLE), wide(&sotc_config::words::t(said)));
         unsafe {
             use windows_sys::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MB_SETFOREGROUND, MessageBoxW};
             MessageBoxW(std::ptr::null_mut(), m.as_ptr(), t.as_ptr(), MB_OK | MB_ICONERROR | MB_SETFOREGROUND);

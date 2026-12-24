@@ -156,7 +156,7 @@ pub fn put(src: &Path, dst: &Path) -> io::Result<()> {
 pub fn back_up(saves: &Path, backups_dir: &Path, stamp: &str) -> io::Result<PathBuf> {
     let l = list(&own(saves));
     if l.is_empty() {
-        return Err(io::Error::new(io::ErrorKind::NotFound, "there are no saves yet"));
+        return Err(io::Error::new(io::ErrorKind::NotFound, "There are no saves yet."));
     }
     let to = free(backups_dir, &format!("{stamp}-by-hand"));
     for s in &l {
@@ -203,6 +203,10 @@ fn name_of(dir: &Path) -> Option<String> {
     };
     [said, Some(folder)].into_iter().flatten().find(|n| n.starts_with(PREFIX) && n.len() <= 32 && n.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'))
 }
+/// A folder's own name, for a line that has to be short.
+fn short(p: &Path) -> String {
+    p.file_name().map_or_else(|| p.display().to_string(), |n| n.to_string_lossy().into_owned())
+}
 /// This game's saves in a folder the player chose (itself, and five deep: a copy of all the port keeps holds them in `saves\1\CUSA08809\`), each with its
 /// name, and what was found that can't be used.
 pub fn find(src: &Path) -> (Vec<(PathBuf, String)>, Vec<String>) {
@@ -212,7 +216,7 @@ pub fn find(src: &Path) -> (Vec<(PathBuf, String)>, Vec<String>) {
         // (A whole disk was chosen: that far and no further.)
         looked += 1;
         if looked > 5000 {
-            notes.push("There are too many folders in it to look at them all: choose one nearer to the saves.".into());
+            notes.push("There are too many folders in there. Choose one nearer to the saves.".into());
             break;
         }
         if let Some(n) = name_of(&d) {
@@ -222,12 +226,12 @@ pub fn find(src: &Path) -> (Vec<(PathBuf, String)>, Vec<String>) {
             continue;
         }
         if d.join(FILE).is_file() {
-            notes.push(format!("{} holds a save of another game.", d.display()));
+            notes.push(format!("{} holds a save of another game.", short(&d)));
         }
         for e in std::fs::read_dir(&d).into_iter().flatten().flatten() {
             let name = e.file_name().to_string_lossy().into_owned();
             if name.starts_with("sdimg_") {
-                notes.push(format!("{} is an encrypted PS4 save. It needs decrypting on a PS4 first.", e.path().display()));
+                notes.push(format!("{} is still encrypted. The port needs decrypted saves.", short(&e.path())));
             } else if depth < 5 && e.file_type().is_ok_and(|t| t.is_dir()) && name != "sce_sys" && name != ".backup" && name != "pending-import" {
                 dirs.push((e.path(), depth + 1));
             }
@@ -235,6 +239,38 @@ pub fn find(src: &Path) -> (Vec<(PathBuf, String)>, Vec<String>) {
     }
     found.sort_by(|a, b| a.1.cmp(&b.1));
     (found, notes)
+}
+
+/// What came of another folder for the saves.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Moved {
+    /// They are there already.
+    Same,
+    /// It holds saves of its own, which are played from now on.
+    Others,
+    /// The saves were copied there; the old ones stay where they were.
+    Copied,
+}
+/// The saves and backups get another place (`from` and `to`: the folder of the saves, that of the backups). Nothing that lies there is written over.
+pub fn move_to(from: (&Path, &Path), to: (&Path, &Path)) -> io::Result<Moved> {
+    let real = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    fn any(d: &Path) -> bool {
+        std::fs::read_dir(d).into_iter().flatten().flatten().any(|e| e.file_type().is_ok_and(|t| t.is_file()) || any(&e.path()))
+    }
+    if real(from.0) == real(to.0) {
+        return Ok(Moved::Same);
+    }
+    if any(to.0) {
+        return Ok(Moved::Others);
+    }
+    std::fs::create_dir_all(to.0)?;
+    if from.0.is_dir() {
+        copy_tree(from.0, to.0)?;
+    }
+    if from.1.is_dir() && !any(to.1) {
+        copy_tree(from.1, to.1)?;
+    }
+    Ok(Moved::Copied)
 }
 
 /// When the newest backup was made (by its folder's time).
@@ -341,6 +377,11 @@ mod tests {
         assert_eq!((found[0].1.as_str(), notes.len()), ("SAVEDATA0ShadowProgress4", 1));
         assert_eq!(bring(&found, "import", &saves, &bk, "20261224-050000").unwrap(), 1);
         assert_eq!(list(&mine).len(), 4);
+        // Another folder: copied where there is none yet, else left alone.
+        let (to, bk2) = (tmp.join("other").join("saves"), tmp.join("other").join("save-backups"));
+        assert_eq!(move_to((&saves, &bk), (&to, &bk2)).unwrap(), Moved::Copied);
+        assert_eq!((list(&own(&to)).len(), list(&mine).len(), backups(&bk2).len()), (4, 4, backups(&bk).len()));
+        assert_eq!((move_to((&saves, &bk), (&to, &bk2)).unwrap(), move_to((&saves, &bk), (&saves, &bk)).unwrap()), (Moved::Others, Moved::Same));
         let _ = std::fs::remove_dir_all(&tmp);
     }
     #[test]

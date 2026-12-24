@@ -1,0 +1,39 @@
+#version 460
+// The picture at another size: each point from the points around its place there, weighted as Catmull and Rom do it (sharper than straight lines between them), over as many
+// more of them as the picture is larger than what it goes into. What would be brighter or darker than the nearest ones around it isn't: no rims beside edges.
+#extension GL_EXT_samplerless_texture_functions : require
+#extension GL_EXT_nonuniform_qualifier : require
+#extension GL_EXT_shader_image_load_formatted : require
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 0) uniform texture2D images[];
+layout(set = 0, binding = 1) uniform writeonly image2D stores[];
+layout(push_constant) uniform Constants {
+    uint picture, to;
+    ivec2 from, size;
+};
+float weight(float x) {
+    x = abs(x);
+    return x < 1.0 ? (1.5 * x - 2.5) * x * x + 1.0 : x < 2.0 ? ((-0.5 * x + 2.5) * x - 4.0) * x + 2.0 : 0.0;
+}
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(p, size))) return;
+    vec2 k = vec2(from) / vec2(size), at = (vec2(p) + 0.5) * k - 0.5, wide = max(k, vec2(1.0));
+    ivec2 lo = ivec2(ceil(at - 2.0 * wide)), hi = ivec2(floor(at + 2.0 * wide));
+    vec3 sum = vec3(0.0), least = vec3(1e9), most = vec3(-1e9);
+    float all = 0.0;
+    for (int y = lo.y; y <= hi.y; y++) {
+        float v = weight((float(y) - at.y) / wide.y);
+        for (int x = lo.x; x <= hi.x; x++) {
+            float w = v * weight((float(x) - at.x) / wide.x);
+            vec3 c = texelFetch(images[picture], clamp(ivec2(x, y), ivec2(0), from - 1), 0).rgb;
+            sum += c * w;
+            all += w;
+            if (abs(float(x) - at.x) < wide.x && abs(float(y) - at.y) < wide.y) {
+                least = min(least, c);
+                most = max(most, c);
+            }
+        }
+    }
+    imageStore(stores[to], p, vec4(clamp(sum / all, least, most), 1.0));
+}

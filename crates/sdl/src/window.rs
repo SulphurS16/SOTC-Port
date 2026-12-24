@@ -112,13 +112,24 @@ pub struct Display {
     pub modes: Vec<Mode>,
 }
 
+/// The displays by name; of several of one name the second is "name (2)".
+pub fn names(all: &[Display]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for d in all {
+        let name = if d.name.trim().is_empty() { "Display".to_string() } else { d.name.trim().to_string() };
+        let n = all[..out.len()].iter().filter(|o| o.name == d.name).count();
+        out.push(if n == 0 { name } else { format!("{name} ({})", n + 1) });
+    }
+    out
+}
+
 pub struct Options<'a> {
     pub title: &'a str,
     pub size: (u32, u32),
     /// For tests on a PC somebody is using: never in front, never active, not on the taskbar. (What puts it behind the others is the system's own: `raw`.)
     pub quiet: bool,
     pub on_top: bool,
-    /// For pictures made by the processor (`picture`): it needs no graphics driver.
+    /// For pictures made by the processor (`picture`): it needs no graphics driver, and stays as large as it is.
     pub plain: bool,
 }
 
@@ -240,7 +251,7 @@ impl Window {
             for (n, v) in [("width", o.size.0 as i64), ("height", o.size.1 as i64), ("x", CENTRED), ("y", CENTRED)] {
                 (a.SetNumberProperty)(p, c(&format!("SDL.window.create.{n}")).as_ptr(), v);
             }
-            for (n, v) in [("hidden", true), ("vulkan", !o.plain), ("resizable", true), ("high_pixel_density", true), ("focusable", !o.quiet), ("utility", o.quiet), ("always_on_top", o.on_top && !o.quiet)] {
+            for (n, v) in [("hidden", true), ("vulkan", !o.plain), ("resizable", !o.plain), ("high_pixel_density", true), ("focusable", !o.quiet), ("utility", o.quiet), ("always_on_top", o.on_top && !o.quiet)] {
                 (a.SetBooleanProperty)(p, c(&format!("SDL.window.create.{n}")).as_ptr(), v);
             }
             let w = (a.CreateWindowWithProperties)(p);
@@ -271,10 +282,15 @@ impl Window {
             (self.sdl.api.RaiseWindow)(self.raw);
         }
     }
-    /// It gets no smaller than this (the desktop's units).
-    pub fn at_least(&self, w: u32, h: u32) {
+    /// Its picture's size from now on (pixels), in the middle of its display.
+    pub fn resize(&self, w: u32, h: u32) {
+        let d = self.density.get();
         // SAFETY: as above.
-        unsafe { (self.sdl.api.SetWindowMinimumSize)(self.raw, w as c_int, h as c_int) };
+        unsafe {
+            (self.sdl.api.SetWindowSize)(self.raw, (w as f32 / d).round() as c_int, (h as f32 / d).round() as c_int);
+            let centre = CENTRED as c_int | (self.sdl.api.GetDisplayForWindow)(self.raw) as c_int;
+            (self.sdl.api.SetWindowPosition)(self.raw, centre, centre);
+        }
     }
     /// A picture of ours (0xFFRRGGBB a point, rows from the top) as one of SDL's for the time of `f`.
     fn with(&self, px: &[u32], w: usize, h: usize, f: impl FnOnce(P)) {
@@ -659,4 +675,16 @@ pub mod keys {
     pub const DELETE: u16 = 76;
     pub const END: u16 = 77;
     pub const ENTER2: u16 = 88;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn displays_of_one_name_are_told_apart() {
+        let m = Mode { size: (1, 1), rate: 60.0 };
+        let d = |name: &str| Display { id: 1, name: name.into(), primary: false, at: (0, 0), size: (1, 1), desktop: m, now: m, modes: vec![] };
+        assert_eq!(names(&[d("A"), d("B"), d("A"), d("")]), ["A", "B", "A (2)", "Display"]);
+    }
 }

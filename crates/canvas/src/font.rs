@@ -25,6 +25,9 @@ impl Font {
         let font = fontdue::Font::from_bytes(file, fontdue::FontSettings::default()).map_err(str::to_string)?;
         Ok(Font { font, made: RefCell::default() })
     }
+    pub fn has(&self, c: char) -> bool {
+        self.font.lookup_glyph_index(c) != 0
+    }
     /// How far the pen goes over a text.
     pub fn width(&self, size: f32, text: &str) -> f32 {
         let (mut x, mut last) = (0.0, None);

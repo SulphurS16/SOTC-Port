@@ -212,6 +212,29 @@ fn find(path: &str) -> Option<Found> {
     None
 }
 
+/// All of a file of the title's archives, as it lies there.
+pub fn whole(path: &str) -> Option<Vec<u8>> {
+    match find(path)? {
+        Found::Ours(_, v) => Some(v.to_vec()),
+        Found::Archived(a, at, n) => {
+            let mut b = vec![0u8; n as usize];
+            fs::read_whole(&a.file, &mut b, at).then_some(b)
+        }
+    }
+}
+
+/// What the port has to say to a file the title opens: which language is played (its table of menu texts), and a menu font that lacks letters, which comes with them.
+fn noticed(path: &str) -> Option<Arc<Vec<u8>>> {
+    let name = path.rsplit('/').next()?;
+    if let Some(l) = name.strip_prefix("ui.").and_then(|n| n.strip_suffix(".ctxt")).filter(|l| *l != "global") {
+        if sotc_config::words::spoken() != l {
+            sotc_config::words::speak(l);
+            crate::info!("files: the title's texts are in '{l}', the port's in '{}'", sotc_config::words::spoken());
+        }
+    }
+    if name.starts_with("menu-default-") { crate::pcmenu::fonts::opened(path) } else { None }
+}
+
 static OPEN: Mutex<Option<HashMap<i32, Arc<Open>>>> = Mutex::new(None);
 fn next_handle() -> i32 {
     static N: AtomicI32 = AtomicI32::new(0x1000);
@@ -224,7 +247,12 @@ fn opened(h: i32) -> Option<Arc<Open>> {
 /// How the title opens a file: 1 to read, 2 to write, 4 at its end, 8 made if it isn't there, 0x10 emptied.
 fn open(path: &str, how: u32) -> Result<i32, i32> {
     COUNTS[0].fetch_add(1, Relaxed);
-    let o = match if how & 2 == 0 { find(path) } else { None } {
+    let theirs = if how & 2 == 0 { find(path) } else { None };
+    let theirs = match (theirs, noticed(path)) {
+        (Some(Found::Archived(a, ..) | Found::Ours(a, _)), Some(v)) => Some(Found::Ours(a, v)),
+        (t, _) => t,
+    };
+    let o = match theirs {
         Some(Found::Archived(a, at, n)) => {
             let found = SOON.lock().as_mut().and_then(|s| s.remove(&(a.handle, at)));
             let ahead = found.map(|s| {

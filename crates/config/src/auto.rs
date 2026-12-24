@@ -46,11 +46,11 @@ fn slower(h: &Hardware) -> f32 {
     }
 }
 
-/// The first settings file: the template with what was chosen for this PC, and a line that says so.
+/// The first settings file: the template with what was chosen for this PC, and a line that says so. (Of `summary` the card's name, which it begins with.)
 pub fn first_file<'a>(values: impl IntoIterator<Item = (&'a str, &'a str)>, summary: &str) -> String {
     let mut f = crate::kv::KvFile::parse(crate::settings::TEMPLATE);
     values.into_iter().for_each(|(k, v)| f.set(k, v));
-    format!("# Chosen for this PC at the first start: {summary}.\n{}", f.text()).replace("\r\n", "\n").replace('\n', "\r\n")
+    format!("# Chosen for this PC and its {}.\n{}", summary.split(" (").next().unwrap_or("graphics card"), f.text()).replace("\r\n", "\n").replace('\n', "\r\n")
 }
 
 /// The settings.txt values for the hardware (key, value), and a summary line.
