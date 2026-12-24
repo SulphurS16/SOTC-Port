@@ -420,7 +420,7 @@ fn unpack(loader: u64) {
     }
     let t = Instant::now();
     thread_local!(static ROOM_TO_WORK: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) });
-    let got = ROOM_TO_WORK.with_borrow_mut(|w| crate::pcmenu::oodle::decompress_to(from, n, to, long, way, w));
+    let got = copied(from, n, to, long).or_else(|| ROOM_TO_WORK.with_borrow_mut(|w| crate::pcmenu::oodle::decompress_to(from, n, to, long, way, w)));
     if got != Some(long) {
         // (Then the engine tries it itself, and says what is wrong.)
         WAITING.fetch_sub(room, Relaxed);
@@ -430,6 +430,16 @@ fn unpack(loader: u64) {
     count(4, t);
     WHOLE.fetch_add(long, Relaxed);
     READY.lock().get_or_insert_default().insert(loader, (to, long, room));
+}
+
+/// A file of the port's own, which only has to be copied to where the engine wants it (`bpdata::resource::ours`); how much that was.
+fn copied(from: u64, n: u64, to: u64, room: u64) -> Option<u64> {
+    // SAFETY: what the engine has read of a file, n bytes; and as much room for what is in it as its last word says.
+    unsafe {
+        let d = bpdata::resource::own_payload(std::slice::from_raw_parts(from as *const u8, n as usize)).filter(|d| d.len() as u64 <= room)?;
+        std::ptr::copy_nonoverlapping(d.as_ptr(), to as *mut u8, d.len());
+        Some(d.len() as u64)
+    }
 }
 
 /// The making of an object asks for memory to unpack into: there it is already.
@@ -480,7 +490,7 @@ extern "sysv64" fn unpacked(how: u64, from: u64, n: u64, to: u64, room: u64, loa
             return long;
         }
     }
-    let got = engine::<Unpack>(UNPACK)(how, from, n, to, room);
+    let got = copied(from, n, to, long.min(room)).unwrap_or_else(|| engine::<Unpack>(UNPACK)(how, from, n, to, room));
     count(8, t);
     WHOLE.fetch_add(got, Relaxed);
     got

@@ -78,13 +78,23 @@ pub fn stored(contents: &[u8], like: &Footer) -> Vec<u8> {
     out
 }
 
-/// The same, packed (zlib): for what the title takes as it lies in memory when it isn't, as no font or texture of its own is (2026-12-24: a stored font came out as black boxes, or as a
-/// crash).
-pub fn packed(contents: &[u8], like: &Footer) -> Vec<u8> {
-    assert!(contents.len() < 1 << 29);
-    let mut out = miniz_oxide::deflate::compress_to_vec_zlib(contents, 1);
-    out.extend_from_slice(&Footer { desc: ZLIB << 29 | contents.len() as u32, ..*like }.bytes());
+/// How the payload of `ours` begins.
+pub const OURS: &[u8; 8] = b"SOTCOURS";
+
+/// The same for a font or a texture. The title unpacks those into memory laid out for what is in them; what isn't packed it takes where it happens to lie, a picture's points off their
+/// boundary with it (2026-12-24: black boxes for letters), and its way with zlib tells the unpacker a length whose upper half is anything. So this says it is packed as the title's own
+/// file was, and whoever unpacks for it knows by the first bytes that it only has to be copied (`own_payload`; `native::loading`).
+pub fn ours(contents: &[u8], like: &Footer) -> Vec<u8> {
+    assert!(contents.len() < 1 << 29 && like.is_oodle());
+    let mut out = Vec::with_capacity(contents.len() + OURS.len() + FOOTER);
+    out.extend_from_slice(OURS);
+    out.extend_from_slice(contents);
+    out.extend_from_slice(&Footer { desc: like.storage() << 29 | contents.len() as u32, ..*like }.bytes());
     out
+}
+/// What is in such a payload.
+pub fn own_payload(payload: &[u8]) -> Option<&[u8]> {
+    payload.strip_prefix(OURS)
 }
 
 #[cfg(test)]
@@ -102,8 +112,9 @@ mod tests {
         assert_eq!((p, g.storage(), g.size(), g.fourcc, g.version), (&b"hello"[..], STORED, 5, *b"PRPG", 0x30));
         let never = |_: &[u8], _: usize, _: u32| -> Option<Vec<u8>> { None };
         assert_eq!(contents(&e, &never).unwrap().0, b"hello");
-        let e = packed(b"hello", &f);
-        assert_eq!((contents(&e, &never).unwrap().0, split(&e).unwrap().1.storage()), (b"hello".to_vec(), ZLIB));
+        let e = ours(b"hello", &f);
+        let (p, g) = split(&e).unwrap();
+        assert_eq!((own_payload(p), g.storage(), g.size(), own_payload(b"hello")), (Some(&b"hello"[..]), 3, 5, None));
         assert!(split(b"plain text, no footer at all").is_none());
     }
 }

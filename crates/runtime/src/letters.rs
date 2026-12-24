@@ -154,6 +154,10 @@ impl Font {
         }
         // Behind them which letter has which record.
         let n = word(table, at + 12).filter(|n| (100..=1 << 16).contains(n)).ok_or("no list of letters")? as usize;
+        // (The letters' own list says how long it is as well: the engine goes by that.)
+        if word(table, at + 16 + 2 * n) != Some(n as u32) {
+            return Err("as many letters as places for them aren't there".into());
+        }
         let mut glyphs = Vec::with_capacity(n);
         for k in 0..n {
             let place = half(table, at + 16 + 2 * k) as i16 as u16 as usize;

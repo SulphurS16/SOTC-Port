@@ -70,10 +70,10 @@ pub struct Texture {
 
 /// Textures of files are made without this many of their largest levels, those of 1024 texels and more a side, down to 512: for
 /// cards and PCs with less memory, and for test runs beside other programs (`SOTC_TEXTURE_DROP`; the idea from the owner's
-/// another port). For textures made from then on.
+/// another port). For textures made from then on. (Not those with every point written out, as the menus' letters: 2026-12-24, Japanese ones were smears.)
 pub static DROP: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 fn dropped(t: &sharp::Texture) -> u32 {
-    let (most, side) = (DROP.load(Relaxed), t.width.max(t.height));
+    let (most, side) = (if t.format().is_some_and(|f| f.is_block()) { DROP.load(Relaxed) } else { 0 }, t.width.max(t.height));
     (0..most.min(t.last_mip)).take_while(|n| side >> n >= 1024).count() as u32
 }
 

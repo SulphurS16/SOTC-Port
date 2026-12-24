@@ -88,7 +88,7 @@ fn whole(name: &str, language: &'static str) -> Result<([Arc<Vec<u8>>; 2], usize
     let fonts = system(language);
     let n = if fonts.is_empty() { 0 } else { add(&mut table, &mut picture, &wanted, &fonts)? };
     letters::for_language(language, &table, &picture);
-    Ok(([(table, foot), (picture, foot2)].map(|(d, f)| Arc::new(bpdata::resource::packed(&d, &f))), n))
+    Ok(([(table, foot), (picture, foot2)].map(|(d, f)| Arc::new(bpdata::resource::ours(&d, &f))), n))
 }
 
 fn word(d: &[u8], at: usize) -> u32 {
@@ -265,9 +265,9 @@ fn add(table: &mut Vec<u8>, picture: &mut Vec<u8>, wanted: &BTreeSet<char>, font
         return Err("its letters stand otherwise beside each other".into());
     }
     let n = word(table, lists + 12) as usize;
-    let (places, unknown) = (lists + 16, lists + 16 + 2 * n);
-    let codes = unknown + 4;
-    if n > count || codes + 4 * n > table.len() || word(table, codes + 4 * 0x20) != 0x20 || word(table, 8) as usize != table.len() - 12 {
+    let places = lists + 16;
+    let codes = places + 2 * n + 4;
+    if n > count || word(table, codes - 4) as usize != n || codes + 4 * n > table.len() || word(table, codes + 4 * 0x20) != 0x20 || word(table, 8) as usize != table.len() - 12 {
         return Err("the table isn't as expected".into());
     }
     let mut list: Vec<(u32, u16)> = (0..n).map(|i| (word(table, codes + 4 * i), half(table, places + 2 * i))).collect();
@@ -350,7 +350,7 @@ fn add(table: &mut Vec<u8>, picture: &mut Vec<u8>, wanted: &BTreeSet<char>, font
     let mut longer: Vec<u8> = table[lists..lists + 12].to_vec();
     longer.extend((list.len() as u32).to_le_bytes());
     list.iter().for_each(|l| longer.extend(l.1.to_le_bytes()));
-    longer.extend(&table[unknown..unknown + 4]);
+    longer.extend((list.len() as u32).to_le_bytes());
     list.iter().for_each(|l| longer.extend(l.0.to_le_bytes()));
     let rest = table[codes + 4 * n..].to_vec();
     table.truncate(lists);
