@@ -176,6 +176,15 @@ fn row(t: &Object, spec: &RowSpec, salt: &str) -> Result<Object, String> {
     Ok(r)
 }
 
+/// An entry more at the end of the main menu's list, made from its Settings' one.
+pub fn main_menu(s: &mut Scene, entry: &EntrySpec) -> Result<(), String> {
+    const LIST: &str = "MainMenuInner/MainMenuScreen/MenuItems";
+    let t = template(s, &format!("{LIST}/Options"))?.clone();
+    let e = row(&t, &RowSpec { name: entry.name.clone(), kind: RowKind::Button, label: entry.label.clone(), tooltip: None, hash: entry.event_hash }, "pcmenu/main")?;
+    s.find_mut(LIST).ok_or("no main menu list")?.children.push(e);
+    Ok(())
+}
+
 /// Adds the PC entry and pages to the title's Settings scene.
 pub fn build(s: &mut Scene, entry: &EntrySpec, pages: &[PageSpec]) -> Result<(), String> {
     let choice_t = template(s, "GameSettings/GameMenuScreen/MenuItems/ShowTutorials")?.clone();

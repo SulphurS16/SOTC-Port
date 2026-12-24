@@ -18,6 +18,11 @@ pub fn behind() -> bool {
     BEHIND.load(Ordering::Relaxed)
 }
 
+/// What is changed in the menus stays in this run: a test run writes no settings (`SOTC_PERSIST=1`: it does).
+pub fn keeps_settings() -> bool {
+    no_devices() && !std::env::var("SOTC_PERSIST").is_ok_and(|v| v == "1")
+}
+
 /// No keyboard, mouse or controller is read, no controller vibrates, nothing is heard.
 pub fn no_devices() -> bool {
     NO_DEVICES.load(Ordering::Relaxed)

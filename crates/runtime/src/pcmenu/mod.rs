@@ -30,6 +30,10 @@ pub const LANGUAGES: [&str; 23] = [
 ];
 
 const OPTIONS_SCENE: &str = "scripts/shadow/ui/_cmn/options.cgpr";
+const MAIN_SCENE: &str = "scripts/shadow/ui/_cmn/mainmenu.cgpr";
+/// The main menu's last entry, which ends the program: the words are the pause menu's own ("Quit Game", in every language).
+const QUIT: &str = "quit_game";
+const QUIT_LABEL: &str = "UI_RETURN_TO_TITLE_MENU";
 
 /// When a row's change takes effect.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -666,6 +670,8 @@ fn build() -> Menu {
         }
     }
     b.store = Store::Settings;
+    // (In the main menu, not on a page.)
+    b.action(QUIT, "Quit Game", "");
     let title = b.text("PC_TITLE".into(), "PC");
     let kbm_title = b.text("PC_TITLE_KBM".into(), "Keyboard and Mouse");
     let pad_title = b.text("PC_TITLE_CONTROLLER".into(), "Controller");
@@ -845,7 +851,7 @@ pub fn event(ev: u32) -> u64 {
     }
     if let Some(r) = actions(m).nth(ev as usize - m.pages.len()) {
         crate::info!("PC menu: {}", r.id);
-        saves::action(&r.id);
+        if r.id == QUIT { quit() } else { saves::action(&r.id) }
     }
     0
 }
@@ -1090,6 +1096,30 @@ fn build_scene(orig: &[u8]) -> Result<Vec<u8>, String> {
     Ok(bpdata::resource::stored(&out, &footer))
 }
 
+fn build_main(orig: &[u8]) -> Result<Vec<u8>, String> {
+    if !INSTALLED.load(std::sync::atomic::Ordering::Relaxed) {
+        return Err("the hooks are not in".into());
+    }
+    let (dec, footer) = bpdata::resource::contents(orig, &|p, n, k| oodle::decompress(p, n, k))?;
+    let mut s = bpdata::scene::Scene::parse(&dec)?;
+    scene::main_menu(&mut s, &scene::EntrySpec { name: "PCQuitGame".into(), label: QUIT_LABEL.into(), event_hash: action_hash(QUIT) })?;
+    crate::info!("PC menu: {MAIN_SCENE}: Quit Game");
+    Ok(bpdata::resource::stored(&s.to_bytes(), &footer))
+}
+
+/// The game's own end of the program: asked first where there is a picture to ask in.
+fn quit() {
+    if !crate::ask::can() {
+        return crate::gpu::vk::window::close();
+    }
+    let mut b = crate::ask::empty();
+    crate::ask::answers(&mut b, String::new(), true);
+    b.title = hooks::game_text(QUIT_LABEL).unwrap_or_else(|| "Quit Game".into());
+    b.at = 1;
+    b.done = Box::new(|a| if a == Some(0) { crate::gpu::vk::window::close() });
+    crate::ask::open(b);
+}
+
 pub fn enabled() -> bool {
     !std::env::var("SOTC_PCMENU").is_ok_and(|v| v == "0")
 }
@@ -1130,4 +1160,5 @@ pub fn init() {
         );
     }
     vpak::register(OPTIONS_SCENE, Box::new(build_scene));
+    vpak::register(MAIN_SCENE, Box::new(build_main));
 }

@@ -176,6 +176,26 @@ fn user_root(user: i32, title: *const u8) -> PathBuf {
     root().join(format!("{user}")).join(t)
 }
 
+/// What a save says of itself, for a list the player chooses from.
+pub struct Described {
+    pub title: String,
+    pub sub_title: String,
+    pub detail: String,
+    /// When it was written, in seconds since 1970.
+    pub time: i64,
+    pub icon: Vec<u8>,
+}
+/// None: there is no such save.
+pub fn describe(user: i32, title: *const u8, dir_name: &str) -> Option<Described> {
+    let dir = user_root(user, title).join(dir_name);
+    if !valid_dir_name(dir_name) || !dir.is_dir() {
+        return None;
+    }
+    let p = read_save_param(&dir);
+    let text = |b: &[u8]| String::from_utf8_lossy(&b[..b.iter().position(|c| *c == 0).unwrap_or(b.len())]).into_owned();
+    Some(Described { title: text(&p.title), sub_title: text(&p.sub_title), detail: text(&p.detail), time: p.mtime, icon: std::fs::read(dir.join("sce_sys").join("icon0.png")).unwrap_or_default() })
+}
+
 fn valid_dir_name(s: &str) -> bool {
     !s.is_empty() && s.len() < 32 && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
 }

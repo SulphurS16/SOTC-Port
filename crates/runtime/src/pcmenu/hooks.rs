@@ -27,6 +27,10 @@ const EVENT_NEXT: u64 = 0x49f38d;
 /// Display page past loading the name (rdx = the page's name, rbx = rbp-5a8h,
 /// r8 = [[rbx+10h]+2054f0h]) and its default.
 const EVENT_SWITCH: (u64, &[u8]) = (0x4cd9fc, &[0x8B, 0x43, 0x08, 0x83, 0xC0, 0xFD]);
+/// The main menu's (0x4ad760, `HandleUIEvent`; `mov eax,[rbx+8]; add eax,-6`), and its default, which finds the stack's guard through rdx.
+const MAIN_SWITCH: (u64, &[u8]) = (0x4ad78b, &[0x8B, 0x43, 0x08, 0x83, 0xC0, 0xFA]);
+const MAIN_DEFAULT: u64 = 0x4ae4d4;
+const GUARD: u64 = 0x15fe518;
 const OPEN_PAGE: u64 = 0x4ce537;
 const EVENT_DEFAULT: u64 = 0x4cf084;
 /// The options' apply ({option, value} at rsi = rbx): `mov r12d,[rbx]; mov
@@ -57,6 +61,31 @@ const LOOKUP_TEXT: u64 = 0xa2eee0;
 /// hash): `super::REDIRECTS` turns a hidden trophy's keys into its shown
 /// texts' (every text of the title's goes through it, so the pairs are few).
 const LOOKUP: (u64, &[u8]) = (LOOKUP_TEXT, &[0x55, 0x48, 0x89, 0xE5, 0x41, 0x57]);
+
+/// A text of the game's own by its key, in the language it is played in, up to what stands for a button's picture or a colour (between `#`s). On a thread of the game's.
+pub fn game_text(key: &str) -> Option<String> {
+    let base = crate::native::game();
+    if base == 0 {
+        return None;
+    }
+    // SAFETY: the object the game makes at its start, and its own lookup; the texts end in 0 and stay.
+    let t = unsafe {
+        let o = *((base + LOCALISATION) as *const u64);
+        if o == 0 {
+            return None;
+        }
+        let f: extern "sysv64" fn(u64, u32) -> u64 = std::mem::transmute(base + LOOKUP_TEXT);
+        let p = f(o, bpdata::ctxt::fnv1a(key));
+        // (Its answer: where the text lies, and how long it is; for a key it doesn't know, an empty one of its own.)
+        let p = if p < 0x10000 { 0 } else { *(p as *const u64) };
+        if p < 0x10000 {
+            return None;
+        }
+        std::ffi::CStr::from_ptr(p as *const _).to_string_lossy().into_owned()
+    };
+    let t = t.split('#').next().unwrap_or("").trim().to_string();
+    (!t.is_empty()).then_some(t)
+}
 
 extern "sysv64" fn option_for_hash(h: u32) -> i32 {
     super::option_for_hash(h).map_or(-1, |i| (OPTION_BASE + i) as i32)
@@ -169,6 +198,29 @@ fn event_code(at: u64, base: u64) -> Result<Vec<u8>, String> {
     jump_abs(&mut a, base + OPEN_PAGE)?;
     a.set_label(&mut done).map_err(ef)?;
     jump_abs(&mut a, base + EVENT_DEFAULT)?;
+    a.set_label(&mut not_ours).map_err(ef)?;
+    a.nop().map_err(ef)?;
+    a.assemble(at).map_err(ef)
+}
+
+/// One of the port's entries in the main menu was chosen.
+extern "sysv64" fn main_event(ev: u32) {
+    super::event(ev - EVENT_BASE);
+}
+fn main_code(at: u64, base: u64) -> Result<Vec<u8>, String> {
+    use iced_x86::code_asm::*;
+    let mut a = Asm::new(64).map_err(ef)?;
+    let mut not_ours = a.create_label();
+    a.mov(eax, dword_ptr(rbx + 8)).map_err(ef)?;
+    a.cmp(eax, EVENT_BASE as i32).map_err(ef)?;
+    a.jb(not_ours).map_err(ef)?;
+    a.cmp(eax, (EVENT_BASE + 0x100) as i32).map_err(ef)?;
+    a.jae(not_ours).map_err(ef)?;
+    a.mov(edi, eax).map_err(ef)?;
+    call_aligned(&mut a, main_event as usize as u64)?;
+    a.mov(rdx, base + GUARD).map_err(ef)?;
+    a.mov(rdx, qword_ptr(rdx)).map_err(ef)?;
+    jump_abs(&mut a, base + MAIN_DEFAULT)?;
     a.set_label(&mut not_ours).map_err(ef)?;
     a.nop().map_err(ef)?;
     a.assemble(at).map_err(ef)
@@ -320,6 +372,7 @@ pub fn install(p: &mut Patcher) -> Result<(), String> {
     p.detour(ROW_SEARCH.0, ROW_SEARCH.1, |t| search_code(t, option_for_hash as usize as u64, base + ROW_NEXT))?;
     p.detour(EVENT_SEARCH.0, EVENT_SEARCH.1, |t| search_code(t, event_for_hash as usize as u64, base + EVENT_NEXT))?;
     p.detour(EVENT_SWITCH.0, EVENT_SWITCH.1, |t| event_code(t, base))?;
+    p.detour(MAIN_SWITCH.0, MAIN_SWITCH.1, |t| main_code(t, base))?;
     p.detour(APPLY.0, APPLY.1, |t| apply_code(t, base))?;
     p.detour(TEXT.0, TEXT.1, |t| text_code(t, base))?;
     p.detour(VALUE.0, VALUE.1, value_code)?;

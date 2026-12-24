@@ -37,6 +37,12 @@ static WINDOW: OnceLock<Window> = OnceLock::new();
 pub static CLOSED: AtomicBool = AtomicBool::new(false);
 /// The game is the active app (WM_ACTIVATEAPP).
 static ACTIVE: AtomicBool = AtomicBool::new(false);
+/// As if the player had closed the window.
+pub fn close() {
+    if let Some(w) = WINDOW.get() {
+        unsafe { PostMessageW(w.hwnd as HWND, WM_CLOSE, 0, 0) };
+    }
+}
 /// The game's window is the one in front.
 pub fn in_front() -> bool {
     ACTIVE.load(Ordering::Relaxed)

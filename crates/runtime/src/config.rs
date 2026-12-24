@@ -178,9 +178,9 @@ pub fn dialogs() -> bool {
 }
 
 /// Rewrites one setting in settings.txt, e.g. the display mode after
-/// Alt+Enter (not in safe mode).
+/// Alt+Enter (not in safe mode, nor by a test run).
 pub fn persist(key: &str, value: &str) {
-    if safe_mode() {
+    if safe_mode() || crate::testrun::keeps_settings() {
         return;
     }
     let Some(p) = try_paths() else { return };

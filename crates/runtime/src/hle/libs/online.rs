@@ -236,22 +236,6 @@ sysv! {
     }
 
     // ---- Dialogs
-    fn sceMsgDialogOpen(param: *const u8) -> i32 {
-        if !param.is_null() {
-            let mode = *(param.add(0x38) as *const i32);
-            let user = *(param.add(0x40) as *const u64);
-            let sys = *(param.add(0x50) as *const u64);
-            if mode == 1 && user != 0 {
-                let msg = *((user + 8) as *const u64) as *const u8;
-                crate::info!("MsgDialog (user message): {}", cstr(msg));
-            } else if mode == 3 && sys != 0 {
-                crate::info!("MsgDialog (system message type {})", *(sys as *const i32));
-            } else {
-                crate::info!("MsgDialog mode {mode}");
-            }
-        }
-        0
-    }
     fn sceNpProfileDialogGetResult(result: *mut u8) -> i32 {
         if !result.is_null() { std::ptr::write_bytes(result, 0, 4); }
         0
@@ -405,9 +389,6 @@ fixed! {
     sceSslTerm => 0,
     // Dialogs
     sceCommonDialogInitialize => 0,
-    sceMsgDialogInitialize => 0,
-    sceMsgDialogUpdateStatus => DIALOG_FINISHED,
-    sceMsgDialogTerminate => 0,
     sceNpProfileDialogInitialize => 0,
     sceNpProfileDialogOpen => 0,
     sceNpProfileDialogUpdateStatus => DIALOG_FINISHED,
@@ -485,7 +466,6 @@ pub fn register(r: &mut Registry) {
     ]);
     reg!(r, "libSceSsl", [sceSslInit, sceSslTerm]);
     reg!(r, "libSceCommonDialog", [sceCommonDialogInitialize]);
-    reg!(r, "libSceMsgDialog", [sceMsgDialogInitialize, sceMsgDialogOpen, sceMsgDialogUpdateStatus, sceMsgDialogTerminate]);
     reg!(r, "libSceNpProfileDialog", [
         sceNpProfileDialogInitialize, sceNpProfileDialogOpen, sceNpProfileDialogUpdateStatus,
         sceNpProfileDialogGetResult, sceNpProfileDialogTerminate,

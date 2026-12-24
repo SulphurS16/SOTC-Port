@@ -13,6 +13,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 const DIALOG_NONE: u32 = 0;
 const DIALOG_INITIALIZED: u32 = 1;
+const DIALOG_RUNNING: u32 = 2;
 const DIALOG_FINISHED: u32 = 3;
 const ERR_NOT_INITIALIZED: i32 = 0x80B8_0003u32 as i32;
 const ERR_NOT_FINISHED: i32 = 0x80B8_0005u32 as i32;
@@ -53,16 +54,6 @@ sysv! {
 
     // ---- Common dialogs
     fn sceCommonDialogIsUsed() -> i32 { 0 }
-    fn sceMsgDialogClose() -> i32 { 0 }
-    /// {mode u32, result u32, buttonId u32, reserved[32]}
-    fn sceMsgDialogGetResult(result: *mut u32) -> i32 {
-        if result.is_null() { return ERR_ARG_NULL; }
-        std::ptr::write_bytes(result as *mut u8, 0, 44);
-        *result.add(1) = 0; // OK
-        *result.add(2) = 1; // OK / YES
-        crate::info!("sceMsgDialogGetResult -> OK/YES (auto-answered: no dialog UI)");
-        0
-    }
     fn sceErrorDialogInitialize() -> i32 {
         ERROR_DIALOG.store(DIALOG_INITIALIZED, Ordering::Relaxed);
         0
@@ -75,14 +66,25 @@ sysv! {
     fn sceErrorDialogOpen(param: *const i32) -> i32 {
         if ERROR_DIALOG.load(Ordering::Relaxed) == DIALOG_NONE { return ERR_NOT_INITIALIZED; }
         if param.is_null() { return ERR_ARG_NULL; }
-        crate::warn!("system error dialog requested by the title: error code {:#010x} (auto-dismissed: no dialog UI)", *param.add(2) as u32);
+        let code = *param.add(2) as u32;
+        crate::warn!("system error dialog requested by the title: error code {code:#010x}");
         ERROR_DIALOG.store(DIALOG_FINISHED, Ordering::Relaxed);
+        if crate::ask::can() {
+            let mut b = crate::ask::empty();
+            crate::ask::answers(&mut b, format!("Something went wrong (error {code:#010x})."), false);
+            b.done = Box::new(|_| ERROR_DIALOG.store(DIALOG_FINISHED, Ordering::Relaxed));
+            ERROR_DIALOG.store(DIALOG_RUNNING, Ordering::Relaxed);
+            if !crate::ask::open(b) { ERROR_DIALOG.store(DIALOG_FINISHED, Ordering::Relaxed); }
+        }
         0
     }
     fn sceErrorDialogUpdateStatus() -> u32 { ERROR_DIALOG.load(Ordering::Relaxed) }
     fn sceErrorDialogClose() -> i32 {
-        if ERROR_DIALOG.load(Ordering::Relaxed) == DIALOG_NONE { return ERR_NOT_INITIALIZED; }
-        ERROR_DIALOG.store(DIALOG_FINISHED, Ordering::Relaxed);
+        match ERROR_DIALOG.swap(DIALOG_FINISHED, Ordering::Relaxed) {
+            DIALOG_NONE => { ERROR_DIALOG.store(DIALOG_NONE, Ordering::Relaxed); return ERR_NOT_INITIALIZED; }
+            DIALOG_RUNNING => crate::ask::close(),
+            _ => {}
+        }
         0
     }
 
@@ -234,7 +236,6 @@ pub fn register(r: &mut Registry) {
     reg!(r, "libSceDiscMap", [sceDiscMapIsRequestOnHDD]);
     r.func_nid("libSceDiscMap", "fJgP+wqifno", "sceDiscMap_fJgP+wqifno", sceDiscMap_fJgP as *const () as usize as u64);
     reg!(r, "libSceCommonDialog", [sceCommonDialogIsUsed]);
-    reg!(r, "libSceMsgDialog", [sceMsgDialogClose, sceMsgDialogGetResult]);
     reg!(r, "libSceErrorDialog", [
         sceErrorDialogInitialize, sceErrorDialogTerminate, sceErrorDialogOpen, sceErrorDialogUpdateStatus,
         sceErrorDialogClose,

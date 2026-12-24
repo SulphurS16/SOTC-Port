@@ -15,6 +15,7 @@ mod queueprobe;
 mod sparseprobe;
 mod achievements;
 mod quality;
+mod ask;
 mod audio;
 mod compile_bench;
 mod selftest;
@@ -521,6 +522,8 @@ fn poll_control(path: &Path, offset: &mut u64) {
             }
             // `pad plug|press|move|unplug ...`: a controller that isn't there (`controllers`).
             "pad" => controllers::command(&parts.by_ref().collect::<Vec<_>>()),
+            // `ask on|off|try`: the player is asked in a test run too, or a question to try (`ask`).
+            "ask" => ask::command(&parts.by_ref().collect::<Vec<_>>()),
             "prompts" => prompts::command(parts.next().unwrap_or("")),
             // `focus on|off|auto`: as if the window were in front, or another one (`focus`).
             "focus" => focus::pretend(parts.next().unwrap_or("")),

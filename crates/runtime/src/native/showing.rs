@@ -220,7 +220,11 @@ fn into(chain: &Swapchain, index: usize, picture: &Arc<Image>, entry: u32, betwe
     // (Sharpening: the picture through the presenter's pass into an image of ours, which is shown instead.)
     let sharpened = sharpen(&mut c, picture, entry);
     let shown = sharpened.as_ref().unwrap_or(picture);
-    c.blit(shown, &a, to, &b, true);
+    // (What the port asks the player lies over it.)
+    let asked = asked(&mut c, shown);
+    c.blit(asked.as_ref().unwrap_or(shown), &a, to, &b, true);
+    // (The mouse's pointer is told where the picture lies.)
+    *crate::gpu::vk::present::LAST_DST.lock() = ((x as i32, y as i32, (x + dw) as i32, (y + dh) as i32), (chain.width, chain.height));
     // (Test runs watch their own pictures: as they are, whatever the window's size.)
     if super::watching::on() {
         super::watching::take(&mut c, shown, between);
@@ -403,104 +407,174 @@ pub fn status() -> String {
 /// in its table mode (`gcn::translate::kernels::present_post_table_cs`: AMD's contrast-adaptive sharpening), into an image of
 /// ours with an entry of the table; None when off or not possible.
 fn sharpen(c: &mut Commands, picture: &Arc<Image>, entry: u32) -> Option<Arc<Image>> {
-    struct Pass {
-        pipeline: gnm::gpu::Pipeline,
-        out: Option<(Arc<Image>, gnm::gpu::View, u32)>,
-        /// Plain views of the pictures (the game's entries show them through its swizzle; the blit takes them as they lie),
-        /// with their entries: (the image, its view, the entry).
-        seen: Vec<(Arc<Image>, gnm::gpu::View, u32)>,
-    }
     static PASS: Mutex<Option<Option<Pass>>> = Mutex::new(None);
     let k = crate::gpu::vk::post::sharpness();
     if !(k > 0.0) || entry == u32::MAX {
         return None;
     }
-    let g = core().g;
+    let mut p = PASS.lock();
+    let p = p.get_or_insert_with(|| Pass::new("sharpening", &gcn::translate::kernels::present_post_table_cs())).as_mut()?;
+    let (pw, ph) = (picture.desc.width, picture.desc.height);
+    let (entry, to) = (p.entry(picture)?, p.room(c, pw, ph)?);
+    c.buffers(Access::All, Access::Storage);
+    c.barriers();
+    let words = [pw, ph, k.to_bits(), 0, 0, 0, 0, 0f32.to_bits(), 0f32.to_bits(), entry, to.1, entry];
+    c.compute(&p.pipeline, &words, pw.div_ceil(8), ph.div_ceil(8), 1);
+    c.buffers(Access::Storage, Access::CopyFrom);
+    c.barriers();
+    Some(to.0)
+}
+
+/// The picture with what the port asks the player over it (`crate::ask`), in an image of ours; None: nothing is asked, or it isn't possible.
+fn asked(c: &mut Commands, picture: &Arc<Image>) -> Option<Arc<Image>> {
+    struct Words {
+        image: Arc<Image>,
+        _view: gnm::gpu::View,
+        entry: gnm::gpu::Slots,
+        turn: u32,
+        buffer: Buffer,
+    }
+    static PASS: Mutex<Option<Option<Pass>>> = Mutex::new(None);
+    static WORDS: Mutex<Option<Words>> = Mutex::new(None);
+    let (pw, ph) = (picture.desc.width, picture.desc.height);
+    let (seen, part) = crate::ask::seen(pw, ph)?;
     let mut p = PASS.lock();
     let p = p
         .get_or_insert_with(|| {
-            let made = g.module(&gcn::translate::kernels::present_post_table_cs()).and_then(|m| g.compute(&m, 0));
-            match made {
-                Ok(pipeline) => Some(Pass { pipeline, out: None, seen: Vec::new() }),
-                Err(e) => {
-                    crate::warn!("native: no sharpening: {e}");
-                    None
-                }
-            }
+            let words: Vec<u32> = include_bytes!("programs/asked.spv").chunks_exact(4).map(|b| u32::from_le_bytes(b.try_into().unwrap())).collect();
+            Pass::new("questions in the picture", &words)
         })
         .as_mut()?;
-    let (pw, ph) = (picture.desc.width, picture.desc.height);
-    if p.out.as_ref().is_none_or(|o| (o.0.desc.width, o.0.desc.height) != (pw, ph)) {
+    let (entry, to) = (p.entry(picture)?, p.room(c, pw, ph)?);
+    let g = core().g;
+    let mut words = WORDS.lock();
+    if words.as_ref().is_none_or(|w| (w.image.desc.width, w.image.desc.height) != (pw, ph)) {
         use gnm::gpu::{ImageDesc, ImageKind, ViewDesc, ViewKind, usage};
-        let d = ImageDesc { kind: ImageKind::D2, format: gnm::gpu::Format::RGBA8, width: pw, height: ph, depth: 1, layers: 1, mips: 1, samples: 1, usage: usage::STORAGE | usage::SAMPLED, cube: false };
-        let made = (|| -> Result<_, String> {
-            let i = Arc::new(g.image(&d)?);
-            let v = g.view(&i, &ViewDesc { kind: ViewKind::D2, format: gnm::gpu::Format::RGBA8, mip: 0, mips: 1, layer: 0, layers: 1, stencil: false, swizzle: gnm::gpu::IDENTITY, usage: usage::STORAGE })?;
-            let at = match &p.out {
-                Some(o) => o.2,
-                None => g.slots(1)?.first,
-            };
-            g.put(&[(at, &v, true)]);
-            Ok((i, v, at))
+        let made = (|| -> Result<Words, String> {
+            let image = Arc::new(g.image(&ImageDesc { kind: ImageKind::D2, format: gnm::gpu::Format::RGBA8, width: pw, height: ph, depth: 1, layers: 1, mips: 1, samples: 1, usage: usage::SAMPLED, cube: false })?);
+            let view = g.view(&image, &ViewDesc { kind: ViewKind::D2, format: gnm::gpu::Format::RGBA8, mip: 0, mips: 1, layer: 0, layers: 1, stencil: false, swizzle: gnm::gpu::IDENTITY, usage: usage::SAMPLED })?;
+            let entry = g.slots(1)?;
+            g.put(&[(entry.first, &view, false)]);
+            Ok(Words { image, _view: view, entry, turn: !seen.turn, buffer: g.staging_buffer((pw * ph * 4) as u64)? })
         })();
         match made {
-            // (The old image may still be read by frames in flight: kept a little.)
-            Ok(o) => {
-                if let Some(old) = p.out.replace(o) {
-                    std::thread::spawn(move || {
-                        std::thread::sleep(Duration::from_secs(1));
-                        drop(old);
-                    });
+            Ok(w) => {
+                if let Some(old) = words.replace(w) {
+                    later(old);
                 }
             }
             Err(e) => {
-                crate::warn!("native: no sharpening: {e}");
+                crate::warn!("native: no questions in the picture: {e}");
                 return None;
             }
         }
     }
-    // The picture's own entry, without the swizzle (the two pictures the engine hands over in turn, and one more).
-    let entry = match p.seen.iter().find(|x| Arc::ptr_eq(&x.0, picture)) {
-        Some(x) => x.2,
-        None => {
-            use gnm::gpu::{ViewDesc, ViewKind, usage};
-            let v = g.view(picture, &ViewDesc { kind: ViewKind::D2, format: picture.desc.format, mip: 0, mips: 1, layer: 0, layers: 1, stencil: false, swizzle: gnm::gpu::IDENTITY, usage: usage::SAMPLED });
-            let v = match v {
-                Ok(v) => v,
-                Err(e) => {
-                    crate::warn!("native: no sharpening: {e}");
-                    return None;
-                }
-            };
-            let at = if p.seen.len() < 3 {
-                match g.slots(1) {
-                    Ok(s) => s.first,
-                    Err(_) => return None,
-                }
-            } else {
-                // (A fourth picture: the oldest one's entry, a second after it was last asked for at the earliest.)
-                let old = p.seen.remove(0);
-                let at = old.2;
-                std::thread::spawn(move || {
-                    std::thread::sleep(Duration::from_secs(1));
-                    drop(old);
-                });
-                at
-            };
-            g.put(&[(at, &v, false)]);
-            p.seen.push((picture.clone(), v, at));
-            at
-        }
-    };
-    let _ = entry;
-    let (out, _, at) = p.out.as_ref()?;
+    let w = words.as_mut()?;
+    if w.turn != seen.turn {
+        // (A buffer of its own for every change: the last one may still be read.)
+        let b = g.staging_buffer((pw * ph * 4) as u64).ok()?;
+        // SAFETY: mapped, new, as large as the picture.
+        unsafe { std::ptr::copy_nonoverlapping(seen.px.as_ptr(), b.ptr(), seen.px.len()) };
+        c.buffers(Access::All, Access::CopyTo);
+        c.image(&w.image, Access::Nothing, Access::CopyTo);
+        c.barriers();
+        c.copy_to_image(&b, 0, 0, 0, &w.image, &Region { mip: 0, layer: 0, layers: 1, offset: [0; 3], size: [pw, ph, 1] }, false);
+        later(std::mem::replace(&mut w.buffer, b));
+        w.turn = seen.turn;
+    }
     c.buffers(Access::All, Access::Storage);
+    c.buffers(Access::CopyTo, Access::Storage);
     c.barriers();
-    let words = [pw, ph, k.to_bits(), 0, 0, 0, 0, 0f32.to_bits(), 0f32.to_bits(), entry, *at, entry];
-    c.compute(&p.pipeline, &words, pw.div_ceil(8), ph.div_ceil(8), 1);
+    c.compute(&p.pipeline, &[entry, w.entry.first, to.1, part.to_bits(), pw, ph], pw.div_ceil(8), ph.div_ceil(8), 1);
     c.buffers(Access::Storage, Access::CopyFrom);
     c.barriers();
-    Some(out.clone())
+    Some(to.0)
+}
+
+/// Let go when frames in flight are over for certain.
+fn later<T: Send + 'static>(old: T) {
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_secs(1));
+        drop(old);
+    });
+}
+
+/// A program over the finished picture that writes into an image of ours.
+struct Pass {
+    what: &'static str,
+    pipeline: gnm::gpu::Pipeline,
+    /// (Entries of the card's table are held as long as they are used: given back at once, as until 2026-12-24, they became a texture's of the game's that was loaded
+    /// later, and the picture was written over that.)
+    out: Option<(Arc<Image>, gnm::gpu::View, gnm::gpu::Slots)>,
+    /// Plain views of the pictures (the game's entries show them through its swizzle; the blit takes them as they lie),
+    /// with their entries: (the image, its view, the entry).
+    seen: Vec<(Arc<Image>, gnm::gpu::View, gnm::gpu::Slots)>,
+}
+impl Pass {
+    fn new(what: &'static str, words: &[u32]) -> Option<Pass> {
+        let g = core().g;
+        match g.module(words).and_then(|m| g.compute(&m, 0)) {
+            Ok(pipeline) => Some(Pass { what, pipeline, out: None, seen: Vec::new() }),
+            Err(e) => {
+                crate::warn!("native: no {what}: {e}");
+                None
+            }
+        }
+    }
+    /// The image it writes, so large, and its entry.
+    fn room(&mut self, c: &mut Commands, pw: u32, ph: u32) -> Option<(Arc<Image>, u32)> {
+        let g = core().g;
+        if self.out.as_ref().is_none_or(|o| (o.0.desc.width, o.0.desc.height) != (pw, ph)) {
+            use gnm::gpu::{ImageDesc, ImageKind, ViewDesc, ViewKind, usage};
+            let d = ImageDesc { kind: ImageKind::D2, format: gnm::gpu::Format::RGBA8, width: pw, height: ph, depth: 1, layers: 1, mips: 1, samples: 1, usage: usage::STORAGE | usage::SAMPLED, cube: false };
+            let made = (|| -> Result<_, String> {
+                let i = Arc::new(g.image(&d)?);
+                let v = g.view(&i, &ViewDesc { kind: ViewKind::D2, format: gnm::gpu::Format::RGBA8, mip: 0, mips: 1, layer: 0, layers: 1, stencil: false, swizzle: gnm::gpu::IDENTITY, usage: usage::STORAGE })?;
+                let at = g.slots(1)?;
+                g.put(&[(at.first, &v, true)]);
+                Ok((i, v, at))
+            })();
+            match made {
+                // (The old image may still be read by frames in flight: kept a little.)
+                Ok(o) => {
+                    c.image(&o.0, Access::Nothing, Access::Storage);
+                    if let Some(old) = self.out.replace(o) {
+                        later(old);
+                    }
+                }
+                Err(e) => {
+                    crate::warn!("native: no {}: {e}", self.what);
+                    return None;
+                }
+            }
+        }
+        self.out.as_ref().map(|o| (o.0.clone(), o.2.first))
+    }
+    /// The picture's own entry, without the swizzle (the two pictures the engine hands over in turn, and one more).
+    fn entry(&mut self, picture: &Arc<Image>) -> Option<u32> {
+        if let Some(x) = self.seen.iter().find(|x| Arc::ptr_eq(&x.0, picture)) {
+            return Some(x.2.first);
+        }
+        use gnm::gpu::{ViewDesc, ViewKind, usage};
+        let g = core().g;
+        let v = g.view(picture, &ViewDesc { kind: ViewKind::D2, format: picture.desc.format, mip: 0, mips: 1, layer: 0, layers: 1, stencil: false, swizzle: gnm::gpu::IDENTITY, usage: usage::SAMPLED });
+        let v = match v {
+            Ok(v) => v,
+            Err(e) => {
+                crate::warn!("native: no {}: {e}", self.what);
+                return None;
+            }
+        };
+        // (A fourth picture: the oldest one goes, a second after it was last asked for at the earliest.)
+        if self.seen.len() >= 3 {
+            later(self.seen.remove(0));
+        }
+        let at = g.slots(1).ok()?;
+        g.put(&[(at.first, &v, false)]);
+        let n = at.first;
+        self.seen.push((picture.clone(), v, at));
+        Some(n)
+    }
 }
 
 /// The performance overlay (`crate::overlay`), new twice a second, in the top left corner of the window's image.

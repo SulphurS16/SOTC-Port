@@ -61,6 +61,11 @@ fn core() -> &'static gnm::Core {
     CORE.get().expect("the native renderer isn't started")
 }
 /// This renderer's device, where it is the one that draws.
+/// Where the game's program lies (0: not yet).
+pub fn game() -> u64 {
+    patch::base()
+}
+
 pub fn card() -> Option<&'static gnm::gpu::Gpu> {
     CORE.get().map(|c| c.g)
 }

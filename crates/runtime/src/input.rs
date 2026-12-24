@@ -368,7 +368,7 @@ pub fn bindings() -> std::sync::Arc<Bindings> {
 /// in safe mode).
 pub fn set_bindings(b: Bindings) {
     crate::gpu::vk::window::RELEASE_KEY.store(b.release_key as u32, std::sync::atomic::Ordering::Relaxed);
-    if !crate::config::safe_mode() {
+    if !crate::config::safe_mode() && !crate::testrun::keeps_settings() {
         if let Some(p) = crate::config::try_paths() {
             if let Err(e) = b.save(&p.input_file()) {
                 crate::warn!("input: saving {}: {e}", p.input_file().display());
@@ -584,9 +584,14 @@ fn keyboard_mouse(st: &mut PadState, mut photo: u32) {
     }
     // The pointer in menus (`pcmenu::pointer`): the cursor shown and free
     // while a menu is open, the row under it selected, a click confirming.
-    let pointer = menu_mouse(&s) && in_menu && crate::pcmenu::enabled();
+    let asked = crate::ask::is_open();
+    let pointer = menu_mouse(&s) && (asked || in_menu && crate::pcmenu::enabled());
     window::set_pointer_mode(pointer);
-    if pointer {
+    if pointer && asked {
+        let (point, left, right) = window::pointer_state();
+        let (_, _, wheel) = window::take_mouse();
+        crate::ask::point(point, left, right, wheel.signum() as i32);
+    } else if pointer {
         let (point, left, right) = window::pointer_state();
         st.buttons |= crate::pcmenu::pointer::buttons(point, left);
         if right {
@@ -603,16 +608,17 @@ fn keyboard_mouse(st: &mut PadState, mut photo: u32) {
     // Mouse buttons pressed in a menu stay menu input until released (and
     // buttons held from play stay play input).
     m.menu_buttons &= buttons;
-    if menu_mouse(&s) && in_menu {
+    if menu_mouse(&s) && (in_menu || asked) {
         m.menu_buttons |= buttons & !m.prev_buttons;
     }
     m.prev_buttons = buttons;
     let menu_buttons = m.menu_buttons;
     let wheel_menu = m.wheel_menu;
-    if menu_buttons & 1 != 0 {
+    // (What the port asks has the mouse to itself: `ask::point`.)
+    if menu_buttons & 1 != 0 && !asked {
         st.buttons |= BTN_CROSS;
     }
-    if menu_buttons & 2 != 0 {
+    if menu_buttons & 2 != 0 && !asked {
         st.buttons |= BTN_CIRCLE;
     }
     if wheel_menu && wheel_up {
@@ -714,6 +720,10 @@ pub fn pad_state() -> PadState {
     }
     if st.buttons & BTN_R2 != 0 {
         st.r2 = st.r2.max(255);
+    }
+    // (The port asks the player something: none of it is the game's.)
+    if crate::ask::pad(&st) {
+        return PadState::default();
     }
     // Mouse look: the stick deflection that keeps the title's camera in its
     // manual mode while the mouse moves (see `crate::mouse::pad`).

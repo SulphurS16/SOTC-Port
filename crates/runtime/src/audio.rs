@@ -281,7 +281,7 @@ fn mix(out: &mut [f32], ch: usize) {
         }
         p.dry = gap;
     }
-    note_underrun(short);
+    note_underrun(if crate::focus::paused() { 0 } else { short });
     // (Late once: more is kept ready from then on. Not while the game is held in the background.)
     if short > 0 && !crate::focus::paused() {
         let cap = CAP.load(Relaxed);

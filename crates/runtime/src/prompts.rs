@@ -119,6 +119,18 @@ pub fn command(what: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// The picture shown now for one of the pad's textures, `n` points square (the game's own as large as it is): four bytes a point.
+pub fn picture(icon: &str, n: usize) -> Option<Vec<u8>> {
+    match label_for(icon) {
+        Some(l) => Some(draw::draw(&l, n)),
+        None => ICONS.lock().iter().find(|i| i.0 == icon).and_then(|i| crate::letters::picture(&i.1)).map(|p| p.1),
+    }
+}
+/// Changes with what the pictures show.
+pub fn turn() -> u32 {
+    TURN.load(Ordering::Relaxed)
+}
+
 // --- The native renderer --------------------------------------------------------------------------------------------------------------
 
 /// The pad's textures it made: which picture, the texture's number, its image, and what it shows (empty: the game's own).

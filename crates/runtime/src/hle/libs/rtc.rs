@@ -41,6 +41,32 @@ fn civil_from_days(z: i64) -> (i64, i64, i64) {
     (if m <= 2 { y + 1 } else { y }, m, d)
 }
 
+/// A moment, in seconds since 1970, by the player's own clock: "2026-12-24 01:05".
+pub fn local_text(secs: i64) -> String {
+    let t = tick_to_dt(((secs + away(secs)).max(0) as u64) * 1_000_000 + UNIX_EPOCH_TICK);
+    format!("{:04}-{:02}-{:02} {:02}:{:02}", t.year, t.month, t.day, t.hour, t.minute)
+}
+/// How far the player's clock was ahead of UTC then, in seconds.
+#[cfg(windows)]
+fn away(secs: i64) -> i64 {
+    use windows_sys::Win32::Foundation::{FILETIME, SYSTEMTIME};
+    use windows_sys::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToFileTime, SystemTimeToTzSpecificLocalTime};
+    let hundreds = (secs + 11_644_473_600) as u64 * 10_000_000;
+    let from = FILETIME { dwLowDateTime: hundreds as u32, dwHighDateTime: (hundreds >> 32) as u32 };
+    // SAFETY: plain conversions between structures of ours.
+    unsafe {
+        let (mut utc, mut local, mut to): (SYSTEMTIME, SYSTEMTIME, FILETIME) = (std::mem::zeroed(), std::mem::zeroed(), std::mem::zeroed());
+        if FileTimeToSystemTime(&from, &mut utc) == 0 || SystemTimeToTzSpecificLocalTime(std::ptr::null(), &utc, &mut local) == 0 || SystemTimeToFileTime(&local, &mut to) == 0 {
+            return 0;
+        }
+        ((((to.dwHighDateTime as u64) << 32 | to.dwLowDateTime as u64) as i64) - hundreds as i64) / 10_000_000
+    }
+}
+#[cfg(not(windows))]
+fn away(_: i64) -> i64 {
+    0
+}
+
 pub fn now_tick() -> u64 {
     let d = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
     UNIX_EPOCH_TICK + d.as_micros() as u64
