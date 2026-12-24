@@ -13,7 +13,7 @@ pub static SDK_VERSION: AtomicU64 = AtomicU64::new(0);
 
 /// SceKernelModuleInfoEx (0x1A8 bytes).
 #[repr(C)]
-struct ModuleInfoEx {
+pub(crate) struct ModuleInfoEx {
     size: u64,
     name: [u8; 256],
     id: i32,
@@ -38,7 +38,7 @@ struct ModuleInfoEx {
 
 /// SceKernelModuleInfo (0x160 bytes).
 #[repr(C)]
-struct ModuleInfo {
+pub(crate) struct ModuleInfo {
     size: u64,
     name: [u8; 256],
     segments: [(u64, u32, i32); 4],
@@ -120,7 +120,7 @@ pub fn errno() -> *mut i32 {
 }
 
 pub fn rtld_exit_fn() -> u64 {
-    rtld_exit_callback as usize as u64
+    rtld_exit_callback as *const () as usize as u64
 }
 
 sysv! {

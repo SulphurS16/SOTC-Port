@@ -77,17 +77,24 @@ fn list(at: u64) -> Vec<u64> {
 }
 
 /// What there is to say of a patch: its number, its box's distance from the camera, how far it reaches, its groups, its state's bits.
+///
+/// # Safety
+/// `patch` is one of the engine's, alive.
 unsafe fn words(patch: u64, eye: [f32; 3], zoom: f32) -> String {
-    let model: u64 = rd(patch + 0x30);
-    let far = if model != 0 && rd::<u64>(model + 0xe8) != 0 {
-        let b: [f32; 6] = rd(rd::<u64>(model + 0xe8));
+    // SAFETY: as above; its model and that one's box are the engine's own pointers.
+    let (model, groups, number, reach, bits) = unsafe {
+        let groups = (rd::<u64>(patch + 0x70) - rd::<u64>(patch + 0x68)) / 0x530;
+        (rd::<u64>(patch + 0x30), groups, rd::<u32>(patch + 0x1b8), rd::<f32>(patch + 0x40), (rd::<u32>(patch + 0x28), rd::<u16>(patch + 0x3c)))
+    };
+    let at = if model != 0 { unsafe { rd::<u64>(model + 0xe8) } } else { 0 };
+    let far = if at != 0 {
+        let b: [f32; 6] = unsafe { rd(at) };
         let d: f32 = (0..3).map(|k| (b[k] - eye[k]).max(eye[k] - b[k + 3]).max(0.0).powi(2)).sum();
         format!("{:.1} m away (box {:.0} {:.0} {:.0} to {:.0} {:.0} {:.0})", d.sqrt(), b[0], b[1], b[2], b[3], b[4], b[5])
     } else {
         "no box".into()
     };
-    let groups = (rd::<u64>(patch + 0x70) - rd::<u64>(patch + 0x68)) / 0x530;
-    format!("{:08x} {far}, reaches {:.0} m, {groups} groups, bits {:x} {:x}", rd::<u32>(patch + 0x1b8), rd::<f32>(patch + 0x40) * zoom, rd::<u32>(patch + 0x28), rd::<u16>(patch + 0x3c))
+    format!("{number:08x} {far}, reaches {:.0} m, {groups} groups, bits {:x} {:x}", reach * zoom, bits.0, bits.1)
 }
 
 /// The plants themselves, 80 bytes each; as many as are written out.

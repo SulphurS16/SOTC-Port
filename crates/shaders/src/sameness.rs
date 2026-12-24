@@ -354,7 +354,6 @@ impl State {
                 };
                 self.put(i.vdst(), x)
             }
-            _ => Err(i.name()),
         }
     }
 

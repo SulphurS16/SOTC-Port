@@ -59,16 +59,9 @@ pub const PAGE: u64 = 0x4000; // PS4 page size
 /// Direct memory available to the title (a PS4's), plus what a title patch
 /// adds before the title runs (`add_dmem`).
 const DMEM_BASE: u64 = 5056 << 20;
-static DMEM_EXTRA: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 pub fn dmem_size() -> u64 {
-    DMEM_BASE + DMEM_EXTRA.load(std::sync::atomic::Ordering::Relaxed)
-}
-
-/// More direct memory for the title (title patches at load: e.g. the PS4
-/// Pro's larger graphics heap).
-pub fn add_dmem(bytes: u64) {
-    DMEM_EXTRA.fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
+    DMEM_BASE
 }
 
 pub const PROT_CPU_READ: u32 = 0x1;
@@ -257,10 +250,6 @@ static AROUND: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
 pub fn around() -> Vec<(u64, u64)> {
     AROUND.lock().clone()
 }
-/// Whether something else holds any of it.
-pub fn taken(from: u64, to: u64) -> bool {
-    AROUND.lock().iter().any(|&(a, n)| a < to && a + n > from)
-}
 fn listed(l: &[(u64, u64)]) -> String {
     l.iter().take(16).map(|(a, n)| format!("{a:#x}+{n:#x}")).collect::<Vec<_>>().join(", ")
 }
@@ -276,7 +265,7 @@ pub fn reserve_guest_range() -> Result<(), String> {
     // To try it out: `SOTC_HELD=<place>+<size>,...` (hexadecimal) takes these first.
     if let Ok(l) = std::env::var("SOTC_HELD") {
         let n = |s: &str| u64::from_str_radix(s.trim().trim_start_matches("0x"), 16).unwrap_or(0);
-        l.split(',').filter_map(|p| p.split_once('+')).for_each(|(a, b)| drop(reserve(n(a), n(a) + n(b), 0)));
+        l.split(',').filter_map(|p| p.split_once('+')).for_each(|(a, b)| _ = reserve(n(a), n(a) + n(b), 0));
     }
     let look = || [held(LOW_BASE, LOW_END), held(GUEST_BASE, GUEST_END)].concat();
     let mut l = look();

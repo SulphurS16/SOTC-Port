@@ -46,7 +46,7 @@ static STREAMS: [Stream; 6] = [stream(true), stream(true), stream(false), stream
 pub const NO_LOCALE: &str = "#Qoo175Ig+-k";
 /// Parts of locales and facets nobody looks at.
 #[repr(align(16))]
-struct Nothing([u64; 16]);
+struct Nothing(#[allow(dead_code)] [u64; 16]);
 static NOTHING: Nothing = Nothing([0; 16]);
 
 game! {

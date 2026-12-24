@@ -387,7 +387,7 @@ fn judging(from: mpsc::Receiver<Job>) {
     // (Events are counted through the whole run, a window's change included.)
     let mut before = 0;
     let (mut set, mut looked) = (String::new(), 0u64);
-    let mut end = |j: &mut Judge, number: u64, told: &mut HashMap<u32, String>, before: u32, say: &mut dyn FnMut(&str)| {
+    let end = |j: &mut Judge, number: u64, told: &mut HashMap<u32, String>, before: u32, say: &mut dyn FnMut(&str)| {
         for mut e in j.over(number) {
             let t = told.remove(&e.id).unwrap_or_default();
             e.id += before;

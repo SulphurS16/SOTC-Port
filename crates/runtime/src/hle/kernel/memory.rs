@@ -98,7 +98,7 @@ fn flexible(addr_io: *mut u64, len: u64, prot: i32, flags: i32, name: &str) -> i
 }
 
 #[repr(C)]
-struct BatchEntry {
+pub(crate) struct BatchEntry {
     start: u64,
     offset: u64,
     length: u64,

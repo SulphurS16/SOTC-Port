@@ -54,7 +54,7 @@ struct Ctx {
 }
 
 #[repr(C)]
-struct Fiber {
+pub(crate) struct Fiber {
     sig0: u32,
     state: u32,
     entry: u64,
@@ -297,7 +297,7 @@ unsafe fn prepare_start(f: *mut Fiber) -> Result<(), i32> {
         }
         let w = |off: u64, v: u64| *((top - off) as *mut u64) = v;
         w(8, 0); // terminating return address
-        w(16, sotc_fiber_start as usize as u64);
+        w(16, sotc_fiber_start as *const () as usize as u64);
         for off in [24, 32, 40, 48, 56, 64] {
             w(off, 0); // rbp, rbx, r12..r15
         }

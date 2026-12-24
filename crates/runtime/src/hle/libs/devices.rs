@@ -14,7 +14,6 @@ use std::time::{Duration, Instant};
 
 #[derive(Clone)]
 struct Port {
-    kind: i32,
     len: u32,
     freq: u32,
     format: u32,
@@ -37,7 +36,7 @@ fn port_channels(format: u32) -> u32 {
 
 #[repr(C)]
 #[derive(Clone, Copy)]
-struct PadData {
+pub(crate) struct PadData {
     buttons: u32,
     lx: u8,
     ly: u8,
@@ -102,7 +101,7 @@ sysv! {
     fn sceAudioOutOpen(user: i32, kind: i32, index: i32, len: u32, freq: u32, param: u32) -> i32 {
         if len == 0 || len % 256 != 0 || freq != 48000 { return 0x8026_0008u32 as i32; }
         let mut ports = PORTS.lock();
-        let p = Port { kind, len, freq, format: param, next: Instant::now(), volume: [32768; 8] };
+        let p = Port { len, freq, format: param, next: Instant::now(), volume: [32768; 8] };
         let idx = match ports.iter().position(|p| p.is_none()) { Some(i) => { ports[i] = Some(p); i } None => { ports.push(Some(p)); ports.len() - 1 } };
         crate::info!("sceAudioOutOpen type {kind} len {len} freq {freq} format {:#x} ({} ch) -> port {}", param, port_channels(param), idx + 1);
         crate::audio::open_port(idx);

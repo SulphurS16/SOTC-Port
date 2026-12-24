@@ -74,9 +74,9 @@ enum V {
 
 pub(crate) struct Plan {
     pub nodes: Vec<Node>,
-    pub blocks: usize,
+    /// How many of each: for the tests.
+    #[cfg(test)]
     pub loops: usize,
-    pub ifs: usize,
 }
 
 struct Planner<'a> {
@@ -87,7 +87,6 @@ struct Planner<'a> {
     /// Innermost loop containing each block.
     innermost: Vec<Option<usize>>,
     placed: Vec<bool>,
-    ifs: usize,
     /// Instructions per block; instructions placed a second time so far,
     /// and the most allowed.
     size: Vec<usize>,
@@ -313,11 +312,14 @@ pub(crate) fn plan(code: &[Inst], starts: &BTreeSet<u32>, ranges: &[std::ops::Ra
     let size: Vec<usize> = ranges.iter().map(|r| r.len()).collect();
     let dup_max = 256 + size.iter().sum::<usize>() / 2;
     let npreds = preds.iter().map(|p| p.len()).collect();
-    let mut p = Planner { term: &term, loops, loop_of_header, innermost, placed: vec![false; n], ifs: 0, size, dup: 0, dup_max, npreds };
+    let mut p = Planner { term: &term, loops, loop_of_header, innermost, placed: vec![false; n], size, dup: 0, dup_max, npreds };
     let mut nodes = Vec::new();
     p.block(0, None, None, &mut nodes)?;
-    let blocks = p.placed.iter().filter(|&&x| x).count();
-    Ok(Plan { nodes, blocks, loops: p.loops.len(), ifs: p.ifs })
+    Ok(Plan {
+        nodes,
+        #[cfg(test)]
+        loops: p.loops.len(),
+    })
 }
 
 impl Planner<'_> {
@@ -495,7 +497,6 @@ impl Planner<'_> {
             }
             Term::Goto(n) => self.edge(n, stop, ctx, out),
             Term::Cond { op, taken, fall } => {
-                self.ifs += 1;
                 let m = self.merge_of(b, ctx)?;
                 let arm_stop = m.or(stop);
                 let (mut then_, mut else_) = (Vec::new(), Vec::new());

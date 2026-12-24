@@ -830,7 +830,7 @@ extern "sysv64" fn draw_pass(_world: u64, list: u64, params: u64, pass: u64) {
                 std::thread::spawn(move || {
                     std::thread::sleep(std::time::Duration::from_millis(200));
                     // SAFETY: a readback buffer of n words the card has written by now.
-                    let w = unsafe { std::slice::from_raw_parts(back.ptr() as *const u32, n) };
+                    let w = std::slice::from_raw_parts(back.ptr() as *const u32, n);
                     let zero = w.iter().filter(|x| **x == 0).count();
                     let ones = w.iter().filter(|x| **x == 1).count();
                     crate::info!("native: static pass {pass:#x}: of {n} buckets {zero} drew nothing, {ones} one fragment; {} draws", w.iter().map(|&x| x as u64).sum::<u64>());

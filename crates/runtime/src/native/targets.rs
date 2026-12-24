@@ -10,7 +10,7 @@
 //! them, nothing ever looked into the block, and a larger size needed a larger one. Now the block is a stretch of addresses with nothing behind it, large enough for any size.
 
 use super::patch::{base, own, rd, wr};
-use super::{core, frame};
+use super::frame;
 use crate::window::Sizes;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 

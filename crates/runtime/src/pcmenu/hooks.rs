@@ -188,7 +188,7 @@ fn event_code(at: u64, base: u64) -> Result<Vec<u8>, String> {
     a.cmp(eax, (EVENT_BASE + 0x100) as i32).map_err(ef)?;
     a.jae(not_ours).map_err(ef)?;
     a.mov(edi, eax).map_err(ef)?;
-    call_aligned(&mut a, event_page as usize as u64)?;
+    call_aligned(&mut a, event_page as *const () as usize as u64)?;
     a.test(rax, rax).map_err(ef)?;
     a.jz(done).map_err(ef)?;
     a.mov(rdx, rax).map_err(ef)?;
@@ -217,7 +217,7 @@ fn main_code(at: u64, base: u64) -> Result<Vec<u8>, String> {
     a.cmp(eax, (EVENT_BASE + 0x100) as i32).map_err(ef)?;
     a.jae(not_ours).map_err(ef)?;
     a.mov(edi, eax).map_err(ef)?;
-    call_aligned(&mut a, main_event as usize as u64)?;
+    call_aligned(&mut a, main_event as *const () as usize as u64)?;
     a.mov(rdx, base + GUARD).map_err(ef)?;
     a.mov(rdx, qword_ptr(rdx)).map_err(ef)?;
     jump_abs(&mut a, base + MAIN_DEFAULT)?;
@@ -239,7 +239,7 @@ fn apply_code(at: u64, base: u64) -> Result<Vec<u8>, String> {
     a.jae(not_ours).map_err(ef)?;
     a.mov(edi, eax).map_err(ef)?;
     a.mov(esi, dword_ptr(rbx + 4)).map_err(ef)?;
-    call_aligned(&mut a, apply_option as usize as u64)?;
+    call_aligned(&mut a, apply_option as *const () as usize as u64)?;
     jump_abs(&mut a, base + APPLY_EXIT)?;
     a.set_label(&mut not_ours).map_err(ef)?;
     a.nop().map_err(ef)?;
@@ -268,7 +268,7 @@ fn text_code(at: u64, base: u64) -> Result<Vec<u8>, String> {
     a.mov(ecx, dword_ptr(rsi + 0x24)).map_err(ef)?;
     a.mov(esi, edx).map_err(ef)?;
     a.mov(edx, ecx).map_err(ef)?;
-    call_aligned(&mut a, text_hash as usize as u64)?;
+    call_aligned(&mut a, text_hash as *const () as usize as u64)?;
     a.test(eax, eax).map_err(ef)?;
     a.jz(none).map_err(ef)?;
     a.mov(esi, eax).map_err(ef)?;
@@ -296,10 +296,10 @@ fn value_code(at: u64) -> Result<Vec<u8>, String> {
     a.push(r13).map_err(ef)?;
     a.mov(r12d, eax).map_err(ef)?;
     a.mov(edi, eax).map_err(ef)?;
-    call_aligned(&mut a, int_range as usize as u64)?;
+    call_aligned(&mut a, int_range as *const () as usize as u64)?;
     a.mov(r13, rax).map_err(ef)?;
     a.mov(edi, r12d).map_err(ef)?;
-    call_aligned(&mut a, int_value as usize as u64)?;
+    call_aligned(&mut a, int_value as *const () as usize as u64)?;
     a.mov(rdx, r13).map_err(ef)?;
     a.pop(r13).map_err(ef)?;
     a.pop(r12).map_err(ef)?;
@@ -318,7 +318,7 @@ fn set_code(at: u64) -> Result<Vec<u8>, String> {
     a.mov(ecx, dword_ptr(rsi + 0xC)).map_err(ef)?;
     a.mov(edi, eax).map_err(ef)?;
     a.mov(esi, ecx).map_err(ef)?;
-    call_aligned(&mut a, set_value as usize as u64)?;
+    call_aligned(&mut a, set_value as *const () as usize as u64)?;
     a.mov(eax, 1).map_err(ef)?;
     a.ret().map_err(ef)?;
     a.set_label(&mut not_ours).map_err(ef)?;
@@ -359,7 +359,7 @@ fn grid_code(at: u64) -> Result<Vec<u8>, String> {
     for r in [rdi, rsi, rdx, rcx, r8, r9, r10, r11] {
         a.push(r).map_err(ef)?;
     }
-    call_aligned(&mut a, super::pointer::grid_drawn as usize as u64)?;
+    call_aligned(&mut a, super::pointer::grid_drawn as *const () as usize as u64)?;
     for r in [r11, r10, r9, r8, rcx, rdx, rsi, rdi] {
         a.pop(r).map_err(ef)?;
     }
@@ -369,8 +369,8 @@ fn grid_code(at: u64) -> Result<Vec<u8>, String> {
 /// Installs the detours (title_patches::apply, the main module at load).
 pub fn install(p: &mut Patcher) -> Result<(), String> {
     let base = p.base;
-    p.detour(ROW_SEARCH.0, ROW_SEARCH.1, |t| search_code(t, option_for_hash as usize as u64, base + ROW_NEXT))?;
-    p.detour(EVENT_SEARCH.0, EVENT_SEARCH.1, |t| search_code(t, event_for_hash as usize as u64, base + EVENT_NEXT))?;
+    p.detour(ROW_SEARCH.0, ROW_SEARCH.1, |t| search_code(t, option_for_hash as *const () as usize as u64, base + ROW_NEXT))?;
+    p.detour(EVENT_SEARCH.0, EVENT_SEARCH.1, |t| search_code(t, event_for_hash as *const () as usize as u64, base + EVENT_NEXT))?;
     p.detour(EVENT_SWITCH.0, EVENT_SWITCH.1, |t| event_code(t, base))?;
     p.detour(MAIN_SWITCH.0, MAIN_SWITCH.1, |t| main_code(t, base))?;
     p.detour(APPLY.0, APPLY.1, |t| apply_code(t, base))?;

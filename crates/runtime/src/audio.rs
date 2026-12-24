@@ -209,7 +209,8 @@ pub unsafe fn output(idx: usize, data: *const u8, frames: usize, channels: usize
         for f in 0..frames {
             for (c, v) in frame.iter_mut().enumerate().take(ch) {
                 let i = f * ch + c;
-                *v = if float { std::ptr::read_unaligned((data as *const f32).add(i)) } else { std::ptr::read_unaligned((data as *const i16).add(i)) as f32 / 32768.0 };
+                // SAFETY: the caller's samples, `frames * channels` of them.
+                *v = unsafe { if float { (data as *const f32).add(i).read_unaligned() } else { (data as *const i16).add(i).read_unaligned() as f32 / 32768.0 } };
             }
             block.push(surround(&frame[..ch], &vol, std_order));
         }

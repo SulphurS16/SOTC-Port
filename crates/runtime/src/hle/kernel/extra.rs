@@ -26,7 +26,7 @@ pub fn rand_u64() -> u64 {
 /// zero atomic-id mask and an empty mstate table tracing stays disabled (as on a
 /// retail console without a profiler attached).
 #[repr(C)]
-struct HeapTraceInfo {
+pub(crate) struct HeapTraceInfo {
     size: u64,
     flag: u32,
     get_segment_info: u32,

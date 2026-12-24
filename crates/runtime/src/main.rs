@@ -630,9 +630,14 @@ fn command(line: &str) {
             }
         }
         "mouse" => {
-            // mouse <dx> <dy> [ms]: raw counts as if the captured mouse moved.
+            // mouse <dx> <dy> [ms]: raw counts as if the captured mouse moved; mouse tell [steps]: what the game's cameras do with them.
+            let first = parts.next().unwrap_or("");
             let mut n = || parts.next().and_then(|v| v.parse::<i64>().ok());
-            match (n(), n(), n()) {
+            match (first.parse::<i64>().ok(), n(), n()) {
+                (None, steps, _) if first == "tell" => {
+                    mouse::tell(steps.unwrap_or(200) as i32);
+                    Ok(())
+                }
                 (Some(dx), Some(dy), ms) => {
                     window::inject_mouse(dx, dy, ms.unwrap_or(0).max(0) as u64);
                     Ok(())

@@ -882,17 +882,6 @@ fn exclusive_size(s: &crate::config::Settings) -> Option<(u32, u32)> {
     })
 }
 
-/// Lines of the display the game is on, or of its window: what the picture is brought down to when it is drawn larger.
-pub fn display_height() -> u32 {
-    let s = crate::config::now();
-    let Some(m) = (unsafe { find_monitor(&s.monitor) }) else { return 1080 };
-    match s.display_mode {
-        DisplayMode::Fullscreen => exclusive_size(&s).map_or((m.rect.bottom - m.rect.top).max(0) as u32, |r| r.1),
-        DisplayMode::Borderless => (m.rect.bottom - m.rect.top).max(0) as u32,
-        DisplayMode::Windowed => windowed_client(&m).1 as u32,
-    }
-}
-
 /// Switches the monitor to the exclusive mode (only what differs from its
 /// current mode); false if Windows refused.
 unsafe fn switch_display(m: &Monitor, mode: (u32, u32, u32)) -> bool {

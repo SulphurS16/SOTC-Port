@@ -335,7 +335,7 @@ extern "sysv64" fn draw(list: u64, draws: u64, layer: u32, params: u64) {
         let place = |i: usize| draws + arranged.as_ref().map_or(i as u64, |a| a.places[i] as u64) * DRAW;
         let mut n = 0;
         // Draws one decal as the engine does, its mark and its colours; keeps what those needed.
-        let mut alone = |i: usize, known: &mut Vec<Option<(u64, Vec<Prepared>)>>| match &known[i] {
+        let alone = |i: usize, known: &mut Vec<Option<(u64, Vec<Prepared>)>>| match &known[i] {
             Some((then, l)) if *then == now => {
                 if let Some(c) = of(rc) {
                     l.iter().for_each(|p| c.draw_again(p, place(i)));
