@@ -143,6 +143,27 @@ fn hide_own_console() {
         }
     }
 }
+/// Somebody reads what is printed: a script, a pipe, a file. Then no box goes up in front of whatever is on the screen.
+/// (A program started from the desktop, a shortcut or the launcher has nowhere to print to.)
+fn read_by_somebody() -> bool {
+    use windows_sys::Win32::Storage::FileSystem::{FILE_TYPE_DISK, FILE_TYPE_PIPE, GetFileType};
+    use windows_sys::Win32::System::Console::{GetStdHandle, STD_ERROR_HANDLE, STD_OUTPUT_HANDLE};
+    // SAFETY: plain questions about this process's own handles; none or a closed one has no type.
+    [STD_OUTPUT_HANDLE, STD_ERROR_HANDLE].into_iter().any(|h| matches!(unsafe { GetFileType(GetStdHandle(h)) }, FILE_TYPE_DISK | FILE_TYPE_PIPE))
+}
+
+/// `--help`: what players and other programs may use; the rest is for tests (docs/native/TESTING.md).
+const HELP: &str = "\
+Shadow of the Colossus - an unofficial PC port. Start sotc-launcher.exe, or sotc.exe to go straight to the game.
+
+  --game FOLDER                  the game's folder, for this start (otherwise the one in settings.txt)
+  --safe-mode                    with settings that work anywhere, for this start
+  --old-renderer                 with the renderer before the present one
+  --no-dialogs                   no message boxes: what there is to say is printed, and told by the exit code
+  --check-game FOLDER [--whole]  looks at a copy of the game (--whole: reads every byte) and ends; 0: all right
+  --probe-hardware               says what a first start would choose for this PC, and ends
+  --version, --help";
+
 fn parse_args() -> Config {
     let mut paths = config::Paths::current();
     let mut game: Option<PathBuf> = None;
@@ -163,6 +184,14 @@ fn parse_args() -> Config {
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         match a.as_str() {
+            "--help" | "-h" | "/?" => {
+                println!("{HELP}");
+                std::process::exit(0);
+            }
+            "--version" => {
+                println!("{}", env!("CARGO_PKG_VERSION"));
+                std::process::exit(0);
+            }
             "--probe-media" => {
                 hle::libs::avplayer::probe(Path::new(&args.next().expect("--probe-media needs a file")));
                 std::process::exit(0);
@@ -272,7 +301,7 @@ fn parse_args() -> Config {
         }
     }
     testrun::set(behind, headless);
-    let dialogs = !no_dialogs && !headless && !behind && control.is_none() && seconds.is_none() && paths.layout != config::Layout::Dev;
+    let dialogs = !no_dialogs && !headless && !behind && control.is_none() && seconds.is_none() && paths.layout != config::Layout::Dev && !read_by_somebody();
     // The title's static-world renderer (XPR: GPU fragment/triangle culling
     // and indirect draws) is on as on the PS4: since its culling kernels'
     // ballots were fixed it draws the static world whole, and some game
@@ -1420,7 +1449,7 @@ fn fails_early(code: u32, text: &str) -> ! {
     let dir = config::Paths::current().logs();
     let file = dir.join("startup-error.txt");
     let saved = std::fs::create_dir_all(&dir).and_then(|_| std::fs::write(&file, format!("{} sotc {}: {}\r\n", utc_stamp(), env!("CARGO_PKG_VERSION"), text.replace('\n', "\r\n")))).is_ok();
-    let quiet = std::env::args().any(|a| matches!(a.as_str(), "--no-dialogs" | "--headless" | "--behind" | "--seconds" | "--control"));
+    let quiet = read_by_somebody() || std::env::args().any(|a| matches!(a.as_str(), "--no-dialogs" | "--launcher" | "--headless" | "--behind" | "--seconds" | "--control"));
     if !quiet {
         use windows_sys::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MB_SETFOREGROUND, MessageBoxW};
         let shown = if saved { format!("{text}\n\n(Saved in {})", file.display()) } else { text.to_string() };
@@ -1560,7 +1589,7 @@ fn main() {
         Ok(s) => s,
         Err(e) => fails_early(exit::ADDRESSES, &format!("Windows could not give the game the thread storage it needs: {e}.\n\nSoftware injected into the game may have taken it; close such software and start again.")),
     };
-    if std::env::args().any(|a| a == "--decode-at9" || a == "--probe-media" || a == "--probe-hardware" || a == "--check-game") {
+    if std::env::args().any(|a| a == "--decode-at9" || matches!(a.as_str(), "--probe-media" | "--probe-hardware" | "--check-game" | "--help" | "-h" | "/?" | "--version")) {
         unsafe { windows_sys::Win32::System::Console::AttachConsole(windows_sys::Win32::System::Console::ATTACH_PARENT_PROCESS) };
     }
     dpi_aware();

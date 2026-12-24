@@ -110,33 +110,11 @@ pub fn time(b: &[f32]) -> f32 {
 /// seen of it: cloth is drawn from corners in the world, moved by what the body went since they were made, a turn about the world's own
 /// middle. After another port, crates/between, which moves the middle and turns the thing.)
 pub fn onward(now: &Rows, before: &Rows, f: f32, near: [f32; 3], most: f32) -> Option<Rows> {
-    if now == before || !now.iter().chain(before).flatten().all(|x| x.is_finite() && x.abs() < 1e6) {
+    let (turn, way) = went(now, before)?;
+    if far(&turn, way, before, near) > most as f64 {
         return None;
     }
-    type M = [[f64; 3]; 3];
-    let of = |a: &Rows| -> M { std::array::from_fn(|r| std::array::from_fn(|c| a[r][c] as f64)) };
-    let on = |m: &M, v: [f64; 3]| -> [f64; 3] { std::array::from_fn(|r| (0..3).map(|k| m[r][k] * v[k]).sum()) };
-    let place = |a: &Rows| -> [f64; 3] { std::array::from_fn(|r| a[r][3] as f64) };
-    // Back from a matrix, by its cofactors.
-    let back = |b: &M| -> Option<M> {
-        let co: M = std::array::from_fn(|r| std::array::from_fn(|c| b[(r + 1) % 3][(c + 1) % 3] * b[(r + 2) % 3][(c + 2) % 3] - b[(r + 1) % 3][(c + 2) % 3] * b[(r + 2) % 3][(c + 1) % 3]));
-        let size: f64 = (0..3).map(|c| b[0][c] * co[0][c]).sum();
-        (size.abs() > 1e-12).then(|| std::array::from_fn(|r| std::array::from_fn(|c| co[c][r] / size)))
-    };
-    let (n, b) = (of(now), of(before));
-    let (at, was) = (place(now), place(before));
-    // What was at x is at `turn` x + `way` now.
-    let b1 = back(&b)?;
-    let turn: M = std::array::from_fn(|r| std::array::from_fn(|c| (0..3).map(|k| n[r][k] * b1[k][c]).sum()));
-    let t = on(&turn, was);
-    let way: [f64; 3] = std::array::from_fn(|r| at[r] - t[r]);
-    let far = |x: [f64; 3]| -> f64 {
-        let y = on(&turn, x);
-        (0..3).map(|r| (y[r] + way[r] - x[r]).powi(2)).sum::<f64>().sqrt()
-    };
-    if far(was).min(far(near.map(|x| x as f64))) > most as f64 {
-        return None;
-    }
+    let (n, at, was) = (sides(now), place(now), place(before));
     let cos = ((turn[0][0] + turn[1][1] + turn[2][2] - 1.0) / 2.0).clamp(-1.0, 1.0);
     let even = (0..3).all(|r| (0..3).all(|c| ((0..3).map(|k| turn[r][k] * turn[c][k]).sum::<f64>() - (r == c) as u32 as f64).abs() < 0.02));
     let angle = cos.acos();
@@ -165,6 +143,45 @@ pub fn onward(now: &Rows, before: &Rows, f: f32, near: [f32; 3], most: f32) -> O
     let (part, drift) = powers(axis.map(|x| x * f));
     let (went, turned) = (on(&drift, speed.map(|x| x * f)), on(&part, at));
     Some(std::array::from_fn(|r| std::array::from_fn(|c| if c == 3 { (turned[r] + went[r]) as f32 } else { (0..3).map(|k| part[r][k] * n[k][c]).sum::<f64>() as f32 })))
+}
+
+type M = [[f64; 3]; 3];
+fn sides(a: &Rows) -> M {
+    std::array::from_fn(|r| std::array::from_fn(|c| a[r][c] as f64))
+}
+fn place(a: &Rows) -> [f64; 3] {
+    std::array::from_fn(|r| a[r][3] as f64)
+}
+fn on(m: &M, v: [f64; 3]) -> [f64; 3] {
+    std::array::from_fn(|r| (0..3).map(|k| m[r][k] * v[k]).sum())
+}
+/// Back from a matrix, by its cofactors.
+fn back(b: &M) -> Option<M> {
+    let co: M = std::array::from_fn(|r| std::array::from_fn(|c| b[(r + 1) % 3][(c + 1) % 3] * b[(r + 2) % 3][(c + 2) % 3] - b[(r + 1) % 3][(c + 2) % 3] * b[(r + 2) % 3][(c + 1) % 3]));
+    let size: f64 = (0..3).map(|c| b[0][c] * co[0][c]).sum();
+    (size.abs() > 1e-12).then(|| std::array::from_fn(|r| std::array::from_fn(|c| co[c][r] / size)))
+}
+/// A thing's motion from one place to the next: what was at x is at `turn` x + `way` now. None: it stands.
+fn went(now: &Rows, before: &Rows) -> Option<(M, [f64; 3])> {
+    if now == before || !now.iter().chain(before).flatten().all(|x| x.is_finite() && x.abs() < 1e6) {
+        return None;
+    }
+    let (n, b1) = (sides(now), back(&sides(before))?);
+    let turn: M = std::array::from_fn(|r| std::array::from_fn(|c| (0..3).map(|k| n[r][k] * b1[k][c]).sum()));
+    let (at, t) = (place(now), on(&turn, place(before)));
+    Some((turn, std::array::from_fn(|r| at[r] - t[r])))
+}
+/// How far such a motion goes: at the thing's own middle or where the camera stands, whichever is less (the middle of some lies far off).
+fn far(turn: &M, way: [f64; 3], before: &Rows, near: [f32; 3]) -> f64 {
+    let far = |x: [f64; 3]| -> f64 {
+        let y = on(turn, x);
+        (0..3).map(|r| (y[r] + way[r] - x[r]).powi(2)).sum::<f64>().sqrt()
+    };
+    far(place(before)).min(far(near.map(|x| x as f64)))
+}
+/// How far a thing went from one place to the next (as `onward` counts it).
+pub fn gone(now: &Rows, before: &Rows, near: [f32; 3]) -> f32 {
+    went(now, before).map_or(0.0, |(turn, way)| far(&turn, way, before, near) as f32)
 }
 
 /// Rows from the world to the view, or to anything through it (a plane through the camera's place each), for a camera that moved.

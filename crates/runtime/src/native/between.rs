@@ -29,7 +29,7 @@ use gnm::gpu::{Access, Buffer, Commands, Image, Pipeline, Region, Submission};
 use gnm::tape::{Again, Begun, Frame, KEEP, Kept, Step, Tape, What};
 use gnm::textures::Texture;
 use parking_lot::Mutex;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::*};
 
@@ -43,6 +43,22 @@ const FAR: (f32, f32) = (1.5, 20.0);
 /// Metres a second beyond which the camera, a body's corner, a thing was put somewhere else: the flying colossi's wings go faster than 15, arrows than 60. (Until
 /// 2026-12-24 a body's limit was 75 cm a frame, whatever the rate: at 20 frames a second the thirteenth colossus's wings stood still in every picture between.)
 const FAST: (f32, f32, f32) = (45.0, 90.0, 150.0);
+/// How fast a thing or a body went, in metres a second, not counting where it was put somewhere else instead of going there; and in how many frames running it was
+/// put. Somebody is set in his place for a scene, say (2026-12-24: the pictures between carried him on by as much again, into the air). The engine does that in two
+/// steps: in one frame his bones are somewhere else in his model, in the next the model is there and the bones are back; so the speed stays what it was before.
+/// What lives, falls or flies gains a few metres a second from one frame to the next. An arrow let go gains more: it stays on the string for two frames' pictures,
+/// then that is its speed.
+#[derive(Clone, Copy, Default, Debug, PartialEq)]
+struct Pace {
+    speed: f32,
+    put: u32,
+}
+impl Pace {
+    /// After a frame in which it went this fast.
+    fn then(self, speed: f32) -> Pace {
+        if self.put < 2 && !(speed <= 12.0 + 1.5 * self.speed) { Pace { speed: self.speed, put: self.put + 1 } } else { Pace { speed, put: 0 } }
+    }
+}
 
 pub fn set(n: u32) {
     let n = if n == AUTO { n } else { n.min(MOST) };
@@ -78,8 +94,12 @@ static MAPS: AtomicU32 = AtomicU32::new(0);
 /// Frames looked at; pictures made; frames without any, by why (nothing known of them, the camera put elsewhere, no image of the window's to
 /// spare, trouble); microseconds to make a frame's; things and bodies moved on, bodies that stay.
 static COUNTS: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
+/// Things and bodies put somewhere else (`put`), which stay in that frame's pictures.
+static HELD: AtomicU64 = AtomicU64::new(0);
 /// (`native between tell`) Cloth and things of so many frames more into the log.
 static TELL: AtomicU32 = AtomicU32::new(0);
+/// (`native between jumps`) Every body of a frame in which one was put somewhere else.
+pub static JUMPS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 pub fn tell() {
     TELL.store(5, Relaxed);
 }
@@ -89,8 +109,8 @@ pub fn status() -> Option<String> {
     (c[0] > 0).then(|| {
         let made = (c[0] - c[2] - c[3] - c[4] - c[5]).max(1);
         format!(
-            "between: {} pictures behind {} frames ({} without: not known {}, a cut {}, no image of the window's {}, trouble {}), {} us to make a frame's; {} things and {} bodies moved on in each, {} bodies stay{}; the card takes {:.1} ms for a frame, {:.1} for a picture between; {}",
-            c[1], c[0], c[2] + c[3] + c[4] + c[5], c[2], c[3], c[4], c[5], c[6] / made, c[7] / made, c[8] / made, c[9] / made, format!("{}{}", particles::status(), match MAPS.load(Relaxed) { 0 => String::new(), n => format!("; {n} maps of waves") }), showing::work().0, showing::work().1, showing::status()
+            "between: {} pictures behind {} frames ({} without: not known {}, a cut {}, no image of the window's {}, trouble {}), {} us to make a frame's; {} things and {} bodies moved on in each, {} bodies stay, {} put somewhere else in all{}; the card takes {:.1} ms for a frame, {:.1} for a picture between; {}",
+            c[1], c[0], c[2] + c[3] + c[4] + c[5], c[2], c[3], c[4], c[5], c[6] / made, c[7] / made, c[8] / made, c[9] / made, HELD.swap(0, Relaxed), format!("{}{}", particles::status(), match MAPS.load(Relaxed) { 0 => String::new(), n => format!("; {n} maps of waves") }), showing::work().0, showing::work().1, showing::status()
         )
     })
 }
@@ -191,6 +211,12 @@ fn counts_well(lists: &[Tape]) -> bool {
     lists.iter().all(|l| {
         l.steps.iter().enumerate().filter(|(_, s)| COUNTING.iter().any(|c| c.0 == code(s))).all(|(k, s)| counter(s).is_some_and(|a| (0..k).any(|j| code(&l.steps[j]) == UPDATE && address(&l.steps[j].words[4..]) == a && WHICH.step(&l.steps, j))))
     })
+}
+
+/// Where a bone has a point a metre above the ground of the pose it was made in: three rows of four.
+fn bone(a: u64) -> [f32; 3] {
+    let m = floats(&words(a, 12));
+    if m.len() == 12 { std::array::from_fn(|r| m[4 * r + 1] + m[4 * r + 3]) } else { [0.0; 3] }
 }
 
 /// An empty frame, for the frame builder: one whose recordings are kept if pictures are to come behind it.
@@ -560,6 +586,12 @@ struct Body {
     goes_on: bool,
 }
 
+/// Where a body was in a frame, by four of its bones or corners, and how fast it went as a whole: as the slowest of them.
+struct Was {
+    at: [[f32; 3]; 4],
+    pace: Pace,
+}
+
 /// What of a frame moves.
 #[derive(Default)]
 struct Moved {
@@ -603,9 +635,9 @@ pub struct Between {
     /// What is known of the frame being told.
     now: Option<Box<Known>>,
     plan: Option<Plan>,
-    /// In the frame before: where each moving thing's record had it, and the bodies' corners as they were put then.
-    things: HashMap<u64, Vec<f32>>,
-    corners: HashSet<u64>,
+    /// In the frame before: where each moving thing's record had it and how fast it went, and the bodies by where their corners were put then.
+    things: HashMap<u64, (Vec<f32>, Pace)>,
+    corners: HashMap<u64, Was>,
     /// Textures by their numbers, once looked for.
     seen: HashMap<u32, Arc<Texture>>,
     aside: HashMap<String, Image>,
@@ -704,7 +736,7 @@ impl Between {
                 return false;
             }
             if let (Some(kept), Some((picture, entry)), Some(known), true) = (kept, picture, known, well) {
-                let moved = self.moved(&lists, &known.cloths);
+                let moved = self.moved(&lists, &known);
                 self.plan = Some(Plan { lists, kept, picture: picture.clone(), entry, known, moved, n, of });
                 return true;
             }
@@ -715,17 +747,35 @@ impl Between {
     }
 
     /// What of a frame moves, from what its lists bring to the card.
-    fn moved(&mut self, lists: &[Tape], cloths: &[Cloth]) -> Moved {
+    fn moved(&mut self, lists: &[Tape], known: &Known) -> Moved {
+        let cloths = &known.cloths;
         let mut m = Moved::default();
-        let (mut things, mut corners) = (HashMap::new(), HashSet::new());
+        let (mut things, mut corners) = (HashMap::new(), HashMap::new());
         let mut aside = 0u64;
-        let mut body = |now: u64, before: u64, n: u32, was: &HashSet<u64>| {
+        let step = known.step.max(1e-3);
+        let near: [f32; 3] = std::array::from_fn(|r| known.camera[r][3]);
+        let rows = |v: &[f32]| -> Rows { std::array::from_fn(|r| std::array::from_fn(|c| v[4 * r + c])) };
+        let told = JUMPS.load(Relaxed);
+        let (mut tale, held) = (vec![], HELD.load(Relaxed));
+        let mut body = |now: u64, before: u64, n: u32, places: [[f32; 3]; 4], was: &HashMap<u64, Was>| {
             let at = |a: u64| core().space.find(a).filter(|(b, at)| at + 12 * n as u64 <= b.size).map(|(b, at)| b.address + at);
             // (One skinned twice in a frame is there once.)
-            if let (Some(a), Some(b), true) = (at(now), at(before), corners.insert(now)) {
-                m.bodies.push(Body { now: a, before: b, aside, count: 3 * n, goes_on: was.contains(&before) });
+            if corners.contains_key(&now) {
+                return;
+            }
+            let w = was.get(&before);
+            let speed = w.map_or(0.0, |w| w.at.iter().zip(&places).map(|(a, b)| (0..3).map(|k| (a[k] - b[k]).powi(2)).sum::<f32>().sqrt()).fold(f32::MAX, f32::min) / step);
+            let pace = w.map_or(Pace::default(), |w| w.pace.then(speed));
+            if told {
+                tale.push(format!("body {now:#x}, {n} corners, went at {speed:.1} m/s, before at {:?}, now {pace:?}: {places:?} from {:?}", w.map(|w| w.pace), w.map(|w| w.at)));
+            }
+            if let (Some(a), Some(b)) = (at(now), at(before)) {
+                let goes_on = w.is_some() && pace.put == 0;
+                HELD.fetch_add((w.is_some() && !goes_on) as u64, Relaxed);
+                m.bodies.push(Body { now: a, before: b, aside, count: 3 * n, goes_on });
                 aside += (12 * n as u64).next_multiple_of(16);
             }
+            corners.insert(now, Was { at: places, pace });
         };
         let pairs = PAIRS.lock();
         for l in lists {
@@ -747,11 +797,14 @@ impl Between {
                             if named.len() == 2 && address(&named) == t {
                                 let old = floats(&words(f, 24));
                                 if old.len() == 24 {
+                                    let was = self.things.get(&t).filter(|w| w.0[..] == old[12..]);
+                                    let pace = was.map_or(Pace::default(), |w| w.1.then(view::gone(&rows(&old), &rows(&old[12..]), near) / step));
                                     if old[..12] != old[12..] {
-                                        let goes_on = self.things.get(&t).is_some_and(|w| w[..] == old[12..]);
+                                        let goes_on = was.is_some() && pace.put == 0;
+                                        HELD.fetch_add((was.is_some() && !goes_on) as u64, Relaxed);
                                         m.things.push(Thing { record: t, goes_on, old: old.clone() });
                                     }
-                                    things.insert(t, old[..12].to_vec());
+                                    things.insert(t, (old[..12].to_vec(), pace));
                                 }
                                 continue;
                             }
@@ -762,8 +815,11 @@ impl Between {
                         let v = words(address(&s.words[12..]) + 0x20, 4);
                         if v.len() == 4 && v[1] >> 16 & 0x3FFF == 12 && v[2] < 1 << 22 {
                             let now = address(&v);
+                            // (Its bones: 48 bytes each behind the first 16, from the pose the model was made in to where they are: here for a point a metre up.)
+                            let bones = words(address(&s.words[12..]) + 0x50, 2);
+                            let places = if bones.len() == 2 { std::array::from_fn(|k| bone(address(&bones) + 16 + 48 * k as u64)) } else { [[0.0; 3]; 4] };
                             match pairs.as_ref().and_then(|p| p.get(&now)) {
-                                Some(&b) => body(now, b, v[2], &self.corners),
+                                Some(&b) => body(now, b, v[2], places, &self.corners),
                                 None => m.alone.push((now, v[2])),
                             }
                         }
@@ -773,12 +829,18 @@ impl Between {
             }
         }
         for &(now, before, n) in cloths {
-            body(now, before, n, &self.corners);
+            let corner = |k: u32| floats(&words(now + 12 * k as u64, 3)).try_into().unwrap_or([0.0; 3]);
+            body(now, before, n, [0, n / 3, 2 * (n / 3), n.saturating_sub(1)].map(corner), &self.corners);
+        }
+        if HELD.load(Relaxed) != held {
+            for t in tale {
+                crate::info!("native: between: {t}");
+            }
         }
         if TELL.fetch_update(Relaxed, Relaxed, |n| n.checked_sub(1)).is_ok() {
             for &(now, before, n) in cloths {
                 let at = |a: u64, k: u32| floats(&words(a + 12 * k as u64, 3));
-                crate::info!("native: between: cloth {now:#x} before {before:#x} (was there: {}) {n} corners: {:?} from {:?}, the middle one {:?} from {:?}", self.corners.contains(&before), at(now, 0), at(before, 0), at(now, n / 2), at(before, n / 2));
+                crate::info!("native: between: cloth {now:#x} before {before:#x} (was there: {}) {n} corners: {:?} from {:?}, the middle one {:?} from {:?}", self.corners.contains_key(&before), at(now, 0), at(before, 0), at(now, n / 2), at(before, n / 2));
             }
             for (a, n) in &m.alone {
                 crate::info!("native: between: {n} corners skinned at {a:#x}: no other set known");
@@ -1121,7 +1183,23 @@ fn check(lists: &[Tape], kept: &[Kept], picture: &Arc<Image>) -> Result<(), Stri
 
 #[cfg(test)]
 mod tests {
-    use super::{opened, wider};
+    use super::{Pace, opened, wider};
+
+    #[test]
+    fn put_somewhere_else() {
+        // The rider set two metres aside: his bones first, then the model with the bones back; then he stands, and walks.
+        let p = Pace::default().then(0.4).then(204.0);
+        assert_eq!(p, Pace { speed: 0.4, put: 1 });
+        let p = p.then(250.0);
+        assert_eq!(p.put, 2);
+        assert_eq!((p.then(0.0).put, p.then(4.0)), (0, Pace { speed: 4.0, put: 0 }));
+        // An arrow: two frames, then it flies; a wing that beats, and a horse.
+        let a = Pace::default().then(60.0).then(60.0).then(60.0);
+        assert_eq!((a, a.then(61.0).put), (Pace { speed: 60.0, put: 0 }, 0));
+        assert!([0.0, 9.0, 20.0, 40.0, 70.0, 75.0, 30.0, 3.0].windows(2).all(|w| Pace { speed: w[0], put: 0 }.then(w[1]).put == 0));
+        // (Nothing known of how far: it stays.)
+        assert_eq!(Pace::default().then(f32::NAN).put, 1);
+    }
 
     #[test]
     fn a_view_with_wider_edges() {

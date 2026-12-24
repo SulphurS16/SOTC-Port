@@ -118,6 +118,7 @@ pub fn control(line: &str) {
             Some(n) if n.parse::<u32>().is_ok() => super::between::set(n.parse().unwrap()),
             Some("marks") => super::between::mark(),
             Some("tell") => super::between::tell(),
+            Some("jumps") => super::between::JUMPS.store(true, Relaxed),
             _ => crate::warn!("native: between 0|1|2|3|auto|marks"),
         },
         // tables [N]: every table the programs of the next frames read, N uses of each program (2), into tables.txt; with the views' blocks.

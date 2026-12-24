@@ -50,6 +50,7 @@ fn main() {
             let _ = std::fs::write(file, look::icon(n).iter().flat_map(|p| [(p >> 16) as u8, (p >> 8) as u8, *p as u8, (p >> 24) as u8]).collect::<Vec<u8>>());
             return;
         }
+        [how, ..] if matches!(how.as_str(), "--version" | "--help" | "-h" | "/?") => return println!("Shadow of the Colossus, the PC port's launcher, version {}. It takes no options; the game's own: sotc --help", env!("CARGO_PKG_VERSION")),
         _ => {}
     }
     if let Err(e) = window(paths, own.clone()) {
