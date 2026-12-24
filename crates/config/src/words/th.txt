@@ -1,0 +1,424 @@
+# The port's own texts, as the word lists of the other languages have them on their left side (words.rs; a test holds them against this list, `tools/texts.py` looks for texts that aren't in it).
+# Short, and without colons and semicolons, in every language. {} stands for what changes: a number, a name, a folder.
+# Pages
+Display	การแสดงผล
+Graphics	กราฟิก
+Image	ภาพ
+Effects	เอฟเฟกต์
+Controls	การควบคุม
+Keyboard and Mouse	คีย์บอร์ดและเมาส์
+Controller	คอนโทรลเลอร์
+Keys and Buttons	คีย์และปุ่ม
+General	ทั่วไป
+Saves	ไฟล์เซฟ
+Achievements	ความสำเร็จ
+Game	เกม
+Frame rate, resolution, screen and window.	เฟรมเรต ความละเอียด จอภาพ และหน้าต่าง
+Quality, detail, shadows and the camera.	คุณภาพ รายละเอียด เงา และกล้อง
+Anti-aliasing, upscaling, HDR, HUD and menus.	การลดรอยหยัก การอัปสเกล HDR รวมถึง HUD และเมนู
+Blur, glow and other effects.	ภาพเบลอ แสงฟุ้ง และเอฟเฟกต์อื่นๆ
+The mouse, and a key for each action.	เมาส์และคีย์สำหรับแต่ละคำสั่ง
+Vibration, sticks, and a button for each action.	การสั่น จอยสติ๊ก และปุ่มสำหรับแต่ละคำสั่ง
+Sound, logos and the performance overlay.	เสียง โลโก้ และข้อมูลประสิทธิภาพ
+The save folder, backups and import.	โฟลเดอร์เซฟ ข้อมูลสำรอง และการนำเข้า
+The trophies you have and those to come.	ถ้วยรางวัลที่ได้รับแล้วและที่ยังไม่ได้รับ
+# Settings and what they are for
+Frame Rate Limit	จำกัดเฟรมเรต
+The most frames per second.	จำนวนเฟรมต่อวินาทีสูงสุด
+V-Sync	V-Sync
+Stops tearing. Off has the least delay.	ป้องกันภาพฉีกขาด ปิดไว้จะหน่วงน้อยที่สุด
+Low Latency	ความหน่วงต่ำ
+Starts each frame as late as possible for faster response.	เริ่มแต่ละเฟรมให้ช้าที่สุดเท่าที่ทำได้ เพื่อให้ตอบสนองเร็วขึ้น
+Frames In Between	แทรกเฟรม
+Draws more frames for smoother motion when the card has time.	สร้างเฟรมเพิ่มเพื่อให้ภาพลื่นไหลขึ้น เมื่อการ์ดจอมีเวลาเหลือ
+Resolution	ความละเอียด
+The size of the picture.	ขนาดของภาพ
+Aspect Ratio	อัตราส่วนภาพ
+The shape of the picture.	สัดส่วนของภาพ
+Window Mode	โหมดหน้าต่าง
+Alt+Enter switches between a window and the whole screen.	กด Alt+Enter เพื่อสลับระหว่างหน้าต่างกับเต็มจอ
+Monitor	จอภาพ
+The screen the game is on.	จอที่ใช้แสดงเกม
+Refresh Rate	อัตราการรีเฟรช
+The screen's rate in fullscreen.	อัตราการรีเฟรชของจอเมื่อเล่นแบบเต็มจอ
+Window Size	ขนาดหน้าต่าง
+The size of the window.	ขนาดของหน้าต่างเกม
+Image Fit	การปรับภาพให้พอดี
+How the picture fits a window of another shape.	วิธีปรับภาพเมื่อหน้าต่างมีสัดส่วนไม่ตรงกับภาพ
+Quality Preset	พรีเซ็ตคุณภาพ
+Sets detail, shadows, foliage and filtering together.	ตั้งค่ารายละเอียด เงา พืชพรรณ และการกรองพื้นผิวพร้อมกัน
+Detail Distance	ระยะแสดงรายละเอียด
+How far away models keep their detail.	ระยะที่โมเดลยังคงแสดงรายละเอียดครบ
+Shadow Distance	ระยะแสดงเงา
+How far away the sun's shadows reach.	ระยะไกลสุดที่แสดงเงาจากแสงอาทิตย์
+Shadow Quality	คุณภาพเงา
+How sharp the sun's shadows are.	ความคมชัดของเงาจากแสงอาทิตย์
+Foliage Distance	ระยะแสดงพืชพรรณ
+How far away grass and small plants grow.	ระยะไกลสุดที่แสดงหญ้าและพืชขนาดเล็ก
+Texture Filtering	การกรองพื้นผิว
+Keeps textures sharp at an angle.	ทำให้พื้นผิวที่มองจากมุมเอียงยังคงคมชัด
+Texture Memory	หน่วยความจำพื้นผิว
+How much video memory textures may use.	ปริมาณหน่วยความจำวิดีโอที่พื้นผิวใช้ได้
+Field of View	ขอบเขตการมองเห็น (FOV)
+How much you see at once.	ความกว้างของภาพที่มองเห็นได้ในคราวเดียว
+Camera Distance	ระยะกล้อง
+How far the camera stays behind Wander.	ระยะห่างของกล้องจากด้านหลังแวนเดอร์
+Anti-Aliasing	การลดรอยหยัก
+Smooths edges. DLSS, FSR and XeSS also upscale at a lower Render Scale.	ทำให้ขอบภาพเรียบเนียน DLSS, FSR และ XeSS จะอัปสเกลภาพด้วยเมื่อลดสเกลการเรนเดอร์
+Render Scale	สเกลการเรนเดอร์
+Lower is faster. Higher is smoother.	ค่าต่ำจะเร็วขึ้น ค่าสูงจะเรียบเนียนขึ้น
+Sharpening	เพิ่มความคมชัด
+Makes the picture crisper.	ทำให้ภาพคมชัดยิ่งขึ้น
+Window Scaling	การขยายภาพในหน้าต่าง
+How the picture is enlarged to the window. Bicubic is sharper.	วิธีขยายภาพให้เต็มหน้าต่าง ไบคิวบิกจะคมชัดกว่า
+HDR	HDR
+Needs HDR turned on in the system.	ต้องเปิดใช้ HDR ในระบบก่อน
+HDR Brightness	ความสว่าง HDR
+How bright white is in HDR.	ความสว่างของสีขาวใน HDR
+HUD Size	ขนาด HUD
+The size of the HUD.	ขนาดของ HUD
+HUD Edge Distance	ระยะห่างของ HUD จากขอบจอ
+How far the HUD stays from the screen's edges.	HUD อยู่ห่างจากขอบจอมากแค่ไหน
+HUD Width	ความกว้างของ HUD
+Where the HUD sits on wide screens.	ตำแหน่งของ HUD บนจอกว้าง
+Menu Size	ขนาดเมนู
+The size of the menus.	ขนาดของเมนู
+Cutscene Bars	แถบดำในคัตซีน
+Black bars in cutscenes. Automatic leaves them out on wide screens.	แสดงแถบดำในคัตซีน โหมดอัตโนมัติจะไม่แสดงบนจอกว้าง
+Motion Blur	เบลอภาพเคลื่อนไหว
+Blurs fast movement.	เบลอภาพเมื่อเคลื่อนไหวเร็ว
+Depth of Field	ความลึกของภาพ
+Blurs what is out of focus.	เบลอส่วนที่อยู่นอกโฟกัส
+Bloom	แสงฟุ้ง
+A glow around bright lights.	แสงเรืองรอบบริเวณที่สว่างจ้า
+Vignette	วิกเนต
+Darker corners of the picture.	ทำให้มุมภาพมืดลง
+Film Grain	รอยฟิล์มเกรน
+Fine noise over the picture.	เม็ดเกรนละเอียดบนภาพ
+Mouse Look	หมุนมุมกล้องด้วยเมาส์
+The mouse turns the camera.	ใช้เมาส์ควบคุมมุมกล้อง
+Mouse Sensitivity	ความไวของเมาส์
+How fast the mouse turns the camera.	ความเร็วในการหมุนมุมกล้องด้วยเมาส์
+Vertical Sensitivity	ความไวแนวตั้ง
+How fast the mouse turns the camera up and down.	ความเร็วในการหมุนมุมกล้องขึ้นลงด้วยเมาส์
+Invert Mouse X	กลับด้านเมาส์แกน X
+Moving the mouse right looks left.	เลื่อนเมาส์ไปทางขวาแล้วกล้องจะหันไปทางซ้าย
+Invert Mouse Y	กลับด้านเมาส์แกน Y
+Moving the mouse forward looks down.	เลื่อนเมาส์ไปข้างหน้าแล้วกล้องจะก้มลง
+Mouse in Menus	ใช้เมาส์ในเมนู
+Left click selects. Right click goes back.	คลิกซ้ายเพื่อเลือก คลิกขวาเพื่อย้อนกลับ
+Button Prompts	สัญลักษณ์ปุ่ม
+The buttons the menus show. Automatic follows the last device used.	ปุ่มที่แสดงในเมนู โหมดอัตโนมัติจะแสดงตามอุปกรณ์ที่ใช้ล่าสุด
+Vibration	การสั่น
+How strongly the controller vibrates.	ความแรงในการสั่นของคอนโทรลเลอร์
+Stick Dead Zone	เดดโซนของจอยสติ๊ก
+How far a worn stick may rest from its middle.	ระยะเบี่ยงจากจุดกึ่งกลางที่ยอมรับได้ของจอยสติ๊กที่สึกหรอ
+Speaker Setup	การตั้งค่าลำโพง
+Automatic follows the audio device.	โหมดอัตโนมัติจะปรับตามอุปกรณ์เสียง
+Audio Device	อุปกรณ์เสียง
+The device that plays the sound.	อุปกรณ์ที่ใช้เล่นเสียง
+Volume	ระดับเสียง
+How loud the whole game is.	ความดังของเสียงทั้งเกม
+Mute in Background	ปิดเสียงเมื่ออยู่เบื้องหลัง
+Mutes the game while another window is in front.	ปิดเสียงเกมขณะที่มีหน้าต่างอื่นอยู่ด้านหน้า
+Pause in Background	หยุดเกมเมื่ออยู่เบื้องหลัง
+Pauses the game while another window is in front.	หยุดเกมชั่วคราวขณะที่มีหน้าต่างอื่นอยู่ด้านหน้า
+Skip Intro Logos	ข้ามโลโก้เปิดเกม
+Starts at the title screen.	เริ่มที่หน้าจอไตเติลทันที
+Performance Overlay	แสดงข้อมูลประสิทธิภาพ
+Shows the frame rate and more in the corner.	แสดงเฟรมเรตและข้อมูลอื่นๆ ที่มุมจอ
+Save Backups	สำรองไฟล์เซฟ
+Keeps copies of your saves.	เก็บสำเนาไฟล์เซฟของคุณไว้
+Hidden Trophies	ถ้วยรางวัลที่ซ่อนอยู่
+Shows the names of hidden trophies.	แสดงชื่อของถ้วยรางวัลที่ซ่อนอยู่
+Needs a restart.	ต้องรีสตาร์ตเกม
+# What they can be set to
+On	เปิด
+Off	ปิด
+Fast	เร็ว
+Low	ต่ำ
+High	สูง
+Ultra	สูงสุด
+Custom	กำหนดเอง
+Custom...	กำหนดเอง...
+{} (Custom)	{} (กำหนดเอง)
+Automatic	อัตโนมัติ
+Unlimited	ไม่จำกัด
+Display ({})	จอภาพ ({})
+Windowed	หน้าต่าง
+Borderless	หน้าต่างไร้ขอบ
+Fullscreen	เต็มจอ
+Black Bars	แถบดำ
+Stretch	ยืดภาพ
+Same as Desktop	เท่ากับเดสก์ท็อป
+Centred	ตรงกลาง
+Full Width	เต็มความกว้าง
+Bicubic	ไบคิวบิก
+Bilinear	ไบลิเนียร์
+Sharp Pixels	พิกเซลคมชัด
+Game's Filter	ฟิลเตอร์ของเกม
+{} % (Supersampling)	{} % (ซูเปอร์แซมปลิง)
+{} % (Native)	{} % (ความละเอียดดั้งเดิม)
+{} % (Ultra Quality)	{} % (คุณภาพสูงสุด)
+{} % (Quality)	{} % (คุณภาพ)
+{} % (Balanced)	{} % (สมดุล)
+{} % (Performance)	{} % (ประสิทธิภาพ)
+{} % (Ultra Performance)	{} % (ประสิทธิภาพสูงสุด)
+Keyboard & Mouse	คีย์บอร์ดและเมาส์
+Stereo	สเตอริโอ
+{} Surround	เซอร์ราวด์ {}
+Enter a number from 20 to 1000.	ป้อนตัวเลขตั้งแต่ 20 ถึง 1000
+# Actions, keys and buttons
+Action	คำสั่ง
+Move Forward	เคลื่อนที่ไปข้างหน้า
+Move Back	เคลื่อนที่ไปข้างหลัง
+Move Left	เคลื่อนที่ไปทางซ้าย
+Move Right	เคลื่อนที่ไปทางขวา
+Walk (Hold)	เดิน (กดค้าง)
+Jump, Confirm	กระโดด / ยืนยัน
+Attack	โจมตี
+Grab	ยึดเกาะ
+Aim	เล็ง
+Call and Ride Agro	เรียกและขี่อาโกร
+Roll, Back	ม้วนตัว / ย้อนกลับ
+Focus Camera	โฟกัสมุมกล้อง
+Look at Colossus	ดูที่ตัวยักษ์
+Put Weapon Away	ปลดอาวุธ
+D-pad Up	ปุ่มทิศทางขึ้น
+D-pad Down	ปุ่มทิศทางลง
+D-pad Left	ปุ่มทิศทางซ้าย
+D-pad Right	ปุ่มทิศทางขวา
+Bow	ธนู
+Sword	ดาบ
+Camera Up	หมุนกล้องขึ้น
+Camera Down	หมุนกล้องลง
+Camera Left	หมุนกล้องไปทางซ้าย
+Camera Right	หมุนกล้องไปทางขวา
+Pause, Back	หยุดเกม / ย้อนกลับ
+Pause	หยุดเกม
+World Map	แผนที่โลก
+Photo Mode	โหมดถ่ายภาพ
+Free Camera	กล้องอิสระ
+Screenshot	ถ่ายภาพหน้าจอ
+None	ไม่มี
+Press a key...	กดคีย์ที่ต้องการ...
+Press a button...	กดปุ่มที่ต้องการ...
+Left or right, then the new key. Escape keeps the old one.	กดซ้ายหรือขวา แล้วกดคีย์ใหม่ กด Escape เพื่อใช้คีย์เดิม
+Left or right, then the new button. Waiting keeps the old one.	กดซ้ายหรือขวา แล้วกดปุ่มใหม่ หากไม่กดจะใช้ปุ่มเดิม
+Press the new key for {}. Escape keeps the old one.	กดคีย์ใหม่สำหรับ "{}" กด Escape เพื่อใช้คีย์เดิม
+Press the new button for {}. Escape keeps the old one.	กดปุ่มใหม่สำหรับ "{}" กด Escape เพื่อใช้ปุ่มเดิม
+All keys and buttons are back to default.	รีเซ็ตคีย์และปุ่มทั้งหมดเป็นค่าเริ่มต้นแล้ว
+Left Mouse Button	ปุ่มเมาส์ซ้าย
+Right Mouse Button	ปุ่มเมาส์ขวา
+Middle Mouse Button	ปุ่มเมาส์กลาง
+Mouse Button 4	ปุ่มเมาส์ 4
+Mouse Button 5	ปุ่มเมาส์ 5
+Wheel Up	เลื่อนล้อเมาส์ขึ้น
+Wheel Down	เลื่อนล้อเมาส์ลง
+Left Shift	Shift ซ้าย
+Right Shift	Shift ขวา
+Left Ctrl	Ctrl ซ้าย
+Right Ctrl	Ctrl ขวา
+Left Alt	Alt ซ้าย
+Right Alt	Alt ขวา
+Up Arrow	ลูกศรขึ้น
+Down Arrow	ลูกศรลง
+Left Arrow	ลูกศรซ้าย
+Right Arrow	ลูกศรขวา
+Left Stick Click	กดจอยสติ๊กซ้าย
+Right Stick Click	กดจอยสติ๊กขวา
+Cross	ปุ่มกากบาท
+Circle	ปุ่มวงกลม
+Square	ปุ่มสี่เหลี่ยม
+Triangle	ปุ่มสามเหลี่ยม
+Touchpad	ทัชแพด
+Microphone	ไมโครโฟน
+Share	แชร์
+# Saves
+Choose Save Folder	เลือกโฟลเดอร์เซฟ
+The folder your saves are kept in.	โฟลเดอร์ที่ใช้เก็บไฟล์เซฟของคุณ
+Open Save Folder	เปิดโฟลเดอร์เซฟ
+Shows your saves.	แสดงไฟล์เซฟของคุณ
+Open Backup Folder	เปิดโฟลเดอร์ข้อมูลสำรอง
+Shows the backups. Import one to go back to it.	แสดงข้อมูลสำรอง นำเข้าชุดที่ต้องการเพื่อย้อนกลับไปใช้
+Import PS4 Save	นำเข้าไฟล์เซฟ PS4
+A decrypted PS4 save, or a backup, for the next start.	ไฟล์เซฟ PS4 ที่ถอดรหัสแล้วหรือข้อมูลสำรอง สำหรับใช้เมื่อเปิดเกมครั้งถัดไป
+Choose the folder for your saves.	เลือกโฟลเดอร์สำหรับเก็บไฟล์เซฟ
+Choose a decrypted PS4 save or a backup.	เลือกไฟล์เซฟ PS4 ที่ถอดรหัสแล้วหรือข้อมูลสำรอง
+The saves are there already.	ไฟล์เซฟอยู่ที่นั่นแล้ว
+The saves in that folder are used from the next start on.	จะใช้ไฟล์เซฟในโฟลเดอร์นั้นตั้งแต่เปิดเกมครั้งถัดไป
+The saves in that folder are used from now on.	จะใช้ไฟล์เซฟในโฟลเดอร์นั้นตั้งแต่ตอนนี้เป็นต้นไป
+The saves were copied there.	คัดลอกไฟล์เซฟไปที่นั่นแล้ว
+The saves can't be copied there.	คัดลอกไฟล์เซฟไปที่นั่นไม่ได้
+The saves can't be copied there. {}	คัดลอกไฟล์เซฟไปที่นั่นไม่ได้ {}
+The saves can't be copied.	คัดลอกไฟล์เซฟไม่ได้
+One save is imported at the next start.	จะนำเข้าไฟล์เซฟ 1 ไฟล์เมื่อเปิดเกมครั้งถัดไป
+{} saves are imported at the next start.	จะนำเข้าไฟล์เซฟ {} ไฟล์เมื่อเปิดเกมครั้งถัดไป
+There is no save in that folder.	ไม่มีไฟล์เซฟในโฟลเดอร์นั้น
+There are too many folders in there. Choose one nearer to the saves.	มีโฟลเดอร์ข้างในมากเกินไป เลือกโฟลเดอร์ที่ใกล้ไฟล์เซฟกว่านี้
+{} holds a save of another game.	โฟลเดอร์ {} มีไฟล์เซฟของเกมอื่นอยู่
+{} is still encrypted. The port needs decrypted saves.	ไฟล์ {} ยังเข้ารหัสอยู่ เวอร์ชัน PC ต้องใช้ไฟล์เซฟที่ถอดรหัสแล้ว
+There is no saved data.	ไม่มีข้อมูลเซฟ
+Save the game?	ต้องการเซฟเกมหรือไม่
+Load this save?	ต้องการโหลดไฟล์เซฟนี้หรือไม่
+Overwrite this save?	ต้องการเขียนทับไฟล์เซฟนี้หรือไม่
+There is no room on the disk for the save.	พื้นที่ดิสก์ไม่เพียงพอสำหรับไฟล์เซฟ
+The save is damaged.	ไฟล์เซฟเสียหาย
+Saved.	เซฟแล้ว
+Loaded.	โหลดแล้ว
+The damaged save was deleted.	ลบไฟล์เซฟที่เสียหายแล้ว
+The save was damaged. A new one was made.	ไฟล์เซฟเสียหาย ระบบสร้างไฟล์ใหม่แล้ว
+The save is damaged. Restore its backup?	ไฟล์เซฟเสียหาย ต้องการกู้คืนจากข้อมูลสำรองหรือไม่
+There are too many saves.	มีไฟล์เซฟมากเกินไป
+The save can't be used.	ใช้ไฟล์เซฟนี้ไม่ได้
+# Achievements
+Trophy Names	ชื่อถ้วยรางวัล
+Choose the folder with your decrypted trophy files.	เลือกโฟลเดอร์ที่มีไฟล์ถ้วยรางวัลซึ่งถอดรหัสแล้ว
+There is no TROPCONF.SFM in that folder.	ไม่มีไฟล์ TROPCONF.SFM ในโฟลเดอร์นั้น
+These files are still encrypted.	ไฟล์เหล่านี้ยังเข้ารหัสอยู่
+The files can't be read.	อ่านไฟล์ไม่ได้
+The files can't be copied.	คัดลอกไฟล์ไม่ได้
+The trophies have their names from the next start on.	ชื่อถ้วยรางวัลจะแสดงตั้งแต่เปิดเกมครั้งถัดไป
+Trophy {}	ถ้วยรางวัลที่ {}
+Its name needs your decrypted trophy files.	ต้องมีไฟล์ถ้วยรางวัลที่ถอดรหัสแล้วจึงจะแสดงชื่อได้
+Hidden Trophy	ถ้วยรางวัลที่ซ่อนอยู่
+Its name shows once you earn it.	ชื่อจะแสดงเมื่อคุณได้รับถ้วยรางวัลนี้
+Locked	ยังไม่ได้รับ
+Unlocked	ได้รับแล้ว
+Trophy Earned	ได้รับถ้วยรางวัล
+Platinum Trophy Earned	ได้รับถ้วยรางวัลแพลทินัม
+Gold Trophy Earned	ได้รับถ้วยรางวัลทอง
+Silver Trophy Earned	ได้รับถ้วยรางวัลเงิน
+Bronze Trophy Earned	ได้รับถ้วยรางวัลทองแดง
+Platinum	แพลทินัม
+Gold	ทอง
+Silver	เงิน
+Bronze	ทองแดง
+# What the port says over the game
+Quit Game	ออกจากเกม
+Preparing the game for this PC, {} %	กำลังเตรียมเกมสำหรับ PC นี้ {} %
+This is needed once after an update.	ต้องทำเพียงครั้งเดียวหลังการอัปเดต
+{} can't be used here.	ใช้ {} บนเครื่องนี้ไม่ได้
+The game's own filter takes its place.	จะใช้ฟิลเตอร์ของเกมแทน
+Keys	การตั้งค่าคีย์
+The keys can't be saved now.	ตอนนี้บันทึกคีย์ไม่ได้
+This is another version of the game.	นี่คือเกมเวอร์ชันอื่น
+Some PC settings may not work.	การตั้งค่าบางอย่างของเวอร์ชัน PC อาจใช้ไม่ได้
+Something went wrong, error {}.	เกิดข้อผิดพลาด รหัส {}
+# Starting, and how the game ended
+Choose the folder of the game.	เลือกโฟลเดอร์ของเกม
+The game didn't end properly last time.	ครั้งก่อนเกมปิดไม่สมบูรณ์
+Start once with default settings?	ต้องการเปิดเกมด้วยการตั้งค่าเริ่มต้นหนึ่งครั้งหรือไม่
+The game was ended from outside.	เกมถูกปิดจากภายนอก
+The game was started in a way it doesn't know.	เกมถูกเปิดด้วยวิธีที่ไม่รู้จัก
+The graphics card stopped answering. A current driver may help.	การ์ดจอหยุดตอบสนอง การอัปเดตไดรเวอร์อาจช่วยได้
+The game is already running.	เกมกำลังทำงานอยู่แล้ว
+The game's files weren't found.	ไม่พบไฟล์เกม
+The game's files aren't right.	ไฟล์เกมไม่ถูกต้อง
+The port needs the European version 1.01, CUSA08809.	เวอร์ชัน PC ต้องใช้เกมเวอร์ชันยุโรป 1.01 รหัส CUSA08809
+The game couldn't start. A current graphics driver may help.	เปิดเกมไม่ได้ การอัปเดตไดรเวอร์กราฟิกอาจช่วยได้
+The port can't write to its folder. The disk may be full.	เวอร์ชัน PC เขียนไฟล์ลงโฟลเดอร์ของตัวเองไม่ได้ ดิสก์อาจเต็ม
+Another program is in the way of the game. Close overlays and try again.	มีโปรแกรมอื่นรบกวนเกม ปิดโอเวอร์เลย์แล้วลองอีกครั้ง
+This PC's processor is too old for the game.	ซีพียูของ PC นี้เก่าเกินไปสำหรับเกมนี้
+The PC ran out of memory. Close other programs and try again.	หน่วยความจำของ PC ไม่พอ ปิดโปรแกรมอื่นแล้วลองอีกครั้ง
+The game couldn't start. The logs show why.	เปิดเกมไม่ได้ ดูสาเหตุได้ในไฟล์ log
+The game stopped because of a fault.	เกมหยุดทำงานเนื่องจากข้อผิดพลาด
+# The game's files
+The game's files are fine.	ไฟล์เกมปกติดี
+The game's files are complete and undamaged.	ไฟล์เกมครบถ้วนและไม่เสียหาย
+There is no game in that folder.	ไม่พบเกมในโฟลเดอร์นั้น
+This is version {}. The port needs 1.01.	นี่คือเกมเวอร์ชัน {} แต่เวอร์ชัน PC ต้องใช้ 1.01
+This is {} ({}). The port needs the European version CUSA08809.	นี่คือ {} ({}) แต่เวอร์ชัน PC ต้องใช้เวอร์ชันยุโรป CUSA08809
+{} is missing.	ไม่พบไฟล์ {}
+{} is missing. Trophies have no pictures without it.	ไม่พบไฟล์ {} ถ้าไม่มีไฟล์นี้ ถ้วยรางวัลจะไม่มีรูปภาพ
+{} is damaged. Copy it again.	ไฟล์ {} เสียหาย โปรดคัดลอกใหม่
+{} is still encrypted. The port needs decrypted files.	ไฟล์ {} ยังเข้ารหัสอยู่ เวอร์ชัน PC ต้องใช้ไฟล์ที่ถอดรหัสแล้ว
+{} is from another version, or was changed.	ไฟล์ {} มาจากเวอร์ชันอื่นหรือถูกแก้ไข
+# The launcher
+Play	เล่น
+Reset settings	รีเซ็ตการตั้งค่า
+Open logs	เปิดไฟล์ log
+Uninstall	ถอนการติดตั้ง
+Update	อัปเดต
+Undo Update	ย้อนการอัปเดต
+Join the Discord	เข้าร่วม Discord
+Game Folder	โฟลเดอร์เกม
+Choose...	เลือก...
+Open	เปิด
+Choose the folder with your own copy of the game, decrypted, version 1.01, CUSA08809.	เลือกโฟลเดอร์ที่มีเกมฉบับของคุณเอง ซึ่งถอดรหัสแล้ว เวอร์ชัน 1.01 รหัส CUSA08809
+Check Every File	ตรวจสอบทุกไฟล์
+Checking the game's files, {} %	กำลังตรวจสอบไฟล์เกม {} %
+The game is in the folder of an older version.	เกมอยู่ในโฟลเดอร์ของเวอร์ชันเก่า
+Move It Here	ย้ายมาที่นี่
+The game can't be moved. {}	ย้ายเกมไม่ได้ {}
+Safe Mode	โหมดปลอดภัย
+Starts once with default settings.	เปิดเกมด้วยการตั้งค่าเริ่มต้นหนึ่งครั้ง
+Check for Updates	ตรวจหาการอัปเดต
+Looks for a new version at every start.	ค้นหาเวอร์ชันใหม่ทุกครั้งที่เปิด
+Desktop Shortcut	ทางลัดบนเดสก์ท็อป
+Start Menu Shortcut	ทางลัดในเมนูเริ่มต้น
+Menu Entry	ทางลัดในเมนูแอป
+There is no place for it here.	ระบบนี้ไม่มีที่สำหรับวางทางลัด
+Finding the settings that suit this PC...	กำลังหาการตั้งค่าที่เหมาะกับ PC นี้...
+The settings suit this PC.	การตั้งค่าเหมาะกับ PC นี้แล้ว
+The settings can't be read. {}	อ่านการตั้งค่าไม่ได้ {}
+The settings can't be read now.	ตอนนี้อ่านการตั้งค่าไม่ได้
+The settings can't be written. {}	บันทึกการตั้งค่าไม่ได้ {}
+Put all settings and keys back to default?	ต้องการรีเซ็ตการตั้งค่าและคีย์ทั้งหมดเป็นค่าเริ่มต้นหรือไม่
+All settings are back to default.	รีเซ็ตการตั้งค่าทั้งหมดเป็นค่าเริ่มต้นแล้ว
+Reset	รีเซ็ต
+Cancel	ยกเลิก
+Save Folder	โฟลเดอร์เซฟ
+Default	ค่าเริ่มต้น
+Backup	ข้อมูลสำรอง
+Place	สถานที่
+There is no backup yet.	ยังไม่มีข้อมูลสำรอง
+While Playing	ระหว่างเล่น
+By Hand	สำรองเอง
+Before an Import	ก่อนนำเข้า
+Before a Restore	ก่อนกู้คืน
+Restore	กู้คืน
+Back Up Now	สำรองข้อมูลตอนนี้
+All saves are backed up.	สำรองไฟล์เซฟทั้งหมดแล้ว
+There are no saves yet.	ยังไม่มีไฟล์เซฟ
+The backup is back. What it replaced was backed up.	กู้คืนข้อมูลสำรองแล้ว และสำรองไฟล์ที่ถูกแทนที่ไว้ด้วย
+The backup can't be put back. {}	กู้คืนข้อมูลสำรองไม่ได้ {}
+Import these saves? The ones they replace are backed up first.	ต้องการนำเข้าไฟล์เซฟเหล่านี้หรือไม่ ระบบจะสำรองไฟล์ที่ถูกแทนที่ไว้ก่อน
+Import	นำเข้า
+One save was imported.	นำเข้าไฟล์เซฟ 1 ไฟล์แล้ว
+{} saves were imported.	นำเข้าไฟล์เซฟ {} ไฟล์แล้ว
+Not all saves could be imported. {}	นำเข้าไฟล์เซฟได้ไม่ครบ {}
+The game is running.	เกมกำลังทำงานอยู่
+The launcher can't open its window. {}	เปิดหน้าต่างตัวเปิดเกมไม่ได้ {}
+The game didn't end properly last time. Safe Mode may help.	ครั้งก่อนเกมปิดไม่สมบูรณ์ โหมดปลอดภัยอาจช่วยได้
+The game can't be started. {}	เปิดเกมไม่ได้ {}
+There are no logs yet.	ยังไม่มีไฟล์ log
+Close	ปิด
+OK	ตกลง
+DLSS needs a file from NVIDIA.	DLSS ต้องใช้ไฟล์จาก NVIDIA
+Download DLSS	ดาวน์โหลด DLSS
+Download NVIDIA's DLSS file, 59 MB? With it you accept NVIDIA's license.	ต้องการดาวน์โหลดไฟล์ DLSS ของ NVIDIA (59 MB) หรือไม่ การดาวน์โหลดถือว่ายอมรับสัญญาอนุญาตของ NVIDIA
+Download	ดาวน์โหลด
+Read the License	อ่านสัญญาอนุญาต
+Downloading DLSS, {} %	กำลังดาวน์โหลด DLSS, {} %
+DLSS is ready. Choose it under Anti-Aliasing.	DLSS พร้อมใช้งานแล้ว เลือกได้ที่การลดรอยหยัก
+Remove the port from this PC? The game's files stay.	ต้องการลบเวอร์ชัน PC ออกจากเครื่องนี้หรือไม่ ไฟล์เกมจะยังอยู่
+Delete saves too	ลบไฟล์เซฟด้วย
+The port is removed.	ลบเวอร์ชัน PC แล้ว
+The port is removed. Delete what is left by hand. {}	ลบแล้ว โปรดลบส่วนที่เหลือเอง {}
+The settings and saves of the earlier version are here.	นำการตั้งค่าและไฟล์เซฟจากเวอร์ชันก่อนมาใช้แล้ว
+Not all of the earlier version could be taken over. It is still there.	นำข้อมูลจากเวอร์ชันก่อนมาได้ไม่ครบ เวอร์ชันก่อนยังอยู่ที่เดิม
+Version {} is out.	เวอร์ชัน {} ออกแล้ว
+Downloading version {}, {} %	กำลังดาวน์โหลดเวอร์ชัน {}, {} %
+Installing...	กำลังติดตั้ง...
+Version {} is installed.	ติดตั้งเวอร์ชัน {} แล้ว
+The update was interrupted. The old version is back.	การอัปเดตถูกขัดจังหวะ กลับไปใช้เวอร์ชันเก่าแล้ว
+The new version didn't start. The old one is back.	เปิดเวอร์ชันใหม่ไม่ได้ กลับไปใช้เวอร์ชันเก่าแล้ว
+Close the game first.	โปรดปิดเกมก่อน
+The download stopped. {}	การดาวน์โหลดหยุดลง {}
+The download isn't right. Nothing was changed.	ไฟล์ที่ดาวน์โหลดไม่ถูกต้อง ไม่มีการเปลี่ยนแปลงใดๆ
+The download is damaged. Nothing was changed.	ไฟล์ที่ดาวน์โหลดเสียหาย ไม่มีการเปลี่ยนแปลงใดๆ
+The download holds another version. Nothing was changed.	ไฟล์ที่ดาวน์โหลดเป็นเวอร์ชันอื่น ไม่มีการเปลี่ยนแปลงใดๆ
+The disk can't take the update. {}	เขียนการอัปเดตลงดิสก์ไม่ได้ {}
+The folder can't be written to. {}	เขียนไฟล์ลงโฟลเดอร์ไม่ได้ {}
+{} can't be replaced. {}	แทนที่ไฟล์ {} ไม่ได้ {}

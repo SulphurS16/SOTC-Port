@@ -214,7 +214,7 @@ pub fn values(key: &str, here: &Here, now: &str) -> Vec<(String, String)> {
     }
     let mut v = match key {
         "frame_limit" => {
-            let mut v = vec![("display".to_string(), here.hz.filter(|n| *n > 0).map_or("Display".into(), |hz| format!("Display ({hz})")))];
+            let mut v = vec![("display".to_string(), here.hz.filter(|n| *n > 0).map_or("Automatic".into(), |hz| format!("Display ({hz})")))];
             v.extend(RATES.iter().map(|n| (n.to_string(), n.to_string())));
             v.push(s("none", "Unlimited"));
             v
@@ -229,8 +229,8 @@ pub fn values(key: &str, here: &Here, now: &str) -> Vec<(String, String)> {
             }
             v
         }
-        "render_resolution" => std::iter::once(("display".to_string(), here.screen.map_or("Display".into(), |(w, h)| format!("Display ({w} x {h})")))).chain(SIZES.map(size)).collect(),
-        "aspect_ratio" => Aspect::ALL.iter().map(|a| s(a.key(), &if *a == Aspect::Display { "Display".to_string() } else { a.key().replace(':', "/") })).collect(),
+        "render_resolution" => std::iter::once(("display".to_string(), here.screen.map_or("Automatic".into(), |(w, h)| format!("Display ({w} x {h})")))).chain(SIZES.map(size)).collect(),
+        "aspect_ratio" => Aspect::ALL.iter().map(|a| s(a.key(), &if *a == Aspect::Display { "Automatic".to_string() } else { a.key().replace(':', "/") })).collect(),
         "display_mode" => list(&[("windowed", "Windowed"), ("borderless", "Borderless"), ("fullscreen", "Fullscreen")]),
         "monitor" => std::iter::once(s("primary", "Automatic")).chain(here.monitors.iter().map(|n| s(n, n))).collect(),
         "refresh_rate" => std::iter::once(s("desktop", "Automatic")).chain(here.rates.iter().map(|r| (r.to_string(), format!("{r} Hz")))).collect(),

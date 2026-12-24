@@ -168,8 +168,7 @@ pub fn drawn(text: &str) -> String {
     ];
     const HAMZA: char = '\u{621}';
     const LAM: char = '\u{644}';
-    let arabic = |c: char| ('\u{600}'..='\u{6FF}').contains(&c);
-    if !text.chars().any(arabic) {
+    if !text.chars().any(|c| ('\u{600}'..='\u{6FF}').contains(&c)) {
         return text.to_string();
     }
     let shape = |c: char| SHAPES.iter().find(|s| s.0 == c);
@@ -196,25 +195,60 @@ pub fn drawn(text: &str) -> String {
         (joined, i) = (next, i + 1);
     }
     // The last first, but for numbers and other scripts' words, which keep their order; brackets turn round.
-    let left = |c: char| c.is_alphanumeric() && !arabic(c) && !('\u{FE70}'..='\u{FEFF}').contains(&c);
     let mut line: Vec<char> = Vec::with_capacity(out.len());
-    let mut end = out.len();
-    while end > 0 {
-        let c = out[end - 1];
-        if !left(c) {
-            line.push(match c { '(' => ')', ')' => '(', '[' => ']', ']' => '[', c => c });
-            end -= 1;
-            continue;
-        }
-        let mut from = end - 1;
-        // (A word or number goes on over what stands within it: 1.01, 16/9, a name of two words.)
-        while from > 0 && (left(out[from - 1]) || (from > 1 && matches!(out[from - 1], '.' | '/' | '-' | '+' | ' ' | '&' | '\'') && left(out[from - 2]))) {
-            from -= 1;
-        }
-        line.extend(&out[from..end]);
-        end = from;
+    for (keeps, part) in runs(&out).into_iter().rev() {
+        if keeps { line.extend(part) } else { line.extend(part.iter().rev().map(|c| turned(*c))) }
     }
     line.into_iter().collect()
+}
+fn turned(c: char) -> char {
+    match c { '(' => ')', ')' => '(', '[' => ']', ']' => '[', c => c }
+}
+/// An Arabic text's parts, in the order it is read: numbers and other scripts' words, which are read from the left (true), and what is between them.
+fn runs(l: &[char]) -> Vec<(bool, &[char])> {
+    let left = |c: char| c.is_alphanumeric() && !matches!(c, '\u{600}'..='\u{6FF}' | '\u{FE70}'..='\u{FEFF}');
+    let (mut out, mut from) = (Vec::new(), 0);
+    while from < l.len() {
+        let keeps = left(l[from]);
+        let mut to = from + 1;
+        // (A word or number goes on over what stands within it: 1.01, 16/9, a name of two words.)
+        while to < l.len() && if keeps { left(l[to]) || matches!(l[to], '.' | '/' | '-' | '+' | ' ' | '&' | '\'') && l.get(to + 1).is_some_and(|c| left(*c)) } else { !left(l[to]) } {
+            to += 1;
+        }
+        out.push((keeps, &l[from..to]));
+        from = to;
+    }
+    out
+}
+/// The same text for whoever puts letters in order by itself, as Windows does: a number of two parts ("2560 x 1440") stays together, with a mark on both sides that says it is
+/// read from the left.
+pub fn marked(text: &str) -> String {
+    if !text.chars().any(|c| ('\u{600}'..='\u{6FF}').contains(&c)) {
+        return text.to_string();
+    }
+    let l: Vec<char> = text.chars().collect();
+    runs(&l).into_iter().map(|(keeps, p)| { let p: String = p.iter().collect(); if keeps { format!("\u{200E}{p}\u{200E}") } else { p } }).collect()
+}
+/// And for the game's own menus: they turn the letters of each Arabic part round and leave the parts as they stand from the left, so its texts have the last part first
+/// ("1" before "the colossus").
+pub fn for_game(text: &str) -> String {
+    let arabic = |c: &char| ('\u{600}'..='\u{6FF}').contains(c);
+    if !text.chars().any(|c| arabic(&c)) {
+        return text.to_string();
+    }
+    let l: Vec<char> = text.chars().collect();
+    let mut out = String::new();
+    for (keeps, p) in runs(&l).into_iter().rev() {
+        let (Some(a), Some(b)) = (p.iter().position(arabic).filter(|_| !keeps), p.iter().rposition(arabic)) else {
+            if keeps { out.extend(p) } else { out.extend(p.iter().rev().map(|c| turned(*c))) }
+            continue;
+        };
+        // (Blanks, stops and brackets at its ends aren't the part's own there.)
+        out.extend(p[b + 1..].iter().rev().map(|c| turned(*c)));
+        out.extend(&p[a..=b]);
+        out.extend(p[..a].iter().rev().map(|c| turned(*c)));
+    }
+    out
 }
 
 #[cfg(test)]
@@ -237,6 +271,29 @@ mod tests {
         assert_eq!(drawn("\u{633}\u{644}\u{627}\u{645}"), "\u{FEE1}\u{FEFC}\u{FEB3}");
         assert_eq!(drawn("\u{628}\u{628} 16/9 (\u{627})"), "(\u{FE8D}) 16/9 \u{FE90}\u{FE91}");
         assert_eq!(drawn("16/9 (x)"), "16/9 (x)");
+        // As the game's own texts have them: a colossus and its number, a sentence and its stop.
+        assert_eq!(for_game("\u{627}\u{628} 1"), "1 \u{627}\u{628}");
+        assert_eq!(for_game("\u{627}\u{628} (2560 x 1440)."), ".(2560 x 1440) \u{627}\u{628}");
+        assert_eq!(marked("\u{627} (2560 x 1440)"), "\u{627} (\u{200E}2560 x 1440\u{200E})");
+        // Turned round part by part, as the game does it, every text comes out as it is drawn.
+        for l in FILES.iter().find(|f| f.0 == "ar").unwrap().1.lines().filter_map(|l| l.split_once('\t')) {
+            let own = for_game(&l.1.replace("{}", "3 x 4"));
+            let c: Vec<char> = own.chars().collect();
+            let arabic = |c: &char| ('\u{600}'..='\u{6FF}').contains(c);
+            let (mut seen, mut i) = (String::new(), 0);
+            while i < c.len() {
+                if !arabic(&c[i]) {
+                    seen.push(c[i]);
+                    i += 1;
+                    continue;
+                }
+                let part = runs(&c[i..])[0].1;
+                let to = i + part.iter().rposition(arabic).unwrap() + 1;
+                seen.push_str(&drawn(&c[i..to].iter().collect::<String>()));
+                i = to;
+            }
+            assert_eq!(seen, drawn(&l.1.replace("{}", "3 x 4")), "{}", l.0);
+        }
     }
 
     #[test]
