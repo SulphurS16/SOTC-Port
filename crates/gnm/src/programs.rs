@@ -284,6 +284,9 @@ pub struct Programs {
     listed: AtomicUsize,
     /// How many pipelines were known when the list the port carries had been read (`know`; 0: it wasn't).
     carried: AtomicUsize,
+    /// Programs that no list names are made ready too, after all that is known to be wanted: most of the game's 16,750, few of which it ever draws with. Without, they are made
+    /// when they are first needed. (NVIDIA's driver keeps some 170 KB of the PC's memory for each, 2 GB in all, and their code on the card: examples/drivermem.rs, 2026-12-24.)
+    pub everything: std::sync::atomic::AtomicBool,
     /// Pipelines from the store a helper is making (`Left::pipelines`).
     storing: AtomicUsize,
     /// Compute programs whose pipelines dispatches wait for (`want`): made before anything else, the largest first. (A first start's
@@ -386,6 +389,7 @@ impl Programs {
             dispatched: Mutex::default(),
             listed: AtomicUsize::new(0),
             carried: AtomicUsize::new(0),
+            everything: std::sync::atomic::AtomicBool::new(true),
             storing: AtomicUsize::new(0),
             wanted: Mutex::default(),
             more: Condvar::new(),
@@ -474,17 +478,19 @@ impl Programs {
                 l.insert(h, p);
                 let kept = self.kept_with(h, &l);
                 drop(l);
+                let everything = self.everything.load(Relaxed) || self.carried.load(Relaxed) == 0;
                 if p.source.stage == Stage::Compute && compute_first() {
                     // (Those earlier runs dispatched before the others.)
                     let kept = self.dispatched.lock().0.get(&h).copied();
                     match kept {
                         Some(i) => self.kept_computes.lock().push((i, p)),
-                        None => self.computes.lock().push(p),
+                        None if everything => self.computes.lock().push(p),
+                        None => {}
                     }
                     // (Under the queue's lock, so that no helper misses it on its way to sleep.)
                     let _q = self.queue.lock();
                     self.more.notify_one();
-                } else {
+                } else if everything {
                     self.queue.lock().push_back(p);
                     self.more.notify_one();
                 }

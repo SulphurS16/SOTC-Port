@@ -240,6 +240,17 @@ pub fn start(title: Option<&str>) -> Result<(), String> {
     if !std::env::var("SOTC_PROGRAM_LIST").is_ok_and(|v| v == "0") {
         core.programs.know(include_bytes!("programs.list"));
     }
+    // (What no list names is made ready too where there is memory for it; `SOTC_PREPARE=all|listed`: always, never.)
+    let ram = crate::hwprobe::ram_mib();
+    let all = match std::env::var("SOTC_PREPARE").as_deref() {
+        Ok("all") => true,
+        Ok("listed") => false,
+        _ => ram >= 23 << 10 && g.caps.video_memory >= 9 << 30,
+    };
+    core.programs.everything.store(all, std::sync::atomic::Ordering::Relaxed);
+    if !all {
+        crate::info!("native: programs that aren't known to be needed are made when they are ({} MiB of memory, {} MiB on the card)", ram, g.caps.video_memory >> 20);
+    }
     // (Whether this driver compiled for this translator before: else the first loading screen waits for all the list names.)
     let stamp = format!("{} {} {:x}\n", g.caps.name, g.caps.driver, gnm::translations::version());
     let file = cache.with_file_name("native-prepared.txt");

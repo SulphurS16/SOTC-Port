@@ -5,15 +5,20 @@
 use ash::vk;
 use sotc_config::auto::Hardware;
 
-pub fn probe() -> Hardware {
-    let mut h = Hardware { threads: crate::thread::logical_processors(), ..Hardware::default() };
+/// How much memory the PC has.
+pub fn ram_mib() -> u64 {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    // SAFETY: a plain question, into a struct of our own.
     unsafe {
-        use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
         let mut ms: MEMORYSTATUSEX = std::mem::zeroed();
         ms.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
-        if GlobalMemoryStatusEx(&mut ms) != 0 {
-            h.ram_mib = ms.ullTotalPhys >> 20;
-        }
+        if GlobalMemoryStatusEx(&mut ms) != 0 { ms.ullTotalPhys >> 20 } else { 0 }
+    }
+}
+
+pub fn probe() -> Hardware {
+    let mut h = Hardware { threads: crate::thread::logical_processors(), ram_mib: ram_mib(), ..Hardware::default() };
+    unsafe {
         use windows_sys::Win32::Graphics::Gdi::{DEVMODEW, ENUM_CURRENT_SETTINGS, EnumDisplaySettingsW};
         let mut dm: DEVMODEW = std::mem::zeroed();
         dm.dmSize = std::mem::size_of::<DEVMODEW>() as u16;
