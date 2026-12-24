@@ -7,9 +7,9 @@
 
 #![windows_subsystem = "windows"]
 
-#[macro_use]
 use sotc_config::exit;
 
+#[macro_use]
 mod log;
 mod addrlog;
 mod falloc;

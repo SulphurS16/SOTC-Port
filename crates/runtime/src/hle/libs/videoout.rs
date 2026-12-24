@@ -1,4 +1,4 @@
-//! What the game asks of the console's video output (`libSceVideoOut`): it gives its display buffers, says how often pictures are to come, and is told of each one shown.
+//! What the game asks of the console's video output (`libSceVideoOut`): it gives its display buffers and is told of each picture shown.
 //! The pictures themselves go to the window by `native::showing`; the display buffers are never drawn to or read.
 
 use crate::hle::Registry;
@@ -23,7 +23,6 @@ struct DisplayBuffer {
 struct Port {
     buffers: [Option<DisplayBuffer>; 16],
     groups: u32,
-    flip_rate: u32,
     flip_events: Vec<(u64, u64)>,
     count: u64,
     process_time: u64,
@@ -46,7 +45,7 @@ pub enum FrameCap {
 }
 
 /// The game's own frame-rate mode in force. The port keeps it in its unlocked one and holds the frame rate itself (`native::frame`, settings.txt `frame_limit`);
-/// `tune frame_cap` (`SOTC_FRAME_CAP`) 1 or 60 sets one of the console's for tests: 30 as on a PS4, or 60.
+/// `SOTC_FRAME_CAP=1` or `60` leaves it in one of the console's for tests (30 as on a PS4, or 60: with `SOTC_FPS` to match).
 pub fn frame_cap() -> FrameCap {
     match crate::tune::get(crate::tune::FRAME_CAP) {
         -1 | 0 => FrameCap::Off,
@@ -128,7 +127,6 @@ sysv! {
         *g = Some(Port {
             buffers: [None; 16],
             groups: 0,
-            flip_rate: 0,
             flip_events: Vec::new(),
             count: 0,
             process_time: 0,
@@ -144,10 +142,9 @@ sysv! {
         if h != 1 { return ERR_INVALID_HANDLE; }
         0
     }
+    /// (How often the console shows a new picture; here `native::frame` holds the rate.)
     fn sceVideoOutSetFlipRate(h: i32, rate: i32) -> i32 {
-        let mut g = PORT.lock();
-        let Some(p) = g.as_mut() else { return ERR_INVALID_HANDLE };
-        p.flip_rate = rate.clamp(0, 2) as u32;
+        if PORT.lock().is_none() { return ERR_INVALID_HANDLE; }
         crate::info!("sceVideoOutSetFlipRate({rate})");
         0
     }

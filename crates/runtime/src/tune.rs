@@ -280,11 +280,6 @@ pub fn set_default(i: usize, value: i64) {
     }
 }
 
-/// A tunable's value by name (None: no such tunable).
-pub fn value(name: &str) -> Option<i64> {
-    TABLE.iter().position(|t| t.0 == name).map(get)
-}
-
 pub fn set(name: &str, value: &str) -> Result<(), String> {
     let i = TABLE.iter().position(|t| t.0 == name).ok_or_else(|| format!("unknown tunable '{name}' (known: {})", TABLE.map(|t| t.0).join(", ")))?;
     let v: i64 = value.parse().map_err(|_| format!("tune {name}: '{value}' is not an integer"))?;

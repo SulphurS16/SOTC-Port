@@ -612,7 +612,7 @@ impl Own {
 }
 
 struct Kernel {
-    set_layout: vk::DescriptorSetLayout,
+    _set_layout: vk::DescriptorSetLayout,
     layout: vk::PipelineLayout,
     pipeline: vk::Pipeline,
 }
@@ -637,7 +637,7 @@ unsafe fn kernel(words: &[u32], bindings: &[vk::DescriptorType], push: u32) -> R
         let ci = vk::ComputePipelineCreateInfo::default().stage(stage).layout(layout);
         let pipeline = c.device.create_compute_pipelines(vk::PipelineCache::null(), &[ci], None).map_err(|(_, e)| e.to_string())?[0];
         c.device.destroy_shader_module(module, None);
-        Ok(Kernel { set_layout, layout, pipeline })
+        Ok(Kernel { _set_layout: set_layout, layout, pipeline })
     }
 }
 

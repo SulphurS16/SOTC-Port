@@ -158,7 +158,6 @@ pub fn copy_out(dst: &mut [u8], addr: u64) {
 pub enum MemError {
     NoSpace,
     Invalid,
-    Busy,
     HostFailure(u32),
 }
 

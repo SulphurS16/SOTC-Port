@@ -2,7 +2,7 @@
 //!   all <pack> [--write <folder>] [--only <text in the name>] [--slow] [--big] [--threads <n>] [--wishes]
 //! `--moves`: only the programs that move particles, in the edition that notes how far each went (`shaders::Variant::moves`).
 //! `--write` leaves each module as <hash>.spv (then tools/run/spvval.sh validates them) and an index.
-use shaders::{Options, Program, Stage, Variant};
+use shaders::{Options, Stage, Variant};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};

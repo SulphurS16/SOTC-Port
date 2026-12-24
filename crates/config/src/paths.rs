@@ -155,7 +155,9 @@ impl Paths {
     /// What the port makes on the player's disk and can make again, as far as it is there: prepared programs, translations, the console's own folders, logs.
     /// (Each by its name: the folder may hold the settings and the saves too.)
     pub fn made(&self) -> Vec<PathBuf> {
-        const NAMES: [&str; 4] = ["nvcache", "runtime", "trophies", "running.txt"];
+        // (From the pipeline cache on: what earlier versions kept, which nothing reads any more.)
+        const NAMES: [&str; 9] =
+            ["nvcache", "runtime", "trophies", "running.txt", "pipeline-cache.bin", "translation-cache.bin", "analysis-cache.bin", "pipeline-manifest.bin", "pipeline-manifest.built"];
         let mut l: Vec<PathBuf> = std::fs::read_dir(&self.cache)
             .into_iter()
             .flatten()
