@@ -866,6 +866,11 @@ impl Programs {
     pub fn count(&self) -> usize {
         self.by_hash.lock().len()
     }
+    /// Whether all the game's files with programs were loaded, and nothing waits to be made.
+    pub fn settled(&self) -> bool {
+        // (Every one of its files is loaded by the time a place is there: 16,000 programs.)
+        self.count() >= 10_000 && TOLD_AT.load(Relaxed) + 100 > self.count() && self.waiting() == 0
+    }
     pub fn shader<'a>(&self, p: &'a Program) -> Option<&'a Shader> {
         p.shader.get_or_init(|| self.translated(p)).as_ref()
     }

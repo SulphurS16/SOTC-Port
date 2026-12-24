@@ -10,7 +10,8 @@
 //! Two files. The data of all binaries, one after another (`native-binaries.bin`); and what lies where (`.list`, read whole at the start, in
 //! milliseconds): "PIPESET4", which driver and card (its size, 32 bytes at most: `identity`), then records, each beginning with its kind (u32):
 //! 1, a binary: its key (its size, 32 bytes at most), where its data lies, how long it is, a sum of it (u64 each); 2, a pipeline: its key, how many
-//! binaries, the key of each; 3, a pipeline nobody asks for any more: its key; 4, a pipeline's key and the port's own number for it. Another driver starts both anew. A binary several pipelines name is held once, given to the driver once and kept. The
+//! binaries, the key of each; 3, a pipeline nobody asks for any more: its key; 4, a pipeline's key and the port's own number for it; 5, which version of the port's translator what follows
+//! is from. Another driver starts both anew. A binary several pipelines name is held once, given to the driver once and kept. The
 //! data is written before what names it, and what doesn't fit its sum (the PC lost its power) counts as not there.
 //!
 //! (From another port by way of another port, `docs/PROVENANCE.md`; what follows was found there.)
@@ -21,9 +22,6 @@
 //! was packed with it, and refuses the pipelines (VK_PIPELINE_COMPILE_REQUIRED): all 1,036 were compiled again, a minute on twelve threads. So a
 //! program is unpacked with the dictionary it came with and packed again without one, as the driver itself does with smaller programs, and
 //! the dictionary isn't kept. Tried under a program's name the driver had never seen: every pipeline made from the store, 1.8 ms each.
-//!
-//! The driver's own cache is turned off for the device where it can be (`INTERNAL_CACHE`): nothing here needs it, and what the port compiles doesn't
-//! push other programs' work out of it.
 //!
 //! (The extension's own mark of the driver, its global key, isn't asked for: NVIDIA's 621.40 comes back from that call with the lower half of rdi
 //! zeroed, a register it has to leave as it was (2026-12-22, looked at register by register): a crash wherever the compiler keeps something there.)
@@ -36,9 +34,6 @@ use std::io::{Seek, SeekFrom, Write};
 
 pub(crate) const NAME: &std::ffi::CStr = c"VK_KHR_pipeline_binary";
 pub(crate) const FEATURES: i32 = 1000483000;
-const PROPERTIES: i32 = 1000483004;
-/// VkDevicePipelineBinaryInternalCacheControlKHR.
-pub(crate) const INTERNAL_CACHE: i32 = 1000483008;
 const CREATE_INFO: i32 = 1000483001;
 const INFO: i32 = 1000483002;
 const KEY: i32 = 1000483003;
@@ -56,24 +51,61 @@ const PIPELINE: u32 = 2;
 const GONE: u32 = 3;
 /// The port's own number for a pipeline.
 const OURS: u32 = 4;
+/// The port's version from here on (`version`): 0 begun, 1 with the older ones that nobody asked for left out.
+const MARK: u32 = 5;
 
 type Handle = u64;
 
-/// VkPhysicalDevicePipelineBinaryPropertiesKHR: what the driver's own cache does.
-#[repr(C)]
-pub(crate) struct Properties {
-    ty: i32,
-    pub next: *mut c_void,
-    internal_cache: u32,
-    /// The driver's own cache can be turned off for a device.
-    pub control: u32,
-    prefers_internal: u32,
-    precompiled_internal: u32,
-    compressed: u32,
+/// Why there is no pipeline out of its kept form.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Unkept {
+    /// None is kept by that name.
+    Nothing,
+    /// The driver didn't take it.
+    Refused,
 }
-impl Properties {
-    pub(crate) fn new() -> Properties {
-        Properties { ty: PROPERTIES, next: std::ptr::null_mut(), internal_cache: 0, control: 0, prefers_internal: 0, precompiled_internal: 0, compressed: 0 }
+
+/// The programs being compiled in pipelines right now, by the numbers of their words.
+///
+/// NVIDIA's driver (621.40) takes no kept pipeline while a program of it is being compiled in another one (VK_PIPELINE_COMPILE_REQUIRED), and takes it a moment later. So who is refused
+/// looks here whether that was so, waits, and asks again, instead of compiling it anew in the middle of a frame. (Found in another port, 2026-12-24; a run of this one
+/// of the same day has it too.)
+#[derive(Default)]
+struct Compiling {
+    /// How many pipelines with it are being compiled, and how many ever were.
+    now: Mutex<HashMap<u64, (u32, u32)>>,
+    less: parking_lot::Condvar,
+}
+
+impl Compiling {
+    /// While what comes back lives, these are being compiled.
+    fn begin(&self, programs: [u64; 2]) -> impl Drop + '_ {
+        struct End<'a>(&'a Compiling, [u64; 2]);
+        impl Drop for End<'_> {
+            fn drop(&mut self) {
+                let mut g = self.0.now.lock();
+                self.1.iter().filter(|p| **p != 0).for_each(|p| g.entry(*p).or_default().0 -= 1);
+                drop(g);
+                self.0.less.notify_all();
+            }
+        }
+        let mut g = self.now.lock();
+        for p in programs.iter().filter(|p| **p != 0) {
+            let e = g.entry(*p).or_default();
+            *e = (e.0 + 1, e.1 + 1);
+        }
+        End(self, programs)
+    }
+    /// How many were begun with them so far, and how many are under way.
+    fn seen(&self, programs: [u64; 2]) -> (u32, u32) {
+        let g = self.now.lock();
+        programs.iter().filter_map(|p| g.get(p)).fold((0, 0), |(a, b), x| (a + x.1, b + x.0))
+    }
+    /// Until none is under way (or a second has gone by: others may begin all the time).
+    fn wait(&self, programs: [u64; 2]) {
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(1);
+        let mut g = self.now.lock();
+        while programs.iter().any(|p| g.get(p).is_some_and(|x| x.0 > 0)) && !self.less.wait_until(&mut g, end).timed_out() {}
     }
 }
 
@@ -180,6 +212,9 @@ struct File {
     ours: HashMap<u64, Vec<u8>>,
     /// How long the data is.
     end: u64,
+    /// The version of the port the last pipelines are from, and which are older and haven't been asked for since it began (None: it is settled).
+    version: Option<u64>,
+    older: Option<std::collections::HashSet<Vec<u8>>>,
 }
 
 pub(crate) struct Binaries {
@@ -194,8 +229,10 @@ pub(crate) struct Binaries {
     shared: Mutex<HashMap<Vec<u8>, Handle>>,
     /// The driver's dictionaries met, by their numbers (`plain`).
     dictionaries: Mutex<HashMap<u32, std::sync::Arc<Vec<u8>>>>,
-    /// Pipelines whose kept binaries the driver refused, said the first times.
+    compiling: Compiling,
+    /// Pipelines whose kept binaries the driver refused for good, said the first times; and those it took when it was asked again.
     refused: std::sync::atomic::AtomicU32,
+    again: std::sync::atomic::AtomicU32,
     /// Made from binaries, compiled and kept, compiled and not kept.
     pub(crate) counts: [std::sync::atomic::AtomicU64; 3],
     /// Microseconds making them from binaries took all threads together: reading, unpacking, the driver's binaries, its pipelines.
@@ -225,7 +262,9 @@ impl Binaries {
                 file: Default::default(),
                 shared: Default::default(),
                 dictionaries: Default::default(),
+                compiling: Default::default(),
                 refused: Default::default(),
+                again: Default::default(),
                 counts: Default::default(),
                 times: Default::default(),
             }
@@ -242,26 +281,45 @@ impl Binaries {
         (f.pipelines.len(), f.end)
     }
 
-    /// Lets go of the pipelines `keep` doesn't know: an earlier version's of the port, whose programs were other ones. (The room they took is given back at the next start, once that is worth it: `swept`.) How many they were.
-    pub(crate) fn prune(&self, keep: impl Fn(&[u8]) -> bool) -> usize {
+    /// The port translates programs its way number `v` from now on: what other versions left behind goes once it is clear what of it is still asked for (`settled`).
+    pub(crate) fn version(&self, v: u64) {
         let mut f = self.file.lock();
-        let dead: Vec<Vec<u8>> = f.pipelines.keys().filter(|k| !keep(k)).cloned().collect();
+        if f.version != Some(v) {
+            let mut r = Vec::new();
+            mark_record(&mut r, v, 0);
+            if f.list.as_mut().is_some_and(|l| l.write_all(&r).is_ok()) {
+                f.mark(v, 0);
+            }
+        }
+    }
+    /// Everything this version wants ready has been asked for: lets go of what older ones made and nobody asked for. (The room they took is given back at the next start, once that is
+    /// worth it.) How many that were.
+    pub(crate) fn settled(&self) -> usize {
+        let mut f = self.file.lock();
+        let Some(v) = f.version.filter(|_| f.older.is_some()) else { return 0 };
+        let dead: Vec<Vec<u8>> = f.older.iter().flatten().filter(|k| f.pipelines.contains_key(*k)).cloned().collect();
         let mut r = Vec::new();
         for k in &dead {
             r.extend_from_slice(&GONE.to_le_bytes());
             named(&mut r, k);
         }
-        if dead.is_empty() || !f.list.as_mut().is_some_and(|l| l.write_all(&r).is_ok()) {
+        mark_record(&mut r, v, 1);
+        if !f.list.as_mut().is_some_and(|l| l.write_all(&r).is_ok()) {
             return 0;
         }
         dead.iter().for_each(|k| f.leave(k));
+        f.mark(v, 1);
         dead.len()
     }
 
     /// The key of the pipeline the port knows by that number, if it is kept.
     pub(crate) fn ours(&self, number: u64) -> Option<Vec<u8>> {
-        let f = self.file.lock();
-        f.ours.get(&number).filter(|k| f.pipelines.contains_key(*k)).cloned()
+        let mut f = self.file.lock();
+        let k = f.ours.get(&number).filter(|k| f.pipelines.contains_key(*k)).cloned()?;
+        if let Some(l) = &mut f.older {
+            l.remove(&k);
+        }
+        Some(k)
     }
     /// That number is this pipeline's from now on.
     pub(crate) fn name(&self, number: u64, key: &[u8]) {
@@ -278,24 +336,29 @@ impl Binaries {
 
     /// Makes a pipeline from its create info (`info`: a pointer to the Vk*PipelineCreateInfo whose `next` this may change; `next`: where that
     /// field is). `make(flags2, cache)` creates it: with the extra flags of pipeline creation (CAPTURE, or 0) and whether the pipeline cache may
-    /// be used. From binaries if the file has them; else compiled and its binaries kept. With the key they are kept by (None: they aren't).
+    /// be used. From binaries if the file has them; else compiled and its binaries kept. With the key they are kept by (None: they aren't). `programs`: the numbers of the programs it is made
+    /// of (0: none).
     ///
     /// # Safety
     /// `info` and `next` belong to a create info that stays alive through the call; `make` creates from it.
-    pub(crate) unsafe fn made(&self, info: *const c_void, next: *mut *const c_void, make: &mut dyn FnMut(u64) -> Result<vk::Pipeline, vk::Result>) -> Result<(vk::Pipeline, Option<Vec<u8>>), vk::Result> {
+    pub(crate) unsafe fn made(&self, info: *const c_void, programs: [u64; 2], next: *mut *const c_void, make: &mut dyn FnMut(u64) -> Result<vk::Pipeline, vk::Result>) -> Result<(vk::Pipeline, Option<Vec<u8>>), vk::Result> {
         use std::sync::atomic::Ordering::Relaxed;
         let pci = PipelineCreateInfo { ty: PIPELINE_CREATE_INFO, next: info };
         let mut key = Key::new();
         // SAFETY: the caller's create info.
         if unsafe { (self.key)(self.device, &pci, &mut key) } != vk::Result::SUCCESS {
             self.counts[2].fetch_add(1, Relaxed);
+            let _here = self.compiling.begin(programs);
             return make(0).map(|p| (p, None));
         }
         // SAFETY: the caller's create info.
-        if let Some(p) = unsafe { self.known(key.bytes(), next, make) } {
+        if let Some(p) = unsafe { self.known(key.bytes(), programs, next, make) } {
             return Ok((p, Some(key.bytes().to_vec())));
         }
-        let p = make(CAPTURE)?;
+        let p = {
+            let _here = self.compiling.begin(programs);
+            make(CAPTURE)?
+        };
         // SAFETY: a pipeline made with its data captured.
         let kept = unsafe { self.capture(p) }.is_some_and(|l| self.write(key.bytes(), &l));
         self.counts[if kept { 1 } else { 2 }].fetch_add(1, Relaxed);
@@ -303,20 +366,42 @@ impl Binaries {
     }
 
     /// The pipeline whose binaries are kept by `key`, made from them: its create info names the same state, and its stages need no programs (the
-    /// interface has them ignored beside binaries). None: there are none, or they didn't do.
+    /// interface has them ignored beside binaries). None: there are none, or they didn't do. A refused one is asked for again as long as another pipeline with one of its programs was being
+    /// compiled meanwhile (`Compiling`), and once more where none was; after that it is forgotten.
     ///
     /// # Safety
     /// As `made`.
-    pub(crate) unsafe fn known(&self, key: &[u8], next: *mut *const c_void, make: &mut dyn FnMut(u64) -> Result<vk::Pipeline, vk::Result>) -> Option<vk::Pipeline> {
-        // SAFETY: the caller's create info.
-        let p = unsafe { self.from(key, next, make) }?;
-        self.counts[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        Some(p)
+    pub(crate) unsafe fn known(&self, key: &[u8], programs: [u64; 2], next: *mut *const c_void, make: &mut dyn FnMut(u64) -> Result<vk::Pipeline, vk::Result>) -> Option<vk::Pipeline> {
+        use std::sync::atomic::Ordering::Relaxed;
+        let mut last = false;
+        for asked in 0..8 {
+            let begun = self.compiling.seen(programs).0;
+            // SAFETY: the caller's create info.
+            match unsafe { self.from(key, next, make, last || asked == 7) } {
+                Ok(p) => {
+                    self.counts[0].fetch_add(1, Relaxed);
+                    self.again.fetch_add((asked > 0) as u32, Relaxed);
+                    return Some(p);
+                }
+                Err(Unkept::Nothing) => return None,
+                Err(Unkept::Refused) if last => return None,
+                Err(Unkept::Refused) => {
+                    let (then, now) = self.compiling.seen(programs);
+                    last = now == 0 && then == begun;
+                    self.compiling.wait(programs);
+                }
+            }
+        }
+        None
+    }
+    /// Kept pipelines the driver refused for good, and those it took when it was asked again.
+    pub(crate) fn refusals(&self) -> [u32; 2] {
+        [&self.refused, &self.again].map(|n| n.load(std::sync::atomic::Ordering::Relaxed))
     }
 
-    /// A pipeline made from the binaries kept for `key`. None: there are none, or they didn't do.
-    unsafe fn from(&self, key: &[u8], next: *mut *const c_void, make: &mut dyn FnMut(u64) -> Result<vk::Pipeline, vk::Result>) -> Option<vk::Pipeline> {
-        let names = self.file.lock().pipelines.get(key)?.clone();
+    /// A pipeline made from the binaries kept for `key`. `last`: refused ones are forgotten, for what is compiled in their place.
+    unsafe fn from(&self, key: &[u8], next: *mut *const c_void, make: &mut dyn FnMut(u64) -> Result<vk::Pipeline, vk::Result>, last: bool) -> Result<vk::Pipeline, Unkept> {
+        let names = self.file.lock().pipelines.get(key).ok_or(Unkept::Nothing)?.clone();
         // (Its own ones go once the pipeline is made; those it shares stay.)
         let (mut handles, mut own) = (Vec::with_capacity(names.len()), Vec::new());
         let mut whole = true;
@@ -371,7 +456,7 @@ impl Binaries {
             unsafe { (self.destroy)(self.device, b, std::ptr::null()) };
         }
         let p = p.flatten();
-        if p.is_none() {
+        if p.is_none() && last {
             let n = self.refused.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             if n < 6 {
                 crate::gpu_log!(1, "a kept pipeline is compiled again: {why}");
@@ -379,7 +464,7 @@ impl Binaries {
             // (Forgotten: what is compiled now is kept in their place.)
             self.file.lock().forget(key);
         }
-        p
+        p.ok_or(Unkept::Refused)
     }
 
     /// One binary from its key and data, as the driver handed them out before.
@@ -526,6 +611,11 @@ fn ours_record(to: &mut Vec<u8>, number: u64, k: &[u8]) {
     named(to, k);
     to.extend_from_slice(&number.to_le_bytes());
 }
+fn mark_record(to: &mut Vec<u8>, version: u64, state: u32) {
+    to.extend_from_slice(&MARK.to_le_bytes());
+    named(to, &version.to_le_bytes());
+    to.extend_from_slice(&state.to_le_bytes());
+}
 /// Some 10 GB a second: eight bytes at a time.
 fn sum_of(d: &[u8]) -> u64 {
     let mix = |h: u64, v: u64| (h ^ v).wrapping_mul(0x9e37_79b9_7f4a_7c15).rotate_left(29);
@@ -563,8 +653,17 @@ fn write_at(f: &std::fs::File, at: u64, d: &[u8]) -> std::io::Result<()> {
 }
 
 impl File {
+    /// A version of the port begins (0), or is settled (1).
+    fn mark(&mut self, version: u64, state: u32) {
+        self.version = Some(version);
+        self.older = (state == 0).then(|| self.pipelines.keys().cloned().collect());
+    }
+
     /// Pipeline `key` is made of these binaries (and no longer of those named before).
     fn name(&mut self, key: Vec<u8>, l: Vec<Vec<u8>>) {
+        if let Some(o) = &mut self.older {
+            o.remove(&key);
+        }
         for k in &l {
             *self.uses.entry(k.clone()).or_insert(0) += 1;
         }
@@ -702,6 +801,10 @@ fn records(b: &[u8], len: u64, f: &mut File) -> usize {
             }
             GONE => f.leave(&k),
             OURS => drop(f.ours.insert(u64::from_le_bytes(r.take()?), k)),
+            MARK => {
+                let state = u32::from_le_bytes(r.take()?);
+                f.mark(u64::from_le_bytes(k.try_into().ok()?), state);
+            }
             _ => return None,
         }
         Some(b.len() - r.0.len())
@@ -781,7 +884,13 @@ fn swept(f: &mut File, list: &std::path::Path, head: &[u8]) -> Option<()> {
         to += at.1;
         binary_record(&mut r, k, *at);
     }
-    f.pipelines.iter().for_each(|(k, l)| pipeline_record(&mut r, k, l.iter()));
+    // (Those of older versions first, then the mark, then this one's.)
+    let older = |k: &Vec<u8>| f.older.as_ref().is_some_and(|o| o.contains(k));
+    f.pipelines.iter().filter(|p| older(p.0)).for_each(|(k, l)| pipeline_record(&mut r, k, l.iter()));
+    if let Some(v) = f.version {
+        mark_record(&mut r, v, f.older.is_none() as u32);
+    }
+    f.pipelines.iter().filter(|p| !older(p.0)).for_each(|(k, l)| pipeline_record(&mut r, k, l.iter()));
     f.ours.retain(|_, k| f.pipelines.contains_key(k));
     f.ours.iter().for_each(|(n, k)| ours_record(&mut r, *n, k));
     data.set_len(to).ok()?;
@@ -817,15 +926,23 @@ mod tests {
                     file: Mutex::new(f),
                     shared: Default::default(),
                     dictionaries: Default::default(),
+                    compiling: Default::default(),
                     refused: Default::default(),
+                    again: Default::default(),
                     counts: Default::default(),
                     times: Default::default(),
                 }
             }
         };
-        let pruned = |f: File, keep: &dyn Fn(&[u8]) -> bool| {
+        // Another version of the port asks for one of them by its number, makes one, and is through with it.
+        let settled = |f: File, v: u64, asked: u64, new: Option<&[u8]>| {
             let b = all(f);
-            (b.prune(keep), b.file.into_inner())
+            b.version(v);
+            b.ours(asked);
+            if let Some(k) = new {
+                assert!(b.write(k, &[(k.to_vec(), k.to_vec())]));
+            }
+            (b.settled(), b.file.into_inner())
         };
         let put = |f: File, key: &[u8], l: &[(&[u8], &[u8])]| {
             let b = all(f);
@@ -876,11 +993,24 @@ mod tests {
         let (_, f, _) = put(f, b"one", &[(b"shared", b"other"), (b"a", b"again")]);
         let (_, f, _) = put(f, b"four", &[(b"shared", b""), (b"d", b"fourth")]);
         assert_eq!((f.pipelines.len(), f.binaries.len()), (2, 3));
-        let (n, f) = pruned(f, &|k| k == b"four");
+        let b = all(f);
+        b.version(1);
+        b.name(44, b"four");
+        let f = b.file.into_inner();
+        // (The same version, not settled yet, comes back: nothing is lost by that.)
+        drop(f);
+        let f = open(&p, b"driver 1", true);
+        assert_eq!((f.version, f.older.as_ref().map(|o| o.len()), f.pipelines.len()), (Some(1), Some(2), 2));
+        let (n, f) = settled(f, 1, 44, None);
         assert_eq!((n, f.pipelines.len(), f.binaries.len()), (1, 1, 2));
         drop(f);
         let f = open(&p, b"driver 1", true);
-        assert_eq!((f.pipelines.len(), f.binaries.len(), f.pipelines.contains_key(&b"four"[..])), (1, 2, true));
+        assert_eq!((f.pipelines.len(), f.binaries.len(), f.pipelines.contains_key(&b"four"[..]), f.older.is_none()), (1, 2, true, true));
+        // Settled, it stays as it is; the next version leaves out what it doesn't ask for, not what it made itself.
+        let (n, f) = settled(f, 1, 0, None);
+        assert_eq!((n, f.pipelines.len()), (0, 1));
+        let (n, f) = settled(f, 2, 0, Some(b"five"));
+        assert_eq!((n, f.pipelines.len(), f.pipelines.contains_key(&b"five"[..])), (1, 1, true));
         drop(f);
         let f = open(&p, b"driver 2", true);
         // Mostly dead: swept at the next start.

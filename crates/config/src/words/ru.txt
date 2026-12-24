@@ -411,13 +411,12 @@ The game can't be started. {}	Игру не запустить. {}
 There are no logs yet.	Логов пока нет.
 Close	Закрыть
 OK	ОК
-DLSS needs a file from NVIDIA.	Для DLSS нужен файл от NVIDIA.
 Download DLSS	Скачать DLSS
-Download NVIDIA's DLSS file, 59 MB? With it you accept NVIDIA's license.	Скачать файл DLSS от NVIDIA, 59 МБ? Скачивая его, вы принимаете лицензию NVIDIA.
+Download DLSS from NVIDIA? By doing so you accept NVIDIA's license.	Скачать DLSS у NVIDIA? Тем самым вы принимаете лицензию NVIDIA.
 Download	Скачать
-Read the License	Прочитать лицензию
+License	Лицензия
 Downloading DLSS, {} %	Загрузка DLSS, {} %
-DLSS is ready. Choose it under Anti-Aliasing.	DLSS готов. Выберите его в пункте «Сглаживание».
+DLSS is ready.	DLSS готов.
 Remove the port from this PC? The game's files stay.	Удалить порт с этого ПК? Файлы игры останутся.
 Delete saves too	И сохранения удалить
 The port is removed.	Порт удален.

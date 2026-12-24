@@ -411,13 +411,12 @@ The game can't be started. {}	Oyun başlatılamıyor. {}
 There are no logs yet.	Henüz günlük yok.
 Close	Kapat
 OK	Tamam
-DLSS needs a file from NVIDIA.	DLSS için NVIDIA'dan bir dosya gerekir.
 Download DLSS	DLSS'i indir
-Download NVIDIA's DLSS file, 59 MB? With it you accept NVIDIA's license.	NVIDIA'nın DLSS dosyası indirilsin mi, 59 MB? İndirirsen NVIDIA'nın lisansını kabul etmiş olursun.
+Download DLSS from NVIDIA? By doing so you accept NVIDIA's license.	DLSS, NVIDIA'dan indirilsin mi? Böylece NVIDIA'nın lisansı kabul edilir.
 Download	İndir
-Read the License	Lisansı Oku
+License	Lisans
 Downloading DLSS, {} %	DLSS indiriliyor, %{}
-DLSS is ready. Choose it under Anti-Aliasing.	DLSS hazır. Kenar Yumuşatma ayarından seçebilirsin.
+DLSS is ready.	DLSS hazır.
 Remove the port from this PC? The game's files stay.	Port bu PC'den kaldırılsın mı? Oyun dosyaları kalır.
 Delete saves too	Kayıtları da sil
 The port is removed.	Port kaldırıldı.

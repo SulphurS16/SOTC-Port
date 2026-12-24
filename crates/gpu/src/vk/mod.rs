@@ -16,7 +16,7 @@ mod swapchain;
 pub use commands::{Commands, Pass, Submission};
 pub use generated::{ENTRY as GENERATED_ENTRY, Set as GeneratedSet};
 pub use latency::{Latency, Mark, Sleep, Timing};
-pub use memory::{MappedRange, Memory};
+pub use memory::{BUDGET, MappedRange, Memory};
 pub use pipeline::{Module, Part, Pipeline};
 pub use query::{Numbers, Query};
 pub use rays::{Build, Tree, TreeBuild, TreeSize, Triangles};
@@ -792,7 +792,7 @@ impl Gpu {
                 surface: khr::surface::Instance::new(&entry, &instance),
                 debug_dev: labels.then(|| ash::ext::debug_utils::Device::new(&instance, &dev)),
                 debug,
-                memory: memory::Allocator::new(mem_props, true, caps.direct_memory),
+                memory: memory::Allocator::new(mem_props, true, caps.direct_memory, caps.budget.then(|| (instance.clone(), pdev))),
                 _entry: entry,
                 instance,
                 pdev,
@@ -838,6 +838,20 @@ impl Gpu {
         self.binaries.as_ref().map(|b| b.counts.each_ref().map(|c| c.load(std::sync::atomic::Ordering::Relaxed)))
     }
 
+    /// Kept pipelines the driver refused for good, and those it took when it was asked again a moment later.
+    pub fn binaries_refused(&self) -> [u32; 2] {
+        self.binaries.as_ref().map_or([0; 2], |b| b.refusals())
+    }
+    /// Programs are translated by this version from now on, and: all of it that is wanted has been asked for (how many pipelines of older ones went).
+    pub fn binaries_from(&self, version: u64) {
+        if let Some(b) = &self.binaries {
+            b.version(version);
+        }
+    }
+    pub fn binaries_settled(&self) -> usize {
+        self.binaries.as_ref().map_or(0, |b| b.settled())
+    }
+
     /// The device as the vendors' libraries want it; for nothing else.
     pub fn raw(&self) -> Raw<'_> {
         Raw { instance: &self.instance, physical: self.pdev, device: &self.dev }
@@ -870,16 +884,7 @@ impl Gpu {
 
     /// Bytes of video memory the system grants this program now, and how many it uses, as the system counts them; None where it doesn't say.
     pub fn video_memory(&self) -> Option<[u64; 2]> {
-        if !self.caps.budget {
-            return None;
-        }
-        let mut b = vk::PhysicalDeviceMemoryBudgetPropertiesEXT::default();
-        let mut p = vk::PhysicalDeviceMemoryProperties2::default().push_next(&mut b);
-        // SAFETY: a question about this device.
-        unsafe { self.instance.get_physical_device_memory_properties2(self.pdev, &mut p) };
-        let heaps = p.memory_properties;
-        let i = (0..heaps.memory_heap_count as usize).filter(|&i| heaps.memory_heaps[i].flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL)).max_by_key(|&i| heaps.memory_heaps[i].size)?;
-        Some([b.heap_budget[i], b.heap_usage[i]])
+        self.memory.card_budget().map(|(granted, used)| [granted, used])
     }
 
     /// The number the next submission gets.
@@ -982,6 +987,7 @@ impl Gpu {
             }
             self.make_ready();
             self.free_garbage();
+            self.memory.tidy(&self.dev);
         }
     }
 

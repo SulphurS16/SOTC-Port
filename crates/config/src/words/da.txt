@@ -411,13 +411,12 @@ The game can't be started. {}	Spillet kan ikke startes. {}
 There are no logs yet.	Der er ingen logfiler endnu.
 Close	Luk
 OK	OK
-DLSS needs a file from NVIDIA.	DLSS kræver en fil fra NVIDIA.
 Download DLSS	Hent DLSS
-Download NVIDIA's DLSS file, 59 MB? With it you accept NVIDIA's license.	Hent NVIDIAs DLSS-fil, 59 MB? Dermed accepterer du NVIDIAs licens.
+Download DLSS from NVIDIA? By doing so you accept NVIDIA's license.	Hent DLSS fra NVIDIA? Dermed accepterer du NVIDIAs licens.
 Download	Hent
-Read the License	Læs licensen
+License	Licens
 Downloading DLSS, {} %	Henter DLSS, {} %
-DLSS is ready. Choose it under Anti-Aliasing.	DLSS er klar. Vælg det under Kantudjævning.
+DLSS is ready.	DLSS er klar.
 Remove the port from this PC? The game's files stay.	Fjern porten fra denne pc? Spillets filer bliver liggende.
 Delete saves too	Slet også gemte data
 The port is removed.	Porten er fjernet.

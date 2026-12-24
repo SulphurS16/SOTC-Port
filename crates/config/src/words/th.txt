@@ -411,13 +411,12 @@ The game can't be started. {}	เปิดเกมไม่ได้ {}
 There are no logs yet.	ยังไม่มีไฟล์ log
 Close	ปิด
 OK	ตกลง
-DLSS needs a file from NVIDIA.	DLSS ต้องใช้ไฟล์จาก NVIDIA
 Download DLSS	ดาวน์โหลด DLSS
-Download NVIDIA's DLSS file, 59 MB? With it you accept NVIDIA's license.	ต้องการดาวน์โหลดไฟล์ DLSS ของ NVIDIA (59 MB) หรือไม่ การดาวน์โหลดถือว่ายอมรับสัญญาอนุญาตของ NVIDIA
+Download DLSS from NVIDIA? By doing so you accept NVIDIA's license.	ดาวน์โหลด DLSS จาก NVIDIA หรือไม่ การดาวน์โหลดถือว่ายอมรับสัญญาอนุญาตของ NVIDIA
 Download	ดาวน์โหลด
-Read the License	อ่านสัญญาอนุญาต
+License	สัญญาอนุญาต
 Downloading DLSS, {} %	กำลังดาวน์โหลด DLSS, {} %
-DLSS is ready. Choose it under Anti-Aliasing.	DLSS พร้อมใช้งานแล้ว เลือกได้ที่การลดรอยหยัก
+DLSS is ready.	DLSS พร้อมใช้งานแล้ว
 Remove the port from this PC? The game's files stay.	ต้องการลบเวอร์ชัน PC ออกจากเครื่องนี้หรือไม่ ไฟล์เกมจะยังอยู่
 Delete saves too	ลบไฟล์เซฟด้วย
 The port is removed.	ลบเวอร์ชัน PC แล้ว

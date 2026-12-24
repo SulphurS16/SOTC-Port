@@ -194,8 +194,16 @@ pub fn start(title: Option<&str>) -> Result<(), String> {
     gnm::gpu::QUEUES.store(beside, std::sync::atomic::Ordering::Relaxed);
     gnm::tape::BESIDE.store(beside, std::sync::atomic::Ordering::Relaxed);
     *gnm::gpu::DEVICE.lock() = crate::config::settings().gpu.clone();
+    if !crate::mem::let_dlss_in() && ups {
+        crate::upscale::dlss::no_room();
+    }
+    // (`SOTC_VRAM=6144`: as on a card with so many MiB, for test runs.)
+    if let Some(m) = std::env::var("SOTC_VRAM").ok().and_then(|v| v.trim().parse::<u64>().ok()) {
+        gnm::gpu::BUDGET.store((m << 20) / 100 * 93, std::sync::atomic::Ordering::Relaxed);
+    }
     let g = gnm::gpu::Gpu::open(&kept, current && !cold(), std::env::var("SOTC_VALIDATION").is_ok_and(|v| v == "1"), extras)?;
     g.when_lost(crate::card_lost);
+    g.binaries_from(gnm::translations::version());
     if ups {
         let r = g.raw();
         crate::upscale::use_device(crate::upscale::Vkx::new(r.instance, r.physical, r.device, Box::new(move |f| g.alone(f))));
@@ -432,7 +440,14 @@ pub fn stop() {
         let k = c.g.pipelines_by_kind();
         crate::info!("native: by kind, found/compiled: whole {}/{}, vertex input {}/{}, before the rasterizer {}/{}, pixel programs {}/{}, targets and blending {}/{}", k[0], k[1], k[2], k[3], k[4], k[5], k[6], k[7], k[8], k[9]);
         if let Some([kept, new, not]) = c.g.binaries() {
-            crate::info!("native: pipelines made from kept binaries {kept}, compiled and kept {new}, compiled without {not}");
+            let [refused, again] = c.g.binaries_refused();
+            crate::info!("native: pipelines made from kept binaries {kept}, compiled and kept {new}, compiled without {not}; refused by the driver {refused}, taken when asked again {again}");
+            if c.programs.settled() {
+                let n = c.g.binaries_settled();
+                if n > 0 {
+                    crate::info!("native: {n} kept pipelines of earlier versions aren't asked for any more: left out");
+                }
+            }
         }
         if let Some(k) = c.programs.translations.get() {
             let [found, new, us] = [0, 1, 2].map(|i| k.counts[i].load(std::sync::atomic::Ordering::Relaxed));

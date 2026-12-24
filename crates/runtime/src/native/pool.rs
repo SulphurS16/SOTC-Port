@@ -104,10 +104,7 @@ pub fn tend(ms: f32) {
 fn by_the_card() -> u32 {
     let g = core().g;
     let (_, [own, ..]) = core().textures.files();
-    // (`SOTC_VRAM=6144`: as on a card with so many MiB, for test runs.)
-    static CARD: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
-    let card = *CARD.get_or_init(|| std::env::var("SOTC_VRAM").ok().and_then(|v| v.trim().parse::<u64>().ok()).map(|m| (m << 20) / 100 * 93));
-    let granted = card.or_else(|| g.video_memory().map(|x| x[0])).unwrap_or((g.caps.video_memory as f64 * 0.85) as u64);
+    let granted = g.video_memory().map_or((g.caps.video_memory as f64 * 0.85) as u64, |x| x[0]);
     // (All that is counted for this program but the streamed parts: programs' code, lists and what else the driver keeps are some 900 MiB beside our own things.)
     let [stays, _, parts, _] = g.video_memory_of();
     let stays = g.video_memory().map_or(stays + (900 << 20), |x| x[1].saturating_sub(parts));

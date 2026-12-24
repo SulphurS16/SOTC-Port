@@ -97,6 +97,15 @@ pub fn hold(core: &'static gnm::Core) -> Result<(), String> {
     let t = std::time::Instant::now();
     show(core, START, END)?;
     *PLACES.lock() = [Zone::new(FIRST + MORE.len() * PER_STRETCH), Zone::new(((CARD_END - CARD) / WINDOW * (STRETCH / MIB)) as usize)];
+    // (Where something else in this process sits since the start, `mem::around`, nothing of the game's goes.)
+    for (a, n) in crate::mem::around() {
+        let mut p = PLACES.lock();
+        for a in (a / MIB * MIB..a + n).step_by(MIB as usize) {
+            if let Some((z, i)) = megabyte(a) {
+                p[z].0[i] = Megabyte { heap: u64::MAX, used: u16::MAX };
+            }
+        }
+    }
     HELD.store(true, Release);
     {
         // (Programs read from the first 4 GiB for what has no address: nothing of ours may lie there.)

@@ -218,12 +218,12 @@ impl Gpu {
     ///
     /// # Safety
     /// As `Binaries::made`.
-    unsafe fn kept_or_made(&self, info: *const std::ffi::c_void, next: *mut *const std::ffi::c_void, known: Option<&[u8]>, run: &mut dyn FnMut(u64) -> Result<vk::Pipeline, vk::Result>) -> Result<(vk::Pipeline, Option<Vec<u8>>), vk::Result> {
+    unsafe fn kept_or_made(&self, info: *const std::ffi::c_void, programs: [u64; 2], next: *mut *const std::ffi::c_void, known: Option<&[u8]>, run: &mut dyn FnMut(u64) -> Result<vk::Pipeline, vk::Result>) -> Result<(vk::Pipeline, Option<Vec<u8>>), vk::Result> {
         match (&self.binaries, known) {
             // SAFETY: the caller's promise.
-            (Some(b), Some(k)) => unsafe { b.known(k, next, run) }.map(|p| (p, None)).ok_or(vk::Result::PIPELINE_COMPILE_REQUIRED),
+            (Some(b), Some(k)) => unsafe { b.known(k, programs, next, run) }.map(|p| (p, None)).ok_or(vk::Result::PIPELINE_COMPILE_REQUIRED),
             // SAFETY: the caller's promise.
-            (Some(b), None) => unsafe { b.made(info, next, run) },
+            (Some(b), None) => unsafe { b.made(info, programs, next, run) },
             (None, _) => run(0).map(|p| (p, None)),
         }
     }
@@ -254,7 +254,7 @@ impl Gpu {
             unsafe { self.dev.create_compute_pipelines(cache, &[i], None) }.map(|p| p[0]).map_err(|e| e.1)
         };
         // SAFETY: as above.
-        unsafe { self.kept_or_made(at as *const std::ffi::c_void, next, known, &mut run) }.map_err(|e| format!("compute pipeline: {e}"))
+        unsafe { self.kept_or_made(at as *const std::ffi::c_void, [m.key, 0], next, known, &mut run) }.map_err(|e| format!("compute pipeline: {e}"))
     }
 
     /// A whole pipeline, made in one piece.
@@ -423,9 +423,11 @@ impl Gpu {
         // (A pipeline that may be in a set the device changes between itself: a flag of the second kind.)
         let bindable = if d.bindable && part.is_none() && self.caps.generated { super::generated::BINDABLE } else { 0 };
         let mut run = move |extra: u64| run(extra | bindable);
+        let of = |m: Option<&Module>, l: Lib| m.filter(|_| has(l)).map_or(0, |m| m.key);
+        let programs = [of(d.vertex, Lib::PRE_RASTERIZATION_SHADERS), of(d.pixel, Lib::FRAGMENT_SHADER)];
         let plain = part.is_some_and(|p| p == Lib::VERTEX_INPUT_INTERFACE || p == Lib::FRAGMENT_OUTPUT_INTERFACE);
         // SAFETY: as above.
-        let p = if plain { run(0).map(|p| (p, None)) } else { unsafe { self.kept_or_made(at as *const std::ffi::c_void, next, known, &mut run) } };
+        let p = if plain { run(0).map(|p| (p, None)) } else { unsafe { self.kept_or_made(at as *const std::ffi::c_void, programs, next, known, &mut run) } };
         // (Under 5 ms the driver found it in a cache; over, it compiled.)
         let us = t.elapsed().as_micros() as u64;
         let k = if us < 5000 { 0 } else { 1 };

@@ -411,13 +411,12 @@ The game can't be started. {}	Impossible de lancer le jeu. {}
 There are no logs yet.	Pas encore de journaux.
 Close	Fermer
 OK	OK
-DLSS needs a file from NVIDIA.	DLSS nécessite un fichier de NVIDIA.
 Download DLSS	Télécharger DLSS
-Download NVIDIA's DLSS file, 59 MB? With it you accept NVIDIA's license.	Télécharger le fichier DLSS de NVIDIA, 59 Mo ? Cela vaut acceptation de la licence de NVIDIA.
+Download DLSS from NVIDIA? By doing so you accept NVIDIA's license.	Télécharger DLSS chez NVIDIA ? Cela vaut acceptation de la licence de NVIDIA.
 Download	Télécharger
-Read the License	Lire la licence
+License	Licence
 Downloading DLSS, {} %	Téléchargement de DLSS, {} %
-DLSS is ready. Choose it under Anti-Aliasing.	DLSS est prêt. À choisir sous Anticrénelage.
+DLSS is ready.	DLSS est prêt.
 Remove the port from this PC? The game's files stay.	Retirer le port de ce PC ? Les fichiers du jeu restent.
 Delete saves too	Effacer aussi les sauvegardes
 The port is removed.	Le port est retiré.

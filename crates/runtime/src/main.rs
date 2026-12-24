@@ -994,7 +994,7 @@ fn command(line: &str) {
             let len = parts.next().and_then(|v| v.parse::<u64>().ok()).unwrap_or(64).clamp(4, 4096) & !3;
             // (Reserved: the title's streamed textures leave their finest
             // levels so -- a read here would be fatal.)
-            let mapped = mem::map_read().find(addr).is_some_and(|v| v.kind != mem::VmaKind::Reserved && addr + len <= v.end());
+            let mapped = mem::map_read().find(addr).is_some_and(|v| !v.kind.empty() && addr + len <= v.end());
             if addr == 0 || addr % 4 != 0 || !mem::is_guest(addr, len) || !mapped {
                 Err(format!("memdump: {addr:#x}+{len:#x} is not mapped guest memory"))
             } else {
@@ -1338,6 +1338,9 @@ fn main() {
     }
     hle::LENIENT_IMPORTS.store(cfg.lenient, std::sync::atomic::Ordering::Relaxed);
     info!("sotc {} | run dir {} | TLS slot {}", env!("CARGO_PKG_VERSION"), run_dir.display(), slot);
+    for (a, n) in mem::around() {
+        warn!("memory: something else in this process holds {a:#x}+{n:#x} of the game's ranges, which goes around it (an overlay, a recorder, a guard)");
+    }
     info!(
         "layout {:?}: settings and saves {}, caches {}{}{}",
         paths.layout,

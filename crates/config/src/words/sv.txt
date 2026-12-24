@@ -411,13 +411,12 @@ The game can't be started. {}	Spelet kan inte startas. {}
 There are no logs yet.	Det finns inga loggar än.
 Close	Stäng
 OK	OK
-DLSS needs a file from NVIDIA.	DLSS kräver en fil från NVIDIA.
 Download DLSS	Ladda ner DLSS
-Download NVIDIA's DLSS file, 59 MB? With it you accept NVIDIA's license.	Ladda ner NVIDIAs DLSS-fil, 59 MB? Därmed godkänner du NVIDIAs licens.
+Download DLSS from NVIDIA? By doing so you accept NVIDIA's license.	Ladda ner DLSS från NVIDIA? Därmed godkänner du NVIDIAs licens.
 Download	Ladda ner
-Read the License	Läs licensen
+License	Licens
 Downloading DLSS, {} %	Laddar ner DLSS, {} %
-DLSS is ready. Choose it under Anti-Aliasing.	DLSS är klart. Välj det under Kantutjämning.
+DLSS is ready.	DLSS är klart.
 Remove the port from this PC? The game's files stay.	Ta bort porten från datorn? Spelets filer finns kvar.
 Delete saves too	Radera även sparfiler
 The port is removed.	Porten är borttagen.

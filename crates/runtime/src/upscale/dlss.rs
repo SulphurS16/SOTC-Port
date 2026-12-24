@@ -149,9 +149,19 @@ fn ngx() -> Result<&'static Ngx, String> {
 
 use super::WideNul;
 
+/// Something else in this process sits where NVIDIA's driver would put what DLSS runs on (`mem::let_dlss_in`): the device is made without it, or the program would end inside the driver.
+pub fn no_room() {
+    crate::warn!("upscaler: DLSS is left out this time: something else in this process (an overlay, a recorder) holds the place in memory NVIDIA's driver needs for it");
+    NO_ROOM.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+pub static NO_ROOM: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// The Vulkan instance and device extensions NGX asks for (before the
 /// instance is made; empty without NGX).
 pub fn extensions() -> (Vec<CString>, Vec<CString>) {
+    if NO_ROOM.load(std::sync::atomic::Ordering::Relaxed) {
+        return (Vec::new(), Vec::new());
+    }
     static EXT: OnceLock<(Vec<CString>, Vec<CString>)> = OnceLock::new();
     EXT.get_or_init(|| {
         let Ok(n) = ngx() else { return (Vec::new(), Vec::new()) };
@@ -196,6 +206,10 @@ pub fn ready_or_start() -> bool {
     use std::sync::atomic::Ordering::*;
     if READY.load(Acquire) {
         return true;
+    }
+    if NO_ROOM.load(Relaxed) {
+        super::mark_failed(super::Method::Dlss);
+        return false;
     }
     if !WARMING.swap(true, AcqRel) {
         if let Err(e) = std::thread::Builder::new().name("ngx".into()).spawn(warm) {

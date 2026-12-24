@@ -411,13 +411,12 @@ The game can't be started. {}	Peliä ei voi käynnistää. {}
 There are no logs yet.	Lokeja ei ole vielä.
 Close	Sulje
 OK	OK
-DLSS needs a file from NVIDIA.	DLSS tarvitsee tiedoston NVIDIAlta.
 Download DLSS	Lataa DLSS
-Download NVIDIA's DLSS file, 59 MB? With it you accept NVIDIA's license.	Ladataanko NVIDIAn DLSS-tiedosto, 59 MB? Samalla hyväksyt NVIDIAn lisenssin.
+Download DLSS from NVIDIA? By doing so you accept NVIDIA's license.	Ladataanko DLSS NVIDIAlta? Samalla hyväksyt NVIDIAn lisenssin.
 Download	Lataa
-Read the License	Lue lisenssi
+License	Lisenssi
 Downloading DLSS, {} %	Ladataan DLSS, {} %
-DLSS is ready. Choose it under Anti-Aliasing.	DLSS on valmis. Valitse se kohdasta Reunanpehmennys.
+DLSS is ready.	DLSS on valmis.
 Remove the port from this PC? The game's files stay.	Poistetaanko portti tältä PC-koneelta? Pelin tiedostot säilyvät.
 Delete saves too	Poista myös tallennukset
 The port is removed.	Portti on poistettu.

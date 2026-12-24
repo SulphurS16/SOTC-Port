@@ -411,13 +411,12 @@ The game can't be started. {}	يتعذر تشغيل اللعبة. {}
 There are no logs yet.	لا توجد سجلات بعد.
 Close	إغلاق
 OK	موافق
-DLSS needs a file from NVIDIA.	تحتاج DLSS إلى ملف من NVIDIA.
 Download DLSS	تنزيل DLSS
-Download NVIDIA's DLSS file, 59 MB? With it you accept NVIDIA's license.	هل تريد تنزيل ملف DLSS من NVIDIA بحجم 59 ميغابايت؟ بذلك تقبل ترخيص NVIDIA.
+Download DLSS from NVIDIA? By doing so you accept NVIDIA's license.	هل تريد تنزيل DLSS من NVIDIA؟ بذلك تقبل ترخيص NVIDIA.
 Download	تنزيل
-Read the License	قراءة الترخيص
+License	الترخيص
 Downloading DLSS, {} %	جار تنزيل DLSS، اكتمل {} %
-DLSS is ready. Choose it under Anti-Aliasing.	أصبحت DLSS جاهزة. اخترها في إعداد تنعيم الحواف.
+DLSS is ready.	أصبحت DLSS جاهزة.
 Remove the port from this PC? The game's files stay.	هل تريد إزالة نسخة الكمبيوتر من هذا الجهاز؟ ستبقى ملفات اللعبة.
 Delete saves too	حذف ملفات الحفظ أيضا
 The port is removed.	تمت إزالة نسخة الكمبيوتر.

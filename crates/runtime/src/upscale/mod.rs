@@ -206,6 +206,9 @@ static METHOD: AtomicU8 = AtomicU8::new(0);
 static FAILED: AtomicU8 = AtomicU8::new(0);
 
 pub fn set_method(m: Method) {
+    if m == Method::Dlss && dlss::NO_ROOM.load(Ordering::Relaxed) {
+        mark_failed(m);
+    }
     if METHOD.swap(m as u8, Ordering::Relaxed) != m as u8 {
         let k = Key { render: crate::window::render_size(), output: crate::window::output_size() };
         crate::info!("upscaler: {}", m.name_for(k));
@@ -270,6 +273,7 @@ pub fn available(m: Method) -> Result<(), String> {
             }
         }
         Method::Xess => if has("libxess.dll") { Ok(()) } else { Err("Intel XeSS's libxess.dll is not in the upscalers folder".into()) },
+        Method::Dlss if dlss::NO_ROOM.load(Ordering::Relaxed) => Err("another program holds the memory NVIDIA DLSS needs".into()),
         Method::Dlss => {
             let c = ctx();
             if unsafe { c.instance.get_physical_device_properties(c.pdev) }.vendor_id != 0x10DE {

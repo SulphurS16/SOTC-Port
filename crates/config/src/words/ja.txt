@@ -411,13 +411,12 @@ The game can't be started. {}	ゲームを起動できません。{}
 There are no logs yet.	ログはまだありません。
 Close	閉じる
 OK	OK
-DLSS needs a file from NVIDIA.	DLSSにはNVIDIAのファイルが必要です。
 Download DLSS	DLSSをダウンロード
-Download NVIDIA's DLSS file, 59 MB? With it you accept NVIDIA's license.	NVIDIAのDLSSファイル（59 MB）をダウンロードしますか？ダウンロードするとNVIDIAのライセンスに同意したことになります。
+Download DLSS from NVIDIA? By doing so you accept NVIDIA's license.	DLSSをNVIDIAからダウンロードしますか？これによりNVIDIAのライセンスに同意したことになります。
 Download	ダウンロード
-Read the License	ライセンスを読む
+License	ライセンス
 Downloading DLSS, {} %	DLSSをダウンロード中、{} %
-DLSS is ready. Choose it under Anti-Aliasing.	DLSSの準備ができました。アンチエイリアスで選んでください。
+DLSS is ready.	DLSSの準備ができました。
 Remove the port from this PC? The game's files stay.	このPCから移植版を削除しますか？ゲームのファイルは残ります。
 Delete saves too	セーブも削除
 The port is removed.	移植版を削除しました。

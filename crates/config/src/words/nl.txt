@@ -411,13 +411,12 @@ The game can't be started. {}	De game kan niet starten. {}
 There are no logs yet.	Er zijn nog geen logboeken.
 Close	Sluiten
 OK	OK
-DLSS needs a file from NVIDIA.	DLSS heeft een bestand van NVIDIA nodig.
 Download DLSS	DLSS downloaden
-Download NVIDIA's DLSS file, 59 MB? With it you accept NVIDIA's license.	Het DLSS-bestand van NVIDIA downloaden, 59 MB? Daarmee accepteer je de licentie van NVIDIA.
+Download DLSS from NVIDIA? By doing so you accept NVIDIA's license.	DLSS van NVIDIA downloaden? Daarmee accepteer je de licentie van NVIDIA.
 Download	Downloaden
-Read the License	Licentie lezen
+License	Licentie
 Downloading DLSS, {} %	DLSS downloaden, {} %
-DLSS is ready. Choose it under Anti-Aliasing.	DLSS is klaar. Kies het bij Anti-aliasing.
+DLSS is ready.	DLSS is klaar.
 Remove the port from this PC? The game's files stay.	De port van deze pc verwijderen? De gamebestanden blijven.
 Delete saves too	Ook opslag wissen
 The port is removed.	De port is verwijderd.

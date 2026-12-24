@@ -186,11 +186,9 @@ impl App {
     }
     fn offers(&mut self, text: &str) {
         let h = Here::read(text);
-        (self.here.dlss, self.here.fsr, self.here.xess, self.here.reflex, self.here.rtx) = (h.dlss, h.fsr, h.xess, h.reflex, h.rtx);
-        // (The sound's devices come from the window's side; those the game found are all there is without one.)
-        if self.here.sound.is_empty() {
-            self.here.sound = h.sound;
-        }
+        let mine = std::mem::take(&mut self.here);
+        // (The screens and the sound's devices come from the window's side; those the game found are all there is without one.)
+        self.here = Here { monitors: mine.monitors, rates: mine.rates, screen: mine.screen, hz: mine.hz, sound: if mine.sound.is_empty() { h.sound } else { mine.sound }, ..h };
     }
     /// The settings, keys and saves as their files have them.
     pub fn read_again(&mut self) {
@@ -362,7 +360,7 @@ impl App {
                 match r {
                     Ok(()) => {
                         self.here.dlss = self.here.rtx;
-                        self.say("DLSS is ready. Choose it under Anti-Aliasing.");
+                        self.say("DLSS is ready.");
                     }
                     Err(e) => self.fail(&e),
                 }
@@ -604,6 +602,7 @@ impl App {
             "play" => self.play(),
             "reset" => self.ask = Some(Ask { text: "Put all settings and keys back to default?".into(), buttons: vec!["Reset", "Cancel"], tick: None, then: Then::Reset }),
             "logs" => self.logs(),
+            "dlss" => self.ask = Some(Ask { text: "Download DLSS from NVIDIA? By doing so you accept NVIDIA's license.".into(), buttons: vec!["Download", "License", "Cancel"], tick: None, then: Then::Dlss }),
             "remove" => self.ask = Some(Ask { text: "Remove the port from this PC? The game's files stay.".into(), buttons: vec!["Uninstall", "Cancel"], tick: Some(("Delete saves too", false)), then: Then::Remove }),
             "update" => {
                 if let Release::Offered(o) = std::mem::replace(&mut self.release, Release::None) {
@@ -680,12 +679,13 @@ impl App {
             (Then::Logs, 0) => self.logs(),
             (Then::Dlss, 0) => {
                 self.dlss = Some(0.0);
+                self.say("");
                 self.work.dlss(self.paths.upscalers()[0].clone());
             }
             (Then::Dlss, 1) => {
                 // (The question stays: the license is read first.)
                 self.acts.push(Act::Open(dlss::LICENSE.into()));
-                self.ask = Some(Ask { text: a.text.clone(), buttons: a.buttons.clone(), tick: None, then: Then::Dlss });
+                self.pressed("dlss");
             }
             (Then::Import, 0) => {
                 let (s, b) = self.save_dirs();
@@ -736,7 +736,7 @@ impl App {
             if let Some(on) = ui.check(id(key), (LEFT, y + 1.0, 540.0, 22.0), &name, now == yes, &help) {
                 self.set(key, if on { yes } else { no });
             }
-            return 34.0;
+            return 36.0;
         }
         ui.label((LEFT, y, LIST.0 - LEFT - 8.0, 23.0), &name, TEXT);
         let mut v = v;
@@ -763,7 +763,7 @@ impl App {
                 self.set(key, t.trim());
             }
         }
-        39.0
+        40.0
     }
     /// A folder: its name, its place, and what can be done with it. Which button was pressed.
     fn folder(&mut self, ui: &mut Ui, y: f32, label: &str, shown: &str, buttons: &[(&'static str, bool)]) -> Option<&'static str> {
@@ -800,27 +800,29 @@ impl App {
     }
 
     fn settings_page(&mut self, ui: &mut Ui, tab: usize) {
+        let mut keys: Vec<&'static str> = PAGES_OF[tab].iter().flat_map(|p| PAGES[*p].keys).copied().filter(|k| table::there(k, &self.here, &self.value(k))).collect();
+        if PAGES_OF[tab] == [table::GENERAL] {
+            keys.push("hidden_trophies");
+        }
+        // (A long page's rows stand closer.)
+        let high: f32 = keys.iter().filter_map(|k| table::def(k)).map(|d| if d.switch.is_some() { 36.0 } else { 40.0 }).sum();
+        let part = (444.0 / high).min(1.0);
         let mut y = FIRST;
-        let keys: Vec<&'static str> = PAGES_OF[tab].iter().flat_map(|p| PAGES[*p].keys).copied().filter(|k| table::there(k, &self.here, &self.value(k))).collect();
         for k in keys {
-            y += self.row(ui, y, k);
+            // (A card that could do DLSS, without NVIDIA's file for it.)
+            if k == "anti_aliasing" && self.here.rtx && !dlss::there(&self.paths.upscalers()) {
+                let button = self.t("Download DLSS") + "...";
+                if self.buttons(ui, LIST.0 + LIST.1 + 12.0, y - 3.0, &[("dlss", button, self.dlss.is_none() && !self.running)]).is_some() {
+                    self.pressed("dlss");
+                }
+            }
+            y += self.row(ui, y, k) * part;
         }
         if PAGES_OF[tab] == [table::GENERAL] {
-            y += self.row(ui, y, "hidden_trophies");
             let to = self.paths.cache.join("trophies");
             let shown = if to.join("TROPCONF.SFM").is_file() { to.display().to_string() } else { String::new() };
             if self.folder(ui, y + 2.0, "Trophy Names", &shown, &[("Choose...", true)]).is_some() {
                 self.acts.push(Act::Pick(For::Names, None));
-            }
-        }
-        // (An RTX card without NVIDIA's file.)
-        if PAGES_OF[tab] == [table::GRAPHICS] && self.here.rtx && !dlss::there(&self.paths.upscalers()) {
-            let t = self.t("DLSS needs a file from NVIDIA.");
-            ui.label((LEFT, y + 10.0, 420.0, 24.0), &t, TEXT);
-            let t = self.t("Download DLSS") + "...";
-            let x = LEFT + 430.0;
-            if self.buttons(ui, x, y + 8.0, &[("get dlss", t, self.dlss.is_none() && !self.running)]).is_some() {
-                self.ask = Some(Ask { text: "Download NVIDIA's DLSS file, 59 MB? With it you accept NVIDIA's license.".into(), buttons: vec!["Download", "Read the License", "Cancel"], tick: None, then: Then::Dlss });
             }
         }
     }
@@ -863,7 +865,7 @@ impl App {
             }
             y += 34.0;
         }
-        y = (y + 14.0).max(136.0);
+        y = (y + 16.0).max(140.0);
         if there {
             let reading = self.reading.is_some();
             let name = self.t(if reading { "Cancel" } else { "Check Every File" });
@@ -912,9 +914,10 @@ impl App {
             Some(_) => self.acts.push(Act::Pick(For::Saves, Some(folder.clone()))),
             None => {}
         }
-        if let Some(on) = self.switch(ui, 98.0, "Save Backups", self.get("save_backups") == "on", "Keeps copies of your saves.") {
-            self.set("save_backups", if on { "on" } else { "off" });
+        if self.folder(ui, 100.0, "Import PS4 Save", "", &[("Choose...", works)]).is_some() {
+            self.acts.push(Act::Pick(For::Import, None));
         }
+        self.row(ui, 138.0, "save_backups");
         let rows: Vec<Vec<String>> = self
             .backups
             .iter()
@@ -925,10 +928,10 @@ impl App {
             })
             .collect();
         let head = if rows.is_empty() { [self.t("There is no backup yet."), String::new(), String::new()] } else { [self.t("Backup"), self.t("Place"), String::new()] };
-        let table = ui.table(id("backups"), (LEFT, 132.0, WIDE, 328.0), &[(head[0].clone(), if rows.is_empty() { 500.0 } else { 170.0 }), (head[1].clone(), 330.0), (head[2].clone(), 190.0)], &rows, None);
+        let table = ui.table(id("backups"), (LEFT, 176.0, WIDE, 284.0), &[(head[0].clone(), if rows.is_empty() { 500.0 } else { 170.0 }), (head[1].clone(), 330.0), (head[2].clone(), 190.0)], &rows, None);
         let some = works && !self.backups.is_empty();
         let mut back = table.opened.filter(|_| some).map(|(i, _)| i);
-        let l = [("restore", self.t("Restore"), some), ("back up", self.t("Back Up Now"), works), ("import", self.t("Import PS4 Save") + "...", works), ("backups folder", self.t("Open"), true)];
+        let l = [("restore", self.t("Restore"), some), ("back up", self.t("Back Up Now"), works), ("backups folder", self.t("Open"), true)];
         match self.buttons(ui, LEFT, 470.0, &l) {
             Some("restore") => back = Some(table.chosen),
             Some("back up") => {
@@ -938,7 +941,6 @@ impl App {
                 }
                 self.backups = saves::backups(&backups);
             }
-            Some("import") => self.acts.push(Act::Pick(For::Import, None)),
             Some(_) => self.open(&backups),
             None => {}
         }
@@ -962,7 +964,7 @@ impl App {
                 vec![self.t(c.label), keys.join(", "), buttons.join(", ")]
             })
             .collect();
-        let heads = [(self.t("Action"), 220.0), (self.t("Keyboard & Mouse"), 290.0), (self.t("Controller"), 200.0)];
+        let heads = [(String::new(), 220.0), (self.t("Keyboard & Mouse"), 290.0), (self.t("Controller"), 200.0)];
         let table = ui.table(id("keys"), (LEFT, 58.0, WIDE, 402.0), &heads, &rows, None);
         let button = |i: usize| pad_control(CONTROLS[i].control);
         let c = table.chosen;

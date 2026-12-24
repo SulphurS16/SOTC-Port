@@ -411,13 +411,12 @@ The game can't be started. {}	無法啟動遊戲。{}
 There are no logs yet.	尚無記錄檔。
 Close	關閉
 OK	確定
-DLSS needs a file from NVIDIA.	DLSS 需要 NVIDIA 的檔案。
 Download DLSS	下載 DLSS
-Download NVIDIA's DLSS file, 59 MB? With it you accept NVIDIA's license.	是否要下載 NVIDIA 的 DLSS 檔案（59 MB）？下載即表示接受 NVIDIA 的授權條款。
+Download DLSS from NVIDIA? By doing so you accept NVIDIA's license.	从 NVIDIA 下载 DLSS？下载即表示接受 NVIDIA 的许可协议。
 Download	下載
-Read the License	閱讀授權條款
+License	许可协议
 Downloading DLSS, {} %	正在下載 DLSS，{} %
-DLSS is ready. Choose it under Anti-Aliasing.	DLSS 已就緒。請在反鋸齒中選取。
+DLSS is ready.	DLSS 已就绪。
 Remove the port from this PC? The game's files stay.	是否要從此電腦移除移植版？遊戲檔案會保留。
 Delete saves too	一併刪除存檔
 The port is removed.	移植版已移除。

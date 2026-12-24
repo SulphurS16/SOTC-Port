@@ -299,7 +299,8 @@ impl Gpu {
         unsafe {
             let raw = self.dev.create_image(&info, None).map_err(|e| format!("image {d:?}: {e}"))?;
             let req = self.dev.get_image_memory_requirements(raw);
-            let memory = match self.memory.alloc(&self.dev, req, Kind::Device, if d.usage & usage::PASSING != 0 { Class::Passing } else { Class::Images }) {
+            let spill = d.usage & (usage::STORAGE | usage::COLOR | usage::DEPTH) == 0;
+            let memory = match self.memory.alloc(&self.dev, req, Kind::Device, if d.usage & usage::PASSING != 0 { Class::Passing } else { Class::Images }, spill) {
                 Ok(m) => m,
                 Err(e) => {
                     self.dev.destroy_image(raw, None);
@@ -418,7 +419,7 @@ impl Gpu {
         unsafe {
             let raw = err("buffer", self.dev.create_buffer(&self.buffer_info().size(size).usage(usage), None))?;
             let req = self.dev.get_buffer_memory_requirements(raw);
-            let memory = match self.memory.alloc(&self.dev, req, kind, Class::Linear) {
+            let memory = match self.memory.alloc(&self.dev, req, kind, Class::Linear, false) {
                 Ok(m) => m,
                 Err(e) => {
                     self.dev.destroy_buffer(raw, None);

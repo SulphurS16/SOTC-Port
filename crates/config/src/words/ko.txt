@@ -411,13 +411,12 @@ The game can't be started. {}	게임을 시작할 수 없습니다. {}
 There are no logs yet.	아직 로그가 없습니다.
 Close	닫기
 OK	OK
-DLSS needs a file from NVIDIA.	DLSS에는 NVIDIA의 파일이 필요합니다.
 Download DLSS	DLSS 다운로드
-Download NVIDIA's DLSS file, 59 MB? With it you accept NVIDIA's license.	NVIDIA의 DLSS 파일(59 MB)을 다운로드하시겠습니까? 다운로드하면 NVIDIA의 라이선스에 동의하게 됩니다.
+Download DLSS from NVIDIA? By doing so you accept NVIDIA's license.	NVIDIA에서 DLSS를 다운로드할까요? 다운로드하면 NVIDIA의 라이선스에 동의하게 됩니다.
 Download	다운로드
-Read the License	라이선스 읽기
+License	라이선스
 Downloading DLSS, {} %	DLSS 다운로드 중, {} %
-DLSS is ready. Choose it under Anti-Aliasing.	DLSS가 준비되었습니다. 안티앨리어싱에서 고르십시오.
+DLSS is ready.	DLSS가 준비되었습니다.
 Remove the port from this PC? The game's files stay.	이 PC에서 이식판을 제거하시겠습니까? 게임 파일은 남습니다.
 Delete saves too	저장도 삭제
 The port is removed.	이식판을 제거했습니다.
