@@ -358,6 +358,30 @@ pub fn report() {
     }
 }
 
+/// Every two seconds: new translations go into the file once no more come, or there are many (a first start's take half a gigabyte of memory, and a game that stops badly would begin
+/// anew). On a thread of its own.
+pub fn keep_translations() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::*};
+    static LAST: AtomicUsize = AtomicUsize::new(0);
+    static BUSY: AtomicBool = AtomicBool::new(false);
+    let Some(k) = CORE.get().and_then(|c| c.programs.translations.get()) else { return };
+    let n = k.unsaved();
+    if n == 0 || LAST.swap(n, Relaxed) != n && n < 3000 || BUSY.swap(true, Acquire) {
+        return;
+    }
+    let save = move || {
+        let t = std::time::Instant::now();
+        match k.save() {
+            Ok((n, size)) => crate::info!("native: {n} new translations kept ({} MiB in all) in {} ms", size >> 20, t.elapsed().as_millis()),
+            Err(e) => crate::warn!("native: new translations aren't kept: {e}"),
+        }
+        BUSY.store(false, Release);
+    };
+    if std::thread::Builder::new().name("translations".into()).spawn(save).is_err() {
+        BUSY.store(false, Release);
+    }
+}
+
 /// Keeps the card's pipelines for the next start.
 pub fn stop() {
     watching::finish();

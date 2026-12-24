@@ -1,14 +1,16 @@
 //! Translations kept between runs (`native-translations.bin` beside the pipeline cache). With the driver's pipelines kept too, a
 //! place seen before is drawn without translating or compiling anything: before, its first frames waited for the translations.
 //! A record is the key (program, variant, options), its length and the translation from `Shader::to_bytes`, deflated. New ones
-//! are added at the end when the game stops; a file of another translator version or other options is begun again.
+//! are added at the end now and then while the game runs (`save`: a first start's come to half a gigabyte, and a game that stops
+//! badly mustn't lose them); a file of another translator version or other options is begun again.
 
-use parking_lot::Mutex;
+use parking_lot::{Mutex, RwLock};
 use shaders::keep::{Fnv, VERSION};
 use shaders::{Options, Program, Shader, Variant};
 use std::collections::HashMap;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 const MAGIC: &[u8; 8] = b"SOTCTR01";
@@ -17,15 +19,24 @@ const HEAD: u64 = 24;
 pub struct Translations {
     path: PathBuf,
     head: [u8; HEAD as usize],
+    kept: RwLock<Kept>,
+    /// Those that aren't in the file yet, deflated.
+    new: Mutex<HashMap<u64, Arc<Vec<u8>>>>,
+    /// One at a time adds to the file.
+    saving: Mutex<()>,
+    options: u64,
+    /// Found, translated, and the microseconds spent reading.
+    pub counts: [AtomicU64; 3],
+}
+
+/// What is in the file.
+#[derive(Default)]
+struct Kept {
     file: Option<std::fs::File>,
     /// Where each kept translation lies in the file: its record's bytes after the key and the length.
     at: HashMap<u64, (u64, u32)>,
     /// The file holds another version's: it is begun again when new ones are written.
     stale: bool,
-    new: Mutex<HashMap<u64, Vec<u8>>>,
-    options: u64,
-    /// Found, translated, and the microseconds spent reading.
-    pub counts: [AtomicU64; 3],
 }
 
 /// The translator's version: with another one the driver compiles every program again.
@@ -42,38 +53,56 @@ pub fn current(path: &std::path::Path) -> bool {
 
 impl Translations {
     pub fn open(path: PathBuf, o: &Options) -> Translations {
+        // (Most of the file is wanted within seconds, in no order, by sixteen threads: on a disk that has other work, or one that turns, that takes a minute, front to back a few seconds.
+        // So it is read once like that, for the system to keep.)
+        if current(&path) {
+            let path = path.clone();
+            let ahead = move || {
+                let Ok(mut f) = std::fs::File::open(&path) else { return };
+                let mut d = vec![0u8; 4 << 20];
+                while f.read(&mut d).is_ok_and(|n| n > 0) {}
+            };
+            std::thread::Builder::new().name("translations".into()).spawn(ahead).ok();
+        }
         let mut head = [0u8; HEAD as usize];
         head[..8].copy_from_slice(MAGIC);
         head[8..16].copy_from_slice(&VERSION.to_le_bytes());
         head[16..24].copy_from_slice(&o.fingerprint().to_le_bytes());
-        let mut t = Translations { path, head, file: None, at: HashMap::new(), stale: true, new: Mutex::default(), options: o.fingerprint(), counts: Default::default() };
+        let kept = RwLock::new(Kept { stale: true, ..Kept::default() });
+        let t = Translations { path, head, kept, new: Mutex::default(), saving: Mutex::default(), options: o.fingerprint(), counts: Default::default() };
         let Ok(mut f) = std::fs::File::open(&t.path) else { return t };
         let mut h = [0u8; HEAD as usize];
         if f.read_exact(&mut h).is_err() || h != head {
             return t;
         }
-        // The index: keys and lengths, read in large pieces.
+        // The index: keys and lengths, a few bytes in every 24 KB of the file, so a small buffer: with one of 64 KB the 22,246 of this PC took 1.5 s, all of the file being read
+        // twice over; with this 0.2 (examples/index.rs, 2026-12-24).
         let size = f.metadata().map_or(0, |m| m.len());
-        let mut r = std::io::BufReader::with_capacity(1 << 16, &mut f);
+        let mut r = std::io::BufReader::with_capacity(512, &mut f);
         let mut pos = HEAD;
         let mut rec = [0u8; 12];
+        let mut k = t.kept.write();
         while pos + 12 <= size && r.read_exact(&mut rec).is_ok() {
             let key = u64::from_le_bytes(rec[..8].try_into().unwrap());
             let n = u32::from_le_bytes(rec[8..].try_into().unwrap());
             if pos + 12 + n as u64 > size || r.seek_relative(n as i64).is_err() {
                 break;
             }
-            t.at.insert(key, (pos + 12, n));
+            k.at.insert(key, (pos + 12, n));
             pos += 12 + n as u64;
         }
         drop(r);
-        t.stale = false;
-        t.file = Some(f);
+        (k.stale, k.file) = (false, Some(f));
+        drop(k);
         t
     }
 
     pub fn len(&self) -> usize {
-        self.at.len()
+        self.kept.read().at.len()
+    }
+    /// How many aren't in the file yet.
+    pub fn unsaved(&self) -> usize {
+        self.new.lock().len()
     }
 
     /// The key of a translation; None for one that isn't kept.
@@ -87,13 +116,17 @@ impl Translations {
     /// A kept translation, this run's own among them (a program's words are asked for again when a part of a pipeline is made late).
     pub fn get(&self, key: u64) -> Option<Shader> {
         let t = std::time::Instant::now();
-        let d = match self.at.get(&key) {
-            Some(&(at, n)) => {
+        // (First among the new ones: they leave there only once they are in the file.)
+        let new = self.new.lock().get(&key).cloned();
+        let d = match new {
+            Some(d) => d,
+            None => {
+                let k = self.kept.read();
+                let &(at, n) = k.at.get(&key)?;
                 let mut d = vec![0u8; n as usize];
-                read_at(self.file.as_ref()?, &mut d, at).ok()?;
-                d
+                read_at(k.file.as_ref()?, &mut d, at).ok()?;
+                Arc::new(d)
             }
-            None => self.new.lock().get(&key)?.clone(),
         };
         let s = miniz_oxide::inflate::decompress_to_vec_zlib(&d).ok().and_then(|b| Shader::from_bytes(&b));
         if s.is_some() {
@@ -103,42 +136,59 @@ impl Translations {
         s
     }
 
-    /// A new translation, to be kept when the game stops.
+    /// A new translation, to be kept at the next `save`.
     pub fn put(&self, key: u64, s: &Shader) {
         self.counts[1].fetch_add(1, Relaxed);
         let d = miniz_oxide::deflate::compress_to_vec_zlib(&s.to_bytes(), 1);
-        self.new.lock().insert(key, d);
+        self.new.lock().insert(key, Arc::new(d));
     }
 
     /// Adds the new translations to the file; returns how many and its size.
     pub fn save(&self) -> std::io::Result<(usize, u64)> {
-        let new = std::mem::take(&mut *self.new.lock());
+        let _one = self.saving.lock();
+        let new: Vec<_> = self.new.lock().iter().map(|(k, d)| (*k, d.clone())).collect();
         if new.is_empty() {
             return Ok((0, std::fs::metadata(&self.path).map_or(0, |m| m.len())));
         }
-        let mut f = if self.stale {
+        let (stale, good) = {
+            let k = self.kept.read();
+            (k.stale, k.at.values().map(|&(at, n)| at + n as u64).max().unwrap_or(HEAD))
+        };
+        let (mut f, mut pos) = if stale {
             let mut f = std::fs::File::create(&self.path)?;
             f.write_all(&self.head)?;
-            f
+            (f, HEAD)
         } else {
-            let mut f = std::fs::OpenOptions::new().append(true).open(&self.path)?;
+            let mut f = std::fs::OpenOptions::new().write(true).open(&self.path)?;
             // (Anything torn off at the end of an earlier run is cut away first.)
-            let good = self.at.values().map(|&(at, n)| at + n as u64).max().unwrap_or(HEAD);
             if f.metadata()?.len() != good {
                 f.set_len(good)?;
             }
-            f.seek(SeekFrom::End(0))?;
-            f
+            f.seek(SeekFrom::Start(good))?;
+            (f, good)
         };
+        let mut lie = Vec::with_capacity(new.len());
         let mut w = std::io::BufWriter::with_capacity(1 << 20, &mut f);
         for (k, d) in &new {
             w.write_all(&k.to_le_bytes())?;
             w.write_all(&(d.len() as u32).to_le_bytes())?;
             w.write_all(d)?;
+            lie.push((*k, (pos + 12, d.len() as u32)));
+            pos += 12 + d.len() as u64;
         }
         w.flush()?;
         drop(w);
-        Ok((new.len(), f.metadata()?.len()))
+        let size = f.metadata()?.len();
+        {
+            let mut k = self.kept.write();
+            k.stale = false;
+            k.file = Some(std::fs::File::open(&self.path)?);
+            k.at.extend(lie);
+        }
+        let mut n = self.new.lock();
+        new.iter().for_each(|(k, _)| drop(n.remove(k)));
+        n.shrink_to_fit();
+        Ok((new.len(), size))
     }
 }
 
@@ -159,4 +209,46 @@ fn read_at(f: &std::fs::File, d: &mut [u8], at: u64) -> std::io::Result<()> {
 #[cfg(unix)]
 fn read_at(f: &std::fs::File, d: &mut [u8], at: u64) -> std::io::Result<()> {
     std::os::unix::fs::FileExt::read_exact_at(f, d, at)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Saved in two pieces while they are read, begun again for other options, and what a torn end leaves is cut away.
+    #[test]
+    fn saved_piece_by_piece() {
+        let path = std::env::temp_dir().join(format!("sotc-translations-{}.bin", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let o = Options::default();
+        let t = Translations::open(path.clone(), &o);
+        let put = |t: &Translations, key: u64| {
+            t.new.lock().insert(key, Arc::new(vec![key as u8; 100 + key as usize]));
+        };
+        let raw = |t: &Translations, key: u64| {
+            let k = t.kept.read();
+            let &(at, n) = k.at.get(&key)?;
+            let mut d = vec![0u8; n as usize];
+            read_at(k.file.as_ref()?, &mut d, at).ok()?;
+            Some(d)
+        };
+        (1..=3).for_each(|k| put(&t, k));
+        assert_eq!((t.unsaved(), t.save().unwrap().0, t.unsaved(), t.len()), (3, 3, 0, 3));
+        put(&t, 9);
+        let size = t.save().unwrap().1;
+        assert_eq!((t.len(), raw(&t, 2), raw(&t, 9)), (4, Some(vec![2; 102]), Some(vec![9; 109])));
+        assert_eq!(t.save().unwrap(), (0, size));
+        // Another start, whose file was cut off in the middle of its last piece.
+        std::fs::OpenOptions::new().write(true).open(&path).unwrap().set_len(size - 5).unwrap();
+        drop(t);
+        let t = Translations::open(path.clone(), &o);
+        assert_eq!((t.len(), raw(&t, 9)), (3, None));
+        put(&t, 9);
+        assert_eq!(t.save().unwrap(), (1, size));
+        assert_eq!((raw(&t, 1), raw(&t, 9)), (Some(vec![1; 101]), Some(vec![9; 109])));
+        drop(t);
+        assert_eq!(Translations::open(path.clone(), &o).len(), 4);
+        assert_eq!(Translations::open(path.clone(), &Options { guard: false, ..o }).len(), 0);
+        let _ = std::fs::remove_file(&path);
+    }
 }

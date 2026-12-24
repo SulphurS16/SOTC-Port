@@ -428,6 +428,7 @@ fn count(shown: Duration) {
     if let Some(l) = crate::hle::libs::files::status() {
         crate::info!("files: {l}");
     }
+    super::keep_translations();
     if let Some(l) = super::wishes::status() {
         crate::info!("native: {l}");
     }

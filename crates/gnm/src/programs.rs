@@ -714,29 +714,39 @@ impl Programs {
     pub fn count(&self) -> usize {
         self.by_hash.lock().len()
     }
+    /// Programs whose translation's words are still held (`Program::words`), and their bytes.
+    pub fn words_held(&self) -> (usize, usize) {
+        let l: Vec<&'static Program> = self.by_hash.lock().values().copied().collect();
+        l.iter().map(|p| p.words.lock().capacity() * 4).filter(|n| *n > 0).fold((0, 0), |(n, b), x| (n + 1, b + x))
+    }
 
     pub fn shader<'a>(&self, p: &'a Program) -> Option<&'a Shader> {
-        p.shader
-            .get_or_init(|| match self.timed(p, &Variant::default(), "default") {
-                Ok((mut s, _)) => {
-                    // (The words are kept only until its module is made: those of 16,000 programs came to 1.2 GB, 2026-12-23.)
-                    p.size.store(s.spirv.len(), Relaxed);
-                    *p.words.lock() = std::mem::take(&mut s.spirv);
-                    Some(s)
-                }
-                Err(e) => {
-                    gpu::say(2, &format!("{}: not translated: {e}", p.name));
-                    None
-                }
-            })
-            .as_ref()
+        p.shader.get_or_init(|| self.translated(p, false)).as_ref()
     }
-    /// Reads what earlier runs learned about programs' images from a file, and keeps it there.
+    /// `module`: its module is made right after this. (Else the words go, where they are kept in the file: most programs that are only asked what they read never get a module, or
+    /// one of another edition. Those of 16,000 programs came to 1.2 GB on 2026-12-23, 400 MB were still held the day after.)
+    fn translated(&self, p: &Program, module: bool) -> Option<Shader> {
+        match self.timed(p, &Variant::default(), "default") {
+            Ok((mut s, _)) => {
+                p.size.store(s.spirv.len(), Relaxed);
+                let w = std::mem::take(&mut s.spirv);
+                if module || self.translations.get().is_none() {
+                    *p.words.lock() = w;
+                }
+                Some(s)
+            }
+            Err(e) => {
+                gpu::say(2, &format!("{}: not translated: {e}", p.name));
+                None
+            }
+        }
+    }
     /// Keeps translations in that file between runs.
     pub fn keep_translations(&self, file: std::path::PathBuf) {
         self.translations.set(crate::translations::Translations::open(file, &self.options)).ok();
     }
 
+    /// Reads what earlier runs learned about programs' images from a file, and keeps it there.
     pub fn remember(&self, file: std::path::PathBuf) {
         self.images_from(&std::fs::read_to_string(&file).unwrap_or_default());
         self.known.write().1 = Some(file);
@@ -979,7 +989,7 @@ impl Programs {
                     let s = self.timed(p, &Variant { images: x.images.clone(), moves, ..Default::default() }, if x.moves { "noting how far things go" } else { "with images" });
                     return s.map(|x| x.1.unwrap()).map_err(|e| gpu::say(2, &format!("{}: {e}", p.name))).ok();
                 }
-                self.shader(p)?;
+                p.shader.get_or_init(|| self.translated(p, true)).as_ref()?;
                 let mut w = std::mem::take(&mut *p.words.lock());
                 if w.is_empty() {
                     w = self.timed(p, &Variant::default(), "default").ok()?.0.spirv;
