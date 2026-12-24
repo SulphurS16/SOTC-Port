@@ -237,6 +237,30 @@ unsafe fn big_realloc(p: *mut u8, new_size: usize) -> *mut u8 {
     }
 }
 
+/// What the process's heaps hold, in MiB: the blocks handed out and what the system gave for them, for the port's own heaps together, the arena of small blocks, the process's heap (the
+/// graphics driver's things and Windows' own) and the others.
+pub fn holds() -> String {
+    use windows_sys::Win32::System::Memory::{GetProcessHeap, GetProcessHeaps, HEAP_SUMMARY, HeapSummary};
+    let mut all = [std::ptr::null_mut(); 256];
+    // SAFETY: handles of this process's own heaps, each asked under its lock.
+    unsafe {
+        let n = GetProcessHeaps(all.len() as u32, all.as_mut_ptr()) as usize;
+        let mut sums = [[0u64; 2]; 3];
+        for &h in &all[..n.min(all.len())] {
+            let mut s = HEAP_SUMMARY { cb: size_of::<HEAP_SUMMARY>() as u32, ..std::mem::zeroed() };
+            if HeapSummary(h, 0, &mut s) != 0 {
+                let k = if h == GetProcessHeap() { 0 } else if HEAP.iter().any(|x| x.load(Ordering::Relaxed) == h as usize) { 1 } else { 2 };
+                sums[k][0] += s.cbAllocated as u64 >> 20;
+                sums[k][1] += s.cbCommitted as u64 >> 20;
+            }
+        }
+        lock();
+        let arena = (*POOL.bump.get()).1.saturating_sub(BASE.load(Ordering::Relaxed)) >> 20;
+        unlock();
+        format!("the port's heaps {:?}, small blocks {arena}, the process's heap {:?}, {n} heaps' rest {:?}", sums[1], sums[0], sums[2])
+    }
+}
+
 pub struct Falloc;
 
 #[inline]

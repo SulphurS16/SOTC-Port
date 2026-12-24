@@ -33,6 +33,7 @@ mod timeline;
 mod watching;
 mod water;
 mod waves;
+mod wishes;
 
 use std::sync::OnceLock;
 
@@ -205,7 +206,7 @@ pub fn start(title: Option<&str>) -> Result<(), String> {
     if std::env::var("SOTC_WHOLE_TEXTURES").is_ok_and(|v| v == "1") {
         gnm::textures::WHOLE.store(true, std::sync::atomic::Ordering::Relaxed);
     }
-    let core = gnm::Core::new(g, window(memory::START)..=window(memory::CARD_END))?;
+    let core = gnm::Core::new(g, window(memory::START)..=window(memory::SEEN_END))?;
     CORE.set(core).map_err(|_| "started twice")?;
     texture_filtering(crate::gpu::resources::forced_aniso());
     pool::CHOSEN.store(crate::config::settings().texture_memory, std::sync::atomic::Ordering::Relaxed);
@@ -273,7 +274,7 @@ pub fn start(title: Option<&str>) -> Result<(), String> {
 
 /// Puts our functions in place of the game's, as its code is loaded.
 pub fn install(p: &mut crate::patch::Patcher) {
-    let mut l = vec![calls::table(), textures::table(), waits::table(), memory::table(), buffers::table(), statics::table(), decals::table(), timeline::table(), hold::table(), between::table(), camera::table(), angles::table(), patches::table(), water::table(), fog::table(), loading::table()];
+    let mut l = vec![calls::table(), textures::table(), waits::table(), memory::table(), buffers::table(), statics::table(), decals::table(), timeline::table(), hold::table(), between::table(), camera::table(), angles::table(), patches::table(), water::table(), fog::table(), loading::table(), wishes::table()];
     if far::wanted() {
         l.push(far::table());
     }

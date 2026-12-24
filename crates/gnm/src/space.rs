@@ -84,6 +84,13 @@ impl Space {
         }
     }
 
+    /// Where programs write down which levels of textures they would like, and which pixels do it now (`wishes`).
+    pub fn set_wishes(&self, address: u64, turn: u32) {
+        for (i, v) in [address as u32, (address >> 32) as u32, turn].into_iter().enumerate() {
+            self.word(shaders::ROW_WISHES, i as u32, v);
+        }
+    }
+
     /// What to add to the level of detail of textures (below zero: sharper, for pictures that are scaled up).
     pub fn set_lod_bias(&self, b: f32) {
         self.word(shaders::ROW_IMAGES, 1, b.to_bits());

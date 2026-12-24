@@ -505,6 +505,7 @@ impl Gpu {
                 exclusive: has(khr::get_surface_capabilities2::NAME) && dhas(ash::ext::full_screen_exclusive::NAME) && !without("exclusive"),
                 clocks: clock_name.is_some(),
                 generated: generating && f_gen.generated != 0 && f_m5.on != 0 && p_gen.enough(),
+                stores: f.vertex_pipeline_stores_and_atomics != 0 && f.fragment_stores_and_atomics != 0,
             };
             let mut want = vk::PhysicalDeviceFeatures {
                 sparse_binding: sparse as u32,

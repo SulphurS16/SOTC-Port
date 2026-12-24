@@ -46,6 +46,12 @@ pub const GLOBALS_ROWS: u32 = WINDOWS + 2;
 /// appear, so that nothing compiled is made anew for them): how large the picture is drawn, as a share of the screen's size (two
 /// floats), the number of the large picture; and the two numbers it stands in for.
 pub const ROW_LAST: u32 = GLOBALS_ROWS;
+/// One more, for programs that write down which level of a texture they would like (`Options::wishes`, `emit::images::wish`): the card's address of a list with a word
+/// for each entry of the images' table (words 0, 1), and which pixels do it now (word 2).
+pub const ROW_WISHES: u32 = ROW_LAST + 2;
+/// A wish: levels counted from the entry's own, in eighths, from so many above it on.
+pub const WISH_STEPS: f32 = 8.0;
+pub const WISH_ABOVE: f32 = 8.0;
 
 /// Formatted loads a compute program needs for their decoding to be called (`Options::formats_called_from`): four. 2026-12-22, a
 /// free card: the fur's placement has 34 to 40 and its pipelines are made in 0.19 to 0.21 s called against 0.47 to 0.49 s copied
@@ -81,11 +87,14 @@ pub struct Options {
     /// Wave mode as before 2026-12-23: every scalar branch voted on and every lane read exchanged alone (to compare;
     /// `emit::uniform::uniform_scc_branches`, `lane_read_runs`).
     pub wave_votes: bool,
+    /// Programs write down, for a few of the pixels, which level of each texture they read they would like: what the console's card counts
+    /// by itself. Pixel programs only where the depth test may come first all the same: the main picture's materials all let it.
+    pub wishes: bool,
 }
 
 impl Default for Options {
     fn default() -> Self {
-        Options { barycentric: true, subgroup_size: 32, max_reconverge: true, denorm_flush32: true, group_memory: 48 << 10, guard: true, formats_called_from: FORMATS_CALLED_FROM, wave_votes: false }
+        Options { barycentric: true, subgroup_size: 32, max_reconverge: true, denorm_flush32: true, group_memory: 48 << 10, guard: true, formats_called_from: FORMATS_CALLED_FROM, wave_votes: false, wishes: false }
     }
 }
 

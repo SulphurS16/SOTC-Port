@@ -23,6 +23,7 @@ fn main() {
         guard: true,
         formats_called_from: shaders::formats_called_from(),
         wave_votes: false,
+        wishes: false,
     };
     let b = std::fs::read(&a[0]).expect("the pack");
     let u32at = |o: usize| u32::from_le_bytes(b[o..o + 4].try_into().unwrap()) as usize;

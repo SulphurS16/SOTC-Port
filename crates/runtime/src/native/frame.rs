@@ -428,6 +428,9 @@ fn count(shown: Duration) {
     if let Some(l) = crate::hle::libs::files::status() {
         crate::info!("files: {l}");
     }
+    if let Some(l) = super::wishes::status() {
+        crate::info!("native: {l}");
+    }
     if let Some(l) = super::loading::status() {
         crate::info!("loading: {l}");
     }

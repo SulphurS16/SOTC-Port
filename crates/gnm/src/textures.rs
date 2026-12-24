@@ -536,6 +536,12 @@ impl Textures {
     }
 
     /// What goes into the last word of a texture's T#: programs add the first level the T# names.
+    /// Where a texture's entries in that table begin, and how many levels have one.
+    pub fn entries(&self, id: u32) -> Option<(u32, u32)> {
+        let all = self.all.read();
+        let t = all.get(id as usize)?.as_ref()?;
+        Some((t.slots.first, t.t.last_mip + 1))
+    }
     pub fn number_for(&self, id: u32) -> u32 {
         self.get(id).map_or(0, |t| t.slots.first)
     }

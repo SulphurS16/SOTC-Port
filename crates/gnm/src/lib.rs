@@ -21,6 +21,7 @@ pub mod tiling;
 pub mod trail;
 pub mod translations;
 pub mod watch;
+pub mod wishes;
 
 pub use context::{Context, Counts, Slot};
 pub use gpu;
@@ -33,6 +34,8 @@ pub struct Core {
     pub g: &'static Gpu,
     pub space: space::Space,
     pub textures: textures::Textures,
+    /// Which levels of them are looked at (None: not asked).
+    pub wishes: Option<wishes::Wishes>,
     pub arena: arena::Arena,
     frames: std::sync::OnceLock<frames::Frames>,
     /// Threads that make commands of the lists.
@@ -93,10 +96,16 @@ impl Core {
     /// `kept`: windows (4 GiB of addresses each) the game's own memory will take.
     pub fn new(g: &'static Gpu, kept: std::ops::RangeInclusive<usize>) -> Result<&'static Core, String> {
         trail::start(g);
+        let (space, wishes) = (space::Space::new(g, kept)?, wishes::Wishes::new(g));
+        // (Programs that write their wishes down never find an address of 0.)
+        if let Some(w) = &wishes {
+            space.set_wishes(w.address(), u32::MAX);
+        }
         Ok(Box::leak(Box::new(Core {
             g,
-            space: space::Space::new(g, kept)?,
+            space,
             textures: textures::Textures::new(g),
+            wishes,
             arena: arena::Arena::new(g),
             frames: Default::default(),
             // (The game's own threads keep five busy; a few are enough.)
@@ -144,6 +153,9 @@ impl Core {
         if !u.frame.is_empty() || !u.buffers.is_empty() || !u.textures.is_empty() {
             match self.g.commands() {
                 Ok(mut c) => {
+                    if let Some(w) = &self.wishes {
+                        w.turn(&self.space, &mut c);
+                    }
                     if let Some(f) = self.frames() {
                         c.buffers(gpu::Access::All, gpu::Access::CopyTo);
                         c.barriers();

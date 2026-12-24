@@ -72,6 +72,8 @@ pub struct Caps {
     /// The device makes commands itself from lists in its memory, changing pipelines between them
     /// (`VK_EXT_device_generated_commands`; `Gpu::generated_set`, `Commands::execute_generated`).
     pub generated: bool,
+    /// Programs of vertices and pixels may write into buffers.
+    pub stores: bool,
 }
 
 /// Where work goes. The device goes on with both at once: work in one has an order with work in the other only where a submission

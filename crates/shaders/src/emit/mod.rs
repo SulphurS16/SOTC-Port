@@ -142,6 +142,9 @@ pub(crate) struct Types {
 }
 
 pub(crate) struct T<'a> {
+    /// This program writes down which levels of textures it would like (`images::wish`), and which of its pixels or lanes do.
+    pub wishes: bool,
+    pub chosen: Option<Word>,
     pub b: Builder,
     pub t: Types,
     pub glsl: Word,
@@ -1426,6 +1429,9 @@ fn translate_as(program: &Program, options: &Options, variant: &Variant, code: &
         program,
         variant,
         options,
+        // (Not where one program's lanes run as one: they are few, and what they read isn't files' textures.)
+        wishes: options.wishes && !wave && (spec.stage != Stage::Pixel || spec.early_tests) && code.iter().any(|i| i.enc == gcn::Enc::Mimg && (32..64).contains(&i.op)),
+        chosen: None,
         sgpr: Vec::new(),
         vgpr: Vec::new(),
         scc: 0,
@@ -1636,7 +1642,7 @@ fn translate_as(program: &Program, options: &Options, variant: &Variant, code: &
             tr.b.execution_mode(func, ExecutionMode::OriginUpperLeft, []);
             if tr.out_depth.is_some() {
                 tr.b.execution_mode(func, ExecutionMode::DepthReplacing, []);
-            } else if spec.early_tests && writes {
+            } else if spec.early_tests && (writes || tr.wishes) {
                 // (Only with side effects: without them the order of the tests can't be seen.)
                 tr.b.execution_mode(func, ExecutionMode::EarlyFragmentTests, []);
             }

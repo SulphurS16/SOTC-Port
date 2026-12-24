@@ -367,6 +367,7 @@ impl Programs {
             guard: !std::env::var("SOTC_NATIVE_GUARD").is_ok_and(|v| v == "0"),
             formats_called_from: shaders::formats_called_from(),
             // (`SOTC_WAVE_VOTES=1`: wave mode as before 2026-12-23, to compare.)
+            wishes: crate::wishes::asked(g),
             wave_votes: std::env::var("SOTC_WAVE_VOTES").is_ok_and(|v| v == "1"),
         };
         let p: &'static Programs = Box::leak(Box::new(Programs {

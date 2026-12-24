@@ -661,6 +661,9 @@ pub static COMMITTED: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::at
 fn host_commit(addr: u64, size: u64, prot: u32) -> Result<(), MemError> {
     // (What the native renderer's card sees in place is committed for good.)
     let Some((addr, size)) = crate::native::memory::outside(addr, size) else { return Ok(()) };
+    if crate::native::memory::idle(addr, size) {
+        return Ok(());
+    }
     COMMITTED[0].fetch_add(size, std::sync::atomic::Ordering::Relaxed);
     // (Pages of an earlier unmap still queued for the decommit thread: gone
     // first, so the commit makes them fresh -- `tune decommit_async`.)

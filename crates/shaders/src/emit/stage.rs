@@ -20,9 +20,11 @@ pub fn inputs(tr: &mut T) -> R<()> {
                 let v = e(tr.b.load(tr.t.i32, None, var, None, []))?;
                 tr.to_u(v)
             };
+            let mut which = Vec::new();
             for (what, first, regs) in [(BuiltIn::VertexIndex, BuiltIn::BaseVertex, 0..1u32), (BuiltIn::InstanceIndex, BuiltIn::BaseInstance, 1..4)] {
                 let (v, f) = (load(tr, what)?, load(tr, first)?);
                 let n = e(tr.b.i_sub(tr.t.u32, None, v, f))?;
+                which.push(n);
                 for r in regs {
                     tr.set_vreg_raw(r, n)?;
                 }
@@ -31,6 +33,9 @@ pub fn inputs(tr: &mut T) -> R<()> {
                         tr.set_sreg(r as u32, f)?;
                     }
                 }
+            }
+            if tr.wishes {
+                tr.chosen = Some(super::images::chosen(tr, which[0], which[1])?);
             }
         }
         Stage::Pixel => {
@@ -45,6 +50,16 @@ pub fn inputs(tr: &mut T) -> R<()> {
                     let p = e(tr.b.f_mul(tr.t.f32, None, p, x))?;
                     fcv = e(tr.b.composite_insert(tr.t.v4f, None, p, fcv, [k]))?;
                 }
+            }
+            if tr.wishes {
+                // (By squares of four: the card works out the slopes of coordinates from all of them.)
+                let (one, mut at) = (tr.u(1), [0; 2]);
+                for (k, a) in at.iter_mut().enumerate() {
+                    let x = e(tr.b.composite_extract(tr.t.f32, None, fcv, [k as u32]))?;
+                    let x = e(tr.b.convert_f_to_u(tr.t.u32, None, x))?;
+                    *a = e(tr.b.shift_right_logical(tr.t.u32, None, x, one))?;
+                }
+                tr.chosen = Some(super::images::chosen(tr, at[0], at[1])?);
             }
             let addr = if tr.spec.ps_input_addr == 0 { 0x2 } else { tr.spec.ps_input_addr };
             let mut vg = 0u32;
@@ -132,6 +147,13 @@ pub fn inputs(tr: &mut T) -> R<()> {
                 tr.set_sreg(s, v)?;
             }
             tr.local_index = Some(idx);
+            if tr.wishes {
+                let (x, y) = (e(tr.b.composite_extract(u, None, w, [0]))?, e(tr.b.composite_extract(u, None, w, [1]))?);
+                let seven = tr.u(7);
+                let x = e(tr.b.i_mul(u, None, x, seven))?;
+                let x = e(tr.b.i_add(u, None, x, idx))?;
+                tr.chosen = Some(super::images::chosen(tr, x, y)?);
+            }
             let k63 = tr.u(63);
             tr.lane_id = Some(e(tr.b.bitwise_and(u, None, idx, k63))?);
             let words = ((r2 >> 15) & 0x1FF) * 128;

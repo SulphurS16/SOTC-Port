@@ -69,7 +69,7 @@ fn declare_type(tr: &mut T, op: spirv::Op, operands: Vec<Operand>) -> Word {
 /// The globals' block and the user registers (push constants).
 pub fn declare(tr: &mut T) -> R<()> {
     let u = tr.t.u32;
-    let n = tr.u(GLOBALS_ROWS + if tr.variant.last.is_some() { 2 } else { 0 });
+    let n = tr.u(if tr.wishes { crate::ROW_WISHES + 1 } else { GLOBALS_ROWS + if tr.variant.last.is_some() { 2 } else { 0 } });
     let arr = declare_type(tr, spirv::Op::TypeArray, vec![Operand::IdRef(tr.t.v4u), Operand::IdRef(n)]);
     tr.b.decorate(arr, Decoration::ArrayStride, [Operand::LiteralBit32(16)]);
     let st = declare_type(tr, spirv::Op::TypeStruct, vec![Operand::IdRef(arr)]);
@@ -209,6 +209,17 @@ fn load(tr: &mut T, at: Word, first: u32, n: u32, shared: bool) -> R<Vec<Word>> 
 }
 
 /// A pointer to the word at `at` + 4 * `k`, for stores and atomics.
+/// The word of a list whose address is in the first two words of a row takes the lower of what it has and `v`.
+pub(crate) fn lower(tr: &mut T, row: Word, index: Word, v: Word) -> R<()> {
+    let (at, four) = (row64(tr, row)?, tr.u(4));
+    let by = e(tr.b.i_mul(tr.t.u32, None, index, four))?;
+    let by = e(tr.b.u_convert(tr.t.u64, None, by))?;
+    let at = e(tr.b.i_add(tr.t.u64, None, at, by))?;
+    let (p, s, z) = (word_ptr(tr, at, 0)?, tr.u(spirv::Scope::Device as u32), tr.u(0));
+    e(tr.b.atomic_u_min(tr.t.u32, None, p, s, z, v))?;
+    Ok(())
+}
+
 fn word_ptr(tr: &mut T, at: Word, k: u32) -> R<Word> {
     let p = e(tr.b.convert_u_to_ptr(tr.mem.write_ptr, None, at))?;
     let (z, i, pw) = (tr.u(0), tr.u(k), tr.mem.word);

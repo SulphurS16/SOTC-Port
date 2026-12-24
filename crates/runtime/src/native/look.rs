@@ -113,6 +113,18 @@ pub fn control(line: &str) {
         // again check: a frame's camera-dependent part drawn twice, both pictures (`native::between`).
         Some("again") => super::between::control(&w.collect::<Vec<_>>().join(" ")),
         // between N|auto: so many pictures between two of the engine's frames.
+        // (on; whole: every texture as large as it is; only: nothing but what is looked at; off: nobody writes, the last answers stay.)
+        // (list: which textures take how much.)
+        Some("wishes") => {
+            let how = w.next();
+            if how == Some("list") {
+                return super::wishes::LIST.store(true, Relaxed);
+            }
+            super::wishes::HOW.store(match how { Some("whole") => super::wishes::WHOLE, Some("only") => super::wishes::ONLY, _ => 0 }, Relaxed);
+            if let Some(l) = &core().wishes {
+                l.paused.store(how == Some("off"), Relaxed);
+            }
+        }
         Some("between") => match w.next() {
             Some("auto") => super::between::set(super::between::AUTO),
             Some(n) if n.parse::<u32>().is_ok() => super::between::set(n.parse().unwrap()),
@@ -263,6 +275,7 @@ pub fn control(line: &str) {
             crate::info!("native: {n} files' textures: {} MiB of their own, {} MiB of loaded parts, whole they would take {} MiB; all video memory: {} MiB used, {} MiB taken", own >> 20, parts >> 20, whole >> 20, used >> 20, reserved >> 20);
             let m = core().g.video_memory_of().map(|b| b >> 20);
             crate::info!("native: of the card's own: {} MiB taken for what stays ({} used), {} for loaded parts ({} used); the system grants {:?} MiB, counts {:?}", m[0], m[1], m[2], m[3], core().g.video_memory().map(|x| x[0] >> 20), core().g.video_memory().map(|x| x[1] >> 20));
+            crate::info!("native: the processor's memory, MiB handed out and taken: {}", crate::falloc::holds());
             // (`files all`: the rest by kind and the largest of them. An image looked at several ways counts once.)
             if w.next() == Some("all") {
                 let mut l: Vec<(u64, String, usize)> = Vec::new();

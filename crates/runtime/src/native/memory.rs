@@ -4,7 +4,7 @@
 //!   the processor wrote since the last time is found page by page and copied before each hand-over (`sync`). So what the card itself
 //!   writes there doesn't last; the log says so where it happens (`gnm::watch::astray`).
 //! - *The processor's* (kind 1), where the card writes some results and labels: one range, committed for good and shown to the
-//!   card as it lies (what is shown stays in the PC's memory whole, used or not), and a second one once the first is full.
+//!   card as it lies (what is shown stays in the PC's memory whole, used or not), and smaller ones one by one once it is full.
 //!
 //! What is told anew each frame goes past both, into memory of its own (`gnm::frames`); what only the card writes into an arena
 //! of the card's (`gnm::arena`, `buffers`).
@@ -19,14 +19,16 @@ use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering::*};
 use std::sync::Arc;
 
 pub const START: u64 = 0x10_0000_0000;
-/// (The game never held more than 1,777 MiB in the runs of three days, all sixteen fights among them, 2026-12-23.)
+/// (The game holds some 1,600 MiB in play. While a place loads it is full at times, 2026-12-24: twenty pieces of 8 MiB at once come and go then, and some 400 MiB lie between what the
+/// engine's own pool of free pages left of its megabytes.)
 pub const END: u64 = 0x10_8000_0000;
-/// The second range.
-const MORE: u64 = 0x11_0000_0000;
-const MORE_END: u64 = 0x11_4000_0000;
+/// Where it goes on, a stretch at a time, each in a window of its own.
+const MORE: [u64; 4] = [0x11_0000_0000, 0x1D_0000_0000, 0x1E_0000_0000, 0x1F_0000_0000];
 /// The card's kind: a stretch at the beginning of each window from here on.
 pub const CARD: u64 = 0x12_0000_0000;
-pub const CARD_END: u64 = 0x20_0000_0000;
+pub const CARD_END: u64 = 0x1D_0000_0000;
+/// Where the last window ends that the card sees game's memory in.
+pub const SEEN_END: u64 = 0x20_0000_0000;
 const STRETCH: u64 = 256 << 20;
 /// Larger blocks of the card's kind hold targets, which the card has its own of.
 const LARGE: u64 = 128 << 20;
@@ -41,7 +43,8 @@ const PAGE: u64 = 64 << 10;
 const FRAME: [u64; 2] = [16 << 20, 48 << 20];
 
 static HELD: AtomicBool = AtomicBool::new(false);
-static HELD_MORE: AtomicBool = AtomicBool::new(false);
+/// Which of `MORE` the card is shown, a bit each.
+static HELD_MORE: AtomicU16 = AtomicU16::new(0);
 
 /// The range committed for good an address lies in.
 fn range(a: u64) -> Option<(u64, u64)> {
@@ -50,12 +53,16 @@ fn range(a: u64) -> Option<(u64, u64)> {
     } else if (START..END).contains(&a) {
         Some((START, END))
     } else {
-        ((MORE..MORE_END).contains(&a) && HELD_MORE.load(Relaxed)).then_some((MORE, MORE_END))
+        further(a).filter(|k| HELD_MORE.load(Relaxed) >> k & 1 != 0).map(|k| (MORE[k], MORE[k] + STRETCH))
     }
+}
+/// Which of `MORE` an address lies in.
+fn further(a: u64) -> Option<usize> {
+    MORE.iter().position(|m| (*m..*m + STRETCH).contains(&a))
 }
 /// Whether the card is shown an address of the processor's kind.
 pub fn shown(a: u64) -> bool {
-    (START..END).contains(&a) || (MORE..MORE_END).contains(&a)
+    (START..END).contains(&a) || further(a).is_some()
 }
 /// Commits a range and shows it to the card. Nothing may write it meanwhile.
 fn show(core: &'static gnm::Core, a: u64, end: u64) -> Result<(), String> {
@@ -70,17 +77,17 @@ fn show(core: &'static gnm::Core, a: u64, end: u64) -> Result<(), String> {
     core.space.add(a, b, gnm::space::Twin::Shared);
     Ok(())
 }
-/// The second range, when the first is full.
-fn more() -> bool {
-    static DONE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *DONE.get_or_init(|| {
+/// One of `MORE`, when what is shown already has no place for so many bytes.
+fn more(k: usize, bytes: u64, held: impl Fn() -> [u64; 3]) -> bool {
+    static DONE: [std::sync::OnceLock<bool>; MORE.len()] = [const { std::sync::OnceLock::new() }; MORE.len()];
+    *DONE[k].get_or_init(|| {
         let t = std::time::Instant::now();
-        let r = show(super::core(), MORE, MORE_END);
+        let r = show(super::core(), MORE[k], MORE[k] + STRETCH);
         match &r {
-            Ok(()) => crate::warn!("native: {} MiB more of the game's memory shown to the card in {} ms: the first {} are full", (MORE_END - MORE) >> 20, t.elapsed().as_millis(), (END - START) >> 20),
+            Ok(()) => crate::warn!("native: {} MiB more of the game's memory shown to the card in {} ms: no place for {} KiB in the first {} (MiB taken, megabytes with something in them, the longest free run: {:?})", STRETCH >> 20, t.elapsed().as_millis(), bytes >> 10, (END - START) >> 20, held()),
             Err(e) => crate::error!("native: no more memory for the game: {e}"),
         }
-        HELD_MORE.store(r.is_ok(), Release);
+        HELD_MORE.fetch_or((r.is_ok() as u16) << k, Release);
         r.is_ok()
     })
 }
@@ -89,7 +96,7 @@ fn more() -> bool {
 pub fn hold(core: &'static gnm::Core) -> Result<(), String> {
     let t = std::time::Instant::now();
     show(core, START, END)?;
-    *PLACES.lock() = [Zone::new(((END - START + MORE_END - MORE) / MIB) as usize), Zone::new(((CARD_END - CARD) / WINDOW * (STRETCH / MIB)) as usize)];
+    *PLACES.lock() = [Zone::new(FIRST + MORE.len() * PER_STRETCH), Zone::new(((CARD_END - CARD) / WINDOW * (STRETCH / MIB)) as usize)];
     HELD.store(true, Release);
     {
         // (Programs read from the first 4 GiB for what has no address: nothing of ours may lie there.)
@@ -169,8 +176,11 @@ impl Zone {
     fn new(n: usize) -> Zone {
         Zone(vec![Megabyte { heap: 0, used: 0 }; n])
     }
-    /// Pages in a run for a heap: the megabyte, the page in it. Blocks of the card's kind stay within a stretch.
-    fn find(&self, heap: u64, pages: u64, alignment: u64, stretch: usize) -> Option<(usize, u64)> {
+    /// Pages in a run for a heap: the megabyte, the page in it (of the megabytes from there on, for larger blocks). Blocks of the card's kind stay within a stretch. `far`: blocks of a
+    /// megabyte and more lie at the far end of the first so many megabytes, as long as there is room, each ending where the next of its heap begins: the small ones, which begin at the
+    /// near end, then don't break up the space of the large ones, and a block of a megabyte and a page doesn't cost two. (8 MiB in one piece weren't there with 430 of 2,048 MiB
+    /// free, in 2,029 megabytes with something in them, and the second range was shown for good, 2026-12-24.)
+    fn find(&self, heap: u64, pages: u64, alignment: u64, stretch: usize, far: usize) -> Option<(usize, u64)> {
         let l = &self.0;
         if pages < 16 && alignment <= MIB {
             let run = ((1u32 << pages) - 1) as u16;
@@ -179,7 +189,27 @@ impl Zone {
         }
         let n = pages.div_ceil(16) as usize;
         let step = (alignment / MIB).max(1) as usize;
-        let mut i = 0;
+        let mut end = far.min(l.len());
+        let long = pages as usize;
+        // (Every block asks for multiples of a megabyte, the unit the console's allocator gives addresses in: any page will do. More is meant.)
+        if step == 1 {
+            // (Where a block of its heap leaves pages free at the beginning of a megabyte: up to there.)
+            for i in (0..end).rev().filter(|&i| l[i].used != 0 && l[i].heap == heap && l[i].used & 1 == 0) {
+                let Some(from) = (i * 16 + l[i].used.trailing_zeros() as usize).checked_sub(long) else { continue };
+                let k = from / 16;
+                if k == i || l[k + 1..i].iter().all(|m| m.used == 0) && (l[k].used == 0 || l[k].heap == heap && l[k].used >> (from % 16) == 0) {
+                    return Some((k, (from % 16) as u64));
+                }
+            }
+        }
+        while let Some(i) = end.checked_sub(n).map(|i| i / step * step) {
+            match l[i..i + n].iter().position(|m| m.used != 0) {
+                None if step == 1 => return Some((i, (n * 16 - long) as u64)),
+                None => return Some((i, 0)),
+                Some(k) => end = i + k,
+            }
+        }
+        let mut i = far;
         loop {
             if i + n > l.len() {
                 return None;
@@ -201,14 +231,14 @@ const PER_STRETCH: usize = (STRETCH / MIB) as usize;
 const FIRST: usize = ((END - START) / MIB) as usize;
 /// A megabyte's address, and the zone and megabyte of an address.
 fn address(zone: usize, i: usize) -> u64 {
-    if zone == 0 && i >= FIRST { MORE + (i - FIRST) as u64 * MIB } else if zone == 0 { START + i as u64 * MIB } else { CARD + (i / PER_STRETCH) as u64 * WINDOW + (i % PER_STRETCH) as u64 * MIB }
+    if zone == 0 && i >= FIRST { MORE[(i - FIRST) / PER_STRETCH] + ((i - FIRST) % PER_STRETCH) as u64 * MIB } else if zone == 0 { START + i as u64 * MIB } else { CARD + (i / PER_STRETCH) as u64 * WINDOW + (i % PER_STRETCH) as u64 * MIB }
 }
 fn megabyte(a: u64) -> Option<(usize, usize)> {
     if (START..END).contains(&a) {
         return Some((0, ((a - START) / MIB) as usize));
     }
-    if (MORE..MORE_END).contains(&a) {
-        return Some((0, FIRST + ((a - MORE) / MIB) as usize));
+    if let Some(k) = further(a) {
+        return Some((0, FIRST + k * PER_STRETCH + ((a - MORE[k]) / MIB) as usize));
     }
     let (w, at) = ((a.wrapping_sub(CARD)) / WINDOW, a % WINDOW);
     ((CARD..CARD_END).contains(&a) && at < STRETCH).then(|| (1, w as usize * PER_STRETCH + (at / MIB) as usize))
@@ -236,12 +266,18 @@ pub fn place(bytes: u64, alignment: u64) -> Result<u64, Option<u64>> {
     let pages = bytes.div_ceil(PAGE);
     let heap = heap.max(1);
     let zone = (kind == 2) as usize;
-    // (No block lies across the end of the first range.)
-    let found = l[zone].find(heap, pages, alignment, if zone == 0 { FIRST } else { PER_STRETCH });
-    let there = |i: usize| i < FIRST || more();
+    // (No block lies across the end of a range.)
+    let found = l[zone].find(heap, pages, alignment, PER_STRETCH, if zone == 0 { FIRST } else { 0 });
+    let near: Vec<u16> = if found.is_some_and(|f| f.0 < FIRST) { Vec::new() } else { l[0].0[..FIRST].iter().map(|m| m.used).collect() };
+    let held = || [
+        near.iter().map(|u| u.count_ones() as u64).sum::<u64>() * PAGE >> 20,
+        near.iter().filter(|u| **u != 0).count() as u64,
+        near.split(|u| *u != 0).map(|r| r.len() as u64).max().unwrap_or(0),
+    ];
+    let there = |i: usize| i < FIRST || more((i - FIRST) / PER_STRETCH, bytes, held);
     let (zone, first, page) = match found {
         Some((i, p)) if zone == 0 && there(i) || zone == 1 && backed(i / PER_STRETCH) => (zone, i, p),
-        _ => match l[0].find(heap, pages, alignment, FIRST).filter(|f| there(f.0)) {
+        _ => match l[0].find(heap, pages, alignment, PER_STRETCH, FIRST).filter(|f| there(f.0)) {
             Some((i, p)) => (0, i, p),
             None => {
                 static SAID: AtomicBool = AtomicBool::new(false);
@@ -292,7 +328,7 @@ fn there(a: u64) -> bool {
 
 /// The game has given addresses back, or filled those it had (`taken`).
 pub fn note(a: u64, b: u64, taken: bool) {
-    if !HELD.load(Relaxed) || a >= CARD_END || b <= START {
+    if !HELD.load(Relaxed) || a >= SEEN_END || b <= START {
         return;
     }
     let mut l = PLACES.lock();
@@ -334,10 +370,23 @@ pub fn done_with(a: u64, b: u64) {
     }
 }
 
-/// A fault at an address: a page given back by `done_with` comes back, empty. False: it isn't one.
+/// At its start the engine maps all its free pages as one block of almost 4 GiB; from then on it gives them out one by one, at other addresses, and never looks at them there. So
+/// the system isn't asked for memory for them (it promised up to 4 GB nobody used); should one be touched all the same, it comes then (`touched`). Whether this is that block.
+pub fn idle(a: u64, bytes: u64) -> bool {
+    if !HELD.load(Relaxed) || a < ELSEWHERE || bytes < 2 << 30 {
+        return false;
+    }
+    IDLE[0].store(a, Relaxed);
+    IDLE[1].store(a + bytes, Relaxed);
+    true
+}
+static IDLE: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// A fault at an address: a page given back by `done_with`, or never had (`idle`), comes, empty. False: it isn't one.
 pub fn touched(a: u64) -> bool {
     use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, MEMORY_BASIC_INFORMATION, PAGE_READWRITE, VirtualAlloc, VirtualQuery};
-    if !HELD.load(Relaxed) || !(STREAMED..ELSEWHERE).contains(&a) || GIVEN.load(Relaxed) == 0 {
+    let given = (STREAMED..ELSEWHERE).contains(&a) && GIVEN.load(Relaxed) != 0;
+    if !HELD.load(Relaxed) || !given && !(IDLE[0].load(Relaxed)..IDLE[1].load(Relaxed)).contains(&a) {
         return false;
     }
     // SAFETY: plain queries and commits of this process's own reserved addresses.
@@ -504,4 +553,68 @@ extern "sysv64" fn frame_memory(heap: u64, bytes: u64, alignment: u32) -> u64 {
         }
     }
     own::frame_memory().map_or(0, |f| f(heap, bytes, alignment))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Small blocks at the near end, sharing megabytes by heap, large ones at the far end; behind it when there is no room.
+    #[test]
+    fn places() {
+        let mut z = Zone::new(64);
+        let take = |z: &mut Zone, heap: u64, pages: u64, align: u64| {
+            let f = z.find(heap, pages, align, 32, 32)?;
+            (f.1..f.1 + pages).for_each(|p| {
+                let m = &mut z.0[f.0 + (p / 16) as usize];
+                (m.heap, m.used) = (heap, m.used | 1 << (p % 16));
+            });
+            Some(f)
+        };
+        assert_eq!(take(&mut z, 1, 3, PAGE), Some((0, 0)));
+        assert_eq!(take(&mut z, 1, 5, PAGE), Some((0, 3)));
+        assert_eq!(take(&mut z, 2, 1, PAGE), Some((1, 0)));
+        // 40 pages: up to the end, eight pages of the first megabyte stay free; the next of its heap goes on there, another heap's doesn't.
+        assert_eq!(take(&mut z, 2, 40, PAGE), Some((29, 8)));
+        assert_eq!(take(&mut z, 2, 17, PAGE), Some((28, 7)));
+        assert_eq!(take(&mut z, 3, 17, PAGE), Some((26, 15)));
+        // (What the large ones left of their megabytes serves the small ones of their heap.)
+        z.0[1].used = 0xFFFF;
+        assert_eq!(take(&mut z, 2, 7, PAGE), Some((28, 0)));
+        // (Its end in what the block of its heap left. 8 MiB at multiples of 8 MiB.)
+        assert_eq!(take(&mut z, 3, 20, MIB), Some((25, 11)));
+        assert_eq!(take(&mut z, 3, 128, 8 * MIB), Some((16, 0)));
+        assert_eq!(take(&mut z, 3, 16 * 14, PAGE), Some((2, 0)));
+        // One megabyte is free among the first 32.
+        assert_eq!(take(&mut z, 4, 96, PAGE), Some((32, 0)));
+        assert_eq!(take(&mut z, 4, 16 * 27, PAGE), None);
+    }
+
+    /// Many blocks taken and given back in turn: none lies on another, each at its multiple, and no megabyte has two heaps.
+    #[test]
+    fn places_at_random() {
+        let mut z = Zone::new(256);
+        let (mut r, mut there) = (1u64, Vec::<(usize, u64, u64)>::new());
+        let mut next = move |n: u64| {
+            r = r.wrapping_mul(0x5851_F42D_4C95_7F2D).wrapping_add(0x1405_7B7E_F767_814F);
+            (r >> 33) % n
+        };
+        for _ in 0..20_000 {
+            if there.len() > 60 || next(3) == 0 && !there.is_empty() {
+                let (at, pages, _) = there.swap_remove(next(there.len() as u64) as usize);
+                (at..at + pages as usize).for_each(|p| z.0[p / 16].used &= !(1 << (p % 16)));
+                continue;
+            }
+            let (heap, pages, align) = (next(4) + 1, if next(2) == 0 { next(15) + 1 } else { next(70) + 1 }, [PAGE, PAGE, 4 * PAGE, MIB, 4 * MIB][next(5) as usize]);
+            let Some((m, p)) = z.find(heap, pages, align, 128, 128) else { continue };
+            let at = m * 16 + p as usize;
+            assert!(align <= MIB || (at as u64 * PAGE) % align == 0, "{pages} pages at {at}, multiples of {align}");
+            for p in at..at + pages as usize {
+                let m = &mut z.0[p / 16];
+                assert!(m.used & 1 << (p % 16) == 0 && (m.used == 0 || m.heap == heap), "{pages} pages at {at}");
+                (m.heap, m.used) = (heap, m.used | 1 << (p % 16));
+            }
+            there.push((at, pages, heap));
+        }
+    }
 }

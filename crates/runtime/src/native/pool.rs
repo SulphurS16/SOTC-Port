@@ -8,7 +8,7 @@
 use super::core;
 use super::patch::{base, rd, wr};
 use parking_lot::Mutex;
-use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
 /// The player's choice, MiB; 0: by the card.
@@ -48,6 +48,30 @@ fn set(at: u64, v: u32) -> bool {
     }
 }
 
+/// The budget as the engine has it now, in bytes.
+pub fn budget() -> u64 {
+    // SAFETY: as `set`.
+    unsafe {
+        let p: u64 = if base() == 0 { 0 } else { rd(base() + POOL) };
+        (if p == 0 { GAMES } else { rd::<u32>(p) }) as u64 * (1 << 20)
+    }
+}
+/// Whether something that is looked at waits for a larger level: then many parts may load at once, otherwise a few (`wishes`).
+static HURRY: AtomicBool = AtomicBool::new(true);
+pub fn pace(hurry: bool) {
+    if HURRY.swap(hurry, Relaxed) != hurry {
+        set(IN_FLIGHT, loads());
+    }
+}
+fn loads() -> u32 {
+    match LOADS.load(Relaxed) {
+        0 if !HURRY.load(Relaxed) => 3,
+        0 if crate::thread::logical_processors() >= 12 => 16,
+        0 => 8,
+        n => n,
+    }
+}
+
 /// At each frame's end, which took so long.
 pub fn tend(ms: f32) {
     let now = Instant::now();
@@ -62,11 +86,7 @@ pub fn tend(ms: f32) {
         return;
     }
     s.at = now;
-    set(IN_FLIGHT, match LOADS.load(Relaxed) {
-        0 if crate::thread::logical_processors() >= 12 => 16,
-        0 => 8,
-        n => n,
-    });
+    set(IN_FLIGHT, loads());
     let want = match CHOSEN.load(Relaxed) {
         0 => by_the_card(),
         n => n,
