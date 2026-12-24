@@ -1,0 +1,424 @@
+# The port's own texts, as the word lists of the other languages have them on their left side (words.rs; a test holds them against this list, `tools/texts.py` looks for texts that aren't in it).
+# Short, and without colons and semicolons, in every language. {} stands for what changes: a number, a name, a folder.
+# Pages
+Display	顯示
+Graphics	圖像
+Image	畫面
+Effects	特效
+Controls	操作
+Keyboard and Mouse	鍵盤與滑鼠
+Controller	控制器
+Keys and Buttons	按鍵設定
+General	一般
+Saves	存檔
+Achievements	成就
+Game	遊戲
+Frame rate, resolution, screen and window.	幀率、解析度、螢幕與視窗。
+Quality, detail, shadows and the camera.	畫質、細節、陰影與攝影機。
+Anti-aliasing, upscaling, HDR, HUD and menus.	反鋸齒、升頻、HDR、HUD 與選單。
+Blur, glow and other effects.	模糊、光暈等特效。
+The mouse, and a key for each action.	滑鼠與各操作的按鍵。
+Vibration, sticks, and a button for each action.	震動、搖桿與各操作的按鈕。
+Sound, logos and the performance overlay.	聲音、標誌與效能顯示。
+The save folder, backups and import.	存檔資料夾、備份與匯入。
+The trophies you have and those to come.	已獲得與尚未獲得的獎盃。
+# Settings and what they are for
+Frame Rate Limit	幀率上限
+The most frames per second.	每秒最多幀數。
+V-Sync	垂直同步
+Stops tearing. Off has the least delay.	防止畫面撕裂。關閉時延遲最低。
+Low Latency	低延遲
+Starts each frame as late as possible for faster response.	盡量延後每幀開始，反應更快。
+Frames In Between	中間幀
+Draws more frames for smoother motion when the card has time.	顯示卡有餘力時補幀，更流暢。
+Resolution	解析度
+The size of the picture.	畫面的大小。
+Aspect Ratio	長寬比
+The shape of the picture.	畫面寬與高的比例。
+Window Mode	視窗模式
+Alt+Enter switches between a window and the whole screen.	Alt+Enter 切換視窗與全螢幕。
+Monitor	顯示器
+The screen the game is on.	顯示遊戲的螢幕。
+Refresh Rate	更新率
+The screen's rate in fullscreen.	全螢幕時的螢幕更新率。
+Window Size	視窗大小
+The size of the window.	視窗的大小。
+Image Fit	畫面填滿方式
+How the picture fits a window of another shape.	畫面如何配合不同形狀的視窗。
+Quality Preset	畫質預設
+Sets detail, shadows, foliage and filtering together.	一併設定細節、陰影、植被與過濾。
+Detail Distance	細節距離
+How far away models keep their detail.	模型維持細節的距離。
+Shadow Distance	陰影距離
+How far away the sun's shadows reach.	日光陰影的延伸距離。
+Shadow Quality	陰影品質
+How sharp the sun's shadows are.	日光陰影的清晰度。
+Foliage Distance	植被距離
+How far away grass and small plants grow.	草與小型植物的顯示距離。
+Texture Filtering	紋理過濾
+Keeps textures sharp at an angle.	讓斜視角的紋理保持清晰。
+Texture Memory	紋理記憶體
+How much video memory textures may use.	紋理可使用的顯示記憶體容量。
+Field of View	視野角度
+How much you see at once.	一次可見的範圍。
+Camera Distance	視角距離
+How far the camera stays behind Wander.	攝影機在汪達後方的距離。
+Anti-Aliasing	反鋸齒
+Smooths edges. DLSS, FSR and XeSS also upscale at a lower Render Scale.	平滑邊緣。DLSS、FSR 和 XeSS 還可放大低渲染比例。
+Render Scale	渲染比例
+Lower is faster. Higher is smoother.	越低越快，越高越平滑。
+Sharpening	銳化
+Makes the picture crisper.	讓畫面更清晰。
+Window Scaling	視窗縮放方式
+How the picture is enlarged to the window. Bicubic is sharper.	畫面放大至視窗的方式。雙三次較清晰。
+HDR	HDR
+Needs HDR turned on in the system.	需在系統中開啟 HDR。
+HDR Brightness	HDR 亮度
+How bright white is in HDR.	HDR 中白色的亮度。
+HUD Size	HUD 大小
+The size of the HUD.	HUD 的大小。
+HUD Edge Distance	HUD 邊距
+How far the HUD stays from the screen's edges.	HUD 與螢幕邊緣的距離。
+HUD Width	HUD 寬度
+Where the HUD sits on wide screens.	寬螢幕上 HUD 的位置。
+Menu Size	選單大小
+The size of the menus.	選單的大小。
+Cutscene Bars	劇情動畫黑邊
+Black bars in cutscenes. Automatic leaves them out on wide screens.	劇情動畫中的黑邊。設為自動時，寬螢幕上不顯示。
+Motion Blur	動態模糊
+Blurs fast movement.	模糊快速移動的畫面。
+Depth of Field	景深
+Blurs what is out of focus.	模糊焦點以外的事物。
+Bloom	泛光
+A glow around bright lights.	明亮光源周圍的光暈。
+Vignette	暗角
+Darker corners of the picture.	讓畫面四角變暗。
+Film Grain	膠片顆粒
+Fine noise over the picture.	為畫面加上細微雜訊。
+Mouse Look	滑鼠控制視角
+The mouse turns the camera.	用滑鼠轉動視角。
+Mouse Sensitivity	滑鼠靈敏度
+How fast the mouse turns the camera.	滑鼠轉動視角的速度。
+Vertical Sensitivity	垂直靈敏度
+How fast the mouse turns the camera up and down.	滑鼠上下轉動視角的速度。
+Invert Mouse X	滑鼠左右反轉
+Moving the mouse right looks left.	滑鼠右移時向左看。
+Invert Mouse Y	滑鼠上下反轉
+Moving the mouse forward looks down.	滑鼠前移時向下看。
+Mouse in Menus	滑鼠操作選單
+Left click selects. Right click goes back.	左鍵選取，右鍵返回。
+Button Prompts	按鈕提示
+The buttons the menus show. Automatic follows the last device used.	選單按鈕。自動依最後使用的裝置。
+Vibration	震動
+How strongly the controller vibrates.	控制器震動的強度。
+Stick Dead Zone	搖桿死區
+How far a worn stick may rest from its middle.	容許磨損搖桿偏離中心的範圍。
+Speaker Setup	喇叭配置
+Automatic follows the audio device.	自動依音訊裝置決定。
+Audio Device	音訊裝置
+The device that plays the sound.	播放聲音的裝置。
+Volume	音量
+How loud the whole game is.	遊戲整體的音量。
+Mute in Background	背景時靜音
+Mutes the game while another window is in front.	其他視窗在前景時靜音。
+Pause in Background	背景時暫停
+Pauses the game while another window is in front.	其他視窗在前景時暫停。
+Skip Intro Logos	略過開場標誌
+Starts at the title screen.	從標題畫面開始。
+Performance Overlay	效能顯示
+Shows the frame rate and more in the corner.	在角落顯示幀率等資訊。
+Save Backups	存檔備份
+Keeps copies of your saves.	保留存檔的副本。
+Hidden Trophies	顯示隱藏獎盃
+Shows the names of hidden trophies.	顯示隱藏獎盃的名稱。
+Needs a restart.	需重新啟動遊戲。
+# What they can be set to
+On	開啟
+Off	關閉
+Fast	快速
+Low	低
+High	高
+Ultra	超高
+Custom	自訂
+Custom...	自訂...
+{} (Custom)	{}（自訂）
+Automatic	自動
+Unlimited	無限制
+Display ({})	依顯示器（{}）
+Windowed	視窗化
+Borderless	無邊框視窗
+Fullscreen	全螢幕
+Black Bars	黑邊
+Stretch	拉伸
+Same as Desktop	與桌面相同
+Centred	置中
+Full Width	全寬
+Bicubic	雙三次
+Bilinear	雙線性
+Sharp Pixels	銳利像素
+Game's Filter	遊戲預設過濾
+{} % (Supersampling)	{} %（超級取樣）
+{} % (Native)	{} %（原生）
+{} % (Ultra Quality)	{} %（超高品質）
+{} % (Quality)	{} %（品質）
+{} % (Balanced)	{} %（平衡）
+{} % (Performance)	{} %（效能）
+{} % (Ultra Performance)	{} %（超級效能）
+Keyboard & Mouse	鍵盤與滑鼠
+Stereo	立體聲
+{} Surround	{} 聲道環繞音效
+Enter a number from 20 to 1000.	請輸入 20 到 1000 之間的數字。
+# Actions, keys and buttons
+Action	操作
+Move Forward	向前移動
+Move Back	向後移動
+Move Left	向左移動
+Move Right	向右移動
+Walk (Hold)	步行（按住）
+Jump, Confirm	跳躍、確認
+Attack	攻擊
+Grab	攀抓
+Aim	瞄準
+Call and Ride Agro	呼喚、騎乘亞格羅
+Roll, Back	前滾翻、返回
+Focus Camera	攝影機重設
+Look at Colossus	注視巨像
+Put Weapon Away	收起武器
+D-pad Up	方向鍵上
+D-pad Down	方向鍵下
+D-pad Left	方向鍵左
+D-pad Right	方向鍵右
+Bow	弓
+Sword	劍
+Camera Up	視角向上
+Camera Down	視角向下
+Camera Left	視角向左
+Camera Right	視角向右
+Pause, Back	暫停、返回
+Pause	暫停
+World Map	世界地圖
+Photo Mode	拍照模式
+Free Camera	自由攝影機
+Screenshot	截圖
+None	未設定
+Press a key...	請按下按鍵...
+Press a button...	請按下按鈕...
+Left or right, then the new key. Escape keeps the old one.	先按左或右，再按新的按鍵。按 Escape 保留原按鍵。
+Left or right, then the new button. Waiting keeps the old one.	先按左或右，再按新的按鈕。等待片刻則保留原按鈕。
+Press the new key for {}. Escape keeps the old one.	請按下「{}」的新按鍵。按 Escape 保留原按鍵。
+Press the new button for {}. Escape keeps the old one.	請按下「{}」的新按鈕。按 Escape 保留原按鈕。
+All keys and buttons are back to default.	所有按鍵已恢復為預設值。
+Left Mouse Button	滑鼠左鍵
+Right Mouse Button	滑鼠右鍵
+Middle Mouse Button	滑鼠中鍵
+Mouse Button 4	滑鼠按鍵 4
+Mouse Button 5	滑鼠按鍵 5
+Wheel Up	滾輪向上
+Wheel Down	滾輪向下
+Left Shift	左 Shift
+Right Shift	右 Shift
+Left Ctrl	左 Ctrl
+Right Ctrl	右 Ctrl
+Left Alt	左 Alt
+Right Alt	右 Alt
+Up Arrow	向上鍵
+Down Arrow	向下鍵
+Left Arrow	向左鍵
+Right Arrow	向右鍵
+Left Stick Click	按下左搖桿
+Right Stick Click	按下右搖桿
+Cross	× 按鈕
+Circle	○ 按鈕
+Square	□ 按鈕
+Triangle	△ 按鈕
+Touchpad	觸碰板
+Microphone	麥克風按鈕
+Share	分享按鈕
+# Saves
+Choose Save Folder	選取存檔資料夾
+The folder your saves are kept in.	存放存檔的資料夾。
+Open Save Folder	開啟存檔資料夾
+Shows your saves.	顯示你的存檔。
+Open Backup Folder	開啟備份資料夾
+Shows the backups. Import one to go back to it.	顯示備份。匯入其中一個即可還原。
+Import PS4 Save	匯入 PS4 存檔
+A decrypted PS4 save, or a backup, for the next start.	下次啟動時匯入解密後的 PS4 存檔或備份。
+Choose the folder for your saves.	請選取存放存檔的資料夾。
+Choose a decrypted PS4 save or a backup.	請選取解密後的 PS4 存檔或備份。
+The saves are there already.	存檔已在該資料夾中。
+The saves in that folder are used from the next start on.	下次啟動起將使用該資料夾中的存檔。
+The saves in that folder are used from now on.	今後將使用該資料夾中的存檔。
+The saves were copied there.	存檔已複製到該資料夾。
+The saves can't be copied there.	無法將存檔複製到該資料夾。
+The saves can't be copied there. {}	無法將存檔複製到該資料夾。{}
+The saves can't be copied.	無法複製存檔。
+One save is imported at the next start.	下次啟動時匯入 1 個存檔。
+{} saves are imported at the next start.	下次啟動時匯入 {} 個存檔。
+There is no save in that folder.	該資料夾中沒有存檔。
+There are too many folders in there. Choose one nearer to the saves.	其中的資料夾過多。請選取更接近存檔的資料夾。
+{} holds a save of another game.	{} 中是其他遊戲的存檔。
+{} is still encrypted. The port needs decrypted saves.	{} 仍處於加密狀態。移植版需要解密後的存檔。
+There is no saved data.	沒有存檔資料。
+Save the game?	是否要保存遊戲？
+Load this save?	是否要載入此存檔？
+Overwrite this save?	是否要覆寫此存檔？
+There is no room on the disk for the save.	磁碟空間不足，無法保存。
+The save is damaged.	存檔已損壞。
+Saved.	已保存。
+Loaded.	已載入。
+The damaged save was deleted.	已刪除損壞的存檔。
+The save was damaged. A new one was made.	存檔損壞，已建立新存檔。
+The save is damaged. Restore its backup?	存檔已損壞。是否要還原備份？
+There are too many saves.	存檔過多。
+The save can't be used.	無法使用此存檔。
+# Achievements
+Trophy Names	獎盃名稱
+Choose the folder with your decrypted trophy files.	請選取存放解密後獎盃檔案的資料夾。
+There is no TROPCONF.SFM in that folder.	該資料夾中沒有 TROPCONF.SFM。
+These files are still encrypted.	這些檔案仍處於加密狀態。
+The files can't be read.	無法讀取檔案。
+The files can't be copied.	無法複製檔案。
+The trophies have their names from the next start on.	下次啟動起將顯示獎盃名稱。
+Trophy {}	獎盃 {}
+Its name needs your decrypted trophy files.	需要解密後的獎盃檔案才能顯示名稱。
+Hidden Trophy	隱藏獎盃
+Its name shows once you earn it.	獲得後顯示名稱。
+Locked	未獲得
+Unlocked	已獲得
+Trophy Earned	獲得獎盃
+Platinum Trophy Earned	獲得白金獎盃
+Gold Trophy Earned	獲得金獎盃
+Silver Trophy Earned	獲得銀獎盃
+Bronze Trophy Earned	獲得銅獎盃
+Platinum	白金獎盃
+Gold	金獎盃
+Silver	銀獎盃
+Bronze	銅獎盃
+# What the port says over the game
+Quit Game	結束遊戲
+Preparing the game for this PC, {} %	正在為此電腦準備遊戲，{} %
+This is needed once after an update.	更新後僅需進行一次。
+{} can't be used here.	此電腦無法使用 {}。
+The game's own filter takes its place.	將改用遊戲預設過濾。
+Keys	按鍵
+The keys can't be saved now.	目前無法儲存按鍵設定。
+This is another version of the game.	這是其他版本的遊戲。
+Some PC settings may not work.	部分 PC 設定可能無效。
+Something went wrong, error {}.	發生問題（錯誤 {}）。
+# Starting, and how the game ended
+Choose the folder of the game.	請選取遊戲資料夾。
+The game didn't end properly last time.	遊戲上次未正常結束。
+Start once with default settings?	是否要以預設設定啟動一次？
+The game was ended from outside.	遊戲遭外部強制結束。
+The game was started in a way it doesn't know.	遊戲以無法辨識的方式啟動。
+The graphics card stopped answering. A current driver may help.	顯示卡停止回應。更新驅動程式可能有幫助。
+The game is already running.	遊戲已在執行。
+The game's files weren't found.	找不到遊戲檔案。
+The game's files aren't right.	遊戲檔案不正確。
+The port needs the European version 1.01, CUSA08809.	移植版需要歐版 1.01（CUSA08809）。
+The game couldn't start. A current graphics driver may help.	遊戲無法啟動。更新顯示卡驅動程式可能有幫助。
+The port can't write to its folder. The disk may be full.	移植版無法寫入其資料夾。磁碟可能已滿。
+Another program is in the way of the game. Close overlays and try again.	有其他程式妨礙遊戲。請關閉覆疊後重試。
+This PC's processor is too old for the game.	此電腦的處理器過舊，無法執行遊戲。
+The PC ran out of memory. Close other programs and try again.	電腦記憶體不足。請關閉其他程式後重試。
+The game couldn't start. The logs show why.	遊戲無法啟動。原因請見記錄檔。
+The game stopped because of a fault.	遊戲因故障停止。
+# The game's files
+The game's files are fine.	遊戲檔案完好。
+The game's files are complete and undamaged.	遊戲檔案完整無損。
+There is no game in that folder.	該資料夾中沒有遊戲。
+This is version {}. The port needs 1.01.	這是 {} 版。移植版需要 1.01 版。
+This is {} ({}). The port needs the European version CUSA08809.	這是 {}（{}）。移植版需要歐版 CUSA08809。
+{} is missing.	缺少 {}。
+{} is missing. Trophies have no pictures without it.	缺少 {}。獎盃將無法顯示圖片。
+{} is damaged. Copy it again.	{} 已損壞。請重新複製。
+{} is still encrypted. The port needs decrypted files.	{} 仍處於加密狀態。移植版需要解密後的檔案。
+{} is from another version, or was changed.	{} 來自其他版本，或已被修改。
+# The launcher
+Play	開始遊戲
+Reset settings	重設設定
+Open logs	開啟記錄檔
+Uninstall	解除安裝
+Update	更新
+Undo Update	復原更新
+Join the Discord	加入 Discord
+Game Folder	遊戲資料夾
+Choose...	選取...
+Open	開啟
+Choose the folder with your own copy of the game, decrypted, version 1.01, CUSA08809.	請選取你自己的遊戲（已解密，版本 1.01，CUSA08809）所在的資料夾。
+Check Every File	檢查所有檔案
+Checking the game's files, {} %	正在檢查遊戲檔案，{} %
+The game is in the folder of an older version.	遊戲位於舊版本的資料夾中。
+Move It Here	移至此處
+The game can't be moved. {}	無法移動遊戲。{}
+Safe Mode	安全模式
+Starts once with default settings.	以預設設定啟動一次。
+Check for Updates	檢查更新
+Looks for a new version at every start.	每次啟動時尋找新版本。
+Desktop Shortcut	桌面捷徑
+Start Menu Shortcut	開始選單捷徑
+Menu Entry	選單項目
+There is no place for it here.	此系統沒有可放置捷徑的位置。
+Finding the settings that suit this PC...	正在尋找適合此電腦的設定...
+The settings suit this PC.	已選用適合此電腦的設定。
+The settings can't be read. {}	無法讀取設定。{}
+The settings can't be read now.	目前無法讀取設定。
+The settings can't be written. {}	無法寫入設定。{}
+Put all settings and keys back to default?	是否要將所有設定與按鍵恢復為預設值？
+All settings are back to default.	所有設定已恢復為預設值。
+Reset	重設
+Cancel	取消
+Save Folder	存檔資料夾
+Default	預設
+Backup	備份
+Place	地點
+There is no backup yet.	尚無備份。
+While Playing	遊戲進行中
+By Hand	手動
+Before an Import	匯入前
+Before a Restore	還原前
+Restore	還原
+Back Up Now	立即備份
+All saves are backed up.	所有存檔已備份。
+There are no saves yet.	尚無存檔。
+The backup is back. What it replaced was backed up.	備份已還原。被取代的存檔也已備份。
+The backup can't be put back. {}	無法還原備份。{}
+Import these saves? The ones they replace are backed up first.	是否要匯入這些存檔？被取代的存檔會先備份。
+Import	匯入
+One save was imported.	已匯入 1 個存檔。
+{} saves were imported.	已匯入 {} 個存檔。
+Not all saves could be imported. {}	部分存檔無法匯入。{}
+The game is running.	遊戲正在執行。
+The launcher can't open its window. {}	啟動器無法開啟視窗。{}
+The game didn't end properly last time. Safe Mode may help.	遊戲上次未正常結束。可嘗試安全模式。
+The game can't be started. {}	無法啟動遊戲。{}
+There are no logs yet.	尚無記錄檔。
+Close	關閉
+OK	確定
+DLSS needs a file from NVIDIA.	DLSS 需要 NVIDIA 的檔案。
+Download DLSS	下載 DLSS
+Download NVIDIA's DLSS file, 59 MB? With it you accept NVIDIA's license.	是否要下載 NVIDIA 的 DLSS 檔案（59 MB）？下載即表示接受 NVIDIA 的授權條款。
+Download	下載
+Read the License	閱讀授權條款
+Downloading DLSS, {} %	正在下載 DLSS，{} %
+DLSS is ready. Choose it under Anti-Aliasing.	DLSS 已就緒。請在反鋸齒中選取。
+Remove the port from this PC? The game's files stay.	是否要從此電腦移除移植版？遊戲檔案會保留。
+Delete saves too	一併刪除存檔
+The port is removed.	移植版已移除。
+The port is removed. Delete what is left by hand. {}	移植版已移除。請手動刪除剩餘內容。{}
+The settings and saves of the earlier version are here.	已沿用舊版本的設定與存檔。
+Not all of the earlier version could be taken over. It is still there.	舊版本的部分內容未能沿用。舊版本仍保留在原處。
+Version {} is out.	版本 {} 已發布。
+Downloading version {}, {} %	正在下載版本 {}，{} %
+Installing...	正在安裝...
+Version {} is installed.	版本 {} 已安裝。
+The update was interrupted. The old version is back.	更新遭中斷。已恢復舊版本。
+The new version didn't start. The old one is back.	新版本未能啟動。已恢復舊版本。
+Close the game first.	請先關閉遊戲。
+The download stopped. {}	下載已停止。{}
+The download isn't right. Nothing was changed.	下載內容不正確。未做任何變更。
+The download is damaged. Nothing was changed.	下載內容已損壞。未做任何變更。
+The download holds another version. Nothing was changed.	下載內容是其他版本。未做任何變更。
+The disk can't take the update. {}	磁碟無法完成更新。{}
+The folder can't be written to. {}	無法寫入資料夾。{}
+{} can't be replaced. {}	無法取代 {}。{}

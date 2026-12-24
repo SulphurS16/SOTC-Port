@@ -1,0 +1,424 @@
+# The port's own texts, as the word lists of the other languages have them on their left side (words.rs; a test holds them against this list, `tools/texts.py` looks for texts that aren't in it).
+# Short, and without colons and semicolons, in every language. {} stands for what changes: a number, a name, a folder.
+# Pages
+Display	표시
+Graphics	화질
+Image	영상
+Effects	효과
+Controls	조작
+Keyboard and Mouse	키보드와 마우스
+Controller	컨트롤러
+Keys and Buttons	키와 버튼
+General	일반
+Saves	저장
+Achievements	도전 과제
+Game	게임
+Frame rate, resolution, screen and window.	프레임, 해상도, 화면과 창.
+Quality, detail, shadows and the camera.	품질, 디테일, 그림자, 카메라.
+Anti-aliasing, upscaling, HDR, HUD and menus.	안티앨리어싱, 업스케일링, HDR, HUD, 메뉴.
+Blur, glow and other effects.	블러, 빛 번짐 등의 효과.
+The mouse, and a key for each action.	마우스와 각 동작의 키.
+Vibration, sticks, and a button for each action.	진동, 스틱, 각 동작의 버튼.
+Sound, logos and the performance overlay.	소리, 로고, 성능 표시.
+The save folder, backups and import.	저장 폴더, 백업, 가져오기.
+The trophies you have and those to come.	획득한 트로피와 앞으로 획득할 트로피.
+# Settings and what they are for
+Frame Rate Limit	프레임 제한
+The most frames per second.	초당 최대 프레임 수.
+V-Sync	수직 동기화
+Stops tearing. Off has the least delay.	화면 찢김을 막습니다. OFF는 지연이 가장 적습니다.
+Low Latency	저지연
+Starts each frame as late as possible for faster response.	각 프레임을 가능한 한 늦게 시작해 반응을 빠르게 합니다.
+Frames In Between	중간 프레임
+Draws more frames for smoother motion when the card has time.	그래픽 카드에 여유가 있으면 프레임을 더 그려 움직임이 부드러워집니다.
+Resolution	해상도
+The size of the picture.	화면의 해상도.
+Aspect Ratio	화면 비율
+The shape of the picture.	화면의 가로세로 비율.
+Window Mode	창 모드
+Alt+Enter switches between a window and the whole screen.	Alt+Enter로 창과 전체 화면을 전환합니다.
+Monitor	모니터
+The screen the game is on.	게임을 표시할 화면.
+Refresh Rate	화면 주사율
+The screen's rate in fullscreen.	전체 화면에서의 화면 주사율.
+Window Size	창 크기
+The size of the window.	창의 크기.
+Image Fit	화면 맞춤
+How the picture fits a window of another shape.	모양이 다른 창에 화면을 맞추는 방식.
+Quality Preset	품질 프리셋
+Sets detail, shadows, foliage and filtering together.	디테일, 그림자, 초목, 필터링을 함께 설정합니다.
+Detail Distance	디테일 거리
+How far away models keep their detail.	모델이 디테일을 유지하는 거리.
+Shadow Distance	그림자 거리
+How far away the sun's shadows reach.	태양 그림자가 닿는 거리.
+Shadow Quality	그림자 품질
+How sharp the sun's shadows are.	태양 그림자의 선명도.
+Foliage Distance	초목 거리
+How far away grass and small plants grow.	풀과 작은 식물이 보이는 거리.
+Texture Filtering	텍스처 필터링
+Keeps textures sharp at an angle.	비스듬한 텍스처도 선명하게 유지.
+Texture Memory	텍스처 메모리
+How much video memory textures may use.	텍스처에 쓸 수 있는 비디오 메모리의 양.
+Field of View	시야각
+How much you see at once.	한 번에 보이는 범위.
+Camera Distance	카메라 거리
+How far the camera stays behind Wander.	카메라와 완다 사이의 거리.
+Anti-Aliasing	안티앨리어싱
+Smooths edges. DLSS, FSR and XeSS also upscale at a lower Render Scale.	가장자리를 매끄럽게 합니다. DLSS, FSR, XeSS는 낮은 렌더 배율에서 업스케일링도 합니다.
+Render Scale	렌더 배율
+Lower is faster. Higher is smoother.	낮으면 빠르고 높으면 매끄럽습니다.
+Sharpening	선명도
+Makes the picture crisper.	화면을 더 또렷하게 합니다.
+Window Scaling	창 확대 방식
+How the picture is enlarged to the window. Bicubic is sharper.	화면을 창 크기로 확대하는 방식. 바이큐빅이 더 선명합니다.
+HDR	HDR
+Needs HDR turned on in the system.	시스템에서 HDR을 켜야 합니다.
+HDR Brightness	HDR 밝기
+How bright white is in HDR.	HDR에서 흰색의 밝기.
+HUD Size	HUD 크기
+The size of the HUD.	HUD의 크기.
+HUD Edge Distance	HUD 가장자리 간격
+How far the HUD stays from the screen's edges.	HUD와 화면 가장자리의 간격.
+HUD Width	HUD 너비
+Where the HUD sits on wide screens.	넓은 화면에서의 HUD 위치.
+Menu Size	메뉴 크기
+The size of the menus.	메뉴의 크기.
+Cutscene Bars	컷신 검은 띠
+Black bars in cutscenes. Automatic leaves them out on wide screens.	컷신의 검은 띠. 자동은 넓은 화면에서 표시하지 않습니다.
+Motion Blur	모션 블러
+Blurs fast movement.	빠른 움직임을 흐리게 합니다.
+Depth of Field	피사계 심도
+Blurs what is out of focus.	초점 밖을 흐리게 합니다.
+Bloom	블룸
+A glow around bright lights.	밝은 빛 주위의 번짐.
+Vignette	비네팅
+Darker corners of the picture.	화면 모서리를 어둡게 합니다.
+Film Grain	필름 그레인
+Fine noise over the picture.	화면에 미세한 노이즈를 더합니다.
+Mouse Look	마우스로 카메라 조작
+The mouse turns the camera.	마우스로 카메라를 돌립니다.
+Mouse Sensitivity	마우스 감도
+How fast the mouse turns the camera.	마우스로 카메라가 도는 속도.
+Vertical Sensitivity	상하 감도
+How fast the mouse turns the camera up and down.	마우스로 카메라를 위아래로 돌리는 속도.
+Invert Mouse X	마우스 좌우 반전
+Moving the mouse right looks left.	마우스를 오른쪽으로 움직이면 왼쪽을 봅니다.
+Invert Mouse Y	마우스 상하 반전
+Moving the mouse forward looks down.	마우스를 앞으로 움직이면 아래를 봅니다.
+Mouse in Menus	마우스로 메뉴 조작
+Left click selects. Right click goes back.	왼쪽 클릭은 선택, 오른쪽 클릭은 뒤로 가기입니다.
+Button Prompts	버튼 안내
+The buttons the menus show. Automatic follows the last device used.	메뉴에 표시할 버튼. 자동은 마지막으로 사용한 장치를 따릅니다.
+Vibration	진동
+How strongly the controller vibrates.	컨트롤러 진동의 세기.
+Stick Dead Zone	스틱 데드존
+How far a worn stick may rest from its middle.	닳은 스틱의 쏠림을 무시하는 범위.
+Speaker Setup	스피커 구성
+Automatic follows the audio device.	자동은 오디오 장치를 따릅니다.
+Audio Device	오디오 장치
+The device that plays the sound.	소리를 출력할 장치.
+Volume	음량
+How loud the whole game is.	게임 전체 소리의 크기.
+Mute in Background	비활성 시 음소거
+Mutes the game while another window is in front.	다른 창이 앞에 있는 동안 게임 소리를 끕니다.
+Pause in Background	비활성 시 일시정지
+Pauses the game while another window is in front.	다른 창이 앞에 있는 동안 게임을 일시정지합니다.
+Skip Intro Logos	시작 로고 건너뛰기
+Starts at the title screen.	타이틀 화면에서 시작합니다.
+Performance Overlay	성능 표시
+Shows the frame rate and more in the corner.	구석에 프레임 등을 표시합니다.
+Save Backups	저장 데이터 백업
+Keeps copies of your saves.	저장 데이터의 사본을 보관합니다.
+Hidden Trophies	숨겨진 트로피 표시
+Shows the names of hidden trophies.	숨겨진 트로피의 이름을 표시합니다.
+Needs a restart.	게임을 다시 시작해야 적용됩니다.
+# What they can be set to
+On	ON
+Off	OFF
+Fast	빠름
+Low	낮음
+High	높음
+Ultra	최고
+Custom	사용자 지정
+Custom...	직접 지정...
+{} (Custom)	{} (사용자 지정)
+Automatic	자동
+Unlimited	무제한
+Display ({})	화면 주사율 ({})
+Windowed	창 화면
+Borderless	테두리 없음
+Fullscreen	전체 화면
+Black Bars	검은 띠
+Stretch	늘이기
+Same as Desktop	바탕 화면과 동일
+Centred	중앙
+Full Width	전체 너비
+Bicubic	바이큐빅
+Bilinear	바이리니어
+Sharp Pixels	선명한 픽셀
+Game's Filter	게임 기본 필터
+{} % (Supersampling)	{} % (슈퍼샘플링)
+{} % (Native)	{} % (네이티브)
+{} % (Ultra Quality)	{} % (최고 품질)
+{} % (Quality)	{} % (품질)
+{} % (Balanced)	{} % (균형)
+{} % (Performance)	{} % (성능)
+{} % (Ultra Performance)	{} % (최고 성능)
+Keyboard & Mouse	키보드와 마우스
+Stereo	스테레오
+{} Surround	{}채널 서라운드
+Enter a number from 20 to 1000.	20에서 1000 사이의 수를 입력하십시오.
+# Actions, keys and buttons
+Action	동작
+Move Forward	앞으로 이동
+Move Back	뒤로 이동
+Move Left	왼쪽 이동
+Move Right	오른쪽 이동
+Walk (Hold)	걷기 (누르고 있기)
+Jump, Confirm	점프, 결정
+Attack	공격
+Grab	매달리기
+Aim	조준
+Call and Ride Agro	아그로 부르기, 타기
+Roll, Back	구르기, 뒤로
+Focus Camera	카메라 초기화
+Look at Colossus	거상 주시
+Put Weapon Away	무기 집어넣기
+D-pad Up	방향키 위
+D-pad Down	방향키 아래
+D-pad Left	방향키 왼쪽
+D-pad Right	방향키 오른쪽
+Bow	활
+Sword	검
+Camera Up	카메라 위
+Camera Down	카메라 아래
+Camera Left	카메라 왼쪽
+Camera Right	카메라 오른쪽
+Pause, Back	일시정지, 뒤로
+Pause	일시정지
+World Map	세계 지도
+Photo Mode	포토 모드
+Free Camera	자유 카메라
+Screenshot	스크린샷
+None	없음
+Press a key...	키를 누르십시오...
+Press a button...	버튼을 누르십시오...
+Left or right, then the new key. Escape keeps the old one.	왼쪽이나 오른쪽을 누른 다음 새 키를 누르십시오. Escape를 누르면 기존 키를 그대로 둡니다.
+Left or right, then the new button. Waiting keeps the old one.	왼쪽이나 오른쪽을 누른 다음 새 버튼을 누르십시오. 누르지 않고 기다리면 기존 버튼을 그대로 둡니다.
+Press the new key for {}. Escape keeps the old one.	'{}'의 새 키를 누르십시오. Escape를 누르면 기존 키를 그대로 둡니다.
+Press the new button for {}. Escape keeps the old one.	'{}'의 새 버튼을 누르십시오. Escape를 누르면 기존 버튼을 그대로 둡니다.
+All keys and buttons are back to default.	모든 키와 버튼을 기본값으로 되돌렸습니다.
+Left Mouse Button	마우스 왼쪽 버튼
+Right Mouse Button	마우스 오른쪽 버튼
+Middle Mouse Button	마우스 가운데 버튼
+Mouse Button 4	마우스 버튼 4
+Mouse Button 5	마우스 버튼 5
+Wheel Up	휠 위로
+Wheel Down	휠 아래로
+Left Shift	왼쪽 Shift
+Right Shift	오른쪽 Shift
+Left Ctrl	왼쪽 Ctrl
+Right Ctrl	오른쪽 Ctrl
+Left Alt	왼쪽 Alt
+Right Alt	오른쪽 Alt
+Up Arrow	위쪽 화살표
+Down Arrow	아래쪽 화살표
+Left Arrow	왼쪽 화살표
+Right Arrow	오른쪽 화살표
+Left Stick Click	왼쪽 스틱 누르기
+Right Stick Click	오른쪽 스틱 누르기
+Cross	× 버튼
+Circle	○ 버튼
+Square	□ 버튼
+Triangle	△ 버튼
+Touchpad	터치패드
+Microphone	마이크 버튼
+Share	공유 버튼
+# Saves
+Choose Save Folder	저장 폴더 선택
+The folder your saves are kept in.	저장 데이터를 보관하는 폴더.
+Open Save Folder	저장 폴더 열기
+Shows your saves.	저장 데이터를 보여 줍니다.
+Open Backup Folder	백업 폴더 열기
+Shows the backups. Import one to go back to it.	백업을 보여 줍니다. 가져오면 그 시점으로 돌아갑니다.
+Import PS4 Save	PS4 저장 가져오기
+A decrypted PS4 save, or a backup, for the next start.	복호화된 PS4 저장 데이터나 백업을 다음 시작 때 가져옵니다.
+Choose the folder for your saves.	저장 데이터를 보관할 폴더를 고르십시오.
+Choose a decrypted PS4 save or a backup.	복호화된 PS4 저장 데이터나 백업을 고르십시오.
+The saves are there already.	저장 데이터가 이미 그 폴더에 있습니다.
+The saves in that folder are used from the next start on.	다음 시작부터 그 폴더의 저장 데이터를 사용합니다.
+The saves in that folder are used from now on.	이제부터 그 폴더의 저장 데이터를 사용합니다.
+The saves were copied there.	저장 데이터를 그 폴더에 복사했습니다.
+The saves can't be copied there.	저장 데이터를 그 폴더에 복사할 수 없습니다.
+The saves can't be copied there. {}	폴더에 저장 데이터 복사 실패. {}
+The saves can't be copied.	저장 데이터를 복사할 수 없습니다.
+One save is imported at the next start.	다음 시작 때 저장 데이터 1개를 가져옵니다.
+{} saves are imported at the next start.	다음 시작 때 저장 데이터 {}개를 가져옵니다.
+There is no save in that folder.	그 폴더에 저장 데이터가 없습니다.
+There are too many folders in there. Choose one nearer to the saves.	그 안에 폴더가 너무 많습니다. 저장 데이터에 더 가까운 폴더를 고르십시오.
+{} holds a save of another game.	{}에는 다른 게임의 저장 데이터가 있습니다.
+{} is still encrypted. The port needs decrypted saves.	{} 파일이 아직 암호화되어 있습니다. 이식판에는 복호화된 저장 데이터가 필요합니다.
+There is no saved data.	저장 데이터가 없습니다.
+Save the game?	저장하시겠습니까?
+Load this save?	이 저장 데이터를 불러오시겠습니까?
+Overwrite this save?	이 저장 데이터를 덮어쓰시겠습니까?
+There is no room on the disk for the save.	디스크에 저장할 공간이 없습니다.
+The save is damaged.	저장 데이터가 손상되었습니다.
+Saved.	저장했습니다.
+Loaded.	불러왔습니다.
+The damaged save was deleted.	손상된 저장 데이터를 삭제했습니다.
+The save was damaged. A new one was made.	저장 데이터가 손상되어 새로 만들었습니다.
+The save is damaged. Restore its backup?	저장 데이터가 손상되었습니다. 백업을 복원하시겠습니까?
+There are too many saves.	저장 데이터가 너무 많습니다.
+The save can't be used.	이 저장 데이터는 사용할 수 없습니다.
+# Achievements
+Trophy Names	트로피 이름
+Choose the folder with your decrypted trophy files.	복호화된 트로피 파일이 있는 폴더를 고르십시오.
+There is no TROPCONF.SFM in that folder.	그 폴더에 TROPCONF.SFM 파일이 없습니다.
+These files are still encrypted.	이 파일들은 아직 암호화되어 있습니다.
+The files can't be read.	파일을 읽을 수 없습니다.
+The files can't be copied.	파일을 복사할 수 없습니다.
+The trophies have their names from the next start on.	다음 시작부터 트로피 이름이 표시됩니다.
+Trophy {}	트로피 {}
+Its name needs your decrypted trophy files.	이름을 표시하려면 복호화된 트로피 파일이 필요합니다.
+Hidden Trophy	숨겨진 트로피
+Its name shows once you earn it.	획득하면 이름이 표시됩니다.
+Locked	미획득
+Unlocked	획득함
+Trophy Earned	트로피 획득
+Platinum Trophy Earned	플래티넘 트로피 획득
+Gold Trophy Earned	골드 트로피 획득
+Silver Trophy Earned	실버 트로피 획득
+Bronze Trophy Earned	브론즈 트로피 획득
+Platinum	플래티넘
+Gold	골드
+Silver	실버
+Bronze	브론즈
+# What the port says over the game
+Quit Game	게임 종료
+Preparing the game for this PC, {} %	이 PC에 맞게 게임 준비 중, {} %
+This is needed once after an update.	업데이트 후 한 번만 필요한 작업입니다.
+{} can't be used here.	이 PC에서는 {} 기능을 사용할 수 없습니다.
+The game's own filter takes its place.	대신 게임 기본 필터를 사용합니다.
+Keys	키
+The keys can't be saved now.	지금은 키 설정을 저장할 수 없습니다.
+This is another version of the game.	다른 버전의 게임입니다.
+Some PC settings may not work.	일부 PC 설정이 작동하지 않을 수 있습니다.
+Something went wrong, error {}.	문제가 발생했습니다 (오류 {}).
+# Starting, and how the game ended
+Choose the folder of the game.	게임 폴더를 고르십시오.
+The game didn't end properly last time.	지난번에 게임이 비정상 종료되었습니다.
+Start once with default settings?	기본 설정으로 한 번 시작하시겠습니까?
+The game was ended from outside.	게임이 외부에서 강제 종료되었습니다.
+The game was started in a way it doesn't know.	알 수 없는 방식으로 게임이 시작되었습니다.
+The graphics card stopped answering. A current driver may help.	그래픽 카드가 응답을 멈췄습니다. 최신 드라이버를 써 보십시오.
+The game is already running.	게임이 이미 실행 중입니다.
+The game's files weren't found.	게임 파일을 찾을 수 없습니다.
+The game's files aren't right.	게임 파일이 올바르지 않습니다.
+The port needs the European version 1.01, CUSA08809.	이식판에는 유럽판 1.01(CUSA08809)이 필요합니다.
+The game couldn't start. A current graphics driver may help.	게임을 시작하지 못했습니다. 최신 그래픽 드라이버를 써 보십시오.
+The port can't write to its folder. The disk may be full.	이식판 폴더에 쓸 수 없습니다. 디스크가 가득 찼을 수 있습니다.
+Another program is in the way of the game. Close overlays and try again.	다른 프로그램이 게임을 방해합니다. 오버레이를 끄고 다시 시도하십시오.
+This PC's processor is too old for the game.	이 PC의 프로세서는 너무 오래되어 게임을 실행할 수 없습니다.
+The PC ran out of memory. Close other programs and try again.	PC의 메모리가 부족합니다. 다른 프로그램을 닫고 다시 시도하십시오.
+The game couldn't start. The logs show why.	게임을 시작하지 못했습니다. 로그에서 원인을 확인할 수 있습니다.
+The game stopped because of a fault.	오류로 게임이 중단되었습니다.
+# The game's files
+The game's files are fine.	게임 파일에 문제가 없습니다.
+The game's files are complete and undamaged.	게임 파일이 모두 있고 손상도 없습니다.
+There is no game in that folder.	그 폴더에 게임이 없습니다.
+This is version {}. The port needs 1.01.	이 게임은 버전 {}입니다. 이식판에는 1.01 버전이 필요합니다.
+This is {} ({}). The port needs the European version CUSA08809.	이 게임은 {}({})입니다. 이식판에는 유럽판 CUSA08809가 필요합니다.
+{} is missing.	{} 파일이 없습니다.
+{} is missing. Trophies have no pictures without it.	{} 파일이 없습니다. 이대로는 트로피 이미지가 표시되지 않습니다.
+{} is damaged. Copy it again.	{} 파일이 손상되었습니다. 다시 복사하십시오.
+{} is still encrypted. The port needs decrypted files.	{} 파일이 아직 암호화되어 있습니다. 이식판에는 복호화된 파일이 필요합니다.
+{} is from another version, or was changed.	{} 파일은 다른 버전의 것이거나 변경되었습니다.
+# The launcher
+Play	플레이
+Reset settings	설정 초기화
+Open logs	로그 열기
+Uninstall	제거
+Update	업데이트
+Undo Update	업데이트 취소
+Join the Discord	Discord 참가
+Game Folder	게임 폴더
+Choose...	선택...
+Open	열기
+Choose the folder with your own copy of the game, decrypted, version 1.01, CUSA08809.	직접 소유한 게임(버전 1.01, CUSA08809)을 복호화한 폴더를 고르십시오.
+Check Every File	모든 파일 검사
+Checking the game's files, {} %	게임 파일 검사 중, {} %
+The game is in the folder of an older version.	게임이 이전 버전의 폴더에 있습니다.
+Move It Here	여기로 이동
+The game can't be moved. {}	게임을 이동할 수 없습니다. {}
+Safe Mode	안전 모드
+Starts once with default settings.	기본 설정으로 한 번 시작합니다.
+Check for Updates	업데이트 확인
+Looks for a new version at every start.	시작할 때마다 새 버전을 확인합니다.
+Desktop Shortcut	바탕 화면 바로 가기
+Start Menu Shortcut	시작 메뉴 바로 가기
+Menu Entry	메뉴 항목
+There is no place for it here.	이 시스템에는 바로 가기를 둘 곳이 없습니다.
+Finding the settings that suit this PC...	이 PC에 맞는 설정을 찾는 중...
+The settings suit this PC.	이 PC에 맞게 설정했습니다.
+The settings can't be read. {}	설정을 읽을 수 없습니다. {}
+The settings can't be read now.	지금은 설정을 읽을 수 없습니다.
+The settings can't be written. {}	설정을 저장할 수 없습니다. {}
+Put all settings and keys back to default?	모든 설정과 키를 기본값으로 되돌리시겠습니까?
+All settings are back to default.	모든 설정을 기본값으로 되돌렸습니다.
+Reset	초기화
+Cancel	취소
+Save Folder	저장 폴더
+Default	기본
+Backup	백업
+Place	장소
+There is no backup yet.	아직 백업이 없습니다.
+While Playing	플레이 중
+By Hand	수동
+Before an Import	가져오기 전
+Before a Restore	복원 전
+Restore	복원
+Back Up Now	지금 백업
+All saves are backed up.	모든 저장 데이터를 백업했습니다.
+There are no saves yet.	아직 저장 데이터가 없습니다.
+The backup is back. What it replaced was backed up.	백업을 복원했습니다. 대체된 저장 데이터도 백업했습니다.
+The backup can't be put back. {}	백업을 복원할 수 없습니다. {}
+Import these saves? The ones they replace are backed up first.	이 저장 데이터를 가져오시겠습니까? 대체될 저장 데이터는 먼저 백업합니다.
+Import	가져오기
+One save was imported.	저장 데이터 1개를 가져왔습니다.
+{} saves were imported.	저장 데이터 {}개를 가져왔습니다.
+Not all saves could be imported. {}	일부 저장 데이터 가져오기 실패. {}
+The game is running.	게임이 실행 중입니다.
+The launcher can't open its window. {}	런처 창을 열 수 없습니다. {}
+The game didn't end properly last time. Safe Mode may help.	지난번에 게임이 비정상 종료되었습니다. 안전 모드를 써 보십시오.
+The game can't be started. {}	게임을 시작할 수 없습니다. {}
+There are no logs yet.	아직 로그가 없습니다.
+Close	닫기
+OK	OK
+DLSS needs a file from NVIDIA.	DLSS에는 NVIDIA의 파일이 필요합니다.
+Download DLSS	DLSS 다운로드
+Download NVIDIA's DLSS file, 59 MB? With it you accept NVIDIA's license.	NVIDIA의 DLSS 파일(59 MB)을 다운로드하시겠습니까? 다운로드하면 NVIDIA의 라이선스에 동의하게 됩니다.
+Download	다운로드
+Read the License	라이선스 읽기
+Downloading DLSS, {} %	DLSS 다운로드 중, {} %
+DLSS is ready. Choose it under Anti-Aliasing.	DLSS가 준비되었습니다. 안티앨리어싱에서 고르십시오.
+Remove the port from this PC? The game's files stay.	이 PC에서 이식판을 제거하시겠습니까? 게임 파일은 남습니다.
+Delete saves too	저장도 삭제
+The port is removed.	이식판을 제거했습니다.
+The port is removed. Delete what is left by hand. {}	이식판을 제거했습니다. 남은 것은 직접 지우십시오. {}
+The settings and saves of the earlier version are here.	이전 버전의 설정과 저장 데이터를 이어받았습니다.
+Not all of the earlier version could be taken over. It is still there.	이전 버전의 일부를 이어받지 못했습니다. 이전 버전은 그대로 남아 있습니다.
+Version {} is out.	버전 {} 출시됨.
+Downloading version {}, {} %	버전 {} 다운로드 중, {} %
+Installing...	설치하는 중...
+Version {} is installed.	버전 {} 설치 완료.
+The update was interrupted. The old version is back.	업데이트가 중단되어 이전 버전으로 되돌렸습니다.
+The new version didn't start. The old one is back.	새 버전이 시작되지 않아 이전 버전으로 되돌렸습니다.
+Close the game first.	먼저 게임을 종료하십시오.
+The download stopped. {}	다운로드가 중단되었습니다. {}
+The download isn't right. Nothing was changed.	다운로드가 올바르지 않아 바꾸지 않았습니다.
+The download is damaged. Nothing was changed.	다운로드가 손상되어 바꾸지 않았습니다.
+The download holds another version. Nothing was changed.	다운로드에 다른 버전이 들어 있어 바꾸지 않았습니다.
+The disk can't take the update. {}	디스크에 업데이트 쓰기 실패. {}
+The folder can't be written to. {}	폴더에 쓸 수 없습니다. {}
+{} can't be replaced. {}	{} 파일을 교체할 수 없습니다. {}

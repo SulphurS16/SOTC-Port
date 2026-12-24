@@ -240,6 +240,7 @@ fn patch_render_size(p: &mut Patcher) {
         let (vw, vh) = if k < 6 { (ow, oh) } else { (w, h) };
         p.image[i..i + 4].copy_from_slice(&(if width { vw } else { vh }).to_le_bytes());
     }
+    patch_rt_heap(p, (0x9b74f, 0xbe, 0x1428_0000), 1920 * 1080, w.max(ow), h.max(oh));
     set_hud_scale(ow, oh);
     crate::info!("render size: the title renders at {w}x{h} and displays at {ow}x{oh} (its 1920x1080 replaced)");
 }
@@ -290,7 +291,7 @@ fn patch_render_size_neo(p: &mut Patcher, w: u32, h: u32, ow: u32, oh: u32) {
     }
     // (The heap holds the render targets; the display target is sized by
     // the output, so the larger of the two decides.)
-    patch_rt_heap(p, w.max(ow), h.max(oh));
+    patch_rt_heap(p, (RT_HEAP.0, 0xb8, RT_HEAP.1), 2560 * 1440, w.max(ow), h.max(oh));
     set_hud_scale(ow, oh);
     crate::info!("render size: PS4 Pro path at {w}x{h}, fixed (its dynamic resolution's lower bound raised to it), displayed at {ow}x{oh}");
 }
@@ -437,14 +438,13 @@ fn patch_shadow_maps(p: &mut Patcher) {
 /// its other heaps keep theirs.
 const RT_HEAP: (u64, u32) = (0x9b760, 0x23D1_0000);
 
-fn patch_rt_heap(p: &mut Patcher, w: u32, h: u32) {
-    let (off, own) = RT_HEAP;
+fn patch_rt_heap(p: &mut Patcher, (off, op, own): (u64, u8, u32), points: u64, w: u32, h: u32) {
     let i = off as usize;
-    if p.image.get(i) != Some(&0xb8) || p.image.get(i + 1..i + 5).is_none_or(|b| b != own.to_le_bytes()) {
+    if p.image.get(i) != Some(&op) || p.image.get(i + 1..i + 5).is_none_or(|b| b != own.to_le_bytes()) {
         crate::warn!("render size: the title's render-target heap is not as expected: sizes above 2560x1440 may not fit");
         return;
     }
-    let need = (own as u64 * w as u64 * h as u64).div_ceil(2560 * 1440).next_multiple_of(0x10000);
+    let need = (own as u64 * w as u64 * h as u64).div_ceil(points).next_multiple_of(0x10000);
     if need <= own as u64 || need > u32::MAX as u64 {
         return;
     }
