@@ -888,6 +888,8 @@ mod tests {
     #[test]
     fn hdr_and_back() {
         let shades: Vec<u8> = (0..=255u8).flat_map(|v| [v, v, v, 255]).collect();
+        // (Not this PC's own white, which may be anything.)
+        crate::picture::set_hdr(None, Some(200));
         for f in [TEN, FLOATS] {
             let (px, most) = ordinary(&in_format(shades.clone(), f), f, crate::picture::hdr_white());
             let off = px.iter().zip(&shades).map(|(a, b)| a.abs_diff(*b)).max().unwrap();

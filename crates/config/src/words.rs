@@ -132,6 +132,28 @@ pub fn of_system(language: &str, country: &str) -> &'static str {
     }
 }
 
+/// A line of text in the pieces it may be broken between, each with whether a blank is before it. (Chinese and Japanese have no blanks: there it may break after nearly every
+/// sign, but no line begins with one that ends something, nor ends with one that begins something.)
+pub fn pieces(text: &str) -> Vec<(bool, String)> {
+    let sign = |c: char| matches!(c, '\u{2E80}'..='\u{A4CF}' | '\u{F900}'..='\u{FAFF}' | '\u{FF00}'..='\u{FF60}');
+    let ends = |c: char| "、。，．！？）」』】〕》〉・ー々ぁぃぅぇぉっゃゅょァィゥェォッャュョ%,.!?)".contains(c);
+    let begins = |c: char| "（「『【〔《〈(".contains(c);
+    let mut out: Vec<(bool, String)> = Vec::new();
+    for word in text.split_whitespace() {
+        let mut blank = !out.is_empty();
+        let mut last = None;
+        for c in word.chars() {
+            let apart = last.is_some_and(|l: char| (sign(l) || sign(c)) && !ends(c) && !begins(l));
+            if last.is_none() || apart {
+                out.push((std::mem::take(&mut blank), String::new()));
+            }
+            out.last_mut().unwrap().1.push(c);
+            last = Some(c);
+        }
+    }
+    out
+}
+
 /// An Arabic text as it is drawn: its letters in the shapes they take beside each other, the last one first. (For whoever draws letters one by one from the left; the game does
 /// it for its own menus, Windows for its.) Everything else as it is.
 pub fn drawn(text: &str) -> String {
@@ -217,6 +239,13 @@ mod tests {
         assert_eq!(drawn("16/9 (x)"), "16/9 (x)");
     }
 
+    #[test]
+    fn lines_break_where_they_may() {
+        let l = |t: &str| pieces(t).iter().map(|(b, p)| format!("{}{p}", if *b { "_" } else { "|" })).collect::<String>();
+        assert_eq!(l("One more try."), "|One_more_try.");
+        assert_eq!(l("（保存）しました。 DLSS 2倍"), "|（保|存）|し|ま|し|た。_DLSS_2|倍");
+    }
+
     /// Every list: known lines only and all of them, as many `{}` on both sides, no colon or semicolon in any script, and no longer than there is room for.
     #[test]
     fn every_word_list_is_whole_and_fits() {
@@ -233,7 +262,7 @@ mod tests {
                 if from.matches("{}").count() != to.matches("{}").count() { bad.push(format!("{language}: other {{}}: {to}")); }
                 // (Letters of Chinese, Japanese and Korean are as wide as two; Thai's marks take no room.)
                 let wide = |s: &str| s.chars().map(|c| match c as u32 { 0xE31 | 0xE34..=0xE3A | 0xE47..=0xE4E => 0, 0xE00..=0xE7F | 0x2010..=0x205F | 0xFE70..=0xFEFF => 1, 0x1100.. => 2, _ => 1 }).sum::<usize>();
-                let most = if from.ends_with(['.', '?']) { 126 } else { 34 };
+                let most = if from.ends_with(['.', '?']) || from.contains(". ") { 126 } else { 34 };
                 if wide(to) > most { bad.push(format!("{language}: {} wide, {most} fit: {to}", wide(to))); }
             }
             bad.extend(known.iter().filter(|k| !seen.contains(**k)).map(|k| format!("{language}: missing: {k}")));

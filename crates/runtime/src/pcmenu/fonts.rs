@@ -43,7 +43,8 @@ fn system(language: &str) -> Vec<(std::path::PathBuf, u32)> {
         "ar" | "th" => return Vec::new(),
         "ja" => &["YuGothM.ttc", "meiryo.ttc", "msgothic.ttc"],
         "ko" => &["malgun.ttf", "gulim.ttc"],
-        "zh" => &["msjh.ttc", "mingliu.ttc"],
+        // (The game's is written with a brush; the first comes with Windows in this language.)
+        "zh" => &["kaiu.ttf", "msjh.ttc", "mingliu.ttc"],
         _ => &["msyh.ttc", "simhei.ttf", "simsun.ttc"],
     };
     let windows = std::env::var_os("SystemRoot").map(std::path::PathBuf::from).unwrap_or_else(|| "C:/Windows".into()).join("Fonts");
@@ -294,7 +295,8 @@ fn add(table: &mut Vec<u8>, picture: &mut Vec<u8>, wanted: &BTreeSet<char>, font
     made.sort_by_key(|m| m.0);
     // Where they go: below all others, one beside the other.
     let last = |t: &[u8]| (0..count).map(|k| f32::from_bits(word(t, RECORDS + k * RECORD + 24))).fold(0f32, f32::max);
-    let (mut x, mut y, mut high) = (1usize, (last(table) * size[1] as f32).ceil() as usize + 1, 0);
+    let first = (last(table) * size[1] as f32).ceil() as usize + 1;
+    let (mut x, mut y, mut high) = (1usize, first, 0);
     let mut spots = Vec::new();
     for (_, d) in &made {
         if x + d.size[0] + 1 > size[0] {
@@ -317,7 +319,7 @@ fn add(table: &mut Vec<u8>, picture: &mut Vec<u8>, wanted: &BTreeSet<char>, font
             all[(y + r) * size[0] + x..][..d.size[0]].copy_from_slice(&d.field[r * d.size[0]..][..d.size[0]]);
         }
     }
-    *picture = painted(picture, [size[0], tall], &all)?;
+    *picture = painted(picture, [size[0], tall], &all, first)?;
     // The table: every old letter where it is in the larger picture, the new ones behind them.
     let part = size[1] as f32 / tall as f32;
     if part < 1.0 {
@@ -342,15 +344,15 @@ fn add(table: &mut Vec<u8>, picture: &mut Vec<u8>, wanted: &BTreeSet<char>, font
         list.push((*c as u32, (count + i) as u16));
     }
     list.sort_unstable();
-    let mut first: Vec<u8> = table[lists..lists + 12].to_vec();
-    first.extend((list.len() as u32).to_le_bytes());
-    list.iter().for_each(|l| first.extend(l.1.to_le_bytes()));
-    first.extend(&table[unknown..unknown + 4]);
-    list.iter().for_each(|l| first.extend(l.0.to_le_bytes()));
+    let mut longer: Vec<u8> = table[lists..lists + 12].to_vec();
+    longer.extend((list.len() as u32).to_le_bytes());
+    list.iter().for_each(|l| longer.extend(l.1.to_le_bytes()));
+    longer.extend(&table[unknown..unknown + 4]);
+    list.iter().for_each(|l| longer.extend(l.0.to_le_bytes()));
     let rest = table[codes + 4 * n..].to_vec();
     table.truncate(lists);
     table.extend(records);
-    table.extend(first);
+    table.extend(longer);
     let tail = table.len();
     table.extend(rest);
     put(table, COUNT, &((count + made.len()) as u16).to_le_bytes());
@@ -366,33 +368,41 @@ fn add(table: &mut Vec<u8>, picture: &mut Vec<u8>, wanted: &BTreeSet<char>, font
     Ok(made.len())
 }
 
-/// The picture's file with this field in it, all levels made anew.
-fn painted(old: &[u8], size: [usize; 2], field: &[u8]) -> Result<Vec<u8>, String> {
-    use gnm::tiling::{Slices, mip_levels, tile_slice};
+/// The picture's file with this field in it from a row on; above it every level stays the game's own.
+fn painted(old: &[u8], size: [usize; 2], field: &[u8], from: usize) -> Result<Vec<u8>, String> {
+    use gnm::tiling::{MipLevel, Slices, detile_slice, mip_levels, tile_slice};
     let mut front = old.get(..FRONT).ok_or("the picture is cut short")?.to_vec();
     let color: [u8; 3] = old.get(FRONT..FRONT + 3).ok_or("the picture is cut short")?.try_into().unwrap();
     let (w2, w3) = (word(&front, SECOND + 4), word(&front, SECOND + 8));
     let tiling = (w3 >> 20 & 0x1F) as u8;
-    let levels = size[0].max(size[1]).ilog2() + 1;
-    let had = half(&front, LEVELS) as u32;
+    let many = |h: usize| size[0].max(h).ilog2() + 1;
+    let levels = many(size[1]);
     // (As many as it can have, as the game's own.)
-    if had != (size[0].max((w2 >> 14 & 0x3FFF) as usize + 1)).ilog2() + 1 || word(&front, BYTES) as usize != old.len() - FRONT {
+    let was = (w2 >> 14 & 0x3FFF) as usize + 1;
+    if half(&front, LEVELS) as u32 != many(was) || word(&front, BYTES) as usize != old.len() - FRONT {
         return Err("the picture's levels aren't as expected".into());
     }
     put(&mut front, LEVELS, &(levels as u16).to_le_bytes());
     put(&mut front, SECOND + 4, &(w2 & !(0x3FFF << 14) | (size[1] as u32 - 1) << 14).to_le_bytes());
     put(&mut front, SECOND + 8, &(w3 & !(0xF << 16) | (levels - 1) << 16).to_le_bytes());
-    let l = mip_levels(size[0] as u32, size[1] as u32, size[0] as u32, 1, 32, tiling, true, levels, 1, Slices::Layers);
-    let end = l.iter().map(|m| m.offset + m.slice_bytes).max().ok_or("no levels")? as usize;
-    let mut out = vec![0u8; FRONT + end];
+    let of = |h: usize| mip_levels(size[0] as u32, h as u32, size[0] as u32, 1, 32, tiling, true, many(h), 1, Slices::Layers);
+    let bytes = |m: &MipLevel| FRONT + m.offset as usize..FRONT + (m.offset + m.slice_bytes) as usize;
+    let (l, theirs) = (of(size[1]), of(was));
+    let end = l.iter().map(|m| bytes(m).end).max().ok_or("no levels")?;
+    let mut out = vec![0u8; end];
     let (mut now, mut w, mut h) = (field.to_vec(), size[0], size[1]);
-    for m in &l {
+    for (k, m) in l.iter().enumerate() {
         let mut px = vec![0u8; (m.width * m.height * 4) as usize];
         for (p, a) in px.chunks_exact_mut(4).zip(&now) {
             p.copy_from_slice(&[color[0], color[1], color[2], *a]);
         }
-        let at = FRONT + m.offset as usize;
-        tile_slice(&px, &mut out[at..at + m.slice_bytes as usize], m.width, m.height, m.pitch, m.pheight, 32, m.mode);
+        if let Some(t) = theirs.get(k) {
+            let mut had = vec![0u8; (t.width * t.height * 4) as usize];
+            detile_slice(old.get(bytes(t)).ok_or("the picture is cut short")?, &mut had, t.width, t.height, t.pitch, t.pheight, 32, t.mode);
+            let rows = (from >> k).min(t.height as usize) * t.width as usize * 4;
+            px[..rows].copy_from_slice(&had[..rows]);
+        }
+        tile_slice(&px, &mut out[bytes(m)], m.width, m.height, m.pitch, m.pheight, 32, m.mode);
         // (The next one: the mean of four.)
         let (nw, nh) = ((w / 2).max(1), (h / 2).max(1));
         now = (0..nw * nh)
@@ -404,7 +414,7 @@ fn painted(old: &[u8], size: [usize; 2], field: &[u8]) -> Result<Vec<u8>, String
             .collect();
         (w, h) = (nw, nh);
     }
-    put(&mut front, BYTES, &(end as u32).to_le_bytes());
+    put(&mut front, BYTES, &((end - FRONT) as u32).to_le_bytes());
     out[..FRONT].copy_from_slice(&front);
     Ok(out)
 }
@@ -428,18 +438,23 @@ mod tests {
     #[test]
     fn letters_are_added() {
         let Some(d) = std::env::var_os("SOTC_MENU_FONTS").map(std::path::PathBuf::from) else { return };
-        for (name, language) in [("menu-default-japanese", "ja"), ("menu-default-korean", "ko"), ("menu-default-chinese-simplified", "zh-mo"), ("menu-default-chinese-traditional", "zh")] {
+        // (Each with some letters its script has and the game's font may lack.)
+        for (name, language, more) in [
+            ("menu-default-japanese", "ja", "質屋距離"),
+            ("menu-default-korean", "ko", "창앨뷁"),
+            ("menu-default-chinese-simplified", "zh-mo", "键鼠窗"),
+            ("menu-default-chinese-traditional", "zh", "鍵鼠窗"),
+        ] {
             let (table, picture) = (std::fs::read(d.join(AT).join(format!("{name}.cfon"))).unwrap(), std::fs::read(d.join(AT).join(format!("_ps4/{name}_0.ctxr"))).unwrap());
             let (size, px) = field(&picture).unwrap();
-            let again = painted(&picture, size, &px).unwrap();
-            let same = again.iter().zip(&picture).filter(|(a, b)| a.abs_diff(**b) > 3).count();
-            assert_eq!((again.len(), same * 1000 / picture.len()), (picture.len(), 0), "{name}: {same} bytes");
+            let again = painted(&picture, size, &px, size[1]).unwrap();
+            assert!(again == picture, "{name}: {} bytes differ", again.iter().zip(&picture).filter(|(a, b)| a != b).count());
             let (mut t, mut p) = (table.clone(), picture.clone());
-            let wanted: BTreeSet<char> = sotc_config::words::letters(language).into_iter().chain("質键鼠窗창앨屋".chars()).collect();
+            let wanted: BTreeSet<char> = sotc_config::words::letters(language).into_iter().chain(more.chars()).collect();
             let n = add(&mut t, &mut p, &wanted, &system(language)).unwrap();
             let (old, new) = (letters::Font::read(&table, &picture).unwrap(), letters::Font::read(&t, &p).unwrap());
             println!("{name}: {n} letters added, {} to {} bytes", picture.len(), p.len());
-            assert!(n > 0 && wanted.iter().filter(|c| !c.is_whitespace()).all(|c| new.has(*c)), "{name}");
+            assert!(n > 0 && wanted.iter().filter(|c| !c.is_whitespace()).all(|c| new.has(*c)), "{name}: without {:?}", wanted.iter().filter(|c| !new.has(**c)).collect::<String>());
             for text in ["AHx19", "%"] {
                 assert_eq!(old.width(text), new.width(text));
             }

@@ -74,7 +74,7 @@ pub fn command(args: &[&str]) -> Result<(), String> {
         ["off"] => ALLOWED.store(false, Relaxed),
         ["try"] => {
             let row = |t: &str| Row { title: t.into(), ..Row::default() };
-            open(Box_ { title: "Load Game".into(), text: "The saved data is damaged and can't be read. Go on with the last backup of it, made on the day before, or leave everything as it is?".into(), rows: vec![row("Yes"), row("No")], at: 1, back: true, words: ["BACK".into(), "CONFIRM".into()], done: Box::new(|a| crate::info!("ask: answered {a:?}")) });
+            open(Box_ { title: "Load Game".into(), text: sotc_config::words::t("Import these saves? The ones they replace are backed up first."), rows: vec![row("Yes"), row("No")], at: 1, back: true, words: ["BACK".into(), "CONFIRM".into()], done: Box::new(|a| crate::info!("ask: answered {a:?}")) });
         }
         _ => return Err("ask on|off|try".into()),
     }
@@ -263,10 +263,10 @@ fn wrap(text: &str, wide: f32) -> Vec<String> {
     let mut out = Vec::new();
     for part in text.replace("\\n", "\n").split('\n').filter(|p| !p.is_empty()) {
         let mut line = String::new();
-        for word in part.split_whitespace() {
-            let longer = if line.is_empty() { word.to_string() } else { format!("{line} {word}") };
+        for (blank, piece) in sotc_config::words::pieces(part) {
+            let longer = format!("{line}{}{piece}", if blank && !line.is_empty() { " " } else { "" });
             if !line.is_empty() && f.width(&longer) > wide {
-                out.push(std::mem::replace(&mut line, word.to_string()));
+                out.push(std::mem::replace(&mut line, piece));
             } else {
                 line = longer;
             }
