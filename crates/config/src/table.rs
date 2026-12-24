@@ -59,7 +59,7 @@ pub const DEFS: &[Def] = &[
     row("monitor", "Monitor", "The screen the game is on."),
     row("refresh_rate", "Refresh Rate", "The screen's rate in fullscreen."),
     restart(row(WINDOW, "Window Size", "The size of the window.")),
-    row("scaling", "Image Shape", "How the picture fits a window of another shape."),
+    row("scaling", "Image Fit", "How the picture fits a window of another shape."),
 
     row(PRESET, "Quality Preset", "Sets detail, shadows, foliage and filtering together."),
     row("detail", "Detail Distance", "How far away models keep their detail."),

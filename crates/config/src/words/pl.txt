@@ -43,7 +43,7 @@ Refresh Rate	Częstotliwość odświeżania
 The screen's rate in fullscreen.	Częstotliwość ekranu na pełnym ekranie.
 Window Size	Rozmiar okna
 The size of the window.	Rozmiar okna.
-Image Shape	Proporcje obrazu
+Image Fit	Dopasowanie obrazu
 How the picture fits a window of another shape.	Jak obraz mieści się w oknie o innych proporcjach.
 Quality Preset	Ustawienie jakości
 Sets detail, shadows, foliage and filtering together.	Ustawia razem szczegóły, cienie, roślinność i filtrowanie.

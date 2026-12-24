@@ -43,7 +43,7 @@ Refresh Rate
 The screen's rate in fullscreen.
 Window Size
 The size of the window.
-Image Shape
+Image Fit
 How the picture fits a window of another shape.
 Quality Preset
 Sets detail, shadows, foliage and filtering together.

@@ -43,7 +43,7 @@ Refresh Rate	Taxa de atualização
 The screen's rate in fullscreen.	A taxa de atualização da tela em tela cheia.
 Window Size	Tamanho da janela
 The size of the window.	O tamanho da janela.
-Image Shape	Proporção da imagem
+Image Fit	Ajuste da imagem
 How the picture fits a window of another shape.	Ajuste em janela de outra proporção.
 Quality Preset	Predefinição gráfica
 Sets detail, shadows, foliage and filtering together.	Define de uma só vez detalhes, sombras, vegetação e filtragem.

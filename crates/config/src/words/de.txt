@@ -1,0 +1,424 @@
+# The port's own texts, as the word lists of the other languages have them on their left side (words.rs; a test holds them against this list, `tools/texts.py` looks for texts that aren't in it).
+# Short, and without colons and semicolons, in every language. {} stands for what changes: a number, a name, a folder.
+# Pages
+Display	Anzeige
+Graphics	Grafik
+Image	Bild
+Effects	Effekte
+Controls	Steuerung
+Keyboard and Mouse	Tastatur und Maus
+Controller	Controller
+Keys and Buttons	Tasten und Knöpfe
+General	Allgemein
+Saves	Spielstände
+Achievements	Erfolge
+Game	Spiel
+Frame rate, resolution, screen and window.	Bildrate, Auflösung, Bildschirm und Fenster.
+Quality, detail, shadows and the camera.	Qualität, Details, Schatten und Kamera.
+Anti-aliasing, upscaling, HDR, HUD and menus.	Kantenglättung, Upscaling, HDR, HUD und Menüs.
+Blur, glow and other effects.	Unschärfe, Leuchten und weitere Effekte.
+The mouse, and a key for each action.	Die Maus und eine Taste für jede Aktion.
+Vibration, sticks, and a button for each action.	Vibration, Sticks und eine Taste für jede Aktion.
+Sound, logos and the performance overlay.	Ton, Logos und die Leistungsanzeige.
+The save folder, backups and import.	Speicherordner, Sicherungen und Import.
+The trophies you have and those to come.	Deine Trophäen und die, die noch fehlen.
+# Settings and what they are for
+Frame Rate Limit	Bildratenbegrenzung
+The most frames per second.	Höchstzahl der Bilder pro Sekunde.
+V-Sync	V-Sync
+Stops tearing. Off has the least delay.	Stoppt Tearing. Aus hat die geringste Verzögerung.
+Low Latency	Niedrige Latenz
+Starts each frame as late as possible for faster response.	Beginnt jedes Bild so spät wie möglich für schnellere Reaktion.
+Frames In Between	Zwischenbilder
+Draws more frames for smoother motion when the card has time.	Zeichnet mehr Bilder für flüssigere Bewegung, wenn die Karte Zeit hat.
+Resolution	Auflösung
+The size of the picture.	Die Größe des Bildes.
+Aspect Ratio	Seitenverhältnis
+The shape of the picture.	Die Form des Bildes.
+Window Mode	Fenstermodus
+Alt+Enter switches between a window and the whole screen.	Alt+Enter wechselt zwischen Fenster und Vollbild.
+Monitor	Monitor
+The screen the game is on.	Der Bildschirm mit dem Spiel.
+Refresh Rate	Bildwiederholrate
+The screen's rate in fullscreen.	Die Bildwiederholrate im Vollbild.
+Window Size	Fenstergröße
+The size of the window.	Die Größe des Fensters.
+Image Fit	Bildanpassung
+How the picture fits a window of another shape.	Wie das Bild in ein anders geformtes Fenster passt.
+Quality Preset	Qualitätsvoreinstellung
+Sets detail, shadows, foliage and filtering together.	Legt Details, Schatten, Vegetation und Filterung zusammen fest.
+Detail Distance	Detaildistanz
+How far away models keep their detail.	Wie weit Modelle ihre Details behalten.
+Shadow Distance	Schattendistanz
+How far away the sun's shadows reach.	Wie weit die Schatten der Sonne reichen.
+Shadow Quality	Schattenqualität
+How sharp the sun's shadows are.	Wie scharf die Schatten der Sonne sind.
+Foliage Distance	Vegetationsdistanz
+How far away grass and small plants grow.	Bis zu welcher Entfernung Gras und kleine Pflanzen wachsen.
+Texture Filtering	Texturfilterung
+Keeps textures sharp at an angle.	Hält schräg gesehene Texturen scharf.
+Texture Memory	Texturspeicher
+How much video memory textures may use.	Wie viel Grafikspeicher Texturen belegen dürfen.
+Field of View	Sichtfeld
+How much you see at once.	Wie viel du auf einmal siehst.
+Camera Distance	Kameraabstand
+How far the camera stays behind Wander.	Wie weit die Kamera hinter Wander bleibt.
+Anti-Aliasing	Kantenglättung
+Smooths edges. DLSS, FSR and XeSS also upscale at a lower Render Scale.	Glättet Kanten. DLSS, FSR und XeSS skalieren auch hoch bei kleinerer Renderskalierung.
+Render Scale	Renderskalierung
+Lower is faster. Higher is smoother.	Niedriger ist schneller. Höher ist glatter.
+Sharpening	Schärfung
+Makes the picture crisper.	Macht das Bild schärfer.
+Window Scaling	Fensterskalierung
+How the picture is enlarged to the window. Bicubic is sharper.	Wie das Bild auf das Fenster vergrößert wird. Bikubisch ist schärfer.
+HDR	HDR
+Needs HDR turned on in the system.	HDR muss im System eingeschaltet sein.
+HDR Brightness	HDR-Helligkeit
+How bright white is in HDR.	Wie hell Weiß in HDR ist.
+HUD Size	HUD-Größe
+The size of the HUD.	Die Größe des HUD.
+HUD Edge Distance	HUD-Randabstand
+How far the HUD stays from the screen's edges.	Wie weit das HUD vom Bildschirmrand entfernt bleibt.
+HUD Width	HUD-Breite
+Where the HUD sits on wide screens.	Wo das HUD auf breiten Bildschirmen sitzt.
+Menu Size	Menügröße
+The size of the menus.	Die Größe der Menüs.
+Cutscene Bars	Balken in Filmsequenzen
+Black bars in cutscenes. Automatic leaves them out on wide screens.	Schwarze Balken in Filmsequenzen. Automatisch lässt sie auf breiten Bildschirmen weg.
+Motion Blur	Bewegungsunschärfe
+Blurs fast movement.	Verwischt schnelle Bewegungen.
+Depth of Field	Tiefenunschärfe
+Blurs what is out of focus.	Verwischt, was außerhalb des Fokus liegt.
+Bloom	Bloom
+A glow around bright lights.	Ein Leuchten um helle Lichter.
+Vignette	Vignettierung
+Darker corners of the picture.	Dunklere Ecken des Bildes.
+Film Grain	Filmkörnigkeit
+Fine noise over the picture.	Feines Rauschen über dem Bild.
+Mouse Look	Umsehen mit der Maus
+The mouse turns the camera.	Die Maus dreht die Kamera.
+Mouse Sensitivity	Mausempfindlichkeit
+How fast the mouse turns the camera.	Wie schnell die Maus die Kamera dreht.
+Vertical Sensitivity	Vertikale Empfindlichkeit
+How fast the mouse turns the camera up and down.	Wie schnell die Maus die Kamera nach oben und unten dreht.
+Invert Mouse X	Maus X umkehren
+Moving the mouse right looks left.	Maus nach rechts blickt nach links.
+Invert Mouse Y	Maus Y umkehren
+Moving the mouse forward looks down.	Maus nach vorn blickt nach unten.
+Mouse in Menus	Maus in Menüs
+Left click selects. Right click goes back.	Linksklick wählt aus. Rechtsklick geht zurück.
+Button Prompts	Tastensymbole
+The buttons the menus show. Automatic follows the last device used.	Die Tasten in den Menüs. Automatisch folgt dem zuletzt benutzten Gerät.
+Vibration	Vibration
+How strongly the controller vibrates.	Wie stark der Controller vibriert.
+Stick Dead Zone	Stick-Totzone
+How far a worn stick may rest from its middle.	Wie weit ein abgenutzter Stick in Ruhe von der Mitte abweichen darf.
+Speaker Setup	Lautsprecher
+Automatic follows the audio device.	Automatisch folgt dem Audiogerät.
+Audio Device	Audiogerät
+The device that plays the sound.	Das Gerät für den Ton.
+Volume	Lautstärke
+How loud the whole game is.	Wie laut das ganze Spiel ist.
+Mute in Background	Stumm im Hintergrund
+Mutes the game while another window is in front.	Stumm, solange ein anderes Fenster vorn ist.
+Pause in Background	Pause im Hintergrund
+Pauses the game while another window is in front.	Pause, solange ein anderes Fenster vorn ist.
+Skip Intro Logos	Intro-Logos überspringen
+Starts at the title screen.	Startet beim Titelbildschirm.
+Performance Overlay	Leistungsanzeige
+Shows the frame rate and more in the corner.	Zeigt Bildrate und mehr in der Ecke.
+Save Backups	Spielstand-Sicherungen
+Keeps copies of your saves.	Bewahrt Kopien deiner Spielstände auf.
+Hidden Trophies	Verborgene Trophäen
+Shows the names of hidden trophies.	Zeigt die Namen verborgener Trophäen.
+Needs a restart.	Erfordert einen Neustart.
+# What they can be set to
+On	Ein
+Off	Aus
+Fast	Schnell
+Low	Niedrig
+High	Hoch
+Ultra	Ultra
+Custom	Benutzerdefiniert
+Custom...	Eigener Wert ...
+{} (Custom)	{} (eigener Wert)
+Automatic	Automatisch
+Unlimited	Unbegrenzt
+Display ({})	Bildschirm ({})
+Windowed	Fenstermodus
+Borderless	Randlos
+Fullscreen	Vollbild
+Black Bars	Schwarze Balken
+Stretch	Strecken
+Same as Desktop	Wie der Desktop
+Centred	Zentriert
+Full Width	Volle Breite
+Bicubic	Bikubisch
+Bilinear	Bilinear
+Sharp Pixels	Scharfe Pixel
+Game's Filter	Filter des Spiels
+{} % (Supersampling)	{} % (Supersampling)
+{} % (Native)	{} % (Nativ)
+{} % (Ultra Quality)	{} % (Ultra-Qualität)
+{} % (Quality)	{} % (Qualität)
+{} % (Balanced)	{} % (Ausbalanciert)
+{} % (Performance)	{} % (Leistung)
+{} % (Ultra Performance)	{} % (Ultra-Leistung)
+Keyboard & Mouse	Tastatur und Maus
+Stereo	Stereo
+{} Surround	{} Surround
+Enter a number from 20 to 1000.	Gib eine Zahl von 20 bis 1000 ein.
+# Actions, keys and buttons
+Action	Aktion
+Move Forward	Vorwärts
+Move Back	Rückwärts
+Move Left	Nach links
+Move Right	Nach rechts
+Walk (Hold)	Gehen (halten)
+Jump, Confirm	Springen, bestätigen
+Attack	Angriff
+Grab	Festhalten
+Aim	Zielen
+Call and Ride Agro	Agro rufen und reiten
+Roll, Back	Rollen, zurück
+Focus Camera	Kamerafokus
+Look at Colossus	Koloss ansehen
+Put Weapon Away	Waffe wegstecken
+D-pad Up	Steuerkreuz oben
+D-pad Down	Steuerkreuz unten
+D-pad Left	Steuerkreuz links
+D-pad Right	Steuerkreuz rechts
+Bow	Bogen
+Sword	Schwert
+Camera Up	Kamera hoch
+Camera Down	Kamera runter
+Camera Left	Kamera links
+Camera Right	Kamera rechts
+Pause, Back	Pause, zurück
+Pause	Pause
+World Map	Weltkarte
+Photo Mode	Fotomodus
+Free Camera	Freie Kamera
+Screenshot	Bildschirmfoto
+None	Keine
+Press a key...	Taste drücken ...
+Press a button...	Controllertaste drücken ...
+Left or right, then the new key. Escape keeps the old one.	Links oder rechts, dann die neue Taste. Escape behält die alte.
+Left or right, then the new button. Waiting keeps the old one.	Links oder rechts, dann die neue Controllertaste. Warten behält die alte.
+Press the new key for {}. Escape keeps the old one.	Drücke die neue Taste für {}. Escape behält die alte.
+Press the new button for {}. Escape keeps the old one.	Drücke die neue Controllertaste für {}. Escape behält die alte.
+All keys and buttons are back to default.	Alle Tasten und Knöpfe sind wieder auf Standard.
+Left Mouse Button	Linke Maustaste
+Right Mouse Button	Rechte Maustaste
+Middle Mouse Button	Mittlere Maustaste
+Mouse Button 4	Maustaste 4
+Mouse Button 5	Maustaste 5
+Wheel Up	Mausrad hoch
+Wheel Down	Mausrad runter
+Left Shift	Umschalt links
+Right Shift	Umschalt rechts
+Left Ctrl	Strg links
+Right Ctrl	Strg rechts
+Left Alt	Alt links
+Right Alt	Alt rechts
+Up Arrow	Pfeil hoch
+Down Arrow	Pfeil runter
+Left Arrow	Pfeil links
+Right Arrow	Pfeil rechts
+Left Stick Click	Linker Stick (drücken)
+Right Stick Click	Rechter Stick (drücken)
+Cross	Kreuz
+Circle	Kreis
+Square	Quadrat
+Triangle	Dreieck
+Touchpad	Touchpad
+Microphone	Mikrofon
+Share	Teilen
+# Saves
+Choose Save Folder	Speicherordner wählen
+The folder your saves are kept in.	Der Ordner, in dem deine Spielstände liegen.
+Open Save Folder	Speicherordner öffnen
+Shows your saves.	Zeigt deine Spielstände.
+Open Backup Folder	Sicherungsordner öffnen
+Shows the backups. Import one to go back to it.	Zeigt die Sicherungen. Importiere eine, um sie wiederherzustellen.
+Import PS4 Save	PS4-Spielstand importieren
+A decrypted PS4 save, or a backup, for the next start.	Ein entschlüsselter PS4-Spielstand oder eine Sicherung für den nächsten Start.
+Choose the folder for your saves.	Wähle den Ordner für deine Spielstände.
+Choose a decrypted PS4 save or a backup.	Wähle einen entschlüsselten PS4-Spielstand oder eine Sicherung.
+The saves are there already.	Die Spielstände sind schon dort.
+The saves in that folder are used from the next start on.	Ab dem nächsten Start werden die Spielstände in diesem Ordner verwendet.
+The saves in that folder are used from now on.	Ab jetzt werden die Spielstände in diesem Ordner verwendet.
+The saves were copied there.	Die Spielstände wurden dorthin kopiert.
+The saves can't be copied there.	Die Spielstände können nicht dorthin kopiert werden.
+The saves can't be copied there. {}	Spielstände nicht kopierbar. {}
+The saves can't be copied.	Die Spielstände können nicht kopiert werden.
+One save is imported at the next start.	Ein Spielstand wird beim nächsten Start importiert.
+{} saves are imported at the next start.	{} Spielstände werden beim nächsten Start importiert.
+There is no save in that folder.	In diesem Ordner ist kein Spielstand.
+There are too many folders in there. Choose one nearer to the saves.	Dort sind zu viele Ordner. Wähle einen, der näher an den Spielständen liegt.
+{} holds a save of another game.	{} enthält einen Spielstand eines anderen Spiels.
+{} is still encrypted. The port needs decrypted saves.	{} ist noch verschlüsselt. Der Port braucht entschlüsselte Spielstände.
+There is no saved data.	Es gibt keine gespeicherten Daten.
+Save the game?	Spiel speichern?
+Load this save?	Diesen Spielstand laden?
+Overwrite this save?	Diesen Spielstand überschreiben?
+There is no room on the disk for the save.	Auf dem Datenträger ist kein Platz für den Spielstand.
+The save is damaged.	Der Spielstand ist beschädigt.
+Saved.	Gespeichert.
+Loaded.	Geladen.
+The damaged save was deleted.	Der beschädigte Spielstand wurde gelöscht.
+The save was damaged. A new one was made.	Der Spielstand war beschädigt. Ein neuer wurde angelegt.
+The save is damaged. Restore its backup?	Der Spielstand ist beschädigt. Seine Sicherung wiederherstellen?
+There are too many saves.	Es gibt zu viele Spielstände.
+The save can't be used.	Der Spielstand kann nicht verwendet werden.
+# Achievements
+Trophy Names	Trophäennamen
+Choose the folder with your decrypted trophy files.	Wähle den Ordner mit deinen entschlüsselten Trophäendateien.
+There is no TROPCONF.SFM in that folder.	In diesem Ordner ist keine TROPCONF.SFM.
+These files are still encrypted.	Diese Dateien sind noch verschlüsselt.
+The files can't be read.	Die Dateien sind nicht lesbar.
+The files can't be copied.	Die Dateien können nicht kopiert werden.
+The trophies have their names from the next start on.	Ab dem nächsten Start haben die Trophäen ihre Namen.
+Trophy {}	Trophäe {}
+Its name needs your decrypted trophy files.	Für den Namen sind deine entschlüsselten Trophäendateien nötig.
+Hidden Trophy	Verborgene Trophäe
+Its name shows once you earn it.	Der Name erscheint, sobald du sie erhältst.
+Locked	Gesperrt
+Unlocked	Freigeschaltet
+Trophy Earned	Trophäe erhalten
+Platinum Trophy Earned	Platin-Trophäe erhalten
+Gold Trophy Earned	Gold-Trophäe erhalten
+Silver Trophy Earned	Silber-Trophäe erhalten
+Bronze Trophy Earned	Bronze-Trophäe erhalten
+Platinum	Platin
+Gold	Gold
+Silver	Silber
+Bronze	Bronze
+# What the port says over the game
+Quit Game	Spiel beenden
+Preparing the game for this PC, {} %	Vorbereitung für diesen PC, {} %
+This is needed once after an update.	Das ist nach einem Update einmal nötig.
+{} can't be used here.	{} kann hier nicht verwendet werden.
+The game's own filter takes its place.	Stattdessen wird der Filter des Spiels verwendet.
+Keys	Tasten
+The keys can't be saved now.	Die Tasten können gerade nicht gespeichert werden.
+This is another version of the game.	Das ist eine andere Version des Spiels.
+Some PC settings may not work.	Manche PC-Einstellungen funktionieren vielleicht nicht.
+Something went wrong, error {}.	Etwas ist schiefgelaufen, Fehler {}.
+# Starting, and how the game ended
+Choose the folder of the game.	Wähle den Ordner des Spiels.
+The game didn't end properly last time.	Das Spiel endete zuletzt nicht richtig.
+Start once with default settings?	Einmal mit Standardeinstellungen starten?
+The game was ended from outside.	Das Spiel wurde von außen beendet.
+The game was started in a way it doesn't know.	Das Spiel wurde auf unbekannte Weise gestartet.
+The graphics card stopped answering. A current driver may help.	Die Grafikkarte reagiert nicht mehr. Ein aktueller Treiber kann helfen.
+The game is already running.	Das Spiel läuft bereits.
+The game's files weren't found.	Die Spieldateien wurden nicht gefunden.
+The game's files aren't right.	Die Spieldateien stimmen nicht.
+The port needs the European version 1.01, CUSA08809.	Der Port braucht die europäische Version 1.01, CUSA08809.
+The game couldn't start. A current graphics driver may help.	Das Spiel konnte nicht starten. Ein aktueller Grafiktreiber kann helfen.
+The port can't write to its folder. The disk may be full.	Der Port kann nicht in seinen Ordner schreiben. Vielleicht ist der Datenträger voll.
+Another program is in the way of the game. Close overlays and try again.	Ein anderes Programm stört das Spiel. Overlays schließen und neu versuchen.
+This PC's processor is too old for the game.	Der Prozessor dieses PCs ist zu alt für das Spiel.
+The PC ran out of memory. Close other programs and try again.	Der PC hat zu wenig Speicher. Andere Programme schließen und neu versuchen.
+The game couldn't start. The logs show why.	Das Spiel konnte nicht starten. Die Protokolle zeigen, warum.
+The game stopped because of a fault.	Das Spiel wurde wegen eines Fehlers beendet.
+# The game's files
+The game's files are fine.	Die Spieldateien sind in Ordnung.
+The game's files are complete and undamaged.	Die Spieldateien sind vollständig und unbeschädigt.
+There is no game in that folder.	In diesem Ordner ist kein Spiel.
+This is version {}. The port needs 1.01.	Das ist Version {}. Der Port braucht 1.01.
+This is {} ({}). The port needs the European version CUSA08809.	Das ist {} ({}). Der Port braucht die europäische Version CUSA08809.
+{} is missing.	{} fehlt.
+{} is missing. Trophies have no pictures without it.	{} fehlt. Ohne diese Datei haben Trophäen keine Bilder.
+{} is damaged. Copy it again.	{} ist beschädigt. Kopiere die Datei noch einmal.
+{} is still encrypted. The port needs decrypted files.	{} ist noch verschlüsselt. Der Port braucht entschlüsselte Dateien.
+{} is from another version, or was changed.	{} stammt aus einer anderen Version oder wurde verändert.
+# The launcher
+Play	Spielen
+Reset settings	Einstellungen zurücksetzen
+Open logs	Protokolle öffnen
+Uninstall	Deinstallieren
+Update	Aktualisieren
+Undo Update	Update rückgängig
+Join the Discord	Zum Discord
+Game Folder	Spielordner
+Choose...	Wählen ...
+Open	Öffnen
+Choose the folder with your own copy of the game, decrypted, version 1.01, CUSA08809.	Wähle den Ordner mit deiner eigenen Kopie des Spiels, entschlüsselt, Version 1.01, CUSA08809.
+Check Every File	Alle Dateien prüfen
+Checking the game's files, {} %	Spieldateien werden geprüft, {} %
+The game is in the folder of an older version.	Das Spiel liegt im Ordner einer älteren Version des Ports.
+Move It Here	Hierher verschieben
+The game can't be moved. {}	Verschieben nicht möglich. {}
+Safe Mode	Abgesicherter Modus
+Starts once with default settings.	Startet einmal mit Standardeinstellungen.
+Check for Updates	Nach Updates suchen
+Looks for a new version at every start.	Sucht bei jedem Start nach einer neuen Version.
+Desktop Shortcut	Desktop-Verknüpfung
+Start Menu Shortcut	Startmenü-Verknüpfung
+Menu Entry	Menüeintrag
+There is no place for it here.	Auf diesem System gibt es keinen Ort dafür.
+Finding the settings that suit this PC...	Passende Einstellungen suchen ...
+The settings suit this PC.	Die Einstellungen passen zu diesem PC.
+The settings can't be read. {}	Einstellungen nicht lesbar. {}
+The settings can't be read now.	Die Einstellungen sind gerade nicht lesbar.
+The settings can't be written. {}	Einstellungen nicht gesichert. {}
+Put all settings and keys back to default?	Alle Einstellungen und Tasten auf Standard zurücksetzen?
+All settings are back to default.	Alle Einstellungen sind wieder auf Standard.
+Reset	Zurücksetzen
+Cancel	Abbrechen
+Save Folder	Speicherordner
+Default	Standard
+Backup	Sicherung
+Place	Ort
+There is no backup yet.	Es gibt noch keine Sicherung.
+While Playing	Beim Spielen
+By Hand	Von Hand
+Before an Import	Vor dem Import
+Before a Restore	Vor dem Wiederherstellen
+Restore	Wiederherstellen
+Back Up Now	Jetzt sichern
+All saves are backed up.	Alle Spielstände sind gesichert.
+There are no saves yet.	Es gibt noch keine Spielstände.
+The backup is back. What it replaced was backed up.	Die Sicherung ist wiederhergestellt. Was sie ersetzt hat, wurde gesichert.
+The backup can't be put back. {}	Wiederherstellen nicht möglich. {}
+Import these saves? The ones they replace are backed up first.	Diese Spielstände importieren? Die ersetzten werden vorher gesichert.
+Import	Importieren
+One save was imported.	Ein Spielstand wurde importiert.
+{} saves were imported.	{} Spielstände wurden importiert.
+Not all saves could be imported. {}	Nicht alles wurde importiert. {}
+The game is running.	Das Spiel läuft.
+The launcher can't open its window. {}	Launcher öffnet sich nicht. {}
+The game didn't end properly last time. Safe Mode may help.	Das Spiel endete zuletzt nicht richtig. Abgesicherter Modus kann helfen.
+The game can't be started. {}	Spiel kann nicht starten. {}
+There are no logs yet.	Noch gibt es keine Protokolle.
+Close	Schließen
+OK	OK
+DLSS needs a file from NVIDIA.	DLSS braucht eine Datei von NVIDIA.
+Download DLSS	DLSS herunterladen
+Download NVIDIA's DLSS file, 59 MB? With it you accept NVIDIA's license.	Die DLSS-Datei von NVIDIA herunterladen, 59 MB? Damit akzeptierst du die Lizenz von NVIDIA.
+Download	Herunterladen
+Read the License	Lizenz lesen
+Downloading DLSS, {} %	DLSS wird geladen, {} %
+DLSS is ready. Choose it under Anti-Aliasing.	DLSS ist bereit. Wähle es unter Kantenglättung.
+Remove the port from this PC? The game's files stay.	Den Port von diesem PC entfernen? Die Spieldateien bleiben.
+Delete saves too	Auch Spielstände löschen
+The port is removed.	Der Port ist entfernt.
+The port is removed. Delete what is left by hand. {}	Der Port ist entfernt. Den Rest bitte von Hand löschen. {}
+The settings and saves of the earlier version are here.	Einstellungen und Spielstände der früheren Version wurden übernommen.
+Not all of the earlier version could be taken over. It is still there.	Nicht alles aus der früheren Version konnte übernommen werden. Sie ist noch da.
+Version {} is out.	Version {} ist da.
+Downloading version {}, {} %	Version {} wird geladen, {} %
+Installing...	Wird installiert ...
+Version {} is installed.	Version {} ist installiert.
+The update was interrupted. The old version is back.	Das Update wurde unterbrochen. Die alte Version ist zurück.
+The new version didn't start. The old one is back.	Die neue Version startete nicht. Die alte ist zurück.
+Close the game first.	Schließe zuerst das Spiel.
+The download stopped. {}	Der Download wurde abgebrochen. {}
+The download isn't right. Nothing was changed.	Der Download stimmt nicht. Nichts wurde geändert.
+The download is damaged. Nothing was changed.	Der Download ist beschädigt. Nichts wurde geändert.
+The download holds another version. Nothing was changed.	Der Download enthält eine andere Version. Nichts wurde geändert.
+The disk can't take the update. {}	Datenträger verhindert Update. {}
+The folder can't be written to. {}	Ordner nicht beschreibbar. {}
+{} can't be replaced. {}	{} kann nicht ersetzt werden. {}

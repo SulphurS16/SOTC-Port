@@ -1,0 +1,424 @@
+# The port's own texts, as the word lists of the other languages have them on their left side (words.rs; a test holds them against this list, `tools/texts.py` looks for texts that aren't in it).
+# Short, and without colons and semicolons, in every language. {} stands for what changes: a number, a name, a folder.
+# Pages
+Display	Visning
+Graphics	Grafik
+Image	Bild
+Effects	Effekter
+Controls	Kontroller
+Keyboard and Mouse	Tangentbord och mus
+Controller	Handkontroll
+Keys and Buttons	Tangenter och knappar
+General	Allmänt
+Saves	Sparfiler
+Achievements	Prestationer
+Game	Spel
+Frame rate, resolution, screen and window.	Bildfrekvens, upplösning, skärm och fönster.
+Quality, detail, shadows and the camera.	Kvalitet, detaljer, skuggor och kamera.
+Anti-aliasing, upscaling, HDR, HUD and menus.	Kantutjämning, uppskalning, HDR, HUD och menyer.
+Blur, glow and other effects.	Oskärpa, sken och andra effekter.
+The mouse, and a key for each action.	Musen och en tangent för varje handling.
+Vibration, sticks, and a button for each action.	Vibration, spakar och en knapp för varje handling.
+Sound, logos and the performance overlay.	Ljud, loggor och prestandaöverlägg.
+The save folder, backups and import.	Sparmappen, säkerhetskopior och import.
+The trophies you have and those to come.	Troféerna du har och de som återstår.
+# Settings and what they are for
+Frame Rate Limit	Gräns för bildfrekvens
+The most frames per second.	Högsta antal bilder per sekund.
+V-Sync	V-Sync
+Stops tearing. Off has the least delay.	Stoppar bildrivning. Av ger minst fördröjning.
+Low Latency	Låg latens
+Starts each frame as late as possible for faster response.	Börjar varje bild så sent som möjligt för snabbare respons.
+Frames In Between	Mellanbilder
+Draws more frames for smoother motion when the card has time.	Ritar fler bilder för mjukare rörelser när kortet hinner.
+Resolution	Upplösning
+The size of the picture.	Bildens storlek.
+Aspect Ratio	Bildförhållande
+The shape of the picture.	Bildens form.
+Window Mode	Fönsterläge
+Alt+Enter switches between a window and the whole screen.	Alt+Enter växlar mellan fönster och helskärm.
+Monitor	Skärm
+The screen the game is on.	Skärmen som spelet visas på.
+Refresh Rate	Uppdateringsfrekvens
+The screen's rate in fullscreen.	Skärmens frekvens i helskärm.
+Window Size	Fönsterstorlek
+The size of the window.	Fönstrets storlek.
+Image Fit	Bildanpassning
+How the picture fits a window of another shape.	Hur bilden passar ett fönster med annan form.
+Quality Preset	Kvalitetsförval
+Sets detail, shadows, foliage and filtering together.	Ställer in detaljer, skuggor, vegetation och filtrering på en gång.
+Detail Distance	Detaljavstånd
+How far away models keep their detail.	Hur långt bort modeller behåller detaljer.
+Shadow Distance	Skuggavstånd
+How far away the sun's shadows reach.	Hur långt solens skuggor når.
+Shadow Quality	Skuggkvalitet
+How sharp the sun's shadows are.	Hur skarpa solens skuggor är.
+Foliage Distance	Vegetationsavstånd
+How far away grass and small plants grow.	Hur långt bort gräs och små växter visas.
+Texture Filtering	Texturfiltrering
+Keeps textures sharp at an angle.	Håller texturer skarpa i vinkel.
+Texture Memory	Texturminne
+How much video memory textures may use.	Hur mycket grafikminne texturer får använda.
+Field of View	Synfält
+How much you see at once.	Hur mycket du ser på en gång.
+Camera Distance	Kameraavstånd
+How far the camera stays behind Wander.	Hur långt kameran håller sig bakom Wander.
+Anti-Aliasing	Kantutjämning
+Smooths edges. DLSS, FSR and XeSS also upscale at a lower Render Scale.	Jämnar kanter. DLSS, FSR och XeSS skalar även upp vid lägre renderingsskala.
+Render Scale	Renderingsskala
+Lower is faster. Higher is smoother.	Lägre är snabbare. Högre är mjukare.
+Sharpening	Skärpning
+Makes the picture crisper.	Gör bilden skarpare.
+Window Scaling	Fönsterskalning
+How the picture is enlarged to the window. Bicubic is sharper.	Hur bilden förstoras till fönstret. Bikubisk är skarpare.
+HDR	HDR
+Needs HDR turned on in the system.	Kräver att HDR är på i systemet.
+HDR Brightness	HDR-ljusstyrka
+How bright white is in HDR.	Hur ljust vitt är i HDR.
+HUD Size	HUD-storlek
+The size of the HUD.	Storleken på HUD.
+HUD Edge Distance	HUD-kantavstånd
+How far the HUD stays from the screen's edges.	Hur långt HUD hålls från skärmens kanter.
+HUD Width	HUD-bredd
+Where the HUD sits on wide screens.	Var HUD ligger på breda skärmar.
+Menu Size	Menystorlek
+The size of the menus.	Menyernas storlek.
+Cutscene Bars	Svarta fält i filmsekvenser
+Black bars in cutscenes. Automatic leaves them out on wide screens.	Svarta fält i filmsekvenser. Automatiskt utelämnar dem på breda skärmar.
+Motion Blur	Rörelseoskärpa
+Blurs fast movement.	Gör snabba rörelser oskarpa.
+Depth of Field	Skärpedjup
+Blurs what is out of focus.	Gör det som är ur fokus oskarpt.
+Bloom	Bloom
+A glow around bright lights.	Ett sken kring starka ljus.
+Vignette	Vinjettering
+Darker corners of the picture.	Mörkare hörn i bilden.
+Film Grain	Grynig film
+Fine noise over the picture.	Finkornigt brus över bilden.
+Mouse Look	Musstyrd kamera
+The mouse turns the camera.	Musen vrider kameran.
+Mouse Sensitivity	Muskänslighet
+How fast the mouse turns the camera.	Hur snabbt musen vrider kameran.
+Vertical Sensitivity	Vertikal känslighet
+How fast the mouse turns the camera up and down.	Hur snabbt musen vrider kameran upp och ner.
+Invert Mouse X	Invertera mus X
+Moving the mouse right looks left.	Musen åt höger tittar åt vänster.
+Invert Mouse Y	Invertera mus Y
+Moving the mouse forward looks down.	Musen framåt tittar neråt.
+Mouse in Menus	Mus i menyer
+Left click selects. Right click goes back.	Vänsterklick väljer. Högerklick går tillbaka.
+Button Prompts	Knappsymboler
+The buttons the menus show. Automatic follows the last device used.	Knapparna i menyerna. Automatiskt följer den senast använda enheten.
+Vibration	Vibration
+How strongly the controller vibrates.	Hur kraftigt handkontrollen vibrerar.
+Stick Dead Zone	Dödzon för spakar
+How far a worn stick may rest from its middle.	Hur långt från mitten en sliten spak får vila.
+Speaker Setup	Högtalaruppsättning
+Automatic follows the audio device.	Automatiskt följer ljudenheten.
+Audio Device	Ljudenhet
+The device that plays the sound.	Enheten som spelar upp ljudet.
+Volume	Volym
+How loud the whole game is.	Spelets totala volym.
+Mute in Background	Tyst i bakgrunden
+Mutes the game while another window is in front.	Tyst när ett annat fönster är överst.
+Pause in Background	Pausa i bakgrunden
+Pauses the game while another window is in front.	Pausar när ett annat fönster är överst.
+Skip Intro Logos	Hoppa över introloggor
+Starts at the title screen.	Startar vid titelskärmen.
+Performance Overlay	Prestandaöverlägg
+Shows the frame rate and more in the corner.	Visar bildfrekvens med mera i hörnet.
+Save Backups	Säkerhetskopior av sparfiler
+Keeps copies of your saves.	Behåller kopior av dina sparfiler.
+Hidden Trophies	Dolda troféer
+Shows the names of hidden trophies.	Visar namnen på dolda troféer.
+Needs a restart.	Kräver omstart.
+# What they can be set to
+On	På
+Off	Av
+Fast	Snabb
+Low	Låg
+High	Hög
+Ultra	Ultra
+Custom	Anpassad
+Custom...	Anpassad ...
+{} (Custom)	{} (anpassad)
+Automatic	Automatiskt
+Unlimited	Obegränsad
+Display ({})	Skärmens ({})
+Windowed	I fönster
+Borderless	Kantlöst
+Fullscreen	Helskärm
+Black Bars	Svarta fält
+Stretch	Sträck ut
+Same as Desktop	Som skrivbordet
+Centred	Centrerad
+Full Width	Full bredd
+Bicubic	Bikubisk
+Bilinear	Bilinjär
+Sharp Pixels	Skarpa pixlar
+Game's Filter	Spelets filter
+{} % (Supersampling)	{} % (supersampling)
+{} % (Native)	{} % (inbyggd)
+{} % (Ultra Quality)	{} % (ultrakvalitet)
+{} % (Quality)	{} % (kvalitet)
+{} % (Balanced)	{} % (balanserad)
+{} % (Performance)	{} % (prestanda)
+{} % (Ultra Performance)	{} % (ultraprestanda)
+Keyboard & Mouse	Tangentbord och mus
+Stereo	Stereo
+{} Surround	{} surround
+Enter a number from 20 to 1000.	Ange ett tal från 20 till 1000.
+# Actions, keys and buttons
+Action	Handling
+Move Forward	Gå framåt
+Move Back	Gå bakåt
+Move Left	Gå åt vänster
+Move Right	Gå åt höger
+Walk (Hold)	Gå långsamt (håll)
+Jump, Confirm	Hoppa, bekräfta
+Attack	Attackera
+Grab	Greppa
+Aim	Sikta
+Call and Ride Agro	Kalla på Agro och rid
+Roll, Back	Rulla, tillbaka
+Focus Camera	Kamerafokus
+Look at Colossus	Titta på kolossen
+Put Weapon Away	Lägg undan vapnet
+D-pad Up	Styrkors upp
+D-pad Down	Styrkors ner
+D-pad Left	Styrkors vänster
+D-pad Right	Styrkors höger
+Bow	Pilbåge
+Sword	Svärd
+Camera Up	Kamera upp
+Camera Down	Kamera ner
+Camera Left	Kamera vänster
+Camera Right	Kamera höger
+Pause, Back	Paus, tillbaka
+Pause	Paus
+World Map	Världskarta
+Photo Mode	Fotoläge
+Free Camera	Fri kamera
+Screenshot	Skärmbild
+None	Ingen
+Press a key...	Tryck på en tangent ...
+Press a button...	Tryck på en knapp ...
+Left or right, then the new key. Escape keeps the old one.	Tryck vänster eller höger och sedan den nya tangenten. Escape behåller den gamla.
+Left or right, then the new button. Waiting keeps the old one.	Tryck vänster eller höger och sedan den nya knappen. Vänta för att behålla den gamla.
+Press the new key for {}. Escape keeps the old one.	Tryck på den nya tangenten för {}. Escape behåller den gamla.
+Press the new button for {}. Escape keeps the old one.	Tryck på den nya knappen för {}. Escape behåller den gamla.
+All keys and buttons are back to default.	Alla tangenter och knappar är återställda.
+Left Mouse Button	Vänster musknapp
+Right Mouse Button	Höger musknapp
+Middle Mouse Button	Mittre musknapp
+Mouse Button 4	Musknapp 4
+Mouse Button 5	Musknapp 5
+Wheel Up	Mushjul upp
+Wheel Down	Mushjul ner
+Left Shift	Vänster Shift
+Right Shift	Höger Shift
+Left Ctrl	Vänster Ctrl
+Right Ctrl	Höger Ctrl
+Left Alt	Vänster Alt
+Right Alt	Höger Alt
+Up Arrow	Pil upp
+Down Arrow	Pil ner
+Left Arrow	Pil vänster
+Right Arrow	Pil höger
+Left Stick Click	Klick på vänster spak
+Right Stick Click	Klick på höger spak
+Cross	Kryss
+Circle	Cirkel
+Square	Fyrkant
+Triangle	Triangel
+Touchpad	Styrplatta
+Microphone	Mikrofon
+Share	Dela
+# Saves
+Choose Save Folder	Välj sparmapp
+The folder your saves are kept in.	Mappen som dina sparfiler ligger i.
+Open Save Folder	Öppna sparmapp
+Shows your saves.	Visar dina sparfiler.
+Open Backup Folder	Öppna mapp med säkerhetskopior
+Shows the backups. Import one to go back to it.	Visar säkerhetskopiorna. Importera en för att gå tillbaka till den.
+Import PS4 Save	Importera PS4-sparfil
+A decrypted PS4 save, or a backup, for the next start.	En dekrypterad PS4-sparfil eller en säkerhetskopia till nästa start.
+Choose the folder for your saves.	Välj mappen för dina sparfiler.
+Choose a decrypted PS4 save or a backup.	Välj en dekrypterad PS4-sparfil eller en säkerhetskopia.
+The saves are there already.	Sparfilerna finns redan där.
+The saves in that folder are used from the next start on.	Sparfilerna i den mappen används från och med nästa start.
+The saves in that folder are used from now on.	Sparfilerna i den mappen används från och med nu.
+The saves were copied there.	Sparfilerna kopierades dit.
+The saves can't be copied there.	Sparfilerna kan inte kopieras dit.
+The saves can't be copied there. {}	Kan inte kopiera sparfiler dit. {}
+The saves can't be copied.	Sparfilerna kan inte kopieras.
+One save is imported at the next start.	En sparfil importeras vid nästa start.
+{} saves are imported at the next start.	{} sparfiler importeras vid nästa start.
+There is no save in that folder.	Det finns ingen sparfil i den mappen.
+There are too many folders in there. Choose one nearer to the saves.	Det finns för många mappar där. Välj en som ligger närmare sparfilerna.
+{} holds a save of another game.	{} innehåller en sparfil från ett annat spel.
+{} is still encrypted. The port needs decrypted saves.	{} är fortfarande krypterad. Porten kräver dekrypterade sparfiler.
+There is no saved data.	Det finns inga sparade data.
+Save the game?	Spara spelet?
+Load this save?	Ladda den här sparfilen?
+Overwrite this save?	Skriva över den här sparfilen?
+There is no room on the disk for the save.	Det finns inte plats på disken för att spara spelet.
+The save is damaged.	Sparfilen är skadad.
+Saved.	Sparat.
+Loaded.	Laddat.
+The damaged save was deleted.	Den skadade sparfilen raderades.
+The save was damaged. A new one was made.	Sparfilen var skadad. En ny skapades.
+The save is damaged. Restore its backup?	Sparfilen är skadad. Återställa säkerhetskopian?
+There are too many saves.	Det finns för många sparfiler.
+The save can't be used.	Sparfilen kan inte användas.
+# Achievements
+Trophy Names	Trofénamn
+Choose the folder with your decrypted trophy files.	Välj mappen med dina dekrypterade troféfiler.
+There is no TROPCONF.SFM in that folder.	Det finns ingen TROPCONF.SFM i den mappen.
+These files are still encrypted.	De här filerna är fortfarande krypterade.
+The files can't be read.	Filerna kan inte läsas.
+The files can't be copied.	Filerna kan inte kopieras.
+The trophies have their names from the next start on.	Troféerna får sina namn vid nästa start.
+Trophy {}	Trofé {}
+Its name needs your decrypted trophy files.	Namnet kräver dina dekrypterade troféfiler.
+Hidden Trophy	Dold trofé
+Its name shows once you earn it.	Namnet visas när du har vunnit den.
+Locked	Låst
+Unlocked	Upplåst
+Trophy Earned	Trofé vunnen
+Platinum Trophy Earned	Platinatrofé vunnen
+Gold Trophy Earned	Guldtrofé vunnen
+Silver Trophy Earned	Silvertrofé vunnen
+Bronze Trophy Earned	Bronstrofé vunnen
+Platinum	Platina
+Gold	Guld
+Silver	Silver
+Bronze	Brons
+# What the port says over the game
+Quit Game	Avsluta spelet
+Preparing the game for this PC, {} %	Förbereder spelet för datorn, {} %
+This is needed once after an update.	Det behövs bara en gång efter en uppdatering.
+{} can't be used here.	{} kan inte användas här.
+The game's own filter takes its place.	Spelets eget filter används i stället.
+Keys	Tangenter
+The keys can't be saved now.	Tangenterna kan inte sparas just nu.
+This is another version of the game.	Det här är en annan version av spelet.
+Some PC settings may not work.	Vissa PC-inställningar kanske inte fungerar.
+Something went wrong, error {}.	Något gick fel, felkod {}.
+# Starting, and how the game ended
+Choose the folder of the game.	Välj spelmappen.
+The game didn't end properly last time.	Spelet avslutades inte rätt förra gången.
+Start once with default settings?	Starta en gång med standardinställningar?
+The game was ended from outside.	Spelet avslutades utifrån.
+The game was started in a way it doesn't know.	Spelet startades på ett okänt sätt.
+The graphics card stopped answering. A current driver may help.	Grafikkortet slutade svara. En aktuell drivrutin kan hjälpa.
+The game is already running.	Spelet körs redan.
+The game's files weren't found.	Spelets filer hittades inte.
+The game's files aren't right.	Spelets filer stämmer inte.
+The port needs the European version 1.01, CUSA08809.	Porten kräver den europeiska versionen 1.01, CUSA08809.
+The game couldn't start. A current graphics driver may help.	Spelet kunde inte starta. En aktuell grafikdrivrutin kan hjälpa.
+The port can't write to its folder. The disk may be full.	Porten kan inte skriva till sin mapp. Disken kan vara full.
+Another program is in the way of the game. Close overlays and try again.	Ett annat program är i vägen. Stäng överlägg och försök igen.
+This PC's processor is too old for the game.	Datorns processor är för gammal för spelet.
+The PC ran out of memory. Close other programs and try again.	Datorn fick slut på minne. Stäng andra program och försök igen.
+The game couldn't start. The logs show why.	Spelet kunde inte starta. Loggarna visar varför.
+The game stopped because of a fault.	Spelet stoppade på grund av ett fel.
+# The game's files
+The game's files are fine.	Spelets filer är i ordning.
+The game's files are complete and undamaged.	Spelets filer är kompletta och oskadade.
+There is no game in that folder.	Det finns inget spel i den mappen.
+This is version {}. The port needs 1.01.	Det här är version {}. Porten kräver 1.01.
+This is {} ({}). The port needs the European version CUSA08809.	Det här är {} ({}). Porten kräver den europeiska versionen CUSA08809.
+{} is missing.	{} saknas.
+{} is missing. Trophies have no pictures without it.	{} saknas. Utan den har troféerna inga bilder.
+{} is damaged. Copy it again.	{} är skadad. Kopiera den igen.
+{} is still encrypted. The port needs decrypted files.	{} är fortfarande krypterad. Porten kräver dekrypterade filer.
+{} is from another version, or was changed.	{} är från en annan version eller har ändrats.
+# The launcher
+Play	Spela
+Reset settings	Återställ inställningar
+Open logs	Öppna loggar
+Uninstall	Avinstallera
+Update	Uppdatera
+Undo Update	Ångra uppdatering
+Join the Discord	Gå med i Discord
+Game Folder	Spelmapp
+Choose...	Välj ...
+Open	Öppna
+Choose the folder with your own copy of the game, decrypted, version 1.01, CUSA08809.	Välj mappen med din egen kopia av spelet, dekrypterad, version 1.01, CUSA08809.
+Check Every File	Kontrollera alla filer
+Checking the game's files, {} %	Kontrollerar spelets filer, {} %
+The game is in the folder of an older version.	Spelet ligger i mappen för en äldre version av porten.
+Move It Here	Flytta hit det
+The game can't be moved. {}	Spelet kan inte flyttas. {}
+Safe Mode	Felsäkert läge
+Starts once with default settings.	Startar en gång med standardinställningar.
+Check for Updates	Sök efter uppdateringar
+Looks for a new version at every start.	Letar efter en ny version vid varje start.
+Desktop Shortcut	Genväg på skrivbordet
+Start Menu Shortcut	Genväg i Startmenyn
+Menu Entry	Menypost
+There is no place for it here.	Här finns ingen plats för den.
+Finding the settings that suit this PC...	Letar upp inställningar som passar datorn ...
+The settings suit this PC.	Inställningarna passar datorn.
+The settings can't be read. {}	Inställningarna kan inte läsas. {}
+The settings can't be read now.	Inställningarna kan inte läsas just nu.
+The settings can't be written. {}	Inställningarna sparades inte. {}
+Put all settings and keys back to default?	Återställa alla inställningar och tangenter till standard?
+All settings are back to default.	Alla inställningar är återställda till standard.
+Reset	Återställ
+Cancel	Avbryt
+Save Folder	Sparmapp
+Default	Standard
+Backup	Säkerhetskopia
+Place	Plats
+There is no backup yet.	Det finns ingen säkerhetskopia än.
+While Playing	Under spel
+By Hand	Manuellt
+Before an Import	Före import
+Before a Restore	Före återställning
+Restore	Återställ
+Back Up Now	Säkerhetskopiera nu
+All saves are backed up.	Alla sparfiler är säkerhetskopierade.
+There are no saves yet.	Det finns inga sparfiler än.
+The backup is back. What it replaced was backed up.	Säkerhetskopian är återställd. Det den ersatte är säkerhetskopierat.
+The backup can't be put back. {}	Kopian kan inte återställas. {}
+Import these saves? The ones they replace are backed up first.	Importera de här sparfilerna? De som ersätts säkerhetskopieras först.
+Import	Importera
+One save was imported.	En sparfil importerades.
+{} saves were imported.	{} sparfiler importerades.
+Not all saves could be imported. {}	Allt kunde inte importeras. {}
+The game is running.	Spelet körs.
+The launcher can't open its window. {}	Launcherns fönster öppnas inte. {}
+The game didn't end properly last time. Safe Mode may help.	Spelet avslutades inte rätt förra gången. Felsäkert läge kan hjälpa.
+The game can't be started. {}	Spelet kan inte startas. {}
+There are no logs yet.	Det finns inga loggar än.
+Close	Stäng
+OK	OK
+DLSS needs a file from NVIDIA.	DLSS kräver en fil från NVIDIA.
+Download DLSS	Ladda ner DLSS
+Download NVIDIA's DLSS file, 59 MB? With it you accept NVIDIA's license.	Ladda ner NVIDIAs DLSS-fil, 59 MB? Därmed godkänner du NVIDIAs licens.
+Download	Ladda ner
+Read the License	Läs licensen
+Downloading DLSS, {} %	Laddar ner DLSS, {} %
+DLSS is ready. Choose it under Anti-Aliasing.	DLSS är klart. Välj det under Kantutjämning.
+Remove the port from this PC? The game's files stay.	Ta bort porten från datorn? Spelets filer finns kvar.
+Delete saves too	Radera även sparfiler
+The port is removed.	Porten är borttagen.
+The port is removed. Delete what is left by hand. {}	Porten är borttagen. Radera det som är kvar för hand. {}
+The settings and saves of the earlier version are here.	Inställningar och sparfiler från den tidigare versionen är överförda.
+Not all of the earlier version could be taken over. It is still there.	Allt från den tidigare versionen kunde inte överföras. Den finns kvar.
+Version {} is out.	Version {} är ute.
+Downloading version {}, {} %	Laddar ner version {}, {} %
+Installing...	Installerar ...
+Version {} is installed.	Version {} är installerad.
+The update was interrupted. The old version is back.	Uppdateringen avbröts. Den gamla versionen är tillbaka.
+The new version didn't start. The old one is back.	Den nya versionen startade inte. Den gamla är tillbaka.
+Close the game first.	Stäng spelet först.
+The download stopped. {}	Nedladdningen stoppades. {}
+The download isn't right. Nothing was changed.	Nedladdningen är inte rätt. Inget ändrades.
+The download is damaged. Nothing was changed.	Nedladdningen är skadad. Inget ändrades.
+The download holds another version. Nothing was changed.	Nedladdningen innehåller en annan version. Inget ändrades.
+The disk can't take the update. {}	Disken nekar uppdateringen. {}
+The folder can't be written to. {}	Kan inte skriva till mappen. {}
+{} can't be replaced. {}	{} kan inte ersättas. {}

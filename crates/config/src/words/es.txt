@@ -43,7 +43,7 @@ Refresh Rate	Frecuencia de actualización
 The screen's rate in fullscreen.	La frecuencia de la pantalla en pantalla completa.
 Window Size	Tamaño de la ventana
 The size of the window.	El tamaño de la ventana.
-Image Shape	Forma de la imagen
+Image Fit	Ajuste de imagen
 How the picture fits a window of another shape.	Cómo encaja la imagen en una ventana de otra forma.
 Quality Preset	Ajuste de calidad
 Sets detail, shadows, foliage and filtering together.	Ajusta a la vez detalle, sombras, vegetación y filtrado.

@@ -43,7 +43,7 @@ Refresh Rate	Yenileme Hızı
 The screen's rate in fullscreen.	Tam ekranda ekranın yenileme hızı.
 Window Size	Pencere Boyutu
 The size of the window.	Pencerenin boyutu.
-Image Shape	Görüntü Oranı
+Image Fit	Görüntü Sığdırma
 How the picture fits a window of another shape.	Görüntünün farklı oranlı pencereye nasıl sığdığı.
 Quality Preset	Kalite Ön Ayarı
 Sets detail, shadows, foliage and filtering together.	Ayrıntı, gölge, bitki örtüsü ve filtrelemeyi birlikte ayarlar.

@@ -43,7 +43,7 @@ Refresh Rate	Частота обновления
 The screen's rate in fullscreen.	Частота обновления экрана в полноэкранном режиме.
 Window Size	Размер окна
 The size of the window.	Размер окна игры.
-Image Shape	Форма изображения
+Image Fit	Подгонка изображения
 How the picture fits a window of another shape.	Картинка в окне другой формы.
 Quality Preset	Общее качество
 Sets detail, shadows, foliage and filtering together.	Задает сразу детализацию, тени, растительность и фильтрацию.
