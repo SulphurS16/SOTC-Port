@@ -46,8 +46,10 @@ mod patch;
 mod pcmenu;
 mod photo;
 mod picture;
+mod playing;
 mod png;
 mod prompts;
+mod shares;
 mod sse4a;
 mod testrun;
 mod thread;
@@ -479,540 +481,545 @@ fn poll_control(path: &Path, offset: &mut u64) {
     }
     let Some(end) = buf.rfind('\n') else { return };
     *offset += end as u64 + 1;
-    for line in buf[..end].lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')) {
-        let mut parts = line.split_whitespace();
-        let cmd = parts.next().unwrap_or("");
-        let flip = picture::FRAMES.load(std::sync::atomic::Ordering::Relaxed);
-        let result = match cmd {
-            "press" => {
-                let names = parts.next().unwrap_or("");
-                let hold = parts.next().and_then(|h| h.parse().ok()).unwrap_or(6);
-                input::press_now(names, hold)
-            }
-            "pretend" => {
-                // `pretend <n>`: the game's frames last exactly 1/n s from now on (0: as they take); `bytime`.
-                match parts.next() {
-                    // `pretend often [frames]`: calls per frame of the functions SOTC_OFTEN names (often.txt).
-                    // `pretend track <frames> [name]`: Wander's place every frame (track_<name>.txt).
-                    Some("track") => {
-                        let n = parts.next().and_then(|v| v.parse().ok()).unwrap_or(120);
-                        bytime::track(n, parts.next().unwrap_or("t"))
-                    }
-                    Some("pad") => bytime::pad(),
-                    Some("anims") => bytime::anims(),
-                    Some("convar") => bytime::convars(&parts.by_ref().filter_map(|x| u64::from_str_radix(x.trim_start_matches("0x"), 16).ok()).collect::<Vec<_>>()),
-                    Some("often") => bytime::often(parts.next().and_then(|v| v.parse().ok()).unwrap_or(120)),
-                    // `pretend steps [low] [high]`: what in memory goes by the frame (steps.txt).
-                    Some("steps") => {
-                        let mut n = |d: u32| parts.next().and_then(|v| v.parse().ok()).unwrap_or(d);
-                        let (low, high) = (n(30), n(210));
-                        bytime::search(low, high)
-                    }
-                    v => bytime::pretend(v.and_then(|v| v.parse().ok()).unwrap_or(0)),
-                }
-                Ok(())
-            }
-            // `pad plug|press|move|unplug ...`: a controller that isn't there (`controllers`).
-            "pad" => controllers::command(&parts.by_ref().collect::<Vec<_>>()),
-            // `ask on|off|try`: the player is asked in a test run too, or a question to try (`ask`).
-            "ask" => ask::command(&parts.by_ref().collect::<Vec<_>>()),
-            "prompts" => prompts::command(parts.next().unwrap_or("")),
-            // `focus on|off|auto`: as if the window were in front, or another one (`focus`).
-            "focus" => focus::pretend(parts.next().unwrap_or("")),
-            "native" => {
-                native::control(line.strip_prefix("native").unwrap_or("").trim());
-                Ok(())
-            }
-            "release" => {
-                // `release <names>`: end scheduled presses of those buttons now.
-                input::release(parts.next().unwrap_or("")).map(|n| info!("release: {n} scheduled presses ended"))
-            }
-            // cores home|half|all: which of the processor's cores the game runs on (`cores`).
-            "cores" => cores::How::parse(parts.next().unwrap_or("")).map(cores::settle).ok_or_else(|| "cores home|half|all".to_string()),
-            "mash" => {
-                // mash <buttons,...> <count> [every flips, 4] [hold flips, 2]
-                let names = parts.next().unwrap_or("");
-                let mut n = |d: u64| parts.next().and_then(|v| v.parse().ok()).unwrap_or(d);
-                let (count, every, hold) = (n(0), n(4), n(2));
-                input::mash(names, count, every, hold)
-            }
-            "shot" => {
-                let name: String = parts.next().unwrap_or("x").chars().filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-').collect();
-                *hle::libs::videoout::SHOT_REQUEST.lock() = Some(name);
-                Ok(())
-            }
-            "playershot" => {
-                // The player's screenshot key (`photo::screenshot`): into the screenshots folder beside the saves.
-                photo::screenshot();
-                Ok(())
-            }
-            "shots" => {
-                // A burst: `shots <name> <count> [every]` (count <= 120).
-                let name: String = parts.next().unwrap_or("b").chars().filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-').collect();
-                let count = parts.next().and_then(|v| v.parse::<u32>().ok()).unwrap_or(8).clamp(1, 120);
-                let every = parts.next().and_then(|v| v.parse::<u32>().ok()).unwrap_or(1).max(1);
-                info!("shots {name}: {count} of the next flips, every {every}, from flip {flip}");
-                *hle::libs::videoout::SHOT_BURST.lock() = Some((name, count, every, 0, 0));
-                Ok(())
-            }
-            "call" => {
-                // `call <hook eboot offset> <function eboot offset> [hex args]`:
-                // the next thread at the hook calls the function first (see
-                // exception::InjectedCall), e.g. `call 79ec10 7d26f0`.
-                match loader::main_module() {
-                    None => Err("no main module".to_string()),
-                    Some(m) => (|| {
-                        let hex = |t: &str| u64::from_str_radix(t.trim_start_matches("0x"), 16).map_err(|_| format!("'{t}' is not hex"));
-                        let hook = hex(parts.next().unwrap_or(""))?;
-                        let func = hex(parts.next().unwrap_or(""))?;
-                        let args = parts.map(hex).collect::<Result<Vec<u64>, String>>()?;
-                        exception::request_call(m.base + hook, m.base + func, &args, m.base)?;
-                        info!("call of {} armed at {}", loader::describe_addr(m.base + func), loader::describe_addr(m.base + hook));
-                        Ok(())
-                    })(),
-                }
-            }
-            "addrlog" => {
-                // addrlog <addr> <hex bytes> [max]: the events SOTC_ADDRLOG
-                // kept over that range (`addrlog.rs`).
-                let addr = debug_mem::parse_addr(parts.next().unwrap_or(""));
-                let len = parts.next().and_then(|v| u64::from_str_radix(v.trim_start_matches("0x"), 16).ok());
-                let max = parts.next().and_then(|v| v.parse().ok()).unwrap_or(200);
-                match (addr, len) {
-                    (Ok(a), Some(n)) if n > 0 => {
-                        addrlog::report(a, a + n, max);
-                        Ok(())
-                    }
-                    (Err(e), _) => Err(e),
-                    _ => Err("addrlog <addr> <hex bytes> [max]".to_string()),
-                }
-            }
-            "memfile" => {
-                // memfile <addr> <hex bytes>: guest memory (bytes not mapped
-                // read as zero) to <run>/memfile_<addr>.bin.
-                let addr = debug_mem::parse_addr(parts.next().unwrap_or(""));
-                let len = parts.next().and_then(|v| u64::from_str_radix(v.trim_start_matches("0x"), 16).ok());
-                match (addr, len) {
-                    (Ok(a), Some(n)) if n > 0 && n <= 1 << 30 => {
-                        let mut b = vec![0u8; n as usize];
-                        mem::copy_out(&mut b, a);
-                        match run_dir() {
-                            Some(d) => std::fs::write(d.join(format!("memfile_{a:x}.bin")), &b).map_err(|e| format!("memfile: {e}")),
-                            None => Err("memfile: no run directory".to_string()),
-                        }
-                    }
-                    (Err(e), _) => Err(e),
-                    _ => Err("memfile <addr> <hex bytes>".to_string()),
-                }
-            }
-            "con" => {
-                // `con <console command text>`: the title's own dev console
-                // (e.g. `con setPlayerPos 100 20 -50`, `con printPlayerPos`,
-                // `con shadow_jumpToBoss 0`) on its game update thread, in
-                // gameplay (see devcon.rs).
-                let text = parts.collect::<Vec<_>>().join(" ");
-                let queued = !CON_QUEUE.lock().is_empty();
-                match if queued { Err("queued behind others".to_string()) } else { devcon::run(&text) } {
-                    Ok(()) => {
-                        info!("console command armed: {text}");
-                        Ok(())
-                    }
-                    Err(e) if queued || e.contains("still pending") => {
-                        CON_QUEUE.lock().push_back(text);
-                        Ok(())
-                    }
-                    Err(e) => Err(e),
-                }
-            }
-            "mouse" => {
-                // mouse <dx> <dy> [ms]: raw counts as if the captured mouse moved.
-                let mut n = || parts.next().and_then(|v| v.parse::<i64>().ok());
-                match (n(), n(), n()) {
-                    (Some(dx), Some(dy), ms) => {
-                        window::inject_mouse(dx, dy, ms.unwrap_or(0).max(0) as u64);
-                        Ok(())
-                    }
-                    _ => Err("mouse: expected <dx> <dy> [ms]".into()),
-                }
-            }
-            "key" => {
-                // key <input> [ms]: a key or mouse button by its input.txt
-                // name (Space, LShift, E, MouseLeft, ...) held for ms (200 by
-                // default) as if pressed in the window: the bindings decide
-                // what the game sees.
-                let name = parts.next().unwrap_or("");
-                let ms = parts.next().and_then(|v| v.parse::<u64>().ok()).unwrap_or(200);
-                match sotc_config::bindings::parse_input(name) {
-                    Some(sotc_config::bindings::Input::Key(vk)) => {
-                        window::inject_input(Some(vk), None, ms);
-                        Ok(())
-                    }
-                    Some(sotc_config::bindings::Input::Mouse(b)) => {
-                        window::inject_input(None, Some(b), ms);
-                        Ok(())
-                    }
-                    _ => Err(format!("key: not a key or mouse button: {name:?}")),
-                }
-            }
-            "hwwatch" => {
-                // hwwatch <addr> [len] [w] | hwwatch off (see exception.rs).
-                match parts.next().unwrap_or("") {
-                    "off" => {
-                        exception::hw_watch_off();
-                        Ok(())
-                    }
-                    a => {
-                        let len = parts.next().and_then(|v| v.parse().ok()).unwrap_or(4);
-                        let write_only = parts.next() == Some("w");
-                        debug_mem::parse_addr(a).and_then(|addr| exception::hw_watch(addr, len, write_only))
-                    }
-                }
-            }
-            "pointer" => {
-                // `pointer <x> <y> [click|rclick]` / `pointer -`: the menu
-                // pointer at that point of the 1920 x 1080 UI canvas.
-                let a = parts.next().unwrap_or("-");
-                if a == "-" {
-                    window::test_pointer(None, false, false);
-                    Ok(())
-                } else if a == "?" {
-                    info!("menu marks: {}", pcmenu::pointer::marks());
-                    Ok(())
-                } else {
-                    match (a.parse::<f32>(), parts.next().unwrap_or("").parse::<f32>()) {
-                        (Ok(x), Ok(y)) => {
-                            let c = parts.next().unwrap_or("");
-                            window::test_pointer(Some((x, y)), c == "click", c == "rclick");
-                            info!("{}", pcmenu::pointer::describe(x, y));
-                            Ok(())
-                        }
-                        _ => Err("pointer <x> <y> [click|rclick] or -".to_string()),
-                    }
-                }
-            }
-            "sharpen" => {
-                // `sharpen <0-100>`: the sharpening (as the PC menu's row).
-                match parts.next().and_then(|v| v.parse::<u32>().ok()) {
-                    Some(p) => {
-                        picture::set_sharpening(p);
-                        info!("sharpening: {p}%");
-                        Ok(())
-                    }
-                    None => Err("sharpen <0-100>".to_string()),
-                }
-            }
-            "trophynames" => {
-                // `trophynames <folder>`: the Achievements page's Trophy Names with this folder chosen.
-                achievements::names_from(Path::new(&parts.collect::<Vec<_>>().join(" ")));
-                Ok(())
-            }
-            "achievement" => {
-                // `achievement <id>`: trophy id's pop-up, as at its unlock
-                // (not recorded).
-                match parts.next().and_then(|v| v.parse::<u32>().ok()) {
-                    Some(id) => {
-                        achievements::unlocked(id);
-                        Ok(())
-                    }
-                    None => Err("achievement <id>".to_string()),
-                }
-            }
-            "upscaler" => {
-                // `upscaler <game|fsr|dlss|xess>`: the anti-aliasing (as the PC
-                // menu's row; `tune ups_jitter`, `ups_mv` for its conventions).
-                let a = parts.next().and_then(|v| sotc_config::settings::AntiAliasing::ALL.iter().find(|a| a.key() == v).copied());
-                match a {
-                    Some(a) => {
-                        upscale::set_method(upscale::Method::from_setting(a));
-                        Ok(())
-                    }
-                    None => Err("upscaler <game|fsr|dlss|xess>".to_string()),
-                }
-            }
-            "fov" => {
-                // `fov <percent>`: the field of view (as the PC menu's row).
-                match parts.next().and_then(|v| v.parse::<u32>().ok()) {
-                    Some(p) => {
-                        fov::set(p);
-                        info!("field of view: {p}%");
-                        Ok(())
-                    }
-                    None => Err("fov <percent>".to_string()),
-                }
-            }
-            "vsync" => {
-                // `vsync on|off|fast` (as the PC menu's row: the swapchain made
-                // again with the present mode).
-                let v = match parts.next().unwrap_or("") {
-                    "on" => Some(config::VSync::On),
-                    "off" => Some(config::VSync::Off),
-                    "fast" => Some(config::VSync::Fast),
-                    _ => None,
-                };
-                match v {
-                    Some(v) => {
-                        config::set_vsync(v);
-                        window::RESIZED.store(true, std::sync::atomic::Ordering::SeqCst);
-                        Ok(())
-                    }
-                    None => Err("vsync on|off|fast".to_string()),
-                }
-            }
-            "latency" => {
-                // `latency off|on|boost`: low latency's mode (as the PC menu's row), and more (`native::latency::command`).
-                info!("{}", native::latency::command(&parts.by_ref().collect::<Vec<_>>()));
-                Ok(())
-            }
-            "saves" => {
-                // `saves folder|import <path>`: the PC menu's save actions with
-                // that folder picked, results logged; `saves <action>`: as the
-                // menu's button (dialogs).
-                let what = parts.next().unwrap_or("").to_string();
-                let rest: Vec<&str> = parts.by_ref().collect();
-                if rest.is_empty() {
-                    pcmenu::saves::action(&what);
-                    Ok(())
-                } else {
-                    pcmenu::saves::control(&what, std::path::Path::new(&rest.join(" ")))
-                }
-            }
-            "breakwhen" => {
-                // `breakwhen <expr> <mask> <v|lo-hi>,..` / `breakwhen -`: hits are
-                // logged only when the expression's masked value matches.
-                exception::parse_break_when(parts).map(|w| *exception::BREAK_WHEN.lock() = w)
-            }
-            "breaklog" => {
-                let n = parts.next().and_then(|v| v.parse().ok()).unwrap_or(1000);
-                exception::BREAK_VERBOSE.store(n, std::sync::atomic::Ordering::Relaxed);
-                Ok(())
-            }
-            "break" | "unbreak" => {
-                // `break <eboot offset>[,<offset>...]`: logging breakpoints (see
-                // exception::BREAKPOINTS); `unbreak` removes them.
-                match loader::main_module() {
-                    None => Err("no main module".to_string()),
-                    Some(m) => {
-                        let mut errs = Vec::new();
-                        for tok in parts.next().unwrap_or("").split(',').map(str::trim).filter(|t| !t.is_empty()) {
-                            let Ok(off) = u64::from_str_radix(tok.trim_start_matches("0x"), 16) else {
-                                errs.push(format!("'{tok}' is not a hex offset"));
-                                continue;
-                            };
-                            let r = if cmd == "break" { exception::install_breakpoint(m.base + off, m.base).map(|()| format!("breakpoint at {}", loader::describe_addr(m.base + off))) } else { exception::remove_breakpoint(m.base + off).map(|n| format!("breakpoint at {} removed after {n} hits", loader::describe_addr(m.base + off))) };
-                            match r {
-                                Ok(s) => info!("{s}"),
-                                Err(e) => errs.push(e),
-                            }
-                        }
-                        if errs.is_empty() { Ok(()) } else { Err(errs.join("; ")) }
-                    }
-                }
-            }
-            "breakpeek" => {
-                // `breakpeek <expr>,<expr>...` (`-`: back to SOTC_BREAK_PEEK):
-                // values logged with each breakpoint hit, e.g. `rdi+18*,r13+e0*`
-                // (registers, + / - hex offsets, * loads a qword).
-                let spec = line.trim_start().strip_prefix("breakpeek").unwrap_or("").trim().to_string();
-                *exception::BREAK_PEEK.lock() = if spec.is_empty() || spec == "-" { None } else { Some(spec) };
-                Ok(())
-            }
-            "breaksave" => {
-                // `breaksave <ptr expr> <len expr> [match <text>] [follow <n>]
-                // [max <n>]` / `breaksave -`: guest bytes saved at each
-                // breakpoint hit (exception::BreakSave), default max 64.
-                let rest: Vec<&str> = parts.collect();
-                if rest.first().is_none_or(|p| *p == "-") {
-                    *exception::BREAK_SAVE.lock() = None;
-                    Ok(())
-                } else {
-                    match exception::parse_break_save(rest.into_iter()) {
-                        Some(s) => {
-                            info!("breaksave armed: [{}, +{}) match {:?} follow {} max {}", s.ptr, s.len, s.matching.as_deref().map(String::from_utf8_lossy), s.follow, s.max);
-                            *exception::BREAK_SAVE.lock() = Some(s);
-                            Ok(())
-                        }
-                        None => Err("breaksave <ptr expr> <len expr> [match <text>] [follow <n>] [max <n>]".into()),
-                    }
-                }
-            }
-            "watch" => {
-                // `watch <addr> [hex len]` (address expressions as for peek;
-                // default 8 bytes) or `watch -`: data watchpoint, see
-                // exception::data_watch.
-                let a = parts.next().unwrap_or("");
-                let n = parts.next().unwrap_or("8");
-                if a == "-" {
-                    info!("{}", exception::set_data_watch(None));
-                    Ok(())
-                } else {
-                    match (debug_mem::parse_addr(a), u64::from_str_radix(n.trim_start_matches("0x"), 16)) {
-                        (Ok(addr), Ok(len)) => {
-                            info!("{}", exception::set_data_watch(Some((addr, addr + len.max(1)))));
-                            Ok(())
-                        }
-                        (Err(e), _) => Err(e),
-                        (_, Err(_)) => Err(format!("bad length '{n}'")),
-                    }
-                }
-            }
-            "loglevel" => {
-                let (lvl, hle) = match parts.next().unwrap_or("") {
-                    "trace" => (log::Level::Debug, true),
-                    "debug" => (log::Level::Debug, false),
-                    "info" => (log::Level::Info, false),
-                    other => {
-                        warn!("control: unknown log level '{other}'");
-                        (log::Level::Info, false)
-                    }
-                };
-                log::LEVEL.store(lvl as u8, std::sync::atomic::Ordering::Relaxed);
-                log::TRACE_HLE.store(hle, std::sync::atomic::Ordering::Relaxed);
-                Ok(())
-            }
-            "ime" => {
-                // Text for a pending system IME dialog (e.g. the character name).
-                let text = line.trim_start().strip_prefix("ime").unwrap_or("").trim().to_string();
-                *hle::libs::ime_dialog::CONTROL_TEXT.lock() = Some(text);
-                Ok(())
-            }
-            "pressms" => {
-                let names = parts.next().unwrap_or("");
-                let ms = parts.next().and_then(|h| h.parse().ok()).unwrap_or(100);
-                input::press_ms(names, ms)
-            }
-            "peek" => {
-                // Debug: `peek <addr> [bytes]`, addr like 0x10a0, main+55404f8
-                // or [main+55404f8]+8 ([..] reads a pointer).
-                let a = parts.next().unwrap_or("");
-                let n = parts.next().and_then(|v| v.parse::<u64>().ok()).unwrap_or(64).min(4096);
-                debug_mem::peek(a, n)
-            }
-            "poke" => {
-                // Debug: `poke <addr> <hex u32>...` (code pages included).
-                let a = parts.next().unwrap_or("").to_string();
-                let words: Vec<String> = parts.map(|s| s.to_string()).collect();
-                debug_mem::poke(&a, &words)
-            }
-            "vmas" => {
-                // Debug: guest address space layout.
-                let m = crate::mem::map_read();
-                let mut s = format!("{} guest mappings:", m.vmas.len());
-                for v in m.vmas.values() {
-                    s.push_str(&format!("\n  {:#014x}-{:#014x} {:>10} KiB {:?} prot {:#x} phys {:#x} '{}'", v.start, v.end(), v.size >> 10, v.kind, v.prot, v.phys, v.name));
-                }
-                drop(m);
-                info!("{s}");
-                Ok(())
-            }
-            // (A line in the log for the scripts, which every command gets anyway.)
-            "mark" => Ok(()),
-            "audiodump" => {
-                // `audiodump [seconds]`: every open AudioOut port's stereo stream
-                // for that long (default 20 s) into <run>/audio-<flip>/portN.f32.
-                let secs = parts.next().and_then(|v| v.parse::<u32>().ok()).unwrap_or(20).min(600);
-                match run_dir() {
-                    Some(d) => {
-                        let dir = d.join(format!("audio-{flip}"));
-                        audio::start_dump(&dir, secs as usize * audio::RATE as usize);
-                        Ok(())
-                    }
-                    None => Err("no run directory".to_string()),
-                }
-            }
-            "stacks" => {
-                sampler::log_stacks("control", parts.next().unwrap_or("GPU-"));
-                Ok(())
-            }
-            "threads" => {
-                thread::dump_threads("control");
-                Ok(())
-            }
-            "fibers" => {
-                // Guest fibers, with return addresses on idle ones' stacks.
-                info!("{}", hle::libs::fiber::report());
-                Ok(())
-            }
-            "jobs" => {
-                // The game's job queues and arrays (as in the stall report).
-                info!("{}", jobdump::report());
-                Ok(())
-            }
-            "cpu" => {
-                thread::cpu_report();
-                Ok(())
-            }
-            "display" => {
-                // display windowed|borderless|fullscreen|toggle: as Alt+Enter / settings.
-                let m = match parts.next().unwrap_or("") {
-                    "windowed" => Some(Some(config::DisplayMode::Windowed)),
-                    "borderless" => Some(Some(config::DisplayMode::Borderless)),
-                    "fullscreen" => Some(Some(config::DisplayMode::Fullscreen)),
-                    "toggle" => Some(None),
-                    _ => None,
-                };
-                match m {
-                    Some(m) => window::request_mode(m),
-                    None => Err("display: windowed, borderless, fullscreen or toggle".into()),
-                }
-            }
-            // The title's particle systems once (`particles.rs`).
-            "handles" => {
-                handlepool::report();
-                Ok(())
-            }
-            "sample" => {
-                // sample <ms>: where every thread of the game is (`thread::sample_threads`).
-                thread::sample_threads(parts.next().and_then(|v| v.parse().ok()).unwrap_or(3000));
-                Ok(())
-            }
-            "tune" => {
-                let name = parts.next().unwrap_or("");
-                let r = tune::set(name, parts.next().unwrap_or(""));
-                if r.is_ok() && name == "guest_prio" {
-                    thread::reapply_guest_priorities();
-                }
-                r
-            }
-            // memmap: the process's memory by kind in the log (`mem::report`).
-            "memmap" => {
-                mem::report();
-                Ok(())
-            }
-            // calls: what of the console's system the game has used so far (`hle::calls`).
-            "calls" => {
-                info!("the console's functions the game has called:\n{}", hle::calls());
-                Ok(())
-            }
-            "memdump" => {
-                // memdump <hex addr> [bytes]: guest memory as dwords (with
-                // their float values) in the log, up to 4 KiB.
-                let addr = parts.next().and_then(|v| u64::from_str_radix(v.trim_start_matches("0x"), 16).ok()).unwrap_or(0);
-                let len = parts.next().and_then(|v| v.parse::<u64>().ok()).unwrap_or(64).clamp(4, 4096) & !3;
-                // (Reserved: the title's streamed textures leave their finest
-                // levels so -- a read here would be fatal.)
-                let mapped = mem::map_read().find(addr).is_some_and(|v| v.kind != mem::VmaKind::Reserved && addr + len <= v.end());
-                if addr == 0 || addr % 4 != 0 || !mem::is_guest(addr, len) || !mapped {
-                    Err(format!("memdump: {addr:#x}+{len:#x} is not mapped guest memory"))
-                } else {
-                    for row in (0..len).step_by(32) {
-                        let words: Vec<u32> = (row..(row + 32).min(len)).step_by(4).map(|o| unsafe { std::ptr::read_volatile((addr + o) as *const u32) }).collect();
-                        let hex: Vec<String> = words.iter().map(|w| format!("{w:08x}")).collect();
-                        let flt: Vec<String> = words.iter().map(|&w| format!("{:.4}", f32::from_bits(w))).collect();
-                        info!("memdump {:#x}: {} | {}", addr + row, hex.join(" "), flt.join(" "));
-                    }
-                    Ok(())
-                }
-            }
-            "quit" => {
-                info!("control: quit at flip {flip}");
-                shutdown(0);
-            }
-            _ => Err(format!("unknown command '{cmd}'")),
-        };
-        match result {
-            Ok(()) => info!("control: '{line}' at flip {flip}, audio dump frame {}", audio::dumped_frames(0)),
-            Err(e) => warn!("control: '{line}': {e}"),
+    buf[..end].lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')).for_each(command);
+}
+
+/// One command of the control channel (or of a list played by the game's own time, `playing`).
+fn command(line: &str) {
+    let mut parts = line.split_whitespace();
+    let cmd = parts.next().unwrap_or("");
+    let flip = picture::FRAMES.load(std::sync::atomic::Ordering::Relaxed);
+    let result = match cmd {
+        "press" => {
+            let names = parts.next().unwrap_or("");
+            let hold = parts.next().and_then(|h| h.parse().ok()).unwrap_or(6);
+            input::press_now(names, hold)
         }
+        "pretend" => {
+            // `pretend <n>`: the game's frames last exactly 1/n s from now on (0: as they take); `bytime`.
+            match parts.next() {
+                // `pretend often [frames]`: calls per frame of the functions SOTC_OFTEN names (often.txt).
+                // `pretend track <frames> [name]`: Wander's place every frame (track_<name>.txt).
+                Some("track") => {
+                    let n = parts.next().and_then(|v| v.parse().ok()).unwrap_or(120);
+                    bytime::track(n, parts.next().unwrap_or("t"))
+                }
+                // `pretend play <file>`: commands by the game's own time (`playing`).
+                Some("play") => playing::play(&parts.by_ref().collect::<Vec<_>>().join(" ")),
+                Some("pad") => bytime::pad(),
+                Some("anims") => bytime::anims(),
+                Some("convar") => bytime::convars(&parts.by_ref().filter_map(|x| u64::from_str_radix(x.trim_start_matches("0x"), 16).ok()).collect::<Vec<_>>()),
+                Some("often") => bytime::often(parts.next().and_then(|v| v.parse().ok()).unwrap_or(120)),
+                // `pretend steps [low] [high]`: what in memory goes by the frame (steps.txt).
+                Some("steps") => {
+                    let mut n = |d: u32| parts.next().and_then(|v| v.parse().ok()).unwrap_or(d);
+                    let (low, high) = (n(30), n(210));
+                    bytime::search(low, high)
+                }
+                v => bytime::pretend(v.and_then(|v| v.parse().ok()).unwrap_or(0)),
+            }
+            Ok(())
+        }
+        // `pad plug|press|move|unplug ...`: a controller that isn't there (`controllers`).
+        "pad" => controllers::command(&parts.by_ref().collect::<Vec<_>>()),
+        // `ask on|off|try`: the player is asked in a test run too, or a question to try (`ask`).
+        "ask" => ask::command(&parts.by_ref().collect::<Vec<_>>()),
+        "prompts" => prompts::command(parts.next().unwrap_or("")),
+        // `focus on|off|auto`: as if the window were in front, or another one (`focus`).
+        "focus" => focus::pretend(parts.next().unwrap_or("")),
+        "native" => {
+            native::control(line.strip_prefix("native").unwrap_or("").trim());
+            Ok(())
+        }
+        "release" => {
+            // `release <names>`: end scheduled presses of those buttons now.
+            input::release(parts.next().unwrap_or("")).map(|n| info!("release: {n} scheduled presses ended"))
+        }
+        // cores home|half|all: which of the processor's cores the game runs on (`cores`).
+        "cores" => cores::How::parse(parts.next().unwrap_or("")).map(cores::settle).ok_or_else(|| "cores home|half|all".to_string()),
+        "mash" => {
+            // mash <buttons,...> <count> [every flips, 4] [hold flips, 2]
+            let names = parts.next().unwrap_or("");
+            let mut n = |d: u64| parts.next().and_then(|v| v.parse().ok()).unwrap_or(d);
+            let (count, every, hold) = (n(0), n(4), n(2));
+            input::mash(names, count, every, hold)
+        }
+        "shot" => {
+            let name: String = parts.next().unwrap_or("x").chars().filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-').collect();
+            *hle::libs::videoout::SHOT_REQUEST.lock() = Some(name);
+            Ok(())
+        }
+        "playershot" => {
+            // The player's screenshot key (`photo::screenshot`): into the screenshots folder beside the saves.
+            photo::screenshot();
+            Ok(())
+        }
+        "shots" => {
+            // A burst: `shots <name> <count> [every]` (count <= 120).
+            let name: String = parts.next().unwrap_or("b").chars().filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-').collect();
+            let count = parts.next().and_then(|v| v.parse::<u32>().ok()).unwrap_or(8).clamp(1, 120);
+            let every = parts.next().and_then(|v| v.parse::<u32>().ok()).unwrap_or(1).max(1);
+            info!("shots {name}: {count} of the next flips, every {every}, from flip {flip}");
+            *hle::libs::videoout::SHOT_BURST.lock() = Some((name, count, every, 0, 0));
+            Ok(())
+        }
+        "call" => {
+            // `call <hook eboot offset> <function eboot offset> [hex args]`:
+            // the next thread at the hook calls the function first (see
+            // exception::InjectedCall), e.g. `call 79ec10 7d26f0`.
+            match loader::main_module() {
+                None => Err("no main module".to_string()),
+                Some(m) => (|| {
+                    let hex = |t: &str| u64::from_str_radix(t.trim_start_matches("0x"), 16).map_err(|_| format!("'{t}' is not hex"));
+                    let hook = hex(parts.next().unwrap_or(""))?;
+                    let func = hex(parts.next().unwrap_or(""))?;
+                    let args = parts.map(hex).collect::<Result<Vec<u64>, String>>()?;
+                    exception::request_call(m.base + hook, m.base + func, &args, m.base)?;
+                    info!("call of {} armed at {}", loader::describe_addr(m.base + func), loader::describe_addr(m.base + hook));
+                    Ok(())
+                })(),
+            }
+        }
+        "addrlog" => {
+            // addrlog <addr> <hex bytes> [max]: the events SOTC_ADDRLOG
+            // kept over that range (`addrlog.rs`).
+            let addr = debug_mem::parse_addr(parts.next().unwrap_or(""));
+            let len = parts.next().and_then(|v| u64::from_str_radix(v.trim_start_matches("0x"), 16).ok());
+            let max = parts.next().and_then(|v| v.parse().ok()).unwrap_or(200);
+            match (addr, len) {
+                (Ok(a), Some(n)) if n > 0 => {
+                    addrlog::report(a, a + n, max);
+                    Ok(())
+                }
+                (Err(e), _) => Err(e),
+                _ => Err("addrlog <addr> <hex bytes> [max]".to_string()),
+            }
+        }
+        "memfile" => {
+            // memfile <addr> <hex bytes>: guest memory (bytes not mapped
+            // read as zero) to <run>/memfile_<addr>.bin.
+            let addr = debug_mem::parse_addr(parts.next().unwrap_or(""));
+            let len = parts.next().and_then(|v| u64::from_str_radix(v.trim_start_matches("0x"), 16).ok());
+            match (addr, len) {
+                (Ok(a), Some(n)) if n > 0 && n <= 1 << 30 => {
+                    let mut b = vec![0u8; n as usize];
+                    mem::copy_out(&mut b, a);
+                    match run_dir() {
+                        Some(d) => std::fs::write(d.join(format!("memfile_{a:x}.bin")), &b).map_err(|e| format!("memfile: {e}")),
+                        None => Err("memfile: no run directory".to_string()),
+                    }
+                }
+                (Err(e), _) => Err(e),
+                _ => Err("memfile <addr> <hex bytes>".to_string()),
+            }
+        }
+        "con" => {
+            // `con <console command text>`: the title's own dev console
+            // (e.g. `con setPlayerPos 100 20 -50`, `con printPlayerPos`,
+            // `con shadow_jumpToBoss 0`) on its game update thread, in
+            // gameplay (see devcon.rs).
+            let text = parts.collect::<Vec<_>>().join(" ");
+            let queued = !CON_QUEUE.lock().is_empty();
+            match if queued { Err("queued behind others".to_string()) } else { devcon::run(&text) } {
+                Ok(()) => {
+                    info!("console command armed: {text}");
+                    Ok(())
+                }
+                Err(e) if queued || e.contains("still pending") => {
+                    CON_QUEUE.lock().push_back(text);
+                    Ok(())
+                }
+                Err(e) => Err(e),
+            }
+        }
+        "mouse" => {
+            // mouse <dx> <dy> [ms]: raw counts as if the captured mouse moved.
+            let mut n = || parts.next().and_then(|v| v.parse::<i64>().ok());
+            match (n(), n(), n()) {
+                (Some(dx), Some(dy), ms) => {
+                    window::inject_mouse(dx, dy, ms.unwrap_or(0).max(0) as u64);
+                    Ok(())
+                }
+                _ => Err("mouse: expected <dx> <dy> [ms]".into()),
+            }
+        }
+        "key" => {
+            // key <input> [ms]: a key or mouse button by its input.txt
+            // name (Space, LShift, E, MouseLeft, ...) held for ms (200 by
+            // default) as if pressed in the window: the bindings decide
+            // what the game sees.
+            let name = parts.next().unwrap_or("");
+            let ms = parts.next().and_then(|v| v.parse::<u64>().ok()).unwrap_or(200);
+            match sotc_config::bindings::parse_input(name) {
+                Some(sotc_config::bindings::Input::Key(vk)) => {
+                    window::inject_input(Some(vk), None, ms);
+                    Ok(())
+                }
+                Some(sotc_config::bindings::Input::Mouse(b)) => {
+                    window::inject_input(None, Some(b), ms);
+                    Ok(())
+                }
+                _ => Err(format!("key: not a key or mouse button: {name:?}")),
+            }
+        }
+        "hwwatch" => {
+            // hwwatch <addr> [len] [w] | hwwatch off (see exception.rs).
+            match parts.next().unwrap_or("") {
+                "off" => {
+                    exception::hw_watch_off();
+                    Ok(())
+                }
+                a => {
+                    let len = parts.next().and_then(|v| v.parse().ok()).unwrap_or(4);
+                    let write_only = parts.next() == Some("w");
+                    debug_mem::parse_addr(a).and_then(|addr| exception::hw_watch(addr, len, write_only))
+                }
+            }
+        }
+        "pointer" => {
+            // `pointer <x> <y> [click|rclick]` / `pointer -`: the menu
+            // pointer at that point of the 1920 x 1080 UI canvas.
+            let a = parts.next().unwrap_or("-");
+            if a == "-" {
+                window::test_pointer(None, false, false);
+                Ok(())
+            } else if a == "?" {
+                info!("menu marks: {}", pcmenu::pointer::marks());
+                Ok(())
+            } else {
+                match (a.parse::<f32>(), parts.next().unwrap_or("").parse::<f32>()) {
+                    (Ok(x), Ok(y)) => {
+                        let c = parts.next().unwrap_or("");
+                        window::test_pointer(Some((x, y)), c == "click", c == "rclick");
+                        info!("{}", pcmenu::pointer::describe(x, y));
+                        Ok(())
+                    }
+                    _ => Err("pointer <x> <y> [click|rclick] or -".to_string()),
+                }
+            }
+        }
+        "sharpen" => {
+            // `sharpen <0-100>`: the sharpening (as the PC menu's row).
+            match parts.next().and_then(|v| v.parse::<u32>().ok()) {
+                Some(p) => {
+                    picture::set_sharpening(p);
+                    info!("sharpening: {p}%");
+                    Ok(())
+                }
+                None => Err("sharpen <0-100>".to_string()),
+            }
+        }
+        "trophynames" => {
+            // `trophynames <folder>`: the Achievements page's Trophy Names with this folder chosen.
+            achievements::names_from(Path::new(&parts.collect::<Vec<_>>().join(" ")));
+            Ok(())
+        }
+        "achievement" => {
+            // `achievement <id>`: trophy id's pop-up, as at its unlock
+            // (not recorded).
+            match parts.next().and_then(|v| v.parse::<u32>().ok()) {
+                Some(id) => {
+                    achievements::unlocked(id);
+                    Ok(())
+                }
+                None => Err("achievement <id>".to_string()),
+            }
+        }
+        "upscaler" => {
+            // `upscaler <game|fsr|dlss|xess>`: the anti-aliasing (as the PC
+            // menu's row; `tune ups_jitter`, `ups_mv` for its conventions).
+            let a = parts.next().and_then(|v| sotc_config::settings::AntiAliasing::ALL.iter().find(|a| a.key() == v).copied());
+            match a {
+                Some(a) => {
+                    upscale::set_method(upscale::Method::from_setting(a));
+                    Ok(())
+                }
+                None => Err("upscaler <game|fsr|dlss|xess>".to_string()),
+            }
+        }
+        "fov" => {
+            // `fov <percent>`: the field of view (as the PC menu's row).
+            match parts.next().and_then(|v| v.parse::<u32>().ok()) {
+                Some(p) => {
+                    fov::set(p);
+                    info!("field of view: {p}%");
+                    Ok(())
+                }
+                None => Err("fov <percent>".to_string()),
+            }
+        }
+        "vsync" => {
+            // `vsync on|off|fast` (as the PC menu's row: the swapchain made
+            // again with the present mode).
+            let v = match parts.next().unwrap_or("") {
+                "on" => Some(config::VSync::On),
+                "off" => Some(config::VSync::Off),
+                "fast" => Some(config::VSync::Fast),
+                _ => None,
+            };
+            match v {
+                Some(v) => {
+                    config::set_vsync(v);
+                    window::RESIZED.store(true, std::sync::atomic::Ordering::SeqCst);
+                    Ok(())
+                }
+                None => Err("vsync on|off|fast".to_string()),
+            }
+        }
+        "latency" => {
+            // `latency off|on|boost`: low latency's mode (as the PC menu's row), and more (`native::latency::command`).
+            info!("{}", native::latency::command(&parts.by_ref().collect::<Vec<_>>()));
+            Ok(())
+        }
+        "saves" => {
+            // `saves folder|import <path>`: the PC menu's save actions with
+            // that folder picked, results logged; `saves <action>`: as the
+            // menu's button (dialogs).
+            let what = parts.next().unwrap_or("").to_string();
+            let rest: Vec<&str> = parts.by_ref().collect();
+            if rest.is_empty() {
+                pcmenu::saves::action(&what);
+                Ok(())
+            } else {
+                pcmenu::saves::control(&what, std::path::Path::new(&rest.join(" ")))
+            }
+        }
+        "breakwhen" => {
+            // `breakwhen <expr> <mask> <v|lo-hi>,..` / `breakwhen -`: hits are
+            // logged only when the expression's masked value matches.
+            exception::parse_break_when(parts).map(|w| *exception::BREAK_WHEN.lock() = w)
+        }
+        "breaklog" => {
+            let n = parts.next().and_then(|v| v.parse().ok()).unwrap_or(1000);
+            exception::BREAK_VERBOSE.store(n, std::sync::atomic::Ordering::Relaxed);
+            Ok(())
+        }
+        "break" | "unbreak" => {
+            // `break <eboot offset>[,<offset>...]`: logging breakpoints (see
+            // exception::BREAKPOINTS); `unbreak` removes them.
+            match loader::main_module() {
+                None => Err("no main module".to_string()),
+                Some(m) => {
+                    let mut errs = Vec::new();
+                    for tok in parts.next().unwrap_or("").split(',').map(str::trim).filter(|t| !t.is_empty()) {
+                        let Ok(off) = u64::from_str_radix(tok.trim_start_matches("0x"), 16) else {
+                            errs.push(format!("'{tok}' is not a hex offset"));
+                            continue;
+                        };
+                        let r = if cmd == "break" { exception::install_breakpoint(m.base + off, m.base).map(|()| format!("breakpoint at {}", loader::describe_addr(m.base + off))) } else { exception::remove_breakpoint(m.base + off).map(|n| format!("breakpoint at {} removed after {n} hits", loader::describe_addr(m.base + off))) };
+                        match r {
+                            Ok(s) => info!("{s}"),
+                            Err(e) => errs.push(e),
+                        }
+                    }
+                    if errs.is_empty() { Ok(()) } else { Err(errs.join("; ")) }
+                }
+            }
+        }
+        "breakpeek" => {
+            // `breakpeek <expr>,<expr>...` (`-`: back to SOTC_BREAK_PEEK):
+            // values logged with each breakpoint hit, e.g. `rdi+18*,r13+e0*`
+            // (registers, + / - hex offsets, * loads a qword).
+            let spec = line.trim_start().strip_prefix("breakpeek").unwrap_or("").trim().to_string();
+            *exception::BREAK_PEEK.lock() = if spec.is_empty() || spec == "-" { None } else { Some(spec) };
+            Ok(())
+        }
+        "breaksave" => {
+            // `breaksave <ptr expr> <len expr> [match <text>] [follow <n>]
+            // [max <n>]` / `breaksave -`: guest bytes saved at each
+            // breakpoint hit (exception::BreakSave), default max 64.
+            let rest: Vec<&str> = parts.collect();
+            if rest.first().is_none_or(|p| *p == "-") {
+                *exception::BREAK_SAVE.lock() = None;
+                Ok(())
+            } else {
+                match exception::parse_break_save(rest.into_iter()) {
+                    Some(s) => {
+                        info!("breaksave armed: [{}, +{}) match {:?} follow {} max {}", s.ptr, s.len, s.matching.as_deref().map(String::from_utf8_lossy), s.follow, s.max);
+                        *exception::BREAK_SAVE.lock() = Some(s);
+                        Ok(())
+                    }
+                    None => Err("breaksave <ptr expr> <len expr> [match <text>] [follow <n>] [max <n>]".into()),
+                }
+            }
+        }
+        "watch" => {
+            // `watch <addr> [hex len]` (address expressions as for peek;
+            // default 8 bytes) or `watch -`: data watchpoint, see
+            // exception::data_watch.
+            let a = parts.next().unwrap_or("");
+            let n = parts.next().unwrap_or("8");
+            if a == "-" {
+                info!("{}", exception::set_data_watch(None));
+                Ok(())
+            } else {
+                match (debug_mem::parse_addr(a), u64::from_str_radix(n.trim_start_matches("0x"), 16)) {
+                    (Ok(addr), Ok(len)) => {
+                        info!("{}", exception::set_data_watch(Some((addr, addr + len.max(1)))));
+                        Ok(())
+                    }
+                    (Err(e), _) => Err(e),
+                    (_, Err(_)) => Err(format!("bad length '{n}'")),
+                }
+            }
+        }
+        "loglevel" => {
+            let (lvl, hle) = match parts.next().unwrap_or("") {
+                "trace" => (log::Level::Debug, true),
+                "debug" => (log::Level::Debug, false),
+                "info" => (log::Level::Info, false),
+                other => {
+                    warn!("control: unknown log level '{other}'");
+                    (log::Level::Info, false)
+                }
+            };
+            log::LEVEL.store(lvl as u8, std::sync::atomic::Ordering::Relaxed);
+            log::TRACE_HLE.store(hle, std::sync::atomic::Ordering::Relaxed);
+            Ok(())
+        }
+        "ime" => {
+            // Text for a pending system IME dialog (e.g. the character name).
+            let text = line.trim_start().strip_prefix("ime").unwrap_or("").trim().to_string();
+            *hle::libs::ime_dialog::CONTROL_TEXT.lock() = Some(text);
+            Ok(())
+        }
+        "pressms" => {
+            let names = parts.next().unwrap_or("");
+            let ms = parts.next().and_then(|h| h.parse().ok()).unwrap_or(100);
+            input::press_ms(names, ms)
+        }
+        "peek" => {
+            // Debug: `peek <addr> [bytes]`, addr like 0x10a0, main+55404f8
+            // or [main+55404f8]+8 ([..] reads a pointer).
+            let a = parts.next().unwrap_or("");
+            let n = parts.next().and_then(|v| v.parse::<u64>().ok()).unwrap_or(64).min(4096);
+            debug_mem::peek(a, n)
+        }
+        "poke" => {
+            // Debug: `poke <addr> <hex u32>...` (code pages included).
+            let a = parts.next().unwrap_or("").to_string();
+            let words: Vec<String> = parts.map(|s| s.to_string()).collect();
+            debug_mem::poke(&a, &words)
+        }
+        "vmas" => {
+            // Debug: guest address space layout.
+            let m = crate::mem::map_read();
+            let mut s = format!("{} guest mappings:", m.vmas.len());
+            for v in m.vmas.values() {
+                s.push_str(&format!("\n  {:#014x}-{:#014x} {:>10} KiB {:?} prot {:#x} phys {:#x} '{}'", v.start, v.end(), v.size >> 10, v.kind, v.prot, v.phys, v.name));
+            }
+            drop(m);
+            info!("{s}");
+            Ok(())
+        }
+        // (A line in the log for the scripts, which every command gets anyway.)
+        "mark" => Ok(()),
+        "audiodump" => {
+            // `audiodump [seconds]`: every open AudioOut port's stereo stream
+            // for that long (default 20 s) into <run>/audio-<flip>/portN.f32.
+            let secs = parts.next().and_then(|v| v.parse::<u32>().ok()).unwrap_or(20).min(600);
+            match run_dir() {
+                Some(d) => {
+                    let dir = d.join(format!("audio-{flip}"));
+                    audio::start_dump(&dir, secs as usize * audio::RATE as usize);
+                    Ok(())
+                }
+                None => Err("no run directory".to_string()),
+            }
+        }
+        "stacks" => {
+            sampler::log_stacks("control", parts.next().unwrap_or("GPU-"));
+            Ok(())
+        }
+        "threads" => {
+            thread::dump_threads("control");
+            Ok(())
+        }
+        "fibers" => {
+            // Guest fibers, with return addresses on idle ones' stacks.
+            info!("{}", hle::libs::fiber::report());
+            Ok(())
+        }
+        "jobs" => {
+            // The game's job queues and arrays (as in the stall report).
+            info!("{}", jobdump::report());
+            Ok(())
+        }
+        "cpu" => {
+            thread::cpu_report();
+            Ok(())
+        }
+        "display" => {
+            // display windowed|borderless|fullscreen|toggle: as Alt+Enter / settings.
+            let m = match parts.next().unwrap_or("") {
+                "windowed" => Some(Some(config::DisplayMode::Windowed)),
+                "borderless" => Some(Some(config::DisplayMode::Borderless)),
+                "fullscreen" => Some(Some(config::DisplayMode::Fullscreen)),
+                "toggle" => Some(None),
+                _ => None,
+            };
+            match m {
+                Some(m) => window::request_mode(m),
+                None => Err("display: windowed, borderless, fullscreen or toggle".into()),
+            }
+        }
+        // The title's particle systems once (`particles.rs`).
+        "handles" => {
+            handlepool::report();
+            Ok(())
+        }
+        "sample" => {
+            // sample <ms>: where every thread of the game is (`thread::sample_threads`).
+            thread::sample_threads(parts.next().and_then(|v| v.parse().ok()).unwrap_or(3000));
+            Ok(())
+        }
+        "tune" => {
+            let name = parts.next().unwrap_or("");
+            let r = tune::set(name, parts.next().unwrap_or(""));
+            if r.is_ok() && name == "guest_prio" {
+                thread::reapply_guest_priorities();
+            }
+            r
+        }
+        // memmap: the process's memory by kind in the log (`mem::report`).
+        "memmap" => {
+            mem::report();
+            Ok(())
+        }
+        // calls: what of the console's system the game has used so far (`hle::calls`).
+        "calls" => {
+            info!("the console's functions the game has called:\n{}", hle::calls());
+            Ok(())
+        }
+        "memdump" => {
+            // memdump <hex addr> [bytes]: guest memory as dwords (with
+            // their float values) in the log, up to 4 KiB.
+            let addr = parts.next().and_then(|v| u64::from_str_radix(v.trim_start_matches("0x"), 16).ok()).unwrap_or(0);
+            let len = parts.next().and_then(|v| v.parse::<u64>().ok()).unwrap_or(64).clamp(4, 4096) & !3;
+            // (Reserved: the title's streamed textures leave their finest
+            // levels so -- a read here would be fatal.)
+            let mapped = mem::map_read().find(addr).is_some_and(|v| v.kind != mem::VmaKind::Reserved && addr + len <= v.end());
+            if addr == 0 || addr % 4 != 0 || !mem::is_guest(addr, len) || !mapped {
+                Err(format!("memdump: {addr:#x}+{len:#x} is not mapped guest memory"))
+            } else {
+                for row in (0..len).step_by(32) {
+                    let words: Vec<u32> = (row..(row + 32).min(len)).step_by(4).map(|o| unsafe { std::ptr::read_volatile((addr + o) as *const u32) }).collect();
+                    let hex: Vec<String> = words.iter().map(|w| format!("{w:08x}")).collect();
+                    let flt: Vec<String> = words.iter().map(|&w| format!("{:.4}", f32::from_bits(w))).collect();
+                    info!("memdump {:#x}: {} | {}", addr + row, hex.join(" "), flt.join(" "));
+                }
+                Ok(())
+            }
+        }
+        "quit" => {
+            info!("control: quit at flip {flip}");
+            shutdown(0);
+        }
+        _ => Err(format!("unknown command '{cmd}'")),
+    };
+    match result {
+        Ok(()) => info!("control: '{line}' at flip {flip}, audio dump frame {}", audio::dumped_frames(0)),
+        Err(e) => warn!("control: '{line}': {e}"),
     }
 }
 
@@ -1053,6 +1060,14 @@ pub fn fatal_exit(code: u32, reason: &str) -> ! {
     loop {
         std::thread::sleep(Duration::from_secs(1));
     }
+}
+
+/// The graphics card stopped working for the game (`Gpu::when_lost`): the player is told, and the program ends. (Nothing that waits for the card goes on.)
+pub fn card_lost() {
+    window::restore_display();
+    let (what, then) = sotc_config::exit::says(exit::CARD_LOST);
+    config::user_error("Shadow of the Colossus", &format!("{what}\n\n{then}"));
+    fatal_exit(exit::CARD_LOST, "the graphics card stopped working for the game");
 }
 
 /// The port's launcher beside this program takes over (a first start without the game's folder); false where there is none.
@@ -1572,6 +1587,9 @@ fn main() {
             envmon::report();
         }
         let flip = picture::FRAMES.load(std::sync::atomic::Ordering::Relaxed);
+        if flip == last_flip && ticks % 4 == 0 && last_flip_at.elapsed() > Duration::from_secs(2) {
+            native::still_there();
+        }
         if flip != last_flip {
             (last_flip, last_flip_at, hang_reported) = (flip, Instant::now(), false);
         } else if flip > 0 && !hang_reported && last_flip_at.elapsed() > Duration::from_secs(10) {

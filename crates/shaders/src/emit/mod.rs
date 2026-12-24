@@ -6,6 +6,7 @@
 //! and the lane rules come from this port's first translator (crates/gcn), proven on this game; the memory part is new: the
 //! program's own pointers are followed on the card (`memory`), textures are numbers in one table (`images`).
 
+pub mod handed;
 mod alu;
 mod cfg;
 mod formats;
@@ -174,6 +175,10 @@ pub(crate) struct T<'a> {
     pub in_attrs: HashMap<u32, Word>,
     /// Attributes read at the triangle's corners: inputs of three vec4s.
     pub pervertex: BTreeSet<u32>,
+    /// Conversions to whole numbers of a number just interpolated, by their places (`whole_numbers`).
+    pub whole: BTreeSet<u32>,
+    /// Which group of its dispatch this is, where that isn't what the card says (`Variant::many`).
+    pub group: Option<Word>,
     /// BaryCoordNoPerspKHR / BaryCoordKHR input variables.
     pub bary: [Option<Word>; 2],
     pub lds: Option<Word>,
@@ -845,6 +850,26 @@ fn pervertex_attrs(code: &[Inst], spec: &Spec, inputs: &[Parameter]) -> BTreeSet
         .collect()
 }
 
+/// Where a pixel program cuts an interpolated number to a whole one just as it came (`v_cvt_u32_f32`, `v_cvt_i32_f32`): it was a whole one, the same at all
+/// three corners (the number of a particle's picture; 2 of the game's 8,135 pixel programs). The console interpolates such a number exactly, a PC's card may
+/// miss it by the last bit, and cut it would be the one below, in some points of a triangle and not in others: what little it is off is made good before.
+/// (From another port, `whole_numbers` there.)
+fn whole_numbers(code: &[Inst], spec: &Spec, inputs: &[Parameter]) -> BTreeSet<u32> {
+    if spec.stage != Stage::Pixel {
+        return BTreeSet::new();
+    }
+    let cuts = |i: &Inst| matches!((i.enc, i.op), (Enc::Vop1, 7 | 8) | (Enc::Vop3, 0x187 | 0x188)) && i.src(0) >= gcn::OP_VGPR0;
+    code.iter()
+        .enumerate()
+        .filter(|(_, i)| cuts(i))
+        .filter(|(k, i)| {
+            let from = shapes::writer(code, *k, i.src(0)).map(|w| &code[w]);
+            from.is_some_and(|w| w.enc == Enc::Vintrp && w.op == 1 && inputs.get(w.interp_attr() as usize).is_some_and(|p| !p.flat))
+        })
+        .map(|(_, i)| i.pc)
+        .collect()
+}
+
 /// Loop iterations an invocation may run before its loops are left: a loop bound read from data the game hasn't written yet
 /// must not hold the card until the driver resets it. Legitimate loops run far fewer (surveyed in every area).
 pub const LOOP_CAP: u32 = 1 << 16;
@@ -1451,6 +1476,8 @@ fn translate_as(program: &Program, options: &Options, variant: &Variant, code: &
         out_depth: None,
         in_attrs: HashMap::default(),
         pervertex: pervertex_attrs(code, spec, &program.pixel_inputs),
+        whole: whole_numbers(code, spec, &program.pixel_inputs),
+        group: None,
         bary: [None, None],
         lds: None,
         lds_len: 0,
@@ -1502,7 +1529,7 @@ fn translate_as(program: &Program, options: &Options, variant: &Variant, code: &
         wave_sync: false,
         mem: memory::Memory::default(),
         img: images::Images::default(),
-        shapes: shapes::Shapes::of(code, plan, variant),
+        shapes: shapes::Shapes::of(code, plan, variant, Some(spec.stage)),
         moves: None,
     };
     if spec.barycentric && spec.stage == Stage::Pixel && (!tr.pervertex.is_empty() || spec.ps_input_addr & 0x77 != 0) {
@@ -1585,10 +1612,15 @@ fn translate_as(program: &Program, options: &Options, variant: &Variant, code: &
     for r in [gcn::OP_EXEC_HI, gcn::OP_VCC_LO, gcn::OP_VCC_HI, gcn::OP_M0] {
         tr.set_sreg(r as u32, zero)?;
     }
+    let many = if variant.many && spec.stage == Stage::Compute { Some(memory::many(&mut tr)?) } else { None };
     for i in 0..spec.user_sgprs.min(16) as u32 {
-        let v = memory::user_register(&mut tr, i)?;
+        let v = match &many {
+            Some(m) => m.0[i as usize],
+            None => memory::user_register(&mut tr, i)?,
+        };
         tr.set_sreg(i, v)?;
     }
+    tr.group = many.map(|m| m.1);
     stage::inputs(&mut tr)?;
     if let Some(r) = variant.record {
         stage::record(&mut tr, r as u32)?;
@@ -1744,9 +1776,16 @@ pub fn image_address(i: &Inst, s: Shape) -> u16 {
     shapes::address_words(i, images::coord_count(s) as u16)
 }
 
+/// Which buffers its lanes hand something through (`handed`).
+pub fn handed_of(code: &[u32], user_registers: u16) -> R<handed::Handed> {
+    let code = gcn::decode_program(code).map_err(|x| x.0)?;
+    let plan = gcn::analysis::analyze_ex(&code, user_registers, memory::CODE_BASE, true);
+    Ok(handed::find(&plan, &code))
+}
+
 pub fn image_uses(code: &[u32], user_registers: u16) -> R<Vec<(u32, ImageUse)>> {
     let code = gcn::decode_program(code).map_err(|x| x.0)?;
     let plan = gcn::analysis::analyze_ex(&code, user_registers, memory::CODE_BASE, true);
-    let s = shapes::Shapes::of(&code, &plan, &Variant::default());
+    let s = shapes::Shapes::of(&code, &plan, &Variant::default(), None);
     Ok(code.iter().filter(|i| i.enc == Enc::Mimg).filter_map(|i| Some((i.pc, s.get(plan.inst_res.get(&i.pc)?.0)?))).collect())
 }

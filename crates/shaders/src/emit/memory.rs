@@ -18,7 +18,7 @@ use crate::{GLOBALS_BINDING, GLOBALS_ROWS, ROW_ZEROS, WINDOWS};
 use gcn::analysis::{Prov, ResKind};
 use gcn::{Enc, Inst};
 use rspirv::dr::{Instruction, Operand};
-use rspirv::spirv::{self, Decoration, GlslStd450Op as GLOp, MemoryAccess, StorageClass, Word};
+use rspirv::spirv::{self, BuiltIn, Decoration, GlslStd450Op as GLOp, MemoryAccess, StorageClass, Word};
 
 /// Where the analysis is told the program lies: addresses from here on are the program's own constants.
 pub const CODE_BASE: u64 = 0x6C00_0000_0000;
@@ -136,6 +136,36 @@ pub fn user_register(tr: &mut T, i: u32) -> R<Word> {
     let (z, k, v) = (tr.u(0), tr.u(i), tr.mem.user);
     let p = e(tr.b.access_chain(pt, None, v, [z, k]))?;
     e(tr.b.load(tr.t.u32, None, p, None, []))
+}
+
+/// Of many dispatches in one (`Variant::many`): the registers of the one this group belongs to, and which of its groups it is.
+pub fn many(tr: &mut T) -> R<([Word; 16], Word)> {
+    let u = tr.t.u32;
+    let mut at = [0; 2];
+    for (k, a) in at.iter_mut().enumerate() {
+        let (lo, hi) = (user_register(tr, 2 * k as u32)?, user_register(tr, 2 * k as u32 + 1)?);
+        let v = e(tr.b.composite_construct(tr.t.v2u, None, [lo, hi]))?;
+        *a = e(tr.b.bitcast(tr.t.u64, None, v))?;
+    }
+    let group = tr.input(tr.t.v3u, Some(BuiltIn::WorkgroupId), None);
+    let group = e(tr.b.load(tr.t.v3u, None, group, None, []))?;
+    let n = e(tr.b.composite_extract(u, None, group, [0]))?;
+    let (four, size, low, half) = (tr.u(4), tr.u(crate::MANY_WORDS * 4), tr.u(0xFFFF), tr.u(16));
+    let n = e(tr.b.i_mul(u, None, n, four))?;
+    let p = offset(tr, at[1], n)?;
+    let which = load(tr, p, 0, 1, false)?[0];
+    let group = e(tr.b.shift_right_logical(u, None, which, half))?;
+    let which = e(tr.b.bitwise_and(u, None, which, low))?;
+    let n = e(tr.b.i_mul(u, None, which, size))?;
+    let p = offset(tr, at[0], n)?;
+    let w = load(tr, p, 0, 18, false)?;
+    let (wide, high) = (w[16], w[17]);
+    let x = e(tr.b.u_mod(u, None, group, wide))?;
+    let row = e(tr.b.u_div(u, None, group, wide))?;
+    let y = e(tr.b.u_mod(u, None, row, high))?;
+    let z = e(tr.b.u_div(u, None, row, high))?;
+    let g = e(tr.b.composite_construct(tr.t.v3u, None, [x, y, z]))?;
+    Ok((std::array::from_fn(|i| w[i]), g))
 }
 
 fn sync(tr: &mut T) {
@@ -825,26 +855,6 @@ fn fetch(tr: &mut T, at: Word, w3: Word, f: Word) -> R<Word> {
 /// data format, number format and channel order; `byte`: where in the first word a packed element begins.
 fn decoder(tr: &mut T, control: spirv::FunctionControl) -> R<Word> {
     let (u, f, i, bt, v4u) = (tr.t.u32, tr.t.f32, tr.t.i32, tr.t.bool_, tr.t.v4u);
-    let rows: Vec<Word> = CHANNELS
-        .iter()
-        .map(|r| {
-            let c: Vec<Word> = r.iter().map(|&(o, w)| tr.u(o | w << 8)).collect();
-            tr.b.constant_composite(v4u, c)
-        })
-        .collect();
-    let places = table(tr, v4u, rows);
-    // (By a channel's width: what a whole number of it is multiplied with to lie between 0 and 1, or -1 and 1. Not divided: the driver divides by a number it
-    // knows beforehand in another way than by one it doesn't, and a vertex must come out the same to the last bit whether its format is a constant of the
-    // pipeline's or read while running: later passes draw where the depth is equal.)
-    let v2f = tr.t.v2f;
-    let shares: Vec<Word> = (0..=16u32)
-        .map(|w| {
-            let of = |w: u32| if w == 0 { 0.0 } else { (1.0 / ((1u32 << w) - 1) as f64) as f32 };
-            let (a, b) = (tr.f(of(w)), tr.f(of(w.max(1) - 1)));
-            tr.b.constant_composite(v2f, [a, b])
-        })
-        .collect();
-    let shares = table(tr, v2f, shares);
     let ft = tr.b.type_function(v4u, [v4u, u, u]);
     let id = e(tr.b.begin_function(v4u, None, control, ft))?;
     let words = e(tr.b.function_parameter(v4u))?;
@@ -879,15 +889,23 @@ fn decoder(tr: &mut T, control: spirv::FunctionControl) -> R<Word> {
     let shift = e(tr.b.shift_left_logical(u, None, byte, k3))?;
     let first = e(tr.b.shift_right_logical(u, None, w[0], shift))?;
     let second = w[1];
-    let pt = tr.b.type_pointer(None, StorageClass::Private, v4u);
-    let p = e(tr.b.access_chain(pt, None, places, [dfmt]))?;
-    let row = e(tr.b.load(v4u, None, p, None, []))?;
+    // (Where each channel lies, two channels in a word, chosen by the format: no table, see below.)
+    let two = |r: &[(u32, u32); 4], k: usize| r[k].0 | r[k].1 << 8 | r[k + 1].0 << 16 | r[k + 1].1 << 24;
+    let known: Vec<(u32, u32, u32)> = CHANNELS.iter().enumerate().filter(|(_, r)| r[0].1 != 0).map(|(d, r)| (d as u32, two(r, 0), two(r, 2))).collect();
+    let mut row = [tr.u(0), tr.u(0)];
+    for (d, a, b) in known {
+        let c = is(tr, dfmt, d)?;
+        for (k, v) in [a, b].into_iter().enumerate() {
+            let v = tr.u(v);
+            row[k] = pick(tr, c, v, row[k])?;
+        }
+    }
     let (unorm, snorm, uscaled, sscaled, snorm_gl) = (is(tr, nfmt, 0)?, is(tr, nfmt, 1)?, is(tr, nfmt, 2)?, is(tr, nfmt, 3)?, is(tr, nfmt, 6)?);
     let snorm = or(tr, snorm, snorm_gl)?;
     let mut packed = Vec::new();
     for c in 0..4u32 {
-        let d = e(tr.b.composite_extract(u, None, row, [c]))?;
-        let (off, wid) = (bits(tr, d, 0, 8)?, bits(tr, d, 8, 8)?);
+        let (d, at) = (row[c as usize / 2], c % 2 * 16);
+        let (off, wid) = (bits(tr, d, at, 8)?, bits(tr, d, at + 8, 8)?);
         let w = if c >= 2 { pick(tr, is12, second, first)? } else { first };
         let raw = e(tr.b.bit_field_u_extract(u, None, w, off, wid))?;
         let ext = e(tr.b.bit_field_s_extract(u, None, w, off, wid))?;
@@ -895,10 +913,18 @@ fn decoder(tr: &mut T, control: spirv::FunctionControl) -> R<Word> {
         let rf = e(tr.b.convert_u_to_f(f, None, raw))?;
         let sf = e(tr.b.convert_s_to_f(f, None, ext_i))?;
         // unorm: raw / (2^w - 1); snorm: raw / (2^(w-1) - 1), not below -1.
-        let pt = tr.b.type_pointer(None, StorageClass::Private, v2f);
-        let p = e(tr.b.access_chain(pt, None, shares, [wid]))?;
-        let share = e(tr.b.load(v2f, None, p, None, []))?;
-        let (full, half) = (e(tr.b.composite_extract(f, None, share, [0]))?, e(tr.b.composite_extract(f, None, share, [1]))?);
+        // (Multiplied with a share, not divided: the driver divides by a number it knows beforehand in another way than by one it doesn't, and a vertex must
+        // come out the same to the last bit whether its format is a constant of the pipeline's or read while running: later passes draw where the depth is
+        // equal. Chosen by the width, not looked up: with a table of them NVIDIA's driver had every lane write the table into memory first, and skinning took
+        // 190 us instead of 70, 2026-12-24.)
+        let share = |w: u32| if w == 0 { 0.0 } else { (1.0 / ((1u32 << w) - 1) as f64) as f32 };
+        let (mut full, mut half) = (tr.f(share(16)), tr.f(share(15)));
+        for w in [2u32, 8, 10, 11] {
+            let c = is(tr, wid, w)?;
+            let (a, b) = (tr.f(share(w)), tr.f(share(w - 1)));
+            full = e(tr.b.select(f, None, c, a, full))?;
+            half = e(tr.b.select(f, None, c, b, half))?;
+        }
         let un = e(tr.b.f_mul(f, None, rf, full))?;
         let sn = e(tr.b.f_mul(f, None, sf, half))?;
         let m1 = tr.f(-1.0);

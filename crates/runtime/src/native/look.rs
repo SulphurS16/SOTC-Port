@@ -237,6 +237,35 @@ pub fn control(line: &str) {
         // buckets cpu|card: the static world's buckets outside a pass's planes in every culled section left out (`statics::CPU_BUCKETS`).
         Some("buckets") => super::statics::CPU_BUCKETS.store(w.next() == Some("cpu"), Relaxed),
         // apart on|off: programs with large groups that use group memory on levels of their own (`gnm::order::APART`).
+        // many 0|1: small steps of one program on one level as one dispatch, or each by itself; says how many went so since this was last asked.
+        Some("many") => {
+            if let Some(x) = w.next() {
+                gnm::tape::MANY.store(x != "0", Relaxed);
+            }
+            let m = core().programs.merged.each_ref().map(|x| x.swap(0, Relaxed));
+            crate::info!("native: {} steps went to the card as {}", m[0], m[1]);
+        }
+        // hung N|tell NAME: what hangs from bones (reins, mane, tail) in N steps a second, 0: in one each frame, as the game does; how each went since the last time.
+        // shares 0|1|tell: what the game's physics does by so much a frame made so much a time (`shares`); what the numbers are now.
+        Some("shares") => match w.next() {
+            Some("tell") => crate::shares::tell(),
+            v => crate::shares::switch(v != Some("0")),
+        },
+        Some("hung") => match w.next() {
+            Some("tell") => super::hung::tell(w.next().unwrap_or("")),
+            Some(n) => super::hung::RATE.store(n.parse().unwrap_or(60), Relaxed),
+            None => {}
+        },
+        // strands N|tell NAME: the original's own cloth (reins, hair, tails) in N steps a second, 0: in one each frame; what each did since the last time.
+        Some("strands") => match w.next() {
+            Some("tell") => super::strands::tell(w.next().unwrap_or("")),
+            Some(n) => super::strands::RATE.store(n.parse().unwrap_or(30), Relaxed),
+            None => {}
+        },
+        // lost: as if the card had stopped working now (what the player is told, how the program ends).
+        Some("lost") => core().g.as_if_lost(),
+        // pieces [frames]: what the game tells the card anew each frame, by who asks for the memory.
+        Some("pieces") => super::memory::PIECES.store(w.next().and_then(|v| v.parse().ok()).unwrap_or(8), Relaxed),
         // steps even|clock: the game's steps made even, or each as long as the clock says (`bytime::Even`).
         Some("steps") => crate::bytime::EVEN_STEPS.store(w.next() != Some("clock"), Relaxed),
         // alone 0|1: draws of depth alone with each material's own programs, or with those that stand in for all alike (`gnm::programs::Programs::depth_alone`);
@@ -355,7 +384,11 @@ pub fn control(line: &str) {
         // smear 0|1: a picture's blur as long as this one frame makes it, or as the last 1/30 s does (`camera`).
         Some("smear") => super::camera::EVEN.store(w.next() != Some("0"), std::sync::atomic::Ordering::Relaxed),
         // sync once|twice: what the processor writes while its pages are copied left for the next frame, or copied again (`memory::sync`).
-        Some("sync") => super::memory::TWICE.store(w.next() != Some("once"), Relaxed),
+        Some("sync") => match w.next() {
+            Some("tell") => super::memory::tell_sync(),
+            Some(x @ ("whole" | "pieces")) => super::memory::WHOLE.store(x == "whole", Relaxed),
+            x => super::memory::TWICE.store(x != Some("once"), Relaxed),
+        },
         // waves off|on: the water's waves in pictures between as the next frame has them, or on their way there (`waves`).
         Some("waves") => super::waves::OFF.store(w.next() == Some("off"), Relaxed),
         // fog 1|0: what the fog goes by, frame by frame (`fog`).

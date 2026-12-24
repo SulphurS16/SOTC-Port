@@ -325,6 +325,9 @@ impl Variant {
         if self.inside {
             h.words(&[0x494E_5344]);
         }
+        if self.many {
+            h.words(&[0x4D41_4E59]);
+        }
         if let Some(m) = &self.moves {
             h.words(&[0x4D4F_5645, m.tables[0], m.tables[1], m.before, m.record, m.after, m.models]);
         }

@@ -15,7 +15,7 @@
 use super::patch::{base, own, rd};
 use parking_lot::Mutex;
 use std::cell::Cell;
-use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering::*};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, Ordering::*};
 use std::sync::Arc;
 
 pub const START: u64 = 0x10_0000_0000;
@@ -422,6 +422,50 @@ static AGAIN: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 pub fn again() -> [u64; 2] {
     AGAIN.each_ref().map(|a| a.swap(0, Relaxed))
 }
+/// What asking and copying took since the last look (`native sync tell`): calls, all of it and the asking alone in ns, bytes asked about.
+static TOOK: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+pub fn tell_sync() {
+    let [n, all, asking, bytes] = TOOK.each_ref().map(|a| a.swap(0, Relaxed));
+    let n = n.max(1) as f64;
+    crate::info!("native: what the processor wrote: {:.3} ms a frame, {:.3} of it asking the system about {:.0} MiB", all as f64 / n / 1e6, asking as f64 / n / 1e6, bytes as f64 / MIB as f64 / n);
+}
+/// The pieces of a stretch that are in use, (first MiB, the one after the last); small holes belong to them. `whole`: from the first to the last at once.
+fn used(part: &[Megabyte], whole: bool) -> impl Iterator<Item = (usize, usize)> + '_ {
+    let mut at = 0;
+    std::iter::from_fn(move || {
+        let lo = at + part.get(at..)?.iter().position(|m| m.used != 0)?;
+        let hi = if whole {
+            part.iter().rposition(|m| m.used != 0)? + 1
+        } else {
+            let (mut hi, mut free) = (lo + 1, 0);
+            for (i, m) in part.iter().enumerate().skip(lo + 1) {
+                free = if m.used != 0 { 0 } else { free + 1 };
+                if free > 2 {
+                    break;
+                }
+                if free == 0 {
+                    hi = i + 1;
+                }
+            }
+            hi
+        };
+        at = hi;
+        Some((lo, hi))
+    })
+}
+/// Pieces of stretches (the stretch's number, address, bytes, in order) brought together to fewer: what lies between two of them, if it isn't much, is asked about as well.
+fn together(l: impl Iterator<Item = (usize, u64, u64)>) -> Vec<(usize, u64, u64)> {
+    let mut out: Vec<(usize, u64, u64)> = vec![];
+    for (s, p, n) in l {
+        match out.last_mut().filter(|x| x.0 == s && p >= x.1 && p <= x.1 + x.2 + MIB / 4) {
+            Some(x) => x.2 = x.2.max(p + n - x.1),
+            None => out.push((s, p, n)),
+        }
+    }
+    out
+}
+/// `native sync whole|pieces`, to compare.
+pub static WHOLE: AtomicBool = AtomicBool::new(false);
 /// (`native sync once|twice`, to compare.)
 pub static TWICE: AtomicBool = AtomicBool::new(true);
 
@@ -434,23 +478,35 @@ pub static TWICE: AtomicBool = AtomicBool::new(true);
 pub fn sync() {
     use windows_sys::Win32::System::Memory::GetWriteWatch;
     /// The pages the system named; the pieces copied: where they lie in the game's memory, how long they are, where their copy waits for the card.
-    type Kept = (Vec<usize>, Vec<(u64, u64, Arc<gnm::gpu::Buffer>, u64)>);
+    type Kept = (Vec<usize>, Vec<(u64, u64, Arc<gnm::gpu::Buffer>, u64, usize)>);
     static KEPT: Mutex<Kept> = Mutex::new((Vec::new(), Vec::new()));
     let mut kept = KEPT.lock();
     let (pages, pieces) = &mut *kept;
     pages.resize((STRETCH / 4096) as usize, 0);
     pieces.clear();
     let core = super::core();
+    let begun = std::time::Instant::now();
+    let mut asking = 0u64;
     // (Held: nothing is given back while it is copied.)
     let l = PLACES.lock();
     for turn in 0..if TWICE.load(Relaxed) { 4 } else { 1 } {
         let mut any = false;
-        for (s, part) in l[1].0.chunks(PER_STRETCH).enumerate() {
-            let (Some(lo), Some(hi)) = (part.iter().position(|m| m.used != 0), part.iter().rposition(|m| m.used != 0)) else { continue };
-            let (from, n) = (address(1, s * PER_STRETCH + lo), (hi + 1 - lo) as u64 * MIB);
+        // (Asking takes as long as what is asked about is large, 3 us a MiB and more: only about what is in use, and the times after the first only about what was
+        // copied. What else was written meanwhile is asked about next frame.)
+        let whole = WHOLE.load(Relaxed);
+        let ranges: Vec<(usize, u64, u64)> = if turn == 0 || whole {
+            l[1].0.chunks(PER_STRETCH).enumerate().flat_map(|(s, part)| used(part, whole).map(move |(lo, hi)| (s, address(1, s * PER_STRETCH + lo), (hi - lo) as u64 * MIB))).collect()
+        } else {
+            together(pieces.iter().map(|p| (p.4, p.0, p.1)))
+        };
+        for (s, from, n) in ranges {
+            let part = &l[1].0[s * PER_STRETCH..((s + 1) * PER_STRETCH).min(l[1].0.len())];
             let (mut count, mut size) = (pages.len(), 0u32);
+            let t = std::time::Instant::now();
             // SAFETY: a part of the range reserved with write watching; the list is as long as it says.
             let r = unsafe { GetWriteWatch(1, from as _, n as usize, pages.as_mut_ptr() as *mut _, &mut count, &mut size) };
+            asking += t.elapsed().as_nanos() as u64;
+            TOOK[3].fetch_add(n, Relaxed);
             if r != 0 {
                 static SAID: AtomicBool = AtomicBool::new(false);
                 if !SAID.swap(true, Relaxed) {
@@ -477,7 +533,7 @@ pub fn sync() {
                         let data = unsafe { std::slice::from_raw_parts(p as *const u8, (end - p) as usize) };
                         any = true;
                         let first = (turn > 0).then(|| pieces.iter().find(|x| x.0 <= p && end <= x.0 + x.1)).flatten();
-                        if let Some((at, _, b, o)) = first {
+                        if let Some((at, _, b, o, _)) = first {
                             // SAFETY: the piece's own part of the staging memory; the card fetches it only after the lists of this frame are handed over.
                             let copy = unsafe { std::slice::from_raw_parts_mut(b.ptr().add((o + (p - at)) as usize), data.len()) };
                             AGAIN[0].fetch_add(1, Relaxed);
@@ -487,7 +543,7 @@ pub fn sync() {
                             }
                         } else {
                             match core.arena.lay(p, data) {
-                                Ok((b, o)) => pieces.push((p, end - p, b, o)),
+                                Ok((b, o)) => pieces.push((p, end - p, b, o, s)),
                                 Err(e) => crate::error!("native: {} bytes at {p:#x} aren't copied to the card: {e}", data.len()),
                             }
                             COPIED.fetch_add(end - p, Relaxed);
@@ -502,6 +558,9 @@ pub fn sync() {
         }
     }
     pieces.clear();
+    TOOK[0].fetch_add(1, Relaxed);
+    TOOK[1].fetch_add(begun.elapsed().as_nanos() as u64, Relaxed);
+    TOOK[2].fetch_add(asking, Relaxed);
 }
 
 // --- The engine's functions -----------------------------------------------------------------------------------------------------
@@ -529,6 +588,39 @@ extern "sysv64" fn fit(pool: u64, heap: u64, bytes: u64, alignment: u32) -> u64 
     own::fit().map_or(0, |f| f(pool, heap, bytes, alignment))
 }
 
+/// So many frames more note who asks for memory to tell the card things in, and how much (`native pieces [frames]`).
+pub static PIECES: AtomicU32 = AtomicU32::new(0);
+/// By the callers in the game's code: how often, how many bytes, one of the pieces.
+#[allow(clippy::type_complexity)]
+static ASKED: Mutex<Option<std::collections::HashMap<Vec<u64>, (u64, u64, u64)>>> = Mutex::new(None);
+fn piece(bytes: u64, at: u64) {
+    let who = super::patch::callers(6);
+    let mut g = ASKED.lock();
+    let e = g.get_or_insert_with(Default::default).entry(who).or_default();
+    *e = (e.0 + 1, e.1 + bytes, at);
+}
+/// Once a frame: says what the frames noted came to.
+pub fn pieces_frame() {
+    static FRAMES: AtomicU32 = AtomicU32::new(0);
+    let left = PIECES.load(Relaxed);
+    if left == 0 {
+        return;
+    }
+    let n = FRAMES.fetch_add(1, Relaxed) + 1;
+    PIECES.store(left - 1, Relaxed);
+    if left > 1 {
+        return;
+    }
+    FRAMES.store(0, Relaxed);
+    let mut l: Vec<_> = ASKED.lock().take().unwrap_or_default().into_iter().collect();
+    l.sort_by_key(|x| std::cmp::Reverse(x.1.1));
+    let all: u64 = l.iter().map(|x| x.1.1).sum();
+    crate::info!("native: told a frame, the mean of {n}: {} KiB", all / n as u64 >> 10);
+    for (who, (k, b, at)) in l.iter().take(24) {
+        crate::info!("native: told a frame: {:7.1} KiB in {:5.1} pieces by {} (one at {at:#x})", *b as f64 / n as f64 / 1024.0, *k as f64 / n as f64, who.iter().map(|a| format!("{a:x}")).collect::<Vec<_>>().join(" < "));
+    }
+}
+
 /// Memory of a heap that empties itself after some frames. What the processor tells the card each frame comes from our own;
 /// what only the card writes (the particles' state, kept three frames) from the card's.
 extern "sysv64" fn frame_memory(heap: u64, bytes: u64, alignment: u32) -> u64 {
@@ -538,6 +630,9 @@ extern "sysv64" fn frame_memory(heap: u64, bytes: u64, alignment: u32) -> u64 {
     let core = super::core();
     if heap == base() + TOLD {
         if let Some(a) = core.frames().and_then(|f| f.take(bytes, alignment as u64)) {
+            if PIECES.load(Relaxed) != 0 {
+                piece(bytes, a);
+            }
             return a;
         }
     } else if heap == PARTICLES.load(Relaxed) {
@@ -558,6 +653,17 @@ extern "sysv64" fn frame_memory(heap: u64, bytes: u64, alignment: u32) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What the system is asked about: runs of megabytes in use, holes of one or two among them; or from the first to the last.
+    #[test]
+    fn asked() {
+        let l: Vec<Megabyte> = [0, 1, 1, 0, 0, 7, 0, 0, 0, 1, 0].into_iter().map(|used| Megabyte { heap: 0, used }).collect();
+        assert_eq!(used(&l, false).collect::<Vec<_>>(), [(1, 6), (9, 10)]);
+        assert_eq!(used(&l, true).collect::<Vec<_>>(), [(1, 10)]);
+        assert_eq!(used(&l[..1], false).count(), 0);
+        let near = together([(0, MIB, 4096), (0, MIB + 8192, 4096), (0, 3 * MIB, 4096), (1, 3 * MIB + 4096, 4096)].into_iter());
+        assert_eq!(near, [(0, MIB, 12288), (0, 3 * MIB, 4096), (1, 3 * MIB + 4096, 4096)]);
+    }
 
     /// Small blocks at the near end, sharing megabytes by heap, large ones at the far end; behind it when there is no room.
     #[test]

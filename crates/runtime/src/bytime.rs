@@ -244,13 +244,15 @@ impl Even {
 /// A frame of the game's begins (`native::frame::wait_frame`): how long its step is.
 pub fn begun() {
     if FIXED.load(Relaxed) {
-        return;
+        return crate::shares::begun(f32::from_bits(PRETEND.load(Relaxed)));
     }
     let mut s = STEPS.lock();
     let now = std::time::Instant::now();
     let d = s.last.replace(now).map_or(1.0, |t| (now - t).as_secs_f32());
     let step = if EVEN_STEPS.load(Relaxed) { s.step(d) } else { 0.0 };
     PRETEND.store(step.to_bits(), Release);
+    // (The clock's own length isn't known before the game has worked it out: the last one's stands for it.)
+    crate::shares::begun(if step > 0.0 { step } else { last_step() });
 }
 
 /// Run before the step is stored (rbx = the loop's timer): with a pretended step, xmm2 and [rbx+0x28] become it; then the
@@ -556,6 +558,7 @@ pub fn frame() {
     aa_frame();
     often_frame();
     track_frame();
+    crate::playing::frame();
     flush_frame();
     let mut g = SEARCH.lock();
     let Some(s) = g.as_mut() else { return };

@@ -134,6 +134,9 @@ pub enum Kind {
     /// A place in a scene that stands, however small, that doesn't come to rest: a thing whose light goes up and down from picture to picture at random, or
     /// that is there in one picture and not in the next, again and again (only the game's own frames show it, those between don't).
     Flicker,
+    /// A place that is always a little brighter, or darker, in pictures in between than in the engine's around them: something of a picture is made another way there.
+    /// (From another port, 2026-12-24.)
+    Unlike,
 }
 
 impl Kind {
@@ -148,6 +151,7 @@ impl Kind {
             Kind::Pop => "pop",
             Kind::Double => "double",
             Kind::Flicker => "flicker",
+            Kind::Unlike => "unlike",
         }
     }
 }
@@ -273,6 +277,10 @@ const UP_AND_DOWN: f32 = 0.12;
 const GOES_ON: f32 = 0.2;
 /// Strength from which such a place is told.
 const FLICKER: f32 = 2.0;
+/// `Kind::Unlike`: by so much (255ths a point) on average, so much of all that changes there one way, and as strong all together.
+const LEANS: f32 = 0.6;
+const ONE_WAY: f32 = 0.7;
+const UNLIKE: f32 = 3.0;
 
 /// How restless a cell has been.
 #[derive(Clone, Copy, Debug, Default)]
@@ -281,6 +289,8 @@ struct Restless {
     odd: [f32; 2],
     /// In what part its light went on, how far up and how far down a picture.
     steps: [f32; 3],
+    /// How much brighter it is in pictures in between than in those around them (and in those around them than in it, the other way round), and that without its sign.
+    leans: [f32; 2],
 }
 impl Restless {
     fn next(&mut self, odd: f32, step: f32) {
@@ -290,6 +300,14 @@ impl Restless {
         go(&mut self.steps[0], (step != 0.0) as u32 as f32);
         go(&mut self.steps[1], step.max(0.0));
         go(&mut self.steps[2], (-step).max(0.0));
+    }
+    fn lean(&mut self, by: f32) {
+        self.leans[0] += (by - self.leans[0]) / BACK_BY;
+        self.leans[1] += (by.abs() - self.leans[1]) / BACK_BY;
+    }
+    /// How much brighter (darker: below 0) pictures in between always are there.
+    fn unlike(&self) -> f32 {
+        if self.leans[0].abs() >= LEANS && self.leans[0].abs() >= ONE_WAY * self.leans[1] { self.leans[0] } else { 0.0 }
     }
     /// How much it counts, and in what part of the pictures it was so.
     fn counts(&self) -> (f32, f32) {
@@ -340,6 +358,8 @@ pub struct Judge {
     pub seen: Seen,
     /// How strong something there or gone has to be (`POP`; less for a closer look).
     pub pop: f32,
+    /// The last picture's `ease`.
+    eased: f32,
 }
 
 /// Most of a picture new (this share of its cells): another scene.
@@ -347,7 +367,7 @@ const CUT: f32 = 0.4;
 
 impl Judge {
     pub fn new(size: (u32, u32), grid: (u32, u32)) -> Judge {
-        Judge { size, grid, past: VecDeque::new(), open: Vec::new(), ids: 0, uneven: VecDeque::new(), cuts: VecDeque::new(), restless: vec![Restless::default(); (grid.0 * grid.1) as usize], seen: Seen::default(), pop: POP }
+        Judge { size, grid, past: VecDeque::new(), open: Vec::new(), ids: 0, uneven: VecDeque::new(), cuts: VecDeque::new(), restless: vec![Restless::default(); (grid.0 * grid.1) as usize], seen: Seen::default(), pop: POP, eased: 1.0 }
     }
 
     /// Events counted so far.
@@ -361,6 +381,11 @@ impl Judge {
 
     /// What is wrong with picture `number`, put between those `span` before and after it. `between`: it was drawn between two of the game's own.
     pub fn look(&mut self, number: u64, span: u64, cells: &[Cell], between: bool) -> Vec<Found> {
+        self.look_at(number, span, cells, between, 1.0)
+    }
+    /// The same with `ease`: how much stronger something has to be to count (1: as ever), for pictures between which the camera goes far: what stands right before it
+    /// flies past. (From another port, 2026-12-24.)
+    pub fn look_at(&mut self, number: u64, span: u64, cells: &[Cell], between: bool, ease: f32) -> Vec<Found> {
         let grid = self.grid;
         if cells.len() != grid.0 as usize * grid.1 as usize {
             return Vec::new();
@@ -374,13 +399,13 @@ impl Judge {
         let mut put = |kind, p: &Patch, at: Area| out.push(Found { kind, number, span, by: p.by * scale, cells: p.cells, at, often: 0.0 });
         // Only here, or only here not.
         let v: Vec<f32> = cells.iter().map(|c| c.alone() - 2.5).collect();
-        if let Some(p) = patches(&v, grid).first().filter(|p| p.by * scale >= FLASH[far]) {
+        if let Some(p) = patches(&v, grid).first().filter(|p| p.by * scale >= FLASH[far] * ease) {
             put(Kind::Flash, p, self.area(p));
         }
         // Darker, brighter.
         for sign in [-1.0f32, 1.0] {
             let v: Vec<f32> = cells.iter().map(|c| sign * c.shade() - 1.0).collect();
-            if let Some(p) = patches(&v, grid).first().filter(|p| p.by * scale >= SHADE[far] && p.cells as f32 * scale >= WIDE) {
+            if let Some(p) = patches(&v, grid).first().filter(|p| p.by * scale >= SHADE[far] * ease && p.cells as f32 * scale >= WIDE) {
                 put(Kind::Shade, p, self.area(p));
             }
         }
@@ -394,6 +419,8 @@ impl Judge {
         // (By the width of a picture of 1280.)
         let points = self.size.0 as f32 / 1280.0;
         let all = |v: &[f32]| v.iter().map(|x| *x as f64).sum::<f64>() / v.len() as f64;
+        // (Where all goes by quickly a few parts seem to stand.)
+        let slack = ease.sqrt().clamp(1.0, 5.0);
         self.seen.pictures += 1;
         let moves = long(on) >= 1.5 * points;
         self.seen.detail[moves as usize] += all(&detail);
@@ -409,7 +436,7 @@ impl Judge {
         let k = !between as usize;
         self.seen.parts[k] += ghosts.iter().filter(|g| g.1).count() as u64;
         self.seen.double[k] += v.iter().filter(|x| **x > 0.0).count() as u64;
-        if let Some(p) = patches(&v, grid).first().filter(|p| p.cells as f32 * scale >= DOUBLES) {
+        if let Some(p) = patches(&v, grid).first().filter(|p| p.cells as f32 * scale >= DOUBLES * slack) {
             // (Strong as a flash of as many cells is.)
             out.push(Found { kind: Kind::Double, number, span, by: 10.0 * p.by * scale, cells: p.cells, at: self.area(p), often: 0.0 });
         }
@@ -421,7 +448,7 @@ impl Judge {
             let one_way = a[0] * b[0] + a[1] * b[1];
             // (Back, and on again: a camera that shakes does so too, but not once between steps that go on.)
             let earlier = self.past.iter().rev().nth(1).map_or([0.0; 2], |p| p.usual);
-            if one_way < 0.0 && long(a).min(long(b)) >= 2.0 * points && earlier[0] * b[0] + earlier[1] * b[1] > 0.0 && long(earlier) >= 1.5 * points {
+            if one_way < 0.0 && long(a).min(long(b)) >= 2.0 * points * slack && earlier[0] * b[0] + earlier[1] * b[1] > 0.0 && long(earlier) >= 1.5 * points {
                 out.push(Found { kind: Kind::Back, number, span, by: long(a) / points, cells: cells.len() as u32, at: [0, 0, self.size.0, self.size.1], often: 0.0 });
             }
             let twice = long(a) <= 0.1 * long(b).min(long(earlier)) && long(b).min(long(earlier)) >= 2.0 * points && earlier[0] * b[0] + earlier[1] * b[1] > 0.0;
@@ -464,7 +491,7 @@ impl Judge {
                     out.push(Found { kind: Kind::Twice, number, span, by: long(b) / points, cells: stand as u32, at: [0, 0, self.size.0, self.size.1], often: 0.0 });
                 }
                 let v: Vec<f32> = l.iter().map(|x| (*x == Some(true)) as u32 as f32).collect();
-                if let Some(p) = patches(&v, grid).first().filter(|p| p.by * scale >= 6.0 && go_on as f32 * scale >= 60.0) {
+                if let Some(p) = patches(&v, grid).first().filter(|p| p.by * scale >= 6.0 * slack && go_on as f32 * scale >= 60.0) {
                     out.push(Found { kind: Kind::Behind, number, span, by: p.by * scale, cells: p.cells, at: self.area(p), often: 0.0 });
                 }
             }
@@ -483,6 +510,14 @@ impl Judge {
             let step = if step.abs() > STEP { step } else { 0.0 };
             *now = odd > 0.0 || step != 0.0;
             r.next(odd, step);
+            r.lean(if !stands { 0.0 } else if between { c.shade() } else { -c.shade() });
+        }
+        // (Said with a picture in between.)
+        for sign in if between { [-1.0f32, 1.0].as_slice() } else { &[] } {
+            let v: Vec<f32> = self.restless.iter().map(|r| (sign * r.unlike()).max(0.0)).collect();
+            if let Some(p) = patches(&v, grid).first().filter(|p| p.by * scale >= UNLIKE) {
+                out.push(Found { kind: Kind::Unlike, number, span, by: p.by * scale, cells: p.cells, at: self.area(p), often: sign * p.by / p.cells as f32 });
+            }
         }
         let v: Vec<f32> = self.restless.iter().map(|r| r.counts().0).collect();
         for p in patches(&v, grid).iter().take(12).filter(|p| p.by * scale >= FLICKER) {
@@ -513,7 +548,7 @@ impl Judge {
                         there.new[i] - 4.0 - 4.0 * most
                     })
                     .collect();
-                if let Some(p) = patches(&v, grid).first().filter(|p| p.by * scale >= self.pop) {
+                if let Some(p) = patches(&v, grid).first().filter(|p| p.by * scale >= self.pop * ease.max(self.eased)) {
                     // (The grid's pictures: what was new is in the one after.)
                     let f = Found { kind: Kind::Pop, number: there.number + 1, span, by: p.by * scale, cells: p.cells, at: self.area(p), often: 0.0 };
                     out.push(f);
@@ -521,6 +556,7 @@ impl Judge {
             }
             self.past.pop_front();
         }
+        self.eased = ease;
         out
     }
 
@@ -724,6 +760,26 @@ mod tests {
         // While the camera moves the cells don't hold still: nothing is said.
         let mut j = Judge::new(SIZE, GRID);
         assert_eq!((2..150).flat_map(|n| j.look(n, 1, &cells(n, 9), n % 2 == 0)).filter(|f| f.kind == Kind::Flicker).count(), 0);
+    }
+
+    #[test]
+    fn pictures_in_between_that_are_always_darker_somewhere() {
+        // A lamp's glare that is a little weaker in every picture in between, and a flame that is another one in each of the game's frames, which the picture after it shows again.
+        let flame = |n: u64| 300 + [0, 40, 10, 70, 30, 55, 5][(n / 2 % 7) as usize];
+        let glare = |n: u64| if n % 2 == 0 { 392 } else { 400 };
+        let mut j = Judge::new(SIZE, GRID);
+        let mut found = Vec::new();
+        for n in 2..200u64 {
+            let mut l = plain([0, 0]);
+            within(&mut l, [8, 8, 9, 9], |c| c.colors = [n - 1, n, n + 1].map(|n| [1024 * glare(n); 3]));
+            within(&mut l, [20, 12, 20, 13], |c| c.colors = [n - 1, n, n + 1].map(|n| [1024 * flame(n + 1); 3]));
+            found.extend(j.look(n, 1, &l, n % 2 == 0).into_iter().filter(|f| f.kind == Kind::Unlike));
+        }
+        assert!(!found.is_empty() && found.iter().all(|f| f.at == [256, 256, 320, 320] && f.number % 2 == 0), "{found:?}");
+        let by = found.last().unwrap().often;
+        assert!((by + 8.0 * 255.0 / 1023.0).abs() < 0.1, "{by}");
+        // (What the flame does is no fault of a picture in between.)
+        assert_eq!(found.iter().filter(|f| f.at[0] >= 640).count(), 0);
     }
 
     #[test]

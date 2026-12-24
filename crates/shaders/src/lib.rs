@@ -123,6 +123,10 @@ pub struct Variant {
     pub position: bool,
     /// Decals' pixel programs drawn many in one go: they leave out the points outside their box themselves (`emit::inside`).
     pub inside: bool,
+    /// Compute programs dispatched many times at once, a few groups each: one dispatch does them all (`emit::memory::many`). Its first two registers are the
+    /// card's address of a table of the dispatches (`MANY_WORDS` each: their registers, then how many groups in each direction), the next two that of a list with
+    /// a word for each group: which dispatch it belongs to (lower half) and which of its groups it is (upper half).
+    pub many: bool,
     /// For looking for faults: before the instruction at each of these places (bytes) count the lanes at work, and keep a
     /// register (from 256 on a vector register) of one of them. Two words each in the buffer `ROW_IMAGES` names in words 2, 3.
     pub probes: Vec<(u32, Option<u16>)>,
@@ -153,6 +157,9 @@ pub enum Movers {
     Sprites(u32),
     Models(u32),
 }
+
+/// Words of a dispatch in the table `Variant::many` reads.
+pub const MANY_WORDS: u32 = 20;
 
 pub use emit::moves::WORDS as MOVES_WORDS;
 pub use emit::{ANY, ANY_FORMAT, FORMAT_BITS, Formats, How, ImageUse, Look, MOST_FORMATS, Named, Reach, Source, Touch};
@@ -198,6 +205,11 @@ impl Program {
 }
 
 /// What each image instruction of a program (by its place in the code) reads or writes, as worked out from its use.
+/// Buffers through which its lanes hand something to each other: the instructions that do in loops, and how many are read behind a write.
+pub fn handed(code: &[u32], user_registers: u16) -> Result<(usize, usize), String> {
+    emit::handed_of(code, user_registers).map(|h| (h.at.len(), h.behind))
+}
+
 pub fn image_uses(code: &[u32], user_registers: u16) -> Result<Vec<(u32, ImageUse)>, String> {
     emit::image_uses(code, user_registers)
 }

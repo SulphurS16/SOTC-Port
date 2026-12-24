@@ -12,6 +12,7 @@ mod fog;
 mod film;
 mod frame;
 mod hold;
+pub mod hung;
 pub mod hud;
 pub mod latency;
 pub mod loading;
@@ -25,6 +26,7 @@ pub mod patches;
 pub(crate) mod patch;
 mod room;
 mod statics;
+pub mod strands;
 mod textures;
 pub mod camera;
 mod showing;
@@ -179,6 +181,7 @@ pub fn start(title: Option<&str>) -> Result<(), String> {
     gnm::tape::BESIDE.store(beside, std::sync::atomic::Ordering::Relaxed);
     *gnm::gpu::DEVICE.lock() = crate::config::settings().gpu.clone();
     let g = gnm::gpu::Gpu::open(&kept, current && !cold(), std::env::var("SOTC_VALIDATION").is_ok_and(|v| v == "1"), extras)?;
+    g.when_lost(crate::card_lost);
     if ups {
         let r = g.raw();
         crate::upscale::use_device(crate::upscale::Vkx::new(r.instance, r.physical, r.device, Box::new(move |f| g.alone(f))));
@@ -289,7 +292,7 @@ pub fn start(title: Option<&str>) -> Result<(), String> {
 
 /// Puts our functions in place of the game's, as its code is loaded.
 pub fn install(p: &mut crate::patch::Patcher) {
-    let mut l = vec![calls::table(), textures::table(), waits::table(), memory::table(), buffers::table(), statics::table(), decals::table(), timeline::table(), hold::table(), between::table(), camera::table(), angles::table(), patches::table(), water::table(), fog::table(), loading::table(), wishes::table()];
+    let mut l = vec![calls::table(), textures::table(), waits::table(), memory::table(), buffers::table(), statics::table(), decals::table(), timeline::table(), hold::table(), between::table(), camera::table(), angles::table(), patches::table(), water::table(), fog::table(), loading::table(), wishes::table(), strands::table(), hung::table()];
     if far::wanted() {
         l.push(far::table());
     }
@@ -297,6 +300,7 @@ pub fn install(p: &mut crate::patch::Patcher) {
     fog::TELL.store(std::env::var("SOTC_FOG").is_ok_and(|v| v.trim() == "1"), std::sync::atomic::Ordering::Relaxed);
     patches::TELL.store(std::env::var("SOTC_PATCHES").is_ok_and(|v| v.trim() == "1"), std::sync::atomic::Ordering::Relaxed);
     patches::set_reach(patches::percent(crate::config::settings().foliage));
+    hung::begin();
     patches::install(p);
     loading::install(p);
     let done: usize = l.iter().map(|t| patch::install(p, t)).sum();
@@ -340,6 +344,13 @@ pub fn control(line: &str) {
 /// The processor touched memory that isn't there: whether that was ours, and can go on.
 pub fn touched(address: u64, write: bool, at: String) -> bool {
     CORE.get().is_some() && buffers::touched(address, write, at)
+}
+
+/// No frame has come for a while: whether the card still answers. (A lost one is told, `card_lost`, instead of a picture that stands still.)
+pub fn still_there() {
+    if let Some(c) = CORE.get() {
+        c.g.still_there();
+    }
 }
 
 /// What a run that stands still may be waiting for.

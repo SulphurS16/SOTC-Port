@@ -104,6 +104,7 @@ pub fn flip(ctx: u64, buffer: i32, arg: i64) {
     super::water::frame();
     crate::prompts::tend(&core().textures);
     super::memory::sync();
+    super::memory::pieces_frame();
     let shown = textures::display(buffer);
     gnm::watch::again(core());
     mark("the last list is ready", 0);
@@ -248,6 +249,8 @@ pub fn wait_frame(label: u64, want: u64) {
     }
     super::latency::begin(ended + 1);
     crate::bytime::begun();
+    super::strands::FRAME.fetch_add(1, Relaxed);
+    super::hung::FRAME.fetch_add(1, Relaxed);
 }
 
 // --- Pace -------------------------------------------------------------------------------------------------------------------

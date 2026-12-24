@@ -1666,7 +1666,7 @@ impl Context {
         if crate::watch::on() {
             crate::watch::say(self.core, "dispatch", &p.name, &self.stages[COMPUTE].user);
         }
-        self.add(Step { pipeline: Some(pipeline), program: Some(p), what, words, count, own: (0, 0), name: None, read_after: false }, &[]);
+        self.add(Step { pipeline: Some(pipeline), program: Some(p), edition, what, words, count, own: (0, 0), name: None, read_after: false }, &[]);
         true
     }
     fn add(&mut self, mut s: Step, touches: &[Touch]) {
@@ -1739,7 +1739,7 @@ impl Context {
     pub fn run(&mut self, name: &str, p: &'static Pipeline, words: &[u32], groups: [u32; 3], touches: &[Touch]) {
         let mut w = [0; 16];
         w[..words.len()].copy_from_slice(words);
-        self.add(Step { pipeline: Some(Made::Now(p)), program: None, what: What::Groups(groups), words: w, count: words.len() as u8, own: (0, 0), name: None, read_after: false }, touches);
+        self.add(Step { pipeline: Some(Made::Now(p)), program: None, edition: 0, what: What::Groups(groups), words: w, count: words.len() as u8, own: (0, 0), name: None, read_after: false }, touches);
         self.did(|s| format!("{} {name}", s.part.join(" / ")));
         self.mark(|_| format!("{groups:?} of {name}"));
         self.step(None, |_| format!("dispatch {groups:?} of {name}"));
@@ -1815,7 +1815,7 @@ impl Context {
         self.step(None, |_| format!("label {address:#x} = {:x?}", &words[..n]));
         let t = Touch::Memory { from: address, to: address + n as u64 * 4, how: How::Written };
         let shared = self.core.space.shared(address);
-        self.add(Step { pipeline: None, program: None, what: What::Write { b, at, shared }, words: w, count: n as u8, own: (0, 0), name: None, read_after: false }, &[t]);
+        self.add(Step { pipeline: None, program: None, edition: 0, what: What::Write { b, at, shared }, words: w, count: n as u8, own: (0, 0), name: None, read_after: false }, &[t]);
         self.barrier();
         true
     }

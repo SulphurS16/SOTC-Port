@@ -608,6 +608,7 @@ pub fn apply(p: &mut Patcher, name: &str) {
     crate::fov::install(p);
     crate::bytime::workers(p);
     crate::bytime::install(p);
+    crate::shares::install(p);
     // (The game's jitter, captured and widened for an upscaler.)
     crate::upscale::install(p);
     crate::native::install(p);

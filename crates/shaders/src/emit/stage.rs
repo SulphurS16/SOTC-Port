@@ -106,7 +106,6 @@ pub fn inputs(tr: &mut T) -> R<()> {
         Stage::Compute => {
             let u = tr.t.u32;
             let lid = tr.input(tr.t.v3u, Some(BuiltIn::LocalInvocationId), None);
-            let wid = tr.input(tr.t.v3u, Some(BuiltIn::WorkgroupId), None);
             let lidx = tr.input(u, Some(BuiltIn::LocalInvocationIndex), None);
             let r2 = tr.spec.cs_rsrc2;
             let ids = ((r2 >> 11) & 3).min(2);
@@ -132,7 +131,13 @@ pub fn inputs(tr: &mut T) -> R<()> {
                     tr.set_vreg_raw(k, c)?;
                 }
             }
-            let w = e(tr.b.load(tr.t.v3u, None, wid, None, []))?;
+            let w = match tr.group {
+                Some(g) => g,
+                None => {
+                    let wid = tr.input(tr.t.v3u, Some(BuiltIn::WorkgroupId), None);
+                    e(tr.b.load(tr.t.v3u, None, wid, None, []))?
+                }
+            };
             let mut s = tr.spec.user_sgprs as u32;
             for k in 0..3 {
                 if r2 & (1 << (7 + k)) != 0 {

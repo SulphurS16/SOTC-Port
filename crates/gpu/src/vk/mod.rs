@@ -312,6 +312,9 @@ impl Gpu {
                 None
             };
             // The device: one that does Vulkan 1.3 with what the base path needs, the player's choice first (`DEVICE`), a discrete one before an integrated one.
+            // (`GPU_OFFLINE=1`: AMD's driver told to go on without a card, which has no queues; it compiles as for one. `tools/amd.sh`, from another port
+            // port.)
+            let offline = std::env::var("GPU_OFFLINE").is_ok_and(|v| v == "1");
             let mut all: Vec<(u32, vk::PhysicalDevice, u32, String)> = Vec::new();
             for p in err("devices", instance.enumerate_physical_devices())? {
                 let props = instance.get_physical_device_properties(p);
@@ -321,7 +324,7 @@ impl Gpu {
                     continue;
                 }
                 let fam = instance.get_physical_device_queue_family_properties(p).iter().position(|q| q.queue_flags.contains(vk::QueueFlags::GRAPHICS | vk::QueueFlags::COMPUTE));
-                let Some(fam) = fam else { continue };
+                let Some(fam) = fam.or(offline.then_some(0)) else { continue };
                 let wanted = std::env::var("GPU_DEVICE").ok().or(Some(DEVICE.lock().clone())).is_some_and(|v| !v.trim().is_empty() && name.to_lowercase().contains(&v.trim().to_lowercase()));
                 let score = match props.device_type {
                     vk::PhysicalDeviceType::DISCRETE_GPU => 3,
@@ -592,7 +595,7 @@ impl Gpu {
             let sharing: Vec<u32> = [Some(family), beside.filter(|f| *f != family), copies].into_iter().flatten().collect();
             let two = beside == Some(family);
             let queues: Vec<_> = sharing.iter().map(|&f| vk::DeviceQueueCreateInfo::default().queue_family_index(f).queue_priorities(&prio[..1 + (two && f == family) as usize])).collect();
-            let mut info = vk::DeviceCreateInfo::default().queue_create_infos(&queues).enabled_features(&want).push_next(&mut w11).push_next(&mut w12).push_next(&mut w13);
+            let mut info = vk::DeviceCreateInfo::default().queue_create_infos(if offline { &[] } else { &queues }).enabled_features(&want).push_next(&mut w11).push_next(&mut w12).push_next(&mut w13);
             if robust {
                 names.push(ash::ext::robustness2::NAME.as_ptr());
                 info = info.push_next(&mut w_robust);
@@ -681,7 +684,7 @@ impl Gpu {
             let info = info.enabled_extension_names(&names);
             let dev = instance.create_device(pdev, &info, None).map_err(|e| format!("device: {e}"))?;
             let families = [family, beside.unwrap_or(family), copies.unwrap_or(family)];
-            let mut queue = families.map(|f| dev.get_device_queue(f, 0));
+            let mut queue = families.map(|f| if offline { vk::Queue::null() } else { dev.get_device_queue(f, 0) });
             if two {
                 queue[1] = dev.get_device_queue(family, 1);
             }
@@ -863,7 +866,12 @@ impl Gpu {
                 continue;
             }
             // SAFETY: the device's own semaphore.
-            let done = unsafe { self.dev.get_semaphore_counter_value(s) }.unwrap_or(0);
+            let done = unsafe { self.dev.get_semaphore_counter_value(s) }.unwrap_or_else(|e| {
+                if e == vk::Result::ERROR_DEVICE_LOST {
+                    self.lost();
+                }
+                0
+            });
             while l.front().is_some_and(|&n| n <= done) {
                 l.pop_front();
             }

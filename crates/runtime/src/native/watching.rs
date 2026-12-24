@@ -316,11 +316,14 @@ fn worth(f: &Found) -> f32 {
         // (Five cells of 920 that show a fifth of the picture before.)
         Kind::Double => 10.0,
         Kind::Flicker => 2.0,
+        Kind::Unlike => 3.0,
     }
 }
 fn line(e: &Event, told: &str) -> String {
     let f = &e.worst;
-    let how = if f.kind == Kind::Flicker {
+    let how = if f.kind == Kind::Unlike {
+        format!(", always {:.1} shades {} in pictures in between", f.often.abs(), if f.often > 0.0 { "brighter" } else { "darker" })
+    } else if f.kind == Kind::Flicker {
         format!(", restless in {:.0} % of them", 100.0 * f.often)
     } else if f.span > 1 {
         ", against those four before and after".into()
@@ -351,6 +354,15 @@ fn stretch(s: &Seen, set: &str) -> String {
     let part = |k: usize| 100.0 * s.double[k] as f64 / s.parts[k].max(1) as f64;
     let double = if s.parts[0] + s.parts[1] > 0 { format!("; double {:.2} % of the {} parts that move in the engine's pictures, {:.2} % of {} in those between", part(1), s.parts[1], part(0), s.parts[0]) } else { String::new() };
     format!("{} pictures: {} standing (detail {:.2}, {:.3} from one to the next), {} moving (detail {:.2}){between}{double}; {set}", s.pictures, s.still, s.detail[0] / still, s.restless / still, s.moving, s.detail[1] / moving)
+}
+
+/// How much stronger something has to be to count while the camera goes so far between the picture before and the one after: things right before it fly past.
+/// (From another port, whose limits are far lower: they would say nothing about a gallop, where the owner saw the grass disappear. A gallop at 60
+/// pictures a second is 0.4 m, a quick turn of the mouse some degrees.)
+fn ease(a: &Rows, b: &Rows) -> f32 {
+    let metres = (0..3).map(|r| (a[r][3] - b[r][3]).powi(2)).sum::<f32>().sqrt();
+    let degrees = (0..3).map(|r| a[r][2] * b[r][2]).sum::<f32>().clamp(-1.0, 1.0).acos().to_degrees();
+    1.0 + ((metres - 0.5).max(0.0) / 0.5).powi(2) + ((degrees - 3.0).max(0.0) / 3.0).powi(2)
 }
 
 /// The thread that reads the card's words.
@@ -417,7 +429,16 @@ fn judging(from: mpsc::Receiver<Job>) {
                         d.push((number + 1, mean(&cells[..low]), mean(&cells[low..])));
                     }
                 }
-                let found = j.look(number, span, &cells, between);
+                // (How far the camera goes from the picture before to the one after.)
+                let ease = {
+                    let g = EYE.lock();
+                    let of = |n: u64| g.as_ref().and_then(|e| e.made(n)).map(|m| m.seen.camera);
+                    match (of(number - span), of(number + span)) {
+                        (Some(a), Some(b)) => ease(&a, &b),
+                        _ => 1.0,
+                    }
+                };
+                let found = j.look_at(number, span, &cells, between, ease);
                 if let Some(e) = EYE.lock().as_mut() {
                     e.watch.read(l);
                 }

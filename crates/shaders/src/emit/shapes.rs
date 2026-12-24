@@ -2,8 +2,8 @@
 //! reads it from the T# while running. Here it has to be known when the program is translated, so it is worked out from how
 //! the program uses the image; `Variant::images` puts right what the runtime finds different in a T#.
 
-use crate::Variant;
-use gcn::analysis::{Plan, ResKind};
+use crate::{Stage, Variant};
+use gcn::analysis::{Plan, Prov, Ptr, ResKind};
 use gcn::{Enc, Inst};
 use std::collections::BTreeMap;
 
@@ -34,12 +34,40 @@ pub struct ImageUse {
     pub storage: bool,
 }
 
+/// Places in the engine's tables (the program's stage, the table's place among the program's own words, the image's in the table) whose images aren't what their use
+/// looks like. Of 611 images whose kind was met in play, a place had one kind in all but four of 121 places, and at these it was never the guessed one
+/// (2026-12-24): a program met for the first time isn't made twice, which held a frame up for a tenth of a second. (The first: what the lighting reads of the
+/// surfaces, 32 programs met, 44 not yet.) A place told wrong costs what a wrong guess always did.
+const PLACES: &[(Stage, u32, u32, (Shape, Class), (Shape, Class))] = &[
+    (Stage::Pixel, 8, 2304, (Shape::D2, Class::Float), (Shape::D2, Class::Uint)),
+    (Stage::Pixel, 40, 176, (Shape::D2, Class::Uint), (Shape::D3, Class::Uint)),
+    (Stage::Pixel, 48, 176, (Shape::D2, Class::Uint), (Shape::D3, Class::Uint)),
+    (Stage::Pixel, 0, 2432, (Shape::D2, Class::Float), (Shape::D3, Class::Float)),
+    (Stage::Pixel, 0, 2720, (Shape::D3, Class::Float), (Shape::D2, Class::Float)),
+    (Stage::Vertex, 24, 64, (Shape::D3, Class::Float), (Shape::D2, Class::Float)),
+    (Stage::Vertex, 24, 80, (Shape::D3, Class::Float), (Shape::D2, Class::Float)),
+    (Stage::Vertex, 32, 192, (Shape::D3, Class::Float), (Shape::D2, Class::Float)),
+    (Stage::Compute, 0, 48, (Shape::D2, Class::Float), (Shape::D2, Class::Uint)),
+    (Stage::Compute, 8, 272, (Shape::D2, Class::Float), (Shape::D3, Class::Float)),
+    (Stage::Compute, 8, 312, (Shape::D2, Class::Float), (Shape::D3, Class::Float)),
+    (Stage::Compute, 8, 336, (Shape::D2, Class::Uint), (Shape::D3, Class::Uint)),
+    (Stage::Compute, 8, 464, (Shape::D2, Class::Float), (Shape::D3, Class::Float)),
+    (Stage::Compute, 8, 512, (Shape::D2, Class::Float), (Shape::D3, Class::Float)),
+];
+fn by_place(stage: Option<Stage>, first: Option<&Prov>, guess: (Shape, Class)) -> (Shape, Class) {
+    let Some(Prov::Mem(Ptr::Mem(table, a), b)) = first else { return guess };
+    if **table != Ptr::User(0) {
+        return guess;
+    }
+    PLACES.iter().find(|p| Some(p.0) == stage && (p.1, p.2) == (*a, *b) && p.3 == guess).map_or(guess, |p| p.4)
+}
+
 pub struct Shapes {
     by_resource: BTreeMap<usize, ImageUse>,
 }
 
 impl Shapes {
-    pub fn of(code: &[Inst], plan: &Plan, v: &Variant) -> Shapes {
+    pub fn of(code: &[Inst], plan: &Plan, v: &Variant, stage: Option<Stage>) -> Shapes {
         let mut uses: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
         for (k, i) in code.iter().enumerate() {
             if i.enc == Enc::Mimg {
@@ -54,8 +82,7 @@ impl Shapes {
             .filter(|(r, _)| plan.resources[*r].kind == ResKind::Image)
             .map(|(r, at)| {
                 let known = v.images.iter().find(|x| x.0 == r as u32);
-                let shape = known.map_or_else(|| shape(code, &at, &cubes), |x| x.1);
-                let class = known.map_or_else(|| class(code, &at), |x| x.2);
+                let (shape, class) = known.map_or_else(|| by_place(stage, plan.resources[r].dwords.first(), (shape(code, &at, &cubes), class(code, &at))), |x| (x.1, x.2));
                 (r, ImageUse { resource: r as u32, shape, class, storage: plan.resources[r].written })
             })
             .collect();
@@ -162,7 +189,7 @@ fn cube_registers(code: &[Inst]) -> Vec<(usize, u16)> {
 }
 
 /// The instruction that last wrote `reg` before `at`, in program order.
-fn writer(code: &[Inst], at: usize, reg: u16) -> Option<usize> {
+pub(super) fn writer(code: &[Inst], at: usize, reg: u16) -> Option<usize> {
     (0..at).rev().find(|&k| writes(&code[k]).is_some_and(|(a, n)| (a..a + n).contains(&reg)))
 }
 

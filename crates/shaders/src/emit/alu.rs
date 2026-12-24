@@ -1559,7 +1559,11 @@ pub fn vector(tr: &mut T, ins: &Inst) -> R<()> {
             fout(tr, &v, r)?;
         }
         0x187 | 0x188 | 0x18C | 0x18D => {
-            let a = fsrc(tr, ins, &v, 0)?;
+            let mut a = fsrc(tr, ins, &v, 0)?;
+            if tr.whole.contains(&ins.pc) {
+                let little = tr.f(1.0 / 64.0);
+                a = e(tr.b.f_add(f, None, a, little))?;
+            }
             let r = match v.op {
                 // (NaN converts to 0.)
                 0x187 => {
@@ -1642,9 +1646,9 @@ pub fn vector(tr: &mut T, ins: &Inst) -> R<()> {
                 0x1A3 => tr.glsl1(f, GLOp::RoundEven, a)?,
                 0x1A4 => tr.glsl1(f, GLOp::Floor, a)?,
                 0x1A5 | 0x1C6 => tr.glsl1(f, GLOp::Exp2, a)?,
-                0x1A7 | 0x1C5 => tr.glsl1(f, GLOp::Log2, a)?,
-                // v_log_clamp_f32: -inf (log of 0) clamped to -max_float.
-                0x1A6 => {
+                // The logarithm of 0 is the largest negative number (v_log_clamp_f32's rule), for v_log_f32 too: minus infinity times 0 is not a number, and one
+                // point without a number a blur or the glow spreads over the picture. (`pow(0, 0)` of a light did that in another port.)
+                0x1A6 | 0x1A7 | 0x1C5 => {
                     let r = tr.glsl1(f, GLOp::Log2, a)?;
                     clamp_inf(tr, r)?
                 }

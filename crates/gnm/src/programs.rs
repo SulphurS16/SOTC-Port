@@ -24,6 +24,9 @@ struct Edition {
     moves: bool,
     module: OnceLock<Option<Module>>,
     compute: OnceLock<Option<Pipeline>>,
+    /// The one that does many dispatches at once (`Programs::many`), and whether it was asked for.
+    many: OnceLock<Option<Pipeline>>,
+    many_asked: std::sync::atomic::AtomicBool,
 }
 /// How many editions of one program there may be.
 const EDITIONS: usize = 8;
@@ -345,6 +348,10 @@ pub struct Programs {
     /// Compute programs whose pipelines dispatches wait for (`want`): made before anything else, the largest first. (A first start's
     /// world stood still 30 s while one of the game's workers made those of its dispatches one after another, 2026-12-22.)
     wanted: Mutex<Vec<(&'static Program, u8)>>,
+    /// Compute programs' editions to be made for many dispatches at once, once nothing is waited for.
+    manies: Mutex<VecDeque<(&'static Program, u8)>>,
+    /// Steps that went to the card together with others, and as how many dispatches.
+    pub merged: [AtomicUsize; 2],
     more: Condvar,
     /// What earlier runs learned of programs' images, by their hash (`Program::images`); and the file that remembers. A start begins
     /// with it, and looks again all the same.
@@ -508,6 +515,8 @@ impl Programs {
             everything: std::sync::atomic::AtomicBool::new(true),
             storing: AtomicUsize::new(0),
             wanted: Mutex::default(),
+            manies: Mutex::default(),
+            merged: Default::default(),
             more: Condvar::new(),
             known: RwLock::default(),
             changed: AtomicU32::new(0),
@@ -673,6 +682,13 @@ impl Programs {
                                 self.part(m, if pixel { PIXEL_PART } else { FRONT_PART }, formats);
                             }
                         }
+                        q = self.queue.lock();
+                        continue;
+                    }
+                    let many = self.manies.lock().pop_front();
+                    if let Some((p, e)) = many {
+                        drop(q);
+                        self.make_many(p, e);
                         q = self.queue.lock();
                         continue;
                     }
@@ -1301,6 +1317,33 @@ impl Programs {
             self.more.notify_one();
         }
         true
+    }
+
+    /// A compute program's edition that does many dispatches at once (`shaders::Variant::many`); None: there is none, or not yet (it is asked for, and nobody
+    /// waits for it).
+    pub fn many(&self, p: &'static Program, edition: u8) -> Option<&Pipeline> {
+        let x = p.of(edition);
+        if let Some(m) = x.many.get() {
+            return m.as_ref();
+        }
+        if !x.moves && !x.many_asked.swap(true, Relaxed) {
+            self.manies.lock().push_back((p, edition));
+            let _q = self.queue.lock();
+            self.more.notify_one();
+        }
+        None
+    }
+    fn make_many(&self, p: &'static Program, edition: u8) {
+        let x = p.of(edition);
+        x.many.get_or_init(|| {
+            let v = Variant { images: if edition == 0 { vec![] } else { x.images.clone() }, many: true, ..Default::default() };
+            let (s, m) = self.timed(p, &v, "many at once").map_err(|e| gpu::say(1, &format!("{}: {e}", p.name))).ok()?;
+            let m = match m {
+                Some(m) => m,
+                None => self.g.module(&s.spirv).map_err(|e| gpu::say(1, &format!("{}: {e}", p.name))).ok()?,
+            };
+            self.g.compute(&m, if s.wave64 { 64 } else { self.options.subgroup_size }).map_err(|e| gpu::say(1, &format!("{}, many at once: {e}", p.name))).ok()
+        });
     }
 
     /// The edition of a program that moves things which notes how far each went, for images as `edition` has them: None as long as it isn't made (it is asked for,

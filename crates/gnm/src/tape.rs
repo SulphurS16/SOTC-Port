@@ -77,6 +77,8 @@ pub struct Step {
     pub pipeline: Option<Made>,
     /// The game's program; None: one of ours, or no program.
     pub program: Option<&'static Program>,
+    /// Which edition of it.
+    pub edition: u8,
     pub what: What,
     pub words: [u32; 16],
     pub count: u8,
@@ -691,8 +693,92 @@ fn comes(w: &dyn Again, lists: &[Tape], x: &(u32, u32, u32)) -> bool {
     l[k].program.is_some_and(|p| w.program(p.code)) && w.step(l, k)
 }
 
+/// Steps of one program on one level, which need no order among themselves, go to the card as one dispatch where they are small (`native many 0|1`): particles, the
+/// static world's and the grass's lists start hundreds of steps of one group or a few each frame, each of which costs the card's front end and the threads that make
+/// the commands as much as a large one. (`shaders::Variant::many`: the program looks up which of them each group belongs to.)
+pub static MANY: AtomicBool = AtomicBool::new(true);
+/// So many steps are worth it; one with more groups than this goes by itself.
+const FEW: usize = 3;
+const SMALL: u32 = 64;
+
+/// Memory for what such dispatches look up, told while the commands are made: gone round again and again, so much larger than what some frames take (80 KiB each at the
+/// plain) that nobody needs to know when the card is done with a piece.
+struct Ring {
+    b: Buffer,
+    at: std::sync::atomic::AtomicU64,
+}
+fn ring(g: &'static gpu::Gpu, words: &[u32]) -> Option<u64> {
+    const SIZE: u64 = 4 << 20;
+    static RING: std::sync::OnceLock<Option<Ring>> = std::sync::OnceLock::new();
+    let r = RING.get_or_init(|| g.direct_buffer(SIZE).or_else(|_| g.upload_buffer(SIZE)).ok().map(|b| Ring { b, at: Default::default() })).as_ref()?;
+    let n = (words.len() as u64 * 4).next_multiple_of(64);
+    if n > SIZE / 16 {
+        return None;
+    }
+    let at = loop {
+        let a = r.at.fetch_add(n, Relaxed) % SIZE;
+        if a + n <= SIZE {
+            break a;
+        }
+    };
+    // SAFETY: within the buffer; nobody else has this piece before the ring comes round again.
+    unsafe { std::ptr::copy_nonoverlapping(words.as_ptr(), (r.b.ptr() as *mut u8).add(at as usize) as *mut u32, words.len()) };
+    Some(r.b.address + at)
+}
+
+/// The steps from place `i` of a run on, as far as one dispatch can do them: how many it did. 0: none, they go one by one.
+fn together(lists: &[Tape], l: &[(u32, u32, u32)], i: usize, c: &mut Commands, last: &mut usize, core: &Core) -> usize {
+    let step = |k: usize| &lists[l[k].0 as usize].steps[l[k].1 as usize];
+    let (Some(p), e) = (step(i).program, step(i).edition) else { return 0 };
+    if !MANY.load(Relaxed) || crate::watch::PROBING.load(Relaxed) {
+        return 0;
+    }
+    let place = step(i).place();
+    let (mut n, mut groups) = (0, 0);
+    while i + n < l.len() && l[i + n].2 == l[i].2 && step(i + n).place() == place {
+        let What::Groups(g) = step(i + n).what else { break };
+        let g = g.iter().fold(1u32, |a, b| a.saturating_mul(*b));
+        if g > SMALL || groups + g > 0xFFFF {
+            break;
+        }
+        groups += g;
+        n += 1;
+    }
+    if n < FEW || groups == 0 {
+        return 0;
+    }
+    let Some(pipeline) = core.programs.many(p, e) else { return 0 };
+    let wide = shaders::MANY_WORDS as usize;
+    let mut w = vec![0u32; n * wide + groups as usize];
+    let mut at = n * wide;
+    for k in 0..n {
+        let s = step(i + k);
+        let What::Groups(g) = s.what else { return 0 };
+        let count = s.count as usize;
+        w[k * wide..k * wide + count].copy_from_slice(&s.words[..count]);
+        w[k * wide + 16..k * wide + 19].copy_from_slice(&g);
+        for j in 0..g[0] * g[1] * g[2] {
+            w[at] = k as u32 | j << 16;
+            at += 1;
+        }
+    }
+    let Some(a) = ring(core.g, &w) else { return 0 };
+    let b = a + (n * wide * 4) as u64;
+    c.barriers();
+    let place = pipeline as *const Pipeline as usize;
+    if *last != place {
+        *last = place;
+        c.pipeline(pipeline);
+    }
+    c.words(0, &[a as u32, (a >> 32) as u32, b as u32, (b >> 32) as u32]);
+    c.dispatch(groups, 1, 1);
+    core.programs.merged[0].fetch_add(n, Relaxed);
+    core.programs.merged[1].fetch_add(1, Relaxed);
+    n
+}
+
 /// Compute work in its new order.
-fn play_run(lists: &[Tape], r: &Run, part: Range<usize>, c: &mut Commands, times: &mut Times, programs: &Programs) {
+fn play_run(lists: &[Tape], r: &Run, part: Range<usize>, c: &mut Commands, times: &mut Times, core: &Core) {
     let l = &r.placed;
     // Whether the level that begins with a step counts its groups on the card.
     let counted = |from: usize| l[from..].iter().take_while(|x| x.2 == l[from].2).any(|x| matches!(lists[x.0 as usize].steps[x.1 as usize].what, What::Indirect { .. }));
@@ -721,6 +807,7 @@ fn play_run(lists: &[Tape], r: &Run, part: Range<usize>, c: &mut Commands, times
     if labels && !part.is_empty() {
         named(c, part.start);
     }
+    let mut done = part.start;
     for i in part.clone() {
         let (t, s, on) = l[i];
         if on != level {
@@ -734,7 +821,14 @@ fn play_run(lists: &[Tape], r: &Run, part: Range<usize>, c: &mut Commands, times
                 named(c, i);
             }
         }
-        lists[t as usize].steps[s as usize].play(c, &mut last, programs);
+        if i < done {
+            continue;
+        }
+        let n = together(lists, &l[..part.end], i, c, &mut last, core);
+        if n == 0 {
+            lists[t as usize].steps[s as usize].play(c, &mut last, core.programs);
+        }
+        done = i + n.max(1);
     }
     times.note(c, || format!("level {level}: {}", title(first..part.end)));
     if labels && !part.is_empty() {
@@ -1126,12 +1220,12 @@ impl Frame {
                 for p in &shares[i] {
                     match p {
                         Part::Entries(t, r, state, _) => lists[*t].play(r.clone(), *state, &mut c, &mut times, core.programs),
-                        Part::Steps(r, steps) => play_run(lists, &runs[*r], steps.clone(), &mut c, &mut times, core.programs),
+                        Part::Steps(r, steps) => play_run(lists, &runs[*r], steps.clone(), &mut c, &mut times, core),
                         Part::Among(r) => {
                             let w = self.again.unwrap();
                             let placed: Vec<_> = runs[*r].placed.iter().filter(|x| comes(w, lists, x)).copied().collect();
                             let n = placed.len();
-                            play_run(lists, &Run { steps: vec![], placed, read_after: true }, 0..n, &mut c, &mut Times::default(), core.programs)
+                            play_run(lists, &Run { steps: vec![], placed, read_after: true }, 0..n, &mut c, &mut Times::default(), core)
                         }
                         Part::Wait => wait(&mut c, true),
                         Part::Cut => {}
