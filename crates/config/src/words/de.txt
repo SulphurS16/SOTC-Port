@@ -131,7 +131,6 @@ Save Backups	Spielstand-Sicherungen
 Keeps copies of your saves.	Bewahrt Kopien deiner Spielstände auf.
 Hidden Trophies	Verborgene Trophäen
 Shows the names of hidden trophies.	Zeigt die Namen verborgener Trophäen.
-Needs a restart.	Erfordert einen Neustart.
 # What they can be set to
 On	Ein
 Off	Aus

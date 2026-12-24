@@ -64,6 +64,8 @@ pub struct Texture {
     /// The size the game takes this target for, where it is larger: the finished picture, at the screen's size while everything before
     /// it is drawn smaller (upscaling). What is drawn into it is spread over all of it (`Context::rectangle`, `programs::LAST`).
     pub drawn_as: std::sync::OnceLock<[u32; 2]>,
+    /// Given back: only what was recorded before still means it.
+    pub gone: std::sync::atomic::AtomicBool,
 }
 
 /// Textures of files are made without this many of their largest levels, those of 1024 texels and more a side, down to 512: for
@@ -253,7 +255,7 @@ impl Textures {
     }
     pub fn each(&self, mut f: impl FnMut(u32, &Arc<Texture>)) {
         for (i, t) in self.all.read().iter().enumerate() {
-            if let Some(t) = t {
+            if let Some(t) = t.as_ref().filter(|t| !t.gone.load(Relaxed)) {
                 f(i as u32, t);
             }
         }
@@ -277,7 +279,8 @@ impl Textures {
     /// The game gave a texture back; lists of the last frames may still name it.
     pub fn drop(&self, id: u32) {
         self.settle(Some(id));
-        if self.get(id).is_some() {
+        if let Some(t) = self.get(id) {
+            t.gone.store(true, Relaxed);
             self.numbers.lock().give(id, self.frame.load(Relaxed));
         }
     }
@@ -390,7 +393,7 @@ impl Textures {
         for i in slots.first..slots.first + slots.count {
             self.shown[i as usize].store(Arc::as_ptr(&image) as u64, Relaxed);
         }
-        Ok(self.keep(Texture { name: name.to_string(), image, beside, slots, _views: views, targets: Mutex::default(), use_, t, format, dropped, parts: Mutex::default(), part: Default::default(), drawn_as: Default::default() }))
+        Ok(self.keep(Texture { name: name.to_string(), image, beside, slots, _views: views, targets: Mutex::default(), use_, t, format, dropped, parts: Mutex::default(), part: Default::default(), drawn_as: Default::default(), gone: Default::default() }))
     }
 
     /// A streamed part of a file's texture has arrived in memory: those levels, laid out as `upload` has them. Returns the stretch they lie in.

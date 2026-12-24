@@ -131,7 +131,6 @@ Save Backups	Back-ups van opslag
 Keeps copies of your saves.	Bewaart kopieën van je opslag.
 Hidden Trophies	Verborgen trofeeën
 Shows the names of hidden trophies.	Toont de namen van verborgen trofeeën.
-Needs a restart.	Vereist een herstart.
 # What they can be set to
 On	Aan
 Off	Uit

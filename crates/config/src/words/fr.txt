@@ -131,7 +131,6 @@ Save Backups	Copies de sauvegarde
 Keeps copies of your saves.	Garde des copies des sauvegardes.
 Hidden Trophies	Trophées cachés
 Shows the names of hidden trophies.	Affiche les noms des trophées cachés.
-Needs a restart.	Nécessite un redémarrage.
 # What they can be set to
 On	Oui
 Off	Non

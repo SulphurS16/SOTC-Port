@@ -968,7 +968,7 @@ fn answered(kind: u64, addr: u64, rip: u64) -> bool {
     if (gnm::arena::START..gnm::arena::END).contains(&addr) {
         return crate::native::touched(addr, kind == 1, describe(rip));
     }
-    if !crate::native::memory::touched(addr) {
+    if !crate::native::memory::touched(addr) && !crate::native::targets::touched(addr) {
         return false;
     }
     static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);

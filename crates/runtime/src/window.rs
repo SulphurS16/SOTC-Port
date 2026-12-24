@@ -613,7 +613,7 @@ pub fn monitors() -> Vec<String> {
 /// How large the monitor is that the settings name.
 pub fn screen_size() -> Option<(u32, u32)> {
     // SAFETY: plain questions.
-    let m = unsafe { find_monitor(&crate::config::settings().monitor) }?;
+    let m = unsafe { find_monitor(&crate::config::now().monitor) }?;
     Some(((m.rect.right - m.rect.left).max(0) as u32, (m.rect.bottom - m.rect.top).max(0) as u32))
 }
 /// The rates it can show, the highest first.
@@ -621,7 +621,7 @@ pub fn screen_rates() -> Vec<u32> {
     let mut l = Vec::new();
     // SAFETY: plain questions, into a record of ours.
     unsafe {
-        let Some(m) = find_monitor(&crate::config::settings().monitor) else { return l };
+        let Some(m) = find_monitor(&crate::config::now().monitor) else { return l };
         let mut dm: DEVMODEW = std::mem::zeroed();
         dm.dmSize = std::mem::size_of::<DEVMODEW>() as u16;
         for i in 0.. {
@@ -640,7 +640,7 @@ pub fn screen_rates() -> Vec<u32> {
 pub fn screen_hz() -> Option<u32> {
     // SAFETY: plain questions, into a record of ours.
     unsafe {
-        let m = find_monitor(&crate::config::settings().monitor)?;
+        let m = find_monitor(&crate::config::now().monitor)?;
         let mut dm: DEVMODEW = std::mem::zeroed();
         dm.dmSize = std::mem::size_of::<DEVMODEW>() as u16;
         (EnumDisplaySettingsW(m.device.as_ptr(), ENUM_CURRENT_SETTINGS, &mut dm) != 0 && dm.dmDisplayFrequency > 1).then_some(dm.dmDisplayFrequency)
@@ -703,6 +703,30 @@ pub fn set_monitor(name: &str) {
     }));
 }
 
+/// The window gets the size the settings say now, in the middle of its monitor, where it is one.
+pub fn set_window_size() {
+    if crate::testrun::behind() {
+        return;
+    }
+    run_on_window(Box::new(|hwnd| {
+        let hwnd = hwnd as HWND;
+        // SAFETY: the window's own thread.
+        unsafe {
+            let Some(m) = window_monitor(hwnd) else { return };
+            let (cw, ch) = windowed_client(&m);
+            let (fw, fh) = frame_for_client(hwnd, cw, ch);
+            let (x, y) = (m.work.left + ((m.work.right - m.work.left) - fw).max(0) / 2, m.work.top + ((m.work.bottom - m.work.top) - fh).max(0) / 2);
+            let mut d = DISPLAY.lock();
+            d.windowed = Some(RECT { left: x, top: y, right: x + fw, bottom: y + fh });
+            let is_one = d.mode == DisplayMode::Windowed;
+            drop(d);
+            if is_one {
+                SetWindowPos(hwnd, HWND_NOTOPMOST, x, y, fw, fh, SWP_NOZORDER | SWP_NOACTIVATE);
+            }
+        }
+    }));
+}
+
 /// The refresh rate of the monitor the window is on (Hz; 0: unknown), looked up again at most every two seconds.
 pub fn refresh_hz() -> u32 {
     static AT: Mutex<Option<(std::time::Instant, u32)>> = Mutex::new(None);
@@ -743,63 +767,92 @@ unsafe fn frame_for_client(hwnd: HWND, w: i32, h: i32) -> (i32, i32) {
 /// largest 16:9 area within 3/4 of its work area.
 fn windowed_client(m: &Monitor) -> (i32, i32) {
     let work = ((m.work.right - m.work.left).max(0) as u32, (m.work.bottom - m.work.top).max(0) as u32);
-    let (w, h) = sotc_config::settings::window_size(crate::config::settings(), work);
+    let (w, h) = sotc_config::settings::window_size(&crate::config::now(), work);
     (w as i32, h as i32)
 }
 
-/// The size the game renders at (fixed when its executable loads,
-/// `title_patches::patch_render_size`, which also grows the title's
-/// render-target heap for sizes above its own 2560x1440): the output size,
-/// or below it by an upscaling mode's scale (`upscale::render_scale`: the
-/// title then renders and post-processes at this size, and its HUD
-/// composite -- or the chosen upscaler before it -- brings the picture up to
-/// the output size, the HUD drawn there).
-pub fn render_size() -> (u32, u32) {
-    let (w, h) = output_size();
-    let s = crate::upscale::render_scale();
-    if s >= 0.999 {
-        return (w, h);
+/// How large things are drawn.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Sizes {
+    /// The scene: the picture's size, or below it (Render Scale), and brought up to it by the game or an upscaler.
+    pub render: (u32, u32),
+    /// The picture that is shown, menus and HUD included.
+    pub output: (u32, u32),
+    /// Points a side of the sun's shadow maps.
+    pub shadows: u32,
+}
+/// Those in force: the game is told at its start (`title_patches`) and at each change (`native::targets`).
+static SIZES: parking_lot::RwLock<Option<Sizes>> = parking_lot::RwLock::new(None);
+/// The player holds the window's edge or its title.
+static DRAGGED: AtomicBool = AtomicBool::new(false);
+/// They may have changed: looked at when the next frame begins.
+static SIZES_ASKED: AtomicBool = AtomicBool::new(false);
+/// What a test asks for in place of the settings (`native size`).
+pub static SIZES_TOLD: Mutex<Option<Sizes>> = Mutex::new(None);
+
+pub fn sizes() -> Sizes {
+    if let Some(s) = *SIZES.read() {
+        return s;
     }
-    sotc_config::settings::scaled_render_size((w, h), s)
+    let s = wanted_sizes();
+    *SIZES.write().get_or_insert(s)
+}
+pub fn render_size() -> (u32, u32) {
+    sizes().render
+}
+pub fn output_size() -> (u32, u32) {
+    sizes().output
+}
+/// Whether the scene is drawn smaller than the picture.
+pub fn upscaling() -> bool {
+    let s = sizes();
+    s.render.0 < s.output.0
+}
+/// A setting they come from, the window or the screen has changed.
+pub fn sizes_changed() {
+    SIZES_ASKED.store(true, Ordering::SeqCst);
+}
+/// Other sizes than those in force, where something changed.
+pub fn other_sizes() -> Option<Sizes> {
+    if !SIZES_ASKED.swap(false, Ordering::SeqCst) {
+        return None;
+    }
+    let s = SIZES_TOLD.lock().unwrap_or_else(wanted_sizes);
+    (s != sizes()).then_some(s)
+}
+pub fn set_sizes(s: Sizes) {
+    *SIZES.write() = Some(s);
 }
 
-/// The size of the picture the game shows (its display target and the
-/// buffers it flips; the render size too without upscaling): the setting
-/// `render_resolution` (development override SOTC_RENDER_SIZE), or the
-/// display -- the exclusive mode, the monitor (borderless) or the window's
-/// client area (windowed) -- in the shape of the setting `aspect_ratio` (the
-/// display's own by default).
-pub fn output_size() -> (u32, u32) {
-    use sotc_config::settings::{render_size_ok, render_size_shaped};
-    let dev = std::env::var("SOTC_RENDER_SIZE").ok().and_then(|v| {
-        let (w, h) = v.split_once('x')?;
-        Some((w.trim().parse().ok()?, h.trim().parse().ok()?))
+/// The sizes by the settings as they are now. The picture's: the setting `render_resolution`, or the display's -- the exclusive mode, the monitor (borderless) or the window's client
+/// area (windowed) -- in the shape of the setting `aspect_ratio` (the display's own by default). For test runs `SOTC_RENDER_SIZE`, `SOTC_DISPLAY_SCALE`, `SOTC_RENDER_SCALE` and
+/// `SOTC_SHADOW_MAPS` stand for what the file says, until the menu changes it.
+fn wanted_sizes() -> Sizes {
+    use sotc_config::settings::{render_size_ok, render_size_shaped, scaled_render_size};
+    let (s, file) = (crate::config::now(), crate::config::settings());
+    let number = |k: &str| std::env::var(k).ok().and_then(|v| v.trim().parse::<f32>().ok());
+    let told = std::env::var("SOTC_RENDER_SIZE").ok().and_then(|v| v.split_once('x').and_then(|(w, h)| Some((w.trim().parse().ok()?, h.trim().parse().ok()?)))).filter(|&r| render_size_ok(r));
+    let told = told.filter(|_| s.render_resolution == file.render_resolution);
+    let scale = number("SOTC_DISPLAY_SCALE").filter(|_| s.render_scale == file.render_scale).map(|v| v as u32);
+    let output = told.or(s.render_resolution.filter(|_| scale.is_none())).unwrap_or_else(|| {
+        let Some(m) = (unsafe { find_monitor(&s.monitor) }) else { return (1920, 1080) };
+        let full = ((m.rect.right - m.rect.left).max(0) as u32, (m.rect.bottom - m.rect.top).max(0) as u32);
+        let (w, h) = match s.display_mode {
+            _ if WINDOW.get().is_some() => (CLIENT_W.load(Ordering::Relaxed), CLIENT_H.load(Ordering::Relaxed)),
+            DisplayMode::Fullscreen => exclusive_size(&s).unwrap_or(full),
+            DisplayMode::Borderless => full,
+            DisplayMode::Windowed => {
+                let (w, h) = windowed_client(&m);
+                (w as u32, h as u32)
+            }
+        };
+        // (Drawn larger than it is shown, as far as the accepted sizes go.)
+        let k = scale.unwrap_or(s.render_scale).min(sotc_config::settings::render_scale_max(h)).max(100);
+        render_size_shaped(w * k / 100, h * k / 100, s.aspect.ratio())
     });
-    if let Some(r) = dev.filter(|&r| render_size_ok(r)) {
-        return r;
-    }
-    let s = crate::config::settings();
-    // (`SOTC_DISPLAY_SCALE=150` for test runs: `render_scale`, whatever size the settings ask for.)
-    let scale: Option<u32> = std::env::var("SOTC_DISPLAY_SCALE").ok().and_then(|v| v.trim().parse().ok());
-    if let Some(r) = s.render_resolution.filter(|_| scale.is_none()) {
-        return r;
-    }
-    let Some(m) = (unsafe { find_monitor(&s.monitor) }) else { return (1920, 1080) };
-    let full = ((m.rect.right - m.rect.left).max(0) as u32, (m.rect.bottom - m.rect.top).max(0) as u32);
-    let (w, h) = match s.display_mode {
-        DisplayMode::Fullscreen => exclusive_size(s).unwrap_or(full),
-        DisplayMode::Borderless => full,
-        DisplayMode::Windowed => {
-            let (w, h) = windowed_client(&m);
-            (w as u32, h as u32)
-        }
-    };
-    // (Drawn larger than it is shown, as far as the accepted sizes go.)
-    let k = scale.unwrap_or(s.render_scale).min(sotc_config::settings::render_scale_max(h)).max(100);
-    let (w, h) = (w * k / 100, h * k / 100);
-    // (The aspect ratio setting: the display's own shape, or a fixed one
-    // inside it -- the picture then letterboxed or pillarboxed.)
-    render_size_shaped(w, h, s.aspect.ratio())
+    let k = number("SOTC_RENDER_SCALE").filter(|k| (0.25..=1.0).contains(k) && s.upscaling == file.upscaling).unwrap_or_else(|| s.upscaling.scale());
+    let shadows = number("SOTC_SHADOW_MAPS").filter(|_| s.shadow_maps == file.shadow_maps).map_or(s.shadow_maps, |v| v as u32);
+    Sizes { render: if k < 0.999 { scaled_render_size(output, k) } else { output }, output, shadows }
 }
 
 /// The screen's mode in exclusive fullscreen (None: the desktop's): the one the file names, else the picture's size where the screen has such a mode.
@@ -825,10 +878,10 @@ fn exclusive_size(s: &crate::config::Settings) -> Option<(u32, u32)> {
 
 /// Lines of the display the game is on, or of its window: what the picture is brought down to when it is drawn larger.
 pub fn display_height() -> u32 {
-    let s = crate::config::settings();
+    let s = crate::config::now();
     let Some(m) = (unsafe { find_monitor(&s.monitor) }) else { return 1080 };
     match s.display_mode {
-        DisplayMode::Fullscreen => exclusive_size(s).map_or((m.rect.bottom - m.rect.top).max(0) as u32, |r| r.1),
+        DisplayMode::Fullscreen => exclusive_size(&s).map_or((m.rect.bottom - m.rect.top).max(0) as u32, |r| r.1),
         DisplayMode::Borderless => (m.rect.bottom - m.rect.top).max(0) as u32,
         DisplayMode::Windowed => windowed_client(&m).1 as u32,
     }
@@ -1003,10 +1056,18 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 CLIENT_W.store(w, Ordering::Relaxed);
                 CLIENT_H.store(h, Ordering::Relaxed);
                 RESIZED.store(true, Ordering::SeqCst);
+                // (While its edge is dragged the picture is only scaled: the game draws for the new size when it is let go.)
+                if !DRAGGED.load(Ordering::Relaxed) {
+                    sizes_changed();
+                }
             }
             if CAPTURED.load(Ordering::Relaxed) {
                 unsafe { clip(hwnd) };
             }
+            0
+        }
+        WM_ENTERSIZEMOVE => {
+            DRAGGED.store(true, Ordering::Relaxed);
             0
         }
         WM_MOVE => {
@@ -1023,6 +1084,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             0
         }
         WM_EXITSIZEMOVE => {
+            DRAGGED.store(false, Ordering::Relaxed);
+            sizes_changed();
             unsafe { remember_size(hwnd) };
             0
         }

@@ -131,7 +131,6 @@ Save Backups	セーブのバックアップ
 Keeps copies of your saves.	セーブのコピーを残します。
 Hidden Trophies	隠しトロフィーの表示
 Shows the names of hidden trophies.	隠しトロフィーの名前を表示します。
-Needs a restart.	ゲームの再起動が必要です。
 # What they can be set to
 On	ON
 Off	OFF

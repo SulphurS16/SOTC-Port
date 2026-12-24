@@ -131,7 +131,6 @@ Save Backups	Sikkerhedskopier af gemte data
 Keeps copies of your saves.	Opbevarer kopier af dine gemte data.
 Hidden Trophies	Skjulte trofæer
 Shows the names of hidden trophies.	Viser navnene på skjulte trofæer.
-Needs a restart.	Kræver genstart.
 # What they can be set to
 On	Til
 Off	Fra

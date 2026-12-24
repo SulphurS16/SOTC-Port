@@ -115,26 +115,6 @@ pub fn rtld_exit_fn() -> u64 {
     rtld_exit_callback as usize as u64
 }
 
-/// Whether the title is told it runs on a PS4 Pro: its Pro path holds render
-/// targets above 1920x1080 (`title_patches::patch_render_size`), which the base
-/// path's memory does not (run 20261101-151123 faulted at 2560x1440). Also
-/// `SOTC_NEO=1` (0: never).
-pub fn neo_mode() -> bool {
-    static NEO: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *NEO.get_or_init(|| {
-        let env = std::env::var("SOTC_NEO").ok();
-        let on = match env.as_deref() {
-            Some("1") => true,
-            Some("0") => false,
-            _ => crate::title_patches::wants_pro_path(),
-        };
-        if on {
-            crate::info!("PS4 Pro mode: the title is told it runs on a PS4 Pro ({})", if env.is_some() { "SOTC_NEO" } else { "render size above 1920x1080" });
-        }
-        on
-    })
-}
-
 sysv! {
     fn __error() -> *mut i32 {
         match crate::thread::current() {
@@ -211,8 +191,9 @@ sysv! {
     }
     fn __pthread_cxa_finalize(info: u64) {}
     fn _is_signal_return(addr: u64) -> i32 { 0 }
-    fn sceKernelIsNeoMode() -> i32 { neo_mode() as i32 }
-    fn sceKernelHasNeoMode() -> i32 { neo_mode() as i32 }
+    // (A plain PS4, whatever the size: `title_patches::patch_render_size`.)
+    fn sceKernelIsNeoMode() -> i32 { 0 }
+    fn sceKernelHasNeoMode() -> i32 { 0 }
     fn sceKernelGetCompiledSdkVersion(ver: *mut u32) -> i32 {
         if ver.is_null() { return sce(EINVAL); }
         *ver = SDK_VERSION.load(Ordering::Relaxed) as u32;

@@ -185,9 +185,7 @@ impl Builder {
         let now = table::now(key, |k| self.files[d.input as usize].get(k).map(str::to_string));
         let v = table::values(key, here, &now);
         let at = table::index(&v, &now).unwrap_or(0) as u32;
-        // (The help and what it says of a restart are two texts to the word lists; they are put together in each language, `init`.)
-        let help = table::help(d, |t| t.to_string());
-        self.choice(key, d.label, Some(&help), &v, at, if d.input { Store::Input } else { Store::Settings })
+        self.choice(key, d.label, Some(d.help), &v, at, if d.input { Store::Input } else { Store::Settings })
     }
 
     /// A row opening a page.
@@ -353,11 +351,12 @@ fn build() -> Menu {
     Menu { now: Mutex::new(now), rows: b.rows, pages, strings: b.strings, values: Mutex::new(b.values), input_keys, hidden }
 }
 
-/// A text of the menu's in a language: what stands together in one string is said piece by piece.
+/// A text of the menu's in a language, as the game's own texts have it (`words::for_game`): what stands together in one string is said piece by piece.
 fn said(language: &str, text: &str) -> String {
-    if let Some(help) = text.strip_suffix(table::RESTART) {
-        return format!("{} {}", words::say(language, help.trim_end()), words::say(language, table::RESTART));
-    }
+    let t = in_words(language, text);
+    if language == "ar" { words::for_game(&t) } else { t }
+}
+fn in_words(language: &str, text: &str) -> String {
     if let Some((grade, rest)) = text.split_once(". ").filter(|g| matches!(g.0, "Platinum" | "Gold" | "Silver" | "Bronze")) {
         return format!("{}. {rest}", words::say(language, grade));
     }
@@ -574,7 +573,11 @@ pub fn apply(i: u32, v: u32) {
 
 /// One setting of settings.txt gets another value: written, put into effect, and shown by every row it belongs to.
 fn change(m: &Menu, key: &str, setting: &str) {
-    m.now.lock().set(key, setting);
+    {
+        let mut now = m.now.lock();
+        now.set(key, setting);
+        crate::config::set_now(crate::config::Settings::parse(&now.text()).0);
+    }
     crate::config::persist(key, setting);
     let rows: Vec<(usize, u32)> = {
         let now = m.now.lock();
@@ -694,6 +697,9 @@ fn live(_: &Menu, id: &str, setting: &str) {
             let _ = crate::tune::set("aniso", if setting == "game" { "0" } else { setting.trim_end_matches('x') });
             crate::native::texture_filtering(crate::picture::texture_filtering());
         }
+        // (The game makes its targets anew at the next frame: `native::targets`.)
+        "render_resolution" | "aspect_ratio" | "render_scale" | "upscaling" | "shadow_maps" => crate::window::sizes_changed(),
+        "window_width" | "window_height" => crate::window::set_window_size(),
         "refresh_rate" => {
             if let Err(e) = crate::window::set_exclusive_rate(setting.parse().unwrap_or(0)) {
                 crate::warn!("PC menu: exclusive mode: {e}");

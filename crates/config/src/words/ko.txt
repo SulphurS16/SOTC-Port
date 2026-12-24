@@ -131,7 +131,6 @@ Save Backups	저장 데이터 백업
 Keeps copies of your saves.	저장 데이터의 사본을 보관합니다.
 Hidden Trophies	숨겨진 트로피 표시
 Shows the names of hidden trophies.	숨겨진 트로피의 이름을 표시합니다.
-Needs a restart.	게임을 다시 시작해야 적용됩니다.
 # What they can be set to
 On	ON
 Off	OFF

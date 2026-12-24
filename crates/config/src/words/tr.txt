@@ -131,7 +131,6 @@ Save Backups	Kayıt Yedekleri
 Keeps copies of your saves.	Kayıtlarının kopyalarını saklar.
 Hidden Trophies	Gizli Kupalar
 Shows the names of hidden trophies.	Gizli kupaların adlarını gösterir.
-Needs a restart.	Yeniden başlatma gerektirir.
 # What they can be set to
 On	Açık
 Off	Kapalı

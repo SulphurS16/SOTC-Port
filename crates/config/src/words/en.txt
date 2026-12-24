@@ -131,7 +131,6 @@ Save Backups
 Keeps copies of your saves.
 Hidden Trophies
 Shows the names of hidden trophies.
-Needs a restart.
 # What they can be set to
 On
 Off

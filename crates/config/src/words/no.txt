@@ -131,7 +131,6 @@ Save Backups	Sikkerhetskopier
 Keeps copies of your saves.	Tar vare på kopier av lagringene dine.
 Hidden Trophies	Skjulte trofeer
 Shows the names of hidden trophies.	Viser navnene på skjulte trofeer.
-Needs a restart.	Krever omstart.
 # What they can be set to
 On	På
 Off	Av

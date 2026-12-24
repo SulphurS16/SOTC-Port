@@ -78,9 +78,11 @@ fn word(plan: &Plan, i: usize, w: usize, user: &[u32], read: Read) -> Option<u32
 fn texture(core: &gnm::Core, number: Option<u32>, name: &str) -> Option<Arc<Texture>> {
     static SEEN: Mutex<Option<HashMap<String, Arc<Texture>>>> = Mutex::new(None);
     let key = number.map_or_else(|| name.to_string(), |n| format!("#{n}"));
-    let fits = |t: &Texture| number.map_or(t.name == name, |n| t.slots.first == n);
+    // (The game makes its targets anew for another size: `targets`.)
+    let fits = |t: &Texture| !t.gone.load(Relaxed) && number.map_or(t.name == name, |n| t.slots.first == n);
     let mut g = SEEN.lock();
     let m = g.get_or_insert_with(HashMap::new);
+    m.retain(|_, t| !t.gone.load(Relaxed));
     if let Some(t) = m.get(&key).filter(|t| fits(t)) {
         return Some(t.clone());
     }
@@ -108,10 +110,11 @@ enum Seen {
 /// A view of a texture's level 0, made once and kept with the texture.
 fn view(core: &gnm::Core, t: &Arc<Texture>, how: Seen) -> Option<vk_view::Handle> {
     static VIEWS: Mutex<Option<HashMap<(u64, Seen), (Arc<Texture>, View)>>> = Mutex::new(None);
-    let image = t.image.raw().0;
+    let (image, image_of) = (t.image.raw().0, &t.image);
     let key = (ash::vk::Handle::as_raw(image), how);
     let mut g = VIEWS.lock();
     let m = g.get_or_insert_with(HashMap::new);
+    m.retain(|_, (t, _)| !t.gone.load(Relaxed) || Arc::ptr_eq(&t.image, image_of));
     if let Some((_, v)) = m.get(&key) {
         return Some(v.raw());
     }
@@ -148,15 +151,19 @@ pub fn share(size: (u32, u32), to: (u32, u32)) -> [f32; 2] {
     [size.0 as f32 / to.0 as f32, size.1 as f32 / to.1 as f32]
 }
 
-/// The picture at the screen's size, a texture of the port's in the game's place for the frame's last draws; made once, as the game's
-/// own result is, but for its size.
+/// The picture at the screen's size, a texture of the port's in the game's place for the frame's last draws; made as the game's
+/// own result is, but for its size, and anew for another one.
 fn large(core: &gnm::Core, like: &Texture, to: (u32, u32)) -> Option<Arc<Texture>> {
-    static LARGE: OnceLock<Option<u32>> = OnceLock::new();
-    let n = (*LARGE.get_or_init(|| {
+    static LARGE: Mutex<Option<((u32, u32), Option<u32>)>> = Mutex::new(None);
+    let mut g = LARGE.lock();
+    if g.is_none_or(|l| l.0 != to) {
         let t = gnm::sharp::Texture { address: 0, width: to.0, height: to.1, pitch: to.0, first_mip: 0, last_mip: 0, first_layer: 0, last_layer: 0, ..like.t };
-        core.textures.make("the picture at the screen's size", t, 1, gnm::textures::Use::Color, false).map_err(|e| crate::error!("native: {e}")).ok()
-    }))?;
-    core.textures.get(n)
+        let made = core.textures.make("the picture at the screen's size", t, 1, gnm::textures::Use::Color, false).map_err(|e| crate::error!("native: {e}")).ok();
+        if let Some((_, Some(old))) = g.replace((to, made)) {
+            core.textures.drop(old);
+        }
+    }
+    core.textures.get(g.as_ref()?.1?)
 }
 
 /// The image and its sampled view, as the vendors' libraries take them.

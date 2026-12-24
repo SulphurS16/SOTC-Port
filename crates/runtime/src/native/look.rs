@@ -108,6 +108,15 @@ pub fn control(line: &str) {
                 crate::info!("native: {:#x}: {l:08x?} {:?}", a + r * 4, l.iter().map(|v| f32::from_bits(*v)).collect::<Vec<_>>());
             }
         }
+        // size WxH [PERCENT] [SHADOWS]: the picture's size, the scene's as a share of it and the sun's shadow maps' (`native::targets`), whatever the settings say; size off: theirs again.
+        Some("size") => {
+            let size = w.next().and_then(|v| v.split_once('x')).and_then(|(a, b)| Some((a.parse::<u32>().ok()?, b.parse::<u32>().ok()?)));
+            let share = w.next().and_then(|v| v.parse::<f32>().ok()).unwrap_or(100.0) / 100.0;
+            let shadows = w.next().and_then(|v| v.parse().ok()).unwrap_or(crate::window::sizes().shadows);
+            let render = |o| if share < 0.999 { sotc_config::settings::scaled_render_size(o, share) } else { o };
+            *crate::window::SIZES_TOLD.lock() = size.map(|o| crate::window::Sizes { render: render(o), output: o, shadows });
+            crate::window::sizes_changed();
+        }
         // What of the programs' images isn't of the kind they were made for, into kinds.txt (with `GNM_KINDS=1`).
         Some("kinds") => kinds(),
         // again check: a frame's camera-dependent part drawn twice, both pictures (`native::between`).

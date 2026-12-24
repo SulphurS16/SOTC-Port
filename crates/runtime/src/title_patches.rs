@@ -153,7 +153,7 @@ fn patch_frame_mode(p: &mut Patcher) {
 }
 
 /// The title's fixed sizes in its display setup (0x95b80..; docs/PC-SETTINGS.md
-/// "Render size"): on a base PS4 the render target, the display target and the
+/// "Render size"): on a PS4 the render target, the display target and the
 /// display target's two views are 1920x1080. Each: the instruction's offset,
 /// its opcode (`mov r32, imm32`), the immediate, whether it is a width.
 const SIZE_IMMS: [(u64, u8, u32, bool); 8] = [
@@ -167,15 +167,8 @@ const SIZE_IMMS: [(u64, u8, u32, bool); 8] = [
     (0x95d7c, 0xb9, 0x438, false), // render height (ecx)
 ];
 
-/// The HUD's scale on the frame (u, v as f32 bits; 1.0 each on a 16:9
-/// frame). The title draws its HUD and menus on a 1920x1080 canvas that its
-/// composite (R::HudResolve) stretches over the whole frame (run
-/// 20261101-172010, traced at 2560x1080); on a frame of another shape the
-/// composite's HUD sample is scaled about the centre instead
-/// (`Spec::uv_remap`, `gpu::shaders`), so the canvas sits at 16:9 in the
-/// frame's middle -- pillarboxed when wider, letterboxed when narrower -- and
-/// the menu pointer maps through the same scale. SOTC_HUD_STRETCH=1: the
-/// title's stretch (A/B).
+/// How the menus' pointer goes from the picture to the title's canvas, about the middle (u, v; 1 each on a picture of 16:9): on another shape the
+/// canvas stays 16:9 in the picture's middle.
 static HUD_SCALE: [AtomicU32; 2] = [AtomicU32::new(0x3f80_0000), AtomicU32::new(0x3f80_0000)];
 
 pub fn hud_scale() -> (f32, f32) {
@@ -183,46 +176,18 @@ pub fn hud_scale() -> (f32, f32) {
 }
 
 fn set_hud_scale(w: u32, h: u32) {
-    if std::env::var("SOTC_HUD_STRETCH").is_ok_and(|v| v == "1") {
-        return;
-    }
-    let (frame, hud) = (w as f32 / h as f32, 16.0 / 9.0);
-    let (ku, kv) = if frame > hud * 1.002 {
-        (frame / hud, 1.0)
-    } else if frame < hud / 1.002 {
-        (1.0, hud / frame)
-    } else {
-        return;
-    };
-    HUD_SCALE[0].store(f32::to_bits(ku), Ordering::Relaxed);
-    HUD_SCALE[1].store(f32::to_bits(kv), Ordering::Relaxed);
-    crate::info!("render size: the HUD kept 16:9 on the {w}x{h} frame (its sample scaled by {ku:.4} x {kv:.4})");
+    let k = if shaped(w, h) { w as f32 / h as f32 / (16.0 / 9.0) } else { 1.0 };
+    HUD_SCALE[0].store(k.max(1.0).to_bits(), Ordering::Relaxed);
+    HUD_SCALE[1].store((1.0 / k).max(1.0).to_bits(), Ordering::Relaxed);
 }
 
-/// Whether the render or output size needs the title's PS4 Pro path (above
-/// 1920x1080 in either direction; `hle::kernel::misc::neo_mode`).
-pub fn wants_pro_path() -> bool {
-    let (w, h) = crate::window::render_size();
-    let (ow, oh) = crate::window::output_size();
-    w.max(ow) > 1920 || h.max(oh) > 1080
-}
-
-/// The game rendered and displayed at the chosen sizes instead of 1920x1080
-/// (`window::render_size`, `window::output_size`: settings.txt
-/// `render_resolution` -- `display`: the screen's or the window's --,
-/// SOTC_RENDER_SIZE, and `upscaling`): sizes up to 1920x1080 through the
-/// base path's immediates, larger ones through the Pro path's. The display
-/// target and its views (the buffers the title flips) take the output size,
-/// the render target the render size: the title's HUD composite scales the
-/// picture up between them (R::HudResolve samples it by UV).
+/// The game draws and shows pictures of the player's sizes (`window::sizes`) instead of 1920x1080: the display target and its two views take the picture's, the render target the
+/// scene's, and the title's last step scales between them. So it starts; `native::targets` changes them while it runs. (Until 2026-12-24 sizes above 1920x1080 went by the title's
+/// PS4 Pro path, which keeps three sets of targets over one memory and leaves less of it for textures. Its settings are the same on both.)
 fn patch_render_size(p: &mut Patcher) {
-    let (w, h) = crate::window::render_size();
-    let (ow, oh) = crate::window::output_size();
+    let crate::window::Sizes { render: (w, h), output: (ow, oh), .. } = crate::window::sizes();
+    set_hud_scale(ow, oh);
     if (w, h) == (1920, 1080) && (ow, oh) == (1920, 1080) {
-        return;
-    }
-    if crate::hle::kernel::misc::neo_mode() {
-        patch_render_size_neo(p, w, h, ow, oh);
         return;
     }
     let ok = SIZE_IMMS.iter().all(|&(off, op, imm, _)| {
@@ -240,60 +205,7 @@ fn patch_render_size(p: &mut Patcher) {
         let (vw, vh) = if k < 6 { (ow, oh) } else { (w, h) };
         p.image[i..i + 4].copy_from_slice(&(if width { vw } else { vh }).to_le_bytes());
     }
-    patch_rt_heap(p, (0x9b74f, 0xbe, 0x1428_0000), 1920 * 1080, w.max(ow), h.max(oh));
-    set_hud_scale(ow, oh);
     crate::info!("render size: the title renders at {w}x{h} and displays at {ow}x{oh} (its 1920x1080 replaced)");
-}
-
-/// The PS4 Pro path's sizes (`SOTC_NEO=1`): render 2560x1440 (`mov r13d`,
-/// `mov r15d` with REX prefixes), display 3840x2160, and the dynamic
-/// resolution's lower bound {1600, 900} in the {1600, 900, 1920, 1080} the
-/// title copies with them (data at 0xF9F300; run 20261101-145644 rendered at
-/// that bound): the bound set to the render size keeps it fixed.
-const NEO_SIZE_IMMS: [(u64, [u8; 2], u32, bool); 4] = [
-    (0x95d5b, [0x41, 0xbd], 0xa00, true),  // render width (r13d)
-    (0x95d76, [0x41, 0xbf], 0x5a0, false), // render height (r15d)
-    (0x95bfc, [0x41, 0xbc], 0xf00, true),  // display target width (r12d)
-    (0x95bf1, [0x41, 0xbf], 0x870, false), // display target height (r15d)
-];
-const DRS_BOUND: u64 = 0xf9f300;
-
-fn patch_render_size_neo(p: &mut Patcher, w: u32, h: u32, ow: u32, oh: u32) {
-    let bound = DRS_BOUND as usize;
-    let ok = NEO_SIZE_IMMS.iter().all(|&(off, op, imm, _)| {
-        let i = off as usize;
-        p.image.get(i..i + 2).is_some_and(|b| b == op) && p.image.get(i + 2..i + 6).is_some_and(|b| b == imm.to_le_bytes())
-    }) && p.image.get(bound..bound + 16).is_some_and(|b| b == [0x40, 6, 0, 0, 0x84, 3, 0, 0, 0x80, 7, 0, 0, 0x38, 4, 0, 0]);
-    if !ok {
-        crate::warn!("render size: the title's PS4 Pro display setup is not as expected: its own sizes kept");
-        return;
-    }
-    // (The display target: the output size -- the render size without
-    // upscaling. The Pro's own 3840x2160 serves its 4K output path, which
-    // the port does not take; behind a 2560x1080 render it left a 16:9
-    // target under 21:9 views, run 20261101-153814.)
-    for (k, &(off, _, _, width)) in NEO_SIZE_IMMS.iter().enumerate() {
-        let i = off as usize + 2;
-        let (vw, vh) = if k < 2 { (w, h) } else { (ow, oh) };
-        p.image[i..i + 4].copy_from_slice(&(if width { vw } else { vh }).to_le_bytes());
-    }
-    p.image[bound..bound + 4].copy_from_slice(&w.to_le_bytes());
-    p.image[bound + 4..bound + 8].copy_from_slice(&h.to_le_bytes());
-    // (The display target's two views, the buffers a 1080p TV gets: the
-    // output size, so the title's own output is at that size. A TV of more
-    // lines takes its 4K output path instead, which showed nothing in run
-    // 20261101-151628.)
-    for &(off, op, imm, width) in &SIZE_IMMS[2..6] {
-        let i = off as usize;
-        if p.image.get(i) == Some(&op) && p.image.get(i + 1..i + 5).is_some_and(|b| b == imm.to_le_bytes()) {
-            p.image[i + 1..i + 5].copy_from_slice(&(if width { ow } else { oh }).to_le_bytes());
-        }
-    }
-    // (The heap holds the render targets; the display target is sized by
-    // the output, so the larger of the two decides.)
-    patch_rt_heap(p, (RT_HEAP.0, 0xb8, RT_HEAP.1), 2560 * 1440, w.max(ow), h.max(oh));
-    set_hud_scale(ow, oh);
-    crate::info!("render size: PS4 Pro path at {w}x{h}, fixed (its dynamic resolution's lower bound raised to it), displayed at {ow}x{oh}");
 }
 
 /// Whether a picture of this size has another shape than the title's 16:9.
@@ -316,16 +228,13 @@ pub struct Over {
 /// other shapes in its middle (`native::textures::over`), smaller than 1920x1080 too: there the title's own way cut off what lay beyond the
 /// window's edge (seen at 1280x720 on 2026-12-24). None: as the title has it (`SOTC_UI_SIZE=game`, 1920x1080 itself).
 pub fn over() -> Option<Over> {
-    static OVER: std::sync::OnceLock<Option<Over>> = std::sync::OnceLock::new();
-    *OVER.get_or_init(|| {
-        let (w, h) = crate::window::output_size();
-        let k = (w as f32 / 1920.0).min(h as f32 / 1080.0);
-        let wanted = std::env::var("SOTC_UI_SIZE").map_or(true, |v| v != "game");
-        // (Even, and a quarter of the height a whole number: the side pictures are half as wide and a quarter as high.)
-        let canvas = (((1920.0 * k).round() as u32 & !1).min(w), ((1080.0 * k).round() as u32 & !3).min(h));
-        let another = k < 0.999 || k > 1.0 && crate::hle::kernel::misc::neo_mode();
-        (wanted && (another || shaped(w, h))).then(|| Over { target: (w, h), canvas, at: ((w - canvas.0) / 2, (h - canvas.1) / 2) })
-    })
+    static WANTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let wanted = *WANTED.get_or_init(|| std::env::var("SOTC_UI_SIZE").map_or(true, |v| v != "game"));
+    let (w, h) = crate::window::output_size();
+    let k = (w as f32 / 1920.0).min(h as f32 / 1080.0);
+    // (Even, and a quarter of the height a whole number: the side pictures are half as wide and a quarter as high.)
+    let canvas = (((1920.0 * k).round() as u32 & !1).min(w), ((1080.0 * k).round() as u32 & !3).min(h));
+    (wanted && (!(0.999..=1.001).contains(&k) || shaped(w, h))).then(|| Over { target: (w, h), canvas, at: ((w - canvas.0) / 2, (h - canvas.1) / 2) })
 }
 
 /// Pairs of a screen size or a part of it, by whether the title is in its 4K output mode: every table the drawing of menus, texts
@@ -354,59 +263,80 @@ const UI_TABLES: [(u64, f32); 21] = [
     // (The fonts' scale, 0xb0c760.)
     (0x12cfac0, 1.0),
 ];
+/// Of those the widths three helpers of the menus divide by the height and by the picture's shape: 1, as the canvas stays 16:9.
+const UI_SHAPES: [u64; 3] = [0x1267f14, 0x1267f24, 0x1267f34];
 /// The same as whole numbers: `mov eax, 780h` or `438h` (the last picks the font made for the nearest height).
 const UI_IMMS: [(u64, u32); 3] = [(0x16f2f3, 0x780), (0x16f313, 0x438), (0x175c64, 0x438)];
-
-/// The menus', texts' and signs' drawing told the size of its canvas (`over`; the target itself: `native::textures`).
-fn patch_ui_size(p: &mut Patcher) {
-    let Some(Over { canvas: (w, h), target, at }) = over() else { return };
-    let f = |i: usize| p.image.get(i..i + 4).map(|b| f32::from_le_bytes(b.try_into().unwrap()));
-    let ok = UI_TABLES.iter().all(|&(a, v)| f(a as usize) == Some(v) && f(a as usize + 4) == Some(2.0 * v))
-        && UI_IMMS.iter().all(|&(a, v)| p.image.get(a as usize) == Some(&0xb8) && p.image.get(a as usize + 1..a as usize + 5).is_some_and(|b| b == v.to_le_bytes()));
-    if !ok {
-        crate::warn!("menus: the title's size tables are not as expected: menus and texts stay at 1920x1080");
-        return;
-    }
-    let (kw, kh) = (w as f32 / 1920.0, h as f32 / 1080.0);
-    for &(a, v) in &UI_TABLES {
-        // (Heights are 1080 and 540, the rest widths; the fonts' scale is the height's.)
-        let k = if matches!(v as u32, 1 | 540 | 1080) { kh } else { kw };
-        p.image[a as usize..a as usize + 4].copy_from_slice(&(v * k).to_le_bytes());
-    }
-    for &(a, v) in &UI_IMMS {
-        p.image[a as usize + 1..a as usize + 5].copy_from_slice(&(if v == 0x780 { w } else { h }).to_le_bytes());
-    }
-    crate::info!("menus: menus, texts and signs drawn at {w}x{h} instead of 1920x1080, from {at:?} on in a picture of {target:?}");
-}
-
 /// The picture's shape: a constant 16:9 in the title's display object (`mov dword ptr [rbx+4], 3FE38E39h`), which the camera's projection
 /// (0x20e6c0) and the shadow cascades' volumes (0xb0b60) are made with, both by the height: on a screen of another shape the view was
 /// pulled wide (until 2026-12-23). Told the real shape, a wider screen shows more at its sides.
-fn patch_shape(p: &mut Patcher) {
+const SHAPE: usize = 0x95b3e;
+fn shape() -> f32 {
     let (w, h) = crate::window::output_size();
-    if !shaped(w, h) {
+    if shaped(w, h) { w as f32 / h as f32 } else { f32::from_bits(0x3fe3_8e39) }
+}
+
+/// The menus', texts' and signs' numbers for the sizes in force: where each stands, and what it is.
+fn numbers() -> Vec<(u64, [u8; 4])> {
+    let (w, h) = over().map_or((1920, 1080), |o| o.canvas);
+    let (kw, kh) = (w as f32 / 1920.0, h as f32 / 1080.0);
+    // (Heights are 1080 and 540, the rest widths; the fonts' scale is the height's.)
+    let mut l: Vec<(u64, [u8; 4])> = UI_TABLES
+        .iter()
+        .map(|&(a, v)| {
+            let wide = if UI_SHAPES.contains(&a) && shaped(crate::window::output_size().0, crate::window::output_size().1) { 1080.0 * kh * shape() } else { v * kw };
+            (a, (if matches!(v as u32, 1 | 540 | 1080) { v * kh } else { wide }).to_le_bytes())
+        })
+        .collect();
+    l.extend(UI_IMMS.iter().map(|&(a, v)| (a + 1, (if v == 0x780 { w } else { h }).to_le_bytes())));
+    l
+}
+
+/// The menus', texts' and signs' drawing told the size of its canvas (`over`; the target itself: `native::textures`), and the camera the picture's shape.
+fn patch_ui_size(p: &mut Patcher) {
+    let f = |i: usize| p.image.get(i..i + 4).map(|b| f32::from_le_bytes(b.try_into().unwrap()));
+    let ok = UI_TABLES.iter().all(|&(a, v)| f(a as usize) == Some(v) && f(a as usize + 4) == Some(2.0 * v))
+        && UI_IMMS.iter().all(|&(a, v)| p.image.get(a as usize) == Some(&0xb8) && p.image.get(a as usize + 1..a as usize + 5).is_some_and(|b| b == v.to_le_bytes()))
+        && p.image.get(SHAPE..SHAPE + 7) == Some(&[0xc7, 0x43, 0x04, 0x39, 0x8e, 0xe3, 0x3f]);
+    if !ok {
+        crate::warn!("menus: the title's size tables are not as expected: menus and texts stay at 1920x1080, and other shapes are stretched");
         return;
     }
-    const AT: usize = 0x95b3e;
-    if p.image.get(AT..AT + 7) != Some(&[0xc7, 0x43, 0x04, 0x39, 0x8e, 0xe3, 0x3f]) {
-        crate::warn!("the picture's shape: the title's display object is not as expected: the view is stretched to {w}x{h}");
+    UI_KNOWN.store(true, Ordering::Relaxed);
+    for (a, v) in numbers() {
+        p.image[a as usize..a as usize + 4].copy_from_slice(&v);
+    }
+    p.image[SHAPE + 3..SHAPE + 7].copy_from_slice(&shape().to_le_bytes());
+    if let Some(o) = over() {
+        crate::info!("menus: menus, texts and signs drawn at {:?} instead of 1920x1080, from {:?} on in a picture of {:?} (shape {:.4})", o.canvas, o.at, o.target, shape());
+    }
+}
+static UI_KNOWN: AtomicBool = AtomicBool::new(false);
+
+/// Other sizes are in force: all that `patch_ui_size` told the title, told anew while it runs. `display`: the title's display object.
+pub fn resized(base: u64, display: u64) {
+    let (w, h) = crate::window::output_size();
+    set_hud_scale(w, h);
+    if !UI_KNOWN.load(Ordering::Relaxed) {
         return;
     }
-    let shape = w as f32 / h as f32;
-    p.image[AT + 3..AT + 7].copy_from_slice(&shape.to_le_bytes());
-    // (Three helpers of the menus take a screen's width by its height by this shape: 1, as the canvas stays 16:9.)
-    for a in [0x1267f14usize, 0x1267f24, 0x1267f34] {
-        let high = f32::from_le_bytes(p.image[a + 8..a + 12].try_into().unwrap());
-        p.image[a..a + 4].copy_from_slice(&(high * shape).to_le_bytes());
+    for (a, v) in numbers() {
+        // SAFETY: a number in the title's module, four bytes as its loader mapped them; read whole and written whole.
+        if unsafe { ((base + a) as *const [u8; 4]).read_unaligned() } != v {
+            if let Err(e) = crate::debug_mem::write_guest(base + a, &v) {
+                crate::warn!("menus: a number of their size stays as it was: {e}");
+            }
+        }
     }
-    crate::info!("the picture's shape: {shape:.4} instead of 1.7778 for the camera and the shadows");
+    // SAFETY: the title's display object, its shape a number of its own.
+    unsafe { ((display + 4) as *mut f32).write_unaligned(shape()) };
 }
 
 /// Points a side of the sun's five shadow maps (kRTT_CascadedShadow), which the title makes with 1024 (`mov edx, 400h` before its call of
 /// `ViewportRenderTargets`, 0x9aef0): what it derives from their size it takes from the maps.
 fn patch_shadow_maps(p: &mut Patcher) {
     const AT: usize = 0x95da2;
-    let n: u32 = std::env::var("SOTC_SHADOW_MAPS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(crate::config::settings().shadow_maps);
+    let n = crate::window::sizes().shadows;
     if n == 1024 {
         return;
     }
@@ -414,43 +344,8 @@ fn patch_shadow_maps(p: &mut Patcher) {
         crate::warn!("shadow maps: the title's code is not as expected: they stay at 1024");
         return;
     }
-    // (The heap the targets come from, on the base path and on the Pro one's, grows with them: five maps of 32 bits of depth, 8 of stencil, and what the console keeps beside.)
-    let more = (5 * (n as u64 * n as u64 - (1 << 20)) * 11 / 2).next_multiple_of(0x10000);
-    for (at, op) in [(0x9b74fusize, 0xbeu8), (RT_HEAP.0 as usize, 0xb8)] {
-        let Some(own) = p.image.get(at..at + 5).filter(|b| b[0] == op).map(|b| u32::from_le_bytes(b[1..5].try_into().unwrap())) else {
-            crate::warn!("shadow maps: the title's render-target heap is not as expected: they stay at 1024");
-            return;
-        };
-        p.image[at + 1..at + 5].copy_from_slice(&((own as u64 + more).min(0xF000_0000) as u32).to_le_bytes());
-    }
-    crate::mem::add_dmem(more);
     p.image[AT + 1..AT + 5].copy_from_slice(&n.to_le_bytes());
     crate::info!("shadow maps: {n} x {n} instead of 1024 x 1024");
-}
-
-/// The Pro path's render-target heap ("RTAllocator"): `mov eax,23D10000h`
-/// at 0x9b760, 573 MiB (the base path's `mov esi,14280000h`, 322 MiB) --
-/// sized for the title's own 2560x1440: at 3616x1016 its targets took 525
-/// MiB of it ("RenderTargets are overallocating memory", run
-/// 20261101-203646), at 3840x1080 one allocation failed and the title
-/// stopped (`int 41h`, runs -203351, -210026). Scaled with the render size's
-/// pixels; the title's direct memory grows by as much (`mem::add_dmem`), so
-/// its other heaps keep theirs.
-const RT_HEAP: (u64, u32) = (0x9b760, 0x23D1_0000);
-
-fn patch_rt_heap(p: &mut Patcher, (off, op, own): (u64, u8, u32), points: u64, w: u32, h: u32) {
-    let i = off as usize;
-    if p.image.get(i) != Some(&op) || p.image.get(i + 1..i + 5).is_none_or(|b| b != own.to_le_bytes()) {
-        crate::warn!("render size: the title's render-target heap is not as expected: sizes above 2560x1440 may not fit");
-        return;
-    }
-    let need = (own as u64 * w as u64 * h as u64).div_ceil(points).next_multiple_of(0x10000);
-    if need <= own as u64 || need > u32::MAX as u64 {
-        return;
-    }
-    p.image[i + 1..i + 5].copy_from_slice(&(need as u32).to_le_bytes());
-    crate::mem::add_dmem(need - own as u64);
-    crate::info!("render size: the title's render-target heap {} MiB instead of {} (its direct memory as much larger)", need >> 20, own >> 20);
 }
 
 /// The executable the port's patches were made for: EU 1.01 (CUSA08809,
@@ -604,7 +499,6 @@ pub fn apply(p: &mut Patcher, name: &str) {
     patch_frame_mode(p);
     patch_render_size(p);
     patch_ui_size(p);
-    patch_shape(p);
     patch_shadow_maps(p);
     crate::fov::install(p);
     crate::bytime::workers(p);

@@ -45,6 +45,8 @@ pub fn submit(ctx: u64) {
 enum Message {
     List(Tape),
     Flip(Whole),
+    /// The last frame waits no longer for the next one's camera (`settled`).
+    Alone,
     /// What is known of the frame whose lists come next (`between::look`).
     Known(Box<super::between::Known>),
 }
@@ -82,6 +84,11 @@ fn send(m: Message) {
                     match m {
                         Message::List(l) => frame.add(core(), l),
                         Message::Flip(w) => show(w, std::mem::replace(&mut frame, super::between::begin()), &mut between),
+                        Message::Alone => {
+                            if let Some(n) = between.too_late() {
+                                done(n);
+                            }
+                        }
                         Message::Known(k) => {
                             if let Some(n) = between.known(k) {
                                 done(n);
@@ -213,6 +220,25 @@ fn show(w: Whole, f: gnm::tape::Frame, between: &mut super::between::Between) {
     crate::hle::libs::videoout::flipped(buffer, arg);
     super::latency::settle();
     count(shown);
+}
+
+/// Waits until the card has done all frames handed over so far (at most two seconds: false). Nothing comes between the last one and the next.
+pub fn settled() -> bool {
+    send(Message::Alone);
+    let until = Instant::now() + Duration::from_secs(2);
+    let n = {
+        let (frame, mut d) = (ENDED.load(Relaxed), DONE.lock());
+        while d.0 < frame && Instant::now() < until {
+            MORE.wait_for(&mut d, Duration::from_millis(100));
+        }
+        d.1[frame as usize & 7]
+    };
+    while n != 0 && !core().g.wait(n) {
+        if core().g.finished() == u64::MAX || Instant::now() > until {
+            return false;
+        }
+    }
+    true
 }
 
 /// Waits, sleeping, until the card has finished the frame before the one just ended (the game's own wait spins): what that one

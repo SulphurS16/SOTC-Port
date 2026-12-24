@@ -131,7 +131,6 @@ Save Backups	Copie dei salvataggi
 Keeps copies of your saves.	Conserva copie dei tuoi salvataggi.
 Hidden Trophies	Trofei nascosti
 Shows the names of hidden trophies.	Mostra i nomi dei trofei nascosti.
-Needs a restart.	Richiede un riavvio.
 # What they can be set to
 On	Sì
 Off	No

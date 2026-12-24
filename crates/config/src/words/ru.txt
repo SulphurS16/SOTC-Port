@@ -131,7 +131,6 @@ Save Backups	Копии сохранений
 Keeps copies of your saves.	Хранит копии сохранений.
 Hidden Trophies	Скрытые трофеи
 Shows the names of hidden trophies.	Показывает названия скрытых трофеев.
-Needs a restart.	Нужен перезапуск игры.
 # What they can be set to
 On	Вкл.
 Off	Выкл.

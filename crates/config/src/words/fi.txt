@@ -131,7 +131,6 @@ Save Backups	Varmuuskopiot
 Keeps copies of your saves.	Säilyttää kopioita tallennuksistasi.
 Hidden Trophies	Piilotetut pokaalit
 Shows the names of hidden trophies.	Näyttää piilotettujen pokaalien nimet.
-Needs a restart.	Vaatii uudelleenkäynnistyksen.
 # What they can be set to
 On	Päällä
 Off	Pois

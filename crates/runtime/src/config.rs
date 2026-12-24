@@ -1,7 +1,7 @@
 //! The build's paths and the player's settings (crate sotc-config), resolved
 //! once at startup, and player-facing error messages.
 
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use std::sync::atomic::{AtomicBool, Ordering};
 pub use sotc_config::paths::{Layout, Paths};
 pub use sotc_config::settings::{DisplayMode, Filter, FrameLimit, Scaling, Settings, VSync};
@@ -54,8 +54,17 @@ pub fn try_paths() -> Option<&'static Paths> {
     PATHS.get()
 }
 
+/// As the game started.
 pub fn settings() -> &'static Settings {
     SETTINGS.get_or_init(Settings::default)
+}
+/// As they are now: with what the player changed in the game since.
+pub fn now() -> Arc<Settings> {
+    NOW.lock().get_or_insert_with(|| Arc::new(settings().clone())).clone()
+}
+static NOW: parking_lot::Mutex<Option<Arc<Settings>>> = parking_lot::Mutex::new(None);
+pub fn set_now(s: Settings) {
+    *NOW.lock() = Some(Arc::new(s));
 }
 
 /// The frame limit the PC menu set (0: settings.txt's; 1: none; 2: the display's; n >= 20: n frames a second).

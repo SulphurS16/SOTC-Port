@@ -27,6 +27,7 @@ pub(crate) mod patch;
 mod room;
 mod statics;
 pub mod strands;
+pub mod targets;
 mod textures;
 pub mod camera;
 mod showing;
@@ -220,11 +221,7 @@ pub fn start(title: Option<&str>) -> Result<(), String> {
     // (The game's temporal anti-aliasing by an upscaler, when one is chosen.)
     gnm::context::INSTEAD.set(taa::instead).ok();
     particles::begin();
-    // (Drawn smaller than the screen: the frame's last steps are told by how much, and textures keep the detail of the screen's size.)
-    if crate::upscale::upscaling() {
-        core.space.set_last(taa::share(crate::window::render_size(), crate::window::output_size()), 0, [u32::MAX; 2]);
-        core.space.set_lod_bias(f32::from_bits(crate::upscale::lod_bias_bits()));
-    }
+    sizes_told();
     if first() {
         crate::info!("native: a very first start (GPU_COLD=2): nothing earlier runs kept is read or added to");
     } else {
@@ -302,9 +299,18 @@ pub fn start(title: Option<&str>) -> Result<(), String> {
     Ok(())
 }
 
+/// Other sizes are in force, or the first ones: drawn smaller than the screen, the frame's last steps are told by how much, and textures keep the detail of the screen's size.
+fn sizes_told() {
+    let s = crate::window::sizes();
+    core().space.set_last(taa::share(s.render, s.output), 0, [u32::MAX; 2]);
+    core().space.set_lod_bias(f32::from_bits(crate::upscale::lod_bias_bits()));
+    crate::upscale::update_jitter();
+}
+
 /// Puts our functions in place of the game's, as its code is loaded.
 pub fn install(p: &mut crate::patch::Patcher) {
-    let mut l = vec![calls::table(), textures::table(), waits::table(), memory::table(), buffers::table(), statics::table(), decals::table(), timeline::table(), hold::table(), between::table(), camera::table(), angles::table(), patches::table(), water::table(), fog::table(), loading::table(), wishes::table(), strands::table(), hung::table()];
+    targets::install(p);
+    let mut l = vec![calls::table(), textures::table(), targets::table(), waits::table(), memory::table(), buffers::table(), statics::table(), decals::table(), timeline::table(), hold::table(), between::table(), camera::table(), angles::table(), patches::table(), water::table(), fog::table(), loading::table(), wishes::table(), strands::table(), hung::table()];
     if far::wanted() {
         l.push(far::table());
     }

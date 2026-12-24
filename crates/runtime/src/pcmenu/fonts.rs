@@ -3,7 +3,7 @@
 //! (`menu-default-*.cfon`) and the picture (`menu-default-*_0.ctxr`). Nothing is written to the disk, and the game's archives stay as they are.
 //!
 //! The table: 12 bytes (1, 0, how much follows), a number, how high a line is, two half words of which the second is how many letters there are; from 0x1A on 36 bytes for each
-//! (`letters`), the first 32 empty; then how many lists follow. A list has a name's hash, a number, how many entries it has, for each the letter's place among the records (half
+//! (`letters`), the first 32 empty, more for one that stands otherwise beside some others (two lists behind its 28 bytes, how many and so many of six bytes: Thai's marks); then how many lists follow. A list has a name's hash, a number, how many entries it has, for each the letter's place among the records (half
 //! words), the place of the one for unknown letters (a word), and the entries' code points, going up (words). The first list is the ordinary one. Behind the lists the
 //! picture's name, its size and three numbers.
 //!
@@ -261,6 +261,9 @@ fn add(table: &mut Vec<u8>, picture: &mut Vec<u8>, wanted: &BTreeSet<char>, font
     // The first list.
     let count = half(table, COUNT) as usize;
     let lists = RECORDS + count * RECORD;
+    if (0..count).any(|k| table.get(RECORDS + k * RECORD + 28..RECORDS + (k + 1) * RECORD).is_none_or(|b| b != [0; 8])) {
+        return Err("its letters stand otherwise beside each other".into());
+    }
     let n = word(table, lists + 12) as usize;
     let (places, unknown) = (lists + 16, lists + 16 + 2 * n);
     let codes = unknown + 4;

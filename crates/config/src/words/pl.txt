@@ -131,7 +131,6 @@ Save Backups	Kopie zapisów
 Keeps copies of your saves.	Przechowuje kopie twoich zapisów.
 Hidden Trophies	Ukryte trofea
 Shows the names of hidden trophies.	Pokazuje nazwy ukrytych trofeów.
-Needs a restart.	Wymaga ponownego uruchomienia.
 # What they can be set to
 On	Wł.
 Off	Wył.

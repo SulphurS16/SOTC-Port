@@ -16,27 +16,19 @@ pub struct Def {
     pub help: &'static str,
     /// On or off, by these two values.
     pub switch: Option<[&'static str; 2]>,
-    /// It counts from the next start on.
-    pub restart: bool,
     /// In input.txt instead of settings.txt.
     pub input: bool,
 }
 
 const fn row(key: &'static str, label: &'static str, help: &'static str) -> Def {
-    Def { key, label, help, switch: None, restart: false, input: false }
+    Def { key, label, help, switch: None, input: false }
 }
 const fn switch(key: &'static str, label: &'static str, help: &'static str) -> Def {
     Def { switch: Some(["off", "on"]), ..row(key, label, help) }
 }
-const fn restart(d: Def) -> Def {
-    Def { restart: true, ..d }
-}
 const fn input(d: Def) -> Def {
     Def { input: true, ..d }
 }
-
-/// What is said behind the help of a setting that counts from the next start on.
-pub const RESTART: &str = "Needs a restart.";
 
 /// The rows that stand for several settings.
 pub const PRESET: &str = "preset";
@@ -53,18 +45,18 @@ pub const DEFS: &[Def] = &[
     row("vsync", "V-Sync", "Stops tearing. Off has the least delay."),
     row("low_latency", "Low Latency", "Starts each frame as late as possible for faster response."),
     switch("in_between_frames", "Frames In Between", "Draws more frames for smoother motion when the card has time."),
-    restart(row("render_resolution", "Resolution", "The size of the picture.")),
-    restart(row("aspect_ratio", "Aspect Ratio", "The shape of the picture.")),
+    row("render_resolution", "Resolution", "The size of the picture."),
+    row("aspect_ratio", "Aspect Ratio", "The shape of the picture."),
     row("display_mode", "Window Mode", "Alt+Enter switches between a window and the whole screen."),
     row("monitor", "Monitor", "The screen the game is on."),
     row("refresh_rate", "Refresh Rate", "The screen's rate in fullscreen."),
-    restart(row(WINDOW, "Window Size", "The size of the window.")),
+    row(WINDOW, "Window Size", "The size of the window."),
     row("scaling", "Image Fit", "How the picture fits a window of another shape."),
 
     row(PRESET, "Quality Preset", "Sets detail, shadows, foliage and filtering together."),
     row("detail", "Detail Distance", "How far away models keep their detail."),
     row("shadows", "Shadow Distance", "How far away the sun's shadows reach."),
-    restart(row("shadow_maps", "Shadow Quality", "How sharp the sun's shadows are.")),
+    row("shadow_maps", "Shadow Quality", "How sharp the sun's shadows are."),
     row("foliage", "Foliage Distance", "How far away grass and small plants grow."),
     row("texture_filtering", "Texture Filtering", "Keeps textures sharp at an angle."),
     row("texture_memory", "Texture Memory", "How much video memory textures may use."),
@@ -72,7 +64,7 @@ pub const DEFS: &[Def] = &[
     row("camera_distance", "Camera Distance", "How far the camera stays behind Wander."),
 
     row("anti_aliasing", "Anti-Aliasing", "Smooths edges. DLSS, FSR and XeSS also upscale at a lower Render Scale."),
-    restart(row(SCALE, "Render Scale", "Lower is faster. Higher is smoother.")),
+    row(SCALE, "Render Scale", "Lower is faster. Higher is smoother."),
     row("sharpening", "Sharpening", "Makes the picture crisper."),
     row("filter", "Window Scaling", "How the picture is enlarged to the window. Bicubic is sharper."),
     Def { switch: Some(["off", "auto"]), ..row("hdr", "HDR", "Needs HDR turned on in the system.") },
@@ -345,11 +337,6 @@ pub fn sets(key: &str, value: &str) -> Vec<(&'static str, String)> {
         }
         _ => def(key).map(|d| (d.key, value.to_string())).into_iter().collect(),
     }
-}
-
-/// A setting's help as a player reads it. `say`: into the player's language.
-pub fn help(d: &Def, say: impl Fn(&str) -> String) -> String {
-    if d.restart { format!("{} {}", say(d.help), say(RESTART)) } else { say(d.help) }
 }
 
 #[cfg(test)]

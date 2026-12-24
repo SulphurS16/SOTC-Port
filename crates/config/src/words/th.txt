@@ -131,7 +131,6 @@ Save Backups	สำรองไฟล์เซฟ
 Keeps copies of your saves.	เก็บสำเนาไฟล์เซฟของคุณไว้
 Hidden Trophies	ถ้วยรางวัลที่ซ่อนอยู่
 Shows the names of hidden trophies.	แสดงชื่อของถ้วยรางวัลที่ซ่อนอยู่
-Needs a restart.	ต้องรีสตาร์ตเกม
 # What they can be set to
 On	เปิด
 Off	ปิด

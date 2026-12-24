@@ -131,13 +131,13 @@ pub mod system {
     }
     impl Words for Gdi {
         fn width(&self, t: &str, k: f32, bold: bool) -> f32 {
-            let w: Vec<u16> = t.encode_utf16().collect();
+            let w: Vec<u16> = sotc_config::words::marked(t).encode_utf16().collect();
             // SAFETY: a font made above.
             unsafe { SelectObject(self.dc, self.font(k, bold) as _) };
             self.extent(&w).cx as f32
         }
         fn write(&self, on: &mut Canvas, t: &str, x: f32, y: f32, k: f32, bold: bool, c: Colour, clip: [f32; 4]) {
-            let w: Vec<u16> = t.encode_utf16().collect();
+            let w: Vec<u16> = sotc_config::words::marked(t).encode_utf16().collect();
             // SAFETY: as above.
             unsafe { SelectObject(self.dc, self.font(k, bold) as _) };
             let e = self.extent(&w);

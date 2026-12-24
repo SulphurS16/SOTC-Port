@@ -131,7 +131,6 @@ Save Backups	النسخ الاحتياطي لملفات الحفظ
 Keeps copies of your saves.	يحتفظ بنسخ من ملفات الحفظ.
 Hidden Trophies	الجوائز المخفية
 Shows the names of hidden trophies.	عرض أسماء الجوائز المخفية.
-Needs a restart.	يتطلب إعادة تشغيل اللعبة.
 # What they can be set to
 On	تشغيل
 Off	إيقاف التشغيل

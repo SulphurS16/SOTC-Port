@@ -131,7 +131,6 @@ Save Backups	Backups dos salvamentos
 Keeps copies of your saves.	Mantém cópias dos seus saves.
 Hidden Trophies	Troféus ocultos
 Shows the names of hidden trophies.	Mostra os nomes dos troféus ocultos.
-Needs a restart.	Requer reiniciar o jogo.
 # What they can be set to
 On	Ligado
 Off	Desligado

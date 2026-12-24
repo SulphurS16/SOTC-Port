@@ -131,7 +131,6 @@ Save Backups	Säkerhetskopior av sparfiler
 Keeps copies of your saves.	Behåller kopior av dina sparfiler.
 Hidden Trophies	Dolda troféer
 Shows the names of hidden trophies.	Visar namnen på dolda troféer.
-Needs a restart.	Kräver omstart.
 # What they can be set to
 On	På
 Off	Av

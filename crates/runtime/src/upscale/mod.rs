@@ -177,31 +177,21 @@ impl Method {
     }
 }
 
-/// The render size's fraction of the output size for this session
-/// (settings.txt `upscaling` as the game started; development override
-/// SOTC_RENDER_SCALE=<0.33-1>): 1 renders at the output size.
+/// How large the scene is drawn, as a share of the picture's size (1: as large, or larger).
 pub fn render_scale() -> f32 {
-    static SCALE: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
-    *SCALE.get_or_init(|| {
-        let dev = std::env::var("SOTC_RENDER_SCALE").ok().and_then(|v| v.trim().parse::<f32>().ok()).filter(|s| (0.25..=1.0).contains(s));
-        let s = dev.unwrap_or_else(|| crate::config::settings().upscaling.scale());
-        if s < 0.999 {
-            crate::info!("upscaling: the game renders at {:.0}% of the output size per side{}", s * 100.0, if dev.is_some() { " (SOTC_RENDER_SCALE)" } else { "" });
-        }
-        s
-    })
+    let s = crate::window::sizes();
+    (s.render.0 as f32 / s.output.0.max(1) as f32).min(1.0)
 }
 
-/// Whether the game renders below the output size this session.
+/// Whether it is drawn smaller.
 pub fn upscaling() -> bool {
-    render_scale() < 0.999
+    crate::window::upscaling()
 }
 
 /// The texture LOD bias for the pixel shaders' implicit-LOD reads (f32
 /// bits; 0 none): upscaling's log2(render / output), scaled by `tune
 /// ups_lod_bias` (percent) -- the vendors' guides' bias, so textures keep
-/// the output size's detail (`Spec::lod_bias`). A session constant: the
-/// render scale is fixed at the start.
+/// the output size's detail (`Spec::lod_bias`).
 pub fn lod_bias_bits() -> u32 {
     if !upscaling() {
         return 0;
@@ -368,8 +358,8 @@ static JITTER_PHASES: AtomicU32 = AtomicU32::new(8);
 /// Both jitter detours are in.
 static JITTER_OK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// The jitter for the method in use (its choice and failures).
-fn update_jitter() {
+/// The jitter for the method in use (its choice and failures) and the scene's size.
+pub fn update_jitter() {
     if !JITTER_OK.load(Ordering::Relaxed) || crate::tune::get(crate::tune::UPSCALE_JITTER) & 8 != 0 {
         JITTER_FULL.store(0, Ordering::Relaxed);
         return;

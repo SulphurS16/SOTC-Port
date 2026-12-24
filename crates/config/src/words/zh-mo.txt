@@ -131,7 +131,6 @@ Save Backups	存档备份
 Keeps copies of your saves.	保留存档的副本。
 Hidden Trophies	显示隐藏奖杯
 Shows the names of hidden trophies.	显示隐藏奖杯的名称。
-Needs a restart.	需重新启动游戏。
 # What they can be set to
 On	开启
 Off	关闭

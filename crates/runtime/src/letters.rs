@@ -15,6 +15,9 @@ pub const CAPITAL: f32 = 21.0;
 pub const MARGIN: f32 = 8.0;
 /// Bytes a letter has in a font's table.
 pub const RECORD: usize = 36;
+/// Where the records begin, and how many there are.
+const RECORDS: usize = 0x1A;
+const COUNT: usize = 0x16;
 
 #[derive(Clone, Copy, Debug)]
 struct Glyph {
@@ -139,23 +142,26 @@ pub fn picture(d: &[u8]) -> Option<([usize; 2], Vec<u8>)> {
 
 impl Font {
     pub fn read(table: &[u8], pixels: &[u8]) -> Result<Font, String> {
-        let cell = |at: usize| -> Option<[f32; 4]> {
-            let r = [float(table, at)?, float(table, at + 4)?, float(table, at + 8)?, float(table, at + 12)?];
-            (r[2] > r[0] && r[3] > r[1]).then_some(r)
-        };
-        // Where records follow each other for a while, and where the first four letters stand one after the other.
-        let first = (0x18..table.len()).find(|&i| (0..8).all(|k| cell(i + 12 + k * RECORD).is_some())).ok_or("no records")?;
-        let codes = (first..table.len()).find(|&i| (0..4).all(|k| word(table, i + 4 * k) == Some(0x20 + k as u32))).ok_or("no letters")?;
-        let mut glyphs = Vec::new();
-        // (How many letters there are in all, less the 32 empty ones in front.)
-        let count = (half(table, 0x16) as i16 as u16 as usize).saturating_sub(32);
-        for k in 0..count {
-            let at = first + k * RECORD;
-            let (Some(r), Some(c)) = (cell(at + 12), word(table, codes + 4 * k).and_then(char::from_u32)) else { break };
-            if at >= codes || (k > 0 && c == '\0') {
-                break;
+        // A record for each letter (`pcmenu::fonts` has the whole of the file): six numbers, four shares of the picture, and two lists of letters it stands otherwise beside (Thai's marks).
+        let mut records = Vec::new();
+        let mut at = RECORDS;
+        for _ in 0..half(table, COUNT) as i16 as u16 {
+            records.push(at);
+            at += RECORD - 8;
+            for _ in 0..2 {
+                at += 4 + 6 * word(table, at).ok_or("the letters are cut short")? as usize;
             }
-            glyphs.push((c, Glyph { left: half(table, at), step: half(table, at + 2), top: half(table, at + 4), size: [half(table, at + 6), half(table, at + 8)], from: [r[0], r[1]], to: [r[2], r[3]] }));
+        }
+        // Behind them which letter has which record.
+        let n = word(table, at + 12).filter(|n| (100..=1 << 16).contains(n)).ok_or("no list of letters")? as usize;
+        let mut glyphs = Vec::with_capacity(n);
+        for k in 0..n {
+            let place = half(table, at + 16 + 2 * k) as i16 as u16 as usize;
+            let (Some(&r), Some(c)) = (records.get(place), word(table, at + 20 + 2 * n + 4 * k).and_then(char::from_u32)) else { return Err("a letter without a record".into()) };
+            let s: [f32; 4] = std::array::from_fn(|i| float(table, r + 12 + 4 * i).unwrap_or(0.0));
+            if s[2] > s[0] && s[3] > s[1] || c == ' ' {
+                glyphs.push((c, Glyph { left: half(table, r), step: half(table, r + 2), top: half(table, r + 4), size: [half(table, r + 6), half(table, r + 8)], from: [s[0], s[1]], to: [s[2], s[3]] }));
+            }
         }
         glyphs.sort_by_key(|g| g.0);
         let (size, px) = picture(pixels).ok_or("no picture")?;

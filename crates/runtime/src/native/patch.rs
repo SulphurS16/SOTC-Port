@@ -57,6 +57,21 @@ fn one(p: &mut crate::patch::Patcher, r: &Replace) -> Result<(), String> {
     Ok(())
 }
 
+/// The call at `at` of the game's module, of its function `of`, goes to ours.
+pub fn call(p: &mut crate::patch::Patcher, at: u32, of: u32, ours: u64) -> Result<(), String> {
+    let o = at as usize;
+    let there = p.image.get(o) == Some(&0xE8) && p.image.get(o + 1..o + 5).is_some_and(|b| i32::from_le_bytes(b.try_into().unwrap()) == of as i32 - (at as i32 + 5));
+    if !there {
+        return Err(format!("no call of +{of:#x} at +{at:#x}"));
+    }
+    let mut hop = vec![0xFF, 0x25, 0, 0, 0, 0]; // jmp [rip]
+    hop.extend_from_slice(&ours.to_le_bytes());
+    let hop = p.emit_trampoline(&hop).ok_or("no room near the game's code")?;
+    let rel = i32::try_from(hop as i64 - (p.base as i64 + at as i64 + 5)).map_err(|_| "out of reach")?;
+    p.image[o + 1..o + 5].copy_from_slice(&rel.to_le_bytes());
+    Ok(())
+}
+
 /// Makes the code in [lo, hi) of the game's module use the word or pointer at `to` wherever it names `from`; how often it did.
 pub fn redirect(p: &mut crate::patch::Patcher, lo: u32, hi: u32, from: u64, to: u64) -> usize {
     use iced_x86::{Decoder, DecoderOptions};
