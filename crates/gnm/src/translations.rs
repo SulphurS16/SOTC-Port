@@ -35,8 +35,50 @@ struct Kept {
     file: Option<std::fs::File>,
     /// Where each kept translation lies in the file: its record's bytes after the key and the length.
     at: HashMap<u64, (u64, u32)>,
-    /// The file holds another version's: it is begun again when new ones are written.
+    /// There is no file, or it holds another version's: it is begun again when new ones are written.
     stale: bool,
+    /// It couldn't be read (the system had no memory left, or something else had it): before anything is written it is tried again, and never begun again for that. (On 2026-12-24 two
+    /// starts on a PC without free memory took a file they couldn't read for none, and 330 MB were made anew.)
+    unread: bool,
+}
+impl Kept {
+    /// What is in the file; `Err`: it is there and can't be read now.
+    fn read(path: &std::path::Path, head: &[u8; HEAD as usize]) -> std::io::Result<Kept> {
+        use std::io::ErrorKind::{NotFound, UnexpectedEof};
+        let mut k = Kept { stale: true, ..Kept::default() };
+        let mut f = match std::fs::File::open(path) {
+            Err(e) if e.kind() == NotFound => return Ok(k),
+            f => f?,
+        };
+        let mut h = [0u8; HEAD as usize];
+        match f.read_exact(&mut h) {
+            Err(e) if e.kind() == UnexpectedEof => return Ok(k),
+            r => r?,
+        }
+        if h != *head {
+            return Ok(k);
+        }
+        // The index: keys and lengths, a few bytes in every 24 KB of the file, so a small buffer: with one of 64 KB the 22,246 of this PC took 1.5 s, all of the file being read
+        // twice over; with this 0.2 (examples/index.rs, 2026-12-24).
+        let size = f.metadata()?.len();
+        let mut r = std::io::BufReader::with_capacity(512, &mut f);
+        let mut pos = HEAD;
+        let mut rec = [0u8; 12];
+        while pos + 12 <= size {
+            r.read_exact(&mut rec)?;
+            let key = u64::from_le_bytes(rec[..8].try_into().unwrap());
+            let n = u32::from_le_bytes(rec[8..].try_into().unwrap());
+            if pos + 12 + n as u64 > size {
+                break;
+            }
+            r.seek_relative(n as i64)?;
+            k.at.insert(key, (pos + 12, n));
+            pos += 12 + n as u64;
+        }
+        drop(r);
+        (k.stale, k.file) = (false, Some(f));
+        Ok(k)
+    }
 }
 
 /// The translator's version: with another one the driver compiles every program again.
@@ -68,33 +110,21 @@ impl Translations {
         head[..8].copy_from_slice(MAGIC);
         head[8..16].copy_from_slice(&VERSION.to_le_bytes());
         head[16..24].copy_from_slice(&o.fingerprint().to_le_bytes());
-        let kept = RwLock::new(Kept { stale: true, ..Kept::default() });
-        let t = Translations { path, head, kept, new: Mutex::default(), saving: Mutex::default(), options: o.fingerprint(), counts: Default::default() };
-        let Ok(mut f) = std::fs::File::open(&t.path) else { return t };
-        let mut h = [0u8; HEAD as usize];
-        if f.read_exact(&mut h).is_err() || h != head {
-            return t;
-        }
-        // The index: keys and lengths, a few bytes in every 24 KB of the file, so a small buffer: with one of 64 KB the 22,246 of this PC took 1.5 s, all of the file being read
-        // twice over; with this 0.2 (examples/index.rs, 2026-12-24).
-        let size = f.metadata().map_or(0, |m| m.len());
-        let mut r = std::io::BufReader::with_capacity(512, &mut f);
-        let mut pos = HEAD;
-        let mut rec = [0u8; 12];
-        let mut k = t.kept.write();
-        while pos + 12 <= size && r.read_exact(&mut rec).is_ok() {
-            let key = u64::from_le_bytes(rec[..8].try_into().unwrap());
-            let n = u32::from_le_bytes(rec[8..].try_into().unwrap());
-            if pos + 12 + n as u64 > size || r.seek_relative(n as i64).is_err() {
-                break;
+        let mut tries = 0;
+        let kept = loop {
+            match Kept::read(&path, &head) {
+                Ok(k) => break k,
+                Err(_) if tries < 10 => {
+                    tries += 1;
+                    std::thread::sleep(std::time::Duration::from_millis(30));
+                }
+                Err(e) => {
+                    gpu::say(1, &format!("the kept translations can't be read now ({e}): they are made anew, the file stays"));
+                    break Kept { unread: true, ..Kept::default() };
+                }
             }
-            k.at.insert(key, (pos + 12, n));
-            pos += 12 + n as u64;
-        }
-        drop(r);
-        (k.stale, k.file) = (false, Some(f));
-        drop(k);
-        t
+        };
+        Translations { path, head, kept: RwLock::new(kept), new: Mutex::default(), saving: Mutex::default(), options: o.fingerprint(), counts: Default::default() }
     }
 
     pub fn len(&self) -> usize {
@@ -149,6 +179,10 @@ impl Translations {
         let new: Vec<_> = self.new.lock().iter().map(|(k, d)| (*k, d.clone())).collect();
         if new.is_empty() {
             return Ok((0, std::fs::metadata(&self.path).map_or(0, |m| m.len())));
+        }
+        if self.kept.read().unread {
+            let k = Kept::read(&self.path, &self.head)?;
+            *self.kept.write() = k;
         }
         let (stale, good) = {
             let k = self.kept.read();
@@ -248,7 +282,17 @@ mod tests {
         assert_eq!((raw(&t, 1), raw(&t, 9)), (Some(vec![1; 101]), Some(vec![9; 109])));
         drop(t);
         assert_eq!(Translations::open(path.clone(), &o).len(), 4);
-        assert_eq!(Translations::open(path.clone(), &Options { guard: false, ..o }).len(), 0);
+        assert_eq!(Translations::open(path.clone(), &Options { guard: false, ..o.clone() }).len(), 0);
+        // A file that is there and can't be read (here: a folder in its place) isn't begun again; once it can, what is new goes behind what it holds.
+        let away = path.with_extension("away");
+        std::fs::rename(&path, &away).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        let t = Translations::open(path.clone(), &o);
+        put(&t, 5);
+        assert!(t.kept.read().unread && t.save().is_err() && t.unsaved() == 1);
+        std::fs::remove_dir(&path).unwrap();
+        std::fs::rename(&away, &path).unwrap();
+        assert_eq!((t.save().unwrap().0, t.len(), raw(&t, 9), raw(&t, 5)), (1, 5, Some(vec![9; 109]), Some(vec![5; 105])));
         let _ = std::fs::remove_file(&path);
     }
 }

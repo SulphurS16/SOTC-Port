@@ -31,6 +31,8 @@ const WINDOW: Duration = Duration::from_millis(500);
 
 struct Seen {
     texture: u64,
+    /// Our number for it: the engine gives its address to another one later.
+    id: u32,
     now: f32,
     before: f32,
     /// What its name begins with, for others of its material (`family`).
@@ -181,11 +183,16 @@ extern "sysv64" fn counted(manager: u64) {
         // What is wished of each, and of each family.
         slots(manager, |slot| {
             let t: u64 = rd(slot);
-            let x = s.seen.entry(t).or_insert_with(|| {
+            let id = super::textures::id(t);
+            let new = || {
                 let name: u64 = rd(t + NAME);
-                Seen { texture: t, now: f32::MAX, before: f32::MAX, family: if name == 0 { 0 } else { family(crate::hle::cstr(name as *const u8)) } }
-            });
-            if let Some((first, levels)) = core().textures.entries(super::textures::id(t)) {
+                Seen { texture: t, id, now: f32::MAX, before: f32::MAX, family: if name == 0 { 0 } else { family(crate::hle::cstr(name as *const u8)) } }
+            };
+            let x = s.seen.entry(t).or_insert_with(new);
+            if x.id != id {
+                *x = new();
+            }
+            if let Some((first, levels)) = core().textures.entries(id) {
                 if let Some(v) = l.of(first, levels) {
                     x.now = x.now.min(v);
                 }

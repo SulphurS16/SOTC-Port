@@ -66,6 +66,8 @@ pub struct State {
     file: KvFile,
     /// There is a settings file (else the first start hasn't been).
     there: bool,
+    /// It can't be read: then nothing is written over it.
+    unread: bool,
     game: PathBuf,
     parts: Vec<Part>,
     whole: bool,
@@ -150,7 +152,13 @@ impl State {
         let (paths, taken) = sotc_config::carry::take_over(&paths);
         let sotc = own.with_file_name(format!("sotc{}", std::env::consts::EXE_SUFFIX));
         let there = paths.settings_file().is_file();
-        let file = KvFile::load(&paths.settings_file()).ok().filter(|_| there).unwrap_or_else(|| KvFile::parse(sotc_config::settings::TEMPLATE));
+        // (A system without memory left, or a virus scanner, may refuse it for a moment.)
+        let read = (0..10).find_map(|k| {
+            std::thread::sleep(std::time::Duration::from_millis(if k == 0 { 0 } else { 30 }));
+            KvFile::load(&paths.settings_file()).ok()
+        });
+        let unread = there && read.is_none();
+        let file = read.filter(|_| there).unwrap_or_else(|| KvFile::parse(sotc_config::settings::TEMPLATE));
         let set = file.get("game_dir").map(str::trim).filter(|d| !d.is_empty()).map(PathBuf::from);
         let game = set.unwrap_or_else(|| paths.default_base());
         let mut s = State {
@@ -159,6 +167,7 @@ impl State {
             own,
             file,
             there,
+            unread,
             parts: Vec::new(),
             whole: false,
             checking: None,
@@ -258,6 +267,9 @@ impl State {
     fn write(&mut self) {
         if let Some(d) = self.paths.settings_file().parent() {
             let _ = std::fs::create_dir_all(d);
+        }
+        if self.unread {
+            return self.say(format!("Your settings in {} can't be read now, so nothing is written there. Close the launcher and start it again.", self.paths.settings_file().display()), true);
         }
         match self.file.save(&self.paths.settings_file()) {
             Ok(()) => self.there = true,
