@@ -53,6 +53,10 @@ Shadow Distance	Gölge Uzaklığı
 How far away the sun's shadows reach.	Güneş gölgelerinin ulaştığı uzaklık.
 Shadow Quality	Gölge Kalitesi
 How sharp the sun's shadows are.	Güneş gölgelerinin keskinliği.
+Ray-Traced Shadows	Işın İzlemeli Gölgeler
+Exact shadows of the sun, near and far. Needs a card with ray tracing.	Yakında ve uzakta kusursuz güneş gölgeleri. Işın izlemeli bir ekran kartı gerekir.
+Ray-Traced Occlusion	Işın İzlemeli Kapanma
+True shading where things meet. Needs a card with ray tracing.	Nesnelerin birleştiği yerde gerçek gölgeleme. Işın izlemeli bir ekran kartı gerekir.
 Foliage Distance	Bitki Örtüsü Uzaklığı
 How far away grass and small plants grow.	Çimenlerin ve küçük bitkilerin göründüğü uzaklık.
 Texture Filtering	Doku Filtreleme

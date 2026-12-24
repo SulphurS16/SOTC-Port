@@ -57,6 +57,8 @@ pub const DEFS: &[Def] = &[
     row("detail", "Detail Distance", "How far away models keep their detail."),
     row("shadows", "Shadow Distance", "How far away the sun's shadows reach."),
     row("shadow_maps", "Shadow Quality", "How sharp the sun's shadows are."),
+    switch("ray_traced_shadows", "Ray-Traced Shadows", "Exact shadows of the sun, near and far. Needs a card with ray tracing."),
+    switch("ray_traced_occlusion", "Ray-Traced Occlusion", "True shading where things meet. Needs a card with ray tracing."),
     row("foliage", "Foliage Distance", "How far away grass and small plants grow."),
     row("texture_filtering", "Texture Filtering", "Keeps textures sharp at an angle."),
     row("texture_memory", "Texture Memory", "How much video memory textures may use."),
@@ -118,7 +120,7 @@ pub struct Page {
 #[rustfmt::skip]
 pub const PAGES: [Page; 7] = [
     Page { name: "Display", help: "Frame rate, resolution, screen and window.", keys: &["frame_limit", "vsync", "low_latency", "in_between_frames", "render_resolution", "aspect_ratio", "display_mode", "monitor", "refresh_rate", WINDOW, "scaling"] },
-    Page { name: "Graphics", help: "Quality, detail, shadows and the camera.", keys: &[PRESET, "detail", "shadows", "shadow_maps", "foliage", "texture_filtering", "texture_memory", "field_of_view", "camera_distance"] },
+    Page { name: "Graphics", help: "Quality, detail, shadows and the camera.", keys: &[PRESET, "detail", "shadows", "shadow_maps", "ray_traced_shadows", "ray_traced_occlusion", "foliage", "texture_filtering", "texture_memory", "field_of_view", "camera_distance"] },
     Page { name: "Image", help: "Anti-aliasing, upscaling, HDR, HUD and menus.", keys: &["anti_aliasing", SCALE, "sharpening", "filter", "hdr", "hdr_white", "hud_size", "edge_distance", "hud_width", "menu_size", "cutscene_bars"] },
     Page { name: "Effects", help: "Blur, glow and other effects.", keys: &["motion_blur", "depth_of_field", "bloom", "vignette", "film_grain"] },
     Page { name: "Keyboard and Mouse", help: "The mouse, and a key for each action.", keys: &["mouse_look", "mouse_sensitivity_x", "mouse_sensitivity_y", "mouse_invert_x", "mouse_invert_y", "menu_mouse", "button_prompts"] },
@@ -150,11 +152,13 @@ pub struct Here {
     pub reflex: bool,
     /// A card that could do DLSS, NVIDIA's file there or not.
     pub rtx: bool,
+    /// Programs can ask what a ray meets.
+    pub rays: bool,
 }
 
 impl Here {
-    fn flags(&self) -> [(&'static str, bool); 5] {
-        [("dlss", self.dlss), ("fsr", self.fsr), ("xess", self.xess), ("reflex", self.reflex), ("rtx", self.rtx)]
+    fn flags(&self) -> [(&'static str, bool); 6] {
+        [("dlss", self.dlss), ("fsr", self.fsr), ("xess", self.xess), ("reflex", self.reflex), ("rtx", self.rtx), ("rays", self.rays)]
     }
     /// As the game writes it down for the launcher (`Paths::this_pc`). The screens change too often to be in it.
     pub fn text(&self) -> String {
@@ -176,6 +180,7 @@ impl Here {
                 "xess" => h.xess = v == "on",
                 "reflex" => h.reflex = v == "on",
                 "rtx" => h.rtx = v == "on",
+                "rays" => h.rays = v == "on",
                 "sound" => h.sound.push(v.to_string()),
                 _ => {}
             }
@@ -190,6 +195,14 @@ pub const SIZES: [(u32, u32); 6] = [(1280, 720), (1600, 900), (1920, 1080), (256
 
 fn on(v: &str) -> bool {
     matches!(v, "on" | "auto" | "show" | "skip")
+}
+
+/// Whether a setting is anything to choose on this PC; `now`, what it is: one that is on can always be put off.
+pub fn there(key: &str, here: &Here, now: &str) -> bool {
+    match key {
+        "ray_traced_shadows" | "ray_traced_occlusion" => here.rays || now == "on",
+        _ => true,
+    }
 }
 
 /// What a setting can be set to here, and how each value reads; `now`, what it is, among them.
@@ -347,7 +360,7 @@ mod tests {
     use crate::settings::Settings;
 
     fn everything() -> Here {
-        Here { monitors: vec!["A".into(), "B".into()], rates: vec![165, 60], screen: Some((2560, 1440)), hz: Some(165), sound: vec!["Speakers".into()], dlss: true, fsr: true, xess: true, reflex: true, rtx: true }
+        Here { monitors: vec!["A".into(), "B".into()], rates: vec![165, 60], screen: Some((2560, 1440)), hz: Some(165), sound: vec!["Speakers".into()], dlss: true, fsr: true, xess: true, reflex: true, rtx: true, rays: true }
     }
     /// Both files as they come.
     fn files() -> (KvFile, KvFile) {

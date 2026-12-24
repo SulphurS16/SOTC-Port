@@ -53,6 +53,10 @@ Shadow Distance	그림자 거리
 How far away the sun's shadows reach.	태양 그림자가 닿는 거리.
 Shadow Quality	그림자 품질
 How sharp the sun's shadows are.	태양 그림자의 선명도.
+Ray-Traced Shadows	레이 트레이싱 그림자
+Exact shadows of the sun, near and far. Needs a card with ray tracing.	가까운 곳부터 먼 곳까지 정확한 태양 그림자. 레이 트레이싱을 지원하는 카드가 필요합니다.
+Ray-Traced Occlusion	레이 트레이싱 차폐
+True shading where things meet. Needs a card with ray tracing.	물체가 맞닿는 곳의 자연스러운 음영. 레이 트레이싱을 지원하는 카드가 필요합니다.
 Foliage Distance	초목 거리
 How far away grass and small plants grow.	풀과 작은 식물이 보이는 거리.
 Texture Filtering	텍스처 필터링

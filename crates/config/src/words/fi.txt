@@ -53,6 +53,10 @@ Shadow Distance	Varjojen etäisyys
 How far away the sun's shadows reach.	Kuinka kauas auringon varjot ulottuvat.
 Shadow Quality	Varjojen laatu
 How sharp the sun's shadows are.	Kuinka teräviä auringon varjot ovat.
+Ray-Traced Shadows	Säteenseuratut varjot
+Exact shadows of the sun, near and far. Needs a card with ray tracing.	Auringon tarkat varjot läheltä ja kaukaa. Vaatii säteenseurantaa tukevan näytönohjaimen.
+Ray-Traced Occlusion	Säteenseurattu okkluusio
+True shading where things meet. Needs a card with ray tracing.	Aito varjostus esineiden kohdatessa. Vaatii säteenseurantaa tukevan näytönohjaimen.
 Foliage Distance	Kasvillisuuden etäisyys
 How far away grass and small plants grow.	Kuinka kauas ruoho ja pienet kasvit näkyvät.
 Texture Filtering	Tekstuurisuodatus

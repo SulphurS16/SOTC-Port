@@ -53,6 +53,10 @@ Shadow Distance	ระยะแสดงเงา
 How far away the sun's shadows reach.	ระยะไกลสุดที่แสดงเงาจากแสงอาทิตย์
 Shadow Quality	คุณภาพเงา
 How sharp the sun's shadows are.	ความคมชัดของเงาจากแสงอาทิตย์
+Ray-Traced Shadows	เงาแบบเรย์เทรซิง
+Exact shadows of the sun, near and far. Needs a card with ray tracing.	เงาจากแสงอาทิตย์ที่แม่นยำทั้งใกล้และไกล ต้องใช้การ์ดที่รองรับเรย์เทรซิง
+Ray-Traced Occlusion	การบดบังแสงแบบเรย์เทรซิง
+True shading where things meet. Needs a card with ray tracing.	แสงเงาสมจริงตรงจุดที่สิ่งต่างๆ บรรจบกัน ต้องใช้การ์ดที่รองรับเรย์เทรซิง
 Foliage Distance	ระยะแสดงพืชพรรณ
 How far away grass and small plants grow.	ระยะไกลสุดที่แสดงหญ้าและพืชขนาดเล็ก
 Texture Filtering	การกรองพื้นผิว

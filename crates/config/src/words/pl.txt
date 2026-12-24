@@ -53,6 +53,10 @@ Shadow Distance	Zasięg cieni
 How far away the sun's shadows reach.	Jak daleko widać cienie w słońcu.
 Shadow Quality	Jakość cieni
 How sharp the sun's shadows are.	Jak ostre są cienie w słońcu.
+Ray-Traced Shadows	Cienie ze śledzeniem promieni
+Exact shadows of the sun, near and far. Needs a card with ray tracing.	Dokładne cienie słońca z bliska i z daleka. Wymaga karty ze śledzeniem promieni.
+Ray-Traced Occlusion	Okluzja ze śledzeniem promieni
+True shading where things meet. Needs a card with ray tracing.	Prawdziwe cieniowanie na styku obiektów. Wymaga karty ze śledzeniem promieni.
 Foliage Distance	Zasięg roślinności
 How far away grass and small plants grow.	Jak daleko widać trawę i małe rośliny.
 Texture Filtering	Filtrowanie tekstur

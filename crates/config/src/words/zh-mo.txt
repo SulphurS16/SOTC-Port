@@ -53,6 +53,10 @@ Shadow Distance	阴影距离
 How far away the sun's shadows reach.	日光阴影的延伸距离。
 Shadow Quality	阴影质量
 How sharp the sun's shadows are.	日光阴影的清晰度。
+Ray-Traced Shadows	光线追踪阴影
+Exact shadows of the sun, near and far. Needs a card with ray tracing.	远近皆精准的日光阴影。需要支持光线追踪的显卡。
+Ray-Traced Occlusion	光线追踪遮蔽
+True shading where things meet. Needs a card with ray tracing.	物体相接处的真实阴影。需要支持光线追踪的显卡。
 Foliage Distance	植被距离
 How far away grass and small plants grow.	草和小型植物的显示距离。
 Texture Filtering	纹理过滤

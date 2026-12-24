@@ -230,6 +230,7 @@ pub fn here() -> table::Here {
         xess: can(A::Xess).is_ok(),
         reflex: crate::native::latency::has_reflex(),
         rtx: crate::upscale::rtx(),
+        rays: crate::native::rays::can(),
     }
 }
 
@@ -275,9 +276,10 @@ fn build() -> Menu {
         let shown = |key: &&&str| match **key {
             "monitor" => here.monitors.len() > 1,
             "hud_width" => wide,
-            _ => true,
+            k => table::there(k, &here, &table::now(k, |k| b.files[0].get(k).map(str::to_string))),
         };
-        let mut rows: Vec<usize> = p.keys.iter().filter(shown).map(|key| b.setting(key, &here)).collect();
+        let keys: Vec<&str> = p.keys.iter().filter(shown).copied().collect();
+        let mut rows: Vec<usize> = keys.iter().map(|key| b.setting(key, &here)).collect();
         match k {
             table::KEYBOARD => rows.extend(controls.clone().map(|c| b.binding(c, false))),
             table::CONTROLLER => rows.extend(controls.clone().filter(|c| sotc_config::bindings::pad_control(sotc_config::bindings::CONTROLS[*c].control)).map(|c| b.binding(c, true))),
@@ -685,6 +687,8 @@ fn live(_: &Menu, id: &str, setting: &str) {
         "hud_size" | "menu_size" | "edge_distance" | "hud_width" | "cutscene_bars" => crate::native::hud::set(id, setting),
         "foliage" => crate::native::patches::set_reach(crate::native::patches::percent(crate::quality::parse(setting))),
         "texture_memory" => crate::native::pool::CHOSEN.store(setting.parse().unwrap_or(0), std::sync::atomic::Ordering::Relaxed),
+        "ray_traced_shadows" => crate::native::rays::SHADOWS.store(setting == "on", std::sync::atomic::Ordering::Relaxed),
+        "ray_traced_occlusion" => crate::native::rays::OCCLUSION.store(setting == "on", std::sync::atomic::Ordering::Relaxed),
         "sharpening" => crate::picture::set_sharpening(setting.parse().unwrap_or(0)),
         "hdr" => crate::picture::set_hdr(Some(setting != "off"), None),
         "hdr_white" => crate::picture::set_hdr(None, Some(setting.parse().unwrap_or(0))),

@@ -46,7 +46,8 @@ pub fn here() -> sotc_config::table::Here {
         dlss: rtx && there(&["nvngx_dlss.dll"]),
         fsr: there(&["amd_fidelityfx_loader_vk.dll", "amd_fidelityfx_upscaler_vk.dll"]),
         xess: there(&["libxess.dll"]),
-        reflex: card.is_some_and(|c| c.reflex),
+        reflex: card.as_ref().is_some_and(|c| c.reflex),
+        rays: card.is_some_and(|c| c.rays),
         rtx,
         ..Default::default()
     }
@@ -67,8 +68,10 @@ fn gpu(speed: bool) -> Option<Card> {
             let name = props.device_name_as_c_str().unwrap_or(c"?").to_string_lossy().into_owned();
             let discrete = props.device_type == vk::PhysicalDeviceType::DISCRETE_GPU;
             if best.as_ref().is_none_or(|(b, _)| (discrete, vram) > (b.discrete, b.vram)) {
-                let reflex = instance.enumerate_device_extension_properties(pd).unwrap_or_default().iter().any(|e| e.extension_name_as_c_str() == Ok(ash::nv::low_latency2::NAME));
-                best = Some((Card { name, vendor: props.vendor_id, discrete, vram, reflex, step_ms: None }, pd));
+                let has = instance.enumerate_device_extension_properties(pd).unwrap_or_default();
+                let has = |n: &std::ffi::CStr| has.iter().any(|e| e.extension_name_as_c_str() == Ok(n));
+                let (reflex, rays) = (has(ash::nv::low_latency2::NAME), has(ash::khr::ray_query::NAME) && has(ash::khr::acceleration_structure::NAME));
+                best = Some((Card { name, vendor: props.vendor_id, discrete, vram, reflex, rays, step_ms: None }, pd));
             }
         }
         if let Some((c, pd)) = best.as_mut().filter(|_| speed) {
@@ -89,6 +92,8 @@ struct Card {
     vram: u64,
     /// NVIDIA's Reflex.
     reflex: bool,
+    /// Programs can ask what a ray meets.
+    rays: bool,
     step_ms: Option<f32>,
 }
 

@@ -53,6 +53,10 @@ Shadow Distance	Дальность теней
 How far away the sun's shadows reach.	Как далеко видны тени от солнца.
 Shadow Quality	Качество теней
 How sharp the sun's shadows are.	Четкость теней от солнца.
+Ray-Traced Shadows	Тени с трассировкой лучей
+Exact shadows of the sun, near and far. Needs a card with ray tracing.	Точные тени от солнца вблизи и вдали. Нужна видеокарта с трассировкой лучей.
+Ray-Traced Occlusion	Затенение с трассировкой лучей
+True shading where things meet. Needs a card with ray tracing.	Настоящее затенение там, где предметы соприкасаются. Нужна видеокарта с трассировкой лучей.
 Foliage Distance	Дальность растительности
 How far away grass and small plants grow.	Как далеко видны трава и мелкие растения.
 Texture Filtering	Фильтрация текстур

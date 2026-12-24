@@ -801,7 +801,8 @@ impl App {
 
     fn settings_page(&mut self, ui: &mut Ui, tab: usize) {
         let mut y = FIRST;
-        for k in PAGES_OF[tab].iter().flat_map(|p| PAGES[*p].keys) {
+        let keys: Vec<&'static str> = PAGES_OF[tab].iter().flat_map(|p| PAGES[*p].keys).copied().filter(|k| table::there(k, &self.here, &self.value(k))).collect();
+        for k in keys {
             y += self.row(ui, y, k);
         }
         if PAGES_OF[tab] == [table::GENERAL] {

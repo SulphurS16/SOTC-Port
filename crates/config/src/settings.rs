@@ -586,6 +586,9 @@ pub struct Settings {
     pub shadows: Quality,
     /// Points a side of each of the sun's shadow maps (SHADOW_MAPS; the game's: 1024). From the next start.
     pub shadow_maps: u32,
+    /// The sun's shadows and the ambient occlusion by rays, where the card can.
+    pub ray_traced_shadows: bool,
+    pub ray_traced_occlusion: bool,
     /// How far grass and small plants grow in view.
     pub foliage: Quality,
     /// Hidden trophies' names and details shown before they are unlocked.
@@ -654,6 +657,8 @@ impl Default for Settings {
             detail: Quality::Ps4,
             shadows: Quality::Ps4,
             shadow_maps: 1024,
+            ray_traced_shadows: false,
+            ray_traced_occlusion: false,
             foliage: Quality::Ps4,
             hidden_trophies: false,
             skip_logos: false,
@@ -754,6 +759,9 @@ detail = ps4
 shadows = ps4
 # How sharp the sun's shadows are, 1024, 2048 or 4096
 shadow_maps = 1024
+# Exact shadows of the sun and shading where things meet, by rays, on or off, needs a card with ray tracing
+ray_traced_shadows = off
+ray_traced_occlusion = off
 # low, ps4, high or ultra
 foliage = ps4
 # The names of hidden trophies, hide or show
@@ -950,7 +958,7 @@ impl Settings {
                     Some(&w) => s.hud_width = w,
                     None => errs.push(bad("16:9, 21:9 or full")),
                 },
-                "motion_blur" | "film_grain" | "depth_of_field" | "bloom" | "vignette" => match lv.as_str() {
+                "motion_blur" | "film_grain" | "depth_of_field" | "bloom" | "vignette" | "ray_traced_shadows" | "ray_traced_occlusion" => match lv.as_str() {
                     "on" | "off" => {
                         let on = lv == "on";
                         match k.as_str() {
@@ -958,6 +966,8 @@ impl Settings {
                             "film_grain" => s.film_grain = on,
                             "depth_of_field" => s.depth_of_field = on,
                             "vignette" => s.vignette = on,
+                            "ray_traced_shadows" => s.ray_traced_shadows = on,
+                            "ray_traced_occlusion" => s.ray_traced_occlusion = on,
                             _ => s.bloom = on,
                         }
                     }
@@ -1095,6 +1105,8 @@ impl Settings {
         f.set("film_grain", on_off(self.film_grain));
         f.set("depth_of_field", on_off(self.depth_of_field));
         f.set("bloom", on_off(self.bloom));
+        f.set("ray_traced_shadows", on_off(self.ray_traced_shadows));
+        f.set("ray_traced_occlusion", on_off(self.ray_traced_occlusion));
         f.set("vignette", on_off(self.vignette));
         f.set("anti_aliasing", self.anti_aliasing.key());
         f.set("upscaling", self.upscaling.key());
@@ -1246,6 +1258,8 @@ mod tests {
             detail: Quality::Ultra,
             shadows: Quality::Low,
             shadow_maps: 2048,
+            ray_traced_shadows: true,
+            ray_traced_occlusion: true,
             foliage: Quality::High,
             texture_memory: 2048,
             game_dir: Some(PathBuf::from(r"E:\Games\CUSA08809")),

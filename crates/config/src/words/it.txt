@@ -53,6 +53,10 @@ Shadow Distance	Distanza delle ombre
 How far away the sun's shadows reach.	Fin dove arrivano le ombre del sole.
 Shadow Quality	Qualità delle ombre
 How sharp the sun's shadows are.	Quanto sono nitide le ombre del sole.
+Ray-Traced Shadows	Ombre in ray tracing
+Exact shadows of the sun, near and far. Needs a card with ray tracing.	Ombre del sole esatte, da vicino e da lontano. Richiede una scheda con ray tracing.
+Ray-Traced Occlusion	Occlusione in ray tracing
+True shading where things meet. Needs a card with ray tracing.	Ombreggiatura reale dove gli oggetti si toccano. Richiede una scheda con ray tracing.
 Foliage Distance	Distanza della vegetazione
 How far away grass and small plants grow.	Fino a che distanza crescono erba e piccole piante.
 Texture Filtering	Filtro delle texture

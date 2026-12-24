@@ -53,6 +53,10 @@ Shadow Distance	Skyggeafstand
 How far away the sun's shadows reach.	Hvor langt solens skygger rækker.
 Shadow Quality	Skyggekvalitet
 How sharp the sun's shadows are.	Hvor skarpe solens skygger er.
+Ray-Traced Shadows	Raytracede skygger
+Exact shadows of the sun, near and far. Needs a card with ray tracing.	Nøjagtige skygger fra solen, nær og fjern. Kræver et kort med raytracing.
+Ray-Traced Occlusion	Raytracet okklusion
+True shading where things meet. Needs a card with ray tracing.	Ægte skygge, hvor ting mødes. Kræver et kort med raytracing.
 Foliage Distance	Vegetationsafstand
 How far away grass and small plants grow.	Hvor langt væk græs og små planter vises.
 Texture Filtering	Teksturfiltrering

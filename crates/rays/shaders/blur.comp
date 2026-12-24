@@ -43,7 +43,7 @@ void main() {
             return;
         }
     } else {
-        width = 2.0 * (1.0 + 3.0 / sqrt(n));
+        width = 0.8 + 3.5 / sqrt(n);
     }
     // How the depth goes on along the way, from the neighbour it changes least to.
     float a = z - imageLoad(stores[j.depth], clamp(q - j.way, ivec2(0), size - 1)).r, b = imageLoad(stores[j.depth], clamp(q + j.way, ivec2(0), size - 1)).r - z;

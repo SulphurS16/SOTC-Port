@@ -223,6 +223,7 @@ pub fn start(title: Option<&str>) -> Result<(), String> {
     gnm::context::INSTEAD.set(taa::instead).ok();
     gnm::context::AFTER.set(rays::behind).ok();
     particles::begin();
+    rays::begin();
     sizes_told();
     if first() {
         crate::info!("native: a very first start (GPU_COLD=2): nothing earlier runs kept is read or added to");

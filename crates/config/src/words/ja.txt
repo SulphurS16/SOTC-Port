@@ -53,6 +53,10 @@ Shadow Distance	影の描画距離
 How far away the sun's shadows reach.	太陽の影が届く距離。
 Shadow Quality	影の品質
 How sharp the sun's shadows are.	太陽の影の鮮明さ。
+Ray-Traced Shadows	レイトレーシングの影
+Exact shadows of the sun, near and far. Needs a card with ray tracing.	近くも遠くも正確な太陽の影。レイトレーシング対応のカードが必要です。
+Ray-Traced Occlusion	レイトレーシングの遮蔽
+True shading where things meet. Needs a card with ray tracing.	物が接する場所の自然な陰影。レイトレーシング対応のカードが必要です。
 Foliage Distance	草木の描画距離
 How far away grass and small plants grow.	草や小さな植物が見える距離。
 Texture Filtering	テクスチャフィルタリング

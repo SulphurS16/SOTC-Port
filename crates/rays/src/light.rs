@@ -37,6 +37,8 @@ pub enum Kind {
 pub struct To {
     pub image: u32,
     pub size: (u32, u32),
+    /// The occlusion to this power, to be as strong as the engine's own.
+    pub power: f32,
 }
 
 /// Milliseconds of the device, of frames some time ago: the triangles made ready, the rays and filters of the shadows, those of the occlusion.
@@ -214,7 +216,7 @@ impl Light {
             c.barriers();
         });
         self.timed(c, first + 1, |l, c| {
-            let (shadows, most) = if kind == Kind::Shadows { (1, 12) } else { (0, 24) };
+            let (shadows, most) = if kind == Kind::Shadows { (1, 12) } else { (0, 32) };
             c.compute(&l.gather, &[frame[0], frame[1], h.now.at(), h.past[0].at(), h.past[1].at(), h.far[0].at(), h.far[1].at(), h.every, most, !h.holds as u32], x, y, 1);
             for (across, down) in [(1u32, 0u32), (0, 1)] {
                 c.buffers(Access::Storage, Access::Storage);
@@ -247,7 +249,7 @@ impl Light {
         // (Swapped after a frame: what `far[0]` holds then is this frame's.)
         let far = &h.far[self.between as usize];
         let from = if self.checks && !shadows { &h.now } else { &h.done };
-        c.compute(&self.put, &[f[0], f[1], from.at(), h.now.at(), far.at(), h.every, to.size.0, to.size.1, to.image, shadows as u32, self.checks as u32], to.size.0.div_ceil(8), to.size.1.div_ceil(8), 1);
+        c.compute(&self.put, &[f[0], f[1], from.at(), h.now.at(), far.at(), h.every, to.size.0, to.size.1, to.image, shadows as u32, self.checks as u32, to.power.to_bits()], to.size.0.div_ceil(8), to.size.1.div_ceil(8), 1);
         c.buffers(Access::Storage, Access::Work);
         c.barriers();
     }

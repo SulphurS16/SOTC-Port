@@ -53,6 +53,10 @@ Shadow Distance
 How far away the sun's shadows reach.
 Shadow Quality
 How sharp the sun's shadows are.
+Ray-Traced Shadows
+Exact shadows of the sun, near and far. Needs a card with ray tracing.
+Ray-Traced Occlusion
+True shading where things meet. Needs a card with ray tracing.
 Foliage Distance
 How far away grass and small plants grow.
 Texture Filtering

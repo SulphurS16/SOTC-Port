@@ -32,6 +32,8 @@ pub static REACH: AtomicU32 = AtomicU32::new(1.5f32.to_bits());
 pub static MANY: AtomicU32 = AtomicU32::new(4);
 pub static WIDTH: AtomicU32 = AtomicU32::new(0.6f32.to_bits());
 pub static FAR: AtomicU32 = AtomicU32::new(400f32.to_bits());
+/// The occlusion to this power is as strong on the whole as the game's own (at the plain and the third colossus 0.84 and 0.76 on average, by the rays 0.88 and 0.78).
+pub static POWER: AtomicU32 = AtomicU32::new(1.4f32.to_bits());
 /// Instead of the occlusion whether the triangles lie where the picture shows them.
 pub static CHECK: AtomicBool = AtomicBool::new(false);
 static FAILED: AtomicBool = AtomicBool::new(false);
@@ -45,6 +47,17 @@ const SKINS: u64 = 0x4333aa8ac0be2cbd;
 static CAMERA: Own = Own::new("rays_camera", include_bytes!("programs/rays_camera.spv"));
 static ROWS: Own = Own::new("rays_rows", include_bytes!("programs/rays_rows.spv"));
 static STATICS: Own = Own::new("rays_statics", include_bytes!("programs/rays_statics.spv"));
+
+/// Whether the card can.
+pub fn can() -> bool {
+    super::CORE.get().is_some_and(|c| c.g.caps.rays)
+}
+/// The player's choices, at the start.
+pub fn begin() {
+    let s = crate::config::settings();
+    SHADOWS.store(s.ray_traced_shadows, Relaxed);
+    OCCLUSION.store(s.ray_traced_occlusion, Relaxed);
+}
 
 pub fn on() -> bool {
     casters::ON.load(Relaxed)
@@ -389,7 +402,7 @@ impl State {
             far: f(&FAR),
         };
         self.light.trace(c, &self.built, kind, &want, between)?;
-        self.light.put(c, kind, &To { image: to.slots.first, size: (to.t.width, to.t.height) });
+        self.light.put(c, kind, &To { image: to.slots.first, size: (to.t.width, to.t.height), power: f(&POWER) });
         if first {
             self.tell();
         }
@@ -519,6 +532,7 @@ pub fn control(l: &[&str]) {
         (Some("reach"), _) => REACH.store(f(1).unwrap_or(1.5).to_bits(), Relaxed),
         (Some("many"), _) => MANY.store(f(1).unwrap_or(4.0) as u32, Relaxed),
         (Some("width"), _) => WIDTH.store(f(1).unwrap_or(0.6).to_bits(), Relaxed),
+        (Some("power"), _) => POWER.store(f(1).unwrap_or(1.4).to_bits(), Relaxed),
         (Some("far"), _) => FAR.store(f(1).unwrap_or(400.0).to_bits(), Relaxed),
         _ => crate::warn!("native: rays shadows|occlusion|check|reach|many|width|far ..."),
     }

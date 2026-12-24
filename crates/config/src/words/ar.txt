@@ -53,6 +53,10 @@ Shadow Distance	مسافة الظلال
 How far away the sun's shadows reach.	إلى أي مسافة تصل ظلال الشمس.
 Shadow Quality	جودة الظلال
 How sharp the sun's shadows are.	مدى وضوح ظلال الشمس.
+Ray-Traced Shadows	ظلال بتتبع الأشعة
+Exact shadows of the sun, near and far. Needs a card with ray tracing.	ظلال دقيقة للشمس من قريب ومن بعيد. يتطلب بطاقة تدعم تتبع الأشعة.
+Ray-Traced Occlusion	تظليل محيطي بتتبع الأشعة
+True shading where things meet. Needs a card with ray tracing.	تظليل واقعي عند التقاء الأشياء. يتطلب بطاقة تدعم تتبع الأشعة.
 Foliage Distance	مسافة النباتات
 How far away grass and small plants grow.	إلى أي مسافة يظهر العشب والنباتات الصغيرة.
 Texture Filtering	تصفية الأنسجة

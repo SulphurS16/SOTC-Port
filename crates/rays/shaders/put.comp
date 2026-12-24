@@ -15,6 +15,7 @@ layout(push_constant) uniform Job {
     uint to;
     uint shadows;
     uint plain;     // 1: as it is, whatever the picture shows (for development)
+    float power;    // of the occlusion: how much deeper than it is
 } j;
 void main() {
     ivec2 q = ivec2(gl_GlobalInvocationID.xy);
@@ -49,7 +50,8 @@ void main() {
     } else if (j.plain != 0u) {
         c.a = v.x;
     } else if (imageLoad(stores[j.now], mine).g > 0.5) {
-        c.a = mix(min(v.x, c.a), v.x, smoothstep(0.6, 0.95, v.y));
+        float o = pow(clamp(v.x, 0.0, 1.0), j.power);
+        c.a = mix(min(o, c.a), o, smoothstep(0.6, 0.95, v.y));
     }
     imageStore(stores[j.to], q, c);
 }

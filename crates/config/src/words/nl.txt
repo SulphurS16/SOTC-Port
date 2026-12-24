@@ -53,6 +53,10 @@ Shadow Distance	Schaduwafstand
 How far away the sun's shadows reach.	Hoe ver de schaduwen van de zon reiken.
 Shadow Quality	Schaduwkwaliteit
 How sharp the sun's shadows are.	Hoe scherp de schaduwen van de zon zijn.
+Ray-Traced Shadows	Raytraced schaduwen
+Exact shadows of the sun, near and far. Needs a card with ray tracing.	Exacte schaduwen van de zon, dichtbij en ver weg. Vereist een kaart met raytracing.
+Ray-Traced Occlusion	Raytraced occlusie
+True shading where things meet. Needs a card with ray tracing.	Echte schaduw waar dingen elkaar raken. Vereist een kaart met raytracing.
 Foliage Distance	Begroeiingsafstand
 How far away grass and small plants grow.	Tot hoe ver gras en kleine planten groeien.
 Texture Filtering	Textuurfiltering
