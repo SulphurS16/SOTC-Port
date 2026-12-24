@@ -66,7 +66,10 @@ pub(crate) struct Spec {
     pub barycentric: bool,
     pub subgroup_size: u32,
     pub max_reconverge: bool,
+    /// `Options::quads`.
+    pub quads: bool,
     pub denorm_flush32: bool,
+    pub keep_nan: bool,
     /// The depth test before the program (DB_SHADER_CONTROL asks for it, and the program neither kills nor exports depth).
     pub early_tests: bool,
     pub mrt: [MrtSpec; 8],
@@ -210,6 +213,8 @@ pub(crate) struct T<'a> {
     pub lockstep: bool,
     pub lds_phase: u8,
     pub cf_depth: u32,
+    /// EXEC was written since the program began, in what is emitted so far.
+    pub exec_set: bool,
     pub lds_hazards_nested: u32,
     pub loop_ctr: Option<Word>,
     pub cross_lane_reads: u32,
@@ -342,6 +347,7 @@ impl<'a> T<'a> {
         }
         if idx == gcn::OP_EXEC_LO as u32 || idx == gcn::OP_EXEC_LO as u32 + 1 {
             self.active_cache = None;
+            self.exec_set = true;
         }
         if !self.in_write_mask && !self.ballot_valid.is_empty() {
             // (Any other write to either half: the ballot no longer applies.)
@@ -1343,7 +1349,9 @@ fn spec_of(p: &Program, o: &Options, v: &Variant) -> Spec {
         barycentric: o.barycentric,
         subgroup_size: o.subgroup_size,
         max_reconverge: o.max_reconverge,
+        quads: o.quads,
         denorm_flush32: (rsrc1 >> 16) & 3 != 3 && o.denorm_flush32,
+        keep_nan: o.keep_nan,
         early_tests: false,
         mrt: [MrtSpec::default(); 8],
         cs_local_size: [1; 3],
@@ -1499,6 +1507,7 @@ fn translate_as(program: &Program, options: &Options, variant: &Variant, code: &
         lockstep: false,
         lds_phase: 0,
         cf_depth: 0,
+        exec_set: false,
         lds_hazards_nested: 0,
         loop_ctr: None,
         cross_lane_reads: 0,
@@ -1612,6 +1621,7 @@ fn translate_as(program: &Program, options: &Options, variant: &Variant, code: &
     for r in [gcn::OP_EXEC_HI, gcn::OP_VCC_LO, gcn::OP_VCC_HI, gcn::OP_M0] {
         tr.set_sreg(r as u32, zero)?;
     }
+    tr.exec_set = false;
     let many = if variant.many && spec.stage == Stage::Compute { Some(memory::many(&mut tr)?) } else { None };
     for i in 0..spec.user_sgprs.min(16) as u32 {
         let v = match &many {
@@ -1707,6 +1717,10 @@ fn translate_as(program: &Program, options: &Options, variant: &Variant, code: &
     if spec.denorm_flush32 {
         tr.b.capability(Capability::DenormFlushToZero);
         tr.b.execution_mode(func, ExecutionMode::DenormFlushToZero, [32]);
+    }
+    if spec.keep_nan {
+        tr.b.capability(Capability::SignedZeroInfNanPreserve);
+        tr.b.execution_mode(func, ExecutionMode::SignedZeroInfNanPreserve, [32]);
     }
     let subgroups = uses_subgroup_ops(tr.b.module_ref());
     if spec.max_reconverge && subgroups {

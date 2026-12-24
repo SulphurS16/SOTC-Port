@@ -25,6 +25,16 @@ fn kind(s: &str) -> String {
     o
 }
 
+/// Whether a module has a quad's swap in it.
+fn asks(w: &[u32]) -> bool {
+    let mut i = 5;
+    while i < w.len() {
+        if w[i] & 0xffff == 366 { return true; }
+        i += (w[i] >> 16).max(1) as usize;
+    }
+    false
+}
+
 fn main() {
     let a: Vec<String> = std::env::args().skip(1).collect();
     let opt = |n: &str| a.iter().position(|x| x == n).and_then(|i| a.get(i + 1)).cloned();
@@ -61,7 +71,7 @@ fn main() {
                         good.fetch_add(1, Ordering::Relaxed);
                         words.fetch_add(x.spirv.len(), Ordering::Relaxed);
                         let mut c = counts.lock().unwrap();
-                        for (n, on) in [("as a wave", x.wave), ("right only where 64 lanes run together", x.wave64), ("with subgroup operations", x.subgroups), ("without structured control flow", !x.structured), ("that write memory", x.writes_memory), ("pixel programs that write memory", x.writes_memory && x.stage == Stage::Pixel)] {
+                        for (n, on) in [("as a wave", x.wave), ("right only where 64 lanes run together", x.wave64), ("asking the other three pixels of their block on the way", asks(&x.spirv)), ("with subgroup operations", x.subgroups), ("without structured control flow", !x.structured), ("that write memory", x.writes_memory), ("pixel programs that write memory", x.writes_memory && x.stage == Stage::Pixel)] {
                             if on { *c.entry(n).or_default() += 1; }
                         }
                         drop(c);

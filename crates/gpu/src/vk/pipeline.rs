@@ -227,8 +227,19 @@ impl Gpu {
             (None, _) => run(0).map(|p| (p, None)),
         }
     }
+    /// `f` asks the driver to compile the pipeline the port knows by `number`; 0: only to take what was kept of one. (What the driver crashes in is left out: `guard`.)
+    fn compiled(&self, number: u64, f: impl FnOnce() -> Result<vk::Pipeline, vk::Result>) -> Result<vk::Pipeline, vk::Result> {
+        if number == 0 {
+            return f();
+        }
+        self.guard.run(number, f).map_err(|b| match b {
+            crate::guard::Broken::Refused(e) => e,
+            crate::guard::Broken::Crashed => CRASHED,
+        })
+    }
     fn compute_of(&'static self, m: &Module, lanes: u32, known: Option<&[u8]>) -> Result<(vk::Pipeline, Option<Vec<u8>>), String> {
         let lanes = self.lanes(lanes);
+        let number = if known.is_some() { 0 } else { self.compute_number(m, lanes) };
         let mut size = vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo::default().required_subgroup_size(lanes);
         let held = if known.is_none() { Some(m.held()?) } else { None };
         let mut stage = vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::COMPUTE).module(held.as_ref().map_or(vk::ShaderModule::null(), |r| **r)).name(c"main");
@@ -251,10 +262,10 @@ impl Gpu {
                 i.p_next = &f2 as *const _ as *const std::ffi::c_void;
             }
             // SAFETY: plain object creation.
-            unsafe { self.dev.create_compute_pipelines(cache, &[i], None) }.map(|p| p[0]).map_err(|e| e.1)
+            self.compiled(number, || unsafe { self.dev.create_compute_pipelines(cache, &[i], None) }.map(|p| p[0]).map_err(|e| e.1))
         };
         // SAFETY: as above.
-        unsafe { self.kept_or_made(at as *const std::ffi::c_void, [m.key, 0], next, known, &mut run) }.map_err(|e| format!("compute pipeline: {e}"))
+        unsafe { self.kept_or_made(at as *const std::ffi::c_void, [m.key, 0], next, known, &mut run) }.map_err(|e| format!("compute pipeline: {}", why(e)))
     }
 
     /// A whole pipeline, made in one piece.
@@ -405,6 +416,8 @@ impl Gpu {
         }
         let at: *mut vk::GraphicsPipelineCreateInfo = &mut info;
         let shard = d.vertex.or(d.pixel).map_or(0, |m| m.shard);
+        // (The two parts without programs have nothing a compiler could stumble over.)
+        let number = if known.is_some() || part.is_some_and(|p| p == Lib::VERTEX_INPUT_INTERFACE || p == Lib::FRAGMENT_OUTPUT_INTERFACE) { 0 } else { self.part_number(d, part) };
         let cache = if self.binaries.is_some() { vk::PipelineCache::null() } else { self.cache(shard) };
         // SAFETY: the create info above.
         let next = unsafe { &raw mut (*at).p_next };
@@ -417,7 +430,7 @@ impl Gpu {
                 i.p_next = &f2 as *const _ as *const std::ffi::c_void;
             }
             // SAFETY: plain object creation.
-            unsafe { self.dev.create_graphics_pipelines(cache, &[i], None) }.map(|p| p[0]).map_err(|e| e.1)
+            self.compiled(number, || unsafe { self.dev.create_graphics_pipelines(cache, &[i], None) }.map(|p| p[0]).map_err(|e| e.1))
         };
         let t = std::time::Instant::now();
         // (A pipeline that may be in a set the device changes between itself: a flag of the second kind.)
@@ -441,7 +454,7 @@ impl Gpu {
             Some(_) => 4,
         };
         KINDS[kind * 2 + k].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        p.map_err(|e| format!("{}: {e}", if part.is_some() { "part of a pipeline" } else { "pipeline" }))
+        p.map_err(|e| format!("{}: {}", if part.is_some() { "part of a pipeline" } else { "pipeline" }, why(e)))
     }
 }
 
@@ -464,4 +477,10 @@ fn number_of(b: &Blend) -> u64 {
     let mut h = std::hash::DefaultHasher::new();
     b.hash(&mut h);
     h.finish()
+}
+
+/// What stands for a crash of the driver among its own answers.
+const CRASHED: vk::Result = vk::Result::ERROR_INVALID_SHADER_NV;
+fn why(e: vk::Result) -> String {
+    if e == CRASHED { "the driver crashes in it".into() } else { e.to_string() }
 }

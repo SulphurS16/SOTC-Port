@@ -111,16 +111,21 @@ extern "sysv64" fn rtld_exit_callback() {
     crate::info!("guest called the rtld exit callback");
 }
 
+/// The calling thread's error number.
+pub fn errno() -> *mut i32 {
+    match crate::thread::current() {
+        Some(t) => t.errno.as_ptr(),
+        None => FALLBACK_ERRNO.as_ptr(),
+    }
+}
+
 pub fn rtld_exit_fn() -> u64 {
     rtld_exit_callback as usize as u64
 }
 
 sysv! {
     fn __error() -> *mut i32 {
-        match crate::thread::current() {
-            Some(t) => t.errno.as_ptr(),
-            None => FALLBACK_ERRNO.as_ptr(),
-        }
+        errno()
     }
     fn __tls_get_addr(ti: *const u64) -> u64 { crate::tls::get_addr(*ti, *ti.add(1)) }
     fn __stack_chk_fail() {

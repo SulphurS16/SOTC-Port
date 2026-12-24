@@ -411,6 +411,14 @@ pub fn image(tr: &mut T, ins: &Inst) -> R<()> {
     }
 }
 
+/// Whether an instruction of a pixel program needs the other pixels of its block of 2x2: the card finds a texture's level by how the coordinates differ among them, and programs ask for each
+/// other's registers (`ds_swizzle_b32` with its highest bit) to work out slopes themselves.
+pub fn by_neighbours(ins: &Inst) -> bool {
+    // (Not with derivatives or a level of the program's own, nor from the first level.)
+    let sampled = ins.enc == gcn::Enc::Mimg && (ins.op == 96 || (32..64).contains(&ins.op) && !matches!(ins.op & 7, 2 | 3 | 4 | 7));
+    sampled || ins.enc == gcn::Enc::Ds && ins.op == 53 && ins.ds_offset1() & 0x80 != 0
+}
+
 fn sample(tr: &mut T, ins: &Inst, image: Word, img_ty: Word, index: Word, shape: Shape, res_ty: Word) -> R<Word> {
     let f = tr.t.f32;
     let gather = ins.op >= 64;

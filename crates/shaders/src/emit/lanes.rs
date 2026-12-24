@@ -302,3 +302,21 @@ pub fn ds(tr: &mut T, ins: &Inst) -> R<()> {
     }
     Ok(())
 }
+
+/// Whether `c` holds for any of the four pixels of the block of 2x2 this one belongs to. (Those outside the triangle take part. One that isn't running any more gives anything; its own answer
+/// counts in any case.)
+pub fn any_of_quad(tr: &mut T, c: Word) -> R<Word> {
+    for x in [Capability::GroupNonUniform, Capability::GroupNonUniformQuad] {
+        tr.b.capability(x);
+    }
+    let (u, sg) = (tr.t.u32, tr.u(spirv::Scope::Subgroup as u32));
+    let (zero, one) = (tr.u(0), tr.u(1));
+    let mine = e(tr.b.select(u, None, c, one, zero))?;
+    let mut any = mine;
+    for way in 0..3 {
+        let way = tr.u(way);
+        let other = e(tr.b.group_non_uniform_quad_swap(u, None, sg, mine, way))?;
+        any = e(tr.b.bitwise_or(u, None, any, other))?;
+    }
+    e(tr.b.i_not_equal(tr.t.bool_, None, any, zero))
+}

@@ -27,6 +27,7 @@ mod tune;
 mod ehframe;
 mod envmon;
 mod overlay;
+mod clibcheck;
 mod exception;
 mod fastmap;
 mod hle;
@@ -1204,6 +1205,7 @@ pub fn shutdown(code: i32) -> ! {
         let _ = std::fs::write(d.join("calls.txt"), hle::calls());
     }
     info!("shutdown with status {code}\n{}", thread_summary());
+    native::last();
     crate::log::flush();
     unsafe {
         windows_sys::Win32::System::Threading::TerminateProcess(windows_sys::Win32::System::Threading::GetCurrentProcess(), code as u32);
@@ -1492,7 +1494,9 @@ fn main() {
     });
     let mut libs: Vec<Arc<loader::LoadedModule>> = Vec::new();
     // (Sony's file library only to compare with: `hle::libs::files` reads the game's files.)
-    for name in ["libc.prx", "libSceFios2.prx"].into_iter().take(if hle::libs::files::how() == hle::libs::files::How::Ours { 1 } else { 2 }) {
+    // (Sony's C library and file library, only to compare with: the port has its own, `hle/libs/clib.rs` and `files.rs`.)
+    let theirs = [("libc.prx", hle::libs::clib::sony()), ("libSceFios2.prx", hle::libs::files::how() != hle::libs::files::How::Ours)];
+    for name in theirs.into_iter().filter(|t| t.1).map(|t| t.0) {
         let p = app_dirs.iter().map(|d| d.join("sce_module").join(name)).find(|p| p.exists());
         match p {
             Some(p) => match loader::load(&p, false) {
@@ -1546,12 +1550,20 @@ fn main() {
         stack as usize + (1 << 20),
         Box::new(move || {
             thread::enter(main_t);
+            if !hle::libs::clib::sony() {
+                hle::libs::clib::begin();
+            }
             for m in &libs {
                 if let Some(init) = m.init {
                     info!("starting module {} at {}", m.name, loader::describe_addr(init));
                     let r = thread::run_entry(main_t, init, 0, 0);
                     info!("module {} start returned {:#x}", m.name, r);
                 }
+            }
+            // (The port's C library against Sony's, on the same inputs: then the game isn't begun.)
+            if std::env::var("SOTC_CLIB").is_ok_and(|v| v == "check") {
+                clibcheck::run(&libs[0]);
+                shutdown(0);
             }
             let params = mem::arena_alloc(40, 8);
             unsafe {
@@ -1593,6 +1605,11 @@ fn main() {
         let flip = picture::FRAMES.load(std::sync::atomic::Ordering::Relaxed);
         if flip == last_flip && ticks % 4 == 0 && last_flip_at.elapsed() > Duration::from_secs(2) {
             native::still_there();
+        }
+        // (A thread sent back out of a driver that crashed while it compiled may have left a lock of the driver's behind, `gpu::guard`: then nothing goes on any more, and the player is told.)
+        if flip > 0 && flip == last_flip && last_flip_at.elapsed() > Duration::from_secs(120) && gnm::gpu::guard::RECOVERED.load(std::sync::atomic::Ordering::Relaxed) > 0 {
+            error!("no picture for two minutes after the driver crashed in a compile");
+            card_lost();
         }
         if flip != last_flip {
             (last_flip, last_flip_at, hang_reported) = (flip, Instant::now(), false);

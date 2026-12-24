@@ -27,6 +27,8 @@ pub fn host_image() -> (u64, u64) {
 pub fn install() {
     host_image();
     let h = unsafe { AddVectoredExceptionHandler(1, Some(veh)) };
+    // (What nobody handles, in a driver's or a system's library: `last`.)
+    unsafe { windows_sys::Win32::System::Diagnostics::Debug::SetUnhandledExceptionFilter(Some(last)) };
     crate::info!("vectored exception handler installed: {:?}", h);
 }
 
@@ -978,6 +980,90 @@ fn answered(kind: u64, addr: u64, rip: u64) -> bool {
     true
 }
 
+/// Faults that were over when they were looked at (`over_already`).
+pub static OVER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Whether the page at `addr` allows by now what was refused there (`kind`: 0 a read, 1 a write, 8 code run): two threads that touch a page given back to the system both fault, and the
+/// first of them brings it back (`answered`). The access is tried again then; not without end, as the same one refused over and over is something else. (After another port
+/// port, 2026-12-24.)
+fn over_already(kind: u64, addr: u64, rip: u64) -> bool {
+    use windows_sys::Win32::System::Memory::*;
+    thread_local! {
+        static LAST: std::cell::Cell<Option<(u64, u64, std::time::Instant, u32)>> = const { std::cell::Cell::new(None) };
+    }
+    // SAFETY: asks the system what lies there, whatever it is.
+    let m = unsafe {
+        let mut m: MEMORY_BASIC_INFORMATION = std::mem::zeroed();
+        if VirtualQuery(addr as _, &mut m, std::mem::size_of::<MEMORY_BASIC_INFORMATION>()) == 0 {
+            return false;
+        }
+        m
+    };
+    const WRITE: u32 = PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY;
+    let allowed = match kind {
+        0 => WRITE | PAGE_READONLY | PAGE_EXECUTE_READ,
+        1 => WRITE,
+        8 => PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY,
+        _ => 0,
+    };
+    if m.State != MEM_COMMIT || m.Protect & PAGE_GUARD != 0 || m.Protect & allowed == 0 {
+        return false;
+    }
+    let now = std::time::Instant::now();
+    let n = match LAST.get() {
+        Some((a, r, t, n)) if (a, r) == (addr, rip) && now.duration_since(t).as_millis() < 5 => n + 1,
+        _ => 1,
+    };
+    LAST.set(Some((addr, rip, now, n)));
+    OVER.fetch_add(1, Ordering::Relaxed);
+    n < 200
+}
+
+/// The same as `describe`, with the library's name where it is none of ours.
+fn whereabouts(addr: u64) -> String {
+    let host = host_image();
+    if in_guest(addr) || (host.0..host.1).contains(&addr) { describe(addr) } else { module_of(addr) }
+}
+
+/// A module of the system's or a driver's, and how far into it an address lies.
+fn module_of(addr: u64) -> String {
+    use windows_sys::Win32::System::LibraryLoader::{GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, GetModuleFileNameW, GetModuleHandleExW};
+    // SAFETY: a question about an address, whatever it is.
+    unsafe {
+        let mut m = std::ptr::null_mut();
+        if GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, addr as *const u16, &mut m) == 0 {
+            return format!("?+{addr:#x}");
+        }
+        let mut buf = [0u16; 260];
+        let n = GetModuleFileNameW(m, buf.as_mut_ptr(), buf.len() as u32) as usize;
+        format!("{}+{:#x}", String::from_utf16_lossy(&buf[..n]).rsplit('\\').next().unwrap_or("?"), addr.wrapping_sub(m as u64))
+    }
+}
+
+/// What nobody handled, in a library that isn't ours. A thread that was compiling something goes back to where it asked (`gpu::guard`); anything else ends the game with a report and a
+/// word to the player, not silently.
+unsafe extern "system" fn last(info: *const EXCEPTION_POINTERS) -> i32 {
+    unsafe {
+        let rec = &*(*info).ExceptionRecord;
+        let code = rec.ExceptionCode as u32;
+        let ctx = &mut *(*info).ContextRecord;
+        let host = host_image();
+        if matches!(code, 0xC0000005 | 0xC000001D | 0xC0000094 | 0xC0000095 | 0xC0000096)
+            && !(ctx.Rip >= host.0 && ctx.Rip < host.1)
+            && !in_guest(ctx.Rip)
+            && let Some(p) = gnm::gpu::guard::armed()
+        {
+            crate::log::write(crate::log::Level::Error, format_args!("the driver faulted ({code:#010x}) at {} while it compiled: the thread goes on without that", module_of(ctx.Rip)));
+            gnm::gpu::guard::note_taken(code, rec.ExceptionAddress as u64);
+            ctx.Rsp = p.sp;
+            ctx.Rip = p.ip;
+            ctx.EFlags &= !0x400;
+            return -1; // EXCEPTION_CONTINUE_EXECUTION
+        }
+        report(info as *mut EXCEPTION_POINTERS)
+    }
+}
+
 unsafe extern "system" fn veh(info: *mut EXCEPTION_POINTERS) -> i32 {
     unsafe {
         let rec = &*(*info).ExceptionRecord;
@@ -1016,7 +1102,7 @@ unsafe extern "system" fn veh(info: *mut EXCEPTION_POINTERS) -> i32 {
         }
         if code == 0xC0000005 && rec.NumberParameters >= 2 {
             let rip = (*(*info).ContextRecord).Rip;
-            if answered(rec.ExceptionInformation[0] as u64, rec.ExceptionInformation[1] as u64, rip) {
+            if answered(rec.ExceptionInformation[0] as u64, rec.ExceptionInformation[1] as u64, rip) || over_already(rec.ExceptionInformation[0] as u64, rec.ExceptionInformation[1] as u64, rip) {
                 return -1;
             }
         }
@@ -1047,24 +1133,29 @@ unsafe extern "system" fn veh(info: *mut EXCEPTION_POINTERS) -> i32 {
             // times) so a process that then dies leaves a trace.
             static NOTED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
             if NOTED.fetch_add(1, Ordering::Relaxed) < 16 {
-                use windows_sys::Win32::System::LibraryLoader::{GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, GetModuleFileNameW, GetModuleHandleExW};
-                let mut m = std::ptr::null_mut();
-                let mut name = String::from("?");
-                let mut base = 0u64;
-                if GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, rip as *const u16, &mut m) != 0 {
-                    let mut buf = [0u16; 260];
-                    let n = GetModuleFileNameW(m, buf.as_mut_ptr(), buf.len() as u32) as usize;
-                    name = String::from_utf16_lossy(&buf[..n]).rsplit('\\').next().unwrap_or("?").to_string();
-                    base = m as u64;
-                }
                 let what = if code == 0xC0000005 && rec.NumberParameters >= 2 { format!(" ({} of {:#x})", if rec.ExceptionInformation[0] == 1 { "write" } else { "read" }, rec.ExceptionInformation[1]) } else { String::new() };
                 crate::log::write(
                     crate::log::Level::Warn,
-                    format_args!("first-chance exception {:#010x} at {name}+{:#x}{what} [{}] (passed on)", code, rip.wrapping_sub(base), crate::log::thread_name()),
+                    format_args!("first-chance exception {code:#010x} at {}{what} [{}] (passed on)", module_of(rip), crate::log::thread_name()),
                 );
             }
             return EXCEPTION_CONTINUE_SEARCH;
         }
+        // (Ours inside a guarded compile: Vulkan's layers call back into this program, and what they raise there is theirs to handle first.)
+        if in_host && gnm::gpu::guard::armed().is_some() {
+            return EXCEPTION_CONTINUE_SEARCH;
+        }
+        report(info)
+    }
+}
+
+/// Writes down a fault that ends the game, and ends it.
+unsafe fn report(info: *mut EXCEPTION_POINTERS) -> i32 {
+    unsafe {
+        let rec = &*(*info).ExceptionRecord;
+        let code = rec.ExceptionCode as u32;
+        let ctx = &*(*info).ContextRecord;
+        let rip = ctx.Rip;
         let me = windows_sys::Win32::System::Threading::GetCurrentThreadId();
         if IN_HANDLER.swap(true, Ordering::SeqCst) {
             if REPORTER.load(Ordering::SeqCst) == me {
@@ -1090,7 +1181,7 @@ unsafe extern "system" fn veh(info: *mut EXCEPTION_POINTERS) -> i32 {
         }
         let mut r = String::new();
         use std::fmt::Write;
-        let _ = writeln!(r, "FATAL {} ({:#010x}) at {} [{}]", code_name(code), code, describe(rip), crate::log::thread_name());
+        let _ = writeln!(r, "FATAL {} ({:#010x}) at {} [{}]", code_name(code), code, whereabouts(rip), crate::log::thread_name());
         if code == 0xC0000005 && rec.NumberParameters >= 2 {
             let kind = match rec.ExceptionInformation[0] {
                 0 => "read",
@@ -1241,7 +1332,26 @@ unsafe extern "system" fn veh(info: *mut EXCEPTION_POINTERS) -> i32 {
 
 #[cfg(test)]
 mod tests {
-    use super::instruction_start;
+    use super::{instruction_start, over_already};
+
+    /// A page that allows by now what was refused, and one that doesn't.
+    #[test]
+    fn a_fault_that_is_over() {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_NOACCESS, PAGE_READONLY, PAGE_READWRITE, VirtualAlloc, VirtualProtect};
+        // SAFETY: a page of the test's own.
+        let p = unsafe { VirtualAlloc(std::ptr::null(), 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READONLY) };
+        let at = p as u64 + 8;
+        assert!(over_already(0, at, 1) && !over_already(1, at, 1) && !over_already(8, at, 1));
+        let mut old = 0;
+        // SAFETY: as above.
+        unsafe { VirtualProtect(p, 4096, PAGE_READWRITE, &mut old) };
+        assert!(over_already(0, at, 2) && over_already(1, at, 3) && !over_already(8, at, 3));
+        // (Again and again, at once.)
+        assert!((0..1000).any(|_| !over_already(1, at, 3)));
+        // SAFETY: as above.
+        unsafe { VirtualProtect(p, 4096, PAGE_NOACCESS, &mut old) };
+        assert!(!over_already(0, at, 4) && !over_already(0, 8, 4));
+    }
 
     #[test]
     fn breakpoints_only_at_instruction_starts() {

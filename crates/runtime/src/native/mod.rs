@@ -428,10 +428,21 @@ pub fn keep_translations() {
     }
 }
 
+/// The program ends now: the card finishes what it is at first.
+pub fn last() {
+    if let Some(c) = CORE.get() {
+        let t = std::time::Instant::now();
+        let done = c.g.last(std::time::Duration::from_millis(1500));
+        crate::info!("native: the card {} ({} ms)", if done { "is through" } else { "didn't get through what it had" }, t.elapsed().as_millis());
+    }
+}
+
 /// Keeps the card's pipelines for the next start.
 pub fn stop() {
     watching::finish();
     if let Some(c) = CORE.get() {
+        // (What is still being compiled is no sign of a crash.)
+        c.g.ended();
         let [found, compiled, us_found, us_compiled] = c.g.pipelines_made();
         crate::info!("native: graphics pipelines and parts made: {found} found in a cache ({} ms), {compiled} compiled ({} ms)", us_found / 1000, us_compiled / 1000);
         if gnm::kinds::on() {

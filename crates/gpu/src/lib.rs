@@ -6,6 +6,7 @@
 //! feature and never by maker, and can be switched off (`GPU_WITHOUT`) to try its fallback.
 
 mod format;
+pub mod guard;
 mod vk;
 
 pub use format::{Format, FormatClass};
@@ -24,6 +25,10 @@ pub struct Caps {
     pub anisotropy: f32,
     pub storage_read_any: bool,
     pub flush_denormals: bool,
+    /// Programs can say that numbers may be infinite or none, and that zero has a sign (`SignedZeroInfNanPreserve` for floats of 32 bits). Only then does Vulkan promise it.
+    pub keeps_nan: bool,
+    /// Pixel programs can ask the other three pixels of their block of 2x2.
+    pub quads: bool,
     pub custom_border: bool,
     /// Reads outside buffers give zero, and an index may point to nothing.
     pub robust: bool,

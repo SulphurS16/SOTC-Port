@@ -56,7 +56,43 @@ struct Callbacks {
     ev_cb: u64,
 }
 
+/// When a film's next picture is shown.
+///
+/// By the clock alone a picture stays for one, two or three frames at 60 a second, as the moments of the frames fall. Where a picture lasts a whole number of frames each gets as many, as on the console, and
+/// the film goes by the clock again only when it is more than half a frame off. (The rule is another port's, by way of another port's.)
+#[derive(Default)]
+struct Turns {
+    asked: Option<Instant>,
+    /// How long a frame lasts as a rule (ms; 0: not known yet), and for how many the picture has been there.
+    frame: f64,
+    stay: u32,
+    /// Pictures shown so far, and those that stayed for another number of frames than fits.
+    shown: [u32; 2],
+}
+impl Turns {
+    /// A frame asks, so long after the last one (ms): whether the next picture's turn has come, whose moment was `by` ms ago, where one lasts `long`.
+    fn next(&mut self, step: f64, by: f64, long: f64) -> bool {
+        let step = step.clamp(0.1, 50.0);
+        self.frame = if self.frame == 0.0 { step } else { self.frame + (step - self.frame) * 0.1 };
+        let frames = long / self.frame;
+        let even = frames.round();
+        let off = (0.6 * self.frame).max(4.0);
+        let turn = match even >= 1.0 && (frames - even).abs() < 0.04 * even {
+            true if self.stay >= even as u32 => by > -off,
+            true => by > off,
+            false => by >= 0.0,
+        };
+        if turn && self.stay > 0 {
+            self.shown[0] += 1;
+            self.shown[1] += (self.stay as f64 - frames).abs().gt(&0.99) as u32;
+        }
+        self.stay = if turn { 1 } else { self.stay + 1 };
+        turn
+    }
+}
+
 struct Shared {
+    turns: Turns,
     state: State,
     source: Option<(String, std::path::PathBuf)>,
     info: Option<mf::MediaInfo>,
@@ -309,6 +345,7 @@ sysv! {
             cb,
             vbufs,
             shared: Mutex::new(Shared {
+                turns: Turns::default(),
                 state: State::Idle, source: None, info: None, enabled: Vec::new(), video_info: None, looping: false,
                 started: None, paused_at: None, paused_total: Duration::ZERO, loop_base_ms: 0,
                 video_q: VecDeque::new(), audio_q: VecDeque::new(), decode_done: false, stop_requested: false, quit: false,
@@ -436,9 +473,17 @@ sysv! {
             let mut s = p.shared.lock();
             if s.state != State::Playing { return false; }
             let now = Player::clock_ms(&s);
-            // Newest frame that is due; older due frames are dropped.
+            let long = s.video_info.filter(|v| v.fps_num > 0).map_or(33.367, |v| 1e3 * v.fps_den.max(1) as f64 / v.fps_num as f64);
+            let at = Instant::now();
+            let step = s.turns.asked.replace(at).map_or(0.0, |t| (at - t).as_secs_f64() * 1e3);
             let mut pick = None;
-            while s.video_q.front().is_some_and(|f| f.ts_ms <= now) {
+            if let Some(due) = s.video_q.front().map(|f| f.ts_ms) {
+                if s.turns.next(step, now as f64 - due as f64, long) {
+                    pick = s.video_q.pop_front();
+                }
+            }
+            // (Behind by a picture and more: the newest that is due, the others are dropped.)
+            while pick.is_some() && s.video_q.front().is_some_and(|f| f.ts_ms <= now) {
                 pick = s.video_q.pop_front();
             }
             let Some(f) = pick else { return false };
@@ -541,16 +586,16 @@ sysv! {
     }
     fn sceAvPlayerClose(h: u64) -> i32 {
         let Some(p) = player(h) else { return ERR_INVALID_PARAMS };
-        let (vbufs, abufs) = {
+        let (vbufs, abufs, shown) = {
             let mut s = p.shared.lock();
             s.quit = true;
             s.state = State::Stopped;
-            (std::mem::take(&mut s.video_bufs), std::mem::take(&mut s.audio_bufs))
+            (std::mem::take(&mut s.video_bufs), std::mem::take(&mut s.audio_bufs), s.turns.shown)
         };
         p.cv.notify_all();
         for b in vbufs { call_guest(p.cb.free_tex, &[p.cb.mem_obj, b]); }
         for (b, _) in abufs { if b != 0 { call_guest(p.cb.free, &[p.cb.mem_obj, b]); } }
-        crate::info!("avplayer: Close");
+        crate::info!("avplayer: Close ({} pictures shown, {} of them for more or fewer frames than fit)", shown[0], shown[1]);
         if let Some(n) = std::env::var("SOTC_BREAKLOG_ON_CLOSE").ok().and_then(|v| v.parse().ok()) {
             crate::exception::BREAK_VERBOSE.store(n, std::sync::atomic::Ordering::Relaxed);
         }
@@ -625,6 +670,39 @@ pub fn probe(path: &std::path::Path) {
         }
     }
     println!("decoded {an} audio frames ({bytes} bytes), last ts {alast} ms");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    /// A film of 29.97 pictures a second on a display of so many frames: for how many frames each picture stayed. The frames' moments are off by up to a fifth of one.
+    fn stays(rate: f64) -> Vec<u32> {
+        let (mut t, long, mut picture, mut out, mut last, mut noise) = (Turns::default(), 1e3 / 29.97, 0u32, Vec::new(), 0.0, 7u32);
+        for i in 1..(rate * 40.0) as u32 {
+            noise = noise.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            let now = (i as f64 + 0.37 + ((noise >> 16) as f64 / 65_536.0 - 0.5) * 0.4) * 1e3 / rate;
+            let stay = t.stay;
+            if t.next(now - last, now - picture as f64 * long, long) {
+                picture += 1;
+                out.push(stay);
+            }
+            last = now;
+        }
+        // Forty seconds of film took forty seconds.
+        assert!((picture as f64 * long - 40e3).abs() < 60.0, "{picture} pictures at {rate}");
+        out.split_off(30)
+    }
+    #[test]
+    fn each_picture_of_a_film_stays_as_long_as_the_next() {
+        // At 60, 120 and 30 frames a second it fits: two, four and one each, but for the few by which the film catches up with the clock (a thousandth).
+        for (rate, each) in [(60.0, 2), (119.88, 4), (30.0, 1)] {
+            let l = stays(rate);
+            let other = l.iter().filter(|s| **s != each).count();
+            assert!(other <= 4, "{rate}: {other} of {} otherwise", l.len());
+        }
+        // At 144 it doesn't: four or five, as the clock has it.
+        assert!(stays(144.0).iter().all(|s| (3..=6).contains(s)));
+    }
 }
 
 pub fn register(r: &mut Registry) {

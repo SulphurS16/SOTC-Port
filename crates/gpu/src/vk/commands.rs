@@ -364,6 +364,18 @@ impl Gpu {
         Ok(n)
     }
 
+    /// Before the program ends: the card gets nothing more, and finishes what it is at (a program that ends in the middle leaves it to the driver to clean up everything at once). False: not in
+    /// that time. (From another port, 2026-12-24.)
+    pub fn last(&'static self, most: std::time::Duration) -> bool {
+        let Some(q) = self.queue.try_lock_for(most) else { return false };
+        // (For good: nobody submits any more.)
+        std::mem::forget(q);
+        let (to, done) = std::sync::mpsc::channel();
+        // SAFETY: the queues are this thread's alone from now on.
+        std::thread::spawn(move || to.send(unsafe { self.dev.device_wait_idle() }.is_ok()));
+        done.recv_timeout(most).unwrap_or(false)
+    }
+
     pub(crate) fn with_queue<T>(&self, f: impl FnOnce(vk::Queue) -> T) -> T {
         let q = self.queue.lock();
         f(q[0])

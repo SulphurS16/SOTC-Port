@@ -4,6 +4,7 @@ pub mod ajm;
 pub mod app;
 pub mod atrac9;
 pub mod avplayer;
+pub mod clib;
 pub mod devices;
 pub mod extra;
 pub mod fiber;
@@ -24,6 +25,7 @@ pub mod videoout;
 use crate::hle::Registry;
 
 pub fn register(r: &mut Registry) {
+    clib::register(r);
     sysmodule::register(r);
     app::register(r);
     online::register(r);

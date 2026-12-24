@@ -539,6 +539,34 @@ fn uses_lds(code: &[Inst], ranges: &[std::ops::Range<usize>], nodes: &[Node]) ->
     })
 }
 
+/// Whether anything in `nodes` goes by what the neighbouring pixels have.
+fn by_neighbours(code: &[Inst], ranges: &[std::ops::Range<usize>], nodes: &[Node]) -> bool {
+    nodes.iter().any(|n| match n {
+        Node::Block(b) => ranges[*b].clone().any(|k| super::images::by_neighbours(&code[k])),
+        Node::If { then_, else_, .. } => by_neighbours(code, ranges, then_) || by_neighbours(code, ranges, else_),
+        Node::Loop { body, .. } => by_neighbours(code, ranges, body),
+        _ => false,
+    })
+}
+
+/// The condition of a branch, `c`, for a pixel: whether it takes the way into `then_`. The console's lanes branch as one: `...z` and `scc0` if none of the wave has its bit set, the others if
+/// any has; and its card takes a texture's level, and `ds_swizzle` its numbers, from the registers of all four pixels of a block of 2x2, those included that failed a test before (`s_wqm`
+/// switches them on again). A PC's card has nothing from a pixel that went another way: whatever comes out, along every line where the one ends and the other begins. (Until 2026-12-24, when
+/// another port found rows of bright dashes along decals' rims from it.) So the four go the same way where something behind the branch needs them; what those without the
+/// bit find there counts for nothing, as each write asks for its own lane (`T::active`) and the last export lets only the living through.
+fn together(tr: &mut T, code: &[Inst], ranges: &[std::ops::Range<usize>], op: u16, c: Word, then_: &[Node], else_: &[Node]) -> R<Word> {
+    if tr.spec.stage != super::Stage::Pixel || !tr.spec.quads || !(4..=9).contains(&op) || !(by_neighbours(code, ranges, then_) || by_neighbours(code, ranges, else_)) {
+        return Ok(c);
+    }
+    if op & 1 == 1 {
+        return super::lanes::any_of_quad(tr, c);
+    }
+    let b = tr.t.bool_;
+    let not = e(tr.b.logical_not(b, None, c))?;
+    let any = super::lanes::any_of_quad(tr, not)?;
+    e(tr.b.logical_not(b, None, any))
+}
+
 /// Lockstep LDS (`T::lockstep`), before a construct whose blocks access LDS:
 /// at depth 0 a barrier if accesses are pending (their order against the
 /// construct's is unknown); afterwards both kinds count as pending.
@@ -583,6 +611,7 @@ pub(crate) fn emit(tr: &mut T, code: &[Inst], ranges: &[std::ops::Range<usize>],
                 }
                 let lds = lds_construct(tr, code, ranges, std::slice::from_ref(node))?;
                 let c = super::branch_condition(tr, *op)?.ok_or_else(|| format!("conditional branch op {op} without a condition"))?;
+                let c = together(tr, code, ranges, *op, c, then_, else_)?;
                 let m = tr.b.id();
                 let tl = if then_.is_empty() { m } else { tr.b.id() };
                 let fl = if else_.is_empty() { m } else { tr.b.id() };

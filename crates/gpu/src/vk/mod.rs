@@ -88,6 +88,7 @@ pub struct Gpu {
     pub(crate) sparse: bool,
     /// Compiled pipelines kept by the port (`binary`), where the device can.
     pub(crate) binaries: Option<binary::Binaries>,
+    pub(crate) guard: crate::guard::Guard,
     /// Commands the device makes itself (`Caps::generated`).
     pub(crate) generated: Option<generated::Generated>,
     /// Only to be called with `Caps::rays`.
@@ -503,6 +504,8 @@ impl Gpu {
                 anisotropy: if f.sampler_anisotropy != 0 { limits.max_sampler_anisotropy } else { 1.0 },
                 storage_read_any: f.shader_storage_image_read_without_format != 0,
                 flush_denormals: p_float.shader_denorm_flush_to_zero_float32 != 0,
+                keeps_nan: p_float.shader_signed_zero_inf_nan_preserve_float32 != 0 && !without("nan"),
+                quads: p_lanes.supported_operations.contains(vk::SubgroupFeatureFlags::QUAD) && p_lanes.supported_stages.contains(vk::ShaderStageFlags::FRAGMENT) && !without("quads"),
                 custom_border: f_border.custom_border_color_without_format != 0 && f_border.custom_border_colors != 0 && !without("border"),
                 robust,
                 uniform_align: limits.min_uniform_buffer_offset_alignment.max(16),
@@ -719,6 +722,7 @@ impl Gpu {
                 queue[1] = dev.get_device_queue(family, 1);
             }
             let binaries = if keep { binary::Binaries::new(&instance, &dev, BINARIES.lock().clone(), &identity) } else { None };
+            let guard = crate::guard::Guard::new(BINARIES.lock().clone().filter(|b| b.1).map(|b| b.0), &caps.driver.chars().map(|c| if c.is_ascii_alphanumeric() || c == '.' { c } else { '-' }).collect::<String>());
             if let Some(b) = &binaries {
                 let (n, bytes) = b.held();
                 gpu_log!(0, "compiled pipelines kept by the port: {n} ({} MiB)", bytes >> 20);
@@ -817,6 +821,7 @@ impl Gpu {
                 fault,
                 sparse,
                 binaries,
+                guard,
                 generated: made_gen,
             }));
             std::thread::Builder::new().name("cleaner".into()).spawn(move || g.cleaner()).map_err(|e| e.to_string())?;
@@ -841,6 +846,10 @@ impl Gpu {
     /// Kept pipelines the driver refused for good, and those it took when it was asked again a moment later.
     pub fn binaries_refused(&self) -> [u32; 2] {
         self.binaries.as_ref().map_or([0; 2], |b| b.refusals())
+    }
+    /// The program ends as it should: what is being compiled now is no sign of a crash.
+    pub fn ended(&self) {
+        self.guard.ended();
     }
     /// Programs are translated by this version from now on, and: all of it that is wanted has been asked for (how many pipelines of older ones went).
     pub fn binaries_from(&self, version: u64) {

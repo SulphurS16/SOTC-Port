@@ -287,6 +287,12 @@ impl Registry {
             .or_default()
             .insert(nid.to_string(), Export { addr, name: label.to_string(), is_data: false });
     }
+    pub fn data_nid(&mut self, lib: &str, nid: &str, label: &str, addr: u64) {
+        self.by_lib
+            .entry(lib.to_string())
+            .or_default()
+            .insert(nid.to_string(), Export { addr, name: label.to_string(), is_data: true });
+    }
     pub fn data(&mut self, lib: &str, name: &str, addr: u64) {
         let nid = sce_elf::nid::nid_for_name(name);
         self.by_lib

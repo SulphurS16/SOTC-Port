@@ -555,12 +555,12 @@ fn hdr_of(p: &windows_sys::Win32::Devices::Display::DISPLAYCONFIG_PATH_INFO) -> 
         if DisplayConfigGetDeviceInfo(&mut n.header) == 0 {
             return (n.bits & 1 << 4 != 0, n.mode == 2);
         }
-        // (Before that: bit 0 the display takes it, 1 on, 2 wide colours only.)
+        // (Before that: bit 0 the display takes it, 1 on, 2 wide colours only, 3 switched off by force.)
         let mut o: DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO = std::mem::zeroed();
         (o.header.r#type, o.header.size) = (DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO, std::mem::size_of_val(&o) as u32);
         (o.header.adapterId, o.header.id) = (p.targetInfo.adapterId, p.targetInfo.id);
         let v = if DisplayConfigGetDeviceInfo(&mut o.header) == 0 { o.Anonymous.value } else { 0 };
-        (v & 1 != 0, v & 0b110 == 0b10)
+        (v & 1 != 0, v & 0b1110 == 0b10)
     }
 }
 

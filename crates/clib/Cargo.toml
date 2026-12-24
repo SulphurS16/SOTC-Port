@@ -1,0 +1,11 @@
+[package]
+name = "clib"
+version = "0.1.0"
+description = "The C library a PS4 game calls, natively: strings, numbers, printing, maths, time, C++ exceptions"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+libm = "0.2"
+sync = { path = "../sync" }

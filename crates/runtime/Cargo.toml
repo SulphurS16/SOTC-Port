@@ -21,6 +21,7 @@ watch = { path = "../watch" }
 rays = { path = "../rays" }
 sotc-config = { path = "../config" }
 bpdata = { path = "../bpdata" }
+clib = { path = "../clib" }
 parking_lot = "0.12"
 smallvec = "1.16"
 ash = { version = "0.38", default-features = false, features = ["loaded", "std", "debug"] }
