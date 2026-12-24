@@ -28,6 +28,17 @@ own! {
 /// A load is under way: the area loader was seen not loaded since the last answer "loaded" (at first, the start's own load).
 static LOADING: AtomicBool = AtomicBool::new(true);
 
+/// Since when it is, and for how many frames.
+static SINCE: parking_lot::Mutex<Option<(Instant, u32)>> = parking_lot::Mutex::new(None);
+
+/// When the game last asked for a place that wasn't there yet.
+static ASKED: parking_lot::Mutex<Option<Instant>> = parking_lot::Mutex::new(None);
+/// The game waits for a place at this moment. It takes its loading in steps, one a frame: a limit of 30 made a start's 2.4 s of 1.8 (2026-12-24), so the limit waits as long as
+/// this says yes. (Not while the port holds the loading screen for its programs: more frames help nobody then. The finding is another port's, c9f1581.)
+pub fn loading() -> bool {
+    LOADING.load(Relaxed) && ASKED.lock().is_some_and(|t| t.elapsed().as_millis() < 100)
+}
+
 /// The hold under way: since when, and what was left to make when it began.
 struct Held {
     since: Instant,
@@ -39,8 +50,12 @@ static HELD: parking_lot::Mutex<Option<Held>> = parking_lot::Mutex::new(None);
 extern "sysv64" fn area_loaded(loader: u64) -> u8 {
     // SAFETY: the game passes its area loader, as to its own function.
     let v: u8 = unsafe { rd(loader + 0xa6) };
+    let mut g = SINCE.lock();
     if v == 0 {
         LOADING.store(true, Relaxed);
+        let l = g.get_or_insert((Instant::now(), 0));
+        l.1 += 1;
+        *ASKED.lock() = Some(Instant::now());
         return 0;
     }
     if LOADING.load(Relaxed) {
@@ -48,6 +63,9 @@ extern "sysv64" fn area_loaded(loader: u64) -> u8 {
             return 0;
         }
         LOADING.store(false, Relaxed);
+        if let Some((since, frames)) = g.take() {
+            crate::info!("native: a place was loaded in {:.2} s, {frames} frames", since.elapsed().as_secs_f32());
+        }
     }
     v
 }

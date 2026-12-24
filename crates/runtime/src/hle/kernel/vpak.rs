@@ -197,12 +197,12 @@ pub fn contents(guest: &str, host: &Path) -> Result<(bpdata::psarc::Toc, Vec<(us
 
 type Made = (File, bpdata::psarc::Toc, Vec<(usize, Vec<u8>)>, Vec<String>);
 fn made(host: &Path) -> Result<Made, String> {
-    let base = File::open(host).map_err(|e| e.to_string())?;
+    let base = sotc_config::files::again(|| File::open(host)).map_err(|e| e.to_string())?;
     let read = |off: u64, n: usize| -> std::io::Result<Vec<u8>> {
         let mut b = vec![0u8; n];
         let mut done = 0;
         while done < n {
-            match base.seek_read(&mut b[done..], off + done as u64)? {
+            match sotc_config::files::patiently(|| base.seek_read(&mut b[done..], off + done as u64))? {
                 0 => return Err(std::io::ErrorKind::UnexpectedEof.into()),
                 k => done += k,
             }

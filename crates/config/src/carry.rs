@@ -26,9 +26,11 @@ use std::time::SystemTime;
 const PROGRAMS: [&str; 2] = ["sotc-launcher", "sotc"];
 
 /// What a profile holds: (file or folder, what it is, in the user folder
-/// rather than the cache folder). Of what the port makes itself only the lists of
-/// what the game was seen to need: a new version prepares the rest anew.
-const ITEMS: [(&str, &str, bool); 9] = [
+/// rather than the cache folder). Of what the port makes itself the lists of what
+/// the game was seen to need, and what the graphics driver compiled (`nvcache`: what
+/// a new version asks of it unchanged is there; it goes by the program's file name,
+/// not its folder): a new version prepares the rest anew.
+const ITEMS: [(&str, &str, bool); 11] = [
     ("settings.txt", "settings", true),
     ("input.txt", "keys", true),
     ("saves", "saves with their achievements", true),
@@ -38,6 +40,8 @@ const ITEMS: [(&str, &str, bool); 9] = [
     ("native-pipelines.txt", "", false),
     ("native-computes.txt", "", false),
     ("native-images.txt", "", false),
+    ("native-formats.txt", "", false),
+    ("nvcache", "", false),
 ];
 
 /// An earlier version's profile.
@@ -54,7 +58,7 @@ pub struct Earlier {
 
 /// Whether a profile holds nothing yet (no settings, bindings or saves).
 pub fn is_empty(paths: &Paths) -> bool {
-    !paths.settings_file().exists() && !paths.input_file().exists() && std::fs::read_dir(paths.saves()).map_or(true, |mut d| d.next().is_none())
+    !crate::files::there(&paths.settings_file()) && !crate::files::there(&paths.input_file()) && std::fs::read_dir(paths.saves()).map_or(true, |mut d| d.next().is_none())
 }
 
 /// Whether `dir` holds a version of the port.
@@ -149,7 +153,7 @@ pub fn carry_over(paths: &Paths, from: &Earlier) -> io::Result<(Paths, Vec<&'sta
     for (name, what, user) in ITEMS {
         let (src, dst) = if user { (&from.user, &paths.user) } else { (&from.cache, &paths.cache) };
         let (s, d) = (src.join(name), dst.join(name));
-        if s.exists() && !d.exists() {
+        if s.exists() && !crate::files::there(&d) {
             std::fs::create_dir_all(dst)?;
             copy_tree(&s, &d)?;
             if !what.is_empty() && !copied.contains(&what) {
@@ -231,6 +235,7 @@ mod tests {
         put(&old.join("user").join("screenshots").join("a.png"), "picture");
         put(&old.join("user").join("native-pipelines.txt"), "list");
         put(&old.join("user").join("native-translations.bin"), "made anew by each version");
+        put(&old.join("user").join("nvcache").join("GLCache").join("1").join("2.bin"), "the driver's");
         put(&old.join("user").join("game").join(BASE_DIR).join("eboot.bin"), "");
         put(&old.join("user").join("game").join(UPDATE_DIR).join("eboot.bin"), "");
         // (Another port's folder without a profile, and a stray folder.)
@@ -249,6 +254,7 @@ mod tests {
         }
         assert_eq!(what, ["settings", "keys", "saves with their achievements", "pictures", "where the game is"]);
         assert!(p.cache.join("native-pipelines.txt").is_file() && !p.cache.join("native-translations.bin").exists());
+        assert!(p.cache.join("nvcache").join("GLCache").join("1").join("2.bin").is_file());
         assert!(p.saves().join("trophies-CUSA08809.txt").is_file() && old.join("user").join("saves").join("trophies-CUSA08809.txt").is_file());
         let (s, _) = Settings::load(&p.settings_file());
         assert_eq!(s.volume, 60);

@@ -25,7 +25,58 @@ static NET_ERRNO: AtomicI32 = AtomicI32::new(0);
 type Unlock = (i32, u64);
 /// The record's file and its lines as last read or written (the PC menu asks
 /// for them each time it draws a trophy's row).
-static TROPHIES: parking_lot::Mutex<Option<(std::path::PathBuf, Vec<Unlock>)>> = parking_lot::Mutex::new(None);
+struct Record {
+    file: std::path::PathBuf,
+    got: Vec<Unlock>,
+    /// It is there and couldn't be read yet: what is in it joins `got` as soon as it can be, and nothing is written over it before.
+    unread: bool,
+}
+static TROPHIES: parking_lot::Mutex<Option<Record>> = parking_lot::Mutex::new(None);
+
+impl Record {
+    fn open(file: std::path::PathBuf) -> Record {
+        let (got, unread) = match sotc_config::files::read_text(&file) {
+            Ok(t) => (t.map(|t| unlocks(&t)).unwrap_or_default(), false),
+            Err(e) => {
+                crate::warn!("trophies: {} can't be read now ({e}): nothing is written there until it can be", file.display());
+                (Vec::new(), true)
+            }
+        };
+        Record { file, got, unread }
+    }
+
+    /// Another try at a file that couldn't be read.
+    fn again(&mut self) {
+        if !self.unread {
+            return;
+        }
+        let before = match std::fs::read_to_string(&self.file) {
+            Ok(t) => unlocks(&t),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+            Err(_) => return,
+        };
+        self.unread = false;
+        let new: Vec<Unlock> = self.got.drain(..).filter(|u| before.iter().all(|b| b.0 != u.0)).collect();
+        let add = !new.is_empty();
+        self.got = before.into_iter().chain(new).collect();
+        self.got.sort();
+        crate::info!("trophies: {} is read now: {} unlocked", self.file.display(), self.got.len());
+        if add {
+            self.write();
+        }
+    }
+
+    fn write(&self) {
+        if self.unread {
+            return crate::warn!("trophies: not written yet: {} couldn't be read", self.file.display());
+        }
+        let text: String = self.got.iter().map(|(i, t)| if *t > 0 { format!("{i} {t}\n") } else { format!("{i}\n") }).collect();
+        let tmp = self.file.with_extension("tmp");
+        if let Err(e) = sotc_config::files::again(|| std::fs::write(&tmp, &text).and_then(|_| std::fs::rename(&tmp, &self.file))) {
+            crate::warn!("trophies: {} can't be written: {e}", self.file.display());
+        }
+    }
+}
 
 fn unlocks(text: &str) -> Vec<Unlock> {
     text.lines()
@@ -37,17 +88,18 @@ fn unlocks(text: &str) -> Vec<Unlock> {
 }
 /// The record (read from its file when the file is new to the cache:
 /// the first call, or another save folder).
-fn record(g: &mut Option<(std::path::PathBuf, Vec<Unlock>)>) -> &mut Vec<Unlock> {
+fn record(g: &mut Option<Record>) -> &mut Record {
     let f = super::savedata::trophy_file();
-    if g.as_ref().is_none_or(|(p, _)| *p != f) {
-        let ids = std::fs::read_to_string(&f).map(|t| unlocks(&t)).unwrap_or_default();
-        *g = Some((f, ids));
+    if g.as_ref().is_none_or(|r| r.file != f) {
+        *g = Some(Record::open(f));
     }
-    &mut g.as_mut().unwrap().1
+    let r = g.as_mut().unwrap();
+    r.again();
+    r
 }
 
 fn trophy_unlocked() -> Vec<i32> {
-    record(&mut TROPHIES.lock()).iter().map(|u| u.0).collect()
+    record(&mut TROPHIES.lock()).got.iter().map(|u| u.0).collect()
 }
 
 /// The trophies unlocked so far (the PC menu's achievements page).
@@ -58,18 +110,13 @@ pub fn trophies_unlocked() -> Vec<i32> {
 /// Records an unlock; false when it was already recorded.
 fn trophy_unlock(id: i32) -> bool {
     let mut g = TROPHIES.lock();
-    let ids = record(&mut g);
-    if ids.iter().any(|u| u.0 == id) {
+    let r = record(&mut g);
+    if r.got.iter().any(|u| u.0 == id) {
         return false;
     }
-    ids.push((id, std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs())));
-    ids.sort();
-    let text: String = ids.iter().map(|(i, t)| if *t > 0 { format!("{i} {t}\n") } else { format!("{i}\n") }).collect();
-    let f = super::savedata::trophy_file();
-    let tmp = f.with_extension("tmp");
-    if std::fs::write(&tmp, text).and_then(|_| std::fs::rename(&tmp, &f)).is_err() {
-        crate::warn!("trophy {id}: could not record the unlock in {}", f.display());
-    }
+    r.got.push((id, std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs())));
+    r.got.sort();
+    r.write();
     true
 }
 
@@ -488,6 +535,28 @@ pub fn register(r: &mut Registry) {
 
 #[cfg(test)]
 mod tests {
+    /// A record that is there and can't be read: nothing is written over it, and what came in the meantime joins it once it can be.
+    #[test]
+    fn an_unread_record_stays() {
+        let d = std::env::temp_dir().join(format!("sotc-trophies-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let f = d.join("trophies.txt");
+        // (A folder in its place can't be read as a file on any system.)
+        std::fs::create_dir(&f).unwrap();
+        let mut r = super::Record::open(f.clone());
+        assert!(r.unread && r.got.is_empty());
+        r.got.push((9, 40));
+        r.write();
+        r.again();
+        assert!(r.unread && f.is_dir());
+        std::fs::remove_dir(&f).unwrap();
+        std::fs::write(&f, "3 10\n5\n").unwrap();
+        r.again();
+        assert_eq!((r.unread, &r.got[..]), (false, &[(3, 10), (5, 0), (9, 40)][..]));
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), "3 10\n5\n9 40\n");
+        let _ = std::fs::remove_dir_all(&d);
+    }
     #[test]
     fn unlocks_with_and_without_their_time() {
         assert_eq!(super::unlocks("3\n5 1766545200\n\nnonsense\n"), [(3, 0), (5, 1766545200)]);

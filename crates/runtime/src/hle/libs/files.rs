@@ -84,7 +84,7 @@ fn mount(path: &str, point: &str) -> Result<i32, String> {
     let ours: HashMap<[u8; 16], Arc<Vec<u8>>> = replaced.into_iter().map(|(i, d)| (toc.md5(i), Arc::new(d))).collect();
     let point = format!("{}/", small(point).trim_end_matches('/'));
     let handle = next_handle();
-    let file = File::open(&host).map_err(|e| e.to_string())?;
+    let file = sotc_config::files::again(|| File::open(&host)).map_err(|e| e.to_string())?;
     crate::info!("files: {path} over {point}: {} files, {} of the port's own, {:.1} ms", files.len(), ours.len(), t.elapsed().as_secs_f64() * 1e3);
     ARCHIVES.write().push(Arc::new(Archive { handle, path: small(path), point, file, files, ours, whole: OnceLock::new() }));
     Ok(handle)

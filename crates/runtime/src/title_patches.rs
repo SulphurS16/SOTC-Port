@@ -312,7 +312,8 @@ pub struct Over {
 
 /// The title lays menus and the HUD out for 1920x1080 but in its 4K output mode, draws them at that size and scales that over the whole
 /// picture: soft texts at 1440p and 4K, and pulled out of shape on screens that aren't 16:9. Here they are drawn at the output's size, on
-/// other shapes in its middle (`native::textures::over`). None: as the title has it (`SOTC_UI_SIZE=game`, 16:9 up to 1920x1080).
+/// other shapes in its middle (`native::textures::over`), smaller than 1920x1080 too: there the title's own way cut off what lay beyond the
+/// window's edge (seen at 1280x720 on 2026-12-24). None: as the title has it (`SOTC_UI_SIZE=game`, 1920x1080 itself).
 pub fn over() -> Option<Over> {
     static OVER: std::sync::OnceLock<Option<Over>> = std::sync::OnceLock::new();
     *OVER.get_or_init(|| {
@@ -321,8 +322,8 @@ pub fn over() -> Option<Over> {
         let wanted = std::env::var("SOTC_UI_SIZE").map_or(true, |v| v != "game");
         // (Even, and a quarter of the height a whole number: the side pictures are half as wide and a quarter as high.)
         let canvas = (((1920.0 * k).round() as u32 & !1).min(w), ((1080.0 * k).round() as u32 & !3).min(h));
-        let larger = k > 1.0 && crate::hle::kernel::misc::neo_mode();
-        (wanted && (larger || shaped(w, h))).then(|| Over { target: (w, h), canvas, at: ((w - canvas.0) / 2, (h - canvas.1) / 2) })
+        let another = k < 0.999 || k > 1.0 && crate::hle::kernel::misc::neo_mode();
+        (wanted && (another || shaped(w, h))).then(|| Over { target: (w, h), canvas, at: ((w - canvas.0) / 2, (h - canvas.1) / 2) })
     })
 }
 

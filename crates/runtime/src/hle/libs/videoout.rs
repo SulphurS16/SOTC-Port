@@ -78,6 +78,9 @@ pub fn flipped(index: i32, arg: i64) {
     }
 }
 
+/// What the game last asked of the display's gamma (`sceVideoOutAdjustColor_`, 0.1 to 2; f32 bits): its own "Screen Brightness". The picture gets it on its way to the window
+/// (`native::showing`).
+pub static GAMMA: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0x3F80_0000);
 /// The game's picture is HDR10 itself now (BT.2020, PQ).
 pub static GAMES_HDR: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// Whether the game is told that the display takes HDR10: it does then, as Windows has it set, and its own switch on its Display page works.
@@ -267,8 +270,8 @@ sysv! {
         if settings.is_null() { return ERR_INVALID_ADDRESS; }
         if PORT.lock().is_none() { return ERR_INVALID_HANDLE; }
         let gamma = *settings;
-        if (gamma - 1.0).abs() > 1e-3 {
-            crate::warn!("sceVideoOutAdjustColor_: display gamma {gamma} requested; output gamma adjustment is not applied");
+        if GAMMA.swap(gamma.to_bits(), std::sync::atomic::Ordering::Relaxed) != gamma.to_bits() {
+            crate::info!("video: the display's gamma {gamma}, by the game's Screen Brightness");
         }
         0
     }

@@ -151,12 +151,8 @@ impl State {
         // (An update is unzip and play: what the version before left is taken over.)
         let (paths, taken) = sotc_config::carry::take_over(&paths);
         let sotc = own.with_file_name(format!("sotc{}", std::env::consts::EXE_SUFFIX));
-        let there = paths.settings_file().is_file();
-        // (A system without memory left, or a virus scanner, may refuse it for a moment.)
-        let read = (0..10).find_map(|k| {
-            std::thread::sleep(std::time::Duration::from_millis(if k == 0 { 0 } else { 30 }));
-            KvFile::load(&paths.settings_file()).ok()
-        });
+        let there = sotc_config::files::there(&paths.settings_file());
+        let read = KvFile::load(&paths.settings_file()).ok();
         let unread = there && read.is_none();
         let file = read.filter(|_| there).unwrap_or_else(|| KvFile::parse(sotc_config::settings::TEMPLATE));
         let set = file.get("game_dir").map(str::trim).filter(|d| !d.is_empty()).map(PathBuf::from);

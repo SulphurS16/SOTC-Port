@@ -48,6 +48,8 @@ fn window(a: u64) -> usize {
 static CORE: OnceLock<&'static gnm::Core> = OnceLock::new();
 /// The file that says for which card, driver and translator all known programs were prepared, and what goes into it.
 static PREPARED: OnceLock<(std::path::PathBuf, String)> = OnceLock::new();
+/// The kept pipelines are there and couldn't be read at the start: they aren't written over.
+static UNREAD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// All known programs are made (`hold`): later starts don't wait for them.
 fn prepared() {
     if let Some((file, stamp)) = PREPARED.get() {
@@ -167,11 +169,21 @@ pub fn start(title: Option<&str>) -> Result<(), String> {
     // compiled, which no later run can use: 2.1 GB read at every start, 2026-12-22. And with a translator of another version, whose
     // words for every program are other ones, they are begun again with the kept translations: what they held of the old words
     // only filled them, and the driver adds nothing to a full cache, so for days later starts compiled thousands of parts again.)
-    let current = gnm::translations::current(&cache.with_file_name("native-translations.bin"));
+    // (A file that can't be read just now is most likely this translator's.)
+    let current = gnm::translations::current(&cache.with_file_name("native-translations.bin")).unwrap_or(true);
     if !current && !cold() && cache.exists() {
         crate::info!("native: the translator has changed: the pipeline caches are begun again");
     }
-    let kept = || if cold() || !current { Vec::new() } else { std::fs::read(&cache).unwrap_or_default() };
+    let kept = || {
+        if cold() || !current {
+            return Vec::new();
+        }
+        sotc_config::files::read(&cache).map(Option::unwrap_or_default).unwrap_or_else(|e| {
+            crate::warn!("native: the pipeline cache can't be read now ({e}): it stays as it is");
+            UNREAD.store(true, std::sync::atomic::Ordering::Relaxed);
+            Vec::new()
+        })
+    };
     // (The extensions and features the vendors' upscalers need, where their libraries are: one may be chosen while playing.)
     let ups = crate::upscale::chosen() || crate::upscale::any();
     let extras: Option<&dyn gnm::gpu::Extras> = if ups { Some(&crate::upscale::Extras) } else { None };
@@ -261,7 +273,7 @@ pub fn start(title: Option<&str>) -> Result<(), String> {
     // (Whether this driver compiled for this translator before: else the first loading screen waits for all the list names.)
     let stamp = format!("{} {} {:x}\n", g.caps.name, g.caps.driver, gnm::translations::version());
     let file = cache.with_file_name("native-prepared.txt");
-    let warm = !cold() && std::fs::read_to_string(&file).is_ok_and(|t| t == stamp);
+    let warm = !cold() && sotc_config::files::read_text(&file).is_ok_and(|t| t.is_some_and(|t| t == stamp));
     gnm::gpu::CACHE_READ.store(warm as u64, std::sync::atomic::Ordering::Relaxed);
     if !cold() {
         PREPARED.set((file, stamp)).ok();
@@ -421,12 +433,12 @@ pub fn stop() {
         let path = crate::config::paths().cache.join("native-pipelines.bin");
         if cold() {
             crate::info!("native: the pipeline caches aren't kept (GPU_COLD)");
-        } else {
+        } else if !UNREAD.load(std::sync::atomic::Ordering::Relaxed) {
             let d = c.g.cache_data();
             if d.is_empty() {
                 // (The driver keeps its own: a file of ours, from before 2026-12-23, is of no use any more.)
                 std::fs::remove_file(&path).ok();
-            } else if let Err(e) = std::fs::write(&path, d) {
+            } else if let Err(e) = sotc_config::kv::write_atomic(&path, &d) {
                 crate::warn!("native: the pipeline cache isn't kept: {e}");
             }
         }

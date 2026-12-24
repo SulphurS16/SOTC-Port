@@ -6,6 +6,7 @@
 use crate::hle::{Registry, cstr};
 use crate::{fixed, reg, sysv};
 use parking_lot::Mutex;
+use sotc_config::files;
 use std::path::PathBuf;
 
 const ERR_PARAMETER: i32 = 0x809F_0000u32 as i32;
@@ -221,14 +222,14 @@ struct SaveParam {
 /// SAVEDATA_LIST_PARAM; time from the file).
 fn read_save_param(dir: &std::path::Path) -> SaveParam {
     let mut p: SaveParam = unsafe { std::mem::zeroed() };
-    if let Ok(b) = std::fs::read(dir.join("sce_sys").join("param.bin")) {
+    if let Ok(Some(b)) = files::read(&dir.join("sce_sys").join("param.bin")) {
         if b.len() == std::mem::size_of::<SaveParam>() {
             unsafe { std::ptr::copy_nonoverlapping(b.as_ptr(), &mut p as *mut _ as *mut u8, b.len()) };
             return p;
         }
     }
     let sfo_path = dir.join("sce_sys").join("param.sfo");
-    let Some(m) = std::fs::read(&sfo_path).ok().and_then(|b| super::app::parse_sfo(&b)) else { return p };
+    let Some(m) = files::read(&sfo_path).ok().flatten().and_then(|b| super::app::parse_sfo(&b)) else { return p };
     let text = |k: &str| match m.get(k) {
         Some(super::app::SfoValue::Str(s)) => s.clone(),
         _ => String::new(),
@@ -273,17 +274,18 @@ fn sdmem_dir(user: i32) -> PathBuf {
     user_root(user, std::ptr::null()).join("sdmemory")
 }
 
-fn sdmem_load(user: i32) -> Option<Vec<u8>> {
+/// None: there is none yet. `Err`: there is one that can't be read now, and nothing may be written over it.
+fn sdmem_load(user: i32) -> std::io::Result<Option<Vec<u8>>> {
     let f = memory_file(user);
-    match std::fs::read(&f) {
-        Ok(b) => Some(b),
-        Err(_) => {
-            let bak = f.with_extension("dat.bak");
-            let b = std::fs::read(&bak).ok()?;
-            crate::warn!("save-data memory: {} missing, using backup {}", f.display(), bak.display());
-            Some(b)
-        }
+    if let Some(b) = files::read(&f)? {
+        return Ok(Some(b));
     }
+    let bak = f.with_extension("dat.bak");
+    let b = files::read(&bak)?;
+    if b.is_some() {
+        crate::warn!("save-data memory: {} missing, using backup {}", f.display(), bak.display());
+    }
+    Ok(b)
 }
 
 fn sdmem_store(user: i32, data: &[u8]) -> std::io::Result<()> {
@@ -292,15 +294,15 @@ fn sdmem_store(user: i32, data: &[u8]) -> std::io::Result<()> {
     std::fs::create_dir_all(f.parent().unwrap())?;
     let tmp = f.with_extension("dat.tmp");
     {
-        let mut h = std::fs::File::create(&tmp)?;
+        let mut h = files::again(|| std::fs::File::create(&tmp))?;
         h.write_all(data)?;
         h.sync_all()?;
     }
-    if f.exists() {
+    if files::there(&f) {
         backup_before_write(f.parent().unwrap());
-        std::fs::copy(&f, f.with_extension("dat.bak"))?;
+        files::again(|| std::fs::copy(&f, f.with_extension("dat.bak")))?;
     }
-    std::fs::rename(&tmp, &f)
+    files::again(|| std::fs::rename(&tmp, &f))
 }
 
 /// Copies the save about to be replaced into the backups folder, unless the
@@ -340,7 +342,9 @@ unsafe fn store_param(dir: &std::path::Path, param: *const SaveParam) {
         p.mtime = (crate::hle::libs::rtc::now_tick() / 1_000_000) as i64 - 62_135_596_800;
         let bytes = std::slice::from_raw_parts(&p as *const _ as *const u8, std::mem::size_of::<SaveParam>());
         let _ = std::fs::create_dir_all(dir.join("sce_sys"));
-        let _ = std::fs::write(dir.join("sce_sys").join("param.bin"), bytes);
+        if let Err(e) = files::again(|| std::fs::write(dir.join("sce_sys").join("param.bin"), bytes)) {
+            crate::warn!("save data: what {} says of itself isn't written: {e}", dir.display());
+        }
     }
 }
 
@@ -391,7 +395,7 @@ unsafe fn mount_dir(user: i32, title: *const u8, dir: *const u8, blocks: u64, mo
         return ERR_PARAMETER;
     }
     let path = user_root(user, title).join(&name);
-    let exists = path.join("sce_sys").exists() || path.exists();
+    let exists = files::there(&path);
     let mut created = false;
     if !exists {
         if mode & (MOUNT_CREATE | MOUNT_CREATE2) == 0 {
@@ -406,8 +410,9 @@ unsafe fn mount_dir(user: i32, title: *const u8, dir: *const u8, blocks: u64, mo
         return ERR_EXISTS;
     }
     let cap_file = path.join("sce_sys").join("blocks");
-    let stored = std::fs::read_to_string(&cap_file).ok().and_then(|t| t.trim().parse::<u64>().ok());
-    if stored.is_none() && mode & MOUNT_RDONLY == 0 {
+    let said = files::read_text(&cap_file);
+    let stored = said.as_ref().ok().and_then(|t| t.as_ref()?.trim().parse::<u64>().ok());
+    if said.is_ok() && stored.is_none() && mode & MOUNT_RDONLY == 0 {
         let _ = std::fs::write(&cap_file, blocks.to_string());
     }
     let capacity = stored.unwrap_or(blocks).max(1);
@@ -631,7 +636,13 @@ sysv! {
         let init_param = *(setup.add(24) as *const u64) as *const SaveParam;
         let init_icon = *(setup.add(32) as *const u64) as *const u64;
         if size == 0 || size > 16 << 20 { return ERR_PARAMETER; }
-        let existing = sdmem_load(user);
+        let existing = match sdmem_load(user) {
+            Ok(d) => d,
+            Err(e) => {
+                crate::error!("save-data memory: {} can't be read now ({e}): nothing is written there", memory_file(user).display());
+                return ERR_INTERNAL;
+            }
+        };
         let existed = existing.as_ref().map_or(0, |d| d.len());
         let mut data = existing.unwrap_or_default();
         let grow = data.len() < size;

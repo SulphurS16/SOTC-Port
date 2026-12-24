@@ -86,18 +86,34 @@ pub fn version() -> u64 {
     VERSION as u64
 }
 
+/// `f`, again for a third of a second while the system refuses (no memory left, or something else has the file).
+fn again<T>(mut f: impl FnMut() -> std::io::Result<T>) -> std::io::Result<T> {
+    use std::io::ErrorKind::{NotFound, UnexpectedEof};
+    for _ in 0..10 {
+        match f() {
+            Err(e) if !matches!(e.kind(), NotFound | UnexpectedEof) => std::thread::sleep(std::time::Duration::from_millis(30)),
+            r => return r,
+        }
+    }
+    f()
+}
+
 /// Whether the file holds this translator's translations (whatever the options): with another's, every program's words are other
-/// ones, and what the pipeline caches hold of the old ones is no use.
-pub fn current(path: &std::path::Path) -> bool {
+/// ones, and what the pipeline caches hold of the old ones is no use. `Err`: there is one, and it can't be read now.
+pub fn current(path: &std::path::Path) -> std::io::Result<bool> {
     let mut h = [0u8; 16];
-    std::fs::File::open(path).and_then(|mut f| f.read_exact(&mut h)).is_ok() && &h[..8] == MAGIC && h[8..16] == VERSION.to_le_bytes()
+    match again(|| std::fs::File::open(path).and_then(|mut f| f.read_exact(&mut h))) {
+        Ok(()) => Ok(&h[..8] == MAGIC && h[8..16] == VERSION.to_le_bytes()),
+        Err(e) if matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::UnexpectedEof) => Ok(false),
+        Err(e) => Err(e),
+    }
 }
 
 impl Translations {
     pub fn open(path: PathBuf, o: &Options) -> Translations {
         // (Most of the file is wanted within seconds, in no order, by sixteen threads: on a disk that has other work, or one that turns, that takes a minute, front to back a few seconds.
         // So it is read once like that, for the system to keep.)
-        if current(&path) {
+        if current(&path).is_ok_and(|c| c) {
             let path = path.clone();
             let ahead = move || {
                 let Ok(mut f) = std::fs::File::open(&path) else { return };
@@ -110,20 +126,10 @@ impl Translations {
         head[..8].copy_from_slice(MAGIC);
         head[8..16].copy_from_slice(&VERSION.to_le_bytes());
         head[16..24].copy_from_slice(&o.fingerprint().to_le_bytes());
-        let mut tries = 0;
-        let kept = loop {
-            match Kept::read(&path, &head) {
-                Ok(k) => break k,
-                Err(_) if tries < 10 => {
-                    tries += 1;
-                    std::thread::sleep(std::time::Duration::from_millis(30));
-                }
-                Err(e) => {
-                    gpu::say(1, &format!("the kept translations can't be read now ({e}): they are made anew, the file stays"));
-                    break Kept { unread: true, ..Kept::default() };
-                }
-            }
-        };
+        let kept = again(|| Kept::read(&path, &head)).unwrap_or_else(|e| {
+            gpu::say(1, &format!("the kept translations can't be read now ({e}): they are made anew, the file stays"));
+            Kept { unread: true, ..Kept::default() }
+        });
         Translations { path, head, kept: RwLock::new(kept), new: Mutex::default(), saving: Mutex::default(), options: o.fingerprint(), counts: Default::default() }
     }
 

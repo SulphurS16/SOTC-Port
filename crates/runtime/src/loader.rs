@@ -80,7 +80,7 @@ fn prot_from_flags(flags: u32) -> u32 {
 
 /// Loads (maps and copies) a module without relocating it.
 pub fn load(path: &Path, is_main: bool) -> Result<Arc<LoadedModule>, String> {
-    let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let bytes = sotc_config::files::again(|| std::fs::read(path)).map_err(|e| format!("{}: {e}", path.display()))?;
     let m = Module::parse(bytes).map_err(|e| format!("{}: {e}", path.display()))?;
     let dynamic = m.dynamic().map_err(|e| format!("{}: {e}", path.display()))?;
     let image_size = m.image_span(PAGE);

@@ -24,35 +24,31 @@ enum Goes {
     Keeps,
     /// So much of the way is gone.
     Takes,
-    /// So much is added.
-    Adds,
     /// So much is added to something that keeps this share of itself.
     Pulls(f32),
-    /// So much of the way is gone, and what was gone counts as speed from then on: a spring. Its pull is this by the square of a frame's length.
-    Springs,
     /// The half of gravity's way in a frame, where the speed is changed first: what falls gets ahead of its true way by half a step's speed for each second it
     /// falls, a jump is lower by as much. The rest of the console's step is added.
     Half,
+    /// The game's own number: what uses it goes in the console's steps.
+    Steps,
 }
 use Goes::*;
+/// The code in the hanging that reads: how much of his front's direction stays and how much of the new one comes; what draws his legs into line with his body; how much of the way out
+/// of a wall is taken.
+const FRONT: [u32; 2] = [0x6578c6, 0x6578ce];
+const LINE: u32 = 0x657390;
+const OUT: u32 = 0x656b1f;
 
 /// (The code from..to, the constant it reads, its value, what it does.)
 const PLACES: &[(u32, u32, u64, f32, Goes)] = &[
     // Falling and jumping (0x646520): gravity; and what is left of the speed over 5 m/s where the way down touches something.
     (0x64683a, 0x646842, 0x126e504, 0.5, Half),
     (0x647341, 0x647349, 0x126e52c, 0.9, Keeps),
-    // Hanging from a grip (0x655bc0): the body's speed (`dangle` has more to say about it), the legs' (less where they touch), what the legs give the body and what draws them
-    // into line, the way back out of a wall (which doesn't count as speed), the way the front turns.
-    (0x656431, 0x656439, 0x126ebe0, 0.95, Keeps),
-    (0x656439, 0x656441, 0x126eb94, 0.95, Keeps),
-    (0x6574ce, 0x6574d6, 0x126ebb4, 0.9, Keeps),
-    (0x6574d8, 0x6574e0, 0x126eb94, 0.95, Keeps),
-    (0x65757c, 0x657584, 0x126ebb8, 0.03, Adds),
-    (0x6575c0, 0x6575c8, 0x126ebb8, 0.03, Adds),
-    (0x657390, 0x657398, 0x126ebb0, -0.5, Springs),
-    (0x656b1f, 0x656b27, 0x126eba0, 0.5, Takes),
-    (0x6578c6, 0x6578ce, 0x126ebc0, 0.8, Keeps),
-    (0x6578ce, 0x6578d6, 0x126ebc4, 0.2, Takes),
+    // Hanging from a grip (0x655bc0, `dangle`): the way his front turns; and two that act once a call whatever its length, which frames between two steps leave out.
+    (FRONT[0], 0x6578ce, 0x126ebc0, 0.8, Keeps),
+    (FRONT[1], 0x6578d6, 0x126ebc4, 0.2, Takes),
+    (LINE, 0x657398, 0x126ebb0, -0.5, Steps),
+    (OUT, 0x656b27, 0x126eba0, 0.5, Steps),
     // The scabbard on Wander's hip, a pendulum of its own (0x748d70): what it keeps of its speed, and the pull to where it belongs. (Where it touched something it has
     // no speed and goes by the pull alone, a thirtieth of a second's way each frame: that comes right with the pull.)
     (0x7494cc, 0x7494d4, 0x127fa10, 0.85, Keeps),
@@ -64,8 +60,6 @@ const PLACES: &[(u32, u32, u64, f32, Goes)] = &[
 
 /// Our slots: the address of each, the game's own number and what it does, the code that reads it.
 static SLOTS: Mutex<Vec<(u64, [f32; 4], Goes, u32)>> = Mutex::new(Vec::new());
-/// The places in `PLACES` that keep the speed of a hanging body.
-const BODY: [u32; 2] = [0x656431, 0x656439];
 /// `native shares 0|1`, `SOTC_SHARES=0`: the game's way, a share a frame.
 static ON: AtomicBool = AtomicBool::new(true);
 /// The frame's length in the console's (1/60 s), as `f32` bits.
@@ -75,7 +69,7 @@ static CALLS: [AtomicU32; 2] = [const { AtomicU32::new(0) }; 2];
 /// Of the hanging since the last look: its time, how far his body and his legs swung in it (their speeds, 0xdf0 and 0xe20 of the character, over time), the fastest.
 static SWUNG: Mutex<[f32; 4]> = Mutex::new([0.0; 4]);
 /// Each frame of it: the frame's number and length, his body's place seen from the grip (0xde0 less where the grip is, 0x5f5b70 of 0xc0), his legs' from his body (0xe00), how
-/// fast body and legs are, whether he was pushed in it.
+/// fast body and legs are, whether he was pushed in it (1 or -1: to which side).
 static HANGS: Mutex<Vec<[f32; 11]>> = Mutex::new(Vec::new());
 /// `native shares push 0|1`: while he hangs, the same push to body and legs every so often (a test: how it dies away at each rate). The time since the last.
 pub static PUSH: AtomicBool = AtomicBool::new(false);
@@ -132,12 +126,10 @@ fn of(v: f32, goes: Goes, k: f32) -> f32 {
     match goes {
         Keeps => v.max(0.0).powf(k),
         Takes => 1.0 - (1.0 - v).max(0.0).powf(k),
-        Adds => v * k,
         Pulls(keeps) => v * (1.0 - keeps.powf(k)) / (1.0 - keeps),
-        // (Longer frames than the console's: no more than twice the way in twice the time, or it would swing up.)
-        Springs => v * k * k.min(1.0),
         // (v x step^2 in the game; the way the console's step would have gone further: step x (the console's step - step).)
         Half => v * (2.0 / k.max(0.02) - 1.0),
+        Steps => v,
     }
 }
 
@@ -182,89 +174,154 @@ fn by_rate(keeps: f32, k: f32) -> (f32, f32) {
     (keep, keeps * (1.0 - keep) / (keep * (1.0 - keeps)))
 }
 
-/// Hanging from a grip, what can't be told by a number in the code: something in the way of his body keeps so much of its way a frame (the row of numbers that belongs to
-/// the way he moves, +0x18). And touching a wall his body goes a share (+0xe98 of the character, worked out at the end of the frame before) of the way to where the wall
-/// has it, the rest of its own way being left: a spring and a brake in one number. The spring's part goes by the square of a frame's length; the brake it would then lack is
-/// put on what the body keeps of its speed.
-extern "sysv64" fn dangle(a: f32, step: f32, inverse: f32, who: u64, b: u64, c: u64, d: u64, e: u64, g: u64) {
+/// Hanging, as the game's last step left it.
+struct Hang {
+    this: u64,
+    /// Where his body and his legs are, in the world, at the last step's own time.
+    at: [[f32; 3]; 2],
+    /// The two seen from the grip, at the step before and at the last.
+    seen: [[[f32; 3]; 2]; 2],
+    /// What the character was left with: another place in it was put there by the game, and all begins anew.
+    left: [[f32; 3]; 2],
+    /// Where the grip was in the last frame, and how much of a step has gone by since the last one.
+    grip: [f32; 3],
+    gone: f32,
+}
+static HANG: Mutex<Option<Hang>> = Mutex::new(None);
+/// Where the character has his body and his legs.
+const AT: [u64; 2] = [0xde0, 0xe00];
+
+/// Hanging from a grip (0x655bc0), body and legs each on a rope of its own: speeds that keep a share a frame, a pull that draws the legs into line so strongly that a step hardly
+/// resolves it, a wall that draws and brakes at once. No scaling of single numbers gives the swing of sixty frames a second at another rate (tried until 2026-12-24: at 250 he swung
+/// twice as fast). So the game's own function takes sixty steps a second with its own numbers, each with the grip where it was when the step was due, and every frame shows the way
+/// from one step to the next, seen from the grip, which moves with what he hangs on. At sixty frames a second and fewer it is the game's way.
+extern "sysv64" fn dangle(share: f32, step: f32, inverse: f32, who: u64, b: u64, c: u64, d: u64, e: u64, g: u64) {
     let Some(f) = own::dangle() else { return };
     CALLS[1].fetch_add(1, Relaxed);
     let k = f32::from_bits(FRAMES.load(Relaxed));
-    // SAFETY: the game's character and its row of numbers, found as the function itself finds them (0x655c04 to 0x655c80); put back after it.
+    // SAFETY: the game's character, found as the function itself finds it; places in it as the function uses them (ENGINE.md, "What hangs, swings and touches").
     unsafe {
         let find: extern "sysv64" fn(u64) -> u64 = std::mem::transmute(crate::native::patch::base() + 0x611510);
+        let place: extern "sysv64" fn(*mut [f32; 4], u64) = std::mem::transmute(crate::native::patch::base() + 0x5f5b70);
         let this = find(who);
-        let fast = |at: u64| rd::<[f32; 3]>(this + at).iter().map(|v| v * v).sum::<f32>().sqrt();
-        {
-            let (body, legs) = (fast(0xdf0), fast(0xe20));
-            let mut s = SWUNG.lock();
-            if body.is_finite() && legs.is_finite() {
-                *s = [s[0] + step, s[1] + body * step, s[2] + legs * step, s[3].max(body).max(legs)];
-            }
-            let place: extern "sysv64" fn(*mut [f32; 4], u64) = std::mem::transmute(crate::native::patch::base() + 0x5f5b70);
-            let mut grip = [0.0f32; 4];
+        let holds = || rd::<u8>(this + 0x140) != 0;
+        let mut grip = [0.0f32; 4];
+        if holds() {
             place(&mut grip, this + 0xc0);
-            let (b, l) = (rd::<[f32; 3]>(this + 0xde0), rd::<[f32; 3]>(this + 0xe00));
-            static SINCE: Mutex<(f32, f32)> = Mutex::new((0.0, 1.0));
-            let pushed = PUSH.load(Relaxed) && {
-                let mut since = SINCE.lock();
-                since.0 += step;
-                let now = since.0 >= PUSHED_EVERY;
-                if now {
-                    // (To one side and the other in turns.)
-                    *since = (0.0, -since.1);
-                    for at in [0xdf0, 0xe20] {
-                        let v: [f32; 3] = rd(this + at);
-                        wr(this + at, [v[0] + 2.5 * since.1, v[1], v[2] + 1.5 * since.1]);
-                    }
-                }
-                now
-            };
-            let mut h = HANGS.lock();
-            if h.len() < 100_000 {
-                h.push([crate::native::hung::FRAME.load(Relaxed) as f32, step, b[0] - grip[0], b[1] - grip[1], b[2] - grip[2], l[0] - b[0], l[1] - b[1], l[2] - b[2], body, legs, pushed as u8 as f32]);
+        }
+        let grip = [grip[0], grip[1], grip[2]];
+        record(this, step, grip);
+        let mut hang = HANG.lock();
+        if k > 0.98 || !holds() {
+            *hang = None;
+            return f(share, step, inverse, who, b, c, d, e, g);
+        }
+        let there: [[f32; 3]; 2] = AT.map(|o| rd(this + o));
+        let far = |a: [f32; 3], b: [f32; 3]| (0..3).map(|i| (a[i] - b[i]).powi(2)).sum::<f32>().sqrt();
+        let mut h = hang.take().filter(|h| h.this == this && h.left == there && far(h.grip, grip) < 2.0).unwrap_or_else(|| {
+            // (He begins with his legs where his body is: the first step at once, which has them hang.)
+            let seen = there.map(|p| less(p, grip));
+            Hang { this, at: there, seen: [seen; 2], left: there, grip, gone: 1.0 }
+        });
+        h.gone += k;
+        // (What the function works out from one frame to the next: his middle and its speed, his own speed.)
+        let frames: [(u64, [u8; 16]); 3] = [0xe10, 0xe30, 0x30].map(|o| (o, rd(this + o)));
+        if h.gone >= 1.0 {
+            h.gone = (h.gone - 1.0).min(0.999);
+            // The grip when this step was due: so much of this frame's way back.
+            let due = between(grip, h.grip, (h.gone / k).min(1.0));
+            let since = less(grip, due);
+            for (o, p) in AT.iter().zip(h.at) {
+                wr(this + o, plus(p, since));
+            }
+            let front = FRONT.map(slot);
+            let kept = front.map(|s| if s != 0 { rd::<f32>(s) } else { 0.0 });
+            for (s, v) in front.iter().zip([1.0f32, 0.0]).filter(|x| *x.0 != 0) {
+                wr(*s, v);
+            }
+            FRAMES.store(1.0f32.to_bits(), Relaxed);
+            f(0.0, step / k, inverse * k, who, b, c, d, e, g);
+            FRAMES.store(k.to_bits(), Relaxed);
+            for (s, v) in front.iter().zip(kept).filter(|x| *x.0 != 0) {
+                wr(*s, v);
+            }
+            if !holds() {
+                // (He lets go, or was thrown off.)
+                return;
+            }
+            h.at = AT.map(|o| less(rd(this + o), since));
+            h.seen = [h.seen[1], h.at.map(|p| less(p, due))];
+            for (o, v) in frames {
+                wr(this + o, v);
             }
         }
-        let row = if k == 1.0 { 0 } else { row(this, 0x28, 0x30, 0x5d0) };
-        if row == 0 {
-            return f(a, step, inverse, who, b, c, d, e, g);
+        // This frame's picture: the function once more, for no time, with what would move him left out; then the last step's speeds, wall and girth again.
+        let state: ([[u8; 16]; 2], [u8; 0x69]) = ([rd(this + 0xdf0), rd(this + 0xe20)], rd(this + 0xe50));
+        for i in 0..2 {
+            wr(this + AT[i], plus(between(h.seen[0][i], h.seen[1][i], h.gone), grip));
         }
-        let blocked: f32 = rd(row + 0x18);
-        wr(row + 0x18, of(blocked, Keeps, k));
-        let wall: f32 = rd(this + 0xe98);
-        let mut kept = None;
-        if wall > 0.0 && wall < 1.0 {
-            let spring = of(wall, Springs, k).min(of(wall, Takes, k));
-            wr(this + 0xe98, spring);
-            // (The two slots that hold what the body keeps, for this call.)
-            let brake = of(1.0 - wall, Keeps, k) / (1.0 - spring);
-            let l: Vec<(u64, [f32; 4])> = SLOTS.lock().iter().filter(|s| s.3 == BODY[0] || s.3 == BODY[1]).map(|s| (s.0, rd(s.0))).collect();
-            l.iter().for_each(|(slot, v)| wr(*slot, v.map(|v| v * brake)));
-            kept = Some(l);
+        wr(this + 0xe98, 0.0f32);
+        let still = [LINE, OUT].map(slot);
+        let kept = still.map(|s| if s != 0 { rd::<f32>(s) } else { 0.0 });
+        still.iter().filter(|s| **s != 0).for_each(|s| wr(*s, 0.0f32));
+        f(share, 0.0, inverse, who, b, c, d, e, g);
+        for (s, v) in still.iter().zip(kept).filter(|x| *x.0 != 0) {
+            wr(*s, v);
         }
-        f(a, step, inverse, who, b, c, d, e, g);
-        wr(row + 0x18, blocked);
-        for (slot, v) in kept.into_iter().flatten() {
-            wr(slot, v);
+        if !holds() {
+            return;
         }
+        (wr(this + 0xdf0, state.0[0]), wr(this + 0xe20, state.0[1]), wr(this + 0xe50, state.1));
+        h.left = AT.map(|o| rd(this + o));
+        h.grip = grip;
+        *hang = Some(h);
     }
 }
-/// The row of numbers of a character's way of moving: named by its descriptor (a table and a number in 12 bits), or the character's own.
-unsafe fn row(this: u64, table: u64, number: u64, other: u64) -> u64 {
+fn less(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [0, 1, 2].map(|i| a[i] - b[i])
+}
+fn plus(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [0, 1, 2].map(|i| a[i] + b[i])
+}
+fn between(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
+    [0, 1, 2].map(|i| a[i] + (b[i] - a[i]) * t)
+}
+/// The slot that the code at `lo` reads (0: it isn't changed).
+fn slot(lo: u32) -> u64 {
+    SLOTS.lock().iter().find(|s| s.3 == lo).map_or(0, |s| s.0)
+}
+
+/// For `native shares tell` and `native shares push`: how he hangs at the beginning of a frame; the push.
+unsafe fn record(this: u64, step: f32, grip: [f32; 3]) {
     // SAFETY: the caller's.
     unsafe {
-        let way: u64 = rd(this + 0x260);
-        let l: u64 = rd(way + table);
-        let t: u64 = if l != 0 { rd(l) } else { 0 };
-        if t != 0 && t != rd::<u64>(crate::native::patch::base() + 0x1606d58) && rd::<u64>(t + 0x28) != 0 {
-            let n = (rd::<u32>(way + number) >> 0x12 & 0xfff) as i64;
-            let size: i32 = rd(rd::<u64>(t + 0x10) + 0x18);
-            let row = (rd::<u64>(t + 0x20) as i64 + n * size as i64) as u64;
-            if row != 0 {
-                return row;
+        let fast = |at: u64| rd::<[f32; 3]>(this + at).iter().map(|v| v * v).sum::<f32>().sqrt();
+        let (body, legs) = (fast(0xdf0), fast(0xe20));
+        let mut s = SWUNG.lock();
+        if body.is_finite() && legs.is_finite() {
+            *s = [s[0] + step, s[1] + body * step, s[2] + legs * step, s[3].max(body).max(legs)];
+        }
+        let (b, l) = (rd::<[f32; 3]>(this + AT[0]), rd::<[f32; 3]>(this + AT[1]));
+        static SINCE: Mutex<(f32, f32)> = Mutex::new((0.0, 1.0));
+        let mut pushed = 0.0;
+        if PUSH.load(Relaxed) {
+            let mut since = SINCE.lock();
+            since.0 += step;
+            if since.0 >= PUSHED_EVERY {
+                // (To one side and the other in turns.)
+                *since = (0.0, -since.1);
+                for at in [0xdf0, 0xe20] {
+                    let v: [f32; 3] = rd(this + at);
+                    wr(this + at, [v[0] + 2.5 * since.1, v[1], v[2] + 1.5 * since.1]);
+                }
+                pushed = since.1;
             }
         }
-        rd(this + other)
+        let mut h = HANGS.lock();
+        if h.len() < 100_000 {
+            let (b, l) = (less(b, grip), less(l, b));
+            h.push([crate::native::hung::FRAME.load(Relaxed) as f32, step, b[0], b[1], b[2], l[0], l[1], l[2], body, legs, pushed]);
+        }
     }
 }
 
@@ -303,26 +360,6 @@ mod tests {
         for hz in [30.0, 120.0, 240.0, 1000.0] {
             let (h, l) = jump(hz);
             assert!((h - high).abs() < 0.015 && (l - long).abs() < 0.03, "{hz}: {h} for {l} s, not {high} for {long}");
-        }
-    }
-
-    /// Something drawn to a place by a share of the way a frame, its speed taken from its places, with a brake: swings alike at any rate.
-    #[test]
-    fn drawn() {
-        let run = |hz: f32| {
-            let k = 60.0 / hz;
-            let (wall, keep) = (0.02f32, of(0.95, Keeps, k));
-            let spring = of(wall, Springs, k).min(of(wall, Takes, k));
-            let keep = keep * of(1.0 - wall, Keeps, k) / (1.0 - spring);
-            let (mut x, mut way) = (1.0f32, 0.0f32);
-            (0..(hz * 0.5) as i32).map(|_| { way = way * keep; way = -x * spring + way * (1.0 - spring); x += way; x }).step_by((hz / 60.0) as usize).collect::<Vec<_>>()
-        };
-        // (How far it swings through, and after how many sixtieths of a second.)
-        let low = |hz: f32| run(hz).into_iter().enumerate().fold((0, 1.0f32), |l, (i, x)| if x < l.1 { (i, x) } else { l });
-        let (at, deep) = low(60.0);
-        for hz in [120.0, 240.0, 960.0] {
-            let (i, d) = low(hz);
-            assert!((d - deep).abs() < 0.02 && (i as i32 - at as i32).abs() <= 2, "{hz}: {d} after {i}, not {deep} after {at}");
         }
     }
 

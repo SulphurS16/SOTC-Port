@@ -36,13 +36,9 @@ impl KvFile {
         KvFile { lines: text.lines().map(|l| l.trim_end_matches('\r').to_string()).collect() }
     }
 
-    /// The file's lines, or an empty file if it does not exist.
+    /// The file's lines, or an empty file if it does not exist. `Err`: it is there and can't be read now.
     pub fn load(path: &Path) -> std::io::Result<KvFile> {
-        match std::fs::read_to_string(path) {
-            Ok(t) => Ok(KvFile::parse(&t)),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(KvFile::default()),
-            Err(e) => Err(e),
-        }
+        Ok(crate::files::read_text(path)?.map(|t| KvFile::parse(&t)).unwrap_or_default())
     }
 
     /// Setting lines in file order: (line index, lower-case name, raw value).
@@ -102,11 +98,11 @@ pub fn write_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
     tmp.push(".tmp");
     let tmp = std::path::PathBuf::from(tmp);
     {
-        let mut f = std::fs::File::create(&tmp)?;
+        let mut f = crate::files::again(|| std::fs::File::create(&tmp))?;
         f.write_all(data)?;
         f.sync_all()?;
     }
-    std::fs::rename(&tmp, path)
+    crate::files::again(|| std::fs::rename(&tmp, path))
 }
 
 #[cfg(test)]

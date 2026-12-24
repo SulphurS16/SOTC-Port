@@ -17,7 +17,14 @@ pub fn param_sfo() -> &'static HashMap<String, SfoValue> {
             crate::warn!("param.sfo not found");
             return HashMap::new();
         };
-        let Ok(b) = std::fs::read(&p) else { return HashMap::new() };
+        // (Its number names the folder of the saves: a file that is refused for a moment is asked for again.)
+        let b = match sotc_config::files::read(&p) {
+            Ok(b) => b.unwrap_or_default(),
+            Err(e) => {
+                crate::warn!("param.sfo can't be read: {e}");
+                return HashMap::new();
+            }
+        };
         let Some(m) = parse_sfo(&b) else {
             crate::warn!("param.sfo has a bad header");
             return HashMap::new();

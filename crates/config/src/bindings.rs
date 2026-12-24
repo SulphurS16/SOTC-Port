@@ -584,13 +584,13 @@ impl Bindings {
         (b, errs)
     }
 
-    pub fn load(path: &Path) -> (Bindings, Vec<String>) {
+    /// The bindings in `path` (the defaults if there is none) and what in it wasn't understood. `Err`: it is there and can't be read now, and must not be written over.
+    pub fn load(path: &Path) -> std::io::Result<(Bindings, Vec<String>)> {
         let defaults = Bindings::default();
-        match std::fs::read_to_string(path) {
-            Ok(t) => Bindings::parse(&t, Some(&defaults)),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (defaults, Vec::new()),
-            Err(e) => (defaults, vec![format!("{}: {e}", path.display())]),
-        }
+        Ok(match crate::files::read_text(path)? {
+            Some(t) => Bindings::parse(&t, Some(&defaults)),
+            None => (defaults, Vec::new()),
+        })
     }
 
     pub fn inputs(&self, c: Control) -> &[Input] {

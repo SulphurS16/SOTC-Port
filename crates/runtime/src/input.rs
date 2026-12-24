@@ -368,7 +368,9 @@ pub fn bindings() -> std::sync::Arc<Bindings> {
 /// in safe mode).
 pub fn set_bindings(b: Bindings) {
     crate::window::RELEASE_KEY.store(b.release_key as u32, std::sync::atomic::Ordering::Relaxed);
-    if !crate::config::safe_mode() && !crate::testrun::keeps_settings() {
+    if UNREAD.load(std::sync::atomic::Ordering::Relaxed) {
+        crate::achievements::notice("Your keys can't be saved this time", "input.txt could not be read at the start");
+    } else if !crate::config::safe_mode() && !crate::testrun::keeps_settings() {
         if let Some(p) = crate::config::try_paths() {
             if let Err(e) = b.save(&p.input_file()) {
                 crate::warn!("input: saving {}: {e}", p.input_file().display());
@@ -388,6 +390,9 @@ fn settings() -> std::sync::Arc<Bindings> {
     LOADED.get_or_init(|| std::sync::Arc::new(loaded().clone())).clone()
 }
 
+/// input.txt is there and couldn't be read at the start: the default keys count for this time, and nothing is written over the player's.
+static UNREAD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// The keyboard and mouse bindings: input.txt over the defaults (safe mode:
 /// the defaults, the file left alone).
 fn loaded() -> &'static Bindings {
@@ -396,17 +401,25 @@ fn loaded() -> &'static Bindings {
         let s = match crate::config::try_paths() {
             Some(p) if !crate::config::safe_mode() => {
                 let path = p.input_file();
-                if !path.exists() {
+                if !sotc_config::files::there(&path) {
                     let _ = std::fs::create_dir_all(&p.user);
                     if let Err(e) = std::fs::write(&path, sotc_config::bindings::DEFAULTS.replace('\n', "\r\n")) {
                         crate::warn!("could not write {}: {e}", path.display());
                     }
                 }
-                let (b, errs) = Bindings::load(&path);
-                for e in errs {
-                    crate::warn!("{e} (that line ignored)");
+                match Bindings::load(&path) {
+                    Ok((b, errs)) => {
+                        for e in errs {
+                            crate::warn!("{e} (that line ignored)");
+                        }
+                        b
+                    }
+                    Err(e) => {
+                        crate::warn!("{} can't be read now ({e}): the default keys this time, and nothing is written there", path.display());
+                        UNREAD.store(true, std::sync::atomic::Ordering::Relaxed);
+                        Bindings::default()
+                    }
                 }
-                b
             }
             _ => Bindings::default(),
         };

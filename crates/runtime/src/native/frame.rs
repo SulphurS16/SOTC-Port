@@ -266,7 +266,7 @@ fn pace() {
     let least = super::room::least_apart(share as usize - 1, display()).as_secs_f64();
     // (Under V-Sync the display's step paces the frames: `latency::paced`.)
     let every = limit().filter(|_| share > 1 || !super::latency::paced()).map_or(0.0, |rate| share as f64 / rate).max(least);
-    if every <= 0.0 {
+    if every <= 0.0 || super::hold::loading() {
         *NEXT.lock() = None;
         return;
     }

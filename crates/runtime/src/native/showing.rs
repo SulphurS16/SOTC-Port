@@ -61,11 +61,18 @@ pub(super) fn games_hdr() -> bool {
 /// `native hdr ten|linear|off`: the window's pictures go through that kind of HDR and back, to look at the way there without such a display.
 pub(super) static THROUGH: Mutex<Option<Out>> = Mutex::new(None);
 
+/// The power the game's own "Screen Brightness" puts every colour to on its way to the display (`hle::libs::videoout::GAMMA`); 1: none.
+fn bend() -> f32 {
+    let gamma = f32::from_bits(crate::hle::libs::videoout::GAMMA.load(Relaxed));
+    if (gamma - 1.0).abs() < 0.004 { 1.0 } else { gamma }
+}
+
 /// The finished picture as whoever gets it takes it (`programs/hdr.comp`), in an image of ours; None: it is that already. `hdr`: it comes as HDR10; `who`: 0 the window,
 /// 1 a screenshot, 2 and 3 the way through and back (`THROUGH`).
 pub(super) fn converted(c: &mut Commands, picture: &Arc<Image>, hdr: bool, out: Out, who: usize) -> Option<Arc<Image>> {
     static PASS: [Mutex<Option<Option<Pass>>>; 4] = [const { Mutex::new(None) }; 4];
-    if (hdr, out) == (false, Out::Plain) || (hdr, out) == (true, Out::Hdr10) {
+    let bend = if who == 3 { 1.0 } else { bend() };
+    if bend == 1.0 && ((hdr, out) == (false, Out::Plain) || (hdr, out) == (true, Out::Hdr10)) {
         return None;
     }
     let mut p = PASS[who].lock();
@@ -75,7 +82,7 @@ pub(super) fn converted(c: &mut Commands, picture: &Arc<Image>, hdr: bool, out: 
     c.buffers(Access::All, Access::Storage);
     c.barriers();
     let white = crate::picture::hdr_white();
-    c.compute(&p.pipeline, &[from, to.1, w, h, white.to_bits(), hdr as u32, match out { Out::Plain => 0, Out::Hdr10 => 1, Out::Linear => 2 }], w.div_ceil(8), h.div_ceil(8), 1);
+    c.compute(&p.pipeline, &[from, to.1, w, h, white.to_bits(), hdr as u32, match out { Out::Plain => 0, Out::Hdr10 => 1, Out::Linear => 2 }, bend.to_bits()], w.div_ceil(8), h.div_ceil(8), 1);
     c.buffers(Access::Storage, Access::CopyFrom);
     c.barriers();
     Some(to.0)

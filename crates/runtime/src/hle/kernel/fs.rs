@@ -9,6 +9,7 @@ use super::{posix_ret, sce};
 use crate::hle::{Registry, cstr};
 use crate::{reg, sysv};
 use parking_lot::{Mutex, RwLock};
+use sotc_config::files::{again, patiently, there};
 use std::fs::{File, OpenOptions};
 use std::os::windows::fs::FileExt;
 use std::path::{Path, PathBuf};
@@ -84,7 +85,7 @@ pub fn resolve(guest: &str) -> Option<Resolved> {
 
 /// Host path for reading (first existing layer).
 pub fn host_path_existing(guest: &str) -> Option<PathBuf> {
-    resolve(guest)?.candidates.into_iter().find(|p| p.exists())
+    resolve(guest)?.candidates.into_iter().find(|p| there(p))
 }
 
 // ---------------------------------------------------------------------------
@@ -166,7 +167,7 @@ pub fn vfs_open(path: &str, flags: i32, _mode: u32) -> i32 {
     // (SOTC_TRACE_OPENS=1: every guest open with its path and host file.)
     static TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if *TRACE.get_or_init(|| std::env::var_os("SOTC_TRACE_OPENS").is_some()) {
-        let host = resolve(path).and_then(|r| r.candidates.into_iter().find(|p| p.exists()));
+        let host = resolve(path).and_then(|r| r.candidates.into_iter().find(|p| there(p)));
         crate::info!("open '{path}' flags {flags:#x} -> {}", host.map_or("(none)".to_string(), |p| p.display().to_string()));
     }
     let Some(r) = resolve(path) else {
@@ -174,7 +175,7 @@ pub fn vfs_open(path: &str, flags: i32, _mode: u32) -> i32 {
         return sce(ENOENT);
     };
     let wants_write = flags & O_ACCMODE != 0 || flags & (O_CREAT | O_TRUNC | O_APPEND) != 0;
-    let existing = r.candidates.iter().find(|p| p.exists()).cloned();
+    let existing = r.candidates.iter().find(|p| there(p)).cloned();
     if wants_write && !r.writable {
         crate::warn!("open '{path}' for writing on read-only mount");
         return sce(EROFS);
@@ -218,7 +219,7 @@ pub fn vfs_open(path: &str, flags: i32, _mode: u32) -> i32 {
     if flags & O_TRUNC != 0 {
         oo.truncate(true);
     }
-    match oo.open(&host) {
+    match again(|| oo.open(&host)) {
         Ok(f) => {
             let pos = if flags & O_APPEND != 0 { f.metadata().map(|m| m.len()).unwrap_or(0) } else { 0 };
             let fd = alloc_fd(Fd { kind: Kind::File { file: f, writable: wants_write }, pos: Mutex::new(pos), path: path.to_string() });
@@ -257,7 +258,7 @@ pub(super) fn guest_read(file: &File, buf: &mut [u8], off: u64) -> std::io::Resu
     static LOGGED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
     let mut tries = 0;
     loop {
-        match file.seek_read(buf, off) {
+        match patiently(|| file.seek_read(buf, off)) {
             Err(e) if e.raw_os_error() == Some(ERROR_NOACCESS) && tries < 16 => {
                 tries += 1;
                 // (Pages of the renderer's that went back to the system once their pixels were on the card.)
@@ -305,7 +306,7 @@ pub fn copy_to_guest(buf: &mut [u8], from: &[u8]) {
 pub fn read_whole(file: &File, buf: &mut [u8], off: u64) -> bool {
     let mut done = 0;
     while done < buf.len() {
-        match file.seek_read(&mut buf[done..], off + done as u64) {
+        match patiently(|| file.seek_read(&mut buf[done..], off + done as u64)) {
             Ok(n) if n > 0 => done += n,
             _ => return false,
         }
