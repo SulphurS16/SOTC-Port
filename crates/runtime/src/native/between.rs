@@ -202,7 +202,7 @@ impl Again for Which {
     }
     // (An upscaler in the smoothing's place.)
     fn anew(&self, code: u64) -> bool {
-        code == super::taa::PROGRAM
+        code == super::taa::PROGRAM || super::rays::RESOLVES.contains(&code) || super::rays::AMBIENT.contains(&code)
     }
 }
 
@@ -350,6 +350,10 @@ extern "sysv64" fn skinned(model: u64) {
 /// A model whose corners the processor makes takes this frame's (`0x3deca0`: cloth): +0xF0 fifteen streams, 1 the places, 10 the places
 /// before; +0x168 how many corners, +0x16C how many indices.
 extern "sysv64" fn cloth(model: u64, b: u64, c: u64) {
+    if super::rays::on() {
+        // SAFETY: as below.
+        super::rays::moves(unsafe { rd::<u64>(model + 0xF8) });
+    }
     if on() {
         // SAFETY: the engine's model, before its own code hands the streams on.
         let (n, now, before) = unsafe { (rd::<[u32; 2]>(model + 0x168), rd::<u64>(model + 0xF8), rd::<u64>(model + 0x140)) };

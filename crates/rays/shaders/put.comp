@@ -1,0 +1,55 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+// What was found, into an image of the engine's, whatever the sizes: shadows into its first channel where they are darker, the occlusion into its fourth. Where the picture
+// shows something the triangles don't have (grass, leaves, fur) the engine's own occlusion stays; and on the ground between the blades where it is darker: rays know nothing
+// of what is right beside it.
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(push_constant) uniform Job {
+    Frame f;
+    uint from;      // the value, and beside it how much of what is around the triangles have
+    uint now;       // of this frame's rays the second channel: whether they have what the picture shows
+    uint depth;     // how far along the view everything is, at that size
+    uint every;     // of `from`: 1, or 2 for a quarter of the points
+    uvec2 size;     // of the image (pairs lie at multiples of eight bytes)
+    uint to;
+    uint shadows;
+    uint plain;     // 1: as it is, whatever the picture shows (for development)
+} j;
+void main() {
+    ivec2 q = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(q, ivec2(j.size)))) return;
+    Frame f = j.f;
+    ivec2 size = ivec2((f.size + j.every - 1u) / j.every);
+    vec2 v = vec2(0.0);
+    ivec2 mine = q;
+    if (size == ivec2(j.size)) {
+        v = imageLoad(stores[j.from], q).rg;
+    } else {
+        // Between four points, by how near they are and how close to this pixel's depth.
+        vec2 part = (vec2(q) + 0.5) / vec2(j.size);
+        ivec2 p = min(ivec2(part * vec2(f.size)), ivec2(f.size) - 1);
+        float z = far_of(f, depth_at(f, p)), sum = 0.0;
+        vec2 at = part * vec2(size) - 0.5;
+        ivec2 a = ivec2(floor(at));
+        vec2 r = at - vec2(a);
+        for (int k = 0; k < 4; k++) {
+            ivec2 o = ivec2(k & 1, k >> 1), t = clamp(a + o, ivec2(0), size - 1);
+            float w = (o.x == 1 ? r.x : 1.0 - r.x) * (o.y == 1 ? r.y : 1.0 - r.y) + 1e-3;
+            w /= 1e-2 + abs(imageLoad(stores[j.depth], t).r - z) / z;
+            v += w * imageLoad(stores[j.from], t).rg;
+            sum += w;
+        }
+        v /= sum;
+        mine = clamp(ivec2(part * vec2(size)), ivec2(0), size - 1);
+    }
+    vec4 c = imageLoad(stores[j.to], q);
+    if (j.shadows != 0u) {
+        c.r = min(c.r, v.x);
+    } else if (j.plain != 0u) {
+        c.a = v.x;
+    } else if (imageLoad(stores[j.now], mine).g > 0.5) {
+        c.a = mix(min(v.x, c.a), v.x, smoothstep(0.6, 0.95, v.y));
+    }
+    imageStore(stores[j.to], q, c);
+}

@@ -1,0 +1,42 @@
+// How a picture is seen, for the rays (`Camera` in crates/rays/shaders/common.glsl), out of the block of the view the engine's own programs read (ENGINE.md, "The camera in
+// a frame's constants"), and what is kept of it for the next frame's. On the card, since the block is only right there: a picture between two frames has another one.
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference_uvec2 : require
+layout(local_size_x = 1) in;
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer View { vec4 r[176]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) writeonly buffer Camera { vec4 world[3], back[3], lens, before, light; vec2 shift; uint fresh, pad; };
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer Last { vec4 view[3], lens; uint there, pad[3]; };
+layout(push_constant) uniform Told { uvec2 view, last, to; uvec2 size; uint between; } t;
+
+void main() {
+    View v = View(t.view);
+    Last l = Last(t.last);
+    Camera c = Camera(t.to);
+    // From the view to the world (+0x1D0), from the world to the view (+0x1A0), the projection (+0), the shift in halves of the picture (+0x140).
+    vec4 w[3] = vec4[3](v.r[29], v.r[30], v.r[31]);
+    vec3 at = vec3(w[0].w, w[1].w, w[2].w);
+    vec2 size = vec2(t.size), shift = v.r[20].xy * vec2(0.5, -0.5) * size;
+    vec4 lens = vec4(v.r[0].x, v.r[1].y, v.r[2].z, -v.r[2].w);
+    for (int i = 0; i < 3; i++) {
+        c.world[i] = w[i];
+        vec4 r = l.view[i];
+        c.back[i] = vec4(r.x * w[0].xyz + r.y * w[1].xyz + r.z * w[2].xyz, dot(r.xyz, at) + r.w);
+    }
+    c.lens = vec4(1.0 / lens.x, 1.0 / lens.y, lens.z, lens.w);
+    c.before = l.lens;
+    c.shift = shift;
+    c.fresh = l.there == 0u ? 1u : 0u;
+    // The sun: its maps' depths grow along the way to it or from it (+0x570, the third of four rows); it is never below the ground. Its maps reach as far as the last of
+    // four balls along the view (+0x7F8, 16 bytes each: where along the view, how large).
+    vec3 s = normalize(v.r[89].xyz);
+    if (s.y < 0.0) s = -s;
+    float far = 0.0;
+    for (int i = 0; i < 4; i++) far = max(far, v.r[127 + i].z + v.r[127 + i].w);
+    c.light = vec4(s, far);
+    if (t.between == 0u) {
+        for (int i = 0; i < 3; i++) l.view[i] = v.r[26 + i];
+        l.lens = vec4(lens.xy, shift);
+        l.there = 1u;
+    }
+}

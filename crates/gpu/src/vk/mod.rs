@@ -8,6 +8,7 @@ mod latency;
 mod memory;
 mod pipeline;
 mod query;
+mod rays;
 mod resources;
 mod rest;
 mod swapchain;
@@ -18,6 +19,7 @@ pub use latency::{Latency, Mark, Sleep, Timing};
 pub use memory::{MappedRange, Memory};
 pub use pipeline::{Module, Part, Pipeline};
 pub use query::{Numbers, Query};
+pub use rays::{Build, Tree, TreeBuild, TreeSize, Triangles};
 /// What one piece of work on the device signals and another waits for.
 pub type Semaphore = vk::Semaphore;
 pub use resources::{Buffer, GLOBALS_BYTES, Image, Slots, View};
@@ -88,6 +90,8 @@ pub struct Gpu {
     pub(crate) binaries: Option<binary::Binaries>,
     /// Commands the device makes itself (`Caps::generated`).
     pub(crate) generated: Option<generated::Generated>,
+    /// Only to be called with `Caps::rays`.
+    pub(crate) trees: khr::acceleration_structure::Device,
 }
 
 /// Pipeline caches, kept in one file: NVIDIA's driver holds a limited amount in one cache and lets the oldest go for anything new
@@ -173,6 +177,7 @@ pub(crate) enum Garbage {
     /// With its address.
     Buffer(vk::Buffer, Memory, u64),
     Pipeline(vk::Pipeline, Vec<std::sync::Arc<Part>>),
+    Tree(vk::AccelerationStructureKHR),
     Swapchain(vk::SwapchainKHR, Vec<vk::Semaphore>),
 }
 
@@ -357,6 +362,8 @@ impl Gpu {
             let mut f_dynamic = vk::PhysicalDeviceExtendedDynamicState3FeaturesEXT::default();
             let mut f_slopes = vk::PhysicalDeviceComputeShaderDerivativesFeaturesNV::default();
             let mut f_corners = vk::PhysicalDeviceFragmentShaderBarycentricFeaturesKHR::default();
+            let mut f_trees = vk::PhysicalDeviceAccelerationStructureFeaturesKHR::default();
+            let mut f_rays = vk::PhysicalDeviceRayQueryFeaturesKHR::default();
             let mut f_meet = Switch::new(1000434000); // VkPhysicalDeviceShaderMaximalReconvergenceFeaturesKHR
             let mut f_layout = Switch::new(1000527000); // VkPhysicalDeviceUnifiedImageLayoutsFeaturesKHR
             let mut f13 = vk::PhysicalDeviceVulkan13Features::default();
@@ -393,6 +400,11 @@ impl Gpu {
             let slopes = dhas(SLOPES);
             if slopes {
                 f2 = f2.push_next(&mut f_slopes);
+            }
+            const RAYS: [&CStr; 3] = [khr::acceleration_structure::NAME, khr::ray_query::NAME, khr::deferred_host_operations::NAME];
+            let rays = RAYS.iter().all(|n| dhas(n)) && !without("rays");
+            if rays {
+                f2 = f2.push_next(&mut f_trees).push_next(&mut f_rays);
             }
             let corners = dhas(khr::fragment_shader_barycentric::NAME) && !without("corners");
             if corners {
@@ -444,10 +456,14 @@ impl Gpu {
             let mut p_lanes = vk::PhysicalDeviceSubgroupProperties::default();
             let mut p_sizes = vk::PhysicalDeviceSubgroupSizeControlProperties::default();
             let mut p_index = vk::PhysicalDeviceDescriptorIndexingProperties::default();
+            let mut p_trees = vk::PhysicalDeviceAccelerationStructurePropertiesKHR::default();
             let mut p2 = vk::PhysicalDeviceProperties2::default().push_next(&mut p_float).push_next(&mut p_driver).push_next(&mut p_lanes).push_next(&mut p_sizes).push_next(&mut p_index);
             let host = dhas(ash::ext::external_memory_host::NAME) && !without("import");
             if host {
                 p2 = p2.push_next(&mut p_host);
+            }
+            if rays {
+                p2 = p2.push_next(&mut p_trees);
             }
             if parts {
                 p2 = p2.push_next(&mut p_parts);
@@ -515,6 +531,8 @@ impl Gpu {
                 clocks: clock_name.is_some(),
                 generated: generating && f_gen.generated != 0 && f_m5.on != 0 && p_gen.enough(),
                 stores: f.vertex_pipeline_stores_and_atomics != 0 && f.fragment_stores_and_atomics != 0,
+                rays: rays && f_trees.acceleration_structure != 0 && f_rays.ray_query != 0,
+                scratch_align: (p_trees.min_acceleration_structure_scratch_offset_alignment as u64).max(16),
             };
             let mut want = vk::PhysicalDeviceFeatures {
                 sparse_binding: sparse as u32,
@@ -619,6 +637,12 @@ impl Gpu {
                 names.push(SLOPES.as_ptr());
                 info = info.push_next(&mut w_slopes);
             }
+            let mut w_trees = vk::PhysicalDeviceAccelerationStructureFeaturesKHR::default().acceleration_structure(true);
+            let mut w_rays = vk::PhysicalDeviceRayQueryFeaturesKHR::default().ray_query(true);
+            if caps.rays {
+                names.extend(RAYS.map(|n| n.as_ptr()));
+                info = info.push_next(&mut w_trees).push_next(&mut w_rays);
+            }
             let mut w_corners = vk::PhysicalDeviceFragmentShaderBarycentricFeaturesKHR::default().fragment_shader_barycentric(true);
             if caps.barycentric {
                 names.push(khr::fragment_shader_barycentric::NAME.as_ptr());
@@ -706,7 +730,7 @@ impl Gpu {
             };
             let timelines = [timeline()?, timeline()?, timeline()?];
             let table = resources::Table::new(&dev, p_index.max_descriptor_set_update_after_bind_sampled_images.min(p_index.max_descriptor_set_update_after_bind_storage_images).min(p_index.max_per_stage_descriptor_update_after_bind_storage_images).min(p_index.max_per_stage_descriptor_update_after_bind_sampled_images))?;
-            let queries = query::Queries::new(&dev)?;
+            let queries = query::Queries::new(&dev, caps.rays)?;
             let sets = [table.layout];
             let pc = [vk::PushConstantRange::default().stage_flags(vk::ShaderStageFlags::ALL).size(128)];
             let layout = err("pipeline layout", dev.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().set_layouts(&sets).push_constant_ranges(&pc), None))?;
@@ -762,6 +786,7 @@ impl Gpu {
                 frame: AtomicU64::new(0),
                 screen: AtomicBool::new(false),
                 swap: khr::swapchain::Device::new(&instance, &dev),
+                trees: khr::acceleration_structure::Device::new(&instance, &dev),
                 host_memory: if host { instance.get_device_proc_addr(dev.handle(), c"vkGetMemoryHostPointerPropertiesEXT".as_ptr()).map(|f| HostMemory { device: dev.handle(), get: std::mem::transmute::<unsafe extern "system" fn(), vk::PFN_vkGetMemoryHostPointerPropertiesEXT>(f) }) } else { None },
                 dynamic: ash::ext::extended_dynamic_state3::Device::new(&instance, &dev),
                 surface: khr::surface::Instance::new(&entry, &instance),
@@ -980,6 +1005,7 @@ impl Gpu {
                         self.dev.destroy_buffer(b, None);
                         self.memory.free(&self.dev, m);
                     }
+                    Garbage::Tree(t) => self.trees.destroy_acceleration_structure(t, None),
                     Garbage::Pipeline(p, parts) => {
                         self.dev.destroy_pipeline(p, None);
                         drop(parts);

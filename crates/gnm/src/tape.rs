@@ -144,6 +144,7 @@ impl Step {
     }
 }
 
+#[derive(Clone, Copy)]
 enum Op {
     Begin(u32),
     End,
@@ -338,6 +339,48 @@ impl Tape {
     }
     pub fn end(&mut self) {
         self.ops.push(Op::End);
+    }
+    /// How many entries there are.
+    pub fn len(&self) -> usize {
+        self.ops.len()
+    }
+    /// The pass whose entries are `part` once more, to other targets, without the draws at `left` (going up). `s`: how things stood when it began.
+    pub fn second(&mut self, part: Range<usize>, left: &[u32], b: Begun, s: &State) {
+        self.begin(b);
+        if let Some(p) = s.pipeline {
+            self.pipeline(p);
+        }
+        if let Some(r) = &s.raster {
+            self.raster(r);
+        }
+        if let Some((v, r)) = s.view {
+            self.view(v, r);
+        }
+        if let Some(t) = s.topology {
+            self.topology(t);
+        }
+        if let Some((b, at, wide)) = s.index {
+            self.index_buffer(b, at, wide);
+        }
+        for half in 0..2 {
+            let n = s.known[half] as usize;
+            if n > 0 {
+                self.words(half as u32 * 16, &s.words[half * 16..half * 16 + n]);
+            }
+        }
+        let mut k = 0;
+        for i in part {
+            if left.get(k) == Some(&(i as u32)) {
+                k += 1;
+                continue;
+            }
+            let op = self.ops[i];
+            if !matches!(op, Op::State | Op::Begin(_) | Op::End) {
+                self.ops.push(op);
+            }
+        }
+        self.end();
+        self.buffers(Access::Depth, Access::Depth);
     }
     /// The number of the last pass begun.
     pub fn pass(&self) -> u32 {

@@ -1,0 +1,47 @@
+// The static world's pieces for rays: those the engine's culling saw in the sun's maps or in the main view this frame, once each, put where they stand.
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference_uvec2 : require
+layout(local_size_x = 64) in;
+// A piece: the number of its mesh (`rays::Scene`; 0: rays don't know it), where its three rows of four numbers are.
+struct Piece { uint mesh, unused; uvec2 rows; };
+// A section: what was seen of it in up to five views (a bit for each piece; 0: none), its pieces, how many, the first work group that is its.
+struct Section { uvec2 seen[5]; uvec2 pieces; uint n, first; };
+struct Place { vec4 r[3]; uint custom, flags; uvec2 tree; };
+layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer Sections { Section s[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer Words { uint w[]; };
+layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer Pieces { Piece p[]; };
+layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer Trees { uvec2 t[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Rows { vec4 r[3]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) writeonly buffer Places { Place p[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer Count { uint n; };
+layout(push_constant) uniform Told { uvec2 sections, trees, places, count; uint n, most; } t;
+
+void main() {
+    Sections all = Sections(t.sections);
+    uint g = gl_WorkGroupID.x, lo = 0u, hi = t.n;
+    while (hi - lo > 1u) {
+        uint mid = (lo + hi) / 2u;
+        if (all.s[mid].first <= g) lo = mid; else hi = mid;
+    }
+    uint i = (g - all.s[lo].first) * 64u + gl_LocalInvocationID.x;
+    if (i >= all.s[lo].n) return;
+    uint seen = 0u;
+    for (int k = 0; k < 5; k++) {
+        uvec2 a = all.s[lo].seen[k];
+        if (any(notEqual(a, uvec2(0)))) seen |= Words(a).w[i >> 5];
+    }
+    if ((seen >> (i & 31u) & 1u) == 0u) return;
+    Piece p = Pieces(all.s[lo].pieces).p[i];
+    if (p.mesh == 0u) return;
+    uvec2 tree = Trees(t.trees).t[p.mesh];
+    if (tree == uvec2(0)) return;
+    uint at = atomicAdd(Count(t.count).n, 1u);
+    if (at >= t.most) return;
+    Place o;
+    o.r = Rows(p.rows).r;
+    o.custom = 0xFF000000u;
+    o.flags = 0u;
+    o.tree = tree;
+    Places(t.places).p[at] = o;
+}

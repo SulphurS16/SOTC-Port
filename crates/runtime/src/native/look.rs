@@ -438,6 +438,18 @@ pub fn control(line: &str) {
         }
         // What the static world is made of.
         Some("statics") => super::statics::survey(),
+        Some("world") => super::statics::world(),
+        // rays shadows on|off, occlusion on|off, check on|off, reach METRES, many N, width DEGREES, far METRES (`native::rays`).
+        Some("rays") => super::rays::control(&w.collect::<Vec<_>>()),
+        // casters: what casts shadows in one frame, and whether rays could know it.
+        Some("casters") => {
+            gnm::casters::TELL.store(1, Relaxed);
+            std::thread::spawn(|| {
+                std::thread::sleep(std::time::Duration::from_millis(300));
+                gnm::casters::TELL.store(0, Relaxed);
+                gnm::casters::told().iter().for_each(|l| crate::info!("native: casters: {l}"));
+            });
+        }
         // Who makes the buffers that stay in the processor's memory.
         Some("makers") => super::buffers::makers(),
         // far: what of the processor's memory draws and dispatches lead the card to, by who allocated it (with SOTC_FAR=1).

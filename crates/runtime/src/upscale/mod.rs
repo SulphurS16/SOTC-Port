@@ -774,6 +774,11 @@ pub fn for_picture(k: u32, f: impl FnOnce()) {
     PICTURE.set(0);
 }
 
+/// Which picture behind the engine's last frame is recorded now; 0: the frame itself.
+pub fn picture() -> u32 {
+    PICTURE.get()
+}
+
 /// Which part of the motion it is told an upscaler's own last picture hasn't seen yet. A picture between is told how far all has gone since the
 /// engine's frame before it, but the one before it was already on that way; and so for the engine's next frame.
 fn went() -> f32 {

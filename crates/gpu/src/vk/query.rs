@@ -12,31 +12,37 @@ pub enum Query {
     Samples,
     /// The device's clock, in its own units (`Caps::timestamps_ns`).
     Time,
+    /// How small a tree can become (`Commands::ask_size`); only with `Caps::rays`.
+    Size,
 }
 
 /// How many of each.
-const COUNTS: [u32; 2] = [512, 16384];
+const COUNTS: [u32; 3] = [512, 16384, 4096];
 
 /// How many draws' numbers can be asked for at a time (`Gpu::numbers`).
 const NUMBERS: u32 = 256;
 
 pub(crate) struct Queries {
-    pools: [vk::QueryPool; 2],
+    pools: [vk::QueryPool; 3],
     /// For `Gpu::numbers`: made when first asked, with the next one to use.
     numbers: Mutex<Option<(vk::QueryPool, u32)>>,
     /// Those longest out of use are taken first.
-    free: Mutex<[VecDeque<u32>; 2]>,
+    free: Mutex<[VecDeque<u32>; 3]>,
 }
 
 impl Queries {
-    pub fn new(dev: &ash::Device) -> Result<Queries, String> {
+    pub fn new(dev: &ash::Device, rays: bool) -> Result<Queries, String> {
         let make = |ty, n| err("queries", unsafe { dev.create_query_pool(&vk::QueryPoolCreateInfo::default().query_type(ty).query_count(n), None) });
-        let pools = [make(vk::QueryType::OCCLUSION, COUNTS[0])?, make(vk::QueryType::TIMESTAMP, COUNTS[1])?];
-        for (p, n) in pools.iter().zip(COUNTS) {
+        let sizes = if rays { make(vk::QueryType::ACCELERATION_STRUCTURE_COMPACTED_SIZE_KHR, COUNTS[2])? } else { vk::QueryPool::null() };
+        let pools = [make(vk::QueryType::OCCLUSION, COUNTS[0])?, make(vk::QueryType::TIMESTAMP, COUNTS[1])?, sizes];
+        for (p, n) in pools.iter().zip(COUNTS).filter(|(p, _)| **p != vk::QueryPool::null()) {
             // SAFETY: new pools, unused.
             unsafe { dev.reset_query_pool(*p, 0, n) };
         }
-        Ok(Queries { pools, numbers: Mutex::new(None), free: Mutex::new(COUNTS.map(|n| (0..n).collect())) })
+        Ok(Queries { pools, numbers: Mutex::new(None), free: Mutex::new([0, 1, 2].map(|k| (0..if k == 2 && !rays { 0 } else { COUNTS[k] }).collect())) })
+    }
+    pub fn pool(&self, q: Query) -> vk::QueryPool {
+        self.pools[q as usize]
     }
 }
 

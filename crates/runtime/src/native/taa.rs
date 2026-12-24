@@ -187,6 +187,7 @@ pub fn made_by() -> String {
 
 /// At the TAA's dispatch: the upscaler in its place, when one is chosen.
 pub fn instead(c: &mut gnm::Context, p: &'static gnm::programs::Program, user: &[u32; 16], _what: &gnm::tape::What) -> bool {
+    super::rays::before(c, p, user);
     super::particles::look(c, p, user);
     super::fog::look(c, p, user);
     if p.code != PROGRAM && p.code != PASSED_ON {

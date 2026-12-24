@@ -158,6 +158,8 @@ pub struct Stand {
     /// Its sets of formats, as `Program::sets`; kept for later runs under the number of what it does, whichever program stands in then.
     sets: [AtomicU64; SETS],
     number: u64,
+    /// What it does to a corner, as a number (`shaders::sameness`).
+    pub position: u64,
 }
 /// Stand-ins drawn with (`native alone 0|1`, `SOTC_ALONE=0`).
 pub static ALONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
@@ -1480,7 +1482,7 @@ impl Programs {
                 return Some(*s);
             }
             let s = self.timed(v, &Variant { position: true, ..Default::default() }, "default").map_err(|e| gpu::say(1, &format!("{}: {e}", v.name))).ok()?.0;
-            let made: &'static Stand = Box::leak(Box::new(Stand { program: v, formats: s.formats, sets: Default::default(), number: n }));
+            let made: &'static Stand = Box::leak(Box::new(Stand { program: v, formats: s.formats, sets: Default::default(), number: n, position: d.position }));
             let known = self.sets.read().known.get(&n).cloned();
             for w in known.into_iter().flatten().filter(|w| w.len() == made.formats.len()) {
                 self.set(&made.sets, n, &w);

@@ -98,6 +98,9 @@ struct Section {
     /// For each kind: buckets and a box around their fragments in the world (least x, y, z, most x, y, z), from the boxes the
     /// game's culling tests (the section's data +0x30, 64 bytes a fragment: three half axes and the centre as rows of a 3x4).
     boxes: [Vec<(u32, [f32; 6])>; KINDS],
+    /// For rays (while they are asked, `native::rays`): each fragment's mesh and rows, and the meshes' numbers.
+    pieces: u64,
+    meshes: Vec<u32>,
 }
 
 /// Buckets whose box lies outside a pass's planes in every section culled for it left out (`native buckets cpu|card`): they
@@ -210,7 +213,8 @@ fn leave(section: u64) {
     if let Some(w) = WORLD.lock().as_mut() {
         if let Some(s) = w.sections.remove(&section) {
             let a = &core().arena;
-            for p in s.buckets.into_iter().chain([s.records]).filter(|p| *p != 0) {
+            super::rays::give(&s.meshes);
+            for p in s.buckets.into_iter().chain([s.records, s.pieces]).filter(|p| *p != 0) {
                 a.give(p);
             }
             for b in w.kinds.iter_mut().flat_map(|k| &mut k.buckets) {
@@ -238,7 +242,9 @@ unsafe fn take(section: u64) -> Result<(), String> {
         let begin = |p: u64, i: usize, count: usize| if i < count { rd::<u16>(p + i as u64 * 2) as usize } else { n };
         let c = core();
         let mut fragments: Vec<[u32; 8]> = Vec::with_capacity(n);
-        let mut s = Section { fragments: n as u32, records: 0, buckets: [0; KINDS], shares: Default::default(), boxes: Default::default() };
+        let mut s = Section { fragments: n as u32, records: 0, buckets: [0; KINDS], shares: Default::default(), boxes: Default::default(), pieces: 0, meshes: Vec::new() };
+        let mut known: Vec<Option<gnm::casters::Caster>> = Vec::new();
+        let asked = super::rays::on();
         let obbs: u64 = rd(d + 0x30);
         let mut boxes: [HashMap<u32, [f32; 6]>; KINDS] = Default::default();
         let mut numbers = vec![[0u32; KINDS]; meshes];
@@ -282,6 +288,17 @@ unsafe fn take(section: u64) -> Result<(), String> {
                     if bits >> q & 1 != 0 && TECHNIQUES[q].is_some() {
                         numbers[k][q] += 1;
                     }
+                }
+            }
+            if asked {
+                // (Rays know a mesh whose shadow, or depth, is drawn by corners and rows alone.)
+                let solid = [0usize, 1].into_iter().find(|q| has >> q & 1 != 0).is_some_and(|q| {
+                    let of = material + TECHNIQUES[q].unwrap_or(0) as u64 * 0x48;
+                    let program = |p: u64| if p == 0 { None } else { calls::program(rd(p + 8)) };
+                    program(rd(of + 0x70)).is_some_and(|v| c.programs.depth_alone(v, program(rd(of + 0x90))).is_some_and(gnm::casters::plain))
+                });
+                for i in from..to {
+                    known.push(if solid { super::rays::piece(table, indices, wide, arguments + i as u64 * 20) } else { None });
                 }
             }
             for q in 0..KINDS {
@@ -359,6 +376,14 @@ unsafe fn take(section: u64) -> Result<(), String> {
             Ok(a)
         };
         let bytes = |w: &[u32]| std::slice::from_raw_parts(w.as_ptr() as *const u8, w.len() * 4);
+        if asked && known.len() == n && n > 0 {
+            s.meshes = super::rays::take(&known);
+            let l: Vec<[u32; 4]> = s.meshes.iter().zip(&known).map(|(m, k)| {
+                let rows = k.and_then(|k| if let gnm::casters::Rows::At(a) = k.rows { c.space.find(a) } else { None }).map_or(0, |(b, at)| b.address + at);
+                [if rows == 0 { 0 } else { *m }, 0, rows as u32, (rows >> 32) as u32]
+            }).collect();
+            s.pieces = put(bytes(l.as_flattened()))?;
+        }
         if n > 0 {
             s.records = put(bytes(fragments.as_flattened()))?;
             for q in 0..KINDS {
@@ -460,8 +485,11 @@ fn plan(params: u64, epoch: u64, l: &[(u64, u64, usize, usize)], passes: std::op
     let cpu = CPU_BUCKETS.load(Relaxed);
     let planes = if cpu { PLANES.lock().clone() } else { vec![] };
     let mut seen: Vec<Vec<u32>> = plans.iter().map(|_| vec![]).collect();
-    for &(section, _, pass, kind) in l {
+    for &(section, bits, pass, kind) in l {
         let Some(s) = w.sections.get(&section) else { continue };
+        if s.pieces != 0 && (pass < 4 || pass == 0x10) {
+            super::rays::saw(section, pass.min(4), bits, s.pieces, s.fragments);
+        }
         let m = &mut most[pass - passes.start];
         m.resize(w.kinds[kind].buckets.len(), 0);
         let v = &mut seen[pass - passes.start];
@@ -823,5 +851,102 @@ pub fn survey() {
     TELL.store(28, Relaxed);
     if let Some(w) = WORLD.lock().as_ref() {
         crate::info!("native: {} sections of {} fragments; buckets by kind: {:?}", w.sections.len(), w.sections.values().map(|s| s.fragments as u64).sum::<u64>(), w.kinds.iter().map(|k| k.buckets.len()).collect::<Vec<_>>());
+    }
+}
+
+/// What there would be for rays (`native world`): distinct meshes and their triangles, how often they stand, by kind of pass; and of a few meshes the tables their
+/// programs read, with the programs' names.
+pub fn world() {
+    let l = WORLD.lock();
+    let Some(w) = l.as_ref() else { return };
+    let c = core();
+    let mut unique: HashMap<(u64, u32, u32), u32> = HashMap::new();
+    let mut tables_of: HashMap<u64, u32> = HashMap::new();
+    let mut by_kind = [(0u64, 0u64); KINDS];
+    let mut kinds_of: HashMap<(String, &'static str), (u64, u64, u64, u64)> = HashMap::new();
+    let eye = super::camera::place();
+    let near = super::camera::ahead(4.0, -2.0);
+    for (section, s) in &w.sections {
+        // SAFETY: a section the engine has (`section_gone` takes it out of the list first), read as `take` does.
+        unsafe {
+            let d: u64 = rd(section + DATA);
+            let n = rd::<u16>(d + FRAGMENTS) as usize;
+            let groups: u32 = rd(d + GROUPS);
+            let (materials, meshes) = ((groups & 0xFFFF) as usize, (groups >> 16) as usize);
+            let [material_begins, mesh_begins, material_list, mesh_list, kinds]: [u64; 5] = rd(rd::<u64>(d + LISTS));
+            let (tables, arguments, boxes): (u64, u64, u64) = (rd(d + TABLES), rd(d + ARGUMENTS), rd(d + 0x30));
+            let begin = |p: u64, i: usize, count: usize| if i < count { rd::<u16>(p + i as u64 * 2) as usize } else { n };
+            let mut triangles = 0u64;
+            let mut m = 0;
+            for k in 0..meshes {
+                let (from, to) = (begin(mesh_begins, k, meshes), begin(mesh_begins, k + 1, meshes));
+                while m + 1 < materials && begin(material_begins, m + 1, materials) <= from {
+                    m += 1;
+                }
+                let mesh = mesh_list + k as u64 * 0x20;
+                let v: [u32; 4] = rd(mesh + 8);
+                let indices = v[0] as u64 | ((v[1] & 0xFFF) as u64) << 32;
+                let table = tables + rd::<u16>(mesh + 0x18) as u64 * 4;
+                *tables_of.entry(table).or_default() += 1;
+                for i in from..to {
+                    let a: [u32; 5] = rd(arguments + i as u64 * 20);
+                    let bits: u32 = rd(kinds + i as u64 * 4);
+                    unique.insert((indices, a[2], a[3]), a[0] / 3);
+                    triangles += a[0] as u64 / 3;
+                    for (q, x) in by_kind.iter_mut().enumerate() {
+                        if bits >> q & 1 != 0 {
+                            x.0 += 1;
+                            x.1 += a[0] as u64 / 3;
+                        }
+                    }
+                }
+                // How its corners get their places where it casts shadows, and whether its pixels can be dropped.
+                let material: u64 = rd(material_list + m as u64 * 8);
+                let program = |at: u64| { let p = rd::<u64>(material + at); if p == 0 { None } else { calls::program(rd(p + 8)) } };
+                let (vs, ps) = (program(0x70), program(0x90));
+                let place = vs.map_or("no program".to_string(), |v| match gnm::shaders::sameness::of(&v.source) {
+                    Ok(d) if !d.needs.is_empty() => if gnm::casters::PLAIN.contains(&d.position) { "plain".into() } else { format!("{:016x}", d.position) },
+                    Ok(_) => "leaps".into(),
+                    Err(e) => e,
+                });
+                let pixel = ps.map_or("no pixels", |p| gnm::shaders::sameness::of(&p.source).map_or("pixels not understood", |d| if d.idle() { "idle" } else if d.kills { "drops" } else { "writes" }));
+                // (What stands about a place four metres ahead of the camera and two below it: the ground, say.)
+                for i in (from..to).filter(|_| boxes != 0) {
+                    let r: [[f32; 4]; 3] = rd(boxes + i as u64 * 64);
+                    let reach = |k: usize| r[k][..3].iter().map(|x| x.abs()).sum::<f32>();
+                    if (0..3).all(|k| (r[k][3] - near[k]).abs() < reach(k) + 0.3) {
+                        let a: [u32; 5] = rd(arguments + i as u64 * 20);
+                        let known = s.meshes.get(i).copied();
+                        crate::info!("native: world: here {section:#x} piece {i} mesh {k}: {} triangles by {place}, {pixel}, kinds {:#x}, half {:?}, rays' number {known:?}, corners {:x?}, table {:x?}", a[0] / 3, rd::<u32>(kinds + i as u64 * 4), [reach(0), reach(1), reach(2)], super::rays::piece(table, indices, true, arguments + i as u64 * 20), gnm::casters::table(c, table));
+                    }
+                }
+                let e = kinds_of.entry((place, pixel)).or_default();
+                for i in from..to {
+                    let bits: u32 = rd(kinds + i as u64 * 4);
+                    if bits & 1 != 0 {
+                        let a: u32 = rd(arguments + i as u64 * 20);
+                        e.0 += 1;
+                        e.1 += a as u64 / 3;
+                        if boxes != 0 {
+                            let r: [[f32; 4]; 3] = rd(boxes + i as u64 * 64);
+                            if (0..3).map(|k| (r[k][3] - eye[k]).powi(2)).sum::<f32>() < 100.0 * 100.0 {
+                                e.2 += 1;
+                                e.3 += a as u64 / 3;
+                            }
+                        }
+                    }
+                }
+            }
+            crate::info!("native: world: section {section:#x}: {} fragments, {meshes} meshes, {materials} materials, {} thousand triangles", s.fragments, triangles / 1000);
+        }
+    }
+    crate::info!(
+        "native: world: {} sections, {} distinct meshes of {} thousand triangles, {} tables; by kind (fragments, thousand triangles): {:?}",
+        w.sections.len(), unique.len(), unique.values().map(|x| *x as u64).sum::<u64>() / 1000, tables_of.len(), by_kind.map(|x| (x.0, x.1 / 1000))
+    );
+    let mut l: Vec<_> = kinds_of.into_iter().collect();
+    l.sort_by_key(|x| std::cmp::Reverse(x.1.1));
+    for ((place, pixel), (n, t, near, near_t)) in l {
+        crate::info!("native: world: casts by {place}, {pixel}: {n} pieces of {} thousand triangles; within 100 m {near} of {}", t / 1000, near_t / 1000);
     }
 }

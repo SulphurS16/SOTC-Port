@@ -11,7 +11,7 @@ mod vk;
 pub use format::{Format, FormatClass};
 pub use vk::{
     BINARIES, Buffer, CACHE_READ, Commands, DEVICE, Extras, GENERATED_ENTRY, GLOBALS_BYTES, GeneratedSet, Gpu, Image, Latency, MappedRange, Mark, Memory, Module, Numbers, Part, Pass, Pipeline, Next, Point, Present, Presented, QUEUES, Query, Raw, Semaphore, Sleep, Slots, Submission, Surface, Swapchain, Timing,
-    View,
+    View, Build, Tree, TreeBuild, TreeSize, Triangles,
 };
 
 /// What a device can do beyond the base path.
@@ -74,6 +74,9 @@ pub struct Caps {
     pub generated: bool,
     /// Programs of vertices and pixels may write into buffers.
     pub stores: bool,
+    /// Programs can ask what a ray meets (`Gpu::tree`); what the address of a build's memory to work in must be a multiple of.
+    pub rays: bool,
+    pub scratch_align: u64,
 }
 
 /// Where work goes. The device goes on with both at once: work in one has an order with work in the other only where a submission
@@ -173,6 +176,10 @@ pub enum Access {
     Indices,
     /// Everything work does but reading its arguments.
     Work,
+    /// Trees being built: they, their memory to work in, and the triangles and places they are built from.
+    Build,
+    /// Trees asked by programs.
+    Trace,
     /// Everything: a full stop between all that comes before and all that comes after.
     All,
 }

@@ -399,8 +399,20 @@ impl Gpu {
         use vk::BufferUsageFlags as U;
         let mut usage = U::TRANSFER_DST | U::TRANSFER_SRC | U::SHADER_DEVICE_ADDRESS | U::STORAGE_BUFFER;
         if kind != Kind::Readback {
-            usage |= U::INDEX_BUFFER | U::UNIFORM_BUFFER | U::INDIRECT_BUFFER;
+            usage |= U::INDEX_BUFFER | U::UNIFORM_BUFFER | U::INDIRECT_BUFFER | self.for_trees();
         }
+        self.buffer_for(size, kind, usage)
+    }
+    /// Triangles and places of trees may lie in any buffer.
+    fn for_trees(&self) -> vk::BufferUsageFlags {
+        if self.caps.rays { vk::BufferUsageFlags::ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_KHR } else { vk::BufferUsageFlags::empty() }
+    }
+    /// What a tree lies in.
+    pub(crate) fn tree_buffer(&'static self, size: u64) -> Result<Buffer, String> {
+        self.buffer_for(size, Kind::Device, vk::BufferUsageFlags::ACCELERATION_STRUCTURE_STORAGE_KHR | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS)
+    }
+
+    fn buffer_for(&'static self, size: u64, kind: Kind, usage: vk::BufferUsageFlags) -> Result<Buffer, String> {
         let size = size.max(16).next_multiple_of(16);
         // SAFETY: as for images.
         unsafe {
@@ -414,7 +426,8 @@ impl Gpu {
                 }
             };
             err("bind buffer", self.dev.bind_buffer_memory(raw, memory.raw, memory.offset))?;
-            Ok(self.made(raw, memory, size, ["device", "upload", "staging", "readback", "direct"][kind as usize]))
+            let tree = usage.contains(vk::BufferUsageFlags::ACCELERATION_STRUCTURE_STORAGE_KHR);
+            Ok(self.made(raw, memory, size, if tree { "tree" } else { ["device", "upload", "staging", "readback", "direct"][kind as usize] }))
         }
     }
 
@@ -460,7 +473,7 @@ impl Gpu {
             let mut p = vk::MemoryHostPointerPropertiesEXT::default();
             err("memory of the process", f.get_memory_host_pointer_properties(kind, ptr as *const _, &mut p))?;
             let mut ext = vk::ExternalMemoryBufferCreateInfo::default().handle_types(kind);
-            let usage = U::TRANSFER_DST | U::TRANSFER_SRC | U::SHADER_DEVICE_ADDRESS | U::STORAGE_BUFFER | U::INDEX_BUFFER | U::UNIFORM_BUFFER | U::INDIRECT_BUFFER;
+            let usage = U::TRANSFER_DST | U::TRANSFER_SRC | U::SHADER_DEVICE_ADDRESS | U::STORAGE_BUFFER | U::INDEX_BUFFER | U::UNIFORM_BUFFER | U::INDIRECT_BUFFER | self.for_trees();
             let raw = err("buffer over the process's memory", self.dev.create_buffer(&self.buffer_info().size(size).usage(usage).push_next(&mut ext), None))?;
             let req = self.dev.get_buffer_memory_requirements(raw);
             let ty = self.memory.shared_type(req.memory_type_bits & p.memory_type_bits).ok_or("no kind of memory fits the process's own")?;
@@ -494,7 +507,7 @@ impl Gpu {
         unsafe {
             let mut p = vk::MemoryHostPointerPropertiesEXT::default();
             err("memory of the process", f.get_memory_host_pointer_properties(kind, ptr as *const _, &mut p))?;
-            let usage = U::TRANSFER_DST | U::TRANSFER_SRC | U::SHADER_DEVICE_ADDRESS | U::STORAGE_BUFFER | U::INDEX_BUFFER | U::UNIFORM_BUFFER | U::INDIRECT_BUFFER;
+            let usage = U::TRANSFER_DST | U::TRANSFER_SRC | U::SHADER_DEVICE_ADDRESS | U::STORAGE_BUFFER | U::INDEX_BUFFER | U::UNIFORM_BUFFER | U::INDIRECT_BUFFER | self.for_trees();
             let mut ext = vk::ExternalMemoryBufferCreateInfo::default().handle_types(kind);
             let info = self.buffer_info().size(size).usage(usage).flags(vk::BufferCreateFlags::SPARSE_BINDING | vk::BufferCreateFlags::SPARSE_RESIDENCY).push_next(&mut ext);
             let raw = err("a buffer with empty parts", self.dev.create_buffer(&info, None))?;

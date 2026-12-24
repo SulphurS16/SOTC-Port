@@ -233,8 +233,20 @@ impl Path {
 
 /// The frame's camera is known, and the scene's step it came after.
 pub fn seen(now: &Rows, step: f32) {
+    *STANDS.lock() = *now;
     let share = PATH.lock().on(now, step);
     SHARE.store(if EVEN.load(Relaxed) && share.is_finite() { share } else { 1.0 }.to_bits(), Relaxed);
+}
+
+/// Where it stands.
+static STANDS: Mutex<Rows> = Mutex::new([[0.0; 4]; 3]);
+pub fn place() -> [f32; 3] {
+    STANDS.lock().map(|r| r[3])
+}
+/// A place so far ahead of it, and so far above.
+pub fn ahead(far: f32, up: f32) -> [f32; 3] {
+    let s = *STANDS.lock();
+    std::array::from_fn(|k| s[k][3] + s[k][2] * far + if k == 1 { up } else { 0.0 })
 }
 
 /// The share of its blur the newest frame gets.

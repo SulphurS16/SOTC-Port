@@ -1,0 +1,37 @@
+// Where things stand that move, for rays: their three rows of four numbers, close together. Where they are kept only the card knows: the engine's program that brings a
+// frame's data writes the description of their list (a V#: where, how far apart) into a table of the thing's.
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference_uvec2 : require
+layout(local_size_x = 64) in;
+// `at`: the card's address of the rows (list 0), or of the V# of the list they are number `index` of (1).
+struct Thing { uvec2 at; uint index, list; };
+struct Rows { vec4 r[3]; };
+layout(set = 0, binding = 3) uniform Globals { uvec4 row[256]; } globals; // (`gnm::space`: where each window of the game's addresses begins for the card, its end)
+layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer Things { Thing t[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer Words { uint w[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer From { float f[12]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) writeonly buffer To { Rows r[]; };
+layout(push_constant) uniform Told { uvec2 from, to; uint n; } t;
+
+uvec2 further(uvec2 a, uint by) {
+    uint c;
+    uint lo = uaddCarry(a.x, by, c);
+    return uvec2(lo, a.y + c);
+}
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= t.n) return;
+    Thing k = Things(t.from).t[i];
+    uvec2 at = k.at;
+    if (k.list != 0u) {
+        Words v = Words(k.at);
+        uint lo = v.w[0], hi = v.w[1];
+        uvec2 a = further(uvec2(lo, hi & 0xFFFu), k.index * (hi >> 16 & 0x3FFFu));
+        at = further(globals.row[a.y & 63u].xy, a.x);
+    }
+    From f = From(at);
+    Rows r;
+    for (int q = 0; q < 3; q++) r.r[q] = vec4(f.f[4 * q], f.f[4 * q + 1], f.f[4 * q + 2], f.f[4 * q + 3]);
+    To(t.to).r[i] = r;
+}

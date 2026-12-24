@@ -10,7 +10,7 @@ pub struct Own {
 }
 
 impl Own {
-    const fn new(name: &'static str, spirv: &'static [u8]) -> Own {
+    pub const fn new(name: &'static str, spirv: &'static [u8]) -> Own {
         Own { name, spirv, made: OnceLock::new() }
     }
     /// Made when first asked for; `ready` does that for all of them at the start.

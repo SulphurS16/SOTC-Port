@@ -4,6 +4,7 @@
 //! Nothing here knows a game: where its calls come from and what its own objects look like is the port's part.
 
 pub mod arena;
+pub mod casters;
 pub mod context;
 pub mod crew;
 pub mod follow;

@@ -20,6 +20,7 @@ mod look;
 mod taa;
 pub mod memory;
 mod own;
+pub mod rays;
 mod particles;
 pub mod pool;
 pub mod patches;
@@ -220,6 +221,7 @@ pub fn start(title: Option<&str>) -> Result<(), String> {
     pool::CHOSEN.store(crate::config::settings().texture_memory, std::sync::atomic::Ordering::Relaxed);
     // (The game's temporal anti-aliasing by an upscaler, when one is chosen.)
     gnm::context::INSTEAD.set(taa::instead).ok();
+    gnm::context::AFTER.set(rays::behind).ok();
     particles::begin();
     sizes_told();
     if first() {
@@ -487,5 +489,6 @@ mod waits {
             f.next();
         }
         super::statics::next_frame();
+        super::rays::next_frame();
     }
 }

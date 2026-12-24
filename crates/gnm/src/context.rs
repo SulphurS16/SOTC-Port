@@ -15,6 +15,9 @@ use std::sync::Arc;
 /// records what it wants with `Context::instead` and answers true; false: the dispatch runs as the game's.
 pub type Instead = fn(&mut Context, &'static Program, &[u32; 16], &What) -> bool;
 pub static INSTEAD: std::sync::OnceLock<Instead> = std::sync::OnceLock::new();
+/// The same behind the dispatch of one of the game's programs, while somebody wants it (`casters::ON`).
+pub type After = fn(&mut Context, &'static Program, &[u32; 16]);
+pub static AFTER: std::sync::OnceLock<After> = std::sync::OnceLock::new();
 
 /// Stages, by Sony's numbers.
 pub const COMPUTE: usize = 0;
@@ -266,9 +269,24 @@ impl Prepared {
     }
 }
 
+/// A pass into one of the sun's maps under way, while it has a second one behind it (`casters`).
+struct Sun {
+    layer: u32,
+    size: (u32, u32, u32),
+    /// Its first entry, how things stood there, the draws rays know, how many there are in all, what it cleared the map to.
+    from: usize,
+    state: State,
+    known: Vec<u32>,
+    draws: u32,
+    clear: Option<f32>,
+}
+
 pub struct Context {
     core: &'static Core,
     tape: Tape,
+    sun: Option<Sun>,
+    /// Draws of the pass under way are looked at for rays.
+    looked_at: bool,
     stages: [Bound; 3],
     /// Memory of the game for tables of slots, where there is none of ours left: where the next goes, where it ends.
     tables: (u64, u64),
@@ -337,6 +355,8 @@ impl Context {
         Context {
             core,
             tape: Tape::default(),
+            sun: None,
+            looked_at: false,
             stages: std::array::from_fn(|_| Bound { program: None, user: [0; 16], slots: 0, scratch: Box::new([0; SCRATCH]), dirty: false }),
             tables: (0, 0),
             colors: [const { None }; 8],
@@ -775,12 +795,66 @@ impl Context {
         self.step(None, |s| format!("LEFT OUT: {what} with {}", s.drawn_with()));
     }
 
+    /// The pass under way is over; behind one into the sun's maps comes the one for what rays don't know (`casters`).
+    fn close_pass(&mut self) {
+        self.in_pass = false;
+        let end = self.tape.len();
+        self.tape.end();
+        self.tape.buffers(Access::Color, Access::Color);
+        self.tape.buffers(Access::Depth, Access::Depth);
+        let Some(s) = self.sun.take() else { return };
+        let Some(other) = crate::casters::OTHER.lock().as_ref().map(|o| o.1.clone()) else { return };
+        if s.draws == s.known.len() as u32 && s.clear.is_none() {
+            return;
+        }
+        match other.target(0, s.layer, s.size.2.max(1), other.format) {
+            Ok(v) => {
+                let v: *const gpu::View = v;
+                let b = Begun { colors: [None; 8], depth: Some((v, s.clear.map_or(Load::Keep, |d| Load::Clear([d, 0.0, 0.0, 0.0])), Load::Keep, false)), size: s.size, keep: vec![other] };
+                self.apart();
+                self.tape.second(s.from..end, &s.known, b, &s.state);
+            }
+            Err(e) => gpu::say(2, &format!("the sun's second maps: {e}")),
+        }
+    }
+    /// The draw about to be told is one rays know (true), or not.
+    fn casting(&mut self, known: bool) {
+        let at = self.tape.len() as u32;
+        if let Some(s) = &mut self.sun {
+            s.draws += 1;
+            if known {
+                s.known.push(at);
+            }
+        }
+    }
+    /// The draw of so many corners just made ready, where only depth is drawn and rays could know it: whether they do.
+    fn cast(&mut self, first: u32, count: u32) -> bool {
+        if !self.looked_at || !self.stand.is_some_and(crate::casters::plain) || self.topology != Topology::Triangles {
+            return false;
+        }
+        let b = &self.stages[VERTEX];
+        let t = b.user[0] as u64 | ((b.user[1] & 0xFFFF) as u64) << 32;
+        let Some((c, r)) = crate::casters::table(self.core, t) else {
+            crate::casters::untold(|| {
+                let l: Vec<String> = [0u64, 0x10].iter().map(|k| {
+                    let p = self.core.space.read(t + k).zip(self.core.space.read(t + k + 4)).map(|(a, b)| a as u64 | ((b & 0xFFFF) as u64) << 32);
+                    format!("+{k:#x} -> {p:x?}: {:x?}", p.map(|p| (4..8).map(|i| self.core.space.read(p + 4 * i)).collect::<Vec<_>>()))
+                }).collect();
+                format!("table {t:#x} {}", l.join("; "))
+            });
+            return false;
+        };
+        let i = self.first_instance() & 0xFFFF;
+        let indices = self.index + first as u64 * if self.wide { 4 } else { 2 };
+        for k in 0..self.instances.min(64) {
+            crate::casters::note(crate::casters::Caster { corners: c[0], step: c[1] as u32, room: c[2] as u32, indices, wide: self.wide, count: count / 3 * 3, rows: r.rows(i + k) });
+        }
+        true
+    }
+
     fn end_pass(&mut self) {
         if self.in_pass {
-            self.in_pass = false;
-            self.tape.end();
-            self.tape.buffers(Access::Color, Access::Color);
-            self.tape.buffers(Access::Depth, Access::Depth);
+            self.close_pass();
             self.time();
             self.mark(|s| format!("a pass that ended with {} and {}", s.stages[VERTEX].program.map_or("-", |p| &p.name), s.stages[PIXEL].program.map_or("-", |p| &p.name)));
         }
@@ -892,10 +966,7 @@ impl Context {
 
     fn begin_pass(&mut self) -> bool {
         if self.in_pass {
-            self.tape.end();
-            self.tape.buffers(Access::Color, Access::Color);
-            self.tape.buffers(Access::Depth, Access::Depth);
-            self.in_pass = false;
+            self.close_pass();
         }
         if !self.since.is_empty() {
             self.time();
@@ -958,6 +1029,18 @@ impl Context {
         self.counts.passes += 1;
         if let Some(f) = self.stages[PIXEL].program.and_then(|x| crate::watch::take_before(&x.name)) {
             self.tape.other(About::Frame, f);
+        }
+        self.looked_at = false;
+        if crate::casters::ON.load(std::sync::atomic::Ordering::Relaxed) && p.colors.iter().all(|c| c.is_none()) {
+            if let Some(t) = &self.depth {
+                let sun = crate::casters::is_sun(&t.texture.name);
+                self.looked_at = sun || t.texture.name.starts_with("kRTT_MainDepth");
+                if sun && crate::casters::SPLIT.load(std::sync::atomic::Ordering::Relaxed) {
+                    let clear = match p.depth { Some((_, Load::Clear(c), ..)) => Some(c[0]), _ => None };
+                    let state = self.state(None);
+                    self.sun = Some(Sun { layer: t.layer, size: p.size, from: self.tape.len() + 1, state, known: Vec::new(), draws: 0, clear });
+                }
+            }
         }
         self.tape.begin(p);
         self.in_pass = true;
@@ -1267,12 +1350,15 @@ impl Context {
         }
     }
     fn stands(&mut self, pass: Option<u32>) {
+        let s = self.state(pass);
+        self.tape.state(s);
+    }
+    fn state(&self, pass: Option<u32>) -> State {
         let t = &self.told;
         // SAFETY: slots of draws' pipelines are never freed.
         let pipeline = unsafe { (t.graphics as *const Planned).as_ref() };
         let index = t.index.and_then(|(a, wide)| self.core.space.find(a).map(|(b, at)| (b, at, wide)));
-        let s = State { pass, pipeline, raster: t.raster, view: t.view, topology: t.topology, index, words: t.words, known: t.known };
-        self.tape.state(s);
+        State { pass, pipeline, raster: t.raster, view: t.view, topology: t.topology, index, words: t.words, known: t.known }
     }
 
     /// (Tests: `GNM_NO_DRAW=<hash>,...` draws whose vertex program is one of these are left out, counted ones too.)
@@ -1307,6 +1393,8 @@ impl Context {
         self.counts.draws += 1;
         self.counts.watched += self.watched();
         self.step(None, |s| format!("draw {count} x {} with {}", s.instances, s.drawn_with()));
+        self.casts("without indices", count as u64 / 3 * self.instances as u64);
+        self.casting(false);
         self.tape.draw(count, self.instances, 0, first);
         self.stand();
     }
@@ -1345,6 +1433,8 @@ impl Context {
         Self::words(c, told, 0, &p.user[0][..p.registers[0]]);
         Self::words(c, told, 1, &p.user[1][..p.registers[1]]);
         self.counts.draws += 1;
+        self.casting(false);
+        let c = &mut self.tape;
         c.draw_indirect(b, at, true);
         self.stand();
         self.step(Some((arguments, 5)), |s| format!("a draw again with {}", s.drawn_with()));
@@ -1364,6 +1454,8 @@ impl Context {
         Self::words(c, told, 0, &p.user[0][..p.registers[0]]);
         Self::words(c, told, 1, &p.user[1][..p.registers[1]]);
         self.counts.draws += 1;
+        self.casting(false);
+        let c = &mut self.tape;
         c.draw_indexed(count, instances, first, 0);
         self.stand();
     }
@@ -1386,8 +1478,21 @@ impl Context {
         self.counts.draws += 1;
         self.counts.watched += self.watched();
         self.step(None, |s| format!("draw indexed {count} from {first} x {} with {}", s.instances, s.drawn_with()));
+        self.casts("direct", count as u64 / 3 * self.instances as u64);
+        let known = self.cast(first, count);
+        self.casting(known);
         self.tape.draw_indexed(count, self.instances, first, instance);
         self.stand();
+    }
+    /// (`native casters`) A draw into a picture of depths alone is counted.
+    fn casts(&self, how: &'static str, triangles: u64) {
+        if !crate::casters::telling() || self.colors.iter().any(|c| c.is_some()) {
+            return;
+        }
+        let Some(d) = &self.depth else { return };
+        let v = self.stages[VERTEX].program.map_or(String::new(), |p| p.name.clone());
+        let name = || format!("{v} with {}", self.stages[PIXEL].program.map_or("none", |p| &p.name));
+        crate::casters::count(&format!("{} {} {}", d.texture.name, d.layer, self.part.join(" / ")), self.stand, name, how, triangles);
     }
 
     /// What of the state at this moment, apart from what a material sets, decides about a draw: if it is the same, so is what
@@ -1481,7 +1586,24 @@ impl Context {
         Self::words(c, told, 0, &u[..p.registers[0]]);
         Self::words(c, told, 1, &p.user[1][..p.registers[1]]);
         self.counts.draws += 1;
+        if self.sun.is_some() {
+            // (The static world's solid pieces, all in one list: the caller tells rays of them itself, `native::rays`.)
+            let k = p.pipeline.key();
+            // SAFETY: programs are never freed; the key was made from a reference to it.
+            let v: &'static Program = unsafe { &*(k.vertex as *const Program) };
+            let known = k.alone && self.core.programs.depth_alone(v, None).is_some_and(crate::casters::plain);
+            self.casting(known);
+        }
+        let c = &mut self.tape;
         c.draw_counted(b, at, n, n_at, d.most);
+        if crate::casters::telling() {
+            let k = p.pipeline.key();
+            // SAFETY: programs are never freed; the key was made from a reference to it.
+            let v: &'static Program = unsafe { &*(k.vertex as *const Program) };
+            let was = std::mem::replace(&mut self.stand, if k.alone { self.core.programs.depth_alone(v, None) } else { None });
+            self.casts("counted", 0);
+            self.stand = was;
+        }
         self.stand();
         self.step(Some((d.count, 1)), |s| format!("up to {} draws with {}", d.most, s.drawn_with()));
     }
@@ -1613,6 +1735,8 @@ impl Context {
                 c.count_samples(s, true);
             });
         }
+        self.casts("indirect", 0);
+        self.casting(false);
         self.tape.draw_indirect(b, at, indexed);
         if let Some((n, s)) = asked {
             self.tape.other(crate::tape::About::Pass, move |c| {
@@ -1624,6 +1748,15 @@ impl Context {
         self.stand();
     }
 
+    /// A dispatch of the game's was just told: what somebody wants done behind it (`AFTER`).
+    fn behind(&mut self) {
+        if crate::casters::ON.load(std::sync::atomic::Ordering::Relaxed) {
+            if let (Some(f), Some(p)) = (AFTER.get(), self.stages[COMPUTE].program) {
+                let user = self.stages[COMPUTE].user;
+                f(self, p, &user);
+            }
+        }
+    }
     /// Compute work with the program and registers set. False: something is missing.
     fn compute(&mut self, what: What) -> bool {
         let Some(p) = self.stages[COMPUTE].program else { return false };
@@ -1693,6 +1826,7 @@ impl Context {
         if self.compute(What::Groups([x, y, z])) {
             self.did(|s| s.dispatched());
             self.mark(|s| format!("{x} x {y} x {z} of {}", s.stages[COMPUTE].program.map_or("-", |p| &p.name)));
+            self.behind();
             self.step(None, |s| {
                 let u = &s.stages[COMPUTE].user;
                 // (A copy of a view's 0xB00 bytes, SetViewParams: the camera's place it carries, +0x230.)
@@ -1721,10 +1855,18 @@ impl Context {
         if a.is_some_and(|(b, at)| self.compute(What::Indirect { b, at, address })) {
             self.did(|s| s.dispatched());
             self.mark(|s| format!("as many as {address:#x} says of {}", s.stages[COMPUTE].program.map_or("-", |p| &p.name)));
+            self.behind();
             self.step(Some((address, 3)), |s| format!("dispatch indirect of {}{}", s.stages[COMPUTE].program.map_or("-", |p| &p.name), s.looks_at(COMPUTE)));
         } else {
             self.lose("a dispatch");
         }
+    }
+
+    /// Commands of the port's own beside a dispatch of one of the game's programs: they come again for a picture between two frames where that does.
+    pub fn along(&mut self, code: u64, f: impl Fn(&mut Commands) + Send + Sync + 'static) {
+        self.barrier();
+        self.other(About::Program(code), f);
+        self.barrier();
     }
 
     /// Commands of the port's own in a dispatch's place (`INSTEAD`), recorded where the dispatch would have been: the compute

@@ -18,6 +18,7 @@ gcn = { path = "../gcn" }
 gnm = { path = "../gnm" }
 sdl = { path = "../sdl" }
 watch = { path = "../watch" }
+rays = { path = "../rays" }
 sotc-config = { path = "../config" }
 bpdata = { path = "../bpdata" }
 parking_lot = "0.12"
