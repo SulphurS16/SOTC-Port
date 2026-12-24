@@ -239,8 +239,41 @@ fn show(w: &mut Window, f: Free) {
 struct Shot {
     b: Buffer,
     size: (u32, u32),
-    bgra: bool,
+    format: gnm::gpu::Format,
     file: std::path::PathBuf,
+}
+/// Bytes of a point of the window's image.
+fn bytes_of(f: gnm::gpu::Format) -> u32 {
+    if f == FLOATS { 8 } else { 4 }
+}
+/// Points of an HDR window's image as an ordinary display would show them, the port's white as its white, and how bright the brightest is, in nits. (The way back from `programs/hdr.comp`.)
+fn ordinary(d: &[u8], f: gnm::gpu::Format, white: f32) -> (Vec<u8>, f32) {
+    let pq = |v: u32| {
+        let e = (v as f32 / 1023.0).powf(1.0 / 78.84375);
+        10000.0 * ((e - 0.835_937_5).max(0.0) / (18.851_562 - 18.6875 * e)).powf(1.0 / 0.159_301_76)
+    };
+    let table: Vec<f32> = (0..1024).map(pq).collect();
+    let half = |h: u16| {
+        let (s, e, m) = (h >> 15, (h >> 10 & 31) as i32, (h & 1023) as f32);
+        (if s != 0 { -1.0 } else { 1.0 }) * if e == 0 { m * 2f32.powi(-24) } else { (1.0 + m / 1024.0) * 2f32.powi(e - 15) }
+    };
+    let mut most = 0f32;
+    let px = d
+        .chunks_exact(bytes_of(f) as usize)
+        .flat_map(|p| {
+            let nits = if f == FLOATS {
+                [0, 2, 4].map(|i| half(u16::from_le_bytes([p[i], p[i + 1]])) * 80.0)
+            } else {
+                let w = u32::from_le_bytes([p[0], p[1], p[2], p[3]]);
+                let [r, g, b] = [w, w >> 10, w >> 20].map(|v| table[(v & 1023) as usize]);
+                [1.660_491 * r - 0.587_641 * g - 0.072_85 * b, -0.124_55 * r + 1.1329 * g - 0.008_349 * b, -0.018_151 * r - 0.100_579 * g + 1.118_73 * b]
+            };
+            most = nits.iter().fold(most, |m, n| m.max(*n));
+            let [r, g, b] = nits.map(|n| ((n / white).clamp(0.0, 1.0).powf(1.0 / 2.2) * 255.0).round() as u8);
+            [r, g, b, 255]
+        })
+        .collect();
+    (px, most)
 }
 impl Shot {
     fn save(self, n: u64) {
@@ -249,11 +282,18 @@ impl Shot {
                 return;
             }
             let (w, h) = self.size;
-            // SAFETY: the card is done with the buffer: four bytes a pixel.
-            let s = unsafe { std::slice::from_raw_parts(self.b.ptr(), (w * h * 4) as usize) };
-            let px: Vec<u8> = s.chunks(4).flat_map(|p| if self.bgra { [p[2], p[1], p[0], 255] } else { [p[0], p[1], p[2], 255] }).collect();
+            // SAFETY: the card is done with the buffer, made for so many bytes a point.
+            let s = unsafe { std::slice::from_raw_parts(self.b.ptr(), (w * h * bytes_of(self.format)) as usize) };
+            let (px, how) = if self.format == TEN || self.format == FLOATS {
+                let white = crate::gpu::vk::hdr_white();
+                let (px, most) = ordinary(s, self.format, white);
+                (px, format!(" (HDR, {}: its brightest point {most:.0} nits, the port's white {white:.0}; as an ordinary display would show it)", if self.format == TEN { "HDR10" } else { "linear light" }))
+            } else {
+                let bgra = self.format == gnm::gpu::Format::BGRA8;
+                (s.chunks(4).flat_map(|p| if bgra { [p[2], p[1], p[0], 255] } else { [p[0], p[1], p[2], 255] }).collect(), String::new())
+            };
             match std::fs::write(&self.file, crate::gpu::texdump::png(w, h, &px)) {
-                Ok(()) => crate::info!("window picture written: {}", self.file.display()),
+                Ok(()) => crate::info!("window picture written: {}{how}", self.file.display()),
                 Err(e) => crate::warn!("window picture {}: {e}", self.file.display()),
             }
         });
@@ -311,13 +351,13 @@ fn into(chain: &Swapchain, index: usize, picture: &Arc<Image>, entry: u32, betwe
     let mut from = Access::CopyTo;
     if let Some(file) = WINDOW_SHOT.lock().take() {
         let size = (chain.width, chain.height);
-        if let Ok(b) = core().g.readback_buffer((size.0 * size.1 * 4) as u64) {
+        if let Ok(b) = core().g.readback_buffer((size.0 * size.1 * bytes_of(to.desc.format)) as u64) {
             c.image(to, Access::CopyTo, Access::CopyFrom);
             c.barriers();
             c.copy_from_image(to, &Region { mip: 0, layer: 0, layers: 1, offset: [0; 3], size: [size.0, size.1, 1] }, &b, 0, false);
             c.buffers(Access::CopyTo, Access::All);
             from = Access::CopyFrom;
-            *shot = Some(Shot { b, size, bgra: to.desc.format == gnm::gpu::Format::BGRA8, file });
+            *shot = Some(Shot { b, size, format: to.desc.format, file });
         }
     }
     c.image(to, from, Access::Present);
@@ -815,3 +855,19 @@ fn laid(ring: &Mutex<Option<Ring>>, c: &mut Commands, to: &Image, height: u32, m
     true
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What goes out as HDR comes back as the same shades (`in_format` is how the port's own words go out), and is as bright as the port's white.
+    #[test]
+    fn hdr_and_back() {
+        let shades: Vec<u8> = (0..=255u8).flat_map(|v| [v, v, v, 255]).collect();
+        for f in [TEN, FLOATS] {
+            let (px, most) = ordinary(&in_format(shades.clone(), f), f, crate::gpu::vk::hdr_white());
+            let off = px.iter().zip(&shades).map(|(a, b)| a.abs_diff(*b)).max().unwrap();
+            assert!(off <= 2, "{f:?}: {off} shades off");
+            assert!((most / crate::gpu::vk::hdr_white() - 1.0).abs() < 0.02, "{most} nits");
+        }
+    }
+}
