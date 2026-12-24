@@ -90,7 +90,7 @@ fn large(tr: &mut T, n: Word) -> R<Word> {
 
 /// The image of the T# in the registers from `s` on: its number, plus the first level the T# names (a texture has an entry
 /// for each of its levels).
-fn image_at(tr: &mut T, s: u32, shape: Shape, class: Class, storage: bool) -> R<(Word, Word, Word)> {
+pub(super) fn image_at(tr: &mut T, s: u32, shape: Shape, class: Class, storage: bool) -> R<(Word, Word, Word)> {
     let u = tr.t.u32;
     let (var, ty) = table(tr, shape, class, storage);
     let mut n = tr.sreg(s + TEXTURE_WORD)?;
@@ -248,7 +248,7 @@ impl T<'_> {
     }
 }
 
-fn coord_count(s: Shape) -> u32 {
+pub(crate) fn coord_count(s: Shape) -> u32 {
     match s {
         Shape::D1 => 1,
         Shape::D2 | Shape::D1Array => 2,

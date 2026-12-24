@@ -247,6 +247,7 @@ pub fn wait_frame(label: u64, want: u64) {
         pace();
     }
     super::latency::begin(ended + 1);
+    crate::bytime::begun();
 }
 
 // --- Pace -------------------------------------------------------------------------------------------------------------------
@@ -398,6 +399,27 @@ fn times(ms: f32) {
         // (Written out now and then: a run stopped from outside keeps most of it.)
         static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         if N.fetch_add(1, Relaxed) % 1024 == 0 {
+            let _ = w.flush();
+        }
+    }
+}
+
+/// What the card took for each frame, into `card.txt` beside `frames.txt`: the frame's number, when the card was done with it on the log's clock, and how long it
+/// worked on it, both in ms. (Read some frames later, from the card's own clock.)
+pub(super) fn card_time(frame: u64, done: Instant, ms: f32) {
+    use std::io::Write;
+    static FILE: std::sync::OnceLock<Option<Mutex<std::io::BufWriter<std::fs::File>>>> = std::sync::OnceLock::new();
+    let f = FILE.get_or_init(|| {
+        (std::env::var("SOTC_FRAME_TIMES").is_ok_and(|v| v == "1"))
+            .then(|| crate::run_dir().and_then(|d| std::fs::File::create(d.join("card.txt")).ok()))
+            .flatten()
+            .map(|f| Mutex::new(std::io::BufWriter::new(f)))
+    });
+    if let Some(f) = f {
+        let at = crate::log::elapsed_ms() - done.elapsed().as_secs_f64() * 1e3;
+        let mut w = f.lock();
+        let _ = writeln!(w, "{frame} {at:.3} {ms:.3}");
+        if frame % 1024 == 0 {
             let _ = w.flush();
         }
     }

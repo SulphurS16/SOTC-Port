@@ -645,6 +645,8 @@ pub struct Between {
     onward: Option<Pipeline>,
     waves: super::waves::Waves,
     room: super::room::Room,
+    /// How far the camera turned from the frame before to the last one (degrees).
+    turned: f32,
 }
 
 /// Steps that leave something the next frame reads: which of their images they write it into, and which has the frame before's.
@@ -865,7 +867,10 @@ impl Between {
         let wider = (0..2).map(|k| next.sees[k] / p.known.sees[k]).fold((1.0f32, 1.0f32), |a, x| (a.0.min(x), a.1.max(x)));
         // (The free camera and photo mode draw from another place than the engine's own view: where that goes isn't known in time.)
         let own = view::apart(&from, &p.known.camera);
-        if far > FAR.0.max(FAST.0 * next.step) || turned > FAR.1 || wider.0 < 0.8 || wider.1 > 1.25 || own.0 > 0.05 || own.1 > 0.2 {
+        // (A flick of the mouse turns as far as a cut where frames are long, 600 degrees a second at 30 a second: but it comes out of a turn, a cut out of nothing.
+        // After another port.)
+        let before = std::mem::replace(&mut self.turned, turned);
+        if far > FAR.0.max(FAST.0 * next.step) || turned > FAR.1.max(2.5 * before.min(45.0)) || wider.0 < 0.8 || wider.1 > 1.25 || own.0 > 0.05 || own.1 > 0.2 {
             COUNTS[3].fetch_add(1, Relaxed);
             return Ok(0);
         }

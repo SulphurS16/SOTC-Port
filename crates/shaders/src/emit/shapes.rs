@@ -148,7 +148,7 @@ fn lead(i: &Inst) -> u16 {
     let k = b & 7;
     (base >= 16) as u16 + matches!(k, 5 | 6) as u16 + (b >= 8) as u16
 }
-fn address_words(i: &Inst, coords: u16) -> u16 {
+pub(crate) fn address_words(i: &Inst, coords: u16) -> u16 {
     if i.op == 14 {
         return 1;
     }

@@ -21,6 +21,7 @@ fn main() {
     const DEPTH: Format = Format(20);
     let pipe = |p: Option<&Module>| {
         g.graphics(&PipelineDesc {
+            vertex_constants: &[],
             vertex: Some(&quad),
             pixel: p,
             topology: Topology::Triangles,

@@ -256,6 +256,8 @@ pub enum Topology {
 #[derive(Clone, Default)]
 pub struct PipelineDesc<'a> {
     pub vertex: Option<&'a Module>,
+    /// The vertex program's specialization constants, numbered from 0, where they are given.
+    pub vertex_constants: &'a [u32],
     pub pixel: Option<&'a Module>,
     pub topology: Topology,
     pub blend: [Blend; 8],

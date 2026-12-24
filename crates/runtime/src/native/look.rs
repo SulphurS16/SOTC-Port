@@ -227,6 +227,7 @@ pub fn control(line: &str) {
         // (`decals seen`: how many of the next frame's decals the card draws.)
         Some("decals") => match w.next() {
             Some("seen") => super::decals::SEEN.store(true, Relaxed),
+            Some(w @ ("together" | "each")) => super::decals::TOGETHER.store(w == "together", Relaxed),
             Some(w @ ("nowhere" | "somewhere")) => super::decals::NOWHERE.store(w == "nowhere", Relaxed),
             what => {
                 super::decals::TABLES.store(if what == Some("tell") { 12 } else { 0 }, Relaxed);
@@ -236,6 +237,30 @@ pub fn control(line: &str) {
         // buckets cpu|card: the static world's buckets outside a pass's planes in every culled section left out (`statics::CPU_BUCKETS`).
         Some("buckets") => super::statics::CPU_BUCKETS.store(w.next() == Some("cpu"), Relaxed),
         // apart on|off: programs with large groups that use group memory on levels of their own (`gnm::order::APART`).
+        // steps even|clock: the game's steps made even, or each as long as the clock says (`bytime::Even`).
+        Some("steps") => crate::bytime::EVEN_STEPS.store(w.next() != Some("clock"), Relaxed),
+        // alone 0|1: draws of depth alone with each material's own programs, or with those that stand in for all alike (`gnm::programs::Programs::depth_alone`);
+        // alone bare: those without a pixel program instead of ours that does nothing (from the next start of a pipeline on: a trial).
+        Some("alone") => {
+            match w.next() {
+                Some("bare") => gnm::programs::BARE.store(true, Relaxed),
+                Some(x) => {
+                    gnm::programs::ALONE.store(x != "0", Relaxed);
+                    core().programs.changed.fetch_add(1, Relaxed);
+                    super::statics::again();
+                }
+                None => {}
+            }
+            crate::info!("native: {} vertex programs stand in for others where only the depth counts", core().programs.stands());
+        }
+        // formats 0|1: vertex programs that read their buffers' formats while running, or made for those they have (`gnm::programs::Programs::formats`).
+        Some("formats") => {
+            gnm::programs::FORMATS.store(w.next() != Some("0"), Relaxed);
+            // (What was worked out for the static world's bundles holds no more.)
+            core().programs.changed.fetch_add(1, Relaxed);
+            super::statics::again();
+            crate::info!("native: draws took the pipeline for any formats {} times because their own wasn't made yet", core().programs.plain.load(Relaxed));
+        }
         Some("apart") => gnm::order::APART.store(match w.next() { Some("off") => 0, Some("all") => 2, _ => 1 }, Relaxed),
         // beside on|off, opens MASK, stays MASK: jobs the console runs on compute queues in the card's queue beside the first; which
         // of the frame's labels part the first queue's work, and whose jobs stay with the drawing (bit n: the label at +8 n).

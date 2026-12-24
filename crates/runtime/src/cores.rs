@@ -8,7 +8,11 @@
 //! So the game can get a home (`choose`): the cores that share one cache, one thread each or two (`How`), if there are enough of them. It is said as a wish ("CPU
 //! sets", made for this), which Windows may go beyond. Threads whose work can wait (`away`) stay out of there.
 //!
-//! `SOTC_CORES=home|half|all`; control command `cores home|half|all` for comparisons.
+//! Measured here on the same processor with nothing else on the PC (2026-12-24, the plain at 1280x720, in turns): 3.26 ms a frame spread over everything, 3.12 on
+//! one half, 3.08 on one thread of each of its cores; 95 % of the frames within 4.81, 4.18 and 4.12 ms. At 2560x1440, where the graphics card is what counts,
+//! 4.76, 4.71 and 4.67.
+//!
+//! `SOTC_CORES=home|half|all` (home); control command `cores home|half|all` for comparisons.
 
 use parking_lot::RwLock;
 
@@ -91,7 +95,7 @@ pub fn settle(how: How) {
 }
 /// At the program's start.
 pub fn begin() {
-    settle(std::env::var("SOTC_CORES").ok().and_then(|v| How::parse(&v)).unwrap_or(How::All));
+    settle(std::env::var("SOTC_CORES").ok().and_then(|v| How::parse(&v)).unwrap_or(How::Home));
 }
 
 /// The calling thread's work can wait: it stays out of the game's home.

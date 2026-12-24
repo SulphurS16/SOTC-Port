@@ -27,7 +27,6 @@ impl Own {
 
 /// A bit for each thing -> arguments of one indexed draw each: the bits' and the draws' addresses, how many, indices, first
 /// index. 64 things a group.
-pub static VISIBLE: Own = Own::new("visible", include_bytes!("programs/visible.spv"));
 
 /// The same for all the sections of the decals one job culled, from a table, in one dispatch.
 pub static VISIBLES: Own = Own::new("visibles", include_bytes!("programs/visibles.spv"));
@@ -44,7 +43,7 @@ pub static GATHERS: Own = Own::new("gathers", include_bytes!("programs/gathers.s
 pub static COMPACT: Own = Own::new("compact", include_bytes!("programs/compact.spv"));
 
 pub fn ready() {
-    for p in [&VISIBLE, &VISIBLES, &GATHER, &GATHERS, &COMPACT] {
+    for p in [&VISIBLES, &GATHER, &GATHERS, &COMPACT] {
         p.pipeline();
     }
 }

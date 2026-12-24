@@ -11,7 +11,8 @@
 //! such a computation, and only those (`trusted`), are held against what their window shows (`Options::guard`); outside it the
 //! same holds as past a buffer's end. Plain pointers, followed from the registers, are what they are on the console.
 
-use super::{HashMap, R, T, e, ok};
+use super::formats::{ANY_FORMAT, MOST_FORMATS};
+use super::{HashMap, R, T, e, ok, sources};
 use crate::program::Stage;
 use crate::{GLOBALS_BINDING, GLOBALS_ROWS, ROW_ZEROS, WINDOWS};
 use gcn::analysis::{Prov, ResKind};
@@ -47,6 +48,8 @@ pub struct Memory {
     sharps: HashMap<[Word; 4], Sharp>,
     /// The program stores to memory.
     pub writes: bool,
+    /// The descriptions whose formats are constants of the pipeline's making (`formats`): where each one's last word comes from, and its constant.
+    pub formats: Vec<(Prov, Word)>,
 }
 
 #[derive(Clone, Copy)]
@@ -158,6 +161,12 @@ fn address(tr: &mut T, lo: Word, hi: Word) -> R<Word> {
     tr.mem.rows.insert(a, row);
     tr.mem.addresses.insert((lo, hi), a);
     Ok(a)
+}
+
+/// `n` words behind a pointer of the game's, `at` bytes from there.
+pub(super) fn words_at(tr: &mut T, p: [Word; 2], at: u32, n: u32) -> R<Vec<Word>> {
+    let a = address(tr, p[0], p[1])?;
+    load(tr, a, at / 4, n, true)
 }
 
 /// Whether the address an instruction uses is followed from the registers by known steps: then it is right wherever the console
@@ -381,6 +390,27 @@ pub fn scalar(tr: &mut T, ins: &Inst) -> R<()> {
 // ---------------------------------------------------------------------------
 // Buffers
 
+/// The format a load reads by: the last word of the V#, or the constant the pipeline was made with for it (`formats`: vertex programs).
+fn specialized(tr: &mut T, ins: &Inst, w3: Word) -> R<Word> {
+    if tr.spec.stage != Stage::Vertex {
+        return Ok(w3);
+    }
+    let Some(from) = tr.plan.inst_res.get(&ins.pc).and_then(|r| tr.plan.resources.get(r.0)).and_then(|r| r.dwords.get(3)).filter(|p| sources::followed(p)).cloned() else { return Ok(w3) };
+    let c = match tr.mem.formats.iter().find(|x| x.0 == from) {
+        Some(x) => x.1,
+        None if tr.mem.formats.len() == MOST_FORMATS => return Ok(w3),
+        None => {
+            let c = tr.b.spec_constant_bit32(tr.t.u32, ANY_FORMAT);
+            tr.b.decorate(c, Decoration::SpecId, [Operand::LiteralBit32(tr.mem.formats.len() as u32)]);
+            tr.mem.formats.push((from, c));
+            c
+        }
+    };
+    let any = tr.u(ANY_FORMAT);
+    let open = e(tr.b.i_equal(tr.t.bool_, None, c, any))?;
+    e(tr.b.select(tr.t.u32, None, open, w3, c))
+}
+
 /// The V# in registers `s`..`s + 3`.
 fn sharp(tr: &mut T, s: u32) -> R<Sharp> {
     let w = [tr.sreg(s)?, tr.sreg(s + 1)?, tr.sreg(s + 2)?, tr.sreg(s + 3)?];
@@ -510,7 +540,7 @@ pub fn buffer(tr: &mut T, ins: &Inst) -> R<()> {
         let spot = row64(tr, spot)?;
         let from = e(tr.b.select(tr.t.u64, None, go, place, spot))?;
         if op <= 3 {
-            let (format, f) = if typed { (tr.u((ins.mtbuf_dfmt() << 15) | (ins.mtbuf_nfmt() << 12) | 0xFAC), tr.mem.decode_fixed) } else { (sh.format, tr.mem.decode) };
+            let (format, f) = if typed { (tr.u((ins.mtbuf_dfmt() << 15) | (ins.mtbuf_nfmt() << 12) | 0xFAC), tr.mem.decode_fixed) } else { (specialized(tr, ins, sh.format)?, tr.mem.decode) };
             let v = fetch(tr, from, format, f.ok_or("the format reader is missing")?)?;
             for k in 0..=op as u32 {
                 let x = e(tr.b.composite_extract(u, None, v, [k]))?;
@@ -803,6 +833,18 @@ fn decoder(tr: &mut T, control: spirv::FunctionControl) -> R<Word> {
         })
         .collect();
     let places = table(tr, v4u, rows);
+    // (By a channel's width: what a whole number of it is multiplied with to lie between 0 and 1, or -1 and 1. Not divided: the driver divides by a number it
+    // knows beforehand in another way than by one it doesn't, and a vertex must come out the same to the last bit whether its format is a constant of the
+    // pipeline's or read while running: later passes draw where the depth is equal.)
+    let v2f = tr.t.v2f;
+    let shares: Vec<Word> = (0..=16u32)
+        .map(|w| {
+            let of = |w: u32| if w == 0 { 0.0 } else { (1.0 / ((1u32 << w) - 1) as f64) as f32 };
+            let (a, b) = (tr.f(of(w)), tr.f(of(w.max(1) - 1)));
+            tr.b.constant_composite(v2f, [a, b])
+        })
+        .collect();
+    let shares = table(tr, v2f, shares);
     let ft = tr.b.type_function(v4u, [v4u, u, u]);
     let id = e(tr.b.begin_function(v4u, None, control, ft))?;
     let words = e(tr.b.function_parameter(v4u))?;
@@ -853,10 +895,12 @@ fn decoder(tr: &mut T, control: spirv::FunctionControl) -> R<Word> {
         let rf = e(tr.b.convert_u_to_f(f, None, raw))?;
         let sf = e(tr.b.convert_s_to_f(f, None, ext_i))?;
         // unorm: raw / (2^w - 1); snorm: raw / (2^(w-1) - 1), not below -1.
-        let (full, half) = largest(tr, wid)?;
-        let (full, half) = (e(tr.b.convert_u_to_f(f, None, full))?, e(tr.b.convert_u_to_f(f, None, half))?);
-        let un = e(tr.b.f_div(f, None, rf, full))?;
-        let sn = e(tr.b.f_div(f, None, sf, half))?;
+        let pt = tr.b.type_pointer(None, StorageClass::Private, v2f);
+        let p = e(tr.b.access_chain(pt, None, shares, [wid]))?;
+        let share = e(tr.b.load(v2f, None, p, None, []))?;
+        let (full, half) = (e(tr.b.composite_extract(f, None, share, [0]))?, e(tr.b.composite_extract(f, None, share, [1]))?);
+        let un = e(tr.b.f_mul(f, None, rf, full))?;
+        let sn = e(tr.b.f_mul(f, None, sf, half))?;
         let m1 = tr.f(-1.0);
         let sn = tr.glsl2(f, GLOp::NMax, sn, m1)?;
         // float: 16 bits, or 11 and 10 without a sign (the same exponent: shifted up to a half's place).

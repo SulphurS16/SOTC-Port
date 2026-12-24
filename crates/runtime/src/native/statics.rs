@@ -63,6 +63,11 @@ struct State {
     /// Which buffer the indices lie in (the upper half of its address), and how wide they are.
     indices: u32,
     wide: bool,
+    /// The formats the mesh's vertices have for the vertex program, by the number of their set (`gnm::programs::Programs::formats`): a bucket has one pipeline.
+    formats: u16,
+    /// Drawn for its depth alone, with the program that stands in for all that place their vertices alike (`Programs::depth_alone`): what the materials would
+    /// draw with doesn't tell buckets apart then.
+    alone: bool,
 }
 
 /// (Never freed: there are some hundred kinds of state in the whole game.)
@@ -181,9 +186,27 @@ extern "sysv64" fn section_made(section: u64, models: u64, c: u64, d: u64) {
         crate::error!("native: a section of the static world can't be drawn: {e}");
     }
 }
+/// Reads all sections again, with what is switched now (`native alone 0|1`, `native formats 0|1`; tests).
+pub fn again() {
+    let l: Vec<u64> = WORLD.lock().as_ref().map(|w| w.sections.keys().copied().collect()).unwrap_or_default();
+    for s in l {
+        leave(s);
+        // SAFETY: a section the engine has: it says when one goes (`section_gone`).
+        if let Err(e) = unsafe { take(s) } {
+            crate::error!("native: a section of the static world can't be drawn: {e}");
+        }
+    }
+}
+
 extern "sysv64" fn section_gone(section: u64) {
     // SAFETY: the engine's section, about to go: its list of decals.
     super::decals::forget(unsafe { rd(section + 0x20) });
+    leave(section);
+    if let Some(f) = own::section_gone() {
+        f(section);
+    }
+}
+fn leave(section: u64) {
     if let Some(w) = WORLD.lock().as_mut() {
         if let Some(s) = w.sections.remove(&section) {
             let a = &core().arena;
@@ -194,9 +217,6 @@ extern "sysv64" fn section_gone(section: u64) {
                 b.materials.lock().retain(|m| m.0 != section);
             }
         }
-    }
-    if let Some(f) = own::section_gone() {
-        f(section);
     }
 }
 
@@ -268,24 +288,47 @@ unsafe fn take(section: u64) -> Result<(), String> {
                 let Some(t) = TECHNIQUES[q].filter(|_| has >> q & 1 != 0) else { continue };
                 let of = material + t as u64 * 0x48;
                 let program = |p: u64| if p == 0 { 0 } else { calls::program(rd(p + 8)).map_or(0, |p| p as *const _ as usize) };
+                let mut programs = [program(rd(of + 0x70)), program(rd(of + 0x90))];
+                // SAFETY: programs are never freed.
+                let known = |p: usize| (p as *const gnm::programs::Program).as_ref();
+                let stand = if matches!(t, 2 | 4) { None } else { known(programs[0]).and_then(|v| c.programs.depth_alone(v, known(programs[1]))) };
+                // (As the draw's registers will lead there: the pointer to the mesh's table where the program takes the caller's few words.)
+                let formats = known(programs[0]).map_or(0, |p| {
+                    let at = p.source.usage.iter().find(|u| u.kind == gnm::shaders::program::usage::TABLE_OF_RESOURCES && u.register < 15).map_or(0, |u| u.register as usize);
+                    let mut user = [0u32; 16];
+                    (user[at], user[at + 1]) = (table as u32, (table >> 32) as u32);
+                    match stand {
+                        Some(s) => c.programs.formats_alone(s, &user, c),
+                        None => c.programs.formats(p, &user, c),
+                    }
+                });
+                if let Some(s) = stand {
+                    programs = [s.program as *const _ as usize, 0];
+                }
                 let state = State {
-                    programs: [program(rd(of + 0x70)), program(rd(of + 0x90))],
+                    programs,
                     stages: rd(of + 0x98),
-                    blend: rd(material + 0x560),
-                    choice: [rd::<u32>(material + 0x45c), (rd::<u32>(material + 0x458) == 7) as u32, (rd::<u32>(material + 0x460).wrapping_sub(7) < 2) as u32],
+                    // (Blending says nothing where no colour is drawn.)
+                    blend: if stand.is_some() { [0; 2] } else { rd(material + 0x560) },
+                    choice: if stand.is_some() { [rd::<u32>(material + 0x45c), 0, 0] } else { [rd::<u32>(material + 0x45c), (rd::<u32>(material + 0x458) == 7) as u32, (rd::<u32>(material + 0x460).wrapping_sub(7) < 2) as u32] },
                     stencil: if matches!(t, 2 | 4) { rd(mesh + 0x1a) } else { 0 },
                     indices: (indices >> 32) as u32,
                     wide,
+                    formats,
+                    alone: stand.is_some(),
                 };
                 let kind = &mut w.kinds[q];
                 let next = kind.buckets.len() as u32;
                 let b = *kind.numbers.entry(state).or_insert(next);
                 if b == next {
                     // (The variants its counted draws take, made ahead.)
-                    for p in state.programs {
+                    if let Some(s) = stand {
+                        c.programs.ahead_alone(s, formats);
+                    }
+                    for p in state.programs.into_iter().filter(|_| stand.is_none()) {
                         // SAFETY: programs are never freed.
                         if let Some(p) = (p as *const gnm::programs::Program).as_ref() {
-                            c.programs.ahead(p);
+                            c.programs.ahead(p, formats);
                         }
                     }
                     kind.buckets.push(Box::leak(Box::new(Bucket { state, materials: Default::default(), prepared: [const { Mutex::new(None) }; PASSES], generation: [const { AtomicU64::new(0) }; PASSES] })));

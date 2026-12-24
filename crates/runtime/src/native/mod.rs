@@ -222,8 +222,20 @@ pub fn start(title: Option<&str>) -> Result<(), String> {
             crate::info!("native: {} translations kept from earlier runs ({} ms)", k.len(), t.elapsed().as_millis());
         }
     }
+    // (Vertex programs made for the formats their buffers really have; `SOTC_FORMATS=0`: read while running, as before 2026-12-24.)
+    if std::env::var("SOTC_FORMATS").is_ok_and(|v| v == "0") {
+        gnm::programs::FORMATS.store(false, std::sync::atomic::Ordering::Relaxed);
+    }
+    if std::env::var("SOTC_EVEN_STEPS").is_ok_and(|v| v == "0") {
+        crate::bytime::EVEN_STEPS.store(false, std::sync::atomic::Ordering::Relaxed);
+    }
+    // (One program for all that place their vertices alike, where only the depth counts; `SOTC_ALONE=0`: each material's own, as before that day.)
+    if std::env::var("SOTC_ALONE").is_ok_and(|v| v == "0") {
+        gnm::programs::ALONE.store(false, std::sync::atomic::Ordering::Relaxed);
+    }
     // (Made again at the start, before draws need them: places seen before don't wait for pipelines.)
     if !first() {
+        core.programs.keep_formats(cache.with_file_name("native-formats.txt"));
         core.programs.keep_pipelines(cache.with_file_name("native-pipelines.txt"));
         // (And the compute programs dispatched: at a start whose driver cache is empty, those are made right after what draws name.)
         core.programs.keep_computes(cache.with_file_name("native-computes.txt"));

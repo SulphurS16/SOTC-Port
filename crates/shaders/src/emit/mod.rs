@@ -8,7 +8,9 @@
 
 mod alu;
 mod cfg;
+mod formats;
 mod images;
+mod inside;
 mod lanes;
 mod memory;
 pub mod moves;
@@ -19,6 +21,7 @@ mod sources;
 mod stage;
 mod uniform;
 
+pub use formats::{ANY_FORMAT, FORMAT_BITS, Formats, MOST_FORMATS};
 pub use reach::{ANY, How, Reach, Touch};
 pub use shapes::{Class, ImageUse, Shape};
 pub use sources::{Look, Named, Source};
@@ -1589,6 +1592,9 @@ fn translate_as(program: &Program, options: &Options, variant: &Variant, code: &
     stage::inputs(&mut tr)?;
     if let Some(r) = variant.record {
         stage::record(&mut tr, r as u32)?;
+        if variant.inside && spec.stage == Stage::Pixel {
+            inside::drop_outside(&mut tr, r as u32)?;
+        }
     }
     if tr.wave {
         // (Behind the exchange buffers of single reads, two sets of buffers for the longest run of reads.)
@@ -1616,12 +1622,20 @@ fn translate_as(program: &Program, options: &Options, variant: &Variant, code: &
             }
         }
     }
+    // (Only what the position needs, where that is all that counts.)
+    let only = if variant.position { Some(crate::sameness::of(program)?.needs) } else { None };
+    if only.as_ref().is_some_and(|l| l.is_empty() || starts.len() != 1) {
+        return Err("a position that isn't understood".into());
+    }
     // Body.
     match &cf_plan {
         _ if starts.len() == 1 => {
             for ins in code {
                 if ins.is_endpgm() {
                     break;
+                }
+                if only.as_ref().is_some_and(|l| l.binary_search(&ins.pc).is_err()) {
+                    continue;
                 }
                 translate_inst(&mut tr, ins)?;
             }
@@ -1694,6 +1708,7 @@ fn translate_as(program: &Program, options: &Options, variant: &Variant, code: &
         images: tr.shapes.list(),
         sources: sources::of(plan, &tr.shapes.list()),
         reach: reach::of(plan, code),
+        formats: Formats::of(tr.mem.formats.into_iter().map(|x| x.0).collect()),
         warnings: tr.warnings,
     };
     Ok((out, WaveWant { wanted, cross_lane_reads }))
@@ -1722,6 +1737,11 @@ fn translate_inst(tr: &mut T, ins: &Inst) -> R<()> {
         Enc::Ds => lanes::ds(tr, ins),
         Enc::Flat => Err(format!("{:#x}: FLAT instructions", ins.pc)),
     }
+}
+
+/// The vector registers an image instruction takes its address from, for an image of that shape.
+pub fn image_address(i: &Inst, s: Shape) -> u16 {
+    shapes::address_words(i, images::coord_count(s) as u16)
 }
 
 pub fn image_uses(code: &[u32], user_registers: u16) -> R<Vec<(u32, ImageUse)>> {

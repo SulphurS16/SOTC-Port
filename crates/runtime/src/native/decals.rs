@@ -1,12 +1,17 @@
 //! Decals of the static world. On the console the processor waits, in the middle of the frame, for the card to say which of
 //! them can be seen, and then records those. Here it records all that lie within the view, and the card's answer goes straight
 //! into the number of instances of each draw.
+//!
+//! **In bundles** (2026-12-24). The engine draws every decal twice, a mark in the stencil for the points its box's front leaves out and then its colours, each a
+//! change of pipeline: at the plain some 1,070 draws a frame, two thirds of them of decals that can't be seen. What the mark says, whether a point's surface lies in
+//! the box, their programs can work out themselves (`gnm::shaders::Variant::inside`). And a section's decals never move: they are arranged once, those of one kind
+//! (the same programs and state) together wherever none of another kind that meets them in the world has to come between, and a bundle is one command.
 
 use super::calls::of;
-use super::own::{VISIBLE, VISIBLES, address};
+use super::own::{VISIBLES, address};
 use super::patch::{base, own, rd, wr};
 use super::core;
-use gnm::context::Prepared;
+use gnm::context::{Counted, Prepared};
 use gnm::shaders::{How, Touch};
 use parking_lot::Mutex;
 use std::collections::BTreeMap;
@@ -22,6 +27,8 @@ own! {
 /// bytes), the index range of the box they are all drawn with, and for each layer where its decals begin and end.
 const ENTRIES: u64 = 8;
 const BOUNDS: u64 = 0x28;
+/// Where the tables of their resources lie, which an entry names by words from here.
+const TABLES_AT: u64 = 0x30;
 const INDICES: u64 = 0x48;
 const BEGIN: u64 = 0x50;
 const END: u64 = 0x80;
@@ -30,6 +37,8 @@ const END: u64 = 0x80;
 const DRAW: u64 = 20;
 
 struct Answer {
+    /// Each decal's place among the arguments, on the card (0: as they are numbered).
+    places: u64,
     bits: u64,
     draws: u64,
     count: u32,
@@ -78,7 +87,8 @@ extern "sysv64" fn cull(quality: f32, section: u64, params: u64, view: u64, plan
             v.strength.retain(|x| x.0 != list);
             v.strength.push((list, quality));
         }
-        ANSWERS.lock().push(Answer { bits, draws, count, indices: (indices >> 32) as u32, first: indices as u32 });
+        let places = arranged(list).map_or(0, |a| a.at);
+        ANSWERS.lock().push(Answer { places, bits, draws, count, indices: (indices >> 32) as u32, first: indices as u32 });
         // (Where the drawing looks for the bits it now finds the draws.)
         wr(place, draws);
     }
@@ -91,31 +101,27 @@ extern "sysv64" fn cull_all(params: u64) {
     }
     let l = std::mem::take(&mut *ANSWERS.lock());
     // SAFETY: the engine's job parameters begin with its render context.
-    let (Some(c), Some(p), false) = (of(unsafe { rd(params) }), VISIBLE.pipeline(), l.is_empty()) else { return };
+    let (Some(c), Some(one), false) = (of(unsafe { rd(params) }), VISIBLES.pipeline(), l.is_empty()) else { return };
     c.barrier();
-    // (All sections in one dispatch, from a table, as the static world's: `native gather each` goes back to one each.)
-    let one = VISIBLES.pipeline().filter(|_| !super::statics::EACH.load(std::sync::atomic::Ordering::Relaxed));
-    let (mut table, mut touches, mut most) = (Vec::<[u32; 8]>::new(), Vec::new(), 0);
+    // (All sections in one dispatch, from a table, as the static world's.)
+    let (mut table, mut touches, mut most) = (Vec::<[u32; 10]>::new(), Vec::new(), 0);
     for a in &l {
         if let (Some(b), Some(d)) = (address(a.bits), address(a.draws)) {
             let t = [
                 Touch::Memory { from: a.bits, to: a.bits + a.count.div_ceil(32) as u64 * 4, how: How::Read },
                 Touch::Memory { from: a.draws, to: a.draws + a.count as u64 * DRAW, how: How::Written },
             ];
-            if one.is_some() {
-                table.push([b[0], b[1], d[0], d[1], a.count, a.indices, a.first, 0]);
-                touches.extend_from_slice(&t);
-                most = most.max(a.count.div_ceil(64));
-                continue;
-            }
-            c.run("visible decals", p, &[b[0], b[1], d[0], d[1], a.count, a.indices, a.first], [a.count.div_ceil(64), 1, 1], &t);
+            let p = address(a.places).filter(|_| a.places != 0).unwrap_or([0; 2]);
+            table.push([b[0], b[1], d[0], d[1], p[0], p[1], a.count, a.indices, a.first, 0]);
+            touches.extend_from_slice(&t);
+            most = most.max(a.count.div_ceil(64));
         }
     }
-    if let (Some(one), false) = (one, table.is_empty()) {
-        let at = core().frames().and_then(|f| f.take(table.len() as u64 * 32, 16));
+    if !table.is_empty() {
+        let at = core().frames().and_then(|f| f.take(table.len() as u64 * 40, 16));
         if let Some((at, a)) = at.and_then(|at| Some((at, address(at)?))) {
             // SAFETY: memory of this frame, ours alone, room for the table.
-            unsafe { std::ptr::copy_nonoverlapping(table.as_ptr() as *const u32, at as *mut u32, table.len() * 8) };
+            unsafe { std::ptr::copy_nonoverlapping(table.as_ptr() as *const u32, at as *mut u32, table.len() * 10) };
             c.run("visible decals", one, &[a[0], a[1]], [most, table.len() as u32, 1], &touches);
         } else {
             crate::error!("native: no memory for a frame's table of decals");
@@ -169,6 +175,134 @@ fn hidden(m: &[[f32; 4]; 5], v: &View) -> bool {
     v.planes.iter().any(|p| dot(p, column(3)) + p[3] > 1.001 * (dot(p, column(0)).abs() + dot(p, column(1)).abs() + dot(p, column(2)).abs()) + 0.01)
 }
 
+/// The box in the world about a decal's (its bounds: three half axes and the centre by columns, as `hidden` reads them).
+fn reach(b: &[[f32; 4]; 5]) -> [f32; 6] {
+    let mut o = [0.0; 6];
+    for a in 0..3 {
+        let r = b[a][0].abs() + b[a][1].abs() + b[a][2].abs();
+        (o[a], o[a + 3]) = (b[a][3] - r, b[a][3] + r);
+    }
+    o
+}
+/// Decals in their order, each with the box about it, by kind: those of one kind together, wherever none of another kind that meets them in the world has to come
+/// between. Within a bundle they keep their order, as those that meet do from bundle to bundle.
+fn bundles<K: PartialEq>(l: &[([f32; 6], K)]) -> Vec<Vec<usize>> {
+    let meet = |a: &[f32; 6], b: &[f32; 6]| (0..3).all(|k| a[k] <= b[k + 3] && b[k] <= a[k + 3]);
+    let mut out: Vec<(&K, Vec<usize>)> = vec![];
+    for (i, (r, k)) in l.iter().enumerate() {
+        // (The last batch with one that meets it: it can't come before that.)
+        let first = out.iter().rposition(|b| b.1.iter().any(|&j| meet(r, &l[j].0))).unwrap_or(0);
+        match (first..out.len()).find(|&b| out[b].0 == k) {
+            Some(b) => out[b].1.push(i),
+            None => out.push((k, vec![i])),
+        }
+    }
+    out.into_iter().map(|x| x.1).collect()
+}
+
+/// A list's decals as they are drawn.
+struct Arranged {
+    /// Each decal's place among the arguments.
+    places: Vec<u32>,
+    /// The card's: those places (four bytes each), and in their order the pointers to the decals' tables (eight bytes each); how many each bundle has.
+    at: u64,
+    pointers: u64,
+    counts: u64,
+    layers: Vec<Mutex<Vec<Bundle>>>,
+}
+struct Bundle {
+    members: Vec<u32>,
+    first: u32,
+    /// Its word among the counts.
+    number: u32,
+    /// What its command needs, and under which circumstances that holds.
+    prepared: Option<(u64, Prepared)>,
+    /// Its decals differ in more than their tables: drawn one by one.
+    never: bool,
+}
+/// Decals drawn in bundles (`native decals together|each`).
+pub static TOGETHER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+/// What a list's decals are arranged as; None: they stay as they are numbered.
+type Kept = Option<Arc<Arranged>>;
+static ARRANGED: Mutex<BTreeMap<u64, Kept>> = Mutex::new(BTreeMap::new());
+
+fn arranged(list: u64) -> Kept {
+    let mut l = ARRANGED.lock();
+    // SAFETY: the engine's list of decals, whole when its section is culled for the first time.
+    l.entry(list).or_insert_with(|| unsafe { arrange(list) }.map(Arc::new)).clone()
+}
+
+/// Whether a decal's constants describe its box as `shaders::Variant::inside` has it: from the box as it is drawn, half a metre about its middle each way, to the
+/// world (three rows), and from there into the box, x and y from -1 to 1 and z from 0 to 1.
+///
+/// # Safety
+/// `table` is a decal's.
+unsafe fn boxed(table: u64) -> bool {
+    unsafe {
+        let own: u64 = rd::<u64>(rd::<u64>(table + 0x10)) & 0xFFFF_FFFF_FFFF;
+        let (out, into): ([[f32; 4]; 3], [[f32; 4]; 4]) = (rd(own), rd(own + 0x30));
+        // One after the other: what becomes of the box's own places.
+        let m: [[f32; 4]; 4] = std::array::from_fn(|r| std::array::from_fn(|c| (0..3).map(|k| into[r][k] * out[k][c]).sum::<f32>() + if c == 3 { into[r][3] } else { 0.0 }));
+        let is = [[2.0, 0.0, 0.0, 0.0], [0.0, 2.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.5], [0.0, 0.0, 0.0, 1.0]];
+        m.iter().flatten().zip(is.iter().flatten()).all(|(a, b)| (a - b).abs() < 0.01)
+    }
+}
+
+/// # Safety
+/// `list` is one of the engine's.
+unsafe fn arrange(list: u64) -> Option<Arranged> {
+    unsafe {
+        let n = rd::<u32>(list) as usize;
+        let (entries, bounds, tables): (u64, u64, u64) = (rd(list + ENTRIES), rd(list + BOUNDS), rd(list + TABLES_AT));
+        // (An entry: the material, where its table lies, its value for the stencil. Of a material's technique 6, a decal's colours: its programs, its stages.)
+        let kind = |i: usize| {
+            let e = entries + i as u64 * 0x10;
+            let material: u64 = rd(e);
+            let of = material + 6 * 0x48;
+            (rd::<u64>(of + 0x70), rd::<u64>(of + 0x90), rd::<u32>(of + 0x98), rd::<[u32; 2]>(material + 0x560), rd::<[u32; 3]>(material + 0x458), rd::<u8>(e + 10))
+        };
+        let layers: Vec<(usize, usize)> = (0..(END - BEGIN) / 4).map(|k| (rd::<u32>(list + BEGIN + k * 4) as usize, rd::<u32>(list + END + k * 4) as usize)).collect();
+        // (Every one's constants have to say of its box what the programs' test takes them to.)
+        if let Some(i) = (0..n).find(|&i| !boxed(tables + rd::<u16>(entries + i as u64 * 0x10 + 8) as u64 * 4)) {
+            crate::warn!("native: decals of list {list:#x} aren't drawn in bundles: number {i} of {n} has another box");
+            return None;
+        }
+        // (Every decal in one layer, or they stay as they are.)
+        let mut of = vec![0u8; n];
+        for &(a, b) in &layers {
+            of.get_mut(a..b.max(a))?.iter_mut().for_each(|x| *x += 1);
+        }
+        if n == 0 || of.iter().any(|x| *x != 1) {
+            return None;
+        }
+        let (mut places, mut pointers, mut counts, mut next) = (vec![0u32; n], vec![0u64; n], vec![], 0u32);
+        let mut out = vec![];
+        for (a, b) in layers {
+            let l: Vec<_> = (a..b).map(|i| (reach(&rd(bounds + i as u64 * 0x50)), kind(i))).collect();
+            let mut bs = vec![];
+            for m in bundles(&l) {
+                let first = next;
+                for &k in &m {
+                    places[a + k] = next;
+                    pointers[next as usize] = tables + rd::<u16>(entries + (a + k) as u64 * 0x10 + 8) as u64 * 4;
+                    next += 1;
+                }
+                counts.push(m.len() as u32);
+                bs.push(Bundle { members: m.iter().map(|k| (a + k) as u32).collect(), first, number: counts.len() as u32 - 1, prepared: None, never: false });
+            }
+            out.push(Mutex::new(bs));
+        }
+        let c = core();
+        let put = |w: &[u32]| {
+            let at = c.arena.take(&c.space, w.len() as u64 * 4)?;
+            c.arena.put(at, std::slice::from_raw_parts(w.as_ptr() as *const u8, w.len() * 4)).ok()?;
+            Some(at)
+        };
+        let pointers: Vec<u32> = pointers.iter().flat_map(|p| [*p as u32, (*p >> 32) as u32]).collect();
+        Some(Arranged { at: put(&places)?, pointers: put(&pointers)?, counts: put(&counts)?, places, layers: out })
+    }
+}
+
 /// Draws a section's decals of one layer.
 extern "sysv64" fn draw(list: u64, draws: u64, layer: u32, params: u64) {
     /// The engine's function for one decal: its mark in the stencil, then its colours.
@@ -197,10 +331,56 @@ extern "sysv64" fn draw(list: u64, draws: u64, layer: u32, params: u64) {
             l
         };
         let mut known = known.lock();
+        let arranged = arranged(list);
+        let place = |i: usize| draws + arranged.as_ref().map_or(i as u64, |a| a.places[i] as u64) * DRAW;
         let mut n = 0;
+        // Draws one decal as the engine does, its mark and its colours; keeps what those needed.
+        let mut alone = |i: usize, known: &mut Vec<Option<(u64, Vec<Prepared>)>>| match &known[i] {
+            Some((then, l)) if *then == now => {
+                if let Some(c) = of(rc) {
+                    l.iter().for_each(|p| c.draw_again(p, place(i)));
+                }
+            }
+            _ => {
+                of(rc).map(|c| c.drawn_by(place(i)));
+                one(params, list, entries + i as u64 * 0x10, globals + 0x29c);
+                let (l, settled) = of(rc).map(|c| c.drawn()).unwrap_or_default();
+                known[i] = (settled && l.len() == 2).then_some((now, l));
+            }
+        };
+        let trying = TELL_LAYERS.load(std::sync::atomic::Ordering::Relaxed) > 0 || DIRECT.load(std::sync::atomic::Ordering::Relaxed) || NOWHERE.load(std::sync::atomic::Ordering::Relaxed);
+        if let Some(a) = arranged.as_ref().filter(|a| TOGETHER.load(std::sync::atomic::Ordering::Relaxed) && !trying && (layer as usize) < a.layers.len()) {
+            for b in a.layers[layer as usize].lock().iter_mut() {
+                let seen: Vec<usize> = b.members.iter().map(|&i| i as usize).filter(|&i| !hidden(&rd(bounds + i as u64 * 0x50), &view)).collect();
+                n += seen.len();
+                let Some(&head) = seen.first() else { continue };
+                if let (Some((then, p)), Some(c)) = (&b.prepared, of(rc)) {
+                    if *then == now && p.there() {
+                        let (indices, wide) = p.indexed();
+                        c.draw_counted(p, &Counted { draws: draws + b.first as u64 * DRAW, count: a.counts + b.number as u64 * 4, records: a.pointers + b.first as u64 * 8, most: b.members.len() as u32, indices, wide });
+                        continue;
+                    }
+                }
+                seen.iter().for_each(|&i| alone(i, &mut known));
+                if let (false, Some((then, l)), Some(c)) = (b.never, &known[head], of(rc)) {
+                    if *then == now && b.prepared.as_ref().is_none_or(|p| p.0 != now) {
+                        let table = rd::<u64>(list + TABLES_AT) + rd::<u16>(entries + head as u64 * 0x10 + 8) as u64 * 4;
+                        b.prepared = c.together(&l[1], table).map(|p| (now, p));
+                        b.never = b.prepared.is_none();
+                    }
+                }
+            }
+            wr(rc + 0x1C0, 0u64);
+            wr(rc + 0x1C8, u32::MAX);
+            COUNT.fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+            OF.fetch_add((to - from) as usize, std::sync::atomic::Ordering::Relaxed);
+            return;
+        }
         // (`native decals tell`: how the layer's draws change pipelines and programs, once.)
         let telling = TELL_LAYERS.load(std::sync::atomic::Ordering::Relaxed) > 0 && TELL_LAYERS.fetch_sub(1, std::sync::atomic::Ordering::Relaxed) > 0;
         let mut seq: Vec<(usize, u64, u64)> = vec![];
+        // (With it: each decal's box in the world, its colours' pipeline and state, how many registers they have.)
+        let mut placed: Vec<([f32; 6], String)> = vec![];
         let mut states: Vec<String> = vec![];
         // (`native decals nowhere`, a trial: what starting them costs, without their pixels.)
         let was = NOWHERE.load(std::sync::atomic::Ordering::Relaxed).then(|| of(rc).map(|c| c.nowhere(None))).flatten();
@@ -209,13 +389,15 @@ extern "sysv64" fn draw(list: u64, draws: u64, layer: u32, params: u64) {
                 continue;
             }
             n += 1;
-            let arguments = draws + i as u64 * DRAW;
+            let arguments = place(i);
             match &known[i] {
                 Some((then, l)) if *then == now => {
                     if telling {
                         if TABLES.fetch_update(std::sync::atomic::Ordering::Relaxed, std::sync::atomic::Ordering::Relaxed, |n| n.checked_sub(1)).is_ok() {
                             l.iter().for_each(tables);
                         }
+                        let m: [[f32; 4]; 5] = rd(bounds + i as u64 * 0x50);
+                        placed.push((reach(&m), l.last().map_or(String::new(), |p| format!("{} {}", p.sameness().0, p.sameness().1))));
                         seq.extend(l.iter().map(|p| { let (pl, _) = p.sameness(); let (v, px) = p.programs(); (pl, v, px.map_or(0, |x| x.0)) }));
                         if states.is_empty() {
                             states.extend(l.iter().map(|p| p.sameness().1));
@@ -231,12 +413,7 @@ extern "sysv64" fn draw(list: u64, draws: u64, layer: u32, params: u64) {
                         }
                     }
                 }
-                _ => {
-                    of(rc).map(|c| c.drawn_by(arguments));
-                    one(params, list, entries + i as u64 * 0x10, globals + 0x29c);
-                    let (l, settled) = of(rc).map(|c| c.drawn()).unwrap_or_default();
-                    known[i] = (settled && l.len() == 2).then_some((now, l));
-                }
+                _ => alone(i, &mut known),
             }
         }
         if let (Some(w), Some(c)) = (was, of(rc)) {
@@ -247,6 +424,7 @@ extern "sysv64" fn draw(list: u64, draws: u64, layer: u32, params: u64) {
             let pipelines = seq.iter().map(|x| x.0).collect::<std::collections::HashSet<_>>().len();
             let pixels = seq.iter().map(|x| x.2).collect::<std::collections::HashSet<_>>().len();
             let marks_same = seq.chunks(2).filter(|c| c.len() == 2 && c[0].0 == c[1].0).count();
+            crate::info!("native: decals of layer {layer}, list {list:#x}: {} in view of {}, {} bundles", placed.len(), to - from, bundles(&placed).len());
             crate::info!("native: decals of layer {layer}: {} draws, {changes} changes of pipeline, {pipelines} pipelines, {pixels} pixel programs; {marks_same} decals draw both with one pipeline; first: {:x?}; states {states:?}", seq.len(), &seq[..seq.len().min(4)]);
         }
         // (The engine's own memory of the index buffer holds no longer.)
@@ -320,6 +498,27 @@ static KNOWN: Mutex<BTreeMap<u64, Decals>> = Mutex::new(BTreeMap::new());
 /// A section's decals are gone, or it has others.
 pub fn forget(list: u64) {
     KNOWN.lock().remove(&list);
+    if let Some(Some(a)) = ARRANGED.lock().remove(&list) {
+        for p in [a.at, a.pointers, a.counts] {
+            core().arena.give(p);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decals_that_meet_keep_their_order() {
+        let at = |x: f32, k: u8| ([x, 0.0, 0.0, x + 1.0, 1.0, 1.0], k);
+        // Apart: by kind, whatever the order.
+        assert_eq!(bundles(&[at(0.0, 1), at(5.0, 2), at(10.0, 1), at(15.0, 2)]), [vec![0, 2], vec![1, 3]]);
+        // The third meets the second, of another kind: it can't join the first's bundle before that.
+        assert_eq!(bundles(&[at(0.0, 1), at(5.0, 2), at(5.5, 1), at(15.0, 1)]), [vec![0, 3], vec![1], vec![2]]);
+        // One kind over itself stays one bundle, in its order.
+        assert_eq!(bundles(&[at(0.0, 1), at(0.5, 1), at(0.7, 1)]), [vec![0, 1, 2]]);
+    }
 }
 
 /// Decals recorded, and there were, since this was last asked.

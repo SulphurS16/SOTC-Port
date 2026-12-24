@@ -579,15 +579,19 @@ impl Gpu {
                     _ => {}
                 }
             }
-            let prio = [1.0f32];
+            let prio = [1.0f32; 2];
             // (Another family that computes: work there goes on beside the drawing. And one that only copies. Only where asked for,
             // `QUEUES`: every family in use has to share every image, which other makers' cards may pay for.)
             let all = instance.get_physical_device_queue_family_properties(pdev);
             let of = |yes: vk::QueueFlags, no: vk::QueueFlags| all.iter().position(|q| q.queue_flags.contains(yes) && !q.queue_flags.intersects(no) && q.timestamp_valid_bits > 0).map(|f| f as u32);
-            let beside = of(vk::QueueFlags::COMPUTE, vk::QueueFlags::GRAPHICS).filter(|_| QUEUES.load(Relaxed) && !without("beside"));
+            // (Or a second queue of the drawing's own family, `GPU_BESIDE=drawing`: on this card the family for compute work alone began each piece late and ran it
+            // slowly, found by another port.)
+            let second = all.get(family as usize).is_some_and(|q| q.queue_count >= 2) && std::env::var("GPU_BESIDE").is_ok_and(|v| v == "drawing");
+            let beside = if second { Some(family) } else { of(vk::QueueFlags::COMPUTE, vk::QueueFlags::GRAPHICS) }.filter(|_| QUEUES.load(Relaxed) && !without("beside"));
             let copies = beside.and_then(|_| of(vk::QueueFlags::TRANSFER, vk::QueueFlags::GRAPHICS | vk::QueueFlags::COMPUTE)).filter(|_| !without("copies"));
-            let sharing: Vec<u32> = [Some(family), beside, copies].into_iter().flatten().collect();
-            let queues: Vec<_> = sharing.iter().map(|&f| vk::DeviceQueueCreateInfo::default().queue_family_index(f).queue_priorities(&prio)).collect();
+            let sharing: Vec<u32> = [Some(family), beside.filter(|f| *f != family), copies].into_iter().flatten().collect();
+            let two = beside == Some(family);
+            let queues: Vec<_> = sharing.iter().map(|&f| vk::DeviceQueueCreateInfo::default().queue_family_index(f).queue_priorities(&prio[..1 + (two && f == family) as usize])).collect();
             let mut info = vk::DeviceCreateInfo::default().queue_create_infos(&queues).enabled_features(&want).push_next(&mut w11).push_next(&mut w12).push_next(&mut w13);
             if robust {
                 names.push(ash::ext::robustness2::NAME.as_ptr());
@@ -677,7 +681,10 @@ impl Gpu {
             let info = info.enabled_extension_names(&names);
             let dev = instance.create_device(pdev, &info, None).map_err(|e| format!("device: {e}"))?;
             let families = [family, beside.unwrap_or(family), copies.unwrap_or(family)];
-            let queue = families.map(|f| dev.get_device_queue(f, 0));
+            let mut queue = families.map(|f| dev.get_device_queue(f, 0));
+            if two {
+                queue[1] = dev.get_device_queue(family, 1);
+            }
             let binaries = if keep { binary::Binaries::new(&instance, &dev, BINARIES.lock().clone()) } else { None };
             if let Some(b) = &binaries {
                 let (n, bytes) = b.held();

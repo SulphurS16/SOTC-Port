@@ -15,6 +15,7 @@
 mod emit;
 pub mod program;
 pub mod keep;
+pub mod sameness;
 pub use emit::{Class, Shape};
 pub use program::{Parameter, Program, Stage};
 
@@ -118,6 +119,10 @@ pub struct Variant {
     pub moves: Option<Moves>,
     /// What it reads isn't files' textures: it isn't asked for its wishes (`Options::wishes`).
     pub unasked: bool,
+    /// Vertex programs drawn with where nothing but the depth counts: only what the position needs of them (`sameness::Does::needs`).
+    pub position: bool,
+    /// Decals' pixel programs drawn many in one go: they leave out the points outside their box themselves (`emit::inside`).
+    pub inside: bool,
     /// For looking for faults: before the instruction at each of these places (bytes) count the lanes at work, and keep a
     /// register (from 256 on a vector register) of one of them. Two words each in the buffer `ROW_IMAGES` names in words 2, 3.
     pub probes: Vec<(u32, Option<u16>)>,
@@ -150,7 +155,7 @@ pub enum Movers {
 }
 
 pub use emit::moves::WORDS as MOVES_WORDS;
-pub use emit::{ANY, How, ImageUse, Look, Named, Reach, Source, Touch};
+pub use emit::{ANY, ANY_FORMAT, FORMAT_BITS, Formats, How, ImageUse, Look, MOST_FORMATS, Named, Reach, Source, Touch};
 
 /// A translated program.
 #[derive(Clone, Debug)]
@@ -177,6 +182,8 @@ pub struct Shader {
     pub sources: Vec<Source>,
     /// What it touches, to be worked out from a dispatch's registers.
     pub reach: Reach,
+    /// Vertex: the buffers' formats its pipelines can be made for, one specialization constant each, numbered from 0.
+    pub formats: Formats,
     pub warnings: Vec<String>,
 }
 

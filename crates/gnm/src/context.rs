@@ -228,6 +228,10 @@ pub struct Prepared {
 }
 
 impl Prepared {
+    /// Its pipeline is made.
+    pub fn there(&self) -> bool {
+        self.pipeline.there()
+    }
     /// What tells draws apart for the card's work of changing between them: the pipeline and its raster state (diagnostics).
     pub fn sameness(&self) -> (usize, String) {
         (self.pipeline as *const Planned as usize, format!("{:?}", self.raster))
@@ -278,6 +282,8 @@ pub struct Context {
     clear_stencil: Option<u8>,
     key: Key,
     key_changed: bool,
+    /// The program that stands in for the vertex program set, where the pass counts nothing but the depth (`Programs::depth_alone`).
+    stand: Option<&'static crate::programs::Stand>,
     pipeline: Option<&'static Planned>,
     mask: u32,
     colors_off: bool,
@@ -316,7 +322,7 @@ pub struct Context {
 /// SAFETY: a context moves between threads only as a whole; the addresses in it are the game's.
 unsafe impl Send for Context {}
 
-const NO_KEY: Key = Key { vertex: 0, pixel: 0, blend: [0; 8], mask: 0, colors: [Format::NONE; 8], depth: Format::NONE, topology: Topology::Triangles, lines: false, editions: [0; 2], probed: 0, record: [NO_RECORD; 2] };
+use crate::programs::NO_KEY;
 
 /// # Safety
 /// `a` is readable memory of the game.
@@ -343,6 +349,7 @@ impl Context {
             clear_stencil: None,
             key: NO_KEY,
             key_changed: true,
+            stand: None,
             pipeline: None,
             mask: 0xFFFF_FFFF,
             colors_off: false,
@@ -1062,6 +1069,20 @@ impl Context {
         if (self.wait || self.targets_changed || !self.in_pass) && !self.begin_pass() {
             return false;
         }
+        // (Where nothing but the depth counts, one program stands in for all that place their vertices alike.)
+        if self.key_changed {
+            let bare = self.key.colors.iter().all(|c| *c == Format::NONE) && self.key.probed == 0 && np.is_empty();
+            self.stand = if bare { self.core.programs.depth_alone(vertex, self.stages[PIXEL].program) } else { None };
+        }
+        // (The formats this draw's vertex buffers have: its pipeline is made for them, `Programs::formats`.)
+        let formats = match self.stand {
+            Some(s) => self.core.programs.formats_alone(s, &self.stages[VERTEX].user, self.core),
+            None => self.core.programs.formats(vertex, &self.stages[VERTEX].user, self.core),
+        };
+        if self.key.formats != formats {
+            self.key.formats = formats;
+            self.key_changed = true;
+        }
         if self.key_changed {
             self.key_changed = false;
             let written = self.stages[PIXEL].program.map_or(0, |p| p.source.registers.get(11).copied().unwrap_or(0));
@@ -1072,7 +1093,11 @@ impl Context {
                     self.key.mask &= !(15 << (4 * i));
                 }
             }
-            self.pipeline = Some(self.core.programs.graphics(&self.key));
+            let k = match self.stand {
+                Some(s) => Key { vertex: s.program as *const Program as usize, depth: self.key.depth, topology: self.key.topology, lines: self.key.lines, record: [self.key.record[0], NO_RECORD], formats, alone: true, ..NO_KEY },
+                None => self.key,
+            };
+            self.pipeline = Some(self.core.programs.graphics(&k));
         }
         let Some(pipeline) = self.pipeline else { return false };
         let has_depth = self.key.depth != Format::NONE;
@@ -1397,6 +1422,26 @@ impl Context {
             return None;
         }
         self.prepared(record[0])
+    }
+    /// What many decals of one kind need to be drawn with one command (`draw_counted`), from what the colours of one of them were drawn with alone: each finds its own
+    /// table of resources, `table` for the one given, by its number, and leaves out what is outside its box itself, without the bit in the stencil that its mark sets
+    /// (0x80). None: they take more than that table.
+    pub fn together(&self, p: &Prepared, table: u64) -> Option<Prepared> {
+        let k = p.pipeline.key();
+        // SAFETY: programs are never freed; the key was made from references to them.
+        let register = |a: usize| unsafe { (a as *const Program).as_ref() }?.source.usage.iter().find(|u| u.kind == shaders::program::usage::TABLE_OF_RESOURCES && u.register < 15).map(|u| u.register);
+        let at = [register(k.vertex)?, register(k.pixel)?];
+        let is = |s: usize| p.user[s][at[s] as usize] as u64 | (p.user[s][at[s] as usize + 1] as u64) << 32;
+        if k.record != [NO_RECORD; 2] || is(0) != table || is(1) != table {
+            return None;
+        }
+        let mut raster = p.raster;
+        (raster.stencil_read, raster.stencil_ref, raster.stencil_write) = (raster.stencil_read & !0x80, raster.stencil_ref & !0x80, 0);
+        for f in [&mut raster.front, &mut raster.back] {
+            f.ops = [0; 3];
+        }
+        let record = [at[0], at[1] | crate::programs::INSIDE];
+        Some(Prepared { pipeline: self.core.programs.graphics(&Key { record, ..k }), raster, indices: p.indices, record: at[0], registers: p.registers, user: p.user })
     }
     /// What the draw needs that was just made ready.
     fn prepared(&self, record: u8) -> Option<(Prepared, bool)> {

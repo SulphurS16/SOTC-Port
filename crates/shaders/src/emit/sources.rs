@@ -75,7 +75,7 @@ pub enum Look {
 }
 
 /// Whether the processor can follow a word to where it comes from.
-fn followed(p: &Prov) -> bool {
+pub(super) fn followed(p: &Prov) -> bool {
     match p {
         Prov::Unknown | Prov::DynLo(_) | Prov::DynHi(_) => false,
         Prov::User(_) | Prov::Const(_) => true,

@@ -748,6 +748,7 @@ impl Textures {
             let make = || -> Result<_, String> {
                 let (v, p) = (module(include_bytes!("own/whole.spv"))?, module(include_bytes!("own/depth.spv"))?);
                 self.g.graphics(&gpu::PipelineDesc {
+                    vertex_constants: &[],
                     vertex: Some(&v),
                     pixel: Some(&p),
                     topology: gpu::Topology::Triangles,

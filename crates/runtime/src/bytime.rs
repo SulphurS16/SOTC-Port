@@ -193,8 +193,64 @@ pub fn install(p: &mut crate::patch::Patcher) {
 
 /// Tells the game that its frames last 1/n s (0: as they do).
 pub fn pretend(n: u32) {
+    FIXED.store(n != 0, Relaxed);
     PRETEND.store(if n == 0 { 0 } else { (1.0 / n.clamp(10, 2000) as f32).to_bits() }, Release);
     crate::info!("by time: the game's frames last {}", if n == 0 { "as long as they take".into() } else { format!("1/{n} s") });
+}
+
+/// The game's steps made even (`SOTC_EVEN_STEPS=0`: each as long as the clock says).
+///
+/// Without a limit the graphics card holds the game up: pictures come out evenly (from one to the next 0.4 ms apart on 2026-12-24, at 200 a second), but the game
+/// begins its frames whenever there is room again, 1.2 ms apart, and steps by those lengths: what moves at one speed jumps a quarter of its way more or less from
+/// picture to picture. So a frame steps by the mean of the last ones, and what the clock and the steps have come apart by is worked off a little at a time: over any
+/// second the game has gone as far as the clock. After a stop (something was loaded) and below 25 frames a second the clock's own lengths count. (What the owner's
+/// another port measured as the smoothest.)
+struct Even {
+    last: Option<std::time::Instant>,
+    lengths: [f32; EVEN],
+    n: usize,
+    /// Real time that wasn't stepped yet.
+    owed: f32,
+}
+const EVEN: usize = 12;
+static STEPS: parking_lot::Mutex<Even> = parking_lot::Mutex::new(Even { last: None, lengths: [0.0; EVEN], n: 0, owed: 0.0 });
+/// A test has set `PRETEND`.
+static FIXED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// `native steps even|clock`.
+pub static EVEN_STEPS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+impl Even {
+    /// The step for a frame begun `d` seconds after the last; 0: the clock's own.
+    fn step(&mut self, d: f32) -> f32 {
+        let known = self.n.min(EVEN);
+        let mean = self.lengths[..known].iter().sum::<f32>() / known.max(1) as f32;
+        if d > 0.04 || known == EVEN && d > mean * 3.0 {
+            (self.n, self.owed) = (0, 0.0);
+            return 0.0;
+        }
+        self.lengths[self.n % EVEN] = d;
+        self.n += 1;
+        if self.n < EVEN {
+            return 0.0;
+        }
+        let mean = self.lengths.iter().sum::<f32>() / EVEN as f32;
+        self.owed += d;
+        let step = (mean + (self.owed - mean) * 0.1).clamp(mean * 0.8, mean * 1.2);
+        self.owed -= step;
+        step
+    }
+}
+
+/// A frame of the game's begins (`native::frame::wait_frame`): how long its step is.
+pub fn begun() {
+    if FIXED.load(Relaxed) {
+        return;
+    }
+    let mut s = STEPS.lock();
+    let now = std::time::Instant::now();
+    let d = s.last.replace(now).map_or(1.0, |t| (now - t).as_secs_f32());
+    let step = if EVEN_STEPS.load(Relaxed) { s.step(d) } else { 0.0 };
+    PRETEND.store(step.to_bits(), Release);
 }
 
 /// Run before the step is stored (rbx = the loop's timer): with a pretended step, xmm2 and [rbx+0x28] become it; then the
@@ -910,5 +966,26 @@ fn anims_frame() {
             }
         }
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod even_tests {
+    use super::*;
+
+    #[test]
+    fn uneven_frames_step_evenly_and_lose_no_time() {
+        let mut e = Even { last: None, lengths: [0.0; EVEN], n: 0, owed: 0.0 };
+        // Short and long in turns, as frames begin while the card holds the game up.
+        let l: Vec<f32> = (0..2000).map(|i| if i % 2 == 0 { 0.0035 } else { 0.0061 }).collect();
+        let steps: Vec<f32> = l.iter().map(|d| match e.step(*d) { 0.0 => *d, s => s }).collect();
+        let (real, stepped): (f32, f32) = (l.iter().sum(), steps.iter().sum());
+        assert!((real - stepped).abs() < 0.01, "{real} {stepped}");
+        let apart = steps[100..].windows(2).map(|w| (w[1] - w[0]).abs()).fold(0.0, f32::max);
+        assert!(apart < 0.0005, "{apart}");
+        // A stop counts as it was, and what follows begins anew.
+        assert_eq!(e.step(0.2), 0.0);
+        assert_eq!(e.step(0.005), 0.0);
+        assert_eq!(e.owed, 0.0);
     }
 }

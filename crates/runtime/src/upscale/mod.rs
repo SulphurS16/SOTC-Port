@@ -642,7 +642,7 @@ unsafe fn kernel(words: &[u32], bindings: &[vk::DescriptorType], push: u32) -> R
 }
 
 struct Kernels {
-    depth: Kernel,
+    inputs: Kernel,
     picture: Kernel,
 }
 
@@ -650,6 +650,9 @@ struct Images {
     /// The render size and the upscaler's output's.
     size: ((u32, u32), (u32, u32)),
     depth: Own,
+    /// The scene and its motion without anything that is no number.
+    color: Own,
+    motion: Own,
     output: Own,
     /// Not yet in GENERAL layout.
     fresh: bool,
@@ -850,13 +853,13 @@ impl State {
             let s = vk::DescriptorType::SAMPLED_IMAGE;
             let words = |b: &[u8]| -> Vec<u32> { b.chunks_exact(4).map(|b| u32::from_le_bytes(b.try_into().unwrap())).collect() };
             // SAFETY: programs of the port's own, with the bindings they were written with.
-            let (depth, picture) = unsafe {
+            let (inputs, picture) = unsafe {
                 (
-                    kernel(&words(include_bytes!("../native/programs/depth.spv")), &[s, vk::DescriptorType::STORAGE_IMAGE], 8)?,
+                    kernel(&words(include_bytes!("../native/programs/inputs.spv")), &[s, s, s, vk::DescriptorType::STORAGE_IMAGE, vk::DescriptorType::STORAGE_IMAGE, vk::DescriptorType::STORAGE_IMAGE], 8)?,
                     kernel(&words(include_bytes!("../native/programs/picture.spv")), &[s, s, vk::DescriptorType::STORAGE_BUFFER, vk::DescriptorType::STORAGE_IMAGE], 28)?,
                 )
             };
-            self.kernels = Some(Kernels { depth, picture });
+            self.kernels = Some(Kernels { inputs, picture });
         }
         Ok(self.kernels.as_ref().unwrap())
     }
@@ -867,18 +870,22 @@ impl State {
         }
         if let Some(old) = self.images.take() {
             // (A new size: the old ones may still be in flight.)
-            let_go(Old::Image(old.depth));
-            let_go(Old::Image(old.output));
-        }
-        let depth = Own::new(size.0, size.1, vk::Format::R32_SFLOAT)?;
-        let output = match Own::new(out.0, out.1, vk::Format::R16G16B16A16_SFLOAT) {
-            Ok(o) => o,
-            Err(e) => {
-                depth.destroy();
-                return Err(e);
+            for o in [old.depth, old.color, old.motion, old.output] {
+                let_go(Old::Image(o));
             }
-        };
-        self.images = Some(Images { size: (size, out), depth, output, fresh: true });
+        }
+        let mut l = Vec::with_capacity(4);
+        for (s, f) in [(size, vk::Format::R32_SFLOAT), (size, vk::Format::R16G16B16A16_SFLOAT), (size, vk::Format::R16G16_SFLOAT), (out, vk::Format::R16G16B16A16_SFLOAT)] {
+            match Own::new(s.0, s.1, f) {
+                Ok(o) => l.push(o),
+                Err(e) => {
+                    l.into_iter().for_each(|o: Own| o.destroy());
+                    return Err(e);
+                }
+            }
+        }
+        let [depth, color, motion, output] = <[Own; 4]>::try_from(l).ok().expect("four pictures");
+        self.images = Some(Images { size: (size, out), depth, color, motion, output, fresh: true });
         self.layouts(cb);
         Ok(())
     }
@@ -886,7 +893,7 @@ impl State {
     /// The new images into GENERAL layout.
     fn layouts(&mut self, cb: vk::CommandBuffer) {
         let Some(im) = self.images.as_mut().filter(|i| i.fresh) else { return };
-        layout_general(cb, &[im.depth.img.image, im.output.img.image]);
+        layout_general(cb, &[im.depth.img.image, im.color.img.image, im.motion.img.image, im.output.img.image]);
         im.fresh = false;
     }
 
@@ -931,22 +938,23 @@ impl State {
         (if mt & 1 != 0 { size.0 as f32 } else { -(size.0 as f32) }, if mt & 2 != 0 { size.1 as f32 } else { -(size.1 as f32) })
     }
 
-    /// The depth as R32F into the port's copy.
-    fn depth_copy(&mut self, cb: vk::CommandBuffer, i: &Inputs) -> Result<(), String> {
+    /// What the upscaler gets, into pictures of the port's own: the depth as plain numbers, the scene and its motion without anything that is no number.
+    fn inputs(&mut self, cb: vk::CommandBuffer, i: &Inputs) -> Result<(), String> {
         let (w, h) = i.size;
         let c = ctx();
-        let k = &self.kernels()?.depth;
+        let k = &self.kernels()?.inputs;
         let (pipeline, layout) = (k.pipeline, k.layout);
-        let dst_view = self.images.as_ref().ok_or("no depth image")?.depth.img.view;
+        let im = self.images.as_ref().ok_or("no pictures for the inputs")?;
         barrier(cb);
         unsafe {
             c.device.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, pipeline);
-            let src = [image_info(i.depth_view)];
-            let dst = [image_info(dst_view)];
-            let w0 = [
-                vk::WriteDescriptorSet::default().dst_binding(0).descriptor_type(vk::DescriptorType::SAMPLED_IMAGE).image_info(&src),
-                vk::WriteDescriptorSet::default().dst_binding(1).descriptor_type(vk::DescriptorType::STORAGE_IMAGE).image_info(&dst),
-            ];
+            let src = [i.depth_view, i.color.view, i.mv.view].map(|v| [image_info(v)]);
+            let dst = [im.depth.img.view, im.color.img.view, im.motion.img.view].map(|v| [image_info(v)]);
+            let mut w0 = [vk::WriteDescriptorSet::default(); 6];
+            for k in 0..3 {
+                w0[k] = vk::WriteDescriptorSet::default().dst_binding(k as u32).descriptor_type(vk::DescriptorType::SAMPLED_IMAGE).image_info(&src[k]);
+                w0[k + 3] = vk::WriteDescriptorSet::default().dst_binding(k as u32 + 3).descriptor_type(vk::DescriptorType::STORAGE_IMAGE).image_info(&dst[k]);
+            }
             c.push_desc.cmd_push_descriptor_set(cb, vk::PipelineBindPoint::COMPUTE, layout, 0, &w0);
             let pc: Vec<u8> = [w, h].iter().flat_map(|v| v.to_le_bytes()).collect();
             c.device.cmd_push_constants(cb, layout, vk::ShaderStageFlags::COMPUTE, 0, &pc);
@@ -970,10 +978,10 @@ impl State {
         self.dt = dt_ms;
         let dt_ms = (dt_ms * went).max(1.0);
         reset |= stale;
-        self.depth_copy(cb, i)?;
+        self.inputs(cb, i)?;
         let im = self.images.as_ref().unwrap();
         let s = Self::mv_scale(i.size);
-        let f = Frame { color: &i.color, mv: &i.mv, depth: &im.depth.img, output: &im.output.img, size: i.size, out_size: to, jitter, mv_scale: (s.0 * went, s.1 * went), reset, dt_ms };
+        let f = Frame { color: &im.color.img, mv: &im.motion.img, depth: &im.depth.img, output: &im.output.img, size: i.size, out_size: to, jitter, mv_scale: (s.0 * went, s.1 * went), reset, dt_ms };
         let out = im.output.img.view;
         let (_, _, b) = self.backend.as_mut().unwrap();
         b.evaluate(cb, &f)?;

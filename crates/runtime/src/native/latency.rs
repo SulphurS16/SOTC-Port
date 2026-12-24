@@ -570,6 +570,7 @@ impl Own {
             let (frame, end, busy) = self.ends.pop_front().unwrap();
             let begun = BEGUN.lock()[frame as usize % 64];
             if let (Some(b), Some(e), true) = (begun.1, g.when(end), begun.0 == frame) {
+                super::frame::card_time(frame, e, (busy as f64 * ns / 1e6) as f32);
                 note_latency(e.saturating_duration_since(b), begun.2 as f64, begun.3, (busy as f64 * ns / 1e6) as f32);
             }
         }

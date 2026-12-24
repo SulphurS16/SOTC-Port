@@ -256,6 +256,7 @@ impl Shader {
             s.put(&mut w);
         }
         self.reach.put(&mut w);
+        self.formats.put(&mut w);
         w.len(self.warnings.len());
         for x in &self.warnings {
             w.str(x);
@@ -277,10 +278,11 @@ impl Shader {
         let images = (0..r.len()?).map(|_| get_image(&mut r)).collect::<Option<Vec<_>>>()?;
         let sources = (0..r.len()?).map(|_| crate::Source::get(&mut r)).collect::<Option<Vec<_>>>()?;
         let reach = crate::Reach::get(&mut r)?;
+        let formats = crate::Formats::get(&mut r)?;
         let warnings = (0..r.len()?).map(|_| r.str()).collect::<Option<Vec<_>>>()?;
         let n = r.u32()? as usize;
         let spirv = (0..n).map(|_| r.u32()).collect::<Option<Vec<_>>>()?;
-        r.done().then_some(Shader { spirv, stage, targets, whole_targets, writes_depth, writes_memory, outputs, inputs, wave, wave64, subgroups, structured, images, sources, reach, warnings })
+        r.done().then_some(Shader { spirv, stage, targets, whole_targets, writes_depth, writes_memory, outputs, inputs, wave, wave64, subgroups, structured, images, sources, reach, formats, warnings })
     }
 }
 
@@ -316,6 +318,12 @@ impl Variant {
         }
         if self.unasked {
             h.words(&[0x554E_4153]);
+        }
+        if self.position {
+            h.words(&[0x504F_5349]);
+        }
+        if self.inside {
+            h.words(&[0x494E_5344]);
         }
         if let Some(m) = &self.moves {
             h.words(&[0x4D4F_5645, m.tables[0], m.tables[1], m.before, m.record, m.after, m.models]);
