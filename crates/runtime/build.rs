@@ -20,13 +20,9 @@ fn main() {
     }
     build.include(&dir).opt_level(2).warnings(false).compile("atrac9");
     embed_resources("Shadow of the Colossus (unofficial port), the game");
-    // PGO training builds (`--cfg sotc_pgo_gen` beside `-Cprofile-generate`, tools/pgo.ps1).
-    println!("cargo:rustc-check-cfg=cfg(sotc_pgo_gen)");
     // Symbol names for log lines (data/ps4-names.txt) where the checkout has
     // them - not in release builds (SOTC_RELEASE_BUILD): the public tree has no
-    // such file, and a PGO profile trained in this checkout must fit the
-    // release build's code (the cfg changes how the crate is split up and
-    // inlined, and with it the profiled functions' shapes).
+    // such file.
     println!("cargo:rustc-check-cfg=cfg(nid_names)");
     println!("cargo:rerun-if-env-changed=SOTC_RELEASE_BUILD");
     let names = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/ps4-names.txt");

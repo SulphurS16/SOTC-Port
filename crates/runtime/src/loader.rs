@@ -173,8 +173,6 @@ pub fn load(path: &Path, is_main: bool) -> Result<Arc<LoadedModule>, String> {
         lm.tls.map(|t| (t.index, t.offset, t.mem_size))
     );
     MODULES.write().push(lm.clone());
-    // (Faults in title code go through the fault host where it runs.)
-    crate::faulthost::add_code(lm.base, lm.base + lm.size);
     Ok(lm)
 }
 

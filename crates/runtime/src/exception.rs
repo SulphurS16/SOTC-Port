@@ -31,213 +31,6 @@ pub fn install() {
 }
 
 
-/// Writes `addr` with the 16 qwords below the stack pointer set to a pattern
-/// and the AVX upper state live (as the title's System V leaf functions keep
-/// values there); the mask of slots changed after the write (bit k: [rsp - 8
-/// (k + 1)]). The probe of another port's `faultbench`
-/// (docs/PROVENANCE.md).
-#[inline(never)]
-#[target_feature(enable = "avx")]
-unsafe fn red_zone_probe(addr: *mut u32) -> u64 {
-    let mask: u64;
-    unsafe {
-        core::arch::asm!(
-            "vpcmpeqd ymm1, ymm1, ymm1",
-            "mov rax, 0x5a5a5a5a5a5a5a5a",
-            "mov qword ptr [rsp-8], rax",
-            "mov qword ptr [rsp-16], rax",
-            "mov qword ptr [rsp-24], rax",
-            "mov qword ptr [rsp-32], rax",
-            "mov qword ptr [rsp-40], rax",
-            "mov qword ptr [rsp-48], rax",
-            "mov qword ptr [rsp-56], rax",
-            "mov qword ptr [rsp-64], rax",
-            "mov qword ptr [rsp-72], rax",
-            "mov qword ptr [rsp-80], rax",
-            "mov qword ptr [rsp-88], rax",
-            "mov qword ptr [rsp-96], rax",
-            "mov qword ptr [rsp-104], rax",
-            "mov qword ptr [rsp-112], rax",
-            "mov qword ptr [rsp-120], rax",
-            "mov qword ptr [rsp-128], rax",
-            "mov dword ptr [{a}], 1",
-            "xor {m}, {m}",
-            "cmp qword ptr [rsp-8], rax", "setne cl", "movzx ecx, cl", "or {m}, rcx",
-            "cmp qword ptr [rsp-16], rax", "setne cl", "movzx ecx, cl", "shl ecx, 1", "or {m}, rcx",
-            "cmp qword ptr [rsp-24], rax", "setne cl", "movzx ecx, cl", "shl ecx, 2", "or {m}, rcx",
-            "cmp qword ptr [rsp-32], rax", "setne cl", "movzx ecx, cl", "shl ecx, 3", "or {m}, rcx",
-            "cmp qword ptr [rsp-40], rax", "setne cl", "movzx ecx, cl", "shl ecx, 4", "or {m}, rcx",
-            "cmp qword ptr [rsp-48], rax", "setne cl", "movzx ecx, cl", "shl ecx, 5", "or {m}, rcx",
-            "cmp qword ptr [rsp-56], rax", "setne cl", "movzx ecx, cl", "shl ecx, 6", "or {m}, rcx",
-            "cmp qword ptr [rsp-64], rax", "setne cl", "movzx ecx, cl", "shl ecx, 7", "or {m}, rcx",
-            "cmp qword ptr [rsp-72], rax", "setne cl", "movzx ecx, cl", "shl ecx, 8", "or {m}, rcx",
-            "cmp qword ptr [rsp-80], rax", "setne cl", "movzx ecx, cl", "shl ecx, 9", "or {m}, rcx",
-            "cmp qword ptr [rsp-88], rax", "setne cl", "movzx ecx, cl", "shl ecx, 10", "or {m}, rcx",
-            "cmp qword ptr [rsp-96], rax", "setne cl", "movzx ecx, cl", "shl ecx, 11", "or {m}, rcx",
-            "cmp qword ptr [rsp-104], rax", "setne cl", "movzx ecx, cl", "shl ecx, 12", "or {m}, rcx",
-            "cmp qword ptr [rsp-112], rax", "setne cl", "movzx ecx, cl", "shl ecx, 13", "or {m}, rcx",
-            "cmp qword ptr [rsp-120], rax", "setne cl", "movzx ecx, cl", "shl ecx, 14", "or {m}, rcx",
-            "cmp qword ptr [rsp-128], rax", "setne cl", "movzx ecx, cl", "shl ecx, 15", "or {m}, rcx",
-            a = in(reg) addr,
-            m = out(reg) mask,
-            out("rax") _,
-            out("rcx") _,
-            out("ymm1") _,
-            options(nostack),
-        );
-    }
-    mask
-}
-
-/// Fills the 2 KiB below the stack pointer with a pattern, writes `addr`,
-/// and returns the distance below the stack pointer of the nearest qword
-/// changed and how many changed (0, 0: none): where Windows put the
-/// handler's exception frame.
-#[inline(never)]
-unsafe fn frame_probe(addr: *mut u32) -> (u64, u64) {
-    let (near, count): (u64, u64);
-    unsafe {
-        core::arch::asm!(
-            "lea rdi, [rsp-2048]",
-            "mov rcx, 256",
-            "mov rax, 0x5a5a5a5a5a5a5a5a",
-            "cld",
-            "rep stosq",
-            "mov dword ptr [{a}], 1",
-            "xor {n}, {n}",
-            "xor {c}, {c}",
-            "mov rdx, 8",
-            "2:",
-            "mov rdi, rsp",
-            "sub rdi, rdx",
-            "cmp qword ptr [rdi], rax",
-            "je 3f",
-            "inc {c}",
-            "test {n}, {n}",
-            "jnz 3f",
-            "mov {n}, rdx",
-            "3:",
-            "add rdx, 8",
-            "cmp rdx, 2048",
-            "jbe 2b",
-            a = in(reg) addr,
-            n = out(reg) near,
-            c = out(reg) count,
-            out("rax") _,
-            out("rcx") _,
-            out("rdx") _,
-            out("rdi") _,
-            options(nostack),
-        );
-    }
-    (near, count)
-}
-
-static PROBE_PAGE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-static PROBE_FAULTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-unsafe extern "system" fn probe_veh(info: *mut EXCEPTION_POINTERS) -> i32 {
-    unsafe {
-        let rec = &*(*info).ExceptionRecord;
-        let page = PROBE_PAGE.load(Ordering::SeqCst);
-        if page != 0 && rec.ExceptionCode as u32 == 0xC000_0005 && rec.NumberParameters >= 2 && rec.ExceptionInformation[1] as u64 & !0xFFF == page {
-            PROBE_FAULTS.fetch_add(1, Ordering::SeqCst);
-            let mut old = 0u32;
-            windows_sys::Win32::System::Memory::VirtualProtect(page as _, 0x1000, windows_sys::Win32::System::Memory::PAGE_READWRITE, &mut old);
-            return -1; // EXCEPTION_CONTINUE_EXECUTION
-        }
-        EXCEPTION_CONTINUE_SEARCH
-    }
-}
-
-/// What faults handled inside the process do below the faulting stack
-/// pointer: `faults` write faults on a private page, each answered by a
-/// vectored handler, from code that keeps values in the red zone with the
-/// AVX upper state live. (faults handled, red-zone slots changed (mask, bit
-/// k: [rsp - 8 (k + 1)]), the nearest qword the frame changed below the
-/// stack pointer in 2 KiB, qwords it changed there).
-pub fn probe_faults(faults: u32) -> (u64, u64, u64, u64) {
-    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READONLY, PAGE_READWRITE, VirtualAlloc, VirtualFree, VirtualProtect};
-    std::thread::Builder::new()
-        .name("red-zone-check".into())
-        .spawn(move || unsafe {
-            // (The stack's pages below the probes committed first.)
-            std::hint::black_box([0u8; 16384]);
-            let page = VirtualAlloc(std::ptr::null(), 0x1000, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE) as u64;
-            if page == 0 {
-                return (0, 0, 0, 0);
-            }
-            PROBE_FAULTS.store(0, Ordering::SeqCst);
-            PROBE_PAGE.store(page, Ordering::SeqCst);
-            let h = windows_sys::Win32::System::Diagnostics::Debug::AddVectoredExceptionHandler(1, Some(probe_veh));
-            let avx = std::arch::is_x86_feature_detected!("avx");
-            let (mut mask, mut near, mut count) = (0u64, u64::MAX, 0u64);
-            for i in 0..faults {
-                let mut old = 0u32;
-                VirtualProtect(page as _, 0x1000, PAGE_READONLY, &mut old);
-                if i % 2 == 0 && avx {
-                    mask |= red_zone_probe(page as *mut u32);
-                } else {
-                    let (n, c) = frame_probe(page as *mut u32);
-                    if c > 0 {
-                        near = near.min(n);
-                    }
-                    count = count.max(c);
-                }
-            }
-            windows_sys::Win32::System::Diagnostics::Debug::RemoveVectoredExceptionHandler(h);
-            PROBE_PAGE.store(0, Ordering::SeqCst);
-            VirtualFree(page as _, 0, MEM_RELEASE);
-            if near <= 128 {
-                mask |= 1;
-            }
-            (PROBE_FAULTS.load(Ordering::SeqCst), mask, if near == u64::MAX { 0 } else { near }, count)
-        })
-        .ok()
-        .and_then(|t| t.join().ok())
-        .unwrap_or((0, 0, 0, 0))
-}
-
-/// At start-up: whether faults handled inside the process overwrite the red zone on this machine. They do on some (a Ryzen 9 5900X with Windows 11 26200: slots -0x30 to -0x80
-/// in every fault), not on others (an i7-10750H, the same Windows build: the frame starts 168 bytes below the stack pointer). Where they do, a fault of the game's code that we
-/// answer (`answered`) would corrupt whatever its leaf function kept there, so such faults are answered through the fault host (`faulthost.rs`), off the red zone.
-pub fn red_zone_check() {
-    let (faults, mask, near, count) = probe_faults(16);
-    let safe = faults > 0 && mask == 0;
-    if faults == 0 {
-        crate::warn!("red zone check: no probe fault was handled; assuming in-process faults are unsafe for title code");
-    }
-    // Where they are not safe -- or when asked to (`SOTC_FAULT_HOST=1`) -- the
-    // fault host answers title-code faults off the red zone (faulthost.rs);
-    // the probe runs again through it, its code published as title code for
-    // the while.
-    let force = std::env::var("SOTC_FAULT_HOST").is_ok_and(|v| v == "1");
-    if (!safe || force) && crate::faulthost::start(5000) {
-        let (a, b) = (red_zone_probe as usize as u64, frame_probe as usize as u64);
-        crate::faulthost::add_code(a, a + 0x300);
-        crate::faulthost::add_code(b, b + 0x300);
-        let (hf, hmask, hnear, hcount) = probe_faults(16);
-        crate::faulthost::pop_code();
-        crate::faulthost::pop_code();
-        if hf > 0 && hmask == 0 {
-            crate::info!(
-                "red zone check: in-process faults {} here (slots {mask:#06x}, nearest write {near} bytes below the stack pointer); through the fault host {hf} faults left the 128 bytes below it intact (nearest write {hnear} bytes below, {hcount} qwords): the game's faults go that way",
-                if safe { "were safe" } else { "overwrite the red zone" }
-            );
-            return;
-        }
-        crate::warn!("red zone check: through the fault host the probe still saw the red zone changed ({hf} faults, slots {hmask:#06x}, nearest write {hnear} bytes below): the host's path is not used");
-        crate::faulthost::stop();
-    }
-    if safe {
-        crate::info!("red zone check: {faults} faults handled in-process left the 128 bytes below the stack pointer intact (the exception frame starts {near} bytes below it, {count} qwords written)");
-    } else {
-        crate::warn!(
-            "red zone check: faults handled in-process overwrite the 128 bytes below the stack pointer on this machine (slots {mask:#06x}, nearest write {near} bytes below, {count} qwords; {faults} faults), and the fault host isn't there: a page of the renderer's that comes when the game's own code touches it may corrupt what a small function keeps there"
-        );
-    }
-}
-
 fn code_name(code: u32) -> &'static str {
     match code {
         0xC0000005 => "ACCESS_VIOLATION",
@@ -1167,69 +960,21 @@ unsafe fn handle_single_step(ctx: &mut CONTEXT) -> bool {
     true
 }
 
-/// One of our own threads (a ring copy, a write-back) faulted on guest
-/// memory no protection of ours claimed:
-/// when the page is committed and its guest mapping allows the access, a
-/// protection of ours there is stale -- the page is made accessible as the
-/// mapping says and the access retried, logged with the page's state, the
-/// mapping (an inconsistency to find; run 20261027-114404 lost the process
-/// to a copy's read of 0x1080217000).
-/// False otherwise (the title's own inaccessible memory: passed on).
-unsafe fn recover_host_fault(addr: u64, write: bool, rip: u64) -> bool {
-    use windows_sys::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, MEM_COMMIT, VirtualProtect, VirtualQuery};
-    if !crate::mem::is_guest(addr, 1) {
-        return false;
-    }
-    unsafe {
-        let page = addr & !0xFFF;
-        let mut mbi: MEMORY_BASIC_INFORMATION = std::mem::zeroed();
-        let q = VirtualQuery(page as _, &mut mbi, std::mem::size_of::<MEMORY_BASIC_INFORMATION>());
-        // (The copies hold the map shared while they run: a recursive read,
-        // never queued behind a writer.)
-        let vma = crate::mem::MEM.try_read_recursive().and_then(|m| m.find(addr).map(|v| (v.start, v.end(), v.kind, v.prot)));
-        let prot = vma.filter(|v| v.2 != crate::mem::VmaKind::Reserved).map(|v| crate::mem::win_prot(v.3));
-        // (Readable: READONLY, READWRITE, WRITECOPY and their EXECUTE forms;
-        // writable: READWRITE, WRITECOPY and theirs.)
-        let allowed = prot.is_some_and(|p| p & if write { 0xCC } else { 0xEE } != 0);
-        let mut old = 0u32;
-        let ok = q != 0 && mbi.State == MEM_COMMIT && allowed && VirtualProtect(page as _, 0x1000, prot.unwrap_or(0), &mut old) != 0;
-        static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-        if N.fetch_add(1, Ordering::Relaxed) < 32 {
-            crate::error!(
-                "{} of guest {addr:#x} by {} [{}] faulted with no protection of ours claiming it: page state {:#x}, protection {:#x} (region {:#x}+{:#x}), mapping {}; {}",
-                if write { "a write" } else { "a read" },
-                describe(rip),
-                crate::log::thread_name(),
-                mbi.State,
-                mbi.Protect,
-                mbi.BaseAddress as u64,
-                mbi.RegionSize,
-                match vma {
-                    Some((s, e, k, p)) => format!("{s:#x}-{e:#x} {k:?} prot {p:#x}"),
-                    None => "none (or the map held)".into(),
-                },
-                if ok { "made accessible, retried" } else { "passed on" }
-            );
-        }
-        ok
-    }
-}
-
 /// An access the system refused that is ours to answer, after which it can be tried again: memory of the renderer's that comes when it is touched (pages given back to the
-/// system, `native::memory::touched`; buffers only the card has, `native::touched`), and the red-zone probe's page. (`kind` 0 read, 1 write, 8 execute, by the instruction
-/// at `rip`.) Called by the vectored handler, and for the game's own code by the fault host's trampoline, off its red zone (`faulthost.rs`).
-pub(crate) fn answered(kind: u64, addr: u64, rip: u64) -> bool {
-    if (gnm::arena::START..gnm::arena::END).contains(&addr) && crate::native::touched(addr, kind == 1, describe(rip)) || crate::native::memory::touched(addr) {
-        return true;
+/// system, `native::memory::touched`; buffers only the card has, `native::touched`). A net for what isn't meant to happen, and says so: on some processors (a Ryzen 9 5900X)
+/// Windows' own handling of a fault writes over the 128 bytes the game's leaf functions may keep below the stack pointer. In 145 runs with up to 21 GB given back the game
+/// touched no such page (2026-12-24).
+fn answered(kind: u64, addr: u64, rip: u64) -> bool {
+    if (gnm::arena::START..gnm::arena::END).contains(&addr) {
+        return crate::native::touched(addr, kind == 1, describe(rip));
     }
-    let page = PROBE_PAGE.load(Ordering::SeqCst);
-    if page == 0 || addr & !0xFFF != page {
+    if !crate::native::memory::touched(addr) {
         return false;
     }
-    PROBE_FAULTS.fetch_add(1, Ordering::SeqCst);
-    let mut old = 0u32;
-    // SAFETY: the probe's own page.
-    unsafe { windows_sys::Win32::System::Memory::VirtualProtect(page as _, 0x1000, windows_sys::Win32::System::Memory::PAGE_READWRITE, &mut old) };
+    static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    if N.fetch_add(1, Ordering::Relaxed) < 16 {
+        crate::warn!("a page given back came again, empty: {addr:#x}, {} by {} [{}]", if kind == 1 { "written" } else { "read" }, describe(rip), crate::log::thread_name());
+    }
     true
 }
 
@@ -1272,9 +1017,6 @@ unsafe extern "system" fn veh(info: *mut EXCEPTION_POINTERS) -> i32 {
         if code == 0xC0000005 && rec.NumberParameters >= 2 {
             let rip = (*(*info).ContextRecord).Rip;
             if answered(rec.ExceptionInformation[0] as u64, rec.ExceptionInformation[1] as u64, rip) {
-                return -1;
-            }
-            if rec.ExceptionInformation[0] != 8 && crate::thread::current().is_none() && recover_host_fault(rec.ExceptionInformation[1] as u64, rec.ExceptionInformation[0] == 1, rip) {
                 return -1;
             }
         }
@@ -1500,40 +1242,6 @@ unsafe extern "system" fn veh(info: *mut EXCEPTION_POINTERS) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::instruction_start;
-
-    /// The hazard of handling a guest thread's fault inside the process:
-    /// Windows builds the handler's exception frame below the faulting stack
-    /// pointer, on some machines over the 128 bytes a System V leaf function
-    /// may keep values in (`red_zone_check`). Reports where the frame lands
-    /// here; the faults must be handled and the frame found.
-    #[test]
-    fn in_process_fault_frames_below_the_stack_pointer() {
-        let (faults, mask, near, count) = super::probe_faults(200);
-        eprintln!("red zone: {faults} faults handled; red-zone slots changed {mask:#06x}; the frame's nearest write {near} bytes below the stack pointer, {count} qwords in 2 KiB");
-        assert_eq!(faults, 200);
-        assert!(near > 0 && count > 0, "no exception frame found below the stack pointer");
-        // The same with 8 threads busy meanwhile (another port saw
-        // more slots change so: -0x10..-0x80 against -0x30..-0x80).
-        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let busy: Vec<_> = (0..8)
-            .map(|_| {
-                let stop = stop.clone();
-                std::thread::spawn(move || {
-                    let mut x = 0u64;
-                    while !stop.load(std::sync::atomic::Ordering::Relaxed) {
-                        x = std::hint::black_box(x.wrapping_mul(6364136223846793005).wrapping_add(1));
-                    }
-                })
-            })
-            .collect();
-        let (faults, mask, near, count) = super::probe_faults(2000);
-        stop.store(true, std::sync::atomic::Ordering::Relaxed);
-        for t in busy {
-            let _ = t.join();
-        }
-        eprintln!("red zone, 8 threads busy: {faults} faults handled; red-zone slots changed {mask:#06x}; the frame's nearest write {near} bytes below the stack pointer, {count} qwords in 2 KiB");
-        assert_eq!(faults, 2000);
-    }
 
     #[test]
     fn breakpoints_only_at_instruction_starts() {

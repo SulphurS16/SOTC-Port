@@ -29,7 +29,6 @@ mod envmon;
 mod overlay;
 mod exception;
 mod fastmap;
-mod faulthost;
 mod hle;
 mod input;
 mod jobdump;
@@ -1159,21 +1158,6 @@ fn startup_failure(title: &str, text: &str, code: u32) -> ! {
     fatal_exit(code, title);
 }
 
-/// PGO training builds (`--cfg sotc_pgo_gen` with `-Cprofile-generate`,
-/// tools/pgo.ps1): the process ends with TerminateProcess, which skips the
-/// profiler runtime's exit handler, so the counters are written here.
-#[cfg(sotc_pgo_gen)]
-fn write_pgo_profile() {
-    unsafe extern "C" {
-        fn __llvm_profile_write_file() -> i32;
-    }
-    let r = unsafe { __llvm_profile_write_file() };
-    info!("PGO profile written (status {r})");
-}
-
-#[cfg(not(sotc_pgo_gen))]
-fn write_pgo_profile() {}
-
 /// The process is shutting down (`shutdown`): waits that would hold it give up.
 static SHUTTING_DOWN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -1196,7 +1180,6 @@ pub fn shutdown(code: i32) -> ! {
         // (What of the console's system the game used: what no run ever asks for can go.)
         let _ = std::fs::write(d.join("calls.txt"), hle::calls());
     }
-    write_pgo_profile();
     info!("shutdown with status {code}\n{}", thread_summary());
     crate::log::flush();
     unsafe {
@@ -1262,11 +1245,6 @@ fn driver_cache(paths: &config::Paths) -> String {
 }
 
 fn main() {
-    // (The fault host -- this executable started by itself to answer title-code
-    // faults off the red zone, faulthost.rs -- does nothing else.)
-    if let Some(code) = faulthost::host_entry() {
-        std::process::exit(code);
-    }
     falloc::ON.store(tune::get(tune::FAST_ALLOC) != 0, std::sync::atomic::Ordering::Relaxed);
     // The guest address range must be reserved before the process grows.
     if let Err(e) = mem::reserve_guest_range() {
@@ -1364,13 +1342,30 @@ fn main() {
     {
         let s = config::settings();
         info!(
-            "settings: {:?} on {} (window {}x{}, fullscreen {:?} @ {} Hz), vsync {:?}, scaling {:?} {:?}, gpu {}, volume {}",
-            s.display_mode, s.monitor, s.window_width, s.window_height, s.resolution, s.refresh_rate, s.vsync, s.scaling, s.filter, s.gpu, s.volume
+            "settings: {:?} on {} (window {}x{}, fullscreen {:?} @ {} Hz), vsync {:?}, limit {:?}, low latency {}, in-between frames {}, anti-aliasing {} at {}, scaling {:?} {:?}, HDR {}, gpu {}, volume {}{}{}",
+            s.display_mode,
+            s.monitor,
+            s.window_width,
+            s.window_height,
+            s.resolution,
+            s.refresh_rate,
+            s.vsync,
+            s.frame_limit,
+            s.low_latency.key(),
+            if s.in_between_frames { "on" } else { "off" },
+            s.anti_aliasing.key(),
+            s.upscaling.key(),
+            s.scaling,
+            s.filter,
+            if s.hdr { "auto" } else { "off" },
+            s.gpu,
+            s.volume,
+            if s.mute_unfocused { ", silent in the background" } else { "" },
+            if s.pause_unfocused { ", waits in the background" } else { "" }
         );
     }
     cpu_check();
     exception::install();
-    exception::red_zone_check();
     if std::env::var_os("SOTC_TEST_FAULT").is_some() {
         info!("SOTC_TEST_FAULT: writing to an invalid address from host code");
         unsafe { std::ptr::write_volatile(0x32c3be8 as *mut u64, 1) };
