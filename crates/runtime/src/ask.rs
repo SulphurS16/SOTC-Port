@@ -394,6 +394,30 @@ pub fn card(head: &str, name: &str, detail: Option<&str>, icon: Option<Option<Pi
     Some(([pw as u32, ph as u32], c.px))
 }
 
+/// What the player waits for, on black as the game's loading screens are: a line of the game's letters, a bar under it of which `part` is full, a smaller line. `k`: points a point of
+/// the stage. None: the font isn't there yet, or lacks a letter.
+pub fn waiting(what: &str, part: f32, why: &str, k: f32) -> Option<([u32; 2], Vec<u8>)> {
+    let f = crate::letters::font()?;
+    if [what, why].iter().any(|t| t.chars().any(|c| !c.is_whitespace() && !f.has(c))) {
+        return None;
+    }
+    let (large, small, bar) = (0.9, 0.62, 460.0f32);
+    let (a, b) = (f.width(what) * large, f.width(why) * small);
+    let (w, h) = (a.max(b).max(bar) + 24.0, 90.0);
+    let (pw, ph) = ((w * k).round().max(1.0) as usize, (h * k).round().max(1.0) as usize);
+    let mut c = Canvas { w: pw, h: ph, k, left: 0.0, size: (1.0, 0.0), corner: false, px: [0, 0, 0, 255].repeat(pw * ph) };
+    c.text(what, (w - a) / 2.0, 32.0, large, [226.0, 221.0, 208.0], false);
+    let (x0, x1) = ((w - bar) / 2.0 * k, (w + bar) / 2.0 * k);
+    let full = x0 + (x1 - x0) * part.clamp(0.0, 1.0);
+    for y in (46.0 * k) as i32..(49.0 * k).ceil() as i32 {
+        for x in x0 as i32..x1 as i32 {
+            c.over(x, y, if (x as f32) < full { [214.0, 208.0, 194.0] } else { [58.0, 56.0, 52.0] }, 1.0);
+        }
+    }
+    c.text(why, (w - b) / 2.0, 74.0, small, [140.0, 136.0, 126.0], false);
+    Some(([pw as u32, ph as u32], c.px))
+}
+
 /// What there is to see: words and pictures over a veil, colours times how much they cover.
 #[derive(Clone)]
 pub struct Seen {

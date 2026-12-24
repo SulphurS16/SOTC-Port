@@ -303,7 +303,8 @@ fn into(chain: &Swapchain, index: usize, picture: &Arc<Image>, entry: u32, betwe
     if crate::overlay::on() {
         overlay(&mut c, to, chain.height);
     }
-    if let Some(p) = super::hold::progress() {
+    let told = Some(PREPARING.load(Relaxed)).filter(|p| *p <= 100);
+    if let Some(p) = told.or_else(super::hold::progress) {
         preparing(&mut c, to, chain.height, p);
     }
     // (`native window NAME`: the window's image as shown, for tests.)
@@ -709,12 +710,34 @@ fn overlay(c: &mut Commands, to: &Image, height: u32) {
     }
 }
 
+/// (`native preparing PERCENT`: the first start's note as it looks then, for tests; anything else: none.)
+pub static PREPARING: AtomicU32 = AtomicU32::new(u32::MAX);
+
 /// How far a first start's preparation is (`hold::progress`), at the bottom of the loading screen.
 fn preparing(c: &mut Commands, to: &Image, height: u32, percent: u32) {
     static RING: Mutex<Option<Ring>> = Mutex::new(None);
     static LAST: AtomicU64 = AtomicU64::new(u64::MAX);
     let new = LAST.swap(percent as u64, Relaxed) != percent as u64;
-    write(&RING, c, to, height, &[format!("PREPARING FOR THE FIRST START  {percent:>3}%")], new, true);
+    // (In the game's letters; in the port's own small ones until the game has its font.)
+    let bgra = to.desc.format == gnm::gpu::Format::BGRA8;
+    let draw = || {
+        let (what, why) = (format!("Preparing the game for your graphics card  {percent} %"), "Only at the first start, and after an update of the port or of the graphics driver.");
+        match crate::ask::waiting(&what, percent as f32 / 100.0, why, height as f32 / 1080.0) {
+            Some(([w, h], mut px)) => {
+                if bgra {
+                    px.chunks_exact_mut(4).for_each(|p| p.swap(0, 2));
+                }
+                (w, h, px)
+            }
+            None => crate::overlay::draw(&[format!("PREPARING FOR THE FIRST START  {percent:>3}%")], (height / 450).max(1), order(to.desc.format)),
+        }
+    };
+    laid(&RING, c, to, height, 4 << 20, draw, new, true);
+}
+
+/// Where red, green, blue and what covers go in a point of four bytes.
+fn order(f: gnm::gpu::Format) -> [usize; 4] {
+    if f == gnm::gpu::Format::BGRA8 { [2, 1, 0, 3] } else { [0, 1, 2, 3] }
 }
 
 /// Buffers a few lines of text are drawn into in turn (frames still being drawn read the others).
@@ -755,18 +778,14 @@ fn in_format(px: Vec<u8>, f: gnm::gpu::Format) -> Vec<u8> {
 
 /// Lines of text over the window's image: in its top left corner, or `low`, in the middle near its bottom. False: no memory for it.
 fn write(ring: &Mutex<Option<Ring>>, c: &mut Commands, to: &Image, height: u32, lines: &[String], new: bool, low: bool) -> bool {
-    const MOST: u64 = 1 << 20;
-    let order = match to.desc.format {
-        gnm::gpu::Format::BGRA8 => [2, 1, 0, 3],
-        gnm::gpu::Format::RGBA8 => [0, 1, 2, 3],
-        _ => [0, 1, 2, 3],
-    };
+    lines.is_empty() || laid(ring, c, to, height, 1 << 20, || crate::overlay::draw(lines, (height / 450).max(1), order(to.desc.format)), new, low)
+}
+
+/// The same for whatever `draw` makes (its width, height, points of four bytes) when there is something `new`, `most` bytes of it.
+fn laid(ring: &Mutex<Option<Ring>>, c: &mut Commands, to: &Image, height: u32, most: u64, draw: impl FnOnce() -> (u32, u32, Vec<u8>), new: bool, low: bool) -> bool {
     let mut g = ring.lock();
-    if lines.is_empty() {
-        return true;
-    }
     if g.is_none() {
-        let bufs: Result<Vec<Buffer>, String> = (0..4).map(|_| core().g.upload_buffer(MOST)).collect();
+        let bufs: Result<Vec<Buffer>, String> = (0..4).map(|_| core().g.upload_buffer(most)).collect();
         match bufs {
             Ok(bufs) => *g = Some(Ring { bufs, k: 0, size: (0, 0) }),
             Err(e) => {
@@ -777,13 +796,13 @@ fn write(ring: &Mutex<Option<Ring>>, c: &mut Commands, to: &Image, height: u32, 
     }
     let r = g.as_mut().unwrap();
     if new || r.size.0 == 0 {
-        let (w, h, px) = crate::overlay::draw(lines, (height / 450).max(1), order);
+        let (w, h, px) = draw();
         let px = in_format(px, to.desc.format);
-        if px.len() as u64 > MOST || w > to.desc.width || h > to.desc.height {
+        if px.len() as u64 > most || w > to.desc.width || h > to.desc.height {
             return true;
         }
         r.k = (r.k + 1) % r.bufs.len();
-        // SAFETY: the buffer is mapped and MOST bytes long; frames that read it were handed over three renewals ago.
+        // SAFETY: the buffer is mapped and `most` bytes long; frames that read it were handed over three renewals ago.
         unsafe { std::ptr::copy_nonoverlapping(px.as_ptr(), r.bufs[r.k].ptr(), px.len()) };
         r.size = (w, h);
     }

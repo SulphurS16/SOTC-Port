@@ -268,6 +268,8 @@ pub fn control(line: &str) {
                 *super::showing::WINDOW_SHOT.lock() = Some(d.join(format!("window_{}.png", w.next().unwrap_or("shot"))));
             }
         }
+        // preparing PERCENT: the first start's note.
+        Some("preparing") => super::showing::PREPARING.store(w.next().and_then(|v| v.parse().ok()).unwrap_or(u32::MAX), Relaxed),
         // files: how many textures of files there are, and what their images take: without and with their streamed parts, and whole.
         Some("files") => {
             let (n, [own, parts, whole]) = core().textures.files();
