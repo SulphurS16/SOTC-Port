@@ -172,7 +172,8 @@ sysv! {
         crate::info!("sceVideoOutRegisterBuffers [{start}..{}) {}x{} pitch {} format {:#x} -> group {group}", start + num, *attr.add(3), *attr.add(4), *attr.add(5), *attr);
         group as i32
     }
-    /// (A picture shown without the engine's frame: nothing of the game does that. It counts as shown.)
+    /// (A picture without the engine's frame: an empty one, index -1, twice while the game makes its display buffers anew, as it does at its start at every size but
+    /// 1920x1080. It counts as shown.)
     fn sceVideoOutSubmitFlip(h: i32, index: i32, mode: u32, arg: i64) -> i32 {
         if h != 1 { return ERR_INVALID_HANDLE; }
         if index >= 16 { return ERR_INVALID_INDEX; }
