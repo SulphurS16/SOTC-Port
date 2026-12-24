@@ -124,65 +124,99 @@ pub fn chosen(tr: &mut T, x: Word, y: Word) -> R<Word> {
 }
 
 /// How a program reads a texture: by the slopes of its coordinates (and what is added to the level), by slopes it says itself, at a level it says, or the largest there is.
+#[derive(Clone, Copy)]
 enum By {
     Card(Option<Word>),
     Slopes(Word, Word),
     Level(Word),
     Whole,
 }
-/// Writes down which level that takes, for the entry `index` of the table: the lowest of all wishes stays (`ROW_WISHES`). A face with one point of the texture all over it (some
-/// walls' backs) has no slopes, whatever the texture's size: endlessly fine by its number, and no wish.
-fn wish(tr: &mut T, on: Word, index: Word, image: Word, both: &dyn Fn(&mut T) -> R<Word>, coord: Word, by: By) -> R<()> {
-    let f = tr.t.f32;
-    super::lanes::guarded(tr, on, &mut |tr| {
-        let whole = matches!(by, By::Whole);
-        let level = match by {
-            By::Card(more) => {
-                // (The second number: as the slopes have it, whether there is such a level or not.)
-                let simg = both(tr)?;
-                let l = e(tr.b.image_query_lod(tr.t.v2f, None, simg, coord))?;
-                let l = e(tr.b.composite_extract(f, None, l, [1]))?;
-                match more {
-                    Some(m) => e(tr.b.f_add(f, None, l, m))?,
-                    None => l,
-                }
-            }
-            By::Slopes(dx, dy) => {
-                let z = tr.i(0);
-                let size = e(tr.b.image_query_size_lod(tr.t.v2i, None, image, z))?;
-                let size = e(tr.b.convert_s_to_f(tr.t.v2f, None, size))?;
-                let mut most = None;
-                for d in [dx, dy] {
-                    let d = e(tr.b.f_mul(tr.t.v2f, None, d, size))?;
-                    let d = e(tr.b.dot(f, None, d, d))?;
-                    most = Some(match most {
-                        Some(m) => tr.glsl2(f, GLOp::FMax, m, d)?,
-                        None => d,
-                    });
-                }
-                let least = tr.f(1e-12);
-                let d = tr.glsl2(f, GLOp::FMax, most.unwrap(), least)?;
-                let d = tr.glsl1(f, GLOp::Log2, d)?;
-                let half = tr.f(0.5);
-                e(tr.b.f_mul(f, None, d, half))?
-            }
-            By::Level(l) => l,
-            By::Whole => tr.f(-crate::WISH_ABOVE),
-        };
-        let (above, steps, most, z) = (tr.f(crate::WISH_ABOVE), tr.f(crate::WISH_STEPS), tr.f(255.0), tr.f(0.0));
-        let l = e(tr.b.f_add(f, None, level, above))?;
-        let l = e(tr.b.f_mul(f, None, l, steps))?;
-        let l = tr.glsl2(f, GLOp::NMax, l, z)?;
-        let l = tr.glsl2(f, GLOp::NMin, l, most)?;
-        let mut l = e(tr.b.convert_f_to_u(tr.t.u32, None, l))?;
-        if !whole {
-            let (least, none) = (tr.f(-crate::WISH_ABOVE), tr.u(u32::MAX));
-            let some = e(tr.b.f_ord_greater_than(tr.t.bool_, None, level, least))?;
-            l = e(tr.b.select(tr.t.u32, None, some, l, none))?;
+/// What a read of a texture would like to be asked, kept until the end of its block (`ask`): the entry `index` of the table, the image, how both together are made of it and the sampler.
+#[derive(Clone, Copy)]
+pub struct Wish {
+    index: Word,
+    image: Word,
+    together: Together,
+    coord: Word,
+    by: By,
+}
+/// An image with a sampler: made where it is used, which must be in one block.
+#[derive(Clone, Copy)]
+struct Together {
+    ty: Word,
+    image: Word,
+    sampler: Word,
+    lanes: bool,
+}
+impl Together {
+    fn make(&self, tr: &mut T) -> R<Word> {
+        let s = e(tr.b.sampled_image(self.ty, None, self.image, self.sampler))?;
+        if self.lanes {
+            tr.b.decorate(s, Decoration::NonUniform, []);
         }
-        let row = super::memory::global(tr, crate::ROW_WISHES)?;
-        super::memory::lower(tr, row, index, l)
-    })
+        Ok(s)
+    }
+}
+
+/// At the end of a block: writes down which levels its reads take, behind one branch for all of them. (Behind each read, it kept the card from reading several textures at a time: steps
+/// over the whole screen that read a lot took up to four times as long, the main picture's materials a tenth, 2026-12-24.)
+pub fn ask(tr: &mut T) -> R<()> {
+    let l = std::mem::take(&mut tr.wished);
+    let Some(on) = tr.chosen.filter(|_| !l.is_empty()) else { return Ok(()) };
+    super::lanes::guarded(tr, on, &mut |tr| l.iter().try_for_each(|w| wish(tr, w)))
+}
+
+/// Writes down which level a read takes, for its entry of the table: the lowest of all wishes stays (`ROW_WISHES`). A face with one point of the texture all over it (some
+/// walls' backs) has no slopes, whatever the texture's size: endlessly fine by its number, and no wish.
+fn wish(tr: &mut T, w: &Wish) -> R<()> {
+    let f = tr.t.f32;
+    let whole = matches!(w.by, By::Whole);
+    let level = match w.by {
+        By::Card(more) => {
+            // (The second number: as the slopes have it, whether there is such a level or not.)
+            let simg = w.together.make(tr)?;
+            let l = e(tr.b.image_query_lod(tr.t.v2f, None, simg, w.coord))?;
+            let l = e(tr.b.composite_extract(f, None, l, [1]))?;
+            match more {
+                Some(m) => e(tr.b.f_add(f, None, l, m))?,
+                None => l,
+            }
+        }
+        By::Slopes(dx, dy) => {
+            let z = tr.i(0);
+            let size = e(tr.b.image_query_size_lod(tr.t.v2i, None, w.image, z))?;
+            let size = e(tr.b.convert_s_to_f(tr.t.v2f, None, size))?;
+            let mut most = None;
+            for d in [dx, dy] {
+                let d = e(tr.b.f_mul(tr.t.v2f, None, d, size))?;
+                let d = e(tr.b.dot(f, None, d, d))?;
+                most = Some(match most {
+                    Some(m) => tr.glsl2(f, GLOp::FMax, m, d)?,
+                    None => d,
+                });
+            }
+            let least = tr.f(1e-12);
+            let d = tr.glsl2(f, GLOp::FMax, most.unwrap(), least)?;
+            let d = tr.glsl1(f, GLOp::Log2, d)?;
+            let half = tr.f(0.5);
+            e(tr.b.f_mul(f, None, d, half))?
+        }
+        By::Level(l) => l,
+        By::Whole => tr.f(-crate::WISH_ABOVE),
+    };
+    let (above, steps, most, z) = (tr.f(crate::WISH_ABOVE), tr.f(crate::WISH_STEPS), tr.f(255.0), tr.f(0.0));
+    let l = e(tr.b.f_add(f, None, level, above))?;
+    let l = e(tr.b.f_mul(f, None, l, steps))?;
+    let l = tr.glsl2(f, GLOp::NMax, l, z)?;
+    let l = tr.glsl2(f, GLOp::NMin, l, most)?;
+    let mut l = e(tr.b.convert_f_to_u(tr.t.u32, None, l))?;
+    if !whole {
+        let (least, none) = (tr.f(-crate::WISH_ABOVE), tr.u(u32::MAX));
+        let some = e(tr.b.f_ord_greater_than(tr.t.bool_, None, level, least))?;
+        l = e(tr.b.select(tr.t.u32, None, some, l, none))?;
+    }
+    let row = super::memory::global(tr, crate::ROW_WISHES)?;
+    super::memory::lower(tr, row, w.index, l)
 }
 
 fn sampler_at(tr: &mut T, s: u32) -> R<Word> {
@@ -389,13 +423,7 @@ fn sample(tr: &mut T, ins: &Inst, image: Word, img_ty: Word, index: Word, shape:
     let st = tr.b.type_sampled_image(img_ty);
     // (Both together only where they are used: that must be in one block.)
     let lanes = tr.lane_registers(ins.mem_srsrc() as u32, 8) || tr.lane_registers(ins.mimg_ssamp() as u32, 4);
-    let both = |tr: &mut T| -> R<Word> {
-        let simg = e(tr.b.sampled_image(st, None, image, sampler))?;
-        if lanes {
-            tr.b.decorate(simg, Decoration::NonUniform, []);
-        }
-        Ok(simg)
-    };
+    let together = Together { ty: st, image, sampler, lanes };
     let mut a = ins.mem_vaddr() as u32;
     let mut next = |tr: &mut T| -> R<Word> {
         a += 1;
@@ -481,7 +509,12 @@ fn sample(tr: &mut T, ins: &Inst, image: Word, img_ty: Word, index: Word, shape:
     let mut operands: Vec<Operand> = Vec::new();
     let mut explicit = true;
     // (Files' textures are flat, or cubes. What compares with a depth is a shadow map.)
-    let on = tr.chosen.filter(|_| !gather && zcmp.is_none() && matches!(shape, Shape::D2 | Shape::Cube));
+    let asks = tr.chosen.is_some() && !gather && zcmp.is_none() && matches!(shape, Shape::D2 | Shape::Cube);
+    let like = |tr: &mut T, by: By| {
+        if asks {
+            tr.wished.push(Wish { index, image, together, coord, by });
+        }
+    };
     if gather {
         // (Gathers read the first level; those with a level of their own don't occur.)
         if has_l || has_d {
@@ -510,10 +543,8 @@ fn sample(tr: &mut T, ins: &Inst, image: Word, img_ty: Word, index: Word, shape:
         let ty = if dx.len() == 2 { tr.t.v2f } else { tr.t.v3f };
         let gx = e(tr.b.composite_construct(ty, None, dx))?;
         let gy = e(tr.b.composite_construct(ty, None, dy))?;
-        if let Some(on) = on {
-            // (A cube's slopes are of a direction: whole.)
-            wish(tr, on, index, image, &both, coord, if shape == Shape::D2 { By::Slopes(gx, gy) } else { By::Whole })?;
-        }
+        // (A cube's slopes are of a direction: whole.)
+        like(tr, if shape == Shape::D2 { By::Slopes(gx, gy) } else { By::Whole });
         mask |= ImageOperands::GRAD;
         operands.extend([Operand::IdRef(gx), Operand::IdRef(gy)]);
     } else if has_l || has_lz || tr.spec.stage != Stage::Pixel {
@@ -521,9 +552,7 @@ fn sample(tr: &mut T, ins: &Inst, image: Word, img_ty: Word, index: Word, shape:
             Some(v) => tr.to_f(v)?,
             None => tr.f(0.0),
         };
-        if let Some(on) = on {
-            wish(tr, on, index, image, &both, coord, if has_l { By::Level(lod) } else { By::Whole })?;
-        }
+        like(tr, if has_l { By::Level(lod) } else { By::Whole });
         mask |= ImageOperands::LOD;
         operands.push(Operand::IdRef(lod));
     } else {
@@ -542,9 +571,7 @@ fn sample(tr: &mut T, ins: &Inst, image: Word, img_ty: Word, index: Word, shape:
                 None => x,
             });
         }
-        if let Some(on) = on {
-            wish(tr, on, index, image, &both, coord, By::Card(bf))?;
-        }
+        like(tr, By::Card(bf));
         if let Some(v) = bf {
             mask |= ImageOperands::BIAS;
             operands.push(Operand::IdRef(v));
@@ -557,7 +584,7 @@ fn sample(tr: &mut T, ins: &Inst, image: Word, img_ty: Word, index: Word, shape:
     if offset.is_some() && !flat {
         return Err(format!("{:#x}: {} of {shape:?}", ins.pc, ins.name()));
     }
-    let simg = both(tr)?;
+    let simg = together.make(tr)?;
     if gather {
         return match zcmp {
             Some(z) => {

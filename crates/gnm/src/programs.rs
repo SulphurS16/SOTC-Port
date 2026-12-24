@@ -284,6 +284,8 @@ pub struct Programs {
     listed: AtomicUsize,
     /// How many pipelines were known when the list the port carries had been read (`know`; 0: it wasn't).
     carried: AtomicUsize,
+    /// Programs that read no files' textures, by their code: they aren't asked which levels they would like (`shaders::Variant::unasked`).
+    unasked: RwLock<HashSet<u64>>,
     /// Programs that no list names are made ready too, after all that is known to be wanted: most of the game's 16,750, few of which it ever draws with. Without, they are made
     /// when they are first needed. (NVIDIA's driver keeps some 170 KB of the PC's memory for each, 2 GB in all, and their code on the card: examples/drivermem.rs, 2026-12-24.)
     pub everything: std::sync::atomic::AtomicBool,
@@ -389,6 +391,7 @@ impl Programs {
             dispatched: Mutex::default(),
             listed: AtomicUsize::new(0),
             carried: AtomicUsize::new(0),
+            unasked: RwLock::default(),
             everything: std::sync::atomic::AtomicBool::new(true),
             storing: AtomicUsize::new(0),
             wanted: Mutex::default(),
@@ -781,8 +784,8 @@ impl Programs {
         }
     }
 
-    /// What the port's own test runs met, the list it carries (`tools/run/proglist.py`: pipelines, compute programs, programs' images,
-    /// a blank line between, deflated): known besides what this PC's earlier runs left, so that a first start prepares what play
+    /// What the port's own test runs met, the list it carries (`tools/run/proglist.py`: pipelines, compute programs, programs' images, the engine's own programs that read nothing
+    /// but its targets, a blank line between, deflated): known besides what this PC's earlier runs left, so that a first start prepares what play
     /// needs first. After those files are read.
     pub fn know(&self, packed: &[u8]) {
         let Some(t) = miniz_oxide::inflate::decompress_to_vec_zlib(packed).ok().and_then(|b| String::from_utf8(b).ok()) else {
@@ -798,6 +801,7 @@ impl Programs {
         let all = self.store.lock().known.len();
         self.computes_from(computes);
         self.images_from(images);
+        self.unasked.write().extend(l.next().unwrap_or("").lines().filter_map(|x| u64::from_str_radix(x.trim(), 16).ok()));
         self.carried.store(all, Relaxed);
         gpu::say(0, &format!("the list of programs the port carries: {all} pipelines ({} not met on this PC yet), {} compute programs", all - before, self.listed.load(Relaxed)));
     }
@@ -1100,6 +1104,7 @@ impl Programs {
     /// Slow ones are told. (They took 17 ms on average while every one waited for the process heap's lock; 2 since.)
     fn timed(&self, p: &Program, v: &Variant, what: &str) -> Result<(Shader, Option<Module>), String> {
         let t = std::time::Instant::now();
+        let v = &Variant { unasked: self.options.wishes && self.unasked.read().contains(&p.code), ..v.clone() };
         let kept = self.translations.get().and_then(|k| Some((k, k.key(&p.source, v)?)));
         let s = match kept.and_then(|(k, key)| k.get(key)) {
             Some(s) => s,

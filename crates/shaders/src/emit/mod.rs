@@ -145,6 +145,8 @@ pub(crate) struct T<'a> {
     /// This program writes down which levels of textures it would like (`images::wish`), and which of its pixels or lanes do.
     pub wishes: bool,
     pub chosen: Option<Word>,
+    /// What the reads of this block will ask at its end (`images::ask`).
+    pub wished: Vec<images::Wish>,
     pub b: Builder,
     pub t: Types,
     pub glsl: Word,
@@ -1192,6 +1194,7 @@ fn emit_dispatch_loop(tr: &mut T, code: &[Inst], starts: &BTreeSet<u32>) -> R<()
             let x = tr.u(next_pc);
             tr.b.store(tr.pc_var, x, None, []).map_err(|x| format!("{x:?}"))?;
         }
+        images::ask(tr)?;
         tr.b.branch(sw_merge).map_err(|x| format!("{x:?}"))?;
     }
     e(tr.b.begin_block(Some(sw_merge)))?;
@@ -1430,8 +1433,9 @@ fn translate_as(program: &Program, options: &Options, variant: &Variant, code: &
         variant,
         options,
         // (Not where one program's lanes run as one: they are few, and what they read isn't files' textures.)
-        wishes: options.wishes && !wave && (spec.stage != Stage::Pixel || spec.early_tests) && code.iter().any(|i| i.enc == gcn::Enc::Mimg && (32..64).contains(&i.op)),
+        wishes: options.wishes && !variant.unasked && !wave && (spec.stage != Stage::Pixel || spec.early_tests) && code.iter().any(|i| i.enc == gcn::Enc::Mimg && (32..64).contains(&i.op)),
         chosen: None,
+        wished: Vec::new(),
         sgpr: Vec::new(),
         vgpr: Vec::new(),
         scc: 0,
@@ -1621,6 +1625,7 @@ fn translate_as(program: &Program, options: &Options, variant: &Variant, code: &
                 }
                 translate_inst(&mut tr, ins)?;
             }
+            images::ask(&mut tr)?;
             ok(tr.b.ret())?;
         }
         Some(Ok(p)) => cfg::emit(&mut tr, code, &ranges, &p.nodes, None, None)?,

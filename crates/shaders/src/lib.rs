@@ -116,6 +116,8 @@ pub struct Variant {
     pub last: Option<bool>,
     /// Compute programs that move things: they note how far each went (`emit::moves`).
     pub moves: Option<Moves>,
+    /// What it reads isn't files' textures: it isn't asked for its wishes (`Options::wishes`).
+    pub unasked: bool,
     /// For looking for faults: before the instruction at each of these places (bytes) count the lanes at work, and keep a
     /// register (from 256 on a vector register) of one of them. Two words each in the buffer `ROW_IMAGES` names in words 2, 3.
     pub probes: Vec<(u32, Option<u16>)>,

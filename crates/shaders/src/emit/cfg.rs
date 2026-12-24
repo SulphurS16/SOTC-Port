@@ -575,6 +575,7 @@ pub(crate) fn emit(tr: &mut T, code: &[Inst], ranges: &[std::ops::Range<usize>],
                     }
                     translate_inst(tr, ins)?;
                 }
+                super::images::ask(tr)?;
             }
             Node::If { op, then_, else_, merged } => {
                 if then_.is_empty() && else_.is_empty() {
