@@ -138,6 +138,8 @@ pub fn sampler(w: &[u32; 4]) -> SamplerDesc {
         mip: if w[2] >> 26 & 3 == 2 { Filter::Linear } else { Filter::Nearest },
         wrap: [wrap(w[0]), wrap(w[0] >> 3), wrap(w[0] >> 6)],
         anisotropy: if min & 2 != 0 { ratio } else { 1 },
+        // (Not where depths are compared, nor for textures without levels.)
+        finer: compare == 0 && w[2] >> 26 & 3 != 0 && min & 1 != 0 && w[2] >> 20 & 1 != 0,
         compare: (compare != 0).then(|| Compare::from_index(compare)),
         bias: (bias as f32 / 256.0).to_bits(),
         min_lod: ((w[1] & 0xFFF) as f32 / 256.0).to_bits(),

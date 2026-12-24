@@ -584,9 +584,24 @@ pub fn output_size() -> (u32, u32) {
             (w as u32, h as u32)
         }
     };
+    // (Drawn larger than it is shown, as far as the accepted sizes go. `SOTC_DISPLAY_SCALE=150` for test runs.)
+    let asked = std::env::var("SOTC_DISPLAY_SCALE").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(s.render_scale);
+    let k = asked.min(sotc_config::settings::render_scale_max(h)).max(100);
+    let (w, h) = (w * k / 100, h * k / 100);
     // (The aspect ratio setting: the display's own shape, or a fixed one
     // inside it -- the picture then letterboxed or pillarboxed.)
     render_size_shaped(w, h, s.aspect.ratio())
+}
+
+/// Lines of the display the game is on, or of its window: what the picture is brought down to when it is drawn larger.
+pub fn display_height() -> u32 {
+    let s = crate::config::settings();
+    let Some(m) = (unsafe { find_monitor(&s.monitor) }) else { return 1080 };
+    match s.display_mode {
+        DisplayMode::Fullscreen => s.resolution.map_or((m.rect.bottom - m.rect.top).max(0) as u32, |r| r.1),
+        DisplayMode::Borderless => (m.rect.bottom - m.rect.top).max(0) as u32,
+        DisplayMode::Windowed => windowed_client(&m).1 as u32,
+    }
 }
 
 /// Switches the monitor to the exclusive mode (only what differs from its

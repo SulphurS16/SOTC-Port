@@ -255,6 +255,16 @@ pub fn control(line: &str) {
                 *super::showing::WINDOW_SHOT.lock() = Some(d.join(format!("window_{}.png", w.next().unwrap_or("shot"))));
             }
         }
+        // hud hud_size|menu_size|edge_distance|hud_width VALUE: as the PC menu's rows (`hud`).
+        Some("hud") => super::hud::set(w.next().unwrap_or(""), w.next().unwrap_or("")),
+        // hdr ten|linear|off: the window's pictures through HDR10 and back, or as linear light, 80 nits a unit (`showing::THROUGH`).
+        Some("hdr") => {
+            *super::showing::THROUGH.lock() = match w.next() {
+                Some("ten") => Some(super::showing::Out::Hdr10),
+                Some("linear") => Some(super::showing::Out::Linear),
+                _ => None,
+            }
+        }
         // camera 0|1: its shakes, its dragging and its limits as the game has them, or by time (`camera`).
         Some("camera") => super::camera::MENDED.store(w.next() != Some("0"), std::sync::atomic::Ordering::Relaxed),
         // astray: which steps of the card write into memory whose copy is made anew from the processor's (`gnm::watch::astray`).

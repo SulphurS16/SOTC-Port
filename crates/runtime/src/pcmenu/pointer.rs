@@ -157,6 +157,8 @@ pub fn buttons(point: Option<(f32, f32)>, click: bool) -> u32 {
     // not once a frame, and a press held for two frames at 170 a second fell between two samples: clicks were lost.)
     let frame = crate::bytime::samples();
     let mut t = TARGET.lock();
+    // (The menus' own units, which their size and the distance from the edges change.)
+    let point = point.map(|(x, y)| crate::native::menu_point(x, y));
     let moved = {
         let mut last = LAST_POINT.lock();
         // (The first point after a menu opens is where the cursor rests, not a
@@ -239,9 +241,18 @@ pub fn buttons(point: Option<(f32, f32)>, click: bool) -> u32 {
     b
 }
 
+/// Which entry of each menu shown now is marked (control `pointer ?`, for `tools/run/rows.py`): `38:5` for the sixth of 38.
+pub fn marks() -> String {
+    let now = Instant::now();
+    let grids: Vec<u64> = GRIDS.lock().iter().filter(|e| now.duration_since(e.1) < Duration::from_millis(400)).map(|e| e.0).collect();
+    let one = |g: u64| Some(format!("{}:{}", items(g)?.len(), read::<i32>(g + 0x190).filter(|s| *s >= 0)?));
+    grids.into_iter().filter_map(one).collect::<Vec<_>>().join(" ")
+}
+
 /// What the pointer sees at a canvas point (control `pointer`, logged): the
 /// grids drawn lately, their selection, scroll and first items' rectangles.
 pub fn describe(cx: f32, cy: f32) -> String {
+    let (cx, cy) = crate::native::menu_point(cx, cy);
     let now = Instant::now();
     let grids: Vec<(u64, Instant)> = GRIDS.lock().clone();
     let mut out = format!("pointer at ({cx:.0}, {cy:.0}): {} grid(s) recorded", grids.len());

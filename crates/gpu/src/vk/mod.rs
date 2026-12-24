@@ -28,7 +28,7 @@ use ash::{khr, vk};
 use parking_lot::{Condvar, Mutex};
 use std::collections::VecDeque;
 use std::ffi::{CStr, CString, c_char};
-use std::sync::atomic::{AtomicU64, Ordering::*};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::*};
 
 /// The device. Made once and kept for the program's life, so everything holds a plain reference to it.
 pub struct Gpu {
@@ -46,6 +46,8 @@ pub struct Gpu {
     pub(crate) swap_calls: Mutex<()>,
     /// The present number of the frame that submissions belong to (Reflex; 0: none).
     pub(crate) frame: AtomicU64,
+    /// A window over the whole screen may take that for itself, as the driver likes (exclusive fullscreen); else it is told never to.
+    pub screen: AtomicBool,
     /// To see memory of the process (`Caps::import`).
     pub(crate) host_memory: Option<HostMemory>,
     pub(crate) dynamic: ash::ext::extended_dynamic_state3::Device,
@@ -130,6 +132,8 @@ pub static QUEUES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool
 
 /// Where the compiled pipelines are kept (`binary`); set before `Gpu::new`. None: not kept.
 pub static BINARIES: Mutex<Option<std::path::PathBuf>> = Mutex::new(None);
+/// The device to take where there are several: a part of its name, set before `Gpu::open` (empty: the best one).
+pub static DEVICE: Mutex<String> = Mutex::new(String::new());
 
 // SAFETY: Vulkan's objects may be used from any thread; those that need one user at a time are behind locks.
 unsafe impl Send for Gpu {}
@@ -216,6 +220,40 @@ fn without(what: &str) -> bool {
     std::env::var("GPU_WITHOUT").is_ok_and(|v| v.split(',').any(|x| x.trim() == what))
 }
 
+/// What a device lacks of what every picture needs (nothing: it does).
+unsafe fn lacks(instance: &ash::Instance, p: vk::PhysicalDevice) -> Vec<&'static str> {
+    let mut f13 = vk::PhysicalDeviceVulkan13Features::default();
+    let mut f12 = vk::PhysicalDeviceVulkan12Features::default();
+    let mut f11 = vk::PhysicalDeviceVulkan11Features::default();
+    let mut f2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut f11).push_next(&mut f12).push_next(&mut f13);
+    // SAFETY: asks a device of this instance's.
+    unsafe { instance.get_physical_device_features2(p, &mut f2) };
+    let f = f2.features;
+    [
+        ("dynamic rendering", f13.dynamic_rendering),
+        ("synchronization2", f13.synchronization2),
+        ("descriptor indexing", f12.descriptor_indexing),
+        ("partially bound descriptors", f12.descriptor_binding_partially_bound),
+        ("runtime descriptor arrays", f12.runtime_descriptor_array),
+        ("updates after binding", f12.descriptor_binding_sampled_image_update_after_bind & f12.descriptor_binding_storage_image_update_after_bind & f12.descriptor_binding_update_unused_while_pending),
+        ("addresses of buffers", f12.buffer_device_address),
+        ("timeline semaphores", f12.timeline_semaphore),
+        ("queries reset by the processor", f12.host_query_reset),
+        ("independent blending", f.independent_blend),
+        ("indirect draws that begin at any instance", f.draw_indirect_first_instance),
+        ("the base instance in programs", f11.shader_draw_parameters),
+        ("block-compressed textures", f.texture_compression_bc),
+        ("writes to images of any format", f.shader_storage_image_write_without_format),
+        ("reads of written images of any format", f.shader_storage_image_read_without_format),
+        ("64-bit integers in shaders", f.shader_int64),
+        ("clip distances", f.shader_clip_distance),
+    ]
+    .iter()
+    .filter(|x| x.1 == vk::FALSE)
+    .map(|x| x.0)
+    .collect()
+}
+
 impl Gpu {
     /// Opens the best device. `cache`: the pipeline cache kept from earlier runs.
     pub fn new(cache: &[u8], validate: bool, extras: Option<&dyn Extras>) -> Result<&'static Gpu, String> {
@@ -235,7 +273,7 @@ impl Gpu {
             let have: Vec<vk::ExtensionProperties> = entry.enumerate_instance_extension_properties(None).unwrap_or_default();
             let has = |n: &CStr| have.iter().any(|e| e.extension_name_as_c_str() == Ok(n));
             let mut exts: Vec<*const c_char> = Vec::new();
-            for n in [khr::surface::NAME, khr::win32_surface::NAME, khr::xlib_surface::NAME, khr::wayland_surface::NAME, ash::ext::metal_surface::NAME, ash::ext::swapchain_colorspace::NAME] {
+            for n in [khr::surface::NAME, khr::win32_surface::NAME, khr::xlib_surface::NAME, khr::wayland_surface::NAME, ash::ext::metal_surface::NAME, ash::ext::swapchain_colorspace::NAME, khr::get_surface_capabilities2::NAME] {
                 if has(n) {
                     exts.push(n.as_ptr());
                 }
@@ -273,8 +311,8 @@ impl Gpu {
             } else {
                 None
             };
-            // The device: one that does Vulkan 1.3 with what the base path needs, a discrete one before an integrated one.
-            let mut best: Option<(u32, vk::PhysicalDevice, u32)> = None;
+            // The device: one that does Vulkan 1.3 with what the base path needs, the player's choice first (`DEVICE`), a discrete one before an integrated one.
+            let mut all: Vec<(u32, vk::PhysicalDevice, u32, String)> = Vec::new();
             for p in err("devices", instance.enumerate_physical_devices())? {
                 let props = instance.get_physical_device_properties(p);
                 let name = props.device_name_as_c_str().unwrap_or(c"?").to_string_lossy().into_owned();
@@ -284,18 +322,30 @@ impl Gpu {
                 }
                 let fam = instance.get_physical_device_queue_family_properties(p).iter().position(|q| q.queue_flags.contains(vk::QueueFlags::GRAPHICS | vk::QueueFlags::COMPUTE));
                 let Some(fam) = fam else { continue };
-                let wanted = std::env::var("GPU_DEVICE").is_ok_and(|v| name.to_lowercase().contains(&v.to_lowercase()));
+                let wanted = std::env::var("GPU_DEVICE").ok().or(Some(DEVICE.lock().clone())).is_some_and(|v| !v.trim().is_empty() && name.to_lowercase().contains(&v.trim().to_lowercase()));
                 let score = match props.device_type {
                     vk::PhysicalDeviceType::DISCRETE_GPU => 3,
                     vk::PhysicalDeviceType::INTEGRATED_GPU => 2,
                     vk::PhysicalDeviceType::VIRTUAL_GPU => 1,
                     _ => 0,
                 } + if wanted { 100 } else { 0 };
-                if best.is_none_or(|b| score > b.0) {
-                    best = Some((score, p, fam as u32));
+                all.push((score, p, fam as u32, name));
+            }
+            all.sort_by_key(|d| std::cmp::Reverse(d.0));
+            let (mut chosen, mut why) = (None, "no graphics device with Vulkan 1.3".to_string());
+            for (i, (_, p, fam, name)) in all.iter().enumerate() {
+                let m = lacks(&instance, *p);
+                if m.is_empty() {
+                    chosen = Some((*p, *fam));
+                    break;
+                }
+                let l = format!("{name} lacks: {}", m.join(", "));
+                gpu_log!(1, "{l}");
+                if i == 0 {
+                    why = l;
                 }
             }
-            let (_, pdev, family) = best.ok_or("no graphics device with Vulkan 1.3")?;
+            let (pdev, family) = chosen.ok_or(why)?;
             let dev_exts: Vec<vk::ExtensionProperties> = instance.enumerate_device_extension_properties(pdev).unwrap_or_default();
             let dhas = |n: &CStr| dev_exts.iter().any(|e| e.extension_name_as_c_str() == Ok(n));
             let mut f_border = vk::PhysicalDeviceCustomBorderColorFeaturesEXT::default();
@@ -404,32 +454,6 @@ impl Gpu {
             let (limits, vendor) = (p2.properties.limits, p2.properties.vendor_id);
             let sparse = f.sparse_binding != 0 && f.sparse_residency_buffer != 0 && p2.properties.sparse_properties.residency_non_resident_strict != 0 && !without("sparse");
             let name = p2.properties.device_name_as_c_str().unwrap_or(c"?").to_string_lossy().into_owned();
-            let missing: Vec<&str> = [
-                ("dynamic rendering", f13.dynamic_rendering),
-                ("synchronization2", f13.synchronization2),
-                ("descriptor indexing", f12.descriptor_indexing),
-                ("partially bound descriptors", f12.descriptor_binding_partially_bound),
-                ("runtime descriptor arrays", f12.runtime_descriptor_array),
-                ("updates after binding", f12.descriptor_binding_sampled_image_update_after_bind & f12.descriptor_binding_storage_image_update_after_bind & f12.descriptor_binding_update_unused_while_pending),
-                ("addresses of buffers", f12.buffer_device_address),
-                ("timeline semaphores", f12.timeline_semaphore),
-                ("queries reset by the processor", f12.host_query_reset),
-                ("independent blending", f.independent_blend),
-                ("indirect draws that begin at any instance", f.draw_indirect_first_instance),
-                ("the base instance in programs", f11.shader_draw_parameters),
-                ("block-compressed textures", f.texture_compression_bc),
-                ("writes to images of any format", f.shader_storage_image_write_without_format),
-                ("reads of written images of any format", f.shader_storage_image_read_without_format),
-                ("64-bit integers in shaders", f.shader_int64),
-                ("clip distances", f.shader_clip_distance),
-            ]
-            .iter()
-            .filter(|x| x.1 == vk::FALSE)
-            .map(|x| x.0)
-            .collect();
-            if !missing.is_empty() {
-                return Err(format!("{name} lacks: {}", missing.join(", ")));
-            }
             let mem_props = instance.get_physical_device_memory_properties(pdev);
             let direct = mem_props.memory_types_as_slice().iter().filter(|t| t.property_flags.contains(vk::MemoryPropertyFlags::DEVICE_LOCAL | vk::MemoryPropertyFlags::HOST_VISIBLE)).map(|t| mem_props.memory_heaps[t.heap_index as usize].size).max().unwrap_or(0);
             // (The device's clock read with the processor's, under its new name or its old one.)
@@ -477,6 +501,7 @@ impl Gpu {
                 ids,
                 present_wait: waits,
                 reflex,
+                exclusive: has(khr::get_surface_capabilities2::NAME) && dhas(ash::ext::full_screen_exclusive::NAME) && !without("exclusive"),
                 clocks: clock_name.is_some(),
                 generated: generating && f_gen.generated != 0 && f_m5.on != 0 && p_gen.enough(),
             };
@@ -622,6 +647,9 @@ impl Gpu {
             if caps.reflex {
                 names.push(ash::nv::low_latency2::NAME.as_ptr());
             }
+            if caps.exclusive {
+                names.push(ash::ext::full_screen_exclusive::NAME.as_ptr());
+            }
             if let Some(n) = clock_name {
                 names.push(n.as_ptr());
             }
@@ -711,6 +739,7 @@ impl Gpu {
                 calibration: Mutex::new(None),
                 swap_calls: Mutex::new(()),
                 frame: AtomicU64::new(0),
+                screen: AtomicBool::new(false),
                 swap: khr::swapchain::Device::new(&instance, &dev),
                 host_memory: if host { instance.get_device_proc_addr(dev.handle(), c"vkGetMemoryHostPointerPropertiesEXT".as_ptr()).map(|f| HostMemory { device: dev.handle(), get: std::mem::transmute::<unsafe extern "system" fn(), vk::PFN_vkGetMemoryHostPointerPropertiesEXT>(f) }) } else { None },
                 dynamic: ash::ext::extended_dynamic_state3::Device::new(&instance, &dev),

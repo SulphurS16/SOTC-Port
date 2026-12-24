@@ -20,7 +20,7 @@ pub mod scene;
 
 use crate::hle::kernel::vpak;
 use parking_lot::Mutex;
-use sotc_config::settings::{AntiAliasing, Aspect, Upscaling, FOV_MAX, FOV_MIN};
+use sotc_config::settings::{AntiAliasing, Aspect, EDGE_MAX, Upscaling, FOV_MAX, FOV_MIN};
 use std::sync::OnceLock;
 
 /// The title's UI string tables (`text/common/_cmn/ui.<lang>.ctxt`, pakN).
@@ -305,6 +305,18 @@ fn build() -> Menu {
         &rr,
         Effect::Restart,
     ));
+    let most = sotc_config::settings::render_scale_max(crate::gpu::vk::window::display_height());
+    if most > 100 {
+        let v: Vec<(String, String)> = (100..=200).step_by(25).filter(|n| *n <= most.next_multiple_of(25)).map(|n| (n.to_string(), format!("{n}%"))).collect();
+        let v = with_current(v, cur(&b, "render_scale").as_deref());
+        pc.push(b.choice(
+            "render_scale",
+            "Render Scale",
+            Some("With Render Resolution on Display: the picture is drawn larger than the screen and brought down to it, for the smoothest edges. For strong graphics cards. (Smaller than the screen: Upscaling.)"),
+            &v,
+            Effect::Restart,
+        ));
+    }
     let aspects: Vec<(String, String)> =
         Aspect::ALL.iter().map(|a| (a.key().to_string(), if *a == Aspect::Display { "Display".to_string() } else { a.key().to_string() })).collect();
     pc.push(b.choice(
@@ -448,6 +460,28 @@ fn build() -> Menu {
         &fov,
         Effect::Now,
     ));
+    if crate::native::on() {
+        let sizes = |b: &Builder, id: &str| {
+            let v: Vec<(String, String)> = (60..=150).step_by(10).map(|n| (n.to_string(), format!("{n}%"))).collect();
+            with_current(v, cur(b, id).as_deref())
+        };
+        let v = sizes(&b, "hud_size");
+        pc.push(b.choice("hud_size", "HUD Size", Some("How large the display of strength, stamina and weapons and the hints are while playing."), &v, Effect::Now));
+        let v = sizes(&b, "menu_size");
+        pc.push(b.choice("menu_size", "Menu Size", Some("How large menus, the map and texts are."), &v, Effect::Now));
+        let v: Vec<(String, String)> = (0..=EDGE_MAX).map(|n| (n.to_string(), format!("{n}%"))).collect();
+        pc.push(b.choice("edge_distance", "Distance from the Edges", Some("How far the HUD and the menus stay from the picture's edges, for televisions that cut them off or to have them nearer to the middle."), &v, Effect::Now));
+        let (w, h) = crate::gpu::vk::window::output_size();
+        if w * 9 > h * 16 + h / 4 || w * 9 + h / 4 < h * 16 {
+            pc.push(b.choice(
+                "hud_width",
+                "HUD Width",
+                Some("On screens of another shape than 16:9: whether the HUD stands where the menus are, or at the sides of a wider picture."),
+                &vals(&[("16:9", "16:9"), ("21:9", "21:9"), ("full", "Full")]),
+                Effect::Now,
+            ));
+        }
+    }
     let sharp: Vec<(String, String)> = std::iter::once(("0".to_string(), "Off".to_string())).chain((10..=100).step_by(10).map(|v| (v.to_string(), format!("{v}%")))).collect();
     let sharp = with_current(sharp, cur(&b, "sharpening").as_deref());
     pc.push(b.choice(
@@ -460,7 +494,7 @@ fn build() -> Menu {
     pc.push(b.choice(
         "hdr",
         "HDR",
-        Some("HDR displays: Auto sends a real HDR picture while Windows' HDR is on for the display (else the picture is as on any screen). Off: Windows shows the picture dimmer with HDR on."),
+        Some("Auto: HDR while Windows' HDR is on for the display. Then the game's own HDR can be chosen on its Display page (from the next start on, if Windows' was off)."),
         &vals(&[("auto", "Auto"), ("off", "Off")]),
         Effect::Now,
     ));
@@ -469,7 +503,7 @@ fn build() -> Menu {
     pc.push(b.choice(
         "hdr_white",
         "HDR White Level",
-        Some("With HDR: how bright the game's white is. About your HDR monitor's brightness for everyday windows (200 for most)."),
+        Some("With HDR on the display but not in the game: how bright the game's white is. About your monitor's brightness for everyday windows (200 for most)."),
         &whites,
         Effect::Now,
     ));
@@ -514,20 +548,23 @@ fn build() -> Menu {
         &vals(&[("show", "Show"), ("skip", "Skip")]),
         Effect::Restart,
     ));
-    pc.push(b.choice(
-        "new_shaders",
-        "New Effects",
-        Some("The first time the game shows an effect its shader is compiled. Wait: the game pauses for a moment. Skip: no pause, the effect may be missing for a moment."),
-        &vals(&[("wait", "Wait"), ("skip", "Skip")]),
-        Effect::Now,
-    ));
-    pc.push(b.choice(
-        "recording_threads",
-        "Recording Threads",
-        Some("Extra threads recording the game's drawing beside the main one. They need free processor cores."),
-        &vals(&[("auto", "Auto"), ("0", "Off"), ("1", "1"), ("2", "2"), ("3", "3"), ("4", "4")]),
-        Effect::Now,
-    ));
+    // (The native renderer has every effect made before it is first drawn, and records as fast as the game asks: neither is a choice there.)
+    if !crate::native::on() {
+        pc.push(b.choice(
+            "new_shaders",
+            "New Effects",
+            Some("The first time the game shows an effect its shader is compiled. Wait: the game pauses for a moment. Skip: no pause, the effect may be missing for a moment."),
+            &vals(&[("wait", "Wait"), ("skip", "Skip")]),
+            Effect::Now,
+        ));
+        pc.push(b.choice(
+            "recording_threads",
+            "Recording Threads",
+            Some("Extra threads recording the game's drawing beside the main one. They need free processor cores."),
+            &vals(&[("auto", "Auto"), ("0", "Off"), ("1", "1"), ("2", "2"), ("3", "3"), ("4", "4")]),
+            Effect::Now,
+        ));
+    }
     pc.push(b.page_row(1, "kbm", "Keyboard and Mouse", "The mouse's settings and the keys and buttons of each control."));
     pc.push(b.page_row(4, "controller", "Controller", "Vibration, the sticks, and which button does what, for controllers of every make."));
     pc.push(b.page_row(2, "saves", "Saves", "The save folder, automatic backups, and saves imported from a PS4."));
@@ -1011,6 +1048,7 @@ fn live(m: &Menu, id: &str, setting: &str) {
             _ => sotc_config::settings::LowLatency::Off,
         }),
         "field_of_view" => crate::fov::set(setting.parse().unwrap_or(100)),
+        "hud_size" | "menu_size" | "edge_distance" | "hud_width" => crate::native::hud::set(id, setting),
         "sharpening" => crate::gpu::vk::post::set_sharpening(setting.parse().unwrap_or(0)),
         "hdr" => crate::gpu::vk::set_hdr(Some(setting != "off"), None),
         "hdr_white" => crate::gpu::vk::set_hdr(None, setting.parse().ok()),
@@ -1021,6 +1059,7 @@ fn live(m: &Menu, id: &str, setting: &str) {
         }
         "texture_filtering" => {
             let _ = crate::tune::set("aniso", if setting == "game" { "0" } else { setting.trim_end_matches('x') });
+            crate::native::texture_filtering(crate::gpu::resources::forced_aniso());
         }
         "recording_threads" => {
             let n = if setting == "auto" { crate::gpu::par::auto_workers().to_string() } else { setting.to_string() };
@@ -1149,6 +1188,11 @@ pub fn init() {
     let m = MENU.get_or_init(build);
     trophies_changed();
     crate::info!("PC menu: {} rows on {} page(s), {} strings, {} hidden trophies", m.rows.len(), m.pages.len(), m.strings.len(), m.hidden.len());
+    // (For `tools/run/rows.py`, which goes through them: = a choice, * a key or button, > a page, ! a button.)
+    for p in &m.pages {
+        let l: Vec<String> = p.rows.iter().map(|&i| format!("{}{}", match m.rows[i].kind { _ if matches!(m.rows[i].store, Store::Binding(_) | Store::PadBinding(_)) => '*', Kind::Choice(_) => '=', Kind::Page(_) => '>', Kind::Action => '!' }, m.rows[i].id)).collect();
+        crate::info!("PC menu: rows of {}: {}", p.name, l.join(" "));
+    }
     for lang in LANGUAGES {
         vpak::register(
             &format!("text/common/_cmn/ui.{lang}.ctxt"),

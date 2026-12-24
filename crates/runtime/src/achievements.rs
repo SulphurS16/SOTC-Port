@@ -324,13 +324,35 @@ fn grade_name(g: Option<char>) -> &'static str {
 /// fading out at its right end, the icon in a light frame, "Trophy
 /// Unlocked" and the name in the game's serif style.
 pub fn compose(id: u32, frame_h: u32) -> (u32, u32, Vec<u8>) {
+    let (head, name, detail) = words(id);
+    card(&head, &name, detail.as_deref(), Some(icon(id)), frame_h)
+}
+
+/// What trophy `id`'s pop-up says: a heading, its name, and what it was for.
+fn words(id: u32) -> (String, String, Option<String>) {
     let t = set().trophies.iter().find(|t| t.id == id).cloned().unwrap_or(Trophy { id, ..Default::default() });
     let head = match grade_name(t.grade) {
         "" => "Trophy Unlocked".to_string(),
         g => format!("{g} Trophy Unlocked"),
     };
-    let name = t.name.clone().unwrap_or_else(|| format!("Trophy {}", t.id + 1));
-    card(&head, &name, t.detail.as_deref(), Some(icon(id)), frame_h)
+    (head, t.name.unwrap_or_else(|| format!("Trophy {}", t.id + 1)), t.detail)
+}
+
+/// A pop-up in the game's font and manner (`ask::card`), as the native renderer shows it; with letters that font lacks, or before it is there, as `card` draws it with
+/// the system's. Colours times how much they cover.
+fn drawn(head: &str, name: &str, detail: Option<&str>, icon: Option<Option<(u32, u32, Vec<u8>)>>, frame_h: u32) -> ((u32, u32), Vec<u8>) {
+    let picture = icon.as_ref().map(|i| i.as_ref().map(|(w, h, px)| crate::ask::Picture { size: [*w as usize, *h as usize], px: px.clone() }));
+    // (As large as the HUD.)
+    let size = crate::native::hud::HUD.load(std::sync::atomic::Ordering::Relaxed) as f32 / 100.0;
+    if let Some(([w, h], px)) = crate::ask::card(head, name, detail, picture, frame_h as f32 / 1080.0 * size) {
+        return ((w, h), px);
+    }
+    let (w, h, mut px) = card(head, name, detail, icon, frame_h);
+    for p in px.chunks_exact_mut(4) {
+        let a = p[3] as u32;
+        (0..3).for_each(|i| p[i] = (p[i] as u32 * a / 255) as u8);
+    }
+    ((w, h), px)
 }
 
 /// The pop-up's card: the heading, the larger line and, for a trophy, its
@@ -522,6 +544,21 @@ fn show(p: Popup) {
             };
             let Some(p) = next else { return };
             let (fw, fh) = crate::gpu::vk::window::output_size();
+            if crate::native::on() {
+                let (size, px) = match &p {
+                    Popup::Trophy(id) => {
+                        let (head, name, detail) = words(*id);
+                        drawn(&head, &name, detail.as_deref(), Some(icon(*id)), fh)
+                    }
+                    Popup::Notice(head, text) => drawn(head, text, None, None, fh),
+                };
+                crate::native::show_card(size, px, SHOWN);
+                if let Popup::Trophy(id) = p {
+                    crate::info!("achievements: trophy {id} pop-up shown");
+                }
+                std::thread::sleep(SHOWN + Duration::from_millis(200));
+                continue;
+            }
             let (w, h, rgba) = match &p {
                 Popup::Trophy(id) => compose(*id, fh),
                 Popup::Notice(head, text) => card(head, text, None, None, fh),

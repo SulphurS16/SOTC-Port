@@ -535,11 +535,14 @@ fn shots(frame: u64) -> Vec<std::path::PathBuf> {
 }
 
 /// Records a copy of a picture the processor can read.
-pub(super) fn capture(i: &Image) -> Result<(Submission, Buffer), String> {
+pub(super) fn capture(i: &Arc<Image>) -> Result<(Submission, Buffer), String> {
     let g = core().g;
     let (w, h) = (i.desc.width, i.desc.height);
     let b = g.readback_buffer((w * h * 4) as u64)?;
     let mut c = g.commands()?;
+    // (An HDR picture as an ordinary screen would show it.)
+    let plain = super::showing::converted(&mut c, i, super::showing::games_hdr(), super::showing::Out::Plain, 1);
+    let i = plain.as_ref().unwrap_or(i);
     c.buffers(Access::All, Access::CopyFrom);
     c.barriers();
     c.copy_from_image(i, &Region { mip: 0, layer: 0, layers: 1, offset: [0; 3], size: [w, h, 1] }, &b, 0, false);

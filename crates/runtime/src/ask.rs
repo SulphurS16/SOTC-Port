@@ -126,7 +126,13 @@ impl Open {
         if self.tall() { (5, 152.0, 212.0) } else { (12, 45.0, 420.0 + 45.0 * self.text().len() as f32) }
     }
     fn text(&self) -> Vec<String> {
-        wrap(&self.what.text, 1240.0 / SMALL)
+        let (m, e) = self.size();
+        wrap(&self.what.text, ((1880.0 - 3840.0 * e) / m - 294.0).min(1240.0) / SMALL)
+    }
+    /// As large as the player wants the menus, as far as it fits; and the part of the picture kept free at each edge.
+    fn size(&self) -> (f32, f32) {
+        use crate::native::hud::{EDGES, MENUS};
+        ((MENUS.load(Relaxed) as f32 / 100.0).clamp(0.5, if self.tall() { 1.15 } else { 1.5 }), EDGES.load(Relaxed).min(20) as f32 / 100.0)
     }
     /// The chosen row is among those shown.
     fn follow(&mut self) {
@@ -217,6 +223,8 @@ pub fn point(at: Option<(f32, f32)>, left: bool, right: bool, turn: i32) {
     if let Some(o) = OPEN.lock().as_mut() {
         let (n, high, top) = o.room();
         let was = (o.what.at, o.first);
+        let (m, e) = o.size();
+        let at = at.map(|(x, y)| ((x - 1920.0 * e) / m, 540.0 + (y - 540.0) / m));
         if turn != 0 {
             o.go((-turn) as isize);
         }
@@ -275,6 +283,9 @@ struct Canvas {
     /// Points a point of the stage, and where the stage begins.
     k: f32,
     left: f32,
+    /// How large it is drawn, how much stays free at each edge (`Open::size`), and whether it hangs on the lower right corner, as the buttons do, or on the left.
+    size: (f32, f32),
+    corner: bool,
     px: Vec<u8>,
 }
 impl Canvas {
@@ -288,16 +299,22 @@ impl Canvas {
         }
         p[3] = (255.0 * a + p[3] as f32 * (1.0 - a)).round() as u8;
     }
+    /// A place of the stage in points.
+    fn place(&self, x: f32, y: f32) -> (f32, f32) {
+        let (m, e) = self.size;
+        let (x, y) = if self.corner { (1920.0 * (1.0 - e) - (1920.0 - x) * m, 1080.0 * (1.0 - e) - (1080.0 - y) * m) } else { (1920.0 * e + x * m, 540.0 + (y - 540.0) * m) };
+        (self.left + x * self.k, y * self.k)
+    }
     /// A text that stands on `y`, from `x` on, or ending there.
     fn text(&mut self, t: &str, x: f32, y: f32, size: f32, c: [f32; 3], ends: bool) {
         let Some(f) = crate::letters::font() else { return };
         let x = if ends { x - f.width(t) * size } else { x };
-        let (x, y, k) = (self.left + x * self.k, y * self.k, size * self.k);
+        let ((x, y), k) = (self.place(x, y), size * self.k * self.size.0);
         f.write(t, x, y, k, |px, py, d| self.over(px, py, c, (d + 0.5).clamp(0.0, 1.0)));
     }
     /// The game's mark: a triangle that points right.
     fn mark(&mut self, x: f32, y: f32, r: f32, down: bool) {
-        let (cx, cy, r) = (self.left + x * self.k, y * self.k, r * self.k);
+        let ((cx, cy), r) = (self.place(x, y), r * self.k * self.size.0);
         for py in (cy - r - 1.0) as i32..=(cy + r + 1.0) as i32 {
             for px in (cx - r - 1.0) as i32..=(cx + r + 1.0) as i32 {
                 let (dx, dy) = (px as f32 + 0.5 - cx, py as f32 + 0.5 - cy);
@@ -310,11 +327,11 @@ impl Canvas {
     }
     /// A picture in a room of the stage.
     fn picture(&mut self, p: &Picture, x: f32, y: f32, w: f32, h: f32) {
-        let ([pw, ph], (x0, y0)) = (p.size, (self.left + x * self.k, y * self.k));
+        let ([pw, ph], (x0, y0)) = (p.size, self.place(x, y));
         if pw == 0 || ph == 0 || p.px.len() < pw * ph * 4 {
             return;
         }
-        let (tw, th) = (w * self.k, h * self.k);
+        let (tw, th) = (w * self.k * self.size.0, h * self.k * self.size.0);
         // (Smaller than it is: the mean of what falls on a point.)
         let each = ((pw as f32 / tw).ceil().max(1.0) as usize).min(8);
         for ty in 0..th as i32 {
@@ -338,6 +355,43 @@ impl Canvas {
             }
         }
     }
+}
+
+/// A card that comes over the game for a while and wants no answer: a trophy's (`icon`: with a place for its picture), or what the player should know. In the manner of the
+/// game's hints, light words of its font on a dark band. `k`: points a point of the stage. None: the font isn't there yet, or lacks a letter.
+pub fn card(head: &str, name: &str, detail: Option<&str>, icon: Option<Option<Picture>>, k: f32) -> Option<([u32; 2], Vec<u8>)> {
+    let f = crate::letters::font()?;
+    let lines = detail.map_or(Vec::new(), |d| wrap(d, 640.0 / 0.72));
+    if [head, name].into_iter().chain(lines.iter().map(|l| l.as_str())).any(|t| t.chars().any(|c| !c.is_whitespace() && !f.has(c))) {
+        return None;
+    }
+    let left = if icon.is_some() { 136.0 } else { 28.0 };
+    let wide = lines.iter().map(|l| f.width(l) * 0.72).fold((f.width(head) * 0.72).max(f.width(name)), f32::max);
+    let (w, h) = (left + wide.max(260.0) + 34.0, if icon.is_some() { 124.0f32 } else { 96.0 }.max(104.0 + 30.0 * lines.len() as f32 - if lines.is_empty() { 8.0 } else { 6.0 }));
+    let (pw, ph) = ((w * k).round().max(1.0) as usize, (h * k).round().max(1.0) as usize);
+    // (A card's own stage begins at its corner: `place` about the middle of the picture's would move it.)
+    let mut c = Canvas { w: pw, h: ph, k, left: 0.0, size: (1.0, 0.0), corner: false, px: vec![0; pw * ph * 4] };
+    for i in 0..(pw * ph) as i32 {
+        c.over(i % pw as i32, i / pw as i32, [20.0, 19.0, 17.0], 0.78);
+    }
+    if let Some(p) = icon {
+        for (x0, y0, x1, y1, shade) in [(13.0, 13.0, 111.0, 111.0, 206.0), (14.0, 14.0, 110.0, 110.0, 40.0)] {
+            for y in (y0 * k) as i32..(y1 * k) as i32 {
+                for x in (x0 * k) as i32..(x1 * k) as i32 {
+                    c.over(x, y, [shade, shade * 0.985, shade * 0.95], 1.0);
+                }
+            }
+        }
+        if let Some(p) = p {
+            c.picture(&p, 14.0, 14.0, 96.0, 96.0);
+        }
+    }
+    c.text(head, left, 40.0, 0.72, [186.0, 176.0, 150.0], false);
+    c.text(name, left, 76.0, PLAIN, [244.0, 242.0, 236.0], false);
+    for (i, l) in lines.iter().enumerate() {
+        c.text(l, left, 106.0 + 30.0 * i as f32, 0.72, [206.0, 200.0, 186.0], false);
+    }
+    Some(([pw as u32, ph as u32], c.px))
 }
 
 /// What there is to see: words and pictures over a veil, colours times how much they cover.
@@ -366,7 +420,7 @@ pub fn seen(w: u32, h: u32) -> Option<(Seen, f32)> {
 
 fn draw(o: &Open, w: usize, h: usize) -> Vec<u8> {
     let k = (h as f32 / 1080.0).min(w as f32 / 1920.0);
-    let mut c = Canvas { w, h, k, left: (w as f32 - 1920.0 * k) / 2.0, px: vec![0; w * h * 4] };
+    let mut c = Canvas { w, h, k, left: (w as f32 - 1920.0 * k) / 2.0, size: o.size(), corner: false, px: vec![0; w * h * 4] };
     let (n, high, top) = o.room();
     let tall = o.tall();
     c.text(&o.what.title, 294.0, if tall { 176.0 } else { 372.0 }, LARGE, DARK, false);
@@ -398,6 +452,7 @@ fn draw(o: &Open, w: usize, h: usize) -> Vec<u8> {
         c.mark(450.0, top + high * n as f32 + 14.0, 12.0, true);
     }
     // The buttons, where the game has them.
+    c.corner = true;
     let mut y = 1000.0;
     for (icon, word, there) in [("button_circle", &o.what.words[0], o.what.back), ("button_cross", &o.what.words[1], !o.what.rows.is_empty())] {
         if there {

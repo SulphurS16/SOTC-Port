@@ -258,7 +258,7 @@ pub static LAST_DST: parking_lot::Mutex<((i32, i32, i32, i32), (u32, u32))> = pa
 /// Where a `sw` x `sh` frame goes in a `dw` x `dh` image: all of it
 /// (`scaling = stretch`), or the largest centred area of the frame's shape
 /// (`fit`; the rest black).
-fn dst_rect(sw: u32, sh: u32, dw: u32, dh: u32) -> (i32, i32, i32, i32) {
+pub fn dst_rect(sw: u32, sh: u32, dw: u32, dh: u32) -> (i32, i32, i32, i32) {
     let r = if crate::config::scaling() == crate::config::Scaling::Stretch || sw == 0 || sh == 0 {
         (0, 0, dw as i32, dh as i32)
     } else {

@@ -139,7 +139,7 @@ fn ef(e: iced_x86::IcedError) -> String {
 }
 
 /// `call f` with the stack aligned (rbx keeps the old rsp; rbx is saved).
-fn call_aligned(a: &mut Asm, f: u64) -> Result<(), String> {
+pub(crate) fn call_aligned(a: &mut Asm, f: u64) -> Result<(), String> {
     use iced_x86::code_asm::*;
     a.push(rbx).map_err(ef)?;
     a.mov(rbx, rsp).map_err(ef)?;

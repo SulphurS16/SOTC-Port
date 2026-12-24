@@ -242,9 +242,16 @@ sysv! {
                     let t = *(new as *const u64) as *const u8;
                     let t = if t.is_null() { String::new() } else { cstr(t).to_string() };
                     let t = if t.is_empty() { crate::pcmenu::hooks::game_text("SAVEINFO_NewGameProgress").unwrap_or_else(|| "New Save Game".into()) } else { t };
-                    b.rows.insert(0, crate::ask::Row { title: t, lines: vec![String::new()], ..Default::default() });
-                    all.insert(0, [0; 32]);
-                    b.at = 0;
+                    let row = crate::ask::Row { title: t, lines: vec![String::new()], ..Default::default() };
+                    // The game lists a name of its own for it, one there is no save of (its number is -1), and knows it again in the answer.
+                    match all.iter().position(|n| crate::hle::libs::savedata::describe(user, title, cstr(n.as_ptr())).is_none()) {
+                        Some(i) => (b.rows[i], b.at) = (row, i),
+                        None => {
+                            b.rows.insert(0, row);
+                            all.insert(0, [0; 32]);
+                            b.at = 0;
+                        }
+                    }
                 }
                 b.done = Box::new(move |a| answer(turn, a.map(|i| (BUTTON_OK_YES, all.get(i).copied().unwrap_or([0; 32])))));
                 true

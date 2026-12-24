@@ -6,6 +6,7 @@ use crate::{Compare, Filter, Format, FormatClass, ImageDesc, ImageKind, SamplerD
 use ash::vk;
 use parking_lot::Mutex;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 
 /// Vulkan's format of each DXGI number.
 #[rustfmt::skip]
@@ -150,7 +151,9 @@ pub(crate) struct Table {
     pub layout: vk::DescriptorSetLayout,
     pub set: vk::DescriptorSet,
     images: Mutex<Places>,
-    samplers: Mutex<(u32, HashMap<SamplerDesc, u32>)>,
+    samplers: Mutex<(u32, HashMap<SamplerDesc, (u32, vk::Sampler)>)>,
+    /// The least anisotropy of samplers that filter (`Gpu::least_anisotropy`).
+    least: AtomicU32,
     /// Entries of the table of images.
     pub size: u32,
 }
@@ -171,7 +174,7 @@ impl Table {
             let pool = err("table pool", dev.create_descriptor_pool(&vk::DescriptorPoolCreateInfo::default().max_sets(1).pool_sizes(&sizes).flags(vk::DescriptorPoolCreateFlags::UPDATE_AFTER_BIND), None))?;
             let layouts = [layout];
             let set = err("table", dev.allocate_descriptor_sets(&vk::DescriptorSetAllocateInfo::default().descriptor_pool(pool).set_layouts(&layouts)))?[0];
-            Ok(Table { layout, set, images: Mutex::new(Places { next: 0, max: n, free: HashMap::new() }), samplers: Mutex::new((0, HashMap::new())), size: n })
+            Ok(Table { layout, set, images: Mutex::new(Places { next: 0, max: n, free: HashMap::new() }), samplers: Mutex::new((0, HashMap::new())), least: AtomicU32::new(0), size: n })
         }
     }
 
@@ -527,12 +530,53 @@ impl Gpu {
     /// The table's place of a sampler, made on first use and kept.
     pub fn sampler(&self, d: &SamplerDesc) -> Result<u32, String> {
         let mut g = self.table.samplers.lock();
-        if let Some(&i) = g.1.get(d) {
-            return Ok(i);
+        if let Some(i) = g.1.get(d) {
+            return Ok(i.0);
         }
         if g.0 == MAX_SAMPLERS {
             return Err("the table of samplers is full".into());
         }
+        let s = self.make_sampler(d)?;
+        let at = g.0;
+        g.0 += 1;
+        self.put_sampler(at, s);
+        g.1.insert(*d, (at, s));
+        Ok(at)
+    }
+
+    /// Every sampler that filters between texels and levels, those made so far included, does so at least so finely at an angle (0: each as it was asked for).
+    /// Waits until the device has done all it was handed: a player's choice, not a frame's.
+    pub fn least_anisotropy(&self, n: u32) -> Result<(), String> {
+        if self.table.least.swap(n, Relaxed) == n {
+            return Ok(());
+        }
+        let mut g = self.table.samplers.lock();
+        let mut made = Vec::new();
+        for (d, x) in g.1.iter_mut().filter(|(d, _)| d.finer) {
+            let s = self.make_sampler(d)?;
+            made.push((x.0, std::mem::replace(&mut x.1, s), s));
+        }
+        self.alone(|| {
+            // SAFETY: nobody hands anything over meanwhile, and all that was handed over is done: no work under way reads the table, and the old samplers are free.
+            unsafe {
+                err("waiting for the device", self.dev.device_wait_idle())?;
+                for (at, old, new) in made {
+                    self.put_sampler(at, new);
+                    self.dev.destroy_sampler(old, None);
+                }
+            }
+            Ok(())
+        })
+    }
+
+    fn put_sampler(&self, at: u32, s: vk::Sampler) {
+        let ii = [vk::DescriptorImageInfo { sampler: s, image_view: vk::ImageView::null(), image_layout: vk::ImageLayout::UNDEFINED }];
+        let wr = [vk::WriteDescriptorSet::default().dst_set(self.table.set).dst_binding(SAMPLERS).dst_array_element(at).descriptor_type(vk::DescriptorType::SAMPLER).image_info(&ii)];
+        // SAFETY: an entry of the table no work under way reads.
+        unsafe { self.dev.update_descriptor_sets(&wr, &[]) };
+    }
+
+    fn make_sampler(&self, d: &SamplerDesc) -> Result<vk::Sampler, String> {
         let f = |x: Filter| if x == Filter::Linear { vk::Filter::LINEAR } else { vk::Filter::NEAREST };
         let w = |x: Wrap| match x {
             Wrap::Repeat => vk::SamplerAddressMode::REPEAT,
@@ -540,7 +584,8 @@ impl Gpu {
             Wrap::Clamp | Wrap::MirrorOnce => vk::SamplerAddressMode::CLAMP_TO_EDGE,
             Wrap::Border => vk::SamplerAddressMode::CLAMP_TO_BORDER,
         };
-        let an = (d.anisotropy as f32).min(self.caps.anisotropy);
+        let least = if d.finer { self.table.least.load(Relaxed) } else { 0 };
+        let an = (least.max(d.anisotropy as u32) as f32).min(self.caps.anisotropy);
         let border = d.border.map(f32::from_bits);
         let fixed = match border {
             [0.0, 0.0, 0.0, 0.0] => Some(vk::BorderColor::FLOAT_TRANSPARENT_BLACK),
@@ -567,17 +612,8 @@ impl Gpu {
         if fixed.is_none() && d.wrap.contains(&Wrap::Border) && self.caps.custom_border {
             info = info.border_color(vk::BorderColor::FLOAT_CUSTOM_EXT).push_next(&mut custom);
         }
-        // SAFETY: plain object creation; samplers live as long as the device.
-        unsafe {
-            let s = err("sampler", self.dev.create_sampler(&info, None))?;
-            let at = g.0;
-            g.0 += 1;
-            let ii = [vk::DescriptorImageInfo { sampler: s, image_view: vk::ImageView::null(), image_layout: vk::ImageLayout::UNDEFINED }];
-            let wr = [vk::WriteDescriptorSet::default().dst_set(self.table.set).dst_binding(SAMPLERS).dst_array_element(at).descriptor_type(vk::DescriptorType::SAMPLER).image_info(&ii)];
-            self.dev.update_descriptor_sets(&wr, &[]);
-            g.1.insert(*d, at);
-            Ok(at)
-        }
+        // SAFETY: plain object creation; samplers live as long as the device, or until `least_anisotropy` makes them anew.
+        unsafe { err("sampler", self.dev.create_sampler(&info, None)) }
     }
 }
 

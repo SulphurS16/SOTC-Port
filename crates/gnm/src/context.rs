@@ -288,6 +288,10 @@ pub struct Context {
     viewport: Viewport,
     scissor: [i32; 4],
     scissor_on: bool,
+    /// Where what is drawn now begins in a target with a part of its own for it (`Texture::part`), when not where that part does.
+    pub moved: Option<[f32; 2]>,
+    /// That part's edges are carried on to the target's already (`spread_bound`); false again when something more is drawn that should be.
+    pub carried: bool,
     topology: Topology,
     index: u64,
     wide: bool,
@@ -361,6 +365,8 @@ impl Context {
             viewport: Viewport { x: 0.0, y: 0.0, width: 1.0, height: 1.0, min: 0.0, max: 1.0 },
             scissor: [0, 0, 16384, 16384],
             scissor_on: true,
+            moved: None,
+            carried: false,
             topology: Topology::Triangles,
             index: 0,
             wide: false,
@@ -1151,8 +1157,10 @@ impl Context {
     fn rectangle(&self, mut v: Viewport) -> (Viewport, Rect) {
         let mut s = if self.scissor_on { self.scissor } else { [0, 0, 16384, 16384] };
         if let Some(&[x, y, ..]) = self.colors[0].as_ref().and_then(|t| t.texture.part.get()) {
-            (v.x, v.y) = (v.x + x as f32, v.y + y as f32);
-            s = [s[0] + x as i32, s[1] + y as i32, s[2] + x as i32, s[3] + y as i32];
+            let [x, y] = self.moved.unwrap_or([x as f32, y as f32]);
+            (v.x, v.y) = (v.x + x, v.y + y);
+            let (x, y) = (x.round() as i32, y.round() as i32);
+            s = [s[0] + x, s[1] + y, s[2] + x, s[3] + y];
         }
         if let Some((d, &[w, h])) = self.colors[0].as_ref().and_then(|t| Some((t.texture.image.desc, t.texture.drawn_as.get()?))) {
             let (kx, ky) = (d.width as f32 / w as f32, d.height as f32 / h as f32);
@@ -1165,8 +1173,11 @@ impl Context {
     }
 
     /// The edges of a target's part (`Texture::part`) carried on to the target's: what covers the whole canvas, a fade or a menu's sheet,
-    /// covers the whole picture.
+    /// covers the whole picture. (Not once more where `spread_bound` has done it: something was drawn over the sides since.)
     pub fn spread(&mut self, t: &Arc<Texture>) {
+        if std::mem::take(&mut self.carried) {
+            return;
+        }
         let t = t.clone();
         self.other(About::Texture(t.clone()), move |c| {
             let Some(&[x, y, w, h]) = t.part.get() else { return };
@@ -1177,13 +1188,27 @@ impl Context {
             let r = |x: u32, y: u32, w: u32, h: u32| Region { mip: 0, layer: 0, layers: 1, offset: [x as i32, y as i32, 0], size: [w, h, 1] };
             // (At its sides row by row, for the black bars of a cutscene end there. Above and below it the corner's colour: such bars, fades
             // and sheets reach the corners, while the map's parchment, which lies on the edge between them, would be smeared.)
-            for (from, to) in [(r(x, 0, 1, th), r(0, 0, x, th)), (r(x + w - 1, 0, 1, th), r(x + w, 0, tw - (x + w).min(tw), th)), (r(0, y, 1, 1), r(0, 0, tw, y)), (r(0, y + h - 1, 1, 1), r(0, y + h, tw, th - (y + h).min(th)))] {
+            // (Taken from two points inside: a sheet moved by part of a point ends a little before the canvas does.)
+            let (i, j) = (if x > 0 { 2 } else { 0 }, if y > 0 { 2 } else { 0 });
+            let (right, low) = ((x + w).min(tw) - i, (y + h).min(th) - j);
+            let sides = [(r(x + i, 0, 1, th), r(0, 0, x + i, th)), (r(right - 1, 0, 1, th), r(right, 0, tw - right, th))];
+            let ends = [(r(0, y + j, 1, 1), r(0, 0, tw, y + j)), (r(0, low - 1, 1, 1), r(0, low, tw, th - low))];
+            for (from, to) in sides.into_iter().filter(|_| i > 0).chain(ends.into_iter().filter(|_| j > 0)) {
                 if to.size[0] > 0 && to.size[1] > 0 {
                     c.blit(&t.image, &from, &t.image, &to, false);
                 }
             }
             c.buffers(Access::CopyTo, Access::Work);
         });
+    }
+
+    /// The same for the target being drawn to, before something is drawn over all of it.
+    pub fn spread_bound(&mut self) {
+        if let Some(t) = self.colors[0].as_ref().map(|t| t.texture.clone()).filter(|t| t.part.get().is_some()) {
+            self.carried = false;
+            self.spread(&t);
+            self.carried = true;
+        }
     }
 
     /// Tells the card the user registers of a half that it doesn't know yet.

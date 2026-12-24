@@ -1,5 +1,5 @@
 //! The native renderer: the game's graphics calls, textures and programs taken over and drawn by our own renderer (`gnm` on
-//! `gpu`), instead of the console's command stream played back. Switched on at the start with `--native`; the old renderer is
+//! `gpu`), instead of the console's command stream played back. Every run draws so but one started with `--old-renderer`; the old one is
 //! then not started at all. What is replaced and why: docs/native/PLAN.md, GNM.md, BACKEND.md, WAITS.md.
 
 mod angles;
@@ -13,6 +13,7 @@ mod fog;
 mod film;
 mod frame;
 mod hold;
+pub mod hud;
 pub mod latency;
 mod look;
 mod taa;
@@ -36,10 +37,11 @@ use std::sync::OnceLock;
 /// What the last word of a T# holds that has no texture: entries that name nothing.
 const NO_TEXTURE: u32 = 0;
 
-/// Whether this run draws natively (known before anything else: the game's memory is reserved by it).
+/// Whether this run draws natively, as every run does that isn't asked for the old renderer (`--old-renderer`: to compare with, until it goes).
+/// Known before anything else: the game's memory is reserved by it.
 pub fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::args().any(|a| a == "--native"))
+    *ON.get_or_init(|| !std::env::args().any(|a| a == "--old-renderer"))
 }
 
 fn window(a: u64) -> usize {
@@ -61,6 +63,28 @@ fn core() -> &'static gnm::Core {
     CORE.get().expect("the native renderer isn't started")
 }
 /// This renderer's device, where it is the one that draws.
+/// A card over the picture for a while, at the top in the middle: a trophy's, a notice (`crate::achievements`).
+pub fn show_card(size: (u32, u32), px: Vec<u8>, long: std::time::Duration) {
+    showing::card(size, px, long);
+}
+
+/// A point of the menus' canvas (1920 by 1080) in the units their elements lie in (`hud`).
+pub fn menu_point(x: f32, y: f32) -> (f32, f32) {
+    if on() { hud::point(x, y) } else { (x, y) }
+}
+
+/// Texture filtering at an angle by the player's choice (0: as the game asks).
+pub fn texture_filtering(n: u32) {
+    if let Some(Err(e)) = CORE.get().map(|c| c.g.least_anisotropy(n)) {
+        crate::warn!("native: texture filtering: {e}");
+    }
+}
+
+/// The window's display is set to HDR, and the player wants that.
+pub fn takes_hdr() -> bool {
+    on() && showing::takes_hdr()
+}
+
 /// Where the game's program lies (0: not yet).
 pub fn game() -> u64 {
     patch::base()
@@ -158,6 +182,7 @@ pub fn start(title: Option<&str>) -> Result<(), String> {
     let beside = std::env::var("SOTC_BESIDE").is_ok_and(|v| v == "1");
     gnm::gpu::QUEUES.store(beside, std::sync::atomic::Ordering::Relaxed);
     gnm::tape::BESIDE.store(beside, std::sync::atomic::Ordering::Relaxed);
+    *gnm::gpu::DEVICE.lock() = crate::config::settings().gpu.clone();
     let g = gnm::gpu::Gpu::open(&kept, current && !cold(), std::env::var("SOTC_VALIDATION").is_ok_and(|v| v == "1"), extras)?;
     if ups {
         let r = g.raw();
@@ -177,6 +202,7 @@ pub fn start(title: Option<&str>) -> Result<(), String> {
     }
     let core = gnm::Core::new(g, window(memory::START)..=window(memory::CARD_END))?;
     CORE.set(core).map_err(|_| "started twice")?;
+    texture_filtering(crate::gpu::resources::forced_aniso());
     // (The game's temporal anti-aliasing by an upscaler, when one is chosen.)
     gnm::context::INSTEAD.set(taa::instead).ok();
     particles::begin();
@@ -250,6 +276,7 @@ pub fn install(p: &mut crate::patch::Patcher) {
     patches::TELL.store(std::env::var("SOTC_PATCHES").is_ok_and(|v| v.trim() == "1"), std::sync::atomic::Ordering::Relaxed);
     let done: usize = l.iter().map(|t| patch::install(p, t)).sum();
     let (cuts, limits) = (angles::install(p), camera::install(p));
+    hud::install(p);
     // What the engine takes memory of the card's kind for although the card, with textures and programs of its own, never looks
     // at it, comes from its other heap: pixels, program code, the backend's lists for a way of culling that stays off.
     let moved: usize = [(0x97a50, 0x98570), (0xb0ced0, 0xb0d250), (0x8f6f0, 0x90020)].iter().map(|r| patch::redirect(p, r.0, r.1, textures::CARD_HEAP, textures::PROCESSOR_HEAP)).sum();

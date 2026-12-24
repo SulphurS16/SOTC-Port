@@ -1,6 +1,6 @@
 #version 460
 // The picture under what the port asks or says (crate::ask): a light veil over it, as over the game's own menus, and dark words on that (colours times how much they
-// cover). `part`: how much of all that shows yet.
+// cover); and a card over all of it, a trophy's or a notice, at its own place. `part`, `card_part`: how much of each shows (0: none); `white`: over an HDR10 picture, how bright the port's white is there (nits; 0: an ordinary picture).
 #extension GL_EXT_samplerless_texture_functions : require
 #extension GL_EXT_nonuniform_qualifier : require
 #extension GL_EXT_shader_image_load_formatted : require
@@ -11,11 +11,31 @@ layout(push_constant) uniform Constants {
     uint picture, words, to;
     float part;
     uvec2 size;
+    float white;
+    uint card;
+    ivec2 at;
+    uvec2 card_size;
+    float card_part;
 };
+const mat3 TO_2020 = mat3(0.627404, 0.069097, 0.016391, 0.329283, 0.919540, 0.088013, 0.043313, 0.011362, 0.895595);
+vec3 here(vec3 c) {
+    if (white <= 0.0) return c;
+    vec3 l = pow(clamp(TO_2020 * pow(c, vec3(2.2)) * white / 10000.0, 0.0, 1.0), vec3(0.1593017578125));
+    return pow((0.8359375 + 18.8515625 * l) / (1.0 + 18.6875 * l), vec3(78.84375));
+}
 void main() {
     ivec2 p = ivec2(gl_GlobalInvocationID.xy);
     if (any(greaterThanEqual(p, ivec2(size)))) return;
-    vec3 c = mix(texelFetch(images[picture], p, 0).rgb, vec3(0.835, 0.832, 0.822), 0.93 * part);
-    vec4 w = texelFetch(images[words], p, 0) * part;
-    imageStore(stores[to], p, vec4(c * (1.0 - w.a) + w.rgb, 1.0));
+    vec3 c = texelFetch(images[picture], p, 0).rgb;
+    if (part > 0.0) {
+        c = mix(c, here(vec3(0.835, 0.832, 0.822)), 0.93 * part);
+        vec4 w = texelFetch(images[words], p, 0);
+        if (w.a > 0.0) c = mix(c, here(min(w.rgb / w.a, 1.0)), w.a * part);
+    }
+    ivec2 q = p - at;
+    if (card_part > 0.0 && all(greaterThanEqual(q, ivec2(0))) && all(lessThan(q, ivec2(card_size)))) {
+        vec4 w = texelFetch(images[card], q, 0);
+        if (w.a > 0.0) c = mix(c, here(min(w.rgb / w.a, 1.0)), w.a * card_part);
+    }
+    imageStore(stores[to], p, vec4(c, 1.0));
 }

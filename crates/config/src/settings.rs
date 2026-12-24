@@ -202,6 +202,31 @@ impl Quality {
     }
 }
 
+/// How wide the HUD spreads on screens wider than 16:9.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HudWidth {
+    /// As on a 16:9 screen, where the menus are.
+    Game,
+    R21x9,
+    Full,
+}
+
+impl HudWidth {
+    pub const ALL: [HudWidth; 3] = [HudWidth::Game, HudWidth::R21x9, HudWidth::Full];
+
+    pub fn key(self) -> &'static str {
+        match self {
+            HudWidth::Game => "16:9",
+            HudWidth::R21x9 => "21:9",
+            HudWidth::Full => "full",
+        }
+    }
+}
+
+/// Sizes of the HUD and the menus (percent of the game's), and how much of the picture stays free at each edge (percent).
+pub const UI_SIZE: std::ops::RangeInclusive<u32> = 50..=150;
+pub const EDGE_MAX: u32 = 10;
+
 /// Field of view range (percent of the game's).
 pub const FOV_MIN: u32 = 50;
 pub const FOV_MAX: u32 = 150;
@@ -431,6 +456,13 @@ pub fn render_size_ok((w, h): (u32, u32)) -> bool {
     (RENDER_MIN.0..=RENDER_MAX.0).contains(&w) && (RENDER_MIN.1..=RENDER_MAX.1).contains(&h)
 }
 
+/// How much larger than the display the picture may be drawn (percent, `render_scale`), as far as RENDER_MAX lets it.
+pub const RENDER_SCALE_MAX: u32 = 200;
+/// The largest of those that still changes something on a display so high.
+pub fn render_scale_max(h: u32) -> u32 {
+    (RENDER_MAX.1 * 100 / h.max(1)).clamp(100, RENDER_SCALE_MAX)
+}
+
 /// The render size below `output` by `scale` (an upscaling mode): its width
 /// a multiple of 16 and its height even, the output's shape kept, within the
 /// accepted range.
@@ -488,6 +520,8 @@ pub struct Settings {
     /// The size the game renders at; None = the display's (16:9 inside the
     /// fullscreen mode, the monitor, or the window's client area).
     pub render_resolution: Option<(u32, u32)>,
+    /// With `render_resolution = display`: the picture drawn so much larger and brought down to it (percent, 100-RENDER_SCALE_MAX).
+    pub render_scale: u32,
     pub vsync: VSync,
     pub scaling: Scaling,
     pub filter: Filter,
@@ -522,6 +556,12 @@ pub struct Settings {
     pub aspect: Aspect,
     /// Field of view, percent of the game's (FOV_MIN-FOV_MAX).
     pub field_of_view: u32,
+    /// The HUD's and the menus' size, percent of the game's (UI_SIZE).
+    pub hud_size: u32,
+    pub menu_size: u32,
+    /// How far both stay from the picture's edges, percent of it (0-EDGE_MAX).
+    pub edge_distance: u32,
+    pub hud_width: HudWidth,
     pub motion_blur: bool,
     pub film_grain: bool,
     pub depth_of_field: bool,
@@ -558,6 +598,7 @@ impl Default for Settings {
             resolution: None,
             refresh_rate: 0,
             render_resolution: None,
+            render_scale: 100,
             vsync: VSync::On,
             scaling: Scaling::Fit,
             filter: Filter::Smooth,
@@ -584,6 +625,10 @@ impl Default for Settings {
             volume: 100,
             aspect: Aspect::Display,
             field_of_view: 100,
+            hud_size: 100,
+            menu_size: 100,
+            edge_distance: 0,
+            hud_width: HudWidth::Game,
             motion_blur: true,
             film_grain: true,
             depth_of_field: true,
@@ -627,6 +672,11 @@ refresh_rate = desktop
 # window's size for windowed; 16:9 within it), or WIDTHxHEIGHT, e.g.
 # 1280x720 (faster) or 3840x2160 (sharper, slower).
 render_resolution = display
+# With render_resolution = display: how much larger than the screen the picture
+# is drawn before it is brought down to it, percent (100-200, up to 2160 lines):
+# the smoothest edges, for strong graphics cards. Below the screen's size:
+# upscaling.
+render_scale = 100
 # on (no tearing), off (lowest latency, may tear) or fast (no tearing, no
 # waiting; where the driver offers it).
 vsync = on
@@ -705,6 +755,14 @@ volume = 100
 aspect_ratio = display
 # Field of view, percent of the game's (50-150).
 field_of_view = 100
+# The size of the HUD and of the menus, percent of the game's (50-150), and how
+# much of the picture stays free of them at each edge, percent of it (0-10).
+hud_size = 100
+menu_size = 100
+edge_distance = 0
+# How wide the HUD spreads on screens wider than 16:9: 16:9 (where the menus
+# are), 21:9 or full.
+hud_width = 16:9
 # The game's effects, on or off.
 motion_blur = on
 film_grain = on
@@ -815,6 +873,10 @@ impl Settings {
                         }
                     }
                 }
+                "render_scale" => match num(lv.trim_end_matches('%').trim()).filter(|n| (100..=RENDER_SCALE_MAX).contains(n)) {
+                    Some(n) => s.render_scale = n,
+                    None => errs.push(bad(&format!("100-{RENDER_SCALE_MAX}"))),
+                },
                 "vsync" => match lv.as_str() {
                     "on" | "fifo" => s.vsync = VSync::On,
                     "off" | "immediate" => s.vsync = VSync::Off,
@@ -918,6 +980,18 @@ impl Settings {
                     Some(n) => s.field_of_view = n,
                     None => errs.push(bad(&format!("{FOV_MIN}-{FOV_MAX}"))),
                 },
+                "hud_size" | "menu_size" => match num(lv.trim_end_matches('%').trim()).filter(|n| UI_SIZE.contains(n)) {
+                    Some(n) => *(if k == "hud_size" { &mut s.hud_size } else { &mut s.menu_size }) = n,
+                    None => errs.push(bad(&format!("{}-{}", UI_SIZE.start(), UI_SIZE.end()))),
+                },
+                "edge_distance" => match num(lv.trim_end_matches('%').trim()).filter(|n| *n <= EDGE_MAX) {
+                    Some(n) => s.edge_distance = n,
+                    None => errs.push(bad(&format!("0-{EDGE_MAX}"))),
+                },
+                "hud_width" => match HudWidth::ALL.iter().find(|w| w.key() == lv) {
+                    Some(&w) => s.hud_width = w,
+                    None => errs.push(bad("16:9, 21:9 or full")),
+                },
                 "motion_blur" | "film_grain" | "depth_of_field" | "bloom" => match lv.as_str() {
                     "on" | "off" => {
                         let on = lv == "on";
@@ -1004,6 +1078,7 @@ impl Settings {
         f.set("resolution", &self.resolution.map_or("desktop".to_string(), |(w, h)| format!("{w}x{h}")));
         f.set("refresh_rate", &if self.refresh_rate == 0 { "desktop".to_string() } else { self.refresh_rate.to_string() });
         f.set("render_resolution", &self.render_resolution.map_or("display".to_string(), |(w, h)| format!("{w}x{h}")));
+        f.set("render_scale", &self.render_scale.to_string());
         f.set("vsync", match self.vsync {
             VSync::On => "on",
             VSync::Off => "off",
@@ -1048,6 +1123,10 @@ impl Settings {
         f.set("volume", &self.volume.to_string());
         f.set("aspect_ratio", self.aspect.key());
         f.set("field_of_view", &self.field_of_view.to_string());
+        f.set("hud_size", &self.hud_size.to_string());
+        f.set("menu_size", &self.menu_size.to_string());
+        f.set("edge_distance", &self.edge_distance.to_string());
+        f.set("hud_width", self.hud_width.key());
         let on_off = |b: bool| if b { "on" } else { "off" };
         f.set("motion_blur", on_off(self.motion_blur));
         f.set("film_grain", on_off(self.film_grain));
@@ -1180,6 +1259,7 @@ mod tests {
             monitor: r"\\.\DISPLAY2".into(),
             resolution: Some((1920, 1080)),
             render_resolution: Some((1280, 720)),
+            render_scale: 150,
             refresh_rate: 60,
             vsync: VSync::Off,
             filter: Filter::Sharp,
@@ -1188,6 +1268,10 @@ mod tests {
             recording_threads: None,
             aspect: Aspect::R21x9,
             field_of_view: 115,
+            hud_size: 80,
+            menu_size: 110,
+            edge_distance: 5,
+            hud_width: HudWidth::Full,
             motion_blur: false,
             bloom: false,
             anti_aliasing: AntiAliasing::Fsr,

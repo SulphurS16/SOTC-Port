@@ -404,6 +404,18 @@ pub fn display_buffer(index: i32) -> Option<DisplayBuffer> {
     PORT.lock().as_ref().and_then(|p| p.buffers.get(index as usize).copied().flatten())
 }
 
+/// The title's picture is HDR10 itself now (BT.2020, PQ).
+pub static GAMES_HDR: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Whether the title is told that the display takes HDR10: it does then, as Windows has it set, and its own switch on its Display page works (the native renderer).
+/// (`SOTC_GAME_HDR=1`: always, for trying where no display does; `0`: never.)
+fn game_hdr() -> bool {
+    match std::env::var("SOTC_GAME_HDR").as_deref() {
+        Ok("1") => true,
+        Ok("0") => false,
+        _ => crate::native::takes_hdr(),
+    }
+}
+
 sysv! {
     fn sceVideoOutOpen(user: i32, bus: i32, index: i32, param: *const u8) -> i32 {
         if bus != 0 { return 0x8029_0002u32 as i32; }
@@ -537,7 +549,8 @@ sysv! {
     }
     fn sceVideoOutGetDeviceCapabilityInfo_(h: i32, info: *mut u64) -> i32 {
         if info.is_null() { return ERR_INVALID_ADDRESS; }
-        *info = 0; // no BT.2020 PQ (HDR) output: the title renders its SDR path
+        // (Bit 7: BT.2020 PQ, which is HDR10; without it the title renders its SDR path.)
+        *info = if game_hdr() { 0x80 } else { 0 };
         0
     }
     fn sceVideoOutModeSetAny_(mode: *mut u8, size: u32) {
@@ -550,8 +563,10 @@ sysv! {
         if reserved != 0 || mode.is_null() { return ERR_INVALID_VALUE; }
         // Mode: {u32 size; u8 encoding, range, colorimetry, depth; u64 refresh; u64 resolution}.
         let colorimetry = *mode.add(6);
-        crate::info!("sceVideoOutConfigureOutputMode_: colorimetry {colorimetry:#x} (SDR output kept)");
-        if colorimetry != 0xFF && colorimetry != 0 { return ERR_INVALID_VALUE; }
+        let hdr = colorimetry == 0xC;
+        crate::info!("sceVideoOutConfigureOutputMode_: colorimetry {colorimetry:#x} ({})", if hdr { "HDR10" } else { "SDR" });
+        if hdr && !game_hdr() || !matches!(colorimetry, 0xFF | 0 | 0xC) { return ERR_INVALID_VALUE; }
+        GAMES_HDR.store(hdr, std::sync::atomic::Ordering::Relaxed);
         0
     }
     fn sceVideoOutColorSettingsSetGamma_(settings: *mut f32, gamma: f32) -> i32 {

@@ -228,8 +228,8 @@ fn parse_args() -> Config {
             "--debug" => debug = true,
             "--headless" => headless = true,
             "--behind" => behind = true,
-            // The native renderer instead of the old one (`native`, which looks for it by itself).
-            "--native" => {}
+            // The old renderer instead of the native one, to compare with (`native`, which looks for it by itself). `--native`: what it is anyway since 2026-12-24.
+            "--old-renderer" | "--native" => {}
             // A development checkout's root (its `local\` holds everything).
             "--root" => {
                 let local = PathBuf::from(need(&mut args, "--root needs a path")).join("local");
@@ -749,6 +749,9 @@ fn poll_control(path: &Path, offset: &mut u64) {
                 let a = parts.next().unwrap_or("-");
                 if a == "-" {
                     gpu::vk::window::test_pointer(None, false, false);
+                    Ok(())
+                } else if a == "?" {
+                    info!("menu marks: {}", pcmenu::pointer::marks());
                     Ok(())
                 } else {
                     match (a.parse::<f32>(), parts.next().unwrap_or("").parse::<f32>()) {

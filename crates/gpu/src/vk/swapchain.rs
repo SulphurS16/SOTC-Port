@@ -123,6 +123,9 @@ impl Swapchain {
             // (Reflex is allowed on every swapchain where the driver has it; whether it is on is set by `Latency::set_sleep`.)
             let mut latency = vk::SwapchainLatencyCreateInfoNV::default().latency_mode_enable(true);
             let info = if g.caps.reflex { info.push_next(&mut latency) } else { info };
+            // (A window over the whole screen: the driver may take that for itself and change its mode, as NVIDIA's did, only where that is wanted.)
+            let mut own = vk::SurfaceFullScreenExclusiveInfoEXT::default().full_screen_exclusive(if g.screen.load(Relaxed) { vk::FullScreenExclusiveEXT::DEFAULT } else { vk::FullScreenExclusiveEXT::DISALLOWED });
+            let info = if g.caps.exclusive { info.push_next(&mut own) } else { info };
             let raw = {
                 use vk::Handle;
                 let _l = g.swap_calls.lock();

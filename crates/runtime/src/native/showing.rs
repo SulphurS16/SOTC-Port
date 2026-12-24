@@ -6,7 +6,7 @@ use gnm::tape::Piece;
 use parking_lot::{Condvar, Mutex, MutexGuard};
 use std::collections::VecDeque;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering::*};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::*};
 use std::time::{Duration, Instant};
 
 struct Window {
@@ -20,11 +20,72 @@ pub(super) static WINDOW_SHOT: Mutex<Option<std::path::PathBuf>> = Mutex::new(No
 
 /// Shows frames in a window from now on.
 pub fn show_in(surface: Surface, size: (u32, u32)) -> Result<(), String> {
-    let chain = core().g.swapchain(surface, size, sync(), false, super::between::images())?;
+    screen();
+    let chain = core().g.swapchain(surface, size, sync(), crate::gpu::vk::hdr_wanted(), super::between::images())?;
+    if let Some(linear) = chain.hdr {
+        crate::info!("native: the display takes HDR ({})", if linear { "linear light" } else { "HDR10" });
+    }
     super::latency::window(chain.latency());
     *WINDOW.lock() = Some(Window { chain, made: 0 });
     Ok(())
 }
+/// Tells the driver whether it may take the whole screen for the window: in exclusive fullscreen only.
+fn screen() {
+    let own = crate::gpu::vk::window::display_mode() == sotc_config::settings::DisplayMode::Fullscreen;
+    core().g.screen.store(own, Relaxed);
+}
+
+/// The display is set to HDR, and the player wants that.
+pub fn takes_hdr() -> bool {
+    WINDOW.lock().as_ref().is_some_and(|w| w.chain.hdr.is_some())
+}
+
+/// How the window takes its pictures.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Out {
+    Plain,
+    /// HDR10: BT.2020's colours by the PQ curve.
+    Hdr10,
+    /// Light, 80 nits a unit.
+    Linear,
+}
+/// Pictures of ten bits a channel, as the engine's display buffers and HDR10 windows are, and of four floats.
+const TEN: gnm::gpu::Format = gnm::gpu::Format(24);
+const FLOATS: gnm::gpu::Format = gnm::gpu::Format::RGBA16F;
+
+/// The game's picture is HDR10 itself (its own switch on the Display page).
+pub(super) fn games_hdr() -> bool {
+    crate::hle::libs::videoout::GAMES_HDR.load(Relaxed)
+}
+
+/// `native hdr ten|linear|off`: the window's pictures go through that kind of HDR and back, to look at the way there without such a display.
+pub(super) static THROUGH: Mutex<Option<Out>> = Mutex::new(None);
+
+/// The finished picture as whoever gets it takes it (`programs/hdr.comp`), in an image of ours; None: it is that already. `hdr`: it comes as HDR10; `who`: 0 the window,
+/// 1 a screenshot, 2 and 3 the way through and back (`THROUGH`).
+pub(super) fn converted(c: &mut Commands, picture: &Arc<Image>, hdr: bool, out: Out, who: usize) -> Option<Arc<Image>> {
+    static PASS: [Mutex<Option<Option<Pass>>>; 4] = [const { Mutex::new(None) }; 4];
+    if (hdr, out) == (false, Out::Plain) || (hdr, out) == (true, Out::Hdr10) {
+        return None;
+    }
+    let mut p = PASS[who].lock();
+    let p = p
+        .get_or_insert_with(|| {
+            let words: Vec<u32> = include_bytes!("programs/hdr.spv").chunks_exact(4).map(|b| u32::from_le_bytes(b.try_into().unwrap())).collect();
+            Pass::new("HDR", &words)
+        })
+        .as_mut()?;
+    let (w, h) = (picture.desc.width, picture.desc.height);
+    let (from, to) = (p.entry(picture)?, p.room(c, w, h, if out == Out::Linear { FLOATS } else { TEN })?);
+    c.buffers(Access::All, Access::Storage);
+    c.barriers();
+    let white = crate::gpu::vk::hdr_white();
+    c.compute(&p.pipeline, &[from, to.1, w, h, white.to_bits(), hdr as u32, match out { Out::Plain => 0, Out::Hdr10 => 1, Out::Linear => 2 }], w.div_ceil(8), h.div_ceil(8), 1);
+    c.buffers(Access::Storage, Access::CopyFrom);
+    c.barriers();
+    Some(to.0)
+}
+
 /// How pictures wait for the display, by the player's choice as it stands (`RESIZED` after a change).
 fn sync() -> Present {
     match crate::config::vsync() {
@@ -47,7 +108,8 @@ fn fits(w: &mut Window) -> bool {
     let changed = RESIZED.swap(false, SeqCst) || size != (w.chain.width, w.chain.height);
     if changed && size.0 > 0 && size.1 > 0 {
         w.made += 1;
-        if let Err(e) = w.chain.resize(size, sync(), false, super::between::images()) {
+        screen();
+        if let Err(e) = w.chain.resize(size, sync(), crate::gpu::vk::hdr_wanted(), super::between::images()) {
             crate::error!("native: the window's images: {e}");
         }
     }
@@ -203,10 +265,9 @@ fn into(chain: &Swapchain, index: usize, picture: &Arc<Image>, entry: u32, betwe
     let to = &chain.images[index];
     let mut c = core().g.commands()?;
     let (pw, ph) = (picture.desc.width, picture.desc.height);
-    // As large as it fits, in the middle; black around it.
-    let k = (chain.width as f32 / pw as f32).min(chain.height as f32 / ph as f32);
-    let (dw, dh) = (((pw as f32 * k).round() as u32).clamp(1, chain.width), ((ph as f32 * k).round() as u32).clamp(1, chain.height));
-    let (x, y) = ((chain.width - dw) / 2, (chain.height - dh) / 2);
+    // As large as it fits, in the middle, black around it; or over all of it (the player's choice).
+    let r = crate::gpu::vk::present::dst_rect(pw, ph, chain.width, chain.height);
+    let (x, y, dw, dh) = (r.0 as u32, r.1 as u32, (r.2 - r.0).max(1) as u32, (r.3 - r.1).max(1) as u32);
     c.buffers(Access::All, Access::CopyFrom);
     c.image(to, Access::Nothing, Access::CopyTo);
     c.barriers();
@@ -222,9 +283,19 @@ fn into(chain: &Swapchain, index: usize, picture: &Arc<Image>, entry: u32, betwe
     let shown = sharpened.as_ref().unwrap_or(picture);
     // (What the port asks the player lies over it.)
     let asked = asked(&mut c, shown);
-    c.blit(asked.as_ref().unwrap_or(shown), &a, to, &b, true);
-    // (The mouse's pointer is told where the picture lies.)
-    *crate::gpu::vk::present::LAST_DST.lock() = ((x as i32, y as i32, (x + dw) as i32, (y + dh) as i32), (chain.width, chain.height));
+    let seen = asked.as_ref().unwrap_or(shown);
+    let out = match chain.hdr {
+        None => Out::Plain,
+        Some(false) => Out::Hdr10,
+        Some(true) => Out::Linear,
+    };
+    let through = *THROUGH.lock();
+    let made = match through {
+        // (Linear light isn't read back by the pass: what it makes is looked at as it is, `native window`'s numbers.)
+        Some(o) if chain.hdr.is_none() && !games_hdr() => converted(&mut c, seen, false, o, 2).and_then(|i| if o == Out::Hdr10 { converted(&mut c, &i, true, Out::Plain, 3) } else { Some(i) }),
+        _ => converted(&mut c, seen, games_hdr(), out, 0),
+    };
+    c.blit(made.as_ref().unwrap_or(seen), &a, to, &b, crate::config::filter() == crate::config::Filter::Smooth);
     // (Test runs watch their own pictures: as they are, whatever the window's size.)
     if super::watching::on() {
         super::watching::take(&mut c, shown, between);
@@ -415,7 +486,7 @@ fn sharpen(c: &mut Commands, picture: &Arc<Image>, entry: u32) -> Option<Arc<Ima
     let mut p = PASS.lock();
     let p = p.get_or_insert_with(|| Pass::new("sharpening", &gcn::translate::kernels::present_post_table_cs())).as_mut()?;
     let (pw, ph) = (picture.desc.width, picture.desc.height);
-    let (entry, to) = (p.entry(picture)?, p.room(c, pw, ph)?);
+    let (entry, to) = (p.entry(picture)?, p.room(c, pw, ph, if games_hdr() { FLOATS } else { gnm::gpu::Format::RGBA8 })?);
     c.buffers(Access::All, Access::Storage);
     c.barriers();
     let words = [pw, ph, k.to_bits(), 0, 0, 0, 0, 0f32.to_bits(), 0f32.to_bits(), entry, to.1, entry];
@@ -425,19 +496,86 @@ fn sharpen(c: &mut Commands, picture: &Arc<Image>, entry: u32) -> Option<Arc<Ima
     Some(to.0)
 }
 
-/// The picture with what the port asks the player over it (`crate::ask`), in an image of ours; None: nothing is asked, or it isn't possible.
-fn asked(c: &mut Commands, picture: &Arc<Image>) -> Option<Arc<Image>> {
-    struct Words {
-        image: Arc<Image>,
-        _view: gnm::gpu::View,
-        entry: gnm::gpu::Slots,
-        turn: u32,
-        buffer: Buffer,
+/// A card over the picture for a while (`crate::ask::card`): a trophy's, or what the player should know.
+struct Card {
+    size: (u32, u32),
+    px: Vec<u8>,
+    from: Instant,
+    until: Instant,
+    turn: u32,
+}
+static CARD: Mutex<Option<Card>> = Mutex::new(None);
+
+/// Shows a card at the top, in the middle, for so long: it comes and goes within a third of a second. (Colours times how much they cover.)
+pub fn card(size: (u32, u32), px: Vec<u8>, long: Duration) {
+    static TURN: AtomicU32 = AtomicU32::new(1);
+    *CARD.lock() = Some(Card { size, px, from: Instant::now(), until: Instant::now() + long, turn: TURN.fetch_add(1, Relaxed) });
+}
+
+/// Pixels of the processor's, four bytes each, as an image the passes read.
+struct Laid {
+    image: Arc<Image>,
+    _view: gnm::gpu::View,
+    entry: gnm::gpu::Slots,
+    turn: u32,
+    /// (The last change's: it may still be read.)
+    buffer: Buffer,
+}
+
+/// Its entry, with what `px` holds since `turn` changed.
+fn lay(c: &mut Commands, kept: &mut Option<Laid>, (w, h): (u32, u32), turn: u32, px: &[u8]) -> Option<u32> {
+    use gnm::gpu::{ImageDesc, ImageKind, ViewDesc, ViewKind, usage};
+    let g = core().g;
+    if kept.as_ref().is_none_or(|k| (k.image.desc.width, k.image.desc.height) != (w, h)) {
+        let made = (|| -> Result<Laid, String> {
+            let image = Arc::new(g.image(&ImageDesc { kind: ImageKind::D2, format: gnm::gpu::Format::RGBA8, width: w, height: h, depth: 1, layers: 1, mips: 1, samples: 1, usage: usage::SAMPLED, cube: false })?);
+            let view = g.view(&image, &ViewDesc { kind: ViewKind::D2, format: gnm::gpu::Format::RGBA8, mip: 0, mips: 1, layer: 0, layers: 1, stencil: false, swizzle: gnm::gpu::IDENTITY, usage: usage::SAMPLED })?;
+            let entry = g.slots(1)?;
+            g.put(&[(entry.first, &view, false)]);
+            Ok(Laid { image, _view: view, entry, turn: !turn, buffer: g.staging_buffer(4)? })
+        })();
+        match made {
+            Ok(l) => {
+                if let Some(old) = kept.replace(l) {
+                    later(old);
+                }
+            }
+            Err(e) => {
+                crate::warn!("native: nothing over the picture: {e}");
+                return None;
+            }
+        }
     }
+    let l = kept.as_mut()?;
+    if l.turn != turn {
+        let b = g.staging_buffer(px.len() as u64).ok()?;
+        // SAFETY: mapped, new, as large as the picture.
+        unsafe { std::ptr::copy_nonoverlapping(px.as_ptr(), b.ptr(), px.len()) };
+        c.buffers(Access::All, Access::CopyTo);
+        c.image(&l.image, Access::Nothing, Access::CopyTo);
+        c.barriers();
+        c.copy_to_image(&b, 0, 0, 0, &l.image, &Region { mip: 0, layer: 0, layers: 1, offset: [0; 3], size: [w, h, 1] }, false);
+        c.buffers(Access::CopyTo, Access::Storage);
+        later(std::mem::replace(&mut l.buffer, b));
+        l.turn = turn;
+    }
+    Some(l.entry.first)
+}
+
+/// The picture with what the port asks the player over it (`crate::ask`), and its cards, in an image of ours; None: there is nothing of that, or it isn't possible.
+fn asked(c: &mut Commands, picture: &Arc<Image>) -> Option<Arc<Image>> {
     static PASS: Mutex<Option<Option<Pass>>> = Mutex::new(None);
-    static WORDS: Mutex<Option<Words>> = Mutex::new(None);
+    static LAID: Mutex<[Option<Laid>; 2]> = Mutex::new([None, None]);
     let (pw, ph) = (picture.desc.width, picture.desc.height);
-    let (seen, part) = crate::ask::seen(pw, ph)?;
+    let asked = crate::ask::seen(pw, ph);
+    let mut card = CARD.lock();
+    let now = Instant::now();
+    if card.as_ref().is_some_and(|k| now >= k.until) {
+        *card = None;
+    }
+    if asked.is_none() && card.is_none() {
+        return None;
+    }
     let mut p = PASS.lock();
     let p = p
         .get_or_insert_with(|| {
@@ -445,47 +583,32 @@ fn asked(c: &mut Commands, picture: &Arc<Image>) -> Option<Arc<Image>> {
             Pass::new("questions in the picture", &words)
         })
         .as_mut()?;
-    let (entry, to) = (p.entry(picture)?, p.room(c, pw, ph)?);
-    let g = core().g;
-    let mut words = WORDS.lock();
-    if words.as_ref().is_none_or(|w| (w.image.desc.width, w.image.desc.height) != (pw, ph)) {
-        use gnm::gpu::{ImageDesc, ImageKind, ViewDesc, ViewKind, usage};
-        let made = (|| -> Result<Words, String> {
-            let image = Arc::new(g.image(&ImageDesc { kind: ImageKind::D2, format: gnm::gpu::Format::RGBA8, width: pw, height: ph, depth: 1, layers: 1, mips: 1, samples: 1, usage: usage::SAMPLED, cube: false })?);
-            let view = g.view(&image, &ViewDesc { kind: ViewKind::D2, format: gnm::gpu::Format::RGBA8, mip: 0, mips: 1, layer: 0, layers: 1, stencil: false, swizzle: gnm::gpu::IDENTITY, usage: usage::SAMPLED })?;
-            let entry = g.slots(1)?;
-            g.put(&[(entry.first, &view, false)]);
-            Ok(Words { image, _view: view, entry, turn: !seen.turn, buffer: g.staging_buffer((pw * ph * 4) as u64)? })
-        })();
-        match made {
-            Ok(w) => {
-                if let Some(old) = words.replace(w) {
-                    later(old);
-                }
-            }
-            Err(e) => {
-                crate::warn!("native: no questions in the picture: {e}");
-                return None;
-            }
+    let (entry, to) = (p.entry(picture)?, p.room(c, pw, ph, if games_hdr() { FLOATS } else { gnm::gpu::Format::RGBA8 })?);
+    let mut laid = LAID.lock();
+    let [words, cards] = &mut *laid;
+    let (words, part) = match &asked {
+        Some((s, part)) => (lay(c, words, (pw, ph), s.turn, &s.px)?, *part),
+        None => (0, 0.0),
+    };
+    let (at, size, card, card_part) = match &*card {
+        Some(k) => {
+            let goes = |t: Duration| (t.as_secs_f32() / 0.3).min(1.0);
+            let x = (pw as i32 - k.size.0 as i32) / 2;
+            let edge = super::hud::EDGES.load(Relaxed).min(20) as f32 / 100.0;
+            ((x, (ph as f32 * (0.037 + edge)) as i32), k.size, lay(c, cards, k.size, k.turn, &k.px)?, goes(now - k.from).min(goes(k.until - now)))
         }
-    }
-    let w = words.as_mut()?;
-    if w.turn != seen.turn {
-        // (A buffer of its own for every change: the last one may still be read.)
-        let b = g.staging_buffer((pw * ph * 4) as u64).ok()?;
-        // SAFETY: mapped, new, as large as the picture.
-        unsafe { std::ptr::copy_nonoverlapping(seen.px.as_ptr(), b.ptr(), seen.px.len()) };
-        c.buffers(Access::All, Access::CopyTo);
-        c.image(&w.image, Access::Nothing, Access::CopyTo);
-        c.barriers();
-        c.copy_to_image(&b, 0, 0, 0, &w.image, &Region { mip: 0, layer: 0, layers: 1, offset: [0; 3], size: [pw, ph, 1] }, false);
-        later(std::mem::replace(&mut w.buffer, b));
-        w.turn = seen.turn;
-    }
+        None => ((0, 0), (0, 0), 0, 0.0),
+    };
     c.buffers(Access::All, Access::Storage);
-    c.buffers(Access::CopyTo, Access::Storage);
     c.barriers();
-    c.compute(&p.pipeline, &[entry, w.entry.first, to.1, part.to_bits(), pw, ph], pw.div_ceil(8), ph.div_ceil(8), 1);
+    let white = if games_hdr() { crate::gpu::vk::hdr_white() } else { 0.0 };
+    c.compute(
+        &p.pipeline,
+        &[entry, words, to.1, part.to_bits(), pw, ph, white.to_bits(), card, at.0 as u32, at.1 as u32, size.0, size.1, card_part.to_bits()],
+        pw.div_ceil(8),
+        ph.div_ceil(8),
+        1,
+    );
     c.buffers(Access::Storage, Access::CopyFrom);
     c.barriers();
     Some(to.0)
@@ -522,14 +645,14 @@ impl Pass {
         }
     }
     /// The image it writes, so large, and its entry.
-    fn room(&mut self, c: &mut Commands, pw: u32, ph: u32) -> Option<(Arc<Image>, u32)> {
+    fn room(&mut self, c: &mut Commands, pw: u32, ph: u32, format: gnm::gpu::Format) -> Option<(Arc<Image>, u32)> {
         let g = core().g;
-        if self.out.as_ref().is_none_or(|o| (o.0.desc.width, o.0.desc.height) != (pw, ph)) {
+        if self.out.as_ref().is_none_or(|o| (o.0.desc.width, o.0.desc.height, o.0.desc.format) != (pw, ph, format)) {
             use gnm::gpu::{ImageDesc, ImageKind, ViewDesc, ViewKind, usage};
-            let d = ImageDesc { kind: ImageKind::D2, format: gnm::gpu::Format::RGBA8, width: pw, height: ph, depth: 1, layers: 1, mips: 1, samples: 1, usage: usage::STORAGE | usage::SAMPLED, cube: false };
+            let d = ImageDesc { kind: ImageKind::D2, format, width: pw, height: ph, depth: 1, layers: 1, mips: 1, samples: 1, usage: usage::STORAGE | usage::SAMPLED, cube: false };
             let made = (|| -> Result<_, String> {
                 let i = Arc::new(g.image(&d)?);
-                let v = g.view(&i, &ViewDesc { kind: ViewKind::D2, format: gnm::gpu::Format::RGBA8, mip: 0, mips: 1, layer: 0, layers: 1, stencil: false, swizzle: gnm::gpu::IDENTITY, usage: usage::STORAGE })?;
+                let v = g.view(&i, &ViewDesc { kind: ViewKind::D2, format, mip: 0, mips: 1, layer: 0, layers: 1, stencil: false, swizzle: gnm::gpu::IDENTITY, usage: usage::STORAGE })?;
                 let at = g.slots(1)?;
                 g.put(&[(at.first, &v, true)]);
                 Ok((i, v, at))
@@ -601,13 +724,42 @@ struct Ring {
     size: (u32, u32),
 }
 
+/// Pixels of four bytes, all shades of grey, as an HDR window's image takes them: as bright as the port's white is there.
+fn in_format(px: Vec<u8>, f: gnm::gpu::Format) -> Vec<u8> {
+    if f != TEN && f != FLOATS {
+        return px;
+    }
+    let white = crate::gpu::vk::hdr_white();
+    let half = |x: f32| -> u16 {
+        // (Between 2^-14 and 65504: all there is here, and 0.)
+        let b = x.to_bits();
+        if x < 6.2e-5 { 0 } else { (((b >> 23) as i32 - 112) << 10) as u16 | (b >> 13 & 0x3FF) as u16 }
+    };
+    let table: Vec<u32> = (0..256)
+        .map(|v| {
+            let nits = (v as f32 / 255.0).powf(2.2) * white;
+            if f == FLOATS {
+                return half(nits / 80.0) as u32;
+            }
+            let l = (nits / 10000.0).powf(0.159_301_76);
+            (((0.835_937_5 + 18.851_562 * l) / (1.0 + 18.6875 * l)).powf(78.84375) * 1023.0).round() as u32
+        })
+        .collect();
+    px.chunks_exact(4)
+        .flat_map(|p| {
+            let [r, g, b] = [p[0], p[1], p[2]].map(|v| table[v as usize]);
+            if f == TEN { (r | g << 10 | b << 20 | 3 << 30).to_le_bytes().to_vec() } else { [r, g, b, 0x3C00].iter().flat_map(|v| (*v as u16).to_le_bytes()).collect() }
+        })
+        .collect()
+}
+
 /// Lines of text over the window's image: in its top left corner, or `low`, in the middle near its bottom. False: no memory for it.
 fn write(ring: &Mutex<Option<Ring>>, c: &mut Commands, to: &Image, height: u32, lines: &[String], new: bool, low: bool) -> bool {
     const MOST: u64 = 1 << 20;
     let order = match to.desc.format {
         gnm::gpu::Format::BGRA8 => [2, 1, 0, 3],
         gnm::gpu::Format::RGBA8 => [0, 1, 2, 3],
-        _ => return true,
+        _ => [0, 1, 2, 3],
     };
     let mut g = ring.lock();
     if lines.is_empty() {
@@ -626,6 +778,7 @@ fn write(ring: &Mutex<Option<Ring>>, c: &mut Commands, to: &Image, height: u32, 
     let r = g.as_mut().unwrap();
     if new || r.size.0 == 0 {
         let (w, h, px) = crate::overlay::draw(lines, (height / 450).max(1), order);
+        let px = in_format(px, to.desc.format);
         if px.len() as u64 > MOST || w > to.desc.width || h > to.desc.height {
             return true;
         }
