@@ -13,16 +13,10 @@ use sotc_config::exit;
 mod log;
 mod addrlog;
 mod falloc;
-mod queueprobe;
-mod sparseprobe;
 mod achievements;
 mod quality;
 mod ask;
 mod audio;
-mod compile_bench;
-mod selftest;
-mod importtest;
-mod faultbench;
 mod config;
 mod controllers;
 mod cores;
@@ -34,8 +28,8 @@ mod ehframe;
 mod envmon;
 mod overlay;
 mod exception;
+mod fastmap;
 mod faulthost;
-mod gpu;
 mod hle;
 mod input;
 mod jobdump;
@@ -47,21 +41,21 @@ mod focus;
 mod fov;
 mod bytime;
 mod hwprobe;
-mod latency;
 mod letters;
 mod handlepool;
-mod instcopy;
-mod pacing;
-mod particles;
 mod patch;
 mod pcmenu;
 mod photo;
+mod picture;
+mod png;
 mod prompts;
 mod sse4a;
 mod testrun;
 mod thread;
 mod title_patches;
 mod tls;
+mod upscale;
+mod window;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -158,7 +152,6 @@ Shadow of the Colossus - an unofficial PC port. Start sotc-launcher.exe, or sotc
 
   --game FOLDER                  the game's folder, for this start (otherwise the one in settings.txt)
   --safe-mode                    with settings that work anywhere, for this start
-  --old-renderer                 with the renderer before the present one
   --no-dialogs                   no message boxes: what there is to say is printed, and told by the exit code
   --check-game FOLDER [--whole]  looks at a copy of the game (--whole: reads every byte) and ends; 0: all right
   --probe-hardware               says what a first start would choose for this PC, and ends
@@ -219,42 +212,6 @@ fn parse_args() -> Config {
                 }
                 std::process::exit(sotc_config::game::code(&l) as i32);
             }
-            "--compile-bench" => {
-                let rest: Vec<String> = args.by_ref().collect();
-                std::process::exit(compile_bench::run(&rest));
-            }
-            "--gpu-selftest" => {
-                let rest: Vec<String> = args.by_ref().collect();
-                std::process::exit(selftest::run_all(&rest));
-            }
-            "--loop-cap-test" => {
-                let rest: Vec<String> = args.by_ref().collect();
-                std::process::exit(selftest::loop_cap(&rest));
-            }
-            "--lds-oob-test" => {
-                let rest: Vec<String> = args.by_ref().collect();
-                std::process::exit(selftest::lds_oob(&rest));
-            }
-            "--import-selftest" => {
-                let rest: Vec<String> = args.by_ref().collect();
-                std::process::exit(importtest::run(&rest));
-            }
-            "--queue-probe" => {
-                let rest: Vec<String> = args.by_ref().collect();
-                std::process::exit(queueprobe::run(&rest));
-            }
-            "--sparse-probe" => {
-                let rest: Vec<String> = args.by_ref().collect();
-                std::process::exit(sparseprobe::run(&rest));
-            }
-            "--fault-bench" => {
-                let rest: Vec<String> = args.by_ref().collect();
-                std::process::exit(faultbench::run(&rest));
-            }
-            "--ww-bench" => {
-                let rest: Vec<String> = args.by_ref().collect();
-                std::process::exit(faultbench::ww_bench(&rest));
-            }
             "--decode-at9" => {
                 let i = args.next().expect("--decode-at9 <in.at9> <out.wav>");
                 let o = args.next().expect("--decode-at9 <in.at9> <out.wav>");
@@ -272,8 +229,8 @@ fn parse_args() -> Config {
             "--debug" => debug = true,
             "--headless" => headless = true,
             "--behind" => behind = true,
-            // The old renderer instead of the native one, to compare with (`native`, which looks for it by itself). `--native`: what it is anyway since 2026-12-24.
-            "--old-renderer" | "--native" => {}
+            // (What it is anyway since 2026-12-24.)
+            "--native" => {}
             // A development checkout's root (its `local\` holds everything).
             "--root" => {
                 let local = PathBuf::from(need(&mut args, "--root needs a path")).join("local");
@@ -309,11 +266,8 @@ fn parse_args() -> Config {
     // Shrine). --no-xpr switches it off (the engine's regular mesh path;
     // A/B and the old default, docs/archive/STATUS-to-2026-11-07.md gap 1).
     // GPU index-buffer culling off (`doIndexBufferCulling`: a compute pass
-    // per culled draw writing a compacted index buffer -- the commonest
-    // dispatch, each costing the graphics CP descriptors and bindings): the
-    // same image, ~1,300 fewer dispatches a frame in the Shrine, frame median
-    // 160.7 -> 136.5 ms there and 165.5 -> 128.1 ms in Malus's arena, GPU time
-    // 46 -> 39 ms a frame (runs 20261025-204402 against -203358 / -185817);
+    // per culled draw writing a compacted index buffer): the same image,
+    // ~1,300 fewer dispatches a frame in the Shrine.
     // `--title-arg +doIndexBufferCulling=1` restores it.
     let mut title_defaults = vec!["+doIndexBufferCulling=0".to_string(), "+doSunShadowIndexBufferCulling=0".to_string()];
     if !xpr {
@@ -529,7 +483,7 @@ fn poll_control(path: &Path, offset: &mut u64) {
     for line in buf[..end].lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')) {
         let mut parts = line.split_whitespace();
         let cmd = parts.next().unwrap_or("");
-        let flip = gpu::FRAMES.load(std::sync::atomic::Ordering::Relaxed);
+        let flip = picture::FRAMES.load(std::sync::atomic::Ordering::Relaxed);
         let result = match cmd {
             "press" => {
                 let names = parts.next().unwrap_or("");
@@ -602,27 +556,6 @@ fn poll_control(path: &Path, offset: &mut u64) {
                 *hle::libs::videoout::SHOT_BURST.lock() = Some((name, count, every, 0, 0));
                 Ok(())
             }
-            "dump" => {
-                gpu::DUMP_REQUEST.store(true, std::sync::atomic::Ordering::Relaxed);
-                Ok(())
-            }
-            "report" => {
-                gpu::REPORT_REQUEST.store(true, std::sync::atomic::Ordering::Relaxed);
-                Ok(())
-            }
-            "trace" => {
-                gpu::render::TRACE_REQUEST.store(flip + 2, std::sync::atomic::Ordering::Relaxed);
-                Ok(())
-            }
-            "traceshot" => {
-                // Traces the frame built after flip+2 and screenshots the image
-                // that frame displays (its flip is tagged flip+3).
-                let name: String = parts.next().unwrap_or("ts").chars().filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-').collect();
-                gpu::render::TRACE_REQUEST.store(flip + 2, std::sync::atomic::Ordering::Relaxed);
-                *hle::libs::videoout::SHOT_FRAME.lock() = Some((flip + 3, name.clone()));
-                info!("traceshot {name}: tracing frame {} (displayed at flip tag {})", flip + 2, flip + 3);
-                Ok(())
-            }
             "call" => {
                 // `call <hook eboot offset> <function eboot offset> [hex args]`:
                 // the next thread at the hook calls the function first (see
@@ -638,35 +571,6 @@ fn poll_control(path: &Path, offset: &mut u64) {
                         info!("call of {} armed at {}", loader::describe_addr(m.base + func), loader::describe_addr(m.base + hook));
                         Ok(())
                     })(),
-                }
-            }
-            "vsdebug" => {
-                // `vsdebug <vs addr> [inst] [<pc>:v<N>,...]` / `vsdebug -`: that
-                // vertex shader also stores its position export and the
-                // captured registers per vertex; traced frames check them
-                // (`inst`: per instance and vertex, each traced draw's slots
-                // written to <run>/vsdebug/ instead).
-                let first = parts.next().unwrap_or("");
-                let mut d = gpu::shaders::VsDebug::default();
-                if first != "-" {
-                    match u64::from_str_radix(first.trim_start_matches("0x"), 16) {
-                        Ok(a) => d.addrs.push(a),
-                        Err(_) => {}
-                    }
-                    for p in parts {
-                        if p == "inst" {
-                            d.instanced = true;
-                        } else {
-                            d.captures = gpu::shaders::parse_vs_captures(p);
-                        }
-                    }
-                }
-                if first != "-" && d.addrs.is_empty() {
-                    Err("vsdebug <vs addr> [inst] [<pc>:v<N>,...] | -".to_string())
-                } else {
-                    *gpu::shaders::VS_DEBUG.lock() = Some(d);
-                    gpu::shaders::note_shader_debug();
-                    Ok(())
                 }
             }
             "addrlog" => {
@@ -685,38 +589,21 @@ fn poll_control(path: &Path, offset: &mut u64) {
                 }
             }
             "memfile" => {
-                // memfile <addr> <hex bytes>: guest memory as the CPU sees it
-                // (bytes not mapped read as zero) to <run>/memfile_<addr>.bin,
-                // to compare with `gpuread`.
+                // memfile <addr> <hex bytes>: guest memory (bytes not mapped
+                // read as zero) to <run>/memfile_<addr>.bin.
                 let addr = debug_mem::parse_addr(parts.next().unwrap_or(""));
                 let len = parts.next().and_then(|v| u64::from_str_radix(v.trim_start_matches("0x"), 16).ok());
                 match (addr, len) {
                     (Ok(a), Some(n)) if n > 0 && n <= 1 << 30 => {
                         let mut b = vec![0u8; n as usize];
-                        gpu::resources::copy_from_guest(&mut b, a);
-                        match gpu::shader_dump::DIR.get().and_then(|d| d.parent()) {
+                        mem::copy_out(&mut b, a);
+                        match run_dir() {
                             Some(d) => std::fs::write(d.join(format!("memfile_{a:x}.bin")), &b).map_err(|e| format!("memfile: {e}")),
                             None => Err("memfile: no run directory".to_string()),
                         }
                     }
                     (Err(e), _) => Err(e),
                     _ => Err("memfile <addr> <hex bytes>".to_string()),
-                }
-            }
-            "gpuread" => {
-                // `gpuread <addr> <hex bytes>`: guest memory as the GPU sees it
-                // (VRAM mirror pages included) to <run>/gpuread_<addr>_<flip>.bin
-                // at the next flip (GPU-written buffers the CPU never reads are
-                // not written back: `memdump` shows stale data there).
-                let addr = debug_mem::parse_addr(parts.next().unwrap_or(""));
-                let len = parts.next().and_then(|v| u64::from_str_radix(v.trim_start_matches("0x"), 16).ok());
-                match (addr, len) {
-                    (Ok(a), Some(n)) if n > 0 => {
-                        gpu::GPU_READ_REQUESTS.lock().push((a, n));
-                        Ok(())
-                    }
-                    (Err(e), _) => Err(e),
-                    _ => Err("gpuread <addr> <hex bytes>".to_string()),
                 }
             }
             "con" => {
@@ -743,7 +630,7 @@ fn poll_control(path: &Path, offset: &mut u64) {
                 let mut n = || parts.next().and_then(|v| v.parse::<i64>().ok());
                 match (n(), n(), n()) {
                     (Some(dx), Some(dy), ms) => {
-                        gpu::vk::window::inject_mouse(dx, dy, ms.unwrap_or(0).max(0) as u64);
+                        window::inject_mouse(dx, dy, ms.unwrap_or(0).max(0) as u64);
                         Ok(())
                     }
                     _ => Err("mouse: expected <dx> <dy> [ms]".into()),
@@ -758,11 +645,11 @@ fn poll_control(path: &Path, offset: &mut u64) {
                 let ms = parts.next().and_then(|v| v.parse::<u64>().ok()).unwrap_or(200);
                 match sotc_config::bindings::parse_input(name) {
                     Some(sotc_config::bindings::Input::Key(vk)) => {
-                        gpu::vk::window::inject_input(Some(vk), None, ms);
+                        window::inject_input(Some(vk), None, ms);
                         Ok(())
                     }
                     Some(sotc_config::bindings::Input::Mouse(b)) => {
-                        gpu::vk::window::inject_input(None, Some(b), ms);
+                        window::inject_input(None, Some(b), ms);
                         Ok(())
                     }
                     _ => Err(format!("key: not a key or mouse button: {name:?}")),
@@ -787,7 +674,7 @@ fn poll_control(path: &Path, offset: &mut u64) {
                 // pointer at that point of the 1920 x 1080 UI canvas.
                 let a = parts.next().unwrap_or("-");
                 if a == "-" {
-                    gpu::vk::window::test_pointer(None, false, false);
+                    window::test_pointer(None, false, false);
                     Ok(())
                 } else if a == "?" {
                     info!("menu marks: {}", pcmenu::pointer::marks());
@@ -796,7 +683,7 @@ fn poll_control(path: &Path, offset: &mut u64) {
                     match (a.parse::<f32>(), parts.next().unwrap_or("").parse::<f32>()) {
                         (Ok(x), Ok(y)) => {
                             let c = parts.next().unwrap_or("");
-                            gpu::vk::window::test_pointer(Some((x, y)), c == "click", c == "rclick");
+                            window::test_pointer(Some((x, y)), c == "click", c == "rclick");
                             info!("{}", pcmenu::pointer::describe(x, y));
                             Ok(())
                         }
@@ -804,17 +691,11 @@ fn poll_control(path: &Path, offset: &mut u64) {
                     }
                 }
             }
-            "postshot" => {
-                // `postshot <name>`: the presenter's post pass output (sharpening,
-                // pop-ups) to <run>/shot_<name>.png.
-                gpu::vk::post::request_capture(parts.next().unwrap_or("post"));
-                Ok(())
-            }
             "sharpen" => {
                 // `sharpen <0-100>`: the sharpening (as the PC menu's row).
                 match parts.next().and_then(|v| v.parse::<u32>().ok()) {
                     Some(p) => {
-                        gpu::vk::post::set_sharpening(p);
+                        picture::set_sharpening(p);
                         info!("sharpening: {p}%");
                         Ok(())
                     }
@@ -843,7 +724,7 @@ fn poll_control(path: &Path, offset: &mut u64) {
                 let a = parts.next().and_then(|v| sotc_config::settings::AntiAliasing::ALL.iter().find(|a| a.key() == v).copied());
                 match a {
                     Some(a) => {
-                        gpu::upscale::set_method(gpu::upscale::Method::from_setting(a));
+                        upscale::set_method(upscale::Method::from_setting(a));
                         Ok(())
                     }
                     None => Err("upscaler <game|fsr|dlss|xess>".to_string()),
@@ -872,45 +753,16 @@ fn poll_control(path: &Path, offset: &mut u64) {
                 match v {
                     Some(v) => {
                         config::set_vsync(v);
-                        gpu::vk::window::RESIZED.store(true, std::sync::atomic::Ordering::SeqCst);
+                        window::RESIZED.store(true, std::sync::atomic::Ordering::SeqCst);
                         Ok(())
                     }
                     None => Err("vsync on|off|fast".to_string()),
                 }
             }
-            "framemode" => {
-                // `framemode game|60|off`: the frame-rate mode (as the PC menu's
-                // row: the title's mode stores, its ConVar and the flip cap).
-                let cap = match parts.next().unwrap_or("") {
-                    "game" | "30" => Some(config::FrameCap::Game),
-                    "60" => Some(config::FrameCap::Fps60),
-                    "off" | "unlocked" => Some(config::FrameCap::Off),
-                    _ => None,
-                };
-                match cap {
-                    Some(c) => {
-                        // (On the control thread: the console command armed
-                        // for the game update thread.)
-                        title_patches::set_frame_mode(c, false);
-                        Ok(())
-                    }
-                    None => Err("framemode game|60|off".to_string()),
-                }
-            }
             "latency" => {
-                // `latency off|on|boost`: low latency's mode (as the PC menu's row); with the native renderer more (`native::latency::command`).
-                let word = parts.next().unwrap_or("");
-                match word {
-                    _ if native::on() => {
-                        let words: Vec<&str> = std::iter::once(word).filter(|w| !w.is_empty()).chain(parts.by_ref()).collect();
-                        info!("{}", native::latency::command(&words));
-                        Ok(())
-                    }
-                    "off" => Ok(latency::set_mode(sotc_config::settings::LowLatency::Off)),
-                    "on" => Ok(latency::set_mode(sotc_config::settings::LowLatency::On)),
-                    "boost" => Ok(latency::set_mode(sotc_config::settings::LowLatency::Boost)),
-                    _ => Err("latency off|on|boost".to_string()),
-                }
+                // `latency off|on|boost`: low latency's mode (as the PC menu's row), and more (`native::latency::command`).
+                info!("{}", native::latency::command(&parts.by_ref().collect::<Vec<_>>()));
+                Ok(())
             }
             "saves" => {
                 // `saves folder|import <path>`: the PC menu's save actions with
@@ -1053,10 +905,8 @@ fn poll_control(path: &Path, offset: &mut u64) {
                 info!("{s}");
                 Ok(())
             }
-            "mark" => {
-                pacing::mark(parts.next().unwrap_or("?"));
-                Ok(())
-            }
+            // (A line in the log for the scripts, which every command gets anyway.)
+            "mark" => Ok(()),
             "audiodump" => {
                 // `audiodump [seconds]`: every open AudioOut port's stereo stream
                 // for that long (default 20 s) into <run>/audio-<flip>/portN.f32.
@@ -1076,7 +926,6 @@ fn poll_control(path: &Path, offset: &mut u64) {
             }
             "threads" => {
                 thread::dump_threads("control");
-                info!("{}", gpu::render::stall_report());
                 Ok(())
             }
             "fibers" => {
@@ -1093,40 +942,6 @@ fn poll_control(path: &Path, offset: &mut u64) {
                 thread::cpu_report();
                 Ok(())
             }
-            "replay" => {
-                // replay <iterations> [<tunable> <a> <b>]: one frame's GPU
-                // work replayed (gpu/replay.rs), the tunable alternating.
-                let n = parts.next().and_then(|v| v.parse::<u32>().ok()).unwrap_or(20).min(1000);
-                let mut rest: Vec<&str> = parts.by_ref().collect();
-                // (`cmp`: each iteration's displayed image compared with the
-                // two before it; `tl`: a timeline of the iterations,
-                // gpu/timeline.rs.)
-                let cmp = rest.contains(&"cmp");
-                let tl = rest.contains(&"tl");
-                rest.retain(|w| *w != "cmp" && *w != "tl");
-                match rest.as_slice() {
-                    [] => gpu::replay::start(n, None, cmp, tl),
-                    [name, a, b] => match (a.parse::<i64>(), b.parse::<i64>()) {
-                        (Ok(a), Ok(b)) => gpu::replay::start(n, Some((name.to_string(), a, b)), cmp, tl),
-                        _ => Err("replay <iterations> [<tunable> <a> <b>] [cmp] [tl]".into()),
-                    },
-                    _ => Err("replay <iterations> [<tunable> <a> <b>] [cmp] [tl]".into()),
-                }
-            }
-            "timeline" => {
-                // timeline <flips>: the command processors', recorder's and
-                // GPU's spans over the next flips (gpu/timeline.rs;
-                // tools/timeline.py, tools/critpath.py). timeline hitch <ms>:
-                // from now on, each frame of that many ms or more with the
-                // frames around it (tools/hitchmap.py; 0 stops).
-                let first = parts.next();
-                if first == Some("hitch") {
-                    gpu::timeline::start_hitch(parts.next().and_then(|v| v.parse::<u32>().ok()).unwrap_or(100))
-                } else {
-                    let n = first.and_then(|v| v.parse::<u32>().ok()).unwrap_or(4).clamp(2, 600);
-                    gpu::timeline::start(n)
-                }
-            }
             "display" => {
                 // display windowed|borderless|fullscreen|toggle: as Alt+Enter / settings.
                 let m = match parts.next().unwrap_or("") {
@@ -1137,7 +952,7 @@ fn poll_control(path: &Path, offset: &mut u64) {
                     _ => None,
                 };
                 match m {
-                    Some(m) => gpu::vk::window::request_mode(m),
+                    Some(m) => window::request_mode(m),
                     None => Err("display: windowed, borderless, fullscreen or toggle".into()),
                 }
             }
@@ -1146,20 +961,9 @@ fn poll_control(path: &Path, offset: &mut u64) {
                 handlepool::report();
                 Ok(())
             }
-            "particles" => particles::report(),
-            // `markerhash <title marker name>`: the value `tune skip_marker` takes.
-            "markerhash" => {
-                let name = parts.by_ref().collect::<Vec<_>>().join(" ");
-                info!("marker hash of '{name}': {}", gpu::render::marker_hash(&name));
-                Ok(())
-            }
             "sample" => {
-                // sample <ms> [starved|hitch|gap]: only while the graphics CP
-                // waits for the title's next submission / during frames over
-                // SOTC_LONG_FRAME_MS (150) / both.
-                let ms = parts.next().and_then(|v| v.parse().ok()).unwrap_or(3000);
-                let mode = parts.next();
-                thread::sample_threads(ms, mode == Some("starved"), mode == Some("hitch") || mode == Some("gap"), mode == Some("gap"));
+                // sample <ms>: where every thread of the game is (`thread::sample_threads`).
+                thread::sample_threads(parts.next().and_then(|v| v.parse().ok()).unwrap_or(3000));
                 Ok(())
             }
             "tune" => {
@@ -1170,15 +974,14 @@ fn poll_control(path: &Path, offset: &mut u64) {
                 }
                 r
             }
+            // memmap: the process's memory by kind in the log (`mem::report`).
             "memmap" => {
-                // memmap [MiB]: the process's memory by kind in the log
-                // (`mem::report`); with a size, also how much the process's
-                // commit grows for a device-local allocation of that size
-                // (made, measured and freed).
                 mem::report();
-                if let Some(mib) = parts.next().and_then(|v| v.parse::<u64>().ok()).filter(|&m| m > 0) {
-                    gpu::vk::commit_probe(mib << 20);
-                }
+                Ok(())
+            }
+            // calls: what of the console's system the game has used so far (`hle::calls`).
+            "calls" => {
+                info!("the console's functions the game has called:\n{}", hle::calls());
                 Ok(())
             }
             "memdump" => {
@@ -1200,116 +1003,6 @@ fn poll_control(path: &Path, offset: &mut u64) {
                     }
                     Ok(())
                 }
-            }
-            "dumpafter" => {
-                // dumpafter <ps,...> [max]: in traced frames, dump the targets
-                // of draws with these pixel shaders right after them.
-                let ps = gpu::render::parse_hex_list(parts.next().unwrap_or(""));
-                let max = parts.next().and_then(|v| v.parse().ok()).unwrap_or(12);
-                *gpu::render::DUMP_AFTER.lock() = Some((ps, max, 0));
-                Ok(())
-            }
-            "cmpinvert" => {
-                // cmpinvert <shader>:<pc>[:<pc>...][;...] ("cmpinvert -" clears):
-                // those compares give the opposite result.
-                *gpu::shaders::CMP_INVERT.lock() = gpu::shaders::parse_cmp_invert(parts.next().unwrap_or(""));
-                gpu::shaders::note_shader_debug();
-                Ok(())
-            }
-            "skipps" => {
-                // skipps <ps,...>: skip draws with these pixel (or vertex) shaders ("skipps -" clears).
-                *gpu::render::SKIP_PS.lock() = gpu::render::parse_hex_list(parts.next().unwrap_or(""));
-                gpu::render::SKIP_ANY.store(true, std::sync::atomic::Ordering::Relaxed);
-                Ok(())
-            }
-            "skipcs" => {
-                // skipcs <cs,...>: skip dispatches of these compute shaders ("skipcs -" clears).
-                *gpu::render::SKIP_CS.lock() = gpu::render::parse_hex_list(parts.next().unwrap_or(""));
-                gpu::render::SKIP_ANY.store(true, std::sync::atomic::Ordering::Relaxed);
-                Ok(())
-            }
-            "tracefull" => {
-                // tracefull <shader,...>: traces show these shaders' buffers whole.
-                *gpu::render::TRACE_FULL_ADDRS.lock() = Some(gpu::render::parse_hex_list(parts.next().unwrap_or("")));
-                Ok(())
-            }
-            "psdebug" => {
-                // psdebug <ps>:<pc>:v<N>[:<pc>:v<M>][;...]: that pixel shader exports
-                // v[N..N+2] as captured after pc instead of its colors ("psdebug -" clears).
-                *gpu::shaders::DEBUG_CAPTURES.lock() = Some(gpu::shaders::parse_debug_capture(parts.next().unwrap_or("")));
-                gpu::shaders::note_shader_debug();
-                Ok(())
-            }
-            "dumpbases" => {
-                // dumpbases <hex,...>: `dump` writes only images at these guest
-                // bases, uploaded textures included ("dumpbases -": all
-                // GPU-written images again).
-                *gpu::render::DUMP_BASES.lock() = Some(gpu::render::parse_hex_list(parts.next().unwrap_or("")));
-                Ok(())
-            }
-            "texlog" => {
-                // texlog <n>: log the next n lookups of textures `SOTC_TEX_LOG`
-                // selects (sizes and data formats).
-                let n = parts.next().and_then(|v| v.parse().ok()).unwrap_or(100);
-                gpu::render::TEX_LOG_LEFT.store(n, std::sync::atomic::Ordering::Relaxed);
-                Ok(())
-            }
-            "aliaslog" => {
-                // aliaslog <n>: log the next n alias copies and texture
-                // lookups of images at the `dumpbases` bases (all without).
-                let n = parts.next().and_then(|v| v.parse().ok()).unwrap_or(200);
-                gpu::render::ALIAS_LOG.store(n, std::sync::atomic::Ordering::Relaxed);
-                Ok(())
-            }
-            "evict" => {
-                // evict [age]: an eviction pass now, of the CPU-sourced
-                // textures and shadow copies unused for `age` frames (0, the
-                // default: all of them), whatever `tune evict_images` says.
-                let age = parts.next().and_then(|v| v.parse::<i64>().ok()).unwrap_or(0).max(0);
-                gpu::render::EVICT_NOW.store(age, std::sync::atomic::Ordering::Relaxed);
-                Ok(())
-            }
-            "imagelist" => {
-                // imagelist: the images in VRAM by kind at the next flip
-                // (`Renderer::image_list`).
-                gpu::render::IMAGE_LIST.store(true, std::sync::atomic::Ordering::Relaxed);
-                Ok(())
-            }
-            "movetest" => {
-                // movetest <n>: the n most recently used movable textures
-                // moved to new images at the next flip (a check that moved
-                // textures render the same; `render::MOVE_TEST`).
-                let n = parts.next().and_then(|v| v.parse::<u32>().ok()).unwrap_or(100);
-                gpu::render::MOVE_TEST.store(n, std::sync::atomic::Ordering::Relaxed);
-                Ok(())
-            }
-            "compact" => {
-                // compact [passes]: image-block move passes at the next flips
-                // (4 by default) whatever the VRAM pressure says
-                // (`render::MOVE_FORCE`, `tune block_move`).
-                let n = parts.next().and_then(|v| v.parse::<u32>().ok()).unwrap_or(4);
-                gpu::render::MOVE_FORCE.store(n, std::sync::atomic::Ordering::Relaxed);
-                Ok(())
-            }
-            "reupload" => {
-                // reupload [n]: the n largest CPU-sourced textures in use (100
-                // by default) uploaded again at the next frame -- an upload
-                // burst without new images (`render::REUPLOAD_NOW`).
-                let n = parts.next().and_then(|v| v.parse::<i64>().ok()).unwrap_or(100).max(0);
-                gpu::render::REUPLOAD_NOW.store(n, std::sync::atomic::Ordering::Relaxed);
-                Ok(())
-            }
-            "dumpraw" => {
-                // dumpraw <0|1>: image dumps also write raw texels (.bin).
-                let on = parts.next().is_none_or(|v| v != "0");
-                gpu::render::DUMP_RAW.store(on, std::sync::atomic::Ordering::Relaxed);
-                Ok(())
-            }
-            "nostencil" => {
-                // nostencil <ps,...>: draws with these pixel shaders run without
-                // their stencil test ("nostencil -" clears).
-                *gpu::render::NOSTENCIL_PS.lock() = gpu::render::parse_hex_list(parts.next().unwrap_or(""));
-                Ok(())
             }
             "quit" => {
                 info!("control: quit at flip {flip}");
@@ -1354,7 +1047,7 @@ pub fn fatal_exit(code: u32, reason: &str) -> ! {
     // (A save-data write in progress on another thread finishes first.)
     hle::libs::savedata::wait_writes(Duration::from_millis(1500));
     // (A display mode switched for exclusive fullscreen goes back.)
-    gpu::vk::window::restore_display();
+    window::restore_display();
     unsafe {
         windows_sys::Win32::System::Threading::TerminateProcess(windows_sys::Win32::System::Threading::GetCurrentProcess(), code);
     }
@@ -1492,21 +1185,17 @@ pub fn shutdown(code: i32) -> ! {
     SHUTTING_DOWN.store(true, std::sync::atomic::Ordering::Relaxed);
     // A save being written finishes first.
     hle::libs::savedata::wait_writes(Duration::from_secs(3));
-    gpu::vk::window::restore_display();
+    window::restore_display();
     if code == 0 {
-        if native::on() {
-            native::stop();
-        } else {
-            // (Pipelines compiling on workers go into the cache too.)
-            gpu::pcompile::idle(Duration::from_secs(3));
-            gpu::render::save_pipeline_cache(Duration::ZERO);
-            gpu::manifest::flush();
-        }
+        native::stop();
         if let Some(p) = config::try_paths() {
             let _ = std::fs::remove_file(p.running_marker());
         }
     }
-    pacing::finish();
+    if let (Some(d), Some(config::Layout::Dev)) = (run_dir(), config::try_paths().map(|p| p.layout)) {
+        // (What of the console's system the game used: what no run ever asks for can go.)
+        let _ = std::fs::write(d.join("calls.txt"), hle::calls());
+    }
     write_pgo_profile();
     info!("shutdown with status {code}\n{}", thread_summary());
     crate::log::flush();
@@ -1675,21 +1364,13 @@ fn main() {
     {
         let s = config::settings();
         info!(
-            "settings: {:?} on {} (window {}x{}, fullscreen {:?} @ {} Hz), vsync {:?}, scaling {:?} {:?}, frame cap {:?}, new shaders {:?}, recording threads {}, gpu {}, volume {}",
-            s.display_mode, s.monitor, s.window_width, s.window_height, s.resolution, s.refresh_rate, s.vsync, s.scaling, s.filter, s.frame_cap, s.new_shaders, s.recording_threads.map_or_else(|| format!("auto ({})", gpu::par::auto_workers()), |n| n.to_string()), s.gpu, s.volume
+            "settings: {:?} on {} (window {}x{}, fullscreen {:?} @ {} Hz), vsync {:?}, scaling {:?} {:?}, gpu {}, volume {}",
+            s.display_mode, s.monitor, s.window_width, s.window_height, s.resolution, s.refresh_rate, s.vsync, s.scaling, s.filter, s.gpu, s.volume
         );
     }
     cpu_check();
     exception::install();
     exception::red_zone_check();
-    // (Shader programs into the run dir: development runs, unless
-    // SOTC_SHADER_DUMP says otherwise.)
-    let dump_programs = match std::env::var("SOTC_SHADER_DUMP").as_deref() {
-        Ok("0") => false,
-        Ok(_) => true,
-        Err(_) => paths.layout == config::Layout::Dev,
-    };
-    gpu::shader_dump::init(run_dir.join("shaders"), dump_programs);
     if std::env::var_os("SOTC_TEST_FAULT").is_some() {
         info!("SOTC_TEST_FAULT: writing to an invalid address from host code");
         unsafe { std::ptr::write_volatile(0x32c3be8 as *mut u64, 1) };
@@ -1705,14 +1386,8 @@ fn main() {
     }
     {
         let n = thread::apply_cpu_budget();
-        use tune::{COPY_SPIN_US, HRT_SPIN, MUTEX_SPINS, REC_SPIN_US, get};
-        info!(
-            "CPU budget: {n} logical processors: copy/record threads poll {}/{} us, guest mutexes spin {} pauses, timer spin {}",
-            get(COPY_SPIN_US),
-            get(REC_SPIN_US),
-            get(MUTEX_SPINS),
-            get(HRT_SPIN)
-        );
+        use tune::{HRT_SPIN, MUTEX_SPINS, get};
+        info!("CPU budget: {n} logical processors: guest mutexes spin {} pauses, timer spin {}", get(MUTEX_SPINS), get(HRT_SPIN));
     }
     // The renderer runs whether or not frames reach a window: headless runs (and a
     // window that could not be shown) render offscreen; screenshots still work.
@@ -1743,46 +1418,20 @@ fn main() {
     // The renderer runs whether or not frames reach a window: headless runs (and a
     // window that could not be shown) render offscreen; screenshots still work.
     let title = format!("Shadow of the Colossus - sotc {}{}", env!("CARGO_PKG_VERSION"), if cfg.safe_mode { " (safe mode)" } else { "" });
-    if native::on() {
-        if let Err(e) = native::start((!cfg.headless).then_some(title.as_str())) {
-            startup_failure("Graphics unavailable", &format!("The renderer could not start:\n{e}\n\nIt needs a graphics card and driver with Vulkan 1.3 (update the graphics driver)."), exit::GRAPHICS);
-        }
-        hide_own_console();
-    } else if !cfg.headless {
-        match gpu::vk::present::init(&title) {
-            Ok(()) => hide_own_console(),
-            Err(e) => warn!("no presentation window ({e}): rendering offscreen"),
-        }
+    if let Err(e) = native::start((!cfg.headless).then_some(title.as_str())) {
+        startup_failure("Graphics unavailable", &format!("The renderer could not start:\n{e}\n\nIt needs a graphics card and driver with Vulkan 1.3 (update the graphics driver)."), exit::GRAPHICS);
     }
-    if native::on() {
-    } else if let Err(e) = gpu::vk::init().and_then(|_| {
-        // (SOTC_PIPELINE_CACHE=0: none - pipelines compile afresh, e.g. to
-        // measure compile times.)
-        if std::env::var("SOTC_PIPELINE_CACHE").map_or(true, |v| v != "0") {
-            gpu::render::set_pipeline_cache_path(paths.pipeline_cache());
-            // (Earlier sessions' translations, then their pipelines compiled
-            // again into it.)
-            gpu::tcache::init(paths.pipeline_cache().with_file_name("translation-cache.bin"));
-            gpu::acache::init(paths.pipeline_cache().with_file_name("analysis-cache.bin"));
-            gpu::manifest::init(paths.pipeline_cache().with_file_name("pipeline-manifest.bin"));
-        }
-        gpu::render::init()
-    }) {
-        startup_failure(
-            "Graphics unavailable",
-            &format!("The Vulkan renderer could not start:\n{e}\n\nsotc needs a graphics card and driver with Vulkan 1.3 (NVIDIA, AMD or Intel; update the graphics driver)."),
-            exit::GRAPHICS,
-        );
-    }
-    gpu::vk::post::set_sharpening(crate::config::settings().sharpening);
-    if !native::on() {
-        latency::set_mode(crate::config::settings().low_latency);
-        focus::set_pause(crate::config::settings().pause_unfocused);
-        audio::set_mute_unfocused(crate::config::settings().mute_unfocused);
+    hide_own_console();
+    {
+        let s = crate::config::settings();
+        picture::set_sharpening(s.sharpening);
+        native::latency::set_mode(s.low_latency);
+        focus::set_pause(s.pause_unfocused);
+        audio::set_mute_unfocused(s.mute_unfocused);
     }
     // (`SOTC_UPSCALER=dlss|fsr|xess` for test runs, which keep the settings as they are.)
     let aa = std::env::var("SOTC_UPSCALER").ok().and_then(|v| sotc_config::settings::AntiAliasing::ALL.iter().find(|a| a.key() == v).copied());
-    gpu::upscale::set_method(gpu::upscale::Method::from_setting(aa.unwrap_or(crate::config::settings().anti_aliasing)));
+    upscale::set_method(upscale::Method::from_setting(aa.unwrap_or(crate::config::settings().anti_aliasing)));
 
     // Guest file system.
     let rt = paths.runtime();
@@ -1790,18 +1439,13 @@ fn main() {
         hle::kernel::fs::ensure_dir(&rt.join(d));
     }
     let mut app_layers = app_dirs.clone();
-    // The frame-rate limit (settings.txt `frame_cap`, `tune frame_cap`) is the
-    // title's own mode, its `TargetFramesPerSeconds` ConVar (EFramesPerSecond:
-    // 0 unlocked, 1 60 fps, 2 30 -- a base PS4's --, 3 20): its frame step
-    // (0x25ae80) hands it to the video output (0x95ef0), which sets the flip
-    // rate from it -- 60 Hz for 0 and 1 (`con TargetFramesPerSeconds 1` in
-    // gameplay, run 20261027-224428: sceVideoOutSetFlipRate(0)). Menus run at
-    // 60 Hz in every mode (the UI manager's override).
+    // The game in its own unlocked mode, `TargetFramesPerSeconds` 0 (EFramesPerSecond: 0 unlocked, 1 60 fps, 2 30, a base PS4's, 3 20): the port holds the frame rate itself
+    // (`native::frame`). Its frame step (0x25ae80) hands the mode to the video output (0x95ef0), which sets the flip rate from it.
     let mut title_defaults = cfg.title_defaults.clone();
     match hle::libs::videoout::frame_cap() {
-        config::FrameCap::Fps60 => title_defaults.push("+TargetFramesPerSeconds=1".to_string()),
-        config::FrameCap::Off => title_defaults.push("+TargetFramesPerSeconds=0".to_string()),
-        config::FrameCap::Game => {}
+        hle::libs::videoout::FrameCap::Fps60 => title_defaults.push("+TargetFramesPerSeconds=1".to_string()),
+        hle::libs::videoout::FrameCap::Off => title_defaults.push("+TargetFramesPerSeconds=0".to_string()),
+        hle::libs::videoout::FrameCap::Game => {}
     }
     if pcmenu::enabled() {
         title_defaults.extend(pcmenu::title_args());
@@ -1811,7 +1455,7 @@ fn main() {
     }
     hle::kernel::fs::mount("/app0", app_layers.clone(), false);
     pcmenu::init();
-    prompts::init();
+    prompts::update();
     hle::kernel::fs::mount("/hostapp", app_layers, false);
     hle::kernel::fs::mount("/temp0", vec![rt.join("temp0")], true);
     hle::kernel::fs::mount("/temp", vec![rt.join("temp0")], true);
@@ -1932,7 +1576,7 @@ fn main() {
         if ticks % 40 == 1 {
             envmon::report();
         }
-        let flip = gpu::FRAMES.load(std::sync::atomic::Ordering::Relaxed);
+        let flip = picture::FRAMES.load(std::sync::atomic::Ordering::Relaxed);
         if flip != last_flip {
             (last_flip, last_flip_at, hang_reported) = (flip, Instant::now(), false);
         } else if flip > 0 && !hang_reported && last_flip_at.elapsed() > Duration::from_secs(10) {
@@ -1967,7 +1611,7 @@ fn main() {
         if let Some((path, offset)) = control.as_mut() {
             poll_control(path, offset);
         }
-        if gpu::vk::window::CLOSED.load(std::sync::atomic::Ordering::SeqCst) {
+        if window::CLOSED.load(std::sync::atomic::Ordering::SeqCst) {
             info!("window closed by user");
             shutdown(0);
         }

@@ -1,6 +1,5 @@
-//! The native renderer: the game's graphics calls, textures and programs taken over and drawn by our own renderer (`gnm` on
-//! `gpu`), instead of the console's command stream played back. Every run draws so but one started with `--old-renderer`; the old one is
-//! then not started at all. What is replaced and why: docs/native/PLAN.md, GNM.md, BACKEND.md, WAITS.md.
+//! The renderer: the game's graphics calls, textures and programs taken over where its engine makes them and drawn natively (`gnm` on `gpu`). What is replaced and why:
+//! docs/native/PLAN.md, GNM.md, BACKEND.md, WAITS.md.
 
 mod angles;
 mod between;
@@ -40,13 +39,6 @@ use std::sync::OnceLock;
 /// What the last word of a T# holds that has no texture: entries that name nothing.
 const NO_TEXTURE: u32 = 0;
 
-/// Whether this run draws natively, as every run does that isn't asked for the old renderer (`--old-renderer`: to compare with, until it goes).
-/// Known before anything else: the game's memory is reserved by it.
-pub fn on() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| !std::env::args().any(|a| a == "--old-renderer"))
-}
-
 fn window(a: u64) -> usize {
     (a >> 32) as usize % gnm::shaders::WINDOWS as usize
 }
@@ -63,7 +55,7 @@ fn prepared() {
     }
 }
 fn core() -> &'static gnm::Core {
-    CORE.get().expect("the native renderer isn't started")
+    CORE.get().expect("the renderer isn't started")
 }
 /// This renderer's device, where it is the one that draws.
 /// A card over the picture for a while, at the top in the middle: a trophy's, a notice (`crate::achievements`).
@@ -73,7 +65,7 @@ pub fn show_card(size: (u32, u32), px: Vec<u8>, long: std::time::Duration) {
 
 /// A point of the menus' canvas (1920 by 1080) in the units their elements lie in (`hud`).
 pub fn menu_point(x: f32, y: f32) -> (f32, f32) {
-    if on() { hud::point(x, y) } else { (x, y) }
+    hud::point(x, y)
 }
 
 /// Texture filtering at an angle by the player's choice (0: as the game asks).
@@ -85,7 +77,7 @@ pub fn texture_filtering(n: u32) {
 
 /// The window's display is set to HDR, and the player wants that.
 pub fn takes_hdr() -> bool {
-    on() && showing::takes_hdr()
+    showing::takes_hdr()
 }
 
 /// Where the game's program lies (0: not yet).
@@ -99,7 +91,7 @@ pub fn card() -> Option<&'static gnm::gpu::Gpu> {
 
 /// Start arguments of the game this renderer needs: one queue (compute work recorded in its place among the draws).
 pub fn title_args() -> Vec<String> {
-    if on() { vec!["+enableAsyncCompute=0".into()] } else { vec![] }
+    vec!["+enableAsyncCompute=0".into()]
 }
 
 fn log(level: u8, text: &str) {
@@ -166,7 +158,7 @@ pub fn start(title: Option<&str>) -> Result<(), String> {
     gnm::gpu::set_log(log);
     gnm::crew::STARTED.set(started).ok();
     gnm::crew::PRIORITY.set(priority).ok();
-    let cache = crate::config::paths().pipeline_cache().with_file_name("native-pipelines.bin");
+    let cache = crate::config::paths().cache.join("native-pipelines.bin");
     // (What the driver compiled, kept by us: its own cache is shared with every other program and gets full.)
     *gnm::gpu::BINARIES.lock() = Some(cache.with_file_name("native-binaries.bin"));
     // (`GPU_COLD=1`, a first start as a player's: the pipeline caches are neither read nor kept. Kept, they filled with what such runs
@@ -179,8 +171,8 @@ pub fn start(title: Option<&str>) -> Result<(), String> {
     }
     let kept = || if cold() || !current { Vec::new() } else { std::fs::read(&cache).unwrap_or_default() };
     // (The extensions and features the vendors' upscalers need, where their libraries are: one may be chosen while playing.)
-    let ups = crate::gpu::upscale::chosen() || crate::gpu::upscale::any();
-    let extras: Option<&dyn gnm::gpu::Extras> = if ups { Some(&crate::gpu::upscale::Extras) } else { None };
+    let ups = crate::upscale::chosen() || crate::upscale::any();
+    let extras: Option<&dyn gnm::gpu::Extras> = if ups { Some(&crate::upscale::Extras) } else { None };
     // (`SOTC_BESIDE=1`: jobs the console runs beside its drawing in the card's own queue for that, `gnm::tape::BESIDE`.)
     let beside = std::env::var("SOTC_BESIDE").is_ok_and(|v| v == "1");
     gnm::gpu::QUEUES.store(beside, std::sync::atomic::Ordering::Relaxed);
@@ -189,10 +181,10 @@ pub fn start(title: Option<&str>) -> Result<(), String> {
     let g = gnm::gpu::Gpu::open(&kept, current && !cold(), std::env::var("SOTC_VALIDATION").is_ok_and(|v| v == "1"), extras)?;
     if ups {
         let r = g.raw();
-        crate::gpu::upscale::use_device(crate::gpu::upscale::Vkx::new(r.instance, r.physical, r.device, Box::new(move |f| g.alone(f))));
+        crate::upscale::use_device(crate::upscale::Vkx::new(r.instance, r.physical, r.device, Box::new(move |f| g.alone(f))));
         // (NGX's own start, seconds long, behind the start's other work rather than in the first frame with DLSS.)
-        if crate::gpu::upscale::method() == crate::gpu::upscale::Method::Dlss || std::env::var("SOTC_UPSCALER").is_ok_and(|v| v == "dlss") {
-            crate::gpu::upscale::dlss::ready_or_start();
+        if crate::upscale::method() == crate::upscale::Method::Dlss || std::env::var("SOTC_UPSCALER").is_ok_and(|v| v == "dlss") {
+            crate::upscale::dlss::ready_or_start();
         }
     }
     if g.caps.import == 0 {
@@ -208,15 +200,15 @@ pub fn start(title: Option<&str>) -> Result<(), String> {
     }
     let core = gnm::Core::new(g, window(memory::START)..=window(memory::SEEN_END))?;
     CORE.set(core).map_err(|_| "started twice")?;
-    texture_filtering(crate::gpu::resources::forced_aniso());
+    texture_filtering(crate::picture::texture_filtering());
     pool::CHOSEN.store(crate::config::settings().texture_memory, std::sync::atomic::Ordering::Relaxed);
     // (The game's temporal anti-aliasing by an upscaler, when one is chosen.)
     gnm::context::INSTEAD.set(taa::instead).ok();
     particles::begin();
     // (Drawn smaller than the screen: the frame's last steps are told by how much, and textures keep the detail of the screen's size.)
-    if crate::gpu::upscale::upscaling() {
-        core.space.set_last(taa::share(crate::gpu::vk::window::render_size(), crate::gpu::vk::window::output_size()), 0, [u32::MAX; 2]);
-        core.space.set_lod_bias(f32::from_bits(crate::gpu::upscale::lod_bias_bits()));
+    if crate::upscale::upscaling() {
+        core.space.set_last(taa::share(crate::window::render_size(), crate::window::output_size()), 0, [u32::MAX; 2]);
+        core.space.set_lod_bias(f32::from_bits(crate::upscale::lod_bias_bits()));
     }
     if first() {
         crate::info!("native: a very first start (GPU_COLD=2): nothing earlier runs kept is read or added to");
@@ -269,9 +261,9 @@ pub fn start(title: Option<&str>) -> Result<(), String> {
     // (The engine's program for "update a buffer": into the view's constants above all, where programs find their targets.)
     core.copies.lock().follow(&[0xb09ba8b57722fd75]);
     if let Some(t) = title {
-        use crate::gpu::vk::window::{CLIENT_H, CLIENT_W};
+        use crate::window::{CLIENT_H, CLIENT_W};
         use std::sync::atomic::Ordering::Relaxed;
-        let w = crate::gpu::vk::window::create(t)?;
+        let w = crate::window::create(t)?;
         // (`SOTC_BETWEEN=0|1|2|3|auto` for test runs.)
         match std::env::var("SOTC_BETWEEN").ok().as_deref() {
             Some("auto") => between::set(between::AUTO),
@@ -403,7 +395,7 @@ pub fn stop() {
                 Err(e) => crate::warn!("native: translations aren't kept: {e}"),
             }
         }
-        let path = crate::config::paths().pipeline_cache().with_file_name("native-pipelines.bin");
+        let path = crate::config::paths().cache.join("native-pipelines.bin");
         if cold() {
             crate::info!("native: the pipeline caches aren't kept (GPU_COLD)");
         } else {

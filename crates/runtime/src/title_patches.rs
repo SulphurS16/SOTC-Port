@@ -21,23 +21,9 @@
 //! is an eboot global; it is set in the main menu, the pause menu and their
 //! pages, clear in gameplay and cutscenes (run 20261024-161506: left click
 //! chose Continue in the main menu, Escape paused and went back).
-//! Another port frame-rate patches this module held in the imported revision
-//! are not applicable and were removed; the frame-rate options are the title's
-//! own modes, set by a title argument (main.rs, `frame_cap`), not patches
-//! (`target_fps` stays `None`).
 
 use crate::patch::Patcher;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-
-/// The title's own measured frame time, where a patch exposes it.
-pub fn guest_frame_ms() -> Option<f32> {
-    None
-}
-
-/// Frame-rate cap requested for the title (none: the game paces itself).
-pub fn target_fps() -> Option<u32> {
-    None
-}
 
 /// The camera's yaw/pitch integrator and its first instructions (push rbp;
 /// mov rbp, rsp; push r15), which the detour moves into its trampoline.
@@ -141,11 +127,10 @@ const FPS_WRITES: [(u64, &[u8], u8); 5] = [
     (0x70a889, &[0xC7, 0x45, 0xC8], 2),
 ];
 
-/// `frame_cap = 60` / `off`: the title's writes of 30 fps (and with `off`
-/// of 60) store the chosen mode instead, so its options and states keep it.
+/// The title's writes of 30 fps (and of 60) store the mode the port wants instead (`videoout::frame_cap`: the unlocked one), so its options and states keep it.
 /// The console (`con TargetFramesPerSeconds <n>`) still sets any.
 fn patch_frame_mode(p: &mut Patcher) {
-    use crate::config::FrameCap;
+    use crate::hle::libs::videoout::FrameCap;
     let mode: u8 = match crate::hle::libs::videoout::frame_cap() {
         FrameCap::Game => return,
         FrameCap::Fps60 => 1,
@@ -217,8 +202,8 @@ fn set_hud_scale(w: u32, h: u32) {
 /// Whether the render or output size needs the title's PS4 Pro path (above
 /// 1920x1080 in either direction; `hle::kernel::misc::neo_mode`).
 pub fn wants_pro_path() -> bool {
-    let (w, h) = crate::gpu::vk::window::render_size();
-    let (ow, oh) = crate::gpu::vk::window::output_size();
+    let (w, h) = crate::window::render_size();
+    let (ow, oh) = crate::window::output_size();
     w.max(ow) > 1920 || h.max(oh) > 1080
 }
 
@@ -231,8 +216,8 @@ pub fn wants_pro_path() -> bool {
 /// the render target the render size: the title's HUD composite scales the
 /// picture up between them (R::HudResolve samples it by UV).
 fn patch_render_size(p: &mut Patcher) {
-    let (w, h) = crate::gpu::vk::window::render_size();
-    let (ow, oh) = crate::gpu::vk::window::output_size();
+    let (w, h) = crate::window::render_size();
+    let (ow, oh) = crate::window::output_size();
     if (w, h) == (1920, 1080) && (ow, oh) == (1920, 1080) {
         return;
     }
@@ -315,7 +300,7 @@ fn shaped(w: u32, h: u32) -> bool {
     (w as f32 / h as f32 / (16.0 / 9.0) - 1.0).abs() > 0.002
 }
 
-/// How what lies over the picture (menus, texts, signs, the HUD) is drawn with the native renderer.
+/// How what lies over the picture (menus, texts, signs, the HUD) is drawn.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Over {
     /// The size of its target (kRTT_UI_Onscreen): the output's.
@@ -326,19 +311,18 @@ pub struct Over {
 }
 
 /// The title lays menus and the HUD out for 1920x1080 but in its 4K output mode, draws them at that size and scales that over the whole
-/// picture: soft texts at 1440p and 4K, and pulled out of shape on screens that aren't 16:9. With the native renderer they are drawn at
-/// the output's size, on other shapes in its middle (`native::textures::over`). None: as the title has it (`SOTC_UI_SIZE=game`, the old
-/// renderer, 16:9 up to 1920x1080).
+/// picture: soft texts at 1440p and 4K, and pulled out of shape on screens that aren't 16:9. Here they are drawn at the output's size, on
+/// other shapes in its middle (`native::textures::over`). None: as the title has it (`SOTC_UI_SIZE=game`, 16:9 up to 1920x1080).
 pub fn over() -> Option<Over> {
     static OVER: std::sync::OnceLock<Option<Over>> = std::sync::OnceLock::new();
     *OVER.get_or_init(|| {
-        let (w, h) = crate::gpu::vk::window::output_size();
+        let (w, h) = crate::window::output_size();
         let k = (w as f32 / 1920.0).min(h as f32 / 1080.0);
         let wanted = std::env::var("SOTC_UI_SIZE").map_or(true, |v| v != "game");
         // (Even, and a quarter of the height a whole number: the side pictures are half as wide and a quarter as high.)
         let canvas = (((1920.0 * k).round() as u32 & !1).min(w), ((1080.0 * k).round() as u32 & !3).min(h));
         let larger = k > 1.0 && crate::hle::kernel::misc::neo_mode();
-        (wanted && crate::native::on() && (larger || shaped(w, h))).then(|| Over { target: (w, h), canvas, at: ((w - canvas.0) / 2, (h - canvas.1) / 2) })
+        (wanted && (larger || shaped(w, h))).then(|| Over { target: (w, h), canvas, at: ((w - canvas.0) / 2, (h - canvas.1) / 2) })
     })
 }
 
@@ -395,9 +379,9 @@ fn patch_ui_size(p: &mut Patcher) {
 
 /// The picture's shape: a constant 16:9 in the title's display object (`mov dword ptr [rbx+4], 3FE38E39h`), which the camera's projection
 /// (0x20e6c0) and the shadow cascades' volumes (0xb0b60) are made with, both by the height: on a screen of another shape the view was
-/// pulled wide (until 2026-12-23, in the old renderer too). Told the real shape, a wider screen shows more at its sides.
+/// pulled wide (until 2026-12-23). Told the real shape, a wider screen shows more at its sides.
 fn patch_shape(p: &mut Patcher) {
-    let (w, h) = crate::gpu::vk::window::output_size();
+    let (w, h) = crate::window::output_size();
     if !shaped(w, h) {
         return;
     }
@@ -421,7 +405,7 @@ fn patch_shape(p: &mut Patcher) {
 fn patch_shadow_maps(p: &mut Patcher) {
     const AT: usize = 0x95da2;
     let n: u32 = std::env::var("SOTC_SHADOW_MAPS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(crate::config::settings().shadow_maps);
-    if n == 1024 || !crate::native::on() {
+    if n == 1024 {
         return;
     }
     if p.image.get(AT..AT + 5) != Some(&[0xba, 0x00, 0x04, 0x00, 0x00]) {
@@ -467,63 +451,6 @@ fn patch_rt_heap(p: &mut Patcher, w: u32, h: u32) {
     crate::mem::add_dmem(need - own as u64);
     crate::info!("render size: the title's render-target heap {} MiB instead of {} (its direct memory as much larger)", need >> 20, own >> 20);
 }
-
-/// The frame-rate mode switched while the game runs (the PC menu): the title's
-/// stores of its mode (`FPS_WRITES`) store the chosen one as `patch_frame_mode`
-/// makes them at start, or their own values again (`game`), the ConVar is set
-/// through the console (2: the title's 30 fps mode in play) and the flip rate
-/// follows (`tune frame_cap`). `title_thread`: the caller is a title thread
-/// the console may run on (the PC menu's apply) and the command runs now;
-/// otherwise it is armed for the game update thread (`devcon::run`) -- run
-/// on the control thread it faulted in the title's code (run
-/// 20261109-155544).
-pub fn set_frame_mode(cap: crate::config::FrameCap, title_thread: bool) {
-    use crate::config::FrameCap;
-    let base = EBOOT.load(Ordering::Relaxed);
-    if base == 0 {
-        return;
-    }
-    let mode = match cap {
-        FrameCap::Game => None,
-        FrameCap::Fps60 => Some(1u8),
-        FrameCap::Off => Some(0),
-    };
-    for &(imm, _, value) in &FPS_WRITES {
-        let v = match mode {
-            Some(m) if value > m => m,
-            _ => value,
-        };
-        // (One byte of the immediate: the values are 0-2.)
-        unsafe { crate::exception::patch_code_byte(base + imm, v) };
-    }
-    let tune = match cap {
-        FrameCap::Game => "1",
-        FrameCap::Fps60 => "60",
-        FrameCap::Off => "0",
-    };
-    let _ = crate::tune::set("frame_cap", tune);
-    let con = format!("TargetFramesPerSeconds {}", mode.unwrap_or(2));
-    let ran = if title_thread { crate::devcon::run_now(&con).map(|_| ()) } else { crate::devcon::run(&con) };
-    match ran {
-        Ok(_) => crate::info!("frame rate: switched to the title's {} mode ('{con}')", match cap {
-            FrameCap::Game => "30 fps",
-            FrameCap::Fps60 => "60 fps",
-            FrameCap::Off => "unlocked",
-        }),
-        Err(e) => crate::warn!("frame rate: '{con}': {e}"),
-    }
-}
-
-/// The 60 fps frame cap's time step forced by the port (another port's
-/// patch): not needed here -- the cap is the title's own 60 fps mode
-/// (`+TargetFramesPerSeconds=1`, main.rs), which sets its flip rate and
-/// steps by the measured frame time itself (false: the title's rate stays).
-pub fn set_step_60(_on: bool) -> bool {
-    false
-}
-
-/// Per displayed flip (another port's camera log): nothing for this title.
-pub fn camlog_tick(_flip: u64) {}
 
 /// The executable the port's patches were made for: EU 1.01 (CUSA08809,
 /// master 01.01) -- its eboot.bin's size and FNV-1a 64 over its
@@ -681,15 +608,9 @@ pub fn apply(p: &mut Patcher, name: &str) {
     crate::fov::install(p);
     crate::bytime::workers(p);
     crate::bytime::install(p);
-    // (The game's jitter, captured and widened for an upscaler: both renderers.)
-    crate::gpu::upscale::install(p);
-    if crate::native::on() {
-        crate::native::install(p);
-    } else {
-        // (What these change serves the old renderer.)
-        crate::particles::install(p);
-        crate::instcopy::install(p);
-    }
+    // (The game's jitter, captured and widened for an upscaler.)
+    crate::upscale::install(p);
+    crate::native::install(p);
     crate::pcmenu::install(p);
     crate::handlepool::install(p);
     if !crate::mouse::camera_patch_enabled() {

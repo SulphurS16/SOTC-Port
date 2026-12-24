@@ -776,7 +776,7 @@ fn write(l: Vec<Taken>) {
             // renderer's `dumpraw`.)
             let _ = std::fs::write(dir.join(format!("look_{}.bin", t.name)), s);
             let f = dir.join(format!("look_{}.png", t.name));
-            match std::fs::write(&f, crate::gpu::texdump::png(t.w, t.h, &out)) {
+            match std::fs::write(&f, crate::png::png(t.w, t.h, &out)) {
                 Ok(()) => crate::info!("native: written {}", f.display()),
                 Err(e) => crate::warn!("native: {}: {e}", f.display()),
             }

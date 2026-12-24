@@ -21,7 +21,7 @@ pub(super) static WINDOW_SHOT: Mutex<Option<std::path::PathBuf>> = Mutex::new(No
 /// Shows frames in a window from now on.
 pub fn show_in(surface: Surface, size: (u32, u32)) -> Result<(), String> {
     screen();
-    let chain = core().g.swapchain(surface, size, sync(), crate::gpu::vk::hdr_wanted(), super::between::images())?;
+    let chain = core().g.swapchain(surface, size, sync(), crate::picture::hdr_wanted(), super::between::images())?;
     if let Some(linear) = chain.hdr {
         crate::info!("native: the display takes HDR ({})", if linear { "linear light" } else { "HDR10" });
     }
@@ -31,7 +31,7 @@ pub fn show_in(surface: Surface, size: (u32, u32)) -> Result<(), String> {
 }
 /// Tells the driver whether it may take the whole screen for the window: in exclusive fullscreen only.
 fn screen() {
-    let own = crate::gpu::vk::window::display_mode() == sotc_config::settings::DisplayMode::Fullscreen;
+    let own = crate::window::display_mode() == sotc_config::settings::DisplayMode::Fullscreen;
     core().g.screen.store(own, Relaxed);
 }
 
@@ -69,17 +69,12 @@ pub(super) fn converted(c: &mut Commands, picture: &Arc<Image>, hdr: bool, out: 
         return None;
     }
     let mut p = PASS[who].lock();
-    let p = p
-        .get_or_insert_with(|| {
-            let words: Vec<u32> = include_bytes!("programs/hdr.spv").chunks_exact(4).map(|b| u32::from_le_bytes(b.try_into().unwrap())).collect();
-            Pass::new("HDR", &words)
-        })
-        .as_mut()?;
+    let p = p.get_or_insert_with(|| Pass::new("HDR", include_bytes!("programs/hdr.spv"))).as_mut()?;
     let (w, h) = (picture.desc.width, picture.desc.height);
     let (from, to) = (p.entry(picture)?, p.room(c, w, h, if out == Out::Linear { FLOATS } else { TEN })?);
     c.buffers(Access::All, Access::Storage);
     c.barriers();
-    let white = crate::gpu::vk::hdr_white();
+    let white = crate::picture::hdr_white();
     c.compute(&p.pipeline, &[from, to.1, w, h, white.to_bits(), hdr as u32, match out { Out::Plain => 0, Out::Hdr10 => 1, Out::Linear => 2 }], w.div_ceil(8), h.div_ceil(8), 1);
     c.buffers(Access::Storage, Access::CopyFrom);
     c.barriers();
@@ -103,13 +98,13 @@ pub struct Free {
 
 /// The window's images made anew if it changed; false: there is nothing to show on now.
 fn fits(w: &mut Window) -> bool {
-    use crate::gpu::vk::window::{CLIENT_H, CLIENT_W, RESIZED};
+    use crate::window::{CLIENT_H, CLIENT_W, RESIZED};
     let size = (CLIENT_W.load(Relaxed), CLIENT_H.load(Relaxed));
     let changed = RESIZED.swap(false, SeqCst) || size != (w.chain.width, w.chain.height);
     if changed && size.0 > 0 && size.1 > 0 {
         w.made += 1;
         screen();
-        if let Err(e) = w.chain.resize(size, sync(), crate::gpu::vk::hdr_wanted(), super::between::images()) {
+        if let Err(e) = w.chain.resize(size, sync(), crate::picture::hdr_wanted(), super::between::images()) {
             crate::error!("native: the window's images: {e}");
         }
     }
@@ -144,7 +139,7 @@ pub fn put(picture: &Arc<Image>, entry: u32, mut l: Vec<Piece>, number: u64, tim
             Ok(Next::Image(n)) => break Some(Free { next: n, made: w.made }),
             Ok(Next::NoneFree) if TIMES.waiting() => MutexGuard::unlocked(&mut g, || std::thread::sleep(Duration::from_micros(200))),
             Ok(_) => {
-                crate::gpu::vk::window::RESIZED.store(true, SeqCst);
+                crate::window::RESIZED.store(true, SeqCst);
                 break None;
             }
             Err(e) => {
@@ -229,7 +224,7 @@ fn show(w: &mut Window, f: Free) {
     super::latency::around_present(id, true);
     match w.chain.present(f.next) {
         Ok(true) => {}
-        Ok(false) => crate::gpu::vk::window::RESIZED.store(true, SeqCst),
+        Ok(false) => crate::window::RESIZED.store(true, SeqCst),
         Err(e) => crate::error!("native: {e}"),
     }
     super::latency::around_present(id, false);
@@ -285,14 +280,14 @@ impl Shot {
             // SAFETY: the card is done with the buffer, made for so many bytes a point.
             let s = unsafe { std::slice::from_raw_parts(self.b.ptr(), (w * h * bytes_of(self.format)) as usize) };
             let (px, how) = if self.format == TEN || self.format == FLOATS {
-                let white = crate::gpu::vk::hdr_white();
+                let white = crate::picture::hdr_white();
                 let (px, most) = ordinary(s, self.format, white);
                 (px, format!(" (HDR, {}: its brightest point {most:.0} nits, the port's white {white:.0}; as an ordinary display would show it)", if self.format == TEN { "HDR10" } else { "linear light" }))
             } else {
                 let bgra = self.format == gnm::gpu::Format::BGRA8;
                 (s.chunks(4).flat_map(|p| if bgra { [p[2], p[1], p[0], 255] } else { [p[0], p[1], p[2], 255] }).collect(), String::new())
             };
-            match std::fs::write(&self.file, crate::gpu::texdump::png(w, h, &px)) {
+            match std::fs::write(&self.file, crate::png::png(w, h, &px)) {
                 Ok(()) => crate::info!("window picture written: {}{how}", self.file.display()),
                 Err(e) => crate::warn!("window picture {}: {e}", self.file.display()),
             }
@@ -306,7 +301,7 @@ fn into(chain: &Swapchain, index: usize, picture: &Arc<Image>, entry: u32, betwe
     let mut c = core().g.commands()?;
     let (pw, ph) = (picture.desc.width, picture.desc.height);
     // As large as it fits, in the middle, black around it; or over all of it (the player's choice).
-    let r = crate::gpu::vk::present::dst_rect(pw, ph, chain.width, chain.height);
+    let r = crate::picture::place(pw, ph, chain.width, chain.height);
     let (x, y, dw, dh) = (r.0 as u32, r.1 as u32, (r.2 - r.0).max(1) as u32, (r.3 - r.1).max(1) as u32);
     c.buffers(Access::All, Access::CopyFrom);
     c.image(to, Access::Nothing, Access::CopyTo);
@@ -515,23 +510,21 @@ pub fn status() -> String {
 
 // --- Over the picture --------------------------------------------------------------------------------------------------------------
 
-/// The picture sharpened (`gpu::vk::post::sharpness`, settings.txt `sharpening`, the PC page's row) by the old presenter's kernel
-/// in its table mode (`gcn::translate::kernels::present_post_table_cs`: AMD's contrast-adaptive sharpening), into an image of
-/// ours with an entry of the table; None when off or not possible.
+/// The picture sharpened (settings.txt `sharpening`, the PC page's row) by AMD's contrast-adaptive sharpening (`programs/sharpen.comp`), into an image of ours with an entry of
+/// the table; None when off or not possible.
 fn sharpen(c: &mut Commands, picture: &Arc<Image>, entry: u32) -> Option<Arc<Image>> {
     static PASS: Mutex<Option<Option<Pass>>> = Mutex::new(None);
-    let k = crate::gpu::vk::post::sharpness();
+    let k = crate::picture::sharpness();
     if !(k > 0.0) || entry == u32::MAX {
         return None;
     }
     let mut p = PASS.lock();
-    let p = p.get_or_insert_with(|| Pass::new("sharpening", &gcn::translate::kernels::present_post_table_cs())).as_mut()?;
+    let p = p.get_or_insert_with(|| Pass::new("sharpening", include_bytes!("programs/sharpen.spv"))).as_mut()?;
     let (pw, ph) = (picture.desc.width, picture.desc.height);
     let (entry, to) = (p.entry(picture)?, p.room(c, pw, ph, if games_hdr() { FLOATS } else { gnm::gpu::Format::RGBA8 })?);
     c.buffers(Access::All, Access::Storage);
     c.barriers();
-    let words = [pw, ph, k.to_bits(), 0, 0, 0, 0, 0f32.to_bits(), 0f32.to_bits(), entry, to.1, entry];
-    c.compute(&p.pipeline, &words, pw.div_ceil(8), ph.div_ceil(8), 1);
+    c.compute(&p.pipeline, &[entry, to.1, pw, ph, k.to_bits()], pw.div_ceil(8), ph.div_ceil(8), 1);
     c.buffers(Access::Storage, Access::CopyFrom);
     c.barriers();
     Some(to.0)
@@ -618,12 +611,7 @@ fn asked(c: &mut Commands, picture: &Arc<Image>) -> Option<Arc<Image>> {
         return None;
     }
     let mut p = PASS.lock();
-    let p = p
-        .get_or_insert_with(|| {
-            let words: Vec<u32> = include_bytes!("programs/asked.spv").chunks_exact(4).map(|b| u32::from_le_bytes(b.try_into().unwrap())).collect();
-            Pass::new("questions in the picture", &words)
-        })
-        .as_mut()?;
+    let p = p.get_or_insert_with(|| Pass::new("questions in the picture", include_bytes!("programs/asked.spv"))).as_mut()?;
     let (entry, to) = (p.entry(picture)?, p.room(c, pw, ph, if games_hdr() { FLOATS } else { gnm::gpu::Format::RGBA8 })?);
     let mut laid = LAID.lock();
     let [words, cards] = &mut *laid;
@@ -642,7 +630,7 @@ fn asked(c: &mut Commands, picture: &Arc<Image>) -> Option<Arc<Image>> {
     };
     c.buffers(Access::All, Access::Storage);
     c.barriers();
-    let white = if games_hdr() { crate::gpu::vk::hdr_white() } else { 0.0 };
+    let white = if games_hdr() { crate::picture::hdr_white() } else { 0.0 };
     c.compute(
         &p.pipeline,
         &[entry, words, to.1, part.to_bits(), pw, ph, white.to_bits(), card, at.0 as u32, at.1 as u32, size.0, size.1, card_part.to_bits()],
@@ -675,9 +663,11 @@ struct Pass {
     seen: Vec<(Arc<Image>, gnm::gpu::View, gnm::gpu::Slots)>,
 }
 impl Pass {
-    fn new(what: &'static str, words: &[u32]) -> Option<Pass> {
+    /// (`program`: one of `programs/*.spv`, as it lies in the file.)
+    fn new(what: &'static str, program: &[u8]) -> Option<Pass> {
         let g = core().g;
-        match g.module(words).and_then(|m| g.compute(&m, 0)) {
+        let words: Vec<u32> = program.chunks_exact(4).map(|b| u32::from_le_bytes(b.try_into().unwrap())).collect();
+        match g.module(&words).and_then(|m| g.compute(&m, 0)) {
             Ok(pipeline) => Some(Pass { what, pipeline, out: None, seen: Vec::new() }),
             Err(e) => {
                 crate::warn!("native: no {what}: {e}");
@@ -792,7 +782,7 @@ fn in_format(px: Vec<u8>, f: gnm::gpu::Format) -> Vec<u8> {
     if f != TEN && f != FLOATS {
         return px;
     }
-    let white = crate::gpu::vk::hdr_white();
+    let white = crate::picture::hdr_white();
     let half = |x: f32| -> u16 {
         // (Between 2^-14 and 65504: all there is here, and 0.)
         let b = x.to_bits();
@@ -864,10 +854,10 @@ mod tests {
     fn hdr_and_back() {
         let shades: Vec<u8> = (0..=255u8).flat_map(|v| [v, v, v, 255]).collect();
         for f in [TEN, FLOATS] {
-            let (px, most) = ordinary(&in_format(shades.clone(), f), f, crate::gpu::vk::hdr_white());
+            let (px, most) = ordinary(&in_format(shades.clone(), f), f, crate::picture::hdr_white());
             let off = px.iter().zip(&shades).map(|(a, b)| a.abs_diff(*b)).max().unwrap();
             assert!(off <= 2, "{f:?}: {off} shades off");
-            assert!((most / crate::gpu::vk::hdr_white() - 1.0).abs() < 0.02, "{most} nits");
+            assert!((most / crate::picture::hdr_white() - 1.0).abs() < 0.02, "{most} nits");
         }
     }
 }

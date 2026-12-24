@@ -16,7 +16,6 @@ const DIALOG_INITIALIZED: u32 = 1;
 const DIALOG_RUNNING: u32 = 2;
 const DIALOG_FINISHED: u32 = 3;
 const ERR_NOT_INITIALIZED: i32 = 0x80B8_0003u32 as i32;
-const ERR_NOT_FINISHED: i32 = 0x80B8_0005u32 as i32;
 const ERR_ARG_NULL: i32 = 0x80B8_000Du32 as i32;
 
 static ERROR_DIALOG: AtomicU32 = AtomicU32::new(DIALOG_NONE);
@@ -142,7 +141,7 @@ sysv! {
         if fmt == 1 {
             for c in px.chunks_mut(4) { c.swap(0, 2); } // BGRA -> RGBA
         }
-        let png = crate::gpu::texdump::png(w, h, &px);
+        let png = crate::png::png(w, h, &px);
         if png.len() > dst_size { return 0x8069_0006u32 as i32; } // output buffer too small
         std::ptr::copy_nonoverlapping(png.as_ptr(), dst, png.len());
         if !out.is_null() { *out = png.len() as u32; *out.add(1) = h; }

@@ -23,24 +23,6 @@ fn mem_log() -> bool {
     *ON.get_or_init(|| std::env::var("SOTC_MEM_LOG").is_ok_and(|v| v == "1"))
 }
 
-/// The lazy write-back's work for [start, end) before the memory map is
-/// taken alone (`tune lazy_discard`): an unmap's ranges dropped, a
-/// protection change's read back. Under the map they waited -- for the GPU,
-/// or for another thread's readback holding the write-back state -- with
-/// every lookup of the map behind them (214 ms of 1 ms+ holds in Phalanx's
-/// load, run 20261027-205426); the pass under the map then finds nothing,
-/// or only what appeared meanwhile.
-fn before_map_change(start: u64, end: u64, unmap: bool) {
-    if crate::tune::get(crate::tune::LAZY_DISCARD) == 0 || start >= end || !mem::is_guest(start, end - start) {
-        return;
-    }
-    if unmap {
-        crate::gpu::lazywb::discard(start, end);
-    } else {
-        crate::gpu::lazywb::settle(start, end);
-    }
-}
-
 /// Picks a virtual address for a new mapping following PS4 hint/fixed rules.
 fn choose_addr(st: &MemState, hint: u64, size: u64, align: u64, flags: i32) -> Result<u64, i32> {
     let align = align.max(PAGE);
@@ -66,7 +48,7 @@ fn choose_addr(st: &MemState, hint: u64, size: u64, align: u64, flags: i32) -> R
     let start = if hint >= mem::GUEST_BASE {
         hint
     } else {
-        // (With the native renderer, where the card can see it.)
+        // (Where the card can see it.)
         match crate::native::memory::place(size, align) {
             Ok(a) => return Ok(a),
             Err(from) => from.unwrap_or(mem::MMAP_BASE),
@@ -81,24 +63,8 @@ fn map_common(addr_io: *mut u64, len: u64, prot: i32, flags: i32, kind: VmaKind,
     }
     let len = mem::align_up(len, PAGE);
     let hint = unsafe { *addr_io };
-    // (A fixed mapping replaces what is there - unless it may not overwrite,
-    // when it fails instead: what is there stays, data and all. What it
-    // replaces is unmapped first: its decommits with lookups going on.)
-    // (With the native renderer all at once below: nobody else may get the addresses in between.)
-    if !crate::native::on() && flags & MAP_FIXED != 0 && flags & MAP_NO_OVERWRITE == 0 && hint % PAGE == 0 && mem::is_guest(hint, len) {
-        let tb = std::time::Instant::now();
-        before_map_change(hint, hint + len, true);
-        mem::map_phase(1, tb);
-        let tr = std::time::Instant::now();
-        let mapped = crate::tune::get(crate::tune::LAZY_DISCARD) != 0 && mem::map_read().any_mapped(hint, hint + len);
-        mem::map_phase(0, tr);
-        if mapped {
-            mem::unmap(hint, hint + len);
-        }
-    }
-    let tw = std::time::Instant::now();
+    // (A fixed mapping replaces what is there, unless it may not overwrite, when it fails instead. All at once below: nobody else may get the addresses in between.)
     let mut st = MEM.write();
-    mem::map_phase(0, tw);
     let addr = match choose_addr(&st, hint, len, align, flags) {
         Ok(a) => a,
         Err(e) => return sce(e),
@@ -122,9 +88,7 @@ fn map_common(addr_io: *mut u64, len: u64, prot: i32, flags: i32, kind: VmaKind,
 
 fn flexible(addr_io: *mut u64, len: u64, prot: i32, flags: i32, name: &str) -> i32 {
     {
-        let tr = std::time::Instant::now();
         let st = mem::map_read();
-        mem::map_phase(5, tr);
         if st.flexible_used + mem::align_up(len, PAGE) > FLEXIBLE_TOTAL {
             crate::warn!("flexible memory exhausted ({:#x} used, {:#x} requested)", st.flexible_used, len);
             return sce(ENOMEM);
@@ -144,56 +108,23 @@ struct BatchEntry {
     operation: i32,
 }
 
-/// A batch map entry's protection change (operations 2 and 4), timed by map
-/// phase (`mem::MAP_PHASES`).
-fn batch_protect(e: &BatchEntry) -> i32 {
-    let tb = std::time::Instant::now();
-    before_map_change(e.start, e.start + e.length, false);
-    mem::map_phase(1, tb);
-    let tw = std::time::Instant::now();
-    let mut st = MEM.write();
-    mem::map_phase(0, tw);
-    match st.protect(e.start, e.start + e.length, e.protection as u32) {
-        Ok(()) => 0,
-        Err(_) => sce(EINVAL),
-    }
-}
-
 fn batch_map(entries: *const BatchEntry, n: i32, out: *mut i32, flags: i32) -> i32 {
     let mut done = 0;
     let mut result = 0;
-    // (Slow calls -- 2 ms and more -- logged with their time by map phase
-    // and counted for SOTC_PERF's `map holds/s` line: in riding-speed
-    // streaming the title's job workers spent 10-40 ms of a hitch frame in
-    // this call, single calls up to 17 ms, runs 20261107-201020, -215657.)
-    let t_all = std::time::Instant::now();
-    let c_all = mem::thread_cycles();
-    mem::map_phases_take();
-    mem::map_cpu_take();
-    let mut ops = [0u32; 5];
-    let mut bytes = 0u64;
     for i in 0..n.max(0) as usize {
         let e = unsafe { &*entries.add(i) };
         let mut a = e.start;
         if mem_log() && matches!(e.operation, 1 | 2 | 4) {
             crate::info!("mem: batch operation {} {:#x}+{:#x} prot={:#x}", e.operation, e.start, e.length, e.protection);
         }
-        if let Some(k) = ops.get_mut(e.operation.max(0) as usize) {
-            *k += 1;
-        }
-        bytes += e.length;
         let r = match e.operation {
             0 => map_common(&mut a, e.length, e.protection as i32, flags | MAP_FIXED, VmaKind::Direct, e.offset, 0, "batch"),
             1 => {
-                let tb = std::time::Instant::now();
-                before_map_change(e.start, e.start + e.length, true);
-                mem::map_phase(1, tb);
                 mem::unmap(e.start, e.start + e.length);
                 0
             }
-            2 => batch_protect(e),
+            2 | 4 => MEM.write().protect(e.start, e.start + e.length, e.protection as u32).map_or(sce(EINVAL), |_| 0),
             3 => flexible(&mut a, e.length, e.protection as i32, flags | MAP_FIXED, "batch-flex"),
-            4 => batch_protect(e),
             op => {
                 crate::error!("sceKernelBatchMap: unsupported operation {op}");
                 sce(EINVAL)
@@ -207,50 +138,6 @@ fn batch_map(entries: *const BatchEntry, n: i32, out: *mut i32, flags: i32) -> i
     }
     if !out.is_null() {
         unsafe { *out = done };
-    }
-    let total = t_all.elapsed();
-    if total.as_micros() >= 2000 {
-        use std::sync::atomic::Ordering::Relaxed;
-        let ph = mem::map_phases_take();
-        // (The thread's own CPU in the call: a call that took long on little
-        // CPU waited -- for a lock in the kernel, or for a processor.)
-        let own = mem::thread_cycles().wrapping_sub(c_all);
-        let cpu = mem::map_cpu_take();
-        let s = &mem::SLOW_BATCH_MAPS;
-        s[0].fetch_add(1, Relaxed);
-        s[1].fetch_add(total.as_nanos() as u64, Relaxed);
-        for k in 0..6 {
-            s[2 + k].fetch_add(ph[k], Relaxed);
-        }
-        s[8].fetch_add(own, Relaxed);
-        s[9].fetch_add(cpu[0], Relaxed);
-        s[10].fetch_add(cpu[1], Relaxed);
-        // (The first 200, then 2 a second.)
-        static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-        static BUDGET: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        if N.fetch_add(1, Relaxed) < 200 || mem::log_budget(&BUDGET, 2) {
-            let ms = |ns: u64| ns as f64 / 1e6;
-            let rest = (total.as_nanos() as u64).saturating_sub(ph.iter().sum());
-            crate::info!(
-                "mem: sceKernelBatchMap of {n} entries (map {}, unmap {}, protect {}, flexible {}; {} KiB) took {:.1} ms: waiting for the mappings {:.1}, lazy write-backs and watches {:.1}, decommits {:.1}, commits {:.1}, aliasing checks {:.1}, map-change notes and flexible reads {:.1}, the rest {:.1}; its thread's own CPU {:.1} (in decommits {:.1}, in commits {:.1})",
-                ops[0],
-                ops[1],
-                ops[2] + ops[4],
-                ops[3],
-                bytes >> 10,
-                total.as_secs_f64() * 1e3,
-                ms(ph[0]),
-                ms(ph[1]),
-                ms(ph[2]),
-                ms(ph[3]),
-                ms(ph[4]),
-                ms(ph[5]),
-                ms(rest),
-                mem::ticks_ms(own),
-                mem::ticks_ms(cpu[0]),
-                mem::ticks_ms(cpu[1])
-            );
-        }
     }
     result
 }
@@ -338,7 +225,6 @@ sysv! {
     }
     fn sceKernelReleaseFlexibleMemory(addr: u64, len: u64) -> i32 {
         if mem_log() { crate::info!("mem: flexible release {:#x}+{:#x}", addr, len); }
-        before_map_change(addr, addr + mem::align_up(len, PAGE), true);
         mem::unmap(addr, addr + mem::align_up(len, PAGE));
         0
     }
@@ -350,7 +236,6 @@ sysv! {
     fn sceKernelMunmap(addr: u64, len: u64) -> i32 {
         if addr % PAGE != 0 || len == 0 { return sce(EINVAL); }
         if mem_log() { crate::info!("mem: munmap {:#x}+{:#x}", addr, len); }
-        before_map_change(addr, addr + mem::align_up(len, PAGE), true);
         mem::unmap(addr, addr + mem::align_up(len, PAGE));
         0
     }
@@ -358,7 +243,6 @@ sysv! {
         let start = mem::align_down(addr, PAGE);
         let end = mem::align_up(addr + len, PAGE);
         if mem_log() { crate::info!("mem: mprotect {:#x}+{:#x} prot={:#x}", addr, len, prot); }
-        before_map_change(start, end, false);
         match MEM.write().protect(start, end, prot as u32) { Ok(()) => 0, Err(_) => sce(EINVAL) }
     }
     fn sceKernelMtypeprotect(addr: u64, len: u64, mtype: i32, prot: i32) -> i32 {

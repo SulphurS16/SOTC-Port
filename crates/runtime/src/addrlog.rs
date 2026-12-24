@@ -24,15 +24,11 @@ fn floor() -> Option<u64> {
     *ON.get_or_init(|| std::env::var("SOTC_ADDRLOG").ok().and_then(|v| u64::from_str_radix(v.trim_start_matches("0x"), 16).ok()).filter(|&v| v != 0))
 }
 
-pub fn enabled() -> bool {
-    floor().is_some()
-}
-
 pub fn note(what: &'static str, lo: u64, hi: u64, extra: u64) {
     if !floor().is_some_and(|f| hi > f) {
         return;
     }
-    let flip = crate::gpu::FRAMES.load(std::sync::atomic::Ordering::Relaxed);
+    let flip = crate::picture::FRAMES.load(std::sync::atomic::Ordering::Relaxed);
     let mut g = EVENTS.lock();
     if g.len() >= KEEP {
         g.pop_front();

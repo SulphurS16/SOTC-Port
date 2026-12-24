@@ -250,11 +250,8 @@ fn console_write(fd: i32, data: &[u8]) {
     }
 }
 
-/// One read into guest memory. The OS fails on pages closed to writes
-/// (ERROR_NOACCESS: no fault for our handler to serve), and the title takes a
-/// failed read as data, half loaded (STATUS gap 2). `gpu::os_read` opens them
-/// and keeps them open; what closes them all the same is logged and opened
-/// again here.
+/// One read into the game's memory. The system fails on pages closed to writes (ERROR_NOACCESS: no fault for our handler to serve), and the game takes a failed read as
+/// data, half loaded. The pages the renderer gave back to the system once their pixels were on the card are the ones that are (`native::memory::touched` opens them).
 pub(super) fn guest_read(file: &File, buf: &mut [u8], off: u64) -> std::io::Result<usize> {
     const ERROR_NOACCESS: i32 = 998;
     static LOGGED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -263,7 +260,7 @@ pub(super) fn guest_read(file: &File, buf: &mut [u8], off: u64) -> std::io::Resu
         match file.seek_read(buf, off) {
             Err(e) if e.raw_os_error() == Some(ERROR_NOACCESS) && tries < 16 => {
                 tries += 1;
-                // (Pages of the native renderer's that went back to the system once their pixels were on the card.)
+                // (Pages of the renderer's that went back to the system once their pixels were on the card.)
                 let mut came = false;
                 while closed_page(buf).is_some_and(|p| crate::native::memory::touched(p.0)) {
                     came = true;
@@ -274,7 +271,6 @@ pub(super) fn guest_read(file: &File, buf: &mut [u8], off: u64) -> std::io::Resu
                 if LOGGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 64 {
                     crate::warn!("file read into guest memory {:#x}+{:#x} refused (try {tries}): first closed page {:x?}", buf.as_ptr() as u64, buf.len(), closed_page(buf));
                 }
-                crate::gpu::os_access(buf.as_ptr() as u64, buf.len() as u64);
                 std::thread::yield_now();
             }
             r => return r,
@@ -284,7 +280,6 @@ pub(super) fn guest_read(file: &File, buf: &mut [u8], off: u64) -> std::io::Resu
 
 /// A piece of a file of the port's own, straight to where the title wants it (`hle::libs::files`).
 pub fn read_to_guest(file: &File, path: &str, buf: &mut [u8], off: u64) -> Result<usize, i32> {
-    let _open = crate::gpu::os_read(buf.as_ptr() as u64, buf.len() as u64);
     crate::addrlog::note("file read", buf.as_ptr() as u64, buf.as_ptr() as u64 + buf.len() as u64, off);
     let mut done = 0;
     while done < buf.len() {
@@ -297,13 +292,11 @@ pub fn read_to_guest(file: &File, path: &str, buf: &mut [u8], off: u64) -> Resul
             }
         }
     }
-    crate::gpu::render::note_io(buf.as_ptr() as u64, done as u64);
     Ok(done)
 }
 
 /// The same from memory.
 pub fn copy_to_guest(buf: &mut [u8], from: &[u8]) {
-    let _open = crate::gpu::os_read(buf.as_ptr() as u64, buf.len() as u64);
     crate::addrlog::note("file read", buf.as_ptr() as u64, buf.as_ptr() as u64 + buf.len() as u64, 0);
     buf.copy_from_slice(from);
 }
@@ -343,7 +336,6 @@ pub fn pread_fd(fd: i32, buf: &mut [u8], off: u64) -> Result<usize, i32> {
     let f = get_fd(fd).ok_or(EBADF)?;
     match &f.kind {
         Kind::File { file, .. } => {
-            let _open = crate::gpu::os_read(buf.as_ptr() as u64, buf.len() as u64);
             crate::addrlog::note("file read", buf.as_ptr() as u64, buf.as_ptr() as u64 + buf.len() as u64, off);
             let mut done = 0;
             while done < buf.len() {
@@ -356,7 +348,6 @@ pub fn pread_fd(fd: i32, buf: &mut [u8], off: u64) -> Result<usize, i32> {
                     }
                 }
             }
-            crate::gpu::render::note_io(buf.as_ptr() as u64, done as u64);
             if let Some(s) = TRACE.get_or_init(|| std::env::var("SOTC_TRACE_READS").ok().filter(|s| !s.is_empty())) {
                 if f.path.contains(s.as_str()) {
                     crate::info!("read '{}' at {off:#x} {:#x} bytes: {done:#x}", f.path, buf.len());
@@ -365,13 +356,11 @@ pub fn pread_fd(fd: i32, buf: &mut [u8], off: u64) -> Result<usize, i32> {
             Ok(done)
         }
         Kind::Archive(v) => {
-            let _open = crate::gpu::os_read(buf.as_ptr() as u64, buf.len() as u64);
             crate::addrlog::note("archive read", buf.as_ptr() as u64, buf.as_ptr() as u64 + buf.len() as u64, off);
             let done = v.read_at(buf, off).map_err(|e| {
                 crate::warn!("read of '{}' at {off:#x} ({:#x} bytes) failed: {e}", f.path, buf.len());
                 io_errno(&e)
             })?;
-            crate::gpu::render::note_io(buf.as_ptr() as u64, done as u64);
             if let Some(s) = TRACE.get_or_init(|| std::env::var("SOTC_TRACE_READS").ok().filter(|s| !s.is_empty())) {
                 if f.path.contains(s.as_str()) {
                     crate::info!("read '{}' (served) at {off:#x} {:#x} bytes: {done:#x}", f.path, buf.len());
@@ -407,7 +396,6 @@ pub fn pwrite_fd(fd: i32, data: &[u8], off: Option<u64>) -> Result<usize, i32> {
             }
             let mut pos = f.pos.lock();
             let at = off.unwrap_or(*pos);
-            crate::gpu::os_access(data.as_ptr() as u64, data.len() as u64);
             let mut done = 0;
             while done < data.len() {
                 match file.seek_write(&data[done..], at + done as u64) {

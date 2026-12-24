@@ -11,7 +11,7 @@
 //! Stacks: a fiber runs on a stack of its own (`tune fiber_stacks`, default), the
 //! title's context size committed plus slack, 1 MiB more reserved and committed as
 //! it grows, not on the title's context. Our HLE functions and the exception
-//! dispatch for the renderer's page faults (lazy write-backs, watched blocks) run on
+//! dispatch for the renderer's page faults run on
 //! whatever stack the title is on; the title sizes its job fibers for its own code
 //! (16 KiB), and one overflowed (run 20261024-140538). The title reads its contexts'
 //! addresses and sizes only to name its fibers (sceFiberGetInfo: still its own).

@@ -23,7 +23,7 @@ pub fn focused() -> bool {
     match PRETENDED.load(Relaxed) {
         1 => true,
         2 => false,
-        _ => crate::testrun::no_devices() || crate::gpu::vk::window::in_front(),
+        _ => crate::testrun::no_devices() || crate::window::in_front(),
     }
 }
 pub fn paused() -> bool {

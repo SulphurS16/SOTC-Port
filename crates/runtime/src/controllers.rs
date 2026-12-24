@@ -195,11 +195,6 @@ pub fn state() -> Option<State> {
     n.state.map(|s| State { buttons: s.buttons | tapped, ..s })
 }
 
-/// The same for everybody else.
-pub fn peek() -> Option<State> {
-    NOW.lock().state
-}
-
 /// Whether one is there, and whether it has PlayStation's buttons: the one used last, or the first.
 pub fn connected() -> Option<Kind> {
     let n = NOW.lock();

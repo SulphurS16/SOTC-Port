@@ -1,0 +1,27 @@
+#version 460
+// The picture sharpened by AMD's contrast-adaptive sharpening (FidelityFX CAS, MIT): each point against its four neighbours, strongly where they are alike, hardly where
+// the contrast is high already, so that edges get no rims.
+#extension GL_EXT_samplerless_texture_functions : require
+#extension GL_EXT_nonuniform_qualifier : require
+#extension GL_EXT_shader_image_load_formatted : require
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 0) uniform texture2D images[];
+layout(set = 0, binding = 1) uniform writeonly image2D stores[];
+layout(push_constant) uniform Constants {
+    uint picture, to;
+    ivec2 size;
+    float sharpness; // 0 to 1
+};
+vec3 at(ivec2 p) {
+    return texelFetch(images[picture], clamp(p, ivec2(0), size - 1), 0).rgb;
+}
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(p, size))) return;
+    vec3 e = at(p), b = at(p + ivec2(0, -1)), d = at(p + ivec2(-1, 0)), f = at(p + ivec2(1, 0)), h = at(p + ivec2(0, 1));
+    vec3 least = min(min(min(b, d), min(f, h)), e), most = max(max(max(b, d), max(f, h)), e);
+    vec3 amount = sqrt(clamp(min(least, 1.0 - most) / max(most, 1.0 / 1024.0), 0.0, 1.0));
+    vec3 w = amount * (-1.0 / mix(8.0, 5.0, clamp(sharpness, 0.0, 1.0)));
+    vec3 c = clamp(((b + d + f + h) * w + e) / (1.0 + 4.0 * w), 0.0, 1.0);
+    imageStore(stores[to], p, vec4(c, 1.0));
+}

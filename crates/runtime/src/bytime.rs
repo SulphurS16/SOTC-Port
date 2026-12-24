@@ -76,7 +76,7 @@ static SAMPLES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new
 /// counted. A press held two frames could fall between two samples at high rates and be lost.
 pub fn samples() -> u64 {
     match SAMPLES.load(Relaxed) {
-        0 => crate::gpu::FRAMES.load(Relaxed),
+        0 => crate::picture::FRAMES.load(Relaxed),
         n => n,
     }
 }
@@ -488,13 +488,6 @@ fn exposure_frame() {
     let advance = owed >= 1.0;
     OWED.store((if advance { owed - 1.0 } else { owed }).min(1.0).to_bits(), Relaxed);
     EXPOSURE_HOLD.store(!advance as u32, Relaxed);
-}
-
-/// At the old renderer's flips: the tracker (`pretend track`) and the hold on deleting memory let go (a crash at high rates). `frame`
-/// belongs to the native renderer's, where its other parts mend timing; the old renderer's timing stays as it was.
-pub fn old_frame() {
-    track_frame();
-    flush_frame();
 }
 
 /// At the end of each frame.

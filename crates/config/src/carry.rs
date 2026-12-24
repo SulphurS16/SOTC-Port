@@ -224,7 +224,7 @@ mod tests {
         let old = t.join("SOTC-1.0");
         put(&old.join(program("sotc-launcher")), "");
         put(&old.join(PORTABLE_MARKER), "");
-        put(&old.join("user").join("settings.txt"), "frame_cap = 60\n");
+        put(&old.join("user").join("settings.txt"), "volume = 60\n");
         put(&old.join("user").join("input.txt"), "walk = Alt\n");
         put(&old.join("user").join("saves").join("1").join("CUSA08809").join("sdmemory").join("memory.dat"), "save");
         put(&old.join("user").join("saves").join("trophies-CUSA08809.txt"), "3 1766000000");
@@ -251,7 +251,7 @@ mod tests {
         assert!(p.cache.join("native-pipelines.txt").is_file() && !p.cache.join("native-translations.bin").exists());
         assert!(p.saves().join("trophies-CUSA08809.txt").is_file() && old.join("user").join("saves").join("trophies-CUSA08809.txt").is_file());
         let (s, _) = Settings::load(&p.settings_file());
-        assert_eq!(s.frame_cap, crate::settings::FrameCap::Fps60);
+        assert_eq!(s.volume, 60);
         // (The game files stay in the old folder: named, not copied.)
         assert_eq!(s.game_dir, Some(old.join("user").join("game").join(BASE_DIR)));
         assert_eq!(s.update_dir, Some(old.join("user").join("game").join(UPDATE_DIR)));

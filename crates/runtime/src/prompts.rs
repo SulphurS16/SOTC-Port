@@ -4,39 +4,22 @@
 //! where a PlayStation controller's button is the one the game has it on.
 //!
 //! A pad texture is known by its contents: compared with the archive entries as the title decodes them, captured when pak0 opens (`capture`).
-//! - The native renderer tells of every small texture made of a file (`made`); the pad's get other pixels in their place, and their own back, whenever what is to be shown
-//!   changes (`tend`, once a frame).
-//! - The old renderer asks `substitute` at each sampled-texture lookup, and gets the T# of a picture in runtime-owned guest memory.
+//! The renderer tells of every small texture made of a file (`made`); the pad's get other pixels in their place, and their own back, whenever what is to be shown changes
+//! (`tend`, once a frame).
 
 mod draw;
 
-use crate::gpu::desc::Tsharp;
 use parking_lot::Mutex;
 use sotc_config::bindings::{BTN_CIRCLE, BTN_CROSS, BTN_DOWN, BTN_L1, BTN_L2, BTN_L3, BTN_LEFT, BTN_OPTIONS, BTN_R1, BTN_R2, BTN_R3, BTN_RIGHT, BTN_SQUARE, BTN_TOUCHPAD, BTN_TRIANGLE, BTN_UP};
 use sotc_config::bindings::{Control, Input, Stick};
 use sotc_config::bindings::PadInput;
-use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU32, Ordering};
 use std::sync::{Arc, Weak};
 
 /// The pad textures' archive paths begin so.
 pub const PREFIX: &str = "textures/common/ui/_ps4/ps4_";
-/// The old renderer's pictures: this size, linear RGBA8.
-const SIZE: u32 = 256;
-const CAP_BYTES: u64 = (SIZE * SIZE * 4) as u64;
-/// As many as the guest memory holds (made as needed, kept).
-const SLOTS: u64 = 64;
-
 /// The pad textures as decoded: (name, e.g. "button_cross", bytes).
 static ICONS: Mutex<Vec<(String, Vec<u8>)>> = Mutex::new(Vec::new());
-/// Textures looked at: (base, width, height, dfmt) -> the icon, or none.
-static SEEN: Mutex<Option<HashMap<(u64, u32, u32, u8), Option<usize>>>> = Mutex::new(None);
-/// Key caps made: label -> guest address.
-static CAPS: Mutex<Option<HashMap<String, u64>>> = Mutex::new(None);
-/// The caps' guest memory and the next free slot.
-static POOL: Mutex<(u64, u64)> = Mutex::new((0, 0));
-/// Not all of the game's own pictures are shown now.
-pub static ACTIVE: AtomicBool = AtomicBool::new(false);
 /// The device last used: 0 none yet, 1 pad, 2 keyboard and mouse.
 static DEVICE: AtomicU8 = AtomicU8::new(0);
 
@@ -54,17 +37,6 @@ static TURN: AtomicU32 = AtomicU32::new(1);
 
 fn look() -> Look {
     [Look::Keys, Look::Xbox, Look::PlayStation][LOOK.load(Ordering::Relaxed).min(2) as usize]
-}
-
-/// At start (before the renderer runs): the caps' guest memory.
-pub fn init() {
-    let size = SLOTS * CAP_BYTES;
-    let prot = crate::mem::PROT_CPU_READ | crate::mem::PROT_CPU_WRITE | crate::mem::PROT_GPU_READ;
-    match crate::mem::MEM.write().alloc_internal(size, prot, "key-caps") {
-        Ok(base) => *POOL.lock() = (base, 0),
-        Err(e) => crate::warn!("prompts: no guest memory for key caps ({e:?}): the pad's prompts stay"),
-    }
-    update();
 }
 
 /// A pak0 entry under `PREFIX`, as the title decodes it (`vpak`).
@@ -101,7 +73,6 @@ pub fn update() {
     if LOOK.swap(n, Ordering::Relaxed) != n {
         crate::info!("prompts: {}", ["keys and mouse buttons", "an Xbox controller's buttons", "a PlayStation controller's buttons"][n as usize]);
     }
-    ACTIVE.store(l != Look::PlayStation || PAD_ICONS.iter().any(|i| label_for(i).is_some()), Ordering::Relaxed);
     TURN.fetch_add(1, Ordering::Relaxed);
 }
 
@@ -130,8 +101,6 @@ pub fn picture(icon: &str, n: usize) -> Option<Vec<u8>> {
 pub fn turn() -> u32 {
     TURN.load(Ordering::Relaxed)
 }
-
-// --- The native renderer --------------------------------------------------------------------------------------------------------------
 
 /// The pad's textures it made: which picture, the texture's number, its image, and what it shows (empty: the game's own).
 struct Made {
@@ -193,98 +162,6 @@ pub fn tend(textures: &gnm::textures::Textures) {
     }
     *done = now;
 }
-
-// --- The old renderer -----------------------------------------------------------------------------------------------------------------
-
-/// The T# to sample in place of `t` (a pad prompt while keys are shown).
-pub fn substitute(t: &Tsharp) -> Option<Tsharp> {
-    // (Candidates: square 2D textures of a prompt's sizes.)
-    if t.ty != crate::gpu::desc::T_2D || t.width != t.height || !(64..=512).contains(&t.width) {
-        return None;
-    }
-    let icon = identify(t)?;
-    let name = ICONS.lock().get(icon)?.0.clone();
-    let label = label_for(&name)?;
-    let base = cap(&label)?;
-    Some(Tsharp {
-        base,
-        dfmt: 10,
-        nfmt: if t.nfmt == 9 { 9 } else { 0 },
-        width: SIZE,
-        height: SIZE,
-        depth: 1,
-        pitch: SIZE,
-        dst_sel: t.dst_sel,
-        base_level: 0,
-        last_level: 0,
-        tiling_index: 8,
-        pow2_pad: false,
-        ty: crate::gpu::desc::T_2D,
-        base_array: 0,
-        last_array: 0,
-    })
-}
-
-/// Which pad texture `t` holds (by a 64-byte window of its contents found in
-/// a decoded archive entry), cached by texture.
-fn identify(t: &Tsharp) -> Option<usize> {
-    let key = (t.base, t.width, t.height, t.dfmt);
-    if let Some(r) = SEEN.lock().get_or_insert_with(HashMap::new).get(&key) {
-        return *r;
-    }
-    let r = match_contents(t);
-    if let Some(i) = r {
-        crate::info!("prompts: texture {:#x} {}x{} dfmt {} nfmt {} tiling {} levels {}..{} is the pad's {}", t.base, t.width, t.height, t.dfmt, t.nfmt, t.tiling_index, t.base_level, t.last_level, ICONS.lock()[i].0);
-    } else if std::env::var_os("SOTC_PROMPTS_DEBUG").is_some() {
-        crate::info!("prompts: texture {:#x} {}x{} dfmt {} nfmt {} tiling {} levels {}..{}: no pad texture", t.base, t.width, t.height, t.dfmt, t.nfmt, t.tiling_index, t.base_level, t.last_level);
-    }
-    SEEN.lock().get_or_insert_with(HashMap::new).insert(key, r);
-    r
-}
-
-fn match_contents(t: &Tsharp) -> Option<usize> {
-    let icons = ICONS.lock();
-    if icons.is_empty() {
-        return None;
-    }
-    // (Level 0's first bytes; the pad textures are mostly transparent: a
-    // window with a few non-zero bytes -- 32-bit texels with one channel
-    // set give one in four.)
-    let (bits, _) = crate::gpu::resources::element_bits(t.dfmt);
-    let level0 = (t.width as u64 * t.height as u64 * bits.max(4) as u64 / 8) as usize;
-    if !crate::mem::readable(t.base, level0 as u64) {
-        return None;
-    }
-    let data = unsafe { std::slice::from_raw_parts(t.base as *const u8, level0) };
-    // (Where level 0 sits in the archive entries: found once, by a window
-    // of the first texture of their size class -- 128x128 RGBA8, 64 KiB --
-    // that appears in one; the entries share one header and size. Then the
-    // whole of level 0 is compared: the pad textures share their dark disc,
-    // which a window alone matched in all of them, run 20261101-155623.)
-    let mut delta = DELTA.lock();
-    let d = match *delta {
-        Some(d) => d,
-        None => {
-            if level0 != 65536 {
-                return None;
-            }
-            let at = (0..data.len().saturating_sub(64)).step_by(16).find(|&o| data[o..o + 64].iter().filter(|&&b| b != 0).count() >= 10)?;
-            let window = &data[at..at + 64];
-            let p = icons.iter().find_map(|(_, e)| e.windows(64).position(|w| w == window))?;
-            let d = p as isize - at as isize;
-            *delta = Some(d);
-            d
-        }
-    };
-    if d < 0 {
-        return None;
-    }
-    icons.iter().position(|(_, e)| e.get(d as usize..d as usize + level0) == Some(data))
-}
-
-/// Where a pad texture's data starts in its archive entry, less where it
-/// starts in guest memory (`match_contents`).
-static DELTA: Mutex<Option<isize>> = Mutex::new(None);
 
 /// What a picture shows.
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -374,6 +251,7 @@ const PAD_BUTTONS: [(&str, u32); 17] = [
     ("options", BTN_OPTIONS),
     ("touchpad", BTN_TOUCHPAD),
 ];
+#[cfg(test)]
 const PAD_ICONS: [&str; 17] = {
     let mut l = [""; 17];
     let mut i = 0;
@@ -468,27 +346,6 @@ fn label_for(icon: &str) -> Option<Label> {
         n => button(PAD_BUTTONS.iter().find(|p| p.0 == n)?.1),
     }?;
     Some(short(input))
-}
-
-/// The cap's guest address (drawn the first time).
-fn cap(label: &Label) -> Option<u64> {
-    let key = label.key();
-    if let Some(&a) = CAPS.lock().get_or_insert_with(HashMap::new).get(&key) {
-        return Some(a);
-    }
-    let addr = {
-        let mut p = POOL.lock();
-        if p.0 == 0 || p.1 >= SLOTS {
-            return None;
-        }
-        p.1 += 1;
-        p.0 + (p.1 - 1) * CAP_BYTES
-    };
-    let px = draw::draw(label, SIZE as usize);
-    unsafe { std::ptr::copy_nonoverlapping(px.as_ptr(), addr as *mut u8, px.len()) };
-    crate::info!("prompts: key cap '{key}' drawn at {addr:#x}");
-    CAPS.lock().get_or_insert_with(HashMap::new).insert(key, addr);
-    Some(addr)
 }
 
 #[cfg(test)]

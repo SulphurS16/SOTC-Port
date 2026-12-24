@@ -155,8 +155,7 @@ impl Paths {
     /// What the port makes on the player's disk and can make again, as far as it is there: prepared programs, translations, the console's own folders, logs.
     /// (Each by its name: the folder may hold the settings and the saves too.)
     pub fn made(&self) -> Vec<PathBuf> {
-        const NAMES: [&str; 9] =
-            ["nvcache", "runtime", "trophies", "pipeline-cache.bin", "translation-cache.bin", "analysis-cache.bin", "pipeline-manifest.bin", "pipeline-manifest.built", "running.txt"];
+        const NAMES: [&str; 4] = ["nvcache", "runtime", "trophies", "running.txt"];
         let mut l: Vec<PathBuf> = std::fs::read_dir(&self.cache)
             .into_iter()
             .flatten()
@@ -178,14 +177,10 @@ impl Paths {
     }
 
     /// Where the vendor upscalers' libraries are looked for (DLSS, FSR,
-    /// XeSS: the runtime's `gpu::upscale`): beside the program, then the
+    /// XeSS: the runtime's `upscale`): beside the program, then the
     /// cache folder's (development: `local\upscalers`).
     pub fn upscalers(&self) -> Vec<PathBuf> {
         vec![self.exe_dir.join("upscalers"), self.cache.join("upscalers")]
-    }
-
-    pub fn pipeline_cache(&self) -> PathBuf {
-        self.cache.join("pipeline-cache.bin")
     }
 
     pub fn default_base(&self) -> PathBuf {

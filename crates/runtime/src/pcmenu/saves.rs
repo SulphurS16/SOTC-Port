@@ -49,7 +49,7 @@ pub fn action(id: &str) {
         f(hwnd);
         BUSY.store(false, Ordering::Release);
     });
-    if !crate::gpu::vk::window::run_on_window(run) {
+    if !crate::window::run_on_window(run) {
         BUSY.store(false, Ordering::Release);
     }
 }
@@ -241,6 +241,6 @@ fn import_from(hwnd: isize, src: &Path) {
     );
     if quit {
         crate::info!("PC menu: quitting for the save import");
-        crate::gpu::vk::window::CLOSED.store(true, Ordering::SeqCst);
+        crate::window::CLOSED.store(true, Ordering::SeqCst);
     }
 }

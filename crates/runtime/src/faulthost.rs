@@ -4,11 +4,10 @@
 //! The title's System V leaf functions keep values in the 128 bytes below the
 //! stack pointer. A fault handled inside the process overwrites part of them
 //! on some machines (the exception frame Windows builds on the faulting
-//! thread's stack: the user's Ryzen 9 5900X, slots -56..-128; the laptop's
-//! i7-10750H left them alone), so `exception::red_zone_check` turned block
-//! arming (`cpu_watch`) and the lazy write-back (`lazy_wb`) off there -- their
-//! faults land in title code -- at a price of 14-27% of the frame walking
-//! (LOG 2026-11-14 evening). A debugger hears of a fault before Windows
+//! thread's stack: a Ryzen 9 5900X, slots -56..-128; an i7-10750H left them
+//! alone, `exception::red_zone_check`). The game's code does fault: on pages
+//! of the renderer's that come when they are touched. A debugger hears of a
+//! fault before Windows
 //! builds that frame (another port's finding, its `hosted.rs`), so:
 //!
 //! - this process starts `sotc --fault-host <pid> <mapping>` (hidden, the
@@ -20,8 +19,7 @@
 //!   and lets it go on;
 //! - the trampoline saves the flags, the integer registers and the whole
 //!   extended state (XSAVE), runs this process's own fault logic
-//!   (`exception::handle_guest_av`: cold blocks, lazy write-backs, the
-//!   write-back probe), restores everything and resumes the faulting
+//!   (`exception::answered`), restores everything and resumes the faulting
 //!   instruction with the original RSP -- through a slot just below the red
 //!   zone, so nothing at or above RSP - 128 is ever written;
 //! - a fault that logic does not claim is retried once more and passed on to
@@ -30,7 +28,7 @@
 //! Everything else -- our own threads' faults, breakpoints, other exceptions --
 //! goes to the process's handlers as before. Each redirected fault costs a
 //! debug event (the process stopped while the host answers: tens of
-//! microseconds); the lazy write-back takes ~10 such faults a second.
+//! microseconds); the renderer's are few.
 //! `SOTC_FAULT_HOST=0` never starts the host; `1` starts it where the red
 //! zone is safe too (to test the path).
 
@@ -119,11 +117,6 @@ static TRAMPOLINE_CLAIMED: AtomicU64 = AtomicU64::new(0);
 fn shared() -> Option<&'static Shared> {
     let p = SHARED.load(Ordering::Acquire);
     (p != 0).then(|| unsafe { &*(p as *const Shared) })
-}
-
-/// Whether the host is attached (faults in title code are redirected).
-pub fn active() -> bool {
-    shared().is_some_and(|s| s.attached.load(Ordering::Acquire) != 0)
 }
 
 /// Publishes a code range faults are redirected from (a title module, or a
@@ -241,7 +234,7 @@ unsafe extern "C" {
 extern "win64" fn fault_redirected(rec: *mut Redirect) {
     let r = unsafe { &*rec };
     TRAMPOLINE_RUNS.fetch_add(1, Ordering::Relaxed);
-    if crate::exception::handle_guest_av(r.kind, r.addr, r.rip) {
+    if crate::exception::answered(r.kind, r.addr, r.rip) {
         TRAMPOLINE_CLAIMED.fetch_add(1, Ordering::Relaxed);
         return;
     }
@@ -363,54 +356,6 @@ fn freeze_watch() {
 pub fn stop() {
     if let Some(s) = shared() {
         s.quit.store(1, Ordering::Release);
-    }
-}
-
-/// A report line (with the renderer's reports).
-pub fn report() {
-    let Some(s) = shared() else { return };
-    if s.attached.load(Ordering::Acquire) == 0 {
-        return;
-    }
-    let r = s.redirected.load(Ordering::Relaxed);
-    let ev: Vec<String> = (1..10).filter_map(|k| {
-        let n = s.events[k].load(Ordering::Relaxed);
-        (n > 0).then(|| format!("{}:{n}", ["", "exception", "thread", "process", "thread exit", "process exit", "dll", "dll unload", "debug string", "rip"][k]))
-    }).collect();
-    let exc = s.events[1].load(Ordering::Relaxed);
-    crate::info!(
-        "fault host: {r} faults redirected ({:.1} us each in the host), {} redirects failed, {} passed on; trampoline ran {} ({} claimed); exception events' turnaround {:.1} us on average, longest {:.2} ms, {} over 1 ms ({} of them redirects, the longest {:.2} ms; a redirect's longest GetThreadContext {:.2}, WriteProcessMemory {:.2}, SetThreadContext {:.2} ms); debug events {}",
-        s.redirect_ns.load(Ordering::Relaxed) as f64 / 1e3 / r.max(1) as f64,
-        s.failed.load(Ordering::Relaxed),
-        s.passed.load(Ordering::Relaxed),
-        TRAMPOLINE_RUNS.load(Ordering::Relaxed),
-        TRAMPOLINE_CLAIMED.load(Ordering::Relaxed),
-        s.turn_ns.load(Ordering::Relaxed) as f64 / 1e3 / exc.max(1) as f64,
-        s.turn_max_ns.load(Ordering::Relaxed) as f64 / 1e6,
-        s.turn_slow.load(Ordering::Relaxed),
-        s.turn_slow_redirect.load(Ordering::Relaxed),
-        s.turn_slow_redirect_max_ns.load(Ordering::Relaxed) as f64 / 1e6,
-        s.step_max_ns[0].load(Ordering::Relaxed) as f64 / 1e6,
-        s.step_max_ns[1].load(Ordering::Relaxed) as f64 / 1e6,
-        s.step_max_ns[2].load(Ordering::Relaxed) as f64 / 1e6,
-        ev.join(", ")
-    );
-    let fz: [u64; 3] = std::array::from_fn(|i| FREEZE[i].swap(0, Ordering::Relaxed));
-    if fz[0] > 0 {
-        crate::info!("fault host: freeze watch woke late {} times since the last report ({:.1} ms in all, the longest {:.1} ms)", fz[0], fz[1] as f64 / 1e3, fz[2] as f64 / 1e3);
-    }
-    // (The exceptions passed on: each held the game's threads for a round trip.)
-    let mut kinds: Vec<(usize, u64, u64, u64)> = (0..=OTHERS)
-        .map(|i| (i, s.others[i][0].load(Ordering::Relaxed), s.others[i][1].load(Ordering::Relaxed), s.others[i][2].load(Ordering::Acquire)))
-        .filter(|&(_, _, _, n)| n > 0)
-        .collect();
-    kinds.sort_by(|a, b| b.3.cmp(&a.3));
-    if !kinds.is_empty() {
-        let shown: Vec<String> = kinds
-            .iter()
-            .map(|&(i, page, code, n)| if i == OTHERS { format!("others {n}") } else { format!("{code:#010x}{} at {}: {n}", if page & 1 != 0 { "" } else { " (second chance)" }, crate::sampler::module_offset(page & !0xFFF)) })
-            .collect();
-        crate::info!("fault host: exceptions passed on to the game's handlers by code and code page (module+offset of the page): {}", shown.join(", "));
     }
 }
 

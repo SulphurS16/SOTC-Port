@@ -100,8 +100,6 @@ pub fn choose(h: &Hardware) -> (Vec<(&'static str, String)>, String) {
         _ => "ps4",
     };
     v.extend(crate::presets::sets(level));
-    let driver_latency = h.discrete && matches!(h.gpu_vendor, 0x10de | 0x1002);
-    v.push(("low_latency", if driver_latency { "on" } else { "off" }.into()));
     let display = h.display.map_or("unknown".to_string(), |(w, hh, hz)| format!("{w}x{hh} {hz} Hz"));
     let summary = format!(
         "{} ({}, {} MiB, {}), {} logical processors, {} MiB of memory, display {display}: about {:.0} ms a frame at the heaviest place",

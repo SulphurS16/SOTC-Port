@@ -482,7 +482,7 @@ fn judging(from: mpsc::Receiver<Job>) {
                     Some((px, pw, ph)) => {
                         // (Off this thread: a picture takes some 50 ms to pack.)
                         std::thread::spawn(move || {
-                            if let Err(e) = std::fs::write(&w.file, crate::gpu::texdump::png(pw, ph, &px)) {
+                            if let Err(e) = std::fs::write(&w.file, crate::png::png(pw, ph, &px)) {
                                 crate::warn!("native: watch: {}: {e}", w.file.display());
                             }
                             COUNTS[4].fetch_add(1, Relaxed);

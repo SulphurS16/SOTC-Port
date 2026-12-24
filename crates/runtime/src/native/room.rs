@@ -50,9 +50,6 @@ impl Room {
         }
         self.number
     }
-    pub fn told(&self) -> (usize, f64) {
-        (self.number, self.own)
-    }
 }
 
 /// What the engine takes for a frame by itself, from what was held for it so far: a frame came every `each` milliseconds, `held` of them it was

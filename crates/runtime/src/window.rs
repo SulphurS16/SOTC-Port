@@ -129,11 +129,6 @@ pub fn test_pointer(p: Option<(f32, f32)>, left: bool, right: bool) {
     }
 }
 
-/// Whether a menu with the pointer is open (`pcmenu::pointer`).
-pub fn pointer_mode() -> bool {
-    POINTER_MODE.load(Ordering::Relaxed)
-}
-
 /// Pointer mode on or off (the pad read, at each menu change).
 pub fn set_pointer_mode(on: bool) {
     if POINTER_MODE.swap(on, Ordering::SeqCst) != on {
@@ -159,7 +154,7 @@ pub fn pointer_state() -> (Option<(f32, f32)>, bool, bool) {
     let Some(w) = WINDOW.get() else { return (None, left, right) };
     let mut p = POINT { x: 0, y: 0 };
     let ok = unsafe { GetCursorPos(&mut p) != 0 && ScreenToClient(w.hwnd as HWND, &mut p) != 0 };
-    let ((x0, y0, x1, y1), _) = *super::present::LAST_DST.lock();
+    let ((x0, y0, x1, y1), _) = *crate::picture::LAST.lock();
     if !ok || x1 <= x0 || y1 <= y0 || p.x < x0 || p.y < y0 || p.x >= x1 || p.y >= y1 {
         return (None, left, right);
     }
@@ -202,10 +197,6 @@ pub fn set_exclusive(res: Option<(u32, u32)>, hz: u32) -> Result<(), String> {
 /// The monitor whose display mode was switched (device name, NUL-terminated).
 static SWITCHED: Mutex<Option<Vec<u16>>> = Mutex::new(None);
 
-pub fn get() -> Option<&'static Window> {
-    WINDOW.get()
-}
-
 pub fn key_down(vk: u8) -> bool {
     KEYS[vk as usize].load(Ordering::Relaxed)
 }
@@ -221,7 +212,7 @@ const TAP_FRAMES: u64 = 2;
 
 /// The keys tapped recently, for this pad read.
 pub fn take_pressed() -> [bool; 256] {
-    let now = crate::gpu::FRAMES.load(Ordering::Relaxed);
+    let now = crate::picture::FRAMES.load(Ordering::Relaxed);
     std::array::from_fn(|i| {
         let until = PRESSED[i].load(Ordering::Relaxed);
         until != 0 && now <= until
@@ -346,7 +337,7 @@ pub fn inject_input(vk: Option<u8>, button: Option<u8>, ms: u64) {
 fn set_vk(vk: usize, down: bool) {
     KEYS[vk].store(down, Ordering::Relaxed);
     if down {
-        PRESSED[vk].store(crate::gpu::FRAMES.load(Ordering::Relaxed) + TAP_FRAMES, Ordering::Relaxed);
+        PRESSED[vk].store(crate::picture::FRAMES.load(Ordering::Relaxed) + TAP_FRAMES, Ordering::Relaxed);
     }
     // The generic modifier is down while either side is.
     let generic = match vk {
@@ -697,7 +688,7 @@ fn windowed_client(m: &Monitor) -> (i32, i32) {
 /// the output size, the HUD drawn there).
 pub fn render_size() -> (u32, u32) {
     let (w, h) = output_size();
-    let s = crate::gpu::upscale::render_scale();
+    let s = crate::upscale::render_scale();
     if s >= 0.999 {
         return (w, h);
     }
@@ -1210,47 +1201,4 @@ pub fn create(title: &str) -> Result<&'static Window, String> {
     let (hwnd, hinstance) = rx.recv().map_err(|e| format!("ui thread died: {e}"))??;
     WINDOW.set(Window { hwnd, hinstance }).ok();
     Ok(WINDOW.get().unwrap())
-}
-
-/// A window that is never shown, with a message loop of its own
-/// (`present::headless_present`: a swapchain needs a window); its handle and
-/// the module's. Adapted from another port (docs/PROVENANCE.md).
-pub fn create_hidden() -> Result<(isize, isize), String> {
-    let (tx, rx) = std::sync::mpsc::channel::<Result<(isize, isize), String>>();
-    std::thread::Builder::new()
-        .name("hidden-window".into())
-        .spawn(move || unsafe {
-            crate::log::set_thread_name("hidden-window");
-            let hinst = GetModuleHandleW(std::ptr::null());
-            let class = wide("sotc_hidden");
-            let wc = WNDCLASSEXW {
-                cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
-                style: 0,
-                lpfnWndProc: Some(DefWindowProcW),
-                cbClsExtra: 0,
-                cbWndExtra: 0,
-                hInstance: hinst,
-                hIcon: std::ptr::null_mut(),
-                hCursor: std::ptr::null_mut(),
-                hbrBackground: std::ptr::null_mut(),
-                lpszMenuName: std::ptr::null(),
-                lpszClassName: class.as_ptr(),
-                hIconSm: std::ptr::null_mut(),
-            };
-            RegisterClassExW(&wc);
-            // (A popup without WS_VISIBLE, never shown: nothing appears on the screen
-            // or the taskbar.)
-            let hwnd = CreateWindowExW(WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW, class.as_ptr(), class.as_ptr(), WS_POPUP, 0, 0, 64, 64, std::ptr::null_mut(), std::ptr::null_mut(), hinst, std::ptr::null());
-            if hwnd.is_null() {
-                let _ = tx.send(Err("CreateWindowExW failed".into()));
-                return;
-            }
-            let _ = tx.send(Ok((hwnd as isize, hinst as isize)));
-            let mut msg: MSG = std::mem::zeroed();
-            while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
-                DispatchMessageW(&msg);
-            }
-        })
-        .map_err(|e| format!("hidden window thread: {e}"))?;
-    rx.recv().map_err(|e| format!("hidden window thread died: {e}"))?
 }

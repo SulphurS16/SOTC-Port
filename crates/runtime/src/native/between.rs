@@ -68,7 +68,7 @@ pub fn set(n: u32) {
         particles::set(n > 0);
         crate::info!("native: between: {} pictures between two frames from now on", if n == AUTO { "as many as there is room for".into() } else { n.to_string() });
         // (The window needs more images, or fewer.)
-        crate::gpu::vk::window::RESIZED.store(true, SeqCst);
+        crate::window::RESIZED.store(true, SeqCst);
     }
 }
 pub fn on() -> bool {
@@ -859,7 +859,7 @@ impl Between {
     /// The pictures between a frame and the next: made, and handed to the card. The last one's submission (0: none).
     fn make(&mut self, p: &Plan, next: &Known) -> Result<u64, String> {
         let g = core().g;
-        let size = crate::gpu::vk::window::render_size();
+        let size = crate::window::render_size();
         let from = camera(&p.lists, size).ok_or("no camera in the frame's lists")?;
         let (far, turned) = view::apart(&p.known.camera, &next.camera);
         let wider = (0..2).map(|k| next.sees[k] / p.known.sees[k]).fold((1.0f32, 1.0f32), |a, x| (a.0.min(x), a.1.max(x)));
@@ -1074,7 +1074,7 @@ fn again(kept: &[Kept], picture: u32, l: &mut Vec<Submission>) -> Result<(), Str
             Kept::Commands(s, _) => s.again().ok_or(NOT)?,
             Kept::Anew(f) => {
                 let mut c = core().g.commands()?;
-                crate::gpu::upscale::for_picture(picture, || f(&mut c));
+                crate::upscale::for_picture(picture, || f(&mut c));
                 c.finish()
             }
         });
@@ -1161,7 +1161,7 @@ fn check(lists: &[Tape], kept: &[Kept], picture: &Arc<Image>) -> Result<(), Stri
     };
     taken("a")?;
     let t = std::time::Instant::now();
-    let size = crate::gpu::vk::window::render_size();
+    let size = crate::window::render_size();
     let from = camera(lists, size).ok_or("no camera in the frame's lists")?;
     let m = *MOVED.lock();
     let mut p = Told::new(size, from, view::moved(&from, [m[2], m[3], m[4]], m[0], m[1]));

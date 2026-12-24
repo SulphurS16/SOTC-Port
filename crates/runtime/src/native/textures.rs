@@ -156,8 +156,8 @@ fn over(name: &str) -> Option<([u32; 2], Option<[u32; 4]>)> {
 /// the engine goes on taking it for as large as what it drew (`gnm::textures::Texture::drawn_as`). The engine's own scaling, as its
 /// last step lays the HUD over the picture, finds it as large as the screen then.
 fn larger(name: &str, w: u32, h: u32) -> Option<[u32; 2]> {
-    let (ow, oh) = crate::gpu::vk::window::output_size();
-    (name.starts_with("kRTT_PostProcessFinal") && crate::gpu::upscale::upscaling() && (w, h) == crate::gpu::vk::window::render_size() && ow > w && oh > h).then_some([ow, oh])
+    let (ow, oh) = crate::window::output_size();
+    (name.starts_with("kRTT_PostProcessFinal") && crate::upscale::upscaling() && (w, h) == crate::window::render_size() && ow > w && oh > h).then_some([ow, oh])
 }
 fn set_part(n: u32, part: Option<[u32; 4]>) {
     if let (Some(p), Some(t)) = (part, core().textures.get(n)) {

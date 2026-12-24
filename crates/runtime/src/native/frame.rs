@@ -73,7 +73,7 @@ fn send(m: Message) {
             .stack_size(16 << 20)
             .spawn(move || {
                 crate::log::set_thread_name("frame builder");
-                // (The frame's critical path: above other programs, as the old renderer's command processors.)
+                // (The frame's critical path: above other programs.)
                 #[cfg(windows)]
                 crate::thread::raise_priority();
                 let mut frame = super::between::begin();
@@ -138,7 +138,7 @@ fn show(w: Whole, f: gnm::tape::Frame, between: &mut super::between::Between) {
     if let Some(n) = between.too_late() {
         done(n);
     }
-    let frame = crate::gpu::FRAMES.load(Relaxed) + 1;
+    let frame = crate::picture::FRAMES.load(Relaxed) + 1;
     let Whole { number, last, uploads, picture, entry, buffer, arg } = w;
     let (mut l, lists, kept) = core().build_keeping(uploads, f, last);
     if let Some(s) = between.before() {
@@ -208,8 +208,8 @@ fn show(w: Whole, f: gnm::tape::Frame, between: &mut super::between::Between) {
             MATERIALS.call_once(|| core().space.mirror(card, own, 4 << 20));
         }
     }
-    crate::gpu::FRAMES.store(frame, Relaxed);
-    crate::hle::libs::videoout::native_flip(buffer, arg);
+    crate::picture::FRAMES.store(frame, Relaxed);
+    crate::hle::libs::videoout::flipped(buffer, arg);
     super::latency::settle();
     count(shown);
 }
@@ -334,7 +334,7 @@ pub fn held() -> f64 {
 
 /// The display's own rate.
 pub fn display() -> Option<f64> {
-    match crate::gpu::vk::window::refresh_hz() {
+    match crate::window::refresh_hz() {
         0 => None,
         // (59 Hz and the like are 59.94.)
         hz => Some(if matches!(hz, 59 | 119 | 143 | 239) { (hz + 1) as f64 * 1000.0 / 1001.0 } else { hz as f64 }),
@@ -575,7 +575,7 @@ pub(super) fn save(b: Buffer, w: u32, h: u32, submission: u64, files: Vec<std::p
         for v in s {
             px.extend([(v >> 2) as u8, (v >> 12) as u8, (v >> 22) as u8, 255]);
         }
-        let png = crate::gpu::texdump::png(w, h, &px);
+        let png = crate::png::png(w, h, &px);
         for f in files {
             let tmp = f.with_extension("png.tmp");
             match std::fs::write(&tmp, &png).and_then(|_| std::fs::rename(&tmp, &f)) {

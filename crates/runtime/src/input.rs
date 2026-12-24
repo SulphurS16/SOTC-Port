@@ -181,7 +181,7 @@ pub fn press_ms(names: &str, ms: u64) -> Result<(), String> {
 /// Schedules a press of `names` (joined with '+') for `hold` flips starting
 /// at the next flip.
 pub fn press_now(names: &str, hold: u64) -> Result<(), String> {
-    let flip = crate::gpu::FRAMES.load(std::sync::atomic::Ordering::Relaxed) + 1;
+    let flip = crate::picture::FRAMES.load(std::sync::atomic::Ordering::Relaxed) + 1;
     let mut steps = parse_script(&format!("{flip}:{names}:{}", hold.max(1)))?;
     let mut live = LIVE.lock();
     live.retain(|s| s.flip + s.hold > flip);
@@ -223,7 +223,7 @@ pub fn mash(names: &str, count: u64, every: u64, hold: u64) -> Result<(), String
     if list.is_empty() || count == 0 {
         return Err("mash: expected <buttons,...> <count> [every flips] [hold flips]".into());
     }
-    let flip = crate::gpu::FRAMES.load(std::sync::atomic::Ordering::Relaxed) + 1;
+    let flip = crate::picture::FRAMES.load(std::sync::atomic::Ordering::Relaxed) + 1;
     let (every, hold) = (every.max(1), hold.max(1).min(every.max(1)));
     let mut steps = Vec::new();
     for k in 0..count.min(10_000) {
@@ -367,7 +367,7 @@ pub fn bindings() -> std::sync::Arc<Bindings> {
 /// New bindings from the PC menu: in effect at once, saved to input.txt (not
 /// in safe mode).
 pub fn set_bindings(b: Bindings) {
-    crate::gpu::vk::window::RELEASE_KEY.store(b.release_key as u32, std::sync::atomic::Ordering::Relaxed);
+    crate::window::RELEASE_KEY.store(b.release_key as u32, std::sync::atomic::Ordering::Relaxed);
     if !crate::config::safe_mode() && !crate::testrun::keeps_settings() {
         if let Some(p) = crate::config::try_paths() {
             if let Err(e) = b.save(&p.input_file()) {
@@ -418,7 +418,7 @@ fn loaded() -> &'static Bindings {
             let list: Vec<String> = conflicts.iter().map(|(i, cs)| format!("{} -> {} controls", sotc_config::bindings::input_name(*i), cs.len())).collect();
             crate::info!("input: inputs bound to several controls (all of them act): {}", list.join(", "));
         }
-        crate::gpu::vk::window::RELEASE_KEY.store(s.release_key as u32, std::sync::atomic::Ordering::Relaxed);
+        crate::window::RELEASE_KEY.store(s.release_key as u32, std::sync::atomic::Ordering::Relaxed);
         s
     })
 }
@@ -482,7 +482,7 @@ const DEG_PER_COUNT: f32 = 0.04;
 /// Samples the mouse for one pad read: the right-stick deflection the motion
 /// since the previous read amounts to, and the wheel presses active now.
 fn mouse_sample(s: &Bindings, m: &mut MouseState, in_menu: bool) -> ((f32, f32), bool, bool) {
-    use crate::gpu::vk::window;
+    use crate::window;
     let now = crate::log::elapsed_ms();
     let captured = window::mouse_live();
     let dt = now - m.last;
@@ -562,14 +562,14 @@ fn note_dropped_motion(counts: u64) {
     if now - *last >= 10_000.0 {
         *last = now;
         let n = COUNTS.swap(0, Ordering::Relaxed);
-        crate::info!("mouse: {n} counts of motion dropped (flip {}): the game camera is not updating", crate::gpu::FRAMES.load(Ordering::Relaxed));
+        crate::info!("mouse: {n} counts of motion dropped (flip {}): the game camera is not updating", crate::picture::FRAMES.load(Ordering::Relaxed));
     }
 }
 
 /// `photo`: the photo tools' keys: bit 0 photo mode, 1 free camera, 2
 /// screenshot.
 fn keyboard_mouse(st: &mut PadState, mut photo: u32) {
-    use crate::gpu::vk::window;
+    use crate::window;
     let s = settings();
     // Menus: the title's UI manager has menus open (the main menu, the
     // pause menu and their pages; `title_patches::in_menu`).
@@ -706,9 +706,9 @@ pub fn pad_state() -> PadState {
     let mut photo = 0;
     let pad = gamepad(&mut st, &mut photo);
     // (The device in use, for the button prompts.)
-    crate::prompts::set_device(crate::gpu::vk::window::take_kbm_activity(), pad);
+    crate::prompts::set_device(crate::window::take_kbm_activity(), pad);
     keyboard_mouse(&mut st, photo);
-    scripted(&mut st, crate::gpu::FRAMES.load(std::sync::atomic::Ordering::Relaxed));
+    scripted(&mut st, crate::picture::FRAMES.load(std::sync::atomic::Ordering::Relaxed));
     if st.l2 > 30 {
         st.buttons |= BTN_L2;
     }

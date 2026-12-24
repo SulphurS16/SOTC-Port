@@ -107,7 +107,7 @@ pub fn sleep_us(us: u64) {
         std::thread::yield_now();
     } else {
         SLEEPS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        crate::thread::gated_plain(|| std::thread::sleep(Duration::from_micros(us)));
+        std::thread::sleep(Duration::from_micros(us));
     }
 }
 

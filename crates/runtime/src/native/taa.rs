@@ -1,17 +1,16 @@
 //! The game's temporal anti-aliasing (its compute program `00954d5f512ca7a4`, marked `s_mov_b32 m0, 0xa402ddac`) replaced by a
-//! vendor's upscaler with the native renderer, as `gpu::upscale` does for the old one: at its dispatch the port records the
-//! upscaler in its place (`gnm::context::INSTEAD`), with the images the program would have read and written.
+//! maker's upscaler (`upscale`): at its dispatch the port records the upscaler in its place (`gnm::context::INSTEAD`), with the images the program would have read and written.
 //!
 //! The program finds its T#s through tables in the game's memory (its two user registers point at the first). The analysis the
 //! translator makes (`gcn::analysis`) says where each of its descriptors' words comes from; here the words are read on the
-//! processor, and the last word of each T#, where the native renderer puts its texture's number, names the texture. What the
+//! processor, and the last word of each T#, where the renderer puts its texture's number, names the texture. What the
 //! eleven descriptors are (run 20261222-164110): 1 the lit scene (`kRTT_MainColor`), 4 the exposure (a V# of one record), 5 the
 //! motion vectors (`kRTT_Motion`), 6 the history (`kRTT_TemporalAA_Color_Out_B`), 9 `kRTT_AlphaDofAmount`, 10 the output
 //! (`kRTT_TemporalAA_Color_Out_A`, written); 2 and 3, the depth's stencil and depth, lie in a table the card itself fills (the
 //! view's constants, copied on the card): the main depth is taken by its name instead (`kRTT_MainDepth`, the only one the TAA
-//! reads, as in the old renderer).
+//! reads).
 
-use crate::gpu::upscale::{self, Img, Inputs};
+use crate::upscale::{self, Img, Inputs};
 use gcn::analysis::{Plan, Prov, Ptr};
 use gnm::gpu::{IDENTITY, View, ViewDesc, ViewKind, usage};
 use gnm::textures::Texture;
@@ -74,7 +73,7 @@ fn word(plan: &Plan, i: usize, w: usize, user: &[u32], read: Read) -> Option<u32
     value(plan.resources.get(i)?.dwords.get(w)?, user, read)
 }
 
-/// A texture of the native renderer's: by the number its T#s carry (`Some(n)`) or by its name; render targets, so found once and
+/// A texture of the renderer's: by the number its T#s carry (`Some(n)`) or by its name; render targets, so found once and
 /// checked each time.
 fn texture(core: &gnm::Core, number: Option<u32>, name: &str) -> Option<Arc<Texture>> {
     static SEEN: Mutex<Option<HashMap<String, Arc<Texture>>>> = Mutex::new(None);
@@ -173,7 +172,7 @@ pub fn made_by() -> String {
     match *BY.lock() {
         Some((m, a, b)) => format!("{} from {}x{} to {}x{}", m.vendor_name(), a.0, a.1, b.0, b.1),
         None => {
-            let s = crate::gpu::vk::window::render_size();
+            let s = crate::window::render_size();
             format!("the game's anti-aliasing at {}x{}", s.0, s.1)
         }
     }
@@ -209,7 +208,7 @@ pub fn instead(c: &mut gnm::Context, p: &'static gnm::programs::Program, user: &
         return fail("the scene, the motion vectors or the output not found by their T#s".into());
     };
     let Some(depth) = texture(core, None, "kRTT_MainDepth") else { return fail("no kRTT_MainDepth".into()) };
-    // (The exposure: a V# of one record; the program reads its first float. Bound from 16 bytes below, as the old renderer does.)
+    // (The exposure: a V# of one record; the program reads its first float.)
     let (Some(e0), Some(e1)) = (word(plan, 4, 0, user, &read), word(plan, 4, 1, user, &read)) else { return fail("no exposure".into()) };
     // (A V#'s address: 44 bits, the high twelve in the second word's low bits.)
     let address = e0 as u64 | ((e1 & 0xFFF) as u64) << 32;
@@ -222,7 +221,7 @@ pub fn instead(c: &mut gnm::Context, p: &'static gnm::programs::Program, user: &
     };
     let size = (color.t.width, color.t.height);
     // (Until the vendor's library has started and its context is made, on a thread of its own, the game's own anti-aliasing.)
-    let to = crate::gpu::vk::window::output_size();
+    let to = crate::window::output_size();
     let up = upscale::upscaling() && to.0 > size.0 && to.1 > size.1;
     if !upscale::ready_for(size, if up { to } else { size }) {
         return false;

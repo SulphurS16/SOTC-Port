@@ -4,7 +4,7 @@
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 pub use sotc_config::paths::{Layout, Paths};
-pub use sotc_config::settings::{DisplayMode, Filter, FrameCap, FrameLimit, NewShaders, Scaling, Settings, VSync};
+pub use sotc_config::settings::{DisplayMode, Filter, FrameLimit, Scaling, Settings, VSync};
 
 static PATHS: OnceLock<Paths> = OnceLock::new();
 static SETTINGS: OnceLock<Settings> = OnceLock::new();
@@ -58,7 +58,7 @@ pub fn settings() -> &'static Settings {
     SETTINGS.get_or_init(Settings::default)
 }
 
-/// The native renderer's frame limit the PC menu set (0: settings.txt's; 1: none; 2: the display's; n >= 20: n frames a second).
+/// The frame limit the PC menu set (0: settings.txt's; 1: none; 2: the display's; n >= 20: n frames a second).
 static LIVE_LIMIT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
 pub fn set_frame_limit(l: FrameLimit) {
@@ -69,7 +69,7 @@ pub fn set_frame_limit(l: FrameLimit) {
     }, std::sync::atomic::Ordering::Relaxed);
 }
 
-/// The native renderer's frame limit in force (the PC menu's change, else settings.txt's).
+/// The frame limit in force (the PC menu's change, else settings.txt's).
 pub fn frame_limit() -> FrameLimit {
     match LIVE_LIMIT.load(std::sync::atomic::Ordering::Relaxed) {
         0 => settings().frame_limit,

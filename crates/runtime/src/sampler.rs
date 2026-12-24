@@ -1,5 +1,5 @@
 //! Sampling profiler for host threads (SOTC_SAMPLE=<thread name>[,...], e.g.
-//! `GPU-gfx,GPU-complete`). About every millisecond the thread is suspended, its
+//! `frame builder,crew 0`). About every millisecond the thread is suspended, its
 //! instruction pointer and callers (x64 unwind data of any module) are
 //! recorded, and it is resumed. Every 10 s the functions with the most
 //! samples (self and inclusive) are logged, symbolized from sotc.pdb (and
@@ -44,31 +44,6 @@ static SPIKES: parking_lot::Mutex<Vec<(u64, std::time::Instant, std::time::Insta
 static SPIKE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// Samples kept for spike reports (~4 s at one per millisecond).
 const KEEP: usize = 4096;
-
-/// Whether the sampler runs (spike reports are worth requesting).
-pub fn active() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("SOTC_SAMPLE").is_some())
-}
-
-/// Spike threshold for callers (SOTC_SAMPLE_SPIKE_MS, default 25 ms).
-pub fn spike_threshold() -> std::time::Duration {
-    static T: std::sync::OnceLock<std::time::Duration> = std::sync::OnceLock::new();
-    *T.get_or_init(|| std::time::Duration::from_secs_f64(std::env::var("SOTC_SAMPLE_SPIKE_MS").ok().and_then(|v| v.parse::<f64>().ok()).unwrap_or(25.0) / 1000.0))
-}
-
-/// Requests a report of the samples taken in [t0, t1] (the sampled thread's
-/// slow piece of work).
-pub fn spike(t0: std::time::Instant, t1: std::time::Instant, label: String) {
-    if active() {
-        let mut g = SPIKES.lock();
-        // (The oldest go: every thread's loop has reported them by then.)
-        if g.len() >= 64 {
-            g.remove(0);
-        }
-        g.push((SPIKE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1, t0, t1, label));
-    }
-}
 
 /// The thread's instruction pointer and callers, the thread suspended only
 /// while they are copied out: nothing here may allocate, it may hold the
@@ -250,18 +225,8 @@ pub fn register_current_thread(name: &str) {
     let mut h: HANDLE = std::ptr::null_mut();
     unsafe { DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &mut h, 0, 0, DUPLICATE_SAME_ACCESS) };
     let h = h as usize;
-    let tid = unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() };
     let name = name.to_string();
-    std::thread::Builder::new().name("sampler".into()).spawn(move || run(h as HANDLE, name, tid)).ok();
-}
-
-/// A stack's root frame for samples taken while the sampled thread held
-/// the renderer's memory model (`render::mem_holder`): `profile.py --within
-/// memory_model_held` shows the work done under that lock (its own site
-/// report charges a hold to the line that took it).
-#[inline(never)]
-pub extern "C" fn memory_model_held() -> u64 {
-    std::hint::black_box(0x4D45_4D48_454C_44)
+    std::thread::Builder::new().name("sampler".into()).spawn(move || run(h as HANDLE, name)).ok();
 }
 
 /// [start, end) of sotc.exe in memory.
@@ -279,9 +244,9 @@ fn module_range() -> (u64, u64) {
 /// 20261105-155330).
 static SYMBOLS: parking_lot::Mutex<bool> = parking_lot::Mutex::new(false);
 
-fn run(h: HANDLE, name: String, tid: u32) {
+fn run(h: HANDLE, name: String) {
     if let Some(after) = std::env::var("SOTC_SAMPLE_AFTER").ok().and_then(|v| v.trim().parse::<u64>().ok()) {
-        while crate::gpu::FRAMES.load(std::sync::atomic::Ordering::Relaxed) < after {
+        while crate::picture::FRAMES.load(std::sync::atomic::Ordering::Relaxed) < after {
             std::thread::sleep(std::time::Duration::from_millis(100));
         }
     }
@@ -316,18 +281,11 @@ fn run(h: HANDLE, name: String, tid: u32) {
     };
     loop {
         std::thread::sleep(std::time::Duration::from_millis(1));
-        let mut frames = [0u64; DEPTH + 1];
+        let mut frames = [0u64; DEPTH];
         // SAFETY: `h` is a duplicated handle of a thread other than this one.
-        let Some(mut k) = (unsafe { capture(h, (&mut frames[..DEPTH]).try_into().unwrap()) }) else { break };
+        let Some(k) = (unsafe { capture(h, &mut frames) }) else { break };
         if k == 0 {
             continue;
-        }
-        // (Held the memory model when sampled: the marker frame at the root,
-        // one byte into the function -- `profile.py` looks up callers' frames
-        // a byte back, at their call instruction.)
-        if crate::gpu::render::mem_holder() == tid {
-            frames[k] = memory_model_held as extern "C" fn() -> u64 as usize as u64 + 1;
-            k += 1;
         }
         if recent.len() == KEEP {
             recent.pop_front();

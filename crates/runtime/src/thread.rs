@@ -68,12 +68,6 @@ pub struct GuestThread {
     /// since when (time stamp counter): what a stuck thread is waiting in (`threads` command).
     pub hle_call: AtomicU64,
     pub hle_since: AtomicU64,
-    /// The host thread's handle for `hold_guest_threads` (0: not opened yet;
-    /// kept open, also after the thread exits).
-    pub hold_handle: std::sync::atomic::AtomicUsize,
-    /// In a wait that passes the hold gate on waking (`gated`): a hold need
-    /// not stop the thread.
-    pub gated: AtomicBool,
 }
 
 /// Records entry into HLE function `name`; returns the previous record for `hle_exit`.
@@ -94,33 +88,8 @@ pub fn hle_enter(name: &'static &'static str) -> (u64, u64) {
 #[inline]
 pub fn hle_exit(prev: (u64, u64)) {
     if let Some(t) = current() {
-        if crate::gpu::timeline::on() {
-            hle_span(t);
-        }
         t.hle_call.store(prev.0, Ordering::Relaxed);
         t.hle_since.store(prev.1, Ordering::Relaxed);
-    }
-}
-
-/// While a timeline records: the HLE call ending now on `t`, when long.
-#[cold]
-fn hle_span(t: &GuestThread) {
-    let call = t.hle_call.load(Ordering::Relaxed);
-    if call == 0 {
-        return;
-    }
-    let ticks = unsafe { core::arch::x86_64::_rdtsc() }.wrapping_sub(t.hle_since.load(Ordering::Relaxed));
-    let hz = crate::hle::kernel::time::tsc_hz_or(1_000_000_000);
-    if ticks >= hz / 5000 {
-        // (A fiber's switch away ends when it is switched back to: a pause of
-        // that fiber, not of the thread.)
-        let name = unsafe { *(call as *const &'static str) };
-        if !name.starts_with("sceFiber") {
-            crate::gpu::timeline::guest_call(name, ticks as f64 / hz as f64);
-        }
-    } else {
-        // (What a short call noted is not a later long call's.)
-        crate::gpu::timeline::detail_clear();
     }
 }
 
@@ -150,49 +119,11 @@ pub fn dump_threads(why: &str) {
     crate::info!("{s}");
     crate::hle::kernel::equeue::dump();
     crate::hle::kernel::sync::dump_event_flags();
-    crate::gpu::dump_state();
 }
 
 /// Named host threads (`log::set_thread_name`) and their thread ids: the
 /// kernel's view of them in stall reports (`kernel_view`).
 static HOST_TIDS: Mutex<Vec<(String, u32)>> = Mutex::new(Vec::new());
-
-/// The name of host thread `tid` (`log::set_thread_name`), if it has one.
-pub fn host_thread_name(tid: u32) -> Option<String> {
-    HOST_TIDS.lock().iter().find(|(_, t)| *t == tid).map(|(n, _)| n.clone())
-}
-
-/// CPU time (cycles the thread ran, `QueryThreadCycleTime`: time-stamp
-/// counter ticks, exact where `GetThreadTimes` counts whole 15.6 ms
-/// scheduler ticks) of the host threads whose names (`log::set_thread_name`)
-/// start with each prefix, summed per prefix.
-pub fn host_cpu_by_prefix(prefixes: &[&str]) -> Vec<u64> {
-    use windows_sys::Win32::Foundation::CloseHandle;
-    use windows_sys::Win32::System::Threading::{OpenThread, THREAD_QUERY_LIMITED_INFORMATION};
-    use windows_sys::Win32::System::WindowsProgramming::QueryThreadCycleTime;
-    let mut out = vec![0u64; prefixes.len()];
-    let names = HOST_TIDS.lock().clone();
-    for (name, tid) in names {
-        let hits: Vec<usize> = prefixes.iter().enumerate().filter(|(_, p)| name.starts_with(*p)).map(|(k, _)| k).collect();
-        if hits.is_empty() {
-            continue;
-        }
-        unsafe {
-            let h = OpenThread(THREAD_QUERY_LIMITED_INFORMATION, 0, tid);
-            if h.is_null() {
-                continue;
-            }
-            let mut cycles = 0u64;
-            if QueryThreadCycleTime(h, &mut cycles) != 0 {
-                for i in hits {
-                    out[i] += cycles;
-                }
-            }
-            CloseHandle(h);
-        }
-    }
-    out
-}
 
 /// Every thread of this process, named or not.
 pub fn process_thread_ids() -> Vec<u32> {
@@ -233,13 +164,10 @@ pub fn note_host_thread(name: &str) {
     }
 }
 
-/// The kernel's view of this process (SystemProcessInformation): its hard
-/// and all page faults so far, and per named host thread its state, wait
+/// The kernel's view of this process (SystemProcessInformation): per named host thread its state, wait
 /// reason (`KWAIT_REASON`) and kernel + user time (100 ns units). None when
 /// the query fails.
 pub struct KernelView {
-    pub hard_faults: u32,
-    pub faults: u32,
     pub threads: Vec<(String, u32, u32, u64)>,
 }
 
@@ -277,66 +205,6 @@ fn system_query(class: u32, buf: &mut Vec<u64>) -> Option<usize> {
     }
 }
 
-/// One look at the whole machine (`machine_view`, for `timeline hitch`):
-/// what else used the processors while the title's threads did not run.
-pub struct MachineView {
-    /// Every process: id, image name, cycles so far.
-    pub processes: Vec<(u64, String, u64)>,
-    /// This process's named threads: name, state, wait reason, context
-    /// switches so far.
-    pub threads: Vec<(String, u32, u32, u32)>,
-    /// This process's page faults so far.
-    pub faults: u32,
-    /// Per logical processor: idle, kernel (with idle), user, DPC, interrupt
-    /// time so far (100 ns units).
-    pub cpus: Vec<[u64; 5]>,
-}
-
-/// See `MachineView`; `buf` is kept between calls.
-pub fn machine_view(buf: &mut Vec<u64>) -> Option<MachineView> {
-    system_query(5, buf)?;
-    // (Layouts: `kernel_view`; cycles +0x18, the image name's length +0x38
-    // and buffer +0x40, a thread's context switches +0x40.)
-    let me = unsafe { windows_sys::Win32::System::Threading::GetCurrentProcessId() } as u64;
-    let base = buf.as_ptr() as *const u8;
-    let rd16 = |o: usize| unsafe { std::ptr::read_unaligned(base.add(o) as *const u16) };
-    let rd32 = |o: usize| unsafe { std::ptr::read_unaligned(base.add(o) as *const u32) };
-    let rd64 = |o: usize| unsafe { std::ptr::read_unaligned(base.add(o) as *const u64) };
-    let names = HOST_TIDS.lock().clone();
-    let mut v = MachineView { processes: Vec::with_capacity(512), threads: Vec::new(), faults: 0, cpus: Vec::new() };
-    let mut off = 0usize;
-    loop {
-        let id = rd64(off + 0x50);
-        let len = rd16(off + 0x38) as usize / 2;
-        let p = rd64(off + 0x40) as *const u16;
-        let name = if p.is_null() || len == 0 { "Idle".to_string() } else { String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(p, len) }) };
-        v.processes.push((id, name, rd64(off + 0x18)));
-        if id == me {
-            v.faults = rd32(off + 0x80);
-            for i in 0..rd32(off + 4) as usize {
-                let t = off + 0x100 + i * 0x50;
-                let tid = rd64(t + 0x30) as u32;
-                if let Some((name, _)) = names.iter().find(|(_, id)| *id == tid) {
-                    v.threads.push((name.clone(), rd32(t + 0x44), rd32(t + 0x48), rd32(t + 0x40)));
-                }
-            }
-        }
-        let next = rd32(off) as usize;
-        if next == 0 {
-            break;
-        }
-        off += next;
-    }
-    // (SYSTEM_PROCESSOR_PERFORMANCE_INFORMATION, 0x30 bytes a processor.)
-    let n = system_query(8, buf)? / 0x30;
-    let base = buf.as_ptr() as *const u8;
-    for i in 0..n {
-        let rd = |k: usize| unsafe { std::ptr::read_unaligned(base.add(i * 0x30 + k * 8) as *const u64) };
-        v.cpus.push([rd(0), rd(1), rd(2), rd(3), rd(4)]);
-    }
-    Some(v)
-}
-
 pub fn kernel_view() -> Option<KernelView> {
     // (Every process's entry.)
     let mut buf: Vec<u64> = vec![0; 1 << 17];
@@ -362,7 +230,7 @@ pub fn kernel_view() -> Option<KernelView> {
                     threads.push((name.clone(), rd32(t + 0x44), rd32(t + 0x48), rd64(t) + rd64(t + 8)));
                 }
             }
-            return Some(KernelView { hard_faults: rd32(off + 0x10), faults: rd32(off + 0x80), threads });
+            return Some(KernelView { threads });
         }
         let next = rd32(off) as usize;
         if next == 0 {
@@ -386,7 +254,7 @@ pub fn kernel_state_name(state: u32, reason: u32) -> String {
 /// Every thread's CPU time (user + kernel) since the previous call, or since
 /// it started, in ms per second of wall time, busiest first and summed by
 /// name (`cpu` control command): who shares the cores and the power budget
-/// with the command processors.
+/// with the renderer.
 pub fn cpu_report() {
     use windows_sys::Win32::Foundation::{CloseHandle, FILETIME, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::System::Diagnostics::ToolHelp::{CreateToolhelp32Snapshot, THREADENTRY32, TH32CS_SNAPTHREAD, Thread32First, Thread32Next};
@@ -497,306 +365,6 @@ pub fn spin_until(limit: std::time::Duration, mut done: impl FnMut() -> bool) ->
     }
 }
 
-/// The CPU sets our GPU threads get while the CCD split is on (`dedicate_core`
-/// with `ccd`); empty while it is off.
-static GPU_SETS: parking_lot::Mutex<Vec<u32>> = parking_lot::Mutex::new(Vec::new());
-
-/// The CPU sets of the recording workers' cores (`tune par_cores`), and their
-/// generation: a worker applies them at its next chunk (`place_par_worker`).
-static PAR_SETS: parking_lot::Mutex<Vec<Vec<u32>>> = parking_lot::Mutex::new(Vec::new());
-static PAR_SETS_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-/// Recording worker `k`: on its own core if `tune par_cores` gave it one.
-/// `seen`: the generation it applied last.
-pub fn place_par_worker(k: usize, seen: &mut u64) {
-    let g = PAR_SETS_GEN.load(std::sync::atomic::Ordering::Acquire);
-    if g == *seen {
-        return;
-    }
-    *seen = g;
-    use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadSelectedCpuSets};
-    let s = PAR_SETS.lock().get(k).cloned().unwrap_or_default();
-    unsafe { SetThreadSelectedCpuSets(GetCurrentThread(), if s.is_empty() { std::ptr::null() } else { s.as_ptr() }, s.len() as u32) };
-}
-
-/// The CPU sets of the recorder's and copy thread's core (`tune poll_core`).
-static POLL_SET: parking_lot::Mutex<Vec<u32>> = parking_lot::Mutex::new(Vec::new());
-
-/// The recorder or the copy thread: on `tune poll_core`'s core, if any.
-/// `seen`: the generation it applied last.
-pub fn place_poller(seen: &mut u64) {
-    let g = PAR_SETS_GEN.load(std::sync::atomic::Ordering::Acquire);
-    if g == *seen {
-        return;
-    }
-    *seen = g;
-    use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadSelectedCpuSets};
-    let s = POLL_SET.lock().clone();
-    unsafe { SetThreadSelectedCpuSets(GetCurrentThread(), if s.is_empty() { std::ptr::null() } else { s.as_ptr() }, s.len() as u32) };
-}
-
-/// Our GPU threads (`GPU-*` but the graphics CP, `hrtimer`).
-fn gpu_side(name: &str) -> bool {
-    (name.starts_with("GPU-") && name != "GPU-gfx") || name == "hrtimer"
-}
-
-/// A thread of ours named `name` started (`log::set_thread_name`): with the
-/// CCD split on, a GPU thread joins the graphics CP's cache - threads made
-/// after the split took the process default, the title's side.
-/// Our helper threads for `tune par_helpers`: the prepare thread, the
-/// completion thread and the compute queues' threads.
-fn helper_thread(name: &str) -> bool {
-    name == "GPU-prep" || name == "GPU-complete" || name.starts_with("GPU-acb") || name == "GPU-cservice"
-}
-
-/// The recording workers' cores' sibling logical processors (`tune
-/// par_helpers`; empty: off).
-static HELPER_SET: parking_lot::Mutex<Vec<u32>> = parking_lot::Mutex::new(Vec::new());
-
-pub fn place_by_name(name: &str) {
-    if helper_thread(name) {
-        let sets = HELPER_SET.lock().clone();
-        if !sets.is_empty() {
-            use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadSelectedCpuSets};
-            unsafe { SetThreadSelectedCpuSets(GetCurrentThread(), sets.as_ptr(), sets.len() as u32) };
-            return;
-        }
-    }
-    if !gpu_side(name) {
-        return;
-    }
-    let sets = GPU_SETS.lock().clone();
-    if !sets.is_empty() {
-        use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadSelectedCpuSets};
-        unsafe { SetThreadSelectedCpuSets(GetCurrentThread(), sets.as_ptr(), sets.len() as u32) };
-    }
-}
-
-/// Gives the calling thread physical core `core` alone (`tune gfx_core`):
-/// it prefers that core's first logical processor (`soft`, the default:
-/// confined to it, it starved for seconds while another process's thread
-/// held it, `tune gfx_core_soft`) and the process's other threads run on
-/// every processor but that core's; -1 undoes it. -2 picks the
-/// third of the fastest cores (highest efficiency class: performance cores
-/// on hybrid CPUs; core 0 takes most interrupts), and only when at least 6
-/// logical processors remain for the rest (Falling Bridge on 4 cores / 8
-/// threads: +4.4% fps, the graphics CP's time per frame -20%). Only the
-/// processors the process may run on count. `ccd` (`tune ccd_split`): our
-/// GPU threads (`GPU-*`, `hrtimer`) on the other cores sharing that core's
-/// last-level cache (a CCD on Ryzen), every other thread - the title's
-/// among them - on the cores of the other caches; 1 whenever there are
-/// two caches, -1 when each side has at least 8 logical processors.
-/// Returns what it did.
-pub fn dedicate_core(core: i64, soft: bool, cs_core: i64, ccd: i64) -> String {
-    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
-    use windows_sys::Win32::System::Diagnostics::ToolHelp::{CreateToolhelp32Snapshot, THREADENTRY32, TH32CS_SNAPTHREAD, Thread32First, Thread32Next};
-    use windows_sys::Win32::System::SystemInformation::GetSystemCpuSetInformation;
-    use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetCurrentProcessId, GetCurrentThread, GetCurrentThreadId, OpenThread, SetProcessDefaultCpuSets, SetThreadSelectedCpuSets, THREAD_SET_LIMITED_INFORMATION};
-    // The process's other threads, as they are now (later ones take the
-    // process default); threads `special` picks by name get `cs` instead
-    // when it is not empty.
-    let others = |sets: &[u32], cs: &[u32], special: &dyn Fn(&str) -> bool| -> u32 {
-        let mut n = 0;
-        unsafe {
-            let snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
-            if snap == INVALID_HANDLE_VALUE {
-                return 0;
-            }
-            let (pid, me) = (GetCurrentProcessId(), GetCurrentThreadId());
-            let mut e: THREADENTRY32 = std::mem::zeroed();
-            e.dwSize = std::mem::size_of::<THREADENTRY32>() as u32;
-            let mut ok = Thread32First(snap, &mut e) != 0;
-            while ok {
-                if e.th32OwnerProcessID == pid && e.th32ThreadID != me {
-                    use windows_sys::Win32::System::Threading::{GetThreadDescription, THREAD_QUERY_LIMITED_INFORMATION};
-                    let h = OpenThread(THREAD_SET_LIMITED_INFORMATION | THREAD_QUERY_LIMITED_INFORMATION, 0, e.th32ThreadID);
-                    if !h.is_null() {
-                        let mut use_set = sets;
-                        if !cs.is_empty() {
-                            let mut w: *mut u16 = std::ptr::null_mut();
-                            if GetThreadDescription(h, &mut w) >= 0 && !w.is_null() {
-                                let len = (0..).take_while(|&i| *w.add(i) != 0).count();
-                                let name = String::from_utf16_lossy(std::slice::from_raw_parts(w, len));
-                                windows_sys::Win32::Foundation::LocalFree(w as _);
-                                if special(&name) {
-                                    use_set = cs;
-                                }
-                            }
-                        }
-                        n += (SetThreadSelectedCpuSets(h, if use_set.is_empty() { std::ptr::null() } else { use_set.as_ptr() }, use_set.len() as u32) != 0) as u32;
-                        CloseHandle(h);
-                    }
-                }
-                ok = Thread32Next(snap, &mut e) != 0;
-            }
-            CloseHandle(snap);
-        }
-        n
-    };
-    unsafe {
-        GPU_SETS.lock().clear();
-        if core < 0 && core != -2 {
-            SetThreadSelectedCpuSets(GetCurrentThread(), std::ptr::null(), 0);
-            SetProcessDefaultCpuSets(GetCurrentProcess(), std::ptr::null(), 0);
-            let n = others(&[], &[], &|_| false);
-            return format!("every core shared again ({n} threads)");
-        }
-        let mut len = 0u32;
-        GetSystemCpuSetInformation(std::ptr::null_mut(), 0, &mut len, GetCurrentProcess(), 0);
-        let mut buf = vec![0u64; (len as usize).div_ceil(8)];
-        if GetSystemCpuSetInformation(buf.as_mut_ptr() as _, len, &mut len, GetCurrentProcess(), 0) == 0 {
-            return "GetSystemCpuSetInformation failed".into();
-        }
-        // SYSTEM_CPU_SET_INFORMATION: Size u32, Type u32, then the CpuSet
-        // fields: Id u32 (+8), Group u16, LogicalProcessorIndex u8 (+14),
-        // CoreIndex u8 (+15), LastLevelCacheIndex, NumaNodeIndex,
-        // EfficiencyClass u8 (+18).
-        let bytes = std::slice::from_raw_parts(buf.as_ptr() as *const u8, len as usize);
-        let mut sets: Vec<(u32, u8, u8, u8, u8)> = Vec::new();
-        let mut at = 0usize;
-        // (Only the processors the process may run on: SOTC_CPU_AFFINITY
-        // measures a smaller CPU, and a core outside the mask is no help.)
-        let mask = process_mask();
-        while at + 19 <= bytes.len() {
-            let size = u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap()) as usize;
-            if size < 19 {
-                break;
-            }
-            let id = u32::from_le_bytes(bytes[at + 8..at + 12].try_into().unwrap());
-            let group = u16::from_le_bytes(bytes[at + 12..at + 14].try_into().unwrap());
-            // (id, logical processor, core, efficiency class, last-level cache)
-            if group != 0 || mask >> (bytes[at + 14] & 63) & 1 != 0 {
-                sets.push((id, bytes[at + 14], bytes[at + 15], bytes[at + 18], bytes[at + 16]));
-            }
-            at += size;
-        }
-        let mut cores: Vec<u8> = sets.iter().map(|s| s.2).collect();
-        cores.sort_unstable();
-        cores.dedup();
-        let c = if core == -2 {
-            let best = sets.iter().map(|s| s.3).max().unwrap_or(0);
-            let fast: Vec<u8> = cores.iter().copied().filter(|&c| sets.iter().any(|s| s.2 == c && s.3 == best)).collect();
-            let Some(&c) = fast.get(2.min(fast.len().saturating_sub(1))) else { return "no cores listed".into() };
-            if sets.iter().filter(|s| s.2 != c).count() < 6 {
-                return format!("left to Windows ({} logical processors)", sets.len());
-            }
-            c
-        } else {
-            let Some(&c) = cores.get(core as usize) else { return format!("no core {core} ({} cores)", cores.len()) };
-            c
-        };
-        let mine: Vec<u32> = sets.iter().filter(|s| s.2 == c).map(|s| s.0).collect();
-        // (The compute group's core: given, or the one after the graphics CP's.)
-        let cc = match cs_core {
-            -2 => cores.iter().copied().find(|&x| x > c).or(cores.iter().copied().find(|&x| x != c)),
-            n if n >= 0 => cores.get(n as usize).copied().filter(|&x| x != c),
-            _ => None,
-        };
-        let cs: Vec<u32> = cc.map(|cc| sets.iter().filter(|s| s.2 == cc).map(|s| s.0).collect()).unwrap_or_default();
-        let rest: Vec<u32> = sets.iter().filter(|s| s.2 != c && Some(s.2) != cc).map(|s| s.0).collect();
-        if mine.is_empty() || rest.is_empty() {
-            return format!("core {core}: nothing to split");
-        }
-        // (`ccd`: our GPU threads on the graphics CP's cache's other cores,
-        // everything else on the other caches' cores.)
-        let gpu_threads = |n: &str| gpu_side(n);
-        let cs_threads = |n: &str| n.starts_with("GPU-acb") || n == "GPU-complete";
-        let (rest, cs, split) = match sets.iter().find(|s| s.2 == c).map(|s| s.4) {
-            Some(l) if ccd != 0 => {
-                let near: Vec<u32> = sets.iter().filter(|s| s.4 == l && s.2 != c).map(|s| s.0).collect();
-                let far: Vec<u32> = sets.iter().filter(|s| s.4 != l).map(|s| s.0).collect();
-                let min = if ccd == 1 { 1 } else { 8 };
-                if near.len() < min || far.len() < min { (rest, cs, false) } else { (far, near, true) }
-            }
-            _ => (rest, cs, false),
-        };
-        // (`tune par_cores`, `poll_core`, on one cache: the recording workers
-        // on cores of their own, the last ones -- core 0 takes most
-        // interrupts --, then the threads that poll for work on one core.
-        // Two cores at least stay for the title and the others.)
-        let (mut par_sets, mut poll): (Vec<Vec<u32>>, Vec<u32>) = (Vec::new(), Vec::new());
-        if !split {
-            let mut free: Vec<u8> = cores.iter().rev().copied().filter(|&x| x != c && Some(x) != cc).collect();
-            let auto = cores.len() >= 6;
-            let want_poll = match crate::tune::get(crate::tune::POLL_CORE) {
-                -1 => auto,
-                v => v != 0,
-            } as usize;
-            let par_tune = crate::tune::get(crate::tune::PAR_CORES);
-            let want_par = match par_tune {
-                -1 if auto => crate::gpu::par_workers(),
-                -1 => 0,
-                v => v.max(0) as usize,
-            };
-            // (Two cores at least stay for the title and the others. Four, so
-            // that the workers shared theirs on six cores, was tried on
-            // 2026-11-12: walking at the Shrine and colossi 15 and 14 the
-            // worst frames fell in 5 of 6 comparisons, but riding every leg
-            // got worse -- medians +3 to +15%, worst frames 173 / 138 / 124
-            // against 163 / 100 / 97 ms, stutter time +24%, the CP's own
-            // "queue" stutters: streaming bursts need the workers' cores --
-            // so not kept; LOG 2026-11-12 morning.)
-            let spare = free.len().saturating_sub(2);
-            // (`tune par_soft`: a worker on one logical processor of its core,
-            // the sibling left to the rest: Windows fills idle cores first,
-            // so it is used when the title's threads need it.)
-            let soft = crate::tune::get(crate::tune::PAR_SOFT) != 0;
-            for &x in free.iter().take(want_par.min(spare)) {
-                par_sets.push(sets.iter().filter(|s| s.2 == x).map(|s| s.0).take(if soft { 1 } else { usize::MAX }).collect());
-            }
-            free.drain(..want_par.min(spare));
-            if want_poll != 0 && free.len() > 2 {
-                poll = sets.iter().filter(|s| s.2 == free[0]).map(|s| s.0).collect();
-            }
-        }
-        // (`tune par_helpers`: the workers keep their cores' first logical
-        // processors, our helper threads get the siblings.)
-        let mut helpers: Vec<u32> = Vec::new();
-        if crate::tune::get(crate::tune::PAR_HELPERS) != 0 && crate::tune::get(crate::tune::PAR_SOFT) == 0 {
-            for p in par_sets.iter_mut() {
-                if p.len() > 1 {
-                    helpers.extend(p.drain(1..));
-                }
-            }
-        }
-        let rest: Vec<u32> = rest.into_iter().filter(|id| !poll.contains(id) && !helpers.contains(id) && !par_sets.iter().any(|p| p.contains(id))).collect();
-        *HELPER_SET.lock() = helpers.clone();
-        *POLL_SET.lock() = poll;
-        *PAR_SETS.lock() = par_sets;
-        PAR_SETS_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
-        *GPU_SETS.lock() = if split { cs.clone() } else { Vec::new() };
-        let ok1 = if soft {
-            // Anywhere, preferably there.
-            use windows_sys::Win32::System::Kernel::PROCESSOR_NUMBER;
-            use windows_sys::Win32::System::Threading::SetThreadIdealProcessorEx;
-            // (Its own set of every processor: the process default would
-            // leave that core out for it too.)
-            let lp = sets.iter().find(|s| s.0 == mine[0]).map_or(0, |s| s.1);
-            let all: Vec<u32> = sets.iter().map(|s| s.0).collect();
-            let mut ideal = PROCESSOR_NUMBER { Group: 0, Number: lp, Reserved: 0 };
-            SetThreadSelectedCpuSets(GetCurrentThread(), all.as_ptr(), all.len() as u32) != 0 && SetThreadIdealProcessorEx(GetCurrentThread(), &mut ideal, std::ptr::null_mut()) != 0
-        } else {
-            SetThreadSelectedCpuSets(GetCurrentThread(), mine.as_ptr(), 1) != 0
-        };
-        let ok2 = SetProcessDefaultCpuSets(GetCurrentProcess(), rest.as_ptr(), rest.len() as u32) != 0;
-        let helper_threads = |n: &str| helper_thread(n);
-        let n = if !helpers.is_empty() && cs.is_empty() && !split {
-            others(&rest, &helpers, &helper_threads)
-        } else {
-            others(&rest, &cs, if split { &gpu_threads } else { &cs_threads })
-        };
-        let lps: Vec<u8> = sets.iter().filter(|s| s.2 == c).map(|s| s.1).collect();
-        let cs_lps: Vec<u8> = if split {
-            sets.iter().filter(|s| cs.contains(&s.0)).map(|s| s.1).collect()
-        } else {
-            sets.iter().filter(|s| Some(s.2) == cc).map(|s| s.1).collect()
-        };
-        let what = if split { "our GPU threads" } else { "compute CPs and completion" };
-        let helper_note = if helpers.is_empty() { String::new() } else { format!(" (our helper threads on the workers' siblings, {} sets)", helpers.len()) };
-        format!("the core of logical processors {lps:?} dedicated{}{}: thread {ok1}, process default {ok2}, {n} other threads on the other {} sets{helper_note}", if soft { " (preferred only)" } else { "" }, if cs.is_empty() { String::new() } else { format!(", {what} on {cs_lps:?}") }, rest.len())
-    }
-}
-
 /// The logical processors of processor group 0 the process may run on (its
 /// affinity mask; all bits when it cannot be read).
 pub fn process_mask() -> u64 {
@@ -819,32 +387,21 @@ pub fn logical_processors() -> usize {
     (process_mask().count_ones() as usize).clamp(1, sys)
 }
 
-/// Spin-wait defaults for the logical processors the process has (`tune
-/// copy_spin_us`, `rec_spin_us`, `mutex_spins`, `hrt_spin`; their
-/// environment variables still decide). With 8 or fewer, the copy and
-/// record threads poll 50 us for more work instead of 1 ms, contended guest
-/// mutexes spin 400 pauses instead of 4,000 and the high-resolution timers
-/// only sleep: their spinning took processor time the title's threads and
-/// the graphics CP needed. Falling Bridge uncapped on 4 cores / 8 threads
-/// of this PC (SOTC_CPU_AFFINITY=ff), four A/B runs: +3.4%, +2.7%, +4.2% fps
-/// with the graphics CP on a core of its own, +1.8% without; on 6 cores / 12
-/// threads -1.8% and on all 24 equal (99th percentile frame 22.9 vs 25.0
-/// ms), so larger CPUs keep spinning. Returns the count.
+/// Spin-wait defaults for the logical processors the process has (`tune mutex_spins`, `hrt_spin`; their environment variables still decide). With 8 or fewer, contended guest
+/// mutexes spin 400 pauses instead of 4,000 and the high-resolution timers only sleep: their spinning took processor time the title's threads needed (Falling Bridge uncapped on
+/// 4 cores / 8 threads of this PC, SOTC_CPU_AFFINITY=ff: +2.7 to +4.2 % frames). Returns the count.
 pub fn apply_cpu_budget() -> u32 {
     let n = process_mask().count_ones();
     if n <= 8 {
-        use crate::tune::{COPY_SPIN_US, HRT_SPIN, MUTEX_SPINS, REC_SPIN_US, set_default};
-        set_default(COPY_SPIN_US, 50);
-        set_default(REC_SPIN_US, 50);
+        use crate::tune::{HRT_SPIN, MUTEX_SPINS, set_default};
         set_default(MUTEX_SPINS, 400);
         set_default(HRT_SPIN, 0);
     }
     n
 }
 
-/// Gives the calling host thread above-normal priority: the command
-/// processors, the renderer and its completion thread are the frame's
-/// critical path, while the title's job workers poll their queue lock on
+/// Gives the calling host thread above-normal priority: for the threads a
+/// frame waits for, while the title's job workers poll their queue lock on
 /// every core they get.
 pub fn raise_priority() {
     use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL};
@@ -889,158 +446,9 @@ pub fn reapply_guest_priorities() {
     crate::info!("guest thread priorities: {n} above normal (guest_prio {})", crate::tune::get(crate::tune::GUEST_PRIO));
 }
 
-/// Runs `f` with every other guest thread suspended (each one stopped before
-/// `f` starts), for host writes into guest memory that no guest thread may
-/// run into halfway. `f` must not take locks a guest thread may hold or
-/// allocate (a suspended thread may hold the heap's lock); nothing here
-/// allocates once the first thread is suspended.
-pub fn hold_guest_threads<R>(f: impl FnOnce() -> R) -> R {
-    use windows_sys::Win32::Foundation::CloseHandle;
-    use windows_sys::Win32::System::Diagnostics::Debug::{CONTEXT, GetThreadContext};
-    use windows_sys::Win32::System::Threading::{GetCurrentThreadId, OpenThread, ResumeThread, SuspendThread, THREAD_GET_CONTEXT, THREAD_SUSPEND_RESUME};
-    #[repr(C, align(16))]
-    struct Ctx(CONTEXT);
-    const CONTEXT_CONTROL_AMD64: u32 = 0x0010_0001;
-    let me = unsafe { GetCurrentThreadId() };
-    // (Callers may hold the memory map lock, which a thread being created
-    // may wait for while it holds the thread list: not waited for long.)
-    let Some(list) = THREADS.try_lock_for(std::time::Duration::from_millis(50)) else {
-        static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-        if N.fetch_add(1, Ordering::Relaxed) < 4 {
-            crate::warn!("hold_guest_threads: thread list busy; ran without holding the guest threads");
-        }
-        return f();
-    };
-    let t0 = std::time::Instant::now();
-    let live: Vec<&'static GuestThread> = list.iter().copied().filter(|t| t.exited.try_lock().is_none_or(|e| e.is_none())).filter(|t| matches!(t.host_tid.load(Ordering::SeqCst) as u32, tid if tid != 0 && tid != me)).collect();
-    drop(list);
-    // (`tune hold_gate`: threads blocked in a gated wait are left as they
-    // are -- woken meanwhile, they wait at the gate before running on. The
-    // hold is counted before their marks are read, a waking thread clears
-    // its mark before reading the count: one of the two sees the other.)
-    let gate = crate::tune::get(crate::tune::HOLD_GATE) != 0;
-    if gate {
-        HOLD.fetch_add(1, Ordering::SeqCst);
-    }
-    let mut held: Vec<windows_sys::Win32::Foundation::HANDLE> = Vec::with_capacity(live.len());
-    for t in live {
-        if gate && t.gated.load(Ordering::SeqCst) {
-            HOLDS[4].fetch_add(1, Ordering::Relaxed);
-            continue;
-        }
-        unsafe {
-            // (Opened once per thread: OpenThread and CloseHandle were two of
-            // the five kernel calls per thread of each hold.)
-            let mut h = t.hold_handle.load(Ordering::Acquire) as windows_sys::Win32::Foundation::HANDLE;
-            if h.is_null() {
-                let o = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT, 0, t.host_tid.load(Ordering::SeqCst) as u32);
-                if o.is_null() {
-                    continue;
-                }
-                match t.hold_handle.compare_exchange(0, o as usize, Ordering::AcqRel, Ordering::Acquire) {
-                    Ok(_) => h = o,
-                    Err(other) => {
-                        CloseHandle(o);
-                        h = other as windows_sys::Win32::Foundation::HANDLE;
-                    }
-                }
-            }
-            if SuspendThread(h) == u32::MAX {
-                continue;
-            }
-            held.push(h);
-        }
-    }
-    // (Suspension is asynchronous: reading a context waits for that thread to
-    // stop. All are asked first, so they stop together.)
-    for &h in &held {
-        unsafe {
-            let mut c: Ctx = std::mem::zeroed();
-            c.0.ContextFlags = CONTEXT_CONTROL_AMD64;
-            GetThreadContext(h, &mut c.0);
-        }
-    }
-    let t1 = std::time::Instant::now();
-    let r = f();
-    let t2 = std::time::Instant::now();
-    for h in held {
-        unsafe {
-            ResumeThread(h);
-        }
-    }
-    if gate {
-        let _g = HOLD_LOCK.lock();
-        HOLD.fetch_sub(1, Ordering::SeqCst);
-        HOLD_CV.notify_all();
-    }
-    HOLDS[0].fetch_add(1, Ordering::Relaxed);
-    HOLDS[1].fetch_add((t1 - t0).as_nanos() as u64, Ordering::Relaxed);
-    HOLDS[2].fetch_add((t2 - t1).as_nanos() as u64, Ordering::Relaxed);
-    HOLDS[3].fetch_add(t2.elapsed().as_nanos() as u64, Ordering::Relaxed);
-    r
-}
-
-/// `hold_guest_threads` calls and their time (ns): stopping the threads,
-/// the work while they stood, resuming them; threads left in gated waits
-/// (SOTC_PERF).
-pub static HOLDS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
-
-/// Holds in progress (`hold_guest_threads` with `tune hold_gate`).
-static HOLD: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-static HOLD_LOCK: Mutex<()> = Mutex::new(());
-static HOLD_CV: Condvar = Condvar::new();
-
-/// A blocking wait of the calling guest thread in an HLE function, `f` on
-/// the guard `g` of the object waited on (a condition variable's wait):
-/// marked gated, so a hold (`hold_guest_threads`) does not stop the thread;
-/// woken during one, it waits at the gate -- `g` let go -- before the HLE
-/// function goes on (it may write guest memory next). Stopping every guest
-/// thread took ~1.4-1.9 ms a hold, most of a lazy write-back readback's
-/// time (run 20261031-075417): blocked threads had to be woken to stop.
-pub fn gated<'a, T, R>(g: &mut parking_lot::MutexGuard<'a, T>, f: impl FnOnce(&mut parking_lot::MutexGuard<'a, T>) -> R) -> R {
-    let Some(t) = current().filter(|_| crate::tune::get(crate::tune::HOLD_GATE) != 0) else { return f(g) };
-    t.gated.store(true, Ordering::SeqCst);
-    let r = f(g);
-    t.gated.store(false, Ordering::SeqCst);
-    if HOLD.load(Ordering::SeqCst) != 0 {
-        parking_lot::MutexGuard::unlocked(g, || pass_gate(t));
-    }
-    r
-}
-
-/// `gated` for a wait without a guard (parking, sleeping).
-pub fn gated_plain<R>(f: impl FnOnce() -> R) -> R {
-    let Some(t) = current().filter(|_| crate::tune::get(crate::tune::HOLD_GATE) != 0) else { return f() };
-    t.gated.store(true, Ordering::SeqCst);
-    let r = f();
-    t.gated.store(false, Ordering::SeqCst);
-    if HOLD.load(Ordering::SeqCst) != 0 {
-        pass_gate(t);
-    }
-    r
-}
-
-/// Waits while holds are in progress, marked gated meanwhile.
-fn pass_gate(t: &GuestThread) {
-    loop {
-        t.gated.store(true, Ordering::SeqCst);
-        {
-            let mut g = HOLD_LOCK.lock();
-            while HOLD.load(Ordering::SeqCst) != 0 {
-                HOLD_CV.wait(&mut g);
-            }
-        }
-        t.gated.store(false, Ordering::SeqCst);
-        if HOLD.load(Ordering::SeqCst) == 0 {
-            return;
-        }
-    }
-}
-
-/// The current thread at raised (`raise_priority`) or normal priority.
-pub fn set_raised_priority(raised: bool) {
-    use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_NORMAL};
-    unsafe { SetThreadPriority(GetCurrentThread(), if raised { THREAD_PRIORITY_ABOVE_NORMAL } else { THREAD_PRIORITY_NORMAL }) };
+/// The game's threads: name, the system's number, the cell that names which of our functions each is in.
+pub fn guest_threads() -> Vec<(String, u32, &'static std::sync::atomic::AtomicU64)> {
+    THREADS.lock().iter().map(|t| (t.name(), t.host_tid.load(Ordering::Relaxed) as u32, &t.hle_call)).filter(|t| t.1 != 0).collect()
 }
 
 /// Samples where every guest thread is for `ms` milliseconds (about once a
@@ -1048,20 +456,7 @@ pub fn set_raised_priority(raised: bool) {
 /// the window and its hottest locations: guest code by module offset (64-byte
 /// buckets), otherwise the HLE call it is in. No lock is taken while a thread
 /// is suspended.
-/// Samples every guest thread's location each millisecond for `ms` and logs
-/// the hottest per thread; `starved`: only while the graphics CP waits for
-/// the title's next submission (`gpu::GFX_STARVED`; CPU use stays the
-/// whole window's); `hitch`: only the samples taken during frames longer
-/// than `pacing::long_frame_ms` (`pacing::LONG_FRAMES`) -- what the title's
-/// threads did in its long frames; `gap`: of those, the samples while the
-/// graphics CP waited for the title (`hitch` too): what the title was doing
-/// instead of submitting, with the job workers' guest code over all of them.
-/// The game's threads: name, the system's number, the cell that names which of our functions each is in.
-pub fn guest_threads() -> Vec<(String, u32, &'static std::sync::atomic::AtomicU64)> {
-    THREADS.lock().iter().map(|t| (t.name(), t.host_tid.load(Ordering::Relaxed) as u32, &t.hle_call)).filter(|t| t.1 != 0).collect()
-}
-
-pub fn sample_threads(ms: u64, starved: bool, hitch: bool, gap: bool) {
+pub fn sample_threads(ms: u64) {
     let _ = std::thread::Builder::new().name("sampler".into()).spawn(move || {
         use windows_sys::Win32::System::Diagnostics::Debug::{CONTEXT, GetThreadContext};
         use windows_sys::Win32::System::Threading::{OpenThread, ResumeThread, SuspendThread, THREAD_GET_CONTEXT, THREAD_QUERY_INFORMATION, THREAD_SUSPEND_RESUME};
@@ -1070,10 +465,8 @@ pub fn sample_threads(ms: u64, starved: bool, hitch: bool, gap: bool) {
         const CONTEXT_CONTROL_AMD64: u32 = 0x0010_0001;
         let threads: Vec<(String, u64, &'static GuestThread)> = THREADS.lock().iter().map(|t| (t.name(), t.host_tid.load(Ordering::Relaxed), *t)).filter(|(_, tid, _)| *tid != 0).collect();
         let handles: Vec<_> = threads.iter().map(|(_, tid, _)| unsafe { OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION, 0, *tid as u32) }).collect();
-        // (Location, HLE call, sampling round; `round_at`: each round's time.)
-        let mut samples: Vec<Vec<(u64, u64, u32)>> = vec![Vec::new(); threads.len()];
-        let mut round_at: Vec<std::time::Instant> = Vec::new();
-        let mut round_gap: Vec<bool> = Vec::new();
+        // (Location, HLE call.)
+        let mut samples: Vec<Vec<(u64, u64)>> = vec![Vec::new(); threads.len()];
         // CPU time (user + kernel, 100 ns units) of each thread.
         let cpu = |h: windows_sys::Win32::Foundation::HANDLE| -> u64 {
             use windows_sys::Win32::Foundation::FILETIME;
@@ -1088,17 +481,7 @@ pub fn sample_threads(ms: u64, starved: bool, hitch: bool, gap: bool) {
         let cpu0: Vec<u64> = handles.iter().map(|&h| cpu(h)).collect();
         let t0 = std::time::Instant::now();
         let end = t0 + std::time::Duration::from_millis(ms);
-        let mut rounds = (0u64, 0u64);
         while std::time::Instant::now() < end {
-            rounds.0 += 1;
-            if starved && !crate::gpu::GFX_STARVED.load(Ordering::Relaxed) {
-                std::thread::sleep(std::time::Duration::from_millis(1));
-                continue;
-            }
-            rounds.1 += 1;
-            let round = round_at.len() as u32;
-            round_at.push(std::time::Instant::now());
-            round_gap.push(crate::gpu::GFX_STARVED.load(Ordering::Relaxed));
             for (k, &h) in handles.iter().enumerate() {
                 if h.is_null() {
                     continue;
@@ -1113,7 +496,7 @@ pub fn sample_threads(ms: u64, starved: bool, hitch: bool, gap: bool) {
                     let call = threads[k].2.hle_call.load(Ordering::Relaxed);
                     ResumeThread(h);
                     if ok {
-                        samples[k].push((c.0.Rip, call, round));
+                        samples[k].push((c.0.Rip, call));
                     }
                 }
             }
@@ -1126,19 +509,7 @@ pub fn sample_threads(ms: u64, starved: bool, hitch: bool, gap: bool) {
                 unsafe { windows_sys::Win32::Foundation::CloseHandle(h) };
             }
         }
-        let mut s = format!("thread samples over {ms} ms (CPU use of the window; {:.0}% in all){}", busy.iter().sum::<f64>(), if starved { format!(", only while the graphics CP waited for a submission: {} of {} rounds", rounds.1, rounds.0) } else { String::new() });
-        if hitch {
-            // (The rounds inside a long frame, the frames that began or ended
-            // in the window.)
-            let spans: Vec<(std::time::Instant, std::time::Instant)> = crate::pacing::LONG_FRAMES.lock().iter().copied().filter(|&(a, b)| b >= t0 && a <= end).collect();
-            let inside: Vec<bool> = round_at.iter().zip(&round_gap).map(|(&t, &g)| (g || !gap) && spans.iter().any(|&(a, b)| a <= t && t <= b)).collect();
-            for v in samples.iter_mut() {
-                v.retain(|&(_, _, r)| inside[r as usize]);
-            }
-            let total: f64 = spans.iter().map(|&(a, b)| (b - a).as_secs_f64()).sum();
-            s.push_str(&format!(", only during the {} frames over {:.0} ms in it ({:.1} s, {} of {} rounds)", spans.len(), crate::pacing::long_frame_ms(), total, inside.iter().filter(|&&x| x).count(), inside.len()));
-        }
-        s.push(':');
+        let mut s = format!("thread samples over {ms} ms (CPU use of the window; {:.0}% in all):", busy.iter().sum::<f64>());
         // (Host locations as module+offset: `sotc.exe+0x..` symbolizes with
         // llvm-symbolizer at 0x140000000 + offset.)
         let module_of = |rip: u64| -> String {
@@ -1154,39 +525,12 @@ pub fn sample_threads(ms: u64, starved: bool, hitch: bool, gap: bool) {
                 format!("{name}+{:#x}", rip - m as u64)
             }
         };
-        if gap {
-            // (The job workers together: guest code in 256-byte buckets, and
-            // what they were in otherwise.)
-            let mut hist: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
-            let mut n = 0usize;
-            for (k, (name, _, _)) in threads.iter().enumerate() {
-                if !name.contains("JobWorker") {
-                    continue;
-                }
-                for &(rip, call, _) in &samples[k] {
-                    n += 1;
-                    let what = if crate::mem::is_guest(rip, 1) {
-                        crate::loader::describe_addr(rip & !0xFF)
-                    } else if call != 0 {
-                        format!("HLE {}", unsafe { *(call as *const &'static str) })
-                    } else {
-                        "host".to_string()
-                    };
-                    *hist.entry(what).or_default() += 1;
-                }
-            }
-            let mut v: Vec<(String, usize)> = hist.into_iter().collect();
-            v.sort_by(|a, b| b.1.cmp(&a.1));
-            let top: Vec<String> = v.iter().take(40).map(|(w, c)| format!("{w} {:.1}%", *c as f64 * 100.0 / n.max(1) as f64)).collect();
-            s.push_str(&format!("
-  job workers together ({n} samples): {}", top.join(", ")));
-        }
         for (k, (name, _, _)) in threads.iter().enumerate() {
             let n = samples[k].len().max(1);
             let mut hist: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
             let mut host: std::collections::HashMap<u64, usize> = std::collections::HashMap::new();
             let mut kinds = [0usize; 3];
-            for &(rip, call, _) in &samples[k] {
+            for &(rip, call) in &samples[k] {
                 let what = if crate::mem::is_guest(rip, 1) {
                     kinds[0] += 1;
                     crate::loader::describe_addr(rip & !0x3F)
@@ -1267,8 +611,6 @@ pub fn new_thread(name: &str, entry: u64, arg: u64, stack_size: u64, priority: i
         host_tid: AtomicU64::new(0),
         hle_call: AtomicU64::new(0),
         hle_since: AtomicU64::new(0),
-        hold_handle: std::sync::atomic::AtomicUsize::new(0),
-        gated: AtomicBool::new(false),
     }));
     let tp = crate::tls::alloc_thread_area(t.handle());
     t.tp.store(tp, Ordering::SeqCst);
@@ -1407,160 +749,5 @@ mod tests {
         assert_eq!(fcw, 0x037F);
         let tiny = std::hint::black_box(1e-30f32);
         assert_eq!(std::hint::black_box(tiny * 1e-10f32), 0.0);
-    }
-}
-
-/// What hung the harvest lock (LOG 2026-11-11 late evening): parking_lot parks
-/// and unparks through a global table of bucket locks; a thread suspended
-/// while it holds one (its own mutex's park or unpark) blocks every thread
-/// that then parks or unparks on any lock hashing to that bucket -- the
-/// suspending thread too, until it resumes the threads it suspended. Stress
-/// tests (`cargo test --release -p sotc --bin sotc hold_ -- --ignored
-/// --nocapture`): "guest" threads contend on mutexes in its bucket, two "GPU" threads
-/// take a harvest-like lock, a holder suspends the guests and takes that lock
-/// -- parking inside the hold (the old `lazywb::install`), or spinning and
-/// letting go only after the guests run again (`mem::harvest_lock_spin`).
-#[cfg(test)]
-mod hold_tests {
-    use std::os::windows::io::AsRawHandle;
-    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::*};
-    use std::sync::Arc;
-    use windows_sys::Win32::System::Diagnostics::Debug::{CONTEXT, GetThreadContext};
-    use windows_sys::Win32::System::Threading::{ResumeThread, SuspendThread};
-
-    static H_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
-
-    #[repr(C, align(16))]
-    struct Ctx(CONTEXT);
-
-    /// Holds made before the holder made no progress for 2 s (None: all done).
-    /// The guests' mutexes are chosen to share `H_LOCK`'s parking_lot bucket
-    /// (parking_lot_core 0.9: the key times 0x9E3779B97F4A7C15, its top bits;
-    /// the same top 10 bits share a bucket in every table up to 1,024
-    /// buckets), as a game session whose job mutex happens to does; held long
-    /// enough that their waiters park.
-    fn run(old: bool, holds: u64) -> Option<u64> {
-        let stop = Arc::new(AtomicBool::new(false));
-        let top = |k: usize| k.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> (64 - 10);
-        let hkey = top(&H_LOCK as *const _ as usize);
-        let pool: &'static [parking_lot::Mutex<()>] = Box::leak((0..1 << 16).map(|_| parking_lot::Mutex::new(())).collect::<Vec<_>>().into_boxed_slice());
-        let ms: Arc<Vec<&'static parking_lot::Mutex<()>>> = Arc::new(pool.iter().filter(|m| top(*m as *const _ as usize) == hkey).take(6).collect());
-        assert!(!ms.is_empty());
-        let mut guests = Vec::new();
-        for t in 0..12u64 {
-            let (stop, ms) = (stop.clone(), ms.clone());
-            guests.push(std::thread::spawn(move || {
-                let mut x = t * 7919 + 1;
-                while !stop.load(Relaxed) {
-                    x ^= x << 13;
-                    x ^= x >> 7;
-                    x ^= x << 17;
-                    let g = ms[(x % ms.len() as u64) as usize].lock();
-                    for _ in 0..500 {
-                        std::hint::spin_loop();
-                    }
-                    drop(g);
-                }
-            }));
-        }
-        let mut gpus = Vec::new();
-        for _ in 0..2 {
-            let stop = stop.clone();
-            gpus.push(std::thread::spawn(move || {
-                while !stop.load(Relaxed) {
-                    let g = H_LOCK.lock();
-                    for _ in 0..3000 {
-                        std::hint::spin_loop();
-                    }
-                    drop(g);
-                    for _ in 0..1000 {
-                        std::hint::spin_loop();
-                    }
-                }
-            }));
-        }
-        let handles: Arc<Vec<usize>> = Arc::new(guests.iter().map(|j| j.as_raw_handle() as usize).collect());
-        let progress = Arc::new(AtomicU64::new(0));
-        let holder = {
-            let (stop, handles, progress) = (stop.clone(), handles.clone(), progress.clone());
-            std::thread::spawn(move || {
-                for _ in 0..holds {
-                    if stop.load(Relaxed) {
-                        break;
-                    }
-                    for &h in handles.iter() {
-                        unsafe { SuspendThread(h as _) };
-                    }
-                    for &h in handles.iter() {
-                        let mut c: Ctx = unsafe { std::mem::zeroed() };
-                        c.0.ContextFlags = 0x0010_0001;
-                        unsafe { GetThreadContext(h as _, &mut c.0) };
-                    }
-                    let kept = if old {
-                        drop(H_LOCK.try_lock_for(std::time::Duration::from_millis(250)));
-                        None
-                    } else {
-                        let t0 = std::time::Instant::now();
-                        loop {
-                            if let Some(g) = H_LOCK.try_lock() {
-                                break Some(g);
-                            }
-                            if t0.elapsed() >= std::time::Duration::from_millis(50) {
-                                break None;
-                            }
-                            std::thread::yield_now();
-                        }
-                    };
-                    for &h in handles.iter() {
-                        unsafe { ResumeThread(h as _) };
-                    }
-                    drop(kept);
-                    progress.fetch_add(1, Relaxed);
-                }
-            })
-        };
-        let (mut last, mut since, mut stuck) = (u64::MAX, std::time::Instant::now(), None);
-        while !holder.is_finished() {
-            std::thread::sleep(std::time::Duration::from_millis(20));
-            let p = progress.load(Relaxed);
-            if p != last {
-                (last, since) = (p, std::time::Instant::now());
-            } else if since.elapsed() > std::time::Duration::from_secs(2) {
-                stuck = Some(p);
-                break;
-            }
-        }
-        stop.store(true, Relaxed);
-        // (A stuck holder waits for a guest it suspended: resumed here.)
-        if stuck.is_some() {
-            for &h in handles.iter() {
-                loop {
-                    let c = unsafe { ResumeThread(h as _) };
-                    if c == u32::MAX || c <= 1 {
-                        break;
-                    }
-                }
-            }
-        }
-        holder.join().unwrap();
-        for j in guests.into_iter().chain(gpus) {
-            j.join().unwrap();
-        }
-        stuck
-    }
-
-    #[test]
-    #[ignore]
-    fn hold_parking_inside_hangs() {
-        let r = run(true, 20_000);
-        eprintln!("parking inside the hold: {}", r.map_or("no hang in 20,000 holds".to_string(), |n| format!("hung after {n} holds")));
-    }
-
-    #[test]
-    #[ignore]
-    fn hold_spinning_inside_does_not_hang() {
-        let r = run(false, 20_000);
-        eprintln!("spinning inside the hold: {}", r.map_or("no hang in 20,000 holds".to_string(), |n| format!("hung after {n} holds")));
-        assert!(r.is_none());
     }
 }

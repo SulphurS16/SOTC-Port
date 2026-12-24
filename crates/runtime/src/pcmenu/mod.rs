@@ -293,7 +293,7 @@ fn build() -> Menu {
         &vals(&[("windowed", "Windowed"), ("borderless", "Borderless"), ("fullscreen", "Full Screen")]),
         Effect::Now,
     ));
-    let there = crate::gpu::vk::window::monitors();
+    let there = crate::window::monitors();
     if there.len() > 1 {
         let mut v = vals(&[("primary", "Main")]);
         v.extend(there);
@@ -320,7 +320,7 @@ fn build() -> Menu {
         &rr,
         Effect::Restart,
     ));
-    let most = sotc_config::settings::render_scale_max(crate::gpu::vk::window::display_height());
+    let most = sotc_config::settings::render_scale_max(crate::window::display_height());
     if most > 100 {
         let v: Vec<(String, String)> = (100..=200).step_by(25).filter(|n| *n <= most.next_multiple_of(25)).map(|n| (n.to_string(), format!("{n}%"))).collect();
         let v = with_current(v, cur(&b, "render_scale").as_deref());
@@ -341,50 +341,40 @@ fn build() -> Menu {
         &aspects,
         Effect::Restart,
     ));
-    if crate::native::on() {
-        // (The native renderer: the game runs unlocked and keeps its speed at any rate; the port holds the limit.)
-        let lim = vals(&[
-            ("display", "Display"),
-            ("none", "None"),
-            ("30", "30"),
-            ("60", "60"),
-            ("90", "90"),
-            ("120", "120"),
-            ("144", "144"),
-            ("165", "165"),
-            ("240", "240"),
-        ]);
-        let lim = with_current(lim, cur(&b, "frame_limit").as_deref());
-        pc.push(b.choice(
-            "frame_limit",
-            "Frame Rate Limit",
-            Some("The most frames a second the game draws: the display's refresh rate, none, or a number (settings.txt takes any from 20 to 1000). The game keeps its speed at every rate."),
-            &lim,
-            Effect::Now,
-        ));
-        pc.push(b.choice(
-            "in_between_frames",
-            "In-Between Frames",
-            Some("Between two frames of the game's the scene is drawn again for moments on the way from one to the next, as many as the display and the graphics card have room for. Smoother motion where the processor holds the frame rate back; the controls feel as before."),
-            &vals(&[("off", "Off"), ("on", "On")]),
-            Effect::Now,
-        ));
-        pc.push(b.choice(
-            "perf_overlay",
-            "Performance Overlay",
-            Some("Frames a second, the 1 % low (the rate of the slowest frames), the frame time and the load of the processor and the graphics card, in the top left corner."),
-            &vals(&[("off", "Off"), ("on", "On")]),
-            Effect::Now,
-        ));
-    } else {
-        pc.push(b.choice(
-            "frame_cap",
-            "Frame Rate",
-            Some("The game's own frame-rate modes: 30, 60 (as on a PS4 Pro) or unlocked. The game keeps real-time speed in each."),
-            &vals(&[("game", "30"), ("60", "60"), ("off", "Unlocked")]),
-            Effect::Now,
-        ));
-    }
+    // (The game runs unlocked and keeps its speed at any rate; the port holds the limit.)
+    let lim = vals(&[
+        ("display", "Display"),
+        ("none", "None"),
+        ("30", "30"),
+        ("60", "60"),
+        ("90", "90"),
+        ("120", "120"),
+        ("144", "144"),
+        ("165", "165"),
+        ("240", "240"),
+    ]);
+    let lim = with_current(lim, cur(&b, "frame_limit").as_deref());
+    pc.push(b.choice(
+        "frame_limit",
+        "Frame Rate Limit",
+        Some("The most frames a second the game draws: the display's refresh rate, none, or a number (settings.txt takes any from 20 to 1000). The game keeps its speed at every rate."),
+        &lim,
+        Effect::Now,
+    ));
+    pc.push(b.choice(
+        "in_between_frames",
+        "In-Between Frames",
+        Some("Between two frames of the game's the scene is drawn again for moments on the way from one to the next, as many as the display and the graphics card have room for. Smoother motion where the processor holds the frame rate back; the controls feel as before."),
+        &vals(&[("off", "Off"), ("on", "On")]),
+        Effect::Now,
+    ));
+    pc.push(b.choice(
+        "perf_overlay",
+        "Performance Overlay",
+        Some("Frames a second, the 1 % low (the rate of the slowest frames), the frame time and the load of the processor and the graphics card, in the top left corner."),
+        &vals(&[("off", "Off"), ("on", "On")]),
+        Effect::Now,
+    ));
     pc.push(b.choice(
         "vsync",
         "V-Sync",
@@ -423,7 +413,7 @@ fn build() -> Menu {
     let mut missing = Vec::new();
     let aa: Vec<(String, String)> = AntiAliasing::ALL
         .iter()
-        .filter(|a| match crate::gpu::upscale::available(crate::gpu::upscale::Method::from_setting(**a)) {
+        .filter(|a| match crate::upscale::available(crate::upscale::Method::from_setting(**a)) {
             Ok(()) => true,
             Err(why) => {
                 missing.push(why);
@@ -475,38 +465,36 @@ fn build() -> Menu {
         &fov,
         Effect::Now,
     ));
-    if crate::native::on() {
-        let v: Vec<(String, String)> = CAMERA_DISTANCE.step_by(10).map(|n| (n.to_string(), format!("{n}%"))).collect();
-        let v = with_current(v, cur(&b, "camera_distance").as_deref());
-        pc.push(b.choice("camera_distance", "Camera Distance", Some("How far the camera stands off Wander and Agro, in percent of the game's own. Rocks and walls push it nearer as always."), &v, Effect::Now));
-        let sizes = |b: &Builder, id: &str| {
-            let v: Vec<(String, String)> = (60..=150).step_by(10).map(|n| (n.to_string(), format!("{n}%"))).collect();
-            with_current(v, cur(b, id).as_deref())
-        };
-        let v = sizes(&b, "hud_size");
-        pc.push(b.choice("hud_size", "HUD Size", Some("How large the display of strength, stamina and weapons and the hints are while playing."), &v, Effect::Now));
-        let v = sizes(&b, "menu_size");
-        pc.push(b.choice("menu_size", "Menu Size", Some("How large menus, the map and texts are."), &v, Effect::Now));
-        let v: Vec<(String, String)> = (0..=EDGE_MAX).map(|n| (n.to_string(), format!("{n}%"))).collect();
-        pc.push(b.choice("edge_distance", "Distance from the Edges", Some("How far the HUD and the menus stay from the picture's edges, for televisions that cut them off or to have them nearer to the middle."), &v, Effect::Now));
-        let (w, h) = crate::gpu::vk::window::output_size();
-        if w * 9 > h * 16 + h / 4 || w * 9 + h / 4 < h * 16 {
-            pc.push(b.choice(
-                "hud_width",
-                "HUD Width",
-                Some("On screens of another shape than 16:9: whether the HUD stands where the menus are, or at the sides of a wider picture."),
-                &vals(&[("16:9", "16:9"), ("21:9", "21:9"), ("full", "Full")]),
-                Effect::Now,
-            ));
-        }
+    let v: Vec<(String, String)> = CAMERA_DISTANCE.step_by(10).map(|n| (n.to_string(), format!("{n}%"))).collect();
+    let v = with_current(v, cur(&b, "camera_distance").as_deref());
+    pc.push(b.choice("camera_distance", "Camera Distance", Some("How far the camera stands off Wander and Agro, in percent of the game's own. Rocks and walls push it nearer as always."), &v, Effect::Now));
+    let sizes = |b: &Builder, id: &str| {
+        let v: Vec<(String, String)> = (60..=150).step_by(10).map(|n| (n.to_string(), format!("{n}%"))).collect();
+        with_current(v, cur(b, id).as_deref())
+    };
+    let v = sizes(&b, "hud_size");
+    pc.push(b.choice("hud_size", "HUD Size", Some("How large the display of strength, stamina and weapons and the hints are while playing."), &v, Effect::Now));
+    let v = sizes(&b, "menu_size");
+    pc.push(b.choice("menu_size", "Menu Size", Some("How large menus, the map and texts are."), &v, Effect::Now));
+    let v: Vec<(String, String)> = (0..=EDGE_MAX).map(|n| (n.to_string(), format!("{n}%"))).collect();
+    pc.push(b.choice("edge_distance", "Distance from the Edges", Some("How far the HUD and the menus stay from the picture's edges, for televisions that cut them off or to have them nearer to the middle."), &v, Effect::Now));
+    let (w, h) = crate::window::output_size();
+    if w * 9 > h * 16 + h / 4 || w * 9 + h / 4 < h * 16 {
         pc.push(b.choice(
-            "cutscene_bars",
-            "Cutscene Bars",
-            Some("The black bars above and below cutscenes. Auto: as the game has them, but none on screens as wide as what they leave."),
-            &vals(&[("auto", "Auto"), ("on", "ON"), ("off", "OFF")]),
+            "hud_width",
+            "HUD Width",
+            Some("On screens of another shape than 16:9: whether the HUD stands where the menus are, or at the sides of a wider picture."),
+            &vals(&[("16:9", "16:9"), ("21:9", "21:9"), ("full", "Full")]),
             Effect::Now,
         ));
     }
+    pc.push(b.choice(
+        "cutscene_bars",
+        "Cutscene Bars",
+        Some("The black bars above and below cutscenes. Auto: as the game has them, but none on screens as wide as what they leave."),
+        &vals(&[("auto", "Auto"), ("on", "ON"), ("off", "OFF")]),
+        Effect::Now,
+    ));
     let sharp: Vec<(String, String)> = std::iter::once(("0".to_string(), "Off".to_string())).chain((10..=100).step_by(10).map(|v| (v.to_string(), format!("{v}%")))).collect();
     let sharp = with_current(sharp, cur(&b, "sharpening").as_deref());
     pc.push(b.choice(
@@ -539,25 +527,21 @@ fn build() -> Menu {
         &vals(&[("game", "Game"), ("2x", "2x"), ("4x", "4x"), ("8x", "8x"), ("16x", "16x")]),
         Effect::Now,
     ));
-    if crate::native::on() {
-        let v = vals(&[("auto", "Auto"), ("1024", "1 GB"), ("1536", "1.5 GB"), ("2048", "2 GB"), ("3072", "3 GB"), ("4096", "4 GB"), ("5120", "5 GB")]);
-        let v = with_current(v, cur(&b, "texture_memory").as_deref());
-        pc.push(b.choice(
-            "texture_memory",
-            "Texture Memory",
-            Some("How much video memory the game's textures may take. With less, far ones are coarser and near ones come later. Auto: as much as the graphics card has left."),
-            &v,
-            Effect::Now,
-        ));
-    }
-    if crate::native::on() {
-        // (No setting of its own: what the rows it stands for come to.)
-        let mut v = vals(&[(CUSTOM, "Custom")]);
-        v.extend(vals(&sotc_config::presets::NAMES));
-        let now = sotc_config::presets::at(|k| b.current.get(k).map(str::to_string)).map_or(CUSTOM, |k| sotc_config::presets::NAMES[k].0);
-        b.current.set(PRESET, now);
-        pc.push(b.choice(PRESET, "Graphics Preset", Some("Sets Level of Detail, Shadow Distance, Shadow Sharpness, Foliage Distance and Texture Filtering together. Custom: each as you chose it."), &v, Effect::Now));
-    }
+    let v = vals(&[("auto", "Auto"), ("1024", "1 GB"), ("1536", "1.5 GB"), ("2048", "2 GB"), ("3072", "3 GB"), ("4096", "4 GB"), ("5120", "5 GB")]);
+    let v = with_current(v, cur(&b, "texture_memory").as_deref());
+    pc.push(b.choice(
+        "texture_memory",
+        "Texture Memory",
+        Some("How much video memory the game's textures may take. With less, far ones are coarser and near ones come later. Auto: as much as the graphics card has left."),
+        &v,
+        Effect::Now,
+    ));
+    // (No setting of its own: what the rows it stands for come to.)
+    let mut v = vals(&[(CUSTOM, "Custom")]);
+    v.extend(vals(&sotc_config::presets::NAMES));
+    let now = sotc_config::presets::at(|k| b.current.get(k).map(str::to_string)).map_or(CUSTOM, |k| sotc_config::presets::NAMES[k].0);
+    b.current.set(PRESET, now);
+    pc.push(b.choice(PRESET, "Graphics Preset", Some("Sets Level of Detail, Shadow Distance, Shadow Sharpness, Foliage Distance and Texture Filtering together. Custom: each as you chose it."), &v, Effect::Now));
     let levels = vals(&[("low", "Low"), ("ps4", "PS4"), ("high", "High"), ("ultra", "Ultra")]);
     pc.push(b.choice(
         "detail",
@@ -573,17 +557,15 @@ fn build() -> Menu {
         &levels,
         Effect::Now,
     ));
-    if crate::native::on() {
-        let v = vals(&[("1024", "PS4"), ("2048", "High"), ("4096", "Ultra")]);
-        pc.push(b.choice("shadow_maps", "Shadow Sharpness", Some("How finely the sun's shadows are drawn, near and far. PS4: as on the PS4; High and Ultra are sharper (more GPU time and video memory)."), &v, Effect::Restart));
-        pc.push(b.choice(
-            "foliage",
-            "Foliage Distance",
-            Some("How far off grass and small plants still grow. PS4: as on the PS4; High and Ultra further (more GPU time), Low less."),
-            &levels,
-            Effect::Now,
-        ));
-    }
+    let v = vals(&[("1024", "PS4"), ("2048", "High"), ("4096", "Ultra")]);
+    pc.push(b.choice("shadow_maps", "Shadow Sharpness", Some("How finely the sun's shadows are drawn, near and far. PS4: as on the PS4; High and Ultra are sharper (more GPU time and video memory)."), &v, Effect::Restart));
+    pc.push(b.choice(
+        "foliage",
+        "Foliage Distance",
+        Some("How far off grass and small plants still grow. PS4: as on the PS4; High and Ultra further (more GPU time), Low less."),
+        &levels,
+        Effect::Now,
+    ));
     pc.push(b.choice("motion_blur", "Motion Blur", Some("Off: no motion blur, whatever the Display page's Motion Blur slider is set to."), &vals(ON_OFF), Effect::Now));
     pc.push(b.choice("film_grain", "Film Grain", Some("Off: no film grain, even with a display filter's Film Grain on (Display > Filter)."), &vals(ON_OFF), Effect::Now));
     pc.push(b.choice("depth_of_field", "Depth of Field", Some("The blur of what is out of focus, in cutscenes and some views. Off: everything sharp."), &vals(ON_OFF), Effect::Now));
@@ -603,23 +585,6 @@ fn build() -> Menu {
         &vals(&[("show", "Show"), ("skip", "Skip")]),
         Effect::Restart,
     ));
-    // (The native renderer has every effect made before it is first drawn, and records as fast as the game asks: neither is a choice there.)
-    if !crate::native::on() {
-        pc.push(b.choice(
-            "new_shaders",
-            "New Effects",
-            Some("The first time the game shows an effect its shader is compiled. Wait: the game pauses for a moment. Skip: no pause, the effect may be missing for a moment."),
-            &vals(&[("wait", "Wait"), ("skip", "Skip")]),
-            Effect::Now,
-        ));
-        pc.push(b.choice(
-            "recording_threads",
-            "Recording Threads",
-            Some("Extra threads recording the game's drawing beside the main one. They need free processor cores."),
-            &vals(&[("auto", "Auto"), ("0", "Off"), ("1", "1"), ("2", "2"), ("3", "3"), ("4", "4")]),
-            Effect::Now,
-        ));
-    }
     pc.push(b.page_row(1, "kbm", "Keyboard and Mouse", "The mouse's settings and the keys and buttons of each control."));
     pc.push(b.page_row(4, "controller", "Controller", "Vibration, the sticks, and which button does what, for controllers of every make."));
     pc.push(b.page_row(2, "saves", "Saves", "The save folder, automatic backups, and saves imported from a PS4."));
@@ -1044,7 +1009,7 @@ pub fn apply(i: u32, v: u32) {
             "fullscreen" => sotc_config::settings::DisplayMode::Fullscreen,
             _ => sotc_config::settings::DisplayMode::Windowed,
         };
-        if let Err(e) = crate::gpu::vk::window::request_mode(Some(mode)) {
+        if let Err(e) = crate::window::request_mode(Some(mode)) {
             crate::warn!("PC menu: display mode: {e}");
         }
     }
@@ -1060,7 +1025,7 @@ fn setting_of(m: &Menu, id: &str) -> Option<String> {
 
 /// Settings the port applies while the game runs.
 fn live(m: &Menu, id: &str, setting: &str) {
-    use crate::config::{Filter, FrameCap, Scaling, VSync};
+    use crate::config::{Filter, Scaling, VSync};
     match id {
         "frame_limit" => crate::config::set_frame_limit(match setting {
             "none" => crate::config::FrameLimit::None,
@@ -1069,14 +1034,6 @@ fn live(m: &Menu, id: &str, setting: &str) {
         }),
         "perf_overlay" => crate::overlay::set(setting == "on"),
         "in_between_frames" => crate::native::in_between(setting == "on"),
-        "frame_cap" => crate::title_patches::set_frame_mode(
-            match setting {
-                "60" => FrameCap::Fps60,
-                "off" => FrameCap::Off,
-                _ => FrameCap::Game,
-            },
-            true,
-        ),
         "vsync" => {
             crate::config::set_vsync(match setting {
                 "off" => VSync::Off,
@@ -1084,13 +1041,10 @@ fn live(m: &Menu, id: &str, setting: &str) {
                 _ => VSync::On,
             });
             // (The swapchain is made again with the new present mode.)
-            crate::gpu::vk::window::RESIZED.store(true, std::sync::atomic::Ordering::SeqCst);
+            crate::window::RESIZED.store(true, std::sync::atomic::Ordering::SeqCst);
         }
         "scaling" => crate::config::set_scaling(if setting == "stretch" { Scaling::Stretch } else { Scaling::Fit }),
         "filter" => crate::config::set_filter(if setting == "sharp" { Filter::Sharp } else { Filter::Smooth }),
-        "new_shaders" => {
-            let _ = crate::tune::set("new_shaders", if setting == "skip" { "1" } else { "0" });
-        }
         "save_backups" => crate::hle::libs::savedata::set_auto_backups(setting == "on"),
         "hidden_trophies" => {
             SHOW_HIDDEN.store(setting == "show", std::sync::atomic::Ordering::Relaxed);
@@ -1116,33 +1070,29 @@ fn live(m: &Menu, id: &str, setting: &str) {
             });
             crate::prompts::update();
         }
-        "low_latency" => crate::latency::set_mode(match setting {
+        "low_latency" => crate::native::latency::set_mode(match setting {
             "on" => sotc_config::settings::LowLatency::On,
             "reflex" => sotc_config::settings::LowLatency::Reflex,
             "boost" => sotc_config::settings::LowLatency::Boost,
             _ => sotc_config::settings::LowLatency::Off,
         }),
-        "monitor" => crate::gpu::vk::window::set_monitor(setting),
+        "monitor" => crate::window::set_monitor(setting),
         "field_of_view" => crate::fov::set(setting.parse().unwrap_or(100)),
         "camera_distance" => crate::native::camera::set_distance(setting.parse().unwrap_or(100)),
         "hud_size" | "menu_size" | "edge_distance" | "hud_width" | "cutscene_bars" => crate::native::hud::set(id, setting),
         "foliage" => crate::native::patches::set_reach(crate::native::patches::percent(crate::quality::parse(setting))),
         "texture_memory" => crate::native::pool::CHOSEN.store(setting.parse().unwrap_or(0), std::sync::atomic::Ordering::Relaxed),
-        "sharpening" => crate::gpu::vk::post::set_sharpening(setting.parse().unwrap_or(0)),
-        "hdr" => crate::gpu::vk::set_hdr(Some(setting != "off"), None),
-        "hdr_white" => crate::gpu::vk::set_hdr(None, setting.parse().ok()),
+        "sharpening" => crate::picture::set_sharpening(setting.parse().unwrap_or(0)),
+        "hdr" => crate::picture::set_hdr(Some(setting != "off"), None),
+        "hdr_white" => crate::picture::set_hdr(None, setting.parse().ok()),
         "anti_aliasing" => {
             if let Some(&a) = sotc_config::settings::AntiAliasing::ALL.iter().find(|a| a.key() == setting) {
-                crate::gpu::upscale::set_method(crate::gpu::upscale::Method::from_setting(a));
+                crate::upscale::set_method(crate::upscale::Method::from_setting(a));
             }
         }
         "texture_filtering" => {
             let _ = crate::tune::set("aniso", if setting == "game" { "0" } else { setting.trim_end_matches('x') });
-            crate::native::texture_filtering(crate::gpu::resources::forced_aniso());
-        }
-        "recording_threads" => {
-            let n = if setting == "auto" { crate::gpu::par::auto_workers().to_string() } else { setting.to_string() };
-            let _ = crate::tune::set("par", &n);
+            crate::native::texture_filtering(crate::picture::texture_filtering());
         }
         "resolution" | "refresh_rate" => {
             let res = setting_of(m, "resolution").and_then(|r| {
@@ -1150,7 +1100,7 @@ fn live(m: &Menu, id: &str, setting: &str) {
                 Some((w.parse().ok()?, h.parse().ok()?))
             });
             let hz = setting_of(m, "refresh_rate").and_then(|r| r.parse().ok()).unwrap_or(0);
-            if let Err(e) = crate::gpu::vk::window::set_exclusive(res, hz) {
+            if let Err(e) = crate::window::set_exclusive(res, hz) {
                 crate::warn!("PC menu: exclusive mode: {e}");
             }
         }
@@ -1209,9 +1159,7 @@ fn build_scene(orig: &[u8]) -> Result<Vec<u8>, String> {
         })
         .collect();
     scene::build(&mut s, &entry, &pages)?;
-    if crate::native::on() {
-        scene::without(&mut s.tops, PRO_ROW);
-    }
+    scene::without(&mut s.tops, PRO_ROW);
     let out = s.to_bytes();
     crate::info!("PC menu: {OPTIONS_SCENE}: {} -> {} bytes, {} page(s), {} rows", dec.len(), out.len(), pages.len(), m.rows.len());
     Ok(bpdata::resource::stored(&out, &footer))
@@ -1239,13 +1187,13 @@ fn build_boot(orig: &[u8]) -> Result<Vec<u8>, String> {
 /// The game's own end of the program: asked first where there is a picture to ask in.
 fn quit() {
     if !crate::ask::can() {
-        return crate::gpu::vk::window::close();
+        return crate::window::close();
     }
     let mut b = crate::ask::empty();
     crate::ask::answers(&mut b, String::new(), true);
     b.title = hooks::game_text(QUIT_LABEL).unwrap_or_else(|| "Quit Game".into());
     b.at = 1;
-    b.done = Box::new(|a| if a == Some(0) { crate::gpu::vk::window::close() });
+    b.done = Box::new(|a| if a == Some(0) { crate::window::close() });
     crate::ask::open(b);
 }
 
@@ -1295,7 +1243,5 @@ pub fn init() {
     }
     vpak::register(OPTIONS_SCENE, Box::new(build_scene));
     vpak::register(MAIN_SCENE, Box::new(build_main));
-    if crate::native::on() {
-        vpak::register(BOOT_SCENE, Box::new(build_boot));
-    }
+    vpak::register(BOOT_SCENE, Box::new(build_boot));
 }

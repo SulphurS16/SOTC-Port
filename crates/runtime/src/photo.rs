@@ -17,7 +17,7 @@ static DOWN_FROM: AtomicU64 = AtomicU64::new(0);
 static DOWN_UNTIL: AtomicU64 = AtomicU64::new(0);
 
 fn frame() -> u64 {
-    crate::gpu::FRAMES.load(Ordering::Relaxed)
+    crate::picture::FRAMES.load(Ordering::Relaxed)
 }
 
 /// The photo mode key in play.

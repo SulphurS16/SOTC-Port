@@ -6,7 +6,7 @@
 //! outside the stick's dead zone, acceleration and inertia.
 //!
 //! A click in the window captures the mouse (cursor hidden and kept in the
-//! window); F1 or leaving the window releases it (`gpu::vk::window`).
+//! window); F1 or leaving the window releases it (`window`).
 //! `SOTC_MOUSE_CAMERA=0`: no camera patch (the input layer then moves the
 //! right stick). The `mouse <dx> <dy>` control command adds counts as if the
 //! mouse had moved (tests).

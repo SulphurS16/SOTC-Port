@@ -229,15 +229,32 @@ pub fn trace_selected(name: &str) -> bool {
 /// `trace_selected` with the answer cached in a per-function byte (0 = not
 /// asked yet, 1 = no, 2 = yes).
 #[inline]
-pub fn trace_selected_cached(cache: &std::sync::atomic::AtomicU8, name: &str) -> bool {
+pub fn trace_selected_cached(cache: &std::sync::atomic::AtomicU8, name: &'static str) -> bool {
     match cache.load(Ordering::Relaxed) {
         0 => {
             let v = trace_selected(name);
             cache.store(if v { 2 } else { 1 }, Ordering::Relaxed);
+            called(name);
             v
         }
         v => v == 2 && crate::tune::get(crate::tune::HLE_TRACE) != 0,
     }
+}
+
+/// The functions of the console's system the game has called so far, with whoever called each first.
+static CALLED: parking_lot::Mutex<std::collections::BTreeMap<&'static str, u64>> = parking_lot::Mutex::new(std::collections::BTreeMap::new());
+#[cold]
+fn called(name: &'static str) {
+    let from = crate::tls::hle_return_addr();
+    CALLED.lock().entry(name).or_insert(from);
+}
+/// What of the console's system the game has used in this run: library, function, first caller, one a line. What isn't on it over all the game is not needed.
+pub fn calls() -> String {
+    let lib = |name: &str| registry().by_lib.iter().find(|l| l.1.values().any(|e| e.name == name)).map_or("?", |l| l.0.as_str());
+    let l = CALLED.lock().clone();
+    let mut l: Vec<String> = l.iter().map(|(n, from)| format!("{:<28} {n:<56} {}", lib(n), crate::loader::describe_addr(*from))).collect();
+    l.sort();
+    l.join("\n") + "\n"
 }
 
 pub fn trace_ret<T: ArgFmt>(name: &str, r: &T) {
@@ -477,6 +494,7 @@ pub fn stub_log(name: &'static str, ret: i64) {
     let set = g.get_or_insert_with(Default::default);
     if set.insert(name) {
         crate::info!("{name} -> {ret:#x} (fixed HLE result)");
+        called(name);
     }
 }
 

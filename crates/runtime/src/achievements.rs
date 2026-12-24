@@ -9,7 +9,7 @@
 //! from a folder the player chooses (`names_from`).
 
 use std::sync::OnceLock;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 #[derive(Clone, Debug, Default)]
 pub struct Trophy {
@@ -366,14 +366,6 @@ fn grade_name(g: Option<char>) -> &'static str {
     }
 }
 
-/// The pop-up for trophy `id` at a frame `frame_h` pixels high: a dark band
-/// fading out at its right end, the icon in a light frame, "Trophy
-/// Unlocked" and the name in the game's serif style.
-pub fn compose(id: u32, frame_h: u32) -> (u32, u32, Vec<u8>) {
-    let (head, name, detail) = words(id);
-    card(&head, &name, detail.as_deref(), Some(icon(id)), frame_h)
-}
-
 /// What trophy `id`'s pop-up says: a heading, its name, and what it was for.
 fn words(id: u32) -> (String, String, Option<String>) {
     let t = set().trophies.iter().find(|t| t.id == id).cloned().unwrap_or(Trophy { id, ..Default::default() });
@@ -384,7 +376,7 @@ fn words(id: u32) -> (String, String, Option<String>) {
     (head, t.name.unwrap_or_else(|| format!("Trophy {}", t.id + 1)), t.detail)
 }
 
-/// A pop-up in the game's font and manner (`ask::card`), as the native renderer shows it; with letters that font lacks, or before it is there, as `card` draws it with
+/// A pop-up in the game's font and manner (`ask::card`); with letters that font lacks, or before it is there, as `card` draws it with
 /// the system's. Colours times how much they cover.
 fn drawn(head: &str, name: &str, detail: Option<&str>, icon: Option<Option<(u32, u32, Vec<u8>)>>, frame_h: u32) -> ((u32, u32), Vec<u8>) {
     let picture = icon.as_ref().map(|i| i.as_ref().map(|(w, h, px)| crate::ask::Picture { size: [*w as usize, *h as usize], px: px.clone() }));
@@ -524,8 +516,8 @@ fn show(p: Popup) {
                 next
             };
             let Some(p) = next else { return };
-            let (fw, fh) = crate::gpu::vk::window::output_size();
-            if crate::native::on() {
+            let (_, fh) = crate::window::output_size();
+            {
                 let (size, px) = match &p {
                     Popup::Trophy(id) => {
                         let (head, name, detail) = words(*id);
@@ -538,21 +530,7 @@ fn show(p: Popup) {
                     crate::info!("achievements: trophy {id} pop-up shown");
                 }
                 std::thread::sleep(SHOWN + Duration::from_millis(200));
-                continue;
             }
-            let (w, h, rgba) = match &p {
-                Popup::Trophy(id) => compose(*id, fh),
-                Popup::Notice(head, text) => card(head, text, None, None, fh),
-            };
-            let k = fh as f32 / 1080.0;
-            // (Top centre, inside the 16:9 HUD area on wider frames.)
-            let x = (fw as i32 - w as i32) / 2;
-            let y = (40.0 * k) as i32;
-            crate::gpu::vk::post::show(crate::gpu::vk::post::Overlay { rgba, w, h, x, y, until: Instant::now() + SHOWN, fade: Duration::from_millis(500) });
-            if let Popup::Trophy(id) = p {
-                crate::info!("achievements: trophy {id} pop-up shown");
-            }
-            std::thread::sleep(SHOWN + Duration::from_millis(300));
         }
     });
     if r.is_err() {

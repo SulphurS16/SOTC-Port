@@ -159,7 +159,7 @@ unsafe fn spill(cache: &mut Cache, c: usize) {
 }
 
 /// Heaps for blocks past `SMALL` (aligned to at most 16), each thread keeping to one: a block's first 16 bytes name its heap.
-/// (They all went to the process heap, at whose one lock the native renderer's 16 threads translating programs queued for 80 %
+/// (They all went to the process heap, at whose one lock the renderer's 16 threads translating programs queued for 80 %
 /// of their time; 17 ms a translation in the game against 1 to 3 outside it.)
 const HEAPS: usize = 16;
 static HEAP: [AtomicUsize; HEAPS] = [const { AtomicUsize::new(0) }; HEAPS];

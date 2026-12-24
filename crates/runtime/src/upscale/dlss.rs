@@ -172,7 +172,7 @@ pub fn extensions() -> (Vec<CString>, Vec<CString>) {
     .clone()
 }
 
-/// NGX made ready on a thread of its own (it takes 3 to 4 s, which the first frame with DLSS stood still for: the native renderer
+/// NGX made ready on a thread of its own (it takes 3 to 4 s, which the first frame with DLSS stood still for: the renderer
 /// keeps the game's own anti-aliasing until it is done, as another port does with its upscalers).
 pub fn warm() {
     let t = std::time::Instant::now();
@@ -348,7 +348,7 @@ impl Backend for Dlss {
             p.set_ui("OutWidth", k.output.0);
             p.set_ui("OutHeight", k.output.1);
             p.set_i("PerfQualityValue", perf_quality(k));
-            let flags = if k.ldr { FLAG_MV_LOW_RES | FLAG_DEPTH_INVERTED } else { FLAG_IS_HDR | FLAG_MV_LOW_RES | FLAG_DEPTH_INVERTED | FLAG_AUTO_EXPOSURE };
+            let flags = FLAG_IS_HDR | FLAG_MV_LOW_RES | FLAG_DEPTH_INVERTED | FLAG_AUTO_EXPOSURE;
             p.set_i("DLSS.Feature.Create.Flags", flags);
             p.set_i("DLSS.Enable.Output.Subrects", 0);
             p.set_ui("CreationNodeMask", 1);

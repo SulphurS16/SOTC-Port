@@ -206,7 +206,7 @@ impl Fsr {
             // (Native AA: the scene before exposure, HDR, the library's own
             // exposure; upscaling: the finished picture, LDR, exposed.
             // Reversed depth with an infinite far plane either way.)
-            flags: if k.ldr { ENABLE_DEPTH_INVERTED | ENABLE_DEPTH_INFINITE } else { ENABLE_HIGH_DYNAMIC_RANGE | ENABLE_DEPTH_INVERTED | ENABLE_DEPTH_INFINITE | ENABLE_AUTO_EXPOSURE },
+            flags: ENABLE_HIGH_DYNAMIC_RANGE | ENABLE_DEPTH_INVERTED | ENABLE_DEPTH_INFINITE | ENABLE_AUTO_EXPOSURE,
             max_render: Dim { w: k.render.0, h: k.render.1 },
             max_upscale: Dim { w: k.output.0, h: k.output.1 },
             message: Some(message),

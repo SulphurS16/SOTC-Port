@@ -88,63 +88,6 @@ pub struct GMutex {
     waiters: std::sync::atomic::AtomicU32,
     park: Mutex<()>,
     cv: Condvar,
-    /// SOTC_PERF contention statistics (see `lock_report`): lock calls,
-    /// acquisitions that found the mutex taken, time-stamp counter ticks spent
-    /// acquiring those and holding the mutex, and when it was last taken.
-    stats: [AtomicU64; 4],
-    taken_at: AtomicU64,
-}
-
-/// Every guest mutex (SOTC_PERF reports the most contended ones).
-static MUTEXES: Mutex<Vec<&'static GMutex>> = Mutex::new(Vec::new());
-
-fn lock_stats_on() -> bool {
-    crate::gpu::render::perf_on()
-}
-
-fn tsc() -> u64 {
-    unsafe { core::arch::x86_64::_rdtsc() }
-}
-
-/// SOTC_PERF: the guest mutexes waited on most since the last call (wait and
-/// hold times in ms of time-stamp counter ticks at `tsc_hz`), or None.
-pub fn lock_report(tsc_hz: f64) -> Option<String> {
-    static LAST: Mutex<Option<std::collections::HashMap<u64, [u64; 4]>>> = Mutex::new(None);
-    let all: Vec<&'static GMutex> = MUTEXES.lock().clone();
-    let mut last = LAST.lock();
-    let prev = last.get_or_insert_with(Default::default);
-    let mut rows: Vec<(&'static GMutex, [u64; 4])> = all
-        .iter()
-        .map(|m| {
-            let now: [u64; 4] = std::array::from_fn(|k| m.stats[k].load(Ordering::Relaxed));
-            let p = prev.insert(*m as *const GMutex as u64, now).unwrap_or([0; 4]);
-            (*m, std::array::from_fn(|k| now[k].wrapping_sub(p[k])))
-        })
-        .filter(|(_, d)| d[1] != 0)
-        .collect();
-    // (Lock statistics need `perf_hot`; the job workers' waits are counted
-    // with SOTC_PERF alone.)
-    if rows.is_empty() && JOB_WAIT_STATS[0].load(Ordering::Relaxed) == 0 {
-        return None;
-    }
-    rows.sort_by_key(|(_, d)| std::cmp::Reverse(d[2]));
-    let ms = |t: u64| t as f64 / tsc_hz * 1e3;
-    let total_wait: f64 = rows.iter().map(|(_, d)| ms(d[2])).sum();
-    let top: Vec<String> = rows
-        .iter()
-        .take(6)
-        .map(|(m, d)| format!("'{}'@{:#x} {} locks, {} contended, wait {:.0} ms, held {:.0} ms", m.name, *m as *const GMutex as u64, d[0], d[1], ms(d[2]), ms(d[3])))
-        .collect();
-    let jw: [u64; 3] = std::array::from_fn(|k| JOB_WAIT_STATS[k].swap(0, Ordering::Relaxed));
-    Some(format!(
-        "guest locks/s: {} contended mutexes, {:.0} ms waited; {}; job workers' idle waits {} ({} ended by a change, {} by the time limit)",
-        rows.len(),
-        total_wait,
-        top.join("; "),
-        jw[0],
-        jw[1],
-        jw[2]
-    ))
 }
 
 // (Spins and host-thread yields before a contended lock parks: tune
@@ -161,8 +104,6 @@ static JOB_MUTEX: AtomicU64 = AtomicU64::new(0);
 static JOB_WAITERS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 static JOB_PARK: Mutex<()> = Mutex::new(());
 static JOB_CV: Condvar = Condvar::new();
-/// SOTC_PERF: idle waits, those ended by a change, by the time limit.
-pub static JOB_WAIT_STATS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
 thread_local! {
     /// `JOB_GEN` when this thread last took the scheduler's mutex.
@@ -200,7 +141,6 @@ fn job_idle_backoff(m: &GMutex) {
     }
     if !crate::title_patches::job_idle_unlock() {
         if m as *const GMutex as u64 == JOB_MUTEX.load(Ordering::Relaxed) {
-            crate::gpu::timeline::detail(|| "job wake".to_string());
             job_wake();
         }
         return;
@@ -217,7 +157,6 @@ fn job_idle_backoff(m: &GMutex) {
         let n = if last.is_some_and(|t| now.duration_since(t) < Duration::from_micros(200)) { n + 1 } else { 1 };
         if n >= mode {
             let seen = JOB_GEN_AT_LOCK.get();
-            crate::gpu::timeline::detail(|| "job idle wait".to_string());
             if crate::tune::get(crate::tune::JOB_WAKE) != 0 && seen != u64::MAX {
                 // (Waiters counted before the count is read, `job_wake` the
                 // other way round: one of the two sees the other.)
@@ -226,12 +165,10 @@ fn job_idle_backoff(m: &GMutex) {
                 let mut g = JOB_PARK.lock();
                 let mut timed_out = false;
                 while JOB_GEN.load(Ordering::SeqCst) == seen && !timed_out {
-                    timed_out = crate::thread::gated(&mut g, |g| JOB_CV.wait_until(g, deadline)).timed_out();
+                    timed_out = JOB_CV.wait_until(&mut g, deadline).timed_out();
                 }
                 drop(g);
                 JOB_WAITERS.fetch_sub(1, Ordering::SeqCst);
-                JOB_WAIT_STATS[0].fetch_add(1, Ordering::Relaxed);
-                JOB_WAIT_STATS[1 + timed_out as usize].fetch_add(1, Ordering::Relaxed);
             } else {
                 std::thread::sleep(Duration::from_micros(500));
             }
@@ -240,7 +177,6 @@ fn job_idle_backoff(m: &GMutex) {
         }
         STREAK.set((Some(now), n));
     }
-    crate::gpu::timeline::detail(|| "job yield".to_string());
     std::thread::yield_now();
     // (`tune job_streak`: the next round is timed from here.)
     if mode >= 2 && crate::tune::get(crate::tune::JOB_STREAK) != 0 {
@@ -268,10 +204,7 @@ impl GMutex {
             waiters: std::sync::atomic::AtomicU32::new(0),
             park: Mutex::new(()),
             cv: Condvar::new(),
-            stats: std::array::from_fn(|_| AtomicU64::new(0)),
-            taken_at: AtomicU64::new(0),
         }));
-        MUTEXES.lock().push(m);
         m
     }
 
@@ -305,7 +238,7 @@ impl GMutex {
             while self.owner.load(Ordering::SeqCst) != 0 {
                 match deadline {
                     Some(d) => {
-                        if crate::thread::gated(&mut g, |g| self.cv.wait_until(g, d)).timed_out() && self.owner.load(Ordering::SeqCst) != 0 {
+                        if self.cv.wait_until(&mut g, d).timed_out() && self.owner.load(Ordering::SeqCst) != 0 {
                             drop(g);
                             self.waiters.fetch_sub(1, Ordering::SeqCst);
                             return false;
@@ -313,7 +246,7 @@ impl GMutex {
                     }
                     None => {
                         // Diagnostic: a lock held for seconds names its owner once.
-                        if crate::thread::gated(&mut g, |g| self.cv.wait_for(g, Duration::from_secs(5))).timed_out() && !reported {
+                        if self.cv.wait_for(&mut g, Duration::from_secs(5)).timed_out() && !reported {
                             reported = true;
                             let owner = self.owner.load(Ordering::SeqCst);
                             let raw = unsafe { std::slice::from_raw_parts(self as *const Self as *const u64, std::mem::size_of::<Self>() / 8) };
@@ -344,12 +277,6 @@ impl GMutex {
 
     /// Releases ownership and wakes a parked waiter.
     fn release(&self) {
-        if lock_stats_on() {
-            let t0 = self.taken_at.load(Ordering::Relaxed);
-            if t0 != 0 {
-                self.stats[3].fetch_add(tsc().wrapping_sub(t0), Ordering::Relaxed);
-            }
-        }
         self.owner.store(0, Ordering::SeqCst);
         if self.waiters.load(Ordering::SeqCst) != 0 {
             let _g = self.park.lock();
@@ -376,33 +303,19 @@ impl GMutex {
                 }
             };
         }
-        let stats = lock_stats_on();
-        if stats {
-            self.stats[0].fetch_add(1, Ordering::Relaxed);
-        }
         if self.try_take(me) {
             self.count.store(1, Ordering::Relaxed);
             job_note_lock(self);
-            if stats {
-                self.taken_at.store(tsc(), Ordering::Relaxed);
-            }
             return 0;
         }
         if try_only {
             return EBUSY;
         }
-        let t0 = if stats { tsc() } else { 0 };
         if !self.acquire(me, deadline) {
             return ETIMEDOUT;
         }
         self.count.store(1, Ordering::Relaxed);
         job_note_lock(self);
-        if stats {
-            let t1 = tsc();
-            self.stats[1].fetch_add(1, Ordering::Relaxed);
-            self.stats[2].fetch_add(t1.wrapping_sub(t0), Ordering::Relaxed);
-            self.taken_at.store(t1, Ordering::Relaxed);
-        }
         0
     }
 
@@ -439,9 +352,6 @@ impl GMutex {
         }
         self.count.store(count, Ordering::Relaxed);
         job_note_lock(self);
-        if lock_stats_on() {
-            self.taken_at.store(tsc(), Ordering::Relaxed);
-        }
     }
 }
 
@@ -570,12 +480,12 @@ impl GCond {
         loop {
             match deadline {
                 Some(d) => {
-                    if crate::thread::gated(&mut g, |g| self.cv.wait_until(g, d)).timed_out() {
+                    if self.cv.wait_until(&mut g, d).timed_out() {
                         timed_out = *g == start;
                         break;
                     }
                 }
-                None => crate::thread::gated(&mut g, |g| self.cv.wait(g)),
+                None => self.cv.wait(&mut g),
             }
             if *g != start {
                 break;
@@ -640,11 +550,11 @@ impl GRwLock {
             }
             match deadline {
                 Some(d) => {
-                    if crate::thread::gated(&mut s, |s| self.cv.wait_until(s, d)).timed_out() && s.1 != 0 {
+                    if self.cv.wait_until(&mut s, d).timed_out() && s.1 != 0 {
                         return ETIMEDOUT;
                     }
                 }
-                None => crate::thread::gated(&mut s, |s| self.cv.wait(s)),
+                None => self.cv.wait(&mut s),
             }
         }
         s.0 += 1;
@@ -662,11 +572,11 @@ impl GRwLock {
             }
             match deadline {
                 Some(d) => {
-                    if crate::thread::gated(&mut s, |s| self.cv.wait_until(s, d)).timed_out() && (s.0 != 0 || s.1 != 0) {
+                    if self.cv.wait_until(&mut s, d).timed_out() && (s.0 != 0 || s.1 != 0) {
                         return ETIMEDOUT;
                     }
                 }
-                None => crate::thread::gated(&mut s, |s| self.cv.wait(s)),
+                None => self.cv.wait(&mut s),
             }
         }
         s.1 = me;
@@ -783,9 +693,9 @@ impl GSema {
                         st.waiters.retain(|x| !std::sync::Arc::ptr_eq(x, &w));
                         return ETIMEDOUT;
                     }
-                    crate::thread::gated_plain(|| std::thread::park_timeout(d - now));
+                    std::thread::park_timeout(d - now);
                 }
-                None => crate::thread::gated_plain(std::thread::park),
+                None => std::thread::park(),
             }
             // (Woken to race for the count, `sema_wake 0`, or spuriously.)
             if w.state.load(Ordering::Acquire) == SW_WAITING {
@@ -827,8 +737,6 @@ struct EfState {
     bits: u64,
     waiters: Vec<EfWaiter>,
     next_id: u64,
-    /// The thread that set bits last, while a timeline records.
-    setter: String,
 }
 
 struct EfWaiter {
@@ -1106,7 +1014,7 @@ sysv! {
     // Event flags
     fn sceKernelCreateEventFlag(out: *mut u64, name: *const u8, attr: u32, init: u64, opt: u64) -> i32 {
         if out.is_null() { return sce(EINVAL); }
-        let st = Mutex::new(EfState { bits: init, waiters: Vec::new(), next_id: 0, setter: String::new() });
+        let st = Mutex::new(EfState { bits: init, waiters: Vec::new(), next_id: 0 });
         let e: &'static GEventFlag = Box::leak(Box::new(GEventFlag { magic: EF_MAGIC, name: cstr(name).to_string(), attr, st, cv: Condvar::new() }));
         FLAGS.lock().push(e);
         *out = e as *const _ as u64;
@@ -1122,9 +1030,6 @@ sysv! {
         let Some(e) = ef_from(h) else { return sce(ESRCH) };
         let mut s = e.st.lock();
         s.bits |= bits;
-        if crate::gpu::timeline::on() {
-            s.setter = crate::log::thread_name();
-        }
         e.release(&mut s);
         0
     }
@@ -1165,7 +1070,7 @@ sysv! {
             }
             match deadline {
                 Some(d) => {
-                    if crate::thread::gated(&mut s, |s| e.cv.wait_until(s, d)).timed_out() {
+                    if e.cv.wait_until(&mut s, d).timed_out() {
                         let i = s.waiters.iter().position(|w| w.id == id).unwrap();
                         if let Some(o) = s.waiters[i].outcome {
                             s.waiters.remove(i);
@@ -1175,10 +1080,9 @@ sysv! {
                         break (ETIMEDOUT, s.bits);
                     }
                 }
-                None => crate::thread::gated(&mut s, |s| e.cv.wait(s)),
+                None => e.cv.wait(&mut s),
             }
         };
-        crate::gpu::timeline::detail(|| format!("{} (set by {})", e.name, s.setter));
         if !result.is_null() { *result = bits; }
         if !timeout.is_null() {
             *timeout = if err == ETIMEDOUT { 0 } else { (*timeout).saturating_sub(start.elapsed().as_micros() as u32) };

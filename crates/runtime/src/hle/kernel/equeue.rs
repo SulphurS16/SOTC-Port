@@ -9,10 +9,8 @@ use std::time::{Duration, Instant};
 
 const EQ_MAGIC: u64 = 0x4242_4551_5545_0001;
 
-pub const EVFILT_TIMER: i16 = -7;
 pub const EVFILT_USER: i16 = -11;
 pub const EVFILT_DISPLAY: i16 = -13;
-pub const EVFILT_GRAPHICS: i16 = -14;
 pub const EVFILT_HRTIMER: i16 = -15;
 
 pub const EV_ONESHOT: u16 = 0x10;
@@ -94,9 +92,6 @@ impl Equeue {
         }
         any
     }
-    pub fn has(&self, ident: u64, filter: i16) -> bool {
-        self.events.lock().iter().any(|x| x.ev.ident == ident && x.ev.filter == filter)
-    }
     fn wait(&self, out: &mut [Kevent], deadline: Option<Instant>) -> usize {
         let mut e = self.events.lock();
         loop {
@@ -106,12 +101,12 @@ impl Equeue {
             }
             match deadline {
                 Some(d) => {
-                    if crate::thread::gated(&mut e, |e| self.cv.wait_until(e, d)).timed_out() {
+                    if self.cv.wait_until(&mut e, d).timed_out() {
                         // One last check after the timeout.
                         return Self::collect(&mut e, out);
                     }
                 }
-                None => crate::thread::gated(&mut e, |e| self.cv.wait(e)),
+                None => self.cv.wait(&mut e),
             }
         }
     }
@@ -198,7 +193,7 @@ fn precise_timers() -> bool {
     match crate::tune::get(crate::tune::HRT_SPIN) {
         0 => false,
         1 => true,
-        _ => crate::hle::libs::videoout::frame_cap() != crate::config::FrameCap::Game,
+        _ => crate::hle::libs::videoout::frame_cap() != crate::hle::libs::videoout::FrameCap::Game,
     }
 }
 

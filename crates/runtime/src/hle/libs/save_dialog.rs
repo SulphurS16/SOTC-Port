@@ -1,6 +1,6 @@
 //! libSceSaveDataDialog: the dialog's state machine; its lists and questions
 //! are asked in the game's picture (`crate::ask`), or answered at once where
-//! there is none to ask in (test runs, the old renderer).
+//! there is none to ask in (test runs).
 //!
 //! The title drives each dialog through its status: Open, poll UpdateStatus
 //! until RUNNING, then either Close it after its own work (progress dialogs:

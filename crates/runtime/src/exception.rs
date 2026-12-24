@@ -30,14 +30,6 @@ pub fn install() {
     crate::info!("vectored exception handler installed: {:?}", h);
 }
 
-/// Whether a fault handled inside the process leaves the 128 bytes below the
-/// faulting stack pointer alone on this machine (`red_zone_check`; true
-/// until it ran).
-static RED_ZONE_SAFE: AtomicBool = AtomicBool::new(true);
-
-pub fn red_zone_safe() -> bool {
-    RED_ZONE_SAFE.load(Ordering::Relaxed)
-}
 
 /// Writes `addr` with the 16 qwords below the stack pointer set to a pattern
 /// and the AVX upper state live (as the title's System V leaf functions keep
@@ -206,19 +198,12 @@ pub fn probe_faults(faults: u32) -> (u64, u64, u64, u64) {
         .unwrap_or((0, 0, 0, 0))
 }
 
-/// At start-up: whether faults handled inside the process overwrite the red
-/// zone on this machine. They do on some (another port measured
-/// it on a Ryzen 9 5900X with Windows 11 26200: slots -0x30..-0x80 in every
-/// fault), not on others (this project's i7-10750H, the same Windows build:
-/// the frame starts 168 bytes below the stack pointer). Where they do, every
-/// guest-code fault our protections take corrupts whatever the title's leaf
-/// function kept there, so the cold-block arming (`cpu_watch`) and the lazy
-/// write-back (`lazy_wb`), whose faults happen in title code, are off by
-/// default (their environment variables still decide).
+/// At start-up: whether faults handled inside the process overwrite the red zone on this machine. They do on some (a Ryzen 9 5900X with Windows 11 26200: slots -0x30 to -0x80
+/// in every fault), not on others (an i7-10750H, the same Windows build: the frame starts 168 bytes below the stack pointer). Where they do, a fault of the game's code that we
+/// answer (`answered`) would corrupt whatever its leaf function kept there, so such faults are answered through the fault host (`faulthost.rs`), off the red zone.
 pub fn red_zone_check() {
     let (faults, mask, near, count) = probe_faults(16);
     let safe = faults > 0 && mask == 0;
-    RED_ZONE_SAFE.store(safe, Ordering::Relaxed);
     if faults == 0 {
         crate::warn!("red zone check: no probe fault was handled; assuming in-process faults are unsafe for title code");
     }
@@ -235,9 +220,8 @@ pub fn red_zone_check() {
         crate::faulthost::pop_code();
         crate::faulthost::pop_code();
         if hf > 0 && hmask == 0 {
-            RED_ZONE_SAFE.store(true, Ordering::Relaxed);
             crate::info!(
-                "red zone check: in-process faults {} here (slots {mask:#06x}, nearest write {near} bytes below the stack pointer); through the fault host {hf} faults left the 128 bytes below it intact (nearest write {hnear} bytes below, {hcount} qwords): cold-block arming and lazy write-back stay on",
+                "red zone check: in-process faults {} here (slots {mask:#06x}, nearest write {near} bytes below the stack pointer); through the fault host {hf} faults left the 128 bytes below it intact (nearest write {hnear} bytes below, {hcount} qwords): the game's faults go that way",
                 if safe { "were safe" } else { "overwrite the red zone" }
             );
             return;
@@ -248,10 +232,8 @@ pub fn red_zone_check() {
     if safe {
         crate::info!("red zone check: {faults} faults handled in-process left the 128 bytes below the stack pointer intact (the exception frame starts {near} bytes below it, {count} qwords written)");
     } else {
-        crate::tune::set_default(crate::tune::CPU_WATCH, 0);
-        crate::tune::set_default(crate::tune::LAZY_WB, 0);
         crate::warn!(
-            "red zone check: faults handled in-process overwrite the 128 bytes below the stack pointer on this machine (slots {mask:#06x}, nearest write {near} bytes below, {count} qwords; {faults} faults): cold-block arming and lazy write-back off unless SOTC_CPU_WATCH / SOTC_LAZY_WB say otherwise (their faults in title code would corrupt it)"
+            "red zone check: faults handled in-process overwrite the 128 bytes below the stack pointer on this machine (slots {mask:#06x}, nearest write {near} bytes below, {count} qwords; {faults} faults), and the fault host isn't there: a page of the renderer's that comes when the game's own code touches it may corrupt what a small function keeps there"
         );
     }
 }
@@ -1186,12 +1168,12 @@ unsafe fn handle_single_step(ctx: &mut CONTEXT) -> bool {
 }
 
 /// One of our own threads (a ring copy, a write-back) faulted on guest
-/// memory no protection of ours claimed (`lazywb`, `cpuwatch` declined):
+/// memory no protection of ours claimed:
 /// when the page is committed and its guest mapping allows the access, a
 /// protection of ours there is stale -- the page is made accessible as the
 /// mapping says and the access retried, logged with the page's state, the
-/// mapping and the lazy write-back's view (an inconsistency to find; run
-/// 20261027-114404 lost the process to a GPU-copy read of 0x1080217000).
+/// mapping (an inconsistency to find; run 20261027-114404 lost the process
+/// to a copy's read of 0x1080217000).
 /// False otherwise (the title's own inaccessible memory: passed on).
 unsafe fn recover_host_fault(addr: u64, write: bool, rip: u64) -> bool {
     use windows_sys::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, MEM_COMMIT, VirtualProtect, VirtualQuery};
@@ -1214,7 +1196,7 @@ unsafe fn recover_host_fault(addr: u64, write: bool, rip: u64) -> bool {
         static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         if N.fetch_add(1, Ordering::Relaxed) < 32 {
             crate::error!(
-                "{} of guest {addr:#x} by {} [{}] faulted with no protection of ours claiming it: page state {:#x}, protection {:#x} (region {:#x}+{:#x}), mapping {}, lazy write-back {}; {}",
+                "{} of guest {addr:#x} by {} [{}] faulted with no protection of ours claiming it: page state {:#x}, protection {:#x} (region {:#x}+{:#x}), mapping {}; {}",
                 if write { "a write" } else { "a read" },
                 describe(rip),
                 crate::log::thread_name(),
@@ -1226,7 +1208,6 @@ unsafe fn recover_host_fault(addr: u64, write: bool, rip: u64) -> bool {
                     Some((s, e, k, p)) => format!("{s:#x}-{e:#x} {k:?} prot {p:#x}"),
                     None => "none (or the map held)".into(),
                 },
-                crate::gpu::lazywb::explain(addr),
                 if ok { "made accessible, retried" } else { "passed on" }
             );
         }
@@ -1234,36 +1215,22 @@ unsafe fn recover_host_fault(addr: u64, write: bool, rip: u64) -> bool {
     }
 }
 
-/// The access-violation logic for memory our protections guard (an access
-/// `kind` 0 read, 1 write, 8 execute at `addr` by the instruction at `rip`):
-/// armed cold blocks, lazy write-back ranges, the write-back probe, and the
-/// red-zone probe's page. Whether it was claimed (the access can be retried).
-/// Called by the vectored handler, and by the fault host's trampoline for
-/// faults in title code (`faulthost.rs`: there off the title's red zone).
-pub(crate) fn handle_guest_av(kind: u64, addr: u64, rip: u64) -> bool {
+/// An access the system refused that is ours to answer, after which it can be tried again: memory of the renderer's that comes when it is touched (pages given back to the
+/// system, `native::memory::touched`; buffers only the card has, `native::touched`), and the red-zone probe's page. (`kind` 0 read, 1 write, 8 execute, by the instruction
+/// at `rip`.) Called by the vectored handler, and for the game's own code by the fault host's trampoline, off its red zone (`faulthost.rs`).
+pub(crate) fn answered(kind: u64, addr: u64, rip: u64) -> bool {
+    if (gnm::arena::START..gnm::arena::END).contains(&addr) && crate::native::touched(addr, kind == 1, describe(rip)) || crate::native::memory::touched(addr) {
+        return true;
+    }
     let page = PROBE_PAGE.load(Ordering::SeqCst);
-    if page != 0 && addr & !0xFFF == page {
-        PROBE_FAULTS.fetch_add(1, Ordering::SeqCst);
-        let mut old = 0u32;
-        unsafe { windows_sys::Win32::System::Memory::VirtualProtect(page as _, 0x1000, windows_sys::Win32::System::Memory::PAGE_READWRITE, &mut old) };
-        return true;
+    if page == 0 || addr & !0xFFF != page {
+        return false;
     }
-    let tl = crate::gpu::timeline::mark();
-    // (Armed cold blocks first: no system call. Lazy write-back ranges are
-    // never armed - cpuwatch.rs, `lazywb::after_write`.)
-    if kind == 1 && crate::gpu::cpuwatch::fault_armed(addr) {
-        crate::gpu::timeline::end_long("fault", tl, 20, || "write to a cold block".into());
-        return true;
-    }
-    if crate::gpu::lazywb::fault(addr, kind == 8, || format!("{} {} [{}]", if kind == 1 { "a write" } else { "a read" }, describe(rip), crate::log::thread_name())) {
-        crate::gpu::timeline::end_long("fault", tl, 20, || "lazy write-back".into());
-        return true;
-    }
-    if kind == 1 && crate::gpu::cpuwatch::fault(addr) {
-        crate::gpu::timeline::end_long("fault", tl, 20, || "write watch".into());
-        return true;
-    }
-    crate::gpu::wbprobe::fault(addr, kind == 1, rip, || format!("{} [{}]", describe(rip), crate::log::thread_name()))
+    PROBE_FAULTS.fetch_add(1, Ordering::SeqCst);
+    let mut old = 0u32;
+    // SAFETY: the probe's own page.
+    unsafe { windows_sys::Win32::System::Memory::VirtualProtect(page as _, 0x1000, windows_sys::Win32::System::Memory::PAGE_READWRITE, &mut old) };
+    true
 }
 
 unsafe extern "system" fn veh(info: *mut EXCEPTION_POINTERS) -> i32 {
@@ -1304,13 +1271,7 @@ unsafe extern "system" fn veh(info: *mut EXCEPTION_POINTERS) -> i32 {
         }
         if code == 0xC0000005 && rec.NumberParameters >= 2 {
             let rip = (*(*info).ContextRecord).Rip;
-            if (gnm::arena::START..gnm::arena::END).contains(&(rec.ExceptionInformation[1] as u64)) && crate::native::touched(rec.ExceptionInformation[1] as u64, rec.ExceptionInformation[0] == 1, describe(rip)) {
-                return -1;
-            }
-            if crate::native::memory::touched(rec.ExceptionInformation[1] as u64) {
-                return -1;
-            }
-            if handle_guest_av(rec.ExceptionInformation[0] as u64, rec.ExceptionInformation[1] as u64, rip) {
+            if answered(rec.ExceptionInformation[0] as u64, rec.ExceptionInformation[1] as u64, rip) {
                 return -1;
             }
             if rec.ExceptionInformation[0] != 8 && crate::thread::current().is_none() && recover_host_fault(rec.ExceptionInformation[1] as u64, rec.ExceptionInformation[0] == 1, rip) {

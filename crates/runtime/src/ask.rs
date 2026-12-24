@@ -82,7 +82,7 @@ pub fn command(args: &[&str]) -> Result<(), String> {
 }
 /// Whether the player is asked (else the caller answers for them): there is a picture to do it in.
 pub fn can() -> bool {
-    crate::native::on() && crate::letters::font().is_some() && (!crate::testrun::no_devices() || ALLOWED.load(Relaxed))
+    crate::letters::font().is_some() && (!crate::testrun::no_devices() || ALLOWED.load(Relaxed))
 }
 
 pub fn is_open() -> bool {
@@ -568,7 +568,7 @@ mod tests {
     #[test]
     fn pictures_are_read_back() {
         let px: Vec<u8> = (0..6 * 4 * 4).map(|i| if i % 4 == 3 { 255 } else { (i * 37 % 251) as u8 }).collect();
-        let p = png(&crate::gpu::texdump::png(6, 4, &px)).unwrap();
+        let p = png(&crate::png::png(6, 4, &px)).unwrap();
         assert_eq!((p.size, p.px), ([6, 4], px));
         assert!(png(b"no picture").is_none());
     }

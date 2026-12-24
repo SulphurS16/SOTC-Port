@@ -38,18 +38,7 @@ pub enum Filter {
     Sharp,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum FrameCap {
-    /// The game's own limit (its flip rate: 30 fps in play).
-    Game,
-    /// The game's own 60 fps mode (its `TargetFramesPerSeconds` ConVar set
-    /// to FPS_60 at start: the title then flips at 60 Hz in play).
-    Fps60,
-    /// The game's unlocked mode (FPS_Unlocked) and no limit of the port's.
-    Off,
-}
-
-/// The frame-rate limit of the native renderer (`frame_limit`); the game runs in its unlocked mode under it.
+/// The frame-rate limit (`frame_limit`); the game runs in its unlocked mode under it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FrameLimit {
     /// No limit (V-Sync, where it is on, still waits for the display).
@@ -395,18 +384,6 @@ pub fn variant_label(code: &str) -> &'static str {
     }
 }
 
-/// What a frame does with an effect whose shader is still being compiled
-/// (the first time the game shows it).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum NewShaders {
-    /// Waits for the compile: the game pauses for a moment.
-    Wait,
-    /// Draws the frame without that effect until its shader is ready: no
-    /// pause, the effect may be missing for a moment. (Only effects that
-    /// change nothing the game reads back: the rest are waited for.)
-    Skip,
-}
-
 /// The audio's channels: as many as the sound device has (auto), or always
 /// stereo, 5.1 or 7.1 (then fitted to the device's).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -554,13 +531,11 @@ pub struct Settings {
     pub vsync: VSync,
     pub scaling: Scaling,
     pub filter: Filter,
-    pub frame_cap: FrameCap,
     pub frame_limit: FrameLimit,
-    /// The performance overlay in a corner of the picture (native renderer): frame rate, 1 % low, frame time, load.
+    /// The performance overlay in a corner of the picture: frame rate, 1 % low, frame time, load.
     pub perf_overlay: bool,
-    /// Pictures between the game's own frames where there is room for them (native renderer).
+    /// Pictures between the game's own frames where there is room for them.
     pub in_between_frames: bool,
-    pub new_shaders: NewShaders,
     pub low_latency: LowLatency,
     pub button_prompts: ButtonPrompts,
     pub audio_channels: AudioChannels,
@@ -575,9 +550,6 @@ pub struct Settings {
     pub hdr: bool,
     /// HDR10 output: the game's white in nits.
     pub hdr_white: u32,
-    /// Threads that record the graphics queue's long runs of draws beside
-    /// its own (0 off, up to 4; None: auto, by the logical processor count).
-    pub recording_threads: Option<u32>,
     /// "auto" or part of a GPU's name (or its index in the device list).
     pub gpu: String,
     /// Master volume 0-100.
@@ -640,15 +612,13 @@ impl Default for Settings {
             vsync: VSync::On,
             scaling: Scaling::Fit,
             filter: Filter::Smooth,
-            frame_cap: FrameCap::Game,
             frame_limit: FrameLimit::Display,
             perf_overlay: false,
             in_between_frames: false,
             // (Skip: on a first play, waiting for each new effect's compile
             // made a walk at Valus present 42 frames in 75 s against 139 --
             // run 20261102-023511.)
-            new_shaders: NewShaders::Skip,
-            low_latency: LowLatency::Off,
+            low_latency: LowLatency::On,
             button_prompts: ButtonPrompts::Auto,
             audio_channels: AudioChannels::Auto,
             audio_device: "auto".into(),
@@ -658,7 +628,6 @@ impl Default for Settings {
             hdr: true,
             hdr_white: 200,
             // (auto, as a first start chooses: `auto::choose`.)
-            recording_threads: None,
             gpu: "auto".into(),
             volume: 100,
             aspect: Aspect::Display,
@@ -729,37 +698,23 @@ vsync = on
 scaling = fit
 # smooth (bilinear) or sharp (nearest pixel) scaling.
 filter = smooth
-# game = the game's own frame-rate limit (30 fps in play); 60 = the game's
-# own 60 fps mode (as on a PS4 Pro), meant for machines that draw 60 frames
-# a second; off = the game's unlocked mode, no limit. The game keeps
-# real-time speed while it draws at least 10 frames a second.
-frame_cap = game
-# The native renderer's limit (the game runs in its unlocked mode and keeps its
-# speed at any rate): display = the display's refresh rate; none = no limit;
-# or a number of frames a second, 20 to 1000.
+# The most frames a second (the game keeps its speed at any rate): display = the
+# display's refresh rate; none = no limit; or a number, 20 to 1000.
 frame_limit = display
-# The performance overlay (native renderer): on = frames a second, the 1 % low,
+# The performance overlay: on = frames a second, the 1 % low,
 # the frame time and the processor's and the graphics card's load in the top
 # left corner; off = none.
 perf_overlay = off
-# In-between frames (native renderer): on = between two frames of the game's the
+# In-between frames: on = between two frames of the game's the
 # port draws the scene again for moments on the way from one to the next, as
 # many as the display and the graphics card have room for: smoother motion where
 # the processor is what limits the frame rate; the game itself goes on at its
 # own rate. off = none.
 in_between_frames = off
-# The first time the game shows an effect, its shader is compiled: skip =
-# the frame is drawn without that effect meanwhile (no pause, the effect may
-# be missing for a moment; effects whose results the game reads are always
-# waited for); wait = the game pauses until it is ready. On a first play every
-# new place has many such effects, and waiting turns walking into seconds-long
-# pauses; once compiled they come from the graphics driver's cache in about a
-# millisecond and the two settings play alike.
-new_shaders = skip
 # Lower input lag: the game begins each frame only as the graphics card is
 # ready for it: off, on (the port's own way, on every card), reflex (NVIDIA's)
 # or boost (reflex, with the card's clock kept up).
-low_latency = off
+low_latency = on
 # The on-screen button prompts: auto (those of the device in use: keys and
 # mouse buttons, an Xbox controller's or a PlayStation one's buttons), or
 # always one kind: playstation, xbox or keyboard.
@@ -782,14 +737,6 @@ hdr = auto
 # HDR10: how bright the game's white is, in nits (80-1000; 200 suits most
 # HDR monitors' SDR brightness).
 hdr_white = 200
-# Extra threads recording the game's long runs of draws beside the main one
-# (0-4 or auto; 0 = off). Same picture either way; they need free processor
-# cores. auto = 4 with 20 or more logical processors, 2 with 12 or more,
-# else 0: on a 6-core/12-thread laptop with nothing else running, two made
-# the heaviest scene's frames ~12% shorter and others level (while another
-# game ran there they had made frames 7-16% longer); on a 12-core/24-thread
-# desktop four beat two by up to ~12% where the game draws most.
-recording_threads = auto
 # auto (a discrete GPU first) or part of the graphics card's name.
 gpu = auto
 # Master volume, 0-100.
@@ -949,12 +896,6 @@ impl Settings {
                     "sharp" | "nearest" => s.filter = Filter::Sharp,
                     _ => errs.push(bad("smooth or sharp")),
                 },
-                "frame_cap" => match lv.as_str() {
-                    "game" | "30" => s.frame_cap = FrameCap::Game,
-                    "60" => s.frame_cap = FrameCap::Fps60,
-                    "off" | "uncapped" | "0" => s.frame_cap = FrameCap::Off,
-                    _ => errs.push(bad("game, 60 or off")),
-                },
                 "frame_limit" => match lv.as_str() {
                     "none" | "off" | "0" | "unlimited" => s.frame_limit = FrameLimit::None,
                     "display" | "screen" | "refresh" => s.frame_limit = FrameLimit::Display,
@@ -962,11 +903,6 @@ impl Settings {
                         Some(n) => s.frame_limit = FrameLimit::Fps(n),
                         None => errs.push(bad("display, none or 20 to 1000")),
                     },
-                },
-                "new_shaders" => match lv.as_str() {
-                    "wait" => s.new_shaders = NewShaders::Wait,
-                    "skip" => s.new_shaders = NewShaders::Skip,
-                    _ => errs.push(bad("wait or skip")),
                 },
                 "sharpening" => match num(lv.trim_end_matches('%').trim()).filter(|&n| n <= 100) {
                     Some(n) => s.sharpening = n,
@@ -1017,11 +953,6 @@ impl Settings {
                     "reflex" => s.low_latency = LowLatency::Reflex,
                     "boost" => s.low_latency = LowLatency::Boost,
                     _ => errs.push(bad("off, on, reflex or boost")),
-                },
-                "recording_threads" => match num(v).filter(|&n| n <= 4) {
-                    _ if lv == "auto" || lv.is_empty() => s.recording_threads = None,
-                    Some(n) => s.recording_threads = Some(n),
-                    None => errs.push(bad("auto or 0-4")),
                 },
                 "gpu" => s.gpu = if v.is_empty() { "auto".into() } else { v.to_string() },
                 "volume" => match num(v).filter(|&n| n <= 100) {
@@ -1123,9 +1054,8 @@ impl Settings {
                 },
                 "game_dir" => s.game_dir = (!v.is_empty()).then(|| PathBuf::from(v)),
                 "update_dir" => s.update_dir = (!v.is_empty()).then(|| PathBuf::from(v)),
-                // (The imported another launcher's setting, in files written
-                // before it was dropped: ignored.)
-                "close_launcher" => {}
+                // (Settings of earlier versions, which files written then still hold: they have no meaning any more.)
+                "close_launcher" | "frame_cap" | "new_shaders" | "recording_threads" => {}
                 _ => errs.push(format!("settings.txt: unknown setting '{k}'")),
             }
         }
@@ -1168,11 +1098,6 @@ impl Settings {
             Filter::Smooth => "smooth",
             Filter::Sharp => "sharp",
         });
-        f.set("frame_cap", match self.frame_cap {
-            FrameCap::Game => "game",
-            FrameCap::Fps60 => "60",
-            FrameCap::Off => "off",
-        });
         let limit = match self.frame_limit {
             FrameLimit::None => "none".to_string(),
             FrameLimit::Display => "display".to_string(),
@@ -1181,10 +1106,6 @@ impl Settings {
         f.set("frame_limit", &limit);
         f.set("perf_overlay", if self.perf_overlay { "on" } else { "off" });
         f.set("in_between_frames", if self.in_between_frames { "on" } else { "off" });
-        f.set("new_shaders", match self.new_shaders {
-            NewShaders::Wait => "wait",
-            NewShaders::Skip => "skip",
-        });
         f.set("low_latency", self.low_latency.key());
         f.set("button_prompts", self.button_prompts.key());
         f.set("audio_channels", self.audio_channels.key());
@@ -1194,7 +1115,6 @@ impl Settings {
         f.set("sharpening", &self.sharpening.to_string());
         f.set("hdr", if self.hdr { "auto" } else { "off" });
         f.set("hdr_white", &self.hdr_white.to_string());
-        f.set("recording_threads", &self.recording_threads.map_or("auto".to_string(), |n| n.to_string()));
         f.set("gpu", &self.gpu);
         f.set("volume", &self.volume.to_string());
         f.set("aspect_ratio", self.aspect.key());
@@ -1254,7 +1174,7 @@ mod tests {
     #[test]
     fn values_and_errors() {
         let (s, errs) = Settings::parse(
-            "display_mode = Borderless\nresolution = 2560x1440\nrefresh_rate = 144hz\nvsync = fast # tear-free\nvolume = 70\ngame_dir = D:\\Games #1\\another port\nframe_cap = 45\nbogus = 1\nwindow_width = wide\n",
+            "display_mode = Borderless\nresolution = 2560x1440\nrefresh_rate = 144hz\nvsync = fast # tear-free\nvolume = 70\ngame_dir = D:\\Games #1\\another port\nframe_limit = 5\nbogus = 1\nwindow_width = wide\n",
         );
         assert_eq!(s.display_mode, DisplayMode::Borderless);
         assert_eq!(s.resolution, Some((2560, 1440)));
@@ -1262,11 +1182,10 @@ mod tests {
         assert_eq!(s.vsync, VSync::Fast);
         assert_eq!(s.volume, 70);
         assert_eq!(s.game_dir, Some(PathBuf::from("D:\\Games #1\\another port")));
-        assert_eq!(s.frame_cap, FrameCap::Game);
         assert_eq!(errs.len(), 3, "{errs:?}");
-        let (s, errs) = Settings::parse("frame_cap = 60 # experimental\n");
+        // (Settings of earlier versions say nothing any more, and are no mistake.)
+        let (_, errs) = Settings::parse("frame_cap = 60 # experimental\nnew_shaders = wait\nrecording_threads = 2\n");
         assert!(errs.is_empty(), "{errs:?}");
-        assert_eq!(s.frame_cap, FrameCap::Fps60);
     }
 
     #[test]
@@ -1344,9 +1263,6 @@ mod tests {
             refresh_rate: 60,
             vsync: VSync::Off,
             filter: Filter::Sharp,
-            frame_cap: FrameCap::Fps60,
-            new_shaders: NewShaders::Skip,
-            recording_threads: None,
             aspect: Aspect::R21x9,
             field_of_view: 115,
             camera_distance: 130,

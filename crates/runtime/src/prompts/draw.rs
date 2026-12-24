@@ -369,6 +369,6 @@ mod tests {
                 }
             }
         }
-        std::fs::write(to, crate::gpu::texdump::png(w as u32, h as u32, &out)).unwrap();
+        std::fs::write(to, crate::png::png(w as u32, h as u32, &out)).unwrap();
     }
 }

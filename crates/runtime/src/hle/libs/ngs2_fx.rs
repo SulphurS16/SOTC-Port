@@ -343,8 +343,9 @@ impl Reverb {
         true
     }
 
-    /// One frame: mono input, the output channels out (multichannel: all but
+    /// One frame, for the tests: mono input, the output channels out (multichannel: all but
     /// the LFE; otherwise FL and FR).
+    #[cfg(test)]
     pub fn process(&mut self, x: f32) -> [f32; 8] {
         let mut out = Vec::with_capacity(1);
         self.process_block(&[x], &mut out);

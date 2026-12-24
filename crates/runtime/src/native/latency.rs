@@ -28,7 +28,12 @@ use std::sync::atomic::{AtomicU8, AtomicU64, Ordering::*};
 use std::time::{Duration, Instant};
 
 /// The setting: 0 off, 1 on (the port's own), 2 NVIDIA's Reflex, 3 Reflex with the card's clock kept up (both as on where the card has no Reflex).
-pub static MODE: AtomicU8 = AtomicU8::new(1);
+static MODE: AtomicU8 = AtomicU8::new(1);
+/// The player's choice (settings.txt `low_latency`, the PC page's row), from the next frame on.
+pub fn set_mode(m: sotc_config::settings::LowLatency) {
+    use sotc_config::settings::LowLatency::*;
+    MODE.store(match m { Off => 0, On => 1, Reflex => 2, Boost => 3 }, Relaxed);
+}
 /// For comparisons: 0 as the setting says, 1 the port's own (even where there is Reflex), 2 Reflex, 3 off (`latency` command,
 /// `SOTC_LATENCY=own|reflex|off`).
 static FORCE: AtomicU8 = AtomicU8::new(0);

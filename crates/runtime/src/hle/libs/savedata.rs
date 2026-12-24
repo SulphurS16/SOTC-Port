@@ -57,12 +57,6 @@ static CAPACITY: Mutex<[u64; 16]> = Mutex::new([0; 16]);
 /// backup, until the backup is written.
 static WRITABLE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
-/// Whether a save is mounted writable (the title may be writing it): a
-/// forced exit waits for that (`gpu::vk::report_device_lost`).
-pub fn writing() -> bool {
-    WRITABLE.load(std::sync::atomic::Ordering::SeqCst) != 0
-}
-
 fn set_writable(slot: usize, on: bool) {
     if on {
         WRITABLE.fetch_or(1 << slot, std::sync::atomic::Ordering::SeqCst);
@@ -623,7 +617,6 @@ sysv! {
     fn sceSaveDataSetSaveDataMemory(user: i32, buf: *const u8, size: u64, offset: i64) -> i32 {
         use std::os::windows::fs::FileExt;
         let f = match std::fs::OpenOptions::new().write(true).open(memory_file(user)) { Ok(f) => f, Err(_) => return ERR_NOT_FOUND };
-        crate::gpu::os_access(buf as u64, size);
         if f.seek_write(std::slice::from_raw_parts(buf, size as usize), offset as u64).is_err() { return ERR_INTERNAL; }
         0
     }
