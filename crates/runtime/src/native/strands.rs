@@ -47,6 +47,9 @@ const BONES: u64 = 0x1A0;
 const FAR: u64 = 0x2f3b8c0;
 /// Where something is held (0x5f5b70: the place, what holds it).
 const PLACE: u64 = 0x5f5b70;
+/// What keeps the points of the original's reins together: of all cloth that isn't a chain of things, only they have an end that is held. For any other that part of its memory was never
+/// written, and what lies there by chance is no holder (run 20261224-233849: a crash on the way from the fifth colossus to the sixth).
+const REINS: u64 = 0x6f6d80;
 
 type P = [f32; 4];
 type Bone = [[f32; 4]; 4];
@@ -130,16 +133,17 @@ struct There {
     points: usize,
     def: u64,
     first: u64,
+    reins: bool,
 }
 impl There {
     /// None: of a kind (chains of things) or a size this isn't for.
-    unsafe fn of(cloth: u64, thing: u64) -> Option<There> {
+    unsafe fn of(cloth: u64, thing: u64, bodies: u64) -> Option<There> {
         // SAFETY: the caller's: what the game's own function is handed.
         unsafe {
             let def: u64 = rd(cloth + DEF);
             let (kind, strands, points): (i16, u32, u32) = (rd(def), rd(def + 4), rd(def + 8));
             let first = rd(cloth + STRANDS);
-            (kind != 1 && (1..=256).contains(&strands) && (2..=128).contains(&points) && first != 0).then_some(There { cloth, thing, strands: strands as usize, points: points as usize, def, first })
+            (kind != 1 && (1..=256).contains(&strands) && (2..=128).contains(&points) && first != 0).then_some(There { cloth, thing, strands: strands as usize, points: points as usize, def, first, reins: bodies == base() + REINS })
         }
     }
     unsafe fn read(&self, s: usize, at: u64) -> Vec<P> {
@@ -202,7 +206,7 @@ fn paced(f: Solver, step: f32, a_second: f32, cloth: u64, thing: u64, air: u32, 
         return own(step, a_second);
     }
     // SAFETY: the game's cloth and the thing it belongs to, as it hands them to its own function.
-    let Some(there) = (unsafe { There::of(cloth, thing) }) else { return own(step, a_second) };
+    let Some(there) = (unsafe { There::of(cloth, thing, bodies) }) else { return own(step, a_second) };
     let mut c = CLOTHS.lock().get_or_insert_with(HashMap::new).remove(&cloth).unwrap_or_default();
     let frame = FRAME.load(Relaxed);
     if c.def != there.def || c.strands.len() != there.strands || c.strands.iter().any(|s| s.is.len() != there.points && !s.is.is_empty()) || frame > c.frame + 30 {
@@ -281,7 +285,7 @@ impl Cloth {
                 t.turn();
             }
             let part = (self.owed / whole).clamp(0.0, 1.0);
-            let held = rd::<u8>(t.cloth + HELD) != 0;
+            let held = t.reins && rd::<u8>(t.cloth + HELD) != 0;
             let end = if held { t.points.checked_sub(1 + rd::<u8>(t.cloth + BEHIND) as usize) } else { None };
             for (i, s) in self.strands.iter_mut().enumerate() {
                 let bone = t.bone(i);
