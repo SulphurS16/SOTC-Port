@@ -332,6 +332,24 @@ pub fn resized(base: u64, display: u64) {
     unsafe { ((display + 4) as *mut f32).write_unaligned(shape()) };
 }
 
+/// The languages the European version offers (texts and subtitles; its table of regions, 0x52ec10, takes them from here), a bit each by the title's numbers: 15 of the 23 whose
+/// texts and letters its archives hold.
+const LANGUAGES: ([u64; 3], u32) = ([0x1013cf0, 0x1013cf4, 0x1013cfc], 0x36e_5762);
+/// All of those: besides them traditional and simplified Chinese (2, 3), American English (7), Japanese (15), Korean (16), Brazilian Portuguese (20), Latin American Spanish (23)
+/// and Thai (26). (No menu texts are there for Czech, Greek and Canadian French: 4, 13, 11.)
+const ALL_LANGUAGES: u32 = 0x7ff_d7ee;
+
+fn patch_languages(p: &mut Patcher) {
+    let (at, own) = LANGUAGES;
+    if at.iter().any(|&a| p.image.get(a as usize..a as usize + 4) != Some(&own.to_le_bytes())) {
+        return crate::warn!("languages: the title's table is not as expected: it offers its own");
+    }
+    for a in at {
+        p.image[a as usize..a as usize + 4].copy_from_slice(&ALL_LANGUAGES.to_le_bytes());
+    }
+    crate::info!("languages: all {} the title has texts for, instead of {}", ALL_LANGUAGES.count_ones(), own.count_ones());
+}
+
 /// Points a side of the sun's five shadow maps (kRTT_CascadedShadow), which the title makes with 1024 (`mov edx, 400h` before its call of
 /// `ViewportRenderTargets`, 0x9aef0): what it derives from their size it takes from the maps.
 fn patch_shadow_maps(p: &mut Patcher) {
@@ -500,6 +518,7 @@ pub fn apply(p: &mut Patcher, name: &str) {
     patch_render_size(p);
     patch_ui_size(p);
     patch_shadow_maps(p);
+    patch_languages(p);
     crate::fov::install(p);
     crate::bytime::workers(p);
     crate::bytime::install(p);

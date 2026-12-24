@@ -224,6 +224,19 @@ Up Arrow	Freccia su
 Down Arrow	Freccia giù
 Left Arrow	Freccia sinistra
 Right Arrow	Freccia destra
+Space	Spazio
+Enter	Invio
+Backspace	Backspace
+Insert	Ins
+Delete	Canc
+Home	Home
+End	Fine
+Page Up	Pag su
+Page Down	Pag giù
+Caps Lock	Bloc Maiusc
+Num Lock	Bloc Num
+Print Screen	Stamp
+Numpad {}	Tast. num. {}
 Left Stick Click	Clic levetta sinistra
 Right Stick Click	Clic levetta destra
 Cross	Croce

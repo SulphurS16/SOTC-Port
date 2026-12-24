@@ -88,7 +88,7 @@ fn whole(name: &str, language: &'static str) -> Result<([Arc<Vec<u8>>; 2], usize
     let fonts = system(language);
     let n = if fonts.is_empty() { 0 } else { add(&mut table, &mut picture, &wanted, &fonts)? };
     letters::for_language(language, &table, &picture);
-    Ok(([(table, foot), (picture, foot2)].map(|(d, f)| Arc::new(bpdata::resource::stored(&d, &f))), n))
+    Ok(([(table, foot), (picture, foot2)].map(|(d, f)| Arc::new(bpdata::resource::packed(&d, &f))), n))
 }
 
 fn word(d: &[u8], at: usize) -> u32 {

@@ -42,8 +42,7 @@ pub struct Program {
     pub name: String,
     pub source: shaders::Program,
     shader: OnceLock<Option<Shader>>,
-    /// Its translation's words until its module is made (`shader` has none), and how many there were.
-    words: Mutex<Vec<u32>>,
+    /// How many words its translation has (`shader` has none of them).
     size: AtomicUsize,
     /// The user register an indirect draw's first instance goes into (vertex programs).
     pub instance_register: Option<u8>,
@@ -586,7 +585,6 @@ impl Programs {
                     registers: source.user_registers().min(16) as u32,
                     source,
                     shader: OnceLock::new(),
-                    words: Mutex::default(),
                     size: AtomicUsize::new(0),
                     first: Default::default(),
                     others: Default::default(),
@@ -761,7 +759,10 @@ impl Programs {
                     }
                 }
             };
+            // (Taken from the lines of what nothing is known to use: only for the disk, where the port keeps what is compiled.)
+            let spare = self.g.keeps() && (counted == Some(1) || counted.is_none());
             let _ = match p.source.stage {
+                _ if spare => self.put_by(p, edition),
                 Stage::Compute => self.compute_as(p, edition, false).is_some(),
                 // (The part of its kind made ahead, where pipelines are joined from parts: a vertex program's for the formats its buffers are known to have, else
                 // the one that reads them while running.)
@@ -863,36 +864,16 @@ impl Programs {
     pub fn count(&self) -> usize {
         self.by_hash.lock().len()
     }
-    /// Programs whose translation's words are still held (`Program::words`), and their bytes.
-    pub fn words_held(&self) -> (usize, usize) {
-        let l: Vec<&'static Program> = self.by_hash.lock().values().copied().collect();
-        l.iter().map(|p| p.words.lock().capacity() * 4).filter(|n| *n > 0).fold((0, 0), |(n, b), x| (n + 1, b + x))
-    }
-
     pub fn shader<'a>(&self, p: &'a Program) -> Option<&'a Shader> {
-        p.shader.get_or_init(|| self.translated(p, false)).as_ref()
+        p.shader.get_or_init(|| self.translated(p)).as_ref()
     }
-    /// `module`: its module is made right after this. (Else the words go, where they are kept in the file: most programs that are only asked what they read never get a module, or
-    /// one of another edition. Those of 16,000 programs came to 1.2 GB on 2026-12-23, 400 MB were still held the day after.)
-    fn translated(&self, p: &Program, module: bool) -> Option<Shader> {
-        match self.timed(p, &Variant::default(), "default") {
-            Ok((mut s, _)) => {
-                p.size.store(s.spirv.len(), Relaxed);
-                let w = std::mem::take(&mut s.spirv);
-                if module || self.translations.get().is_none() {
-                    *p.words.lock() = w;
-                }
-                Some(s)
-            }
-            Err(e) => {
-                gpu::say(2, &format!("{}: not translated: {e}", p.name));
-                None
-            }
-        }
+    fn translated(&self, p: &Program) -> Option<Shader> {
+        self.timed(p, &Variant::default(), "default").map_err(|e| gpu::say(2, &format!("{}: not translated: {e}", p.name))).ok().map(|x| x.0)
     }
     /// Keeps translations in that file between runs.
     pub fn keep_translations(&self, file: std::path::PathBuf) {
-        self.translations.set(crate::translations::Translations::open(file, &self.options)).ok();
+        // (Where nothing compiled is kept yet, most of its words are asked for soon.)
+        self.translations.set(crate::translations::Translations::open(file, &self.options, !self.g.keeps_some())).ok();
     }
 
     /// Reads what earlier runs learned about programs' images from a file, and keeps it there.
@@ -1242,30 +1223,22 @@ impl Programs {
         let x = p.of(edition);
         x.module
             .get_or_init(|| {
-                if edition != 0 {
-                    let moves = if x.moves { crate::moves::HOW.get().map(|h| h.0) } else { None };
-                    let s = self.timed(p, &Variant { images: x.images.clone(), moves, ..Default::default() }, if x.moves { "noting how far things go" } else { "with images" });
-                    return s.map(|x| x.1.unwrap()).map_err(|e| gpu::say(2, &format!("{}: {e}", p.name))).ok();
-                }
-                p.shader.get_or_init(|| self.translated(p, true)).as_ref()?;
-                let mut w = std::mem::take(&mut *p.words.lock());
-                if w.is_empty() {
-                    w = self.timed(p, &Variant::default(), "default").ok()?.0.spirv;
-                }
-                self.g.module(&w).map(|m| m.with_words(self.again(p, Variant::default()))).map_err(|e| gpu::say(2, &format!("{}: {e}", p.name))).ok()
+                let moves = if x.moves { crate::moves::HOW.get().map(|h| h.0) } else { None };
+                let v = if edition == 0 { Variant::default() } else { Variant { images: x.images.clone(), moves, ..Default::default() } };
+                let what = if edition == 0 { "default" } else if x.moves { "noting how far things go" } else { "with images" };
+                self.timed(p, &v, what).map_err(|e| gpu::say(2, &format!("{}: {e}", p.name))).ok().map(|x| x.1)
             })
             .as_ref()
     }
 
-    /// A program's words once more, for a module that was let go (`gpu::Module::let_go`): from the kept translations, or translated
-    /// again.
-    fn again(&self, p: &Program, v: Variant) -> impl Fn() -> Option<Vec<u32>> + Send + Sync + 'static {
-        let hash = p.hash;
-        move || {
-            let s = *ALL.get()?;
-            let p = s.by_hash.lock().get(&hash).copied()?;
-            s.timed(p, &v, "default").ok().map(|x| x.0.spirv)
-        }
+    /// A variant's words, for whatever has to be compiled of it: from the kept translations, or translated again.
+    fn words(&self, p: &Program, v: &Variant) -> Option<Vec<u32>> {
+        let v = self.whole_variant(p, v);
+        let kept = self.translations.get().and_then(|k| k.words(k.key(&p.source, &v)?));
+        kept.or_else(|| p.source.translate(&self.options, &v).map_err(|e| gpu::say(2, &format!("{}: {e}", p.name))).ok().map(|s| s.spirv))
+    }
+    fn whole_variant(&self, p: &Program, v: &Variant) -> Variant {
+        Variant { unasked: self.options.wishes && self.unasked.read().contains(&p.code), ..v.clone() }
     }
 
     /// The pipeline of a compute program's edition; waits for it if it isn't done.
@@ -1303,6 +1276,27 @@ impl Programs {
         r
     }
 
+    /// A program nothing is known to use: compiled once and put by, and not held: whoever wants it later has it from the disk in a millisecond or two. (All 16,000 programs held ready
+    /// took 1 to 2 GB of the PC's memory until 2026-12-24.) True: it is there.
+    fn put_by(&self, p: &'static Program, edition: u8) -> bool {
+        let Some(m) = self.module(p, edition) else { return false };
+        let done = if p.source.stage == Stage::Compute {
+            let Some(s) = self.shader(p) else { return false };
+            let lanes = if s.wave64 { 64 } else { self.options.subgroup_size };
+            self.g.compute_kept(m, lanes) || self.g.compute(m, lanes).map_err(|e| gpu::say(2, &format!("{}: {e}", p.name))).is_ok()
+        } else {
+            let pixel = p.source.stage == Stage::Pixel;
+            let l = p.known_sets();
+            let one = |f: u16| {
+                let d = self.part_of(m, if pixel { PIXEL_PART } else { FRONT_PART }, f);
+                self.g.part_kept(&d, pixel) || if pixel { self.g.part_pixel(&d) } else { self.g.part_front(&d) }.map_err(|e| gpu::say(2, &e)).is_ok()
+            };
+            if l.is_empty() { one(0) } else { l.iter().all(|f| one(*f)) }
+        };
+        m.let_go();
+        done
+    }
+
     /// A dispatch wants the pipeline of a compute program's edition: a helper makes it before anything else, and what waits for it is the frame's
     /// commands (`tape::Made::Later`), not the game's thread. False: it couldn't be made.
     pub fn want(&self, p: &'static Program, edition: u8) -> bool {
@@ -1338,10 +1332,6 @@ impl Programs {
         x.many.get_or_init(|| {
             let v = Variant { images: if edition == 0 { vec![] } else { x.images.clone() }, many: true, ..Default::default() };
             let (s, m) = self.timed(p, &v, "many at once").map_err(|e| gpu::say(1, &format!("{}: {e}", p.name))).ok()?;
-            let m = match m {
-                Some(m) => m,
-                None => self.g.module(&s.spirv).map_err(|e| gpu::say(1, &format!("{}: {e}", p.name))).ok()?,
-            };
             self.g.compute(&m, if s.wave64 { 64 } else { self.options.subgroup_size }).map_err(|e| gpu::say(1, &format!("{}, many at once: {e}", p.name))).ok()
         });
     }
@@ -1381,35 +1371,52 @@ impl Programs {
         self.waited.1.fetch_add(t.elapsed().as_micros() as u64, Relaxed);
     }
 
-    /// A translation and, but for the default one (whose module isn't used when the program's images are known), its module.
+    /// What a translation says, without its words, and its module, which asks for them when something has to be compiled.
     /// Slow ones are told. (They took 17 ms on average while every one waited for the process heap's lock; 2 since.)
-    fn timed(&self, p: &Program, v: &Variant, what: &str) -> Result<(Shader, Option<Module>), String> {
+    fn timed(&self, p: &Program, v: &Variant, what: &str) -> Result<(Shader, Module), String> {
         let t = std::time::Instant::now();
-        let v = &Variant { unasked: self.options.wishes && self.unasked.read().contains(&p.code), ..v.clone() };
+        let v = &self.whole_variant(p, v);
         let kept = self.translations.get().and_then(|k| Some((k, k.key(&p.source, v)?)));
-        let s = match kept.and_then(|(k, key)| k.get(key)) {
-            Some(s) => s,
+        let (s, n, key) = match kept.and_then(|(k, key)| Some((k.said(key)?, key))) {
+            Some(((s, n), key)) => (s, n as usize, Some(key)),
             None => {
-                let s = p.source.translate(&self.options, v)?;
-                if let Some((k, key)) = kept {
-                    k.put(key, &s);
+                let mut s = p.source.translate(&self.options, v)?;
+                let n = s.spirv.len();
+                // (`GNM_SPIRV_HASHES=<file>`: each new translation's program, variant and words' hash appended there, to see whether two runs
+                // make the same words: the driver knows a program only by them.)
+                static HASHES: OnceLock<Option<Mutex<std::fs::File>>> = OnceLock::new();
+                if let Some(f) = HASHES.get_or_init(|| std::env::var("GNM_SPIRV_HASHES").ok().and_then(|f| std::fs::OpenOptions::new().create(true).append(true).open(f).ok()).map(Mutex::new)) {
+                    use std::io::Write;
+                    let _ = writeln!(f.lock(), "{:016x} {what} {:?} {:016x} {n}", p.hash, v.record, fnv(0xcbf2_9ce4_8422_2325, &s.spirv));
                 }
-                s
+                match kept {
+                    Some((k, key)) => {
+                        k.put(key, &mut s);
+                        (s, n, Some(key))
+                    }
+                    None => (s, n, None),
+                }
             }
         };
-        // (`GNM_SPIRV_HASHES=<file>`: each translation's program, variant and words' hash appended there, to see whether two runs
-        // make the same words: the driver's caches know a part only by them.)
-        static HASHES: OnceLock<Option<Mutex<std::fs::File>>> = OnceLock::new();
-        if let Some(f) = HASHES.get_or_init(|| std::env::var("GNM_SPIRV_HASHES").ok().and_then(|f| std::fs::OpenOptions::new().create(true).append(true).open(f).ok()).map(Mutex::new)) {
-            use std::io::Write;
-            let _ = writeln!(f.lock(), "{:016x} {what} {:?} {:016x} {}", p.hash, v.record, fnv(0xcbf2_9ce4_8422_2325, &s.spirv), s.spirv.len());
+        if what == "default" {
+            p.size.store(n, Relaxed);
         }
-        let m = if what == "default" { None } else { Some(self.g.module(&s.spirv)?.with_words(self.again(p, v.clone()))) };
+        let (hash, own) = (p.hash, v.clone());
+        let again = move || {
+            let s = *ALL.get()?;
+            let p = s.by_hash.lock().get(&hash).copied()?;
+            s.words(p, &own)
+        };
+        // (Its number: the same program, variant, options and translator.)
+        let m = match key {
+            Some(k) => self.g.module_later(fnv(k, &[crate::translations::version() as u32, (crate::translations::version() >> 32) as u32]), again),
+            None => self.g.module(&s.spirv)?.with_words(again),
+        };
         static TOLD: AtomicUsize = AtomicUsize::new(0);
         if t.elapsed().as_millis() >= 50 && TOLD.fetch_add(1, Relaxed) < 20 {
-            gpu::say(1, &format!("{} ({what}): translated in {} ms, {} words", p.name, t.elapsed().as_millis(), s.spirv.len()));
+            gpu::say(1, &format!("{} ({what}): translated in {} ms, {n} words", p.name, t.elapsed().as_millis()));
         }
-        Ok((s, m))
+        Ok((Shader { spirv: Vec::new(), ..s }, m))
     }
 
     /// A program for a special use. (`missing` `POSITION`: only what a vertex program's position needs.)
@@ -1425,7 +1432,7 @@ impl Programs {
         let (inside, register) = (record < LAST_SMALL && record & INSIDE != 0, record & !INSIDE);
         let v = Variant { missing_inputs: missing, flip_targets: flip, images, record: (record < LAST_SMALL).then_some(register), last, position, inside, ..Default::default() };
         let t = std::time::Instant::now();
-        let m = self.timed(p, &v, "variant").map(|x| x.1.unwrap()).map_err(|e| gpu::say(2, &format!("{}: {e}", p.name))).ok();
+        let m = self.timed(p, &v, "variant").map(|x| x.1).map_err(|e| gpu::say(2, &format!("{}: {e}", p.name))).ok();
         self.spent[2].fetch_add(1, Relaxed);
         self.spent[3].fetch_add(t.elapsed().as_micros() as u64, Relaxed);
         // (Why: inputs the vertex program doesn't hand over, targets of the other kind of number, a counted draw's pointer.)
@@ -1528,21 +1535,26 @@ impl Programs {
         s
     }
 
+    /// What such a part is made for.
+    fn part_of<'a>(&self, m: &'a Module, kind: u8, formats: u16) -> PipelineDesc<'a> {
+        let mut d = PipelineDesc { samples: 1, clamp_depth: true, wireframe: kind == LINES_PART, ..Default::default() };
+        if kind == PIXEL_PART {
+            d.pixel = Some(m);
+        } else {
+            d.vertex = Some(m);
+            d.vertex_constants = self.words_of(formats);
+        }
+        d
+    }
+
     /// A module's part of pipelines, made now if it isn't yet; `formats`: a vertex program's for buffers with that set of them.
     fn part(&self, m: &Module, kind: u8, formats: u16) -> Option<Arc<Part>> {
         let key = (m as *const Module as usize, kind, formats);
         if let Some(p) = self.parts.read().get(&key) {
             return Some(p.clone());
         }
-        let mut d = PipelineDesc { samples: 1, clamp_depth: true, wireframe: kind == LINES_PART, ..Default::default() };
-        let p = if kind == PIXEL_PART {
-            d.pixel = Some(m);
-            self.g.part_pixel(&d)
-        } else {
-            d.vertex = Some(m);
-            d.vertex_constants = self.words_of(formats);
-            self.g.part_front(&d)
-        };
+        let d = self.part_of(m, kind, formats);
+        let p = if kind == PIXEL_PART { self.g.part_pixel(&d) } else { self.g.part_front(&d) };
         let p = Arc::new(p.map_err(|e| gpu::say(2, &e)).ok()?);
         // (Another part of it is rarely wanted: wireframe.)
         m.let_go();

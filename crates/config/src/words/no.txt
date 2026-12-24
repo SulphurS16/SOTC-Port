@@ -224,6 +224,19 @@ Up Arrow	Pil opp
 Down Arrow	Pil ned
 Left Arrow	Pil venstre
 Right Arrow	Pil høyre
+Space	Mellomrom
+Enter	Enter
+Backspace	Backspace
+Insert	Insert
+Delete	Delete
+Home	Home
+End	End
+Page Up	Page Up
+Page Down	Page Down
+Caps Lock	Caps Lock
+Num Lock	Num Lock
+Print Screen	Print Screen
+Numpad {}	Numerisk {}
 Left Stick Click	Klikk på venstre spak
 Right Stick Click	Klikk på høyre spak
 Cross	Kryss

@@ -224,6 +224,19 @@ Up Arrow	Pfeil hoch
 Down Arrow	Pfeil runter
 Left Arrow	Pfeil links
 Right Arrow	Pfeil rechts
+Space	Leertaste
+Enter	Eingabe
+Backspace	Rücktaste
+Insert	Einfg
+Delete	Entf
+Home	Pos1
+End	Ende
+Page Up	Bild auf
+Page Down	Bild ab
+Caps Lock	Feststelltaste
+Num Lock	Num
+Print Screen	Druck
+Numpad {}	Ziffernblock {}
 Left Stick Click	Linker Stick (drücken)
 Right Stick Click	Rechter Stick (drücken)
 Cross	Kreuz

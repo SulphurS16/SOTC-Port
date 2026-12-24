@@ -341,6 +341,20 @@ pub fn set_log(f: Log) {
     LOG.set(f).ok();
 }
 /// Writes a message the way this crate's own go (0 a note, 1 a warning, 2 an error).
+/// All of a file; None: there is none. A third of a second of tries where the system refuses for now (no memory left, a virus scanner has it).
+pub fn read_there(p: &std::path::Path) -> std::io::Result<Option<Vec<u8>>> {
+    let mut tries = 0;
+    loop {
+        match std::fs::read(p) {
+            Ok(b) => return Ok(Some(b)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) if tries == 10 => return Err(e),
+            Err(_) => std::thread::sleep(std::time::Duration::from_millis(30)),
+        }
+        tries += 1;
+    }
+}
+
 pub fn say(level: u8, text: &str) {
     log(level, format_args!("{text}"));
 }

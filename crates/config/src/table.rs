@@ -402,7 +402,7 @@ mod tests {
         let mut texts: Vec<String> = PAGES.iter().flat_map(|p| [p.name.to_string(), p.help.to_string()]).collect();
         for d in DEFS {
             assert!(d.label.chars().count() <= 22, "{}", d.label);
-            texts.extend([d.label.to_string(), help(d, |t| t.to_string())]);
+            texts.extend([d.label.to_string(), d.help.to_string()]);
             texts.extend(values(d.key, &everything(), "").into_iter().map(|v| v.1));
         }
         for t in &texts {

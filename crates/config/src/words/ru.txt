@@ -224,6 +224,19 @@ Up Arrow	Стрелка вверх
 Down Arrow	Стрелка вниз
 Left Arrow	Стрелка влево
 Right Arrow	Стрелка вправо
+Space	Пробел
+Enter	Enter
+Backspace	Backspace
+Insert	Insert
+Delete	Delete
+Home	Home
+End	End
+Page Up	Page Up
+Page Down	Page Down
+Caps Lock	Caps Lock
+Num Lock	Num Lock
+Print Screen	Print Screen
+Numpad {}	Num {}
 Left Stick Click	Нажатие левого стика
 Right Stick Click	Нажатие правого стика
 Cross	Крест

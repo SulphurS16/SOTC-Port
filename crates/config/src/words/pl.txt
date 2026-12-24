@@ -224,6 +224,19 @@ Up Arrow	Strzałka w górę
 Down Arrow	Strzałka w dół
 Left Arrow	Strzałka w lewo
 Right Arrow	Strzałka w prawo
+Space	Spacja
+Enter	Enter
+Backspace	Backspace
+Insert	Insert
+Delete	Delete
+Home	Home
+End	End
+Page Up	Page Up
+Page Down	Page Down
+Caps Lock	Caps Lock
+Num Lock	Num Lock
+Print Screen	Print Screen
+Numpad {}	Num {}
 Left Stick Click	Wciśnięcie lewej gałki
 Right Stick Click	Wciśnięcie prawej gałki
 Cross	Krzyżyk

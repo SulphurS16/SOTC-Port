@@ -224,6 +224,19 @@ Up Arrow	Flèche haut
 Down Arrow	Flèche bas
 Left Arrow	Flèche gauche
 Right Arrow	Flèche droite
+Space	Espace
+Enter	Entrée
+Backspace	Retour arrière
+Insert	Inser
+Delete	Suppr
+Home	Début
+End	Fin
+Page Up	Page préc.
+Page Down	Page suiv.
+Caps Lock	Verr. maj
+Num Lock	Verr. num
+Print Screen	Impr. écran
+Numpad {}	Pavé num. {}
 Left Stick Click	Clic du stick gauche
 Right Stick Click	Clic du stick droit
 Cross	Croix

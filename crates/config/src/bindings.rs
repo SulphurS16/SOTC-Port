@@ -404,9 +404,20 @@ pub fn input_name(i: Input) -> String {
     }
 }
 
+/// What stands on one of the keys that carry other signs on other keyboards, by the system that knows the player's; set once by whoever shows keys.
+pub static SIGN: std::sync::OnceLock<fn(u8) -> Option<char>> = std::sync::OnceLock::new();
+
 /// How an input is shown.
 pub fn input_label(i: Input) -> String {
     let n = input_name(i);
+    if let Input::Key(k @ (0xBA..=0xC0 | 0xDB..=0xDF | 0xE2)) = i {
+        if let Some(c) = SIGN.get().and_then(|f| f(k)).filter(|c| !c.is_control() && !c.is_whitespace()) {
+            return c.to_uppercase().collect();
+        }
+    }
+    if let Some(d) = n.strip_prefix("Numpad").filter(|d| d.len() == 1) {
+        return format!("Numpad {d}");
+    }
     let fixed = [
         ("LShift", "Left Shift"),
         ("RShift", "Right Shift"),
@@ -424,6 +435,13 @@ pub fn input_label(i: Input) -> String {
         ("PageUp", "Page Up"),
         ("PageDown", "Page Down"),
         ("CapsLock", "Caps Lock"),
+        ("NumLock", "Num Lock"),
+        ("PrintScreen", "Print Screen"),
+        ("NumpadMultiply", "Numpad *"),
+        ("NumpadAdd", "Numpad +"),
+        ("NumpadSubtract", "Numpad -"),
+        ("NumpadDecimal", "Numpad ."),
+        ("NumpadDivide", "Numpad /"),
         ("Up", "Up Arrow"),
         ("Down", "Down Arrow"),
         ("Left", "Left Arrow"),

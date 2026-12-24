@@ -1,6 +1,7 @@
 //! Translations kept between runs (`native-translations.bin` beside the pipeline cache). With the driver's pipelines kept too, a
 //! place seen before is drawn without translating or compiling anything: before, its first frames waited for the translations.
-//! A record is the key (program, variant, options), its length and the translation from `Shader::to_bytes`, deflated. New ones
+//! A record is the key (program, variant, options), its length, and the translation: how many words it has, what it says besides (`Shader::to_bytes` without words, its length first; all of
+//! that is read at the start, some 7 MB), then the words, deflated, read only where something has to be compiled of them. New ones
 //! are added at the end now and then while the game runs (`save`: a first start's come to half a gigabyte, and a game that stops
 //! badly mustn't lose them); a file of another translator version or other options is begun again.
 
@@ -13,7 +14,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
-const MAGIC: &[u8; 8] = b"SOTCTR01";
+const MAGIC: &[u8; 8] = b"SOTCTR02";
 const HEAD: u64 = 24;
 
 pub struct Translations {
@@ -33,13 +34,21 @@ pub struct Translations {
 #[derive(Default)]
 struct Kept {
     file: Option<std::fs::File>,
-    /// Where each kept translation lies in the file: its record's bytes after the key and the length.
-    at: HashMap<u64, (u64, u32)>,
+    /// Each kept translation: what it says, and where its words lie in the file.
+    at: HashMap<u64, Lies>,
     /// There is no file, or it holds another version's: it is begun again when new ones are written.
     stale: bool,
     /// It couldn't be read (the system had no memory left, or something else had it): before anything is written it is tried again, and never begun again for that. (On 2026-12-24 two
     /// starts on a PC without free memory took a file they couldn't read for none, and 330 MB were made anew.)
     unread: bool,
+}
+/// A kept translation: how many words, what else it says, where its deflated words lie and how many bytes they are.
+#[derive(Clone)]
+struct Lies {
+    count: u32,
+    said: Box<[u8]>,
+    at: u64,
+    n: u32,
 }
 impl Kept {
     /// What is in the file; `Err`: it is there and can't be read now.
@@ -58,7 +67,7 @@ impl Kept {
         if h != *head {
             return Ok(k);
         }
-        // The index: keys and lengths, a few bytes in every 24 KB of the file, so a small buffer: with one of 64 KB the 22,246 of this PC took 1.5 s, all of the file being read
+        // The index: keys, lengths and what each says, some hundred bytes in every 24 KB of the file, so a small buffer: with one of 64 KB the 22,246 of this PC took 1.5 s, all of the file being read
         // twice over; with this 0.2 (examples/index.rs, 2026-12-24).
         let size = f.metadata()?.len();
         let mut r = std::io::BufReader::with_capacity(512, &mut f);
@@ -68,11 +77,19 @@ impl Kept {
             r.read_exact(&mut rec)?;
             let key = u64::from_le_bytes(rec[..8].try_into().unwrap());
             let n = u32::from_le_bytes(rec[8..].try_into().unwrap());
-            if pos + 12 + n as u64 > size {
+            if n < 8 || pos + 12 + n as u64 > size {
                 break;
             }
-            r.seek_relative(n as i64)?;
-            k.at.insert(key, (pos + 12, n));
+            let mut two = [0u8; 8];
+            r.read_exact(&mut two)?;
+            let [count, long] = [0, 4].map(|i| u32::from_le_bytes(two[i..i + 4].try_into().unwrap()));
+            if long > n - 8 {
+                break;
+            }
+            let mut said = vec![0u8; long as usize].into_boxed_slice();
+            r.read_exact(&mut said)?;
+            r.seek_relative((n - 8 - long) as i64)?;
+            k.at.insert(key, Lies { count, said, at: pos + 20 + long as u64, n: n - 8 - long });
             pos += 12 + n as u64;
         }
         drop(r);
@@ -110,10 +127,11 @@ pub fn current(path: &std::path::Path) -> std::io::Result<bool> {
 }
 
 impl Translations {
-    pub fn open(path: PathBuf, o: &Options) -> Translations {
+    /// `all`: most of it is going to be wanted (nothing compiled of it is kept).
+    pub fn open(path: PathBuf, o: &Options, all: bool) -> Translations {
         // (Most of the file is wanted within seconds, in no order, by sixteen threads: on a disk that has other work, or one that turns, that takes a minute, front to back a few seconds.
         // So it is read once like that, for the system to keep.)
-        if current(&path).is_ok_and(|c| c) {
+        if all && current(&path).is_ok_and(|c| c) {
             let path = path.clone();
             let ahead = move || {
                 let Ok(mut f) = std::fs::File::open(&path) else { return };
@@ -149,33 +167,47 @@ impl Translations {
         Some(h.0)
     }
 
-    /// A kept translation, this run's own among them (a program's words are asked for again when a part of a pipeline is made late).
-    pub fn get(&self, key: u64) -> Option<Shader> {
+    /// What a kept translation says, without its words, and how many those are; this run's own among them.
+    pub fn said(&self, key: u64) -> Option<(Shader, u32)> {
+        let new = self.new.lock().get(&key).cloned();
+        let (count, s) = match new {
+            Some(d) => parts(&d).map(|(n, said, _)| (n, Shader::from_bytes(said)))?,
+            None => self.kept.read().at.get(&key).map(|l| (l.count, Shader::from_bytes(&l.said)))?,
+        };
+        self.counts[0].fetch_add(s.is_some() as u64, Relaxed);
+        Some((s?, count))
+    }
+    /// Its words.
+    pub fn words(&self, key: u64) -> Option<Vec<u32>> {
         let t = std::time::Instant::now();
         // (First among the new ones: they leave there only once they are in the file.)
         let new = self.new.lock().get(&key).cloned();
-        let d = match new {
-            Some(d) => d,
+        let (count, d) = match &new {
+            Some(d) => parts(d).map(|(n, _, w)| (n, w.to_vec()))?,
             None => {
                 let k = self.kept.read();
-                let &(at, n) = k.at.get(&key)?;
-                let mut d = vec![0u8; n as usize];
-                read_at(k.file.as_ref()?, &mut d, at).ok()?;
-                Arc::new(d)
+                let l = k.at.get(&key)?;
+                let mut d = vec![0u8; l.n as usize];
+                read_at(k.file.as_ref()?, &mut d, l.at).ok()?;
+                (l.count, d)
             }
         };
-        let s = miniz_oxide::inflate::decompress_to_vec_zlib(&d).ok().and_then(|b| Shader::from_bytes(&b));
-        if s.is_some() {
-            self.counts[0].fetch_add(1, Relaxed);
-            self.counts[2].fetch_add(t.elapsed().as_micros() as u64, Relaxed);
-        }
-        s
+        let b = miniz_oxide::inflate::decompress_to_vec_zlib(&d).ok().filter(|b| b.len() == count as usize * 4)?;
+        self.counts[2].fetch_add(t.elapsed().as_micros() as u64, Relaxed);
+        Some(b.chunks_exact(4).map(|w| u32::from_le_bytes(w.try_into().unwrap())).collect())
     }
 
-    /// A new translation, to be kept at the next `save`.
-    pub fn put(&self, key: u64, s: &Shader) {
+    /// A new translation, to be kept at the next `save`. Its words are taken out: `words` has them.
+    pub fn put(&self, key: u64, s: &mut Shader) {
         self.counts[1].fetch_add(1, Relaxed);
-        let d = miniz_oxide::deflate::compress_to_vec_zlib(&s.to_bytes(), 1);
+        let w = std::mem::take(&mut s.spirv);
+        let bytes: Vec<u8> = w.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let said = s.to_bytes();
+        let mut d = Vec::new();
+        d.extend((w.len() as u32).to_le_bytes());
+        d.extend((said.len() as u32).to_le_bytes());
+        d.extend(&said);
+        d.extend(miniz_oxide::deflate::compress_to_vec_zlib(&bytes, 1));
         self.new.lock().insert(key, Arc::new(d));
     }
 
@@ -192,7 +224,7 @@ impl Translations {
         }
         let (stale, good) = {
             let k = self.kept.read();
-            (k.stale, k.at.values().map(|&(at, n)| at + n as u64).max().unwrap_or(HEAD))
+            (k.stale, k.at.values().map(|l| l.at + l.n as u64).max().unwrap_or(HEAD))
         };
         let (mut f, mut pos) = if stale {
             let mut f = std::fs::File::create(&self.path)?;
@@ -213,7 +245,8 @@ impl Translations {
             w.write_all(&k.to_le_bytes())?;
             w.write_all(&(d.len() as u32).to_le_bytes())?;
             w.write_all(d)?;
-            lie.push((*k, (pos + 12, d.len() as u32)));
+            let (count, said, words) = parts(d).ok_or(std::io::ErrorKind::InvalidData)?;
+            lie.push((*k, Lies { count, said: said.into(), at: pos + 20 + said.len() as u64, n: words.len() as u32 }));
             pos += 12 + d.len() as u64;
         }
         w.flush()?;
@@ -230,6 +263,13 @@ impl Translations {
         n.shrink_to_fit();
         Ok((new.len(), size))
     }
+}
+
+/// A record's bytes: how many words, what is said, the deflated words.
+fn parts(d: &[u8]) -> Option<(u32, &[u8], &[u8])> {
+    let [count, long] = [0, 4].map(|i| d.get(i..i + 4).map(|b| u32::from_le_bytes(b.try_into().unwrap())));
+    let (said, words) = d.get(8..)?.split_at_checked(long? as usize)?;
+    Some((count?, said, words))
 }
 
 #[cfg(windows)]
@@ -261,15 +301,18 @@ mod tests {
         let path = std::env::temp_dir().join(format!("sotc-translations-{}.bin", std::process::id()));
         let _ = std::fs::remove_file(&path);
         let o = Options::default();
-        let t = Translations::open(path.clone(), &o);
+        let t = Translations::open(path.clone(), &o, false);
+        // (Three bytes said, as many words as the key says.)
         let put = |t: &Translations, key: u64| {
-            t.new.lock().insert(key, Arc::new(vec![key as u8; 100 + key as usize]));
+            let d = [&(key as u32).to_le_bytes()[..], &3u32.to_le_bytes(), &[7; 3], &vec![key as u8; 100 + key as usize]].concat();
+            t.new.lock().insert(key, Arc::new(d));
         };
         let raw = |t: &Translations, key: u64| {
             let k = t.kept.read();
-            let &(at, n) = k.at.get(&key)?;
-            let mut d = vec![0u8; n as usize];
-            read_at(k.file.as_ref()?, &mut d, at).ok()?;
+            let l = k.at.get(&key)?;
+            assert_eq!((l.count, &l.said[..]), (key as u32, &[7u8; 3][..]));
+            let mut d = vec![0u8; l.n as usize];
+            read_at(k.file.as_ref()?, &mut d, l.at).ok()?;
             Some(d)
         };
         (1..=3).for_each(|k| put(&t, k));
@@ -281,24 +324,48 @@ mod tests {
         // Another start, whose file was cut off in the middle of its last piece.
         std::fs::OpenOptions::new().write(true).open(&path).unwrap().set_len(size - 5).unwrap();
         drop(t);
-        let t = Translations::open(path.clone(), &o);
+        let t = Translations::open(path.clone(), &o, false);
         assert_eq!((t.len(), raw(&t, 9)), (3, None));
         put(&t, 9);
         assert_eq!(t.save().unwrap(), (1, size));
         assert_eq!((raw(&t, 1), raw(&t, 9)), (Some(vec![1; 101]), Some(vec![9; 109])));
         drop(t);
-        assert_eq!(Translations::open(path.clone(), &o).len(), 4);
-        assert_eq!(Translations::open(path.clone(), &Options { guard: false, ..o.clone() }).len(), 0);
+        assert_eq!(Translations::open(path.clone(), &o, false).len(), 4);
+        assert_eq!(Translations::open(path.clone(), &Options { guard: false, ..o.clone() }, false).len(), 0);
         // A file that is there and can't be read (here: a folder in its place) isn't begun again; once it can, what is new goes behind what it holds.
         let away = path.with_extension("away");
         std::fs::rename(&path, &away).unwrap();
         std::fs::create_dir(&path).unwrap();
-        let t = Translations::open(path.clone(), &o);
+        let t = Translations::open(path.clone(), &o, false);
         put(&t, 5);
         assert!(t.kept.read().unread && t.save().is_err() && t.unsaved() == 1);
         std::fs::remove_dir(&path).unwrap();
         std::fs::rename(&away, &path).unwrap();
         assert_eq!((t.save().unwrap().0, t.len(), raw(&t, 9), raw(&t, 5)), (1, 5, Some(vec![9; 109]), Some(vec![5; 105])));
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// A translation comes back as it went in, before it is in the file and out of it: what it says, and its words when they are asked for.
+    #[test]
+    fn words_apart() {
+        let path = std::env::temp_dir().join(format!("sotc-translations-words-{}.bin", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let words: Vec<u32> = (0..5000).map(|i| i * i).collect();
+        let mut s = Shader { spirv: words.clone(), stage: shaders::Stage::Pixel, targets: 5, whole_targets: 4, writes_depth: true, writes_memory: false, outputs: 0, inputs: 9, wave: false, wave64: false, subgroups: true, structured: true, images: vec![], sources: vec![], reach: Default::default(), formats: Default::default(), warnings: vec!["a".into()] };
+        let t = Translations::open(path.clone(), &Options::default(), false);
+        t.put(77, &mut s);
+        assert!(s.spirv.is_empty());
+        for _ in 0..2 {
+            let (x, n) = t.said(77).unwrap();
+            assert_eq!((x.targets, x.inputs, x.spirv.len(), n, x.warnings), (5, 9, 0, 5000, vec!["a".to_string()]));
+            assert_eq!(t.words(77), Some(words.clone()));
+            t.save().unwrap();
+        }
+        assert_eq!((t.said(78).is_none(), t.words(78)), (true, None));
+        drop(t);
+        let t = Translations::open(path.clone(), &Options::default(), false);
+        assert_eq!((t.said(77).unwrap().1, t.words(77)), (5000, Some(words)));
+        drop(t);
         let _ = std::fs::remove_file(&path);
     }
 }

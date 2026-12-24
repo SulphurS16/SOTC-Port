@@ -224,6 +224,19 @@ Up Arrow	向上鍵
 Down Arrow	向下鍵
 Left Arrow	向左鍵
 Right Arrow	向右鍵
+Space	空白鍵
+Enter	Enter
+Backspace	Backspace
+Insert	Insert
+Delete	Delete
+Home	Home
+End	End
+Page Up	Page Up
+Page Down	Page Down
+Caps Lock	Caps Lock
+Num Lock	Num Lock
+Print Screen	Print Screen
+Numpad {}	數字鍵盤 {}
 Left Stick Click	按下左搖桿
 Right Stick Click	按下右搖桿
 Cross	× 按鈕

@@ -224,6 +224,19 @@ Up Arrow	Nuoli ylös
 Down Arrow	Nuoli alas
 Left Arrow	Nuoli vasemmalle
 Right Arrow	Nuoli oikealle
+Space	Välilyönti
+Enter	Enter
+Backspace	Askelpalautin
+Insert	Insert
+Delete	Delete
+Home	Home
+End	End
+Page Up	Page Up
+Page Down	Page Down
+Caps Lock	Caps Lock
+Num Lock	Num Lock
+Print Screen	Print Screen
+Numpad {}	Numeronäppäin {}
 Left Stick Click	Vasemman sauvan painallus
 Right Stick Click	Oikean sauvan painallus
 Cross	Risti

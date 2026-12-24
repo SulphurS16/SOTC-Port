@@ -1,0 +1,24 @@
+[package]
+name = "ruzstd"
+version = "0.8.3"
+edition = "2018"
+rust-version = "1.87"
+license = "MIT"
+description = "A decoder for the zstd compression format (https://github.com/KillingSpark/zstd-rs), as published on crates.io; its sources unchanged, this manifest without what isn't used"
+
+[lib]
+name = "ruzstd"
+bench = false
+test = false
+doctest = false
+
+[features]
+default = ["std"]
+std = []
+hash = []
+dict_builder = []
+fuzz_exports = []
+rustc-dep-of-std = []
+
+[lints.rust]
+warnings = "allow"

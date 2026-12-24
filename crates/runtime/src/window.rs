@@ -24,7 +24,7 @@ use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM}
 use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow};
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::{MAPVK_VSC_TO_VK_EX, MapVirtualKeyW};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{MAPVK_VK_TO_CHAR, MAPVK_VSC_TO_VK_EX, MapVirtualKeyW};
 use windows_sys::Win32::UI::Input::{GetRawInputData, HRAWINPUT, RAWINPUT, RAWINPUTDEVICE, RAWINPUTHEADER, RID_INPUT, RIM_TYPEMOUSE, RegisterRawInputDevices};
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
@@ -701,6 +701,12 @@ pub fn set_monitor(name: &str) {
             apply_mode(hwnd, mode);
         }
     }));
+}
+
+/// What stands on a key of the player's keyboard (`bindings::SIGN`).
+pub fn key_sign(vk: u8) -> Option<char> {
+    // SAFETY: a plain question. (The highest bit: it only puts an accent on the next letter.)
+    char::from_u32(unsafe { MapVirtualKeyW(vk as u32, MAPVK_VK_TO_CHAR) } & 0xFFFF).filter(|c| *c != '\0')
 }
 
 /// The window gets the size the settings say now, in the middle of its monitor, where it is one.

@@ -1283,6 +1283,7 @@ fn main() {
     dpi_aware();
     // (Until the game says which language it is played in: the system's.)
     sotc_config::words::speak(system_language());
+    sotc_config::bindings::SIGN.set(window::key_sign).ok();
     let mut cfg = parse_args();
     // (The start after one that did not close properly -- a crash, or the
     // game ended from outside -- offers safe mode: with no launcher, the

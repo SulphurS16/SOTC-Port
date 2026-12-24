@@ -165,7 +165,7 @@ pub fn start(title: Option<&str>) -> Result<(), String> {
     gnm::crew::PRIORITY.set(priority).ok();
     let cache = crate::config::paths().cache.join("native-pipelines.bin");
     // (What the driver compiled, kept by us: its own cache is shared with every other program and gets full.)
-    *gnm::gpu::BINARIES.lock() = Some(cache.with_file_name("native-binaries.bin"));
+    *gnm::gpu::BINARIES.lock() = Some((cache.with_file_name("native-binaries.bin"), true));
     // (`GPU_COLD=1`, a first start as a player's: the pipeline caches are neither read nor kept. Kept, they filled with what such runs
     // compiled, which no later run can use: 2.1 GB read at every start, 2026-12-22. And with a translator of another version, whose
     // words for every program are other ones, they are begun again with the kept translations: what they held of the old words
@@ -256,11 +256,13 @@ pub fn start(title: Option<&str>) -> Result<(), String> {
     if !std::env::var("SOTC_PROGRAM_LIST").is_ok_and(|v| v == "0") {
         core.programs.know(include_bytes!("programs.list"));
     }
-    // (What no list names is made ready too where there is memory for it; `SOTC_PREPARE=all|listed`: always, never.)
+    // (What no list names is compiled too, once and for the disk alone, `Programs::put_by`: where processors are to spare for the minutes that takes, at a low priority, in the first
+    // sessions. Where the port can't keep it, it is held ready instead, if there is memory for it. `SOTC_PREPARE=all|listed`: always, never.)
     let ram = crate::hwprobe::ram_mib();
     let all = match std::env::var("SOTC_PREPARE").as_deref() {
         Ok("all") => true,
         Ok("listed") => false,
+        _ if g.keeps() => std::thread::available_parallelism().is_ok_and(|n| n.get() >= 12),
         _ => ram >= 23 << 10 && g.caps.video_memory >= 9 << 30,
     };
     core.programs.everything.store(all, std::sync::atomic::Ordering::Relaxed);

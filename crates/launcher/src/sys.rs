@@ -116,6 +116,21 @@ pub fn games_language() -> Option<&'static str> {
     })
 }
 
+/// What stands on a key of the player's keyboard (`bindings::SIGN`; elsewhere than on Windows its English name).
+pub fn key_sign(vk: u8) -> Option<char> {
+    #[cfg(windows)]
+    {
+        use ::windows::Win32::UI::Input::KeyboardAndMouse::{MAPVK_VK_TO_CHAR, MapVirtualKeyW};
+        // SAFETY: a plain question. (The highest bit: it only puts an accent on the next letter.)
+        return char::from_u32(unsafe { MapVirtualKeyW(vk as u32, MAPVK_VK_TO_CHAR) } & 0xFFFF).filter(|c| *c != '\0');
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = vk;
+        None
+    }
+}
+
 /// The virtual-key code of a key pressed in the window, by where it sits and what is written on it. (Windows itself says which sign a key has on the player's keyboard.)
 pub fn code_of(key: u16) -> Option<u8> {
     let name = sdl::get().map(|s| s.key_name(key)).unwrap_or_default();

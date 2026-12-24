@@ -224,6 +224,19 @@ Up Arrow	上矢印キー
 Down Arrow	下矢印キー
 Left Arrow	左矢印キー
 Right Arrow	右矢印キー
+Space	スペース
+Enter	Enter
+Backspace	Backspace
+Insert	Insert
+Delete	Delete
+Home	Home
+End	End
+Page Up	Page Up
+Page Down	Page Down
+Caps Lock	Caps Lock
+Num Lock	Num Lock
+Print Screen	Print Screen
+Numpad {}	テンキー{}
 Left Stick Click	左スティック押し込み
 Right Stick Click	右スティック押し込み
 Cross	×ボタン

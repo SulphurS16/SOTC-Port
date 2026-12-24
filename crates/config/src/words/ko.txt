@@ -224,6 +224,19 @@ Up Arrow	위쪽 화살표
 Down Arrow	아래쪽 화살표
 Left Arrow	왼쪽 화살표
 Right Arrow	오른쪽 화살표
+Space	스페이스바
+Enter	Enter
+Backspace	Backspace
+Insert	Insert
+Delete	Delete
+Home	Home
+End	End
+Page Up	Page Up
+Page Down	Page Down
+Caps Lock	Caps Lock
+Num Lock	Num Lock
+Print Screen	Print Screen
+Numpad {}	숫자패드 {}
 Left Stick Click	왼쪽 스틱 누르기
 Right Stick Click	오른쪽 스틱 누르기
 Cross	× 버튼

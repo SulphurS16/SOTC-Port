@@ -224,6 +224,19 @@ Up Arrow	向上键
 Down Arrow	向下键
 Left Arrow	向左键
 Right Arrow	向右键
+Space	空格键
+Enter	Enter
+Backspace	Backspace
+Insert	Insert
+Delete	Delete
+Home	Home
+End	End
+Page Up	Page Up
+Page Down	Page Down
+Caps Lock	Caps Lock
+Num Lock	Num Lock
+Print Screen	Print Screen
+Numpad {}	小键盘 {}
 Left Stick Click	按下左摇杆
 Right Stick Click	按下右摇杆
 Cross	× 键

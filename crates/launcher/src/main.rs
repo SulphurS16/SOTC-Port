@@ -102,6 +102,7 @@ fn window(own: &Path, updated: bool) -> Result<(), String> {
     let beside = own.parent().map(Path::to_path_buf).unwrap_or_default();
     let s = sdl::load(&[beside.clone(), beside.join("lib")])?;
     let recovered = !updated && update::recover(&paths.exe_dir);
+    sotc_config::bindings::SIGN.set(sys::key_sign).ok();
     sotc_config::words::speak(&std::env::var("SOTC_LAUNCHER_LANGUAGE").unwrap_or_else(|_| sys::language().into()));
     s.hint("SDL_VIDEO_ALLOW_SCREENSAVER", "1");
     let title = format!("{NAME} {}", sotc_config::VERSION);
@@ -351,6 +352,7 @@ fn picture(app: &mut App, paper: &mut Canvas, fonts: &dyn Words, (w, h): (u32, u
 fn script(own: PathBuf, file: &Path) {
     let text = std::fs::read_to_string(file).unwrap_or_default();
     let paths = Paths::for_exe(&own);
+    sotc_config::bindings::SIGN.set(sys::key_sign).ok();
     sotc_config::words::speak(text.lines().find_map(|l| l.strip_prefix("language ")).map_or("en", str::trim));
     let recovered = update::recover(&paths.exe_dir);
     let mut work = Work::new(Arc::new(|| {}));

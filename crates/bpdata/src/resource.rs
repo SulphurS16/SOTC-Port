@@ -78,6 +78,15 @@ pub fn stored(contents: &[u8], like: &Footer) -> Vec<u8> {
     out
 }
 
+/// The same, packed (zlib): for what the title takes as it lies in memory when it isn't, as no font or texture of its own is (2026-12-24: a stored font came out as black boxes, or as a
+/// crash).
+pub fn packed(contents: &[u8], like: &Footer) -> Vec<u8> {
+    assert!(contents.len() < 1 << 29);
+    let mut out = miniz_oxide::deflate::compress_to_vec_zlib(contents, 1);
+    out.extend_from_slice(&Footer { desc: ZLIB << 29 | contents.len() as u32, ..*like }.bytes());
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -93,6 +102,8 @@ mod tests {
         assert_eq!((p, g.storage(), g.size(), g.fourcc, g.version), (&b"hello"[..], STORED, 5, *b"PRPG", 0x30));
         let never = |_: &[u8], _: usize, _: u32| -> Option<Vec<u8>> { None };
         assert_eq!(contents(&e, &never).unwrap().0, b"hello");
+        let e = packed(b"hello", &f);
+        assert_eq!((contents(&e, &never).unwrap().0, split(&e).unwrap().1.storage()), (b"hello".to_vec(), ZLIB));
         assert!(split(b"plain text, no footer at all").is_none());
     }
 }

@@ -224,6 +224,19 @@ Up Arrow	Flecha arriba
 Down Arrow	Flecha abajo
 Left Arrow	Flecha izquierda
 Right Arrow	Flecha derecha
+Space	Espacio
+Enter	Intro
+Backspace	Retroceso
+Insert	Insert
+Delete	Supr
+Home	Inicio
+End	Fin
+Page Up	Re Pág
+Page Down	Av Pág
+Caps Lock	Bloq Mayús
+Num Lock	Bloq Num
+Print Screen	Impr Pant
+Numpad {}	Num {}
 Left Stick Click	Clic del stick izquierdo
 Right Stick Click	Clic del stick derecho
 Cross	Cruz

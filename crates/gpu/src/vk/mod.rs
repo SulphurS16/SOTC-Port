@@ -130,8 +130,8 @@ fn caches_split(b: &[u8]) -> Vec<&[u8]> {
 /// `Gpu::open`.
 pub static QUEUES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// Where the compiled pipelines are kept (`binary`); set before `Gpu::new`. None: not kept.
-pub static BINARIES: Mutex<Option<std::path::PathBuf>> = Mutex::new(None);
+/// Where the compiled pipelines are kept (`binary`), and whether this program writes there (no two may); set before `Gpu::new`. None: not kept.
+pub static BINARIES: Mutex<Option<(std::path::PathBuf, bool)>> = Mutex::new(None);
 /// The device to take where there are several: a part of its name, set before `Gpu::open` (empty: the best one).
 pub static DEVICE: Mutex<String> = Mutex::new(String::new());
 
@@ -401,8 +401,12 @@ impl Gpu {
             const MEET: &CStr = c"VK_KHR_shader_maximal_reconvergence";
             const LAYOUT: &CStr = c"VK_KHR_unified_image_layouts";
             let (meet, layout) = (dhas(MEET) && !without("reconverge"), dhas(LAYOUT) && !without("layout"));
-            // (`GPU_COLD=1` or 2 tries a first start: nothing kept is used.)
-            let keep = dhas(binary::NAME) && dhas(khr::maintenance5::NAME) && std::env::var("GPU_BINARIES").is_ok_and(|v| v == "1") && !std::env::var("GPU_COLD").is_ok_and(|v| v == "1" || v == "2");
+            // (`GPU_COLD=1` or 2 tries a first start: nothing kept is used. `GPU_BINARIES=0`: the driver's own cache alone, to compare.)
+            let keep = dhas(binary::NAME)
+                && dhas(khr::maintenance5::NAME)
+                && BINARIES.lock().is_some()
+                && !std::env::var("GPU_BINARIES").is_ok_and(|v| v == "0")
+                && !std::env::var("GPU_COLD").is_ok_and(|v| v == "1" || v == "2");
             let (mut f_binary, mut f_m5) = (Switch::new(binary::FEATURES), Switch::new(1000470000));
             // (Commands the device makes itself: only with `GPU_GENERATED=1`, a trial. On NVIDIA they cost the plain about a
             // millisecond more than they save, made inside each pass, and two lists in one pass lost the device, 2026-12-23.)
@@ -455,6 +459,8 @@ impl Gpu {
             }
             instance.get_physical_device_properties2(pdev, &mut p2);
             let (limits, vendor) = (p2.properties.limits, p2.properties.vendor_id);
+            // (Which driver and card what is compiled belongs to: `binary`.)
+            let identity = [&vendor.to_le_bytes()[..], &p2.properties.device_id.to_le_bytes(), &p2.properties.driver_version.to_le_bytes(), &p2.properties.pipeline_cache_uuid].concat();
             let sparse = f.sparse_binding != 0 && f.sparse_residency_buffer != 0 && p2.properties.sparse_properties.residency_non_resident_strict != 0 && !without("sparse");
             let name = p2.properties.device_name_as_c_str().unwrap_or(c"?").to_string_lossy().into_owned();
             let mem_props = instance.get_physical_device_memory_properties(pdev);
@@ -688,7 +694,7 @@ impl Gpu {
             if two {
                 queue[1] = dev.get_device_queue(family, 1);
             }
-            let binaries = if keep { binary::Binaries::new(&instance, &dev, BINARIES.lock().clone()) } else { None };
+            let binaries = if keep { binary::Binaries::new(&instance, &dev, BINARIES.lock().clone(), &identity) } else { None };
             if let Some(b) = &binaries {
                 let (n, bytes) = b.held();
                 gpu_log!(0, "compiled pipelines kept by the port: {n} ({} MiB)", bytes >> 20);

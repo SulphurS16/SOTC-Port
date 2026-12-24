@@ -9,6 +9,9 @@ rust-version.workspace = true
 [dependencies]
 ash = { version = "0.38", default-features = false, features = ["std", "loaded", "debug"] }
 parking_lot = "0.12"
+# (What the driver packs is unpacked and kept in its own way: `vk/binary.rs`.)
+miniz_oxide = "0.8"
+ruzstd = { path = "../../third_party/ruzstd" }
 
 [target.'cfg(windows)'.dev-dependencies]
 windows-sys = { version = "0.61", features = ["Win32_System_Memory", "Win32_Foundation"] }

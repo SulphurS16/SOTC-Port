@@ -224,6 +224,19 @@ Up Arrow	Seta para cima
 Down Arrow	Seta para baixo
 Left Arrow	Seta para a esquerda
 Right Arrow	Seta para a direita
+Space	Espaço
+Enter	Enter
+Backspace	Retrocesso
+Insert	Insert
+Delete	Delete
+Home	Home
+End	End
+Page Up	Page Up
+Page Down	Page Down
+Caps Lock	Caps Lock
+Num Lock	Num Lock
+Print Screen	Print Screen
+Numpad {}	Num {}
 Left Stick Click	Clique no manípulo esquerdo
 Right Stick Click	Clique no manípulo direito
 Cross	Cruz

@@ -224,6 +224,19 @@ Up Arrow	Yukarı Ok
 Down Arrow	Aşağı Ok
 Left Arrow	Sol Ok
 Right Arrow	Sağ Ok
+Space	Boşluk
+Enter	Enter
+Backspace	Backspace
+Insert	Insert
+Delete	Delete
+Home	Home
+End	End
+Page Up	Page Up
+Page Down	Page Down
+Caps Lock	Caps Lock
+Num Lock	Num Lock
+Print Screen	Print Screen
+Numpad {}	Sayısal {}
 Left Stick Click	Sol Çubuğa Basma
 Right Stick Click	Sağ Çubuğa Basma
 Cross	Çarpı

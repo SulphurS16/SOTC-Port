@@ -224,6 +224,19 @@ Up Arrow
 Down Arrow
 Left Arrow
 Right Arrow
+Space
+Enter
+Backspace
+Insert
+Delete
+Home
+End
+Page Up
+Page Down
+Caps Lock
+Num Lock
+Print Screen
+Numpad {}
 Left Stick Click
 Right Stick Click
 Cross

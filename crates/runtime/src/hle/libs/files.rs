@@ -235,6 +235,15 @@ fn noticed(path: &str) -> Option<Arc<Vec<u8>>> {
     if name.starts_with("menu-default-") { crate::pcmenu::fonts::opened(path) } else { None }
 }
 
+/// The file the title gets, whichever way it asks for it: how long it is first, then what is in it. (Asked for its length it was told the archive's until 2026-12-24, and read our
+/// longer one cut short: black boxes for letters in Japanese, a crash in Chinese.)
+fn given(path: &str) -> Option<Found> {
+    match (find(path)?, noticed(path)) {
+        (Found::Archived(a, ..) | Found::Ours(a, _), Some(v)) => Some(Found::Ours(a, v)),
+        (f, None) => Some(f),
+    }
+}
+
 static OPEN: Mutex<Option<HashMap<i32, Arc<Open>>>> = Mutex::new(None);
 fn next_handle() -> i32 {
     static N: AtomicI32 = AtomicI32::new(0x1000);
@@ -247,11 +256,7 @@ fn opened(h: i32) -> Option<Arc<Open>> {
 /// How the title opens a file: 1 to read, 2 to write, 4 at its end, 8 made if it isn't there, 0x10 emptied.
 fn open(path: &str, how: u32) -> Result<i32, i32> {
     COUNTS[0].fetch_add(1, Relaxed);
-    let theirs = if how & 2 == 0 { find(path) } else { None };
-    let theirs = match (theirs, noticed(path)) {
-        (Some(Found::Archived(a, ..) | Found::Ours(a, _)), Some(v)) => Some(Found::Ours(a, v)),
-        (t, _) => t,
-    };
+    let theirs = if how & 2 == 0 { given(path) } else { None };
     let o = match theirs {
         Some(Found::Archived(a, at, n)) => {
             let found = SOON.lock().as_mut().and_then(|s| s.remove(&(a.handle, at)));
@@ -298,7 +303,7 @@ fn exists(path: &str) -> bool {
     find(path).is_some() || fs::host_path_existing(path).is_some_and(|p| p.is_file())
 }
 fn size_of(path: &str) -> i64 {
-    match find(path) {
+    match given(path) {
         Some(Found::Archived(_, _, n)) => n as i64,
         Some(Found::Ours(_, v)) => v.len() as i64,
         None => fs::host_path_existing(path).and_then(|p| p.metadata().ok()).filter(|m| m.is_file()).map_or(NOT_THERE as i64, |m| m.len() as i64),
@@ -321,7 +326,7 @@ fn about(path: &str) -> Option<About> {
         let t = m.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_nanos() as u64);
         About { size, dates: [t; 3], may: 2, _r: 0, more: [0, 0, 0, 0, 0x81FF] }
     };
-    match find(path) {
+    match given(path) {
         Some(Found::Archived(a, _, n)) => a.file.metadata().ok().map(|m| of(m, n as i64)),
         Some(Found::Ours(a, v)) => a.file.metadata().ok().map(|m| of(m, v.len() as i64)),
         None => fs::host_path_existing(path).and_then(|p| p.metadata().ok()).map(|m| { let n = m.len() as i64; of(m, n) }),
