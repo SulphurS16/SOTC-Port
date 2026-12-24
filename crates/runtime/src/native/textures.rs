@@ -178,11 +178,19 @@ extern "sysv64" fn from_file(stream: u64, size: u64, c: u64, heap: u64) -> u64 {
     let Some(f) = own::from_file() else { return 0 };
     let t = f(stream, size, c, heap_for_pixels(heap));
     if t != 0 {
+        let clock = std::time::Instant::now();
         let id = adopt(t, None, "a file's texture", Some(Use::File), false, 1, None);
+        super::loading::ours(0, clock);
         // SAFETY: the file's small levels lie in memory now; they are the ones its T# shows.
         unsafe {
             let w3: u32 = rd(t + TEXTURE + 12);
-            upload(id, rd(t + PIXELS), w3 >> 12 & 15, w3 >> 16 & 15);
+            let clock = std::time::Instant::now();
+            // (By a thread of its own: the pixels stay where they are as long as the texture does, and it waits before it goes.)
+            let pixels: u64 = rd(t + PIXELS);
+            if id != 0 && pixels != 0 {
+                core().textures.upload_later(id, pixels as *const u8, w3 >> 12 & 15..=w3 >> 16 & 15);
+            }
+            super::loading::ours(1, clock);
             // (One of the pad's button pictures? `prompts`)
             let s = sharp::Texture::read(&rd(t + TEXTURE));
             let pixels: u64 = rd(t + PIXELS);
@@ -336,7 +344,9 @@ extern "sysv64" fn programs(object: u64, stream: u64) {
         if file == 0 || bytes == 0 {
             return;
         }
-        let l = core().programs.load("a program", std::slice::from_raw_parts(file as *const u8, bytes as usize));
+        let clock = std::time::Instant::now();
+        let l = super::loading::programs_ahead(file, bytes).unwrap_or_else(|| core().programs.load("a program", std::slice::from_raw_parts(file as *const u8, bytes as usize)));
+        super::loading::ours(2, clock);
         let (begin, end) = (rd::<u64>(object + 0x60), rd::<u64>(object + 0x68));
         for (i, s) in (begin..end).step_by(0x20).enumerate() {
             let sony = rd::<u64>(s + 8);

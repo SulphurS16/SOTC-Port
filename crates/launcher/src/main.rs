@@ -4,7 +4,7 @@
 //!
 //!   sotc-launcher                     the window
 //!   sotc-launcher --script FILE       for tests, without a window: a line each, `up` `down` `left` `right` `ok` `back` (a key), `at X Y` `click X Y` (the mouse,
-//!                                     in units of the page), `folder PATH` (what the folder dialog answers), `wait` (until the work is done), `rows` (the page in words),
+//!                                     in units of the page), `folder PATH` (what the folder dialog answers), `wait` (until the work is done), `played` (until the game it started has ended), `rows` (the page in words),
 //!                                     `shot FILE [WxH]`, `ended CODE` (as if the game had)
 
 #![cfg_attr(windows, windows_subsystem = "windows")]
@@ -260,6 +260,16 @@ fn script(paths: sotc_config::paths::Paths, own: PathBuf, file: &str) {
                 // (Until nothing has come for a while.)
                 while let Some(t) = work.wait(if rest.is_empty() { 1500 } else { rest.parse().unwrap_or(1500) }) {
                     acts.extend(s.told(t, &work));
+                }
+            }
+            "played" => {
+                // (Until the game it started has ended.)
+                while let Some(t) = work.wait(rest.parse().unwrap_or(3_600_000)) {
+                    let over = matches!(t, Told::Ended(_));
+                    acts.extend(s.told(t, &work));
+                    if over {
+                        break;
+                    }
                 }
             }
             "rows" => {

@@ -115,6 +115,7 @@ extern "sysv64" fn create(buffer: u64, kind: u32, stride: u32, count: u32, flags
     let bytes = stride as u64 * count as u64;
     if moving() && !STILL_WRITTEN.iter().any(|r| (r.0..r.1).contains(&from)) && flags & (READ_BACK | PER_FRAME | BORROWED) == 0 && (data != 0 || flags & (WRITTEN | ARGUMENTS) != 0 || CARD_FILLS.iter().any(|r| (r.0..r.1).contains(&from))) && bytes != 0 {
         let c = super::core();
+        let clock = std::time::Instant::now();
         // (Types 24 and 25: indices.)
         if let Some(a) = if matches!(kind, 24 | 25) { c.arena.take_indices(&c.space, bytes) } else { c.arena.take(&c.space, bytes) } {
             if data != 0 {
@@ -126,6 +127,7 @@ extern "sysv64" fn create(buffer: u64, kind: u32, stride: u32, count: u32, flags
             } else {
                 c.arena.zero(a, bytes);
             }
+            super::loading::ours(3, clock);
             f(buffer, kind, stride, count, flags | BORROWED, a, name);
             // SAFETY: the engine's buffer: its memory, which it gives back through `free_later`, and its flags.
             unsafe {

@@ -15,6 +15,7 @@ mod frame;
 mod hold;
 pub mod hud;
 pub mod latency;
+pub mod loading;
 mod look;
 mod taa;
 pub mod memory;
@@ -272,7 +273,7 @@ pub fn start(title: Option<&str>) -> Result<(), String> {
 
 /// Puts our functions in place of the game's, as its code is loaded.
 pub fn install(p: &mut crate::patch::Patcher) {
-    let mut l = vec![calls::table(), textures::table(), waits::table(), memory::table(), buffers::table(), statics::table(), decals::table(), timeline::table(), hold::table(), between::table(), camera::table(), angles::table(), patches::table(), water::table(), fog::table()];
+    let mut l = vec![calls::table(), textures::table(), waits::table(), memory::table(), buffers::table(), statics::table(), decals::table(), timeline::table(), hold::table(), between::table(), camera::table(), angles::table(), patches::table(), water::table(), fog::table(), loading::table()];
     if far::wanted() {
         l.push(far::table());
     }
@@ -281,6 +282,7 @@ pub fn install(p: &mut crate::patch::Patcher) {
     patches::TELL.store(std::env::var("SOTC_PATCHES").is_ok_and(|v| v.trim() == "1"), std::sync::atomic::Ordering::Relaxed);
     patches::set_reach(patches::percent(crate::config::settings().foliage));
     patches::install(p);
+    loading::install(p);
     let done: usize = l.iter().map(|t| patch::install(p, t)).sum();
     let (cuts, limits) = (angles::install(p), camera::install(p));
     hud::install(p);

@@ -100,6 +100,20 @@ impl Toc {
         Entry { block: be(&e[16..20]) as u32, size: be(&e[20..25]), offset: be(&e[25..30]) }
     }
 
+    /// The MD5 of entry i's path.
+    pub fn md5(&self, i: usize) -> [u8; 16] {
+        self.entries[i][..16].try_into().unwrap()
+    }
+
+    /// Whether every block of entry i is stored as it is: then the entry is one piece of the archive.
+    pub fn as_it_is(&self, i: usize) -> bool {
+        let e = self.entry(i);
+        (0..e.size.div_ceil(self.block_size as u64)).all(|k| {
+            let long = (e.size - k * self.block_size as u64).min(self.block_size as u64);
+            self.zsizes.get(e.block as usize + k as usize).is_some_and(|&z| z as u64 == long || (z == 0 && long == self.block_size as u64))
+        })
+    }
+
     /// The entry stored under this MD5 (of its path), if any.
     pub fn find(&self, md5: &[u8; 16]) -> Option<usize> {
         self.entries.iter().position(|e| e[..16] == md5[..])

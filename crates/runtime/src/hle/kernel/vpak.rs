@@ -177,8 +177,27 @@ fn capture_prompts(toc: &bpdata::psarc::Toc, read: &mut dyn FnMut(u64, usize) ->
 }
 
 fn build(host: &Path) -> Result<Option<(VPak, Vec<String>)>, String> {
-    let base = File::open(host).map_err(|e| e.to_string())?;
+    let (base, toc, replace, names) = made(host)?;
+    if replace.is_empty() {
+        return Ok(None);
+    }
     let base_len = base.metadata().map_err(|e| e.to_string())?.len();
+    let r = toc.rebuild(base_len, &replace);
+    Ok(Some((VPak { base, head: r.head, shift: r.shift, base_len, tail: r.tail }, names)))
+}
+
+/// An archive's table, and the new contents of the entries the port replaces in it, by their numbers (`hle::libs::files`, which needs no archive made of them).
+pub fn contents(guest: &str, host: &Path) -> Result<(bpdata::psarc::Toc, Vec<(usize, Vec<u8>)>), String> {
+    let (_, toc, replace, names) = made(host)?;
+    if !names.is_empty() {
+        crate::info!("archives: {guest}: replaced: {}", names.join(", "));
+    }
+    Ok((toc, replace))
+}
+
+type Made = (File, bpdata::psarc::Toc, Vec<(usize, Vec<u8>)>, Vec<String>);
+fn made(host: &Path) -> Result<Made, String> {
+    let base = File::open(host).map_err(|e| e.to_string())?;
     let read = |off: u64, n: usize| -> std::io::Result<Vec<u8>> {
         let mut b = vec![0u8; n];
         let mut done = 0;
@@ -209,9 +228,6 @@ fn build(host: &Path) -> Result<Option<(VPak, Vec<String>)>, String> {
             Err(e) => crate::warn!("archives: {} kept as it is: {e}", o.path),
         }
     }
-    if replace.is_empty() {
-        return Ok(None);
-    }
-    let r = toc.rebuild(base_len, &replace);
-    Ok(Some((VPak { base, head: r.head, shift: r.shift, base_len, tail: r.tail }, names)))
+    drop(overrides);
+    Ok((base, toc, replace, names))
 }

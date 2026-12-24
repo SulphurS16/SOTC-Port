@@ -282,6 +282,44 @@ pub(super) fn guest_read(file: &File, buf: &mut [u8], off: u64) -> std::io::Resu
     }
 }
 
+/// A piece of a file of the port's own, straight to where the title wants it (`hle::libs::files`).
+pub fn read_to_guest(file: &File, path: &str, buf: &mut [u8], off: u64) -> Result<usize, i32> {
+    let _open = crate::gpu::os_read(buf.as_ptr() as u64, buf.len() as u64);
+    crate::addrlog::note("file read", buf.as_ptr() as u64, buf.as_ptr() as u64 + buf.len() as u64, off);
+    let mut done = 0;
+    while done < buf.len() {
+        match guest_read(file, &mut buf[done..], off + done as u64) {
+            Ok(0) => break,
+            Ok(n) => done += n,
+            Err(e) => {
+                crate::warn!("read of '{path}' at {off:#x} ({:#x} bytes, {done:#x} done) failed: {e}", buf.len());
+                return Err(io_errno(&e));
+            }
+        }
+    }
+    crate::gpu::render::note_io(buf.as_ptr() as u64, done as u64);
+    Ok(done)
+}
+
+/// The same from memory.
+pub fn copy_to_guest(buf: &mut [u8], from: &[u8]) {
+    let _open = crate::gpu::os_read(buf.as_ptr() as u64, buf.len() as u64);
+    crate::addrlog::note("file read", buf.as_ptr() as u64, buf.as_ptr() as u64 + buf.len() as u64, 0);
+    buf.copy_from_slice(from);
+}
+
+/// All of `buf` from there on into memory of our own; false: it isn't there.
+pub fn read_whole(file: &File, buf: &mut [u8], off: u64) -> bool {
+    let mut done = 0;
+    while done < buf.len() {
+        match file.seek_read(&mut buf[done..], off + done as u64) {
+            Ok(n) if n > 0 => done += n,
+            _ => return false,
+        }
+    }
+    true
+}
+
 /// The first page of `buf` not open to writes, and its protection.
 fn closed_page(buf: &[u8]) -> Option<(u64, u32)> {
     use windows_sys::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, PAGE_READWRITE, VirtualQuery};

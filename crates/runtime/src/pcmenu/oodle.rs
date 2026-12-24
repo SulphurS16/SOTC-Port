@@ -27,7 +27,21 @@ pub fn available() -> bool {
 
 /// Decodes a resource's Oodle payload of storage type `storage` into `size` bytes.
 pub fn decompress(payload: &[u8], size: usize, storage: u32) -> Option<Vec<u8>> {
-    let (dec, need) = (func(DECOMPRESS)?, func(MEMORY_NEEDED)?);
+    // (Room past the end as the title's buffers have: OodleLZ_GetDecodeBufferSize.)
+    let mut out = vec![0u8; size + 0x1000];
+    let got = decompress_to(payload.as_ptr() as u64, payload.len() as u64, out.as_mut_ptr() as u64, size as u64, storage, &mut Vec::new())?;
+    if got != size as u64 {
+        crate::warn!("title Oodle: {got} bytes decoded of {size}");
+        return None;
+    }
+    out.truncate(size);
+    Some(out)
+}
+
+/// The same from one place to another, with room as the title gives it; `work`: the decoder's memory, kept by the caller for the next time. How many bytes came.
+pub fn decompress_to(from: u64, n: u64, to: u64, size: u64, storage: u32, work: &mut Vec<u8>) -> Option<u64> {
+    static WHERE: std::sync::OnceLock<Option<(u64, u64)>> = std::sync::OnceLock::new();
+    let (dec, need) = (*WHERE.get_or_init(|| Some((func(DECOMPRESS)?, func(MEMORY_NEEDED)?))))?;
     type Decompress = unsafe extern "sysv64" fn(
         *const u8, // compressed
         i64,       // compressed size
@@ -45,20 +59,20 @@ pub fn decompress(payload: &[u8], size: usize, storage: u32) -> Option<Vec<u8>> 
         i32,       // thread phase
     ) -> i64;
     unsafe {
-        let n = crate::hle::call_guest(need, &[0xFFFF_FFFF, u64::MAX]) as u32 as i32;
-        if !(1..=64 << 20).contains(&n) {
-            crate::warn!("title Oodle: decoder memory of {n} bytes asked");
-            return None;
+        if work.is_empty() {
+            let n = crate::hle::call_guest(need, &[0xFFFF_FFFF, u64::MAX]) as u32 as i32;
+            if !(1..=64 << 20).contains(&n) {
+                crate::warn!("title Oodle: decoder memory of {n} bytes asked");
+                return None;
+            }
+            work.resize(n as usize, 0);
         }
-        let mut memory = vec![0u8; n as usize];
-        // (Room past the end as the title's buffers have: OodleLZ_GetDecodeBufferSize.)
-        let mut out = vec![0u8; size + 0x1000];
         let f: Decompress = std::mem::transmute(dec as usize);
         let fuzz_safe = (2..=4).contains(&storage) as i32;
         let got = f(
-            payload.as_ptr(),
-            payload.len() as i64,
-            out.as_mut_ptr(),
+            from as *const u8,
+            n as i64,
+            to as *mut u8,
             size as i64,
             fuzz_safe,
             0,
@@ -67,15 +81,10 @@ pub fn decompress(payload: &[u8], size: usize, storage: u32) -> Option<Vec<u8>> 
             0,
             0,
             0,
-            memory.as_mut_ptr(),
-            n as i64,
+            work.as_mut_ptr(),
+            work.len() as i64,
             3,
         );
-        if got != size as i64 {
-            crate::warn!("title Oodle: {got} bytes decoded of {size}");
-            return None;
-        }
-        out.truncate(size);
-        Some(out)
+        (got > 0).then_some(got as u64)
     }
 }

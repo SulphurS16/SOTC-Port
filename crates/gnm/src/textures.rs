@@ -6,7 +6,7 @@
 use crate::sharp::{self, Kind};
 use crate::tiling;
 use gpu::{Buffer, Commands, Format, FormatClass, Gpu, IDENTITY, Image, ImageDesc, ImageKind, Region, Slots, View, ViewDesc, ViewKind, usage};
-use parking_lot::{Mutex, RwLock};
+use parking_lot::{Condvar, Mutex, RwLock};
 use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -73,6 +73,14 @@ pub static DROP: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::ne
 fn dropped(t: &sharp::Texture) -> u32 {
     let (most, side) = (DROP.load(Relaxed), t.width.max(t.height));
     (0..most.min(t.last_mip)).take_while(|n| side >> n >= 1024).count() as u32
+}
+
+/// Pixels on their way (`Textures::upload_later`): the last one's number, those not done with their textures, those not begun.
+#[derive(Default)]
+struct Later {
+    next: u64,
+    under_way: std::collections::BTreeMap<u64, u32>,
+    queue: std::collections::VecDeque<(u64, u32, usize, std::ops::RangeInclusive<u32>)>,
 }
 
 impl Texture {
@@ -156,6 +164,8 @@ pub struct Textures {
     numbers: Mutex<Numbers>,
     frame: AtomicU64,
     waiting: Mutex<Waiting>,
+    /// Pixels threads of their own bring: what is to be done, somebody waits for it, something is done.
+    later: (Mutex<Later>, Condvar, Condvar),
     /// Textures with parts that were taken away, since when.
     leaving: Mutex<VecDeque<(u64, u32)>>,
     /// For each entry of the card's table the image it shows.
@@ -227,7 +237,7 @@ impl Textures {
         g.empty_slots(0, g.table_size());
         // (The first sixteen stay empty: a T# nobody gave a texture leads there, with whatever level it names first.)
         std::mem::forget(g.slots(16));
-        Textures { g, all: RwLock::new(vec![None]), numbers: Mutex::default(), frame: AtomicU64::new(0), waiting: Mutex::default(), leaving: Mutex::default(), shown: (0..g.table_size()).map(|_| AtomicU64::new(0)).collect(), settler: Default::default() }
+        Textures { g, all: RwLock::new(vec![None]), numbers: Mutex::default(), frame: AtomicU64::new(0), waiting: Mutex::default(), later: Default::default(), leaving: Mutex::default(), shown: (0..g.table_size()).map(|_| AtomicU64::new(0)).collect(), settler: Default::default() }
     }
 
     /// The texture with a number (0: none).
@@ -266,6 +276,7 @@ impl Textures {
     }
     /// The game gave a texture back; lists of the last frames may still name it.
     pub fn drop(&self, id: u32) {
+        self.settle(Some(id));
         if self.get(id).is_some() {
             self.numbers.lock().give(id, self.frame.load(Relaxed));
         }
@@ -624,7 +635,54 @@ impl Textures {
         }
     }
 
+    /// As `upload`, by a thread of its own: done before the next frame's lists, and before the texture goes.
+    ///
+    /// # Safety
+    /// As `upload`, until then.
+    pub unsafe fn upload_later(&'static self, id: u32, surface: *const u8, levels: std::ops::RangeInclusive<u32>) {
+        static STARTED: std::sync::Once = std::sync::Once::new();
+        STARTED.call_once(|| {
+            for k in 0..3 {
+                let _ = std::thread::Builder::new().name(format!("pixels {k}")).spawn(move || self.bring());
+            }
+        });
+        let mut l = self.later.0.lock();
+        l.next += 1;
+        let n = l.next;
+        l.under_way.insert(n, id);
+        l.queue.push_back((n, id, surface as usize, levels));
+        self.later.1.notify_one();
+    }
+    fn bring(&self) {
+        loop {
+            let (n, id, surface, levels) = {
+                let mut l = self.later.0.lock();
+                loop {
+                    match l.queue.pop_front() {
+                        Some(x) => break x,
+                        None => self.later.1.wait(&mut l),
+                    }
+                }
+            };
+            // SAFETY: the word given with it.
+            if let Err(e) = unsafe { self.upload(id, surface as *const u8, levels) } {
+                gpu::say(2, &format!("pixels of texture {id}: {e}"));
+            }
+            self.later.0.lock().under_way.remove(&n);
+            self.later.2.notify_all();
+        }
+    }
+    /// Waits for pixels on their way to that texture; None: for all asked for until now.
+    fn settle(&self, id: Option<u32>) {
+        let mut l = self.later.0.lock();
+        let last = l.next;
+        while l.under_way.iter().next().is_some_and(|(n, _)| *n <= last) && id.is_none_or(|id| l.under_way.values().any(|x| *x == id)) {
+            self.later.2.wait(&mut l);
+        }
+    }
+
     pub(crate) fn take_work(&self) -> Waiting {
+        self.settle(None);
         std::mem::take(&mut *self.waiting.lock())
     }
     /// Records it: new images made ready, pixels copied.

@@ -425,6 +425,12 @@ fn count(shown: Duration) {
     if let Some(l) = super::between::status() {
         crate::info!("native: {l}");
     }
+    if let Some(l) = crate::hle::libs::files::status() {
+        crate::info!("files: {l}");
+    }
+    if let Some(l) = super::loading::status() {
+        crate::info!("loading: {l}");
+    }
     let a = super::memory::again();
     if a[1] > 0 {
         crate::info!("native: {} pages the game wrote while they were copied, {} of them caught in the middle and mended", a[0], a[1]);

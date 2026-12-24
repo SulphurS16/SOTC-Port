@@ -7,6 +7,7 @@ pub mod avplayer;
 pub mod devices;
 pub mod extra;
 pub mod fiber;
+pub mod files;
 pub mod gnm;
 pub mod hevag;
 pub mod ngs2;
@@ -38,5 +39,6 @@ pub fn register(r: &mut Registry) {
     videoout::register(r);
     extra::register(r);
     fiber::register(r);
+    files::register(r);
     ngs2::register(r);
 }

@@ -1822,7 +1822,8 @@ fn main() {
         startup_failure("Game files unusable", &format!("Loading {} failed: {e}\n\nCheck the game folder (settings.txt game_dir; empty it to choose again).", eboot_path.display()), exit::GAME_UNUSABLE);
     });
     let mut libs: Vec<Arc<loader::LoadedModule>> = Vec::new();
-    for name in ["libc.prx", "libSceFios2.prx"] {
+    // (Sony's file library only to compare with: `hle::libs::files` reads the game's files.)
+    for name in ["libc.prx", "libSceFios2.prx"].into_iter().take(if hle::libs::files::how() == hle::libs::files::How::Ours { 1 } else { 2 }) {
         let p = app_dirs.iter().map(|d| d.join("sce_module").join(name)).find(|p| p.exists());
         match p {
             Some(p) => match loader::load(&p, false) {

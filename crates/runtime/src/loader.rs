@@ -293,6 +293,13 @@ fn resolve_import(m: &LoadedModule, sym: &sce_elf::Symbol, stats: &mut LinkStats
         return STUBS.lock().get(&sym.name, "?", &m.name, sym.sym_type() == sce_elf::STT_OBJECT);
     };
     let lib = m.dynamic.import_lib_by_id(lib_id).map(|l| l.name.as_str()).unwrap_or("?");
+    // (0. What is answered in front of the title's own module, to compare: `hle::libs::files`.)
+    if lib == "libSceFios2" {
+        if let Some(e) = crate::hle::registry().lookup(lib, nid) {
+            stats.hle += 1;
+            return e.addr;
+        }
+    }
     // 1. LLE exports
     {
         let mods = MODULES.read();
@@ -482,4 +489,10 @@ pub fn report_patch(m: &LoadedModule, s: &PatchStats) {
             crate::info!("{}+{:#x}: '{}' left for trap emulation", m.name, rel, text);
         }
     }
+}
+
+/// Where a loaded module has this function of a library's.
+pub fn export(lib: &str, name: &str) -> Option<u64> {
+    let key = (lib.to_string(), sce_elf::nid::nid_for_name(name));
+    MODULES.read().iter().find_map(|m| m.exports.get(&key).copied())
 }
