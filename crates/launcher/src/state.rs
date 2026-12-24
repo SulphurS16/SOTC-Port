@@ -146,6 +146,8 @@ fn shortly(t: i64) -> String {
 
 impl State {
     pub fn new(paths: Paths, own: PathBuf, work: &Work) -> State {
+        // (An update is unzip and play: what the version before left is taken over.)
+        let (paths, taken) = sotc_config::carry::take_over(&paths);
         let sotc = own.with_file_name(format!("sotc{}", std::env::consts::EXE_SUFFIX));
         let there = paths.settings_file().is_file();
         let file = KvFile::load(&paths.settings_file()).ok().filter(|_| there).unwrap_or_else(|| KvFile::parse(sotc_config::settings::TEMPLATE));
@@ -181,6 +183,11 @@ impl State {
             s.begin(0, work);
         }
         s.open();
+        match taken {
+            Some(Ok(t)) => s.say(t, false),
+            Some(Err(t)) => s.say(t, true),
+            None => {}
+        }
         s
     }
     /// Looks at the game's folder in the background.

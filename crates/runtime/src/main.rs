@@ -1602,6 +1602,12 @@ fn main() {
             cfg.safe_mode = offer_safe_mode(&log);
         }
     }
+    // (A new version's first start without its launcher: settings and saves of the one before.)
+    let taken = {
+        let (paths, taken) = sotc_config::carry::take_over(&cfg.paths);
+        cfg.paths = paths;
+        taken
+    };
     // (Before anything loads the graphics driver: a first start's settings ask the card what it is.)
     let driver_cache = driver_cache(&cfg.paths);
     let setting_errors = config::init(cfg.paths.clone(), cfg.safe_mode, cfg.dialogs);
@@ -1619,6 +1625,11 @@ fn main() {
     }
     RUN_DIR.set(run_dir.clone()).ok();
     log::set_thread_name("host");
+    match taken {
+        Some(Ok(s)) => info!("{s}"),
+        Some(Err(s)) => warn!("{s}"),
+        None => {}
+    }
     if let Some(s) = config::first_start() {
         info!("first start: settings chosen for this PC: {s}");
     }

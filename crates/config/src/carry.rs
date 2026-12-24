@@ -1,15 +1,16 @@
 //! Updates: a new version unzipped over the old one or into another folder
-//! carries on with its game folders, settings, key bindings, saves and caches.
+//! carries on with its game folders, settings, keys, saves and pictures.
 //!
-//! The installed layout keeps them in `%APPDATA%\SOTC` and `%LOCALAPPDATA%\SOTC`,
+//! The installed layout keeps them in the player's own folders (`Paths::installed`),
 //! which every version reads: nothing to carry. A portable install keeps them
 //! in its own folder (`user` beside `portable.txt`), so a new version unzipped
 //! into another folder would start empty: at its first start (an empty
-//! profile) the launcher looks for the most recently used earlier profile - a
-//! portable install in a folder beside this one, or the installed profile
-//! when this one is portable - and copies it (`carry_over`); a portable one's
-//! `portable.txt` comes along. Game files are never copied: folders left at
-//! the earlier profile's default location are named in the settings instead.
+//! profile) the launcher, or the game's program where that is started first,
+//! looks for the most recently used earlier profile - a portable install in a
+//! folder beside this one, or the installed profile when this one is portable -
+//! and copies it (`take_over`); a portable one's `portable.txt` comes along.
+//! Nothing is taken away from the earlier one. Game files are never copied: folders
+//! left at the earlier profile's default location are named in the settings instead.
 //!
 //! Game folders inside another version's folder (`other_version`) would go
 //! with that folder: the launcher says so and can move them into its own
@@ -22,17 +23,21 @@ use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 /// The programs whose folder is a version of the port.
-const PROGRAMS: [&str; 2] = ["sotc-launcher.exe", "sotc.exe"];
+const PROGRAMS: [&str; 2] = ["sotc-launcher", "sotc"];
 
 /// What a profile holds: (file or folder, what it is, in the user folder
-/// rather than the cache folder).
-const ITEMS: [(&str, &str, bool); 6] = [
+/// rather than the cache folder). Of what the port makes itself only the lists of
+/// what the game was seen to need: a new version prepares the rest anew.
+const ITEMS: [(&str, &str, bool); 9] = [
     ("settings.txt", "settings", true),
-    ("input.txt", "key bindings", true),
-    ("saves", "saves", true),
-    ("save-backups", "save backups", true),
-    ("pipeline-cache.bin", "shader cache", false),
-    ("pipeline-manifest.bin", "shader cache", false),
+    ("input.txt", "keys", true),
+    ("saves", "saves with their achievements", true),
+    ("save-backups", "backups of saves", true),
+    ("screenshots", "pictures", true),
+    ("trophies", "the achievements' names", false),
+    ("native-pipelines.txt", "", false),
+    ("native-computes.txt", "", false),
+    ("native-images.txt", "", false),
 ];
 
 /// An earlier version's profile.
@@ -54,7 +59,24 @@ pub fn is_empty(paths: &Paths) -> bool {
 
 /// Whether `dir` holds a version of the port.
 pub fn is_port_folder(dir: &Path) -> bool {
-    PROGRAMS.iter().any(|p| dir.join(p).is_file())
+    PROGRAMS.iter().any(|p| dir.join(format!("{p}{}", std::env::consts::EXE_SUFFIX)).is_file())
+}
+
+/// At a start: what an earlier version left, taken over where this one has nothing yet. The paths from then on, and what to tell the player.
+pub fn take_over(paths: &Paths) -> (Paths, Option<Result<String, String>>) {
+    let Some(e) = is_empty(paths).then(|| find_earlier(paths)).flatten() else { return (paths.clone(), None) };
+    match carry_over(paths, &e) {
+        Ok((p, what)) if what.is_empty() => (p, None),
+        Ok((p, what)) => {
+            let l = match &what[..] {
+                [one] => one.to_string(),
+                [most @ .., last] => format!("{} and {last}", most.join(", ")),
+                [] => String::new(),
+            };
+            (p, Some(Ok(format!("Taken over from the version in {}: {l}. Nothing there was changed.", e.dir.display()))))
+        }
+        Err(x) => (Paths::for_exe(&paths.exe_dir.join(PROGRAMS[0])), Some(Err(format!("The settings and saves of the version in {} couldn't all be taken over ({x}). They are still there.", e.dir.display())))),
+    }
 }
 
 /// The path with links resolved, without the `\\?\` prefix of a drive path
@@ -121,7 +143,7 @@ pub fn carry_over(paths: &Paths, from: &Earlier) -> io::Result<(Paths, Vec<&'sta
     let mut paths = paths.clone();
     if from.portable && paths.layout == Layout::User {
         std::fs::write(paths.exe_dir.join(PORTABLE_MARKER), "")?;
-        paths = Paths::for_exe(&paths.exe_dir.join("sotc-launcher.exe"));
+        paths = Paths::for_exe(&paths.exe_dir.join(PROGRAMS[0]));
     }
     let mut copied = Vec::new();
     for (name, what, user) in ITEMS {
@@ -130,7 +152,7 @@ pub fn carry_over(paths: &Paths, from: &Earlier) -> io::Result<(Paths, Vec<&'sta
         if s.exists() && !d.exists() {
             std::fs::create_dir_all(dst)?;
             copy_tree(&s, &d)?;
-            if !copied.contains(&what) {
+            if !what.is_empty() && !copied.contains(&what) {
                 copied.push(what);
             }
         }
@@ -142,7 +164,7 @@ pub fn carry_over(paths: &Paths, from: &Earlier) -> io::Result<(Paths, Vec<&'sta
         s.game_dir = Some(base);
         s.update_dir = update.join("eboot.bin").is_file().then_some(update);
         s.save(&paths.settings_file())?;
-        copied.push("game folders");
+        copied.push("where the game is");
     }
     Ok((paths, copied))
 }
@@ -191,34 +213,43 @@ mod tests {
         Paths { layout: Layout::User, exe_dir: exe_dir.to_path_buf(), user: root.join("Roaming"), cache: root.join("Local"), game_root: root.join("Local").join("game") }
     }
 
-    /// A portable 0.6.0 beside a new version unzipped into its own folder.
+    fn program(name: &str) -> String {
+        format!("{name}{}", std::env::consts::EXE_SUFFIX)
+    }
+
+    /// A portable 1.0 beside a new version unzipped into its own folder.
     #[test]
     fn portable_beside_carries_over() {
         let t = tmp("portable");
-        let old = t.join("another port-Port-0.6.0");
-        put(&old.join("sotc-launcher.exe"), "");
+        let old = t.join("SOTC-1.0");
+        put(&old.join(program("sotc-launcher")), "");
         put(&old.join(PORTABLE_MARKER), "");
         put(&old.join("user").join("settings.txt"), "frame_cap = 60\n");
         put(&old.join("user").join("input.txt"), "walk = Alt\n");
         put(&old.join("user").join("saves").join("1").join("CUSA08809").join("sdmemory").join("memory.dat"), "save");
-        put(&old.join("user").join("pipeline-cache.bin"), "cache");
+        put(&old.join("user").join("saves").join("trophies-CUSA08809.txt"), "3 1766000000");
+        put(&old.join("user").join("screenshots").join("a.png"), "picture");
+        put(&old.join("user").join("native-pipelines.txt"), "list");
+        put(&old.join("user").join("native-translations.bin"), "made anew by each version");
         put(&old.join("user").join("game").join(BASE_DIR).join("eboot.bin"), "");
         put(&old.join("user").join("game").join(UPDATE_DIR).join("eboot.bin"), "");
         // (Another port's folder without a profile, and a stray folder.)
-        put(&t.join("other").join("sotc.exe"), "");
+        put(&t.join("other").join(program("sotc")), "");
         std::fs::create_dir_all(t.join("downloads")).unwrap();
-        let new = t.join("another port-Port-0.6.1");
-        put(&new.join("sotc-launcher.exe"), "");
+        let new = t.join("SOTC-1.1");
+        put(&new.join(program("sotc-launcher")), "");
         let empty = installed(&t.join("appdata"), &new);
         assert!(is_empty(&empty));
-        let e = find_earlier_in(&empty, &empty).expect("the portable 0.6.0");
+        let e = find_earlier_in(&empty, &empty).expect("the portable 1.0");
         assert_eq!((e.dir.clone(), e.portable), (old.clone(), true));
         let (p, what) = carry_over(&empty, &e).unwrap();
         if std::env::var_os("SOTC_HOME").is_none() {
             assert_eq!(p.layout, Layout::Portable);
             assert!(new.join(PORTABLE_MARKER).is_file());
         }
-        assert_eq!(what, ["settings", "key bindings", "saves", "shader cache", "game folders"]);
+        assert_eq!(what, ["settings", "keys", "saves with their achievements", "pictures", "where the game is"]);
+        assert!(p.cache.join("native-pipelines.txt").is_file() && !p.cache.join("native-translations.bin").exists());
+        assert!(p.saves().join("trophies-CUSA08809.txt").is_file() && old.join("user").join("saves").join("trophies-CUSA08809.txt").is_file());
         let (s, _) = Settings::load(&p.settings_file());
         assert_eq!(s.frame_cap, crate::settings::FrameCap::Fps60);
         // (The game files stay in the old folder: named, not copied.)
@@ -237,8 +268,8 @@ mod tests {
     #[test]
     fn installed_and_used_profiles_stay() {
         let t = tmp("installed");
-        let new = t.join("another port-Port-0.6.1");
-        put(&new.join("sotc-launcher.exe"), "");
+        let new = t.join("SOTC-1.1");
+        put(&new.join(program("sotc-launcher")), "");
         let inst = installed(&t.join("appdata"), &new);
         put(&inst.settings_file(), "volume = 50\n");
         assert!(!is_empty(&inst));
@@ -265,8 +296,8 @@ mod tests {
     fn game_folders_move_in() {
         let t = tmp("move");
         let (old, new) = (t.join("old"), t.join("new"));
-        put(&old.join("sotc.exe"), "");
-        put(&new.join("sotc-launcher.exe"), "");
+        put(&old.join(program("sotc")), "");
+        put(&new.join(program("sotc-launcher")), "");
         let game = old.join("games").join(BASE_DIR);
         put(&game.join("eboot.bin"), "x");
         assert_eq!(other_version(&game, &new), Some(canon(&old)));

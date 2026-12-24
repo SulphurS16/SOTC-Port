@@ -10,7 +10,10 @@
 //!   the executable, as packages up to 0.5.0 had): settings, bindings and
 //!   saves in `%APPDATA%\SOTC`,
 //!   caches and logs in `%LOCALAPPDATA%\SOTC`; game folders not set in the
-//!   settings are looked for in `%LOCALAPPDATA%\SOTC\game`.
+//!   settings are looked for in `%LOCALAPPDATA%\SOTC\game`. On Linux
+//!   `~/.local/share/sotc` and `~/.cache/sotc` (or where `XDG_DATA_HOME` and
+//!   `XDG_CACHE_HOME` say), on a Mac `~/Library/Application Support/SOTC` and
+//!   `~/Library/Caches/SOTC`.
 
 use std::path::{Path, PathBuf};
 
@@ -78,12 +81,19 @@ impl Paths {
         Paths::installed(&exe_dir)
     }
 
-    /// The installed release's paths (`%APPDATA%\SOTC`, `%LOCALAPPDATA%\SOTC`)
+    /// The installed release's paths (the player's own folders)
     /// for a program in `exe_dir`, whatever its layout.
     pub fn installed(exe_dir: &Path) -> Paths {
-        let env_dir = |name: &str| std::env::var_os(name).map(PathBuf::from).unwrap_or_else(|| exe_dir.to_path_buf());
-        let user = env_dir("APPDATA").join("SOTC");
-        let cache = env_dir("LOCALAPPDATA").join("SOTC");
+        let env_dir = |name: &str| std::env::var_os(name).filter(|d| !d.is_empty()).map(PathBuf::from);
+        let home = |rest: &str| env_dir("HOME").map(|h| h.join(rest));
+        let (user, cache, name) = if cfg!(windows) {
+            (env_dir("APPDATA"), env_dir("LOCALAPPDATA"), "SOTC")
+        } else if cfg!(target_os = "macos") {
+            (home("Library/Application Support"), home("Library/Caches"), "SOTC")
+        } else {
+            (env_dir("XDG_DATA_HOME").or_else(|| home(".local/share")), env_dir("XDG_CACHE_HOME").or_else(|| home(".cache")), "sotc")
+        };
+        let [user, cache] = [user, cache].map(|d| d.unwrap_or_else(|| exe_dir.to_path_buf()).join(name));
         Paths { layout: Layout::User, exe_dir: exe_dir.to_path_buf(), user, game_root: cache.join("game"), cache }
     }
 
