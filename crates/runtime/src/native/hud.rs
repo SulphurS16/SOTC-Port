@@ -16,6 +16,8 @@ pub static MENUS: AtomicU32 = AtomicU32::new(100);
 pub static EDGES: AtomicU32 = AtomicU32::new(0);
 /// Its width by its height in thousandths; 0: as the menus, 16:9.
 pub static WIDE: AtomicU32 = AtomicU32::new(0);
+/// The black bars of cutscenes: 0 where the picture isn't wider than what they leave (2.16 to 1), 1 always, 2 never.
+static BARS: AtomicU32 = AtomicU32::new(0);
 
 own! {
     numbers(also): 0x23b5f0, fn(u64, u64, u64), numbers;
@@ -60,10 +62,18 @@ impl Numbers {
     }
 }
 
+/// Whose numbers a scene is laid out and drawn by; or it isn't drawn at all.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum By {
+    Menus,
+    Hud,
+    Nobody,
+}
+
 /// The scenes of a frame as they went into the lists: how far each list was after each of them, and whose numbers it was laid out by.
 struct Part {
     lists: [u64; 2],
-    scenes: Vec<([u64; 2], bool)>,
+    scenes: Vec<([u64; 2], By)>,
     menus: Numbers,
     hud: Numbers,
     /// Where the HUD's points begin in the picture, when that isn't where the menus' do.
@@ -128,6 +138,14 @@ fn tell(what: &str, scene: u64, hud: bool) {
 /// What covers the whole picture though it is among the HUD's scenes: fades, a cutscene's bars, what lies behind menus. (Their names' beginnings.)
 const COVERS: [&[u8]; 3] = [b"FadeWrapper", b"BarsWrapper", b"BlurredBackgro"];
 
+/// Whether a cutscene gets its bars.
+fn bars() -> bool {
+    match BARS.load(Relaxed) {
+        0 => crate::title_patches::over().is_none_or(|o| (o.target.0 as f32) < 2.1 * o.target.1 as f32),
+        n => n == 1,
+    }
+}
+
 /// Whether a scene is the HUD's: one of those shown while playing, not a menu's.
 fn huds_scene(manager: u64, scene: u64) -> bool {
     // SAFETY: the manager's list of scenes beside the menus', 0x20 bytes each; a scene's name behind its hash.
@@ -190,7 +208,16 @@ extern "sysv64" fn lays(manager: u64, entry: u64) {
         if let Some(s) = p.scenes.last_mut() {
             s.0 = l;
         }
-        p.scenes.push((l, hud));
+        let name: [u8; 16] = rd(scene + 4);
+        let cover = COVERS.iter().position(|c| name.starts_with(c));
+        // (No bars where none are wanted; and no menu behind one of the port's boxes, only what blurs the game.)
+        let by = match cover {
+            _ if hud => By::Hud,
+            Some(1) if !bars() => By::Nobody,
+            None if crate::ask::is_open() => By::Nobody,
+            _ => By::Menus,
+        };
+        p.scenes.push((l, by));
         if hud { p.hud } else { p.menus }.write(manager + RECORD, false);
     }
 }
@@ -232,17 +259,18 @@ extern "sysv64" fn draw(record: u64, list: u64, r: u64) {
         let Some((scenes, menus, hud, at)) = found else { return f(record, list, r) };
         let (b, e) = (rd::<u64>(list), rd::<u64>(list + 8));
         // Neighbours by the same numbers are drawn together.
-        let (mut parts, mut from) = (Vec::<(u64, u64, bool)>::new(), b);
-        for (to, hud) in scenes.into_iter().map(|(to, hud)| ((b + to).min(e), hud)).chain([(e, false)]) {
+        let (mut parts, mut from) = (Vec::<(u64, u64, By)>::new(), b);
+        for (to, by) in scenes.into_iter().map(|(to, by)| ((b + to).min(e), by)).chain([(e, By::Menus)]) {
             if to <= from {
                 continue;
             }
             match parts.last_mut() {
-                Some(l) if l.2 == hud => l.1 = to,
-                _ => parts.push((from, to, hud)),
+                Some(l) if l.2 == by => l.1 = to,
+                _ => parts.push((from, to, by)),
             }
             from = to;
         }
+        parts.retain(|p| p.2 != By::Nobody);
         if at.is_some() {
             // (The HUD wider than the menus' canvas: over them, after what covers all of it has been carried on to the sides.)
             parts.sort_by_key(|p| p.2);
@@ -253,7 +281,8 @@ extern "sysv64" fn draw(record: u64, list: u64, r: u64) {
         let canvas = o.map_or([0.0; 2], |o| [o.at.0 as f32, o.at.1 as f32]);
         let mut c = super::calls::of(rd(r));
         let (mut copy, mut carried) = ([0u64; SIZE / 8], false);
-        for (from, to, is_hud) in parts {
+        for (from, to, by) in parts {
+            let is_hud = by == By::Hud;
             std::ptr::copy_nonoverlapping(record as *const u8, copy.as_mut_ptr() as *mut u8, SIZE);
             let own = copy.as_mut_ptr() as u64;
             let n = if is_hud { hud } else { menus };
@@ -310,6 +339,7 @@ pub fn install(p: &mut crate::patch::Patcher) {
     set("menu_size", &s.menu_size.to_string());
     set("edge_distance", &s.edge_distance.to_string());
     set("hud_width", s.hud_width.key());
+    set("cutscene_bars", s.cutscene_bars.key());
     if std::env::var("SOTC_HUD").is_ok_and(|v| v == "0") {
         return;
     }
@@ -332,6 +362,7 @@ pub fn set(key: &str, value: &str) {
         "hud_size" => HUD.store(n(100), Relaxed),
         "menu_size" => MENUS.store(n(100), Relaxed),
         "edge_distance" => EDGES.store(n(0), Relaxed),
+        "cutscene_bars" => BARS.store(match value { "on" => 1, "off" => 2, _ => 0 }, Relaxed),
         "hud_width" => WIDE.store(match value { "21:9" => 2370, "32:9" => 3556, "full" => 100_000, _ => 0 }, Relaxed),
         _ => crate::warn!("native: hud {key}?"),
     }

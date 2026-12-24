@@ -1,0 +1,9 @@
+[package]
+name = "pages"
+description = "Pages of settings as a game's menu shows them: rows, the chosen one, keys, buttons and a pointer"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]

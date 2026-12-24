@@ -1,11 +1,12 @@
 //! Achievements: the title's trophies (`sceNpTrophyUnlockTrophy`, recorded
 //! locally by `hle::libs::online`, the platinum granted as the console does)
-//! shown as a pop-up the port draws over the frame (`gpu::vk::post`) -- the
-//! trophy's own icon from the package's `trophy00.trp`, "Trophy Unlocked",
-//! its name and grade when the set's names were prepared (`sotc-prep
-//! trophies`, or `extract --trophy-key`: encrypted in the package; their
-//! decrypted files in `<cache>\trophies` or beside trophy00.trp) -- one
-//! after another, and listed in the PC menu.
+//! shown as a pop-up the port draws over the picture -- the trophy's own icon
+//! from the game's `trophy00.trp`, "Trophy Unlocked", its name and grade --
+//! one after another, and listed in the PC menu. Names and grades are
+//! encrypted in the game's files, and the port decrypts nothing: it reads them
+//! where the player's own tools have decrypted them (`TROPCONF.SFM`,
+//! `TROP.SFM` and one for each language: XML), beside or in `trophy00.trp`, or
+//! from a folder the player chooses (`names_from`).
 
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
@@ -27,6 +28,8 @@ pub struct Set {
     trp: Vec<u8>,
     /// TROPnnn.PNG entries: (id, offset, size).
     icons: Vec<(u32, usize, usize)>,
+    /// Texts lying decrypted in the same file: (name, offset, size).
+    texts: Vec<(String, usize, usize)>,
 }
 
 fn be32(b: &[u8], o: usize) -> Option<u32> {
@@ -41,7 +44,7 @@ fn be64(b: &[u8], o: usize) -> Option<u64> {
 pub fn set() -> &'static Set {
     static SET: OnceLock<Set> = OnceLock::new();
     SET.get_or_init(|| {
-        let mut s = Set { trophies: Vec::new(), trp: Vec::new(), icons: Vec::new() };
+        let mut s = Set { trophies: Vec::new(), trp: Vec::new(), icons: Vec::new(), texts: Vec::new() };
         if let Some(p) = crate::hle::kernel::fs::host_path_existing("/app0/sce_sys/trophy/trophy00.trp") {
             s.trp = std::fs::read(p).unwrap_or_default();
         }
@@ -56,20 +59,25 @@ pub fn set() -> &'static Set {
                 let id = name.strip_prefix("TROP").and_then(|r| r.strip_suffix(".PNG")).and_then(|d| d.parse::<u32>().ok());
                 if let Some(id) = id.filter(|_| (off + size) as usize <= b.len()) {
                     s.icons.push((id, off as usize, size as usize));
+                } else if name.ends_with(".SFM") && b.get(off as usize..(off + size) as usize).is_some_and(is_text) {
+                    s.texts.push((name, off as usize, size as usize));
                 }
             }
         }
         s.icons.sort();
-        let names = names();
+        let names = names(&s);
         s.trophies = s.icons.iter().map(|&(id, _, _)| names.iter().find(|t| t.id == id).cloned().unwrap_or(Trophy { id, ..Default::default() })).collect();
-        crate::info!("achievements: {} trophies, {} with names{}", s.trophies.len(), s.trophies.iter().filter(|t| t.name.is_some()).count(), if names.is_empty() { " (names not prepared: sotc-prep trophies)" } else { "" });
+        crate::info!("achievements: {} trophies, {} with names{}", s.trophies.len(), s.trophies.iter().filter(|t| t.name.is_some()).count(), if names.is_empty() { " (their texts are encrypted in the game's files)" } else { "" });
         s
     })
 }
 
-/// Where the prepared names may be: `<cache>\trophies` (`sotc-prep
-/// trophies --out`), then beside the game's trophy00.trp (`sotc-prep extract
-/// --trophy-key`).
+/// A decrypted text, not what the console encrypts.
+fn is_text(b: &[u8]) -> bool {
+    std::str::from_utf8(b).is_ok_and(|t| t.trim_start_matches('\u{feff}').trim_start().starts_with('<'))
+}
+
+/// Where the texts may lie decrypted: the port's own copy, then beside the game's file.
 fn name_dirs() -> Vec<std::path::PathBuf> {
     let mut dirs = vec![sotc_config::paths::Paths::current().cache.join("trophies")];
     if let Some(p) = crate::hle::kernel::fs::host_path_existing("/app0/sce_sys/trophy") {
@@ -78,15 +86,18 @@ fn name_dirs() -> Vec<std::path::PathBuf> {
     dirs
 }
 
-/// The prepared names: TROP_<language>.SFM, else TROP.SFM, with the grades,
+/// The names: TROP_<language>.SFM, else TROP.SFM, with the grades,
 /// hidden flags and platinum links of TROPCONF.SFM.
-fn names() -> Vec<Trophy> {
+fn names(s: &Set) -> Vec<Trophy> {
     let lang = crate::hle::libs::app::system_language();
-    let Some(dir) = name_dirs().into_iter().find(|d| d.join("TROPCONF.SFM").is_file()) else { return Vec::new() };
-    let main = std::fs::read_to_string(dir.join(format!("TROP_{lang:02}.SFM"))).or_else(|_| std::fs::read_to_string(dir.join("TROP.SFM"))).unwrap_or_default();
-    let conf = std::fs::read_to_string(dir.join("TROPCONF.SFM")).unwrap_or_default();
+    let dir = name_dirs().into_iter().find(|d| d.join("TROPCONF.SFM").is_file());
+    let read = |name: &str| match &dir {
+        Some(d) => std::fs::read_to_string(d.join(name)).ok(),
+        None => s.texts.iter().find(|t| t.0 == name).map(|t| String::from_utf8_lossy(&s.trp[t.1..t.1 + t.2]).into_owned()),
+    };
+    let main = read(&format!("TROP_{lang:02}.SFM")).or_else(|| read("TROP.SFM")).unwrap_or_default();
     let mut out = parse(&main);
-    for c in parse(&conf) {
+    for c in parse(&read("TROPCONF.SFM").unwrap_or_default()) {
         match out.iter_mut().find(|t| t.id == c.id) {
             Some(t) => {
                 t.grade = t.grade.or(c.grade);
@@ -99,9 +110,44 @@ fn names() -> Vec<Trophy> {
     out
 }
 
+/// The decrypted texts in a folder the player chose (itself or one below it), copied beside the port's own files; told in a notice.
+pub fn names_from(chosen: &std::path::Path) {
+    // (Err: the notice's short line, the log's reason.)
+    let r = (|| -> Result<usize, (&'static str, String)> {
+        let below = std::fs::read_dir(chosen).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.is_dir());
+        let from = std::iter::once(chosen.to_path_buf()).chain(below).find(|d| d.join("TROPCONF.SFM").is_file()).ok_or(("No TROPCONF.SFM in that folder", format!("none in {}", chosen.display())))?;
+        let to = sotc_config::paths::Paths::current().cache.join("trophies");
+        std::fs::create_dir_all(&to).map_err(|e| ("They could not be copied", format!("{}: {e}", to.display())))?;
+        let mut n = 0;
+        for e in std::fs::read_dir(&from).into_iter().flatten().flatten() {
+            let name = e.file_name().to_string_lossy().to_uppercase();
+            if !name.starts_with("TROP") || !name.ends_with(".SFM") {
+                continue;
+            }
+            let b = std::fs::read(e.path()).map_err(|x| ("They could not be read", x.to_string()))?;
+            if !is_text(&b) {
+                return Err(("They are still encrypted", format!("{} is no text", e.path().display())));
+            }
+            std::fs::write(to.join(&name), b).map_err(|x| ("They could not be copied", x.to_string()))?;
+            n += 1;
+        }
+        Ok(n)
+    })();
+    match r {
+        Ok(n) => {
+            crate::info!("achievements: {n} texts taken from {}", chosen.display());
+            notice("Trophy names ready", "Shown from the next start");
+        }
+        Err((short, why)) => {
+            crate::warn!("achievements: no names: {why}");
+            notice("No trophy names", short);
+        }
+    }
+}
+
 /// The platinum to grant now: the set's platinum when it is still locked
 /// and every trophy counting towards it is unlocked (none without the
-/// prepared names: the grades are in the encrypted TROPCONF).
+/// names: the grades are in the encrypted TROPCONF).
 pub fn platinum_due(unlocked: &[i32]) -> Option<u32> {
     platinum_due_in(&set().trophies, unlocked)
 }
@@ -132,7 +178,7 @@ mod tests {
         assert_eq!(platinum_due_in(&t, &[1]), None);
         assert_eq!(platinum_due_in(&t, &[1, 2]), Some(0));
         assert_eq!(platinum_due_in(&t, &[0, 1, 2]), None);
-        // (Without the prepared names no grade is known: no platinum.)
+        // (Without the names no grade is known: no platinum.)
         let bare: Vec<Trophy> = (0..3).map(|id| Trophy { id, ..Default::default() }).collect();
         assert_eq!(platinum_due_in(&bare, &[0, 1, 2]), None);
     }
@@ -429,71 +475,6 @@ fn card(head: &str, name: &str, detail: Option<&str>, icon: Option<Option<(u32, 
         }
     }
     (w, h, out)
-}
-
-/// The set's names decrypted with a trophy key the player copied
-/// (Achievements > Trophy Names): `sotc_trophy` on the game's trophy00.trp
-/// and npbind.dat, written into `<cache>\trophies`; told in a notice. The
-/// key itself is not kept.
-pub fn key_from_clipboard() {
-    names_from_key(clipboard_text());
-}
-
-/// As `key_from_clipboard` with the key's text given (control `trophykey`).
-pub fn key_from_text(text: &str) {
-    names_from_key(Some(text.to_string()));
-}
-
-fn names_from_key(text: Option<String>) {
-    // (Err: the notice's short line, the log's reason.)
-    let r = (|| -> Result<(), (&'static str, String)> {
-        let text = text.ok_or(("Copy the key first", "no text on the clipboard".to_string()))?;
-        let key = sotc_trophy::parse_key(text.trim()).map_err(|e| ("Not a trophy key", e))?;
-        let trp_path = crate::hle::kernel::fs::host_path_existing("/app0/sce_sys/trophy/trophy00.trp").ok_or(("No trophy file found", "the game's sce_sys/trophy/trophy00.trp is missing".to_string()))?;
-        let trp = std::fs::read(&trp_path).map_err(|e| ("No trophy file found", format!("{}: {e}", trp_path.display())))?;
-        let npbind = crate::hle::kernel::fs::host_path_existing("/app0/sce_sys/npbind.dat").and_then(|p| std::fs::read(p).ok());
-        let d = sotc_trophy::decrypt_set(&trp, npbind.as_deref(), &key).map_err(|e| ("This key does not fit", e))?;
-        let out = sotc_config::paths::Paths::current().cache.join("trophies");
-        sotc_trophy::write_set(&d, &out).map_err(|e| ("Could not save them", e))?;
-        crate::info!("achievements: the set {} decrypted with the pasted key into {} ({} files)", d.np_comm_id, out.display(), d.files.len());
-        Ok(())
-    })();
-    match r {
-        Ok(()) => notice("Trophy names ready", "Shown from the next start"),
-        Err((short, why)) => {
-            crate::warn!("achievements: trophy names not decrypted: {why}");
-            notice("Trophy names not decrypted", short);
-        }
-    }
-}
-
-/// The clipboard's text (CF_UNICODETEXT).
-fn clipboard_text() -> Option<String> {
-    use windows_sys::Win32::System::DataExchange::{CloseClipboard, GetClipboardData, OpenClipboard};
-    use windows_sys::Win32::System::Memory::{GlobalLock, GlobalUnlock};
-    const CF_UNICODETEXT: u32 = 13;
-    unsafe {
-        if OpenClipboard(std::ptr::null_mut()) == 0 {
-            return None;
-        }
-        let h = GetClipboardData(CF_UNICODETEXT);
-        let text = if h.is_null() {
-            None
-        } else {
-            let p = GlobalLock(h as _) as *const u16;
-            let t = (!p.is_null()).then(|| {
-                let mut n = 0;
-                while *p.add(n) != 0 && n < 4096 {
-                    n += 1;
-                }
-                String::from_utf16_lossy(std::slice::from_raw_parts(p, n))
-            });
-            GlobalUnlock(h as _);
-            t
-        };
-        CloseClipboard();
-        text
-    }
 }
 
 /// A pop-up: a trophy's, or a notice's two lines.

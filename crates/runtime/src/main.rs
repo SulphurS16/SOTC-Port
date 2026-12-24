@@ -8,6 +8,8 @@
 #![windows_subsystem = "windows"]
 
 #[macro_use]
+use sotc_config::exit;
+
 mod log;
 mod addrlog;
 mod falloc;
@@ -175,6 +177,19 @@ fn parse_args() -> Config {
                 }
                 std::process::exit(0);
             }
+            "--check-game" => {
+                // (For whoever starts the port: one plain line, and the exit code that says the same. `--whole`: every byte read.)
+                let dir = PathBuf::from(need(&mut args, "--check-game needs a folder"));
+                let whole = args.next().is_some_and(|a| a == "--whole");
+                let dir = sotc_config::game::find(&dir).unwrap_or(dir);
+                let l = sotc_config::game::check(&dir, whole.then_some(&|_, _| true));
+                let worst = sotc_config::game::state(&l);
+                match l.iter().find(|p| p.state == worst && worst != sotc_config::game::State::Right) {
+                    Some(p) => println!("{}: {}. {}", p.name, p.word, p.says),
+                    None => println!("All right: {}", l[0].says),
+                }
+                std::process::exit(sotc_config::game::code(&l) as i32);
+            }
             "--compile-bench" => {
                 let rest: Vec<String> = args.by_ref().collect();
                 std::process::exit(compile_bench::run(&rest));
@@ -250,7 +265,8 @@ fn parse_args() -> Config {
                 title_args.push(a);
             }
             "--safe-mode" => safe_mode = true,
-            "--launcher" => launcher = true,
+            // Started by the port's launcher, which says what there is to say: by the exit code (`sotc_config::exit`).
+            "--launcher" => (launcher, no_dialogs) = (true, true),
             "--no-dialogs" => no_dialogs = true,
             other => early_failure(&format!("Unknown argument '{other}' (check the game's launch options).")),
         }
@@ -307,18 +323,12 @@ fn single_instance() -> bool {
 /// named for the player before the game starts; it goes on (code that uses
 /// them may never run), but most likely stops with an error later.
 fn cpu_check() {
-    // (MOVBE: CPUID leaf 1, ECX bit 22.)
-    let movbe = unsafe { core::arch::x86_64::__cpuid(1) }.ecx >> 22 & 1 != 0;
-    let need = [
-        ("AVX", std::arch::is_x86_feature_detected!("avx")),
-        ("BMI1", std::arch::is_x86_feature_detected!("bmi1")),
-        ("LZCNT", std::arch::is_x86_feature_detected!("lzcnt")),
-        ("POPCNT", std::arch::is_x86_feature_detected!("popcnt")),
-        ("MOVBE", movbe),
-    ];
     // (Test hook: `SOTC_CPU_PRETEND_MISSING=<name>` takes that one as missing.)
     let pretend = std::env::var("SOTC_CPU_PRETEND_MISSING").unwrap_or_default();
-    let missing: Vec<&str> = need.iter().filter(|(n, ok)| !ok || pretend.eq_ignore_ascii_case(n)).map(|(n, _)| *n).collect();
+    let mut missing = exit::lacks();
+    if let Some(n) = ["AVX", "BMI1", "LZCNT", "POPCNT", "MOVBE"].into_iter().find(|n| pretend.eq_ignore_ascii_case(n)) {
+        missing.push(n);
+    }
     if missing.is_empty() {
         info!("CPU: the instructions the game's code uses are all there (AVX, BMI1, LZCNT, POPCNT, MOVBE)");
         return;
@@ -782,13 +792,9 @@ fn poll_control(path: &Path, offset: &mut u64) {
                     None => Err("sharpen <0-100>".to_string()),
                 }
             }
-            "trophykey" => {
-                // `trophykey <file|hex>`: the Achievements page's Trophy Names
-                // with this key instead of the clipboard's text.
-                let rest: Vec<&str> = parts.collect();
-                let k = rest.join(" ");
-                let text = std::fs::read_to_string(&k).unwrap_or(k);
-                achievements::key_from_text(&text);
+            "trophynames" => {
+                // `trophynames <folder>`: the Achievements page's Trophy Names with this folder chosen.
+                achievements::names_from(Path::new(&parts.collect::<Vec<_>>().join(" ")));
                 Ok(())
             }
             "achievement" => {
@@ -1328,6 +1334,12 @@ pub fn fatal_exit(code: u32, reason: &str) -> ! {
     }
 }
 
+/// The port's launcher beside this program takes over (a first start without the game's folder); false where there is none.
+fn start_launcher(beside: &Path) -> bool {
+    let p = beside.join(format!("sotc-launcher{}", std::env::consts::EXE_SUFFIX));
+    p.is_file() && std::process::Command::new(&p).spawn().is_ok()
+}
+
 /// The game's folder chosen by the player (a first start finding none):
 /// the folder holding eboot.bin, or one with the prepared copy's
 /// `CUSA08809` inside; remembered in settings.txt `game_dir`. None:
@@ -1401,6 +1413,9 @@ fn need(args: &mut impl Iterator<Item = String>, what: &str) -> String {
 /// program does not have -- as another port's issue #14 reported (a crash at
 /// the start under Proton, no log).
 fn early_failure(text: &str) -> ! {
+    fails_early(exit::ARGUMENTS, text)
+}
+fn fails_early(code: u32, text: &str) -> ! {
     eprintln!("{text}");
     let dir = config::Paths::current().logs();
     let file = dir.join("startup-error.txt");
@@ -1413,7 +1428,7 @@ fn early_failure(text: &str) -> ! {
         let (t, c) = (wide(&shown), wide("Shadow of the Colossus (sotc)"));
         unsafe { MessageBoxW(std::ptr::null_mut(), t.as_ptr(), c.as_ptr(), MB_OK | MB_ICONERROR | MB_SETFOREGROUND) };
     }
-    std::process::exit(2);
+    std::process::exit(code as i32);
 }
 
 /// Player-facing startup failure: logged, shown (with dialogs on), exit.
@@ -1537,15 +1552,15 @@ fn main() {
     falloc::ON.store(tune::get(tune::FAST_ALLOC) != 0, std::sync::atomic::Ordering::Relaxed);
     // The guest address range must be reserved before the process grows.
     if let Err(e) = mem::reserve_guest_range() {
-        early_failure(&format!(
+        fails_early(exit::ADDRESSES, &format!(
             "The game's memory could not be set up: {e}.\n\nThe PS4 program needs fixed addresses in this process, and something else is loaded there -- an overlay or other software that injects itself into games, or Wine/Proton's layout. Close such software and start the game again."
         ));
     }
     let slot = match tls::init_slot() {
         Ok(s) => s,
-        Err(e) => early_failure(&format!("Windows could not give the game the thread storage it needs: {e}.\n\nSoftware injected into the game may have taken it; close such software and start again.")),
+        Err(e) => fails_early(exit::ADDRESSES, &format!("Windows could not give the game the thread storage it needs: {e}.\n\nSoftware injected into the game may have taken it; close such software and start again.")),
     };
-    if std::env::args().any(|a| a == "--decode-at9" || a == "--probe-media" || a == "--probe-hardware") {
+    if std::env::args().any(|a| a == "--decode-at9" || a == "--probe-media" || a == "--probe-hardware" || a == "--check-game") {
         unsafe { windows_sys::Win32::System::Console::AttachConsole(windows_sys::Win32::System::Console::ATTACH_PARENT_PROCESS) };
     }
     dpi_aware();
@@ -1563,7 +1578,7 @@ fn main() {
     let setting_errors = config::init(cfg.paths.clone(), cfg.safe_mode, cfg.dialogs);
     if !single_instance() {
         config::user_error("Shadow of the Colossus (sotc)", "The game is already running.");
-        std::process::exit(1);
+        std::process::exit(exit::RUNNING as i32);
     }
     let paths = config::paths();
     let runs = paths.logs();
@@ -1571,7 +1586,7 @@ fn main() {
     let run_dir = runs.join(utc_stamp());
     if let Err(e) = std::fs::create_dir_all(&run_dir).and_then(|_| log::init(&run_dir.join("sotc.log"))) {
         config::user_error("Shadow of the Colossus (sotc)", &format!("Cannot write the log folder {}: {e}", run_dir.display()));
-        std::process::exit(1);
+        std::process::exit(exit::FOLDER as i32);
     }
     RUN_DIR.set(run_dir.clone()).ok();
     log::set_thread_name("host");
@@ -1666,6 +1681,10 @@ fn main() {
     // (A first start without the game where the settings say: the player
     // chooses its folder, remembered in settings.txt `game_dir`.)
     if !app_dirs.iter().any(|d| d.join("eboot.bin").exists()) {
+        if cfg.dialogs && start_launcher(&paths.exe_dir) {
+            info!("no game files where the settings say: the launcher takes over");
+            fatal_exit(exit::NO_GAME, "no game files");
+        }
         if let Some(dir) = cfg.dialogs.then(choose_game_folder).flatten() {
             app_dirs = vec![dir];
         }
@@ -1678,7 +1697,7 @@ fn main() {
                 "No game files (eboot.bin) were found in:\n{}\n\nPrepare the game from your own PS4 package with sotc-prep (README.txt says how), then start again and choose its folder (or set game_dir in settings.txt).",
                 dirs.join("\n")
             ),
-            1,
+            exit::NO_GAME,
         );
     };
     // The renderer runs whether or not frames reach a window: headless runs (and a
@@ -1686,7 +1705,7 @@ fn main() {
     let title = format!("Shadow of the Colossus - sotc {}{}", env!("CARGO_PKG_VERSION"), if cfg.safe_mode { " (safe mode)" } else { "" });
     if native::on() {
         if let Err(e) = native::start((!cfg.headless).then_some(title.as_str())) {
-            startup_failure("Graphics unavailable", &format!("The renderer could not start:\n{e}\n\nIt needs a graphics card and driver with Vulkan 1.3 (update the graphics driver)."), 1);
+            startup_failure("Graphics unavailable", &format!("The renderer could not start:\n{e}\n\nIt needs a graphics card and driver with Vulkan 1.3 (update the graphics driver)."), exit::GRAPHICS);
         }
         hide_own_console();
     } else if !cfg.headless {
@@ -1712,7 +1731,7 @@ fn main() {
         startup_failure(
             "Graphics unavailable",
             &format!("The Vulkan renderer could not start:\n{e}\n\nsotc needs a graphics card and driver with Vulkan 1.3 (NVIDIA, AMD or Intel; update the graphics driver)."),
-            1,
+            exit::GRAPHICS,
         );
     }
     gpu::vk::post::set_sharpening(crate::config::settings().sharpening);
@@ -1771,7 +1790,7 @@ fn main() {
     // Modules.
     let t0 = Instant::now();
     let eboot = loader::load(&eboot_path, true).unwrap_or_else(|e| {
-        startup_failure("Game files unusable", &format!("Loading {} failed: {e}\n\nCheck the game folder (settings.txt game_dir; empty it to choose again).", eboot_path.display()), 1);
+        startup_failure("Game files unusable", &format!("Loading {} failed: {e}\n\nCheck the game folder (settings.txt game_dir; empty it to choose again).", eboot_path.display()), exit::GAME_UNUSABLE);
     });
     let mut libs: Vec<Arc<loader::LoadedModule>> = Vec::new();
     for name in ["libc.prx", "libSceFios2.prx"] {
@@ -1779,7 +1798,7 @@ fn main() {
         match p {
             Some(p) => match loader::load(&p, false) {
                 Ok(m) => libs.push(m),
-                Err(e) => startup_failure("Game files unusable", &format!("Loading {} failed: {e}\n\nCheck the game folder (settings.txt game_dir; empty it to choose again).", p.display()), 1),
+                Err(e) => startup_failure("Game files unusable", &format!("Loading {} failed: {e}\n\nCheck the game folder (settings.txt game_dir; empty it to choose again).", p.display()), exit::GAME_UNUSABLE),
             },
             None => warn!("{name} not found in sce_module"),
         }
@@ -1791,7 +1810,7 @@ fn main() {
             Ok(s) => info!("{}: linked (lle {}, hle {}, unresolved {}, weak-null {})", m.name, s.lle, s.hle, s.unresolved, s.weak_null),
             Err(e) => {
                 error!("relocating {} failed: {e}", m.name);
-                fatal_exit(1, "link failure");
+                fatal_exit(exit::GAME_UNUSABLE, "link failure");
             }
         }
     }
@@ -1800,7 +1819,7 @@ fn main() {
             Ok(s) => loader::report_patch(m, &s),
             Err(e) => {
                 error!("finalizing {} failed: {e}", m.name);
-                fatal_exit(1, "patch failure");
+                fatal_exit(exit::GAME_UNUSABLE, "patch failure");
             }
         }
     }

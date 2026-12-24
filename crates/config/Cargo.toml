@@ -8,3 +8,7 @@ rust-version.workspace = true
 
 [lib]
 path = "src/lib.rs"
+
+[dependencies]
+sce-elf = { path = "../sce-elf" }
+sha2 = "0.10.9"

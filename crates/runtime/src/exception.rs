@@ -1532,7 +1532,7 @@ unsafe extern "system" fn veh(info: *mut EXCEPTION_POINTERS) -> i32 {
             }
         }
         crate::fatal_report(&r);
-        crate::fatal_exit(0xBB01, "fatal exception");
+        crate::fatal_exit(sotc_config::exit::CRASH, "fatal exception");
     }
 }
 

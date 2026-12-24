@@ -185,6 +185,13 @@ pub fn main_menu(s: &mut Scene, entry: &EntrySpec) -> Result<(), String> {
     Ok(())
 }
 
+/// Takes away every object of that name, with all in it; how many there were. (Rows of the game's that mean nothing here.)
+pub fn without(l: &mut Vec<Object>, name: &str) -> usize {
+    let n = l.len();
+    l.retain(|o| o.name != name);
+    n - l.len() + l.iter_mut().map(|o| without(&mut o.children, name)).sum::<usize>()
+}
+
 /// Adds the PC entry and pages to the title's Settings scene.
 pub fn build(s: &mut Scene, entry: &EntrySpec, pages: &[PageSpec]) -> Result<(), String> {
     let choice_t = template(s, "GameSettings/GameMenuScreen/MenuItems/ShowTutorials")?.clone();

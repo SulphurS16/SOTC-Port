@@ -46,6 +46,13 @@ fn slower(h: &Hardware) -> f32 {
     }
 }
 
+/// The first settings file: the template with what was chosen for this PC, and a line that says so.
+pub fn first_file<'a>(values: impl IntoIterator<Item = (&'a str, &'a str)>, summary: &str) -> String {
+    let mut f = crate::kv::KvFile::parse(crate::settings::TEMPLATE);
+    values.into_iter().for_each(|(k, v)| f.set(k, v));
+    format!("# Chosen for this PC at the first start: {summary}.\n{}", f.text()).replace("\r\n", "\n").replace('\n', "\r\n")
+}
+
 /// The settings.txt values for the hardware (key, value), and a summary line.
 pub fn choose(h: &Hardware) -> (Vec<(&'static str, String)>, String) {
     use crate::settings::Upscaling;
@@ -92,9 +99,7 @@ pub fn choose(h: &Hardware) -> (Vec<(&'static str, String)>, String) {
         Upscaling::Performance => "low",
         _ => "ps4",
     };
-    v.push(("detail", level.into()));
-    v.push(("shadows", level.into()));
-    v.push(("texture_filtering", if slow < 4.0 { "16x" } else if slow < 9.0 { "8x" } else if h.discrete { "4x" } else { "game" }.into()));
+    v.extend(crate::presets::sets(level));
     let driver_latency = h.discrete && matches!(h.gpu_vendor, 0x10de | 0x1002);
     v.push(("low_latency", if driver_latency { "on" } else { "off" }.into()));
     let display = h.display.map_or("unknown".to_string(), |(w, hh, hz)| format!("{w}x{hh} {hz} Hz"));

@@ -7,10 +7,14 @@
 pub mod auto;
 pub mod bindings;
 pub mod carry;
+pub mod exit;
+pub mod game;
 pub mod kv;
 pub mod paths;
+pub mod presets;
 pub mod saves;
 pub mod settings;
+pub mod sfo;
 
 /// The release version (workspace version).
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

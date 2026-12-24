@@ -20,7 +20,7 @@ pub mod scene;
 
 use crate::hle::kernel::vpak;
 use parking_lot::Mutex;
-use sotc_config::settings::{AntiAliasing, Aspect, EDGE_MAX, Upscaling, FOV_MAX, FOV_MIN};
+use sotc_config::settings::{AntiAliasing, Aspect, CAMERA_DISTANCE, EDGE_MAX, Upscaling, FOV_MAX, FOV_MIN};
 use std::sync::OnceLock;
 
 /// The title's UI string tables (`text/common/_cmn/ui.<lang>.ctxt`, pakN).
@@ -31,6 +31,10 @@ pub const LANGUAGES: [&str; 23] = [
 
 const OPTIONS_SCENE: &str = "scripts/shadow/ui/_cmn/options.cgpr";
 const MAIN_SCENE: &str = "scripts/shadow/ui/_cmn/mainmenu.cgpr";
+/// What is shown before the first game: language, the first settings, brightness.
+const BOOT_SCENE: &str = "scripts/shadow/ui/_cmn/uiboot.cgpr";
+/// The PS4 Pro's choice between 60 pictures a second and a finer picture ("Graphics Mode"): here the resolution and the frame rate have rows of their own, and it does nothing.
+const PRO_ROW: &str = "PS4ProMode";
 /// The main menu's last entry, which ends the program: the words are the pause menu's own ("Quit Game", in every language).
 const QUIT: &str = "quit_game";
 const QUIT_LABEL: &str = "UI_RETURN_TO_TITLE_MENU";
@@ -228,6 +232,10 @@ fn vals(list: &[(&str, &str)]) -> Vec<(String, String)> {
 
 const ON_OFF: &[(&str, &str)] = &[("off", "OFF"), ("on", "ON")];
 
+/// The row that sets several others (`sotc_config::presets`), and what it says when they are at none of its steps.
+const PRESET: &str = "preset";
+const CUSTOM: &str = "custom";
+
 /// Display modes of the primary monitor (WIDTHxHEIGHT, largest first) and
 /// their refresh rates.
 fn display_modes() -> (Vec<(u32, u32)>, Vec<u32>) {
@@ -285,6 +293,13 @@ fn build() -> Menu {
         &vals(&[("windowed", "Windowed"), ("borderless", "Borderless"), ("fullscreen", "Full Screen")]),
         Effect::Now,
     ));
+    let there = crate::gpu::vk::window::monitors();
+    if there.len() > 1 {
+        let mut v = vals(&[("primary", "Main")]);
+        v.extend(there);
+        let v = with_current(v, cur(&b, "monitor").as_deref());
+        pc.push(b.choice("monitor", "Monitor", Some("The monitor the game is shown on. Main: the one Windows calls that."), &v, Effect::Now));
+    }
     let mut res = vals(&[("desktop", "Desktop")]);
     res.extend(sizes.iter().map(|(w, h)| (format!("{w}x{h}"), format!("{w} x {h}"))));
     let res = with_current(res, cur(&b, "resolution").as_deref());
@@ -461,6 +476,9 @@ fn build() -> Menu {
         Effect::Now,
     ));
     if crate::native::on() {
+        let v: Vec<(String, String)> = CAMERA_DISTANCE.step_by(10).map(|n| (n.to_string(), format!("{n}%"))).collect();
+        let v = with_current(v, cur(&b, "camera_distance").as_deref());
+        pc.push(b.choice("camera_distance", "Camera Distance", Some("How far the camera stands off Wander and Agro, in percent of the game's own. Rocks and walls push it nearer as always."), &v, Effect::Now));
         let sizes = |b: &Builder, id: &str| {
             let v: Vec<(String, String)> = (60..=150).step_by(10).map(|n| (n.to_string(), format!("{n}%"))).collect();
             with_current(v, cur(b, id).as_deref())
@@ -481,6 +499,13 @@ fn build() -> Menu {
                 Effect::Now,
             ));
         }
+        pc.push(b.choice(
+            "cutscene_bars",
+            "Cutscene Bars",
+            Some("The black bars above and below cutscenes. Auto: as the game has them, but none on screens as wide as what they leave."),
+            &vals(&[("auto", "Auto"), ("on", "ON"), ("off", "OFF")]),
+            Effect::Now,
+        ));
     }
     let sharp: Vec<(String, String)> = std::iter::once(("0".to_string(), "Off".to_string())).chain((10..=100).step_by(10).map(|v| (v.to_string(), format!("{v}%")))).collect();
     let sharp = with_current(sharp, cur(&b, "sharpening").as_deref());
@@ -525,6 +550,14 @@ fn build() -> Menu {
             Effect::Now,
         ));
     }
+    if crate::native::on() {
+        // (No setting of its own: what the rows it stands for come to.)
+        let mut v = vals(&[(CUSTOM, "Custom")]);
+        v.extend(vals(&sotc_config::presets::NAMES));
+        let now = sotc_config::presets::at(|k| b.current.get(k).map(str::to_string)).map_or(CUSTOM, |k| sotc_config::presets::NAMES[k].0);
+        b.current.set(PRESET, now);
+        pc.push(b.choice(PRESET, "Graphics Preset", Some("Sets Level of Detail, Shadow Distance, Shadow Sharpness, Foliage Distance and Texture Filtering together. Custom: each as you chose it."), &v, Effect::Now));
+    }
     let levels = vals(&[("low", "Low"), ("ps4", "PS4"), ("high", "High"), ("ultra", "Ultra")]);
     pc.push(b.choice(
         "detail",
@@ -535,11 +568,22 @@ fn build() -> Menu {
     ));
     pc.push(b.choice(
         "shadows",
-        "Shadows",
+        "Shadow Distance",
         Some("How far the sun's shadows reach. PS4: as on the PS4; High and Ultra reach further (more GPU time), Low less."),
         &levels,
         Effect::Now,
     ));
+    if crate::native::on() {
+        let v = vals(&[("1024", "PS4"), ("2048", "High"), ("4096", "Ultra")]);
+        pc.push(b.choice("shadow_maps", "Shadow Sharpness", Some("How finely the sun's shadows are drawn, near and far. PS4: as on the PS4; High and Ultra are sharper (more GPU time and video memory)."), &v, Effect::Restart));
+        pc.push(b.choice(
+            "foliage",
+            "Foliage Distance",
+            Some("How far off grass and small plants still grow. PS4: as on the PS4; High and Ultra further (more GPU time), Low less."),
+            &levels,
+            Effect::Now,
+        ));
+    }
     pc.push(b.choice("motion_blur", "Motion Blur", Some("Off: no motion blur, whatever the Display page's Motion Blur slider is set to."), &vals(ON_OFF), Effect::Now));
     pc.push(b.choice("film_grain", "Film Grain", Some("Off: no film grain, even with a display filter's Film Grain on (Display > Filter)."), &vals(ON_OFF), Effect::Now));
     pc.push(b.choice("depth_of_field", "Depth of Field", Some("The blur of what is out of focus, in cutscenes and some views. Off: everything sharp."), &vals(ON_OFF), Effect::Now));
@@ -679,9 +723,9 @@ fn build() -> Menu {
     // (settings.txt rows: the store the keyboard page left as input.txt's.)
     b.store = Store::Settings;
     let mut trophies = vec![b.action(
-        "trophy_key",
+        "trophy_names",
         "Trophy Names",
-        "The names and details are encrypted in the game's files: copy the PS4 trophy key (32 hexadecimal digits) and choose this to decrypt them. Shown from the next start. The port does not include the key.",
+        "The names and details are encrypted in the game's files. If your own tools have decrypted them (TROPCONF.SFM, TROP.SFM), choose the folder they are in. Shown from the next start. Without them the trophies unlock all the same.",
     )];
     trophies.push(b.choice(
         "hidden_trophies",
@@ -950,6 +994,26 @@ pub fn apply(i: u32, v: u32) {
         Store::Settings => {}
         Store::Trophy(_) => return,
     }
+    if r.id == PRESET {
+        crate::info!("PC menu: {PRESET} = {setting}");
+        for (id, value) in sotc_config::presets::sets(setting) {
+            let at = m.rows.iter().position(|r| r.id == id).and_then(|i| match &m.rows[i].kind {
+                Kind::Choice(v) => v.iter().position(|x| x.0 == value).map(|k| (i, k)),
+                _ => None,
+            });
+            if let Some((i, k)) = at {
+                apply(i as u32, k as u32);
+            }
+        }
+        return;
+    }
+    if sotc_config::presets::ROWS.iter().any(|x| x.0 == r.id) {
+        // (The preset's row shows what they come to now.)
+        let now = sotc_config::presets::at(|k| setting_of(m, k)).map_or(0, |k| k as u32 + 1);
+        if let Some(i) = m.rows.iter().position(|r| r.id == PRESET) {
+            m.values.lock()[i] = now;
+        }
+    }
     crate::info!("PC menu: {} = {setting}", r.id);
     crate::config::persist(&r.id, setting);
     let on = setting == "on";
@@ -1058,8 +1122,11 @@ fn live(m: &Menu, id: &str, setting: &str) {
             "boost" => sotc_config::settings::LowLatency::Boost,
             _ => sotc_config::settings::LowLatency::Off,
         }),
+        "monitor" => crate::gpu::vk::window::set_monitor(setting),
         "field_of_view" => crate::fov::set(setting.parse().unwrap_or(100)),
-        "hud_size" | "menu_size" | "edge_distance" | "hud_width" => crate::native::hud::set(id, setting),
+        "camera_distance" => crate::native::camera::set_distance(setting.parse().unwrap_or(100)),
+        "hud_size" | "menu_size" | "edge_distance" | "hud_width" | "cutscene_bars" => crate::native::hud::set(id, setting),
+        "foliage" => crate::native::patches::set_reach(crate::native::patches::percent(crate::quality::parse(setting))),
         "texture_memory" => crate::native::pool::CHOSEN.store(setting.parse().unwrap_or(0), std::sync::atomic::Ordering::Relaxed),
         "sharpening" => crate::gpu::vk::post::set_sharpening(setting.parse().unwrap_or(0)),
         "hdr" => crate::gpu::vk::set_hdr(Some(setting != "off"), None),
@@ -1142,6 +1209,9 @@ fn build_scene(orig: &[u8]) -> Result<Vec<u8>, String> {
         })
         .collect();
     scene::build(&mut s, &entry, &pages)?;
+    if crate::native::on() {
+        scene::without(&mut s.tops, PRO_ROW);
+    }
     let out = s.to_bytes();
     crate::info!("PC menu: {OPTIONS_SCENE}: {} -> {} bytes, {} page(s), {} rows", dec.len(), out.len(), pages.len(), m.rows.len());
     Ok(bpdata::resource::stored(&out, &footer))
@@ -1156,6 +1226,14 @@ fn build_main(orig: &[u8]) -> Result<Vec<u8>, String> {
     scene::main_menu(&mut s, &scene::EntrySpec { name: "PCQuitGame".into(), label: QUIT_LABEL.into(), event_hash: action_hash(QUIT) })?;
     crate::info!("PC menu: {MAIN_SCENE}: Quit Game");
     Ok(bpdata::resource::stored(&s.to_bytes(), &footer))
+}
+
+fn build_boot(orig: &[u8]) -> Result<Vec<u8>, String> {
+    let (dec, footer) = bpdata::resource::contents(orig, &|p, n, k| oodle::decompress(p, n, k))?;
+    let mut s = bpdata::scene::Scene::parse(&dec)?;
+    let n = scene::without(&mut s.tops, PRO_ROW);
+    crate::info!("PC menu: {BOOT_SCENE}: {n} rows of the PS4 Pro's taken out");
+    if n == 0 { Err("it has none".into()) } else { Ok(bpdata::resource::stored(&s.to_bytes(), &footer)) }
 }
 
 /// The game's own end of the program: asked first where there is a picture to ask in.
@@ -1217,4 +1295,7 @@ pub fn init() {
     }
     vpak::register(OPTIONS_SCENE, Box::new(build_scene));
     vpak::register(MAIN_SCENE, Box::new(build_main));
+    if crate::native::on() {
+        vpak::register(BOOT_SCENE, Box::new(build_boot));
+    }
 }

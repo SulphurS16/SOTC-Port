@@ -441,7 +441,9 @@ fn draw(o: &Open, w: usize, h: usize) -> Vec<u8> {
         if let Some(p) = &r.picture {
             c.picture(p, 336.0, y, 228.0, 128.0);
         }
-        c.text(&r.title, 592.0, y + 46.0, PLAIN, DARK, false);
+        // (With nothing beside or below it: where the pictures begin, as high as its mark.)
+        let alone = r.picture.is_none() && r.lines.is_empty();
+        c.text(&r.title, if alone { 336.0 } else { 592.0 }, y + if alone { 75.0 } else { 46.0 }, PLAIN, DARK, false);
         for (l, t) in r.lines.iter().enumerate() {
             c.text(t, 592.0, y + 86.0 + 36.0 * l as f32, SMALL, GREY, false);
         }

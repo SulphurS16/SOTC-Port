@@ -26,15 +26,11 @@ pub fn init(paths: Paths, safe_mode: bool, dialogs: bool) -> Vec<String> {
         // a development layout keeps its window), in a commented file to edit.
         let hw = crate::hwprobe::probe();
         let (values, summary) = sotc_config::auto::choose(&hw);
-        let mut f = sotc_config::kv::KvFile::parse(sotc_config::settings::TEMPLATE);
-        for (k, v) in values.iter().filter(|(k, _)| !(paths.layout == Layout::Dev && *k == "display_mode")) {
-            f.set(k, v);
-        }
-        let (chosen, _) = Settings::from_kv(&f);
-        s = chosen;
+        let own = values.iter().filter(|(k, _)| !(paths.layout == Layout::Dev && *k == "display_mode")).map(|(k, v)| (*k, v.as_str()));
+        let text = sotc_config::auto::first_file(own, &summary);
+        s = Settings::parse(&text).0;
         let _ = std::fs::create_dir_all(&paths.user);
-        let text = format!("# Chosen for this PC at the first start: {summary}.\n{}", f.text());
-        let _ = std::fs::write(&file, text.replace('\n', "\r\n"));
+        let _ = std::fs::write(&file, text);
         let set: Vec<String> = values.iter().map(|(k, v)| format!("{k} = {v}")).collect();
         FIRST_START.set(format!("{summary}; {}", set.join(", "))).ok();
     }

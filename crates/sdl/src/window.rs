@@ -118,6 +118,8 @@ pub struct Options<'a> {
     /// For tests on a PC somebody is using: never in front, never active, not on the taskbar. (What puts it behind the others is the system's own: `raw`.)
     pub quiet: bool,
     pub on_top: bool,
+    /// For pictures made by the processor (`picture`): it needs no graphics driver.
+    pub plain: bool,
 }
 
 pub struct Window {
@@ -238,7 +240,7 @@ impl Window {
             for (n, v) in [("width", o.size.0 as i64), ("height", o.size.1 as i64), ("x", CENTRED), ("y", CENTRED)] {
                 (a.SetNumberProperty)(p, c(&format!("SDL.window.create.{n}")).as_ptr(), v);
             }
-            for (n, v) in [("hidden", true), ("vulkan", true), ("resizable", true), ("high_pixel_density", true), ("focusable", !o.quiet), ("utility", o.quiet), ("always_on_top", o.on_top && !o.quiet)] {
+            for (n, v) in [("hidden", true), ("vulkan", !o.plain), ("resizable", true), ("high_pixel_density", true), ("focusable", !o.quiet), ("utility", o.quiet), ("always_on_top", o.on_top && !o.quiet)] {
                 (a.SetBooleanProperty)(p, c(&format!("SDL.window.create.{n}")).as_ptr(), v);
             }
             let w = (a.CreateWindowWithProperties)(p);
@@ -255,6 +257,58 @@ impl Window {
     pub fn show(&self) {
         // SAFETY: this window, on its thread.
         unsafe { (self.sdl.api.ShowWindow)(self.raw) };
+    }
+    pub fn hide(&self) {
+        // SAFETY: as above.
+        unsafe { (self.sdl.api.HideWindow)(self.raw) };
+    }
+    /// Shown again, and in front.
+    pub fn raise(&self) {
+        // SAFETY: as above.
+        unsafe {
+            (self.sdl.api.ShowWindow)(self.raw);
+            (self.sdl.api.RestoreWindow)(self.raw);
+            (self.sdl.api.RaiseWindow)(self.raw);
+        }
+    }
+    /// It gets no smaller than this (the desktop's units).
+    pub fn at_least(&self, w: u32, h: u32) {
+        // SAFETY: as above.
+        unsafe { (self.sdl.api.SetWindowMinimumSize)(self.raw, w as c_int, h as c_int) };
+    }
+    /// A picture of ours (0xFFRRGGBB a point, rows from the top) as one of SDL's for the time of `f`.
+    fn with(&self, px: &[u32], w: usize, h: usize, f: impl FnOnce(P)) {
+        assert!(px.len() >= w * h);
+        const XRGB8888: u32 = 0x1616_1804;
+        const ARGB8888: u32 = 0x1636_2004;
+        // SAFETY: SDL only reads the points, and only until its picture is destroyed below.
+        unsafe {
+            let of = if px.iter().all(|p| p >> 24 == 255) { XRGB8888 } else { ARGB8888 };
+            let s = (self.sdl.api.CreateSurfaceFrom)(w as c_int, h as c_int, of, px.as_ptr() as P, (w * 4) as c_int);
+            if !s.is_null() {
+                f(s);
+                (self.sdl.api.DestroySurface)(s);
+            }
+        }
+    }
+    /// Shows this picture (as large as the window's own, `pixels`), without the graphics card. (A window opened `plain`.)
+    pub fn picture(&self, px: &[u32], w: usize, h: usize) -> bool {
+        let mut shown = false;
+        self.with(px, w, h, |s| {
+            // SAFETY: this window's own surface, SDL's to keep; both the same size or cut to the smaller.
+            unsafe {
+                let to = (self.sdl.api.GetWindowSurface)(self.raw);
+                shown = !to.is_null() && (self.sdl.api.BlitSurface)(s, std::ptr::null_mut(), to, std::ptr::null_mut()) && (self.sdl.api.UpdateWindowSurface)(self.raw);
+            }
+        });
+        shown
+    }
+    /// The picture on its title bar and the taskbar (0xAARRGGBB a point).
+    pub fn icon(&self, px: &[u32], w: usize, h: usize) {
+        // SAFETY: SDL copies it.
+        self.with(px, w, h, |s| unsafe {
+            (self.sdl.api.SetWindowIcon)(self.raw, s);
+        });
     }
     pub fn waker(&self) -> Waker {
         Waker(self.sdl)

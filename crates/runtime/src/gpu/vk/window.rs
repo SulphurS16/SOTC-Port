@@ -495,6 +495,87 @@ unsafe fn find_monitor(name: &str) -> Option<Monitor> {
     unsafe { monitor_info(primary) }
 }
 
+/// What a monitor calls itself ("DELL U2720Q"), by its device name; nothing where it doesn't say.
+fn monitor_names() -> Vec<(String, String)> {
+    use windows_sys::Win32::Devices::Display::*;
+    let text = |w: &[u16]| String::from_utf16_lossy(&w[..w.iter().position(|&c| c == 0).unwrap_or(w.len())]);
+    let mut out = Vec::new();
+    // SAFETY: Windows' own calls, with buffers as large as it asked for.
+    unsafe {
+        let (mut np, mut nm) = (0u32, 0u32);
+        if GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut np, &mut nm) != 0 {
+            return out;
+        }
+        let mut paths: Vec<DISPLAYCONFIG_PATH_INFO> = (0..np).map(|_| std::mem::zeroed()).collect();
+        let mut modes: Vec<DISPLAYCONFIG_MODE_INFO> = (0..nm).map(|_| std::mem::zeroed()).collect();
+        if QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &mut np, paths.as_mut_ptr(), &mut nm, modes.as_mut_ptr(), std::ptr::null_mut()) != 0 {
+            return out;
+        }
+        for p in &paths[..(np as usize).min(paths.len())] {
+            let mut from: DISPLAYCONFIG_SOURCE_DEVICE_NAME = std::mem::zeroed();
+            from.header.r#type = DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME;
+            from.header.size = std::mem::size_of_val(&from) as u32;
+            (from.header.adapterId, from.header.id) = (p.sourceInfo.adapterId, p.sourceInfo.id);
+            let mut to: DISPLAYCONFIG_TARGET_DEVICE_NAME = std::mem::zeroed();
+            to.header.r#type = DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME;
+            to.header.size = std::mem::size_of_val(&to) as u32;
+            (to.header.adapterId, to.header.id) = (p.targetInfo.adapterId, p.targetInfo.id);
+            if DisplayConfigGetDeviceInfo(&mut from.header) == 0 && DisplayConfigGetDeviceInfo(&mut to.header) == 0 {
+                out.push((text(&from.viewGdiDeviceName), text(&to.monitorFriendlyDeviceName)));
+            }
+        }
+    }
+    out
+}
+
+/// The monitors there are, by device name, with what to call each: its number, its own name, its size.
+pub fn monitors() -> Vec<(String, String)> {
+    let mut hs: Vec<HMONITOR> = Vec::new();
+    // SAFETY: the callback gets this list.
+    unsafe { EnumDisplayMonitors(std::ptr::null_mut(), std::ptr::null(), Some(enum_monitor), &mut hs as *mut Vec<HMONITOR> as LPARAM) };
+    let names = monitor_names();
+    hs.into_iter()
+        .filter_map(|h| unsafe { monitor_info(h) })
+        .enumerate()
+        .map(|(k, m)| {
+            let device = String::from_utf16_lossy(&m.device[..m.device.len() - 1]);
+            let name = names.iter().find(|n| n.0.eq_ignore_ascii_case(&device)).map(|n| n.1.trim().to_string()).filter(|n| !n.is_empty()).unwrap_or_else(|| "Monitor".into());
+            (device, format!("{}: {name} ({} x {})", k + 1, m.rect.right - m.rect.left, m.rect.bottom - m.rect.top))
+        })
+        .collect()
+}
+
+/// The game goes to that monitor ("primary" or a device name), in the way it is shown now.
+pub fn set_monitor(name: &str) {
+    if crate::testrun::behind() {
+        return;
+    }
+    let name = name.to_string();
+    run_on_window(Box::new(move |hwnd| {
+        let hwnd = hwnd as HWND;
+        // SAFETY: the window's own thread.
+        unsafe {
+            let (Some(to), Some(from)) = (find_monitor(&name), window_monitor(hwnd)) else { return };
+            if to.device == from.device {
+                return;
+            }
+            let mode = DISPLAY.lock().mode;
+            if mode == DisplayMode::Fullscreen {
+                restore_display();
+            }
+            // (A window lands in the middle; it is measured again there: the monitor may have another scale.)
+            let (cw, ch) = windowed_client(&to);
+            SetWindowPos(hwnd, HWND_TOP, to.work.left + 1, to.work.top + 1, 320, 180, SWP_NOZORDER);
+            let (fw, fh) = frame_for_client(hwnd, cw, ch);
+            let x = to.work.left + ((to.work.right - to.work.left) - fw).max(0) / 2;
+            let y = to.work.top + ((to.work.bottom - to.work.top) - fh).max(0) / 2;
+            DISPLAY.lock().windowed = Some(RECT { left: x, top: y, right: x + fw, bottom: y + fh });
+            crate::info!("display: to the monitor {}", String::from_utf16_lossy(&to.device[..to.device.len() - 1]));
+            apply_mode(hwnd, mode);
+        }
+    }));
+}
+
 /// The refresh rate of the monitor the window is on (Hz; 0: unknown), looked up again at most every two seconds.
 pub fn refresh_hz() -> u32 {
     static AT: Mutex<Option<(std::time::Instant, u32)>> = Mutex::new(None);

@@ -223,13 +223,39 @@ impl HudWidth {
     }
 }
 
+/// The black bars above and below cutscenes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Bars {
+    /// As the game has them, but none where the picture is as wide already.
+    Auto,
+    On,
+    Off,
+}
+
+impl Bars {
+    pub const ALL: [Bars; 3] = [Bars::Auto, Bars::On, Bars::Off];
+
+    pub fn key(self) -> &'static str {
+        match self {
+            Bars::Auto => "auto",
+            Bars::On => "on",
+            Bars::Off => "off",
+        }
+    }
+}
+
 /// Sizes of the HUD and the menus (percent of the game's), and how much of the picture stays free at each edge (percent).
 pub const UI_SIZE: std::ops::RangeInclusive<u32> = 50..=150;
 pub const EDGE_MAX: u32 = 10;
 
+/// The sizes offered for the sun's shadow maps.
+pub const SHADOW_MAPS: [u32; 3] = [1024, 2048, 4096];
+
 /// Field of view range (percent of the game's).
 pub const FOV_MIN: u32 = 50;
 pub const FOV_MAX: u32 = 150;
+/// How far the camera may stand off, percent of the game's.
+pub const CAMERA_DISTANCE: std::ops::RangeInclusive<u32> = 70..=200;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Language {
@@ -559,12 +585,15 @@ pub struct Settings {
     pub aspect: Aspect,
     /// Field of view, percent of the game's (FOV_MIN-FOV_MAX).
     pub field_of_view: u32,
+    /// How far the camera stands off who it follows, percent of the game's (CAMERA_DISTANCE).
+    pub camera_distance: u32,
     /// The HUD's and the menus' size, percent of the game's (UI_SIZE).
     pub hud_size: u32,
     pub menu_size: u32,
     /// How far both stay from the picture's edges, percent of it (0-EDGE_MAX).
     pub edge_distance: u32,
     pub hud_width: HudWidth,
+    pub cutscene_bars: Bars,
     pub motion_blur: bool,
     pub film_grain: bool,
     pub depth_of_field: bool,
@@ -578,8 +607,12 @@ pub struct Settings {
     pub texture_memory: u32,
     /// Level of detail: how far finer models and textures reach.
     pub detail: Quality,
-    /// Sun shadows: how far they reach and their resolution.
+    /// Sun shadows: how far they reach.
     pub shadows: Quality,
+    /// Points a side of each of the sun's shadow maps (SHADOW_MAPS; the game's: 1024). From the next start.
+    pub shadow_maps: u32,
+    /// How far grass and small plants grow in view.
+    pub foliage: Quality,
     /// Hidden trophies' names and details shown before they are unlocked.
     pub hidden_trophies: bool,
     /// The logos at the start skipped (the title's `+skipSplash=1`).
@@ -630,10 +663,12 @@ impl Default for Settings {
             volume: 100,
             aspect: Aspect::Display,
             field_of_view: 100,
+            camera_distance: 100,
             hud_size: 100,
             menu_size: 100,
             edge_distance: 0,
             hud_width: HudWidth::Game,
+            cutscene_bars: Bars::Auto,
             motion_blur: true,
             film_grain: true,
             depth_of_field: true,
@@ -644,6 +679,8 @@ impl Default for Settings {
             texture_memory: 0,
             detail: Quality::Ps4,
             shadows: Quality::Ps4,
+            shadow_maps: 1024,
+            foliage: Quality::Ps4,
             hidden_trophies: false,
             skip_logos: false,
             save_backups: true,
@@ -761,6 +798,8 @@ volume = 100
 aspect_ratio = display
 # Field of view, percent of the game's (50-150).
 field_of_view = 100
+# How far the camera stands off Wander and Agro, percent of the game's (70-200).
+camera_distance = 100
 # The size of the HUD and of the menus, percent of the game's (50-150), and how
 # much of the picture stays free of them at each edge, percent of it (0-10).
 hud_size = 100
@@ -769,6 +808,9 @@ edge_distance = 0
 # How wide the HUD spreads on screens wider than 16:9: 16:9 (where the menus
 # are), 21:9 or full.
 hud_width = 16:9
+# The black bars above and below cutscenes: auto (as the game has them, but none
+# on screens as wide as what they leave), on or off.
+cutscene_bars = auto
 # The game's effects, on or off.
 motion_blur = on
 film_grain = on
@@ -795,6 +837,11 @@ texture_memory = auto
 # finer models further away; shadows further and sharper -- more GPU time).
 detail = ps4
 shadows = ps4
+# How sharp the sun's shadows are: 1024 (as on the PS4), 2048 or 4096 points a
+# side of each of their maps (from the next start), and how far grass and small
+# plants grow in view: low, ps4, high or ultra.
+shadow_maps = 1024
+foliage = ps4
 # Achievements: the names and details of hidden trophies before they are
 # unlocked -- hide (as on the PS4) or show.
 hidden_trophies = hide
@@ -989,6 +1036,10 @@ impl Settings {
                     Some(n) => s.field_of_view = n,
                     None => errs.push(bad(&format!("{FOV_MIN}-{FOV_MAX}"))),
                 },
+                "camera_distance" => match num(lv.trim_end_matches('%').trim()).filter(|n| CAMERA_DISTANCE.contains(n)) {
+                    Some(n) => s.camera_distance = n,
+                    None => errs.push(bad(&format!("{}-{}", CAMERA_DISTANCE.start(), CAMERA_DISTANCE.end()))),
+                },
                 "hud_size" | "menu_size" => match num(lv.trim_end_matches('%').trim()).filter(|n| UI_SIZE.contains(n)) {
                     Some(n) => *(if k == "hud_size" { &mut s.hud_size } else { &mut s.menu_size }) = n,
                     None => errs.push(bad(&format!("{}-{}", UI_SIZE.start(), UI_SIZE.end()))),
@@ -996,6 +1047,10 @@ impl Settings {
                 "edge_distance" => match num(lv.trim_end_matches('%').trim()).filter(|n| *n <= EDGE_MAX) {
                     Some(n) => s.edge_distance = n,
                     None => errs.push(bad(&format!("0-{EDGE_MAX}"))),
+                },
+                "cutscene_bars" => match Bars::ALL.iter().find(|b| b.key() == lv) {
+                    Some(&b) => s.cutscene_bars = b,
+                    None => errs.push(bad("auto, on or off")),
                 },
                 "hud_width" => match HudWidth::ALL.iter().find(|w| w.key() == lv) {
                     Some(&w) => s.hud_width = w,
@@ -1037,8 +1092,13 @@ impl Settings {
                     _ => errs.push(bad("hide or show")),
                 },
                 "save_dir" => s.save_dir = (!v.is_empty()).then(|| PathBuf::from(v)),
-                "detail" | "shadows" => match Quality::ALL.iter().find(|q| q.key() == lv) {
+                "shadow_maps" => match num(v).filter(|n| SHADOW_MAPS.contains(n)) {
+                    Some(n) => s.shadow_maps = n,
+                    None => errs.push(bad("1024, 2048 or 4096")),
+                },
+                "detail" | "shadows" | "foliage" => match Quality::ALL.iter().find(|q| q.key() == lv) {
                     Some(&q) if k == "detail" => s.detail = q,
+                    Some(&q) if k == "foliage" => s.foliage = q,
                     Some(&q) => s.shadows = q,
                     None => errs.push(bad("low, ps4, high or ultra")),
                 },
@@ -1139,10 +1199,12 @@ impl Settings {
         f.set("volume", &self.volume.to_string());
         f.set("aspect_ratio", self.aspect.key());
         f.set("field_of_view", &self.field_of_view.to_string());
+        f.set("camera_distance", &self.camera_distance.to_string());
         f.set("hud_size", &self.hud_size.to_string());
         f.set("menu_size", &self.menu_size.to_string());
         f.set("edge_distance", &self.edge_distance.to_string());
         f.set("hud_width", self.hud_width.key());
+        f.set("cutscene_bars", self.cutscene_bars.key());
         let on_off = |b: bool| if b { "on" } else { "off" };
         f.set("motion_blur", on_off(self.motion_blur));
         f.set("film_grain", on_off(self.film_grain));
@@ -1154,6 +1216,8 @@ impl Settings {
         f.set("texture_memory", &if self.texture_memory == 0 { "auto".to_string() } else { self.texture_memory.to_string() });
         f.set("detail", self.detail.key());
         f.set("shadows", self.shadows.key());
+        f.set("shadow_maps", &self.shadow_maps.to_string());
+        f.set("foliage", self.foliage.key());
         f.set("hidden_trophies", if self.hidden_trophies { "show" } else { "hide" });
         f.set("intro_logos", if self.skip_logos { "skip" } else { "show" });
         f.set("save_backups", on_off(self.save_backups));
@@ -1285,16 +1349,20 @@ mod tests {
             recording_threads: None,
             aspect: Aspect::R21x9,
             field_of_view: 115,
+            camera_distance: 130,
             hud_size: 80,
             menu_size: 110,
             edge_distance: 5,
             hud_width: HudWidth::Full,
+            cutscene_bars: Bars::Off,
             motion_blur: false,
             bloom: false,
             anti_aliasing: AntiAliasing::Fsr,
             upscaling: Upscaling::Balanced,
             detail: Quality::Ultra,
             shadows: Quality::Low,
+            shadow_maps: 2048,
+            foliage: Quality::High,
             texture_memory: 2048,
             game_dir: Some(PathBuf::from(r"E:\Games\CUSA08809")),
             hidden_trophies: true,

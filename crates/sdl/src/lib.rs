@@ -52,6 +52,17 @@ functions! {
 
     // The window
     CreateWindowWithProperties(u32) -> P;
+    HideWindow(P) -> bool;
+    RaiseWindow(P) -> bool;
+    RestoreWindow(P) -> bool;
+    SetWindowMinimumSize(P, c_int, c_int) -> bool;
+    SetWindowIcon(P, P) -> bool;
+    GetWindowSurface(P) -> P;
+    UpdateWindowSurface(P) -> bool;
+    CreateSurfaceFrom(c_int, c_int, u32, P, c_int) -> P;
+    BlitSurface(P, P, P, P) -> bool;
+    DestroySurface(P);
+    OpenURL(S) -> bool;
     GetWindowProperties(P) -> u32;
     GetWindowFlags(P) -> u64;
     GetWindowSize(P, *mut c_int, *mut c_int) -> bool;
@@ -239,6 +250,19 @@ impl Sdl {
             (self.api.free)(p as P);
             t
         }
+    }
+    /// Opens a folder (or a file, or a page on the web, `https://...`) in the program the system has for it.
+    pub fn open(&self, what: &str) -> bool {
+        // (A path as an address: its own slashes, and what has a meaning there written out.)
+        let url = if what.contains("://") {
+            what.to_string()
+        } else {
+            let p: String = what.replace('\\', "/").bytes().map(|b| if b.is_ascii_alphanumeric() || b"/:-_.~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect();
+            format!("file://{}{p}", if p.starts_with('/') { "" } else { "/" })
+        };
+        let u = c(&url);
+        // SAFETY: a text ending in 0.
+        unsafe { (self.api.OpenURL)(u.as_ptr()) }
     }
     pub fn set_clipboard(&self, t: &str) -> bool {
         let t = c(t);

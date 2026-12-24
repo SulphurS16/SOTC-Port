@@ -142,6 +142,27 @@ impl Paths {
         }
     }
 
+    /// What the port makes on the player's disk and can make again, as far as it is there: prepared programs, translations, the console's own folders, logs.
+    /// (Each by its name: the folder may hold the settings and the saves too.)
+    pub fn made(&self) -> Vec<PathBuf> {
+        const NAMES: [&str; 9] =
+            ["nvcache", "runtime", "trophies", "pipeline-cache.bin", "translation-cache.bin", "analysis-cache.bin", "pipeline-manifest.bin", "pipeline-manifest.built", "running.txt"];
+        let mut l: Vec<PathBuf> = std::fs::read_dir(&self.cache)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|e| e.file_name().to_str().is_some_and(|n| NAMES.contains(&n) || (n.starts_with("native-") && e.path().is_file())))
+            .map(|e| e.path())
+            .collect();
+        l.extend([self.logs()].into_iter().filter(|d| d.is_dir()));
+        l
+    }
+
+    /// The pictures the player took (F12).
+    pub fn screenshots(&self) -> PathBuf {
+        self.user.join("screenshots")
+    }
+
     pub fn runtime(&self) -> PathBuf {
         self.cache.join("runtime")
     }

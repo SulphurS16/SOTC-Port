@@ -416,6 +416,32 @@ fn patch_shape(p: &mut Patcher) {
     crate::info!("the picture's shape: {shape:.4} instead of 1.7778 for the camera and the shadows");
 }
 
+/// Points a side of the sun's five shadow maps (kRTT_CascadedShadow), which the title makes with 1024 (`mov edx, 400h` before its call of
+/// `ViewportRenderTargets`, 0x9aef0): what it derives from their size it takes from the maps.
+fn patch_shadow_maps(p: &mut Patcher) {
+    const AT: usize = 0x95da2;
+    let n: u32 = std::env::var("SOTC_SHADOW_MAPS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(crate::config::settings().shadow_maps);
+    if n == 1024 || !crate::native::on() {
+        return;
+    }
+    if p.image.get(AT..AT + 5) != Some(&[0xba, 0x00, 0x04, 0x00, 0x00]) {
+        crate::warn!("shadow maps: the title's code is not as expected: they stay at 1024");
+        return;
+    }
+    // (The heap the targets come from, on the base path and on the Pro one's, grows with them: five maps of 32 bits of depth, 8 of stencil, and what the console keeps beside.)
+    let more = (5 * (n as u64 * n as u64 - (1 << 20)) * 11 / 2).next_multiple_of(0x10000);
+    for (at, op) in [(0x9b74fusize, 0xbeu8), (RT_HEAP.0 as usize, 0xb8)] {
+        let Some(own) = p.image.get(at..at + 5).filter(|b| b[0] == op).map(|b| u32::from_le_bytes(b[1..5].try_into().unwrap())) else {
+            crate::warn!("shadow maps: the title's render-target heap is not as expected: they stay at 1024");
+            return;
+        };
+        p.image[at + 1..at + 5].copy_from_slice(&((own as u64 + more).min(0xF000_0000) as u32).to_le_bytes());
+    }
+    crate::mem::add_dmem(more);
+    p.image[AT + 1..AT + 5].copy_from_slice(&n.to_le_bytes());
+    crate::info!("shadow maps: {n} x {n} instead of 1024 x 1024");
+}
+
 /// The Pro path's render-target heap ("RTAllocator"): `mov eax,23D10000h`
 /// at 0x9b760, 573 MiB (the base path's `mov esi,14280000h`, 322 MiB) --
 /// sized for the title's own 2560x1440: at 3616x1016 its targets took 525
@@ -651,6 +677,7 @@ pub fn apply(p: &mut Patcher, name: &str) {
     patch_render_size(p);
     patch_ui_size(p);
     patch_shape(p);
+    patch_shadow_maps(p);
     crate::fov::install(p);
     crate::bytime::workers(p);
     crate::bytime::install(p);

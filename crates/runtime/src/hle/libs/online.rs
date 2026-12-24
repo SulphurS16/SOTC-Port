@@ -20,24 +20,34 @@ fn next_id() -> i32 {
 
 static NET_ERRNO: AtomicI32 = AtomicI32::new(0);
 
-// ---- Locally recorded trophies (one unlocked id per line; no PSN sync).
-/// The record's file and its ids as last read or written (the PC menu asks
+// ---- Locally recorded trophies (a line for each unlocked: its number, and when, in seconds since 1970; no PSN sync).
+/// A trophy's number, and when it was unlocked (0: not known, from before 2026-12-24).
+type Unlock = (i32, u64);
+/// The record's file and its lines as last read or written (the PC menu asks
 /// for them each time it draws a trophy's row).
-static TROPHIES: parking_lot::Mutex<Option<(std::path::PathBuf, Vec<i32>)>> = parking_lot::Mutex::new(None);
+static TROPHIES: parking_lot::Mutex<Option<(std::path::PathBuf, Vec<Unlock>)>> = parking_lot::Mutex::new(None);
 
-/// The record's ids (read from its file when the file is new to the cache:
+fn unlocks(text: &str) -> Vec<Unlock> {
+    text.lines()
+        .filter_map(|l| {
+            let mut w = l.split_whitespace();
+            Some((w.next()?.parse().ok()?, w.next().and_then(|t| t.parse().ok()).unwrap_or(0)))
+        })
+        .collect()
+}
+/// The record (read from its file when the file is new to the cache:
 /// the first call, or another save folder).
-fn record(g: &mut Option<(std::path::PathBuf, Vec<i32>)>) -> &mut Vec<i32> {
+fn record(g: &mut Option<(std::path::PathBuf, Vec<Unlock>)>) -> &mut Vec<Unlock> {
     let f = super::savedata::trophy_file();
     if g.as_ref().is_none_or(|(p, _)| *p != f) {
-        let ids = std::fs::read_to_string(&f).map(|t| t.lines().filter_map(|l| l.trim().parse().ok()).collect()).unwrap_or_default();
+        let ids = std::fs::read_to_string(&f).map(|t| unlocks(&t)).unwrap_or_default();
         *g = Some((f, ids));
     }
     &mut g.as_mut().unwrap().1
 }
 
 fn trophy_unlocked() -> Vec<i32> {
-    record(&mut TROPHIES.lock()).clone()
+    record(&mut TROPHIES.lock()).iter().map(|u| u.0).collect()
 }
 
 /// The trophies unlocked so far (the PC menu's achievements page).
@@ -49,12 +59,12 @@ pub fn trophies_unlocked() -> Vec<i32> {
 fn trophy_unlock(id: i32) -> bool {
     let mut g = TROPHIES.lock();
     let ids = record(&mut g);
-    if ids.contains(&id) {
+    if ids.iter().any(|u| u.0 == id) {
         return false;
     }
-    ids.push(id);
+    ids.push((id, std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs())));
     ids.sort();
-    let text: String = ids.iter().map(|i| format!("{i}\n")).collect();
+    let text: String = ids.iter().map(|(i, t)| if *t > 0 { format!("{i} {t}\n") } else { format!("{i}\n") }).collect();
     let f = super::savedata::trophy_file();
     let tmp = f.with_extension("tmp");
     if std::fs::write(&tmp, text).and_then(|_| std::fs::rename(&tmp, &f)).is_err() {
@@ -474,4 +484,12 @@ pub fn register(r: &mut Registry) {
         sceNpCommerceDialogInitialize, sceNpCommerceDialogOpen, sceNpCommerceDialogUpdateStatus,
         sceNpCommerceDialogTerminate,
     ]);
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn unlocks_with_and_without_their_time() {
+        assert_eq!(super::unlocks("3\n5 1766545200\n\nnonsense\n"), [(3, 0), (5, 1766545200)]);
+    }
 }

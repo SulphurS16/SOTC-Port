@@ -295,7 +295,11 @@ pub fn control(line: &str) {
             }
         }
         // camera 0|1: its shakes, its dragging and its limits as the game has them, or by time (`camera`).
-        Some("camera") => super::camera::MENDED.store(w.next() != Some("0"), std::sync::atomic::Ordering::Relaxed),
+        // camera 0|1|distance PERCENT
+        Some("camera") => match w.next() {
+            Some("distance") => super::camera::set_distance(w.next().and_then(|p| p.parse().ok()).unwrap_or(100)),
+            o => super::camera::MENDED.store(o != Some("0"), std::sync::atomic::Ordering::Relaxed),
+        },
         // astray: which steps of the card write into memory whose copy is made anew from the processor's (`gnm::watch::astray`).
         // (With `SOTC_NATIVE_CHECK=1` also who made the buffer there.)
         Some("astray") => gnm::watch::strays().iter().for_each(|(a, l)| crate::info!("native: astray {l}; {}", super::buffers::whose(*a).unwrap_or_default())),
@@ -317,6 +321,8 @@ pub fn control(line: &str) {
         // water 1|0: the water's height at the camera, frame by frame (`water`).
         Some("water") => super::water::TELL.store(w.next() != Some("0"), Relaxed),
         // patches 1|0: which patches of grass each frame uses, when that changes (`patches`).
+        // foliage PERCENT: how far grass and small plants reach, of the game's own.
+        Some("foliage") => super::patches::set_reach(w.next().and_then(|p| p.parse().ok()).unwrap_or(100)),
         Some("patches") => match w.next() {
             Some("again") => super::patches::AGAIN.store(true, Relaxed),
             Some("where") => super::patches::WHERE.store(true, Relaxed),

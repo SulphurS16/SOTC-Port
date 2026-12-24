@@ -14,11 +14,47 @@ use gnm::gpu::{Access, Buffer, Submission};
 use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::io::Write;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::mpsc;
 
 own! {
     choose(also): 0xd9cf0, fn(u64, u64) -> u64, choose;
+    zoom: 0xe0a30, fn(f32, u64), zoom;
+}
+
+/// How far the plants reach, of 1 (`foliage`, `native foliage PERCENT`).
+static REACH: AtomicU32 = AtomicU32::new(0x3F80_0000);
+pub fn set_reach(percent: u32) {
+    REACH.store((percent.clamp(10, 200) as f32 / 100.0).to_bits(), Relaxed);
+}
+/// Room for twice as many plants, for all views (98,304 and 147,456 of 80 bytes; the card's programs take the limit from the buffers): `mov ecx` before
+/// the engine makes each (0xd8f40).
+pub fn install(p: &mut crate::patch::Patcher) {
+    for (at, own) in [(0xd92b9usize, 0x18000u32), (0xd92e5, 0x18000), (0xd9311, 0x24000)] {
+        let mut code = vec![0xB9u8];
+        code.extend(own.to_le_bytes());
+        if p.image.get(at..at + 5) == Some(&code[..]) {
+            p.image[at + 1..at + 5].copy_from_slice(&(own * 2).to_le_bytes());
+        } else {
+            crate::warn!("native: the plants' room at +{at:#x} is not as expected: it stays");
+        }
+    }
+}
+/// The levels offered. (As many plants as the square of it: the most seen on rides at 1 are 24,000, at 1.7 72,000.)
+pub fn percent(q: sotc_config::settings::Quality) -> u32 {
+    use sotc_config::settings::Quality;
+    match q {
+        Quality::Low => 60,
+        Quality::Ps4 => 100,
+        Quality::High => 130,
+        Quality::Ultra => 170,
+    }
+}
+/// How much the view magnifies (1 over the tangent of half its angle), as the plants' scene keeps it: which patches are in use, how far each group of
+/// them reaches and where its plants thin out go by it and by nothing else.
+extern "sysv64" fn zoom(by: f32, scene: u64) {
+    // SAFETY: the engine's own object at the entry of its function, which does no more than this.
+    unsafe { wr(scene + 0xC, by * f32::from_bits(REACH.load(Relaxed))) };
 }
 
 pub static TELL: AtomicBool = AtomicBool::new(false);

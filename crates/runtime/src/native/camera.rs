@@ -21,6 +21,9 @@
 //! makes at a stroke: a rock pushes the camera, its eye is 30 cm further in the next picture. On the console that takes a frame of 33 ms; in one of 6
 //! the camera is five times as fast, and that single picture was smeared as a whole, five times as far. So a picture's blur is no longer than the
 //! camera's way over the last 1/30 s makes it (`seen`).
+//!
+//! **How far it stands off** (0x7c24a0) is the player's to say, too (`camera_distance`): the ways it follows in (on foot, riding, climbing, ...) are records of
+//! the game's data, a name first, the distance at +0x1A8, which all that needs it reads through that one function, before rocks push the eye nearer.
 
 use super::patch::{own, rd, redirect, wr};
 use super::view::Rows;
@@ -35,6 +38,33 @@ own! {
     drag(also): 0x7acfd0, fn(f32, u64, u64, u64) -> u64, drag;
     blur(also): 0xb5b10, fn(u64, u64, u64), blur;
     blur_too(also): 0xb50c0, fn(u64, u64, u64), blur_too;
+    distance: 0x7c24a0, fn(u64) -> f32, distance;
+}
+
+// --- How far it stands off ---------------------------------------------------------------------------------------------------------
+
+/// The player's choice, of 1.
+static FAR: AtomicU32 = AtomicU32::new(0x3F80_0000);
+pub fn set_distance(percent: u32) {
+    let r = sotc_config::settings::CAMERA_DISTANCE;
+    FAR.store((percent.clamp(*r.start(), *r.end()) as f32 / 100.0).to_bits(), Relaxed);
+}
+/// The distance of the way the camera follows in.
+extern "sysv64" fn distance(part: u64) -> f32 {
+    static KNOWN: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+    // SAFETY: the engine's own object at the entry of its function, which reads the same two words.
+    let (way, own) = unsafe {
+        let way: u64 = rd(part);
+        (way, rd::<f32>(way + 0x1A8))
+    };
+    let mut k = KNOWN.lock();
+    if k.len() < 100 && !k.contains(&way) {
+        k.push(way);
+        // SAFETY: a record of the game's data: its name's address first.
+        let name = unsafe { crate::hle::cstr(rd::<u64>(way) as *const u8) };
+        crate::info!("camera: it follows in the way '{name}', {own:.2} m off");
+    }
+    own * f32::from_bits(FAR.load(Relaxed))
 }
 
 /// `native camera 0|1`: as the game has it, or mended.
@@ -259,6 +289,7 @@ const LITTLE_WAY: (u32, u32, u64) = (0x7adb80, 0x7adc50, 0x12869c4);
 
 /// Lets those places read our numbers. How many it were (33 all told).
 pub fn install(p: &mut crate::patch::Patcher) -> usize {
+    set_distance(crate::config::settings().camera_distance);
     let mut n = 0;
     let mut give = |k: usize, v: f32, l: &[(u32, u32, u64)]| {
         let Some(at) = p.alloc_data(&v.to_le_bytes()) else { return crate::error!("native: the camera: no room for its limits") };

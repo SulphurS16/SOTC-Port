@@ -318,7 +318,7 @@ fn backup_before_write(mem: &std::path::Path) {
     if recent {
         return;
     }
-    match sotc_config::saves::backup(mem, &dir, &sotc_config::saves::utc_stamp(now)) {
+    match sotc_config::saves::backup_memory(mem, &dir, &sotc_config::saves::utc_stamp(now)) {
         Ok(d) => crate::info!("save-data memory: previous save backed up to {}", d.display()),
         Err(e) => crate::warn!("save-data memory: backup into {} failed: {e}", dir.display()),
     }

@@ -12,11 +12,6 @@ use crate::hle::libs::savedata;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
-/// The title's save directories begin so (SAVEDATA0ShadowProfile0,
-/// SAVEDATA0ShadowProgress0, ..).
-const DIR_PREFIX: &str = "SAVEDATA0Shadow";
-/// The title's file in each of them.
-const SAVE_FILE: &str = "USR-DATA";
 const CAPTION: &str = "Shadow of the Colossus";
 
 /// A dialog is open (one at a time).
@@ -33,10 +28,11 @@ pub fn action(id: &str) {
             open(if own.is_dir() { &own } else { &saves });
             return;
         }
-        "trophy_key" => {
-            crate::achievements::key_from_clipboard();
-            return;
-        }
+        "trophy_names" => |hwnd| {
+            if let Some(d) = pick_folder(hwnd, "Choose the folder with the decrypted TROPCONF.SFM and TROP.SFM", None) {
+                crate::achievements::names_from(&d);
+            }
+        },
         "open_backups" => {
             if let Some(b) = savedata::backups_root() {
                 let _ = std::fs::create_dir_all(&b);
@@ -204,56 +200,6 @@ fn set_folder(hwnd: isize, mut picked: PathBuf) {
     }
 }
 
-/// A save of this title in `dir`: its directory name (from its param.sfo, else
-/// the folder's name, a PS4 save tool's `<title id>_<name>` too).
-fn save_name(dir: &Path) -> Option<String> {
-    if !dir.join(SAVE_FILE).is_file() {
-        return None;
-    }
-    let from_sfo = std::fs::read(dir.join("sce_sys").join("param.sfo")).ok().and_then(|b| crate::hle::libs::app::parse_sfo(&b)).and_then(|m| match m.get("SAVEDATA_DIRECTORY") {
-        Some(crate::hle::libs::app::SfoValue::Str(s)) => Some(s.clone()),
-        _ => None,
-    });
-    let folder = dir.file_name()?.to_string_lossy().into_owned();
-    let folder = match folder.split_once('_') {
-        Some((t, rest)) if t.starts_with("CUSA") => rest.to_string(),
-        _ => folder,
-    };
-    [from_sfo, Some(folder)].into_iter().flatten().find(|n| n.starts_with(DIR_PREFIX) && n.len() <= 32 && n.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'))
-}
-
-/// The saves in `src` (it and the folders below it, three deep: a copy of the
-/// port's own `saves` folder holds them in `1\CUSA08809\`), and notes on what
-/// was not usable. (The port's `.backup` copies and staged imports are not
-/// saves to import.)
-fn find_saves(src: &Path) -> (Vec<(PathBuf, String)>, Vec<String>) {
-    let mut found: Vec<(PathBuf, String)> = Vec::new();
-    let mut notes = Vec::new();
-    let mut dirs = vec![(src.to_path_buf(), 0)];
-    while let Some((d, depth)) = dirs.pop() {
-        if let Some(n) = save_name(&d) {
-            if !found.iter().any(|(_, m)| *m == n) {
-                found.push((d, n));
-            }
-            continue;
-        }
-        if d.join(SAVE_FILE).is_file() {
-            notes.push(format!("{} holds a save without this game's save name.", d.display()));
-        }
-        let Ok(rd) = std::fs::read_dir(&d) else { continue };
-        for e in rd.flatten() {
-            let name = e.file_name().to_string_lossy().into_owned();
-            if name.starts_with("sdimg_") {
-                notes.push(format!("{} is an encrypted PS4 save: it needs decrypting on a PS4 first.", e.path().display()));
-            } else if depth < 3 && e.file_type().is_ok_and(|t| t.is_dir()) && name != "sce_sys" && name != ".backup" && name != "pending-import" {
-                dirs.push((e.path(), depth + 1));
-            }
-        }
-    }
-    found.sort_by(|a, b| a.1.cmp(&b.1));
-    (found, notes)
-}
-
 fn import(hwnd: isize) {
     if let Some(src) = pick_folder(hwnd, "Import saves: choose a decrypted PS4 save, a folder of saves or a backup", None) {
         import_from(hwnd, &src);
@@ -264,7 +210,7 @@ fn import(hwnd: isize) {
 /// exports it: USR-DATA and sce_sys), a folder of them, or a backup of the
 /// port's, staged for the next start.
 fn import_from(hwnd: isize, src: &Path) {
-    let (found, notes) = find_saves(src);
+    let (found, notes) = sotc_config::saves::find(src);
     let notes = if notes.is_empty() { String::new() } else { format!("\n\n{}", notes.join("\n")) };
     if found.is_empty() {
         message(hwnd, &format!("No save of this game in {}.{notes}", src.display()), false);
