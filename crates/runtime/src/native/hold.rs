@@ -33,8 +33,8 @@ static SINCE: parking_lot::Mutex<Option<(Instant, u32)>> = parking_lot::Mutex::n
 
 /// When the game last asked for a place that wasn't there yet.
 static ASKED: parking_lot::Mutex<Option<Instant>> = parking_lot::Mutex::new(None);
-/// The game waits for a place at this moment. It takes its loading in steps, one a frame: a limit of 30 made a start's 2.4 s of 1.8 (2026-12-24), so the limit waits as long as
-/// this says yes. (Not while the port holds the loading screen for its programs: more frames help nobody then. The finding is another port's, c9f1581.)
+/// The game waits for a place at this moment. It takes its loading in steps, one a frame: a limit of 30 made starts some seconds longer (HISTORY.md, seventeenth turn, item 26), so
+/// the limit waits as long as this says yes. (Not while the port holds the loading screen for its programs: more frames help nobody then. The finding is another port's, c9f1581.)
 pub fn loading() -> bool {
     LOADING.load(Relaxed) && ASKED.lock().is_some_and(|t| t.elapsed().as_millis() < 100)
 }
