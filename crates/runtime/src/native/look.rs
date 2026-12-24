@@ -246,9 +246,10 @@ pub fn control(line: &str) {
             crate::info!("native: {} steps went to the card as {}", m[0], m[1]);
         }
         // hung N|tell NAME: what hangs from bones (reins, mane, tail) in N steps a second, 0: in one each frame, as the game does; how each went since the last time.
-        // shares 0|1|tell: what the game's physics does by so much a frame made so much a time (`shares`); what the numbers are now.
+        // shares 0|1|tell|push 0|1: what the game's physics does by so much a frame made so much a time (`shares`); what the numbers are now.
         Some("shares") => match w.next() {
             Some("tell") => crate::shares::tell(),
+            Some("push") => crate::shares::PUSH.store(w.next() != Some("0"), Relaxed),
             v => crate::shares::switch(v != Some("0")),
         },
         Some("hung") => match w.next() {
@@ -316,12 +317,15 @@ pub fn control(line: &str) {
                 super::statics::TRIAL.store(false, Relaxed);
             }
         },
-        // window NAME: the window's own image as shown (the overlay on it), into window_NAME.png.
-        Some("window") => {
-            if let Some(d) = crate::run_dir() {
-                *super::showing::WINDOW_SHOT.lock() = Some(d.join(format!("window_{}.png", w.next().unwrap_or("shot"))));
+        // window NAME: the window's own image as shown (the overlay on it), into window_NAME.png. `window waits`: how long the window takes to give an image it named.
+        Some("window") => match w.next() {
+            Some("waits") => super::showing::waits(),
+            name => {
+                if let Some(d) = crate::run_dir() {
+                    *super::showing::WINDOW_SHOT.lock() = Some(d.join(format!("window_{}.png", name.unwrap_or("shot"))));
+                }
             }
-        }
+        },
         // preparing PERCENT: the first start's note.
         Some("preparing") => super::showing::PREPARING.store(w.next().and_then(|v| v.parse().ok()).unwrap_or(u32::MAX), Relaxed),
         // files: how many textures of files there are, and what their images take: without and with their streamed parts, and whole.

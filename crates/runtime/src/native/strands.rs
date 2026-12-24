@@ -1,15 +1,15 @@
-//! What the original game's own cloth code moves (`cp3shadow/cloth/*.cls`: Agro's reins and mane, hair, tails, the colossi's straps), at the console's pace
-//! whatever the frame rate (`ENGINE.md`, "The original's strands").
+//! What the original game's own cloth code moves (`cp3shadow/cloth/*.cls`: the seventh colossus's fins and whiskers, Mono's hair, the men's in the cutscenes), at the
+//! console's pace whatever the frame rate (`ENGINE.md`, "What hangs, swings and touches").
 //!
 //! A strand is a row of points, each with a speed. A step (0x6923c0, then what keeps the points apart and out of bodies) moves each point by its speed, pulls it
 //! towards the way it is drawn, puts it back to its distance from its neighbour and out of whatever it is in, and then takes as its new speed all the way it
 //! went by the step's length. It was made for thirty steps a second and says so ("step times 30", "step times 27"): how much a speed dies away, how the wind
 //! shakes it and how stiff it is are so much a step, not so much a second, and a push out of a body, which is as long as the body reaches in, however short the
-//! step, becomes a speed of push by step. At 250 frames a second the same push is eight times as fast as on the console: reins that touched something whipped
-//! about.
+//! step, becomes a speed of push by step.
 //!
-//! So these steps are as long as the console's, whatever the frame rate, and each frame shows the strand on its way from the last step's place to this one's: seen
-//! from the bone it hangs on, which goes on every frame, and with its other end where it is held now.
+//! So these steps are as long as the console's, sixty a second as in its fast mode, and each frame shows the strand on its way from the last step's place to this one's:
+//! seen from the bone it hangs on, which goes on every frame, and with its other end where it is held now. (At the seventh colossus, points' speed in the mean, the
+//! game's own way at 60 | at 250, where the fastest went 45 m/s instead of 16 | in steps at 250: fins 3.73 | 3.96 | 3.60, long whiskers 2.25 | 2.28 | 2.35.)
 
 use super::hung::{self, Shift};
 use super::patch::{base, own, rd, wr};
@@ -23,8 +23,9 @@ own! {
 }
 type Solver = extern "sysv64" fn(f32, f32, u64, u64, u32, u64, u64) -> u64;
 
-/// Steps a second; 0: one each frame, as long as the frame, as the game does it (`native strands N`).
-pub static RATE: AtomicU32 = AtomicU32::new(30);
+/// Steps a second; 0: one each frame, as long as the frame, as the game does it (`native strands N`). (Thirty, for which it was made, are calmer than the game itself is at
+/// thirty or at sixty frames a second: 3.21 where those have 3.54 and 3.73.)
+pub static RATE: AtomicU32 = AtomicU32::new(60);
 /// Frames of the game begun so far.
 pub static FRAME: AtomicU64 = AtomicU64::new(0);
 

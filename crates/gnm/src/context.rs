@@ -1003,6 +1003,9 @@ impl Context {
             };
             if let Some(p) = self.stages[stage].program.filter(|_| crate::kinds::on()) {
                 self.core.programs.look_at_kinds(p, e, &self.stages[stage].user, self.core);
+                let mut t: Vec<(&str, &'static str)> = self.colors.iter().enumerate().filter_map(|(i, t)| Some((t.as_ref()?.texture.name.as_str(), if !self.colors_off && self.mask >> (4 * i) & 15 != 0 { "colour, written" } else { "colour, not written" }))).collect();
+                t.extend(self.depth.as_ref().map(|t| (t.texture.name.as_str(), if self.raster.depth_write && self.raster.depth_test { "depth, written" } else if self.raster.stencil { "depth, stencil in use" } else { "depth, not written" })));
+                crate::kinds::own_targets(self.core, p, &self.stages[stage].user, &t);
             }
             if self.key.editions[i] != e {
                 self.key.editions[i] = e;

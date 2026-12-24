@@ -76,10 +76,26 @@ pub fn look(p: &Program, sources: &[shaders::Source], made: &[Kind], user: &[u32
     }
 }
 
+/// Draws that read an image they are drawn into: the program, the image, what the draw may write of it, how often. (Other makers' cards want rules of their own for
+/// that where it is written, `VK_EXT_attachment_feedback_loop_layout`.)
+static OWN: Mutex<BTreeMap<(String, String, &'static str), u64>> = Mutex::new(BTreeMap::new());
+pub fn own_targets(core: &Core, p: &'static Program, user: &[u32], targets: &[(&str, &'static str)]) {
+    let tables = core.tables();
+    let read = |a: u64| tables.word(a);
+    for x in named(core, p).iter().filter(|x| !x.image.storage) {
+        let Some(n) = x.number(user, &read) else { continue };
+        let name = core.textures.called(n);
+        if let Some(t) = targets.iter().find(|t| t.0 == name) {
+            *OWN.lock().entry((p.name.clone(), name, t.1)).or_default() += 1;
+        }
+    }
+}
+
 /// What was found: a line for each image that wasn't always there as its program takes it.
 pub fn tell() -> Vec<String> {
     let l = SEEN.lock();
     let mut v = vec![format!("{} images of programs looked at", l.len())];
+    v.extend(OWN.lock().iter().map(|((p, t, how), n)| format!("reads what it is drawn into: {t} ({how}), {n} times: {p}")));
     for ((name, r), s) in l.iter().filter(|x| !x.1.others.is_empty() || x.1.empty > 0 || x.1.unread > 0) {
         let what = if !s.others.is_empty() { "OTHER" } else if s.empty > 0 && s.fits == 0 { "never seen" } else if s.empty > 0 { "at times empty" } else { "not readable" };
         v.push(format!("{what}: {name} image {r}: fits {}, as {:?}, empty {}, not readable {}, after it was settled {}; {}", s.fits, s.others, s.empty, s.unread, s.late, if s.fits == 0 { s.example.join(" ... ") } else { String::new() }));

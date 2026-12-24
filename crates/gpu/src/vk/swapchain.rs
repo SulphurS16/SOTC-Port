@@ -1,4 +1,8 @@
 //! Presenting in a window.
+//!
+//! The window's images are asked for with a fence that is looked at, never waited for (`Swapchain::acquire`): no queue of the device ever waits for the window. One did, by a
+//! semaphore, and when the display took no more pictures from a hidden window every frame behind that wait stood still, until the card was given up for lost (seen by the
+//! another port on 2026-12-23; its and another port's way since, `crates/gpu/src/vk/swapchain.rs` there).
 
 use super::latency::{Latency, Shared};
 use super::resources::{Image, View};
@@ -33,20 +37,24 @@ pub struct Swapchain {
     pub views: Vec<View>,
     /// The window takes HDR pictures: HDR10's curve, or (true) linear light.
     pub hdr: Option<bool>,
+    /// By image: signalled by the work that draws it, waited for by its present.
     ready: Vec<vk::Semaphore>,
-    acquired: Vec<vk::Semaphore>,
+    /// Signalled once the window has given back the image it was asked for with; used in turn.
+    given: Vec<vk::Fence>,
     turn: usize,
+    /// The image the window will give next, and the fence that says when.
+    asked: Option<(usize, vk::Fence)>,
+    /// How long that took after the window named it: images, all of them and the longest in ns.
+    pub gave: [u64; 3],
     pub width: u32,
     pub height: u32,
     pub mode: Present,
     shared: Arc<Shared>,
 }
 
-/// An image to draw on and present: its number, what to wait for, what to signal; the number to present it with (`Caps::ids`; 0 for
-/// none), greater than any before.
+/// An image to draw on and present: its number, what to signal; the number to present it with (`Caps::ids`; 0 for none), greater than any before.
 pub struct Presented {
     pub index: usize,
-    pub wait: vk::Semaphore,
     pub signal: vk::Semaphore,
     pub id: u64,
 }
@@ -76,7 +84,7 @@ impl Gpu {
 
     /// `more`: images beyond the usual three or so.
     pub fn swapchain(&'static self, surface: Surface, size: (u32, u32), mode: Present, hdr: bool, more: u32) -> Result<Swapchain, String> {
-        let mut s = Swapchain { gpu: self, surface, raw: vk::SwapchainKHR::null(), images: vec![], views: vec![], hdr: None, ready: vec![], acquired: vec![], turn: 0, width: 0, height: 0, mode, shared: Shared::new() };
+        let mut s = Swapchain { gpu: self, surface, raw: vk::SwapchainKHR::null(), images: vec![], views: vec![], hdr: None, ready: vec![], given: vec![], turn: 0, asked: None, gave: [0; 3], width: 0, height: 0, mode, shared: Shared::new() };
         s.resize(size, mode, hdr, more)?;
         Ok(s)
     }
@@ -138,7 +146,8 @@ impl Swapchain {
                 std::mem::forget(i); // (the swapchain's own)
             }
             if self.raw != vk::SwapchainKHR::null() {
-                let sems = self.ready.drain(..).chain(self.acquired.drain(..)).collect();
+                let sems = self.ready.drain(..).collect();
+                self.forget_asked();
                 g.retire(Garbage::Swapchain(self.raw, sems));
             }
             self.raw = raw;
@@ -149,8 +158,8 @@ impl Swapchain {
                 self.images.push(i);
                 self.ready.push(err("semaphore", g.dev.create_semaphore(&Default::default(), None))?);
             }
-            for _ in 0..self.images.len() + 1 {
-                self.acquired.push(err("semaphore", g.dev.create_semaphore(&Default::default(), None))?);
+            while self.given.len() < 2 {
+                self.given.push(err("fence", g.dev.create_fence(&Default::default(), None))?);
             }
             (self.width, self.height, self.mode, self.hdr) = (e.width, e.height, mode, wide.map(|w| w.1));
             gpu_log!(0, "swapchain {}x{} {:?} {:?}, {} images, {pm:?}", e.width, e.height, f.format, f.color_space, self.images.len());
@@ -161,32 +170,66 @@ impl Swapchain {
         }
     }
 
+    /// An image that was asked for and won't be used: its fence is free again once it is signalled, or left to itself where that takes long.
+    fn forget_asked(&mut self) {
+        let Some((_, f)) = self.asked.take() else { return };
+        // SAFETY: the swapchain's own fence, asked for with that image. One that is never signalled isn't used again.
+        unsafe {
+            if self.gpu.dev.wait_for_fences(&[f], true, 200_000_000).is_ok() {
+                let _ = self.gpu.dev.reset_fences(&[f]);
+            } else {
+                self.given.retain(|x| *x != f);
+            }
+        }
+    }
+
     /// The next image to draw on, waited for at most so many nanoseconds.
     pub fn acquire(&mut self, ns: u64) -> Result<Next, String> {
-        let turn = (self.turn + 1) % self.acquired.len();
-        let wait = self.acquired[turn];
         // (Asked again and again rather than waited for inside the driver: the lock of the swapchain's calls is held only for each question, so that other
         // threads' calls on it don't wait for a refresh of the display.)
-        let until = Instant::now() + Duration::from_nanos(ns);
+        let begun = Instant::now();
+        let until = begun + Duration::from_nanos(ns);
+        let mut named = begun;
         loop {
-            let got = {
-                let _l = self.gpu.swap_calls.lock();
-                // SAFETY: one more semaphore than images, used in turn: this one's last wait is over. The swapchain is held by the lock.
-                unsafe { self.gpu.swap.acquire_next_image(self.raw, 0, wait, vk::Fence::null()) }
-            };
-            return match got {
-                Ok((i, _)) => {
-                    self.turn = turn;
-                    Ok(Next::Image(Presented { index: i as usize, wait, signal: self.ready[i as usize], id: 0 }))
+            if self.asked.is_none() {
+                self.turn = (self.turn + 1) % self.given.len();
+                let f = self.given[self.turn];
+                let got = {
+                    let _l = self.gpu.swap_calls.lock();
+                    // SAFETY: a fence nothing else waits for or signals (`asked` has the one in use). The swapchain is held by the lock.
+                    unsafe { self.gpu.swap.acquire_next_image(self.raw, 0, vk::Semaphore::null(), f) }
+                };
+                match got {
+                    Ok((i, _)) => (self.asked, named) = (Some((i as usize, f)), Instant::now()),
+                    Err(vk::Result::TIMEOUT | vk::Result::NOT_READY) => {}
+                    Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => return Ok(Next::Changed),
+                    Err(e) => return Err(format!("next image: {e}")),
                 }
-                Err(vk::Result::TIMEOUT | vk::Result::NOT_READY) if Instant::now() < until => {
-                    std::thread::sleep(Duration::from_micros(100));
-                    continue;
+            }
+            if let Some((i, f)) = self.asked {
+                // SAFETY: the swapchain's own fence.
+                match unsafe { self.gpu.dev.get_fence_status(f) } {
+                    Ok(true) => {
+                        // SAFETY: signalled, and nothing waits for it.
+                        err("fence", unsafe { self.gpu.dev.reset_fences(&[f]) })?;
+                        self.asked = None;
+                        let took = named.elapsed().as_nanos() as u64;
+                        self.gave = [self.gave[0] + 1, self.gave[1] + took, self.gave[2].max(took)];
+                        return Ok(Next::Image(Presented { index: i, signal: self.ready[i], id: 0 }));
+                    }
+                    Ok(false) => {}
+                    Err(e) => return Err(format!("next image: {e}")),
                 }
-                Err(vk::Result::TIMEOUT | vk::Result::NOT_READY) => Ok(Next::NoneFree),
-                Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => Ok(Next::Changed),
-                Err(e) => Err(format!("next image: {e}")),
-            };
+            }
+            if Instant::now() >= until {
+                return Ok(Next::NoneFree);
+            }
+            // (Named, it is mostly there at once; a sleep is half a millisecond at least.)
+            if self.asked.is_some() && named.elapsed() < Duration::from_micros(150) {
+                std::thread::yield_now();
+            } else {
+                std::thread::sleep(Duration::from_micros(100));
+            }
         }
     }
 

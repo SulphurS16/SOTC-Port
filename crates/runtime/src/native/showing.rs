@@ -111,6 +111,12 @@ fn fits(w: &mut Window) -> bool {
     size.0 > 0 && size.1 > 0
 }
 
+/// How long the window took to give an image once it had named it, into the log (`native window waits`).
+pub fn waits() {
+    let Some([n, all, most]) = WINDOW.lock().as_mut().map(|w| std::mem::take(&mut w.chain.gave)) else { return };
+    crate::info!("native: the window gave {n} images, {:.3} ms after it named them in the mean, {:.3} at most", all as f64 / n.max(1) as f64 / 1e6, most as f64 / 1e6);
+}
+
 /// Images for up to `n` pictures between frames, as many as the window can spare right now.
 pub fn take(n: usize) -> Vec<Free> {
     let mut g = WINDOW.lock();
@@ -157,7 +163,7 @@ pub fn put(picture: &Arc<Image>, entry: u32, mut l: Vec<Piece>, number: u64, tim
     let mut shot = None;
     let mut window = None;
     match into(&w.chain, f.next.index, picture, entry, false, &mut shot) {
-        // (A piece of its own: only this waits until the window has let go of the image. Timed by itself, so that such a wait counts as one.)
+        // (A piece of its own, timed by itself.)
         Ok(s) => {
             let commands = match super::latency::timed() {
                 Some(t) => {
@@ -170,7 +176,7 @@ pub fn put(picture: &Arc<Image>, entry: u32, mut l: Vec<Piece>, number: u64, tim
         }
         Err(e) => crate::error!("native: {e}"),
     }
-    let n = core().submit(l, &[f.next.wait], Some(f.next.signal));
+    let n = core().submit(l, &[], Some(f.next.signal));
     super::latency::handed(number, timed, false);
     super::latency::handed(number, window, false);
     f.next.id = super::latency::presenting(number, n);
@@ -203,7 +209,7 @@ pub fn more(f: Free, picture: &Arc<Image>, entry: u32, mut l: Vec<Submission>, p
         l.push(t.after);
         t.questions
     });
-    let n = core().g.submit_pieces(vec![(main, l, None), (main, vec![s], None)], &[f.next.wait], Some(f.next.signal));
+    let n = core().g.submit_pieces(vec![(main, l, None), (main, vec![s], None)], &[], Some(f.next.signal));
     super::latency::handed(0, timed, true);
     super::watching::handed(*n.as_ref().unwrap_or(&0));
     let n = n?;
