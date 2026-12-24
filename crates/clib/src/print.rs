@@ -8,8 +8,10 @@ pub fn table(l: &mut Vec<(&'static str, u64, bool)>) {
     functions!(l, printf, vprintf, wprintf, fprintf, vfprintf, sprintf, vsprintf, snprintf, vsnprintf, sprintf_s, vsprintf_s, swprintf, swprintf_s);
 }
 
-/// A function's further arguments, as System V hands them on (`va_list`).
+/// A function's further arguments, as System V hands them on (`va_list`). What prints or reads by a list it was given takes a copy of it, as Sony's library does: Shadow of the Colossus
+/// measures a text and then prints it by the same list.
 #[repr(C)]
+#[derive(Clone, Copy)]
 pub struct Rest {
     /// How far the kept registers have been read: whole numbers up to 48, others up to 176.
     pub whole: u32,
@@ -465,13 +467,13 @@ unsafe fn out(f: &File, format: *const u8, args: &mut Rest) -> i32 {
 
 game! {
 fn vsnprintf(to: *mut u8, room: usize, format: *const u8, args: *mut Rest) -> i32 {
-    into(to, room, format, &mut *args)
+    into(to, room, format, &mut { *args })
 }
 fn vsprintf(to: *mut u8, format: *const u8, args: *mut Rest) -> i32 {
-    into(to, usize::MAX, format, &mut *args)
+    into(to, usize::MAX, format, &mut { *args })
 }
 fn vsprintf_s(to: *mut u8, room: usize, format: *const u8, args: *mut Rest) -> i32 {
-    let n = into(to, room, format, &mut *args);
+    let n = into(to, room, format, &mut { *args });
     if n as usize >= room && room != 0 {
         *to = 0;
         return 0;
@@ -480,11 +482,11 @@ fn vsprintf_s(to: *mut u8, room: usize, format: *const u8, args: *mut Rest) -> i
 }
 /// (Less than zero when it doesn't fit.)
 fn vswprintf(to: *mut Wide, room: usize, format: *const Wide, args: *mut Rest) -> i32 {
-    let n = into(to, room, format, &mut *args);
+    let n = into(to, room, format, &mut { *args });
     if n as usize >= room { -1 } else { n }
 }
 fn vswprintf_s(to: *mut Wide, room: usize, format: *const Wide, args: *mut Rest) -> i32 {
-    let n = into(to, room, format, &mut *args);
+    let n = into(to, room, format, &mut { *args });
     if n as usize >= room && room != 0 {
         *to = 0;
         return 0;
@@ -492,14 +494,14 @@ fn vswprintf_s(to: *mut Wide, room: usize, format: *const Wide, args: *mut Rest)
     n
 }
 fn vfprintf(f: *mut File, format: *const u8, args: *mut Rest) -> i32 {
-    out(&*f, format, &mut *args)
+    out(&*f, format, &mut { *args })
 }
 fn vprintf(format: *const u8, args: *mut Rest) -> i32 {
-    out(files::stdout(), format, &mut *args)
+    out(files::stdout(), format, &mut { *args })
 }
 fn vwprintf(format: *const Wide, args: *mut Rest) -> i32 {
     let mut b = Vec::new();
-    let n = write(&mut |s: &[Wide]| s.iter().for_each(|&c| narrow(c, &mut b)), format, &mut *args);
+    let n = write(&mut |s: &[Wide]| s.iter().for_each(|&c| narrow(c, &mut b)), format, &mut { *args });
     files::stdout().write(&b);
     n
 }
@@ -589,6 +591,15 @@ impl Given {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn the_same_list_prints_twice() {
+        let (f, a) = (c"%s%.2f MiB, %d", c"about ");
+        let g = Given::new(&[a.as_ptr() as u64, 7], &[1.5], 0);
+        let mut r = g.rest(0);
+        let mut b = [0u8; 40];
+        let n = unsafe { [vsnprintf(std::ptr::null_mut(), 0, f.as_ptr() as *const u8, &mut r), vsnprintf(b.as_mut_ptr(), 40, f.as_ptr() as *const u8, &mut r)] };
+        assert_eq!((n, &b[..18]), ([17, 17], &b"about 1.50 MiB, 7\0"[..]));
+    }
     fn say(f: &str, whole: &[u64], real: &[f64]) -> String {
         let f = std::ffi::CString::new(f).unwrap();
         let g = Given::new(whole, real, 0);

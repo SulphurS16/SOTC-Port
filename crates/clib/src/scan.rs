@@ -237,7 +237,7 @@ unsafe fn from<U: Unit, V: Unit>(s: *const U, format: *const V, args: *mut Rest)
             c.code()
         })
     };
-    unsafe { read(&mut Input { next: &mut next, held: None, count: 0 }, format, &mut *args) }
+    unsafe { read(&mut Input { next: &mut next, held: None, count: 0 }, format, &mut { *args }) }
 }
 
 game! {
@@ -251,7 +251,7 @@ fn vfscanf(f: *mut File, format: *const u8, args: *mut Rest) -> i32 {
     let f = &*f;
     let mut next = || f.get().map(|c| c as u32);
     let mut i = Input { next: &mut next, held: None, count: 0 };
-    let n = read(&mut i, format, &mut *args);
+    let n = read(&mut i, format, &mut { *args });
     if let Some(c) = i.held {
         f.unget(c as u8);
     }
