@@ -495,10 +495,13 @@ unsafe fn find_monitor(name: &str) -> Option<Monitor> {
     unsafe { monitor_info(primary) }
 }
 
-/// What a monitor calls itself ("DELL U2720Q"), by its device name; nothing where it doesn't say.
-fn monitor_names() -> Vec<(String, String)> {
+fn text(w: &[u16]) -> String {
+    String::from_utf16_lossy(&w[..w.iter().position(|&c| c == 0).unwrap_or(w.len())])
+}
+
+/// The monitors that are on, as Windows lists them, each with its device name.
+fn display_paths() -> Vec<(windows_sys::Win32::Devices::Display::DISPLAYCONFIG_PATH_INFO, String)> {
     use windows_sys::Win32::Devices::Display::*;
-    let text = |w: &[u16]| String::from_utf16_lossy(&w[..w.iter().position(|&c| c == 0).unwrap_or(w.len())]);
     let mut out = Vec::new();
     // SAFETY: Windows' own calls, with buffers as large as it asked for.
     unsafe {
@@ -516,16 +519,81 @@ fn monitor_names() -> Vec<(String, String)> {
             from.header.r#type = DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME;
             from.header.size = std::mem::size_of_val(&from) as u32;
             (from.header.adapterId, from.header.id) = (p.sourceInfo.adapterId, p.sourceInfo.id);
-            let mut to: DISPLAYCONFIG_TARGET_DEVICE_NAME = std::mem::zeroed();
-            to.header.r#type = DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME;
-            to.header.size = std::mem::size_of_val(&to) as u32;
-            (to.header.adapterId, to.header.id) = (p.targetInfo.adapterId, p.targetInfo.id);
-            if DisplayConfigGetDeviceInfo(&mut from.header) == 0 && DisplayConfigGetDeviceInfo(&mut to.header) == 0 {
-                out.push((text(&from.viewGdiDeviceName), text(&to.monitorFriendlyDeviceName)));
+            if DisplayConfigGetDeviceInfo(&mut from.header) == 0 {
+                out.push((*p, text(&from.viewGdiDeviceName)));
             }
         }
     }
     out
+}
+
+/// What a monitor calls itself ("DELL U2720Q"), by its device name; nothing where it doesn't say.
+fn monitor_names() -> Vec<(String, String)> {
+    use windows_sys::Win32::Devices::Display::*;
+    let name = |p: &DISPLAYCONFIG_PATH_INFO| {
+        // SAFETY: Windows' own call, with a buffer as large as it says.
+        unsafe {
+            let mut to: DISPLAYCONFIG_TARGET_DEVICE_NAME = std::mem::zeroed();
+            to.header.r#type = DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME;
+            to.header.size = std::mem::size_of_val(&to) as u32;
+            (to.header.adapterId, to.header.id) = (p.targetInfo.adapterId, p.targetInfo.id);
+            (DisplayConfigGetDeviceInfo(&mut to.header) == 0).then(|| text(&to.monitorFriendlyDeviceName))
+        }
+    };
+    display_paths().into_iter().filter_map(|(p, device)| Some((device, name(&p)?))).collect()
+}
+
+/// A monitor's HDR as Windows has it: the display takes it, it is switched on.
+fn hdr_of(p: &windows_sys::Win32::Devices::Display::DISPLAYCONFIG_PATH_INFO) -> (bool, bool) {
+    use windows_sys::Win32::Devices::Display::*;
+    /// Windows 11 24H2's answer (`DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO_2`, kind 15).
+    #[repr(C)]
+    struct Newer {
+        header: DISPLAYCONFIG_DEVICE_INFO_HEADER,
+        bits: u32,
+        encoding: i32,
+        per_channel: u32,
+        /// 0 ordinary, 1 wide colours, 2 HDR.
+        mode: i32,
+    }
+    // SAFETY: Windows' own calls, with buffers as large as they say.
+    unsafe {
+        let mut n: Newer = std::mem::zeroed();
+        (n.header.r#type, n.header.size) = (15, std::mem::size_of_val(&n) as u32);
+        (n.header.adapterId, n.header.id) = (p.targetInfo.adapterId, p.targetInfo.id);
+        if DisplayConfigGetDeviceInfo(&mut n.header) == 0 {
+            return (n.bits & 1 << 4 != 0, n.mode == 2);
+        }
+        // (Before that: bit 0 the display takes it, 1 on, 2 wide colours only.)
+        let mut o: DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO = std::mem::zeroed();
+        (o.header.r#type, o.header.size) = (DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO, std::mem::size_of_val(&o) as u32);
+        (o.header.adapterId, o.header.id) = (p.targetInfo.adapterId, p.targetInfo.id);
+        let v = if DisplayConfigGetDeviceInfo(&mut o.header) == 0 { o.Anonymous.value } else { 0 };
+        (v & 1 != 0, v & 0b110 == 0b10)
+    }
+}
+
+/// Whether the monitor the window is on shows HDR now: Windows' own switch for it. The graphics driver isn't to be asked: NVIDIA's offers HDR for each display that
+/// could take it, switched on or not (2026-12-24), and where it is off Windows makes an ordinary picture of what comes, far too bright.
+/// (`SOTC_DISPLAY_HDR=1` or `0`: as if it were on or off.)
+pub fn hdr() -> bool {
+    static SAID: AtomicU32 = AtomicU32::new(u32::MAX);
+    match std::env::var("SOTC_DISPLAY_HDR").as_deref() {
+        Ok("1") => return true,
+        Ok("0") => return false,
+        _ => {}
+    }
+    // SAFETY: the game's own window.
+    let Some(m) = WINDOW.get().and_then(|w| unsafe { window_monitor(w.hwnd as HWND) }) else { return false };
+    let device = text(&m.device);
+    // (One picture may go to several displays.)
+    let all: Vec<(bool, bool)> = display_paths().iter().filter(|p| p.1.eq_ignore_ascii_case(&device)).map(|p| hdr_of(&p.0)).collect();
+    let (can, on) = (all.iter().any(|a| a.0), !all.is_empty() && all.iter().all(|a| a.1));
+    let now = can as u32 | (on as u32) << 1;
+    if SAID.swap(now, Ordering::Relaxed) != now {
+        crate::info!("display: {}", if on { "HDR is on" } else if can { "it takes HDR, but Windows' HDR is off for it" } else { "no HDR" });
+    }
+    on
 }
 
 /// The monitors there are, by device name, with what to call each: its number, its own name, its size.
@@ -862,6 +930,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             0
         }
         WM_MOVE => {
+            // (Another monitor may be set to HDR where this one isn't: the window's images are made anew.)
+            static ON: AtomicI64 = AtomicI64::new(0);
+            let m = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) } as i64;
+            let was = ON.swap(m, Ordering::Relaxed);
+            if was != 0 && was != m {
+                RESIZED.store(true, Ordering::SeqCst);
+            }
             if CAPTURED.load(Ordering::Relaxed) {
                 unsafe { clip(hwnd) };
             }
@@ -891,6 +966,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             // borderless window for exclusive fullscreen -- shows here.)
             crate::info!("display: the monitor's mode changed to {}x{} ({} bits per pixel) in {:?} mode", lp & 0xFFFF, (lp >> 16) & 0xFFFF, wp, DISPLAY.lock().mode);
             unsafe { refit(hwnd) };
+            // (Windows' HDR switched on or off comes this way as well.)
+            RESIZED.store(true, Ordering::SeqCst);
             unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
         }
         WM_ACTIVATEAPP => {

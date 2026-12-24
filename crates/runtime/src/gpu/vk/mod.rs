@@ -171,10 +171,10 @@ fn hdr_init() {
     });
 }
 
-/// Whether HDR10 output is wanted where the display offers it.
+/// Whether HDR output is wanted, and Windows' HDR is on for the monitor (`window::hdr`).
 pub fn hdr_wanted() -> bool {
     hdr_init();
-    HDR_ON.load(std::sync::atomic::Ordering::Relaxed)
+    HDR_ON.load(std::sync::atomic::Ordering::Relaxed) && window::hdr()
 }
 
 /// The HDR10 output's paper white: the game's white in nits.

@@ -76,8 +76,8 @@ unsafe fn create_swapchain(p: &mut Presenter) -> Result<(), String> {
         // (8-bit sRGB targets are stored as UNORM, A2R10G10B10 sRGB has no
         // sRGB format), which a blit must pass through unchanged; an sRGB
         // swapchain would encode them a second time.
-        // HDR10 (settings.txt `hdr`, Windows' HDR on for the display: only
-        // then does the surface offer ST 2084): the post pass converts.
+        // HDR10 (settings.txt `hdr`, Windows' HDR on for the display; the
+        // surface may offer ST 2084 without it): the post pass converts.
         let hdr10 = super::hdr_wanted()
             .then(|| {
                 formats
