@@ -1,8 +1,9 @@
 //! The mouse pointer in the title's menus: the cursor shown over the window
 //! while a menu is open, the menu row under it selected at once, a click
 //! confirming it (on a row's value: the next one; on its arrows: a step), a
-//! bar set where it is clicked and drawn along while the button is held, the
-//! map and the gallery's pictures moved by hand and made larger by the wheel.
+//! bar set where it is clicked and drawn along while the button is held, a long
+//! list's scroll bar as well, the map and the gallery's pictures moved by hand
+//! and made larger by the wheel.
 //!
 //! The title's menus are menu grids (CCPLdrUIBehaviorMenuGrid): each frame it
 //! draws every visible grid through 0x3225e0 (hooked: the grids seen are
@@ -39,6 +40,7 @@ own! {
     picture_input(also): 0x4f25e0, fn(u64, u64) -> u64, picture_input;
     text(also): 0x23a220, fn(f32, u64, u64, u64, u64, u64, u64), text;
     lay(also): 0x323da0, fn(u64, u64, u64, u64), lay;
+    show(also): 0x3237e0, fn(u64, u64, u8, u8), show;
 }
 
 /// Grids drawn lately: in which of the menus' passes, and when. (All that are shown are drawn once a pass, one a frame; a PC with too much to do takes a fifth of a second for one.)
@@ -237,6 +239,46 @@ fn on_bar(p: (f32, f32)) -> bool {
 fn over_bar(r: (f32, f32, f32, f32), p: (f32, f32)) -> bool {
     (r.0 - 6.0..r.0 + r.2 + 6.0).contains(&p.0) && (r.1 - 4.0..r.1 + r.3 + 4.0).contains(&p.1)
 }
+/// A grid's scroll bar, where there is more in the list than is seen: where it lies, the share that is seen, how far that has gone. (The grid has it at +0x1C8: its element at +0xA8, the
+/// two shares at +0xBC and +0xB8.)
+fn scroll_bar(grid: u64) -> Option<((f32, f32, f32, f32), f32, f32)> {
+    let s = read::<u64>(grid + 0x1C8).filter(|s| *s != 0)?;
+    let seen = read::<f32>(s + 0xBC).filter(|v| (0.01..0.99).contains(v))?;
+    let r = lies(read::<u64>(s + 0xA8)?).filter(|r| r.3 > 50.0)?;
+    Some((r, seen, read::<f32>(s + 0xB8)?))
+}
+/// (It is 16 wide: a little beside it counts.)
+fn beside(r: (f32, f32, f32, f32), p: (f32, f32)) -> bool {
+    (r.0 - 12.0..r.0 + r.2 + 12.0).contains(&p.0) && (r.1 - 4.0..r.1 + r.3 + 4.0).contains(&p.1)
+}
+fn on_scroll_bar(p: (f32, f32)) -> bool {
+    shown().into_iter().filter_map(scroll_bar).any(|b| beside(b.0, p))
+}
+/// The entry a list is drawn to by its scroll bar: the one as far down its entries as the pointer is down the bar, of those that can be marked.
+fn drawn_to(grid: u64) -> Option<usize> {
+    let r = scroll_bar(grid)?.0;
+    let h = crate::window::hand();
+    let place = |p: (f32, f32)| crate::native::menu_point(p.0, p.1);
+    let (held, at) = (h.held.map(place)?, h.at.map(place)?);
+    if !beside(r, held) {
+        return None;
+    }
+    let (b, of) = (read::<u64>(grid + 0xF0)?, read::<u64>(grid + 0xA8).unwrap_or(0));
+    let answers = |i: usize| {
+        let Some(e) = read::<u64>(b + 8 * i as u64).filter(|e| *e != 0) else { return false };
+        read::<u64>(e + 0x108) != read::<u64>(e + 0x100) && marks_of(e, of) & (HIDDEN | GREYED) == 0
+    };
+    let l: Vec<(usize, f32, bool)> = items(grid)?.iter().enumerate().filter_map(|(i, r)| Some((i, middle(r.as_ref()?), answers(i)))).collect();
+    row_at(&l, ((at.1 - r.1) / r.3).clamp(0.0, 1.0))
+}
+/// The entry so far down a list (its number, its middle, whether it can be marked).
+fn row_at(l: &[(usize, f32, bool)], part: f32) -> Option<usize> {
+    let (a, b) = l.iter().fold((f32::INFINITY, f32::NEG_INFINITY), |x, r| (x.0.min(r.1), x.1.max(r.1)));
+    let half = (b - a) / l.len().saturating_sub(1).max(1) as f32 / 2.0;
+    let y = a - half + part * (b - a + 2.0 * half);
+    l.iter().filter(|r| r.2).min_by(|p, q| (p.1 - y).abs().total_cmp(&(q.1 - y).abs())).map(|r| r.0)
+}
+
 /// The canvas point of the previous read (hover follows the mouse only when it
 /// moves: d-pad and keys keep the selection where they put it).
 static LAST_POINT: Mutex<Option<(f32, f32)>> = Mutex::new(None);
@@ -270,7 +312,11 @@ pub fn buttons(point: Option<(f32, f32)>, click: bool) -> u32 {
         m
     };
     if let Some((cx, cy)) = point.filter(|_| moved || click) {
-        if let Some(h) = hover(cx, cy) {
+        let drawn = crate::window::hand().held.is_some_and(|p| on_scroll_bar(crate::native::menu_point(p.0, p.1)));
+        if drawn || on_scroll_bar((cx, cy)) {
+            // (Nothing under it is marked or clicked; the list goes where its bar is drawn: `grid_input`.)
+            *t = None;
+        } else if let Some(h) = hover(cx, cy) {
             let act = match h.value {
                 _ if !click => Act::None,
                 // (The bar's own function sets it.)
@@ -412,10 +458,20 @@ extern "sysv64" fn lay(grid: u64, root: u64, from: u64, to: u64) {
     own(grid, root, from, to)
 }
 
-/// In front of a grid's own step: the item the pointer came to is selected at once.
+/// A list is being drawn by its scroll bar: the entry it goes to is shown in the middle, so that the bar's knob stays under the pointer.
+static DRAWN: AtomicBool = AtomicBool::new(false);
+/// In front of a grid scrolling to an entry (`middle`: to have it in the middle of what is seen; otherwise no further than it has to).
+extern "sysv64" fn show(grid: u64, row: u64, at_once: u8, middle: u8) {
+    if let Some(own) = own::show() {
+        own(grid, row, at_once, if DRAWN.load(Relaxed) { 1 } else { middle });
+    }
+}
+
+/// In front of a grid's own step: the item the pointer came to is selected at once, or the one its scroll bar is drawn to.
 extern "sysv64" fn grid_input(grid: u64, ctx: u64) -> i32 {
     let Some(own) = own::grid_input() else { return 0 };
-    let want = TARGET.lock().as_ref().filter(|t| t.grid == grid && !t.waited()).map(|t| t.index);
+    let drawn = drawn_to(grid);
+    let want = drawn.or_else(|| TARGET.lock().as_ref().filter(|t| t.grid == grid && !t.waited()).map(|t| t.index));
     if let Some(i) = want {
         // SAFETY: the grid and what the title hands to its step; its items as the step itself reads them.
         unsafe {
@@ -430,9 +486,11 @@ extern "sysv64" fn grid_input(grid: u64, ctx: u64) -> i32 {
                     *TARGET.lock() = None;
                 } else {
                     let go: extern "sysv64" fn(u64, u64, u64, i32, i32, u8) -> u64 = std::mem::transmute(base() + 0x3231e0);
+                    DRAWN.store(drawn.is_some(), Relaxed);
                     if go(grid, root, menu, 1, i as i32 - 1, 0) & 0xFF != 0 {
                         sound(grid, 0x100, &st);
                     }
+                    DRAWN.store(false, Relaxed);
                 }
             }
         }
@@ -727,7 +785,8 @@ fn kept_in(at: (f32, f32), size: (f32, f32), high: f32) -> Option<[f32; 2]> {
 pub fn marks() -> String {
     let grids = shown();
     let one = |g: u64| Some(format!("{}:{}", items(g)?.len(), read::<i32>(g + 0x190).filter(|s| *s >= 0)?));
-    let mut l: Vec<String> = grids.into_iter().filter_map(one).collect();
+    let bars: Vec<String> = grids.iter().filter_map(|g| scroll_bar(*g)).map(|(r, seen, gone)| format!("scroll {:.0} {:.0} {:.0} {:.0} seen {seen:.3} gone {gone:.3}", r.0, r.1, r.2, r.3)).collect();
+    let mut l: Vec<String> = grids.into_iter().filter_map(one).chain(bars).collect();
     l.extend(CARRIED_TO.lock().filter(|c| c.2.elapsed() < Duration::from_millis(400)).map(|c| format!("picture at {:.1} {:.1} size {:.3}", c.0[0], c.0[1], c.1)));
     l.join(" ")
 }
@@ -783,6 +842,15 @@ pub fn clear() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A list drawn by its bar: its ends at the bar's ends, entries that can't be marked passed over.
+    #[test]
+    fn a_bar_leads_to_an_entry() {
+        let l: Vec<(usize, f32, bool)> = (0..10).map(|i| (i, 300.0 + 45.0 * i as f32, i != 4)).collect();
+        assert_eq!([0.0, 0.05, 0.11, 0.5, 0.99, 1.0].map(|p| row_at(&l, p)), [0, 0, 1, 5, 9, 9].map(Some));
+        assert_eq!(row_at(&l, 0.44), Some(3));
+        assert_eq!((row_at(&l[..1], 0.7), row_at(&[], 0.5)), (Some(0), None));
+    }
 
     #[test]
     fn long_lists_stay_in_the_picture() {

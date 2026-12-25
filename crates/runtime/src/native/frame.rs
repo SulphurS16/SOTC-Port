@@ -510,7 +510,7 @@ fn count(shown: Duration) {
     let per = |us: u32| us as f32 / 1000.0 / f.len().max(1) as f32;
     let waits = gnm::tape::WAITS.each_ref().map(|c| c.swap(0, Relaxed) / f.len().max(1) as u32);
     crate::info!(
-        "native: {} frames in {:.1} s, ms median {:.2}, 95 % {:.2}, worst {:.2}; building after the flip {:.2}, in all {:.2} (order {:.2}: copies {:.2}, looks {:.2}, levels {:.2}; commands {:.2}); presenting {:.2}; last frame {} draws, {} dispatches, {} passes, {} waits (now {} levels of {} steps, {} of which may touch more than is known; the card's own {} a frame, {} of them for draws' arguments), {} lost; pipelines {} made ({} waited for, {} ms; {} joined, {} us each, {} without their parts ready; making them: modules {} ms, parts {} ms, {} variants translated in {} ms: {} for inputs, {} for targets, {} for counted draws), {} to translate; {} textures, {} of {} MiB of the card's, {} of {} in the game's buffers; told {} + {} KiB a frame at most ({} KiB over), {} KiB copied; the game holds {:?} MiB, texture pixels given back {:?} (MiB, pages touched again); decals recorded of all {:?}",
+        "native: {} frames in {:.1} s, ms median {:.2}, 95 % {:.2}, worst {:.2}; building after the flip {:.2}, in all {:.2} (order {:.2}: copies {:.2}, looks {:.2}, levels {:.2}; commands {:.2}); presenting {:.2}; last frame {} draws, {} dispatches, {} passes, {} waits (now {} levels of {} steps, {} of which may touch more than is known; the card's own {} a frame, {} of them for draws' arguments), {} lost; pipelines {} made ({} waited for, {} ms; {} joined, {} us each, {} without their parts ready; making them: modules {} ms, parts {} ms, {} variants translated in {} ms: {} for inputs, {} for targets, {} for counted draws), {} to translate; {} textures, {} of {} MiB of memory (on the card {}, where the system counts {}), {} of {} in the game's buffers; told {} + {} KiB a frame at most ({} KiB over), {} KiB copied; the game holds {:?} MiB, texture pixels given back {:?} (MiB, pages touched again); decals recorded of all {:?}",
         f.len(),
         (now - s.began).as_secs_f32(),
         at(0.5),
@@ -551,6 +551,8 @@ fn count(shown: Duration) {
         core().textures.len(),
         used >> 20,
         held >> 20,
+        core().g.video_memory_of().iter().step_by(2).sum::<u64>() >> 20,
+        core().g.video_memory().map_or(0, |x| x[1] >> 20),
         core().arena.used().0 >> 20,
         core().arena.used().1 >> 20,
         told.0[0] >> 10,

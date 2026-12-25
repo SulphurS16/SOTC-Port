@@ -311,7 +311,10 @@ pub fn start(title: Option<&str>) -> Result<(), String> {
     if !cold() {
         PREPARED.set((file, stamp)).ok();
     }
+    let counted = || g.video_memory().map_or(0, |x| x[1] >> 20);
+    let before = counted();
     memory::hold(core)?;
+    crate::info!("native: the system counts {before} MiB of the card's for this program before the game's memory is shown to it, {} after", counted());
     own::ready();
     // (`SOTC_NATIVE_DO="stall wait; arguments always"`: the renderer's test commands from the first frame on.)
     for l in std::env::var("SOTC_NATIVE_DO").unwrap_or_default().split(';').map(str::trim).filter(|l| !l.is_empty()) {
