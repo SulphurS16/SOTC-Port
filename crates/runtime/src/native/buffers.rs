@@ -57,6 +57,8 @@ pub fn on_card() {
     let mut l: Vec<_> = by.into_iter().collect();
     l.sort_by_key(|x| std::cmp::Reverse(x.1.1));
     let (used, held) = super::core().arena.used();
+    let r = super::core().g.recorders();
+    crate::info!("native: recordings: {} waiting to be used, {} with the card; beside our own things the driver has {} MiB of the card", r[0], r[1], super::core().g.beside().unwrap_or(0) >> 20);
     crate::info!("native: the game's buffers on the card: {} MiB of {} taken from it, by {} makers", used >> 20, held >> 20, l.len());
     let pieces: Vec<String> = [64u64 << 10, 256 << 10, 1 << 20, 2 << 20, 4 << 20].iter().map(|g| (g, super::core().arena.in_pieces(*g))).map(|(g, (_, b))| format!("{} KiB: {} MiB", g >> 10, b >> 20)).collect();
     if super::core().arena.spread() {

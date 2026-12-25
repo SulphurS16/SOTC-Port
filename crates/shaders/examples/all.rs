@@ -1,6 +1,8 @@
 //! Translates every different program of a pack and says what went wrong, by kind:
 //!   all <pack> [--write <folder>] [--only <text in the name>] [--slow] [--big] [--threads <n>] [--wishes]
 //! `--moves`: only the programs that move particles, in the edition that notes how far each went (`shaders::Variant::moves`).
+//! `--arrays <file>`: each program and the bytes of arrays every lane of it has for itself (the driver may set scratch memory aside for them, as much as the largest needs), written ones and
+//! tables that never change, a line each.
 //! `--hashes <file>`: each program and its translation's hash, a line each: which ones a change of the translator reaches (`diff` two of them).
 //! `--write` leaves each module as <hash>.spv (then tools/run/spvval.sh validates them) and an index.
 use shaders::{Options, Stage, Variant};
@@ -36,6 +38,30 @@ fn asks(w: &[u32]) -> bool {
     false
 }
 
+/// Bytes of arrays each lane has for itself: those that are written, tables.
+fn arrays(w: &[u32]) -> [u32; 2] {
+    let (mut size, mut value, mut points) = (HashMap::<u32, u32>::new(), HashMap::new(), HashMap::new());
+    let (mut out, mut i) = ([0; 2], 5);
+    while i < w.len() {
+        let (op, n) = (w[i] & 0xffff, (w[i] >> 16).max(1) as usize);
+        let o = &w[i..(i + n).min(w.len())];
+        match op {
+            21 | 22 => drop(size.insert(o[1], o[2] / 8)),
+            23 => drop(size.insert(o[1], size.get(&o[2]).unwrap_or(&4) * o[3])),
+            43 => drop(value.insert(o[2], o[3])),
+            28 => drop(size.insert(o[1], 1 << 31 | (size.get(&o[2]).unwrap_or(&4) & !(1 << 31)) * value.get(&o[3]).unwrap_or(&1))),
+            32 => drop(points.insert(o[1], o[3])),
+            59 if matches!(o[3], 6 | 7) => {
+                let b = points.get(&o[1]).and_then(|t| size.get(t)).copied().unwrap_or(0);
+                if b >> 31 != 0 { out[(o.len() > 4) as usize] += b & !(1 << 31); }
+            }
+            _ => {}
+        }
+        i += n;
+    }
+    out
+}
+
 fn main() {
     let a: Vec<String> = std::env::args().skip(1).collect();
     let opt = |n: &str| a.iter().position(|x| x == n).and_then(|i| a.get(i + 1)).cloned();
@@ -58,6 +84,7 @@ fn main() {
     // (`--slow`: each translation's time, the slowest told.)
     let times: Mutex<Vec<(f32, u64, usize)>> = Mutex::default();
     let hashes: Mutex<Vec<String>> = Mutex::default();
+    let own: Mutex<Vec<String>> = Mutex::default();
     let t0 = std::time::Instant::now();
     std::thread::scope(|s| {
         let threads = opt("--threads").and_then(|n| n.parse().ok()).unwrap_or(std::thread::available_parallelism().map_or(8, |n| n.get()));
@@ -72,6 +99,8 @@ fn main() {
                     Ok(x) => {
                         good.fetch_add(1, Ordering::Relaxed);
                         words.fetch_add(x.spirv.len(), Ordering::Relaxed);
+                        let b = arrays(&x.spirv);
+                        own.lock().unwrap().push(format!("{:6} {:6} {:?} {hash:016x} {name}", b[0], b[1], p.stage));
                         hashes.lock().unwrap().push(format!("{hash:016x} {:016x} {name}", pack::hash(&x.spirv)));
                         let mut c = counts.lock().unwrap();
                         for (n, on) in [("as a wave", x.wave), ("right only where 64 lanes run together", x.wave64), ("asking the other three pixels of their block on the way", asks(&x.spirv)), ("with subgroup operations", x.subgroups), ("without structured control flow", !x.structured), ("that write memory", x.writes_memory), ("pixel programs that write memory", x.writes_memory && x.stage == Stage::Pixel)] {
@@ -97,6 +126,11 @@ fn main() {
             });
         }
     });
+    if let Some(f) = opt("--arrays") {
+        let mut l = own.lock().unwrap().clone();
+        l.sort_by(|a, b| b.cmp(a));
+        std::fs::write(f, l.join("\n") + "\n").unwrap();
+    }
     if let Some(f) = opt("--hashes") {
         let mut l = hashes.lock().unwrap().clone();
         l.sort();

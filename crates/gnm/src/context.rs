@@ -7,7 +7,7 @@ use crate::Core;
 use crate::programs::{Key, NO_RECORD, Planned, Program};
 use crate::textures::Texture;
 use crate::tape::{About, Begun, Made, State, Step, Tape, What};
-use gpu::{Access, Buffer, Commands, Compare, Format, Load, Pipeline, RasterState, Rect, Region, StencilFace, Topology, Viewport};
+use gpu::{Access, Buffer, Commands, Compare, Format, FormatClass, Load, Pipeline, RasterState, Rect, Region, StencilFace, Topology, Viewport};
 use shaders::{How, Touch};
 use std::sync::Arc;
 
@@ -1191,7 +1191,7 @@ impl Context {
         let has_depth = self.key.depth != Format::NONE;
         let mut raster = self.raster;
         raster.depth_test &= has_depth;
-        raster.stencil &= has_depth;
+        raster.stencil &= self.key.depth.class() == FormatClass::DepthStencil;
         // (Tests: `GNM_DEPTH_OFF=<hash>,...` draws whose vertex program is one of these with a depth test that always passes (it
         // still writes where the draw writes depth: Vulkan writes depth only with the test on), no stencil test and no culling, to
         // see where their triangles land.)
@@ -1558,7 +1558,7 @@ impl Context {
         let has_depth = self.key.depth != Format::NONE;
         let mut raster = self.raster;
         raster.depth_test &= has_depth;
-        raster.stencil &= has_depth;
+        raster.stencil &= self.key.depth.class() == FormatClass::DepthStencil;
         let count = |s: usize| self.stages[s].program.map_or(0, |p| (p.registers as usize).max(1));
         let settled = [VERTEX, PIXEL].iter().all(|s| self.stages[*s].program.is_none_or(|p| p.settled()));
         Some((Prepared { pipeline: self.pipeline?, raster, indices: (self.index, self.wide), record, registers: [count(VERTEX), count(PIXEL)], user: [self.stages[VERTEX].user, self.stages[PIXEL].user] }, settled))
@@ -1897,7 +1897,8 @@ impl Context {
     /// Clears what is bound: all colour targets, depth, stencil.
     pub fn clear_bound(&mut self, color: Option<[f32; 4]>, depth: Option<f32>, stencil: Option<u8>) {
         let has_depth = self.depth.is_some();
-        let (depth, stencil) = (depth.filter(|_| has_depth), stencil.filter(|_| has_depth));
+        let has_stencil = self.depth.as_ref().is_some_and(|t| t.texture.format.class() == FormatClass::DepthStencil);
+        let (depth, stencil) = (depth.filter(|_| has_depth), stencil.filter(|_| has_stencil));
         if self.in_pass && !self.targets_changed && !self.wait {
             let l: Vec<_> = (0..8).filter_map(|i| Some((i as u32, clear_value(color?, self.colors[i].as_ref()?.format)?))).collect();
             if !l.is_empty() || depth.is_some() || stencil.is_some() {

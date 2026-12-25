@@ -132,6 +132,21 @@ fn swizzle(tr: &mut T, ins: &Inst) -> R<()> {
     tr.set_vreg(ins.vdst() as u32, r)
 }
 
+/// Whether all that a graphics program does with the group's memory is to put registers aside there: Sony's compiler has no other place for those it runs out of. Each lane has a word of its
+/// own in each row of 256 bytes, at four times its number, and the row stands in the instruction. Then such a place is as good as a register. (Until 2026-12-25 each lane had an array of 256
+/// words for them, in 143 pixel programs, people's and beasts' among them: NVIDIA's driver set 195 MiB of the card's memory aside for it on a 4090, and every access went there.)
+pub fn aside(code: &[Inst]) -> bool {
+    let made = |at: usize, reg: u16, name: &str, first: u16| super::shapes::writer(code, at, reg).filter(|&k| code[k].name() == name && code[k].src(0) == first);
+    // (By their encoding: 130 is the number two, 193 minus one, 128 zero.)
+    let own = |at: usize, reg: u16| {
+        let Some(k) = made(at, reg, "v_lshlrev_b32", 130) else { return false };
+        let Some(l) = made(k, code[k].src(1), "v_mbcnt_lo_u32_b32", 193) else { return false };
+        code[l].src(1) == 128 || made(l, code[l].src(1), "v_mbcnt_hi_u32_b32", 193).is_some_and(|h| code[h].src(1) == 128)
+    };
+    let l: Vec<usize> = (0..code.len()).filter(|&k| code[k].enc == gcn::Enc::Ds && code[k].op != 53).collect();
+    !l.is_empty() && l.iter().all(|&k| matches!(code[k].op, 13 | 54) && code[k].ds_offset0() == 0 && own(k, code[k].ds_addr() + 256))
+}
+
 /// Private-array index of LDS byte address `byte` for one lane: 256-byte
 /// rows (one dword per lane of a 64-lane wave) map to two entries each, the
 /// second for the odd dword (64-bit spills: slot k at k*512 + l*8). Distinct
@@ -176,6 +191,17 @@ pub fn ds(tr: &mut T, ins: &Inst) -> R<()> {
     let (r, w) = ds_access_kind(ins.op);
     tr.lds_access(r, w)?;
     let u = tr.t.u32;
+    if tr.aside {
+        let var = tr.slot(ins.ds_offset1());
+        let there = e(tr.b.load(u, None, var, None, []))?;
+        if ins.op == 54 {
+            return tr.set_vreg(ins.vdst() as u32, there);
+        }
+        let v = tr.vreg(ins.ds_data0() as u32)?;
+        let act = tr.active()?;
+        let v = e(tr.b.select(u, None, act, v, there))?;
+        return tr.b.store(var, v, None, []).map_err(|x| format!("{x:?}"));
+    }
     // Graphics stages use their LDS as per-lane scratch (the shader
     // compiler's VGPR spills: slot k of lane l at k*256 + l*4): a private
     // array per invocation, indexed by slot (see `lane_lds_index`).

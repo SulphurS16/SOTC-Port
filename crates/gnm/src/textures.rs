@@ -77,6 +77,12 @@ fn dropped(t: &sharp::Texture) -> u32 {
     (0..most.min(t.last_mip)).take_while(|n| side >> n >= 1024).count() as u32
 }
 
+/// Depth targets whose stencil nobody uses, though the engine has one beside every depth target: the shadows', the occluders', what keeps rain off. Its passes switch the stencil on there and
+/// let everything pass and stay as it is. A stencil doubles a depth image on the card: the sun's five maps take 80 MiB at 2048 points a side instead of 160, at 4096 320 instead of 640.
+fn no_stencil(name: &str) -> bool {
+    ["CascadedShadow", "SpotShadowArray", "RainBlocker", "OccluderDepth"].iter().any(|n| name.contains(n))
+}
+
 /// Pixels on their way (`Textures::upload_later`): the last one's number, those not done with their textures, those not begun.
 #[derive(Default)]
 struct Later {
@@ -304,7 +310,7 @@ impl Textures {
     /// A texture as its T# describes it, `layers` (faces counted) deep in memory. Returns its number; what belongs into the
     /// T#'s last word is `number_for`.
     pub fn make(&self, name: &str, t: sharp::Texture, layers: u32, use_: Use, beside: bool) -> Result<u32, String> {
-        let format = if use_ == Use::Depth { Format(20) } else { t.format().ok_or_else(|| format!("{name}: no format for {}/{}", t.data, t.number))? };
+        let format = if use_ == Use::Depth { if no_stencil(name) { Format::D32F } else { Format(20) } } else { t.format().ok_or_else(|| format!("{name}: no format for {}/{}", t.data, t.number))? };
         let block = format.is_block();
         // (Targets and what programs write are looked at in other formats of the same family too.)
         let made = if use_ == Use::File || format.srgb_pair().is_none() && format.family() == format { format } else { format.family() };

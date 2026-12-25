@@ -550,7 +550,8 @@ impl Programs {
         }));
         ALL.set(p).ok();
         let n = std::thread::available_parallelism().map_or(4, |n| n.get());
-        let helpers = (n * 3 / 4).clamp(1, 16);
+        // (`GNM_HELPERS=N`: so many, to try.)
+        let helpers = std::env::var("GNM_HELPERS").ok().and_then(|v| v.parse().ok()).unwrap_or(n * 3 / 4).clamp(1, 16);
         BUSY.store(helpers, Relaxed);
         for i in 0..helpers {
             std::thread::Builder::new()
@@ -1285,6 +1286,7 @@ impl Programs {
                     gpu::say(1, &format!("{}: its compute pipeline took {} ms to make ({} words{})", p.name, t.elapsed().as_millis(), n, if s.wave64 { ", 64 lanes" } else { "" }));
                 }
                 m.let_go();
+                self.g.told_beside(|| format!("the compute program {}", p.name));
                 r
             })
             .as_ref();
@@ -1684,6 +1686,7 @@ impl Programs {
         }
         self.made.fetch_add(1, Relaxed);
         let r = if self.g.caps.parts { self.join(&d, k.formats) } else { self.g.graphics(&d) };
+        self.g.told_beside(|| format!("the pipeline of {} with {}", v.name, p.map_or("no pixel program", |p| &p.name)));
         if r.is_ok() {
             self.kept(k);
         }

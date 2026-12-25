@@ -838,6 +838,23 @@ impl Gpu {
                 generated: made_gen,
             }));
             std::thread::Builder::new().name("cleaner".into()).spawn(move || g.cleaner()).map_err(|e| e.to_string())?;
+            // (`GPU_BESIDE_OURS=MIB`: said whenever the driver took so much more of the card, or less, for itself.)
+            if let Some(step) = std::env::var("GPU_BESIDE_OURS").ok().and_then(|v| v.parse::<i64>().ok()) {
+                std::thread::spawn(move || {
+                    let mut last = 0;
+                    loop {
+                        // (Asked twice: a block of ours may be on its way.)
+                        if let Some(a) = g.memory.beside().map(|b| b >> 20).filter(|b| (b - last).abs() >= step) {
+                            std::thread::sleep(std::time::Duration::from_millis(3));
+                            if let Some(b) = g.memory.beside().map(|b| b >> 20).filter(|b| (b - a).abs() < step) {
+                                gpu_log!(0, "beside our own things {b} MiB of the card are taken (before: {last}); {} pipelines made so far", pipeline::MADE.iter().map(|m| m.load(Relaxed)).sum::<u64>() / 2);
+                                last = b;
+                            }
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(4));
+                    }
+                });
+            }
             Ok(g)
         }
     }
@@ -907,6 +924,26 @@ impl Gpu {
     /// Bytes of video memory the system grants this program now, and how many it uses, as the system counts them; None where it doesn't say.
     pub fn video_memory(&self) -> Option<[u64; 2]> {
         self.memory.card_budget().map(|(granted, used)| [granted, used])
+    }
+
+    /// Bytes the system counts of the card's memory for this program beyond our own blocks: what the driver takes for itself.
+    pub fn beside(&self) -> Option<i64> {
+        self.memory.beside()
+    }
+    /// (`GPU_BESIDE_OURS=MIB`) `what` was just made: said if the driver took so much more of the card for itself meanwhile. With one thread making things (`GNM_HELPERS=1`) that names who
+    /// needs it.
+    pub fn told_beside(&self, what: impl Fn() -> String) {
+        static STEP: std::sync::OnceLock<i64> = std::sync::OnceLock::new();
+        static LAST: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+        let step = *STEP.get_or_init(|| std::env::var("GPU_BESIDE_OURS").ok().and_then(|v| v.parse().ok()).unwrap_or(0));
+        if step == 0 {
+            return;
+        }
+        let Some(b) = self.memory.beside().map(|b| b >> 20) else { return };
+        let last = LAST.swap(b, Relaxed);
+        if b >= last + step {
+            gpu_log!(0, "beside our own things {b} MiB of the card are taken after {} (before: {last})", what());
+        }
     }
 
     /// The number the next submission gets.

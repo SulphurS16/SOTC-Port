@@ -35,7 +35,7 @@ use rspirv::binary::Assemble;
 use rspirv::dr::{Builder, Operand};
 use rspirv::spirv::{self, BuiltIn, Capability, Decoration, ExecutionMode, ExecutionModel, StorageClass, Word};
 use gcn::DetMap as HashMap;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// A run of lane reads under way (`T::run_member`): its first-lane slot, which of the two sets of buffers it takes, and
 /// for each read so far the register it writes and, for `v_readlane_b32`, the variable holding the lane.
@@ -230,6 +230,9 @@ pub(crate) struct T<'a> {
     pub at_walked: bool,
     /// Per-invocation stand-in for the group memory of graphics stages (the compiler's register spills).
     pub lane_lds: Option<Word>,
+    /// A graphics program that only puts registers aside there (`lanes::aside`): a variable for each place, by its row.
+    pub aside: bool,
+    pub slots: BTreeMap<u32, Word>,
     pub lane_id: Option<Word>,
     pub sg_lane_var: Option<Word>,
     /// (vgpr, lane) slots written by v_writelane with constant lanes (SGPR spills).
@@ -497,6 +500,18 @@ impl<'a> T<'a> {
         let v = self.global_var(pt, StorageClass::Private);
         self.lane_lds = Some(v);
         v
+    }
+    /// The variable for a register put aside in a row of the group's memory (`aside`), zero at first.
+    pub fn slot(&mut self, row: u32) -> Word {
+        if let Some(v) = self.slots.get(&row) {
+            return *v;
+        }
+        let (pt, zero) = (self.b.type_pointer(None, StorageClass::Private, self.t.u32), self.u(0));
+        let id = self.b.id();
+        let inst = rspirv::dr::Instruction::new(spirv::Op::Variable, Some(pt), Some(id), vec![Operand::StorageClass(StorageClass::Private), Operand::IdRef(zero)]);
+        self.b.module_mut().types_global_values.push(inst);
+        self.slots.insert(row, id);
+        id
     }
     pub fn global_var(&mut self, ptr_ty: Word, sc: StorageClass) -> Word {
         let id = self.b.id();
@@ -1594,6 +1609,8 @@ fn translate_as(program: &Program, options: &Options, variant: &Variant, code: &
         walked: if spec.stage == Stage::Compute && n_local <= 64 { walked(code) } else { BTreeSet::new() },
         at_walked: false,
         lane_lds: None,
+        aside: spec.stage != Stage::Compute && lanes::aside(code),
+        slots: BTreeMap::new(),
         lane_id: None,
         sg_lane_var: None,
         lane_slots: HashMap::default(),
@@ -1892,6 +1909,23 @@ mod tests {
     }
     fn sop1(op: u32, d: u32, s: u32) -> u32 {
         0xBE80_0000 | d << 16 | op << 8 | s
+    }
+
+    /// Registers put aside in the group's memory: each lane at four times its number, the row in the instruction.
+    #[test]
+    fn registers_put_aside_are_known() {
+        let vop3 = |op: u32, d: u32, a: u32, b: u32| [0xD000_0000 | op << 17 | d, a | b << 9];
+        let (hi, lo) = (vop3(0x124, 5, 193, 128), 35 << 25 | 5 << 17 | 5 << 9 | 193u32);
+        let shift = |n: u32| 26 << 25 | 5 << 17 | 5 << 9 | n;
+        let ds = |op: u32, row: u32, d: u32| [0xD800_0000 | op << 18 | row << 8, 5 | 6 << 8 | d << 24];
+        let (w, r) = (ds(13, 0, 0), ds(54, 1, 7));
+        let code = gcn::decode_program(&[hi[0], hi[1], lo, shift(130), w[0], w[1], r[0], r[1], ENDPGM]).unwrap();
+        assert_eq!(code.iter().map(|i| i.name()).collect::<Vec<_>>()[..6], ["v_mbcnt_hi_u32_b32", "v_mbcnt_lo_u32_b32", "v_lshlrev_b32", "ds_write_b32", "ds_read_b32", "s_endpgm"]);
+        assert!(lanes::aside(&code));
+        // Another address, or none of it at all.
+        assert!(!lanes::aside(&gcn::decode_program(&[hi[0], hi[1], lo, shift(131), w[0], w[1], ENDPGM]).unwrap()));
+        assert!(!lanes::aside(&gcn::decode_program(&[lo, shift(130), w[0], w[1], ENDPGM]).unwrap()));
+        assert!(!lanes::aside(&gcn::decode_program(&[hi[0], hi[1], lo, shift(130), ENDPGM]).unwrap()));
     }
 
     #[test]

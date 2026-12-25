@@ -1254,7 +1254,9 @@ impl Frame {
         let begins: Vec<bool> = places.iter().enumerate().map(|(i, p)| new(*p) && !places[..i].iter().any(|q| q == p || matches!((q, p), (Place::First(_), Place::First(_))))).collect();
         let made: Vec<parking_lot::Mutex<Option<(Submission, Times)>>> = shares.iter().map(|_| Default::default()).collect();
         let queue = |i: usize| if let Place::Batch(_) = places[i] { Queue::Beside } else { Queue::Main };
-        core.crew.run(shares.len(), &|i| match if sorts[i].0 == Comes::Again { core.g.commands_again() } else { core.g.commands_on(queue(i)) } {
+        // (How much each share has in it: large and small recordings each take buffers of their kind.)
+        let steps = |i: usize| shares[i].iter().map(|p| match p { Part::Entries(_, r, _, _) => r.len(), Part::Steps(_, s) => s.len() * 3, _ => 0 }).sum::<usize>();
+        core.crew.run(shares.len(), &|i| match core.g.commands_for(queue(i), sorts[i].0 == Comes::Again, steps(i)) {
             Ok(mut c) => {
                 let mut times = trail::times(queue(i) == Queue::Beside);
                 if begins[i] {

@@ -153,6 +153,18 @@ impl Allocator {
         let i = (0..heaps.len()).filter(|&i| heaps[i].flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL)).max_by_key(|&i| heaps[i].size)?;
         self.heap_budget(i as u32)
     }
+    /// What the system counts of the card's largest heap for this program beyond our own blocks there, asked at once: what the driver takes for itself.
+    pub fn beside(&self) -> Option<i64> {
+        let (instance, pdev) = self.budget.as_ref()?;
+        let mut b = vk::PhysicalDeviceMemoryBudgetPropertiesEXT::default();
+        let mut p = vk::PhysicalDeviceMemoryProperties2::default().push_next(&mut b);
+        let heaps = self.props.memory_heaps_as_slice();
+        let i = (0..heaps.len()).filter(|&i| heaps[i].flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL)).max_by_key(|&i| heaps[i].size)?;
+        let ours: u64 = self.blocks.lock().iter().flatten().filter(|x| self.props.memory_types[x.ty as usize].heap_index as usize == i).map(|x| x.size).sum();
+        // SAFETY: a plain question about the device the extension was asked for on.
+        unsafe { instance.get_physical_device_memory_properties2(*pdev, &mut p) };
+        Some(b.heap_usage[i] as i64 - ours as i64)
+    }
     fn on_card(&self, ty: u32) -> bool {
         self.props.memory_heaps[self.props.memory_types[ty as usize].heap_index as usize].flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL)
     }
