@@ -438,6 +438,16 @@ impl Sets {
 /// (In the place of the inputs a pixel program misses, `Programs::variant`.)
 const POSITION: u32 = u32::MAX;
 /// No draw's.
+/// Says that a program can't be translated: an error, but for the three that count in the console's global data share. They belong to its makers' tools, the game never uses them, and
+/// a first start only comes past them because it has all programs made ahead.
+fn untranslated(name: &str, why: &str) {
+    if why.contains("global data share") {
+        gpu::say(0, &format!("{name}: left out, a tool's own ({why})"));
+    } else {
+        gpu::say(2, &format!("{name}: not translated: {why}"));
+    }
+}
+
 pub(crate) const NO_KEY: Key = Key { vertex: 0, pixel: 0, blend: [0; 8], mask: 0, colors: [Format::NONE; 8], depth: Format::NONE, topology: Topology::Triangles, lines: false, editions: [0; 2], probed: 0, record: [NO_RECORD; 2], formats: 0, alone: false };
 
 const PIXEL_PART: u8 = 0;
@@ -877,7 +887,7 @@ impl Programs {
         p.shader.get_or_init(|| self.translated(p)).as_ref()
     }
     fn translated(&self, p: &Program) -> Option<Shader> {
-        self.timed(p, &Variant::default(), "default").map_err(|e| gpu::say(2, &format!("{}: not translated: {e}", p.name))).ok().map(|x| x.0)
+        self.timed(p, &Variant::default(), "default").map_err(|e| untranslated(&p.name, &e)).ok().map(|x| x.0)
     }
     /// Keeps translations in that file between runs.
     pub fn keep_translations(&self, file: std::path::PathBuf) {
@@ -1235,7 +1245,7 @@ impl Programs {
                 let moves = if x.moves { crate::moves::HOW.get().map(|h| h.0) } else { None };
                 let v = if edition == 0 { Variant::default() } else { Variant { images: x.images.clone(), moves, ..Default::default() } };
                 let what = if edition == 0 { "default" } else if x.moves { "noting how far things go" } else { "with images" };
-                self.timed(p, &v, what).map_err(|e| gpu::say(2, &format!("{}: {e}", p.name))).ok().map(|x| x.1)
+                self.timed(p, &v, what).map_err(|e| untranslated(&p.name, &e)).ok().map(|x| x.1)
             })
             .as_ref()
     }
@@ -1244,7 +1254,7 @@ impl Programs {
     fn words(&self, p: &Program, v: &Variant) -> Option<Vec<u32>> {
         let v = self.whole_variant(p, v);
         let kept = self.translations.get().and_then(|k| k.words(k.key(&p.source, &v)?));
-        kept.or_else(|| p.source.translate(&self.options, &v).map_err(|e| gpu::say(2, &format!("{}: {e}", p.name))).ok().map(|s| s.spirv))
+        kept.or_else(|| p.source.translate(&self.options, &v).map_err(|e| untranslated(&p.name, &e)).ok().map(|s| s.spirv))
     }
     fn whole_variant(&self, p: &Program, v: &Variant) -> Variant {
         Variant { unasked: self.options.wishes && self.unasked.read().contains(&p.code), ..v.clone() }
