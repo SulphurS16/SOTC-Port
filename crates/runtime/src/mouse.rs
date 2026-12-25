@@ -220,7 +220,8 @@ pub fn pad(rx: &mut u8, ry: &mut u8) {
     };
     // (Mostly vertical motion still deflects the stick sideways a little:
     // either axis alone would do, both keep the direction.)
-    *rx = deflect(dx);
+    // (The game turns the sticks round in a mirrored world, after this.)
+    *rx = deflect(if mirrored() { -dx } else { dx });
     *ry = deflect(dy);
     STAND_IN.store(true, Ordering::Release);
 }
@@ -230,9 +231,22 @@ pub fn camera_patch_enabled() -> bool {
     std::env::var("SOTC_MOUSE_CAMERA").map(|v| v.trim() != "0").unwrap_or(true)
 }
 
-/// Adds a turn (radians; yaw right positive, pitch down positive) for the
+/// Whether the world is shown mirrored (New Game+'s Mirrored World). The game turns the finished picture round and both sticks with it (0xa2c076), as it reads the pad; the mouse, which
+/// goes past the pad, has to be turned here.
+pub fn mirrored() -> bool {
+    const MIRROR_WORLD: u64 = 0x2DFD1D0;
+    let b = crate::title_patches::eboot();
+    // SAFETY: the game's own setting: its value lies where +0x60 of it leads (0 until the game has made it).
+    b != 0 && unsafe {
+        let p = rd::<u64>(b + MIRROR_WORLD + 0x60);
+        p > 0x10000 && rd::<u8>(p) != 0
+    }
+}
+
+/// Adds a turn (radians; yaw right positive, pitch down positive, as the picture is seen) for the
 /// cameras' next steps.
 pub fn add_turn(yaw: f32, pitch: f32) {
+    let yaw = if mirrored() { -yaw } else { yaw };
     let d = [yaw, pitch].map(|v| (v / UNIT).round() as i32);
     if d != [0; 2] {
         GIVEN.lock().give(d, crate::log::elapsed_ms());
