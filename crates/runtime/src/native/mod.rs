@@ -74,6 +74,16 @@ pub fn menu_point(x: f32, y: f32) -> (f32, f32) {
     hud::point(x, y)
 }
 
+/// How large the menus are, in percent of the game's.
+pub fn menu_size() -> u32 {
+    hud::MENUS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// How many of their units the picture is high.
+pub fn menu_units() -> f32 {
+    hud::units(menu_size()) as f32
+}
+
 /// Texture filtering at an angle by the player's choice (0: as the game asks).
 pub fn texture_filtering(n: u32) {
     if let Some(Err(e)) = CORE.get().map(|c| c.g.least_anisotropy(n)) {

@@ -86,7 +86,7 @@ fn safe() -> f32 {
     1.0 - 0.02 * EDGES.load(Relaxed).min(20) as f32
 }
 
-fn units(percent: u32) -> u32 {
+pub(super) fn units(percent: u32) -> u32 {
     (108000.0 / percent.clamp(25, 400) as f32).round() as u32
 }
 

@@ -38,6 +38,7 @@ own! {
     map_input(also): 0x4b4c20, fn(u64, u64) -> u32, map_input;
     picture_input(also): 0x4f25e0, fn(u64, u64) -> u64, picture_input;
     text(also): 0x23a220, fn(f32, u64, u64, u64, u64, u64, u64), text;
+    lay(also): 0x323da0, fn(u64, u64, u64, u64), lay;
 }
 
 /// Grids drawn lately: in which of the menus' passes, and when. (All that are shown are drawn once a pass, one a frame; a PC with too much to do takes a fifth of a second for one.)
@@ -171,7 +172,8 @@ pub fn hover(cx: f32, cy: f32) -> Option<Hover> {
         let Some(first) = rows.first().map(|r| r.2) else { continue };
         let apart = rows.windows(2).map(|w| w[1].2 - w[0].2).filter(|d| *d > 12.0).fold(f32::INFINITY, f32::min);
         let row_h = if apart < 400.0 { apart } else { rows.iter().map(|r| r.1.3).fold(45.0, f32::max) };
-        let (top, bottom) = (first + scroll - 1.0, first + scroll + row_h * (ROWS_IN_VIEW - 1.0) + 1.0);
+        let in_view = read::<u64>(grid + 0xA0).and_then(|m| Some((read::<u8>(m + 0xCC)?, read::<f32>(m + 0xD0)?))).filter(|m| m.0 != 0 && m.1 < 495.0).map_or(ROWS_IN_VIEW, |m| (m.1 / row_h).floor());
+        let (top, bottom) = (first + scroll - 1.0, first + scroll + row_h * (in_view - 1.0) + 1.0);
         let Some(y) = rows.iter().rev().map(|r| r.2).find(|y| y - row_h / 2.0 <= cy).filter(|y| *y >= top && *y <= bottom) else { continue };
         let end = rows.iter().map(|r| r.2).find(|n| *n > y + 4.0).map_or(y + row_h / 2.0, |n| n - row_h / 2.0);
         if cy > end { continue }
@@ -378,6 +380,38 @@ unsafe fn sound(this: u64, at: u64, st: &[u64; 9]) {
         }
     }
 }
+/// How high lists were made to be at most, by what they were made from, and what they got from us instead.
+static LIMITS: Mutex<Vec<(u64, f32, f32)>> = Mutex::new(Vec::new());
+/// How high a list may be, made for `most` units, in menus of that size (percent): what a title above it and the lines with buttons below it leave of the picture, which is fewer units high
+/// the larger the menus are.
+fn room(most: f32, percent: u32) -> f32 {
+    let left = 1080.0 * 100.0 / percent.max(50) as f32 - 300.0;
+    if left >= most { most } else { most.min((left / 45.0).floor().max(5.0) * 45.0) }
+}
+/// In front of a grid laying out its rows: one that scrolls shows no more of them than there is room for.
+extern "sysv64" fn lay(grid: u64, root: u64, from: u64, to: u64) {
+    let Some(own) = own::lay() else { return };
+    // SAFETY: what the grid was made from, on the thread that lays it out: +0xCC it is as high as its rows, +0xD0 but at most that, +0xE8 its rows lie one below the other.
+    unsafe {
+        let made: u64 = rd(grid + 0xA0);
+        if rd::<u8>(made + 0xCC) != 0 && rd::<i32>(made + 0xE8) == 0 {
+            let now: f32 = rd(made + 0xD0);
+            let mut l = LIMITS.lock();
+            let most = l.iter().find(|x| x.0 == made && x.2 == now).map_or(now, |x| x.1);
+            let want = room(most, crate::native::menu_size());
+            if (200.0..2000.0).contains(&most) && want != now {
+                l.retain(|x| x.0 != made);
+                if l.len() > 256 {
+                    l.clear();
+                }
+                l.push((made, most, want));
+                wr(made + 0xD0, want);
+            }
+        }
+    }
+    own(grid, root, from, to)
+}
+
 /// In front of a grid's own step: the item the pointer came to is selected at once.
 extern "sysv64" fn grid_input(grid: u64, ctx: u64) -> i32 {
     let Some(own) = own::grid_input() else { return 0 };
@@ -651,7 +685,8 @@ extern "sysv64" fn text(scale: f32, canvas: u64, place: u64, colour: u64, what: 
             if LOOKED.load(Relaxed) {
                 let mut l = PAINTED.lock();
                 let (x, y): (f32, f32) = rd(place);
-                let line = format!("{x:.0} {y:.0} {}", String::from_utf8_lossy(t));
+                let ((w, h), marks): ((f32, f32), u32) = (rd(layout + 0x2C), rd(layout + 8));
+                let line = format!("{:?} in {w:.0} x {h:.0}, marks {marks:x}", format!("{x:.0} {y:.0} {}", String::from_utf8_lossy(t)));
                 if l.len() < 80 && !l.contains(&line) {
                     l.push(line);
                 }
@@ -673,9 +708,19 @@ extern "sysv64" fn text(scale: f32, canvas: u64, place: u64, colour: u64, what: 
             }
         }
     }
+    // SAFETY: as above; the title reads the place, where to is ours for as long as the call takes.
+    let at = unsafe { kept_in(rd(place), rd(layout + 0x2C), crate::native::menu_units()) };
+    let place = at.as_ref().map_or(place, |p| std::ptr::from_ref(p) as u64);
     if let Some(own) = own::text() {
         own(scale, canvas, place, colour, what, font, layout);
     }
+}
+/// Where the help line of the settings' pages goes instead, in a picture `high` units high: it hangs below the paper in the middle, and large menus have nothing below that. (Known by what it
+/// lies in, as wide as the picture and 300 high; only while a list is shown: other texts, the credits' for one, come from below on their own.)
+fn kept_in(at: (f32, f32), size: (f32, f32), high: f32) -> Option<[f32; 2]> {
+    let lowest = high - 60.0;
+    let help = size.1 == 300.0 && size.0 > high && at.1 > lowest && at.1 < high + 200.0;
+    (help && shown().iter().any(|g| read::<i32>(g + 0x190).is_some_and(|s| s >= 0))).then_some([at.0, lowest])
 }
 
 /// Which entry of each menu shown now is marked (control `pointer ?`, for `tools/run/rows.py`): `38:5` for the sixth of 38; the map's or a picture's place and size.
@@ -720,7 +765,7 @@ pub fn tree() -> String {
     out.push_str(&format!("\n bars: {:?}", BARS.lock().iter().map(|b| b.1).collect::<Vec<_>>()));
     LOOKED.store(true, Relaxed);
     for l in std::mem::take(&mut *PAINTED.lock()) {
-        out.push_str(&format!("\n text: {l:?}"));
+        out.push_str(&format!("\n text: {l}"));
     }
     for h in HINTS.lock().iter().filter(|h| h.pass + 1 >= PASS.load(Relaxed)) {
         out.push_str(&format!("\n hint: {:?} {:?} {:?}", h.at, h.pictures, h.says));
@@ -738,6 +783,14 @@ pub fn clear() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn long_lists_stay_in_the_picture() {
+        assert_eq!(room(500.0, 100), 500.0);
+        assert_eq!(room(500.0, 130), 500.0);
+        assert_eq!(room(500.0, 150), 405.0);
+        assert_eq!(room(320.0, 150), 320.0);
+    }
 
     #[test]
     fn a_line_says_which_buttons_it_names() {
