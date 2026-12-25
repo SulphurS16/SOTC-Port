@@ -2,7 +2,7 @@
 //! window of its own among the game's addresses (`space`), so programs find it as they find the rest.
 
 use crate::space::Space;
-use gpu::{Access, Buffer, Commands, Gpu};
+use gpu::{Access, Buffer, Commands, Gpu, Parts};
 use parking_lot::{Mutex, RwLock, RwLockReadGuard};
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
@@ -39,6 +39,8 @@ struct Blocks {
     gone: VecDeque<(u64, u64)>,
     frame: u64,
     used: u64,
+    /// For each stretch what sees to its memory, where only what is taken has any.
+    parts: Vec<Option<Arc<Parts>>>,
 }
 
 impl Blocks {
@@ -76,6 +78,8 @@ pub(crate) enum Work {
 
 pub struct Arena {
     g: &'static Gpu,
+    /// Only what is taken has memory behind it (`Gpu::spread`): for cards with little.
+    spread: bool,
     /// For everything, for indices.
     blocks: [Mutex<Blocks>; 2],
     /// The piece of staging memory in use and how far it is.
@@ -84,15 +88,36 @@ pub struct Arena {
     kept: RwLock<Kept>,
 }
 
+/// Shows the card a stretch of memory at `base`: whole, or (`spread`, where the device can) with memory only behind what is asked for later.
+pub fn stretch(g: &'static Gpu, space: &Space, base: u64, bytes: u64, twin: crate::space::Twin, spread: bool) -> Result<Option<Arc<Parts>>, String> {
+    if spread {
+        match g.spread(bytes) {
+            Ok(b) => {
+                space.add(base, b, twin);
+                return Ok(space.find(base).map(|(b, _)| g.parts(b)));
+            }
+            Err(e) => gpu::say(1, &format!("memory for the game's buffers comes in whole stretches: {e}")),
+        }
+    }
+    space.add(base, g.buffer(bytes)?, twin);
+    Ok(None)
+}
+
 impl Arena {
-    pub fn new(g: &'static Gpu) -> Arena {
+    pub fn new(g: &'static Gpu, spread: bool) -> Arena {
         Arena {
             g,
+            spread,
             blocks: [(FIRST, WINDOWS - INDICES), (FIRST + WINDOWS - INDICES, INDICES)].map(|(first, windows)| Mutex::new(Blocks { first, windows, ..Default::default() })),
             staging: Mutex::new(None),
             waiting: Mutex::default(),
             kept: RwLock::default(),
         }
+    }
+
+    /// Whether only what is taken has memory behind it.
+    pub fn spread(&self) -> bool {
+        self.spread
     }
 
     pub fn has(&self, address: u64) -> bool {
@@ -121,8 +146,8 @@ impl Arena {
                     return None;
                 }
                 let base = (b.first + b.stretches) << 32;
-                match self.g.buffer(STRETCH) {
-                    Ok(x) => space.add(base, x, crate::space::Twin::No),
+                match stretch(self.g, space, base, STRETCH, crate::space::Twin::No, self.spread) {
+                    Ok(p) => b.parts.push(p),
                     Err(e) => {
                         gpu::say(1, &format!("no more video memory for the game's buffers: {e}"));
                         return None;
@@ -139,6 +164,16 @@ impl Arena {
         }
         b.taken.insert(at, n);
         b.used += n;
+        let parts = b.parts[((at >> 32) - b.first) as usize].clone();
+        drop(b);
+        if let Some(p) = parts {
+            let o = at as u32 as u64;
+            if let Err(e) = p.back(o, o + n) {
+                gpu::say(1, &format!("no more video memory for the game's buffers: {e}"));
+                self.blocks[part].lock().give(at);
+                return None;
+            }
+        }
         Some(at)
     }
 
@@ -155,6 +190,10 @@ impl Arena {
             b.frame += 1;
             while b.gone.front().is_some_and(|x| x.0 + KEPT <= b.frame) {
                 let a = b.gone.pop_front().unwrap().1;
+                if let (Some(n), Some(Some(p))) = (b.taken.get(&a), b.parts.get(((a >> 32) - b.first) as usize)) {
+                    let o = a as u32 as u64;
+                    p.let_go(o, o + n);
+                }
                 b.give(a);
                 self.kept.write().remove(&a);
             }
@@ -163,7 +202,18 @@ impl Arena {
 
     /// Bytes in use, and taken from the card.
     pub fn used(&self) -> (u64, u64) {
-        self.blocks.iter().map(|b| b.lock()).fold((0, 0), |s, b| (s.0 + b.used, s.1 + b.stretches * STRETCH))
+        self.blocks.iter().map(|b| b.lock()).fold((0, 0), |s, b| (s.0 + b.used, s.1 + b.parts.iter().map(|p| p.as_ref().map_or(STRETCH, |p| p.held())).sum::<u64>()))
+    }
+
+    /// How many blocks there are, and the memory they would need if only pieces of so many bytes that hold some of one had any.
+    pub fn in_pieces(&self, grain: u64) -> (usize, u64) {
+        let (mut n, mut pieces) = (0, std::collections::HashSet::new());
+        for b in &self.blocks {
+            let b = b.lock();
+            n += b.taken.len();
+            b.taken.iter().for_each(|(a, l)| pieces.extend(a / grain..(a + l).div_ceil(grain)));
+        }
+        (n, pieces.len() as u64 * grain)
     }
 
     /// Fills a block with data that never changes, before the next lists.
@@ -231,6 +281,18 @@ impl Arena {
         }
         c.buffers(Access::All, Access::CopyTo);
         c.barriers();
+        // (Zeros first: what is laid over them comes behind.)
+        for w in l {
+            if let Work::Zero { to, n } = w
+                && let Some((b, o)) = space.find(*to)
+            {
+                c.fill_buffer(b, o, *n, 0);
+            }
+        }
+        if l.iter().any(|w| matches!(w, Work::Zero { .. })) {
+            c.buffers(Access::CopyTo, Access::CopyTo);
+            c.barriers();
+        }
         for w in l {
             match w {
                 Work::Copy { from, at, to, n } => {
@@ -238,11 +300,7 @@ impl Arena {
                         c.copy_buffer(from, *at, b, o, *n);
                     }
                 }
-                Work::Zero { to, n } => {
-                    if let Some((b, o)) = space.find(*to) {
-                        c.fill_buffer(b, o, *n, 0);
-                    }
-                }
+                Work::Zero { .. } => {}
             }
         }
         c.buffers(Access::CopyTo, Access::Work);

@@ -609,7 +609,6 @@ impl GRwLock {
 /// sema_wake`; 0: every waiter wakes and races for the count).
 pub struct GSema {
     magic: u64,
-    name: String,
     st: Mutex<SemaState>,
     max: i32,
 }
@@ -971,7 +970,7 @@ sysv! {
     fn sceKernelCreateSema(out: *mut u64, name: *const u8, attr: u32, init: i32, max: i32, opt: u64) -> i32 {
         if out.is_null() || init < 0 || max <= 0 || init > max { return sce(EINVAL); }
         let st = Mutex::new(SemaState { count: init, waiters: std::collections::VecDeque::new() });
-        let s: &'static GSema = Box::leak(Box::new(GSema { magic: SEMA_MAGIC, name: cstr(name).to_string(), st, max }));
+        let s: &'static GSema = Box::leak(Box::new(GSema { magic: SEMA_MAGIC, st, max }));
         *out = s as *const _ as u64;
         0
     }

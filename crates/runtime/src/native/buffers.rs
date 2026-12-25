@@ -47,6 +47,28 @@ pub fn makers() {
     }
 }
 
+/// The buffers in video memory by who made them: how many, how much, the largest (`native memory`).
+pub fn on_card() {
+    let mut by: BTreeMap<(u32, u32), (u64, u64, u64)> = BTreeMap::new();
+    for (from, flags, bytes) in MOVED.lock().values() {
+        let x = by.entry((*from, *flags)).or_default();
+        *x = (x.0 + 1, x.1 + *bytes as u64, x.2.max(*bytes as u64));
+    }
+    let mut l: Vec<_> = by.into_iter().collect();
+    l.sort_by_key(|x| std::cmp::Reverse(x.1.1));
+    let (used, held) = super::core().arena.used();
+    crate::info!("native: the game's buffers on the card: {} MiB of {} taken from it, by {} makers", used >> 20, held >> 20, l.len());
+    let pieces: Vec<String> = [64u64 << 10, 256 << 10, 1 << 20, 2 << 20, 4 << 20].iter().map(|g| (g, super::core().arena.in_pieces(*g))).map(|(g, (_, b))| format!("{} KiB: {} MiB", g >> 10, b >> 20)).collect();
+    if super::core().arena.spread() {
+        let b = gnm::gpu::BOUND.each_ref().map(|c| c.load(std::sync::atomic::Ordering::Relaxed));
+        crate::info!("native:   memory only behind what is in use: asked for {} times, {} us each, {} at most", b[0], b[1] / b[0].max(1), b[2]);
+    }
+    crate::info!("native:   {} blocks; with memory only behind pieces that hold some of one, {}", super::core().arena.in_pieces(1 << 20).0, pieces.join(", "));
+    for ((from, flags), (n, all, most)) in l.iter().take(30) {
+        crate::info!("native:   maker +{from:#x} flags {flags:#x}: {n} buffers, {:.1} MiB in all, the largest {} KiB", *all as f64 / 1048576.0, most >> 10);
+    }
+}
+
 /// Who lays buffers over arrays that the card goes on writing: the world's sections (bounds and states of their instances,
 /// arguments of their draws), which keep one memory under several buffers. The card gets a copy of each array; the engine's
 /// own pointers stay what they are.

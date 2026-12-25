@@ -39,6 +39,7 @@ pub fn probe(core: &Core, name: &str, at: Vec<(u32, Option<u16>)>, lanes: Vec<(u
     // SAFETY: the probes' buffer, mapped.
     unsafe { std::ptr::write_bytes(core.space.probes.ptr(), 0, core.space.probes.size as usize) };
     let on = !name.is_empty();
+    TURN.fetch_add(on as u8, std::sync::atomic::Ordering::Relaxed);
     *PROBE.lock() = on.then(|| &*Box::leak(Box::new(Probe { name: name.to_string(), at, lanes, sets, pipeline: Default::default(), vertex: Default::default() })));
     PROBING.store(on, Release);
 }
@@ -49,6 +50,11 @@ pub fn probed(core: &Core, p: &crate::programs::Program) -> Option<&'static gpu:
         return None;
     }
     x.pipeline.get_or_init(|| core.programs.with_probes(p, &x.at, &x.lanes, &x.sets).map_err(|e| gpu::say(2, &format!("probes: {e}"))).ok()).as_ref()
+}
+static TURN: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+/// Which probe it is, of 64.
+pub fn turn() -> u8 {
+    TURN.load(std::sync::atomic::Ordering::Relaxed) % 64
 }
 /// Whether a vertex program is probed now (its draws then get pipelines of their own: `Key::again` bit 2).
 pub fn vertex_probing(p: &crate::programs::Program) -> bool {

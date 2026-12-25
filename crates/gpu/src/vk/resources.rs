@@ -61,7 +61,7 @@ pub struct Slots {
 }
 
 pub struct Buffer {
-    gpu: &'static Gpu,
+    pub(super) gpu: &'static Gpu,
     pub(crate) raw: vk::Buffer,
     memory: Memory,
     pub size: u64,
@@ -387,7 +387,7 @@ impl Gpu {
     }
 
     /// (Every queue uses every buffer and image, in whatever order their work gives.)
-    fn buffer_info(&self) -> vk::BufferCreateInfo<'_> {
+    pub(super) fn buffer_info(&self) -> vk::BufferCreateInfo<'_> {
         let i = vk::BufferCreateInfo::default();
         if self.sharing.len() > 1 { i.sharing_mode(vk::SharingMode::CONCURRENT).queue_family_indices(&self.sharing) } else { i }
     }
@@ -405,7 +405,7 @@ impl Gpu {
         self.buffer_for(size, kind, usage)
     }
     /// Triangles and places of trees may lie in any buffer.
-    fn for_trees(&self) -> vk::BufferUsageFlags {
+    pub(super) fn for_trees(&self) -> vk::BufferUsageFlags {
         if self.caps.rays { vk::BufferUsageFlags::ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_KHR } else { vk::BufferUsageFlags::empty() }
     }
     /// What a tree lies in.

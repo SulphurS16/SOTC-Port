@@ -452,6 +452,11 @@ pub fn control(line: &str) {
         }
         // Who makes the buffers that stay in the processor's memory.
         Some("makers") => super::buffers::makers(),
+        // Who holds the memory the card sees: the engine's heaps, the makers of its buffers on the card. (Images: `files all`.)
+        Some("memory") => {
+            super::memory::whose();
+            super::buffers::on_card();
+        }
         // far: what of the processor's memory draws and dispatches lead the card to, by who allocated it (with SOTC_FAR=1).
         Some("far") => super::far::look(),
         _ => crate::warn!("native: look NAME [level] [layer] | list [NAME] | watch HASH [runs] [words] | trace | times"),

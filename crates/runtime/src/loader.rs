@@ -395,7 +395,7 @@ pub fn finalize(m: &LoadedModule) -> Result<PatchStats, String> {
     let (img, tramp) = image.split_at_mut(m.image_size as usize);
     let ranges = match m.eh_frame_hdr {
         Some((hdr, _)) => {
-            let view = crate::ehframe::Image { base: m.base, bytes: unsafe { std::slice::from_raw_parts(m.base as *const u8, m.image_size as usize) } };
+            let view = crate::ehframe::Image { bytes: unsafe { std::slice::from_raw_parts(m.base as *const u8, m.image_size as usize) } };
             crate::ehframe::function_ranges(&view, hdr - m.base).map_err(|e| format!("{}: eh_frame: {e}", m.name))?
         }
         None => Vec::new(),

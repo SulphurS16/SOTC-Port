@@ -11,18 +11,20 @@ mod query;
 mod rays;
 mod resources;
 mod rest;
+mod spread;
 mod swapchain;
 
 pub use commands::{Commands, Pass, Submission};
 pub use generated::{ENTRY as GENERATED_ENTRY, Set as GeneratedSet};
 pub use latency::{Latency, Mark, Sleep, Timing};
-pub use memory::{BUDGET, MappedRange, Memory};
+pub use memory::{BUDGET, MappedRange, Memory, SPARING};
 pub use pipeline::{Module, Part, Pipeline};
 pub use query::{Numbers, Query};
 pub use rays::{Build, Tree, TreeBuild, TreeSize, Triangles};
 /// What one piece of work on the device signals and another waits for.
 pub type Semaphore = vk::Semaphore;
 pub use resources::{Buffer, GLOBALS_BYTES, Image, Slots, View};
+pub use spread::{BOUND, PIECE, Parts};
 pub use swapchain::{Next, Present, Presented, Surface, Swapchain};
 
 use crate::{Caps, Queue, gpu_log};
@@ -86,6 +88,9 @@ pub struct Gpu {
     pub(crate) fault: fault::Fault,
     /// Buffers may have nothing behind them, and reads there give zeros.
     pub(crate) sparse: bool,
+    /// Puts memory behind them, beside all other work; None: the first queue does.
+    pub(crate) binder: Option<Mutex<vk::Queue>>,
+    pub(crate) spreads: Mutex<Vec<std::sync::Arc<Parts>>>,
     /// Compiled pipelines kept by the port (`binary`), where the device can.
     pub(crate) binaries: Option<binary::Binaries>,
     pub(crate) guard: crate::guard::Guard,
@@ -621,7 +626,12 @@ impl Gpu {
             let copies = beside.and_then(|_| of(vk::QueueFlags::TRANSFER, vk::QueueFlags::GRAPHICS | vk::QueueFlags::COMPUTE)).filter(|_| !without("copies"));
             let sharing: Vec<u32> = [Some(family), beside.filter(|f| *f != family), copies].into_iter().flatten().collect();
             let two = beside == Some(family);
-            let queues: Vec<_> = sharing.iter().map(|&f| vk::DeviceQueueCreateInfo::default().queue_family_index(f).queue_priorities(&prio[..1 + (two && f == family) as usize])).collect();
+            // (What stands behind buffers with empty parts is changed on a queue of its own where there is one, the plainest: on the drawing's it waits for the drawing. It touches nothing the
+            // buffers hold, so its family needn't share them.)
+            let binds = |q: &vk::QueueFamilyProperties| q.queue_flags.contains(vk::QueueFlags::SPARSE_BINDING) && !q.queue_flags.contains(vk::QueueFlags::GRAPHICS);
+            let binder = all.iter().enumerate().filter(|(i, q)| sparse && binds(q) && !sharing.contains(&(*i as u32))).min_by_key(|x| x.1.queue_flags.as_raw().count_ones()).map(|x| x.0 as u32);
+            let mut queues: Vec<_> = sharing.iter().map(|&f| vk::DeviceQueueCreateInfo::default().queue_family_index(f).queue_priorities(&prio[..1 + (two && f == family) as usize])).collect();
+            queues.extend(binder.map(|f| vk::DeviceQueueCreateInfo::default().queue_family_index(f).queue_priorities(&prio[..1])));
             let mut info = vk::DeviceCreateInfo::default().queue_create_infos(if offline { &[] } else { &queues }).enabled_features(&want).push_next(&mut w11).push_next(&mut w12).push_next(&mut w13);
             if robust {
                 names.push(ash::ext::robustness2::NAME.as_ptr());
@@ -781,6 +791,7 @@ impl Gpu {
             let yes = |b: bool| if b { "yes" } else { "no" };
             gpu_log!(0, "numbered presents {}, waiting until shown {}, Reflex {}, the device's clock {}", yes(caps.ids), yes(caps.present_wait), yes(caps.reflex), yes(caps.clocks));
             let clocks = clock_name.map(|n| if n == khr::calibrated_timestamps::NAME { latency::Clocks::Khr(khr::calibrated_timestamps::Device::new(&instance, &dev)) } else { latency::Clocks::Ext(ash::ext::calibrated_timestamps::Device::new(&instance, &dev)) });
+            let dev_queue = { let dev = dev.clone(); move |f| dev.get_device_queue(f, 0) };
             let g: &'static Gpu = Box::leak(Box::new(Gpu {
                 waits: caps.present_wait.then(|| khr::present_wait::Device::new(&instance, &dev)),
                 latency: caps.reflex.then(|| ash::nv::low_latency2::Device::new(&instance, &dev)),
@@ -820,6 +831,8 @@ impl Gpu {
                 clean: (Mutex::new(false), Condvar::new()),
                 fault,
                 sparse,
+                binder: binder.filter(|_| !offline).map(|f| Mutex::new(dev_queue(f))),
+                spreads: Mutex::default(),
                 binaries,
                 guard,
                 generated: made_gen,
@@ -987,6 +1000,7 @@ impl Gpu {
     /// The cleaner, a thread of its own: both freeing things and making a recording ready to be used again can take longer than
     /// the threads that draw have.
     fn cleaner(&'static self) {
+        let mut looked = std::time::Instant::now();
         loop {
             {
                 let mut g = self.clean.0.lock();
@@ -997,6 +1011,12 @@ impl Gpu {
             self.make_ready();
             self.free_garbage();
             self.memory.tidy(&self.dev);
+            let spreads = self.spreads.lock().clone();
+            if !spreads.is_empty() && looked.elapsed().as_millis() >= 100 {
+                looked = std::time::Instant::now();
+                let tight = self.memory.card_budget().is_some_and(|(budget, used)| used > budget / 100 * 70);
+                spreads.iter().for_each(|p| p.tidy(tight));
+            }
         }
     }
 

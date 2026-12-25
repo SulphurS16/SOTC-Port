@@ -265,7 +265,6 @@ pub fn trace_ret<T: ArgFmt>(name: &str, r: &T) {
 pub struct Export {
     pub addr: u64,
     pub name: String,
-    pub is_data: bool,
 }
 
 #[derive(Default)]
@@ -279,26 +278,26 @@ impl Registry {
         self.by_lib
             .entry(lib.to_string())
             .or_default()
-            .insert(nid, Export { addr, name: name.to_string(), is_data: false });
+            .insert(nid, Export { addr, name: name.to_string() });
     }
     pub fn func_nid(&mut self, lib: &str, nid: &str, label: &str, addr: u64) {
         self.by_lib
             .entry(lib.to_string())
             .or_default()
-            .insert(nid.to_string(), Export { addr, name: label.to_string(), is_data: false });
+            .insert(nid.to_string(), Export { addr, name: label.to_string() });
     }
     pub fn data_nid(&mut self, lib: &str, nid: &str, label: &str, addr: u64) {
         self.by_lib
             .entry(lib.to_string())
             .or_default()
-            .insert(nid.to_string(), Export { addr, name: label.to_string(), is_data: true });
+            .insert(nid.to_string(), Export { addr, name: label.to_string() });
     }
     pub fn data(&mut self, lib: &str, name: &str, addr: u64) {
         let nid = sce_elf::nid::nid_for_name(name);
         self.by_lib
             .entry(lib.to_string())
             .or_default()
-            .insert(nid, Export { addr, name: name.to_string(), is_data: true });
+            .insert(nid, Export { addr, name: name.to_string() });
     }
 
     /// Libraries exported by the same PS4 module share one HLE table.

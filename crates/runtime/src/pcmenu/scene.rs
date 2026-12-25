@@ -2,7 +2,7 @@
 //! objects: the Settings list gets an entry cloned from Display's, each PC page is a
 //! clone of the Game page (its frame, title, cursor, scroll bar, tooltip area and
 //! legend) holding rows cloned from the title's rows -- Show Tutorials for a value
-//! cycled with left/right, Motion Blur for a slider, Display Filter for a row that
+//! cycled with left/right, Display Filter for a row that
 //! opens a page. A clone gets new GUIDs (its references among its own objects
 //! follow; rows reference nothing outside themselves), its names, label keys and the
 //! hashes the hooks number (`hooks.rs`). The page registers under its object's
@@ -42,8 +42,6 @@ pub enum RowKind {
     /// A value shown without its arrows (a state the menu cannot change):
     /// a Choice row whose arrow elements are made 0 x 0.
     Status,
-    /// A bar from min to max.
-    Slider,
     /// Opens a page (the row's event).
     Button,
 }
@@ -53,7 +51,7 @@ pub struct RowSpec {
     pub kind: RowKind,
     pub label: String,
     pub tooltip: Option<String>,
-    /// The option's (Choice, Slider) or the event's (Button) hash.
+    /// The option's (Choice) or the event's (Button) hash.
     pub hash: u32,
 }
 
@@ -195,7 +193,6 @@ pub fn without(l: &mut Vec<Object>, name: &str) -> usize {
 /// Adds the PC entry and pages to the title's Settings scene.
 pub fn build(s: &mut Scene, entry: &EntrySpec, pages: &[PageSpec]) -> Result<(), String> {
     let choice_t = template(s, "GameSettings/GameMenuScreen/MenuItems/ShowTutorials")?.clone();
-    let slider_t = template(s, "DisplaySettings/GameMenuScreen/MenuItems/MotionBlur")?.clone();
     let button_t = template(s, "DisplaySettings/GameMenuScreen/MenuItems/DisplayFilter")?.clone();
     let page_t = template(s, "GameSettings")?.clone();
     let entry_t = template(s, "Options/OptionsScreen/MenuItems/DisplaySettings")?.clone();
@@ -245,7 +242,6 @@ pub fn build(s: &mut Scene, entry: &EntrySpec, pages: &[PageSpec]) -> Result<(),
         for (i, r) in p.rows.iter().enumerate() {
             let t = match r.kind {
                 RowKind::Choice | RowKind::Status => &choice_t,
-                RowKind::Slider => &slider_t,
                 RowKind::Button => &button_t,
             };
             let salt = format!("pcmenu/{}/{i}", p.name);

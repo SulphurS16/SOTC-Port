@@ -184,7 +184,7 @@ pub struct Key {
     pub lines: bool,
     /// Which editions of the programs (`Program::edition`): the vertex program's, the pixel program's.
     pub editions: [u8; 2],
-    /// Programs with probes in them take the place of the vertex program (bit 0), the pixel program (bit 1): `watch`.
+    /// Programs with probes in them take the place of the vertex program (bit 0), the pixel program (bit 1); above them which probe it is: `watch`.
     pub probed: u8,
     /// Draws whose arguments and own pointers the card wrote: the register each program has that pointer in (`NO_RECORD`: it
     /// takes none).

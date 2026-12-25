@@ -1148,6 +1148,8 @@ impl Context {
             }
         }
         let probed = crate::watch::vertex_probing(vertex) as u8 | (self.stages[PIXEL].program.is_some_and(crate::watch::vertex_probing) as u8) << 1;
+        // (Each probe has its own: a second one of the same program got the first one's pixel, 2026-12-25.)
+        let probed = if probed != 0 { probed | crate::watch::turn() << 2 } else { 0 };
         if probed != self.key.probed {
             self.key.probed = probed;
             self.key_changed = true;

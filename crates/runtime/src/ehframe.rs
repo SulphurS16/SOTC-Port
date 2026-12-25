@@ -1,9 +1,8 @@
 //! `.eh_frame_hdr` / `.eh_frame` parsing to enumerate function ranges of a loaded
 //! module. Used to decode code precisely (never data) when patching.
 
-/// Reads guest memory of a loaded module: `base + vaddr`.
+/// A loaded module, by addresses within it.
 pub struct Image<'a> {
-    pub base: u64,
     pub bytes: &'a [u8],
 }
 

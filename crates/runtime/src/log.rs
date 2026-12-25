@@ -17,7 +17,6 @@ pub enum Level {
     Warn = 1,
     Info = 2,
     Debug = 3,
-    Trace = 4,
 }
 
 pub static LEVEL: AtomicU8 = AtomicU8::new(Level::Info as u8);
@@ -126,7 +125,6 @@ pub fn write(level: Level, args: fmt::Arguments) {
         Level::Warn => "W",
         Level::Info => "I",
         Level::Debug => "D",
-        Level::Trace => "T",
     };
     let line = format!("[{:>10.3}][{}] {}: {}\n", elapsed_ms(), thread_name(), tag, args);
     let line = redact(&line);
@@ -185,5 +183,3 @@ macro_rules! warn { ($($t:tt)*) => { if $crate::log::enabled($crate::log::Level:
 macro_rules! info { ($($t:tt)*) => { if $crate::log::enabled($crate::log::Level::Info) { $crate::log::write($crate::log::Level::Info, format_args!($($t)*)) } } }
 #[macro_export]
 macro_rules! debug { ($($t:tt)*) => { if $crate::log::enabled($crate::log::Level::Debug) { $crate::log::write($crate::log::Level::Debug, format_args!($($t)*)) } } }
-#[macro_export]
-macro_rules! trace { ($($t:tt)*) => { if $crate::log::enabled($crate::log::Level::Trace) { $crate::log::write($crate::log::Level::Trace, format_args!($($t)*)) } } }

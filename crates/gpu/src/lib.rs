@@ -11,7 +11,7 @@ mod vk;
 
 pub use format::{Format, FormatClass};
 pub use vk::{
-    BINARIES, BUDGET, Buffer, CACHE_READ, Commands, DEVICE, Extras, GENERATED_ENTRY, GLOBALS_BYTES, GeneratedSet, Gpu, Image, Latency, MappedRange, Mark, Memory, Module, Numbers, Part, Pass, Pipeline, Next, Point, Present, Presented, QUEUES, Query, Raw, Semaphore, Sleep, Slots, Submission, Surface, Swapchain, Timing,
+    BINARIES, BOUND, BUDGET, Buffer, CACHE_READ, Commands, DEVICE, Extras, GENERATED_ENTRY, GLOBALS_BYTES, GeneratedSet, Gpu, Image, Latency, MappedRange, Mark, Memory, Module, Numbers, PIECE, Part, Parts, Pass, Pipeline, Next, Point, Present, Presented, QUEUES, Query, Raw, SPARING, Semaphore, Sleep, Slots, Submission, Surface, Swapchain, Timing,
     View, Build, Tree, TreeBuild, TreeSize, Triangles,
 };
 

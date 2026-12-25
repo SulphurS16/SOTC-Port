@@ -94,8 +94,8 @@ impl Tables<'_> {
 }
 
 impl Core {
-    /// `kept`: windows (4 GiB of addresses each) the game's own memory will take.
-    pub fn new(g: &'static Gpu, kept: std::ops::RangeInclusive<usize>) -> Result<&'static Core, String> {
+    /// `kept`: windows (4 GiB of addresses each) the game's own memory will take. `spread`: only what is in use of the game's buffers has video memory (for cards with little).
+    pub fn new(g: &'static Gpu, kept: std::ops::RangeInclusive<usize>, spread: bool) -> Result<&'static Core, String> {
         trail::start(g);
         let (space, wishes) = (space::Space::new(g, kept)?, wishes::Wishes::new(g));
         // (Programs that write their wishes down never find an address of 0.)
@@ -107,7 +107,7 @@ impl Core {
             space,
             textures: textures::Textures::new(g),
             wishes,
-            arena: arena::Arena::new(g),
+            arena: arena::Arena::new(g, spread),
             frames: Default::default(),
             // (The game's own threads keep five busy; a few are enough.)
             crew: crew::Crew::new(std::thread::available_parallelism().map_or(4, |n| n.get()).saturating_sub(6).clamp(1, 7)),

@@ -285,7 +285,7 @@ pub fn place(bytes: u64, alignment: u64) -> Result<u64, Option<u64>> {
     ];
     let there = |i: usize| i < FIRST || more((i - FIRST) / PER_STRETCH, bytes, held);
     let (zone, first, page) = match found {
-        Some((i, p)) if zone == 0 && there(i) || zone == 1 && backed(i / PER_STRETCH) => (zone, i, p),
+        Some((i, p)) if zone == 0 && there(i) || zone == 1 && backed(i / PER_STRETCH) && behind(&l[1], i, (p + pages).div_ceil(16) as usize) => (zone, i, p),
         _ => match l[0].find(heap, pages, alignment, PER_STRETCH, FIRST).filter(|f| there(f.0)) {
             Some((i, p)) => (0, i, p),
             None => {
@@ -315,9 +315,9 @@ fn backed(i: usize) -> bool {
         return true;
     }
     let core = super::core();
-    match core.g.buffer(STRETCH) {
-        Ok(b) => {
-            core.space.add(address(1, i * PER_STRETCH), b, gnm::space::Twin::Where(there));
+    match gnm::arena::stretch(core.g, &core.space, address(1, i * PER_STRETCH), STRETCH, gnm::space::Twin::Where(there), core.arena.spread()) {
+        Ok(p) => {
+            PARTS[i].set(p).ok();
             DONE.fetch_or(1 << i, Release);
             true
         }
@@ -326,6 +326,49 @@ fn backed(i: usize) -> bool {
             false
         }
     }
+}
+
+/// For each stretch of the card's kind what sees to its memory, where only megabytes with something in them have any (`gnm::Arena::spread`).
+static PARTS: [std::sync::OnceLock<Option<Arc<gnm::gpu::Parts>>>; ((CARD_END - CARD) / WINDOW) as usize] = [const { std::sync::OnceLock::new() }; _];
+fn parts(i: usize) -> Option<&'static Arc<gnm::gpu::Parts>> {
+    PARTS[i / PER_STRETCH].get()?.as_ref()
+}
+/// Megabytes that are empty from now on, by the count of `sync`: lists on their way may still read them.
+static EMPTIED: Mutex<Vec<(u64, usize)>> = Mutex::new(Vec::new());
+static SYNCED: AtomicU64 = AtomicU64::new(0);
+/// Memory of the card's behind those of so many megabytes that had nothing in them so far.
+fn behind(z: &Zone, first: usize, n: usize) -> bool {
+    let Some(p) = parts(first) else { return true };
+    let mut done = vec![];
+    for i in (first..first + n).filter(|&i| z.0[i].used == 0) {
+        let at = (i % PER_STRETCH) as u64 * MIB;
+        match p.back(at, at + MIB) {
+            Ok(new) => {
+                done.push(at);
+                let base = address(1, i / PER_STRETCH * PER_STRETCH);
+                new.iter().for_each(|r| super::core().arena.zero(base + r.0, r.1 - r.0));
+            }
+            Err(e) => {
+                crate::warn!("native: no video memory for the game's tables ({e}): the card reads them where they lie");
+                done.iter().for_each(|&at| p.let_go(at, at + MIB));
+                return false;
+            }
+        }
+    }
+    true
+}
+/// (Once a frame.) Megabytes emptied some frames ago need no memory.
+fn empty() {
+    let now = SYNCED.fetch_add(1, Relaxed);
+    let mut l = EMPTIED.lock();
+    l.retain(|&(then, i)| {
+        let wait = then + 6 > now;
+        if !wait && let Some(p) = parts(i) {
+            let at = (i % PER_STRETCH) as u64 * MIB;
+            p.let_go(at, at + MIB);
+        }
+        wait
+    });
 }
 
 /// The pages taken of the card's kind once more, to be asked without a lock.
@@ -344,11 +387,18 @@ pub fn note(a: u64, b: u64, taken: bool) {
     let mut p = a.next_multiple_of(PAGE);
     while p + PAGE <= b {
         if let Some((z, i)) = megabyte(p) {
+            let was = l[z].0[i].used;
+            if z == 1 && was == 0 && taken {
+                behind(&l[1], i, 1);
+            }
             let used = &mut l[z].0[i].used;
             let bit = 1 << ((p % MIB) / PAGE);
             *used = if taken { *used | bit } else { *used & !bit };
             if z == 1 {
                 TAKEN[i].store(*used, Relaxed);
+                if was != 0 && *used == 0 {
+                    EMPTIED.lock().push((SYNCED.load(Relaxed), i));
+                }
             }
         }
         p += PAGE;
@@ -426,6 +476,29 @@ pub fn held() -> [u64; 2] {
     [0, 1].map(|z| l[z].0.iter().map(|m| m.used.count_ones() as u64).sum::<u64>() * PAGE >> 20)
 }
 
+/// Which of the engine's heaps holds how much of the ranges the card sees (`native memory`).
+pub fn whose() {
+    let mut by = std::collections::BTreeMap::<(usize, u64), (u64, u64)>::new();
+    for (z, zone) in PLACES.lock().iter().enumerate() {
+        for m in zone.0.iter().filter(|m| m.used != 0 && m.heap != u64::MAX) {
+            let x = by.entry((z, m.heap)).or_default();
+            *x = (x.0 + 1, x.1 + m.used.count_ones() as u64);
+        }
+    }
+    let mut l: Vec<_> = by.into_iter().collect();
+    l.sort_by_key(|x| std::cmp::Reverse(x.1.1));
+    for ((z, heap), (megabytes, pages)) in l {
+        let name = if heap > 0x1_0000 {
+            // SAFETY: a heap object of the engine's: its name, or none.
+            let n = unsafe { rd::<u64>(heap + 0x10) };
+            if n == 0 { String::new() } else { unsafe { std::ffi::CStr::from_ptr(n as *const _) }.to_string_lossy().into_owned() }
+        } else {
+            "no heap".into()
+        };
+        crate::info!("native:   {} {name}: {:.1} MiB in {megabytes} megabytes", ["the processor's kind,", "the card's kind,"][z], pages as f64 * PAGE as f64 / MIB as f64);
+    }
+}
+
 /// Pages copied once more because the processor wrote into them while they were copied; those of them that had been caught in the middle.
 static AGAIN: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 pub fn again() -> [u64; 2] {
@@ -490,6 +563,7 @@ pub fn sync() {
     type Kept = (Vec<usize>, Vec<(u64, u64, Arc<gnm::gpu::Buffer>, u64, usize)>);
     static KEPT: Mutex<Kept> = Mutex::new((Vec::new(), Vec::new()));
     let mut kept = KEPT.lock();
+    empty();
     let (pages, pieces) = &mut *kept;
     pages.resize((STRETCH / 4096) as usize, 0);
     pieces.clear();

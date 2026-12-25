@@ -8,6 +8,18 @@ use parking_lot::Mutex;
 const BLOCK: u64 = 128 << 20;
 /// The same in the PC's memory, where little is kept for long: what is on its way to the card, and what comes back from there.
 const SMALL: u64 = 32 << 20;
+/// The same on cards with little memory (`SPARING`), and from how many bytes on a piece lies alone. In blocks of 128 MiB the loaded parts of textures left 570 to 740 MiB of 1,024 empty between
+/// them as they went one by one, what stays another 250. After a tour of seven places it is 73 instead of 591 MiB, and 34 instead of 258 (2026-12-25, eleven ways tried on a record of what
+/// a run takes and gives back, `tools/run/places_sim.py`).
+fn spared(class: Class) -> (u64, u64) {
+    match class {
+        Class::Passing => (8 << 20, 1 << 20),
+        Class::Images => (16 << 20, 2 << 20),
+        Class::Linear | Class::Behind => (32 << 20, 8 << 20),
+    }
+}
+/// The card has little memory: small pieces lie in small blocks, large ones alone, so that what goes leaves no holes. (More calls into the driver, which larger cards needn't pay.)
+pub static SPARING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// How long a block with nothing in it rests before the system gets it back: in the PC's memory, in the card's, in the part of the card's the processor writes directly. A call into the
 /// driver for one takes milliseconds, and whoever needs memory waited meanwhile. (Until 2026-12-24 empty blocks went back at once: 14 ms at times while riding, 2 to 5 mostly. The way is
 /// that of another port.)
@@ -56,12 +68,24 @@ pub struct MappedRange {
     pub size: u64,
 }
 
+/// `GPU_MEMORY_TRACE=file`: every piece taken and given back, a line each, into `file.PROCESS`, to try other ways of placing them on (`tools/run/places_sim.py`).
+fn trace(line: std::fmt::Arguments) {
+    use std::io::Write;
+    static TO: std::sync::OnceLock<Option<Mutex<std::io::BufWriter<std::fs::File>>>> = std::sync::OnceLock::new();
+    let to = TO.get_or_init(|| std::env::var("GPU_MEMORY_TRACE").ok().and_then(|p| std::fs::File::create(format!("{p}.{}", std::process::id())).ok()).map(|f| Mutex::new(std::io::BufWriter::new(f))));
+    if let Some(f) = to {
+        let _ = writeln!(f.lock(), "{line}");
+    }
+}
+
 /// What never shares a block: images laid out for speed and plain data, and images that come and go with those that stay.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Class {
     Images,
     Passing,
     Linear,
+    /// What stands behind buffers with empty parts (`spread`): each piece an allocation of its own.
+    Behind,
 }
 
 struct Block {
@@ -196,6 +220,7 @@ impl Allocator {
         let types = self.types(kind, req.memory_type_bits);
         for &ty in &types {
             if let Some(m) = self.alloc_from(dev, req, ty, class, spill)? {
+                trace(format_args!("+ {} {} {} {} {class:?} {ty}", m.block, m.offset, m.size, req.alignment));
                 self.used.fetch_add(m.size, std::sync::atomic::Ordering::Relaxed);
                 return Ok(m);
             }
@@ -206,8 +231,9 @@ impl Allocator {
     fn alloc_from(&self, dev: &ash::Device, req: vk::MemoryRequirements, ty: u32, class: Class, spill: bool) -> Result<Option<Memory>, String> {
         let align = req.alignment.max(1);
         let size = req.size.next_multiple_of(align.min(4096));
-        let block = if self.on_card(ty) { BLOCK } else { SMALL };
-        let big = size > block / 4;
+        let sparing = self.on_card(ty) && SPARING.load(std::sync::atomic::Ordering::Relaxed);
+        let (block, alone) = if !self.on_card(ty) { (SMALL, SMALL / 4 + 1) } else if sparing { spared(class) } else { (BLOCK, BLOCK / 4 + 1) };
+        let big = size >= alone || class == Class::Behind;
         let mut blocks = self.blocks.lock();
         if big {
             // One of about that size that rests: the smallest.
@@ -220,17 +246,18 @@ impl Allocator {
                 return Ok(Some(Memory { raw: x.raw, offset: 0, size, ptr: x.ptr, block: i as u32 }));
             }
         } else {
-            // The smallest hole that fits.
-            let mut best: Option<(u64, usize, usize, u64)> = None;
+            // The smallest hole that fits; where holes count, one in the fullest block, so that the others empty.
+            let mut best: Option<((u64, u64), usize, usize, u64)> = None;
             for (b, x) in blocks.iter().enumerate() {
                 let Some(x) = x else { continue };
                 if x.ty != ty || x.class != class || x.whole {
                     continue;
                 }
+                let free = if class == Class::Passing || sparing { x.holes.iter().map(|h| h.1).sum() } else { 0 };
                 for (h, &(o, n)) in x.holes.iter().enumerate() {
                     let at = o.next_multiple_of(align);
-                    if at + size <= o + n && best.is_none_or(|y| n < y.0) {
-                        best = Some((n, b, h, at));
+                    if at + size <= o + n && best.is_none_or(|y| (free, n) < y.0) {
+                        best = Some(((free, n), b, h, at));
                     }
                 }
             }
@@ -269,7 +296,7 @@ impl Allocator {
         unsafe {
             let mut flags = vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
             let mut info = vk::MemoryAllocateInfo::default().allocation_size(bytes).memory_type_index(ty);
-            if class == Class::Linear && self.addresses {
+            if matches!(class, Class::Linear | Class::Behind) && self.addresses {
                 info = info.push_next(&mut flags);
             }
             let mut r = dev.allocate_memory(&info, None);
@@ -321,6 +348,7 @@ impl Allocator {
         }
         self.used.fetch_sub(m.size, std::sync::atomic::Ordering::Relaxed);
         let mut blocks = self.blocks.lock();
+        trace(format_args!("- {} {}", m.block, m.offset));
         let b = blocks[m.block as usize].as_mut().unwrap();
         let i = b.holes.partition_point(|h| h.0 < m.offset);
         b.holes.insert(i, (m.offset, m.size));

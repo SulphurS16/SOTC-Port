@@ -208,7 +208,8 @@ pub fn start(title: Option<&str>) -> Result<(), String> {
         crate::upscale::dlss::no_room();
     }
     // (`SOTC_VRAM=6144`: as on a card with so many MiB, for test runs.)
-    if let Some(m) = std::env::var("SOTC_VRAM").ok().and_then(|v| v.trim().parse::<u64>().ok()) {
+    let as_with = std::env::var("SOTC_VRAM").ok().and_then(|v| v.trim().parse::<u64>().ok());
+    if let Some(m) = as_with {
         gnm::gpu::BUDGET.store((m << 20) / 100 * 93, std::sync::atomic::Ordering::Relaxed);
     }
     let g = gnm::gpu::Gpu::open(&kept, current && !cold(), std::env::var("SOTC_VALIDATION").is_ok_and(|v| v == "1"), extras)?;
@@ -233,7 +234,19 @@ pub fn start(title: Option<&str>) -> Result<(), String> {
     if std::env::var("SOTC_WHOLE_TEXTURES").is_ok_and(|v| v == "1") {
         gnm::textures::WHOLE.store(true, std::sync::atomic::Ordering::Relaxed);
     }
-    let core = gnm::Core::new(g, window(memory::START)..=window(memory::SEEN_END))?;
+    // (Cards of 8 GB and less leave no memory lying empty between the game's buffers and textures. Larger ones take it in large pieces, which the driver is asked for less often and the card
+    // finds faster. `SOTC_SPARING=0|1`.)
+    let sparing = match std::env::var("SOTC_SPARING").as_deref() {
+        Ok("0") => false,
+        Ok("1") => true,
+        _ => as_with.map_or(g.caps.video_memory, |m| m << 20) <= 9 << 30,
+    };
+    gnm::gpu::SPARING.store(sparing, std::sync::atomic::Ordering::Relaxed);
+    let spread = sparing && g.spreads();
+    if sparing {
+        crate::info!("native: sparing with the card's memory{}", if spread { ", which lies only behind what is in use of the game's buffers" } else { "" });
+    }
+    let core = gnm::Core::new(g, window(memory::START)..=window(memory::SEEN_END), spread)?;
     CORE.set(core).map_err(|_| "started twice")?;
     texture_filtering(crate::picture::texture_filtering());
     pool::CHOSEN.store(crate::config::settings().texture_memory, std::sync::atomic::Ordering::Relaxed);
