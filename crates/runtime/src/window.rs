@@ -768,6 +768,13 @@ pub fn set_monitor(name: &str) {
     }));
 }
 
+/// The key where a US keyboard has a letter (`bindings::PLACE`).
+pub fn key_there(letter: u8) -> Option<u8> {
+    let place = *sotc_config::bindings::LETTER_PLACES.get(letter.wrapping_sub(b'A') as usize)?;
+    // SAFETY: a plain question.
+    Some(unsafe { MapVirtualKeyW(place as u32, MAPVK_VSC_TO_VK_EX) } as u8).filter(|k| *k != 0)
+}
+
 /// What stands on a key of the player's keyboard (`bindings::SIGN`).
 pub fn key_sign(vk: u8) -> Option<char> {
     // SAFETY: a plain question. (The highest bit: it only puts an accent on the next letter.)

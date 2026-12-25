@@ -246,7 +246,7 @@ impl App {
         let f = [self.paths.settings_file(), self.paths.input_file()][i].clone();
         let r = KvFile::load(&f).and_then(|mut k| {
             if k.entries().next().is_none() {
-                k = KvFile::parse([settings::TEMPLATE, bindings::DEFAULTS][i]);
+                k = KvFile::parse([settings::TEMPLATE, bindings::defaults()][i]);
             }
             set.iter().for_each(|(a, b)| k.set(a, b));
             k.save(&f)

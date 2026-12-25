@@ -408,7 +408,7 @@ fn loaded() -> &'static Bindings {
                 let path = p.input_file();
                 if !sotc_config::files::there(&path) {
                     let _ = std::fs::create_dir_all(&p.user);
-                    if let Err(e) = std::fs::write(&path, sotc_config::bindings::DEFAULTS.replace('\n', "\r\n")) {
+                    if let Err(e) = std::fs::write(&path, sotc_config::bindings::defaults().replace('\n', "\r\n")) {
                         crate::warn!("could not write {}: {e}", path.display());
                     }
                 }

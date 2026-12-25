@@ -116,6 +116,22 @@ pub fn games_language() -> Option<&'static str> {
     })
 }
 
+/// The key where a US keyboard has a letter (`bindings::PLACE`; elsewhere than on Windows the US one's own).
+pub fn key_there(letter: u8) -> Option<u8> {
+    let place = *sotc_config::bindings::LETTER_PLACES.get(letter.wrapping_sub(b'A') as usize)?;
+    #[cfg(windows)]
+    {
+        use ::windows::Win32::UI::Input::KeyboardAndMouse::{MAPVK_VSC_TO_VK_EX, MapVirtualKeyW};
+        // SAFETY: a plain question.
+        return Some(unsafe { MapVirtualKeyW(place as u32, MAPVK_VSC_TO_VK_EX) } as u8).filter(|k| *k != 0);
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = place;
+        None
+    }
+}
+
 /// What stands on a key of the player's keyboard (`bindings::SIGN`; elsewhere than on Windows its English name).
 pub fn key_sign(vk: u8) -> Option<char> {
     #[cfg(windows)]

@@ -407,6 +407,37 @@ pub fn input_name(i: Input) -> String {
 /// What stands on one of the keys that carry other signs on other keyboards, by the system that knows the player's; set once by whoever shows keys.
 pub static SIGN: std::sync::OnceLock<fn(u8) -> Option<char>> = std::sync::OnceLock::new();
 
+/// Which key the player's keyboard has where a US one has a letter (both by their codes, A is 0x41); set once, as `SIGN`, before anything asks for the defaults.
+pub static PLACE: std::sync::OnceLock<fn(u8) -> Option<u8>> = std::sync::OnceLock::new();
+
+/// The scan codes of a US keyboard's letters, A to Z, for whoever asks the system what sits there.
+pub const LETTER_PLACES: [u8; 26] =
+    [0x1E, 0x30, 0x2E, 0x20, 0x12, 0x21, 0x22, 0x23, 0x17, 0x24, 0x25, 0x26, 0x32, 0x31, 0x18, 0x19, 0x10, 0x13, 0x1F, 0x14, 0x16, 0x2F, 0x11, 0x2D, 0x15, 0x2C];
+
+/// `DEFAULTS` for the player's own keyboard: the keys stay where they are, whatever is written on them. (W, A, S and D are Z, Q, S and D on a French keyboard.)
+pub fn defaults() -> &'static str {
+    static OURS: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    OURS.get_or_init(|| by_place(DEFAULTS, |k| PLACE.get().and_then(|f| f(k))))
+}
+
+/// The default keys with each letter replaced by what `there` has in its place. (M, the map's, keeps its letter where a sign has its place and no other default the letter.)
+fn by_place(text: &str, there: impl Fn(u8) -> Option<u8>) -> String {
+    let there = |k: u8| there(k).unwrap_or(k);
+    let letter = |t: &str| t.trim().bytes().next().filter(|c| t.trim().len() == 1 && c.is_ascii_uppercase());
+    let of_keys = |l: &str| !l.starts_with(['#', ' ']) && l.split_once('=').is_some_and(|(n, _)| CONTROLS.iter().any(|c| c.name == n.trim()));
+    let taken: Vec<u8> = text.lines().filter(|l| of_keys(l)).flat_map(|l| l.split_once('=').map_or("", |x| x.1).split(',')).filter_map(letter).filter(|k| *k != b'M').map(there).collect();
+    let line = |l: &str| {
+        let Some((n, v)) = l.split_once('=').filter(|_| of_keys(l)) else { return l.to_string() };
+        let keys = v.split(',').map(|t| match letter(t) {
+            Some(b'M') if !there(b'M').is_ascii_uppercase() && !taken.contains(&b'M') => "M".into(),
+            Some(k) => key_name(there(k)),
+            None => t.trim().to_string(),
+        });
+        format!("{n}= {}", keys.collect::<Vec<_>>().join(", "))
+    };
+    text.lines().map(|l| line(l) + "\n").collect()
+}
+
 /// How an input is shown.
 pub fn input_label(i: Input) -> String {
     let n = input_name(i);
@@ -487,7 +518,7 @@ fn on_off(b: bool) -> &'static str {
 
 impl Default for Bindings {
     fn default() -> Self {
-        Bindings::parse(DEFAULTS, None).0
+        Bindings::parse(defaults(), None).0
     }
 }
 
@@ -704,7 +735,7 @@ impl Bindings {
     pub fn save(&self, path: &Path) -> std::io::Result<()> {
         let mut f = KvFile::load(path)?;
         if f.entries().next().is_none() {
-            f = KvFile::parse(DEFAULTS);
+            f = KvFile::parse(defaults());
         }
         self.store(&mut f);
         f.save(path)
@@ -730,6 +761,30 @@ mod tests {
         assert!(b.mouse_look && b.menu_mouse);
         assert_eq!(b.release_key, 0x70);
         assert!(b.conflicts().is_empty(), "{:?}", b.conflicts());
+    }
+
+    #[test]
+    fn default_keys_stay_in_their_places() {
+        let on = |pairs: &'static [(u8, u8)]| by_place(DEFAULTS, move |k| pairs.iter().find(|p| p.0 == k).map(|p| p.1));
+        assert_eq!(on(&[]), DEFAULTS);
+        let keys = |t: &str, name: &str| t.lines().find_map(|l| l.strip_prefix(name)?.strip_prefix(" = ").map(str::to_string)).unwrap();
+        let clean = |t: &str| {
+            let (b, errs) = Bindings::parse(t, None);
+            assert!(errs.is_empty(), "{errs:?}");
+            let all: Vec<_> = b.map.iter().flat_map(|c| &c.1).collect();
+            assert_eq!(all.iter().collect::<std::collections::HashSet<_>>().len(), all.len(), "a key twice");
+        };
+        // A French keyboard: A and Q, Z and W changed places, a comma where M is; M itself is elsewhere.
+        let french = on(&[(b'Q', b'A'), (b'W', b'Z'), (b'A', b'Q'), (b'Z', b'W'), (b'M', 0xBC)]);
+        clean(&french);
+        assert_eq!(["ls_up", "ls_left", "ls_down", "ls_right", "r1", "touchpad", "pad.cross", "cross"].map(|n| keys(&french, n)), ["Z", "Q", "S", "D", "MouseRight, A", "M", "A", "Space, Enter"]);
+        // Dvorak: a comma where W is.
+        let dvorak = on(&[
+            (b'Q', 0xDE), (b'W', 0xBC), (b'E', 0xBE), (b'R', b'P'), (b'I', b'C'), (b'P', b'L'), (b'S', b'O'), (b'D', b'E'), (b'F', b'U'), (b'J', b'H'), (b'K', b'T'), (b'L', b'N'),
+            (b'X', b'Q'), (b'C', b'J'), (b'V', b'K'), (b'B', b'X'),
+        ]);
+        clean(&dvorak);
+        assert_eq!(["ls_up", "ls_left", "ls_down", "ls_right", "touchpad"].map(|n| keys(&dvorak, n)), ["Comma", "A", "O", "E", "M"]);
     }
 
     #[test]

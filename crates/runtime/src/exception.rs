@@ -604,6 +604,14 @@ pub fn request_call(hook: u64, func: u64, args: &[u64], module_base: u64) -> Res
     Ok(())
 }
 
+/// Takes back a call that never came to its place (nothing where it already runs).
+pub fn give_up_call() {
+    let mut g = INJECTED.lock();
+    if let Some(c) = g.take_if(|c| c.running.is_none()) {
+        unsafe { patch_code_byte(c.hook, c.orig) };
+    }
+}
+
 /// Whether an injected call is armed or running.
 pub fn call_pending() -> bool {
     INJECTED.lock().is_some()

@@ -48,6 +48,7 @@ mod pcmenu;
 mod photo;
 mod picture;
 mod playing;
+mod points;
 mod png;
 mod prompts;
 mod shares;
@@ -519,6 +520,8 @@ fn command(line: &str) {
         }
         // `pad plug|press|move|unplug ...`: a controller that isn't there (`controllers`).
         "pad" => controllers::command(&parts.by_ref().collect::<Vec<_>>()),
+        // `points [aim N]`: a colossus's points; the next arrow goes to one of them (`points`).
+        "points" => points::command(&parts.by_ref().collect::<Vec<_>>()),
         // `ask on|off|try`: the player is asked in a test run too, or a question to try (`ask`).
         "ask" => ask::command(&parts.by_ref().collect::<Vec<_>>()),
         "prompts" => prompts::command(parts.next().unwrap_or("")),
@@ -1310,6 +1313,7 @@ fn main() {
     // (Until the game says which language it is played in: the system's.)
     sotc_config::words::speak(system_language());
     sotc_config::bindings::SIGN.set(window::key_sign).ok();
+    sotc_config::bindings::PLACE.set(window::key_there).ok();
     let mut cfg = parse_args();
     // (The start after one that did not close properly -- a crash, or the
     // game ended from outside -- offers safe mode: with no launcher, the
