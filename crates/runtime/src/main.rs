@@ -688,6 +688,9 @@ fn command(line: &str) {
             } else if a == "?" {
                 info!("menu marks: {}", pcmenu::pointer::marks());
                 Ok(())
+            } else if a == "tree" {
+                info!("menu parts: {}", pcmenu::pointer::tree());
+                Ok(())
             } else {
                 match (a.parse::<f32>(), parts.next().unwrap_or("").parse::<f32>()) {
                     (Ok(x), Ok(y)) => {
@@ -730,13 +733,21 @@ fn command(line: &str) {
         "upscaler" => {
             // `upscaler <game|fsr|dlss|xess>`: the anti-aliasing (as the PC
             // menu's row; `tune ups_jitter`, `ups_mv` for its conventions).
-            let a = parts.next().and_then(|v| sotc_config::settings::AntiAliasing::ALL.iter().find(|a| a.key() == v).copied());
-            match a {
-                Some(a) => {
+            // `upscaler mask <percent>`: how much it is told of rain, smoke and the like.
+            let v = parts.next().unwrap_or("");
+            let a = sotc_config::settings::AntiAliasing::ALL.iter().find(|a| a.key() == v).copied();
+            let mask = (v == "mask").then(|| parts.next().and_then(|p| p.parse::<f32>().ok())).flatten();
+            match (a, mask) {
+                (Some(a), _) => {
                     upscale::set_method(upscale::Method::from_setting(a));
                     Ok(())
                 }
-                None => Err("upscaler <game|fsr|dlss|xess>".to_string()),
+                (_, Some(p)) => {
+                    upscale::MASKS.store((p / 100.0).to_bits(), std::sync::atomic::Ordering::Relaxed);
+                    info!("upscaler: told {p} % of what lies over the scene");
+                    Ok(())
+                }
+                _ => Err("upscaler <game|fsr|dlss|xess>, upscaler mask <percent>".to_string()),
             }
         }
         "fov" => {

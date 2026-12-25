@@ -272,6 +272,46 @@ pub fn describe(cx: f32, cy: f32) -> String {
     out
 }
 
+/// An element's children.
+fn children(e: u64) -> Vec<u64> {
+    let (Some(b), Some(n)) = (read::<u64>(e + 0x1B8), read::<u64>(e + 0x1C0)) else { return Vec::new() };
+    let n = n.checked_sub(b).unwrap_or(0) / 8;
+    if n > 256 { return Vec::new() }
+    (0..n).filter_map(|i| read::<u64>(b + 8 * i)).filter(|c| read::<u64>(c + 0x1B0) == Some(e)).collect()
+}
+
+/// Everything in the rows of the menus shown (control `pointer tree`, logged): where each part lies, and the first words of what it was made from.
+pub fn tree() -> String {
+    let now = Instant::now();
+    let grids: Vec<u64> = GRIDS.lock().iter().filter(|e| now.duration_since(e.1) < Duration::from_millis(400)).map(|e| e.0).collect();
+    let mut out = String::new();
+    for g in grids {
+        let (Some(b), Some(e)) = (read::<u64>(g + 0xF0), read::<u64>(g + 0xF8)) else { continue };
+        out.push_str(&format!("\n grid {g:#x}: {} items, selected {:?}, of {:#x}", (e - b) / 8, read::<i32>(g + 0x190), read::<u64>(g + 0xA8).unwrap_or(0)));
+        for i in 0..((e - b) / 8).min(4) {
+            let Some(item) = read::<u64>(b + 8 * i) else { continue };
+            let mut todo = vec![(item, 0usize)];
+            while let Some((e, deep)) = todo.pop() {
+                let made = read::<u64>(e + 0x1A0).unwrap_or(0);
+                let word = |a: u64| read::<u64>(a).unwrap_or(0);
+                let text = |a: u64| -> String {
+                    let mut t = String::new();
+                    for k in 0..48 {
+                        match read::<u8>(a + k) { Some(c) if (32..127).contains(&c) => t.push(c as char), _ => break }
+                    }
+                    t
+                };
+                let names: Vec<String> = (0..16).map(|k| text(word(made + 8 * k))).filter(|t| t.len() > 3).collect();
+                out.push_str(&format!("\n  [{i}] {}{e:#x} {:?} made of {made:#x} {names:?} flags {:x}", "  ".repeat(deep), rect(e), read::<u32>(e + 0x1D8).unwrap_or(0)));
+                if deep < 8 {
+                    todo.extend(children(e).into_iter().rev().map(|c| (c, deep + 1)));
+                }
+            }
+        }
+    }
+    out
+}
+
 /// Forgets the pointer's target (the menu closed).
 pub fn clear() {
     *TARGET.lock() = None;

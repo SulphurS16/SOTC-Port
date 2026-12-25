@@ -50,6 +50,10 @@ const NEAR: f64 = 130.0;
 const STEPS: u64 = 6;
 /// A camera without a step for so long (ms) isn't there, and no motion waits longer.
 const GONE: f64 = 1000.0;
+/// So long (ms, and so many of the camera's steps) after the mouse's last motion the stand-in's stick stays where it was: a hand that turns the view rests between two counts as a
+/// thumb on the stick doesn't. (Let go in between, the camera went back to looking at the colossus each time while its focus was held, and shook: 7 changes of mode in one push.)
+const HOLD: f64 = 200.0;
+const HOLD_STEPS: u64 = 3;
 
 /// The mouse's motion no camera has taken yet.
 struct Given {
@@ -58,13 +62,23 @@ struct Given {
     pieces: std::collections::VecDeque<(f64, u64, bool, [i64; 2])>,
     /// The camera's steps so far, and when the last was.
     steps: (u64, f64),
+    /// The last motion: which way (as `waits`), when, at which of the camera's steps.
+    last: ([i64; 2], f64, u64),
 }
-static GIVEN: parking_lot::Mutex<Given> = parking_lot::Mutex::new(Given { all: [0; 2], pieces: std::collections::VecDeque::new(), steps: (0, -1e9) });
+static GIVEN: parking_lot::Mutex<Given> = parking_lot::Mutex::new(Given { all: [0; 2], pieces: std::collections::VecDeque::new(), steps: (0, -1e9), last: ([0; 2], -1e9, 0) });
 
 impl Given {
     fn give(&mut self, d: [i32; 2], now: f64) {
         self.pieces.push_back((now, self.steps.0, now - self.steps.1 < GONE, self.all));
         self.all = [0, 1].map(|i| self.all[i] + d[i] as i64);
+        self.last = (d.map(|v| v as i64), now, self.steps.0);
+    }
+    /// Which way the stand-in's stick goes: with what waits, and on for a moment after the last motion.
+    fn stick(&mut self, now: f64) -> [i64; 2] {
+        let w = self.waits(now);
+        let (way, when, step) = self.last;
+        let resting = now - when > GONE || (now - when > HOLD && self.steps.0 - step > HOLD_STEPS);
+        if w != [0; 2] { w } else if resting { [0; 2] } else { way }
     }
     fn step(&mut self, now: f64) {
         self.steps = (self.steps.0 + 1, now);
@@ -150,10 +164,12 @@ extern "sysv64" fn integrate(x: f32, y: f32, a: f32, b: f32, c: f32, d: f32, e: 
     // SAFETY: the integrator the game hands to its own function.
     let was = unsafe { [rd::<f32>(who + YAW), rd::<f32>(who + PITCH)] };
     unsafe {
-        for (at, turn) in [(YAW, turn[0]), (PITCH, turn[1])] {
-            if turn != 0 {
-                wr(who + at, rd::<f32>(who + at) + turn as f32 * UNIT);
-            }
+        // (The game keeps its yaws within half a turn either way, and its camera tips over where one isn't: run 20261225-000521, the view at 188 degrees as he raised the sword.)
+        if turn[0] != 0 {
+            wr(who + YAW, between(0.0, was[0] + turn[0] as f32 * UNIT));
+        }
+        if turn[1] != 0 {
+            wr(who + PITCH, was[1] + turn[1] as f32 * UNIT);
         }
     }
     if let Some(own) = own::integrator() {
@@ -164,8 +180,8 @@ extern "sysv64" fn integrate(x: f32, y: f32, a: f32, b: f32, c: f32, d: f32, e: 
         let is = unsafe { [rd::<f32>(who + YAW), rd::<f32>(who + PITCH)] };
         let mut owed = OWED.lock();
         // (Up to the bow's limits.)
-        for i in 0..2 {
-            owed.0[i] += within(is[i] - was[i], turn[i] as f32 * UNIT);
+        for (i, went) in [between(was[0], is[0]), is[1] - was[1]].into_iter().enumerate() {
+            owed.0[i] += within(went, turn[i] as f32 * UNIT);
         }
         owed.1 = crate::log::elapsed_ms();
     }
@@ -185,12 +201,13 @@ extern "sysv64" fn integrate(x: f32, y: f32, a: f32, b: f32, c: f32, d: f32, e: 
 }
 
 /// The title turns its camera by the stick only in its manual camera modes,
-/// which it enters while the right stick is deflected: while a turn is
-/// pending (and the stick is centred), the pad reports the right stick half
-/// deflected in the turn's direction, and the camera patch drops that
-/// stand-in deflection from the yaw/pitch integration (`STAND_IN`).
+/// which it enters while the right stick is deflected: while the mouse turns
+/// the view, and a moment longer (and the stick is centred), the pad reports
+/// the right stick half deflected in the turn's direction, and the camera
+/// patch drops that stand-in deflection from the yaw/pitch integration
+/// (`STAND_IN`).
 pub fn pad(rx: &mut u8, ry: &mut u8) {
-    let [dx, dy] = GIVEN.lock().waits(crate::log::elapsed_ms());
+    let [dx, dy] = GIVEN.lock().stick(crate::log::elapsed_ms());
     let centred = |v: u8| v.abs_diff(0x80) < 0x20;
     if (dx == 0 && dy == 0) || !centred(*rx) || !centred(*ry) || !crate::title_patches::mouse_camera_installed() {
         STAND_IN.store(false, Ordering::Release);
@@ -227,7 +244,7 @@ mod tests {
     use super::*;
 
     fn new() -> Given {
-        Given { all: [0; 2], pieces: Default::default(), steps: (0, -1e9) }
+        Given { all: [0; 2], pieces: Default::default(), steps: (0, -1e9), last: ([0; 2], -1e9, 0) }
     }
 
     #[test]
@@ -282,6 +299,26 @@ mod tests {
         // And once it has come to rest, nothing waits: the stand-in's stick is let go.
         g.give([10, 0], 40_000.0);
         assert_eq!(g.waits(40_500.0), [0; 2]);
+    }
+
+    #[test]
+    fn the_stand_in_holds_between_two_counts() {
+        // A slow hand: a count every 90 ms, taken at once.
+        let mut g = new();
+        for i in 0..100 {
+            let now = i as f64 * 10.0;
+            g.step(now);
+            if i % 9 == 0 {
+                g.give([5, -1], now);
+            }
+            assert_eq!(g.stick(now), [5, -1]);
+            g.take(now + 1.0);
+        }
+        // And it is let go once the hand rests.
+        for i in 100..140 {
+            g.step(i as f64 * 10.0);
+        }
+        assert_eq!(g.stick(1_400.0), [0; 2]);
     }
 
     #[test]

@@ -478,6 +478,8 @@ pub struct Inputs {
     pub mv: Img,
     pub depth_view: vk::ImageView,
     pub stencil_view: vk::ImageView,
+    /// What the game's own smoothing goes by where rain, smoke and the like lie over the scene (`native/programs/inputs.comp`).
+    pub seen_through: vk::ImageView,
     /// The exposure's binding and its dword index there.
     pub exposure: vk::DescriptorBufferInfo,
     pub exposure_index: u32,
@@ -493,6 +495,8 @@ pub struct Frame<'a> {
     pub mv: &'a Img,
     /// The depth as R32F (the port's copy).
     pub depth: &'a Img,
+    /// R8: how much the present picture counts more than the past (FSR's reactive mask, XeSS's responsive one, DLSS's bias towards the present colour).
+    pub mask: &'a Img,
     /// The port's RGBA16F image it writes.
     pub output: &'a Img,
     /// The render size (the inputs' region) and the output size.
@@ -510,6 +514,9 @@ pub struct Key {
     pub render: (u32, u32),
     pub output: (u32, u32),
 }
+
+/// How much of what the game says of rain, smoke and the like the upscalers are told, a share as f32 bits (`upscaler mask PERCENT`; 0: nothing, as before 2026-12-25).
+pub static MASKS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0x3F80_0000);
 
 trait Backend: Send {
     fn evaluate(&mut self, cb: vk::CommandBuffer, f: &Frame) -> Result<(), String>;
@@ -662,6 +669,8 @@ struct Images {
     color: Own,
     motion: Own,
     output: Own,
+    /// Where the present picture counts more than the past.
+    mask: Own,
     /// Not yet in GENERAL layout.
     fresh: bool,
 }
@@ -863,12 +872,12 @@ fn image_info(view: vk::ImageView) -> vk::DescriptorImageInfo {
 impl State {
     fn kernels(&mut self) -> Result<&Kernels, String> {
         if self.kernels.is_none() {
-            let s = vk::DescriptorType::SAMPLED_IMAGE;
+            let (s, o) = (vk::DescriptorType::SAMPLED_IMAGE, vk::DescriptorType::STORAGE_IMAGE);
             let words = |b: &[u8]| -> Vec<u32> { b.chunks_exact(4).map(|b| u32::from_le_bytes(b.try_into().unwrap())).collect() };
             // SAFETY: programs of the port's own, with the bindings they were written with.
             let (inputs, picture) = unsafe {
                 (
-                    kernel(&words(include_bytes!("../native/programs/inputs.spv")), &[s, s, s, vk::DescriptorType::STORAGE_IMAGE, vk::DescriptorType::STORAGE_IMAGE, vk::DescriptorType::STORAGE_IMAGE], 8)?,
+                    kernel(&words(include_bytes!("../native/programs/inputs.spv")), &[s, s, s, o, o, o, s, o], 12)?,
                     kernel(&words(include_bytes!("../native/programs/picture.spv")), &[s, s, vk::DescriptorType::STORAGE_BUFFER, vk::DescriptorType::STORAGE_IMAGE], 28)?,
                 )
             };
@@ -883,12 +892,12 @@ impl State {
         }
         if let Some(old) = self.images.take() {
             // (A new size: the old ones may still be in flight.)
-            for o in [old.depth, old.color, old.motion, old.output] {
+            for o in [old.depth, old.color, old.motion, old.output, old.mask] {
                 let_go(Old::Image(o));
             }
         }
-        let mut l = Vec::with_capacity(4);
-        for (s, f) in [(size, vk::Format::R32_SFLOAT), (size, vk::Format::R16G16B16A16_SFLOAT), (size, vk::Format::R16G16_SFLOAT), (out, vk::Format::R16G16B16A16_SFLOAT)] {
+        let mut l = Vec::with_capacity(5);
+        for (s, f) in [(size, vk::Format::R32_SFLOAT), (size, vk::Format::R16G16B16A16_SFLOAT), (size, vk::Format::R16G16_SFLOAT), (out, vk::Format::R16G16B16A16_SFLOAT), (size, vk::Format::R8_UNORM)] {
             match Own::new(s.0, s.1, f) {
                 Ok(o) => l.push(o),
                 Err(e) => {
@@ -897,8 +906,8 @@ impl State {
                 }
             }
         }
-        let [depth, color, motion, output] = <[Own; 4]>::try_from(l).ok().expect("four pictures");
-        self.images = Some(Images { size: (size, out), depth, color, motion, output, fresh: true });
+        let [depth, color, motion, output, mask] = <[Own; 5]>::try_from(l).ok().expect("five pictures");
+        self.images = Some(Images { size: (size, out), depth, color, motion, output, mask, fresh: true });
         self.layouts(cb);
         Ok(())
     }
@@ -906,7 +915,7 @@ impl State {
     /// The new images into GENERAL layout.
     fn layouts(&mut self, cb: vk::CommandBuffer) {
         let Some(im) = self.images.as_mut().filter(|i| i.fresh) else { return };
-        layout_general(cb, &[im.depth.img.image, im.color.img.image, im.motion.img.image, im.output.img.image]);
+        layout_general(cb, &[im.depth.img.image, im.color.img.image, im.motion.img.image, im.output.img.image, im.mask.img.image]);
         im.fresh = false;
     }
 
@@ -963,13 +972,16 @@ impl State {
             c.device.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, pipeline);
             let src = [i.depth_view, i.color.view, i.mv.view].map(|v| [image_info(v)]);
             let dst = [im.depth.img.view, im.color.img.view, im.motion.img.view].map(|v| [image_info(v)]);
-            let mut w0 = [vk::WriteDescriptorSet::default(); 6];
+            let (through, mask) = ([image_info(i.seen_through)], [image_info(im.mask.img.view)]);
+            let mut w0 = [vk::WriteDescriptorSet::default(); 8];
+            w0[6] = vk::WriteDescriptorSet::default().dst_binding(6).descriptor_type(vk::DescriptorType::SAMPLED_IMAGE).image_info(&through);
+            w0[7] = vk::WriteDescriptorSet::default().dst_binding(7).descriptor_type(vk::DescriptorType::STORAGE_IMAGE).image_info(&mask);
             for k in 0..3 {
                 w0[k] = vk::WriteDescriptorSet::default().dst_binding(k as u32).descriptor_type(vk::DescriptorType::SAMPLED_IMAGE).image_info(&src[k]);
                 w0[k + 3] = vk::WriteDescriptorSet::default().dst_binding(k as u32 + 3).descriptor_type(vk::DescriptorType::STORAGE_IMAGE).image_info(&dst[k]);
             }
             c.push_desc.cmd_push_descriptor_set(cb, vk::PipelineBindPoint::COMPUTE, layout, 0, &w0);
-            let pc: Vec<u8> = [w, h].iter().flat_map(|v| v.to_le_bytes()).collect();
+            let pc: Vec<u8> = [w, h, MASKS.load(Ordering::Relaxed)].iter().flat_map(|v| v.to_le_bytes()).collect();
             c.device.cmd_push_constants(cb, layout, vk::ShaderStageFlags::COMPUTE, 0, &pc);
             c.device.cmd_dispatch(cb, w.div_ceil(8), h.div_ceil(8), 1);
         }
@@ -994,7 +1006,7 @@ impl State {
         self.inputs(cb, i)?;
         let im = self.images.as_ref().unwrap();
         let s = Self::mv_scale(i.size);
-        let f = Frame { color: &im.color.img, mv: &im.motion.img, depth: &im.depth.img, output: &im.output.img, size: i.size, out_size: to, jitter, mv_scale: (s.0 * went, s.1 * went), reset, dt_ms };
+        let f = Frame { color: &im.color.img, mv: &im.motion.img, depth: &im.depth.img, mask: &im.mask.img, output: &im.output.img, size: i.size, out_size: to, jitter, mv_scale: (s.0 * went, s.1 * went), reset, dt_ms };
         let out = im.output.img.view;
         let (_, _, b) = self.backend.as_mut().unwrap();
         b.evaluate(cb, &f)?;

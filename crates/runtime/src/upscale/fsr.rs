@@ -230,7 +230,7 @@ impl Backend for Fsr {
             depth: resource(f.depth, USAGE_READ_ONLY),
             motion_vectors: resource(f.mv, USAGE_READ_ONLY),
             exposure: NO_RESOURCE,
-            reactive: NO_RESOURCE,
+            reactive: resource(f.mask, USAGE_READ_ONLY),
             transparency: NO_RESOURCE,
             output: resource(f.output, USAGE_UAV),
             jitter: [f.jitter.0, f.jitter.1],

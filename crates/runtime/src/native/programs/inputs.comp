@@ -3,6 +3,9 @@
 // What the makers' upscalers get (`upscale`): the scene's picture and where each point was the frame before without anything among them that is no number, and
 // the depth as plain numbers. An upscaler takes such a point into its memory and spreads it from picture to picture: DLSS went black for good after one bad
 // frame. (After another port, its `resolve/shaders/inputs.comp`.)
+// And where the present picture counts more than what was: rain, smoke, fire and dust, whose way stands in no picture of how things moved, so upscalers take
+// them for noise and leave them out. The game keeps that itself, for its own smoothing (`kRTT_AlphaDofAmount`, the third number: how much closer it holds the
+// past to the present there).
 layout(local_size_x = 8, local_size_y = 8) in;
 layout(set = 0, binding = 0) uniform texture2D depth;
 layout(set = 0, binding = 1) uniform texture2D color;
@@ -10,7 +13,9 @@ layout(set = 0, binding = 2) uniform texture2D motion;
 layout(set = 0, binding = 3, r32f) uniform writeonly image2D depth_to;
 layout(set = 0, binding = 4, rgba16f) uniform writeonly image2D color_to;
 layout(set = 0, binding = 5, rg16f) uniform writeonly image2D motion_to;
-layout(push_constant) uniform Told { ivec2 size; };
+layout(set = 0, binding = 6) uniform texture2D seen_through;
+layout(set = 0, binding = 7, r8) uniform writeonly image2D mask_to;
+layout(push_constant) uniform Told { ivec2 size; float strong; };
 
 // (By the bits: a compiler may take it for granted that there is none.)
 bool number(float x) {
@@ -43,4 +48,6 @@ void main() {
     imageStore(color_to, p, vec4(c.rgb, number(c.a) ? c.a : 1.0));
     vec2 m = texelFetch(motion, p, 0).rg;
     imageStore(motion_to, p, vec4(number(m.x) ? m.x : 0.0, number(m.y) ? m.y : 0.0, 0.0, 0.0));
+    float s = texelFetch(seen_through, p, 0).b;
+    imageStore(mask_to, p, vec4(number(s) ? clamp(s * strong, 0.0, 0.9) : 0.0));
 }

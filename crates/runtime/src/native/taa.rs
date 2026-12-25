@@ -5,7 +5,8 @@
 //! translator makes (`gcn::analysis`) says where each of its descriptors' words comes from; here the words are read on the
 //! processor, and the last word of each T#, where the renderer puts its texture's number, names the texture. What the
 //! eleven descriptors are (run 20261222-164110): 1 the lit scene (`kRTT_MainColor`), 4 the exposure (a V# of one record), 5 the
-//! motion vectors (`kRTT_Motion`), 6 the history (`kRTT_TemporalAA_Color_Out_B`), 9 `kRTT_AlphaDofAmount`, 10 the output
+//! motion vectors (`kRTT_Motion`), 6 the history (`kRTT_TemporalAA_Color_Out_B`), 9 `kRTT_AlphaDofAmount` (its third number: how much closer rain, smoke
+//! and the like hold the past to the present picture: the bounds the history is kept in are narrower by that share), 10 the output
 //! (`kRTT_TemporalAA_Color_Out_A`, written); 2 and 3, the depth's stencil and depth, lie in a table the card itself fills (the
 //! view's constants, copied on the card): the main depth is taken by its name instead (`kRTT_MainDepth`, the only one the TAA
 //! reads).
@@ -212,8 +213,8 @@ pub fn instead(c: &mut gnm::Context, p: &'static gnm::programs::Program, user: &
     let Some(plan) = plan(p) else { return false };
     let read = |a: u64| core.space.read(a);
     let tex = |i: usize| word(plan, i, 7, user, &read).and_then(|n| texture(core, Some(n), ""));
-    let (Some(color), Some(mv), Some(out)) = (tex(1), tex(5), tex(10)) else {
-        return fail("the scene, the motion vectors or the output not found by their T#s".into());
+    let (Some(color), Some(mv), Some(through), Some(out)) = (tex(1), tex(5), tex(9), tex(10)) else {
+        return fail("the scene, the motion vectors, what lies over the scene or the output not found by their T#s".into());
     };
     let Some(depth) = texture(core, None, "kRTT_MainDepth") else { return fail("no kRTT_MainDepth".into()) };
     // (The exposure: a V# of one record; the program reads its first float.)
@@ -222,8 +223,8 @@ pub fn instead(c: &mut gnm::Context, p: &'static gnm::programs::Program, user: &
     let address = e0 as u64 | ((e1 & 0xFFF) as u64) << 32;
     let Some((b, at)) = core.space.find(address) else { return fail(format!("the exposure at {address:#x} is in no buffer of ours")) };
     let exposure = ash::vk::DescriptorBufferInfo { buffer: b.raw(), offset: at & !15, range: 16 };
-    let (Some(ci), Some(mi), Some(dv), Some(sv), Some(ov)) =
-        (img(core, &color), img(core, &mv), view(core, &depth, Seen::Depth), view(core, &depth, Seen::Stencil), view(core, &out, Seen::Storage))
+    let (Some(ci), Some(mi), Some(dv), Some(sv), Some(tv), Some(ov)) =
+        (img(core, &color), img(core, &mv), view(core, &depth, Seen::Depth), view(core, &depth, Seen::Stencil), view(core, &through, Seen::Sampled), view(core, &out, Seen::Storage))
     else {
         return fail("a view couldn't be made".into());
     };
@@ -246,7 +247,7 @@ pub fn instead(c: &mut gnm::Context, p: &'static gnm::programs::Program, user: &
     } else {
         None
     };
-    let i = Inputs { size, color: ci, mv: mi, depth_view: dv, stencil_view: sv, exposure, exposure_index: ((at & 15) / 4) as u32, output_view: ov, large };
+    let i = Inputs { size, color: ci, mv: mi, depth_view: dv, stencil_view: sv, seen_through: tv, exposure, exposure_index: ((at & 15) / 4) as u32, output_view: ov, large };
     let (jitter, method) = (upscale::capture(), upscale::method());
     static N: AtomicU64 = AtomicU64::new(0);
     if N.fetch_add(1, Relaxed) == 0 {
@@ -254,7 +255,7 @@ pub fn instead(c: &mut gnm::Context, p: &'static gnm::programs::Program, user: &
     }
     *BY.lock() = Some((method, size, if up { to } else { size }));
     // (The textures kept until the commands are made: render targets, which live on anyway.)
-    let keep = [color, mv, out, depth];
+    let keep = [color, mv, through, out, depth];
     c.instead(move |cmds| {
         let _ = &keep;
         cmds.lend(|cb| upscale::run_native(cb, method, &i, jitter));

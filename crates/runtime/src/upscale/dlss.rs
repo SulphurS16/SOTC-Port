@@ -26,6 +26,8 @@ const FLAG_IS_HDR: i32 = 1 << 0;
 const FLAG_MV_LOW_RES: i32 = 1 << 1;
 const FLAG_DEPTH_INVERTED: i32 = 1 << 3;
 const FLAG_AUTO_EXPOSURE: i32 = 1 << 6;
+/// The mask of points to take more from the present picture (`Frame::mask`).
+const BIAS: &str = "DLSS.Input.Bias.Current.Color.Mask";
 /// The port's project id (NGX's custom-engine path: any GUID).
 const PROJECT_ID: &str = "3f6b2a71-5c0e-4d8a-9b42-1e7d0c5a9f36";
 
@@ -377,10 +379,12 @@ impl Backend for Dlss {
         let mut depth = resource(f.depth, false);
         let mut mv = resource(f.mv, false);
         let mut out = resource(f.output, true);
+        let mut mask = resource(f.mask, false);
         p.set_ptr("Color", &mut color as *mut Resource as *mut c_void);
         p.set_ptr("Output", &mut out as *mut Resource as *mut c_void);
         p.set_ptr("Depth", &mut depth as *mut Resource as *mut c_void);
         p.set_ptr("MotionVectors", &mut mv as *mut Resource as *mut c_void);
+        p.set_ptr(BIAS, &mut mask as *mut Resource as *mut c_void);
         p.set_f("Jitter.Offset.X", f.jitter.0);
         p.set_f("Jitter.Offset.Y", f.jitter.1);
         p.set_f("Sharpness", 0.0);
@@ -394,7 +398,7 @@ impl Backend for Dlss {
         p.set_f("DLSS.Exposure.Scale", 1.0);
         let r = unsafe { (n.evaluate_feature)(cb, self.handle, self.params, std::ptr::null()) };
         // (The resources' pointers are only good for this call.)
-        for k in ["Color", "Output", "Depth", "MotionVectors"] {
+        for k in ["Color", "Output", "Depth", "MotionVectors", BIAS] {
             p.set_ptr(k, std::ptr::null_mut());
         }
         if !ok(r) {

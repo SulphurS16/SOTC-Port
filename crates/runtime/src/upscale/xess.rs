@@ -19,6 +19,7 @@ const QUALITY_AA: u32 = 106;
 /// plus, 105).
 const QUALITY_PRESETS: std::ops::RangeInclusive<u32> = 100..=105;
 const FLAG_INVERTED_DEPTH: u32 = 1 << 1;
+const FLAG_RESPONSIVE_PIXEL_MASK: u32 = 1 << 3;
 const FLAG_ENABLE_AUTOEXPOSURE: u32 = 1 << 8;
 
 type Context = *mut c_void;
@@ -209,7 +210,7 @@ impl Xess {
             quality,
             // (Native AA: the scene before exposure, XeSS's own exposure;
             // upscaling: the finished picture, LDR.)
-            flags: FLAG_INVERTED_DEPTH | FLAG_ENABLE_AUTOEXPOSURE,
+            flags: FLAG_INVERTED_DEPTH | FLAG_RESPONSIVE_PIXEL_MASK | FLAG_ENABLE_AUTOEXPOSURE,
             creation_node_mask: 1,
             visible_node_mask: 1,
             temp_buffer_heap: vk::DeviceMemory::null(),
@@ -256,7 +257,7 @@ impl Backend for Xess {
             velocity: info(f.mv),
             depth: info(f.depth),
             exposure_scale: NO_IMAGE,
-            responsive_mask: NO_IMAGE,
+            responsive_mask: info(f.mask),
             output: info(f.output),
             jitter_x: f.jitter.0,
             jitter_y: f.jitter.1,
@@ -271,7 +272,7 @@ impl Backend for Xess {
             reserved: [0; 2],
             output_base: [0; 2],
         };
-        let inputs = [f.color.image, f.mv.image, f.depth.image];
+        let inputs = [f.color.image, f.mv.image, f.depth.image, f.mask.image];
         transition(cb, &inputs, true);
         let r = unsafe { (a.execute)(self.ctx, cb, &p) };
         transition(cb, &inputs, false);
