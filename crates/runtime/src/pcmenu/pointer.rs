@@ -37,6 +37,7 @@ own! {
     bar(also): 0x35aef0, fn(u64, u64), bar;
     map_input(also): 0x4b4c20, fn(u64, u64) -> u32, map_input;
     picture_input(also): 0x4f25e0, fn(u64, u64) -> u64, picture_input;
+    text(also): 0x23a220, fn(f32, u64, u64, u64, u64, u64, u64), text;
 }
 
 /// Grids drawn lately: in which of the menus' passes, and when. (All that are shown are drawn once a pass, one a frame; a PC with too much to do takes a fifth of a second for one.)
@@ -284,6 +285,12 @@ pub fn buttons(point: Option<(f32, f32)>, click: bool) -> u32 {
             if !keep {
                 *t = Some(Target { grid: h.grid, index: h.index, act, since: Instant::now(), pass: PASS.load(Relaxed), steps: 0 });
             }
+        } else if let Some(b) = hinted((cx, cy)).filter(|_| click) {
+            // (`BACK`, `RESET` and the like at the edge of a menu: as if their button was pressed.)
+            crate::info!("menu pointer: a line that names button {b:#x} clicked ({}, {})", cx as i32, cy as i32);
+            *t = None;
+            *PRESS.lock() = (b, frame);
+            return b;
         }
     }
     {
@@ -575,6 +582,102 @@ extern "sysv64" fn picture_input(this: u64, ctx: u64) -> u64 {
     own(this, ctx)
 }
 
+/// A line of a menu that names buttons (`BACK #e3064376907#`): where its words lie, the numbers of the pictures in it, in which pass it was painted last.
+struct Hint {
+    at: (f32, f32, f32, f32),
+    pictures: Vec<u32>,
+    says: String,
+    pass: u64,
+}
+/// Those pictures' numbers in the game's texts, and which button each is (its own table: `UI_BUTTON_CODE_PS4_X` and the others in `ui.global.ctxt`).
+const PICTURES: [(u32, u32); 16] = {
+    use sotc_config::bindings::*;
+    [
+        (3751945857, BTN_CROSS),
+        (3064376907, BTN_CIRCLE),
+        (3302679916, BTN_SQUARE),
+        (1423384415, BTN_TRIANGLE),
+        (3559192516, BTN_L1),
+        (3609525373, BTN_L2),
+        (3592747754, BTN_L3),
+        (1076502262, BTN_R1),
+        (1059724643, BTN_R2),
+        (1042947024, BTN_R3),
+        (3661729745, BTN_UP),
+        (3913394030, BTN_DOWN),
+        (3779173078, BTN_LEFT),
+        (3678507364, BTN_RIGHT),
+        (167809399, BTN_OPTIONS),
+        (3457746927, BTN_TOUCHPAD),
+    ]
+};
+static HINTS: Mutex<Vec<Hint>> = Mutex::new(Vec::new());
+static LOOKED: AtomicBool = AtomicBool::new(false);
+static PAINTED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+/// The numbers of the pictures in a text (`#e` and a number up to the next `#`).
+fn pictures(t: &[u8]) -> Vec<u32> {
+    let mut l = Vec::new();
+    let mut k = 0;
+    while let Some(from) = t.get(k..).and_then(|t| t.iter().position(|c| *c == b'#')).map(|i| k + i) {
+        let Some(to) = t[from + 1..].iter().position(|c| *c == b'#').map(|i| from + 1 + i) else { break };
+        if t.get(from + 1) == Some(&b'e') {
+            l.extend(std::str::from_utf8(&t[from + 2..to]).ok().and_then(|n| n.split(':').next()).and_then(|n| n.parse::<u32>().ok()));
+        }
+        k = to + 1;
+    }
+    l
+}
+/// The button a line of a menu is there for, where the pointer lies on its words.
+fn hinted(p: (f32, f32)) -> Option<u32> {
+    let pass = PASS.load(Relaxed);
+    let l = HINTS.lock();
+    let h = l.iter().filter(|h| h.pass + 1 >= pass).find(|h| (h.at.0 - 8.0..h.at.0 + h.at.2 + 12.0).contains(&p.0) && (h.at.1 - 4.0..h.at.1 + h.at.3 + 4.0).contains(&p.1))?;
+    // (One that names several is for the wheel or a stick.)
+    let [one] = h.pictures[..] else { return None };
+    PICTURES.iter().find(|x| x.0 == one).map(|x| x.1)
+}
+/// Two numbers the title hands back in one register.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Size(f32, f32);
+/// In front of the title's painting of a text (scale, canvas, place, colour, the text, font, layout: at +0x2C the size of what it lies in).
+extern "sysv64" fn text(scale: f32, canvas: u64, place: u64, colour: u64, what: u64, font: u64, layout: u64) {
+    // SAFETY: what the title hands over, read as its own function reads it: the text ends in 0.
+    unsafe {
+        let t = if what == 0 { 0 } else { rd::<u64>(what) };
+        if t != 0 {
+            let t = std::ffi::CStr::from_ptr(t as *const _).to_bytes();
+            // (All texts of a menu, for whoever looks: `pointer tree`.)
+            if LOOKED.load(Relaxed) {
+                let mut l = PAINTED.lock();
+                let (x, y): (f32, f32) = rd(place);
+                let line = format!("{x:.0} {y:.0} {}", String::from_utf8_lossy(t));
+                if l.len() < 80 && !l.contains(&line) {
+                    l.push(line);
+                }
+            }
+            if t.contains(&b'#') {
+                let p = pictures(t);
+                if !p.is_empty() {
+                    let ((x, y), (w, h)): ((f32, f32), (f32, f32)) = (rd(place), rd(layout + 0x2C));
+                    // (How wide its words are, by the title's own measure; they lie at the left, the right or in the middle of what they are in.)
+                    let measure: extern "sysv64" fn(f32, u64, u64, u64) -> Size = std::mem::transmute(base() + 0x170990);
+                    let wide = measure(scale, font, rd(what), layout).0;
+                    let flags: u32 = rd(layout + 8);
+                    let left = if wide <= 0.0 || wide >= w { x } else if flags & 4 != 0 { x + w - wide } else if flags & 1 != 0 { x + (w - wide) / 2.0 } else { x };
+                    let at = (left, y, if wide > 0.0 { wide } else { w }, h.max(20.0));
+                    let (mut l, pass) = (HINTS.lock(), PASS.load(Relaxed));
+                    l.retain(|e| e.pass + 4 >= pass && ((e.at.0 - at.0).abs() > 1.0 || (e.at.1 - at.1).abs() > 1.0));
+                    l.push(Hint { at, pictures: p, says: format!("{} (flags {flags:x}, in {x} {y} {w} {h})", String::from_utf8_lossy(t)), pass });
+                }
+            }
+        }
+    }
+    if let Some(own) = own::text() {
+        own(scale, canvas, place, colour, what, font, layout);
+    }
+}
+
 /// Which entry of each menu shown now is marked (control `pointer ?`, for `tools/run/rows.py`): `38:5` for the sixth of 38; the map's or a picture's place and size.
 pub fn marks() -> String {
     let grids = shown();
@@ -615,6 +718,13 @@ pub fn tree() -> String {
         }
     }
     out.push_str(&format!("\n bars: {:?}", BARS.lock().iter().map(|b| b.1).collect::<Vec<_>>()));
+    LOOKED.store(true, Relaxed);
+    for l in std::mem::take(&mut *PAINTED.lock()) {
+        out.push_str(&format!("\n text: {l:?}"));
+    }
+    for h in HINTS.lock().iter().filter(|h| h.pass + 1 >= PASS.load(Relaxed)) {
+        out.push_str(&format!("\n hint: {:?} {:?} {:?}", h.at, h.pictures, h.says));
+    }
     out
 }
 
@@ -623,4 +733,17 @@ pub fn clear() {
     *TARGET.lock() = None;
     *LAST_POINT.lock() = None;
     *PRESS.lock() = (0, 0);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_line_says_which_buttons_it_names() {
+        assert_eq!(pictures(b"BACK #p##c255:255:255:255:1##e3064376907##o#"), [3064376907]);
+        assert_eq!(pictures(b"ZOOM IN/OUT #p##c255:255:255:255:1##e3609525373##o#/#p##c255:255:255:255:1##e1059724643##o#"), [3609525373, 1059724643]);
+        assert!(pictures(b"no buttons ## here, and an open #e12").is_empty());
+        assert_eq!(PICTURES.iter().find(|p| p.0 == 3064376907).map(|p| p.1), Some(sotc_config::bindings::BTN_CIRCLE));
+    }
 }
