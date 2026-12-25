@@ -162,8 +162,10 @@ fn apply_stick(st: &mut PadState, s: Stick) {
 static LIVE: parking_lot::Mutex<Vec<Step>> = parking_lot::Mutex::new(Vec::new());
 
 /// Presses held for a stretch of real time (process milliseconds) instead of
-/// a number of flips: the same input at any frame rate.
-static LIVE_MS: parking_lot::Mutex<Vec<(f64, f64, Step)>> = parking_lot::Mutex::new(Vec::new());
+/// a number of flips: the same input at any frame rate. The last: a read of
+/// the pad has seen it (one that ends between two reads, on a PC with too much
+/// to do, counts at the next, as a key's tap does).
+static LIVE_MS: parking_lot::Mutex<Vec<(f64, f64, Step, bool)>> = parking_lot::Mutex::new(Vec::new());
 
 /// Schedules a press of `names` (joined with '+') held for `ms` milliseconds
 /// of real time from now.
@@ -171,9 +173,9 @@ pub fn press_ms(names: &str, ms: u64) -> Result<(), String> {
     let mut steps = parse_script(&format!("0:{names}:1"))?;
     let now = crate::log::elapsed_ms();
     let mut live = LIVE_MS.lock();
-    live.retain(|s| s.1 > now);
+    live.retain(|s| s.1 > now || !s.3);
     for s in steps.drain(..) {
-        live.push((now, now + ms as f64, s));
+        live.push((now, now + ms as f64, s, false));
     }
     Ok(())
 }
@@ -207,10 +209,10 @@ pub fn release(names: &str) -> Result<usize, String> {
     }
     live.retain(|s| s.buttons != 0 || !s.sticks.is_empty());
     let mut live_ms = LIVE_MS.lock();
-    for (_, _, s) in live_ms.iter_mut() {
+    for (_, _, s, _) in live_ms.iter_mut() {
         n += strip(s) as usize;
     }
-    live_ms.retain(|(_, _, s)| s.buttons != 0 || !s.sticks.is_empty());
+    live_ms.retain(|(_, _, s, _)| s.buttons != 0 || !s.sticks.is_empty());
     Ok(n)
 }
 
@@ -245,14 +247,17 @@ fn scripted(st: &mut PadState, flip: u64) {
         }
     }
     let now = crate::log::elapsed_ms();
-    for (a, b, step) in LIVE_MS.lock().iter() {
-        if now >= *a && now < *b {
+    let mut live = LIVE_MS.lock();
+    for (a, b, step, seen) in live.iter_mut() {
+        if now >= *a && (now < *b || !*seen) {
+            *seen = true;
             st.buttons |= step.buttons;
             for &s in &step.sticks {
                 apply_stick(st, s);
             }
         }
     }
+    drop(live);
     static LOGGED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     for (i, step) in script().iter().enumerate() {
         if flip >= step.flip && flip < step.flip + step.hold {

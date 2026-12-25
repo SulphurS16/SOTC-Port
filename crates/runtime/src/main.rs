@@ -679,14 +679,19 @@ fn command(line: &str) {
             }
         }
         "pointer" => {
-            // `pointer <x> <y> [click|rclick]` / `pointer -`: the menu
-            // pointer at that point of the 1920 x 1080 UI canvas.
+            // `pointer <x> <y> [click|rclick|down|up]` / `pointer -`: the menu
+            // pointer at that point of the 1920 x 1080 UI canvas, its left button
+            // held from `down` to `up`; `pointer wheel <n>`; `pointer ?`: which entries
+            // are marked; `pointer tree`: what the rows are made of.
             let a = parts.next().unwrap_or("-");
             if a == "-" {
                 window::test_pointer(None, false, false);
                 Ok(())
             } else if a == "?" {
                 info!("menu marks: {}", pcmenu::pointer::marks());
+                Ok(())
+            } else if a == "wheel" {
+                window::test_wheel(parts.next().and_then(|n| n.parse().ok()).unwrap_or(1));
                 Ok(())
             } else if a == "tree" {
                 info!("menu parts: {}", pcmenu::pointer::tree());
@@ -695,11 +700,14 @@ fn command(line: &str) {
                 match (a.parse::<f32>(), parts.next().unwrap_or("").parse::<f32>()) {
                     (Ok(x), Ok(y)) => {
                         let c = parts.next().unwrap_or("");
-                        window::test_pointer(Some((x, y)), c == "click", c == "rclick");
+                        window::test_pointer(Some((x, y)), c == "click" || c == "down", c == "rclick");
+                        if matches!(c, "down" | "up") {
+                            window::test_hold(c == "down");
+                        }
                         info!("{}", pcmenu::pointer::describe(x, y));
                         Ok(())
                     }
-                    _ => Err("pointer <x> <y> [click|rclick] or -".to_string()),
+                    _ => Err("pointer <x> <y> [click|rclick|down|up], pointer wheel <n>, pointer ?, pointer tree or -".to_string()),
                 }
             }
         }

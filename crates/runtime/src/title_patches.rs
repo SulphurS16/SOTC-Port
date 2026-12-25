@@ -517,6 +517,7 @@ pub fn apply(p: &mut Patcher, name: &str) {
     crate::upscale::install(p);
     crate::native::install(p);
     crate::pcmenu::install(p);
+    crate::native::patch::install(p, &crate::pcmenu::pointer::table());
     crate::handlepool::install(p);
     if !crate::mouse::camera_patch_enabled() {
         return;

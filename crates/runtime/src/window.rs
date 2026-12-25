@@ -24,7 +24,7 @@ use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM}
 use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow};
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::{MAPVK_VK_TO_CHAR, MAPVK_VSC_TO_VK_EX, MapVirtualKeyW};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{MAPVK_VK_TO_CHAR, MAPVK_VSC_TO_VK_EX, MapVirtualKeyW, ReleaseCapture, SetCapture};
 use windows_sys::Win32::UI::Input::{GetRawInputData, HRAWINPUT, RAWINPUT, RAWINPUTDEVICE, RAWINPUTHEADER, RID_INPUT, RIM_TYPEMOUSE, RegisterRawInputDevices};
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
@@ -114,6 +114,60 @@ static RECAPTURE: AtomicBool = AtomicBool::new(false);
 static POINTER_LEFT: AtomicU32 = AtomicU32::new(0);
 static POINTER_RIGHT: AtomicU32 = AtomicU32::new(0);
 
+/// Where the pointer was when its left button went down (the canvas), and, once it is up again, when and where that was; how far the wheel has gone since the start: for the menus' own
+/// thread (`hand`).
+type Held = ((f32, f32), Option<(std::time::Instant, (f32, f32))>);
+static HELD: parking_lot::Mutex<Option<Held>> = parking_lot::Mutex::new(None);
+static WHEEL_WAY: AtomicI32 = AtomicI32::new(0);
+/// So long it still counts as held where it was let go: the menus look once a frame, and what was drawn along goes to its end.
+const LET_GO: std::time::Duration = std::time::Duration::from_millis(80);
+fn holds() -> bool {
+    HELD.lock().is_some_and(|h| h.1.is_none())
+}
+/// Up again. False: it wasn't held.
+fn let_go() -> bool {
+    let at = pointer_at();
+    let mut h = HELD.lock();
+    match h.as_mut().filter(|h| h.1.is_none()) {
+        Some(h) => {
+            h.1 = Some((std::time::Instant::now(), at.unwrap_or(h.0)));
+            true
+        }
+        None => false,
+    }
+}
+
+/// The pointer as it is now.
+pub struct Hand {
+    pub at: Option<(f32, f32)>,
+    /// Where it was pressed, while it is held.
+    pub held: Option<(f32, f32)>,
+    pub wheel: i32,
+}
+pub fn hand() -> Hand {
+    let wheel = WHEEL_WAY.load(Ordering::Relaxed);
+    let h = *HELD.lock();
+    match h {
+        Some((from, Some((when, at)))) if when.elapsed() < LET_GO => Hand { at: Some(at), held: Some(from), wheel },
+        Some((_, Some(_))) | None => Hand { at: pointer_at(), held: None, wheel },
+        Some((from, None)) => Hand { at: pointer_at(), held: Some(from), wheel },
+    }
+}
+
+/// Control `pointer <x> <y> down` / `up` and `pointer wheel <n>` (tests).
+pub fn test_hold(down: bool) {
+    if down {
+        let at = pointer_at();
+        *HELD.lock() = at.map(|a| (a, None));
+    } else {
+        let_go();
+    }
+}
+pub fn test_wheel(n: i32) {
+    WHEEL_WAY.fetch_add(n, Ordering::Relaxed);
+    WHEEL.fetch_add(n, Ordering::Relaxed);
+}
+
 /// A canvas point standing in for the cursor (control `pointer`, tests).
 static TEST_POINTER: parking_lot::Mutex<Option<(f32, f32)>> = parking_lot::Mutex::new(None);
 
@@ -133,6 +187,7 @@ pub fn test_pointer(p: Option<(f32, f32)>, left: bool, right: bool) {
 pub fn set_pointer_mode(on: bool) {
     if POINTER_MODE.swap(on, Ordering::SeqCst) != on {
         crate::info!("input: menu pointer {}", if on { "on" } else { "off" });
+        *HELD.lock() = None;
         if let Some(w) = WINDOW.get() {
             unsafe { PostMessageW(w.hwnd as HWND, WM_APP_POINTER, on as usize, 0) };
         }
@@ -145,27 +200,35 @@ pub fn set_pointer_mode(on: bool) {
 pub fn pointer_state() -> (Option<(f32, f32)>, bool, bool) {
     let left = POINTER_LEFT.swap(0, Ordering::Relaxed) > 0;
     let right = POINTER_RIGHT.swap(0, Ordering::Relaxed) > 0;
+    (pointer_at(), left, right)
+}
+
+fn pointer_at() -> Option<(f32, f32)> {
     if let Some(p) = *TEST_POINTER.lock() {
-        return (Some(p), left, right);
+        return Some(p);
     }
     if crate::testrun::behind() {
-        return (None, left, right);
+        return None;
     }
-    let Some(w) = WINDOW.get() else { return (None, left, right) };
+    let w = WINDOW.get()?;
     let mut p = POINT { x: 0, y: 0 };
     let ok = unsafe { GetCursorPos(&mut p) != 0 && ScreenToClient(w.hwnd as HWND, &mut p) != 0 };
     let ((x0, y0, x1, y1), _) = *crate::picture::LAST.lock();
-    if !ok || x1 <= x0 || y1 <= y0 || p.x < x0 || p.y < y0 || p.x >= x1 || p.y >= y1 {
-        return (None, left, right);
+    if !ok || x1 <= x0 || y1 <= y0 {
+        return None;
+    }
+    // (Held, it goes on past the picture's edge: a bar is drawn to its end that way.)
+    if (p.x < x0 || p.y < y0 || p.x >= x1 || p.y >= y1) && !holds() {
+        return None;
     }
     // (The canvas at 16:9 in a frame of another shape: `title_patches::hud_scale`.)
     let (ku, kv) = crate::title_patches::hud_scale();
     let u = ((p.x - x0) as f32 / (x1 - x0) as f32 - 0.5) * ku + 0.5;
     let v = ((p.y - y0) as f32 / (y1 - y0) as f32 - 0.5) * kv + 0.5;
-    if !(0.0..1.0).contains(&u) || !(0.0..1.0).contains(&v) {
-        return (None, left, right);
+    if (!(0.0..1.0).contains(&u) || !(0.0..1.0).contains(&v)) && !holds() {
+        return None;
     }
-    (Some((u * 1920.0, v * 1080.0)), left, right)
+    Some((u * 1920.0, v * 1080.0))
 }
 
 /// Switches the display mode from another thread (control `display`):
@@ -1143,16 +1206,27 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             KBM_ACTIVITY.store(true, Ordering::Relaxed);
             // (Menus with the pointer: a click is the menu's.)
             match msg {
-                WM_LBUTTONDOWN => POINTER_LEFT.fetch_add(1, Ordering::Relaxed),
-                WM_RBUTTONDOWN => POINTER_RIGHT.fetch_add(1, Ordering::Relaxed),
-                _ => 0,
-            };
+                WM_LBUTTONDOWN => {
+                    POINTER_LEFT.fetch_add(1, Ordering::Relaxed);
+                    let at = pointer_at();
+                    *HELD.lock() = at.map(|a| (a, None));
+                    // (Until it is let go the window hears of it, wherever it is.)
+                    unsafe { SetCapture(hwnd) };
+                }
+                WM_RBUTTONDOWN => _ = POINTER_RIGHT.fetch_add(1, Ordering::Relaxed),
+                _ => {}
+            }
+            0
+        }
+        WM_LBUTTONUP if let_go() => {
+            unsafe { ReleaseCapture() };
             0
         }
         WM_MOUSEWHEEL if POINTER_MODE.load(Ordering::Relaxed) => {
             KBM_ACTIVITY.store(true, Ordering::Relaxed);
             let delta = ((wp >> 16) & 0xFFFF) as u16 as i16;
             WHEEL.fetch_add(delta as i32 / 120, Ordering::Relaxed);
+            WHEEL_WAY.fetch_add(delta as i32 / 120, Ordering::Relaxed);
             0
         }
         WM_APP_CALL => {
@@ -1234,6 +1308,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         // state above does not stop a screen saver.)
         WM_SYSCOMMAND if ACTIVE.load(Ordering::Relaxed) && matches!((wp & 0xFFF0) as u32, SC_SCREENSAVE | SC_MONITORPOWER) => 0,
         WM_KILLFOCUS => {
+            *HELD.lock() = None;
             unsafe { release() };
             clear_input();
             0
