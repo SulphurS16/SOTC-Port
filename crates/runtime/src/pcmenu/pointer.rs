@@ -28,7 +28,7 @@
 
 use crate::native::patch::{base, own, rd, wr};
 use parking_lot::Mutex;
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
 own! {
@@ -39,18 +39,28 @@ own! {
     picture_input(also): 0x4f25e0, fn(u64, u64) -> u64, picture_input;
 }
 
-/// Grids drawn lately, with when.
-static GRIDS: Mutex<Vec<(u64, Instant)>> = Mutex::new(Vec::new());
+/// Grids drawn lately: in which of the menus' passes, and when. (All that are shown are drawn once a pass, one a frame; a PC with too much to do takes a fifth of a second for one.)
+static GRIDS: Mutex<Vec<(u64, u64, Instant)>> = Mutex::new(Vec::new());
+/// The pass under way.
+static PASS: AtomicU64 = AtomicU64::new(1);
 
 /// Called by the hook at the grids' per-frame draw (0x3225e0, rdi = the grid).
 pub extern "sysv64" fn grid_drawn(grid: u64) {
     let now = Instant::now();
     let mut g = GRIDS.lock();
-    match g.iter_mut().find(|e| e.0 == grid) {
-        Some(e) => e.1 = now,
-        None => g.push((grid, now)),
+    // (One that comes a second time begins the next pass.)
+    if g.iter().any(|e| e.0 == grid && e.1 == PASS.load(Relaxed)) {
+        PASS.fetch_add(1, Relaxed);
     }
-    g.retain(|e| now.duration_since(e.1) < Duration::from_millis(500));
+    let pass = PASS.load(Relaxed);
+    g.retain(|e| e.0 != grid && now.duration_since(e.2) < Duration::from_secs(2));
+    g.push((grid, pass, now));
+}
+/// Those shown now, the latest first.
+fn shown() -> Vec<u64> {
+    let mut l: Vec<(u64, u64, Instant)> = GRIDS.lock().iter().filter(|e| e.1 + 1 >= PASS.load(Relaxed) && e.2.elapsed() < Duration::from_secs(1)).copied().collect();
+    l.sort_by(|a, b| b.2.cmp(&a.2));
+    l.into_iter().map(|e| e.0).collect()
 }
 
 fn read<T: Copy>(addr: u64) -> Option<T> {
@@ -84,14 +94,31 @@ fn lies(e: u64) -> Option<(f32, f32, f32, f32)> {
     (x.is_finite() && y.is_finite() && w >= 0.0 && h >= 0.0 && w < 4000.0 && h < 4000.0).then_some((x, y, w, h))
 }
 
-/// A grid's items' rectangles (index order); None where unreadable.
+/// An element's marks and those of all it lies in up to `of` (0: to the last), as the title's 0x3129e0 has them: 2 hidden, 0x40 greyed (it takes no input).
+fn marks_of(mut e: u64, of: u64) -> u32 {
+    let mut m = 0;
+    for _ in 0..64 {
+        m |= read::<u32>(e + 0x1D8).unwrap_or(0);
+        match read::<u64>(e + 0x1B0) {
+            Some(up) if up != 0 && up != of => e = up,
+            _ => break,
+        }
+    }
+    m
+}
+const HIDDEN: u32 = 2;
+const GREYED: u32 = 0x40;
+
+/// A grid's items' rectangles (index order); None where unreadable, and for entries the title keeps hidden (they have places among the others).
 fn items(grid: u64) -> Option<Vec<Option<(f32, f32, f32, f32)>>> {
     let (b, e) = (read::<u64>(grid + 0xF0)?, read::<u64>(grid + 0xF8)?);
     let n = e.checked_sub(b)? / 8;
     if n == 0 || n > 256 {
         return None;
     }
-    Some((0..n).map(|i| read::<u64>(b + 8 * i).filter(|&p| p != 0).and_then(lies)).collect())
+    let of = read::<u64>(grid + 0xA8).unwrap_or(0);
+    let there = |e: &u64| *e != 0 && marks_of(*e, of) & HIDDEN == 0;
+    Some((0..n).map(|i| read::<u64>(b + 8 * i).filter(there).and_then(lies)).collect())
 }
 
 pub struct Hover {
@@ -110,52 +137,54 @@ const ARROW: f32 = 48.0;
 /// Rows a grid keeps in view (the Settings pages show 11).
 const ROWS_IN_VIEW: f32 = 11.0;
 
-/// A row's middle, by its element: a bar (300 x 32) lies around it, a word between two arrows (300 x 0) at it; a small anchor (5 x 5 at x 1622 in the main menu, run 20261101-130558;
-/// "Reset to Defaults") 20 above it.
+/// A row's middle, by its element: a bar (300 x 32) or an answer (43 x 90) lies around it, a word between two arrows (300 x 0) at it; a small anchor (5 x 5 at x 1622 in the main menu,
+/// run 20261101-130558; "Reset to Defaults") 20 above it.
 fn middle(r: &(f32, f32, f32, f32)) -> f32 {
-    if r.2 <= 50.0 {
+    if r.2 <= 12.0 {
         r.1 + 20.0
     } else {
         r.1 + r.3 / 2.0
     }
 }
 
-/// The item under a canvas point, in the grids drawn in the last 100 ms (the
-/// latest first). Rows are equally far apart, each a band around its middle
-/// (`middle`). Rows scrolled out of a grid's view are left out: the view starts
-/// where the first row lies unscrolled and holds `ROWS_IN_VIEW` rows.
+/// The item under a canvas point, in the grids shown now (the latest first). A row is a band around its middle (`middle`) as high as the
+/// smallest distance between two; what lies below it up to the next one is its
+/// own as well (the save's lines under Continue). Rows scrolled out of a grid's
+/// view are left out: the view starts where the first row lies unscrolled and
+/// holds `ROWS_IN_VIEW` rows. Of several in one row (a question's answers) it is
+/// the one beside whose words the pointer is.
 pub fn hover(cx: f32, cy: f32) -> Option<Hover> {
-    let now = Instant::now();
-    let mut grids: Vec<(u64, Instant)> = GRIDS.lock().iter().filter(|e| now.duration_since(e.1) < Duration::from_millis(100)).copied().collect();
-    grids.sort_by(|a, b| b.1.cmp(&a.1));
-    for (grid, _) in grids {
-        let Some(list) = items(grid) else { continue };
+    // (An entry may be a small grid of its own, as Continue with its save's lines: the menu it stands in comes first.)
+    let mut lists: Vec<(u64, Vec<Option<(f32, f32, f32, f32)>>)> = shown().into_iter().filter_map(|g| Some((g, items(g)?))).collect();
+    lists.sort_by_key(|l| l.1.len() == 1);
+    for (grid, list) in lists {
         // (Grids without a selection -- the legend's -- are not navigated. A page's rows
         // lie in a grid of their own, which is the one item of an outer one.)
         let Some(selected) = read::<i32>(grid + 0x190).filter(|&s| s >= 0) else { continue };
         if list.iter().flatten().any(|r| r.3 > 100.0) { continue }
         let around = read::<u64>(grid + 0xA8).and_then(rect).filter(|r| r.2 > 200.0);
         let across = around.map_or(ROW_X, |r| (r.0 - ARROW, r.0 + r.2 + ARROW));
-        if !(across.0..across.1).contains(&cx) { continue }
         let scroll = read::<f32>(grid + 0x1E4).filter(|s| s.is_finite() && *s >= 0.0).unwrap_or(0.0);
-        let ys: Vec<Option<f32>> = list.iter().map(|r| r.as_ref().map(middle)).collect();
-        let known: Vec<f32> = ys.iter().flatten().copied().collect();
-        let row_h = match known.windows(2).map(|w| w[1] - w[0]).find(|d| *d > 4.0 && *d < 400.0) {
-            Some(h) => h,
-            None => 45.0,
-        };
-        let Some(&first) = known.first() else { continue };
+        let mut rows: Vec<(usize, (f32, f32, f32, f32), f32)> = list.iter().enumerate().filter_map(|(i, r)| Some((i, (*r)?, middle(r.as_ref()?)))).collect();
+        rows.sort_by(|a, b| a.2.total_cmp(&b.2));
+        let Some(first) = rows.first().map(|r| r.2) else { continue };
+        let apart = rows.windows(2).map(|w| w[1].2 - w[0].2).filter(|d| *d > 12.0).fold(f32::INFINITY, f32::min);
+        let row_h = if apart < 400.0 { apart } else { rows.iter().map(|r| r.1.3).fold(45.0, f32::max) };
         let (top, bottom) = (first + scroll - 1.0, first + scroll + row_h * (ROWS_IN_VIEW - 1.0) + 1.0);
-        for (i, r) in list.iter().enumerate() {
-            let (Some(r), Some(y)) = (r, ys[i]) else { continue };
-            if y < top || y > bottom {
-                continue;
-            }
-            if (cy - y).abs() <= row_h / 2.0 {
-                // (Not where the element is the whole row, as in the list of items.)
-                let value = (r.2 > 50.0 && around.is_some_and(|a| r.0 - a.0 > a.2 * 0.3)).then_some(*r);
-                return Some(Hover { grid, index: i, selected: selected as usize, value });
-            }
+        let Some(y) = rows.iter().rev().map(|r| r.2).find(|y| y - row_h / 2.0 <= cy).filter(|y| *y >= top && *y <= bottom) else { continue };
+        let end = rows.iter().map(|r| r.2).find(|n| *n > y + 4.0).map_or(y + row_h / 2.0, |n| n - row_h / 2.0);
+        if cy > end { continue }
+        let here: Vec<(usize, (f32, f32, f32, f32))> = rows.iter().filter(|r| (r.2 - y).abs() <= 4.0).map(|r| (r.0, r.1)).collect();
+        let away = |r: &(f32, f32, f32, f32)| (r.0 - cx).max(cx - r.0 - r.2).max(0.0);
+        let found = match here.as_slice() {
+            [] => None,
+            [one] => (across.0..across.1).contains(&cx).then_some(*one),
+            more => more.iter().copied().min_by(|a, b| away(&a.1).total_cmp(&away(&b.1))).filter(|x| away(&x.1) < 40.0),
+        };
+        if let Some((i, r)) = found {
+            // (Not where the element is the whole row, as in the list of items, nor one of several.)
+            let value = (here.len() == 1 && r.2 > 50.0 && around.is_some_and(|a| r.0 - a.0 > a.2 * 0.3)).then_some(r);
+            return Some(Hover { grid, index: i, selected: selected as usize, value });
         }
     }
     None
@@ -177,21 +206,29 @@ struct Target {
     index: usize,
     act: Act,
     since: Instant,
+    /// The menus' pass then.
+    pass: u64,
     steps: u32,
+}
+impl Target {
+    /// The title's own grid has had its chance to take the selection: from here on the pad's cross does it.
+    fn waited(&self) -> bool {
+        self.since.elapsed() > ANSWERS && PASS.load(Relaxed) >= self.pass + 4
+    }
 }
 
 static TARGET: Mutex<Option<Target>> = Mutex::new(None);
-/// How long the title's own grid has to take the selection before the pad's cross does it.
+/// How long the title's own grid has to take the selection before the pad's cross does it, and four of the menus' passes.
 const ANSWERS: Duration = Duration::from_millis(150);
 
-/// Whether the row that is selected has more than one value, and when it last said so.
-static ROW: Mutex<Option<(bool, Instant)>> = Mutex::new(None);
+/// Whether the row that is selected has more than one value, and in which pass it last said so.
+static ROW: Mutex<Option<(bool, u64)>> = Mutex::new(None);
 /// The selected row is to go on to its next value.
 static NEXT: AtomicBool = AtomicBool::new(false);
 /// The bars seen lately: which, and where they lie.
-static BARS: Mutex<Vec<(u64, (f32, f32, f32, f32), Instant)>> = Mutex::new(Vec::new());
+static BARS: Mutex<Vec<(u64, (f32, f32, f32, f32), u64)>> = Mutex::new(Vec::new());
 fn on_bar(p: (f32, f32)) -> bool {
-    BARS.lock().iter().any(|b| b.2.elapsed() < Duration::from_millis(150) && over_bar(b.1, p))
+    BARS.lock().iter().any(|b| b.2 + 1 >= PASS.load(Relaxed) && over_bar(b.1, p))
 }
 /// (Its ends are easy to miss by a little.)
 fn over_bar(r: (f32, f32, f32, f32), p: (f32, f32)) -> bool {
@@ -245,7 +282,7 @@ pub fn buttons(point: Option<(f32, f32)>, click: bool) -> u32 {
                 crate::info!("menu pointer: item {} of grid {:#x} ({:?}){}", h.index, h.grid, (cx as i32, cy as i32), if click { ", clicked" } else { "" });
             }
             if !keep {
-                *t = Some(Target { grid: h.grid, index: h.index, act, since: Instant::now(), steps: 0 });
+                *t = Some(Target { grid: h.grid, index: h.index, act, since: Instant::now(), pass: PASS.load(Relaxed), steps: 0 });
             }
         }
     }
@@ -272,7 +309,7 @@ pub fn buttons(point: Option<(f32, f32)>, click: bool) -> u32 {
         *t = None;
         return 0;
     };
-    let b = if sel < 0 || sel as usize != target.index && target.since.elapsed() < ANSWERS {
+    let b = if sel < 0 || sel as usize != target.index && !target.waited() {
         // (The grid takes it at its next step: `grid_input`.)
         0
     } else if (sel as usize) < target.index {
@@ -285,7 +322,7 @@ pub fn buttons(point: Option<(f32, f32)>, click: bool) -> u32 {
             Act::Confirm => BTN_CROSS,
             Act::Left => BTN_LEFT,
             Act::Right => BTN_RIGHT,
-            Act::Value if ROW.lock().is_some_and(|r| r.0 && r.1.elapsed() < Duration::from_millis(250)) => {
+            Act::Value if ROW.lock().is_some_and(|r| r.0 && r.1 + 1 >= PASS.load(Relaxed)) => {
                 NEXT.store(true, Relaxed);
                 0
             }
@@ -334,18 +371,10 @@ unsafe fn sound(this: u64, at: u64, st: &[u64; 9]) {
         }
     }
 }
-unsafe fn greyed(e: u64, of: u64) -> bool {
-    // SAFETY: an element of the title's, its own question (all of these marks on it or on what it lies in).
-    unsafe {
-        let marked: extern "sysv64" fn(u64, u32, u64) -> u32 = std::mem::transmute(base() + 0x312a20);
-        marked(e, 2, of) & 0xFF != 0
-    }
-}
-
 /// In front of a grid's own step: the item the pointer came to is selected at once.
 extern "sysv64" fn grid_input(grid: u64, ctx: u64) -> i32 {
     let Some(own) = own::grid_input() else { return 0 };
-    let want = TARGET.lock().as_ref().filter(|t| t.grid == grid && t.since.elapsed() < ANSWERS).map(|t| t.index);
+    let want = TARGET.lock().as_ref().filter(|t| t.grid == grid && !t.waited()).map(|t| t.index);
     if let Some(i) = want {
         // SAFETY: the grid and what the title hands to its step; its items as the step itself reads them.
         unsafe {
@@ -354,9 +383,8 @@ extern "sysv64" fn grid_input(grid: u64, ctx: u64) -> i32 {
                 let (root, menu) = (rd::<u64>(ctx), rd::<u64>(ctx + 0x10));
                 let item: u64 = rd(b + 8 * i as u64);
                 let st = asks(grid, menu);
-                let marked: extern "sysv64" fn(u64, u32, u64) -> u32 = std::mem::transmute(base() + 0x312a20);
-                // (What its own search would pass over: nothing there answers, greyed, locked where the grid leaves such out.)
-                let no = item == 0 || rd::<u64>(item + 0x108) == rd::<u64>(item + 0x100) || greyed(item, root) || (setting(grid, 0x98, &st) & 0xFF != 0 && marked(item, 0x40, root) & 0xFF != 0);
+                // (What its own search would pass over: nothing there answers, hidden, greyed where the grid leaves such out.)
+                let no = item == 0 || rd::<u64>(item + 0x108) == rd::<u64>(item + 0x100) || marks_of(item, root) & HIDDEN != 0 || (marks_of(item, root) & GREYED != 0 && setting(grid, 0x98, &st) & 0xFF != 0);
                 if no {
                     *TARGET.lock() = None;
                 } else {
@@ -410,7 +438,7 @@ extern "sysv64" fn row_input(this: u64, ctx: u64) -> u64 {
         let st = asks(this, menu);
         let option = setting(this, 0x88, &st) as u32;
         let w = whole(e, option, menu, &st).filter(|w| w.most > w.least);
-        *ROW.lock() = Some((w.is_some(), Instant::now()));
+        *ROW.lock() = Some((w.is_some(), PASS.load(Relaxed)));
         if let (true, Some(w)) = (NEXT.swap(false, Relaxed), w) {
             let v = if w.value >= w.most { w.least } else { w.value + 1 };
             set_whole(e, option, v, menu);
@@ -431,11 +459,10 @@ extern "sysv64" fn bar(this: u64, ctx: u64) {
     unsafe {
         let (e, menu) = (rd::<u64>(ctx), rd::<u64>(ctx + 8));
         let Some(r) = read::<u64>(e + 0x1B0).filter(|p| *p != 0).and_then(rect) else { return };
-        let now = Instant::now();
         {
-            let mut l = BARS.lock();
-            l.retain(|b| b.0 != this && now.duration_since(b.2) < Duration::from_millis(500));
-            l.push((this, r, now));
+            let (mut l, pass) = (BARS.lock(), PASS.load(Relaxed));
+            l.retain(|b| b.0 != this && b.2 + 4 >= pass);
+            l.push((this, r, pass));
         }
         let h = crate::window::hand();
         let place = |p: (f32, f32)| crate::native::menu_point(p.0, p.1);
@@ -450,7 +477,7 @@ extern "sysv64" fn bar(this: u64, ctx: u64) {
                 crate::info!("menu pointer: the bar at {:.0} {:.0} is left as it is: {why}", r.0, r.1);
             }
         };
-        if greyed(e, 0) {
+        if marks_of(e, 0) & (HIDDEN | GREYED) != 0 {
             return leave("greyed".into());
         }
         let made: u64 = rd(this + 0xA0);
@@ -550,8 +577,7 @@ extern "sysv64" fn picture_input(this: u64, ctx: u64) -> u64 {
 
 /// Which entry of each menu shown now is marked (control `pointer ?`, for `tools/run/rows.py`): `38:5` for the sixth of 38; the map's or a picture's place and size.
 pub fn marks() -> String {
-    let now = Instant::now();
-    let grids: Vec<u64> = GRIDS.lock().iter().filter(|e| now.duration_since(e.1) < Duration::from_millis(400)).map(|e| e.0).collect();
+    let grids = shown();
     let one = |g: u64| Some(format!("{}:{}", items(g)?.len(), read::<i32>(g + 0x190).filter(|s| *s >= 0)?));
     let mut l: Vec<String> = grids.into_iter().filter_map(one).collect();
     l.extend(CARRIED_TO.lock().filter(|c| c.2.elapsed() < Duration::from_millis(400)).map(|c| format!("picture at {:.1} {:.1} size {:.3}", c.0[0], c.0[1], c.1)));
@@ -562,17 +588,10 @@ pub fn marks() -> String {
 /// grids drawn lately, their selection, scroll and first items' rectangles.
 pub fn describe(cx: f32, cy: f32) -> String {
     let (cx, cy) = crate::native::menu_point(cx, cy);
-    let now = Instant::now();
-    let grids: Vec<(u64, Instant)> = GRIDS.lock().clone();
-    let mut out = format!("pointer at ({cx:.0}, {cy:.0}): {} grid(s) recorded", grids.len());
-    for (g, t) in grids {
-        let sel = read::<i32>(g + 0x190);
-        let scroll = read::<f32>(g + 0x1E4);
-        let list = items(g);
-        out.push_str(&format!("; grid {g:#x} drawn {} ms ago, selected {sel:?}, scroll {scroll:?}, items {}", now.duration_since(t).as_millis(), list.as_ref().map_or(0, |l| l.len())));
-        for (i, r) in list.iter().flatten().take(3).enumerate() {
-            out.push_str(&format!(" [{i}] {r:?}"));
-        }
+    let grids = shown();
+    let mut out = format!("pointer at ({cx:.0}, {cy:.0}): {} grid(s) shown", grids.len());
+    for g in grids {
+        out.push_str(&format!("; grid {g:#x}, selected {:?}, scroll {:?}, items {}", read::<i32>(g + 0x190), read::<f32>(g + 0x1E4), items(g).map_or(0, |l| l.len())));
     }
     match hover(cx, cy) {
         Some(h) => out.push_str(&format!("; hovering grid {:#x} item {} (selected {})", h.grid, h.index, h.selected)),
@@ -583,8 +602,7 @@ pub fn describe(cx: f32, cy: f32) -> String {
 
 /// The rows of the menus shown (control `pointer tree`, logged): where the element they lie in is, and each of theirs, and what is marked on them.
 pub fn tree() -> String {
-    let now = Instant::now();
-    let grids: Vec<u64> = GRIDS.lock().iter().filter(|e| now.duration_since(e.1) < Duration::from_millis(400)).map(|e| e.0).collect();
+    let grids = shown();
     let mut out = String::new();
     for g in grids {
         let (Some(b), Some(e)) = (read::<u64>(g + 0xF0), read::<u64>(g + 0xF8)) else { continue };
@@ -592,7 +610,8 @@ pub fn tree() -> String {
         out.push_str(&format!("\n grid {g:#x}: {} items, selected {:?}, scroll {:?}, in {:?}", (e - b) / 8, read::<i32>(g + 0x190), read::<f32>(g + 0x1E4), lies(of)));
         for i in 0..((e - b) / 8).min(40) {
             let Some(item) = read::<u64>(b + 8 * i) else { continue };
-            out.push_str(&format!("\n  [{i}] {item:#x} {:?} marks {:x}", lies(item), read::<u32>(item + 0x1D8).unwrap_or(0)));
+            let m = marks_of(item, of);
+            out.push_str(&format!("\n  [{i}] {item:#x} {:?} marks {m:x}", lies(item).filter(|_| m & HIDDEN == 0)));
         }
     }
     out.push_str(&format!("\n bars: {:?}", BARS.lock().iter().map(|b| b.1).collect::<Vec<_>>()));

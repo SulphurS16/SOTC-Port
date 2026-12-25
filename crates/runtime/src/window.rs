@@ -124,6 +124,8 @@ const LET_GO: std::time::Duration = std::time::Duration::from_millis(80);
 fn holds() -> bool {
     HELD.lock().is_some_and(|h| h.1.is_none())
 }
+/// The window hears of the mouse wherever it is, from the button's going down until it is up (a click may close the menu it was made in: it is let go all the same).
+static GRABBED: AtomicBool = AtomicBool::new(false);
 /// Up again. False: it wasn't held.
 fn let_go() -> bool {
     let at = pointer_at();
@@ -1210,7 +1212,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     POINTER_LEFT.fetch_add(1, Ordering::Relaxed);
                     let at = pointer_at();
                     *HELD.lock() = at.map(|a| (a, None));
-                    // (Until it is let go the window hears of it, wherever it is.)
+                    GRABBED.store(true, Ordering::Relaxed);
                     unsafe { SetCapture(hwnd) };
                 }
                 WM_RBUTTONDOWN => _ = POINTER_RIGHT.fetch_add(1, Ordering::Relaxed),
@@ -1218,8 +1220,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
             0
         }
-        WM_LBUTTONUP if let_go() => {
+        WM_LBUTTONUP if GRABBED.swap(false, Ordering::Relaxed) => {
+            let_go();
             unsafe { ReleaseCapture() };
+            0
+        }
+        WM_CAPTURECHANGED => {
+            GRABBED.store(false, Ordering::Relaxed);
+            let_go();
             0
         }
         WM_MOUSEWHEEL if POINTER_MODE.load(Ordering::Relaxed) => {
@@ -1309,6 +1317,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_SYSCOMMAND if ACTIVE.load(Ordering::Relaxed) && matches!((wp & 0xFFF0) as u32, SC_SCREENSAVE | SC_MONITORPOWER) => 0,
         WM_KILLFOCUS => {
             *HELD.lock() = None;
+            if GRABBED.swap(false, Ordering::Relaxed) {
+                unsafe { ReleaseCapture() };
+            }
             unsafe { release() };
             clear_input();
             0
