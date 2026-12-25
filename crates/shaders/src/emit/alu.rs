@@ -742,6 +742,12 @@ fn uout(tr: &mut T, v: &V, x: Word) -> R<()> {
 fn write_mask(tr: &mut T, sdst: u16, c: Word) -> R<()> {
     let act = tr.active()?;
     let c = e(tr.b.logical_and(tr.t.bool_, None, c, act))?;
+    if tr.at_walked {
+        // (All lanes' answers, for scalar instructions that go through them one by one.)
+        let (lo, hi) = tr.group_mask(c)?;
+        tr.set_sreg(sdst as u32, lo)?;
+        return tr.set_sreg(sdst as u32 + 1, hi);
+    }
     let v = tr.bool_to_u(c)?;
     let z = tr.u(0);
     tr.in_write_mask = true;

@@ -433,7 +433,7 @@ pub fn control(line: &str) {
         // into the log; for what `peek` can't read.
         Some("fetch") => {
             let a = w.next().and_then(|v| u64::from_str_radix(v.trim_start_matches("0x"), 16).ok()).unwrap_or(0);
-            let n = w.next().and_then(|v| v.parse().ok()).unwrap_or(16u32).clamp(1, 4096);
+            let n = w.next().and_then(|v| v.parse().ok()).unwrap_or(16u32).clamp(1, 4 << 20);
             FETCH.lock().push((a, n));
         }
         // What the static world is made of.
@@ -742,6 +742,15 @@ pub fn save(l: Vec<Taken>, submission: u64) {
             for (a, n, b) in fetched {
                 // SAFETY: the card is done with the buffer: n words.
                 let w = unsafe { std::slice::from_raw_parts(b.ptr() as *const u32, n as usize) };
+                // (More than one reads in a log: into a file of the run's folder.)
+                if n > 4096 {
+                    let bytes: Vec<u8> = w.iter().flat_map(|x| x.to_le_bytes()).collect();
+                    if let Some(d) = crate::run_dir() {
+                        let f = d.join(format!("fetch_{a:x}.bin"));
+                        crate::info!("native: fetch {a:#x}: {n} words in {} ({:?})", f.display(), std::fs::write(&f, bytes).err());
+                    }
+                    continue;
+                }
                 for (i, c) in w.chunks(8).enumerate() {
                     crate::info!("native: fetch {:#x}: {c:08x?}", a + i as u64 * 32);
                 }

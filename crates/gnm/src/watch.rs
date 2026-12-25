@@ -135,13 +135,15 @@ pub fn say(core: &Core, what: &str, name: &str, user: &[u32]) {
     }
     let mut seen = vec![];
     // Pointers in the registers, then those in what they lead to.
-    let mut next: Vec<(u64, u32)> = user.chunks(2).filter(|c| c.len() == 2).map(|c| (c[0] as u64 | (c[1] as u64) << 32, 0)).collect();
+    // (Descriptions of buffers have how far apart their items lie above the address.)
+    let to = |c: &[u32]| c[0] as u64 | (c[1] as u64 & 0xFFF) << 32;
+    let mut next: Vec<(u64, u32)> = user.chunks(2).filter(|c| c.len() == 2).map(|c| (to(c), 0)).collect();
     while let Some((a, depth)) = next.pop() {
         if a & 3 != 0 || a < 1 << 32 || seen.contains(&a) || core.space.read(a).is_none() {
             continue;
         }
         seen.push(a);
-        let n = if depth == 0 { 32 } else { *words };
+        let n = if depth == 0 { 32.max(*words) } else { *words };
         let w: Vec<u32> = (0..n as u64).map_while(|i| core.space.read(a + i * 4)).collect();
         gpu::say(0, &format!("watch: at {a:#x} ({depth} steps away)"));
         for (i, c) in w.chunks(8).enumerate() {
@@ -150,7 +152,7 @@ pub fn say(core: &Core, what: &str, name: &str, user: &[u32]) {
             }
         }
         if depth == 0 {
-            next.extend(w.chunks(2).map(|c| (c[0] as u64 | (c[1] as u64) << 32, depth + 1)));
+            next.extend(w.chunks(2).take(16).filter(|c| c.len() == 2).map(|c| (to(c), depth + 1)));
         }
     }
 }

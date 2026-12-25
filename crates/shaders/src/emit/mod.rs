@@ -225,6 +225,9 @@ pub(crate) struct T<'a> {
     pub ballot_wg: bool,
     pub ballot_valid: BTreeSet<u32>,
     pub in_write_mask: bool,
+    /// The compares whose registers hold all lanes' answers (`walked`), and whether the one being translated is one of them.
+    pub walked: BTreeSet<u32>,
+    pub at_walked: bool,
     /// Per-invocation stand-in for the group memory of graphics stages (the compiler's register spills).
     pub lane_lds: Option<Word>,
     pub lane_id: Option<Word>,
@@ -599,6 +602,32 @@ impl<'a> T<'a> {
         let h = e(self.b.load(u, None, hi, None, []))?;
         Ok((l, h))
     }
+    /// The mask of `c` over the lanes of the group (bit = lane, the invocation's index in it), its low and high words: across the group in wave mode, else
+    /// across the card's subgroup, which holds the whole group then.
+    pub fn group_mask(&mut self, c: Word) -> R<(Word, Word)> {
+        if self.wave {
+            return self.wave_ballot(c);
+        }
+        let u = self.t.u32;
+        self.b.capability(Capability::GroupNonUniform);
+        self.b.capability(Capability::GroupNonUniformArithmetic);
+        let idx = self.local_index.ok_or("local index missing")?;
+        let sg = self.u(spirv::Scope::Subgroup as u32);
+        let (one, zero, k31, k5) = (self.u(1), self.u(0), self.u(31), self.u(5));
+        let sh = e(self.b.bitwise_and(u, None, idx, k31))?;
+        let bit = e(self.b.shift_left_logical(u, None, one, sh))?;
+        let bit = e(self.b.select(u, None, c, bit, zero))?;
+        let half = e(self.b.shift_right_logical(u, None, idx, k5))?;
+        let mut out = [zero; 2];
+        let halves = if self.spec.cs_local_size.iter().product::<u32>() > 32 { 2 } else { 1 };
+        for (k, o) in out.iter_mut().enumerate().take(halves) {
+            let kk = self.u(k as u32);
+            let mine = e(self.b.i_equal(self.t.bool_, None, half, kk))?;
+            let b = e(self.b.select(u, None, mine, bit, zero))?;
+            *o = e(self.b.group_non_uniform_bitwise_or(u, None, sg, spirv::GroupOperation::Reduce, b, None))?;
+        }
+        Ok((out[0], out[1]))
+    }
     /// Wave mode: whether `c` holds in any invocation of the workgroup.
     pub fn wave_any(&mut self, c: Word) -> R<Word> {
         let u = self.t.u32;
@@ -916,12 +945,53 @@ fn block_ranges(code: &[Inst], starts: &BTreeSet<u32>) -> Vec<std::ops::Range<us
         .collect()
 }
 
-/// Whether the program runs in wave mode (see `Spec::wave_mode`): a compute
-/// workgroup of at most one wave whose lanes share data. Programs that walk
-/// lane masks (s_ff1 over a v_cmp ballot, s_bcnt, v_mbcnt, ...) stay per-lane:
-/// masks hold only each invocation's own bit, and a workgroup-uniform loop
-/// over such a mask ran with garbage items until the GPU timed out
-/// (cs 0x105fd07700, run 20261011-105139).
+/// What a scalar instruction does with the pair of registers at `d`: nothing, reads it as a number (all lanes' answers together: `s_ff1_i32_b32`,
+/// `s_cmp_lg_u32`, any 32-bit arithmetic), or as each lane's own answer (`s_and_saveexec_b64`, `s_and_b64`).
+fn mask_read(i: &Inst, d: u32) -> Option<bool> {
+    let at = |s: u16| s as u32 == d || s as u32 == d + 1;
+    let n = i.name();
+    let counts = ["s_ff0", "s_ff1", "s_flbit", "s_bcnt", "s_brev"].iter().any(|p| n.starts_with(p));
+    match i.enc {
+        Enc::Sop1 if at(i.ssrc0()) => Some(counts || !gcn::sop_is_64(i.enc, i.op)),
+        Enc::Sop2 if at(i.ssrc0()) || at(i.ssrc1()) => Some(!gcn::sop_is_64(i.enc, i.op)),
+        Enc::Sopc if at(i.ssrc0()) || at(i.ssrc1()) => Some(true),
+        _ => None,
+    }
+}
+
+/// The compares (by pc) whose mask scalar instructions walk: every lane looks at a thing of its own, and then all go together through those that were
+/// found, one bit after the other (`v_cmp_ne_u32 s14, 0, v6`, `s_cmp_lg_u32 s14, 0`, `s_ff1_i32_b32`). Their registers hold the wave's whole
+/// mask. A mask of one's own bit alone made every lane look at the first thing instead of its own: the light of everything that moves (`cs_dynamicprobeupdate`)
+/// came from the wrong light points until 2026-12-25, black where none of those was near.
+fn walked(code: &[Inst]) -> BTreeSet<u32> {
+    let mut found = BTreeSet::new();
+    for (k, c) in code.iter().enumerate() {
+        let d = match c.enc {
+            Enc::Vopc => gcn::OP_VCC_LO as u32,
+            Enc::Vop3 if c.op < 0x100 => c.vdst() as u32,
+            _ => continue,
+        };
+        if d == gcn::OP_EXEC_LO as u32 || (c.op >> 4) & 1 == 1 {
+            continue;
+        }
+        for i in &code[k + 1..] {
+            match mask_read(i, d) {
+                Some(true) => {
+                    found.insert(c.pc);
+                    break;
+                }
+                Some(false) => break,
+                None => {}
+            }
+            let compares = matches!(i.enc, Enc::Vopc if d == gcn::OP_VCC_LO as u32) || matches!(i.enc, Enc::Vop3 if i.op < 0x100 && i.vdst() as u32 == d);
+            if compares || sgpr_writes(i).is_some_and(|(first, n)| first <= d + 1 && d < first + n) {
+                break;
+            }
+        }
+    }
+    found
+}
+
 /// Whether wave mode can run `code`: a compute program of one wave (<= 64
 /// lanes) without lane masks walked by scalar instructions or read as data
 /// (`v_mbcnt` of an all-ones mask, the lane index, aside: see below).
@@ -950,6 +1020,10 @@ fn wave_mode_needed(code: &[Inst], spec: &Spec) -> bool {
         return false;
     }
     if workgroup_ballots(code, spec) {
+        return true;
+    }
+    // (Lanes that walk a mask together, on a card whose subgroups are smaller than the group.)
+    if x.max(1) * y.max(1) * z.max(1) > spec.subgroup_size && !walked(code).is_empty() {
         return true;
     }
     if spec.wave_mode == 0 {
@@ -1517,6 +1591,8 @@ fn translate_as(program: &Program, options: &Options, variant: &Variant, code: &
         ballot_wg: false,
         ballot_valid: BTreeSet::new(),
         in_write_mask: false,
+        walked: if spec.stage == Stage::Compute && n_local <= 64 { walked(code) } else { BTreeSet::new() },
+        at_walked: false,
         lane_lds: None,
         lane_id: None,
         sg_lane_var: None,
@@ -1552,7 +1628,7 @@ fn translate_as(program: &Program, options: &Options, variant: &Variant, code: &
     // (Programs reading compare masks as data need the lanes that branched past a construct to rejoin the others at its merge:
     // maximal reconvergence.)
     let ballots = spec.wave_ballot && spec.stage == Stage::Compute && (n_local <= spec.subgroup_size || tr.wave) && !mask_data_regs(code).is_empty();
-    let cf_plan = (starts.len() > 1 && (!ballots || spec.max_reconverge)).then(|| cfg::plan(code, &starts, &ranges));
+    let cf_plan = (starts.len() > 1 && (!(ballots || !tr.walked.is_empty()) || spec.max_reconverge)).then(|| cfg::plan(code, &starts, &ranges));
     let structured = starts.len() == 1 || matches!(&cf_plan, Some(Ok(_)));
     if let Some(Err(why)) = &cf_plan {
         tr.warn(format!("control flow kept as a dispatcher loop: {why}"));
@@ -1772,6 +1848,7 @@ fn translate_inst(tr: &mut T, ins: &Inst) -> R<()> {
             if reg >= 256 { tr.set_vreg(reg as u32 - 256, k)? } else { tr.set_sreg(reg as u32, k)? }
         }
     }
+    tr.at_walked = tr.walked.contains(&ins.pc);
     match ins.enc {
         Enc::Sop2 | Enc::Sop1 | Enc::Sopc | Enc::Sopk | Enc::Sopp => alu::scalar(tr, ins),
         Enc::Vop1 | Enc::Vop2 | Enc::Vopc | Enc::Vop3 => alu::vector(tr, ins),
@@ -1802,4 +1879,37 @@ pub fn image_uses(code: &[u32], user_registers: u16) -> R<Vec<(u32, ImageUse)>> 
     let plan = gcn::analysis::analyze_ex(&code, user_registers, memory::CODE_BASE, true);
     let s = shapes::Shapes::of(&code, &plan, &Variant::default(), None);
     Ok(code.iter().filter(|i| i.enc == Enc::Mimg).filter_map(|i| Some((i.pc, s.get(plan.inst_res.get(&i.pc)?.0)?))).collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ENDPGM: u32 = 0xBF81_0000;
+    /// `v_cmp_ne_u32 s[d:d+1], 0, v6`
+    fn compare(d: u32) -> [u32; 2] {
+        [0xD000_0000 | 0xC5 << 17 | d, 128 | 262 << 9]
+    }
+    fn sop1(op: u32, d: u32, s: u32) -> u32 {
+        0xBE80_0000 | d << 16 | op << 8 | s
+    }
+
+    #[test]
+    fn masks_that_are_walked_are_known() {
+        // Every lane looks at a thing of its own; then all go through what was found: v_cmp_ne_u32 s[14:15], 0, v6; s_cmp_lg_u32 s14, 0; s_ff1_i32_b32 s3, s14.
+        let [a, b] = compare(14);
+        let code = gcn::decode_program(&[a, b, 0xBF07_800E, sop1(19, 3, 14), ENDPGM]).unwrap();
+        assert_eq!(code[0].name(), "v_cmp_ne_u32");
+        assert_eq!(code[1].name(), "s_cmp_lg_u32");
+        assert_eq!(code[2].name(), "s_ff1_i32_b32");
+        assert_eq!(walked(&code).into_iter().collect::<Vec<_>>(), [code[0].pc]);
+        // Each lane goes by its own answer: s_and_saveexec_b64 s[2:3], s[14:15].
+        let code = gcn::decode_program(&[a, b, sop1(36, 2, 14), sop1(19, 3, 14), ENDPGM]).unwrap();
+        assert_eq!(code[1].name(), "s_and_saveexec_b64");
+        assert!(walked(&code).is_empty());
+        // Something else lies in the register by then: s_mov_b32 s14, s1.
+        let code = gcn::decode_program(&[a, b, sop1(3, 14, 1), sop1(19, 3, 14), ENDPGM]).unwrap();
+        assert_eq!(code[1].name(), "s_mov_b32");
+        assert!(walked(&code).is_empty());
+    }
 }
