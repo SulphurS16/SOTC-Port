@@ -1,5 +1,6 @@
 //! What the driver keeps in the processor's memory for pipelines: `drivermem PACK COUNT [TEXT IN THE NAME]` makes the pipelines of the first COUNT files with a vertex and a pixel
-//! program, joined from parts and whole, and says what the process's memory grew by at each step. (`GPU_COLD=1`: as no cache of ours knows them.)
+//! program, joined from parts and whole, and says what the process's memory grew by at each step, and what the system counts on the card. (`GPU_COLD=1`: as no cache of ours knows them.
+//! What is dropped goes only once some fifty submissions are over: until 2026-12-25 this program made none and found that letting pipelines go gives nothing back.)
 use gpu::{Format, Gpu, PipelineDesc};
 use shaders::{Options, Program, Stage, Variant};
 use std::sync::Arc;
@@ -67,6 +68,16 @@ fn main() {
         println!("{what}: {:+.0} MiB, {:.0} KiB a pipeline ({now:.0} in all); the card {:?} MiB", now - last, (now - last) * 1024.0 / n, g.video_memory().map(|x| x[1] >> 20));
         last = now;
     };
+    let settle = || {
+        for _ in 0..120 {
+            let n = g.submit(vec![g.commands().unwrap().finish()], &[], None).unwrap();
+            g.wait(n);
+            g.collect();
+            std::thread::sleep(std::time::Duration::from_millis(4));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(400));
+    };
+    settle();
     println!("{} pairs, {} MiB of SPIR-V", pairs.len(), words * 4 >> 20);
     step("before");
     let modules: Vec<_> = pairs.iter().filter_map(|(v, p)| Some((g.module(v).ok()?, g.module(p).ok()?))).collect();
@@ -80,13 +91,17 @@ fn main() {
     let joined: Vec<_> = parts.iter().filter_map(|(v, p)| g.join([input.clone(), v.clone(), p.clone(), output.clone()], false).ok()).collect();
     step("joined");
     drop(joined);
+    settle();
     step("the joined ones gone");
     drop(parts);
+    settle();
     step("the parts gone");
     let whole: Vec<_> = modules.iter().filter_map(|(v, p)| g.graphics(&of(Some(v), Some(p))).ok()).collect();
     step("whole ones");
     drop(modules);
+    settle();
     step("modules gone");
     drop(whole);
+    settle();
     step("whole ones gone");
 }
