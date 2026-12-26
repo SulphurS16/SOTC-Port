@@ -12,6 +12,7 @@ mod fog;
 mod film;
 mod frame;
 mod hold;
+mod hops;
 pub mod hung;
 pub mod hud;
 pub mod latency;
@@ -252,7 +253,7 @@ pub fn start(title: Option<&str>) -> Result<(), String> {
     pool::CHOSEN.store(crate::config::settings().texture_memory, std::sync::atomic::Ordering::Relaxed);
     // (The game's temporal anti-aliasing by an upscaler, when one is chosen.)
     gnm::context::INSTEAD.set(taa::instead).ok();
-    gnm::context::AFTER.set(rays::behind).ok();
+    gnm::context::AFTER.set(behind).ok();
     particles::begin();
     rays::begin();
     sizes_told();
@@ -506,6 +507,14 @@ pub fn stop() {
             }
         }
     }
+}
+
+/// What is done behind some of the game's programs: rays behind those that look the sun's shadows up and work out what lies in the corners, and what evens the blur.
+fn behind(c: &mut gnm::Context, p: &'static gnm::programs::Program, user: &[u32; 16]) {
+    if gnm::casters::ON.load(std::sync::atomic::Ordering::Relaxed) {
+        rays::behind(c, p, user);
+    }
+    hops::behind(c, p);
 }
 
 /// The processor's waits for the card (docs/native/WAITS.md, part 2).

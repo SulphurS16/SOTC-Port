@@ -400,6 +400,8 @@ pub fn control(line: &str) {
         },
         // smear 0|1: a picture's blur as long as this one frame makes it, or as the last 1/30 s does (`camera`).
         Some("smear") => super::camera::EVEN.store(w.next() != Some("0"), std::sync::atomic::Ordering::Relaxed),
+        // hops 0|1: what hops in a single frame blurred as far as that frame alone says, or no farther than on the console (`hops`).
+        Some("hops") => super::hops::ON.store(w.next() != Some("0"), std::sync::atomic::Ordering::Relaxed),
         // sync once|twice: what the processor writes while its pages are copied left for the next frame, or copied again (`memory::sync`).
         Some("sync") => match w.next() {
             Some("tell") => super::memory::tell_sync(),

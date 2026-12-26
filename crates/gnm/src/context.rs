@@ -15,7 +15,7 @@ use std::sync::Arc;
 /// records what it wants with `Context::instead` and answers true; false: the dispatch runs as the game's.
 pub type Instead = fn(&mut Context, &'static Program, &[u32; 16], &What) -> bool;
 pub static INSTEAD: std::sync::OnceLock<Instead> = std::sync::OnceLock::new();
-/// The same behind the dispatch of one of the game's programs, while somebody wants it (`casters::ON`).
+/// The same behind the dispatch of one of the game's programs.
 pub type After = fn(&mut Context, &'static Program, &[u32; 16]);
 pub static AFTER: std::sync::OnceLock<After> = std::sync::OnceLock::new();
 
@@ -1752,11 +1752,9 @@ impl Context {
 
     /// A dispatch of the game's was just told: what somebody wants done behind it (`AFTER`).
     fn behind(&mut self) {
-        if crate::casters::ON.load(std::sync::atomic::Ordering::Relaxed) {
-            if let (Some(f), Some(p)) = (AFTER.get(), self.stages[COMPUTE].program) {
-                let user = self.stages[COMPUTE].user;
-                f(self, p, &user);
-            }
+        if let (Some(f), Some(p)) = (AFTER.get(), self.stages[COMPUTE].program) {
+            let user = self.stages[COMPUTE].user;
+            f(self, p, &user);
         }
     }
     /// Compute work with the program and registers set. False: something is missing.

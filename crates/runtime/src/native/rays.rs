@@ -94,7 +94,8 @@ pub fn next_frame() {
     casters::EPOCH.fetch_add(1, AcqRel);
 }
 
-fn named(name: &str) -> Option<Arc<Texture>> {
+/// One of the engine's targets by its name.
+pub(super) fn named(name: &str) -> Option<Arc<Texture>> {
     static SEEN: Mutex<Option<HashMap<String, Arc<Texture>>>> = Mutex::new(None);
     let mut g = SEEN.lock();
     let m = g.get_or_insert_with(HashMap::new);

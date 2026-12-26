@@ -1,0 +1,42 @@
+#version 460
+// How far the blur of what moves reaches: a place that hops in a single frame is blurred no farther than on the console, whose shortest frame is a sixtieth of a second.
+#extension GL_EXT_samplerless_texture_functions : require
+#extension GL_EXT_nonuniform_qualifier : require
+#extension GL_EXT_shader_image_load_formatted : require
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 0) uniform texture2D images[];
+layout(set = 0, binding = 1) uniform writeonly image2D stores[];
+layout(set = 0, binding = 1, r32ui) uniform uimage2D whole[];
+layout(push_constant) uniform Constants {
+    // The game's two, as `motionblursetup` leaves them: how long a point's blur is (8 bits of 32 points, twice) and where to (8 and 8 bits of 64); how long, and how deep it lies (24 bits).
+    uint way, depth;
+    // How fast each place was so far, evened over a sixtieth of a second, and with this frame.
+    uint was, now;
+    uvec2 size;
+    // This frame against a sixtieth; how much its speed counts; the part of a blur's length that a frame is worth; nothing was kept.
+    float part, ease, gone;
+    uint fresh;
+};
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(p, ivec2(size)))) return;
+    uint w = imageLoad(whole[way], p).x;
+    float fast = float(w >> 24) * (32.0 / 255.0);
+    vec2 to = (vec2(w >> 8 & 255u, w & 255u) / 255.0 - 0.5) * 64.0;
+    float before = fast;
+    if (fresh == 0u) {
+        // (It came from one side or the other: where it was the fastest.)
+        ivec2 d = ivec2(round(to * gone)), last = ivec2(size) - 1;
+        before = texelFetch(images[was], p, 0).x;
+        if (d != ivec2(0)) before = max(before, max(texelFetch(images[was], clamp(p - d, ivec2(0), last), 0).x, texelFetch(images[was], clamp(p + d, ivec2(0), last), 0).x));
+    }
+    imageStore(stores[now], p, vec4(mix(before, fast, ease)));
+    // As fast as twice what it was: it is getting faster. Faster than that: a hop, as long as the console would have it.
+    float most = max(before * 2.0, fast * part);
+    if (fast <= most + 0.25) return;
+    to *= most / fast;
+    uint m = uint(clamp(most * (255.0 / 32.0), 0.0, 255.0));
+    uvec2 q = uvec2(clamp(to / 64.0 + 0.5, 0.0, 1.0) * 255.0);
+    imageStore(whole[way], p, uvec4(m << 24 | m << 16 | q.x << 8 | q.y));
+    imageStore(whole[depth], p, uvec4(m << 24 | imageLoad(whole[depth], p).x & 0xFFFFFFu));
+}

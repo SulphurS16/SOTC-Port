@@ -257,13 +257,14 @@ pub fn share() -> f32 {
 /// `PrepareMotionBlur`: how long the blur is, is the settings' share (their +0x398 and +0x39C: the shortest, the longest) over the scene's step.
 fn with_share(context: u64, make: impl FnOnce()) {
     let share = f32::from_bits(SHARE.load(Relaxed));
-    if share >= 0.999 {
-        return make();
-    }
-    // SAFETY: the engine's settings of the frame, of which only this function reads these two.
+    // SAFETY: the engine's settings of the frame, of which only this function reads these two; how long the blur is between them (+0x394), and the scene's step.
     unsafe {
         let set: u64 = rd(context + 0x48);
         let kept: [f32; 2] = rd(set + 0x398);
+        super::hops::told(rd(rd::<u64>(context + 0x10) + 0xd48), (kept[0] + (kept[1] - kept[0]) * rd::<f32>(set + 0x394)) * 0.5 * share.min(1.0));
+        if share >= 0.999 {
+            return make();
+        }
         wr(set + 0x398, kept.map(|x| x * share));
         make();
         wr(set + 0x398, kept);
