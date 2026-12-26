@@ -2,11 +2,10 @@
 //! package's `sce_sys/trophy/trophy00.trp` holds the icons as plain PNGs, but
 //! `TROPCONF.ESFM` (grades, hidden flags) and `TROP*.ESFM` (names and details
 //! per language) are AES-128-CBC encrypted -- each file a 16-byte IV, then the
-//! data -- with a key derived from the PS4's trophy key (user-supplied, like
-//! the package keys) and the title's NP communication ID: AES-128 of the ID,
-//! NUL-padded to 16 bytes, under the trophy key. The ID comes from the
-//! package's npbind.dat (an encrypted package entry `sotc-prep extract` and
-//! `meta` write to `sce_sys/`; this title's: NPWR13427_00); without it every
+//! data -- with a key derived from the PS4's trophy key (the player's own) and
+//! the title's NP communication ID: AES-128 of the ID, NUL-padded to 16 bytes,
+//! under the trophy key. The ID comes from `sce_sys/npbind.dat` where the
+//! player's copy has it (this title's: NPWR13427_00); without it every
 //! `NPWRnnnnn_00` is tried against TROPCONF's first block, which must begin
 //! the files' signature comment (`<!--Sce-Np-Trophy-Signature: ..-->`, then
 //! the XML) or an XML declaration. The decrypted files are game-derived:
