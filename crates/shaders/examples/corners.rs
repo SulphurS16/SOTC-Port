@@ -30,7 +30,7 @@ fn main() {
         let mut by: BTreeMap<u32, (BTreeSet<u16>, bool)> = BTreeMap::new();
         for i in code.iter().filter(|i| i.enc == gcn::Enc::Vintrp) {
             let e = by.entry(i.interp_attr()).or_default();
-            if i.op == 2 { drop(e.0.insert(i.interp_vsrc())) } else { e.1 = true }
+            if i.op == 2 { e.0.insert(i.interp_vsrc()); } else { e.1 = true }
         }
         some += by.values().any(|e| !e.0.is_empty()) as u32;
         let corners = by.iter().filter(|(at, e)| e.0.iter().any(|k| *k != 2) || !e.0.is_empty() && !p.pixel_inputs[**at as usize].flat).count() as u32;

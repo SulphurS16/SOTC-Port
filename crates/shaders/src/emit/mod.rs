@@ -1663,10 +1663,11 @@ fn translate_as(program: &Program, options: &Options, variant: &Variant, code: &
     // Control flow (planned here: it decides how ballots are kept).
     let starts = block_starts(code);
     let ranges = block_ranges(code, &starts);
-    // (Programs reading compare masks as data need the lanes that branched past a construct to rejoin the others at its merge:
-    // maximal reconvergence.)
+    // (Programs reading compare masks as data need the lanes that branched past a construct to rejoin the others at its merge: maximal reconvergence, where the card's driver has it. Without it
+    // they are built the same: drivers bring lanes together there by themselves, and always have, only nobody promises it. Until 2026-12-26 such cards got the loop over all blocks instead, where
+    // lanes come to a block in different turns: `xprindexculling` then left out triangles of the static world, whole walls of it.)
     let ballots = spec.wave_ballot && spec.stage == Stage::Compute && (n_local <= spec.subgroup_size || tr.wave) && !mask_data_regs(code).is_empty();
-    let cf_plan = (starts.len() > 1 && (!(ballots || !tr.walked.is_empty()) || spec.max_reconverge)).then(|| cfg::plan(code, &starts, &ranges));
+    let cf_plan = (starts.len() > 1).then(|| cfg::plan(code, &starts, &ranges));
     let structured = starts.len() == 1 || matches!(&cf_plan, Some(Ok(_)));
     if let Some(Err(why)) = &cf_plan {
         tr.warn(format!("control flow kept as a dispatcher loop: {why}"));

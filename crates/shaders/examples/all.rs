@@ -6,6 +6,7 @@
 //! `--hashes <file>`: each program and its translation's hash, a line each: which ones a change of the translator reaches (`diff` two of them).
 //! `--corners`: as for cards whose pixel programs can't read a triangle's corners, only those that do; `--write` then leaves the stage before each, too (<hash>-between.spv). `--every <n>`: every
 //! so many programs.
+//! `--lanes <n>`: as for a card whose lanes run so many together (AMD's before the RX 5000: 64).
 //! `--write` leaves each module as <hash>.spv (then tools/run/spvval.sh validates them) and an index.
 use shaders::{Options, Stage, Variant};
 use std::collections::{BTreeMap, HashMap};
@@ -75,7 +76,7 @@ fn main() {
     // (`--wishes`: with the levels they would like written down, `Options::wishes`.)
     let options = Options { wishes: a.iter().any(|x| x == "--wishes"), heat: a.iter().any(|x| x == "--heat"), ..Options::default() };
     let corners = a.iter().any(|x| x == "--corners");
-    let options = Options { barycentric: !corners, corner_stage: corners, ..options };
+    let options = Options { barycentric: !corners, corner_stage: corners, subgroup_size: opt("--lanes").and_then(|n| n.parse().ok()).unwrap_or(options.subgroup_size), ..options };
     if let Some(n) = opt("--every").and_then(|n| n.parse::<usize>().ok()) {
         programs = programs.into_iter().step_by(n.max(1)).collect();
     }
