@@ -271,9 +271,17 @@ pub struct Planned {
 struct Recent {
     drawn: HashSet<u64>,
     dispatched: HashSet<u64>,
+    /// What any start draws and dispatches in its first minutes, by the list the port carries (`know_first`): made before all else.
+    first: HashSet<u64>,
     file: Option<std::path::PathBuf>,
     /// What was written last: how many of each.
     written: (usize, usize),
+}
+
+impl Recent {
+    fn dispatches_soon(&self, h: u64) -> bool {
+        self.dispatched.contains(&h) || self.first.contains(&h)
+    }
 }
 
 impl Planned {
@@ -709,7 +717,11 @@ impl Programs {
                     // (Those earlier runs dispatched before the others.)
                     let kept = self.dispatched.lock().0.get(&h).copied();
                     match kept {
-                        Some(i) => self.kept_computes.lock().push((i, p)),
+                        // (What came last, and what any start wants, in front.)
+                        Some(i) => {
+                            let i = i + if self.recent.lock().dispatches_soon(h) { 0 } else { 1 << 24 };
+                            self.kept_computes.lock().push((i, p))
+                        }
                         None if everything => self.computes.lock().push(p),
                         None => {}
                     }
@@ -792,7 +804,7 @@ impl Programs {
                     if let Some(p) = kept {
                         COMPUTING[0].fetch_add(1, Relaxed);
                         counted = Some(0);
-                        resting = self.resting() && !self.recent.lock().dispatched.contains(&p.hash);
+                        resting = self.resting() && !self.recent.lock().dispatches_soon(p.hash);
                         break (p, p.edition());
                     }
                     // (Compute programs nothing is known to dispatch: with the list the port carries, after all that is known to be
@@ -831,7 +843,7 @@ impl Programs {
                     match later {
                         Some(s) => {
                             drop(q);
-                            if !self.resting() || self.recent.lock().drawn.contains(&self.as_kept(&s.key).number()) || !self.rest(&s.key) {
+                            if !self.resting() || self.soon(&self.as_kept(&s.key)) || !self.rest(&s.key) {
                                 s.made.get_or_init(|| self.make(&s.key).map_err(|e| gpu::say(2, &e)).ok());
                             }
                             self.storing.fetch_sub(1, Relaxed);
@@ -866,8 +878,8 @@ impl Programs {
             let _ = match p.source.stage {
                 _ if spare => {
                     let done = self.put_by(p, edition);
-                    if resting && NOBODY_PLAYS.load(Relaxed) && p.source.stage == Stage::Compute {
-                        self.put_by_forms(p, edition);
+                    if NOBODY_PLAYS.load(Relaxed) && p.source.stage == Stage::Compute {
+                        self.put_by_forms(p, edition, resting);
                     }
                     done
                 }
@@ -1452,10 +1464,11 @@ impl Programs {
     }
     /// The other forms play may want of a compute program that is known to be dispatched: for many dispatches at once, and one that notes how far things went for the pictures between frames.
     /// Compiled and put by while nobody plays. (Asked for in play they were compiled beside it: some thirty in the first ten minutes, half a second to a second each.)
-    fn put_by_forms(&self, p: &'static Program, edition: u8) {
+    /// (`known`: to be dispatched; the first form is only made for those.)
+    fn put_by_forms(&self, p: &'static Program, edition: u8, known: bool) {
         let Some(s) = self.shader(p) else { return };
         let lanes = if s.wave64 { 64 } else { self.options.subgroup_size };
-        let mut l = vec![edition];
+        let mut l = if known { vec![edition] } else { vec![] };
         if let Some((how, _)) = crate::moves::HOW.get()
             && matches!(p.moves(how), Some(shaders::Movers::Sprites(_)))
             && p.registers <= shaders::MOVES_WORDS
@@ -1525,10 +1538,18 @@ impl Programs {
         }
         r.file = Some(file);
     }
+    /// What a start wants in its first minutes, from the logos to the first steps of a new game: made first, whatever came last in the session before. (A list of numbers our own test run wrote
+    /// down, as `keep_recent` has them: the first launch of a new player waited for seven of them while the logos were shown, 2026-12-27.)
+    pub fn know_first(&self, packed: &[u8]) {
+        let t = miniz_oxide::inflate::decompress_to_vec_zlib(packed).ok().and_then(|b| String::from_utf8(b).ok()).unwrap_or_default();
+        let mut r = self.recent.lock();
+        r.first.extend(t.lines().filter_map(|l| u64::from_str_radix(l.trim(), 16).ok()));
+        gpu::say(0, &format!("what a start wants first: {} pipelines and compute programs", r.first.len()));
+    }
     /// Every second or so: what is drawn from now on is drawn then (`seconds` since the start). Every half minute that is written down.
     pub fn tick(&'static self, seconds: u32) {
         let before = self.now.swap(seconds, Relaxed);
-        if !self.resting() || before / 30 == seconds / 30 {
+        if !self.g.keeps() || before / 30 == seconds / 30 {
             return;
         }
         let drawn: Vec<u64> = self.pipelines.read().values().filter(|p| p.drawn.load(Relaxed) && p.last.load(Relaxed) + 180 > seconds).map(|p| self.as_kept(&p.key).number()).collect();
@@ -1644,7 +1665,7 @@ impl Programs {
         let d = t.elapsed();
         self.waited.0.fetch_add(1, Relaxed);
         self.waited.1.fetch_add(d.as_micros() as u64, Relaxed);
-        if d.as_millis() >= 100 {
+        if d.as_millis() >= if WHOLE.load(Relaxed) { 4 } else { 100 } {
             gpu::say(1, &format!("{} ms were waited for the pipeline of {}", d.as_millis(), what()));
         }
     }
@@ -1811,7 +1832,7 @@ impl Programs {
         drop(l);
         if drawn {
             self.slots.lock().push_back(s);
-        } else if self.resting() && self.recent.lock().drawn.contains(&self.as_kept(k).number()) {
+        } else if self.soon(&self.as_kept(k)) {
             self.later.lock().push_front(s);
         } else {
             self.later.lock().push_back(s);
@@ -1820,6 +1841,12 @@ impl Programs {
         let _q = self.queue.lock();
         self.more.notify_one();
         s
+    }
+
+    /// It was drawn with lately, or any start draws with it.
+    fn soon(&self, k: &Kept) -> bool {
+        let (n, r) = (k.number(), self.recent.lock());
+        r.first.contains(&n) || r.drawn.contains(&n)
     }
 
     /// What such a part is made for.

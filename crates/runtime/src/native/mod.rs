@@ -298,6 +298,7 @@ pub fn start(title: Option<&str>) -> Result<(), String> {
     }
     // (What our test runs met everywhere: known on a player's first start already. `SOTC_PROGRAM_LIST=0`: without, to compare.)
     if !std::env::var("SOTC_PROGRAM_LIST").is_ok_and(|v| v == "0") {
+        core.programs.know_first(include_bytes!("first.list"));
         core.programs.know(include_bytes!("programs.list"));
     }
     // (What no list names is compiled for the disk while the launcher prepares, `prepare`, `Programs::put_by`; in play never before something asks for it: until 2026-12-26 it was compiled
