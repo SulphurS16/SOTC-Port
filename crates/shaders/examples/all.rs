@@ -4,6 +4,8 @@
 //! `--arrays <file>`: each program and the bytes of arrays every lane of it has for itself (the driver may set scratch memory aside for them, as much as the largest needs), written ones and
 //! tables that never change, a line each.
 //! `--hashes <file>`: each program and its translation's hash, a line each: which ones a change of the translator reaches (`diff` two of them).
+//! `--corners`: as for cards whose pixel programs can't read a triangle's corners, only those that do; `--write` then leaves the stage before each, too (<hash>-between.spv). `--every <n>`: every
+//! so many programs.
 //! `--write` leaves each module as <hash>.spv (then tools/run/spvval.sh validates them) and an index.
 use shaders::{Options, Stage, Variant};
 use std::collections::{BTreeMap, HashMap};
@@ -72,6 +74,11 @@ fn main() {
     let moves = a.iter().any(|x| x == "--moves").then_some(shaders::Moves { tables: [0x10, 0x20], before: 0x50, record: 0xC0, after: 0x100, models: 0xD0 });
     // (`--wishes`: with the levels they would like written down, `Options::wishes`.)
     let options = Options { wishes: a.iter().any(|x| x == "--wishes"), heat: a.iter().any(|x| x == "--heat"), ..Options::default() };
+    let corners = a.iter().any(|x| x == "--corners");
+    let options = Options { barycentric: !corners, corner_stage: corners, ..options };
+    if let Some(n) = opt("--every").and_then(|n| n.parse::<usize>().ok()) {
+        programs = programs.into_iter().step_by(n.max(1)).collect();
+    }
     if let Some(m) = &moves {
         programs.retain(|(_, _, p)| matches!(p.moves(m), Some(shaders::Movers::Sprites(_))));
     }
@@ -96,6 +103,7 @@ fn main() {
                 let r = std::panic::catch_unwind(|| p.translate(&options, &Variant { moves, ..Default::default() })).unwrap_or_else(|_| Err("panicked".into()));
                 times.lock().unwrap().push((t.elapsed().as_secs_f32() * 1e3, *hash, r.as_ref().map_or(0, |x| x.spirv.len())));
                 match r {
+                    Ok(x) if corners && x.corners.is_none() => {}
                     Ok(x) => {
                         good.fetch_add(1, Ordering::Relaxed);
                         words.fetch_add(x.spirv.len(), Ordering::Relaxed);
@@ -115,6 +123,12 @@ fn main() {
                         if let Some(d) = &write {
                             let b: Vec<u8> = x.spirv.iter().flat_map(|w| w.to_le_bytes()).collect();
                             std::fs::write(format!("{d}/{hash:016x}.spv"), b).unwrap();
+                            // (Behind a vertex program that hands on all of it but the last, and a draw's own pointer.)
+                            if let Some(c) = &x.corners {
+                                let all = c.values.iter().fold(c.others, |m, v| m | 1 << v.0);
+                                let b: Vec<u8> = c.stage(all & !(1 << all.ilog2()), true).iter().flat_map(|w| w.to_le_bytes()).collect();
+                                std::fs::write(format!("{d}/{hash:016x}-between.spv"), b).unwrap();
+                            }
                         }
                     }
                     Err(x) => {

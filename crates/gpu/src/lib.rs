@@ -50,6 +50,8 @@ pub struct Caps {
     pub dynamic_clamp: bool,
     /// Pixel programs can read a triangle's three corners.
     pub barycentric: bool,
+    /// They can't, and a geometry stage may stand before them to hand the corners on.
+    pub corner_stage: bool,
     /// The fewest and most lanes a compute program's subgroup can be asked to have, and how many it has unasked.
     pub lanes: (u32, u32),
     pub usual_lanes: u32,
@@ -268,6 +270,22 @@ pub enum Topology {
     TriangleFan,
 }
 
+/// A small program that stands between a vertex and a pixel program, by its words. (Made into the device's object for each pipeline alone: one shared by hundreds would have
+/// their compilers wait for each other.)
+pub struct Between {
+    pub(crate) key: u64,
+    pub(crate) words: Vec<u32>,
+}
+impl Between {
+    pub fn new(words: Vec<u32>) -> Between {
+        Between { key: words.iter().fold(0xcbf2_9ce4_8422_2325, |h, w| (h ^ *w as u64).wrapping_mul(0x100_0000_01b3)), words }
+    }
+    /// Its number: the same words always have it, others never.
+    pub fn key(&self) -> u64 {
+        self.key
+    }
+}
+
 /// All that is fixed in a pipeline. What isn't here is set while recording: viewport, scissor, culling, winding, depth and
 /// stencil tests, depth bias, blend constants, the topology within its class.
 #[derive(Clone, Default)]
@@ -276,6 +294,8 @@ pub struct PipelineDesc<'a> {
     /// The vertex program's specialization constants, numbered from 0, where they are given.
     pub vertex_constants: &'a [u32],
     pub pixel: Option<&'a Module>,
+    /// The geometry stage between the two that hands on what the pixel program reads of a triangle's corners (`Caps::corner_stage`).
+    pub corners: Option<&'a Between>,
     pub topology: Topology,
     pub blend: [Blend; 8],
     pub colors: [Format; 8],

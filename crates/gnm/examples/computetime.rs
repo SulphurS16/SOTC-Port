@@ -16,6 +16,7 @@ fn main() {
     println!("{} ({})", c.name, c.driver);
     let options = Options {
         barycentric: c.barycentric,
+        corner_stage: c.corner_stage,
         subgroup_size: if (c.lanes.0..=c.lanes.1).contains(&32) { 32 } else { c.usual_lanes },
         max_reconverge: c.reconverge,
         quads: c.quads,

@@ -52,6 +52,15 @@ impl Drop for Module {
     }
 }
 
+/// A program's object for one pipeline alone.
+struct OwnModule<'a>(&'a Gpu, vk::ShaderModule);
+impl Drop for OwnModule<'_> {
+    fn drop(&mut self) {
+        // SAFETY: the pipeline is made; it doesn't need it any more.
+        unsafe { self.0.dev.destroy_shader_module(self.1, None) };
+    }
+}
+
 pub struct Pipeline {
     gpu: &'static Gpu,
     pub(crate) raw: vk::Pipeline,
@@ -321,6 +330,8 @@ impl Gpu {
         if has(Lib::PRE_RASTERIZATION_SHADERS) {
             w.extend([d.vertex.map_or(0, |m| m.key), d.vertex_constants.len() as u64, (d.wireframe && self.caps.wide_fill) as u64 | (d.clamp_depth as u64) << 1 | (d.undrawn as u64) << 2]);
             w.extend(d.vertex_constants.iter().map(|x| *x as u64));
+            // (Only where there is one: what was kept without stays good.)
+            w.extend(d.corners.map(|m| m.key));
         }
         if has(Lib::FRAGMENT_SHADER) {
             w.push(d.pixel.map_or(0, |m| m.key));
@@ -362,6 +373,14 @@ impl Gpu {
                 stages.push(x);
                 held.push(raw);
             }
+        }
+        let between = d.corners.filter(|_| has(Lib::PRE_RASTERIZATION_SHADERS));
+        let own = match between {
+            Some(b) if known.is_none() => Some(OwnModule(self, self.raw_module(&b.words)?)),
+            _ => None,
+        };
+        if between.is_some() {
+            stages.push(vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::GEOMETRY).module(own.as_ref().map_or(vk::ShaderModule::null(), |m| m.1)).name(c"main"));
         }
         let vi = vk::PipelineVertexInputStateCreateInfo::default();
         let ia = vk::PipelineInputAssemblyStateCreateInfo::default().topology(topology(d.topology));

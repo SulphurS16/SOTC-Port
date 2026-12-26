@@ -9,6 +9,7 @@
 pub mod handed;
 mod alu;
 mod cfg;
+pub mod corners;
 mod formats;
 mod images;
 mod inside;
@@ -64,6 +65,8 @@ pub(crate) struct Spec {
     /// The side of the surface comes in every bit of its register, not in the sign alone.
     pub side_in_all_bits: bool,
     pub barycentric: bool,
+    /// `Options::corner_stage`.
+    pub corner_stage: bool,
     pub subgroup_size: u32,
     pub max_reconverge: bool,
     /// `Options::quads`.
@@ -180,8 +183,11 @@ pub(crate) struct T<'a> {
     pub out_mrt: HashMap<u32, (Word, Word)>,
     pub out_depth: Option<Word>,
     pub in_attrs: HashMap<u32, Word>,
-    /// Attributes read at the triangle's corners: inputs of three vec4s.
+    /// Attributes read at the triangle's corners: inputs of three vec4s, or where `corners` says.
     pub pervertex: BTreeSet<u32>,
+    /// Where the stage before a pixel program puts the corners' values and the weights, and the inputs for the second and third (attribute, corner).
+    pub corners: Option<corners::Corners>,
+    pub corner_vars: HashMap<(u32, u32), Word>,
     /// Conversions to whole numbers of a number just interpolated, by their places (`whole_numbers`).
     pub whole: BTreeSet<u32>,
     /// Which group of its dispatch this is, where that isn't what the card says (`Variant::many`).
@@ -891,10 +897,10 @@ impl<'a> T<'a> {
     }
 }
 
-/// Pixel inputs read at the triangle's corners (with barycentrics): `v_interp_mov_f32` of P10/P20, or of P0 for an input
+/// Pixel inputs read at the triangle's corners (where they can be): `v_interp_mov_f32` of P10/P20, or of P0 for an input
 /// that isn't flat. Their `v_interp_p1/p2` interpolate from the corners with the I/J the program passes.
 fn pervertex_attrs(code: &[Inst], spec: &Spec, inputs: &[Parameter]) -> BTreeSet<u32> {
-    if spec.stage != Stage::Pixel || !spec.barycentric {
+    if spec.stage != Stage::Pixel || !(spec.barycentric || spec.corner_stage) {
         return BTreeSet::new();
     }
     code.iter()
@@ -1440,6 +1446,7 @@ fn spec_of(p: &Program, o: &Options, v: &Variant) -> Spec {
         ps_input_addr: 0,
         side_in_all_bits: false,
         barycentric: o.barycentric,
+        corner_stage: o.corner_stage && !o.barycentric,
         subgroup_size: o.subgroup_size,
         max_reconverge: o.max_reconverge,
         quads: o.quads,
@@ -1552,6 +1559,11 @@ fn translate_as(program: &Program, options: &Options, variant: &Variant, code: &
     let n_local: u32 = spec.cs_local_size.iter().product();
     let uniform_rfl = if wave && n_local == 64 { uniform::uniform_readfirstlanes(code) } else { BTreeSet::new() };
     let lane_runs = if wave && n_local == 64 && !options.wave_votes { uniform::lane_read_runs(code, &uniform_rfl, &mask_data_regs(code)).into_iter().collect() } else { HashMap::default() };
+    let mut pervertex = pervertex_attrs(code, spec, &program.pixel_inputs);
+    let corners = if spec.corner_stage { corners::Corners::of(program, if spec.ps_input_addr == 0 { 2 } else { spec.ps_input_addr }, &pervertex) } else { None };
+    if corners.is_none() && !spec.barycentric {
+        pervertex.clear();
+    }
     let mut tr = T {
         b,
         t,
@@ -1579,7 +1591,9 @@ fn translate_as(program: &Program, options: &Options, variant: &Variant, code: &
         out_mrt: HashMap::default(),
         out_depth: None,
         in_attrs: HashMap::default(),
-        pervertex: pervertex_attrs(code, spec, &program.pixel_inputs),
+        pervertex,
+        corners,
+        corner_vars: HashMap::default(),
         whole: whole_numbers(code, spec, &program.pixel_inputs),
         group: None,
         bary: [None, None],
@@ -1847,6 +1861,7 @@ fn translate_as(program: &Program, options: &Options, variant: &Variant, code: &
         writes_memory: writes,
         outputs: program.exports.iter().filter(|p| tr.out_params.contains_key(&(p.semantic as u32))).fold(0, |a, p| a | 1 << p.semantic),
         inputs: tr.in_attrs.keys().fold(0, |a, &i| a | 1u32 << program.pixel_inputs[i as usize].semantic),
+        corners: tr.corners,
         wave: tr.wave,
         wave64,
         subgroups,

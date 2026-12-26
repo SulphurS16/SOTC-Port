@@ -43,6 +43,7 @@ fn main() {
             vertex_constants: &[],
             vertex: Some(&quads[which]),
             pixel: Some(m),
+            corners: None,
             topology: Topology::Triangles,
             blend: std::array::from_fn(|_| Blend { mask: 15, ..Default::default() }),
             colors: std::array::from_fn(|i| if i == 0 { Format(56) } else { Format::NONE }),

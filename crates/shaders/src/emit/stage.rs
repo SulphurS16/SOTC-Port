@@ -71,9 +71,8 @@ pub fn inputs(tr: &mut T) -> R<()> {
                     let val = match bit {
                         // I and J, perspective (0-2) or linear (4-6): the weights of the second and third corner (those of
                         // samples and centroids taken at the centre: there is one sample).
-                        0..=2 | 4..=6 if tr.spec.barycentric => {
-                            let b = bary_coord(tr, bit < 4)?;
-                            let c = e(tr.b.composite_extract(tr.t.f32, None, b, [k + 1]))?;
+                        0..=2 | 4..=6 if tr.spec.barycentric || tr.corners.is_some() => {
+                            let c = weight(tr, bit < 4, k)?;
                             tr.to_u(c)?
                         }
                         8..=11 => {
@@ -181,17 +180,25 @@ pub fn inputs(tr: &mut T) -> R<()> {
 // ---------------------------------------------------------------------------
 // Between the stages: a value's semantic is its location, so any vertex program fits any pixel program
 
-/// The barycentric coordinates, perspective or linear.
-fn bary_coord(tr: &mut T, persp: bool) -> R<Word> {
-    let var = match tr.bary[persp as usize] {
-        Some(v) => v,
-        None => {
-            let v = tr.input(tr.t.v3f, Some(if persp { BuiltIn::BaryCoordKHR } else { BuiltIn::BaryCoordNoPerspKHR }), None);
-            tr.bary[persp as usize] = Some(v);
+/// The weight of a triangle's second (`k` 0) or third corner, in perspective or linear: the card's own, or what the stage before hands on (`corners`).
+fn weight(tr: &mut T, persp: bool, k: u32) -> R<Word> {
+    let place = tr.corners.as_ref().map(|c| c.weights[persp as usize]);
+    let (ty, k) = if place.is_some() { (tr.t.v2f, k) } else { (tr.t.v3f, k + 1) };
+    let var = match (tr.bary[persp as usize], place) {
+        (Some(v), _) => v,
+        (_, Some(None)) => return Ok(tr.f(0.0)),
+        (_, Some(Some(l))) => {
+            let v = tr.input(ty, None, Some(l as u32));
+            if !persp {
+                tr.b.decorate(v, Decoration::NoPerspective, []);
+            }
             v
         }
+        _ => tr.input(ty, Some(if persp { BuiltIn::BaryCoordKHR } else { BuiltIn::BaryCoordNoPerspKHR }), None),
     };
-    e(tr.b.load(tr.t.v3f, None, var, None, []))
+    tr.bary[persp as usize] = Some(var);
+    let v = e(tr.b.load(ty, None, var, None, []))?;
+    e(tr.b.composite_extract(tr.t.f32, None, v, [k]))
 }
 
 pub fn interp(tr: &mut T, ins: &Inst) -> R<()> {
@@ -209,16 +216,16 @@ pub fn interp(tr: &mut T, ins: &Inst) -> R<()> {
     let var = match tr.in_attrs.get(&attr) {
         Some(&v) => v,
         None => {
-            let ty = if corners {
+            let ty = if corners && tr.corners.is_none() {
                 let three = tr.u(3);
                 tr.b.type_array(tr.t.v4f, three)
             } else {
                 tr.t.v4f
             };
             let v = tr.input(ty, None, Some(p.semantic as u32));
-            if corners {
+            if corners && tr.corners.is_none() {
                 tr.b.decorate(v, Decoration::PerVertexKHR, []);
-            } else if p.flat {
+            } else if corners || p.flat {
                 tr.b.decorate(v, Decoration::Flat, []);
             } else if p.linear {
                 tr.b.decorate(v, Decoration::NoPerspective, []);
@@ -231,8 +238,23 @@ pub fn interp(tr: &mut T, ins: &Inst) -> R<()> {
         // As the console interpolates: P0 + I * (P1 - P0) + J * (P2 - P0), with the I and J the program passes. Reads of the
         // second and third corner give their own values for inputs handed over raw, else their distance from the first.
         let corner = |tr: &mut T, k: u32| -> R<Word> {
-            let kk = tr.u(k);
-            let q = e(tr.b.access_chain(tr.t.in_v4f, None, var, [kk]))?;
+            let place = tr.corners.as_ref().map(|c| if k == 0 { None } else { c.place(p.semantic, k) });
+            let q = match place {
+                None => {
+                    let kk = tr.u(k);
+                    e(tr.b.access_chain(tr.t.in_v4f, None, var, [kk]))?
+                }
+                Some(None) => var,
+                Some(Some(l)) => match tr.corner_vars.get(&(attr, k)) {
+                    Some(&v) => v,
+                    None => {
+                        let v = tr.input(tr.t.v4f, None, Some(l));
+                        tr.b.decorate(v, Decoration::Flat, []);
+                        tr.corner_vars.insert((attr, k), v);
+                        v
+                    }
+                },
+            };
             let v = e(tr.b.load(tr.t.v4f, None, q, None, []))?;
             e(tr.b.composite_extract(f, None, v, [chan]))
         };

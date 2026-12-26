@@ -760,6 +760,7 @@ impl Textures {
                     vertex_constants: &[],
                     vertex: Some(&v),
                     pixel: Some(&p),
+                    corners: None,
                     topology: gpu::Topology::Triangles,
                     blend: Default::default(),
                     colors: [Format::NONE; 8],

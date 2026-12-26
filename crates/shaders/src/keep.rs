@@ -247,6 +247,13 @@ impl Shader {
         }
         w.u32(self.outputs);
         w.u32(self.inputs);
+        w.u8(self.corners.is_some() as u8);
+        if let Some(c) = &self.corners {
+            w.len(c.values.len());
+            c.values.iter().for_each(|(s, more)| [*s, more[0], more[1]].into_iter().for_each(|x| w.u8(x)));
+            c.weights.iter().for_each(|x| w.u8(x.unwrap_or(u8::MAX)));
+            w.u32(c.others);
+        }
         w.len(self.images.len());
         for i in &self.images {
             put_image(&mut w, i);
@@ -275,6 +282,13 @@ impl Shader {
         let (targets, whole_targets) = (r.u8()?, r.u8()?);
         let (writes_depth, writes_memory, wave, wave64, subgroups, structured) = (r.bool()?, r.bool()?, r.bool()?, r.bool()?, r.bool()?, r.bool()?);
         let (outputs, inputs) = (r.u32()?, r.u32()?);
+        let corners = if r.bool()? {
+            let values = (0..r.len()?).map(|_| Some((r.u8()?, [r.u8()?, r.u8()?]))).collect::<Option<Vec<_>>>()?;
+            let mut weight = || r.u8().map(|x| (x != u8::MAX).then_some(x));
+            Some(crate::Corners { values, weights: [weight()?, weight()?], others: r.u32()? })
+        } else {
+            None
+        };
         let images = (0..r.len()?).map(|_| get_image(&mut r)).collect::<Option<Vec<_>>>()?;
         let sources = (0..r.len()?).map(|_| crate::Source::get(&mut r)).collect::<Option<Vec<_>>>()?;
         let reach = crate::Reach::get(&mut r)?;
@@ -282,7 +296,7 @@ impl Shader {
         let warnings = (0..r.len()?).map(|_| r.str()).collect::<Option<Vec<_>>>()?;
         let n = r.u32()? as usize;
         let spirv = (0..n).map(|_| r.u32()).collect::<Option<Vec<_>>>()?;
-        r.done().then_some(Shader { spirv, stage, targets, whole_targets, writes_depth, writes_memory, outputs, inputs, wave, wave64, subgroups, structured, images, sources, reach, formats, warnings })
+        r.done().then_some(Shader { spirv, stage, targets, whole_targets, writes_depth, writes_memory, outputs, inputs, corners, wave, wave64, subgroups, structured, images, sources, reach, formats, warnings })
     }
 }
 

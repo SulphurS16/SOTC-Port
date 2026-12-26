@@ -24,6 +24,7 @@ fn main() {
             vertex_constants: &[],
             vertex: Some(&quad),
             pixel: p,
+            corners: None,
             topology: Topology::Triangles,
             blend: Default::default(),
             colors: [Format::NONE; 8],

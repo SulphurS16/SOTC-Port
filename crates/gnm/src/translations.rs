@@ -351,7 +351,7 @@ mod tests {
         let path = std::env::temp_dir().join(format!("sotc-translations-words-{}.bin", std::process::id()));
         let _ = std::fs::remove_file(&path);
         let words: Vec<u32> = (0..5000).map(|i| i * i).collect();
-        let mut s = Shader { spirv: words.clone(), stage: shaders::Stage::Pixel, targets: 5, whole_targets: 4, writes_depth: true, writes_memory: false, outputs: 0, inputs: 9, wave: false, wave64: false, subgroups: true, structured: true, images: vec![], sources: vec![], reach: Default::default(), formats: Default::default(), warnings: vec!["a".into()] };
+        let mut s = Shader { spirv: words.clone(), stage: shaders::Stage::Pixel, targets: 5, whole_targets: 4, writes_depth: true, writes_memory: false, outputs: 0, inputs: 9, corners: Some(shaders::Corners { values: vec![(3, [1, 2])], weights: [None, Some(4)], others: 1 }), wave: false, wave64: false, subgroups: true, structured: true, images: vec![], sources: vec![], reach: Default::default(), formats: Default::default(), warnings: vec!["a".into()] };
         let t = Translations::open(path.clone(), &Options::default(), false);
         t.put(77, &mut s);
         assert!(s.spirv.is_empty());

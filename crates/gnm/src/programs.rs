@@ -400,8 +400,10 @@ pub struct Programs {
     pub made: AtomicUsize,
     /// How often a draw took the pipeline for any formats because the one for its own wasn't there yet.
     pub plain: AtomicUsize,
-    /// Parts of pipelines by module, kind (`PIXEL_PART`, `FRONT_PART`, `LINES_PART`) and set of formats, by topology, by targets and blending.
-    parts: RwLock<HashMap<(usize, u8, u16), Arc<Part>>>,
+    /// Parts of pipelines by module, kind (`PIXEL_PART`, `FRONT_PART`, `LINES_PART`), set of formats and the stage behind the vertex program (0: none), by topology, by targets and blending.
+    parts: RwLock<HashMap<(usize, u8, u16, u64), Arc<Part>>>,
+    /// The stages that hand a triangle's corners on (`shaders::Corners`), by what the pixel program reads and the vertex program hands on.
+    corners: Mutex<HashMap<(shaders::Corners, u32, bool), &'static gpu::Between>>,
     inputs: Mutex<HashMap<Topology, Arc<Part>>>,
     outputs: Mutex<HashMap<([Format; 9], [Blend; 8]), Arc<Part>>>,
     /// The part for draws without a pixel program.
@@ -527,6 +529,7 @@ impl Programs {
         let c = &g.caps;
         let options = Options {
             barycentric: c.barycentric,
+            corner_stage: c.corner_stage,
             subgroup_size: if (c.lanes.0..=c.lanes.1).contains(&32) { 32 } else { c.usual_lanes },
             max_reconverge: c.reconverge,
             quads: c.quads,
@@ -576,6 +579,7 @@ impl Programs {
             made: AtomicUsize::new(0),
             plain: AtomicUsize::new(0),
             parts: RwLock::default(),
+            corners: Mutex::default(),
             inputs: Mutex::default(),
             outputs: Mutex::default(),
             no_pixel: OnceLock::new(),
@@ -732,8 +736,9 @@ impl Programs {
                     if let Some((p, record, pixel, formats, alone)) = ahead {
                         drop(q);
                         if let Some(m) = if alone { self.variant(p, 0, POSITION, 0, record) } else { self.variant(p, p.edition(), 0, 0, record) } {
-                            if self.g.caps.parts {
-                                self.part(m, if pixel { PIXEL_PART } else { FRONT_PART }, formats);
+                            // (With a stage behind it that isn't known before its pixel program is: `corners`.)
+                            if self.g.caps.parts && (pixel || alone || !self.options.corner_stage) {
+                                self.part(m, if pixel { PIXEL_PART } else { FRONT_PART }, formats, None);
                             }
                         }
                         q = self.queue.lock();
@@ -833,7 +838,8 @@ impl Programs {
                 s => self.module(p, edition).is_some_and(|m| {
                     let kind = if s == Stage::Pixel { PIXEL_PART } else { FRONT_PART };
                     let l = p.known_sets();
-                    !self.g.caps.parts || if l.is_empty() { self.part(m, kind, 0).is_some() } else { l.iter().all(|f| self.part(m, kind, *f).is_some()) }
+                    let parts = self.g.caps.parts && (kind == PIXEL_PART || !self.options.corner_stage);
+                    !parts || if l.is_empty() { self.part(m, kind, 0, None).is_some() } else { l.iter().all(|f| self.part(m, kind, *f, None).is_some()) }
                 }),
             };
             if let Some(i) = counted {
@@ -1097,12 +1103,27 @@ impl Programs {
         } else {
             self.variants.lock().get(&(k.vertex, 0, 0, k.editions[0], k.record[0])).and_then(|m| m.as_ref())
         };
-        m.is_some_and(|m| self.parts.read().contains_key(&(m as *const Module as usize, if k.lines { LINES_PART } else { FRONT_PART }, k.formats)))
+        // SAFETY: as above.
+        let p = unsafe { (k.pixel as *const Program).as_ref() };
+        let between = p.and_then(|p| self.between(k, v, p)).map_or(0, |b| b.key());
+        m.is_some_and(|m| self.parts.read().contains_key(&(m as *const Module as usize, if k.lines { LINES_PART } else { FRONT_PART }, k.formats, between)))
+    }
+
+    /// The stage between a draw's two programs that hands on what the pixel program reads of a triangle's corners, on cards whose pixel programs can't themselves.
+    fn between(&self, k: &Key, v: &Program, p: &Program) -> Option<&'static gpu::Between> {
+        if !self.options.corner_stage || k.alone || !matches!(k.topology, Topology::Triangles | Topology::TriangleStrip | Topology::TriangleFan) {
+            return None;
+        }
+        let c = self.shader(p)?.corners.as_ref()?;
+        let handed = self.shader(v)?.outputs & c.values.iter().fold(c.others, |m, x| m | 1 << x.0);
+        let key = (c.clone(), handed, k.record[0] != NO_RECORD && k.record[1] < LAST_SMALL);
+        let mut l = self.corners.lock();
+        Some(l.entry(key).or_insert_with_key(|(c, handed, record)| Box::leak(Box::new(gpu::Between::new(c.stage(*handed, *record))))))
     }
 
     /// Whether it is on the disk: made in a moment.
     fn front_kept(&self, k: &Key) -> bool {
-        self.described(k).is_ok_and(|d| d.vertex.is_some_and(|m| self.g.part_kept(&self.part_of(m, if d.wireframe { LINES_PART } else { FRONT_PART }, k.formats), false)))
+        self.described(k).is_ok_and(|d| d.vertex.is_some_and(|m| self.g.part_kept(&self.part_of(m, if d.wireframe { LINES_PART } else { FRONT_PART }, k.formats, d.corners), false)))
     }
 
     /// Reads the pipelines earlier runs made from a file, to make each again as soon as its programs are there; new ones go there.
@@ -1404,7 +1425,7 @@ impl Programs {
             let pixel = p.source.stage == Stage::Pixel;
             let l = self.likely_sets(p);
             let one = |m: &Module, f: u16| {
-                let d = self.part_of(m, if pixel { PIXEL_PART } else { FRONT_PART }, f);
+                let d = self.part_of(m, if pixel { PIXEL_PART } else { FRONT_PART }, f, None);
                 self.g.part_kept(&d, pixel) || if pixel { self.g.part_pixel(&d) } else { self.g.part_front(&d) }.map_err(|e| gpu::say(2, &e)).is_ok()
             };
             // (Where nothing but the depth counts one program stands in for all that place their vertices alike.)
@@ -1416,7 +1437,8 @@ impl Programs {
                     m.let_go();
                 }
             }
-            if l.is_empty() { one(m, 0) } else { l.iter().all(|f| one(m, *f)) }
+            // (With a stage behind it that isn't known here: it is made when it is drawn with.)
+            if !pixel && self.options.corner_stage { true } else if l.is_empty() { one(m, 0) } else { l.iter().all(|f| one(m, *f)) }
         };
         m.let_go();
         done
@@ -1468,7 +1490,7 @@ impl Programs {
     fn rest(&self, k: &Key) -> bool {
         let Ok(d) = self.described(k) else { return false };
         let one = |m: &Module, kind: u8, f: u16| {
-            let (d, pixel) = (self.part_of(m, kind, f), kind == PIXEL_PART);
+            let (d, pixel) = (self.part_of(m, kind, f, d.corners), kind == PIXEL_PART);
             let done = self.g.part_kept(&d, pixel) || if pixel { self.g.part_pixel(&d) } else { self.g.part_front(&d) }.map_err(|e| gpu::say(2, &e)).is_ok();
             m.let_go();
             done
@@ -1729,24 +1751,25 @@ impl Programs {
     }
 
     /// What such a part is made for.
-    fn part_of<'a>(&self, m: &'a Module, kind: u8, formats: u16) -> PipelineDesc<'a> {
+    fn part_of<'a>(&self, m: &'a Module, kind: u8, formats: u16, between: Option<&'a gpu::Between>) -> PipelineDesc<'a> {
         let mut d = PipelineDesc { samples: 1, clamp_depth: true, wireframe: kind == LINES_PART, ..Default::default() };
         if kind == PIXEL_PART {
             d.pixel = Some(m);
         } else {
             d.vertex = Some(m);
+            d.corners = between;
             d.vertex_constants = self.words_of(formats);
         }
         d
     }
 
-    /// A module's part of pipelines, made now if it isn't yet; `formats`: a vertex program's for buffers with that set of them.
-    fn part(&self, m: &Module, kind: u8, formats: u16) -> Option<Arc<Part>> {
-        let key = (m as *const Module as usize, kind, formats);
+    /// A module's part of pipelines, made now if it isn't yet; `formats`: a vertex program's for buffers with that set of them; `between`: the stage behind it.
+    fn part(&self, m: &Module, kind: u8, formats: u16, between: Option<&gpu::Between>) -> Option<Arc<Part>> {
+        let key = (m as *const Module as usize, kind, formats, between.map_or(0, |b| b.key()));
         if let Some(p) = self.parts.read().get(&key) {
             return Some(p.clone());
         }
-        let d = self.part_of(m, kind, formats);
+        let d = self.part_of(m, kind, formats, between);
         let p = if kind == PIXEL_PART { self.g.part_pixel(&d) } else { self.g.part_front(&d) };
         let p = Arc::new(p.map_err(|e| gpu::say(2, &e)).ok()?);
         // (Another part of it is rarely wanted: wireframe.)
@@ -1767,14 +1790,14 @@ impl Programs {
                 }
             }
         };
-        let ready = |m: &Module, k, f| self.parts.read().contains_key(&(m as *const Module as usize, k, f));
+        let ready = |m: &Module, k, f| self.parts.read().contains_key(&(m as *const Module as usize, k, f, if k == FRONT_PART { d.corners.map_or(0, |b| b.key()) } else { 0 }));
         if !d.vertex.is_some_and(|m| ready(m, FRONT_PART, formats)) || !d.pixel.is_none_or(|m| ready(m, PIXEL_PART, 0)) {
             self.parts_waited.fetch_add(1, Relaxed);
         }
         let t = std::time::Instant::now();
-        let front = self.part(d.vertex.ok_or("no vertex program")?, if d.wireframe { LINES_PART } else { FRONT_PART }, formats).ok_or("no part of the vertex program")?;
+        let front = self.part(d.vertex.ok_or("no vertex program")?, if d.wireframe { LINES_PART } else { FRONT_PART }, formats, d.corners).ok_or("no part of the vertex program")?;
         let pixel = match d.pixel {
-            Some(m) => self.part(m, PIXEL_PART, 0),
+            Some(m) => self.part(m, PIXEL_PART, 0, None),
             None => self.no_pixel.get_or_init(|| self.g.part_pixel(&PipelineDesc { samples: 1, ..Default::default() }).map(Arc::new).map_err(|e| gpu::say(2, &e)).ok()).clone(),
         }
         .ok_or("no part of the pixel program")?;
@@ -1848,6 +1871,7 @@ impl Programs {
             if d.pixel.is_none() {
                 return Err(format!("{}: no pixel program", p.name));
             }
+            d.corners = self.between(k, v, p);
         }
         self.spent[0].fetch_add(t.elapsed().as_micros() as u64, Relaxed);
         for i in 0..8 {

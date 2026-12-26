@@ -81,6 +81,8 @@ pub fn formats_called_from() -> u32 {
 pub struct Options {
     /// Pixel programs can read a triangle's corners (VK_KHR_fragment_shader_barycentric).
     pub barycentric: bool,
+    /// They can't, and a stage of our own before them hands the corners on (`Corners`).
+    pub corner_stage: bool,
     /// Lanes of a subgroup in compute programs.
     pub subgroup_size: u32,
     /// VK_KHR_shader_maximal_reconvergence.
@@ -113,7 +115,7 @@ pub struct Options {
 
 impl Default for Options {
     fn default() -> Self {
-        Options { barycentric: true, subgroup_size: 32, max_reconverge: true, quads: true, denorm_flush32: true, keep_nan: true, group_memory: 48 << 10, guard: true, formats_called_from: FORMATS_CALLED_FROM, wave_votes: false, wishes: false, heat: false }
+        Options { barycentric: true, corner_stage: false, subgroup_size: 32, max_reconverge: true, quads: true, denorm_flush32: true, keep_nan: true, group_memory: 48 << 10, guard: true, formats_called_from: FORMATS_CALLED_FROM, wave_votes: false, wishes: false, heat: false }
     }
 }
 
@@ -179,6 +181,7 @@ pub enum Movers {
 /// Words of a dispatch in the table `Variant::many` reads.
 pub const MANY_WORDS: u32 = 20;
 
+pub use emit::corners::Corners;
 pub use emit::moves::WORDS as MOVES_WORDS;
 pub use emit::{ANY, ANY_FORMAT, FORMAT_BITS, Formats, How, ImageUse, Look, MOST_FORMATS, Named, Reach, Source, Touch};
 
@@ -196,6 +199,8 @@ pub struct Shader {
     /// Semantics handed on (vertex) or taken (pixel).
     pub outputs: u32,
     pub inputs: u32,
+    /// Pixel: what it reads of a triangle's three corners, where a stage of our own hands them on (`Options::corner_stage`).
+    pub corners: Option<Corners>,
     /// Compute: its lanes look at each other and run as one group of 64; `wave64`: right only where 64 lanes run together.
     pub wave: bool,
     pub wave64: bool,
