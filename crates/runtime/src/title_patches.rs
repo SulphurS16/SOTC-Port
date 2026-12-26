@@ -72,6 +72,16 @@ pub fn job_idle_unlock() -> bool {
     base != 0 && crate::tls::hle_return_addr() == base + JOB_IDLE_UNLOCK_RET
 }
 
+/// Its workers' wait for work (0x38b40) asks again and again while any job waits for something, with a yield between two looks: an endless
+/// loop beside the few milliseconds of work a frame has at 60 a second.
+const JOB_WAIT: std::ops::Range<u64> = 0x38B40..0x38D40;
+
+/// Whether the current HLE call comes from there (`sync::job_yield`).
+pub fn job_wait_yield() -> bool {
+    let base = EBOOT.load(Ordering::Relaxed);
+    base != 0 && JOB_WAIT.contains(&crate::tls::hle_return_addr().wrapping_sub(base))
+}
+
 /// The UIManager instance's pointer (an eboot global; the callers of
 /// `UIManager::HasOpenMenus` 0x2420a0 load it from here) and the manager's
 /// "menus open" byte, which HasOpenMenus returns (read under the manager's

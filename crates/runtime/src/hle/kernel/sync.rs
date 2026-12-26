@@ -185,6 +185,34 @@ fn job_idle_backoff(m: &GMutex) {
     }
 }
 
+/// An idle job worker's yield between two looks for work (`title_patches::job_wait_yield`): after a few in a row it waits until something may have made
+/// a job runnable, half a millisecond at most, a whole one once nothing came for a while (`tune job_idle` 0: it yields on and on). At 60 frames a second
+/// that loop took a sixth of each worker's time (2026-12-26).
+pub fn job_yield() {
+    thread_local! {
+        /// The count of changes seen last, looks since it moved, waits that ended without a change.
+        static SEEN: std::cell::Cell<(u64, u32, u32)> = const { std::cell::Cell::new((u64::MAX, 0, 0)) };
+    }
+    let now = JOB_GEN.load(Ordering::SeqCst);
+    let (seen, looks, waits) = SEEN.get();
+    if now != seen || looks < 3 || crate::tune::get(crate::tune::JOB_IDLE) == 0 || crate::tune::get(crate::tune::JOB_WAKE) == 0 {
+        SEEN.set(if now != seen { (now, 0, 0) } else { (seen, looks + 1, waits) });
+        std::thread::yield_now();
+        return;
+    }
+    JOB_WAITERS.fetch_add(1, Ordering::SeqCst);
+    let deadline = Instant::now() + Duration::from_micros(if waits < 8 { 500 } else { 1000 });
+    let mut timed_out = false;
+    {
+        let mut g = JOB_PARK.lock();
+        while JOB_GEN.load(Ordering::SeqCst) == seen && !timed_out {
+            timed_out = JOB_CV.wait_until(&mut g, deadline).timed_out();
+        }
+    }
+    JOB_WAITERS.fetch_sub(1, Ordering::SeqCst);
+    SEEN.set(if timed_out { (seen, looks, waits + 1) } else { (JOB_GEN.load(Ordering::SeqCst), 0, 0) });
+}
+
 #[repr(C)]
 struct MutexAttr {
     magic: u64,

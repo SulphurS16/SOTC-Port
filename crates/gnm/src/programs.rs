@@ -1821,7 +1821,15 @@ impl Programs {
         let (v, p): (&'static Program, Option<&'static Program>) = unsafe { (&*(k.vertex as *const Program), (k.pixel as *const Program).as_ref()) };
         let d = self.described(k)?;
         self.made.fetch_add(1, Relaxed);
-        let r = if self.g.caps.parts { self.join(&d, k.formats) } else { self.g.graphics(&d) };
+        // (Where the driver can't join a program's halves it is made in one piece.)
+        let r = if self.g.caps.parts {
+            self.join(&d, k.formats).or_else(|e| {
+                gpu::say(1, &format!("{} with {}: {e}; made in one piece", v.name, p.map_or("no pixel program", |p| &p.name)));
+                self.g.graphics(&d)
+            })
+        } else {
+            self.g.graphics(&d)
+        };
         self.g.told_beside(|| format!("the pipeline of {} with {}", v.name, p.map_or("no pixel program", |p| &p.name)));
         if r.is_ok() {
             self.kept(k);

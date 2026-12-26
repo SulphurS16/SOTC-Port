@@ -199,6 +199,16 @@ pub fn call<R>(f: impl FnOnce() -> R) -> Option<R> {
     }
 }
 
+/// A fault as a driver would have it in one call of so many (a test: `GPU_BREAK_JOIN=<n>`).
+pub(crate) fn may_break() {
+    static EACH: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    static CALLS: AtomicU64 = AtomicU64::new(1);
+    let n = *EACH.get_or_init(|| std::env::var("GPU_BREAK_JOIN").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0));
+    if n > 0 && CALLS.fetch_add(1, Relaxed).is_multiple_of(n) {
+        fault();
+    }
+}
+
 /// Faults as a driver's compiler would, inside a library of the system's (tests: `GPU_BREAK_COMPILE=<n>`, one key in n).
 #[cfg(windows)]
 fn fault() {

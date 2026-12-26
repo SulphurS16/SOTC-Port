@@ -300,8 +300,13 @@ impl Gpu {
         if bindable && self.caps.generated {
             info[0] = info[0].push_next(&mut f2);
         }
-        // SAFETY: plain object creation.
-        let p = unsafe { self.dev.create_graphics_pipelines(vk::PipelineCache::null(), &info, None) }.map_err(|e| format!("joined pipeline: {}", e.1))?;
+        // (Nothing is compiled here, but NVIDIA's driver crashed in it all the same: 621.40, in another port, 2026-12-26, whose mend this is.)
+        let made = crate::guard::call(|| {
+            crate::guard::may_break();
+            // SAFETY: plain object creation.
+            unsafe { self.dev.create_graphics_pipelines(vk::PipelineCache::null(), &info, None) }
+        });
+        let p = made.ok_or("joined pipeline: the driver crashes in it")?.map_err(|e| format!("joined pipeline: {}", e.1))?;
         Ok(Pipeline { gpu: self, raw: p[0], compute: false, parts: parts.into() })
     }
 

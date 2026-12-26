@@ -267,7 +267,7 @@ sysv! {
     }
     fn scePthreadSelf() -> u64 { cur().handle() }
     fn scePthreadEqual(a: u64, b: u64) -> i32 { (a == b) as i32 }
-    fn scePthreadYield() { std::thread::yield_now(); }
+    fn scePthreadYield() { if crate::title_patches::job_wait_yield() { crate::hle::kernel::sync::job_yield() } else { std::thread::yield_now() } }
     fn scePthreadExit(value: u64) { thread::exit_current(value) }
     fn scePthreadJoin(t: u64, value: *mut u64) -> i32 {
         let Some(t) = thread::from_handle(t) else { return sce(ESRCH) };

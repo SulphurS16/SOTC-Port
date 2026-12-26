@@ -176,6 +176,17 @@ impl Allocator {
         (self.used.load(std::sync::atomic::Ordering::Relaxed), reserved)
     }
 
+    /// The PC's memory taken for the device's use: bytes taken by blocks and used in them, what is written by the processor and what it reads, and how many blocks rest empty.
+    pub fn of_pc(&self) -> [u64; 5] {
+        let mut n = [0; 5];
+        for b in self.blocks.lock().iter().flatten().filter(|b| !self.on_card(b.ty)) {
+            let k = if self.props.memory_types[b.ty as usize].property_flags.contains(vk::MemoryPropertyFlags::HOST_CACHED) { 2 } else { 0 };
+            n[k] += b.size;
+            n[k + 1] += b.size - b.holes.iter().map(|h| h.1).sum::<u64>();
+            n[4] += b.empty.is_some() as u64;
+        }
+        n
+    }
     /// Bytes of the device's own memory (without what the processor writes directly): taken by blocks of what stays and used in them, and the same for what comes and goes.
     pub fn of_device(&self) -> [u64; 4] {
         use vk::MemoryPropertyFlags as F;

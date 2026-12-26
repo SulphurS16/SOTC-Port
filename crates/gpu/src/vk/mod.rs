@@ -933,6 +933,11 @@ impl Gpu {
         out
     }
 
+    /// The PC's memory taken for the card's use (`Memory::of_pc`).
+    pub fn pc_memory_of(&self) -> [u64; 5] {
+        self.memory.of_pc()
+    }
+
     /// Bytes of video memory our own things take: blocks of those that stay, what of them is used, and the same for images that come and go (`usage::PASSING`).
     pub fn video_memory_of(&self) -> [u64; 4] {
         self.memory.of_device()

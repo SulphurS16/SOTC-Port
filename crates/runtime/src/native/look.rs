@@ -352,6 +352,8 @@ pub fn control(line: &str) {
             let m = core().g.video_memory_of().map(|b| b >> 20);
             crate::info!("native: of the card's own: {} MiB taken for what stays ({} used), {} for loaded parts ({} used); the system grants {:?} MiB, counts {:?}", m[0], m[1], m[2], m[3], core().g.video_memory().map(|x| x[0] >> 20), core().g.video_memory().map(|x| x[1] >> 20));
             crate::info!("native: the processor's memory, MiB handed out and taken: {}", crate::falloc::holds());
+            let m = core().g.pc_memory_of();
+            crate::info!("native: the PC's memory for the card: {} MiB taken ({} used) for what goes there, {} ({}) for what comes back, {} blocks rest empty", m[0] >> 20, m[1] >> 20, m[2] >> 20, m[3] >> 20, m[4]);
             // (`files all`: the rest by kind and the largest of them. An image looked at several ways counts once.)
             if w.next() == Some("all") {
                 let mut l: Vec<(u64, String, usize)> = Vec::new();
