@@ -28,11 +28,21 @@ const FRAMES: [(f32, f32); 4] = [(0.92, 2.6), (2.07, 3.9), (3.69, 4.8), (8.29, 7
 /// What a frame there may take, for 60 a second also where more goes on.
 const GOAL: f32 = 13.5;
 
+/// What of such a frame is work that takes a slower card longer: a part of its own and one by the points. The rest of a frame on that fast card is what lies between one piece of work and the
+/// next, and no slower card takes more of it. (Told by the consoles, which draw the same with the same programs: by its arithmetic a PS4 Pro is a twentieth of that card and has 1080 lines in
+/// 16.7 ms, a PS4 a forty-fifth, in 33. This says 25 and 53, half as much again, for whatever a PC does worse. Until 2026-12-26 the whole frame counted as work: 77 and 175 ms, and an
+/// RTX 2070 would have been given 720 lines brought up from 360.)
+const WORK: (f32, f32) = (0.3, 0.39);
+
 /// Milliseconds a frame of so many million points takes on a card `slower` times as slow as that one.
 fn frame_ms(points: f32, slower: f32) -> f32 {
     let i = FRAMES.iter().position(|f| points <= f.0).unwrap_or(FRAMES.len() - 1).max(1);
     let ((x0, y0), (x1, y1)) = (FRAMES[i - 1], FRAMES[i]);
-    (y0 + (points - x0) * (y1 - y0) / (x1 - x0)).max(1.2) * slower
+    (y0 + (points - x0) * (y1 - y0) / (x1 - x0)).max(1.2) + (slower - 1.0) * (WORK.0 + WORK.1 * points)
+}
+/// Milliseconds it takes to bring a picture up to so many million points (on that card 0.4 to 0.7 at 2560x1440, by the maker, 2026-12-23).
+fn upscaled_ms(points: f32, slower: f32) -> f32 {
+    0.3 + 0.035 * points * slower
 }
 
 /// How many times as slow as that card. (Not measured: by its memory and kind.)
@@ -70,8 +80,7 @@ pub fn choose(h: &Hardware) -> (Vec<(&'static str, String)>, String) {
     let scales = [Upscaling::Native, Upscaling::UltraQuality, Upscaling::Quality, Upscaling::Balanced, Upscaling::Performance];
     let ms = |(w, hh): (u32, u32), s: f32| {
         let points = (w * hh) as f32 / 1e6;
-        // (Bringing it up costs, too: by the screen's points.)
-        frame_ms(points * s * s, slow) + if s < 1.0 { 0.12 * points * slow } else { 0.0 }
+        frame_ms(points * s * s, slow) + if s < 1.0 { upscaled_ms(points, slow) } else { 0.0 }
     };
     // (Too slow for that at any size: 1080 lines brought up from half of them while that stays above 40 a second, a smaller picture for slower ones still.)
     let small = if dh <= 1080 { screens[0] } else { screens[1] };
@@ -125,7 +134,7 @@ mod tests {
     use super::*;
 
     fn hw(slow: f32, vendor: u32, name: &str, display: (u32, u32)) -> Hardware {
-        Hardware { gpu_name: name.into(), gpu_vendor: vendor, discrete: slow < 15.0, vram_mib: 8192, step_ms: Some(STEP * slow), threads: 12, ram_mib: 16384, display: Some((display.0, display.1, 60)) }
+        Hardware { gpu_name: name.into(), gpu_vendor: vendor, discrete: slow < 30.0, vram_mib: 8192, step_ms: Some(STEP * slow), threads: 12, ram_mib: 16384, display: Some((display.0, display.1, 60)) }
     }
     fn of(v: &[(&'static str, String)], k: &str) -> String {
         v.iter().find(|x| x.0 == k).map_or(String::new(), |x| x.1.clone())
@@ -133,23 +142,24 @@ mod tests {
 
     #[test]
     fn as_large_as_the_card_can() {
-        // This card on a 1440p screen: everything; a card a third as fast: whole, finer than the PS4 only at 1080p.
-        let (v, _) = choose(&hw(1.0, 0x10de, "RTX 4090", (2560, 1440)));
-        assert_eq!((of(&v, "render_resolution"), of(&v, "upscaling"), of(&v, "detail")), ("display".into(), "native".into(), "ultra".into()));
-        let (v, _) = choose(&hw(2.7, 0x10de, "RTX 4060", (1920, 1080)));
-        assert_eq!((of(&v, "upscaling"), of(&v, "detail")), ("native".into(), "ps4".into()));
+        // (How many times as slow: by the makers' figures for each card's arithmetic.)
+        let on = |slow: f32, vendor: u32, name: &str, display: (u32, u32)| {
+            let (v, _) = choose(&hw(slow, vendor, name, display));
+            [of(&v, "render_resolution"), of(&v, "upscaling"), of(&v, "detail"), of(&v, "anti_aliasing")]
+        };
+        // This card on a 1440p screen: everything. Half and a fifth of it: the whole screen, no finer than it bears.
+        assert_eq!(on(1.0, 0x10de, "RTX 4090", (2560, 1440)), ["display", "native", "ultra", ""]);
+        assert_eq!(on(2.8, 0x10de, "RTX 4070", (2560, 1440)), ["display", "native", "high", ""]);
+        assert_eq!(on(6.5, 0x10de, "RTX 3060", (1920, 1080)), ["display", "native", "ps4", ""]);
         // Slower ones draw smaller, each with what it has to bring the picture up.
-        let (v, _) = choose(&hw(4.0, 0x10de, "RTX 2070", (2560, 1440)));
-        assert_ne!(of(&v, "upscaling"), "native");
-        assert_eq!(of(&v, "anti_aliasing"), "dlss");
-        let (v, _) = choose(&hw(5.0, 0x1002, "RX 580", (1920, 1080)));
-        assert_eq!((of(&v, "render_resolution"), of(&v, "anti_aliasing")), ("display".into(), "fsr".into()));
-        // One in the processor.
-        let (v, _) = choose(&hw(9.0, 0x1002, "RX 580", (3440, 1440)));
-        assert_eq!(of(&v, "render_resolution"), "2576x1080");
-        let (v, s) = choose(&hw(20.0, 0x8086, "Iris Xe", (1920, 1080)));
-        assert_eq!((of(&v, "render_resolution"), of(&v, "detail"), of(&v, "anti_aliasing")), ("1280x720".into(), "low".into(), "xess".into()));
-        assert!(s.contains("integrated"));
+        assert_eq!(on(11.0, 0x10de, "RTX 2070", (2560, 1440)), ["display", "balanced", "ps4", "dlss"]);
+        assert_eq!(on(13.4, 0x1002, "RX 580", (1920, 1080)), ["display", "quality", "ps4", "fsr"]);
+        assert_eq!(on(27.7, 0x10de, "GTX 1650", (1920, 1080)), ["display", "performance", "low", "fsr"]);
+        assert_eq!(on(16.4, 0x10de, "GTX 1660", (3440, 1440))[0], "2576x1080");
+        // Those in the processor.
+        assert_eq!(on(37.0, 0x8086, "Iris Xe", (1920, 1080)), ["display", "performance", "low", "xess"]);
+        assert_eq!(on(70.0, 0x8086, "UHD 770", (1920, 1080)), ["1280x720", "performance", "low", "xess"]);
+        assert!(choose(&hw(37.0, 0x8086, "Iris Xe", (1920, 1080))).1.contains("integrated"));
     }
 
     /// A fast card with little memory on a large screen: a picture its memory holds, shown as large as the screen.
@@ -169,7 +179,9 @@ mod tests {
 
     #[test]
     fn frames_by_points() {
-        assert!((frame_ms(3.69, 1.0) - 4.8).abs() < 0.01 && (frame_ms(2.07, 2.0) - 7.8).abs() < 0.01);
+        // That card as it was measured; the consoles at 1080 lines slower than they are, but not twice.
+        assert!((frame_ms(3.69, 1.0) - 4.8).abs() < 0.01 && (frame_ms(2.07, 1.0) - 3.9).abs() < 0.01);
+        assert!((16.7..33.4).contains(&frame_ms(2.07, 19.7)) && (33.4..66.8).contains(&frame_ms(2.07, 45.0)));
         assert!(frame_ms(0.4, 1.0) < 2.6 && frame_ms(14.7, 1.0) > 10.0);
     }
 
