@@ -807,6 +807,9 @@ impl Gpu {
             gpu_log!(0, "{} ({}), {} MiB, {} MiB written directly", caps.name, caps.driver, caps.video_memory >> 20, caps.direct_memory >> 20);
             let yes = |b: bool| if b { "yes" } else { "no" };
             gpu_log!(0, "numbered presents {}, waiting until shown {}, Reflex {}, Anti-Lag 2 {}, the device's clock {}", yes(caps.ids), yes(caps.present_wait), yes(caps.reflex), yes(caps.anti_lag), yes(caps.clocks));
+            // (What decides which way a card is served: for reports from cards nobody here has.)
+            let corners = if caps.barycentric { "the card's" } else if caps.corner_stage { "by a stage" } else { "none" };
+            gpu_log!(0, "a triangle's corners {corners}, pipelines joined {}, lanes {} to {} ({} usually), brought together {}, empty descriptors {}, buffers with empty parts {}, rays {}", yes(caps.parts), caps.lanes.0, caps.lanes.1, caps.usual_lanes, yes(caps.reconverge), yes(caps.robust), yes(sparse), yes(caps.rays));
             let lag = if anti_lag::pretended() { Some(anti_lag::stand_in as anti_lag::Update) } else { instance.get_device_proc_addr(dev.handle(), c"vkAntiLagUpdateAMD".as_ptr()).map(|f| std::mem::transmute::<unsafe extern "system" fn(), anti_lag::Update>(f)) };
             let clocks = clock_name.map(|n| if n == khr::calibrated_timestamps::NAME { latency::Clocks::Khr(khr::calibrated_timestamps::Device::new(&instance, &dev)) } else { latency::Clocks::Ext(ash::ext::calibrated_timestamps::Device::new(&instance, &dev)) });
             let dev_queue = { let dev = dev.clone(); move |f| dev.get_device_queue(f, 0) };
