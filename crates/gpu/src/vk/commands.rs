@@ -291,8 +291,14 @@ impl Gpu {
             out
         };
         for r in old {
-            // SAFETY: begun and never sent: nothing uses it.
-            unsafe { self.dev.destroy_command_pool(r.pool, None) };
+            // (**First its memory back, then the pool**: it waits here begun already. NVIDIA's driver, 621.40, hands the memory of a pool that goes with a recording under way to others while it is
+            // still in use, and then the card is lost. Vulkan allows it. Found and proven by another port, 2026-12-26: its `examples/stress.rs` lost the card in six runs of six
+            // the old way, within 64 seconds, and never so.)
+            // SAFETY: begun and never sent: nothing uses it, and nobody records into it.
+            unsafe {
+                let _ = self.dev.reset_command_pool(r.pool, vk::CommandPoolResetFlags::RELEASE_RESOURCES);
+                self.dev.destroy_command_pool(r.pool, None);
+            }
         }
         let l: Vec<_> = free.into_iter().filter_map(|r| { let (q, again) = (r.queue, r.again); self.begin(Some(r), q, again) }.map_err(|e| crate::say(2, &e)).ok()).collect();
         self.ready_commands.lock().extend(l);

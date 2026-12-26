@@ -150,6 +150,8 @@ pub struct Here {
     pub fsr: bool,
     pub xess: bool,
     pub reflex: bool,
+    /// AMD's Anti-Lag 2 in the card's driver.
+    pub anti_lag: bool,
     /// A card that could do DLSS, NVIDIA's file there or not.
     pub rtx: bool,
     /// Programs can ask what a ray meets.
@@ -157,8 +159,8 @@ pub struct Here {
 }
 
 impl Here {
-    fn flags(&self) -> [(&'static str, bool); 6] {
-        [("dlss", self.dlss), ("fsr", self.fsr), ("xess", self.xess), ("reflex", self.reflex), ("rtx", self.rtx), ("rays", self.rays)]
+    fn flags(&self) -> [(&'static str, bool); 7] {
+        [("dlss", self.dlss), ("fsr", self.fsr), ("xess", self.xess), ("reflex", self.reflex), ("antilag", self.anti_lag), ("rtx", self.rtx), ("rays", self.rays)]
     }
     /// As the game writes it down for the launcher (`Paths::this_pc`). The screens change too often to be in it.
     pub fn text(&self) -> String {
@@ -179,6 +181,7 @@ impl Here {
                 "fsr" => h.fsr = v == "on",
                 "xess" => h.xess = v == "on",
                 "reflex" => h.reflex = v == "on",
+                "antilag" => h.anti_lag = v == "on",
                 "rtx" => h.rtx = v == "on",
                 "rays" => h.rays = v == "on",
                 "sound" => h.sound.push(v.to_string()),
@@ -226,11 +229,14 @@ pub fn values(key: &str, here: &Here, now: &str) -> Vec<(String, String)> {
         }
         "vsync" => list(&[("on", "On"), ("off", "Off"), ("fast", "Fast")]),
         "low_latency" => {
-            // (NVIDIA's ways where the card has them; one that is set without them does as On does, and reads so.)
-            let on = if matches!(now, "reflex" | "boost") && !here.reflex { now } else { "on" };
+            // (NVIDIA's and AMD's ways where the card has them; one that is set without them does as On does, and reads so.)
+            let on = if matches!(now, "reflex" | "boost") && !here.reflex || now == "antilag" && !here.anti_lag { now } else { "on" };
             let mut v = list(&[("off", "Off"), (on, "On")]);
             if here.reflex {
                 v.extend(list(&[("reflex", "NVIDIA Reflex"), ("boost", "Reflex + Boost")]));
+            }
+            if here.anti_lag {
+                v.extend(list(&[("antilag", "AMD Anti-Lag 2")]));
             }
             v
         }
@@ -360,7 +366,7 @@ mod tests {
     use crate::settings::Settings;
 
     fn everything() -> Here {
-        Here { monitors: vec!["A".into(), "B".into()], rates: vec![165, 60], screen: Some((2560, 1440)), hz: Some(165), sound: vec!["Speakers".into()], dlss: true, fsr: true, xess: true, reflex: true, rtx: true, rays: true }
+        Here { monitors: vec!["A".into(), "B".into()], rates: vec![165, 60], screen: Some((2560, 1440)), hz: Some(165), sound: vec!["Speakers".into()], dlss: true, fsr: true, xess: true, reflex: true, anti_lag: false, rtx: true, rays: true }
     }
     /// Both files as they come.
     fn files() -> (KvFile, KvFile) {
@@ -441,6 +447,8 @@ mod tests {
         assert_eq!(at("low_latency", "reflex").1, "NVIDIA Reflex");
         // (On a PC without Reflex it reads as what it does.)
         assert_eq!(values("low_latency", &Here::default(), "boost")[1], ("boost".to_string(), "On".to_string()));
+        assert_eq!(values("low_latency", &Here::default(), "antilag")[1], ("antilag".to_string(), "On".to_string()));
+        assert_eq!(values("low_latency", &Here { anti_lag: true, ..Here::default() }, "antilag").last().unwrap().1, "AMD Anti-Lag 2");
     }
 
     #[test]

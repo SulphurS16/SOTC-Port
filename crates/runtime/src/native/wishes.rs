@@ -73,6 +73,12 @@ pub fn status() -> Option<String> {
     })
 }
 
+/// Bytes of the card's memory that all that is looked at would take beyond what textures have.
+static WANTED: AtomicU64 = AtomicU64::new(0);
+pub fn wanted() -> u64 {
+    WANTED.load(Relaxed)
+}
+
 /// A texture's material by its name: without what comes last (`_col`, `_nml`, `_rgh_65e71dac`, `_alpha`, ...).
 fn family(name: &str) -> u64 {
     let base = name.rsplit_once('.').map_or(name, |x| x.0);
@@ -219,6 +225,7 @@ extern "sysv64" fn counted(manager: u64) {
                 None => least += bytes(o.texture, rd::<u8>(o.slot + 0xD) as u64),
             }
         }
+        WANTED.store(((taken[0] + least).saturating_sub(now) as f64 * super::pool::EACH) as u64, Relaxed);
         let may = room(now);
         // All of it a little coarser where not even what is looked at fits, but no more than helps. (Back at once, to the next but one step where it fits only just.)
         let last = COARSER.len() - 1;

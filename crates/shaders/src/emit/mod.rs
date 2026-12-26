@@ -154,6 +154,10 @@ pub(crate) struct T<'a> {
     pub chosen: Option<Word>,
     /// What the reads of this block will ask at its end (`images::ask`).
     pub wished: Vec<images::Wish>,
+    /// The program looks up where meshes lie (`Options::heat`); says which it reads; and those of this block, by their number.
+    pub pages: bool,
+    pub heat: bool,
+    pub touched: Vec<Word>,
     pub b: Builder,
     pub t: Types,
     pub glsl: Word,
@@ -1561,6 +1565,9 @@ fn translate_as(program: &Program, options: &Options, variant: &Variant, code: &
         wishes: options.wishes && !variant.unasked && !wave && (spec.stage != Stage::Pixel || spec.early_tests) && code.iter().any(|i| i.enc == gcn::Enc::Mimg && (32..64).contains(&i.op)),
         chosen: None,
         wished: Vec::new(),
+        pages: options.heat && (spec.stage != Stage::Pixel || heat_others()),
+        heat: options.heat && heat_others() == (wave || spec.stage == Stage::Pixel) && code.iter().any(|i| matches!(i.enc, gcn::Enc::Mubuf | gcn::Enc::Mtbuf)),
+        touched: Vec::new(),
         sgpr: Vec::new(),
         vgpr: Vec::new(),
         scc: 0,
@@ -1851,6 +1858,12 @@ fn translate_as(program: &Program, options: &Options, variant: &Variant, code: &
         warnings: tr.warnings,
     };
     Ok((out, WaveWant { wanted, cross_lane_reads }))
+}
+
+/// A test (`SOTC_HEAT=others`): only pixel programs and those whose lanes run as one say what they read.
+fn heat_others() -> bool {
+    static OTHERS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *OTHERS.get_or_init(|| std::env::var("SOTC_HEAT").is_ok_and(|v| v == "others"))
 }
 
 fn translate_inst(tr: &mut T, ins: &Inst) -> R<()> {

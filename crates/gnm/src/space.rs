@@ -91,6 +91,12 @@ impl Space {
         }
     }
 
+    /// Where the table of the pages that may lie anywhere is (`still`).
+    pub fn set_pages(&self, address: u64) {
+        self.word(shaders::ROW_PAGES, 0, address as u32);
+        self.word(shaders::ROW_PAGES, 1, (address >> 32) as u32);
+    }
+
     /// What to add to the level of detail of textures (below zero: sharper, for pictures that are scaled up).
     pub fn set_lod_bias(&self, b: f32) {
         self.word(shaders::ROW_IMAGES, 1, b.to_bits());

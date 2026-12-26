@@ -38,6 +38,7 @@ mod watching;
 mod water;
 mod waves;
 mod wishes;
+pub mod heat;
 
 use std::sync::OnceLock;
 
@@ -264,7 +265,8 @@ pub fn start(title: Option<&str>) -> Result<(), String> {
     }
     if std::env::var("SOTC_KEEP_TRANSLATIONS").map_or(true, |v| v != "0") && !std::env::var("SOTC_NO_KILL").is_ok_and(|v| v == "1") && !first() {
         let t = std::time::Instant::now();
-        core.programs.keep_translations(cache.with_file_name("native-translations.bin"));
+        // (Of its own for programs that say which buffers they read, so that a run as on a small card doesn't begin the usual ones again.)
+        core.programs.keep_translations(cache.with_file_name(if core.programs.heat() { "native-translations-heat.bin" } else { "native-translations.bin" }));
         if let Some(k) = core.programs.translations.get() {
             crate::info!("native: {} translations kept from earlier runs ({} ms)", k.len(), t.elapsed().as_millis());
         }

@@ -12,6 +12,7 @@
 //! - **NVIDIA's Reflex**, a choice where the driver has it (`VK_NV_low_latency2`): the driver says when to begin a frame, and is told each
 //!   frame's steps (also when it doesn't choose, for NVIDIA's tools). On this PC it waited as long as the port's own but lost a tenth of the
 //!   frames and showed one in ten twice as long (2026-12-21, in that port, with its card made slower).
+//! - **AMD's Anti-Lag 2**, a choice where the driver has it (`VK_AMD_anti_lag`): AMD's driver holds a frame back in the same way (`gpu::Gpu::anti_lag`). Never run on a card of AMD's.
 //! - With V-Sync, the port's own also waits until the frame two before is on the screen: a frame's work and the display's step then have two of the display's
 //!   refreshes. Where they need longer (a slower PC, a window the desktop composes, which is a refresh later), that would cost frames: then it is the frame three
 //!   before, so that everything works ahead as far as it can (`Shown`). Only one thread asks the driver when a present is shown, and tells the others: the driver
@@ -27,12 +28,12 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering::*};
 use std::time::{Duration, Instant};
 
-/// The setting: 0 off, 1 on (the port's own), 2 NVIDIA's Reflex, 3 Reflex with the card's clock kept up (both as on where the card has no Reflex).
+/// The setting: 0 off, 1 on (the port's own), 2 NVIDIA's Reflex, 3 Reflex with the card's clock kept up, 4 AMD's Anti-Lag 2 (these as on where the card doesn't have them).
 static MODE: AtomicU8 = AtomicU8::new(1);
 /// The player's choice (settings.txt `low_latency`, the PC page's row), from the next frame on.
 pub fn set_mode(m: sotc_config::settings::LowLatency) {
     use sotc_config::settings::LowLatency::*;
-    MODE.store(match m { Off => 0, On => 1, Reflex => 2, Boost => 3 }, Relaxed);
+    MODE.store(match m { Off => 0, On => 1, Reflex => 2, Boost => 3, AntiLag => 4 }, Relaxed);
 }
 /// For comparisons: 0 as the setting says, 1 the port's own (even where there is Reflex), 2 Reflex, 3 off (`latency` command,
 /// `SOTC_LATENCY=own|reflex|off`).
@@ -44,6 +45,7 @@ pub enum Way {
     Off,
     Own,
     Reflex,
+    AntiLag,
 }
 
 impl Way {
@@ -52,6 +54,7 @@ impl Way {
             Way::Off => "off",
             Way::Own => "the port's own",
             Way::Reflex => "Reflex",
+            Way::AntiLag => "Anti-Lag 2",
         }
     }
 }
@@ -93,6 +96,11 @@ pub fn has_reflex() -> bool {
     super::card().is_some_and(|g| g.caps.reflex)
 }
 
+/// The device has Anti-Lag 2.
+pub fn has_anti_lag() -> bool {
+    super::card().is_some_and(|g| g.caps.anti_lag)
+}
+
 /// How frames begin now.
 pub fn way() -> Way {
     let reflex = has_reflex() && WINDOW.lock().is_some();
@@ -103,6 +111,7 @@ pub fn way() -> Way {
         (3, _) => Way::Off,
         (_, 0) => Way::Off,
         (_, 2 | 3) if reflex => Way::Reflex,
+        (_, 4) if has_anti_lag() => Way::AntiLag,
         _ => Way::Own,
     }
 }
@@ -347,8 +356,14 @@ fn watch_shown(frame: u64, id: u64) {
     let _ = to.send((frame, id));
 }
 
-/// Around presenting a picture with number `id`: Reflex is told of a frame's own.
+/// The first frame AMD's driver held back since Anti-Lag 2 was chosen: from it on it is told when they are presented.
+static LAG_FROM: AtomicU64 = AtomicU64::new(u64::MAX);
+
+/// Around presenting a picture with number `id`: Reflex and Anti-Lag are told of a frame's own.
 pub(super) fn around_present(id: u64, before: bool) {
+    if before && id != 0 && id >= LAG_FROM.load(Relaxed) {
+        core().g.anti_lag(Some((gpu::LagStep::Present, id)));
+    }
     if id != 0 && telling() {
         with_window(|w| w.mark(id, if before { Mark::PresentBegin } else { Mark::PresentEnd }));
     }
@@ -415,6 +430,16 @@ pub(super) fn begin(frame: u64) {
             crate::info!("native: low latency: {}{}", way.name(), if want.boost { ", the card's clock kept up" } else { "" });
         }
     }
+    if has_anti_lag() {
+        let on = way == Way::AntiLag;
+        if (LAG_FROM.load(Relaxed) != u64::MAX) != on {
+            LAG_FROM.store(if on { id_of(frame) } else { u64::MAX }, Relaxed);
+            crate::info!("native: low latency: {}", way.name());
+            if !on {
+                core().g.anti_lag(None);
+            }
+        }
+    }
     // (While programs are made before the game goes on nobody plays.)
     let loading = super::hold::progress().is_some();
     let mut used = 0.0;
@@ -441,6 +466,11 @@ pub(super) fn begin(frame: u64) {
                     SAID.call_once(|| crate::warn!("native: low latency: Reflex didn't say when to begin a frame within 100 ms"));
                 }
             }
+            o = OWN.lock();
+        }
+        Way::AntiLag => {
+            drop(o);
+            core().g.anti_lag(Some((gpu::LagStep::Input, id_of(frame))));
             o = OWN.lock();
         }
         Way::Own => {
@@ -684,7 +714,7 @@ fn summary(p: &Phase) -> String {
     } else {
         String::new()
     };
-    let ways: Vec<String> = [Way::Off, Way::Own, Way::Reflex].iter().filter(|w| p.ways[**w as usize] > 0).map(|w| format!("{} {}", w.name(), p.ways[*w as usize])).collect();
+    let ways: Vec<String> = [Way::Off, Way::Own, Way::Reflex, Way::AntiLag].iter().filter(|w| p.ways[**w as usize] > 0).map(|w| format!("{} {}", w.name(), p.ways[*w as usize])).collect();
     let screen = if p.screen.is_empty() {
         String::new()
     } else {

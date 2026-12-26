@@ -117,6 +117,8 @@ pub fn control(line: &str) {
             *crate::window::SIZES_TOLD.lock() = size.map(|o| crate::window::Sizes { render: render(o), output: o, shadows });
             crate::window::sizes_changed();
         }
+        // heat: how much of the game's meshes was read in the last seconds, and where they lie.
+        Some("heat") => super::heat::tell(),
         // What of the programs' images isn't of the kind they were made for, into kinds.txt (with `GNM_KINDS=1`).
         Some("kinds") => kinds(),
         // again check: a frame's camera-dependent part drawn twice, both pictures (`native::between`).

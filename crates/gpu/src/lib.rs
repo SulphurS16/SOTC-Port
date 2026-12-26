@@ -11,7 +11,7 @@ mod vk;
 
 pub use format::{Format, FormatClass};
 pub use vk::{
-    BINARIES, BOUND, BUDGET, Buffer, CACHE_READ, Commands, DEVICE, Extras, GENERATED_ENTRY, GLOBALS_BYTES, GeneratedSet, Gpu, Image, Latency, MappedRange, Mark, Memory, Module, Numbers, PIECE, Part, Parts, Pass, Pipeline, Next, Point, Present, Presented, QUEUES, Query, Raw, SPARING, Semaphore, Sleep, Slots, Submission, Surface, Swapchain, Timing,
+    ANTI_LAG, BINARIES, BOUND, BUDGET, Buffer, CACHE_READ, Commands, DEVICE, Extras, GENERATED_ENTRY, GLOBALS_BYTES, GeneratedSet, Gpu, Image, LagStep, Latency, MappedRange, Mark, Memory, Module, Numbers, PIECE, Part, Parts, Pass, Pipeline, Next, Point, Present, Presented, QUEUES, Query, Raw, SPARING, Semaphore, Sleep, Slots, Submission, Surface, Swapchain, Timing,
     View, Build, Tree, TreeBuild, TreeSize, Triangles,
 };
 
@@ -68,6 +68,8 @@ pub struct Caps {
     pub present_wait: bool,
     /// NVIDIA's Reflex: the driver says when to begin a frame.
     pub reflex: bool,
+    /// AMD's Anti-Lag 2: the same from AMD's driver.
+    pub anti_lag: bool,
     /// The system says how much video memory it grants (`Gpu::video_memory`).
     pub budget: bool,
     /// The driver can be told whether a window may take the whole screen for itself (`Gpu::screen`; Windows).

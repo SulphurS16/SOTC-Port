@@ -50,6 +50,16 @@ pub const ROW_LAST: u32 = GLOBALS_ROWS;
 /// One more, for programs that write down which level of a texture they would like (`Options::wishes`, `emit::images::wish`): the card's address of a list with a word
 /// for each entry of the images' table (words 0, 1), and which pixels do it now (word 2).
 pub const ROW_WISHES: u32 = ROW_LAST + 2;
+/// And one for cards with little memory (`Options::heat`): the card's address of a table with a row for each page of the windows whose data may lie anywhere (words 0, 1). A row is where the
+/// page's data lies for the card (48 bits) and the number of what lies there (16 bits); the first one, which nobody's data has, stands for all other memory.
+pub const ROW_PAGES: u32 = ROW_WISHES + 1;
+/// Those windows, two of them: the upper half of their addresses without its last bit. (`gnm::still`.)
+pub const STILL: u32 = 0x1D;
+pub const PAGE_SHIFT: u32 = 15;
+pub const PAGES: u32 = 2 << (32 - PAGE_SHIFT);
+/// Before the list of wishes a word for each such number, set to zero once a program reads what it stands for (0: all else).
+pub const HEAT_WORDS: u32 = 1 << 16;
+pub const HEAT_BYTES: u32 = HEAT_WORDS * 4;
 /// A wish: levels counted from the entry's own, in eighths, from so many above it on.
 pub const WISH_STEPS: f32 = 8.0;
 pub const WISH_ABOVE: f32 = 8.0;
@@ -96,11 +106,14 @@ pub struct Options {
     /// Programs write down, for a few of the pixels, which level of each texture they read they would like: what the console's card counts
     /// by itself. Pixel programs only where the depth test may come first all the same: the main picture's materials all let it.
     pub wishes: bool,
+    /// For cards with little memory, whose meshes lie on the card or in the PC's memory, by whether they are read: vertex and compute programs look up where a buffer of those windows lies
+    /// (`ROW_PAGES`, `emit::memory::sharp`), and a few vertices and lanes of each frame write down which they read (`emit::memory::marks`).
+    pub heat: bool,
 }
 
 impl Default for Options {
     fn default() -> Self {
-        Options { barycentric: true, subgroup_size: 32, max_reconverge: true, quads: true, denorm_flush32: true, keep_nan: true, group_memory: 48 << 10, guard: true, formats_called_from: FORMATS_CALLED_FROM, wave_votes: false, wishes: false }
+        Options { barycentric: true, subgroup_size: 32, max_reconverge: true, quads: true, denorm_flush32: true, keep_nan: true, group_memory: 48 << 10, guard: true, formats_called_from: FORMATS_CALLED_FROM, wave_votes: false, wishes: false, heat: false }
     }
 }
 

@@ -196,6 +196,10 @@ pub fn give(l: &[u32]) {
 }
 
 fn at(a: u64) -> Option<u64> {
+    // (A mesh's data may lie anywhere, and where it is now holds for this frame's builds: it is kept there some frames after it moved.)
+    if let Some((b, at, _)) = core().arena.still.as_ref().and_then(|s| s.find(a)) {
+        return Some(b.address + at);
+    }
     let (b, at) = core().space.find(a)?;
     Some(b.address + at)
 }

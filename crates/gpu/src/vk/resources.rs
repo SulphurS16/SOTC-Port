@@ -430,7 +430,7 @@ impl Gpu {
             };
             err("bind buffer", self.dev.bind_buffer_memory(raw, memory.raw, memory.offset))?;
             let tree = usage.contains(vk::BufferUsageFlags::ACCELERATION_STRUCTURE_STORAGE_KHR);
-            let mut b = self.made(raw, memory, size, if tree { "tree" } else { ["device", "upload", "staging", "readback", "direct"][kind as usize] });
+            let mut b = self.made(raw, memory, size, if tree { "tree" } else { ["device", "upload", "staging", "readback", "direct", "far"][kind as usize] });
             b.read = kind == Kind::Readback;
             Ok(b)
         }
@@ -458,6 +458,10 @@ impl Gpu {
     /// The same for what is only copied from.
     pub fn staging_buffer(&'static self, size: u64) -> Result<Buffer, String> {
         self.buffer_in(size, Kind::Staging)
+    }
+    /// In the PC's memory, for what the device reads seldom.
+    pub fn far_buffer(&'static self, size: u64) -> Result<Buffer, String> {
+        self.buffer_in(size, Kind::Far)
     }
     pub fn readback_buffer(&'static self, size: u64) -> Result<Buffer, String> {
         self.buffer_in(size, Kind::Readback)

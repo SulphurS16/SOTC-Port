@@ -12,9 +12,13 @@ use parking_lot::Mutex;
 pub const EVERY: u64 = 4;
 /// What a word has that nobody wrote.
 const NOTHING: u32 = u32::MAX;
+/// Where the wishes begin: which meshes are read stands before them (`still`).
+const HEAT: u64 = shaders::HEAT_BYTES as u64;
 
 pub struct Wishes {
     list: Buffer,
+    /// Programs say which buffers they read (`shaders::Options::heat`).
+    heat: bool,
     back: [Buffer; 3],
     entries: u32,
     /// Nobody writes (to see what it costs): the last answers stay.
@@ -28,6 +32,8 @@ struct State {
     number: u32,
     of: [u32; 3],
     read: u32,
+    /// The last look's list of what was read that was taken (`heat`).
+    felt: u32,
 }
 
 /// Whether programs write their wishes down: every desktop card can. (`SOTC_WISHES=0`: they don't.)
@@ -37,33 +43,33 @@ pub fn asked(g: &Gpu) -> bool {
 
 impl Wishes {
     /// None: nobody writes any (`asked`), or no memory.
-    pub fn new(g: &'static Gpu) -> Option<Wishes> {
+    pub fn new(g: &'static Gpu, heat: bool) -> Option<Wishes> {
         if !asked(g) {
             return None;
         }
-        let n = g.table_size() as u64 * 4;
+        let n = HEAT + g.table_size() as u64 * 4;
         let back = || g.readback_buffer(n + 16).ok();
-        Some(Wishes { list: g.buffer(n).ok()?, back: [back()?, back()?, back()?], entries: g.table_size(), paused: Default::default(), state: Mutex::default() })
+        Some(Wishes { list: g.buffer(n).ok()?, heat, back: [back()?, back()?, back()?], entries: g.table_size(), paused: Default::default(), state: Mutex::default() })
     }
 
     pub(crate) fn address(&self) -> u64 {
-        self.list.address
+        self.list.address + HEAT
     }
 
     /// Between two frames' lists: other pixels' turn, and now and then what was written goes to the processor.
     pub(crate) fn turn(&self, space: &Space, c: &mut Commands) {
         let mut s = self.state.lock();
         if self.paused.load(std::sync::atomic::Ordering::Relaxed) {
-            space.set_wishes(self.list.address, u32::MAX);
+            space.set_wishes(self.address(), u32::MAX);
             return;
         }
         s.frame += 1;
         // (A number that has nothing in common with 64: all have their turn once in 64 frames, far ones after each other.)
-        space.set_wishes(self.list.address, (s.frame * 37 % 64) as u32);
+        space.set_wishes(self.address(), (s.frame * 37 % 64) as u32);
         if s.frame % EVERY != 1 {
             return;
         }
-        let n = self.entries as u64 * 4;
+        let n = HEAT + self.entries as u64 * 4;
         c.buffers(Access::All, Access::CopyFrom);
         c.buffers(Access::All, Access::CopyTo);
         c.barriers();
@@ -88,17 +94,29 @@ impl Wishes {
     /// The newest list there is, once: for each entry the level it would like, counted from its own (`None`: nobody asked).
     pub fn newest(&self) -> Option<Lowest<'_>> {
         let mut s = self.state.lock();
-        let n = self.entries as usize;
-        let k = (0..3)
+        let k = self.after(&s, s.read)?;
+        s.read = s.of[k];
+        // SAFETY: the list is there (the number behind it), and stays until two more were made.
+        Some(Lowest(unsafe { std::slice::from_raw_parts((self.back[k].ptr() as *const u32).add(HEAT as usize / 4), self.entries as usize) }))
+    }
+    /// The newest list there is of which meshes were read, once: a word for each one's number, zero where a program read it since the look before.
+    pub fn heat(&self) -> Option<&[u32]> {
+        let mut s = self.state.lock();
+        let k = self.after(&s, s.felt).filter(|_| self.heat)?;
+        s.felt = s.of[k];
+        // SAFETY: as in `newest`.
+        Some(unsafe { std::slice::from_raw_parts(self.back[k].ptr() as *const u32, shaders::HEAT_WORDS as usize) })
+    }
+    /// The newest look that is there, if it came after number `read`.
+    fn after(&self, s: &State, read: u32) -> Option<usize> {
+        let n = HEAT as usize / 4 + self.entries as usize;
+        (0..3)
             .filter(|&k| {
                 // SAFETY: mapped; the card writes this word whole, behind the list.
                 let at = unsafe { (self.back[k].ptr() as *const u32).add(n).read_volatile() };
-                s.of[k] > s.read && at == s.of[k]
+                s.of[k] > read && at == s.of[k]
             })
-            .max_by_key(|&k| s.of[k])?;
-        s.read = s.of[k];
-        // SAFETY: the list is there (the number behind it), and stays until two more were made.
-        Some(Lowest(unsafe { std::slice::from_raw_parts(self.back[k].ptr() as *const u32, n) }))
+            .max_by_key(|&k| s.of[k])
     }
 }
 

@@ -161,9 +161,12 @@ impl Together {
 /// At the end of a block: writes down which levels its reads take, behind one branch for all of them. (Behind each read, it kept the card from reading several textures at a time: steps
 /// over the whole screen that read a lot took up to four times as long, the main picture's materials a tenth, 2026-12-24.)
 pub fn ask(tr: &mut T) -> R<()> {
-    let l = std::mem::take(&mut tr.wished);
-    let Some(on) = tr.chosen.filter(|_| !l.is_empty()) else { return Ok(()) };
-    super::lanes::guarded(tr, on, &mut |tr| l.iter().try_for_each(|w| wish(tr, w)))
+    let (l, read) = (std::mem::take(&mut tr.wished), std::mem::take(&mut tr.touched));
+    let Some(on) = tr.chosen.filter(|_| !l.is_empty() || !read.is_empty()) else { return Ok(()) };
+    super::lanes::guarded(tr, on, &mut |tr| {
+        l.iter().try_for_each(|w| wish(tr, w))?;
+        super::memory::marks(tr, &read)
+    })
 }
 
 /// Writes down which level a read takes, for its entry of the table: the lowest of all wishes stays (`ROW_WISHES`). A face with one point of the texture all over it (some

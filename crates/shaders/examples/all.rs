@@ -71,7 +71,7 @@ fn main() {
     // (The game's own way to build them: runtime, `native/particles.rs`.)
     let moves = a.iter().any(|x| x == "--moves").then_some(shaders::Moves { tables: [0x10, 0x20], before: 0x50, record: 0xC0, after: 0x100, models: 0xD0 });
     // (`--wishes`: with the levels they would like written down, `Options::wishes`.)
-    let options = Options { wishes: a.iter().any(|x| x == "--wishes"), ..Options::default() };
+    let options = Options { wishes: a.iter().any(|x| x == "--wishes"), heat: a.iter().any(|x| x == "--heat"), ..Options::default() };
     if let Some(m) = &moves {
         programs.retain(|(_, _, p)| matches!(p.moves(m), Some(shaders::Movers::Sprites(_))));
     }

@@ -475,6 +475,7 @@ fn count(shown: Duration) {
     times((now - s.last).as_secs_f32() * 1e3);
     crate::overlay::frame((now - s.last).as_secs_f32() * 1e3);
     super::pool::tend((now - s.last).as_secs_f32() * 1e3);
+    super::heat::tend();
     s.last = now;
     s.shown += shown;
     s.counts = c;
@@ -488,6 +489,9 @@ fn count(shown: Duration) {
         crate::info!("files: {l}");
     }
     super::keep_translations();
+    if let Some(l) = super::heat::status() {
+        crate::info!("native: {l}");
+    }
     if let Some(l) = super::wishes::status() {
         crate::info!("native: {l}");
     }

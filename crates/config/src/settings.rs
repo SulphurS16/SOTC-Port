@@ -438,6 +438,8 @@ pub enum LowLatency {
     On,
     /// NVIDIA's Reflex (elsewhere as On).
     Reflex,
+    /// AMD's Anti-Lag 2 (elsewhere as On).
+    AntiLag,
     /// Reflex, and the GPU's clocks kept up (elsewhere as On).
     Boost,
 }
@@ -449,6 +451,7 @@ impl LowLatency {
             LowLatency::On => "on",
             LowLatency::Reflex => "reflex",
             LowLatency::Boost => "boost",
+            LowLatency::AntiLag => "antilag",
         }
     }
 }
@@ -703,7 +706,7 @@ frame_limit = display
 perf_overlay = off
 # Draws more frames for smoother motion when the card has time
 in_between_frames = off
-# off, on, reflex or boost
+# off, on, reflex, boost or antilag
 low_latency = on
 # The buttons the menus show, auto, keyboard, xbox or playstation
 button_prompts = auto
@@ -923,7 +926,8 @@ impl Settings {
                     "on" => s.low_latency = LowLatency::On,
                     "reflex" => s.low_latency = LowLatency::Reflex,
                     "boost" => s.low_latency = LowLatency::Boost,
-                    _ => errs.push(bad("off, on, reflex or boost")),
+                    "antilag" => s.low_latency = LowLatency::AntiLag,
+                    _ => errs.push(bad("off, on, reflex, boost or antilag")),
                 },
                 "gpu" => s.gpu = if v.is_empty() { "auto".into() } else { v.to_string() },
                 "volume" => match num(v).filter(|&n| n <= 100) {

@@ -72,7 +72,7 @@ fn declare_type(tr: &mut T, op: spirv::Op, operands: Vec<Operand>) -> Word {
 /// The globals' block and the user registers (push constants).
 pub fn declare(tr: &mut T) -> R<()> {
     let u = tr.t.u32;
-    let n = tr.u(if tr.wishes { crate::ROW_WISHES + 1 } else { GLOBALS_ROWS + if tr.variant.last.is_some() { 2 } else { 0 } });
+    let n = tr.u(if tr.pages { crate::ROW_PAGES + 1 } else if tr.wishes || tr.heat { crate::ROW_WISHES + 1 } else { GLOBALS_ROWS + if tr.variant.last.is_some() { 2 } else { 0 } });
     let arr = declare_type(tr, spirv::Op::TypeArray, vec![Operand::IdRef(tr.t.v4u), Operand::IdRef(n)]);
     tr.b.decorate(arr, Decoration::ArrayStride, [Operand::LiteralBit32(16)]);
     let st = declare_type(tr, spirv::Op::TypeStruct, vec![Operand::IdRef(arr)]);
@@ -257,6 +257,64 @@ pub(crate) fn lower(tr: &mut T, row: Word, index: Word, v: Word) -> R<()> {
     let (p, s, z) = (word_ptr(tr, at, 0)?, tr.u(spirv::Scope::Device as u32), tr.u(0));
     e(tr.b.atomic_u_min(tr.t.u32, None, p, s, z, v))?;
     Ok(())
+}
+
+/// Writes down which blocks were read (`Options::heat`), by their numbers: zero into the word of each.
+pub(crate) fn marks(tr: &mut T, l: &[Word]) -> R<()> {
+    if l.is_empty() {
+        return Ok(());
+    }
+    let row = global(tr, crate::ROW_WISHES)?;
+    let (list, back) = (row64(tr, row)?, k64(tr, crate::HEAT_BYTES as u64));
+    let list = e(tr.b.i_sub(tr.t.u64, None, list, back))?;
+    let (four, zero) = (tr.u(4), tr.u(0));
+    for &n in l {
+        let i = e(tr.b.i_mul(tr.t.u32, None, n, four))?;
+        let by = e(tr.b.u_convert(tr.t.u64, None, i))?;
+        let at = e(tr.b.i_add(tr.t.u64, None, list, by))?;
+        let p = word_ptr(tr, at, 0)?;
+        store(tr, p, zero)?;
+    }
+    Ok(())
+}
+
+/// Where the data at an address of the game's lies that may be one of the windows whose pages lie anywhere (`ROW_PAGES`); `a`: where it would be as any other.
+fn paged(tr: &mut T, lo: Word, hi: Word, a: Word) -> R<Word> {
+    let (u, v2, bt, w) = (tr.t.u32, tr.t.v2u, tr.t.bool_, tr.t.u64);
+    let (one, k, shift, wide, zero, eight) = (tr.u(1), tr.u(crate::STILL), tr.u(crate::PAGE_SHIFT), tr.u(32 - crate::PAGE_SHIFT), tr.u(0), tr.u(8));
+    let group = e(tr.b.shift_right_logical(u, None, hi, one))?;
+    let is = e(tr.b.i_equal(bt, None, group, k))?;
+    let window = e(tr.b.bitwise_and(u, None, hi, one))?;
+    let window = e(tr.b.shift_left_logical(u, None, window, wide))?;
+    let page = e(tr.b.shift_right_logical(u, None, lo, shift))?;
+    let page = e(tr.b.bitwise_or(u, None, window, page))?;
+    let page = e(tr.b.select(u, None, is, page, zero))?;
+    let table = global(tr, crate::ROW_PAGES)?;
+    let table = row64(tr, table)?;
+    let by = e(tr.b.i_mul(u, None, page, eight))?;
+    let row = offset(tr, table, by)?;
+    let r = load(tr, row, 0, 2, false)?;
+    let (half, sixteen, low) = (tr.u(0xFFFF), tr.u(16), tr.u((1 << crate::PAGE_SHIFT) - 1));
+    if tr.heat {
+        let n = e(tr.b.shift_right_logical(u, None, r[1], sixteen))?;
+        tr.touched.push(n);
+    }
+    let high = e(tr.b.bitwise_and(u, None, r[1], half))?;
+    let at = e(tr.b.composite_construct(v2, None, [r[0], high]))?;
+    let at = e(tr.b.bitcast(w, None, at))?;
+    let rest = e(tr.b.bitwise_and(u, None, lo, low))?;
+    let rest = e(tr.b.u_convert(w, None, rest))?;
+    let at = e(tr.b.i_add(w, None, at, rest))?;
+    let at = e(tr.b.select(w, None, is, at, a))?;
+    // (What its window shows ends nowhere for these: `shown`.)
+    if let Some(&row) = tr.mem.rows.get(&a) {
+        let all = tr.u(u32::MAX);
+        let c: Vec<Word> = (0..4).map(|i| e(tr.b.composite_extract(u, None, row, [i]))).collect::<R<_>>()?;
+        let (x, y) = (e(tr.b.select(u, None, is, all, c[2]))?, e(tr.b.select(u, None, is, all, c[3]))?);
+        let row = e(tr.b.composite_construct(tr.t.v4u, None, [c[0], c[1], x, y]))?;
+        tr.mem.rows.insert(at, row);
+    }
+    Ok(at)
 }
 
 fn word_ptr(tr: &mut T, at: Word, k: u32) -> R<Word> {
@@ -451,7 +509,10 @@ fn sharp(tr: &mut T, s: u32) -> R<Sharp> {
     let u = tr.t.u32;
     let (k16, k14, ffff) = (tr.u(16), tr.u(14), tr.u(0xFFFF));
     let hi = e(tr.b.bitwise_and(u, None, w[1], ffff))?;
-    let base = address(tr, w[0], hi)?;
+    let mut base = address(tr, w[0], hi)?;
+    if tr.pages {
+        base = paged(tr, w[0], hi, base)?;
+    }
     let stride = e(tr.b.bit_field_u_extract(u, None, w[1], k16, k14))?;
     let x = Sharp { base, low: w[0], stride, records: w[2], format: w[3] };
     tr.mem.sharps.insert(w, x);

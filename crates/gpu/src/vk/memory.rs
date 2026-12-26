@@ -39,6 +39,8 @@ pub(crate) enum Kind {
     Readback,
     /// As `Upload`, but only in video memory the processor writes directly (none otherwise: the caller chooses what then).
     Direct,
+    /// The PC's memory, for what the device reads seldom; nobody else looks there.
+    Far,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -209,6 +211,8 @@ impl Allocator {
                     Kind::Staging if has(F::HOST_VISIBLE | F::HOST_COHERENT) => 4 - has(F::DEVICE_LOCAL) as i32 * 4 - has(F::HOST_CACHED) as i32,
                     Kind::Readback if has(F::HOST_VISIBLE | F::HOST_COHERENT) => has(F::HOST_CACHED) as i32 * 4 - has(F::DEVICE_LOCAL) as i32,
                     Kind::Direct if has(F::DEVICE_LOCAL | F::HOST_VISIBLE | F::HOST_COHERENT) => 4 - has(F::HOST_CACHED) as i32,
+                    // (Best what the processor can't even see, then what it doesn't cache; the card's own where all memory is.)
+                    Kind::Far => 8 - has(F::DEVICE_LOCAL) as i32 * 8 - has(F::HOST_VISIBLE) as i32 - has(F::HOST_CACHED) as i32,
                     _ => return None,
                 };
                 // (Memory for special uses comes after everything else.)

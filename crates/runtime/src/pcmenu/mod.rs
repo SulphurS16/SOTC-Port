@@ -229,6 +229,7 @@ pub fn here() -> table::Here {
         fsr: can(A::Fsr).is_ok(),
         xess: can(A::Xess).is_ok(),
         reflex: crate::native::latency::has_reflex(),
+        anti_lag: crate::native::latency::has_anti_lag(),
         rtx: crate::upscale::rtx(),
         rays: crate::native::rays::can(),
     }
@@ -679,6 +680,7 @@ fn live(_: &Menu, id: &str, setting: &str) {
             "on" => sotc_config::settings::LowLatency::On,
             "reflex" => sotc_config::settings::LowLatency::Reflex,
             "boost" => sotc_config::settings::LowLatency::Boost,
+            "antilag" => sotc_config::settings::LowLatency::AntiLag,
             _ => sotc_config::settings::LowLatency::Off,
         }),
         "monitor" => crate::window::set_monitor(setting),

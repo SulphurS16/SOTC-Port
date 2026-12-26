@@ -4,6 +4,7 @@ mod binary;
 mod commands;
 mod fault;
 mod generated;
+mod anti_lag;
 mod latency;
 mod memory;
 mod pipeline;
@@ -16,6 +17,7 @@ mod swapchain;
 
 pub use commands::{Commands, Pass, Submission};
 pub use generated::{ENTRY as GENERATED_ENTRY, Set as GeneratedSet};
+pub use anti_lag::{NAME as ANTI_LAG, Step as LagStep};
 pub use latency::{Latency, Mark, Sleep, Timing};
 pub use memory::{BUDGET, MappedRange, Memory, SPARING};
 pub use pipeline::{Module, Part, Pipeline};
@@ -44,6 +46,7 @@ pub struct Gpu {
     /// Only with `Caps::present_wait`, `Caps::reflex`, `Caps::clocks`.
     pub(crate) waits: Option<khr::present_wait::Device>,
     pub(crate) latency: Option<ash::nv::low_latency2::Device>,
+    pub(crate) anti_lag: Option<anti_lag::Update>,
     clocks: Option<latency::Clocks>,
     calibration: Mutex<Option<latency::Calibration>>,
     /// Held for every call on a swapchain (`latency`).
@@ -403,6 +406,12 @@ impl Gpu {
             if waits {
                 f2 = f2.push_next(&mut f_waits);
             }
+            // (AMD's Anti-Lag 2: `anti_lag`.)
+            let mut f_lag = anti_lag::Features::new(false);
+            let lag = dhas(anti_lag::NAME) && !without("anti_lag");
+            if lag {
+                f2 = f2.push_next(&mut f_lag);
+            }
             let slopes = dhas(SLOPES);
             if slopes {
                 f2 = f2.push_next(&mut f_slopes);
@@ -534,6 +543,7 @@ impl Gpu {
                 ids,
                 present_wait: waits,
                 reflex,
+                anti_lag: lag && f_lag.anti_lag != 0 || anti_lag::pretended(),
                 budget: dhas(ash::ext::memory_budget::NAME) && !without("budget"),
                 exclusive: has(khr::get_surface_capabilities2::NAME) && dhas(ash::ext::full_screen_exclusive::NAME) && !without("exclusive"),
                 clocks: clock_name.is_some(),
@@ -699,6 +709,11 @@ impl Gpu {
             if caps.reflex {
                 names.push(ash::nv::low_latency2::NAME.as_ptr());
             }
+            let mut w_lag = anti_lag::Features::new(true);
+            if caps.anti_lag && !anti_lag::pretended() {
+                names.push(anti_lag::NAME.as_ptr());
+                info = info.push_next(&mut w_lag);
+            }
             if caps.exclusive {
                 names.push(ash::ext::full_screen_exclusive::NAME.as_ptr());
             }
@@ -789,12 +804,14 @@ impl Gpu {
             CACHE_READ.store(read as u64, Relaxed);
             gpu_log!(0, "{} ({}), {} MiB, {} MiB written directly", caps.name, caps.driver, caps.video_memory >> 20, caps.direct_memory >> 20);
             let yes = |b: bool| if b { "yes" } else { "no" };
-            gpu_log!(0, "numbered presents {}, waiting until shown {}, Reflex {}, the device's clock {}", yes(caps.ids), yes(caps.present_wait), yes(caps.reflex), yes(caps.clocks));
+            gpu_log!(0, "numbered presents {}, waiting until shown {}, Reflex {}, Anti-Lag 2 {}, the device's clock {}", yes(caps.ids), yes(caps.present_wait), yes(caps.reflex), yes(caps.anti_lag), yes(caps.clocks));
+            let lag = if anti_lag::pretended() { Some(anti_lag::stand_in as anti_lag::Update) } else { instance.get_device_proc_addr(dev.handle(), c"vkAntiLagUpdateAMD".as_ptr()).map(|f| std::mem::transmute::<unsafe extern "system" fn(), anti_lag::Update>(f)) };
             let clocks = clock_name.map(|n| if n == khr::calibrated_timestamps::NAME { latency::Clocks::Khr(khr::calibrated_timestamps::Device::new(&instance, &dev)) } else { latency::Clocks::Ext(ash::ext::calibrated_timestamps::Device::new(&instance, &dev)) });
             let dev_queue = { let dev = dev.clone(); move |f| dev.get_device_queue(f, 0) };
             let g: &'static Gpu = Box::leak(Box::new(Gpu {
                 waits: caps.present_wait.then(|| khr::present_wait::Device::new(&instance, &dev)),
                 latency: caps.reflex.then(|| ash::nv::low_latency2::Device::new(&instance, &dev)),
+                anti_lag: lag.filter(|_| caps.anti_lag),
                 clocks,
                 calibration: Mutex::new(None),
                 swap_calls: Mutex::new(()),

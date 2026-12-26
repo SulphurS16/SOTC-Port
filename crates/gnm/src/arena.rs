@@ -2,6 +2,7 @@
 //! window of its own among the game's addresses (`space`), so programs find it as they find the rest.
 
 use crate::space::Space;
+use crate::still::Still;
 use gpu::{Access, Buffer, Commands, Gpu, Parts};
 use parking_lot::{Mutex, RwLock, RwLockReadGuard};
 use std::collections::{BTreeMap, VecDeque};
@@ -27,7 +28,7 @@ const TABLE: usize = 4 << 10;
 pub type Kept = BTreeMap<u64, Box<[u32]>>;
 
 #[derive(Default)]
-struct Blocks {
+pub(crate) struct Blocks {
     /// The first window, how many there may be, how many stretches there are.
     first: u64,
     windows: u64,
@@ -44,7 +45,18 @@ struct Blocks {
 }
 
 impl Blocks {
-    fn hole(&mut self, at: u64, n: u64) {
+    /// Room for `n` bytes where there is any.
+    pub(crate) fn take(&mut self, n: u64) -> Option<u64> {
+        let at = self.sizes.range((n, 0)..).next()?.1;
+        let have = self.unhole(at);
+        if have > n {
+            self.hole(at + n, have - n);
+        }
+        self.taken.insert(at, n);
+        self.used += n;
+        Some(at)
+    }
+    pub(crate) fn hole(&mut self, at: u64, n: u64) {
         self.holes.insert(at, n);
         self.sizes.insert((n, at));
     }
@@ -53,7 +65,7 @@ impl Blocks {
         self.sizes.remove(&(n, at));
         n
     }
-    fn give(&mut self, at: u64) {
+    pub(crate) fn give(&mut self, at: u64) {
         let Some(n) = self.taken.remove(&at) else { return };
         self.used -= n;
         let (mut a, mut n) = (at, n);
@@ -86,6 +98,8 @@ pub struct Arena {
     staging: Mutex<Option<(Arc<Buffer>, u64)>>,
     waiting: Mutex<Vec<Work>>,
     kept: RwLock<Kept>,
+    /// Meshes, on cards with little memory: they lie there or in the PC's.
+    pub still: Option<Still>,
 }
 
 /// Shows the card a stretch of memory at `base`: whole, or (`spread`, where the device can) with memory only behind what is asked for later.
@@ -104,15 +118,22 @@ pub fn stretch(g: &'static Gpu, space: &Space, base: u64, bytes: u64, twin: crat
 }
 
 impl Arena {
-    pub fn new(g: &'static Gpu, spread: bool) -> Arena {
+    pub fn new(g: &'static Gpu, spread: bool, still: Option<Still>) -> Arena {
+        // (Two windows before those of the indices are the meshes'.)
+        let general = if still.is_some() { (crate::still::START >> 32) - FIRST } else { WINDOWS - INDICES };
         Arena {
             g,
             spread,
-            blocks: [(FIRST, WINDOWS - INDICES), (FIRST + WINDOWS - INDICES, INDICES)].map(|(first, windows)| Mutex::new(Blocks { first, windows, ..Default::default() })),
+            blocks: [(FIRST, general), (FIRST + WINDOWS - INDICES, INDICES)].map(|(first, windows)| Mutex::new(Blocks { first, windows, ..Default::default() })),
             staging: Mutex::new(None),
             waiting: Mutex::default(),
             kept: RwLock::default(),
+            still,
         }
+    }
+    /// Those of an address's window, if it is a mesh's.
+    fn mesh(&self, address: u64) -> Option<&Still> {
+        self.still.as_ref().filter(|s| s.has(address))
     }
 
     /// Whether only what is taken has memory behind it.
@@ -127,6 +148,10 @@ impl Arena {
     /// Room for `n` bytes; None: there is none (the caller keeps its buffer where it was).
     pub fn take(&self, space: &Space, n: u64) -> Option<u64> {
         self.take_from(0, space, n)
+    }
+    /// The same for a mesh's data that never changes, but for indices.
+    pub fn take_still(&self, space: &Space, n: u64) -> Option<u64> {
+        self.still.as_ref().and_then(|s| s.take(n)).or_else(|| self.take(space, n))
     }
     /// The same for indices.
     pub fn take_indices(&self, space: &Space, n: u64) -> Option<u64> {
@@ -179,12 +204,22 @@ impl Arena {
 
     /// The game gave a block back; lists of the last frames may still read it.
     pub fn give(&self, address: u64) {
+        if let Some(s) = self.mesh(address) {
+            return s.give(address);
+        }
         let mut b = self.blocks[(address >> 32 >= FIRST + WINDOWS - INDICES) as usize].lock();
         let f = b.frame;
         b.gone.push_back((f, address));
     }
 
     pub fn frame(&self) {
+        if let Some(s) = &self.still {
+            let gone = s.frame();
+            if !gone.is_empty() {
+                let mut k = self.kept.write();
+                gone.iter().for_each(|a| drop(k.remove(a)));
+            }
+        }
         for b in &self.blocks {
             let mut b = b.lock();
             b.frame += 1;
@@ -236,6 +271,9 @@ impl Arena {
         if !self.has(address) {
             return None;
         }
+        if let Some(s) = self.mesh(address) {
+            return s.end(address);
+        }
         let b = self.blocks[(address >> 32 >= FIRST + WINDOWS - INDICES) as usize].lock();
         b.taken.range(..=address).next_back().map(|(a, n)| a + n).filter(|e| *e > address)
     }
@@ -276,11 +314,14 @@ impl Arena {
     }
     /// Records it.
     pub(crate) fn work(&self, space: &Space, c: &mut Commands, l: &[Work]) {
-        if l.is_empty() {
+        if l.is_empty() && !self.still.as_ref().is_some_and(|s| s.waits()) {
             return;
         }
         c.buffers(Access::All, Access::CopyTo);
         c.barriers();
+        if let Some(s) = &self.still {
+            s.tell(c);
+        }
         // (Zeros first: what is laid over them comes behind.)
         for w in l {
             if let Work::Zero { to, n } = w
@@ -295,6 +336,11 @@ impl Arena {
         }
         for w in l {
             match w {
+                Work::Copy { from, at, to, n } if self.mesh(*to).is_some() => {
+                    if let Some((b, o, _)) = self.mesh(*to).and_then(|s| s.find(*to)) {
+                        c.copy_buffer(from, *at, &b, o, *n);
+                    }
+                }
                 Work::Copy { from, at, to, n } => {
                     if let Some((b, o)) = space.find(*to) {
                         c.copy_buffer(from, *at, b, o, *n);

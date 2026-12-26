@@ -495,7 +495,8 @@ fn fnv(h: u64, w: &[u32]) -> u64 {
 }
 
 impl Programs {
-    pub fn new(g: &'static Gpu) -> &'static Programs {
+    /// `heat`: programs say which of the game's buffers they read.
+    pub fn new(g: &'static Gpu, heat: bool) -> &'static Programs {
         let c = &g.caps;
         let options = Options {
             barycentric: c.barycentric,
@@ -509,6 +510,7 @@ impl Programs {
             formats_called_from: shaders::formats_called_from(),
             // (`SOTC_WAVE_VOTES=1`: wave mode as before 2026-12-23, to compare.)
             wishes: crate::wishes::asked(g),
+            heat,
             wave_votes: std::env::var("SOTC_WAVE_VOTES").is_ok_and(|v| v == "1"),
         };
         let p: &'static Programs = Box::leak(Box::new(Programs {
@@ -899,6 +901,10 @@ impl Programs {
     }
     fn translated(&self, p: &Program) -> Option<Shader> {
         self.timed(p, &Variant::default(), "default").map_err(|e| untranslated(&p.name, &e)).ok().map(|x| x.0)
+    }
+    /// Whether they say which of the game's buffers they read.
+    pub fn heat(&self) -> bool {
+        self.options.heat
     }
     /// Keeps translations in that file between runs.
     pub fn keep_translations(&self, file: std::path::PathBuf) {

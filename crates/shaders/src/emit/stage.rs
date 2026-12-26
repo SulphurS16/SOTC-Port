@@ -34,7 +34,7 @@ pub fn inputs(tr: &mut T) -> R<()> {
                     }
                 }
             }
-            if tr.wishes {
+            if tr.wishes || tr.heat {
                 tr.chosen = Some(super::images::chosen(tr, which[0], which[1])?);
             }
         }
@@ -51,7 +51,7 @@ pub fn inputs(tr: &mut T) -> R<()> {
                     fcv = e(tr.b.composite_insert(tr.t.v4f, None, p, fcv, [k]))?;
                 }
             }
-            if tr.wishes {
+            if tr.wishes || tr.heat {
                 // (By squares of four: the card works out the slopes of coordinates from all of them.)
                 let (one, mut at) = (tr.u(1), [0; 2]);
                 for (k, a) in at.iter_mut().enumerate() {
@@ -152,7 +152,7 @@ pub fn inputs(tr: &mut T) -> R<()> {
                 tr.set_sreg(s, v)?;
             }
             tr.local_index = Some(idx);
-            if tr.wishes {
+            if tr.wishes || tr.heat {
                 let (x, y) = (e(tr.b.composite_extract(u, None, w, [0]))?, e(tr.b.composite_extract(u, None, w, [1]))?);
                 let seven = tr.u(7);
                 let x = e(tr.b.i_mul(u, None, x, seven))?;

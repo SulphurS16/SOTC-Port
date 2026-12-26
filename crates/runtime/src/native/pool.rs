@@ -25,7 +25,7 @@ const GAMES: u32 = 5120;
 /// Less than this shows: what stands before the camera no longer fits.
 const LEAST: u32 = 384;
 /// Bytes of memory for a byte of loaded levels: each part's image has the smaller levels as well, and there are holes between images.
-const EACH: f64 = 1.42;
+pub const EACH: f64 = 1.42;
 
 struct State {
     at: Instant,
@@ -107,7 +107,8 @@ fn by_the_card() -> u32 {
     let granted = g.video_memory().map_or((g.caps.video_memory as f64 * 0.85) as u64, |x| x[0]);
     // (All that is counted for this program but the streamed parts: programs' code, lists and what else the driver keeps are some 900 MiB beside our own things.)
     let [stays, _, parts, _] = g.video_memory_of();
-    let stays = g.video_memory().map_or(stays + (900 << 20), |x| x[1].saturating_sub(parts));
+    // (Meshes nobody reads make room when textures want it: `heat`.)
+    let stays = g.video_memory().map_or(stays + (900 << 20), |x| x[1].saturating_sub(parts)).saturating_sub(super::heat::cold());
     pool(granted, stays, own)
 }
 

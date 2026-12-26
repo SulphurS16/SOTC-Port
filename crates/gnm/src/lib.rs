@@ -22,6 +22,7 @@ pub mod tiling;
 pub mod trail;
 pub mod translations;
 pub mod watch;
+pub mod still;
 pub mod wishes;
 
 pub use context::{Context, Counts, Slot};
@@ -97,7 +98,13 @@ impl Core {
     /// `kept`: windows (4 GiB of addresses each) the game's own memory will take. `spread`: only what is in use of the game's buffers has video memory (for cards with little).
     pub fn new(g: &'static Gpu, kept: std::ops::RangeInclusive<usize>, spread: bool) -> Result<&'static Core, String> {
         trail::start(g);
-        let (space, wishes) = (space::Space::new(g, kept)?, wishes::Wishes::new(g));
+        // (`SOTC_HEAT=0|1`: whether meshes nobody reads lie in the PC's memory, to compare. Where the card's memory is the PC's there is nothing to win.)
+        let still = if std::env::var("SOTC_HEAT").map_or(spread && g.caps.discrete, |v| v != "0") && wishes::asked(g) { still::Still::new(g) } else { None };
+        let heat = still.is_some();
+        let (space, wishes) = (space::Space::new(g, kept)?, wishes::Wishes::new(g, heat));
+        if let Some(s) = &still {
+            space.set_pages(s.table());
+        }
         // (Programs that write their wishes down never find an address of 0.)
         if let Some(w) = &wishes {
             space.set_wishes(w.address(), u32::MAX);
@@ -107,14 +114,14 @@ impl Core {
             space,
             textures: textures::Textures::new(g),
             wishes,
-            arena: arena::Arena::new(g, spread),
+            arena: arena::Arena::new(g, spread, still),
             frames: Default::default(),
             // (The game's own threads keep five busy; a few are enough.)
             crew: crew::Crew::new(std::thread::available_parallelism().map_or(4, |n| n.get()).saturating_sub(6).clamp(1, 7)),
             copies: Default::default(),
             scratch: Default::default(),
             tapes: Default::default(),
-            programs: programs::Programs::new(g),
+            programs: programs::Programs::new(g, heat),
             turn: Default::default(),
             large: Default::default(),
         })))
@@ -151,7 +158,7 @@ impl Core {
     /// The same, and the lists it was made of (`give_back` when nobody looks at them any more), and what of a kept frame comes again.
     pub fn build_keeping(&self, u: Uploads, f: tape::Frame, last: Option<tape::Tape>) -> (Vec<tape::Piece>, Vec<tape::Tape>, Option<Vec<tape::Kept>>) {
         let mut out = vec![];
-        if !u.frame.is_empty() || !u.buffers.is_empty() || !u.textures.is_empty() {
+        if !u.frame.is_empty() || !u.buffers.is_empty() || !u.textures.is_empty() || self.arena.still.as_ref().is_some_and(|s| s.waits()) {
             match self.g.commands() {
                 Ok(mut c) => {
                     if let Some(w) = &self.wishes {

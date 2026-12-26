@@ -39,6 +39,11 @@ const STILL_WRITTEN: [(u32, u32); 1] = [(0x192880, 0x192970)];
 /// 2026-12-21. (The other such copies are used up within their frame, or have their pages to themselves: `native astray`, 2026-12-23.)
 const CARD_FILLS: [(u32, u32); 1] = [(0xdfae0, 0xdfca0)];
 
+/// Functions that make a mesh's data: what its corners have for themselves (0x110ef0: places, colours, slopes, bones), and light baked into them in several rows (0x1264d0). Vertex and compute
+/// programs read it and nothing else does (2026-12-26, `SOTC_HEAT=others`, the plain and the seventh colossus: no pixel program, none whose lanes run as one), so it can lie anywhere
+/// (`gnm::still`). At the plain that is 1,450 of 1,810 MiB.
+const MESHES: [(u32, u32); 2] = [(0x110ef0, 0x111ca0), (0x1264d0, 0x127860)];
+
 /// Those that stay in the processor's memory, by who makes them: how many, how much in all, the largest (`native makers`).
 static OTHERS: Mutex<BTreeMap<(u32, u32, u32), (u64, u64, u64)>> = Mutex::new(BTreeMap::new());
 pub fn makers() {
@@ -69,6 +74,19 @@ pub fn on_card() {
     for ((from, flags), (n, all, most)) in l.iter().take(30) {
         crate::info!("native:   maker +{from:#x} flags {flags:#x}: {n} buffers, {:.1} MiB in all, the largest {} KiB", *all as f64 / 1048576.0, most >> 10);
     }
+}
+
+/// The same for those of `which`, with what of it is `hot`: for each maker how many buffers, how much, how many of them hot, how much of it (`native heat`).
+pub fn by_maker(which: &dyn Fn(u64) -> bool, hot: &dyn Fn(u64) -> bool) -> Vec<((u32, u32), [u64; 4])> {
+    let mut by: BTreeMap<(u32, u32), [u64; 4]> = BTreeMap::new();
+    for (a, (from, flags, bytes)) in MOVED.lock().iter().filter(|x| which(*x.0)) {
+        let (x, n) = (by.entry((*from, *flags)).or_default(), *bytes as u64);
+        let h = hot(*a) as u64;
+        *x = [x[0] + 1, x[1] + n, x[2] + h, x[3] + h * n];
+    }
+    let mut l: Vec<_> = by.into_iter().collect();
+    l.sort_by_key(|x| std::cmp::Reverse(x.1[1]));
+    l
 }
 
 /// Who lays buffers over arrays that the card goes on writing: the world's sections (bounds and states of their instances,
@@ -141,7 +159,14 @@ extern "sysv64" fn create(buffer: u64, kind: u32, stride: u32, count: u32, flags
         let c = super::core();
         let clock = std::time::Instant::now();
         // (Types 24 and 25: indices.)
-        if let Some(a) = if matches!(kind, 24 | 25) { c.arena.take_indices(&c.space, bytes) } else { c.arena.take(&c.space, bytes) } {
+        let a = if matches!(kind, 24 | 25) {
+            c.arena.take_indices(&c.space, bytes)
+        } else if data != 0 && flags & (WRITTEN | ARGUMENTS) == 0 && MESHES.iter().any(|r| (r.0..r.1).contains(&from)) {
+            c.arena.take_still(&c.space, bytes)
+        } else {
+            c.arena.take(&c.space, bytes)
+        };
+        if let Some(a) = a {
             if data != 0 {
                 // SAFETY: the caller's data, as many bytes as it says.
                 let d = unsafe { std::slice::from_raw_parts(data as *const u8, bytes as usize) };
