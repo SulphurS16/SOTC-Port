@@ -191,7 +191,7 @@ fn show(w: Whole, f: gnm::tape::Frame, between: &mut super::between::Between) {
     mark("handed over", n);
     // (What of the frame comes again for pictures between it and the next: they wait for that one's camera, and are the last to read this
     // one's memory.)
-    if !between.frame(lists, kept, picture.as_ref().map(|i| (i, entry)), n) {
+    if !between.frame(lists, kept, picture.as_ref().map(|i| (i, entry)), n, number) {
         done(n);
     }
     if let (Some(b), Some(i)) = (taken, &picture) {
@@ -246,6 +246,7 @@ pub fn settled() -> bool {
 /// was told lies where the next one is told its things. The game would look for `want` in `label`; its first frame writes what
 /// stands there from the start. Then the next frame begins: at its time under a limit, and as late as the card allows (`latency`).
 pub fn wait_frame(label: u64, want: u64) {
+    let from = Instant::now();
     let ended = ENDED.load(Relaxed);
     let frame = ended.saturating_sub(1);
     if frame > 0 {
@@ -283,6 +284,7 @@ pub fn wait_frame(label: u64, want: u64) {
         pace();
     }
     super::latency::begin(ended + 1);
+    WAITED.fetch_add(from.elapsed().as_micros() as u64, Relaxed);
     crate::bytime::begun();
     super::strands::FRAME.fetch_add(1, Relaxed);
     super::hung::FRAME.fetch_add(1, Relaxed);
@@ -295,7 +297,6 @@ pub fn wait_frame(label: u64, want: u64) {
 /// starts the schedule anew rather than letting the next ones crowd in.
 fn pace() {
     static NEXT: Mutex<Option<Instant>> = Mutex::new(None);
-    HELD.store(0, Relaxed);
     // (With pictures between the engine's frames the limit is theirs together, and each has its time on the display.)
     let share = super::between::share();
     let least = super::room::least_apart(share as usize - 1, display()).as_secs_f64();
@@ -311,7 +312,10 @@ fn pace() {
     match *next {
         Some(t) if t > now => {
             wait_until(t);
-            HELD.store((t - now).as_micros() as u64, Relaxed);
+            // (Without pictures between it waits within `wait_frame`, which counts it.)
+            if super::between::on() {
+                WAITED.fetch_add((t - now).as_micros() as u64, Relaxed);
+            }
             *next = Some(t + every);
         }
         Some(t) if now < t + every / 2 => *next = Some(t + every),
@@ -364,13 +368,11 @@ pub(super) fn turn(began: Option<Instant>) {
     wait_until(began + after);
 }
 
-/// How long the last frame was held back for its pace, in microseconds.
-static HELD: AtomicU64 = AtomicU64::new(0);
-/// The same in milliseconds.
-pub fn held() -> f64 {
-    HELD.load(Relaxed) as f64 / 1e3
+/// How long the engine has waited since the start, for the limit, the display and the card, in microseconds.
+static WAITED: AtomicU64 = AtomicU64::new(0);
+pub fn waited() -> u64 {
+    WAITED.load(Relaxed)
 }
-
 /// The display's own rate.
 pub fn display() -> Option<f64> {
     match crate::window::refresh_hz() {

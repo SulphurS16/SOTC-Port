@@ -109,8 +109,50 @@ pub fn run_on_window(f: Box<dyn FnOnce(isize) + Send>) -> bool {
 /// Menus with the mouse pointer (`pcmenu::pointer`): the cursor shown and free,
 /// clicks counted for the menu instead of capturing the mouse.
 static POINTER_MODE: AtomicBool = AtomicBool::new(false);
-/// The mouse was captured when a menu took it: captured again after.
-static RECAPTURE: AtomicBool = AtomicBool::new(false);
+/// The player let the mouse go by its key: a click into the window takes it again, nothing else.
+static FREED: AtomicBool = AtomicBool::new(false);
+/// The window came to the front by a click on it: the mouse is taken once it is over the picture with no button down, so that its frame can still be dragged.
+static LATER: AtomicBool = AtomicBool::new(false);
+/// `focus leave|back` in a test run, whose window never is in front: whether it counts as in front.
+static PRETENDED: AtomicBool = AtomicBool::new(true);
+
+/// Whether the mouse belongs to the game now: its window is in front, no menu with the pointer is open, and the player hasn't let it go. (Until 2026-12-26 only a click took it, and after
+/// tabbing out and back, or when play began for the first time, the view stood still until the player clicked.)
+fn takes(front: bool, pointer: bool, freed: bool) -> bool {
+    front && !pointer && !freed
+}
+/// Takes the mouse or lets it go, as things stand. (On the window's thread.)
+unsafe fn settle(hwnd: HWND) {
+    let front = if crate::testrun::no_devices() { PRETENDED.load(Ordering::Relaxed) } else { unsafe { GetForegroundWindow() == hwnd } };
+    let take = takes(front, POINTER_MODE.load(Ordering::Relaxed), FREED.load(Ordering::Relaxed)) && crate::input::mouse_capture_enabled();
+    if take && LATER.load(Ordering::Relaxed) {
+        return;
+    }
+    if take != CAPTURED.load(Ordering::Relaxed) {
+        crate::info!("input: the mouse is {}", if take { "the game's" } else { "let go" });
+        unsafe { if take { capture(hwnd) } else { release() } };
+    }
+}
+/// The window is in front now, or no longer; `click`: by a click on it.
+unsafe fn turned(hwnd: HWND, front: bool, click: bool) {
+    LATER.store(front && click && DISPLAY.lock().mode == DisplayMode::Windowed, Ordering::Relaxed);
+    if !front {
+        // (Who comes back finds the mouse as if it had never been let go.)
+        FREED.store(false, Ordering::Relaxed);
+        unsafe { release() };
+        clear_input();
+    } else {
+        unsafe { settle(hwnd) };
+    }
+}
+/// For test runs: as if the player tabbed out, and came back.
+pub fn test_focus(front: bool) {
+    PRETENDED.store(front, Ordering::Relaxed);
+    if let Some(w) = WINDOW.get() {
+        let h = w.hwnd;
+        run_on_window(Box::new(move |_| unsafe { turned(h as HWND, front, false) }));
+    }
+}
 static POINTER_LEFT: AtomicU32 = AtomicU32::new(0);
 static POINTER_RIGHT: AtomicU32 = AtomicU32::new(0);
 
@@ -521,9 +563,12 @@ unsafe fn capture(hwnd: HWND) {
     if CAPTURED.swap(true, Ordering::SeqCst) {
         return;
     }
-    unsafe {
-        clip(hwnd);
-        ShowCursor(0);
+    // (A test run takes nothing of the screen's.)
+    if !crate::testrun::no_devices() {
+        unsafe {
+            clip(hwnd);
+            ShowCursor(0);
+        }
     }
     MOUSE_DX.store(0, Ordering::Relaxed);
     MOUSE_DY.store(0, Ordering::Relaxed);
@@ -533,9 +578,11 @@ unsafe fn release() {
     if !CAPTURED.swap(false, Ordering::SeqCst) {
         return;
     }
-    unsafe {
-        ClipCursor(std::ptr::null());
-        ShowCursor(1);
+    if !crate::testrun::no_devices() {
+        unsafe {
+            ClipCursor(std::ptr::null());
+            ShowCursor(1);
+        }
     }
     MOUSE_BUTTONS.store(0, Ordering::Relaxed);
 }
@@ -1326,19 +1373,23 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         }
         WM_APP_POINTER => {
             if wp != 0 {
-                if CAPTURED.load(Ordering::Relaxed) {
-                    RECAPTURE.store(true, Ordering::Relaxed);
-                    unsafe { release() };
-                }
-            } else if RECAPTURE.swap(false, Ordering::Relaxed) && unsafe { GetForegroundWindow() } == hwnd {
-                unsafe { capture(hwnd) };
+                FREED.store(false, Ordering::Relaxed);
             }
+            unsafe { settle(hwnd) };
             0
         }
         WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN => {
-            // The first click captures the mouse; it is not a game input.
-            if !CAPTURED.load(Ordering::Relaxed) && crate::input::mouse_capture_enabled() {
-                unsafe { capture(hwnd) };
+            // (Where the player let it go, or came back by this click: it is not a game input.)
+            FREED.store(false, Ordering::Relaxed);
+            LATER.store(false, Ordering::Relaxed);
+            unsafe { settle(hwnd) };
+            0
+        }
+        WM_MOUSEMOVE if LATER.load(Ordering::Relaxed) => {
+            // (No button down: MK_LBUTTON and the others.)
+            if wp & 0x73 == 0 {
+                LATER.store(false, Ordering::Relaxed);
+                unsafe { settle(hwnd) };
             }
             0
         }
@@ -1347,7 +1398,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             let alt = (lp >> 29) & 1 != 0;
             let repeat = (lp >> 30) & 1 != 0;
             if vk == RELEASE_KEY.load(Ordering::Relaxed) && CAPTURED.load(Ordering::Relaxed) {
-                unsafe { release() };
+                FREED.store(true, Ordering::Relaxed);
+                unsafe { settle(hwnd) };
                 return 0;
             }
             // Alt+Enter and F11 switch the display mode (not game input).
@@ -1387,11 +1439,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             0
         }
         WM_ACTIVATE => {
-            if wp & 0xFFFF == 0 {
-                unsafe { release() };
-                clear_input();
-            }
-            unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
+            // (The window's own answer first: it takes the keyboard. 2: by a click.)
+            let r = unsafe { DefWindowProcW(hwnd, msg, wp, lp) };
+            unsafe { turned(hwnd, wp & 0xFFFF != 0, wp & 0xFFFF == 2) };
+            r
+        }
+        WM_SETFOCUS => {
+            unsafe { settle(hwnd) };
+            0
         }
         // (The screen saver and the monitor's power-off ask the active
         // window first: refused while the game is in front -- the execution
@@ -1402,8 +1457,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             if GRABBED.swap(false, Ordering::Relaxed) {
                 unsafe { ReleaseCapture() };
             }
-            unsafe { release() };
-            clear_input();
+            unsafe { turned(hwnd, false, false) };
             0
         }
         _ => unsafe { DefWindowProcW(hwnd, msg, wp, lp) },

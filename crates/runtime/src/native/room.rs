@@ -9,10 +9,11 @@ pub struct Room {
     /// So many now, and since when another number would have been right.
     number: usize,
     other: Option<Instant>,
-    /// Milliseconds the engine takes for a frame where the card doesn't hold it up.
+    /// Milliseconds the engine takes for a frame where nothing holds it up.
     own: f64,
-    last: Option<Instant>,
-    /// From one frame to the next, and what of it the engine was held back (so that its pictures have moments of their own), smoothed.
+    /// When the last frame was over, and how long the engine had waited in all by then (microseconds).
+    last: Option<(Instant, u64)>,
+    /// From one frame to the next, and what of it the engine waited (for the limit, the display or the card), smoothed.
     each: f64,
     held: f64,
     frames: u32,
@@ -23,10 +24,10 @@ const FIRST: u32 = 24;
 
 impl Room {
     /// A frame is over: how many pictures behind it. `work`: the milliseconds the card takes for a frame and for a picture between (0: none
-    /// was made lately), `held`: the milliseconds this frame was held back for its pace, `limit`: pictures a second at most.
-    pub fn frame(&mut self, work: (f64, f64), held: f64, limit: f64, most: usize) -> usize {
+    /// was made lately), `waited`: the microseconds the engine has waited for something since the start (`frame::waited`), `limit`: pictures a second at most.
+    pub fn frame(&mut self, work: (f64, f64), waited: u64, limit: f64, most: usize) -> usize {
         let now = Instant::now();
-        let gap = self.last.replace(now).map_or(0.0, |l| (now - l).as_secs_f64() * 1e3);
+        let (gap, held) = self.last.replace((now, waited)).map_or((0.0, 0.0), |l| ((now - l.0).as_secs_f64() * 1e3, waited.saturating_sub(l.1) as f64 / 1e3));
         // (Something was loaded, or it stood still: counted anew.)
         if gap == 0.0 || gap > 100.0 {
             (self.frames, self.each, self.held) = (0, 0.0, 0.0);
@@ -37,7 +38,9 @@ impl Room {
         self.held = self.held * 0.95 + held.min(gap) * 0.05;
         // (Where none was made lately: two thirds of what the frame takes.)
         let work = (work.0, if work.1 > 0.0 { work.1 } else { work.0 * 0.66 });
-        self.own = own_time(self.own, work.0 + self.number as f64 * work.1, self.each, self.held);
+        // (What the engine needs is what it didn't wait for anything. Until 2026-12-26 only the wait for its pace was known, not the one for the display: with V-Sync and one between, a frame lasts two of the
+        // display's steps and seemed to need them, so that one stayed for good where the engine makes as many frames as the display takes by itself. After other ports.)
+        self.own = (self.each - self.held).max(0.5);
         if self.frames < FIRST || work.0 == 0.0 {
             return self.number;
         }
@@ -49,20 +52,6 @@ impl Room {
             (self.number, self.other) = (right, None);
         }
         self.number
-    }
-}
-
-/// What the engine takes for a frame by itself, from what was held for it so far: a frame came every `each` milliseconds, `held` of them it was
-/// kept waiting for its pace, with the card at work for `busy` of them. Told only while the card has room to spare: near its limit it is what
-/// holds the frames up, and the pictures between with it.
-fn own_time(own: f64, busy: f64, each: f64, held: f64) -> f64 {
-    let now = each - held;
-    if own == 0.0 {
-        now
-    } else if busy < 0.7 * each {
-        own * 0.9 + now * 0.1
-    } else {
-        own.min(now)
     }
 }
 
@@ -97,26 +86,30 @@ pub fn least_apart(n: usize, display: Option<f64>) -> Duration {
 mod tests {
     use super::*;
 
-    #[test]
-    fn pictures_between_dont_make_room_for_more() {
-        // Beside other ports: the engine takes 34 ms by itself, the card 16.4 for a frame and 16.3 for a picture between.
-        let (mut own, mut n) = (0.0, 0);
-        for _ in 0..200 {
-            let busy = 16.4 + n as f64 * 16.3;
-            own = own_time(own, busy, 34f64.max(busy * 1.15), 0.0);
-            n = room(n, own, (16.4, 16.3), 165.0, 3);
-        }
-        assert!(n == 1 && (own - 34.0).abs() < 1.0, "{n} {own}");
-        // An engine that gets slower by itself is seen to.
-        (0..60).for_each(|_| own = own_time(own, 30.0, 60.0, 0.0));
-        assert!((own - 60.0).abs() < 1.0);
-        // One that is held back for two pictures behind each of its frames on a 165 Hz display, and could do without by now, is let go.
-        let mut n = 2;
+    /// An engine that works `own` milliseconds on a frame, beside the card's `work` for it and for one between, under V-Sync on a display of `rate`: how many are put between after a while, begun
+    /// with `n`, and how often that changed.
+    fn settles(mut n: usize, own: f64, work: (f64, f64), rate: f64) -> (usize, usize) {
+        let mut changes = 0;
         for _ in 0..100 {
-            own = own_time(own, 6.0 + n as f64 * 3.0, 18.2, 18.2 - 9.6);
-            n = room(n, own, (6.0, 3.0), 165.0, 3);
+            let each = own.max(work.0 + n as f64 * work.1).max((n + 1) as f64 * 1e3 / rate);
+            // (All of the rest it waits.)
+            let right = room(n, (each - (each - own)).max(0.5), work, rate, 3);
+            changes += (right != n) as usize;
+            n = right;
         }
-        assert!(n == 1 && (own - 9.6).abs() < 0.1, "{n} {own}");
+        (n, changes)
+    }
+
+    #[test]
+    fn an_engine_that_is_fast_enough_gets_none() {
+        // (83 frames a second and as many between them, where the engine makes 165: seen in another port on 2026-12-26.)
+        assert_eq!(settles(1, 4.5, (3.6, 3.0), 165.0), (0, 1));
+        assert_eq!(settles(2, 2.0, (1.5, 1.2), 165.0), (0, 1));
+        assert_eq!(settles(1, 5.0, (3.0, 2.5), 60.0), (0, 1));
+        // One that makes 80 by itself keeps one and stays with it.
+        assert_eq!(settles(1, 12.4, (4.0, 3.5), 165.0), (1, 0));
+        // Beside other ports: 34 ms of the engine, 16.4 of the card for a frame and 16.3 for one between.
+        assert_eq!(settles(0, 34.0, (16.4, 16.3), 165.0).0, 1);
     }
 
     #[test]

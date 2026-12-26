@@ -1,13 +1,13 @@
-//! `sotc --prepare`: all shader programs play is known to need are compiled for this PC's card before the game is played, and kept on the disk. The launcher asks for it as soon as the game's
-//! files are right, says how far it is, and starts the game when it is done. (After another port, `ifl --prepare`: a new player never waits for one in play, from the first
-//! logo on. In the game the loading screen still waits for what is missing, `hold`, should somebody start it past the launcher.)
+//! `sotc --prepare`: all shader programs of the game are compiled for this PC's card before it is played, and kept on the disk. The launcher asks for it as soon as the game's files are right, says
+//! how far it is, and starts the game when it is done. (After another port, `ifl --prepare`: a new player never waits for one in play, from the first logo on. In the game the loading
+//! screen still waits for those play is known to need, `hold`, should somebody not want to wait.)
 //!
 //! The game itself is started for that, without a window, silent, slow and with a folder of its own for saves: its engine loads all its programs from the player's files in the first ten
-//! seconds. On the standard output stand `<done> <of>`, a line whenever that changes, then `ready`. After that it goes on with the programs nobody was ever seen to use, at a low priority, and
-//! ends when those are made too. It ends early when its standard input is closed (the launcher starts the game, or is gone) or when the game is started: orderly, for what is being compiled as a
-//! program is killed counts as having crashed the driver at the next start (`gpu::guard`).
+//! seconds. On the standard output stand `<done> <of>`, a line whenever that changes, and at the end `ready`. First come those the lists name, then the half nobody was ever seen to use: an effect no
+//! test run had met cost another port 169 ms in one frame of its owner's sixth minute. It ends early when its standard input is closed (the launcher starts the game, or is gone) or when the
+//! game is started: orderly, for what is being compiled as a program is killed counts as having crashed the driver at the next start (`gpu::guard`). What is made by then is kept.
 //!
-//! In play itself nothing is compiled that nothing asked for: those programs held up the ones that were needed (another port's finding, 2026-12-26).
+//! In play itself nothing is compiled that nothing asked for: those programs held up the ones that were needed (that port's finding too, 2026-12-26).
 
 use std::io::Write;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
@@ -19,8 +19,6 @@ pub static ASKS: AtomicBool = AtomicBool::new(false);
 /// What `start` answers then; and what it answers to `--prepare` when all is there.
 pub const UNPREPARED: &str = "not prepared for this graphics card yet";
 pub const NOTHING: &str = "nothing is left to prepare";
-/// All that is known was made at an earlier start.
-pub static WARM: AtomicBool = AtomicBool::new(false);
 
 struct State {
     /// How many programs the engine has loaded, and since when no more came.
@@ -29,7 +27,6 @@ struct State {
     /// How far it is, of how many: neither ever goes back.
     done: usize,
     of: usize,
-    ready: bool,
 }
 static STATE: parking_lot::Mutex<Option<State>> = parking_lot::Mutex::new(None);
 
@@ -45,44 +42,33 @@ pub fn tick() -> bool {
     let p = &c.programs;
     let mut s = STATE.lock();
     let s = s.get_or_insert_with(|| {
-        let ready = WARM.load(Relaxed);
-        if !ready {
-            p.hurry(true);
-        }
-        State { count: 0, since: Instant::now(), done: 0, of: 0, ready }
+        // (The player waits for it: at an ordinary priority.)
+        p.hurry(true);
+        State { count: 0, since: Instant::now(), done: 0, of: 0 }
     });
     let n = p.count();
     if n != s.count {
         (s.count, s.since) = (n, Instant::now());
     }
     // (Its 16,753 programs come within ten seconds; a release with fewer has them all once no more came for ten.)
-    let still = s.since.elapsed();
-    let there = n > 0 && still > Duration::from_secs(if n >= 10_000 { 2 } else { 10 });
+    let there = n > 0 && s.since.elapsed() > Duration::from_secs(if n >= 10_000 { 2 } else { 10 });
     let l = p.computes_left();
-    if !s.ready {
-        s.of = s.of.max(p.known());
-        let left = l.kept + l.pipelines;
-        let now = if there { s.of.saturating_sub(left).max(s.done) } else { 0 };
-        if (now != s.done || s.done == 0) && !say(&format!("{now} {}", s.of.max(1))) {
-            return true;
-        }
-        s.done = now;
-        if !there || left > 0 {
-            return false;
-        }
-        s.ready = true;
-        p.hurry(false);
-        gnm::gpu::CACHE_READ.store(1, Relaxed);
-        super::prepared(false);
-        crate::info!("native: all {} programs known to be needed are made, {:.0} s after the start; {} more nobody was seen to use follow", s.of, crate::log::elapsed_ms() / 1e3, l.computes + l.others);
-        return !say("ready");
-    }
-    if there && l.computes + l.others == 0 && p.waiting() == 0 && p.idle() {
-        super::prepared(true);
-        crate::info!("native: all programs of the game are made");
+    let left = l.kept + l.pipelines + l.computes + l.others;
+    s.of = s.of.max(left).max(1);
+    let now = if there { (s.of - left).max(s.done) } else { 0 };
+    if (now != s.done || s.done == 0) && !say(&format!("{now} {}", s.of)) {
         return true;
     }
-    false
+    s.done = now;
+    if !there || left > 0 || p.waiting() > 0 || !p.idle() {
+        return false;
+    }
+    p.hurry(false);
+    gnm::gpu::CACHE_READ.store(1, Relaxed);
+    super::prepared(true);
+    crate::info!("native: all {n} programs of the game are made for this card, {:.0} s after the start", crate::log::elapsed_ms() / 1e3);
+    say("ready");
+    true
 }
 
 /// Whoever started this wants no more of it: its standard input is a pipe that was closed, or the game begins (`wanted`).

@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicBool, AtomicU8, Ordering::Relaxed};
 use std::time::Duration;
 
 static PAUSE: AtomicBool = AtomicBool::new(false);
-/// For test runs, whose window never is in front: `focus on|off|auto`; `focus pause|go`: the setting on or off.
+/// For test runs, whose window never is in front: `focus on|off|auto`; `focus leave|back`: as if the player tabbed out and came back; `focus pause|go`: the setting on or off.
 static PRETENDED: AtomicU8 = AtomicU8::new(0);
 
 pub fn set_pause(on: bool) {
@@ -14,6 +14,11 @@ pub fn set_pause(on: bool) {
 pub fn pretend(what: &str) -> Result<(), String> {
     if let "pause" | "go" = what {
         set_pause(what == "pause");
+        return Ok(());
+    }
+    if let "leave" | "back" = what {
+        crate::window::test_focus(what == "back");
+        PRETENDED.store(if what == "back" { 1 } else { 2 }, Relaxed);
         return Ok(());
     }
     PRETENDED.store(["auto", "on", "off"].iter().position(|w| *w == what).ok_or("focus on|off|auto")? as u8, Relaxed);

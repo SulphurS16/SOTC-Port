@@ -630,6 +630,8 @@ struct Plan {
     moved: Moved,
     n: usize,
     of: u64,
+    /// Which of the engine's frames it is (`latency::begun`).
+    number: u64,
 }
 
 /// An image the next frame looks back to, and where it is meanwhile: the one that takes turns with it, or one of ours.
@@ -718,7 +720,7 @@ impl Between {
 
     /// A frame has been handed over: its lists, what of it comes again, its picture (and that one's number in the table), the submission.
     /// True: it waits for the next one's camera (`known`).
-    pub fn frame(&mut self, lists: Vec<Tape>, kept: Option<Vec<Kept>>, picture: Option<(&Arc<Image>, u32)>, of: u64) -> bool {
+    pub fn frame(&mut self, lists: Vec<Tape>, kept: Option<Vec<Kept>>, picture: Option<(&Arc<Image>, u32)>, of: u64, number: u64) -> bool {
         if let (Some(k), Some(i), true) = (&kept, picture, CHECK.load(Relaxed) > 0) {
             CHECK.fetch_sub(1, AcqRel);
             if let Err(e) = check(&lists, k, i.0) {
@@ -735,12 +737,14 @@ impl Between {
                 SAID.call_once(|| crate::warn!("native: between: a step counts in a buffer nobody sets back in its list: no pictures"));
             }
             let limit = super::frame::limit().unwrap_or(f64::MAX).min(super::frame::display().unwrap_or(f64::MAX));
-            let room = self.room.frame(showing::work(), super::frame::held(), limit, MOST as usize);
+            let room = self.room.frame(showing::work(), super::frame::waited(), limit, MOST as usize);
             let n = match MODE.load(Relaxed) {
                 AUTO => room,
                 n => n as usize,
             };
-            SHARE.store(n as u32 + 1, Relaxed);
+            // (Those that will really be made: in a menu, on a loading screen, behind a frame whose camera nobody told there are none, and the next frame needn't leave room for any. Until 2026-12-26
+            // it did, and those came at half the display's rate or a third with nothing between. After another port.)
+            SHARE.store(if n > 0 && kept.is_some() && picture.is_some() && known.is_some() && well { n as u32 + 1 } else { 1 }, Relaxed);
             // (Without any there is nothing to keep of the next frames either.)
             KEEP.store(n > 0, Release);
             if n == 0 {
@@ -749,7 +753,7 @@ impl Between {
             }
             if let (Some(kept), Some((picture, entry)), Some(known), true) = (kept, picture, known, well) {
                 let moved = self.moved(&lists, &known);
-                self.plan = Some(Plan { lists, kept, picture: picture.clone(), entry, known, moved, n, of });
+                self.plan = Some(Plan { lists, kept, picture: picture.clone(), entry, known, moved, n, of, number });
                 return true;
             }
             COUNTS[2].fetch_add(1, Relaxed);
@@ -882,6 +886,7 @@ impl Between {
         let before = std::mem::replace(&mut self.turned, turned);
         if far > FAR.0.max(FAST.0 * next.step) || turned > FAR.1.max(2.5 * before.min(45.0)) || wider.0 < 0.8 || wider.1 > 1.25 || own.0 > 0.05 || own.1 > 0.2 {
             COUNTS[3].fetch_add(1, Relaxed);
+            SHARE.store(1, Relaxed);
             return Ok(0);
         }
         self.ready(p)?;
@@ -937,7 +942,9 @@ impl Between {
             if k + 1 == n {
                 l.push(self.after(p, &carried, gone)?);
             }
-            last = showing::more(image, &p.picture, p.entry, l, f)?;
+            // (The moment it shows: so far from the frame's beginning to the next one's.)
+            let moment = super::latency::begun(p.number).zip(super::latency::begun(p.number + 1)).map(|(a, b)| a + b.saturating_duration_since(a).mul_f32(f));
+            last = showing::more(image, &p.picture, p.entry, l, f, moment)?;
             particles::handed(last);
             if let Some(f) = film {
                 f(last);

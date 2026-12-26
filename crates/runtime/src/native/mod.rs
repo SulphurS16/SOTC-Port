@@ -36,6 +36,7 @@ pub mod targets;
 mod textures;
 pub mod camera;
 mod showing;
+mod moments;
 mod timeline;
 mod watching;
 mod water;
@@ -318,13 +319,11 @@ pub fn start(title: Option<&str>) -> Result<(), String> {
     if !cold() {
         PREPARED.set((file, stamp)).ok();
     }
-    if prepare::ON.load(std::sync::atomic::Ordering::Relaxed) && warm {
-        prepare::WARM.store(true, std::sync::atomic::Ordering::Relaxed);
-        if !prepare::say("ready") || whole {
-            return Err(prepare::NOTHING.into());
-        }
+    if prepare::ON.load(std::sync::atomic::Ordering::Relaxed) && whole {
+        prepare::say("ready");
+        return Err(prepare::NOTHING.into());
     }
-    if !warm && prepare::ASKS.load(std::sync::atomic::Ordering::Relaxed) {
+    if !whole && prepare::ASKS.load(std::sync::atomic::Ordering::Relaxed) {
         return Err(prepare::UNPREPARED.into());
     }
     let counted = || g.video_memory().map_or(0, |x| x[1] >> 20);

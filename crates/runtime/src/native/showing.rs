@@ -1,6 +1,7 @@
 //! The window: pictures put into its images and shown, the engine's frames as they come, those between them (`between`) at their moments.
 
 use super::core;
+use super::moments::{Evenly, Moments, Rate};
 use gnm::gpu::{Access, Buffer, Commands, Image, Next, Present, Presented, Region, Submission, Surface, Swapchain};
 use gnm::tape::Piece;
 use parking_lot::{Condvar, Mutex, MutexGuard};
@@ -197,7 +198,7 @@ pub fn put(picture: &Arc<Image>, entry: u32, mut l: Vec<Piece>, number: u64, tim
     }
     if super::between::on() || TIMES.waiting() {
         drop(g);
-        TIMES.coming(Coming { free: f, submission: n, part: None, handed: Instant::now() });
+        TIMES.coming(Coming { free: f, submission: n, part: None, moment: super::latency::begun(number), handed: Instant::now() });
     } else {
         MutexGuard::unlocked(&mut g, || super::frame::turn(super::latency::begun(number)));
         if let Some(w) = g.as_mut() {
@@ -209,7 +210,7 @@ pub fn put(picture: &Arc<Image>, entry: u32, mut l: Vec<Piece>, number: u64, tim
 
 /// A picture a part `part` of the way from the engine's last frame to its next one: its work, its picture for that moment. Returns the
 /// submission's number.
-pub fn more(mut f: Free, picture: &Arc<Image>, entry: u32, mut l: Vec<Submission>, part: f32) -> Result<u64, String> {
+pub fn more(mut f: Free, picture: &Arc<Image>, entry: u32, mut l: Vec<Submission>, part: f32, moment: Option<Instant>) -> Result<u64, String> {
     let g = WINDOW.lock();
     let Some(w) = g.as_ref().filter(|w| w.made == f.made) else { return core().g.submit(l, &[], None) };
     let mut shot = None;
@@ -229,7 +230,7 @@ pub fn more(mut f: Free, picture: &Arc<Image>, entry: u32, mut l: Vec<Submission
         s.save(n);
     }
     drop(g);
-    TIMES.coming(Coming { free: f, submission: n, part: Some(part), handed: Instant::now() });
+    TIMES.coming(Coming { free: f, submission: n, part: Some(part), moment, handed: Instant::now() });
     Ok(n)
 }
 
@@ -393,21 +394,24 @@ struct Coming {
     free: Free,
     submission: u64,
     part: Option<f32>,
+    /// The moment it shows, where that is known (`moments`).
+    moment: Option<Instant>,
     /// When it was handed to the card.
     handed: Instant,
 }
 
-#[derive(Default)]
 struct Queue {
     coming: VecDeque<Coming>,
     /// One is being shown right now.
     busy: bool,
-    /// When the engine's last frame was done, and the time from one to the next.
-    done: Option<Instant>,
-    each: Duration,
     /// When the card was done with the last of them, and the milliseconds it takes for one of the engine's frames and for one between.
     over: Option<Instant>,
     work: [f32; 2],
+    /// Each at its moment: how long after it, how many go out a second, the last one's; how evenly they come.
+    moments: Moments,
+    rate: Rate,
+    before: Option<Instant>,
+    evenly: Evenly,
     /// When the last picture was shown, and the times from each to the next.
     last: Option<Instant>,
     gaps: Vec<f32>,
@@ -416,7 +420,7 @@ struct Queue {
 }
 struct Times(Mutex<Queue>, Condvar);
 static TIMES: Times = Times(
-    Mutex::new(Queue { coming: VecDeque::new(), busy: false, done: None, each: Duration::ZERO, over: None, work: [0.0; 2], last: None, gaps: Vec::new(), shown: [0; 2] }),
+    Mutex::new(Queue { coming: VecDeque::new(), busy: false, over: None, work: [0.0; 2], moments: Moments::new(), rate: Rate::new(), before: None, evenly: Evenly::new(), last: None, gaps: Vec::new(), shown: [0; 2] }),
     Condvar::new(),
 );
 
@@ -448,7 +452,7 @@ impl Times {
         let ms = (now.saturating_duration_since(began).as_secs_f32() * 1e3).min(100.0);
         q.work[which] = if q.work[which] == 0.0 { ms } else { q.work[which] * 0.95 + ms * 0.05 };
     }
-    /// Shows the next one: the engine's as soon as it comes, one between at its moment, or when the engine's next is done.
+    /// Shows the next one: the same time after its moment as the others (`moments`), or at once where the display's own step paces them.
     fn next(&self) {
         let (c, moment) = {
             let mut q = self.0.lock();
@@ -460,22 +464,33 @@ impl Times {
                 }
             };
             q.busy = true;
-            let moment = c.part.and_then(|p| Some(q.done? + q.each.mul_f32(p)));
+            let step = super::frame::display().map_or(Duration::ZERO, |hz| Duration::from_secs_f64(1.0 / hz));
+            let paced = sync() == Present::Wait && q.rate.fills(step);
+            let moment = c.moment.filter(|_| !paced);
             (c, moment)
         };
         let (n, engines, handed) = (c.submission, c.part.is_none(), c.handed);
-        let mut late = false;
-        if let Some(t) = moment {
-            if !core().g.wait(n) {
+        let done = || {
+            if !core().g.wait(n) && !engines {
                 static ONCE: std::sync::Once = std::sync::Once::new();
                 ONCE.call_once(super::between::stopped);
             }
-            late = Instant::now() > t + Duration::from_micros(500);
-            self.over(1, handed);
+        };
+        let mut late = false;
+        if let Some(m) = moment {
+            done();
+            self.over(!engines as usize, handed);
+            let needed = Instant::now().saturating_duration_since(m);
+            let turn = {
+                let mut q = self.0.lock();
+                let step = q.before.map_or(Duration::ZERO, |b| m.saturating_duration_since(b));
+                q.moments.turn(needed, step)
+            };
+            late = turn == needed;
+            let t = m + turn;
             loop {
                 let now = Instant::now();
-                let next = self.0.lock().coming.iter().find(|c| c.part.is_none()).map(|c| c.submission);
-                if now >= t || next.is_some_and(|n| core().g.finished() >= n) {
+                if now >= t {
                     break;
                 }
                 // (The system's timer is coarse: the last bit on the processor.)
@@ -489,26 +504,24 @@ impl Times {
         if let Some(w) = WINDOW.lock().as_mut() {
             show(w, c.free);
         }
-        if engines {
-            // (It is seen once the card is done with it: the moments of those behind it count from there.)
-            core().g.wait(n);
-            self.over(0, handed);
+        let shown = Instant::now();
+        if moment.is_none() {
+            done();
+            self.over(!engines as usize, handed);
         }
-        let now = Instant::now();
         let mut q = self.0.lock();
-        if engines {
-            if let Some(d) = q.done.replace(now) {
-                let gap = now - d;
-                // (Something was loaded, or it stood still: counted anew.)
-                q.each = if gap > Duration::from_millis(100) || q.each.is_zero() { gap.min(Duration::from_millis(50)) } else { (q.each * 7 + gap) / 8 };
-            }
-        } else {
+        q.rate.picture(shown);
+        q.before = c.moment;
+        if let Some(m) = c.moment {
+            q.evenly.picture(m, shown);
+        }
+        if !engines {
             q.shown[late as usize] += 1;
             crate::overlay::between();
         }
-        if let Some(l) = q.last.replace(now) {
+        if let Some(l) = q.last.replace(shown) {
             if q.gaps.len() < 4096 {
-                q.gaps.push((now - l).as_secs_f32() * 1e3);
+                q.gaps.push((shown - l).as_secs_f32() * 1e3);
             }
         }
     }
@@ -525,13 +538,14 @@ pub fn status() -> String {
     let mut q = TIMES.0.lock();
     let mut g = std::mem::take(&mut q.gaps);
     let s = std::mem::take(&mut q.shown);
+    let evenly = q.evenly.told().map_or(String::new(), |(n, off, seen)| format!("; {off:.2} ms off what they show from one to the next, {seen} of {n} by more than 2.5"));
     if g.is_empty() {
         return String::new();
     }
     g.sort_by(f32::total_cmp);
     let middle = g[g.len() / 2];
     let off = g.iter().filter(|x| (*x - middle).abs() > 0.25 * middle).count();
-    format!("{} pictures shown, {middle:.2} ms apart (middle), {} % of them a quarter off that, the longest {:.1}; {} at their moment, {} done later than that", g.len(), 100 * off / g.len(), g[g.len() - 1], s[0], s[1])
+    format!("{} pictures shown, {middle:.2} ms apart (middle), {} % of them a quarter off that, the longest {:.1}; {} at their moment, {} done later than that{evenly}", g.len(), 100 * off / g.len(), g[g.len() - 1], s[0], s[1])
 }
 
 // --- Over the picture --------------------------------------------------------------------------------------------------------------
