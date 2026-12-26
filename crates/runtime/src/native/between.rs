@@ -265,6 +265,7 @@ extern "sysv64" fn look(a: u64, context: u64, projection: u64) {
         let camera: Rows = std::array::from_fn(|r| [v[r], v[3 + r], -v[6 + r], v[9 + r]]);
         // SAFETY: as above.
         super::camera::seen(&camera, steps[0], unsafe { [rd(projection), rd(projection + 20)] });
+        super::drapes::AT.store(time.to_bits(), Relaxed);
         if super::watching::on() {
             super::watching::newest(super::watching::Newest { camera, time, steps });
         }
@@ -355,13 +356,17 @@ extern "sysv64" fn cloth(model: u64, b: u64, c: u64) {
         // SAFETY: as below.
         super::rays::moves(unsafe { rd::<u64>(model + 0xF8) });
     }
-    if on() {
+    let telling = super::drapes::ON.load(Relaxed);
+    if on() || telling {
         // SAFETY: the engine's model, before its own code hands the streams on.
         let (n, now, before) = unsafe { (rd::<[u32; 2]>(model + 0x168), rd::<u64>(model + 0xF8), rd::<u64>(model + 0x140)) };
         if n[1] != 0 && now != 0 && before != 0 && now != before && n[0] < 1 << 20 {
+            if telling {
+                super::drapes::went(model, now, before, n[0]);
+            }
             let mut l = CLOTHS.lock();
             // (Nobody takes them while nothing is drawn.)
-            if l.len() < 1024 {
+            if on() && l.len() < 1024 {
                 l.push((now, before, n[0]));
             }
         }
@@ -894,6 +899,9 @@ impl Between {
             let f = (k + 1) as f32 / (n + 1) as f32;
             let mut t = Told::new(size, from, view::between(&from, &next.camera, f));
             t.time = Some(p.known.time + f * (next.time - p.known.time));
+            if super::watching::on() {
+                *super::watching::BETWEEN.lock() = Some((t.to, (p.known.time + f * (next.time - p.known.time)) as f64));
+            }
             // (The engine's blur is as long as what moves is fast: its way in the frame over the frame's time. A picture's way is a part of that to the next
             // frame, in that part of that one's time: told by the time of the frame before, pictures came out several times too blurred, or sharp, wherever two
             // frames differed in length.)

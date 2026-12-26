@@ -201,7 +201,7 @@ pub const FREE_HZ: usize = 39;
 /// 1: those earlier runs dispatched, every one where there is no such list; 2: every compute program; 3: the other programs'
 /// translations and parts too; 0: never, the world shows when the game has loaded it; `native::hold`).
 pub const HOLD_LOADING: usize = 40;
-/// The longest a loading screen is held so, in seconds (`SOTC_HOLD_CAP`, 300).
+/// A loading screen held so is let go when nothing more was made for so many seconds (`SOTC_HOLD_CAP`, 120).
 pub const HOLD_CAP: usize = 41;
 
 const TABLE: [(&str, &str, i64); 42] = [
@@ -246,7 +246,7 @@ const TABLE: [(&str, &str, i64); 42] = [
     ("step_quantum", "SOTC_STEP_QUANTUM", 0),
     ("free_hz", "SOTC_FREE_HZ", 30),
     ("hold_loading", "SOTC_HOLD_LOADING", 1),
-    ("hold_cap", "SOTC_HOLD_CAP", 300),
+    ("hold_cap", "SOTC_HOLD_CAP", 120),
 ];
 const UNSET: i64 = i64::MIN;
 static VALUES: [AtomicI64; TABLE.len()] = [const { AtomicI64::new(UNSET) }; TABLE.len()];

@@ -83,7 +83,7 @@ impl Given {
     fn step(&mut self, now: f64) {
         self.steps = (self.steps.0 + 1, now);
     }
-    /// What waits (yaw right positive, pitch down positive); what is too old is dropped.
+    /// What waits (yaw right positive, pitch up positive); what is too old is dropped.
     fn waits(&mut self, now: f64) -> [i64; 2] {
         while self.pieces.front().is_some_and(|p| now - p.0 > NEAR && (!p.2 || self.steps.0 - p.1 > STEPS || now - p.0 > GONE)) {
             self.pieces.pop_front();
@@ -118,6 +118,11 @@ extern "sysv64" fn follow(dt: f32, state: u64, cam: u64, main: u64, input: u64) 
     /// The camera's yaw, pitch and distance; where it is, looks to and turns round.
     const HAS: [u64; 6] = [0xCC, 0xD0, 0xD4, 0x9C, 0xBC, 0xAC];
     CAMERA.store(main + 0x3600, Ordering::Relaxed);
+    // SAFETY: the game's own camera: how far it stands off.
+    let off: f32 = unsafe { rd(cam + 0xD4) };
+    if (0.1..100.0).contains(&off) {
+        crate::native::camera::BEHIND.store(off.to_bits(), Ordering::Relaxed);
+    }
     GIVEN.lock().step(crate::log::elapsed_ms());
     // SAFETY: the game's own camera, handed to its own function; the two others are the game's as well (a direction from angles, a place from pivot, direction and distance).
     unsafe {
@@ -246,7 +251,7 @@ pub fn mirrored() -> bool {
     }
 }
 
-/// Adds a turn (radians; yaw right positive, pitch down positive, as the picture is seen) for the
+/// Adds a turn (radians; yaw right positive, pitch up positive, as the picture is seen) for the
 /// cameras' next steps.
 pub fn add_turn(yaw: f32, pitch: f32) {
     let yaw = if mirrored() { -yaw } else { yaw };

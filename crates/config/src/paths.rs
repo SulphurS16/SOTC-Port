@@ -102,11 +102,17 @@ impl Paths {
     }
 
     pub fn settings_file(&self) -> PathBuf {
-        self.user.join("settings.txt")
+        self.set().join("settings.txt")
     }
 
     pub fn input_file(&self) -> PathBuf {
-        self.user.join("input.txt")
+        self.set().join("input.txt")
+    }
+
+    /// Where the settings lie. In a checkout `SOTC_SETTINGS=<dir>` has them elsewhere than beside the saves: test runs take a new player's instead of the developer's.
+    fn set(&self) -> PathBuf {
+        let own = std::env::var_os("SOTC_SETTINGS").filter(|d| self.layout == Layout::Dev && !d.is_empty());
+        own.map_or_else(|| self.user.clone(), PathBuf::from)
     }
 
     pub fn saves(&self) -> PathBuf {
@@ -134,6 +140,11 @@ impl Paths {
         }
     }
 
+    /// Where `--prepare` keeps its log (and the game's own saves of that start, which are nobody's).
+    pub fn preparing(&self) -> PathBuf {
+        self.cache.join("preparing")
+    }
+
     /// How many run directories to keep whole.
     pub fn logs_kept(&self) -> usize {
         match self.layout {
@@ -156,8 +167,8 @@ impl Paths {
     /// (Each by its name: the folder may hold the settings and the saves too.)
     pub fn made(&self) -> Vec<PathBuf> {
         // (From the pipeline cache on: what earlier versions kept, which nothing reads any more.)
-        const NAMES: [&str; 10] =
-            ["nvcache", "runtime", "trophies", "running.txt", "this-pc.txt", "pipeline-cache.bin", "translation-cache.bin", "analysis-cache.bin", "pipeline-manifest.bin", "pipeline-manifest.built"];
+        const NAMES: [&str; 11] =
+            ["nvcache", "runtime", "preparing", "trophies", "running.txt", "this-pc.txt", "pipeline-cache.bin", "translation-cache.bin", "analysis-cache.bin", "pipeline-manifest.bin", "pipeline-manifest.built"];
         let mut l: Vec<PathBuf> = std::fs::read_dir(&self.cache)
             .into_iter()
             .flatten()

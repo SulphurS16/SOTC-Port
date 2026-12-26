@@ -7,8 +7,8 @@
 //! the place changes 0x7860a0, the event demos' ops 0x708a60 and 0x7092a0; `ENGINE.md`, "The game's flow and its loading
 //! screens"): each asks 0x4c47f0, which reads the loader's "loaded" byte (+0xa6 of the loader at `*(DAT_02ef8c08 + 0x58)`), and
 //! every one of them only waits on it. Here, once a load is under way (the byte was seen 0 since the last "loaded", or the game
-//! has just started), the answer stays "not yet" while the helpers haven't made the compute programs the place will want, at most
-//! `SOTC_HOLD_CAP` seconds: the game's own loading screen and its indicator go on instead of a frozen world. Which those are: the
+//! has just started), the answer stays "not yet" while the helpers haven't made the compute programs the place will want, unless
+//! none more is made for `SOTC_HOLD_CAP` seconds: the game's own loading screen and its indicator go on instead of a frozen world. Which those are: the
 //! ones earlier runs dispatched (`native-computes.txt`, after a driver or port update), or at a very first start, with no such list,
 //! every compute program loaded (4,080 at the start, 52 s on this PC, 2026-12-22). With the programs in the caches that is a moment.
 //!
@@ -39,10 +39,11 @@ pub fn loading() -> bool {
     LOADING.load(Relaxed) && ASKED.lock().is_some_and(|t| t.elapsed().as_millis() < 100)
 }
 
-/// The hold under way: since when, and what was left to make when it began.
+/// The hold under way: since when, what was left to make when it began, and how much was left when it last got less, and when.
 struct Held {
     since: Instant,
     first: gnm::programs::Left,
+    least: (usize, Instant),
 }
 static HELD: parking_lot::Mutex<Option<Held>> = parking_lot::Mutex::new(None);
 
@@ -101,7 +102,7 @@ fn holds() -> bool {
     let l = c.programs.computes_left();
     let n = left(mode, &l);
     let mut h = HELD.lock();
-    match h.as_ref() {
+    match h.as_mut() {
         None => {
             if n == 0 {
                 return false;
@@ -116,20 +117,24 @@ fn holds() -> bool {
                 l.computes,
                 l.others
             );
-            *h = Some(Held { since: Instant::now(), first: l });
+            *h = Some(Held { since: Instant::now(), first: l, least: (n, Instant::now()) });
             true
         }
         Some(held) => {
             let s = held.since.elapsed().as_secs_f32();
             let cap = crate::tune::get(crate::tune::HOLD_CAP).max(0) as f32;
-            if n > 0 && s < cap {
+            // (As long as it goes on: a small processor takes longer than any limit somebody made up on a large one.)
+            if n < held.least.0 {
+                held.least = (n, Instant::now());
+            }
+            if n > 0 && held.least.1.elapsed().as_secs_f32() < cap {
                 return true;
             }
             c.programs.hurry(false);
             if n == 0 && gnm::gpu::CACHE_READ.swap(1, Relaxed) == 0 {
-                super::prepared();
+                super::prepared(false);
             }
-            let why = if n > 0 { format!("after {cap:.0} s, the longest ({n} still to make)") } else { "all made".into() };
+            let why = if n > 0 { format!("nothing more came for {cap:.0} s ({n} still to make)") } else { "all made".into() };
             crate::info!(
                 "native: the loading screen let go after {s:.1} s, {why}; left: {} compute programs earlier runs dispatched, {} other compute programs ({} made meanwhile), {} other programs in line",
                 l.kept,

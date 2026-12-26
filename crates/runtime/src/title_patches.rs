@@ -33,13 +33,13 @@ pub fn mouse_camera_installed() -> bool {
 /// Mouse look from the input layer (`input::mouse_motion`): a camera turn in
 /// radians, the input layer's convention (negative yaw turns right,
 /// positive pitch looks up), for the integrator's next update (yaw grows to
-/// the right, pitch downwards). False without the camera patch (the input
+/// the right, pitch upwards). False without the camera patch (the input
 /// layer then moves the right stick).
 pub fn add_camera_turn(yaw: f32, pitch: f32) -> bool {
     if !mouse_camera_installed() {
         return false;
     }
-    crate::mouse::add_turn(-yaw, -pitch);
+    crate::mouse::add_turn(-yaw, pitch);
     true
 }
 

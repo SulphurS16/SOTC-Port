@@ -21,7 +21,9 @@
 //! makes at a stroke: a rock pushes the camera, its eye is 30 cm further in the next picture. On the console that takes a frame of 33 ms; in one of 6
 //! the camera is five times as fast, and that single picture was smeared as a whole, five times as far. So a picture's blur is no longer than the
 //! camera's way over the last 1/30 s makes it (`seen`). And while the mouse turns the view it is no shorter either: a mouse that tells its way 125
-//! times a second says nothing in every second frame of 250, and those were sharp between blurred ones (`Lack`; `hops`).
+//! times a second says nothing in every second frame of 250, and those were sharp between blurred ones (`Lack`; `hops`). What the mouse turns is blurred
+//! for the time a picture is shown, not for the console's sixtieth of a second, and never far (`hops::told_of_the_mouse`): a hand turns the view ten times
+//! as fast as a thumb on a stick, and the whole picture was smeared as far as the engine's blur goes (the owner, 2026-12-26).
 //!
 //! **How far it stands off** (0x7c24a0) is the player's to say, too (`camera_distance`): the ways it follows in (on foot, riding, climbing, ...) are records of
 //! the game's data, a name first, the distance at +0x1A8, which all that needs it reads through that one function, before rocks push the eye nearer.
@@ -206,10 +208,10 @@ static PATH: Mutex<Path> = Mutex::new(Path { last: None, ways: VecDeque::new() }
 static SHARE: AtomicU32 = AtomicU32::new(0x3F80_0000);
 
 impl Path {
-    /// The camera of a new frame, so long after the one before: how fast it was over the last 1/30 s against how fast in this frame, 1 at most; and what that share of this frame's
-    /// way lacks to the way it went in so long a frame on average.
-    fn on(&mut self, now: &Rows, step: f32) -> (f32, [f32; 6]) {
-        const NONE: (f32, [f32; 6]) = (1.0, [0.0; 6]);
+    /// The camera of a new frame, so long after the one before: how fast it was over the last 1/30 s against how fast in this frame, 1 at most; that share of its way in this frame, which
+    /// is what the engine blurs by; and the way it went in so long a frame on average.
+    fn on(&mut self, now: &Rows, step: f32) -> (f32, [f32; 6], [f32; 6]) {
+        const NONE: (f32, [f32; 6], [f32; 6]) = (1.0, [0.0; 6], [0.0; 6]);
         let Some(was) = self.last.replace(*now) else { return NONE };
         if !(step > 1e-4) {
             return NONE;
@@ -239,16 +241,28 @@ impl Path {
         let share = if fast > 1e-5 { (long(&sum) / time / fast).clamp(0.0, 1.0) } else { 1.0 };
         // (A cut among them, or somebody put elsewhere: no way at all.)
         let leapt = self.ways.iter().any(|(w, _)| long(w) > 0.6);
-        (share, if leapt { [0.0; 6] } else { std::array::from_fn(|k| mean[k] / counted.max(1e-3) * step - share * way[k]) })
+        if leapt {
+            return (share, [0.0; 6], [0.0; 6]);
+        }
+        (share, way.map(|w| w * share), mean.map(|m| m / counted.max(1e-3) * step))
     }
 }
 
-/// What a frame's blur lacks of the camera's way while the mouse turns the view.
+/// How far the eye goes (in the world) because the view turns about whom it follows, `off` metres ahead of it: a turn about its own right, up and ahead, by the camera's rows.
+fn orbit(now: &Rows, turn: [f32; 3], off: f32) -> [f32; 3] {
+    // (The place it turns about stays where it is: looking further to the right, the eye goes to the left.)
+    std::array::from_fn(|r| off * (turn[1] * now[r][0] - turn[0] * now[r][1]))
+}
+
+/// How far it turned (radians about its own right, up and ahead, as what is seen goes) and went (metres along them).
+pub type Way = ([f32; 3], [f32; 3]);
+/// The camera's way in a frame while the mouse turns the view, for what the frame's blur lacks of it, or has too much.
 #[derive(Clone, Copy, Default)]
 pub struct Lack {
-    /// How far it turned less than on average (radians about its own right, up and ahead), and went (metres along them).
-    pub turn: [f32; 3],
-    pub way: [f32; 3],
+    /// As the engine blurs by it; as it was on average; of that what the mouse did (how far it turned, and went by that about whom it follows).
+    pub has: Way,
+    pub all: Way,
+    pub mouse: Way,
     /// The projection's first two scales.
     pub sees: [f32; 2],
 }
@@ -256,6 +270,8 @@ static LACK: Mutex<Option<Lack>> = Mutex::new(None);
 pub fn lack() -> Option<Lack> {
     *LACK.lock()
 }
+/// How far behind whom it follows the camera stands (metres, `f32` bits; `crate::mouse::follow` knows).
+pub static BEHIND: AtomicU32 = AtomicU32::new(0x4080_0000);
 /// The mouse has turned the view since the last frame.
 pub static BY_MOUSE: AtomicBool = AtomicBool::new(false);
 
@@ -264,17 +280,18 @@ pub fn seen(now: &Rows, step: f32, sees: [f32; 2]) {
     /// How long ago the mouse last turned it.
     static SINCE: Mutex<f32> = Mutex::new(1.0);
     *STANDS.lock() = *now;
-    let (share, lacks) = PATH.lock().on(now, step);
+    let (share, has, went) = PATH.lock().on(now, step);
     let since = {
         let mut s = SINCE.lock();
         *s = if BY_MOUSE.swap(false, Relaxed) { 0.0 } else { (*s + step).min(1.0) };
         *s
     };
-    let some = since < CONSOLE && EVEN.load(Relaxed) && lacks.iter().all(|x| x.is_finite()) && lacks.iter().any(|x| x.abs() > 1e-5);
-    *LACK.lock() = some.then(|| Lack {
-        turn: [0, 1, 2].map(|k| -lacks[k]),
-        way: std::array::from_fn(|c| (0..3).map(|r| now[r][c] * lacks[3 + r]).sum::<f32>() / OFF),
-        sees,
+    let some = since < CONSOLE && EVEN.load(Relaxed) && has.iter().chain(&went).all(|x| x.is_finite()) && has.iter().chain(&went).any(|x| x.abs() > 1e-5);
+    *LACK.lock() = some.then(|| {
+        let own = |v: [f32; 3]| -> [f32; 3] { std::array::from_fn(|c| (0..3).map(|r| now[r][c] * v[r]).sum::<f32>()) };
+        let way = |v: &[f32; 6]| ([0, 1, 2].map(|k| -v[k]), own([3, 4, 5].map(|k| v[k] / OFF)));
+        let about = orbit(now, [went[0], went[1], went[2]], f32::from_bits(BEHIND.load(Relaxed)));
+        Lack { has: way(&has), all: way(&went), mouse: (way(&went).0, own(about)), sees }
     });
     SHARE.store(if EVEN.load(Relaxed) && share.is_finite() { share } else { 1.0 }.to_bits(), Relaxed);
 }
@@ -443,12 +460,32 @@ mod tests {
             let mut turn = 0.0;
             for k in 0..80 {
                 turn += if k % every == 0 { 0.007 * every as f32 } else { 0.0 };
-                let (share, lacks) = p.on(&at(turn, 0.0), step);
+                let (share, has, went) = p.on(&at(turn, 0.0), step);
                 if k >= 20 {
-                    let blurred = share * p.ways[0].0[1] + lacks[1];
-                    assert!((blurred.abs() / 0.007 - 1.0).abs() < 0.03, "{blurred} in frame {k} of {every}");
+                    assert!((has[1] - share * p.ways[0].0[1]).abs() < 1e-6);
+                    assert!((went[1].abs() / 0.007 - 1.0).abs() < 0.03, "{} in frame {k} of {every}", went[1]);
                 }
             }
+        }
+    }
+
+    #[test]
+    fn whom_the_view_turns_about_stands_still() {
+        // (Four metres ahead of the eye, wherever that looks.)
+        let place = |turn: f32| {
+            let mut c = at(turn, 0.0);
+            (0..3).for_each(|r| c[r][3] = -4.0 * c[r][2]);
+            c
+        };
+        let mut p = Path { last: None, ways: VecDeque::new() };
+        let mut last = Default::default();
+        for k in 0..40 {
+            last = p.on(&place(k as f32 * 0.01), 0.004);
+        }
+        let (now, went) = (place(0.39), last.2);
+        let o = orbit(&now, [went[0], went[1], went[2]], 4.0);
+        for k in 0..3 {
+            assert!((o[k] - went[3 + k] / OFF).abs() < 2e-3, "{o:?} {went:?}");
         }
     }
 

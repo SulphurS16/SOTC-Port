@@ -91,6 +91,8 @@ pub struct Config {
     pub safe_mode: bool,
     /// Started by the launcher (`--launcher`), which reports crashes itself.
     pub launcher: bool,
+    /// Not to be played: compiles what play needs for this graphics card and ends (`--prepare`, `native::prepare`).
+    pub prepare: bool,
     /// Player-facing message boxes (off with `--no-dialogs` and in scripted
     /// or development runs).
     pub dialogs: bool,
@@ -163,6 +165,7 @@ Shadow of the Colossus - an unofficial PC port. Start sotc-launcher.exe, or sotc
   --check-game FOLDER [--whole]  looks at a copy of the game (--whole: reads every byte) and ends; 0: all right
   --probe-hardware               says what a first start would choose for this PC, and ends
   --this-pc                      says what this PC offers, for the launcher, and ends
+  --prepare                      compiles the game's shaders for this PC's graphics card and ends; says how far it is
   --version, --help";
 
 fn parse_args() -> Config {
@@ -182,6 +185,7 @@ fn parse_args() -> Config {
     let mut safe_mode = false;
     let mut launcher = false;
     let mut no_dialogs = false;
+    let mut prepare = false;
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         match a.as_str() {
@@ -261,6 +265,9 @@ fn parse_args() -> Config {
             "--safe-mode" => safe_mode = true,
             // Started by the port's launcher, which says what there is to say: by the exit code (`sotc_config::exit`).
             "--launcher" => (launcher, no_dialogs) = (true, true),
+            // (Its Play Now, with programs still to be made: the loading screen waits for them, `native::hold`.)
+            "--unprepared" => {}
+            "--prepare" => (prepare, headless, no_dialogs) = (true, true, true),
             "--no-dialogs" => no_dialogs = true,
             other => early_failure(&format!("unknown argument '{other}'")),
         }
@@ -282,7 +289,7 @@ fn parse_args() -> Config {
         title_defaults.push("+r_EnableXPR=0".to_string());
     }
     title_defaults.extend(native::title_args());
-    Config { paths, game, update, no_update, seconds, trace, lenient, debug, headless, control, safe_mode, launcher, dialogs, title_defaults, title_args }
+    Config { paths, game, update, no_update, seconds, trace, lenient, debug, headless, control, safe_mode, launcher, prepare, dialogs, title_defaults, title_args }
 }
 
 /// The folders mounted at /app0, highest priority first: the game's update, where it lies in a folder of its own, over the game. The game's from the command line, then settings.txt, then
@@ -300,11 +307,11 @@ fn app_dirs(cfg: &Config, s: &config::Settings) -> Vec<PathBuf> {
     l
 }
 
-/// Only one game process at a time (both would write the same saves).
-fn single_instance() -> bool {
+/// Only one game process at a time (both would write the same saves), and one that prepares.
+fn single_instance(name: &str) -> bool {
     use windows_sys::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError};
     use windows_sys::Win32::System::Threading::CreateMutexW;
-    let name: Vec<u16> = "Local\\sotc-runtime".encode_utf16().chain([0]).collect();
+    let name: Vec<u16> = name.encode_utf16().chain([0]).collect();
     let h = unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) };
     // (The handle stays open for the process lifetime.)
     !h.is_null() && unsafe { GetLastError() } != ERROR_ALREADY_EXISTS
@@ -656,6 +663,11 @@ fn command(line: &str) {
                 // (mouse turns <n> <dx>: so many counts in every n-th frame of the game's, as from a mouse that tells its way less often than there are frames; 0: no more.)
                 (None, Some(n), dx) if first == "turns" => {
                     bytime::mouse_turns(n.max(0) as u32, dx.unwrap_or(0) as i32);
+                    Ok(())
+                }
+                // (mouse hand <seconds> [seed]: as a hand moves it, for so long.)
+                (None, Some(s), seed) if first == "hand" => {
+                    window::by_hand(s as f64, seed.unwrap_or(1) as u64, 1000.0);
                     Ok(())
                 }
                 (None, steps, _) if first == "tell" => {
@@ -1117,10 +1129,15 @@ pub fn card_lost() {
 }
 
 /// The port's launcher beside this program takes over (a first start without the game's folder); false where there is none.
-fn start_launcher(beside: &Path) -> bool {
-    let p = beside.join(format!("sotc-launcher{}", std::env::consts::EXE_SUFFIX));
-    p.is_file() && std::process::Command::new(&p).spawn().is_ok()
+fn start_launcher(beside: &Path, with: &[&str]) -> bool {
+    let p = launcher(beside);
+    p.is_file() && std::process::Command::new(&p).args(with).spawn().is_ok()
 }
+fn launcher(beside: &Path) -> PathBuf {
+    beside.join(format!("sotc-launcher{}", std::env::consts::EXE_SUFFIX))
+}
+/// Held by the game while it runs.
+const GAME_MUTEX: &str = "Local\\sotc-runtime";
 
 /// The game's folder chosen by the player (a first start finding none): the folder with the game in it or below it; remembered in settings.txt `game_dir`. None: cancelled.
 fn choose_game_folder() -> Option<PathBuf> {
@@ -1263,7 +1280,7 @@ pub fn shutdown(code: i32) -> ! {
     window::restore_display();
     if code == 0 {
         native::stop();
-        if let Some(p) = config::try_paths() {
+        if let Some(p) = config::try_paths().filter(|_| !native::prepare::ON.load(std::sync::atomic::Ordering::Relaxed)) {
             let _ = std::fs::remove_file(p.running_marker());
         }
     }
@@ -1395,14 +1412,24 @@ fn main() {
     // (Before anything loads the graphics driver: a first start's settings ask the card what it is.)
     let driver_cache = driver_cache(&cfg.paths);
     let setting_errors = config::init(cfg.paths.clone(), cfg.safe_mode, cfg.dialogs);
-    if !single_instance() {
+    if cfg.prepare {
+        // (Somebody plays: whatever it needs is made there.)
+        if !single_instance(GAME_MUTEX) || !single_instance(native::prepare::HELD) {
+            std::process::exit(0);
+        }
+        native::prepare::ON.store(true, std::sync::atomic::Ordering::Relaxed);
+    } else {
+        native::prepare::over_for_the_game();
+    }
+    if !cfg.prepare && !single_instance(GAME_MUTEX) {
         config::user_error(sotc_config::exit::said(exit::RUNNING).unwrap_or_default(), "");
         std::process::exit(exit::RUNNING as i32);
     }
     let paths = config::paths();
     let runs = paths.logs();
     prune_runs(&runs, paths.logs_kept(), paths.logs_slim_budget());
-    let run_dir = runs.join(utc_stamp());
+    // (What prepares keeps one log, apart from the game's.)
+    let run_dir = if cfg.prepare { paths.preparing() } else { runs.join(utc_stamp()) };
     if let Err(e) = std::fs::create_dir_all(&run_dir).and_then(|_| log::init(&run_dir.join("sotc.log"))) {
         config::user_error(sotc_config::exit::said(exit::FOLDER).unwrap_or_default(), &format!("{}: {e}", run_dir.display()));
         std::process::exit(exit::FOLDER as i32);
@@ -1419,7 +1446,9 @@ fn main() {
     }
     // (Left behind if this run does not exit cleanly: the next start offers
     // safe mode, `unclean_previous`.)
-    let _ = std::fs::write(paths.running_marker(), format!("pid {}\nrun {}\n", std::process::id(), run_dir.display()));
+    if !cfg.prepare {
+        let _ = std::fs::write(paths.running_marker(), format!("pid {}\nrun {}\n", std::process::id(), run_dir.display()));
+    }
     let mut app_dirs = app_dirs(&cfg, config::settings());
     if cfg.debug || cfg.trace {
         log::LEVEL.store(log::Level::Debug as u8, std::sync::atomic::Ordering::Relaxed);
@@ -1472,7 +1501,7 @@ fn main() {
             s.vsync,
             s.frame_limit,
             s.low_latency.key(),
-            if s.in_between_frames { "on" } else { "off" },
+            s.in_between_frames.key(),
             s.anti_aliasing.key(),
             s.upscaling.key(),
             s.scaling,
@@ -1511,7 +1540,7 @@ fn main() {
     // (A first start without the game where the settings say: the player
     // chooses its folder, remembered in settings.txt `game_dir`.)
     if !app_dirs.iter().any(|d| d.join("eboot.bin").exists()) {
-        if cfg.dialogs && start_launcher(&paths.exe_dir) {
+        if cfg.dialogs && start_launcher(&paths.exe_dir, &[]) {
             info!("no game files where the settings say: the launcher takes over");
             fatal_exit(exit::NO_GAME, "no game files");
         }
@@ -1525,8 +1554,26 @@ fn main() {
     // The renderer runs whether or not frames reach a window: headless runs (and a
     // window that could not be shown) render offscreen; screenshots still work.
     let title = format!("Shadow of the Colossus - sotc {}{}", env!("CARGO_PKG_VERSION"), if cfg.safe_mode { " (safe mode)" } else { "" });
-    if let Err(e) = native::start((!cfg.headless).then_some(title.as_str())) {
-        startup_failure(exit::GRAPHICS, &format!("the renderer: {e}"));
+    // (Started past the launcher on a PC that isn't prepared: the launcher does that and starts the game then.)
+    let past = cfg.dialogs && !cfg.launcher && launcher(&paths.exe_dir).is_file();
+    native::prepare::ASKS.store(past, std::sync::atomic::Ordering::Relaxed);
+    match native::start((!cfg.headless).then_some(title.as_str())) {
+        Ok(()) => {}
+        Err(e) if e == native::prepare::NOTHING => shutdown(0),
+        Err(e) if e == native::prepare::UNPREPARED => {
+            info!("{e}: the launcher does that and starts the game then");
+            if start_launcher(&paths.exe_dir, &["--play"]) {
+                shutdown(0);
+            }
+            native::prepare::ASKS.store(false, std::sync::atomic::Ordering::Relaxed);
+            startup_failure(exit::START, "the launcher can't be started");
+        }
+        Err(e) => startup_failure(exit::GRAPHICS, &format!("the renderer: {e}")),
+    }
+    if cfg.prepare {
+        native::prepare::listen(|| shutdown(0));
+        // (Nobody sees its pictures.)
+        config::set_frame_limit(config::FrameLimit::Fps(20));
     }
     hide_own_console();
     {
@@ -1582,7 +1629,8 @@ fn main() {
         hle::kernel::fs::ensure_dir(&logs);
         hle::kernel::fs::mount("/app0/logs", vec![logs], true);
     }
-    let (saves, save_backups) = paths.save_dirs(crate::config::settings().save_dir.as_deref());
+    // (What prepares has a folder of its own for the saves the game makes: the player's stay as they are.)
+    let (saves, save_backups) = if cfg.prepare { (run_dir.join("saves"), run_dir.join("save-backups")) } else { paths.save_dirs(crate::config::settings().save_dir.as_deref()) };
     hle::libs::savedata::init(saves, save_backups);
 
     // Modules.
@@ -1737,6 +1785,9 @@ fn main() {
         }
         if window::CLOSED.load(std::sync::atomic::Ordering::SeqCst) {
             info!("window closed by user");
+            shutdown(0);
+        }
+        if cfg.prepare && native::prepare::tick() {
             shutdown(0);
         }
         if let Some(s) = cfg.seconds {

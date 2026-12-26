@@ -703,11 +703,14 @@ fn flush_watch() {
 /// `ComputeExposure` (0xb3590) has a program (exposurecontrol) write each frame's brightness into a ring at the frame's number mod N and
 /// expose for the mean of the ring: N = main+0x160445c, 64 (at most 128), the number at main object +0x300, advanced once a frame at
 /// 0xb3fb8. 64 frames are 2.1 s at 30 frames a second, 1.07 s at 60, 0.3 s at 210: the eye got used to light seven times as fast at 210 as
-/// at 30. Here the number advances once per 1/60 s of the game's time (`SOTC_EXPOSURE_HZ`, 60; 0: once a frame, as the game does), so the
-/// ring holds a brightness per 1/60 s; below 60 frames a second the ring is shortened instead (32 at 30). Either way it spans 64/60 s.
+/// at 30. Here the number advances by one for each 1/60 s of the game's time (`SOTC_EXPOSURE_HZ`, 60; 0: once a frame, as the game does): not
+/// at all behind a shorter frame, whose place the next one writes again, by several behind a longer one, whose places `native::eye` fills.
 const EXPOSURE_ADVANCE: (u64, &[u8]) = (0xb3fb8, &[0x41, 0xFF, 0x87, 0x00, 0x03, 0x00, 0x00]);
 const EXPOSURE_RING: u64 = 0x160445c;
-static EXPOSURE_HOLD: AtomicU32 = AtomicU32::new(0);
+/// How far the number goes on behind the frame being told, but for the one the game adds itself (-1: not at all).
+static EXPOSURE_MORE: AtomicU32 = AtomicU32::new(0);
+/// Time of the game's no frame has counted for yet, in 65,536ths of a place.
+static EXPOSURE_OWED: AtomicU32 = AtomicU32::new(0);
 /// The exposure's object (r15 at 0xb3fb8), for `pretend pad`.
 static EXPOSURE_OBJECT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
@@ -715,44 +718,32 @@ fn exposure_code(at: u64) -> Result<Vec<u8>, String> {
     use iced_x86::code_asm::*;
     let ef = |e: IcedError| e.to_string();
     let mut a = CodeAssembler::new(64).map_err(ef)?;
-    let mut go = a.create_label();
     a.push(rax).map_err(ef)?;
     a.mov(rax, &EXPOSURE_OBJECT as *const std::sync::atomic::AtomicU64 as u64).map_err(ef)?;
     a.mov(qword_ptr(rax), r15).map_err(ef)?;
-    a.mov(rax, &EXPOSURE_HOLD as *const AtomicU32 as u64).map_err(ef)?;
-    a.cmp(dword_ptr(rax), 0).map_err(ef)?;
-    a.je(go).map_err(ef)?;
-    // (Held: taken back before the game's own `inc`.)
-    a.dec(dword_ptr(r15 + 0x300)).map_err(ef)?;
-    a.set_label(&mut go).map_err(ef)?;
+    a.mov(rax, &EXPOSURE_MORE as *const AtomicU32 as u64).map_err(ef)?;
+    a.mov(eax, dword_ptr(rax)).map_err(ef)?;
+    // (Before the game's own `inc`.)
+    a.add(dword_ptr(r15 + 0x300), eax).map_err(ef)?;
     a.pop(rax).map_err(ef)?;
     a.assemble(at).map_err(ef)
 }
 
 fn exposure_frame() {
-    static OWED: AtomicU32 = AtomicU32::new(0);
-    static RING: AtomicU32 = AtomicU32::new(0);
     let hz = crate::tune::get(crate::tune::EXPOSURE_HZ);
     let step = f32::from_bits(TAKEN.load(Relaxed));
-    let at = NOMINAL_AT.load(Acquire);
-    if hz <= 0 || !(step > 0.0) || at == 0 {
-        EXPOSURE_HOLD.store(0, Relaxed);
-        return;
+    if hz > 0 && step > 0.0 {
+        // (No more than the whole ring: something was loaded.)
+        let ticks = (step * hz as f32 * 65536.0) as u32;
+        let _ = EXPOSURE_OWED.fetch_update(Relaxed, Relaxed, |o| Some((o + ticks.min(64 << 16)).min(64 << 16)));
     }
-    let ring = (at - NOMINAL + EXPOSURE_RING) as *mut u32;
-    // SAFETY: the game's global, an int.
-    unsafe {
-        if RING.load(Relaxed) == 0 {
-            RING.store((*ring).clamp(1, 128), Relaxed);
-        }
-        let n = RING.load(Relaxed) as f32;
-        let ticks = step * hz as f32;
-        *ring = if ticks > 1.0 { (n / ticks).round().clamp(1.0, n) as u32 } else { n as u32 };
-    }
-    let owed = f32::from_bits(OWED.load(Relaxed)) + step * hz as f32;
-    let advance = owed >= 1.0;
-    OWED.store((if advance { owed - 1.0 } else { owed }).min(1.0).to_bits(), Relaxed);
-    EXPOSURE_HOLD.store(!advance as u32, Relaxed);
+}
+
+/// The brightness of the frame being told is written: for how many places of the ring it stands (0: the next frame writes the same one again).
+pub fn eye() -> u32 {
+    let n = if crate::tune::get(crate::tune::EXPOSURE_HZ) > 0 { EXPOSURE_OWED.fetch_and(0xFFFF, Relaxed) >> 16 } else { 1 };
+    EXPOSURE_MORE.store(n.wrapping_sub(1), Relaxed);
+    n
 }
 
 /// At the end of each frame.

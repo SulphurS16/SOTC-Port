@@ -1,6 +1,6 @@
 #version 460
 // How far the blur of what moves reaches: a place that hops in a single frame is blurred no farther than on the console, whose shortest frame is a sixtieth of a second. And a frame in which
-// the camera turned less than it does on average, because the mouse said nothing meanwhile, gets the rest.
+// the camera turned less than it does on average, because the mouse said nothing meanwhile, gets the rest; what the mouse turns is blurred for as long as a picture is shown, and never far.
 #extension GL_EXT_samplerless_texture_functions : require
 #extension GL_EXT_nonuniform_qualifier : require
 #extension GL_EXT_shader_image_load_formatted : require
@@ -14,12 +14,14 @@ layout(push_constant) uniform Constants {
     // How fast each place was so far, evened over a sixtieth of a second, and with this frame.
     uint was, now;
     uvec2 size;
-    // This frame against a sixtieth; how much its speed counts; the part of a blur's length that a frame is worth; nothing was kept.
+    // This frame against a sixtieth; how much its speed counts; the part of a blur's length that a frame is worth; nothing was kept (2: and nothing is, frames are as long as the console's).
     float part, ease, gone;
     uint fresh;
-    // What this frame lacks of the camera's way, a blur's length of it: how far it would have turned (about its own right, up and ahead) and gone (along them); and the lens: how many points
-    // of this picture one unit across or up makes, one unit off.
-    float turn_x, turn_y, turn_z, way_x, way_y, way_z, lens_x, lens_y;
+    // While the mouse turns the view: the lens (how many points of this picture one unit across or up makes, one unit off; 0: it doesn't), and a blur's length of the camera's way, how far it
+    // turned (about its own right, up and ahead) and went (along them): as the engine has it in this frame, and as it is to be.
+    float lens_x, lens_y;
+    float had_x, had_y, had_z, went_x, went_y, went_z;
+    float turn_x, turn_y, turn_z, way_x, way_y, way_z;
 };
 void main() {
     ivec2 p = ivec2(gl_GlobalInvocationID.xy);
@@ -29,16 +31,27 @@ void main() {
     vec2 to = (vec2(w >> 8 & 255u, w & 255u) / 255.0 - 0.5) * 64.0;
     bool more = lens_x > 0.0;
     if (more) {
-        // Where what lies here would have come from, and how far that is in the picture. (The depth: 24 bits of ten kilometres. The picture's way is told one point short.)
+        // Where what lies here comes from by the camera's way, and how far that is in the picture. (The depth: 24 bits of ten kilometres. The picture's way is told one point short, and 32 at most:
+        // of what is as long as that nothing is left but the camera's part, for how far a thing went by itself can't be told any more.)
         float deep = max(float(imageLoad(whole[depth], p).x & 0xFFFFFFu) * (10000.0 / 16777215.0), 0.1);
         vec2 at = vec2(float(p.x) + 0.5 - 0.5 * float(size.x), 0.5 * float(size.y) - float(p.y) - 0.5) / vec2(lens_x, lens_y);
+        vec3 h = cross(vec3(had_x, had_y, had_z), vec3(at, 1.0)) + vec3(went_x, went_y, went_z) / deep;
         vec3 d = cross(vec3(turn_x, turn_y, turn_z), vec3(at, 1.0)) + vec3(way_x, way_y, way_z) / deep;
-        vec2 rest = (at * d.z - d.xy) * vec2(lens_x, -lens_y);
+        vec2 lens = vec2(lens_x, -lens_y);
         float had = length(to);
-        vec2 all = (had > 0.25 ? to * ((had + 1.0) / had) : vec2(0.0)) + rest;
+        vec2 own = (had > 0.25 ? to * ((had + 1.0) / had) : vec2(0.0)) - (at * h.z - h.xy) * lens;
+        vec2 all = own * (1.0 - smoothstep(22.0, 30.0, had)) + (at * d.z - d.xy) * lens;
         float f = length(all);
         fast = clamp(f - 1.0, 0.0, 32.0);
         to = f > 1.0 ? all * (fast / f) : vec2(0.0);
+    }
+    if (fresh == 2u) {
+        if (!more) return;
+        uint m = uint(clamp(fast * (255.0 / 32.0), 0.0, 255.0));
+        uvec2 q = uvec2(clamp(to / 64.0 + 0.5, 0.0, 1.0) * 255.0);
+        imageStore(whole[way], p, uvec4(m << 24 | m << 16 | q.x << 8 | q.y));
+        imageStore(whole[depth], p, uvec4(m << 24 | imageLoad(whole[depth], p).x & 0xFFFFFFu));
+        return;
     }
     float before = fast;
     if (fresh == 0u) {

@@ -274,6 +274,14 @@ pub fn control(line: &str) {
             None => {}
         },
         // strands N|tell NAME: the original's own cloth (reins, hair, tails) in N steps a second, 0: in one each frame; what each did since the last time.
+        // drapes on|tell|off: how fast every piece of cloth moves, a line for each half second into drapes.txt.
+        Some("drapes") => match w.next() {
+            Some("tell") => super::drapes::write(),
+            on => {
+                super::drapes::clear();
+                super::drapes::ON.store(on == Some("on"), Relaxed);
+            }
+        },
         Some("strands") => match w.next() {
             Some("tell") => super::strands::tell(w.next().unwrap_or("")),
             Some(n) => super::strands::RATE.store(n.parse().unwrap_or(30), Relaxed),
@@ -407,8 +415,12 @@ pub fn control(line: &str) {
             Some(x @ ("stand" | "go")) => super::particles::STAND.store(x == "stand", Relaxed),
             _ => super::particles::tell(w.next().and_then(|v| v.parse().ok()).unwrap_or(24)),
         },
-        // smear 0|1: a picture's blur as long as this one frame makes it, or as the last 1/30 s does (`camera`).
-        Some("smear") => super::camera::EVEN.store(w.next() != Some("0"), std::sync::atomic::Ordering::Relaxed),
+        // smear 0|1: a picture's blur as long as this one frame makes it, or as the last 1/30 s does (`camera`); smear mouse N: what the mouse turns blurred by at most N thousandths
+        // of the picture's width (`hops`; 1000: as the engine has it).
+        Some("smear") => match w.next() {
+            Some("mouse") => super::hops::MOUSE.store(w.next().and_then(|v| v.parse().ok()).unwrap_or(5), std::sync::atomic::Ordering::Relaxed),
+            n => super::camera::EVEN.store(n != Some("0"), std::sync::atomic::Ordering::Relaxed),
+        },
         // hops 0|1: what hops in a single frame blurred as far as that frame alone says, or no farther than on the console (`hops`).
         Some("hops") => super::hops::ON.store(w.next() != Some("0"), std::sync::atomic::Ordering::Relaxed),
         // sync once|twice: what the processor writes while its pages are copied left for the next frame, or copied again (`memory::sync`).

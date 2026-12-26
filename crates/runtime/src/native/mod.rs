@@ -7,6 +7,8 @@ mod view;
 mod buffers;
 mod calls;
 mod decals;
+mod eye;
+mod drapes;
 mod far;
 mod fog;
 mod film;
@@ -29,6 +31,7 @@ pub(crate) mod patch;
 mod room;
 mod statics;
 pub mod strands;
+pub mod prepare;
 pub mod targets;
 mod textures;
 pub mod camera;
@@ -54,10 +57,10 @@ static CORE: OnceLock<&'static gnm::Core> = OnceLock::new();
 static PREPARED: OnceLock<(std::path::PathBuf, String)> = OnceLock::new();
 /// The kept pipelines are there and couldn't be read at the start: they aren't written over.
 static UNREAD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-/// All known programs are made (`hold`): later starts don't wait for them.
-fn prepared() {
+/// All known programs are made (`hold`, `prepare`): later starts don't wait for them. `all`: those nobody was ever seen to use as well.
+fn prepared(all: bool) {
     if let Some((file, stamp)) = PREPARED.get() {
-        if let Err(e) = std::fs::write(file, stamp) {
+        if let Err(e) = std::fs::write(file, format!("{stamp}{}", if all { "all\n" } else { "" })) {
             crate::warn!("native: {}: {e}", file.display());
         }
     }
@@ -295,15 +298,10 @@ pub fn start(title: Option<&str>) -> Result<(), String> {
     if !std::env::var("SOTC_PROGRAM_LIST").is_ok_and(|v| v == "0") {
         core.programs.know(include_bytes!("programs.list"));
     }
-    // (What no list names is compiled too, once and for the disk alone, `Programs::put_by`: where processors are to spare for the minutes that takes, at a low priority, in the first
-    // sessions. Where the port can't keep it, it is held ready instead, if there is memory for it. `SOTC_PREPARE=all|listed`: always, never.)
+    // (What no list names is compiled for the disk while the launcher prepares, `prepare`, `Programs::put_by`; in play never before something asks for it: until 2026-12-26 it was compiled
+    // beside the first sessions' play and held up what was needed there. `SOTC_PREPARE=all`: in play as well.)
     let ram = crate::hwprobe::ram_mib();
-    let all = match std::env::var("SOTC_PREPARE").as_deref() {
-        Ok("all") => true,
-        Ok("listed") => false,
-        _ if g.keeps() => std::thread::available_parallelism().is_ok_and(|n| n.get() >= 12),
-        _ => ram >= 23 << 10 && g.caps.video_memory >= 9 << 30,
-    };
+    let all = prepare::ON.load(std::sync::atomic::Ordering::Relaxed) || std::env::var("SOTC_PREPARE").is_ok_and(|v| v == "all");
     core.programs.everything.store(all, std::sync::atomic::Ordering::Relaxed);
     // (`SOTC_RESTS=0`: all that is known held ready from the start on, as before 2026-12-26.)
     core.programs.rests.store(!std::env::var("SOTC_RESTS").is_ok_and(|v| v == "0"), std::sync::atomic::Ordering::Relaxed);
@@ -313,10 +311,21 @@ pub fn start(title: Option<&str>) -> Result<(), String> {
     // (Whether this driver compiled for this translator before: else the first loading screen waits for all the list names.)
     let stamp = format!("{} {} {:x}\n", g.caps.name, g.caps.driver, gnm::translations::version());
     let file = cache.with_file_name("native-prepared.txt");
-    let warm = !cold() && sotc_config::files::read_text(&file).is_ok_and(|t| t.is_some_and(|t| t == stamp));
+    let kept = sotc_config::files::read_text(&file).ok().flatten().unwrap_or_default();
+    let warm = !cold() && kept.starts_with(&stamp);
     gnm::gpu::CACHE_READ.store(warm as u64, std::sync::atomic::Ordering::Relaxed);
+    let whole = warm && kept[stamp.len()..].trim() == "all";
     if !cold() {
         PREPARED.set((file, stamp)).ok();
+    }
+    if prepare::ON.load(std::sync::atomic::Ordering::Relaxed) && warm {
+        prepare::WARM.store(true, std::sync::atomic::Ordering::Relaxed);
+        if !prepare::say("ready") || whole {
+            return Err(prepare::NOTHING.into());
+        }
+    }
+    if !warm && prepare::ASKS.load(std::sync::atomic::Ordering::Relaxed) {
+        return Err(prepare::UNPREPARED.into());
     }
     let counted = || g.video_memory().map_or(0, |x| x[1] >> 20);
     let before = counted();
@@ -393,10 +402,15 @@ fn heap_number(p: &mut crate::patch::Patcher, at: usize, from: u32, to: u32) -> 
     there
 }
 
-/// Pictures between the game's own frames, as many as there is room for (the PC page's row, settings.txt).
-pub fn in_between(yes: bool) {
+/// Pictures between the game's own frames (the PC page's row, settings.txt).
+pub fn in_between(n: sotc_config::settings::Between) {
+    use sotc_config::settings::Between;
     if CORE.get().is_some() {
-        between::set(if yes { between::AUTO } else { 0 });
+        between::set(match n {
+            Between::Off => 0,
+            Between::Auto => between::AUTO,
+            Between::Always(n) => n,
+        });
     }
 }
 
@@ -550,6 +564,7 @@ fn behind(c: &mut gnm::Context, p: &'static gnm::programs::Program, user: &[u32;
         rays::behind(c, p, user);
     }
     hops::behind(c, p);
+    eye::behind(c, p, user);
 }
 
 /// The processor's waits for the card (docs/native/WAITS.md, part 2).

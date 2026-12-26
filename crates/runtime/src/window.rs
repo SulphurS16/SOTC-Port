@@ -312,6 +312,72 @@ pub fn inject_mouse(dx: i64, dy: i64, ms: u64) {
     });
 }
 
+/// As a hand moves a mouse (control `mouse hand SECONDS [seed] [reports a second]`): strokes of all lengths, short ones and long flicks, each quick in its middle, some turned back at once, a
+/// little trembling, rests between them. The way it went, a line for each report (ms since the start, counts to the right and down so far), goes into `hand.txt` of the run's folder.
+pub fn by_hand(seconds: f64, seed: u64, rate: f64) {
+    INJECTED_UNTIL.store(crate::log::elapsed_ms() as i64 + (seconds * 1e3) as i64 + 500, Ordering::Relaxed);
+    let _ = std::thread::Builder::new().name("mouse-hand".into()).spawn(move || {
+        let mut s = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+        let mut dice = move || {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            (s >> 11) as f64 / (1u64 << 53) as f64
+        };
+        let (t0, start) = (crate::log::elapsed_ms(), std::time::Instant::now());
+        let (mut at, mut told) = ([0.0f64; 2], [0i64; 2]);
+        // (The stroke under way: from where, how far, since when, how long. A rest is one of no length.)
+        let (mut from, mut far, mut since, mut long) = ([0.0f64; 2], [0.0f64; 2], 0.0f64, 0.0f64);
+        let mut last = 1.0;
+        let mut out = String::new();
+        let mut n = 0u64;
+        loop {
+            let t = start.elapsed().as_secs_f64();
+            if t >= seconds {
+                break;
+            }
+            // (All reports due since the last look, each at its own moment.)
+            while (n as f64) < t * rate {
+                let t = n as f64 / rate;
+                n += 1;
+                if t >= since + long {
+                    from = [0, 1].map(|i| from[i] + far[i]);
+                    since = t;
+                    if far != [0.0; 2] && dice() < 0.35 {
+                        (far, long) = ([0.0; 2], 0.03 + 0.35 * dice());
+                    } else {
+                        // (From 40 to 2,500 counts, as many short ones as long; back the other way more often than on.)
+                        let way = 40.0 * (62.5f64).powf(dice());
+                        last = if dice() < 0.65 { -last } else { last };
+                        let up = (dice() - 0.5) * 0.5 * way - from[1] * 0.4;
+                        far = [last * way, up.clamp(-500.0, 500.0)];
+                        long = 0.07 + 0.045 * (way / 40.0).ln() * (0.7 + 0.8 * dice());
+                    }
+                }
+                let u = ((t - since) / long.max(1e-6)).clamp(0.0, 1.0);
+                let part = u * u * u * (10.0 + u * (6.0 * u - 15.0));
+                let shake = 0.8 * (t * 59.0).sin() * (t * 7.3).sin();
+                at = [from[0] + far[0] * part + shake, from[1] + far[1] * part + 0.6 * shake];
+                let to = at.map(|v| v.round() as i64);
+                let d = [to[0] - told[0], to[1] - told[1]];
+                told = to;
+                if d != [0; 2] && !crate::input::mouse_motion(d[0], d[1]) {
+                    MOUSE_DX.fetch_add(d[0], Ordering::Relaxed);
+                    MOUSE_DY.fetch_add(d[1], Ordering::Relaxed);
+                }
+                // (When the game was told, not when the hand was there.)
+                out += &format!("{:.3} {} {}\n", t0 + start.elapsed().as_secs_f64() * 1e3, told[0], told[1]);
+            }
+            std::thread::sleep(std::time::Duration::from_micros(400));
+        }
+        let _ = at;
+        if let Some(d) = crate::run_dir() {
+            let _ = std::fs::write(d.join("hand.txt"), out);
+            crate::info!("mouse: the hand rests, {n} reports in hand.txt");
+        }
+    });
+}
+
 /// The same in one piece (`mouse turns`).
 pub fn told_mouse(dx: i64, dy: i64) {
     INJECTED_UNTIL.store(crate::log::elapsed_ms() as i64 + 500, Ordering::Relaxed);

@@ -52,7 +52,9 @@ struct Want {
 struct Made {
     number: u64,
     between: bool,
+    /// When it was made, and when it went to the display.
     ms: f64,
+    shown: f64,
     step: f32,
     seen: Newest,
     blur: f32,
@@ -157,7 +159,11 @@ pub fn take(c: &mut Commands, image: &Image, between: bool) {
         }
     }
     LAST.store(number, std::sync::atomic::Ordering::Relaxed);
-    e.made.push_back(Made { number, between, ms: crate::log::elapsed_ms(), step: crate::bytime::last_step() * 1e3, seen: *NEWEST.lock(), blur: super::camera::share() });
+    let seen = match BETWEEN.lock().take().filter(|_| between) {
+        Some((camera, time)) => Newest { camera, time, ..*NEWEST.lock() },
+        None => *NEWEST.lock(),
+    };
+    e.made.push_back(Made { number, between, ms: crate::log::elapsed_ms(), shown: 0.0, step: crate::bytime::last_step() * 1e3, seen, blur: super::camera::share() });
     if e.made.len() > 1 << 16 {
         e.made.pop_front();
     }
@@ -193,9 +199,28 @@ impl Eye {
     }
 }
 
+/// The camera of the picture between two frames that is made next, and its moment by the scene's clock.
+pub static BETWEEN: Mutex<Option<(super::view::Rows, f64)>> = Mutex::new(None);
+
+/// The picture last taken: its number, to say when it was shown.
+pub fn newest_number() -> u64 {
+    LAST.load(Relaxed)
+}
+/// A picture goes to the display now.
+pub fn shown(number: u64) {
+    let now = crate::log::elapsed_ms();
+    if let Some(e) = EYE.lock().as_mut() {
+        if let Some(first) = e.made.front().map(|m| m.number) {
+            if let Some(m) = number.checked_sub(first).and_then(|i| e.made.get_mut(i as usize)) {
+                m.shown = now;
+            }
+        }
+    }
+}
+
 /// The moment, the step and the camera of every picture watched so far, into `watch/cameras.txt` (`native pictures cameras`; `tools/run/even.py` reads
 /// it): number, whether it lies between, ms since the start, the game's step in ms, where the camera stands, where it looks, the scene's
-/// time in s, its two steps in ms, the share of its blur it got (`camera::seen`), how much detail its upper two thirds and its lowest third have.
+/// time in s, its two steps in ms, the share of its blur it got (`camera::seen`), how much detail its upper two thirds and its lowest third have, and when it went to the display.
 pub fn cameras() {
     let g = EYE.lock();
     let (Some(e), Some(d)) = (g.as_ref(), crate::run_dir().map(|d| d.join("watch"))) else { return };
@@ -203,7 +228,7 @@ pub fn cameras() {
     let detail: HashMap<u64, (f32, f32)> = DETAIL.lock().iter().map(|d| (d.0, (d.1, d.2))).collect();
     for m in &e.made {
         let (c, s) = (m.seen.camera, m.seen.steps);
-        out += &format!("{} {} {:.3} {:.4} {:.5} {:.5} {:.5} {:.7} {:.7} {:.7} {:.6} {:.4} {:.4} {:.4} {:.3} {:.3}\n", m.number, m.between as u8, m.ms, m.step, c[0][3], c[1][3], c[2][3], c[0][2], c[1][2], c[2][2], m.seen.time, s[0] * 1e3, s[1] * 1e3, m.blur, detail.get(&m.number).map_or(0.0, |d| d.0), detail.get(&m.number).map_or(0.0, |d| d.1));
+        out += &format!("{} {} {:.3} {:.4} {:.5} {:.5} {:.5} {:.7} {:.7} {:.7} {:.6} {:.4} {:.4} {:.4} {:.3} {:.3} {:.3}\n", m.number, m.between as u8, m.ms, m.step, c[0][3], c[1][3], c[2][3], c[0][2], c[1][2], c[2][2], m.seen.time, s[0] * 1e3, s[1] * 1e3, m.blur, detail.get(&m.number).map_or(0.0, |d| d.0), detail.get(&m.number).map_or(0.0, |d| d.1), m.shown);
     }
     let _ = std::fs::create_dir_all(&d);
     match std::fs::write(d.join("cameras.txt"), out) {

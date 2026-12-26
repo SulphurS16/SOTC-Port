@@ -934,6 +934,14 @@ impl Programs {
     pub fn count(&self) -> usize {
         self.by_hash.lock().len()
     }
+    /// How many pipelines and compute programs the lists name (earlier runs', the one the port carries).
+    pub fn known(&self) -> usize {
+        self.carried.load(Relaxed) + self.listed.load(Relaxed)
+    }
+    /// No helper is at work.
+    pub fn idle(&self) -> bool {
+        BUSY.load(Relaxed) == 0
+    }
     /// Whether all the game's files with programs were loaded, and nothing waits to be made.
     pub fn settled(&self) -> bool {
         // (Every one of its files is loaded by the time a place is there: 16,000 programs.)

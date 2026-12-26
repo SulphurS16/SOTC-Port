@@ -101,6 +101,8 @@ fn sync() -> Present {
 pub struct Free {
     next: Presented,
     made: u32,
+    /// The picture on it, by the watch's count.
+    number: u64,
 }
 
 /// The window's images made anew if it changed; false: there is nothing to show on now.
@@ -131,7 +133,7 @@ pub fn take(n: usize) -> Vec<Free> {
     let mut l = vec![];
     while l.len() < n {
         match w.chain.acquire(0) {
-            Ok(Next::Image(next)) => l.push(Free { next, made: w.made }),
+            Ok(Next::Image(next)) => l.push(Free { next, made: w.made, number: 0 }),
             _ => break,
         }
     }
@@ -149,7 +151,7 @@ pub fn put(picture: &Arc<Image>, entry: u32, mut l: Vec<Piece>, number: u64, tim
         }
         // (While pictures wait for their moments another thread shows them: it needs the window too.)
         match w.chain.acquire(if TIMES.waiting() { 0 } else { 1_000_000_000 }) {
-            Ok(Next::Image(n)) => break Some(Free { next: n, made: w.made }),
+            Ok(Next::Image(n)) => break Some(Free { next: n, made: w.made, number: 0 }),
             Ok(Next::NoneFree) if TIMES.waiting() => MutexGuard::unlocked(&mut g, || std::thread::sleep(Duration::from_micros(200))),
             Ok(_) => {
                 crate::window::RESIZED.store(true, SeqCst);
@@ -169,7 +171,9 @@ pub fn put(picture: &Arc<Image>, entry: u32, mut l: Vec<Piece>, number: u64, tim
     };
     let mut shot = None;
     let mut window = None;
-    match into(&w.chain, f.next.index, picture, entry, false, &mut shot) {
+    let drawn = into(&w.chain, f.next.index, picture, entry, false, &mut shot);
+    f.number = super::watching::newest_number();
+    match drawn {
         // (A piece of its own, timed by itself.)
         Ok(s) => {
             let commands = match super::latency::timed() {
@@ -205,11 +209,12 @@ pub fn put(picture: &Arc<Image>, entry: u32, mut l: Vec<Piece>, number: u64, tim
 
 /// A picture a part `part` of the way from the engine's last frame to its next one: its work, its picture for that moment. Returns the
 /// submission's number.
-pub fn more(f: Free, picture: &Arc<Image>, entry: u32, mut l: Vec<Submission>, part: f32) -> Result<u64, String> {
+pub fn more(mut f: Free, picture: &Arc<Image>, entry: u32, mut l: Vec<Submission>, part: f32) -> Result<u64, String> {
     let g = WINDOW.lock();
     let Some(w) = g.as_ref().filter(|w| w.made == f.made) else { return core().g.submit(l, &[], None) };
     let mut shot = None;
     let s = into(&w.chain, f.next.index, picture, entry, true, &mut shot)?;
+    f.number = super::watching::newest_number();
     let main = gnm::gpu::Queue::Main;
     let timed = super::latency::timed().map(|t| {
         l.insert(0, t.before);
@@ -235,6 +240,9 @@ fn show(w: &mut Window, f: Free) {
     }
     let id = f.next.id;
     super::latency::around_present(id, true);
+    if super::watching::on() {
+        super::watching::shown(f.number);
+    }
     match w.chain.present(f.next) {
         Ok(true) => {}
         Ok(false) => crate::window::RESIZED.store(true, SeqCst),

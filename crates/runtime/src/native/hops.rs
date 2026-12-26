@@ -27,6 +27,21 @@ static HOPS: Own = Own::new("hops", include_bytes!("programs/hops.spv"));
 const CONSOLE: f32 = 1.0 / 60.0;
 /// `native hops 0|1`.
 pub static ON: AtomicBool = AtomicBool::new(true);
+/// The farthest the turning by mouse blurs, in thousandths of the picture's width (`native smear mouse N`; 1000: as the engine would have it).
+pub static MOUSE: AtomicU32 = AtomicU32::new(5);
+
+/// The share of its blur that what the mouse did of the camera's way gets. The engine's is half a sixtieth of a second's way and more at any rate, up to 64 points: right for a thumb on a
+/// stick, whose picture lasts as long. Here it is half the time a picture is shown, and never far. `turns`: how far it turned in the frame, about its right and up; `long`: how many times that
+/// way the engine's blur is; `spans`: the time that stands for; `lens`: points a unit across makes; `width`: of the picture blurred, in points.
+fn told_of_the_mouse(turns: [f32; 2], long: f32, spans: f32, shown: f32, lens: f32, width: f32) -> f32 {
+    let most = MOUSE.load(Relaxed);
+    if most >= 1000 {
+        return 1.0;
+    }
+    let by_time = (0.5 * shown / spans.max(1e-4)).min(1.0);
+    let points = turns[0].hypot(turns[1]) * long * lens * by_time;
+    by_time * (most as f32 * 1e-3 * width / points.max(1e-3)).min(1.0)
+}
 /// The frame's step, the time its blur spans, and the share of it the frame's own way gets (`f32` bits).
 static TOLD: [AtomicU32; 3] = [const { AtomicU32::new(0) }; 3];
 
@@ -73,8 +88,10 @@ pub fn behind(c: &mut Context, p: &'static Program) {
     let [step, whole, share] = [0, 1, 2].map(|i| f32::from_bits(TOLD[i].load(Relaxed)));
     let spans = whole * share;
     let mut l = SPEEDS.lock();
-    // (Hardly shorter than the console's: nothing to do, and what is known is old when it's wanted again.)
-    if !ON.load(Relaxed) || !(step > 1e-5) || step > CONSOLE * 0.8 {
+    // (Hardly shorter than the console's: no hop to mend, and what is known is old when it's wanted again.)
+    let hops = ON.load(Relaxed) && step <= CONSOLE * 0.8;
+    let lack = super::camera::lack();
+    if !(step > 1e-5) || !hops && lack.is_none() {
         if let Some(s) = l.as_mut() {
             s.kept = false;
         }
@@ -87,16 +104,22 @@ pub fn behind(c: &mut Context, p: &'static Program) {
     }
     let Some(s) = l.as_mut() else { return };
     let (was, now) = (s.turn, s.turn ^ 1);
-    let fresh = !std::mem::replace(&mut s.kept, true);
+    let fresh = !std::mem::replace(&mut s.kept, hops);
     s.turn = now;
     let first = s.slots.first;
     let part = step / CONSOLE;
-    let w = [way.slots.first, depth.slots.first, first + was as u32, first + now as u32, size.0, size.1, part.to_bits(), (1.0 - (-part).exp()).to_bits(), (step / spans.max(1e-4)).min(4.0).to_bits(), fresh as u32];
-    // (What this frame lacks of the camera's way, as long as its blur makes it: six numbers, and how many points a unit across and up is, one unit off.)
-    let lack = super::camera::lack().map_or([0f32; 8], |l| {
+    let w = [way.slots.first, depth.slots.first, first + was as u32, first + now as u32, size.0, size.1, part.to_bits(), (1.0 - (-part).exp()).to_bits(), (step / spans.max(1e-4)).min(4.0).to_bits(), if hops { fresh as u32 } else { 2 }];
+    // (While the mouse turns the view the camera's way, as long as a blur makes it: how many points a unit across and up is, one unit off; six numbers as the engine has it in this frame, and
+    // six as it is to be.)
+    let lack = lack.map_or([0f32; 14], |l| {
         let long = whole / step;
         let [x, y] = [0.5 * size.0 as f32 * l.sees[0], 0.5 * size.1 as f32 * l.sees[1]];
-        [l.turn[0] * long, l.turn[1] * long, l.turn[2] * long, l.way[0] * long, l.way[1] * long, l.way[2] * long, x, y]
+        let less = 1.0 - told_of_the_mouse([l.mouse.0[0], l.mouse.0[1]], long, whole, step / super::between::share() as f32, x, size.0 as f32);
+        let [a, b, c] = l.has.0.map(|v| v * long);
+        let [d, e, f] = l.has.1.map(|v| v * long);
+        let [g, h, i] = [0, 1, 2].map(|k| (l.all.0[k] - l.mouse.0[k] * less) * long);
+        let [j, k, m] = [0, 1, 2].map(|k| (l.all.1[k] - l.mouse.1[k] * less) * long);
+        [x, y, a, b, c, d, e, f, g, h, i, j, k, m]
     });
     let w: Vec<u32> = w.into_iter().chain(lack.map(f32::to_bits)).collect();
     drop(l);
