@@ -25,6 +25,9 @@ pub fn remove(paths: &Paths, shortcuts: &[PathBuf], saves: Option<(PathBuf, Path
         gone(&PathBuf::from(format!("{}.bak", f.display())));
         gone(&f);
     }
+    // (The player's trophy key above all.)
+    gone(&sotc_trophy::key_path(&paths.user));
+    gone(&paths.user.join(crate::app::NO_CHECK));
     if let Some((s, b)) = saves {
         gone(&s);
         gone(&b);
@@ -69,7 +72,7 @@ mod tests {
         let paths = Paths { layout: Layout::Portable, exe_dir: d.clone(), user: user.clone(), cache: user.clone(), game_root: user.join("game") };
         let saves = (user.join("saves"), user.join("save-backups"));
         put("files.txt", "sotc.exe\nupscalers/x.dll\nfiles.txt\n../outside.txt\nuser/saves\n");
-        for n in ["sotc.exe", "upscalers/x.dll", "portable.txt", "user/settings.txt", "user/input.txt.bak", "user/logs/1/sotc.log", "user/native-pipelines.txt", "user/saves/1/x", "user/game/CUSA08809/eboot.bin", "my notes.txt"] {
+        for n in ["sotc.exe", "upscalers/x.dll", "portable.txt", "user/settings.txt", "user/input.txt.bak", "user/trophy-key.txt", "user/no-update-check.txt", "user/logs/1/sotc.log", "user/native-pipelines.txt", "user/saves/1/x", "user/game/CUSA08809/eboot.bin", "my notes.txt"] {
             put(n, "x");
         }
         let link = d.join("a desktop").join("Shadow of the Colossus.lnk");
@@ -77,7 +80,7 @@ mod tests {
         assert!(remove(&paths, &[link.clone()], None).is_empty() && !link.exists());
         std::fs::remove_dir(d.join("a desktop")).unwrap();
         let there = |n: &str| d.join(n).exists();
-        for n in ["sotc.exe", "upscalers", "files.txt", "user/settings.txt", "user/input.txt.bak", "user/logs", "user/native-pipelines.txt"] {
+        for n in ["sotc.exe", "upscalers", "files.txt", "user/settings.txt", "user/input.txt.bak", "user/trophy-key.txt", "user/no-update-check.txt", "user/logs", "user/native-pipelines.txt"] {
             assert!(!there(n), "{n}");
         }
         assert!(there("user/saves/1/x") && there("user/game/CUSA08809/eboot.bin") && there("my notes.txt") && there("portable.txt"));

@@ -21,6 +21,8 @@ use std::time::SystemTime;
 
 const LINKS: [(&str, &str); 1] = [("Join the Discord", "https://discord.gg/rSr5JhxxtZ")];
 
+/// While this file is there the launcher doesn't look for new versions.
+pub const NO_CHECK: &str = "no-update-check.txt";
 const TABS: [&str; 9] = ["Game", "Display", "Graphics", "Image", "Effects", "Controls", "Keys and Buttons", "General", "Saves"];
 /// The pages of `table` a tab shows.
 const PAGES_OF: [&[usize]; 9] = [&[], &[table::DISPLAY], &[table::GRAPHICS], &[table::IMAGE], &[table::EFFECTS], &[table::KEYBOARD, table::CONTROLLER], &[], &[table::GENERAL], &[]];
@@ -286,7 +288,7 @@ impl App {
 
     /// The launcher's own switch: the check for a new version.
     fn updates(&self) -> bool {
-        !self.paths.user.join("no-update-check.txt").is_file()
+        !self.paths.user.join(NO_CHECK).is_file()
     }
     /// A copy as players have it, not a build in its project: only of that anything is replaced or removed.
     fn package(&self) -> bool {
@@ -908,7 +910,7 @@ impl App {
         y += 30.0;
         if update::possible(&self.paths.exe_dir) {
             if let Some(on) = self.switch(ui, y, "Check for Updates", self.updates(), "Looks for a new version at every start.") {
-                let f = self.paths.user.join("no-update-check.txt");
+                let f = self.paths.user.join(NO_CHECK);
                 let _ = if on { std::fs::remove_file(f) } else { sotc_config::kv::write_atomic(&f, b"") };
             }
             y += 30.0;
