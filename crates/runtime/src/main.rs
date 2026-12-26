@@ -812,7 +812,7 @@ fn command(line: &str) {
             }
         }
         "latency" => {
-            // `latency off|on|boost`: low latency's mode (as the PC menu's row), and more (`native::latency::command`).
+            // `latency own|reflex|antilag|off|auto`: low latency's mode (as the PC menu's row), and more (`native::latency::command`).
             info!("{}", native::latency::command(&parts.by_ref().collect::<Vec<_>>()));
             Ok(())
         }

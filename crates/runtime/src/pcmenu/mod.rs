@@ -321,7 +321,12 @@ fn build() -> Menu {
 
     // The achievements page: whether hidden trophies show, then a row per trophy, its state read live; a hidden one's name and details come through the text
     // lookup's redirects (`trophies_changed`) once it is unlocked or shown.
-    let mut trophies = vec![b.action("trophy_names", "Trophy Names", "Choose the folder with your decrypted trophy files."), b.setting("hidden_trophies", &here)];
+    // (Names come with the player's PS4 trophy key, entered in the launcher; without it, from files they decrypted themselves.)
+    let mut trophies = vec![];
+    if crate::achievements::set().trophies.iter().any(|t| t.name.is_none()) {
+        trophies.push(b.action("trophy_names", "Trophy Names", "Choose the folder with your decrypted trophy files."));
+    }
+    trophies.push(b.setting("hidden_trophies", &here));
     let state = [("locked".to_string(), "Locked".to_string()), ("unlocked".to_string(), "Unlocked".to_string())];
     let mut hidden = Vec::new();
     for t in &crate::achievements::set().trophies {
