@@ -1,5 +1,5 @@
 //! Has this card's driver compile every different program, as a first start would: compile <pack> [--only TEXT] [--some N]
-//! [--threads N] [--validate]    (GPU_COLD=1: no cache knows the programs; GPU_DEVICE=..., GPU_WITHOUT=...: see `gpu`)
+//! [--threads N] [--validate] [--small]    (--small: as cards with little memory get them, `Options::heat`; GPU_COLD=1: no cache knows the programs; GPU_DEVICE=..., GPU_WITHOUT=...: see `gpu`)
 use gpu::{Format, PipelineDesc};
 use shaders::{Options, Stage, Variant};
 use std::sync::Mutex;
@@ -17,7 +17,8 @@ fn main() {
     let threads = opt("--threads").and_then(|n| n.parse().ok()).unwrap_or_else(|| std::thread::available_parallelism().map_or(8, |n| n.get()));
     let g = gpu::Gpu::new(&[], a.iter().any(|x| x == "--validate"), None).expect("a card");
     println!("{:?}", g.caps);
-    let o = Options { quads: g.caps.quads, keep_nan: g.caps.keeps_nan, barycentric: g.caps.barycentric, subgroup_size: if g.caps.lanes.0 <= 32 && g.caps.lanes.1 >= 32 { 32 } else { g.caps.usual_lanes }, max_reconverge: g.caps.reconverge, denorm_flush32: g.caps.flush_denormals, group_memory: g.caps.group_memory, guard: true, formats_called_from: shaders::FORMATS_CALLED_FROM, wave_votes: false, wishes: false, heat: false };
+    let small = a.iter().any(|x| x == "--small");
+    let o = Options { quads: g.caps.quads, keep_nan: g.caps.keeps_nan, barycentric: g.caps.barycentric, subgroup_size: if g.caps.lanes.0 <= 32 && g.caps.lanes.1 >= 32 { 32 } else { g.caps.usual_lanes }, max_reconverge: g.caps.reconverge, denorm_flush32: g.caps.flush_denormals, group_memory: g.caps.group_memory, guard: true, formats_called_from: shaders::FORMATS_CALLED_FROM, wave_votes: false, wishes: true, heat: small };
     let (next, bad) = (AtomicUsize::new(0), AtomicUsize::new(0));
     let times: Mutex<Vec<(f64, f64, usize, Stage, String)>> = Mutex::default();
     let t0 = std::time::Instant::now();
