@@ -41,6 +41,12 @@ fn sfo_int(key: &str) -> Option<u32> {
     }
 }
 
+/// The add-ons the player owns, by the game's names for them (`sotc_config::game::add_ons`).
+static ADD_ONS: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
+pub fn set_add_ons(l: Vec<&'static str>) {
+    *ADD_ONS.lock() = l;
+}
+
 pub const USER_ID: i32 = 1;
 static USER_EVENT_SENT: AtomicBool = AtomicBool::new(false);
 static PLAYGO_CHUNKS: Mutex<Option<u32>> = Mutex::new(None);
@@ -102,8 +108,19 @@ sysv! {
         0
     }
     fn sceAppContentGetAddcontInfoList(label: u32, list: *mut u8, num: u32, hit: *mut u32) -> i32 {
-        if !hit.is_null() { *hit = 0; }
-        crate::info!("sceAppContentGetAddcontInfoList: no additional content installed");
+        // (0x18 bytes each: the name, how it stands. The game asks for how many there are first, then for all; it only compares the names: 0xa46640.)
+        let l = ADD_ONS.lock();
+        if !hit.is_null() { *hit = l.len() as u32; }
+        if !list.is_null() {
+            for (i, n) in l.iter().take(num as usize).enumerate() {
+                let e = list.add(i * 0x18);
+                std::ptr::write_bytes(e, 0, 0x18);
+                std::ptr::copy_nonoverlapping(n.as_ptr(), e, n.len().min(16));
+                // (There is nothing to it but the right to it.)
+                *(e.add(0x14) as *mut u32) = 0;
+            }
+        }
+        crate::info!("the game asks for add-ons ({}): told {}", if list.is_null() { "how many" } else { "which" }, if l.is_empty() { "none".to_string() } else { l.join(", ") });
         0
     }
 

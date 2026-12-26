@@ -78,10 +78,24 @@ fn prot_from_flags(flags: u32) -> u32 {
     p
 }
 
+/// The program was refused because it is laid out otherwise than the one the port knows (`places`).
+pub static ANOTHER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// Loads (maps and copies) a module without relocating it.
 pub fn load(path: &Path, is_main: bool) -> Result<Arc<LoadedModule>, String> {
     let bytes = sotc_config::files::again(|| std::fs::read(path)).map_err(|e| format!("{}: {e}", path.display()))?;
     let m = Module::parse(bytes).map_err(|e| format!("{}: {e}", path.display()))?;
+    if is_main {
+        crate::places::check(&m).or_else(|e| {
+            // (`SOTC_PLACES`: the list is about to be written anew. `SOTC_ANY_PROGRAM=1`: go on all the same.)
+            if ["SOTC_PLACES", "SOTC_ANY_PROGRAM"].iter().any(|v| std::env::var_os(v).is_some()) {
+                crate::warn!("{e}; it goes on all the same");
+                return Ok(());
+            }
+            ANOTHER.store(true, std::sync::atomic::Ordering::Relaxed);
+            Err(e)
+        })?;
+    }
     let dynamic = m.dynamic().map_err(|e| format!("{}: {e}", path.display()))?;
     let image_size = m.image_span(PAGE);
     let size = image_size + TRAMPOLINE_SPACE;
@@ -414,7 +428,14 @@ pub fn finalize(m: &LoadedModule) -> Result<PatchStats, String> {
         p.patch_raw_fs_zero(m.code.1 - m.base, &mut stats);
     }
     if m.is_main {
+        let list = std::env::var("SOTC_PLACES").ok().map(|f| (f, p.image.to_vec()));
+        if !crate::exception::follow_through(m.base, m.code, |b| p.alloc_data(b)) {
+            crate::warn!("a fault in a library the game's code called won't be told");
+        }
         crate::title_patches::apply(&mut p, &m.name);
+        if let (Some((f, before)), Some(e)) = (list, crate::hle::kernel::fs::host_path_existing("/app0/eboot.bin")) {
+            crate::places::write(&before, p.image, &e, &f);
+        }
     }
     let (tramp_used, data_used) = (p.tramp_used, p.data_used);
     // Protections.

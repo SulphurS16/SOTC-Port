@@ -22,7 +22,7 @@ pub enum For {
 pub enum Told {
     Picked(For, Option<PathBuf>),
     /// The game's folder was looked at, or read whole.
-    Checked { dir: PathBuf, parts: Vec<Part>, whole: bool },
+    Checked { dir: PathBuf, parts: Vec<Part>, whole: bool, add_ons: Vec<&'static str> },
     /// How far reading it whole is.
     Reading(f32),
     /// What suits this PC: settings, and a line about it for the file.
@@ -100,7 +100,8 @@ impl Work {
             };
             let parts = game::check(&dir, whole.then_some(&told as game::Told));
             let whole = whole && !stop.load(Relaxed);
-            t.tell(Told::Checked { dir, parts, whole });
+            let add_ons = game::add_ons(&dir);
+            t.tell(Told::Checked { dir, parts, whole, add_ons });
         });
     }
     /// Reading the game whole ends.

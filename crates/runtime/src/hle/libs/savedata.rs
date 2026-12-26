@@ -158,16 +158,14 @@ pub fn trophy_file() -> PathBuf {
     root().join(format!("trophies-{}.txt", title_id()))
 }
 
+/// Saves lie in one place whichever release of the game is played, so another one goes on with them (`sotc_config::saves::TITLE`, by whose name the launcher finds them too).
 fn title_id() -> String {
-    match super::app::param_sfo().get("TITLE_ID") {
-        Some(super::app::SfoValue::Str(s)) => s.clone(),
-        _ => "CUSA08809".into(),
-    }
+    sotc_config::saves::TITLE.into()
 }
 
 fn user_root(user: i32, title: *const u8) -> PathBuf {
     let t = if title.is_null() { title_id() } else { unsafe { cstr(title) }.to_string() };
-    let t = if t.is_empty() { title_id() } else { t };
+    let t = if t.is_empty() || sotc_config::game::RELEASES.contains(&t.as_str()) { title_id() } else { t };
     root().join(format!("{user}")).join(t)
 }
 

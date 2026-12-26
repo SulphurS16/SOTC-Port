@@ -331,7 +331,7 @@ The graphics card stopped answering. A current driver may help.	그래픽 카드
 The game is already running.	게임이 이미 실행 중입니다.
 The game's files weren't found.	게임 파일을 찾을 수 없습니다.
 The game's files aren't right.	게임 파일이 올바르지 않습니다.
-The port needs the European version 1.01, CUSA08809.	이식판에는 유럽판 1.01(CUSA08809)이 필요합니다.
+The port doesn't know this version's program. It needs the update 1.01.	이식판이 이 버전의 프로그램을 알지 못합니다. 업데이트 1.01이 필요합니다.
 The game couldn't start. A current graphics driver may help.	게임을 시작하지 못했습니다. 최신 그래픽 드라이버를 써 보십시오.
 The port can't write to its folder. The disk may be full.	이식판 폴더에 쓸 수 없습니다. 디스크가 가득 찼을 수 있습니다.
 Another program is in the way of the game. Close overlays and try again.	다른 프로그램이 게임을 방해합니다. 오버레이를 끄고 다시 시도하십시오.
@@ -344,7 +344,11 @@ The game's files are fine.	게임 파일에 문제가 없습니다.
 The game's files are complete and undamaged.	게임 파일이 모두 있고 손상도 없습니다.
 There is no game in that folder.	그 폴더에 게임이 없습니다.
 This is version {}. The port needs 1.01.	이 게임은 버전 {}입니다. 이식판에는 1.01 버전이 필요합니다.
-This is {} ({}). The port needs the European version CUSA08809.	이 게임은 {}({})입니다. 이식판에는 유럽판 CUSA08809가 필요합니다.
+The update 1.01 is missing. It goes beside the game, in a folder named {}.	업데이트 1.01이 없습니다. 게임 옆의 {} 폴더에 넣으십시오.
+This is {} ({}), another game.	이것은 다른 게임인 {}({})입니다.
+{} is untested but should play.	{}은(는) 시험하지 않았지만 작동할 것입니다.
+The program of {} is new to the port and may not start.	{}의 프로그램은 이식판에 새로워 시작되지 않을 수 있습니다.
+DLC found. {}	DLC를 찾았습니다. {}
 {} is missing.	{} 파일이 없습니다.
 {} is missing. Trophies have no pictures without it.	{} 파일이 없습니다. 이대로는 트로피 이미지가 표시되지 않습니다.
 {} is damaged. Copy it again.	{} 파일이 손상되었습니다. 다시 복사하십시오.
@@ -361,7 +365,7 @@ Join the Discord	Discord 참가
 Game Folder	게임 폴더
 Choose...	선택...
 Open	열기
-Choose the folder with your own copy of the game, decrypted, version 1.01, CUSA08809.	직접 소유한 게임(버전 1.01, CUSA08809)을 복호화한 폴더를 고르십시오.
+Choose the folder with your own copy of the game, decrypted, with its update 1.01.	직접 소유한 게임(업데이트 1.01 포함)을 복호화한 폴더를 고르십시오.
 Check Every File	모든 파일 검사
 Checking the game's files, {} %	게임 파일 검사 중, {} %
 The game is in the folder of an older version.	게임이 이전 버전의 폴더에 있습니다.

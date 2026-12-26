@@ -114,6 +114,25 @@ impl Toc {
         })
     }
 
+    /// How long the archive is by its own table: where the last of its blocks ends. None: the table doesn't hold together.
+    pub fn length(&self) -> Option<u64> {
+        let mut end = self.toc_len;
+        for i in 0..self.entries.len() {
+            let e = self.entry(i);
+            let (mut left, mut to) = (e.size, e.offset);
+            for k in 0..e.size.div_ceil(self.block_size as u64) {
+                let open = left.min(self.block_size as u64);
+                to += match *self.zsizes.get(e.block as usize + k as usize)? {
+                    0 => open,
+                    z => z as u64,
+                };
+                left -= open;
+            }
+            end = end.max(to);
+        }
+        Some(end)
+    }
+
     /// The entry stored under this MD5 (of its path), if any.
     pub fn find(&self, md5: &[u8; 16]) -> Option<usize> {
         self.entries.iter().position(|e| e[..16] == md5[..])

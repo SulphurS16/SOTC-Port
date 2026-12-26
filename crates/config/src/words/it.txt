@@ -331,7 +331,7 @@ The graphics card stopped answering. A current driver may help.	La scheda grafic
 The game is already running.	Il gioco è già in esecuzione.
 The game's files weren't found.	I file del gioco non sono stati trovati.
 The game's files aren't right.	I file del gioco non vanno bene.
-The port needs the European version 1.01, CUSA08809.	Il port richiede la versione europea 1.01, CUSA08809.
+The port doesn't know this version's program. It needs the update 1.01.	Il port non conosce il programma di questa versione. Richiede l'aggiornamento 1.01.
 The game couldn't start. A current graphics driver may help.	Il gioco non si è avviato. Un driver grafico recente può aiutare.
 The port can't write to its folder. The disk may be full.	Il port non può scrivere nella sua cartella. Forse il disco è pieno.
 Another program is in the way of the game. Close overlays and try again.	Un altro programma ostacola il gioco. Chiudi gli overlay e riprova.
@@ -344,7 +344,11 @@ The game's files are fine.	I file del gioco sono a posto.
 The game's files are complete and undamaged.	I file del gioco sono completi e integri.
 There is no game in that folder.	Nessun gioco in quella cartella.
 This is version {}. The port needs 1.01.	Questa è la versione {}. Il port richiede la 1.01.
-This is {} ({}). The port needs the European version CUSA08809.	Questo è {} ({}). Il port richiede la versione europea CUSA08809.
+The update 1.01 is missing. It goes beside the game, in a folder named {}.	Manca l'aggiornamento 1.01. Va accanto al gioco, in una cartella chiamata {}.
+This is {} ({}), another game.	Questo è {} ({}), un altro gioco.
+{} is untested but should play.	{} non è stato provato ma dovrebbe funzionare.
+The program of {} is new to the port and may not start.	Il programma di {} è nuovo per il port e potrebbe non avviarsi.
+DLC found. {}	DLC trovati. {}
 {} is missing.	Manca {}.
 {} is missing. Trophies have no pictures without it.	Manca {}. Senza questo file i trofei non hanno immagini.
 {} is damaged. Copy it again.	{} è danneggiato. Copialo di nuovo.
@@ -361,7 +365,7 @@ Join the Discord	Entra nel Discord
 Game Folder	Cartella del gioco
 Choose...	Scegli...
 Open	Apri
-Choose the folder with your own copy of the game, decrypted, version 1.01, CUSA08809.	Scegli la cartella con la tua copia del gioco, decifrata, versione 1.01, CUSA08809.
+Choose the folder with your own copy of the game, decrypted, with its update 1.01.	Scegli la cartella con la tua copia del gioco, decifrata, con l'aggiornamento 1.01.
 Check Every File	Controlla tutti i file
 Checking the game's files, {} %	Controllo i file del gioco, {} %
 The game is in the folder of an older version.	Il gioco è nella cartella di una versione precedente del port.

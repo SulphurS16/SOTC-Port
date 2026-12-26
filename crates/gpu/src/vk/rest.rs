@@ -6,7 +6,7 @@
 //! numbers a waiting recording was to copy were somebody else's by then, and a picture came out with fog in wild colours.)
 
 use parking_lot::Mutex;
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering::Acquire};
 use std::time::{Duration, Instant};
 
@@ -16,10 +16,9 @@ const LOST: Duration = Duration::from_secs(30);
 pub struct Rest<G>(Mutex<Inner<G>>);
 
 struct Inner<G> {
-    /// Recordings begun, counted; those neither sent nor thrown away; the oldest of them, and since when it is.
+    /// Recordings begun, counted; those neither sent nor thrown away, and since when.
     begun: u64,
-    unsent: BTreeSet<u64>,
-    oldest: Option<(u64, Instant)>,
+    unsent: BTreeMap<u64, Instant>,
     /// Dropped while some of the first so many recordings weren't sent; the submission it stays for at least.
     waits: VecDeque<(u64, u64, G)>,
     /// All of those are sent: it goes once the device is done with that submission.
@@ -35,7 +34,7 @@ pub struct Due<G> {
 
 impl<G> Rest<G> {
     pub fn new() -> Rest<G> {
-        Rest(Mutex::new(Inner { begun: 0, unsent: BTreeSet::new(), oldest: None, waits: VecDeque::new(), goes: VecDeque::new() }))
+        Rest(Mutex::new(Inner { begun: 0, unsent: BTreeMap::new(), waits: VecDeque::new(), goes: VecDeque::new() }))
     }
 
     /// A recording is begun: its number.
@@ -43,7 +42,7 @@ impl<G> Rest<G> {
         let mut i = self.0.lock();
         i.begun += 1;
         let n = i.begun;
-        i.unsent.insert(n);
+        i.unsent.insert(n, Instant::now());
         n
     }
 
@@ -57,7 +56,7 @@ impl<G> Rest<G> {
         self.0.lock().begun
     }
     pub fn sent(&self, n: u64) -> bool {
-        self.0.lock().unsent.first().is_none_or(|&x| x > n)
+        self.0.lock().unsent.first_key_value().is_none_or(|x| *x.0 > n)
     }
 
     /// `g` is let go, and stays until submission `least` is over at least.
@@ -71,19 +70,16 @@ impl<G> Rest<G> {
     pub fn due(&self, submitted: &AtomicU64, finished: u64, now: Instant) -> Due<G> {
         let mut guard = self.0.lock();
         let i = &mut *guard;
+        // (All that are too old at once: one after another, half a minute each, they would hold everything back for as long as there are any. From another port, 2026-12-25.)
         let mut lost = None;
-        let mut first = i.unsent.first().copied();
-        match (first, i.oldest) {
-            (Some(n), Some((o, since))) if n == o => {
-                if !i.waits.is_empty() && now.duration_since(since) > LOST {
-                    i.unsent.remove(&n);
-                    lost = Some(n);
-                    first = i.unsent.first().copied();
-                    i.oldest = first.map(|n| (n, now));
-                }
-            }
-            (n, _) => i.oldest = n.map(|n| (n, now)),
+        while !i.waits.is_empty()
+            && let Some((&n, &since)) = i.unsent.first_key_value()
+            && now.duration_since(since) > LOST
+        {
+            i.unsent.remove(&n);
+            lost = Some(n);
         }
+        let first = i.unsent.first_key_value().map(|x| *x.0);
         // (Read behind `unsent`: what isn't there any more has its number by now.)
         let sent = submitted.load(Acquire);
         while i.waits.front().is_some_and(|w| first.is_none_or(|n| w.0 < n)) {

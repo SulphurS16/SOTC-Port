@@ -37,6 +37,22 @@ pub fn parse_sfo(b: &[u8]) -> Option<HashMap<String, SfoValue>> {
     Some(m)
 }
 
+/// Such a file with these texts (for tests).
+#[cfg(test)]
+pub fn of(l: &[(&str, &str)]) -> Vec<u8> {
+    let (mut keys, mut data, mut table) = (Vec::new(), Vec::new(), Vec::new());
+    for (k, v) in l {
+        table.extend((keys.len() as u16).to_le_bytes());
+        table.extend(0x0204u16.to_le_bytes());
+        [v.len() as u32 + 1, v.len() as u32 + 1, data.len() as u32].iter().for_each(|n| table.extend(n.to_le_bytes()));
+        keys.extend(k.bytes().chain([0]));
+        data.extend(v.bytes().chain([0]));
+    }
+    let at = 20 + table.len() as u32;
+    let head = [0x4653_5000, 0x101, at, at + keys.len() as u32, l.len() as u32];
+    head.iter().flat_map(|n: &u32| n.to_le_bytes()).chain(table).chain(keys).chain(data).collect()
+}
+
 /// A text of such a file; nothing where it has none.
 pub fn text(m: &HashMap<String, SfoValue>, key: &str) -> String {
     match m.get(key) {

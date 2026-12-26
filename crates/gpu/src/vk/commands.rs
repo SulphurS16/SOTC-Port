@@ -6,7 +6,7 @@ use super::{Gpu, Pipeline, err};
 use crate::{Access, Load, Queue, RasterState, Rect, Region, Topology, Viewport};
 use ash::vk;
 use std::sync::Arc;
-use std::sync::atomic::Ordering::*;
+use std::sync::atomic::{AtomicU64, Ordering::*};
 
 pub(crate) struct Recorder {
     pub pool: vk::CommandPool,
@@ -52,13 +52,27 @@ pub struct Submission {
     gpu: &'static Gpu,
     /// (Shared by all that `again` makes of it: what it names stays until the last of them was sent. None: it names nothing, `bare`.)
     begun: Option<Arc<Begun>>,
+    /// The driver had no memory for it: it must not be sent (`Commands::finish`).
+    broken: bool,
 }
 unsafe impl Send for Submission {}
+
+/// How often a recording was left out for want of memory.
+static LEFT_OUT: AtomicU64 = AtomicU64::new(0);
+/// For so long work is offered to a driver that has no memory for it just now.
+const PATIENT: std::time::Duration = std::time::Duration::from_secs(3);
+/// `GPU_BREAKS=N`, a test: every so many recordings one is taken for one the driver had no memory for.
+fn breaks() -> bool {
+    static EVERY: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    static N: AtomicU64 = AtomicU64::new(0);
+    let every = *EVERY.get_or_init(|| std::env::var("GPU_BREAKS").ok().and_then(|v| v.parse().ok()).unwrap_or(0));
+    every > 0 && N.fetch_add(1, Relaxed) % every == every - 1
+}
 
 impl Submission {
     /// The same commands, to be submitted once more, also while the device is at them already. None: not begun for that.
     pub fn again(&self) -> Option<Submission> {
-        self.r.as_ref().filter(|r| r.again).map(|r| Submission { r: Some(r.clone()), gpu: self.gpu, begun: self.begun.clone() })
+        self.r.as_ref().filter(|r| r.again).map(|r| Submission { r: Some(r.clone()), gpu: self.gpu, begun: self.begun.clone(), broken: self.broken })
     }
 
     /// The same, said to name nothing that could be let go (a wait alone): one that is kept for good holds nothing back so.
@@ -291,7 +305,7 @@ impl Gpu {
     /// other queues (of its own a queue begins them in their order: what waits for what there is said by barriers).
     pub fn submit_on(&self, queue: Queue, l: Vec<Submission>, after: u64, wait: &[vk::Semaphore], signal: Option<vk::Semaphore>) -> Result<u64, String> {
         let queue = self.there(queue);
-        let infos: Vec<_> = l.iter().map(|s| vk::CommandBufferSubmitInfo::default().command_buffer(s.r.as_ref().unwrap().raw)).collect();
+        let infos: Vec<_> = l.iter().filter(|s| !s.broken).map(|s| vk::CommandBufferSubmitInfo::default().command_buffer(s.r.as_ref().unwrap().raw)).collect();
         let mut waits: Vec<_> = wait.iter().map(|&s| vk::SemaphoreSubmitInfo::default().semaphore(s).stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)).collect();
         let q = self.queue.lock();
         let n = self.submitted.load(Acquire) + 1;
@@ -310,12 +324,7 @@ impl Gpu {
         let mut belongs = vk::LatencySubmissionPresentIdNV::default().present_id(frame);
         let info = vk::SubmitInfo2::default().command_buffer_infos(&infos).wait_semaphore_infos(&waits).signal_semaphore_infos(&signals);
         let info = [if self.caps.reflex && frame != 0 { info.push_next(&mut belongs) } else { info }];
-        // SAFETY: the queue is held; the recordings are finished and submitted once.
-        let r = unsafe { self.dev.queue_submit2(q[queue as usize], &info, vk::Fence::null()) };
-        if r == Err(vk::Result::ERROR_DEVICE_LOST) {
-            self.lost();
-        }
-        err("submit", r)?;
+        self.hand(q[queue as usize], &info)?;
         self.open.lock()[queue as usize].push_back(n);
         self.submitted.store(n, Release);
         drop(q);
@@ -324,6 +333,23 @@ impl Gpu {
             g.push((n, s.r.take().unwrap()));
         }
         Ok(n)
+    }
+
+    /// Hands work to a queue that is held. A driver without memory for it just now took nothing of it: it is offered again for a while.
+    fn hand(&self, q: vk::Queue, info: &[vk::SubmitInfo2]) -> Result<(), String> {
+        let from = std::time::Instant::now();
+        loop {
+            // SAFETY: the queue is held by the caller; the recordings are finished and submitted once.
+            let r = unsafe { self.dev.queue_submit2(q, info, vk::Fence::null()) };
+            match r {
+                Err(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY | vk::Result::ERROR_OUT_OF_HOST_MEMORY) if from.elapsed() < PATIENT => std::thread::sleep(std::time::Duration::from_millis(5)),
+                Err(vk::Result::ERROR_DEVICE_LOST) => {
+                    self.lost();
+                    return err("submit", r);
+                }
+                _ => return err("submit", r),
+            }
+        }
     }
 
     /// Submits several lists of recordings, each to its queue in their order there; one that names an earlier one of another queue
@@ -335,7 +361,7 @@ impl Gpu {
         const ALL: vk::PipelineStageFlags2 = vk::PipelineStageFlags2::ALL_COMMANDS;
         let l: Vec<_> = l.into_iter().map(|(q, c, a)| (self.there(q) as usize, c, a)).collect();
         let last_main = l.iter().rposition(|p| p.0 == Queue::Main as usize);
-        let raw: Vec<Vec<_>> = l.iter().map(|p| p.1.iter().map(|s| vk::CommandBufferSubmitInfo::default().command_buffer(s.r.as_ref().unwrap().raw)).collect()).collect();
+        let raw: Vec<Vec<_>> = l.iter().map(|p| p.1.iter().filter(|s| !s.broken).map(|s| vk::CommandBufferSubmitInfo::default().command_buffer(s.r.as_ref().unwrap().raw)).collect()).collect();
         let q = self.queue.lock();
         let first = self.submitted.load(Acquire) + 1;
         let done = self.finished.load(Acquire);
@@ -376,12 +402,7 @@ impl Gpu {
             if info.is_empty() {
                 continue;
             }
-            // SAFETY: the queues are held; the recordings are finished and submitted once.
-            let r = unsafe { self.dev.queue_submit2(q[k], &info, vk::Fence::null()) };
-            if r == Err(vk::Result::ERROR_DEVICE_LOST) {
-                self.lost();
-            }
-            err("submit", r)?;
+            self.hand(q[k], &info)?;
         }
         {
             let mut o = self.open.lock();
@@ -429,8 +450,19 @@ impl Commands {
     pub fn finish(mut self) -> Submission {
         self.barriers();
         // SAFETY: the recording was begun by `commands`.
-        let _ = unsafe { self.gpu.dev.end_command_buffer(self.cmd) };
-        Submission { r: self.r.take().map(Arc::new), gpu: self.gpu, begun: Some(Arc::new(self.begun)) }
+        // (**One the driver had no memory for must not be sent**: it may hold work without what that needs, and the card is lost with it. It is left out, which is a flaw in a picture. From the
+        // another port, which lost the card so on 2026-12-25.)
+        let mut r = unsafe { self.gpu.dev.end_command_buffer(self.cmd) };
+        if breaks() {
+            r = Err(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY);
+        }
+        if let Err(e) = r {
+            let n = LEFT_OUT.fetch_add(1, Relaxed) + 1;
+            if n <= 8 || n.is_power_of_two() {
+                crate::say(2, &format!("the driver couldn't finish a recording ({e}): it is left out ({n} so far)"));
+            }
+        }
+        Submission { r: self.r.take().map(Arc::new), gpu: self.gpu, begun: Some(Arc::new(self.begun)), broken: r.is_err() }
     }
 
     pub fn gpu(&self) -> &'static Gpu {

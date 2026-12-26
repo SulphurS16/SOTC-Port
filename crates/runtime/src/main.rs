@@ -22,6 +22,7 @@ mod controllers;
 mod cores;
 mod debug_mem;
 mod devcon;
+mod regions;
 mod sampler;
 mod tune;
 mod ehframe;
@@ -33,12 +34,14 @@ mod fastmap;
 mod hle;
 mod input;
 mod jobdump;
+mod jolts;
 mod loader;
 mod mem;
 mod mouse;
 mod native;
 mod focus;
 mod fov;
+mod blows;
 mod bytime;
 mod hwprobe;
 mod letters;
@@ -48,6 +51,7 @@ mod pcmenu;
 mod photo;
 mod picture;
 mod playing;
+mod places;
 mod points;
 mod png;
 mod prompts;
@@ -212,7 +216,6 @@ fn parse_args() -> Config {
                 // (For whoever starts the port: one plain line, and the exit code that says the same. `--whole`: every byte read.)
                 let dir = PathBuf::from(need(&mut args, "--check-game needs a folder"));
                 let whole = args.next().is_some_and(|a| a == "--whole");
-                let dir = sotc_config::game::find(&dir).unwrap_or(dir);
                 let l = sotc_config::game::check(&dir, whole.then_some(&|_, _| true));
                 println!("{}", sotc_config::game::problems(&l).first().map_or("The game's files are fine.", String::as_str));
                 std::process::exit(sotc_config::game::code(&l) as i32);
@@ -282,17 +285,19 @@ fn parse_args() -> Config {
     Config { paths, game, update, no_update, seconds, trace, lenient, debug, headless, control, safe_mode, launcher, dialogs, title_defaults, title_args }
 }
 
-/// The folders mounted at /app0, highest priority first: an update over the
-/// base application (CUSA08809 EU 1.01 has none). Command line, then
-/// settings.txt, then the layout's default folders.
+/// The folders mounted at /app0, highest priority first: the game's update, where it lies in a folder of its own, over the game. The game's from the command line, then settings.txt, then
+/// the layout's default folder; the update's named there too, else found beside the game (`game::find`).
 fn app_dirs(cfg: &Config, s: &config::Settings) -> Vec<PathBuf> {
     let base = cfg.game.clone().or_else(|| s.game_dir.clone()).unwrap_or_else(|| cfg.paths.default_base());
-    let update = match (cfg.no_update, cfg.update.clone().or_else(|| s.update_dir.clone())) {
-        (true, _) => None,
-        (false, Some(u)) => Some(u),
-        (false, None) => Some(cfg.paths.default_update()).filter(|u| u.join("eboot.bin").is_file()),
+    let named = cfg.update.clone().or_else(|| s.update_dir.clone()).filter(|u| u.join("eboot.bin").is_file());
+    let mut l = match named {
+        Some(u) => vec![u, base],
+        None => Some(sotc_config::game::find(&base)).filter(|l| !l.is_empty()).unwrap_or_else(|| vec![base]),
     };
-    update.into_iter().chain([base]).collect()
+    if cfg.no_update && l.len() > 1 {
+        l.remove(0);
+    }
+    l
 }
 
 /// Only one game process at a time (both would write the same saves).
@@ -514,12 +519,16 @@ fn command(line: &str) {
                     let (low, high) = (n(30), n(210));
                     bytime::search(low, high)
                 }
+                // `pretend 90+300`, `pretend uneven`: frames of several lengths in turns.
+                Some(v) if bytime::pretend_turns(v) => {}
                 v => bytime::pretend(v.and_then(|v| v.parse().ok()).unwrap_or(0)),
             }
             Ok(())
         }
         // `pad plug|press|move|unplug ...`: a controller that isn't there (`controllers`).
         "pad" => controllers::command(&parts.by_ref().collect::<Vec<_>>()),
+        // `blows NAME SECONDS`: what blows, grip and arrows come to, frame by frame (`blows`).
+        "blows" => blows::command(&parts.by_ref().collect::<Vec<_>>()),
         // `points [aim N]`: a colossus's points; the next arrow goes to one of them (`points`).
         "points" => points::command(&parts.by_ref().collect::<Vec<_>>()),
         // `ask on|off|try`: the player is asked in a test run too, or a question to try (`ask`).
@@ -907,6 +916,11 @@ fn command(line: &str) {
             *hle::libs::ime_dialog::CONTROL_TEXT.lock() = Some(text);
             Ok(())
         }
+        // `fault library`: a crash as a graphics driver's would be, to see that it is told.
+        "fault" => {
+            let base = loader::main_module().map_or(0, |m| m.base);
+            exception::request_call(base + 0x79ec10, exception::fault_in_a_library as *const () as u64, &[], base)
+        }
         "pressms" => {
             let names = parts.next().unwrap_or("");
             let ms = parts.next().and_then(|h| h.parse().ok()).unwrap_or(100);
@@ -1099,15 +1113,11 @@ fn start_launcher(beside: &Path) -> bool {
     p.is_file() && std::process::Command::new(&p).spawn().is_ok()
 }
 
-/// The game's folder chosen by the player (a first start finding none):
-/// the folder holding eboot.bin, or one with the prepared copy's
-/// `CUSA08809` inside; remembered in settings.txt `game_dir`. None:
-/// cancelled.
+/// The game's folder chosen by the player (a first start finding none): the folder with the game in it or below it; remembered in settings.txt `game_dir`. None: cancelled.
 fn choose_game_folder() -> Option<PathBuf> {
     for _ in 0..3 {
         let dir = pcmenu::saves::pick_folder(0, "Choose the folder of the game.", None)?;
-        let found = [dir.clone(), dir.join("CUSA08809")].into_iter().find(|d| d.join("eboot.bin").is_file());
-        match found {
+        match sotc_config::game::base(&sotc_config::game::find(&dir)).map(Path::to_path_buf) {
             Some(d) => {
                 info!("game folder chosen: {}", d.display());
                 config::persist("game_dir", &d.display().to_string());
@@ -1495,6 +1505,13 @@ fn main() {
         title_defaults.extend(pcmenu::title_args());
     }
     if let Some(l) = title_args_layer(&app_dirs, &rt.join("app0-args"), &title_defaults, &cfg.title_args) {
+        // (`SOTC_REGION=SCEA|SCEE|SCEJ|SCEAsia|SCEChina`, a test: the game takes itself for another region's, as that one's `gameversion.txt` has it.)
+        let version = l.join("gameversion.txt");
+        let _ = std::fs::remove_file(&version);
+        if let (Ok(region), Some(own)) = (std::env::var("SOTC_REGION"), app_dirs.iter().map(|d| d.join("gameversion.txt")).find(|p| p.is_file())) {
+            let text = std::fs::read_to_string(own).unwrap_or_default().replace("+titleskuid=SCEE", &format!("+titleskuid={region}"));
+            warn!("the game takes itself for {region}'s (SOTC_REGION, a test): {:?}", std::fs::write(version, text));
+        }
         app_layers.insert(0, l);
     }
     hle::kernel::fs::mount("/app0", app_layers.clone(), false);
@@ -1517,7 +1534,18 @@ fn main() {
 
     // Modules.
     let t0 = Instant::now();
+    {
+        // Which release it is, for the log; the add-ons the player owns, for the game.
+        let of = sotc_config::game::title(&app_dirs[0]);
+        info!("the game: {} {} in {} folder(s){}", if of.id.is_empty() { "?" } else { &of.id }, of.version, app_dirs.len(), if of.id == sotc_config::game::TITLE_ID { "" } else { ", a release the port was never tried with" });
+        let l = sotc_config::game::add_ons(app_dirs.last().unwrap_or(&eboot_path));
+        info!("the player's add-ons: {}", if l.is_empty() { "none".into() } else { l.iter().map(|n| sotc_config::game::add_on_name(n)).collect::<Vec<_>>().join(", ") });
+        hle::libs::app::set_add_ons(l);
+    }
     let eboot = loader::load(&eboot_path, true).unwrap_or_else(|e| {
+        if loader::ANOTHER.load(std::sync::atomic::Ordering::Relaxed) {
+            startup_failure(exit::GAME_VERSION, &format!("{e} (its fingerprint: {})", sotc_config::game::fingerprint(&eboot_path).unwrap_or_default()));
+        }
         startup_failure(exit::GAME_UNUSABLE, &format!("{}: {e}", eboot_path.display()));
     });
     let mut libs: Vec<Arc<loader::LoadedModule>> = Vec::new();

@@ -213,6 +213,7 @@ fn made(host: &Path) -> Result<Made, String> {
     let table_len = bpdata::psarc::Toc::table_len(&header)?;
     let toc = bpdata::psarc::Toc::parse(&read(0, table_len as usize).map_err(|e| e.to_string())?)?;
     dump(host, &toc, &mut |off, n| read(off, n));
+    crate::regions::opened(&|name| toc.find(name).is_some());
     capture_prompts(&toc, &mut |off, n| read(off, n));
     let overrides = OVERRIDES.lock();
     let mut replace = Vec::new();

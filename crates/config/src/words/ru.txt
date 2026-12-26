@@ -331,7 +331,7 @@ The graphics card stopped answering. A current driver may help.	Видеокар
 The game is already running.	Игра уже запущена.
 The game's files weren't found.	Файлы игры не найдены.
 The game's files aren't right.	С файлами игры что-то не так.
-The port needs the European version 1.01, CUSA08809.	Порту нужна европейская версия 1.01, CUSA08809.
+The port doesn't know this version's program. It needs the update 1.01.	Порт не знает программу этой версии. Нужно обновление 1.01.
 The game couldn't start. A current graphics driver may help.	Игра не запустилась. Может помочь свежий графический драйвер.
 The port can't write to its folder. The disk may be full.	Порт не может записывать в свою папку. Возможно, диск заполнен.
 Another program is in the way of the game. Close overlays and try again.	Игре мешает другая программа. Закройте оверлеи и повторите.
@@ -344,7 +344,11 @@ The game's files are fine.	Файлы игры в порядке.
 The game's files are complete and undamaged.	Все файлы игры на месте и не повреждены.
 There is no game in that folder.	В этой папке нет игры.
 This is version {}. The port needs 1.01.	Это версия {}. Порту нужна 1.01.
-This is {} ({}). The port needs the European version CUSA08809.	Это {} ({}). Порту нужна европейская версия CUSA08809.
+The update 1.01 is missing. It goes beside the game, in a folder named {}.	Нет обновления 1.01. Его место рядом с игрой, в папке с именем {}.
+This is {} ({}), another game.	Это {} ({}), другая игра.
+{} is untested but should play.	Версия {} не проверена, но должна работать.
+The program of {} is new to the port and may not start.	Программа версии {} порту незнакома и может не запуститься.
+DLC found. {}	Найдены дополнения. {}
 {} is missing.	Нет файла {}.
 {} is missing. Trophies have no pictures without it.	Нет файла {}. Без него у трофеев не будет картинок.
 {} is damaged. Copy it again.	{} поврежден. Скопируйте его заново.
@@ -361,7 +365,7 @@ Join the Discord	Наш Discord
 Game Folder	Папка игры
 Choose...	Выбрать...
 Open	Открыть
-Choose the folder with your own copy of the game, decrypted, version 1.01, CUSA08809.	Выберите папку со своей расшифрованной копией игры, версия 1.01, CUSA08809.
+Choose the folder with your own copy of the game, decrypted, with its update 1.01.	Выберите папку со своей расшифрованной копией игры с обновлением 1.01.
 Check Every File	Проверить все файлы
 Checking the game's files, {} %	Проверка файлов игры, {} %
 The game is in the folder of an older version.	Игра находится в папке старой версии порта.

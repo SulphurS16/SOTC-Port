@@ -331,7 +331,7 @@ The graphics card stopped answering. A current driver may help.	การ์ด�
 The game is already running.	เกมกำลังทำงานอยู่แล้ว
 The game's files weren't found.	ไม่พบไฟล์เกม
 The game's files aren't right.	ไฟล์เกมไม่ถูกต้อง
-The port needs the European version 1.01, CUSA08809.	เวอร์ชัน PC ต้องใช้เกมเวอร์ชันยุโรป 1.01 รหัส CUSA08809
+The port doesn't know this version's program. It needs the update 1.01.	เวอร์ชัน PC ไม่รู้จักโปรแกรมของเกมเวอร์ชันนี้ ต้องใช้อัปเดต 1.01
 The game couldn't start. A current graphics driver may help.	เปิดเกมไม่ได้ การอัปเดตไดรเวอร์กราฟิกอาจช่วยได้
 The port can't write to its folder. The disk may be full.	เวอร์ชัน PC เขียนไฟล์ลงโฟลเดอร์ของตัวเองไม่ได้ ดิสก์อาจเต็ม
 Another program is in the way of the game. Close overlays and try again.	มีโปรแกรมอื่นรบกวนเกม ปิดโอเวอร์เลย์แล้วลองอีกครั้ง
@@ -344,7 +344,11 @@ The game's files are fine.	ไฟล์เกมปกติดี
 The game's files are complete and undamaged.	ไฟล์เกมครบถ้วนและไม่เสียหาย
 There is no game in that folder.	ไม่พบเกมในโฟลเดอร์นั้น
 This is version {}. The port needs 1.01.	นี่คือเกมเวอร์ชัน {} แต่เวอร์ชัน PC ต้องใช้ 1.01
-This is {} ({}). The port needs the European version CUSA08809.	นี่คือ {} ({}) แต่เวอร์ชัน PC ต้องใช้เวอร์ชันยุโรป CUSA08809
+The update 1.01 is missing. It goes beside the game, in a folder named {}.	ไม่พบอัปเดต 1.01 ให้วางไว้ข้างเกมในโฟลเดอร์ชื่อ {}
+This is {} ({}), another game.	นี่คือ {} ({}) ซึ่งเป็นเกมอื่น
+{} is untested but should play.	{} ยังไม่ได้ทดสอบ แต่น่าจะเล่นได้
+The program of {} is new to the port and may not start.	โปรแกรมของ {} ใหม่สำหรับเวอร์ชัน PC และอาจเริ่มไม่ได้
+DLC found. {}	พบ DLC {}
 {} is missing.	ไม่พบไฟล์ {}
 {} is missing. Trophies have no pictures without it.	ไม่พบไฟล์ {} ถ้าไม่มีไฟล์นี้ ถ้วยรางวัลจะไม่มีรูปภาพ
 {} is damaged. Copy it again.	ไฟล์ {} เสียหาย โปรดคัดลอกใหม่
@@ -361,7 +365,7 @@ Join the Discord	เข้าร่วม Discord
 Game Folder	โฟลเดอร์เกม
 Choose...	เลือก...
 Open	เปิด
-Choose the folder with your own copy of the game, decrypted, version 1.01, CUSA08809.	เลือกโฟลเดอร์ที่มีเกมฉบับของคุณเอง ซึ่งถอดรหัสแล้ว เวอร์ชัน 1.01 รหัส CUSA08809
+Choose the folder with your own copy of the game, decrypted, with its update 1.01.	เลือกโฟลเดอร์ที่มีเกมฉบับของคุณเอง ซึ่งถอดรหัสแล้ว พร้อมอัปเดต 1.01
 Check Every File	ตรวจสอบทุกไฟล์
 Checking the game's files, {} %	กำลังตรวจสอบไฟล์เกม {} %
 The game is in the folder of an older version.	เกมอยู่ในโฟลเดอร์ของเวอร์ชันเก่า

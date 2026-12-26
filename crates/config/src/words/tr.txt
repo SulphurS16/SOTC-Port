@@ -331,7 +331,7 @@ The graphics card stopped answering. A current driver may help.	Ekran kartı yan
 The game is already running.	Oyun zaten çalışıyor.
 The game's files weren't found.	Oyun dosyaları bulunamadı.
 The game's files aren't right.	Oyun dosyaları sorunlu.
-The port needs the European version 1.01, CUSA08809.	Port için oyunun 1.01 Avrupa sürümü gerekir, CUSA08809.
+The port doesn't know this version's program. It needs the update 1.01.	Port bu sürümün programını tanımıyor. 1.01 güncellemesi gerekir.
 The game couldn't start. A current graphics driver may help.	Oyun başlayamadı. Güncel bir ekran kartı sürücüsü yardımcı olabilir.
 The port can't write to its folder. The disk may be full.	Port kendi klasörüne yazamıyor. Disk dolu olabilir.
 Another program is in the way of the game. Close overlays and try again.	Başka bir program oyuna engel oluyor. Katmanları kapatıp tekrar dene.
@@ -344,7 +344,11 @@ The game's files are fine.	Oyun dosyaları sorunsuz.
 The game's files are complete and undamaged.	Oyun dosyaları eksiksiz ve sağlam.
 There is no game in that folder.	O klasörde oyun yok.
 This is version {}. The port needs 1.01.	Bu, {} sürümü. Port için 1.01 gerekir.
-This is {} ({}). The port needs the European version CUSA08809.	Bu, {} ({}). Port için Avrupa sürümü CUSA08809 gerekir.
+The update 1.01 is missing. It goes beside the game, in a folder named {}.	1.01 güncellemesi eksik. Yeri oyunun yanında, {} adlı klasördür.
+This is {} ({}), another game.	Bu, {} ({}), başka bir oyun.
+{} is untested but should play.	{} denenmedi ama çalışması gerekir.
+The program of {} is new to the port and may not start.	{} programı port için yeni ve başlamayabilir.
+DLC found. {}	DLC bulundu. {}
 {} is missing.	{} eksik.
 {} is missing. Trophies have no pictures without it.	{} eksik. Bu dosya olmadan kupa resimleri görünmez.
 {} is damaged. Copy it again.	{} bozuk. Yeniden kopyala.
@@ -361,7 +365,7 @@ Join the Discord	Discord'a Katıl
 Game Folder	Oyun Klasörü
 Choose...	Seç...
 Open	Aç
-Choose the folder with your own copy of the game, decrypted, version 1.01, CUSA08809.	Sana ait, şifresi çözülmüş oyun kopyasının klasörünü seç, sürüm 1.01, CUSA08809.
+Choose the folder with your own copy of the game, decrypted, with its update 1.01.	Sana ait, şifresi çözülmüş ve 1.01 güncellemeli oyun kopyasının klasörünü seç.
 Check Every File	Tüm Dosyaları Denetle
 Checking the game's files, {} %	Oyun dosyaları denetleniyor, %{}
 The game is in the folder of an older version.	Oyun, portun eski bir sürümünün klasöründe.

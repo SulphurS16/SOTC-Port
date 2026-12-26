@@ -331,7 +331,7 @@ The graphics card stopped answering. A current driver may help.	توقفت بط�
 The game is already running.	اللعبة قيد التشغيل بالفعل.
 The game's files weren't found.	لم يتم العثور على ملفات اللعبة.
 The game's files aren't right.	ملفات اللعبة غير صحيحة.
-The port needs the European version 1.01, CUSA08809.	تحتاج نسخة الكمبيوتر إلى الإصدار الأوروبي 1.01، CUSA08809.
+The port doesn't know this version's program. It needs the update 1.01.	لا تعرف نسخة الكمبيوتر برنامج هذا الإصدار. تحتاج إلى التحديث 1.01.
 The game couldn't start. A current graphics driver may help.	تعذر بدء اللعبة. قد يفيد تحديث برنامج تشغيل الرسومات.
 The port can't write to its folder. The disk may be full.	لا تستطيع نسخة الكمبيوتر الكتابة في مجلدها. قد يكون القرص ممتلئا.
 Another program is in the way of the game. Close overlays and try again.	برنامج آخر يعيق اللعبة. أغلق البرامج التي تظهر فوق اللعبة وحاول مرة أخرى.
@@ -344,7 +344,11 @@ The game's files are fine.	ملفات اللعبة سليمة.
 The game's files are complete and undamaged.	ملفات اللعبة كاملة وسليمة.
 There is no game in that folder.	لا توجد لعبة في ذلك المجلد.
 This is version {}. The port needs 1.01.	هذا هو الإصدار {}. تحتاج نسخة الكمبيوتر إلى الإصدار 1.01.
-This is {} ({}). The port needs the European version CUSA08809.	هذه {} ({}). تحتاج نسخة الكمبيوتر إلى الإصدار الأوروبي CUSA08809.
+The update 1.01 is missing. It goes beside the game, in a folder named {}.	التحديث 1.01 مفقود. مكانه بجانب اللعبة في مجلد اسمه {}.
+This is {} ({}), another game.	هذه {} ({})، لعبة أخرى.
+{} is untested but should play.	لم يُختبر {} لكن يُفترض أن يعمل.
+The program of {} is new to the port and may not start.	برنامج {} جديد على نسخة الكمبيوتر وقد لا يعمل.
+DLC found. {}	تم العثور على محتوى إضافي. {}
 {} is missing.	الملف {} مفقود.
 {} is missing. Trophies have no pictures without it.	الملف {} مفقود. لن تظهر صور الجوائز بدونه.
 {} is damaged. Copy it again.	الملف {} تالف. انسخه مرة أخرى.
@@ -361,7 +365,7 @@ Join the Discord	انضم إلى Discord
 Game Folder	مجلد اللعبة
 Choose...	اختيار...
 Open	فتح
-Choose the folder with your own copy of the game, decrypted, version 1.01, CUSA08809.	اختر المجلد الذي يحتوي على نسختك الخاصة من اللعبة، مفكوكة التشفير، الإصدار 1.01، CUSA08809.
+Choose the folder with your own copy of the game, decrypted, with its update 1.01.	اختر المجلد الذي يحتوي على نسختك الخاصة من اللعبة، مفكوكة التشفير، مع التحديث 1.01.
 Check Every File	فحص كل الملفات
 Checking the game's files, {} %	جار فحص ملفات اللعبة، {} %
 The game is in the folder of an older version.	اللعبة موجودة في مجلد إصدار أقدم.

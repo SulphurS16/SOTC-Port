@@ -331,7 +331,7 @@ The graphics card stopped answering. A current driver may help.	Karta graficzna 
 The game is already running.	Gra już działa.
 The game's files weren't found.	Nie znaleziono plików gry.
 The game's files aren't right.	Pliki gry nie są w porządku.
-The port needs the European version 1.01, CUSA08809.	Port wymaga europejskiej wersji 1.01, CUSA08809.
+The port doesn't know this version's program. It needs the update 1.01.	Port nie zna programu tej wersji. Wymaga aktualizacji 1.01.
 The game couldn't start. A current graphics driver may help.	Gra się nie uruchomiła. Aktualny sterownik grafiki może pomóc.
 The port can't write to its folder. The disk may be full.	Port nie może zapisywać w swoim folderze. Dysk może być pełny.
 Another program is in the way of the game. Close overlays and try again.	Inny program przeszkadza grze. Zamknij nakładki i spróbuj ponownie.
@@ -344,7 +344,11 @@ The game's files are fine.	Pliki gry są w porządku.
 The game's files are complete and undamaged.	Pliki gry są kompletne i nieuszkodzone.
 There is no game in that folder.	W tym folderze nie ma gry.
 This is version {}. The port needs 1.01.	To jest wersja {}. Port wymaga wersji 1.01.
-This is {} ({}). The port needs the European version CUSA08809.	To jest {} ({}). Port wymaga europejskiej wersji CUSA08809.
+The update 1.01 is missing. It goes beside the game, in a folder named {}.	Brakuje aktualizacji 1.01. Jej miejsce jest obok gry, w folderze o nazwie {}.
+This is {} ({}), another game.	To jest {} ({}), inna gra.
+{} is untested but should play.	{} nie sprawdzono, ale powinno działać.
+The program of {} is new to the port and may not start.	Program wersji {} jest dla portu nowy i może się nie uruchomić.
+DLC found. {}	Znaleziono DLC. {}
 {} is missing.	Brakuje {}.
 {} is missing. Trophies have no pictures without it.	Brakuje pliku {}. Bez niego trofea nie mają obrazków.
 {} is damaged. Copy it again.	{} jest uszkodzony. Skopiuj go ponownie.
@@ -361,7 +365,7 @@ Join the Discord	Dołącz do Discorda
 Game Folder	Folder gry
 Choose...	Wybierz...
 Open	Otwórz
-Choose the folder with your own copy of the game, decrypted, version 1.01, CUSA08809.	Wybierz folder z własną, odszyfrowaną kopią gry w wersji 1.01, CUSA08809.
+Choose the folder with your own copy of the game, decrypted, with its update 1.01.	Wybierz folder z własną, odszyfrowaną kopią gry z aktualizacją 1.01.
 Check Every File	Sprawdź wszystkie pliki
 Checking the game's files, {} %	Sprawdzanie plików gry, {} %
 The game is in the folder of an older version.	Gra jest w folderze starszej wersji portu.

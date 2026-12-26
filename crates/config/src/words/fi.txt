@@ -331,7 +331,7 @@ The graphics card stopped answering. A current driver may help.	Näytönohjain l
 The game is already running.	Peli on jo käynnissä.
 The game's files weren't found.	Pelin tiedostoja ei löytynyt.
 The game's files aren't right.	Pelin tiedostot eivät ole kunnossa.
-The port needs the European version 1.01, CUSA08809.	Portti tarvitsee eurooppalaisen version 1.01, CUSA08809.
+The port doesn't know this version's program. It needs the update 1.01.	Portti ei tunne tämän version ohjelmaa. Se tarvitsee päivityksen 1.01.
 The game couldn't start. A current graphics driver may help.	Peli ei käynnistynyt. Ajantasainen näytönohjaimen ajuri voi auttaa.
 The port can't write to its folder. The disk may be full.	Portti ei voi kirjoittaa kansioonsa. Levy voi olla täynnä.
 Another program is in the way of the game. Close overlays and try again.	Toinen ohjelma häiritsee peliä. Sulje peittokuvat ja yritä uudelleen.
@@ -344,7 +344,11 @@ The game's files are fine.	Pelin tiedostot ovat kunnossa.
 The game's files are complete and undamaged.	Pelistä ei puutu tiedostoja, ja kaikki ovat ehjiä.
 There is no game in that folder.	Siinä kansiossa ei ole peliä.
 This is version {}. The port needs 1.01.	Tämä on versio {}. Portti tarvitsee version 1.01.
-This is {} ({}). The port needs the European version CUSA08809.	Tämä on {} ({}). Portti tarvitsee eurooppalaisen version CUSA08809.
+The update 1.01 is missing. It goes beside the game, in a folder named {}.	Päivitys 1.01 puuttuu. Se kuuluu pelin viereen kansioon {}.
+This is {} ({}), another game.	Tämä on {} ({}), toinen peli.
+{} is untested but should play.	{} on testaamatta, mutta sen pitäisi toimia.
+The program of {} is new to the port and may not start.	Version {} ohjelma on portille uusi eikä ehkä käynnisty.
+DLC found. {}	Lisäsisältö löytyi. {}
 {} is missing.	{} puuttuu.
 {} is missing. Trophies have no pictures without it.	{} puuttuu. Ilman sitä pokaaleilla ei ole kuvia.
 {} is damaged. Copy it again.	{} on vioittunut. Kopioi se uudelleen.
@@ -361,7 +365,7 @@ Join the Discord	Liity Discordiin
 Game Folder	Pelikansio
 Choose...	Valitse...
 Open	Avaa
-Choose the folder with your own copy of the game, decrypted, version 1.01, CUSA08809.	Valitse kansio, jossa on oma kopiosi pelistä purettuna, versio 1.01, CUSA08809.
+Choose the folder with your own copy of the game, decrypted, with its update 1.01.	Valitse kansio, jossa on oma kopiosi pelistä purettuna ja päivitys 1.01.
 Check Every File	Tarkista kaikki tiedostot
 Checking the game's files, {} %	Tarkistetaan pelitiedostoja, {} %
 The game is in the folder of an older version.	Peli on portin vanhemman version kansiossa.

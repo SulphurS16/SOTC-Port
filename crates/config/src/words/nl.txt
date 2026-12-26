@@ -331,7 +331,7 @@ The graphics card stopped answering. A current driver may help.	De videokaart re
 The game is already running.	De game draait al.
 The game's files weren't found.	De gamebestanden zijn niet gevonden.
 The game's files aren't right.	De gamebestanden kloppen niet.
-The port needs the European version 1.01, CUSA08809.	De port heeft de Europese versie 1.01 nodig, CUSA08809.
+The port doesn't know this version's program. It needs the update 1.01.	De port kent het programma van deze versie niet. Update 1.01 is nodig.
 The game couldn't start. A current graphics driver may help.	De game kon niet starten. Een nieuw grafisch stuurprogramma kan helpen.
 The port can't write to its folder. The disk may be full.	De port kan niet in zijn map schrijven. Misschien is de schijf vol.
 Another program is in the way of the game. Close overlays and try again.	Een ander programma zit de game in de weg. Sluit overlays en probeer opnieuw.
@@ -344,7 +344,11 @@ The game's files are fine.	De gamebestanden zijn in orde.
 The game's files are complete and undamaged.	De gamebestanden zijn compleet en onbeschadigd.
 There is no game in that folder.	Er staat geen game in die map.
 This is version {}. The port needs 1.01.	Dit is versie {}. De port heeft 1.01 nodig.
-This is {} ({}). The port needs the European version CUSA08809.	Dit is {} ({}). De port heeft de Europese versie CUSA08809 nodig.
+The update 1.01 is missing. It goes beside the game, in a folder named {}.	Update 1.01 ontbreekt. Die hoort naast de game in een map met de naam {}.
+This is {} ({}), another game.	Dit is {} ({}), een andere game.
+{} is untested but should play.	{} is niet getest maar zou moeten werken.
+The program of {} is new to the port and may not start.	Het programma van {} is nieuw voor de port en start misschien niet.
+DLC found. {}	DLC gevonden. {}
 {} is missing.	{} ontbreekt.
 {} is missing. Trophies have no pictures without it.	{} ontbreekt. Zonder dit bestand hebben trofeeën geen afbeelding.
 {} is damaged. Copy it again.	{} is beschadigd. Kopieer het opnieuw.
@@ -361,7 +365,7 @@ Join the Discord	Naar de Discord
 Game Folder	Gamemap
 Choose...	Kiezen ...
 Open	Openen
-Choose the folder with your own copy of the game, decrypted, version 1.01, CUSA08809.	Kies de map met je eigen kopie van de game, ontsleuteld, versie 1.01, CUSA08809.
+Choose the folder with your own copy of the game, decrypted, with its update 1.01.	Kies de map met je eigen kopie van de game, ontsleuteld, met update 1.01.
 Check Every File	Alle bestanden controleren
 Checking the game's files, {} %	Gamebestanden controleren, {} %
 The game is in the folder of an older version.	De game staat in de map van een oudere versie van de port.

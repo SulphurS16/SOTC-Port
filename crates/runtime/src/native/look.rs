@@ -261,6 +261,11 @@ pub fn control(line: &str) {
             Some("push") => crate::shares::PUSH.store(w.next() != Some("0"), Relaxed),
             v => crate::shares::switch(v != Some("0")),
         },
+        // jolts 0|1: how hard Wander is jolted by what he holds, over the console's frame, or over each as the game has it (`jolts`).
+        Some("jolts") => match w.next() {
+            Some("still") => crate::jolts::STILL.store(w.next() != Some("0"), Relaxed),
+            v => crate::jolts::switch(v != Some("0")),
+        },
         Some("hung") => match w.next() {
             Some("tell") => super::hung::tell(w.next().unwrap_or("")),
             Some(n) => super::hung::RATE.store(n.parse().unwrap_or(60), Relaxed),

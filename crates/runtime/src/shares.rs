@@ -15,6 +15,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::*};
 own! {
     spring: 0x6127e0, fn(f32, f32, f32, f32, f32, f32, f32, f32, *mut f32, f32, f32) -> f32, spring;
     dangle(also): 0x655bc0, fn(f32, f32, f32, u64, u64, u64, u64, u64, u64), dangle;
+    chance(also): 0x834a50, fn(f32, f32, f32, u64) -> u8, chance;
 }
 
 /// What a number does once a frame.
@@ -56,6 +57,11 @@ const PLACES: &[(u32, u32, u64, f32, Goes)] = &[
     (0x749456, 0x74945e, 0x127f9ac, 1.96, Pulls(0.85)),
     // An arrow in water (0x83e220).
     (0x83e39d, 0x83e3a5, 0x128e6b0, 0.3, Keeps),
+    // Agro waiting beside Wander (state 1 of his mind, 0x766c70): each frame a number is drawn, and under these he steps to one side, to the other, or does something small (a movement
+    // every three seconds on the console, one every 0.7 at 250 frames a second).
+    (0x769d10, 0x769d18, 0x12817c4, 0.002, Takes),
+    (0x76a10a, 0x76a112, 0x12817c8, 0.004, Takes),
+    (0x76a4c7, 0x76a4cf, 0x12817cc, 0.006, Takes),
 ];
 
 /// Our slots: the address of each, the game's own number and what it does, the code that reads it.
@@ -141,6 +147,58 @@ pub fn begun(step: f32) {
         // SAFETY: our own slots; the game reads them in the update that follows.
         unsafe { wr(*slot, own.map(|v| if v == 0.0 { v } else { of(v, *goes, k) })) };
     }
+    arrows(k);
+}
+
+/// The arrows in the air (0x83e220 moves them): the first; the next at +0xd8, its body +0x90, how it goes +0x30 (up: +0x34), how long it has flown +0x40, what it does +0xa0 (0: it flies),
+/// whether it falls yet +0xa4.
+const ARROWS: u64 = 0x3294ce0;
+/// Those that fall and were helped already: which, and how long it had flown then.
+static FALLS: Mutex<Vec<(u64, f32)>> = Mutex::new(Vec::new());
+
+/// An arrow flies straight until its strength is spent, then it falls, by 14.7 m/s2. Its place is moved on before its speed is changed, so in the console's sixtieths it falls by half a frame's
+/// speed less than it should, all the way; in shorter frames by less of that: 9 cm lower for each second at 240. It gets what is missing once, as it begins to fall.
+fn arrows(k: f32) {
+    let base = crate::native::patch::base();
+    if base == 0 {
+        return;
+    }
+    let mut falls = FALLS.lock();
+    let mut still = Vec::new();
+    // SAFETY: the game's list of arrows, at the beginning of a frame of its own, before it is gone through; followed only inside the game's memory.
+    unsafe {
+        let mut a = rd::<u64>(base + ARROWS);
+        for _ in 0..16 {
+            if a == 0 || !crate::mem::is_guest(a, 0xe0) {
+                break;
+            }
+            let flown = rd::<f32>(a + 0x40);
+            if rd::<u16>(a + 0xa0) == 0 && rd::<u16>(a + 0xa4) == 1 && rd::<u16>(a + 0xa6) == 0 {
+                // (The same one goes on with a longer flight: one that has flown less is another in its place.)
+                match falls.iter().find(|f| f.0 == a && f.1 <= flown) {
+                    Some(f) => still.push(*f),
+                    None => {
+                        if k < 1.0 {
+                            wr(a + 0x34, rd::<f32>(a + 0x34) + 14.7 * 0.5 * (1.0 - k) / 60.0);
+                        }
+                        still.push((a, flown));
+                    }
+                }
+            }
+            a = rd(a + 0xd8);
+        }
+    }
+    *falls = still;
+}
+
+/// A colossus's conditions may ask for chance (0x834a50: whether the number drawn for it in this frame, 0x82c080, is `least` or more), and they are asked in every frame: the sixth, peeping over
+/// its walls, strikes with a chance of a twentieth (0x22ae840, its name says "random"), after a third of a second at sixty frames a second, at once at 250. For a frame of another length the
+/// chance that it doesn't goes by the length.
+extern "sysv64" fn chance(least: f32, b: f32, c: f32, who: u64) -> u8 {
+    own::chance().map_or(0, |f| f(at_least(least, f32::from_bits(FRAMES.load(Relaxed))), b, c, who))
+}
+fn at_least(least: f32, k: f32) -> f32 {
+    if (0.0..1.0).contains(&least) && least > 0.0 { least.powf(k) } else { least }
 }
 
 /// The remake's spring (0x6127e0; the length of a rope Wander hangs from, his hips over uneven ground): once a frame its speed gets thirty times the way that is
@@ -361,6 +419,43 @@ mod tests {
             let (h, l) = jump(hz);
             assert!((h - high).abs() < 0.015 && (l - long).abs() < 0.03, "{hz}: {h} for {l} s, not {high} for {long}");
         }
+    }
+
+    /// What happens with a chance of a twentieth in a sixtieth of a second has happened as likely after a second at any rate.
+    #[test]
+    fn chances() {
+        let not = |hz: f32| at_least(0.95, 60.0 / hz).powf(hz);
+        for hz in [30.0, 90.0, 250.0, 700.0] {
+            assert!((not(hz) - not(60.0)).abs() < 1e-3, "{hz}: {}", not(hz));
+        }
+        assert_eq!((at_least(0.0, 0.25), at_least(1.0, 0.25), at_least(-1.0, 0.25)), (0.0, 1.0, -1.0));
+        // (Agro's: a chance of 0.6 % a frame, a third in a second.)
+        let none = |hz: f32| (1.0 - of(0.006, Takes, 60.0 / hz)).powf(hz);
+        for hz in [30.0, 90.0, 250.0, 700.0] {
+            assert!((none(hz) - none(60.0)).abs() < 2e-3, "{hz}: {}", none(hz));
+        }
+    }
+
+    /// An arrow that falls is as low at any rate as at the console's.
+    #[test]
+    fn arrow() {
+        let low = |hz: f32, helped: bool| {
+            let (step, k) = (1.0 / hz, 60.0 / hz);
+            let (mut v, mut y) = (0.0f32, 0.0f32);
+            for i in 0..(hz * 2.0) as i32 {
+                y += v * step;
+                v += -14.7 * step;
+                if i == 0 && helped {
+                    v += 14.7 * 0.5 * (1.0 - k) / 60.0;
+                }
+            }
+            y
+        };
+        let at60 = low(60.0, false);
+        for hz in [90.0, 144.0, 240.0, 500.0] {
+            assert!((low(hz, true) - at60).abs() < 0.03, "{hz}: {}, not {at60}", low(hz, true));
+        }
+        assert!((low(240.0, false) - at60).abs() > 0.15);
     }
 
     /// The scabbard as the script swings it, on a hip that goes to and fro: as far, and as far behind it, at any rate as at the console's.

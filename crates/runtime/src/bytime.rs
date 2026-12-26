@@ -191,8 +191,31 @@ pub fn install(p: &mut crate::patch::Patcher) {
     }
 }
 
+/// Steps told in turns (`pretend 90+300`, `pretend uneven`), and which is next.
+static TURNS: parking_lot::Mutex<(Vec<f32>, usize)> = parking_lot::Mutex::new((Vec::new(), 0));
+
+/// Frames of several lengths one after another, over and over: what is right at an even rate may not be at an uneven one (a speed taken from the last frame's way, say).
+/// `90+300`: frames of 1/90 and 1/300 s in turns; `uneven`: thirty-two frames of 2 to 33 ms, long ones after short ones, the same each time.
+pub fn pretend_turns(of: &str) -> bool {
+    let l: Vec<f32> = if of == "uneven" {
+        let mut x = 0x2545_f491u32;
+        (0..32).map(|_| { x ^= x << 13; x ^= x >> 17; x ^= x << 5; 0.002 * (33.0f32 / 2.0).powf((x >> 8) as f32 / (1 << 24) as f32) }).collect()
+    } else {
+        of.split('+').filter_map(|v| v.parse::<f32>().ok()).filter(|v| (10.0..=2000.0).contains(v)).map(|v| 1.0 / v).collect()
+    };
+    if l.len() < 2 {
+        return false;
+    }
+    crate::info!("by time: the game's frames last {} ms in turns", l.iter().map(|v| format!("{:.1}", v * 1000.0)).collect::<Vec<_>>().join(", "));
+    PRETEND.store(l[0].to_bits(), Release);
+    *TURNS.lock() = (l, 0);
+    FIXED.store(true, Relaxed);
+    true
+}
+
 /// Tells the game that its frames last 1/n s (0: as they do).
 pub fn pretend(n: u32) {
+    TURNS.lock().0.clear();
     FIXED.store(n != 0, Relaxed);
     PRETEND.store(if n == 0 { 0 } else { (1.0 / n.clamp(10, 2000) as f32).to_bits() }, Release);
     crate::info!("by time: the game's frames last {}", if n == 0 { "as long as they take".into() } else { format!("1/{n} s") });
@@ -244,6 +267,11 @@ impl Even {
 /// A frame of the game's begins (`native::frame::wait_frame`): how long its step is.
 pub fn begun() {
     if FIXED.load(Relaxed) {
+        let mut t = TURNS.lock();
+        if !t.0.is_empty() {
+            t.1 = (t.1 + 1) % t.0.len();
+            PRETEND.store(t.0[t.1].to_bits(), Release);
+        }
         return crate::shares::begun(f32::from_bits(PRETEND.load(Relaxed)));
     }
     let mut s = STEPS.lock();
@@ -558,6 +586,10 @@ pub fn frame() {
     aa_frame();
     often_frame();
     track_frame();
+    if crate::blows::on() {
+        let base = NOMINAL_AT.load(Acquire).wrapping_sub(NOMINAL);
+        crate::blows::frame(entity(base, PLAYER), entity(base, COLOSSUS));
+    }
     crate::playing::frame();
     flush_frame();
     let mut g = SEARCH.lock();
@@ -767,6 +799,13 @@ fn entity(base: u64, handle: u64) -> u64 {
         }
         0
     }
+}
+
+/// Where the colossus is now (as in memory, x the other way round than on the console).
+pub fn colossus() -> Option<[f32; 3]> {
+    let e = entity(NOMINAL_AT.load(Acquire).wrapping_sub(NOMINAL), COLOSSUS);
+    // SAFETY: an entity alive in the game's table, its place at +0x130 (`track_frame`).
+    (e != 0).then(|| unsafe { *((e + 0x130) as *const [f32; 3]) })
 }
 
 pub fn track(frames: u32, name: &str) {

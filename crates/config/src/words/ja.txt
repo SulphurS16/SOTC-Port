@@ -331,7 +331,7 @@ The graphics card stopped answering. A current driver may help.	グラフィッ�
 The game is already running.	ゲームはすでに実行中です。
 The game's files weren't found.	ゲームのファイルが見つかりません。
 The game's files aren't right.	ゲームのファイルが正しくありません。
-The port needs the European version 1.01, CUSA08809.	移植版には欧州版1.01（CUSA08809）が必要です。
+The port doesn't know this version's program. It needs the update 1.01.	このバージョンのプログラムには未対応です。アップデート1.01が必要です。
 The game couldn't start. A current graphics driver may help.	起動できませんでした。最新のグラフィックドライバーをお試しください。
 The port can't write to its folder. The disk may be full.	移植版のフォルダに書き込めません。ディスクの空き容量がない可能性があります。
 Another program is in the way of the game. Close overlays and try again.	他のプログラムがゲームを妨げています。オーバーレイを閉じて再試行してください。
@@ -344,7 +344,11 @@ The game's files are fine.	ゲームのファイルは正常です。
 The game's files are complete and undamaged.	ゲームのファイルはすべて揃っており、破損もありません。
 There is no game in that folder.	そのフォルダにゲームはありません。
 This is version {}. The port needs 1.01.	これはバージョン{}です。移植版には1.01が必要です。
-This is {} ({}). The port needs the European version CUSA08809.	これは{}（{}）です。移植版には欧州版CUSA08809が必要です。
+The update 1.01 is missing. It goes beside the game, in a folder named {}.	アップデート1.01がありません。ゲームの隣の{}というフォルダに入れてください。
+This is {} ({}), another game.	これは{}（{}）で、別のゲームです。
+{} is untested but should play.	{}は未検証ですが、動作するはずです。
+The program of {} is new to the port and may not start.	{}のプログラムは未確認のため、起動しないことがあります。
+DLC found. {}	DLCが見つかりました。{}
 {} is missing.	{}がありません。
 {} is missing. Trophies have no pictures without it.	{}がありません。このままではトロフィーの画像が表示されません。
 {} is damaged. Copy it again.	{}が破損しています。もう一度コピーしてください。
@@ -361,7 +365,7 @@ Join the Discord	Discordに参加
 Game Folder	ゲームのフォルダ
 Choose...	選択...
 Open	開く
-Choose the folder with your own copy of the game, decrypted, version 1.01, CUSA08809.	お持ちのゲームを復号したフォルダ（バージョン1.01、CUSA08809）を選んでください。
+Choose the folder with your own copy of the game, decrypted, with its update 1.01.	お持ちのゲームを復号したフォルダ（アップデート1.01込み）を選んでください。
 Check Every File	すべてのファイルを確認
 Checking the game's files, {} %	ゲームのファイルを確認中、{} %
 The game is in the folder of an older version.	ゲームは以前の版のフォルダにあります。

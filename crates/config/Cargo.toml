@@ -10,5 +10,6 @@ rust-version.workspace = true
 path = "src/lib.rs"
 
 [dependencies]
+bpdata = { path = "../bpdata" }
 sce-elf = { path = "../sce-elf" }
 sha2 = "0.10.9"

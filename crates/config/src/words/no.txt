@@ -331,7 +331,7 @@ The graphics card stopped answering. A current driver may help.	Skjermkortet slu
 The game is already running.	Spillet kjører allerede.
 The game's files weren't found.	Spillets filer ble ikke funnet.
 The game's files aren't right.	Spillets filer er ikke i orden.
-The port needs the European version 1.01, CUSA08809.	Porten trenger den europeiske versjonen 1.01, CUSA08809.
+The port doesn't know this version's program. It needs the update 1.01.	Porten kjenner ikke programmet i denne versjonen. Den trenger oppdateringen 1.01.
 The game couldn't start. A current graphics driver may help.	Spillet kunne ikke starte. En oppdatert grafikkdriver kan hjelpe.
 The port can't write to its folder. The disk may be full.	Porten kan ikke skrive til mappen sin. Disken kan være full.
 Another program is in the way of the game. Close overlays and try again.	Et annet program er i veien for spillet. Lukk overlegg og prøv igjen.
@@ -344,7 +344,11 @@ The game's files are fine.	Spillets filer er i orden.
 The game's files are complete and undamaged.	Spillets filer er komplette og uskadde.
 There is no game in that folder.	Det er ikke noe spill i den mappen.
 This is version {}. The port needs 1.01.	Dette er versjon {}. Porten trenger 1.01.
-This is {} ({}). The port needs the European version CUSA08809.	Dette er {} ({}). Porten trenger den europeiske versjonen CUSA08809.
+The update 1.01 is missing. It goes beside the game, in a folder named {}.	Oppdateringen 1.01 mangler. Den skal ligge ved siden av spillet i en mappe med navnet {}.
+This is {} ({}), another game.	Dette er {} ({}), et annet spill.
+{} is untested but should play.	{} er ikke testet, men bør virke.
+The program of {} is new to the port and may not start.	Programmet i {} er nytt for porten og starter kanskje ikke.
+DLC found. {}	DLC funnet. {}
 {} is missing.	{} mangler.
 {} is missing. Trophies have no pictures without it.	{} mangler. Uten den har trofeene ingen bilder.
 {} is damaged. Copy it again.	{} er skadet. Kopier den på nytt.
@@ -361,7 +365,7 @@ Join the Discord	Bli med på Discord
 Game Folder	Spillmappe
 Choose...	Velg...
 Open	Åpne
-Choose the folder with your own copy of the game, decrypted, version 1.01, CUSA08809.	Velg mappen med din egen kopi av spillet, dekryptert, versjon 1.01, CUSA08809.
+Choose the folder with your own copy of the game, decrypted, with its update 1.01.	Velg mappen med din egen kopi av spillet, dekryptert, med oppdateringen 1.01.
 Check Every File	Sjekk alle filer
 Checking the game's files, {} %	Sjekker spillets filer, {} %
 The game is in the folder of an older version.	Spillet ligger i mappen til en eldre versjon av porten.

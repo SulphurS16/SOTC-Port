@@ -87,6 +87,8 @@ pub struct App {
     pub turned: bool,
     game: PathBuf,
     parts: Vec<Part>,
+    /// The add-ons the player has beside the game, by the game's names for them.
+    add_ons: Vec<&'static str>,
     /// Every byte of the game's was read and is right; how far reading it is.
     whole: bool,
     reading: Option<f32>,
@@ -118,7 +120,7 @@ impl App {
         let (paths, taken) = carry::take_over(&paths);
         let program = update::program(own.parent().unwrap_or(&paths.exe_dir), update::GAME);
         let mut a = App {
-            paths, own, program, files: Default::default(), stamps: [None; 2], unread: false, measuring: false, here: Here::default(), tab: 0, turned: false, game: PathBuf::new(), parts: Vec::new(),
+            paths, own, program, files: Default::default(), stamps: [None; 2], unread: false, measuring: false, here: Here::default(), tab: 0, turned: false, game: PathBuf::new(), parts: Vec::new(), add_ons: Vec::new(),
             whole: false, reading: None, running: false, safe: false, custom_rate: false, status: Default::default(), ask: None, backups: Vec::new(), found: Vec::new(), release: Release::None, dlss: None,
             catching: None, playstation: false, work, acts: Vec::new(),
         };
@@ -293,15 +295,23 @@ impl App {
     pub fn told(&mut self, t: Told) {
         match t {
             Told::Picked(_, None) => {}
-            Told::Picked(For::Game, Some(p)) => match game::find(&p) {
-                Some(g) => {
-                    (self.game, self.whole) = (g, false);
-                    self.parts.clear();
-                    self.set("game_dir", &self.game.display().to_string());
-                    self.look();
+            Told::Picked(For::Game, Some(p)) => {
+                let l = game::find(&p);
+                match game::base(&l).map(Path::to_path_buf) {
+                    Some(g) => {
+                        // (The update is looked for beside the game at every start; where it isn't found from there, it is remembered too.)
+                        let apart = (l.len() > 1 && game::find(&g) != l).then(|| l[0].display().to_string()).unwrap_or_default();
+                        (self.game, self.whole) = (g, false);
+                        self.parts.clear();
+                        self.set("game_dir", &self.game.display().to_string());
+                        if self.get("update_dir") != apart {
+                            self.set("update_dir", &apart);
+                        }
+                        self.look();
+                    }
+                    None => self.fail("There is no game in that folder."),
                 }
-                None => self.fail("There is no game in that folder."),
-            },
+            }
             Told::Picked(For::Saves, Some(p)) => self.saves_to(Some(p)),
             Told::Picked(For::Import, Some(p)) => {
                 let (l, notes) = saves::find(&p);
@@ -315,7 +325,8 @@ impl App {
                 Ok(()) => self.say("The trophies have their names from the next start on."),
                 Err(e) => self.fail(&e),
             },
-            Told::Checked { dir, parts, whole } if dir == self.game => {
+            Told::Checked { dir, parts, whole, add_ons } if dir == self.game => {
+                self.add_ons = add_ons;
                 let read = self.reading.take().is_some();
                 if read && !whole {
                     // (Ended before it was through: what was known before still holds.)
@@ -838,7 +849,7 @@ impl App {
         let mut y = 102.0;
         let wrong = self.wrong();
         if !there {
-            let t = self.t("Choose the folder with your own copy of the game, decrypted, version 1.01, CUSA08809.");
+            let t = self.t("Choose the folder with your own copy of the game, decrypted, with its update 1.01.");
             y = ui.paragraph(LEFT, y, WIDE, &t, TEXT);
         } else if wrong.is_empty() && !self.parts.is_empty() {
             let t = self.t(if self.whole { "The game's files are complete and undamaged." } else { "The game's files are fine." });
@@ -848,6 +859,11 @@ impl App {
                 let l = self.t(&l);
                 y = ui.paragraph(LEFT, y, WIDE, &l, if self.ready() { DIM } else { BAD }) + 2.0;
             }
+        }
+        if there && !self.add_ons.is_empty() {
+            let names = self.add_ons.iter().map(|n| game::add_on_name(n)).collect::<Vec<_>>().join(", ");
+            let t = self.t(&format!("DLC found. {names}"));
+            y = ui.paragraph(LEFT, y + 2.0, WIDE, &t, DIM);
         }
         // (The game in an older version's folder would go with it.)
         if there && let Some(_) = carry::other_version(&self.game, &self.paths.exe_dir).filter(|_| self.package()) {

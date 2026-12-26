@@ -64,7 +64,7 @@ pub fn said(code: u32) -> Option<&'static str> {
         RUNNING => "The game is already running.",
         NO_GAME => "The game's files weren't found.",
         GAME_UNUSABLE => "The game's files aren't right.",
-        GAME_VERSION => "The port needs the European version 1.01, CUSA08809.",
+        GAME_VERSION => "The port doesn't know this version's program. It needs the update 1.01.",
         GRAPHICS => "The game couldn't start. A current graphics driver may help.",
         FOLDER => "The port can't write to its folder. The disk may be full.",
         ADDRESSES => "Another program is in the way of the game. Close overlays and try again.",

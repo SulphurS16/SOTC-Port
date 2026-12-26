@@ -331,7 +331,7 @@ The graphics card stopped answering. A current driver may help.	顯示卡停止�
 The game is already running.	遊戲已在執行。
 The game's files weren't found.	找不到遊戲檔案。
 The game's files aren't right.	遊戲檔案不正確。
-The port needs the European version 1.01, CUSA08809.	移植版需要歐版 1.01（CUSA08809）。
+The port doesn't know this version's program. It needs the update 1.01.	移植版不認識此版本的程式。需要更新 1.01。
 The game couldn't start. A current graphics driver may help.	遊戲無法啟動。更新顯示卡驅動程式可能有幫助。
 The port can't write to its folder. The disk may be full.	移植版無法寫入其資料夾。磁碟可能已滿。
 Another program is in the way of the game. Close overlays and try again.	有其他程式妨礙遊戲。請關閉覆疊後重試。
@@ -344,7 +344,11 @@ The game's files are fine.	遊戲檔案完好。
 The game's files are complete and undamaged.	遊戲檔案完整無損。
 There is no game in that folder.	該資料夾中沒有遊戲。
 This is version {}. The port needs 1.01.	這是 {} 版。移植版需要 1.01 版。
-This is {} ({}). The port needs the European version CUSA08809.	這是 {}（{}）。移植版需要歐版 CUSA08809。
+The update 1.01 is missing. It goes beside the game, in a folder named {}.	缺少更新 1.01。請放在遊戲旁名為 {} 的資料夾裡。
+This is {} ({}), another game.	這是另一款遊戲 {}（{}）。
+{} is untested but should play.	{} 未經測試，但應該可以執行。
+The program of {} is new to the port and may not start.	移植版還不認識 {} 的程式，可能無法啟動。
+DLC found. {}	已找到 DLC。{}
 {} is missing.	缺少 {}。
 {} is missing. Trophies have no pictures without it.	缺少 {}。獎盃將無法顯示圖片。
 {} is damaged. Copy it again.	{} 已損壞。請重新複製。
@@ -361,7 +365,7 @@ Join the Discord	加入 Discord
 Game Folder	遊戲資料夾
 Choose...	選取...
 Open	開啟
-Choose the folder with your own copy of the game, decrypted, version 1.01, CUSA08809.	請選取你自己的遊戲（已解密，版本 1.01，CUSA08809）所在的資料夾。
+Choose the folder with your own copy of the game, decrypted, with its update 1.01.	請選取你自己的遊戲（已解密，含更新 1.01）所在的資料夾。
 Check Every File	檢查所有檔案
 Checking the game's files, {} %	正在檢查遊戲檔案，{} %
 The game is in the folder of an older version.	遊戲位於舊版本的資料夾中。

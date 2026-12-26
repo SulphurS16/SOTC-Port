@@ -1048,6 +1048,33 @@ fn module_of(addr: u64) -> String {
     }
 }
 
+/// Tells Windows how the stack goes on through the game's code, of which it knows nothing: every function there keeps its caller's frame in rbp, as the console's compiler makes them. When
+/// something faults in a library that code called (the graphics driver, the C library), Windows looks up the stack for whoever handles it; it found no way past the game's code and ended the
+/// program before it asked `last`: without a report in the log, and without a word to the player. `code`: from where to where; the two descriptions lie near the module (`slot`).
+/// (From another port, `crates/sys/src/windows.rs`, 2026-12-26.)
+pub fn follow_through(base: u64, code: (u64, u64), mut slot: impl FnMut(&[u8]) -> Option<u64>) -> bool {
+    use windows_sys::Win32::System::Diagnostics::Debug::{IMAGE_RUNTIME_FUNCTION_ENTRY, RtlAddFunctionTable};
+    // `push rbp`, `mov rbp, rsp`: version 1, four bytes of prologue, two notes, rbp as the frame, then the notes, the last first.
+    const HOW: [u8; 8] = [1, 4, 2, 5, 4, 3, 1, 5 << 4];
+    if std::env::var("SOTC_FOLLOW").is_ok_and(|v| v == "0") {
+        return false;
+    }
+    let Some(how) = slot(&HOW) else { return false };
+    let entry: Vec<u8> = [code.0 - base, code.1 - base, how - base].iter().flat_map(|v| (*v as u32).to_le_bytes()).collect();
+    let Some(at) = slot(&entry) else { return false };
+    // SAFETY: the entry names the code and the note beside it, both less than 4 GB behind the module's beginning; all of it stays for the program's life.
+    unsafe { RtlAddFunctionTable(at as *const IMAGE_RUNTIME_FUNCTION_ENTRY, 1, base) }
+}
+
+/// A test (`fault library`): a fault in a system's library that the game's own thread called.
+pub extern "sysv64" fn fault_in_a_library() -> u64 {
+    unsafe extern "C" {
+        fn strlen(s: *const u8) -> usize;
+    }
+    // SAFETY: none: it is to fault.
+    unsafe { strlen(std::hint::black_box(16 as *const u8)) as u64 }
+}
+
 /// What nobody handled, in a library that isn't ours. A thread that was compiling something goes back to where it asked (`gpu::guard`); anything else ends the game with a report and a
 /// word to the player, not silently.
 unsafe extern "system" fn last(info: *const EXCEPTION_POINTERS) -> i32 {

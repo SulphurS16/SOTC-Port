@@ -331,7 +331,7 @@ The graphics card stopped answering. A current driver may help.	La carte graphiq
 The game is already running.	Le jeu est déjà lancé.
 The game's files weren't found.	Les fichiers du jeu sont introuvables.
 The game's files aren't right.	Les fichiers du jeu sont incorrects.
-The port needs the European version 1.01, CUSA08809.	Le port exige la version européenne 1.01, CUSA08809.
+The port doesn't know this version's program. It needs the update 1.01.	Le port ne connaît pas le programme de cette version. Il exige la mise à jour 1.01.
 The game couldn't start. A current graphics driver may help.	Le jeu n'a pas pu démarrer. Un pilote graphique récent peut aider.
 The port can't write to its folder. The disk may be full.	Le port ne peut pas écrire dans son dossier. Le disque est peut-être plein.
 Another program is in the way of the game. Close overlays and try again.	Un autre programme gêne le jeu. Fermer les superpositions et réessayer.
@@ -344,7 +344,11 @@ The game's files are fine.	Les fichiers du jeu sont en ordre.
 The game's files are complete and undamaged.	Les fichiers du jeu sont complets et intacts.
 There is no game in that folder.	Aucun jeu dans ce dossier.
 This is version {}. The port needs 1.01.	C'est la version {}. Le port exige la 1.01.
-This is {} ({}). The port needs the European version CUSA08809.	C'est {} ({}). Le port exige la version européenne CUSA08809.
+The update 1.01 is missing. It goes beside the game, in a folder named {}.	La mise à jour 1.01 est introuvable. Sa place est à côté du jeu, dans un dossier nommé {}.
+This is {} ({}), another game.	C'est {} ({}), un autre jeu.
+{} is untested but should play.	{} n'a pas été testé mais devrait fonctionner.
+The program of {} is new to the port and may not start.	Le programme de {} est nouveau pour le port et risque de ne pas démarrer.
+DLC found. {}	DLC trouvés. {}
 {} is missing.	{} est introuvable.
 {} is missing. Trophies have no pictures without it.	{} est introuvable. Sans ce fichier, les trophées n'ont pas d'image.
 {} is damaged. Copy it again.	{} est endommagé. Le copier à nouveau.
@@ -361,7 +365,7 @@ Join the Discord	Rejoindre le Discord
 Game Folder	Dossier du jeu
 Choose...	Choisir...
 Open	Ouvrir
-Choose the folder with your own copy of the game, decrypted, version 1.01, CUSA08809.	Choisir le dossier de votre propre copie du jeu, déchiffrée, version 1.01, CUSA08809.
+Choose the folder with your own copy of the game, decrypted, with its update 1.01.	Choisir le dossier de votre propre copie du jeu, déchiffrée, avec sa mise à jour 1.01.
 Check Every File	Vérifier tous les fichiers
 Checking the game's files, {} %	Vérification des fichiers, {} %
 The game is in the folder of an older version.	Le jeu est dans le dossier d'une ancienne version du port.

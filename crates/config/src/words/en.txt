@@ -331,7 +331,7 @@ The graphics card stopped answering. A current driver may help.
 The game is already running.
 The game's files weren't found.
 The game's files aren't right.
-The port needs the European version 1.01, CUSA08809.
+The port doesn't know this version's program. It needs the update 1.01.
 The game couldn't start. A current graphics driver may help.
 The port can't write to its folder. The disk may be full.
 Another program is in the way of the game. Close overlays and try again.
@@ -344,7 +344,11 @@ The game's files are fine.
 The game's files are complete and undamaged.
 There is no game in that folder.
 This is version {}. The port needs 1.01.
-This is {} ({}). The port needs the European version CUSA08809.
+The update 1.01 is missing. It goes beside the game, in a folder named {}.
+This is {} ({}), another game.
+{} is untested but should play.
+The program of {} is new to the port and may not start.
+DLC found. {}
 {} is missing.
 {} is missing. Trophies have no pictures without it.
 {} is damaged. Copy it again.
@@ -361,7 +365,7 @@ Join the Discord
 Game Folder
 Choose...
 Open
-Choose the folder with your own copy of the game, decrypted, version 1.01, CUSA08809.
+Choose the folder with your own copy of the game, decrypted, with its update 1.01.
 Check Every File
 Checking the game's files, {} %
 The game is in the folder of an older version.
