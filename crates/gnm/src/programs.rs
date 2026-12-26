@@ -301,7 +301,7 @@ impl Planned {
         URGENT.fetch_add(1, Relaxed);
         let r = self.made.get_or_init(|| p.make(&self.key).map_err(|e| gpu::say(2, &e)).ok()).as_ref();
         URGENT.fetch_sub(1, Relaxed);
-        p.note(t);
+        p.note(t, || self.title());
         r
     }
 }
@@ -1292,7 +1292,7 @@ impl Programs {
             .as_ref();
         URGENT.fetch_sub(waits as usize, Relaxed);
         if waits {
-            self.note(t);
+            self.note(t, || p.name.clone());
         }
         r
     }
@@ -1387,9 +1387,14 @@ impl Programs {
         self.g.module(&s.spirv)
     }
 
-    pub(crate) fn note(&self, t: std::time::Instant) {
+    /// Something has waited for a pipeline since then; what it was for is said where the player sees the wait.
+    pub(crate) fn note(&self, t: std::time::Instant, what: impl FnOnce() -> String) {
+        let d = t.elapsed();
         self.waited.0.fetch_add(1, Relaxed);
-        self.waited.1.fetch_add(t.elapsed().as_micros() as u64, Relaxed);
+        self.waited.1.fetch_add(d.as_micros() as u64, Relaxed);
+        if d.as_millis() >= 100 {
+            gpu::say(1, &format!("{} ms were waited for the pipeline of {}", d.as_millis(), what()));
+        }
     }
 
     /// What a translation says, without its words, and its module, which asks for them when something has to be compiled.

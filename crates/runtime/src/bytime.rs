@@ -13,6 +13,7 @@ crate::native::patch::own! {
     wait_frames(also): 0x7472f0, fn(i32), wait_frames;
     anim_entity(also): 0x6978a0, fn(u64), anim_entity;
     menu_stop: 0x55ef20, fn(u64, u64), menu_stop;
+    wet_part(also): 0x4f6f40, fn(f32, u64, u64, u64, u64), wet_part;
 }
 
 /// Menus that stop the game by themselves (the settings above the main menu, the image gallery) say "stop" and "go on" in messages that only scripts with a menu open take. Left lying,
@@ -25,6 +26,95 @@ extern "sysv64" fn menu_stop(_hooks: u64, stop: u64) {
     unsafe {
         let held = rd::<u32>(b + 0x325_deb8) & 0x7fff_ffff != 0;
         wr(rd::<u64>(b + 0x2df_ce68) + 0x2659, (rd::<u8>(stop) != 0 || held) as u8);
+    }
+}
+
+/// How wet Wander, Agro and others are is kept in a picture of 256 steps each. The game changes it only every ninth frame (its count at +0xe8), taking off a quarter of that one frame's
+/// step (0x4f6f40; the characters' clock goes at 0.9), and what water puts on is that step times the water's own speed (0x198bb0). At 30 and 60 frames a second the first is 1.9 and 0.96 of
+/// the picture's steps, taken as 2 and 1: 0.0261 a second either way, dry after 34 s. Up to 114 frames a second it still counts as a whole one, so more often: dry in 18 s at 110. Above that
+/// it is less than half of one, and once wet he stayed wet for good (run 20261226-054711). So both go by time: every 9/60 s, with the step of 60 frames a second.
+/// (Two ask in every frame for the same one, each for its own parts of the picture, and share the count, so that each part has its turn every ninth frame: when it is his turn, it is for
+/// the whole frame.)
+extern "sysv64" fn wet_part(step: f32, whose: u64, from: u64, to: u64, place: u64) {
+    /// For each of them: the frame he was last asked in, how long since his last turn then, whether it was his turn.
+    static SINCE: parking_lot::Mutex<Vec<(u64, u32, f32, bool)>> = parking_lot::Mutex::new(Vec::new());
+    const TURN: f32 = 9.0 / 60.0;
+    // (The frame's own step: nine frames are nine frames, however fast the characters' clock goes.)
+    let (now, frame) = (FRAMES.load(Relaxed), last_step());
+    let due = {
+        let mut l = SINCE.lock();
+        let k = l.iter().position(|e| e.0 == whose).unwrap_or_else(|| {
+            if l.len() >= 64 {
+                l.remove(0);
+            }
+            l.push((whose, now.wrapping_sub(1), 0.0, false));
+            l.len() - 1
+        });
+        let e = &mut l[k];
+        if e.1 != now {
+            (e.1, e.2) = (now, e.2 + frame);
+            e.3 = e.2 > TURN - 1e-4;
+            if e.3 {
+                e.2 = (e.2 - TURN).min(TURN);
+            }
+        }
+        e.3
+    };
+    // SAFETY: the game's own count of frames until its turn: 8 is "now".
+    unsafe { crate::native::patch::wr(whose + 0xe8, if due { 8i32 } else { 0 }) };
+    if let Some(f) = own::wet_part() {
+        f(if frame > 0.0 { step / frame / 60.0 } else { step }, whose, from, to, place);
+    }
+}
+/// The game's frames so far.
+static FRAMES: AtomicU32 = AtomicU32::new(0);
+
+/// `mouse turns N DX`: so many counts of the mouse in every N-th frame.
+static MOUSE_TURNS: [AtomicU32; 2] = [const { AtomicU32::new(0) }; 2];
+pub fn mouse_turns(n: u32, dx: i32) {
+    MOUSE_TURNS[1].store(dx as u32, Relaxed);
+    MOUSE_TURNS[0].store(n, Relaxed);
+}
+/// Where the pass that puts the water on reads the scene's step (`vmovss xmm0, [rax+0xd50]`): 1/60 s instead.
+const WET_STEP: (usize, [u8; 8]) = (0x198c1e, [0xC5, 0xFA, 0x10, 0x80, 0x50, 0x0D, 0, 0]);
+
+/// How wet Wander and Agro are, by the card's own answers to the game (0x79f3a0; scene +0xf38, `WAITS.md` 3.1): control command `wet SECONDS`, a line every half second of the game's
+/// time. (The time to go, since when, until the next line.)
+static WET: parking_lot::Mutex<(f32, f32, f32)> = parking_lot::Mutex::new((0.0, 0.0, 0.0));
+pub fn wet(seconds: f32) {
+    *WET.lock() = (seconds, 0.0, 0.0);
+}
+fn wet_frame() {
+    use crate::native::patch::{base, rd};
+    let mut w = WET.lock();
+    if w.0 <= 0.0 {
+        return;
+    }
+    let step = last_step();
+    w.0 -= step;
+    w.1 += step;
+    w.2 -= step;
+    if w.2 > 0.0 {
+        return;
+    }
+    w.2 += 0.5;
+    let b = base();
+    // SAFETY: the game's scenes, read as its own main thread does in every frame.
+    unsafe {
+        let scenes: u64 = rd(b + 0x2ed_f140);
+        let s = rd::<u64>(scenes + 0x10) + (rd::<i32>(scenes + 8) + 4 & 7) as u64 * 0x11b0;
+        let (mut e, end): (u64, u64) = (rd(s + 0xf38), rd(s + 0xf40));
+        let mut said = [f32::NAN; 2];
+        while e < end {
+            let who: u32 = rd(e);
+            for (k, name) in [0x325_a408u64, 0x325_a418].into_iter().enumerate() {
+                if rd::<u32>(e + 4) == 0 && who == rd(b + name) {
+                    said[k] = rd(rd::<u64>(e + 8) + 8);
+                }
+            }
+            e += 0x10;
+        }
+        crate::info!("wet: {:.2} s: Wander {:.5}, Agro {:.5}", w.1, said[0], said[1]);
     }
 }
 
@@ -237,6 +327,16 @@ pub fn install(p: &mut crate::patch::Patcher) {
         pretend(n as u32);
     }
     crate::native::patch::install(p, &table());
+    let at = WET_STEP.0;
+    if p.image.get(at..at + 8) == Some(&WET_STEP.1[..]) && crate::tune::get(crate::tune::FRAME_WAITS) > 0 {
+        if let Some(slot) = p.alloc_data(&(1.0f32 / 60.0).to_le_bytes()) {
+            let away = (slot as i64 - (p.base + at as u64 + 8) as i64) as i32;
+            p.image[at + 3] = 0x05; // (the same, from an address told by its distance)
+            p.image[at + 4..at + 8].copy_from_slice(&away.to_le_bytes());
+        }
+    } else {
+        crate::warn!("by time: +{at:#x} is not as expected: water wets by frames");
+    }
     if let Err(e) = crate::native::patch::call(p, PART_OVER, LET_GO, part_over as *const () as u64) {
         crate::warn!("by time: a cutscene's old part goes after six turns, whatever they take: {e}");
     }
@@ -339,6 +439,12 @@ pub fn begun() {
     if WATCHED.load(Relaxed) != 0 {
         let _ = clocks(Some("changed"));
     }
+    let frame = FRAMES.fetch_add(1, Relaxed);
+    let every = MOUSE_TURNS[0].load(Relaxed);
+    if every > 0 {
+        crate::window::told_mouse(if frame % every == 0 { MOUSE_TURNS[1].load(Relaxed) as i32 as i64 } else { 0 }, 0);
+    }
+    wet_frame();
     if FIXED.load(Relaxed) {
         let mut t = TURNS.lock();
         if !t.0.is_empty() {

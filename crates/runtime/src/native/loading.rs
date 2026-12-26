@@ -27,6 +27,7 @@ own! {
     read_file(also): 0x14b980, fn(u64), read_file;
     create(also): 0x147160, fn(u64, u64), create;
     let_go(also): 0x14ad40, fn(u64), let_go;
+    effect(also): 0x102590, fn(u64, u64, u64) -> u64, effect;
 }
 
 /// The engine's memory: so many bytes, aligned so, of that kind; back; and its own unpacker (the way it is packed, from, how long, to, room).
@@ -35,6 +36,12 @@ const FREE: u64 = 0x170b0;
 const UNPACK: u64 = 0x1aa2a0;
 /// `JobSystem::BeginJobArray`.
 const BEGIN: u64 = 0x35480;
+/// `ParticleWorld::DestroyParticleSystem`: takes the pools kept for an effect of that name out of every world and takes them apart, then the effect's data (a null here: only the pools);
+/// where in a list of pools (sorted by name) those of a name lie; the engine's lock and its opposite.
+const DESTROY_EFFECT: u64 = 0xfdfd0;
+const OF_NAME: u64 = 0x10b9a0;
+const LOCK: u64 = 0x3b390;
+const UNLOCK: u64 = 0x3b3c0;
 /// How much room a resource needs unpacked, by the way it is packed.
 const ROOM: u64 = 0x1aa260;
 type Memory = extern "sysv64" fn(u64, u64, u32, u64) -> u64;
@@ -128,6 +135,52 @@ fn kinds() -> String {
 fn ahead() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var("SOTC_UNPACK_AHEAD").map_or(true, |v| v != "0") && crate::pcmenu::oodle::available())
+}
+
+/// A new instance of an effect (`ParticleWorld::CreateInstance`: the world, whose effect, where). An effect's pool of particles is kept once the last of them has gone (the world's list at
+/// +0x104B8, by name), with addresses inside the effect's data, but doesn't hold that data any more. If nobody else does, it goes: the loading thread takes it apart and the pools kept
+/// for it with it, one thing a round, each round loading something as well. When the effect was wanted again before its turn had come, and loaded anew, the game took the kept pool
+/// along with the addresses inside the old data; that was taken apart next, and the job that moves the particles read what was gone (0x14cf3f in 0x1051f0; runs 20261225-041343,
+/// -042551, -043547, 20261226-054045, -060005: seconds after Wander had been put elsewhere, the PC busy). A pool kept for other data than the effect has now goes first.
+extern "sysv64" fn effect(world: u64, whose: u64, how: u64) -> u64 {
+    if let Some(name) = kept_for_old_data(world, whose) {
+        let nothing = 0u64;
+        engine::<extern "sysv64" fn(u64, u64)>(DESTROY_EFFECT)(&name as *const u64 as u64, &nothing as *const u64 as u64);
+        crate::info!("loading: a pool of particles kept for data of its effect's that is being let go wasn't used again");
+    }
+    own::effect().map_or(0, |f| f(world, whose, how))
+}
+/// Where that effect's name stands, if a pool is kept for data it no longer has.
+fn kept_for_old_data(world: u64, whose: u64) -> Option<u64> {
+    #[repr(C)]
+    struct Places(u64, u64);
+    // SAFETY: the engine's world of particles and a resource it is told to show, on its main thread; the list of kept pools under the engine's own lock.
+    unsafe {
+        let resource: u64 = rd(whose + 0x28);
+        // (Nothing kept: what a frame meets nearly always. The nameless resource has no name of its own.)
+        if rd::<u64>(world + 0x104b8) == rd::<u64>(world + 0x104c0) || resource == 0 || rd::<u64>(resource + 0x78) == 0 {
+            return None;
+        }
+        let name = resource + 0x70;
+        let object: u64 = rd(resource + 0x20);
+        // The data of the first emitter, as a pool made now would have it.
+        let first = match object {
+            0 => 0,
+            o => {
+                let l: u64 = rd(o + 0x60);
+                l + 0x74 + rd::<i32>(l + 0x74) as i64 as u64
+            }
+        };
+        let place = [c"particles".as_ptr() as u64, c"sotc".as_ptr() as u64, line!() as u64];
+        engine::<extern "sysv64" fn(u64, u64)>(LOCK)(world + 0x10558, place.as_ptr() as u64);
+        let at = engine::<extern "sysv64" fn(u64, u64, u64) -> Places>(OF_NAME)(rd(world + 0x104b8), rd(world + 0x104c0), name);
+        let old = (at.0..at.1).step_by(0x30).any(|e| {
+            let pool: u64 = rd(e + 0x28);
+            rd::<u32>(pool + 0x68) > 0 && rd::<u64>(rd::<u64>(pool + 0x170) + 0x10) != first
+        });
+        engine::<extern "sysv64" fn(u64)>(UNLOCK)(world + 0x10558);
+        old.then_some(name)
+    }
 }
 
 /// The next resource to load has been picked, on the engine's loading thread.

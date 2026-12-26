@@ -531,6 +531,11 @@ fn command(line: &str) {
         "blows" => blows::command(&parts.by_ref().collect::<Vec<_>>()),
         // `clocks`: the game's clocks and who changes how fast they go (`bytime`).
         "clocks" => bytime::clocks(parts.next()),
+        // `wet SECONDS`: how wet Wander and Agro are, twice a second of the game's time.
+        "wet" => {
+            bytime::wet(parts.next().and_then(|v| v.parse().ok()).unwrap_or(30.0));
+            Ok(())
+        }
         // `points [aim N]`: a colossus's points; the next arrow goes to one of them (`points`).
         "points" => points::command(&parts.by_ref().collect::<Vec<_>>()),
         // `ask on|off|try`: the player is asked in a test run too, or a question to try (`ask`).
@@ -648,6 +653,11 @@ fn command(line: &str) {
             let first = parts.next().unwrap_or("");
             let mut n = || parts.next().and_then(|v| v.parse::<i64>().ok());
             match (first.parse::<i64>().ok(), n(), n()) {
+                // (mouse turns <n> <dx>: so many counts in every n-th frame of the game's, as from a mouse that tells its way less often than there are frames; 0: no more.)
+                (None, Some(n), dx) if first == "turns" => {
+                    bytime::mouse_turns(n.max(0) as u32, dx.unwrap_or(0) as i32);
+                    Ok(())
+                }
                 (None, steps, _) if first == "tell" => {
                     mouse::tell(steps.unwrap_or(200) as i32);
                     Ok(())

@@ -312,6 +312,15 @@ pub fn inject_mouse(dx: i64, dy: i64, ms: u64) {
     });
 }
 
+/// The same in one piece (`mouse turns`).
+pub fn told_mouse(dx: i64, dy: i64) {
+    INJECTED_UNTIL.store(crate::log::elapsed_ms() as i64 + 500, Ordering::Relaxed);
+    if (dx, dy) != (0, 0) && !crate::input::mouse_motion(dx, dy) {
+        MOUSE_DX.fetch_add(dx, Ordering::Relaxed);
+        MOUSE_DY.fetch_add(dy, Ordering::Relaxed);
+    }
+}
+
 /// Mouse input is live: captured, or injected motion pending.
 pub fn mouse_live() -> bool {
     CAPTURED.load(Ordering::Relaxed) || crate::log::elapsed_ms() as i64 <= INJECTED_UNTIL.load(Ordering::Relaxed)

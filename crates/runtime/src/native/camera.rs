@@ -20,7 +20,8 @@
 //! **The blur of what moves** (0xb5b10, 0xb50c0) is as long as the camera is fast from the picture before to this one. There are movements the game
 //! makes at a stroke: a rock pushes the camera, its eye is 30 cm further in the next picture. On the console that takes a frame of 33 ms; in one of 6
 //! the camera is five times as fast, and that single picture was smeared as a whole, five times as far. So a picture's blur is no longer than the
-//! camera's way over the last 1/30 s makes it (`seen`).
+//! camera's way over the last 1/30 s makes it (`seen`). And while the mouse turns the view it is no shorter either: a mouse that tells its way 125
+//! times a second says nothing in every second frame of 250, and those were sharp between blurred ones (`Lack`; `hops`).
 //!
 //! **How far it stands off** (0x7c24a0) is the player's to say, too (`camera_distance`): the ways it follows in (on foot, riding, climbing, ...) are records of
 //! the game's data, a name first, the distance at +0x1A8, which all that needs it reads through that one function, before rocks push the eye nearer.
@@ -205,20 +206,28 @@ static PATH: Mutex<Path> = Mutex::new(Path { last: None, ways: VecDeque::new() }
 static SHARE: AtomicU32 = AtomicU32::new(0x3F80_0000);
 
 impl Path {
-    /// The camera of a new frame, so long after the one before: how fast it was over the last 1/30 s against how fast in this frame, 1 at most.
-    fn on(&mut self, now: &Rows, step: f32) -> f32 {
-        let Some(was) = self.last.replace(*now) else { return 1.0 };
+    /// The camera of a new frame, so long after the one before: how fast it was over the last 1/30 s against how fast in this frame, 1 at most; and what that share of this frame's
+    /// way lacks to the way it went in so long a frame on average.
+    fn on(&mut self, now: &Rows, step: f32) -> (f32, [f32; 6]) {
+        const NONE: (f32, [f32; 6]) = (1.0, [0.0; 6]);
+        let Some(was) = self.last.replace(*now) else { return NONE };
         if !(step > 1e-4) {
-            return 1.0;
+            return NONE;
         }
         // (How it turned about its own three ways, and where it went.)
         let turned = |a: usize, b: usize| (0..3).map(|r| was[r][a] * now[r][b] - was[r][b] * now[r][a]).sum::<f32>() * 0.5;
         let way = [turned(1, 2), turned(2, 0), turned(0, 1), (now[0][3] - was[0][3]) * OFF, (now[1][3] - was[1][3]) * OFF, (now[2][3] - was[2][3]) * OFF];
         self.ways.push_front((way, step));
         let (mut sum, mut time, mut n) = ([0f32; 6], 0f32, 0);
+        // (How fast it was on average, what lies in the middle of that time counting most: how many of a mouse's reports fall into it makes no difference then.)
+        let (mut mean, mut counted) = ([0f32; 6], 0f32);
+        let up_to = |t: f32| if t < 0.5 { 2.0 * t * t } else { 1.0 - 2.0 * (1.0 - t) * (1.0 - t) };
         for (w, s) in &self.ways {
             let part = ((CONSOLE - time) / s).min(1.0);
             sum.iter_mut().zip(w).for_each(|(a, b)| *a += b * part);
+            let counts = up_to(((time + s * part) / CONSOLE).min(1.0)) - up_to(time / CONSOLE);
+            mean.iter_mut().zip(w).for_each(|(a, b)| *a += b / s * counts);
+            counted += counts;
             (time, n) = (time + s * part, n + 1);
             if time >= CONSOLE * 0.9999 {
                 break;
@@ -227,14 +236,46 @@ impl Path {
         self.ways.truncate(n);
         let long = |v: &[f32; 6]| v.iter().map(|x| x * x).sum::<f32>().sqrt();
         let fast = long(&way) / step;
-        if fast > 1e-5 { (long(&sum) / time / fast).clamp(0.0, 1.0) } else { 1.0 }
+        let share = if fast > 1e-5 { (long(&sum) / time / fast).clamp(0.0, 1.0) } else { 1.0 };
+        // (A cut among them, or somebody put elsewhere: no way at all.)
+        let leapt = self.ways.iter().any(|(w, _)| long(w) > 0.6);
+        (share, if leapt { [0.0; 6] } else { std::array::from_fn(|k| mean[k] / counted.max(1e-3) * step - share * way[k]) })
     }
 }
 
-/// The frame's camera is known, and the scene's step it came after.
-pub fn seen(now: &Rows, step: f32) {
+/// What a frame's blur lacks of the camera's way while the mouse turns the view.
+#[derive(Clone, Copy, Default)]
+pub struct Lack {
+    /// How far it turned less than on average (radians about its own right, up and ahead), and went (metres along them).
+    pub turn: [f32; 3],
+    pub way: [f32; 3],
+    /// The projection's first two scales.
+    pub sees: [f32; 2],
+}
+static LACK: Mutex<Option<Lack>> = Mutex::new(None);
+pub fn lack() -> Option<Lack> {
+    *LACK.lock()
+}
+/// The mouse has turned the view since the last frame.
+pub static BY_MOUSE: AtomicBool = AtomicBool::new(false);
+
+/// The frame's camera is known, the scene's step it came after, and its lens.
+pub fn seen(now: &Rows, step: f32, sees: [f32; 2]) {
+    /// How long ago the mouse last turned it.
+    static SINCE: Mutex<f32> = Mutex::new(1.0);
     *STANDS.lock() = *now;
-    let share = PATH.lock().on(now, step);
+    let (share, lacks) = PATH.lock().on(now, step);
+    let since = {
+        let mut s = SINCE.lock();
+        *s = if BY_MOUSE.swap(false, Relaxed) { 0.0 } else { (*s + step).min(1.0) };
+        *s
+    };
+    let some = since < CONSOLE && EVEN.load(Relaxed) && lacks.iter().all(|x| x.is_finite()) && lacks.iter().any(|x| x.abs() > 1e-5);
+    *LACK.lock() = some.then(|| Lack {
+        turn: [0, 1, 2].map(|k| -lacks[k]),
+        way: std::array::from_fn(|c| (0..3).map(|r| now[r][c] * lacks[3 + r]).sum::<f32>() / OFF),
+        sees,
+    });
     SHARE.store(if EVEN.load(Relaxed) && share.is_finite() { share } else { 1.0 }.to_bits(), Relaxed);
 }
 
@@ -261,7 +302,7 @@ fn with_share(context: u64, make: impl FnOnce()) {
     unsafe {
         let set: u64 = rd(context + 0x48);
         let kept: [f32; 2] = rd(set + 0x398);
-        super::hops::told(rd(rd::<u64>(context + 0x10) + 0xd48), (kept[0] + (kept[1] - kept[0]) * rd::<f32>(set + 0x394)) * 0.5 * share.min(1.0));
+        super::hops::told(rd(rd::<u64>(context + 0x10) + 0xd48), (kept[0] + (kept[1] - kept[0]) * rd::<f32>(set + 0x394)) * 0.5, share.min(1.0));
         if share >= 0.999 {
             return make();
         }
@@ -382,4 +423,40 @@ extern "sysv64" fn drag(step: f32, at: u64, view: u64, camera: u64) -> u64 {
         }
     }
     own::drag().map_or(0, |f| f(step, at, view, camera))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A camera turned by so much about what is up, so far to the right.
+    fn at(turn: f32, right: f32) -> Rows {
+        let (s, c) = turn.sin_cos();
+        [[c, 0.0, s, right], [0.0, 1.0, 0.0, 0.0], [-s, 0.0, c, 0.0]]
+    }
+
+    #[test]
+    fn a_mouse_that_reports_less_often_than_there_are_frames_blurs_them_alike() {
+        // (125 times a second, at 250 and at 375 frames.)
+        for (step, every) in [(0.004, 2), (1.0 / 375.0, 3)] {
+            let mut p = Path { last: None, ways: VecDeque::new() };
+            let mut turn = 0.0;
+            for k in 0..80 {
+                turn += if k % every == 0 { 0.007 * every as f32 } else { 0.0 };
+                let (share, lacks) = p.on(&at(turn, 0.0), step);
+                if k >= 20 {
+                    let blurred = share * p.ways[0].0[1] + lacks[1];
+                    assert!((blurred.abs() / 0.007 - 1.0).abs() < 0.03, "{blurred} in frame {k} of {every}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn somebody_put_elsewhere_blurs_nothing() {
+        let mut p = Path { last: None, ways: VecDeque::new() };
+        p.on(&at(0.0, 0.0), 0.004);
+        p.on(&at(0.0, 40.0), 0.004);
+        assert_eq!(p.on(&at(0.0, 40.0), 0.004).1, [0.0; 6]);
+    }
 }

@@ -263,7 +263,8 @@ extern "sysv64" fn look(a: u64, context: u64, projection: u64) {
         let (v, scene): ([f32; 12], u64) = unsafe { (rd(projection - VIEW_PROJECTION + 0x94), rd(context + 0x10)) };
         let (time, steps): (f64, [f32; 2]) = unsafe { (rd(scene + 0xD68), [rd(scene + 0xD48), rd(scene + 0xD50)]) };
         let camera: Rows = std::array::from_fn(|r| [v[r], v[3 + r], -v[6 + r], v[9 + r]]);
-        super::camera::seen(&camera, steps[0]);
+        // SAFETY: as above.
+        super::camera::seen(&camera, steps[0], unsafe { [rd(projection), rd(projection + 20)] });
         if super::watching::on() {
             super::watching::newest(super::watching::Newest { camera, time, steps });
         }

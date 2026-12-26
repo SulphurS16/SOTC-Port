@@ -175,6 +175,9 @@ extern "sysv64" fn integrate(x: f32, y: f32, a: f32, b: f32, c: f32, d: f32, e: 
     if let Some(own) = own::integrator() {
         (own as Step)(x, y, a, b, c, d, e, f, who, s, t, u);
     }
+    if turn != [0; 2] {
+        crate::native::camera::BY_MOUSE.store(true, Ordering::Relaxed);
+    }
     if turn != [0; 2] && who != CAMERA.load(Ordering::Relaxed) {
         // SAFETY: as above.
         let is = unsafe { [rd::<f32>(who + YAW), rd::<f32>(who + PITCH)] };
