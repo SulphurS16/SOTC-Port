@@ -46,6 +46,10 @@ impl Formats {
     pub fn is_empty(&self) -> bool {
         self.words.is_empty()
     }
+    /// Where they lie, in the constants' order: the register that names the first table, where in it the second's address is, where in that one the word. None where one lies otherwise.
+    pub fn places(&self) -> Option<&[(u8, u32, u32)]> {
+        (self.quick.len() == self.words.len()).then_some(&self.quick)
+    }
 
     /// The formats as a draw's registers lead to them; `ANY_FORMAT` for one that can't be read or that says nothing (yet).
     #[inline]

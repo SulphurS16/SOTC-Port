@@ -340,6 +340,26 @@ impl Module {
         self.bytes.get(off..off + p.p_filesz as usize)
     }
 
+    /// Where the module's functions begin, in order: by the table it holds for unwinding (`.eh_frame_hdr`), which names all but some small ones. Empty: it has none of the usual form.
+    pub fn functions(&self) -> Vec<u64> {
+        let read = || -> Option<Vec<u64>> {
+            let h = self.find_phdr(PT_GNU_EH_FRAME)?;
+            let (at, n) = (self.phdrs[h].p_vaddr, self.phdrs[h].p_filesz as usize);
+            // (It lies in the code's segment.)
+            let k = self.phdrs.iter().position(|p| p.p_type == PT_LOAD && (p.p_vaddr..p.p_vaddr + p.p_filesz).contains(&at))?;
+            let from = (at - self.phdrs[k].p_vaddr) as usize;
+            let t = self.segment_data(k)?.get(from..from + n)?;
+            let word = |i: usize| Some(i32::from_le_bytes(t.get(i..i + 4)?.try_into().ok()?));
+            // (Version 1; how its three kinds of numbers are written: from where they stand, as they are, from the table's beginning.)
+            if t.get(..4)? != [1, 0x1B, 0x03, 0x3B] {
+                return None;
+            }
+            let mut l = (0..word(8)? as u32 as usize).map(|i| Some(at.wrapping_add_signed(word(12 + 8 * i)? as i64))).collect::<Option<Vec<u64>>>()?;
+            l.sort_unstable();
+            Some(l)
+        };
+        read().unwrap_or_default()
+    }
     pub fn find_phdr(&self, p_type: u32) -> Option<usize> {
         self.phdrs.iter().position(|p| p.p_type == p_type)
     }

@@ -2,13 +2,14 @@
 //! there. What is wrong is said in a short line for each part (`words` has them in other languages).
 //!
 //! The game was sold as five: their numbers stand in its program, which is one for all of them (0x52ec10; a line in `gameversion.txt` says whose it is: `+titleskuid=SCEE`). Only the
-//! European one could ever be tried here. So a copy is told by its program, not by its number, and the archives of the others are held against their own tables, since nobody here knows how
-//! long they are. (Finding update and add-ons: after another port, its `crates/config/src/game.rs` of 2026-12-26.)
+//! European one could ever be tried here. So a copy is told by its program, not by its number, and its archives are held against their own tables. No sum or list of the game's files comes with
+//! the port (the owner, 2026-12-26). (Finding update and add-ons: after another port, its `crates/config/src/game.rs` of 2026-12-26.)
 
 use crate::sfo;
 use sha2::{Digest, Sha256};
-use std::io::Read;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
 
 /// The release the port was made with.
 pub const TITLE_ID: &str = "CUSA08809";
@@ -41,28 +42,26 @@ enum What {
 }
 struct Want {
     path: &'static str,
-    /// In the European release: how long, and SHA-256 of the whole file; of the program: of what it loads, whatever it is wrapped in.
-    bytes: u64,
-    sum: &'static str,
     what: What,
 }
-const fn want(path: &'static str, bytes: u64, sum: &'static str, what: What) -> Want {
-    Want { path, bytes, sum, what }
+const fn want(path: &'static str, what: What) -> Want {
+    Want { path, what }
 }
-#[rustfmt::skip]
+/// The files the port looks for. (No sum of any of them stands here: what a copy lacks is told by the copy itself. The program is held against where the port knows its functions to be,
+/// `places`, the archives against their own tables, and read whole each of their packed pieces has a sum of its own.)
 const WANTS: [Want; 12] = [
-    want("eboot.bin", 65_314_052, "", What::Program),
-    want("pakN.psarc", 12_838_532_222, "", What::Data),
-    want("pak0.psarc", 364_098_725, "", What::Data),
-    want("pak1.psarc", 464_260_479, "", What::Data),
-    want("pak2.psarc", 16_557_548, "", What::Data),
-    want("pak3.psarc", 720_294_074, "", What::Data),
-    want("cachedfiles.psarc", 37_274_125, "", What::Data),
-    want("CommandLineArgs.txt", 28, "", What::Small),
-    want("gameversion.txt", 66, "", What::Small),
-    want("misc/GameCommandLineArgs.txt", 425, "", What::Small),
-    want("coredata/enginesupport/DefaultCmdLineArgs.txt", 1269, "", What::Small),
-    want("sce_sys/trophy/trophy00.trp", 7_653_472, "", What::Trophies),
+    want("eboot.bin", What::Program),
+    want("pakN.psarc", What::Data),
+    want("pak0.psarc", What::Data),
+    want("pak1.psarc", What::Data),
+    want("pak2.psarc", What::Data),
+    want("pak3.psarc", What::Data),
+    want("cachedfiles.psarc", What::Data),
+    want("CommandLineArgs.txt", What::Small),
+    want("gameversion.txt", What::Small),
+    want("misc/GameCommandLineArgs.txt", What::Small),
+    want("coredata/enginesupport/DefaultCmdLineArgs.txt", What::Small),
+    want("sce_sys/trophy/trophy00.trp", What::Trophies),
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -238,61 +237,96 @@ pub fn add_on_name(name: &str) -> &'static str {
 
 /// What a program of the game's is to the port.
 enum Seen {
-    /// The SHA-256 of what it loads: its segments' bytes one after the other.
-    Sum(String),
+    /// Laid out as the one the port was made with (`places`).
+    Known,
+    /// Another one.
+    New,
     Encrypted,
     Damaged,
 }
-fn program(path: &Path) -> Seen {
-    let Ok(bytes) = std::fs::read(path) else { return Seen::Damaged };
-    let Ok(m) = sce_elf::Module::parse(bytes) else { return Seen::Damaged };
+fn read_program(path: &Path) -> Result<sce_elf::Module, Seen> {
+    let m = std::fs::read(path).ok().and_then(|b| sce_elf::Module::parse(b).ok()).ok_or(Seen::Damaged)?;
     if m.self_entries.iter().any(|e| e.is_encrypted() || e.is_compressed()) {
-        return Seen::Encrypted;
+        return Err(Seen::Encrypted);
     }
-    let mut h = Sha256::new();
-    for (i, p) in m.phdrs.iter().enumerate() {
-        // (What is loaded: code, constants, data.)
-        if (p.p_type == 1 || p.p_type == 0x6100_0010) && p.p_filesz > 0 {
-            let Some(d) = m.segment_data(i) else { return Seen::Damaged };
-            h.update(d);
-        }
+    // (What is loaded: code, constants, data. All of it has to be there.)
+    if loaded(&m).any(|i| m.segment_data(i).is_none()) {
+        return Err(Seen::Damaged);
     }
-    Seen::Sum(hex(&h.finalize()))
+    Ok(m)
+}
+fn loaded(m: &sce_elf::Module) -> impl Iterator<Item = usize> + '_ {
+    m.phdrs.iter().enumerate().filter(|(_, p)| (p.p_type == 1 || p.p_type == 0x6100_0010) && p.p_filesz > 0).map(|x| x.0)
+}
+fn program(path: &Path) -> Seen {
+    match read_program(path) {
+        Ok(m) if crate::places::check(&m).is_ok() => Seen::Known,
+        Ok(_) => Seen::New,
+        Err(e) => e,
+    }
 }
 fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
-/// By what a program is told from another: the first sixteen signs of its sum, for the log. None: it can't be read.
+/// By what one program is told from another in a log: the first sixteen signs of the SHA-256 of what it loads, whatever it is wrapped in. None: it can't be read.
 pub fn fingerprint(path: &Path) -> Option<String> {
-    match program(path) {
-        Seen::Sum(s) => Some(s[..16].to_string()),
-        _ => None,
-    }
-}
-/// Whether it is the program the port was made with.
-pub fn is_known(fingerprint: &str) -> bool {
-    WANTS[0].sum.starts_with(fingerprint) && fingerprint.len() == 16
+    let m = read_program(path).ok()?;
+    let mut h = Sha256::new();
+    loaded(&m).for_each(|i| h.update(m.segment_data(i).unwrap_or_default()));
+    Some(hex(&h.finalize())[..16].to_string())
 }
 
+/// An archive's own table.
+fn table(path: &Path) -> Option<bpdata::psarc::Toc> {
+    let mut f = std::fs::File::open(path).ok()?;
+    let mut head = vec![0u8; bpdata::psarc::HEADER];
+    f.read_exact(&mut head).ok()?;
+    let long = bpdata::psarc::Toc::table_len(&head).ok().filter(|n| (32..1 << 28).contains(n))?;
+    head.resize(long as usize, 0);
+    f.read_exact(&mut head[32..]).ok()?;
+    bpdata::psarc::Toc::parse(&head).ok()
+}
 /// Whether an archive is as long as its own table says.
 fn is_whole(path: &Path, long: u64) -> bool {
-    let read = || -> Option<bool> {
-        let mut f = std::fs::File::open(path).ok()?;
-        let mut head = vec![0u8; bpdata::psarc::HEADER];
-        f.read_exact(&mut head).ok()?;
-        let table = bpdata::psarc::Toc::table_len(&head).ok().filter(|n| (32..1 << 28).contains(n))?;
-        head.resize(table as usize, 0);
-        f.read_exact(&mut head[32..]).ok()?;
-        Some(bpdata::psarc::Toc::parse(&head).ok()?.length()? == long)
+    table(path).and_then(|t| t.length()) == Some(long)
+}
+/// Reads everything in an archive and unpacks what is packed, whose pieces each have a sum of their own; `told` hears how much more was read, and ends it by false. Ok(false): something in it
+/// can't be read or doesn't unpack; None: it was ended.
+fn reads(path: &Path, told: &(dyn Fn(u64) -> bool + Sync)) -> Option<bool> {
+    let Some(t) = table(path) else { return Some(false) };
+    let (next, bad, ended) = (AtomicUsize::new(0), AtomicBool::new(false), AtomicBool::new(false));
+    let one = || {
+        let Ok(mut f) = std::fs::File::open(path) else { return bad.store(true, Relaxed) };
+        loop {
+            let i = next.fetch_add(1, Relaxed);
+            if i >= t.entries.len() || bad.load(Relaxed) || ended.load(Relaxed) {
+                return;
+            }
+            let mut read = |at: u64, n: usize| {
+                let mut b = vec![0u8; n];
+                f.seek(SeekFrom::Start(at))?;
+                f.read_exact(&mut b)?;
+                if !told(n as u64) {
+                    ended.store(true, Relaxed);
+                    return Err(std::io::ErrorKind::Interrupted.into());
+                }
+                Ok(b)
+            };
+            if t.checks(i, &mut read).is_err() && !ended.load(Relaxed) {
+                bad.store(true, Relaxed);
+            }
+        }
     };
-    read().unwrap_or(false)
+    // (A few at a time: a quick disk has more to give than one, unpacking takes a processor each.)
+    std::thread::scope(|s| (0..4).for_each(|_| drop(s.spawn(one))));
+    (!ended.load(Relaxed)).then(|| !bad.load(Relaxed))
 }
 
 /// How far `check` is: bytes read of so many; false ends it.
-pub type Told<'a> = &'a dyn Fn(u64, u64) -> bool;
+pub type Told<'a> = &'a (dyn Fn(u64, u64) -> bool + Sync);
 
-/// Looks at the game in the folder the player chose (and its update beside it). Quick: what is there, how long, whether the program is the right one. With `whole` every file is read, and
-/// compared where it is one of the European release's.
+/// Looks at the game in the folder the player chose (and its update beside it). Quick: what is there, how long, whether the program is the right one. With `whole` every archive is read and
+/// unpacked too.
 pub fn check(dir: &Path, whole: Option<Told>) -> Vec<Part> {
     let dirs = find(dir);
     let Some(first) = dirs.first() else {
@@ -302,7 +336,7 @@ pub fn check(dir: &Path, whole: Option<Told>) -> Vec<Part> {
     // (The update's files count before the game's.)
     let there = |p: &str| dirs.iter().map(|d| d.join(p)).find(|p| p.is_file());
     let seen = there("eboot.bin").map(|p| program(&p));
-    let known = matches!(&seen, Some(Seen::Sum(s)) if s == WANTS[0].sum);
+    let known = matches!(&seen, Some(Seen::Known));
     let ours = t.id == TITLE_ID || t.id.is_empty();
     let sure = !UNSURE.contains(&t.id.as_str());
     let updated = dirs.iter().any(|d| is_update(d, &title(d)));
@@ -322,7 +356,7 @@ pub fn check(dir: &Path, whole: Option<Told>) -> Vec<Part> {
     });
     let sizes: Vec<u64> = WANTS.iter().map(|w| there(w.path).and_then(|p| std::fs::metadata(p).ok()).map_or(0, |m| m.len())).collect();
     let all: u64 = WANTS.iter().zip(&sizes).filter(|(w, _)| w.what == What::Data).map(|(_, n)| n).sum();
-    let mut read = 0u64;
+    let read = AtomicU64::new(0);
     for (w, &long) in WANTS.iter().zip(&sizes) {
         let damaged = || part(w.path, State::Wrong, format!("{} is damaged. Copy it again.", w.path));
         let p = match (w.what, there(w.path)) {
@@ -333,23 +367,23 @@ pub fn check(dir: &Path, whole: Option<Told>) -> Vec<Part> {
             (What::Program, Some(_)) => match seen.as_ref().unwrap_or(&Seen::Damaged) {
                 Seen::Damaged => damaged(),
                 Seen::Encrypted => part(w.path, State::Wrong, format!("{} is still encrypted. The port needs decrypted files.", w.path)),
-                Seen::Sum(_) if known => part(w.path, State::Right, ""),
-                // (Whether the port can play it shows as it starts: every place it changes is looked at first.)
-                Seen::Sum(_) if !ours => part(w.path, State::Odd, format!("The program of {} is new to the port and may not start.", t.id)),
-                Seen::Sum(_) => part(w.path, State::Wrong, format!("{} is from another version, or was changed.", w.path)),
+                Seen::Known => part(w.path, State::Right, ""),
+                // (Its start is refused as well, with a word, `places`.)
+                Seen::New if !ours => part(w.path, State::Odd, format!("The program of {} is new to the port and may not start.", t.id)),
+                Seen::New => part(w.path, State::Wrong, format!("{} is from another version, or was changed.", w.path)),
             },
             (What::Small | What::Trophies, Some(_)) => part(w.path, State::Right, ""),
             (What::Data, Some(path)) => {
-                let same = long == w.bytes;
-                let mut p = if same || is_whole(&path, long) { part(w.path, State::Right, "") } else { damaged() };
+                let before = read.load(Relaxed);
+                let mut p = if is_whole(&path, long) { part(w.path, State::Right, "") } else { damaged() };
                 if let Some(told) = whole.filter(|_| p.state == State::Right) {
-                    match sum(&path, &mut |n| told((read + n).min(all), all)) {
-                        Ok(Some(s)) if s == w.sum || !same || !ours => {}
-                        Ok(None) => return l,
-                        _ => p = damaged(),
+                    match reads(&path, &|n| told((read.fetch_add(n, Relaxed) + n).min(all), all)) {
+                        Some(true) => {}
+                        Some(false) => p = damaged(),
+                        None => return l,
                     }
                 }
-                read += long;
+                read.store(before + long, Relaxed);
                 p
             }
         };
@@ -485,7 +519,17 @@ mod tests {
         assert_eq!((code(&l), problems(&l)), (crate::exit::GAME_VERSION, vec!["This is Another port (CUSA03627), another game.".to_string()]));
     }
 
-    /// An archive is held against its own table where it isn't as long as Europe's.
+    /// Four bytes as zlib keeps them unpacked: its head, one stored piece, its sum.
+    fn miniz(b: &[u8; 4]) -> Vec<u8> {
+        let (mut x, mut y) = (1u32, 0u32);
+        for c in b {
+            x = (x + *c as u32) % 65521;
+            y = (y + x) % 65521;
+        }
+        [&[0x78, 0x01, 1, 4, 0, 0xFB, 0xFF][..], b, &(y << 16 | x).to_be_bytes()].concat()
+    }
+
+    /// An archive is held against its own table.
     #[test]
     fn archives_by_their_own_table() {
         let d = Folder::new("archives");
@@ -504,6 +548,16 @@ mod tests {
         assert!(is_whole(&p, a.len() as u64));
         assert!(!is_whole(&d.put("pak1.psarc", &a[..a.len() - 1]), a.len() as u64 - 1));
         assert!(!is_whole(&d.put("pak2.psarc", b"nothing"), 7));
+        // Read whole: the second block is packed, and this one isn't what a packer makes.
+        assert_eq!(reads(&p, &|_| true), Some(false));
+        assert_eq!(reads(&p, &|_| false), None);
+        let mut packed = miniz(b"four");
+        a.truncate(66 + 65_536);
+        a[62..66].copy_from_slice(&[0, 0, 0, packed.len() as u8]);
+        a.append(&mut packed);
+        let p = d.put("pak3.psarc", &a);
+        assert!(is_whole(&p, a.len() as u64));
+        assert_eq!(reads(&p, &|_| true), Some(true));
     }
 
     /// Add-ons are known by what they say of themselves, by their folder's name, or as the packages they were bought as.
@@ -533,9 +587,6 @@ mod tests {
     fn prepared_copy() {
         let d = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../local/game/CUSA08809");
         println!("{}", fingerprint(&d.join("eboot.bin")).unwrap_or_default());
-        for w in WANTS.iter().filter(|w| w.what == What::Data) {
-            println!("{}: {}", w.path, is_whole(&d.join(w.path), w.bytes));
-        }
         for p in check(&d, None) {
             println!("{:?} {} {}", p.state, p.name, p.says);
         }

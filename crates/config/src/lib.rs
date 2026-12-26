@@ -12,6 +12,7 @@ pub mod files;
 pub mod game;
 pub mod kv;
 pub mod paths;
+pub mod places;
 pub mod presets;
 pub mod saves;
 pub mod settings;

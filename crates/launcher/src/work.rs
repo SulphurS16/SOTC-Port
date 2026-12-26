@@ -88,12 +88,12 @@ impl Work {
         self.stop.store(false, Relaxed);
         let stop = self.stop.clone();
         self.on(move |t| {
-            let last = std::cell::Cell::new(-1.0f32);
+            // (Several threads read: each hundredth is told once, by whoever comes to it.)
+            let last = std::sync::atomic::AtomicU64::new(u64::MAX);
             let told = |n: u64, of: u64| {
-                let part = n as f32 / of.max(1) as f32;
-                if part - last.get() >= 0.01 {
-                    last.set(part);
-                    t.tell(Told::Reading(part));
+                let part = n * 100 / of.max(1);
+                if last.fetch_update(Relaxed, Relaxed, |l| (l == u64::MAX || part > l).then_some(part)).is_ok() {
+                    t.tell(Told::Reading(part as f32 / 100.0));
                 }
                 !stop.load(Relaxed)
             };

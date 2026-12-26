@@ -167,6 +167,26 @@ impl Toc {
         Ok(out)
     }
 
+    /// Reads entry i and unpacks its packed blocks, keeping nothing: Err: one can't be read, or isn't what its own sum says.
+    pub fn checks(&self, i: usize, read: &mut dyn FnMut(u64, usize) -> std::io::Result<Vec<u8>>) -> Result<(), String> {
+        let e = self.entry(i);
+        let (mut at, block) = (e.offset, self.block_size as u64);
+        for k in 0..e.size.div_ceil(block) {
+            let open = (e.size - k * block).min(block) as usize;
+            let z = *self.zsizes.get(e.block as usize + k as usize).ok_or("past the table")? as usize;
+            let z = if z == 0 { self.block_size } else { z };
+            let d = read(at, z).map_err(|e| e.to_string())?;
+            if z != open && z != self.block_size {
+                let n = miniz_oxide::inflate::decompress_to_vec_zlib(&d).map_err(|e| format!("block {k}: {e:?}"))?.len();
+                if n != open {
+                    return Err(format!("block {k} unpacks to {n} bytes, not {open}"));
+                }
+            }
+            at += z as u64;
+        }
+        Ok(())
+    }
+
     /// The archive with entries replaced (index, new contents), for an archive of
     /// `file_len` bytes. The new blocks are stored as they are: a full block as 0,
     /// the last one by its length (how the title's archives store theirs).
