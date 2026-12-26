@@ -41,6 +41,8 @@ pub struct Commands {
     images: Vec<vk::ImageMemoryBarrier2<'static>>,
     /// Stages and accesses of memory barriers asked for since the last `barriers`.
     memory: vk::MemoryBarrier2<'static>,
+    /// Something went where the processor reads it.
+    read: bool,
 }
 
 // SAFETY: a recording moves between threads only as a whole.
@@ -153,6 +155,7 @@ fn of(a: Access) -> (vk::PipelineStageFlags2, vk::AccessFlags2, vk::ImageLayout)
         ),
         Access::Build => (S::ACCELERATION_STRUCTURE_BUILD_KHR, A::ACCELERATION_STRUCTURE_READ_KHR | A::ACCELERATION_STRUCTURE_WRITE_KHR | A::SHADER_READ, L::UNDEFINED),
         Access::Trace => (shaders, A::ACCELERATION_STRUCTURE_READ_KHR, L::UNDEFINED),
+        Access::Host => (S::HOST, A::HOST_READ, L::GENERAL),
         Access::All => (S::ALL_COMMANDS, A::MEMORY_READ | A::MEMORY_WRITE, L::GENERAL),
     }
 }
@@ -167,12 +170,18 @@ fn layers(i: &Image, r: &Region, aspect: vk::ImageAspectFlags) -> vk::ImageSubre
 
 /// What a queue that only copies knows of stages and accesses, and one that computes too.
 const COPIES: (vk::PipelineStageFlags2, vk::AccessFlags2) = (
-    vk::PipelineStageFlags2::from_raw(vk::PipelineStageFlags2::ALL_TRANSFER.as_raw() | vk::PipelineStageFlags2::ALL_COMMANDS.as_raw()),
-    vk::AccessFlags2::from_raw(vk::AccessFlags2::TRANSFER_READ.as_raw() | vk::AccessFlags2::TRANSFER_WRITE.as_raw() | vk::AccessFlags2::MEMORY_READ.as_raw() | vk::AccessFlags2::MEMORY_WRITE.as_raw()),
+    vk::PipelineStageFlags2::from_raw(vk::PipelineStageFlags2::ALL_TRANSFER.as_raw() | vk::PipelineStageFlags2::ALL_COMMANDS.as_raw() | vk::PipelineStageFlags2::HOST.as_raw()),
+    vk::AccessFlags2::from_raw(
+        vk::AccessFlags2::TRANSFER_READ.as_raw() | vk::AccessFlags2::TRANSFER_WRITE.as_raw() | vk::AccessFlags2::MEMORY_READ.as_raw() | vk::AccessFlags2::MEMORY_WRITE.as_raw() | vk::AccessFlags2::HOST_READ.as_raw(),
+    ),
 );
 const BESIDE: (vk::PipelineStageFlags2, vk::AccessFlags2) = (
     vk::PipelineStageFlags2::from_raw(
-        vk::PipelineStageFlags2::COMPUTE_SHADER.as_raw() | vk::PipelineStageFlags2::DRAW_INDIRECT.as_raw() | vk::PipelineStageFlags2::ALL_TRANSFER.as_raw() | vk::PipelineStageFlags2::ALL_COMMANDS.as_raw(),
+        vk::PipelineStageFlags2::COMPUTE_SHADER.as_raw()
+            | vk::PipelineStageFlags2::DRAW_INDIRECT.as_raw()
+            | vk::PipelineStageFlags2::ALL_TRANSFER.as_raw()
+            | vk::PipelineStageFlags2::ALL_COMMANDS.as_raw()
+            | vk::PipelineStageFlags2::HOST.as_raw(),
     ),
     vk::AccessFlags2::from_raw(
         vk::AccessFlags2::SHADER_SAMPLED_READ.as_raw()
@@ -244,7 +253,7 @@ impl Gpu {
             }
         };
         let r = Recorder { most: r.most.max(steps), ..r };
-        Ok(Commands { gpu: self, begun: Begun(self, self.garbage.begin()), queue, cmd: r.raw, r: Some(r), images: Vec::new(), memory: Default::default() })
+        Ok(Commands { gpu: self, begun: Begun(self, self.garbage.begin()), queue, cmd: r.raw, r: Some(r), images: Vec::new(), memory: Default::default(), read: false })
     }
 
     /// Recordings that wait to be used, and those the device may still be at.
@@ -478,6 +487,9 @@ impl Gpu {
 
 impl Commands {
     pub fn finish(mut self) -> Submission {
+        if self.read {
+            self.buffers(Access::CopyTo, Access::Host);
+        }
         self.barriers();
         // SAFETY: the recording was begun by `commands`.
         // (**One the driver had no memory for must not be sent**: it may hold work without what that needs, and the card is lost with it (another port, 2026-12-25). Nor may the
@@ -829,6 +841,7 @@ impl Commands {
 
     pub fn copy_buffer(&mut self, from: &Buffer, at: u64, to: &Buffer, offset: u64, size: u64) {
         let r = [vk::BufferCopy { src_offset: at, dst_offset: offset, size }];
+        self.read |= to.read;
         // SAFETY: recording.
         unsafe { self.gpu.dev.cmd_copy_buffer(self.cmd, from.raw, to.raw, &r) };
     }
@@ -841,6 +854,7 @@ impl Commands {
     }
     pub fn copy_from_image(&mut self, from: &Image, r: &Region, to: &Buffer, at: u64, stencil: bool) {
         let c = [self.buffer_image(at, 0, 0, from, r, stencil)];
+        self.read |= to.read;
         // SAFETY: recording.
         unsafe { self.gpu.dev.cmd_copy_image_to_buffer(self.cmd, from.raw, vk::ImageLayout::GENERAL, to.raw, &c) };
     }
@@ -903,6 +917,7 @@ impl Commands {
 
     /// Writes a few words into a buffer, in order with the copies around it.
     pub fn write_buffer(&mut self, b: &Buffer, offset: u64, words: &[u32]) {
+        self.read |= b.read;
         // SAFETY: recording; the words are plain data.
         unsafe { self.gpu.dev.cmd_update_buffer(self.cmd, b.raw, offset, std::slice::from_raw_parts(words.as_ptr() as *const u8, words.len() * 4)) };
     }

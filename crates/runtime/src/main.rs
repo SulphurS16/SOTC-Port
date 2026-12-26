@@ -529,6 +529,8 @@ fn command(line: &str) {
         "pad" => controllers::command(&parts.by_ref().collect::<Vec<_>>()),
         // `blows NAME SECONDS`: what blows, grip and arrows come to, frame by frame (`blows`).
         "blows" => blows::command(&parts.by_ref().collect::<Vec<_>>()),
+        // `clocks`: the game's clocks and who changes how fast they go (`bytime`).
+        "clocks" => bytime::clocks(parts.next()),
         // `points [aim N]`: a colossus's points; the next arrow goes to one of them (`points`).
         "points" => points::command(&parts.by_ref().collect::<Vec<_>>()),
         // `ask on|off|try`: the player is asked in a test run too, or a question to try (`ask`).

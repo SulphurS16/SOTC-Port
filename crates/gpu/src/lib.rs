@@ -185,6 +185,9 @@ pub enum Access {
     Build,
     /// Trees asked by programs.
     Trace,
+    /// Read by the processor, which looks as soon as a mark behind the work is there: named in the barrier before that mark, or the mark can be seen before the work (on the queue for
+    /// compute work alone in 2,911 of 100,000 blocks, by up to 0.9 ms; from another port, whose rare crash came of it). Such a barrier takes an RTX 4090 6 us, not 1.
+    Host,
     /// Everything: a full stop between all that comes before and all that comes after.
     All,
 }

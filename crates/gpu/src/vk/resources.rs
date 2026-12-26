@@ -67,6 +67,8 @@ pub struct Buffer {
     pub size: u64,
     /// Where it lies for programs, which read every buffer by address.
     pub address: u64,
+    /// The processor reads what is copied into it (`Commands::finish`).
+    pub(super) read: bool,
 }
 
 unsafe impl Send for Buffer {}
@@ -428,7 +430,9 @@ impl Gpu {
             };
             err("bind buffer", self.dev.bind_buffer_memory(raw, memory.raw, memory.offset))?;
             let tree = usage.contains(vk::BufferUsageFlags::ACCELERATION_STRUCTURE_STORAGE_KHR);
-            Ok(self.made(raw, memory, size, if tree { "tree" } else { ["device", "upload", "staging", "readback", "direct"][kind as usize] }))
+            let mut b = self.made(raw, memory, size, if tree { "tree" } else { ["device", "upload", "staging", "readback", "direct"][kind as usize] });
+            b.read = kind == Kind::Readback;
+            Ok(b)
         }
     }
 
@@ -436,7 +440,7 @@ impl Gpu {
         // SAFETY: the buffer was made for it.
         let address = unsafe { self.dev.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(raw)) };
         self.fault.made(address, size, what);
-        Buffer { gpu: self, raw, memory, size, address }
+        Buffer { gpu: self, raw, memory, size, address, read: false }
     }
 
     /// Device memory for `size` bytes.

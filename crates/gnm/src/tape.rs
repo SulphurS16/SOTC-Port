@@ -1255,6 +1255,9 @@ impl Frame {
         let made: Vec<parking_lot::Mutex<Option<(Submission, Times)>>> = shares.iter().map(|_| Default::default()).collect();
         let queue = |i: usize| if let Place::Batch(_) = places[i] { Queue::Beside } else { Queue::Main };
         // (How much each share has in it: large and small recordings each take buffers of their kind.)
+        // (What the processor reads of a frame once it knows it done: the water's height, the light on Wander, how wet he is. That it is done doesn't show it that, `Access::Host`; so
+        // the frame's last piece ends by naming it, and each piece of the queue beside the first.)
+        let shown = last.then(|| places.iter().rposition(|p| matches!(p, Place::First(_)))).flatten();
         let steps = |i: usize| shares[i].iter().map(|p| match p { Part::Entries(_, r, _, _) => r.len(), Part::Steps(_, s) => s.len() * 3, _ => 0 }).sum::<usize>();
         core.crew.run(shares.len(), &|i| match core.g.commands_for(queue(i), sorts[i].0 == Comes::Again, steps(i)) {
             Ok(mut c) => {
@@ -1275,6 +1278,9 @@ impl Frame {
                         Part::Wait => wait(&mut c, true),
                         Part::Cut => {}
                     }
+                }
+                if shown == Some(i) || queue(i) == Queue::Beside {
+                    c.buffers(gpu::Access::All, gpu::Access::Host);
                 }
                 *made[i].lock() = Some((c.finish(), times));
             }

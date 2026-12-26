@@ -12,6 +12,61 @@ crate::native::patch::own! {
     input_sample(also): 0x57bd20, fn(u32), input_sample;
     wait_frames(also): 0x7472f0, fn(i32), wait_frames;
     anim_entity(also): 0x6978a0, fn(u64), anim_entity;
+    menu_stop: 0x55ef20, fn(u64, u64), menu_stop;
+}
+
+/// Menus that stop the game by themselves (the settings above the main menu, the image gallery) say "stop" and "go on" in messages that only scripts with a menu open take. Left lying,
+/// they were taken in the middle of the loading after a colossus's end, and "go on" started the clocks the game itself was holding: it counts on them standing still there, lets go of the
+/// motion Wander is in, and crashed (`ENGINE.md`, "The clocks", "When a motion is let go of"). So the clocks go on only if the game doesn't hold them.
+extern "sysv64" fn menu_stop(_hooks: u64, stop: u64) {
+    use crate::native::patch::{base, rd, wr};
+    let b = base();
+    // SAFETY: a word of the message; the game's bits for its own stops (`0x7cdf30`), the world's flag they set (`0x255ab0`).
+    unsafe {
+        let held = rd::<u32>(b + 0x325_deb8) & 0x7fff_ffff != 0;
+        wr(rd::<u64>(b + 0x2df_ce68) + 0x2659, (rd::<u8>(stop) != 0 || held) as u8);
+    }
+}
+
+/// `clocks watch`: said whenever one of the speeds has changed.
+static WATCHED: AtomicU32 = AtomicU32::new(0);
+
+/// The game's seven clocks (control command `clocks [watch]`): how fast each goes, how long its last step was, and who changes its speed in which order: a stop is one of these
+/// changes, and the last one counts (`ENGINE.md`, "The clocks").
+pub fn clocks(p: Option<&str>) -> Result<(), String> {
+    if p == Some("watch") {
+        WATCHED.store(1, Relaxed);
+        return Ok(());
+    }
+    use crate::native::patch::{base, rd};
+    let b = base();
+    // SAFETY: the game's world, once it is there: its scene, the scene's clocks (0x493430, 0x7ce6c0), their speeds at +0, steps at +0x40, the list of changes at +0x20 (0x261230).
+    unsafe {
+        let world: u64 = rd(b + 0x2df_ce68);
+        if world == 0 {
+            return Err("clocks: no world yet".into());
+        }
+        let scene: u64 = rd(rd::<u64>(world + 0x2668) + 8);
+        let t: u64 = rd(scene + 0x20_54e8);
+        if p == Some("changed") {
+            let now = (0..7).fold(1u32, |h, i| (h ^ rd::<u32>(t + i * 4)).wrapping_mul(0x0100_0193)) | 1;
+            if WATCHED.swap(now, Relaxed) == now {
+                return Ok(());
+            }
+        }
+        let seven = |a: u64| (0..7).map(|i| format!("{:.5}", rd::<f32>(a + i * 4))).collect::<Vec<_>>().join(" ");
+        let (stop, wants): (u32, u32) = (rd(b + 0x325_deb8), rd(b + 0x325_debc));
+        let (flag, other): (u8, u32) = (rd(world + 0x2659), rd(world + 0x265c));
+        crate::info!("clocks: speeds {}; steps {}; stopped by {stop:#x} (from the next frame {wants:#x}), the engine told {flag}, {other}", seven(t), seven(t + 0x40));
+        let (mut p, end): (u64, u64) = (rd(t + 0x20), rd(t + 0x28));
+        while p < end {
+            let (which, by): (u32, u64) = (rd(p), rd(p + 8));
+            let how = ["set to", "times", "at most", "at least"].get(rd::<u32>(by) as usize).copied().unwrap_or("?");
+            crate::info!("clocks: {which} {how} {} by {}", rd::<f32>(by + 4), crate::loader::describe_addr(by));
+            p += 16;
+        }
+    }
+    Ok(())
 }
 
 /// A task of the game's that waits n frames (0x7472f0: yields to the scheduler n times) waits as long as n frames last at 60 a second
@@ -34,6 +89,18 @@ extern "sysv64" fn wait_frames(n: i32) {
         k += 1;
     }
 }
+
+/// A cutscene in several parts has gone over to the next, and lets the old one's data go six turns later (0x7c5200: `demo_common`; its call at `PART_OVER` of the function that asks for
+/// that). At sixty frames a second those are a tenth of a second for whoever is late in going over; at 250 they were 24 ms. Above sixty a tenth of a second more passes.
+extern "sysv64" fn part_over(table: u64, part: i32, status: u64) {
+    if last_step() < 0.0165 {
+        wait_frames(6);
+    }
+    // SAFETY: the game's own function, called as it calls it there.
+    unsafe { std::mem::transmute::<u64, extern "sysv64" fn(u64, i32, u64)>(crate::native::patch::base() + LET_GO as u64)(table, part, status) }
+}
+const PART_OVER: u32 = 0x7c57ae;
+const LET_GO: u32 = 0x6af9b0;
 
 /// The step the game took last, as `f32` bits (written by the frame step's detour).
 static TAKEN: AtomicU32 = AtomicU32::new(0);
@@ -170,6 +237,9 @@ pub fn install(p: &mut crate::patch::Patcher) {
         pretend(n as u32);
     }
     crate::native::patch::install(p, &table());
+    if let Err(e) = crate::native::patch::call(p, PART_OVER, LET_GO, part_over as *const () as u64) {
+        crate::warn!("by time: a cutscene's old part goes after six turns, whatever they take: {e}");
+    }
     install_counters(p);
     if crate::tune::get(crate::tune::PHYSICS_STEP) > 0 {
         if let Some(slot) = p.alloc_data(&(1.0f32 / 30.0).to_le_bytes()) {
@@ -266,6 +336,9 @@ impl Even {
 
 /// A frame of the game's begins (`native::frame::wait_frame`): how long its step is.
 pub fn begun() {
+    if WATCHED.load(Relaxed) != 0 {
+        let _ = clocks(Some("changed"));
+    }
     if FIXED.load(Relaxed) {
         let mut t = TURNS.lock();
         if !t.0.is_empty() {

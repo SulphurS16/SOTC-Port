@@ -75,6 +75,8 @@ impl Wishes {
             c.copy_buffer(&self.list, 0, &self.back[k], 0, n);
             c.buffers(Access::CopyFrom, Access::CopyTo);
             c.buffers(Access::CopyTo, Access::CopyTo);
+            // (`newest` takes the list as soon as it finds the number: the processor is named too, or it might find the number first.)
+            c.buffers(Access::CopyTo, Access::Host);
             c.barriers();
             c.write_buffer(&self.back[k], n, &[s.number]);
         }
