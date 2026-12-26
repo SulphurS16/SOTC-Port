@@ -168,9 +168,12 @@ impl Core {
                     // (Draws' arguments may be among what was copied; named once, behind all of it: `Access::Arguments`.)
                     c.buffers(gpu::Access::CopyTo, gpu::Access::Work);
                     c.buffers(gpu::Access::CopyTo, gpu::Access::Arguments);
-                    out.push(c.finish());
+                    out.push(c.finish().apart());
                 }
-                Err(e) => gpu::say(2, &format!("recording uploads: {e}")),
+                Err(e) => {
+                    gpu::say(2, &format!("recording uploads: {e}"));
+                    out.push(gpu::Submission::missing(self.g));
+                }
             }
         }
         let (mut l, lists, kept) = f.finish(self, last);

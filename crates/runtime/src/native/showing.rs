@@ -373,7 +373,8 @@ fn into(chain: &Swapchain, index: usize, picture: &Arc<Image>, entry: u32, betwe
         }
     }
     c.image(to, from, Access::Present);
-    Ok(c.finish())
+    // (`apart`: a frame that couldn't be recorded leaves the picture before it to be shown.)
+    Ok(c.finish().apart())
 }
 
 // --- Each at its moment ----------------------------------------------------------------------------------------------------------

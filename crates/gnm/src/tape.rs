@@ -1278,7 +1278,10 @@ impl Frame {
                 }
                 *made[i].lock() = Some((c.finish(), times));
             }
-            Err(e) => gpu::say(2, &format!("a list can't be recorded: {e}")),
+            Err(e) => {
+                gpu::say(2, &format!("a list can't be recorded: {e}"));
+                *made[i].lock() = Some((Submission::missing(core.g), Times::default()));
+            }
         });
         for (i, (m, p)) in made.into_iter().zip(places).enumerate() {
             let Some((s, t)) = m.into_inner() else { continue };

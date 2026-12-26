@@ -1048,31 +1048,78 @@ fn module_of(addr: u64) -> String {
     }
 }
 
-/// Tells Windows how the stack goes on through the game's code, of which it knows nothing: every function there keeps its caller's frame in rbp, as the console's compiler makes them. When
-/// something faults in a library that code called (the graphics driver, the C library), Windows looks up the stack for whoever handles it; it found no way past the game's code and ended the
-/// program before it asked `last`: without a report in the log, and without a word to the player. `code`: from where to where; the two descriptions lie near the module (`slot`).
-/// (From another port, `crates/sys/src/windows.rs`, 2026-12-26.)
-pub fn follow_through(base: u64, code: (u64, u64), mut slot: impl FnMut(&[u8]) -> Option<u64>) -> bool {
+/// Tells Windows how the stack goes on through the game's code and the port's pieces beside it, of which it knows nothing: every function there keeps its caller's frame in rbp, as the console's
+/// compiler makes them, and a piece of ours was entered from the middle of one. When something faults in a library (the graphics driver, a system's), Windows looks up the stack for whoever
+/// handles it. It found no way past the game's code, asked nobody, and the program was gone: without a report in the log, and without a word to the player. Now the first step out of the
+/// library asks `caught`: here, or in the bridge to a function of the console's system (`hle::sysv`). (That the game's code has to be told of: another port,
+/// `crates/sys/src/windows.rs`, 2026-12-26.)
+pub fn follow_through(p: &mut crate::patch::Patcher, code: (u64, u64)) -> bool {
     use windows_sys::Win32::System::Diagnostics::Debug::{IMAGE_RUNTIME_FUNCTION_ENTRY, RtlAddFunctionTable};
-    // `push rbp`, `mov rbp, rsp`: version 1, four bytes of prologue, two notes, rbp as the frame, then the notes, the last first.
-    const HOW: [u8; 8] = [1, 4, 2, 5, 4, 3, 1, 5 << 4];
     if std::env::var("SOTC_FOLLOW").is_ok_and(|v| v == "0") {
         return false;
     }
-    let Some(how) = slot(&HOW) else { return false };
-    let entry: Vec<u8> = [code.0 - base, code.1 - base, how - base].iter().flat_map(|v| (*v as u32).to_le_bytes()).collect();
-    let Some(at) = slot(&entry) else { return false };
-    // SAFETY: the entry names the code and the note beside it, both less than 4 GB behind the module's beginning; all of it stays for the program's life.
-    unsafe { RtlAddFunctionTable(at as *const IMAGE_RUNTIME_FUNCTION_ENTRY, 1, base) }
+    // (Whom to ask is named by how far behind the module it lies: `mov rax, caught`, `jmp rax`.)
+    let ask: Vec<u8> = [&[0x48, 0xB8][..], &(caught as *const () as u64).to_le_bytes(), &[0xFF, 0xE0]].concat();
+    let (base, pieces) = (p.base, p.trampolines());
+    let Some(ask) = p.emit_trampoline(&ask) else { return false };
+    // Version 1 with a handler; `push rbp`, `mov rbp, rsp`: four bytes of prologue, two notes, rbp as the frame; the notes, the last first; the handler.
+    let how: Vec<u8> = [&[1 | 1 << 3, 4, 2, 5, 4, 3, 1, 5 << 4][..], &((ask - base) as u32).to_le_bytes()].concat();
+    let Some(how) = p.alloc_data(&how) else { return false };
+    let mut l = [code, pieces];
+    l.sort();
+    let entries: Vec<u8> = l.iter().flat_map(|c| [c.0, c.1, how]).flat_map(|v| ((v - base) as u32).to_le_bytes()).collect();
+    let Some(at) = p.alloc_data(&entries) else { return false };
+    // SAFETY: the entries name the code and the note beside it, all less than 4 GB behind the module's beginning; all of it stays for the program's life.
+    unsafe { RtlAddFunctionTable(at as *const IMAGE_RUNTIME_FUNCTION_ENTRY, l.len() as u32, base) }
 }
 
-/// A test (`fault library`): a fault in a system's library that the game's own thread called.
-pub extern "sysv64" fn fault_in_a_library() -> u64 {
-    unsafe extern "C" {
-        fn strlen(s: *const u8) -> usize;
+/// Asked by Windows on its way up the stack: a library let a fault through to the code that called it. What `last` says to it.
+pub unsafe extern "system" fn caught(record: *mut windows_sys::Win32::System::Diagnostics::Debug::EXCEPTION_RECORD, _frame: u64, context: *mut CONTEXT, _dispatcher: u64) -> i32 {
+    const GOES_ON: i32 = 0;
+    const NOT_MINE: i32 = 1;
+    /// (On the way back down to whoever took it: `EXCEPTION_UNWIND`.)
+    const UNWINDING: u32 = 0x66;
+    unsafe {
+        // (What isn't an error is somebody's word to a debugger.)
+        if (*record).ExceptionFlags & UNWINDING != 0 || (*record).ExceptionCode as u32 >> 30 != 3 {
+            return NOT_MINE;
+        }
+        if last(&EXCEPTION_POINTERS { ExceptionRecord: record, ContextRecord: context }) == -1 { GOES_ON } else { NOT_MINE }
     }
-    // SAFETY: none: it is to fault.
-    unsafe { strlen(std::hint::black_box(16 as *const u8)) as u64 }
+}
+
+/// Tests (`fault library|hook|thread`): a fault in a library of the system's (found by name: what the port links is part of the port), called from a function of the console's system, from one
+/// that stands in for the game's own, from a thread of the port's.
+static FAULT: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+pub const FROM_SYSTEM: u8 = 1;
+pub const FROM_HOOK: u8 = 2;
+pub fn fault(from: &str) -> Result<(), String> {
+    match from {
+        "library" => FAULT.store(FROM_SYSTEM, Ordering::SeqCst),
+        "hook" => FAULT.store(FROM_HOOK, Ordering::SeqCst),
+        "thread" => drop(std::thread::Builder::new().name("faulting".into()).spawn(|| {
+            FAULT.store(3, Ordering::SeqCst);
+            fault_if(3)
+        })),
+        _ => return Err("fault library|hook|thread".into()),
+    }
+    Ok(())
+}
+#[inline]
+pub fn fault_if(from: u8) {
+    if FAULT.load(Ordering::Relaxed) == from {
+        fault_in_a_library();
+    }
+}
+#[cold]
+fn fault_in_a_library() {
+    use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
+    crate::warn!("a fault in a library, as asked");
+    // SAFETY: none: it is to fault. (`strlen` as every Windows has it.)
+    unsafe {
+        let Some(f) = GetProcAddress(GetModuleHandleA(c"ntdll.dll".as_ptr() as *const u8), c"strlen".as_ptr() as *const u8) else { return };
+        std::hint::black_box(std::mem::transmute::<unsafe extern "system" fn() -> isize, unsafe extern "C" fn(usize) -> usize>(f)(std::hint::black_box(16)));
+    }
 }
 
 /// What nobody handled, in a library that isn't ours. A thread that was compiling something goes back to where it asked (`gpu::guard`); anything else ends the game with a report and a

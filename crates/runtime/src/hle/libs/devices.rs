@@ -181,6 +181,7 @@ sysv! {
         1
     }
     fn scePadReadState(h: i32, data: *mut PadData) -> i32 {
+        crate::exception::fault_if(crate::exception::FROM_SYSTEM);
         if h != 1 || data.is_null() { return 0x80920003u32 as i32; }
         static FIRST: std::sync::Once = std::sync::Once::new();
         FIRST.call_once(|| crate::info!("scePadReadState: first call (handle {h})"));

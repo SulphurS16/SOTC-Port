@@ -123,6 +123,7 @@ fn factor(of: [f32; 2], step: f32) -> f32 {
 #[allow(clippy::too_many_arguments)]
 extern "sysv64" fn moves(a: f32, b: f32, step: f32, inverse: f32, who: u64, mode: u64, c: u32, d: u32, e: u64, g: u64) {
     let Some(f) = own::moves() else { return };
+    crate::exception::fault_if(crate::exception::FROM_HOOK);
     f(a, b, step, inverse, who, mode, c, d, e, g);
     // SAFETY: the game's character, as the function itself finds it (0x611510): its part for moving at +0x120, there its kind +0x530 (2: the player), whether it holds or stands on something
     // +0x140, the record of what that does +0x220 (speed +0, how hard it is moved +0x30, the same with a sign +0x7C).

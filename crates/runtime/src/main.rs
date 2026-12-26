@@ -916,11 +916,8 @@ fn command(line: &str) {
             *hle::libs::ime_dialog::CONTROL_TEXT.lock() = Some(text);
             Ok(())
         }
-        // `fault library`: a crash as a graphics driver's would be, to see that it is told.
-        "fault" => {
-            let base = loader::main_module().map_or(0, |m| m.base);
-            exception::request_call(base + 0x79ec10, exception::fault_in_a_library as *const () as u64, &[], base)
-        }
+        // `fault library|hook|thread`: a crash as a graphics driver's would be, to see that it is told.
+        "fault" => exception::fault(parts.next().unwrap_or("")),
         "pressms" => {
             let names = parts.next().unwrap_or("");
             let ms = parts.next().and_then(|h| h.parse().ok()).unwrap_or(100);

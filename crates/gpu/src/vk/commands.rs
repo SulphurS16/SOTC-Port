@@ -54,6 +54,8 @@ pub struct Submission {
     begun: Option<Arc<Begun>>,
     /// The driver had no memory for it: it must not be sent (`Commands::finish`).
     broken: bool,
+    /// It needs nothing of what is sent with it (`apart`).
+    apart: bool,
 }
 unsafe impl Send for Submission {}
 
@@ -69,10 +71,29 @@ fn breaks() -> bool {
     every > 0 && N.fetch_add(1, Relaxed) % every == every - 1
 }
 
+/// What of a list goes to the card: all of it, or where a recording of it (or of what is sent with it) is missing, only what needs nothing of the others.
+fn sent(l: &[Submission], broken: bool) -> Vec<vk::CommandBufferSubmitInfo<'static>> {
+    l.iter().filter(|s| !s.broken && (!broken || s.apart)).filter_map(|s| s.r.as_ref()).map(|r| vk::CommandBufferSubmitInfo::default().command_buffer(r.raw)).collect()
+}
+
 impl Submission {
     /// The same commands, to be submitted once more, also while the device is at them already. None: not begun for that.
     pub fn again(&self) -> Option<Submission> {
-        self.r.as_ref().filter(|r| r.again).map(|r| Submission { r: Some(r.clone()), gpu: self.gpu, begun: self.begun.clone(), broken: self.broken })
+        self.r.as_ref().filter(|r| r.again).map(|r| Submission { r: Some(r.clone()), gpu: self.gpu, begun: self.begun.clone(), broken: self.broken, apart: self.apart })
+    }
+
+    /// One that couldn't even be begun: what is sent with it is left out as if it had been one the driver had no memory for.
+    pub fn missing(gpu: &'static Gpu) -> Submission {
+        Submission { r: None, gpu, begun: None, broken: true, apart: false }
+    }
+    pub fn broken(&self) -> bool {
+        self.broken
+    }
+
+    /// It needs nothing of what is sent with it (new data for the card, what is there already copied to a window, a clock's reading): it goes also where something of the rest is missing.
+    pub fn apart(mut self) -> Submission {
+        self.apart = true;
+        self
     }
 
     /// The same, said to name nothing that could be let go (a wait alone): one that is kept for good holds nothing back so.
@@ -305,7 +326,7 @@ impl Gpu {
     /// other queues (of its own a queue begins them in their order: what waits for what there is said by barriers).
     pub fn submit_on(&self, queue: Queue, l: Vec<Submission>, after: u64, wait: &[vk::Semaphore], signal: Option<vk::Semaphore>) -> Result<u64, String> {
         let queue = self.there(queue);
-        let infos: Vec<_> = l.iter().filter(|s| !s.broken).map(|s| vk::CommandBufferSubmitInfo::default().command_buffer(s.r.as_ref().unwrap().raw)).collect();
+        let infos = sent(&l, l.iter().any(|s| s.broken));
         let mut waits: Vec<_> = wait.iter().map(|&s| vk::SemaphoreSubmitInfo::default().semaphore(s).stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)).collect();
         let q = self.queue.lock();
         let n = self.submitted.load(Acquire) + 1;
@@ -330,7 +351,7 @@ impl Gpu {
         drop(q);
         let mut g = self.free_commands.lock();
         for mut s in l {
-            g.push((n, s.r.take().unwrap()));
+            g.extend(s.r.take().map(|r| (n, r)));
         }
         Ok(n)
     }
@@ -361,7 +382,8 @@ impl Gpu {
         const ALL: vk::PipelineStageFlags2 = vk::PipelineStageFlags2::ALL_COMMANDS;
         let l: Vec<_> = l.into_iter().map(|(q, c, a)| (self.there(q) as usize, c, a)).collect();
         let last_main = l.iter().rposition(|p| p.0 == Queue::Main as usize);
-        let raw: Vec<Vec<_>> = l.iter().map(|p| p.1.iter().filter(|s| !s.broken).map(|s| vk::CommandBufferSubmitInfo::default().command_buffer(s.r.as_ref().unwrap().raw)).collect()).collect();
+        let broken = l.iter().any(|p| p.1.iter().any(|s| s.broken));
+        let raw: Vec<Vec<_>> = l.iter().map(|p| sent(&p.1, broken)).collect();
         let q = self.queue.lock();
         let first = self.submitted.load(Acquire) + 1;
         let done = self.finished.load(Acquire);
@@ -388,6 +410,7 @@ impl Gpu {
             waits.push(w);
             signals.push(s);
         }
+        let mut given = false;
         for k in 0..3 {
             let frame = self.frame.load(Relaxed);
             let mut belongs: Vec<_> = (0..l.len()).filter(|&i| l[i].0 == k).map(|_| vk::LatencySubmissionPresentIdNV::default().present_id(frame)).collect();
@@ -402,7 +425,14 @@ impl Gpu {
             if info.is_empty() {
                 continue;
             }
-            self.hand(q[k], &info)?;
+            if let Err(e) = self.hand(q[k], &info) {
+                // (Another queue has its part already, and its numbers can't be given twice.)
+                if given {
+                    self.lost();
+                }
+                return Err(e);
+            }
+            given = true;
         }
         {
             let mut o = self.open.lock();
@@ -416,7 +446,7 @@ impl Gpu {
         let mut g = self.free_commands.lock();
         for (i, p) in l.into_iter().enumerate() {
             for mut s in p.1 {
-                g.push((first + i as u64, s.r.take().unwrap()));
+                g.extend(s.r.take().map(|r| (first + i as u64, r)));
             }
         }
         Ok(n)
@@ -450,8 +480,9 @@ impl Commands {
     pub fn finish(mut self) -> Submission {
         self.barriers();
         // SAFETY: the recording was begun by `commands`.
-        // (**One the driver had no memory for must not be sent**: it may hold work without what that needs, and the card is lost with it. It is left out, which is a flaw in a picture. From the
-        // another port, which lost the card so on 2026-12-25.)
+        // (**One the driver had no memory for must not be sent**: it may hold work without what that needs, and the card is lost with it (another port, 2026-12-25). Nor may the
+        // others of its list without it: they go by what it was to make (arguments, how many of something), and the card was lost just as well (run 20261226-021642). So the frame is left out,
+        // `sent`, and the picture before it stays for its time.)
         let mut r = unsafe { self.gpu.dev.end_command_buffer(self.cmd) };
         if breaks() {
             r = Err(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY);
@@ -459,10 +490,10 @@ impl Commands {
         if let Err(e) = r {
             let n = LEFT_OUT.fetch_add(1, Relaxed) + 1;
             if n <= 8 || n.is_power_of_two() {
-                crate::say(2, &format!("the driver couldn't finish a recording ({e}): it is left out ({n} so far)"));
+                crate::say(2, &format!("the driver couldn't finish a recording ({e}): what it belongs to is left out ({n} so far)"));
             }
         }
-        Submission { r: self.r.take().map(Arc::new), gpu: self.gpu, begun: Some(Arc::new(self.begun)), broken: r.is_err() }
+        Submission { r: self.r.take().map(Arc::new), gpu: self.gpu, begun: Some(Arc::new(self.begun)), broken: r.is_err(), apart: false }
     }
 
     pub fn gpu(&self) -> &'static Gpu {

@@ -1066,7 +1066,7 @@ fn again(kept: &[Kept], picture: u32, l: &mut Vec<Submission>) -> Result<(), Str
     static WALL: Mutex<Option<Submission>> = Mutex::new(None);
     const NOT: &str = "a recording can't be submitted again";
     let mut w = WALL.lock();
-    if w.is_none() {
+    if w.as_ref().is_none_or(|w| w.broken()) {
         let mut c = core().g.commands_again()?;
         wall(&mut c);
         *w = Some(c.finish().bare());

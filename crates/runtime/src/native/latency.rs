@@ -170,7 +170,7 @@ pub(super) fn timed() -> Option<Timed> {
     let note = |at: u32| -> Option<Submission> {
         let mut c: Commands = g.commands().ok()?;
         c.note_time(at);
-        Some(c.finish())
+        Some(c.finish().apart())
     };
     Some(Timed { questions: [x, y], before: note(x)?, after: note(y)? })
 }

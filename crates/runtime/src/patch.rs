@@ -110,6 +110,10 @@ impl<'a> Patcher<'a> {
     }
 
     /// Address the next `emit_trampoline` places its code at.
+    /// Where the port's pieces of code beside the module lie, all of them, also those to come.
+    pub fn trampolines(&self) -> (u64, u64) {
+        (self.tramp_base, self.tramp_base + self.tramp.len().saturating_sub(DATA_SPACE) as u64)
+    }
     pub fn next_trampoline(&self) -> u64 {
         self.tramp_base + self.tramp_used as u64
     }

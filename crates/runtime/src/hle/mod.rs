@@ -61,8 +61,11 @@ macro_rules! sysv {
             #[allow(non_snake_case, unused_variables, clippy::missing_safety_doc)]
             pub unsafe extern "sysv64" fn $name( $( $arg : $ty ),* ) $( -> $ret )? {
                 core::arch::naked_asm!(
+                    $crate::told_to_windows!(begin),
                     "push rbp",
+                    $crate::told_to_windows!(pushed),
                     "mov rbp, rsp",
+                    $crate::told_to_windows!(framed),
                     // The guest return address into TEB.TlsSlots[HLE_RET_SLOT] (diagnostics).
                     "mov r11, [rbp+8]",
                     "mov r10d, dword ptr [rip + {retslot}]",
@@ -73,12 +76,35 @@ macro_rules! sysv {
                     "mov rsp, rbp",
                     "pop rbp",
                     "ret",
+                    $crate::told_to_windows!(end),
                     body = sym $name::body,
                     retslot = sym $crate::tls::HLE_RET_SLOT,
+                    me = sym $name,
+                    caught = sym $crate::exception::caught,
                 )
             }
         )*
     };
+}
+
+/// How the stack goes on through a function of ours written in assembler, as Windows wants to be told, and who is asked there about a fault that nobody handled further down
+/// (`exception::caught`). On other systems the two names are only mentioned.
+#[doc(hidden)]
+#[macro_export]
+#[cfg(windows)]
+macro_rules! told_to_windows {
+    (begin) => { ".seh_proc {me}" };
+    (pushed) => { ".seh_pushreg rbp" };
+    (framed) => { ".seh_setframe rbp, 0\n.seh_endprologue\n.seh_handler {caught}, @except" };
+    (end) => { ".seh_endproc" };
+}
+#[doc(hidden)]
+#[macro_export]
+#[cfg(not(windows))]
+macro_rules! told_to_windows {
+    (begin) => { "/* {me} */" };
+    (end) => { "/* {caught} */" };
+    ($other:ident) => { "" };
 }
 
 /// Instructions copying an HLE function's stack arguments (parameters beyond

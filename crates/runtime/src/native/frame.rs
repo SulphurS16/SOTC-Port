@@ -264,9 +264,17 @@ pub fn wait_frame(label: u64, want: u64) {
         }
     }
     // SAFETY: the game's label, as its own code reads it.
-    let until = Instant::now() + Duration::from_secs(2);
-    while unsafe { std::ptr::read_volatile(label as *const u64) } != want && Instant::now() < until {
+    let there = || unsafe { std::ptr::read_volatile(label as *const u64) } == want;
+    let until = Instant::now() + Duration::from_millis(50);
+    while !there() && Instant::now() < until {
         std::thread::sleep(Duration::from_micros(200));
+    }
+    if !there() {
+        // (The card is through with that frame, and the mark isn't there: its recordings were left out, `Submission::missing`. The game would look for it for ever.)
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| crate::warn!("native: a frame's mark was missing: written by the port"));
+        // SAFETY: as above; the card, which writes it otherwise, writes nothing more of that frame.
+        unsafe { std::ptr::write_volatile(label as *mut u64, want) };
     }
     // (Another window in front, and the player wants the game to wait then.)
     crate::focus::wait_while_paused();

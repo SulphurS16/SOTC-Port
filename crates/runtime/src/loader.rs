@@ -429,7 +429,7 @@ pub fn finalize(m: &LoadedModule) -> Result<PatchStats, String> {
     }
     if m.is_main {
         let list = std::env::var("SOTC_PLACES").ok().map(|f| (f, p.image.to_vec()));
-        if !crate::exception::follow_through(m.base, m.code, |b| p.alloc_data(b)) {
+        if !crate::exception::follow_through(&mut p, m.code) {
             crate::warn!("a fault in a library the game's code called won't be told");
         }
         crate::title_patches::apply(&mut p, &m.name);
